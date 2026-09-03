@@ -14,29 +14,33 @@ pub struct SystemBus {
     pub ram: HashMap<u32, Word>,
     /// Optional Page Hash Table address translation engine
     pub pht: Option<PageHashTable>,
+    /// Whether writes to the Boot ROM address range are permitted (e.g. MacIvory NuBus RAM)
+    pub allow_rom_writes: bool,
 }
 
 impl SystemBus {
+    /// Create a new Bus initialized with the given Boot ROM image.
     pub fn new(rom: RomImage) -> Self {
         Self {
             rom,
             ram: HashMap::new(),
             pht: None,
+            allow_rom_writes: false,
         }
     }
 
     /// Read a 40-bit word from the bus at specified physical address.
     pub fn read_word(&self, addr: Address) -> Word {
-        // 1. Check Boot ROM space
+        // 1. Check RAM space first (allows RAM overrides and MacIvory writable BootROM)
+        if let Some(&word) = self.ram.get(&addr.as_u32()) {
+            return word;
+        }
+
+        // 2. Check Boot ROM space
         if addr.is_boot_rom() {
             if let Some(word) = self.rom.read_word(addr) {
                 return word;
             }
-        }
-
-        // 2. Check RAM space
-        if let Some(&word) = self.ram.get(&addr.as_u32()) {
-            return word;
         }
 
         // Default: uninitialized memory returns Null
@@ -45,11 +49,16 @@ impl SystemBus {
 
     /// Write a 40-bit word to the bus at specified physical address.
     pub fn write_word(&mut self, addr: Address, word: Word) {
-        if addr.is_boot_rom() {
+        if addr.is_boot_rom() && !self.allow_rom_writes {
             // Writes to ROM ignored or trigger bus exception on real hardware
             tracing::warn!("Write to read-only boot ROM at {}", addr);
             return;
         }
+        self.ram.insert(addr.as_u32(), word);
+    }
+
+    /// Force write a 40-bit word directly to RAM ignoring ROM protection (e.g. for host setup).
+    pub fn write_word_ram(&mut self, addr: Address, word: Word) {
         self.ram.insert(addr.as_u32(), word);
     }
 

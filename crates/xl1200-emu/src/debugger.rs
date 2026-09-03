@@ -17,6 +17,7 @@ use ivory_disasm::disassemble_word;
 use rustyline::error::ReadlineError;
 use rustyline::history::History;
 use rustyline::DefaultEditor;
+use crate::macivory::MacIvoryLifeSupport;
 use std::path::{Path, PathBuf};
 
 /// Interactive debugger harness wrapping CPU, bus, tracer, and readline REPL.
@@ -26,6 +27,7 @@ pub struct Debugger {
     pub breakpoints: Vec<Address>,
     pub tracer: ExecutionTracer,
     pub history_path: PathBuf,
+    pub macivory: Option<MacIvoryLifeSupport>,
 }
 
 impl Debugger {
@@ -45,6 +47,7 @@ impl Debugger {
             breakpoints: Vec::new(),
             tracer: ExecutionTracer::new(),
             history_path,
+            macivory: None,
         }
     }
 
@@ -102,6 +105,11 @@ impl Debugger {
         }
 
         self.cpu.step(&mut self.bus)?;
+
+        // Poll MacIvory life-support channels if enabled
+        if let Some(ls) = &mut self.macivory {
+            ls.poll(&mut self.bus);
+        }
 
         // Check if new PC matches a breakpoint
         let hit_bp = self.breakpoints.contains(&self.cpu.state.pc.address);

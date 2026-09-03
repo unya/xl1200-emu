@@ -10,9 +10,21 @@ use xl1200_emu::{Debugger, EmulatorSnapshot, SystemBus};
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Symbolics XL1200 Hardware Emulator & Interactive Debugger")]
 struct Args {
-    /// Path to boot ROM dump file
-    #[arg(short, long, default_value = "ivory-fep-roms/fep330/rom.dump")]
-    rom: PathBuf,
+    /// Target platform model: "xl1200" or "macivory"
+    #[arg(short, long, default_value = "xl1200")]
+    model: String,
+
+    /// Shortcut flag to select MacIvory coprocessor mode
+    #[arg(long)]
+    macivory: bool,
+
+    /// Path to boot ROM dump file (defaults to fep330/rom.dump or MacIvory Device-PROM)
+    #[arg(short, long)]
+    rom: Option<PathBuf>,
+
+    /// Path to IFEP kernel binary (for MacIvory chunk feeder)
+    #[arg(long)]
+    kernel: Option<PathBuf>,
 
     /// Number of instruction halfwords to step in batch mode
     #[arg(short = 's', long, default_value = "16")]
@@ -51,13 +63,29 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
 
-    println!("============================================================");
-    println!(" Symbolics XL1200 Hardware Emulator (Ivory Architecture)");
-    println!("============================================================");
+    let is_macivory = args.macivory || args.model.to_lowercase() == "macivory";
 
-    println!("[*] Loading Boot ROM from: {}", args.rom.display());
-    let rom = RomImage::from_dump_file(&args.rom)
-        .context("Failed to load boot ROM image")?;
+    let default_rom_str = if is_macivory {
+        "docs/reference/macivory/fep/Device-PROM"
+    } else {
+        "ivory-fep-roms/fep330/rom.dump"
+    };
+    let rom_path = args.rom.clone().unwrap_or_else(|| PathBuf::from(default_rom_str));
+
+    let banner = if is_macivory {
+        " Symbolics MacIvory Model 3 Coprocessor Emulator"
+    } else {
+        " Symbolics XL1200 Hardware Emulator (Ivory Architecture)"
+    };
+
+    println!("============================================================");
+    println!("{banner}");
+    println!("============================================================");
+    println!("[*] Platform Model: {}", if is_macivory { "MacIvory (Coprocessor Mode)" } else { "XL1200 (Standalone Hardware)" });
+
+    println!("[*] Loading Boot ROM from: {}", rom_path.display());
+    let rom = RomImage::from_dump_file(&rom_path)
+        .context(format!("Failed to load boot ROM image from {}", rom_path.display()))?;
 
     let reset_word = rom.read_reset_vector().unwrap_or_default();
     println!("[*] Boot ROM mapped at: {} - {}", Address::BOOT_ROM_START, Address::BOOT_ROM_END);
@@ -65,6 +93,22 @@ fn main() -> Result<()> {
 
     let bus = SystemBus::new(rom);
     let mut dbg = Debugger::new(bus);
+
+    if is_macivory {
+        let default_kernel = PathBuf::from("docs/reference/macivory/fep/IFEP-Kernel");
+        let kernel_path = args.kernel.as_ref().unwrap_or(&default_kernel);
+        let kernel_bytes = if kernel_path.exists() {
+            println!("[*] Loaded MacIvory IFEP kernel for chunk feeder: {}", kernel_path.display());
+            Some(std::fs::read(kernel_path)?)
+        } else {
+            None
+        };
+        let ls = xl1200_emu::MacIvoryLifeSupport::new(kernel_bytes);
+        ls.initialize_memory(&mut dbg.bus);
+        println!("[*] MacIvory Life-Support initialized at embCommunicationArea: 0o001011000");
+        println!("[*] BootROM communications area initialized at: 0o777400000");
+        dbg.macivory = Some(ls);
+    }
 
     if let Some(hist_path) = args.history_file {
         dbg.set_history_path(hist_path);
