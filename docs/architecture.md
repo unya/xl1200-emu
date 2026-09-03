@@ -76,4 +76,6 @@ For comprehensive subsystem references extracted and analyzed from the official 
 - [Internal Hardware Registers (`docs/internal-registers.md`)](file:///home/pl/projects/ivory/docs/internal-registers.md): Complete 80+ register map, control register bitfields, BARs, and GC oldspace registers.
 - [Paging & Memory Architecture (`docs/paging-system.md`)](file:///home/pl/projects/ivory/docs/paging-system.md): 4 GW address space, 256-word page mapping, Page Hash Table (PHT) structure, hashbox algorithm, and hardware vs. VLM differences.
 - [Macroinstruction Set Lexicon (`docs/instruction-set-lexicon.md`)](file:///home/pl/projects/ivory/docs/instruction-set-lexicon.md): Full categorization of all Ivory instructions, opcodes, addressing modes, and stack semantics.
+- [Traps & Exception Handling (`docs/traps-and-exceptions.md`)](file:///home/pl/projects/ivory/docs/traps-and-exceptions.md): 512-entry trap vector layout, Pre/Post trap sequences, Extra Stack, memory faults, and sequence breaks.
+- [Function Calling, Message Passing & Stack Groups (`docs/function-calling-and-stacks.md`)](file:///home/pl/projects/ivory/docs/function-calling-and-stacks.md): 4-stack model, control frames, argument matchup, shallow binding stack, Flavors message dispatch, and stack groups.
 

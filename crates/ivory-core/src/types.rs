@@ -255,6 +255,13 @@ impl Word {
         self.raw
     }
 
+    /// Return a copy of this Word with its CDR code replaced.
+    #[inline]
+    pub fn with_cdr(self, cdr: CdrCode) -> Self {
+        let raw = (self.raw & !Self::MASK_CDR) | ((cdr.as_bits() as u64) << 38);
+        Self { raw }
+    }
+
     /// Extract the 32-bit data payload.
     #[inline]
     pub const fn data(self) -> u32 {

@@ -73,3 +73,12 @@ impl std::ops::Sub<Address> for Address {
         self.0.wrapping_sub(rhs.0)
     }
 }
+
+impl std::ops::Sub<u32> for Address {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: u32) -> Self::Output {
+        Address(self.0.wrapping_sub(rhs))
+    }
+}
+
