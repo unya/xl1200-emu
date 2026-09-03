@@ -3,6 +3,7 @@
 use ivory_core::address::Address;
 use ivory_core::instruction::HalfwordInstruction;
 use ivory_core::types::{DataType, Word};
+use ivory_rom::RomImage;
 
 /// Master table of the 256 Ivory halfword instruction names.
 pub const INSTRUCTION_NAMES: [&str; 280] = [
@@ -104,7 +105,6 @@ pub fn format_halfword(inst: HalfwordInstruction) -> String {
             }
         }
         3 => {
-            // Check if branch instruction
             if name.starts_with("Branch") || name == "LoopDecrementTos" {
                 let disp = ((raw as i32) << 22) >> 22; // 10-bit sign extend
                 format!("DEST[{:+}]", disp)
@@ -181,5 +181,184 @@ pub fn disassemble_word(addr: Address, word: Word) -> String {
             }
             _ => format!("{addr}: [{:?} cdr={:?}] {data:#010x}", tag, cdr),
         }
+    }
+}
+
+/// Extracted symbol / string representation from ROM.
+#[derive(Debug, Clone)]
+pub struct SymbolEntry {
+    pub word_index: usize,
+    pub address: Address,
+    pub name: String,
+}
+
+/// Extract all symbol names and strings from the boot ROM.
+pub fn extract_symbols(rom: &RomImage) -> Vec<SymbolEntry> {
+    let mut symbols = Vec::new();
+    let words = rom.words();
+
+    for i in 0..words.len() {
+        let w = words[i];
+        if w.tag() == DataType::HeaderI {
+            let mut chars = Vec::new();
+            for &b in &w.data().to_be_bytes() {
+                if b >= 32 && b <= 126 {
+                    chars.push(b as char);
+                }
+            }
+
+            for j in 1..12 {
+                if i + j >= words.len() {
+                    break;
+                }
+                let next_w = words[i + j];
+                if next_w.tag() != DataType::Fixnum {
+                    break;
+                }
+                for &b in &next_w.data().to_be_bytes() {
+                    if b >= 32 && b <= 126 {
+                        chars.push(b as char);
+                    } else if b == 0 {
+                        break;
+                    }
+                }
+            }
+
+            let s: String = chars.into_iter().collect();
+            let s_trimmed = s.trim();
+            if s_trimmed.len() >= 3 && s_trimmed.chars().all(|c| c.is_alphanumeric() || "-_*+!?:/<>".contains(c)) {
+                symbols.push(SymbolEntry {
+                    word_index: i,
+                    address: Address::BOOT_ROM_START + (i as u32),
+                    name: s_trimmed.to_string(),
+                });
+            }
+        }
+    }
+
+    symbols
+}
+
+/// Information about a compiled function found in the ROM.
+#[derive(Debug, Clone)]
+pub struct FunctionInfo {
+    pub header_word_index: usize,
+    pub header_address: Address,
+    pub total_size: usize,
+    pub suffix_size: usize,
+    pub entry_address: Address,
+}
+
+/// Extract all compiled functions from the ROM image.
+pub fn extract_functions(rom: &RomImage) -> Vec<FunctionInfo> {
+    let mut funcs = Vec::new();
+    let words = rom.words();
+
+    for i in 0..words.len() {
+        let w = words[i];
+        if w.tag() == DataType::HeaderI {
+            let total_size = (w.data() & 0x3FFFF) as usize;
+            let suffix_size = ((w.data() >> 18) & 0x3FFF) as usize;
+            if total_size > 0 && total_size < 10000 && suffix_size < total_size {
+                let entry_idx = i + 2;
+                funcs.push(FunctionInfo {
+                    header_word_index: i,
+                    header_address: Address::BOOT_ROM_START + (i as u32),
+                    total_size,
+                    suffix_size,
+                    entry_address: Address::BOOT_ROM_START + (entry_idx as u32),
+                });
+            }
+        }
+    }
+
+    funcs
+}
+
+/// Generate complete Markdown documentation for a ROM image using the Rust engine.
+pub fn generate_markdown_report(rom: &RomImage, title: &str, revision: &str) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# {title} Disassembly & Structural Documentation\n\n"));
+    out.push_str(&format!("- **Revision**: `{revision}`\n"));
+    out.push_str(&format!("- **Total 40-Bit Words**: {} ({} bytes)\n", rom.word_count(), rom.bytes().len()));
+    out.push_str(&format!("- **Address Range**: `{}` to `{}`\n", Address::BOOT_ROM_START, Address::BOOT_ROM_END));
+    out.push_str(&format!("- **Reset Vector**: `{}`\n\n", Address::RESET_PC));
+
+    out.push_str("## 1. ROM Header & Boot Dispatch Table (Words 0o000000 - 0o000100)\n\n```text\n");
+    for i in 0..=0o100 {
+        let addr = Address::BOOT_ROM_START + (i as u32);
+        if let Some(w) = rom.read_word(addr) {
+            out.push_str(&format!("{}\n", disassemble_word(addr, w)));
+        }
+    }
+    out.push_str("```\n\n");
+
+    out.push_str("## 2. Hardware Reset Entry Routine\n\n");
+    out.push_str("Disassembly of the primary reset and initialization routine:\n\n```text\n");
+    let reset_word = rom.read_reset_vector().unwrap_or_default();
+    let raw_data = reset_word.data();
+    let entry_target_idx = (((raw_data & 0xFF) << 8) | ((raw_data >> 8) & 0xFF)) as usize;
+    let start_idx = if entry_target_idx > 0 && entry_target_idx < rom.word_count() {
+        entry_target_idx
+    } else {
+        0o100
+    };
+
+    for i in start_idx..start_idx.saturating_add(64).min(rom.word_count()) {
+        let addr = Address::BOOT_ROM_START + (i as u32);
+        if let Some(w) = rom.read_word_at_index(i) {
+            out.push_str(&format!("{}\n", disassemble_word(addr, w)));
+        }
+    }
+    out.push_str("```\n\n");
+
+    out.push_str("## 3. Discovered Driver Subsystems & Symbols\n\n");
+    let symbols = extract_symbols(rom);
+    out.push_str(&format!("Found **{}** driver classes, device strings, and symbols:\n\n", symbols.len()));
+    out.push_str("| Word Address | Hex Index | Symbol / Subsystem Name |\n");
+    out.push_str("|---|---|---|\n");
+    for s in &symbols {
+        out.push_str(&format!("| `{}` | `{:#06x}` | `{}` |\n", s.address, s.word_index, s.name));
+    }
+    out.push('\n');
+
+    out.push_str("## 4. Compiled Function Registry\n\n");
+    let funcs = extract_functions(rom);
+    out.push_str(&format!("Identified **{}** compiled functions:\n\n", funcs.len()));
+    out.push_str("| Header Address | Entry Address | Total Words | Suffix Words |\n");
+    out.push_str("|---|---|---|---|\n");
+    for f in funcs.iter().take(30) {
+        out.push_str(&format!("| `{}` | `{}` | {} | {} |\n", f.header_address, f.entry_address, f.total_size, f.suffix_size));
+    }
+    if funcs.len() > 30 {
+        out.push_str(&format!("\n*(... and {} additional compiled functions)*\n", funcs.len() - 30));
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ivory_core::types::CdrCode;
+
+    #[test]
+    fn test_instruction_decoding() {
+        // Car FP[0]
+        let car_inst = HalfwordInstruction::from_raw(0o0000);
+        assert_eq!(format_halfword(car_inst).trim(), "Car                      FP[0x00]");
+
+        // Branch with 10-bit displacement
+        let branch_inst = HalfwordInstruction::from_raw((0o060 << 10) | (3 << 8) | 0x10);
+        assert!(format_halfword(branch_inst).contains("BranchTrue"));
+    }
+
+    #[test]
+    fn test_word_disassembly() {
+        let addr = Address(0o777400100);
+        let fn_word = Word::new(CdrCode::Next, DataType::CompiledFunction, 0x00f8622b);
+        let dis = disassemble_word(addr, fn_word);
+        assert!(dis.contains("COMPILED-FUNCTION"));
+        assert!(dis.contains("0x00f8622b"));
     }
 }

@@ -101,6 +101,21 @@ impl RomImage {
         addr.boot_rom_offset().and_then(|idx| self.words.get(idx).copied())
     }
 
+    /// Read 40-bit word at zero-based word index.
+    pub fn read_word_at_index(&self, index: usize) -> Option<Word> {
+        self.words.get(index).copied()
+    }
+
+    /// Slice of all decoded words in the ROM.
+    pub fn words(&self) -> &[Word] {
+        &self.words
+    }
+
+    /// Number of decoded words in the ROM.
+    pub fn word_count(&self) -> usize {
+        self.words.len()
+    }
+
     /// Read raw 16-bit halfword at word index.
     pub fn read_halfword(&self, word_idx: usize) -> Option<u16> {
         let offset = word_idx * 2;
