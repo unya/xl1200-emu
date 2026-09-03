@@ -40,6 +40,7 @@ Whenever an agent completes a work session, milestone, or significant investigat
   nix develop --command cargo run --bin xl1200-emu -- <args>
   ```
 - **Nix package search**: Use `nh search <package name>` to quickly locate NixOS packages if additional tools are needed.
+- **Native Tooling Priority**: Always implement, extend, and run reverse-engineering, analysis, disassembly, and artifact-generation capabilities within the workspace's native Rust crates (`ivory-disasm`, `ivory-rom`, `xl1200-emu`). Avoid writing throwaway Python or shell scripts when the functionality belongs in the project's tooling.
 
 ---
 
@@ -51,6 +52,10 @@ When reverse engineering and implementing the emulator:
   - **Paging**: **256 words per page** (bits `<7:0>` offset within page). Address translation uses the Page Hash Table (PHT) and hardware map cache.
   - **Booting**: Physical Front End Processor (FEP) boot PROMs (`115988` + `115989`, 128 KiB total) mapped at octal `777400000`–`777577777` (65,536 words).
   - **CPU Reset Vector**: Octal **`777400100`** (Even phase).
+  - **FEP Boot ROM 5-Byte Physical Packing**: EPROMs store 40-bit words in 5-byte sequences:
+    `[Byte 0: Data<31:24>, Byte 1: Data<23:16>, Byte 2: Tag & CDR, Byte 3: Data<15:8>, Byte 4: Data<7:0>]`.
+    Byte 2 contains CDR `<7:6>` and DTP tag `<5:0>`.
+    Chip `115988` (lower 64 KiB) and chip `115989` (upper 64 KiB) concatenate into a contiguous 128 KiB address space (26,214 words).
   - **FEP Communication Area**: Physical memory octal `001011000`–`001011004`.
 - **OpenGenera VLM (`linux-vlm/`, Ivory Rev 5)**:
   - Software port targeting 64-bit Unix hosts (DEC Alpha OSF/1 and Linux x86_64).
