@@ -11,7 +11,6 @@ use crate::trace::ExecutionTracer;
 use anyhow::{Context, Result};
 use ivory_core::address::Address;
 use ivory_core::cpu::Phase;
-use ivory_core::instruction::HalfwordInstruction;
 use ivory_core::types::{CdrCode, DataType, Word};
 use ivory_disasm::disassemble_word;
 use rustyline::error::ReadlineError;
@@ -86,8 +85,8 @@ impl Debugger {
         let word = self.bus.read_word(pc_before.address);
 
         let (inst, _) = match pc_before.phase {
-            Phase::Even => (HalfwordInstruction::from_raw(word.even_halfword() as u32), Phase::Odd),
-            Phase::Odd => (HalfwordInstruction::from_raw(word.odd_halfword() as u32), Phase::Even),
+            Phase::Even => (word.even_instruction(), Phase::Odd),
+            Phase::Odd => (word.odd_instruction(), Phase::Even),
         };
 
         // Trace execution if enabled

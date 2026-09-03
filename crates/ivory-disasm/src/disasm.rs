@@ -6,113 +6,95 @@ use ivory_core::types::{DataType, Word};
 use ivory_rom::RomImage;
 
 /// Master table of the 256 Ivory halfword instruction names.
-pub const INSTRUCTION_NAMES: [&str; 280] = [
-    "Car", "Cdr", "Endp", "Setup1DArray",
-    "SetupForce1DArray", "BindLocative", "RestoreBindingStack", "Ephemeralp",
-    "StartCall", "Jump", "Tag", "Dereference",
-    "LogicTailTest", "SpareOp015", "DoubleFloatOp", "SpareOp017",
-    "PushLexicalVar0", "PushLexicalVar1", "PushLexicalVar2", "PushLexicalVar3",
-    "PushLexicalVar4", "PushLexicalVar5", "PushLexicalVar6", "PushLexicalVar7",
-    "Block0Write", "Block1Write", "Block2Write", "Block3Write",
-    "Zerop", "Minusp", "Plusp", "SpareOp037",
-    "TypeMember0", "TypeMember1", "TypeMember2", "TypeMember3",
-    "TypeMember4", "TypeMember5", "TypeMember6", "TypeMember7",
-    "LocateLocals", "CatchClose", "GenericDispatch", "MessageDispatch",
-    "CheckPreemptRequest", "PushGlobalLogicVar", "NoOp", "Halt",
-    "BranchTrue", "BranchTrueElseExtraPop", "BranchTrueAndExtraPop", "BranchTrueExtraPop",
-    "BranchTrueNoPop", "BranchTrueAndNoPop", "BranchTrueElseNoPop", "BranchTrueAndNoPopElseNoPopExtraPop",
-    "BranchFalse", "BranchFalseElseExtraPop", "BranchFalseAndExtraPop", "BranchFalseExtraPop",
-    "BranchFalseNoPop", "BranchFalseAndNoPop", "BranchFalseElseNoPop", "BranchFalseAndNoPopElseNoPopExtraPop",
-    "Push", "PushNNils", "PushAddressSpRelative", "PushLocalLogicVars",
-    "ReturnMultiple", "ReturnKludge", "TakeValues", "UnbindN",
-    "PushInstanceVar", "PushAddressInstanceVar", "PushInstanceVarOrdered", "PushAddressInstanceVarOrdered",
-    "UnaryMinus", "ReturnSingle", "MemoryRead", "MemoryReadHeader",
-    "Block0Read", "Block1Read", "Block2Read", "Block3Read",
-    "Block0ReadShift", "Block1ReadShift", "Block2ReadShift", "Block3ReadShift",
-    "Block0ReadTest", "Block1ReadTest", "Block2ReadTest", "Block3ReadTest",
-    "FinishCallN", "FinishCallNApply", "FinishCallTos", "FinishCallTosApply",
-    "SetToCar", "SetToCdr", "SetToCdrIfCarEqual", "SetSpToAddress",
-    "SetSpToAddressSaveTos", "SpareOp153", "SpareOp154", "SpareOp155",
-    "SpareOp156", "SpareOp157", "SpareOp160", "SpareOp161",
-    "SpareOp162", "SpareOp163", "SpareOp164", "SpareOp165",
-    "SpareOp166", "SpareOp167", "SpareOp170", "SpareOp171",
-    "SpareOp172", "SpareOp173", "SpareOp174", "LoopDecrementTos",
-    "EntryRestAccepted", "EntryRestNotAccepted", "Rot", "Lsh",
-    "MultiplyDouble", "LshExtended", "SetTag", "AllocateListBlock",
-    "AllocateStructureBlock", "PointerPlus", "PointerDifference", "PointerIncrement",
-    "ReadInternalRegister", "WriteInternalRegister", "Copypb", "Scalb",
-    "Add", "Sub", "Mul", "Div",
-    "Floor", "Ceiling", "Truncate", "Round",
-    "RationalQuotient", "Min", "Max", "AluOp273",
-    "Logand", "Logior", "Logxor", "Lognot",
-    "EqualNumber", "Lessp", "Greaterp", "Eql",
-    "Equal", "SpareOp305", "SpareOp306", "SpareOp307",
-    "SpareOp310", "SpareOp311", "SpareOp312", "SpareOp313",
-    "SpareOp314", "SpareOp315", "SpareOp316", "SpareOp317",
-    "SpareOp320", "SpareOp321", "SpareOp322", "SpareOp323",
-    "SpareOp324", "SpareOp325", "SpareOp326", "SpareOp327",
-    "SpareOp330", "SpareOp331", "SpareOp332", "SpareOp333",
-    "SpareOp334", "SpareOp335", "SpareOp336", "SpareOp337",
-    "Pop", "Movem", "MergeCdr", "SpareOp343",
-    "FastAset1", "FastArrayLeader", "SpareOp346", "SpareOp347",
-    "ArrayLeader", "StoreArrayLeader", "Aref1", "Aset1",
-    "SpareOp354", "SpareOp355", "SpareOp356", "SpareOp357",
-    "SpareOp360", "SpareOp361", "SpareOp362", "SpareOp363",
-    "SpareOp364", "SpareOp365", "SpareOp366", "SpareOp367",
-    "SpareOp370", "SpareOp371", "SpareOp372", "SpareOp373",
-    "SpareOp374", "SpareOp375", "SpareOp376", "SpareOp377",
-    "SpareOp400", "CharLdb", "CharDpb", "PCharLdb",
-    "PCharDpb", "SpareOp405", "SpareOp406", "SpareOp407",
-    "SpareOp410", "SpareOp411", "SpareOp412", "SpareOp413",
-    "SpareOp414", "SpareOp415", "SpareOp416", "SpareOp417",
-    "SpareOp420", "SpareOp421", "SpareOp422", "SpareOp423",
-    "SpareOp424", "SpareOp425", "SpareOp426", "SpareOp427",
-    "SpareOp430", "SpareOp431", "SpareOp432", "SpareOp433",
-    "SpareOp434", "SpareOp435", "SpareOp436", "SpareOp437",
-    "SpareOp440", "SpareOp441", "SpareOp442", "SpareOp443",
-    "SpareOp444", "SpareOp445", "SpareOp446", "SpareOp447",
-    "SpareOp450", "SpareOp451", "SpareOp452", "SpareOp453",
-    "SpareOp454", "SpareOp455", "SpareOp456", "SpareOp457",
-    "SpareOp460", "SpareOp461", "SpareOp462", "SpareOp463",
-    "SpareOp464", "SpareOp465", "SpareOp466", "SpareOp467",
-    "SpareOp470", "SpareOp471", "SpareOp472", "SpareOp473",
-    "SpareOp474", "SpareOp475", "SpareOp476", "SpareOp477",
+pub const INSTRUCTION_NAMES: [&str; 256] = [
+    // 0o000 - 0o007
+    "Car", "Cdr", "Endp", "Setup1DArray", "SetupForce1DArray", "BindLocative", "RestoreBindingStack", "Ephemeralp",
+    // 0o010 - 0o017
+    "StartCall", "Jump", "Tag", "Dereference", "LogicTailTest", "SpareOp015", "DoubleFloatOp", "SpareOp017",
+    // 0o020 - 0o027
+    "PushLexicalVar0", "PushLexicalVar1", "PushLexicalVar2", "PushLexicalVar3", "PushLexicalVar4", "PushLexicalVar5", "PushLexicalVar6", "PushLexicalVar7",
+    // 0o030 - 0o037
+    "Block0Write", "Block1Write", "Block2Write", "Block3Write", "Zerop", "Minusp", "Plusp", "SpareOp037",
+    // 0o040 - 0o047
+    "TypeMember0", "TypeMember1", "TypeMember2", "TypeMember3", "TypeMember4", "TypeMember5", "TypeMember6", "TypeMember7",
+    // 0o050 - 0o057
+    "LocateLocals", "CatchClose", "GenericDispatch", "MessageDispatch", "CheckPreemptRequest", "PushGlobalLogicVar", "NoOp", "Halt",
+    // 0o060 - 0o067
+    "BranchTrue", "BranchTrueElseExtraPop", "BranchTrueAndExtraPop", "BranchTrueExtraPop", "BranchTrueNoPop", "BranchTrueAndNoPop", "BranchTrueElseNoPop", "BranchTrueAndNoPopElseNoPopExtraPop",
+    // 0o070 - 0o077
+    "BranchFalse", "BranchFalseElseExtraPop", "BranchFalseAndExtraPop", "BranchFalseExtraPop", "BranchFalseNoPop", "BranchFalseAndNoPop", "BranchFalseElseNoPop", "BranchFalseAndNoPopElseNoPopExtraPop",
+    // 0o100 - 0o107
+    "Push", "PushNNils", "PushAddressSpRelative", "PushLocalLogicVars", "ReturnMultiple", "ReturnKludge", "TakeValues", "UnbindN",
+    // 0o110 - 0o117
+    "PushInstanceVar", "PushAddressInstanceVar", "PushInstanceVarOrdered", "PushAddressInstanceVarOrdered", "UnaryMinus", "ReturnSingle", "MemoryRead", "MemoryReadHeader",
+    // 0o120 - 0o127
+    "Block0Read", "Block1Read", "Block2Read", "Block3Read", "Block0ReadShift", "Block1ReadShift", "Block2ReadShift", "Block3ReadShift",
+    // 0o130 - 0o137
+    "Block0ReadTest", "Block1ReadTest", "Block2ReadTest", "Block3ReadTest", "FinishCallN", "FinishCallNApply", "FinishCallTos", "FinishCallTosApply",
+    // 0o140 - 0o147
+    "SetToCar", "SetToCdr", "SetToCdrPushCar", "Increment", "Decrement", "PointerIncrement", "SetCdrCode1", "SetCdrCode2",
+    // 0o150 - 0o157
+    "PushAddress", "SetSpToAddress", "SetSpToAddressSaveTos", "SpareOp153", "ReadInternalRegister", "WriteInternalRegister", "CoprocessorRead", "CoprocessorWrite",
+    // 0o160 - 0o167
+    "Block0ReadAlu", "Block1ReadAlu", "Block2ReadAlu", "Block3ReadAlu", "SpareOp164", "SpareOp165", "SpareOp166", "SpareOp167",
+    // 0o170 - 0o177
+    "Ldb", "CharLdb", "PLdb", "PTagLdb", "Branch", "LoopDecrementTos", "EntryRestAccepted", "EntryRestNotAccepted",
+    // 0o200 - 0o207
+    "Rplaca", "Rplacd", "Multiply", "Quotient", "Ceiling", "Floor", "Truncate", "Round",
+    // 0o210 - 0o217
+    "SpareOp210", "RationalQuotient", "Min", "Max", "Alu", "Logand", "Logxor", "Logior",
+    // 0o220 - 0o227
+    "Rot", "Lsh", "MultiplyDouble", "LshcBignumStep", "StackBlt", "Rgetf", "Member", "Assoc",
+    // 0o230 - 0o237
+    "PointerPlus", "PointerDifference", "Ash", "StoreConditional", "MemoryWrite", "PStoreContents", "BindLocativeToValue", "Unify",
+    // 0o240 - 0o247
+    "PopLexicalVar0", "PopLexicalVar1", "PopLexicalVar2", "PopLexicalVar3", "PopLexicalVar4", "PopLexicalVar5", "PopLexicalVar6", "PopLexicalVar7",
+    // 0o250 - 0o257
+    "MovemLexicalVar0", "MovemLexicalVar1", "MovemLexicalVar2", "MovemLexicalVar3", "MovemLexicalVar4", "MovemLexicalVar5", "MovemLexicalVar6", "MovemLexicalVar7",
+    // 0o260 - 0o267
+    "EqualNumber", "Lessp", "Greaterp", "Eql", "EqualNumberNoPop", "LesspNoPop", "GreaterpNoPop", "EqlNoPop",
+    // 0o270 - 0o277
+    "Eq", "SpareOp271", "SpareOp272", "Logtest", "EqNoPop", "SpareOp275", "SpareOp276", "LogtestNoPop",
+    // 0o300 - 0o307
+    "Add", "Sub", "32BitPlus", "32BitDifference", "AddBignumStep", "SubBignumStep", "MultiplyBignumStep", "DivideBignumStep",
+    // 0o310 - 0o317
+    "Aset1", "AllocateListBlock", "Aref1", "Aloc1", "StoreArrayLeader", "AllocateStructureBlock", "ArrayLeader", "AlocLeader",
+    // 0o320 - 0o327
+    "PopInstanceVar", "MovemInstanceVar", "PopInstanceVarOrdered", "MovemInstanceVarOrdered", "InstanceRef", "InstanceSet", "InstanceLoc", "SetTag",
+    // 0o330 - 0o337
+    "SpareOp330", "UnsignedLessp", "SpareOp332", "SpareOp333", "SpareOp334", "UnsignedLesspNoPop", "SpareOp336", "SpareOp337",
+    // 0o340 - 0o347
+    "Pop", "Movem", "MergeCdrNoPop", "SpareOp343", "SpareOp344", "SpareOp345", "SpareOp346", "SpareOp347",
+    // 0o350 - 0o357
+    "FastAref1", "FastAset1", "StackBltAddress", "SpareOp353", "SpareOp354", "SpareOp355", "SpareOp356", "SpareOp357",
+    // 0o360 - 0o367
+    "SpareOp360", "SpareOp361", "SpareOp362", "SpareOp363", "SpareOp364", "SpareOp365", "SpareOp366", "SpareOp367",
+    // 0o370 - 0o377
+    "Dpb", "CharDpb", "PDpb", "PTagDpb", "SpareOp374", "LoopIncrementTosLessThan", "CatchOpen", "SpareOp377",
 ];
 
 /// Format an 18-bit halfword instruction into human-readable assembly mnemonics.
 pub fn format_halfword(inst: HalfwordInstruction) -> String {
-    let raw = inst.raw;
-    let inst_10 = raw >> 8;
-    let operand = (raw & 0xFF) as u8;
+    use ivory_core::instruction::AddressingMode;
 
-    let op_idx = (inst_10 >> 2) as usize;
-    let mode_idx = inst_10 & 0x3;
+    let op_idx = inst.opcode as usize;
+    let name = INSTRUCTION_NAMES.get(op_idx).copied().unwrap_or("UnknownOp");
 
-    let name = if op_idx < INSTRUCTION_NAMES.len() {
-        INSTRUCTION_NAMES[op_idx]
+    let operand_str = if ivory_core::instruction::is_branch_opcode(inst.opcode) {
+        format!("DEST[{:+}]", inst.branch_displacement())
     } else {
-        "UnknownOp"
-    };
-
-    let operand_str = match mode_idx {
-        0 => format!("FP[{:#04x}]", operand),
-        1 => format!("LP[{:#04x}]", operand),
-        2 => {
-            if operand == 0 {
-                "POP".to_string()
-            } else {
-                format!("SP[{:+}]", (operand as i32) - 255)
+        match inst.mode {
+            AddressingMode::FP => format!("FP[{:#04x}]", inst.offset),
+            AddressingMode::LP => format!("LP[{:#04x}]", inst.offset),
+            AddressingMode::SP => {
+                if inst.offset == 0 {
+                    "POP".to_string()
+                } else {
+                    format!("SP[{:+}]", (inst.offset as i32) - 255)
+                }
             }
+            AddressingMode::Immediate => format!("IMM[{:#04x}]", inst.offset),
         }
-        3 => {
-            if name.starts_with("Branch") || name == "LoopDecrementTos" {
-                let disp = ((raw as i32) << 22) >> 22; // 10-bit sign extend
-                format!("DEST[{:+}]", disp)
-            } else {
-                format!("IMM[{:#04x}]", operand)
-            }
-        }
-        _ => unreachable!(),
     };
 
     format!("{name:<24} {operand_str}")
