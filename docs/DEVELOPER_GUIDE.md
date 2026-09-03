@@ -315,7 +315,62 @@ nix develop --command cargo run --bin xl1200-emu -- --macivory --restore state.j
 
 ---
 
-## 8. Status & Next Milestones
+## 8. Symbolics Distribution Tape Architecture (`ivory-tape`)
+
+Distribution tapes in Genera (such as `og2/DISTRIBUTION/OG2_SOURCE_DIST.TAPE;1` and `lispm-*.reel-1` files) use the **Embedded Length Stream** protocol designed to package multi-file distributions with full file system attributes, metadata, and optional LZW compression across tape reels.
+
+### 8.1 Stream Framing (`stream.rs`)
+The stream begins with a textual sentinel:
+```text
+EMBEDDED-LENGTH-STREAM VERSION 1\r
+END\r
+```
+(Version 2 adds backspaceable bidirectional record pointers for tape drive rewinding).
+
+The stream consists of 4-byte ASCII keywords:
+- `FILE <name>\r`: Record header defining the entry name (e.g. `Files on this tape`, ` ATTRIBUTES-File <pathname>`, ` File <pathname>`).
+- `BLOK<length>`: Data block. In Version 1, followed by 12 ASCII decimal digits representing block length in bytes (`BLOK000000004096`). Files can span hundreds of contiguous `BLOK` records. In Version 2, followed by 10-digit length and 10-digit back-pointer.
+- `EOF `: Marks end-of-file for the current `FILE` entry.
+- `EOV `: End-of-volume sentinel marking tape completion.
+
+### 8.2 Attribute Metadata (`attribute.rs`)
+For each file on tape, a pair of records is emitted:
+1. `ATTRIBUTES-File <pathname>`: Contains a Lisp structure `#S(DIS:FILE-ATTRIBUTE-INFO-V-1 ...)`.
+   - `:COMPRESSION`: `:SYMBOLICS`, `:UNIX`, or `NIL`.
+   - `:ELEMENT-TYPE`: `CHARACTER`, `(LISP:UNSIGNED-BYTE 16)`, `(LISP:UNSIGNED-BYTE 8)`.
+   - `:LENGTH-IN-BYTES`: Uncompressed byte/word count.
+   - `:CREATION-DATE`: Universal time (seconds since 1900-01-01 00:00:00 GMT). Unix epoch offset is 2,208,988,800 seconds.
+   - `:AUTHOR`: Author username.
+2. `File <pathname>`: Contains the raw or compressed file payload.
+
+### 8.3 Symbolics LZW Decompression (`lzw.rs`)
+Compressed files begin with a 30-byte preamble:
+- Magic bytes: `0x55, 0xAA, 0x54, 0xA8, 0x8D` (`U\xaaT\xa8\r`).
+- Followed by major/minor versions, length, code size bounds (typically 9 to 16 bits), flags (`create-reset-code`, `flush-buffer-on-code-size-changes`), and counted strings (`checksum-algorithm`, `element-type`).
+- **LZW Algorithm Invariants**:
+  - Codes are packed LSB-first into 8-code blocks spanning `nbits` bytes (e.g., 9 bytes = 8 codes of 9 bits).
+  - Code `256` is table reset. Next free code resets to `257`, code size resets to 9 bits.
+  - When next code reaches `1 << nbits`, code size increases by 1 bit. Remaining codes in the current 8-code block are discarded to match the Unix `compress` / Symbolics buffer flush behavior.
+  - Genera control characters in `CHARACTER` files are translated: `0x8D` (Return) -> `0x0A` (`\n`), `0x89` (Tab) -> `0x09` (`\t`), `0x8C` (Page) -> `0x0C` (`\f`).
+
+### 8.4 `ivory-tape` CLI Commands
+```bash
+# Display tape archive info and TOC banner
+nix develop --command cargo run --bin ivory-tape -- info og2/DISTRIBUTION/OG2_SOURCE_DIST.TAPE;1
+
+# List files with detailed metadata
+nix develop --command cargo run --bin ivory-tape -- list -l --filter "*MAILER*" og2/DISTRIBUTION/OG2_SOURCE_DIST.TAPE;1
+
+# Extract files matching Genera SCT directory structure
+nix develop --command cargo run --bin ivory-tape -- extract og2/DISTRIBUTION/OG2_SOURCE_DIST.TAPE;1 -o ./extracted
+
+# Dump a single file to stdout
+nix develop --command cargo run --bin ivory-tape -- cat og2/DISTRIBUTION/OG2_SOURCE_DIST.TAPE;1 "SYS:SITE;NOTICE.TEXT.119"
+```
+
+---
+
+## 9. Status & Next Milestones
 
 ### Implemented & Verified
 - [x] 40-bit tagged word operations (`Word`, `DataType`, `CdrCode`, `Address`, `Pc`).
@@ -331,6 +386,7 @@ nix develop --command cargo run --bin xl1200-emu -- --macivory --restore state.j
 - [x] SDL3 Cold Load Console GUI (80x24 terminal, phosphor palette, 8 Run Lights indicators).
 - [x] Automated nested Xephyr server management with clean RAII lifecycle.
 - [x] JSON state snapshot capture and restore.
+- [x] Symbolics Genera distribution tape unpacking tool (`ivory-tape`) with bit-exact LZW decompression, metadata parsing, and SCT tree restoration.
 
 ### Next Implementation Milestones
 1. **Interactive Cold Load Stream Interaction**: Connect terminal keyboard input queue to advance through FEP prompt commands.
