@@ -1,0 +1,59 @@
+# Agent Guidelines & Repository Conventions
+
+This document defines standard conventions, development workflows, architectural context, and logging practices for AI agents working in this repository.
+
+---
+
+## 1. Worklog Documentation Convention
+
+Whenever an agent completes a work session, milestone, or significant investigation:
+
+1. **Create a worklog file**:
+   - Save to: `.agents/worklog/<YYYY-MM-DDTHH-MM-SS.md>` (using current local timestamp).
+2. **Contents of worklog**:
+   - **Timestamp & Author/Agent Profile**
+   - **Objectives & Context**: What was requested and what problems were tackled.
+   - **Agent Thoughts & Analysis**: Internal reasoning, architectural considerations, alternative approaches evaluated, and insights uncovered.
+   - **Changes & Artifacts Created**: Files added, modified, or reorganized.
+   - **Validation & Verification**: Build commands run, test results, and command outputs.
+   - **Next Steps & Open Questions**: Unresolved issues, next milestones, and recommended future tasks.
+3. **Commit the worklog** along with the corresponding code/docs using Jujutsu (`jj`).
+
+---
+
+## 2. Version Control (Jujutsu / jj) Rules
+
+- **Always add `--no-pager`**: Run all Jujutsu commands with `--no-pager` (e.g. `jj status --no-pager`, `jj log --no-pager`, `jj diff --no-pager`).
+- **`jj commit` behavior**: Running `jj commit` automatically creates a new empty working copy change (`@`).
+- **Large binary files**: The repository snapshot limit (`snapshot.max-new-file-size`) is configured to accommodate recovered documentation PDFs and ROM dumps.
+- **Git interoperability**: The repo is backed by Git (`jj git init`). All `jj` commits update the Git backend.
+
+---
+
+## 3. Development Environment & NixOS Tooling
+
+- **Nix DevShell**: Always use `nix develop` (or direnv `direnv allow`) when compiling or running Rust tooling:
+  ```bash
+  nix develop --command cargo build --workspace
+  nix develop --command cargo test
+  nix develop --command cargo run --bin ivory-disasm -- <args>
+  nix develop --command cargo run --bin xl1200-emu -- <args>
+  ```
+- **Nix package search**: Use `nh search <package name>` to quickly locate NixOS packages if additional tools are needed.
+
+---
+
+## 4. Architectural Primer: Hardware Ivory vs VLM
+
+When reverse engineering and implementing the emulator:
+- **Ivory Architecture**: 40-bit tagged words (2-bit CDR code, 6-bit DTP tag, 32-bit payload). Instructions are packed 2 per word (18-bit halfwords: 10-bit opcode, 8-bit operand/mode).
+- **Physical XL1200 Hardware (Ivory Rev 0–4)**:
+  - **Paging**: **256 words per page** (bits `<7:0>` offset within page). Address translation uses the Page Hash Table (PHT) and hardware map cache.
+  - **Booting**: Physical Front End Processor (FEP) boot PROMs (`115988` + `115989`, 128 KiB total) mapped at octal `777400000`–`777577777` (65,536 words).
+  - **CPU Reset Vector**: Octal **`777400100`** (Even phase).
+  - **FEP Communication Area**: Physical memory octal `001011000`–`001011004`.
+- **OpenGenera VLM (`linux-vlm/`, Ivory Rev 5)**:
+  - Software port targeting 64-bit Unix hosts (DEC Alpha OSF/1 and Linux x86_64).
+  - Uses **8,192 words per page** matching host VM paging.
+  - Bypasses physical boot PROMs and boots directly from `.vlmf` world images.
+  - Macroinstruction set opcodes are broadly identical and can be referenced from `linux-vlm/translator/xtranslat.lisp` and `linux-vlm/alpha-emulator/`.
