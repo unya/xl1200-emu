@@ -67,3 +67,13 @@ Upon hardware reset / cold power-on:
 1. Ivory CPU initializes internal registers.
 2. Program Counter (PC) is loaded with address **`0o777400100`** (Even phase).
 3. Instruction fetch starts directly from the boot ROM mapping at `0o777400100`.
+
+---
+
+## Detailed Architectural Specifications
+
+For comprehensive subsystem references extracted and analyzed from the official Symbolics technical specifications:
+- [Internal Hardware Registers (`docs/internal-registers.md`)](file:///home/pl/projects/ivory/docs/internal-registers.md): Complete 80+ register map, control register bitfields, BARs, and GC oldspace registers.
+- [Paging & Memory Architecture (`docs/paging-system.md`)](file:///home/pl/projects/ivory/docs/paging-system.md): 4 GW address space, 256-word page mapping, Page Hash Table (PHT) structure, hashbox algorithm, and hardware vs. VLM differences.
+- [Macroinstruction Set Lexicon (`docs/instruction-set-lexicon.md`)](file:///home/pl/projects/ivory/docs/instruction-set-lexicon.md): Full categorization of all Ivory instructions, opcodes, addressing modes, and stack semantics.
+
