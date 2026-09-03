@@ -282,6 +282,7 @@ nix develop --command cargo test
 - **Always pass `--no-pager`**: e.g., `jj status --no-pager`, `jj diff --no-pager`, `jj log --no-pager`.
 - **Commit Behavior**: `jj commit -m "..." --no-pager` automatically creates a new empty working copy change (`@`).
 - **Worklogs**: Every completed session must create a worklog in `.agents/worklog/<YYYY-MM-DDTHH-MM-SS.md>` and commit it.
+- **Task Tracking (`.agents/todos/`)**: Concrete roadmap tasks, features, and multi-session todos are documented in `.agents/todos/<slug-title>.md`.
 
 ### 7.3 Emulator CLI Quickstart Reference
 

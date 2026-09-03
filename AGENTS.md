@@ -25,7 +25,31 @@ Whenever an agent completes a work session, milestone, or significant investigat
 
 ---
 
-## 2. Version Control (Jujutsu / jj) Rules
+## 2. Task & Todo Tracking Convention (`.agents/todos/`)
+
+Tasks, features, research investigations, and refactors that span across sessions or represent pending roadmap items are tracked as individual markdown files in `.agents/todos/`:
+
+1. **File Path & Naming**:
+   - Save to: `.agents/todos/<slug-title>.md` (kebab-case, e.g. `.agents/todos/fep-keyboard-stream-interaction.md`).
+2. **File Structure**:
+   - **Title**: `# <Task Title>`
+   - **Metadata Table**:
+     - `Status`: `planned` | `in-progress` | `completed` | `blocked` | `deferred`
+     - `Priority`: `P0` (critical/blocking) | `P1` (high) | `P2` (medium) | `P3` (backlog)
+     - `Area`: `cpu` | `life-support` | `disk` | `network` | `gui` | `rom` | `disasm`
+     - `Dependencies`: References to other todos or architectural prerequisites
+   - **Context & Motivation**: Background problem statement and architectural necessity.
+   - **Technical Design & Implementation Details**: Exact opcodes, structures, memory addresses, crates/modules to touch, and algorithms.
+   - **Validation Criteria**: Automated test commands, CLI invocation steps, and expected behaviors.
+   - **Progress Notes / Updates**: Chronological updates as progress is made or blockers arise.
+3. **Lifecycle & Updates**:
+   - When starting work on a todo, update `Status: in-progress`.
+   - When completing a todo, update `Status: completed`, document completion details under Progress Notes, and commit via `jj`.
+   - Never delete completed todo files; keep them as a permanent audit trail of implemented features.
+
+---
+
+## 3. Version Control (Jujutsu / jj) Rules
 
 - **Always add `--no-pager`**: Run all Jujutsu commands with `--no-pager` (e.g. `jj status --no-pager`, `jj log --no-pager`, `jj diff --no-pager`).
 - **`jj commit` behavior**: Running `jj commit` automatically creates a new empty working copy change (`@`).
@@ -34,7 +58,7 @@ Whenever an agent completes a work session, milestone, or significant investigat
 
 ---
 
-## 3. Development Environment & NixOS Tooling
+## 4. Development Environment & NixOS Tooling
 
 - **Nix DevShell**: Always use `nix develop` (or direnv `direnv allow`) when compiling or running Rust tooling:
   ```bash
@@ -48,7 +72,7 @@ Whenever an agent completes a work session, milestone, or significant investigat
 
 ---
 
-## 4. Architectural Primer: Hardware Ivory vs VLM
+## 5. Architectural Primer: Hardware Ivory vs VLM
 
 When reverse engineering and implementing the emulator:
 - **Ivory Architecture**: 40-bit tagged words (2-bit CDR code, 6-bit DTP tag, 32-bit payload). Instructions are packed 2 per word (18-bit halfwords: 10-bit opcode, 8-bit operand/mode).
@@ -84,7 +108,7 @@ When reverse engineering and implementing the emulator:
 
 ---
 
-## 5. Antigravity Agent Tooling Rules
+## 6. Antigravity Agent Tooling Rules
 
 - **`write_to_file` Artifact Metadata**:
   - `ArtifactMetadata` is strictly intended for artifacts located in the brain directory (`<appDataDir>/brain/<conversation-id>/`).
