@@ -62,3 +62,27 @@ When reverse engineering and implementing the emulator:
   - Uses **8,192 words per page** matching host VM paging.
   - Bypasses physical boot PROMs and boots directly from `.vlmf` world images.
   - Macroinstruction set opcodes are broadly identical and can be referenced from `linux-vlm/translator/xtranslat.lisp` and `linux-vlm/alpha-emulator/`.
+- **Instruction Decoding & Execution Invariants**:
+  - **Fullword vs. Packed Halfword Instructions**:
+    - Tags `0o60..=0o77` are **Packed Instructions** (two 18-bit halfwords per word: Even in `<17:0>`, Odd in `<35:18>`).
+    - Tags `< 0o60` are **Fullword Instructions / Literals**:
+      - `0o50..=0o57`: `CallCompiledEven`, `CallCompiledOdd`, `CallIndirect`, `CallGeneric`, and prefetch variants. The CPU pushes a call frame header (`ret_pc`, `old_fp`, `old_lp`) and jumps to the target entry point.
+      - Other tags `< 0o60` (`Fixnum`, `Symbol`, `Locative`, `Nil`, etc.): Immediate constant pushes. The CPU pushes the full 40-bit word directly to TOS and advances sequentially by 1 word (`PC.address += 1`, `Phase::Even`).
+  - **Instruction Sequencing & `CdrCode::Jump`**:
+    - In `xtranslat.lisp`, when an instruction word has `CdrCode::Jump` (`11_2` = 3), the word contains **only a single Even instruction**. Sequential execution advances directly to `PC.address + 1` in `Phase::Even`, bypassing any Odd phase padding or metadata.
+    - CDR code 1 (`CDR-NIL`) marks non-executable function trailers / debug metadata.
+  - **FEP Boot ROM Virtual Addressing**:
+    - Pointers to Boot ROM routines use high bits `0x00F8` or `0x0500`. The lower 19 bits (`& 0x7FFFF`) represent the word offset relative to `BOOT_ROM_START` (`0o777400000`).
+  - **MacIvory Driver & Kernel Split**:
+    - `Device-PROM` (`IFEP promE`, 17,120 words) contains MacIvory device drivers.
+    - `IFEP-Kernel` (`IFEP promH`, 49,019 words) contains the full FEP operating system kernel.
+    - Kernel words beyond the 17,120-word boundary are mapped into RAM above `BOOT_ROM_START`, enabling cross-module execution between the PROM drivers and the FEP kernel.
+
+---
+
+## 5. Antigravity Agent Tooling Rules
+
+- **`write_to_file` Artifact Metadata**:
+  - `ArtifactMetadata` is strictly intended for artifacts located in the brain directory (`<appDataDir>/brain/<conversation-id>/`).
+  - When creating or modifying project files in the workspace (such as `.agents/worklog/`), do not pass `ArtifactMetadata` to `write_to_file` as it causes path validation errors. Use standard file writing or shell commands instead.
+
