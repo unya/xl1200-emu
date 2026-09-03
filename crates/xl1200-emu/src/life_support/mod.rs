@@ -166,6 +166,12 @@ impl LifeSupportManager {
             if let Ok(rom) = ivory_rom::RomImage::from_dump_file(kp) {
                 tracing::info!("Loaded {} words from kernel image {}", rom.words().len(), kp.display());
                 kernel_rom_words = rom.words().to_vec();
+                for (i, &word) in kernel_rom_words.iter().enumerate() {
+                    let addr = Address::BOOT_ROM_START + (i as u32);
+                    if i >= bus.rom.word_count() {
+                        bus.write_word_ram(addr, word);
+                    }
+                }
             }
         }
 

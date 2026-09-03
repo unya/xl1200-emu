@@ -11,6 +11,7 @@ use crate::trace::ExecutionTracer;
 use anyhow::{Context, Result};
 use ivory_core::address::Address;
 use ivory_core::cpu::Phase;
+use ivory_core::instruction::HalfwordInstruction;
 use ivory_core::types::{CdrCode, DataType, Word};
 use ivory_disasm::disassemble_word;
 use rustyline::error::ReadlineError;
@@ -33,7 +34,7 @@ impl Debugger {
     /// Create a new debugger instance with the given bus and default history file.
     pub fn new(bus: SystemBus) -> Self {
         let mut cpu = IvoryCpu::new();
-        cpu.reset();
+        cpu.reset_with_bus(&bus);
 
         let history_path = std::env::var("HOME")
             .ok()
@@ -97,9 +98,13 @@ impl Debugger {
         let pc_before = self.cpu.state.pc;
         let word = self.bus.read_word(pc_before.address);
 
-        let (inst, _) = match pc_before.phase {
-            Phase::Even => (word.even_instruction(), Phase::Odd),
-            Phase::Odd => (word.odd_instruction(), Phase::Even),
+        let (inst, _) = if word.tag_bits() < 0o60 {
+            (HalfwordInstruction::from_raw(0), Phase::Even)
+        } else {
+            match pc_before.phase {
+                Phase::Even => (word.even_instruction(), if word.cdr() == CdrCode::Jump { Phase::Even } else { Phase::Odd }),
+                Phase::Odd => (word.odd_instruction(), Phase::Even),
+            }
         };
 
         // Trace execution if enabled
@@ -476,7 +481,7 @@ impl Debugger {
                         }
 
                         "reset" => {
-                            self.cpu.reset();
+                            self.cpu.reset_with_bus(&self.bus);
                             println!("[*] CPU reset to boot vector: {}", self.cpu.state.pc);
                         }
 

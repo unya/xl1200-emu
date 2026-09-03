@@ -76,10 +76,21 @@ impl ExecutionTracer {
             return;
         }
 
-        let mnemonic = format_halfword(inst);
+        let (inst_str, mnemonic) = if word.tag_bits() < 0o60 {
+            let desc = match word.tag() {
+                ivory_core::types::DataType::CallCompiledEven | ivory_core::types::DataType::CallCompiledEvenPrefetch => format!("CallCompiledEven target={:#011o}", word.data()),
+                ivory_core::types::DataType::CallCompiledOdd | ivory_core::types::DataType::CallCompiledOddPrefetch => format!("CallCompiledOdd target={:#011o}", word.data()),
+                ivory_core::types::DataType::CallIndirect | ivory_core::types::DataType::IndirectPrefetch => format!("CallIndirect target={:#011o}", word.data()),
+                ivory_core::types::DataType::CallGeneric | ivory_core::types::DataType::GenericPrefetch => format!("CallGeneric target={:#011o}", word.data()),
+                _ => format!("PushConstant {}", word),
+            };
+            ("FULLWORD".to_string(), desc)
+        } else {
+            (format!("{:#06o}", inst.raw), format_halfword(inst))
+        };
+
         let log_entry = format!(
-            "[CYCLE {cycle:08}] PC={pc} [Word: {word}, Inst: {:#06o}]\n  OP:    {mnemonic}\n  STATE: SP={sp} FP={fp} LP={lp} TOS={tos}\n",
-            inst.raw
+            "[CYCLE {cycle:08}] PC={pc} [Word: {word}, Inst: {inst_str}]\n  OP:    {mnemonic}\n  STATE: SP={sp} FP={fp} LP={lp} TOS={tos}\n"
         );
 
         if self.echo_stdout {
@@ -109,7 +120,7 @@ mod tests {
         tracer.set_file(&tmp_path).expect("Trace file must create");
 
         let pc = Pc::new(Address::RESET_PC, Phase::Even);
-        let word = Word::new(CdrCode::Next, DataType::CompiledFunction, 0x12345);
+        let word = Word::new(CdrCode::Next, DataType::PackedInstruction(0o60), 0x12345);
         let inst = HalfwordInstruction::from_raw(0o0000); // Car FP[0]
         let tos = Word::new(CdrCode::Next, DataType::Fixnum, 100);
 
