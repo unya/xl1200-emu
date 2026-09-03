@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use ivory_core::address::Address;
 use ivory_core::types::{CdrCode, DataType, Word};
 use crate::bus::SystemBus;
+use crate::gui::TerminalState;
 use crate::life_support::comm_area::{to_emb_ptr, NULL_EMB_PTR};
 use crate::life_support::queue::EmbQueue;
 
@@ -54,6 +55,7 @@ pub struct ColdLoadChannel {
     pub keyboard_queue: EmbQueue,
     pub display_queue: EmbQueue,
     pub pending_keys: VecDeque<char>,
+    pub terminal: TerminalState,
     pub print_to_stdout: bool,
 }
 
@@ -92,6 +94,7 @@ impl ColdLoadChannel {
             keyboard_queue,
             display_queue,
             pending_keys: VecDeque::new(),
+            terminal: TerminalState::new(),
             print_to_stdout: true,
         }
     }
@@ -121,6 +124,7 @@ impl ColdLoadChannel {
             match opcode {
                 ColdLoadOpcode::DrawChar => {
                     let ch = (arg & 0xFF) as u8 as char;
+                    self.terminal.draw_char(ch);
                     if self.print_to_stdout {
                         print!("{ch}");
                         use std::io::Write;
@@ -128,20 +132,31 @@ impl ColdLoadChannel {
                     }
                 }
                 ColdLoadOpcode::SetCursorpos => {
-                    let _x = (arg >> 8) & 0xFF;
-                    let _y = arg & 0xFF;
+                    let x = ((arg >> 8) & 0xFF) as usize;
+                    let y = (arg & 0xFF) as usize;
+                    self.terminal.set_cursor(x, y);
                 }
                 ColdLoadOpcode::ClearRestOfLine => {
+                    self.terminal.clear_rest_of_line();
                     if self.print_to_stdout {
                         print!("\x1b[K");
                     }
                 }
                 ColdLoadOpcode::ClearRestOfWindow => {
+                    self.terminal.clear_rest_of_window();
                     if self.print_to_stdout {
                         print!("\x1b[J");
                     }
                 }
+                ColdLoadOpcode::LozengedChar => {
+                    let ch = (arg & 0xFF) as u8 as char;
+                    self.terminal.draw_lozenged_char(ch);
+                    if self.print_to_stdout {
+                        print!("[{ch}]");
+                    }
+                }
                 ColdLoadOpcode::Beep => {
+                    self.terminal.beep();
                     if self.print_to_stdout {
                         print!("\x07");
                     }

@@ -80,8 +80,24 @@ pub mod slot {
     pub const STOP_REQUEST: u32 = 38;
     pub const FEP_STATUS: u32 = 39;
     pub const RESTART_APPLICATIONS: u32 = 40;
+    pub const CONSOLE_CHANNEL: u32 = 41;
     pub const BASE_REGISTER: u32 = 42;
     pub const HOST_OS_VERSION: u32 = 43;
+}
+
+/// Octal physical address of the FEP Communication Area (0o001010000).
+pub const FEP_COMM_AREA_ADDRESS: u32 = 0o001010000;
+
+/// Initialize the FEP Communication Area in shared memory.
+pub fn initialize_fep_comm_area(bus: &mut SystemBus, system_type: SystemType) {
+    let base = Address(FEP_COMM_AREA_ADDRESS);
+    for i in 0..256 {
+        bus.write_word(base + i, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+    }
+    // FEPCommArea slots from FEPComm.h
+    bus.write_word(base + 0, Word::new(CdrCode::Next, DataType::Fixnum, 330)); // fepVersionNumber
+    bus.write_word(base + 1, Word::new(CdrCode::Next, DataType::Fixnum, system_type as u32));
+    bus.write_word(base + 2, Word::new(CdrCode::Next, DataType::Fixnum, 1)); // fepStartup = 1
 }
 
 /// Reset Request codes from embed.h

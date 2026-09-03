@@ -5,7 +5,7 @@ use clap::Parser;
 use ivory_core::address::Address;
 use ivory_rom::RomImage;
 use std::path::PathBuf;
-use xl1200_emu::{Debugger, EmulatorSnapshot, HostPersonality, LifeSupportManager, SystemBus};
+use xl1200_emu::{Debugger, EmulatorSnapshot, HostPersonality, LifeSupportManager, SystemBus, XephyrServer};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Symbolics XL1200 Hardware Emulator & Interactive Debugger")]
@@ -37,6 +37,22 @@ struct Args {
     /// Path to host filesystem root directory (for EmbHostFileChannel)
     #[arg(long)]
     hostfs: Option<PathBuf>,
+
+    /// Enable SDL3 graphical Cold Load Console window
+    #[arg(long)]
+    gui: bool,
+
+    /// Force headless mode (disable SDL3 graphical window)
+    #[arg(long)]
+    no_gui: bool,
+
+    /// Automatically spawn an isolated nested Xephyr X11 server on :DISPLAY (default :1)
+    #[arg(long)]
+    xephyr: Option<Option<String>>,
+
+    /// X11 display number for the Console Channel (default 0, or matches Xephyr)
+    #[arg(long)]
+    x11_display: Option<u32>,
 
     /// Number of instruction halfwords to step in batch mode
     #[arg(short = 's', long, default_value = "16")]
@@ -105,6 +121,26 @@ fn main() -> Result<()> {
     };
     println!("[*] Platform Model: {model_str}");
 
+    // Handle nested Xephyr server if requested
+    let mut _xephyr_guard: Option<XephyrServer> = None;
+    let mut x11_display_num = args.x11_display.unwrap_or(0);
+
+    if let Some(disp_opt) = &args.xephyr {
+        let disp_str = disp_opt.as_deref().unwrap_or(":1");
+        let parsed_num: u32 = disp_str.trim_start_matches(':').parse().unwrap_or(1);
+        x11_display_num = parsed_num;
+        println!("[*] Launching automated nested Xephyr X11 server on :{}...", x11_display_num);
+        match XephyrServer::start(x11_display_num, "1280x1024x24") {
+            Ok(server) => {
+                println!("[*] Nested Xephyr server active and listening on :{}", x11_display_num);
+                _xephyr_guard = Some(server);
+            }
+            Err(e) => {
+                eprintln!("[!] Warning: Could not start Xephyr: {}", e);
+            }
+        }
+    }
+
     println!("[*] Loading Boot ROM from: {}", rom_path.display());
     let rom = RomImage::from_dump_file(&rom_path)
         .context(format!("Failed to load boot ROM image from {}", rom_path.display()))?;
@@ -138,10 +174,12 @@ fn main() -> Result<()> {
             kernel_path.map(|p| p.as_path()),
             args.disk.as_deref(),
             args.hostfs.as_deref(),
+            x11_display_num,
         );
         println!("[*] Embedded Life-Support ({:?}) initialized at embCommunicationArea: 0o001011000", personality);
-        println!("[*] Virtual device channels: ColdLoad, Disk, HostFile, Network, SCSI, RPC linked in channel_table");
+        println!("[*] Virtual device channels: ColdLoad, Console/X11, Disk, HostFile, Network, SCSI, RPC linked in channel_table");
         println!("[*] BootROM communications area initialized at: 0o777400000");
+        println!("[*] FEP communications area initialized at: 0o001010000");
         dbg.life_support = Some(ls);
     }
 
@@ -173,12 +211,63 @@ fn main() -> Result<()> {
         println!("[*] State restored: cycle={}, PC={}", dbg.cpu.state.cycle_count, dbg.cpu.state.pc);
     }
 
+    // Graphical SDL3 Cold Load Console setup
+    let enable_gui = args.gui && !args.no_gui;
+    #[cfg(feature = "gui")]
+    let mut gui_window = if enable_gui {
+        let win_title = if is_ux1200 {
+            "Symbolics UX1200 (Solstice) - Cold Load Console"
+        } else if is_macivory {
+            "Symbolics MacIvory - Cold Load Console"
+        } else {
+            "Symbolics XL1200 - Console"
+        };
+        match xl1200_emu::gui::SdlConsoleWindow::new(win_title) {
+            Ok(win) => {
+                println!("[*] SDL3 Cold Load Console window opened: 80x24 terminal + Run Lights");
+                Some(win)
+            }
+            Err(e) => {
+                eprintln!("[!] Warning: Failed to open SDL3 window ({}), falling back to headless.", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     if args.interactive {
         println!("\n[*] Entering interactive debugger REPL. Type 'help' for commands.");
         dbg.run_interactive()?;
     } else {
         println!("\n[*] Running batch mode: stepping {} halfword instructions:", args.steps);
-        dbg.step_n(args.steps).map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..args.steps {
+            #[cfg(feature = "gui")]
+            if let Some(ref mut win) = gui_window {
+                let (keys, quit) = win.poll_events();
+                if quit {
+                    println!("[*] Console window closed, ending batch execution.");
+                    break;
+                }
+                if let Some(ref mut ls) = dbg.life_support {
+                    for k in keys {
+                        ls.cold_load.inject_keystroke(k);
+                    }
+                    let _ = win.render(&ls.cold_load.terminal);
+                }
+            }
+            let hit_bp = dbg.step_instruction().map_err(|e| anyhow::anyhow!(e))?;
+            if hit_bp {
+                println!("[*] Breakpoint hit at: {}", dbg.cpu.state.pc.address);
+                break;
+            }
+        }
+        #[cfg(feature = "gui")]
+        if let Some(ref mut win) = gui_window {
+            if let Some(ref ls) = dbg.life_support {
+                let _ = win.render(&ls.cold_load.terminal);
+            }
+        }
         println!("\n[*] Batch stepping complete. Final cycle count: {}", dbg.cpu.state.cycle_count);
     }
 
