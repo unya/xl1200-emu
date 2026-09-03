@@ -192,6 +192,24 @@ pub struct SymbolEntry {
     pub name: String,
 }
 
+/// Extracted ASCII string with location information.
+#[derive(Debug, Clone)]
+pub struct StringEntry {
+    pub word_index: usize,
+    pub address: Address,
+    pub text: String,
+    pub tag: DataType,
+}
+
+/// A search match inside the ROM.
+#[derive(Debug, Clone)]
+pub struct SearchMatch {
+    pub word_index: usize,
+    pub address: Address,
+    pub match_type: &'static str,
+    pub description: String,
+}
+
 /// Extract all symbol names and strings from the boot ROM.
 pub fn extract_symbols(rom: &RomImage) -> Vec<SymbolEntry> {
     let mut symbols = Vec::new();
@@ -202,7 +220,7 @@ pub fn extract_symbols(rom: &RomImage) -> Vec<SymbolEntry> {
         if w.tag() == DataType::HeaderI {
             let mut chars = Vec::new();
             for &b in &w.data().to_be_bytes() {
-                if b >= 32 && b <= 126 {
+                if (32..=126).contains(&b) {
                     chars.push(b as char);
                 }
             }
@@ -216,7 +234,7 @@ pub fn extract_symbols(rom: &RomImage) -> Vec<SymbolEntry> {
                     break;
                 }
                 for &b in &next_w.data().to_be_bytes() {
-                    if b >= 32 && b <= 126 {
+                    if (32..=126).contains(&b) {
                         chars.push(b as char);
                     } else if b == 0 {
                         break;
@@ -237,6 +255,101 @@ pub fn extract_symbols(rom: &RomImage) -> Vec<SymbolEntry> {
     }
 
     symbols
+}
+
+/// Extract all contiguous ASCII strings from 32-bit payloads across all words.
+pub fn extract_all_strings(rom: &RomImage, min_len: usize) -> Vec<StringEntry> {
+    let mut results = Vec::new();
+    let words = rom.words();
+
+    let mut current_string = String::new();
+    let mut start_idx = 0;
+    let mut start_tag = DataType::Null;
+
+    for (i, &w) in words.iter().enumerate() {
+        let bytes = w.data().to_be_bytes();
+        let tag = w.tag();
+
+        // Check each byte in big-endian 32-bit payload
+        for &b in &bytes {
+            if (32..=126).contains(&b) {
+                if current_string.is_empty() {
+                    start_idx = i;
+                    start_tag = tag;
+                }
+                current_string.push(b as char);
+            } else {
+                if current_string.len() >= min_len {
+                    results.push(StringEntry {
+                        word_index: start_idx,
+                        address: Address::BOOT_ROM_START + (start_idx as u32),
+                        text: current_string.clone(),
+                        tag: start_tag,
+                    });
+                }
+                current_string.clear();
+            }
+        }
+    }
+
+    if current_string.len() >= min_len {
+        results.push(StringEntry {
+            word_index: start_idx,
+            address: Address::BOOT_ROM_START + (start_idx as u32),
+            text: current_string,
+            tag: start_tag,
+        });
+    }
+
+    results
+}
+
+/// Search across ROM strings, symbols, and disassembled instructions for a pattern.
+pub fn search_rom(rom: &RomImage, pattern: &str) -> Vec<SearchMatch> {
+    let pat_lower = pattern.to_lowercase();
+    let mut matches = Vec::new();
+
+    // 1. Search extracted strings
+    for s in extract_all_strings(rom, 3) {
+        if s.text.to_lowercase().contains(&pat_lower) {
+            matches.push(SearchMatch {
+                word_index: s.word_index,
+                address: s.address,
+                match_type: "String",
+                description: format!("\"{}\" (Tag: {:?})", s.text, s.tag),
+            });
+        }
+    }
+
+    // 2. Search extracted symbols
+    for sym in extract_symbols(rom) {
+        if sym.name.to_lowercase().contains(&pat_lower) {
+            matches.push(SearchMatch {
+                word_index: sym.word_index,
+                address: sym.address,
+                match_type: "Symbol",
+                description: sym.name,
+            });
+        }
+    }
+
+    // 3. Search disassembled instructions
+    for (i, &w) in rom.words().iter().enumerate() {
+        if w.is_packed_instruction() {
+            let addr = Address::BOOT_ROM_START + (i as u32);
+            let dis = disassemble_word(addr, w);
+            if dis.to_lowercase().contains(&pat_lower) {
+                matches.push(SearchMatch {
+                    word_index: i,
+                    address: addr,
+                    match_type: "Instruction",
+                    description: dis,
+                });
+            }
+        }
+    }
+
+    matches
 }
 
 /// Information about a compiled function found in the ROM.

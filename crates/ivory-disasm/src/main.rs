@@ -42,6 +42,14 @@ struct Args {
     #[arg(long)]
     list_functions: bool,
 
+    /// Dump all continuous ASCII strings from ROM payloads
+    #[arg(long)]
+    strings: bool,
+
+    /// Search across ROM strings, symbols, and instructions for a pattern
+    #[arg(long)]
+    search: Option<String>,
+
     /// Generate complete Markdown documentation report to specified file
     #[arg(long)]
     generate_markdown: Option<PathBuf>,
@@ -94,6 +102,24 @@ fn main() -> Result<()> {
         println!("\n=== Found {} Driver Symbols & Strings ===", symbols.len());
         for s in &symbols {
             println!("  [{:#06x} / {}] {}", s.word_index, s.address, s.name);
+        }
+        return Ok(());
+    }
+
+    if args.strings {
+        let strings = ivory_disasm::extract_all_strings(&rom, 4);
+        println!("\n=== Found {} ASCII Strings (length >= 4) ===", strings.len());
+        for s in &strings {
+            println!("  [{:#06x} / {}] ({:?}) \"{}\"", s.word_index, s.address, s.tag, s.text);
+        }
+        return Ok(());
+    }
+
+    if let Some(pattern) = &args.search {
+        let matches = ivory_disasm::search_rom(&rom, pattern);
+        println!("\n=== Search Results for '{pattern}': {} matches ===", matches.len());
+        for m in &matches {
+            println!("  [{:#06x} / {}] [{}] {}", m.word_index, m.address, m.match_type, m.description);
         }
         return Ok(());
     }

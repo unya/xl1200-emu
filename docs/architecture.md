@@ -78,4 +78,5 @@ For comprehensive subsystem references extracted and analyzed from the official 
 - [Macroinstruction Set Lexicon (`docs/instruction-set-lexicon.md`)](file:///home/pl/projects/ivory/docs/instruction-set-lexicon.md): Full categorization of all Ivory instructions, opcodes, addressing modes, and stack semantics.
 - [Traps & Exception Handling (`docs/traps-and-exceptions.md`)](file:///home/pl/projects/ivory/docs/traps-and-exceptions.md): 512-entry trap vector layout, Pre/Post trap sequences, Extra Stack, memory faults, and sequence breaks.
 - [Function Calling, Message Passing & Stack Groups (`docs/function-calling-and-stacks.md`)](file:///home/pl/projects/ivory/docs/function-calling-and-stacks.md): 4-stack model, control frames, argument matchup, shallow binding stack, Flavors message dispatch, and stack groups.
+- [FEP Boot ROM Netboot & Driver Analysis (`docs/fep-netboot-analysis.md`)](file:///home/pl/projects/ivory/docs/fep-netboot-analysis.md): Exhaustive audit of FEP 3.30 & 3.20 boot PROMs, Two-Stage FEP architecture, and netboot implementation in `loaders.flod`.
 
