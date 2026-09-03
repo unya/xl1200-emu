@@ -50,6 +50,10 @@ struct Args {
     #[arg(long)]
     search: Option<String>,
 
+    /// Compare driver Flavor classes between primary ROM and specified secondary ROM
+    #[arg(long)]
+    diff_drivers: Option<PathBuf>,
+
     /// Generate complete Markdown documentation report to specified file
     #[arg(long)]
     generate_markdown: Option<PathBuf>,
@@ -121,6 +125,72 @@ fn main() -> Result<()> {
         for m in &matches {
             println!("  [{:#06x} / {}] [{}] {}", m.word_index, m.address, m.match_type, m.description);
         }
+        return Ok(());
+    }
+
+    if let Some(other_path) = &args.diff_drivers {
+        let other_rom = RomImage::from_dump_file(other_path)
+            .context(format!("Failed to load secondary ROM from {}", other_path.display()))?;
+
+        let syms1 = ivory_disasm::extract_symbols(&rom);
+        let syms2 = ivory_disasm::extract_symbols(&other_rom);
+
+        // Collect driver class names (starting with 'P', min length 4)
+        use std::collections::BTreeSet;
+        let mut all_names = BTreeSet::new();
+
+        let mut map1 = std::collections::BTreeMap::new();
+        for s in syms1 {
+            let clean = s.name.trim_start_matches('P');
+            if clean.len() >= 3 && clean.chars().all(|c| c.is_ascii_uppercase() || c == '-' || c == '&') {
+                all_names.insert(clean.to_string());
+                map1.insert(clean.to_string(), s.address);
+            }
+        }
+
+        let mut map2 = std::collections::BTreeMap::new();
+        for s in syms2 {
+            let clean = s.name.trim_start_matches('P');
+            if clean.len() >= 3 && clean.chars().all(|c| c.is_ascii_uppercase() || c == '-' || c == '&') {
+                all_names.insert(clean.to_string());
+                map2.insert(clean.to_string(), s.address);
+            }
+        }
+
+        println!("\n=== Comparing Driver Flavor Classes ===");
+        println!("Primary: {} ({} words) | Secondary: {} ({} words)",
+            args.rom.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "default".to_string()),
+            rom.word_count(),
+            other_path.display(),
+            other_rom.word_count()
+        );
+        println!("{:-<95}", "");
+        println!("{:<36} | {:<22} | {:<22} | Status", "Driver Flavor Class", "Primary ROM", "Secondary ROM");
+        println!("{:-<95}", "");
+
+        for name in all_names {
+            let p1 = map1.get(&name);
+            let p2 = map2.get(&name);
+
+            let s1 = match p1 {
+                Some(a) => format!("{}", a),
+                None => "-".to_string(),
+            };
+            let s2 = match p2 {
+                Some(a) => format!("{}", a),
+                None => "-".to_string(),
+            };
+
+            let status = match (p1.is_some(), p2.is_some()) {
+                (true, true) => "Common",
+                (true, false) => "Primary Only",
+                (false, true) => "Secondary Only",
+                _ => unreachable!(),
+            };
+
+            println!("{:<36} | {:<22} | {:<22} | {}", name, s1, s2, status);
+        }
+        println!("{:-<95}", "");
         return Ok(());
     }
 

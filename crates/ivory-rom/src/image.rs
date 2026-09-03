@@ -63,32 +63,28 @@ impl RomImage {
         Self::from_bytes(b88)
     }
 
-    /// Load boot ROM from raw byte vector.
+    /// Load boot ROM or FEP binary from raw byte vector.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, RomError> {
-        let mut rom = Self::empty();
-        let copy_len = bytes.len().min(Self::ROM_BYTE_SIZE);
-        rom.bytes[..copy_len].copy_from_slice(&bytes[..copy_len]);
-
-        // Total 40-bit words stored across 128 KiB: 131072 / 5 = 26214 words
-        let word_count = copy_len / 5;
-        rom.words = Vec::with_capacity(word_count);
+        let byte_len = bytes.len();
+        let word_count = byte_len / 5;
+        let mut words = Vec::with_capacity(word_count);
 
         for i in 0..word_count {
             let offset = i * 5;
-            let b0 = rom.bytes[offset] as u32;
-            let b1 = rom.bytes[offset + 1] as u32;
-            let tag_byte = rom.bytes[offset + 2];
-            let b3 = rom.bytes[offset + 3] as u32;
-            let b4 = rom.bytes[offset + 4] as u32;
+            let b0 = bytes[offset] as u32;
+            let b1 = bytes[offset + 1] as u32;
+            let tag_byte = bytes[offset + 2];
+            let b3 = bytes[offset + 3] as u32;
+            let b4 = bytes[offset + 4] as u32;
 
             let data = (b0 << 24) | (b1 << 16) | (b3 << 8) | b4;
             let cdr = CdrCode::from_bits((tag_byte >> 6) & 0x3);
             let tag = DataType::from_bits(tag_byte & 0x3F);
 
-            rom.words.push(Word::new(cdr, tag, data));
+            words.push(Word::new(cdr, tag, data));
         }
 
-        Ok(rom)
+        Ok(Self { bytes, words })
     }
 
     /// Get reference to raw ROM bytes.
