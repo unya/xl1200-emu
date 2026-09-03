@@ -1,0 +1,15 @@
+# Rust build artifacts
+target/
+
+# Nix & direnv
+.direnv/
+result
+result-*
+
+# Editor & OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store

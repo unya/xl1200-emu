@@ -1,0 +1,19 @@
+[package]
+name = "xl1200-emu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hardware-level emulator for Symbolics XL1200 Lisp machines"
+
+[[bin]]
+name = "xl1200-emu"
+path = "src/main.rs"
+
+[dependencies]
+ivory-core = { path = "../ivory-core" }
+ivory-rom = { path = "../ivory-rom" }
+ivory-disasm = { path = "../ivory-disasm" }
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

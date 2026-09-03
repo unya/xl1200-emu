@@ -1,0 +1,10 @@
+[package]
+name = "ivory-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core types, tagged 40-bit word structures, and instruction definitions for the Symbolics Ivory processor"
+
+[dependencies]
+thiserror.workspace = true
+bitflags.workspace = true
