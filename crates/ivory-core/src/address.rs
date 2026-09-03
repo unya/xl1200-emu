@@ -1,9 +1,10 @@
 //! Memory address representations and memory map constants for Symbolics Ivory / XL1200.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// A 32-bit Ivory memory address (word address).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 pub struct Address(pub u32);
 
 impl Address {

@@ -1,22 +1,50 @@
-//! CLI entrypoint for Symbolics XL1200 hardware emulator.
+//! CLI entrypoint for Symbolics XL1200 hardware emulator & interactive debugger.
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use ivory_core::address::Address;
 use ivory_rom::RomImage;
 use std::path::PathBuf;
-use xl1200_emu::{IvoryCpu, SystemBus};
+use xl1200_emu::{Debugger, EmulatorSnapshot, SystemBus};
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Symbolics XL1200 Hardware Emulator")]
+#[command(author, version, about = "Symbolics XL1200 Hardware Emulator & Interactive Debugger")]
 struct Args {
     /// Path to boot ROM dump file
     #[arg(short, long, default_value = "ivory-fep-roms/fep330/rom.dump")]
     rom: PathBuf,
 
-    /// Number of instruction halfwords to step after reset
+    /// Number of instruction halfwords to step in batch mode
     #[arg(short = 's', long, default_value = "16")]
     steps: usize,
+
+    /// Launch interactive debugger REPL
+    #[arg(short = 'i', long)]
+    interactive: bool,
+
+    /// Restore emulator state from a JSON snapshot file
+    #[arg(long)]
+    restore: Option<PathBuf>,
+
+    /// Save state snapshot on exit or after batch execution
+    #[arg(long)]
+    save_on_exit: Option<PathBuf>,
+
+    /// Enable cycle-by-cycle instruction execution tracing
+    #[arg(short = 't', long)]
+    trace: bool,
+
+    /// Output trace log to file
+    #[arg(long)]
+    trace_file: Option<PathBuf>,
+
+    /// Path to persistent command history file
+    #[arg(long)]
+    history_file: Option<PathBuf>,
+
+    /// Initial breakpoint address(es) (e.g. 0o777400100)
+    #[arg(short = 'b', long, value_delimiter = ',')]
+    breakpoints: Vec<String>,
 }
 
 fn main() -> Result<()> {
@@ -35,21 +63,52 @@ fn main() -> Result<()> {
     println!("[*] Boot ROM mapped at: {} - {}", Address::BOOT_ROM_START, Address::BOOT_ROM_END);
     println!("[*] CPU Reset Vector (0o777400100): {reset_word}");
 
-    let mut bus = SystemBus::new(rom);
-    let mut cpu = IvoryCpu::new();
+    let bus = SystemBus::new(rom);
+    let mut dbg = Debugger::new(bus);
 
-    println!("[*] Triggering hardware CPU reset...");
-    cpu.reset();
-    println!("[*] Initial CPU State: PC={}, SP={}, FP={}", cpu.state.pc, cpu.state.sp, cpu.state.fp);
-
-    println!("\n[*] Stepping {} halfword instructions:", args.steps);
-    for step_num in 1..=args.steps {
-        let pc_before = cpu.state.pc;
-        let word_before = bus.read_word(pc_before.address);
-        cpu.step(&mut bus).map_err(|e| anyhow::anyhow!(e)).context("Error during CPU execution step")?;
-        println!("  Step {step_num:03}: Executed at {pc_before} [{word_before}] -> Next PC: {}", cpu.state.pc);
+    if let Some(hist_path) = args.history_file {
+        dbg.set_history_path(hist_path);
     }
 
-    println!("\n[*] Stepping complete. Final cycle count: {}", cpu.state.cycle_count);
+    if args.trace {
+        dbg.tracer.enabled = true;
+    }
+
+    if let Some(trace_path) = args.trace_file {
+        dbg.tracer.set_file(&trace_path)?;
+        dbg.tracer.enabled = true;
+        println!("[*] Logging CPU execution trace to: {}", trace_path.display());
+    }
+
+    for bp_str in &args.breakpoints {
+        let addr = Debugger::parse_address(bp_str)?;
+        dbg.breakpoints.push(addr);
+        println!("[*] Initial breakpoint set at: {addr}");
+    }
+
+    // If restore snapshot requested, restore it now
+    if let Some(snapshot_path) = &args.restore {
+        println!("[*] Restoring state from snapshot: {}", snapshot_path.display());
+        let snapshot = EmulatorSnapshot::load_from_file(snapshot_path)?;
+        snapshot.restore(&mut dbg.cpu, &mut dbg.bus, &mut dbg.breakpoints);
+        println!("[*] State restored: cycle={}, PC={}", dbg.cpu.state.cycle_count, dbg.cpu.state.pc);
+    }
+
+    if args.interactive {
+        // Run interactive debugger REPL
+        dbg.run_interactive()?;
+    } else {
+        // Run batch mode execution
+        println!("\n[*] Running batch mode: stepping {} halfword instructions:", args.steps);
+        dbg.step_n(args.steps).map_err(|e| anyhow::anyhow!(e))?;
+        println!("\n[*] Batch stepping complete. Final cycle count: {}", dbg.cpu.state.cycle_count);
+    }
+
+    if let Some(save_path) = args.save_on_exit {
+        let snapshot = EmulatorSnapshot::capture(&dbg.cpu, &dbg.bus, &dbg.breakpoints);
+        snapshot.save_to_file(&save_path)?;
+        println!("[*] Final state saved to: {}", save_path.display());
+    }
+
     Ok(())
 }

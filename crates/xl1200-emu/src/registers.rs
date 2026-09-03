@@ -6,6 +6,7 @@
 use crate::pht::pht_hashbox;
 use ivory_core::address::Address;
 use ivory_core::types::{CdrCode, DataType, Word};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Canonical internal register numbers in octal.
@@ -106,7 +107,7 @@ pub mod reg {
 }
 
 /// Representation of the Ivory internal hardware registers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InternalRegisters {
     /// Frame Pointer
     pub fp: Word,

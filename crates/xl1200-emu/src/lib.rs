@@ -2,12 +2,18 @@
 
 pub mod bus;
 pub mod cpu;
+pub mod debugger;
 pub mod fep;
 pub mod pht;
 pub mod registers;
+pub mod snapshot;
+pub mod trace;
 
 pub use bus::SystemBus;
 pub use cpu::IvoryCpu;
+pub use debugger::Debugger;
 pub use fep::{FepCommArea, FepController};
 pub use pht::{pht_hashbox, pht_next, PageHashTable, PhtEntry, PhtError};
 pub use registers::{reg, InternalRegisters};
+pub use snapshot::EmulatorSnapshot;
+pub use trace::ExecutionTracer;

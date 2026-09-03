@@ -1,0 +1,527 @@
+//! Interactive Debugger Harness for Symbolics XL1200 Emulator.
+//!
+//! Provides a terminal REPL with single-stepping, breakpoints, disassembly,
+//! memory/register inspection, execution tracing, and persistent state save/restore.
+
+use crate::bus::SystemBus;
+use crate::cpu::IvoryCpu;
+use crate::registers::reg;
+use crate::snapshot::EmulatorSnapshot;
+use crate::trace::ExecutionTracer;
+use anyhow::{Context, Result};
+use ivory_core::address::Address;
+use ivory_core::cpu::Phase;
+use ivory_core::instruction::HalfwordInstruction;
+use ivory_core::types::{CdrCode, DataType, Word};
+use ivory_disasm::disassemble_word;
+use rustyline::error::ReadlineError;
+use rustyline::history::History;
+use rustyline::DefaultEditor;
+use std::path::{Path, PathBuf};
+
+/// Interactive debugger harness wrapping CPU, bus, tracer, and readline REPL.
+pub struct Debugger {
+    pub cpu: IvoryCpu,
+    pub bus: SystemBus,
+    pub breakpoints: Vec<Address>,
+    pub tracer: ExecutionTracer,
+    pub history_path: PathBuf,
+}
+
+impl Debugger {
+    /// Create a new debugger instance with the given bus and default history file.
+    pub fn new(bus: SystemBus) -> Self {
+        let mut cpu = IvoryCpu::new();
+        cpu.reset();
+
+        let history_path = std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".xl1200_history"))
+            .unwrap_or_else(|| PathBuf::from(".xl1200_history"));
+
+        Self {
+            cpu,
+            bus,
+            breakpoints: Vec::new(),
+            tracer: ExecutionTracer::new(),
+            history_path,
+        }
+    }
+
+    /// Set a custom path for the command history file.
+    pub fn set_history_path<P: AsRef<Path>>(&mut self, path: P) {
+        self.history_path = path.as_ref().to_path_buf();
+    }
+
+    /// Parse an address string (octal, hex, or decimal).
+    pub fn parse_address(s: &str) -> Result<Address> {
+        let s = s.trim();
+        if let Some(rest) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+            let val = u32::from_str_radix(rest, 8)?;
+            return Ok(Address(val));
+        }
+        if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            let val = u32::from_str_radix(rest, 16)?;
+            return Ok(Address(val));
+        }
+        // Default to octal if length >= 6 (canonical Symbolics addresses), else try decimal then octal
+        if s.len() >= 6 {
+            if let Ok(val) = u32::from_str_radix(s, 8) {
+                return Ok(Address(val));
+            }
+        }
+        if let Ok(val) = s.parse::<u32>() {
+            return Ok(Address(val));
+        }
+        let val = u32::from_str_radix(s, 8).context(format!("Invalid address: '{s}'"))?;
+        Ok(Address(val))
+    }
+
+    /// Single-step one halfword instruction.
+    pub fn step_instruction(&mut self) -> Result<bool, String> {
+        let pc_before = self.cpu.state.pc;
+        let word = self.bus.read_word(pc_before.address);
+
+        let (inst, _) = match pc_before.phase {
+            Phase::Even => (HalfwordInstruction::from_raw(word.even_halfword() as u32), Phase::Odd),
+            Phase::Odd => (HalfwordInstruction::from_raw(word.odd_halfword() as u32), Phase::Even),
+        };
+
+        // Trace execution if enabled
+        if self.tracer.enabled {
+            self.tracer.trace_step(
+                self.cpu.state.cycle_count + 1,
+                pc_before,
+                word,
+                inst,
+                self.cpu.state.sp,
+                self.cpu.state.fp,
+                self.cpu.state.lp,
+                self.cpu.state.tos,
+            );
+        }
+
+        self.cpu.step(&mut self.bus)?;
+
+        // Check if new PC matches a breakpoint
+        let hit_bp = self.breakpoints.contains(&self.cpu.state.pc.address);
+        Ok(hit_bp)
+    }
+
+    /// Step N halfword instructions or until a breakpoint is hit.
+    pub fn step_n(&mut self, count: usize) -> Result<(), String> {
+        for i in 1..=count {
+            let pc_before = self.cpu.state.pc;
+            let word = self.bus.read_word(pc_before.address);
+            let hit = self.step_instruction()?;
+
+            if !self.tracer.enabled {
+                println!("  [{:03}] {} [{}] -> PC={}", i, pc_before, word, self.cpu.state.pc);
+            }
+
+            if hit {
+                println!("[*] Breakpoint hit at address {}", self.cpu.state.pc.address);
+                break;
+            }
+            if self.cpu.state.halted {
+                println!("[*] CPU halted at cycle {}", self.cpu.state.cycle_count);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Continue execution until breakpoint or halt.
+    pub fn continue_exec(&mut self) -> Result<(), String> {
+        let max_cycles = 1_000_000;
+        let mut count = 0;
+
+        while count < max_cycles {
+            count += 1;
+            let hit = self.step_instruction()?;
+            if hit {
+                println!("[*] Breakpoint hit at {}", self.cpu.state.pc);
+                return Ok(());
+            }
+            if self.cpu.state.halted {
+                println!("[*] CPU halted at cycle {}", self.cpu.state.cycle_count);
+                return Ok(());
+            }
+        }
+
+        println!("[!] Execution paused after reaching maximum step threshold ({max_cycles} cycles)");
+        Ok(())
+    }
+
+    /// Disassemble words starting at given address.
+    pub fn print_disassembly(&self, start: Address, count: usize) {
+        println!("--- Disassembly starting at {} ---", start);
+        for i in 0..count {
+            let addr = start + (i as u32);
+            let word = self.bus.read_word(addr);
+            let is_current = addr == self.cpu.state.pc.address;
+            let marker = if is_current { "=>" } else { "  " };
+            println!("{} {}", marker, disassemble_word(addr, word));
+        }
+    }
+
+    /// Print current CPU registers.
+    pub fn print_registers(&self) {
+        println!("=== CPU Execution State (Cycle {}) ===", self.cpu.state.cycle_count);
+        println!("  PC:           {}", self.cpu.state.pc);
+        println!("  SP:           {} (TOS: {})", self.cpu.state.sp, self.cpu.state.tos);
+        println!("  FP:           {}", self.cpu.state.fp);
+        println!("  LP:           {}", self.cpu.state.lp);
+        println!("  Continuation: {}", self.cpu.registers.continuation);
+        println!("  Control:      {:#010x} (TrapMode={}, Preempt={})",
+            self.cpu.state.control,
+            (self.cpu.state.control >> 8) & 1,
+            (self.cpu.state.control >> 10) & 1,
+        );
+        println!("  BAR0:         {} (Hashed: {:#x})", self.cpu.registers.bar[0], self.cpu.registers.read(reg::BAR0_HASHED).unwrap().data());
+        println!("  BAR1:         {} (Hashed: {:#x})", self.cpu.registers.bar[1], self.cpu.registers.read(reg::BAR1_HASHED).unwrap().data());
+        println!("  ZoneOldspace: {:#010x}", self.cpu.registers.zone_oldspace.data());
+        println!("  EphemOldspace:{:#010x}", self.cpu.registers.ephemeral_oldspace.data());
+    }
+
+    /// Print memory words starting at given address.
+    pub fn print_memory(&self, start: Address, count: usize) {
+        println!("--- Memory at {} ---", start);
+        for i in 0..count {
+            let addr = start + (i as u32);
+            let word = self.bus.read_word(addr);
+            println!("  {}: [{:?} cdr={:?}] {:#010x} (Fixnum: {}, ASCII: \"{}\")",
+                addr,
+                word.tag(),
+                word.cdr(),
+                word.data(),
+                word.signed_data(),
+                word.data().to_be_bytes().iter().map(|&b| if (32..=126).contains(&b) { b as char } else { '.' }).collect::<String>()
+            );
+        }
+    }
+
+    /// Print control stack entries.
+    pub fn print_stack(&self, count: usize) {
+        let sp_addr = self.cpu.state.sp.as_u32();
+        let display_count = count.min(sp_addr as usize + 1);
+        println!("--- Control Stack (Top {} words) ---", display_count);
+
+        for i in 0..display_count {
+            let addr = Address(sp_addr.saturating_sub(i as u32));
+            let word = self.bus.read_word(addr);
+            let rel_sp = -(i as i32);
+            let marker = if i == 0 { "TOS" } else { "   " };
+            println!("  [{marker}] SP[{rel_sp:+03}] {addr}: {word}");
+        }
+    }
+
+    /// Run the interactive debugger REPL.
+    pub fn run_interactive(&mut self) -> Result<()> {
+        let mut rl = DefaultEditor::new().context("Failed to initialize readline editor")?;
+
+        if self.history_path.exists() {
+            let _ = rl.load_history(&self.history_path);
+        }
+
+        println!("============================================================");
+        println!(" Symbolics XL1200 Interactive Hardware Debugger");
+        println!(" Type 'help' or '?' for available commands; 'quit' to exit.");
+        println!("============================================================");
+        println!("Initial PC: {}", self.cpu.state.pc);
+
+        loop {
+            let prompt = format!("xl1200[{}]> ", self.cpu.state.pc);
+            let readline = rl.readline(&prompt);
+
+            match readline {
+                Ok(line) => {
+                    let line_trimmed = line.trim();
+                    if line_trimmed.is_empty() {
+                        continue;
+                    }
+                    let _ = rl.add_history_entry(line_trimmed);
+
+                    let parts: Vec<&str> = line_trimmed.split_whitespace().collect();
+                    let cmd = parts[0].to_lowercase();
+
+                    match cmd.as_str() {
+                        "step" | "s" => {
+                            let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+                            if let Err(e) = self.step_n(count) {
+                                println!("[!] Step error: {e}");
+                            }
+                        }
+
+                        "stepword" | "sw" => {
+                            let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+                            let steps = count * 2;
+                            if let Err(e) = self.step_n(steps) {
+                                println!("[!] Stepword error: {e}");
+                            }
+                        }
+
+                        "continue" | "c" => {
+                            if let Err(e) = self.continue_exec() {
+                                println!("[!] Execution error: {e}");
+                            }
+                        }
+
+                        "break" | "b" => {
+                            if let Some(arg) = parts.get(1) {
+                                match Self::parse_address(arg) {
+                                    Ok(addr) => {
+                                        if !self.breakpoints.contains(&addr) {
+                                            self.breakpoints.push(addr);
+                                            println!("[*] Breakpoint set at {}", addr);
+                                        } else {
+                                            println!("[!] Breakpoint already exists at {}", addr);
+                                        }
+                                    }
+                                    Err(e) => println!("[!] Error: {e}"),
+                                }
+                            } else {
+                                println!("Usage: break <address>");
+                            }
+                        }
+
+                        "delete" | "del" => {
+                            if let Some(arg) = parts.get(1) {
+                                if let Ok(idx) = arg.parse::<usize>() {
+                                    if idx < self.breakpoints.len() {
+                                        let removed = self.breakpoints.remove(idx);
+                                        println!("[*] Removed breakpoint {idx} ({removed})");
+                                        continue;
+                                    }
+                                }
+                                if let Ok(addr) = Self::parse_address(arg) {
+                                    self.breakpoints.retain(|&bp| bp != addr);
+                                    println!("[*] Removed breakpoint at {addr}");
+                                } else {
+                                    println!("[!] Invalid breakpoint index or address: {arg}");
+                                }
+                            } else {
+                                println!("Usage: delete <index or address>");
+                            }
+                        }
+
+                        "breakpoints" | "bl" => {
+                            println!("--- Active Breakpoints ({}) ---", self.breakpoints.len());
+                            for (i, bp) in self.breakpoints.iter().enumerate() {
+                                println!("  [{i}] {bp}");
+                            }
+                        }
+
+                        "disasm" | "d" => {
+                            let addr = parts.get(1)
+                                .and_then(|s| Self::parse_address(s).ok())
+                                .unwrap_or(self.cpu.state.pc.address);
+                            let count = parts.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8);
+                            self.print_disassembly(addr, count);
+                        }
+
+                        "regs" | "r" => {
+                            self.print_registers();
+                        }
+
+                        "reg" => {
+                            if let Some(reg_name) = parts.get(1) {
+                                let regno = match reg_name.to_lowercase().as_str() {
+                                    "fp" => reg::FP,
+                                    "lp" => reg::LP,
+                                    "sp" => reg::SP,
+                                    "tos" => reg::TOS,
+                                    "continuation" => reg::CONTINUATION,
+                                    "control" => reg::CONTROL_REGISTER,
+                                    "bar0" => reg::BAR0,
+                                    "bar1" => reg::BAR1,
+                                    "bar2" => reg::BAR2,
+                                    "bar3" => reg::BAR3,
+                                    "pht_base" => reg::PHT_BASE,
+                                    "pht_mask" => reg::PHT_MASK,
+                                    other => Self::parse_address(other).map(|a| a.as_u32()).unwrap_or(0),
+                                };
+
+                                if let Some(val_str) = parts.get(2) {
+                                    let val = Self::parse_address(val_str).map(|a| a.as_u32()).unwrap_or(0);
+                                    let word = Word::new(CdrCode::Next, DataType::Fixnum, val);
+                                    if self.cpu.registers.write(regno, word) {
+                                        self.cpu.sync_state_from_registers();
+                                        println!("[*] Register {:#o} set to {word}", regno);
+                                    } else {
+                                        println!("[!] Register {:#o} is read-only or invalid", regno);
+                                    }
+                                } else if let Some(word) = self.cpu.registers.read(regno) {
+                                    println!("  Register {reg_name} ({regno:#o}): {word}");
+                                } else {
+                                    println!("[!] Unknown register '{reg_name}'");
+                                }
+                            } else {
+                                println!("Usage: reg <name/addr> [value]");
+                            }
+                        }
+
+                        "mem" | "m" => {
+                            if let Some(arg) = parts.get(1) {
+                                match Self::parse_address(arg) {
+                                    Ok(addr) => {
+                                        let count = parts.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8);
+                                        self.print_memory(addr, count);
+                                    }
+                                    Err(e) => println!("[!] Error: {e}"),
+                                }
+                            } else {
+                                println!("Usage: mem <address> [count]");
+                            }
+                        }
+
+                        "write" | "w" => {
+                            if parts.len() >= 3 {
+                                if let (Ok(addr), Ok(val)) = (Self::parse_address(parts[1]), Self::parse_address(parts[2])) {
+                                    let word = Word::new(CdrCode::Next, DataType::Fixnum, val.as_u32());
+                                    self.bus.write_word(addr, word);
+                                    println!("[*] Wrote {word} to address {addr}");
+                                } else {
+                                    println!("[!] Invalid address or value");
+                                }
+                            } else {
+                                println!("Usage: write <address> <value>");
+                            }
+                        }
+
+                        "stack" | "st" => {
+                            let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8);
+                            self.print_stack(count);
+                        }
+
+                        "trace" => {
+                            if let Some(sub) = parts.get(1) {
+                                match *sub {
+                                    "on" => {
+                                        self.tracer.enabled = true;
+                                        println!("[*] Instruction execution tracing enabled");
+                                    }
+                                    "off" => {
+                                        self.tracer.enabled = false;
+                                        println!("[*] Instruction execution tracing disabled");
+                                    }
+                                    "file" => {
+                                        if let Some(file_path) = parts.get(2) {
+                                            if let Err(e) = self.tracer.set_file(file_path) {
+                                                println!("[!] Error opening trace file: {e}");
+                                            } else {
+                                                self.tracer.enabled = true;
+                                                println!("[*] Tracing enabled and logging to: {file_path}");
+                                            }
+                                        } else {
+                                            println!("Usage: trace file <path>");
+                                        }
+                                    }
+                                    "status" => {
+                                        println!("Tracer enabled: {}", self.tracer.enabled);
+                                        if let Some(p) = self.tracer.log_path() {
+                                            println!("Log file:       {}", p.display());
+                                        }
+                                    }
+                                    _ => println!("Usage: trace [on|off|status|file <path>]"),
+                                }
+                            } else {
+                                println!("Tracer is currently: {}", if self.tracer.enabled { "ENABLED" } else { "DISABLED" });
+                            }
+                        }
+
+                        "save" => {
+                            let path = parts.get(1).unwrap_or(&"xl1200_snapshot.json");
+                            let snapshot = EmulatorSnapshot::capture(&self.cpu, &self.bus, &self.breakpoints);
+                            if let Err(e) = snapshot.save_to_file(path) {
+                                println!("[!] Error saving snapshot: {e}");
+                            } else {
+                                println!("[*] Snapshot successfully saved to: {path} (cycle {})", snapshot.cycle_count);
+                            }
+                        }
+
+                        "restore" => {
+                            if let Some(path) = parts.get(1) {
+                                match EmulatorSnapshot::load_from_file(path) {
+                                    Ok(snapshot) => {
+                                        snapshot.restore(&mut self.cpu, &mut self.bus, &mut self.breakpoints);
+                                        println!("[*] Snapshot restored from: {path} (resumed at cycle {}, PC={})",
+                                            self.cpu.state.cycle_count, self.cpu.state.pc);
+                                    }
+                                    Err(e) => println!("[!] Error loading snapshot: {e}"),
+                                }
+                            } else {
+                                println!("Usage: restore <path>");
+                            }
+                        }
+
+                        "reset" => {
+                            self.cpu.reset();
+                            println!("[*] CPU reset to boot vector: {}", self.cpu.state.pc);
+                        }
+
+                        "history" => {
+                            let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
+                            println!("--- Command History (Last {count}) ---");
+                            let hist = rl.history();
+                            let start = hist.len().saturating_sub(count);
+                            for (i, entry) in hist.iter().enumerate().skip(start) {
+                                println!("  {i:03}: {entry}");
+                            }
+                        }
+
+                        "help" | "?" => {
+                            self.print_help();
+                        }
+
+                        "quit" | "exit" | "q" => {
+                            println!("[*] Exiting debugger. Goodbye.");
+                            break;
+                        }
+
+                        other => {
+                            println!("[!] Unknown command: '{other}'. Type 'help' for command reference.");
+                        }
+                    }
+                }
+                Err(ReadlineError::Interrupted) => {
+                    println!("^C (Interrupted - type 'quit' to exit)");
+                }
+                Err(ReadlineError::Eof) => {
+                    println!("^D (EOF)");
+                    break;
+                }
+                Err(err) => {
+                    println!("[!] Readline error: {err}");
+                    break;
+                }
+            }
+        }
+
+        let _ = rl.save_history(&self.history_path);
+        Ok(())
+    }
+
+    fn print_help(&self) {
+        println!("Available Commands:");
+        println!("  step [N] / s [N]         Single-step N instruction halfwords");
+        println!("  stepword [N] / sw [N]    Step N full 40-bit words (Even + Odd)");
+        println!("  continue / c             Run until breakpoint or halt");
+        println!("  break <addr> / b <addr>  Set breakpoint (e.g. 0o777400100)");
+        println!("  delete <idx/addr> / del  Remove a breakpoint");
+        println!("  breakpoints / bl         List all active breakpoints");
+        println!("  disasm [addr] [count] / d Disassemble memory/ROM");
+        println!("  regs / r                 Display CPU registers and flags");
+        println!("  reg <name> [value]       Read or modify internal hardware register");
+        println!("  mem <addr> [count] / m   Inspect memory words");
+        println!("  write <addr> <val> / w   Write word to memory");
+        println!("  stack [count] / st       Inspect control stack");
+        println!("  trace [on|off|file]      Toggle execution trace logging");
+        println!("  save [path]              Save state snapshot to JSON file");
+        println!("  restore <path>           Restore state snapshot from JSON file");
+        println!("  reset                    Reset CPU to hardware boot vector");
+        println!("  history [count]          Display command history");
+        println!("  help / ?                 Show this help reference");
+        println!("  quit / exit / q          Exit debugger");
+    }
+}

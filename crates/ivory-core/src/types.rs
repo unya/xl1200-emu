@@ -1,9 +1,10 @@
 //! Core data types and 40-bit tagged word representation for Symbolics Ivory.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// 2-bit CDR code representing list structure continuation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum CdrCode {
     /// CDR-NEXT (00_2 = 0): Next word is CDR of this cons cell.
@@ -37,7 +38,7 @@ impl CdrCode {
 /// 6-bit Data Type (DTP) tag representing Ivory object type.
 ///
 /// Note: Octal values are conventionally used in Symbolics documentation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum DataType {
     Null = 0o00,
@@ -221,7 +222,7 @@ impl DataType {
 /// - Bit 39:38: CDR Code (2 bits)
 /// - Bit 37:32: Data Type Tag (6 bits)
 /// - Bit 31:0:  Data / Payload (32 bits)
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Word {
     raw: u64,
 }

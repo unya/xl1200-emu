@@ -2,9 +2,10 @@
 
 use crate::address::Address;
 use crate::types::{CdrCode, DataType, Word};
+use serde::{Deserialize, Serialize};
 
 /// Halfword execution phase (Even or Odd instruction in a packed word).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Phase {
     #[default]
     Even,
@@ -32,7 +33,7 @@ impl Phase {
 }
 
 /// Program counter (PC) combining word address and halfword phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Pc {
     pub address: Address,
     pub phase: Phase,
@@ -80,7 +81,7 @@ impl std::fmt::Display for Pc {
 }
 
 /// Core Ivory processor execution registers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuState {
     /// Program Counter
     pub pc: Pc,

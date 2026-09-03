@@ -8,3 +8,5 @@ description = "Core types, tagged 40-bit word structures, and instruction defini
 [dependencies]
 thiserror.workspace = true
 bitflags.workspace = true
+serde.workspace = true
+
