@@ -2,6 +2,10 @@
 
 This document defines standard conventions, development workflows, architectural context, and logging practices for AI agents working in this repository.
 
+> **CRITICAL**: Before beginning any reverse-engineering, CPU modification, life-support extension, or debugging task, read:  
+> [`docs/DEVELOPER_GUIDE.md`](file:///home/pl/projects/ivory/docs/DEVELOPER_GUIDE.md)  
+> This master document aggregates all low-level hardware discoveries, 40-bit word structures, 5-byte EPROM packing, instruction stream quirks (fullword vs packed halfwords, `CdrCode::Jump`), life-support channel structures, and test workflows.
+
 ---
 
 ## 1. Worklog Documentation Convention

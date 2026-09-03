@@ -1,0 +1,338 @@
+# Symbolics Ivory / XL1200 Architecture & Developer Master Guide
+
+> **Notice for Future AI Agents & Developers**:  
+> Read this document first before inspecting or modifying code. It contains the authoritative low-level architectural invariants, hardware quirks, instruction dispatch rules, memory maps, and life-support protocols discovered across the codebase and official Symbolics documentation. Adhering to this guide prevents rediscovering solved problems or introducing subtle regressions.
+
+---
+
+## 1. System Overview & Dual Emulation Architecture
+
+The goal of this project is to provide a cycle-accurate hardware emulator for the **Symbolics Ivory processor** (a 40-bit tagged architecture VLSI CPU) capable of executing unmodified Symbolics software (Genera 8.3 / 8.5 and the Front End Processor / FEP).
+
+The emulator supports two complementary execution architectures:
+
+```mermaid
+graph TD
+    subgraph "Ivory CPU Core & Memory"
+        CPU["Ivory CPU (40-bit Tagged Words)"]
+        BUS["SystemBus (Wired Memory & PHT Translation)"]
+        CPU <--> BUS
+    end
+
+    subgraph "Mode 1: Physical XL1200 Hardware Mode"
+        BUS --> FEP_ROM["Physical Boot ROM (FEP 3.30 / 128 KiB)<br/>0o777400000 - 0o777577777"]
+        BUS --> WD33C93["WD33C93 SCSI Controller<br/>(1280 bytes/sector disks)"]
+        BUS --> MERLIN["Merlin Framebuffer / ESDI"]
+    end
+
+    subgraph "Mode 2: Coprocessor Life-Support Mode"
+        BUS --> COMM_AREA["embCommunicationArea ('DBME')<br/>0o001011000"]
+        COMM_AREA --> CH_COLD["ColdLoadChannel (Type 6) -> SDL3 / Headless"]
+        COMM_AREA --> CH_CONSOLE["EmbConsoleChannel (Type 2) -> X11 / Xephyr"]
+        COMM_AREA --> CH_DISK["DiskChannel (Type 1) -> Virtual Disk"]
+        COMM_AREA --> CH_HOST["HostFileChannel (Type 7) -> ./hostfs"]
+        COMM_AREA --> CH_NET["NetworkChannel (Type 3) -> Ethernet / TAP"]
+        COMM_AREA --> CH_SCSI["SCSIChannel (Type 5)"]
+        COMM_AREA --> CH_CMD["CommandChannel (Type 4)"]
+        BUS --> OVERLAY["IFEP-Kernel Overlay in RAM<br/>(Words 17120..49019)"]
+    end
+```
+
+### The Two Execution Modes
+1. **Physical XL1200 Standalone Hardware Mode (`--model xl1200`)**:
+   - Models the standalone Symbolics XL1200 workstation.
+   - Loads the physical dual-EPROM FEP 3.30 boot image (`ivory-fep-roms/fep330/rom.dump`, 128 KiB).
+   - Bootstraps from hardware reset vector `0o777400100`.
+   - Relies on physical disk controllers (Western Digital WD33C93 SCSI, Merlin ESDI) and hardware framebuffers (Merlin/Photon).
+2. **Coprocessor Life-Support Mode (`--model macivory` or `--model ux1200`)**:
+   - Models embedded Ivory coprocessor cards:
+     - **MacIvory** (Model 1/2/3, NuBus card inside an Apple Macintosh): `SystemTypeMacIvory3` (`0o1014`), Mac HFS colon (`:`) path syntax.
+     - **UX1200 / Solstice** (VMEbus card inside a Sun-3/Sun-4 running SunOS): `SystemTypeUX1200S` (`0o1012`), Unix POSIX slash (`/`) path syntax.
+   - Boots using `Device-PROM` (`docs/reference/macivory/fep/Device-PROM`, 17,120 words) and overlays `IFEP-Kernel` (`docs/reference/macivory/fep/IFEP-Kernel`, 49,019 words) into RAM above the PROM boundary.
+   - Interacts with the host environment via shared memory (`embCommunicationArea` at `0o001011000`) and 7 chained virtual device channels.
+
+---
+
+## 2. Low-Level Ivory Invariants (The "Gotchas")
+
+### 2.1 40-Bit Tagged Word Format
+Every storage location and register in Ivory is a 40-bit tagged word:
+```text
++-------------------+-----------------+----------------------------------------+
+| CDR Code (2 bits) | Tag / DTP (6b)  | Data / Address / Immediate (32 bits)   |
+|     <39:38>       |     <37:32>     |                 <31:0>                 |
++-------------------+-----------------+----------------------------------------+
+```
+- **CDR Codes**:
+  - `0` (`CdrNext`): Cons cell CDR is in the adjacent memory word.
+  - `1` (`CdrNil`): End of list, or non-executable function trailer metadata.
+  - `2` (`CdrNormal`): Normal full pointer to CDR follows in next word.
+  - `3` (`CdrJump`): Cons cell CDR pointer is elsewhere; in instruction streams, marks single Even-only instruction words.
+- **Key Data Types (DTP)**:
+  - `0o00`: `Null` (used for Lisp `NIL` along with `0o24`)
+  - `0o10`: `Fixnum` (32-bit signed two's-complement integer)
+  - `0o24`: `NIL`
+  - `0o25`: `List`
+  - `0o30`: `Symbol`
+  - `0o34`: `CompiledFunction`
+  - `0o40`: `PhysicalAddress`
+  - `0o46`: `EvenPC`
+  - `0o47`: `OddPC`
+  - `0o50..=0o57`: Fullword function calling instructions
+  - `0o60..=0o77`: Packed halfword instruction streams
+
+### 2.2 Physical EPROM 5-Byte Packing
+In physical ROM dumps (`fep330/rom.dump`, `fep320/`, `Device-PROM`, `IFEP-Kernel`), 40-bit words are stored in 5-byte sequences:
+```text
+Byte Offset:    +0              +1              +2             +3             +4
+Field:       Data<31:24>     Data<23:16>     Tag & CDR      Data<15:8>      Data<7:0>
+```
+- **Middle Byte (+2)**: Contains CDR in bits `<7:6>` and DTP in bits `<5:0>`.
+- **Payload Bytes (+0, +1, +3, +4)**: Reconstructed as `(b0 << 24) | (b1 << 16) | (b3 << 8) | b4`.
+- **EPROM Pairing**: Chip `115988` (lower 64 KiB) and chip `115989` (upper 64 KiB) concatenate into a single 128 KiB address space (`131072 / 5 = 26,214` words).
+- **Pitfall**: Running standard Unix `strings` on raw EPROM dumps fails because Byte 2 (Tag) interrupts every two ASCII characters. Always use `ivory-disasm --strings <file>` which extracts clean 32-bit payloads.
+
+### 2.3 Instruction Stream Decoding: Packed Halfwords vs Fullwords
+The instruction stream contains two completely different word categories based on the tag:
+
+```text
+Tag 0o60..=0o77:  PACKED HALFWORD PAIR [Even: Bits 17:0] [Odd: Bits 35:18]
+Tag 0o50..=0o57:  FULLWORD CALL INSTRUCTION (pushes call frame, jumps to target)
+Tag < 0o50:       INLINE LITERAL / CONSTANT (pushed directly to stack TOS)
+```
+
+1. **Packed Halfwords (`0o60..=0o77`)**:
+   - Contain two 18-bit halfwords per word.
+   - **Even instruction**: Bits `<17:0>` of the 32-bit data field.
+   - **Odd instruction**: `((tag & 0o17) << 14) | ((data >> 18) & 0x3FFF)`.
+2. **Fullword Calls (`0o50..=0o57`)**:
+   - `CallCompiledEven` (`0o50`), `CallCompiledOdd` (`0o51`), `CallIndirect` (`0o52`), `CallGeneric` (`0o53`), and prefetch variants (`0o54..=0o57`).
+   - The CPU pushes a 3-word call frame header (`continuation/ret_pc`, `old_fp`, `old_lp`) and branches to the function entry point.
+3. **Inline Constants / Literals (`< 0o50`)**:
+   - If an execution word has tag `< 0o50` (such as `Fixnum`, `Symbol`, `Locative`, `Null`), it is an **inline constant push**.
+   - The CPU pushes the full 40-bit word directly to stack TOS and advances sequentially by 1 word: `PC.address += 1`, `Phase::Even`.
+   - **CRITICAL WARNING**: Never attempt to decode words with tag `< 0o60` as halfwords! Doing so interprets constant payloads as garbage opcodes and crashes the CPU.
+
+### 2.4 Instruction Sequencing & `CdrCode::Jump`
+In Symbolics Ivory instruction streams (see `linux-vlm/translator/xtranslat.lisp` lines 990–994):
+- When an instruction word has **`CdrCode::Jump` (`3` / `11_2`)**, the word contains **only a single Even halfword**.
+- After executing the Even instruction, sequential execution advances directly to `PC.address + 1` in `Phase::Even`, completely skipping the Odd halfword.
+- The Odd halfword position in `CdrCode::Jump` words is padding or function metadata. Attempting to execute it causes illegal instruction faults.
+- `CdrCode::Nil` (`1`) marks non-executable function trailers and debug info.
+
+### 2.5 18-Bit Halfword Instruction Layout & Addressing Modes
+Each 18-bit halfword instruction is structured as:
+```text
+Bits <17:10>: 8-bit Opcode (0..255)
+Bits <9:8>:   2-bit Addressing Mode
+Bits <7:0>:   8-bit Offset / Immediate
+```
+
+- **Addressing Modes**:
+  - `00` (`FP`): Frame Pointer relative: `address = FP + offset`.
+  - `01` (`LP`): Local Pointer relative: `address = LP + offset`.
+  - `10` (`SP`): Stack Pointer relative:
+    - If `offset == 0`: **Stack POP** (reads TOS and decrements `SP`).
+    - If `offset != 0`: Stack indexing: `SP - (255 - offset)`.
+  - `11` (`Immediate`): 8-bit signed Fixnum literal (`offset`).
+- **Branch Displacements**:
+  - For branch instructions (`Branch`, `BranchTrue*`, `BranchFalse*`, `Loop*`), bits `<9:0>` represent a 10-bit signed displacement relative to the current halfword PC (`apply_branch`).
+
+### 2.6 Virtual Boot ROM Address Space & Target Resolution
+In `Device-PROM` and `IFEP-Kernel`:
+- Pointers to Boot ROM routines use high bits `0x00F8` (e.g. `0x00F8754B`) or `0x0500` (e.g. `0x0500B037`).
+- The lower 19 bits (`& 0x7FFFF`) specify the word offset relative to `BOOT_ROM_START` (`0o777400000`).
+- The CPU helper `resolve_target_address` maps these virtual addresses to bus addresses:
+  ```rust
+  let raw = addr.as_u32();
+  if (raw >> 24) == 0x00 && ((raw >> 16) & 0xFF) == 0xF8 {
+      Address::BOOT_ROM_START + (raw & 0x7FFFF)
+  } else if (raw >> 24) == 0x05 && ((raw >> 16) & 0xFF) == 0x00 {
+      Address::BOOT_ROM_START + (raw & 0x7FFFF)
+  } else {
+      addr
+  }
+  ```
+
+---
+
+## 3. Hardware Ivory vs OpenGenera VLM (Ivory Rev 5)
+
+When referencing OpenGenera VLM (`linux-vlm/`), keep these critical divergences in mind:
+
+| Architectural Feature | Hardware Ivory (Rev 0–4 / XL1200) | OpenGenera VLM (Rev 5 / `linux-vlm`) |
+|---|---|---|
+| **Page Size** | **256 words per page** (8-bit page offset) | **8,192 words per page** (matches DEC Alpha 8KB OS pages) |
+| **Disk Sector Size** | **1280 bytes per sector** ($256 \times 5$ bytes) | Standard host file blocks or `.vlmd` files |
+| **Address Translation** | Hardware **Page Hash Table (PHT)** with 26-bit hashbox | Host OS virtual memory (`mmap`, `mprotect`, `SIGSEGV`) |
+| **Boot Process** | Front End Processor (FEP) EPROMs at `0o777400100` | Direct load of `.vlmf` memory world image; PROMs bypassed |
+| **Instruction Set** | Canonical 256 macroinstructions | Identical macroinstruction opcodes (see `xtranslat.lisp`) |
+
+---
+
+## 4. FEP (Front End Processor) & Boot Architecture
+
+### 4.1 Two-Stage FEP Boot Model
+1. **Stage 1 (PROM FEP)**:
+   - Stored in the 128 KiB Boot PROMs (`IFEP promJ` on XL1200, `IFEP promE` on MacIvory).
+   - Only contains drivers necessary to mount the boot disk and load Stage 2.
+   - **Netboot Myth Debunked**: There is **no netboot code** in the FEP 3.30 or 3.20 Boot PROMs! All network drivers and the `Netboot` command reside exclusively in `FEP0:>I330-loaders.flod`.
+2. **Stage 2 (FEP Kernel & Overlays)**:
+   - The full FEP operating system kernel (`IFEP promH` / `I330-kernel.fep`, 49,019 words).
+   - Overlaid into RAM above the PROM driver boundary, providing the full command line interface and file system drivers.
+
+### 4.2 Reset Vector
+Upon hardware reset:
+1. CPU registers are initialized.
+2. Program counter loads address **`0o777400100`** in `Phase::Even`.
+3. Word `0o777400100` stores a `DTP-COMPILED-FUNCTION` pointing to the entry routine (offset `0x2b62` in FEP 3.30).
+
+---
+
+## 5. Life-Support Subsystem & Personalities
+
+Located in [`crates/xl1200-emu/src/life_support/`](file:///home/pl/projects/ivory/crates/xl1200-emu/src/life_support/).
+
+### 5.1 Communication Areas & Personalities
+- **`EmbCommArea`**: Located at `0o001011000` with magic header `'DBME'` (`0x454D4244`).
+- **`FEPCommArea`**: Located at `0o001010000`.
+- **Personalities**:
+  - `HostPersonality::MacIvory`: `SystemTypeMacIvory3` (`0o1014`), Apple MAC OUI `08:00:07`, MacOS 7.1, colon path separators (`:`).
+  - `HostPersonality::UX1200`: `SystemTypeUX1200S` (`0o1012`), Sun MAC OUI `08:00:20`, SunOS 4.1.3, POSIX path separators (`/`).
+
+### 5.2 The 7 Virtual Channels
+Chained via `channel.next` offsets starting at `comm_area.channel_table`:
+1. **`ColdLoadChannel` (Type 6)**: Console terminal grid (80x24 cells), cursor positioning, lozenged character drawing, and visual Run Lights indicators.
+2. **`EmbConsoleChannel` (Type 2)**: Raw X11 protocol tunneling between Genera's built-in X11 client and host X11 servers (`OpenDisplay`, `CloseDisplay`, `Write`, `Read`, `InputWait`).
+3. **`DiskChannel` (Type 1)**: Virtual disk block I/O operating on 256-word pages.
+4. **`HostFileChannel` (Type 7)**: Sandboxed host filesystem access (`./hostfs`), translating guest file operations (`Open`, `Close`, `ReadData`, `WriteData`, `ReadDir`).
+5. **`NetworkChannel` (Type 3)**: Ethernet transmit/receive packet queues with loopback support.
+6. **`SCSIChannel` (Type 5)**: IFEP SCSI command and reply queues.
+7. **`CommandChannel` (Type 4)**: Master Remote Procedure Call (RPC) queue.
+
+### 5.3 Circular Queues (`EmbQueue`)
+All channel communication uses shared circular FIFOs in guest memory:
+- Header contains: `put_index`, `take_index`, `size`, and signal notification flags.
+- Reading/writing uses 32-bit modulo arithmetic wrapping at queue boundaries.
+
+### 5.4 GUI & Display Subsystem
+- **Cold Load Console (SDL3)**: Located in `crates/xl1200-emu/src/gui/`. Renders an 80x24 monospace text grid, custom 8x16 font scaled to 12x24 pixels, and real-time 8-indicator Run Lights (`RUN`, `IDLE`, `TRAP`, `PAGE`, `GC`, `DISK`, `NET`, `FEP`).
+- **Automated Xephyr Server**: Invoked with `--xephyr :N` to spawn an isolated nested X11 server for protocol tunneling without desktop interference.
+- **Headless Mode**: Use `--no-gui` for fast CLI stepping, unit tests, and headless CI runs.
+
+---
+
+## 6. Codebase Map & Module Responsibilities
+
+```text
+ivory/
+├── crates/
+│   ├── ivory-core/           # Low-level primitives, types, and instruction decoder
+│   │   ├── src/address.rs    # 32-bit physical/virtual Address with octal formatting
+│   │   ├── src/cpu.rs        # CpuState, Pc (address + phase), Phase (Even/Odd)
+│   │   ├── src/instruction.rs# 18-bit HalfwordInstruction, AddressingMode, op::* constants
+│   │   └── src/types.rs      # 40-bit Word, DataType (DTP tags), CdrCode
+│   │
+│   ├── ivory-rom/            # EPROM binary unpacking and Motorola S-record loaders
+│   │   ├── src/image.rs      # RomImage parser handling 5-byte physical packing
+│   │   └── src/srec.rs       # S-Record parser
+│   │
+│   ├── ivory-disasm/         # Ivory macroinstruction disassembler & ROM auditor
+│   │   ├── src/disasm.rs     # 256 instruction mnemonics, operand decoding, string search
+│   │   └── src/main.rs       # CLI: --rom, --search, --strings, --diff-drivers
+│   │
+│   └── xl1200-emu/           # Hardware Ivory & Coprocessor Emulator
+│       ├── src/bus.rs        # SystemBus: wired memory, RAM override, PHT translation
+│       ├── src/cpu.rs        # IvoryCpu: pipeline, ALU, fullword & halfword execution
+│       ├── src/debugger.rs   # Interactive REPL debugger (rustyline)
+│       ├── src/gui/          # SDL3 GUI: font, 80x24 terminal grid, Run Lights
+│       ├── src/life_support/ # Coprocessor life-support channels (ColdLoad, X11, Disk, etc.)
+│       ├── src/pht.rs        # Page Hash Table: 26-bit hashbox and 17x+1 rehash
+│       ├── src/registers.rs  # 80+ internal hardware registers (SP, FP, LP, BARs, Control)
+│       ├── src/snapshot.rs   # JSON state save & restore engine
+│       ├── src/trace.rs      # ExecutionTracer for cycle-by-cycle instruction logs
+│       └── src/main.rs       # CLI entry point: --model, -s, -t, -i, --gui, --xephyr
+│
+├── docs/                     # In-depth architectural specifications
+│   ├── internal-registers.md # Detailed 80+ register table and bitfield specifications
+│   ├── paging-system.md      # PHT algorithms, hashbox bit-shuffle, memory zones
+│   ├── instruction-set-lexicon.md # Exhaustive opcode reference and stack effects
+│   ├── traps-and-exceptions.md    # 512-entry trap vector and pre/post-trap mechanics
+│   ├── function-calling-and-stacks.md # 4-stack model, call frames, shallow binding
+│   ├── fep-netboot-analysis.md    # Two-stage FEP analysis and netboot investigation
+│   ├── genera-distribution-media.md # Genera CD-ROMs, 1280-byte sectors, mirror catalog
+│   └── macivory-vs-xl1200-fep.md  # PROM vs Kernel diffs and driver Flavor hierarchies
+│
+├── I_Machine/                # Authoritative Symbolics Internal Engineering PDFs
+└── linux-vlm/                # OpenGenera Virtual Lisp Machine reference source tree
+```
+
+---
+
+## 7. Tooling & Development Workflow
+
+### 7.1 Environment & Nix DevShell
+All Rust tooling must be executed inside the Nix development environment:
+```bash
+nix develop --command cargo build --workspace
+nix develop --command cargo test
+```
+
+### 7.2 Version Control (Jujutsu / `jj`)
+- **Always pass `--no-pager`**: e.g., `jj status --no-pager`, `jj diff --no-pager`, `jj log --no-pager`.
+- **Commit Behavior**: `jj commit -m "..." --no-pager` automatically creates a new empty working copy change (`@`).
+- **Worklogs**: Every completed session must create a worklog in `.agents/worklog/<YYYY-MM-DDTHH-MM-SS.md>` and commit it.
+
+### 7.3 Emulator CLI Quickstart Reference
+
+```bash
+# 1. Run all unit tests
+nix develop --command cargo test
+
+# 2. Batch step MacIvory mode (130 cycles, execution trace, headless)
+nix develop --command cargo run --bin xl1200-emu -- --macivory -s 130 -t --no-gui
+
+# 3. Interactive REPL debugger
+nix develop --command cargo run --bin xl1200-emu -- --macivory -i
+
+# 4. SDL3 Graphical Cold Load Console with Run Lights
+nix develop --command cargo run --bin xl1200-emu -- --macivory -s 130 --gui
+
+# 5. UX1200 Solstice mode with automated nested Xephyr server on :2
+nix develop --command cargo run --bin xl1200-emu -- --ux1200 --xephyr :2 -s 50 --no-gui
+
+# 6. Disassemble Boot ROM from reset vector
+nix develop --command cargo run --bin ivory-disasm -- --rom ivory-fep-roms/fep330/rom.dump -a 0o777400100 -n 32
+
+# 7. Extract clean strings from Boot ROM (skipping tag bytes)
+nix develop --command cargo run --bin ivory-disasm -- --rom ivory-fep-roms/fep330/rom.dump --strings
+
+# 8. Save state snapshot on exit and resume later
+nix develop --command cargo run --bin xl1200-emu -- --macivory -s 100 --save-on-exit state.json --no-gui
+nix develop --command cargo run --bin xl1200-emu -- --macivory --restore state.json -s 50 -t --no-gui
+```
+
+---
+
+## 8. Status & Next Milestones
+
+### Implemented & Verified
+- [x] 40-bit tagged word operations (`Word`, `DataType`, `CdrCode`, `Address`, `Pc`).
+- [x] 5-byte physical EPROM unpacking supporting arbitrary image sizes.
+- [x] 256-entry macroinstruction disassembler with operand resolution and string search.
+- [x] Fullword call instructions (`0o50..=0o57`) and inline literal constant pushes (`< 0o50`).
+- [x] `CdrCode::Jump` single-instruction sequencing skipping Odd halfword padding.
+- [x] Virtual Boot ROM target address resolution (`0x00F8xxxx`, `0x0500xxxx`).
+- [x] Page Hash Table (PHT) with 26-bit hashbox and linear congruential rehash sequence.
+- [x] Complete 80+ internal hardware registers with `%read-internal-register` / `%write-internal-register`.
+- [x] All 7 life-support virtual channels (`ColdLoad`, `Console`, `Disk`, `HostFile`, `Network`, `SCSI`, `Command`).
+- [x] MacIvory (`0o1014`) and Sun UX1200 Solstice (`0o1012`) host personalities.
+- [x] SDL3 Cold Load Console GUI (80x24 terminal, phosphor palette, 8 Run Lights indicators).
+- [x] Automated nested Xephyr server management with clean RAII lifecycle.
+- [x] JSON state snapshot capture and restore.
+
+### Next Implementation Milestones
+1. **Interactive Cold Load Stream Interaction**: Connect terminal keyboard input queue to advance through FEP prompt commands.
+2. **Additional Ivory Macroinstructions**: Add specialized Bignum/Rational arithmetic, byte field operations (`Ldb`, `Dpb`), and array operations (`Aref1`, `Aset1`) as encountered during deep FEP boot sequences.
+3. **Disk Partition Parsing (`.vlmd` / FEP File System)**: Parse FEP disk pack headers and 1280-byte sector disk images.
+4. **Physical XL1200 Hardware Peripheral Emulation**: Implement Western Digital WD33C93 SCSI controller for standalone XL1200 boot from `fep330/rom.dump`.

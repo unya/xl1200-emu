@@ -73,6 +73,7 @@ Upon hardware reset / cold power-on:
 ## Detailed Architectural Specifications
 
 For comprehensive subsystem references extracted and analyzed from the official Symbolics technical specifications:
+- **[Architecture & Developer Master Guide (`docs/DEVELOPER_GUIDE.md`)](file:///home/pl/projects/ivory/docs/DEVELOPER_GUIDE.md)**: Authoritative developer master guide, instruction stream invariants, hardware quirks, and codebase navigation.
 - [Internal Hardware Registers (`docs/internal-registers.md`)](file:///home/pl/projects/ivory/docs/internal-registers.md): Complete 80+ register map, control register bitfields, BARs, and GC oldspace registers.
 - [Paging & Memory Architecture (`docs/paging-system.md`)](file:///home/pl/projects/ivory/docs/paging-system.md): 4 GW address space, 256-word page mapping, Page Hash Table (PHT) structure, hashbox algorithm, and hardware vs. VLM differences.
 - [Macroinstruction Set Lexicon (`docs/instruction-set-lexicon.md`)](file:///home/pl/projects/ivory/docs/instruction-set-lexicon.md): Full categorization of all Ivory instructions, opcodes, addressing modes, and stack semantics.

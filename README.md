@@ -3,7 +3,15 @@
 This repository contains the ongoing reverse engineering effort and hardware-level emulator for **Symbolics Lisp Machines** (specifically the **Symbolics XL1200** workstation powered by the Ivory VLSI Lisp processor).
 
 The primary goal is to run **unmodified** Symbolics XL1200 system software by emulating the machine at the hardware level, starting from the physical Front End Processor (FEP) boot ROMs.
+ 
+---
+ 
+## Documentation & Developer Guide
 
+Before working on the codebase, please consult the comprehensive master reference:
+- **[Architecture & Developer Master Guide (`docs/DEVELOPER_GUIDE.md`)](file:///home/pl/projects/ivory/docs/DEVELOPER_GUIDE.md)**: Authoritative documentation of 40-bit word structures, 5-byte physical EPROM packing, instruction decoding invariants (fullwords vs packed halfwords, `CdrCode::Jump`), virtual Boot ROM addressing, life-support channels (`embCommunicationArea`), and CLI tooling.
+- **[Architecture Hub (`docs/architecture.md`)](file:///home/pl/projects/ivory/docs/architecture.md)**: Index of all subsystem specifications (registers, paging, stacks, traps, and ROM analysis).
+ 
 ---
 
 ## Repository Structure
