@@ -1,0 +1,371 @@
+//! Symbolics Embedded Life-Support Manager.
+//!
+//! Coordinates all virtual device channels (Cold-Load Console, Virtual Disk,
+//! Host Filesystem, Network, SCSI, and RPC Command channels) across both
+//! **MacIvory** and **UX1200** (Solstice) host personalities.
+
+pub mod comm_area;
+pub mod queue;
+pub mod cold_load;
+pub mod disk;
+pub mod host_file;
+pub mod network;
+pub mod scsi;
+pub mod command;
+
+use std::path::{Path, PathBuf};
+use ivory_core::address::Address;
+use ivory_core::types::{CdrCode, DataType, Word};
+use crate::bus::SystemBus;
+use crate::life_support::comm_area::{
+    initialize_comm_area, slot, to_emb_ptr, ResetRequest, SystemType,
+    EMB_COMM_AREA_ADDRESS, NULL_EMB_PTR,
+};
+use crate::life_support::cold_load::ColdLoadChannel;
+use crate::life_support::disk::DiskChannel;
+use crate::life_support::host_file::{HostFileChannel, PathStyle};
+use crate::life_support::network::NetworkChannel;
+use crate::life_support::scsi::SCSIChannel;
+use crate::life_support::command::CommandChannel;
+
+/// Host platform personality for life-support emulation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPersonality {
+    /// Apple Macintosh NuBus coprocessor (MacIvory Model 3, 65ns)
+    MacIvory,
+    /// Sun-3/Sun-4 VME coprocessor board (Solstice / UX1200S)
+    UX1200,
+}
+
+impl HostPersonality {
+    pub fn system_type(self) -> SystemType {
+        match self {
+            HostPersonality::MacIvory => SystemType::MacIvory3,
+            HostPersonality::UX1200 => SystemType::UX1200S,
+        }
+    }
+
+    pub fn path_style(self) -> PathStyle {
+        match self {
+            HostPersonality::MacIvory => PathStyle::MacHFS,
+            HostPersonality::UX1200 => PathStyle::UnixPosix,
+        }
+    }
+}
+
+/// Master Embedded Life-Support Manager.
+pub struct LifeSupportManager {
+    pub personality: HostPersonality,
+    pub cold_load: ColdLoadChannel,
+    pub disk: DiskChannel,
+    pub host_file: HostFileChannel,
+    pub network: NetworkChannel,
+    pub scsi: SCSIChannel,
+    pub command: CommandChannel,
+    pub kernel_rom_words: Vec<Word>,
+    pub kernel_chunk_offset: usize,
+}
+
+impl LifeSupportManager {
+    /// Base addresses for channels within communication memory space (0o001011000).
+    pub const COLD_LOAD_ADDR: u32 = 0o001012000;
+    pub const DISK_ADDR: u32 = 0o001014000;
+    pub const HOST_FILE_ADDR: u32 = 0o001016000;
+    pub const NETWORK_ADDR: u32 = 0o001020000;
+    pub const SCSI_ADDR: u32 = 0o001022000;
+    pub const COMMAND_ADDR: u32 = 0o001024000;
+
+    /// Address where FEP/IFEP loads chunks of kernel/prom.
+    pub const FEP_BUFFER_ADDR: u32 = 0o001030000;
+    pub const FEP_BUFFER_WORDS: usize = 0x2000; // 8192 words (32 KiB)
+
+    /// Initialize the life support subsystem in bus memory.
+    pub fn init(
+        bus: &mut SystemBus,
+        personality: HostPersonality,
+        kernel_path: Option<&Path>,
+        disk_path: Option<&Path>,
+        hostfs_dir: Option<&Path>,
+    ) -> Self {
+        let sys_type = personality.system_type();
+        let total_ram = 0x100_0000; // 16 MWords default RAM
+
+        // 1. Initialize master EmbCommArea at 0o001011000
+        initialize_comm_area(bus, sys_type, total_ram);
+
+        // 2. Initialize each virtual device channel
+        let cold_load = ColdLoadChannel::init(bus, Address(Self::COLD_LOAD_ADDR));
+
+        let disk = if let Some(p) = disk_path {
+            DiskChannel::new_file(bus, Address(Self::DISK_ADDR), 0, p.to_path_buf())
+                .unwrap_or_else(|_| DiskChannel::new_memory(bus, Address(Self::DISK_ADDR), 0, 8192))
+        } else {
+            DiskChannel::new_memory(bus, Address(Self::DISK_ADDR), 0, 8192)
+        };
+
+        let root_dir = hostfs_dir
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("./hostfs"));
+        let host_file = HostFileChannel::init(bus, Address(Self::HOST_FILE_ADDR), root_dir, personality.path_style());
+
+        let mac = match personality {
+            HostPersonality::MacIvory => [0x08, 0x00, 0x07, 0x12, 0x34, 0x56], // Apple OUI (08:00:07)
+            HostPersonality::UX1200 => [0x08, 0x00, 0x20, 0x12, 0x34, 0x56],   // Sun OUI (08:00:20)
+        };
+        let network = NetworkChannel::init(bus, Address(Self::NETWORK_ADDR), mac);
+
+        let scsi = SCSIChannel::init(bus, Address(Self::SCSI_ADDR), 0);
+        let command = CommandChannel::init(bus, Address(Self::COMMAND_ADDR));
+
+        // 3. Thread the channel table linked list:
+        // CommArea.channel_table -> ColdLoad -> Disk -> HostFile -> Network -> SCSI -> Command -> NULL
+        let cold_ptr = to_emb_ptr(Address(Self::COLD_LOAD_ADDR));
+        let disk_ptr = to_emb_ptr(Address(Self::DISK_ADDR));
+        let hf_ptr = to_emb_ptr(Address(Self::HOST_FILE_ADDR));
+        let net_ptr = to_emb_ptr(Address(Self::NETWORK_ADDR));
+        let scsi_ptr = to_emb_ptr(Address(Self::SCSI_ADDR));
+        let cmd_ptr = to_emb_ptr(Address(Self::COMMAND_ADDR));
+
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        bus.write_word(comm_base + slot::CHANNEL_TABLE, Word::new(CdrCode::Next, DataType::Fixnum, cold_ptr));
+        bus.write_word(comm_base + slot::BOOT_DISK_CHANNEL, Word::new(CdrCode::Next, DataType::Fixnum, disk_ptr));
+        bus.write_word(comm_base + slot::COLD_LOAD_CHANNEL, Word::new(CdrCode::Next, DataType::Fixnum, cold_ptr));
+        bus.write_word(comm_base + slot::COMMAND_CHANNEL, Word::new(CdrCode::Next, DataType::Fixnum, cmd_ptr));
+
+        // Channel next pointers (offset 2 in each channel header):
+        bus.write_word(Address(Self::COLD_LOAD_ADDR) + 2, Word::new(CdrCode::Next, DataType::Fixnum, disk_ptr));
+        bus.write_word(Address(Self::DISK_ADDR) + 2, Word::new(CdrCode::Next, DataType::Fixnum, hf_ptr));
+        bus.write_word(Address(Self::HOST_FILE_ADDR) + 2, Word::new(CdrCode::Next, DataType::Fixnum, net_ptr));
+        bus.write_word(Address(Self::NETWORK_ADDR) + 2, Word::new(CdrCode::Next, DataType::Fixnum, scsi_ptr));
+        bus.write_word(Address(Self::SCSI_ADDR) + 2, Word::new(CdrCode::Next, DataType::Fixnum, cmd_ptr));
+        bus.write_word(Address(Self::COMMAND_ADDR) + 2, Word::new(CdrCode::Next, DataType::Fixnum, NULL_EMB_PTR));
+
+        // 4. Configure FEP buffer slots
+        bus.write_word(comm_base + slot::FEP_BUFFER_START, Word::new(CdrCode::Next, DataType::Fixnum, to_emb_ptr(Address(Self::FEP_BUFFER_ADDR))));
+        bus.write_word(comm_base + slot::FEP_BUFFER_SIZE, Word::new(CdrCode::Next, DataType::Fixnum, Self::FEP_BUFFER_WORDS as u32));
+
+        // 5. Initialize BootROM communications area at 0o777400000
+        let brc_base = Address(0o777400000);
+        bus.write_word_ram(brc_base + 0, Word::new(CdrCode::Next, DataType::Locative, EMB_COMM_AREA_ADDRESS));
+        bus.write_word_ram(brc_base + 1, Word::new(CdrCode::Next, DataType::Fixnum, sys_type as u32));
+
+        // 6. Load IFEP kernel or Device-PROM image if present
+        let mut kernel_rom_words = Vec::new();
+        if let Some(kp) = kernel_path {
+            if let Ok(rom) = ivory_rom::RomImage::from_dump_file(kp) {
+                tracing::info!("Loaded {} words from kernel image {}", rom.words().len(), kp.display());
+                kernel_rom_words = rom.words().to_vec();
+            }
+        }
+
+        Self {
+            personality,
+            cold_load,
+            disk,
+            host_file,
+            network,
+            scsi,
+            command,
+            kernel_rom_words,
+            kernel_chunk_offset: 0,
+        }
+    }
+
+    /// Single poll cycle: process reset requests and poll all device channels.
+    pub fn poll(&mut self, bus: &mut SystemBus) {
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        let reset_val = bus.read_word(comm_base + slot::RESET_REQUEST).signed_data();
+        let request = ResetRequest::from(reset_val);
+
+        match request {
+            ResetRequest::DevicePROMReset | ResetRequest::BootReset => {
+                if !self.kernel_rom_words.is_empty() {
+                    let chunk_size = Self::FEP_BUFFER_WORDS.min(self.kernel_rom_words.len().saturating_sub(self.kernel_chunk_offset));
+                    let buf_addr = Address(Self::FEP_BUFFER_ADDR);
+
+                    for i in 0..chunk_size {
+                        let word = self.kernel_rom_words[self.kernel_chunk_offset + i];
+                        bus.write_word(buf_addr + (i as u32), word);
+                    }
+                    self.kernel_chunk_offset += chunk_size;
+
+                    // Acknowledge by writing 0 to reset_request
+                    bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+                }
+            }
+            ResetRequest::AreYouThere => {
+                bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+            }
+            ResetRequest::ReadNVRAM => {
+                bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+            }
+            _ => {}
+        }
+
+        // Poll each channel
+        self.cold_load.poll(bus);
+        self.disk.poll(bus);
+        self.host_file.poll(bus);
+        self.network.poll(bus);
+        self.scsi.poll(bus);
+        self.command.poll(bus);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ivory_rom::RomImage;
+
+    #[test]
+    fn test_comm_area_initialization_macivory_and_ux1200() {
+        let mut bus = SystemBus::new(RomImage::empty());
+
+        // Test MacIvory personality
+        let _ls_mac = LifeSupportManager::init(&mut bus, HostPersonality::MacIvory, None, None, None);
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        assert_eq!(bus.read_word(comm_base + slot::IDENTIFIER).data(), comm_area::MAGIC_IDENTIFIER_DBME);
+        assert_eq!(bus.read_word(comm_base + slot::SYSTEM_TYPE).data(), SystemType::MacIvory3 as u32);
+        assert_eq!(bus.read_word(Address(0o777400001)).data(), SystemType::MacIvory3 as u32);
+
+        // Test UX1200 personality
+        let _ls_ux = LifeSupportManager::init(&mut bus, HostPersonality::UX1200, None, None, None);
+        assert_eq!(bus.read_word(comm_base + slot::SYSTEM_TYPE).data(), SystemType::UX1200S as u32);
+        assert_eq!(bus.read_word(Address(0o777400001)).data(), SystemType::UX1200S as u32);
+    }
+
+    #[test]
+    fn test_channel_table_linked_list() {
+        let mut bus = SystemBus::new(RomImage::empty());
+        let _ls = LifeSupportManager::init(&mut bus, HostPersonality::UX1200, None, None, None);
+
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        let cold_ptr = bus.read_word(comm_base + slot::CHANNEL_TABLE).data();
+        assert_ne!(cold_ptr, NULL_EMB_PTR);
+
+        // Channel 1: ColdLoad
+        let cold_addr = comm_area::from_emb_ptr(cold_ptr);
+        assert_eq!(bus.read_word(cold_addr + 0).data(), cold_load::EMB_COLD_LOAD_CHANNEL_TYPE);
+        let disk_ptr = bus.read_word(cold_addr + 2).data();
+        assert_ne!(disk_ptr, NULL_EMB_PTR);
+
+        // Channel 2: Disk
+        let disk_addr = comm_area::from_emb_ptr(disk_ptr);
+        assert_eq!(bus.read_word(disk_addr + 0).data(), disk::EMB_DISK_CHANNEL_TYPE);
+        let hf_ptr = bus.read_word(disk_addr + 2).data();
+        assert_ne!(hf_ptr, NULL_EMB_PTR);
+
+        // Channel 3: HostFile
+        let hf_addr = comm_area::from_emb_ptr(hf_ptr);
+        assert_eq!(bus.read_word(hf_addr + 0).data(), host_file::EMB_HOST_FILE_CHANNEL_TYPE);
+        let net_ptr = bus.read_word(hf_addr + 2).data();
+        assert_ne!(net_ptr, NULL_EMB_PTR);
+
+        // Channel 4: Network
+        let net_addr = comm_area::from_emb_ptr(net_ptr);
+        assert_eq!(bus.read_word(net_addr + 0).data(), network::EMB_NETWORK_CHANNEL_TYPE);
+        let scsi_ptr = bus.read_word(net_addr + 2).data();
+        assert_ne!(scsi_ptr, NULL_EMB_PTR);
+
+        // Channel 5: SCSI
+        let scsi_addr = comm_area::from_emb_ptr(scsi_ptr);
+        assert_eq!(bus.read_word(scsi_addr + 0).data(), scsi::EMB_SCSI_CHANNEL_TYPE);
+        let cmd_ptr = bus.read_word(scsi_addr + 2).data();
+        assert_ne!(cmd_ptr, NULL_EMB_PTR);
+
+        // Channel 6: Command / RPC (ends list)
+        let cmd_addr = comm_area::from_emb_ptr(cmd_ptr);
+        assert_eq!(bus.read_word(cmd_addr + 0).data(), command::EMB_COMMAND_CHANNEL_TYPE);
+        assert_eq!(bus.read_word(cmd_addr + 2).data(), NULL_EMB_PTR);
+    }
+
+    #[test]
+    fn test_disk_channel_read_write() {
+        let mut bus = SystemBus::new(RomImage::empty());
+        let mut ls = LifeSupportManager::init(&mut bus, HostPersonality::UX1200, None, None, None);
+
+        // Setup a buffer in communication memory
+        let buf_addr = Address(0o001040000);
+        for i in 0..256 {
+            bus.write_word(buf_addr + i, Word::new(CdrCode::Next, DataType::Fixnum, 0xAABB_0000 + i));
+        }
+
+        // Setup Write command block
+        let cmd_addr = Address(0o001050000);
+        bus.write_word(cmd_addr + 0, Word::new(CdrCode::Next, DataType::Fixnum, 1)); // id
+        bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, disk::DiskCmd::Write.opcode()));
+        bus.write_word(cmd_addr + 3, Word::new(CdrCode::Next, DataType::Fixnum, 5)); // page 5
+        bus.write_word(cmd_addr + 4, Word::new(CdrCode::Next, DataType::Fixnum, 1)); // count = 1 page
+        bus.write_word(cmd_addr + 5, Word::new(CdrCode::Next, DataType::Fixnum, 1)); // n_addresses = 1
+        bus.write_word(cmd_addr + 8, Word::new(CdrCode::Next, DataType::Fixnum, to_emb_ptr(buf_addr)));
+        bus.write_word(cmd_addr + 9, Word::new(CdrCode::Next, DataType::Fixnum, 256));
+
+        // Enqueue command & poll
+        ls.disk.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+        ls.poll(&mut bus);
+
+        // Verify command completed with WonStatus
+        let finished_ptr = ls.disk.status_queue.take_word(&mut bus).unwrap();
+        assert_eq!(finished_ptr, to_emb_ptr(cmd_addr));
+        assert_eq!(bus.read_word(cmd_addr + 6).data(), disk::DiskStatus::Won as u32);
+
+        // Now clear buffer and read back from disk page 5
+        for i in 0..256 {
+            bus.write_word(buf_addr + i, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+        }
+        bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, disk::DiskCmd::Read.opcode()));
+        ls.disk.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+        ls.poll(&mut bus);
+
+        assert_eq!(bus.read_word(cmd_addr + 6).data(), disk::DiskStatus::Won as u32);
+        assert_eq!(bus.read_word(buf_addr + 0).data(), 0xAABB_0000);
+        assert_eq!(bus.read_word(buf_addr + 42).data(), 0xAABB_0000 + 42);
+    }
+
+    #[test]
+    fn test_host_file_channel_io() {
+        let temp_dir = std::env::temp_dir().join(format!("ivory_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let mut bus = SystemBus::new(RomImage::empty());
+        let mut ls = LifeSupportManager::init(&mut bus, HostPersonality::UX1200, None, None, Some(&temp_dir));
+
+        // Setup Open Output command
+        let cmd_addr = Address(0o001060000);
+        bus.write_word(cmd_addr + 0, Word::new(CdrCode::Next, DataType::Fixnum, host_file::HostFileOpcode::Open.opcode()));
+        bus.write_word(cmd_addr + 5, Word::new(CdrCode::Next, DataType::Fixnum, 1)); // direction = Output
+        let filename = "test.txt";
+        bus.write_word(cmd_addr + 6, Word::new(CdrCode::Next, DataType::Fixnum, filename.len() as u32));
+        host_file::HostFileChannel::write_bytes_to_memory(&mut bus, cmd_addr + 7, filename.as_bytes());
+
+        ls.host_file.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+        ls.poll(&mut bus);
+
+        let ref_num = bus.read_word(cmd_addr + 2).data();
+        assert_ne!(ref_num, 0);
+        assert_eq!(bus.read_word(cmd_addr + 3).data(), host_file::HostFileError::NoError as u32);
+
+        // Write data "Hello Ivory"
+        let data = b"Hello Ivory";
+        bus.write_word(cmd_addr + 0, Word::new(CdrCode::Next, DataType::Fixnum, host_file::HostFileOpcode::WriteData.opcode()));
+        bus.write_word(cmd_addr + 5, Word::new(CdrCode::Next, DataType::Fixnum, 0)); // position
+        bus.write_word(cmd_addr + 6, Word::new(CdrCode::Next, DataType::Fixnum, data.len() as u32));
+        host_file::HostFileChannel::write_bytes_to_memory(&mut bus, cmd_addr + 7, data);
+
+        ls.host_file.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+        ls.poll(&mut bus);
+        assert_eq!(bus.read_word(cmd_addr + 3).data(), host_file::HostFileError::NoError as u32);
+
+        // Close file
+        bus.write_word(cmd_addr + 0, Word::new(CdrCode::Next, DataType::Fixnum, host_file::HostFileOpcode::Close.opcode()));
+        ls.host_file.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+        ls.poll(&mut bus);
+        assert_eq!(bus.read_word(cmd_addr + 3).data(), host_file::HostFileError::NoError as u32);
+
+        // Verify written file exists on host
+        let content = std::fs::read(temp_dir.join(filename)).unwrap();
+        assert_eq!(content, data);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}

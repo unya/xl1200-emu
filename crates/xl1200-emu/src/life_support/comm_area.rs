@@ -1,0 +1,186 @@
+//! Embedded Communication Area (`embCommunicationArea`) structure & definitions.
+//!
+//! Maps to `docs/reference/macivory/substrate/embed.h` and `linux-vlm/life-support/embed.h`.
+
+use ivory_core::address::Address;
+use ivory_core::types::{CdrCode, DataType, Word};
+use crate::bus::SystemBus;
+
+/// Octal physical address of the Embedded Communication Area (0o001011000).
+pub const EMB_COMM_AREA_ADDRESS: u32 = 0o001011000;
+
+/// Magic identifier 'DBME' (0x454D4244 in big-endian ASCII: "EMBD").
+pub const MAGIC_IDENTIFIER_DBME: u32 = 0x454D4244;
+/// Communication architecture version 1.
+pub const COMM_ARCHITECTURE_VERSION: u32 = 1;
+
+/// System types for Symbolics Ivory coprocessor systems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SystemType {
+    UX400G = 0o1003,      // SGI Iris box with Merlin board
+    XL400 = 0o1004,       // Standalone Merlin-I system
+    MacIvory1 = 0o1005,   // 2-card NuBus Ivory Mac coprocessor (240ns)
+    MacIvory2 = 0o1006,   // 2-card NuBus Ivory Mac coprocessor (140ns)
+    UX400S = 0o1007,      // Sun-3/Sun-4 running SunOS with Merlin board (Solstice)
+    XL1200 = 0o1011,      // Standalone Merlin-II system
+    UX1200S = 0o1012,     // Sun-3/Sun-4 running SunOS with Merlin-II board (Solstice)
+    UX1200G = 0o1013,     // SGI box with Merlin-II board
+    MacIvory3 = 0o1014,   // 1-card NuBus Ivory Mac coprocessor (65ns)
+    NXP1000 = 0o1015,     // Domino board standalone system
+    VLM = 0o1016,         // Virtual Lisp Machine
+}
+
+/// Slot offsets (in 32-bit words) from EMB_COMM_AREA_ADDRESS.
+pub mod slot {
+    pub const IDENTIFIER: u32 = 0;
+    pub const VERSION: u32 = 1;
+    pub const SYSTEM_TYPE: u32 = 2;
+    pub const NUMBER_OF_SLOTS: u32 = 3;
+    pub const COMM_MEMORY_SIZE: u32 = 4;
+
+    pub const LIFE_SUPPORT_VERSION: u32 = 5;
+    pub const SUPPORT_LIBRARY_VERSION: u32 = 6;
+    pub const GUEST_MAJOR_VERSION: u32 = 7;
+    pub const GUEST_MINOR_VERSION: u32 = 8;
+    pub const FEP_MAJOR_VERSION: u32 = 9;
+    pub const FEP_MINOR_VERSION: u32 = 10;
+
+    pub const GUEST_BUFFER_START: u32 = 11;
+    pub const GUEST_BUFFER_SIZE: u32 = 12;
+    pub const HOST_BUFFER_START: u32 = 13;
+    pub const HOST_BUFFER_SIZE: u32 = 14;
+    pub const FEP_BUFFER_START: u32 = 15;
+    pub const FEP_BUFFER_SIZE: u32 = 16;
+
+    pub const GUEST_TO_HOST_SIGNALS: u32 = 17;
+    pub const LIVE_GUEST_TO_HOST_SIGNALS: u32 = 18;
+    pub const HOST_TO_GUEST_SIGNALS: u32 = 19;
+    pub const LIVE_HOST_TO_GUEST_SIGNALS: u32 = 20;
+
+    pub const CHANNEL_TABLE: u32 = 21;
+    pub const BOOT_DISK_CHANNEL: u32 = 22;
+    pub const COLD_LOAD_CHANNEL: u32 = 23;
+    pub const COMMAND_CHANNEL: u32 = 24;
+
+    pub const MAIN_MEMORY_MAP: u32 = 25;
+    pub const MAIN_MEMORY_MAP_SIZE: u32 = 26;
+    pub const BAD_MEMORY_MAP: u32 = 27;
+    pub const BAD_MEMORY_MAP_SIZE: u32 = 28;
+
+    pub const CLOCK_SIGNAL: u32 = 29;
+    pub const CLOCK_INTERVAL: u32 = 30;
+    pub const RUN_LIGHTS: u32 = 31;
+    pub const RESET_REQUEST: u32 = 32;
+    pub const BOARD_SERIAL_NUMBER: u32 = 33;
+    pub const BOARD_MAJOR_VERSION: u32 = 34;
+    pub const BOARD_MINOR_VERSION: u32 = 35;
+    pub const SPY_COMMAND: u32 = 36;
+    pub const SPY_STATUS: u32 = 37;
+    pub const STOP_REQUEST: u32 = 38;
+    pub const FEP_STATUS: u32 = 39;
+    pub const RESTART_APPLICATIONS: u32 = 40;
+    pub const BASE_REGISTER: u32 = 42;
+    pub const HOST_OS_VERSION: u32 = 43;
+}
+
+/// Reset Request codes from embed.h
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum ResetRequest {
+    ReadNVRAM = -6,
+    WriteNVRAM = -5,
+    AreYouThere = -4,
+    BootReset = -3,
+    DevicePROMReset = -2,
+    FEPReset = -1,
+    NoReset = 0,
+    LispReset = 1,
+}
+
+impl From<i32> for ResetRequest {
+    fn from(val: i32) -> Self {
+        match val {
+            -6 => ResetRequest::ReadNVRAM,
+            -5 => ResetRequest::WriteNVRAM,
+            -4 => ResetRequest::AreYouThere,
+            -3 => ResetRequest::BootReset,
+            -2 => ResetRequest::DevicePROMReset,
+            -1 => ResetRequest::FEPReset,
+            1 => ResetRequest::LispReset,
+            _ => ResetRequest::NoReset,
+        }
+    }
+}
+
+/// Null pointer representation in communication area (word offset -1).
+pub const NULL_EMB_PTR: u32 = 0xFFFF_FFFF;
+
+/// Convert an absolute memory address to an EmbPtr word offset from EMB_COMM_AREA_ADDRESS.
+#[inline]
+pub fn to_emb_ptr(addr: Address) -> u32 {
+    let base = EMB_COMM_AREA_ADDRESS;
+    let u = addr.as_u32();
+    if u >= base {
+        u - base
+    } else {
+        NULL_EMB_PTR
+    }
+}
+
+/// Convert an EmbPtr word offset to an absolute physical Address.
+#[inline]
+pub fn from_emb_ptr(ptr: u32) -> Address {
+    if ptr == NULL_EMB_PTR {
+        Address(0)
+    } else {
+        Address(EMB_COMM_AREA_ADDRESS + ptr)
+    }
+}
+
+/// Initialize the EmbCommArea in shared memory.
+pub fn initialize_comm_area(bus: &mut SystemBus, system_type: SystemType, total_ram_words: u32) {
+    let base = Address(EMB_COMM_AREA_ADDRESS);
+
+    // Zero out the 512-word header
+    for i in 0..512 {
+        bus.write_word(base + i, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+    }
+
+    bus.write_word(base + slot::IDENTIFIER, Word::new(CdrCode::Next, DataType::Fixnum, MAGIC_IDENTIFIER_DBME));
+    bus.write_word(base + slot::VERSION, Word::new(CdrCode::Next, DataType::Fixnum, COMM_ARCHITECTURE_VERSION));
+    bus.write_word(base + slot::SYSTEM_TYPE, Word::new(CdrCode::Next, DataType::Fixnum, system_type as u32));
+    bus.write_word(base + slot::NUMBER_OF_SLOTS, Word::new(CdrCode::Next, DataType::Fixnum, 64));
+    bus.write_word(base + slot::COMM_MEMORY_SIZE, Word::new(CdrCode::Next, DataType::Fixnum, 0x10000)); // 64K words
+
+    bus.write_word(base + slot::LIFE_SUPPORT_VERSION, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    bus.write_word(base + slot::SUPPORT_LIBRARY_VERSION, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+
+    // Channels initially null
+    bus.write_word(base + slot::CHANNEL_TABLE, Word::new(CdrCode::Next, DataType::Fixnum, NULL_EMB_PTR));
+    bus.write_word(base + slot::BOOT_DISK_CHANNEL, Word::new(CdrCode::Next, DataType::Fixnum, NULL_EMB_PTR));
+    bus.write_word(base + slot::COLD_LOAD_CHANNEL, Word::new(CdrCode::Next, DataType::Fixnum, NULL_EMB_PTR));
+    bus.write_word(base + slot::COMMAND_CHANNEL, Word::new(CdrCode::Next, DataType::Fixnum, NULL_EMB_PTR));
+
+    // Memory map: 1 map entry covering total_ram_words
+    let map_addr = base + 128;
+    bus.write_word(map_addr + 0, Word::new(CdrCode::Next, DataType::Fixnum, 0)); // base = 0
+    bus.write_word(map_addr + 1, Word::new(CdrCode::Next, DataType::Fixnum, total_ram_words));
+    bus.write_word(base + slot::MAIN_MEMORY_MAP, Word::new(CdrCode::Next, DataType::Fixnum, to_emb_ptr(map_addr)));
+    bus.write_word(base + slot::MAIN_MEMORY_MAP_SIZE, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    bus.write_word(base + slot::BAD_MEMORY_MAP_SIZE, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+
+    bus.write_word(base + slot::CLOCK_SIGNAL, Word::new(CdrCode::Next, DataType::Fixnum, 0xFFFF_FFFF));
+    bus.write_word(base + slot::CLOCK_INTERVAL, Word::new(CdrCode::Next, DataType::Fixnum, 16667)); // 60 Hz (~16.6ms)
+
+    bus.write_word(base + slot::BOARD_SERIAL_NUMBER, Word::new(CdrCode::Next, DataType::Fixnum, 42001));
+    bus.write_word(base + slot::BOARD_MAJOR_VERSION, Word::new(CdrCode::Next, DataType::Fixnum, 3));
+    bus.write_word(base + slot::BOARD_MINOR_VERSION, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+
+    // Host OS version (e.g. System 7.1 / SunOS 4.1.3)
+    let os_ver = match system_type {
+        SystemType::UX1200S | SystemType::UX400S => 0x0401_0300, // SunOS 4.1.3
+        _ => 0x0710_0000, // MacOS 7.1.0
+    };
+    bus.write_word(base + slot::HOST_OS_VERSION, Word::new(CdrCode::Next, DataType::Fixnum, os_ver));
+}

@@ -16,7 +16,7 @@ use ivory_disasm::disassemble_word;
 use rustyline::error::ReadlineError;
 use rustyline::history::History;
 use rustyline::DefaultEditor;
-use crate::macivory::MacIvoryLifeSupport;
+use crate::life_support::LifeSupportManager;
 use std::path::{Path, PathBuf};
 
 /// Interactive debugger harness wrapping CPU, bus, tracer, and readline REPL.
@@ -26,7 +26,7 @@ pub struct Debugger {
     pub breakpoints: Vec<Address>,
     pub tracer: ExecutionTracer,
     pub history_path: PathBuf,
-    pub macivory: Option<MacIvoryLifeSupport>,
+    pub life_support: Option<LifeSupportManager>,
 }
 
 impl Debugger {
@@ -46,7 +46,7 @@ impl Debugger {
             breakpoints: Vec::new(),
             tracer: ExecutionTracer::new(),
             history_path,
-            macivory: None,
+            life_support: None,
         }
     }
 
@@ -55,27 +55,40 @@ impl Debugger {
         self.history_path = path.as_ref().to_path_buf();
     }
 
-    /// Parse an address string (octal, hex, or decimal).
+    /// Set breakpoints list.
+    pub fn set_breakpoints(&mut self, bps: Vec<Address>) {
+        self.breakpoints = bps;
+    }
+
+    /// Add a single breakpoint.
+    pub fn add_breakpoint(&mut self, addr: Address) {
+        if !self.breakpoints.contains(&addr) {
+            self.breakpoints.push(addr);
+        }
+    }
+
+    /// Remove a single breakpoint.
+    pub fn remove_breakpoint(&mut self, addr: Address) -> bool {
+        let before_len = self.breakpoints.len();
+        self.breakpoints.retain(|&b| b != addr);
+        self.breakpoints.len() < before_len
+    }
+
+    /// Resolve an address string in hex (0x...) or octal (0o... or plain octal).
     pub fn parse_address(s: &str) -> Result<Address> {
-        let s = s.trim();
-        if let Some(rest) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
-            let val = u32::from_str_radix(rest, 8)?;
-            return Ok(Address(val));
-        }
-        if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            let val = u32::from_str_radix(rest, 16)?;
-            return Ok(Address(val));
-        }
-        // Default to octal if length >= 6 (canonical Symbolics addresses), else try decimal then octal
-        if s.len() >= 6 {
-            if let Ok(val) = u32::from_str_radix(s, 8) {
-                return Ok(Address(val));
-            }
-        }
-        if let Ok(val) = s.parse::<u32>() {
-            return Ok(Address(val));
-        }
-        let val = u32::from_str_radix(s, 8).context(format!("Invalid address: '{s}'"))?;
+        let clean = s.trim();
+        let val = if clean.starts_with("0x") || clean.starts_with("0X") {
+            u32::from_str_radix(&clean[2..], 16)
+                .with_context(|| format!("Invalid hex address: {}", clean))?
+        } else if clean.starts_with("0o") || clean.starts_with("0O") {
+            u32::from_str_radix(&clean[2..], 8)
+                .with_context(|| format!("Invalid octal address: {}", clean))?
+        } else {
+            // Default to octal per Ivory conventions, fallback to hex if invalid octal
+            u32::from_str_radix(clean, 8)
+                .or_else(|_| u32::from_str_radix(clean, 16))
+                .with_context(|| format!("Invalid address (tried octal and hex): {}", clean))?
+        };
         Ok(Address(val))
     }
 
@@ -105,8 +118,8 @@ impl Debugger {
 
         self.cpu.step(&mut self.bus)?;
 
-        // Poll MacIvory life-support channels if enabled
-        if let Some(ls) = &mut self.macivory {
+        // Poll embedded life-support channels if enabled
+        if let Some(ls) = &mut self.life_support {
             ls.poll(&mut self.bus);
         }
 

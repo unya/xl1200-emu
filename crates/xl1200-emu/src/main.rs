@@ -5,18 +5,22 @@ use clap::Parser;
 use ivory_core::address::Address;
 use ivory_rom::RomImage;
 use std::path::PathBuf;
-use xl1200_emu::{Debugger, EmulatorSnapshot, SystemBus};
+use xl1200_emu::{Debugger, EmulatorSnapshot, HostPersonality, LifeSupportManager, SystemBus};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Symbolics XL1200 Hardware Emulator & Interactive Debugger")]
 struct Args {
-    /// Target platform model: "xl1200" or "macivory"
+    /// Target platform model: "xl1200", "macivory", or "ux1200"
     #[arg(short, long, default_value = "xl1200")]
     model: String,
 
     /// Shortcut flag to select MacIvory coprocessor mode
     #[arg(long)]
     macivory: bool,
+
+    /// Shortcut flag to select UX1200 (Solstice / Unix) coprocessor mode
+    #[arg(long)]
+    ux1200: bool,
 
     /// Path to boot ROM dump file (defaults to fep330/rom.dump or MacIvory Device-PROM)
     #[arg(short, long)]
@@ -25,6 +29,14 @@ struct Args {
     /// Path to IFEP kernel binary (for MacIvory chunk feeder)
     #[arg(long)]
     kernel: Option<PathBuf>,
+
+    /// Path to virtual disk image file (for EmbDiskChannel)
+    #[arg(long)]
+    disk: Option<PathBuf>,
+
+    /// Path to host filesystem root directory (for EmbHostFileChannel)
+    #[arg(long)]
+    hostfs: Option<PathBuf>,
 
     /// Number of instruction halfwords to step in batch mode
     #[arg(short = 's', long, default_value = "16")]
@@ -64,8 +76,9 @@ fn main() -> Result<()> {
     let args = Args::parse();
 
     let is_macivory = args.macivory || args.model.to_lowercase() == "macivory";
+    let is_ux1200 = args.ux1200 || args.model.to_lowercase() == "ux1200";
 
-    let default_rom_str = if is_macivory {
+    let default_rom_str = if is_macivory || is_ux1200 {
         "docs/reference/macivory/fep/Device-PROM"
     } else {
         "ivory-fep-roms/fep330/rom.dump"
@@ -74,6 +87,8 @@ fn main() -> Result<()> {
 
     let banner = if is_macivory {
         " Symbolics MacIvory Model 3 Coprocessor Emulator"
+    } else if is_ux1200 {
+        " Symbolics UX1200 Coprocessor Emulator (Solstice / SunOS Personality)"
     } else {
         " Symbolics XL1200 Hardware Emulator (Ivory Architecture)"
     };
@@ -81,7 +96,14 @@ fn main() -> Result<()> {
     println!("============================================================");
     println!("{banner}");
     println!("============================================================");
-    println!("[*] Platform Model: {}", if is_macivory { "MacIvory (Coprocessor Mode)" } else { "XL1200 (Standalone Hardware)" });
+    let model_str = if is_macivory {
+        "MacIvory (Coprocessor Mode)"
+    } else if is_ux1200 {
+        "UX1200 (Solstice / Unix Coprocessor Mode)"
+    } else {
+        "XL1200 (Standalone Hardware)"
+    };
+    println!("[*] Platform Model: {model_str}");
 
     println!("[*] Loading Boot ROM from: {}", rom_path.display());
     let rom = RomImage::from_dump_file(&rom_path)
@@ -94,20 +116,33 @@ fn main() -> Result<()> {
     let bus = SystemBus::new(rom);
     let mut dbg = Debugger::new(bus);
 
-    if is_macivory {
-        let default_kernel = PathBuf::from("docs/reference/macivory/fep/IFEP-Kernel");
-        let kernel_path = args.kernel.as_ref().unwrap_or(&default_kernel);
-        let kernel_bytes = if kernel_path.exists() {
-            println!("[*] Loaded MacIvory IFEP kernel for chunk feeder: {}", kernel_path.display());
-            Some(std::fs::read(kernel_path)?)
+    if is_macivory || is_ux1200 {
+        let personality = if is_ux1200 {
+            HostPersonality::UX1200
         } else {
-            None
+            HostPersonality::MacIvory
         };
-        let ls = xl1200_emu::MacIvoryLifeSupport::new(kernel_bytes);
-        ls.initialize_memory(&mut dbg.bus);
-        println!("[*] MacIvory Life-Support initialized at embCommunicationArea: 0o001011000");
+
+        let default_kernel = PathBuf::from("docs/reference/macivory/fep/IFEP-Kernel");
+        let kernel_path = args.kernel.as_ref().or_else(|| {
+            if default_kernel.exists() {
+                Some(&default_kernel)
+            } else {
+                None
+            }
+        });
+
+        let ls = LifeSupportManager::init(
+            &mut dbg.bus,
+            personality,
+            kernel_path.map(|p| p.as_path()),
+            args.disk.as_deref(),
+            args.hostfs.as_deref(),
+        );
+        println!("[*] Embedded Life-Support ({:?}) initialized at embCommunicationArea: 0o001011000", personality);
+        println!("[*] Virtual device channels: ColdLoad, Disk, HostFile, Network, SCSI, RPC linked in channel_table");
         println!("[*] BootROM communications area initialized at: 0o777400000");
-        dbg.macivory = Some(ls);
+        dbg.life_support = Some(ls);
     }
 
     if let Some(hist_path) = args.history_file {
@@ -139,19 +174,19 @@ fn main() -> Result<()> {
     }
 
     if args.interactive {
-        // Run interactive debugger REPL
+        println!("\n[*] Entering interactive debugger REPL. Type 'help' for commands.");
         dbg.run_interactive()?;
     } else {
-        // Run batch mode execution
         println!("\n[*] Running batch mode: stepping {} halfword instructions:", args.steps);
         dbg.step_n(args.steps).map_err(|e| anyhow::anyhow!(e))?;
         println!("\n[*] Batch stepping complete. Final cycle count: {}", dbg.cpu.state.cycle_count);
     }
 
-    if let Some(save_path) = args.save_on_exit {
+    // Save snapshot on exit if requested
+    if let Some(save_path) = &args.save_on_exit {
+        println!("[*] Saving exit snapshot to: {}", save_path.display());
         let snapshot = EmulatorSnapshot::capture(&dbg.cpu, &dbg.bus, &dbg.breakpoints);
-        snapshot.save_to_file(&save_path)?;
-        println!("[*] Final state saved to: {}", save_path.display());
+        snapshot.save_to_file(save_path)?;
     }
 
     Ok(())
