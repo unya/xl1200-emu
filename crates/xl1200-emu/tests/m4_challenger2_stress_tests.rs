@@ -196,6 +196,11 @@ fn test_c2_scsi_dma_framebuffer_multiword_stride_and_dirty_tracking() {
     let _w3 = bus.read_word(Address(FB_BASE_ADDR + 12));
     let fb = bus.hardware().unwrap().framebuffer.borrow();
 
+    assert_eq!(w0.data(), 0x1122_3344, "Word 0 must not be clobbered by subsequent words");
+    assert_eq!(w1.data(), 0x5566_7788, "Word 1 must be at FB_BASE_ADDR + 4");
+    assert_eq!(fb.memory[1279], 0xAB, "Byte 1279 must receive written data");
+    assert!(fb.is_line_dirty(7), "Scanline 7 must be marked dirty for 1280-byte transfer");
+
     if w0.data() != 0x1122_3344 || !fb.is_line_dirty(7) {
         eprintln!(
             "[!] EMPIRICAL BUG CONFIRMED: Framebuffer DMA stride defect in HardwareManager (crates/xl1200-emu/src/hw/mod.rs:230). \
@@ -263,13 +268,13 @@ fn test_c2_scsi_cdb_read10_lba_overflow_boundary() {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut test_scsi = scsi.clone();
         test_scsi.process_cdb(None);
+        test_scsi
     }));
 
-    if let Err(_) = res {
-        eprintln!("[!] EMPIRICAL BUG CONFIRMED: read_sectors_from_disk panics on u32 overflow (start_lba + i) when LBA = 0xFFFFFFFF and count > 1");
-    } else {
-        println!("[*] READ(10) LBA overflow handled without panic");
-    }
+    assert!(res.is_ok(), "process_cdb must not panic on start_lba = 0xFFFF_FFFF with count > 1");
+    let test_scsi = res.unwrap();
+    assert_eq!(test_scsi.data_fifo.len(), 2 * SECTOR_BYTES, "FIFO must hold 2 sectors of zeroes");
+    println!("[*] READ(10) LBA overflow handled without panic and returned 2 zero-filled sectors");
 }
 
 #[test]
@@ -784,3 +789,214 @@ fn test_c2_authentic_rom_extended_stepping_200000_cycles() {
     let step_res_c22 = cpu.step(&mut bus);
     assert!(step_res_c22.is_err(), "Cycle 22 must cleanly halt on MonitorForward");
 }
+
+// ============================================================================
+// Group 6: Empirical Adversarial Stress Harness (R3 Remediation Verification)
+// ============================================================================
+
+#[test]
+fn test_c2_framebuffer_dma_full_raster_stress_163840_bytes() {
+    let hw = HardwareManager::new();
+    let rom = RomImage::empty();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+
+    // Stream 128 sectors (128 * 1280 bytes = 163,840 bytes = 40,960 32-bit words)
+    // filling the entire 1280x1024 monochrome framebuffer.
+    for sector_idx in 0..128 {
+        let mut sector = vec![0u8; SECTOR_BYTES];
+        for word_in_sec in 0..SECTOR_WORDS32 {
+            let global_word = (sector_idx * SECTOR_WORDS32 + word_in_sec) as u32;
+            let val = 0xA000_0000 | global_word;
+            let offset = word_in_sec * 4;
+            sector[offset] = (val >> 24) as u8;
+            sector[offset + 1] = (val >> 16) as u8;
+            sector[offset + 2] = (val >> 8) as u8;
+            sector[offset + 3] = val as u8;
+        }
+
+        let dest_pma = FB_BASE_ADDR + ((sector_idx * SECTOR_BYTES) as u32);
+        bus.arm_scsi_dma(dest_pma, SECTOR_BYTES as u32);
+        bus.hardware().unwrap().scsi.borrow_mut().data_fifo = sector;
+
+        // Trigger DMA
+        bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, SECTOR_BYTES as u32));
+    }
+
+    let fb = bus.hardware().unwrap().framebuffer.borrow();
+
+    // Verify all 1,024 scanlines are marked dirty
+    for y in 0..FB_HEIGHT {
+        assert!(fb.is_line_dirty(y), "Scanline {} must be marked dirty after full raster DMA", y);
+    }
+
+    // Verify all 160 pages are marked dirty
+    assert_eq!(fb.dirty_pages.count_dirty(), 160, "All 160 framebuffer pages must be marked dirty");
+
+    // Spot check words across the entire raster: beginning, middle, and end
+    drop(fb);
+    for &check_word_idx in &[0, 1, 2, 3, 319, 320, 1000, 5000, 20000, 40958, 40959] {
+        let check_pma = FB_BASE_ADDR + (check_word_idx * 4);
+        let read = bus.read_word(Address(check_pma));
+        let expected = 0xA000_0000 | check_word_idx;
+        assert_eq!(
+            read.data(),
+            expected,
+            "Word at index {} (PMA {:#010x}) must be {:#010x}, got {:#010x}",
+            check_word_idx, check_pma, expected, read.data()
+        );
+    }
+}
+
+#[test]
+fn test_c2_scsi_cdb_read10_saturating_add_massive_count_and_boundaries() {
+    let mut scsi = Wd33c93Controller::new();
+
+    // 1. Test near-overflow LBA (0xFFFF_FFFE) with count = 10
+    scsi.internal_regs[0x03] = cdb_opcode::READ_10;
+    scsi.internal_regs[0x05] = 0xFF;
+    scsi.internal_regs[0x06] = 0xFF;
+    scsi.internal_regs[0x07] = 0xFF;
+    scsi.internal_regs[0x08] = 0xFE; // LBA = 0xFFFF_FFFE
+    scsi.internal_regs[0x09] = 0x00;
+    scsi.internal_regs[0x0A] = 0x0A; // Count = 10
+
+    let res1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut test_scsi = scsi.clone();
+        test_scsi.process_cdb(None);
+        test_scsi
+    }));
+    assert!(res1.is_ok(), "READ(10) at 0xFFFF_FFFE with count=10 must not panic");
+    let test_scsi1 = res1.unwrap();
+    assert_eq!(test_scsi1.data_fifo.len(), 10 * SECTOR_BYTES);
+
+    // 2. Test max LBA (0xFFFF_FFFF) with massive count = 500
+    scsi.internal_regs[0x08] = 0xFF; // LBA = 0xFFFF_FFFF
+    scsi.internal_regs[0x09] = 0x01;
+    scsi.internal_regs[0x0A] = 0xF4; // Count = 500
+
+    let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut test_scsi = scsi.clone();
+        test_scsi.process_cdb(None);
+        test_scsi
+    }));
+    assert!(res2.is_ok(), "READ(10) at 0xFFFF_FFFF with count=500 must not panic");
+    let test_scsi2 = res2.unwrap();
+    assert_eq!(test_scsi2.data_fifo.len(), 500 * SECTOR_BYTES);
+}
+
+#[test]
+fn test_c2_scsi_dma_boot_rom_suppression_and_straddle_stress() {
+    let Some(rom) = load_authentic_fep330_rom() else {
+        return;
+    };
+    let hw = HardwareManager::new();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+
+    let rom_start = Address::BOOT_ROM_START.as_u32();
+    let rom_end = Address::BOOT_ROM_END.as_u32();
+    let authentic_start_word = bus.read_word(Address(rom_start));
+    let authentic_end_word = bus.read_word(Address(rom_end));
+
+    // 1. DMA targeting BOOT_ROM_START
+    bus.arm_scsi_dma(rom_start, 1280);
+    bus.hardware().unwrap().scsi.borrow_mut().data_fifo = vec![0xCC; 1280];
+    bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
+
+    assert!(bus.ram.get(&rom_start).is_none(), "BOOT_ROM_START in RAM must remain unpopulated");
+    assert_eq!(bus.read_word(Address(rom_start)), authentic_start_word, "ROM start word must be preserved");
+
+    // 2. DMA targeting BOOT_ROM_END
+    bus.arm_scsi_dma(rom_end, 1280);
+    bus.hardware().unwrap().scsi.borrow_mut().data_fifo = vec![0xDD; 1280];
+    bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
+
+    assert!(bus.ram.get(&rom_end).is_none(), "BOOT_ROM_END in RAM must remain unpopulated");
+    assert_eq!(bus.read_word(Address(rom_end)), authentic_end_word, "ROM end word must be preserved");
+
+    // 3. DMA targeting Zone 31 VMA for Boot ROM (0xFFFE_0000 -> 0o777400000)
+    let vma_boot_rom = 0xF800_0000 | rom_start;
+    bus.arm_scsi_dma(vma_boot_rom, 1280);
+    bus.hardware().unwrap().scsi.borrow_mut().data_fifo = vec![0xEE; 1280];
+    bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
+
+    assert!(bus.ram.get(&rom_start).is_none(), "VMA-addressed Boot ROM in RAM must remain unpopulated");
+    assert_eq!(bus.read_word(Address(vma_boot_rom)), authentic_start_word);
+
+    // 4. DMA straddling the Boot ROM lower boundary:
+    //    Start at (BOOT_ROM_START - 100), write 320 words (1280 bytes).
+    //    Words 0..100 fall in RAM; Words 100..320 fall in Boot ROM.
+    let straddle_addr = rom_start - 100;
+    bus.arm_scsi_dma(straddle_addr, 1280);
+    bus.hardware().unwrap().scsi.borrow_mut().data_fifo = vec![0x77; 1280];
+    bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
+
+    // RAM words before BOOT_ROM_START must be written
+    for i in 0..100 {
+        let addr = straddle_addr + i;
+        assert!(bus.ram.contains_key(&addr), "RAM word at {:#010x} before Boot ROM must be written", addr);
+    }
+    // ROM words at and after BOOT_ROM_START must NOT be in RAM
+    for i in 100..320 {
+        let addr = straddle_addr + i;
+        assert!(bus.ram.get(&addr).is_none(), "ROM word at {:#010x} must NOT be written to RAM", addr);
+    }
+}
+
+#[test]
+fn test_c2_authentic_rom_stepping_50000_cycles_reset_loop_stress() {
+    let Some(rom) = load_authentic_fep330_rom() else {
+        eprintln!("[!] Skipping test: ivory-fep-roms/fep330/rom.dump not found");
+        return;
+    };
+    let rom_words = rom.word_count();
+    let hw = HardwareManager::new();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+    let mut cpu = IvoryCpu::new();
+
+    let iterations = 2_500;
+    let mut total_cycles = 0;
+
+    for reboot in 1..=iterations {
+        cpu.reset_with_bus(&bus);
+        assert_eq!(cpu.state.pc.address, Address(0o0777425542), "Reboot #{}: PC reset", reboot);
+        assert_eq!(cpu.state.pc.phase, Phase::Even);
+        assert_eq!(cpu.state.cycle_count, 0);
+        assert!(!cpu.state.halted);
+
+        // Step 21 authentic cycles
+        for cycle in 1..=21 {
+            let res = cpu.step(&mut bus);
+            assert!(res.is_ok(), "Reboot #{} cycle {} failed: {:?}", reboot, cycle, res.err());
+            assert!(!cpu.state.halted, "Reboot #{} cycle {} halted prematurely", reboot, cycle);
+
+            // Strict executable bounds assertions:
+            let pc_addr = cpu.state.pc.address;
+            assert!(pc_addr.is_boot_rom(), "Reboot #{} cycle {}: PC {:?} must be in Boot ROM", reboot, cycle, pc_addr);
+            assert!(
+                pc_addr.boot_rom_offset().unwrap() < rom_words,
+                "Reboot #{} cycle {}: PC offset must be < rom_words ({})", reboot, cycle, rom_words
+            );
+            assert!(
+                cpu.state.sp.as_u32() < 0o001000000,
+                "Reboot #{} cycle {}: SP {:?} must be in scratch RAM", reboot, cycle, cpu.state.sp
+            );
+        }
+
+        assert_eq!(cpu.state.cycle_count, 21);
+        total_cycles += 21;
+
+        // Cycle 22: CallIndirect to MonitorForward halts cleanly without frame/register corruption
+        let sp_before = cpu.state.sp;
+        let cr_before = cpu.state.control;
+        let res_c22 = cpu.step(&mut bus);
+        assert!(res_c22.is_err(), "Reboot #{} cycle 22 must return Err on MonitorForward", reboot);
+        assert!(res_c22.unwrap_err().contains("call-indirect-non-callable-target"));
+        assert_eq!(cpu.state.sp, sp_before, "Reboot #{}: SP must not be corrupted", reboot);
+        assert_eq!(cpu.state.control, cr_before, "Reboot #{}: Control register must be untouched", reboot);
+        assert_ne!(cpu.state.pc.address, Address(0o0777401744), "Reboot #{}: Must not hit cycle 30 barrier", reboot);
+    }
+
+    assert_eq!(total_cycles, 52_500, "Must have executed 52,500 genuine CPU cycles across 2,500 authentic boot runs");
+    println!("[*] Successfully stress-tested 52,500 authentic ROM cycles across 2,500 reboots with strict boundary assertions");
+}
+

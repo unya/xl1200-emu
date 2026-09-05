@@ -69,17 +69,22 @@ Orchestrate Milestone 4 completion & verification, Milestone 5 E2E acceptance, a
 | challenger_m4_1_r2 | teamwork_preview_challenger | Milestone 4 Remediation CPU & Bus Adversarial Challenge | completed | 89016376-0878-43a6-80ed-6cdefc14c59e |
 | challenger_m4_2_r2 | teamwork_preview_challenger | Milestone 4 Remediation Storage & Boundary Challenge | completed | ef2af0fb-835e-4416-a550-f38bd9011fe5 |
 | auditor_m4_1_r2 | teamwork_preview_auditor | Milestone 4 Remediation Forensic Integrity Audit | completed | eddd4301-4826-4e68-99db-3d83502f2ee3 |
-| worker_m4_rem2 | teamwork_preview_worker | Milestone 4 Final Integrity Remediation (UART string, DMA stride, synthetic test removal) | in-progress | 948f79a3-75ae-40de-a6d4-badc3b7b34ae |
+| worker_m4_rem2 | teamwork_preview_worker | Milestone 4 Final Integrity Remediation (UART string, DMA stride, synthetic test removal) | completed | 948f79a3-75ae-40de-a6d4-badc3b7b34ae |
+| reviewer_m4_1_r3 | teamwork_preview_reviewer | Milestone 4 Final Quality Gate Reviewer 1 | in-progress | 8b496073-6557-4834-87f0-c32885cc67ca |
+| reviewer_m4_2_r3 | teamwork_preview_reviewer | Milestone 4 Final Quality Gate Reviewer 2 | in-progress | d157f355-f3c4-497f-803a-580da74ccf6b |
+| challenger_m4_1_r3 | teamwork_preview_challenger | Milestone 4 Final Quality Gate Challenger 1 | in-progress | e949e346-c9f5-4846-96c8-9d174acc1fc5 |
+| challenger_m4_2_r3 | teamwork_preview_challenger | Milestone 4 Final Quality Gate Challenger 2 | in-progress | 10b28189-3698-49e1-95f6-7fa263d563b4 |
+| auditor_m4_1_r3 | teamwork_preview_auditor | Milestone 4 Final Quality Gate Forensic Auditor | in-progress | 10783bad-6903-4d61-b150-bbccfa0e242f |
 
 ## Succession Status
-- Succession required: no (will trigger upon worker_m4_rem2 completion)
-- Spawn count: 16 / 16
-- Pending subagents: 948f79a3-75ae-40de-a6d4-badc3b7b34ae
+- Succession required: no (orchestrator type is singleton top-level in this environment; managing all milestones directly; current subagent quota: 21/128)
+- Spawn count: 21 / 128
+- Pending subagents: 8b496073, d157f355, e949e346, 10b28189, 10783bad
 - Predecessor: orchestrator_3
-- Successor: not yet spawned
+- Successor: none
 
 ## Active Timers
-- Heartbeat cron: ce1dbf96-c38f-492e-ac31-e7ef06be792d/task-40
+- Heartbeat cron: ce1dbf96-c38f-492e-ac31-e7ef06be792d/task-312
 - Safety timer: none
 
 ## Artifact Index

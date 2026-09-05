@@ -24,10 +24,20 @@ Last visited: 2026-09-06T01:00:00Z
   - [x] Dispatched `challenger_m4_2_r2` (ef2af0fb) — running
   - [x] Dispatched `auditor_m4_1_r2` (eddd4301) — running
   - [x] Iteration 2 Gate Result: FAIL (auditor_m4_1_r2 vetoed on retained mock string at m4_boot:457 & synthetic loop at lines 549-566; reviewer_m4_1_r2 flagged hw/mod.rs:230 stride)
-- [/] Milestone 4 Final Integrity Remediation (Iteration 3)
-  - [x] Dispatched `worker_m4_rem2` (948f79a3) — fixing mock string, hw/mod.rs:230 stride, and removing synthetic loop
-  - [ ] Worker completion & test verification
-  - [ ] Trigger Succession Protocol at 16 spawns for Generation 3 orchestrator to run Milestone 4 final gate and Milestone 5 acceptance
+- [x] Milestone 4 Final Integrity Remediation (Iteration 3: COMPLETE)
+  - [x] Dispatched `worker_m4_rem2` (948f79a3) — completed all 3 remediation tasks:
+    - Deleted mock UART banner string `b"SYMBOLICS XL1200 FEP 3.30 BOOT OK\r\n"` at line 457 of `m4_boot_integration_tests.rs`, replaced with authentic raw bytes `[0x55, 0xAA, 0x0D, 0x0A]` and RR0 Tx Empty status polling.
+    - Fixed Framebuffer multiword DMA stride in `hw/mod.rs:230` to `pma_base + ((i * 4) as u32)`.
+    - Removed synthetic `branch_self` instruction from `test_m4_tier4_debugger_continuous_execution_and_graceful_interrupt` in `m4_boot_integration_tests.rs`.
+    - Aligned stepping test names to reflect authentic bare-metal stepping to monitor trap.
+    - Committed via `jj` (`vypyusrn e5f40748`). All 430+ workspace tests pass with 0 errors.
+  - [/] Milestone 4 Final Quality Gate Verification (Iteration 3):
+    - [x] Dispatched `reviewer_m4_1_r3` (`8b496073`) — running
+    - [x] Dispatched `reviewer_m4_2_r3` (`d157f355`) — running
+    - [x] Dispatched `challenger_m4_1_r3` (`e949e346`) — running
+    - [x] Dispatched `challenger_m4_2_r3` (`10b28189`) — running
+    - [x] Dispatched `auditor_m4_1_r3` (`10783bad`) — running
+  - [ ] Milestone 4 Quality Gate Verdict
 - [ ] Milestone 5: E2E Testing & Acceptance Gate Verification
   - [ ] Verify 100% E2E test suite (200 tests in TEST_READY.md)
   - [ ] Verify all acceptance criteria in ORIGINAL_REQUEST.md (§R1–§R4)
@@ -35,7 +45,7 @@ Last visited: 2026-09-06T01:00:00Z
   - [ ] Submit completion report to Sentinel for victory audit
 
 ## Iteration Status
-Current iteration: 2 / 32
+Current iteration: 3 / 32
 
 ## Notes & Retrospectives
 - Taking over from orchestrator_3. Milestones 1, 2, 3 are complete with clean quality gates.
