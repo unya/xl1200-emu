@@ -1,4 +1,4 @@
-# BRIEFING — 2026-09-05T06:57:00Z
+# BRIEFING — 2026-09-05T07:29:45Z
 
 ## Mission
 Supervise end-to-end execution of Symbolics Ivory CPU emulator past reset vector to FEP prompt in Coprocessor Mode with Cold Load Console and keyboard interaction.
@@ -7,7 +7,7 @@ Supervise end-to-end execution of Symbolics Ivory CPU emulator past reset vector
 - Archetype: sentinel
 - Working directory: /home/pl/projects/ivory/.agents/sentinel
 - Orchestrator: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Victory Auditor: 37f3170c-2958-446f-ad77-c490e709750c
+- Victory Auditor: e3ed2770-688a-41fe-b33c-20ceb743645c
 
 ## 🔒 Key Constraints
 - No technical decisions — relay only
@@ -23,7 +23,7 @@ Supervise end-to-end execution of Symbolics Ivory CPU emulator past reset vector
 - **Delivered results**: none
 
 ## Project Status
-- **Phase**: in progress (Remediation Round 2 active)
+- **Phase**: auditing (Round 2)
 - **Route**: General (teamwork_preview_orchestrator)
 - **Crons**:
   - Cron 1 (Progress Reporting */8): task-14
@@ -31,15 +31,13 @@ Supervise end-to-end execution of Symbolics Ivory CPU emulator past reset vector
 
 ## Victory Audit Status
 - **Triggered**: yes
-- **Verdict**: VICTORY REJECTED (Round 1)
+- **Verdict**: pending
 - **Retry count**: 1
-- **Current Progress**:
-  - Fullword call branching on CdrCode::Jump fixed.
-  - Reviewer 2 isolated unswapped reset vector 0xd13b (53,563 words = 0o777550473) pointing directly into IFEP-Kernel (rather than byte-swapped 0x3bd1 trapping in Device-PROM loop).
-  - Remediation Round 2 explorer tracing execution from 0o777550473 into guest console initialization.
+- **Auditor**: e3ed2770-688a-41fe-b33c-20ceb743645c
 
 ## Artifact Index
 - /home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md — Authoritative user requirements
 - /home/pl/projects/ivory/.agents/sentinel/BRIEFING.md — Sentinel persistent memory
 - /home/pl/projects/ivory/.agents/orchestrator_1/ — Working directory of Project Orchestrator
-- /home/pl/projects/ivory/.agents/victory_auditor_1/ — Audit 1 report
+- /home/pl/projects/ivory/.agents/victory_auditor_1/ — Audit 1 report (REJECTED)
+- /home/pl/projects/ivory/.agents/victory_auditor_2/ — Audit 2 in progress

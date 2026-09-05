@@ -99,12 +99,17 @@ Implement and verify end-to-end execution of the Symbolics Ivory CPU emulator pa
 | auditor_rem_1 | teamwork_preview_auditor | Remediation Forensic Auditor: Integrity & de-mock audit | completed | 7c0bed25-84a5-4772-9df0-9d14f4cd6983 |
 | explorer_fep_kernel_reset_1 | teamwork_preview_explorer | Remediation R2: IFEP-Kernel reset entry & console prompt | failed (quota) | d107ac55-b8d9-4085-ae0c-3d1535153ba5 |
 | explorer_fep_kernel_reset_2 | teamwork_preview_explorer | Remediation R2: IFEP-Kernel reset entry & console prompt | completed | 5decc19c-0c5c-46a8-877e-4cc65e72fe9a |
-| worker_remediation_2 | teamwork_preview_worker | Remediation R2: Coprocessor bootloader, guest prompt & command | in-progress | 31155ad4-a1e1-4279-bc46-8c6cb49f6c76 |
+| worker_remediation_2 | teamwork_preview_worker | Remediation R2: Coprocessor bootloader, guest prompt & command | completed | 31155ad4-a1e1-4279-bc46-8c6cb49f6c76 |
+| reviewer_rem2_1 | teamwork_preview_reviewer | Remediation R2 Reviewer 1: Bootloader & prompt check | completed | 72680246-4188-48ea-95c5-a0216829bd54 |
+| reviewer_rem2_2 | teamwork_preview_reviewer | Remediation R2 Reviewer 2: Objection verification & de-mock | completed | 1a6feb3f-1ac2-4189-9439-1db329c3bc38 |
+| challenger_rem2_1 | teamwork_preview_challenger | Remediation R2 Challenger 1: Adversarial reset & bootloader | completed | e5620613-9f7f-4006-838c-6cf50e6d981b |
+| challenger_rem2_2 | teamwork_preview_challenger | Remediation R2 Challenger 2: Adversarial deep step & input | completed | 099b06d1-d267-4fe4-835c-3dea81344432 |
+| auditor_rem2_1 | teamwork_preview_auditor | Remediation R2 Forensic Auditor: Integrity & de-mock audit | completed | 99bc1f9d-e09d-4f0b-9003-3212a709cb43 |
 
 ## Succession Status
 - Succession required: no (runtime subagent system only permits worker/explorer/reviewer types; orchestrator continues directly)
-- Spawn count: 48 / 128
-- Pending subagents: 31155ad4-a1e1-4279-bc46-8c6cb49f6c76
+- Spawn count: 53 / 128
+- Pending subagents: none
 - Predecessor: none
 - Successor: none
 

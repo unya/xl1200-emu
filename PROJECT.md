@@ -28,7 +28,8 @@ The Symbolics Ivory CPU emulator (`xl1200-emu`) simulates a 40-bit tagged-word a
 | M1 | CPU Pipeline & Function Dispatch | `crates/xl1200-emu/src/cpu.rs` | none | DONE (Passed Gate 2: 79 tests pass, nested calls verified, batch stepping exit 0) |
 | M2 | Life-Support Handshake & Memory Mapping | `crates/xl1200-emu/src/life_support/`, `crates/xl1200-emu/src/macivory.rs` | M1 interface | DONE (Passed Gate 1: 113 tests pass, FEPReset handshake, queue flush, ROM/RAM mapping verified) |
 | M3 | Cold Load Console & Keyboard Queue | `crates/xl1200-emu/src/life_support/cold_load.rs`, `terminal.rs`, CLI | M2 interface | DONE (Passed Gate 1: 133 tests pass, opcode extraction, coordinates, prompt detection, CLI sync verified) |
-| M4 | Final Milestone: E2E Test Suite Pass & Adversarial Hardening | End-to-end execution, prompt verification, `--send-command` processing | M1, M2, M3, TEST_READY.md | DONE (Passed Gate 1: 165 tests pass, Tier 1-4 E2E suite pass, Tier 5 hardening complete, Forensic Audit CLEAN) |
+| M4 | Final Milestone: E2E Test Suite Pass & Adversarial Hardening | End-to-end execution, prompt verification, `--send-command` processing | M1, M2, M3, TEST_READY.md | DONE (165 tests pass, Tier 1-4 E2E suite pass, Tier 5 hardening complete) |
+| M5 | Victory Remediation & Authentic FEP Boot | Reset vector resolution, authentic coprocessor bootloader, guest prompt rendering & command consumption, full de-mocking | M4 | DONE (Passed Gate 2: 186 tests pass, 0-leak SP, live prompt & `--send-command` exit 0, Forensic Audit CLEAN) |
 
 ## Interface Contracts
 ### CPU (`cpu.rs`) ↔ Memory Bus (`bus.rs`)
