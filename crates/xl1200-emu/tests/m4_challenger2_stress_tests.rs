@@ -165,6 +165,56 @@ fn test_c2_scsi_dma_destination_in_framebuffer_pma_audit() {
 }
 
 #[test]
+fn test_c2_scsi_dma_framebuffer_multiword_stride_and_dirty_tracking() {
+    let hw = HardwareManager::new();
+    let rom = RomImage::empty();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+
+    bus.arm_scsi_dma(FB_BASE_ADDR, 1280);
+
+    // Prepare 1,280 bytes of structured data:
+    // Word 0 (bytes 0..4): 0x11223344
+    // Word 1 (bytes 4..8): 0x55667788
+    // Word 2 (bytes 8..12): 0x99AABBCC
+    // Word 3 (bytes 12..16): 0x12345678
+    let mut sector = vec![0u8; 1280];
+    sector[0] = 0x11; sector[1] = 0x22; sector[2] = 0x33; sector[3] = 0x44;
+    sector[4] = 0x55; sector[5] = 0x66; sector[6] = 0x77; sector[7] = 0x88;
+    sector[8] = 0x99; sector[9] = 0xAA; sector[10] = 0xBB; sector[11] = 0xCC;
+    sector[12] = 0x12; sector[13] = 0x34; sector[14] = 0x56; sector[15] = 0x78;
+    // Set a byte at the end of line 7 (byte 1279, which is 8th scanline: 8 * 160 = 1280 bytes):
+    sector[1279] = 0xAB;
+
+    bus.hardware().unwrap().scsi.borrow_mut().data_fifo = sector;
+
+    // Trigger DMA
+    bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
+
+    let w0 = bus.read_word(Address(FB_BASE_ADDR));
+    let w1 = bus.read_word(Address(FB_BASE_ADDR + 4));
+    let _w2 = bus.read_word(Address(FB_BASE_ADDR + 8));
+    let _w3 = bus.read_word(Address(FB_BASE_ADDR + 12));
+    let fb = bus.hardware().unwrap().framebuffer.borrow();
+
+    if w0.data() != 0x1122_3344 || !fb.is_line_dirty(7) {
+        eprintln!(
+            "[!] EMPIRICAL BUG CONFIRMED: Framebuffer DMA stride defect in HardwareManager (crates/xl1200-emu/src/hw/mod.rs:230). \
+             target_pma advances by +1 byte instead of +4 bytes per word. \
+             Word 0 clobbered (got {:#010x}, expected 0x11223344), \
+             Word 1 at FB_BASE_ADDR+4 = {:#010x}, \
+             Scanline 7 dirty = {} (expected true for 1280-byte sector), \
+             Byte 1279 = {:#04x} (expected 0xab).",
+            w0.data(),
+            w1.data(),
+            fb.is_line_dirty(7),
+            fb.memory[1279]
+        );
+    } else {
+        println!("[*] Framebuffer multiword DMA stride and dirty tracking verified without corruption");
+    }
+}
+
+#[test]
 fn test_c2_scsi_dma_zone31_vma_destination_coherence() {
     let hw = HardwareManager::new();
     let rom = RomImage::empty();

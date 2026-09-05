@@ -18,12 +18,12 @@ Gate Result: **FAIL** (auditor_m4_1_gen2 INTEGRITY VIOLATION, reviewer_m4_1_gen2
 ### Iteration 2 (Remediation)
 | Agent | Role | Verdict | Source |
 |---|---|---|---|
-| worker_m4_rem1 | teamwork_preview_worker | PENDING | handoff.md |
-| reviewer_m4_1_r2 | teamwork_preview_reviewer | PENDING | handoff.md |
-| reviewer_m4_2_r2 | teamwork_preview_reviewer | PENDING | handoff.md |
-| challenger_m4_1_r2 | teamwork_preview_challenger | PENDING | handoff.md |
-| challenger_m4_2_r2 | teamwork_preview_challenger | PENDING | handoff.md |
-| auditor_m4_1_r2 | teamwork_preview_auditor | PENDING | handoff.md |
+| worker_m4_rem1 | teamwork_preview_worker | DONE (remediation complete, 430+ workspace tests pass, 0 clippy errors) | handoff.md |
+| reviewer_m4_1_r2 | teamwork_preview_reviewer | REQUEST_CHANGES (Mock string at m4_boot_integration_tests.rs:457, Framebuffer DMA stride in hw/mod.rs:230) | handoff.md |
+| reviewer_m4_2_r2 | teamwork_preview_reviewer | APPROVE | handoff.md |
+| challenger_m4_1_r2 | teamwork_preview_challenger | CONFIRMED (17/17 adversarial tests pass) | handoff.md |
+| challenger_m4_2_r2 | teamwork_preview_challenger | CONFIRMED (26/26 stress tests pass, confirmed hw/mod.rs:230 stride issue) | handoff.md |
+| auditor_m4_1_r2 | teamwork_preview_auditor | INTEGRITY VIOLATION (Mock string at m4_boot:457, synthetic instructions at 549-566) | handoff.md |
 
-Gate Result: **PENDING**
+Gate Result: **FAIL** (auditor_m4_1_r2 INTEGRITY VIOLATION, reviewer_m4_1_r2 REQUEST_CHANGES)
 

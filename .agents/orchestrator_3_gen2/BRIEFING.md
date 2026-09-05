@@ -63,12 +63,18 @@ Orchestrate Milestone 4 completion & verification, Milestone 5 E2E acceptance, a
 | explorer_m4_rem1 | teamwork_preview_explorer | Milestone 4 Remediation: ROM Call Dispatch & Vector Resolution | completed | 17331b9b-c25f-4f95-b32e-a38905b5acc3 |
 | explorer_m4_rem2 | teamwork_preview_explorer | Milestone 4 Remediation: Bus Addressing, RAM Coherence, SCSI Overflow | completed | e23a9916-4089-4967-9dcd-7c32df9685cb |
 | explorer_m4_rem3 | teamwork_preview_explorer | Milestone 4 Remediation: Setup1DArray Facade Removal & PC Bounds | completed | 6be9f62d-c44a-4d28-afb8-fc204574de02 |
-| worker_m4_rem1 | teamwork_preview_worker | Milestone 4 Remediation Implementation | in-progress | 0ed2fce2-f354-48de-a6a2-87ed84bdf263 |
+| worker_m4_rem1 | teamwork_preview_worker | Milestone 4 Remediation Implementation | completed | 0ed2fce2-f354-48de-a6a2-87ed84bdf263 |
+| reviewer_m4_1_r2 | teamwork_preview_reviewer | Milestone 4 Remediation Code Review | completed | 43bc5d45-f56c-4878-aaa1-bcb523fbcf8d |
+| reviewer_m4_2_r2 | teamwork_preview_reviewer | Milestone 4 Remediation Independent Review | completed | 241f15a9-dd98-44b8-8ae3-81738bfdd601 |
+| challenger_m4_1_r2 | teamwork_preview_challenger | Milestone 4 Remediation CPU & Bus Adversarial Challenge | completed | 89016376-0878-43a6-80ed-6cdefc14c59e |
+| challenger_m4_2_r2 | teamwork_preview_challenger | Milestone 4 Remediation Storage & Boundary Challenge | completed | ef2af0fb-835e-4416-a550-f38bd9011fe5 |
+| auditor_m4_1_r2 | teamwork_preview_auditor | Milestone 4 Remediation Forensic Integrity Audit | completed | eddd4301-4826-4e68-99db-3d83502f2ee3 |
+| worker_m4_rem2 | teamwork_preview_worker | Milestone 4 Final Integrity Remediation (UART string, DMA stride, synthetic test removal) | in-progress | 948f79a3-75ae-40de-a6d4-badc3b7b34ae |
 
 ## Succession Status
-- Succession required: no
-- Spawn count: 10 / 16
-- Pending subagents: 0ed2fce2-f354-48de-a6a2-87ed84bdf263
+- Succession required: no (will trigger upon worker_m4_rem2 completion)
+- Spawn count: 16 / 16
+- Pending subagents: 948f79a3-75ae-40de-a6d4-badc3b7b34ae
 - Predecessor: orchestrator_3
 - Successor: not yet spawned
 

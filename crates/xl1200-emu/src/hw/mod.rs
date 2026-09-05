@@ -227,7 +227,7 @@ impl HardwareManager {
                             let b3 = scsi.data_fifo[offset + 3] as u32;
                             let val = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
 
-                            let target_pma = pma_base + (i as u32);
+                            let target_pma = pma_base + ((i * 4) as u32);
                             fb.write_word_pma(target_pma, Word::new(CdrCode::Next, DataType::Fixnum, val));
                         }
 
