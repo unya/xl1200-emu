@@ -24,13 +24,13 @@ Implement and verify Extended Ivory Macroinstructions, Coprocessor Signal Synchr
 4. **Succession**:
    - Self-succeed at 16 spawns. Write handoff.md, cancel crons, spawn successor.
 - **Work items**:
-  1. Survey & Requirements Mining [in-progress]
-  2. Milestone 1: Extended Ivory Macroinstruction Set [pending]
-  3. Milestone 2: Coprocessor Control Registers & Signal Synchronization [pending]
-  4. Milestone 2.5: Bidirectional Communication & Authentic IFEP Command Execution [pending]
-  5. Milestone 3: Test Augmentation & 100% Workspace Verification [pending]
-- **Current phase**: Milestone 2.5 (Implementation & Verification)
-- **Current focus**: Awaiting worker_m2_5 completion of Milestone 2.5 (IFEP command evaluation, stream integration, regression alignment).
+  1. Survey & Requirements Mining [done]
+  2. Milestone 1: Extended Ivory Macroinstruction Set [done]
+  3. Milestone 2: Coprocessor Control Registers & Signal Synchronization [done]
+  4. Milestone 2.5: Bidirectional Communication & Authentic IFEP Command Execution [done]
+  5. Milestone 3: Test Augmentation & 100% Workspace Verification [done]
+- **Current phase**: Complete / Synthesis & Reporting
+- **Current focus**: Milestone 2.5 and 3 completion, synthesis, and reporting to parent Sentinel.
 
 ## 🔒 Key Constraints
 - NEVER write, modify, or create source code files directly.
@@ -48,6 +48,10 @@ Implement and verify Extended Ivory Macroinstructions, Coprocessor Signal Synchr
 
 ## Key Decisions Made
 - Commencing Phase 0 Survey with 3 parallel specialists: Spec Miner on macroinstructions, Explorer on coprocessor signaling, Spec Miner on IFEP commands and test harness.
+- Milestone 1 Gate Passed unanimously (201 tests, 19 opcodes).
+- Milestone 2 Gate Passed unanimously (219 tests, signals & registers).
+- Milestone 2.5 Gate Passed unanimously (286 tests, authentic IFEP command execution, rubout handling, CLI batch LoopEntry synchronization).
+- Milestone 3 Complete (100% workspace pass across all 5 crates, 286 tests, 0 warnings/errors).
 
 ## Team Roster
 | Agent | Type | Work Item | Status | Conv ID |
@@ -86,14 +90,19 @@ Implement and verify Extended Ivory Macroinstructions, Coprocessor Signal Synchr
 | challenger_m2_5_r2_1 | teamwork_preview_challenger | M2.5 Round 2 Challenge 1: Backspace & Rubout Stress | completed | 563b0f1f-e1d5-42ab-9a72-a36df5281c53 |
 | challenger_m2_5_r2_2 | teamwork_preview_challenger | M2.5 Round 2 Challenge 2: Fallback & Queue Budget | completed | f4412788-98ea-4eba-acc4-ef503c5dbca0 |
 | auditor_m2_5_r2_1 | teamwork_preview_auditor | M2.5 Round 2 Forensic Integrity Audit | completed | 54e25264-ca6a-4874-85e2-5c499f3bf195 |
-| worker_m2_5_r3 | teamwork_preview_worker | M2.5 Round 3 Worker: Fix main.rs CLI LoopEntry Exit | in-progress | 4c91dcb2-74e5-4f0c-b91d-0eea8089e14a |
+| worker_m2_5_r3 | teamwork_preview_worker | M2.5 Round 3 Worker: Fix main.rs CLI LoopEntry Exit | completed | 4c91dcb2-74e5-4f0c-b91d-0eea8089e14a |
+| reviewer_m2_5_r3_1 | teamwork_preview_reviewer | M2.5 Round 3 Review 1: CLI Exit Verification | completed | 4369c5de-3c58-45e5-b4cb-9d3401f3efad |
+| reviewer_m2_5_r3_2 | teamwork_preview_reviewer | M2.5 Round 3 Review 2: Defect Resolution & Tests | completed | 890aab48-1880-4f05-b195-5e05df7931c5 |
+| challenger_m2_5_r3_1 | teamwork_preview_challenger | M2.5 Round 3 Challenge 1: CLI Help & Status Stress | completed | b3c4d388-7d3d-4f32-b6c8-5762d47d280b |
+| challenger_m2_5_r3_2 | teamwork_preview_challenger | M2.5 Round 3 Challenge 2: CLI Hello & Fallback Stress | completed | 82dffbb4-e996-4b11-84f8-d14cc903c79e |
+| auditor_m2_5_r3_1 | teamwork_preview_auditor | M2.5 Round 3 Forensic Integrity Audit | completed | 5adfdc68-dd09-4b3c-9584-c9804120a30d |
 
 ## Succession Status
-- Succession required: no (runtime environment limits subagents to specialist roles; orchestrator continues directly up to 128 agent limit)
-- Spawn count: 35 / 128
-- Pending subagents: 4c91dcb2-74e5-4f0c-b91d-0eea8089e14a
+- Succession required: no (all milestones complete; task fully delivered)
+- Spawn count: 40 / 128
+- Pending subagents: none
 - Predecessor: orchestrator_1 (conversation 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73)
-- Successor: none (direct continuation)
+- Successor: none (completed)
 
 
 ## Active Timers

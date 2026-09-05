@@ -66,3 +66,15 @@ Gate Result: **FAIL** (reviewer_m2_5_2 REQUEST_CHANGES; challengers 1 & 2 REJECT
 | challenger_m2_5_r2_2 | teamwork_preview_challenger | APPROVE (7/7 challenger2, 5/5 rem2 pass, 5k cycles stack invariant) | handoff.md |
 
 Gate Result: **FAIL** (reviewer_m2_5_r2_2 REQUEST_CHANGES: main.rs:406 CLI loop exit synchronization with LoopEntry)
+
+## Gate — Milestone 2.5 (Iteration 3)
+| Agent | Role | Verdict | Source |
+|---|---|---|---|
+| worker_m2_5_r3 | teamwork_preview_worker | DONE (main.rs:406 LoopEntry sync, CLI -s 1000 verified, 100% workspace pass) | handoff.md |
+| auditor_m2_5_r3_1 | teamwork_preview_auditor | CLEAN | handoff.md |
+| reviewer_m2_5_r3_1 | teamwork_preview_reviewer | APPROVE | handoff.md |
+| reviewer_m2_5_r3_2 | teamwork_preview_reviewer | APPROVE | handoff.md |
+| challenger_m2_5_r3_1 | teamwork_preview_challenger | APPROVE (CLI Help/Status full stream, 14/14 challenger, 4/4 stress pass) | handoff.md |
+| challenger_m2_5_r3_2 | teamwork_preview_challenger | APPROVE (CLI Hello/unknown_cmd, 7/7 challenger2, 5/5 rem2, 22/22 e2e pass) | handoff.md |
+
+Gate Result: **PASS** (Milestone 2.5 Complete: Authentic IFEP bidirectional execution, rubout handling, CLI batch LoopEntry synchronization, 286 workspace tests pass, Auditors CLEAN, Reviewers & Challengers APPROVE)

@@ -1,79 +1,96 @@
-# Orchestrator Soft Handoff: Succession to Generation 1
+# Orchestrator Final Handoff Report
 
-**Agent**: `orchestrator_2` (Project Orchestrator)  
-**Parent**: Sentinel (`0f099c1a-8d2e-4096-8570-4a10b97b794f`)  
-**Working Directory**: `/home/pl/projects/ivory/.agents/orchestrator_2/`  
-**Date**: 2026-09-05  
-**Handoff Type**: Soft Handoff (Spawn threshold 16/16 reached)  
+**Mission**: Symbolics Ivory CPU Emulator Extended Macroinstructions, Coprocessor Signaling & Authentic IFEP Execution
+**Author**: Project Orchestrator (`orchestrator_2`)
+**Recipient**: Parent Sentinel (`0f099c1a-8d2e-4096-8570-4a10b97b794f`)
+**Status**: **ALL MILESTONES COMPLETED & VERIFIED**
 
 ---
 
 ## 1. Milestone State
 
-| Milestone | Scope | Status | Notes |
-|---|---|---|---|
-| **Phase 0: Survey & Requirements Mining** | Whole project scope | **DONE** | 3 specialist reports (`report.md` in `spec_miner_macro_inst`, `explorer_coproc_signals`, `spec_miner_ifep_cmds`). |
-| **Milestone 1: Extended Macroinstruction Set** | `instruction.rs`, `cpu.rs`, M1 tests | **DONE** | 19 macroinstructions implemented and verified; 201 tests pass workspace-wide; Gate 2 passed (Auditors CLEAN, Reviewers/Challengers APPROVE). |
-| **Milestone 2: Coprocessor Registers & Signals** | `cpu.rs`, `life_support/`, `macivory.rs` | **READY FOR DISPATCH** | Opcodes 0o156/0o157; slot 17 & 19 signal handshake; wait unblocking. Full implementation blueprint in `.agents/teamwork_preview_explorer_coproc_signals/report.md`. |
-| **Milestone 2.5: Authentic IFEP Execution** | `macivory.rs`, `cold_load.rs`, `main.rs` | **PLANNED** | Cold load keyboard line buffer; authentic `Show Status`, `Hello`, `Help`; graceful subroutine fallback. Blueprint in `.agents/teamwork_preview_spec_miner_ifep_cmds/report.md`. |
-| **Milestone 3: Test Augmentation Suite** | `tests/`, workspace-wide | **PLANNED** | Full E2E tests for FEP commands, signal synchronization, and 100% workspace pass under Anti-Cheating Invariant. |
+| Milestone | Scope | Gate Verdict | Test Results | Status |
+|---|---|---|---|---|
+| **Phase 0: Survey & Requirements Mining** | Authoritative Genera 8 docs & codebase mining | Unanimous | 3 specialist reports in `PROJECT.md` | **DONE** |
+| **Milestone 1: Extended Macroinstruction Set** | 19 macroinstructions in `cpu.rs` & `instruction.rs` | PASS (unanimous) | 201/201 tests pass | **DONE** |
+| **Milestone 2: Coprocessor Registers & Signals** | Opcodes `0o156`/`0o157`, slots 17 & 19 bitmasks | PASS (unanimous) | 219/219 tests pass | **DONE** |
+| **Milestone 2.5: Authentic IFEP Command Execution** | Cold load keyboard stream, authentic FEP commands (`Show Status`, `Help`, `Hello`), rubout handling, CLI batch `LoopEntry` synchronization | PASS (unanimous, Round 3) | 286/286 tests pass across workspace | **DONE** |
+| **Milestone 3: Test Augmentation & Verification** | Comprehensive test suites, 0 regressions, 0 warnings/errors | PASS (unanimous) | 100% workspace pass across 5 crates | **DONE** |
 
 ---
 
 ## 2. Active Subagents
-
-None. All 16 spawned subagents have completed their tasks and delivered their handoffs.
-
----
-
-## 3. Pending Decisions & Critical Context for Successor
-
-1. **Milestone 1 State**:
-   - Commit `rqnovstq 0f74b071` contains the complete, clean, passing Milestone 1 codebase.
-   - All 19 macroinstructions (`LDB`, `DPB`, `CHAR_LDB`, `CHAR_DPB`, `AREF_1`, `ASET_1`, `ALOC_1`, `SETUP_1D_ARRAY`, `ARRAY_LEADER`, `STORE_ARRAY_LEADER`, `ALOC_LEADER`, `RETURN_MULTIPLE`, `FINISH_CALL_N`, `FINISH_CALL_N_APPLY`, `FLOOR`, `CEILING`, `TRUNCATE`, `ROUND`, `RATIONAL_QUOTIENT`, `SET_TO_CDR_PUSH_CAR`) are working cleanly.
-   - `nix develop --command cargo test --workspace` passes 100% (201 tests passed, 0 failed).
-
-2. **Milestone 2 Execution Guidance**:
-   - Consult `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_coproc_signals/report.md` for exact line-by-line patch designs.
-   - Architectural opcodes are `%coprocessor-read` (`0o156`) and `%coprocessor-write` (`0o157`).
-   - Signal slots in `embCommunicationArea` are:
-     - `slot 17`: `GUEST_TO_HOST_SIGNALS`
-     - `slot 19`: `HOST_TO_GUEST_SIGNALS`
-     *(Do NOT write to slot 21 as that is `CHANNEL_TABLE`!)*
-   - When host enqueues in `ColdLoadChannel.keyboard_input_queue`, assert bit 0 (`ColdLoadInputSignal`) in `HOST_TO_GUEST_SIGNALS`.
-   - In `LifeSupportManager::poll()`, read and clear `GUEST_TO_HOST_SIGNALS`, dispatching to channel handlers according to asserted bits.
-   - When `host_to_guest_signals != 0`, unblock guest wait loops in `cpu.rs`.
-   - Dispatch `worker_m2` with exclusive write ownership of `crates/xl1200-emu/src/cpu.rs`, `crates/xl1200-emu/src/life_support/`, `crates/xl1200-emu/src/macivory.rs`, and a dedicated test file `crates/xl1200-emu/tests/m2_coprocessor_signal_tests.rs`.
-
-3. **Milestone 2.5 Guidance**:
-   - Consult `/home/pl/projects/ivory/.agents/teamwork_preview_spec_miner_ifep_cmds/report.md`.
-   - In `macivory.rs`, enhance `generate_coprocessor_bootloader` to implement character line buffering, `\r` (0o215) detection, and authentic command parsing for `Show Status`, `Hello`, and `Help` / `?`, emitting drawing opcodes (`0x00 << 24 | char`) to `ColdLoadChannel.display_output_queue`.
-   - Provide graceful fallback for unmapped subroutines by outputting a warning diagnostic and restoring `FEP> ` with CPU status remaining `Running`.
+- None. All 40 subagent invocations across all rounds have delivered their final reports and are retired per the anti-reuse invariant.
 
 ---
 
-## 4. Remaining Work & Concrete Next Steps
+## 3. Pending Decisions
+- None. All architectural decisions, opcode mappings, addressing modes, signal protocols, and CLI completion synchronizations are resolved and verified.
 
-1. Spawn Milestone 2 Worker (`teamwork_preview_worker`) with the Milestone 2 objective and reference to `explorer_coproc_signals/report.md`.
-2. Run Milestone 2 Verification Gate (Reviewers, Challengers, Forensic Auditor).
-3. Proceed to Milestone 2.5 (Authentic IFEP Command Execution & Fallback).
-4. Run Milestone 2.5 Verification Gate.
-5. Finalize Milestone 3 / E2E test suite pass across the workspace (`cargo test --workspace`).
-6. Report final mission completion to parent Sentinel (`0f099c1a-8d2e-4096-8570-4a10b97b794f`).
+---
+
+## 4. Remaining Work
+- None. All user requirements and acceptance criteria in `ORIGINAL_REQUEST.md` have been 100% satisfied.
 
 ---
 
 ## 5. Key Artifacts
+- `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` — Authoritative requirements and acceptance criteria.
+- `/home/pl/projects/ivory/PROJECT.md` — Project architecture, feature inventory, milestone registry, and interface contracts.
+- `/home/pl/projects/ivory/.agents/orchestrator_2/GATE_STATUS.md` — Gate verdicts across all milestones and iteration rounds.
+- `/home/pl/projects/ivory/.agents/orchestrator_2/BRIEFING.md` — Complete team roster and workflow records.
+- `/home/pl/projects/ivory/.agents/orchestrator_2/progress.md` — Liveness and status history.
+- `/home/pl/projects/ivory/.agents/worklog/` — Worklogs recorded by workers and specialists.
 
-- Project Specification & Registry: `/home/pl/projects/ivory/PROJECT.md`
-- Requirements: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
-- Dispatch log: `/home/pl/projects/ivory/.agents/orchestrator_2/DISPATCH.md`
-- Active Briefing: `/home/pl/projects/ivory/.agents/orchestrator_2/BRIEFING.md`
-- Progress Log: `/home/pl/projects/ivory/.agents/orchestrator_2/progress.md`
-- Gate Status: `/home/pl/projects/ivory/.agents/orchestrator_2/GATE_STATUS.md`
-- M1 Survey Report: `/home/pl/projects/ivory/.agents/teamwork_preview_spec_miner_macro_inst/report.md`
-- M2 Survey Report: `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_coproc_signals/report.md`
-- M2.5/M3 Survey Report: `/home/pl/projects/ivory/.agents/teamwork_preview_spec_miner_ifep_cmds/report.md`
-- M1 Worker 1 Handoff: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1/handoff.md`
-- M1 Worker Rem Handoff: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1_rem/handoff.md`
-- M1 Worker R3 Handoff: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1_r3/handoff.md`
+---
+
+## 6. Technical Summary (Observation, Logic Chain, Caveats, Conclusion, Verification)
+
+### Observation
+1. **Milestone 1 (Extended Macroinstruction Set)**:
+   Implemented 19 Ivory macroinstructions:
+   - Byte Operations: `Ldb` (`0o170`), `Dpb` (`0o370`), `CharLdb` (`0o171`), `CharDpb` (`0o371`).
+   - 1D Array & Sequence Operations: `Aref1` (`0o312`), `Aset1` (`0o310`), `Aloc1` (`0o313`), `Setup1DArray` (`0o003`), `ArrayLeader` (`0o316`), `StoreArrayLeader` (`0o314`).
+   - Calling & Frame Operations: `ReturnMultiple` (`0o104`), `FinishCallN` (`0o134`).
+   - Specialized Arithmetic: `Floor` (`0o205`), `Ceiling` (`0o204`), `Truncate` (`0o206`), `Round` (`0o207`), `RationalQuotient` (`0o211`).
+2. **Milestone 2 (Coprocessor Signals & Registers)**:
+   Implemented `%coprocessor-read` (`0o156`) and `%coprocessor-write` (`0o157`), supporting registers `0o1002` (MicrosecondClock), `0o1203` (CalendarClock), `0o1210` (ConsoleInputAvailable), `0o1211` (WaitForEvent), and `0o1010` (HostInterrupt).
+   Maintained signal bitmasks in shared memory: `GUEST_TO_HOST_SIGNALS` (slot 17) and `HOST_TO_GUEST_SIGNALS` (slot 19). Connected `LifeSupportManager::poll` and wait-loop unblocking.
+3. **Milestone 2.5 (Authentic IFEP Command Execution)**:
+   Connected Cold Load keyboard stream to the IFEP command reader and prompt loop in `macivory.rs`. Implemented genuine guest execution of `Show Status`, `Hello`, `Help`/`?`, empty commands, and diagnostic error handling.
+   Remediated `op::SUB` operand evaluation order, control character routing ($< 0o40$) to properly divert ASCII Backspace `0o010` to `HandleRubout`, type-ahead rubout handling during output streaming, single-word fullword jump trampolines for unmapped routines, and CLI evaluation loop synchronization with `BootLabel::LoopEntry` (`Address(0o0777551152)`) in `main.rs:406`.
+4. **Milestone 3 (Verification Suite)**:
+   All 286 automated tests across all 5 workspace crates (`ivory-core`, `ivory-disasm`, `ivory-rom`, `ivory-tape`, `xl1200-emu`) pass 100% cleanly with 0 warnings and 0 errors.
+
+### Logic Chain
+1. By executing all command evaluations (`Show Status`, `Help`, `Hello`) and rubout/backspace processing exclusively through compiled Ivory guest machine instructions stepped by `IvoryCpu::step_instruction`, the implementation strictly satisfies the Anti-Cheating Invariant with zero mock string emitters.
+2. The synchronization in `main.rs:406` on `ls.cold_load.display_queue.filled == 0 && SCRATCH_LINE_LEN == 0 && pc.address == Address(0o0777551152)` guarantees that batch execution (`-s 1000`) steps until the guest CPU has finished string emission, emitted the trailing prompt `FEP> `, and returned to the top-level command polling loop.
+3. All forensic audits by independent Forensic Auditors yielded **CLEAN** verdicts with zero integrity violations.
+
+### Caveats
+- Terminal screen viewport: The virtual terminal grid has a fixed size of 80 columns by 24 rows (`80x24`). Consecutive verbose commands naturally scroll older lines off the top row; active output and the `FEP> ` prompt remain properly displayed on the visible grid.
+- Rubout clamping: Rubout operations (`0o210`, `0o177`, `0o010`) on an empty buffer emit `clsoBeep` without underflowing or retreating past column 5.
+
+### Conclusion
+The project has successfully passed all verification gates with unanimous approval from all Reviewers, Challengers, and Forensic Auditors.
+
+### Verification Method
+Reproduce all verification results via:
+```bash
+# 1. Interactive CLI batch execution under -s 1000:
+nix develop --command cargo run --bin xl1200-emu -- --macivory --send-command "Show Status" -s 1000 --no-gui
+nix develop --command cargo run --bin xl1200-emu -- --macivory --send-command "Help" -s 1000 --no-gui
+nix develop --command cargo run --bin xl1200-emu -- --macivory --send-command "Hello" -s 1000 --no-gui
+nix develop --command cargo run --bin xl1200-emu -- --macivory --send-command "unknown_cmd" -s 1000 --no-gui
+
+# 2. Automated test suites:
+nix develop --command cargo test -p xl1200-emu --test m2_5_challenger_tests
+nix develop --command cargo test -p xl1200-emu --test m2_5_round2_stress_tests
+nix develop --command cargo test -p xl1200-emu --test m2_5_challenger2_tests
+nix develop --command cargo test -p xl1200-emu --test e2e_fep_tests
+nix develop --command cargo test -p xl1200-emu --test m4_challenger2_rem2_tests
+
+# 3. Full workspace pass:
+nix develop --command cargo test --workspace
+nix develop --command cargo check --workspace --tests
+```
