@@ -427,3 +427,38 @@ The complete, merged OpenGenera 2.0 system source tree (5,299 files across 71 su
 2. **Additional Ivory Macroinstructions**: Add specialized Bignum/Rational arithmetic, byte field operations (`Ldb`, `Dpb`), and array operations (`Aref1`, `Aset1`) as encountered during deep FEP boot sequences.
 3. **Disk Partition Parsing (`.vlmd` / FEP File System)**: Parse FEP disk pack headers and 1280-byte sector disk images.
 4. **Physical XL1200 Hardware Peripheral Emulation**: Implement Western Digital WD33C93 SCSI controller for standalone XL1200 boot from `fep330/rom.dump`.
+
+---
+
+## 10. Platform Verification Standards: Authentic Binaries vs. Synthetic Code
+
+### 10.1 The Anti-Cheating Invariant
+In emulation development, it is tempting to bypass complex firmware initialization or command-loop processing by injecting synthetic guest instructions, stub loops, or mock string tables into host buffers or guest memory. In this project, **all such synthetic shortcuts are strictly prohibited** for any platform-level verification tasks.
+
+Platform verification encompasses:
+- Booting the Front End Processor (FEP).
+- Executing FEP commands (e.g. `Show Status`, `Hello`, `Help`).
+- Life-support channel negotiation and coprocessor signal handshaking.
+- Boot file processing (`hello.boot`, disk pack headers).
+- Lisp world loading (`.vlmf`, `.ilod`).
+
+### 10.2 Ground Truth Requirements
+1. **Authentic Binary Execution Only**:
+   Platform tests and emulator runs must load and execute unmodified, genuine binary images:
+   - `docs/reference/macivory/fep/Device-PROM` (17,120 words)
+   - `docs/reference/macivory/fep/IFEP-Kernel` (49,019 words)
+   - `ivory-fep-roms/fep330/rom.dump` (26,214 words)
+   - Extracted `.vlmf` or `.ilod` world images.
+2. **No Memory Trampolines or Overwriting**:
+   Never overwrite authentic entry points (`0o777400100`, `0o777550473`, `KERNEL_RAM_BASE`) with synthetic code or fallback trampolines. The guest CPU must jump to the genuine entry point and execute actual guest instructions.
+3. **No Fake String Emitters**:
+   Never inject hardcoded string tables (`"FEP> "`, `"Machine Status: Running"`, etc.) into guest memory or life-support buffers to satisfy test assertions.
+4. **Verifying Real Guest Progression**:
+   Test assertions must measure real CPU state changes:
+   - Advancement of the cycle counter (`cycle_count > 0`).
+   - Progression through authentic instruction addresses without triggering sequencer fault barriers (`%halt`).
+   - Authentic stack frame mutations (`SP`, `FP`, `LP`).
+   - Authentic bus/channel transactions between the guest CPU and host life support.
+
+### 10.3 Permitted Scope for Synthetic Code
+Synthetic or hand-assembled instructions are permitted **only** in narrow, micro-level unit tests testing a single isolated instruction contract (for example, testing bitfield masking in `Ldb`/`Dpb` or bounds checking in `Aref1`/`Aset1` in `macroinstruction_tests.rs`). They are **strictly forbidden** in integration, end-to-end, stress, or platform-level test suites.

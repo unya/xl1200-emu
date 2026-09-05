@@ -133,12 +133,40 @@ When reverse engineering and implementing the emulator:
 
 ---
 
-## 6. Antigravity Agent Tooling Rules
+## 6. Strict Prohibition of Synthetic Guest Code & Mock Execution (Anti-Cheating & Ground-Truth Principle)
+
+To ensure true emulation fidelity and prevent artificial test passing, the following rules are non-negotiable invariants:
+
+1. **Prohibition of Synthetic Guest Code for Platform Verification**:
+   - **Never synthesize guest instruction streams, mock bootloaders, or fake command loops** in host Rust code to simulate operating system or firmware behavior (such as FEP initialization, command prompts, rubout handling, or Lisp world booting).
+   - **Never overwrite authentic ROM or Kernel entry addresses** (`0o777400100`, `0o777550473`, `KERNEL_RAM_BASE`) with synthetic code or fallback jump trampolines.
+   - Platform verification tasks (e.g. running FEP, testing life-support handshakes, executing boot files, booting Genera) **must strictly load and execute genuine binary images**:
+     - `docs/reference/macivory/fep/Device-PROM` (17,120 words)
+     - `docs/reference/macivory/fep/IFEP-Kernel` (49,019 words)
+     - `ivory-fep-roms/fep330/rom.dump` (26,214 words)
+     - Extracted `.vlmf` or `.ilod` world images.
+
+2. **Prohibition of Fake String Emitters & Mock String Assertions**:
+   - Never inject hardcoded string tables (`"FEP> "`, `"Machine Status: Running"`, `"Resident FEP Commands:"`, `"Loading hello.boot..."`) into guest memory or life-support buffers to satisfy test assertions.
+   - Tests verifying guest execution must assert **genuine guest CPU progression**:
+     - Cycle count increments (`dbg.cpu.state.cycle_count`).
+     - Genuine program counter progression through authentic binary ranges without hitting sequencer fault barriers (`%halt`).
+     - Authentic stack pointer (`SP`), frame pointer (`FP`), and linear pointer (`LP`) tracking.
+     - Genuine hardware/channel register reads and writes across the system bus.
+
+3. **Permissible Scope for Synthetic Instructions (Isolated Unit Tests Only)**:
+   - Hand-assembled instruction sequences are permitted **only** in narrow, micro-level unit tests that verify a single isolated macroinstruction's arithmetic/bitwise contract (e.g. testing `Ldb` bit extraction, `Dpb` bit deposit, or `Aref1` array bounds in `macroinstruction_tests.rs`).
+   - Synthetic instructions are **strictly prohibited** in any end-to-end, integration, stress, or platform-level test suite.
+
+4. **Runtime Integrity & Error Propagation**:
+   - Emulator CLI binaries (`main.rs`) must never suppress halts, ignore unhandled opcodes, or intercept runtime errors to artificially return exit code 0.
+   - If the guest CPU encounters an unimplemented opcode or an illegal memory fault during authentic execution, it must halt and report the exact failure honestly.
+
+---
+
+## 7. Antigravity Agent Tooling Rules
 
 - **`write_to_file` Artifact Metadata**:
   - `ArtifactMetadata` is strictly intended for artifacts located in the brain directory (`<appDataDir>/brain/<conversation-id>/`).
   - When creating or modifying project files in the workspace (such as `.agents/worklog/`), do not pass `ArtifactMetadata` to `write_to_file` as it causes path validation errors. Use standard file writing or shell commands instead.
-- **Verification Integrity & Anti-Cheating Invariant**:
-  - Emulator CLI binaries (`main.rs`) must never suppress halts or intercept runtime errors to artificially return exit code 0.
-  - End-to-end tests must never simulate guest behavior using mock string emitters or bypass CPU execution; tests must assert genuine guest CPU execution end-to-end.
 
