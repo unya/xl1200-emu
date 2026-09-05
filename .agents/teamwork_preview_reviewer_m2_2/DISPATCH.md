@@ -1,37 +1,15 @@
-# Dispatch: Reviewer 2 for Milestone 2
+## 2026-09-05T15:47:57Z
+You are a Reviewer agent for Milestone 2 verification.
+Your working directory is: `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_2/`
+Authoritative requirements file: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` (You MUST read this file first before starting work).
+Specification report: `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_coproc_signals/report.md`
+Worker handoff report: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2/handoff.md`
+Project root: `/home/pl/projects/ivory/`
 
-## Task
-Review the implementation of Milestone 2 (Embedded Life-Support Handshake & Memory Mapping) in:
-- `crates/xl1200-emu/src/life_support/comm_area.rs`
-- `crates/xl1200-emu/src/life_support/mod.rs`
-- `crates/xl1200-emu/src/macivory.rs`
+## Objective
+Review the signal handshake lifecycle and wait unblocking in Milestone 2:
+1. Signal flow: Does inserting a key in ColdLoadChannel assert ColdLoadInputSignal (bit 0) in slot 19? Does guest bootloader clear bit 0 on consuming a key? Does guest assert ColdLoadOutputSignal (bit 1) in slot 17 and signal 0o1010 when writing display output? Does LifeSupportManager::poll drain and clear slot 17?
+2. Wait Unblocking: Does cpu.step() or check_wait_unblock() unblock immediately when host_to_guest_signals != 0 and assert interrupt_pending?
+3. Run `nix develop --command cargo test --workspace` and check for any regressions.
 
-## References
-- User requirements: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
-- Master project plan: `/home/pl/projects/ivory/PROJECT.md`
-- Worker M2 handoff: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2_1/handoff.md`
-- Reference C code: `docs/reference/macivory/substrate/include/embed.h` and `docs/reference/macivory/substrate/kernel/reset.c`
-
-## Verification Instructions
-1. Independently verify slot mapping, endianness consistency (big-endian 32-bit words for 68k Mac host communication), and circular queue index flushing.
-2. Verify ROM/RAM address boundary conditions: test addresses `0o777400000`, `0o777441337` (Device-PROM) vs `0o777441340`, `0o777601132` (IFEP-Kernel in RAM).
-3. Run verification commands:
-   `nix develop --command cargo test --workspace`
-   `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui`
-4. Write your handoff report to `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_2/handoff.md` with an explicit verdict: `APPROVE` or `REQUEST_CHANGES`.
-
-## 2026-09-05T02:53:49Z
-<USER_REQUEST>
-You are Reviewer 2 for Milestone 2. Your working directory is /home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_2/.
-You are an independent reviewer. Do NOT modify source code files.
-
-CRITICAL INSTRUCTIONS:
-1. First read the original user request at `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` and repository guidelines at `/home/pl/projects/ivory/AGENTS.md`.
-2. Read your task assignment at `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_2/DISPATCH.md`, the master plan at `/home/pl/projects/ivory/PROJECT.md`, and the Worker M2 handoff at `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2_1/handoff.md`.
-3. Review changes in `crates/xl1200-emu/src/life_support/comm_area.rs`, `crates/xl1200-emu/src/life_support/mod.rs`, and `crates/xl1200-emu/src/macivory.rs`.
-4. Run verification tests:
-   - `nix develop --command cargo test --workspace`
-   - `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui`
-5. State an explicit verdict (`APPROVE` or `REQUEST_CHANGES`) in `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_2/handoff.md`.
-6. Send a completion message when done.
-</USER_REQUEST>
+Deliver verdict of **APPROVE** or **REQUEST_CHANGES** in `handoff.md` and notify parent.

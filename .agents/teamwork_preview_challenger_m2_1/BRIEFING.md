@@ -1,59 +1,61 @@
-# BRIEFING — 2026-09-05T02:53:49Z
+# BRIEFING — 2026-09-05T17:51:30Z
 
 ## Mission
-Adversarially challenge Milestone 2 implementation: life-support handshake, slot constants, queue reinitialization, and memory mapping in crates/xl1200-emu.
+Empirically stress-test coprocessor read/write instructions and registers in Milestone 2 (registers 0o1002, 0o1203, 0o1210, 0o1211, 0o1010), verify workspace tests, and deliver an empirical verdict of APPROVE or REJECT.
 
 ## 🔒 My Identity
 - Archetype: Empirical Challenger
 - Roles: critic, specialist
-- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_challenger_m2_1
-- Original parent: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Milestone: Milestone 2
+- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_challenger_m2_1/
+- Original parent: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Milestone: Milestone 2 (Coprocessor Read/Write & Signals)
 - Instance: 1 of 1
 
 ## 🔒 Key Constraints
-- Review-only — do NOT modify implementation code
-- Report any failures as findings — do NOT fix them yourself
-- Run verification code empirically; do not trust unverified claims
-- All output in designated folder /home/pl/projects/ivory/.agents/teamwork_preview_challenger_m2_1/
+- Review-only — do NOT modify implementation code. Report findings/failures rather than fixing.
+- All verification must be empirical: write and execute tests / harnesses yourself; do not trust worker claims.
+- Never place source code, tests, or data files in `.agents/`.
+- All jujutsu commands must use `--no-pager`.
+- Always communicate results back to caller via `send_message`.
 
 ## Current Parent
-- Conversation ID: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Updated: 2026-09-05T02:53:49Z
+- Conversation ID: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Updated: 2026-09-05T17:51:30Z
 
 ## Review Scope
-- **Files to review**:
-  - `crates/xl1200-emu/src/life_support/comm_area.rs`
-  - `crates/xl1200-emu/src/life_support/mod.rs`
-  - `crates/xl1200-emu/src/macivory.rs`
-- **Interface contracts**: `/home/pl/projects/ivory/PROJECT.md`, `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
-- **Review criteria**: correctness, protocol conformance, robustness under adversarial inputs / edge cases
+- **Authoritative Requirements**: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
+- **Spec Report**: `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_coproc_signals/report.md`
+- **Worker Handoff**: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2/handoff.md`
+- **Implementation & Tests**: `crates/xl1200-emu/src/cpu.rs`, `comm_area.rs`, `life_support/mod.rs`, `macivory.rs`, `tests/m2_coprocessor_signal_tests.rs`, `tests/m2_challenger_stress_harness.rs`
+
+## Key Decisions Made
+- Implemented comprehensive adversarial test harness `crates/xl1200-emu/tests/m2_challenger_stress_harness.rs` covering:
+  1. Microsecond clock 10,000-iteration monotonicity stress
+  2. Calendar clock bitfield layout & Gregorian affine calendar oracle
+  3. Console input available predicate isolation (rejecting non-cold-load signals) and ring buffer wrap-around
+  4. Wait-for-event idling cycle burn and signal-driven unblocking state machine
+  5. Coprocessor-write 0o1010 multi-bit OR accumulation, zero preservation, and slot 17/21 memory fences
+  6. Authentic bootloader signal lifecycle (clearing slot 19 bit 0, asserting slot 17 bit 1)
+- Verified workspace suite: 219 tests pass 100% across workspace, 0 failures, 0 warnings.
+- Verified CLI binary executions `--macivory -s 500` and `--send-command "Show Status" -s 1000` with 0 panics.
+- Delivered verdict: **APPROVE**.
+
+## Artifact Index
+- DISPATCH.md — Dispatch history
+- BRIEFING.md — Persistent context & memory
+- progress.md — Liveness & task execution status
+- handoff.md — 5-component handoff report delivering APPROVE verdict
+- crates/xl1200-emu/tests/m2_challenger_stress_harness.rs — Empirical test harness
 
 ## Attack Surface
 - **Hypotheses tested**:
-  1. `FEPReset` handshake edge cases: positive path, consecutive resets, state persistence on `NoReset` (0), unhandled `LispReset` (1) and unrecognized requests (99), queue flush of all 20 queues across 7 channels, queue wraparound flushing.
-  2. Memory boundary across Device-PROM (17,120) and IFEP-Kernel (49,019): write and read seamlessly at `0o777441340` with `allow_rom_writes = true`, write protection enforcement when `allow_rom_writes = false`, access above `0o777577777`.
-  3. `embCommunicationArea` 59-slot alignment against `docs/reference/macivory/substrate/embed.h`.
-  4. Structural audit of `MacIvoryLifeSupport` standalone helper vs `embed.h` and `LifeSupportManager`.
-- **Vulnerabilities found**:
-  1. `MacIvoryLifeSupport` defines `DISPLAY_QUEUE_PTR = 8` (which is `line_height` in `embed.h`) and `KEYBOARD_QUEUE_PTR = 9` (which is `progress_note.numerator` in `embed.h`) instead of 4 and 3, and sets `CHANNEL_TYPE = 5` (which is SCSI) instead of 6 (ColdLoad). Also writes absolute physical address `0o001012000` to `CHANNEL_TABLE` rather than `EmbPtr` word offset `0o1000`. (Note: `main.rs` uses `LifeSupportManager`, which correctly uses `cold_load.rs` and `0o1000`).
-  2. Unhandled `ResetRequest` codes (e.g. `LispReset` = 1, unknown = 99) in `LifeSupportManager::poll` and `MacIvoryLifeSupport::poll_reset_request` are not acknowledged to 0, leaving `RESET_REQUEST` stuck in shared memory.
-- **Untested angles**:
-  - Live graphics drawing and keyboard interaction with real Genera world image (scheduled for M3/M4).
+  - Microsecond clock monotonicity under high-frequency reads -> Verified monotonic
+  - Calendar clock bitfield packing and leap year conversions -> Verified exact match to Genera/VLM
+  - Console input available predicate signal isolation -> Verified that other signals do NOT trigger T
+  - Wait loop unblocking and idle cycle burn -> Verified cycle increments without PC changes
+  - Signal write accumulation and memory fence against slot 21 -> Verified slot 21 preserved
+- **Vulnerabilities found**: None in Milestone 2 implementation
+- **Untested angles**: Hardware NuBus electrical level traps (out of scope for memory-mapped coprocessor emulator)
 
 ## Loaded Skills
-None requested.
-
-## Key Decisions Made
-- Executed empirical adversarial test suite in `crates/xl1200-emu/tests/m2_adversarial_tests.rs` with 15 tests.
-- Verified 100% pass on workspace tests (101 tests passed).
-- Verified batch execution `xl1200-emu -- --macivory -s 500 -t --no-gui` runs cleanly through cycle 116.
-- Explicit verdict: `APPROVE` Milestone 2, noting findings for Milestone 3.
-
-## Artifact Index
-- DISPATCH.md — Assignment instructions
-- BRIEFING.md — Persistent working memory
-- progress.md — Liveness heartbeat
-- crates/xl1200-emu/tests/m2_adversarial_tests.rs — Empirical test harness (15 tests)
-- handoff.md — Official handoff report with verdict
-
+- None

@@ -1,32 +1,18 @@
-# Dispatch: Forensic Auditor for Milestone 2
+## 2026-09-05T15:47:57Z
 
-## Task
-Perform forensic integrity checks on the implementation of Milestone 2:
-- `crates/xl1200-emu/src/life_support/comm_area.rs`
-- `crates/xl1200-emu/src/life_support/mod.rs`
-- `crates/xl1200-emu/src/macivory.rs`
+You are a Forensic Auditor agent for Milestone 2 verification.
+Your working directory is: `/home/pl/projects/ivory/.agents/teamwork_preview_auditor_m2_1/`
+Authoritative requirements file: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` (You MUST read this file first before starting work).
+Specification report: `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_coproc_signals/report.md`
+Worker handoff report: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2/handoff.md`
+Project root: `/home/pl/projects/ivory/`
 
-## References
-- User requirements: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
-- Master project plan: `/home/pl/projects/ivory/PROJECT.md`
-- Worker M2 handoff: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2_1/handoff.md`
+## Objective
+Perform forensic integrity verification of Milestone 2:
+1. Anti-Cheating Invariant: Verify that %coprocessor-read/write, signal bitmasks, and life-support polling are authentic implementations without hardcoded return strings or dummy facades.
+2. Verify that slot 17 (`GUEST_TO_HOST_SIGNALS`) and slot 19 (`HOST_TO_GUEST_SIGNALS`) accesses are genuine memory-mapped bus operations.
+3. Verify test authenticity: `tests/m2_coprocessor_signal_tests.rs` tests real CPU execution and bus state mutations.
+4. Verify repository hygiene and commit `53f6b881`.
+5. Run `nix develop --command cargo test --workspace`.
 
-## Integrity Forensic Checklist
-1. Static Analysis: Verify there are NO hardcoded test responses, dummy structures, fake handshakes, or circumvented requirements.
-2. Verify that slot constants, bitfields, status enums, and queue resets perform genuine computations and memory updates.
-3. Verify that memory mapping genuinely connects physical bus addresses to RAM.
-4. Binary Veto: Deliver an explicit binary verdict: `CLEAN` or `INTEGRITY VIOLATION` in `/home/pl/projects/ivory/.agents/teamwork_preview_auditor_m2_1/handoff.md`.
-
-## 2026-09-05T02:53:49Z
-You are Forensic Auditor for Milestone 2. Your working directory is /home/pl/projects/ivory/.agents/teamwork_preview_auditor_m2_1/.
-You are a read-only forensic auditor. Do NOT modify source code files.
-
-CRITICAL INSTRUCTIONS:
-1. First read the original user request at `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` and repository guidelines at `/home/pl/projects/ivory/AGENTS.md`.
-2. Read your task assignment at `/home/pl/projects/ivory/.agents/teamwork_preview_auditor_m2_1/DISPATCH.md`, the master plan at `/home/pl/projects/ivory/PROJECT.md`, and the Worker M2 handoff at `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2_1/handoff.md`.
-3. Perform forensic integrity checks on `crates/xl1200-emu/src/life_support/comm_area.rs`, `crates/xl1200-emu/src/life_support/mod.rs`, and `crates/xl1200-emu/src/macivory.rs`:
-   - Check for hardcoded test results, fake handshakes, dummy queue flush logic, or cheated memory mapping.
-   - Verify that all constants, bitfields, status enums, and queue resets perform genuine computations and memory updates.
-4. State an explicit binary verdict (`CLEAN` or `INTEGRITY VIOLATION`) in `/home/pl/projects/ivory/.agents/teamwork_preview_auditor_m2_1/handoff.md`.
-5. Send a completion message when done.
-
+Deliver verdict of **CLEAN** or **INTEGRITY VIOLATION** in `handoff.md` and notify parent.

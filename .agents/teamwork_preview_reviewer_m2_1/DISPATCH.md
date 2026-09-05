@@ -1,37 +1,22 @@
-# Dispatch: Reviewer 1 for Milestone 2
+## 2026-09-05T15:47:57Z
 
-## Task
-Review the implementation of Milestone 2 (Embedded Life-Support Handshake & Memory Mapping) in:
-- `crates/xl1200-emu/src/life_support/comm_area.rs`
-- `crates/xl1200-emu/src/life_support/mod.rs`
-- `crates/xl1200-emu/src/macivory.rs`
+<USER_REQUEST>
+You are a Reviewer agent for Milestone 2 verification.
+Your working directory is: `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_1/`
+Authoritative requirements file: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` (You MUST read this file first before starting work).
+Specification report: `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_coproc_signals/report.md`
+Worker handoff report: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2/handoff.md`
+Project root: `/home/pl/projects/ivory/`
 
-## References
-- User requirements: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
-- Master project plan: `/home/pl/projects/ivory/PROJECT.md`
-- Worker M2 handoff: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2_1/handoff.md`
-- Reference C code: `docs/reference/macivory/substrate/include/embed.h` and `docs/reference/macivory/substrate/kernel/reset.c`
+## Objective
+Review Milestone 2 implementation in `crates/xl1200-emu/src/cpu.rs`, `crates/xl1200-emu/src/life_support/comm_area.rs`, `crates/xl1200-emu/src/life_support/mod.rs`, `crates/xl1200-emu/src/life_support/cold_load.rs`, `crates/xl1200-emu/src/macivory.rs`, and tests in `tests/m2_coprocessor_signal_tests.rs`.
 
-## Verification Instructions
-1. Check `embCommunicationArea` slot offsets against `embed.h` (slots 21, 22, 23, 24, 32, 39, 41, 58).
-2. Check `ResetRequest::FEPReset` handling, status transitions, and channel queue reinitialization (`reset_channels()`).
-3. Verify memory mapping for `Device-PROM` (17,120 words) and `IFEP-Kernel` (49,019 words) into RAM at `0o777441340` through `0o777601232`.
-4. Run tests:
-   `nix develop --command cargo test --workspace`
-   `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui`
-5. Write your handoff report to `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_1/handoff.md` with an explicit verdict: `APPROVE` or `REQUEST_CHANGES`.
+Review criteria:
+1. Architecture Conformance: Opcode %coprocessor-read is 0o156, %coprocessor-write is 0o157. Registers 0o1002, 0o1203, 0o1210, 0o1211, 0o1010, 0o1000..=0o1017 behave per spec.
+2. Slot Alignment: Slot 17 is strictly GUEST_TO_HOST_SIGNALS, slot 19 is strictly HOST_TO_GUEST_SIGNALS, slot 21 is CHANNEL_TABLE (not overwritten).
+3. Non-destructive signaling: %coprocessor-write 0o1010 non-destructively ORs written signal bits into slot 17 without destroying other bits.
+4. Run `nix develop --command cargo test --test m2_coprocessor_signal_tests` and `cargo test --workspace`.
 
+Deliver verdict of **APPROVE** or **REQUEST_CHANGES** in `handoff.md` and notify parent.
 
-## 2026-09-05T02:53:49Z
-You are Reviewer 1 for Milestone 2. Your working directory is /home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_1/.
-You are an independent reviewer. Do NOT modify source code files.
-
-CRITICAL INSTRUCTIONS:
-1. First read the original user request at `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` and repository guidelines at `/home/pl/projects/ivory/AGENTS.md`.
-2. Read your task assignment at `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_1/DISPATCH.md`, the master plan at `/home/pl/projects/ivory/PROJECT.md`, and the Worker M2 handoff at `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2_1/handoff.md`.
-3. Review changes in `crates/xl1200-emu/src/life_support/comm_area.rs`, `crates/xl1200-emu/src/life_support/mod.rs`, and `crates/xl1200-emu/src/macivory.rs`.
-4. Run verification tests:
-   - `nix develop --command cargo test --workspace`
-   - `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui`
-5. State an explicit verdict (`APPROVE` or `REQUEST_CHANGES`) in `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_1/handoff.md`.
-6. Send a completion message when done.
+</USER_REQUEST>

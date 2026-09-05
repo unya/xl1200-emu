@@ -1,18 +1,18 @@
 ## Current Status
-Last visited: 2026-09-05T15:40:05Z
+Last visited: 2026-09-05T16:20:15Z
 
 ## Iteration Status
-Current iteration: 1 / 32 (Milestone 2)
+Current iteration: 1 / 32 (Milestone 2.5)
 
 ## Milestones
 - [x] Phase 0: Survey & Requirements Mining (3 Explorers / Spec Miners completed)
 - [x] Milestone 1: Extended Ivory Macroinstruction Set (PASSED GATE: 201 tests pass, 19 macroinstructions verified, Forensic Auditor CLEAN)
-- [ ] Milestone 2: Coprocessor Control Registers & Signal Synchronization (worker_m2 7d020e1e dispatched)
-- [ ] Milestone 2.5: Bidirectional Communication & Authentic IFEP Command Execution (Planned)
+- [x] Milestone 2: Coprocessor Control Registers & Signal Synchronization (PASSED GATE: 219 tests pass, signals & registers verified, Forensic Auditor CLEAN)
+- [ ] Milestone 2.5: Bidirectional Communication & Authentic IFEP Command Execution (worker_m2_5 tests pass 100%, CLI verified, writing handoff & committing)
 - [ ] Milestone 3: Test Augmentation & Verification Suite (Planned)
 
 ## Active Agents
-- `worker_m2` (7d020e1e): Implementing %coprocessor-read/write, embCommunicationArea signal bitmasks (slots 17/19), wait unblocking, and LifeSupportManager poll integration.
+- `worker_m2_5` (3653276e): Verified all tests pass (5/5 challenger2, 22/22 e2e_fep, 100% workspace pass), verified CLI `--send-command` for Show Status, Help, and Hello. Currently committing and writing handoff.md.
 
 ## Recent Observations & Findings
 - Milestone 1 fully complete and verified with 201 workspace tests passing cleanly.

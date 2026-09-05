@@ -375,7 +375,7 @@ fn main() -> Result<()> {
             }
             if !command_consumed && !interrupted {
                 println!("[*] Stepping until command {:?} is consumed by FEP...", cmd);
-                for _ in 0..1000 {
+                for _ in 0..3000 {
                     if let Some(ref ls) = dbg.life_support {
                         if ls.cold_load.pending_keys.is_empty() && ls.cold_load.keyboard_queue.filled(&dbg.bus) == 0 {
                             command_consumed = true;
@@ -396,6 +396,27 @@ fn main() -> Result<()> {
                 }
                 if !command_consumed {
                     anyhow::bail!("Injected command {:?} was not consumed by FEP keyboard queue within step budget", cmd);
+                }
+            }
+
+            // Step until command evaluation and response emission completes
+            if command_consumed && !interrupted {
+                for _ in 0..50000 {
+                    if let Some(ref ls) = dbg.life_support {
+                        if ls.cold_load.display_queue.filled(&dbg.bus) == 0 && dbg.bus.read_word(Address(0o000010002)).data() == 0 {
+                            break;
+                        }
+                    }
+                    match dbg.step_instruction() {
+                        Ok(hit_bp) => {
+                            if hit_bp {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            return Err(anyhow::anyhow!("CPU execution error while evaluating command: {}", e));
+                        }
+                    }
                 }
             }
         }

@@ -1,58 +1,61 @@
-# BRIEFING — 2026-09-05T03:00:00Z
+# BRIEFING — 2026-09-05T17:50:30+02:00
 
 ## Mission
-Independently review and stress-test Milestone 2 (Life-Support Handshake & Memory Mapping) implementation.
+Review and adversarial stress-test Milestone 2 coprocessor signaling implementation against authoritative requirements and specification.
 
 ## 🔒 My Identity
-- Archetype: reviewer, critic
+- Archetype: reviewer
 - Roles: reviewer, critic
 - Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_1
-- Original parent: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Milestone: Milestone 2: Embedded Life-Support Handshake & Memory Mapping
+- Original parent: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Milestone: Milestone 2
 - Instance: 1 of 1
 
 ## 🔒 Key Constraints
 - Review-only — do NOT modify implementation code
-- Actively check for integrity violations (hardcoded test outputs, dummy implementations, shortcuts, fabricated verification outputs, self-certifying work)
-- Adhere to Jujutsu --no-pager rule
-- Nix devshell for cargo commands
+- Report failures as findings — do NOT fix them yourself
+- Check for integrity violations (hardcoded test results, facade implementations, bypassing task)
+- Maintain heartbeat in progress.md
 
 ## Current Parent
-- Conversation ID: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Updated: 2026-09-05T03:00:00Z
+- Conversation ID: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Updated: not yet
 
 ## Review Scope
-- **Files to review**: `crates/xl1200-emu/src/life_support/comm_area.rs`, `crates/xl1200-emu/src/life_support/mod.rs`, `crates/xl1200-emu/src/macivory.rs`
-- **Interface contracts**: `PROJECT.md`, `docs/reference/macivory/substrate/embed.h`, `docs/reference/macivory/substrate/reset.c`
-- **Review criteria**: correctness, style, conformance, integrity, failure modes
+- **Files to review**: `crates/xl1200-emu/src/cpu.rs`, `crates/xl1200-emu/src/life_support/comm_area.rs`, `crates/xl1200-emu/src/life_support/mod.rs`, `crates/xl1200-emu/src/life_support/cold_load.rs`, `crates/xl1200-emu/src/macivory.rs`, `tests/m2_coprocessor_signal_tests.rs`
+- **Interface contracts**: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`, `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_coproc_signals/report.md`
+- **Review criteria**: Architecture Conformance (opcodes 0o156, 0o157, registers 0o1002, 0o1203, 0o1210, 0o1211, 0o1010, 0o1000..=0o1017), Slot Alignment (slot 17 GUEST_TO_HOST_SIGNALS, slot 19 HOST_TO_GUEST_SIGNALS, slot 21 CHANNEL_TABLE), Non-destructive signaling, tests pass, integrity validation.
 
 ## Review Checklist
 - **Items reviewed**:
-  - `crates/xl1200-emu/src/life_support/comm_area.rs` (canonical slot definitions, FepCommStatus bitfield, GuestStatus/ResetRequest enums)
-  - `crates/xl1200-emu/src/life_support/mod.rs` (LifeSupportManager handshake, queue flush, memory mapping, clippy clean)
-  - `crates/xl1200-emu/src/macivory.rs` (re-exports, handshake handling, RAM bounds)
-  - Reference C sources: `docs/reference/macivory/substrate/embed.h`, `docs/reference/macivory/substrate/reset.c`, `linux-vlm/life-support/embed.h`
+  - `crates/ivory-core/src/instruction.rs`: Opcode constants 0o156 (COPROCESSOR_READ) and 0o157 (COPROCESSOR_WRITE).
+  - `crates/xl1200-emu/src/life_support/comm_area.rs`: Slot alignments (17, 18, 19, 20, 21), signal bit definitions, and aliases.
+  - `crates/xl1200-emu/src/life_support/cold_load.rs`: Signal bit assertion on `send_key`.
+  - `crates/xl1200-emu/src/life_support/mod.rs`: `LifeSupportManager::poll` signal reading, clearing, and dispatching.
+  - `crates/xl1200-emu/src/cpu.rs`: Execution of opcodes 0o156 and 0o157, calendar clock algorithm, `waiting_for_event` and `interrupt_pending` flags.
+  - `crates/xl1200-emu/src/macivory.rs`: Interactive bootloader signal acknowledgment (slot 19) and notification (slot 17 via %coprocessor-write 0o1010).
+  - `crates/xl1200-emu/tests/m2_coprocessor_signal_tests.rs`: All 10 verification unit and integration tests.
 - **Verdict**: APPROVE
-- **Unverified claims**: None. All claims verified by independent testing and code inspection.
+- **Unverified claims**: None. All claims independently verified.
 
 ## Attack Surface
 - **Hypotheses tested**:
-  - Bitfield ordering for `fep` struct: verified against both big-endian and little-endian `embed.h`. Status is bits 7:0 in 32-bit word; correctly packed/unpacked.
-  - Signed representation of `ResetRequest`: verified `signed_data()` correctly handles -1 as `FEPReset`.
-  - ROM/RAM write precedence: verified `bus.allow_rom_writes` enables writing RAM over ROM window, allowing IFEP-Kernel to load and execute seamlessly.
-  - Channel queue flushing: verified `reset_channels()` zeroes both `put_index` and `take_index` across all channels.
-- **Vulnerabilities found**:
-  - Minor: In `crates/xl1200-emu/src/macivory.rs` line 207, `ColdLoadOffset::CHANNEL_TYPE` is set to 5 instead of 6 (`EMB_COLD_LOAD_CHANNEL_TYPE`). Does not affect `main.rs` which uses `LifeSupportManager` (where type is 6), but should be updated during M3 cleanup.
-  - Minor: In `crates/xl1200-emu/src/macivory.rs` line 54, comment cites `0o777601232` instead of `0o777601132` (the constant itself correctly computes `0o777601132`).
-- **Untested angles**: Hardware WD33C93 SCSI controller (out of scope for coprocessor mode).
+  - H1: Opcode disambiguation (0o156/0o157 vs 0o170/0o171) -> Verified 0o156/0o157 matches OpenGenera `opdef.lisp` and `linux-vlm`.
+  - H2: Slot alignment corruption (writing to slot 21 corrupts channel table) -> Verified slot 17 and 19 are strictly used; slot 21 remains preserved.
+  - H3: Destructive signal overwriting in %coprocessor-write 0o1010 -> Verified non-destructive OR with existing signals; writing 0 preserves pending bits.
+  - H4: Calendar clock packing compliance -> Verified bit fields match Genera format `(year - 1990) << 26 | month << 22 | day << 17 | hour << 12 | minute << 6 | second`.
+  - H5: Stack push/pop contract compliance -> Verified %coprocessor-read takes 0/pushes 1, %coprocessor-write pops 1/returns 0 per stack contract.
+  - H6: Wait loop unblocking and interrupt latency -> Verified CPU idle step returns Ok(()) without instruction execution and unblocks immediately when signals arrive.
+  - H7: Potential cheating/facade implementations -> Verified genuine CPU execution, real time and calendar clock math, authentic queue inspection.
+- **Vulnerabilities found**: No vulnerabilities or integrity violations detected.
+- **Untested angles**: Hardware-level NuBus interrupt line asserting (NuBus bus pin physical signaling), which is appropriately abstracted in memory-mapped emulation.
 
 ## Key Decisions Made
-- Confirmed zero integrity violations: no hardcoded outputs, facades, or shortcuts.
-- Verified slot alignment with `embed.h` (slots 21, 22, 23, 24, 32, 39, 41, 58).
-- Issued `APPROVE` verdict with minor findings documented.
+- Confirmed full architectural conformance and integrity of Milestone 2 work product.
+- Issued verdict: APPROVE.
 
 ## Artifact Index
-- `.agents/teamwork_preview_reviewer_m2_1/DISPATCH.md` — Task assignment
-- `.agents/teamwork_preview_reviewer_m2_1/BRIEFING.md` — Working memory
-- `.agents/teamwork_preview_reviewer_m2_1/progress.md` — Liveness heartbeat
-- `.agents/teamwork_preview_reviewer_m2_1/handoff.md` — Final review report
+- DISPATCH.md — record of incoming dispatch messages
+- BRIEFING.md — persistent working memory
+- progress.md — liveness heartbeat
+- handoff.md — final review report and verdict

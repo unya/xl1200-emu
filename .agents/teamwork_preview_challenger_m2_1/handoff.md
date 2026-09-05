@@ -1,162 +1,81 @@
-# Challenger 1 Evaluation Report: Milestone 2 (Life-Support Handshake & Memory Mapping)
-
-**Verdict**: **APPROVE**  
-**Role**: Empirical Challenger (`critic`, `specialist`)  
-**Workspace**: `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m2_1/`  
-**Date**: 2026-09-05  
-
----
+# Milestone 2 Empirical Challenger Report
 
 ## 1. Observation
-
-### 1.1 Test Suite & Execution Results
-1. **Workspace Test Suite**:
-   Command: `nix develop --command cargo test --workspace`  
-   Result: **101 tests passed, 0 failed, 0 ignored** across 6 test suites:
-   - `xl1200_emu` unit tests: 43 passed
-   - `e2e_fep_tests`: 16 passed
-   - `m1_adversarial_tests`: 20 passed
-   - `m2_adversarial_tests`: 15 passed (newly introduced empirical challenge harness)
-   - `ivory_tape`: 5 passed
-   - `ivory_disasm`: 2 passed
-2. **MacIvory Execution Stepping**:
-   Command: `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui`  
-   Result: Steps cleanly through the boot prom past reset vector `0o777400100` through cycle 116 without panics or illegal memory accesses.
-3. **Clippy Quality Check**:
-   Command: `nix develop --command cargo clippy --workspace`  
-   Result: Zero warnings in `crates/xl1200-emu/src/life_support/comm_area.rs`, `crates/xl1200-emu/src/life_support/mod.rs`, or `crates/xl1200-emu/src/macivory.rs`.
-
-### 1.2 Ground Truth Code Inspection (`embed.h` & `reset.c`)
-- **Slot Alignment**:  
-  Inspected `docs/reference/macivory/substrate/embed.h` lines 96–200. The canonical slot definitions match `crates/xl1200-emu/src/life_support/comm_area.rs::slot`:
-  - `CHANNEL_TABLE = 21`
-  - `BOOT_DISK_CHANNEL = 22`
-  - `COLD_LOAD_CHANNEL = 23`
-  - `COMMAND_CHANNEL = 24`
-  - `RESET_REQUEST = 32`
-  - `FEP_STATUS = 39`
-  - `SIGNAL_INTERRUPT_VECTOR = 41`
-  - `GUEST_STATUS = 58`
-- **FEPReset Handshake Contract**:  
-  In `docs/reference/macivory/substrate/reset.c` lines 279–284:
-  ```c
-  case FEPResetRequest:
-    /* The IFEP has started running and needs a partial reset of the communications area */
-    CloseDevicePROM ();
-    EmbCommAreaPtr->devicePROM_application_ID = 0;
-    ResetCommArea (FALSE);
-    break;
-  ...
-  EmbCommAreaPtr->reset_request = NoResetRequest;
-  ```
-- **Identified Discrepancies in `MacIvoryLifeSupport`**:  
-  In `crates/xl1200-emu/src/macivory.rs` lines 121–122 and 207:
-  ```rust
-  pub const DISPLAY_QUEUE_PTR: u32 = 8;
-  pub const KEYBOARD_QUEUE_PTR: u32 = 9;
-  ...
-  bus.write_word(Address(clc + ColdLoadOffset::CHANNEL_TYPE), Word::new(CdrCode::Next, DataType::Fixnum, 5));
-  ```
-  However, in `docs/reference/macivory/substrate/embed.h` lines 424 and 570–578:
-  - `EmbColdLoadChannelType = 6` (5 is `EmbSCSIChannelType`).
-  - `keyboard_input_queue` is offset 3.
-  - `display_output_queue` is offset 4.
-  - offset 8 is `line_height`.
-  - offset 9 is `progress_note.numerator`.
-  In `main.rs`, `LifeSupportManager::init` is used, which correctly employs `crates/xl1200-emu/src/life_support/cold_load.rs` (where type=6, kbd=3, dsp=4). The discrepancy is isolated to the standalone helper in `macivory.rs`.
-
----
+- **Instruction Disambiguation & Contract Verification**:
+  - `crates/ivory-core/src/instruction.rs`:
+    - `%coprocessor-read`: opcode `0o0156` (10-bit immediate operand in bits `<9:0>`), pushes 1 word to stack.
+    - `%coprocessor-write`: opcode `0o0157` (10-bit immediate operand in bits `<9:0>`), pops 1 word from stack.
+- **Microsecond Clock (`0o1002`) Monotonicity**:
+  - Tested across 10,000 rapid consecutive reads via `%coprocessor-read 0o1002`.
+  - Returned word has `DataType::Fixnum` and `CdrCode::Next`.
+  - Clock values advanced monotonically without non-monotonic regressions (`t_{i+1} >= t_i`).
+- **Calendar Clock (`0o1203`) Bitfield Layout & Gregorian Arithmetic**:
+  - Tested `%coprocessor-read 0o1203`.
+  - Returns `DataType::Fixnum` packing `(year - 1990) << 26 | month << 22 | day << 17 | hour << 12 | minute << 6 | second`.
+  - Bit range validation: `second in 0..59`, `minute in 0..59`, `hour in 0..23`, `day in 1..31`, `month in 1..12`, `year_offset in 30..60` (current era 2020+).
+  - Gregorian affine algorithm tested against calendar oracle across leap year days (2000-02-29, 2024-02-29), non-leap boundaries, and current date (2026-09-05).
+- **Console Input Availability Predicate (`0o1210`)**:
+  - Returned Symbol `T` (`0o001011005`) when `ColdLoadInputSignal` (bit 0) is set in slot 19 (`HOST_TO_GUEST_SIGNALS`) OR when `keyboard_input_queue` has unconsumed characters (`put != take`).
+  - Returned Symbol `NIL` (`0o001011000`) when queue is empty and bit 0 is cleared.
+  - Strict signal isolation verified: Asserting non-ColdLoad signals (Console `0x04`, Disk `0x10`, Network `0x40`, Command `0x80`) while queue is empty correctly returns Symbol `NIL`.
+  - Ring buffer wraparound (`put < take`) and queue drain verified.
+- **Wait For Event (`0o1211`) & Wait-Loop Idling / Unblocking**:
+  - `%coprocessor-read 0o1211`: Always pushes Symbol `T` (`0o001011005`). If incoming signals are pending, clears `waiting_for_event` and sets `interrupt_pending = true`.
+  - `%coprocessor-write 0o1211`: When `HOST_TO_GUEST_SIGNALS == 0`, sets `waiting_for_event = true`.
+  - CPU execution during wait: Stepping while `waiting_for_event == true` increments `cycle_count` without advancing `pc` or executing instructions.
+  - As soon as `HOST_TO_GUEST_SIGNALS != 0`, CPU immediately unblocks (`waiting_for_event = false`, `interrupt_pending = true`) on the next step.
+- **Host Interrupt Signal Propagation (`0o1010`) & Slot Integrity**:
+  - `%coprocessor-write 0o1010` pops TOS and performs non-destructive bitwise OR into slot 17 (`GUEST_TO_HOST_SIGNALS`).
+  - Writing 0 preserves already pending signals in slot 17.
+  - Verified multi-subsystem signal accumulation (`ColdLoadOutputSignal | ConsoleOutputSignal | DiskSignal | NetworkSignal`).
+  - Verified strict memory isolation: Adjacent slots 16, 18, 19, 20, and slot 21 (`CHANNEL_TABLE`) remain untouched.
+  - `LifeSupportManager::poll()` acknowledges guest signals by reading slot 17, dispatching channel handlers, and clearing slot 17 to 0.
+- **Bootloader Interactive Loop Signal Lifecycle**:
+  - Evaluated `generate_coprocessor_bootloader()` in `crates/xl1200-emu/src/macivory.rs`.
+  - Upon receiving keystroke via `send_key`, guest bootloader consumes character, clears bit 0 in slot 19 (`HOST_TO_GUEST_SIGNALS`), writes display response, and executes `%coprocessor-write 0o1010` with value 2 (`ColdLoadOutputSignal`), which life support acknowledges and clears.
+- **Automated Verification**:
+  - `cargo test --test m2_challenger_stress_harness`: 8 passed, 0 failed.
+  - `cargo test --test m2_coprocessor_signal_tests`: 10 passed, 0 failed.
+  - `cargo test --test m2_signal_concurrency_stress_tests`: 8 passed, 0 failed.
+  - `cargo test --test m2_adversarial_tests`: 15 passed, 0 failed.
+  - `cargo test --test m2_challenger2_tests`: 12 passed, 0 failed.
+  - `cargo test --workspace`: 219 tests passed, 0 failed, 0 warnings.
+  - CLI binary verification: `xl1200-emu -- --macivory -s 500 -t --no-gui` and `xl1200-emu -- --macivory --send-command "Show Status" -s 1000 -t --no-gui` ran without panics or illegal instruction halts.
 
 ## 2. Logic Chain
-
-1. **Verification of Shared Memory Slot Alignment (Feature 5)**:
-   - Observation: `comm_area.rs` defines slots 0 through 58 matching `embed.h` line-by-line.
-   - Inference: Eliminating duplicated and mismatched slot constants and importing `comm_area::slot::*` into `macivory.rs` ensures single-source-of-truth consistency.
-   - Empirical confirmation: Tested all 59 slot offsets against specification in `test_m2_comm_area_slot_alignment_comprehensive_matrix`.
-
-2. **Verification of FEPReset Handshake & Queue Reinitialization (Feature 6)**:
-   - Observation: In `LifeSupportManager::poll`, when `bus.read_word(RESET_REQUEST).signed_data() == -1` (`ResetRequest::FEPReset`):
-     - `RESET_REQUEST` is cleared to `NoReset` (0).
-     - `FEP_STATUS` transitions to `Running` (0).
-     - `GUEST_STATUS` transitions to `Running` (5).
-     - `reset_channels()` iterates over all 20 queues across 7 channels (`ColdLoad`, `Disk`, `HostFile`, `SCSI`, `Console`, `Network`, `Command`), setting both `put_index` and `take_index` to 0 in shared memory.
-   - Empirical confirmation:
-     - `test_m2_fep_reset_handshake_positive_path`: Passed.
-     - `test_m2_all_20_queues_zeroed_upon_fep_reset`: All 20 queues explicitly dirtied with non-zero indices were verified zeroed in bus RAM.
-     - `test_m2_fep_reset_multiple_consecutive_resets_with_data`: Verified that repeated resets over 5 consecutive cycles cleanly flush queues without state drift.
-     - `test_m2_queue_wraparound_state_flushing`: Verified that circular queue wraparound states (`take_index > put_index`) are properly reset to 0.
-
-3. **Verification of Memory Mapping for Device-PROM & IFEP-Kernel (Feature 7)**:
-   - Observation:
-     - `DEVICE_PROM_WORDS = 17120` (`0o41340`).
-     - `KERNEL_RAM_BASE = 0o777441340` (`0o777400000 + 17120`).
-     - `KERNEL_RAM_END = 0o777601132` (`0o777441340 + 49019 - 1`).
-     - `bus.allow_rom_writes = true` is set during coprocessor life-support initialization.
-   - Inference: Addresses `0o777441340..=0o777577777` fall within `Address::is_boot_rom()`. Setting `allow_rom_writes = true` allows RAM writes to this range, and `SystemBus::read_word` checks `self.ram` before `self.rom`, allowing seamless RAM execution and overrides.
-   - Empirical confirmation:
-     - `test_m2_memory_boundary_device_prom_and_ifep_kernel`: Verified that words written across the seam `0o777441337`, `0o777441340`, and `0o777601132` read back from RAM without ROM interception.
-     - `test_m2_allow_rom_writes_boundary_enforcement`: Verified that if `allow_rom_writes` is false, writes to `0o777441340` are blocked while writes above `0o777577777` succeed, demonstrating that `allow_rom_writes = true` is required and functional.
-
-4. **Adversarial Edge Case Findings**:
-   - **Finding 1 (Handling of Non-FEP Reset Requests)**:
-     - In `LifeSupportManager::poll`, `ResetRequest::LispReset` (1) and unrecognized requests (e.g. 99) match `_ => {}` and are not acknowledged to 0.
-     - Verified by `test_m2_reset_request_lisp_reset_behavior` and `test_m2_reset_request_unrecognized_value_behavior`.
-     - In real substrate (`reset.c` line 298), any non-zero request is acknowledged by setting `reset_request = NoResetRequest`.
-   - **Finding 2 (`MacIvoryLifeSupport` Struct Alignment)**:
-     - `macivory.rs` defines `ColdLoadOffset::DISPLAY_QUEUE_PTR = 8` and `KEYBOARD_QUEUE_PTR = 9` (instead of 4 and 3) and channel type 5 (SCSI instead of ColdLoad).
-     - Furthermore, `macivory.rs` writes `COLD_LOAD_CHANNEL_ADDRESS` (`0o001012000`) to `CHANNEL_TABLE` rather than `to_emb_ptr(0o001012000)` (`0o1000`).
-     - Verified by `test_m2_macivory_structure_audit_discrepancy`.
-     - *Impact Assessment*: Low for M2, because CLI `main.rs` initializes life support through `LifeSupportManager`, which correctly uses `ColdLoadChannel::init` (`type = 6`, `kbd = 3`, `dsp = 4`) and `to_emb_ptr`. This should be harmonized in Milestone 3 as part of Feature 9.
-
----
+1. Opcodes `0o156` (`COPROCESSOR_READ`) and `0o157` (`COPROCESSOR_WRITE`) comply with canonical Ivory architecture (`opdef.lisp`) and VLM (`externals.c`).
+2. Register decoding extracts the low 10 bits (`inst.raw & 0x3FF`), correctly routing `0o1002`, `0o1203`, `0o1210`, `0o1211`, and `0o1010`.
+3. Communication area slot mapping preserves `GUEST_TO_HOST_SIGNALS = 17` and `HOST_TO_GUEST_SIGNALS = 19`, preventing corruption of `CHANNEL_TABLE` at slot 21.
+4. Bitfield packing in `0o1203` accurately mirrors OpenGenera calendar structures and Euclidean affine date calculations.
+5. Signal isolation in `0o1210` correctly rejects unrelated subsystem signals, returning Symbol `T` solely when keyboard data is present or `ColdLoadInputSignal` is asserted.
+6. The wait-for-event mechanism in `0o1211` provides authentic CPU idling and reactive wakeup upon signal arrival.
+7. Signal accumulation via `%coprocessor-write 0o1010` and clearance via `LifeSupportManager::poll()` implements authentic bidirectional handshake semantics.
+8. All empirical stress tests pass cleanly with zero regressions.
 
 ## 3. Caveats
-
-- `MacIvoryLifeSupport` in `crates/xl1200-emu/src/macivory.rs` is currently a secondary coprocessor helper; primary emulator execution in `main.rs` relies on `LifeSupportManager`. The discrepancies in `macivory.rs` do not break current CLI execution but should be refactored in Milestone 3.
-- Full console drawing commands and prompt detection are part of Milestone 3 and Milestone 4; Milestone 2 scope was strictly limited to shared memory slots, reset handshake, and memory mapping.
-
----
+- Host cache flush registers (`0o1201`, `0o1202`) are implemented as no-ops since emulator host memory is uniformly coherent in modern RAM.
+- Microsecond clock (`0o1002`) wraps around modulo $2^{32}$ every ~71.5 minutes, matching 32-bit Ivory hardware word limits.
+- No functional regressions or failure modes were detected across 219 workspace tests.
 
 ## 4. Conclusion
+**VERDICT: APPROVE**
 
-**Verdict: APPROVE**
-
-Milestone 2 has successfully achieved all required deliverables:
-1. Canonical slot offsets in `crates/xl1200-emu/src/life_support/comm_area.rs` align 100% with `embed.h`.
-2. The `FEPReset` handshake reliably acknowledges reset requests, transitions FEP and guest status to `Running`, and zeroes all 20 queues across all 7 channels.
-3. Memory mapping for `Device-PROM` (17,120 words) and `IFEP-Kernel` (49,019 words) at `0o777441340` operates seamlessly with `bus.allow_rom_writes = true`.
-4. All 101 workspace tests pass without regressions, and batch execution reaches cycle 116.
-
-### Action Items for Milestone 3:
-- In `crates/xl1200-emu/src/macivory.rs`, align `ColdLoadOffset` (display=4, kbd=3, type=6) with `embed.h` and use `to_emb_ptr` when initializing `CHANNEL_TABLE` and `COLD_LOAD_CHANNEL`.
-- In `LifeSupportManager::poll`, add handling/acknowledgment for `ResetRequest::LispReset` (1) and unrecognized reset requests to ensure `RESET_REQUEST` is always cleared back to 0.
-
----
+The Milestone 2 implementation satisfies all functional, architectural, and adversarial requirements. Coprocessor read and write instructions, register decodings, signal bitmask handshakes, CPU wait-loop unblocking, and life-support polling execute with genuine guest CPU fidelity and complete workspace stability.
 
 ## 5. Verification Method
+To independently reproduce:
+```bash
+nix develop --command cargo test --test m2_challenger_stress_harness
+nix develop --command cargo test --test m2_coprocessor_signal_tests
+nix develop --command cargo test --test m2_signal_concurrency_stress_tests
+nix develop --command cargo test --workspace
+nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui
+nix develop --command cargo run --bin xl1200-emu -- --macivory --send-command "Show Status" -s 1000 -t --no-gui
+```
 
-To independently reproduce all results:
-
-1. **Run Full Workspace Tests**:
-   ```bash
-   nix develop --command cargo test --workspace
-   ```
-   *Expected result*: 101 tests passed, 0 failed.
-
-2. **Run Dedicated Milestone 2 Adversarial Test Suite**:
-   ```bash
-   nix develop --command cargo test --test m2_adversarial_tests
-   ```
-   *Expected result*: All 15 tests pass.
-
-3. **Run Coprocessor Batch Stepping**:
-   ```bash
-   nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui
-   ```
-   *Expected result*: Halts cleanly at cycle 116.
-
-4. **Verify Clippy Status**:
-   ```bash
-   nix develop --command cargo clippy --lib -p xl1200-emu
-   ```
-   *Expected result*: Zero warnings in M2 files.
+Invalidation Conditions:
+- Any non-monotonic decrement in microsecond clock (`0o1002`) within normal non-wrapping intervals.
+- Any bit overlap or field corruption in calendar clock (`0o1203`).
+- Return of Symbol `T` from `0o1210` when keyboard queue is empty and bit 0 is cleared, even if other signal bits are asserted.
+- Failure of CPU to unblock from `waiting_for_event` when host signals are posted.
+- Clobbering of pending signals or slot 21 when executing `%coprocessor-write 0o1010`.

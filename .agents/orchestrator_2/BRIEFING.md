@@ -29,8 +29,8 @@ Implement and verify Extended Ivory Macroinstructions, Coprocessor Signal Synchr
   3. Milestone 2: Coprocessor Control Registers & Signal Synchronization [pending]
   4. Milestone 2.5: Bidirectional Communication & Authentic IFEP Command Execution [pending]
   5. Milestone 3: Test Augmentation & 100% Workspace Verification [pending]
-- **Current phase**: Phase 0 (Survey)
-- **Current focus**: Mapping full requirements across CPU macroinstructions, coprocessor signals, IFEP commands, and test suites.
+- **Current phase**: Milestone 2.5 (Implementation & Verification)
+- **Current focus**: Awaiting worker_m2_5 completion of Milestone 2.5 (IFEP command evaluation, stream integration, regression alignment).
 
 ## 🔒 Key Constraints
 - NEVER write, modify, or create source code files directly.
@@ -68,12 +68,18 @@ Implement and verify Extended Ivory Macroinstructions, Coprocessor Signal Synchr
 | challenger_m1_r2_2 | teamwork_preview_challenger | M1 Round 2 Challenge 2: Array & ReturnMultiple | completed | c05e35df-f2db-43bc-a895-acfe4b88dc52 |
 | auditor_m1_r2_1 | teamwork_preview_auditor | M1 Round 2 Forensic Integrity Audit | completed | d94cc806-2184-4583-b0c0-deaf3fe33e50 |
 | worker_m1_r3 | teamwork_preview_worker | M1 Round 3: Fix QUOTIENT Operand Order | completed | ea90ba1f-1580-40f9-80b1-0d479b30f75d |
-| worker_m2 | teamwork_preview_worker | Milestone 2: Coprocessor Registers & Signals | in-progress | 7d020e1e-858c-4ca8-9101-b0376b13287b |
+| worker_m2 | teamwork_preview_worker | Milestone 2: Coprocessor Registers & Signals | completed | 7d020e1e-858c-4ca8-9101-b0376b13287b |
+| reviewer_m2_1 | teamwork_preview_reviewer | M2 Review 1: Opcodes, Registers & Slot Alignment | completed | 5a78a9ad-d5dd-4727-a136-90d1f9db89d8 |
+| reviewer_m2_2 | teamwork_preview_reviewer | M2 Review 2: Signal Handshake & Wait Unblock | completed | 90c5bbe6-688b-4b85-a7c2-e2480ffd706a |
+| challenger_m2_1 | teamwork_preview_challenger | M2 Challenge 1: Register Empirical Stress | completed | 50f4acaf-5cd2-4c3d-b671-8f2051cbbe93 |
+| challenger_m2_2 | teamwork_preview_challenger | M2 Challenge 2: Signal Concurrency & Unblock | completed | 01a57066-4fce-4441-b8e4-ace32bdcbd54 |
+| auditor_m2_1 | teamwork_preview_auditor | M2 Forensic Integrity Audit | completed | 62afb034-d466-41da-b334-b8b811f25956 |
+| worker_m2_5 | teamwork_preview_worker | Milestone 2.5: IFEP Commands & Fallback | in-progress | 3653276e-cb5a-439c-8cd0-17914cc5fde0 |
 
 ## Succession Status
 - Succession required: no (runtime environment limits subagents to specialist roles; orchestrator continues directly up to 128 agent limit)
-- Spawn count: 17 / 128
-- Pending subagents: 7d020e1e-858c-4ca8-9101-b0376b13287b
+- Spawn count: 23 / 128
+- Pending subagents: 3653276e-cb5a-439c-8cd0-17914cc5fde0
 - Predecessor: orchestrator_1 (conversation 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73)
 - Successor: none (direct continuation)
 

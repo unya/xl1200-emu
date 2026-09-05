@@ -1,34 +1,16 @@
-# Dispatch: Challenger 2 for Milestone 2
+## 2026-09-05T15:47:57Z
 
-## Task
-Stress test and adversarially verify the Milestone 2 implementation:
-- `crates/xl1200-emu/src/life_support/comm_area.rs`
-- `crates/xl1200-emu/src/life_support/mod.rs`
-- `crates/xl1200-emu/src/macivory.rs`
+You are a Challenger agent for Milestone 2 verification.
+Your working directory is: `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m2_2/`
+Authoritative requirements file: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` (You MUST read this file first before starting work).
+Specification report: `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_coproc_signals/report.md`
+Worker handoff report: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2/handoff.md`
+Project root: `/home/pl/projects/ivory/`
 
-## References
-- User requirements: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
-- Master project plan: `/home/pl/projects/ivory/PROJECT.md`
-- Worker M2 handoff: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2_1/handoff.md`
+## Objective
+Empirically stress-test signal synchronization and channel concurrency in Milestone 2:
+1. Test concurrent signals: assert multiple signal bits simultaneously (Disk bit 4, Network bit 6, ColdLoad bit 1) in slot 17; verify that %coprocessor-write 0o1010 and LifeSupportManager::poll handle and clear them without corrupting slot 21 or dropping signals.
+2. Test CPU wait-loop unblocking: verify CPU waiting on event unblocks the instant host_to_guest_signals becomes non-zero.
+3. Run `nix develop --command cargo test --workspace`.
 
-## Testing Instructions
-1. Concurrency & layout verification: verify that all channel header structures align with 32-bit big-endian word formats.
-2. Stress test bus address mapping around `0o777400000` through `0o777601232`.
-3. Check for any memory leaks, panic conditions, or unhandled enum variants in `comm_area.rs` and `mod.rs`.
-4. Run tests:
-   `nix develop --command cargo test --workspace`
-   `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 1000 -t --no-gui`
-5. State an explicit verdict: `APPROVE` or `REJECT` in `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m2_2/handoff.md`.
-
-## 2026-09-05T02:53:49Z
-You are Challenger 2 for Milestone 2. Your working directory is /home/pl/projects/ivory/.agents/teamwork_preview_challenger_m2_2/.
-
-CRITICAL INSTRUCTIONS:
-1. First read the original user request at `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` and repository guidelines at `/home/pl/projects/ivory/AGENTS.md`.
-2. Read your task assignment at `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m2_2/DISPATCH.md`, the master plan at `/home/pl/projects/ivory/PROJECT.md`, and the Worker M2 handoff at `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2_1/handoff.md`.
-3. Stress test bus mapping boundaries and life-support handshake robustness.
-4. Run verification commands:
-   - `nix develop --command cargo test --workspace`
-   - `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 1000 -t --no-gui`
-5. State an explicit verdict (`APPROVE` or `REJECT`) in `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m2_2/handoff.md`.
-6. Send a completion message when done.
+Deliver verdict of **APPROVE** or **REJECT** in `handoff.md` and notify parent.

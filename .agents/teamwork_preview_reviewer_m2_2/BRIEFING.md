@@ -1,62 +1,65 @@
-# BRIEFING — 2026-09-05T02:56:00Z
+# BRIEFING — 2026-09-05T17:51:00Z
 
 ## Mission
-Independently review and adversarially stress-test Milestone 2 (Embedded Life-Support Handshake & Memory Mapping) implementation in xl1200-emu.
+Review and adversarially verify the signal handshake lifecycle and wait unblocking in Milestone 2.
 
 ## 🔒 My Identity
-- Archetype: reviewer
+- Archetype: reviewer, critic
 - Roles: reviewer, critic
-- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_2
-- Original parent: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Milestone: Milestone 2: Embedded Life-Support Handshake & Memory Mapping
-- Instance: 2 of 2
+- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m2_2/
+- Original parent: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Milestone: Milestone 2
+- Instance: 1 of 1
 
 ## 🔒 Key Constraints
 - Review-only — do NOT modify implementation code
-- Review files: crates/xl1200-emu/src/life_support/comm_area.rs, crates/xl1200-emu/src/life_support/mod.rs, crates/xl1200-emu/src/macivory.rs
-- Actively check for integrity violations: hardcoded test results, facade implementations, shortcuts, fabricated outputs, self-certifying work
-- If any integrity violation found: verdict MUST be REQUEST_CHANGES with Critical finding tagged INTEGRITY VIOLATION
-- Never place source code or tests in .agents/
-- Report handoff to handoff.md with 5 components (Observation, Logic Chain, Caveats, Conclusion, Verification Method) and explicit verdict
+- Report failures as findings; do not fix them yourself
+- Actively check for integrity violations (hardcoded test results, facade implementations, shortcuts, fabricated verifications)
 
 ## Current Parent
-- Conversation ID: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Updated: 2026-09-05T02:56:00Z
+- Conversation ID: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Updated: 2026-09-05T17:51:00Z
 
 ## Review Scope
 - **Files to review**:
-  - `crates/xl1200-emu/src/life_support/comm_area.rs`
-  - `crates/xl1200-emu/src/life_support/mod.rs`
-  - `crates/xl1200-emu/src/macivory.rs`
-- **Interface contracts**: `PROJECT.md`, `docs/reference/macivory/substrate/embed.h`, `docs/reference/macivory/substrate/reset.c`
-- **Review criteria**: Correctness, integrity, slot alignment, endianness, ROM/RAM boundaries, test coverage
+  - `crates/xl1200-emu/src/cpu.rs` (%coprocessor-read, %coprocessor-write, wait unblocking, interrupt_pending, current_calendar_clock)
+  - `crates/xl1200-emu/src/life_support/comm_area.rs` (slot 17, 19, signal bitmasks)
+  - `crates/xl1200-emu/src/life_support/cold_load.rs` (send_key signal assertion, queue drainage)
+  - `crates/xl1200-emu/src/life_support/mod.rs` (LifeSupportManager::poll signal clearing & dispatch)
+  - `crates/xl1200-emu/src/macivory.rs` (bootloader signal clearing and assertion)
+  - `crates/xl1200-emu/tests/m2_coprocessor_signal_tests.rs` (10 tests)
+  - `crates/xl1200-emu/tests/m2_signal_concurrency_stress_tests.rs` (8 tests)
+- **Interface contracts**: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`, `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_coproc_signals/report.md`, `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2/handoff.md`
+- **Review criteria**: Correctness, completeness, quality, anti-cheating, robustness against edge cases
 
 ## Review Checklist
 - **Items reviewed**:
-  - `crates/xl1200-emu/src/life_support/comm_area.rs` (Slot alignments 0..59, FEPStatus, FepCommStatus bitfield encoding, ResetRequest)
-  - `crates/xl1200-emu/src/life_support/mod.rs` (LifeSupportManager FEPReset handling, reset_channels across 7 channels, memory mapping)
-  - `crates/xl1200-emu/src/macivory.rs` (MacIvoryLifeSupport FEPReset handling, display/kbd queue flushing, KERNEL_RAM_BASE/END)
-  - `docs/reference/macivory/substrate/embed.h` and `reset.c` cross-reference
-  - `linux-vlm/life-support/embed.h` endianness cross-reference
+  - Opcode disambiguation (`0o156` / `0o157`) vs operand extraction (`inst.raw & 0x3FF`)
+  - Slot 17 (`GUEST_TO_HOST_SIGNALS`) and Slot 19 (`HOST_TO_GUEST_SIGNALS`) alignment vs Slot 21 (`CHANNEL_TABLE`)
+  - Signal assertion in `send_key` (bit 0 `ColdLoadInputSignal`)
+  - Guest bootloader key consumption clearing bit 0 in slot 19
+  - Guest bootloader display output asserting bit 1 (`ColdLoadOutputSignal`) in slot 17 via `%coprocessor-write 0o1010`
+  - `LifeSupportManager::poll` reading and clearing slot 17 to 0 and draining `display_queue`
+  - CPU `step()` and `check_wait_unblock()` immediate unblocking and `interrupt_pending` assertion
+  - Anti-cheating & integrity checks: zero hardcoded mocks or facade stubs
 - **Verdict**: APPROVE
-- **Unverified claims**: None; all claims independently verified via automated test runs and manual code inspection
+- **Unverified claims**: None. All claims independently verified via manual source tracing, `cargo test --workspace` (219 tests pass), and real CLI execution (`xl1200-emu -- --macivory`).
 
 ## Attack Surface
 - **Hypotheses tested**:
-  - Slot offset misalignment: Tested all 60 slots against C header `embed.h` — 100% match.
-  - Endianness / bitfield ordering: Verified `FepCommStatus` packing against Big-Endian 68k C struct layout — matches `linux-vlm` and `embed.h`.
-  - Negative enum handling for `ResetRequest`: Verified `signed_data()` extracts `-1` properly for `FEPReset`.
-  - ROM/RAM address boundary conditions: Verified contiguous transition at `0o777441337` to `0o777441340` and extension through `0o777601132`.
-  - Integrity violation check: No facade implementations, no hardcoded cycle intercepts.
-- **Vulnerabilities found**: None blocking; identified minor comment typo in `macivory.rs:54` (0o777601232 vs 0o777601132).
-- **Untested angles**: Full MacIvory SCSI/HostFS I/O transfer beyond FEP prompt (out of scope for M2, deferred to M4).
+  - Signal clobbering in `%coprocessor-write 0o1010`: Tested bitwise OR accumulation (`cur | val.data()`) preserving other channel signals.
+  - Channel table corruption: Verified slot 21 remains intact and unmodified during signal writes.
+  - Wait loop unblock latency: Verified zero-delay unblock upon `signals != 0` in `step()` and `check_wait_unblock()`.
+  - Signal bitmask completeness: Verified all 8 subsystem signals (`ColdLoadInput`, `ColdLoadOutput`, `ConsoleInput`, `ConsoleOutput`, `Disk`, `HostFile`, `Network`, `Command`).
+- **Vulnerabilities found**: None.
+- **Untested angles**: Hardware NuBus physical bus cycle timing (NuBus bus protocol is memory-mapped in emulator).
 
 ## Key Decisions Made
-- Confirmed zero integrity violations in Worker M2 implementation.
-- Confirmed strict adherence to interface contracts and memory mapping requirements.
+- Confirmed zero integrity violations.
+- Confirmed complete fulfillment of Milestone 2 requirements.
 - Issued verdict: APPROVE.
 
 ## Artifact Index
-- `.agents/teamwork_preview_reviewer_m2_2/BRIEFING.md` — persistent working memory
-- `.agents/teamwork_preview_reviewer_m2_2/progress.md` — heartbeat and progress tracking
-- `.agents/teamwork_preview_reviewer_m2_2/handoff.md` — formal review report
+- DISPATCH.md — Initial dispatch log
+- progress.md — Liveness heartbeat
+- handoff.md — Formal 5-component review report

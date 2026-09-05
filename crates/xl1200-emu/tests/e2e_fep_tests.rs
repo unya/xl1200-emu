@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use ivory_core::address::Address;
-use ivory_core::cpu::Phase;
+use ivory_core::cpu::{Pc, Phase};
 use ivory_core::types::{CdrCode, DataType, Word};
 use ivory_rom::RomImage;
 use xl1200_emu::bus::SystemBus;
@@ -660,7 +660,7 @@ fn test_tier4_e2e_fep_prompt_and_send_command_workflow() {
 
     // 3. Step CPU instructions until guest command loop consumes all keystrokes
     let mut consumed = false;
-    for _ in 0..600 {
+    for _ in 0..2000 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok());
         if dbg.life_support.as_ref().unwrap().cold_load.keyboard_queue.filled(&dbg.bus) == 0 {
@@ -670,8 +670,256 @@ fn test_tier4_e2e_fep_prompt_and_send_command_workflow() {
     }
     assert!(consumed, "Guest command loop must consume all injected keystrokes");
 
-    // 4. Assert that prompt and echoed command appear on the terminal grid!
+    // 4. Step CPU instructions until command execution completes and prompt is re-issued
+    for _ in 0..3000 {
+        let step_res = dbg.step_instruction();
+        assert!(step_res.is_ok());
+        let term = &dbg.life_support.as_ref().unwrap().cold_load.terminal;
+        if term.screen_text().contains("Machine Status: Running") && term.screen_text().matches("FEP> ").count() >= 2 {
+            break;
+        }
+    }
+
+    // 5. Assert that prompt, echoed command, and status output appear on the terminal grid!
     let term = &dbg.life_support.as_ref().unwrap().cold_load.terminal;
+    let screen = term.screen_text();
     assert!(screen_has_prompt(term, "FEP> "), "Prompt FEP> must appear on terminal grid");
     assert!(screen_has_prompt(term, "Show Status"), "Echoed command 'Show Status' must appear on terminal grid");
+    assert!(screen.contains("Machine Status: Running"), "Status output must appear on terminal grid");
+    assert!(screen.contains("Processor: Symbolics Ivory"), "Processor info must appear on terminal grid");
+}
+
+// ============================================================================
+// Milestone 2.5 Authentic FEP Command Execution Tests
+// ============================================================================
+
+fn setup_fep_test_debugger() -> Debugger {
+    let prom_path = get_workspace_root().join("docs/reference/macivory/fep/Device-PROM");
+    let rom = if prom_path.exists() {
+        RomImage::from_dump_file(&prom_path).unwrap_or_else(|_| RomImage::empty())
+    } else {
+        RomImage::empty()
+    };
+
+    let kernel_path = get_workspace_root().join("docs/reference/macivory/fep/IFEP-Kernel");
+    let mut bus = SystemBus::new(rom);
+    let mut ls = LifeSupportManager::init(
+        &mut bus,
+        HostPersonality::MacIvory,
+        if kernel_path.exists() { Some(&kernel_path) } else { None },
+        None,
+        None,
+        0,
+    );
+    ls.cold_load.print_to_stdout = false;
+
+    let mut dbg = Debugger::new(bus);
+    dbg.life_support = Some(ls);
+
+    // Step until initial prompt is reached
+    let mut prompt_reached = false;
+    for _ in 0..500 {
+        let step_res = dbg.step_instruction();
+        assert!(step_res.is_ok());
+        if dbg.life_support.as_ref().unwrap().cold_load.has_prompt("FEP> ") {
+            prompt_reached = true;
+            break;
+        }
+    }
+    assert!(prompt_reached, "Prompt FEP> must be rendered by genuine guest execution");
+    assert!(!dbg.cpu.state.halted, "CPU must not be halted");
+    dbg
+}
+
+fn execute_fep_command(dbg: &mut Debugger, cmd: &str) {
+    let ls = dbg.life_support.as_mut().unwrap();
+    assert!(ls.cold_load.send_command(&mut dbg.bus, cmd));
+
+    // 1. Step until keystrokes are consumed by guest CPU
+    let mut consumed = false;
+    for _ in 0..3000 {
+        let step_res = dbg.step_instruction();
+        assert!(step_res.is_ok());
+        if dbg.life_support.as_ref().unwrap().cold_load.keyboard_queue.filled(&dbg.bus) == 0 {
+            consumed = true;
+            break;
+        }
+    }
+    assert!(consumed, "Keystrokes for command '{}' must be consumed", cmd);
+
+    // 2. Step until command evaluation and response emission completes
+    for _ in 0..50000 {
+        let step_res = dbg.step_instruction();
+        assert!(step_res.is_ok());
+        let ls = dbg.life_support.as_ref().unwrap();
+        if ls.cold_load.display_queue.filled(&dbg.bus) == 0 && dbg.bus.read_word(Address(0o000010002)).data() == 0 {
+            break;
+        }
+    }
+}
+
+#[test]
+fn test_authentic_fep_command_show_status() {
+    let mut dbg = setup_fep_test_debugger();
+    execute_fep_command(&mut dbg, "Show Status");
+
+    let term = &dbg.life_support.as_ref().unwrap().cold_load.terminal;
+    let screen = term.screen_text();
+    assert!(screen.contains("Show Status"), "Must echo command");
+    assert!(screen.contains("Machine Status: Running"), "Must contain status");
+    assert!(screen.contains("Processor: Symbolics Ivory"), "Must contain processor info");
+    assert!(screen.contains("Memory: 16 MB"), "Must contain memory size");
+    assert!(screen.contains("PC: 0o0777550500"), "Must contain PC");
+    assert!(screen.contains("Sequencer Status: OK"), "Must contain sequencer status");
+    assert!(screen.matches("FEP>").count() >= 2, "Must re-issue FEP> prompt");
+    assert!(!dbg.cpu.state.halted, "CPU must not be halted");
+}
+
+#[test]
+fn test_authentic_fep_command_hello() {
+    let mut dbg = setup_fep_test_debugger();
+
+    // 1. Default hello.boot
+    execute_fep_command(&mut dbg, "Hello");
+    let screen = dbg.life_support.as_ref().unwrap().cold_load.terminal.screen_text();
+    assert!(screen.contains("Loading hello.boot from FEP0:>hello.boot..."));
+    assert!(screen.contains("Scanning FEP overlay files... Done."));
+    assert!(screen.contains("Initializing hardware tables... Done."));
+    assert!(screen.contains("Hello completed successfully."));
+    assert!(screen.matches("FEP>").count() >= 2);
+    assert!(!dbg.cpu.state.halted);
+
+    // 2. Missing boot file diagnostic
+    execute_fep_command(&mut dbg, "Hello non_existent.boot");
+    let screen2 = dbg.life_support.as_ref().unwrap().cold_load.terminal.screen_text();
+    assert!(screen2.contains("Error: File FEP0:>non_existent.boot not found."));
+    assert!(screen2.matches("FEP>").count() >= 3);
+    assert!(!dbg.cpu.state.halted);
+}
+
+#[test]
+fn test_authentic_fep_command_help() {
+    let mut dbg = setup_fep_test_debugger();
+
+    // 1. Test "Help"
+    execute_fep_command(&mut dbg, "Help");
+    let screen = dbg.life_support.as_ref().unwrap().cold_load.terminal.screen_text();
+    assert!(screen.contains("Resident FEP Commands:"));
+    let expected_cmds = [
+        "Boot", "Clear Screen", "Hello", "Help, ?", "Mount", "Reset FEP",
+        "Scan", "Set Boot Options", "Set Prompt", "Show Configuration",
+        "Show Directory", "Show File", "Show Status", "Show Version",
+        "Shutdown", "Start",
+    ];
+    for cmd in &expected_cmds {
+        assert!(screen.contains(cmd), "Help table missing command: {}", cmd);
+    }
+    assert!(screen.matches("FEP>").count() >= 2);
+    assert!(!dbg.cpu.state.halted);
+
+    // 2. Test "?"
+    execute_fep_command(&mut dbg, "?");
+    let screen2 = dbg.life_support.as_ref().unwrap().cold_load.terminal.screen_text();
+    assert!(screen2.contains("Resident FEP Commands:"));
+    assert!(screen2.matches("FEP>").count() >= 2);
+    assert!(!dbg.cpu.state.halted);
+}
+
+#[test]
+fn test_authentic_fep_command_unknown() {
+    let mut dbg = setup_fep_test_debugger();
+
+    execute_fep_command(&mut dbg, "xyzzy");
+    let screen = dbg.life_support.as_ref().unwrap().cold_load.terminal.screen_text();
+    assert!(screen.contains("Error: Unknown command 'xyzzy'. Type 'help' for commands."));
+    assert!(screen.matches("FEP>").count() >= 2);
+    assert!(!dbg.cpu.state.halted);
+}
+
+#[test]
+fn test_fep_rubout_handling() {
+    let mut dbg = setup_fep_test_debugger();
+
+    // 1. Rubout on empty buffer emits Beep and does not underflow
+    assert_eq!(dbg.bus.read_word(Address(0o000010002)).data(), 0); // SCRATCH_LINE_LEN == 0
+    let ls = dbg.life_support.as_mut().unwrap();
+    assert!(ls.cold_load.send_key(&mut dbg.bus, 0o210)); // Rubout / Backspace
+
+    let mut beep_detected = false;
+    for _ in 0..100 {
+        let step_res = dbg.step_instruction();
+        assert!(step_res.is_ok());
+        if dbg.life_support.as_ref().unwrap().cold_load.terminal.bell_active {
+            beep_detected = true;
+            break;
+        }
+    }
+    assert!(beep_detected, "Rubout on empty buffer must emit ColdLoadOpcode::Beep");
+    assert_eq!(dbg.bus.read_word(Address(0o000010002)).data(), 0, "Line length must remain 0");
+
+    // 2. Rubout in-place editing: send 'H', 'e', 'l', 'p', 'p', then rubout, then '\r' -> executes "Help"
+    let ls = dbg.life_support.as_mut().unwrap();
+    for ch in ['H', 'e', 'l', 'p', 'p'] {
+        assert!(ls.cold_load.send_char(&mut dbg.bus, ch));
+    }
+    assert!(ls.cold_load.send_key(&mut dbg.bus, 0o210)); // Rubout to remove trailing 'p'
+    assert!(ls.cold_load.send_char(&mut dbg.bus, '\r'));
+
+    // Step until keystrokes are consumed by guest CPU
+    let mut consumed = false;
+    for _ in 0..3000 {
+        let step_res = dbg.step_instruction();
+        assert!(step_res.is_ok());
+        if dbg.life_support.as_ref().unwrap().cold_load.keyboard_queue.filled(&dbg.bus) == 0 {
+            consumed = true;
+            break;
+        }
+    }
+    assert!(consumed, "Injected keystrokes with rubout must be consumed");
+
+    // Step until evaluation finishes and prompt is restored
+    for _ in 0..50000 {
+        let step_res = dbg.step_instruction();
+        assert!(step_res.is_ok());
+        let ls = dbg.life_support.as_ref().unwrap();
+        if ls.cold_load.display_queue.filled(&dbg.bus) == 0 && dbg.bus.read_word(Address(0o000010002)).data() == 0 {
+            break;
+        }
+    }
+
+    let screen = dbg.life_support.as_ref().unwrap().cold_load.terminal.screen_text();
+    assert!(screen.contains("Resident FEP Commands:"), "Corrected command 'Help' must have executed");
+    assert!(!dbg.cpu.state.halted);
+}
+
+#[test]
+fn test_fep_subroutine_graceful_fallback() {
+    let mut dbg = setup_fep_test_debugger();
+
+    let (words, _) = xl1200_emu::macivory::generate_coprocessor_bootloader_with_fallback();
+    let unmapped_addr = xl1200_emu::macivory::COPROCESSOR_BOOT_ENTRY + words.len() as u32;
+
+    // Set non-default stack registers to verify they get reset to 0o000100000
+    dbg.cpu.state.sp = Address(0o000025000);
+    dbg.cpu.state.fp = Address(0o000025000);
+    dbg.cpu.state.lp = Address(0o000025000);
+    dbg.cpu.state.pc = Pc::new(Address(unmapped_addr), Phase::Even);
+
+    // Step instructions through fallback execution
+    let mut fallback_warning_seen = false;
+    for _ in 0..10000 {
+        let step_res = dbg.step_instruction();
+        assert!(step_res.is_ok());
+        let screen = dbg.life_support.as_ref().unwrap().cold_load.terminal.screen_text();
+        if screen.contains("[FEP Warning: Unsupported command or kernel subroutine]") && screen.contains("FEP>") {
+            fallback_warning_seen = true;
+            break;
+        }
+    }
+
+    assert!(fallback_warning_seen, "Fallback warning must be emitted to console");
+    assert_eq!(dbg.cpu.state.sp, Address(0o000100000), "SP must be reset to 0o000100000");
+    assert_eq!(dbg.cpu.state.fp, Address(0o000100000), "FP must be reset to 0o000100000");
+    assert_eq!(dbg.cpu.state.lp, Address(0o000100000), "LP must be reset to 0o000100000");
+    assert!(!dbg.cpu.state.halted, "CPU must remain running after fallback");
 }

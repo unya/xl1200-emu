@@ -1,61 +1,56 @@
-# BRIEFING — 2026-09-05T02:58:00Z
+# BRIEFING — 2026-09-05T15:48:00Z
 
 ## Mission
-Stress test and adversarially verify Milestone 2 implementation (bus mapping boundaries, life-support handshake robustness, layout/endianness) and provide empirical verdict.
+Empirically stress-test signal synchronization and channel concurrency in Milestone 2.
 
 ## 🔒 My Identity
-- Archetype: EMPIRICAL CHALLENGER
+- Archetype: challenger
 - Roles: critic, specialist
-- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_challenger_m2_2/
-- Original parent: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Milestone: M2
+- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_challenger_m2_2
+- Original parent: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Milestone: Milestone 2
 - Instance: 2 of 2
 
 ## 🔒 Key Constraints
 - Review-only — do NOT modify implementation code
-- Run all verification code ourselves
-- Reproduce bugs empirically
-- All write activity restricted to `.agents/teamwork_preview_challenger_m2_2/`
-- Send completion message to caller via send_message
+- Run verification code empirically; do not trust worker claims without reproducing
+- Deliver verdict of APPROVE or REJECT in handoff.md and notify parent
 
 ## Current Parent
-- Conversation ID: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Updated: 2026-09-05T02:58:00Z
+- Conversation ID: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Updated: not yet
 
 ## Review Scope
 - **Files to review**:
-  - `crates/xl1200-emu/src/life_support/comm_area.rs`
-  - `crates/xl1200-emu/src/life_support/mod.rs`
-  - `crates/xl1200-emu/src/macivory.rs`
-- **Interface contracts**: `/home/pl/projects/ivory/PROJECT.md`
-- **Review criteria**: correctness, bus mapping boundary safety, handshake robustness, enum variant handling, big-endian layout alignment, panic conditions, memory safety
+  - `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
+  - `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_coproc_signals/report.md`
+  - `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m2/handoff.md`
+  - Relevant crates: `xl1200-life-support`, `xl1200-emu`
+- **Interface contracts**: Coprocessor signal synchronization (slot 17 / slot 21 / register 0o1010 / LifeSupportManager::poll)
+- **Review criteria**: Empirical correctness, channel concurrency, wait-loop unblocking, workspace test suite passing
+
+## Key Decisions Made
+- Initialized review and empirical stress testing suite in `crates/xl1200-emu/tests/m2_signal_concurrency_stress_tests.rs`.
+- Tested concurrent signal accumulation across Disk (bit 4), Network (bit 6), ColdLoad (bit 1) in slot 17 via `%coprocessor-write 0o1010` and `LifeSupportManager::poll`.
+- Verified non-corruption of slot 21 (`CHANNEL_TABLE`) and adjacent sentinel slots.
+- Verified CPU wait-loop idling and instantaneous unblocking upon arrival of host-to-guest signals.
+- Confirmed workspace cargo test suite passes cleanly with 219 tests (0 failures).
+- Rendered verdict: APPROVE.
+
+## Artifact Index
+- DISPATCH.md — Initial dispatch message
+- BRIEFING.md — Persistent working state
+- progress.md — Liveness heartbeat and progress log
+- crates/xl1200-emu/tests/m2_signal_concurrency_stress_tests.rs — 8 empirical stress tests
+- handoff.md — Final verdict report
 
 ## Attack Surface
 - **Hypotheses tested**:
-  1. Bus boundary mapping around 0o777400000, 0o777441337/0o777441340 seam, 0o777577777/0o777600000 ROM end, and 0o777601132/0o777601232 kernel RAM -> VERIFIED ROBUST with `allow_rom_writes = true`.
-  2. FEPReset handshake and queue flushing across multiple cycles -> VERIFIED ROBUST.
-  3. ResetRequest enum completeness -> FINDING: `WriteNVRAM` and `LispReset` unhandled in `poll()`.
-  4. Empty `kernel_rom_words` hang risk -> FINDING: `DevicePROMReset` / `BootReset` unacknowledged if no kernel loaded.
-  5. Layout alignment of `ColdLoadChannel` in `macivory.rs` -> FINDING: `macivory.rs` uses legacy offset 8 (disp_queue) and offset 9 (kbd_queue) with channel type 5 instead of 6.
-  6. Integer underflow in `EmbQueue::space` and overflow in `from_emb_ptr` -> CONFIRMED underflow on corrupted `put_index >= queue_size`.
-- **Vulnerabilities found**:
-  - Medium: `macivory.rs` ColdLoad layout discrepancy vs `embed.h`/`cold_load.rs`.
-  - Low/Medium: Unhandled `WriteNVRAM` (-5) and `LispReset` (1) in `LifeSupportManager::poll`.
-  - Low: Empty `kernel_rom_words` blocks acknowledgment of `DevicePROMReset`/`BootReset`.
-  - Low: `EmbQueue::space` unsigned underflow panic on out-of-bounds `put_index`.
-- **Untested angles**: Full interactive keystroke consumption in FEP command loop (scheduled for Milestone 3/4).
+  - H1: Concurrent signals (Disk bit 4, Network bit 6, ColdLoad bit 1) in slot 17 could drop signals or corrupt slot 21 (`CHANNEL_TABLE`). Result: Disproven. Slot 17 bitwise accumulates cleanly, slot 21 is uncorrupted, and `LifeSupportManager::poll` drains queues and clears slot 17.
+  - H2: `%coprocessor-write 0o1010` with value 0 might overwrite or clear existing signals. Result: Disproven. Existing signals are strictly preserved.
+  - H3: CPU wait-loop might drop cycles, advance PC while waiting, fail to unblock, or delay unblocking. Result: Disproven. Step burns cycle without advancing PC while waiting, unblocks on the exact step a signal appears, and sets `interrupt_pending = true`.
+- **Vulnerabilities found**: None in Milestone 2 signal synchronization or wait-loop unblocking.
+- **Untested angles**: Physical NuBus hardware sequence break lines (NuBus slot vector 0o5111) are emulated in software via CPU interrupt flags rather than host hardware pins.
 
 ## Loaded Skills
 - None specified by orchestrator
-
-## Key Decisions Made
-- Implemented and executed adversarial test suite `crates/xl1200-emu/tests/m2_challenger2_tests.rs` (12 tests, 100% pass).
-- Verified `cargo test --workspace` (113 tests passed).
-- Verified `xl1200-emu -- --macivory -s 1000 -t --no-gui` runs cleanly.
-- State explicit verdict: **APPROVE**.
-
-## Artifact Index
-- DISPATCH.md — Assignment and instructions
-- BRIEFING.md — Situational awareness
-- progress.md — Liveness heartbeat
-- handoff.md — Final handoff report and verdict
