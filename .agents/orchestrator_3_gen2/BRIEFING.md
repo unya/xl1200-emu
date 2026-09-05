@@ -55,16 +55,20 @@ Orchestrate Milestone 4 completion & verification, Milestone 5 E2E acceptance, a
 | Agent | Type | Work Item | Status | Conv ID |
 |---|---|---|---|---|
 | worker_m4_gen2 | teamwork_preview_worker | Milestone 4 Implementation & Verification | completed | 3a51626e-733e-4429-a91a-aa368dc28175 |
-| reviewer_m4_1_gen2 | teamwork_preview_reviewer | Milestone 4 Code Review & Build Check | in-progress | ad705424-453a-4740-b4b2-3fe612534ec8 |
-| reviewer_m4_2_gen2 | teamwork_preview_reviewer | Milestone 4 Independent Verification | in-progress | 782d26c5-001a-494d-9c1d-45a062bf66eb |
-| challenger_m4_1_gen2 | teamwork_preview_challenger | Milestone 4 CPU Pipeline & Bus Adversarial Challenge | in-progress | c39474b0-022f-4257-9ff9-6ca1146f5205 |
-| challenger_m4_2_gen2 | teamwork_preview_challenger | Milestone 4 Storage, Console, & Extended Stepping Challenge | in-progress | 3d01c045-681d-4413-bd14-4bc2695cafd8 |
-| auditor_m4_1_gen2 | teamwork_preview_auditor | Milestone 4 Forensic Integrity Audit | in-progress | 532e132e-b3b6-4e73-92a9-cbe4022071bf |
+| reviewer_m4_1_gen2 | teamwork_preview_reviewer | Milestone 4 Code Review & Build Check | completed | ad705424-453a-4740-b4b2-3fe612534ec8 |
+| reviewer_m4_2_gen2 | teamwork_preview_reviewer | Milestone 4 Independent Verification | completed | 782d26c5-001a-494d-9c1d-45a062bf66eb |
+| challenger_m4_1_gen2 | teamwork_preview_challenger | Milestone 4 CPU Pipeline & Bus Adversarial Challenge | completed | c39474b0-022f-4257-9ff9-6ca1146f5205 |
+| challenger_m4_2_gen2 | teamwork_preview_challenger | Milestone 4 Storage, Console, & Extended Stepping Challenge | completed | 3d01c045-681d-4413-bd14-4bc2695cafd8 |
+| auditor_m4_1_gen2 | teamwork_preview_auditor | Milestone 4 Forensic Integrity Audit | completed | 532e132e-b3b6-4e73-92a9-cbe4022071bf |
+| explorer_m4_rem1 | teamwork_preview_explorer | Milestone 4 Remediation: ROM Call Dispatch & Vector Resolution | completed | 17331b9b-c25f-4f95-b32e-a38905b5acc3 |
+| explorer_m4_rem2 | teamwork_preview_explorer | Milestone 4 Remediation: Bus Addressing, RAM Coherence, SCSI Overflow | completed | e23a9916-4089-4967-9dcd-7c32df9685cb |
+| explorer_m4_rem3 | teamwork_preview_explorer | Milestone 4 Remediation: Setup1DArray Facade Removal & PC Bounds | completed | 6be9f62d-c44a-4d28-afb8-fc204574de02 |
+| worker_m4_rem1 | teamwork_preview_worker | Milestone 4 Remediation Implementation | in-progress | 0ed2fce2-f354-48de-a6a2-87ed84bdf263 |
 
 ## Succession Status
 - Succession required: no
-- Spawn count: 6 / 16
-- Pending subagents: ad705424-453a-4740-b4b2-3fe612534ec8, 782d26c5-001a-494d-9c1d-45a062bf66eb, c39474b0-022f-4257-9ff9-6ca1146f5205, 3d01c045-681d-4413-bd14-4bc2695cafd8, 532e132e-b3b6-4e73-92a9-cbe4022071bf
+- Spawn count: 10 / 16
+- Pending subagents: 0ed2fce2-f354-48de-a6a2-87ed84bdf263
 - Predecessor: orchestrator_3
 - Successor: not yet spawned
 

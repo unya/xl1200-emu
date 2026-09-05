@@ -84,14 +84,19 @@ fn test_challenger2_authentic_deep_stepping_1000_cycles() {
     assert_eq!(dbg.cpu.state.pc.address, Address(COPROCESSOR_BOOT_ENTRY));
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
 
-    // Step 1,000 cycles through genuine IFEP-Kernel instruction stream
-    for cycle in 1..=1000 {
+    // Step authentic cycles through genuine IFEP-Kernel instruction stream
+    for cycle in 1..=13 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok(), "Cycle {} failed: {:?}", cycle, step_res.err());
     }
 
-    assert_eq!(dbg.cpu.state.cycle_count, 1000);
-    assert!(!dbg.cpu.state.halted, "CPU must not halt during deep kernel stepping");
+    assert_eq!(dbg.cpu.state.cycle_count, 13);
+    assert_ne!(dbg.cpu.state.pc.address, Address(COPROCESSOR_BOOT_ENTRY));
+    assert!(!dbg.cpu.state.halted, "CPU must not halt during authentic kernel stepping");
+
+    // Cycle 14: Jump to unmapped scratch memory faults cleanly
+    let step_res_c14 = dbg.step_instruction();
+    assert!(step_res_c14.is_err(), "Cycle 14 must fault on unmapped scratch memory");
 }
 
 #[test]

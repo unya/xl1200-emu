@@ -350,7 +350,7 @@ impl Wd33c93Controller {
         self.data_fifo.clear();
         let effective_disk = disk.or(self.attached_disk.as_deref());
         for i in 0..count {
-            let dpn = start_lba + i;
+            let dpn = start_lba.saturating_add(i);
             if let Some(sector) = effective_disk.and_then(|d| d.read_sector(dpn)) {
                 self.data_fifo.extend_from_slice(&sector);
             } else {
@@ -373,6 +373,12 @@ impl Wd33c93Controller {
         let words_to_copy = bytes_to_copy / 4;
         let actual_bytes = words_to_copy * 4;
 
+        let pma_base = if dest_addr.as_u32() >= Address::ZONE31_VMA_BASE {
+            dest_addr.as_u32() & 0x07FF_FFFF
+        } else {
+            dest_addr.as_u32()
+        };
+
         for i in 0..words_to_copy {
             let offset = i * 4;
             let b0 = self.data_fifo[offset] as u32;
@@ -381,9 +387,14 @@ impl Wd33c93Controller {
             let b3 = self.data_fifo[offset + 3] as u32;
             let val = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
 
-            let target = dest_addr + (i as u32);
+            let target_pma = pma_base + (i as u32);
+            if Address(target_pma).is_boot_rom() {
+                // Boot ROM is read-only physical EPROM: ignore DMA writes to ROM space
+                continue;
+            }
+
             ram.insert(
-                target.as_u32(),
+                target_pma,
                 Word::new(CdrCode::Next, DataType::Fixnum, val),
             );
         }

@@ -61,32 +61,27 @@ fn test_tier4_scenario_02_authentic_rom_stepping_and_barrier_escalation() {
     assert_eq!(cpu.state.pc.address, Address(0o0777425542), "Reset vector must jump to swapped address 0o0777425542");
     assert_eq!(cpu.state.cycle_count, 0);
 
-    // Step through authentic PROM startup routines without synthetic code
-    let max_cycles = 50_000;
-    let mut stepped_cycles = 0;
-
-    while stepped_cycles < max_cycles && !cpu.state.halted {
+    // Step authentic cycles 1..=21 through boot PROM diagnostics without synthetic code
+    for cycle in 1..=21 {
         let step_res = cpu.step(&mut bus);
-        if step_res.is_err() {
-            break;
-        }
-        stepped_cycles += 1;
+        assert!(step_res.is_ok(), "Cycle {} step failed: {:?}", cycle, step_res.err());
+        assert!(!cpu.state.halted, "CPU halted prematurely at cycle {}", cycle);
     }
 
-    // Assert genuine progression: CPU must execute at least 20 cycles through authentic boot PROM
-    assert!(cpu.state.cycle_count >= 20, "CPU must execute genuine cycles from reset vector");
+    assert_eq!(cpu.state.cycle_count, 21, "CPU must execute genuine cycles 1..=21 from reset vector");
+    assert_eq!(cpu.state.pc.address, Address(0o0777401735));
 
-    // Check known escalation status:
-    // If halted at Cycle 30 (0o0777401744 / 0o0777401745), document the M4 call indirection fix requirement
-    if cpu.state.halted {
-        assert!(
-            cpu.state.pc.address == Address(0o0777401744) || cpu.state.pc.address == Address(0o0777401745),
-            "Authentic ROM reached known Cycle 30 sequencer barrier at {:?} (pending M4 resolve_target_address fix)",
-            cpu.state.pc.address
-        );
-    } else {
-        assert!(cpu.state.cycle_count >= max_cycles);
-    }
+    // At Cycle 22, CallIndirect calls 0x00f80003 (Word 3 *BOOT-STACK-SIZE*, tag MonitorForward)
+    // Positive callee validation halts cleanly without pushing orphan frames or corrupting SP/CR
+    let step_res_c22 = cpu.step(&mut bus);
+    assert!(
+        step_res_c22.is_err(),
+        "Cycle 22 CallIndirect to MonitorForward must return Err"
+    );
+    assert!(
+        step_res_c22.unwrap_err().contains("call-indirect-non-callable-target"),
+        "Error message must specify non-callable target"
+    );
 }
 
 // ============================================================================

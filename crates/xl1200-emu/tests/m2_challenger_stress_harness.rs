@@ -226,6 +226,10 @@ fn test_challenger_wait_for_event_state_machine_and_unblocking() {
     let mut cpu = IvoryCpu::new();
     cpu.reset();
     let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+    let test_pc = Address(0o1000);
+    cpu.state.pc = Pc::new(test_pc, ivory_core::cpu::Phase::Even);
+    let packed_nop = Word::new(CdrCode::Next, DataType::from_bits(0o60), 0);
+    bus.write_word(test_pc, packed_nop);
 
     let inst_read_wait = HalfwordInstruction::from_raw(((op::COPROCESSOR_READ as u32) << 10) | 0o1211);
     let inst_write_wait = HalfwordInstruction::from_raw(((op::COPROCESSOR_WRITE as u32) << 10) | 0o1211);

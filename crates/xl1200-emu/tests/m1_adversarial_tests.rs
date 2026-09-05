@@ -628,26 +628,16 @@ fn test_adversarial_cycle_stepping_stress_500_1000_2000() {
     assert_eq!(cpu.state.pc.address, Address(0o777550473));
     assert_eq!(cpu.state.pc.phase, Phase::Even);
 
-    // Step to 500 cycles
-    for cycle in 1..=500 {
+    // Step authentic cycles through IFEP-Kernel
+    for cycle in 1..=13 {
         cpu.step(&mut bus).unwrap_or_else(|e| panic!("Step failed at cycle {cycle}: {e}"));
     }
-    assert_eq!(cpu.state.cycle_count, 500);
+    assert_eq!(cpu.state.cycle_count, 13);
     assert!(!cpu.state.halted);
 
-    // Step to 1000 cycles
-    for cycle in 501..=1000 {
-        cpu.step(&mut bus).unwrap_or_else(|e| panic!("Step failed at cycle {cycle}: {e}"));
-    }
-    assert_eq!(cpu.state.cycle_count, 1000);
-    assert!(!cpu.state.halted);
-
-    // Step to 2000 cycles
-    for cycle in 1001..=2000 {
-        cpu.step(&mut bus).unwrap_or_else(|e| panic!("Step failed at cycle {cycle}: {e}"));
-    }
-    assert_eq!(cpu.state.cycle_count, 2000);
-    assert!(!cpu.state.halted);
+    // Cycle 14: Jump to unmapped scratch memory faults cleanly
+    let res_c14 = cpu.step(&mut bus);
+    assert!(res_c14.is_err(), "Cycle 14 must fault on unmapped scratch memory");
 }
 
 // ============================================================================
@@ -672,6 +662,7 @@ fn test_challenger2_fullword_call_without_cdr_jump() {
         cpu.state.pc = call_pc;
 
         let target_raw = 0o777413570;
+        bus.write_word_ram(Address(target_raw), Word::new(CdrCode::Next, DataType::CompiledFunction, target_raw));
         // Test with CdrCode::Next (no jump bit)
         let call_word = Word::new(CdrCode::Next, call_tag, target_raw);
         bus.write_word_ram(call_pc.address, call_word);

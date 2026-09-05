@@ -250,14 +250,23 @@ impl IvoryCpu {
     /// Resolve a raw 32-bit address (VMA/PMA/BootROM) to a physical bus address.
     #[inline]
     pub fn resolve_target_address(raw_addr: u32) -> Address {
-        if (raw_addr & 0x07F8_0000) == 0x00F8_0000 || (raw_addr & 0x07F8_0000) == 0x04F8_0000 {
+        // 1. Direct physical Boot ROM address range (0o777400000..=0o777577777)
+        if Address(raw_addr).is_boot_rom() {
+            Address(raw_addr)
+        // 2. Zone 31 VMA window (bits <31:27> == 31, 0xF800_0000..=0xFFFF_FFFF):
+        //    Extract 27-bit Physical Memory Address (PMA). Evaluated before virtual
+        //    ROM prefixes to prevent PMA aliasing (e.g. VMA 0xF8F8_0000 -> PMA 0x00F8_0000).
+        } else if raw_addr >= Address::ZONE31_VMA_BASE {
+            Address(raw_addr & 0x07FF_FFFF)
+        // 3. Virtual Boot ROM routine pointers with authentic prefixes (0x00F8, 0x04F8, 0x0500):
+        //    Lower 19 bits represent word offset relative to BOOT_ROM_START.
+        } else if (raw_addr & 0x07F8_0000) == 0x00F8_0000
+            || (raw_addr & 0x07F8_0000) == 0x04F8_0000
+            || (raw_addr & 0xFFFF_0000) == 0x0500_0000
+        {
             let offset = raw_addr & 0x7_FFFF;
             Address::BOOT_ROM_START + offset
-        } else if raw_addr >= Address::ZONE31_VMA_BASE || raw_addr >= 0o3700000000 {
-            Address(raw_addr & 0x07FF_FFFF)
-        } else if (raw_addr & 0x7_FFFF) < 0o200000 && raw_addr > 0o200000 {
-            // Virtual ROM address in another zone/space (e.g. 0x0500xxxx)
-            Address::BOOT_ROM_START + (raw_addr & 0x7_FFFF)
+        // 4. Default: 1:1 physical address
         } else {
             Address(raw_addr)
         }
@@ -293,7 +302,22 @@ impl IvoryCpu {
         }
 
         let current_pc = self.state.pc;
-        let word = bus.read_word(current_pc.address);
+        let word = match bus.fetch_instruction_word(current_pc.address) {
+            Ok(w) => w,
+            Err(e) => {
+                self.state.halted = true;
+                return Err(e);
+            }
+        };
+
+        // Validate that instruction word is not uninitialized DataType::Null
+        if word.tag() == DataType::Null {
+            self.state.halted = true;
+            return Err(format!(
+                "Sequencer error: instruction fetch encountered uninitialized DataType::Null at PC {:?}",
+                current_pc
+            ));
+        }
 
         // Check if word is a fullword instruction / inline literal (tag < 0o60)
         if word.tag_bits() < 0o60 {
@@ -321,16 +345,16 @@ impl IvoryCpu {
                     }
                 }
                 DataType::CallIndirect | DataType::IndirectPrefetch => {
-                    let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
-                    self.push_call_frame(bus, ret_pc);
                     let mut phys_addr = Self::resolve_target_address(word.data());
                     let mut target_fn = bus.read_word(phys_addr);
+
+                    // Follow authentic forwarding pointers (OneQForward, HeaderForward, ElementForward)
+                    // Up to 8 hops to protect against cyclic pointer structures.
+                    // CRITICAL: MonitorForward (0o01) is NOT a forwarding pointer; it triggers a monitor trap.
                     for _ in 0..8 {
                         if target_fn.tag() == DataType::OneQForward
+                            || target_fn.tag() == DataType::HeaderForward
                             || target_fn.tag() == DataType::ElementForward
-                            || target_fn.tag() == DataType::MonitorForward
-                            || target_fn.tag() == DataType::GcForward
-                            || target_fn.tag() == DataType::Locative
                         {
                             phys_addr = Self::resolve_target_address(target_fn.data());
                             target_fn = bus.read_word(phys_addr);
@@ -338,22 +362,40 @@ impl IvoryCpu {
                             break;
                         }
                     }
-                    let is_non_callee_data = matches!(
-                        target_fn.tag(),
-                        DataType::Fixnum
-                            | DataType::Nil
-                            | DataType::Symbol
-                            | DataType::Array
-                            | DataType::Character
-                            | DataType::String
-                            | DataType::OneQForward
-                    );
+
+                    // Strict positive callee validation per Ivory architecture spec (opdef.lisp & emulator.c):
+                    // Only genuine compiled functions, direct PC entry points, generic functions,
+                    // or packed instruction words are callable.
+                    let is_callee = target_fn.tag() == DataType::CompiledFunction
+                        || target_fn.tag() == DataType::EvenPc
+                        || target_fn.tag() == DataType::OddPc
+                        || target_fn.tag() == DataType::GenericFunction
+                        || target_fn.tag_bits() >= 0o60;
+
+                    if !is_callee {
+                        // NON-CALLABLE TARGET:
+                        // Do NOT push a call frame! Do NOT advance SP! Do NOT assert cr.call-started!
+                        // Raise an illegal operand exception / halt cleanly.
+                        return Err(format!(
+                            "call-indirect-non-callable-target: target at {:?} has non-executable tag {:?} (data=0x{:08x})",
+                            phys_addr, target_fn.tag(), target_fn.data()
+                        ));
+                    }
+
+                    // CALLEE CONFIRMED VALID:
+                    // Push 2-word call frame header (Continuation + Control Register) to stack
+                    let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
+                    self.push_call_frame(bus, ret_pc);
+
                     let (entry_addr, phase) = Self::resolve_function_entry(target_fn, phys_addr);
                     let phase_tag = if phase == Phase::Odd { DataType::OddPc } else { DataType::EvenPc };
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, phase_tag, entry_addr.0));
-                    if word.cdr() == CdrCode::Jump && !is_non_callee_data {
+
+                    if word.cdr() == CdrCode::Jump {
+                        // Tail-call / Jump call: Branch immediately to callee entry point
                         self.state.pc = Pc::new(entry_addr, phase);
                     } else {
+                        // Normal call: Continuation is set; advance sequentially to evaluate arguments
                         self.state.pc = Pc::new(current_pc.address + 1, Phase::Even);
                     }
                 }
@@ -1029,26 +1071,19 @@ impl IvoryCpu {
             op::SETUP_1D_ARRAY | op::SETUP_FORCE_1D_ARRAY => {
                 let arr_ptr = self.read_operand(inst, bus);
                 if arr_ptr.tag() != DataType::Array && arr_ptr.tag() != DataType::String {
-                    if inst.addressing_mode() == AddressingMode::SP {
-                        return Err(format!("setup-array-operand-not-array: got {:?}", arr_ptr.tag()));
-                    }
-                    self.push_stack(bus, Word::new(CdrCode::Next, arr_ptr.tag(), arr_ptr.data()));
-                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, 0));
-                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, arr_ptr.data()));
-                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, 0));
-                } else {
-                    let addr = Address(arr_ptr.data());
-                    let header = bus.read_word(addr);
-                    let len = if header.tag() == DataType::HeaderI {
-                        header.data() & 0x7FFF
-                    } else {
-                        header.data() & 0x00FF_FFFF
-                    };
-                    self.push_stack(bus, Word::new(CdrCode::Next, arr_ptr.tag(), arr_ptr.data()));
-                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, header.data()));
-                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, (addr + 1).as_u32()));
-                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, len));
+                    return Err(format!("setup-array-operand-not-array: got {:?}", arr_ptr.tag()));
                 }
+                let addr = Address(arr_ptr.data());
+                let header = bus.read_word(addr);
+                let len = if header.tag() == DataType::HeaderI {
+                    header.data() & 0x7FFF
+                } else {
+                    header.data() & 0x00FF_FFFF
+                };
+                self.push_stack(bus, Word::new(CdrCode::Next, arr_ptr.tag(), arr_ptr.data()));
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, header.data()));
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, (addr + 1).as_u32()));
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, len));
             }
 
             op::BIND_LOCATIVE => {

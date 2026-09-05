@@ -80,11 +80,65 @@ impl SystemBus {
     #[inline(always)]
     pub fn normalize_pma(&self, addr: Address) -> u32 {
         let raw = addr.as_u32();
-        if raw >= ZONE31_VMA_BASE || raw >= 0o3700000000 {
+        if raw >= Address::ZONE31_VMA_BASE {
             raw & 0x07FF_FFFF
         } else {
             raw
         }
+    }
+
+    /// Fetch an instruction word from the bus at the specified PC address.
+    /// Returns Err if the address points to non-existent or unmapped memory.
+    pub fn fetch_instruction_word(&self, addr: Address) -> Result<Word, String> {
+        let pma = self.normalize_pma(addr);
+
+        // 1. Hardware register space is data I/O, not executable memory
+        if let Some(hw) = &self.hw {
+            if hw.is_hardware_address(pma) {
+                return Err(format!(
+                    "Bus fault: instruction fetch attempted from hardware register space at PMA {:#010x}",
+                    pma
+                ));
+            }
+        }
+
+        // 2. If allow_rom_writes is true (MacIvory coprocessor / RAM overlay), check RAM first
+        if self.allow_rom_writes {
+            if let Some(&word) = self.ram.get(&pma) {
+                return Ok(word);
+            }
+        }
+
+        // 3. Check Boot ROM space
+        let pma_addr = Address(pma);
+        if pma_addr.is_boot_rom() {
+            if let Some(word) = self.rom.read_word(pma_addr) {
+                if word.tag() != DataType::Null {
+                    return Ok(word);
+                }
+            }
+            // If ROM word is Null (e.g. RomImage::empty()), check RAM fallback
+            if let Some(&word) = self.ram.get(&pma) {
+                return Ok(word);
+            }
+            return Err(format!(
+                "Bus fault: instruction fetch from unmapped ROM address 0o{:010o} (ROM contains {} words)",
+                addr.as_u32(),
+                self.rom.word_count()
+            ));
+        }
+
+        // 4. Check RAM space (strictly keyed by normalized PMA)
+        if let Some(&word) = self.ram.get(&pma) {
+            return Ok(word);
+        }
+
+        // 5. Non-existent memory (NXM)
+        Err(format!(
+            "Bus fault: instruction fetch from unmapped physical address 0o{:010o} ({:#010x})",
+            addr.as_u32(),
+            addr.as_u32()
+        ))
     }
 
     /// Read a 40-bit word from the bus at specified physical address.
@@ -98,16 +152,28 @@ impl SystemBus {
             }
         }
 
-        // 2. Check RAM space (transparently matching raw address or normalized PMA)
-        if let Some(&word) = self.ram.get(&addr.as_u32()).or_else(|| self.ram.get(&pma)) {
-            return word;
-        }
-
-        // 3. Check Boot ROM space
-        if addr.is_boot_rom() {
-            if let Some(word) = self.rom.read_word(addr) {
+        // 2. Check RAM if allow_rom_writes is true (e.g. MacIvory coprocessor / kernel RAM overlay)
+        if self.allow_rom_writes {
+            if let Some(&word) = self.ram.get(&pma) {
                 return word;
             }
+        }
+
+        // 3. Check Boot ROM space (PMA 0o777400000..=0o777577777).
+        //    Evaluated before RAM when allow_rom_writes is false, so authentic Boot ROM firmware
+        //    is protected from being shadowed by unmapped or stray RAM writes.
+        let pma_addr = Address(pma);
+        if pma_addr.is_boot_rom() {
+            if let Some(word) = self.rom.read_word(pma_addr) {
+                if word.tag() != DataType::Null {
+                    return word;
+                }
+            }
+        }
+
+        // 4. Check RAM space (strictly keyed by normalized 27-bit PMA)
+        if let Some(&word) = self.ram.get(&pma) {
+            return word;
         }
 
         // Default: uninitialized memory returns Null
@@ -126,26 +192,22 @@ impl SystemBus {
             }
         }
 
-        if addr.is_boot_rom() && !self.allow_rom_writes {
+        // 2. Check Boot ROM protection
+        let pma_addr = Address(pma);
+        if pma_addr.is_boot_rom() && !self.allow_rom_writes {
             // Writes to ROM ignored or trigger bus exception on real hardware
             tracing::warn!("Write to read-only boot ROM at {}", addr);
             return;
         }
 
-        // Store by both raw address and normalized PMA so DMA and Zone 31 VMA share storage
-        self.ram.insert(addr.as_u32(), word);
-        if pma != addr.as_u32() {
-            self.ram.insert(pma, word);
-        }
+        // 3. Unified RAM storage: keyed strictly by normalized PMA
+        self.ram.insert(pma, word);
     }
 
     /// Force write a 40-bit word directly to RAM ignoring ROM protection (e.g. for host setup).
     pub fn write_word_ram(&mut self, addr: Address, word: Word) {
-        self.ram.insert(addr.as_u32(), word);
         let pma = self.normalize_pma(addr);
-        if pma != addr.as_u32() {
-            self.ram.insert(pma, word);
-        }
+        self.ram.insert(pma, word);
     }
 
     /// Translate a virtual memory address (VMA) to physical address (PMA).
@@ -153,7 +215,7 @@ impl SystemBus {
         let vma_u32 = vma.as_u32();
 
         // 1. Zone 31 (VMA=PMA): top 5 bits inverted (11111_2 -> 00000_2)
-        if vma_u32 >= ZONE31_VMA_BASE || vma_u32 >= 0o3700000000 {
+        if vma_u32 >= Address::ZONE31_VMA_BASE {
             return Ok(Address(vma_u32 & 0x07FF_FFFF));
         }
 

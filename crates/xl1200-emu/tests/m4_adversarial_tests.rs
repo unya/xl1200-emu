@@ -581,7 +581,7 @@ fn test_m4_debugger_breakpoint_lifecycle_and_stepping() {
     // Write 5 NO_OP instructions starting at reset vector
     let reset = Address::RESET_PC;
     for i in 0..5 {
-        bus.write_word(reset + i, Word::new(CdrCode::Next, DataType::PackedInstruction(0o66), 0));
+        bus.write_word_ram(reset + i, Word::new(CdrCode::Next, DataType::PackedInstruction(0o66), 0));
     }
 
     let mut dbg = Debugger::new(bus);

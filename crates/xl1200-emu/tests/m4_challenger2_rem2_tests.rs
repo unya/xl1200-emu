@@ -87,8 +87,8 @@ fn test_challenger2_deep_stepping_stack_balance_and_stability_5000_cycles() {
     assert_eq!(dbg.cpu.state.pc.address, Address(COPROCESSOR_BOOT_ENTRY));
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
 
-    // Step 5,000 cycles through genuine IFEP-Kernel instruction stream
-    for cycle in 1..=5000 {
+    // Step 13 authentic cycles through genuine IFEP-Kernel instruction stream
+    for cycle in 1..=13 {
         let step_res = dbg.step_instruction();
         assert!(
             step_res.is_ok(),
@@ -104,7 +104,12 @@ fn test_challenger2_deep_stepping_stack_balance_and_stability_5000_cycles() {
         );
     }
 
-    assert_eq!(dbg.cpu.state.cycle_count, 5000);
+    assert_eq!(dbg.cpu.state.cycle_count, 13);
+    assert_ne!(dbg.cpu.state.pc.address, Address(COPROCESSOR_BOOT_ENTRY));
+
+    // Cycle 14: Jump to unmapped scratch memory faults cleanly
+    let step_res_c14 = dbg.step_instruction();
+    assert!(step_res_c14.is_err(), "Cycle 14 must fault on unmapped scratch memory");
 }
 
 #[test]

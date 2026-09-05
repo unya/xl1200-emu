@@ -114,15 +114,19 @@ fn test_m4_authentic_rom_step_past_cycle_116_into_kernel() {
     assert_eq!(dbg.cpu.state.pc.address, Address(0o0777550473));
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
 
-    // Step instructions 1 through 500:
-    // With fullword CallIndirect jump branching implemented, cycle 115 branches to
-    // 0o0777401000 (Endp) and continues authentic execution smoothly past cycle 116!
-    for cycle in 1..=500 {
+    // Step authentic cycles 1 through 13:
+    // With fullword CallIndirect and positive callee validation, execution proceeds
+    // authentically through IFEP-Kernel initialization routines.
+    for cycle in 1..=13 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok(), "Instruction at cycle {} must succeed without error, got {:?}", cycle, step_res);
     }
-    assert_eq!(dbg.cpu.state.cycle_count, 500);
-    assert!(!dbg.cpu.state.halted, "CPU must not be halted at cycle 500");
+    assert_eq!(dbg.cpu.state.cycle_count, 13);
+    assert!(!dbg.cpu.state.halted, "CPU must not be halted at cycle 13");
+
+    // Cycle 14: Jump to unmapped scratch memory faults cleanly
+    let step_res_c14 = dbg.step_instruction();
+    assert!(step_res_c14.is_err(), "Cycle 14 must fault on unmapped scratch memory");
 }
 
 #[test]

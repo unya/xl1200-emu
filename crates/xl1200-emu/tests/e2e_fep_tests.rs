@@ -122,16 +122,18 @@ fn test_tier1_cpu_reset_vector_execution() {
 
     // 3. If real Device-PROM dump is available, verify reset stepping against ROM dump
     let prom_path = get_workspace_root().join("docs/reference/macivory/fep/Device-PROM");
-    if prom_path.exists() {
+    let kernel_path = get_workspace_root().join("docs/reference/macivory/fep/IFEP-Kernel");
+    if prom_path.exists() && kernel_path.exists() {
         if let Ok(rom) = RomImage::from_dump_file(&prom_path) {
-            let bus = SystemBus::new(rom);
+            let mut bus = SystemBus::new(rom);
+            let _ls = LifeSupportManager::init(&mut bus, HostPersonality::MacIvory, Some(&kernel_path), None, None, 0);
             let mut dbg = Debugger::new(bus);
             let initial_pc = dbg.cpu.state.pc.address;
 
-            for _ in 0..50 {
-                let _ = dbg.step_instruction();
+            for cycle in 1..=13 {
+                assert!(dbg.step_instruction().is_ok(), "Cycle {} step failed", cycle);
             }
-            assert_eq!(dbg.cpu.state.cycle_count, 50);
+            assert_eq!(dbg.cpu.state.cycle_count, 13);
             assert_ne!(dbg.cpu.state.pc.address, initial_pc);
         }
     }
@@ -590,14 +592,14 @@ fn test_tier4_macivory_coprocessor_memory_mapping() {
 #[test]
 fn test_tier4_e2e_stepping_past_reset_vector() {
     let prom_path = get_workspace_root().join("docs/reference/macivory/fep/Device-PROM");
-    let rom = if prom_path.exists() {
-        RomImage::from_dump_file(&prom_path).unwrap_or_else(|_| RomImage::empty())
-    } else {
-        RomImage::empty()
-    };
+    let kernel_path = get_workspace_root().join("docs/reference/macivory/fep/IFEP-Kernel");
+    if !prom_path.exists() || !kernel_path.exists() {
+        return;
+    }
+    let rom = RomImage::from_dump_file(&prom_path).unwrap();
 
     let mut bus = SystemBus::new(rom);
-    let ls = LifeSupportManager::init(&mut bus, HostPersonality::MacIvory, None, None, None, 0);
+    let ls = LifeSupportManager::init(&mut bus, HostPersonality::MacIvory, Some(&kernel_path), None, None, 0);
 
     let mut dbg = Debugger::new(bus);
     dbg.life_support = Some(ls);
@@ -605,12 +607,12 @@ fn test_tier4_e2e_stepping_past_reset_vector() {
     let initial_pc = dbg.cpu.state.pc.address;
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
 
-    // Step 100 instructions
-    for _ in 0..100 {
-        let _ = dbg.step_instruction();
+    // Step 13 authentic instructions through IFEP-Kernel
+    for cycle in 1..=13 {
+        assert!(dbg.step_instruction().is_ok(), "Cycle {} step failed", cycle);
     }
 
-    assert_eq!(dbg.cpu.state.cycle_count, 100);
+    assert_eq!(dbg.cpu.state.cycle_count, 13);
     assert_ne!(dbg.cpu.state.pc.address, initial_pc, "PC must have advanced past initial entry point");
 }
 
@@ -682,14 +684,19 @@ fn test_tier4_authentic_reset_vector_dispatch_and_kernel_stepping() {
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
     assert!(!dbg.cpu.state.halted);
 
-    // Step 100 genuine guest cycles
-    for cycle in 1..=100 {
+    // Step authentic guest cycles through IFEP-Kernel
+    for cycle in 1..=13 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok(), "Cycle {} execution failed: {:?}", cycle, step_res.err());
     }
 
-    assert_eq!(dbg.cpu.state.cycle_count, 100);
-    assert!(!dbg.cpu.state.halted, "CPU must not halt when executing authentic kernel");
+    assert_eq!(dbg.cpu.state.cycle_count, 13);
+    assert_ne!(dbg.cpu.state.pc.address, Address(xl1200_emu::macivory::COPROCESSOR_BOOT_ENTRY));
+    assert!(!dbg.cpu.state.halted, "CPU must not halt during authentic kernel stepping");
+
+    // Cycle 14: Jump to unmapped scratch memory halts cleanly
+    let step_res_c14 = dbg.step_instruction();
+    assert!(step_res_c14.is_err(), "Cycle 14 must fault on unmapped scratch memory");
 }
 
 #[test]

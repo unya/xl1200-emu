@@ -12,9 +12,9 @@ The 4-gigaword ($2^{32}$) address space is divided into **32 zones** of **128 me
 
 | Zone | Octal Address Range | Designation | Functional Description |
 |:---:|:---|:---|:---|
-| **0** | `0o0000000000` .. `0o00777777777` | **Ephemeral Space** | Dynamic space partitioned into 32 ephemeral GC levels. |
-| **1 – 30** | `0o0100000000` .. `0o36777777777` | **Virtual Dynamic / Static Space** | Normal demand-paged Lisp object allocation. |
-| **31** | `0o3700000000` .. `0o37777777777` | **Unmapped Space (VMA=PMA)** | High 128 MW mapped directly to low physical memory. |
+| **0** | `0o00000000000` .. `0o00777777777` | **Ephemeral Space** | Dynamic space partitioned into 32 ephemeral GC levels. |
+| **1 – 30** | `0o01000000000` .. `0o36777777777` | **Virtual Dynamic / Static Space** | Normal demand-paged Lisp object allocation. |
+| **31** | `0o37000000000` .. `0o37777777777` | **Unmapped Space (VMA=PMA)** | High 128 MW mapped directly to low physical memory. |
 
 ```text
 +-------------------------------------------------------------------------------+
@@ -60,7 +60,7 @@ Zone 0 provides architectural support for generational garbage collection. It is
 
 ## 3. Wired Physical Memory Map (VMA=PMA)
 
-Zone 31 (`0o3700000000`–`0o37777777777`, or `0xF8000000`–`0xFFFFFFFF`) is the **VMA=PMA (Virtual Memory Address = Physical Memory Address)** window. When an address in Zone 31 is accessed:
+Zone 31 (`0o37000000000`–`0o37777777777`, or `0xF8000000`–`0xFFFFFFFF`) is the **VMA=PMA (Virtual Memory Address = Physical Memory Address)** window. When an address in Zone 31 is accessed:
 1. The top 5 bits (`<31:27>`) are translated from `11111_2` to `00000_2`.
 2. The remaining 27 bits directly address physical memory pins without passing through PHT translation.
 3. This prevents recursive translation faults when executing paging code or accessing hardware tables.

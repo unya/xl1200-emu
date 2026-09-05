@@ -207,7 +207,35 @@ impl HardwareManager {
                 scsi.dma_byte_count = word.data();
                 if scsi.dma_byte_count > 0 && !scsi.data_fifo.is_empty() {
                     let dest = Address(scsi.dma_buffer_addr);
-                    scsi.transfer_dma_to_memory(ram, dest);
+                    let pma_base = if dest.as_u32() >= Address::ZONE31_VMA_BASE {
+                        dest.as_u32() & 0x07FF_FFFF
+                    } else {
+                        dest.as_u32()
+                    };
+
+                    if MerlinFramebuffer::contains_pma(pma_base) {
+                        let bytes_to_copy = scsi.data_fifo.len().min(scsi.dma_byte_count as usize);
+                        let words_to_copy = bytes_to_copy / 4;
+                        let actual_bytes = words_to_copy * 4;
+                        let mut fb = self.framebuffer.borrow_mut();
+
+                        for i in 0..words_to_copy {
+                            let offset = i * 4;
+                            let b0 = scsi.data_fifo[offset] as u32;
+                            let b1 = scsi.data_fifo[offset + 1] as u32;
+                            let b2 = scsi.data_fifo[offset + 2] as u32;
+                            let b3 = scsi.data_fifo[offset + 3] as u32;
+                            let val = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+
+                            let target_pma = pma_base + (i as u32);
+                            fb.write_word_pma(target_pma, Word::new(CdrCode::Next, DataType::Fixnum, val));
+                        }
+
+                        scsi.dma_byte_count = scsi.dma_byte_count.saturating_sub(actual_bytes as u32);
+                        scsi.data_fifo.drain(0..actual_bytes);
+                    } else {
+                        scsi.transfer_dma_to_memory(ram, dest);
+                    }
                 }
                 true
             }

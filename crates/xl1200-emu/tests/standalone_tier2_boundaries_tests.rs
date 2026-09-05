@@ -692,7 +692,7 @@ fn test_tier2_f14_call_indirection_outside_rom_window() {
 
 #[test]
 fn test_tier2_f14_call_indirection_zone31_address() {
-    let raw_vma = 0o3700420000;
+    let raw_vma = Address::ZONE31_VMA_BASE + 0o420000;
     let addr = EpromBusUtils::resolve_call_target(raw_vma);
     assert_eq!(addr, Address(raw_vma & 0x07FF_FFFF));
 }

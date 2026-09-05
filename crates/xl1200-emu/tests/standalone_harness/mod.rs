@@ -1076,7 +1076,7 @@ impl EpromBusUtils {
         if (raw_addr & 0x07F8_0000) == 0x00F8_0000 || (raw_addr & 0x07F8_0000) == 0x04F8_0000 {
             let offset = raw_addr & 0x7_FFFF;
             Address::BOOT_ROM_START + offset
-        } else if raw_addr >= Address::ZONE31_VMA_BASE || raw_addr >= 0o3700000000 {
+        } else if raw_addr >= Address::ZONE31_VMA_BASE {
             Address(raw_addr & 0x07FF_FFFF)
         } else {
             Address(raw_addr)

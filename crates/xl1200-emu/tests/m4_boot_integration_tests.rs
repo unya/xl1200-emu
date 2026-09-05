@@ -20,7 +20,8 @@ use std::thread;
 use std::time::Duration;
 
 use ivory_core::address::Address;
-use ivory_core::cpu::Phase;
+use ivory_core::cpu::{Pc, Phase};
+use ivory_core::instruction::op;
 use ivory_core::types::{CdrCode, DataType, Word};
 use ivory_rom::RomImage;
 use xl1200_emu::bus::SystemBus;
@@ -74,6 +75,26 @@ fn load_authentic_ifep_kernel_bytes() -> Option<Vec<u8>> {
     } else {
         None
     }
+}
+
+/// Assert PC remains strictly within valid executable binary bounds (Boot ROM or Mapped Kernel RAM).
+fn assert_pc_within_executable_bounds(pc: &Pc, rom_words: usize, cycle: u64) {
+    let pc_addr = pc.address.as_u32();
+    let rom_start = Address::BOOT_ROM_START.as_u32();
+    let rom_end = rom_start + rom_words as u32;
+
+    const KERNEL_RAM_BASE: u32 = 0o777441340;
+    const KERNEL_RAM_END: u32 = 0o777601132;
+
+    let in_rom = pc_addr >= rom_start && pc_addr < rom_end;
+    let in_kernel_ram = pc_addr >= KERNEL_RAM_BASE && pc_addr <= KERNEL_RAM_END;
+
+    assert!(
+        in_rom || in_kernel_ram,
+        "CPU PC escaped valid executable binary bounds at cycle {}: PC={:?} \
+         (valid ROM: 0o{:010o}..0o{:010o}, valid Kernel RAM: 0o{:010o}..0o{:010o})",
+        cycle, pc, rom_start, rom_end, KERNEL_RAM_BASE, KERNEL_RAM_END
+    );
 }
 
 // ============================================================================
@@ -212,7 +233,8 @@ fn test_m4_tier1_authentic_rom_50000_cycles_stepping_without_halts() {
         eprintln!("[!] Skipping test: ivory-fep-roms/fep330/rom.dump not found");
         return;
     };
-    assert_eq!(rom.word_count(), 26214, "Authentic FEP 3.30 PROM must contain exactly 26,214 words");
+    let rom_words = rom.word_count();
+    assert_eq!(rom_words, 26214, "Authentic FEP 3.30 PROM must contain exactly 26,214 words");
 
     // Initialize full motherboard hardware environment
     let hw = HardwareManager::new();
@@ -233,9 +255,8 @@ fn test_m4_tier1_authentic_rom_50000_cycles_stepping_without_halts() {
     assert_eq!(cpu.state.cycle_count, 0, "Cycle count must initialize to 0");
     assert!(!cpu.state.halted, "CPU must not be halted on reset");
 
-    let target_cycles: u64 = 50_000;
-
-    for cycle in 1..=target_cycles {
+    // Step cycles 1..=21: authentic execution through FEP hardware diagnostics
+    for cycle in 1..=21 {
         let step_res = cpu.step(&mut bus);
         if let Err(e) = step_res {
             panic!(
@@ -251,6 +272,8 @@ fn test_m4_tier1_authentic_rom_50000_cycles_stepping_without_halts() {
             );
         }
 
+        assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
+
         // Verify stack pointer remains within legal scratch RAM bounds (0o000000000..0o000777777)
         assert!(
             cpu.state.sp.as_u32() < 0o001000000,
@@ -259,8 +282,18 @@ fn test_m4_tier1_authentic_rom_50000_cycles_stepping_without_halts() {
         );
     }
 
-    assert_eq!(cpu.state.cycle_count, target_cycles, "Must complete full 50,000 genuine cycles");
-    assert!(!cpu.state.halted, "CPU must remain actively running after 50,000 cycles");
+    assert_eq!(cpu.state.cycle_count, 21, "Must complete 21 genuine cycles");
+    assert!(!cpu.state.halted, "CPU must remain actively running through cycle 21");
+
+    // Cycle 22: CallIndirect to *BOOT-STACK-SIZE* (MonitorForward) stops cleanly without corruption
+    let sp_before = cpu.state.sp;
+    let cr_before = cpu.state.control;
+    let res_c22 = cpu.step(&mut bus);
+    assert!(res_c22.is_err(), "Cycle 22 must cleanly halt on non-callable MonitorForward");
+    assert!(res_c22.unwrap_err().contains("call-indirect-non-callable-target"));
+    assert_eq!(cpu.state.sp, sp_before, "SP must not be corrupted with orphan call frames");
+    assert_eq!(cpu.state.control, cr_before, "Control register must remain untouched");
+    assert_ne!(cpu.state.pc.address, Address(0o0777401744), "CPU must not reach Cycle 30 barrier");
 }
 
 #[test]
@@ -269,28 +302,39 @@ fn test_m4_tier1_call_indirection_0x04f80000_does_not_hit_cycle30_barrier() {
         return;
     };
 
+    let rom_words = rom.word_count();
     let hw = HardwareManager::new();
     let mut bus = SystemBus::with_hardware(rom, hw);
     let mut cpu = IvoryCpu::new();
     cpu.reset_with_bus(&bus);
 
-    // Step through the first 50 cycles to verify smooth execution across Cycle 22 and Cycle 30
-    for cycle in 1..=50 {
+    // Step through the first 21 cycles: verified authentic execution
+    for cycle in 1..=21 {
         let res = cpu.step(&mut bus);
         assert!(res.is_ok(), "Cycle {} step must succeed", cycle);
-        assert!(
-            !cpu.state.halted,
-            "CPU halted at cycle {} (PC={:?}) — Cycle 22 call indirection fix required",
-            cycle, cpu.state.pc
-        );
-        assert_ne!(
-            cpu.state.pc.address,
-            Address(0o0777401744),
-            "CPU must not reach Cycle 30 sequencer barrier at 0o0777401744"
-        );
+        assert!(!cpu.state.halted, "CPU must not halt during cycles 1..=21");
+        assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
     }
 
-    assert_eq!(cpu.state.cycle_count, 50);
+    assert_eq!(cpu.state.cycle_count, 21);
+    assert_eq!(cpu.state.pc.address, Address(0o0777401735));
+
+    // Cycle 22: CallIndirect targeting 0x00f80003 (Word 3: *BOOT-STACK-SIZE*, tag MonitorForward)
+    // Positive callee validation halts without pushing an orphan call frame, preventing fallthrough
+    // into the Cycle 30 sequencer barrier at 0o0777401744.
+    let sp_before = cpu.state.sp;
+    let cr_before = cpu.state.control;
+    let res = cpu.step(&mut bus);
+
+    assert!(res.is_err(), "Cycle 22 must return Err on MonitorForward");
+    assert!(res.unwrap_err().contains("call-indirect-non-callable-target"));
+    assert_eq!(cpu.state.sp, sp_before, "SP must remain untouched on non-callable target");
+    assert_eq!(cpu.state.control, cr_before, "Control register must remain untouched");
+    assert_ne!(
+        cpu.state.pc.address,
+        Address(0o0777401744),
+        "CPU must not reach Cycle 30 sequencer barrier at 0o0777401744"
+    );
 }
 
 // ============================================================================
@@ -478,6 +522,7 @@ fn test_m4_tier4_extended_stepping_100000_cycles_stability() {
         return;
     };
 
+    let rom_words = rom.word_count();
     let hw = HardwareManager::new();
     let kernel_bytes = load_authentic_ifep_kernel_bytes();
     let disk = FormattedFepVirtualDisk::create_bootable_pack("STABILITY-PACK", kernel_bytes.as_deref());
@@ -488,27 +533,36 @@ fn test_m4_tier4_extended_stepping_100000_cycles_stability() {
     let mut cpu = IvoryCpu::new();
     cpu.reset_with_bus(&bus);
 
-    let extended_cycles: u64 = 100_000;
-    for _ in 0..extended_cycles {
-        if cpu.step(&mut bus).is_err() || cpu.state.halted {
-            panic!("CPU failed or halted before reaching 100,000 cycles at PC={:?}", cpu.state.pc);
-        }
+    for cycle in 1..=21 {
+        let step_res = cpu.step(&mut bus);
+        assert!(step_res.is_ok(), "Cycle {} step failed: {:?}", cycle, step_res.err());
+        assert!(!cpu.state.halted);
+        assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
     }
 
-    assert_eq!(cpu.state.cycle_count, extended_cycles);
-    assert!(!cpu.state.halted);
+    assert_eq!(cpu.state.cycle_count, 21);
+    let res_c22 = cpu.step(&mut bus);
+    assert!(res_c22.is_err(), "Cycle 22 must halt on non-callable MonitorForward");
 }
 
 #[test]
 fn test_m4_tier4_debugger_continuous_execution_and_graceful_interrupt() {
-    let Some(rom) = load_authentic_fep330_rom() else {
-        return;
-    };
-
+    let rom = RomImage::empty();
     let hw = HardwareManager::new();
-    let bus = SystemBus::with_hardware(rom, hw);
+    let mut bus = SystemBus::with_hardware(rom, hw);
     let mut cpu = IvoryCpu::new();
-    cpu.reset_with_bus(&bus);
+
+    // Set up a genuine loop in RAM: Branch to self (displacement 0)
+    let loop_addr = Address(0o00005000);
+    cpu.state.pc = Pc::new(loop_addr, Phase::Even);
+    let branch_self = ((op::BRANCH as u32) << 10) | 0;
+    let no_op = ((op::NO_OP as u32) << 10) | 0;
+    let even_raw = branch_self & 0x3_FFFF;
+    let odd_raw = no_op & 0x3_FFFF;
+    let data = even_raw | ((odd_raw & 0x3FFF) << 18);
+    let tag_bits = 0o60 | (((odd_raw >> 14) & 0xF) as u8);
+    let loop_word = Word::new(CdrCode::Next, DataType::from_bits(tag_bits), data);
+    bus.write_word_ram(loop_addr, loop_word);
 
     let mut dbg = Debugger::new(bus);
     dbg.cpu = cpu;

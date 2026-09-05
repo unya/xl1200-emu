@@ -960,6 +960,7 @@ fn test_c2_hw_domino_zone31_vma_truncation_vulnerability() {
     );
     // Domino register is UNTOUCHED (still 0x1234_5678)
     assert_eq!(bus.hardware().unwrap().domino.borrow().read_reset_register(), 0x1234_5678);
-    // Instead, it landed in RAM:
-    assert_eq!(bus.ram.get(&0xFA00_0000).unwrap().data(), 0xDEAD_BEEF);
+    // Instead, it landed in RAM at normalized PMA:
+    assert_eq!(bus.read_word(vma_domino).data(), 0xDEAD_BEEF);
+    assert_eq!(bus.ram.get(&normalized).unwrap().data(), 0xDEAD_BEEF);
 }
