@@ -99,7 +99,17 @@ When reverse engineering and implementing the emulator:
       - Other tags `< 0o60` (`Fixnum`, `Symbol`, `Locative`, `Nil`, etc.): Immediate constant pushes. The CPU pushes the full 40-bit word directly to TOS and advances sequentially by 1 word (`PC.address += 1`, `Phase::Even`).
   - **Instruction Sequencing & `CdrCode::Jump`**:
     - In `xtranslat.lisp`, when an instruction word has `CdrCode::Jump` (`11_2` = 3), the word contains **only a single Even instruction**. Sequential execution advances directly to `PC.address + 1` in `Phase::Even`, bypassing any Odd phase padding or metadata.
+    - **Call Jump Branch Semantics**: For all fullword Call instructions (`CallCompiledEven`, `CallCompiledOdd`, `CallIndirect`, `CallGeneric`, and prefetch variants `0o50..=0o57`), when `word.cdr() == CdrCode::Jump`, the CPU **must branch immediately** to `self.state.pc = Pc::new(entry_addr, phase)`. Sequential fallthrough into subsequent words is illegal as compilers place sequencer fault barriers (`%halt`) directly after jump calls.
     - CDR code 1 (`CDR-NIL`) marks non-executable function trailers / debug metadata.
+  - **Reset Vector Byte-Swapping vs ROM Format Invariant**:
+    - **Physical EPROM Dumps (`fep330/rom.dump`, 26,214 words)**: The low 16 bits of the reset vector at `0o777400100` are byte-swapped across the 16-bit hardware data bus (`0x622b` <-> `0x2b62`).
+    - **Extracted Coprocessor PROMs (`Device-PROM`, `IFEP-Kernel`) / RAM**: Payloads are stored in canonical, unswapped 32-bit format. Word offset `0xd13b` (53,563 words = `0o777550473`) maps directly to the cold-boot entry point in `IFEP-Kernel`. Never apply bus byte-swapping to extracted images.
+  - **Mac Host (Big-Endian) vs Ivory (Little-Endian) Shared Memory Protocol**:
+    - **Endianness Duality**: Motorola 680x0 host memory is Big-Endian; Ivory CPU data and instruction sequencing are Little-Endian (Even halfword first `<17:0>`, sub-word byte 0 at `<7:0>`).
+    - **Magic Identifier**: Mac MPW C sets `ep->identifier = 'DBME'`. In 68k big-endian byte order `[0x44, 0x42, 0x4D, 0x45]`, Ivory reads this little-endian as `"EMBD"` (`0x44424D45`).
+    - **68k MPW C Bitfields**: Bitfields are allocated MSB-first. In `embed.h`, `struct { long :20; ... long status:8; } fep;` places `status:8` at bits `<7:0>`.
+    - **Cold Load Stream Opcodes**: Drawing command words pack `op_code` in bits `<31:24>` (`(word >> 24) & 0xFF`) and payload characters/coordinates in bits `<23:0>` / `<7:0>`.
+    - **String / Buffer Byte Swapping**: Passing raw ASCII character buffers or network packets between big-endian hosts and Ivory requires 32-bit word byte-swapping (`bswap32_block`).
   - **FEP Boot ROM Virtual Addressing**:
     - Pointers to Boot ROM routines use high bits `0x00F8` or `0x0500`. The lower 19 bits (`& 0x7FFFF`) represent the word offset relative to `BOOT_ROM_START` (`0o777400000`).
   - **MacIvory Driver & Kernel Split**:
@@ -128,4 +138,7 @@ When reverse engineering and implementing the emulator:
 - **`write_to_file` Artifact Metadata**:
   - `ArtifactMetadata` is strictly intended for artifacts located in the brain directory (`<appDataDir>/brain/<conversation-id>/`).
   - When creating or modifying project files in the workspace (such as `.agents/worklog/`), do not pass `ArtifactMetadata` to `write_to_file` as it causes path validation errors. Use standard file writing or shell commands instead.
+- **Verification Integrity & Anti-Cheating Invariant**:
+  - Emulator CLI binaries (`main.rs`) must never suppress halts or intercept runtime errors to artificially return exit code 0.
+  - End-to-end tests must never simulate guest behavior using mock string emitters or bypass CPU execution; tests must assert genuine guest CPU execution end-to-end.
 
