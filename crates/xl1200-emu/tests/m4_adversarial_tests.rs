@@ -158,7 +158,7 @@ fn test_m4_cpu_dpb_field_boundaries_and_masking() {
 
     // Test 3: CHAR_DPB returns Character data type
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 0x42));
-    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 0x0000));
+    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Character, 0x0000));
     let char_dpb = HalfwordInstruction::from_raw(((op::CHAR_DPB as u32) << 10) | (7 << 5) | 0);
     cpu.execute_instruction(char_dpb, Pc::default(), &mut bus).unwrap();
     assert_eq!(cpu.state.tos.tag(), DataType::Character, "CHAR_DPB must produce DataType::Character");

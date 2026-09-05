@@ -1,18 +1,15 @@
-# Progress — Reviewer 2 (Milestone 1)
+# Progress: Milestone 1 Macroinstruction Review
 
-- **Status**: COMPLETED
-- **Last visited**: 2026-09-05T02:23:25Z
-- **Verdict**: REQUEST_CHANGES
+Last visited: 2026-09-05T15:03:05Z
+Status: Completed - Verdict REQUEST_CHANGES
 
-## Steps
-- [x] Read DISPATCH.md, ORIGINAL_REQUEST.md, AGENTS.md, PROJECT.md, TEST_READY.md, Worker M1 handoff.md
-- [x] Initialize BRIEFING.md and progress.md
-- [x] Deep-dive inspection of `crates/xl1200-emu/src/cpu.rs` changes
-- [x] Adversarial stress-testing of call frame mechanics, branch matrix, and NIL truthiness
-- [x] Run independent verification commands:
-  - `nix develop --command cargo test --workspace` (FAILED: 3 tests failed in m1_adversarial_tests.rs)
-  - `nix develop --command cargo test --test e2e_fep_tests` (PASSED: 16/16)
-  - `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui` (FAILED: Halted at cycle 116)
-  - Cycle stepping past cycle 470 and 1000 (PASSED in standalone mode; FAILED in MacIvory mode at cycle 116)
-- [x] Produce handoff.md with explicit verdict (REQUEST_CHANGES)
-- [x] Send completion message
+- [x] Initial setup (DISPATCH.md, BRIEFING.md, progress.md)
+- [x] Read ORIGINAL_REQUEST.md, spec mining report, and worker handoff
+- [x] Inspect git / jj diff of worker changes
+- [x] Check Common Lisp division & rounding semantics (Verified correct: ROUND ties to even, FLOOR to -inf, CEILING to +inf, TRUNCATE to 0, 2 values returned)
+- [x] Check array subword packing and Aloc1 (Verified correct: 8-bit, 16-bit, 1-bit boolean without bit contamination, Aloc1 rejects packed arrays)
+- [x] Check ReturnMultiple and Value Disposition (CRITICAL DEFECT IDENTIFIED: does not handle val_disp=1 with N>1, does not push count N under val_disp=3)
+- [x] Run test suite via nix develop (Both macroinstruction_tests and cargo test --workspace passed)
+- [x] Conduct adversarial review / stress-test failure modes
+- [x] Check for integrity violations and test masking
+- [ ] Write handoff.md and send message to parent

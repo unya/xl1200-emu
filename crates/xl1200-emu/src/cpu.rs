@@ -283,9 +283,19 @@ impl IvoryCpu {
                     self.push_call_frame(bus, ret_pc);
                     let mut phys_addr = Self::resolve_target_address(word.data());
                     let mut target_fn = bus.read_word(phys_addr);
-                    if target_fn.tag() == DataType::OneQForward || target_fn.tag() == DataType::Locative {
-                        phys_addr = Self::resolve_target_address(target_fn.data());
-                        target_fn = bus.read_word(phys_addr);
+                    for _ in 0..8 {
+                        if target_fn.tag() == DataType::OneQForward
+                            || target_fn.tag() == DataType::HeaderForward
+                            || target_fn.tag() == DataType::ElementForward
+                            || target_fn.tag() == DataType::MonitorForward
+                            || target_fn.tag() == DataType::GcForward
+                            || target_fn.tag() == DataType::Locative
+                        {
+                            phys_addr = Self::resolve_target_address(target_fn.data());
+                            target_fn = bus.read_word(phys_addr);
+                        } else {
+                            break;
+                        }
                     }
                     let is_callee = target_fn.tag() == DataType::CompiledFunction
                         || target_fn.tag() == DataType::EvenPc
@@ -621,73 +631,80 @@ impl IvoryCpu {
             op::QUOTIENT => {
                 let arg1 = self.pop_stack(bus);
                 let arg2 = self.read_operand(inst, bus);
+                if arg1.tag() != DataType::Fixnum || arg2.tag() != DataType::Fixnum {
+                    return Err(format!("NumericTypeException: division operands must be Fixnum, got {:?} and {:?}", arg1.tag(), arg2.tag()));
+                }
+                let d1 = arg1.data() as i32;
                 let d2 = arg2.data() as i32;
-                let quot = if d2 != 0 { (arg1.data() as i32) / d2 } else { 0 };
+                if d2 == 0 {
+                    return Err("Divide by zero".to_string());
+                }
+                if d1 == i32::MIN && d2 == -1 {
+                    return Err("Arithmetic overflow in division".to_string());
+                }
+                let quot = d1 / d2;
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, quot as u32));
             }
 
             op::FLOOR | op::CEILING | op::TRUNCATE | op::ROUND => {
                 let arg2 = self.read_operand(inst, bus);
                 let arg1 = self.pop_stack(bus);
+                if arg1.tag() != DataType::Fixnum || arg2.tag() != DataType::Fixnum {
+                    return Err(format!("NumericTypeException: division operands must be Fixnum, got {:?} and {:?}", arg1.tag(), arg2.tag()));
+                }
                 let d1 = arg1.data() as i32;
                 let d2 = arg2.data() as i32;
-                if arg1.tag() == DataType::Fixnum && arg2.tag() == DataType::Fixnum {
-                    if d2 == 0 {
-                        return Err("Divide by zero".to_string());
-                    }
-                    if d1 == i32::MIN && d2 == -1 {
-                        return Err("Arithmetic overflow in division".to_string());
-                    }
+                if d2 == 0 {
+                    return Err("Divide by zero".to_string());
                 }
-                let (q, r) = if d2 == 0 {
-                    (0, 0)
-                } else {
-                    match inst.opcode {
-                        op::TRUNCATE => {
+                if d1 == i32::MIN && d2 == -1 {
+                    return Err("Arithmetic overflow in division".to_string());
+                }
+                let (q, r) = match inst.opcode {
+                    op::TRUNCATE => {
+                        (d1 / d2, d1 % d2)
+                    }
+                    op::FLOOR => {
+                        if (d1 ^ d2) < 0 && (d1 % d2 != 0) {
+                            (d1 / d2 - 1, d1 % d2 + d2)
+                        } else {
                             (d1 / d2, d1 % d2)
                         }
-                        op::FLOOR => {
-                            if (d1 ^ d2) < 0 && (d1 % d2 != 0) {
-                                (d1 / d2 - 1, d1 % d2 + d2)
-                            } else {
-                                (d1 / d2, d1 % d2)
-                            }
-                        }
-                        op::CEILING => {
-                            if (d1 ^ d2) >= 0 && (d1 % d2 != 0) {
-                                (d1 / d2 + 1, d1 % d2 - d2)
-                            } else {
-                                (d1 / d2, d1 % d2)
-                            }
-                        }
-                        op::ROUND => {
-                            let trunc_q = d1 / d2;
-                            let rem = d1 % d2;
-                            let q = if rem == 0 {
-                                trunc_q
-                            } else {
-                                let abs_2rem = (rem as i64 * 2).abs();
-                                let abs_d2 = (d2 as i64).abs();
-                                if abs_2rem < abs_d2 {
-                                    trunc_q
-                                } else if abs_2rem > abs_d2 {
-                                    if (d1 ^ d2) >= 0 { trunc_q + 1 } else { trunc_q - 1 }
-                                } else {
-                                    // Ties round to nearest even
-                                    if trunc_q % 2 == 0 {
-                                        trunc_q
-                                    } else if (d1 ^ d2) >= 0 {
-                                        trunc_q + 1
-                                    } else {
-                                        trunc_q - 1
-                                    }
-                                }
-                            };
-                            let r = (d1 as i64 - (q as i64) * (d2 as i64)) as i32;
-                            (q, r)
-                        }
-                        _ => unreachable!(),
                     }
+                    op::CEILING => {
+                        if (d1 ^ d2) >= 0 && (d1 % d2 != 0) {
+                            (d1 / d2 + 1, d1 % d2 - d2)
+                        } else {
+                            (d1 / d2, d1 % d2)
+                        }
+                    }
+                    op::ROUND => {
+                        let trunc_q = d1 / d2;
+                        let rem = d1 % d2;
+                        let q = if rem == 0 {
+                            trunc_q
+                        } else {
+                            let abs_2rem = (rem as i64 * 2).abs();
+                            let abs_d2 = (d2 as i64).abs();
+                            if abs_2rem < abs_d2 {
+                                trunc_q
+                            } else if abs_2rem > abs_d2 {
+                                if (d1 ^ d2) >= 0 { trunc_q + 1 } else { trunc_q - 1 }
+                            } else {
+                                // Ties round to nearest even
+                                if trunc_q % 2 == 0 {
+                                    trunc_q
+                                } else if (d1 ^ d2) >= 0 {
+                                    trunc_q + 1
+                                } else {
+                                    trunc_q - 1
+                                }
+                            }
+                        };
+                        let r = (d1 as i64 - (q as i64) * (d2 as i64)) as i32;
+                        (q, r)
+                    }
+                    _ => unreachable!(),
                 };
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, q as u32));
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, r as u32));
@@ -696,6 +713,9 @@ impl IvoryCpu {
             op::RATIONAL_QUOTIENT => {
                 let arg2 = self.read_operand(inst, bus);
                 let arg1 = self.pop_stack(bus);
+                if arg1.tag() != DataType::Fixnum || arg2.tag() != DataType::Fixnum {
+                    return Err(format!("NumericTypeException: division operands must be Fixnum, got {:?} and {:?}", arg1.tag(), arg2.tag()));
+                }
                 let d1 = arg1.data() as i32;
                 let d2 = arg2.data() as i32;
                 if d2 == 0 {
@@ -883,6 +903,43 @@ impl IvoryCpu {
                 self.write_operand(inst, cdr, bus);
             }
 
+            op::SET_TO_CDR_PUSH_CAR => {
+                let cell_ptr = self.read_operand(inst, bus);
+                let car = if cell_ptr.tag() == DataType::Nil || cell_ptr.tag() == DataType::Null || cell_ptr.data() == 0 {
+                    Word::new(CdrCode::Next, DataType::Nil, 0)
+                } else {
+                    let w = bus.read_word(Address(cell_ptr.data()));
+                    if w.tag() == DataType::Null && w.data() == 0 {
+                        Word::new(CdrCode::Next, DataType::Nil, 0)
+                    } else {
+                        w
+                    }
+                };
+                let cdr = if cell_ptr.tag() == DataType::Nil || cell_ptr.tag() == DataType::Null || cell_ptr.data() == 0 {
+                    Word::new(CdrCode::Next, DataType::Nil, 0)
+                } else {
+                    let car_w = bus.read_word(Address(cell_ptr.data()));
+                    if car_w.tag() == DataType::Null && car_w.data() == 0 {
+                        Word::new(CdrCode::Next, DataType::Nil, 0)
+                    } else {
+                        match car_w.cdr() {
+                            CdrCode::Next => {
+                                let w = bus.read_word(Address(cell_ptr.data() + 1));
+                                if w.tag() == DataType::Null && w.data() == 0 {
+                                    Word::new(CdrCode::Next, DataType::Nil, 0)
+                                } else {
+                                    w
+                                }
+                            }
+                            CdrCode::Jump | CdrCode::Illegal => Word::new(CdrCode::Next, DataType::Nil, 0),
+                            _ => bus.read_word(Address(cell_ptr.data() + 1)),
+                        }
+                    }
+                };
+                self.write_operand(inst, cdr, bus);
+                self.push_stack(bus, car);
+            }
+
             op::RPLACA => {
                 let new_car = self.pop_stack(bus);
                 let cell_ptr = self.read_operand(inst, bus);
@@ -923,8 +980,8 @@ impl IvoryCpu {
 
             op::SETUP_1D_ARRAY | op::SETUP_FORCE_1D_ARRAY => {
                 let arr_ptr = self.read_operand(inst, bus);
-                if arr_ptr.tag() == DataType::List {
-                    return Err(format!("SETUP_1D_ARRAY operand not an array: got {:?}", arr_ptr.tag()));
+                if arr_ptr.tag() != DataType::Array && arr_ptr.tag() != DataType::String {
+                    return Err(format!("setup-array-operand-not-array: got {:?}", arr_ptr.tag()));
                 }
                 let addr = Address(arr_ptr.data());
                 let header = bus.read_word(addr);
@@ -1086,8 +1143,18 @@ impl IvoryCpu {
                     self.registers.write(reg::CONTROL_REGISTER, control_register);
                     self.sync_registers_from_state();
                 }
-                if val_disp != 0 {
-                    self.push_stack(bus, return_val);
+                match val_disp {
+                    0 => {
+                        // ValueDispositionEffect: Discard return value
+                    }
+                    3 => {
+                        // ValueDispositionMultiple: Push V0, and push Fixnum 1 to TOS
+                        self.push_stack(bus, Word::new(CdrCode::Next, return_val.tag(), return_val.data()));
+                        self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+                    }
+                    _ => {
+                        self.push_stack(bus, return_val);
+                    }
                 }
             }
 
@@ -1134,10 +1201,27 @@ impl IvoryCpu {
                     self.registers.write(reg::CONTROL_REGISTER, control_register);
                     self.sync_registers_from_state();
                 }
-                if val_disp != 0 {
-                    if count == 0 && val_disp == 1 {
-                        self.push_stack(bus, Word::new(CdrCode::Next, DataType::Nil, 0));
-                    } else {
+                match val_disp {
+                    0 => {
+                        // ValueDispositionEffect: Discard all values; caller SP remains at caller's initial SP.
+                    }
+                    1 => {
+                        // ValueDispositionValue: If N > 1, return ONLY primary value V0. If N == 0, push Nil.
+                        if count == 0 {
+                            self.push_stack(bus, Word::new(CdrCode::Next, DataType::Nil, 0));
+                        } else {
+                            let v0 = vals.into_iter().last().unwrap();
+                            self.push_stack(bus, Word::new(CdrCode::Next, v0.tag(), v0.data()));
+                        }
+                    }
+                    3 => {
+                        // ValueDispositionMultiple: Push all N values (V0..VN-1) to caller stack, and THEN push Fixnum N to TOS.
+                        for v in vals.into_iter().rev() {
+                            self.push_stack(bus, Word::new(CdrCode::Next, v.tag(), v.data()));
+                        }
+                        self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, count as u32));
+                    }
+                    _ => {
                         for v in vals.into_iter().rev() {
                             self.push_stack(bus, v);
                         }
@@ -1180,7 +1264,7 @@ impl IvoryCpu {
                 if inst.opcode == op::LDB && from.tag() != DataType::Fixnum {
                     return Err(format!("LDB requires Fixnum operand, got {:?}", from.tag()));
                 }
-                if inst.opcode == op::CHAR_LDB && from.tag() != DataType::Character && from.tag() != DataType::Fixnum {
+                if inst.opcode == op::CHAR_LDB && from.tag() != DataType::Character {
                     return Err(format!("CHAR_LDB requires Character operand, got {:?}", from.tag()));
                 }
                 let val = from.data();
@@ -1197,15 +1281,16 @@ impl IvoryCpu {
                 if inst.opcode == op::DPB && (integer.tag() != DataType::Fixnum || newbyte.tag() != DataType::Fixnum) {
                     return Err("DPB requires Fixnum operands".to_string());
                 }
-                if inst.opcode == op::CHAR_DPB && integer.tag() != DataType::Character && integer.tag() != DataType::Fixnum {
+                if inst.opcode == op::CHAR_DPB && integer.tag() != DataType::Character {
                     return Err(format!("CHAR_DPB requires Character target, got {:?}", integer.tag()));
                 }
                 if inst.opcode == op::CHAR_DPB && newbyte.tag() != DataType::Fixnum {
                     return Err(format!("CHAR_DPB requires Fixnum newbyte, got {:?}", newbyte.tag()));
                 }
-                let mask = if size >= 32 { 0xFFFF_FFFF } else { (1u32 << size) - 1 };
-                let inplace_mask = if size >= 32 { 0xFFFF_FFFF } else { mask << position };
-                let result = (integer.data() & !inplace_mask) | ((newbyte.data() & mask) << position);
+                let mask = if size >= 32 { 0xFFFF_FFFFu64 } else { (1u64 << size) - 1 };
+                let inplace_mask = (mask << position) as u32;
+                let shifted_val = ((newbyte.data() as u64 & mask) << position) as u32;
+                let result = (integer.data() & !inplace_mask) | shifted_val;
                 let tag = if inst.opcode == op::CHAR_DPB {
                     DataType::Character
                 } else {
@@ -1217,11 +1302,11 @@ impl IvoryCpu {
             op::AREF_1 => {
                 let index = self.read_operand(inst, bus).data();
                 let array_word = self.pop_stack(bus);
-                if array_word.tag() != DataType::Array && array_word.tag() != DataType::String && array_word.tag() != DataType::Locative {
-                    return Err(format!("AREF_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
-                }
-                let header = bus.read_word(Address(array_word.data()));
-                if header.tag() == DataType::HeaderI {
+                if array_word.tag() == DataType::Array || array_word.tag() == DataType::String {
+                    let header = bus.read_word(Address(array_word.data()));
+                    if header.tag() != DataType::HeaderI {
+                        return Err(format!("AREF_1 invalid array header: got {:?}", header.tag()));
+                    }
                     let length = header.data() & 0x7FFF;
                     let packing = (header.data() >> 27) & 0x7;
                     let elem_type = (header.data() >> 30) & 0x3;
@@ -1253,10 +1338,12 @@ impl IvoryCpu {
                         };
                         self.push_stack(bus, elem_word);
                     }
-                } else {
-                    let elem_addr = Address(array_word.data() + 1 + index);
+                } else if array_word.tag() == DataType::Locative {
+                    let elem_addr = Self::resolve_target_address(array_word.data() + index);
                     let elem = bus.read_word(elem_addr);
                     self.push_stack(bus, elem);
+                } else {
+                    return Err(format!("AREF_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
                 }
             }
 
@@ -1264,13 +1351,14 @@ impl IvoryCpu {
                 let index = self.read_operand(inst, bus).data();
                 let array_word = self.pop_stack(bus);
                 let new_val = self.pop_stack(bus);
-                if array_word.tag() != DataType::Array && array_word.tag() != DataType::String && array_word.tag() != DataType::Locative {
-                    return Err(format!("ASET_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
-                }
-                let header = bus.read_word(Address(array_word.data()));
-                if header.tag() == DataType::HeaderI {
+                if array_word.tag() == DataType::Array || array_word.tag() == DataType::String {
+                    let header = bus.read_word(Address(array_word.data()));
+                    if header.tag() != DataType::HeaderI {
+                        return Err(format!("ASET_1 invalid array header: got {:?}", header.tag()));
+                    }
                     let length = header.data() & 0x7FFF;
                     let packing = (header.data() >> 27) & 0x7;
+                    let elem_type = (header.data() >> 30) & 0x3;
                     if index >= length {
                         return Err(format!("Subscript bounds error: index {} >= length {}", index, length));
                     }
@@ -1282,25 +1370,36 @@ impl IvoryCpu {
                         let elem_size = 32 >> packing;
                         let shift = (index & ((1 << packing) - 1)) * elem_size;
                         let mask = (1u32 << elem_size) - 1;
+                        let val_bits = if elem_type == 2 {
+                            if new_val.tag() == DataType::Nil || (new_val.tag() == DataType::Fixnum && new_val.data() == 0) {
+                                0
+                            } else {
+                                1
+                            }
+                        } else {
+                            new_val.data() & mask
+                        };
                         let addr = Address(array_word.data() + 1 + word_index);
                         let old_word = bus.read_word(addr);
-                        let updated = (old_word.data() & !(mask << shift)) | ((new_val.data() & mask) << shift);
+                        let updated = (old_word.data() & !(mask << shift)) | ((val_bits & mask) << shift);
                         bus.write_word(addr, Word::new(old_word.cdr(), old_word.tag(), updated));
                     }
-                } else {
-                    let elem_addr = Address(array_word.data() + 1 + index);
+                } else if array_word.tag() == DataType::Locative {
+                    let elem_addr = Self::resolve_target_address(array_word.data() + index);
                     bus.write_word(elem_addr, new_val);
+                } else {
+                    return Err(format!("ASET_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
                 }
             }
 
             op::ALOC_1 => {
                 let index = self.read_operand(inst, bus).data();
                 let array_word = self.pop_stack(bus);
-                if array_word.tag() != DataType::Array && array_word.tag() != DataType::String && array_word.tag() != DataType::Locative {
-                    return Err(format!("ALOC_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
-                }
-                let header = bus.read_word(Address(array_word.data()));
-                if header.tag() == DataType::HeaderI {
+                if array_word.tag() == DataType::Array || array_word.tag() == DataType::String {
+                    let header = bus.read_word(Address(array_word.data()));
+                    if header.tag() != DataType::HeaderI {
+                        return Err(format!("ALOC_1 invalid array header: got {:?}", header.tag()));
+                    }
                     let length = header.data() & 0x7FFF;
                     let packing = (header.data() >> 27) & 0x7;
                     let elem_type = (header.data() >> 30) & 0x3;
@@ -1310,8 +1409,13 @@ impl IvoryCpu {
                     if packing != 0 || elem_type != 3 {
                         return Err("ALOC_1: cannot take locative of non-object/packed array".to_string());
                     }
+                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, array_word.data() + 1 + index));
+                } else if array_word.tag() == DataType::Locative {
+                    let elem_addr = Self::resolve_target_address(array_word.data() + index);
+                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, elem_addr.as_u32()));
+                } else {
+                    return Err(format!("ALOC_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
                 }
-                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, array_word.data() + 1 + index));
             }
 
             op::ARRAY_LEADER => {

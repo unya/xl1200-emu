@@ -1,38 +1,19 @@
-# Task Assignment: Reviewer 1 — Milestone 1 Review
+## 2026-09-05T15:00:07Z
 
-## Identity & Scope
-- Working directory: `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_1`
-- Original Request path: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
-- Master Plan: `/home/pl/projects/ivory/PROJECT.md`
-- Worker M1 Handoff: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1_1/handoff.md`
-- Code modified: `/home/pl/projects/ivory/crates/xl1200-emu/src/cpu.rs`
-- E2E Test Readiness: `/home/pl/projects/ivory/TEST_READY.md`
+You are a Reviewer agent.
+Your working directory is: `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_1/`
+Authoritative requirements file: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` (You MUST read this file first before starting work).
+Project specification report: `/home/pl/projects/ivory/.agents/teamwork_preview_spec_miner_macro_inst/report.md`
+Worker handoff report: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1/handoff.md`
+Project root: `/home/pl/projects/ivory/`
 
-## Objectives
-1. Review the changes made to `crates/xl1200-emu/src/cpu.rs` by Worker M1 for correctness, completeness, robustness, and architectural fidelity.
-2. Verify:
-   - Fullword call instructions (`CallIndirect`, `CallCompiledEven`, `CallCompiledOdd`) advance sequentially in caller (`PC = current_pc.address + 1, Phase::Even`), preparing frame header and setting `reg::CONTINUATION` without branching on `CdrCode::Jump`.
-   - Authentic 2-word stack frame header (`FP+0`: Continuation, `FP+1`: Control Register) and dynamic frame restoration on `ReturnSingle` and `ReturnMultiple`.
-   - Strict NIL truthiness: only `DataType::Nil` (`0o24`) evaluates as false.
-   - Branch pop count matrix alignment with `ibranchcond`.
-3. Run tests: `nix develop --command cargo test --workspace`
-4. Run E2E tests: `nix develop --command cargo test --test e2e_fep_tests`
-5. Run cycle stepping verification: `nix develop --command cargo run --bin xl1200-emu -- -s 1000 --no-gui`
-6. Provide an explicit verdict in your handoff report: `APPROVE` or `REQUEST_CHANGES`.
-7. Write your report to `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_1/handoff.md`.
+## Objective
+Review the implementation of Milestone 1 (Extended Ivory Macroinstructions) in `crates/ivory-core/src/instruction.rs` and `crates/xl1200-emu/src/cpu.rs`, and the tests in `crates/xl1200-emu/tests/macroinstruction_tests.rs`.
 
-## 2026-09-05T02:18:09Z
-You are Reviewer 1 for Milestone 1. Your working directory is /home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_1/.
-You are an independent reviewer. Do NOT modify source code files.
+Review criteria:
+1. **Correctness & Architecture Conformance**: Do opcode numbers, operands, stack effects, and return values match `report.md` and OpenGenera ground truth?
+2. **Completeness**: Are all 19 macroinstructions implemented (`LDB`, `DPB`, `CHAR_LDB`, `CHAR_DPB`, `AREF_1`, `ASET_1`, `ALOC_1`, `SETUP_1D_ARRAY`, `ARRAY_LEADER`, `STORE_ARRAY_LEADER`, `ALOC_LEADER`, `RETURN_MULTIPLE`, `FINISH_CALL_N`, `FINISH_CALL_N_APPLY`, `FLOOR`, `CEILING`, `TRUNCATE`, `ROUND`, `RATIONAL_QUOTIENT`)?
+3. **Robustness & Side-Effects**: Are stack pointers and frame pointers maintained correctly? Do bounds checks and type validations prevent memory corruption or panic?
+4. **Verification**: Run `nix develop --command cargo test --workspace` and check build results.
 
-CRITICAL INSTRUCTIONS:
-1. First read the original user request at `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` and repository guidelines at `/home/pl/projects/ivory/AGENTS.md`.
-2. Read your task assignment at `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_1/DISPATCH.md`, the master plan at `/home/pl/projects/ivory/PROJECT.md`, and the Worker M1 handoff at `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1_1/handoff.md`.
-3. Review changes in `crates/xl1200-emu/src/cpu.rs`.
-4. Run verification tests:
-   - `nix develop --command cargo test --workspace`
-   - `nix develop --command cargo test --test e2e_fep_tests`
-   - `nix develop --command cargo run --bin xl1200-emu -- -s 1000 --no-gui`
-5. State an explicit verdict (`APPROVE` or `REQUEST_CHANGES`) in `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_1/handoff.md`.
-6. Send a completion message when done.
-
+Deliver a verdict of **APPROVE** or **REQUEST_CHANGES** in your `handoff.md` and notify parent.

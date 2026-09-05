@@ -325,10 +325,18 @@ fn test_setup_1d_array_contract() {
     assert_eq!(w_arr.data(), arr_addr.as_u32());
     assert_eq!(w_arr.tag(), DataType::Array);
 
-    // Non-array object (e.g. List) traps error
+    // Non-array object (e.g. List, Fixnum, Symbol) traps error
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::List, arr_addr.as_u32()));
     let res = cpu.execute_instruction(setup_inst, Pc::default(), &mut bus);
     assert!(res.is_err(), "SETUP_1D_ARRAY must reject List operand");
+
+    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 12345));
+    let res = cpu.execute_instruction(setup_inst, Pc::default(), &mut bus);
+    assert!(res.is_err(), "SETUP_1D_ARRAY must reject Fixnum operand");
+
+    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Symbol, 0x5000));
+    let res = cpu.execute_instruction(setup_inst, Pc::default(), &mut bus);
+    assert!(res.is_err(), "SETUP_1D_ARRAY must reject Symbol operand");
 }
 
 #[test]
@@ -412,7 +420,10 @@ fn test_return_multiple_disposition_matrix() {
     let ret_mult = HalfwordInstruction::from_raw(((op::RETURN_MULTIPLE as u32) << 10) | 3);
     cpu.execute_instruction(ret_mult, cpu.state.pc, &mut bus).unwrap();
 
-    assert_eq!(cpu.state.sp, initial_sp + 3);
+    assert_eq!(cpu.state.sp, initial_sp + 4);
+    let count_val = cpu.pop_stack(&mut bus);
+    assert_eq!(count_val.tag(), DataType::Fixnum);
+    assert_eq!(count_val.data(), 3);
     assert_eq!(cpu.pop_stack(&mut bus).data(), 30);
     assert_eq!(cpu.pop_stack(&mut bus).data(), 20);
     assert_eq!(cpu.pop_stack(&mut bus).data(), 10);
@@ -431,6 +442,25 @@ fn test_return_multiple_disposition_matrix() {
     assert_eq!(cpu.state.sp, initial_sp + 1);
     let ret_word = cpu.pop_stack(&mut bus);
     assert_eq!(ret_word.tag(), DataType::Nil, "RETURN_MULTIPLE(0) with val_disp=1 must push NIL");
+
+    // Case 2b: Value disposition (val_disp = 1), returning 3 values -> pushes only V0 (100)
+    cpu.state.pc = caller_pc;
+    bus.write_word_ram(caller_pc.address, Word::new(CdrCode::Next, DataType::CallCompiledEven, call_target.as_u32()));
+    cpu.step(&mut bus).unwrap();
+
+    let finish_val2 = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 0);
+    cpu.execute_instruction(finish_val2, cpu.state.pc, &mut bus).unwrap();
+
+    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 100));
+    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 200));
+    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 300));
+
+    let ret_three = HalfwordInstruction::from_raw(((op::RETURN_MULTIPLE as u32) << 10) | 3);
+    cpu.execute_instruction(ret_three, cpu.state.pc, &mut bus).unwrap();
+
+    assert_eq!(cpu.state.sp, initial_sp + 1);
+    let ret_word2 = cpu.pop_stack(&mut bus);
+    assert_eq!(ret_word2.data(), 100, "RETURN_MULTIPLE(3) with val_disp=1 must push only V0");
 
     // Case 3: Effect disposition (val_disp = 0), returning 3 values -> discards all
     cpu.state.pc = caller_pc;

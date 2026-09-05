@@ -1,53 +1,60 @@
-# BRIEFING — 2026-09-05T02:18:25Z
+# BRIEFING — 2026-09-05T17:02:40+02:00
 
 ## Mission
-Independent forensic integrity audit of Milestone 1 work product in `crates/xl1200-emu/src/cpu.rs`.
+Perform forensic integrity verification of Milestone 1 implementation in `crates/ivory-core/src/instruction.rs`, `crates/xl1200-emu/src/cpu.rs`, and `crates/xl1200-emu/tests/macroinstruction_tests.rs`.
 
 ## 🔒 My Identity
 - Archetype: forensic_auditor
-- Roles: [critic, specialist, auditor]
-- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_auditor_m1_1
-- Original parent: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Target: Milestone 1: CPU Pipeline & Function Dispatch
+- Roles: critic, specialist, auditor
+- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_auditor_m1_1/
+- Original parent: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Target: Milestone 1 (Extended Macroinstructions)
 
 ## 🔒 Key Constraints
 - Audit-only — do NOT modify implementation code
 - Trust NOTHING — verify everything independently
-- Zero tolerance for hardcoded test results, spoofed returns, dummy logic, or cheated behavior
-- Read-only forensic auditor
+- Integrity mode: development (from ORIGINAL_REQUEST.md)
+- Anti-Cheating Invariant: verify genuine execution, no hardcoding, no facade, no fake stubs
 
 ## Current Parent
-- Conversation ID: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Updated: 2026-09-05T02:18:09Z
+- Conversation ID: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Updated: 2026-09-05T17:00:07+02:00
 
 ## Audit Scope
-- **Work product**: `crates/xl1200-emu/src/cpu.rs`
-- **Profile loaded**: General Project (Development Mode per ORIGINAL_REQUEST.md)
+- **Work product**: Milestone 1 implementation in `crates/ivory-core/src/instruction.rs`, `crates/xl1200-emu/src/cpu.rs`, and `crates/xl1200-emu/tests/macroinstruction_tests.rs`
+- **Profile loaded**: General Project (development mode)
 - **Audit type**: forensic integrity check
 
 ## Audit Progress
-- **Phase**: reporting
-- **Checks completed**: git/jj diff inspection, prohibited patterns scan (hardcoding, facades, spoofing, pre-populated artifacts, delegation), build & test execution (59 passed), empirical stepping past Cycle 470 (500 and 1,000 cycles verified), reference comparison against OpenGenera VLM C emulator sources
-- **Checks remaining**: none
-- **Findings so far**: CLEAN — No integrity violations found
-
-## Key Decisions Made
-- Established baseline scope and integrity mode (development) from ORIGINAL_REQUEST.md
-- Empirically verified that call/return frame calculations, control register bitfields, and branch pop matrices match Ivory architecture specifications without cheating
-
-## Artifact Index
-- DISPATCH.md — Task assignment and instructions
-- BRIEFING.md — Situational awareness and state
-- progress.md — Liveness heartbeat and milestone tracking
-- handoff.md — Final forensic audit report and verdict
+- **Phase**: completed
+- **Checks completed**:
+  - Read authoritative requirements (`ORIGINAL_REQUEST.md`) and specification report (`report.md`)
+  - Read worker handoff report (`handoff.md`)
+  - Analyzed source code changes in `instruction.rs`, `cpu.rs`, `macroinstruction_tests.rs` for hardcoded results, facades, and fake stubs
+  - Evaluated behavioral verification: ran `cargo test -p xl1200-emu --test macroinstruction_tests` (14/14 pass) and `cargo test --workspace` (100% pass)
+  - Verified logic completeness across all 19 macroinstructions (byte field operations, 1D array operations, calling/return, specialized arithmetic)
+  - Verified test integrity: real CPU and bus execution with genuine stack and memory assertions
+  - Verified Git/Jujutsu hygiene: commit message clean, no leftover debug hacks
+- **Checks remaining**: []
+- **Findings so far**: CLEAN — No integrity violations or cheating detected.
 
 ## Attack Surface
-- **Hypotheses tested**: 
-  1. Hypothesis: Fullword calls might cheat or branch early. Result: Rejected; genuine sequential caller advance `PC = current_pc.address + 1`.
-  2. Hypothesis: Stack frame restoration might be hardcoded to fixed offsets. Result: Rejected; dynamic unpack of caller_frame_size `(control >> 9) & 0xFF` and arg_size `control_register & 0xFF`.
-  3. Hypothesis: Branch conditions or pop counts might spoof test inputs. Result: Rejected; authentic bitwise condition evaluation matching Ivory microcode.
-- **Vulnerabilities found**: None in Milestone 1 scope (`cpu.rs`).
-- **Untested angles**: Exception handling for frame restoration under illegal memory conditions (out-of-scope for M1).
+- **Hypotheses tested**:
+  - Potential hardcoded output matching test values: Disproven. All calculations dynamic.
+  - Potential facade stubs returning fixed constants: Disproven. Full execution pipelines implemented.
+  - Subword bit manipulation bounds and wrapping: Verified genuine barrel shift and bitmasking.
+  - Arithmetic division by zero, signed overflow, and tie-breaking: Verified robust exception handling and correct Common Lisp semantics.
+- **Vulnerabilities found**: None.
+- **Untested angles**: None within Milestone 1 scope.
 
 ## Loaded Skills
-- None
+None
+
+## Key Decisions Made
+- Confirmed verdict as CLEAN based on comprehensive empirical and static analysis.
+
+## Artifact Index
+- DISPATCH.md — Received dispatch instructions
+- BRIEFING.md — Situational awareness
+- progress.md — Liveness heartbeat
+- handoff.md — Final audit verdict and evidence

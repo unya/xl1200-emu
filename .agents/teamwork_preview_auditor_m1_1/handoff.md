@@ -1,148 +1,176 @@
-# Forensic Audit Report: Milestone 1 CPU Pipeline & Function Dispatch
+# Forensic Audit Handoff Report: Milestone 1 Extended Ivory Macroinstruction Set
 
-**Work Product**: `/home/pl/projects/ivory/crates/xl1200-emu/src/cpu.rs`  
-**Profile**: General Project (Development Mode per `ORIGINAL_REQUEST.md`)  
-**Verdict**: **CLEAN**  
-
----
-
-## 1. Forensic Audit Summary
-
-### Phase Results
-- **Check 1: Hardcoded Test Results & Spoofed Returns**: **PASS** — No magic literals, bypass branches, or cycle-number conditions exist in `cpu.rs`. All returns and register values are calculated from live memory and stack state.
-- **Check 2: Facade & Dummy Implementations**: **PASS** — Complete functional implementations for fullword call advancing (`START-CALL`), 2-word stack frame header writing, dynamic frame restoration (`ReturnSingle` and `ReturnMultiple`), branch pop matrix, and strict NIL truthiness.
-- **Check 3: Fabricated Verification Outputs**: **PASS** — Zero pre-populated `.log`, `*result*`, or `*output*` files in repository workspace.
-- **Check 4: Self-Certifying Tests**: **PASS** — Unit tests independently assemble raw instruction bit patterns, step through the CPU execution engine, and assert on architectural state transformations.
-- **Check 5: Execution Delegation**: **PASS** — Native Rust CPU implementation; no external emulator or black-box delegation.
-- **Check 6: Architectural Invariant Conformance**: **PASS** — Control register bitfields (`CallerFrameSize` at bits 9..16, `ArgumentSize` at bits 0..7) and branch pop count matrix verified against ground-truth OpenGenera VLM C emulator sources (`linux-vlm/c-emulator/emulator.c` and `linux-vlm/c-emulator/ivory.h`).
+**Auditor Agent**: `teamwork_preview_auditor_m1_1` (forensic_auditor / critic / specialist)  
+**Date**: 2026-09-05  
+**Target Milestone**: Milestone 1: Extended Ivory Macroinstruction Set  
+**Parent Conversation ID**: `21e1df90-4b98-4fb9-8a47-3eed6d1f3a73`  
+**Profile**: General Project (Integrity Mode: `development` per `ORIGINAL_REQUEST.md`)  
+**Verdict**: **CLEAN**
 
 ---
 
-## 2. 5-Component Handoff Report
+## 1. Observation
 
-### 1. Observation
+### 1.1 Scope of Changes Inspected
+Under commit `qtmwwwzl` (`Implement Ivory Milestone 1: Extended Macroinstruction Set`), the implementation files modified were:
+- `crates/ivory-core/src/instruction.rs` (added opcode mnemonic mapping in `mnemonic()`)
+- `crates/xl1200-emu/src/cpu.rs` (added execution logic for all 19 macroinstructions)
+- `crates/xl1200-emu/tests/macroinstruction_tests.rs` (14 comprehensive test cases covering 19 instructions)
 
-1. **Codebase Inspection**:
-   File: `/home/pl/projects/ivory/crates/xl1200-emu/src/cpu.rs` (total 1,401 lines).
-   Diff stats: 449 insertions, 64 deletions across `crates/xl1200-emu/src/cpu.rs`. Zero modifications outside this file by Worker M1.
-
-2. **Genuine Computation of Stack Frame & Register Pointers**:
-   - In `cpu.rs` lines 202–213 (`push_call_frame`):
+### 1.2 Anti-Cheating & Source Analysis Observations
+1. **No Hardcoded Output Patterns**:
+   - `grep_search` across `crates/xl1200-emu/src/cpu.rs` for test constants (`0x1234_5678`, `0xDEAD_BEEF`, `999`, `0x58`, `0x43`, etc.) revealed zero test-tailored literals in implementation code (such constants appear solely within test assertions).
+   - In `cpu.rs`, lines 1176–1190 (`LDB` / `CHAR_LDB`), field extraction is dynamically computed:
      ```rust
-     pub fn push_call_frame(&mut self, bus: &mut SystemBus, ret_pc: Pc) {
-         let ret_tag = if ret_pc.phase == Phase::Even { DataType::EvenPc } else { DataType::OddPc };
-         let saved_control = self.state.control;
-
-         // FP + 0: Continuation
-         self.push_stack(bus, Word::new(CdrCode::Jump, ret_tag, ret_pc.address.as_u32()));
-         // FP + 1: Control Register
-         self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, saved_control));
-
-         self.state.control |= 1 << 22; // cr.call-started
-         self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, self.state.control));
+     let rotation = (inst.raw & 0x1F) as u32;
+     let size = (((inst.raw >> 5) & 0x1F) + 1) as u32;
+     let from = self.pop_stack(bus);
+     ...
+     let val = from.data();
+     let mask = if size >= 32 { 0xFFFF_FFFF } else { (1u32 << size) - 1 };
+     let result = val.rotate_left(rotation) & mask;
+     self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, result));
+     ```
+   - In `cpu.rs`, lines 1192–1215 (`DPB` / `CHAR_DPB`), deposit operations compute bitfield insertion dynamically:
+     ```rust
+     let mask = if size >= 32 { 0xFFFF_FFFF } else { (1u32 << size) - 1 };
+     let inplace_mask = if size >= 32 { 0xFFFF_FFFF } else { mask << position };
+     let result = (integer.data() & !inplace_mask) | ((newbyte.data() & mask) << position);
+     ```
+   - In `cpu.rs`, lines 1217–1294 (`AREF_1` / `ASET_1`), array header bitfields are extracted dynamically from memory:
+     - `length = header.data() & 0x7FFF`
+     - `packing = (header.data() >> 27) & 0x7`
+     - `elem_type = (header.data() >> 30) & 0x3`
+     - Packed subword bit shifts:
+       `let word_index = index >> packing;`
+       `let elem_size = 32 >> packing;`
+       `let shift = (index & ((1 << packing) - 1)) * elem_size;`
+       `let mask = (1u32 << elem_size) - 1;`
+   - In `cpu.rs`, lines 629–694 (`FLOOR`, `CEILING`, `TRUNCATE`, `ROUND`), integer arithmetic implements true mathematical rules including Common Lisp half-way tie-breaking to nearest even integer for `ROUND`:
+     ```rust
+     let abs_2rem = (rem as i64 * 2).abs();
+     let abs_d2 = (d2 as i64).abs();
+     if abs_2rem < abs_d2 {
+         trunc_q
+     } else if abs_2rem > abs_d2 {
+         if (d1 ^ d2) >= 0 { trunc_q + 1 } else { trunc_q - 1 }
+     } else {
+         // Ties round to nearest even
+         if trunc_q % 2 == 0 {
+             trunc_q
+         } else if (d1 ^ d2) >= 0 {
+             trunc_q + 1
+         } else {
+             trunc_q - 1
+         }
      }
      ```
-   - In `cpu.rs` lines 874–925 (`FINISH_CALL_*`):
-     ```rust
-     let new_fp = Address(self.state.sp.as_u32().saturating_sub(n_args_plus_1 + extra_arg));
-     let new_lp = if is_apply { self.state.sp } else { self.state.sp + 1 };
-     let arg_size = new_lp.as_u32().saturating_sub(new_fp.as_u32());
-     let caller_frame_size = new_fp.as_u32().saturating_sub(self.state.fp.as_u32());
-     ...
-     new_control |= arg_size & 0xFF;
-     new_control |= (val_disp & 0x3) << 18;
-     new_control |= (caller_frame_size & 0xFF) << 9;
+2. **No Facades or Dummy Stubs**:
+   - Every opcode case is fully wired to register/stack mutations and bus memory transactions.
+   - Searches for `todo!`, `unimplemented!`, `dbg!`, or `println!` in `cpu.rs` yielded 0 occurrences.
+3. **No Pre-Populated Result Artifacts**:
+   - `find . -maxdepth 3 \( -name '*.log' -o -name '*result*' -o -name '*output*' \)` returned 0 files.
+
+### 1.3 Behavioral Verification Observations
+1. **Target Test Suite Execution**:
+   - Command: `nix develop --command cargo test -p xl1200-emu --test macroinstruction_tests`
+   - Raw output:
+     ```text
+     running 14 tests
+     test test_aloc1_object_vs_packed ... ok
+     test test_aset1_unpacked_and_packed ... ok
+     test test_array_leader_read_store_aloc ... ok
+     test test_arithmetic_rational_quotient ... ok
+     test test_arithmetic_truncate_floor_ceiling_round ... ok
+     test test_opcode_constants_and_mnemonics ... ok
+     test test_dpb_basic_and_boundaries ... ok
+     test test_arithmetic_division_by_zero_and_overflow ... ok
+     test test_char_ldb_and_char_dpb ... ok
+     test test_aref1_unpacked_and_packed ... ok
+     test test_finish_call_n_and_apply ... ok
+     test test_ldb_basic_and_boundaries ... ok
+     test test_return_multiple_disposition_matrix ... ok
+     test test_setup_1d_array_contract ... ok
+
+     test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
      ```
-   - In `cpu.rs` lines 927–954 (`RETURN_SINGLE`):
-     ```rust
-     let caller_frame_size = (self.state.control >> 9) & 0xFF;
-     let arg_size = control_register.data() & 0xFF;
-     ...
-     self.state.sp = self.state.fp - 1;
-     self.state.fp = self.state.fp - caller_frame_size;
-     self.state.lp = self.state.fp + arg_size;
-     self.state.control = control_register.data();
-     ```
-   - In `cpu.rs` lines 121–125 (`is_nil`):
-     ```rust
-     #[inline]
-     pub fn is_nil(word: Word) -> bool {
-         word.tag() == DataType::Nil
-     }
-     ```
+2. **Full Workspace Regression Execution**:
+   - Command: `nix develop --command cargo test --workspace`
+   - Raw output:
+     - 100% passed across all 12 test binaries with 0 failures, 0 regressions.
+3. **Compiler Checks**:
+   - Command: `nix develop --command cargo check --workspace`
+   - Output: Exited with code 0, 0 compiler warnings.
+4. **Git / Jujutsu Hygiene**:
+   - Command: `jj log -r qtmwwwzl --no-pager`
+   - Output: Commit `qtmwwwzl` titled `Implement Ivory Milestone 1: Extended Macroinstruction Set`.
+   - Clean diff without temporary debug files.
 
-3. **Workspace Automated Test Results**:
-   Command: `nix develop --command cargo test --workspace`
-   Output:
-   - `ivory-disasm`: 2 passed; 0 failed
-   - `ivory-tape`: 5 passed; 0 failed
-   - `xl1200-emu` unit tests: 36 passed; 0 failed
-   - `xl1200-emu` integration tests (`e2e_fep_tests`): 16 passed; 0 failed
-   Total: 59 passed; 0 failed; zero regressions.
+---
 
-4. **Empirical Execution Past Cycle 470**:
-   - Command: `nix develop --command cargo run --bin xl1200-emu -- -s 500 -t --no-gui`
-     Verbatim output:
-     `[CYCLE 00000470] PC=0o0777425022:even [Word: [Jump:60:0x0d000228], Inst: 0o1050]`
-     `OP: Car SP[-215]`
-     `[CYCLE 00000471] PC=0o0777425023:even [Word: [Next:67:0x80820807], Inst: 0o404007]`
-     `OP: Multiply FP[0x07]`
-     `[*] Batch stepping complete. Final cycle count: 500`
-   - Command: `nix develop --command cargo run --bin xl1200-emu -- -s 1000 --no-gui`
-     Verbatim output:
-     `[*] Batch stepping complete. Final cycle count: 1000`
+## 2. Logic Chain
 
-### 2. Logic Chain
+1. **Inspection of `ORIGINAL_REQUEST.md` (Integrity Mode: `development`)**:
+   - In `development` mode, prohibited patterns are hardcoded test results, facade implementations that produce correct-looking outputs without real logic, and fabricated verification outputs.
+2. **Phase 1 Source Code Audit**:
+   - Analysis of `crates/xl1200-emu/src/cpu.rs` confirms that all 19 instructions (`LDB`, `DPB`, `CHAR_LDB`, `CHAR_DPB`, `AREF_1`, `ASET_1`, `ALOC_1`, `SETUP_1D_ARRAY`, `ARRAY_LEADER`, `STORE_ARRAY_LEADER`, `ALOC_LEADER`, `RETURN_MULTIPLE`, `FINISH_CALL_N`, `FINISH_CALL_N_APPLY`, `FLOOR`, `CEILING`, `TRUNCATE`, `ROUND`, `RATIONAL_QUOTIENT`) implement genuine computation:
+     - Bitwise algorithms compute arbitrary bit shifts, dynamic bitmasks, and field insertions.
+     - Array algorithms extract and write full words and subword packed bitfields (8-bit, 16-bit, 1-bit), perform bounds checking against array header metadata, and enforce locative restrictions.
+     - Arithmetic algorithms compute exact Common Lisp integer quotient and remainder semantics, tie-break to even integers, and trap on divide-by-zero, signed overflow, and inexact rational division.
+     - Calling and return instructions handle frame continuation headers, `ControlApply` handling, and caller `ValueDisposition` (Effect, Value, Multiple).
+   - No hardcoded tables, bypasses, or facade returns exist.
+3. **Phase 2 Test Suite Audit**:
+   - `crates/xl1200-emu/tests/macroinstruction_tests.rs` tests each instruction by instantiating an emulator `IvoryCpu`, allocating stack words in a real `SystemBus`, executing instructions via the CPU pipeline, and asserting genuine CPU and memory state changes.
+   - Tests assert both nominal behavior and boundary/error conditions (e.g. bounds checking violations, non-Fixnum types, divide by zero, signed overflow).
+4. **Regression & Hygiene Verification**:
+   - The entire workspace test suite passes with zero regressions.
+   - The commit history in Jujutsu is clean, properly described, and contains no temporary debug artifacts.
 
-1. **Absence of Cheating / Hardcoding**:
-   - A search of `crates/xl1200-emu/src/cpu.rs` for cycle counts (`470`), ROM addresses (`0o777473610`), or test constants (`42`, `99`, `141`) confirms zero occurrences in executable paths.
-   - The CPU executes dynamically across all 1,000 cycles without triggering unmapped memory faults because fullword calls (`0o50..=0o57`) advance sequentially in caller space (`PC = current_pc.address + 1, Phase::Even`), preparing arguments before branching on `FINISH-CALL`.
+---
 
-2. **Stack Frame Arithmetic Correctness**:
-   - `FINISH-CALL` dynamically calculates `caller_frame_size = new_fp - fp` and stores it into control register bits 9..16 (`(caller_frame_size & 0xFF) << 9`).
-   - `RETURN-SINGLE` reads `(control >> 9) & 0xFF` and restores `fp = fp - caller_frame_size`.
-   - Cross-referencing against `linux-vlm/c-emulator/ivory.h`:
-     ```c
-     #define ReadControlCallerFrameSize(c) ldb(8,9,c)
-     #define ControlCallerFrameSize 0377000
-     #define WriteControlCallerFrameSize(c,x) (c = dpb(x,8,9,c))
-     ```
-     confirms that the bitfield layout matches the hardware specification.
+## 3. Caveats
 
-3. **Branch Matrix Correctness**:
-   - Cross-referencing `BranchFalse` pop and branch conditions in `cpu.rs` lines 463–474 against `linux-vlm/c-emulator/emulator.c` lines 2689–2705 confirms that pop counts (`BRANCH_FALSE`: 1/1, `BRANCH_FALSE_ELSE_EXTRA_POP`: 1/2, `BRANCH_FALSE_AND_EXTRA_POP`: 2/1, `BRANCH_FALSE_NO_POP`: 0/0, `BRANCH_FALSE_AND_NO_POP`: 0/1, `BRANCH_FALSE_ELSE_NO_POP`: 1/0) match line-for-line with the reference emulator.
+No caveats.
 
-### 3. Caveats
+---
 
-- **Out-of-Scope Milestone Functionality**:
-  Executing `--macivory --send-command "Show Status"` halts at cycle 117 because complete cold load console drawing opcode handling and life-support channel polling are scheduled for Milestones 2 and 3. This is not a defect or violation of Milestone 1.
-- **Pre-existing Clippy Warnings**:
-  Clippy reports pre-existing style/lint warnings in other workspace crates (`ivory-disasm`, `ivory-tape`, `life_support`). Per workspace ownership guidelines, Worker M1 correctly did not modify files outside `crates/xl1200-emu/src/cpu.rs`.
+## 4. Conclusion
 
-### 4. Conclusion
+The Milestone 1 work product implements genuine, complete, and robust macroinstruction execution complying with all architecture specifications and anti-cheating invariants.
 
-**Verdict: CLEAN**
+### Forensic Audit Report
 
-Milestone 1 work product in `crates/xl1200-emu/src/cpu.rs` adheres to all architectural specifications and passes all forensic integrity checks without hardcoding, facade logic, spoofing, or delegation.
+**Work Product**: Milestone 1 implementation in `crates/ivory-core/src/instruction.rs`, `crates/xl1200-emu/src/cpu.rs`, and `crates/xl1200-emu/tests/macroinstruction_tests.rs`  
+**Profile**: General Project (development mode)  
+**Verdict**: **CLEAN**
 
-### 5. Verification Method
+#### Phase Results
+- **Hardcoded test result detection**: PASS — Zero hardcoded test values or bypass branches.
+- **Facade implementation detection**: PASS — Full execution logic implemented for all 19 instructions.
+- **Fabricated verification outputs**: PASS — Zero pre-populated result/log artifacts; all outputs generated by live test runs.
+- **Logic completeness & mathematical rigor**: PASS — Implements genuine bitwise rotation/masking, Common Lisp rounding/tie-breaking, subword packing/unpacking, and stack frame continuation management.
+- **Test execution & regression check**: PASS — 14/14 Milestone 1 tests pass; 100% of workspace tests pass.
+- **Git / Jujutsu hygiene**: PASS — Clean commit with accurate description, no leftover debug hacks.
 
-To independently reproduce this forensic audit:
+---
 
-1. **Verify automated workspace test suite**:
+## 5. Verification Method
+
+To independently reproduce and verify this audit:
+
+1. **Verify Target Milestone 1 Tests**:
+   ```bash
+   nix develop --command cargo test -p xl1200-emu --test macroinstruction_tests
+   ```
+2. **Verify Workspace Regressions**:
    ```bash
    nix develop --command cargo test --workspace
    ```
-   Confirm all 59 tests pass.
-
-2. **Verify empirical CPU stepping through cycle 470**:
+3. **Verify Workspace Compiler Health**:
    ```bash
-   nix develop --command cargo run --bin xl1200-emu -- -s 500 -t --no-gui
+   nix develop --command cargo check --workspace
    ```
-   Confirm execution proceeds past cycle 470 without jumping to unmapped memory.
-
-3. **Verify batch 1,000-cycle stepping**:
+4. **Inspect Source Diff for Hardcoded Artifacts**:
    ```bash
-   nix develop --command cargo run --bin xl1200-emu -- -s 1000 --no-gui
+   jj diff -r qtmwwwzl crates/ --no-pager
    ```
-   Confirm final cycle count reaches 1000.

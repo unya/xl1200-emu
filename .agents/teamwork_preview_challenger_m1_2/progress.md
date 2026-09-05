@@ -1,16 +1,17 @@
-# Progress — Challenger 2 Milestone 1
+# Progress Log
 
-Last visited: 2026-09-05T02:23:45Z
+**Last visited**: 2026-09-05T15:05:00Z
 
-- [x] Initialized BRIEFING.md and DISPATCH.md
-- [x] Inspected `crates/xl1200-emu/src/cpu.rs` and relevant ground truth docs (`linux-vlm/`, `og2/`)
-- [x] Run automated tests (`nix develop --command cargo test --workspace`): FAILED (5 test failures in `m1_adversarial_tests`)
-- [x] Run CLI cycle stepping (`nix develop --command cargo run --bin xl1200-emu -- --macivory -s 1000 -t --no-gui`): FAILED (CPU halted at cycle 116)
-- [x] Designed and executed adversarial stress tests for CPU stepping and call frame mechanics in `m1_adversarial_tests.rs`:
-  - Fullword calls without `CdrCode::Jump`: verified sequential advancing
-  - Continuation register corruption on nested returns: reproduced in `test_challenger2_nested_return_multiple_continuation_corruption`, `test_reproduce_nested_call_depth_2`, `test_adversarial_deep_nested_calls_10_levels`
-  - ValueDisposition::Effect disregard: reproduced in `test_challenger2_value_disposition_effect_discards_return_value`
-  - Argument count entry dispatch hardcoding (`supplied = 0`): reproduced in `test_challenger2_entry_rest_argument_count_dispatch`
-  - Stack underflow wrapping around without bounds check: reproduced in `test_challenger2_return_single_fp_underflow_wrapping`
-- [/] Synthesize findings into handoff report with explicit verdict (`REJECT`)
-- [ ] Send completion message to parent
+- [x] Initialized workspace and briefing
+- [x] Read authoritative requirements (`ORIGINAL_REQUEST.md`), spec miner report (`report.md`), and worker handoff report (`handoff.md`)
+- [x] Inspect implementation code in `cpu.rs` and existing test coverage in `macroinstruction_tests.rs`
+- [x] Formulate empirical challenge test plan covering all required adversarial areas
+- [x] Implement adversarial test harness in `crates/xl1200-emu/tests/m1_macro_inst_challenger_tests.rs`
+- [x] Execute tests via `nix develop --command cargo test`
+- [x] Uncovered 4 major bugs empirically:
+  1. `ReturnMultiple` under `ValueDispositionValue` pushes all $N$ values instead of pruning to exactly 1 value ($V_0$), causing stack leaks.
+  2. `ReturnMultiple` under `ValueDispositionMultiple` fails to push `Fixnum N` (count) onto TOS, breaking `TakeValues` and multiple-value binding.
+  3. `Setup1DArray` only rejects `DataType::List`, failing to validate operand as an array (`Fixnum`, `Symbol`, `Character`, `Nil` mistakenly accepted).
+  4. `Aset1` on Boolean array (`elem_type == 2`) takes `new_val.data() & 1` instead of evaluating Lisp truthiness, storing `0` (false) when given Symbol `T`.
+- [ ] Compile handoff.md with 5-component report and verdict REJECT
+- [ ] Send notification and verdict to parent

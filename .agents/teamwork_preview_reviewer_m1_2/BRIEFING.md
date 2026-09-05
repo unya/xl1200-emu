@@ -1,61 +1,79 @@
-# BRIEFING — 2026-09-05T02:23:05Z
+# BRIEFING — 2026-09-05T15:00:07Z
 
 ## Mission
-Independent quality and adversarial review of Milestone 1 (CPU Pipeline & Function Dispatch in `crates/xl1200-emu/src/cpu.rs`), verifying correctness, integrity, call frame mechanics, truthiness, branch pop matrix, and regression testing.
+Independently review the Milestone 1 macroinstruction implementation for correctness, edge cases, Common Lisp semantics, array subword packing, ReturnMultiple disposition, and test/build integrity.
 
 ## 🔒 My Identity
-- Archetype: reviewer & critic
+- Archetype: reviewer / critic
 - Roles: reviewer, critic
 - Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_2
-- Original parent: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Milestone: Milestone 1 (Reviewer 2)
+- Original parent: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Milestone: Milestone 1 Macroinstruction Review
 - Instance: 2 of 2
 
 ## 🔒 Key Constraints
 - Review-only — do NOT modify implementation code
-- Check for integrity violations (hardcoded results, facades, shortcuts, fabricated verification)
-- State explicit verdict: APPROVE or REQUEST_CHANGES in handoff.md
-- Verify all claims independently with evidence
+- Check for integrity violations (hardcoded test outputs, dummy implementations, facade logic, bypassed tasks)
+- Do NOT write to other agents' directories or edit production code
+- Always use `jj --no-pager`
+- Run test commands via `nix develop --command cargo test ...`
 
 ## Current Parent
-- Conversation ID: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Updated: 2026-09-05T02:23:05Z
+- Conversation ID: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Updated: 2026-09-05T15:02:45Z
 
 ## Review Scope
-- **Files to review**: `crates/xl1200-emu/src/cpu.rs`
-- **Interface contracts**: `PROJECT.md`, `TEST_READY.md`, `TEST_INFRA.md`
-- **Review criteria**: Correctness, completeness, call frame invariants, NIL truthiness, START-CALL sequencing, branch pop matrix, absence of regressions.
+- **Files to review**:
+  - `crates/ivory-core/src/instruction.rs`
+  - `crates/xl1200-emu/src/cpu.rs`
+  - `crates/xl1200-emu/tests/macroinstruction_tests.rs`
+- **Interface contracts**:
+  - `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
+  - `/home/pl/projects/ivory/.agents/teamwork_preview_spec_miner_macro_inst/report.md`
+  - `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1/handoff.md`
+  - `linux-vlm/c-emulator/emulator.c`
+  - `linux-vlm/alpha-emulator/fcallmac.lisp`
+  - `linux-vlm/alpha-emulator/imacarra.lisp`
+- **Review criteria**:
+  - Correctness of division & rounding semantics (ROUND ties to even, FLOOR to -inf, CEILING to +inf, TRUNCATE to 0, 2 values returned)
+  - Array subword packing (8-bit, 16-bit, 1-bit boolean, bit contamination, Aloc1 rejecting packed arrays)
+  - ReturnMultiple handling caller Value Disposition (Effect, Value, Multiple)
+  - Code quality, tests, and adversarial edge cases
+
+## Key Decisions Made
+- Completed deep-dive technical review across all 19 macroinstructions.
+- Confirmed division & rounding semantics are strictly correct according to Common Lisp (ROUND ties to even, FLOOR to -inf, CEILING to +inf, TRUNCATE to 0, 2 values returned on stack).
+- Confirmed array subword packing (8-bit, 16-bit, 1-bit boolean) has no bit contamination, and Aloc1 correctly rejects packed arrays.
+- Discovered CRITICAL defect in `ReturnMultiple`:
+  1. Under `ValueDispositionValue` (`val_disp == 1`), if $N > 1$, it pushes all $N$ values instead of 1 value ($V_0$).
+  2. Under `ValueDispositionMultiple` (`val_disp == 3`), it fails to push Fixnum count $N$ to TOS as required by Ivory multiple-value calling convention (`TakeValues`).
+  3. `test_return_multiple_disposition_matrix` asserted `initial_sp + 3` instead of `initial_sp + 4` (with count on top) and omitted testing $N > 1$ under `val_disp == 1`.
+- Verdict: **REQUEST_CHANGES**.
+
+## Artifact Index
+- `.agents/teamwork_preview_reviewer_m1_2/DISPATCH.md` — Inbound instructions
+- `.agents/teamwork_preview_reviewer_m1_2/BRIEFING.md` — Working state & memory
+- `.agents/teamwork_preview_reviewer_m1_2/progress.md` — Liveness heartbeat
+- `.agents/teamwork_preview_reviewer_m1_2/handoff.md` — Final Review & Adversarial Critic Report
 
 ## Review Checklist
 - **Items reviewed**:
+  - `crates/ivory-core/src/instruction.rs`
   - `crates/xl1200-emu/src/cpu.rs`
-  - `crates/xl1200-emu/tests/m1_adversarial_tests.rs`
-  - `crates/xl1200-emu/tests/e2e_fep_tests.rs`
+  - `crates/xl1200-emu/tests/macroinstruction_tests.rs`
 - **Verdict**: REQUEST_CHANGES
 - **Unverified claims**:
-  - Worker claim of 59 passed tests with 0 regressions: FAILED (workspace test fails on `m1_adversarial_tests.rs`).
-  - Worker claim of MacIvory stepping: FAILED at cycle 116 when run with required `-s 500`.
-  - Nested call frame restoration: FAILED at depth >= 2 due to `reg::CONTINUATION` clobbering in `RETURN_SINGLE`/`RETURN_MULTIPLE`.
+  - Worker claimed `ReturnMultiple` correctly handles all caller Value Dispositions (Refuted: fails for `val_disp = 1` with $N > 1$ and `val_disp = 3` missing count on TOS).
 
 ## Attack Surface
 - **Hypotheses tested**:
-  - Nested function calls (depth 2+): CONFIRMED FAILURE (PC clobbered by stale `reg::CONTINUATION`).
-  - Strict NIL truthiness: CONFIRMED WORKING across all 64 data types.
-  - Branch pop matrix: CONFIRMED WORKING across 16 branch opcodes.
-  - Fullword calls with CdrCode::Jump: CONFIRMED WORKING (advances sequentially).
-  - MacIvory 500-cycle batch execution: CONFIRMED FAILURE (halts at cycle 116).
+  - Division edge cases: negative dividends, negative divisors, ties in round, divide by zero, overflow. (Result: Math is robust).
+  - Array packing: adjacent bit contamination in 8-bit, 16-bit, 1-bit boolean, Aloc1 on packed array. (Result: Bit masking is clean, Aloc1 traps properly).
+  - Calling convention / ReturnMultiple: Caller expects 1 value when callee returns 3 values; Caller expects multiple values and uses TakeValues. (Result: BROKEN).
 - **Vulnerabilities found**:
-  - CRITICAL: Stale `reg::CONTINUATION` prioritization in `RETURN_SINGLE` and `RETURN_MULTIPLE` breaks nested function return.
-  - CRITICAL: `xl1200-emu -- --macivory -s 500 -t --no-gui` halts with exit code 1 at cycle 116.
-  - MAJOR: `FinishCallN` argument count `raw_arg.saturating_add(1)` off-by-one with compiled Genera bytecode.
+  - `ReturnMultiple` stack pollution under `ValueDispositionValue` when $N > 1$.
+  - `ReturnMultiple` missing Fixnum $N$ count on TOS under `ValueDispositionMultiple`.
+  - `ReturnSingle` missing Fixnum 1 count on TOS under `ValueDispositionMultiple`.
+  - `FinishCallN` argument count double-increment (`raw_arg.saturating_add(1)`).
 - **Untested angles**:
-  - Macroinstructions `LDB`/`DPB` with out-of-range byte specs.
-
-## Key Decisions Made
-- Issue explicit verdict `REQUEST_CHANGES` based on 3 failing workspace tests and failure of mandatory command `xl1200-emu -- --macivory -s 500 -t --no-gui`.
-
-## Artifact Index
-- `.agents/teamwork_preview_reviewer_m1_2/DISPATCH.md` — Task assignment
-- `.agents/teamwork_preview_reviewer_m1_2/BRIEFING.md` — Situational awareness
-- `.agents/teamwork_preview_reviewer_m1_2/progress.md` — Liveness heartbeat
-- `.agents/teamwork_preview_reviewer_m1_2/handoff.md` — Final review and challenge report
+  - Floating point division contagion (deferred / out of scope for M1).

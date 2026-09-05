@@ -55,12 +55,18 @@ Implement and verify Extended Ivory Macroinstructions, Coprocessor Signal Synchr
 | spec_miner_macro | teamwork_preview_spec_miner | Survey M1: Macroinstructions Ground Truth | completed | d545d4e5-0430-47db-aac7-3fdcf4e0c442 |
 | explorer_coproc | teamwork_preview_explorer | Survey M2: Coprocessor Signaling Ground Truth | completed | f18b4ca2-06fe-4e92-96bc-12f705807bc5 |
 | spec_miner_ifep | teamwork_preview_spec_miner | Survey M2.5/M3: IFEP Commands & Test Infra | completed | b8812e4b-dcff-41de-bdab-1cb0aca43513 |
-| worker_m1 | teamwork_preview_worker | Milestone 1: Extended Macroinstructions | in-progress | fccdc363-3eb9-4da3-a1e8-def174a5c632 |
+| worker_m1 | teamwork_preview_worker | Milestone 1: Extended Macroinstructions | completed | fccdc363-3eb9-4da3-a1e8-def174a5c632 |
+| reviewer_m1_1 | teamwork_preview_reviewer | M1 Review 1: Architecture & Completeness | completed | 68222bce-702a-40c8-9e80-2073f1c4b0d5 |
+| reviewer_m1_2 | teamwork_preview_reviewer | M1 Review 2: Semantics & Edge Cases | completed | ed771bf7-0a99-43ab-a55a-37aeafaca09a |
+| challenger_m1_1 | teamwork_preview_challenger | M1 Challenge 1: Byte & Math Stress Tests | completed | 4bdb6d83-e4da-498e-80aa-bfd28e42af49 |
+| challenger_m1_2 | teamwork_preview_challenger | M1 Challenge 2: Array & Calling Stress Tests | completed | 6837f667-9093-4d2f-97ac-a30c22de339c |
+| auditor_m1_1 | teamwork_preview_auditor | M1 Forensic Integrity Audit | completed | bea5e39e-4adf-40ba-8b30-d6d302701db3 |
+| worker_m1_rem | teamwork_preview_worker | M1 Remediation: Calling, Arrays, Div Overflow | in-progress | 22981655-8c80-445c-9445-7bf97f8ea2a6 |
 
 ## Succession Status
 - Succession required: no
-- Spawn count: 4 / 16
-- Pending subagents: fccdc363-3eb9-4da3-a1e8-def174a5c632
+- Spawn count: 10 / 16
+- Pending subagents: 22981655-8c80-445c-9445-7bf97f8ea2a6
 - Predecessor: orchestrator_1 (conversation 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73)
 - Successor: not yet spawned
 

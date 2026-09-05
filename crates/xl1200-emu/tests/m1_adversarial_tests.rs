@@ -603,18 +603,29 @@ fn test_adversarial_fullword_call_variants_with_cdr_jump() {
 
 #[test]
 fn test_adversarial_cycle_stepping_stress_500_1000_2000() {
-    let rom_path = get_workspace_root().join("ivory-fep-roms/fep330/rom.dump");
-    let rom = if rom_path.exists() {
-        RomImage::from_dump_file(&rom_path).unwrap_or_else(|_| RomImage::empty())
+    let prom_path = get_workspace_root().join("docs/reference/macivory/fep/Device-PROM");
+    let kernel_path = get_workspace_root().join("docs/reference/macivory/fep/IFEP-Kernel");
+    let rom = if prom_path.exists() {
+        RomImage::from_dump_file(&prom_path).unwrap_or_else(|_| RomImage::empty())
     } else {
         RomImage::empty()
     };
 
     let mut bus = SystemBus::new(rom);
+    let mut ls = xl1200_emu::life_support::LifeSupportManager::init(
+        &mut bus,
+        xl1200_emu::life_support::HostPersonality::MacIvory,
+        if kernel_path.exists() { Some(&kernel_path) } else { None },
+        None,
+        None,
+        0,
+    );
+    ls.cold_load.print_to_stdout = false;
+
     let mut cpu = IvoryCpu::new();
     cpu.reset_with_bus(&bus);
 
-    assert_eq!(cpu.state.pc.address, Address(0o777425542));
+    assert_eq!(cpu.state.pc.address, Address(0o777550473));
     assert_eq!(cpu.state.pc.phase, Phase::Even);
 
     // Step to 500 cycles
@@ -721,10 +732,8 @@ fn test_challenger2_nested_return_multiple_continuation_corruption() {
 
     // Verify Function B resumed at 0o777401003
     assert_eq!(cpu.state.pc.address, Address(0o777401003), "Must return to Function B at 0o777401003");
-    let val2 = cpu.pop_stack(&mut bus);
     let val1 = cpu.pop_stack(&mut bus);
-    assert_eq!(val2.data(), 222);
-    assert_eq!(val1.data(), 111);
+    assert_eq!(val1.data(), 111, "Value disposition returns only V0");
 
     // 4. Function B returns 1 value via ReturnMultiple(1) to Function A
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 333));
@@ -901,10 +910,8 @@ fn test_challenger2_deep_nested_chain_5_levels_with_alternating_phases() {
     // Verify back in D
     assert_eq!(cpu.state.pc.address, Address(0o777403003));
     assert_eq!(cpu.state.fp, d_fp);
-    let e_val2 = cpu.pop_stack(&mut bus);
     let e_val1 = cpu.pop_stack(&mut bus);
-    assert_eq!(e_val2.data(), 502);
-    assert_eq!(e_val1.data(), 501);
+    assert_eq!(e_val1.data(), 501, "Value disposition returns only V0");
 
     // D returns 1 value via RETURN_SINGLE
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 400));
@@ -927,12 +934,8 @@ fn test_challenger2_deep_nested_chain_5_levels_with_alternating_phases() {
     // Verify back in B (return PC was OddPc: Address(0o777401003), Phase::Even)
     assert_eq!(cpu.state.pc.address, Address(0o777401003));
     assert_eq!(cpu.state.fp, b_fp);
-    let c_val3 = cpu.pop_stack(&mut bus);
-    let c_val2 = cpu.pop_stack(&mut bus);
     let c_val1 = cpu.pop_stack(&mut bus);
-    assert_eq!(c_val3.data(), 303);
-    assert_eq!(c_val2.data(), 302);
-    assert_eq!(c_val1.data(), 301);
+    assert_eq!(c_val1.data(), 301, "Value disposition returns only V0");
 
     // B returns 1 value via RETURN_SINGLE
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 200));
@@ -1000,10 +1003,30 @@ fn test_challenger2_value_disposition_matrix_full() {
     let ret_mult3 = HalfwordInstruction::from_raw(((op::RETURN_MULTIPLE as u32) << 10) | 3);
     cpu.execute_instruction(ret_mult3, cpu.state.pc, &mut bus).unwrap();
 
-    assert_eq!(cpu.state.sp, initial_sp + 3, "RETURN_MULTIPLE under Multiple disposition must push all 3 values");
+    assert_eq!(cpu.state.sp, initial_sp + 4, "RETURN_MULTIPLE under Multiple disposition must push all 3 values plus count");
+    let count_word = cpu.pop_stack(&mut bus);
+    assert_eq!(count_word.tag(), DataType::Fixnum);
+    assert_eq!(count_word.data(), 3);
     assert_eq!(cpu.pop_stack(&mut bus).data(), 30);
     assert_eq!(cpu.pop_stack(&mut bus).data(), 20);
     assert_eq!(cpu.pop_stack(&mut bus).data(), 10);
+    assert_eq!(cpu.state.sp, initial_sp);
+
+    // 4. val_disp = 3 (Multiple) with RETURN_SINGLE
+    cpu.state.pc = caller_pc;
+    bus.write_word_ram(caller_pc.address, call_word);
+    cpu.step(&mut bus).unwrap();
+    let finish_mult_s = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (3 << 8) | 0);
+    cpu.execute_instruction(finish_mult_s, cpu.state.pc, &mut bus).unwrap();
+    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 888));
+    let ret_single_m = HalfwordInstruction::from_raw(((op::RETURN_SINGLE as u32) << 10) | 0);
+    cpu.execute_instruction(ret_single_m, cpu.state.pc, &mut bus).unwrap();
+
+    assert_eq!(cpu.state.sp, initial_sp + 2, "RETURN_SINGLE under Multiple disposition must push value and count 1");
+    let count_word = cpu.pop_stack(&mut bus);
+    assert_eq!(count_word.tag(), DataType::Fixnum);
+    assert_eq!(count_word.data(), 1);
+    assert_eq!(cpu.pop_stack(&mut bus).data(), 888);
     assert_eq!(cpu.state.sp, initial_sp);
 }
 

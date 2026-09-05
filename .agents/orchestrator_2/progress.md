@@ -1,18 +1,18 @@
 ## Current Status
-Last visited: 2026-09-05T14:50:05Z
+Last visited: 2026-09-05T15:20:15Z
 
 ## Iteration Status
-Current iteration: 1 / 32
+Current iteration: 2 / 32
 
 ## Milestones
 - [x] Phase 0: Survey & Requirements Mining (3 Explorers / Spec Miners completed)
-- [ ] Milestone 1: Extended Ivory Macroinstruction Set (Worker fccdc363 dispatched)
+- [ ] Milestone 1: Extended Ivory Macroinstruction Set (Iteration 2 Rework in progress: worker_m1_rem 22981655)
 - [ ] Milestone 2: Coprocessor Control Registers & Signal Synchronization (%coprocessor-read/write, signals handshake)
 - [ ] Milestone 2.5: Bidirectional Communication & Authentic IFEP Command Execution (Show Status, Hello, Help)
 - [ ] Milestone 3: Test Augmentation & Verification Suite (Unit tests, E2E tests, 100% workspace pass)
 
 ## Active Agents
-- `worker_m1` (fccdc363-3eb9-4da3-a1e8-def174a5c632): Implementing Milestone 1 macroinstructions in `instruction.rs` and `cpu.rs` + tests in `macroinstruction_tests.rs`
+- `worker_m1_rem` (22981655): Remediation of ReturnMultiple, division overflow, array typing, boolean truthiness
 
 ## Recent Observations & Findings
 - Survey phase complete:

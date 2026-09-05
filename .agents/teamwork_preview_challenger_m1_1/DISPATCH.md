@@ -1,34 +1,23 @@
-# Task Assignment: Challenger 1 — Empirical Verification of Milestone 1 CPU Pipeline
+## 2026-09-05T15:00:07Z
 
-## Identity & Scope
-- Working directory: `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_1`
-- Original Request path: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
-- Master Plan: `/home/pl/projects/ivory/PROJECT.md`
-- Worker M1 Handoff: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1_1/handoff.md`
-- Code modified: `/home/pl/projects/ivory/crates/xl1200-emu/src/cpu.rs`
+You are a Challenger agent.
+Your working directory is: `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_1/`
+Authoritative requirements file: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` (You MUST read this file first before starting work).
+Project specification report: `/home/pl/projects/ivory/.agents/teamwork_preview_spec_miner_macro_inst/report.md`
+Worker handoff report: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1/handoff.md`
+Project root: `/home/pl/projects/ivory/`
 
-## Objectives
-1. Adversarially test and empirically verify the Milestone 1 CPU instruction execution fixes.
-2. Formulate stress tests, edge cases, and oracles:
-   - Deep nested call stacks (multiple `StartCall` -> argument pushing -> `FinishCall` -> `ReturnSingle`).
-   - Boundary tests on Control Register bitfields (caller frame size, arg size).
-   - Branch condition evaluations under various non-NIL tags (Fixnum, Symbol, Locative, Null) to confirm strictly `DataType::Nil` is falsy.
-   - Cycle stepping stress test under different step counts (500, 1000, 2000 cycles).
-3. Run verification commands:
-   - `nix develop --command cargo test --workspace`
-   - `nix develop --command cargo test --test e2e_fep_tests`
-4. Provide an explicit verdict in your handoff report: `APPROVE` (confirmed correct) or `REJECT` (exposed defect).
-5. Write report to `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_1/handoff.md`.
+## Objective
+Empirically challenge and stress-test the Milestone 1 macroinstruction implementation, focusing on Byte Field Operations (`Ldb`, `Dpb`, `CharLdb`, `CharDpb`) and Specialized Arithmetic (`Floor`, `Ceiling`, `Truncate`, `Round`, `RationalQuotient`).
 
-## 2026-09-05T02:18:09Z
-You are Challenger 1 for Milestone 1. Your working directory is /home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_1/.
+Write adversarial tests (e.g., in a dedicated test file or extending test suite) that stress:
+- Extreme bitfield sizes (`size = 32`, `position = 0`, circular rotation past 32).
+- Masking of upper bits in `Dpb` when `new_value` exceeds `size`.
+- Division by zero traps.
+- Two's complement integer overflow (`i32::MIN / -1`).
+- Exact division vs inexact `RatioTrap` in `RationalQuotient`.
+- Negative numbers in `Floor`, `Ceiling`, `Truncate`, `Round`.
+- Halfway rounding ties (2.5 -> 2, 3.5 -> 4, -2.5 -> -2, -3.5 -> -4).
 
-CRITICAL INSTRUCTIONS:
-1. First read the original user request at `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` and repository guidelines at `/home/pl/projects/ivory/AGENTS.md`.
-2. Read your task assignment at `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_1/DISPATCH.md`, the master plan at `/home/pl/projects/ivory/PROJECT.md`, and the Worker M1 handoff at `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1_1/handoff.md`.
-3. Adversarially verify CPU instruction pipeline changes in `crates/xl1200-emu/src/cpu.rs`.
-4. Run tests and oracles:
-   - `nix develop --command cargo test --workspace`
-   - `nix develop --command cargo test --test e2e_fep_tests`
-5. State an explicit verdict (`APPROVE` or `REJECT`) in `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_1/handoff.md`.
-6. Send a completion message when done.
+Run tests with `nix develop --command cargo test`.
+Deliver a verdict of **APPROVE** or **REJECT** with evidence in your `handoff.md` and notify parent.
