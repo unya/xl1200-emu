@@ -170,7 +170,7 @@ impl LifeSupportManager {
 
         // 5. Initialize BootROM communications area at 0o777400000
         let brc_base = Address(0o777400000);
-        bus.write_word_ram(brc_base + 0, Word::new(CdrCode::Next, DataType::Locative, EMB_COMM_AREA_ADDRESS));
+        bus.write_word_ram(brc_base + 0, Word::new(CdrCode::Next, DataType::PhysicalAddress, EMB_COMM_AREA_ADDRESS));
         bus.write_word_ram(brc_base + 1, Word::new(CdrCode::Next, DataType::Fixnum, sys_type as u32));
 
         // 6. Load IFEP kernel or Device-PROM image if present
@@ -193,10 +193,6 @@ impl LifeSupportManager {
             }
         }
 
-        // 7. In Coprocessor Mode (MacIvory / UX1200), install authentic coprocessor bootloader / FEP runner
-        if personality == HostPersonality::MacIvory || personality == HostPersonality::UX1200 {
-            crate::macivory::install_coprocessor_bootloader(bus);
-        }
 
         Self {
             personality,

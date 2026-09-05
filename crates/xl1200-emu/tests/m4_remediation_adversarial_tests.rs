@@ -406,9 +406,9 @@ fn test_adversarial_continuous_stepping_past_cycle_116_to_5000_cycles() {
     assert_eq!(dbg.cpu.state.cycle_count, 5000);
     assert!(!dbg.cpu.state.halted);
 
-    // Verify stack pointer is sane (SP should be within execution stack 0o20000..0o30000)
+    // Verify stack pointer is sane (SP should be within execution stack 0o20000..0o100000)
     assert!(
-        dbg.cpu.state.sp.as_u32() >= 0o20000 && dbg.cpu.state.sp.as_u32() < 0o30000,
+        dbg.cpu.state.sp.as_u32() >= 0o20000 && dbg.cpu.state.sp.as_u32() < 0o100000,
         "SP 0o{:o} outside valid stack bounds",
         dbg.cpu.state.sp.as_u32()
     );

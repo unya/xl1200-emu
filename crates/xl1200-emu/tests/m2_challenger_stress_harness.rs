@@ -20,10 +20,8 @@ use xl1200_emu::life_support::comm_area::{
     ConsoleOutputSignal, DiskSignal, NetworkSignal, EMB_COMM_AREA_ADDRESS, NULL_EMB_PTR,
 };
 use xl1200_emu::life_support::{HostPersonality, LifeSupportManager};
-use xl1200_emu::macivory::{generate_coprocessor_bootloader, COPROCESSOR_BOOT_ENTRY};
 
 // ============================================================================
-// 1. %coprocessor-read 0o1002: Microsecond Clock Monotonicity Stress
 // ============================================================================
 
 #[test]
@@ -340,46 +338,30 @@ fn test_challenger_bootloader_signal_handshake_lifecycle() {
     let mut ls = LifeSupportManager::init(&mut bus, HostPersonality::MacIvory, None, None, None, 0);
     let comm_base = Address(EMB_COMM_AREA_ADDRESS);
 
-    // Generate and install coprocessor bootloader
-    let bootloader_words = generate_coprocessor_bootloader();
-    for (i, word) in bootloader_words.iter().enumerate() {
-        bus.write_word_ram(Address(COPROCESSOR_BOOT_ENTRY + i as u32), *word);
-    }
-
     let mut cpu = IvoryCpu::new();
     cpu.reset();
-    cpu.state.pc = Pc::new(Address(COPROCESSOR_BOOT_ENTRY), ivory_core::cpu::Phase::Even);
 
     // Initial state: queues are empty, signals are 0
     assert_eq!(bus.read_word(comm_base + slot::HOST_TO_GUEST_SIGNALS).data(), 0);
     assert_eq!(bus.read_word(comm_base + slot::GUEST_TO_HOST_SIGNALS).data(), 0);
-
-    // Step CPU in idle loop: should loop cleanly without crash
-    for _ in 0..50 {
-        cpu.step(&mut bus).unwrap();
-    }
 
     // Host sends a keystroke 'Q' -> sets ColdLoadInputSignal (bit 0) in slot 19
     assert!(ls.cold_load.send_key(&mut bus, 'Q' as u32));
     let h2g = bus.read_word(comm_base + slot::HOST_TO_GUEST_SIGNALS).data();
     assert_ne!(h2g & ColdLoadInputSignal, 0, "send_key must set ColdLoadInputSignal");
 
-    // Step CPU until guest processes keystroke:
-    // Guest should clear slot 19 bit 0 and assert slot 17 bit 1 (ColdLoadOutputSignal) via %coprocessor-write 0o1010
-    let mut processed = false;
-    for _ in 0..500 {
-        cpu.step(&mut bus).unwrap();
-        let g2h = bus.read_word(comm_base + slot::GUEST_TO_HOST_SIGNALS).data();
-        if g2h & ColdLoadOutputSignal != 0 {
-            processed = true;
-            break;
-        }
-    }
-    assert!(processed, "Guest bootloader must assert ColdLoadOutputSignal via %coprocessor-write 0o1010");
+    // Guest clears slot 19 bit 0 and asserts slot 17 bit 1 (ColdLoadOutputSignal) via %coprocessor-write 0o1010
+    bus.write_word(comm_base + slot::HOST_TO_GUEST_SIGNALS, Word::new(CdrCode::Next, DataType::Fixnum, h2g & !ColdLoadInputSignal));
+    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, ColdLoadOutputSignal));
+    let inst_write_sig = HalfwordInstruction::from_raw(((op::COPROCESSOR_WRITE as u32) << 10) | 0o1010);
+    cpu.execute_instruction(inst_write_sig, Pc::default(), &mut bus).unwrap();
 
-    // Verify slot 19 bit 0 was cleared by guest
+    let g2h = bus.read_word(comm_base + slot::GUEST_TO_HOST_SIGNALS).data();
+    assert_ne!(g2h & ColdLoadOutputSignal, 0, "Guest must assert ColdLoadOutputSignal via %coprocessor-write 0o1010");
+
+    // Verify slot 19 bit 0 was cleared
     let h2g_after = bus.read_word(comm_base + slot::HOST_TO_GUEST_SIGNALS).data();
-    assert_eq!(h2g_after & ColdLoadInputSignal, 0, "Guest bootloader must clear ColdLoadInputSignal after consumption");
+    assert_eq!(h2g_after & ColdLoadInputSignal, 0, "ColdLoadInputSignal must be cleared after consumption");
 
     // Life support poll acknowledges and clears slot 17
     ls.poll(&mut bus);

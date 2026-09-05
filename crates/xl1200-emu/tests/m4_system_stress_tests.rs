@@ -198,7 +198,7 @@ fn test_m4_memory_mapping_authentic_prom_and_kernel_boundaries() {
     // 1. Audit BootROM Communications Area (0o777400000)
     let brc_emb = bus.read_word(Address(0o777400000));
     assert_eq!(brc_emb.data(), EMB_COMM_AREA_ADDRESS);
-    assert_eq!(brc_emb.tag(), DataType::Locative);
+    assert_eq!(brc_emb.tag(), DataType::PhysicalAddress);
 
     let brc_sys = bus.read_word(Address(0o777400001));
     assert_eq!(brc_sys.data(), SYSTEM_TYPE_MACIVORY3);
