@@ -106,7 +106,16 @@ When reverse engineering and implementing the emulator:
     - `IFEP-Kernel` (`IFEP promH`, 49,019 words) contains the full FEP operating system kernel.
     - Kernel words beyond the 17,120-word boundary are mapped into RAM above `BOOT_ROM_START`, enabling cross-module execution between the PROM drivers and the FEP kernel.
   - **OpenGenera 2.0 Combined Release Sources**:
-    - The complete extracted OpenGenera 2.0 system source tree is located at `og2/combined-release/sys.sct/` (5,299 files across 71 subsystems, e.g., `i-compiler/`, `i-sys/`, `sys/`, `sys2/`, `storage/`, `network/`). Consult this tree as the primary ground truth for Lisp system internals, instruction definitions, and data structures.
+    - The complete extracted OpenGenera 2.0 system source tree is located at `og2/combined-release/sys.sct/` (5,299 files across 71 subsystems). Consult this tree as the primary ground truth for Lisp system internals, instruction definitions, and data structures.
+    - **Key Subsystem Index**:
+      1. **Compiler**: [`compiler/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/compiler/) (frontend) & [`i-compiler/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-compiler/) (Ivory backend, `disassemble.lisp`, `i-back-end.lisp`).
+      2. **Virtual Ivory Substrate**: [`i-sys/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-sys/) (`opdef.lisp` instruction definitions, `interrupts.lisp`, `linker.lisp`, `wired-console.lisp`).
+      3. **General System Substrate**: [`sys/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/sys/) (cold-load, command loop, console) & [`sys2/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/sys2/) (bignums, complex, character sets).
+      4. **Embedding (Life Support)**: [`embedding/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/embedding/) (coprocessor life-support protocol `embCommunicationArea`, `macivory/`, `ux/`, `rpc/`).
+      5. **Networking & Drivers**: [`network/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/network/) (Chaosnet, TCP/IP, DNA, emb Ethernet drivers, Ivory technical details).
+      6. **Debugger**: [`debugger/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/debugger/) (interactive debugger, frame analyzer, condition system).
+      7. **Graphics & Windows**: [`window/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/window/) (base windows, bitmap screens, fonts, cursors) & `dynamic-windows/`.
+      8. **Garbage Collection & Memory**: [`gc/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/gc/) (Ivory Ephemeral GC `igc.lisp`, full GC) & [`storage/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/storage/).
     - **Instruction set ground truth**: Always check [`og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~) for exact opcode numbers, operand modes, and stack contracts (`DEFOPCODE`), and [`og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~) for disassembler formatting rules.
 
 ---

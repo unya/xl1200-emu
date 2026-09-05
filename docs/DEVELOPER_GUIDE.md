@@ -372,17 +372,18 @@ nix develop --command cargo run --bin ivory-tape -- cat og2/DISTRIBUTION/OG2_SOU
 The complete, merged OpenGenera 2.0 system source tree (5,299 files across 71 subsystems including `i-compiler`, `i-sys`, `compiler`, `clim`, `clos`, `mailer`, `network`, `debugger`, `storage`, `sys`, `sys2`, etc.) is extracted and available directly in the repository at:
 `og2/combined-release/sys.sct/`
 
-#### Primary Compiler Reference Sources for Instruction Architecture:
-- **`og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~`**:  
-  The canonical ground-truth definition of the Ivory (I-Machine) macroinstruction set:
-  - Form: `(DEFOPCODE symbolic-opcode opcode-number (n-args n-returned (legal-operands)) . options)`
-  - Legal operand specifiers: `lp`, `fp`, `sp`, `pop`, `signed`, `unsigned`, `12-bit-immediate-unsigned`, `10-bit-immediate`, `byte`, `relative-pc`, `entry`.
-  - Stack contract and register flags: `:needs-tos`, `:clobbers-tos`, `:tos-unchanged`, `:needs-lp`.
-  - Corresponding runtime Lisp functions and built-in entry points.
-- **`og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~`**:  
-  The canonical Ivory instruction disassembler, detailing 18-bit halfword unpacking, 10-bit opcode slicing, and operand format decoding.
-- **`og2/combined-release/sys.sct/i-compiler/i-instruction-set.lisp.~12~`**:  
-  Instruction classification, branch/jump displacement rules, and code generation tables.
+#### Primary Subsystems & Architecture Mapping:
+
+| # | Subsystem Directory | Domain & Key Responsibilities | Key Files / Subdirectories |
+|---|---|---|---|
+| 1 | [`compiler/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/compiler/) & [`i-compiler/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-compiler/) | **Compiler & Instruction Decoding**: High-level Lisp compiler frontend (`compiler/`) and dedicated Ivory architecture code generator/disassembler (`i-compiler/`). | `i-compiler/disassemble.lisp.~60~`, `i-compiler/i-back-end.lisp.~371~`, `i-compiler/i-instruction-set.lisp.~12~`, `compiler/defs.lisp.~383~`, `compiler/byte-lap.lisp.~45~` |
+| 2 | [`i-sys/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-sys/) | **Virtual Ivory System Substrate**: Low-level Ivory processor definitions, opcode declarations, interrupts, linker, and wired console/screen drivers. | `opdef.lisp.~103~` (canonical opcode specifications), `interrupts.lisp.~187~`, `linker.lisp.~26~`, `float.lisp.~86~`, `wired-console.lisp.~17~` |
+| 3 | [`sys/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/sys/) & [`sys2/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/sys2/) | **General System Substrate**: Cold-load sequencing, command processor loop, memory allocation, arithmetic primitives (bignums, complex, double floats), and character sets. | `sys/cold-load.lisp.~288~`, `sys/cold-load-stream.lisp.~6~`, `sys/command-loop.lisp.~200~`, `sys2/bignum.lisp.~130~`, `sys2/defmac.lisp.~117~`, `sys2/character-styles.lisp.~214~` |
+| 4 | [`embedding/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/embedding/) | **Coprocessor Life Support & Host Integration**: Embedded life-support protocol (`embCommunicationArea`), ring queues, buffers, and host-specific drivers for VLM, MacIvory, and UX1200/Solstice. | `emb-buffer.lisp.~54~`, `emb-queue.lisp.~35~`, `emb-message-channel.lisp.~2~`, `embedding-support.lisp.~9~`, `macivory/`, `ux/`, `rpc/` |
+| 5 | [`network/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/network/) | **Networking Substrate & Drivers**: Network protocols (Chaosnet, TCP/IP, DNA/DECnet) and low-level hardware interface drivers (emb network channel, VLM network hooks, Ivory technical details). | `chaos-ncp.lisp.~310~`, `chaos-defs.lisp.~176~`, `distribution.lisp.~348~`, `dna.lisp.~8~`, host network interface bindings |
+| 6 | [`debugger/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/debugger/) | **Genera Debugger**: Interactive debugger UI, condition system, automatic bug reporter, frame analyzer, and call stack backtrace formatting. | `debugger.lisp.~784~`, `display-debugger.lisp.~38~`, `commands.lisp.~19~`, `condition.lisp.~120~`, `analyze.lisp.~16~` |
+| 7 | [`window/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/window/) | **Window System & Graphics Substrate**: Base window classes, stream presentation graphics, bitmap screens, color map management, blinkers, dimmer, and mouse cursor handling. | `baswin.lisp.~713~`, `basstr.lisp.~645~`, `bitmap-screen.lisp.~38~`, `blinkers.lisp.~88~`, `colors.lisp.~23~`, `dimmer.lisp.~4026~`, `dynamic-windows/` |
+| 8 | [`gc/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/gc/) | **Garbage Collector & Storage Substrate**: Ivory Ephemeral Garbage Collector (IGC), full/in-place garbage collection, cold memory reorganization, and area/region management. | `igc.lisp.~252~`, `igc-cold.lisp.~88~`, `full-gc.lisp.~96~`, `gc-defs.lisp.~62~`, `reorder-memory.lisp.~295~`, [`storage/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/storage/) |
 
 ---
 
