@@ -213,6 +213,16 @@ impl MerlinFramebuffer {
         self.dirty_pages.clear();
     }
 
+    /// Check if a scanline is marked dirty.
+    #[inline]
+    pub fn is_line_dirty(&self, y: usize) -> bool {
+        if y < FB_HEIGHT {
+            self.dirty_lines[y]
+        } else {
+            false
+        }
+    }
+
     /// Convert a 1-bit pixel into 32-bit RGBA according to current polarity.
     #[inline]
     pub fn pixel_to_rgba(&self, black: bool) -> u32 {

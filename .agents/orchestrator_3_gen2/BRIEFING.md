@@ -1,0 +1,82 @@
+# BRIEFING — 2026-09-05T23:56:17Z
+
+## Mission
+Orchestrate Milestone 4 completion & verification, Milestone 5 E2E acceptance, and final completion reporting for Symbolics Ivory XL1200 / NXP1000 Standalone Hardware Platform Emulation.
+
+## 🔒 My Identity
+- Archetype: orchestrator
+- Roles: orchestrator, user_liaison, human_reporter, successor
+- Working directory: /home/pl/projects/ivory/.agents/orchestrator_3_gen2/
+- Original parent: parent
+- Original parent conversation ID: 6d28366e-871d-4323-9208-28e5679132c2
+
+## 🔒 My Workflow
+- **Pattern**: Project Pattern (Dual Track: Implementation Track + E2E Testing Track)
+- **Scope document**: /home/pl/projects/ivory/PROJECT.md
+1. **Decompose**:
+   - Milestone 1: FEP Filesystem & Disk Image Tooling (DONE)
+   - Milestone 2: Storage Subsystem Emulation - SCSI WD33C93 vs ESDI Merlin (DONE)
+   - Milestone 3: Dual Physical Console & Serial UART Emulation (DONE)
+   - Milestone 4: Authentic Reset & Boot Execution Integration (IN PROGRESS)
+   - Milestone 5: E2E Testing & Acceptance Gate Verification (PENDING)
+2. **Dispatch & Execute**:
+   - For Milestone 4: Inspect/complete worker implementation, dispatch 2 Reviewers, 2 Challengers, 1 Forensic Auditor -> Quality Gate.
+   - For Milestone 5: Verify all workspace tests, E2E test suite (200 tests in TEST_READY.md), update worklog and todos, submit victory report to Sentinel.
+3. **On failure** (in order): Retry -> Replace -> Skip (non-auditor) -> Redistribute -> Redesign -> Escalate.
+4. **Succession**: Self-succeed at 16 spawns if remaining work requires it.
+- **Work items**:
+  1. Milestone 1: FEP Filesystem & Disk Image Tooling [done]
+  2. Milestone 2: Storage Subsystem Emulation [done]
+  3. Milestone 3: Dual Physical Console & Serial UART Emulation [done]
+  4. Milestone 4: Authentic Reset & Boot Execution Integration [in-progress]
+  5. Milestone 5: E2E Testing & Acceptance Gate Verification [pending]
+- **Current phase**: 2B (Iteration Loop for M4) / 4 (M5 Final Acceptance)
+- **Current focus**: Milestone 4 Verification & Quality Gate
+
+## 🔒 Key Constraints
+- NEVER write, modify, or create source code files directly.
+- NEVER run build/test commands directly — delegate to subagents.
+- NEVER investigate at code level directly — dispatch Explorers / Workers / Reviewers / Challengers / Auditors.
+- Only edit markdown files in own `.agents/orchestrator_3_gen2/` directory.
+- Strictly adhere to AGENTS.md: no synthetic guest code or mock string tables for platform verification.
+- Always use `jj --no-pager`.
+- Binary veto on Forensic Auditor integrity violations.
+
+## Current Parent
+- Conversation ID: 6d28366e-871d-4323-9208-28e5679132c2
+- Updated: 2026-09-05T23:56:17Z
+
+## Key Decisions Made
+- Predecessor orchestrator_3 completed M1, M2, and M3 with clean quality gates and published TEST_READY.md (200 E2E tests).
+- M4 explorers (1, 2, 3) mapped the ROM pipeline, reset vector, call indirection fix at `0x04F8_0000`, Zone 31 VMA normalization, HardwareManager interconnect, and M4 integration test suite.
+- Working copy contains changes from worker_m4; need to verify whether worker_m4 completed code or if a fresh worker or verification crew is needed.
+
+## Team Roster
+| Agent | Type | Work Item | Status | Conv ID |
+|---|---|---|---|---|
+| worker_m4_gen2 | teamwork_preview_worker | Milestone 4 Implementation & Verification | completed | 3a51626e-733e-4429-a91a-aa368dc28175 |
+| reviewer_m4_1_gen2 | teamwork_preview_reviewer | Milestone 4 Code Review & Build Check | in-progress | ad705424-453a-4740-b4b2-3fe612534ec8 |
+| reviewer_m4_2_gen2 | teamwork_preview_reviewer | Milestone 4 Independent Verification | in-progress | 782d26c5-001a-494d-9c1d-45a062bf66eb |
+| challenger_m4_1_gen2 | teamwork_preview_challenger | Milestone 4 CPU Pipeline & Bus Adversarial Challenge | in-progress | c39474b0-022f-4257-9ff9-6ca1146f5205 |
+| challenger_m4_2_gen2 | teamwork_preview_challenger | Milestone 4 Storage, Console, & Extended Stepping Challenge | in-progress | 3d01c045-681d-4413-bd14-4bc2695cafd8 |
+| auditor_m4_1_gen2 | teamwork_preview_auditor | Milestone 4 Forensic Integrity Audit | in-progress | 532e132e-b3b6-4e73-92a9-cbe4022071bf |
+
+## Succession Status
+- Succession required: no
+- Spawn count: 6 / 16
+- Pending subagents: ad705424-453a-4740-b4b2-3fe612534ec8, 782d26c5-001a-494d-9c1d-45a062bf66eb, c39474b0-022f-4257-9ff9-6ca1146f5205, 3d01c045-681d-4413-bd14-4bc2695cafd8, 532e132e-b3b6-4e73-92a9-cbe4022071bf
+- Predecessor: orchestrator_3
+- Successor: not yet spawned
+
+## Active Timers
+- Heartbeat cron: ce1dbf96-c38f-492e-ac31-e7ef06be792d/task-40
+- Safety timer: none
+
+## Artifact Index
+- /home/pl/projects/ivory/PROJECT.md — Master project architecture and status
+- /home/pl/projects/ivory/TEST_INFRA.md — E2E test methodology and feature inventory
+- /home/pl/projects/ivory/TEST_READY.md — E2E test readiness signal
+- /home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md — Master requirements
+- /home/pl/projects/ivory/.agents/orchestrator_3/handoff.md — Predecessor handoff
+- /home/pl/projects/ivory/.agents/orchestrator_3_gen2/progress.md — Current execution progress
+- /home/pl/projects/ivory/.agents/orchestrator_3_gen2/GATE_STATUS.md — Milestone gate tracking

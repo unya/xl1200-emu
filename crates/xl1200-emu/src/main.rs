@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use xl1200_emu::{Debugger, EmulatorSnapshot, HostPersonality, LifeSupportManager, SystemBus, XephyrServer};
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Symbolics XL1200 Hardware Emulator & Interactive Debugger")]
+#[command(author, version, about = "Symbolics Ivory XL1200 / NXP1000 Hardware Platform Emulator")]
 struct Args {
-    /// Target platform model: "xl1200", "macivory", or "ux1200"
-    #[arg(short, long, default_value = "xl1200")]
-    model: String,
+    /// Target machine platform: "xl1200", "nxp1000", "macivory", or "ux1200"
+    #[arg(short = 'm', long, default_value = "xl1200", alias = "model")]
+    machine: String,
 
     /// Shortcut flag to select MacIvory coprocessor mode
     #[arg(long)]
@@ -30,13 +30,25 @@ struct Args {
     #[arg(long)]
     kernel: Option<PathBuf>,
 
-    /// Path to virtual disk image file (for EmbDiskChannel)
-    #[arg(long)]
+    /// Path to virtual disk image file (for EmbDiskChannel or SCSI)
+    #[arg(short, long)]
     disk: Option<PathBuf>,
 
     /// Path to host filesystem root directory (for EmbHostFileChannel)
     #[arg(long)]
     hostfs: Option<PathBuf>,
+
+    /// NXP1000 front-panel Debug Switch: "on" (interactive console) or "off" (unattended reboot)
+    #[arg(long, default_value = "on")]
+    debug_switch: String,
+
+    /// Serial UART Channel A host backend: "stdio", "pty", or "none"
+    #[arg(long, default_value = "none")]
+    serial: String,
+
+    /// Maximum CPU execution cycles before pausing/halting
+    #[arg(long)]
+    max_cycles: Option<u64>,
 
     /// Enable SDL3 graphical Cold Load Console window
     #[arg(long)]
@@ -74,9 +86,9 @@ struct Args {
     #[arg(long)]
     save_on_exit: Option<PathBuf>,
 
-    /// Enable cycle-by-cycle instruction execution tracing
-    #[arg(short = 't', long)]
-    trace: bool,
+    /// Enable cycle-by-cycle instruction execution tracing with optional interval N
+    #[arg(short = 't', long, num_args = 0..=1, default_missing_value = "1")]
+    trace: Option<usize>,
 
     /// Output trace log to file
     #[arg(long)]
@@ -100,10 +112,12 @@ fn main() -> Result<()> {
     let _ = xl1200_emu::interrupt::install_signal_handler();
     let args = Args::parse();
 
-    let is_macivory = args.macivory || args.model.to_lowercase() == "macivory";
-    let is_ux1200 = args.ux1200 || args.model.to_lowercase() == "ux1200";
+    let is_macivory = args.macivory || args.machine.to_lowercase() == "macivory";
+    let is_ux1200 = args.ux1200 || args.machine.to_lowercase() == "ux1200";
+    let is_coprocessor = is_macivory || is_ux1200;
+    let is_nxp1000 = args.machine.to_lowercase() == "nxp1000";
 
-    let default_rom_str = if is_macivory || is_ux1200 {
+    let default_rom_str = if is_coprocessor {
         "docs/reference/macivory/fep/Device-PROM"
     } else {
         "ivory-fep-roms/fep330/rom.dump"
@@ -114,6 +128,8 @@ fn main() -> Result<()> {
         " Symbolics MacIvory Model 3 Coprocessor Emulator"
     } else if is_ux1200 {
         " Symbolics UX1200 Coprocessor Emulator (Solstice / SunOS Personality)"
+    } else if is_nxp1000 {
+        " Symbolics NXP1000 Hardware Emulator (Ivory Architecture)"
     } else {
         " Symbolics XL1200 Hardware Emulator (Ivory Architecture)"
     };
@@ -125,6 +141,8 @@ fn main() -> Result<()> {
         "MacIvory (Coprocessor Mode)"
     } else if is_ux1200 {
         "UX1200 (Solstice / Unix Coprocessor Mode)"
+    } else if is_nxp1000 {
+        "NXP1000 (Standalone Hardware, Headless Console)"
     } else {
         "XL1200 (Standalone Hardware)"
     };
@@ -158,15 +176,15 @@ fn main() -> Result<()> {
     println!("[*] Boot ROM mapped at: {} - {}", Address::BOOT_ROM_START, Address::BOOT_ROM_END);
     println!("[*] CPU Reset Vector (0o777400100): {reset_word}");
 
-    let bus = SystemBus::new(rom);
-    let mut dbg = Debugger::new(bus);
-
-    if is_macivory || is_ux1200 {
+    let mut dbg = if is_coprocessor {
         let personality = if is_ux1200 {
             HostPersonality::UX1200
         } else {
             HostPersonality::MacIvory
         };
+
+        let bus = SystemBus::new(rom);
+        let mut d = Debugger::new(bus);
 
         let default_kernel = PathBuf::from("docs/reference/macivory/fep/IFEP-Kernel");
         let kernel_path = args.kernel.as_ref().or_else(|| {
@@ -178,7 +196,7 @@ fn main() -> Result<()> {
         });
 
         let ls = LifeSupportManager::init(
-            &mut dbg.bus,
+            &mut d.bus,
             personality,
             kernel_path.map(|p| p.as_path()),
             args.disk.as_deref(),
@@ -189,16 +207,66 @@ fn main() -> Result<()> {
         println!("[*] Virtual device channels: ColdLoad, Console/X11, Disk, HostFile, Network, SCSI, RPC linked in channel_table");
         println!("[*] BootROM communications area initialized at: 0o777400000");
         println!("[*] FEP communications area initialized at: 0o001010000");
-        dbg.life_support = Some(ls);
-        dbg.cpu.reset_with_bus(&dbg.bus);
-    }
+        d.life_support = Some(ls);
+        d.cpu.reset_with_bus(&d.bus);
+        d
+    } else {
+        println!("[*] Initializing Standalone Motherboard Peripherals (HardwareManager)...");
+        let hw = xl1200_emu::hw::HardwareManager::new();
+
+        // 1. Configure Domino Debug Switch
+        let debug_pos = match args.debug_switch.to_lowercase().as_str() {
+            "on" | "debug" => xl1200_emu::hw::DebugSwitchPosition::Debug,
+            _ => xl1200_emu::hw::DebugSwitchPosition::Normal,
+        };
+        hw.domino.borrow_mut().console.debug_switch = debug_pos;
+        println!("[*] NXP1000/Domino Debug Switch set to: {:?}", debug_pos);
+
+        // 2. Configure Serial UART Channel A Host Backend
+        match args.serial.to_lowercase().as_str() {
+            "stdio" => {
+                println!("[*] Serial UART Channel A routed to host stdout/stdin");
+                hw.uart.borrow_mut().channel_a.set_backend(Box::new(xl1200_emu::hw::StdioSerialBackend));
+            }
+            "pty" => {
+                eprintln!("[*] PTY serial backend requested; operating via stdio fallback stream");
+                hw.uart.borrow_mut().channel_a.set_backend(Box::new(xl1200_emu::hw::StdioSerialBackend));
+            }
+            "none" => {
+                println!("[*] Serial UART Channel A routed to Null backend");
+                hw.uart.borrow_mut().channel_a.set_backend(Box::new(xl1200_emu::hw::NullSerialBackend));
+            }
+            _ => {
+                println!("[*] Unknown serial backend {:?}, using Null backend", args.serial);
+                hw.uart.borrow_mut().channel_a.set_backend(Box::new(xl1200_emu::hw::NullSerialBackend));
+            }
+        }
+
+        // 3. Attach Virtual Disk Image if specified
+        if let Some(disk_path) = &args.disk {
+            println!("[*] Loading virtual disk image from: {}", disk_path.display());
+            let disk_bytes = std::fs::read(disk_path)
+                .with_context(|| format!("Failed to read virtual disk: {}", disk_path.display()))?;
+            println!("    Disk geometry: {} sectors ({} bytes)", disk_bytes.len() / 1280, disk_bytes.len());
+            let disk = xl1200_emu::hw::RawImageBlockDevice::new(disk_bytes);
+            hw.attach_disk(disk);
+        } else {
+            println!("[*] No virtual disk specified; SCSI bus initialized with empty bus slots");
+        }
+
+        let bus = SystemBus::with_hardware(rom, hw);
+        let mut d = Debugger::new(bus);
+        d.cpu.reset_with_bus(&d.bus);
+        d
+    };
 
     if let Some(hist_path) = args.history_file {
         dbg.set_history_path(hist_path);
     }
 
-    if args.trace {
+    if let Some(interval) = args.trace {
         dbg.tracer.enabled = true;
+        dbg.tracer.interval = interval.max(1);
     }
 
     if let Some(trace_path) = args.trace_file {
@@ -261,9 +329,12 @@ fn main() -> Result<()> {
     } else {
         let continuous = args.steps.is_none() || args.steps == Some(0);
         let max_steps = args.steps.unwrap_or(usize::MAX);
+        let max_cycles_limit = args.max_cycles;
         let mut step_count: usize = 0;
 
-        if continuous {
+        if let Some(limit) = max_cycles_limit {
+            println!("\n[*] Running cycle-limited execution mode (up to {} cycles):", limit);
+        } else if continuous {
             println!("\n[*] Running continuous execution mode (press Ctrl-C to interrupt):");
         } else {
             println!("\n[*] Running batch mode: stepping {} halfword instructions:", max_steps);
@@ -296,6 +367,13 @@ fn main() -> Result<()> {
                 interrupted = true;
                 println!("\n[*] Execution interrupted by user at cycle {}, PC={}", dbg.cpu.state.cycle_count, dbg.cpu.state.pc);
                 break;
+            }
+
+            if let Some(limit) = max_cycles_limit {
+                if dbg.cpu.state.cycle_count >= limit {
+                    println!("[*] Reached max cycle limit ({} cycles). Stopping execution.", limit);
+                    break;
+                }
             }
 
             if !continuous && step_count >= max_steps {
@@ -436,7 +514,7 @@ fn main() -> Result<()> {
             }
         }
 
-        if continuous {
+        if continuous && max_cycles_limit.is_none() {
             println!("\n[*] Execution finished. Final cycle count: {}", dbg.cpu.state.cycle_count);
         } else {
             println!("\n[*] Batch stepping complete. Final cycle count: {}", dbg.cpu.state.cycle_count);

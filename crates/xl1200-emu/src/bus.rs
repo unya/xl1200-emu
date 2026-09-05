@@ -7,6 +7,9 @@ use ivory_core::types::{CdrCode, DataType, Word};
 use ivory_rom::RomImage;
 use std::collections::HashMap;
 
+/// Zone 31 VMA base address (VMA = PMA): bits <31:27> = 31 (0o37).
+pub const ZONE31_VMA_BASE: u32 = Address::ZONE31_VMA_BASE;
+
 /// XL1200 system bus routing memory reads and writes across Boot ROM, RAM, and I/O.
 pub struct SystemBus {
     /// Boot ROM mapped at octal 777400000 - 777577777
@@ -77,7 +80,7 @@ impl SystemBus {
     #[inline(always)]
     pub fn normalize_pma(&self, addr: Address) -> u32 {
         let raw = addr.as_u32();
-        if raw >= 0o3700000000 {
+        if raw >= ZONE31_VMA_BASE || raw >= 0o3700000000 {
             raw & 0x07FF_FFFF
         } else {
             raw
@@ -95,8 +98,8 @@ impl SystemBus {
             }
         }
 
-        // 2. Check RAM space first (allows RAM overrides and MacIvory writable BootROM)
-        if let Some(&word) = self.ram.get(&addr.as_u32()) {
+        // 2. Check RAM space (transparently matching raw address or normalized PMA)
+        if let Some(&word) = self.ram.get(&addr.as_u32()).or_else(|| self.ram.get(&pma)) {
             return word;
         }
 
@@ -128,12 +131,21 @@ impl SystemBus {
             tracing::warn!("Write to read-only boot ROM at {}", addr);
             return;
         }
+
+        // Store by both raw address and normalized PMA so DMA and Zone 31 VMA share storage
         self.ram.insert(addr.as_u32(), word);
+        if pma != addr.as_u32() {
+            self.ram.insert(pma, word);
+        }
     }
 
     /// Force write a 40-bit word directly to RAM ignoring ROM protection (e.g. for host setup).
     pub fn write_word_ram(&mut self, addr: Address, word: Word) {
         self.ram.insert(addr.as_u32(), word);
+        let pma = self.normalize_pma(addr);
+        if pma != addr.as_u32() {
+            self.ram.insert(pma, word);
+        }
     }
 
     /// Translate a virtual memory address (VMA) to physical address (PMA).
@@ -141,7 +153,7 @@ impl SystemBus {
         let vma_u32 = vma.as_u32();
 
         // 1. Zone 31 (VMA=PMA): top 5 bits inverted (11111_2 -> 00000_2)
-        if vma_u32 >= 0o3700000000 {
+        if vma_u32 >= ZONE31_VMA_BASE || vma_u32 >= 0o3700000000 {
             return Ok(Address(vma_u32 & 0x07FF_FFFF));
         }
 

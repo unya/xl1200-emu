@@ -20,6 +20,9 @@ impl Address {
     /// CPU Program Counter reset / boot entry vector (octal 777400100).
     pub const RESET_PC: Address = Address(0o777400100);
 
+    /// Zone 31 VMA base address (VMA = PMA): bits <31:27> = 31 (0o37).
+    pub const ZONE31_VMA_BASE: u32 = 0xF800_0000;
+
     #[inline]
     pub const fn from_u32(addr: u32) -> Self {
         Self(addr)

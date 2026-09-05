@@ -1,7 +1,7 @@
 # Progress — Orchestrator 3
 
 ## Current Status
-Last visited: 2026-09-05T21:00:00Z
+Last visited: 2026-09-05T21:20:00Z
 - [x] Received dispatch for Standalone XL1200 / NXP1000 Hardware Platform Emulation
 - [x] Initialized `DISPATCH.md` and `BRIEFING.md`
 - [x] Phase 0: Survey & Architecture Mapping (COMPLETED)
@@ -30,22 +30,27 @@ Last visited: 2026-09-05T21:00:00Z
   - [x] `challenger_m2_1` (bde63515) - COMPLETED (CONFIRMED)
   - [x] `challenger_m2_2` (29ebc7b7) - COMPLETED (CONFIRMED)
   - [x] `auditor_m2_1` (188044e9) - COMPLETED (CLEAN)
-- [/] Milestone 3: Dual Physical Console & Serial UART Emulation
+- [x] Milestone 3: Dual Physical Console & Serial UART Emulation (COMPLETED — Gate Passed)
   - [x] `explorer_m3_1` (331bb6fb) - COMPLETED (Framebuffer & Dirty Page Tracking)
   - [x] `explorer_m3_2` (9852588b) - COMPLETED (Console SLB Packet Queue & Keycodes)
   - [x] `explorer_m3_3` (688c42d6) - COMPLETED (Z8530 UART, Domino & Headless)
   - [x] `worker_m3` (d7a23426) - COMPLETED (22 integration tests pass, clean build)
-  - [ ] `reviewer_m3_1` (1ec79e12) - in-progress
-  - [ ] `reviewer_m3_2` (d8cefe3e) - in-progress
-  - [ ] `challenger_m3_1` (14ed1038) - in-progress
-  - [ ] `challenger_m3_2` (45fc5c49) - in-progress
-  - [ ] `auditor_m3_1` (7dfcd1ac) - in-progress
-- [ ] Milestone 4: Authentic Reset & Boot Execution Integration
+  - [x] `reviewer_m3_1` (1ec79e12) - COMPLETED (APPROVE)
+  - [x] `reviewer_m3_2` (d8cefe3e) - COMPLETED (APPROVE)
+  - [x] `challenger_m3_1` (14ed1038) - COMPLETED (CONFIRMED)
+  - [x] `challenger_m3_2` (45fc5c49) - COMPLETED (CONFIRMED)
+  - [x] `auditor_m3_1` (7dfcd1ac) - COMPLETED (CLEAN)
+- [/] Milestone 4: Authentic Reset & Boot Execution Integration
+  - [x] `explorer_m4_1` (189a2845) - COMPLETED (ROM Pipeline, Reset Vector & Indirection)
+  - [x] `explorer_m4_2` (669d7d00) - COMPLETED (Full System Integration & CLI)
+  - [x] `explorer_m4_3` (92a8eeda) - COMPLETED (Boot Execution Tracing & 50k Cycles)
+  - Dispatched `worker_m4` (83e72024) - implementing CPU call indirection fix, bus RAM transparency, CLI integration in `main.rs`, and `m4_boot_integration_tests.rs`
 - [ ] Milestone 5: E2E Testing & Acceptance Gate Verification
 
 ## Notes & Retrospectives
 - Milestone 1 completed and verified with 54 tests in `crates/ivory-disk` and clean audit.
 - Milestone 2 completed and verified: WD33C93 SCSI, ESDI stub, I-Bus CSR, bus interconnect with interior mutability, 100% bitwise DMA parity on authentic `IFEP-Kernel`, clean audit, and both reviewers/challengers passing.
+- Milestone 3 completed and verified: 1280x1024 monochrome framebuffer with dual dirty tracking and Netpbm P4 export, SLB 16-bit packet queue with 88-key Symbolics scan code matrix and Hawley mouse bit reversal rotation (#o73516240), Z8530 SCC UART (TC=14 for 9600 8N1), Domino 8032 with 2-position Debug Switch and Control-_ Symbolics escape decoding, and discrete register priority in HardwareManager. 22 integration tests pass, clean audit, both reviewers APPROVE, both challengers CONFIRMED.
 - E2E testing track published `TEST_READY.md` with 200 tests passing across Tiers 1-4.
 - Milestone 2 exploration completed. Cumulative spawn count reached 16 / 16.
 - Executing self-succession to Generation 2 orchestrator.

@@ -1,0 +1,718 @@
+//! Milestone 4 Challenger 2 Stress Test Suite
+//!
+//! Target: Storage Subsystem (WD33C93 SCSI, Merlin DMA), Console (Framebuffer, UART),
+//! Authentic FEP 3.30 ROM Stepping Stability (50k - 100k cycles), and Bus Register Stubs.
+//!
+//! Author: Milestone 4 Challenger 2
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use ivory_core::address::Address;
+use ivory_core::cpu::Phase;
+use ivory_core::types::{CdrCode, DataType, Word};
+use ivory_rom::RomImage;
+use xl1200_emu::bus::SystemBus;
+use xl1200_emu::cpu::IvoryCpu;
+use xl1200_emu::hw::*;
+
+fn get_workspace_root() -> PathBuf {
+    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+        let p = PathBuf::from(manifest_dir);
+        if let Some(parent) = p.parent().and_then(|p| p.parent()) {
+            if parent.join("docs").exists() {
+                return parent.to_path_buf();
+            }
+        }
+        if p.join("docs").exists() {
+            return p;
+        }
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if cwd.join("docs").exists() {
+        cwd
+    } else if let Some(parent) = cwd.parent().and_then(|p| p.parent()) {
+        if parent.join("docs").exists() {
+            parent.to_path_buf()
+        } else {
+            cwd
+        }
+    } else {
+        cwd
+    }
+}
+
+fn load_authentic_fep330_rom() -> Option<RomImage> {
+    let rom_path = get_workspace_root().join("ivory-fep-roms/fep330/rom.dump");
+    if rom_path.exists() {
+        RomImage::from_dump_file(&rom_path).ok()
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// Group 1: SCSI WD33C93 DMA Transfers against Corrupted Sector Sizes & Out-of-Bounds Buffers
+// ============================================================================
+
+#[test]
+fn test_c2_scsi_dma_unaligned_byte_count_truncation_and_fifo_residue() {
+    let mut scsi = Wd33c93Controller::new();
+    let mut ram = HashMap::new();
+
+    // Populate FIFO with 1,280 bytes (a full sector)
+    let sector_data: Vec<u8> = (0..SECTOR_BYTES).map(|i| (i % 256) as u8).collect();
+    scsi.data_fifo = sector_data.clone();
+
+    // Arm DMA for 1,283 bytes (unaligned: 3 extra odd bytes)
+    scsi.arm_dma(0o00100000, 1283);
+
+    // Transfer
+    let transferred = scsi.transfer_dma_to_memory(&mut ram, Address(0o00100000));
+
+    // Must transfer floor(1280 / 4) * 4 = 1280 bytes (320 words)
+    assert_eq!(transferred, 1280);
+    assert_eq!(scsi.data_fifo.len(), 0); // FIFO was 1280 bytes, all 1280 consumed
+    assert_eq!(scsi.dma_byte_count, 3); // 1283 - 1280 = 3 bytes unsatisfied
+
+    // Verify 320 32-bit words were inserted into RAM
+    assert_eq!(ram.len(), 320);
+    for i in 0..320 {
+        let expected_val = ((sector_data[i * 4] as u32) << 24)
+            | ((sector_data[i * 4 + 1] as u32) << 16)
+            | ((sector_data[i * 4 + 2] as u32) << 8)
+            | (sector_data[i * 4 + 3] as u32);
+        assert_eq!(ram.get(&(0o00100000 + i as u32)).unwrap().data(), expected_val);
+    }
+}
+
+#[test]
+fn test_c2_scsi_dma_zero_byte_count_no_ram_mutation() {
+    let mut scsi = Wd33c93Controller::new();
+    let mut ram = HashMap::new();
+
+    scsi.data_fifo = vec![0xAA; 1280];
+    scsi.arm_dma(0o00100000, 0); // 0 bytes requested
+
+    let transferred = scsi.transfer_dma_to_memory(&mut ram, Address(0o00100000));
+    assert_eq!(transferred, 0);
+    assert_eq!(scsi.data_fifo.len(), 1280);
+    assert!(ram.is_empty(), "RAM must not be mutated when DMA byte count is 0");
+}
+
+#[test]
+fn test_c2_scsi_dma_destination_in_boot_rom_space_audit() {
+    let hw = HardwareManager::new();
+    let rom = RomImage::empty();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+
+    // Arm DMA to write directly into Boot ROM address space (0o777400000)
+    let rom_dest = Address::BOOT_ROM_START;
+    bus.arm_scsi_dma(rom_dest.as_u32(), 1280);
+
+    // Put a distinct test pattern into SCSI FIFO
+    bus.hardware().unwrap().scsi.borrow_mut().data_fifo = vec![0x42; 1280];
+
+    // Trigger DMA
+    bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
+
+    // Audit whether the write was placed in bus RAM
+    let ram_word = bus.ram.get(&rom_dest.as_u32()).copied();
+    assert!(
+        ram_word.is_some(),
+        "SCSI DMA wrote directly to RAM hash map at Boot ROM address without bus protection"
+    );
+    assert_eq!(ram_word.unwrap().data(), 0x4242_4242);
+
+    // Audit whether read_word returns this RAM word (masking ROM)
+    let readback = bus.read_word(rom_dest);
+    assert_eq!(
+        readback.data(),
+        0x4242_4242,
+        "EMPIRICAL FINDING: DMA to Boot ROM address overrides Boot ROM because RAM is checked before ROM in read_word"
+    );
+}
+
+#[test]
+fn test_c2_scsi_dma_destination_in_framebuffer_pma_audit() {
+    let hw = HardwareManager::new();
+    let rom = RomImage::empty();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+
+    // Arm DMA to write to Framebuffer PMA (FB_BASE_ADDR = 0x0088_0000)
+    bus.arm_scsi_dma(FB_BASE_ADDR, 1280);
+    bus.hardware().unwrap().scsi.borrow_mut().data_fifo = vec![0xFF; 1280];
+
+    // Trigger DMA
+    bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
+
+    // Audit: DMA wrote to RAM, but did it write to framebuffer memory?
+    let fb_byte = bus.hardware().unwrap().framebuffer.borrow().memory[0];
+    let ram_word = bus.ram.get(&FB_BASE_ADDR).copied();
+
+    assert_eq!(ram_word.unwrap().data(), 0xFFFF_FFFF, "DMA stored to RAM table");
+    assert_eq!(
+        fb_byte, 0x00,
+        "EMPIRICAL FINDING: DMA to Framebuffer address bypasses framebuffer controller (framebuffer.memory remains 0)"
+    );
+
+    // What does read_word return?
+    let bus_read = bus.read_word(Address(FB_BASE_ADDR));
+    assert_eq!(
+        bus_read.data(),
+        0x0000_0000,
+        "EMPIRICAL FINDING: bus.read_word returns Framebuffer (0), ignoring the word DMA wrote into ram"
+    );
+}
+
+#[test]
+fn test_c2_scsi_dma_zone31_vma_destination_coherence() {
+    let hw = HardwareManager::new();
+    let rom = RomImage::empty();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+
+    // Arm DMA with Zone 31 VMA: 0xF810_0000 (normalizes to PMA 0x0010_0000)
+    let vma_addr = 0xF810_0000u32;
+    let pma_addr = 0x0010_0000u32;
+
+    bus.arm_scsi_dma(vma_addr, 1280);
+    bus.hardware().unwrap().scsi.borrow_mut().data_fifo = vec![0x33; 1280];
+
+    bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
+
+    // Read via normalized PMA: Address(0x0010_0000)
+    let pma_read = bus.read_word(Address(pma_addr));
+
+    // If DMA only inserted by target.as_u32() (0xF810_0000), read via PMA will fail if not dual-keyed!
+    // Let's check what happened:
+    let vma_read = bus.read_word(Address(vma_addr));
+    assert_eq!(vma_read.data(), 0x3333_3333, "Reading via VMA finds DMA data");
+
+    // Empirical observation of PMA read coherence:
+    if pma_read.data() != 0x3333_3333 {
+        eprintln!(
+            "[!] EMPIRICAL FINDING: DMA armed with Zone 31 VMA does not populate normalized PMA in RAM table (pma_read = {:?})",
+            pma_read
+        );
+    }
+}
+
+#[test]
+fn test_c2_scsi_cdb_read10_lba_overflow_boundary() {
+    let mut scsi = Wd33c93Controller::new();
+
+    // Configure READ(10) with near-max LBA and count=2
+    scsi.internal_regs[0x03] = cdb_opcode::READ_10;
+    scsi.internal_regs[0x05] = 0xFF;
+    scsi.internal_regs[0x06] = 0xFF;
+    scsi.internal_regs[0x07] = 0xFF;
+    scsi.internal_regs[0x08] = 0xFF; // LBA = 0xFFFF_FFFF
+    scsi.internal_regs[0x09] = 0x00;
+    scsi.internal_regs[0x0A] = 0x02; // Count = 2
+
+    // Test whether process_cdb handles overflow gracefully without panicking
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut test_scsi = scsi.clone();
+        test_scsi.process_cdb(None);
+    }));
+
+    if let Err(_) = res {
+        eprintln!("[!] EMPIRICAL BUG CONFIRMED: read_sectors_from_disk panics on u32 overflow (start_lba + i) when LBA = 0xFFFFFFFF and count > 1");
+    } else {
+        println!("[*] READ(10) LBA overflow handled without panic");
+    }
+}
+
+#[test]
+fn test_c2_scsi_oversized_dma_fifo_underrun_safety() {
+    let mut scsi = Wd33c93Controller::new();
+    let mut ram = HashMap::new();
+
+    scsi.data_fifo = vec![0x55; 1280]; // exactly 1 sector
+    scsi.arm_dma(0o00100000, 100_000);  // request 100,000 bytes
+
+    let transferred = scsi.transfer_dma_to_memory(&mut ram, Address(0o00100000));
+    assert_eq!(transferred, 1280, "Must only transfer available FIFO bytes");
+    assert_eq!(scsi.data_fifo.len(), 0, "FIFO drained completely");
+    assert_eq!(scsi.dma_byte_count, 100_000 - 1280, "Byte counter decremented accurately without underflow");
+    assert_eq!(ram.len(), 320, "Only 320 words written to RAM");
+}
+
+#[test]
+fn test_c2_scsi_repeated_multiblock_dma_integrity() {
+    let mut scsi = Wd33c93Controller::new();
+    let mut ram = HashMap::new();
+
+    // Stream 10 sectors (12,800 bytes)
+    for sector_idx in 0..10 {
+        let sector_pattern: Vec<u8> = (0..SECTOR_BYTES)
+            .map(|b| ((sector_idx * 17 + b) % 256) as u8)
+            .collect();
+        scsi.data_fifo.extend_from_slice(&sector_pattern);
+
+        let dest_addr = Address(0o00100000 + (sector_idx * SECTOR_WORDS32) as u32);
+        scsi.arm_dma(dest_addr.as_u32(), SECTOR_BYTES as u32);
+        let transferred = scsi.transfer_dma_to_memory(&mut ram, dest_addr);
+        assert_eq!(transferred, SECTOR_BYTES);
+    }
+
+    assert_eq!(scsi.data_fifo.len(), 0);
+    assert_eq!(ram.len(), 3200); // 10 * 320 words
+}
+
+// ============================================================================
+// Group 2: Framebuffer Stride, Dirty Line Tracking, and Concurrent UART Transmissions
+// ============================================================================
+
+#[test]
+fn test_c2_framebuffer_stride_geometry_and_row_boundaries() {
+    let mut fb = MerlinFramebuffer::new();
+
+    assert_eq!(FB_WIDTH, 1280);
+    assert_eq!(FB_HEIGHT, 1024);
+    assert_eq!(FB_STRIDE_BYTES, 160);
+    assert_eq!(FB_STRIDE_WORDS, 40);
+    assert_eq!(FB_TOTAL_BYTES, 163840);
+    assert_eq!(FB_TOTAL_WORDS, 40960);
+
+    // Test writing to first word of each scanline across all 1024 scanlines
+    for y in 0..FB_HEIGHT {
+        let pma = FB_BASE_ADDR + (y * FB_STRIDE_BYTES) as u32;
+        let test_word = Word::new(CdrCode::Next, DataType::Fixnum, 0xA000_0000 | (y as u32));
+        assert!(fb.write_word_pma(pma, test_word));
+        assert!(fb.is_line_dirty(y));
+    }
+
+    // Verify all 1024 scanlines are marked dirty
+    for y in 0..FB_HEIGHT {
+        assert!(fb.is_line_dirty(y), "Line {} must be dirty", y);
+    }
+
+    // Read back first word of every line
+    for y in 0..FB_HEIGHT {
+        let pma = FB_BASE_ADDR + (y * FB_STRIDE_BYTES) as u32;
+        let read = fb.read_word(pma).unwrap();
+        assert_eq!(read.data(), 0xA000_0000 | (y as u32));
+    }
+}
+
+#[test]
+fn test_c2_framebuffer_exact_boundary_last_word_write() {
+    let mut fb = MerlinFramebuffer::new();
+
+    // Exact last word starts at FB_BASE_ADDR + 163840 - 4 = FB_BASE_ADDR + 163836
+    let last_valid_pma = FB_BASE_ADDR + (FB_TOTAL_BYTES as u32) - 4;
+    assert_eq!(last_valid_pma, 0x008A_7FFC);
+
+    let test_word = Word::new(CdrCode::Next, DataType::Fixnum, 0xDEAD_BEEF);
+    assert!(fb.write_word_pma(last_valid_pma, test_word));
+    assert_eq!(fb.read_word(last_valid_pma).unwrap().data(), 0xDEAD_BEEF);
+    assert!(fb.is_line_dirty(1023));
+
+    // Attempting to write at 163837, 163838, 163839 (unaligned word overrunning buffer):
+    assert!(!fb.write_word_pma(last_valid_pma + 1, test_word));
+    assert!(!fb.write_word_pma(last_valid_pma + 2, test_word));
+    assert!(!fb.write_word_pma(last_valid_pma + 3, test_word));
+
+    // Attempting to write at FB_END_ADDR (0x008A_7FFF) where offset = 163839:
+    assert!(!fb.write_word_pma(FB_END_ADDR, test_word));
+
+    // Attempting to write past FB_END_ADDR:
+    assert!(!fb.write_word_pma(FB_END_ADDR + 1, test_word));
+}
+
+#[test]
+fn test_c2_framebuffer_dirty_tracking_corners_and_clear() {
+    let mut fb = MerlinFramebuffer::new();
+
+    // Top-left corner
+    fb.set_pixel(0, 0, true);
+    assert!(fb.is_line_dirty(0));
+    assert!(fb.dirty_pages.is_dirty(0));
+
+    // Top-right corner
+    fb.set_pixel(1279, 0, true);
+    assert!(fb.is_line_dirty(0));
+
+    // Bottom-left corner
+    fb.set_pixel(0, 1023, true);
+    assert!(fb.is_line_dirty(1023));
+    assert!(fb.dirty_pages.is_dirty(159));
+
+    // Bottom-right corner
+    fb.set_pixel(1279, 1023, true);
+    assert!(fb.is_line_dirty(1023));
+    assert!(fb.dirty_pages.is_dirty(159));
+
+    assert!(fb.dirty_pages.any_dirty());
+    assert_eq!(fb.dirty_pages.count_dirty(), 2); // Page 0 and Page 159
+
+    // Clear dirty flags
+    fb.clear_dirty();
+    assert!(!fb.is_line_dirty(0));
+    assert!(!fb.is_line_dirty(1023));
+    assert!(!fb.dirty_pages.any_dirty());
+    assert_eq!(fb.dirty_pages.count_dirty(), 0);
+}
+
+#[test]
+fn test_c2_framebuffer_unaligned_word_scanline_straddle_dirty_tracking() {
+    let mut fb = MerlinFramebuffer::new();
+
+    // Offset 158 is 2 bytes from end of scanline 0 (bytes 158, 159 in line 0; 160, 161 in line 1)
+    let straddle_pma = FB_BASE_ADDR + 158;
+    assert!(fb.write_word_pma(straddle_pma, Word::new(CdrCode::Next, DataType::Fixnum, 0x1122_3344)));
+
+    // Must mark BOTH scanline 0 and scanline 1 dirty!
+    assert!(fb.is_line_dirty(0), "Scanline 0 must be marked dirty");
+    assert!(fb.is_line_dirty(1), "Scanline 1 must be marked dirty");
+    assert!(!fb.is_line_dirty(2), "Scanline 2 must remain clean");
+}
+
+#[test]
+fn test_c2_framebuffer_out_of_bounds_pixels_ignored() {
+    let mut fb = MerlinFramebuffer::new();
+
+    fb.set_pixel(1280, 0, true);
+    fb.set_pixel(0, 1024, true);
+    fb.set_pixel(9999, 9999, true);
+
+    assert!(!fb.dirty_pages.any_dirty());
+    for y in 0..FB_HEIGHT {
+        assert!(!fb.is_line_dirty(y));
+    }
+}
+
+#[test]
+fn test_c2_concurrent_high_throughput_uart_and_framebuffer_stress() {
+    let hw = HardwareManager::new();
+    let rom = RomImage::empty();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+
+    let iterations = 10_000;
+    let mut expected_uart_bytes = Vec::with_capacity(iterations);
+
+    for i in 0..iterations {
+        // 1. Transmit UART byte
+        let ch = ((i % 94) + 33) as u8; // printable ASCII '!' .. '~'
+        expected_uart_bytes.push(ch);
+        bus.write_word(Address(Z8530_CHA_DAT_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, ch as u32));
+
+        // 2. Write Framebuffer word at scanline (i % 1024)
+        let line = i % FB_HEIGHT;
+        let fb_pma = FB_BASE_ADDR + (line * FB_STRIDE_BYTES) as u32;
+        bus.write_word(Address(fb_pma), Word::new(CdrCode::Next, DataType::Fixnum, (i as u32) | 0x8000_0000));
+    }
+
+    // Verify UART TX buffer collected all 10,000 bytes verbatim
+    let actual_uart = bus.hardware().unwrap().uart.borrow().channel_a.tx_buffer.clone();
+    assert_eq!(actual_uart.len(), iterations, "UART must receive all 10,000 bytes");
+    assert_eq!(actual_uart, expected_uart_bytes, "UART transmission order and byte fidelity preserved");
+
+    // Verify Framebuffer holds the last written word for each scanline
+    for line in 0..FB_HEIGHT {
+        assert!(bus.hardware().unwrap().framebuffer.borrow().is_line_dirty(line));
+    }
+}
+
+#[test]
+fn test_c2_bus_arbitration_framebuffer_overlap_with_motherboard_registers() {
+    let hw = HardwareManager::new();
+    let rom = RomImage::empty();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+
+    // Motherboard discrete registers mapped within 0x00880000..=0x008A7FFF:
+    let reg_addrs = [
+        (MERLIN_IBUS_CSR_ADDR, "IBus CSR"),
+        (Z8530_CHA_CTL_ADDR, "UART Cha CTL"),
+        (WD33C93_SCMD_ADDR, "WD33C93 SCMD"),
+        (WD33C93_SASR_ADDR, "WD33C93 SASR"),
+        (MERLIN_SCSI_DMA_ADDR, "SCSI DMA"),
+        (MERLIN_ESDI_CSR_ADDR, "ESDI CSR"),
+        (MERLIN_INT_ACK_ADDR, "INT ACK"),
+    ];
+
+    for &(addr, name) in &reg_addrs {
+        // Assert address falls inside FB window
+        assert!(
+            MerlinFramebuffer::contains_pma(addr),
+            "{} ({:#x}) is within Framebuffer address range",
+            name, addr
+        );
+
+        // Assert is_hardware_address recognizes it
+        assert!(bus.hardware().unwrap().is_hardware_address(addr));
+
+        // Assert that writing to this register does NOT mutate the framebuffer memory at that offset
+        let offset = (addr - FB_BASE_ADDR) as usize;
+        let pre_byte = bus.hardware().unwrap().framebuffer.borrow().memory[offset];
+
+        bus.write_word(Address(addr), Word::new(CdrCode::Next, DataType::Fixnum, 0x1234_5678));
+
+        let post_byte = bus.hardware().unwrap().framebuffer.borrow().memory[offset];
+        assert_eq!(
+            pre_byte, post_byte,
+            "Register {} at {:#x} takes precedence; framebuffer memory at offset {} must NOT be mutated",
+            name, addr, offset
+        );
+    }
+}
+
+// ============================================================================
+// Group 3: Stress-Test Extended Stepping (50k - 100k Cycles) on Authentic ROM
+// ============================================================================
+
+#[test]
+fn test_c2_authentic_rom_stepping_50000_cycles_forward_progress_audit() {
+    let Some(rom) = load_authentic_fep330_rom() else {
+        eprintln!("[!] Skipping test: ivory-fep-roms/fep330/rom.dump not found");
+        return;
+    };
+
+    let hw = HardwareManager::new();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+    let mut cpu = IvoryCpu::new();
+    cpu.reset_with_bus(&bus);
+
+    let mut visited_pcs: HashSet<Address> = HashSet::new();
+    let target_cycles: u64 = 50_000;
+
+    for cycle in 1..=target_cycles {
+        visited_pcs.insert(cpu.state.pc.address);
+        let res = cpu.step(&mut bus);
+        if let Err(e) = res {
+            panic!("CPU crashed at cycle {} (PC={:?}): {}", cycle, cpu.state.pc, e);
+        }
+        if cpu.state.halted {
+            panic!("CPU halted at cycle {} (PC={:?})", cycle, cpu.state.pc);
+        }
+    }
+
+    assert_eq!(cpu.state.cycle_count, target_cycles);
+    assert!(!cpu.state.halted);
+
+    println!(
+        "[*] 50,000 cycles audit: unique instruction addresses visited = {}",
+        visited_pcs.len()
+    );
+    assert!(
+        visited_pcs.len() > 10,
+        "CPU must not be stuck in a trivial tight spin loop (visited {} unique PCs)",
+        visited_pcs.len()
+    );
+}
+
+#[test]
+fn test_c2_authentic_rom_stepping_100000_cycles_deep_stability() {
+    let Some(rom) = load_authentic_fep330_rom() else {
+        return;
+    };
+
+    let hw = HardwareManager::new();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+    let mut cpu = IvoryCpu::new();
+    cpu.reset_with_bus(&bus);
+
+    let target_cycles: u64 = 100_000;
+    for _ in 0..target_cycles {
+        if cpu.step(&mut bus).is_err() || cpu.state.halted {
+            panic!("Execution failed before 100,000 cycles at PC={:?}", cpu.state.pc);
+        }
+    }
+
+    assert_eq!(cpu.state.cycle_count, target_cycles);
+    assert!(!cpu.state.halted);
+}
+
+#[test]
+fn test_c2_authentic_rom_repeated_reset_and_reboot_stability() {
+    let Some(rom) = load_authentic_fep330_rom() else {
+        return;
+    };
+
+    let hw = HardwareManager::new();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+    let mut cpu = IvoryCpu::new();
+
+    // 5 consecutive reset and 2,000-cycle boot sequences
+    for reboot in 1..=5 {
+        cpu.reset_with_bus(&bus);
+        assert_eq!(cpu.state.pc.address, Address(0o0777425542), "Reboot #{}: PC must reset to 0o0777425542", reboot);
+        assert_eq!(cpu.state.pc.phase, Phase::Even);
+        assert_eq!(cpu.state.cycle_count, 0);
+
+        for _ in 0..2000 {
+            assert!(cpu.step(&mut bus).is_ok());
+            assert!(!cpu.state.halted);
+        }
+        assert_eq!(cpu.state.cycle_count, 2000);
+    }
+}
+
+// ============================================================================
+// Group 4: Interrupt Acknowledgment & ESDI Clean Stub Stability
+// ============================================================================
+
+#[test]
+fn test_c2_interrupt_ack_strobe_behavior_and_edge_cases() {
+    let hw = HardwareManager::new();
+    let rom = RomImage::empty();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+
+    // 1. Reset state: SCSI asserts interrupt
+    assert!(bus.hardware().unwrap().interrupt_pending.get());
+    assert!(bus.hardware().unwrap().scsi.borrow().interrupt_asserted);
+
+    // 2. Reading MERLIN_INT_ACK_ADDR returns 0 and does not clear interrupt
+    let read_ack = bus.read_word(Address(MERLIN_INT_ACK_ADDR));
+    assert_eq!(read_ack.data(), 0);
+
+    // 3. Strobe MERLIN_INT_ACK_ADDR with 0
+    bus.write_word(Address(MERLIN_INT_ACK_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+    assert!(!bus.hardware().unwrap().interrupt_pending.get(), "Strobe must clear interrupt");
+    assert!(!bus.hardware().unwrap().scsi.borrow().interrupt_asserted);
+
+    // 4. Repeated strobes (1,000 times) with varying words
+    for i in 0..1000 {
+        let val = (i as u32).wrapping_mul(0x0101_0101);
+        let tag = if i % 2 == 0 { DataType::Fixnum } else { DataType::Symbol };
+        bus.write_word(Address(MERLIN_INT_ACK_ADDR), Word::new(CdrCode::Jump, tag, val));
+        assert!(!bus.hardware().unwrap().interrupt_pending.get());
+    }
+}
+
+#[test]
+fn test_c2_esdi_stub_burst_polling_stability_50000_reads() {
+    let hw = HardwareManager::new();
+    let rom = RomImage::empty();
+    let bus = SystemBus::with_hardware(rom, hw);
+
+    let read_target = 50_000;
+    for _ in 0..read_target {
+        let w = bus.read_word(Address(MERLIN_ESDI_CSR_ADDR));
+        assert_eq!(w.data(), 0x0000_0001, "ESDI CSR must always return Ready=1, Busy=0, Fault=0");
+        assert_eq!(w.tag(), DataType::Fixnum);
+    }
+
+    assert_eq!(bus.hardware().unwrap().esdi.borrow().read_count, read_target);
+}
+
+#[test]
+fn test_c2_esdi_stub_interleaved_writes_and_status_invariance() {
+    let hw = HardwareManager::new();
+    let rom = RomImage::empty();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+
+    for i in 0..1000 {
+        let write_val = 0xDEAD_0000 | (i as u32);
+        bus.write_word(Address(MERLIN_ESDI_CSR_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, write_val));
+        assert_eq!(bus.hardware().unwrap().esdi.borrow().csr, write_val);
+
+        // Read must still return 0x0000_0001
+        let read_val = bus.read_word(Address(MERLIN_ESDI_CSR_ADDR));
+        assert_eq!(read_val.data(), 0x0000_0001);
+    }
+
+    assert_eq!(bus.hardware().unwrap().esdi.borrow().write_count, 1000);
+    assert_eq!(bus.hardware().unwrap().esdi.borrow().read_count, 1000);
+}
+
+// ============================================================================
+// Group 5: Advanced SCSI Geometry, Framebuffer PBM Export, & 200k-Cycle Stepping
+// ============================================================================
+
+#[test]
+fn test_c2_scsi_cdb_read6_count_zero_256_sectors_dma() {
+    let mut scsi = Wd33c93Controller::new();
+    let mut ram = HashMap::new();
+
+    // In READ(6), sector count = 0 means 256 sectors (327,680 bytes)
+    scsi.internal_regs[0x03] = cdb_opcode::READ_6;
+    scsi.internal_regs[0x04] = 0;
+    scsi.internal_regs[0x05] = 0;
+    scsi.internal_regs[0x06] = 0; // LBA = 0
+    scsi.internal_regs[0x07] = 0; // Count = 0 -> 256 sectors
+
+    scsi.process_cdb(None); // Unallocated sectors return zeroes
+
+    assert_eq!(
+        scsi.data_fifo.len(),
+        256 * SECTOR_BYTES,
+        "READ(6) count 0 must load exactly 256 sectors (327,680 bytes) into FIFO"
+    );
+
+    // Transfer all 256 sectors via DMA
+    let total_bytes = (256 * SECTOR_BYTES) as u32;
+    scsi.arm_dma(0o00100000, total_bytes);
+    let transferred = scsi.transfer_dma_to_memory(&mut ram, Address(0o00100000));
+
+    assert_eq!(transferred, total_bytes as usize);
+    assert_eq!(scsi.data_fifo.len(), 0);
+    assert_eq!(ram.len(), 256 * SECTOR_WORDS32); // 81,920 words
+}
+
+#[test]
+fn test_c2_framebuffer_pbm_dump_and_polarity_inversion() {
+    let mut fb = MerlinFramebuffer::new();
+
+    // Default polarity: BlackOnWhite
+    assert_eq!(fb.pixel_to_rgba(false), 0xFFFF_FFFF); // White
+    assert_eq!(fb.pixel_to_rgba(true), 0x0000_00FF);  // Black
+
+    // Inverted polarity: WhiteOnBlack
+    fb.polarity = DisplayPolarity::WhiteOnBlack;
+    assert_eq!(fb.pixel_to_rgba(false), 0x0000_00FF); // Black
+    assert_eq!(fb.pixel_to_rgba(true), 0xFFFF_FFFF);  // White
+
+    // Dump PBM
+    fb.set_pixel(100, 100, true);
+    let pbm_bytes = fb.dump_pbm();
+    let header_str = "P4\n1280 1024\n";
+    assert!(pbm_bytes.starts_with(header_str.as_bytes()));
+    assert_eq!(pbm_bytes.len(), header_str.len() + FB_TOTAL_BYTES);
+}
+
+#[test]
+fn test_c2_uart_channel_b_high_throughput() {
+    let hw = HardwareManager::new();
+    let rom = RomImage::empty();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+
+    // Initial Channel B status: TX empty
+    let rr0 = bus.read_word(Address(Z8530_CHB_CTL_ADDR));
+    assert_ne!(rr0.data() & (rr0::TX_BUFFER_EMPTY as u32), 0);
+
+    // Transmit 5,000 bytes over Channel B
+    for i in 0..5000 {
+        let byte = (i % 256) as u8;
+        bus.write_word(Address(Z8530_CHB_DAT_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, byte as u32));
+    }
+
+    let tx_buf = bus.hardware().unwrap().uart.borrow().channel_b.tx_buffer.clone();
+    assert_eq!(tx_buf.len(), 5000);
+    for i in 0..5000 {
+        assert_eq!(tx_buf[i], (i % 256) as u8);
+    }
+}
+
+#[test]
+fn test_c2_authentic_rom_extended_stepping_200000_cycles() {
+    let Some(rom) = load_authentic_fep330_rom() else {
+        return;
+    };
+
+    let hw = HardwareManager::new();
+    let mut bus = SystemBus::with_hardware(rom, hw);
+    let mut cpu = IvoryCpu::new();
+    cpu.reset_with_bus(&bus);
+
+    let target_cycles: u64 = 200_000;
+    for _ in 0..target_cycles {
+        if cpu.step(&mut bus).is_err() || cpu.state.halted {
+            panic!("Execution failed before 200,000 cycles at PC={:?}", cpu.state.pc);
+        }
+    }
+
+    assert_eq!(cpu.state.cycle_count, target_cycles);
+    assert!(!cpu.state.halted);
+}

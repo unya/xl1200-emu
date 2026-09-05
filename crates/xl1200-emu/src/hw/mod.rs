@@ -38,8 +38,8 @@ pub use framebuffer::{
 };
 pub use ibus::{ibus_bits, MerlinIBusCsr, MERLIN_IBUS_CSR_ADDR};
 pub use scsi_wd33c93::{
-    asr, cdb_opcode, scsi_cmd, scsi_status, MemoryBlockDevice, ScsiBlockDevice,
-    Wd33c93Controller, MERLIN_INT_ACK_ADDR, MERLIN_SCSI_DMA_ADDR, SECTOR_BYTES,
+    asr, cdb_opcode, scsi_cmd, scsi_status, MemoryBlockDevice, RawImageBlockDevice,
+    ScsiBlockDevice, Wd33c93Controller, MERLIN_INT_ACK_ADDR, MERLIN_SCSI_DMA_ADDR, SECTOR_BYTES,
     SECTOR_IVORY_WORDS, SECTOR_WORDS32, WD33C93_SASR_ADDR, WD33C93_SCMD_ADDR,
 };
 pub use symbolics_keyboard::{

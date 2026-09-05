@@ -50,7 +50,7 @@ The Symbolics Ivory XL1200 / NXP1000 standalone hardware platform emulator simul
 |---|------|-------|-------------|--------|
 | M1 | FEP Filesystem Disk Image Tooling & Generator | `crates/ivory-disk/` (library, CLI, unit tests, disk generator) | none | DONE (54 tests pass, 7-tier verify, 100% bitwise roundtrip, Gate passed) |
 | M2 | Storage Subsystem Emulation (WD33C93 SCSI & ESDI Stub) | `crates/xl1200-emu/src/hw/scsi_wd33c93.rs`, `esdi_stub.rs`, SCSI DMA, ASR/SCMD | M1 | DONE (WD33C93 SCSI, ESDI stub, I-Bus CSR, DMA to RAM, 100% bitwise parity, Gate passed) |
-| M3 | Dual Physical Console & Serial UART Emulation | `crates/xl1200-emu/src/hw/framebuffer.rs`, `console_slb.rs`, `uart_z8530.rs`, `domino_8032.rs` | none | PLANNED |
+| M3 | Dual Physical Console & Serial UART Emulation | `crates/xl1200-emu/src/hw/framebuffer.rs`, `console_slb.rs`, `uart_z8530.rs`, `domino_8032.rs` | none | DONE (1280x1024 Framebuffer, SLB queue, 88-key matrix, Hawley mouse, Z8530 UART, Domino 8032, Gate passed) |
 | M4 | Standalone Reset & Boot Execution Integration | `crates/xl1200-emu/src/cpu.rs`, `bus.rs`, `main.rs`, integration of M1, M2, M3 | M1, M2, M3 | PLANNED |
 | M5 | E2E Test Suite Verification & Adversarial Hardening | End-to-end boot test suite (Tiers 1-4) and Tier 5 adversarial coverage hardening | M4, TEST_READY.md | PLANNED |
 

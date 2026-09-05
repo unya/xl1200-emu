@@ -22,6 +22,8 @@ pub struct ExecutionTracer {
     log_path: Option<PathBuf>,
     /// Also echo trace lines to stdout
     pub echo_stdout: bool,
+    /// Tracing cycle interval (default: 1)
+    pub interval: usize,
 }
 
 impl Default for ExecutionTracer {
@@ -37,6 +39,7 @@ impl ExecutionTracer {
             log_file: None,
             log_path: None,
             echo_stdout: true,
+            interval: 1,
         }
     }
 
@@ -73,6 +76,10 @@ impl ExecutionTracer {
         tos: Word,
     ) {
         if !self.enabled {
+            return;
+        }
+
+        if self.interval > 1 && (cycle % (self.interval as u64) != 0) {
             return;
         }
 

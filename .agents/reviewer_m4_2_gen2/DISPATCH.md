@@ -1,0 +1,36 @@
+# Task Assignment: Milestone 4 Reviewer 2
+
+## Identity
+- Role: Independent Code Reviewer & Systems Verifier (Milestone 4)
+- Working Directory: `/home/pl/projects/ivory/.agents/reviewer_m4_2_gen2/`
+- Parent: Orchestrator Gen 2 (`ce1dbf96-c38f-492e-ac31-e7ef06be792d`)
+
+## Context & Inputs
+- Master Requirements: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` (read section ## Follow-up — 2026-09-05T19:59:42Z)
+- Project Architecture & Layout: `/home/pl/projects/ivory/PROJECT.md`
+- Test Readiness: `/home/pl/projects/ivory/TEST_READY.md`
+- Repository Guidelines & Anti-Cheating: `/home/pl/projects/ivory/AGENTS.md`
+- Worker Handoff: `/home/pl/projects/ivory/.agents/worker_m4_gen2/handoff.md`
+- Worker Report: `/home/pl/projects/ivory/.agents/worker_m4_gen2/report.md`
+
+## Objectives
+1. Independently review Milestone 4 code changes in:
+   - `crates/xl1200-emu/src/cpu.rs`
+   - `crates/xl1200-emu/src/bus.rs`
+   - `crates/xl1200-emu/src/main.rs`
+   - `crates/xl1200-emu/tests/m4_boot_integration_tests.rs`
+   - `crates/ivory-core/src/address.rs`
+2. Focus on:
+   - Interface contracts and consistency
+   - Absence of regressions in existing tests
+   - Robustness and error handling under edge cases
+3. Run verification commands:
+   - `nix develop --command cargo build --workspace`
+   - `nix develop --command cargo test --test m4_boot_integration_tests`
+   - `nix develop --command cargo test --workspace`
+4. Deliver independent review report in `/home/pl/projects/ivory/.agents/reviewer_m4_2_gen2/report.md` and handoff with explicit verdict: `APPROVE` or `REQUEST_CHANGES` in `/home/pl/projects/ivory/.agents/reviewer_m4_2_gen2/handoff.md`.
+
+## 2026-09-05T22:12:48Z
+You are Milestone 4 Reviewer 2 for the Symbolics Ivory XL1200 project.
+Your assigned working directory is: `/home/pl/projects/ivory/.agents/reviewer_m4_2_gen2/`.
+Your parent conversation ID is: `ce1dbf96-c38f-492e-ac31-e7ef06be792d`.
