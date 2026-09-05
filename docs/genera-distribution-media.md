@@ -91,6 +91,12 @@ While the physical Genera 8.3 CD-ROM is held privately, its direct architectural
    - **URI**: `https://unlambda.com/download/genera/`
    - Hosts `Genera-8-5.vlod`, `snap3.tar.gz`, `snap4.tar.gz`, and Linux VLM wrappers.
 
+### 3.2 Local Combined Release Tree in Workspace
+The complete, combined release tree for OpenGenera 2.0 is available directly within this repository:
+- **Location**: [`og2/combined-release/sys.sct/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/)
+- **Contents**: 5,299 files across 71 system subsystems (e.g. `i-compiler/`, `i-sys/`, `sys/`, `sys2/`, `storage/`, `network/`, `clim/`, `clos/`, `debugger/`).
+- **Purpose**: Serves as the primary local reference for Ivory instruction semantics, macros, compiler AST structures, and life-support channel definitions.
+
 ---
 
 ## 4. Recovered MacIvory Support 4.2 C Bootloader Sources

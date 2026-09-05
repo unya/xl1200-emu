@@ -368,6 +368,12 @@ nix develop --command cargo run --bin ivory-tape -- extract og2/DISTRIBUTION/OG2
 nix develop --command cargo run --bin ivory-tape -- cat og2/DISTRIBUTION/OG2_SOURCE_DIST.TAPE;1 "SYS:SITE;NOTICE.TEXT.119"
 ```
 
+### 8.5 Canonical OpenGenera 2.0 Combined Release Sources (`og2/combined-release/sys.sct`)
+The complete, merged OpenGenera 2.0 system source tree (5,299 files across 71 subsystems including `i-compiler`, `i-sys`, `compiler`, `clim`, `clos`, `mailer`, `network`, `debugger`, `storage`, `sys`, `sys2`, etc.) is extracted and available directly in the repository at:
+`og2/combined-release/sys.sct/`
+
+This provides the primary ground-truth reference for Lisp source code, macro definitions, opcode definitions, system constants, and runtime data structures.
+
 ---
 
 ## 9. Status & Next Milestones
