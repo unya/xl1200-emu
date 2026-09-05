@@ -372,7 +372,17 @@ nix develop --command cargo run --bin ivory-tape -- cat og2/DISTRIBUTION/OG2_SOU
 The complete, merged OpenGenera 2.0 system source tree (5,299 files across 71 subsystems including `i-compiler`, `i-sys`, `compiler`, `clim`, `clos`, `mailer`, `network`, `debugger`, `storage`, `sys`, `sys2`, etc.) is extracted and available directly in the repository at:
 `og2/combined-release/sys.sct/`
 
-This provides the primary ground-truth reference for Lisp source code, macro definitions, opcode definitions, system constants, and runtime data structures.
+#### Primary Compiler Reference Sources for Instruction Architecture:
+- **`og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~`**:  
+  The canonical ground-truth definition of the Ivory (I-Machine) macroinstruction set:
+  - Form: `(DEFOPCODE symbolic-opcode opcode-number (n-args n-returned (legal-operands)) . options)`
+  - Legal operand specifiers: `lp`, `fp`, `sp`, `pop`, `signed`, `unsigned`, `12-bit-immediate-unsigned`, `10-bit-immediate`, `byte`, `relative-pc`, `entry`.
+  - Stack contract and register flags: `:needs-tos`, `:clobbers-tos`, `:tos-unchanged`, `:needs-lp`.
+  - Corresponding runtime Lisp functions and built-in entry points.
+- **`og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~`**:  
+  The canonical Ivory instruction disassembler, detailing 18-bit halfword unpacking, 10-bit opcode slicing, and operand format decoding.
+- **`og2/combined-release/sys.sct/i-compiler/i-instruction-set.lisp.~12~`**:  
+  Instruction classification, branch/jump displacement rules, and code generation tables.
 
 ---
 

@@ -1,6 +1,6 @@
 # Symbolics Ivory Macroinstruction Set Lexicon
 
-This document provides a comprehensive technical lexicon of the instruction set architecture for the Symbolics Ivory processor (I-Machine). It is derived from the *I-Machine Architecture Specification* (Chapter 3 and Appendix F), cross-referenced with canonical OpenGenera 2.0 compiler sources (`og2/sys.sct/i-compiler/` and `og2/sys.sct/i-sys/opdef.lisp`), the VLM reference tree (`linux-vlm/translator/xtranslat.lisp`), and native Rust emulator crates (`crates/ivory-core`, `crates/ivory-disasm`, and `crates/xl1200-emu`).
+This document provides a comprehensive technical lexicon of the instruction set architecture for the Symbolics Ivory processor (I-Machine). It is derived from the *I-Machine Architecture Specification* (Chapter 3 and Appendix F), cross-referenced with canonical OpenGenera 2.0 compiler sources ([`og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~) and [`og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~)), the VLM reference tree (`linux-vlm/translator/xtranslat.lisp`), and native Rust emulator crates (`crates/ivory-core`, `crates/ivory-disasm`, and `crates/xl1200-emu`).
 
 ---
 
@@ -59,6 +59,24 @@ The 2-bit CDR code of an instruction word controls program counter (PC) progress
 | `1` | `01_2` | `cdr-nil` | *Illegal* | Execution fence; marks the end of a compiled function. Traps if executed. |
 | `2` | `10_2` | `cdr-normal` | **-1** | Used on constants following an even instruction to adjust PC back. |
 | `3` | `11_2` | `cdr-jump` | **+2 / +3** | Prefetch/constant skip: skips trailing constant words without requiring a NoOp; marks single Even-only halfword execution. |
+
+### 1.3 Canonical Compiler Definitions (`opdef.lisp` & `disassemble.lisp`)
+
+The ground truth for all Ivory macroinstructions is defined in the OpenGenera compiler source tree:
+- **[`og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~)**:  
+  Every opcode is declared using the `DEFOPCODE` macro:
+  ```lisp
+  (DEFOPCODE symbolic-opcode opcode-number (n-args n-returned (legal operands)) . options)
+  ```
+  - **Legal operand specifiers**: `lp`, `fp`, `sp`, `pop`, `signed`, `unsigned`, `12-bit-immediate-unsigned`, `10-bit-immediate`, `byte`, `relative-pc`, `entry`.
+  - **Stack & register behavior options**:
+    - `:needs-tos`: Requires Top-Of-Stack operand.
+    - `:clobbers-tos`: Overwrites or consumes Top-Of-Stack.
+    - `:tos-unchanged`: Top-Of-Stack is untouched.
+    - `:needs-lp`: Requires Local-Pointer access.
+    - `:function <name>`: Maps instruction to corresponding Lisp runtime subroutine.
+- **[`og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~)**:  
+  Canonical disassembler instruction format strings, halfword decoding logic, and operand formatting rules.
 
 ---
 

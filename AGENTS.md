@@ -107,6 +107,7 @@ When reverse engineering and implementing the emulator:
     - Kernel words beyond the 17,120-word boundary are mapped into RAM above `BOOT_ROM_START`, enabling cross-module execution between the PROM drivers and the FEP kernel.
   - **OpenGenera 2.0 Combined Release Sources**:
     - The complete extracted OpenGenera 2.0 system source tree is located at `og2/combined-release/sys.sct/` (5,299 files across 71 subsystems, e.g., `i-compiler/`, `i-sys/`, `sys/`, `sys2/`, `storage/`, `network/`). Consult this tree as the primary ground truth for Lisp system internals, instruction definitions, and data structures.
+    - **Instruction set ground truth**: Always check [`og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~) for exact opcode numbers, operand modes, and stack contracts (`DEFOPCODE`), and [`og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~) for disassembler formatting rules.
 
 ---
 
