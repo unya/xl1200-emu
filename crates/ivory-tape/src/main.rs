@@ -190,8 +190,8 @@ fn cmd_list(tape_path: &Path, filter: Option<&str>, long: bool, as_json: bool) -
 
     if long {
         println!(
-            "{:<50} | {:<10} | {:<10} | {:<8} | {:<10} | {}",
-            "Pathname", "Uncomp", "Comp", "Type", "Author", "Date"
+            "{:<50} | {:<10} | {:<10} | {:<8} | {:<10} | Date",
+            "Pathname", "Uncomp", "Comp", "Type", "Author"
         );
         println!("{:-<105}", "");
 

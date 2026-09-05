@@ -163,7 +163,7 @@ impl ConsoleChannel {
     /// Read buffer of bytes from shared memory word addresses.
     pub fn read_bytes_from_memory(bus: &SystemBus, addr: Address, len: usize) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(len);
-        let words = (len + 3) / 4;
+        let words = len.div_ceil(4);
         for i in 0..words {
             let val = bus.read_word(addr + (i as u32)).data();
             let b = val.to_be_bytes();

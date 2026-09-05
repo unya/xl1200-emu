@@ -158,7 +158,7 @@ impl DiskGeometry {
 
     /// Translate raw byte offset back to DPN.
     pub fn byte_offset_to_dpn(&self, offset: u64) -> Result<u32, GeometryError> {
-        if offset % (SECTOR_SIZE_1280 as u64) != 0 {
+        if !offset.is_multiple_of(SECTOR_SIZE_1280 as u64) {
             return Err(GeometryError::UnalignedByteOffset { offset });
         }
         let dpn = (offset / (SECTOR_SIZE_1280 as u64)) as u32;

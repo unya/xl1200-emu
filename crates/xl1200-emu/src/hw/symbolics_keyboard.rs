@@ -164,7 +164,7 @@ impl SymbolicsKeyboardMatrix {
     pub fn poll_keyboard_bytes(&mut self) -> [u8; KEYBOARD_MATRIX_BYTES] {
         self.pulse_clear();
         let mut out = [0u8; KEYBOARD_MATRIX_BYTES];
-        for byte_idx in 0..KEYBOARD_MATRIX_BYTES {
+        for slot in out.iter_mut().take(KEYBOARD_MATRIX_BYTES) {
             let mut byte_val = 0u8;
             for _bit_idx in 0..8 {
                 byte_val >>= 1;
@@ -173,7 +173,7 @@ impl SymbolicsKeyboardMatrix {
                 }
                 self.pulse_clock();
             }
-            out[byte_idx] = byte_val;
+            *slot = byte_val;
         }
         out
     }

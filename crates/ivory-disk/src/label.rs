@@ -285,9 +285,9 @@ impl DiskLabel {
         color_startup_path.copy_from_slice(&buf[184..248]);
 
         let mut reserved = [0u32; 258];
-        for i in 0..258 {
+        for (i, slot) in reserved.iter_mut().enumerate() {
             let offset = 248 + i * 4;
-            reserved[i] = BigEndian::read_u32(&buf[offset..offset + 4]);
+            *slot = BigEndian::read_u32(&buf[offset..offset + 4]);
         }
 
         let label = Self {

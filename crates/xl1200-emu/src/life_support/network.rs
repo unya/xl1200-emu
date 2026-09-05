@@ -90,7 +90,7 @@ impl NetworkChannel {
     /// Read raw packet bytes from memory starting at word address.
     pub fn read_packet(bus: &SystemBus, pkt_addr: Address) -> Vec<u8> {
         let n_bytes = bus.read_word(pkt_addr + 0).data() as usize;
-        let words = (n_bytes + 3) / 4;
+        let words = n_bytes.div_ceil(4);
         let mut data = Vec::with_capacity(n_bytes);
         for i in 0..words {
             let val = bus.read_word(pkt_addr + 1 + (i as u32)).data();

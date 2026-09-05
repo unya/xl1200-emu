@@ -1,7 +1,7 @@
 # Progress — Orchestrator Generation 2
 
 ## Current Status
-Last visited: 2026-09-06T01:00:00Z
+Last visited: 2026-09-06T01:10:00Z
 - [x] Initialized `DISPATCH.md` and `BRIEFING.md` in `orchestrator_3_gen2`
 - [x] Milestone 4 Implementation & Integration verification (Iteration 1: FAILED)
   - [x] Worker delivered implementation (11/11 tests pass)
@@ -31,17 +31,20 @@ Last visited: 2026-09-06T01:00:00Z
     - Removed synthetic `branch_self` instruction from `test_m4_tier4_debugger_continuous_execution_and_graceful_interrupt` in `m4_boot_integration_tests.rs`.
     - Aligned stepping test names to reflect authentic bare-metal stepping to monitor trap.
     - Committed via `jj` (`vypyusrn e5f40748`). All 430+ workspace tests pass with 0 errors.
-  - [/] Milestone 4 Final Quality Gate Verification (Iteration 3):
-    - [x] Dispatched `reviewer_m4_1_r3` (`8b496073`) — running
-    - [x] Dispatched `reviewer_m4_2_r3` (`d157f355`) — running
-    - [x] Dispatched `challenger_m4_1_r3` (`e949e346`) — running
-    - [x] Dispatched `challenger_m4_2_r3` (`10b28189`) — running
-    - [x] Dispatched `auditor_m4_1_r3` (`10783bad`) — running
-  - [ ] Milestone 4 Quality Gate Verdict
-- [ ] Milestone 5: E2E Testing & Acceptance Gate Verification
-  - [ ] Verify 100% E2E test suite (200 tests in TEST_READY.md)
-  - [ ] Verify all acceptance criteria in ORIGINAL_REQUEST.md (§R1–§R4)
-  - [ ] Update worklog in `.agents/worklog/` and todos in `.agents/todos/`
+  - [x] Milestone 4 Final Quality Gate Verification (Iteration 3: PASS):
+    - [x] `reviewer_m4_1_r3` (`8b496073`) — APPROVE (handoff.md verified)
+    - [x] `reviewer_m4_2_r3` (`d157f355`) — APPROVE (handoff.md verified)
+    - [x] `challenger_m4_1_r3` (`e949e346`) — CONFIRMED (handoff.md verified)
+    - [x] `challenger_m4_2_r3` (`10b28189`) — CONFIRMED (handoff.md verified)
+    - [x] `auditor_m4_1_r3` (`10783bad`) — CLEAN (handoff.md verified)
+  - [x] Milestone 4 Quality Gate Verdict: **PASS** -> Milestone 4 **DONE**
+- [/] Milestone 5: E2E Testing & Acceptance Gate Verification
+  - [/] Dispatched `worker_m5_acceptance` (`2ef1a1ab`) — running
+    - [ ] Run full workspace tests (`cargo test --workspace`)
+    - [ ] Verify 100% E2E test suite (200 tests in TEST_READY.md)
+    - [ ] Verify all acceptance criteria in ORIGINAL_REQUEST.md (§R1–§R4)
+    - [ ] Update worklog in `.agents/worklog/` and todos in `.agents/todos/`
+    - [ ] Commit via `jj`
   - [ ] Submit completion report to Sentinel for victory audit
 
 ## Iteration Status

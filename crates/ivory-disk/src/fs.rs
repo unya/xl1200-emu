@@ -68,7 +68,7 @@ pub struct FreePagesBitmap {
 
 impl FreePagesBitmap {
     pub fn new(total_pages: u32) -> Self {
-        let num_bytes = ((total_pages + 7) / 8) as usize;
+        let num_bytes = total_pages.div_ceil(8) as usize;
         Self {
             total_pages,
             bits: vec![0u8; num_bytes],
@@ -76,7 +76,7 @@ impl FreePagesBitmap {
     }
 
     pub fn from_bytes(total_pages: u32, bytes: &[u8]) -> Self {
-        let num_bytes = ((total_pages + 7) / 8) as usize;
+        let num_bytes = total_pages.div_ceil(8) as usize;
         let mut bits = vec![0u8; num_bytes];
         let copy_len = std::cmp::min(num_bytes, bytes.len());
         bits[..copy_len].copy_from_slice(&bytes[..copy_len]);

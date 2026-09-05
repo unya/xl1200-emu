@@ -98,8 +98,8 @@ pub fn decompress_payload(data: &[u8], preamble: &PreambleInfo) -> Result<Vec<u8
 
     let mut prefix_table = vec![0u16; maxmaxcode];
     let mut suffix_table = vec![0u8; maxmaxcode];
-    for i in 0..256 {
-        suffix_table[i] = i as u8;
+    for (i, slot) in suffix_table.iter_mut().take(256).enumerate() {
+        *slot = i as u8;
     }
 
     let initial_next_code = if preamble.create_reset_code {
@@ -138,8 +138,8 @@ pub fn decompress_payload(data: &[u8], preamble: &PreambleInfo) -> Result<Vec<u8
             let last_byte = last_bit / 8;
             let mut val: u64 = 0;
             let end_byte = std::cmp::min(last_byte + 1, block_bytes.len());
-            for b_idx in first_byte..end_byte {
-                val |= (block_bytes[b_idx] as u64) << ((b_idx - first_byte) * 8);
+            for (b_idx, &byte) in block_bytes.iter().enumerate().take(end_byte).skip(first_byte) {
+                val |= (byte as u64) << ((b_idx - first_byte) * 8);
             }
             val >>= first_bit % 8;
             val &= (1u64 << nbits) - 1;

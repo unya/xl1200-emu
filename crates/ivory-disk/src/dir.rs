@@ -74,6 +74,7 @@ pub struct FepDirEntry {
 }
 
 impl FepDirEntry {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name_str: &str,
         type_str: &str,
@@ -145,11 +146,10 @@ impl FepDirEntry {
             return false;
         }
 
-        if parts.len() > 1 && !parts[1].is_empty() {
-            if self.type_str() != parts[1] {
+        if parts.len() > 1 && !parts[1].is_empty()
+            && self.type_str() != parts[1] {
                 return false;
             }
-        }
 
         if parts.len() > 2 && !parts[2].is_empty() {
             if let Ok(ver) = parts[2].parse::<u32>() {

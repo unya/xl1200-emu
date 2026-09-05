@@ -60,7 +60,7 @@ impl TapeFile {
             self.raw_data.clone()
         };
 
-        let is_char = self.attributes.as_ref().map_or(true, |a| a.is_character());
+        let is_char = self.attributes.as_ref().is_none_or(|a| a.is_character());
 
         let final_data = match text_mode {
             TextMode::Translate => translate_genera_characters(&decompressed),
@@ -154,7 +154,7 @@ impl TapeArchive {
                 None
             };
 
-            let is_compressed = attributes.as_ref().map_or(false, |a| a.is_compressed());
+            let is_compressed = attributes.as_ref().is_some_and(|a| a.is_compressed());
             let uncompressed_size = attributes.as_ref().and_then(|a| a.length_in_bytes);
             let compressed_size = entry.data.len();
 

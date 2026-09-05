@@ -9,6 +9,7 @@ use ivory_core::types::{CdrCode, DataType, Word};
 pub const MERLIN_ESDI_CSR_ADDR: u32 = 0x0088_C0E8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Default)]
 pub struct MerlinEsdiStub {
     /// Latched CSR register value from previous writes
     pub csr: u32,
@@ -18,15 +19,6 @@ pub struct MerlinEsdiStub {
     pub write_count: usize,
 }
 
-impl Default for MerlinEsdiStub {
-    fn default() -> Self {
-        Self {
-            csr: 0,
-            read_count: 0,
-            write_count: 0,
-        }
-    }
-}
 
 impl MerlinEsdiStub {
     pub fn new() -> Self {

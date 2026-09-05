@@ -203,7 +203,7 @@ impl PageHashTable {
 
             // Scan the 4 entries in this bucket (each entry is 2 words: PHT0, PHT1)
             for entry_idx in 0..4 {
-                let entry_addr = bucket_base + (entry_idx * 2 as u32);
+                let entry_addr = bucket_base + (entry_idx * 2_u32);
                 let pht0 = read_word(entry_addr);
                 let pht1 = read_word(entry_addr + 1);
                 let entry = PhtEntry::decode(pht0, pht1);

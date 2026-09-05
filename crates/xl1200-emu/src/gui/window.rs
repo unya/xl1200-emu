@@ -109,8 +109,7 @@ impl SdlConsoleWindow {
                     let px_w = self.cell_w / (FONT_WIDTH as f32);
                     let px_h = self.cell_h / (FONT_HEIGHT as f32);
 
-                    for gy in 0..FONT_HEIGHT {
-                        let row_bits = glyph[gy];
+                    for (gy, &row_bits) in glyph.iter().enumerate().take(FONT_HEIGHT) {
                         if row_bits == 0 {
                             continue;
                         }

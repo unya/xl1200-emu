@@ -64,6 +64,7 @@ impl ExecutionTracer {
     }
 
     /// Record a single CPU instruction execution step.
+    #[allow(clippy::too_many_arguments)]
     pub fn trace_step(
         &mut self,
         cycle: u64,
@@ -79,7 +80,7 @@ impl ExecutionTracer {
             return;
         }
 
-        if self.interval > 1 && (cycle % (self.interval as u64) != 0) {
+        if self.interval > 1 && !cycle.is_multiple_of(self.interval as u64) {
             return;
         }
 

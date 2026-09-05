@@ -142,7 +142,7 @@ pub fn disassemble_word(addr: Address, word: Word) -> String {
             }
             DataType::Fixnum => {
                 let b = data.to_be_bytes();
-                let ascii: String = b.iter().map(|&c| if c >= 32 && c <= 126 { c as char } else { '.' }).collect();
+                let ascii: String = b.iter().map(|&c| if (32..=126).contains(&c) { c as char } else { '.' }).collect();
                 format!("{addr}: [FIXNUM cdr={:?}] {} ({data:#010x}, ASCII \"{ascii}\")", cdr, word.signed_data())
             }
             DataType::PhysicalAddress => {
@@ -349,8 +349,7 @@ pub fn extract_functions(rom: &RomImage) -> Vec<FunctionInfo> {
     let mut funcs = Vec::new();
     let words = rom.words();
 
-    for i in 0..words.len() {
-        let w = words[i];
+    for (i, &w) in words.iter().enumerate() {
         if w.tag() == DataType::HeaderI {
             let total_size = (w.data() & 0x3FFFF) as usize;
             let suffix_size = ((w.data() >> 18) & 0x3FFF) as usize;

@@ -156,7 +156,7 @@ impl HostFileChannel {
     /// Read ASCII string from memory starting at word address.
     pub fn read_string_from_memory(bus: &SystemBus, addr: Address, len: usize) -> String {
         let mut bytes = Vec::with_capacity(len);
-        let words = (len + 3) / 4;
+        let words = len.div_ceil(4);
         for i in 0..words {
             let val = bus.read_word(addr + (i as u32)).data();
             let b = val.to_be_bytes();
@@ -309,7 +309,7 @@ impl HostFileChannel {
                             if pos >= 0 {
                                 let _ = file.seek(SeekFrom::Start(pos as u64));
                             }
-                            let words = (len + 3) / 4;
+                            let words = len.div_ceil(4);
                             let mut data = Vec::with_capacity(len);
                             for i in 0..words {
                                 let val = bus.read_word(cmd_addr + 7 + (i as u32)).data();
@@ -354,7 +354,7 @@ impl HostFileChannel {
                             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
                             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
 
-                            bus.write_word(cmd_addr + 7, Word::new(CdrCode::Next, DataType::Fixnum, ((size + 1023) / 1024) as u32));
+                            bus.write_word(cmd_addr + 7, Word::new(CdrCode::Next, DataType::Fixnum, size.div_ceil(1024) as u32));
                             bus.write_word(cmd_addr + 8, Word::new(CdrCode::Next, DataType::Fixnum, size as u32));
                             bus.write_word(cmd_addr + 9, Word::new(CdrCode::Next, DataType::Fixnum, if is_dir { 1 } else { 0 }));
                             bus.write_word(cmd_addr + 10, Word::new(CdrCode::Next, DataType::Fixnum, 0)); // date
