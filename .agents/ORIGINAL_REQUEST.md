@@ -216,3 +216,39 @@ Augment emulator test suites with automated tests based on Genera 8 documentatio
 - [ ] Injected command `Hello` or `Help` produces corresponding command output and re-issues `FEP> `.
 - [ ] Execution does not lock up, panic, or halt in an unrecoverable state when handling valid or unrecognized FEP commands.
 - [ ] `cargo test --workspace` passes 100% with all existing and newly augmented tests passing cleanly.
+
+## Follow-up — 2026-09-05T19:59:42Z
+
+Implement standalone XL1200 / NXP1000 hardware platform emulation in `xl1200-emu`, executing authentic FEP 3.30 boot PROMs (`ivory-fep-roms/fep330/rom.dump`), booting from a synthetic or authentic FEP filesystem disk image containing `IFEP-Kernel`, implementing either SCSI or ESDI storage as determined by ROM routine analysis while stubbing the other, and providing dual support for the physical B/W video framebuffer and serial UART console.
+
+Working directory: /home/pl/projects/ivory
+Integrity mode: development
+
+## Requirements
+
+### R1. FEP Filesystem Disk Image Tooling & Image Generation
+Create tooling within the workspace to format and generate virtual disk images containing a valid FEP filesystem with `IFEP-Kernel` (from `docs/reference/macivory/fep/IFEP-Kernel` or extracted boot files) so the FEP PROM bootloader can locate and load the kernel file.
+
+### R2. Storage Subsystem Emulation (SCSI vs ESDI)
+Analyze the FEP 3.30 ROM probing routines to identify whether SCSI (WD33C93) or ESDI (Merlin) is simpler or probed first. Implement full read-path emulation for that primary controller sufficient to serve FEP filesystem disk read requests, and provide a clean register stub for the secondary controller.
+
+### R3. Dual Physical Console & Serial UART Emulation
+Implement both the physical B/W bitmapped video console (framebuffer memory, raster timing/registers, and keyboard event routing) and the serial UART controller (supporting headless NXP1000-style FEP console interaction over standard serial I/O or terminal streams).
+
+### R4. Authentic Reset & Boot Execution Fidelity
+Run the emulator starting from reset vector `0o777400100` (Even phase) with authentic FEP 3.30 ROM binaries without synthetic guest instruction injections. The CPU must execute authentic ROM startup routines, configure hardware registers, probe disk storage, load `IFEP-Kernel`, and output diagnostic/prompt text through the console and serial UART.
+
+## Acceptance Criteria
+
+### Automated Build & Unit Tests
+- [ ] `cargo build --workspace` compiles cleanly without warnings or errors.
+- [ ] `cargo test` passes across all workspace crates.
+
+### Disk Formatting & Validation Tooling
+- [ ] Tooling exists (e.g. CLI binary or library module) that produces a virtual disk image with a valid FEP partition map, volume header, and directory entries referencing `IFEP-Kernel`.
+- [ ] A verification test parses the generated disk image and confirms partition layout, block checksums, and file stream readability.
+
+### Emulation Execution & Boot Flow
+- [ ] Executing `xl1200-emu` with the FEP 3.30 ROM and generated disk image advances through cold boot sequence past the reset vector `0o777400100` for at least 50,000 genuine CPU cycles without encountering an illegal instruction, bus lockup, or `%halt`.
+- [ ] The emulator demonstrates active storage controller register reads/writes and successfully transfers blocks from the virtual disk into guest memory.
+- [ ] Boot diagnostic output or prompt characters are actively emitted to the serial UART stream and/or rendered into the B/W video framebuffer.

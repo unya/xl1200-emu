@@ -6,6 +6,7 @@ members = [
     "crates/ivory-disasm",
     "crates/xl1200-emu",
     "crates/ivory-tape",
+    "crates/ivory-disk",
 ]
 
 [workspace.package]

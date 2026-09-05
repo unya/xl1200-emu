@@ -239,6 +239,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ivory-disk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "byteorder",
+ "clap",
+ "ivory-core",
+ "ivory-rom",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ivory-rom"
 version = "0.1.0"
 dependencies = [
