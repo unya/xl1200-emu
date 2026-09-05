@@ -17,8 +17,22 @@ use ivory_disasm::disassemble_word;
 use rustyline::error::ReadlineError;
 use rustyline::history::History;
 use rustyline::DefaultEditor;
+use crate::interrupt::InterruptHandle;
 use crate::life_support::LifeSupportManager;
 use std::path::{Path, PathBuf};
+
+/// Reason why execution paused or stopped during `continue_exec` or `step_n`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// Target reached a registered breakpoint address.
+    Breakpoint(Address),
+    /// CPU executed a HALT instruction.
+    Halted,
+    /// Execution was interrupted by user or OS signal (Ctrl-C).
+    Interrupted,
+    /// Explicit step budget reached.
+    StepLimitReached,
+}
 
 /// Interactive debugger harness wrapping CPU, bus, tracer, and readline REPL.
 pub struct Debugger {
@@ -28,6 +42,7 @@ pub struct Debugger {
     pub tracer: ExecutionTracer,
     pub history_path: PathBuf,
     pub life_support: Option<LifeSupportManager>,
+    pub interrupt: InterruptHandle,
 }
 
 impl Debugger {
@@ -48,7 +63,25 @@ impl Debugger {
             tracer: ExecutionTracer::new(),
             history_path,
             life_support: None,
+            interrupt: InterruptHandle::new(),
         }
+    }
+
+    /// Check whether an interrupt has been requested (locally or via OS signal).
+    #[inline]
+    pub fn is_interrupted(&self) -> bool {
+        self.interrupt.is_interrupted()
+    }
+
+    /// Clear pending interrupt flags.
+    #[inline]
+    pub fn clear_interrupt(&mut self) {
+        self.interrupt.clear();
+    }
+
+    /// Obtain a clone of the interrupt handle for external control.
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.interrupt.clone()
     }
 
     /// Set a custom path for the command history file.
@@ -133,9 +166,16 @@ impl Debugger {
         Ok(hit_bp)
     }
 
-    /// Step N halfword instructions or until a breakpoint is hit.
-    pub fn step_n(&mut self, count: usize) -> Result<(), String> {
+    /// Step N halfword instructions or until a breakpoint is hit, CPU halts, or interrupted.
+    pub fn step_n(&mut self, count: usize) -> Result<StopReason, String> {
+        self.clear_interrupt();
         for i in 1..=count {
+            if self.is_interrupted() {
+                self.clear_interrupt();
+                println!("\n[*] Stepping interrupted by user at cycle {}, PC={}", self.cpu.state.cycle_count, self.cpu.state.pc);
+                return Ok(StopReason::Interrupted);
+            }
+
             let pc_before = self.cpu.state.pc;
             let word = self.bus.read_word(pc_before.address);
             let hit = self.step_instruction()?;
@@ -146,36 +186,46 @@ impl Debugger {
 
             if hit {
                 println!("[*] Breakpoint hit at address {}", self.cpu.state.pc.address);
-                break;
+                return Ok(StopReason::Breakpoint(self.cpu.state.pc.address));
             }
             if self.cpu.state.halted {
                 println!("[*] CPU halted at cycle {}", self.cpu.state.cycle_count);
-                break;
+                return Ok(StopReason::Halted);
             }
         }
-        Ok(())
+        Ok(StopReason::StepLimitReached)
     }
 
-    /// Continue execution until breakpoint or halt.
-    pub fn continue_exec(&mut self) -> Result<(), String> {
-        let max_cycles = 1_000_000;
-        let mut count = 0;
+    /// Continue execution until breakpoint, halt, interrupt, or optional step limit.
+    pub fn continue_exec(&mut self, step_limit: Option<usize>) -> Result<StopReason, String> {
+        let mut count: usize = 0;
+        self.clear_interrupt();
 
-        while count < max_cycles {
+        loop {
+            if self.is_interrupted() {
+                self.clear_interrupt();
+                println!("\n[*] Execution interrupted by user at cycle {}, PC={}", self.cpu.state.cycle_count, self.cpu.state.pc);
+                return Ok(StopReason::Interrupted);
+            }
+
+            if let Some(limit) = step_limit {
+                if count >= limit {
+                    println!("[*] Step limit reached ({limit} cycles) at cycle {}, PC={}", self.cpu.state.cycle_count, self.cpu.state.pc);
+                    return Ok(StopReason::StepLimitReached);
+                }
+            }
+
             count += 1;
             let hit = self.step_instruction()?;
             if hit {
                 println!("[*] Breakpoint hit at {}", self.cpu.state.pc);
-                return Ok(());
+                return Ok(StopReason::Breakpoint(self.cpu.state.pc.address));
             }
             if self.cpu.state.halted {
                 println!("[*] CPU halted at cycle {}", self.cpu.state.cycle_count);
-                return Ok(());
+                return Ok(StopReason::Halted);
             }
         }
-
-        println!("[!] Execution paused after reaching maximum step threshold ({max_cycles} cycles)");
-        Ok(())
     }
 
     /// Disassemble words starting at given address.
@@ -287,7 +337,8 @@ impl Debugger {
                         }
 
                         "continue" | "c" => {
-                            if let Err(e) = self.continue_exec() {
+                            let limit = parts.get(1).and_then(|s| s.parse::<usize>().ok());
+                            if let Err(e) = self.continue_exec(limit) {
                                 println!("[!] Execution error: {e}");
                             }
                         }
@@ -531,7 +582,7 @@ impl Debugger {
         println!("Available Commands:");
         println!("  step [N] / s [N]         Single-step N instruction halfwords");
         println!("  stepword [N] / sw [N]    Step N full 40-bit words (Even + Odd)");
-        println!("  continue / c             Run until breakpoint or halt");
+        println!("  continue [N] / c [N]     Run continuously (or up to N cycles) until breakpoint, halt, or Ctrl-C");
         println!("  break <addr> / b <addr>  Set breakpoint (e.g. 0o777400100)");
         println!("  delete <idx/addr> / del  Remove a breakpoint");
         println!("  breakpoints / bl         List all active breakpoints");

@@ -54,9 +54,13 @@ struct Args {
     #[arg(long)]
     x11_display: Option<u32>,
 
-    /// Number of instruction halfwords to step in batch mode
-    #[arg(short = 's', long, default_value = "16")]
-    steps: usize,
+    /// Number of instruction halfwords to step in batch mode (runs continuously if omitted)
+    #[arg(short = 's', long)]
+    steps: Option<usize>,
+
+    /// Drop into interactive debugger REPL if interrupted by Ctrl-C
+    #[arg(long)]
+    repl_on_interrupt: bool,
 
     /// Launch interactive debugger REPL
     #[arg(short = 'i', long)]
@@ -93,6 +97,7 @@ struct Args {
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
+    let _ = xl1200_emu::interrupt::install_signal_handler();
     let args = Args::parse();
 
     let is_macivory = args.macivory || args.model.to_lowercase() == "macivory";
@@ -254,9 +259,19 @@ fn main() -> Result<()> {
         println!("\n[*] Entering interactive debugger REPL. Type 'help' for commands.");
         dbg.run_interactive()?;
     } else {
-        println!("\n[*] Running batch mode: stepping {} halfword instructions:", args.steps);
+        let continuous = args.steps.is_none() || args.steps == Some(0);
+        let max_steps = args.steps.unwrap_or(usize::MAX);
+        let mut step_count: usize = 0;
+
+        if continuous {
+            println!("\n[*] Running continuous execution mode (press Ctrl-C to interrupt):");
+        } else {
+            println!("\n[*] Running batch mode: stepping {} halfword instructions:", max_steps);
+        }
+
         let mut command_injected = false;
         let mut command_consumed = false;
+        let mut interrupted = false;
 
         // Check if prompt is already present initially
         if let Some(cmd) = &args.send_command {
@@ -272,19 +287,37 @@ fn main() -> Result<()> {
             }
         }
 
-        for _ in 0..args.steps {
+        const GUI_POLL_CADENCE: usize = 1024;
+        let mut last_gui_poll: usize = 0;
+
+        loop {
+            if dbg.is_interrupted() {
+                dbg.clear_interrupt();
+                interrupted = true;
+                println!("\n[*] Execution interrupted by user at cycle {}, PC={}", dbg.cpu.state.cycle_count, dbg.cpu.state.pc);
+                break;
+            }
+
+            if !continuous && step_count >= max_steps {
+                break;
+            }
+
             #[cfg(feature = "gui")]
             if let Some(ref mut win) = gui_window {
-                let (keys, quit) = win.poll_events();
-                if quit {
-                    println!("[*] Console window closed, ending batch execution.");
-                    break;
-                }
-                if let Some(ref mut ls) = dbg.life_support {
-                    for k in keys {
-                        ls.cold_load.inject_keystroke(k);
+                if step_count == 0 || step_count.saturating_sub(last_gui_poll) >= GUI_POLL_CADENCE {
+                    last_gui_poll = step_count;
+                    let (keys, quit) = win.poll_events();
+                    if quit {
+                        println!("[*] Console window closed, stopping execution.");
+                        interrupted = true;
+                        break;
                     }
-                    let _ = win.render(&ls.cold_load.terminal);
+                    if let Some(ref mut ls) = dbg.life_support {
+                        for k in keys {
+                            ls.cold_load.inject_keystroke(k);
+                        }
+                        let _ = win.render(&ls.cold_load.terminal);
+                    }
                 }
             }
 
@@ -319,17 +352,28 @@ fn main() -> Result<()> {
                     }
                 }
                 Err(e) => {
+                    if dbg.cpu.state.halted {
+                        println!("[*] CPU halted at cycle {}", dbg.cpu.state.cycle_count);
+                        break;
+                    }
                     return Err(anyhow::anyhow!("CPU execution error at cycle {}: {}", dbg.cpu.state.cycle_count, e));
                 }
             }
+
+            if dbg.cpu.state.halted {
+                println!("[*] CPU halted at cycle {}", dbg.cpu.state.cycle_count);
+                break;
+            }
+
+            step_count += 1;
         }
 
-        // If command was specified, ensure it was injected and consumed
+        // If command was specified, ensure it was injected and consumed unless interrupted
         if let Some(cmd) = &args.send_command {
-            if !command_injected {
-                anyhow::bail!("FEP> prompt was not reached during batch execution; command {:?} was not injected", cmd);
+            if !command_injected && !interrupted {
+                anyhow::bail!("FEP> prompt was not reached during execution; command {:?} was not injected", cmd);
             }
-            if !command_consumed {
+            if !command_consumed && !interrupted {
                 println!("[*] Stepping until command {:?} is consumed by FEP...", cmd);
                 for _ in 0..1000 {
                     if let Some(ref ls) = dbg.life_support {
@@ -362,7 +406,17 @@ fn main() -> Result<()> {
                 let _ = win.render(&ls.cold_load.terminal);
             }
         }
-        println!("\n[*] Batch stepping complete. Final cycle count: {}", dbg.cpu.state.cycle_count);
+
+        if continuous {
+            println!("\n[*] Execution finished. Final cycle count: {}", dbg.cpu.state.cycle_count);
+        } else {
+            println!("\n[*] Batch stepping complete. Final cycle count: {}", dbg.cpu.state.cycle_count);
+        }
+
+        if interrupted && args.repl_on_interrupt {
+            println!("\n[*] Transitioning to interactive debugger REPL. Type 'help' for commands.");
+            dbg.run_interactive()?;
+        }
     }
 
     // Save snapshot on exit if requested

@@ -5,6 +5,7 @@ pub mod cpu;
 pub mod debugger;
 pub mod fep;
 pub mod gui;
+pub mod interrupt;
 pub mod life_support;
 pub mod macivory;
 pub mod pht;
@@ -14,8 +15,9 @@ pub mod trace;
 
 pub use bus::SystemBus;
 pub use cpu::IvoryCpu;
-pub use debugger::Debugger;
+pub use debugger::{Debugger, StopReason};
 pub use fep::{FepCommArea, FepController};
+pub use interrupt::InterruptHandle;
 pub use life_support::xephyr::XephyrServer;
 pub use life_support::{HostPersonality, LifeSupportManager};
 pub use macivory::{ColdLoadOpcode, GuestStatus, MacIvoryLifeSupport, ResetRequest};
