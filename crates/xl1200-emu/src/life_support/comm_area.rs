@@ -94,6 +94,41 @@ pub mod slot {
     pub const PAD2: u32 = 59;
 }
 
+/// Signal bitmask definitions for `GUEST_TO_HOST_SIGNALS` and `HOST_TO_GUEST_SIGNALS`.
+pub mod signal {
+    pub const COLD_LOAD_INPUT: u32 = 0x0000_0001;  // Bit 0: Cold-Load keyboard input available
+    pub const COLD_LOAD_OUTPUT: u32 = 0x0000_0002; // Bit 1: Cold-Load display output ready
+    pub const CONSOLE_INPUT: u32 = 0x0000_0004;   // Bit 2: Console/X11 input events available
+    pub const CONSOLE_OUTPUT: u32 = 0x0000_0008;  // Bit 3: Console/X11 draw requests queued
+    pub const DISK: u32 = 0x0000_0010;            // Bit 4: Disk command queued / I/O completion
+    pub const HOST_FILE: u32 = 0x0000_0020;       // Bit 5: Host filesystem request / reply
+    pub const NETWORK: u32 = 0x0000_0040;         // Bit 6: Network packet transmit / receive
+    pub const COMMAND: u32 = 0x0000_0080;         // Bit 7: RPC command request / reply
+
+    // Aliases matching PascalCase names in report / requirements:
+    #[allow(non_upper_case_globals)]
+    pub const ColdLoadInputSignal: u32 = COLD_LOAD_INPUT;
+    #[allow(non_upper_case_globals)]
+    pub const ColdLoadOutputSignal: u32 = COLD_LOAD_OUTPUT;
+    #[allow(non_upper_case_globals)]
+    pub const ConsoleInputSignal: u32 = CONSOLE_INPUT;
+    #[allow(non_upper_case_globals)]
+    pub const ConsoleOutputSignal: u32 = CONSOLE_OUTPUT;
+    #[allow(non_upper_case_globals)]
+    pub const DiskSignal: u32 = DISK;
+    #[allow(non_upper_case_globals)]
+    pub const HostFileSignal: u32 = HOST_FILE;
+    #[allow(non_upper_case_globals)]
+    pub const NetworkSignal: u32 = NETWORK;
+    #[allow(non_upper_case_globals)]
+    pub const CommandSignal: u32 = COMMAND;
+}
+
+pub use signal::{
+    ColdLoadInputSignal, ColdLoadOutputSignal, ConsoleInputSignal, ConsoleOutputSignal,
+    DiskSignal, HostFileSignal, NetworkSignal, CommandSignal,
+};
+
 /// Octal physical address of the FEP Communication Area (0o001010000).
 pub const FEP_COMM_AREA_ADDRESS: u32 = 0o001010000;
 

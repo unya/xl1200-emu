@@ -326,7 +326,25 @@ impl LifeSupportManager {
         let run_lights = bus.read_word(comm_base + slot::RUN_LIGHTS).data();
         self.cold_load.terminal.set_run_lights(run_lights);
 
-        // Poll each channel
+        // Read and clear guest-to-host signals, dispatching to signaled channels
+        let g2h = bus.read_word(comm_base + slot::GUEST_TO_HOST_SIGNALS).data();
+        if g2h != 0 {
+            bus.write_word(comm_base + slot::GUEST_TO_HOST_SIGNALS, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+            if g2h & comm_area::signal::ColdLoadOutputSignal != 0 {
+                self.cold_load.poll(bus);
+            }
+            if g2h & comm_area::signal::ConsoleOutputSignal != 0 {
+                self.console.poll(bus);
+            }
+            if g2h & comm_area::signal::DiskSignal != 0 {
+                self.disk.poll(bus);
+            }
+            if g2h & comm_area::signal::NetworkSignal != 0 {
+                self.network.poll(bus);
+            }
+        }
+
+        // Periodic background polling for all active channels
         self.cold_load.poll(bus);
         self.console.poll(bus);
         self.disk.poll(bus);

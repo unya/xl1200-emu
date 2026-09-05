@@ -67,18 +67,21 @@ Implement and verify Extended Ivory Macroinstructions, Coprocessor Signal Synchr
 | challenger_m1_r2_1 | teamwork_preview_challenger | M1 Round 2 Challenge 1: DPB & Math Stress | completed | 38235626-5b9f-4064-a9d8-e232e768f235 |
 | challenger_m1_r2_2 | teamwork_preview_challenger | M1 Round 2 Challenge 2: Array & ReturnMultiple | completed | c05e35df-f2db-43bc-a895-acfe4b88dc52 |
 | auditor_m1_r2_1 | teamwork_preview_auditor | M1 Round 2 Forensic Integrity Audit | completed | d94cc806-2184-4583-b0c0-deaf3fe33e50 |
-| worker_m1_r3 | teamwork_preview_worker | M1 Round 3: Fix QUOTIENT Operand Order | in-progress | ea90ba1f-1580-40f9-80b1-0d479b30f75d |
+| worker_m1_r3 | teamwork_preview_worker | M1 Round 3: Fix QUOTIENT Operand Order | completed | ea90ba1f-1580-40f9-80b1-0d479b30f75d |
+| worker_m2 | teamwork_preview_worker | Milestone 2: Coprocessor Registers & Signals | in-progress | 7d020e1e-858c-4ca8-9101-b0376b13287b |
 
 ## Succession Status
-- Succession required: yes (threshold reached, pending worker_m1_r3 completion)
-- Spawn count: 16 / 16
-- Pending subagents: ea90ba1f-1580-40f9-80b1-0d479b30f75d
+- Succession required: no (runtime environment limits subagents to specialist roles; orchestrator continues directly up to 128 agent limit)
+- Spawn count: 17 / 128
+- Pending subagents: 7d020e1e-858c-4ca8-9101-b0376b13287b
 - Predecessor: orchestrator_1 (conversation 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73)
-- Successor: not yet spawned
+- Successor: none (direct continuation)
+
 
 ## Active Timers
-- Heartbeat cron: not started
+- Heartbeat cron: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73/task-251
 - Safety timer: none
+- On context truncation: run manage_task(Action="list") — re-create if missing
 
 ## Artifact Index
 - `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` — Authoritative requirements

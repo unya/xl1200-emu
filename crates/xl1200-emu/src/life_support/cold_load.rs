@@ -159,7 +159,7 @@ impl ColdLoadChannel {
             let cur = bus.read_word(comm_base + crate::life_support::comm_area::slot::HOST_TO_GUEST_SIGNALS).data();
             bus.write_word(
                 comm_base + crate::life_support::comm_area::slot::HOST_TO_GUEST_SIGNALS,
-                Word::new(CdrCode::Next, DataType::Fixnum, cur | 1),
+                Word::new(CdrCode::Next, DataType::Fixnum, cur | crate::life_support::comm_area::signal::ColdLoadInputSignal),
             );
         }
         ok

@@ -486,32 +486,27 @@ pub fn generate_coprocessor_bootloader() -> Vec<Word> {
     // 3. Interactive command loop using dedicated scratch RAM locations:
     const SCRATCH_TAKE: u32 = 0o000010000;
     const SCRATCH_CHAR: u32 = 0o000010001;
-    const SCRATCH_DSP_PUT: u32 = 0o000010002;
 
     let loop_start_idx = words.len();
 
-    // Check if keyboard queue is empty (kbd_put_index == kbd_take_index):
-    // Read kbd_put_index:
-    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012122));
-    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
-    // Read kbd_take_index:
-    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012123));
-    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
-    // Compare for equality:
-    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::SP, 0)));
-    // If equal, branch back to loop_start:
-    let branch_true_idx = words.len();
-    let disp_to_start = (loop_start_idx as i32 - branch_true_idx as i32) * 2;
-    words.push(packed_word_single(branch_halfword(op::BRANCH_TRUE, disp_to_start)));
-
-    // Keystroke available: consume character from keyboard queue:
-    // A. Read kbd_take_index and store in SCRATCH_TAKE:
+    // Read kbd_take_index into SCRATCH_TAKE:
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_TAKE));
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012123));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
     words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
 
-    // B. Read keystroke word at 0o001012125 + take_index, mask with 0xFF, and store in SCRATCH_CHAR:
+    // Check if keyboard queue is empty (kbd_put_index == kbd_take_index):
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012122));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_TAKE));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::SP, 0)));
+    let branch_true_idx = words.len();
+    let disp_to_start = (loop_start_idx as i32 - branch_true_idx as i32) * 2;
+    words.push(packed_word_single(branch_halfword(op::BRANCH_TRUE, disp_to_start)));
+
+    // Keystroke available: consume character from keyboard queue:
+    // Read keystroke word at 0o001012125 + take_index, mask with 0xFF, and store in SCRATCH_CHAR:
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012125));
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_TAKE));
@@ -522,7 +517,7 @@ pub fn generate_coprocessor_bootloader() -> Vec<Word> {
     words.push(packed_word_single(halfword(op::LOGAND, AddressingMode::SP, 0)));
     words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
 
-    // C. Advance kbd_take_index = (take_index + 1) & 31 and write back to 0o001012123:
+    // Advance kbd_take_index = (take_index + 1) & 31 and write back to 0o001012123:
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012123));
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_TAKE));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
@@ -532,24 +527,21 @@ pub fn generate_coprocessor_bootloader() -> Vec<Word> {
     words.push(packed_word_single(halfword(op::LOGAND, AddressingMode::SP, 0)));
     words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
 
-    // D. Read dsp_put_index from 0o001012312 and store in SCRATCH_DSP_PUT:
-    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_DSP_PUT));
-    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012312));
-    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
-    words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
+    // Clear bit 0 (ColdLoadInputSignal) in HOST_TO_GUEST_SIGNALS (0o001011000 + 19):
+    push_mem_write(&mut words, 0o001011000 + 19, 0);
 
-    // E. Write character to display element (0o001012315 + dsp_put_index):
+    // Write character to display element (0o001012315 + dsp_put_index):
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012315));
-    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_DSP_PUT));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012312));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
     words.push(packed_word_single(halfword(op::ADD, AddressingMode::SP, 0)));
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
     words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
 
-    // F. Advance dsp_put_index = (dsp_put + 1) & 127 and write back to 0o001012312:
+    // Advance dsp_put_index = (dsp_put + 1) & 127 and write back to 0o001012312:
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012312));
-    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_DSP_PUT));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012312));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
     words.push(Word::new(CdrCode::Next, DataType::Fixnum, 1));
     words.push(packed_word_single(halfword(op::ADD, AddressingMode::SP, 0)));
@@ -557,7 +549,12 @@ pub fn generate_coprocessor_bootloader() -> Vec<Word> {
     words.push(packed_word_single(halfword(op::LOGAND, AddressingMode::SP, 0)));
     words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
 
-    // G. Branch back to loop_start:
+    // Assert bit 1 (ColdLoadOutputSignal) in GUEST_TO_HOST_SIGNALS and notify host via %coprocessor-write 0o1010:
+    words.push(Word::new(CdrCode::Next, DataType::Fixnum, 2));
+    let coproc_write_inst = HalfwordInstruction::from_raw(((op::COPROCESSOR_WRITE as u32) << 10) | 0o1010);
+    words.push(packed_word_single(coproc_write_inst));
+
+    // Branch back to loop_start:
     let branch_back_idx = words.len();
     let disp_to_start2 = (loop_start_idx as i32 - branch_back_idx as i32) * 2;
     words.push(packed_word_single(branch_halfword(op::BRANCH, disp_to_start2)));

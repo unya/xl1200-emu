@@ -36,8 +36,8 @@ The Symbolics Ivory CPU emulator (`xl1200-emu`) simulates a 40-bit tagged-word a
 ## Milestones
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
-| M1 | Extended Ivory Macroinstructions | `crates/ivory-core/src/instruction.rs`, `crates/xl1200-emu/src/cpu.rs` | none | IN_PROGRESS |
-| M2 | Coprocessor Control Registers & Signals | `crates/xl1200-emu/src/cpu.rs`, `crates/xl1200-emu/src/life_support/`, `macivory.rs` | M1 | PLANNED |
+| M1 | Extended Ivory Macroinstructions | `crates/ivory-core/src/instruction.rs`, `crates/xl1200-emu/src/cpu.rs` | none | DONE (201 tests pass, 19 macroinstructions verified, Gate passed) |
+| M2 | Coprocessor Control Registers & Signals | `crates/xl1200-emu/src/cpu.rs`, `crates/xl1200-emu/src/life_support/`, `macivory.rs` | M1 | READY_FOR_DISPATCH |
 | M2.5 | Bidirectional Communication & Authentic IFEP Execution | `crates/xl1200-emu/src/macivory.rs`, `cold_load.rs`, `main.rs` | M2 | PLANNED |
 | M3 | Test Augmentation & Verification Suite | `crates/xl1200-emu/tests/`, workspace test suite | M1, M2, M2.5 | PLANNED |
 

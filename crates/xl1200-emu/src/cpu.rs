@@ -17,6 +17,10 @@ pub struct IvoryCpu {
     pub binding_stack_pointer: Address,
     /// Binding stack upper limit
     pub binding_stack_limit: Address,
+    /// True if CPU is waiting for an external event or signal
+    pub waiting_for_event: bool,
+    /// Pending interrupt or sequence break requested
+    pub interrupt_pending: bool,
 }
 
 impl Default for IvoryCpu {
@@ -33,6 +37,8 @@ impl IvoryCpu {
             registers: InternalRegisters::new(),
             binding_stack_pointer: Address(0o000030000),
             binding_stack_limit: Address(0o000040000),
+            waiting_for_event: false,
+            interrupt_pending: false,
         }
     }
 
@@ -42,6 +48,8 @@ impl IvoryCpu {
         self.registers = InternalRegisters::new();
         self.binding_stack_pointer = Address(0o000030000);
         self.binding_stack_limit = Address(0o000040000);
+        self.waiting_for_event = false;
+        self.interrupt_pending = false;
         self.sync_state_from_registers();
     }
 
@@ -49,6 +57,8 @@ impl IvoryCpu {
     pub fn reset_with_bus(&mut self, bus: &SystemBus) {
         self.state.reset();
         self.registers = InternalRegisters::new();
+        self.waiting_for_event = false;
+        self.interrupt_pending = false;
 
         // Default initial stack and binding stack pointers to scratch RAM
         let default_stack = Address(0o000020000);
@@ -137,6 +147,26 @@ impl IvoryCpu {
         } else {
             Word::new(CdrCode::Next, DataType::Nil, 0)
         }
+    }
+
+    /// Check if host-to-guest signals unblock a waiting CPU.
+    /// Returns true if unblocked (or not waiting).
+    pub fn check_wait_unblock(&mut self, bus: &SystemBus) -> bool {
+        let comm_base = Address(crate::life_support::comm_area::EMB_COMM_AREA_ADDRESS);
+        let signals = bus.read_word(comm_base + crate::life_support::comm_area::slot::HOST_TO_GUEST_SIGNALS).data();
+        if signals != 0 {
+            self.waiting_for_event = false;
+            self.interrupt_pending = true;
+            true
+        } else {
+            !self.waiting_for_event
+        }
+    }
+
+    /// Compute 32-bit bit-packed Gregorian calendar clock matching VLM / Genera:
+    /// `(year - 1990) << 26 | month << 22 | day << 17 | hour << 12 | minute << 6 | second`
+    pub fn current_calendar_clock() -> u32 {
+        current_calendar_clock()
     }
 
     /// Resolve the effective memory address for an operand in FP, LP, or SP mode.
@@ -248,6 +278,18 @@ impl IvoryCpu {
     pub fn step(&mut self, bus: &mut SystemBus) -> Result<(), String> {
         if self.state.halted {
             return Err("CPU is halted".to_string());
+        }
+
+        if self.waiting_for_event {
+            let comm_base = Address(crate::life_support::comm_area::EMB_COMM_AREA_ADDRESS);
+            let signals = bus.read_word(comm_base + crate::life_support::comm_area::slot::HOST_TO_GUEST_SIGNALS).data();
+            if signals != 0 {
+                self.waiting_for_event = false;
+                self.interrupt_pending = true;
+            } else {
+                self.state.cycle_count += 1;
+                return Ok(());
+            }
         }
 
         let current_pc = self.state.pc;
@@ -372,7 +414,12 @@ impl IvoryCpu {
             }
 
             op::CHECK_PREEMPT_REQUEST => {
-                // Check if an interrupt or preempt request is pending
+                let comm_base = Address(crate::life_support::comm_area::EMB_COMM_AREA_ADDRESS);
+                let signals = bus.read_word(comm_base + crate::life_support::comm_area::slot::HOST_TO_GUEST_SIGNALS).data();
+                if signals != 0 {
+                    self.interrupt_pending = true;
+                    self.waiting_for_event = false;
+                }
             }
 
             op::READ_INTERNAL_REGISTER => {
@@ -1231,29 +1278,88 @@ impl IvoryCpu {
 
             op::COPROCESSOR_READ => {
                 let reg_num = inst.raw & 0x3FF;
-                let val = match reg_num {
-                    0o1002 => { // 0x202 CoprocessorRegisterMicrosecondClock
+                let word = match reg_num {
+                    0o1002 => { // CoprocessorRegisterMicrosecondClock
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default();
-                        now.as_micros() as u32
+                        Word::new(CdrCode::Next, DataType::Fixnum, now.as_micros() as u32)
                     }
-                    _ => 0,
+                    0o1203 => { // CoprocessorRegisterCalendarClock
+                        Word::new(CdrCode::Next, DataType::Fixnum, current_calendar_clock())
+                    }
+                    0o1210 => { // CoprocessorRegisterConsoleInputAvailableP
+                        let comm_base = Address(crate::life_support::comm_area::EMB_COMM_AREA_ADDRESS);
+                        let sigs = bus.read_word(comm_base + crate::life_support::comm_area::slot::HOST_TO_GUEST_SIGNALS).data();
+                        let mut input_avail = (sigs & crate::life_support::comm_area::signal::ColdLoadInputSignal) != 0;
+
+                        let cl_ptr = bus.read_word(comm_base + crate::life_support::comm_area::slot::COLD_LOAD_CHANNEL).data();
+                        if cl_ptr != crate::life_support::comm_area::NULL_EMB_PTR {
+                            let cl_addr = crate::life_support::comm_area::from_emb_ptr(cl_ptr);
+                            let kbd_ptr = bus.read_word(cl_addr + 3).data();
+                            if kbd_ptr != crate::life_support::comm_area::NULL_EMB_PTR {
+                                let kbd_addr = crate::life_support::comm_area::from_emb_ptr(kbd_ptr);
+                                let put = bus.read_word(kbd_addr + 2).data();
+                                let take = bus.read_word(kbd_addr + 3).data();
+                                if put != take {
+                                    input_avail = true;
+                                }
+                            }
+                        }
+
+                        if input_avail {
+                            Word::new(CdrCode::Next, DataType::Symbol, 0o001011005) // Symbol T
+                        } else {
+                            Word::new(CdrCode::Next, DataType::Symbol, 0o001011000) // Symbol NIL
+                        }
+                    }
+                    0o1211 => { // CoprocessorRegisterWaitForEvent
+                        let comm_base = Address(crate::life_support::comm_area::EMB_COMM_AREA_ADDRESS);
+                        let sigs = bus.read_word(comm_base + crate::life_support::comm_area::slot::HOST_TO_GUEST_SIGNALS).data();
+                        if sigs != 0 {
+                            self.waiting_for_event = false;
+                            self.interrupt_pending = true;
+                        }
+                        Word::new(CdrCode::Next, DataType::Symbol, 0o001011005) // Symbol T
+                    }
+                    0o1000..=0o1017 => { // MacIvory hardware registers
+                        Word::new(CdrCode::Next, DataType::Fixnum, 0)
+                    }
+                    _ => Word::new(CdrCode::Next, DataType::Fixnum, 0),
                 };
-                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, val));
+                self.push_stack(bus, word);
             }
 
             op::COPROCESSOR_WRITE => {
-                let _val = self.pop_stack(bus);
+                let val = self.pop_stack(bus);
                 let reg_num = inst.raw & 0x3FF;
-                if reg_num == 0o1010 {
-                    // Send interrupt / signal to life-support
-                    let comm_base = Address(crate::life_support::comm_area::EMB_COMM_AREA_ADDRESS);
-                    let cur = bus.read_word(comm_base + crate::life_support::comm_area::slot::GUEST_TO_HOST_SIGNALS).data();
-                    bus.write_word(
-                        comm_base + crate::life_support::comm_area::slot::GUEST_TO_HOST_SIGNALS,
-                        Word::new(CdrCode::Next, DataType::Fixnum, cur | 1),
-                    );
+                match reg_num {
+                    0o1010 => {
+                        // Host Interrupt / micrDiagnosticAddress: Notify life-support without clobbering signal bits
+                        let comm_base = Address(crate::life_support::comm_area::EMB_COMM_AREA_ADDRESS);
+                        if val.data() != 0 {
+                            let cur = bus.read_word(comm_base + crate::life_support::comm_area::slot::GUEST_TO_HOST_SIGNALS).data();
+                            bus.write_word(
+                                comm_base + crate::life_support::comm_area::slot::GUEST_TO_HOST_SIGNALS,
+                                Word::new(CdrCode::Next, DataType::Fixnum, cur | val.data()),
+                            );
+                        }
+                    }
+                    0o1201 | 0o1202 => {
+                        // FlushStackCache (0o1201) / FlushIDCaches (0o1202): caches coherent in emulator
+                    }
+                    0o1211 => {
+                        // WaitForEvent
+                        let comm_base = Address(crate::life_support::comm_area::EMB_COMM_AREA_ADDRESS);
+                        let sigs = bus.read_word(comm_base + crate::life_support::comm_area::slot::HOST_TO_GUEST_SIGNALS).data();
+                        if sigs != 0 {
+                            self.waiting_for_event = false;
+                            self.interrupt_pending = true;
+                        } else {
+                            self.waiting_for_event = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -1472,6 +1578,41 @@ impl IvoryCpu {
 
         Ok(())
     }
+}
+
+/// Compute 32-bit bit-packed Gregorian calendar clock matching VLM / Genera:
+/// `(year - 1990) << 26 | month << 22 | day << 17 | hour << 12 | minute << 6 | second`
+pub fn current_calendar_clock() -> u32 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = now.as_secs();
+    let second = (total_secs % 60) as u32;
+    let total_mins = total_secs / 60;
+    let minute = (total_mins % 60) as u32;
+    let total_hours = total_mins / 60;
+    let hour = (total_hours % 24) as u32;
+    let total_days = (total_hours / 24) as i64;
+
+    // Euclidean affine algorithm for Gregorian date from days since 1970-01-01
+    let z = total_days + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (if month <= 2 { y + 1 } else { y }) as i32;
+
+    let year_offset = ((year - 1990).max(0) as u32) & 0x3F;
+    ((year_offset & 0x3F) << 26)
+        | ((month & 0x0F) << 22)
+        | ((day & 0x1F) << 17)
+        | ((hour & 0x1F) << 12)
+        | ((minute & 0x3F) << 6)
+        | (second & 0x3F)
 }
 
 #[cfg(test)]

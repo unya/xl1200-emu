@@ -24,7 +24,7 @@ Supervise implementation and verification of Ivory CPU Milestone 1 (Extended Mac
   - Previous milestone: Full CPU execution past reset vector to FEP prompt in Coprocessor Mode with Cold Load Console and keyboard interaction verified.
 
 ## Project Status
-- **Phase**: in progress
+- **Phase**: in progress (Milestone 1 COMPLETE; Milestone 2 IN PROGRESS)
 - **Route**: General (teamwork_preview_orchestrator)
 - **Active Orchestrator Directory**: /home/pl/projects/ivory/.agents/orchestrator_2
 - **Crons**: active (task-24 [progress reporting: */8 * * * *], task-26 [liveness check: */10 * * * *])

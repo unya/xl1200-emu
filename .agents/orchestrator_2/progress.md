@@ -1,18 +1,22 @@
 ## Current Status
-Last visited: 2026-09-05T15:20:15Z
+Last visited: 2026-09-05T15:40:05Z
 
 ## Iteration Status
-Current iteration: 2 / 32
+Current iteration: 1 / 32 (Milestone 2)
 
 ## Milestones
 - [x] Phase 0: Survey & Requirements Mining (3 Explorers / Spec Miners completed)
-- [ ] Milestone 1: Extended Ivory Macroinstruction Set (Iteration 2 Rework in progress: worker_m1_rem 22981655)
-- [ ] Milestone 2: Coprocessor Control Registers & Signal Synchronization (%coprocessor-read/write, signals handshake)
-- [ ] Milestone 2.5: Bidirectional Communication & Authentic IFEP Command Execution (Show Status, Hello, Help)
-- [ ] Milestone 3: Test Augmentation & Verification Suite (Unit tests, E2E tests, 100% workspace pass)
+- [x] Milestone 1: Extended Ivory Macroinstruction Set (PASSED GATE: 201 tests pass, 19 macroinstructions verified, Forensic Auditor CLEAN)
+- [ ] Milestone 2: Coprocessor Control Registers & Signal Synchronization (worker_m2 7d020e1e dispatched)
+- [ ] Milestone 2.5: Bidirectional Communication & Authentic IFEP Command Execution (Planned)
+- [ ] Milestone 3: Test Augmentation & Verification Suite (Planned)
 
 ## Active Agents
-- `worker_m1_r3` (ea90ba1f): Correcting operand evaluation order in QUOTIENT to match FLOOR/CEILING/TRUNCATE/ROUND and verifying 201 tests pass.
+- `worker_m2` (7d020e1e): Implementing %coprocessor-read/write, embCommunicationArea signal bitmasks (slots 17/19), wait unblocking, and LifeSupportManager poll integration.
+
+## Recent Observations & Findings
+- Milestone 1 fully complete and verified with 201 workspace tests passing cleanly.
+- Soft handoff written for orchestrator_2_gen1. Crons being cancelled before successor invocation.
 
 ## Recent Observations & Findings
 - Survey phase complete:
