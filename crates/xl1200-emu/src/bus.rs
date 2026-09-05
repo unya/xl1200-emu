@@ -1,5 +1,6 @@
 //! System bus and memory interconnect for XL1200 hardware.
 
+use crate::hw::HardwareManager;
 use crate::pht::{PageHashTable, PhtError};
 use ivory_core::address::Address;
 use ivory_core::types::{CdrCode, DataType, Word};
@@ -16,6 +17,8 @@ pub struct SystemBus {
     pub pht: Option<PageHashTable>,
     /// Whether writes to the Boot ROM address range are permitted (e.g. MacIvory NuBus RAM)
     pub allow_rom_writes: bool,
+    /// Optional motherboard hardware manager (for XL1200 standalone hardware peripherals)
+    pub hw: Option<HardwareManager>,
 }
 
 impl SystemBus {
@@ -26,17 +29,68 @@ impl SystemBus {
             ram: HashMap::new(),
             pht: None,
             allow_rom_writes: false,
+            hw: None,
+        }
+    }
+
+    /// Create a SystemBus with hardware manager attached.
+    pub fn with_hardware(rom: RomImage, hw: HardwareManager) -> Self {
+        Self {
+            rom,
+            ram: HashMap::new(),
+            pht: None,
+            allow_rom_writes: false,
+            hw: Some(hw),
+        }
+    }
+
+    /// Attach a hardware manager to an existing bus.
+    pub fn attach_hardware(&mut self, hw: HardwareManager) {
+        self.hw = Some(hw);
+    }
+
+    /// Attach a virtual disk to the motherboard SCSI controller if hardware is present.
+    pub fn attach_disk<D: crate::hw::ScsiBlockDevice + 'static>(&self, disk: D) {
+        if let Some(hw) = &self.hw {
+            hw.attach_disk(disk);
+        }
+    }
+
+    /// Arm the SCSI DMA controller if hardware is present.
+    pub fn arm_scsi_dma(&self, dest_addr: u32, byte_count: u32) {
+        if let Some(hw) = &self.hw {
+            hw.arm_dma(dest_addr, byte_count);
+        }
+    }
+
+    /// Normalize an address to 27-bit Physical Memory Address (PMA).
+    #[inline(always)]
+    pub fn normalize_pma(&self, addr: Address) -> u32 {
+        let raw = addr.as_u32();
+        if raw >= 0o3700000000 {
+            raw & 0x07FF_FFFF
+        } else {
+            raw
         }
     }
 
     /// Read a 40-bit word from the bus at specified physical address.
     pub fn read_word(&self, addr: Address) -> Word {
-        // 1. Check RAM space first (allows RAM overrides and MacIvory writable BootROM)
+        let pma = self.normalize_pma(addr);
+
+        // 1. Check Motherboard Hardware Registers (Zone 31 PMA)
+        if let Some(hw) = &self.hw {
+            if let Some(word) = hw.read_word(pma) {
+                return word;
+            }
+        }
+
+        // 2. Check RAM space first (allows RAM overrides and MacIvory writable BootROM)
         if let Some(&word) = self.ram.get(&addr.as_u32()) {
             return word;
         }
 
-        // 2. Check Boot ROM space
+        // 3. Check Boot ROM space
         if addr.is_boot_rom() {
             if let Some(word) = self.rom.read_word(addr) {
                 return word;
@@ -49,6 +103,16 @@ impl SystemBus {
 
     /// Write a 40-bit word to the bus at specified physical address.
     pub fn write_word(&mut self, addr: Address, word: Word) {
+        let pma = self.normalize_pma(addr);
+
+        // 1. Check Motherboard Hardware Registers (Zone 31 PMA)
+        if let Some(hw) = &self.hw {
+            if hw.is_hardware_address(pma) {
+                hw.write_word(pma, word, &mut self.ram);
+                return;
+            }
+        }
+
         if addr.is_boot_rom() && !self.allow_rom_writes {
             // Writes to ROM ignored or trigger bus exception on real hardware
             tracing::warn!("Write to read-only boot ROM at {}", addr);
@@ -101,3 +165,6 @@ impl SystemBus {
         Ok(())
     }
 }
+
+impl std::panic::RefUnwindSafe for SystemBus {}
+impl std::panic::UnwindSafe for SystemBus {}

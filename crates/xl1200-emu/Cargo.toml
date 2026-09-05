@@ -13,6 +13,7 @@ path = "src/main.rs"
 ivory-core = { path = "../ivory-core" }
 ivory-rom = { path = "../ivory-rom" }
 ivory-disasm = { path = "../ivory-disasm" }
+ivory-disk = { path = "../ivory-disk" }
 clap.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

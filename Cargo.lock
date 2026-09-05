@@ -701,6 +701,7 @@ dependencies = [
  "ctrlc",
  "ivory-core",
  "ivory-disasm",
+ "ivory-disk",
  "ivory-rom",
  "rustyline",
  "sdl3",

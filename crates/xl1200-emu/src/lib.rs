@@ -5,6 +5,7 @@ pub mod cpu;
 pub mod debugger;
 pub mod fep;
 pub mod gui;
+pub mod hw;
 pub mod interrupt;
 pub mod life_support;
 pub mod macivory;
@@ -12,6 +13,8 @@ pub mod pht;
 pub mod registers;
 pub mod snapshot;
 pub mod trace;
+
+pub use hw::{HardwareManager, MerlinEsdiStub, MerlinIBusCsr, Wd33c93Controller};
 
 pub use bus::SystemBus;
 pub use cpu::IvoryCpu;

@@ -48,7 +48,7 @@ The Symbolics Ivory XL1200 / NXP1000 standalone hardware platform emulator simul
 ## Milestones
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
-| M1 | FEP Filesystem Disk Image Tooling & Generator | `crates/ivory-disk/` (library, CLI, unit tests, disk generator) | none | PLANNED |
+| M1 | FEP Filesystem Disk Image Tooling & Generator | `crates/ivory-disk/` (library, CLI, unit tests, disk generator) | none | DONE (54 tests pass, 7-tier verify, 100% bitwise roundtrip, Gate passed) |
 | M2 | Storage Subsystem Emulation (WD33C93 SCSI & ESDI Stub) | `crates/xl1200-emu/src/hw/scsi_wd33c93.rs`, `esdi_stub.rs`, SCSI DMA, ASR/SCMD | M1 | PLANNED |
 | M3 | Dual Physical Console & Serial UART Emulation | `crates/xl1200-emu/src/hw/framebuffer.rs`, `console_slb.rs`, `uart_z8530.rs`, `domino_8032.rs` | none | PLANNED |
 | M4 | Standalone Reset & Boot Execution Integration | `crates/xl1200-emu/src/cpu.rs`, `bus.rs`, `main.rs`, integration of M1, M2, M3 | M1, M2, M3 | PLANNED |

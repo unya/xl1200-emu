@@ -62,17 +62,24 @@ Implement standalone XL1200 / NXP1000 hardware platform emulation in `xl1200-emu
 | explorer_m1_1 | teamwork_preview_explorer | M1: Crate Architecture, Geometry & Labels | completed | 7f5fd6d8-a28e-49ab-abe3-c41240595f20 |
 | explorer_m1_2 | teamwork_preview_explorer | M1: Directory, Extents & System Files | completed | 550df7d9-33eb-456c-943c-7c7d97876318 |
 | explorer_m1_3 | teamwork_preview_explorer | M1: Kernel Packaging, CLI & Verification | completed | 8de50455-5225-4f79-9781-b6276197e1c0 |
-| worker_m1 | teamwork_preview_worker | M1: Implement crates/ivory-disk | in-progress | fbd73c21-4ecc-4f74-8edf-3be113df4639 |
+| worker_m1 | teamwork_preview_worker | M1: Implement crates/ivory-disk | completed | fbd73c21-4ecc-4f74-8edf-3be113df4639 |
+| reviewer_m1_1 | teamwork_preview_reviewer | M1 Reviewer 1 (Label & Block) | completed | a2fd840e-058a-43b1-a968-d302c177c132 |
+| reviewer_m1_2 | teamwork_preview_reviewer | M1 Reviewer 2 (FS, Kernel & CLI) | completed | 9a0ad517-9893-4ef8-bd6f-1bfd38bb6abd |
+| challenger_m1_1 | teamwork_preview_challenger | M1 Challenger 1 (Adversarial Tests) | completed | 178b9d4d-4f32-4df0-a069-25a09ccf0b74 |
+| challenger_m1_2 | teamwork_preview_challenger | M1 Challenger 2 (Kernel & Roundtrip) | completed | 26be371f-5512-46d4-a93e-49edeecbc3d4 |
+| auditor_m1_1 | teamwork_preview_auditor | M1 Forensic Integrity Auditor | completed | f947ed02-b825-48db-a4df-de4c49e45f7d |
+| explorer_m2_1 | teamwork_preview_explorer | M2: WD33C93 Registers & State Machine | completed | 97d770bf-739d-4412-ad76-cf9557f90ce7 |
+| explorer_m2_2 | teamwork_preview_explorer | M2: SCSI CDB & DMA Block Transfer | completed | 2ae6c015-a9ef-4548-b425-c1984b120e84 |
+| explorer_m2_3 | teamwork_preview_explorer | M2: ESDI Stub, Bus Interconnect & Integration | completed | 68bb00d3-f485-49e3-bd8d-243bd09c660d |
+| worker_m2 | teamwork_preview_worker | M2: Implement Storage Subsystem | in-progress | db0a4ae3-7632-437e-9fa1-3ccb8c26c748 |
 
 ## Succession Status
-- Succession required: no
-- Spawn count: 8 / 16
-- Pending subagents: f4f1eba7-6491-4b35-a0ac-d647213738c4, fbd73c21-4ecc-4f74-8edf-3be113df4639
-- Predecessor: none
-- Successor: not yet spawned
+- Succession required: no (orchestrator type is singleton top-level in this environment; managing all milestones directly)
+- Current Milestone: Milestone 2 (Implementation)
+- Active subagents: db0a4ae3-7632-437e-9fa1-3ccb8c26c748
 
 ## Active Timers
-- Heartbeat cron: 3c3d6a80-4886-4806-bb23-152a44c9b00e/task-16
+- Heartbeat cron: 3c3d6a80-4886-4806-bb23-152a44c9b00e/task-255
 - Safety timer: none
 - On succession: kill all timers before spawning successor
 - On context truncation: run `manage_task(Action="list")` — re-create if missing
