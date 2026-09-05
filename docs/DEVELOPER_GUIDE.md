@@ -311,6 +311,9 @@ nix develop --command cargo run --bin ivory-disasm -- --rom ivory-fep-roms/fep33
 # 8. Save state snapshot on exit and resume later
 nix develop --command cargo run --bin xl1200-emu -- --macivory -s 100 --save-on-exit state.json --no-gui
 nix develop --command cargo run --bin xl1200-emu -- --macivory --restore state.json -s 50 -t --no-gui
+
+# 9. Host Common Lisp environment (SBCL 2.6.7) for Lisp code evaluation & macro analysis
+sbcl --noinform --eval '(format t "SBCL ~A ready~%" (lisp-implementation-version))' --quit
 ```
 
 ---

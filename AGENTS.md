@@ -68,7 +68,8 @@ Tasks, features, research investigations, and refactors that span across session
   nix develop --command cargo run --bin xl1200-emu -- <args>
   ```
 - **Nix package search**: Use `nh search <package name>` to quickly locate NixOS packages if additional tools are needed.
-- **Native Tooling Priority**: Always implement, extend, and run reverse-engineering, analysis, disassembly, and artifact-generation capabilities within the workspace's native Rust crates (`ivory-disasm`, `ivory-rom`, `xl1200-emu`). Avoid writing throwaway Python or shell scripts when the functionality belongs in the project's tooling.
+- **Common Lisp Environment (SBCL)**: SBCL is installed and available on the system (`sbcl`, version 2.6.7). It can be used directly for evaluating Common Lisp code, inspecting Genera macro expansions, testing Zetalisp/CL compatibility snippets, or running Lisp-based analysis scripts.
+- **Native Tooling Priority**: Always implement, extend, and run reverse-engineering, analysis, disassembly, and artifact-generation capabilities within the workspace's native Rust crates (`ivory-disasm`, `ivory-rom`, `xl1200-emu`, `ivory-tape`). Avoid writing throwaway Python or shell scripts when the functionality belongs in the project's tooling.
 
 ---
 
