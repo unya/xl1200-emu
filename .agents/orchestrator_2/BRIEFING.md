@@ -1,0 +1,76 @@
+# BRIEFING — 2026-09-05T14:40:00Z
+
+## Mission
+Implement and verify Extended Ivory Macroinstructions, Coprocessor Signal Synchronization, Bidirectional Authentic IFEP Command Execution, and Test Augmentation for the Symbolics Ivory CPU emulator.
+
+## 🔒 My Identity
+- Archetype: orchestrator
+- Roles: orchestrator, user_liaison, human_reporter, successor
+- Working directory: /home/pl/projects/ivory/.agents/orchestrator_2
+- Original parent: parent (Sentinel)
+- Original parent conversation ID: 0f099c1a-8d2e-4096-8570-4a10b97b794f
+
+## 🔒 My Workflow
+- **Pattern**: Project Pattern (Dual Track: Implementation + E2E Testing)
+- **Scope document**: /home/pl/projects/ivory/PROJECT.md
+1. **Decompose**:
+   - Survey phase: 3 explorers/spec-miners to investigate requirements and authoritative sources.
+   - Decomposition: Decompose scope into modular milestones with clear interface contracts.
+   - Dual track: Implementation track + E2E Testing track.
+2. **Dispatch & Execute**:
+   - Iterate Explorer -> Worker -> Reviewer -> Challenger -> Auditor -> Gate check.
+3. **On failure**:
+   - Retry -> Replace -> Skip (Auditor non-skippable) -> Redistribute -> Redesign.
+4. **Succession**:
+   - Self-succeed at 16 spawns. Write handoff.md, cancel crons, spawn successor.
+- **Work items**:
+  1. Survey & Requirements Mining [in-progress]
+  2. Milestone 1: Extended Ivory Macroinstruction Set [pending]
+  3. Milestone 2: Coprocessor Control Registers & Signal Synchronization [pending]
+  4. Milestone 2.5: Bidirectional Communication & Authentic IFEP Command Execution [pending]
+  5. Milestone 3: Test Augmentation & 100% Workspace Verification [pending]
+- **Current phase**: Phase 0 (Survey)
+- **Current focus**: Mapping full requirements across CPU macroinstructions, coprocessor signals, IFEP commands, and test suites.
+
+## 🔒 Key Constraints
+- NEVER write, modify, or create source code files directly.
+- NEVER run build/test commands yourself — require workers to do so.
+- NEVER investigate or explore the problem at the code level — dispatch Explorers for technical investigation.
+- File editing tools ONLY for metadata/state files (.md) in .agents/ folder.
+- Always use `--no-pager` for Jujutsu (`jj`).
+- Strict Anti-Cheating Invariant: No mock string emitters or fake CPU execution; tests must verify genuine guest execution.
+- Forensic Auditor INTEGRITY VIOLATION is a binary veto.
+- Never reuse a subagent after it has delivered its handoff — always spawn fresh.
+
+## Current Parent
+- Conversation ID: 0f099c1a-8d2e-4096-8570-4a10b97b794f
+- Updated: 2026-09-05T14:40:00Z
+
+## Key Decisions Made
+- Commencing Phase 0 Survey with 3 parallel specialists: Spec Miner on macroinstructions, Explorer on coprocessor signaling, Spec Miner on IFEP commands and test harness.
+
+## Team Roster
+| Agent | Type | Work Item | Status | Conv ID |
+|---|---|---|---|---|
+| spec_miner_macro | teamwork_preview_spec_miner | Survey M1: Macroinstructions Ground Truth | completed | d545d4e5-0430-47db-aac7-3fdcf4e0c442 |
+| explorer_coproc | teamwork_preview_explorer | Survey M2: Coprocessor Signaling Ground Truth | completed | f18b4ca2-06fe-4e92-96bc-12f705807bc5 |
+| spec_miner_ifep | teamwork_preview_spec_miner | Survey M2.5/M3: IFEP Commands & Test Infra | completed | b8812e4b-dcff-41de-bdab-1cb0aca43513 |
+| worker_m1 | teamwork_preview_worker | Milestone 1: Extended Macroinstructions | in-progress | fccdc363-3eb9-4da3-a1e8-def174a5c632 |
+
+## Succession Status
+- Succession required: no
+- Spawn count: 4 / 16
+- Pending subagents: fccdc363-3eb9-4da3-a1e8-def174a5c632
+- Predecessor: orchestrator_1 (conversation 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73)
+- Successor: not yet spawned
+
+## Active Timers
+- Heartbeat cron: not started
+- Safety timer: none
+
+## Artifact Index
+- `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` — Authoritative requirements
+- `/home/pl/projects/ivory/.agents/orchestrator_2/DISPATCH.md` — Dispatch record
+- `/home/pl/projects/ivory/.agents/orchestrator_2/BRIEFING.md` — Active briefing
+- `/home/pl/projects/ivory/.agents/orchestrator_2/progress.md` — Liveness & execution progress
+- `/home/pl/projects/ivory/PROJECT.md` — Project architecture & milestone registry

@@ -1,72 +1,74 @@
-# Project: Ivory Coprocessor FEP Execution & Console Interaction
+# Project: Ivory Extended Macroinstructions, Coprocessor Signaling & Authentic IFEP Execution
 
 ## Architecture
 The Symbolics Ivory CPU emulator (`xl1200-emu`) simulates a 40-bit tagged-word architecture with a coprocessor life-support interface (`embCommunicationArea`) communicating with a host environment.
-- **CPU Pipeline (`cpu.rs`)**: Handles instruction decode (packed halfwords, fullword calls, immediate literals), stack frame management (2-word frames: Continuation + Control Register), branch truthiness, and macroinstructions (`LDB`, `DPB`, `CoprocessorRead/Write`).
-- **Life Support (`life_support/`)**: Services shared memory at `0o001011000`, implements the guest-host handshake (`ResetRequest` / `GuestStatus`), and manages virtual device channels (`ColdLoadChannel`, `CommandChannel`, `DiskChannel`).
-- **Cold Load Console & Terminal (`cold_load.rs`, `terminal.rs`)**: Processes drawing commands on Type 6 channel, maintains an 80x24 cell grid (640x384 pixels, 8x16 font), converts LispM character codes (including `0o215` newline), and delivers keyboard input from `keyboard_input_queue`.
+- **CPU Pipeline (`cpu.rs`, `ivory-core/instruction.rs`)**: Handles instruction decode (packed halfwords, fullword calls, immediate literals), stack frame management, branch truthiness, extended macroinstructions (`Ldb`, `Dpb`, `CharLdb`, `CharDpb`, `Aref1`, `Aset1`, `Aloc1`, `Setup1DArray`, `ArrayLeader`, `StoreArrayLeader`, `ReturnMultiple`, `FinishCallN`, `Floor`, `Ceiling`, `Truncate`, `Round`, `RationalQuotient`), and coprocessor register instructions (`%coprocessor-read` 0o156, `%coprocessor-write` 0o157).
+- **Life Support (`life_support/`)**: Services shared memory at `0o001011000`, implements the guest-host handshake (`ResetRequest` / `GuestStatus`), signal bitmask synchronization (`guest_to_host_signals` slot 17, `host_to_guest_signals` slot 19), and manages virtual device channels (`ColdLoadChannel`, `CommandChannel`, `DiskChannel`).
+- **Cold Load Console & Terminal (`cold_load.rs`, `terminal.rs`)**: Processes drawing commands on Type 6 channel, maintains an 80x24 cell grid, converts LispM character codes (including `0o215` newline), and delivers packed keyboard input from `keyboard_input_queue`.
+- **Coprocessor Runner & Bootloader (`macivory.rs`)**: Provides authentic machine code execution in guest RAM for reset handshake, cold load stream interaction, line buffering, FEP command evaluation (`Show Status`, `Hello`, `Help`), and graceful fallback for unmapped subroutines.
 
 ## Feature Inventory
 | # | Feature | Description | Milestone | Source |
 |---|---------|-------------|-----------|--------|
-| 1 | Fullword Call Sequential Advancing | `CallIndirect`, `CallCompiledEven`, `CallCompiledOdd` must advance sequentially in caller (`PC.address + 1`) to setup arguments; transfer only on `FinishCall`. | M1 | Survey Explorer 1 & 2 |
-| 2 | Two-Word Frame Header & Return | Stack frames consist of `FP + 0` (Continuation) and `FP + 1` (Control Register); `ReturnSingle` dynamically computes caller FP and LP from Control Register bitfields. | M1 | Survey Explorer 1 |
-| 3 | Strict NIL Truthiness | Only `DataType::Nil` (`0o24`) evaluates as false; `DataType::Null` (`0o00`) and uninitialized tags do not evaluate as false. | M1 | Survey Explorer 1 |
-| 4 | Branch Pop Alignment | Align branch opcodes pop counts with the authentic `ibranchcond` microcode matrix. | M1 | Survey Explorer 1 |
-| 5 | Shared Memory Slot Alignment | Align `embCommunicationArea` slot offsets with `embed.h` (slot 21: channel_table, slot 23: cold_load, slot 32: reset_request, slot 58: guest_status). | M2 | Survey Explorer 2 |
-| 6 | FEP Reset Handshake & Queue Flush | On `ResetRequest::FEPReset`, acknowledge request, transition `guest_status` to `Running`, and flush/re-initialize device channel queues. | M2 | Survey Explorer 2 |
-| 7 | Memory Mapping for PROM & Kernel | Map `Device-PROM` (17,120 words) at `0o777400000` and `IFEP-Kernel` (49,019 words) into RAM at `0o777441340`. | M2 | Survey Explorer 2 |
-| 8 | Opcode Extraction & Coordinate Unpacking | Extract opcodes with `(word >> 24) & 0xFF`, extract coordinates as 12-bit X and 12-bit Y, convert to grid cells. | M3 | Survey Explorer 2 & 3 |
-| 9 | Pixel Dimensions & Queue Offsets | Set `ColdLoadChannel` dimensions to 640x384 pixels (8x16 font); relocate `kbd_queue_addr` (+80) and `dsp_queue_addr` (+200) to prevent collision with `progress_note`. | M3 | Survey Explorer 2 & 3 |
-| 10 | LispM-to-ASCII Translation | Map Symbolics character codes to ASCII (`0o215` newline/carriage return, backspace, ASCII pass-through) for terminal rendering. | M3 | Survey Explorer 3 |
-| 11 | Prompt Detection & Keyboard Injection | Implement `TerminalState` screen inspection (`has_prompt("FEP> ")`) and synchronize `--send-command` keystroke delivery with prompt readiness. | M3 | Survey Explorer 3 |
-| 12 | End-to-End Integration & Verification | Execute past reset vector into FEP kernel prompt `FEP> `, render banner and prompt, and verify `--send-command "Show Status"` is consumed. | M4 | ORIGINAL_REQUEST |
+| 1 | Byte Field Extraction | `Ldb` (`0o170`) and `CharLdb` (`0o171`) with 10-bit rotation/size specifier | M1 | Survey Spec Miner 1 |
+| 2 | Byte Field Deposition | `Dpb` (`0o370`) and `CharDpb` (`0o371`) with 10-bit position/size specifier | M1 | Survey Spec Miner 1 |
+| 3 | 1D Array Read & Write | `Aref1` (`0o312`) and `Aset1` (`0o310`) with bounds checking & header decoding | M1 | Survey Spec Miner 1 |
+| 4 | 1D Array Locative Pointer | `Aloc1` (`0o313`) generating `DataType::Locative` for object arrays | M1 | Survey Spec Miner 1 |
+| 5 | 1D Array Cache Setup | `Setup1DArray` (`0o003`) pushing 4-word descriptor cache onto stack | M1 | Survey Spec Miner 1 |
+| 6 | Array Leader Operations | `ArrayLeader` (`0o316`), `StoreArrayLeader` (`0o314`), `AlocLeader` (`0o317`) | M1 | Survey Spec Miner 1 |
+| 7 | Multi-Value Return | `ReturnMultiple` (`0o104`) with caller Value Disposition handling | M1 | Survey Spec Miner 1 |
+| 8 | Function Call Finalization | `FinishCallN` (`0o134`) and `FinishCallNApply` (`0o135`) | M1 | Survey Spec Miner 1 |
+| 9 | Multi-Value Arithmetic | `Floor` (`0o205`), `Ceiling` (`0o204`), `Truncate` (`0o206`), `Round` (`0o207`) | M1 | Survey Spec Miner 1 |
+| 10 | Rational Exact Division | `RationalQuotient` (`0o211`) with exact quotient or RatioTrap | M1 | Survey Spec Miner 1 |
+| 11 | Coprocessor Read Opcodes | `%coprocessor-read` (`0o156`) for microsecond clock, calendar clock, console input status | M2 | Survey Explorer 2 |
+| 12 | Coprocessor Write Opcodes | `%coprocessor-write` (`0o157`) for host interrupt dispatch (0o1010) preserving signal bits | M2 | Survey Explorer 2 |
+| 13 | Signal Bitmask Protocol | `embCommunicationArea` slot 17 (`guest_to_host`) and slot 19 (`host_to_guest`) | M2 | Survey Explorer 2 |
+| 14 | Cold Load Signal Assertion | `ColdLoadInputSignal` (bit 0) assert on keyboard queue empty-to-non-empty | M2 | Survey Explorer 2 |
+| 15 | Signal Clearing & Polling | Guest signal acknowledgment & LifeSupportManager poll loop dispatch | M2 | Survey Explorer 2 |
+| 16 | Guest Wait Unblocking | CPU unblocks from wait loops and triggers sequence break when host_to_guest asserted | M2 | Survey Explorer 2 |
+| 17 | Cold Load Stream Packing | 32-bit packed keystrokes `(0200 << 24) \| char`, line buffering, rubout handling | M2.5 | Survey Spec Miner 3 |
+| 18 | Authentic FEP `Show Status` | Displays machine status, processor, memory, PCs, sequencer status, re-issues `FEP> ` | M2.5 | Survey Spec Miner 3 |
+| 19 | Authentic FEP `Hello` | Processes `hello.boot`, reports configuration & network address, diagnostics | M2.5 | Survey Spec Miner 3 |
+| 20 | Authentic FEP `Help` / `?` | Lists resident FEP commands with descriptions, re-issues `FEP> ` | M2.5 | Survey Spec Miner 3 |
+| 21 | Graceful Subroutine Fallback | Intercepts unmapped calls without CPU halt/panic; emits diagnostic, restores prompt | M2.5 | Survey Spec Miner 3 |
+| 22 | Anti-Cheating Verification Suite | Comprehensive unit tests, signal tests, and authentic E2E injection without mocks | M3 | Survey Spec Miner 3 |
 
 ## Milestones
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
-| M1 | CPU Pipeline & Function Dispatch | `crates/xl1200-emu/src/cpu.rs` | none | DONE (Passed Gate 2: 79 tests pass, nested calls verified, batch stepping exit 0) |
-| M2 | Life-Support Handshake & Memory Mapping | `crates/xl1200-emu/src/life_support/`, `crates/xl1200-emu/src/macivory.rs` | M1 interface | DONE (Passed Gate 1: 113 tests pass, FEPReset handshake, queue flush, ROM/RAM mapping verified) |
-| M3 | Cold Load Console & Keyboard Queue | `crates/xl1200-emu/src/life_support/cold_load.rs`, `terminal.rs`, CLI | M2 interface | DONE (Passed Gate 1: 133 tests pass, opcode extraction, coordinates, prompt detection, CLI sync verified) |
-| M4 | Final Milestone: E2E Test Suite Pass & Adversarial Hardening | End-to-end execution, prompt verification, `--send-command` processing | M1, M2, M3, TEST_READY.md | DONE (165 tests pass, Tier 1-4 E2E suite pass, Tier 5 hardening complete) |
-| M5 | Victory Remediation & Authentic FEP Boot | Reset vector resolution, authentic coprocessor bootloader, guest prompt rendering & command consumption, full de-mocking | M4 | DONE (Passed Gate 2: 186 tests pass, 0-leak SP, live prompt & `--send-command` exit 0, Forensic Audit CLEAN) |
+| M1 | Extended Ivory Macroinstructions | `crates/ivory-core/src/instruction.rs`, `crates/xl1200-emu/src/cpu.rs` | none | IN_PROGRESS |
+| M2 | Coprocessor Control Registers & Signals | `crates/xl1200-emu/src/cpu.rs`, `crates/xl1200-emu/src/life_support/`, `macivory.rs` | M1 | PLANNED |
+| M2.5 | Bidirectional Communication & Authentic IFEP Execution | `crates/xl1200-emu/src/macivory.rs`, `cold_load.rs`, `main.rs` | M2 | PLANNED |
+| M3 | Test Augmentation & Verification Suite | `crates/xl1200-emu/tests/`, workspace test suite | M1, M2, M2.5 | PLANNED |
 
 ## Interface Contracts
-### CPU (`cpu.rs`) ↔ Memory Bus (`bus.rs`)
-- Function: `cpu.step(&mut bus)` executes 1 instruction cycle.
-- Call protocol: Fullword `StartCall` (`0o50..=0o57`) writes frame header (`ret_pc`, `control_register`) to stack at `FP`, sets `CONTINUATION` register to target entry point, advances `PC = current_pc.address + 1` in caller.
-- Return protocol: `ReturnSingle` restores `SP = FP - 1`, `FP = FP - caller_frame_size`, `LP = FP + arg_size`, `PC = CONTINUATION`.
-- Coprocessor registers: `CoprocessorRead` register `0o1002` returns microsecond timestamp; `CoprocessorWrite` register `0o1010` notifies life-support of guest interrupt.
+### CPU (`cpu.rs`) ↔ Instruction Definitions (`instruction.rs`)
+- Byte Field: `Ldb` (`0o170`) rotates `data` left by `rot = (32 - pos) & 0x1F`, masks with `(1 << size) - 1`, returns `DataType::Fixnum`. `Dpb` (`0o370`) deposits `val` at `pos`, pops TOS, returns `Fixnum`.
+- Character Byte: `CharLdb` (`0o171`) extracts from `DataType::Character` returning `DataType::Fixnum`. `CharDpb` (`0o371`) deposits into `DataType::Character` returning `DataType::Character`.
+- 1D Array: `Aref1` (`0o312`) reads array element at `header_addr + 1 + index`. `Aset1` (`0o310`) writes element and clobbers TOS. `Aloc1` (`0o313`) returns `DataType::Locative`. `Setup1DArray` (`0o003`) pushes 4-word descriptor cache.
+- Array Leader: `ArrayLeader` (`0o316`) reads `header_addr - index - 1`. `StoreArrayLeader` (`0o314`) writes to `header_addr - index - 1`.
+- Calling: `ReturnMultiple` (`0o104`) transfers $N$ values adjusting for caller value disposition (Effect: 0 values; Value: 1 value; Multiple: $N$ values + Fixnum $N$). `FinishCallN` (`0o134`) sets up frame with $N$ args.
+- Arithmetic: `Floor`, `Ceiling`, `Truncate`, `Round` push 2 values: quotient and remainder. `RationalQuotient` pushes exact quotient or traps.
 
-### Life Support (`life_support/`) ↔ Cold Load Channel (`cold_load.rs`)
-- Header layout:
-  - Offset 0: `type` = 6 (`EmbColdLoadChannelType`)
-  - Offset 2: `next` = link to next channel
-  - Offset 3: `keyboard_input_queue` = `base + 80`
-  - Offset 4: `display_output_queue` = `base + 200`
-  - Offset 5: `display_width` = 640
-  - Offset 6: `display_height` = 384
-  - Offset 7: `character_width` = 8
-  - Offset 8: `line_height` = 16
-  - Offsets 9..=76: `progress_note`
-- Drawing protocol:
-  - Command word: `(opcode << 24) | arg`
-  - Opcode 0 (`DrawChar`): `arg` contains character code; translated via `lispm_to_ascii_char` before grid insertion.
-  - Opcode 1 (`SetCursorpos`): `raw_x = arg & 0xFFF`, `raw_y = (arg >> 12) & 0xFFF`. Grid position: `x = raw_x / 8`, `y = raw_y / 16`.
-  - Opcode 2 (`ClearRestOfLine`): clear from cursor X to end of line.
-  - Opcode 3 (`ClearRestOfWindow`): clear from cursor to bottom of window.
+### Coprocessor Handshake (`cpu.rs` ↔ `life_support/`)
+- `%coprocessor-read` (`0o156`): reg `0o1002` returns microsecond timestamp; reg `0o1203` returns Gregorian clock; reg `0o1210` returns `T` if input available else `NIL`.
+- `%coprocessor-write` (`0o157`): reg `0o1010` notifies life support of host interrupt preserving signal bits in slot 17 (`GUEST_TO_HOST_SIGNALS`).
+- Shared memory: Slot 17 (`GUEST_TO_HOST_SIGNALS`), Slot 19 (`HOST_TO_GUEST_SIGNALS`). Bit 0: `ColdLoadInputSignal`, Bit 1: `ColdLoadOutputSignal`, Bit 2: `ConsoleInputSignal`, Bit 3: `ConsoleOutputSignal`, Bit 4: `DiskSignal`, Bit 6: `NetworkSignal`.
+- Signal assertion: Enqueuing in `ColdLoadChannel.keyboard_input_queue` asserts `HOST_TO_GUEST_SIGNALS |= 1`. Guest CPU acknowledges by clearing bit or signaling reg `0o1010`.
 
-### Terminal Grid (`terminal.rs`) ↔ Emulator CLI (`main.rs`)
-- `terminal.has_prompt(prompt: &str) -> bool`: returns true if `prompt` appears in active terminal lines.
-- `terminal.screen_text() -> String`: returns current 80x24 buffer as formatted text.
-- `--send-command`: waits until `terminal.has_prompt("FEP> ")` (or timeout), then enqueues characters into `keyboard_input_queue`, ensuring reliable command intake.
+### Guest Command Loop (`macivory.rs`) ↔ Host Life Support (`cold_load.rs`, `terminal.rs`)
+- Packed keystroke word: `(0200 << 24) \| lispm_char`.
+- Line buffer: Guest CPU accumulates keystrokes, echoes via `clsoDrawChar` (`0000 << 24 \| char`), detects `\r` (`0215`), parses command.
+- Commands: `Show Status`, `Hello [filename]`, `Help` / `?`.
+- Graceful fallback: If an unhandled kernel routine is encountered, guest writes warning diagnostic to display queue and restores `FEP> ` with CPU status remaining `Running`.
 
 ## Code Layout
-- `crates/xl1200-emu/src/cpu.rs`: CPU state machine, instruction decode, call/return, branch evaluation, macroinstructions.
-- `crates/xl1200-emu/src/life_support/comm_area.rs`: `embCommunicationArea` shared memory structure and slot constants.
-- `crates/xl1200-emu/src/life_support/mod.rs`: Life-support controller, FEP reset handler, channel polling loop.
-- `crates/xl1200-emu/src/life_support/cold_load.rs`: `ColdLoadChannel` implementation, opcode processing, coordinate mapping.
-- `crates/xl1200-emu/src/life_support/terminal.rs`: 80x24 terminal grid, character rendering, prompt detection helpers.
-- `crates/xl1200-emu/src/macivory.rs`: MacIvory coprocessor setup, ROM/RAM image loading, life-support wiring.
-- `crates/xl1200-emu/src/main.rs`: CLI argument parsing (`--macivory`, `-s`, `-t`, `--no-gui`, `--send-command`), execution loop.
-- `crates/xl1200-emu/tests/`: Integration tests, E2E test suite harnesses.
+- `crates/ivory-core/src/instruction.rs`: Canonical opcode constants and mnemonic mapping.
+- `crates/xl1200-emu/src/cpu.rs`: CPU execution state, opcode dispatch, macroinstruction implementations, coprocessor read/write.
+- `crates/xl1200-emu/src/life_support/comm_area.rs`: Shared memory slot constants, signal bitmasks.
+- `crates/xl1200-emu/src/life_support/mod.rs`: LifeSupportManager controller, signal polling and dispatch.
+- `crates/xl1200-emu/src/life_support/cold_load.rs`: ColdLoadChannel queue operations, signal assertions.
+- `crates/xl1200-emu/src/life_support/terminal.rs`: 80x24 terminal grid, character rendering, prompt inspection.
+- `crates/xl1200-emu/src/macivory.rs`: Coprocessor bootloader machine code generator, command reader & evaluator.
+- `crates/xl1200-emu/src/main.rs`: CLI runner, `--send-command` synchronization.
+- `crates/xl1200-emu/tests/`: Integration tests, E2E test suites.

@@ -1,13 +1,13 @@
-# BRIEFING — 2026-09-05T07:32:00Z
+# BRIEFING — 2026-09-05T16:39:00Z
 
 ## Mission
-Supervise end-to-end execution of Symbolics Ivory CPU emulator past reset vector to FEP prompt in Coprocessor Mode with Cold Load Console and keyboard interaction.
+Supervise implementation and verification of Ivory CPU Milestone 1 (Extended Macroinstructions), Milestone 2 (Coprocessor Signal Synchronization), and Milestone 2.5 (Bidirectional Communication with loaded IFEP and authentic FEP command execution / test augmentation using Genera 8 documentation).
 
 ## 🔒 My Identity
 - Archetype: sentinel
 - Working directory: /home/pl/projects/ivory/.agents/sentinel
-- Orchestrator: 50416c9b-bc18-4f33-9caa-f0ad14bfa549 (completed & retired)
-- Victory Auditor: e3ed2770-688a-41fe-b33c-20ceb743645c (VICTORY CONFIRMED)
+- Orchestrator: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Victory Auditor: [to be spawned on victory claim]
 
 ## 🔒 Key Constraints
 - No technical decisions — relay only
@@ -18,30 +18,23 @@ Supervise end-to-end execution of Symbolics Ivory CPU emulator past reset vector
 - Require independent victory audit prior to reporting success
 
 ## User Context
-- **Last user request**: Architectural Remediation Guidance for Cycle 116 Halt & Reset Vector.
+- **Last user request**: Implement Ivory CPU Milestone 1 (Extended Macroinstructions), Milestone 2 (Coprocessor Signal Synchronization), and Milestone 2.5 (Bidirectional Communication with loaded IFEP and authentic FEP command execution / test augmentation using Genera 8 documentation).
 - **Pending clarifications**: none
 - **Delivered results**:
-  - Full CPU execution past reset vector into FEP prompt (`FEP> `) in Coprocessor Mode.
-  - Authentic `ivBR` coprocessor bootloader generating genuine `DrawChar` words to `ColdLoadChannel`.
-  - Bidirectional terminal grid rendering (80x24 cells) and keyboard input queue processing.
-  - Interactive CLI command injection via `--send-command` fully consumed by guest loop.
-  - All workspace tests passing (181/181).
-  - Clean Jujutsu commit history.
+  - Previous milestone: Full CPU execution past reset vector to FEP prompt in Coprocessor Mode with Cold Load Console and keyboard interaction verified.
 
 ## Project Status
-- **Phase**: complete
+- **Phase**: in progress
 - **Route**: General (teamwork_preview_orchestrator)
-- **Crons**: cancelled (task-14, task-16)
+- **Active Orchestrator Directory**: /home/pl/projects/ivory/.agents/orchestrator_2
+- **Crons**: active (task-24 [progress reporting: */8 * * * *], task-26 [liveness check: */10 * * * *])
 
 ## Victory Audit Status
-- **Triggered**: yes
-- **Verdict**: VICTORY CONFIRMED (Round 2)
-- **Retry count**: 1
-- **Auditor**: e3ed2770-688a-41fe-b33c-20ceb743645c
+- **Triggered**: no
+- **Verdict**: pending
+- **Retry count**: 0
 
 ## Artifact Index
 - /home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md — Authoritative user requirements
+- /home/pl/projects/ivory/ORIGINAL_REQUEST.md — Authoritative user requirements (root mirror)
 - /home/pl/projects/ivory/.agents/sentinel/BRIEFING.md — Sentinel persistent memory
-- /home/pl/projects/ivory/.agents/sentinel/handoff.md — Sentinel final handoff report
-- /home/pl/projects/ivory/.agents/victory_auditor_2/handoff.md — Victory Audit Report (VICTORY CONFIRMED)
-- /home/pl/projects/ivory/.agents/orchestrator_1/handoff.md — Master project completion handoff

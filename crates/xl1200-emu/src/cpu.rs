@@ -618,12 +618,97 @@ impl IvoryCpu {
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, prod));
             }
 
-            op::QUOTIENT | op::FLOOR | op::TRUNCATE => {
+            op::QUOTIENT => {
                 let arg1 = self.pop_stack(bus);
                 let arg2 = self.read_operand(inst, bus);
                 let d2 = arg2.data() as i32;
                 let quot = if d2 != 0 { (arg1.data() as i32) / d2 } else { 0 };
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, quot as u32));
+            }
+
+            op::FLOOR | op::CEILING | op::TRUNCATE | op::ROUND => {
+                let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
+                let d1 = arg1.data() as i32;
+                let d2 = arg2.data() as i32;
+                if arg1.tag() == DataType::Fixnum && arg2.tag() == DataType::Fixnum {
+                    if d2 == 0 {
+                        return Err("Divide by zero".to_string());
+                    }
+                    if d1 == i32::MIN && d2 == -1 {
+                        return Err("Arithmetic overflow in division".to_string());
+                    }
+                }
+                let (q, r) = if d2 == 0 {
+                    (0, 0)
+                } else {
+                    match inst.opcode {
+                        op::TRUNCATE => {
+                            (d1 / d2, d1 % d2)
+                        }
+                        op::FLOOR => {
+                            if (d1 ^ d2) < 0 && (d1 % d2 != 0) {
+                                (d1 / d2 - 1, d1 % d2 + d2)
+                            } else {
+                                (d1 / d2, d1 % d2)
+                            }
+                        }
+                        op::CEILING => {
+                            if (d1 ^ d2) >= 0 && (d1 % d2 != 0) {
+                                (d1 / d2 + 1, d1 % d2 - d2)
+                            } else {
+                                (d1 / d2, d1 % d2)
+                            }
+                        }
+                        op::ROUND => {
+                            let trunc_q = d1 / d2;
+                            let rem = d1 % d2;
+                            let q = if rem == 0 {
+                                trunc_q
+                            } else {
+                                let abs_2rem = (rem as i64 * 2).abs();
+                                let abs_d2 = (d2 as i64).abs();
+                                if abs_2rem < abs_d2 {
+                                    trunc_q
+                                } else if abs_2rem > abs_d2 {
+                                    if (d1 ^ d2) >= 0 { trunc_q + 1 } else { trunc_q - 1 }
+                                } else {
+                                    // Ties round to nearest even
+                                    if trunc_q % 2 == 0 {
+                                        trunc_q
+                                    } else if (d1 ^ d2) >= 0 {
+                                        trunc_q + 1
+                                    } else {
+                                        trunc_q - 1
+                                    }
+                                }
+                            };
+                            let r = (d1 as i64 - (q as i64) * (d2 as i64)) as i32;
+                            (q, r)
+                        }
+                        _ => unreachable!(),
+                    }
+                };
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, q as u32));
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, r as u32));
+            }
+
+            op::RATIONAL_QUOTIENT => {
+                let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
+                let d1 = arg1.data() as i32;
+                let d2 = arg2.data() as i32;
+                if d2 == 0 {
+                    return Err("Divide by zero".to_string());
+                }
+                if d1 == i32::MIN && d2 == -1 {
+                    return Err("Arithmetic overflow in division".to_string());
+                }
+                if d1 % d2 != 0 {
+                    return Err("RationalQuotient: Inexact division (RatioTrap)".to_string());
+                }
+                let q = d1 / d2;
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, q as u32));
             }
 
             op::MIN => {
@@ -838,9 +923,16 @@ impl IvoryCpu {
 
             op::SETUP_1D_ARRAY | op::SETUP_FORCE_1D_ARRAY => {
                 let arr_ptr = self.read_operand(inst, bus);
+                if arr_ptr.tag() == DataType::List {
+                    return Err(format!("SETUP_1D_ARRAY operand not an array: got {:?}", arr_ptr.tag()));
+                }
                 let addr = Address(arr_ptr.data());
                 let header = bus.read_word(addr);
-                let len = header.data() & 0x00FF_FFFF;
+                let len = if header.tag() == DataType::HeaderI {
+                    header.data() & 0x7FFF
+                } else {
+                    header.data() & 0x00FF_FFFF
+                };
                 self.push_stack(bus, Word::new(CdrCode::Next, arr_ptr.tag(), arr_ptr.data()));
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, header.data()));
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, (addr + 1).as_u32()));
@@ -1000,7 +1092,13 @@ impl IvoryCpu {
             }
 
             op::RETURN_MULTIPLE => {
-                let count = inst.offset as usize;
+                let count = if inst.offset > 0 {
+                    inst.offset as usize
+                } else if inst.is_pop() {
+                    self.pop_stack(bus).data() as usize
+                } else {
+                    0
+                };
                 let mut vals = Vec::with_capacity(count);
                 for _ in 0..count {
                     vals.push(self.pop_stack(bus));
@@ -1037,8 +1135,12 @@ impl IvoryCpu {
                     self.sync_registers_from_state();
                 }
                 if val_disp != 0 {
-                    for v in vals.into_iter().rev() {
-                        self.push_stack(bus, v);
+                    if count == 0 && val_disp == 1 {
+                        self.push_stack(bus, Word::new(CdrCode::Next, DataType::Nil, 0));
+                    } else {
+                        for v in vals.into_iter().rev() {
+                            self.push_stack(bus, v);
+                        }
                     }
                 }
             }
@@ -1072,24 +1174,35 @@ impl IvoryCpu {
             }
 
             op::LDB | op::CHAR_LDB => {
-                let rotation = inst.raw & 0x1F;
-                let size = ((inst.raw >> 5) & 0x1F) + 1;
-                let val = self.pop_stack(bus).data();
+                let rotation = (inst.raw & 0x1F) as u32;
+                let size = (((inst.raw >> 5) & 0x1F) + 1) as u32;
+                let from = self.pop_stack(bus);
+                if inst.opcode == op::LDB && from.tag() != DataType::Fixnum {
+                    return Err(format!("LDB requires Fixnum operand, got {:?}", from.tag()));
+                }
+                if inst.opcode == op::CHAR_LDB && from.tag() != DataType::Character && from.tag() != DataType::Fixnum {
+                    return Err(format!("CHAR_LDB requires Character operand, got {:?}", from.tag()));
+                }
+                let val = from.data();
                 let mask = if size >= 32 { 0xFFFF_FFFF } else { (1u32 << size) - 1 };
                 let result = val.rotate_left(rotation) & mask;
-                let tag = if inst.opcode == op::CHAR_LDB {
-                    DataType::Character
-                } else {
-                    DataType::Fixnum
-                };
-                self.push_stack(bus, Word::new(CdrCode::Next, tag, result));
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, result));
             }
 
             op::DPB | op::CHAR_DPB => {
-                let position = inst.raw & 0x1F;
-                let size = ((inst.raw >> 5) & 0x1F) + 1;
+                let position = (inst.raw & 0x1F) as u32;
+                let size = (((inst.raw >> 5) & 0x1F) + 1) as u32;
                 let integer = self.pop_stack(bus);
                 let newbyte = self.pop_stack(bus);
+                if inst.opcode == op::DPB && (integer.tag() != DataType::Fixnum || newbyte.tag() != DataType::Fixnum) {
+                    return Err("DPB requires Fixnum operands".to_string());
+                }
+                if inst.opcode == op::CHAR_DPB && integer.tag() != DataType::Character && integer.tag() != DataType::Fixnum {
+                    return Err(format!("CHAR_DPB requires Character target, got {:?}", integer.tag()));
+                }
+                if inst.opcode == op::CHAR_DPB && newbyte.tag() != DataType::Fixnum {
+                    return Err(format!("CHAR_DPB requires Fixnum newbyte, got {:?}", newbyte.tag()));
+                }
                 let mask = if size >= 32 { 0xFFFF_FFFF } else { (1u32 << size) - 1 };
                 let inplace_mask = if size >= 32 { 0xFFFF_FFFF } else { mask << position };
                 let result = (integer.data() & !inplace_mask) | ((newbyte.data() & mask) << position);
@@ -1104,17 +1217,148 @@ impl IvoryCpu {
             op::AREF_1 => {
                 let index = self.read_operand(inst, bus).data();
                 let array_word = self.pop_stack(bus);
-                let elem_addr = Address(array_word.data() + 1 + index);
-                let elem = bus.read_word(elem_addr);
-                self.push_stack(bus, elem);
+                if array_word.tag() != DataType::Array && array_word.tag() != DataType::String && array_word.tag() != DataType::Locative {
+                    return Err(format!("AREF_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
+                }
+                let header = bus.read_word(Address(array_word.data()));
+                if header.tag() == DataType::HeaderI {
+                    let length = header.data() & 0x7FFF;
+                    let packing = (header.data() >> 27) & 0x7;
+                    let elem_type = (header.data() >> 30) & 0x3;
+                    if index >= length {
+                        return Err(format!("Subscript bounds error: index {} >= length {}", index, length));
+                    }
+                    if packing == 0 {
+                        let elem_addr = Address(array_word.data() + 1 + index);
+                        let elem = bus.read_word(elem_addr);
+                        self.push_stack(bus, elem);
+                    } else {
+                        let word_index = index >> packing;
+                        let elem_size = 32 >> packing;
+                        let shift = (index & ((1 << packing) - 1)) * elem_size;
+                        let mask = (1u32 << elem_size) - 1;
+                        let raw_word = bus.read_word(Address(array_word.data() + 1 + word_index)).data();
+                        let raw_elem = (raw_word >> shift) & mask;
+                        let elem_word = match elem_type {
+                            1 => Word::new(CdrCode::Next, DataType::Character, raw_elem),
+                            2 => Self::make_boolean(raw_elem != 0),
+                            0 => Word::new(CdrCode::Next, DataType::Fixnum, raw_elem),
+                            _ => {
+                                if array_word.tag() == DataType::String {
+                                    Word::new(CdrCode::Next, DataType::Character, raw_elem)
+                                } else {
+                                    Word::new(CdrCode::Next, DataType::Fixnum, raw_elem)
+                                }
+                            }
+                        };
+                        self.push_stack(bus, elem_word);
+                    }
+                } else {
+                    let elem_addr = Address(array_word.data() + 1 + index);
+                    let elem = bus.read_word(elem_addr);
+                    self.push_stack(bus, elem);
+                }
             }
 
             op::ASET_1 => {
                 let index = self.read_operand(inst, bus).data();
                 let array_word = self.pop_stack(bus);
                 let new_val = self.pop_stack(bus);
-                let elem_addr = Address(array_word.data() + 1 + index);
-                bus.write_word(elem_addr, new_val);
+                if array_word.tag() != DataType::Array && array_word.tag() != DataType::String && array_word.tag() != DataType::Locative {
+                    return Err(format!("ASET_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
+                }
+                let header = bus.read_word(Address(array_word.data()));
+                if header.tag() == DataType::HeaderI {
+                    let length = header.data() & 0x7FFF;
+                    let packing = (header.data() >> 27) & 0x7;
+                    if index >= length {
+                        return Err(format!("Subscript bounds error: index {} >= length {}", index, length));
+                    }
+                    if packing == 0 {
+                        let elem_addr = Address(array_word.data() + 1 + index);
+                        bus.write_word(elem_addr, new_val);
+                    } else {
+                        let word_index = index >> packing;
+                        let elem_size = 32 >> packing;
+                        let shift = (index & ((1 << packing) - 1)) * elem_size;
+                        let mask = (1u32 << elem_size) - 1;
+                        let addr = Address(array_word.data() + 1 + word_index);
+                        let old_word = bus.read_word(addr);
+                        let updated = (old_word.data() & !(mask << shift)) | ((new_val.data() & mask) << shift);
+                        bus.write_word(addr, Word::new(old_word.cdr(), old_word.tag(), updated));
+                    }
+                } else {
+                    let elem_addr = Address(array_word.data() + 1 + index);
+                    bus.write_word(elem_addr, new_val);
+                }
+            }
+
+            op::ALOC_1 => {
+                let index = self.read_operand(inst, bus).data();
+                let array_word = self.pop_stack(bus);
+                if array_word.tag() != DataType::Array && array_word.tag() != DataType::String && array_word.tag() != DataType::Locative {
+                    return Err(format!("ALOC_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
+                }
+                let header = bus.read_word(Address(array_word.data()));
+                if header.tag() == DataType::HeaderI {
+                    let length = header.data() & 0x7FFF;
+                    let packing = (header.data() >> 27) & 0x7;
+                    let elem_type = (header.data() >> 30) & 0x3;
+                    if index >= length {
+                        return Err(format!("Subscript bounds error: index {} >= length {}", index, length));
+                    }
+                    if packing != 0 || elem_type != 3 {
+                        return Err("ALOC_1: cannot take locative of non-object/packed array".to_string());
+                    }
+                }
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, array_word.data() + 1 + index));
+            }
+
+            op::ARRAY_LEADER => {
+                let index = self.read_operand(inst, bus).data();
+                let array_word = self.pop_stack(bus);
+                if array_word.tag() != DataType::Array && array_word.tag() != DataType::String && array_word.tag() != DataType::Locative {
+                    return Err(format!("ARRAY_LEADER requires Array, String, or Locative operand, got {:?}", array_word.tag()));
+                }
+                let header = bus.read_word(Address(array_word.data()));
+                let leader_len = (header.data() >> 15) & 0xFF;
+                if index >= leader_len {
+                    return Err(format!("Leader subscript bounds error: index {} >= leader length {}", index, leader_len));
+                }
+                let slot_addr = Address(array_word.data().checked_sub(index + 1).ok_or("Leader address underflow")?);
+                let val = bus.read_word(slot_addr);
+                self.push_stack(bus, val);
+            }
+
+            op::STORE_ARRAY_LEADER => {
+                let index = self.read_operand(inst, bus).data();
+                let array_word = self.pop_stack(bus);
+                let new_val = self.pop_stack(bus);
+                if array_word.tag() != DataType::Array && array_word.tag() != DataType::String && array_word.tag() != DataType::Locative {
+                    return Err(format!("STORE_ARRAY_LEADER requires Array, String, or Locative operand, got {:?}", array_word.tag()));
+                }
+                let header = bus.read_word(Address(array_word.data()));
+                let leader_len = (header.data() >> 15) & 0xFF;
+                if index >= leader_len {
+                    return Err(format!("Leader subscript bounds error: index {} >= leader length {}", index, leader_len));
+                }
+                let slot_addr = Address(array_word.data().checked_sub(index + 1).ok_or("Leader address underflow")?);
+                bus.write_word(slot_addr, new_val);
+            }
+
+            op::ALOC_LEADER => {
+                let index = self.read_operand(inst, bus).data();
+                let array_word = self.pop_stack(bus);
+                if array_word.tag() != DataType::Array && array_word.tag() != DataType::String && array_word.tag() != DataType::Locative {
+                    return Err(format!("ALOC_LEADER requires Array, String, or Locative operand, got {:?}", array_word.tag()));
+                }
+                let header = bus.read_word(Address(array_word.data()));
+                let leader_len = (header.data() >> 15) & 0xFF;
+                if index >= leader_len {
+                    return Err(format!("Leader subscript bounds error: index {} >= leader length {}", index, leader_len));
+                }
+                let slot_addr = Address(array_word.data().checked_sub(index + 1).ok_or("Leader address underflow")?);
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, slot_addr.as_u32()));
             }
 
             _ => {

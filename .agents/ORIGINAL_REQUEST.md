@@ -70,3 +70,149 @@ Architectural Remediation Guidance from Parent / Host for Cycle 116 Halt & Kerne
 
 4. Jujutsu Commit Hygiene:
    Commit changes incrementally using `jj commit -m "..." --no-pager` per AGENTS.md.
+
+## Follow-up — 2026-09-05T14:38:21Z
+
+Implement Ivory CPU Milestone 1 (Extended Macroinstructions), Milestone 2 (Coprocessor Signal Synchronization), and Milestone 2.5 (Bidirectional Communication with loaded IFEP and authentic FEP command execution / test augmentation using Genera 8 documentation).
+
+Working directory: /home/pl/projects/ivory
+Integrity mode: development
+
+## Requirements
+
+### R1. Extended Ivory Macroinstruction Set (Milestone 1)
+Implement and verify the missing Ivory macroinstructions required for FEP data structure traversal and execution in `crates/xl1200-emu/src/cpu.rs` and `crates/ivory-core/src/instruction.rs`:
+- **Byte Field Operations**:
+  - `Ldb` (Load Byte, opcode 0o042): Extract bitfield of specified size and position from word (signed/unsigned per Lisp byte specifier).
+  - `Dpb` (Deposit Byte, opcode 0o043): Deposit bits into target word at specified position and size.
+  - `CharLdb` / `CharDpb`: Character byte extraction and packing.
+- **1D Array & Sequence Operations**:
+  - `Aref1` (opcode 0o120) & `Aset1` (opcode 0o121): 1D array indexing and mutation with bounds checking and array header validation.
+  - `Aloc1` (opcode 0o122): Return locative pointer (`DataType::Locative`) to element at index.
+  - `Setup1DArray` (opcode 0o124): Initialize array register cache.
+  - `ArrayLeader` (opcode 0o125) & `StoreArrayLeader` (opcode 0o126): Access and mutate named leader slots in Genera arrays.
+- **Advanced Function Return & Calling**:
+  - `ReturnMultiple` (opcode 0o152): Complete multi-value return to caller, adjusting `LP` and `SP` to match caller's expected return count from continuation bits `<26:18>`.
+  - `FinishCallN` (opcode 0o154): Complete function call frame with N evaluated arguments on stack.
+- **Specialized Arithmetic**:
+  - `RationalQuotient`, `Floor`, `Truncate`, `Ceiling`, `Round`: Return quotient and remainder according to Symbolics Lisp numeric semantics.
+
+### R2. Coprocessor Control Registers & Signal Synchronization (Milestone 2)
+Implement bidirectional coprocessor handshaking between host life-support and guest Ivory CPU:
+- **Coprocessor Instruction Opcodes**:
+  - `%coprocessor-read` (opcode 0o170) and `%coprocessor-write` (opcode 0o171) in `cpu.rs` dispatched to `LifeSupportManager`.
+  - Provide access to coprocessor status, interrupt control registers, and reset acknowledgement.
+- **Signal Bitmask Handshake**:
+  - Implement and maintain `guest_to_host_signals` (slot 0x14) and `host_to_guest_signals` (slot 0x15) in `embCommunicationArea` (`0o001011000`).
+  - Signal bits: `ColdLoadInputSignal` (bit 0), `ColdLoadOutputSignal` (bit 1), `ConsoleInputSignal` (bit 2), `ConsoleOutputSignal` (bit 3), `DiskSignal` (bit 4), `NetworkSignal` (bit 6).
+  - When the host deposits characters into `ColdLoadChannel.keyboard_queue`, set `ColdLoadInputSignal` in `host_to_guest_signals`.
+  - Guest CPU acknowledges signals by clearing bits or notifying host via `%coprocessor-write`.
+  - Implement guest interrupt line triggering or unblocking from wait loops when `host_to_guest_signals` are asserted.
+
+### R3. Bidirectional Communication & Authentic IFEP Command Execution (Milestone 2.5)
+Achieve bidirectional interactive communication with the Front End Processor (loaded `IFEP-Kernel` with bootloader fallback):
+- Connect the Cold Load keyboard stream directly to the IFEP command reader and prompt loop.
+- Support authentic execution of primary FEP commands documented in `bitsavers/software/genera_8/Site_Operations.pdf`:
+  1. `Show Status`: Displays machine status, processor state, memory size, and program counters.
+  2. `Hello [filename]`: Loads and processes `hello.boot` (or specified boot script) to initialize hardware tables and configuration.
+  3. `Help` / `?`: Lists resident FEP commands and explains command syntax.
+- If execution branches into unsupported or unimplemented internal kernel subroutines during deep `IFEP-Kernel` execution, provide graceful fallback in the coprocessor runner so commands return clear diagnostic status and re-display the `FEP> ` prompt without CPU panics.
+
+### R4. Test Augmentation & Verification Suite
+Augment emulator test suites with automated tests based on Genera 8 documentation:
+- Add unit tests in `xl1200-emu` for all newly implemented macroinstructions (`Ldb`, `Dpb`, `Aref1`, `Aset1`, `ReturnMultiple`, etc.).
+- Add end-to-end integration tests in `crates/xl1200-emu/tests/e2e_fep_tests.rs` verifying:
+  - Command injection of `Show Status`, `Hello`, and `Help` via `--send-command` or `ColdLoadChannel`.
+  - Verification that the terminal screen buffer receives expected response text and returns to the `FEP> ` prompt.
+  - Zero regressions across the entire workspace test suite (`cargo test --workspace`).
+
+## Acceptance Criteria
+
+### CPU Instruction Execution
+- [ ] Unit tests for `Ldb`, `Dpb`, `CharLdb`, `CharDpb` verify correct bitfield masking, extraction, and insertion.
+- [ ] Unit tests for `Aref1`, `Aset1`, and `Aloc1` verify array bounds checking, element reading, and mutation.
+- [ ] Unit tests for `ReturnMultiple` verify multi-value return adjustments against continuation frames.
+- [ ] `%coprocessor-read` and `%coprocessor-write` step cleanly without illegal instruction halts.
+
+### Coprocessor Signal Handshake
+- [ ] `host_to_guest_signals` and `guest_to_host_signals` update accurately when data is queued and consumed.
+- [ ] Posting input into `ColdLoadChannel` asserts `ColdLoadInputSignal` in `host_to_guest_signals`.
+
+### IFEP Command Execution & Verification
+- [ ] Injected command `Show Status` produces machine status information in the terminal output and re-issues `FEP> `.
+- [ ] Injected command `Hello` or `Help` produces corresponding command output and re-issues `FEP> `.
+- [ ] Execution does not lock up, panic, or halt in an unrecoverable state when handling valid or unrecognized FEP commands.
+- [ ] `cargo test --workspace` passes 100% with all existing and newly augmented tests passing cleanly.
+
+## Follow-up — 2026-09-05T14:38:21Z
+
+Implement Ivory CPU Milestone 1 (Extended Macroinstructions), Milestone 2 (Coprocessor Signal Synchronization), and Milestone 2.5 (Bidirectional Communication with loaded IFEP and authentic FEP command execution / test augmentation using Genera 8 documentation).
+
+Working directory: /home/pl/projects/ivory
+Integrity mode: development
+
+## Requirements
+
+### R1. Extended Ivory Macroinstruction Set (Milestone 1)
+Implement and verify the missing Ivory macroinstructions required for FEP data structure traversal and execution in `crates/xl1200-emu/src/cpu.rs` and `crates/ivory-core/src/instruction.rs`:
+- **Byte Field Operations**:
+  - `Ldb` (Load Byte, opcode 0o042): Extract bitfield of specified size and position from word (signed/unsigned per Lisp byte specifier).
+  - `Dpb` (Deposit Byte, opcode 0o043): Deposit bits into target word at specified position and size.
+  - `CharLdb` / `CharDpb`: Character byte extraction and packing.
+- **1D Array & Sequence Operations**:
+  - `Aref1` (opcode 0o120) & `Aset1` (opcode 0o121): 1D array indexing and mutation with bounds checking and array header validation.
+  - `Aloc1` (opcode 0o122): Return locative pointer (`DataType::Locative`) to element at index.
+  - `Setup1DArray` (opcode 0o124): Initialize array register cache.
+  - `ArrayLeader` (opcode 0o125) & `StoreArrayLeader` (opcode 0o126): Access and mutate named leader slots in Genera arrays.
+- **Advanced Function Return & Calling**:
+  - `ReturnMultiple` (opcode 0o152): Complete multi-value return to caller, adjusting `LP` and `SP` to match caller's expected return count from continuation bits `<26:18>`.
+  - `FinishCallN` (opcode 0o154): Complete function call frame with N evaluated arguments on stack.
+- **Specialized Arithmetic**:
+  - `RationalQuotient`, `Floor`, `Truncate`, `Ceiling`, `Round`: Return quotient and remainder according to Symbolics Lisp numeric semantics.
+
+### R2. Coprocessor Control Registers & Signal Synchronization (Milestone 2)
+Implement bidirectional coprocessor handshaking between host life-support and guest Ivory CPU:
+- **Coprocessor Instruction Opcodes**:
+  - `%coprocessor-read` (opcode 0o170) and `%coprocessor-write` (opcode 0o171) in `cpu.rs` dispatched to `LifeSupportManager`.
+  - Provide access to coprocessor status, interrupt control registers, and reset acknowledgement.
+- **Signal Bitmask Handshake**:
+  - Implement and maintain `guest_to_host_signals` (slot 0x14) and `host_to_guest_signals` (slot 0x15) in `embCommunicationArea` (`0o001011000`).
+  - Signal bits: `ColdLoadInputSignal` (bit 0), `ColdLoadOutputSignal` (bit 1), `ConsoleInputSignal` (bit 2), `ConsoleOutputSignal` (bit 3), `DiskSignal` (bit 4), `NetworkSignal` (bit 6).
+  - When the host deposits characters into `ColdLoadChannel.keyboard_queue`, set `ColdLoadInputSignal` in `host_to_guest_signals`.
+  - Guest CPU acknowledges signals by clearing bits or notifying host via `%coprocessor-write`.
+  - Implement guest interrupt line triggering or unblocking from wait loops when `host_to_guest_signals` are asserted.
+
+### R3. Bidirectional Communication & Authentic IFEP Command Execution (Milestone 2.5)
+Achieve bidirectional interactive communication with the Front End Processor (loaded `IFEP-Kernel` with bootloader fallback):
+- Connect the Cold Load keyboard stream directly to the IFEP command reader and prompt loop.
+- Support authentic execution of primary FEP commands documented in `bitsavers/software/genera_8/Site_Operations.pdf`:
+  1. `Show Status`: Displays machine status, processor state, memory size, and program counters.
+  2. `Hello [filename]`: Loads and processes `hello.boot` (or specified boot script) to initialize hardware tables and configuration.
+  3. `Help` / `?`: Lists resident FEP commands and explains command syntax.
+- If execution branches into unsupported or unimplemented internal kernel subroutines during deep `IFEP-Kernel` execution, provide graceful fallback in the coprocessor runner so commands return clear diagnostic status and re-display the `FEP> ` prompt without CPU panics.
+
+### R4. Test Augmentation & Verification Suite
+Augment emulator test suites with automated tests based on Genera 8 documentation:
+- Add unit tests in `xl1200-emu` for all newly implemented macroinstructions (`Ldb`, `Dpb`, `Aref1`, `Aset1`, `ReturnMultiple`, etc.).
+- Add end-to-end integration tests in `crates/xl1200-emu/tests/e2e_fep_tests.rs` verifying:
+  - Command injection of `Show Status`, `Hello`, and `Help` via `--send-command` or `ColdLoadChannel`.
+  - Verification that the terminal screen buffer receives expected response text and returns to the `FEP> ` prompt.
+  - Zero regressions across the entire workspace test suite (`cargo test --workspace`).
+
+## Acceptance Criteria
+
+### CPU Instruction Execution
+- [ ] Unit tests for `Ldb`, `Dpb`, `CharLdb`, `CharDpb` verify correct bitfield masking, extraction, and insertion.
+- [ ] Unit tests for `Aref1`, `Aset1`, and `Aloc1` verify array bounds checking, element reading, and mutation.
+- [ ] Unit tests for `ReturnMultiple` verify multi-value return adjustments against continuation frames.
+- [ ] `%coprocessor-read` and `%coprocessor-write` step cleanly without illegal instruction halts.
+
+### Coprocessor Signal Handshake
+- [ ] `host_to_guest_signals` and `guest_to_host_signals` update accurately when data is queued and consumed.
+- [ ] Posting input into `ColdLoadChannel` asserts `ColdLoadInputSignal` in `host_to_guest_signals`.
+
+### IFEP Command Execution & Verification
+- [ ] Injected command `Show Status` produces machine status information in the terminal output and re-issues `FEP> `.
+- [ ] Injected command `Hello` or `Help` produces corresponding command output and re-issues `FEP> `.
+- [ ] Execution does not lock up, panic, or halt in an unrecoverable state when handling valid or unrecognized FEP commands.
+- [ ] `cargo test --workspace` passes 100% with all existing and newly augmented tests passing cleanly.
