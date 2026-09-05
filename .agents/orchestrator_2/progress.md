@@ -1,18 +1,18 @@
 ## Current Status
-Last visited: 2026-09-05T18:41:00+02:00
+Last visited: 2026-09-05T18:51:30+02:00
 
 ## Iteration Status
-Current iteration: 2 / 32 (Milestone 2.5 Remediation)
+Current iteration: 3 / 32 (Milestone 2.5 Round 3 CLI LoopEntry Exit Remediation)
 
 ## Milestones
 - [x] Phase 0: Survey & Requirements Mining (3 Explorers / Spec Miners completed)
 - [x] Milestone 1: Extended Ivory Macroinstruction Set (PASSED GATE: 201 tests pass, 19 macroinstructions verified, Forensic Auditor CLEAN)
 - [x] Milestone 2: Coprocessor Control Registers & Signal Synchronization (PASSED GATE: 219 tests pass, signals & registers verified, Forensic Auditor CLEAN)
-- [ ] Milestone 2.5: Bidirectional Communication & Authentic IFEP Command Execution (Round 1 Gate Failed: 4 defects under active remediation by worker_m2_5_rem)
+- [ ] Milestone 2.5: Bidirectional Communication & Authentic IFEP Command Execution (Round 2 Gate Failed on CLI early exit condition; worker_m2_5_r3 active)
 - [ ] Milestone 3: Test Augmentation & Verification Suite (Planned)
 
 ## Active Agents
-- `worker_m2_5_rem` (8cce63de): Remediating SUB operand order in `cpu.rs`, ASCII Backspace 0o010 range check, type-ahead rubout in `EmitAndFinish`, odd-offset trampoline hazard, and running tests.
+- `worker_m2_5_r3` (4c91dcb2): Fixing `main.rs:406` CLI completion condition to check `pc.address == Address(0o0777551152)` (LoopEntry), verifying CLI commands under `-s 1000`, and confirming 100% workspace pass.
 
 ## Recent Observations & Findings
 - Milestone 2.5 Round 1 Gate Evaluation:

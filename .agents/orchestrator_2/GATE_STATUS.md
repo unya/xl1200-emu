@@ -54,3 +54,15 @@ Gate Result: **PASS** (Milestone 2 Complete: Coprocessor registers & signal sync
 | auditor_m2_5_1 | teamwork_preview_auditor | CLEAN | handoff.md |
 
 Gate Result: **FAIL** (reviewer_m2_5_2 REQUEST_CHANGES; challengers 1 & 2 REJECT: SUB operand order, ASCII Backspace 0o010 range check, EmitAndFinish rubout, trampoline odd offset)
+
+## Gate — Milestone 2.5 (Iteration 2)
+| Agent | Role | Verdict | Source |
+|---|---|---|---|
+| worker_m2_5_rem | teamwork_preview_worker | DONE (All 4 defect remediations verified, 48/48 suite pass) | handoff.md |
+| auditor_m2_5_r2_1 | teamwork_preview_auditor | CLEAN | handoff.md |
+| reviewer_m2_5_r2_1 | teamwork_preview_reviewer | APPROVE | handoff.md |
+| reviewer_m2_5_r2_2 | teamwork_preview_reviewer | REQUEST_CHANGES (main.rs:406 CLI exit condition truncates output under -s 1000) | handoff.md |
+| challenger_m2_5_r2_1 | teamwork_preview_challenger | APPROVE (14/14 challenger, 4/4 stress pass, 100% workspace) | handoff.md |
+| challenger_m2_5_r2_2 | teamwork_preview_challenger | APPROVE (7/7 challenger2, 5/5 rem2 pass, 5k cycles stack invariant) | handoff.md |
+
+Gate Result: **FAIL** (reviewer_m2_5_r2_2 REQUEST_CHANGES: main.rs:406 CLI loop exit synchronization with LoopEntry)

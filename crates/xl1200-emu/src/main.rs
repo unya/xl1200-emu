@@ -403,7 +403,10 @@ fn main() -> Result<()> {
             if command_consumed && !interrupted {
                 for _ in 0..50000 {
                     if let Some(ref ls) = dbg.life_support {
-                        if ls.cold_load.display_queue.filled(&dbg.bus) == 0 && dbg.bus.read_word(Address(0o000010002)).data() == 0 {
+                        if ls.cold_load.display_queue.filled(&dbg.bus) == 0
+                            && dbg.bus.read_word(Address(0o000010002)).data() == 0
+                            && dbg.cpu.state.pc.address == Address(0o0777551152)
+                        {
                             break;
                         }
                     }
@@ -417,6 +420,11 @@ fn main() -> Result<()> {
                             return Err(anyhow::anyhow!("CPU execution error while evaluating command: {}", e));
                         }
                     }
+                }
+
+                // Drain any remaining display output so all text and prompt are visible
+                if let Some(ref mut ls) = dbg.life_support {
+                    ls.cold_load.poll(&mut dbg.bus);
                 }
             }
         }

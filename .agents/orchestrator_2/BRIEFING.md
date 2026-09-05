@@ -80,12 +80,18 @@ Implement and verify Extended Ivory Macroinstructions, Coprocessor Signal Synchr
 | challenger_m2_5_1 | teamwork_preview_challenger | M2.5 Challenge 1: Burst & Queue Overflow Stress | completed | df706f40-62b9-48af-b157-346b33ec6e66 |
 | challenger_m2_5_2 | teamwork_preview_challenger | M2.5 Challenge 2: Fallback & Deep Stepping | completed | fd0027b8-c2d0-4865-9f76-2a33884aa7d1 |
 | auditor_m2_5_1 | teamwork_preview_auditor | M2.5 Forensic Integrity Audit | completed | 1214968d-84bb-4fa0-acb3-6068c8913a76 |
-| worker_m2_5_rem | teamwork_preview_worker | M2.5 Remediation: SUB order, 0o010 range, type-ahead rubout | in-progress | 8cce63de-8fbd-4050-8422-ef99f553fcc1 |
+| worker_m2_5_rem | teamwork_preview_worker | M2.5 Remediation: SUB order, 0o010 range, type-ahead rubout | completed | 8cce63de-8fbd-4050-8422-ef99f553fcc1 |
+| reviewer_m2_5_r2_1 | teamwork_preview_reviewer | M2.5 Round 2 Review 1: Remediation Verification | completed | 00ccab19-e808-49c0-9203-32fe3761c017 |
+| reviewer_m2_5_r2_2 | teamwork_preview_reviewer | M2.5 Round 2 Review 2: Stream Protocol & Concurrency | completed | de4ec9c9-2b17-402c-8261-7103ca0af1d8 |
+| challenger_m2_5_r2_1 | teamwork_preview_challenger | M2.5 Round 2 Challenge 1: Backspace & Rubout Stress | completed | 563b0f1f-e1d5-42ab-9a72-a36df5281c53 |
+| challenger_m2_5_r2_2 | teamwork_preview_challenger | M2.5 Round 2 Challenge 2: Fallback & Queue Budget | completed | f4412788-98ea-4eba-acc4-ef503c5dbca0 |
+| auditor_m2_5_r2_1 | teamwork_preview_auditor | M2.5 Round 2 Forensic Integrity Audit | completed | 54e25264-ca6a-4874-85e2-5c499f3bf195 |
+| worker_m2_5_r3 | teamwork_preview_worker | M2.5 Round 3 Worker: Fix main.rs CLI LoopEntry Exit | in-progress | 4c91dcb2-74e5-4f0c-b91d-0eea8089e14a |
 
 ## Succession Status
 - Succession required: no (runtime environment limits subagents to specialist roles; orchestrator continues directly up to 128 agent limit)
-- Spawn count: 29 / 128
-- Pending subagents: 8cce63de-8fbd-4050-8422-ef99f553fcc1
+- Spawn count: 35 / 128
+- Pending subagents: 4c91dcb2-74e5-4f0c-b91d-0eea8089e14a
 - Predecessor: orchestrator_1 (conversation 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73)
 - Successor: none (direct continuation)
 
