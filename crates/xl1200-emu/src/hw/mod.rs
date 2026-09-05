@@ -1,23 +1,51 @@
 //! Motherboard Hardware Peripheral Manager & Zone 31 Address Interconnect.
 //!
-//! Dispatches physical memory reads and writes at base `0x00880000` (`0o0042000000`)
-//! across the WD33C93A SCSI controller, Merlin ESDI stub, and I-Bus CSR.
+//! Dispatches physical memory reads and writes across motherboard peripherals:
+//! - Western Digital WD33C93A SCSI controller
+//! - Merlin ESDI disk controller stub
+//! - Merlin I-Bus Control & Status Register (CSR)
+//! - 1280x1024 1-bit monochrome video framebuffer
+//! - Synchronous Line Board (SLB) console port
+//! - Zilog Z8530 SCC dual-channel serial UART
+//! - Domino Intel 8032 supervisory microcontroller & NXP1000 console
 
+pub mod console_slb;
+pub mod domino_8032;
 pub mod esdi_stub;
+pub mod framebuffer;
 pub mod ibus;
 pub mod scsi_wd33c93;
+pub mod uart_z8530;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use ivory_core::address::Address;
 use ivory_core::types::{CdrCode, DataType, Word};
 
+pub use console_slb::{
+    slb_packet, symbolics_scan_code, ConsoleSlbQueue, HawleyMouseTracker, SLB_PORT_ADDR,
+};
+pub use domino_8032::{
+    modifier_mask, reset_reg_bits, symbolics_key, DebugSwitchPosition,
+    Domino8032Controller, Nxp1000SerialConsole, CTRL_AT, CTRL_CARET, CTRL_LBRACKET,
+    CTRL_UNDERSCORE, DOMINO_ECO_REG_ADDR, DOMINO_RESET_REG_ADDR,
+};
 pub use esdi_stub::{MerlinEsdiStub, MERLIN_ESDI_CSR_ADDR};
+pub use framebuffer::{
+    DisplayPolarity, MerlinFramebuffer, PageDirtyMask, FB_BASE_ADDR, FB_END_ADDR, FB_HEIGHT,
+    FB_PAGE_COUNT, FB_STRIDE_BYTES, FB_STRIDE_WORDS, FB_TOTAL_BYTES, FB_TOTAL_WORDS, FB_WIDTH,
+};
 pub use ibus::{ibus_bits, MerlinIBusCsr, MERLIN_IBUS_CSR_ADDR};
 pub use scsi_wd33c93::{
     asr, cdb_opcode, scsi_cmd, scsi_status, MemoryBlockDevice, ScsiBlockDevice,
     Wd33c93Controller, MERLIN_INT_ACK_ADDR, MERLIN_SCSI_DMA_ADDR, SECTOR_BYTES,
     SECTOR_IVORY_WORDS, SECTOR_WORDS32, WD33C93_SASR_ADDR, WD33C93_SCMD_ADDR,
+};
+pub use uart_z8530::{
+    rr0, rr1, wr0, wr14, wr3, wr4, wr5, MemorySerialBackend, NullSerialBackend, SerialBackend,
+    StdioSerialBackend, Z8530Channel, Z8530Uart, Z8530_CHA_CTL_ADDR, Z8530_CHA_DAT_ADDR,
+    Z8530_CHB_CTL_ADDR, Z8530_CHB_DAT_ADDR, Z8530_DEFAULT_BAUD, Z8530_DEFAULT_CLOCK_HZ,
+    Z8530_DEFAULT_CLOCK_MODE, Z8530_DEFAULT_TIME_CONSTANT, Z8530_UART_BASE, Z8530_UART_END,
 };
 
 /// Motherboard hardware manager holding controllers with interior mutability.
@@ -29,6 +57,14 @@ pub struct HardwareManager {
     pub esdi: RefCell<MerlinEsdiStub>,
     /// Merlin Motherboard I-Bus Control & Status Register
     pub ibus: RefCell<MerlinIBusCsr>,
+    /// Physical 1280x1024 1-bit Monochrome Video Framebuffer
+    pub framebuffer: RefCell<MerlinFramebuffer>,
+    /// Synchronous Line Board (SLB) Console Packet Queue & Mouse Tracker
+    pub console_slb: RefCell<ConsoleSlbQueue>,
+    /// Zilog Z8530 SCC Dual-Channel UART Controller
+    pub uart: RefCell<Z8530Uart>,
+    /// Domino Intel 8032 Microcontroller & Console
+    pub domino: RefCell<Domino8032Controller>,
     /// Motherboard interrupt line state
     pub interrupt_pending: Cell<bool>,
 }
@@ -41,6 +77,10 @@ impl Default for HardwareManager {
             scsi: RefCell::new(scsi),
             esdi: RefCell::new(MerlinEsdiStub::default()),
             ibus: RefCell::new(MerlinIBusCsr::default()),
+            framebuffer: RefCell::new(MerlinFramebuffer::default()),
+            console_slb: RefCell::new(ConsoleSlbQueue::default()),
+            uart: RefCell::new(Z8530Uart::default()),
+            domino: RefCell::new(Domino8032Controller::default()),
             interrupt_pending: Cell::new(interrupt_pending),
         }
     }
@@ -52,6 +92,7 @@ impl HardwareManager {
     }
 
     /// Check whether a physical PMA falls within the mapped hardware register space.
+    /// Discrete peripheral registers take precedence, followed by the video framebuffer.
     #[inline]
     pub fn is_hardware_address(&self, pma: u32) -> bool {
         matches!(
@@ -62,7 +103,10 @@ impl HardwareManager {
                 | MERLIN_INT_ACK_ADDR
                 | MERLIN_IBUS_CSR_ADDR
                 | MERLIN_ESDI_CSR_ADDR
-        )
+                | SLB_PORT_ADDR
+                | Z8530_CHA_CTL_ADDR..=Z8530_CHB_DAT_ADDR
+                | DOMINO_RESET_REG_ADDR
+        ) || MerlinFramebuffer::contains_pma(pma)
     }
 
     /// Attach a virtual disk to the SCSI controller.
@@ -105,6 +149,33 @@ impl HardwareManager {
                 let val = self.esdi.borrow_mut().read_csr();
                 Some(Word::new(CdrCode::Next, DataType::Fixnum, val))
             }
+            SLB_PORT_ADDR => {
+                let val = self.console_slb.borrow_mut().pop_packet().unwrap_or(0);
+                Some(Word::new(CdrCode::Next, DataType::Fixnum, val as u32))
+            }
+            Z8530_CHA_CTL_ADDR => {
+                let status = self.uart.borrow_mut().read_channel_control(0);
+                Some(Word::new(CdrCode::Next, DataType::Fixnum, status as u32))
+            }
+            Z8530_CHA_DAT_ADDR => {
+                let data = self.uart.borrow_mut().read_channel_data(0).unwrap_or(0);
+                Some(Word::new(CdrCode::Next, DataType::Fixnum, data as u32))
+            }
+            Z8530_CHB_CTL_ADDR => {
+                let status = self.uart.borrow_mut().read_channel_control(1);
+                Some(Word::new(CdrCode::Next, DataType::Fixnum, status as u32))
+            }
+            Z8530_CHB_DAT_ADDR => {
+                let data = self.uart.borrow_mut().read_channel_data(1).unwrap_or(0);
+                Some(Word::new(CdrCode::Next, DataType::Fixnum, data as u32))
+            }
+            DOMINO_RESET_REG_ADDR => {
+                let val = self.domino.borrow().read_reset_register();
+                Some(Word::new(CdrCode::Next, DataType::Fixnum, val))
+            }
+            _ if MerlinFramebuffer::contains_pma(pma) => {
+                self.framebuffer.borrow().read_word(pma)
+            }
             _ => None,
         }
     }
@@ -145,6 +216,35 @@ impl HardwareManager {
                 self.esdi.borrow_mut().write_csr(word.data());
                 true
             }
+            SLB_PORT_ADDR => {
+                if word.data() == 0 {
+                    self.console_slb.borrow_mut().clear();
+                }
+                true
+            }
+            Z8530_CHA_CTL_ADDR => {
+                self.uart.borrow_mut().write_channel_control(0, (word.data() & 0xFF) as u8);
+                true
+            }
+            Z8530_CHA_DAT_ADDR => {
+                self.uart.borrow_mut().write_channel_data(0, (word.data() & 0xFF) as u8);
+                true
+            }
+            Z8530_CHB_CTL_ADDR => {
+                self.uart.borrow_mut().write_channel_control(1, (word.data() & 0xFF) as u8);
+                true
+            }
+            Z8530_CHB_DAT_ADDR => {
+                self.uart.borrow_mut().write_channel_data(1, (word.data() & 0xFF) as u8);
+                true
+            }
+            DOMINO_RESET_REG_ADDR => {
+                self.domino.borrow_mut().write_reset_register(word.data());
+                true
+            }
+            _ if MerlinFramebuffer::contains_pma(pma) => {
+                self.framebuffer.borrow_mut().write_word_pma(pma, word)
+            }
             _ => false,
         }
     }
@@ -154,6 +254,10 @@ impl HardwareManager {
         self.scsi.borrow_mut().reset();
         self.esdi.borrow_mut().reset();
         self.ibus.borrow_mut().reset();
+        self.framebuffer.borrow_mut().reset();
+        self.console_slb.borrow_mut().clear();
+        self.uart.borrow_mut().reset();
+        self.domino.borrow_mut().reset();
         self.interrupt_pending.set(self.scsi.borrow().interrupt_asserted);
     }
 }

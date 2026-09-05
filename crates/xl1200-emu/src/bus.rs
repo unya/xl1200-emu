@@ -63,6 +63,16 @@ impl SystemBus {
         }
     }
 
+    /// Access the hardware manager if attached.
+    pub fn hardware(&self) -> Option<&HardwareManager> {
+        self.hw.as_ref()
+    }
+
+    /// Access mutable hardware manager if attached.
+    pub fn hardware_mut(&mut self) -> Option<&mut HardwareManager> {
+        self.hw.as_mut()
+    }
+
     /// Normalize an address to 27-bit Physical Memory Address (PMA).
     #[inline(always)]
     pub fn normalize_pma(&self, addr: Address) -> u32 {

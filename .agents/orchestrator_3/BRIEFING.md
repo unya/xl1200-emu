@@ -71,12 +71,21 @@ Implement standalone XL1200 / NXP1000 hardware platform emulation in `xl1200-emu
 | explorer_m2_1 | teamwork_preview_explorer | M2: WD33C93 Registers & State Machine | completed | 97d770bf-739d-4412-ad76-cf9557f90ce7 |
 | explorer_m2_2 | teamwork_preview_explorer | M2: SCSI CDB & DMA Block Transfer | completed | 2ae6c015-a9ef-4548-b425-c1984b120e84 |
 | explorer_m2_3 | teamwork_preview_explorer | M2: ESDI Stub, Bus Interconnect & Integration | completed | 68bb00d3-f485-49e3-bd8d-243bd09c660d |
-| worker_m2 | teamwork_preview_worker | M2: Implement Storage Subsystem | in-progress | db0a4ae3-7632-437e-9fa1-3ccb8c26c748 |
+| worker_m2 | teamwork_preview_worker | M2: Implement Storage Subsystem | completed | db0a4ae3-7632-437e-9fa1-3ccb8c26c748 |
+| reviewer_m2_1 | teamwork_preview_reviewer | M2 Reviewer 1 (SCSI WD33C93) | completed | 3aa8a570-3315-44ba-ad95-faa951de733f |
+| reviewer_m2_2 | teamwork_preview_reviewer | M2 Reviewer 2 (ESDI & Bus) | completed | 3555620a-3922-4624-a19b-a284ffc23620 |
+| challenger_m2_1 | teamwork_preview_challenger | M2 Challenger 1 (CDB & Boundaries) | completed | bde63515-f73d-4583-aee0-0a0727786610 |
+| challenger_m2_2 | teamwork_preview_challenger | M2 Challenger 2 (DMA & Bitwise) | completed | 29ebc7b7-4430-4dfc-98f5-8ff8fd879f96 |
+| auditor_m2_1 | teamwork_preview_auditor | M2 Forensic Integrity Auditor | completed | 188044e9-d558-4dfe-a27f-112c1c16a2ad |
+| explorer_m3_1 | teamwork_preview_explorer | M3: Framebuffer & Dirty Page Tracking | completed | 331bb6fb-db60-4cf9-ace4-a09e8af5f14c |
+| explorer_m3_2 | teamwork_preview_explorer | M3: Console SLB Packet Queue & Keycodes | completed | 9852588b-ba70-4908-b305-2acb52963a34 |
+| explorer_m3_3 | teamwork_preview_explorer | M3: Z8530 UART, Domino & Headless | completed | 688c42d6-a879-4169-a84c-0329837b978e |
+| worker_m3 | teamwork_preview_worker | M3: Implement Framebuffer, SLB, UART & Domino | in-progress | d7a23426-706f-4af6-9b80-92d45f515a3a |
 
 ## Succession Status
 - Succession required: no (orchestrator type is singleton top-level in this environment; managing all milestones directly)
-- Current Milestone: Milestone 2 (Implementation)
-- Active subagents: db0a4ae3-7632-437e-9fa1-3ccb8c26c748
+- Current Milestone: Milestone 3 (Implementation Phase)
+- Active subagents: d7a23426-706f-4af6-9b80-92d45f515a3a
 
 ## Active Timers
 - Heartbeat cron: 3c3d6a80-4886-4806-bb23-152a44c9b00e/task-255
