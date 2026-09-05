@@ -85,6 +85,10 @@ struct Args {
     /// Initial breakpoint address(es) (e.g. 0o777400100)
     #[arg(short = 'b', long, value_delimiter = ',')]
     breakpoints: Vec<String>,
+
+    /// Automatically inject a command string followed by Return into the Cold Load Console
+    #[arg(long)]
+    send_command: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -237,10 +241,36 @@ fn main() -> Result<()> {
     };
 
     if args.interactive {
+        if let Some(cmd) = &args.send_command {
+            if let Some(ref mut ls) = dbg.life_support {
+                for ch in cmd.chars() {
+                    ls.cold_load.inject_keystroke(ch);
+                }
+                ls.cold_load.inject_keystroke('\r');
+                println!("[*] Queued command to FEP console: {:?}", cmd);
+            }
+        }
         println!("\n[*] Entering interactive debugger REPL. Type 'help' for commands.");
         dbg.run_interactive()?;
     } else {
         println!("\n[*] Running batch mode: stepping {} halfword instructions:", args.steps);
+        let mut command_injected = false;
+        let mut command_consumed = false;
+
+        // Check if prompt is already present initially
+        if let Some(cmd) = &args.send_command {
+            if let Some(ref mut ls) = dbg.life_support {
+                if ls.cold_load.has_prompt("FEP> ") {
+                    println!("[*] Prompt FEP> ready: injecting command: {:?}", cmd);
+                    for ch in cmd.chars() {
+                        ls.cold_load.inject_keystroke(ch);
+                    }
+                    ls.cold_load.inject_keystroke('\r');
+                    command_injected = true;
+                }
+            }
+        }
+
         for _ in 0..args.steps {
             #[cfg(feature = "gui")]
             if let Some(ref mut win) = gui_window {
@@ -256,12 +286,75 @@ fn main() -> Result<()> {
                     let _ = win.render(&ls.cold_load.terminal);
                 }
             }
-            let hit_bp = dbg.step_instruction().map_err(|e| anyhow::anyhow!(e))?;
-            if hit_bp {
-                println!("[*] Breakpoint hit at: {}", dbg.cpu.state.pc.address);
-                break;
+
+            // Synchronize --send-command with prompt readiness
+            if let Some(cmd) = &args.send_command {
+                if !command_injected {
+                    if let Some(ref mut ls) = dbg.life_support {
+                        if ls.cold_load.has_prompt("FEP> ") {
+                            println!("[*] Prompt FEP> detected: injecting command: {:?}", cmd);
+                            for ch in cmd.chars() {
+                                ls.cold_load.inject_keystroke(ch);
+                            }
+                            ls.cold_load.inject_keystroke('\r');
+                            command_injected = true;
+                        }
+                    }
+                } else if !command_consumed {
+                    if let Some(ref ls) = dbg.life_support {
+                        if ls.cold_load.pending_keys.is_empty() && ls.cold_load.keyboard_queue.filled(&dbg.bus) == 0 {
+                            command_consumed = true;
+                            println!("[*] Injected command was fully consumed by FEP keyboard queue.");
+                        }
+                    }
+                }
+            }
+
+            match dbg.step_instruction() {
+                Ok(hit_bp) => {
+                    if hit_bp {
+                        println!("[*] Breakpoint hit at: {}", dbg.cpu.state.pc.address);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!("CPU execution error at cycle {}: {}", dbg.cpu.state.cycle_count, e));
+                }
             }
         }
+
+        // If command was specified, ensure it was injected and consumed
+        if let Some(cmd) = &args.send_command {
+            if !command_injected {
+                anyhow::bail!("FEP> prompt was not reached during batch execution; command {:?} was not injected", cmd);
+            }
+            if !command_consumed {
+                println!("[*] Stepping until command {:?} is consumed by FEP...", cmd);
+                for _ in 0..1000 {
+                    if let Some(ref ls) = dbg.life_support {
+                        if ls.cold_load.pending_keys.is_empty() && ls.cold_load.keyboard_queue.filled(&dbg.bus) == 0 {
+                            command_consumed = true;
+                            println!("[*] Injected command was fully consumed by FEP keyboard queue.");
+                            break;
+                        }
+                    }
+                    match dbg.step_instruction() {
+                        Ok(hit_bp) => {
+                            if hit_bp {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            return Err(anyhow::anyhow!("CPU execution error while consuming command: {}", e));
+                        }
+                    }
+                }
+                if !command_consumed {
+                    anyhow::bail!("Injected command {:?} was not consumed by FEP keyboard queue within step budget", cmd);
+                }
+            }
+        }
+
         #[cfg(feature = "gui")]
         if let Some(ref mut win) = gui_window {
             if let Some(ref ls) = dbg.life_support {

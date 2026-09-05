@@ -31,7 +31,7 @@ pub enum SystemType {
     VLM = 0o1016,         // Virtual Lisp Machine
 }
 
-/// Slot offsets (in 32-bit words) from EMB_COMM_AREA_ADDRESS.
+/// Slot offsets (in 32-bit words) from EMB_COMM_AREA_ADDRESS matching `docs/reference/macivory/substrate/embed.h`.
 pub mod slot {
     pub const IDENTIFIER: u32 = 0;
     pub const VERSION: u32 = 1;
@@ -80,9 +80,18 @@ pub mod slot {
     pub const STOP_REQUEST: u32 = 38;
     pub const FEP_STATUS: u32 = 39;
     pub const RESTART_APPLICATIONS: u32 = 40;
+    pub const SIGNAL_INTERRUPT_VECTOR: u32 = 41;
+    #[deprecated(note = "Slot 41 is signal_interrupt_vector in embed.h; ConsoleChannel is accessed via channel_table")]
     pub const CONSOLE_CHANNEL: u32 = 41;
     pub const BASE_REGISTER: u32 = 42;
     pub const HOST_OS_VERSION: u32 = 43;
+    pub const SYMBOLICS_KEYBOARD_VERSION: u32 = 44;
+    pub const MACIVORY_NVRAM_SETTINGS: u32 = 45;
+    pub const PAD0: u32 = 46;
+    pub const MACIVORY_SLOT: u32 = 56;
+    pub const NUMBER_OF_FAKED_INTERRUPTS_TO_IVORY: u32 = 57;
+    pub const GUEST_STATUS: u32 = 58;
+    pub const PAD2: u32 = 59;
 }
 
 /// Octal physical address of the FEP Communication Area (0o001010000).
@@ -98,6 +107,36 @@ pub fn initialize_fep_comm_area(bus: &mut SystemBus, system_type: SystemType) {
     bus.write_word(base + 0, Word::new(CdrCode::Next, DataType::Fixnum, 330)); // fepVersionNumber
     bus.write_word(base + 1, Word::new(CdrCode::Next, DataType::Fixnum, system_type as u32));
     bus.write_word(base + 2, Word::new(CdrCode::Next, DataType::Fixnum, 1)); // fepStartup = 1
+}
+
+/// Guest Status codes from embed.h
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum GuestStatus {
+    Nonexistent = -2,
+    Broken = -1,
+    Uninitialized = 0,
+    Initializing = 1,
+    Initialized = 2,
+    Started = 3,
+    Crashed = 4,
+    Running = 5,
+}
+
+impl From<i32> for GuestStatus {
+    fn from(val: i32) -> Self {
+        match val {
+            -2 => GuestStatus::Nonexistent,
+            -1 => GuestStatus::Broken,
+            0 => GuestStatus::Uninitialized,
+            1 => GuestStatus::Initializing,
+            2 => GuestStatus::Initialized,
+            3 => GuestStatus::Started,
+            4 => GuestStatus::Crashed,
+            5 => GuestStatus::Running,
+            _ => GuestStatus::Uninitialized,
+        }
+    }
 }
 
 /// Reset Request codes from embed.h
@@ -125,6 +164,84 @@ impl From<i32> for ResetRequest {
             -1 => ResetRequest::FEPReset,
             1 => ResetRequest::LispReset,
             _ => ResetRequest::NoReset,
+        }
+    }
+}
+
+/// FEP Status codes from embed.h (values for EmbCommArea.fep.status)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i8)]
+pub enum FEPStatus {
+    Halted = -1,
+    Running = 0,
+    Idle = 1,
+}
+
+impl From<i8> for FEPStatus {
+    fn from(val: i8) -> Self {
+        match val {
+            -1 => FEPStatus::Halted,
+            0 => FEPStatus::Running,
+            1 => FEPStatus::Idle,
+            _ => FEPStatus::Halted,
+        }
+    }
+}
+
+/// Helper for encoding/decoding EmbCommArea.fep bitfield (Slot 39).
+/// Matches `docs/reference/macivory/substrate/embed.h`:
+/// - bits 7:0: status (8 bits)
+/// - bit 8: cursor (1 bit)
+/// - bit 9: busy (1 bit)
+/// - bit 10: error (1 bit)
+/// - bit 11: lisp_is_loaded (1 bit)
+/// - bits 31:12: padding (20 bits)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FepCommStatus {
+    pub status: FEPStatus,
+    pub cursor: bool,
+    pub busy: bool,
+    pub error: bool,
+    pub lisp_is_loaded: bool,
+}
+
+impl FepCommStatus {
+    pub fn new(status: FEPStatus) -> Self {
+        Self {
+            status,
+            cursor: false,
+            busy: false,
+            error: false,
+            lisp_is_loaded: false,
+        }
+    }
+
+    pub fn to_u32(self) -> u32 {
+        let status_byte = (self.status as i8) as u8 as u32;
+        let mut val = status_byte & 0xFF;
+        if self.cursor {
+            val |= 1 << 8;
+        }
+        if self.busy {
+            val |= 1 << 9;
+        }
+        if self.error {
+            val |= 1 << 10;
+        }
+        if self.lisp_is_loaded {
+            val |= 1 << 11;
+        }
+        val
+    }
+
+    pub fn from_u32(val: u32) -> Self {
+        let status_byte = (val & 0xFF) as u8 as i8;
+        Self {
+            status: FEPStatus::from(status_byte),
+            cursor: (val & (1 << 8)) != 0,
+            busy: (val & (1 << 9)) != 0,
+            error: (val & (1 << 10)) != 0,
+            lisp_is_loaded: (val & (1 << 11)) != 0,
         }
     }
 }
@@ -189,9 +306,13 @@ pub fn initialize_comm_area(bus: &mut SystemBus, system_type: SystemType, total_
     bus.write_word(base + slot::CLOCK_SIGNAL, Word::new(CdrCode::Next, DataType::Fixnum, 0xFFFF_FFFF));
     bus.write_word(base + slot::CLOCK_INTERVAL, Word::new(CdrCode::Next, DataType::Fixnum, 16667)); // 60 Hz (~16.6ms)
 
+    bus.write_word(base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::NoReset as u32));
     bus.write_word(base + slot::BOARD_SERIAL_NUMBER, Word::new(CdrCode::Next, DataType::Fixnum, 42001));
     bus.write_word(base + slot::BOARD_MAJOR_VERSION, Word::new(CdrCode::Next, DataType::Fixnum, 3));
     bus.write_word(base + slot::BOARD_MINOR_VERSION, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+
+    bus.write_word(base + slot::FEP_STATUS, Word::new(CdrCode::Next, DataType::Fixnum, FepCommStatus::new(FEPStatus::Halted).to_u32()));
+    bus.write_word(base + slot::SIGNAL_INTERRUPT_VECTOR, Word::new(CdrCode::Next, DataType::Fixnum, 0));
 
     // Host OS version (e.g. System 7.1 / SunOS 4.1.3)
     let os_ver = match system_type {
@@ -199,4 +320,7 @@ pub fn initialize_comm_area(bus: &mut SystemBus, system_type: SystemType, total_
         _ => 0x0710_0000, // MacOS 7.1.0
     };
     bus.write_word(base + slot::HOST_OS_VERSION, Word::new(CdrCode::Next, DataType::Fixnum, os_ver));
+
+    // Guest Status initialized to Initializing (running in BootROM or DevicePROM)
+    bus.write_word(base + slot::GUEST_STATUS, Word::new(CdrCode::Next, DataType::Fixnum, GuestStatus::Initializing as u32));
 }

@@ -20,7 +20,7 @@ use ivory_core::address::Address;
 use ivory_core::types::{CdrCode, DataType, Word};
 use crate::bus::SystemBus;
 use crate::life_support::comm_area::{
-    initialize_comm_area, initialize_fep_comm_area, slot, to_emb_ptr, ResetRequest, SystemType,
+    initialize_comm_area, initialize_fep_comm_area, slot, to_emb_ptr, FepCommStatus, FEPStatus, GuestStatus, ResetRequest, SystemType,
     EMB_COMM_AREA_ADDRESS, NULL_EMB_PTR,
 };
 use crate::life_support::cold_load::ColdLoadChannel;
@@ -71,6 +71,15 @@ pub struct LifeSupportManager {
 }
 
 impl LifeSupportManager {
+    /// Device-PROM size in words (17,120 words = 0o41340).
+    pub const DEVICE_PROM_WORDS: u32 = 17120;
+    /// IFEP-Kernel size in words (49,019 words).
+    pub const IFEP_KERNEL_WORDS: u32 = 49019;
+    /// Start address of IFEP-Kernel in RAM (0o777441340 = BOOT_ROM_START + 17120).
+    pub const KERNEL_RAM_START: u32 = 0o777441340;
+    /// End address of IFEP-Kernel in RAM (0o777601132 = KERNEL_RAM_START + 49019 - 1).
+    pub const KERNEL_RAM_END: u32 = 0o777601132;
+
     /// Base addresses for channels within communication memory space (0o001011000).
     pub const COLD_LOAD_ADDR: u32 = 0o001012000;
     pub const CONSOLE_ADDR: u32 = 0o001013000;
@@ -93,6 +102,7 @@ impl LifeSupportManager {
         hostfs_dir: Option<&Path>,
         x11_display: u32,
     ) -> Self {
+        bus.allow_rom_writes = true;
         let sys_type = personality.system_type();
         let total_ram = 0x100_0000; // 16 MWords default RAM
 
@@ -140,7 +150,10 @@ impl LifeSupportManager {
         bus.write_word(comm_base + slot::BOOT_DISK_CHANNEL, Word::new(CdrCode::Next, DataType::Fixnum, disk_ptr));
         bus.write_word(comm_base + slot::COLD_LOAD_CHANNEL, Word::new(CdrCode::Next, DataType::Fixnum, cold_ptr));
         bus.write_word(comm_base + slot::COMMAND_CHANNEL, Word::new(CdrCode::Next, DataType::Fixnum, cmd_ptr));
-        bus.write_word(comm_base + slot::CONSOLE_CHANNEL, Word::new(CdrCode::Next, DataType::Fixnum, console_ptr));
+        bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::NoReset as u32));
+        bus.write_word(comm_base + slot::FEP_STATUS, Word::new(CdrCode::Next, DataType::Fixnum, FepCommStatus::new(FEPStatus::Halted).to_u32()));
+        bus.write_word(comm_base + slot::SIGNAL_INTERRUPT_VECTOR, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+        bus.write_word(comm_base + slot::GUEST_STATUS, Word::new(CdrCode::Next, DataType::Fixnum, GuestStatus::Initializing as u32));
 
         // Channel next pointers (offset 2 in each channel header):
         bus.write_word(Address(Self::COLD_LOAD_ADDR) + 2, Word::new(CdrCode::Next, DataType::Fixnum, console_ptr));
@@ -166,11 +179,16 @@ impl LifeSupportManager {
             if let Ok(rom) = ivory_rom::RomImage::from_dump_file(kp) {
                 tracing::info!("Loaded {} words from kernel image {}", rom.words().len(), kp.display());
                 kernel_rom_words = rom.words().to_vec();
+                let rom_base = if bus.rom.word_count() == Self::DEVICE_PROM_WORDS as usize || personality == HostPersonality::MacIvory {
+                    Self::DEVICE_PROM_WORDS
+                } else if bus.rom.word_count() > 0 && bus.rom.word_count() < Self::DEVICE_PROM_WORDS as usize {
+                    bus.rom.word_count() as u32
+                } else {
+                    Self::DEVICE_PROM_WORDS
+                };
                 for (i, &word) in kernel_rom_words.iter().enumerate() {
-                    let addr = Address::BOOT_ROM_START + (i as u32);
-                    if i >= bus.rom.word_count() {
-                        bus.write_word_ram(addr, word);
-                    }
+                    let addr = Address::BOOT_ROM_START + rom_base + (i as u32);
+                    bus.write_word_ram(addr, word);
                 }
             }
         }
@@ -187,6 +205,79 @@ impl LifeSupportManager {
             kernel_rom_words,
             kernel_chunk_offset: 0,
         }
+    }
+
+    /// Manually load IFEP kernel words from a `RomImage` into bus RAM starting above Device-PROM.
+    pub fn load_kernel_rom(&mut self, bus: &mut SystemBus, rom: &ivory_rom::RomImage) {
+        self.kernel_rom_words = rom.words().to_vec();
+        let rom_base = Self::DEVICE_PROM_WORDS;
+        for (i, &word) in self.kernel_rom_words.iter().enumerate() {
+            let addr = Address::BOOT_ROM_START + rom_base + (i as u32);
+            bus.write_word_ram(addr, word);
+        }
+    }
+
+    /// Reset and flush circular queues on active device channels (called upon FEPReset).
+    pub fn reset_channels(&mut self, bus: &mut SystemBus) {
+        // ColdLoadChannel:
+        self.cold_load.keyboard_queue.set_put_index(bus, 0);
+        self.cold_load.keyboard_queue.set_take_index(bus, 0);
+        self.cold_load.display_queue.set_put_index(bus, 0);
+        self.cold_load.display_queue.set_take_index(bus, 0);
+        self.cold_load.pending_keys.clear();
+
+        // DiskChannel:
+        self.disk.command_queue.set_put_index(bus, 0);
+        self.disk.command_queue.set_take_index(bus, 0);
+        self.disk.status_queue.set_put_index(bus, 0);
+        self.disk.status_queue.set_take_index(bus, 0);
+
+        // HostFileChannel:
+        self.host_file.command_queue.set_put_index(bus, 0);
+        self.host_file.command_queue.set_take_index(bus, 0);
+        self.host_file.reply_queue.set_put_index(bus, 0);
+        self.host_file.reply_queue.set_take_index(bus, 0);
+
+        // SCSIChannel:
+        self.scsi.command_queue.set_put_index(bus, 0);
+        self.scsi.command_queue.set_take_index(bus, 0);
+        self.scsi.reply_queue.set_put_index(bus, 0);
+        self.scsi.reply_queue.set_take_index(bus, 0);
+
+        // ConsoleChannel:
+        self.console.output_request_queue.set_put_index(bus, 0);
+        self.console.output_request_queue.set_take_index(bus, 0);
+        self.console.output_reply_queue.set_put_index(bus, 0);
+        self.console.output_reply_queue.set_take_index(bus, 0);
+        self.console.input_request_queue.set_put_index(bus, 0);
+        self.console.input_request_queue.set_take_index(bus, 0);
+        self.console.input_reply_queue.set_put_index(bus, 0);
+        self.console.input_reply_queue.set_take_index(bus, 0);
+
+        // NetworkChannel:
+        self.network.xmit_guest_to_host_queue.set_put_index(bus, 0);
+        self.network.xmit_guest_to_host_queue.set_take_index(bus, 0);
+        self.network.xmit_host_to_guest_queue.set_put_index(bus, 0);
+        self.network.xmit_host_to_guest_queue.set_take_index(bus, 0);
+        self.network.recv_guest_to_host_queue.set_put_index(bus, 0);
+        self.network.recv_guest_to_host_queue.set_take_index(bus, 0);
+        self.network.recv_host_to_guest_queue.set_put_index(bus, 0);
+        self.network.recv_host_to_guest_queue.set_take_index(bus, 0);
+
+        // CommandChannel:
+        self.command.guest_to_host_queue.set_put_index(bus, 0);
+        self.command.guest_to_host_queue.set_take_index(bus, 0);
+        self.command.host_to_guest_queue.set_put_index(bus, 0);
+        self.command.host_to_guest_queue.set_take_index(bus, 0);
+        self.command.guest_to_host_free_queue.set_put_index(bus, 0);
+        self.command.guest_to_host_free_queue.set_take_index(bus, 0);
+        self.command.host_to_guest_free_queue.set_put_index(bus, 0);
+        self.command.host_to_guest_free_queue.set_take_index(bus, 0);
+    }
+
+    /// Send a single keystroke into the Cold Load Console keyboard queue.
+    pub fn send_cold_load_key(&mut self, bus: &mut SystemBus, ch: char) -> bool {
+        self.cold_load.send_char(bus, ch)
     }
 
     /// Single poll cycle: process reset requests and poll all device channels.
@@ -210,6 +301,12 @@ impl LifeSupportManager {
                     // Acknowledge by writing 0 to reset_request
                     bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, 0));
                 }
+            }
+            ResetRequest::FEPReset => {
+                bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+                bus.write_word(comm_base + slot::FEP_STATUS, Word::new(CdrCode::Next, DataType::Fixnum, FepCommStatus::new(FEPStatus::Running).to_u32()));
+                bus.write_word(comm_base + slot::GUEST_STATUS, Word::new(CdrCode::Next, DataType::Fixnum, GuestStatus::Running as u32));
+                self.reset_channels(bus);
             }
             ResetRequest::AreYouThere => {
                 bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, 0));
@@ -418,5 +515,175 @@ mod tests {
         assert_eq!(content, data);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_embed_h_slot_alignment() {
+        assert_eq!(slot::CHANNEL_TABLE, 21);
+        assert_eq!(slot::BOOT_DISK_CHANNEL, 22);
+        assert_eq!(slot::COLD_LOAD_CHANNEL, 23);
+        assert_eq!(slot::COMMAND_CHANNEL, 24);
+        assert_eq!(slot::RESET_REQUEST, 32);
+        assert_eq!(slot::FEP_STATUS, 39);
+        assert_eq!(slot::SIGNAL_INTERRUPT_VECTOR, 41);
+        assert_eq!(slot::GUEST_STATUS, 58);
+
+        let mut bus = SystemBus::new(RomImage::empty());
+        let _ls = LifeSupportManager::init(&mut bus, HostPersonality::MacIvory, None, None, None, 0);
+
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        assert_ne!(bus.read_word(comm_base + slot::CHANNEL_TABLE).data(), NULL_EMB_PTR);
+        assert_ne!(bus.read_word(comm_base + slot::BOOT_DISK_CHANNEL).data(), NULL_EMB_PTR);
+        assert_ne!(bus.read_word(comm_base + slot::COLD_LOAD_CHANNEL).data(), NULL_EMB_PTR);
+        assert_ne!(bus.read_word(comm_base + slot::COMMAND_CHANNEL).data(), NULL_EMB_PTR);
+        assert_eq!(bus.read_word(comm_base + slot::RESET_REQUEST).data(), ResetRequest::NoReset as u32);
+        assert_eq!(bus.read_word(comm_base + slot::FEP_STATUS).data(), FepCommStatus::new(FEPStatus::Halted).to_u32());
+        assert_eq!(bus.read_word(comm_base + slot::SIGNAL_INTERRUPT_VECTOR).data(), 0);
+        assert_eq!(bus.read_word(comm_base + slot::GUEST_STATUS).data(), GuestStatus::Initializing as u32);
+    }
+
+    #[test]
+    fn test_fep_reset_handshake_and_queue_flush_mod() {
+        let mut bus = SystemBus::new(RomImage::empty());
+        let mut ls = LifeSupportManager::init(&mut bus, HostPersonality::UX1200, None, None, None, 0);
+
+        // Put some dummy data and indices in active channel queues
+        ls.cold_load.keyboard_queue.set_put_index(&mut bus, 10);
+        ls.cold_load.keyboard_queue.set_take_index(&mut bus, 5);
+        ls.cold_load.display_queue.set_put_index(&mut bus, 20);
+        ls.cold_load.display_queue.set_take_index(&mut bus, 10);
+        ls.cold_load.pending_keys.push_back('A');
+        ls.cold_load.pending_keys.push_back('B');
+
+        ls.disk.command_queue.set_put_index(&mut bus, 8);
+        ls.disk.command_queue.set_take_index(&mut bus, 4);
+        ls.disk.status_queue.set_put_index(&mut bus, 6);
+        ls.disk.status_queue.set_take_index(&mut bus, 2);
+
+        ls.host_file.command_queue.set_put_index(&mut bus, 7);
+        ls.host_file.reply_queue.set_put_index(&mut bus, 3);
+
+        ls.scsi.command_queue.set_put_index(&mut bus, 9);
+        ls.scsi.reply_queue.set_put_index(&mut bus, 4);
+
+        ls.console.output_request_queue.set_put_index(&mut bus, 12);
+        ls.console.output_reply_queue.set_put_index(&mut bus, 11);
+
+        ls.network.xmit_guest_to_host_queue.set_put_index(&mut bus, 15);
+        ls.network.recv_guest_to_host_queue.set_put_index(&mut bus, 14);
+
+        ls.command.guest_to_host_queue.set_put_index(&mut bus, 18);
+        ls.command.host_to_guest_queue.set_put_index(&mut bus, 17);
+
+        // Guest issues FEPReset (-1)
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::FEPReset as u32));
+
+        // Poll life support
+        ls.poll(&mut bus);
+
+        // Verify:
+        // 1. ResetRequest cleared to NoReset (0)
+        assert_eq!(bus.read_word(comm_base + slot::RESET_REQUEST).data(), ResetRequest::NoReset as u32);
+        // 2. FEP_STATUS set to Running
+        let fep_st = FepCommStatus::from_u32(bus.read_word(comm_base + slot::FEP_STATUS).data());
+        assert_eq!(fep_st.status, FEPStatus::Running);
+        // 3. GUEST_STATUS set to Running (5)
+        assert_eq!(bus.read_word(comm_base + slot::GUEST_STATUS).data(), GuestStatus::Running as u32);
+        // 4. Queues flushed across channels
+        assert_eq!(ls.cold_load.keyboard_queue.put_index(&bus), 0);
+        assert_eq!(ls.cold_load.keyboard_queue.take_index(&bus), 0);
+        assert_eq!(ls.cold_load.display_queue.put_index(&bus), 0);
+        assert_eq!(ls.cold_load.display_queue.take_index(&bus), 0);
+        assert!(ls.cold_load.pending_keys.is_empty());
+
+        assert_eq!(ls.disk.command_queue.put_index(&bus), 0);
+        assert_eq!(ls.disk.command_queue.take_index(&bus), 0);
+        assert_eq!(ls.disk.status_queue.put_index(&bus), 0);
+        assert_eq!(ls.disk.status_queue.take_index(&bus), 0);
+
+        assert_eq!(ls.host_file.command_queue.put_index(&bus), 0);
+        assert_eq!(ls.host_file.reply_queue.put_index(&bus), 0);
+
+        assert_eq!(ls.scsi.command_queue.put_index(&bus), 0);
+        assert_eq!(ls.scsi.reply_queue.put_index(&bus), 0);
+
+        assert_eq!(ls.console.output_request_queue.put_index(&bus), 0);
+        assert_eq!(ls.console.output_reply_queue.put_index(&bus), 0);
+
+        assert_eq!(ls.network.xmit_guest_to_host_queue.put_index(&bus), 0);
+        assert_eq!(ls.network.recv_guest_to_host_queue.put_index(&bus), 0);
+
+        assert_eq!(ls.command.guest_to_host_queue.put_index(&bus), 0);
+        assert_eq!(ls.command.host_to_guest_queue.put_index(&bus), 0);
+    }
+
+    #[test]
+    fn test_device_prom_and_ifep_kernel_memory_mapping_seamless() {
+        assert_eq!(LifeSupportManager::DEVICE_PROM_WORDS, 17120);
+        assert_eq!(LifeSupportManager::IFEP_KERNEL_WORDS, 49019);
+        assert_eq!(LifeSupportManager::KERNEL_RAM_START, 0o777441340);
+        assert_eq!(LifeSupportManager::KERNEL_RAM_END, 0o777601132);
+        assert_eq!(LifeSupportManager::KERNEL_RAM_END, LifeSupportManager::KERNEL_RAM_START + LifeSupportManager::IFEP_KERNEL_WORDS - 1);
+
+        let mut bus = SystemBus::new(RomImage::empty());
+        let mut ls = LifeSupportManager::init(&mut bus, HostPersonality::MacIvory, None, None, None, 0);
+
+        // Verify allow_rom_writes is true
+        assert!(bus.allow_rom_writes);
+
+        // Load synthetic kernel words
+        let dummy_words = vec![
+            Word::new(CdrCode::Next, DataType::Fixnum, 0x1111_2222),
+            Word::new(CdrCode::Next, DataType::Fixnum, 0x3333_4444),
+        ];
+        let rom = RomImage::from_bytes(vec![
+            0x11, 0x11, 0x08, 0x22, 0x22,
+            0x33, 0x33, 0x08, 0x44, 0x44,
+        ]).unwrap();
+        ls.load_kernel_rom(&mut bus, &rom);
+
+        // Verify first word loaded at KERNEL_RAM_START (0o777441340)
+        assert_eq!(bus.read_word(Address(LifeSupportManager::KERNEL_RAM_START)).data(), dummy_words[0].data());
+        assert_eq!(bus.read_word(Address(LifeSupportManager::KERNEL_RAM_START + 1)).data(), dummy_words[1].data());
+
+        // Verify writing and reading back at end of kernel RAM and across to 0o777601232
+        let end_word = Word::new(CdrCode::Next, DataType::Fixnum, 0xCAFE_BABE);
+        bus.write_word(Address(LifeSupportManager::KERNEL_RAM_END), end_word);
+        assert_eq!(bus.read_word(Address(LifeSupportManager::KERNEL_RAM_END)), end_word);
+
+        let extended_word = Word::new(CdrCode::Next, DataType::Fixnum, 0xDEAD_BEEF);
+        bus.write_word(Address(0o777601232), extended_word);
+        assert_eq!(bus.read_word(Address(0o777601232)), extended_word);
+    }
+
+    #[test]
+    fn test_fep_comm_status_bitfield_encoding() {
+        let halted = FepCommStatus::new(FEPStatus::Halted);
+        let halted_u32 = halted.to_u32();
+        assert_eq!((halted_u32 & 0xFF) as u8 as i8, -1);
+        let decoded_halted = FepCommStatus::from_u32(halted_u32);
+        assert_eq!(decoded_halted.status, FEPStatus::Halted);
+        assert!(!decoded_halted.cursor);
+        assert!(!decoded_halted.busy);
+
+        let mut running = FepCommStatus::new(FEPStatus::Running);
+        running.cursor = true;
+        running.busy = true;
+        running.error = false;
+        running.lisp_is_loaded = true;
+        let running_u32 = running.to_u32();
+        assert_eq!(running_u32 & 0xFF, 0);
+        assert_ne!(running_u32 & (1 << 8), 0);
+        assert_ne!(running_u32 & (1 << 9), 0);
+        assert_eq!(running_u32 & (1 << 10), 0);
+        assert_ne!(running_u32 & (1 << 11), 0);
+
+        let decoded_running = FepCommStatus::from_u32(running_u32);
+        assert_eq!(decoded_running.status, FEPStatus::Running);
+        assert!(decoded_running.cursor);
+        assert!(decoded_running.busy);
+        assert!(!decoded_running.error);
+        assert!(decoded_running.lisp_is_loaded);
     }
 }

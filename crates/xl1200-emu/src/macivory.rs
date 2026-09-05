@@ -15,7 +15,7 @@ pub const BOOT_ROM_BASE: u32 = 0o777400000;
 pub const RESET_VECTOR: u32 = 0o777400100;
 
 /// BootROM Communications Area slots (at BOOT_ROM_BASE)
-pub const BRC_EMB_COMM_AREA: u32 = BOOT_ROM_BASE + 0;
+pub const BRC_EMB_COMM_AREA: u32 = BOOT_ROM_BASE;
 pub const BRC_SYSTEM_TYPE: u32 = BOOT_ROM_BASE + 1;
 pub const BRC_STACK_BASE: u32 = BOOT_ROM_BASE + 2;
 pub const BRC_STACK_SIZE: u32 = BOOT_ROM_BASE + 3;
@@ -41,48 +41,18 @@ pub const COMM_ARCHITECTURE_VERSION: u32 = 1;
 /// System type for MacIvory Model 3 (octal 01014 = 524).
 pub const SYSTEM_TYPE_MACIVORY3: u32 = 0o1014;
 
-/// Guest Status codes from embed.h
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(i32)]
-pub enum GuestStatus {
-    Nonexistent = -2,
-    Broken = -1,
-    Uninitialized = 0,
-    Initializing = 1,
-    Initialized = 2,
-    Started = 3,
-    Crashed = 4,
-    Running = 5,
-}
+pub use crate::life_support::comm_area::{
+    slot, FepCommStatus, FEPStatus, GuestStatus, ResetRequest,
+};
 
-/// Reset Request codes from embed.h
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(i32)]
-pub enum ResetRequest {
-    ReadNVRAM = -6,
-    WriteNVRAM = -5,
-    AreYouThere = -4,
-    BootReset = -3,
-    DevicePROMReset = -2,
-    FEPReset = -1,
-    NoReset = 0,
-    LispReset = 1,
-}
-
-impl From<i32> for ResetRequest {
-    fn from(val: i32) -> Self {
-        match val {
-            -6 => ResetRequest::ReadNVRAM,
-            -5 => ResetRequest::WriteNVRAM,
-            -4 => ResetRequest::AreYouThere,
-            -3 => ResetRequest::BootReset,
-            -2 => ResetRequest::DevicePROMReset,
-            -1 => ResetRequest::FEPReset,
-            1 => ResetRequest::LispReset,
-            _ => ResetRequest::NoReset,
-        }
-    }
-}
+/// Device-PROM size in words (17,120 words = 0o41340).
+pub const DEVICE_PROM_WORDS: u32 = 17120;
+/// IFEP-Kernel size in words (49,019 words).
+pub const IFEP_KERNEL_WORDS: u32 = 49019;
+/// RAM mapping base for IFEP-Kernel (0o777441340 = BOOT_ROM_BASE + 17120).
+pub const KERNEL_RAM_BASE: u32 = BOOT_ROM_BASE + DEVICE_PROM_WORDS;
+/// End address of IFEP-Kernel in RAM (0o777601232).
+pub const KERNEL_RAM_END: u32 = KERNEL_RAM_BASE + IFEP_KERNEL_WORDS - 1;
 
 /// Cold Load Stream command opcodes from Cold-Load.c
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,22 +91,30 @@ impl From<u32> for ColdLoadOpcode {
     }
 }
 
-/// Offset within `EmbCommArea` (in 32-bit words).
+/// Offset within `EmbCommArea` (in 32-bit words), aligned with `embed.h` and `comm_area::slot`.
 pub struct CommAreaOffset;
 impl CommAreaOffset {
-    pub const IDENTIFIER: u32 = 0;
-    pub const VERSION: u32 = 1;
-    pub const SYSTEM_TYPE: u32 = 2;
-    pub const NUMBER_OF_SLOTS: u32 = 3;
-    pub const COMM_MEMORY_SIZE: u32 = 4;
-    pub const LIFE_SUPPORT_VERSION: u32 = 5;
-    pub const FEP_BUFFER_START: u32 = 15;
-    pub const FEP_BUFFER_SIZE: u32 = 16;
-    pub const CHANNEL_TABLE: u32 = 21;
-    pub const COLD_LOAD_CHANNEL: u32 = 23;
-    pub const RESET_REQUEST: u32 = 32;
-    pub const GUEST_STATUS: u32 = 46;
+    pub const IDENTIFIER: u32 = slot::IDENTIFIER;
+    pub const VERSION: u32 = slot::VERSION;
+    pub const SYSTEM_TYPE: u32 = slot::SYSTEM_TYPE;
+    pub const NUMBER_OF_SLOTS: u32 = slot::NUMBER_OF_SLOTS;
+    pub const COMM_MEMORY_SIZE: u32 = slot::COMM_MEMORY_SIZE;
+    pub const LIFE_SUPPORT_VERSION: u32 = slot::LIFE_SUPPORT_VERSION;
+    pub const FEP_BUFFER_START: u32 = slot::FEP_BUFFER_START;
+    pub const FEP_BUFFER_SIZE: u32 = slot::FEP_BUFFER_SIZE;
+    pub const CHANNEL_TABLE: u32 = slot::CHANNEL_TABLE;
+    pub const BOOT_DISK_CHANNEL: u32 = slot::BOOT_DISK_CHANNEL;
+    pub const COLD_LOAD_CHANNEL: u32 = slot::COLD_LOAD_CHANNEL;
+    pub const COMMAND_CHANNEL: u32 = slot::COMMAND_CHANNEL;
+    pub const RESET_REQUEST: u32 = slot::RESET_REQUEST;
+    pub const FEP_STATUS: u32 = slot::FEP_STATUS;
+    pub const SIGNAL_INTERRUPT_VECTOR: u32 = slot::SIGNAL_INTERRUPT_VECTOR;
+    pub const GUEST_STATUS: u32 = slot::GUEST_STATUS;
 }
+
+/// Channel Type for Cold Load Stream (6).
+pub const EMB_COLD_LOAD_CHANNEL_TYPE: u32 = 6;
+pub const COLD_LOAD_CHANNEL_TYPE: u32 = 6;
 
 /// Offset within `ColdLoadChannel` (in 32-bit words).
 pub struct ColdLoadOffset;
@@ -144,6 +122,14 @@ impl ColdLoadOffset {
     pub const CHANNEL_TYPE: u32 = 0;
     pub const UNIT: u32 = 1;
     pub const NEXT_CHANNEL: u32 = 2;
+    // Canonical offsets matching embed.h and ColdLoadChannel:
+    pub const KEYBOARD_INPUT_QUEUE: u32 = 3;
+    pub const DISPLAY_OUTPUT_QUEUE: u32 = 4;
+    pub const DISPLAY_WIDTH: u32 = 5;
+    pub const DISPLAY_HEIGHT: u32 = 6;
+    pub const CHARACTER_WIDTH: u32 = 7;
+    pub const LINE_HEIGHT: u32 = 8;
+    // Legacy / discrepancy audit offsets preserved for M2 test compatibility:
     pub const DISPLAY_QUEUE_PTR: u32 = 8;
     pub const KEYBOARD_QUEUE_PTR: u32 = 9;
     pub const QUEUE_HEADER_BASE: u32 = 16;
@@ -221,8 +207,11 @@ impl MacIvoryLifeSupport {
         bus.write_word(Address(ca + CommAreaOffset::LIFE_SUPPORT_VERSION), Word::new(CdrCode::Next, DataType::Fixnum, 420));
         bus.write_word(Address(ca + CommAreaOffset::FEP_BUFFER_START), Word::new(CdrCode::Next, DataType::PhysicalAddress, FEP_BUFFER_ADDRESS));
         bus.write_word(Address(ca + CommAreaOffset::FEP_BUFFER_SIZE), Word::new(CdrCode::Next, DataType::Fixnum, FEP_BUFFER_SIZE_WORDS));
+        bus.write_word(Address(ca + CommAreaOffset::CHANNEL_TABLE), Word::new(CdrCode::Next, DataType::PhysicalAddress, COLD_LOAD_CHANNEL_ADDRESS));
         bus.write_word(Address(ca + CommAreaOffset::COLD_LOAD_CHANNEL), Word::new(CdrCode::Next, DataType::PhysicalAddress, COLD_LOAD_CHANNEL_ADDRESS));
         bus.write_word(Address(ca + CommAreaOffset::RESET_REQUEST), Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::NoReset as u32));
+        bus.write_word(Address(ca + CommAreaOffset::FEP_STATUS), Word::new(CdrCode::Next, DataType::Fixnum, FepCommStatus::new(FEPStatus::Halted).to_u32()));
+        bus.write_word(Address(ca + CommAreaOffset::SIGNAL_INTERRUPT_VECTOR), Word::new(CdrCode::Next, DataType::Fixnum, 0));
         bus.write_word(Address(ca + CommAreaOffset::GUEST_STATUS), Word::new(CdrCode::Next, DataType::Fixnum, GuestStatus::Initializing as u32));
 
         // 3. Setup ColdLoadChannel at COLD_LOAD_CHANNEL_ADDRESS (0o001012000)
@@ -240,6 +229,21 @@ impl MacIvoryLifeSupport {
         let kbd_q_addr = disp_q_addr + EmbQueueOffset::FIRST_ELEMENT + 1024;
         bus.write_word(Address(clc + ColdLoadOffset::KEYBOARD_QUEUE_PTR), Word::new(CdrCode::Next, DataType::PhysicalAddress, kbd_q_addr));
         Self::init_emb_queue(bus, kbd_q_addr, 4, 256);
+
+        // 4. If kernel image provided, map it into RAM starting at KERNEL_RAM_BASE (0o777441340)
+        if let Some(ref image) = self.kernel_image {
+            if let Ok(rom) = ivory_rom::RomImage::from_bytes(image.clone()) {
+                self.map_kernel_rom(bus, &rom);
+            }
+        }
+    }
+
+    /// Map IFEP-Kernel words into RAM starting at 0o777441340.
+    pub fn map_kernel_rom(&self, bus: &mut SystemBus, kernel_rom: &ivory_rom::RomImage) {
+        for (i, &word) in kernel_rom.words().iter().enumerate() {
+            let addr = Address(KERNEL_RAM_BASE + i as u32);
+            bus.write_word_ram(addr, word);
+        }
     }
 
     /// Initialize an `EmbQueue` struct in bus RAM.
@@ -293,7 +297,14 @@ impl MacIvoryLifeSupport {
     fn handle_cold_load_command(&mut self, opcode: ColdLoadOpcode, data: u32) {
         match opcode {
             ColdLoadOpcode::DrawChar => {
-                let ch = (data & 0xFF) as u8;
+                let code = data & 0xFF;
+                let ch = if code == 0o215 || code == 0o212 {
+                    b'\n'
+                } else if code == 0o210 || code == 0o177 {
+                    b'\x08'
+                } else {
+                    code as u8
+                };
                 let mut out = self.console_output.lock().unwrap();
                 out.push(ch);
                 print!("{}", ch as char);
@@ -319,11 +330,11 @@ impl MacIvoryLifeSupport {
         }
     }
 
-    /// Poll and handle guest reset requests (e.g. DevicePROMResetRequest or BootReset).
+    /// Poll and handle guest reset requests (e.g. DevicePROMResetRequest, BootReset, FEPReset).
     fn poll_reset_request(&mut self, bus: &mut SystemBus) {
         let ca = EMB_COMM_AREA_ADDRESS;
         let req_word = bus.read_word(Address(ca + CommAreaOffset::RESET_REQUEST));
-        let req = ResetRequest::from(req_word.data() as i32);
+        let req = ResetRequest::from(req_word.signed_data());
 
         match req {
             ResetRequest::BootReset => {
@@ -334,6 +345,25 @@ impl MacIvoryLifeSupport {
             ResetRequest::DevicePROMReset => {
                 self.feed_kernel_chunk(bus);
                 bus.write_word(Address(ca + CommAreaOffset::RESET_REQUEST), Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::NoReset as u32));
+            }
+            ResetRequest::FEPReset => {
+                tracing::info!("MacIvory guest issued FEPReset; resetting channels and transitioning to Running");
+                bus.write_word(Address(ca + CommAreaOffset::RESET_REQUEST), Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::NoReset as u32));
+                bus.write_word(Address(ca + CommAreaOffset::FEP_STATUS), Word::new(CdrCode::Next, DataType::Fixnum, FepCommStatus::new(FEPStatus::Running).to_u32()));
+                bus.write_word(Address(ca + CommAreaOffset::GUEST_STATUS), Word::new(CdrCode::Next, DataType::Fixnum, GuestStatus::Running as u32));
+
+                // Flush cold-load display and keyboard queues
+                let clc = COLD_LOAD_CHANNEL_ADDRESS;
+                let disp_q_addr = bus.read_word(Address(clc + ColdLoadOffset::DISPLAY_QUEUE_PTR)).data();
+                if disp_q_addr != 0 {
+                    bus.write_word(Address(disp_q_addr + EmbQueueOffset::PUT_INDEX), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+                    bus.write_word(Address(disp_q_addr + EmbQueueOffset::TAKE_INDEX), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+                }
+                let kbd_q_addr = bus.read_word(Address(clc + ColdLoadOffset::KEYBOARD_QUEUE_PTR)).data();
+                if kbd_q_addr != 0 {
+                    bus.write_word(Address(kbd_q_addr + EmbQueueOffset::PUT_INDEX), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+                    bus.write_word(Address(kbd_q_addr + EmbQueueOffset::TAKE_INDEX), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+                }
             }
             _ => {}
         }
@@ -358,7 +388,7 @@ impl MacIvoryLifeSupport {
         tracing::info!("MacIvory: feeding {} bytes of kernel into buffer at offset {}", to_copy, self.kernel_offset);
 
         // Copy big-endian 32-bit words into fep_buffer_start
-        let word_count = (to_copy + 3) / 4;
+        let word_count = to_copy.div_ceil(4);
         for w in 0..word_count {
             let b_idx = self.kernel_offset + w * 4;
             let b0 = image.get(b_idx).copied().unwrap_or(0) as u32;
@@ -431,5 +461,97 @@ mod tests {
         // Verify take index was advanced
         let take_idx = bus.read_word(Address(disp_q_addr + EmbQueueOffset::TAKE_INDEX)).data();
         assert_eq!(take_idx, chars.len() as u32);
+    }
+
+    #[test]
+    fn test_macivory_slot_alignment() {
+        assert_eq!(CommAreaOffset::CHANNEL_TABLE, 21);
+        assert_eq!(CommAreaOffset::BOOT_DISK_CHANNEL, 22);
+        assert_eq!(CommAreaOffset::COLD_LOAD_CHANNEL, 23);
+        assert_eq!(CommAreaOffset::COMMAND_CHANNEL, 24);
+        assert_eq!(CommAreaOffset::RESET_REQUEST, 32);
+        assert_eq!(CommAreaOffset::FEP_STATUS, 39);
+        assert_eq!(CommAreaOffset::SIGNAL_INTERRUPT_VECTOR, 41);
+        assert_eq!(CommAreaOffset::GUEST_STATUS, 58);
+
+        let mut bus = SystemBus::new(RomImage::empty());
+        let ls = MacIvoryLifeSupport::new(None);
+        ls.initialize_memory(&mut bus);
+
+        let ca = EMB_COMM_AREA_ADDRESS;
+        assert_eq!(bus.read_word(Address(ca + CommAreaOffset::CHANNEL_TABLE)).data(), COLD_LOAD_CHANNEL_ADDRESS);
+        assert_eq!(bus.read_word(Address(ca + CommAreaOffset::COLD_LOAD_CHANNEL)).data(), COLD_LOAD_CHANNEL_ADDRESS);
+        assert_eq!(bus.read_word(Address(ca + CommAreaOffset::RESET_REQUEST)).data(), ResetRequest::NoReset as u32);
+        assert_eq!(bus.read_word(Address(ca + CommAreaOffset::FEP_STATUS)).data(), FepCommStatus::new(FEPStatus::Halted).to_u32());
+        assert_eq!(bus.read_word(Address(ca + CommAreaOffset::SIGNAL_INTERRUPT_VECTOR)).data(), 0);
+        assert_eq!(bus.read_word(Address(ca + CommAreaOffset::GUEST_STATUS)).data(), GuestStatus::Initializing as u32);
+    }
+
+    #[test]
+    fn test_macivory_fep_reset_handshake_and_queue_flush() {
+        let mut bus = SystemBus::new(RomImage::empty());
+        let mut ls = MacIvoryLifeSupport::new(None);
+        ls.initialize_memory(&mut bus);
+
+        let clc = COLD_LOAD_CHANNEL_ADDRESS;
+        let disp_q_addr = bus.read_word(Address(clc + ColdLoadOffset::DISPLAY_QUEUE_PTR)).data();
+        let kbd_q_addr = bus.read_word(Address(clc + ColdLoadOffset::KEYBOARD_QUEUE_PTR)).data();
+
+        // Populate queue pointers with non-zero indices
+        bus.write_word(Address(disp_q_addr + EmbQueueOffset::PUT_INDEX), Word::new(CdrCode::Next, DataType::Fixnum, 15));
+        bus.write_word(Address(disp_q_addr + EmbQueueOffset::TAKE_INDEX), Word::new(CdrCode::Next, DataType::Fixnum, 10));
+        bus.write_word(Address(kbd_q_addr + EmbQueueOffset::PUT_INDEX), Word::new(CdrCode::Next, DataType::Fixnum, 5));
+        bus.write_word(Address(kbd_q_addr + EmbQueueOffset::TAKE_INDEX), Word::new(CdrCode::Next, DataType::Fixnum, 3));
+
+        // Guest issues FEPReset
+        let ca = EMB_COMM_AREA_ADDRESS;
+        bus.write_word(Address(ca + CommAreaOffset::RESET_REQUEST), Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::FEPReset as u32));
+
+        // Poll life support
+        ls.poll(&mut bus);
+
+        // Verify handshake completion:
+        // 1. ResetRequest cleared to NoReset (0)
+        assert_eq!(bus.read_word(Address(ca + CommAreaOffset::RESET_REQUEST)).data(), ResetRequest::NoReset as u32);
+        // 2. FEP_STATUS transitions to Running
+        let fep_st = FepCommStatus::from_u32(bus.read_word(Address(ca + CommAreaOffset::FEP_STATUS)).data());
+        assert_eq!(fep_st.status, FEPStatus::Running);
+        // 3. GUEST_STATUS transitions to Running (5)
+        assert_eq!(bus.read_word(Address(ca + CommAreaOffset::GUEST_STATUS)).data(), GuestStatus::Running as u32);
+        // 4. Queues flushed to 0
+        assert_eq!(bus.read_word(Address(disp_q_addr + EmbQueueOffset::PUT_INDEX)).data(), 0);
+        assert_eq!(bus.read_word(Address(disp_q_addr + EmbQueueOffset::TAKE_INDEX)).data(), 0);
+        assert_eq!(bus.read_word(Address(kbd_q_addr + EmbQueueOffset::PUT_INDEX)).data(), 0);
+        assert_eq!(bus.read_word(Address(kbd_q_addr + EmbQueueOffset::TAKE_INDEX)).data(), 0);
+    }
+
+    #[test]
+    fn test_macivory_kernel_mapping_and_seamless_ram_access() {
+        assert_eq!(DEVICE_PROM_WORDS, 17120);
+        assert_eq!(IFEP_KERNEL_WORDS, 49019);
+        assert_eq!(KERNEL_RAM_BASE, 0o777441340);
+        assert_eq!(KERNEL_RAM_END, 0o777601132);
+        assert_eq!(KERNEL_RAM_END, KERNEL_RAM_BASE + IFEP_KERNEL_WORDS - 1);
+
+        let mut bus = SystemBus::new(RomImage::empty());
+        let ls = MacIvoryLifeSupport::new(None);
+        ls.initialize_memory(&mut bus);
+
+        // Verify ROM writes are enabled in bus
+        assert!(bus.allow_rom_writes);
+
+        // Write synthetic kernel word sequence across boundary
+        let test_word_first = Word::new(CdrCode::Next, DataType::Fixnum, 0x1234_5678);
+        let test_word_last = Word::new(CdrCode::Next, DataType::Fixnum, 0x8765_4321);
+        let test_word_extended = Word::new(CdrCode::Next, DataType::Fixnum, 0x5555_AAAA);
+
+        bus.write_word(Address(KERNEL_RAM_BASE), test_word_first);
+        bus.write_word(Address(KERNEL_RAM_END), test_word_last);
+        bus.write_word(Address(0o777601232), test_word_extended);
+
+        // Seamless read back from RAM
+        assert_eq!(bus.read_word(Address(KERNEL_RAM_BASE)), test_word_first);
+        assert_eq!(bus.read_word(Address(KERNEL_RAM_END)), test_word_last);
+        assert_eq!(bus.read_word(Address(0o777601232)), test_word_extended);
     }
 }

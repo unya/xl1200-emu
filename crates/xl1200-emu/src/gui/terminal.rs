@@ -5,6 +5,10 @@
 
 pub const TERM_COLS: usize = 80;
 pub const TERM_ROWS: usize = 24;
+pub const FONT_WIDTH: usize = 8;
+pub const FONT_HEIGHT: usize = 16;
+pub const TERM_WIDTH_PIXELS: usize = TERM_COLS * FONT_WIDTH;   // 640
+pub const TERM_HEIGHT_PIXELS: usize = TERM_ROWS * FONT_HEIGHT; // 384
 
 /// A single cell in the terminal grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +84,8 @@ impl TerminalState {
             '\r' => {
                 self.cursor_x = 0;
             }
-            '\n' => {
+            '\n' | '\u{8d}' => {
+                // Standard newline or Symbolics Return (0o215 = 141 = \u{8d})
                 self.cursor_x = 0;
                 if self.cursor_y + 1 < TERM_ROWS {
                     self.cursor_y += 1;
@@ -92,8 +97,8 @@ impl TerminalState {
                 let next_tab = (self.cursor_x / 8 + 1) * 8;
                 self.cursor_x = next_tab.min(TERM_COLS - 1);
             }
-            '\x08' => {
-                // Backspace
+            '\x08' | '\x7f' => {
+                // Backspace (0o10) or Rubout (0o177)
                 if self.cursor_x > 0 {
                     self.cursor_x -= 1;
                 }
@@ -170,6 +175,40 @@ impl TerminalState {
     pub fn set_run_lights(&mut self, lights: u32) {
         self.run_lights = lights;
     }
+
+    /// Check whether a prompt string appears on any row of the screen grid.
+    pub fn has_prompt(&self, prompt: &str) -> bool {
+        for y in 0..TERM_ROWS {
+            let row_str: String = self.grid[y].iter().map(|c| c.ch).collect();
+            if row_str.contains(prompt) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Return non-empty lines of the screen formatted as a single String.
+    pub fn screen_text(&self) -> String {
+        let mut out = String::new();
+        for y in 0..TERM_ROWS {
+            let row_str: String = self.grid[y].iter().map(|c| c.ch).collect();
+            let trimmed = row_str.trim_end();
+            if !trimmed.is_empty() {
+                out.push_str(trimmed);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Return the text of a single line trimmed of trailing whitespace.
+    pub fn line_text(&self, row: usize) -> String {
+        if row >= TERM_ROWS {
+            return String::new();
+        }
+        let row_str: String = self.grid[row].iter().map(|c| c.ch).collect();
+        row_str.trim_end().to_string()
+    }
 }
 
 #[cfg(test)]
@@ -224,4 +263,62 @@ mod tests {
         assert_eq!(term.grid[0][1].ch, ' ');
         assert_eq!(term.grid[0][2].ch, ' ');
     }
+
+    #[test]
+    fn test_terminal_symbolics_return_and_backspace() {
+        let mut term = TerminalState::new();
+        term.draw_char('F');
+        term.draw_char('E');
+        term.draw_char('P');
+        assert_eq!(term.cursor_x, 3);
+        assert_eq!(term.cursor_y, 0);
+
+        // Symbolics Return 0o215 (141 = \u{8d}) moves to start of next line
+        term.draw_char('\u{8d}');
+        assert_eq!(term.cursor_x, 0);
+        assert_eq!(term.cursor_y, 1);
+
+        // Backspace and Rubout move cursor left
+        term.draw_char('A');
+        term.draw_char('B');
+        assert_eq!(term.cursor_x, 2);
+        term.draw_char('\x08'); // Backspace
+        assert_eq!(term.cursor_x, 1);
+        term.draw_char('\x7f'); // Rubout
+        assert_eq!(term.cursor_x, 0);
+        // Does not underflow beyond col 0
+        term.draw_char('\x08');
+        assert_eq!(term.cursor_x, 0);
+    }
+
+    #[test]
+    fn test_terminal_has_prompt_and_screen_text() {
+        let mut term = TerminalState::new();
+        assert!(!term.has_prompt("FEP> "));
+
+        for c in "FEP> ".chars() {
+            term.draw_char(c);
+        }
+        assert!(term.has_prompt("FEP> "));
+        assert_eq!(term.line_text(0), "FEP>");
+        assert_eq!(term.screen_text(), "FEP>\n");
+
+        term.draw_char('\n');
+        for c in "Hello World".chars() {
+            term.draw_char(c);
+        }
+        assert_eq!(term.line_text(1), "Hello World");
+        assert_eq!(term.screen_text(), "FEP>\nHello World\n");
+    }
+
+    #[test]
+    fn test_terminal_geometry_constants() {
+        assert_eq!(TERM_COLS, 80);
+        assert_eq!(TERM_ROWS, 24);
+        assert_eq!(FONT_WIDTH, 8);
+        assert_eq!(FONT_HEIGHT, 16);
+        assert_eq!(TERM_WIDTH_PIXELS, 640);
+        assert_eq!(TERM_HEIGHT_PIXELS, 384);
+    }
 }
+
