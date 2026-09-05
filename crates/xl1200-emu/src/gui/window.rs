@@ -203,6 +203,14 @@ impl SdlConsoleWindow {
 
     /// Poll pending window events and return typed characters to forward to guest.
     pub fn poll_events(&mut self) -> (Vec<char>, bool) {
+        self.poll_events_slb(None)
+    }
+
+    /// Poll pending window events, dispatching SLB packets if SLB queue and matrix are provided.
+    pub fn poll_events_slb(
+        &mut self,
+        mut slb: Option<(&mut crate::hw::ConsoleSlbQueue, &mut crate::hw::SymbolicsKeyboardMatrix)>,
+    ) -> (Vec<char>, bool) {
         let mut typed = Vec::new();
         let mut quit_requested = false;
 
@@ -210,14 +218,32 @@ impl SdlConsoleWindow {
             match event {
                 Event::Quit { .. } => {
                     quit_requested = true;
+                    if let Some((ref mut queue, ref mut matrix)) = slb {
+                        crate::hw::SymbolicsKeyMapper::process_all_keys_up(queue, matrix);
+                    }
                 }
                 Event::KeyDown { keycode: Some(kc), .. } => {
+                    // Dispatch to authentic Symbolics hardware keyboard matrix & SLB queue
+                    if let Some((ref mut queue, ref mut matrix)) = slb {
+                        if let Some(host_key) = crate::hw::SymbolicsKeyMapper::from_sdl_keycode(kc) {
+                            crate::hw::SymbolicsKeyMapper::process_key_down(host_key, queue, matrix);
+                        }
+                    }
+
+                    // Legacy cold load text forwarding
                     match kc {
                         Keycode::Return => typed.push('\r'),
                         Keycode::Backspace => typed.push('\x08'),
                         Keycode::Tab => typed.push('\t'),
                         Keycode::Escape => typed.push('\x1B'),
                         _ => {}
+                    }
+                }
+                Event::KeyUp { keycode: Some(kc), .. } => {
+                    if let Some((ref mut queue, ref mut matrix)) = slb {
+                        if let Some(host_key) = crate::hw::SymbolicsKeyMapper::from_sdl_keycode(kc) {
+                            crate::hw::SymbolicsKeyMapper::process_key_up(host_key, queue, matrix);
+                        }
                     }
                 }
                 Event::TextInput { text, .. } => {
@@ -232,3 +258,4 @@ impl SdlConsoleWindow {
         (typed, quit_requested)
     }
 }
+

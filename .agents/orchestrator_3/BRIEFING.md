@@ -80,12 +80,17 @@ Implement standalone XL1200 / NXP1000 hardware platform emulation in `xl1200-emu
 | explorer_m3_1 | teamwork_preview_explorer | M3: Framebuffer & Dirty Page Tracking | completed | 331bb6fb-db60-4cf9-ace4-a09e8af5f14c |
 | explorer_m3_2 | teamwork_preview_explorer | M3: Console SLB Packet Queue & Keycodes | completed | 9852588b-ba70-4908-b305-2acb52963a34 |
 | explorer_m3_3 | teamwork_preview_explorer | M3: Z8530 UART, Domino & Headless | completed | 688c42d6-a879-4169-a84c-0329837b978e |
-| worker_m3 | teamwork_preview_worker | M3: Implement Framebuffer, SLB, UART & Domino | in-progress | d7a23426-706f-4af6-9b80-92d45f515a3a |
+| worker_m3 | teamwork_preview_worker | M3: Implement Framebuffer, SLB, UART & Domino | completed | d7a23426-706f-4af6-9b80-92d45f515a3a |
+| reviewer_m3_1 | teamwork_preview_reviewer | M3 Reviewer 1 (FB & SLB) | in-progress | 1ec79e12-c55f-45e7-8b75-f2c55c260892 |
+| reviewer_m3_2 | teamwork_preview_reviewer | M3 Reviewer 2 (UART & Interconnect) | in-progress | d8cefe3e-86f8-4eff-8dfe-972081818c5d |
+| challenger_m3_1 | teamwork_preview_challenger | M3 Challenger 1 (FB & SLB Stress) | in-progress | 14ed1038-850f-4f1c-89cb-399a479d8a6b |
+| challenger_m3_2 | teamwork_preview_challenger | M3 Challenger 2 (UART & Interconnect Stress) | in-progress | 45fc5c49-1001-457a-b1ee-28533e1eca21 |
+| auditor_m3_1 | teamwork_preview_auditor | M3 Forensic Integrity Auditor | in-progress | 7dfcd1ac-3337-4f96-9eb5-4e8cbe00fbe4 |
 
 ## Succession Status
 - Succession required: no (orchestrator type is singleton top-level in this environment; managing all milestones directly)
-- Current Milestone: Milestone 3 (Implementation Phase)
-- Active subagents: d7a23426-706f-4af6-9b80-92d45f515a3a
+- Current Milestone: Milestone 3 (Verification Gate)
+- Active subagents: 1ec79e12-c55f-45e7-8b75-f2c55c260892, d8cefe3e-86f8-4eff-8dfe-972081818c5d, 14ed1038-850f-4f1c-89cb-399a479d8a6b, 45fc5c49-1001-457a-b1ee-28533e1eca21, 7dfcd1ac-3337-4f96-9eb5-4e8cbe00fbe4
 
 ## Active Timers
 - Heartbeat cron: 3c3d6a80-4886-4806-bb23-152a44c9b00e/task-255

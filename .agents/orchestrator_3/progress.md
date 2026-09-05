@@ -34,7 +34,12 @@ Last visited: 2026-09-05T21:00:00Z
   - [x] `explorer_m3_1` (331bb6fb) - COMPLETED (Framebuffer & Dirty Page Tracking)
   - [x] `explorer_m3_2` (9852588b) - COMPLETED (Console SLB Packet Queue & Keycodes)
   - [x] `explorer_m3_3` (688c42d6) - COMPLETED (Z8530 UART, Domino & Headless)
-  - Dispatched `worker_m3` (d7a23426) - implementing `framebuffer.rs`, `console_slb.rs`, `uart_z8530.rs`, `domino_8032.rs`, bus interconnect, and M3 integration tests
+  - [x] `worker_m3` (d7a23426) - COMPLETED (22 integration tests pass, clean build)
+  - [ ] `reviewer_m3_1` (1ec79e12) - in-progress
+  - [ ] `reviewer_m3_2` (d8cefe3e) - in-progress
+  - [ ] `challenger_m3_1` (14ed1038) - in-progress
+  - [ ] `challenger_m3_2` (45fc5c49) - in-progress
+  - [ ] `auditor_m3_1` (7dfcd1ac) - in-progress
 - [ ] Milestone 4: Authentic Reset & Boot Execution Integration
 - [ ] Milestone 5: E2E Testing & Acceptance Gate Verification
 

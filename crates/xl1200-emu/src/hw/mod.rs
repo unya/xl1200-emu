@@ -15,6 +15,7 @@ pub mod esdi_stub;
 pub mod framebuffer;
 pub mod ibus;
 pub mod scsi_wd33c93;
+pub mod symbolics_keyboard;
 pub mod uart_z8530;
 
 use std::cell::{Cell, RefCell};
@@ -41,6 +42,10 @@ pub use scsi_wd33c93::{
     Wd33c93Controller, MERLIN_INT_ACK_ADDR, MERLIN_SCSI_DMA_ADDR, SECTOR_BYTES,
     SECTOR_IVORY_WORDS, SECTOR_WORDS32, WD33C93_SASR_ADDR, WD33C93_SCMD_ADDR,
 };
+pub use symbolics_keyboard::{
+    HostKey, SymbolicsKeyMapper, SymbolicsKeyboardMatrix, KEYBOARD_MATRIX_BITS,
+    KEYBOARD_MATRIX_BYTES,
+};
 pub use uart_z8530::{
     rr0, rr1, wr0, wr14, wr3, wr4, wr5, MemorySerialBackend, NullSerialBackend, SerialBackend,
     StdioSerialBackend, Z8530Channel, Z8530Uart, Z8530_CHA_CTL_ADDR, Z8530_CHA_DAT_ADDR,
@@ -61,6 +66,8 @@ pub struct HardwareManager {
     pub framebuffer: RefCell<MerlinFramebuffer>,
     /// Synchronous Line Board (SLB) Console Packet Queue & Mouse Tracker
     pub console_slb: RefCell<ConsoleSlbQueue>,
+    /// Authentic 128-bit physical keyboard shift-register matrix
+    pub keyboard_matrix: RefCell<SymbolicsKeyboardMatrix>,
     /// Zilog Z8530 SCC Dual-Channel UART Controller
     pub uart: RefCell<Z8530Uart>,
     /// Domino Intel 8032 Microcontroller & Console
@@ -79,6 +86,7 @@ impl Default for HardwareManager {
             ibus: RefCell::new(MerlinIBusCsr::default()),
             framebuffer: RefCell::new(MerlinFramebuffer::default()),
             console_slb: RefCell::new(ConsoleSlbQueue::default()),
+            keyboard_matrix: RefCell::new(SymbolicsKeyboardMatrix::default()),
             uart: RefCell::new(Z8530Uart::default()),
             domino: RefCell::new(Domino8032Controller::default()),
             interrupt_pending: Cell::new(interrupt_pending),
