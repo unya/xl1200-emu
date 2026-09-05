@@ -1,22 +1,28 @@
-# Task Assignment: Reviewer 1 — Milestone 1 Gate 2 Review
+## 2026-09-05T15:27:46Z
+<USER_REQUEST>
+You are a Reviewer agent for Milestone 1 Round 2 verification.
+Your working directory is: `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_1/`
+Authoritative requirements file: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md` (You MUST read this file first before starting work).
+Project specification report: `/home/pl/projects/ivory/.agents/teamwork_preview_spec_miner_macro_inst/report.md`
+Remediation worker handoff: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1_rem/handoff.md`
+Project root: `/home/pl/projects/ivory/`
 
-## Identity & Scope
-- Working directory: `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_1`
-- Original Request path: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
-- Master Plan: `/home/pl/projects/ivory/PROJECT.md`
-- Worker M1 Remediation Handoff: `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1_2/handoff.md`
+## Objective
+Verify the remediation of Milestone 1 in `crates/xl1200-emu/src/cpu.rs`, `crates/ivory-core/src/instruction.rs`, and the test suites (`macroinstruction_tests.rs`, `m1_macro_inst_challenger_tests.rs`, `m1_macroinstruction_adversarial_tests.rs`).
 
-## Objectives
-1. Review the remediation changes implemented in `crates/xl1200-emu/src/cpu.rs` and `crates/xl1200-emu/src/main.rs`.
-2. Verify:
-   - Nested return continuation restoration from `ret_cont` on stack frame (`self.state.fp`) and `reg::CONTINUATION` from `caller_fp`.
-   - `ValueDisposition::Effect` return value discard.
-   - `ENTRY_REST_*` supplied argument calculation.
-   - `Setup1DArray` 4-word descriptor push.
-   - Stack bounds clamping to `Address(0)`.
-   - Clean exit on CPU halt during batch stepping.
-3. Run:
-   - `nix develop --command cargo test --workspace`
-   - `nix develop --command cargo test -p xl1200-emu --test m1_adversarial_tests`
-   - `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui`
-4. State an explicit verdict (`APPROVE` or `REQUEST_CHANGES`) in `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_1/handoff.md`.
+Check each of the 10 remediated items:
+1. `RETURN_MULTIPLE` ValueDisposition handling (Effect: 0 values, Value: only V0, Multiple: all N values + Fixnum N count).
+2. `RETURN_SINGLE` under ValueDispositionMultiple.
+3. `FINISH_CALL_N` argument count handling.
+4. `SETUP_1D_ARRAY` strict array/string type validation.
+5. `ASET_1` boolean array Lisp truthiness.
+6. Division operands Fixnum validation, divide-by-zero, and `i32::MIN / -1` overflow guard.
+7. `DPB` size 32 bitshift overflow prevention.
+8. `CHAR_DPB` and `CHAR_LDB` character tag validation.
+9. `AREF_1` / `ASET_1` / `ALOC_1` HeaderI tag validation.
+10. `SET_TO_CDR_PUSH_CAR` implementation.
+
+Run `nix develop --command cargo test --workspace`.
+Deliver a verdict of **APPROVE** or **REQUEST_CHANGES** in `handoff.md` and notify parent.
+
+</USER_REQUEST>

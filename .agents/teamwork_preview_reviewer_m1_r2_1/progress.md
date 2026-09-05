@@ -1,21 +1,16 @@
-# Progress: Reviewer 1 — Milestone 1 Gate 2
+# Progress — Milestone 1 Round 2 Review
 
-Last visited: 2026-09-05T04:42:00+02:00
-
-- [x] Initialized BRIEFING.md and progress.md
-- [x] Inspect git/jj changes in `crates/xl1200-emu/src/cpu.rs` and `crates/xl1200-emu/src/main.rs`
-- [x] Run required verification tests:
-  - `nix develop --command cargo test --workspace` (75 passed, 0 failed)
-  - `nix develop --command cargo test -p xl1200-emu --test m1_adversarial_tests` (16 passed, 0 failed)
-  - `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui` (exits 0 at cycle 116)
-  - `nix develop --command cargo run --bin xl1200-emu -- -s 1000 -t --no-gui` (exits 0 at cycle 1000)
-- [x] Adversarial critique & integrity checks:
-  - Verified no hardcoded test answers, dummy facades, or test bypassing.
-  - Verified authentic continuation restoration from stack frame `ret_cont` and `caller_fp`.
-  - Verified `ValueDisposition::Effect` return value discard.
-  - Verified dynamic `supplied` calculation in `ENTRY_REST_*`.
-  - Verified 4-word push in `Setup1DArray`.
-  - Verified stack underflow clamping to `Address(0)`.
-  - Identified edge case in `RETURN_MULTIPLE` when caller expects `ValueDisposition::Value` (single value).
-- [x] Complete handoff report with verdict: **APPROVE**
-- [ ] Send message to caller
+- Last visited: 2026-09-05T17:31:00+02:00
+- Status: Investigating all 10 remediation items. Identified critical operand inversion defect in `QUOTIENT` (opcode 0o203) causing `test_adv_all_division_instructions_min_div_neg1_and_zero_panic_free` to fail.
+- Items verified:
+  1. `RETURN_MULTIPLE` ValueDisposition (PASS)
+  2. `RETURN_SINGLE` under ValueDispositionMultiple (PASS)
+  3. `FINISH_CALL_N` argument count handling (PASS)
+  4. `SETUP_1D_ARRAY` strict array/string validation (PASS)
+  5. `ASET_1` boolean array Lisp truthiness (PASS)
+  6. Division Fixnum validation, divide-by-zero, and `i32::MIN / -1` overflow guard (FAIL on `QUOTIENT` operand order)
+  7. `DPB` size 32 bitshift overflow prevention (PASS)
+  8. `CHAR_DPB` and `CHAR_LDB` character tag validation (PASS)
+  9. `AREF_1` / `ASET_1` / `ALOC_1` HeaderI tag validation (PASS)
+  10. `SET_TO_CDR_PUSH_CAR` implementation (PASS)
+- Finalizing review report and handoff.md with verdict: REQUEST_CHANGES.

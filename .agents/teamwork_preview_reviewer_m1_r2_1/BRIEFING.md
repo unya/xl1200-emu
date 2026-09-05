@@ -1,60 +1,74 @@
-# BRIEFING — 2026-09-05T04:42:00Z
+# BRIEFING — 2026-09-05T17:31:30+02:00
 
 ## Mission
-Perform Gate 2 independent review and adversarial critique of Milestone 1 remediation changes in `crates/xl1200-emu/src/cpu.rs` and `crates/xl1200-emu/src/main.rs`.
+Verify remediation of Milestone 1 in crates/xl1200-emu and crates/ivory-core across all 10 target items and issue evidence-based verdict.
 
 ## 🔒 My Identity
-- Archetype: reviewer
+- Archetype: reviewer_critic
 - Roles: reviewer, critic
-- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_1
-- Original parent: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Milestone: Milestone 1 Gate 2
-- Instance: 1 of 2
+- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_1/
+- Original parent: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Milestone: Milestone 1 Round 2
+- Instance: 1 of 1
 
 ## 🔒 Key Constraints
 - Review-only — do NOT modify implementation code
-- Check for integrity violations (hardcoded test results, facade implementations, shortcuts, fabricated verification)
-- Verify workspace tests and specific adversarial tests
-- Verify batch execution without crashing
+- Check for integrity violations (hardcoded outputs, dummy logic, bypassed tasks, fabricated logs)
+- Active adversarial testing and quality verification of all 10 remediated items
+- Run `nix develop --command cargo test --workspace`
+- Issue verdict APPROVE or REQUEST_CHANGES in handoff.md and notify parent via send_message
 
 ## Current Parent
-- Conversation ID: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Updated: 2026-09-05T04:40:00Z
+- Conversation ID: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Updated: not yet
 
 ## Review Scope
-- **Files to review**: `crates/xl1200-emu/src/cpu.rs`, `crates/xl1200-emu/src/main.rs`, `crates/xl1200-emu/tests/m1_adversarial_tests.rs`
-- **Interface contracts**: `/home/pl/projects/ivory/PROJECT.md`, `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`, `docs/DEVELOPER_GUIDE.md`
-- **Review criteria**: Correctness, integrity, stack frame/continuation semantics, batch stepping exit behavior
+- **Files to review**:
+  - `crates/xl1200-emu/src/cpu.rs`
+  - `crates/ivory-core/src/instruction.rs`
+  - `crates/xl1200-emu/tests/macroinstruction_tests.rs`
+  - `crates/xl1200-emu/tests/m1_macro_inst_challenger_tests.rs`
+  - `crates/xl1200-emu/tests/m1_macroinstruction_adversarial_tests.rs`
+- **Interface contracts**:
+  - `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
+  - `/home/pl/projects/ivory/.agents/teamwork_preview_spec_miner_macro_inst/report.md`
+  - `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1_rem/handoff.md`
+- **Review criteria**: Correctness, integrity, completeness, adversarial resilience, specification conformance
 
 ## Review Checklist
 - **Items reviewed**:
-  - `crates/xl1200-emu/src/cpu.rs` (reviewed)
-  - `crates/xl1200-emu/src/main.rs` (reviewed)
-  - `crates/xl1200-emu/tests/m1_adversarial_tests.rs` (reviewed)
-  - Worker M1 remediation handoff report (reviewed)
-- **Verdict**: APPROVE
-- **Unverified claims**: None.
+  1. `RETURN_MULTIPLE` ValueDisposition (PASS)
+  2. `RETURN_SINGLE` under ValueDispositionMultiple (PASS)
+  3. `FINISH_CALL_N` argument count handling (PASS)
+  4. `SETUP_1D_ARRAY` strict array/string validation (PASS)
+  5. `ASET_1` boolean array Lisp truthiness (PASS)
+  6. Division Fixnum validation, divide-by-zero, and `i32::MIN / -1` overflow guard (FAIL on `QUOTIENT` operand order)
+  7. `DPB` size 32 bitshift overflow prevention (PASS)
+  8. `CHAR_DPB` and `CHAR_LDB` character tag validation (PASS)
+  9. `AREF_1` / `ASET_1` / `ALOC_1` HeaderI tag validation (PASS)
+  10. `SET_TO_CDR_PUSH_CAR` implementation (PASS)
+- **Verdict**: REQUEST_CHANGES
+- **Unverified claims**: None; all 10 items directly analyzed and tested
 
 ## Attack Surface
 - **Hypotheses tested**:
-  - Continuation register corruption on nested returns: RESOLVED by restoring `pc` from `ret_cont` and `CONTINUATION` from `caller_fp`.
-  - Caller stack pollution on `ValueDisposition::Effect`: RESOLVED by discarding return value when `val_disp == 0`.
-  - Wrong branch on `ENTRY_REST_*`: RESOLVED by deriving `supplied = (control & 0xFF) - 2`.
-  - Stack underflow wrapping on corrupted control register: RESOLVED by clamping `caller_fp` to `Address(0)`.
-  - Batch stepping crashing on CPU halt: RESOLVED by matching `Err("CPU is halted")` in `main.rs` and breaking cleanly.
+  - `QUOTIENT` operand evaluation order under SP-pop addressing mode
+  - `DPB` bitshift overflow with size=32, pos=0..31
+  - Division by zero and `i32::MIN / -1` overflow across all division opcodes
+  - Array header tag validation on non-HeaderI targets
+  - Boolean truth value handling in `ASET_1`
+  - Character tag validation in `CHAR_LDB` / `CHAR_DPB`
 - **Vulnerabilities found**:
-  - `RETURN_MULTIPLE` pushes all values even when caller requested `ValueDisposition::Value` (single value expected). Identified as non-blocking for Milestone 1; recommended for Milestone 2/3.
-- **Untested angles**:
-  - Life-support channel structures and memory mapping past cycle 116 in MacIvory mode (Milestone 2 scope).
+  - `QUOTIENT` (opcode 0o203) operand inversion in `crates/xl1200-emu/src/cpu.rs`: calls `pop_stack` before `read_operand`, inverting dividend and divisor when divisor is popped from stack. Causes test failure in `test_adv_all_division_instructions_min_div_neg1_and_zero_panic_free`.
+- **Untested angles**: None
 
 ## Key Decisions Made
-- Confirmed zero integrity violations.
-- Verified 75/75 workspace tests pass without failure.
-- Confirmed clean exit on CPU halt.
-- Issued verdict: APPROVE.
+- Confirmed genuine, non-facade implementation across all 10 items (no integrity violations or hardcoded test values)
+- Identified test failure in `test_adv_all_division_instructions_min_div_neg1_and_zero_panic_free`
+- Traced root cause to `op::QUOTIENT` operand fetch order in `crates/xl1200-emu/src/cpu.rs` lines 632-633
+- Formulated verdict: REQUEST_CHANGES with precise remediation instructions for worker
 
 ## Artifact Index
-- `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_1/DISPATCH.md` — Dispatch assignment
-- `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_1/BRIEFING.md` — Working memory
-- `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_1/progress.md` — Liveness heartbeat
-- `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_1/handoff.md` — Final review report
+- handoff.md — Final handoff report
+- progress.md — Liveness heartbeat
+- DISPATCH.md — Incoming dispatches

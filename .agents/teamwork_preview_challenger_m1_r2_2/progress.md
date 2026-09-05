@@ -1,18 +1,14 @@
-# Progress: Challenger 2 — Milestone 1 Gate 2
+# Progress Log
 
-Last visited: 2026-09-05T02:40:20Z
-Status: In Progress
+Last visited: 2026-09-05T17:30:00+02:00
 
-## Tasks
-- [x] Read DISPATCH.md, ORIGINAL_REQUEST.md, AGENTS.md, worker handoff.md
-- [x] Initialize BRIEFING.md and progress.md
-- [x] Execute `nix develop --command cargo test --workspace`
-- [x] Execute `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui`
-- [x] Execute `nix develop --command cargo run --bin xl1200-emu -- --macivory -s 1000 -t --no-gui`
-- [x] Stress-test Area 1: Nested return continuation across multiple call depths (ReturnSingle & ReturnMultiple)
-- [x] Stress-test Area 2: ValueDisposition::Effect across ReturnSingle & ReturnMultiple
-- [x] Stress-test Area 3: ENTRY_REST_* argument unpacking with min_args, optional args, rest args
-- [x] Stress-test Area 4: Stack frame bounds underflow clamping (Address(0) and small fp edge cases)
-- [x] Stress-test Area 5: MacIvory batch stepping exit code and termination semantics
-- [x] Produce final handoff.md with APPROVE/REJECT verdict
-- [ ] Send completion message
+## Status
+- [x] Initialized workspace and briefing
+- [x] Read authoritative requirements (`ORIGINAL_REQUEST.md`)
+- [x] Read spec miner report (`report.md`) and worker handoff (`handoff.md`)
+- [x] Run and verify `m1_macro_inst_challenger_tests.rs` (all 13 tests passed, including 4 Round 1 failure remediations)
+- [x] Inspect implementation of remediated instructions (`ReturnMultiple`, `Setup1DArray`, `Aset1`, division, bitfield ops)
+- [x] Adversarially stress test edge cases and potential bugs (198 workspace tests passed, 0 failures)
+- [x] Verify anti-cheating and implementation integrity (zero mocks or workarounds)
+- [x] Update BRIEFING.md with findings and APPROVE verdict
+- [ ] Write final handoff report (`handoff.md`) and notify parent

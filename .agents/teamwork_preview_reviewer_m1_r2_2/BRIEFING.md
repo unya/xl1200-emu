@@ -1,59 +1,55 @@
-# BRIEFING — 2026-09-05T02:42:30Z
+# BRIEFING — 2026-09-05T15:31:45Z
 
 ## Mission
-Milestone 1 Gate 2 independent review and adversarial evaluation of CPU pipeline remediation and batch stepping behavior.
+Independently verify Milestone 1 remediation with specific focus on stack frame stability, calling conventions, and Common Lisp semantics, issuing APPROVE or REQUEST_CHANGES.
 
 ## 🔒 My Identity
-- Archetype: reviewer_critic
+- Archetype: reviewer
 - Roles: reviewer, critic
 - Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_2
-- Original parent: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Milestone: Milestone 1 Gate 2
-- Instance: 2 of 2
+- Original parent: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Milestone: Milestone 1 Round 2 verification
+- Instance: 1 of 1
 
 ## 🔒 Key Constraints
 - Review-only — do NOT modify implementation code
-- Check for integrity violations (hardcoded test results, facade logic, bypasses, fabricated outputs)
-- Verify previous REQUEST_CHANGES blockers: nested return continuation, MacIvory 500-cycle batch stepping exit code 0, all m1_adversarial_tests.rs pass
-- Issue verdict APPROVE or REQUEST_CHANGES in handoff.md
-- Report via send_message to parent (50416c9b-bc18-4f33-9caa-f0ad14bfa549)
+- Check for integrity violations: hardcoded results, dummy implementations, bypassing task, fabricated outputs
 
 ## Current Parent
-- Conversation ID: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Updated: not yet
+- Conversation ID: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Updated: 2026-09-05T15:31:45Z
 
 ## Review Scope
-- **Files to review**: `crates/xl1200-emu/src/cpu.rs`, `crates/xl1200-emu/src/main.rs`, `crates/xl1200-emu/tests/m1_adversarial_tests.rs`
-- **Interface contracts**: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`, `/home/pl/projects/ivory/PROJECT.md`, `/home/pl/projects/ivory/AGENTS.md`
-- **Review criteria**: Correctness, integrity, regression testing, adversarial stress testing
+- **Files to review**: Crates in workspace (`crates/xl1200-emu/src/cpu.rs`, test files) affected by M1 remediation
+- **Interface contracts**: `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`, `report.md`, `handoff.md`
+- **Review criteria**: correctness, stack frame stability, calling conventions, CL semantics, tests pass, integrity
 
 ## Review Checklist
 - **Items reviewed**:
-  - `crates/xl1200-emu/src/cpu.rs` (RETURN_SINGLE, RETURN_MULTIPLE, ENTRY_REST_*, SETUP_1D_ARRAY)
-  - `crates/xl1200-emu/src/main.rs` (halt handling during batch stepping)
-  - `crates/xl1200-emu/tests/m1_adversarial_tests.rs` (16 tests)
+  - `RETURN_MULTIPLE` under `ValueDispositionValue` and `ValueDispositionMultiple`
+  - Division operations (`Floor`, `Ceiling`, `Truncate`, `Round`, `RationalQuotient`)
+  - `Setup1DArray` operand type trapping
+  - `Aref1` / `Aset1` / `Aloc1` header validation and boolean truthiness
+  - `Ldb` / `Dpb` / `CharLdb` / `CharDpb` bitfield calculations and tag validation
+  - Full workspace test suite execution (`cargo test --workspace`)
 - **Verdict**: APPROVE
-- **Unverified claims**: none remaining. All claims empirically verified.
+- **Unverified claims**: none remaining
 
 ## Attack Surface
 - **Hypotheses tested**:
-  - Nested call continuation clobbering: fixed via direct read from `self.state.fp` frame header and restoring `reg::CONTINUATION` from `caller_fp`.
-  - ValueDisposition Effect: verified that return values are discarded and caller SP is unaffected.
-  - Dynamic argument count in ENTRY_REST_*: verified dynamic recovery from control register and correct branch displacement.
-  - Setup1DArray 4-word descriptor: verified authentic 4-word descriptor push.
-  - Stack underflow: verified clamping to `Address(0)` prevents wraparound.
-  - MacIvory 500-cycle batch stepping: verified clean exit with code 0 on CPU halt.
-  - Integrity violation check: verified zero hardcoding, zero facade bypasses.
-- **Vulnerabilities found**: none in M1 CPU pipeline scope. (MacIvory halt at cycle 116 is normal waiting state for life-support initialization in M2).
-- **Untested angles**: Life-support channel servicing and console drawing (deferred to Milestone 2 & 3 per project plan).
+  - `RETURN_MULTIPLE` under `val_disp == 1` advancing SP by > 1 (disproven: SP advances by exactly 1, returning $V_0$).
+  - `RETURN_MULTIPLE` under `val_disp == 3` failing to push count to TOS (disproven: Fixnum $N$ is pushed to TOS above $V_0 \dots V_{N-1}$).
+  - Division operations panicking on zero divisor or signed `i32::MIN / -1` overflow (disproven: clean error traps).
+  - `Setup1DArray` accepting non-array types (disproven: strictly rejects `Fixnum`, `Symbol`, `Character`, `Nil`, `List`).
+  - Integer overflow in `DPB` on 32-bit shift (disproven: 64-bit mask computation prevents overflow).
+- **Vulnerabilities found**:
+  - Pre-existing opcode `QUOTIENT` (0o203) evaluates operands in reverse order under SP-pop mode (`arg1` popped before `read_operand`). Does not affect M1 operations (`Floor`, `Ceiling`, `Truncate`, `Round`, `RationalQuotient` correctly call `read_operand` first).
+- **Untested angles**: none for M1 scope
 
 ## Key Decisions Made
-- Confirmed resolution of all 3 previous blockers.
-- Confirmed absence of integrity violations.
-- Issued verdict: APPROVE.
+- Confirmed full compliance of remediated M1 instructions with OpenGenera 2.0 specifications.
+- Verified absence of integrity violations or hardcoded test facades.
+- Approved Milestone 1 remediation.
 
 ## Artifact Index
-- `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_2/DISPATCH.md` — Task assignment
-- `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_2/BRIEFING.md` — Agent memory
-- `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_2/progress.md` — Liveness heartbeat
-- `/home/pl/projects/ivory/.agents/teamwork_preview_reviewer_m1_r2_2/handoff.md` — Final review report
+- handoff.md — final review report and verdict

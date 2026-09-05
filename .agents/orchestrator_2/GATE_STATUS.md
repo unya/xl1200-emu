@@ -12,3 +12,16 @@
 
 Gate Result: **FAIL** (Reviewers 1 & 2 REQUEST_CHANGES; Challengers 1 & 2 REJECT; Auditor CLEAN)
 
+## Gate — Milestone 1 (Iteration 2)
+| Agent | Role | Verdict | Source |
+|---|---|---|---|
+| worker_m1_rem | teamwork_preview_worker | DONE (198 tests pass, 0 clippy warnings) | handoff.md |
+| reviewer_m1_r2_1 | teamwork_preview_reviewer | REQUEST_CHANGES (QUOTIENT operand eval order: arg2=read_operand before arg1=pop_stack) | handoff.md |
+| reviewer_m1_r2_2 | teamwork_preview_reviewer | APPROVE | handoff.md |
+| challenger_m1_r2_1 | teamwork_preview_challenger | APPROVE (28 tests pass, 201 workspace pass) | handoff.md |
+| challenger_m1_r2_2 | teamwork_preview_challenger | APPROVE (all 13 challenger tests pass, 198 workspace pass) | handoff.md |
+| auditor_m1_r2_1 | teamwork_preview_auditor | CLEAN | handoff.md |
+
+Gate Result: **FAIL** (reviewer_m1_r2_1 REQUEST_CHANGES: swap lines 632-633 in cpu.rs for op::QUOTIENT)
+
+

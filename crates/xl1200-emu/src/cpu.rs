@@ -629,8 +629,8 @@ impl IvoryCpu {
             }
 
             op::QUOTIENT => {
-                let arg1 = self.pop_stack(bus);
                 let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
                 if arg1.tag() != DataType::Fixnum || arg2.tag() != DataType::Fixnum {
                     return Err(format!("NumericTypeException: division operands must be Fixnum, got {:?} and {:?}", arg1.tag(), arg2.tag()));
                 }
@@ -1258,8 +1258,8 @@ impl IvoryCpu {
             }
 
             op::LDB | op::CHAR_LDB => {
-                let rotation = (inst.raw & 0x1F) as u32;
-                let size = (((inst.raw >> 5) & 0x1F) + 1) as u32;
+                let rotation = inst.raw & 0x1F;
+                let size = ((inst.raw >> 5) & 0x1F) + 1;
                 let from = self.pop_stack(bus);
                 if inst.opcode == op::LDB && from.tag() != DataType::Fixnum {
                     return Err(format!("LDB requires Fixnum operand, got {:?}", from.tag()));
@@ -1274,8 +1274,8 @@ impl IvoryCpu {
             }
 
             op::DPB | op::CHAR_DPB => {
-                let position = (inst.raw & 0x1F) as u32;
-                let size = (((inst.raw >> 5) & 0x1F) + 1) as u32;
+                let position = inst.raw & 0x1F;
+                let size = ((inst.raw >> 5) & 0x1F) + 1;
                 let integer = self.pop_stack(bus);
                 let newbyte = self.pop_stack(bus);
                 if inst.opcode == op::DPB && (integer.tag() != DataType::Fixnum || newbyte.tag() != DataType::Fixnum) {

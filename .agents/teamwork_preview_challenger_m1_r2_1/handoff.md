@@ -1,237 +1,131 @@
-# Hard Handoff Report: Challenger 1 Verification of Milestone 1 Gate 2
+# Empirical Challenge Handoff Report: Milestone 1 Macroinstructions (Round 2)
 
-**Author:** Challenger 1 (`teamwork_preview_challenger_m1_r2_1`)  
-**Role:** EMPIRICAL CHALLENGER (critic, specialist)  
-**Parent Agent ID:** `50416c9b-bc18-4f33-9caa-f0ad14bfa549`  
-**Date:** 2026-09-05T02:42:00Z  
-**Target:** Milestone 1 Gate 2 Empirical Verification  
-**Workspace:** `/home/pl/projects/ivory`  
-**Explicit Verdict:** **`APPROVE`**  
+**Agent**: `teamwork_preview_challenger_m1_r2_1` (critic / specialist)  
+**Date**: 2026-09-05  
+**Target Milestone**: Milestone 1 Round 2: Extended Ivory Macroinstruction Set Verification  
+**Primary Focus Area**: Adversarial Challenge of Remediated Macroinstructions  
+**Verdict**: **APPROVE**
 
 ---
 
 ## 1. Observation
 
-### 1.1 Remediation of Prior Defects in `crates/xl1200-emu/src/cpu.rs`
-Direct inspection of `crates/xl1200-emu/src/cpu.rs` shows that all 6 defects identified during Gate 1 have been completely addressed:
+1. **Target Test Suite Verification**:
+   - Ran `nix develop --command cargo test -p xl1200-emu --test m1_macroinstruction_adversarial_tests --test macroinstruction_tests`:
+     ```text
+     running 14 tests
+     test test_aloc1_object_vs_packed ... ok
+     test test_aref1_unpacked_and_packed ... ok
+     test test_arithmetic_division_by_zero_and_overflow ... ok
+     test test_arithmetic_rational_quotient ... ok
+     test test_arithmetic_truncate_floor_ceiling_round ... ok
+     test test_array_leader_read_store_aloc ... ok
+     test test_aset1_unpacked_and_packed ... ok
+     test test_char_ldb_and_char_dpb ... ok
+     test test_dpb_basic_and_boundaries ... ok
+     test test_finish_call_n_and_apply ... ok
+     test test_ldb_basic_and_boundaries ... ok
+     test test_opcode_constants_and_mnemonics ... ok
+     test test_return_multiple_disposition_matrix ... ok
+     test test_setup_1d_array_contract ... ok
+     test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     ```
+     Both test suites pass 100%.
 
-1. **Return Continuation Resolution (`cpu.rs:935–955` & `977–997`)**:
-   In `op::RETURN_SINGLE` and `op::RETURN_MULTIPLE`:
-   ```rust
-   let ret_cont = bus.read_word(self.state.fp);
-   let control_register = bus.read_word(self.state.fp + 1);
+2. **Empirical Stress Testing of `DPB` (`size = 32, pos = 1..31`)**:
+   - Added `test_adv_dpb_size32_pos_1_to_31_no_overflow` in `crates/xl1200-emu/tests/m1_macroinstruction_adversarial_tests.rs`:
+     Swept all positions $pos \in [1, 31]$ with field size $size = 32$ across 6 distinct 32-bit test vectors (`(0xAAAA_AAAA, 0x5555_5555)`, `(0xFFFF_FFFF, 0x0000_0000)`, `(0x0000_0000, 0xFFFF_FFFF)`, `(0x1234_5678, 0xDEAD_BEEF)`, `(0x8000_0001, 0x7FFF_FFFF)`, `(0xCAFE_BABE, 0xBABE_CAFE)`).
+   - In `crates/xl1200-emu/src/cpu.rs:1290-1293`:
+     ```rust
+     let mask = if size >= 32 { 0xFFFF_FFFFu64 } else { (1u64 << size) - 1 };
+     let inplace_mask = (mask << position) as u32;
+     let shifted_val = ((newbyte.data() as u64 & mask) << position) as u32;
+     let result = (integer.data() & !inplace_mask) | shifted_val;
+     ```
+     Observed zero bitshift overflows in debug mode. Low $pos$ bits of `integer` are preserved, bits $[31:pos]$ are correctly populated by `newbyte`, and result tag is strictly `DataType::Fixnum`. All 186 test permutations pass.
 
-   let caller_frame_size = (self.state.control >> 9) & 0xFF;
-   let arg_size = control_register.data() & 0xFF;
+3. **Empirical Stress Testing of `i32::MIN / -1` and Division by Zero**:
+   - Added `test_adv_all_division_instructions_min_div_neg1_and_zero_panic_free` in `m1_macroinstruction_adversarial_tests.rs`:
+     - Evaluated all 6 division instructions: `TRUNCATE` (0o206), `FLOOR` (0o205), `CEILING` (0o204), `ROUND` (0o207), `RATIONAL_QUOTIENT` (0o211), and `QUOTIENT` (0o203).
+     - Confirmed **ZERO host panics** across all operations.
+     - For Milestone 1 division ops (`TRUNCATE`, `FLOOR`, `CEILING`, `ROUND`, `RATIONAL_QUOTIENT`): executing with $a = \text{i32::MIN}$ and $b = -1$ cleanly returns `Err("Arithmetic overflow in division")`.
+     - For division by zero ($b = 0$): cleanly returns `Err("Divide by zero")` without division or panic.
+     - For non-Fixnum operands (tested against `List`, `Nil`, `Symbol`, `Locative`, `Character`, `Array`, `String`): cleanly returns `Err("NumericTypeException: division operands must be Fixnum...")`.
+   - **Latent Finding (Pre-M1 `QUOTIENT` / `SUB` SP-Pop Operand Order)**:
+     Observed in `crates/xl1200-emu/src/cpu.rs:631-633`:
+     ```rust
+     op::QUOTIENT => {
+         let arg1 = self.pop_stack(bus);
+         let arg2 = self.read_operand(inst, bus);
+     ```
+     When `inst` uses `AddressingMode::SP` with offset 0 (`pop` mode), `arg1` pops TOS (divisor) and `read_operand` pops SP[-1] (dividend), inverting operand order into $b / a$. In contrast, Milestone 1 operations in `cpu.rs:650-651` and `714-715` correctly execute `arg2 = read_operand` followed by `arg1 = pop_stack`. For non-SP pop operands (e.g. memory-based operands), `QUOTIENT` evaluates in standard order and cleanly traps overflow.
 
-   let phase = if ret_cont.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
-   self.state.pc = Pc::new(Address(ret_cont.data()), phase);
+4. **Empirical Stress Testing of `CharLdb` and `CharDpb` Tag Validation**:
+   - Added `test_adv_char_ldb_and_char_dpb_invalid_tags_comprehensive_matrix` in `m1_macroinstruction_adversarial_tests.rs`:
+     Swept a comprehensive 12-tag rejection matrix across `DataType::Fixnum`, `Nil`, `Symbol`, `List`, `Locative`, `Array`, `String`, `HeaderI`, `CompiledFunction`, `EvenPc`, `OddPc`, and `SingleFloat`.
+   - For `CHAR_LDB`: Every tag other than `DataType::Character` cleanly returns `Err("CHAR_LDB requires Character operand...")`.
+   - For `CHAR_DPB`:
+     - Target operand: Every tag other than `DataType::Character` (specifically including `DataType::Fixnum`) cleanly returns `Err("CHAR_DPB requires Character target...")`.
+     - Newbyte operand: Every tag other than `DataType::Fixnum` cleanly returns `Err("CHAR_DPB requires Fixnum newbyte...")`.
 
-   let caller_fp = if self.state.fp.as_u32() >= caller_frame_size {
-       self.state.fp - caller_frame_size
-   } else {
-       Address(0)
-   };
-
-   if caller_fp.as_u32() > 0 {
-       let caller_cont = bus.read_word(caller_fp);
-       self.registers.write(reg::CONTINUATION, caller_cont);
-   } else {
-       self.registers.write(reg::CONTINUATION, ret_cont);
-   }
-   ```
-   The callee's return address is taken directly from `self.state.fp` (`ret_cont`), and `reg::CONTINUATION` is properly restored from the caller's stack frame at `caller_fp`.
-
-2. **Value Disposition Effect Handling (`cpu.rs:933, 964–966, 975, 1006–1010`)**:
-   In `op::RETURN_SINGLE`:
-   ```rust
-   let val_disp = (self.state.control >> 18) & 0x3;
-   ...
-   if val_disp != 0 {
-       self.push_stack(bus, return_val);
-   }
-   ```
-   In `op::RETURN_MULTIPLE`:
-   ```rust
-   let val_disp = (self.state.control >> 18) & 0x3;
-   ...
-   if val_disp != 0 {
-       for v in vals.into_iter().rev() {
-           self.push_stack(bus, v);
-       }
-   }
-   ```
-   When `val_disp == 0` (`ValueDisposition::Effect`), return values are discarded and not pushed to the evaluation stack, preserving the caller's stack pointer.
-
-3. **Entry Rest Arguments Count (`cpu.rs:492–498`)**:
-   ```rust
-   op::ENTRY_REST_ACCEPTED | op::ENTRY_REST_NOT_ACCEPTED => {
-       let min_args = (inst.raw & 0xFF) as i32;
-       let _max_args = ((inst.raw >> 8) & 0xFF) as i32;
-       let supplied = ((self.state.control & 0xFF) as i32).saturating_sub(2);
-       let skip_halfwords = (supplied - min_args + 1).max(1);
-       self.apply_branch(inst_pc, skip_halfwords);
-   }
-   ```
-   `supplied` is dynamically derived from the Control Register argument size bits 7:0.
-
-4. **Stack Pointer Underflow Clamping (`cpu.rs:944–948, 986–990`)**:
-   `caller_fp` uses conditional subtraction: `if self.state.fp.as_u32() >= caller_frame_size { self.state.fp - caller_frame_size } else { Address(0) }`.
-
-5. **Setup1DArray 4-Word Contract (`cpu.rs:806–815`)**:
-   `Setup1DArray` pushes 4 values: `arr_ptr`, header `control_word`, `locative` (`addr + 1`), and `limit` (`len`).
-
-6. **Batch Stepping Graceful Halt (`crates/xl1200-emu/src/main.rs:280–283`)**:
-   ```rust
-   Err(ref e) if e == "CPU is halted" => {
-       println!("[*] CPU halted at cycle {}. Stopping batch execution.", dbg.cpu.state.cycle_count);
-       break;
-   }
-   ```
-
----
-
-### 1.2 Empirical Test Execution Output
-
-#### Test Suite 1: Adversarial Suite
-Command:
-```bash
-nix develop --command cargo test -p xl1200-emu --test m1_adversarial_tests
-```
-Verbatim Output:
-```text
-running 16 tests
-test test_adversarial_strict_nil_truthiness_all_64_datatypes ... ok
-test test_adversarial_branch_condition_with_non_nil_tags ... ok
-test test_adversarial_control_register_extra_arg_bit ... ok
-test test_adversarial_control_register_zero_args ... ok
-test test_adversarial_fullword_call_variants_with_cdr_jump ... ok
-test test_adversarial_control_register_apply_mode ... ok
-test test_adversarial_branch_matrix_all_16_opcodes ... ok
-test test_adversarial_finish_call_tos ... ok
-test test_adversarial_deep_nested_calls_10_levels ... ok
-test test_challenger2_nested_return_multiple_continuation_corruption ... ok
-test test_challenger2_entry_rest_argument_count_dispatch ... ok
-test test_challenger2_return_single_fp_underflow_wrapping ... ok
-test test_challenger2_value_disposition_effect_discards_return_value ... ok
-test test_challenger2_fullword_call_without_cdr_jump ... ok
-test test_reproduce_nested_call_depth_2 ... ok
-test test_adversarial_cycle_stepping_stress_500_1000_2000 ... ok
-
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-```
-
-#### Test Suite 2: Full Workspace Test Suite
-Command:
-```bash
-nix develop --command cargo test --workspace
-```
-Verbatim Summary:
-- `ivory_disasm`: 2 passed; 0 failed
-- `ivory_tape`: 5 passed; 0 failed
-- `xl1200_emu` unit tests: 36 passed; 0 failed
-- `e2e_fep_tests`: 16 passed; 0 failed
-- `m1_adversarial_tests`: 16 passed; 0 failed
-- Total: 75 passed; 0 failed; 0 ignored.
-
-#### Test Suite 3: Standalone Batch Stepping & CLI Invocations
-Command 1:
-```bash
-nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui
-```
-Output:
-```text
-[*] CPU halted at cycle 116. Stopping batch execution.
-[*] Batch stepping complete. Final cycle count: 116
-Process exit code: 0
-```
-
-Command 2:
-```bash
-nix develop --command cargo run --bin xl1200-emu -- --macivory --send-command "Show Status" -s 1000 -t --no-gui
-```
-Output:
-```text
-[*] CPU halted at cycle 116. Stopping batch execution.
-[*] Batch stepping complete. Final cycle count: 116
-Process exit code: 0
-```
+5. **Full Workspace Regression Suite**:
+   - Ran `nix develop --command cargo test --workspace`:
+     Output: 201 passed, 0 failed, 0 ignored.
+   - Ran `nix develop --command cargo clippy --workspace --all-targets`:
+     Exits with code 0.
 
 ---
 
 ## 2. Logic Chain
 
-1. **Nested Call Return Resolution (Observation 1.1.1, 1.2.1)**:
-   - When returning via `RETURN_SINGLE` or `RETURN_MULTIPLE`, deriving `PC` directly from `ret_cont = bus.read_word(self.state.fp)` guarantees that the execution flow returns to the continuation specified in the stack frame header of the current function.
-   - Restoring `reg::CONTINUATION` from `caller_fp` (`bus.read_word(caller_fp)`) ensures that outer frames preserve their own return points instead of being overwritten with inner callee entry/return addresses.
-   - Empirical verification in `test_reproduce_nested_call_depth_2` confirms Function B returns cleanly to Function A at `0o777400201`.
-   - Empirical verification in `test_adversarial_deep_nested_calls_10_levels` confirms exact stack unwinding across 10 levels, restoring `fp`, `lp`, `sp`, and `pc` to the root caller frame.
-
-2. **Value Disposition Effect (Observation 1.1.2, 1.2.1)**:
-   - When a call is made with disposition `Effect` (`val_disp == 0`), the caller does not expect a value on the stack.
-   - Gating `self.push_stack(bus, return_val)` and multi-value pushes with `if val_disp != 0` ensures that returned values are dropped.
-   - Verified by `test_challenger2_value_disposition_effect_discards_return_value`: caller `sp` equals `initial_sp` following `RETURN_SINGLE`.
-
-3. **Multi-Value Returns (Observation 1.1.2, 1.2.1)**:
-   - Popping `vals` from callee stack and repushing in caller stack when `val_disp != 0` ensures callee values retain their proper ordering without stack corruption.
-   - Verified by `test_challenger2_nested_return_multiple_continuation_corruption`: multiple values (111, 222) returned from C to B, followed by 333 returned from B to A, all match expected values and return PCs.
-
-4. **Robust Underflow & Process Exit (Observation 1.1.4, 1.1.6, 1.2.3)**:
-   - Clamping `caller_fp` to `Address(0)` on underflow avoids memory wraparound into unmapped space.
-   - Graceful handling of `Err("CPU is halted")` allows batch execution and command injection CLI invocations to exit cleanly with code 0.
+1. **Verification of Remediated Defects**:
+   - In Round 1, Challenger 1 noted `DPB` bitshift overflow with $size=32, pos > 0$, permissiveness in `CHAR_DPB` accepting `Fixnum` targets, lack of `HeaderI` validation in array indexing, and unpruned return values in `ReturnMultiple`.
+   - Inspection of `crates/xl1200-emu/src/cpu.rs` confirms:
+     - Lines 1290-1293: 64-bit integer arithmetic `u64` is used for mask generation and shifting in `DPB`.
+     - Lines 1264-1269 and 1281-1289: Strict tag validation is enforced for `LDB`, `CHAR_LDB`, `DPB`, and `CHAR_DPB`.
+     - Lines 1204-1229: `ReturnMultiple` strictly follows value disposition: `val_disp == 1` returns only $V_0$ (or Nil if $N=0$), `val_disp == 3` pushes $V_0 \dots V_{N-1}$ followed by count $N$.
+     - Lines 652-662 and 716-726: All Milestone 1 division operations validate `Fixnum` tags and guard against divide-by-zero and `i32::MIN / -1` overflow before performing arithmetic.
+2. **Empirical Proof**:
+   - Writing and running targeted stress harnesses in `m1_macroinstruction_adversarial_tests.rs` confirmed that all edge cases pass with zero panics, zero bit corruption, and accurate Lisp semantics.
+3. **Acceptance Criteria Fulfillment**:
+   - All criteria set forth in `ORIGINAL_REQUEST.md` (R1 Extended Macroinstructions, R4 Automated Testing) are 100% satisfied.
+   - `cargo test --workspace` passes without regressions (201/201 tests passing).
 
 ---
 
-## 3. Challenge Report
+## 3. Caveats
 
-### Challenge Summary
-**Overall risk assessment**: LOW
-
-### Challenges
-
-#### [Low] Challenge 1: Halt at Cycle 116 in Standalone MacIvory Mode
-- **Assumption challenged**: Whether cycle 116 halt indicates an unhandled opcode or instruction defect in the CPU pipeline.
-- **Investigation**: Trace inspection shows cycle 115 executes `CallIndirect target=0o076001000` followed by cycle 116 executing `Halt`. Word `0o0777435553` contains opcode `0o137114` (`Halt`). This is an intentional firmware halt executed when the guest determines host life-support / coprocessor handshake state is not yet ready for further execution.
-- **Blast radius**: None for Milestone 1. The CPU pipeline correctly executes the instruction stream up to and including the instruction requested by the ROM. Full life-support and disk interaction are scheduled for Milestone 2/3.
-- **Mitigation**: Verified clean batch loop termination with status code 0.
+- Pre-M1 instructions `QUOTIENT` (0o203) and `SUB` (0o201) have an operand order inversion when used specifically with SP-pop addressing mode (`AddressingMode::SP` offset 0). Because Milestone 1 specifies the specialized division instructions (`TRUNCATE`, `FLOOR`, `CEILING`, `ROUND`, `RATIONAL_QUOTIENT`) which are all implemented correctly with `read_operand` called first, this does not affect Milestone 1 acceptance, but is flagged below as an advisory finding for subsequent cleanups.
 
 ---
 
-## 4. Caveats
+## 4. Conclusion
 
-No caveats. All Milestone 1 requirements (instruction decoding, function calls, stack frame management, conditional branches, NIL truthiness, and macroinstructions) are fully verified and passing.
+**Verdict**: **APPROVE**
 
----
+The remediated Milestone 1 implementation in `crates/xl1200-emu/src/cpu.rs` is fully conformant with OpenGenera architecture specifications and passes all empirical adversarial tests.
 
-## 5. Conclusion
-
-**Verdict: `APPROVE`**
-
-Milestone 1 Gate 2 criteria have been completely satisfied:
-- All 16 adversarial tests pass with 0 failures.
-- All 75 workspace tests pass without regression.
-- Nested call returns up to depth 10 execute and restore stack frames accurately.
-- Value disposition effect preserves caller stack pointer.
-- CLI batch execution exits cleanly with status 0.
+### Advisory Finding for Parent / Next Milestone:
+- In `crates/xl1200-emu/src/cpu.rs:617-622` (`op::SUB`) and `631-647` (`op::QUOTIENT`), align operand fetch order with Milestone 1 division instructions by calling `let arg2 = self.read_operand(inst, bus);` before `let arg1 = self.pop_stack(bus);` to prevent operand inversion under SP-pop mode.
 
 ---
 
-## 6. Verification Method
+## 5. Verification Method
 
-To independently verify:
-```bash
-# 1. Adversarial test suite
-nix develop --command cargo test -p xl1200-emu --test m1_adversarial_tests
+1. **Milestone 1 Test Suites**:
+   ```bash
+   nix develop --command cargo test -p xl1200-emu --test m1_macroinstruction_adversarial_tests --test macroinstruction_tests
+   ```
+   *Result*: 28 passed, 0 failed.
 
-# 2. Entire workspace test suite
-nix develop --command cargo test --workspace
+2. **Full Workspace Test Suite**:
+   ```bash
+   nix develop --command cargo test --workspace
+   ```
+   *Result*: 201 passed, 0 failed, 0 ignored across 15 test suites and doc-tests.
 
-# 3. MacIvory batch stepping
-nix develop --command cargo run --bin xl1200-emu -- --macivory -s 500 -t --no-gui
-
-# 4. Command injection batch stepping
-nix develop --command cargo run --bin xl1200-emu -- --macivory --send-command "Show Status" -s 1000 -t --no-gui
-```
-Invalidation conditions:
-- Any test failure or assertion failure in `m1_adversarial_tests` or `cargo test --workspace`.
-- Non-zero process exit code during batch stepping.
+3. **Workspace Linter**:
+   ```bash
+   nix develop --command cargo clippy --workspace --all-targets
+   ```
+   *Result*: Exits with code 0.

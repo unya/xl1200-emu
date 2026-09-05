@@ -1,62 +1,51 @@
-# BRIEFING — 2026-09-05T02:42:00Z
+# BRIEFING — 2026-09-05T17:31:40+02:00
 
 ## Mission
-Empirical adversarial verification of Milestone 1 Gate 2 remediation: nested call returns, value disposition effect, multi-value returns, and full workspace tests.
+Adversarially challenge remediated Milestone 1 implementation and deliver APPROVE or REJECT verdict.
 
 ## 🔒 My Identity
-- Archetype: EMPIRICAL CHALLENGER
+- Archetype: empirical challenger
 - Roles: critic, specialist
 - Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_r2_1
-- Original parent: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Milestone: Milestone 1 Gate 2
-- Instance: 1 of 2
+- Original parent: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Milestone: Milestone 1 Round 2
+- Instance: 1 of 1
 
 ## 🔒 Key Constraints
 - Review-only — do NOT modify implementation code
-- Empirically verify everything: write and execute tests, run verification commands directly
-- Never trust worker's claims or logs without independent execution
-- State an explicit verdict (APPROVE or REJECT) in handoff.md
+- Run verification code yourself. Do NOT trust worker's claims or logs
+- Verification integrity: never mock guest behavior or bypass CPU execution
 
 ## Current Parent
-- Conversation ID: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Updated: 2026-09-05T02:42:00Z
+- Conversation ID: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Updated: not yet
 
 ## Review Scope
-- **Files to review**:
-  - `crates/xl1200-emu/src/cpu.rs`
-  - `crates/xl1200-emu/src/main.rs`
-  - `crates/xl1200-emu/tests/m1_adversarial_tests.rs`
-  - `.agents/teamwork_preview_worker_m1_2/handoff.md`
-- **Interface contracts**: `/home/pl/projects/ivory/PROJECT.md`, `/home/pl/projects/ivory/docs/DEVELOPER_GUIDE.md`
-- **Review criteria**: Empirical correctness of nested call returns (depth 2, depth 10), ValueDisposition::Effect stack balance, multi-value returns, underflow handling, and workspace test pass rate.
+- **Files to review**: crates/xl1200-emu/tests/m1_macroinstruction_adversarial_tests.rs, crates/xl1200-emu/tests/macroinstruction_tests.rs, crates/xl1200-emu/src/cpu/
+- **Interface contracts**: /home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md, /home/pl/projects/ivory/.agents/teamwork_preview_spec_miner_macro_inst/report.md, /home/pl/projects/ivory/.agents/teamwork_preview_worker_m1_rem/handoff.md
+- **Review criteria**: correctness, empirical test execution, zero-panic edge cases, robust trap handling
 
 ## Key Decisions Made
-- Executed all 16 tests in `m1_adversarial_tests`: 16 passed, 0 failed.
-- Executed all 75 tests across workspace: 75 passed, 0 failed.
-- Executed MacIvory batch stepping (500 cycles) and command injection (1000 cycles): both exited with code 0 without crash or unhandled error.
-- Verified specific remediation targets:
-  1. Nested call depth 2 returns to Function A (`0o777400201`).
-  2. Nested call depth 10 restores all 10 ancestor frames in reverse order, returning to base caller.
-  3. ValueDisposition::Effect (`val_disp == 0`) discards return values and preserves caller SP.
-  4. Nested multi-value returns (`RETURN_MULTIPLE`) correctly pop/push in callee order without continuation corruption.
-  5. `ENTRY_REST_*` extracts supplied arguments dynamically from control register.
-  6. `caller_fp` underflow protection clamps to `Address(0)`.
-- Verdict: APPROVE Milestone 1 Gate 2.
-
-## Artifact Index
-- `.agents/teamwork_preview_challenger_m1_r2_1/BRIEFING.md` — Agent working memory
-- `.agents/teamwork_preview_challenger_m1_r2_1/progress.md` — Liveness and progress heartbeat
-- `.agents/teamwork_preview_challenger_m1_r2_1/handoff.md` — Gate 2 verification handoff report
+- Extended `crates/xl1200-emu/tests/m1_macroinstruction_adversarial_tests.rs` with 3 empirical stress test suites (14 tests total, up from 11).
+- Executed `nix develop --command cargo test --workspace`: 201 passed, 0 failed.
+- Executed `nix develop --command cargo clippy --workspace --all-targets`: exit code 0.
+- Decided to APPROVE Milestone 1 remediation, with advisory finding logged regarding pre-M1 `QUOTIENT` SP-pop operand ordering.
 
 ## Attack Surface
 - **Hypotheses tested**:
-  - Nested call returns corrupt continuation register: REFUTED (remediated; returns restore from stack frame header and caller FP).
-  - ValueDisposition::Effect fails to discard return values: REFUTED (remediated; bit 19:18 checked before push).
-  - Multi-value nested returns corrupt caller continuation: REFUTED (verified depth 2 multi-value returns).
-  - Underflow on small FP causes address wraparound: REFUTED (clamped to Address(0)).
-  - CPU halt in batch execution causes fatal process crash: REFUTED (handled cleanly, exit 0).
-- **Vulnerabilities found**: None remaining in Milestone 1 scope.
-- **Untested angles**: Hardware-specific Merlin/WD33C93 SCSI disk paging (deferred to Milestone 2/3).
+  - `DPB` size=32 pos=1..31 overflow: Tested 186 combinations. Zero overflow, correct bit preservation.
+  - `i32::MIN / -1` division panics: Confirmed zero host panics across all division instructions. Clean overflow traps on M1 division ops.
+  - `CharLdb` / `CharDpb` invalid tags: Tested 12 distinct non-Character/non-Fixnum tags. Clean type traps.
+  - Pre-M1 `QUOTIENT` SP-pop operand order: Inverted pop order confirmed empirically.
+- **Vulnerabilities found**:
+  - Pre-M1 `QUOTIENT` (0o203) and `SUB` (0o201) in `cpu.rs` invert operands under SP-pop mode (`read_operand` called after `pop_stack`). Advisory note for parent.
+- **Untested angles**:
+  - Multi-value bignum ratio promotion for inexact division (traps to Genera runtime).
 
 ## Loaded Skills
-- None specified in dispatch.
+(none)
+
+## Artifact Index
+- DISPATCH.md — Initial dispatch instructions
+- progress.md — Liveness and task progress
+- handoff.md — Verification report and verdict

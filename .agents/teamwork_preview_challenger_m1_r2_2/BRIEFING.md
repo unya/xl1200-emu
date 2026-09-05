@@ -1,50 +1,55 @@
-# BRIEFING — 2026-09-05T02:40:00Z
+# BRIEFING — 2026-09-05T17:30:00+02:00
 
 ## Mission
-Milestone 1 Gate 2: Empirically stress-test and verify all 5 previously failed areas (nested return continuation, ValueDisposition::Effect, ENTRY_REST_* argument unpacking, stack bounds underflow clamping, and MacIvory batch stepping) and render an APPROVE/REJECT verdict.
+Adversarially challenge and verify the remediated Milestone 1 macroinstruction implementation, evaluate Round 1 failure remediations (ReturnMultiple, Setup1DArray, Aset1 boolean truthiness), and issue a final APPROVE/REJECT verdict.
 
 ## 🔒 My Identity
-- Archetype: EMPIRICAL CHALLENGER
+- Archetype: Challenger
 - Roles: critic, specialist
-- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_r2_2
-- Original parent: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Milestone: Milestone 1 Gate 2
+- Working directory: /home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_r2_2/
+- Original parent: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Milestone: Milestone 1 Round 2 verification
 - Instance: 2 of 2
 
 ## 🔒 Key Constraints
 - Review-only — do NOT modify implementation code
-- Run all verification code ourselves; empirical reproduction required
-- Run `cargo test --workspace`
-- Run MacIvory batch stepping for 500 and 1000 steps
-- Output handoff report with explicit APPROVE/REJECT verdict
-- Update progress.md regularly
+- Run all tests yourself; verify claims empirically
+- Jujutsu: always add --no-pager
+- Layout compliance: .agents/ holds only metadata
 
 ## Current Parent
-- Conversation ID: 50416c9b-bc18-4f33-9caa-f0ad14bfa549
-- Updated: 2026-09-05T02:40:00Z
+- Conversation ID: 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73
+- Updated: 2026-09-05T17:30:00+02:00
 
 ## Review Scope
-- **Files to review**: `crates/xl1200-emu/src/cpu.rs`, `crates/xl1200-emu/src/main.rs`, `crates/xl1200-emu/tests/m1_adversarial_tests.rs`
-- **Interface contracts**: `PROJECT.md`, `docs/DEVELOPER_GUIDE.md`
-- **Review criteria**: Empirical correctness under adversarial stress testing
+- **Files to review**:
+  - `/home/pl/projects/ivory/.agents/ORIGINAL_REQUEST.md`
+  - `/home/pl/projects/ivory/.agents/teamwork_preview_spec_miner_macro_inst/report.md`
+  - `/home/pl/projects/ivory/.agents/teamwork_preview_worker_m1_rem/handoff.md`
+  - `crates/xl1200-emu/tests/m1_macro_inst_challenger_tests.rs`
+  - `crates/xl1200-emu/src/cpu.rs`
+- **Interface contracts**: `/home/pl/projects/ivory/docs/DEVELOPER_GUIDE.md`, `linux-vlm/translator/xtranslat.lisp`, `og2/combined-release/sys.sct/`
+- **Review criteria**: correctness, specification conformance, edge case handling, empirical verification
 
 ## Attack Surface
 - **Hypotheses tested**:
-  1. Nested return continuation corruption across multiple call depths with ReturnSingle / ReturnMultiple: Verified across 5 nested call depths with alternating Even/Odd return PCs; all registers and stack pointers restored bit-exact.
-  2. ValueDisposition::Effect properly discarding return values on TOS and keeping SP aligned: Verified across single and multiple returns (1, 2, 3 values) under Effect, Value, and Multiple dispositions.
-  3. ENTRY_REST_* dynamic argument count calculation and dispatch jump target: Verified across min_args/supplied matrices (0..3 min, 0..5 supplied) including underflow clamping to 1.
-  4. Stack frame underflow clamping to Address(0) without wrapping: Verified on boundaries (fp == caller_frame_size, fp < caller_frame_size, fp == 0, fp == 100); no wrapping or unsigned underflow occurs.
-  5. MacIvory batch stepping clean termination (exit code 0) on CPU halt: Verified at 0, 1, 50, 116, 117, 500, and 1000 steps with and without breakpoints and `--send-command`; all cleanly exit code 0.
-- **Vulnerabilities found**: None. All 5 areas are robustly implemented.
-- **Untested angles**: None within Milestone 1 scope.
-
-## Loaded Skills
-None requested.
+  - `ReturnMultiple` with `ValueDispositionValue` drops auxiliary values when $N > 1$: Confirmed, caller SP increments by only 1.
+  - `ReturnMultiple` with `ValueDispositionMultiple` pushes Fixnum $N$ to TOS above values: Confirmed, TOS contains $N$.
+  - `ReturnMultiple` with `ValueDispositionEffect` discards all return values without corrupting caller SP: Confirmed.
+  - `Setup1DArray` strictly traps on non-arrays (List, Fixnum, Symbol, Character, Nil): Confirmed.
+  - `Aset1` boolean array stores 1 for non-nil and 0 for nil/fixnum 0: Confirmed.
+  - Division edge cases (divide by zero, `i32::MIN / -1` overflow, halfway tie-breaking to even, negative remainder signs): Confirmed.
+- **Vulnerabilities found**: None. All 4 Round 1 failure modes have been thoroughly remediated.
+- **Untested angles**: Authentic Genera FEP command prompt loop deep execution (deferred to Milestone 2 & 2.5).
 
 ## Key Decisions Made
-- All 5 previous failure modes verified fixed; verdict is APPROVE.
+- Empirically verified all 13 tests in `m1_macro_inst_challenger_tests.rs`.
+- Empirically verified all 198 workspace tests in `cargo test --workspace`.
+- Confirmed zero implementation shortcuts, mocks, or anti-cheating violations.
+- Final Verdict: **APPROVE**.
 
 ## Artifact Index
-- `.agents/teamwork_preview_challenger_m1_r2_2/progress.md` — Liveness & task progress
-- `.agents/teamwork_preview_challenger_m1_r2_2/handoff.md` — Final handoff report & verdict
-
+- `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_r2_2/DISPATCH.md` — Initial dispatch message
+- `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_r2_2/BRIEFING.md` — Agent briefing & working memory
+- `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_r2_2/progress.md` — Liveness heartbeat & progress log
+- `/home/pl/projects/ivory/.agents/teamwork_preview_challenger_m1_r2_2/handoff.md` — Final handoff report & verdict

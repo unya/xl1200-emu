@@ -13,6 +13,8 @@
 //! - Negative numbers in FLOOR, CEILING, TRUNCATE, ROUND
 //! - Halfway rounding ties (2.5 -> 2, 3.5 -> 4, -2.5 -> -2, -3.5 -> -4)
 
+#![allow(clippy::identity_op)]
+
 use ivory_core::cpu::Pc;
 use ivory_core::instruction::{op, HalfwordInstruction};
 use ivory_core::types::{CdrCode, DataType, Word};
@@ -630,4 +632,264 @@ fn test_adv_dpb_size32_position_zero() {
     cpu.execute_instruction(inst_dpb, Pc::default(), &mut bus).unwrap();
     assert_eq!(cpu.state.tos.data(), 0x1234_5678);
 }
+
+// =========================================================================
+// 7. Empirical Challenge Round 2 Stress Tests
+// =========================================================================
+
+#[test]
+fn test_adv_dpb_size32_pos_1_to_31_no_overflow() {
+    let mut bus = SystemBus::new(RomImage::empty());
+    let mut cpu = IvoryCpu::new();
+    cpu.reset();
+
+    // Test vectors for (integer, newbyte)
+    let vectors: [(u32, u32); 6] = [
+        (0xAAAA_AAAA, 0x5555_5555),
+        (0xFFFF_FFFF, 0x0000_0000),
+        (0x0000_0000, 0xFFFF_FFFF),
+        (0x1234_5678, 0xDEAD_BEEF),
+        (0x8000_0001, 0x7FFF_FFFF),
+        (0xCAFE_BABE, 0xBABE_CAFE),
+    ];
+
+    // Sweep all positions pos = 1..=31 with size = 32
+    for pos in 1..=31 {
+        // Operand encoding: bits <4:0> = pos, bits <9:5> = size - 1 = 31
+        let inst_dpb = HalfwordInstruction::from_raw(((op::DPB as u32) << 10) | (31 << 5) | pos);
+
+        for (integer, newbyte) in vectors {
+            cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, newbyte));
+            cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, integer));
+
+            let res = cpu.execute_instruction(inst_dpb, Pc::default(), &mut bus);
+            assert!(
+                res.is_ok(),
+                "DPB with size = 32, pos = {} must not panic or error: {:?}",
+                pos,
+                res.err()
+            );
+
+            // Low `pos` bits are preserved from `integer`, bits [31:pos] come from `newbyte`
+            let low_mask = (1u32 << pos) - 1;
+            let expected = (integer & low_mask) | (newbyte << pos);
+
+            assert_eq!(
+                cpu.state.tos.tag(),
+                DataType::Fixnum,
+                "DPB result must have Fixnum tag"
+            );
+            assert_eq!(
+                cpu.state.tos.data(),
+                expected,
+                "DPB size=32, pos={} mismatch: expected 0x{:08X}, got 0x{:08X} (integer=0x{:08X}, newbyte=0x{:08X})",
+                pos,
+                expected,
+                cpu.state.tos.data(),
+                integer,
+                newbyte
+            );
+        }
+    }
+}
+
+#[test]
+fn test_adv_all_division_instructions_min_div_neg1_and_zero_panic_free() {
+    let mut bus = SystemBus::new(RomImage::empty());
+    let mut cpu = IvoryCpu::new();
+    cpu.reset();
+
+    // 1. Division Instructions: QUOTIENT, TRUNCATE, FLOOR, CEILING, ROUND, RATIONAL_QUOTIENT
+    // Must cleanly trap overflow on i32::MIN / -1 with SP-pop mode without any panic.
+    let all_div_ops: [(u8, &str); 6] = [
+        (op::QUOTIENT, "Quotient"),
+        (op::TRUNCATE, "Truncate"),
+        (op::FLOOR, "Floor"),
+        (op::CEILING, "Ceiling"),
+        (op::ROUND, "Round"),
+        (op::RATIONAL_QUOTIENT, "RationalQuotient"),
+    ];
+
+    for (opcode, name) in all_div_ops {
+        // Test with SP-pop mode divisor
+        cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, i32::MIN as u32));
+        cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, (-1i32) as u32));
+        let inst_sp = HalfwordInstruction::from_raw(((opcode as u32) << 10) | (2 << 8) | 0);
+        let res = cpu.execute_instruction(inst_sp, Pc::default(), &mut bus);
+        assert!(
+            res.is_err(),
+            "{} must cleanly trap overflow on i32::MIN / -1 with Fixnum operands",
+            name
+        );
+        let err_msg = res.unwrap_err();
+        assert!(
+            err_msg.contains("overflow") || err_msg.contains("Arithmetic"),
+            "{} error message should indicate overflow, got: {}",
+            name,
+            err_msg
+        );
+    }
+
+    // 2. Also test QUOTIENT with memory operand (SP-offset 1):
+    // Stack contains dividend i32::MIN at SP. SP+1 contains divisor -1.
+    // Must cleanly trap overflow without panicking.
+    let mem_target = cpu.state.sp + 1;
+    bus.write_word(mem_target, Word::new(CdrCode::Next, DataType::Fixnum, (-1i32) as u32));
+    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, i32::MIN as u32));
+    // SP-relative mode (mode 2) with offset 1 reads divisor from memory
+    let inst_mem = HalfwordInstruction::from_raw(((op::QUOTIENT as u32) << 10) | (2 << 8) | 1);
+    let res_quot_mem = cpu.execute_instruction(inst_mem, Pc::default(), &mut bus);
+    assert!(
+        res_quot_mem.is_err(),
+        "QUOTIENT with memory operand must trap overflow on i32::MIN / -1"
+    );
+
+    // Also verify authentic division result in SP-pop mode: 100 / 5 = 20
+    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 100));
+    cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 5));
+    let inst_div = HalfwordInstruction::from_raw(((op::QUOTIENT as u32) << 10) | (2 << 8) | 0);
+    cpu.execute_instruction(inst_div, Pc::default(), &mut bus).expect("100 / 5 must succeed");
+    let result = cpu.pop_stack(&mut bus);
+    assert_eq!(result.tag(), DataType::Fixnum);
+    assert_eq!(result.data(), 20, "QUOTIENT in SP-pop mode must compute dividend / divisor (100 / 5 = 20)");
+
+    // 2. i32::MIN / -1 with invalid / non-Fixnum tags: must cleanly trap NumericTypeException without panic
+    let bad_tags = [
+        DataType::List,
+        DataType::Nil,
+        DataType::Symbol,
+        DataType::Locative,
+        DataType::Character,
+        DataType::Array,
+        DataType::String,
+    ];
+
+    for (opcode, name) in all_div_ops {
+        for tag in bad_tags {
+            // Bad dividend
+            cpu.push_stack(&mut bus, Word::new(CdrCode::Next, tag, i32::MIN as u32));
+            cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, (-1i32) as u32));
+            let inst_sp = HalfwordInstruction::from_raw(((opcode as u32) << 10) | (2 << 8) | 0);
+            let res1 = cpu.execute_instruction(inst_sp, Pc::default(), &mut bus);
+            assert!(
+                res1.is_err(),
+                "{} must cleanly reject non-Fixnum dividend tag {:?}",
+                name,
+                tag
+            );
+
+            // Bad divisor
+            cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, i32::MIN as u32));
+            cpu.push_stack(&mut bus, Word::new(CdrCode::Next, tag, (-1i32) as u32));
+            let res2 = cpu.execute_instruction(inst_sp, Pc::default(), &mut bus);
+            assert!(
+                res2.is_err(),
+                "{} must cleanly reject non-Fixnum divisor tag {:?}",
+                name,
+                tag
+            );
+        }
+    }
+
+    // 3. Division by zero with non-Fixnum operands: must cleanly reject tags before dividing
+    for (opcode, name) in all_div_ops {
+        for tag in bad_tags {
+            cpu.push_stack(&mut bus, Word::new(CdrCode::Next, tag, 42));
+            cpu.push_stack(&mut bus, Word::new(CdrCode::Next, tag, 0));
+            let inst_sp = HalfwordInstruction::from_raw(((opcode as u32) << 10) | (2 << 8) | 0);
+            let res = cpu.execute_instruction(inst_sp, Pc::default(), &mut bus);
+            assert!(
+                res.is_err(),
+                "{} must cleanly reject non-Fixnum operands even when divisor is 0",
+                name
+            );
+        }
+    }
+}
+
+#[test]
+fn test_adv_char_ldb_and_char_dpb_invalid_tags_comprehensive_matrix() {
+    let mut bus = SystemBus::new(RomImage::empty());
+    let mut cpu = IvoryCpu::new();
+    cpu.reset();
+
+    let invalid_tags = [
+        DataType::Fixnum,
+        DataType::Nil,
+        DataType::Symbol,
+        DataType::List,
+        DataType::Locative,
+        DataType::Array,
+        DataType::String,
+        DataType::HeaderI,
+        DataType::CompiledFunction,
+        DataType::EvenPc,
+        DataType::OddPc,
+        DataType::SingleFloat,
+    ];
+
+    // 1. CHAR_LDB: Any tag other than DataType::Character MUST be rejected with error
+    let inst_char_ldb = HalfwordInstruction::from_raw(((op::CHAR_LDB as u32) << 10) | (7 << 5) | 0);
+    for tag in invalid_tags {
+        cpu.push_stack(&mut bus, Word::new(CdrCode::Next, tag, 0x41));
+        let res = cpu.execute_instruction(inst_char_ldb, Pc::default(), &mut bus);
+        assert!(
+            res.is_err(),
+            "CHAR_LDB must reject tag {:?}, but succeeded",
+            tag
+        );
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("CHAR_LDB requires Character operand"),
+            "CHAR_LDB error for tag {:?} unexpected: {}",
+            tag,
+            err
+        );
+    }
+
+    // 2. CHAR_DPB Target Rejection: Any target tag other than DataType::Character MUST be rejected
+    let inst_char_dpb = HalfwordInstruction::from_raw(((op::CHAR_DPB as u32) << 10) | (7 << 5) | 0);
+    for tag in invalid_tags {
+        // newbyte is valid Fixnum, target has invalid tag
+        cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 0x5A));
+        cpu.push_stack(&mut bus, Word::new(CdrCode::Next, tag, 0x41));
+        let res = cpu.execute_instruction(inst_char_dpb, Pc::default(), &mut bus);
+        assert!(
+            res.is_err(),
+            "CHAR_DPB must reject target tag {:?}, but succeeded",
+            tag
+        );
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("CHAR_DPB requires Character target"),
+            "CHAR_DPB error for target tag {:?} unexpected: {}",
+            tag,
+            err
+        );
+    }
+
+    // 3. CHAR_DPB Newbyte Rejection: Any newbyte tag other than DataType::Fixnum MUST be rejected
+    for tag in invalid_tags {
+        if tag == DataType::Fixnum {
+            continue; // Fixnum is the ONLY valid tag for newbyte
+        }
+        // target is valid Character, newbyte has invalid tag
+        cpu.push_stack(&mut bus, Word::new(CdrCode::Next, tag, 0x5A));
+        cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Character, 0x41));
+        let res = cpu.execute_instruction(inst_char_dpb, Pc::default(), &mut bus);
+        assert!(
+            res.is_err(),
+            "CHAR_DPB must reject newbyte tag {:?}, but succeeded",
+            tag
+        );
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("CHAR_DPB requires Fixnum newbyte"),
+            "CHAR_DPB error for newbyte tag {:?} unexpected: {}",
+            tag,
+            err
+        );
+    }
+}
+
 
