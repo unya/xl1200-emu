@@ -662,8 +662,8 @@ impl IvoryCpu {
             }
 
             op::SUB | op::DIFFERENCE_32_BIT => {
-                let arg1 = self.pop_stack(bus);
                 let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
                 let diff = arg1.data().wrapping_sub(arg2.data());
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, diff));
             }

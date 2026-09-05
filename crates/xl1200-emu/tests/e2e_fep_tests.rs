@@ -748,11 +748,15 @@ fn execute_fep_command(dbg: &mut Debugger, cmd: &str) {
     assert!(consumed, "Keystrokes for command '{}' must be consumed", cmd);
 
     // 2. Step until command evaluation and response emission completes
-    for _ in 0..50000 {
+    for i in 0..50000 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok());
         let ls = dbg.life_support.as_ref().unwrap();
-        if ls.cold_load.display_queue.filled(&dbg.bus) == 0 && dbg.bus.read_word(Address(0o000010002)).data() == 0 {
+        if i > 20
+            && ls.cold_load.display_queue.filled(&dbg.bus) == 0
+            && dbg.bus.read_word(Address(0o000010002)).data() == 0
+            && dbg.cpu.state.pc.address == Address(0o0777551152)
+        {
             break;
         }
     }
@@ -878,11 +882,15 @@ fn test_fep_rubout_handling() {
     assert!(consumed, "Injected keystrokes with rubout must be consumed");
 
     // Step until evaluation finishes and prompt is restored
-    for _ in 0..50000 {
+    for i in 0..50000 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok());
         let ls = dbg.life_support.as_ref().unwrap();
-        if ls.cold_load.display_queue.filled(&dbg.bus) == 0 && dbg.bus.read_word(Address(0o000010002)).data() == 0 {
+        if i > 20
+            && ls.cold_load.display_queue.filled(&dbg.bus) == 0
+            && dbg.bus.read_word(Address(0o000010002)).data() == 0
+            && dbg.cpu.state.pc.address == Address(0o0777551152)
+        {
             break;
         }
     }

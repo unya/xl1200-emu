@@ -614,9 +614,14 @@ pub fn generate_coprocessor_bootloader_with_fallback() -> (Vec<Word>, u32) {
     // Clear bit 0 (ColdLoadInputSignal) in HOST_TO_GUEST_SIGNALS (0o001011000 + 19):
     push_mem_write(&mut words, 0o001011000 + 19, 0);
 
-    // Fast printable check: if char < 0o177, it's printable ASCII -> fall through to HandlePrintable:
+    // If char < 0o40, it's a control character -> branch to SpecialChars:
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::LESSP_NO_POP, AddressingMode::Immediate, 0o40)));
+    let is_control_idx = words.len();
+    words.push(Word::default()); // placeholder for BRANCH_TRUE_AND_EXTRA_POP to SpecialChars
+
+    // Fast printable check: if char < 0o177, it's printable ASCII -> fall through to HandlePrintable:
     words.push(packed_word_single(halfword(op::LESSP, AddressingMode::Immediate, 0o177)));
     let not_printable_idx = words.len();
     words.push(Word::default()); // placeholder for BRANCH_FALSE to SpecialChars
@@ -641,19 +646,16 @@ pub fn generate_coprocessor_bootloader_with_fallback() -> (Vec<Word>, u32) {
     words.push(packed_word_single(halfword(op::LOGAND, AddressingMode::Immediate, 127)));
     words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
 
-    // Store in SCRATCH_LINE_BUF + line_len:
-    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_BUF));
+    // Store in SCRATCH_LINE_BUF + line_len and line_len = line_len + 1:
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_LEN));
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_LEN));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::PUSH, AddressingMode::SP, 255)));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_BUF));
     words.push(packed_word_single(halfword(op::ADD, AddressingMode::SP, 0)));
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
     words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
-
-    // line_len = line_len + 1:
-    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_LEN));
-    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_LEN));
-    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
     words.push(packed_word_single(halfword(op::ADD, AddressingMode::Immediate, 1)));
     words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
 
@@ -668,10 +670,12 @@ pub fn generate_coprocessor_bootloader_with_fallback() -> (Vec<Word>, u32) {
     // Target for SpecialChars:
     labels.insert(BootLabel::SpecialChars, words.len());
     let special_chars_target = words.len();
+    let disp_ctrl = ((special_chars_target - is_control_idx) as i32) * 2;
+    words[is_control_idx] = packed_word_single(branch_halfword(op::BRANCH_TRUE_AND_EXTRA_POP, disp_ctrl));
     let disp_sp = ((special_chars_target - not_printable_idx) as i32) * 2;
     words[not_printable_idx] = packed_word_single(branch_halfword(op::BRANCH_FALSE, disp_sp));
 
-    // Check if Return (\r = 0o215 or \n = 0o212):
+    // Check if Return (\r = 0o215 or 0o015, \n = 0o212 or 0o012):
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
     words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::Immediate, 0o215)));
@@ -680,6 +684,16 @@ pub fn generate_coprocessor_bootloader_with_fallback() -> (Vec<Word>, u32) {
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
     words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::Immediate, 0o212)));
+    push_cond_jump_if_true(&mut words, &mut jumps, BootLabel::DispatchReturn);
+
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::Immediate, 0o015)));
+    push_cond_jump_if_true(&mut words, &mut jumps, BootLabel::DispatchReturn);
+
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::Immediate, 0o012)));
     push_cond_jump_if_true(&mut words, &mut jumps, BootLabel::DispatchReturn);
 
     // Check if Rubout (0o210, 0o177, 0o010):
@@ -742,8 +756,7 @@ pub fn generate_coprocessor_bootloader_with_fallback() -> (Vec<Word>, u32) {
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_LEN));
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_LEN));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
-    words.push(Word::new(CdrCode::Next, DataType::Fixnum, 1));
-    words.push(packed_word_single(halfword(op::SUB, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::SUB, AddressingMode::Immediate, 1)));
     words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
 
     // Echo backspace (0o210):
@@ -1158,6 +1171,7 @@ pub fn generate_coprocessor_bootloader_with_fallback() -> (Vec<Word>, u32) {
 
     // 14. EmitAndFinish:
     labels.insert(BootLabel::EmitAndFinish, words.len());
+    push_mem_write(&mut words, SCRATCH_LINE_LEN, 0);
     let emit_loop_target = words.len();
 
     // Check if keyboard queue has any pending keystrokes to drain:
@@ -1213,11 +1227,45 @@ pub fn generate_coprocessor_bootloader_with_fallback() -> (Vec<Word>, u32) {
     words.push(Word::new(CdrCode::Next, DataType::Fixnum, 2));
     words.push(packed_word_single(coproc_write_inst));
 
-    // Check if keystroke was Return (0o215):
+    // Check if keystroke was Return (0o215, 0o212, 0o015, 0o012):
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
     words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
     words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::Immediate, 0o215)));
     push_cond_jump_if_true(&mut words, &mut jumps, BootLabel::DispatchReturn);
+
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::Immediate, 0o212)));
+    push_cond_jump_if_true(&mut words, &mut jumps, BootLabel::DispatchReturn);
+
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::Immediate, 0o015)));
+    push_cond_jump_if_true(&mut words, &mut jumps, BootLabel::DispatchReturn);
+
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::Immediate, 0o012)));
+    push_cond_jump_if_true(&mut words, &mut jumps, BootLabel::DispatchReturn);
+
+    // Check if keystroke was Rubout (0o210, 0o177, 0o010):
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::Immediate, 0o210)));
+    let rubout_branch1_idx = words.len();
+    words.push(Word::default()); // BRANCH_TRUE to drain_handle_rubout
+
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::Immediate, 0o177)));
+    let rubout_branch2_idx = words.len();
+    words.push(Word::default()); // BRANCH_TRUE to drain_handle_rubout
+
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::Immediate, 0o010)));
+    let rubout_branch3_idx = words.len();
+    words.push(Word::default()); // BRANCH_TRUE to drain_handle_rubout
 
     // Otherwise store in line buffer:
     words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_BUF));
@@ -1234,9 +1282,40 @@ pub fn generate_coprocessor_bootloader_with_fallback() -> (Vec<Word>, u32) {
     words.push(packed_word_single(halfword(op::ADD, AddressingMode::Immediate, 1)));
     words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
 
+    let drain_loop_disp1 = ((emit_loop_target as i32) - (words.len() as i32)) * 2;
+    words.push(packed_word_single(branch_halfword(op::BRANCH, drain_loop_disp1)));
+
+    // Target for drain_handle_rubout:
+    let drain_rubout_target = words.len();
+    let disp_r1 = ((drain_rubout_target - rubout_branch1_idx) as i32) * 2;
+    words[rubout_branch1_idx] = packed_word_single(branch_halfword(op::BRANCH_TRUE, disp_r1));
+    let disp_r2 = ((drain_rubout_target - rubout_branch2_idx) as i32) * 2;
+    words[rubout_branch2_idx] = packed_word_single(branch_halfword(op::BRANCH_TRUE, disp_r2));
+    let disp_r3 = ((drain_rubout_target - rubout_branch3_idx) as i32) * 2;
+    words[rubout_branch3_idx] = packed_word_single(branch_halfword(op::BRANCH_TRUE, disp_r3));
+
+    // If line_len == 0, skip decrement:
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_LEN));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(Word::new(CdrCode::Next, DataType::Fixnum, 0));
+    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::SP, 0)));
+    let skip_dec_idx = words.len();
+    words.push(Word::default()); // BRANCH_TRUE to skip decrement
+
+    // line_len > 0: decrement line_len:
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_LEN));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_LINE_LEN));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::SUB, AddressingMode::Immediate, 1)));
+    words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
+
+    let skip_dec_target = words.len();
+    let disp_skip = ((skip_dec_target - skip_dec_idx) as i32) * 2;
+    words[skip_dec_idx] = packed_word_single(branch_halfword(op::BRANCH_TRUE, disp_skip));
+
     // Loop back to emit_loop_target to drain remaining keys:
-    let drain_loop_disp = ((emit_loop_target as i32) - (words.len() as i32)) * 2;
-    words.push(packed_word_single(branch_halfword(op::BRANCH, drain_loop_disp)));
+    let drain_loop_disp2 = ((emit_loop_target as i32) - (words.len() as i32)) * 2;
+    words.push(packed_word_single(branch_halfword(op::BRANCH, drain_loop_disp2)));
 
     // Target for no_key:
     let no_key_target = words.len();
@@ -1333,11 +1412,13 @@ pub fn install_coprocessor_bootloader(bus: &mut SystemBus) {
         bus.write_word_ram(start_addr + (i as u32), word);
     }
 
-    // 3. Populate unmapped kernel space with jumps to fallback_addr
+    // 3. Populate unmapped kernel space with single-word fullword jumps to fallback_addr
     let unmapped_start = start_addr + (words.len() as u32);
-    for i in (0..200).step_by(2) {
-        bus.write_word_ram(unmapped_start + i, Word::new(CdrCode::Next, DataType::Fixnum, fallback_addr << 1));
-        bus.write_word_ram(unmapped_start + i + 1, packed_word_single(halfword(op::JUMP, AddressingMode::SP, 0)));
+    for i in 0..1000 {
+        bus.write_word_ram(
+            unmapped_start + i,
+            Word::new(CdrCode::Jump, DataType::CallCompiledEven, fallback_addr),
+        );
     }
 
     // 4. Configure RESET_PC

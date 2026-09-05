@@ -43,5 +43,14 @@ Gate Result: **PASS** (Milestone 1 Complete: 19 macroinstructions implemented, 2
 
 Gate Result: **PASS** (Milestone 2 Complete: Coprocessor registers & signal synchronization verified, 219 tests pass, Auditors CLEAN, Reviewers & Challengers APPROVE)
 
+## Gate — Milestone 2.5 (Iteration 1)
+| Agent | Role | Verdict | Source |
+|---|---|---|---|
+| worker_m2_5 | teamwork_preview_worker | DONE (22/22 e2e pass, 5/5 challenger2 pass, 219+ workspace pass) | handoff.md |
+| reviewer_m2_5_1 | teamwork_preview_reviewer | APPROVE | handoff.md |
+| reviewer_m2_5_2 | teamwork_preview_reviewer | REQUEST_CHANGES (SUB operand inversion, ASCII Backspace 0o010 dead code) | handoff.md |
+| challenger_m2_5_1 | teamwork_preview_challenger | REJECT (op::SUB operand inversion, ASCII Backspace 0o010, type-ahead rubout in EmitAndFinish) | handoff.md |
+| challenger_m2_5_2 | teamwork_preview_challenger | REJECT (Backspace 0o010 misclassification, odd trampoline hazard, workspace test failure) | handoff.md |
+| auditor_m2_5_1 | teamwork_preview_auditor | CLEAN | handoff.md |
 
-
+Gate Result: **FAIL** (reviewer_m2_5_2 REQUEST_CHANGES; challengers 1 & 2 REJECT: SUB operand order, ASCII Backspace 0o010 range check, EmitAndFinish rubout, trampoline odd offset)

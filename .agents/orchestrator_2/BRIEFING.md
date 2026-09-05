@@ -74,12 +74,18 @@ Implement and verify Extended Ivory Macroinstructions, Coprocessor Signal Synchr
 | challenger_m2_1 | teamwork_preview_challenger | M2 Challenge 1: Register Empirical Stress | completed | 50f4acaf-5cd2-4c3d-b671-8f2051cbbe93 |
 | challenger_m2_2 | teamwork_preview_challenger | M2 Challenge 2: Signal Concurrency & Unblock | completed | 01a57066-4fce-4441-b8e4-ace32bdcbd54 |
 | auditor_m2_1 | teamwork_preview_auditor | M2 Forensic Integrity Audit | completed | 62afb034-d466-41da-b334-b8b811f25956 |
-| worker_m2_5 | teamwork_preview_worker | Milestone 2.5: IFEP Commands & Fallback | in-progress | 3653276e-cb5a-439c-8cd0-17914cc5fde0 |
+| worker_m2_5 | teamwork_preview_worker | Milestone 2.5: IFEP Commands & Fallback | completed | 3653276e-cb5a-439c-8cd0-17914cc5fde0 |
+| reviewer_m2_5_1 | teamwork_preview_reviewer | M2.5 Review 1: Keyboard Stream & Commands | completed | 2d265124-0880-4726-a0aa-3bc7013ef53e |
+| reviewer_m2_5_2 | teamwork_preview_reviewer | M2.5 Review 2: Stream Protocol & Concurrency | completed | 09097051-d52e-4cf0-aea3-fd087be349eb |
+| challenger_m2_5_1 | teamwork_preview_challenger | M2.5 Challenge 1: Burst & Queue Overflow Stress | completed | df706f40-62b9-48af-b157-346b33ec6e66 |
+| challenger_m2_5_2 | teamwork_preview_challenger | M2.5 Challenge 2: Fallback & Deep Stepping | completed | fd0027b8-c2d0-4865-9f76-2a33884aa7d1 |
+| auditor_m2_5_1 | teamwork_preview_auditor | M2.5 Forensic Integrity Audit | completed | 1214968d-84bb-4fa0-acb3-6068c8913a76 |
+| worker_m2_5_rem | teamwork_preview_worker | M2.5 Remediation: SUB order, 0o010 range, type-ahead rubout | in-progress | 8cce63de-8fbd-4050-8422-ef99f553fcc1 |
 
 ## Succession Status
 - Succession required: no (runtime environment limits subagents to specialist roles; orchestrator continues directly up to 128 agent limit)
-- Spawn count: 23 / 128
-- Pending subagents: 3653276e-cb5a-439c-8cd0-17914cc5fde0
+- Spawn count: 29 / 128
+- Pending subagents: 8cce63de-8fbd-4050-8422-ef99f553fcc1
 - Predecessor: orchestrator_1 (conversation 21e1df90-4b98-4fb9-8a47-3eed6d1f3a73)
 - Successor: none (direct continuation)
 
