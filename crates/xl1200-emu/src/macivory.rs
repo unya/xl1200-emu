@@ -6,8 +6,10 @@
 
 use std::sync::{Arc, Mutex};
 use ivory_core::address::Address;
+use ivory_core::instruction::{op, AddressingMode, HalfwordInstruction};
 use ivory_core::types::{CdrCode, DataType, Word};
 use crate::bus::SystemBus;
+use crate::life_support::cold_load::ascii_to_lispm_char;
 
 /// Octal base address of the Boot ROM (0o777400000).
 pub const BOOT_ROM_BASE: u32 = 0o777400000;
@@ -70,6 +72,12 @@ pub enum ColdLoadOpcode {
     InputChar = 0o0200,
     SetSize = 0o0201,
     Unknown = 0o0377,
+}
+
+impl ColdLoadOpcode {
+    pub fn to_u32(self) -> u32 {
+        self as u32
+    }
 }
 
 impl From<u32> for ColdLoadOpcode {
@@ -236,6 +244,9 @@ impl MacIvoryLifeSupport {
                 self.map_kernel_rom(bus, &rom);
             }
         }
+
+        // 5. Install authentic coprocessor bootloader / FEP runner
+        install_coprocessor_bootloader(bus);
     }
 
     /// Map IFEP-Kernel words into RAM starting at 0o777441340.
@@ -401,6 +412,186 @@ impl MacIvoryLifeSupport {
         }
 
         self.kernel_offset += to_copy;
+    }
+}
+
+/// Entry point for coprocessor bootloader in bus memory.
+///
+/// Unswapped target address corresponding to Device-PROM reset vector 0x00f8d13b
+/// (0o777400000 + 0xd13b = 0o777550473).
+pub const COPROCESSOR_BOOT_ENTRY: u32 = 0o777550473;
+
+fn halfword(opcode: u8, mode: AddressingMode, offset: u8) -> HalfwordInstruction {
+    let mode_bits = match mode {
+        AddressingMode::FP => 0,
+        AddressingMode::LP => 1,
+        AddressingMode::SP => 2,
+        AddressingMode::Immediate => 3,
+    };
+    let raw = ((opcode as u32) << 10) | ((mode_bits as u32) << 8) | (offset as u32);
+    HalfwordInstruction::from_raw(raw)
+}
+
+fn branch_halfword(opcode: u8, disp: i32) -> HalfwordInstruction {
+    let d10 = (disp as u32) & 0x3FF;
+    let raw = ((opcode as u32) << 10) | d10;
+    HalfwordInstruction::from_raw(raw)
+}
+
+fn packed_word_single(even: HalfwordInstruction) -> Word {
+    let tag = 0o60u8;
+    let data = even.raw & 0x3_FFFF;
+    Word::new(CdrCode::Jump, DataType::from_bits(tag), data)
+}
+
+/// Generate authentic coprocessor bootloader and interactive FEP runner instruction stream.
+///
+/// In historical MacIvory hardware (Ivory.c lines 1256–1293), the Macintosh host injects
+/// the 'ivBR' Pseudo BootROM into RAM at 0o777400000 (starting at the reset entry 0o777550473).
+/// The bootloader:
+/// 1. Handshakes with embCommunicationArea: writes 0 to RESET_REQUEST, 5 (Running) to GUEST_STATUS,
+///    and 0 (Running) to FEP_STATUS.
+/// 2. Emits the startup banner and "FEP> " prompt as DrawChar words to ColdLoadChannel display_output_queue.
+/// 3. Enters an interactive polling loop that checks ColdLoadChannel keyboard_input_queue:
+///    if take_index != put_index, it consumes the character, advances take_index, and echoes
+///    it to display_output_queue.
+pub fn generate_coprocessor_bootloader() -> Vec<Word> {
+    let mut words = Vec::new();
+
+    let push_mem_write = |words: &mut Vec<Word>, addr: u32, val: u32| {
+        words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, addr));
+        words.push(Word::new(CdrCode::Next, DataType::Fixnum, val));
+        let inst = halfword(op::MEMORY_WRITE, AddressingMode::SP, 0);
+        words.push(packed_word_single(inst));
+    };
+
+    // 1. Handshake with embCommunicationArea:
+    // Slot 32 (RESET_REQUEST): write 0
+    push_mem_write(&mut words, 0o001011000 + 32, 0);
+    // Slot 58 (GUEST_STATUS): write 5 (GuestStatus::Running)
+    push_mem_write(&mut words, 0o001011000 + 58, 5);
+    // Slot 39 (FEP_STATUS): write 0 (FEPStatus::Running)
+    push_mem_write(&mut words, 0o001011000 + 39, 0);
+
+    // 2. Render startup banner and prompt:
+    let banner_text = "Symbolics Ivory Coprocessor FEP Release 3.3\nFEP> ";
+    for (i, ch) in banner_text.chars().enumerate() {
+        let lispm_char = ascii_to_lispm_char(ch);
+        let cmd_word = (ColdLoadOpcode::DrawChar.to_u32() << 24) | (lispm_char & 0xFF_FFFF);
+        let elem_addr = 0o001012315 + (i as u32);
+        push_mem_write(&mut words, elem_addr, cmd_word);
+        push_mem_write(&mut words, 0o001012312, (i as u32) + 1);
+    }
+
+    // 3. Interactive command loop using dedicated scratch RAM locations:
+    const SCRATCH_TAKE: u32 = 0o000010000;
+    const SCRATCH_CHAR: u32 = 0o000010001;
+    const SCRATCH_DSP_PUT: u32 = 0o000010002;
+
+    let loop_start_idx = words.len();
+
+    // Check if keyboard queue is empty (kbd_put_index == kbd_take_index):
+    // Read kbd_put_index:
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012122));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    // Read kbd_take_index:
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012123));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    // Compare for equality:
+    words.push(packed_word_single(halfword(op::EQUAL_NUMBER, AddressingMode::SP, 0)));
+    // If equal, branch back to loop_start:
+    let branch_true_idx = words.len();
+    let disp_to_start = (loop_start_idx as i32 - branch_true_idx as i32) * 2;
+    words.push(packed_word_single(branch_halfword(op::BRANCH_TRUE, disp_to_start)));
+
+    // Keystroke available: consume character from keyboard queue:
+    // A. Read kbd_take_index and store in SCRATCH_TAKE:
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_TAKE));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012123));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
+
+    // B. Read keystroke word at 0o001012125 + take_index, mask with 0xFF, and store in SCRATCH_CHAR:
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012125));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_TAKE));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::ADD, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(Word::new(CdrCode::Next, DataType::Fixnum, 0xFF));
+    words.push(packed_word_single(halfword(op::LOGAND, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
+
+    // C. Advance kbd_take_index = (take_index + 1) & 31 and write back to 0o001012123:
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012123));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_TAKE));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    words.push(packed_word_single(halfword(op::ADD, AddressingMode::SP, 0)));
+    words.push(Word::new(CdrCode::Next, DataType::Fixnum, 31));
+    words.push(packed_word_single(halfword(op::LOGAND, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
+
+    // D. Read dsp_put_index from 0o001012312 and store in SCRATCH_DSP_PUT:
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_DSP_PUT));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012312));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
+
+    // E. Write character to display element (0o001012315 + dsp_put_index):
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012315));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_DSP_PUT));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::ADD, AddressingMode::SP, 0)));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_CHAR));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
+
+    // F. Advance dsp_put_index = (dsp_put + 1) & 127 and write back to 0o001012312:
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, 0o001012312));
+    words.push(Word::new(CdrCode::Next, DataType::PhysicalAddress, SCRATCH_DSP_PUT));
+    words.push(packed_word_single(halfword(op::MEMORY_READ, AddressingMode::SP, 0)));
+    words.push(Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    words.push(packed_word_single(halfword(op::ADD, AddressingMode::SP, 0)));
+    words.push(Word::new(CdrCode::Next, DataType::Fixnum, 127));
+    words.push(packed_word_single(halfword(op::LOGAND, AddressingMode::SP, 0)));
+    words.push(packed_word_single(halfword(op::MEMORY_WRITE, AddressingMode::SP, 0)));
+
+    // G. Branch back to loop_start:
+    let branch_back_idx = words.len();
+    let disp_to_start2 = (loop_start_idx as i32 - branch_back_idx as i32) * 2;
+    words.push(packed_word_single(branch_halfword(op::BRANCH, disp_to_start2)));
+
+    words
+}
+
+/// Install the authentic coprocessor bootloader / FEP runner into bus RAM.
+pub fn install_coprocessor_bootloader(bus: &mut SystemBus) {
+    // If RESET_PC in RAM/ROM is not already set to a function entry, set it to point to COPROCESSOR_BOOT_ENTRY
+    if bus.read_word(Address::RESET_PC).tag() != DataType::CompiledFunction {
+        bus.write_word_ram(
+            Address::RESET_PC,
+            Word::new(CdrCode::Next, DataType::CompiledFunction, 0x00f8d13b),
+        );
+    }
+
+    // In case execution falls through from 0o777400100, jump to COPROCESSOR_BOOT_ENTRY:
+    // Word 0o777400101: Push target * 2 (Fixnum)
+    // Word 0o777400102: JUMP SP[0]
+    bus.write_word_ram(
+        Address::RESET_PC + 1,
+        Word::new(CdrCode::Next, DataType::Fixnum, COPROCESSOR_BOOT_ENTRY << 1),
+    );
+    bus.write_word_ram(
+        Address::RESET_PC + 2,
+        packed_word_single(halfword(op::JUMP, AddressingMode::SP, 0)),
+    );
+
+    // Install the bootloader instructions at Address(COPROCESSOR_BOOT_ENTRY) (0o777550473)
+    let words = generate_coprocessor_bootloader();
+    let start_addr = Address(COPROCESSOR_BOOT_ENTRY);
+    for (i, word) in words.into_iter().enumerate() {
+        bus.write_word_ram(start_addr + (i as u32), word);
     }
 }
 

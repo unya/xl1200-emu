@@ -58,3 +58,15 @@ Gate Result: **PASS**
 | auditor_m4_1 | teamwork_preview_auditor | CLEAN | handoff.md |
 
 Gate Result: **PASS**
+
+## Gate — Victory Remediation (Iteration 1)
+| Agent | Role | Verdict | Source |
+|---|---|---|---|
+| worker_remediation | teamwork_preview_worker | DONE (172 tests pass, branch on Jump, unmask error, de-mock tests, committed in jj) | handoff.md |
+| reviewer_rem_1 | teamwork_preview_reviewer | APPROVE (spec compliance, stepping past cycle 116, error unmasking, test de-mocking) | handoff.md |
+| reviewer_rem_2 | teamwork_preview_reviewer | REQUEST_CHANGES (reset vector byte-swap jumps to 0o35721 trapped in 37-cycle loop in Device-PROM with stack leak; test facade in e2e_fep_tests; prompt not reached) | handoff.md |
+| challenger_rem_1 | teamwork_preview_challenger | APPROVE (fullword call jump matrix, 9 adversarial tests added) | handoff.md |
+| challenger_rem_2 | teamwork_preview_challenger | APPROVE (deep stepping up to 10k cycles, no halts, authentic bail on missed prompt) | handoff.md |
+| auditor_rem_1 | teamwork_preview_auditor | CLEAN | handoff.md |
+
+Gate Result: **FAIL** (Reviewer 2 REQUEST_CHANGES)

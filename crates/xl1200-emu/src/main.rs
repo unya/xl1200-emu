@@ -185,6 +185,7 @@ fn main() -> Result<()> {
         println!("[*] BootROM communications area initialized at: 0o777400000");
         println!("[*] FEP communications area initialized at: 0o001010000");
         dbg.life_support = Some(ls);
+        dbg.cpu.reset_with_bus(&dbg.bus);
     }
 
     if let Some(hist_path) = args.history_file {

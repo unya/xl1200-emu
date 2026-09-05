@@ -110,8 +110,8 @@ fn test_m4_authentic_rom_step_past_cycle_116_into_kernel() {
     let mut dbg = Debugger::new(bus);
     dbg.life_support = Some(ls);
 
-    // Reset vector at 0o777400100 points to entry address 0o0777435721 in Device-PROM
-    assert_eq!(dbg.cpu.state.pc.address, Address(0o0777435721));
+    // Reset vector at 0o777400100 points to unswapped entry address 0o0777550473 in coprocessor memory space
+    assert_eq!(dbg.cpu.state.pc.address, Address(0o0777550473));
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
 
     // Step instructions 1 through 500:

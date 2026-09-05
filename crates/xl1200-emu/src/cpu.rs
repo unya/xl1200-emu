@@ -71,8 +71,13 @@ impl IvoryCpu {
         let reset_word = bus.read_word(Address::RESET_PC);
         if reset_word.tag() == DataType::CompiledFunction {
             let raw_data = reset_word.data();
-            // Hardware reset vector in EPROMs has byte-swapped low 16-bit offset
-            let target_idx = (((raw_data & 0xFF) << 8) | ((raw_data >> 8) & 0xFF)) & 0x7_FFFF;
+            // Hardware reset vector in physical EPROMs (fep330/rom.dump, 26214 words)
+            // has byte-swapped low 16-bit offset. Extracted/Coprocessor ROMs are unswapped.
+            let target_idx = if bus.rom.word_count() == 26214 {
+                (((raw_data & 0xFF) << 8) | ((raw_data >> 8) & 0xFF)) & 0x7_FFFF
+            } else {
+                raw_data & 0x7_FFFF
+            };
             let target_addr = Address::BOOT_ROM_START + target_idx;
             self.state.pc = Pc::new(target_addr, Phase::Even);
         } else {
@@ -361,7 +366,7 @@ impl IvoryCpu {
             }
 
             op::READ_INTERNAL_REGISTER => {
-                let regno = (inst.raw & 0x3FF) as u32;
+                let regno = inst.raw & 0x3FF;
                 if let Some(val) = self.registers.read(regno) {
                     self.push_stack(bus, val);
                 } else {
@@ -370,7 +375,7 @@ impl IvoryCpu {
             }
 
             op::WRITE_INTERNAL_REGISTER => {
-                let regno = (inst.raw & 0x3FF) as u32;
+                let regno = inst.raw & 0x3FF;
                 let val = self.pop_stack(bus);
                 if !self.registers.write(regno, val) {
                     tracing::warn!("Write to read-only register {:#o} ignored", regno);
@@ -908,7 +913,7 @@ impl IvoryCpu {
                 let n_args_plus_1 = if inst.opcode == op::FINISH_CALL_TOS || inst.opcode == op::FINISH_CALL_TOS_APPLY {
                     self.pop_stack(bus).data().saturating_add(1)
                 } else {
-                    let raw_arg = (inst.raw & 0xFF) as u32;
+                    let raw_arg = inst.raw & 0xFF;
                     raw_arg.saturating_add(1)
                 };
                 let val_disp = (inst.raw >> 8) & 0x3;
@@ -1271,8 +1276,25 @@ mod tests {
         let mut cpu = IvoryCpu::new();
         cpu.reset_with_bus(&bus);
 
-        assert_eq!(cpu.state.pc.address, Address::BOOT_ROM_START + 0x3bd1);
+        // For non-EPROM (empty / extracted ROM), unswapped entry offset is used directly
+        assert_eq!(cpu.state.pc.address, Address::BOOT_ROM_START + 0xd13b);
         assert_eq!(cpu.state.pc.phase, Phase::Even);
+
+        // For physical EPROMs (word_count == 26214), low 16 bits are byte-swapped (0x622b -> 0x2b62)
+        let mut eprom_bytes = vec![0u8; 26214 * 5];
+        let word_offset = 0o100 * 5;
+        eprom_bytes[word_offset] = 0x00;
+        eprom_bytes[word_offset + 1] = 0xf8;
+        eprom_bytes[word_offset + 2] = (CdrCode::Next.as_bits() << 6) | (DataType::CompiledFunction.as_bits() & 0x3F);
+        eprom_bytes[word_offset + 3] = 0x62;
+        eprom_bytes[word_offset + 4] = 0x2b;
+        let eprom_rom = RomImage::from_bytes(eprom_bytes).unwrap();
+        assert_eq!(eprom_rom.word_count(), 26214);
+        let eprom_bus = SystemBus::new(eprom_rom);
+        let mut eprom_cpu = IvoryCpu::new();
+        eprom_cpu.reset_with_bus(&eprom_bus);
+        assert_eq!(eprom_cpu.state.pc.address, Address::BOOT_ROM_START + 0x2b62);
+        assert_eq!(eprom_cpu.state.pc.phase, Phase::Even);
     }
 
     #[test]

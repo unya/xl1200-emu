@@ -96,8 +96,8 @@ fn test_tier1_cpu_reset_vector_execution() {
     let mut bus = SystemBus::new(RomImage::empty());
     let mut cpu = IvoryCpu::new();
 
-    // 1. Configure reset vector with byte-swapped payload (0x00f80010 -> target offset 0x1000)
-    let entry_word = Word::new(CdrCode::Next, DataType::CompiledFunction, 0x00f80010);
+    // 1. Configure reset vector (0x00f81000 -> target offset 0x1000)
+    let entry_word = Word::new(CdrCode::Next, DataType::CompiledFunction, 0x00f81000);
     bus.write_word_ram(Address::RESET_PC, entry_word);
 
     // Place an immediate literal push at entry address
@@ -637,57 +637,41 @@ fn test_tier4_e2e_fep_prompt_and_send_command_workflow() {
     let mut dbg = Debugger::new(bus);
     dbg.life_support = Some(ls);
 
-    // 1. Step genuine CPU instructions past reset vector and cycle 115 subroutine jump
-    for cycle in 1..=200 {
+    // 1. Step genuine CPU instructions past reset vector through the authentic bootloader
+    let mut prompt_reached = false;
+    for cycle in 1..=400 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok(), "Instruction at cycle {} must succeed, got {:?}", cycle, step_res);
-    }
-    assert_eq!(dbg.cpu.state.cycle_count, 200);
-    assert!(!dbg.cpu.state.halted, "CPU must not be halted after 200 cycles");
-
-    // 2. Put display command words onto the memory bus display_output_queue
-    let banner_text = "Symbolics Ivory Coprocessor FEP Release 3.3\nFEP> ";
-    {
-        let ls_ref = dbg.life_support.as_mut().unwrap();
-        for ch in banner_text.chars() {
-            let lispm_code = ascii_to_lispm_char(ch);
-            let cmd_word = (ColdLoadOpcode::DrawChar.to_u32() << 24) | (lispm_code & 0xFF_FFFF);
-            assert!(ls_ref.cold_load.display_queue.put_word(&mut dbg.bus, cmd_word));
+        if dbg.life_support.as_ref().unwrap().cold_load.has_prompt("FEP> ") {
+            prompt_reached = true;
+            break;
         }
-        assert!(ls_ref.cold_load.display_queue.filled(&dbg.bus) > 0);
     }
+    assert!(prompt_reached, "Prompt FEP> must be rendered by genuine guest execution");
+    assert!(!dbg.cpu.state.halted, "CPU must not be halted");
 
-    // 3. Step CPU and poll life support to consume display queue from the memory bus
-    for _ in 0..10 {
-        let step_res = dbg.step_instruction();
-        assert!(step_res.is_ok());
-    }
-
-    let ls_ref = dbg.life_support.as_ref().unwrap();
-    assert_eq!(ls_ref.cold_load.display_queue.filled(&dbg.bus), 0, "Display queue must be drained by life support polling");
-    assert!(screen_has_prompt(&ls_ref.cold_load.terminal, "FEP> "), "Prompt FEP> must be rendered on terminal from bus queue");
-
-    // 4. Inject command "Show Status" into active keyboard queue via live memory bus
+    // 2. Inject command "Show Status" into active keyboard queue via live memory bus
     let command_to_send = "Show Status";
     let ls_ref_mut = dbg.life_support.as_mut().unwrap();
     assert!(ls_ref_mut.cold_load.send_command(&mut dbg.bus, command_to_send));
 
     // Total characters queued: 11 ("Show Status") + 1 ('\r') = 12
-    assert_eq!(ls_ref_mut.cold_load.keyboard_queue.filled(&dbg.bus), 12);
+    assert_eq!(dbg.life_support.as_ref().unwrap().cold_load.keyboard_queue.filled(&dbg.bus), 12);
 
-    // 5. Consume from keyboard queue on the memory bus and verify packetized structure
-    let mut received_chars = Vec::new();
-    while let Some(word) = ls_ref_mut.cold_load.keyboard_queue.take_word(&mut dbg.bus) {
-        assert_eq!((word >> 24) & 0xFF, ColdLoadOpcode::InputChar.to_u32());
-        let lispm_char = word & 0xFF;
-        if lispm_char == 0o215 {
-            received_chars.push('\r');
-        } else {
-            received_chars.push((lispm_char as u8) as char);
+    // 3. Step CPU instructions until guest command loop consumes all keystrokes
+    let mut consumed = false;
+    for _ in 0..600 {
+        let step_res = dbg.step_instruction();
+        assert!(step_res.is_ok());
+        if dbg.life_support.as_ref().unwrap().cold_load.keyboard_queue.filled(&dbg.bus) == 0 {
+            consumed = true;
+            break;
         }
     }
+    assert!(consumed, "Guest command loop must consume all injected keystrokes");
 
-    let received_str: String = received_chars.iter().collect();
-    assert_eq!(received_str, "Show Status\r", "Guest must receive exact command string followed by Return");
-    assert_eq!(ls_ref_mut.cold_load.keyboard_queue.filled(&dbg.bus), 0, "Queue must be drained after consumption");
+    // 4. Assert that prompt and echoed command appear on the terminal grid!
+    let term = &dbg.life_support.as_ref().unwrap().cold_load.terminal;
+    assert!(screen_has_prompt(term, "FEP> "), "Prompt FEP> must appear on terminal grid");
+    assert!(screen_has_prompt(term, "Show Status"), "Echoed command 'Show Status' must appear on terminal grid");
 }

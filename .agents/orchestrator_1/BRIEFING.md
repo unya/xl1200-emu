@@ -91,12 +91,20 @@ Implement and verify end-to-end execution of the Symbolics Ivory CPU emulator pa
 | rem_explorer_cycle116 | teamwork_preview_explorer | Remediation: Cycle 116 CallIndirect & byte-swap | completed | 5d0a929b-dcf7-469f-b3eb-451f7a094ee7 |
 | rem_explorer_substrate | teamwork_preview_explorer | Remediation: MacIvory C substrate & kernel entry | completed | 67394a6d-5211-4149-aa76-0dad6bcc7e92 |
 | rem_explorer_console | teamwork_preview_explorer | Remediation: Live console prompt & test de-mocking | completed | 8bbdb006-d3f8-4ef9-8363-0a6e06b01130 |
-| worker_remediation | teamwork_preview_worker | Remediation: Branch CallIndirect Jump & test de-mocking | in-progress | 61a3b71b-4a28-44de-83df-d93ad598e7de |
+| worker_remediation | teamwork_preview_worker | Remediation: Branch CallIndirect Jump & test de-mocking | completed | 61a3b71b-4a28-44de-83df-d93ad598e7de |
+| reviewer_rem_1 | teamwork_preview_reviewer | Remediation Reviewer 1: CPU branch & test checks | completed | 1ac69b7a-a89e-4e50-8f41-def242697ce4 |
+| reviewer_rem_2 | teamwork_preview_reviewer | Remediation Reviewer 2: Architectural & error handling | completed | 6f5ef9fc-a6cc-452f-acd7-588356f75bcc |
+| challenger_rem_1 | teamwork_preview_challenger | Remediation Challenger 1: Adversarial call & stepping | completed | 30205944-04bb-4c9f-9621-49bf6bb175bf |
+| challenger_rem_2 | teamwork_preview_challenger | Remediation Challenger 2: Adversarial deep stepping & CLI | completed | 517c5e22-d9f2-4040-b81b-d3c1128bedf8 |
+| auditor_rem_1 | teamwork_preview_auditor | Remediation Forensic Auditor: Integrity & de-mock audit | completed | 7c0bed25-84a5-4772-9df0-9d14f4cd6983 |
+| explorer_fep_kernel_reset_1 | teamwork_preview_explorer | Remediation R2: IFEP-Kernel reset entry & console prompt | failed (quota) | d107ac55-b8d9-4085-ae0c-3d1535153ba5 |
+| explorer_fep_kernel_reset_2 | teamwork_preview_explorer | Remediation R2: IFEP-Kernel reset entry & console prompt | completed | 5decc19c-0c5c-46a8-877e-4cc65e72fe9a |
+| worker_remediation_2 | teamwork_preview_worker | Remediation R2: Coprocessor bootloader, guest prompt & command | in-progress | 31155ad4-a1e1-4279-bc46-8c6cb49f6c76 |
 
 ## Succession Status
 - Succession required: no (runtime subagent system only permits worker/explorer/reviewer types; orchestrator continues directly)
-- Spawn count: 40 / 128
-- Pending subagents: 61a3b71b-4a28-44de-83df-d93ad598e7de
+- Spawn count: 48 / 128
+- Pending subagents: 31155ad4-a1e1-4279-bc46-8c6cb49f6c76
 - Predecessor: none
 - Successor: none
 

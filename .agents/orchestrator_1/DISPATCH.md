@@ -42,3 +42,7 @@ Remember that the Macintosh host (Motorola 68020/68030/68040) is strictly Big-En
 2. In physical Boot EPROMs, the 16-bit reset vector at word 0o100 has its low 16 bits byte-swapped on the physical bus (0x622b -> 0x2b62 in FEP 3.30).
 3. The shared memory life-support area (embCommunicationArea) and queues are written by the Mac 68k host as big-endian 32-bit words, where struct bitfields (like fep.status in embed.h) and ColdLoadChannel drawing opcodes ((Command >> 24) & 0xFF) expect the opcode in the high byte (bits 31:24).
 Keep this distinction in mind when diagnosing the MacIvory cycle 116 halt and life-support queue structures.
+
+## 2026-09-05T06:56:13Z
+
+Quota has reset. Resume execution on Remediation Round 2 (FEP Kernel reset vector & genuine guest-driven console prompt). Report current state.

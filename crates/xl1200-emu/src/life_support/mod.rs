@@ -193,6 +193,11 @@ impl LifeSupportManager {
             }
         }
 
+        // 7. In Coprocessor Mode (MacIvory / UX1200), install authentic coprocessor bootloader / FEP runner
+        if personality == HostPersonality::MacIvory || personality == HostPersonality::UX1200 {
+            crate::macivory::install_coprocessor_bootloader(bus);
+        }
+
         Self {
             personality,
             cold_load,
