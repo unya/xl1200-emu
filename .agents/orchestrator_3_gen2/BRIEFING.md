@@ -75,17 +75,21 @@ Orchestrate Milestone 4 completion & verification, Milestone 5 E2E acceptance, a
 | challenger_m4_1_r3 | teamwork_preview_challenger | Milestone 4 Final Quality Gate Challenger 1 | completed | e949e346-c9f5-4846-96c8-9d174acc1fc5 |
 | challenger_m4_2_r3 | teamwork_preview_challenger | Milestone 4 Final Quality Gate Challenger 2 | completed | 10b28189-3698-49e1-95f6-7fa263d563b4 |
 | auditor_m4_1_r3 | teamwork_preview_auditor | Milestone 4 Final Quality Gate Forensic Auditor | completed | 10783bad-6903-4d61-b150-bbccfa0e242f |
-| worker_m5_acceptance | teamwork_preview_worker | Milestone 5 E2E Acceptance & Worklog/Todos Finalization | in-progress | 2ef1a1ab-33a0-4cb8-b60d-8ae8daf3a0f8 |
+| worker_m5_acceptance | teamwork_preview_worker | Milestone 5 E2E Acceptance & Worklog/Todos Finalization | completed | 2ef1a1ab-33a0-4cb8-b60d-8ae8daf3a0f8 |
+| explorer_v4_1 | teamwork_preview_explorer | Remediation: Cycle 22 CallIndirect & MonitorForward | completed | 6ba7abe8-7c77-433e-8972-b1ba9d990b12 |
+| explorer_v4_2 | teamwork_preview_explorer | Remediation: 50k Cycles Continuous Stepping & HW Probing | completed | 51c816c0-1560-4d7d-a8b3-54d74d1bbfb2 |
+| explorer_v4_3 | teamwork_preview_explorer | Remediation: Test Integrity & Facade Loop Replacement | completed | 383abf67-76e7-4411-a47c-9e0f09be6802 |
+| worker_v4_remediation | teamwork_preview_worker | Remediation: Fix Probe Dispatch, Continuous 50k Stepping, Test Suite | in-progress | 12f38072-b19e-4bbe-96d0-f9b43a9f760b |
 
 ## Succession Status
-- Succession required: no (orchestrator type is singleton top-level in this environment; managing all milestones directly; current subagent quota: 22/128)
-- Spawn count: 22 / 128
-- Pending subagents: 2ef1a1ab
+- Succession required: no (orchestrator type is singleton top-level in this environment; managing Victory Audit Remediation directly)
+- Spawn count: 26 / 128
+- Pending subagents: 12f38072
 - Predecessor: orchestrator_3
 - Successor: none
 
 ## Active Timers
-- Heartbeat cron: ce1dbf96-c38f-492e-ac31-e7ef06be792d/task-312
+- Heartbeat cron: ce1dbf96-c38f-492e-ac31-e7ef06be792d/task-416
 - Safety timer: none
 
 ## Artifact Index

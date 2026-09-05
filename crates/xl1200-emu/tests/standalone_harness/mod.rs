@@ -449,6 +449,7 @@ impl KernelPackage {
 // F5: ivory-disk CLI Subcommand Model
 // ============================================================================
 
+#[derive(Debug)]
 pub struct VirtualDisk {
     pub geometry: DiskGeometry,
     pub label: DiskLabel,
@@ -511,6 +512,15 @@ impl VirtualDisk {
     pub fn read_sector(&self, dpn: u32) -> Option<&[u8; SECTOR_BYTES]> {
         self.blocks.get(&dpn)
     }
+}
+
+impl xl1200_emu::hw::ScsiBlockDevice for VirtualDisk {
+    fn read_sector(&self, dpn: u32) -> Option<[u8; xl1200_emu::hw::SECTOR_BYTES]> {
+        self.blocks.get(&dpn).copied()
+    }
+}
+
+impl VirtualDisk {
 
     pub fn verify_filesystem(&self) -> Result<(), String> {
         // 1. Verify block 0 is LABL

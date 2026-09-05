@@ -40,7 +40,7 @@ pub use ibus::{ibus_bits, MerlinIBusCsr, MERLIN_IBUS_CSR_ADDR};
 pub use scsi_wd33c93::{
     asr, cdb_opcode, scsi_cmd, scsi_status, MemoryBlockDevice, RawImageBlockDevice,
     ScsiBlockDevice, Wd33c93Controller, MERLIN_INT_ACK_ADDR, MERLIN_SCSI_DMA_ADDR, SECTOR_BYTES,
-    SECTOR_IVORY_WORDS, SECTOR_WORDS32, WD33C93_SASR_ADDR, WD33C93_SCMD_ADDR,
+    SECTOR_IVORY_WORDS, SECTOR_WORDS32, WD33C93_PROBE_ADDR, WD33C93_SASR_ADDR, WD33C93_SCMD_ADDR,
 };
 pub use symbolics_keyboard::{
     HostKey, SymbolicsKeyMapper, SymbolicsKeyboardMatrix, KEYBOARD_MATRIX_BITS,
@@ -103,10 +103,16 @@ impl HardwareManager {
     /// Discrete peripheral registers take precedence, followed by the video framebuffer.
     #[inline]
     pub fn is_hardware_address(&self, pma: u32) -> bool {
+        let pma = if (pma & 0xFFFF_0000) == 0x8400_0000 {
+            0x0088_0000 | (pma & 0xFFFF)
+        } else {
+            pma
+        };
         matches!(
             pma,
             WD33C93_SASR_ADDR
                 | WD33C93_SCMD_ADDR
+                | WD33C93_PROBE_ADDR
                 | MERLIN_SCSI_DMA_ADDR
                 | MERLIN_INT_ACK_ADDR
                 | MERLIN_IBUS_CSR_ADDR
@@ -129,8 +135,13 @@ impl HardwareManager {
 
     /// Read a 40-bit word from a motherboard hardware register at physical PMA.
     pub fn read_word(&self, pma: u32) -> Option<Word> {
+        let pma = if (pma & 0xFFFF_0000) == 0x8400_0000 {
+            0x0088_0000 | (pma & 0xFFFF)
+        } else {
+            pma
+        };
         match pma {
-            WD33C93_SASR_ADDR => {
+            WD33C93_SASR_ADDR | WD33C93_PROBE_ADDR => {
                 let asr = self.scsi.borrow().read_sasr();
                 Some(Word::new(CdrCode::Next, DataType::Fixnum, asr as u32))
             }
@@ -190,8 +201,13 @@ impl HardwareManager {
 
     /// Write a 40-bit word to a motherboard hardware register at physical PMA.
     pub fn write_word(&self, pma: u32, word: Word, ram: &mut HashMap<u32, Word>) -> bool {
+        let pma = if (pma & 0xFFFF_0000) == 0x8400_0000 {
+            0x0088_0000 | (pma & 0xFFFF)
+        } else {
+            pma
+        };
         match pma {
-            WD33C93_SASR_ADDR => {
+            WD33C93_SASR_ADDR | WD33C93_PROBE_ADDR => {
                 self.scsi.borrow_mut().write_sasr((word.data() & 0x1F) as u8);
                 true
             }

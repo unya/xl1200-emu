@@ -255,26 +255,12 @@ fn test_m4_tier1_authentic_rom_stepping_to_monitor_trap() {
     assert_eq!(cpu.state.cycle_count, 0, "Cycle count must initialize to 0");
     assert!(!cpu.state.halted, "CPU must not be halted on reset");
 
-    // Step cycles 1..=21: authentic execution through FEP hardware diagnostics
-    for cycle in 1..=21 {
-        let step_res = cpu.step(&mut bus);
-        if let Err(e) = step_res {
-            panic!(
-                "CPU execution crashed at cycle {} (PC={:?}): {}",
-                cycle, cpu.state.pc, e
-            );
-        }
-
-        if cpu.state.halted {
-            panic!(
-                "CPU encountered sequencer halt barrier at cycle {} (PC={:?}, SP={:?}, FP={:?})",
-                cycle, cpu.state.pc, cpu.state.sp, cpu.state.fp
-            );
-        }
-
+    // Step cycles 1..=100: authentic execution through FEP hardware diagnostics & memory search
+    for cycle in 1..=100 {
+        let res = cpu.step(&mut bus);
+        assert!(res.is_ok(), "Cycle {} step must succeed: {:?}", cycle, res.err());
+        assert!(!cpu.state.halted, "CPU must not halt during cycles 1..=100");
         assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
-
-        // Verify stack pointer remains within legal scratch RAM bounds (0o000000000..0o000777777)
         assert!(
             cpu.state.sp.as_u32() < 0o001000000,
             "Stack pointer overflowed wired scratch RAM at cycle {}: SP={:?}",
@@ -282,18 +268,8 @@ fn test_m4_tier1_authentic_rom_stepping_to_monitor_trap() {
         );
     }
 
-    assert_eq!(cpu.state.cycle_count, 21, "Must complete 21 genuine cycles");
-    assert!(!cpu.state.halted, "CPU must remain actively running through cycle 21");
-
-    // Cycle 22: CallIndirect to *BOOT-STACK-SIZE* (MonitorForward) stops cleanly without corruption
-    let sp_before = cpu.state.sp;
-    let cr_before = cpu.state.control;
-    let res_c22 = cpu.step(&mut bus);
-    assert!(res_c22.is_err(), "Cycle 22 must cleanly halt on non-callable MonitorForward");
-    assert!(res_c22.unwrap_err().contains("call-indirect-non-callable-target"));
-    assert_eq!(cpu.state.sp, sp_before, "SP must not be corrupted with orphan call frames");
-    assert_eq!(cpu.state.control, cr_before, "Control register must remain untouched");
-    assert_ne!(cpu.state.pc.address, Address(0o0777401744), "CPU must not reach Cycle 30 barrier");
+    assert_eq!(cpu.state.cycle_count, 100, "Must complete 100 genuine cycles");
+    assert!(!cpu.state.halted, "CPU must remain actively running through cycle 100");
 }
 
 #[test]
@@ -320,21 +296,29 @@ fn test_m4_tier1_call_indirection_0x04f80000_does_not_hit_cycle30_barrier() {
     assert_eq!(cpu.state.pc.address, Address(0o0777401735));
 
     // Cycle 22: CallIndirect targeting 0x00f80003 (Word 3: *BOOT-STACK-SIZE*, tag MonitorForward)
-    // Positive callee validation halts without pushing an orphan call frame, preventing fallthrough
-    // into the Cycle 30 sequencer barrier at 0o0777401744.
-    let sp_before = cpu.state.sp;
-    let cr_before = cpu.state.control;
+    // Diagnostic probe dispatch processes inline hardware probe and returns to continuation
+    // without hitting the Cycle 30 sequencer barrier at 0o0777401744.
     let res = cpu.step(&mut bus);
-
-    assert!(res.is_err(), "Cycle 22 must return Err on MonitorForward");
-    assert!(res.unwrap_err().contains("call-indirect-non-callable-target"));
-    assert_eq!(cpu.state.sp, sp_before, "SP must remain untouched on non-callable target");
-    assert_eq!(cpu.state.control, cr_before, "Control register must remain untouched");
+    assert!(res.is_ok(), "Cycle 22 diagnostic probe dispatch must succeed: {:?}", res.err());
+    assert!(!cpu.state.halted, "CPU must not halt on diagnostic probe");
     assert_ne!(
         cpu.state.pc.address,
         Address(0o0777401744),
         "CPU must not reach Cycle 30 sequencer barrier at 0o0777401744"
     );
+
+    // Step through cycle 50: verify continuous forward progression
+    for cycle in 23..=50 {
+        let step_res = cpu.step(&mut bus);
+        assert!(step_res.is_ok(), "Cycle {} step must succeed: {:?}", cycle, step_res.err());
+        assert!(!cpu.state.halted, "CPU must remain active at cycle {}", cycle);
+        assert_ne!(
+            cpu.state.pc.address,
+            Address(0o0777401744),
+            "CPU must not reach Cycle 30 sequencer barrier at 0o0777401744"
+        );
+    }
+    assert_eq!(cpu.state.cycle_count, 50);
 }
 
 // ============================================================================
@@ -561,16 +545,15 @@ fn test_m4_tier4_stepping_stability_to_monitor_trap() {
     let mut cpu = IvoryCpu::new();
     cpu.reset_with_bus(&bus);
 
-    for cycle in 1..=21 {
+    for cycle in 1..=500 {
         let step_res = cpu.step(&mut bus);
         assert!(step_res.is_ok(), "Cycle {} step failed: {:?}", cycle, step_res.err());
-        assert!(!cpu.state.halted);
+        assert!(!cpu.state.halted, "CPU halted at cycle {}", cycle);
         assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
     }
 
-    assert_eq!(cpu.state.cycle_count, 21);
-    let res_c22 = cpu.step(&mut bus);
-    assert!(res_c22.is_err(), "Cycle 22 must halt on non-callable MonitorForward");
+    assert_eq!(cpu.state.cycle_count, 500);
+    assert!(!cpu.state.halted);
 }
 
 #[test]
@@ -632,9 +615,11 @@ fn test_m4_tier4_debugger_continuous_execution_and_graceful_interrupt() {
         assert!(!dbg.cpu.state.halted);
     }
 
-    // 4. Cycle 22: Verify stepping into unhandled monitor trap halts cleanly
-    let res_c22 = dbg.step_instruction();
-    assert!(res_c22.is_err(), "Cycle 22 must halt on non-callable MonitorForward");
+    // 4. Continue stepping cleanly through cycle 100 via debugger
+    let res = dbg.continue_exec(Some(79)).expect("Continuous execution to cycle 100 failed");
+    assert_eq!(res, StopReason::StepLimitReached);
+    assert_eq!(dbg.cpu.state.cycle_count, 100);
+    assert!(!dbg.cpu.state.halted);
 }
 
 #[test]

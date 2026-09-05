@@ -579,21 +579,21 @@ fn test_challenge5_authentic_fep330_stepping_and_register_integrity() {
     assert_eq!(cpu.state.pc.address, Address(0o0777401735));
 
     // At Cycle 22, CallIndirect calls 0x00f80003 (Word 3 *BOOT-STACK-SIZE*, tag MonitorForward)
-    // Positive callee validation halts cleanly without pushing orphan frames or corrupting SP/CR
-    let sp_before_c22 = cpu.state.sp;
-    let cr_before_c22 = cpu.state.control;
+    // Diagnostic probe dispatch processes probe and returns to continuation
     let step_res_c22 = cpu.step(&mut bus);
     assert!(
-        step_res_c22.is_err(),
-        "Cycle 22 CallIndirect to MonitorForward must return Err"
+        step_res_c22.is_ok(),
+        "Cycle 22 CallIndirect to diagnostic probe must succeed: {:?}",
+        step_res_c22.err()
     );
-    assert!(
-        step_res_c22.unwrap_err().contains("call-indirect-non-callable-target"),
-        "Error message must specify non-callable target"
-    );
-    assert_eq!(cpu.state.sp, sp_before_c22, "SP must remain untouched on non-callable target");
-    assert_eq!(cpu.state.control, cr_before_c22, "Control register must remain untouched");
-    assert_eq!(cpu.state.pc.address, Address(0o0777401735), "PC must not advance into barrier");
+    assert!(!cpu.state.halted, "CPU must remain active at cycle 22");
+
+    for cycle in 23..=100 {
+        let res = cpu.step(&mut bus);
+        assert!(res.is_ok(), "Cycle {} failed: {:?}", cycle, res.err());
+        assert!(!cpu.state.halted, "CPU halted at cycle {}", cycle);
+    }
+    assert_eq!(cpu.state.cycle_count, 100);
 }
 
 #[test]

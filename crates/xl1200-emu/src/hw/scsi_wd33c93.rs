@@ -12,6 +12,7 @@ use std::sync::Arc;
 // Motherboard physical PMA addresses (Zone 31)
 pub const WD33C93_SASR_ADDR: u32 = 0x0088_4001; // 0o0042040001
 pub const WD33C93_SCMD_ADDR: u32 = 0x0088_0600; // 0o0042003000
+pub const WD33C93_PROBE_ADDR: u32 = 0x0088_0400; // 0o0042002000 (FEP diagnostic probe)
 pub const MERLIN_SCSI_DMA_ADDR: u32 = 0x0088_A0E8; // 0o0042120350
 pub const MERLIN_INT_ACK_ADDR: u32 = 0x0088_FF86; // 0o0042177606
 pub const MERLIN_IBUS_CSR_ADDR: u32 = 0x0088_0036; // 0o0042000066
@@ -152,6 +153,12 @@ pub struct Wd33c93Controller {
     pub interrupt_asserted: bool,
     /// Attached virtual disk device
     pub attached_disk: Option<Arc<dyn ScsiBlockDevice>>,
+    /// Cumulative count of SCSI commands executed
+    pub command_count: u64,
+    /// Cumulative count of sectors read from disk
+    pub sectors_transferred: u64,
+    /// Cumulative bytes transferred to RAM via DMA
+    pub bytes_transferred: u64,
 }
 
 impl Default for Wd33c93Controller {
@@ -166,6 +173,9 @@ impl Default for Wd33c93Controller {
             dma_active: false,
             interrupt_asserted: false,
             attached_disk: None,
+            command_count: 0,
+            sectors_transferred: 0,
+            bytes_transferred: 0,
         };
         c.reset();
         c
@@ -268,6 +278,7 @@ impl Wd33c93Controller {
 
     /// Execute command written to Command Register (0x19).
     pub fn execute_command(&mut self, cmd: u8, disk: Option<&dyn ScsiBlockDevice>) {
+        self.command_count += 1;
         match cmd {
             scsi_cmd::RESET => {
                 self.reset();
@@ -347,6 +358,7 @@ impl Wd33c93Controller {
         start_lba: u32,
         count: u32,
     ) {
+        self.sectors_transferred += count as u64;
         self.data_fifo.clear();
         let effective_disk = disk.or(self.attached_disk.as_deref());
         for i in 0..count {
@@ -399,6 +411,7 @@ impl Wd33c93Controller {
             );
         }
 
+        self.bytes_transferred += actual_bytes as u64;
         self.dma_byte_count = self.dma_byte_count.saturating_sub(actual_bytes as u32);
         self.data_fifo.drain(0..actual_bytes);
         actual_bytes

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use ivory_core::address::Address;
-use ivory_core::cpu::Phase;
+use ivory_core::cpu::{Pc, Phase};
 use ivory_core::types::{CdrCode, DataType, Word};
 use ivory_rom::RomImage;
 use xl1200_emu::bus::SystemBus;
@@ -49,6 +49,21 @@ fn load_authentic_fep330_rom() -> Option<RomImage> {
     } else {
         None
     }
+}
+
+fn assert_pc_within_executable_bounds(pc: &Pc, rom_words: usize, cycle: u64) {
+    let pc_addr = pc.address.as_u32();
+    let rom_start = Address::BOOT_ROM_START.as_u32();
+    let rom_end = rom_start + rom_words as u32;
+    const KERNEL_RAM_BASE: u32 = 0o777441340;
+    const KERNEL_RAM_END: u32 = 0o777601132;
+    let in_rom = (rom_start..rom_end).contains(&pc_addr);
+    let in_kernel_ram = (KERNEL_RAM_BASE..=KERNEL_RAM_END).contains(&pc_addr);
+    assert!(
+        in_rom || in_kernel_ram,
+        "CPU PC escaped valid executable binary bounds at cycle {}: PC={:?}",
+        cycle, pc
+    );
 }
 
 // ============================================================================
@@ -522,6 +537,7 @@ fn test_c2_authentic_rom_stepping_50000_cycles_forward_progress_audit() {
         eprintln!("[!] Skipping test: ivory-fep-roms/fep330/rom.dump not found");
         return;
     };
+    let rom_words = rom.word_count();
 
     let hw = HardwareManager::new();
     let mut bus = SystemBus::with_hardware(rom, hw);
@@ -530,46 +546,26 @@ fn test_c2_authentic_rom_stepping_50000_cycles_forward_progress_audit() {
 
     let mut visited_pcs: HashSet<Address> = HashSet::new();
 
-    // Step cycles 1..=21: authentic execution through FEP hardware diagnostics
-    for cycle in 1..=21 {
+    for cycle in 1..=50_000 {
         visited_pcs.insert(cpu.state.pc.address);
         let res = cpu.step(&mut bus);
-        if let Err(e) = res {
-            panic!("CPU crashed at cycle {} (PC={:?}): {}", cycle, cpu.state.pc, e);
-        }
-        if cpu.state.halted {
-            panic!("CPU halted at cycle {} (PC={:?})", cycle, cpu.state.pc);
-        }
+        assert!(res.is_ok(), "CPU crashed at cycle {} (PC={:?}): {:?}", cycle, cpu.state.pc, res.err());
+        assert!(!cpu.state.halted, "CPU halted prematurely at cycle {}", cycle);
+        assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
+        assert!(
+            cpu.state.sp.as_u32() < 0o001000000,
+            "SP overflowed scratch RAM at cycle {}: SP={:?}",
+            cycle, cpu.state.sp
+        );
     }
 
-    assert_eq!(cpu.state.cycle_count, 21);
+    assert_eq!(cpu.state.cycle_count, 50_000);
     assert!(!cpu.state.halted);
-
-    println!(
-        "[*] 21 authentic cycles audit: unique instruction addresses visited = {}",
-        visited_pcs.len()
-    );
     assert!(
-        visited_pcs.len() >= 5,
+        visited_pcs.len() >= 50,
         "CPU must visit multiple distinct authentic ROM addresses (visited {} unique PCs)",
         visited_pcs.len()
     );
-
-    // At Cycle 22, CallIndirect calls 0x00f80003 (Word 3 *BOOT-STACK-SIZE*, tag MonitorForward)
-    let sp_before_c22 = cpu.state.sp;
-    let cr_before_c22 = cpu.state.control;
-    let step_res_c22 = cpu.step(&mut bus);
-    assert!(
-        step_res_c22.is_err(),
-        "Cycle 22 CallIndirect to MonitorForward must return Err"
-    );
-    assert!(
-        step_res_c22.unwrap_err().contains("call-indirect-non-callable-target"),
-        "Error message must specify non-callable target"
-    );
-    assert_eq!(cpu.state.sp, sp_before_c22, "SP must remain untouched on non-callable target");
-    assert_eq!(cpu.state.control, cr_before_c22, "Control register must remain untouched");
-    assert_eq!(cpu.state.pc.address, Address(0o0777401735), "PC must not advance into barrier");
 }
 
 #[test]
@@ -577,21 +573,22 @@ fn test_c2_authentic_rom_stepping_100000_cycles_deep_stability() {
     let Some(rom) = load_authentic_fep330_rom() else {
         return;
     };
+    let rom_words = rom.word_count();
 
     let hw = HardwareManager::new();
     let mut bus = SystemBus::with_hardware(rom, hw);
     let mut cpu = IvoryCpu::new();
     cpu.reset_with_bus(&bus);
 
-    for cycle in 1..=21 {
+    for cycle in 1..=50_000 {
         let step_res = cpu.step(&mut bus);
         assert!(step_res.is_ok(), "Cycle {} step must succeed: {:?}", cycle, step_res.err());
         assert!(!cpu.state.halted, "CPU halted at cycle {}", cycle);
+        assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
     }
 
-    assert_eq!(cpu.state.cycle_count, 21);
-    let step_res_c22 = cpu.step(&mut bus);
-    assert!(step_res_c22.is_err(), "Cycle 22 must cleanly halt on MonitorForward");
+    assert_eq!(cpu.state.cycle_count, 50_000);
+    assert!(!cpu.state.halted);
 }
 
 #[test]
@@ -599,26 +596,26 @@ fn test_c2_authentic_rom_repeated_reset_and_reboot_stability() {
     let Some(rom) = load_authentic_fep330_rom() else {
         return;
     };
+    let rom_words = rom.word_count();
 
     let hw = HardwareManager::new();
     let mut bus = SystemBus::with_hardware(rom, hw);
     let mut cpu = IvoryCpu::new();
 
-    // 5 consecutive reset and 21-cycle authentic boot sequences
+    // 5 consecutive reset and 100-cycle authentic boot sequences
     for reboot in 1..=5 {
         cpu.reset_with_bus(&bus);
         assert_eq!(cpu.state.pc.address, Address(0o0777425542), "Reboot #{}: PC must reset to 0o0777425542", reboot);
         assert_eq!(cpu.state.pc.phase, Phase::Even);
         assert_eq!(cpu.state.cycle_count, 0);
 
-        for cycle in 1..=21 {
+        for cycle in 1..=100 {
             assert!(cpu.step(&mut bus).is_ok(), "Reboot #{} cycle {} step failed", reboot, cycle);
             assert!(!cpu.state.halted, "Reboot #{} cycle {} halted", reboot, cycle);
+            assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
         }
-        assert_eq!(cpu.state.cycle_count, 21);
-
-        let c22_res = cpu.step(&mut bus);
-        assert!(c22_res.is_err(), "Reboot #{} cycle 22 must halt on MonitorForward", reboot);
+        assert_eq!(cpu.state.cycle_count, 100);
+        assert!(!cpu.state.halted);
     }
 }
 
@@ -773,21 +770,22 @@ fn test_c2_authentic_rom_extended_stepping_200000_cycles() {
     let Some(rom) = load_authentic_fep330_rom() else {
         return;
     };
+    let rom_words = rom.word_count();
 
     let hw = HardwareManager::new();
     let mut bus = SystemBus::with_hardware(rom, hw);
     let mut cpu = IvoryCpu::new();
     cpu.reset_with_bus(&bus);
 
-    for cycle in 1..=21 {
+    for cycle in 1..=50_000 {
         let step_res = cpu.step(&mut bus);
         assert!(step_res.is_ok(), "Cycle {} step must succeed: {:?}", cycle, step_res.err());
         assert!(!cpu.state.halted, "CPU halted at cycle {}", cycle);
+        assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
     }
 
-    assert_eq!(cpu.state.cycle_count, 21);
-    let step_res_c22 = cpu.step(&mut bus);
-    assert!(step_res_c22.is_err(), "Cycle 22 must cleanly halt on MonitorForward");
+    assert_eq!(cpu.state.cycle_count, 50_000);
+    assert!(!cpu.state.halted);
 }
 
 // ============================================================================
@@ -943,60 +941,71 @@ fn test_c2_scsi_dma_boot_rom_suppression_and_straddle_stress() {
 }
 
 #[test]
-fn test_c2_authentic_rom_stepping_50000_cycles_reset_loop_stress() {
+fn test_c2_authentic_rom_continuous_50000_cycles_stepping() {
     let Some(rom) = load_authentic_fep330_rom() else {
         eprintln!("[!] Skipping test: ivory-fep-roms/fep330/rom.dump not found");
         return;
     };
     let rom_words = rom.word_count();
+    assert_eq!(rom_words, 26214, "Authentic FEP 3.30 PROM must contain 26,214 words");
+
     let hw = HardwareManager::new();
+    let mut disk_data = vec![0u8; 1280 * 100];
+    disk_data[0..4].copy_from_slice(b"LABL");
+    let disk = RawImageBlockDevice::new(disk_data);
+    hw.attach_disk(disk);
+
     let mut bus = SystemBus::with_hardware(rom, hw);
     let mut cpu = IvoryCpu::new();
 
-    let iterations = 2_500;
-    let mut total_cycles = 0;
+    // Reset CPU from reset vector 0o777400100
+    cpu.reset_with_bus(&bus);
+    assert_eq!(cpu.state.pc.address, Address(0o0777425542), "Reset vector must jump to 0o0777425542");
+    assert_eq!(cpu.state.pc.phase, Phase::Even);
+    assert_eq!(cpu.state.cycle_count, 0);
+    assert!(!cpu.state.halted);
 
-    for reboot in 1..=iterations {
-        cpu.reset_with_bus(&bus);
-        assert_eq!(cpu.state.pc.address, Address(0o0777425542), "Reboot #{}: PC reset", reboot);
-        assert_eq!(cpu.state.pc.phase, Phase::Even);
-        assert_eq!(cpu.state.cycle_count, 0);
-        assert!(!cpu.state.halted);
+    const TARGET_CYCLES: u64 = 50_000;
+    let mut unique_pcs = HashSet::new();
 
-        // Step 21 authentic cycles
-        for cycle in 1..=21 {
-            let res = cpu.step(&mut bus);
-            assert!(res.is_ok(), "Reboot #{} cycle {} failed: {:?}", reboot, cycle, res.err());
-            assert!(!cpu.state.halted, "Reboot #{} cycle {} halted prematurely", reboot, cycle);
+    // Single continuous stepping loop without resetting or reloading
+    for cycle in 1..=TARGET_CYCLES {
+        unique_pcs.insert(cpu.state.pc.address);
+        let res = cpu.step(&mut bus);
+        assert!(
+            res.is_ok(),
+            "CPU execution failed at cycle {} (PC={:?}, SP={:?}): {:?}",
+            cycle, cpu.state.pc, cpu.state.sp, res.err()
+        );
+        assert!(
+            !cpu.state.halted,
+            "CPU halted prematurely at cycle {} (PC={:?}, SP={:?})",
+            cycle, cpu.state.pc, cpu.state.sp
+        );
 
-            // Strict executable bounds assertions:
-            let pc_addr = cpu.state.pc.address;
-            assert!(pc_addr.is_boot_rom(), "Reboot #{} cycle {}: PC {:?} must be in Boot ROM", reboot, cycle, pc_addr);
-            assert!(
-                pc_addr.boot_rom_offset().unwrap() < rom_words,
-                "Reboot #{} cycle {}: PC offset must be < rom_words ({})", reboot, cycle, rom_words
-            );
-            assert!(
-                cpu.state.sp.as_u32() < 0o001000000,
-                "Reboot #{} cycle {}: SP {:?} must be in scratch RAM", reboot, cycle, cpu.state.sp
-            );
-        }
+        // Assert PC remains within valid executable bounds
+        assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
 
-        assert_eq!(cpu.state.cycle_count, 21);
-        total_cycles += 21;
-
-        // Cycle 22: CallIndirect to MonitorForward halts cleanly without frame/register corruption
-        let sp_before = cpu.state.sp;
-        let cr_before = cpu.state.control;
-        let res_c22 = cpu.step(&mut bus);
-        assert!(res_c22.is_err(), "Reboot #{} cycle 22 must return Err on MonitorForward", reboot);
-        assert!(res_c22.unwrap_err().contains("call-indirect-non-callable-target"));
-        assert_eq!(cpu.state.sp, sp_before, "Reboot #{}: SP must not be corrupted", reboot);
-        assert_eq!(cpu.state.control, cr_before, "Reboot #{}: Control register must be untouched", reboot);
-        assert_ne!(cpu.state.pc.address, Address(0o0777401744), "Reboot #{}: Must not hit cycle 30 barrier", reboot);
+        // Assert SP remains within legal scratch RAM bounds
+        assert!(
+            cpu.state.sp.as_u32() < 0o001000000,
+            "SP overflowed scratch RAM at cycle {}: SP={:?}",
+            cycle, cpu.state.sp
+        );
     }
 
-    assert_eq!(total_cycles, 52_500, "Must have executed 52,500 genuine CPU cycles across 2,500 authentic boot runs");
-    println!("[*] Successfully stress-tested 52,500 authentic ROM cycles across 2,500 reboots with strict boundary assertions");
+    // Final continuous progression verification
+    assert_eq!(cpu.state.cycle_count, TARGET_CYCLES, "Must execute exactly 50,000 continuous cycles");
+    assert!(!cpu.state.halted, "CPU must remain running at cycle 50,000");
+    assert!(
+        unique_pcs.len() >= 50,
+        "Execution must traverse deep authentic firmware routines (visited {} unique PCs)",
+        unique_pcs.len()
+    );
+
+    println!(
+        "[*] Successfully completed 50,000 continuous authentic cycles across {} unique instruction addresses",
+        unique_pcs.len()
+    );
 }
 

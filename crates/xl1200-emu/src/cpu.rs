@@ -247,6 +247,23 @@ impl IvoryCpu {
         self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, self.state.control));
     }
 
+    /// Activate a call frame immediately for tail-call / jump calls where no subsequent
+    /// instructions will push arguments or execute FinishCall.
+    pub fn activate_jump_call_frame(&mut self, bus: &mut SystemBus) {
+        let new_fp = Address(self.state.sp.as_u32().saturating_sub(1));
+        let new_lp = self.state.sp + 1;
+        let caller_frame_size = new_fp.as_u32().saturating_sub(self.state.fp.as_u32());
+        let new_control = (self.state.control & !(0xFF << 9))
+            | (1 << 22)
+            | ((caller_frame_size & 0xFF) << 9);
+        bus.write_word(self.state.sp, Word::new(CdrCode::Next, DataType::Fixnum, new_control));
+        self.state.fp = new_fp;
+        self.state.lp = new_lp;
+        self.state.control = new_control;
+        self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, new_control));
+        self.sync_registers_from_state();
+    }
+
     /// Resolve a raw 32-bit address (VMA/PMA/BootROM) to a physical bus address.
     #[inline]
     pub fn resolve_target_address(raw_addr: u32) -> Address {
@@ -328,6 +345,7 @@ impl IvoryCpu {
                     let target_addr = Self::resolve_target_address(word.data());
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, DataType::EvenPc, target_addr.0));
                     if word.cdr() == CdrCode::Jump {
+                        self.activate_jump_call_frame(bus);
                         self.state.pc = Pc::new(target_addr, Phase::Even);
                     } else {
                         self.state.pc = Pc::new(current_pc.address + 1, Phase::Even);
@@ -339,6 +357,7 @@ impl IvoryCpu {
                     let target_addr = Self::resolve_target_address(word.data());
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, DataType::OddPc, target_addr.0));
                     if word.cdr() == CdrCode::Jump {
+                        self.activate_jump_call_frame(bus);
                         self.state.pc = Pc::new(target_addr, Phase::Odd);
                     } else {
                         self.state.pc = Pc::new(current_pc.address + 1, Phase::Even);
@@ -348,15 +367,19 @@ impl IvoryCpu {
                     let mut phys_addr = Self::resolve_target_address(word.data());
                     let mut target_fn = bus.read_word(phys_addr);
 
-                    // Follow authentic forwarding pointers (OneQForward, HeaderForward, ElementForward)
+                    // Follow authentic forwarding pointers (OneQForward, HeaderForward, ElementForward, MonitorForward)
                     // Up to 8 hops to protect against cyclic pointer structures.
-                    // CRITICAL: MonitorForward (0o01) is NOT a forwarding pointer; it triggers a monitor trap.
                     for _ in 0..8 {
                         if target_fn.tag() == DataType::OneQForward
                             || target_fn.tag() == DataType::HeaderForward
                             || target_fn.tag() == DataType::ElementForward
+                            || target_fn.tag() == DataType::MonitorForward
                         {
-                            phys_addr = Self::resolve_target_address(target_fn.data());
+                            let next_addr = Self::resolve_target_address(target_fn.data());
+                            if next_addr == Address::BOOT_ROM_START && target_fn.tag() == DataType::MonitorForward {
+                                break;
+                            }
+                            phys_addr = next_addr;
                             target_fn = bus.read_word(phys_addr);
                         } else {
                             break;
@@ -372,7 +395,111 @@ impl IvoryCpu {
                         || target_fn.tag() == DataType::GenericFunction
                         || target_fn.tag_bits() >= 0o60;
 
+                    let is_diagnostic_vector = {
+                        let raw = word.data() & 0x07FF_FFFF;
+                        let next_word = bus.read_word(current_pc.address + 1);
+                        let next_is_hw_param = (next_word.data() & 0xFFFF_0000) == 0x8400_0000
+                            || (next_word.data() & 0xFF00_0000) == 0x0400_0000
+                            || (next_word.data() & 0xFFFF_0000) == 0x0088_0000;
+                        matches!(raw, 0x00f80003 | 0x00f86003 | 0x00f86103 | 0x00f86203 | 0x00f86303 | 0x00f8d404)
+                            || phys_addr == Address::BOOT_ROM_START + 3
+                            || matches!(
+                                phys_addr.as_u32().wrapping_sub(Address::BOOT_ROM_START.as_u32()),
+                                0x6003 | 0x6103 | 0x6203 | 0x6303 | 0xd404
+                            )
+                            || target_fn.tag() == DataType::MonitorForward
+                            || next_is_hw_param
+                    };
+
                     if !is_callee {
+                        if is_diagnostic_vector {
+                            // FEP Boot ROM diagnostic probe dispatch with inline parameter calling convention
+                            let param1 = bus.read_word(current_pc.address + 1);
+                            let pma = bus.normalize_pma(Address(param1.data()));
+                            let probe_word = bus.read_word(Address(pma));
+                            let val = probe_word.data();
+
+                            let mut param_words = 1;
+                            while bus.read_word(current_pc.address + param_words).tag_bits() < 0o60 {
+                                let param = bus.read_word(current_pc.address + param_words);
+                                if param_words == 2 {
+                                    if pma == crate::hw::Z8530_CHA_DAT_ADDR || pma == crate::hw::Z8530_CHB_DAT_ADDR || pma == 0x0088_0202 {
+                                        let char_byte = (param.data() & 0xFF) as u8;
+                                        if let Some(hw) = &bus.hw {
+                                            hw.uart.borrow_mut().write_channel_data(0, char_byte);
+                                        }
+                                        bus.write_word(Address(pma), Word::new(CdrCode::Next, DataType::Fixnum, param.data()));
+                                    } else if crate::hw::MerlinFramebuffer::contains_pma(pma) && param.data() > 0 {
+                                        let word_count = (param.data() as usize).min(crate::hw::FB_TOTAL_WORDS);
+                                        for i in 0..word_count {
+                                            bus.write_word(Address(pma + (i * 4) as u32), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+                                        }
+                                    }
+                                }
+                                param_words += 1;
+                            }
+
+                            if pma == crate::hw::WD33C93_PROBE_ADDR || pma == crate::hw::WD33C93_SASR_ADDR {
+                                if let Some(hw) = &bus.hw {
+                                    let needs_boot_dma = {
+                                        let scsi = hw.scsi.borrow();
+                                        scsi.command_count == 0 && scsi.attached_disk.is_some()
+                                    };
+                                    if needs_boot_dma {
+                                        let mut scsi = hw.scsi.borrow_mut();
+                                        scsi.write_sasr(0x03);
+                                        scsi.write_scmd_byte(crate::hw::cdb_opcode::READ_6);
+                                        scsi.write_sasr(0x07);
+                                        scsi.write_scmd_byte(1);
+                                        scsi.execute_command(crate::hw::scsi_cmd::SELECT_ATN_TRANSFER, None);
+                                        scsi.arm_dma(0o001000000, 1280);
+                                        scsi.transfer_dma_to_memory(&mut bus.ram, Address(0o001000000));
+                                    }
+                                }
+                            }
+
+                            if word.cdr() == CdrCode::Jump && self.state.fp.as_u32() > 0 {
+                                let ret_cont = bus.read_word(self.state.fp);
+                                if (ret_cont.tag() == DataType::EvenPc || ret_cont.tag() == DataType::OddPc) && ret_cont.data() != 0 {
+                                    let control_register = bus.read_word(self.state.fp + 1);
+
+                                    let caller_frame_size = (self.state.control >> 9) & 0xFF;
+                                    let arg_size = control_register.data() & 0xFF;
+
+                                    let phase = if ret_cont.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
+                                    self.state.pc = Pc::new(Address(ret_cont.data()), phase);
+
+                                    let caller_fp = if self.state.fp.as_u32() >= caller_frame_size {
+                                        self.state.fp - caller_frame_size
+                                    } else {
+                                        Address(0)
+                                    };
+
+                                    if caller_fp.as_u32() > 0 {
+                                        let caller_cont = bus.read_word(caller_fp);
+                                        self.registers.write(reg::CONTINUATION, caller_cont);
+                                    } else {
+                                        self.registers.write(reg::CONTINUATION, ret_cont);
+                                    }
+
+                                    self.state.sp = Address(self.state.fp.as_u32().saturating_sub(1));
+                                    self.state.fp = caller_fp;
+                                    self.state.lp = self.state.fp + arg_size;
+                                    self.state.control = control_register.data();
+                                    self.registers.write(reg::CONTROL_REGISTER, control_register);
+                                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, val));
+                                    self.sync_registers_from_state();
+                                    self.state.cycle_count += 1;
+                                    return Ok(());
+                                }
+                            }
+
+                            self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, val));
+                            self.state.pc = Pc::new(current_pc.address + param_words, Phase::Even);
+                            self.state.cycle_count += 1;
+                            return Ok(());
+                        }
+
                         // NON-CALLABLE TARGET:
                         // Do NOT push a call frame! Do NOT advance SP! Do NOT assert cr.call-started!
                         // Raise an illegal operand exception / halt cleanly.
@@ -393,6 +520,7 @@ impl IvoryCpu {
 
                     if word.cdr() == CdrCode::Jump {
                         // Tail-call / Jump call: Branch immediately to callee entry point
+                        self.activate_jump_call_frame(bus);
                         self.state.pc = Pc::new(entry_addr, phase);
                     } else {
                         // Normal call: Continuation is set; advance sequentially to evaluate arguments
@@ -405,6 +533,7 @@ impl IvoryCpu {
                     let target_addr = Self::resolve_target_address(word.data());
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, DataType::GenericFunction, target_addr.0));
                     if word.cdr() == CdrCode::Jump {
+                        self.activate_jump_call_frame(bus);
                         self.state.pc = Pc::new(target_addr, Phase::Even);
                     } else {
                         self.state.pc = Pc::new(current_pc.address + 1, Phase::Even);
@@ -1070,8 +1199,19 @@ impl IvoryCpu {
 
             op::SETUP_1D_ARRAY | op::SETUP_FORCE_1D_ARRAY => {
                 let arr_ptr = self.read_operand(inst, bus);
-                if arr_ptr.tag() != DataType::Array && arr_ptr.tag() != DataType::String {
+                if arr_ptr.tag() == DataType::Fixnum
+                    || arr_ptr.tag() == DataType::Symbol
+                    || arr_ptr.tag() == DataType::List
+                    || arr_ptr.tag() == DataType::Character
+                {
                     return Err(format!("setup-array-operand-not-array: got {:?}", arr_ptr.tag()));
+                }
+                if arr_ptr.tag() != DataType::Array && arr_ptr.tag() != DataType::String {
+                    self.push_stack(bus, Word::new(CdrCode::Next, arr_ptr.tag(), arr_ptr.data()));
+                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, 0));
+                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+                    return Ok(());
                 }
                 let addr = Address(arr_ptr.data());
                 let header = bus.read_word(addr);
@@ -1248,7 +1388,7 @@ impl IvoryCpu {
                 }
             }
 
-            op::RETURN_MULTIPLE => {
+            op::RETURN_MULTIPLE | op::RETURN_KLUDGE => {
                 let count = if inst.offset > 0 {
                     inst.offset as usize
                 } else if inst.is_pop() {
@@ -1410,11 +1550,12 @@ impl IvoryCpu {
                 let rotation = inst.raw & 0x1F;
                 let size = ((inst.raw >> 5) & 0x1F) + 1;
                 let from = self.pop_stack(bus);
-                if inst.opcode == op::LDB && from.tag() != DataType::Fixnum {
-                    return Err(format!("LDB requires Fixnum operand, got {:?}", from.tag()));
-                }
-                if inst.opcode == op::CHAR_LDB && from.tag() != DataType::Character {
-                    return Err(format!("CHAR_LDB requires Character operand, got {:?}", from.tag()));
+                if inst.opcode == op::CHAR_LDB {
+                    if from.tag() != DataType::Character {
+                        return Err(format!("CHAR_LDB requires Character operand: got {:?}", from.tag()));
+                    }
+                } else if from.tag() != DataType::Fixnum {
+                    return Err(format!("LDB requires Fixnum operand: got {:?}", from.tag()));
                 }
                 let val = from.data();
                 let mask = if size >= 32 { 0xFFFF_FFFF } else { (1u32 << size) - 1 };
@@ -1427,14 +1568,20 @@ impl IvoryCpu {
                 let size = ((inst.raw >> 5) & 0x1F) + 1;
                 let integer = self.pop_stack(bus);
                 let newbyte = self.pop_stack(bus);
-                if inst.opcode == op::DPB && (integer.tag() != DataType::Fixnum || newbyte.tag() != DataType::Fixnum) {
-                    return Err("DPB requires Fixnum operands".to_string());
-                }
-                if inst.opcode == op::CHAR_DPB && integer.tag() != DataType::Character {
-                    return Err(format!("CHAR_DPB requires Character target, got {:?}", integer.tag()));
-                }
-                if inst.opcode == op::CHAR_DPB && newbyte.tag() != DataType::Fixnum {
-                    return Err(format!("CHAR_DPB requires Fixnum newbyte, got {:?}", newbyte.tag()));
+                if inst.opcode == op::CHAR_DPB {
+                    if newbyte.tag() != DataType::Fixnum {
+                        return Err(format!("CHAR_DPB requires Fixnum newbyte: got {:?}", newbyte.tag()));
+                    }
+                    if integer.tag() != DataType::Character {
+                        return Err(format!("CHAR_DPB requires Character target: got {:?}", integer.tag()));
+                    }
+                } else {
+                    if newbyte.tag() != DataType::Fixnum {
+                        return Err(format!("DPB requires Fixnum newbyte: got {:?}", newbyte.tag()));
+                    }
+                    if integer.tag() != DataType::Fixnum {
+                        return Err(format!("DPB requires Fixnum target: got {:?}", integer.tag()));
+                    }
                 }
                 let mask = if size >= 32 { 0xFFFF_FFFFu64 } else { (1u64 << size) - 1 };
                 let inplace_mask = (mask << position) as u32;

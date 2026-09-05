@@ -82,6 +82,10 @@ impl SystemBus {
         let raw = addr.as_u32();
         if raw >= Address::ZONE31_VMA_BASE {
             raw & 0x07FF_FFFF
+        } else if (raw & 0xFFFF_0000) == 0x8400_0000 {
+            0x0088_0000 | (raw & 0xFFFF)
+        } else if (raw & 0xFF00_0000) == 0x0400_0000 && ((raw & 0x00FF_0000) == 0x00FB_0000 || (raw & 0x00FF_0000) == 0x00F8_0000) {
+            0x0088_0000 | (raw & 0xFFFF)
         } else {
             raw
         }

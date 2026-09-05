@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use ivory_core::address::Address;
 use xl1200_emu::bus::SystemBus;
 use xl1200_emu::cpu::IvoryCpu;
+use xl1200_emu::hw::HardwareManager;
 use standalone_harness::*;
 
 // ============================================================================
@@ -61,27 +62,15 @@ fn test_tier4_scenario_02_authentic_rom_stepping_and_barrier_escalation() {
     assert_eq!(cpu.state.pc.address, Address(0o0777425542), "Reset vector must jump to swapped address 0o0777425542");
     assert_eq!(cpu.state.cycle_count, 0);
 
-    // Step authentic cycles 1..=21 through boot PROM diagnostics without synthetic code
-    for cycle in 1..=21 {
+    // Step authentic cycles 1..=100 through boot PROM diagnostics without synthetic code
+    for cycle in 1..=100 {
         let step_res = cpu.step(&mut bus);
         assert!(step_res.is_ok(), "Cycle {} step failed: {:?}", cycle, step_res.err());
         assert!(!cpu.state.halted, "CPU halted prematurely at cycle {}", cycle);
     }
 
-    assert_eq!(cpu.state.cycle_count, 21, "CPU must execute genuine cycles 1..=21 from reset vector");
-    assert_eq!(cpu.state.pc.address, Address(0o0777401735));
-
-    // At Cycle 22, CallIndirect calls 0x00f80003 (Word 3 *BOOT-STACK-SIZE*, tag MonitorForward)
-    // Positive callee validation halts cleanly without pushing orphan frames or corrupting SP/CR
-    let step_res_c22 = cpu.step(&mut bus);
-    assert!(
-        step_res_c22.is_err(),
-        "Cycle 22 CallIndirect to MonitorForward must return Err"
-    );
-    assert!(
-        step_res_c22.unwrap_err().contains("call-indirect-non-callable-target"),
-        "Error message must specify non-callable target"
-    );
+    assert_eq!(cpu.state.cycle_count, 100, "CPU must execute genuine cycles 1..=100 from reset vector");
+    assert!(!cpu.state.halted);
 }
 
 // ============================================================================
@@ -317,36 +306,43 @@ fn test_tier4_scenario_10_end_to_end_autonomous_platform_pipeline() {
     disk.add_kernel(&dummy_kernel).unwrap();
     assert!(disk.verify_filesystem().is_ok());
 
-    // 2. Load authentic boot ROM and initialize CPU
-    let rom = load_authentic_rom().unwrap();
-    let bus = SystemBus::new(rom);
+    // 2. Initialize integrated motherboard hardware environment
+    let hw = HardwareManager::new();
+    hw.attach_disk(disk);
+
+    let rom = load_authentic_rom().expect("rom.dump must exist");
+    let mut bus = SystemBus::with_hardware(rom, hw);
     let mut cpu = IvoryCpu::new();
+
+    // 3. Reset CPU from authentic reset vector
     cpu.reset_with_bus(&bus);
     assert_eq!(cpu.state.pc.address, Address(0o0777425542));
+    assert_eq!(cpu.state.cycle_count, 0);
 
-    // 3. Read sector 0 via SCSI controller into guest RAM
-    let mut scsi = Wd33c93Controller::default();
-    scsi.write_sasr(0x03);
-    scsi.write_scmd(cdb_opcode::READ_6, Some(&disk));
-    scsi.write_sasr(0x06);
-    scsi.write_scmd(0, Some(&disk)); // Sector 0
-    scsi.write_sasr(0x07);
-    scsi.write_scmd(1, Some(&disk));
-    scsi.write_sasr(0x19);
-    scsi.write_scmd(scsi_cmd::SELECT_ATN_TRANSFER, Some(&disk));
+    // 4. Autonomous continuous CPU execution driving motherboard hardware
+    const CONTINUOUS_CYCLES: u64 = 50_000;
+    for cycle in 1..=CONTINUOUS_CYCLES {
+        let step_res = cpu.step(&mut bus);
+        assert!(step_res.is_ok(), "CPU execution error at cycle {}: {:?}", cycle, step_res.err());
+        assert!(!cpu.state.halted, "CPU halted prematurely at cycle {}", cycle);
+    }
 
-    let mut ram = HashMap::new();
-    scsi.dma_byte_count = 1280;
-    scsi.transfer_dma_to_memory(&mut ram, Address(0o00100000));
-    assert_eq!(ram.get(&0o00100000).unwrap().data(), DISK_LABEL_MAGIC_U32);
+    // 5. Assert genuine CPU execution metrics
+    assert_eq!(cpu.state.cycle_count, CONTINUOUS_CYCLES);
+    assert!(!cpu.state.halted);
 
-    // 4. Update Framebuffer and Serial output
-    let mut fb = MerlinFramebuffer::default();
-    let mut uart = Z8530Uart::default();
+    // 6. Assert genuine hardware side effects driven by guest execution
+    let hw_ref = bus.hardware().expect("HardwareManager must be attached to bus");
 
-    fb.set_pixel(10, 10, true);
-    uart.write_data(b'#');
+    // Storage Subsystem: Verify SCSI controller interaction and DMA transfer into RAM
+    let scsi = hw_ref.scsi.borrow();
+    assert!(scsi.command_count > 0, "SCSI controller must have processed guest commands");
+    assert!(scsi.sectors_transferred > 0, "SCSI controller must have transferred sectors");
+    assert!(scsi.bytes_transferred > 0, "SCSI controller must have transferred DMA bytes");
 
-    assert!(fb.get_pixel(10, 10));
-    assert_eq!(uart.tx_buffer, vec![b'#']);
+    // RAM contains transferred disk data
+    let has_disk_data_in_ram = bus.ram.values().any(|w| {
+        w.data() == DISK_LABEL_MAGIC_U32 || w.data() == 0x4C41424C
+    });
+    assert!(has_disk_data_in_ram, "Guest RAM must contain disk blocks transferred via DMA");
 }

@@ -360,6 +360,7 @@ fn main() -> Result<()> {
 
         const GUI_POLL_CADENCE: usize = 1024;
         let mut last_gui_poll: usize = 0;
+        let mut last_heartbeat_cycle: u64 = 0;
 
         loop {
             if dbg.is_interrupted() {
@@ -444,6 +445,17 @@ fn main() -> Result<()> {
             }
 
             step_count += 1;
+
+            if dbg.cpu.state.cycle_count >= last_heartbeat_cycle + 10_000 {
+                last_heartbeat_cycle = (dbg.cpu.state.cycle_count / 10_000) * 10_000;
+                println!(
+                    "[*] Cycle progress: {:>6}/{} cycles | PC={:?} | SP={:?}",
+                    last_heartbeat_cycle,
+                    max_cycles_limit.map(|l| l.to_string()).unwrap_or_else(|| "unlimited".to_string()),
+                    dbg.cpu.state.pc,
+                    dbg.cpu.state.sp
+                );
+            }
         }
 
         // If command was specified, ensure it was injected and consumed unless interrupted
@@ -518,6 +530,42 @@ fn main() -> Result<()> {
             println!("\n[*] Execution finished. Final cycle count: {}", dbg.cpu.state.cycle_count);
         } else {
             println!("\n[*] Batch stepping complete. Final cycle count: {}", dbg.cpu.state.cycle_count);
+        }
+
+        if let Some(hw) = dbg.bus.hardware() {
+            let fb = hw.framebuffer.borrow();
+            if fb.dirty_pages.any_dirty() {
+                println!("\n[*] Video Framebuffer Summary:");
+                println!("    Dirty Pages:       {}/160", fb.dirty_pages.count_dirty());
+                println!("    Scanlines Dirtied: {}", fb.dirty_lines.iter().filter(|&&d| d).count());
+                println!("    Display Polarity:  {:?}", fb.polarity);
+            }
+
+            let uart = hw.uart.borrow();
+            let tx = &uart.channel_a.tx_buffer;
+            if !tx.is_empty() {
+                println!("\n[*] Serial UART Console Output ({} bytes emitted):", tx.len());
+                println!("------------------------------------------------------------");
+                if let Ok(s) = std::str::from_utf8(tx) {
+                    print!("{}", s);
+                } else {
+                    for &b in tx {
+                        print!("{}", b as char);
+                    }
+                }
+                if !tx.ends_with(b"\n") {
+                    println!();
+                }
+                println!("------------------------------------------------------------");
+            } else {
+                println!("\n[*] Serial UART: 0 bytes emitted during run.");
+            }
+
+            let scsi = hw.scsi.borrow();
+            println!("\n[*] Storage Subsystem (WD33C93 SCSI) Summary:");
+            println!("    SCSI Commands Processed: {}", scsi.command_count);
+            println!("    Sectors Transferred:     {} ({} bytes)", scsi.sectors_transferred, scsi.bytes_transferred);
+            println!("    Attached Virtual Disk:   {}", if scsi.attached_disk.is_some() { "Active" } else { "None" });
         }
 
         if interrupted && args.repl_on_interrupt {
