@@ -115,8 +115,10 @@ When reverse engineering and implementing the emulator:
       5. **Networking & Drivers**: [`network/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/network/) (Chaosnet, TCP/IP, DNA, emb Ethernet drivers, Ivory technical details).
       6. **Debugger**: [`debugger/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/debugger/) (interactive debugger, frame analyzer, condition system).
       7. **Graphics & Windows**: [`window/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/window/) (base windows, bitmap screens, fonts, cursors) & `dynamic-windows/`.
-      8. **Garbage Collection & Memory**: [`gc/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/gc/) (Ivory Ephemeral GC `igc.lisp`, full GC) & [`storage/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/storage/).
+      8. **Garbage Collection**: [`gc/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/gc/) (Ivory Ephemeral GC `igc.lisp`, full GC).
+      9. **Storage (Memory & Disk)**: [`storage/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/storage/) (VM management `storage.lisp`, `i-storage-defs.lisp`, stack wiring, disk drivers `disk-driver.lisp`, geometry `disk-definitions.lisp`).
     - **Instruction set ground truth**: Always check [`og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~) for exact opcode numbers, operand modes, and stack contracts (`DEFOPCODE`), and [`og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~) for disassembler formatting rules.
+    - **VLM Scope vs Physical Hardware Invariant**: Keep in mind that OpenGenera 2.0 source code often reflects **only the parts that work on the Virtual Lisp Machine (VLM)**. Standalone hardware drivers (e.g., Western Digital WD33C93 SCSI controller, Merlin ESDI controller, physical 256-word PHT mapping) may be absent, stubbed, or conditioned with `#+VLM` vs `#+(and IMach (not VLM))`. Always cross-reference with recovered C bootloader sources in `docs/reference/macivory/substrate/`, physical ROM dumps, and official hardware specifications.
 
 ---
 

@@ -383,7 +383,21 @@ The complete, merged OpenGenera 2.0 system source tree (5,299 files across 71 su
 | 5 | [`network/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/network/) | **Networking Substrate & Drivers**: Network protocols (Chaosnet, TCP/IP, DNA/DECnet) and low-level hardware interface drivers (emb network channel, VLM network hooks, Ivory technical details). | `chaos-ncp.lisp.~310~`, `chaos-defs.lisp.~176~`, `distribution.lisp.~348~`, `dna.lisp.~8~`, host network interface bindings |
 | 6 | [`debugger/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/debugger/) | **Genera Debugger**: Interactive debugger UI, condition system, automatic bug reporter, frame analyzer, and call stack backtrace formatting. | `debugger.lisp.~784~`, `display-debugger.lisp.~38~`, `commands.lisp.~19~`, `condition.lisp.~120~`, `analyze.lisp.~16~` |
 | 7 | [`window/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/window/) | **Window System & Graphics Substrate**: Base window classes, stream presentation graphics, bitmap screens, color map management, blinkers, dimmer, and mouse cursor handling. | `baswin.lisp.~713~`, `basstr.lisp.~645~`, `bitmap-screen.lisp.~38~`, `blinkers.lisp.~88~`, `colors.lisp.~23~`, `dimmer.lisp.~4026~`, `dynamic-windows/` |
-| 8 | [`gc/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/gc/) | **Garbage Collector & Storage Substrate**: Ivory Ephemeral Garbage Collector (IGC), full/in-place garbage collection, cold memory reorganization, and area/region management. | `igc.lisp.~252~`, `igc-cold.lisp.~88~`, `full-gc.lisp.~96~`, `gc-defs.lisp.~62~`, `reorder-memory.lisp.~295~`, [`storage/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/storage/) |
+| 8 | [`gc/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/gc/) | **Garbage Collector Substrate**: Ivory Ephemeral Garbage Collector (IGC), full/in-place garbage collection, cold memory reorganization, and area/region allocation. | `igc.lisp.~252~`, `igc-cold.lisp.~88~`, `full-gc.lisp.~96~`, `gc-defs.lisp.~62~`, `reorder-memory.lisp.~295~` |
+| 9 | [`storage/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/storage/) | **Storage Subsystem (Memory & Disk)**: Virtual memory management (quantum mapping, area descriptions, page tables, page faults, stack wiring) and disk architecture (geometry, disk drivers, partition tables, pack labels). | `storage.lisp.~818~`, `i-storage-defs.lisp.~89~`, `stack-wiring.lisp.~30~`, `disk-definitions.lisp.~90~`, `disk-driver.lisp.~210~`, `embedded-disk-driver.lisp.~71~`, `vlm-disk-utilities.lisp.~1~` |
+
+### 8.6 Architectural Caveat: VLM Scope of OpenGenera 2.0 Sources
+> [!WARNING]
+> **OpenGenera 2.0 Sources Divergence vs Physical Hardware**:
+> OpenGenera 2.0 was developed as a software-emulated Virtual Lisp Machine (VLM) running on 64-bit Unix hosts (DEC Alpha OSF/1 and Linux).
+>
+> As a result, the source files in `og2/combined-release/sys.sct/` frequently reflect **only the software components that work on VLM** or contain conditional compilation (`#+VLM` vs `#+(and IMach (not VLM))`):
+> - **Page Sizing**: VLM uses **8,192-word (8 KiB) host VM pages** (`#+VLM 2048` in 32-bit words), whereas physical Ivory hardware uses **256-word pages / 1,280-byte sectors** (`#+(and IMach (not VLM)) 320` in 32-bit words).
+> - **Hardware Peripherals**: Low-level drivers for standalone physical hardware controllers (Western Digital WD33C93 SCSI controller, Merlin ESDI controller, physical PHT hardware map cache) are often stubbed, bypassed, or absent in the VLM release tree.
+> - **Ground Truth Cross-Referencing**: When designing hardware emulation for physical Ivory (XL1200, MacIvory, UX1200), do not rely solely on OpenGenera 2.0 source code. Always cross-reference with:
+>   1. **Recovered C Bootloader Sources**: [`docs/reference/macivory/substrate/`](file:///home/pl/projects/ivory/docs/reference/macivory/substrate/) (`Hardware-Init.c`, `Ivory.c`, `MacIvory-SCSI-Channel.c`, `embed.c`).
+>   2. **Physical Boot ROM & FEP Dumps**: `ivory-fep-roms/fep330/rom.dump`, `Device-PROM`, and `IFEP-Kernel`.
+>   3. **Official Hardware Architecture Specifications**: *I-Machine Architecture Specification* and *Symbolics XL1200 Hardware Architecture Guide*.
 
 ---
 
