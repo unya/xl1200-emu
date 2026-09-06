@@ -35,7 +35,8 @@ Before working on the codebase, please consult the comprehensive master referenc
 ├── I_Machine/               # Recovered architecture & microinstruction PDF documentation
 ├── ivory.hexpat             # ImHex pattern for Ivory memory dumps
 ├── ivory.pk                 # GNU Poke pickle for Ivory 40-bit words
-└── linux-vlm/               # Reference OpenGenera Virtual Lisp Machine implementation
+├── genera-original/         # Canonical Genera 8.3 distribution (sys.sct, worlds, ifep, sun-ux-support)
+└── macivory/                # MacIvory Virginal 9GB disk image (MacIvory_Virginal_9GB.img)
 ```
 
 ---

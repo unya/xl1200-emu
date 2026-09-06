@@ -167,8 +167,8 @@ fn test_m4_cpu_dpb_field_boundaries_and_masking() {
 
 /// Gap A4: Empirical audit of unhandled opcodes in actual boot trace.
 ///
-/// In the physical FEP boot sequence, cycle 89 executes `UnsignedLesspNoPop` (`0o335`),
-/// which is unhandled in `cpu.rs` and silently falls through to `_ =>`.
+/// Formerly tested with `0o335` (UnsignedLesspNoPop), which is now implemented in M6.
+/// Uses an unassigned opcode (e.g. `0o377`) to verify fallthrough behavior.
 #[test]
 fn test_m4_cpu_unimplemented_opcodes_fallthrough_in_real_boot() {
     let mut bus = SystemBus::new(RomImage::empty());
@@ -182,8 +182,8 @@ fn test_m4_cpu_unimplemented_opcodes_fallthrough_in_real_boot() {
     let sp_before = cpu.state.sp;
     let tos_before = cpu.state.tos;
 
-    // Execute UnsignedLesspNoPop (0o335 = 221)
-    let unhandled_inst = HalfwordInstruction::from_raw((0o335 << 10) | (3 << 8) | 0x4c);
+    // Execute unassigned opcode (0o377)
+    let unhandled_inst = HalfwordInstruction::from_raw((0o377 << 10) | (3 << 8) | 0x4c);
     let step_res = cpu.execute_instruction(unhandled_inst, Pc::default(), &mut bus);
 
     assert!(step_res.is_ok(), "cpu.rs ignores unimplemented opcodes with tracing::trace without error");

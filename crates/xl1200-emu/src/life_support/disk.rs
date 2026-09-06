@@ -1,7 +1,7 @@
 //! Embedded Virtual Disk Channel (`EmbDiskChannel`, Type 1).
 //!
-//! Replicates `EmbDiskChannel` from `docs/reference/macivory/substrate/embed.h` and
-//! `linux-vlm/life-support/disks.c`.
+//! Replicates `EmbDiskChannel` from `docs/reference/macivory/substrate/embed.h`,
+//! `genera-original/sun/sun-ux-support/src/ivory_disk.c`, and `genera-original/sys.sct/embedding/`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};

@@ -1,20 +1,35 @@
-# Symbolics Ivory Paging & Memory Architecture
+# Symbolics Ivory Paging & Virtual Memory Architecture
 
-This document describes the virtual memory, paging architecture, and address translation mechanisms of the Symbolics Ivory processor (I-Machine), synthesized from the *I-Machine Architecture Specification* (Chapter 2) and compared against OpenGenera VLM emulator sources.
+This document specifies the virtual memory architecture, page translation hardware, Page Hash Table (PHT), Main Memory Page Table (MMPT), and address mapping structures of the Symbolics Ivory processor (I-Machine).
+
+All structures and constants are derived from canonical Genera 8.3 sources:
+- [`genera-original/sys.sct/i-sys/sysdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdef.lisp) (`PHT0`, `PHT1`, `MMPT`, `SMPT`, `*PAGE-FAULT-TYPES*`, memory quanta)
+- [`genera-original/sys.sct/i-sys/sysdf1.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdf1.lisp) (PHT register pointers, BAR hash boxes, VMA=PMA layout)
+- [`genera-original/sys.sct/sys/i-allocate.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/i-allocate.lisp) (dynamic/ephemeral allocation and area descriptors)
+- [`genera-original/sys.sct/sys2/memory-cold.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/memory-cold.lisp) (cold storage initialization and initial map setup)
+- [`genera-original/sys.sct/sys2/storage-categories.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/storage-categories.lisp) (storage category definitions)
 
 ---
 
 ## 1. Architectural Address Space (4 Gigawords)
 
-The Ivory processor provides a unified 32-bit address space shared by all processes. Every address identifies a **40-bit tagged word** (2-bit CDR code, 6-bit DTP tag, 32-bit payload).
+The Ivory processor provides a unified 32-bit address space. Every address references a **40-bit tagged word** (2-bit CDR code, 6-bit DTP tag, 32-bit payload).
 
 The 4-gigaword ($2^{32}$) address space is divided into **32 zones** of **128 megawords** ($2^{27}$ words) each:
 
-| Zone | Octal Address Range | Designation | Functional Description |
+```text
+ 31            27 26                                   8 7            0
++----------------+--------------------------------------+--------------+
+|  Zone Number   |      Virtual Page Number (VPN)       | Page Offset  |
+|    (5 bits)    |         (19 bits / 24 bits VPN)      |   (8 bits)   |
++----------------+--------------------------------------+--------------+
+```
+
+| Zone | Octal Address Range | Designation | Functional Purpose |
 |:---:|:---|:---|:---|
-| **0** | `0o00000000000` .. `0o00777777777` | **Ephemeral Space** | Dynamic space partitioned into 32 ephemeral GC levels. |
+| **0** | `0o00000000000` .. `0o00777777777` | **Ephemeral Space** | Partitioned into 32 ephemeral GC levels. |
 | **1 – 30** | `0o01000000000` .. `0o36777777777` | **Virtual Dynamic / Static Space** | Normal demand-paged Lisp object allocation. |
-| **31** | `0o37000000000` .. `0o37777777777` | **Unmapped Space (VMA=PMA)** | High 128 MW mapped directly to low physical memory. |
+| **31** | `0o37000000000` .. `0o37777777777` | **Unmapped Space (VMA=PMA)** | High 128 MW mapped directly to low physical bus memory. |
 
 ```text
 +-------------------------------------------------------------------------------+
@@ -26,201 +41,118 @@ The 4-gigaword ($2^{32}$) address space is divided into **32 zones** of **128 me
 
 ---
 
-## 2. Page Structure & Virtual Address Fields
+## 2. Page Structure: 256 Words per Page
 
-On physical Ivory hardware (Revisions 0 through 4), virtual memory is paged at **256 words per page** ($2^8$ words = 1,280 bytes of 40-bit tagged data):
-
-```text
- 31            27 26                                   8 7            0
-+----------------+--------------------------------------+--------------+
-|  Zone Number   |      Virtual Page Number (VPN)       | Page Offset  |
-|    (5 bits)    |         (19 bits / 24 bits VPN)      |   (8 bits)   |
-+----------------+--------------------------------------+--------------+
-```
-
-- **Bits <31:27>**: Zone number (0 to 30 for virtual space, 31 for unmapped).
-- **Bits <31:8>**: Virtual Page Number (**VPN**, 24 bits total; 512K virtual pages per 128 MW zone).
-- **Bits <7:0>**: Word offset within the page (0 to 255).
-
-### 2.1 Ephemeral Address Layout (Zone 0)
-
-Zone 0 provides architectural support for generational garbage collection. It is organized into:
-- **32 Ephemeral Levels**: Distinguishing object lifespans / generations.
-- **Old vs. New Space Halves**: Each level is divided into two halves; the `Ephemeral Oldspace` register (`0o0016`) dictates which half is condemned.
-- **4 Ephemeral Groups**: Grouped into clusters of 8 levels for efficient cross-generation pointer tracking in the PHT.
-
-```text
- 31            27 26          25            24 23                      8 7            0
-+----------------+--------------+-------------+-------------------------+--------------+
-| 0 0 0 0 0 (Z0) | Half (Old/New)| Group (0..3)| Level & Word in Level   | Page Offset  |
-+----------------+--------------+-------------+-------------------------+--------------+
-```
+Physical Ivory hardware (Revisions 0 through 4) pages virtual memory at **256 words per page** ($2^8$ words = 1,280 bytes of 40-bit tagged data):
+- **Page Offset**: Bits `<7:0>` of the Virtual Memory Address (VMA).
+- **Virtual Page Number (VPN)**: Bits `<31:8>` of the VMA (24 bits total), containing:
+  - `Zone Number`: Bits `<31:27>` (5 bits).
+  - `Page within Zone`: Bits `<26:8>` (19 bits = 524,288 pages per zone).
 
 ---
 
-## 3. Wired Physical Memory Map (VMA=PMA)
+## 3. Zone 31 (VMA=PMA) 27-Bit Physical Window
 
-Zone 31 (`0o37000000000`–`0o37777777777`, or `0xF8000000`–`0xFFFFFFFF`) is the **VMA=PMA (Virtual Memory Address = Physical Memory Address)** window. When an address in Zone 31 is accessed:
-1. The top 5 bits (`<31:27>`) are translated from `11111_2` to `00000_2`.
-2. The remaining 27 bits directly address physical memory pins without passing through PHT translation.
-3. This prevents recursive translation faults when executing paging code or accessing hardware tables.
+Zone 31 (`0xF8000000` through `0xFFFFFFFF`, octal `0o37000000000` through `0o37777777777`) is the hardwired, unmapped direct physical memory window:
+- When the processor accesses an address in Zone 31, the top 5 bits `<31:27>` are stripped to 0, emitting a 27-bit unmapped address onto the physical bus:
+  $$\text{PMA} = \text{VMA} \ \& \ \mathtt{0x07FFFFFF}$$
+- The 27-bit physical window allows addressing up to **128 MegaWords** of physical memory.
 
-A fixed portion of physical memory is **wired** (never paged out):
-
-| Physical Address Range (Octal) | Word Count | Purpose / Resident Subsystem |
-|:---|:---:|:---|
-| `0o000000000` .. `0o000777777` | 256 Kwords | Front End Processor (FEP) runtime code, data, and stacks. |
-| `0o001000000` .. `0o001007777` | 4 Kwords   | Hardware trap & exception vector table. |
-| `0o001010000` .. `0o001010377` | 256 words  | FEP communication area (handshake with host/Merlin). |
-| `0o001010400` .. `0o001010777` | 256 words  | System communication area. |
-| `0o001011000` .. `0o001011004` | 5 words    | Canonical Symbol `NIL` stored representation. |
-| `0o001011005` .. `0o001011011` | 5 words    | Canonical Symbol `T` stored representation. |
-| `0o777400000` .. `0o777577777` | 64 Kwords  | Physical FEP Boot EPROMs (115988/115989 paired chips). |
-| `0o777600000` .. `0o777777777` | 64 Kwords  | I-Bus I/O configuration & device registers. |
-
-> [!IMPORTANT]
-> **Cold Reset PC**: Upon hardware reset, the Program Counter is hardwired to **`0o777400100`** in VMA=PMA boot PROM space (Even halfword).
-
-### 3.1 Physical RAM Sizing & Active 8 MegaWord Configuration
-
-In `xl1200-emu`, the emulator implements an active **8 MegaWord (8MW)** physical RAM configuration (`MemoryConfig::Ram8Mw`), accurately modeling physical Symbolics XL1200 / Merlin hardware and MacIvory Model 3 coprocessor boards:
-
-- **Active RAM Range**: `0x0000_0000` .. `0x007F_FFFF` (`0o000000000` .. `0o0037777777`).
-- **Word Count**: 8,388,608 40-bit words (32,768 pages = 128 quanta).
-- **Byte Equivalents**: 40 MiB raw 40-bit tagged payload data / 64 MiB host 64-bit storage.
-- **Hardware Boundary**: Contiguous low RAM terminates cleanly at 8.0 MW (`0x007F_FFFF`), preserving an unmapped 0.5 MW guard gap (`0x0080_0000` .. `0x0087_FFFF`) before the physical monochrome video framebuffer and motherboard I/O registers at `0x0088_0000` (`0o0042000000`).
-
-#### Roadmap for Future Memory Expansion:
-The emulator's underlying `PhysicalMemory` linear array and `MemoryConfig` architecture provide clean parameters for expanding beyond 8MW in future development phases:
-
-1. **64 MegaWords (`MemoryConfig::Ram64Mw`)**:
-   - `0x0000_0000` .. `0x03FF_FFFF` (67,108,864 words = 1,024 quanta = 262,144 pages).
-   - Standard power-of-two memory expansion for Genera world images expecting power-of-two memory geometry.
-2. **127 MegaWords / 127.875 MegaWords (`MemoryConfig::Ram127Mw`)**:
-   - `0x0000_0000` .. `0x07EE_FFFF` (133,169,152 words = 2,032 quanta) or up to `0x07FD_FFFF` (134,086,656 words = 2,046 quanta).
-   - Represents the **absolute architectural maximum memory that fits in the 27-bit VMA=PMA window (Zone 31)** without colliding with the Boot ROM (`0o777400000`) and high I-Bus registers (`0o777600000`). Applicable when the video framebuffer is remapped to high I-Bus space or on headless server platforms (NXP1000).
-3. **256 MegaWords (`MemoryConfig::Ram256Mw`)**:
-   - `0x0000_0000` .. `0x0FFF_FFFF` (268,435,456 words = 4,096 quanta = 2 GiB host storage).
-   - Utilizing the 28-bit physical bus. Addresses $\ge 128\text{ MW}$ (`0x0800_0000`..`0x0FFF_FFFF`) cannot be mapped 1:1 via Zone 31 (which is strictly 27 bits wide); memory beyond 128 MW is addressed through **demand-paged virtual memory using the Page Hash Table (PHT)** in Zones 1..30.
+### 3.1 Zone 31 Sub-Allocations (from `sysdf1.lisp`)
+- **Low 256 Kwords (`0xF8000000` .. `0xF803FFFF`)**: Reserved for FEP runtime and communications.
+  - `0o001011000`..`0o001011004`: Boot ROM / FEP communication area.
+- **High 128 Kwords (`0xFFFE0000` .. `0xFFFFFFFF`)**:
+  - `0o777400000` .. `0o777577777` (64 KW): **Boot ROM** (EPROMs `115988` + `115989`, reset vector at `0o777400100`).
+  - `0o777600000` .. `0o777777777` (64 KW): **I-Bus I/O & Device Registers**.
+- **Main Motherboard RAM Boundary**:
+  - On physical Merlin motherboards (XL1200 / XL1201 / UX1200) and MacIvory Model 3 coprocessors, contiguous RAM is configured up to **8 MegaWords** (`0x00000000` .. `0x007FFFFF`).
+  - A 0.5 MW guard gap (`0x00800000` .. `0x0087FFFF`) precedes the video framebuffer and motherboard peripheral registers at `0x00880000` (`0o0042000000`).
 
 ---
 
-## 4. Hardware Map Cache & Address Translation
+## 4. Hardware Page Hash Table (PHT) Architecture
 
-To translate a virtual memory access:
-1. **Physical & Unmapped Fast Path**:
-   - If accessed via `dtp-physical-address`, translation is bypassed.
-   - If in Zone 31 (VMA=PMA), the physical address is `VMA & 0x07FFFFFF`.
-2. **On-Chip Map Cache**:
-   - Ivory includes a hardware map cache (TLB) storing recently translated virtual page tags, physical page numbers (PPN), and permission bits.
-   - On a map hit, the physical address is computed as `(PPN << 8) | Offset`.
-3. **Map Cache Miss**:
-   - A map cache miss triggers the hardware / on-chip microcode to search the **Page Hash Table (PHT)**.
-   - The map cache is updated directly from the resident PHT entry using a write-through protocol.
+Virtual-to-physical address translation is performed through the **Page Hash Table (PHT)** located in physical memory, referenced by `%REGISTER-PHT-BASE` (`0o1007`) and masked by `%REGISTER-PHT-MASK` (`0o1010`).
 
----
+### 4.1 PHT Bucket & Entry Layout
+The PHT is organized as an array of buckets, where each bucket consists of **4 entries** (8 words total):
+- Each entry is an 80-bit pair (two 40-bit tagged words):
+  - **`PHT0` (Key Word)**: Holds the Virtual Page Number, collision chain flag, and paging status.
+  - **`PHT1` (Value Word)**: Holds the Physical Page Number, memory protections, and GC reference masks.
 
-## 5. The Page Hash Table (PHT)
-
-The Page Hash Table is the memory-resident backing store for all resident page mappings in physical RAM.
-
-### 5.1 Bucket & Entry Layout
-
-- **Bucket Organization**:
-  - The PHT is structured as a power-of-two number of **buckets**.
-  - Each bucket contains **4 entries**.
-  - Each entry consists of **2 words**: `PHT0` and `PHT1` (total of 8 words per bucket).
-- **Target Density**: Maintained between **38% and 70%** (`physical_pages / pht_entries`).
-- **PHT Base & Mask**:
-  - Register `PHT Base` (`0o1007`) holds the physical memory base address of the PHT.
-  - Register `PHT Mask` (`0o1010`) holds `(pht_buckets - 1) << 3`.
-
+#### PHT0 (Key Word) Fields (from `sysdef.lisp`)
 ```text
-PHT Bucket Layout (8 consecutive words):
-+-------------------+-------------------+
-| Entry 0: PHT0     | Entry 0: PHT1     |
-+-------------------+-------------------+
-| Entry 1: PHT0     | Entry 1: PHT1     |
-+-------------------+-------------------+
-| Entry 2: PHT0     | Entry 2: PHT1     |
-+-------------------+-------------------+
-| Entry 3: PHT0     | Entry 3: PHT1     |
-+-------------------+-------------------+
+ 39 38 37                                       8 7  6  5  4  3        0
++-----+------------------------------------------+--+--+-----+----------+
+| CDR |        Virtual Page Number (VPN)         |FR|PD|spare|   Age    |
++-----+------------------------------------------+--+--+-----+----------+
 ```
+- `%%PHT0-VPN` (24 bits, `<31:8>`): Virtual page described by this entry (or `%PHT0-INVALID-VPN` = all 1s if entry is free/empty).
+- `%%PHT0-ZONE-NUM` (5 bits, `<31:27>`): Zone portion of the VPN.
+- `%%PHT0-CHAIN` (1 bit, bit 38 / CDR `<0>`): `0` = keep searching (collision chain continues); `1` = end of collision chain.
+- `%%PHT0-FAULT-REQUEST` (1 bit, `<7>`): Forces a page fault trap upon any attempt to load this entry into the map cache.
+- `%%PHT0-PENDING` (1 bit, `<6>`): Set while the page is actively being swapped in from disk.
+- `%%PHT0-AGE` / `%%PHT0-REFERENCE-BITS` (4 bits, `<3:0>`): Reference and aging counter, reset to 0 whenever loaded into the map cache.
 
-### 5.2 Word Definitions: PHT0 and PHT1
-
-#### `PHT0` Word (Lookup Key & Status):
-- **Bits <31:8>**: **Virtual Page Number (VPN)**. A value of `-1` (`0x00FFFFFF`) marks a deleted/empty entry.
-- **Bit <7>**: `FaultRequest`: Software-requested trap flag on access.
-- **Bit <6>**: `EndCollisionChain`: Asserted (`1`) on the last entry of a bucket if no further collisions overflow into the rehash chain.
-- **Bits <5:2>**: Ephemeral generation reference bits.
-- **Bits <1:0>**: Page aging counter bits.
-
-#### `PHT1` Word (Mapping & Protection):
-- **Bits <31:8>**: **Physical Page Number (PPN)**.
-- **Bits <7:0>**: Access attributes:
-  - `WriteProtect`: Disallows write cycles.
-  - `TransportTrap`: Generates GC transport trap on read.
-  - `Modified`: Set when the page has been dirtied.
-  - `Wired`: Prevents page eviction.
-
-### 5.3 Hardware Hashbox Function
-
-The initial bucket probe is computed by a specialized bit-shuffle-and-XOR hardware hashbox. It mixes quantum and zone address bits to eliminate clustering:
-
+#### PHT1 (Value Word) Fields (from `sysdef.lisp`)
 ```text
-HASH<3>  = VMA<12> XOR VMA<27>
-HASH<4>  = VMA<11> XOR VMA<28>
-HASH<5>  = VMA<10> XOR VMA<29>
-HASH<6>  = VMA<9>  XOR VMA<30>
-HASH<7>  = VMA<8>  XOR VMA<31>
-HASH<8>  = VMA<13> XOR VMA<20>
-HASH<9>  = VMA<14> XOR VMA<22>
-HASH<10> = VMA<15> XOR VMA<21>
-HASH<11> = VMA<16> XOR VMA<26>
-HASH<12> = VMA<17> XOR VMA<25>
-HASH<13> = VMA<18> XOR VMA<24>
-HASH<14> = VMA<19> XOR VMA<23>
-HASH<15> = VMA<12> XOR VMA<16>
-HASH<16> = VMA<11> XOR VMA<17>
-HASH<17> = VMA<10> XOR VMA<18>
-HASH<18> = VMA<9>  XOR VMA<19>
-HASH<19> = VMA<8>  XOR VMA<20>
-HASH<20> = VMA<13> XOR VMA<25>
-HASH<21> = VMA<14> XOR VMA<26>
-HASH<22> = VMA<15> XOR VMA<27>
-HASH<23> = VMA<21> XOR VMA<31>
-HASH<24> = VMA<22> XOR VMA<30>
-HASH<25> = VMA<23> XOR VMA<29>
+ 39 38 37                                       8 7  6  5  4  3        0
++-----+------------------------------------------+--+--+--+--+----------+
+| CDR |       Physical Page Number (PPN)         |M |WP|CI|TT| Eph Ref  |
++-----+------------------------------------------+--+--+--+--+----------+
 ```
-
-The bucket byte offset is obtained by masking the hash output with `PHT-MASK`:
-$$\text{Offset}_0 = \text{Hashbox}(\text{VPN}) \ \& \ \text{PHT-MASK}$$
-
-### 5.4 PHT Rehash Sequence
-
-If none of the 4 entries in the initial bucket match the VPN:
-- If `EndCollisionChain == 1`, the page is not in physical memory $\rightarrow$ triggers **`PageNotResidentTrap`**.
-- If `EndCollisionChain == 0`, the lookup continues by stepping a 32-bit linear congruential pseudo-random generator:
-  $$x_{k+1} = (17 \cdot x_k + 1) \pmod{2^{32}}$$
-  $$\text{Offset}_{k+1} = (x_{k+1} \ll 3) \ \& \ \text{PHT-MASK}$$
-- Each probed bucket is scanned across its 4 entries. Every bucket in the hash table is guaranteed to be probed without looping.
+- `%%PHT1-PPN` (24 bits, `<31:8>`): Physical page number corresponding to the VPN.
+- `%%PHT1-MODIFIED` (1 bit, `<7>`): Page dirty bit (1 if page has been written).
+- `%%PHT1-WRITE-PROTECT` (1 bit, `<6>`): Write protection bit (1 prevents writes, causes `%PAGE-WRITE-FAULT`).
+- `%%PHT1-CACHE-INHIBIT` (1 bit, `<5>`): Disables caching in data cache for this page.
+- `%%PHT1-TRANSPORT-TRAP` (1 bit, `<4>`): Enables GC transport traps for words on this page.
+- `%%PHT1-EPHEMERAL-REFERENCE` (4 bits, `<3:0>`): Bitmask indicating which ephemeral generations are referenced by this page.
 
 ---
 
-## 6. Hardware Ivory vs. OpenGenera VLM Paging
+## 5. Hardware Address Translation Algorithm
 
-| Architectural Property | Physical Ivory Hardware (Rev 0–4) | OpenGenera VLM (Rev 5 / `linux-vlm`) |
-|:---|:---|:---|
-| **Page Size** | **256 words** ($2^8$ words = 1,280 bytes) | **8,192 words** ($2^{13}$ words = 64 KiB) |
-| **Page Offset** | Bits `<7:0>` | Bits `<12:0>` |
-| **VPN Width** | 24 bits (`<31:8>`) | 19 bits (`<31:13>`) |
-| **Paging Architecture** | Hardware PHT + Map Cache | Host OS Virtual Memory (`mmap`/VM) |
-| **Address Translation** | On-chip hashbox + PHT walker | Linear host page table pointer array |
-| **Boot Mechanism** | Cold reset executes Boot PROM at `0o777400100` | Unix process boots `.vlmf` world file |
-| **Hardware I/O** | Dedicated physical controller chips (WD33C93, ESDI) | Host Unix system calls / RPC emulation |
+When an instruction references a virtual memory address $\text{VMA}$:
+1. **Map Cache Lookup**: Ivory first tests the on-chip hardware map cache (`%REGISTER-MAP-CACHE-CONTROL`). If hit, the PPN is produced in a single cycle.
+2. **Hash Box Computation**: If map cache miss, the on-chip hash box generates a hash offset:
+   $$\text{BucketOffset}_0 = \text{HashBox}(\text{VPN}) \ \& \ \mathtt{\%REGISTER-PHT-MASK}$$
+   (Also readable directly through BAR hash registers `0o0007`, `0o0207`, `0o0407`, `0o0607`).
+3. **Bucket Search**: The processor scans the 4 entries in the bucket:
+   - If an entry matches `entry.VPN == VPN`, translation succeeds:
+     - Check `entry.FAULT-REQUEST` $\rightarrow$ if set, trigger `%PAGE-FAULT-REQUESTED`.
+     - Check write protection if store $\rightarrow$ if set, trigger `%PAGE-WRITE-FAULT`.
+     - Load entry into hardware map cache; clear `PHT0.AGE` to 0.
+   - If an entry is empty (`entry.VPN == %PHT0-INVALID-VPN`), or `entry.CHAIN == 1`, the chain ends:
+     - Page is not resident in memory $\rightarrow$ trigger `%PAGE-PHT-MISS` trap.
+4. **Rehash Loop**: If none of the 4 entries match and `entry.CHAIN == 0`:
+   - Step linear congruential generator:
+     $$x_{k+1} = (17 \cdot x_k + 1) \pmod{2^{32}}$$
+     $$\text{BucketOffset}_{k+1} = (x_{k+1} \ll 3) \ \& \ \mathtt{\%REGISTER-PHT-MASK}$$
+   - Scan the 4 entries of the new bucket. Loop until match or chain end (maximum collision limit `%PHT-COLLISION-COUNT-MAX` = 15).
 
-> [!TIP]
-> **Why VLM Uses 8,192 Words**:
-> In 1993, when Symbolics designed the Virtual Lisp Machine for the 64-bit DEC Alpha AXP architecture running DEC OSF/1 (and later Linux), host memory management operated with 64 KiB pages (8,192 64-bit quadwords). By adjusting Ivory Rev 5's page size to 8,192 words, VLM mapped Genera pages 1:1 with host OS pages, enabling native MMU protection traps for GC barriers without emulating a software PHT.
+---
+
+## 6. Main Memory Page Table (MMPT) & Swap Management
+
+The **Main Memory Page Table (MMPT)** describes every physical page frame in main memory. As defined in `sysdef.lisp`, it is structured as a two-dimensional table:
+- Lower `%MMPT-X-BITS` (8 bits = 256 pages = 64K words) forms the $X$ subscript.
+- Upper bits form the $Y$ subscript indexed into `MMPT-Y`. Each quantum represents 64K words (`%MAIN-MEMORY-MAP-QUANTUM-SIZE` = `0o200000`).
+
+### 6.1 MMPT Word Format
+- `%%MMPT-VPN` (24 bits, `<23:0>`): Virtual Page Number currently occupying this physical frame.
+- `%%MMPT-STATUS` (4 bits, `<27:24>`): Frame operational status:
+  - `0`: `%MMPT-STATUS-NORMAL` (Normal resident page)
+  - `1`: `%MMPT-STATUS-FLUSHABLE` (Clean frame eligible for eviction)
+  - `2`: `%MMPT-STATUS-PREFETCHED` (Prefetched page, not yet referenced)
+  - `3`: `%MMPT-STATUS-PREFETCHED-MARK` (Prefetched; reference triggers further prefetching)
+  - `4`: `%MMPT-STATUS-WIRED` (Wired into physical RAM; cannot be paged out)
+  - `5`: `%MMPT-STATUS-WRITING` (Disk write actively in progress)
+  - `6`: `%MMPT-STATUS-READING` (Disk read actively in progress)
+  - `7`: `%MMPT-STATUS-DATA-ERROR` (Frame intact, page data corrupted)
+  - `8`: `%MMPT-STATUS-FRAME-ERROR` (Physical RAM frame failed hardware testing)
+  - `9`: `%MMPT-STATUS-PREPARING` (Active in frame allocation)
+- `%%MMPT-WRITE-LOCK` (1 bit, `<28>`): Background disk write in progress.
+- `%%MMPT-INVALID-VPN` (1 bit, `<29>`): `1` if VPN is invalid.
+- `%%MMPT-FLUSHING` (1 bit, `<30>`): Flush-write in progress.
+- `%%MMPT1-THREAD` (24 bits, `<23:0>`): Index of next frame in flushable queue.
+- `%%MMPT1-WIRED-COUNT` (3 bits, `<26:24>`): Number of active lock requests holding the page wired in RAM.

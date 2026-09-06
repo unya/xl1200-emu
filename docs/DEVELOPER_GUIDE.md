@@ -114,7 +114,7 @@ Tag < 0o50:       INLINE LITERAL / CONSTANT (pushed directly to stack TOS)
    - **CRITICAL WARNING**: Never attempt to decode words with tag `< 0o60` as halfwords! Doing so interprets constant payloads as garbage opcodes and crashes the CPU.
 
 ### 2.4 Instruction Sequencing & `CdrCode::Jump`
-In Symbolics Ivory instruction streams (see `linux-vlm/translator/xtranslat.lisp` lines 990–994):
+In Symbolics Ivory instruction streams (see [`genera-original/sys.sct/i-compiler/disassemble.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/disassemble.lisp) and [`genera-original/sys.sct/i-sys/sysdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdef.lisp)):
 - When an instruction word has **`CdrCode::Jump` (`3` / `11_2`)**, the word contains **only a single Even halfword**.
 - After executing the Even instruction, sequential execution advances directly to `PC.address + 1` in `Phase::Even`, completely skipping the Odd halfword.
 - The Odd halfword position in `CdrCode::Jump` words is padding or function metadata. Attempting to execute it causes illegal instruction faults.
@@ -156,17 +156,27 @@ In `Device-PROM` and `IFEP-Kernel`:
 
 ---
 
-## 3. Hardware Ivory vs OpenGenera VLM (Ivory Rev 5)
+## 3. Ivory Hardware Platforms & Motherboard Architecture
 
-When referencing OpenGenera VLM (`linux-vlm/`), keep these critical divergences in mind:
+Canonical Genera 8.3 sources ([`genera-original/sys.sct/i-sys/configuration.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/configuration.lisp) and [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/io-register-definitions.lisp)) categorize machines into distinct physical hardware families:
 
-| Architectural Feature | Hardware Ivory (Rev 0–4 / XL1200) | OpenGenera VLM (Rev 5 / `linux-vlm`) |
+| Platform Family | Target Models | Architectural Characteristics & Peripherals |
 |---|---|---|
-| **Page Size** | **256 words per page** (8-bit page offset) | **8,192 words per page** (matches DEC Alpha 8KB OS pages) |
-| **Disk Sector Size** | **1280 bytes per sector** ($256 \times 5$ bytes) | Standard host file blocks or `.vlmd` files |
-| **Address Translation** | Hardware **Page Hash Table (PHT)** with 26-bit hashbox | Host OS virtual memory (`mmap`, `mprotect`, `SIGSEGV`) |
-| **Boot Process** | Front End Processor (FEP) EPROMs at `0o777400100` | Direct load of `.vlmf` memory world image; PROMs bypassed |
-| **Instruction Set** | Canonical 256 macroinstructions | Identical macroinstruction opcodes (see `xtranslat.lisp`) |
+| **Merlin Family** | **XL400**, **XL1200**, **XL1201**, **UX400S/G**, **UX1200S/G** | Primary standalone workstation and VME coprocessor motherboards. Features Merlin ECO registers, interrupt register at `#x201` / `#x0A00000C` (Timers 0/1/2, VMEbus, WD33C93 SCSI, ESDI disk, serial DMA, 82586/82596 Ethernet). XL400 is an entry-level Merlin configuration (`(find-merlin-boards :force-io-0 t)`). Up to 8 MW main RAM. |
+| **Domino Family** | **NXP1000 Server** (derived from **Minima**) | Developed for the unreleased "Minima" headless realtime Lisp system; commercialized as the NXP1000 server. Features dual Intel 82596 Ethernet ports (`#x48000000`, `#x48800000`), 8032 microcontroller mailbox (`#x41000000`), control/reset/interrupt registers (`#x41001000`..`#x41006002`), 32 KW I/O buffer memory (`#x4A000000`), and Dallas DS1286 RTC/Watchdog/NVRAM (`#x09000000`). Serial number at `#x4100800c`. |
+| **MacIvory Family** | **MacIvory Model 1, 2, 3** | NuBus coprocessor boards hosted in Apple Macintosh computers. Uses shared memory embedding communication area (`EMB-COMMUNICATION-AREA`), big-to-little endian buffer conversions, message channels, and ring queues. Model 3 supports up to 8 MW onboard RAM. |
+| **Zora Family** | **MB400** | Multibus / OEM embedded Ivory board variant. |
+
+### 3.1 Ivory Silicon Revisions (Rev 1 through Rev 4)
+- **Rev 1 & Rev 2**: Base VLSI implementations.
+- **Rev 3**: Added condition evaluation extensions (`%%ALU-OUTPUT-CONDITION`, `%%ALU-ENABLE-CONDITION-EXCEPTION`, `%%ALU-ENABLE-LOAD-CIN` in `sysdef.lisp`).
+- **Rev 4**: Added `%REGISTER-ADDRESS-MASK` (`0o0037`) and `%REGISTER-MICROSECOND-CLOCK` (`0o0047` in `sysdf1.lisp`).
+
+### 3.2 Physical Paging Invariants (256 Words per Page)
+- **Page Size**: **256 words per page** ($2^8$ words = 1,280 bytes of 40-bit tagged data).
+- **Disk Sector Size**: **1,280 bytes per sector** ($256 \times 5$ bytes). Each physical sector stores exactly one memory page.
+- **Address Translation**: On-chip hash box + Page Hash Table (PHT) + hardware map cache.
+- **Boot Process**: CPU reset vector **`0o777400100`** in Boot ROM (EPROMs `115988` + `115989`), which loads the FEP kernel (`i328-kernel.fep`) and boots Genera 8.3 worlds (`genera_8_3.ilod`).
 
 ---
 
@@ -274,7 +284,8 @@ ivory/
 │   └── macivory-vs-xl1200-fep.md  # PROM vs Kernel diffs and driver Flavor hierarchies
 │
 ├── I_Machine/                # Authoritative Symbolics Internal Engineering PDFs
-└── linux-vlm/                # OpenGenera Virtual Lisp Machine reference source tree
+├── genera-original/          # Canonical Genera 8.3 distribution (sys.sct, worlds, ifep, sun-ux-support)
+└── macivory/                 # MacIvory Virginal 9GB disk image (MacIvory_Virginal_9GB.img)
 ```
 
 ---
@@ -330,7 +341,7 @@ sbcl --noinform --eval '(format t "SBCL ~A ready~%" (lisp-implementation-version
 
 ## 8. Symbolics Distribution Tape Architecture (`ivory-tape`)
 
-Distribution tapes in Genera (such as `og2/DISTRIBUTION/OG2_SOURCE_DIST.TAPE;1` and `lispm-*.reel-1` files) use the **Embedded Length Stream** protocol designed to package multi-file distributions with full file system attributes, metadata, and optional LZW compression across tape reels.
+Distribution tapes in Genera (such as distribution tape reels and `.TAPE` archive image files) use the **Embedded Length Stream** protocol designed to package multi-file distributions with full file system attributes, metadata, and optional LZW compression across tape reels.
 
 ### 8.1 Stream Framing (`stream.rs`)
 The stream begins with a textual sentinel:
@@ -369,48 +380,41 @@ Compressed files begin with a 30-byte preamble:
 ### 8.4 `ivory-tape` CLI Commands
 ```bash
 # Display tape archive info and TOC banner
-nix develop --command cargo run --bin ivory-tape -- info og2/DISTRIBUTION/OG2_SOURCE_DIST.TAPE;1
+nix develop --command cargo run --bin ivory-tape -- info <path/to/archive.tape>
 
 # List files with detailed metadata
-nix develop --command cargo run --bin ivory-tape -- list -l --filter "*MAILER*" og2/DISTRIBUTION/OG2_SOURCE_DIST.TAPE;1
+nix develop --command cargo run --bin ivory-tape -- list -l --filter "*MAILER*" <path/to/archive.tape>
 
 # Extract files matching Genera SCT directory structure
-nix develop --command cargo run --bin ivory-tape -- extract og2/DISTRIBUTION/OG2_SOURCE_DIST.TAPE;1 -o ./extracted
+nix develop --command cargo run --bin ivory-tape -- extract <path/to/archive.tape> -o ./extracted
 
 # Dump a single file to stdout
-nix develop --command cargo run --bin ivory-tape -- cat og2/DISTRIBUTION/OG2_SOURCE_DIST.TAPE;1 "SYS:SITE;NOTICE.TEXT.119"
+nix develop --command cargo run --bin ivory-tape -- cat <path/to/archive.tape> "SYS:SITE;NOTICE.TEXT"
 ```
 
-### 8.5 Canonical OpenGenera 2.0 Combined Release Sources (`og2/combined-release/sys.sct`)
-The complete, merged OpenGenera 2.0 system source tree (5,299 files across 71 subsystems including `i-compiler`, `i-sys`, `compiler`, `clim`, `clos`, `mailer`, `network`, `debugger`, `storage`, `sys`, `sys2`, etc.) is extracted and available directly in the repository at:
-`og2/combined-release/sys.sct/`
+### 8.5 Canonical Genera 8.3 Release Sources (`genera-original/sys.sct`)
+The complete, authentic Genera 8.3 system source tree (71 subsystems including `i-compiler`, `i-sys`, `compiler`, `clim`, `clos`, `mailer`, `network`, `debugger`, `storage`, `sys`, `sys2`, `embedding`, `ifep`, etc.) is available directly in the repository at:
+[`genera-original/sys.sct/`](file:///home/pl/projects/ivory/genera-original/sys.sct/)
 
 #### Primary Subsystems & Architecture Mapping:
 
-| # | Subsystem Directory | Domain & Key Responsibilities | Key Files / Subdirectories |
+| # | Subsystem Directory | Domain & Key Responsibilities | Key Canonical Files |
 |---|---|---|---|
-| 1 | [`compiler/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/compiler/) & [`i-compiler/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-compiler/) | **Compiler & Instruction Decoding**: High-level Lisp compiler frontend (`compiler/`) and dedicated Ivory architecture code generator/disassembler (`i-compiler/`). | `i-compiler/disassemble.lisp.~60~`, `i-compiler/i-back-end.lisp.~371~`, `i-compiler/i-instruction-set.lisp.~12~`, `compiler/defs.lisp.~383~`, `compiler/byte-lap.lisp.~45~` |
-| 2 | [`i-sys/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-sys/) | **Virtual Ivory System Substrate**: Low-level Ivory processor definitions, opcode declarations, interrupts, linker, and wired console/screen drivers. | `opdef.lisp.~103~` (canonical opcode specifications), `interrupts.lisp.~187~`, `linker.lisp.~26~`, `float.lisp.~86~`, `wired-console.lisp.~17~` |
-| 3 | [`sys/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/sys/) & [`sys2/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/sys2/) | **General System Substrate**: Cold-load sequencing, command processor loop, memory allocation, arithmetic primitives (bignums, complex, double floats), and character sets. | `sys/cold-load.lisp.~288~`, `sys/cold-load-stream.lisp.~6~`, `sys/command-loop.lisp.~200~`, `sys2/bignum.lisp.~130~`, `sys2/defmac.lisp.~117~`, `sys2/character-styles.lisp.~214~` |
-| 4 | [`embedding/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/embedding/) | **Coprocessor Life Support & Host Integration**: Embedded life-support protocol (`embCommunicationArea`), ring queues, buffers, and host-specific drivers for VLM, MacIvory, and UX1200/Solstice. | `emb-buffer.lisp.~54~`, `emb-queue.lisp.~35~`, `emb-message-channel.lisp.~2~`, `embedding-support.lisp.~9~`, `macivory/`, `ux/`, `rpc/` |
-| 5 | [`network/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/network/) | **Networking Substrate & Drivers**: Network protocols (Chaosnet, TCP/IP, DNA/DECnet) and low-level hardware interface drivers (emb network channel, VLM network hooks, Ivory technical details). | `chaos-ncp.lisp.~310~`, `chaos-defs.lisp.~176~`, `distribution.lisp.~348~`, `dna.lisp.~8~`, host network interface bindings |
-| 6 | [`debugger/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/debugger/) | **Genera Debugger**: Interactive debugger UI, condition system, automatic bug reporter, frame analyzer, and call stack backtrace formatting. | `debugger.lisp.~784~`, `display-debugger.lisp.~38~`, `commands.lisp.~19~`, `condition.lisp.~120~`, `analyze.lisp.~16~` |
-| 7 | [`window/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/window/) | **Window System & Graphics Substrate**: Base window classes, stream presentation graphics, bitmap screens, color map management, blinkers, dimmer, and mouse cursor handling. | `baswin.lisp.~713~`, `basstr.lisp.~645~`, `bitmap-screen.lisp.~38~`, `blinkers.lisp.~88~`, `colors.lisp.~23~`, `dimmer.lisp.~4026~`, `dynamic-windows/` |
-| 8 | [`gc/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/gc/) | **Garbage Collector Substrate**: Ivory Ephemeral Garbage Collector (IGC), full/in-place garbage collection, cold memory reorganization, and area/region allocation. | `igc.lisp.~252~`, `igc-cold.lisp.~88~`, `full-gc.lisp.~96~`, `gc-defs.lisp.~62~`, `reorder-memory.lisp.~295~` |
-| 9 | [`storage/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/storage/) | **Storage Subsystem (Memory & Disk)**: Virtual memory management (quantum mapping, area descriptions, page tables, page faults, stack wiring) and disk architecture (geometry, disk drivers, partition tables, pack labels). | `storage.lisp.~818~`, `i-storage-defs.lisp.~89~`, `stack-wiring.lisp.~30~`, `disk-definitions.lisp.~90~`, `disk-driver.lisp.~210~`, `embedded-disk-driver.lisp.~71~`, `vlm-disk-utilities.lisp.~1~` |
+| 1 | [`compiler/`](file:///home/pl/projects/ivory/genera-original/sys.sct/compiler/) & [`i-compiler/`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/) | **Compiler & Instruction Decoding**: High-level Lisp compiler frontend (`compiler/`) and dedicated Ivory architecture code generator/disassembler (`i-compiler/`). | [`disassemble.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/disassemble.lisp), [`i-back-end.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/i-back-end.lisp), [`i-instruction-set.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/i-instruction-set.lisp) |
+| 2 | [`i-sys/`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/) | **Hardware & Virtual Ivory Substrate**: Low-level Ivory processor definitions, opcode declarations, registers, interrupts, motherboard drivers, and wired console. | [`opdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/opdef.lisp), [`sysdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdef.lisp), [`sysdf1.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdf1.lisp), [`io-register-definitions.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/io-register-definitions.lisp), [`configuration.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/configuration.lisp), [`interrupts.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/interrupts.lisp) |
+| 3 | [`sys/`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/) & [`sys2/`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/) | **General System Substrate**: Cold-load sequencing, command processor loop, memory allocation, arithmetic primitives (bignums, complex, double floats), and character sets. | [`cold-load.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/cold-load.lisp), [`cold-load-stream.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/cold-load-stream.lisp), [`istack.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/istack.lisp), [`i-allocate.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/i-allocate.lisp), [`bignum.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/bignum.lisp), [`memory-cold.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/memory-cold.lisp) |
+| 4 | [`embedding/`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/) | **Coprocessor Life Support & Host Integration**: Embedded life-support protocol (`embCommunicationArea`), ring queues, buffers, and host-specific drivers for MacIvory and UX1200/Solstice. | [`emb-buffer.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/emb-buffer.lisp), [`emb-queue.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/emb-queue.lisp), [`embedding-support.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/embedding-support.lisp) |
+| 5 | [`network/`](file:///home/pl/projects/ivory/genera-original/sys.sct/network/) | **Networking Substrate & Drivers**: Network protocols (Chaosnet, TCP/IP, DNA/DECnet) and low-level hardware interface drivers (emb network channel, Ethernet controllers). | [`chaos-ncp.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/network/chaos-ncp.lisp), [`chaos-defs.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/network/chaos-defs.lisp), [`distribution.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/network/distribution.lisp) |
+| 6 | [`debugger/`](file:///home/pl/projects/ivory/genera-original/sys.sct/debugger/) | **Genera Debugger**: Interactive debugger UI, condition system, automatic bug reporter, frame analyzer, and call stack backtrace formatting. | `debugger.lisp`, `display-debugger.lisp`, `commands.lisp`, `condition.lisp`, `analyze.lisp` |
+| 7 | [`window/`](file:///home/pl/projects/ivory/genera-original/sys.sct/window/) | **Window System & Graphics Substrate**: Base window classes, stream presentation graphics, bitmap screens, color map management, blinkers, dimmer, and mouse cursor handling. | `baswin.lisp`, `basstr.lisp`, `bitmap-screen.lisp`, `blinkers.lisp`, `colors.lisp`, `dimmer.lisp` |
+| 8 | [`gc/`](file:///home/pl/projects/ivory/genera-original/sys.sct/gc/) | **Garbage Collector Substrate**: Ivory Ephemeral Garbage Collector (IGC), full/in-place garbage collection, cold memory reorganization, and area/region allocation. | `igc.lisp`, `igc-cold.lisp`, `full-gc.lisp`, `gc-defs.lisp`, `reorder-memory.lisp` |
+| 9 | [`storage/`](file:///home/pl/projects/ivory/genera-original/sys.sct/storage/) | **Storage Subsystem (Memory & Disk)**: Virtual memory management (quantum mapping, area descriptions, page tables, page faults, stack wiring) and disk architecture (geometry, disk drivers, partition tables, pack labels). | `storage.lisp`, `i-storage-defs.lisp`, `stack-wiring.lisp`, `disk-definitions.lisp`, `disk-driver.lisp`, `merlin-esdi-disk-driver.lisp` |
+| 10| [`ifep/`](file:///home/pl/projects/ivory/genera-original/sys.sct/ifep/) | **Front End Processor Kernel & Overlays**: Canonical compiled FEP kernel and modular `.flod` subsystem overlays. | `i328-kernel.fep`, `i325-bol.fep`, `i328-debug.flod`, `i328-disk.flod`, `i328-loaders.flod`, `i328-lisp.flod` |
 
-### 8.6 Architectural Caveat: VLM Scope of OpenGenera 2.0 Sources
-> [!WARNING]
-> **OpenGenera 2.0 Sources Divergence vs Physical Hardware**:
-> OpenGenera 2.0 was developed as a software-emulated Virtual Lisp Machine (VLM) running on 64-bit Unix hosts (DEC Alpha OSF/1 and Linux).
->
-> As a result, the source files in `og2/combined-release/sys.sct/` frequently reflect **only the software components that work on VLM** or contain conditional compilation (`#+VLM` vs `#+(and IMach (not VLM))`):
-> - **Page Sizing**: VLM uses **8,192-word (8 KiB) host VM pages** (`#+VLM 2048` in 32-bit words), whereas physical Ivory hardware uses **256-word pages / 1,280-byte sectors** (`#+(and IMach (not VLM)) 320` in 32-bit words).
-> - **Hardware Peripherals**: Low-level drivers for standalone physical hardware controllers (Western Digital WD33C93 SCSI controller, Merlin ESDI controller, physical PHT hardware map cache) are often stubbed, bypassed, or absent in the VLM release tree.
-> - **Ground Truth Cross-Referencing**: When designing hardware emulation for physical Ivory (XL1200, MacIvory, UX1200), do not rely solely on OpenGenera 2.0 source code. Always cross-reference with:
->   1. **Recovered C Bootloader Sources**: [`docs/reference/macivory/substrate/`](file:///home/pl/projects/ivory/docs/reference/macivory/substrate/) (`Hardware-Init.c`, `Ivory.c`, `MacIvory-SCSI-Channel.c`, `embed.c`).
->   2. **Physical Boot ROM & FEP Dumps**: `ivory-fep-roms/fep330/rom.dump`, `Device-PROM`, and `IFEP-Kernel`.
->   3. **Official Hardware Architecture Specifications**: *I-Machine Architecture Specification* and *Symbolics XL1200 Hardware Architecture Guide*.
+### 8.6 Distribution Media & Platform Integration Assets
+- **Genera 8.3 Worlds**: Located at [`genera-original/worlds/`](file:///home/pl/projects/ivory/genera-original/worlds/) (`genera_8_3.ilod`, `genera_8_3_maci_delivery.ilod`, `genera_8_3_ux_delivery.ilod`, `color_from_genera_8_3.ilod`, `netboot_core_genera_8_3.ilod`).
+- **MacIvory 9GB Virginal Disk Image**: Located at [`macivory/MacIvory_Virginal_9GB.img`](file:///home/pl/projects/ivory/macivory/MacIvory_Virginal_9GB.img) (8.5 GiB raw image with pristine FEP partition and Genera volumes).
+- **Sun UX400/UX1200 Support Software**: Located at [`genera-original/sun/sun-ux-support/`](file:///home/pl/projects/ivory/genera-original/sun/sun-ux-support/) (`src/` with C life support: `embed.c`, `embed.h`, `fepfs.c`, `genera.c`, `map.c`, `ivory_*.c`).
 
 ---
 

@@ -91,11 +91,41 @@ While the physical Genera 8.3 CD-ROM is held privately, its direct architectural
    - **URI**: `https://unlambda.com/download/genera/`
    - Hosts `Genera-8-5.vlod`, `snap3.tar.gz`, `snap4.tar.gz`, and Linux VLM wrappers.
 
-### 3.2 Local Combined Release Tree in Workspace
-The complete, combined release tree for OpenGenera 2.0 is available directly within this repository:
-- **Location**: [`og2/combined-release/sys.sct/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/)
-- **Contents**: 5,299 files across 71 system subsystems (e.g. `i-compiler/`, `i-sys/`, `sys/`, `sys2/`, `storage/`, `network/`, `clim/`, `clos/`, `debugger/`).
-- **Purpose**: Serves as the primary local reference for Ivory instruction semantics, macros, compiler AST structures, and life-support channel definitions.
+### 3.2 Local Genera 8.3 System Distribution in Workspace
+The complete, canonical release tree for Genera 8.3 is available directly within this repository:
+- **Location**: [`genera-original/sys.sct/`](file:///home/pl/projects/ivory/genera-original/sys.sct/)
+- **Contents**: 71 complete system subsystems (e.g. `i-compiler/`, `i-sys/`, `sys/`, `sys2/`, `storage/`, `embedding/`, `network/`, `ifep/`, `clim/`, `clos/`, `debugger/`).
+- **Purpose**: Ground truth for physical Ivory instruction semantics, internal registers, motherboard drivers, compiler backend, and life-support protocols.
+
+### 3.3 Genera 8.3 World Images (`genera-original/worlds/`)
+The repository includes authentic compiled Genera 8.3 world images:
+- **[`genera-original/worlds/genera_8_3.ilod`](file:///home/pl/projects/ivory/genera-original/worlds/genera_8_3.ilod)** (56,834,560 bytes): Full Genera 8.3 system world image.
+- **[`genera-original/worlds/genera_8_3_maci_delivery.ilod`](file:///home/pl/projects/ivory/genera-original/worlds/genera_8_3_maci_delivery.ilod)** (23,509,760 bytes): MacIvory delivery world image.
+- **[`genera-original/worlds/genera_8_3_ux_delivery.ilod`](file:///home/pl/projects/ivory/genera-original/worlds/genera_8_3_ux_delivery.ilod)** (24,736,000 bytes): Solstice / UX400 / UX1200 delivery world image.
+- **[`genera-original/worlds/color_from_genera_8_3.ilod`](file:///home/pl/projects/ivory/genera-original/worlds/color_from_genera_8_3.ilod)** (20,928,000 bytes): Color graphics system world image.
+- **[`genera-original/worlds/netboot_core_genera_8_3.ilod`](file:///home/pl/projects/ivory/genera-original/worlds/netboot_core_genera_8_3.ilod)** (344,320 bytes): Minimal netboot core world.
+- Accompanying `.load` descriptors: `genera_8_3.load` and `netboot_core_genera_8_3.load`.
+
+### 3.4 MacIvory Virginal 9GB Disk Image
+- **Location**: [`macivory/MacIvory_Virginal_9GB.img`](file:///home/pl/projects/ivory/macivory/MacIvory_Virginal_9GB.img) (9,105,018,880 bytes / 8.5 GiB).
+- **Format**: Raw disk image containing clean, uncorrupted FEP partition, Genera 8.3 paging partitions, and file system worlds for MacIvory Model 1/2/3 systems.
+
+### 3.5 Genera 8.3 IFEP Binaries (`genera-original/sys.sct/ifep/`)
+- **`i328-kernel.fep`** (247,040 bytes): Canonical compiled FEP kernel version 328.
+- **`i325-bol.fep`** (390,400 bytes): Boot and offline loader.
+- **Loadable FEP Overlays (`.flod`)**:
+  - `i328-debug.flod` (106,088 bytes): Interactive FEP debugger.
+  - `i328-disk.flod` (60,596 bytes): FEP disk partition and format drivers.
+  - `i328-loaders.flod` (57,125 bytes): World image and band loaders.
+  - `i328-lisp.flod` (22,212 bytes): Lisp system boot hooks.
+  - `i328-tests.flod` (14,843 bytes): Hardware diagnostic and memory test suite.
+  - `i328-info.flod` (14,289 bytes): Hardware identification and environment display.
+
+### 3.6 Sun UX400/UX1200 Support Software (`genera-original/sun/sun-ux-support/`)
+- **Unix Life Support Sources**: [`genera-original/sun/sun-ux-support/src/`](file:///home/pl/projects/ivory/genera-original/sun/sun-ux-support/src/)
+  - C sources for host life support: `embed.c`, `embed.h`, `fepfs.c`, `fepfs.h`, `genera.c`, `map.c`, `ivory_embed.c`, `ivory_disk.c`, `ivory_network.c`, `if_emb.c`, etc.
+- **Host Binaries**: Sun-3 and Sun-4 utilities for FEP file manipulation (`show-fep-directory`, `create-fep-partition`, `write-fep-file`, `read-fep-file`, `install-fep-kernel`, `ivory-life`).
+- **Font Library**: Full BDF fonts in [`genera-original/sun/sun-ux-support/fonts/`](file:///home/pl/projects/ivory/genera-original/sun/sun-ux-support/fonts/).
 
 ---
 

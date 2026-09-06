@@ -2,7 +2,7 @@
 //!
 //! Provides the virtual X11 graphics and event tunnel between guest Genera
 //! and the host X server (or nested Xephyr server), replicating
-//! `linux-vlm/life-support/console.c` and `embed.h`.
+//! `genera-original/sun/sun-ux-support/src/` (`genera.c`, `embed.h`) and `genera-original/sys.sct/embedding/`.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;

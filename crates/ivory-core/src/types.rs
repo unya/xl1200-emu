@@ -77,7 +77,7 @@ pub enum DataType {
     SparePointer2 = 0o37,
 
     PhysicalAddress = 0o40,
-    SpareImmediate1 = 0o41,
+    LogicVariable = 0o41,
     SparePointer3 = 0o42,
     Character = 0o43,
     SparePointer4 = 0o44,
@@ -104,6 +104,13 @@ pub enum DataType {
 }
 
 impl DataType {
+    /// Alias for DataType::LogicVariable (0o41).
+    #[allow(non_upper_case_globals)]
+    pub const SpareImmediate1: DataType = DataType::LogicVariable;
+    /// ExternalValueCellPointer is an alias for OneQForward (0o04) in Genera/Ivory.
+    #[allow(non_upper_case_globals)]
+    pub const ExternalValueCellPointer: DataType = DataType::OneQForward;
+
     #[inline]
     pub const fn from_bits(tag: u8) -> Self {
         let tag = tag & 0x3F;
@@ -140,7 +147,7 @@ impl DataType {
             0o36 => DataType::SparePointer1,
             0o37 => DataType::SparePointer2,
             0o40 => DataType::PhysicalAddress,
-            0o41 => DataType::SpareImmediate1,
+            0o41 => DataType::LogicVariable,
             0o42 => DataType::SparePointer3,
             0o43 => DataType::Character,
             0o44 => DataType::SparePointer4,
@@ -195,7 +202,7 @@ impl DataType {
             DataType::SparePointer1 => 0o36,
             DataType::SparePointer2 => 0o37,
             DataType::PhysicalAddress => 0o40,
-            DataType::SpareImmediate1 => 0o41,
+            DataType::LogicVariable => 0o41,
             DataType::SparePointer3 => 0o42,
             DataType::Character => 0o43,
             DataType::SparePointer4 => 0o44,

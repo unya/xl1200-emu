@@ -1,7 +1,8 @@
 //! Embedded Network Channel (`EmbNetworkChannel`, Type 3).
 //!
 //! Provides Ethernet / packet network communication between guest and host,
-//! replicating `docs/reference/macivory/substrate/embed.h` and `linux-vlm/life-support/network.c`.
+//! replicating `docs/reference/macivory/substrate/embed.h`, `genera-original/sun/sun-ux-support/src/ivory_network.c`,
+//! and `genera-original/sys.sct/embedding/`.
 
 use std::collections::VecDeque;
 use ivory_core::address::Address;

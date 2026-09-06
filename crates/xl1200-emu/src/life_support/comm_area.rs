@@ -1,6 +1,7 @@
 //! Embedded Communication Area (`embCommunicationArea`) structure & definitions.
 //!
-//! Maps to `docs/reference/macivory/substrate/embed.h` and `linux-vlm/life-support/embed.h`.
+//! Maps to `docs/reference/macivory/substrate/embed.h`, `genera-original/sun/sun-ux-support/src/embed.h`,
+//! and `genera-original/sys.sct/embedding/`.
 
 use ivory_core::address::Address;
 use ivory_core::types::{CdrCode, DataType, Word};

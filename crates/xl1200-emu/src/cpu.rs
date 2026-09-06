@@ -6,6 +6,12 @@ use ivory_core::instruction::{op, AddressingMode, HalfwordInstruction};
 use ivory_core::types::{CdrCode, DataType, Word};
 use crate::bus::SystemBus;
 use crate::registers::{reg, InternalRegisters};
+use crate::subprimitives::AluSubprimitives;
+
+pub const SYMBOL_T_ADDRESS: u32 = 0o001011005;
+pub const SYMBOL_NIL_ADDRESS: u32 = 0o001011000;
+pub const SYMBOL_T: Word = Word::new(CdrCode::Next, DataType::Symbol, SYMBOL_T_ADDRESS);
+pub const SYMBOL_NIL: Word = Word::new(CdrCode::Next, DataType::Nil, 0);
 
 /// Ivory CPU hardware execution engine.
 pub struct IvoryCpu {
@@ -23,6 +29,14 @@ pub struct IvoryCpu {
     pub waiting_for_event: bool,
     /// Pending interrupt or sequence break requested
     pub interrupt_pending: bool,
+    /// ALU rotate latch register
+    pub rotate_latch: u32,
+    /// ALU overflow indicator
+    pub alu_overflow: bool,
+    /// ALU borrow indicator
+    pub alu_borrow: bool,
+    /// ALU signed less-than indicator
+    pub alu_less_than: bool,
 }
 
 impl Default for IvoryCpu {
@@ -42,6 +56,10 @@ impl IvoryCpu {
             binding_stack_limit: Address(0o000040000),
             waiting_for_event: false,
             interrupt_pending: false,
+            rotate_latch: 0,
+            alu_overflow: false,
+            alu_borrow: false,
+            alu_less_than: false,
         }
     }
 
@@ -54,6 +72,10 @@ impl IvoryCpu {
         self.binding_stack_limit = Address(0o000040000);
         self.waiting_for_event = false;
         self.interrupt_pending = false;
+        self.rotate_latch = 0;
+        self.alu_overflow = false;
+        self.alu_borrow = false;
+        self.alu_less_than = false;
         self.sync_state_from_registers();
     }
 
@@ -758,10 +780,29 @@ impl IvoryCpu {
             }
 
             op::LOOP_DECREMENT_TOS => {
+                if self.state.tos.tag() != DataType::Fixnum {
+                    return Err(format!("unary-arithmetic-operand-type-error: LOOP_DECREMENT_TOS requires Fixnum TOS, got {:?}", self.state.tos.tag()));
+                }
                 let count = (self.state.tos.data() as i32) - 1;
                 self.state.tos = Word::new(CdrCode::Next, DataType::Fixnum, count as u32);
                 bus.write_word(self.state.sp, self.state.tos);
                 if count > 0 {
+                    self.apply_branch(inst_pc, inst.branch_displacement());
+                }
+            }
+
+            op::LOOP_INCREMENT_TOS_LESS_THAN => {
+                if self.state.tos.tag() != DataType::Fixnum {
+                    return Err(format!("binary-arithmetic-operand-type-error: LOOP_INCREMENT_TOS_LESS_THAN requires Fixnum TOS, got {:?}", self.state.tos.tag()));
+                }
+                let limit_word = bus.read_word(self.state.sp - 1);
+                if limit_word.tag() != DataType::Fixnum {
+                    return Err(format!("binary-arithmetic-operand-type-error: LOOP_INCREMENT_TOS_LESS_THAN requires Fixnum limit at SP-1, got {:?}", limit_word.tag()));
+                }
+                let new_idx = (self.state.tos.data() as i32) + 1;
+                self.state.tos = Word::new(CdrCode::Next, DataType::Fixnum, new_idx as u32);
+                bus.write_word(self.state.sp, self.state.tos);
+                if new_idx <= (limit_word.data() as i32) {
                     self.apply_branch(inst_pc, inst.branch_displacement());
                 }
             }
@@ -836,6 +877,41 @@ impl IvoryCpu {
                 let arg2 = self.read_operand(inst, bus);
                 let res = (arg1.data() as i32) > (arg2.data() as i32);
                 self.push_stack(bus, Self::make_boolean(res));
+            }
+
+            op::TYPE_MEMBER_0..=op::TYPE_MEMBER_7 => {
+                let mask = AluSubprimitives::type_member_mask(inst.raw);
+                let tag = (self.state.tos.tag_bits() & 0x3F) as usize;
+                let matched = ((mask >> tag) & 1) != 0;
+                let res = if matched {
+                    Word::new(CdrCode::Next, DataType::Symbol, SYMBOL_T_ADDRESS)
+                } else {
+                    Word::new(CdrCode::Next, DataType::Nil, 0)
+                };
+                if inst.opcode <= op::TYPE_MEMBER_3 {
+                    self.state.tos = res;
+                    bus.write_word(self.state.sp, res);
+                } else {
+                    self.push_stack(bus, res);
+                }
+            }
+
+            op::UNSIGNED_LESSP | op::UNSIGNED_LESSP_NO_POP => {
+                let arg2 = self.read_operand(inst, bus);
+                let a = self.state.tos.data();
+                let b = arg2.data();
+                let matched = a < b;
+                let res = if matched {
+                    Word::new(CdrCode::Next, DataType::Symbol, SYMBOL_T_ADDRESS)
+                } else {
+                    Word::new(CdrCode::Next, DataType::Nil, 0)
+                };
+                if inst.opcode == op::UNSIGNED_LESSP {
+                    self.state.tos = res;
+                    bus.write_word(self.state.sp, res);
+                } else {
+                    self.push_stack(bus, res);
+                }
             }
 
             // ============================================================
@@ -1033,6 +1109,44 @@ impl IvoryCpu {
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, res as u32));
             }
 
+            op::ROT => {
+                let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
+                if arg1.tag() != DataType::Fixnum || arg2.tag() != DataType::Fixnum {
+                    return Err(format!("two-operand-fixnum-type-error: ROT requires Fixnum operands, got {:?} and {:?}", arg1.tag(), arg2.tag()));
+                }
+                let res = AluSubprimitives::rot(arg1.data(), arg2.data());
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, res));
+            }
+
+            op::LSH => {
+                let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
+                if arg1.tag() != DataType::Fixnum || arg2.tag() != DataType::Fixnum {
+                    return Err(format!("two-operand-fixnum-type-error: LSH requires Fixnum operands, got {:?} and {:?}", arg1.tag(), arg2.tag()));
+                }
+                let res = AluSubprimitives::lsh(arg1.data(), arg2.signed_data());
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, res));
+            }
+
+            op::ALU => {
+                let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
+                if arg1.tag() != DataType::Fixnum || arg2.tag() != DataType::Fixnum {
+                    return Err(format!("two-operand-fixnum-type-error: ALU requires Fixnum operands, got {:?} and {:?}", arg1.tag(), arg2.tag()));
+                }
+                let alu_ctrl = self.registers.alu_and_rotate_control.data();
+                let alu_res = AluSubprimitives::alu_compute(alu_ctrl, arg1.data(), arg2.data(), &mut self.rotate_latch)?;
+                self.alu_overflow = alu_res.overflow;
+                self.alu_borrow = alu_res.borrow;
+                self.alu_less_than = alu_res.less_than;
+                if let Some(cin) = alu_res.new_carry_in {
+                    let updated_ctrl = (alu_ctrl & !(1 << 10)) | (cin << 10);
+                    self.registers.alu_and_rotate_control = Word::new(CdrCode::Next, DataType::Fixnum, updated_ctrl);
+                }
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, alu_res.result));
+            }
+
             op::POINTER_PLUS => {
                 let offset = self.pop_stack(bus);
                 let base = self.read_operand(inst, bus);
@@ -1198,6 +1312,237 @@ impl IvoryCpu {
                 let val = self.pop_stack(bus);
                 let ptr = self.read_operand(inst, bus);
                 bus.write_word(Address(ptr.data()), val);
+            }
+
+            op::STORE_CONDITIONAL => {
+                let new_val = self.read_operand(inst, bus);
+                let old_val = self.pop_stack(bus);
+                let loc_val = self.pop_stack(bus);
+                if loc_val.tag() != DataType::Locative {
+                    return Err(format!("operand-1-type-error: STORE_CONDITIONAL requires Locative, got {:?}", loc_val.tag()));
+                }
+                let addr = Address(loc_val.data());
+                let cur_word = bus.read_word(addr);
+                if cur_word.tag_bits() == old_val.tag_bits() && cur_word.data() == old_val.data() {
+                    let written = Word::new(cur_word.cdr(), new_val.tag(), new_val.data());
+                    bus.write_word(addr, written);
+                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Symbol, SYMBOL_T_ADDRESS));
+                } else {
+                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Nil, 0));
+                }
+            }
+
+            op::TAG => {
+                let obj = self.read_operand(inst, bus);
+                let tag_num = (obj.tag_bits() & 0x3F) as u32;
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, tag_num));
+            }
+
+            op::SET_TAG => {
+                let tag_val = self.read_operand(inst, bus);
+                if tag_val.tag() != DataType::Fixnum {
+                    return Err(format!("one-operand-fixnum-type-error: SET_TAG requires Fixnum tag, got {:?}", tag_val.tag()));
+                }
+                let new_tag = DataType::from_bits((tag_val.data() & 0x3F) as u8);
+                self.state.tos = Word::new(self.state.tos.cdr(), new_tag, self.state.tos.data());
+                bus.write_word(self.state.sp, self.state.tos);
+            }
+
+            op::DEREFERENCE => {
+                let var = self.read_operand(inst, bus);
+                let mut curr = var;
+                for _ in 0..16 {
+                    match curr.tag() {
+                        DataType::OneQForward
+                        | DataType::ElementForward
+                        | DataType::HeaderForward => {
+                            curr = bus.read_word(Address(curr.data()));
+                        }
+                        DataType::LogicVariable => {
+                            curr = Word::new(CdrCode::Next, DataType::OneQForward, curr.data());
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                self.push_stack(bus, curr);
+            }
+
+            op::MERGE_CDR_NO_POP => {
+                let op_addr = self.get_operand_address(inst);
+                let op_word = bus.read_word(op_addr);
+                let new_tos = Word::new(op_word.cdr(), self.state.tos.tag(), self.state.tos.data());
+                self.state.tos = new_tos;
+                bus.write_word(self.state.sp, new_tos);
+            }
+
+            op::SET_CDR_CODE_1 | op::SET_CDR_CODE_2 => {
+                let op_addr = self.get_operand_address(inst);
+                let w = bus.read_word(op_addr);
+                let new_cdr = if inst.opcode == op::SET_CDR_CODE_1 {
+                    CdrCode::Illegal
+                } else {
+                    CdrCode::Normal
+                };
+                let updated = Word::new(new_cdr, w.tag(), w.data());
+                bus.write_word(op_addr, updated);
+                if op_addr == self.state.sp {
+                    self.state.tos = updated;
+                }
+            }
+
+            op::MEMBER => {
+                let list_arg = self.read_operand(inst, bus);
+                let item = self.state.tos;
+                let mut curr = list_arg;
+                let mut found = None;
+                while !Self::is_nil(curr) && curr.data() != 0 {
+                    if curr.tag() != DataType::List {
+                        return Err(format!("ListTypeException: MEMBER expected list, got {:?}", curr.tag()));
+                    }
+                    let car_word = bus.read_word(Address(curr.data()));
+                    if car_word.tag_bits() == item.tag_bits() && car_word.data() == item.data() {
+                        found = Some(Word::new(CdrCode::Next, DataType::List, curr.data()));
+                        break;
+                    }
+                    curr = match car_word.cdr() {
+                        CdrCode::Next => Word::new(CdrCode::Next, DataType::List, curr.data() + 1),
+                        CdrCode::Normal => bus.read_word(Address(curr.data() + 1)),
+                        CdrCode::Illegal => Word::new(CdrCode::Next, DataType::Nil, 0),
+                        _ => Word::new(CdrCode::Next, DataType::Nil, 0),
+                    };
+                }
+                let res = found.unwrap_or_else(|| Word::new(CdrCode::Next, DataType::Nil, 0));
+                self.state.tos = res;
+                bus.write_word(self.state.sp, self.state.tos);
+            }
+
+            op::ASSOC => {
+                let alist_arg = self.read_operand(inst, bus);
+                let item = self.state.tos;
+                let mut curr = alist_arg;
+                let mut found = None;
+                while !Self::is_nil(curr) && curr.data() != 0 {
+                    if curr.tag() != DataType::List {
+                        return Err(format!("ListTypeException: ASSOC expected list, got {:?}", curr.tag()));
+                    }
+                    let pair_word = bus.read_word(Address(curr.data()));
+                    if !Self::is_nil(pair_word) && pair_word.data() != 0 {
+                        if pair_word.tag() != DataType::List {
+                            return Err(format!("assoc-list-element-not-list: expected pair in alist, got {:?}", pair_word.tag()));
+                        }
+                        let key_word = bus.read_word(Address(pair_word.data()));
+                        if key_word.tag_bits() == item.tag_bits() && key_word.data() == item.data() {
+                            found = Some(Word::new(CdrCode::Next, DataType::List, pair_word.data()));
+                            break;
+                        }
+                    }
+                    curr = match pair_word.cdr() {
+                        CdrCode::Next => Word::new(CdrCode::Next, DataType::List, curr.data() + 1),
+                        CdrCode::Normal => bus.read_word(Address(curr.data() + 1)),
+                        CdrCode::Illegal => Word::new(CdrCode::Next, DataType::Nil, 0),
+                        _ => Word::new(CdrCode::Next, DataType::Nil, 0),
+                    };
+                }
+                let res = found.unwrap_or_else(|| Word::new(CdrCode::Next, DataType::Nil, 0));
+                self.state.tos = res;
+                bus.write_word(self.state.sp, self.state.tos);
+            }
+
+            op::RGETF => {
+                let plist_arg = self.read_operand(inst, bus);
+                let key = self.state.tos;
+                let mut curr = plist_arg;
+                let mut found = None;
+                while !Self::is_nil(curr) && curr.data() != 0 {
+                    if curr.tag() != DataType::List {
+                        return Err(format!("ListTypeException: RGETF expected list, got {:?}", curr.tag()));
+                    }
+                    let prop_key = bus.read_word(Address(curr.data()));
+                    let val_cell = match prop_key.cdr() {
+                        CdrCode::Next => Word::new(CdrCode::Next, DataType::List, curr.data() + 1),
+                        CdrCode::Normal => bus.read_word(Address(curr.data() + 1)),
+                        _ => {
+                            return Err("odd-length plist in RGETF".to_string());
+                        }
+                    };
+                    if Self::is_nil(val_cell) || val_cell.data() == 0 {
+                        return Err("odd-length plist in RGETF".to_string());
+                    }
+                    let prop_val = bus.read_word(Address(val_cell.data()));
+                    let next_plist = match prop_val.cdr() {
+                        CdrCode::Next => Word::new(CdrCode::Next, DataType::List, val_cell.data() + 1),
+                        CdrCode::Normal => bus.read_word(Address(val_cell.data() + 1)),
+                        CdrCode::Illegal => Word::new(CdrCode::Next, DataType::Nil, 0),
+                        _ => Word::new(CdrCode::Next, DataType::Nil, 0),
+                    };
+                    if prop_key.tag_bits() == key.tag_bits() && prop_key.data() == key.data() {
+                        found = Some((prop_val, next_plist));
+                        break;
+                    }
+                    curr = next_plist;
+                }
+                if let Some((v, tail)) = found {
+                    self.state.tos = Word::new(CdrCode::Next, v.tag(), v.data());
+                    bus.write_word(self.state.sp, self.state.tos);
+                    self.push_stack(bus, Word::new(CdrCode::Next, tail.tag(), tail.data()));
+                } else {
+                    self.state.tos = Word::new(CdrCode::Next, DataType::Nil, 0);
+                    bus.write_word(self.state.sp, self.state.tos);
+                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Nil, 0));
+                }
+            }
+
+            op::UNIFY => {
+                let term2 = self.read_operand(inst, bus);
+                let term1 = self.pop_stack(bus);
+                if term1.tag_bits() == term2.tag_bits() && term1.data() == term2.data() {
+                    // Identical terms unify trivially
+                } else {
+                    return Err(format!("unify-exception: trap to Lisp unification handler for term1={:?} term2={:?}", term1, term2));
+                }
+            }
+
+            op::LOGIC_TAIL_TEST => {
+                let loc = self.read_operand(inst, bus);
+                let res = match loc.tag() {
+                    DataType::List | DataType::ListInstance => {
+                        Word::new(CdrCode::Next, DataType::Nil, 0)
+                    }
+                    DataType::OneQForward => {
+                        Word::new(CdrCode::Next, DataType::Symbol, SYMBOL_T_ADDRESS)
+                    }
+                    _ => {
+                        return Err(format!("logic-tail-test-exception: invalid tag for logic tail test: {:?}", loc.tag()));
+                    }
+                };
+                self.push_stack(bus, res);
+            }
+
+            op::PUSH_GLOBAL_LOGIC_VARIABLE => {
+                let addr = self.bar[2].base;
+                let evc = Word::new(CdrCode::Next, DataType::OneQForward, addr.as_u32());
+                bus.write_word(addr, evc);
+                self.bar[2].base = self.bar[2].base + 1;
+                self.push_stack(bus, evc);
+            }
+
+            op::PUSH_LOCAL_LOGIC_VARIABLES => {
+                let count_word = self.read_operand(inst, bus);
+                if count_word.tag() == DataType::Fixnum {
+                    let n = count_word.data() as usize;
+                    for _ in 0..n {
+                        self.state.sp = self.state.sp + 1;
+                        let lvar = Word::new(CdrCode::Next, DataType::LogicVariable, self.state.sp.as_u32());
+                        bus.write_word(self.state.sp, lvar);
+                        self.state.tos = lvar;
+                    }
+                    if n > 0 {
+                        self.sync_registers_from_state();
+                    }
+                } else {
+                    tracing::trace!("PUSH_LOCAL_LOGIC_VARIABLES operand is not Fixnum: {:?}", count_word.tag());
+                }
             }
 
             op::BLOCK_0_WRITE..=op::BLOCK_3_WRITE => {
@@ -1609,6 +1954,56 @@ impl IvoryCpu {
                     DataType::Fixnum
                 };
                 self.push_stack(bus, Word::new(CdrCode::Next, tag, result));
+            }
+
+            op::P_LDB => {
+                let rotation = (inst.raw & 0x1F) as u8;
+                let size = (((inst.raw >> 5) & 0x1F) + 1) as u8;
+                let ptr = self.pop_stack(bus);
+                let mem_word = bus.read_word(Address(ptr.data()));
+                let result = AluSubprimitives::ldb_rotated(size, rotation, mem_word.data());
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, result));
+            }
+
+            op::P_TAG_LDB => {
+                let rotation = (inst.raw & 0x1F) as u8;
+                let size = (((inst.raw >> 5) & 0x1F) + 1) as u8;
+                let ptr = self.pop_stack(bus);
+                let mem_word = bus.read_word(Address(ptr.data()));
+                let tag_byte = ((mem_word.as_u64() >> 32) & 0xFF) as u32;
+                let result = AluSubprimitives::ldb_rotated(size, rotation, tag_byte);
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, result));
+            }
+
+            op::P_DPB => {
+                let position = (inst.raw & 0x1F) as u8;
+                let size = (((inst.raw >> 5) & 0x1F) + 1) as u8;
+                let ptr = self.pop_stack(bus);
+                let newbyte = self.pop_stack(bus);
+                if newbyte.tag() != DataType::Fixnum {
+                    return Err(format!("%p-dpb-type-error: P_DPB requires Fixnum newbyte, got {:?}", newbyte.tag()));
+                }
+                let addr = Address(ptr.data());
+                let mem_word = bus.read_word(addr);
+                let new_payload = AluSubprimitives::dpb(newbyte.data(), size, position, mem_word.data());
+                let updated = Word::new(mem_word.cdr(), mem_word.tag(), new_payload);
+                bus.write_word(addr, updated);
+            }
+
+            op::P_TAG_DPB => {
+                let position = (inst.raw & 0x1F) as u8;
+                let size = (((inst.raw >> 5) & 0x1F) + 1) as u8;
+                let ptr = self.pop_stack(bus);
+                let newbyte = self.pop_stack(bus);
+                if newbyte.tag() != DataType::Fixnum {
+                    return Err(format!("%p-dpb-type-error: P_TAG_DPB requires Fixnum newbyte, got {:?}", newbyte.tag()));
+                }
+                let addr = Address(ptr.data());
+                let mem_word = bus.read_word(addr);
+                let old_tag_byte = ((mem_word.as_u64() >> 32) & 0xFF) as u32;
+                let new_tag_byte = (AluSubprimitives::dpb(newbyte.data(), size, position, old_tag_byte) & 0xFF) as u64;
+                let new_raw = (mem_word.as_u64() & 0x0000_0000_FFFF_FFFF) | (new_tag_byte << 32);
+                bus.write_word(addr, Word::from_u64(new_raw));
             }
 
             op::AREF_1 => {

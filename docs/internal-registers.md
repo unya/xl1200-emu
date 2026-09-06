@@ -1,156 +1,279 @@
-# Symbolics Ivory Internal Hardware Registers
+# Symbolics Ivory Internal & Board Register Specification
 
-This document provides a comprehensive technical reference for the internal hardware registers of the Symbolics Ivory processor (I-Machine), derived from the official *I-Machine Architecture Specification* (Table 11, Section 3.1.2) and confirmed against OpenGenera VLM implementation sources (`linux-vlm/c-emulator/ivory.h`, `initialization.c`).
+This document provides a comprehensive technical reference for the internal hardware registers of the Symbolics Ivory processor (I-Machine) and the platform-level hardware registers across the **Merlin** (XL400, XL1200, XL1201, UX400, UX1200) and **Domino** (NXP1000, Minima) architectures.
 
----
-
-## 1. Overview & Register Access
-
-Internal hardware registers control the processor's execution pipeline, memory architecture, stack caching, paging/address translation, and garbage collection mechanisms.
-
-Registers are accessed via two subprimitive macroinstructions:
-- **`%read-internal-register`** (Opcode `0o0154` / `108`):
-  Reads the contents of the specified internal register and pushes the result onto the control stack. The returned object always has its CDR code forced to `cdr-next` (`00_2`). Any internal CDR bits held by the physical register cannot be read by this instruction.
-- **`%write-internal-register`** (Opcode `0o0155` / `109`):
-  Pops a word from the control stack (or takes an operand) and writes it into the addressed internal register.
-
-> [!NOTE]
-> **Rotate-Latch Register**: The internal barrel shifter/rotate latch does not have an address in the register table and cannot be accessed via `%read-internal-register` or `%write-internal-register`.
+All definitions and bitfield offsets are derived from canonical Genera 8.3 system sources:
+- [`genera-original/sys.sct/i-sys/sysdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdef.lisp) (processor word formats, control registers, ALU, memory, map cache, crash states)
+- [`genera-original/sys.sct/i-sys/sysdf1.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdf1.lisp) (scratchpad and external bus register partitioning, BAR selects, communication areas)
+- [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/io-register-definitions.lisp) (Merlin ECO & interrupt registers; Domino control, reset, interrupt, and DS1286 NVRAM registers)
+- [`genera-original/sys.sct/i-sys/configuration.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/configuration.lisp) (machine model identification, board flavors, ECO registers)
 
 ---
 
-## 2. Complete Internal Register Map
+## 1. Architectural Address Partitioning
 
-Addresses are given in **octal**, which is the canonical notation used by Symbolics hardware documentation and assembler definitions.
+The Ivory processor provisions **2,000 internal register addresses** (in octal), partitioned as defined in `sysdf1.lisp`:
 
-| Octal Addr | Hex Addr | R/W | Type | Register Name | Description & Functional Purpose |
+```text
+Bits:    9           0
+         1 --- --- ---   Scratchpad locations (0o1000 .. 0o1037)
+         0 BB- --- ---   External-bus registers (0o0000 .. 0o0777)
+```
+
+Where `BB` is the 2-bit **BAR select field** (bits `<8:7>`), selecting Block Address Register 0, 1, 2, or 3 for registers that are replicated per BAR:
+- `BB = 00`: BAR 0 (offset `0o0000`)
+- `BB = 01`: BAR 1 (offset `0o0200`)
+- `BB = 10`: BAR 2 (offset `0o0400`)
+- `BB = 11`: BAR 3 (offset `0o0600`)
+
+---
+
+## 2. Scratchpad Registers (`0o1000` .. `0o1037`)
+
+Scratchpad registers reside on-chip and hold processor execution contexts, stack limits, memory mapping pointers, and hardwired constants:
+
+| Octal | Hex | R/W | Type | Name in `sysdf1.lisp` | Description |
 |:---|:---|:---:|:---:|:---|:---|
-| `0o0000` | `0x00` | — | — | **EA** | Reserved for processor microcode / internal effective address. |
-| `0o0001` | `0x01` | RW | `locative` | **Frame Pointer (FP)** | Points to the base of the current active control stack frame. |
-| `0o0002` | `0x02` | RW | `locative` | **Local Pointer (LP)** | Points to the start of locals in the current stack frame. |
-| `0o0003` | `0x03` | RW | `locative` | **Stack Pointer (SP)** | Points to the top valid word on the control stack (TOS is at `SP[0]`). |
-| `0o0004` | `0x04` | — | — | **MacroSP** | Reserved for microcode internal stack pointer tracking. |
-| `0o0005` | `0x05` | RW | `locative` | **Stack Cache Lower Bound** | Base virtual address currently encached in on-chip stack cache. |
-| `0o0006` | `0x06` | RW | `loc/pa` | **BAR0 Contents** | Block Address Register 0: base pointer for block stream 0. |
-| `0o0206` | `0x86` | RW | `loc/pa` | **BAR1 Contents** | Block Address Register 1: base pointer for block stream 1. |
-| `0o0406` | `0x106`| RW | `loc/pa` | **BAR2 Contents** | Block Address Register 2: base pointer for block stream 2. |
-| `0o0606` | `0x186`| RW | `loc/pa` | **BAR3 Contents** | Block Address Register 3: base pointer for block stream 3. |
-| `0o0007` | `0x07` | R | `fixnum` | **BAR0 Hashed** | PHT hash offset generated from virtual address currently in BAR0. |
-| `0o0207` | `0x87` | R | `fixnum` | **BAR1 Hashed** | PHT hash offset generated from virtual address currently in BAR1. |
-| `0o0407` | `0x107`| R | `fixnum` | **BAR2 Hashed** | PHT hash offset generated from virtual address currently in BAR2. |
-| `0o0607` | `0x187`| R | `fixnum` | **BAR3 Hashed** | PHT hash offset generated from virtual address currently in BAR3. |
-| `0o0010` | `0x08` | — | — | **EPC** | Emulation PC (internal microcode instruction pointer). |
-| `0o0011` | `0x09` | — | — | **DPC** | Decoded PC (internal pipeline decode stage pointer). |
-| `0o0012` | `0x0A` | RW | `pc` | **Continuation (PC)** | Program Counter for resume/return; points to halfword instruction. |
-| `0o0013` | `0x0B` | RW | `fixnum` | **DP Op / ALU Rotate Control** | Controls ALU mode, barrel rotator shift counts, and deposit/extract fields. |
-| `0o0014` | `0x0C` | RW | `fixnum` | **Control Register (CR)** | Global processor operating mode, trap masks, trace, and stack status. |
-| `0o0015` | `0x0D` | RW | `fixnum` | **CR Argument Size** | Shadow/argument count sizing register associated with control status. |
-| `0o0016` | `0x0E` | RW | `fixnum` | **Ephemeral Oldspace** | Bitmask (32 bits) designating which half of each ephemeral level is oldspace. |
-| `0o0017` | `0x0F` | RW | `fixnum` | **Zone Oldspace** | Bitmask (32 bits) designating which 128 MW zones are currently condemned oldspace. |
-| `0o0020` | `0x10` | R | `fixnum` | **Chip Revision** | Hardware silicon revision number (Rev 0 through Rev 5+). |
-| `0o0021` | `0x11` | RW | `fixnum` | **FP Coprocessor Present** | Flag/configuration indicating attached floating-point unit coprocessor. |
-| `0o0022` | `0x12` | — | — | *(Reserved)* | Reserved for future implementation extensions. |
-| `0o0023` | `0x13` | RW | `fixnum` | **Preempt Register** | Timer and preempt request interrupt register (rescheduling signal). |
-| `0o0024` | `0x14` | RW | `fixnum` | **I-Cache Control** | Enables, flushes, or disables the on-chip instruction cache. |
-| `0o0025` | `0x15` | RW | `fixnum` | **Prefetcher Control** | Configuration for instruction stream prefetch buffer and branch predictor. |
-| `0o0026` | `0x16` | RW | `fixnum` | **Map Cache Control** | Controls the on-chip hardware address translation map cache. |
-| `0o0027` | `0x17` | RW | `fixnum` | **Memory Control** | Bus cycle timings, parity/ECC enable, and memory system options. |
-| `0o0030` | `0x18` | R | `fixnum` | **ECC Log** | Syndrome and status log for detected ECC single/double-bit memory errors. |
-| `0o0031` | `0x19` | R | `fixnum` | **ECC Log Address** | Physical memory address that triggered the most recent ECC error. |
-| `0o0032` | `0x1A` | W | — | **Invalidate Map BAR0** | Invalidates map cache entry matching the virtual address in BAR0. |
-| `0o0232` | `0x9A` | W | — | **Invalidate Map BAR1** | Invalidates map cache entry matching the virtual address in BAR1. |
-| `0o0432` | `0x11A`| W | — | **Invalidate Map BAR2** | Invalidates map cache entry matching the virtual address in BAR2. |
-| `0o0632` | `0x19A`| W | — | **Invalidate Map BAR3** | Invalidates map cache entry matching the virtual address in BAR3. |
-| `0o0033` | `0x1B` | W | — | **Load Map BAR0** | Forces map cache reload for virtual address held in BAR0. |
-| `0o0233` | `0x9B` | W | — | **Load Map BAR1** | Forces map cache reload for virtual address held in BAR1. |
-| `0o0433` | `0x11B`| W | — | **Load Map BAR2** | Forces map cache reload for virtual address held in BAR2. |
-| `0o0633` | `0x19B`| W | — | **Load Map BAR3** | Forces map cache reload for virtual address held in BAR3. |
-| `0o0034` | `0x1C` | RW | `fixnum` | **Stack Cache Overflow Limit** | Upper bound for stack cache before triggering automatic spill to main memory. |
-| `0o0035` | `0x1D` | R | `fixnum` | **Ucode ROM Contents** | Microcode PROM readback interface for chip diagnostics. |
-| `0o0037` | `0x1F` | RW | `fixnum` | **Address Mask** | Physical/virtual address width masking register. |
-| `0o0040` | `0x20` | RW | `fixnum` | **Entry Max Arguments** | Function entry instruction argument checking limit. |
-| `0o0041` | `0x21` | RW | `locative` | **Lexical Variable Pointer** | Pointer to lexical environment frame during closure calls. |
-| `0o0042` | `0x22` | RW | `fixnum` | **Instruction Register** | Latch holding current executing halfword or fullword instruction. |
-| `0o0044` | `0x24` | RW | `fixnum` | **Memory Data (MD)** | Memory bus data buffer register. |
-| `0o0045` | `0x25` | RW | `fixnum` | **Data Pins** | Direct diagnostic access to external processor data bus pins. |
-| `0o0046` | `0x26` | RW | `fixnum` | **Extension Register** | High-order bits / quotient extension for 64-bit multiply/divide operations. |
-| `0o0047` | `0x27` | RW | `fixnum` | **Microsecond Clock** | Free-running hardware real-time clock counter (1 MHz resolution). |
-| `0o0050` | `0x28` | RW | `fixnum` | **Array Header Length** | Internal register used during array header parsing and instantiation. |
-| `0o0052` | `0x2A` | W | `loc/pa` | **Load BAR0** | Loads BAR0 and initiates address translation and prefetch cycle. |
-| `0o0252` | `0xAA` | W | `loc/pa` | **Load BAR1** | Loads BAR1 and initiates address translation and prefetch cycle. |
-| `0o0452` | `0x12A`| W | `loc/pa` | **Load BAR2** | Loads BAR2 and initiates address translation and prefetch cycle. |
-| `0o0652` | `0x1AA`| W | `loc/pa` | **Load BAR3** | Loads BAR3 and initiates address translation and prefetch cycle. |
-| `0o1000` | `0x200`| RW | `locative` | **Top of Stack (TOS)** | Direct access to top-of-stack cached data word without adjusting SP. |
-| `0o1001` | `0x201`| RW | `fixnum` | **Array Event Count** | Global generation counter incremented on array modifications/reallocations. |
-| `0o1002` | `0x202`| RW | `locative` | **Binding Stack Pointer** | Pointer to top of dynamic binding stack (`sys:binding-stack-pointer`). |
-| `0o1003` | `0x203`| RW | `locative` | **Catch Block Pointer** | Pointer to innermost active catch / `unwind-protect` frame list. |
-| `0o1004` | `0x204`| RW | `locative` | **Control Stack Limit** | Soft threshold boundary for control stack overflow trap. |
-| `0o1005` | `0x205`| RW | `locative` | **Control Stack Extra Limit** | Hard limit for emergency overflow handling (handler execution margin). |
-| `0o1006` | `0x206`| RW | `locative` | **Binding Stack Limit** | Upper boundary for dynamic binding stack overflow detection. |
-| `0o1007` | `0x207`| RW | `locative` | **PHT Base** | Physical memory address of the first word (`PHT0`) of the Page Hash Table. |
-| `0o1010` | `0x208`| RW | `fixnum` | **PHT Mask** | Bitmask equal to `((pht_buckets - 1) << 3)` used in hash index masking. |
-| `0o1011` | `0x209`| RW | `fixnum` | **Count Map Reloads** | Performance monitoring counter tracking total hardware map cache reloads. |
-| `0o1012` | `0x20A`| RW | `locative` | **List Cache Area** | Allocation area associated with list structure cache. |
-| `0o1013` | `0x20B`| RW | `locative` | **List Cache Address** | Current free pointer within the list allocation cache buffer. |
-| `0o1014` | `0x20C`| RW | `fixnum` | **List Cache Length** | Remaining free word capacity within active list cache buffer. |
-| `0o1015` | `0x20D`| RW | `locative` | **Structure Cache Area** | Allocation area associated with structure/instance cache. |
-| `0o1016` | `0x20E`| RW | `locative` | **Structure Cache Address**| Free pointer within the structure cache allocation buffer. |
-| `0o1017` | `0x20F`| RW | `fixnum` | **Structure Cache Length** | Remaining capacity within structure cache allocation buffer. |
-| `0o1020` | `0x210`| RW | `locative` | **Dynamic Binding Cache Base**| Base address of table accelerating dynamic variable lookups. |
-| `0o1021` | `0x211`| RW | `fixnum` | **Dynamic Binding Cache Mask**| Mask for hash lookup within dynamic binding cache table. |
-| `0o1022` | `0x212`| RW | `locative` | **Choice Pointer** | Prolog/logic programming choice point pointer. |
-| `0o1023` | `0x213`| RW | `locative` | **Structure Stack Choice Pointer** | Choice point marker for logic variable structure stack. |
-| `0o1024` | `0x214`| RW | `locative` | **FEP Mode Trap Vector** | Base vector address for traps executing under Front End Processor mode. |
-| `0o1026` | `0x216`| RW | `locative` | **Mapping Table Cache** | Pointer to system virtual-to-storage mapping table descriptor. |
-| `0o1027` | `0x217`| RW | `fixnum` | **Mapping Table Length** | Size of virtual memory mapping table. |
-| `0o1030` | `0x218`| RW | `fixnum` | **Maximum Frame Size** | Maximum allowed single stack frame size before triggering frame overflow. |
-| `0o1031` | `0x219`| RW | `fixnum` | **Stack Cache Dump Quantum** | Number of words written out per burst during cache scrolling. |
-| `0o1040` | `0x220`| R | `symbol` | **Constant NIL** | Read-only hardwired reference to the canonical `NIL` symbol (`0o001011000`). |
-| `0o1041` | `0x221`| R | `symbol` | **Constant T** | Read-only hardwired reference to the canonical `T` symbol (`0o001011005`). |
+| `0o1000` | `0x200` | RW | `locative` | `%REGISTER-TOS` | Direct access to top-of-stack cached data word without altering SP. |
+| `0o1001` | `0x201` | RW | `fixnum` | `%REGISTER-EVENT-COUNT` | Global generation counter incremented on array/structure reallocation. |
+| `0o1002` | `0x202` | RW | `locative` | `%REGISTER-BINDING-STACK-POINTER` | Pointer to top of dynamic binding stack (`sys:binding-stack-pointer`). |
+| `0o1003` | `0x203` | RW | `locative` | `%REGISTER-CATCH-BLOCK-LIST` | Pointer to innermost active catch / `unwind-protect` frame header list. |
+| `0o1004` | `0x204` | RW | `locative` | `%REGISTER-CONTROL-STACK-LIMIT` | Soft threshold boundary for control stack overflow trap. |
+| `0o1005` | `0x205` | RW | `locative` | `%REGISTER-CONTROL-STACK-EXTRA-LIMIT` | Hard limit for emergency overflow handling (execution margin on extra stack). |
+| `0o1006` | `0x206` | RW | `locative` | `%REGISTER-BINDING-STACK-LIMIT` | Upper boundary for dynamic binding stack overflow detection. |
+| `0o1007` | `0x207` | RW | `locative` | `%REGISTER-PHT-BASE` | Physical memory address of the first word (`PHT0`) of the Page Hash Table. |
+| `0o1010` | `0x208` | RW | `fixnum` | `%REGISTER-PHT-MASK` | Bitmask equal to `((pht_buckets - 1) << 3)` used in hash index calculation. |
+| `0o1011` | `0x209` | RW | `fixnum` | `%REGISTER-COUNT-MAP-RELOADS` | Performance counter tracking total hardware map cache reload cycles. |
+| `0o1012` | `0x20A` | RW | `locative` | `%REGISTER-LIST-CACHE-AREA` | Allocation area currently associated with the cons/list allocation cache. |
+| `0o1013` | `0x20B` | RW | `locative` | `%REGISTER-LIST-CACHE-ADDRESS` | Current free pointer within the list allocation cache buffer. |
+| `0o1014` | `0x20C` | RW | `fixnum` | `%REGISTER-LIST-CACHE-LENGTH` | Remaining free word capacity within active list cache buffer. |
+| `0o1015` | `0x20D` | RW | `locative` | `%REGISTER-STRUCTURE-CACHE-AREA` | Allocation area associated with structure/instance allocation cache. |
+| `0o1016` | `0x20E` | RW | `locative` | `%REGISTER-STRUCTURE-CACHE-ADDRESS` | Free pointer within structure cache allocation buffer. |
+| `0o1017` | `0x20F` | RW | `fixnum` | `%REGISTER-STRUCTURE-CACHE-LENGTH` | Remaining word capacity within structure cache allocation buffer. |
+| `0o1020` | `0x210` | RW | `locative` | `%REGISTER-DYNAMIC-BINDING-CACHE-BASE` | Base address of on-chip table accelerating special variable lookups. |
+| `0o1021` | `0x211` | RW | `fixnum` | `%REGISTER-DYNAMIC-BINDING-CACHE-MASK` | Mask for hash index into dynamic binding cache table. |
+| `0o1022` | `0x212` | RW | `locative` | `%REGISTER-CHOICE-POINTER` | Prolog/logic programming choice point pointer. |
+| `0o1023` | `0x213` | RW | `locative` | `%REGISTER-STRUCTURE-STACK-CHOICE-POINTER` | Choice point pointer for logic variable structure stack. |
+| `0o1024` | `0x214` | RW | `locative` | `%REGISTER-FEP-MODE-TRAP-VECTOR-ADDRESS`| Base vector address for traps executing under Front End Processor mode. |
+| `0o1026` | `0x216` | RW | `locative` | `%REGISTER-MAPPING-TABLE-CACHE` | Pointer to system virtual-to-storage mapping table descriptor. |
+| `0o1027` | `0x217` | RW | `fixnum` | `%REGISTER-MAPPING-TABLE-LENGTH` | Number of entries in the mapping table cache. |
+| `0o1030` | `0x218` | RW | `fixnum` | `%REGISTER-STACK-FRAME-MAXIMUM-SIZE` | Maximum allowed single stack frame size before triggering frame overflow. |
+| `0o1031` | `0x219` | RW | `fixnum` | `%REGISTER-STACK-CACHE-DUMP-QUANTUM` | Number of words flushed per burst during stack cache spill scrolling. |
+| `0o1036` | `0x21E` | R | `symbol` | `%REGISTER-CONSTANT-NIL` | Hardwired reference to canonical `NIL` symbol (`0o001011000`). |
+| `0o1037` | `0x21F` | R | `symbol` | `%REGISTER-CONSTANT-T` | Hardwired reference to canonical `T` symbol (`0o001011005`). |
 
 ---
 
-## 3. Key Register Bitfields & Functional Semantics
+## 3. External-Bus Registers (`0o0000` .. `0o0052`)
 
-### 3.1 Processor Control Register (`0o0014`)
+External-bus registers are decoded by the processor's bus interface. Some registers have distinct meanings when read versus written:
 
-The Control Register contains flags governing instruction execution, traps, and stack states:
-- **Bits <7:0>**: Current frame caller argument count / value matchup state.
-- **Bit <8>**: `TrapMode`: `0` = Normal Lisp mode; `1` = FEP/micro-trap mode (uses FEP stack and trap table).
-- **Bit <9>**: `SequenceBreakEnable`: Globally enables or disables asynchronous thread/scheduler interrupts.
-- **Bit <10>**: `PreemptPending`: Asserted when the microsecond timer or external bus signals a context switch.
-- **Bit <11>**: `ArithmeticOverflowEnable`: Controls whether integer arithmetic overflows trap or yield bignums.
-- **Bit <12>**: `FloatOverflowEnable`: Controls floating-point overflow trap behavior.
-- **Bit <13>**: `FloatDivideByZeroEnable`: Floating-point zero-division trap enable.
-- **Bit <14>**: `FloatUnderflowEnable`: Floating-point underflow trap enable.
-- **Bits <20:16>**: `TraceControls`: Instruction step, branch trace, and single-cycle tracing.
-- **Bit <27>**: `TracePending`: Asserted when a hardware instruction trace trap is pending.
+| Octal Addr | Hex Addr | Mode | Name in `sysdf1.lisp` | Description |
+|:---|:---|:---:|:---|:---|
+| `0o0000` | `0x00` | R | `%REGISTER-EA` | Effective address register (read). |
+| `0o0000` | `0x00` | W | `%REGISTER-EA-REG` | Effective address register (write). |
+| `0o0001` | `0x01` | RW | `%REGISTER-FP` | **Frame Pointer**: base of current active stack frame. |
+| `0o0002` | `0x02` | RW | `%REGISTER-LP` | **Local Pointer**: base of locals in current stack frame. |
+| `0o0003` | `0x03` | R | `%REGISTER-E.SP` | **Stack Pointer (Execution)**: top of valid stack data. |
+| `0o0003` | `0x03` | W | `%REGISTER-D.SP` | **Stack Pointer (Destination)**: write new SP value. |
+| `0o0004` | `0x04` | R | `%REGISTER-C.MACRO-SP` | Macroinstruction stack pointer tracking. |
+| `0o0005` | `0x05` | RW | `%REGISTER-STACK-CACHE-LOWER-BOUND` | Lowest virtual address currently held in on-chip stack cache. |
+| `0o0006` | `0x06` | RW | `%REGISTER-BAR-0` | **Block Address Register 0** (offset `0o0206`=BAR1, `0o0406`=BAR2, `0o0606`=BAR3). |
+| `0o0007` | `0x07` | R | `%REGISTER-PHT-HASH-0` | Hardware PHT hash offset for virtual address in BAR0 (`0o0207`=BAR1, `0o0407`=BAR2, `0o0607`=BAR3). |
+| `0o0010` | `0x08` | R | `%REGISTER-E.PC` | Execution Program Counter (current instruction PC). |
+| `0o0010` | `0x08` | W | `%REGISTER-I.PC` | Instruction Program Counter (write branch/jump destination). |
+| `0o0011` | `0x09` | R | `%REGISTER-D.PC` | Destination Program Counter (next instruction PC). |
+| `0o0012` | `0x0A` | RW | `%REGISTER-CONTINUATION` | Saved return continuation (PC + tag/cdr) for call/return. |
+| `0o0013` | `0x0B` | RW | `%REGISTER-ALU-AND-ROTATE-CONTROL`| ALU function, byte rotator positions, and condition flags. |
+| `0o0014` | `0x0C` | RW | `%REGISTER-CONTROL-REGISTER` | Central processor control register (trap mode, trace, frame sizes). |
+| `0o0015` | `0x0D` | R | `%REGISTER-CR.ARGUMENT-SIZE` | Argument size subfield of control register. |
+| `0o0016` | `0x0E` | RW | `%REGISTER-EPHEMERAL-OLDSPACE-REGISTER` | Bitmask selecting oldspace generation for 32 ephemeral levels. |
+| `0o0017` | `0x0F` | RW | `%REGISTER-ZONE-OLDSPACE-REGISTER` | 32-bit vector marking condemned oldspace zones (triggers transport trap). |
+| `0o0020` | `0x10` | R | `%REGISTER-CHIP-REVISION` | Hardware Ivory chip revision identifier (Rev 1, 2, 3, 4). |
+| `0o0021` | `0x11` | RW | `%REGISTER-FP-COPROCESSOR-PRESENT`| FPA hardware presence and enable/disable flag. |
+| `0o0022` | `0x12` | R | `%REGISTER-MICROCODE-RETURN-ADDRESS`| Microcode sequencer return link. |
+| `0o0023` | `0x13` | RW | `%REGISTER-PREEMPT-REGISTER` | Preempt request and pending flags. |
+| `0o0024` | `0x14` | RW | `%REGISTER-ICACHE-CONTROL` | Instruction cache enable and control bit. |
+| `0o0025` | `0x15` | RW | `%REGISTER-PREFETCHER-CONTROL` | Instruction prefetcher enable and low/high water marks. |
+| `0o0026` | `0x16` | RW | `%REGISTER-MAP-CACHE-CONTROL` | Hardware address translation map cache control. |
+| `0o0027` | `0x17` | RW | `%REGISTER-MEMORY-CONTROL` | Memory controller ECC enable, check bits, interleave masks. |
+| `0o0030` | `0x18` | R | `%REGISTER-ECC-LOG` | ECC error status, lost error bit, syndrome byte, and access mask. |
+| `0o0031` | `0x19` | R | `%REGISTER-ECC-LOG-ADDRESS` | Physical bus address that triggered the most recent ECC error. |
+| `0o0032` | `0x1A` | W | `%REGISTER-INVALIDATE-MAP-0` | Invalidate map cache entry for address in BAR0 (`0o0232`=BAR1, `0o0432`=BAR2, `0o0632`=BAR3). |
+| `0o0033` | `0x1B` | W | `%REGISTER-LOAD-MAP-0` | Force-load translation map entry for address in BAR0 (`0o0233`=BAR1, `0o0433`=BAR2, `0o0633`=BAR3). |
+| `0o0034` | `0x1C` | RW | `%REGISTER-STACK-CACHE-OVERFLOW-LIMIT`| Upper bound virtual address before stack cache triggers spill trap. |
+| `0o0035` | `0x1D` | R | `%REGISTER-UCODE-ROM-CONTENTS` | Diagnostic read of internal microcode ROM word. |
+| `0o0036` | `0x1E` | W | `%REGISTER-LOOP-COUNTER` | Hardware loop iteration counter for block instructions. |
+| `0o0037` | `0x1F` | RW | `%REGISTER-ADDRESS-MASK` | Hardware physical address masking register (**Rev 4**). |
+| `0o0040` | `0x20` | R | `%REGISTER-ENTRY-MAXIMUM-ARGUMENTS`| Function entry parameter maximum arguments check. |
+| `0o0041` | `0x21` | R | `%REGISTER-LEXICAL-VARIABLE` | Lexical environment lookup acceleration register. |
+| `0o0042` | `0x22` | R | `%REGISTER-INSTRUCTION` | Last decoded macroinstruction register. |
+| `0o0043` | `0x23` | W | `%REGISTER-IMMEDIATE` | Immediate operand feed to ALU. |
+| `0o0044` | `0x24` | R | `%REGISTER-MEMORY-DATA` | Raw data word read from external memory bus. |
+| `0o0045` | `0x25` | RW | `%REGISTER-DATA-PINS` | Direct diagnostic state of 40 physical processor data pins. |
+| `0o0046` | `0x26` | RW | `%REGISTER-EXTENSION-REGISTER` | Quotient/remainder extension register for 64-bit multiply/divide. |
+| `0o0047` | `0x27` | RW | `%REGISTER-MICROSECOND-CLOCK` | Free-running hardware real-time clock counter (**Rev 4**). |
+| `0o0050` | `0x28` | R | `%REGISTER-ARRAY-HEADER-LENGTH` | Array header word parser register. |
+| `0o0052` | `0x2A` | W | `%REGISTER-LOAD-MATCHING-MAP-0`| Prefetch and translate entry for BAR0 (`0o0252`=BAR1, `0o0452`=BAR2, `0o0652`=BAR3). |
 
-### 3.2 Block Address Registers (BAR0–BAR3, `0o0006`, `0o0206`, `0o0406`, `0o0606`)
+---
 
-Ivory contains four on-chip Block Address Registers (`BAR0` through `BAR3`) designed for high-throughput sequential data movement (array copies, vector processing, and stack BLT):
-- Each BAR holds a 32-bit virtual or physical address pointer and an access mode.
-- Instructions like `%block-n-read`, `%block-n-read-shift`, `%block-n-read-test`, and `%block-n-write` use memory block cycles to transfer data at full bus burst speed, auto-incrementing the address.
-- Registers `0o0007`, `0o0207`, `0o0407`, and `0o0607` provide read-only hardware-accelerated PHT hash offsets for the virtual addresses loaded into the respective BARs.
-- Writing to `Load BAR` (`0o0052`..`0o0652`) initiates translation hardware prefetching for the stream.
+## 4. Key Register Bitfields (from `sysdef.lisp`)
 
-### 3.3 Garbage Collector Oldspace Registers (`0o0016`, `0o0017`)
+### 4.1 Processor Control Register (`0o0014`)
 
-Ivory provides architectural hardware support for generational/ephemeral garbage collection:
-- **`Zone Oldspace` (`0o0017`)**:
-  - Contains a 32-bit vector where each bit corresponds to one of the 32 virtual memory zones (128 Mwords each).
-  - A set bit marks the entire zone as "condemned" (oldspace).
-  - Reading a pointer to an oldspace zone automatically triggers a hardware **transport trap** (`TransportTrap`), allowing the garbage collector to copy the object to newspace on the fly.
-  - Bit 0 (ephemeral zone 0) and Bit 31 (unmapped physical zone) are ignored.
-- **`Ephemeral Oldspace` (`0o0016`)**:
-  - Zone 0 is partitioned into 32 ephemeral generation levels.
-  - Each level is split into two halves (Old and New).
-  - The 32 bits of this register specify which half (upper vs. lower) is currently oldspace for each ephemeral generation.
+Defined by `%%CR.*` in `sysdef.lisp`:
 
-### 3.4 Stack Cache Management Registers (`0o0001`–`0o0005`, `0o0034`, `0o1031`)
+```text
+ 31 30 29 28 27 26 25 24 23 22 21 20 19 18 17 16 15 14 13 12 11 10  9  8  7        0
++-----+--+--+--+--+--+--+--+--+-----+-----+--+-----------------------+--+--------+
+| TM  |IT|CT|TP|CC|CB|TE|CP|CS|     |     |VD|AP|   Caller Frame Size   |EA| Arg Size|
++-----+--+--+--+--+--+--+--+--+-----+-----+--+-----------------------+--+--------+
+```
 
-To eliminate memory bus traffic for stack frames, Ivory features an on-chip stack cache:
-- **`FP` (`0o0001`)**, **`LP` (`0o0002`)**, **`SP` (`0o0003`)**: Locative pointers within the current execution frame.
-- **`Stack Cache Lower Bound` (`0o0005`)**: Virtual address of the oldest valid stack frame residing in the on-chip SRAM.
-- **`Stack Cache Overflow Limit` (`0o0034`)**: Highest virtual address that can be pushed before triggering an automatic stack dump.
-- **`Stack Cache Dump Quantum` (`0o1031`)**: Number of words written out to main memory per burst cycle when the stack cache scrolls down/up.
+| Field Name | Bits | Position | Description |
+|:---|:---:|:---:|:---|
+| `%%CR.ARGUMENT-SIZE` | 8 | `<7:0>` | Number of spread arguments supplied by caller to current frame. |
+| `%%CR.EXTRA-ARGUMENT` | 1 | `<8>` | `1` if call instruction supplied an extra argument. |
+| `%%CR.CALLER-FRAME-SIZE` | 8 | `<16:9>` | Control stack frame size of caller (restored upon return). |
+| `%%CR.APPLY` | 1 | `<17>` | `1` if call was performed via `APPLY`. |
+| `%%CR.VALUE-DISPOSITION` | 2 | `<19:18>` | Caller expected return values: `0`=Effect (ignore), `1`=Value (single), `2`=Return (pass through), `3`=Multiple. |
+| `%%CR.CALL-STARTED` | 1 | `<22>` | Asserted between `start-call` and `finish-call`. |
+| `%%CR.CLEANUP-IN-PROGRESS` | 1 | `<23>` | Set while executing frame unwinding / catch cleanup code. |
+| `%%CR.TRAP-ON-EXIT-BIT` | 1 | `<24>` | Triggers software trap before exiting current stack frame. |
+| `%%CR.CLEANUP-BINDINGS` | 1 | `<25>` | Asserted if dynamic variable bindings are active in current frame. |
+| `%%CR.CLEANUP-CATCH` | 1 | `<26>` | Asserted if active `catch` / `unwind-protect` blocks exist in frame. |
+| `%%CR.TRACE-PENDING` | 1 | `<27>` | Asserted when a hardware instruction trace trap is pending. |
+| `%%CR.CALL-TRACE` | 1 | `<28>` | Traps on every function call instruction. |
+| `%%CR.INSTRUCTION-TRACE` | 1 | `<29>` | Traps on every executed macroinstruction. |
+| `%%CR.TRAP-MODE` | 2 | `<31:30>` | Operational mode: `0`=Emulator, `1`=Extra Stack, `2`=High Priority I/O, `3`=FEP Mode. |
+
+### 4.2 ALU & Rotate Control (`0o0013`)
+
+Defined by `%%ALU-*` in `sysdef.lisp`:
+- `%%ALU-BYTE-R` (5 bits, `<4:0>`): Byte rotator right-hand position $R$.
+- `%%ALU-BYTE-S` (5 bits, `<9:5>`): Byte rotator size $S$.
+- `%%ALU-FUNCTION-BITS` (4 bits, `<13:10>`): ALU sub-operation code.
+- `%%ALU-FUNCTION-CLASS` (2 bits, `<15:14>`): `0`=Boolean, `1`=Byte, `2`=Adder, `3`=Multiply/Divide.
+- `%%ALU-CONDITION` (5 bits, `<20:16>`): ALU condition selector (`*ALU-CONDITIONS*`):
+  - `00`: Signed $\le 0$
+  - `01`: Signed $< 0$
+  - `02`: Negative
+  - `03`: Signed Overflow
+  - `04`: Unsigned $\le 0$
+  - `05`: Unsigned $< 0$
+  - `06`: Zero
+  - `07`: High-25 Zero
+  - `10`: EQ
+  - `11`: Op1 Ephemeral
+  - `12`: Op1 Type Acceptable
+  - `13`: Op1 Type Condition
+  - `14`: Result Type NIL
+  - `15`: Op2 Fixnum
+  - `16`: False
+  - `17`: Result CDR Low
+  - `20`: Cleanup Bits Set
+  - `21`: Address in Stack Cache
+  - `22`: Pending Sequence Break Enabled
+  - `23`: Extra Stack Mode
+  - `24`: FEP Mode
+  - `25`: FP Coprocessor Present
+  - `26`: Op1 Oldspace
+  - `27`: Stack Cache Overflow
+  - `30`: OR Logic Variable
+- `%%ALU-CONDITION-SENSE` (1 bit, `<21>`): `0`=True, `1`=False.
+- `%%ALU-OUTPUT-CONDITION` (1 bit, `<22>`): (**Rev 3+**).
+- `%%ALU-ENABLE-CONDITION-EXCEPTION` (1 bit, `<23>`): (**Rev 3+**).
+- `%%ALU-ENABLE-LOAD-CIN` (1 bit, `<24>`): Carry-in load control (**Rev 3+**).
+
+### 4.3 Memory Control & Map Cache Control (`0o0026`, `0o0027`, `0o0030`)
+
+- **Memory Control Register (`0o0027`)**:
+  - `%%MEMORY-CONTROL-ECC-ENABLE` (`<0>`): `1`=Enable ECC checking and correction.
+  - `%%MEMORY-CONTROL-INTERLEAVE-MASK` (`<2:1>`): `0`=1-way, `1`=2-way, `2`=Infinite, `3`=4-way interleaving.
+  - `%%MEMORY-CONTROL-CHECK-BIT-TEST-MODE-ENABLE` (`<3>`): Diagnostic test mode for ECC check bits.
+- **ECC Log Register (`0o0030`)**:
+  - `%%ECC-LOG-SYNDROME` (`<7:0>`): 8-bit ECC syndrome byte identifying faulted bit.
+  - `%%ECC-LOG-ACCESS-MASK` (`<29:27>`): Access type active when error occurred.
+  - `%%ECC-LOG-ERROR-LOST` (`<30>`): `1` if subsequent error arrived before previous was cleared.
+  - `%%ECC-LOG-ERROR-OCCURRED` (`<31>`): `1` if memory parity/ECC error occurred.
+- **Map Cache Control Register (`0o0026`)**:
+  - `%%MAP-CACHE-ENABLE` (`<0>`): Enables on-chip hardware address translation map cache.
+  - `%%MAP-CACHE-PAGE-MODE-ENABLE` (`<1>`): Enables page-mode DRAM accesses.
+  - `%%MAP-CACHE-PAGE-MODE-BANKS` (`<3:2>`): `0`=1 Bank, `1`=2 Banks.
+
+---
+
+## 5. Merlin Hardware Registers (XL400, XL1200, XL1201, UX400, UX1200)
+
+Derived from `io-register-definitions.lisp` and `configuration.lisp`.
+
+### 5.1 Merlin ECO Register
+Monitors Engineering Change Order (ECO) revisions of physical motherboard and daughtercards:
+- `%%merlin-eco-register-main` (`<3:0>`): Main motherboard ECO revision level.
+  - `%%XL1201-eco-subfield-main` (`<3>`): Identifies XL1201 processor boards (`(xl1200-is-xl1201-p)`).
+- `%%merlin-eco-register-memory-0` (`<7:4>`): Memory board #0 ECO level.
+- `%%merlin-eco-register-memory-1` (`<11:8>`): Memory board #1 ECO level.
+- `%%merlin-eco-register-memory-2` (`<15:12>`): Memory board #2 ECO level.
+- `%%merlin-eco-register-io-0` (`<19:16>`): I/O board #0 ECO level (forced to 0 on XL400).
+- `%%merlin-eco-register-io-1` (`<23:20>`): I/O board #1 ECO level.
+
+### 5.2 Merlin Interrupt Register
+Mapped at **`#x201`** (Merlin-I coprocessor address) and **`#x0A00000C`** (Merlin-II physical memory address `%merlin-ii-interrupt-register`):
+
+| Bit | Signal Name | Service Handler in Genera | Description |
+|:---:|:---|:---|:---|
+| `<0>` | `Timer2` | `merlin-high-priority-timer-interrupt` | High-priority system timer interrupt. |
+| `<1>` | `Timer1&0` | `merlin-low-priority-timer-interrupt` | Low-priority system timer interrupt. |
+| `<2>` | `VME Low` | `merlin-ii-low-priority-vme-interrupt` | Merlin-II low-priority VMEbus interrupt. |
+| `<3>` | `VME High` | `merlin-ii-high-priority-vme-interrupt` | Merlin-II high-priority VMEbus interrupt. |
+| `<4>` | `VME Bus` | `merlin-vme-bus-interrupt` | Merlin-I VMEbus interrupt. |
+| `<5>` | `VME Trigger` | `merlin-vme-slave-trigger-interrupt` | Merlin-I VME slave trigger. |
+| `<6>` | `VME Error` | `merlin-vme-bus-error-interrupt` | Merlin-I VME bus error. |
+| `<8>` | `SCSI Controller`| `merlin-scsi-controller-interrupt` | WD33C93 SCSI controller interrupt. |
+| `<9>` | `SCSI Trigger` | `merlin-scsi-trigger-interrupt` | SCSI DMA trigger event. |
+| `<10>`| `SCSI Overrun` | `merlin-scsi-overrun-interrupt` | SCSI FIFO buffer overrun. |
+| `<11>`| `SCSI Reset` | `merlin-scsi-reset-interrupt` | SCSI bus reset detected. |
+| `<12>`| `ESDI Controller`| `merlin-esdi-controller-interrupt` | Merlin ESDI disk controller interrupt. |
+| `<13>`| `ESDI Trigger` | `merlin-esdi-trigger-interrupt` | ESDI DMA trigger event. |
+| `<14>`| `ESDI Overrun` | `merlin-esdi-overrun-interrupt` | ESDI FIFO buffer overrun. |
+| `<15>`| `ESDI Cable` | `merlin-esdi-cable-interrupt` | ESDI disk cable disconnect/fault. |
+| `<16>`| `Serial Controller`| `merlin-serial-controller-interrupt` | Serial communications controller (SCC). |
+| `<17>`| `Serial DMA` | `merlin-serial-dma-interrupt` | Serial DMA transfer completion. |
+| `<18>`| `Ethernet` | `825X6-ethernet-controller-interrupt` | Intel 82586 / 82596 Ethernet controller interrupt. |
+| `<31:20>`| `I/O Board 1` | — | Duplicate bit assignments for second optional I/O board. |
+
+---
+
+## 6. Domino Hardware Registers (NXP1000 & Minima)
+
+Derived from `io-register-definitions.lisp` and `configuration.lisp`. Domino is the hardware platform developed for the headless **Minima** system and commercialized as the **NXP1000** rackmount/embedded server:
+
+| Physical Address | Register Name | Description |
+|:---|:---|:---|
+| `#x41000000` | `%domino-mailbox-register` | 8032 microcontroller bidirectional communications mailbox. |
+| `#x41001000` | `%domino-flags-register` | `<0>`=Ivory attention, `<1>`=Serial attention, `<2>`=Debug switch (`domino-debug-switch-p`). |
+| `#x41002000` | `%domino-reset-register` | Controls hardware subsystem resets: `<0>`=82596 Reset, `<1:2>`=Expansion 0/1 Reset, `<3>`=Cache Enable, `<4>`=Fault LED, `<5>`=Heartbeat LED, `<6:7>`=82596 Loopback. |
+| `#x41003000` | `%domino-noop-register` | `<0>`=Flush mailbox state. |
+| `#x41004000` | `%domino-eco/config-register`| Daughtercard ECO and config data: `<3:1>`=Exp0 config, `<4:0>`=Exp0 ECO, `<7:5>`=Exp1 config, `<8>`=Dual Ethernets, `<15:12>`=Domino main ECO level. |
+| `#x41005000` | `%domino-control-register` | `<8>`=Reset 8032, `<9>`=Cache Flush, `<11:10>`=Expansion Channel Attention, `<15:13>`=82596 Channel Attention. |
+| `#x41006000` | `%domino-interrupt-status-register`| Active, unmasked interrupts: `<0>`=Ivory Attention (Serial), `<1>`=Systimer 0 (Low), `<3:2>`=Exp0/1 LP, `<5:4>`=ENET0/1 (82586 High), `<7:6>`=Exp0/1 HP, `<8>`=Systimer 1 (High), `<9>`=NMI Switch, `<10>`=Serial NMI, `<11>`=Watchdog Timer (NMI). |
+| `#x41006001` | `%domino-interrupt-enable-register`| Readable and writable interrupt mask register. |
+| `#x41006002` | `%domino-interrupt-poll-register` | Raw interrupt polling register (shows active interrupts even if masked). |
+| `#x4100800C` | Domino Serial Number Register | Physical address where 4 consecutive BCD bytes are read to form machine serial number (`si:machine-model`). |
+| `#x48000000` | `%domino-82596-0-port-register` | Primary Intel 82596 Ethernet CPU port register (commands: Reset, Self-Test, Set-SCP, Dump). |
+| `#x48800000` | `%domino-82596-1-port-register` | Secondary Intel 82596 Ethernet CPU port register (on dual-Ethernet configurations). |
+| `#x4A000000` | `%domino-io-buffer-memory` | 32 KW buffer memory (`#x8000` words): `#x0000` (8KW)=Ethernet, `#x4000` (8KW)=SCSI, `#x6000` (8KW)=FEP. |
+
+### 6.1 Dallas DS1286 Real-Time Clock, Watchdog & NVRAM (`#x09000000`)
+
+Domino hardware incorporates a Dallas Semiconductor **DS1286 Watchdog Timekeeper** mapped at physical address `#x09000000` (`domino-calendar-clock`):
+- **Calendar & Alarm**: Hundredths, seconds, minutes, hours (12/24 mode), day of week, day of month, month, year.
+- **Watchdog Timer**: Hundredths, seconds countdown; generates Domino interrupt `<11>` (NMI).
+- **NVRAM (50 bytes total, 10 bytes used by IFEP/Genera)**:
+  - Magic Cookie 0: `#o125` (`%domino-nvram-fep-magic-cookie-0`)
+  - Magic Cookie 1: `#o252` (`%domino-nvram-fep-magic-cookie-1`)
+  - Options Version: `1`
+  - FEP Checksum & Size
+  - Serial Console Type, Baud Rate, and Data Bits
+  - FEP Flags: `*print-errors*` (`<8>`), Device-PROM debugging (`<9>`).

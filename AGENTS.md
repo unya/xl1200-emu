@@ -86,11 +86,12 @@ When reverse engineering and implementing the emulator:
     Byte 2 contains CDR `<7:6>` and DTP tag `<5:0>`.
     Chip `115988` (lower 64 KiB) and chip `115989` (upper 64 KiB) concatenate into a contiguous 128 KiB address space (26,214 words).
   - **FEP Communication Area**: Physical memory octal `001011000`–`001011004`.
-- **OpenGenera VLM (`linux-vlm/`, Ivory Rev 5)**:
-  - Software port targeting 64-bit Unix hosts (DEC Alpha OSF/1 and Linux x86_64).
-  - Uses **8,192 words per page** matching host VM paging.
-  - Bypasses physical boot PROMs and boots directly from `.vlmf` world images.
-  - Macroinstruction set opcodes are broadly identical and can be referenced from `linux-vlm/translator/xtranslat.lisp` and `linux-vlm/alpha-emulator/`.
+- **Ivory Silicon Revisions & Physical Platform Families**:
+  - **Ivory Silicon**: Revisions 1 through 4 (Rev 3 added ALU condition extensions; Rev 4 added `%REGISTER-ADDRESS-MASK` and `%REGISTER-MICROSECOND-CLOCK`).
+  - **Merlin Family**: Standalone motherboards powering XL400, XL1200, XL1201, UX400S/G, UX1200S/G. Features Merlin ECO registers, `#x201` / `#x0A00000C` interrupt register, WD33C93 SCSI, Merlin ESDI, serial DMA, and 82586/82596 Ethernet. Up to 8 MW main RAM.
+  - **Domino Family**: Originally developed for the unreleased "Minima" headless realtime Lisp system; commercialized as the NXP1000 rackmount/embedded server. Features dual Intel 82596 Ethernet ports (`#x48000000`), 8032 microcontroller mailbox (`#x41000000`), control/reset/interrupt registers (`#x41001000`..`#x41006002`), 32 KW I/O buffer memory (`#x4A000000`), and Dallas DS1286 RTC/Watchdog/NVRAM (`#x09000000`).
+  - **MacIvory Family**: NuBus coprocessor cards (Model 1, 2, 3) communicating with Macintosh hosts via `EMB-COMMUNICATION-AREA` ('EMBD').
+  - **Zora Family**: Multibus / OEM embedded Ivory board variant (`MB400`).
 - **Instruction Decoding & Execution Invariants**:
   - **Fullword vs. Packed Halfword Instructions**:
     - Tags `0o60..=0o77` are **Packed Instructions** (two 18-bit halfwords per word: Even in `<17:0>`, Odd in `<35:18>`).
@@ -98,7 +99,7 @@ When reverse engineering and implementing the emulator:
       - `0o50..=0o57`: `CallCompiledEven`, `CallCompiledOdd`, `CallIndirect`, `CallGeneric`, and prefetch variants. The CPU pushes a call frame header (`ret_pc`, `old_fp`, `old_lp`) and jumps to the target entry point.
       - Other tags `< 0o60` (`Fixnum`, `Symbol`, `Locative`, `Nil`, etc.): Immediate constant pushes. The CPU pushes the full 40-bit word directly to TOS and advances sequentially by 1 word (`PC.address += 1`, `Phase::Even`).
   - **Instruction Sequencing & `CdrCode::Jump`**:
-    - In `xtranslat.lisp`, when an instruction word has `CdrCode::Jump` (`11_2` = 3), the word contains **only a single Even instruction**. Sequential execution advances directly to `PC.address + 1` in `Phase::Even`, bypassing any Odd phase padding or metadata.
+    - In Genera instruction streams, when an instruction word has `CdrCode::Jump` (`11_2` = 3), the word contains **only a single Even instruction**. Sequential execution advances directly to `PC.address + 1` in `Phase::Even`, bypassing any Odd phase padding or metadata.
     - **Call Jump Branch Semantics**: For all fullword Call instructions (`CallCompiledEven`, `CallCompiledOdd`, `CallIndirect`, `CallGeneric`, and prefetch variants `0o50..=0o57`), when `word.cdr() == CdrCode::Jump`, the CPU **must branch immediately** to `self.state.pc = Pc::new(entry_addr, phase)`. Sequential fallthrough into subsequent words is illegal as compilers place sequencer fault barriers (`%halt`) directly after jump calls.
     - CDR code 1 (`CDR-NIL`) marks non-executable function trailers / debug metadata.
   - **Reset Vector Byte-Swapping vs ROM Format Invariant**:
@@ -116,20 +117,21 @@ When reverse engineering and implementing the emulator:
     - `Device-PROM` (`IFEP promE`, 17,120 words) contains MacIvory device drivers.
     - `IFEP-Kernel` (`IFEP promH`, 49,019 words) contains the full FEP operating system kernel.
     - Kernel words beyond the 17,120-word boundary are mapped into RAM above `BOOT_ROM_START`, enabling cross-module execution between the PROM drivers and the FEP kernel.
-  - **OpenGenera 2.0 Combined Release Sources**:
-    - The complete extracted OpenGenera 2.0 system source tree is located at `og2/combined-release/sys.sct/` (5,299 files across 71 subsystems). Consult this tree as the primary ground truth for Lisp system internals, instruction definitions, and data structures.
+  - **Canonical Genera 8.3 Distribution Sources**:
+    - The complete Genera 8.3 system source tree is located at [`genera-original/sys.sct/`](file:///home/pl/projects/ivory/genera-original/sys.sct/) (71 subsystems). Consult this tree as the primary ground truth for Lisp system internals, instruction definitions, and data structures.
     - **Key Subsystem Index**:
-      1. **Compiler**: [`compiler/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/compiler/) (frontend) & [`i-compiler/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-compiler/) (Ivory backend, `disassemble.lisp`, `i-back-end.lisp`).
-      2. **Virtual Ivory Substrate**: [`i-sys/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-sys/) (`opdef.lisp` instruction definitions, `interrupts.lisp`, `linker.lisp`, `wired-console.lisp`).
-      3. **General System Substrate**: [`sys/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/sys/) (cold-load, command loop, console) & [`sys2/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/sys2/) (bignums, complex, character sets).
-      4. **Embedding (Life Support)**: [`embedding/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/embedding/) (coprocessor life-support protocol `embCommunicationArea`, `macivory/`, `ux/`, `rpc/`).
-      5. **Networking & Drivers**: [`network/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/network/) (Chaosnet, TCP/IP, DNA, emb Ethernet drivers, Ivory technical details).
-      6. **Debugger**: [`debugger/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/debugger/) (interactive debugger, frame analyzer, condition system).
-      7. **Graphics & Windows**: [`window/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/window/) (base windows, bitmap screens, fonts, cursors) & `dynamic-windows/`.
-      8. **Garbage Collection**: [`gc/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/gc/) (Ivory Ephemeral GC `igc.lisp`, full GC).
-      9. **Storage (Memory & Disk)**: [`storage/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/storage/) (VM management `storage.lisp`, `i-storage-defs.lisp`, stack wiring, disk drivers `disk-driver.lisp`, geometry `disk-definitions.lisp`).
-    - **Instruction set ground truth**: Always check [`og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~) for exact opcode numbers, operand modes, and stack contracts (`DEFOPCODE`), and [`og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~) for disassembler formatting rules.
-    - **VLM Scope vs Physical Hardware Invariant**: Keep in mind that OpenGenera 2.0 source code often reflects **only the parts that work on the Virtual Lisp Machine (VLM)**. Standalone hardware drivers (e.g., Western Digital WD33C93 SCSI controller, Merlin ESDI controller, physical 256-word PHT mapping) may be absent, stubbed, or conditioned with `#+VLM` vs `#+(and IMach (not VLM))`. Always cross-reference with recovered C bootloader sources in `docs/reference/macivory/substrate/`, physical ROM dumps, and official hardware specifications.
+      1. **Compiler**: [`compiler/`](file:///home/pl/projects/ivory/genera-original/sys.sct/compiler/) (frontend) & [`i-compiler/`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/) (Ivory backend, `disassemble.lisp`, `i-back-end.lisp`, `i-instruction-set.lisp`).
+      2. **Hardware & Virtual Ivory Substrate**: [`i-sys/`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/) (`opdef.lisp` instruction definitions, `sysdef.lisp`, `sysdf1.lisp`, `io-register-definitions.lisp`, `configuration.lisp`, `interrupts.lisp`, `8032-driver.lisp`, `domino-scsi-hardware.lisp`, `merlin-scsi-hardware.lisp`).
+      3. **General System Substrate**: [`sys/`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/) (cold-load, command loop, console, `istack.lisp`, `i-allocate.lisp`, `wired.lisp`, `ifepio.lisp`) & [`sys2/`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/) (`memory-cold.lisp`, `bignum.lisp`, `storage-categories.lisp`).
+      4. **Embedding (Life Support)**: [`embedding/`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/) (coprocessor life-support protocol `embCommunicationArea`, `macivory/`, `ux/`, `rpc/`).
+      5. **Networking & Drivers**: [`network/`](file:///home/pl/projects/ivory/genera-original/sys.sct/network/) (Chaosnet, TCP/IP, DNA, emb Ethernet drivers, Ivory technical details).
+      6. **Debugger**: [`debugger/`](file:///home/pl/projects/ivory/genera-original/sys.sct/debugger/) (interactive debugger, frame analyzer, condition system).
+      7. **Graphics & Windows**: [`window/`](file:///home/pl/projects/ivory/genera-original/sys.sct/window/) (base windows, bitmap screens, fonts, cursors) & `dynamic-windows/`.
+      8. **Garbage Collection**: [`gc/`](file:///home/pl/projects/ivory/genera-original/sys.sct/gc/) (Ivory Ephemeral GC `igc.lisp`, full GC).
+      9. **Storage (Memory & Disk)**: [`storage/`](file:///home/pl/projects/ivory/genera-original/sys.sct/storage/) (VM management `storage.lisp`, `i-storage-defs.lisp`, stack wiring, disk drivers `disk-driver.lisp`, geometry `disk-definitions.lisp`, `merlin-esdi-disk-driver.lisp`).
+      10. **Front End Processor**: [`ifep/`](file:///home/pl/projects/ivory/genera-original/sys.sct/ifep/) (`i328-kernel.fep`, `i325-bol.fep`, `i328-loaders.flod`, `i328-debug.flod`, `i328-disk.flod`).
+    - **Instruction set ground truth**: Always check [`genera-original/sys.sct/i-sys/opdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/opdef.lisp) for exact opcode numbers, operand modes, and stack contracts (`DEFOPCODE`), and [`genera-original/sys.sct/i-compiler/disassemble.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/disassemble.lisp) for disassembler formatting rules.
+    - **Physical Media Assets**: Canonical Genera 8.3 worlds reside in [`genera-original/worlds/`](file:///home/pl/projects/ivory/genera-original/worlds/) (`genera_8_3.ilod`), MacIvory disk image in [`macivory/MacIvory_Virginal_9GB.img`](file:///home/pl/projects/ivory/macivory/MacIvory_Virginal_9GB.img), and Sun UX life-support software in [`genera-original/sun/sun-ux-support/`](file:///home/pl/projects/ivory/genera-original/sun/sun-ux-support/).
   - **VMA=PMA Space (Zone 31) 27-Bit Window vs Physical Address Bus**:
     - Zone 31 (`0xF800_0000`–`0xFFFF_FFFF`, octal `0o37000000000`–`0o37777777777`) is the unmapped VMA=PMA window (`%WIRED-ZONE` / `%VMA-EQUALS-PMA` in `sysdef.lisp`).
     - The top 5 bits `<31:27>` are stripped to 0, providing a 27-bit unmapped address bus ($2^{27} = 128\text{ MegaWords}$).

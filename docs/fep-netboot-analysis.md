@@ -141,16 +141,11 @@ The separation between PROM firmware and operating system overlays is an intenti
 ```
 
 ### 4.1 Where Does `Netboot` Actually Live?
-Evidence from Genera Lisp sources (`linux-vlm/support/`):
-- `linux-vlm/support/robust-MBIN.lisp`:
-  ```lisp
-  ;;; FEP0:>I329-loaders.flod(5), FEP0:>I329-info.flod(5), FEP0:>I329-debug.flod(5),
-  ;;; FEP0:>I329-lisp.flod(5), FEP0:>I329-kernel.fep(46), Boot ROM version 320,
-  ```
-- `linux-vlm/include/world_tools.h`:
-  ```c
-  /* A single load map entry -- See SYS:NETBOOT;WORLD-SUBSTRATE.LISP for details */
-  ```
+Evidence from Genera 8.3 sources:
+- [`genera-original/sys.sct/netboot/world-substrate.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/netboot/world-substrate.lisp) and [`genera-original/sys.sct/netboot/world-tools.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/netboot/world-tools.lisp):
+  Provides the world loading protocol, load map parsing, and network streaming substrate.
+- [`genera-original/sys.sct/ifep/`](file:///home/pl/projects/ivory/genera-original/sys.sct/ifep/):
+  The compiled FEP overlays (`i328-loaders.flod`, `i328-kernel.fep`, `i328-info.flod`, `i328-debug.flod`, `i328-lisp.flod`) are packaged to run directly in FEP memory.
 
 The `Netboot` command is implemented in Common Lisp inside `SYS:NETBOOT;WORLD-SUBSTRATE.LISP` and compiled into the **`*-loaders.flod`** overlay file. The Prom FEP loads this overlay from the local disk partition `FEP0:>`.
 

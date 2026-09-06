@@ -252,3 +252,55 @@ Run the emulator starting from reset vector `0o777400100` (Even phase) with auth
 - [ ] Executing `xl1200-emu` with the FEP 3.30 ROM and generated disk image advances through cold boot sequence past the reset vector `0o777400100` for at least 50,000 genuine CPU cycles without encountering an illegal instruction, bus lockup, or `%halt`.
 - [ ] The emulator demonstrates active storage controller register reads/writes and successfully transfers blocks from the virtual disk into guest memory.
 - [ ] Boot diagnostic output or prompt characters are actively emitted to the serial UART stream and/or rendered into the B/W video framebuffer.
+
+
+## Follow-up — 2026-09-06T10:10:35Z
+
+This is a single self-contained fix; keep it small and focused.
+Implement full Ivory CPU macroinstruction coverage (73 remaining opcodes across 8 functional groups) and build a board bring-up synthetic diagnostic testbench verifying Page Hash Table (PHT) translation between virtual Zone 2 and unmapped physical RAM (Zone 31).
+
+Working directory: /home/pl/projects/ivory
+Integrity mode: development
+
+## Requirements
+
+### R1. Full Ivory Macroinstruction Set Coverage
+Implement all 73 remaining opcodes in `xl1200-emu` and `subprimitives/` according to canonical Symbolics Genera specifications (`opdef.lisp`, `xtranslat.lisp`, `alpha-emulator`), covering:
+- Group 1: Logic, bitwise, and field manipulation (`ROT`, `LSH`, `ALU`, `STORE_CONDITIONAL`, `TAG`, `SET_TAG`, `DEREFERENCE`, `MERGE_CDR_NO_POP`, `SET_CDR_CODE_1/2`).
+- Group 2: Streaming BAR block operations (`BLOCK_0..3_READ/WRITE/SHIFT/TEST/ALU`, `STACK_BLT`, `ALLOCATE_LIST/STRUCTURE_BLOCK`).
+- Group 3: Type predicates and loop conditionals (`TYPE_MEMBER_0..7`, `UNSIGNED_LESSP`, `LOOP_INCREMENT_TOS_LESS_THAN`, `LOOP_DECREMENT_TOS`).
+- Group 4: List, search, and logic variables (`RGETF`, `MEMBER`, `ASSOC`, `UNIFY`, `LOGIC_TAIL_TEST`, `PUSH_GLOBAL/LOCAL_LOGIC_VARIABLES`).
+- Group 5: Instance variables & Flavors/CLOS (`INSTANCE_REF/SET/LOC`, `PUSH/POP/MOVEM_INSTANCE_VARIABLE`).
+- Group 6: Bignum & extended arithmetic (`ADD/SUB/MUL/DIV_BIGNUM_STEP`, `LSHC_BIGNUM_STEP`, `MULTIPLY_DOUBLE`, `DOUBLE_FLOAT_OP`).
+- Group 7: Function calling & non-local exits (`TAKE_VALUES`, `LOCATE_LOCALS`, `CATCH_OPEN/CLOSE`, `GENERIC/MESSAGE_DISPATCH`).
+- Group 8: Physical word bitfield ops (`P_LDB`, `P_TAG_LDB`, `P_DPB`, `P_TAG_DPB`).
+
+### R2. Zone 2 to Physical RAM PHT Translation Testbench
+Create a hardware bring-up synthetic diagnostic program (executed on the guest CPU) that:
+- Configures PHT base (`0o1007`) and mask (`0o1010`) registers in wired memory.
+- Programs a PHT entry mapping virtual page `VPN` in Zone 2 (`0x1000_0000` .. `0x17FF_FFFF`) to physical RAM page `PPN` in 8MW physical memory.
+- Writes test pattern via unmapped Zone 31 (`0xF800_0000 | PMA`) and reads back via virtual Zone 2 address.
+- Writes test pattern via virtual Zone 2 and asserts bidirectional coherence in Zone 31 physical RAM.
+- Verifies `PhtError::PageNotResident` fault handling when accessing unmapped Zone 2 pages.
+
+## Verification Resources
+- Instruction set ground truth: `og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~`
+- Reference macroinstruction implementations: `linux-vlm/alpha-emulator/`
+- Architecture guide: `docs/DEVELOPER_GUIDE.md`
+- Subprimitives engine: `crates/xl1200-emu/src/subprimitives/`
+- PHT translation engine: `crates/xl1200-emu/src/pht.rs`
+
+## Acceptance Criteria
+
+### Instruction Coverage
+- [ ] Every opcode from the 73 missing set is handled in `IvoryCpu::execute_instruction` and dispatches cleanly.
+- [ ] Unit test suite in `crates/xl1200-emu/tests/extended_instruction_tests.rs` validates operand handling, stack semantics, and edge cases for all 8 groups.
+
+### PHT Virtual Translation Testbench
+- [ ] Integration test `crates/xl1200-emu/tests/pht_translation_testbench.rs` executes the synthetic bring-up test program on `IvoryCpu`.
+- [ ] Test confirms bidirectional data coherence: writing to Zone 31 physical address reads identically via Zone 2 virtual address, and writes to Zone 2 update Zone 31 physical RAM.
+- [ ] Unmapped Zone 2 reads raise `PageNotResident` / page fault exception.
+
+### Repository Health
+- [ ] `nix develop --command cargo test --workspace` passes 100% without warnings or regressions.
+- [ ] Worklog created and committed with `jj commit`.

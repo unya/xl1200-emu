@@ -11,7 +11,7 @@ pub mod bar;
 pub mod memory;
 pub mod register;
 
-pub use alu::{AluSubprimitives, ArithmeticTrap};
+pub use alu::{AluResult, AluSubprimitives, ArithmeticTrap};
 pub use bar::{ArrayElementType, ArrayFault, BarRegister, BarSubprimitives};
 pub use memory::{MemoryCycle, MemoryFault, MemorySubprimitives};
 pub use register::RegisterSubprimitives;

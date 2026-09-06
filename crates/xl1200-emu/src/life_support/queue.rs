@@ -1,7 +1,8 @@
 //! Embedded Life-Support circular queue primitives (`EmbQueue`).
 //!
 //! Replicates the queue structure and operations defined in Symbolics
-//! `docs/reference/macivory/substrate/embed.h` and `linux-vlm/life-support/queues.c`.
+//! `docs/reference/macivory/substrate/embed.h`, `genera-original/sun/sun-ux-support/src/embed.h`,
+//! and `genera-original/sys.sct/embedding/emb-queue.lisp`.
 
 use ivory_core::address::Address;
 use ivory_core::types::{CdrCode, DataType, Word};
