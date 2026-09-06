@@ -730,7 +730,7 @@ impl Wd33c93Controller {
         }
     }
 
-    pub fn transfer_dma_to_memory(&mut self, ram: &mut HashMap<u32, Word>, dest_addr: Address) -> usize {
+    pub fn transfer_dma_to_memory<M: xl1200_emu::bus::MemoryWriter>(&mut self, ram: &mut M, dest_addr: Address) -> usize {
         let bytes_to_copy = self.data_fifo.len().min(self.dma_byte_count as usize);
         let words_to_copy = bytes_to_copy / 4;
         let actual_bytes = words_to_copy * 4;
@@ -744,7 +744,7 @@ impl Wd33c93Controller {
             let val = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
 
             let target = dest_addr + (i as u32);
-            ram.insert(target.as_u32(), Word::new(CdrCode::Next, DataType::Fixnum, val));
+            ram.write_word(target.as_u32(), Word::new(CdrCode::Next, DataType::Fixnum, val));
         }
 
         self.dma_byte_count = self.dma_byte_count.saturating_sub(actual_bytes as u32);

@@ -132,7 +132,7 @@ fn test_c2_scsi_dma_destination_in_boot_rom_space_audit() {
     bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
 
     // Audit: DMA writes to Boot ROM address are blocked by bus protection
-    let ram_word = bus.ram.get(&rom_dest.as_u32()).copied();
+    let ram_word = bus.memory.get(&rom_dest.as_u32()).copied();
     assert!(
         ram_word.is_none(),
         "Post-remediation: SCSI DMA must not write to Boot ROM address space"
@@ -162,7 +162,7 @@ fn test_c2_scsi_dma_destination_in_framebuffer_pma_audit() {
 
     // Audit: DMA wrote directly to framebuffer memory, bypassing RAM hash map
     let fb_byte = bus.hardware().unwrap().framebuffer.borrow().memory[0];
-    let ram_word = bus.ram.get(&FB_BASE_ADDR).copied();
+    let ram_word = bus.memory.get(&FB_BASE_ADDR).copied();
 
     assert!(ram_word.is_none(), "DMA to Framebuffer PMA must not populate RAM table");
     assert_eq!(
@@ -900,7 +900,7 @@ fn test_c2_scsi_dma_boot_rom_suppression_and_straddle_stress() {
     bus.hardware().unwrap().scsi.borrow_mut().data_fifo = vec![0xCC; 1280];
     bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
 
-    assert!(bus.ram.get(&rom_start).is_none(), "BOOT_ROM_START in RAM must remain unpopulated");
+    assert!(bus.memory.get(&rom_start).is_none(), "BOOT_ROM_START in RAM must remain unpopulated");
     assert_eq!(bus.read_word(Address(rom_start)), authentic_start_word, "ROM start word must be preserved");
 
     // 2. DMA targeting BOOT_ROM_END
@@ -908,7 +908,7 @@ fn test_c2_scsi_dma_boot_rom_suppression_and_straddle_stress() {
     bus.hardware().unwrap().scsi.borrow_mut().data_fifo = vec![0xDD; 1280];
     bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
 
-    assert!(bus.ram.get(&rom_end).is_none(), "BOOT_ROM_END in RAM must remain unpopulated");
+    assert!(bus.memory.get(&rom_end).is_none(), "BOOT_ROM_END in RAM must remain unpopulated");
     assert_eq!(bus.read_word(Address(rom_end)), authentic_end_word, "ROM end word must be preserved");
 
     // 3. DMA targeting Zone 31 VMA for Boot ROM (0xFFFE_0000 -> 0o777400000)
@@ -917,7 +917,7 @@ fn test_c2_scsi_dma_boot_rom_suppression_and_straddle_stress() {
     bus.hardware().unwrap().scsi.borrow_mut().data_fifo = vec![0xEE; 1280];
     bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1280));
 
-    assert!(bus.ram.get(&rom_start).is_none(), "VMA-addressed Boot ROM in RAM must remain unpopulated");
+    assert!(bus.memory.get(&rom_start).is_none(), "VMA-addressed Boot ROM in RAM must remain unpopulated");
     assert_eq!(bus.read_word(Address(vma_boot_rom)), authentic_start_word);
 
     // 4. DMA straddling the Boot ROM lower boundary:
@@ -931,12 +931,12 @@ fn test_c2_scsi_dma_boot_rom_suppression_and_straddle_stress() {
     // RAM words before BOOT_ROM_START must be written
     for i in 0..100 {
         let addr = straddle_addr + i;
-        assert!(bus.ram.contains_key(&addr), "RAM word at {:#010x} before Boot ROM must be written", addr);
+        assert!(bus.memory.contains_key(&addr), "RAM word at {:#010x} before Boot ROM must be written", addr);
     }
     // ROM words at and after BOOT_ROM_START must NOT be in RAM
     for i in 100..320 {
         let addr = straddle_addr + i;
-        assert!(bus.ram.get(&addr).is_none(), "ROM word at {:#010x} must NOT be written to RAM", addr);
+        assert!(bus.memory.get(&addr).is_none(), "ROM word at {:#010x} must NOT be written to RAM", addr);
     }
 }
 

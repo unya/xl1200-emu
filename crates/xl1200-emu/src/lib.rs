@@ -12,6 +12,7 @@ pub mod macivory;
 pub mod pht;
 pub mod registers;
 pub mod snapshot;
+pub mod subprimitives;
 pub mod trace;
 
 pub use hw::{

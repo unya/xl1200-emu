@@ -512,7 +512,7 @@ fn test_challenge4_ram_transparency_scsi_dma_to_zone31_read_desync() {
 fn test_challenge4_ram_transparency_dual_key_memory_inflation() {
     let mut bus = SystemBus::new(RomImage::empty());
 
-    let initial_entries = bus.ram.len();
+    let initial_entries = bus.memory.len();
     assert_eq!(initial_entries, 0);
 
     // Writing 10 words via Zone 31 VMA
@@ -523,7 +523,7 @@ fn test_challenge4_ram_transparency_dual_key_memory_inflation() {
 
     // Verified post-remediation: Strictly unified single-key PMA storage inserts exactly 10 entries
     assert_eq!(
-        bus.ram.len(),
+        bus.memory.len(),
         10,
         "Post-remediation: Single-key PMA storage inserts exactly 10 entries for 10 writes"
     );
@@ -536,7 +536,7 @@ fn test_challenge4_ram_transparency_dual_key_memory_inflation() {
 
     // PMA writes also insert 1 entry each
     assert_eq!(
-        bus.ram.len(),
+        bus.memory.len(),
         20,
         "PMA writes insert single entry, resulting in total 20 entries"
     );

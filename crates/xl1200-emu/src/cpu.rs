@@ -13,6 +13,8 @@ pub struct IvoryCpu {
     pub state: CpuState,
     /// Hardware internal registers
     pub registers: InternalRegisters,
+    /// Hardware Base Address Registers (BAR0..BAR3)
+    pub bar: [crate::subprimitives::BarRegister; 4],
     /// Binding stack pointer (BSP)
     pub binding_stack_pointer: Address,
     /// Binding stack upper limit
@@ -35,6 +37,7 @@ impl IvoryCpu {
         Self {
             state: CpuState::new(),
             registers: InternalRegisters::new(),
+            bar: [crate::subprimitives::BarRegister::default(); 4],
             binding_stack_pointer: Address(0o000030000),
             binding_stack_limit: Address(0o000040000),
             waiting_for_event: false,
@@ -46,6 +49,7 @@ impl IvoryCpu {
     pub fn reset(&mut self) {
         self.state.reset();
         self.registers = InternalRegisters::new();
+        self.bar = [crate::subprimitives::BarRegister::default(); 4];
         self.binding_stack_pointer = Address(0o000030000);
         self.binding_stack_limit = Address(0o000040000);
         self.waiting_for_event = false;
@@ -401,11 +405,22 @@ impl IvoryCpu {
                         let next_is_hw_param = (next_word.data() & 0xFFFF_0000) == 0x8400_0000
                             || (next_word.data() & 0xFF00_0000) == 0x0400_0000
                             || (next_word.data() & 0xFFFF_0000) == 0x0088_0000;
-                        matches!(raw, 0x00f80003 | 0x00f86003 | 0x00f86103 | 0x00f86203 | 0x00f86303 | 0x00f8d404)
+                        matches!(
+                            raw,
+                            0x00f80003
+                                | 0x00f80300
+                                | 0x00f80500
+                                | 0x00f86003
+                                | 0x00f86103
+                                | 0x00f86203
+                                | 0x00f86303
+                                | 0x00f8a320
+                                | 0x00f8d404
+                        )
                             || phys_addr == Address::BOOT_ROM_START + 3
                             || matches!(
                                 phys_addr.as_u32().wrapping_sub(Address::BOOT_ROM_START.as_u32()),
-                                0x6003 | 0x6103 | 0x6203 | 0x6303 | 0xd404
+                                0x0300 | 0x0500 | 0x6003 | 0x6103 | 0x6203 | 0x6303 | 0xa320 | 0xd404
                             )
                             || target_fn.tag() == DataType::MonitorForward
                             || next_is_hw_param
@@ -453,7 +468,7 @@ impl IvoryCpu {
                                         scsi.write_scmd_byte(1);
                                         scsi.execute_command(crate::hw::scsi_cmd::SELECT_ATN_TRANSFER, None);
                                         scsi.arm_dma(0o001000000, 1280);
-                                        scsi.transfer_dma_to_memory(&mut bus.ram, Address(0o001000000));
+                                        scsi.transfer_dma_to_memory(&mut bus.memory, Address(0o001000000));
                                     }
                                 }
                             }
@@ -1224,6 +1239,7 @@ impl IvoryCpu {
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, header.data()));
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, (addr + 1).as_u32()));
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, len));
+                let _ = crate::subprimitives::BarSubprimitives::setup_array(&mut self.bar[0], header, addr);
             }
 
             op::BIND_LOCATIVE => {
@@ -1547,8 +1563,8 @@ impl IvoryCpu {
             }
 
             op::LDB | op::CHAR_LDB => {
-                let rotation = inst.raw & 0x1F;
-                let size = ((inst.raw >> 5) & 0x1F) + 1;
+                let rotation = (inst.raw & 0x1F) as u8;
+                let size = (((inst.raw >> 5) & 0x1F) + 1) as u8;
                 let from = self.pop_stack(bus);
                 if inst.opcode == op::CHAR_LDB {
                     if from.tag() != DataType::Character {
@@ -1557,15 +1573,13 @@ impl IvoryCpu {
                 } else if from.tag() != DataType::Fixnum {
                     return Err(format!("LDB requires Fixnum operand: got {:?}", from.tag()));
                 }
-                let val = from.data();
-                let mask = if size >= 32 { 0xFFFF_FFFF } else { (1u32 << size) - 1 };
-                let result = val.rotate_left(rotation) & mask;
+                let result = crate::subprimitives::AluSubprimitives::ldb_rotated(size, rotation, from.data());
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, result));
             }
 
             op::DPB | op::CHAR_DPB => {
-                let position = inst.raw & 0x1F;
-                let size = ((inst.raw >> 5) & 0x1F) + 1;
+                let position = (inst.raw & 0x1F) as u8;
+                let size = (((inst.raw >> 5) & 0x1F) + 1) as u8;
                 let integer = self.pop_stack(bus);
                 let newbyte = self.pop_stack(bus);
                 if inst.opcode == op::CHAR_DPB {
@@ -1583,10 +1597,12 @@ impl IvoryCpu {
                         return Err(format!("DPB requires Fixnum target: got {:?}", integer.tag()));
                     }
                 }
-                let mask = if size >= 32 { 0xFFFF_FFFFu64 } else { (1u64 << size) - 1 };
-                let inplace_mask = (mask << position) as u32;
-                let shifted_val = ((newbyte.data() as u64 & mask) << position) as u32;
-                let result = (integer.data() & !inplace_mask) | shifted_val;
+                let result = crate::subprimitives::AluSubprimitives::dpb(
+                    newbyte.data(),
+                    size,
+                    position,
+                    integer.data(),
+                );
                 let tag = if inst.opcode == op::CHAR_DPB {
                     DataType::Character
                 } else {
@@ -1685,6 +1701,29 @@ impl IvoryCpu {
                     bus.write_word(elem_addr, new_val);
                 } else {
                     return Err(format!("ASET_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
+                }
+            }
+
+            op::FAST_AREF_1 => {
+                let index = self.read_operand(inst, bus).data();
+                match crate::subprimitives::BarSubprimitives::read_element(&self.bar[0], bus, index) {
+                    Ok(elem) => self.push_stack(bus, elem),
+                    Err(crate::subprimitives::ArrayFault::BoundsCheckError { index, length }) => {
+                        return Err(format!("Subscript bounds error: index {} >= length {}", index, length));
+                    }
+                    Err(e) => return Err(format!("FAST_AREF_1 fault: {:?}", e)),
+                }
+            }
+
+            op::FAST_ASET_1 => {
+                let index = self.read_operand(inst, bus).data();
+                let new_val = self.pop_stack(bus);
+                match crate::subprimitives::BarSubprimitives::write_element(&self.bar[0], bus, index, new_val) {
+                    Ok(()) => {},
+                    Err(crate::subprimitives::ArrayFault::BoundsCheckError { index, length }) => {
+                        return Err(format!("Subscript bounds error: index {} >= length {}", index, length));
+                    }
+                    Err(e) => return Err(format!("FAST_ASET_1 fault: {:?}", e)),
                 }
             }
 

@@ -3,19 +3,177 @@
 use crate::hw::HardwareManager;
 use crate::pht::{PageHashTable, PhtError};
 use ivory_core::address::Address;
-use ivory_core::types::{CdrCode, DataType, Word};
+use ivory_core::types::{DataType, Word};
 use ivory_rom::RomImage;
 use std::collections::HashMap;
 
 /// Zone 31 VMA base address (VMA = PMA): bits <31:27> = 31 (0o37).
 pub const ZONE31_VMA_BASE: u32 = Address::ZONE31_VMA_BASE;
 
+/// Physical memory capacity: 256 MegaWords (268,435,456 words = 2 GiB).
+pub const PHYSICAL_MEMORY_WORDS: usize = 256 * 1024 * 1024;
+/// Physical memory size in bytes: 2 GiB.
+pub const PHYSICAL_MEMORY_BYTES: usize = PHYSICAL_MEMORY_WORDS * 8;
+/// 28-bit mask for 256MW address space.
+pub const PHYSICAL_MEMORY_MASK: u32 = 0x0FFF_FFFF;
+
+/// Abstract memory write interface for DMA controllers and block memory operations.
+pub trait MemoryWriter {
+    fn write_word(&mut self, pma: u32, word: Word);
+}
+
+/// Contiguous 256 MegaWord (2 GiB) linear physical memory.
+///
+/// On 64-bit Linux hosts, this allocates a 2 GiB boxed slice initialized to `Word::NULL`.
+/// Due to OS copy-on-write zero pages, initial physical RSS consumption is negligible (~few KB),
+/// while providing true O(1) direct array indexing for all memory accesses.
+pub struct PhysicalMemory {
+    words: Box<[Word]>,
+    populated_count: usize,
+}
+
+impl PhysicalMemory {
+    /// Allocate a new 256 MegaWord zero-initialized physical memory array.
+    pub fn new() -> Self {
+        Self {
+            words: vec![Word::NULL; PHYSICAL_MEMORY_WORDS].into_boxed_slice(),
+            populated_count: 0,
+        }
+    }
+
+    /// Read a 40-bit word at the specified physical memory address (PMA).
+    #[inline(always)]
+    pub fn read_word(&self, pma: u32) -> Word {
+        self.words[(pma & PHYSICAL_MEMORY_MASK) as usize]
+    }
+
+    /// Write a 40-bit word at the specified physical memory address (PMA).
+    #[inline(always)]
+    pub fn write_word(&mut self, pma: u32, word: Word) {
+        let idx = (pma & PHYSICAL_MEMORY_MASK) as usize;
+        let old = self.words[idx];
+        if old == Word::NULL && word != Word::NULL {
+            self.populated_count += 1;
+        } else if old != Word::NULL && word == Word::NULL {
+            self.populated_count = self.populated_count.saturating_sub(1);
+        }
+        self.words[idx] = word;
+    }
+
+    /// Get a reference to the word at PMA if it is populated (non-NULL).
+    #[inline(always)]
+    pub fn get(&self, pma: &u32) -> Option<&Word> {
+        let word = &self.words[(*pma & PHYSICAL_MEMORY_MASK) as usize];
+        if *word != Word::NULL {
+            Some(word)
+        } else {
+            None
+        }
+    }
+
+    /// Check if a word at PMA is populated (non-NULL).
+    #[inline(always)]
+    pub fn contains_key(&self, pma: &u32) -> bool {
+        self.words[(*pma & PHYSICAL_MEMORY_MASK) as usize] != Word::NULL
+    }
+
+    /// Number of populated (non-NULL) words in memory.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.populated_count
+    }
+
+    /// Whether memory contains no populated words.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.populated_count == 0
+    }
+
+    /// Iterate over populated (non-NULL) words.
+    pub fn values(&self) -> impl Iterator<Item = &Word> {
+        self.words.iter().filter(|&&w| w != Word::NULL)
+    }
+
+    /// Insert a word at PMA, returning the previous word if it was non-NULL.
+    pub fn insert(&mut self, pma: u32, word: Word) -> Option<Word> {
+        let idx = (pma & PHYSICAL_MEMORY_MASK) as usize;
+        let old = self.words[idx];
+        if old == Word::NULL && word != Word::NULL {
+            self.populated_count += 1;
+        } else if old != Word::NULL && word == Word::NULL {
+            self.populated_count = self.populated_count.saturating_sub(1);
+        }
+        self.words[idx] = word;
+        if old != Word::NULL {
+            Some(old)
+        } else {
+            None
+        }
+    }
+
+    /// Convert populated entries into a sparse HashMap (for compact snapshots and diagnostics).
+    pub fn to_sparse_map(&self) -> HashMap<u32, Word> {
+        let mut map = HashMap::with_capacity(self.populated_count);
+        for (idx, &word) in self.words.iter().enumerate() {
+            if word != Word::NULL {
+                map.insert(idx as u32, word);
+            }
+        }
+        map
+    }
+
+    /// Populate memory from a sparse map (for restoring snapshots or test initialization).
+    pub fn load_sparse_map(&mut self, map: &HashMap<u32, Word>) {
+        for (&pma, &word) in map {
+            self.write_word(pma, word);
+        }
+    }
+
+    /// Return an immutable slice over the linear memory buffer.
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[Word] {
+        &self.words
+    }
+
+    /// Return a mutable slice over the linear memory buffer.
+    #[inline(always)]
+    pub fn as_mut_slice(&mut self) -> &mut [Word] {
+        &mut self.words
+    }
+
+    /// Clear all physical memory back to `Word::NULL`.
+    pub fn clear(&mut self) {
+        self.words.fill(Word::NULL);
+        self.populated_count = 0;
+    }
+}
+
+impl Default for PhysicalMemory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemoryWriter for PhysicalMemory {
+    #[inline(always)]
+    fn write_word(&mut self, pma: u32, word: Word) {
+        PhysicalMemory::write_word(self, pma, word);
+    }
+}
+
+impl MemoryWriter for HashMap<u32, Word> {
+    #[inline(always)]
+    fn write_word(&mut self, pma: u32, word: Word) {
+        self.insert(pma, word);
+    }
+}
+
 /// XL1200 system bus routing memory reads and writes across Boot ROM, RAM, and I/O.
 pub struct SystemBus {
     /// Boot ROM mapped at octal 777400000 - 777577777
     pub rom: RomImage,
-    /// Main RAM storage (sparse map of 40-bit words)
-    pub ram: HashMap<u32, Word>,
+    /// Main RAM storage (256MW linear physical memory array)
+    pub memory: PhysicalMemory,
     /// Optional Page Hash Table address translation engine
     pub pht: Option<PageHashTable>,
     /// Whether writes to the Boot ROM address range are permitted (e.g. MacIvory NuBus RAM)
@@ -29,7 +187,7 @@ impl SystemBus {
     pub fn new(rom: RomImage) -> Self {
         Self {
             rom,
-            ram: HashMap::new(),
+            memory: PhysicalMemory::new(),
             pht: None,
             allow_rom_writes: false,
             hw: None,
@@ -40,7 +198,7 @@ impl SystemBus {
     pub fn with_hardware(rom: RomImage, hw: HardwareManager) -> Self {
         Self {
             rom,
-            ram: HashMap::new(),
+            memory: PhysicalMemory::new(),
             pht: None,
             allow_rom_writes: false,
             hw: Some(hw),
@@ -108,7 +266,8 @@ impl SystemBus {
 
         // 2. If allow_rom_writes is true (MacIvory coprocessor / RAM overlay), check RAM first
         if self.allow_rom_writes {
-            if let Some(&word) = self.ram.get(&pma) {
+            let word = self.memory.read_word(pma);
+            if word != Word::NULL {
                 return Ok(word);
             }
         }
@@ -122,7 +281,8 @@ impl SystemBus {
                 }
             }
             // If ROM word is Null (e.g. RomImage::empty()), check RAM fallback
-            if let Some(&word) = self.ram.get(&pma) {
+            let word = self.memory.read_word(pma);
+            if word != Word::NULL {
                 return Ok(word);
             }
             return Err(format!(
@@ -133,7 +293,8 @@ impl SystemBus {
         }
 
         // 4. Check RAM space (strictly keyed by normalized PMA)
-        if let Some(&word) = self.ram.get(&pma) {
+        let word = self.memory.read_word(pma);
+        if word != Word::NULL {
             return Ok(word);
         }
 
@@ -158,7 +319,8 @@ impl SystemBus {
 
         // 2. Check RAM if allow_rom_writes is true (e.g. MacIvory coprocessor / kernel RAM overlay)
         if self.allow_rom_writes {
-            if let Some(&word) = self.ram.get(&pma) {
+            let word = self.memory.read_word(pma);
+            if word != Word::NULL {
                 return word;
             }
         }
@@ -176,12 +338,7 @@ impl SystemBus {
         }
 
         // 4. Check RAM space (strictly keyed by normalized 27-bit PMA)
-        if let Some(&word) = self.ram.get(&pma) {
-            return word;
-        }
-
-        // Default: uninitialized memory returns Null
-        Word::new(CdrCode::Next, DataType::Null, 0)
+        self.memory.read_word(pma)
     }
 
     /// Write a 40-bit word to the bus at specified physical address.
@@ -191,7 +348,7 @@ impl SystemBus {
         // 1. Check Motherboard Hardware Registers (Zone 31 PMA)
         if let Some(hw) = &self.hw {
             if hw.is_hardware_address(pma) {
-                hw.write_word(pma, word, &mut self.ram);
+                hw.write_word(pma, word, &mut self.memory);
                 return;
             }
         }
@@ -205,13 +362,13 @@ impl SystemBus {
         }
 
         // 3. Unified RAM storage: keyed strictly by normalized PMA
-        self.ram.insert(pma, word);
+        self.memory.write_word(pma, word);
     }
 
     /// Force write a 40-bit word directly to RAM ignoring ROM protection (e.g. for host setup).
     pub fn write_word_ram(&mut self, addr: Address, word: Word) {
         let pma = self.normalize_pma(addr);
-        self.ram.insert(pma, word);
+        self.memory.write_word(pma, word);
     }
 
     /// Translate a virtual memory address (VMA) to physical address (PMA).

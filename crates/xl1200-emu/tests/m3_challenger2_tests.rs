@@ -962,5 +962,5 @@ fn test_c2_hw_domino_zone31_vma_truncation_vulnerability() {
     assert_eq!(bus.hardware().unwrap().domino.borrow().read_reset_register(), 0x1234_5678);
     // Instead, it landed in RAM at normalized PMA:
     assert_eq!(bus.read_word(vma_domino).data(), 0xDEAD_BEEF);
-    assert_eq!(bus.ram.get(&normalized).unwrap().data(), 0xDEAD_BEEF);
+    assert_eq!(bus.memory.get(&normalized).unwrap().data(), 0xDEAD_BEEF);
 }

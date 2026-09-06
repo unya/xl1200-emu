@@ -51,7 +51,7 @@ impl EmulatorSnapshot {
             cycle_count: cpu.state.cycle_count,
             cpu_state: cpu.state.clone(),
             registers: cpu.registers.clone(),
-            ram: bus.ram.clone(),
+            ram: bus.memory.to_sparse_map(),
             breakpoints: breakpoints.iter().map(|a| a.as_u32()).collect(),
         }
     }
@@ -92,7 +92,7 @@ impl EmulatorSnapshot {
         cpu.registers = self.registers.clone();
         cpu.sync_state_from_registers();
 
-        bus.ram = self.ram.clone();
+        bus.memory.load_sparse_map(&self.ram);
 
         breakpoints.clear();
         for &bp in &self.breakpoints {

@@ -19,7 +19,6 @@ pub mod symbolics_keyboard;
 pub mod uart_z8530;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use ivory_core::address::Address;
 use ivory_core::types::{CdrCode, DataType, Word};
 
@@ -200,7 +199,7 @@ impl HardwareManager {
     }
 
     /// Write a 40-bit word to a motherboard hardware register at physical PMA.
-    pub fn write_word(&self, pma: u32, word: Word, ram: &mut HashMap<u32, Word>) -> bool {
+    pub fn write_word<M: crate::bus::MemoryWriter>(&self, pma: u32, word: Word, memory: &mut M) -> bool {
         let pma = if (pma & 0xFFFF_0000) == 0x8400_0000 {
             0x0088_0000 | (pma & 0xFFFF)
         } else {
@@ -250,7 +249,7 @@ impl HardwareManager {
                         scsi.dma_byte_count = scsi.dma_byte_count.saturating_sub(actual_bytes as u32);
                         scsi.data_fifo.drain(0..actual_bytes);
                     } else {
-                        scsi.transfer_dma_to_memory(ram, dest);
+                        scsi.transfer_dma_to_memory(memory, dest);
                     }
                 }
                 true

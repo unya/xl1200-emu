@@ -324,7 +324,7 @@ fn test_tier3_combo_15_scsi_dma_transfer_to_ram_and_cpu_read_verification() {
     let mut bus = SystemBus::new(rom);
     let target = Address(0o00100000);
 
-    ctrl.transfer_dma_to_memory(&mut bus.ram, target);
+    ctrl.transfer_dma_to_memory(&mut bus.memory, target);
 
     let word = bus.read_word(target);
     assert_eq!(word.data(), 0x12345678);

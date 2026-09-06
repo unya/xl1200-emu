@@ -376,9 +376,9 @@ impl Wd33c93Controller {
     ///
     /// Copies 1,280-byte sectors (320 32-bit words = 256 Ivory words) from the
     /// FIFO head into RAM packed as Big-Endian 32-bit words with DataType::Fixnum.
-    pub fn transfer_dma_to_memory(
+    pub fn transfer_dma_to_memory<M: crate::bus::MemoryWriter>(
         &mut self,
-        ram: &mut HashMap<u32, Word>,
+        memory: &mut M,
         dest_addr: Address,
     ) -> usize {
         let bytes_to_copy = self.data_fifo.len().min(self.dma_byte_count as usize);
@@ -405,7 +405,7 @@ impl Wd33c93Controller {
                 continue;
             }
 
-            ram.insert(
+            memory.write_word(
                 target_pma,
                 Word::new(CdrCode::Next, DataType::Fixnum, val),
             );

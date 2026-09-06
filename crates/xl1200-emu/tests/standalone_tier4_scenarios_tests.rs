@@ -341,7 +341,7 @@ fn test_tier4_scenario_10_end_to_end_autonomous_platform_pipeline() {
     assert!(scsi.bytes_transferred > 0, "SCSI controller must have transferred DMA bytes");
 
     // RAM contains transferred disk data
-    let has_disk_data_in_ram = bus.ram.values().any(|w| {
+    let has_disk_data_in_ram = bus.memory.values().any(|w| {
         w.data() == DISK_LABEL_MAGIC_U32 || w.data() == 0x4C41424C
     });
     assert!(has_disk_data_in_ram, "Guest RAM must contain disk blocks transferred via DMA");
