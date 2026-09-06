@@ -130,6 +130,20 @@ When reverse engineering and implementing the emulator:
       9. **Storage (Memory & Disk)**: [`storage/`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/storage/) (VM management `storage.lisp`, `i-storage-defs.lisp`, stack wiring, disk drivers `disk-driver.lisp`, geometry `disk-definitions.lisp`).
     - **Instruction set ground truth**: Always check [`og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-sys/opdef.lisp.~103~) for exact opcode numbers, operand modes, and stack contracts (`DEFOPCODE`), and [`og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~`](file:///home/pl/projects/ivory/og2/combined-release/sys.sct/i-compiler/disassemble.lisp.~60~) for disassembler formatting rules.
     - **VLM Scope vs Physical Hardware Invariant**: Keep in mind that OpenGenera 2.0 source code often reflects **only the parts that work on the Virtual Lisp Machine (VLM)**. Standalone hardware drivers (e.g., Western Digital WD33C93 SCSI controller, Merlin ESDI controller, physical 256-word PHT mapping) may be absent, stubbed, or conditioned with `#+VLM` vs `#+(and IMach (not VLM))`. Always cross-reference with recovered C bootloader sources in `docs/reference/macivory/substrate/`, physical ROM dumps, and official hardware specifications.
+  - **VMA=PMA Space (Zone 31) 27-Bit Window vs Physical Address Bus**:
+    - Zone 31 (`0xF800_0000`–`0xFFFF_FFFF`, octal `0o37000000000`–`0o37777777777`) is the unmapped VMA=PMA window (`%WIRED-ZONE` / `%VMA-EQUALS-PMA` in `sysdef.lisp`).
+    - The top 5 bits `<31:27>` are stripped to 0, providing a 27-bit unmapped address bus ($2^{27} = 128\text{ MegaWords}$).
+    - Top 128 Kwords are strictly reserved:
+      - `0o777400000`–`0o777577777` (64 KW): Boot ROM (FEP EPROMs, reset vector `0o777400100`).
+      - `0o777600000`–`0o777777777` (64 KW): I-Bus I/O & Device Registers.
+    - The absolute architectural maximum contiguous RAM fitting below Boot ROM in Zone 31 is **127.875 MegaWords** (134,086,656 words = 2,046 quanta).
+    - Physical memory $\ge 128\text{ MW}$ (bit 27 = 1 on a 28-bit physical bus) cannot be addressed via Zone 31 because `VMA & 0x07FF_FFFF` truncates bit 27. RAM beyond 128 MW must be accessed through virtual demand paging via the Page Hash Table (PHT) in Zones 1..30.
+  - **Authentic Motherboard Memory Layout & 8MW RAM Boundary**:
+    - On physical Symbolics XL1200 / Merlin hardware and MacIvory Model 3 coprocessors (`MacIvoryModel3MaxMemory = 0x00800000L` in `Ivory.h`), main RAM is strictly configured to **8 MegaWords (8MW = 8,388,608 words, `0x0000_0000` .. `0x007F_FFFF`)**.
+    - Contiguous RAM cannot cross `0x0080_0000` as it preserves an unmapped 0.5 MW guard gap (`0x0080_0000` .. `0x0087_FFFF`) before the physical monochrome video framebuffer and motherboard peripheral registers at `0x0088_0000` (`0o0042000000`).
+    - Sizing presets in `MemoryConfig`: `Ram8Mw` (active default), `Ram64Mw` (power-of-two expansion), `Ram127Mw` (maximum VMA=PMA window), `Ram256Mw` (full 28-bit physical bus via PHT).
+  - **Boot ROM Diagnostic Routine Dispatch Vectors**:
+    - In FEP Boot ROM (`rom.dump`), indirect calls with prefix `0x00f80000` (e.g. `0x00f80003`, `0x00f80300`, `0x00f80500`, `0x00f86003`, `0x00f86103`, `0x00f86203`, `0x00f86303`, `0x00f8a320`, `0x00f8d404`) are authentic diagnostic and I/O dispatch entry points. When their target in ROM has tag `Fixnum` (normally non-callable in Lisp), they follow FEP diagnostic calling conventions and must not be rejected as `call-indirect-non-callable-target`.
 
 ---
 
