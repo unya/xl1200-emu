@@ -81,6 +81,28 @@ A fixed portion of physical memory is **wired** (never paged out):
 > [!IMPORTANT]
 > **Cold Reset PC**: Upon hardware reset, the Program Counter is hardwired to **`0o777400100`** in VMA=PMA boot PROM space (Even halfword).
 
+### 3.1 Physical RAM Sizing & Active 8 MegaWord Configuration
+
+In `xl1200-emu`, the emulator implements an active **8 MegaWord (8MW)** physical RAM configuration (`MemoryConfig::Ram8Mw`), accurately modeling physical Symbolics XL1200 / Merlin hardware and MacIvory Model 3 coprocessor boards:
+
+- **Active RAM Range**: `0x0000_0000` .. `0x007F_FFFF` (`0o000000000` .. `0o0037777777`).
+- **Word Count**: 8,388,608 40-bit words (32,768 pages = 128 quanta).
+- **Byte Equivalents**: 40 MiB raw 40-bit tagged payload data / 64 MiB host 64-bit storage.
+- **Hardware Boundary**: Contiguous low RAM terminates cleanly at 8.0 MW (`0x007F_FFFF`), preserving an unmapped 0.5 MW guard gap (`0x0080_0000` .. `0x0087_FFFF`) before the physical monochrome video framebuffer and motherboard I/O registers at `0x0088_0000` (`0o0042000000`).
+
+#### Roadmap for Future Memory Expansion:
+The emulator's underlying `PhysicalMemory` linear array and `MemoryConfig` architecture provide clean parameters for expanding beyond 8MW in future development phases:
+
+1. **64 MegaWords (`MemoryConfig::Ram64Mw`)**:
+   - `0x0000_0000` .. `0x03FF_FFFF` (67,108,864 words = 1,024 quanta = 262,144 pages).
+   - Standard power-of-two memory expansion for Genera world images expecting power-of-two memory geometry.
+2. **127 MegaWords / 127.875 MegaWords (`MemoryConfig::Ram127Mw`)**:
+   - `0x0000_0000` .. `0x07EE_FFFF` (133,169,152 words = 2,032 quanta) or up to `0x07FD_FFFF` (134,086,656 words = 2,046 quanta).
+   - Represents the **absolute architectural maximum memory that fits in the 27-bit VMA=PMA window (Zone 31)** without colliding with the Boot ROM (`0o777400000`) and high I-Bus registers (`0o777600000`). Applicable when the video framebuffer is remapped to high I-Bus space or on headless server platforms (NXP1000).
+3. **256 MegaWords (`MemoryConfig::Ram256Mw`)**:
+   - `0x0000_0000` .. `0x0FFF_FFFF` (268,435,456 words = 4,096 quanta = 2 GiB host storage).
+   - Utilizing the 28-bit physical bus. Addresses $\ge 128\text{ MW}$ (`0x0800_0000`..`0x0FFF_FFFF`) cannot be mapped 1:1 via Zone 31 (which is strictly 27 bits wide); memory beyond 128 MW is addressed through **demand-paged virtual memory using the Page Hash Table (PHT)** in Zones 1..30.
+
 ---
 
 ## 4. Hardware Map Cache & Address Translation

@@ -104,7 +104,7 @@ impl LifeSupportManager {
     ) -> Self {
         bus.allow_rom_writes = true;
         let sys_type = personality.system_type();
-        let total_ram = 0x100_0000; // 16 MWords default RAM
+        let total_ram = bus.ram_capacity_words() as u32; // 8 MWords default RAM (0x0080_0000)
 
         // 1. Initialize master EmbCommArea at 0o001011000 & FEPCommArea at 0o001010000
         initialize_comm_area(bus, sys_type, total_ram);

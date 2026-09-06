@@ -23,6 +23,17 @@ impl Address {
     /// Zone 31 VMA base address (VMA = PMA): bits <31:27> = 31 (0o37).
     pub const ZONE31_VMA_BASE: u32 = 0xF800_0000;
 
+    /// Standard 8 MegaWord main RAM capacity for authentic physical hardware (XL1200 / MacIvory Model 3).
+    /// Contiguous from 0x0000_0000 to 0x007F_FFFF (octal 0o000000000..=0o0037777777).
+    /// Sits strictly below the video framebuffer and motherboard I/O registers at 0x0088_0000.
+    pub const RAM_8MW_WORDS: usize = 8 * 1024 * 1024;
+    /// Highest address in standard 8 MegaWord main RAM.
+    pub const RAM_8MW_MAX_ADDR: u32 = 0x007F_FFFF;
+    /// Number of 256-word pages in 8 MegaWords of main RAM (32,768 pages).
+    pub const RAM_8MW_PAGES: usize = 32_768;
+    /// Number of 64 KW quanta in 8 MegaWords of main RAM (128 quanta).
+    pub const RAM_8MW_QUANTA: usize = 128;
+
     #[inline]
     pub const fn from_u32(addr: u32) -> Self {
         Self(addr)

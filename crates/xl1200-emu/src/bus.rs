@@ -10,6 +10,69 @@ use std::collections::HashMap;
 /// Zone 31 VMA base address (VMA = PMA): bits <31:27> = 31 (0o37).
 pub const ZONE31_VMA_BASE: u32 = Address::ZONE31_VMA_BASE;
 
+/// Standard 8 MegaWord main RAM capacity for authentic physical hardware (XL1200 / MacIvory Model 3).
+/// Contiguous from 0x0000_0000 to 0x007F_FFFF (octal 0o000000000..=0o0037777777).
+/// Sits strictly below the video framebuffer and motherboard I/O registers at 0x0088_0000.
+pub const RAM_8MW_WORDS: usize = Address::RAM_8MW_WORDS;
+/// Highest address in standard 8 MegaWord main RAM.
+pub const RAM_8MW_MAX_ADDR: u32 = Address::RAM_8MW_MAX_ADDR;
+/// Number of 256-word pages in 8 MegaWords of main RAM (32,768 pages).
+pub const RAM_8MW_PAGES: usize = Address::RAM_8MW_PAGES;
+/// Number of 64 KW quanta in 8 MegaWords of main RAM (128 quanta).
+pub const RAM_8MW_QUANTA: usize = Address::RAM_8MW_QUANTA;
+
+/// Physical RAM sizing configuration for the Ivory emulator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryConfig {
+    /// Authentic physical hardware configuration (XL1200 / MacIvory Model 3):
+    /// 8 MegaWords of main RAM (8,388,608 words = 40 MiB raw, 64 MiB host).
+    /// Contiguous from 0x0000_0000 to 0x007F_FFFF, bounded by the framebuffer at 0x0088_0000.
+    Ram8Mw,
+    /// Power-of-two expanded configuration: 64 MegaWords (512 MiB host).
+    Ram64Mw,
+    /// Maximum contiguous VMA=PMA window: 127 MegaWords (1,016 MiB host).
+    Ram127Mw,
+    /// Full 28-bit physical bus capacity: 256 MegaWords (2 GiB host).
+    Ram256Mw,
+}
+
+impl MemoryConfig {
+    /// Capacity of main RAM in 40-bit words.
+    #[inline]
+    pub const fn ram_words(self) -> usize {
+        match self {
+            Self::Ram8Mw => RAM_8MW_WORDS,
+            Self::Ram64Mw => 64 * 1024 * 1024,
+            Self::Ram127Mw => 127 * 1024 * 1024,
+            Self::Ram256Mw => 256 * 1024 * 1024,
+        }
+    }
+
+    /// Highest address in main RAM.
+    #[inline]
+    pub const fn max_ram_pma(self) -> u32 {
+        (self.ram_words() - 1) as u32
+    }
+
+    /// Number of 64 KW quanta in main RAM.
+    #[inline]
+    pub const fn quanta_count(self) -> u32 {
+        (self.ram_words() / 65536) as u32
+    }
+
+    /// Number of 256-word pages in main RAM.
+    #[inline]
+    pub const fn page_count(self) -> u32 {
+        (self.ram_words() / 256) as u32
+    }
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self::Ram8Mw
+    }
+}
+
 /// Physical memory capacity: 256 MegaWords (268,435,456 words = 2 GiB).
 pub const PHYSICAL_MEMORY_WORDS: usize = 256 * 1024 * 1024;
 /// Physical memory size in bytes: 2 GiB.
@@ -180,6 +243,8 @@ pub struct SystemBus {
     pub allow_rom_writes: bool,
     /// Optional motherboard hardware manager (for XL1200 standalone hardware peripherals)
     pub hw: Option<HardwareManager>,
+    /// Active physical memory configuration (defaults to authentic 8MW)
+    pub memory_config: MemoryConfig,
 }
 
 impl SystemBus {
@@ -191,6 +256,7 @@ impl SystemBus {
             pht: None,
             allow_rom_writes: false,
             hw: None,
+            memory_config: MemoryConfig::default(),
         }
     }
 
@@ -202,7 +268,49 @@ impl SystemBus {
             pht: None,
             allow_rom_writes: false,
             hw: Some(hw),
+            memory_config: MemoryConfig::default(),
         }
+    }
+
+    /// Active memory configuration.
+    #[inline]
+    pub fn memory_config(&self) -> MemoryConfig {
+        self.memory_config
+    }
+
+    /// Update the memory configuration.
+    #[inline]
+    pub fn set_memory_config(&mut self, config: MemoryConfig) {
+        self.memory_config = config;
+    }
+
+    /// Check if a physical address falls within the active main RAM space.
+    #[inline]
+    pub fn is_main_ram(&self, pma: u32) -> bool {
+        pma <= self.memory_config.max_ram_pma()
+    }
+
+    /// Capacity of active main RAM in 40-bit words.
+    #[inline]
+    pub fn ram_capacity_words(&self) -> usize {
+        self.memory_config.ram_words()
+    }
+
+    /// Number of 64 KW quanta in active main RAM.
+    #[inline]
+    pub fn ram_quanta_count(&self) -> u32 {
+        self.memory_config.quanta_count()
+    }
+
+    /// Number of 256-word pages in active main RAM.
+    #[inline]
+    pub fn ram_page_count(&self) -> u32 {
+        self.memory_config.page_count()
+    }
+
+    /// Generate main memory map entries (quantum, n_quanta) for Genera's storage system.
+    pub fn main_memory_map_entries(&self) -> Vec<(u32, u32)> {
+        vec![(0, self.ram_quanta_count())]
     }
 
     /// Attach a hardware manager to an existing bus.

@@ -187,6 +187,16 @@ Upon hardware reset:
 2. Program counter loads address **`0o777400100`** in `Phase::Even`.
 3. Word `0o777400100` stores a `DTP-COMPILED-FUNCTION` pointing to the entry routine (offset `0x2b62` in FEP 3.30).
 
+### 4.3 Physical RAM Sizing: Active 8MW Configuration & Expansion Roadmap
+`xl1200-emu` implements an active **8 MegaWord (8MW)** physical RAM configuration (`MemoryConfig::Ram8Mw`):
+- **Active Range**: `0x0000_0000` .. `0x007F_FFFF` (`0o000000000` .. `0o0037777777`, 8,388,608 words = 128 quanta = 32,768 pages).
+- **Host Footprint**: 64 MiB host memory / 40 MiB raw tagged data.
+- **Hardware Boundary**: Accurately models physical XL1200 / Merlin hardware and MacIvory Model 3 (`MacIvoryModel3MaxMemory = 0x00800000L`), terminating contiguous RAM cleanly before the video framebuffer and motherboard I/O registers at `0x0088_0000` (`0o0042000000`).
+- **Future Expansion Roadmap**:
+  - **`Ram64Mw` (64 MegaWords)**: Standard power-of-two expansion (`0x0000_0000` .. `0x03FF_FFFF`, 1,024 quanta).
+  - **`Ram127Mw` (127 MegaWords)**: Maximum contiguous memory within the 27-bit VMA=PMA window (Zone 31), leaving safe headroom below Boot ROM (`0o777400000`) and high I-Bus registers (`0o777600000`).
+  - **`Ram256Mw` (256 MegaWords)**: Full 28-bit physical bus capacity. Addresses $\ge 128\text{ MW}$ are mapped through **Page Hash Table (PHT) demand paging** in Zones 1..30.
+
 ---
 
 ## 5. Life-Support Subsystem & Personalities

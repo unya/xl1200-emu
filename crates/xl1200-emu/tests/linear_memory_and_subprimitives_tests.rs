@@ -318,3 +318,82 @@ fn test_cpu_pipeline_setup_and_fast_aref_aset() {
     // Verify memory was updated
     assert_eq!(bus.read_word(array_addr + 1 + 2).data(), 999);
 }
+
+#[test]
+fn test_memory_config_8mw_defaults_and_geometry() {
+    use xl1200_emu::bus::MemoryConfig;
+
+    let config = MemoryConfig::default();
+    assert_eq!(config, MemoryConfig::Ram8Mw, "Default memory config must be Ram8Mw");
+
+    // 8 MegaWords geometry (XL1200 physical motherboard layout)
+    assert_eq!(config.ram_words(), 8 * 1024 * 1024);
+    assert_eq!(config.max_ram_pma(), 0x007F_FFFF);
+    assert_eq!(config.quanta_count(), 128); // 128 * 64KW = 8MW
+    assert_eq!(config.page_count(), 32_768); // 32,768 * 256w = 8MW
+
+    let bus = SystemBus::new(RomImage::empty());
+    assert_eq!(bus.memory_config(), MemoryConfig::Ram8Mw);
+    assert_eq!(bus.ram_capacity_words(), 8 * 1024 * 1024);
+    assert_eq!(bus.ram_quanta_count(), 128);
+    assert_eq!(bus.ram_page_count(), 32_768);
+    assert_eq!(bus.main_memory_map_entries(), vec![(0, 128)]);
+
+    // Boundary check: 0x007F_FFFF is valid main RAM, 0x0080_0000 is outside
+    assert!(bus.is_main_ram(0x007F_FFFF));
+    assert!(!bus.is_main_ram(0x0080_0000));
+}
+
+#[test]
+fn test_memory_config_future_expansion_parameters() {
+    use xl1200_emu::bus::MemoryConfig;
+
+    // 64 MegaWords (Power-of-Two expanded)
+    let c64 = MemoryConfig::Ram64Mw;
+    assert_eq!(c64.ram_words(), 64 * 1024 * 1024);
+    assert_eq!(c64.max_ram_pma(), 0x03FF_FFFF);
+    assert_eq!(c64.quanta_count(), 1024);
+    assert_eq!(c64.page_count(), 262_144);
+
+    // 127 MegaWords (Max contiguous VMA=PMA window)
+    let c127 = MemoryConfig::Ram127Mw;
+    assert_eq!(c127.ram_words(), 127 * 1024 * 1024);
+    assert_eq!(c127.max_ram_pma(), 0x07EF_FFFF);
+    assert_eq!(c127.quanta_count(), 2032);
+    assert_eq!(c127.page_count(), 520_192);
+
+    // 256 MegaWords (Full 28-bit physical bus capacity)
+    let c256 = MemoryConfig::Ram256Mw;
+    assert_eq!(c256.ram_words(), 256 * 1024 * 1024);
+    assert_eq!(c256.max_ram_pma(), 0x0FFF_FFFF);
+    assert_eq!(c256.quanta_count(), 4096);
+    assert_eq!(c256.page_count(), 1_048_576);
+
+    let mut bus = SystemBus::new(RomImage::empty());
+    bus.set_memory_config(MemoryConfig::Ram64Mw);
+    assert_eq!(bus.memory_config(), MemoryConfig::Ram64Mw);
+    assert_eq!(bus.ram_capacity_words(), 64 * 1024 * 1024);
+    assert_eq!(bus.ram_quanta_count(), 1024);
+    assert_eq!(bus.main_memory_map_entries(), vec![(0, 1024)]);
+    assert!(bus.is_main_ram(0x03FF_FFFF));
+    assert!(!bus.is_main_ram(0x0400_0000));
+}
+
+#[test]
+fn test_system_bus_8mw_configuration_isolation_and_map() {
+    let mut bus = SystemBus::new(RomImage::empty());
+
+    // Write at the very top of 8MW RAM space (0x007F_FFFF)
+    let top_8mw_addr = Address(0x007F_FFFF);
+    let top_word = Word::new(CdrCode::Next, DataType::Fixnum, 0x8888_8888);
+    bus.write_word(top_8mw_addr, top_word);
+
+    assert_eq!(bus.read_word(top_8mw_addr), top_word);
+    assert!(bus.is_main_ram(top_8mw_addr.as_u32()));
+
+    // Verify main memory map for Genera storage setup
+    let mmm = bus.main_memory_map_entries();
+    assert_eq!(mmm.len(), 1);
+    assert_eq!(mmm[0], (0, 128), "MMPT-Y quantum=0, n_quanta=128 (8MW)");
+}
+
