@@ -207,6 +207,14 @@ Upon hardware reset:
   - **`Ram127Mw` (127 MegaWords)**: Maximum contiguous memory within the 27-bit VMA=PMA window (Zone 31), leaving safe headroom below Boot ROM (`0o777400000`) and high I-Bus registers (`0o777600000`).
   - **`Ram256Mw` (256 MegaWords)**: Full 28-bit physical bus capacity. Addresses $\ge 128\text{ MW}$ are mapped through **Page Hash Table (PHT) demand paging** in Zones 1..30.
 
+### 4.4 Hardware Memory Maps & Peripheral Specifications
+For complete hardware register maps, memory spaces, interrupt bitfields, and I/O buffer partitions, consult the dedicated hardware specifications:
+- **Master Architecture & Cross-Platform Comparison**: [`docs/memory-maps-and-io-spaces.md`](file:///home/pl/projects/ivory/docs/memory-maps-and-io-spaces.md)
+- **XL1200 Standalone Workstation**: [`docs/reference/xl1200-hardware-memory-map.md`](file:///home/pl/projects/ivory/docs/reference/xl1200-hardware-memory-map.md)
+- **UX1200 Sun VMEbus Coprocessor**: [`docs/reference/ux1200-hardware-memory-map.md`](file:///home/pl/projects/ivory/docs/reference/ux1200-hardware-memory-map.md)
+- **NXP1000 Domino ("Minima") Server**: [`docs/reference/nxp1000-domino-hardware-memory-map.md`](file:///home/pl/projects/ivory/docs/reference/nxp1000-domino-hardware-memory-map.md)
+- **MacIvory NuBus Coprocessor**: [`docs/reference/macivory-hardware-memory-map.md`](file:///home/pl/projects/ivory/docs/reference/macivory-hardware-memory-map.md)
+
 ---
 
 ## 5. Life-Support Subsystem & Personalities
