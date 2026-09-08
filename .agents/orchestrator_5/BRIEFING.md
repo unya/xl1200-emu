@@ -29,9 +29,9 @@ Implement authentic Symbolics UX1200 coprocessor boot in the Ivory emulator to a
   2. Milestone 1: UX1200 Firmware Loading & Life Support [done]
   3. Milestone 2: FEP Diagnostic & Status Probing Harness [done]
   4. Milestone 3: Autoboot Cold Load Command Execution [done]
-  5. Milestone 4: Interactive Terminal Streaming & Acceptance Suite [in-progress]
-- **Current phase**: Milestone 4: Interactive Terminal Streaming & Acceptance Suite
-- **Current focus**: Milestone 4 Implementation (worker_ux_m4)
+  5. Milestone 4: Interactive Terminal Streaming & Acceptance Suite [done]
+- **Current phase**: Complete / Victory Verification
+- **Current focus**: Final Delivery & Reporting to Parent
 
 ## 🔒 Key Constraints
 - NEVER write, modify, or create source code files directly (DISPATCH-ONLY orchestrator).
@@ -50,7 +50,7 @@ Implement authentic Symbolics UX1200 coprocessor boot in the Ivory emulator to a
 - Milestone 1 passed gate with organic reset vector dispatch to 0o777553140, DoubleFloat TRUNCATE support, and unconditional life-support reset clearing.
 - Milestone 2 passed gate (Iteration 2) with full VME ContentionBuffer memory backing on SystemBus, elimination of thread starvation via bidirectional target-pass synchronization, and clean coprocessor wait-state signal unblocking.
 - Milestone 3 passed gate unanimously (Reviewer 1 & 2 APPROVE, Challenger 1 & 2 APPROVE, Auditor CLEAN) with full display packet decoding, Sun-UX character translation, robust flow-control gating, and 49 passing automated/stress tests.
-- Advancing to Milestone 4: Interactive Terminal Streaming & E2E Acceptance.
+- Milestone 4 passed gate unanimously (Reviewer 1 & 2 APPROVE, Challenger 1 & 2 APPROVE, Auditor CLEAN) with POSIX termios RawTerminalGuard, non-blocking stdin reader worker thread, display queue ANSI formatting, clean signal exit (Ctrl-], Ctrl-C), and 28 automated acceptance tests.
 
 ## Team Roster
 | Agent | Type | Work Item | Status | Conv ID |
@@ -67,17 +67,22 @@ Implement authentic Symbolics UX1200 coprocessor boot in the Ivory emulator to a
 | explorer_ux_m4_1 | teamwork_preview_spec_miner | M4 Terminal Spec Miner | completed | 15f2e963-2127-4e52-b47d-cedc0857aaf0 |
 | explorer_ux_m4_2 | teamwork_preview_explorer | M4 CLI Streaming Architect | completed | 2e52a857-a767-4516-8a49-6c78f76d6574 |
 | explorer_ux_m4_3 | teamwork_preview_explorer | M4 E2E Test Architect | completed | fd30285a-8dec-4b07-ba86-42222b77d110 |
-| worker_ux_m4 | teamwork_preview_worker | M4 Implementation Worker | in-progress | d3957301-5fc3-4a7d-b15b-53beb1990ea3 |
+| worker_ux_m4 | teamwork_preview_worker | M4 Implementation Worker | completed | d3957301-5fc3-4a7d-b15b-53beb1990ea3 |
+| reviewer_ux_m4_1 | teamwork_preview_reviewer | M4 Reviewer 1 | completed (APPROVE) | b68895d6-a81d-49ba-929d-19e6c2da88a1 |
+| reviewer_ux_m4_2 | teamwork_preview_reviewer | M4 Reviewer 2 | completed (APPROVE) | f4dbeb72-2e3e-4c4e-8e79-84f920986061 |
+| challenger_ux_m4_1 | teamwork_preview_challenger | M4 Challenger 1 | completed (APPROVE) | f9d221ee-58d0-4671-83f3-0361df3b8849 |
+| challenger_ux_m4_2 | teamwork_preview_challenger | M4 Challenger 2 | completed (APPROVE) | 9f3d18d6-a705-4dc2-954c-c52a706bfad9 |
+| auditor_ux_m4_1 | teamwork_preview_auditor | M4 Forensic Auditor | completed (CLEAN) | 70760711-cd83-4f1a-8e43-a6dc5518f81f |
 
 ## Succession Status
 - Succession required: no
-- Spawn count: 13 / 16 (Epoch 3)
-- Pending subagents: d3957301-5fc3-4a7d-b15b-53beb1990ea3
+- Spawn count: 18 / 16 (Epoch 3)
+- Pending subagents: none
 - Predecessor: none
 - Successor: not applicable
 
 ## Active Timers
-- Heartbeat cron: bf391ea3-ffb9-4ec1-8b42-2478354ff5d2/task-545
+- Heartbeat cron: none (killed upon milestone completion)
 - Safety timer: none
 
 ## Artifact Index
