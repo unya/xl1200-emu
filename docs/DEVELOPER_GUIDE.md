@@ -207,6 +207,13 @@ Upon hardware reset:
   - **`Ram127Mw` (127 MegaWords)**: Maximum contiguous memory within the 27-bit VMA=PMA window (Zone 31), leaving safe headroom below Boot ROM (`0o777400000`) and high I-Bus registers (`0o777600000`).
   - **`Ram256Mw` (256 MegaWords)**: Full 28-bit physical bus capacity. Addresses $\ge 128\text{ MW}$ are mapped through **Page Hash Table (PHT) demand paging** in Zones 1..30.
 
+#### Chunked Physical Memory Architecture & 1GB Host Test Constraint
+To prevent host out-of-memory errors (`earlyoom`) during multi-threaded test execution, `PhysicalMemory` in `crates/xl1200-emu/src/bus.rs` avoids allocating an eager flat vector for the full address space:
+- **Chunked On-Demand Allocation**: Memory is divided into 64 KWord chunks (65,536 words = 512 KiB per chunk) indexed by a 4,096-entry root pointer directory (32 KiB initial host footprint). Chunks are dynamically allocated only when touched.
+- **Strict 8MW Ceiling**: Allocation is capped at 128 chunks (8,388,608 words = 64 MiB total RAM). Access beyond the 8MW boundary cleanly halts without overflowing host RAM.
+- **Fast Reset / Clear**: `PhysicalMemory::clear()` drops allocated chunks in $O(N)$ active chunks rather than memset-zeroing hundreds of megabytes.
+- **Host Test Memory Limit (1GB)**: Tests must execute strictly within 1GB host address space. Use `./scripts/test_1gb.sh` (or `cargo test-1gb`), which precompiles the test binaries and executes them under `prlimit --as=1GB` with `RUST_TEST_THREADS=4`.
+
 ### 4.4 Hardware Memory Maps & Peripheral Specifications
 For complete hardware register maps, memory spaces, interrupt bitfields, and I/O buffer partitions, consult the dedicated hardware specifications:
 - **Master Architecture & Cross-Platform Comparison**: [`docs/memory-maps-and-io-spaces.md`](file:///home/pl/projects/ivory/docs/memory-maps-and-io-spaces.md)

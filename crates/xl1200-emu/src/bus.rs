@@ -73,62 +73,112 @@ impl Default for MemoryConfig {
     }
 }
 
-/// Physical memory capacity: 256 MegaWords (268,435,456 words = 2 GiB).
-pub const PHYSICAL_MEMORY_WORDS: usize = 256 * 1024 * 1024;
-/// Physical memory size in bytes: 2 GiB.
+/// Authentic Ivory physical memory capacity: 8 MegaWords (8,388,608 words = 64 MiB).
+pub const PHYSICAL_MEMORY_WORDS: usize = 8 * 1024 * 1024;
+/// Physical memory size in bytes on host: 64 MiB.
 pub const PHYSICAL_MEMORY_BYTES: usize = PHYSICAL_MEMORY_WORDS * 8;
 /// 28-bit mask for 256MW address space.
 pub const PHYSICAL_MEMORY_MASK: u32 = 0x0FFF_FFFF;
+
+/// Chunk size in 40-bit words: 64 KWords (1 Quantum = 512 KiB).
+pub const CHUNK_WORDS: usize = 65536;
+pub const CHUNK_OFFSET_MASK: usize = CHUNK_WORDS - 1;
+pub const CHUNK_SHIFT: usize = 16;
+/// Maximum number of chunks in 8 MegaWords of RAM (128 chunks = 64 MiB).
+pub const MAX_8MW_CHUNKS: usize = PHYSICAL_MEMORY_WORDS / CHUNK_WORDS;
+/// Total directory size covering 28-bit physical bus space (4,096 entries = 32 KiB).
+pub const NUM_CHUNKS: usize = 4096;
 
 /// Abstract memory write interface for DMA controllers and block memory operations.
 pub trait MemoryWriter {
     fn write_word(&mut self, pma: u32, word: Word);
 }
 
-/// Contiguous 256 MegaWord (2 GiB) linear physical memory.
+/// Sparse, on-demand physical memory limited to 8 MegaWords (64 MiB host memory).
 ///
-/// On 64-bit Linux hosts, this allocates a 2 GiB boxed slice initialized to `Word::NULL`.
-/// Due to OS copy-on-write zero pages, initial physical RSS consumption is negligible (~few KB),
-/// while providing true O(1) direct array indexing for all memory accesses.
+/// Allocates an initial 32 KiB directory of 4,096 chunk pointers covering the 28-bit physical bus.
+/// Individual 64 KW (512 KiB) chunks are allocated on demand upon the first non-NULL write.
+/// Total allocated chunks cannot exceed 128 chunks (8 MegaWords = 64 MiB), preventing host OOM.
 pub struct PhysicalMemory {
-    words: Box<[Word]>,
+    chunks: Box<[Option<Box<[Word]>>]>,
     populated_count: usize,
+    allocated_chunks_count: usize,
 }
 
 impl PhysicalMemory {
-    /// Allocate a new 256 MegaWord zero-initialized physical memory array.
+    /// Allocate a new sparse physical memory array with a 32 KiB chunk directory.
     pub fn new() -> Self {
         Self {
-            words: vec![Word::NULL; PHYSICAL_MEMORY_WORDS].into_boxed_slice(),
+            chunks: vec![None; NUM_CHUNKS].into_boxed_slice(),
             populated_count: 0,
+            allocated_chunks_count: 0,
         }
     }
 
     /// Read a 40-bit word at the specified physical memory address (PMA).
     #[inline(always)]
     pub fn read_word(&self, pma: u32) -> Word {
-        self.words[(pma & PHYSICAL_MEMORY_MASK) as usize]
+        let chunk_idx = ((pma & PHYSICAL_MEMORY_MASK) >> CHUNK_SHIFT) as usize;
+        let offset = (pma as usize) & CHUNK_OFFSET_MASK;
+        if let Some(chunk) = self.chunks.get(chunk_idx).and_then(|c| c.as_ref()) {
+            chunk[offset]
+        } else {
+            Word::NULL
+        }
     }
 
     /// Write a 40-bit word at the specified physical memory address (PMA).
     #[inline(always)]
     pub fn write_word(&mut self, pma: u32, word: Word) {
-        let idx = (pma & PHYSICAL_MEMORY_MASK) as usize;
-        let old = self.words[idx];
-        if old == Word::NULL && word != Word::NULL {
-            self.populated_count += 1;
-        } else if old != Word::NULL && word == Word::NULL {
-            self.populated_count = self.populated_count.saturating_sub(1);
+        let chunk_idx = ((pma & PHYSICAL_MEMORY_MASK) >> CHUNK_SHIFT) as usize;
+        let offset = (pma as usize) & CHUNK_OFFSET_MASK;
+
+        if word == Word::NULL {
+            if let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) {
+                let old = chunk[offset];
+                if old != Word::NULL {
+                    chunk[offset] = Word::NULL;
+                    self.populated_count = self.populated_count.saturating_sub(1);
+                }
+            }
+            return;
         }
-        self.words[idx] = word;
+
+        if chunk_idx >= self.chunks.len() {
+            panic!("PMA {:#010x} exceeds physical bus address space", pma);
+        }
+
+        if self.chunks[chunk_idx].is_none() {
+            if self.allocated_chunks_count >= MAX_8MW_CHUNKS {
+                panic!(
+                    "Physical memory limit exceeded: 8 MegaWords ({} chunks = 64 MiB) allocated. Cannot allocate chunk {}",
+                    MAX_8MW_CHUNKS, chunk_idx
+                );
+            }
+            self.chunks[chunk_idx] = Some(vec![Word::NULL; CHUNK_WORDS].into_boxed_slice());
+            self.allocated_chunks_count += 1;
+        }
+
+        let chunk = self.chunks[chunk_idx].as_mut().unwrap();
+        let old = chunk[offset];
+        if old == Word::NULL {
+            self.populated_count += 1;
+        }
+        chunk[offset] = word;
     }
 
     /// Get a reference to the word at PMA if it is populated (non-NULL).
     #[inline(always)]
     pub fn get(&self, pma: &u32) -> Option<&Word> {
-        let word = &self.words[(*pma & PHYSICAL_MEMORY_MASK) as usize];
-        if *word != Word::NULL {
-            Some(word)
+        let chunk_idx = ((*pma & PHYSICAL_MEMORY_MASK) >> CHUNK_SHIFT) as usize;
+        let offset = (*pma as usize) & CHUNK_OFFSET_MASK;
+        if let Some(chunk) = self.chunks.get(chunk_idx).and_then(|c| c.as_ref()) {
+            let word = &chunk[offset];
+            if *word != Word::NULL {
+                Some(word)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -137,7 +187,13 @@ impl PhysicalMemory {
     /// Check if a word at PMA is populated (non-NULL).
     #[inline(always)]
     pub fn contains_key(&self, pma: &u32) -> bool {
-        self.words[(*pma & PHYSICAL_MEMORY_MASK) as usize] != Word::NULL
+        let chunk_idx = ((*pma & PHYSICAL_MEMORY_MASK) >> CHUNK_SHIFT) as usize;
+        let offset = (*pma as usize) & CHUNK_OFFSET_MASK;
+        if let Some(chunk) = self.chunks.get(chunk_idx).and_then(|c| c.as_ref()) {
+            chunk[offset] != Word::NULL
+        } else {
+            false
+        }
     }
 
     /// Number of populated (non-NULL) words in memory.
@@ -154,19 +210,17 @@ impl PhysicalMemory {
 
     /// Iterate over populated (non-NULL) words.
     pub fn values(&self) -> impl Iterator<Item = &Word> {
-        self.words.iter().filter(|&&w| w != Word::NULL)
+        self.chunks
+            .iter()
+            .filter_map(|c| c.as_ref())
+            .flat_map(|c| c.iter())
+            .filter(|&&w| w != Word::NULL)
     }
 
     /// Insert a word at PMA, returning the previous word if it was non-NULL.
     pub fn insert(&mut self, pma: u32, word: Word) -> Option<Word> {
-        let idx = (pma & PHYSICAL_MEMORY_MASK) as usize;
-        let old = self.words[idx];
-        if old == Word::NULL && word != Word::NULL {
-            self.populated_count += 1;
-        } else if old != Word::NULL && word == Word::NULL {
-            self.populated_count = self.populated_count.saturating_sub(1);
-        }
-        self.words[idx] = word;
+        let old = self.read_word(pma);
+        self.write_word(pma, word);
         if old != Word::NULL {
             Some(old)
         } else {
@@ -177,9 +231,14 @@ impl PhysicalMemory {
     /// Convert populated entries into a sparse HashMap (for compact snapshots and diagnostics).
     pub fn to_sparse_map(&self) -> HashMap<u32, Word> {
         let mut map = HashMap::with_capacity(self.populated_count);
-        for (idx, &word) in self.words.iter().enumerate() {
-            if word != Word::NULL {
-                map.insert(idx as u32, word);
+        for (chunk_idx, chunk_opt) in self.chunks.iter().enumerate() {
+            if let Some(chunk) = chunk_opt {
+                let base_pma = (chunk_idx << CHUNK_SHIFT) as u32;
+                for (offset, &word) in chunk.iter().enumerate() {
+                    if word != Word::NULL {
+                        map.insert(base_pma + offset as u32, word);
+                    }
+                }
             }
         }
         map
@@ -192,22 +251,32 @@ impl PhysicalMemory {
         }
     }
 
-    /// Return an immutable slice over the linear memory buffer.
-    #[inline(always)]
-    pub fn as_slice(&self) -> &[Word] {
-        &self.words
-    }
-
-    /// Return a mutable slice over the linear memory buffer.
-    #[inline(always)]
-    pub fn as_mut_slice(&mut self) -> &mut [Word] {
-        &mut self.words
-    }
-
-    /// Clear all physical memory back to `Word::NULL`.
+    /// Clear all physical memory back to unallocated state.
     pub fn clear(&mut self) {
-        self.words.fill(Word::NULL);
+        for chunk in self.chunks.iter_mut() {
+            *chunk = None;
+        }
         self.populated_count = 0;
+        self.allocated_chunks_count = 0;
+    }
+
+    /// Capacity of memory address space in 40-bit words.
+    #[inline(always)]
+    pub fn capacity_words(&self) -> usize {
+        PHYSICAL_MEMORY_WORDS
+    }
+
+    /// Number of 64 KW chunks currently allocated in host memory.
+    #[inline(always)]
+    pub fn allocated_chunks(&self) -> usize {
+        self.allocated_chunks_count
+    }
+
+    /// Actual host heap bytes allocated for directory and active chunks.
+    #[inline(always)]
+    pub fn allocated_bytes(&self) -> usize {
+        (self.chunks.len() * std::mem::size_of::<Option<Box<[Word]>>>())
+            + (self.allocated_chunks_count * CHUNK_WORDS * std::mem::size_of::<Word>())
     }
 }
 

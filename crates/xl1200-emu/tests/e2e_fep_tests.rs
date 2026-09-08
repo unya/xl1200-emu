@@ -772,3 +772,141 @@ fn test_tier4_coprocessor_macroinstruction_execution_under_life_support() {
     ls.poll(&mut bus);
     assert_eq!(bus.read_word(comm_base + slot::GUEST_TO_HOST_SIGNALS).data(), 0);
 }
+
+#[test]
+fn test_tier4_ux1200_authentic_rom_and_kernel_memory_mapping() {
+    let prom_path = get_workspace_root().join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
+    let kernel_path = get_workspace_root().join("docs/reference/macivory/fep/IFEP-Kernel");
+    if !prom_path.exists() || !kernel_path.exists() {
+        return;
+    }
+
+    let rom = RomImage::from_dump_file(&prom_path).unwrap();
+    assert_eq!(rom.words().len(), LifeSupportManager::SOLSTICE_DEVICE_PROM_WORDS as usize);
+    let mut bus = SystemBus::new(rom);
+    let ls = LifeSupportManager::init(
+        &mut bus,
+        HostPersonality::UX1200,
+        Some(&kernel_path),
+        None,
+        None,
+        0,
+    );
+
+    let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+    assert_eq!(bus.read_word(comm_base + slot::IDENTIFIER).data(), MAGIC_IDENTIFIER_DBME);
+    assert_eq!(bus.read_word(comm_base + slot::VERSION).data(), COMM_ARCHITECTURE_VERSION);
+    assert_eq!(bus.read_word(comm_base + slot::SYSTEM_TYPE).data(), 0o1012); // SystemTypeUX1200S
+    assert_eq!(bus.read_word(comm_base + slot::HOST_OS_VERSION).data(), 0x0401_0300); // SunOS 4.1.3
+    assert_eq!(bus.read_word(comm_base + slot::DEVICE_PROM_RESET_REQUEST_COUNT).data(), 0);
+
+    // Verify BootROM Comm Area initialized at 0o777400000 points to EMB_COMM_AREA_ADDRESS
+    let brc_comm = bus.read_word(Address(0o777400000));
+    assert_eq!(brc_comm.data(), EMB_COMM_AREA_ADDRESS);
+    assert_eq!(brc_comm.tag(), DataType::PhysicalAddress);
+    assert_eq!(bus.read_word(Address(0o777400001)).data(), 0o1012);
+
+    // Verify Kernel mapped into RAM at UX1200_KERNEL_RAM_START (0o777444040)
+    let kernel_magic = bus.read_word(Address(LifeSupportManager::UX1200_KERNEL_RAM_START));
+    assert_eq!(kernel_magic.data(), 0x49465020); // "IFP "
+
+    // Verify Reset vector at Address::RESET_PC points to authentic Solstice entry point 0o777507100
+    let reset_word = bus.read_word(Address::RESET_PC);
+    assert_eq!(reset_word.tag(), DataType::CompiledFunction);
+    let target_idx = reset_word.data() & 0x7_FFFF;
+    assert_eq!(target_idx, 0x8e40); // 36,416 words
+    let target_addr = Address::BOOT_ROM_START + target_idx;
+    assert_eq!(target_addr, Address(0o777507100));
+
+    // Word at 0o777507100 corresponds to word 17,952 in IFEP-Kernel
+    let kernel_rom = RomImage::from_dump_file(&kernel_path).unwrap();
+    let expected_entry_word = kernel_rom.words()[17952];
+    assert_eq!(bus.read_word(target_addr), expected_entry_word);
+
+    assert_eq!(ls.personality, HostPersonality::UX1200);
+}
+
+#[test]
+fn test_tier4_ux1200_authentic_reset_vector_dispatch_and_kernel_stepping() {
+    let prom_path = get_workspace_root().join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
+    let kernel_path = get_workspace_root().join("docs/reference/macivory/fep/IFEP-Kernel");
+    if !prom_path.exists() || !kernel_path.exists() {
+        return;
+    }
+
+    let rom = RomImage::from_dump_file(&prom_path).unwrap();
+    let mut bus = SystemBus::new(rom);
+    let ls = LifeSupportManager::init(
+        &mut bus,
+        HostPersonality::UX1200,
+        Some(&kernel_path),
+        None,
+        None,
+        0,
+    );
+
+    let mut dbg = Debugger::new(bus);
+    dbg.life_support = Some(ls);
+
+    // Verify initial CPU state matches authentic Solstice reset vector
+    assert_eq!(dbg.cpu.state.pc.address, Address(0o777507100));
+    assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
+    assert!(!dbg.cpu.state.halted);
+
+
+    // Verify UX1200 table in IFEP-Kernel at 0o777553140 (word 36,416)
+    dbg.cpu.state.pc = Pc::new(Address(0o777553140), Phase::Even);
+    for cycle in 1..=8 {
+        let step_res = dbg.step_instruction();
+        assert!(step_res.is_ok(), "Cycle {} execution failed: {:?}", cycle, step_res.err());
+    }
+
+    assert_eq!(dbg.cpu.state.cycle_count, 8);
+    assert_ne!(dbg.cpu.state.pc.address, Address(0o777553140));
+    assert!(!dbg.cpu.state.halted, "CPU must not halt during authentic Solstice kernel table stepping");
+
+}
+
+#[test]
+fn test_tier3_ux1200_device_prom_reset_request_count_tracking() {
+    let prom_path = get_workspace_root().join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
+    let kernel_path = get_workspace_root().join("docs/reference/macivory/fep/IFEP-Kernel");
+    if !prom_path.exists() || !kernel_path.exists() {
+        return;
+    }
+
+    let rom = RomImage::from_dump_file(&prom_path).unwrap();
+    let mut bus = SystemBus::new(rom);
+    let mut ls = LifeSupportManager::init(
+        &mut bus,
+        HostPersonality::UX1200,
+        Some(&kernel_path),
+        None,
+        None,
+        0,
+    );
+
+    let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+    let count_slot = comm_base + slot::DEVICE_PROM_RESET_REQUEST_COUNT;
+
+    assert_eq!(bus.read_word(count_slot).data(), 0);
+
+    // Simulate BootResetRequest (-3)
+    bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::BootReset as u32));
+    ls.poll(&mut bus);
+    assert_eq!(bus.read_word(count_slot).data(), 1);
+    assert_eq!(bus.read_word(comm_base + slot::RESET_REQUEST).data(), 0);
+    // After BootReset, chunk 0 (word 0: "IFP ") should be loaded into FEP buffer
+    let fep_buf_first = bus.read_word(Address(LifeSupportManager::FEP_BUFFER_ADDR));
+    assert_eq!(fep_buf_first.data(), 0x49465020);
+
+    // Simulate DevicePROMResetRequest (-2)
+    bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::DevicePROMReset as u32));
+    ls.poll(&mut bus);
+    assert_eq!(bus.read_word(count_slot).data(), 2);
+    assert_eq!(bus.read_word(comm_base + slot::RESET_REQUEST).data(), 0);
+    // After DevicePROMReset, chunk 1 (starting at word 8192) should be loaded into FEP buffer
+    let kernel_rom = RomImage::from_dump_file(&kernel_path).unwrap();
+    let fep_buf_second = bus.read_word(Address(LifeSupportManager::FEP_BUFFER_ADDR));
+    assert_eq!(fep_buf_second, kernel_rom.words()[8192]);
+}

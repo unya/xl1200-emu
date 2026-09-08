@@ -73,12 +73,20 @@ pub struct LifeSupportManager {
 impl LifeSupportManager {
     /// Device-PROM size in words (17,120 words = 0o41340).
     pub const DEVICE_PROM_WORDS: u32 = 17120;
+    /// Solstice Device-PROM size in words for UX1200 (18,464 words = 0o44040).
+    pub const SOLSTICE_DEVICE_PROM_WORDS: u32 = 18464;
     /// IFEP-Kernel size in words (49,019 words).
     pub const IFEP_KERNEL_WORDS: u32 = 49019;
     /// Start address of IFEP-Kernel in RAM (0o777441340 = BOOT_ROM_START + 17120).
     pub const KERNEL_RAM_START: u32 = 0o777441340;
     /// End address of IFEP-Kernel in RAM (0o777601132 = KERNEL_RAM_START + 49019 - 1).
     pub const KERNEL_RAM_END: u32 = 0o777601132;
+    /// Start address of IFEP-Kernel in RAM for UX1200 (0o777444040 = BOOT_ROM_START + 18464).
+    pub const UX1200_KERNEL_RAM_START: u32 = 0o777444040;
+    /// End address of IFEP-Kernel in RAM for UX1200 (0o777603632 = UX1200_KERNEL_RAM_START + 49019 - 1).
+    pub const UX1200_KERNEL_RAM_END: u32 = 0o777603632;
+    /// Slot offset for device_prom_reset_request_count in EmbCommArea (slot 195)
+    pub const DEVICE_PROM_RESET_REQUEST_COUNT_SLOT: u32 = comm_area::slot::DEVICE_PROM_RESET_REQUEST_COUNT;
 
     /// Base addresses for channels within communication memory space (0o001011000).
     pub const COLD_LOAD_ADDR: u32 = 0o001012000;
@@ -92,6 +100,19 @@ impl LifeSupportManager {
     /// Address where FEP/IFEP loads chunks of kernel/prom.
     pub const FEP_BUFFER_ADDR: u32 = 0o001030000;
     pub const FEP_BUFFER_WORDS: usize = 0x2000; // 8192 words (32 KiB)
+
+    /// Calculate the dynamic ROM base offset in words for kernel mapping.
+    pub fn compute_rom_base(bus: &SystemBus, personality: HostPersonality) -> u32 {
+        let count = bus.rom.word_count();
+        if count > 0 && count < Address::BOOT_ROM_WORDS {
+            count as u32
+        } else {
+            match personality {
+                HostPersonality::MacIvory => Self::DEVICE_PROM_WORDS,
+                HostPersonality::UX1200 => Self::SOLSTICE_DEVICE_PROM_WORDS,
+            }
+        }
+    }
 
     /// Initialize the life support subsystem in bus memory.
     pub fn init(
@@ -179,13 +200,7 @@ impl LifeSupportManager {
             if let Ok(rom) = ivory_rom::RomImage::from_dump_file(kp) {
                 tracing::info!("Loaded {} words from kernel image {}", rom.words().len(), kp.display());
                 kernel_rom_words = rom.words().to_vec();
-                let rom_base = if bus.rom.word_count() == Self::DEVICE_PROM_WORDS as usize || personality == HostPersonality::MacIvory {
-                    Self::DEVICE_PROM_WORDS
-                } else if bus.rom.word_count() > 0 && bus.rom.word_count() < Self::DEVICE_PROM_WORDS as usize {
-                    bus.rom.word_count() as u32
-                } else {
-                    Self::DEVICE_PROM_WORDS
-                };
+                let rom_base = Self::compute_rom_base(bus, personality);
                 for (i, &word) in kernel_rom_words.iter().enumerate() {
                     let addr = Address::BOOT_ROM_START + rom_base + (i as u32);
                     bus.write_word_ram(addr, word);
@@ -211,7 +226,7 @@ impl LifeSupportManager {
     /// Manually load IFEP kernel words from a `RomImage` into bus RAM starting above Device-PROM.
     pub fn load_kernel_rom(&mut self, bus: &mut SystemBus, rom: &ivory_rom::RomImage) {
         self.kernel_rom_words = rom.words().to_vec();
-        let rom_base = Self::DEVICE_PROM_WORDS;
+        let rom_base = Self::compute_rom_base(bus, self.personality);
         for (i, &word) in self.kernel_rom_words.iter().enumerate() {
             let addr = Address::BOOT_ROM_START + rom_base + (i as u32);
             bus.write_word_ram(addr, word);
@@ -289,6 +304,15 @@ impl LifeSupportManager {
 
         match request {
             ResetRequest::DevicePROMReset | ResetRequest::BootReset => {
+                // Increment device_prom_reset_request_count (slot 195)
+                let count_addr = comm_base + slot::DEVICE_PROM_RESET_REQUEST_COUNT;
+                let current_count = bus.read_word(count_addr).data();
+                bus.write_word(count_addr, Word::new(CdrCode::Next, DataType::Fixnum, current_count.wrapping_add(1)));
+
+                if request == ResetRequest::BootReset {
+                    self.kernel_chunk_offset = 0;
+                }
+
                 if !self.kernel_rom_words.is_empty() {
                     let chunk_size = Self::FEP_BUFFER_WORDS.min(self.kernel_rom_words.len().saturating_sub(self.kernel_chunk_offset));
                     let buf_addr = Address(Self::FEP_BUFFER_ADDR);
@@ -704,5 +728,71 @@ mod tests {
         assert!(decoded_running.busy);
         assert!(!decoded_running.error);
         assert!(decoded_running.lisp_is_loaded);
+    }
+
+    #[test]
+    fn test_device_prom_reset_request_count_tracking() {
+        let mut bus = SystemBus::new(RomImage::empty());
+        let mut ls = LifeSupportManager::init(&mut bus, HostPersonality::UX1200, None, None, None, 0);
+        ls.kernel_rom_words = vec![Word::new(CdrCode::Next, DataType::Fixnum, 0x49465020)];
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+
+        // Initial count is 0
+        let count_addr = comm_base + slot::DEVICE_PROM_RESET_REQUEST_COUNT;
+        assert_eq!(bus.read_word(count_addr).data(), 0);
+
+        // BootReset request increments count to 1 and clears reset_request to 0
+        bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::BootReset as u32));
+        ls.poll(&mut bus);
+        assert_eq!(bus.read_word(count_addr).data(), 1);
+        assert_eq!(bus.read_word(comm_base + slot::RESET_REQUEST).data(), 0);
+
+        // DevicePROMReset request increments count to 2 and clears reset_request to 0
+        bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::DevicePROMReset as u32));
+        ls.poll(&mut bus);
+        assert_eq!(bus.read_word(count_addr).data(), 2);
+        assert_eq!(bus.read_word(comm_base + slot::RESET_REQUEST).data(), 0);
+
+        // FEPReset clears reset_request, transitions status to Running, but does NOT increment device_prom count
+        bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::FEPReset as u32));
+        ls.poll(&mut bus);
+        assert_eq!(bus.read_word(count_addr).data(), 2);
+        assert_eq!(bus.read_word(comm_base + slot::RESET_REQUEST).data(), 0);
+        assert_eq!(bus.read_word(comm_base + slot::GUEST_STATUS).data(), GuestStatus::Running as u32);
+        let fep_stat = FepCommStatus::from_u32(bus.read_word(comm_base + slot::FEP_STATUS).data());
+        assert_eq!(fep_stat.status, FEPStatus::Running);
+    }
+
+    #[test]
+    fn test_dynamic_prom_sizing_ux1200() {
+        // Construct simulated 18,464-word Solstice Device-PROM
+        let mut prom_bytes = vec![0u8; LifeSupportManager::SOLSTICE_DEVICE_PROM_WORDS as usize * 5];
+        // Word 0: "IFP " HeaderForward: [0x49, 0x46, 0x18, 0x50, 0x20]
+        prom_bytes[0] = 0x49;
+        prom_bytes[1] = 0x46;
+        prom_bytes[2] = 0x18;
+        prom_bytes[3] = 0x50;
+        prom_bytes[4] = 0x20;
+        let prom_image = RomImage::from_bytes(prom_bytes).unwrap();
+        let mut bus = SystemBus::new(prom_image);
+
+        // Load dummy kernel words
+        let kernel_bytes = vec![
+            0x49, 0x46, 0x18, 0x50, 0x20, // Word 0: "IFP "
+            0xCA, 0xFE, 0x08, 0xBA, 0xBE, // Word 1: 0xCAFE_BABE
+        ];
+        let kernel_image = RomImage::from_bytes(kernel_bytes).unwrap();
+
+        let mut ls = LifeSupportManager::init(&mut bus, HostPersonality::UX1200, None, None, None, 0);
+        ls.load_kernel_rom(&mut bus, &kernel_image);
+
+        // Verify kernel words are placed at UX1200_KERNEL_RAM_START (0o777444040)
+        let k_start = Address(LifeSupportManager::UX1200_KERNEL_RAM_START);
+        assert_eq!(bus.read_word(k_start).data(), 0x49465020);
+        assert_eq!(bus.read_word(k_start + 1).data(), 0xCAFE_BABE);
+
+        // Verify that MacIvory kernel start (0o777441340) is inside Device PROM and NOT overwritten
+        let mac_k_start = Address(LifeSupportManager::KERNEL_RAM_START);
+        assert_eq!(bus.read_word(mac_k_start).data(), 0); // Still 0 from PROM
     }
 }

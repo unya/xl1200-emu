@@ -93,6 +93,8 @@ pub mod slot {
     pub const NUMBER_OF_FAKED_INTERRUPTS_TO_IVORY: u32 = 57;
     pub const GUEST_STATUS: u32 = 58;
     pub const PAD2: u32 = 59;
+    pub const RESET_REQUEST_COUNT: u32 = 188;
+    pub const DEVICE_PROM_RESET_REQUEST_COUNT: u32 = 195;
 }
 
 /// Signal bitmask definitions for `GUEST_TO_HOST_SIGNALS` and `HOST_TO_GUEST_SIGNALS`.
@@ -359,4 +361,7 @@ pub fn initialize_comm_area(bus: &mut SystemBus, system_type: SystemType, total_
 
     // Guest Status initialized to Initializing (running in BootROM or DevicePROM)
     bus.write_word(base + slot::GUEST_STATUS, Word::new(CdrCode::Next, DataType::Fixnum, GuestStatus::Initializing as u32));
+
+    // Device PROM reset request count initialized to 0
+    bus.write_word(base + slot::DEVICE_PROM_RESET_REQUEST_COUNT, Word::new(CdrCode::Next, DataType::Fixnum, 0));
 }

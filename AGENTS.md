@@ -68,6 +68,7 @@ Tasks, features, research investigations, and refactors that span across session
   nix develop --command cargo run --bin xl1200-emu -- <args>
   ```
 - **Nix package search**: Use `nh search <package name>` to quickly locate NixOS packages if additional tools are needed.
+- **Host Test Memory Limit (1GB)**: Tests must run within 1GB host memory to prevent triggering system `earlyoom`. Run tests via `./scripts/test_1gb.sh` (or `cargo test-1gb`), which precompiles the test binaries and executes them under `prlimit --as=1GB` with `RUST_TEST_THREADS=4`.
 - **Common Lisp Environment (SBCL)**: SBCL is installed and available on the system (`sbcl`, version 2.6.7). It can be used directly for evaluating Common Lisp code, inspecting Genera macro expansions, testing Zetalisp/CL compatibility snippets, or running Lisp-based analysis scripts.
 - **Native Tooling Priority**: Always implement, extend, and run reverse-engineering, analysis, disassembly, and artifact-generation capabilities within the workspace's native Rust crates (`ivory-disasm`, `ivory-rom`, `xl1200-emu`, `ivory-tape`). Avoid writing throwaway Python or shell scripts when the functionality belongs in the project's tooling.
 
@@ -144,6 +145,7 @@ When reverse engineering and implementing the emulator:
     - On physical Symbolics XL1200 / Merlin hardware and MacIvory Model 3 coprocessors (`MacIvoryModel3MaxMemory = 0x00800000L` in `Ivory.h`), main RAM is strictly configured to **8 MegaWords (8MW = 8,388,608 words, `0x0000_0000` .. `0x007F_FFFF`)**.
     - Contiguous RAM cannot cross `0x0080_0000` as it preserves an unmapped 0.5 MW guard gap (`0x0080_0000` .. `0x0087_FFFF`) before the physical monochrome video framebuffer and motherboard peripheral registers at `0x0088_0000` (`0o0042000000`).
     - Sizing presets in `MemoryConfig`: `Ram8Mw` (active default), `Ram64Mw` (power-of-two expansion), `Ram127Mw` (maximum VMA=PMA window), `Ram256Mw` (full 28-bit physical bus via PHT).
+    - **Chunked Physical Memory Storage**: In `xl1200-emu`, `PhysicalMemory` is stored as an on-demand chunked array (64 KWords = 512 KiB per chunk; 32 KiB root directory) capped at 128 chunks (8MW = 64 MiB host memory) rather than eager multi-gigabyte flat vectors, preventing out-of-memory errors during test execution.
   - **Boot ROM Diagnostic Routine Dispatch Vectors**:
     - In FEP Boot ROM (`rom.dump`), indirect calls with prefix `0x00f80000` (e.g. `0x00f80003`, `0x00f80300`, `0x00f80500`, `0x00f86003`, `0x00f86103`, `0x00f86203`, `0x00f86303`, `0x00f8a320`, `0x00f8d404`) are authentic diagnostic and I/O dispatch entry points. When their target in ROM has tag `Fixnum` (normally non-callable in Lisp), they follow FEP diagnostic calling conventions and must not be rejected as `call-indirect-non-callable-target`.
 

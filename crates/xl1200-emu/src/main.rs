@@ -22,11 +22,11 @@ struct Args {
     #[arg(long)]
     ux1200: bool,
 
-    /// Path to boot ROM dump file (defaults to fep330/rom.dump or MacIvory Device-PROM)
+    /// Path to boot ROM dump file (defaults to solstice-device.prom, Device-PROM, or fep330/rom.dump)
     #[arg(short, long)]
     rom: Option<PathBuf>,
 
-    /// Path to IFEP kernel binary (for MacIvory chunk feeder)
+    /// Path to IFEP kernel binary (for coprocessor chunk feeder)
     #[arg(long)]
     kernel: Option<PathBuf>,
 
@@ -117,7 +117,9 @@ fn main() -> Result<()> {
     let is_coprocessor = is_macivory || is_ux1200;
     let is_nxp1000 = args.machine.to_lowercase() == "nxp1000";
 
-    let default_rom_str = if is_coprocessor {
+    let default_rom_str = if is_ux1200 {
+        "genera-original/sun/sun-ux-support/ifep/solstice-device.prom"
+    } else if is_macivory {
         "docs/reference/macivory/fep/Device-PROM"
     } else {
         "ivory-fep-roms/fep330/rom.dump"

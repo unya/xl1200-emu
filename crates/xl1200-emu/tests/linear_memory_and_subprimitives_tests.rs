@@ -13,17 +13,21 @@ use xl1200_emu::subprimitives::memory::{MemoryFault, MemorySubprimitives};
 // ============================================================================
 
 #[test]
-fn test_physical_memory_256mw_linear_capacity_and_boundaries() {
+fn test_physical_memory_8mw_sparse_capacity_and_boundaries() {
     let mut mem = PhysicalMemory::new();
-    assert_eq!(mem.as_slice().len(), PHYSICAL_MEMORY_WORDS);
+    assert_eq!(mem.capacity_words(), PHYSICAL_MEMORY_WORDS);
     assert_eq!(mem.len(), 0);
     assert!(mem.is_empty());
+    assert_eq!(mem.allocated_chunks(), 0);
+    // Initial footprint of chunk directory is tiny (32 KiB)
+    assert!(mem.allocated_bytes() < 100 * 1024);
 
     // 1. Write to low memory (PMA 0)
     let low_word = Word::new(CdrCode::Next, DataType::Fixnum, 0x1111_1111);
     mem.write_word(0, low_word);
     assert_eq!(mem.read_word(0), low_word);
     assert_eq!(mem.len(), 1);
+    assert_eq!(mem.allocated_chunks(), 1);
 
     // 2. Write to mid memory (PMA 16MW = 0x0100_0000)
     let mid_pma = 0x0100_0000;
@@ -31,16 +35,20 @@ fn test_physical_memory_256mw_linear_capacity_and_boundaries() {
     mem.write_word(mid_pma, mid_word);
     assert_eq!(mem.read_word(mid_pma), mid_word);
     assert_eq!(mem.len(), 2);
+    assert_eq!(mem.allocated_chunks(), 2);
 
-    // 3. Write to upper boundary of 256MW space (PMA = 256MW - 1 = 0x0FFF_FFFF)
+    // 3. Write to upper boundary of physical bus space (PMA = 256MW - 1 = 0x0FFF_FFFF)
     let top_pma = PHYSICAL_MEMORY_MASK;
     let top_word = Word::new(CdrCode::Jump, DataType::CompiledFunction, 0x3333_3333);
     mem.write_word(top_pma, top_word);
     assert_eq!(mem.read_word(top_pma), top_word);
     assert_eq!(mem.len(), 3);
+    assert_eq!(mem.allocated_chunks(), 3);
+    // Total heap allocated for 3 chunks is ~1.5 MB, far below 1GB limit!
+    assert!(mem.allocated_bytes() < 2 * 1024 * 1024);
 
     // 4. Test address wrapping modulo 256MW
-    let wrapped_pma = PHYSICAL_MEMORY_WORDS as u32; // 0x1000_0000 wraps to 0
+    let wrapped_pma = 0x1000_0000u32; // 0x1000_0000 wraps to 0
     assert_eq!(mem.read_word(wrapped_pma), low_word);
 
     // 5. Sparse map export and reload
@@ -53,10 +61,12 @@ fn test_physical_memory_256mw_linear_capacity_and_boundaries() {
     // Clear and restore
     mem.clear();
     assert_eq!(mem.len(), 0);
+    assert_eq!(mem.allocated_chunks(), 0);
     assert_eq!(mem.read_word(0), Word::NULL);
 
     mem.load_sparse_map(&sparse);
     assert_eq!(mem.len(), 3);
+    assert_eq!(mem.allocated_chunks(), 3);
     assert_eq!(mem.read_word(0), low_word);
     assert_eq!(mem.read_word(mid_pma), mid_word);
     assert_eq!(mem.read_word(top_pma), top_word);

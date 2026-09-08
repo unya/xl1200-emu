@@ -304,3 +304,68 @@ Create a hardware bring-up synthetic diagnostic program (executed on the guest C
 ### Repository Health
 - [ ] `nix develop --command cargo test --workspace` passes 100% without warnings or regressions.
 - [ ] Worklog created and committed with `jj commit`.
+
+
+## Follow-up — 2026-09-08T11:02:27Z
+
+Implement authentic Symbolics UX1200 coprocessor boot in the Ivory emulator to achieve working bidirectional interaction with the Front End Processor (FEP). Support firmware loading for the Sun-UX solstice device PROM and FEP kernel, establish the VME life-support communication area, and build a phased FEP testing and interaction suite combining diagnostic probing (modeled on SunOS test.c / test-ivory), automated scripted command execution (modeled on autoboot.c), and interactive terminal streaming.
+
+Working directory: /home/pl/projects/ivory
+Integrity mode: development
+
+## Reference Sources & Evidence Base
+- Sun-UX life support implementation: genera-original/sun/sun-ux-support/src/ (boot.c, test.c, autoboot.c, cold_x.c, ivory_reset.c, ivory_embed.c, symbolics_characters.h)
+- Authentic UX device PROM: genera-original/sun/sun-ux-support/ifep/solstice-device.prom (18,464 words / 92,322 bytes, IFEP promE container)
+- Genera 8.3 FEP Operating Kernel: docs/reference/macivory/fep/IFEP-Kernel (49,019 words)
+- Genera 8.3 UX Documentation: bitsavers/software/genera_8/Genera_8.3_Software_Installation_Guide_for_UX_Family_Machines.pdf
+- Memory Map & Register Specifications: docs/reference/ux1200-hardware-memory-map.md and docs/memory-maps-and-io-spaces.md
+
+## Requirements
+
+### R1. Authentic UX1200 Boot & Firmware Loading
+- Configure the emulator under HostPersonality::UX1200 (SystemTypeUX1200S = 0o1012) with authentic VME bus and life support structures.
+- Extend ivory-rom and emulator loader to parse and load solstice-device.prom (18,464 words, IFEP promE format) into Boot ROM space (0o777400000) and map IFEP-Kernel above the device PROM boundary.
+- Establish the EMB-COMMUNICATION-AREA with magic identifier 'EMBD' (0x44424D45), guest/host status flags, and channel pointers matching Sun-UX life support specifications.
+
+### R2. FEP Diagnostic & Status Probing Harness (Phase 1 Priority)
+- Implement an automated diagnostic test harness modeled on test.c (test-ivory):
+  - Validates communication area integrity (identifier == 'EMBD', version == 1).
+  - Monitors device_prom_reset_request_count transitions to track device PROM progression.
+  - Senses fep_status state transitions (HaltedFEPStatus -> RunningFEPStatus) and verifies error/busy flags.
+  - Tests memory contention and interrupt responsiveness across simulated VME handshake cycles.
+
+### R3. Autoboot Cold Load Command Execution (Phase 2 Priority)
+- Implement scripted queue-driven interaction matching autoboot.c and cold_x.c:
+  - Read and decode display output packets from display_output_queue: clsoDrawChar (0000L), clsoSetCursorpos (0001L), clsoClearRestOfLine (0002L), clsoClearRestOfWindow (0003L), clsoLozengedChar (0005L).
+  - Inject character keystrokes into keyboard_input_queue via clsoInputChar (0200L) using ASCIItoLispM character translation while respecting !fep_busy and !fep_error.
+  - Provide an automated runner capable of executing resident FEP commands (e.g. Show Status, Hello, Set Boot Options) and verifying guest response text.
+
+### R4. Interactive Terminal Streaming (Phase 3 Priority)
+- Provide CLI/terminal streaming mode connecting host standard input and standard output to the guest Cold Load queues, allowing live user interaction with the running FEP in terminal mode (--no-gui / PTY).
+
+### R5. Anti-Cheating & Architectural Integrity Invariants
+- Adhere strictly to the anti-cheating principles in AGENTS.md:
+  - Absolutely no synthetic guest instruction streams, mock bootloaders, or fake command loops.
+  - Never overwrite authentic ROM or Kernel entry addresses (0o777400100, KERNEL_RAM_BASE).
+  - Absolutely no hardcoded string table injectors to fake FEP prompt output.
+  - Assert genuine cycle progression, stack mutations, and authentic bus/queue memory transactions.
+
+## Acceptance Criteria
+
+### Firmware & Life Support Initialization
+- [ ] Decodes and loads solstice-device.prom (18,464 words) and IFEP-Kernel without size or offset errors.
+- [ ] Initializes EMB-COMMUNICATION-AREA with HostPersonality::UX1200 (0o1012) and 'EMBD' identifier.
+- [ ] CPU advances from reset vector 0o777400100 through device PROM initialization into the FEP kernel without encountering illegal memory faults or %halt traps.
+
+### Diagnostic & Status Validation
+- [ ] Diagnostic harness successfully verifies communication area fields and monitors device_prom_reset_request_count incrementing during cold boot.
+- [ ] Diagnostic harness detects and asserts fep_status == RunningFEPStatus.
+
+### Cold Load Stream & Autoboot Interaction
+- [ ] Guest CPU successfully locates cold_load_channel and populates display_output_queue and keyboard_input_queue.
+- [ ] Headless runner captures output characters emitted via clsoDrawChar (0000L) and decodes ASCII text lines.
+- [ ] Scripted runner injects FEP commands via clsoInputChar (0200L) and confirms expected FEP prompt feedback.
+
+### Automated Test Suite
+- [ ] All new tests run non-interactively and pass cleanly under cargo test --workspace.
+- [ ] Existing MacIvory, XL1200, and instruction unit tests suffer no regressions.
