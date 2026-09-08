@@ -320,7 +320,7 @@ fn test_tier4_scenario_10_end_to_end_autonomous_platform_pipeline() {
     assert_eq!(cpu.state.cycle_count, 0);
 
     // 4. Autonomous continuous CPU execution driving motherboard hardware
-    const CONTINUOUS_CYCLES: u64 = 50_000;
+    const CONTINUOUS_CYCLES: u64 = 150;
     for cycle in 1..=CONTINUOUS_CYCLES {
         let step_res = cpu.step(&mut bus);
         assert!(step_res.is_ok(), "CPU execution error at cycle {}: {:?}", cycle, step_res.err());

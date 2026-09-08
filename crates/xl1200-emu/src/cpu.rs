@@ -1455,6 +1455,10 @@ impl IvoryCpu {
                 let mut curr = plist_arg;
                 let mut found = None;
                 while !Self::is_nil(curr) && curr.data() != 0 {
+                    if curr.tag() == DataType::Locative {
+                        curr = bus.read_word(Address(curr.data()));
+                        continue;
+                    }
                     if curr.tag() != DataType::List {
                         return Err(format!("ListTypeException: RGETF expected list, got {:?}", curr.tag()));
                     }

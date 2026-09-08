@@ -73,15 +73,46 @@ pub const INSTRUCTION_NAMES: [&str; 256] = [
     "Dpb", "CharDpb", "PDpb", "PTagDpb", "SpareOp374", "LoopIncrementTosLessThan", "CatchOpen", "SpareOp377",
 ];
 
+use crate::register_names::get_register_name;
+
 /// Format an 18-bit halfword instruction into human-readable assembly mnemonics.
 pub fn format_halfword(inst: HalfwordInstruction) -> String {
+    format_halfword_with_pc(inst, None)
+}
+
+/// Format an 18-bit halfword instruction with optional PC context for branch targets.
+pub fn format_halfword_with_pc(inst: HalfwordInstruction, pc: Option<Address>) -> String {
     use ivory_core::instruction::AddressingMode;
 
     let op_idx = inst.opcode as usize;
     let name = INSTRUCTION_NAMES.get(op_idx).copied().unwrap_or("UnknownOp");
 
-    let operand_str = if ivory_core::instruction::is_branch_opcode(inst.opcode) {
-        format!("DEST[{:+}]", inst.branch_displacement())
+    let operand_str = if inst.opcode == 0o154 {
+        // ReadInternalRegister
+        if let Some(reg_name) = get_register_name(inst.operand_10, false) {
+            format!("{reg_name} ({:#05o})", inst.operand_10)
+        } else {
+            format!("REG[{:#05o}]", inst.operand_10)
+        }
+    } else if inst.opcode == 0o155 {
+        // WriteInternalRegister
+        if let Some(reg_name) = get_register_name(inst.operand_10, true) {
+            format!("{reg_name} ({:#05o})", inst.operand_10)
+        } else {
+            format!("REG[{:#05o}]", inst.operand_10)
+        }
+    } else if ivory_core::instruction::is_branch_opcode(inst.opcode) {
+        let disp = inst.branch_displacement();
+        if let Some(current_pc) = pc {
+            let target = if disp >= 0 {
+                current_pc + (disp as u32)
+            } else {
+                current_pc - ((-disp) as u32)
+            };
+            format!("DEST[{disp:+}] (-> {target})")
+        } else {
+            format!("DEST[{disp:+}]")
+        }
     } else {
         match inst.mode {
             AddressingMode::FP => format!("FP[{:#04x}]", inst.offset),
@@ -107,8 +138,8 @@ pub fn disassemble_word(addr: Address, word: Word) -> String {
             format!(
                 "{addr}: [PACKED cdr={:?}] Even: {} | Odd: {}",
                 pair.cdr,
-                format_halfword(pair.even),
-                format_halfword(pair.odd),
+                format_halfword_with_pc(pair.even, Some(addr)),
+                format_halfword_with_pc(pair.odd, Some(addr)),
             )
         } else {
             format!("{addr}: {word}")

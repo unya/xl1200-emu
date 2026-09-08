@@ -4,7 +4,6 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use ivory_core::address::Address;
 use ivory_rom::RomImage;
-use std::fs;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -54,9 +53,21 @@ struct Args {
     #[arg(long)]
     diff_drivers: Option<PathBuf>,
 
-    /// Generate complete Markdown documentation report to specified file
+    /// Path to IFEP overlay (.flod) file
     #[arg(long)]
-    generate_markdown: Option<PathBuf>,
+    flod: Option<PathBuf>,
+
+    /// Path to IFEP kernel or BOL (.fep) file
+    #[arg(long)]
+    fep: Option<PathBuf>,
+
+    /// Perform automated platform and capability audit on the ROM
+    #[arg(long)]
+    audit_platforms: bool,
+
+    /// List commands defined in FLOD overlay or FEP image
+    #[arg(long)]
+    list_commands: bool,
 
     /// Title for generated documentation report
     #[arg(long, default_value = "Symbolics Ivory Boot ROM")]
@@ -79,6 +90,87 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
 
+    // 1. Handle FLOD overlay disassembly
+    if let Some(flod_path) = &args.flod {
+        println!("[*] Loading IFEP Overlay (.flod): {}", flod_path.display());
+        let flod = ivory_disasm::FlodFile::load_from_file(flod_path)
+            .context("Failed to load FLOD overlay file")?;
+
+        let uid_hex: String = flod.kernel_uid.iter().map(|b| format!("{b:02x}")).collect();
+        println!(
+            "[*] Overlay Header: Version {}, Kernel UID: {}, Commands: {}, Sections: {}, Total Words: {}",
+            flod.version,
+            uid_hex,
+            flod.commands.len(),
+            flod.sections.len(),
+            flod.total_words()
+        );
+
+        if args.list_commands || args.list_symbols {
+            println!("\n=== FLOD Command Directory ({} commands) ===", flod.commands.len());
+            for (idx, cmd) in flod.commands.iter().enumerate() {
+                println!(
+                    "  [{idx:2}] {:<32} Entry: {}  | {}",
+                    cmd.name, cmd.entry_address, cmd.doc
+                );
+            }
+        }
+
+        println!("\n=== FLOD Load Sections ({} sections) ===", flod.sections.len());
+        for (s_idx, sec) in flod.sections.iter().enumerate() {
+            println!(
+                "  Section {s_idx}: Load Address: {}, Words: {} (Trailer Checksum: {:#010x})",
+                sec.load_address,
+                sec.words.len(),
+                sec.trailer
+            );
+            let display_count = args.count.min(sec.words.len());
+            for i in 0..display_count {
+                let addr = sec.load_address + (i as u32);
+                let w = sec.words[i];
+                println!("    {}", ivory_disasm::disassemble_word(addr, w));
+            }
+            if sec.words.len() > display_count {
+                println!("    ... ({} additional words)", sec.words.len() - display_count);
+            }
+        }
+
+        return Ok(());
+    }
+
+    // 2. Handle FEP image disassembly
+    if let Some(fep_path) = &args.fep {
+        println!("[*] Loading IFEP Image (.fep): {}", fep_path.display());
+        let fep = ivory_disasm::FepImage::load_from_file(fep_path)
+            .context("Failed to load FEP image file")?;
+
+        println!(
+            "[*] FEP Image: {} pages (1,280 bytes/page), Total Words: {}",
+            fep.pages_count,
+            fep.word_count()
+        );
+
+        let start_addr = parse_octal_address(&args.address).unwrap_or(Address(0o777400000));
+        let offset = if start_addr.0 >= Address::BOOT_ROM_START.0 {
+            (start_addr.0 - Address::BOOT_ROM_START.0) as usize
+        } else {
+            0
+        };
+
+        let count = args.count.min(fep.word_count().saturating_sub(offset));
+        println!("\nDisassembling {} words from offset {offset} (Address: {start_addr}):", count);
+        println!("{:-<75}", "");
+        for i in 0..count {
+            let idx = offset + i;
+            if let Some(w) = fep.read_word(idx) {
+                let addr = start_addr + (i as u32);
+                println!("{}", ivory_disasm::disassemble_word(addr, w));
+            }
+        }
+
+        return Ok(());
+    }
+
     let rom = if let (Some(r1), Some(r2)) = (&args.rom1, &args.rom2) {
         println!("Loading paired PROMs: {} and {}", r1.display(), r2.display());
         RomImage::from_pair_files(r1, r2).context("Failed to load paired ROM files")?
@@ -93,11 +185,31 @@ fn main() -> Result<()> {
 
     println!("[*] ROM loaded: {} 40-bit words ({} bytes)", rom.word_count(), rom.bytes().len());
 
-    if let Some(md_path) = &args.generate_markdown {
-        println!("[*] Generating Markdown report to: {}", md_path.display());
-        let report = ivory_disasm::generate_markdown_report(&rom, &args.title, &args.revision);
-        fs::write(md_path, report).context("Failed to write Markdown report")?;
-        println!("[*] Report successfully written to {}", md_path.display());
+    if args.audit_platforms {
+        let audit = ivory_disasm::audit_rom(&rom);
+        println!("\n=== Ivory Boot ROM Platform & Hardware Audit ===");
+        println!("Total 40-Bit Words: {}", audit.total_words);
+        println!("Reset PC:           {} (Target: {})", audit.reset_pc, audit.reset_target);
+        println!("\nDetected Hardware Platforms ({}):", audit.detected_platforms.len());
+        for p in &audit.detected_platforms {
+            println!("  - {p}");
+        }
+        println!("\nDetected Clock Frequencies ({}):", audit.detected_frequencies.len());
+        for f in &audit.detected_frequencies {
+            println!("  - {f}");
+        }
+        println!("\nDetected Peripherals & Subsystems ({}):", audit.detected_peripherals.len());
+        for p in &audit.detected_peripherals {
+            println!("  - {p}");
+        }
+        println!("\nROM Version Signatures ({}):", audit.version_identifiers.len());
+        for v in &audit.version_identifiers {
+            println!("  - {v}");
+        }
+        println!("\nAudit Keyword Matches ({} total):", audit.all_discovered_keywords.len());
+        for (idx, addr, kw) in &audit.all_discovered_keywords {
+            println!("  [{idx:5} / {addr}] {kw}");
+        }
         return Ok(());
     }
 
