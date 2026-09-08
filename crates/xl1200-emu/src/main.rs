@@ -5,6 +5,7 @@ use clap::Parser;
 use ivory_core::address::Address;
 use ivory_rom::RomImage;
 use std::path::PathBuf;
+use xl1200_emu::terminal::{NonBlockingStdinReader, RawTerminalGuard, StdinEvent};
 use xl1200_emu::{Debugger, EmulatorSnapshot, HostPersonality, LifeSupportManager, SystemBus, XephyrServer};
 
 #[derive(Parser, Debug)]
@@ -124,7 +125,15 @@ fn main() -> Result<()> {
     } else {
         "ivory-fep-roms/fep330/rom.dump"
     };
-    let rom_path = args.rom.clone().unwrap_or_else(|| PathBuf::from(default_rom_str));
+    let rom_path = args.rom.clone().unwrap_or_else(|| {
+        let p = PathBuf::from(default_rom_str);
+        if p.exists() {
+            p
+        } else {
+            let parent_p = PathBuf::from("../../").join(default_rom_str);
+            if parent_p.exists() { parent_p } else { p }
+        }
+    });
 
     let banner = if is_macivory {
         " Symbolics MacIvory Model 3 Coprocessor Emulator"
@@ -188,7 +197,15 @@ fn main() -> Result<()> {
         let bus = SystemBus::new(rom);
         let mut d = Debugger::new(bus);
 
-        let default_kernel = PathBuf::from("docs/reference/macivory/fep/IFEP-Kernel");
+        let default_kernel = {
+            let p = PathBuf::from("docs/reference/macivory/fep/IFEP-Kernel");
+            if p.exists() {
+                p
+            } else {
+                let parent_p = PathBuf::from("../../docs/reference/macivory/fep/IFEP-Kernel");
+                if parent_p.exists() { parent_p } else { p }
+            }
+        };
         let kernel_path = args.kernel.as_ref().or_else(|| {
             if default_kernel.exists() {
                 Some(&default_kernel)
@@ -346,7 +363,7 @@ fn main() -> Result<()> {
         let mut command_consumed = false;
         let mut interrupted = false;
 
-        // Check if prompt is already present initially
+        // Check if prompt is already present initially or queue in batch mode
         if let Some(cmd) = &args.send_command {
             if let Some(ref mut ls) = dbg.life_support {
                 if ls.cold_load.has_prompt("FEP> ") {
@@ -356,7 +373,38 @@ fn main() -> Result<()> {
                     }
                     ls.cold_load.inject_keystroke('\r');
                     command_injected = true;
+                } else if !continuous {
+                    println!("[*] Queued command to FEP console: {:?}", cmd);
+                    for ch in cmd.chars() {
+                        ls.cold_load.inject_keystroke(ch);
+                    }
+                    ls.cold_load.inject_keystroke('\r');
+                    command_injected = true;
                 }
+            }
+        }
+
+        let is_streaming_mode = is_coprocessor && (!enable_gui || args.no_gui);
+        let raw_guard = if is_streaming_mode {
+            RawTerminalGuard::enter().ok()
+        } else {
+            None
+        };
+        let stdin_reader = if is_streaming_mode {
+            Some(NonBlockingStdinReader::spawn())
+        } else {
+            None
+        };
+
+        if let Some(ref guard) = raw_guard {
+            if guard.is_raw() {
+                if let Some(ref mut ls) = dbg.life_support {
+                    ls.cold_load.raw_tty_mode = true;
+                }
+                eprintln!("[*] Interactive Cold Load Console connected (Raw TTY).");
+                eprintln!("[*] Press Ctrl-] or Ctrl-C to disconnect.\n");
+            } else if is_streaming_mode && continuous && args.send_command.is_none() {
+                eprintln!("[*] Non-interactive Cold Load Console streaming active.\n");
             }
         }
 
@@ -368,7 +416,11 @@ fn main() -> Result<()> {
             if dbg.is_interrupted() {
                 dbg.clear_interrupt();
                 interrupted = true;
-                println!("\n[*] Execution interrupted by user at cycle {}, PC={}", dbg.cpu.state.cycle_count, dbg.cpu.state.pc);
+                if is_streaming_mode {
+                    eprintln!("\n[*] Execution interrupted by user at cycle {}, PC={}", dbg.cpu.state.cycle_count, dbg.cpu.state.pc);
+                } else {
+                    println!("\n[*] Execution interrupted by user at cycle {}, PC={}", dbg.cpu.state.cycle_count, dbg.cpu.state.pc);
+                }
                 break;
             }
 
@@ -381,6 +433,45 @@ fn main() -> Result<()> {
 
             if !continuous && step_count >= max_steps {
                 break;
+            }
+
+            if let Some(ref reader) = stdin_reader {
+                while let Some(ev) = reader.try_recv() {
+                    match ev {
+                        StdinEvent::Byte(0x1D) => { // Ctrl-]
+                            dbg.interrupt_handle().interrupt();
+                            interrupted = true;
+                            break;
+                        }
+                        StdinEvent::Byte(0x03) => { // Ctrl-C
+                            dbg.interrupt_handle().interrupt();
+                            interrupted = true;
+                            break;
+                        }
+                        StdinEvent::Byte(b) => {
+                            let ch = match b {
+                                0x0D => '\r',
+                                0x0A => '\n',
+                                0x7F => '\x7f',
+                                0x08 => '\x08',
+                                0x1B => '\x1b',
+                                other => other as char,
+                            };
+                            if let Some(ref mut ls) = dbg.life_support {
+                                ls.cold_load.inject_keystroke(ch);
+                            }
+                        }
+                        StdinEvent::Eof => {
+                            // EOF reached on stdin
+                        }
+                    }
+                }
+                if interrupted {
+                    break;
+                }
+                if let Some(ref mut ls) = dbg.life_support {
+                    ls.cold_load.pump_pending_input(&mut dbg.bus);
+                }
             }
 
             #[cfg(feature = "gui")]
@@ -448,7 +539,7 @@ fn main() -> Result<()> {
 
             step_count += 1;
 
-            if dbg.cpu.state.cycle_count >= last_heartbeat_cycle + 10_000 {
+            if !is_streaming_mode && dbg.cpu.state.cycle_count >= last_heartbeat_cycle + 10_000 {
                 last_heartbeat_cycle = (dbg.cpu.state.cycle_count / 10_000) * 10_000;
                 println!(
                     "[*] Cycle progress: {:>6}/{} cycles | PC={:?} | SP={:?}",
@@ -460,12 +551,15 @@ fn main() -> Result<()> {
             }
         }
 
+        drop(raw_guard);
+        drop(stdin_reader);
+
         // If command was specified, ensure it was injected and consumed unless interrupted
         if let Some(cmd) = &args.send_command {
-            if !command_injected && !interrupted {
+            if continuous && !command_injected && !interrupted {
                 anyhow::bail!("FEP> prompt was not reached during execution; command {:?} was not injected", cmd);
             }
-            if !command_consumed && !interrupted {
+            if continuous && !command_consumed && !interrupted {
                 println!("[*] Stepping until command {:?} is consumed by FEP...", cmd);
                 for _ in 0..3000 {
                     if let Some(ref ls) = dbg.life_support {

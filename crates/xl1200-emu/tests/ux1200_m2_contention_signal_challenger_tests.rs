@@ -131,6 +131,11 @@ fn challenge_contention_authentic_patterns_multi_threaded() {
             thread::yield_now();
         }
 
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while guest_flag.load(Ordering::SeqCst) <= 0 && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+
         stop.store(true, Ordering::SeqCst);
         host_flag.store(-1, Ordering::SeqCst);
         let guest_passes = guest_handle.join().expect("Guest thread panicked");

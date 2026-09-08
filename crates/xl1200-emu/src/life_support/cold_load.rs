@@ -4,6 +4,7 @@
 //! and emergency debugging, supporting display drawing opcodes and keyboard input.
 
 use std::collections::VecDeque;
+use std::io::Write;
 use ivory_core::address::Address;
 use ivory_core::types::{CdrCode, DataType, Word};
 use crate::bus::SystemBus;
@@ -271,6 +272,8 @@ pub struct ColdLoadChannel {
     pub beep_count: usize,
     pub character_width: u32,
     pub line_height: u32,
+    pub ansi_mode: bool,
+    pub raw_tty_mode: bool,
 }
 
 impl ColdLoadChannel {
@@ -316,6 +319,8 @@ impl ColdLoadChannel {
             beep_count: 0,
             character_width: 8,
             line_height: 16,
+            ansi_mode: true,
+            raw_tty_mode: false,
         }
     }
 
@@ -454,12 +459,29 @@ impl ColdLoadChannel {
             return InjectionStatus::QueueFull;
         }
 
-        let lispm_code = ascii_to_lispm_ux(ch);
+        let lispm_code = match ch {
+            '\r' | '\n' => lispm_char::SK_RETURN,
+            '\x7f' | '\x08' => lispm_char::SK_RUBOUT,
+            '\x1b' => lispm_char::SK_ESCAPE,
+            other => ascii_to_lispm_ux(other),
+        };
         let ok = self.send_cold_load_key_with_modifiers(bus, lispm_code, 0);
         if ok {
             InjectionStatus::Delivered
         } else {
             InjectionStatus::QueueFull
+        }
+    }
+
+    /// Step gated injection from pending_keys into keyboard_queue.
+    pub fn pump_pending_input(&mut self, bus: &mut SystemBus) {
+        while let Some(&ch) = self.pending_keys.front() {
+            match self.send_char_gated(bus, ch) {
+                InjectionStatus::Delivered => {
+                    self.pending_keys.pop_front();
+                }
+                _ => break,
+            }
         }
     }
 
@@ -480,11 +502,48 @@ impl ColdLoadChannel {
         }
     }
 
+    /// Process a single 32-bit display command word, optionally writing formatted output to a writer.
+    pub fn process_display_word_to_writer<W: Write>(
+        &mut self,
+        word_val: u32,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        self.process_display_word_internal(word_val, Some(writer))
+    }
+
+    /// Drain all pending display queue words to the specified writer, flushing at completion.
+    pub fn drain_display_to_writer<W: Write>(
+        &mut self,
+        bus: &mut SystemBus,
+        writer: &mut W,
+    ) -> std::io::Result<usize> {
+        let mut count = 0;
+        while let Some(word_val) = self.display_queue.take_word(bus) {
+            self.process_display_word_to_writer(word_val, writer)?;
+            count += 1;
+        }
+        writer.flush()?;
+        Ok(count)
+    }
+
     /// Process a single 32-bit display command word from the display queue.
     ///
     /// Canonical encoding puts opcode in bits <31:24> and argument in bits <23:0>.
     /// For backwards compatibility with legacy test words, bits <23:16> are also checked.
     pub fn process_display_word(&mut self, word_val: u32) {
+        if self.print_to_stdout {
+            let mut stdout = std::io::stdout();
+            let _ = self.process_display_word_internal(word_val, Some(&mut stdout));
+        } else {
+            let _ = self.process_display_word_internal::<std::io::Sink>(word_val, None);
+        }
+    }
+
+    fn process_display_word_internal<W: Write>(
+        &mut self,
+        word_val: u32,
+        mut writer: Option<&mut W>,
+    ) -> std::io::Result<()> {
         self.accumulator.record_raw_word(word_val);
         let packet = DisplayPacket::decode(word_val);
 
@@ -495,17 +554,23 @@ impl ColdLoadChannel {
                 if self.lozenged_characters_left > 0 {
                     self.lozenged_characters_left -= 1;
                     self.terminal.draw_lozenged_char(ch);
-                    if self.print_to_stdout {
-                        print!("[{ch}]");
-                        use std::io::Write;
-                        let _ = std::io::stdout().flush();
+                    if let Some(w) = writer.as_deref_mut() {
+                        if self.ansi_mode {
+                            write!(w, "\x1b[7m{}\x1b[0m", ch)?;
+                        } else {
+                            write!(w, "[{}]", ch)?;
+                        }
+                        let _ = w.flush();
                     }
                 } else {
                     self.terminal.draw_char(ch);
-                    if self.print_to_stdout {
-                        print!("{ch}");
-                        use std::io::Write;
-                        let _ = std::io::stdout().flush();
+                    if let Some(w) = writer.as_deref_mut() {
+                        if self.raw_tty_mode && ch == '\n' {
+                            write!(w, "\r\n")?;
+                        } else {
+                            write!(w, "{}", ch)?;
+                        }
+                        let _ = w.flush();
                     }
                 }
                 self.accumulator.append_char(ch);
@@ -515,21 +580,33 @@ impl ColdLoadChannel {
                 let raw_y = ((packet.arg >> 12) & 0xFFF) as usize;
                 let cw = (self.character_width as usize).max(1);
                 let lh = (self.line_height as usize).max(1);
-                let x = raw_x / cw;
-                let y = raw_y / lh;
+                let x = (raw_x / cw).min(crate::gui::terminal::TERM_COLS - 1);
+                let y = (raw_y / lh).min(crate::gui::terminal::TERM_ROWS - 1);
                 self.terminal.set_cursor(x, y);
+                if let Some(w) = writer.as_deref_mut() {
+                    if self.ansi_mode {
+                        write!(w, "\x1b[{};{}H", y + 1, x + 1)?;
+                    }
+                    let _ = w.flush();
+                }
             }
             ColdLoadOpcode::ClearRestOfLine => {
                 self.terminal.clear_rest_of_line();
-                if self.print_to_stdout {
-                    print!("\x1b[K");
+                if let Some(w) = writer.as_deref_mut() {
+                    if self.ansi_mode {
+                        write!(w, "\x1b[K")?;
+                    }
+                    let _ = w.flush();
                 }
             }
             ColdLoadOpcode::ClearRestOfWindow => {
                 self.terminal.clear_rest_of_window();
                 self.terminal.run_lights = 0;
-                if self.print_to_stdout {
-                    print!("\x1b[J");
+                if let Some(w) = writer.as_deref_mut() {
+                    if self.ansi_mode {
+                        write!(w, "\x1b[J")?;
+                    }
+                    let _ = w.flush();
                 }
             }
             ColdLoadOpcode::DisplayLozengedString => {
@@ -543,15 +620,21 @@ impl ColdLoadChannel {
                     self.lozenged_characters_left -= 1;
                 }
                 self.accumulator.append_char(ch);
-                if self.print_to_stdout {
-                    print!("[{ch}]");
+                if let Some(w) = writer.as_deref_mut() {
+                    if self.ansi_mode {
+                        write!(w, "\x1b[7m{}\x1b[0m", ch)?;
+                    } else {
+                        write!(w, "[{}]", ch)?;
+                    }
+                    let _ = w.flush();
                 }
             }
             ColdLoadOpcode::Beep => {
                 self.terminal.beep();
                 self.beep_count += 1;
-                if self.print_to_stdout {
-                    print!("\x07");
+                if let Some(w) = writer.as_mut() {
+                    write!(w, "\x07")?;
+                    let _ = w.flush();
                 }
             }
             ColdLoadOpcode::Select => {
@@ -563,6 +646,7 @@ impl ColdLoadChannel {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 

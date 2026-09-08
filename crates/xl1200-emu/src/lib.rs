@@ -13,6 +13,7 @@ pub mod pht;
 pub mod registers;
 pub mod snapshot;
 pub mod subprimitives;
+pub mod terminal;
 pub mod trace;
 
 pub use hw::{
@@ -40,4 +41,5 @@ pub use macivory::{ColdLoadOpcode, GuestStatus, MacIvoryLifeSupport, ResetReques
 pub use pht::{pht_hashbox, pht_next, PageHashTable, PhtEntry, PhtError};
 pub use registers::{reg, InternalRegisters};
 pub use snapshot::EmulatorSnapshot;
+pub use terminal::{NonBlockingStdinReader, RawTerminalGuard, StdinEvent};
 pub use trace::ExecutionTracer;

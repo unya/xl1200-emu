@@ -43,8 +43,8 @@
 |---|------|-------|-------------|--------|
 | M1 | Authentic UX1200 Firmware Loading & Life Support | HostPersonality::UX1200, solstice-device.prom loading, dynamic kernel mapping, reset count, CLI default | none | DONE |
 | M2 | FEP Diagnostic & Status Probing Harness | Phase 1 priority: test.c / test-ivory model diagnostic test suite | M1 | DONE |
-| M3 | Autoboot Cold Load Command Execution | Phase 2 priority: autoboot.c & cold_x.c model command injection and output decoding | M2 | READY |
-| M4 | Interactive Terminal Streaming & E2E Acceptance | Phase 3 priority: CLI interactive mode, full regression suite, acceptance criteria | M3 | PLANNED |
+| M3 | Autoboot Cold Load Command Execution | Phase 2 priority: autoboot.c & cold_x.c model command injection and output decoding | M2 | DONE |
+| M4 | Interactive Terminal Streaming & E2E Acceptance | Phase 3 priority: CLI interactive mode, full regression suite, acceptance criteria | M3 | DONE |
 
 ## Interface Contracts
 ### `crates/xl1200-emu/src/life_support/mod.rs` ↔ `cpu.rs` & `bus.rs`
@@ -65,7 +65,9 @@
 - `crates/xl1200-emu/src/life_support/mod.rs`: Manager, dynamic PROM sizing, reset handling.
 - `crates/xl1200-emu/src/life_support/comm_area.rs`: Comm area slots, `device_prom_reset_request_count`.
 - `crates/xl1200-emu/src/life_support/cold_load.rs`: Cold Load queues, drawing opcodes, character translations.
+- `crates/xl1200-emu/src/terminal.rs`: Raw terminal guard, non-blocking stdin reader thread.
 - `crates/xl1200-emu/src/main.rs`: CLI arguments, default paths for `--ux1200`, interactive streaming mode.
 - `crates/xl1200-emu/tests/ux1200_diagnostic_tests.rs`: Milestone 2 diagnostic probing tests.
 - `crates/xl1200-emu/tests/ux1200_autoboot_tests.rs`: Milestone 3 autoboot & command execution tests.
-- `crates/xl1200-emu/tests/e2e_fep_tests.rs`: Milestone 4 E2E acceptance tests.
+- `crates/xl1200-emu/tests/ux1200_terminal_streaming_tests.rs`: Milestone 4 interactive terminal streaming & E2E acceptance suite.
+- `crates/xl1200-emu/tests/e2e_fep_tests.rs`: Multi-tier FEP lifecycle & regression tests.

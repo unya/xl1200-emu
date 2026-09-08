@@ -703,6 +703,7 @@ dependencies = [
  "ivory-disasm",
  "ivory-disk",
  "ivory-rom",
+ "libc",
  "rustyline",
  "sdl3",
  "serde",
