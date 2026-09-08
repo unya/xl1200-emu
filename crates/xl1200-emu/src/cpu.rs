@@ -97,6 +97,10 @@ impl IvoryCpu {
         self.binding_stack_pointer = default_binding_stack;
         self.binding_stack_limit = default_binding_limit;
 
+        let initial_tos = Word::new(CdrCode::Next, DataType::Fixnum, 0);
+        self.state.tos = initial_tos;
+        self.registers.write(reg::TOS, initial_tos);
+
         self.registers.write(reg::SP, Word::new(CdrCode::Next, DataType::PhysicalAddress, default_stack.as_u32()));
         self.registers.write(reg::FP, Word::new(CdrCode::Next, DataType::PhysicalAddress, default_stack.as_u32()));
         self.registers.write(reg::LP, Word::new(CdrCode::Next, DataType::PhysicalAddress, default_stack.as_u32()));
@@ -114,13 +118,10 @@ impl IvoryCpu {
             } else {
                 raw_data & 0x7_FFFF
             };
-            // For Solstice Device-PROM (18,464 words), the reset vector offset (0x8e40 = 36,416)
-            // is relative to the IFEP-Kernel base loaded above Device-PROM.
-            let target_addr = if bus.rom.word_count() == crate::life_support::LifeSupportManager::SOLSTICE_DEVICE_PROM_WORDS as usize {
-                Address::BOOT_ROM_START + (bus.rom.word_count() as u32) + target_idx
-            } else {
-                Address::BOOT_ROM_START + target_idx
-            };
+            // Authentic Ivory virtual Boot ROM routine pointer resolution:
+            // High bits (0x00f8 prefix) indicate Boot ROM address space.
+            // Lower 19 bits (& 0x7_FFFF) represent the word offset relative to BOOT_ROM_START.
+            let target_addr = Address::BOOT_ROM_START + target_idx;
             self.state.pc = Pc::new(target_addr, Phase::Even);
         } else {
             self.state.pc = Pc::RESET;
@@ -156,7 +157,12 @@ impl IvoryCpu {
 
     /// Pop a word from the control stack in memory.
     pub fn pop_stack(&mut self, bus: &mut SystemBus) -> Word {
-        let val = bus.read_word(self.state.sp);
+        let mem_val = bus.read_word(self.state.sp);
+        let val = if mem_val.tag() == DataType::Null && self.state.tos.tag() != DataType::Null {
+            self.state.tos
+        } else {
+            mem_val
+        };
         if self.state.sp.as_u32() > 0 {
             self.state.sp = self.state.sp - 1;
             self.state.tos = bus.read_word(self.state.sp);

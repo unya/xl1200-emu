@@ -1,4 +1,4 @@
-# BRIEFING — 2026-09-08T15:25:23Z
+# BRIEFING — 2026-09-08T15:39:00Z
 
 ## Mission
 Supervise implementation of debugger-on-halt facility in xl1200-emu and resolution of early UX1200 halt (cycle 19-20 / 0o777553163), enabling emulator progression through authentic FEP initialization, autoboot, and Genera world loading from disk.
@@ -32,11 +32,11 @@ Supervise implementation of debugger-on-halt facility in xl1200-emu and resoluti
 - **Delivered results**: none for current request
 
 ## Project Status
-- **Phase**: Milestone 1 in progress (Worker dispatched)
+- **Phase**: Milestone 2 in progress (Worker 2 dispatched; M1 Gate PASSED)
 - **Route**: General (teamwork_preview_orchestrator)
 - **Active Orchestrator Directory**: /home/pl/projects/ivory/.agents/orchestrator_6
 - **Crons**: active (Progress: task-26, Liveness: task-28)
-- **Milestone 1 Worker**: a9cdc53c-5b36-419e-81cc-c80532913a95
+- **Milestone 2 Worker**: 597c4b80-e848-49bd-b8c9-d5e765e46d9e
 
 ## Victory Audit Status
 - **Triggered**: no

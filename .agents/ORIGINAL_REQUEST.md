@@ -417,3 +417,7 @@ Integrity mode: development
 ## Follow-up — 2026-09-08T15:23:21Z
 
 User Guidance: Note that "l-system", "l-sys", "l-compiler" refer to 3600-series machines (36-bit L-machine), NOT Ivory. For Ivory architecture (40-bit tagged), always use the "i-" subsystems such as "i-sys", "i-compiler", "i-system", etc. Do not reference or confuse 3600/L-machine files for Ivory hardware behavior.
+
+## Pause Directive — 2026-09-08T15:48:21Z
+
+User Directive: PAUSE EXECUTION IMMEDIATELY at the closest clean opportunity. The user needs the subscription quota for other tasks. Finish and commit any in-flight changes for Milestone 2, terminate background cron jobs and subagents, write a clear soft handoff report in the workspace, and pause all activities until resumed.

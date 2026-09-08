@@ -1,4 +1,4 @@
-# BRIEFING — 2026-09-08T15:26:00Z
+# BRIEFING — 2026-09-08T15:38:00Z
 
 ## Mission
 Implement debugger-on-halt facility in xl1200-emu, diagnose and resolve UX1200 early halt (cycle 19-20 / 0o777553163), and progress through authentic FEP autoboot and world loading from disk.
@@ -19,12 +19,12 @@ Implement debugger-on-halt facility in xl1200-emu, diagnose and resolve UX1200 e
 3. **On failure**: Retry -> Replace -> Skip -> Redistribute -> Redesign
 4. **Succession**: Self-succeed at 16 spawns.
 - **Work items**:
-  1. M1: Debugger on Halt Facility [in-progress]
-  2. M2: Diagnose & Resolve UX1200 Early Halt [pending]
+  1. M1: Debugger on Halt Facility [done]
+  2. M2: Diagnose & Resolve UX1200 Early Halt [in-progress]
   3. M3: Autoboot & World Loading via Disk/SCSI [pending]
   4. M4: Final Verification & Test Suite Hardening [pending]
-- **Current phase**: 1 - Milestone 1 Execution
-- **Current focus**: Milestone 1 Worker implementation
+- **Current phase**: 2 - Milestone 2 Execution
+- **Current focus**: Milestone 2 Worker implementation
 
 ## 🔒 Key Constraints
 - NEVER write, modify, or create source code files directly.
@@ -43,10 +43,10 @@ Implement debugger-on-halt facility in xl1200-emu, diagnose and resolve UX1200 e
 ## Key Decisions Made
 - Initialized orchestrator_6 session following user request.
 - Decomposed scope into 4 sequential milestones.
-- Dispatched 3 parallel survey Explorers for Debugger, UX Halt, and World Loading.
 - Completed survey phase: Explorer 1 (debugger REPL hooks), Explorer 2 (cycle 19-20 early halt root cause), Explorer 3 (disk image partition & channel fixes).
 - Updated PROJECT.md with full feature inventory (17 features across 4 milestones).
-- Dispatched Worker for Milestone 1 (`a9cdc53c-5b36-419e-81cc-c80532913a95`).
+- Milestone 1: Passed 100% (Worker, Reviewer 1, Reviewer 2, Challenger 1 [14 tests], Challenger 2 [21 tests], Forensic Auditor [CLEAN]).
+- Dispatched Worker for Milestone 2 (`597c4b80-e848-49bd-b8c9-d5e765e46d9e`).
 
 ## Team Roster
 | Agent | Type | Work Item | Status | Conv ID |
@@ -54,12 +54,18 @@ Implement debugger-on-halt facility in xl1200-emu, diagnose and resolve UX1200 e
 | explorer_v6_debugger | teamwork_preview_explorer | Survey debugger REPL & halt hooks | completed | 48757652-90a8-41a6-8a5b-15aa37a8f79d |
 | explorer_v6_ux_halt | teamwork_preview_explorer | Survey cycle 19-20 early halt | completed | 7815a576-9555-4c6c-8dc4-70897a8e797a |
 | explorer_v6_world_load | teamwork_preview_explorer | Survey disk/SCSI autoboot & world load | completed | 158b268c-5862-4934-805f-48d8035e9482 |
-| worker_v6_m1 | teamwork_preview_worker | Implement Debugger on Halt Facility | in-progress | a9cdc53c-5b36-419e-81cc-c80532913a95 |
+| worker_v6_m1 | teamwork_preview_worker | Implement Debugger on Halt Facility | completed | a9cdc53c-5b36-419e-81cc-c80532913a95 |
+| reviewer_v6_m1_1 | teamwork_preview_reviewer | M1 Reviewer 1 | completed | a5756491-2def-40e4-8919-50fa03f8bb27 |
+| reviewer_v6_m1_2 | teamwork_preview_reviewer | M1 Reviewer 2 | completed | 8826529a-4367-4ba1-b8b3-5d6035884774 |
+| challenger_v6_m1_1 | teamwork_preview_challenger | M1 Challenger 1 | completed | 628bc80b-bcfd-466f-a41e-9bf8f3d55bb1 |
+| challenger_v6_m1_2 | teamwork_preview_challenger | M1 Challenger 2 | completed | f9fc40b4-b549-4067-abdd-75c66099451e |
+| auditor_v6_m1_1 | teamwork_preview_auditor | M1 Forensic Auditor | completed | 58325578-bead-4b80-91a5-7d437436d5a3 |
+| worker_v6_m2 | teamwork_preview_worker | Implement UX1200 Early Halt Resolution | in-progress | 597c4b80-e848-49bd-b8c9-d5e765e46d9e |
 
 ## Succession Status
 - Succession required: no
-- Spawn count: 4 / 16
-- Pending subagents: a9cdc53c-5b36-419e-81cc-c80532913a95
+- Spawn count: 10 / 16
+- Pending subagents: 597c4b80-e848-49bd-b8c9-d5e765e46d9e
 - Predecessor: none
 - Successor: not yet spawned
 
@@ -74,6 +80,3 @@ Implement debugger-on-halt facility in xl1200-emu, diagnose and resolve UX1200 e
 - /home/pl/projects/ivory/.agents/orchestrator_6/progress.md — Progress and heartbeat tracking
 - /home/pl/projects/ivory/.agents/orchestrator_6/GATE_STATUS.md — Gate verdicts
 - /home/pl/projects/ivory/PROJECT.md — Global project scope
-- /home/pl/projects/ivory/.agents/teamwork_preview_explorer_v6_debugger/handoff.md — Debugger on halt analysis
-- /home/pl/projects/ivory/.agents/teamwork_preview_explorer_v6_ux_halt/handoff.md — UX1200 early halt analysis
-- /home/pl/projects/ivory/.agents/teamwork_preview_explorer_v6_world_load/handoff.md — Disk & world load analysis

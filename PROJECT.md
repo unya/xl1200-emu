@@ -41,8 +41,8 @@
 ## Milestones
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
-| M1 | Debugger on Halt Facility | `--debugger-on-halt`, diagnostic summary, REPL terminal teardown, batch safety, `"u"` alias | none | IN_PROGRESS |
-| M2 | UX1200 Early Halt Resolution | Fix reset vector calculation in `cpu.rs`, authentic Boot ROM offset, step past cycle 20 | M1 | PLANNED |
+| M1 | Debugger on Halt Facility | `--debugger-on-halt`, diagnostic summary, REPL terminal teardown, batch safety, `"u"` alias | none | DONE |
+| M2 | UX1200 Early Halt Resolution | Fix reset vector calculation in `cpu.rs`, authentic Boot ROM offset, step past cycle 20 | M1 | IN_PROGRESS |
 | M3 | Disk Subsystem & World Loading | 1280B page size, APM offset, multi-DAP, DiskSignal, autoboot Genera world | M2 | PLANNED |
 | M4 | E2E Acceptance & Anti-Cheating Audit | `./scripts/test_1gb.sh`, forensic integrity audit, zero regressions | M3 | PLANNED |
 
