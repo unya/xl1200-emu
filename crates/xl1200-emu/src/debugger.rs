@@ -15,7 +15,6 @@ use ivory_core::instruction::HalfwordInstruction;
 use ivory_core::types::{CdrCode, DataType, Word};
 use ivory_disasm::disassemble_word;
 use rustyline::error::ReadlineError;
-use rustyline::history::History;
 use rustyline::DefaultEditor;
 use crate::interrupt::InterruptHandle;
 use crate::life_support::LifeSupportManager;
@@ -291,6 +290,29 @@ impl Debugger {
         }
     }
 
+    /// Print call stack backtrace.
+    pub fn print_backtrace(&self, max_frames: usize) {
+        println!("--- Call Stack Backtrace (max {} frames) ---", max_frames);
+        let mut curr_fp = self.cpu.state.fp;
+        let mut curr_control = self.cpu.state.control;
+        let mut frame_idx = 0;
+        while curr_fp.as_u32() > 0 && frame_idx < max_frames {
+            let ret_cont = self.bus.read_word(curr_fp);
+            let caller_frame_size = (curr_control >> 9) & 0xFF;
+            let arg_size = curr_control & 0xFF;
+            println!("  #{:02} FP={}: ret={} control={:#010x} (arg_size={}, caller_frame_size={})",
+                frame_idx, curr_fp, ret_cont, curr_control, arg_size, caller_frame_size
+            );
+            if caller_frame_size == 0 || curr_fp.as_u32() < caller_frame_size {
+                break;
+            }
+            let saved_control_word = self.bus.read_word(curr_fp + 1);
+            curr_control = saved_control_word.data();
+            curr_fp = curr_fp - caller_frame_size;
+            frame_idx += 1;
+        }
+    }
+
     /// Format a comprehensive diagnostic summary on halt or sequencer exception.
     pub fn format_diagnostic_summary(&self, reason: &str) -> String {
         let mut s = String::new();
@@ -390,247 +412,8 @@ impl Debugger {
                     }
                     let _ = rl.add_history_entry(line_trimmed);
 
-                    let parts: Vec<&str> = line_trimmed.split_whitespace().collect();
-                    let cmd = parts[0].to_lowercase();
-
-                    match cmd.as_str() {
-                        "step" | "s" => {
-                            let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
-                            if let Err(e) = self.step_n(count) {
-                                println!("[!] Step error: {e}");
-                            }
-                        }
-
-                        "stepword" | "sw" => {
-                            let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
-                            let steps = count * 2;
-                            if let Err(e) = self.step_n(steps) {
-                                println!("[!] Stepword error: {e}");
-                            }
-                        }
-
-                        "continue" | "c" => {
-                            let limit = parts.get(1).and_then(|s| s.parse::<usize>().ok());
-                            if let Err(e) = self.continue_exec(limit) {
-                                println!("[!] Execution error: {e}");
-                            }
-                        }
-
-                        "break" | "b" => {
-                            if let Some(arg) = parts.get(1) {
-                                match Self::parse_address(arg) {
-                                    Ok(addr) => {
-                                        if !self.breakpoints.contains(&addr) {
-                                            self.breakpoints.push(addr);
-                                            println!("[*] Breakpoint set at {}", addr);
-                                        } else {
-                                            println!("[!] Breakpoint already exists at {}", addr);
-                                        }
-                                    }
-                                    Err(e) => println!("[!] Error: {e}"),
-                                }
-                            } else {
-                                println!("Usage: break <address>");
-                            }
-                        }
-
-                        "delete" | "del" => {
-                            if let Some(arg) = parts.get(1) {
-                                if let Ok(idx) = arg.parse::<usize>() {
-                                    if idx < self.breakpoints.len() {
-                                        let removed = self.breakpoints.remove(idx);
-                                        println!("[*] Removed breakpoint {idx} ({removed})");
-                                        continue;
-                                    }
-                                }
-                                if let Ok(addr) = Self::parse_address(arg) {
-                                    self.breakpoints.retain(|&bp| bp != addr);
-                                    println!("[*] Removed breakpoint at {addr}");
-                                } else {
-                                    println!("[!] Invalid breakpoint index or address: {arg}");
-                                }
-                            } else {
-                                println!("Usage: delete <index or address>");
-                            }
-                        }
-
-                        "breakpoints" | "bl" => {
-                            println!("--- Active Breakpoints ({}) ---", self.breakpoints.len());
-                            for (i, bp) in self.breakpoints.iter().enumerate() {
-                                println!("  [{i}] {bp}");
-                            }
-                        }
-
-                        "disasm" | "d" | "u" => {
-                            let addr = parts.get(1)
-                                .and_then(|s| Self::parse_address(s).ok())
-                                .unwrap_or(self.cpu.state.pc.address);
-                            let count = parts.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8);
-                            self.print_disassembly(addr, count);
-                        }
-
-                        "regs" | "r" => {
-                            self.print_registers();
-                        }
-
-                        "reg" => {
-                            if let Some(reg_name) = parts.get(1) {
-                                let regno = match reg_name.to_lowercase().as_str() {
-                                    "fp" => reg::FP,
-                                    "lp" => reg::LP,
-                                    "sp" => reg::SP,
-                                    "tos" => reg::TOS,
-                                    "continuation" => reg::CONTINUATION,
-                                    "control" => reg::CONTROL_REGISTER,
-                                    "bar0" => reg::BAR0,
-                                    "bar1" => reg::BAR1,
-                                    "bar2" => reg::BAR2,
-                                    "bar3" => reg::BAR3,
-                                    "pht_base" => reg::PHT_BASE,
-                                    "pht_mask" => reg::PHT_MASK,
-                                    other => Self::parse_address(other).map(|a| a.as_u32()).unwrap_or(0),
-                                };
-
-                                if let Some(val_str) = parts.get(2) {
-                                    let val = Self::parse_address(val_str).map(|a| a.as_u32()).unwrap_or(0);
-                                    let word = Word::new(CdrCode::Next, DataType::Fixnum, val);
-                                    if self.cpu.registers.write(regno, word) {
-                                        self.cpu.sync_state_from_registers();
-                                        println!("[*] Register {:#o} set to {word}", regno);
-                                    } else {
-                                        println!("[!] Register {:#o} is read-only or invalid", regno);
-                                    }
-                                } else if let Some(word) = self.cpu.registers.read(regno) {
-                                    println!("  Register {reg_name} ({regno:#o}): {word}");
-                                } else {
-                                    println!("[!] Unknown register '{reg_name}'");
-                                }
-                            } else {
-                                println!("Usage: reg <name/addr> [value]");
-                            }
-                        }
-
-                        "mem" | "m" => {
-                            if let Some(arg) = parts.get(1) {
-                                match Self::parse_address(arg) {
-                                    Ok(addr) => {
-                                        let count = parts.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8);
-                                        self.print_memory(addr, count);
-                                    }
-                                    Err(e) => println!("[!] Error: {e}"),
-                                }
-                            } else {
-                                println!("Usage: mem <address> [count]");
-                            }
-                        }
-
-                        "write" | "w" => {
-                            if parts.len() >= 3 {
-                                if let (Ok(addr), Ok(val)) = (Self::parse_address(parts[1]), Self::parse_address(parts[2])) {
-                                    let word = Word::new(CdrCode::Next, DataType::Fixnum, val.as_u32());
-                                    self.bus.write_word(addr, word);
-                                    println!("[*] Wrote {word} to address {addr}");
-                                } else {
-                                    println!("[!] Invalid address or value");
-                                }
-                            } else {
-                                println!("Usage: write <address> <value>");
-                            }
-                        }
-
-                        "stack" | "st" => {
-                            let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8);
-                            self.print_stack(count);
-                        }
-
-                        "trace" => {
-                            if let Some(sub) = parts.get(1) {
-                                match *sub {
-                                    "on" => {
-                                        self.tracer.enabled = true;
-                                        println!("[*] Instruction execution tracing enabled");
-                                    }
-                                    "off" => {
-                                        self.tracer.enabled = false;
-                                        println!("[*] Instruction execution tracing disabled");
-                                    }
-                                    "file" => {
-                                        if let Some(file_path) = parts.get(2) {
-                                            if let Err(e) = self.tracer.set_file(file_path) {
-                                                println!("[!] Error opening trace file: {e}");
-                                            } else {
-                                                self.tracer.enabled = true;
-                                                println!("[*] Tracing enabled and logging to: {file_path}");
-                                            }
-                                        } else {
-                                            println!("Usage: trace file <path>");
-                                        }
-                                    }
-                                    "status" => {
-                                        println!("Tracer enabled: {}", self.tracer.enabled);
-                                        if let Some(p) = self.tracer.log_path() {
-                                            println!("Log file:       {}", p.display());
-                                        }
-                                    }
-                                    _ => println!("Usage: trace [on|off|status|file <path>]"),
-                                }
-                            } else {
-                                println!("Tracer is currently: {}", if self.tracer.enabled { "ENABLED" } else { "DISABLED" });
-                            }
-                        }
-
-                        "save" => {
-                            let path = parts.get(1).unwrap_or(&"xl1200_snapshot.json");
-                            let snapshot = EmulatorSnapshot::capture(&self.cpu, &self.bus, &self.breakpoints);
-                            if let Err(e) = snapshot.save_to_file(path) {
-                                println!("[!] Error saving snapshot: {e}");
-                            } else {
-                                println!("[*] Snapshot successfully saved to: {path} (cycle {})", snapshot.cycle_count);
-                            }
-                        }
-
-                        "restore" => {
-                            if let Some(path) = parts.get(1) {
-                                match EmulatorSnapshot::load_from_file(path) {
-                                    Ok(snapshot) => {
-                                        snapshot.restore(&mut self.cpu, &mut self.bus, &mut self.breakpoints);
-                                        println!("[*] Snapshot restored from: {path} (resumed at cycle {}, PC={})",
-                                            self.cpu.state.cycle_count, self.cpu.state.pc);
-                                    }
-                                    Err(e) => println!("[!] Error loading snapshot: {e}"),
-                                }
-                            } else {
-                                println!("Usage: restore <path>");
-                            }
-                        }
-
-                        "reset" => {
-                            self.cpu.reset_with_bus(&self.bus);
-                            println!("[*] CPU reset to boot vector: {}", self.cpu.state.pc);
-                        }
-
-                        "history" => {
-                            let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
-                            println!("--- Command History (Last {count}) ---");
-                            let hist = rl.history();
-                            let start = hist.len().saturating_sub(count);
-                            for (i, entry) in hist.iter().enumerate().skip(start) {
-                                println!("  {i:03}: {entry}");
-                            }
-                        }
-
-                        "help" | "?" => {
-                            self.print_help();
-                        }
-
-                        "quit" | "exit" | "q" => {
-                            println!("[*] Exiting debugger. Goodbye.");
-                            break;
-                        }
-
-                        other => {
-                            println!("[!] Unknown command: '{other}'. Type 'help' for command reference.");
-                        }
+                    if !self.execute_script(line_trimmed)? {
+                        break;
                     }
                 }
                 Err(ReadlineError::Interrupted) => {
@@ -651,6 +434,366 @@ impl Debugger {
         Ok(())
     }
 
+    /// Execute a sequence of debugger commands separated by semicolons or newlines.
+    pub fn execute_script(&mut self, script: &str) -> Result<bool> {
+        for line in script.split([';', '\n']) {
+            let line = line.trim();
+            if !line.is_empty() {
+                if !self.execute_command(line)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Execute a single debugger command. Returns Ok(false) to request debugger exit.
+    pub fn execute_command(&mut self, line: &str) -> Result<bool> {
+        let line_trimmed = line.trim();
+        if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
+            return Ok(true);
+        }
+
+        let parts: Vec<&str> = line_trimmed.split_whitespace().collect();
+        let cmd = parts[0].to_lowercase();
+
+        match cmd.as_str() {
+            "step" | "s" => {
+                let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+                if let Err(e) = self.step_n(count) {
+                    println!("[!] Step error: {e}");
+                }
+            }
+
+            "stepword" | "sw" => {
+                let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+                let steps = count * 2;
+                if let Err(e) = self.step_n(steps) {
+                    println!("[!] Stepword error: {e}");
+                }
+            }
+
+            "continue" | "c" => {
+                let limit = parts.get(1).and_then(|s| s.parse::<usize>().ok());
+                if let Err(e) = self.continue_exec(limit) {
+                    println!("[!] Execution error: {e}");
+                }
+            }
+
+            "break" | "b" => {
+                if let Some(arg) = parts.get(1) {
+                    match Self::parse_address(arg) {
+                        Ok(addr) => {
+                            if !self.breakpoints.contains(&addr) {
+                                self.breakpoints.push(addr);
+                                println!("[*] Breakpoint set at {}", addr);
+                            } else {
+                                println!("[!] Breakpoint already exists at {}", addr);
+                            }
+                        }
+                        Err(e) => println!("[!] Error: {e}"),
+                    }
+                } else {
+                    println!("Usage: break <address>");
+                }
+            }
+
+            "delete" | "del" => {
+                if let Some(arg) = parts.get(1) {
+                    if let Ok(idx) = arg.parse::<usize>() {
+                        if idx < self.breakpoints.len() {
+                            let removed = self.breakpoints.remove(idx);
+                            println!("[*] Removed breakpoint {idx} ({removed})");
+                            return Ok(true);
+                        }
+                    }
+                    if let Ok(addr) = Self::parse_address(arg) {
+                        self.breakpoints.retain(|&bp| bp != addr);
+                        println!("[*] Removed breakpoint at {addr}");
+                    } else {
+                        println!("[!] Invalid breakpoint index or address: {arg}");
+                    }
+                } else {
+                    println!("Usage: delete <index or address>");
+                }
+            }
+
+            "breakpoints" | "bl" => {
+                println!("--- Active Breakpoints ({}) ---", self.breakpoints.len());
+                for (i, bp) in self.breakpoints.iter().enumerate() {
+                    println!("  [{i}] {bp}");
+                }
+            }
+
+            "disasm" | "d" | "u" => {
+                let addr = parts.get(1)
+                    .and_then(|s| Self::parse_address(s).ok())
+                    .unwrap_or(self.cpu.state.pc.address);
+                let count = parts.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8);
+                self.print_disassembly(addr, count);
+            }
+
+            "regs" | "r" => {
+                self.print_registers();
+            }
+
+            "reg" => {
+                if let Some(reg_name) = parts.get(1) {
+                    let regno = match reg_name.to_lowercase().as_str() {
+                        "fp" => reg::FP,
+                        "lp" => reg::LP,
+                        "sp" => reg::SP,
+                        "tos" => reg::TOS,
+                        "continuation" => reg::CONTINUATION,
+                        "control" => reg::CONTROL_REGISTER,
+                        "bar0" => reg::BAR0,
+                        "bar1" => reg::BAR1,
+                        "bar2" => reg::BAR2,
+                        "bar3" => reg::BAR3,
+                        "pht_base" => reg::PHT_BASE,
+                        "pht_mask" => reg::PHT_MASK,
+                        other => Self::parse_address(other).map(|a| a.as_u32()).unwrap_or(0),
+                    };
+
+                    if let Some(val_str) = parts.get(2) {
+                        let val = Self::parse_address(val_str).map(|a| a.as_u32()).unwrap_or(0);
+                        let word = Word::new(CdrCode::Next, DataType::Fixnum, val);
+                        if self.cpu.registers.write(regno, word) {
+                            self.cpu.sync_state_from_registers();
+                            println!("[*] Register {:#o} set to {word}", regno);
+                        } else {
+                            println!("[!] Register {:#o} is read-only or invalid", regno);
+                        }
+                    } else if let Some(word) = self.cpu.registers.read(regno) {
+                        println!("  Register {reg_name} ({regno:#o}): {word}");
+                    } else {
+                        println!("[!] Unknown register '{reg_name}'");
+                    }
+                } else {
+                    println!("Usage: reg <name/addr> [value]");
+                }
+            }
+
+            "mem" | "m" => {
+                if let Some(arg) = parts.get(1) {
+                    match Self::parse_address(arg) {
+                        Ok(addr) => {
+                            let count = parts.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8);
+                            self.print_memory(addr, count);
+                        }
+                        Err(e) => println!("[!] Error: {e}"),
+                    }
+                } else {
+                    println!("Usage: mem <address> [count]");
+                }
+            }
+
+            "write" | "w" => {
+                if parts.len() >= 3 {
+                    if let (Ok(addr), Ok(val)) = (Self::parse_address(parts[1]), Self::parse_address(parts[2])) {
+                        let word = Word::new(CdrCode::Next, DataType::Fixnum, val.as_u32());
+                        self.bus.write_word(addr, word);
+                        println!("[*] Wrote {word} to address {addr}");
+                    } else {
+                        println!("[!] Invalid address or value");
+                    }
+                } else {
+                    println!("Usage: write <address> <value>");
+                }
+            }
+
+            "stack" | "st" => {
+                let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8);
+                self.print_stack(count);
+            }
+
+            "backtrace" | "bt" => {
+                let count = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
+                self.print_backtrace(count);
+            }
+
+            "trace" => {
+                if let Some(sub) = parts.get(1) {
+                    match *sub {
+                        "on" => {
+                            self.tracer.enabled = true;
+                            println!("[*] Instruction execution tracing enabled");
+                        }
+                        "off" => {
+                            self.tracer.enabled = false;
+                            println!("[*] Instruction execution tracing disabled");
+                        }
+                        "file" => {
+                            if let Some(file_path) = parts.get(2) {
+                                if let Err(e) = self.tracer.set_file(file_path) {
+                                    println!("[!] Error opening trace file: {e}");
+                                } else {
+                                    self.tracer.enabled = true;
+                                    println!("[*] Tracing enabled and logging to: {file_path}");
+                                }
+                            } else {
+                                println!("Usage: trace file <path>");
+                            }
+                        }
+                        "status" => {
+                            println!("Tracer enabled: {}", self.tracer.enabled);
+                            if let Some(p) = self.tracer.log_path() {
+                                println!("Log file:       {}", p.display());
+                            }
+                        }
+                        _ => println!("Usage: trace [on|off|status|file <path>]"),
+                    }
+                } else {
+                    println!("Tracer is currently: {}", if self.tracer.enabled { "ENABLED" } else { "DISABLED" });
+                }
+            }
+
+            "save" => {
+                let path = parts.get(1).unwrap_or(&"xl1200_snapshot.json");
+                let snapshot = EmulatorSnapshot::capture(&self.cpu, &self.bus, &self.breakpoints);
+                if let Err(e) = snapshot.save_to_file(path) {
+                    println!("[!] Error saving snapshot: {e}");
+                } else {
+                    println!("[*] Snapshot successfully saved to: {path} (cycle {})", snapshot.cycle_count);
+                }
+            }
+
+            "restore" => {
+                if let Some(path) = parts.get(1) {
+                    match EmulatorSnapshot::load_from_file(path) {
+                        Ok(snapshot) => {
+                            snapshot.restore(&mut self.cpu, &mut self.bus, &mut self.breakpoints);
+                            println!("[*] Snapshot restored from: {path} (resumed at cycle {}, PC={})",
+                                self.cpu.state.cycle_count, self.cpu.state.pc);
+                        }
+                        Err(e) => println!("[!] Error loading snapshot: {e}"),
+                    }
+                } else {
+                    println!("Usage: restore <path>");
+                }
+            }
+
+            "reset" => {
+                self.cpu.reset_with_bus(&self.bus);
+                println!("[*] CPU reset to boot vector: {}", self.cpu.state.pc);
+            }
+
+            "until" => {
+                if let Some(arg) = parts.get(1) {
+                    match Self::parse_address(arg) {
+                        Ok(target_addr) => {
+                            let limit = parts.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(5_000_000);
+                            let was_bp = self.breakpoints.contains(&target_addr);
+                            if !was_bp {
+                                self.breakpoints.push(target_addr);
+                            }
+                            let res = self.continue_exec(Some(limit));
+                            if !was_bp {
+                                self.breakpoints.retain(|&b| b != target_addr);
+                            }
+                            if let Err(e) = res {
+                                println!("[!] Execution error: {e}");
+                            }
+                        }
+                        Err(e) => println!("[!] Error: {e}"),
+                    }
+                } else {
+                    println!("Usage: until <address> [cycle_limit]");
+                }
+            }
+
+            "repeat" => {
+                if parts.len() >= 3 {
+                    if let Ok(count) = parts[1].parse::<usize>() {
+                        let subcmd = parts[2..].join(" ");
+                        for _ in 0..count {
+                            if !self.execute_command(&subcmd)? {
+                                return Ok(false);
+                            }
+                        }
+                    } else {
+                        println!("Usage: repeat <count> <command>");
+                    }
+                } else {
+                    println!("Usage: repeat <count> <command>");
+                }
+            }
+
+            "source" => {
+                if let Some(path) = parts.get(1) {
+                    match std::fs::read_to_string(path) {
+                        Ok(content) => {
+                            if !self.execute_script(&content)? {
+                                return Ok(false);
+                            }
+                        }
+                        Err(e) => println!("[!] Error reading script file '{path}': {e}"),
+                    }
+                } else {
+                    println!("Usage: source <filename>");
+                }
+            }
+
+            "screen" | "console" => {
+                if let Some(ref ls) = self.life_support {
+                    let term = &ls.cold_load.terminal;
+                    println!("--- Cold Load Screen Buffer (Cursor: {}, {}) [RunLights: {:#010x}] ---",
+                        term.cursor_x, term.cursor_y, term.run_lights);
+                    for row in 0..crate::life_support::cold_load::COLD_LOAD_ROWS {
+                        let line_chars: String = term.grid[row]
+                            .iter()
+                            .map(|c| if c.ch == '\0' { ' ' } else { c.ch })
+                            .collect();
+                        let trimmed = line_chars.trim_end();
+                        if !trimmed.is_empty() {
+                            println!("{:02}: |{}|", row, trimmed);
+                        }
+                    }
+                    println!("---------------------------------------------------------------");
+                } else {
+                    println!("[!] Life support not attached");
+                }
+            }
+
+            "comm" | "emb" => {
+                if let Some(ref ls) = self.life_support {
+                    use crate::life_support::comm_area::{slot, EMB_COMM_AREA_ADDRESS};
+                    let base = Address(EMB_COMM_AREA_ADDRESS);
+                    println!("=== EMB Communication Area (Base: {base}) ===");
+                    println!("  Personality:     {:?}", ls.personality);
+                    println!("  Identifier:      {:#010x}", self.bus.read_word(base + slot::IDENTIFIER).data());
+                    println!("  Comm Version:    {}", self.bus.read_word(base + slot::VERSION).data());
+                    println!("  System Type:     {:#o}", self.bus.read_word(base + slot::SYSTEM_TYPE).data());
+                    println!("  FEP Status:      {:#x}", self.bus.read_word(base + slot::FEP_STATUS).data());
+                    println!("  Guest Status:    {:#x}", self.bus.read_word(base + slot::GUEST_STATUS).data());
+                    println!("  Reset Request:   {:#x}", self.bus.read_word(base + slot::RESET_REQUEST).data());
+                    println!("  Run Lights:      {:#010x}", self.bus.read_word(base + slot::RUN_LIGHTS).data());
+                } else {
+                    println!("[!] Life support not attached");
+                }
+            }
+
+            "echo" => {
+                let msg = line_trimmed.strip_prefix("echo").unwrap_or("").trim();
+                println!("{msg}");
+            }
+
+            "help" | "?" => {
+                self.print_help();
+            }
+
+            "quit" | "exit" | "q" => {
+                println!("[*] Exiting debugger. Goodbye.");
+                return Ok(false);
+            }
+
+            other => {
+                println!("[!] Unknown command: '{other}'. Type 'help' for command reference.");
+            }
+        }
+        Ok(true)
+    }
+
     fn print_help(&self) {
         println!("Available Commands:");
         println!("  step [N] / s [N]         Single-step N instruction halfwords");
@@ -668,7 +811,11 @@ impl Debugger {
         println!("  trace [on|off|file]      Toggle execution trace logging");
         println!("  save [path]              Save state snapshot to JSON file");
         println!("  restore <path>           Restore state snapshot from JSON file");
-        println!("  reset                    Reset CPU to hardware boot vector");
+        println!("  until <addr> [limit] / u Run until PC reaches address");
+        println!("  repeat <N> <command>     Repeat a command N times");
+        println!("  source <file>            Execute debugger script from file");
+        println!("  screen / console         Display Cold Load console text screen buffer");
+        println!("  comm / emb               Inspect life-support communication area");
         println!("  history [count]          Display command history");
         println!("  help / ?                 Show this help reference");
         println!("  quit / exit / q          Exit debugger");

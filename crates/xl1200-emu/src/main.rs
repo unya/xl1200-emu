@@ -111,6 +111,14 @@ struct Args {
     /// Automatically inject a command string followed by Return into the Cold Load Console
     #[arg(long)]
     send_command: Option<String>,
+
+    /// Execute debugger commands (separated by ';' or newlines) and exit (or drop into REPL if -i)
+    #[arg(long = "eval")]
+    eval: Option<String>,
+
+    /// Path to a file containing debugger commands to execute
+    #[arg(long = "script")]
+    script: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -358,6 +366,28 @@ fn main() -> Result<()> {
     } else {
         None
     };
+
+    if args.script.is_some() || args.eval.is_some() {
+        if let Some(ref script_path) = args.script {
+            let script_content = std::fs::read_to_string(script_path)?;
+            if !dbg.execute_script(&script_content)? {
+                return Ok(());
+            }
+        }
+        if let Some(ref eval_cmds) = args.eval {
+            if !dbg.execute_script(eval_cmds)? {
+                return Ok(());
+            }
+        }
+        if args.interactive {
+            dbg.run_interactive()?;
+        }
+        if let Some(ref save_path) = args.save_on_exit {
+            let snapshot = EmulatorSnapshot::capture(&dbg.cpu, &dbg.bus, &dbg.breakpoints);
+            snapshot.save_to_file(save_path)?;
+        }
+        return Ok(());
+    }
 
     if args.interactive {
         if let Some(cmd) = &args.send_command {

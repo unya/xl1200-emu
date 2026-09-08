@@ -270,6 +270,55 @@ impl IvoryCpu {
         }
     }
 
+    /// Authentic Ivory Car operation.
+    pub fn car_internal(&self, bus: &SystemBus, cell: Word) -> Word {
+        match cell.tag() {
+            DataType::List => {
+                let w = bus.read_word(Address(cell.data()));
+                if w.tag() == DataType::Null && w.data() == 0 {
+                    Word::new(CdrCode::Next, DataType::Nil, 0)
+                } else {
+                    w.with_cdr(CdrCode::Next)
+                }
+            }
+            DataType::Nil => Word::new(CdrCode::Next, DataType::Nil, 0),
+            DataType::Locative => {
+                let w = bus.read_word(Address(cell.data()));
+                w.with_cdr(CdrCode::Next)
+            }
+            _ => Word::new(CdrCode::Next, DataType::Nil, 0),
+        }
+    }
+
+    /// Authentic Ivory Cdr operation respecting CDR codes (Next, Nil, Normal).
+    pub fn cdr_internal(&self, bus: &SystemBus, cell: Word) -> Word {
+        match cell.tag() {
+            DataType::List => {
+                let vma = cell.data();
+                let car = bus.read_word(Address(vma));
+                if car.tag() == DataType::Null && car.data() == 0 {
+                    Word::new(CdrCode::Next, DataType::Nil, 0)
+                } else {
+                    match car.cdr() {
+                        CdrCode::Next => Word::new(CdrCode::Next, DataType::List, vma.wrapping_add(1)),
+                        CdrCode::Illegal => Word::new(CdrCode::Next, DataType::Nil, 0), // CDR-NIL
+                        CdrCode::Normal => {
+                            let next_cell = bus.read_word(Address(vma.wrapping_add(1)));
+                            next_cell.with_cdr(CdrCode::Next)
+                        }
+                        CdrCode::Jump => Word::new(CdrCode::Next, DataType::Nil, 0),
+                    }
+                }
+            }
+            DataType::Nil => Word::new(CdrCode::Next, DataType::Nil, 0),
+            DataType::Locative => {
+                let w = bus.read_word(Address(cell.data()));
+                w.with_cdr(CdrCode::Next)
+            }
+            _ => Word::new(CdrCode::Next, DataType::Nil, 0),
+        }
+    }
+
     /// Calculate the authentic Ivory hardware sequential successor PC from the current PC and word CDR code.
     pub fn next_sequential_pc(current_pc: Pc, cdr: CdrCode, is_fullword: bool) -> Result<Pc, String> {
         if is_fullword {
@@ -671,8 +720,8 @@ impl IvoryCpu {
                     self.state.pc = ret_pc;
                 }
                 _ => {
-                    // Push constant / literal to evaluation stack
-                    self.push_stack(bus, word);
+                    // Push constant / literal to evaluation stack (strip CDR code to Next)
+                    self.push_stack(bus, word.with_cdr(CdrCode::Next));
                     self.state.pc = Self::next_sequential_pc(current_pc, word.cdr(), true)?;
                 }
             }
@@ -747,7 +796,7 @@ impl IvoryCpu {
             op::PUSH_N_NILS => {
                 let count = inst.offset as usize;
                 for _ in 0..count {
-                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Null, 0));
+                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Nil, 0));
                 }
             }
 
@@ -757,9 +806,89 @@ impl IvoryCpu {
             }
 
             op::PUSH_ADDRESS_SP_RELATIVE => {
-                let disp = (inst.offset as i32) - 255;
-                let sp_val = (self.state.sp.as_u32() as i32 + disp).max(0) as u32;
-                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, sp_val));
+                let sp_before = self.state.sp.as_u32();
+                let offset = match inst.mode {
+                    AddressingMode::Immediate => inst.offset as u32,
+                    AddressingMode::SP if inst.offset == 0 => {
+                        let w = self.pop_stack(bus);
+                        w.data()
+                    }
+                    _ => {
+                        let w = self.read_operand(inst, bus);
+                        w.data()
+                    }
+                };
+                let target_addr = sp_before
+                    .checked_sub(offset + 1)
+                    .ok_or("PUSH_ADDRESS_SP_RELATIVE underflow")?;
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, target_addr));
+            }
+
+            op::STACK_BLT_ADDRESS => {
+                if self.state.tos.tag() != DataType::Locative {
+                    return Err(format!("STACK_BLT_ADDRESS requires Locative at TOS, got {:?}", self.state.tos.tag()));
+                }
+                let to = self.state.tos.data();
+                let from = self.get_operand_address(inst).as_u32();
+                let sp = self.state.sp.as_u32();
+                let fp = self.state.fp.as_u32();
+
+                if to > from || to < fp || from >= sp {
+                    return Err(format!(
+                        "STACK_BLT_ADDRESS illegal operands: to=0o{:o}, from=0o{:o}, fp=0o{:o}, sp=0o{:o}",
+                        to, from, fp, sp
+                    ));
+                }
+
+                let count = sp - from;
+                for j in 0..count {
+                    let w = bus.read_word(Address(from + j));
+                    bus.write_word(Address(to + j), w);
+                }
+                let new_sp = Address(to + count - 1);
+                self.state.sp = new_sp;
+                self.state.tos = bus.read_word(new_sp);
+                self.sync_registers_from_state();
+            }
+
+            op::STACK_BLT => {
+                let (from_word, to) = if inst.mode == AddressingMode::SP && inst.offset == 0 {
+                    let from_w = self.pop_stack(bus);
+                    if self.state.tos.tag() != DataType::Locative {
+                        return Err(format!("STACK_BLT requires Locative at TOS, got {:?}", self.state.tos.tag()));
+                    }
+                    (from_w, self.state.tos.data())
+                } else {
+                    let from_w = self.read_operand(inst, bus);
+                    if self.state.tos.tag() != DataType::Locative {
+                        return Err(format!("STACK_BLT requires Locative at TOS, got {:?}", self.state.tos.tag()));
+                    }
+                    (from_w, self.state.tos.data())
+                };
+
+                if from_word.tag() != DataType::Locative {
+                    return Err(format!("STACK_BLT requires Locative operand, got {:?}", from_word.tag()));
+                }
+                let from = from_word.data();
+                let sp = self.state.sp.as_u32();
+                let fp = self.state.fp.as_u32();
+
+                if to > from || to < fp || from >= sp {
+                    return Err(format!(
+                        "STACK_BLT illegal operands: to=0o{:o}, from=0o{:o}, fp=0o{:o}, sp=0o{:o}",
+                        to, from, fp, sp
+                    ));
+                }
+
+                let count = sp - from;
+                for j in 0..count {
+                    let w = bus.read_word(Address(from + j));
+                    bus.write_word(Address(to + j), w);
+                }
+                let new_sp = Address(to + count - 1);
+                self.state.sp = new_sp;
+                self.state.tos = bus.read_word(new_sp);
+                self.sync_registers_from_state();
             }
 
             op::POP => {
@@ -1342,120 +1471,36 @@ impl IvoryCpu {
             // ============================================================
             op::CAR => {
                 let cell_ptr = self.read_operand(inst, bus);
-                let car = if cell_ptr.tag() == DataType::Nil || cell_ptr.tag() == DataType::Null || cell_ptr.data() == 0 {
-                    Word::new(CdrCode::Next, DataType::Nil, 0)
-                } else {
-                    let w = bus.read_word(Address(cell_ptr.data()));
-                    if w.tag() == DataType::Null && w.data() == 0 {
-                        Word::new(CdrCode::Next, DataType::Nil, 0)
-                    } else {
-                        w
-                    }
-                };
+                let car = self.car_internal(bus, cell_ptr);
                 self.push_stack(bus, car);
             }
 
             op::CDR => {
                 let cell_ptr = self.read_operand(inst, bus);
-                let cdr = if cell_ptr.tag() == DataType::Nil || cell_ptr.tag() == DataType::Null || cell_ptr.data() == 0 {
-                    Word::new(CdrCode::Next, DataType::Nil, 0)
-                } else {
-                    let car = bus.read_word(Address(cell_ptr.data()));
-                    if car.tag() == DataType::Null && car.data() == 0 {
-                        Word::new(CdrCode::Next, DataType::Nil, 0)
-                    } else {
-                        match car.cdr() {
-                            CdrCode::Next => {
-                                let w = bus.read_word(Address(cell_ptr.data() + 1));
-                                if w.tag() == DataType::Null && w.data() == 0 {
-                                    Word::new(CdrCode::Next, DataType::Nil, 0)
-                                } else {
-                                    w
-                                }
-                            }
-                            CdrCode::Jump | CdrCode::Illegal => Word::new(CdrCode::Next, DataType::Nil, 0),
-                            _ => bus.read_word(Address(cell_ptr.data() + 1)),
-                        }
-                    }
-                };
+                let cdr = self.cdr_internal(bus, cell_ptr);
                 self.push_stack(bus, cdr);
             }
 
             op::SET_TO_CAR => {
                 let cell_ptr = self.read_operand(inst, bus);
-                let car = if cell_ptr.tag() == DataType::Nil || cell_ptr.tag() == DataType::Null || cell_ptr.data() == 0 {
-                    Word::new(CdrCode::Next, DataType::Nil, 0)
-                } else {
-                    let w = bus.read_word(Address(cell_ptr.data()));
-                    if w.tag() == DataType::Null && w.data() == 0 {
-                        Word::new(CdrCode::Next, DataType::Nil, 0)
-                    } else {
-                        w
-                    }
-                };
-                self.write_operand(inst, car, bus);
+                let car = self.car_internal(bus, cell_ptr);
+                let updated = Word::new(cell_ptr.cdr(), car.tag(), car.data());
+                self.write_operand(inst, updated, bus);
             }
 
             op::SET_TO_CDR => {
                 let cell_ptr = self.read_operand(inst, bus);
-                let cdr = if cell_ptr.tag() == DataType::Nil || cell_ptr.tag() == DataType::Null || cell_ptr.data() == 0 {
-                    Word::new(CdrCode::Next, DataType::Nil, 0)
-                } else {
-                    let car = bus.read_word(Address(cell_ptr.data()));
-                    if car.tag() == DataType::Null && car.data() == 0 {
-                        Word::new(CdrCode::Next, DataType::Nil, 0)
-                    } else {
-                        match car.cdr() {
-                            CdrCode::Next => {
-                                let w = bus.read_word(Address(cell_ptr.data() + 1));
-                                if w.tag() == DataType::Null && w.data() == 0 {
-                                    Word::new(CdrCode::Next, DataType::Nil, 0)
-                                } else {
-                                    w
-                                }
-                            }
-                            CdrCode::Jump | CdrCode::Illegal => Word::new(CdrCode::Next, DataType::Nil, 0),
-                            _ => bus.read_word(Address(cell_ptr.data() + 1)),
-                        }
-                    }
-                };
-                self.write_operand(inst, cdr, bus);
+                let cdr = self.cdr_internal(bus, cell_ptr);
+                let updated = Word::new(cell_ptr.cdr(), cdr.tag(), cdr.data());
+                self.write_operand(inst, updated, bus);
             }
 
             op::SET_TO_CDR_PUSH_CAR => {
                 let cell_ptr = self.read_operand(inst, bus);
-                let car = if cell_ptr.tag() == DataType::Nil || cell_ptr.tag() == DataType::Null || cell_ptr.data() == 0 {
-                    Word::new(CdrCode::Next, DataType::Nil, 0)
-                } else {
-                    let w = bus.read_word(Address(cell_ptr.data()));
-                    if w.tag() == DataType::Null && w.data() == 0 {
-                        Word::new(CdrCode::Next, DataType::Nil, 0)
-                    } else {
-                        w
-                    }
-                };
-                let cdr = if cell_ptr.tag() == DataType::Nil || cell_ptr.tag() == DataType::Null || cell_ptr.data() == 0 {
-                    Word::new(CdrCode::Next, DataType::Nil, 0)
-                } else {
-                    let car_w = bus.read_word(Address(cell_ptr.data()));
-                    if car_w.tag() == DataType::Null && car_w.data() == 0 {
-                        Word::new(CdrCode::Next, DataType::Nil, 0)
-                    } else {
-                        match car_w.cdr() {
-                            CdrCode::Next => {
-                                let w = bus.read_word(Address(cell_ptr.data() + 1));
-                                if w.tag() == DataType::Null && w.data() == 0 {
-                                    Word::new(CdrCode::Next, DataType::Nil, 0)
-                                } else {
-                                    w
-                                }
-                            }
-                            CdrCode::Jump | CdrCode::Illegal => Word::new(CdrCode::Next, DataType::Nil, 0),
-                            _ => bus.read_word(Address(cell_ptr.data() + 1)),
-                        }
-                    }
-                };
-                self.write_operand(inst, cdr, bus);
+                let car = self.car_internal(bus, cell_ptr);
+                let cdr = self.cdr_internal(bus, cell_ptr);
+                let updated = Word::new(cell_ptr.cdr(), cdr.tag(), cdr.data());
+                self.write_operand(inst, updated, bus);
                 self.push_stack(bus, car);
             }
 
