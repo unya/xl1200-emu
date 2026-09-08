@@ -42,8 +42,8 @@
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
 | M1 | Authentic UX1200 Firmware Loading & Life Support | HostPersonality::UX1200, solstice-device.prom loading, dynamic kernel mapping, reset count, CLI default | none | DONE |
-| M2 | FEP Diagnostic & Status Probing Harness | Phase 1 priority: test.c / test-ivory model diagnostic test suite | M1 | IN_PROGRESS |
-| M3 | Autoboot Cold Load Command Execution | Phase 2 priority: autoboot.c & cold_x.c model command injection and output decoding | M2 | PLANNED |
+| M2 | FEP Diagnostic & Status Probing Harness | Phase 1 priority: test.c / test-ivory model diagnostic test suite | M1 | DONE |
+| M3 | Autoboot Cold Load Command Execution | Phase 2 priority: autoboot.c & cold_x.c model command injection and output decoding | M2 | READY |
 | M4 | Interactive Terminal Streaming & E2E Acceptance | Phase 3 priority: CLI interactive mode, full regression suite, acceptance criteria | M3 | PLANNED |
 
 ## Interface Contracts

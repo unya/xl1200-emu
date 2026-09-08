@@ -296,6 +296,26 @@ impl LifeSupportManager {
         self.cold_load.send_char(bus, ch)
     }
 
+    /// Send a keystroke with modifiers into the Cold Load Console keyboard queue.
+    pub fn send_cold_load_key_with_modifiers(&mut self, bus: &mut SystemBus, char_code: u32, modifiers: u16) -> bool {
+        self.cold_load.send_cold_load_key_with_modifiers(bus, char_code, modifiers)
+    }
+
+    /// Send a string into the Cold Load Console keyboard queue.
+    pub fn send_cold_load_string(&mut self, bus: &mut SystemBus, s: &str) -> bool {
+        self.cold_load.send_cold_load_string(bus, s)
+    }
+
+    /// Check whether input can be safely injected into the cold load stream.
+    pub fn can_inject_input(&self, bus: &SystemBus) -> bool {
+        self.cold_load.can_inject_input(bus)
+    }
+
+    /// Check whether the FEP is idle at the command prompt and ready for input.
+    pub fn is_prompt_ready(&self, bus: &SystemBus) -> bool {
+        self.cold_load.is_prompt_ready(bus)
+    }
+
     /// Single poll cycle: process reset requests and poll all device channels.
     pub fn poll(&mut self, bus: &mut SystemBus) {
         let comm_base = Address(EMB_COMM_AREA_ADDRESS);

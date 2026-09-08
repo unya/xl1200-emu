@@ -734,3 +734,178 @@ fn challenge_pulse_mailbox_rapid_alternation() {
         );
     }
 }
+
+#[test]
+fn challenge_contention_buffer_boundaries_and_adjacent_ram_isolation() {
+    // Adversarially stress-test ContentionBuffer boundary conditions:
+    // 1. Exact address calculation across all 20 structure words.
+    // 2. Pre-guard words immediately before base (base - 1, base - 2).
+    // 3. Post-guard words immediately after word 19 (base + 20, base + 21, base + 22).
+    // 4. Concurrent multi-threaded contention loop operating on ContentionBuffer,
+    //    confirming 100% data integrity and ZERO corruption in adjacent memory.
+    let mut initial_bus = SystemBus::new(RomImage::empty());
+    let _ls = LifeSupportManager::init(&mut initial_bus, HostPersonality::UX1200, None, None, None, 0);
+
+    let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+    let fep_buf_ptr = initial_bus.read_word(comm_base + slot::FEP_BUFFER_START).data();
+    let fep_buf_addr = comm_area::from_emb_ptr(fep_buf_ptr);
+    assert_eq!(fep_buf_addr, Address(LifeSupportManager::FEP_BUFFER_ADDR));
+
+    let cb = comm_area::ContentionBuffer::new(fep_buf_addr);
+
+    // Verify exact offsets for all 20 words
+    assert_eq!(cb.host_flag_addr(), fep_buf_addr + 0);
+    assert_eq!(cb.guest_flag_addr(), fep_buf_addr + 1);
+    for i in 0..4 {
+        assert_eq!(cb.guest_word_addr(i), fep_buf_addr + 2 + (i as u32));
+        assert_eq!(cb.share_word_addr(i), fep_buf_addr + 6 + (i as u32));
+        assert_eq!(cb.host_word_addr(i), fep_buf_addr + 10 + (i as u32));
+        assert_eq!(cb.seen_word_addr(i), fep_buf_addr + 14 + (i as u32));
+    }
+    assert_eq!(cb.guest_passes_addr(), fep_buf_addr + 18);
+    assert_eq!(cb.host_values_addr(), fep_buf_addr + 19);
+
+    // Write sentinel guards outside the 20-word ContentionBuffer boundary
+    let pre_guard_1 = fep_buf_addr - 1;
+    let pre_guard_2 = fep_buf_addr - 2;
+    let post_guard_0 = fep_buf_addr + (comm_area::contention::TOTAL_WORDS as u32);
+    let post_guard_1 = fep_buf_addr + (comm_area::contention::TOTAL_WORDS as u32) + 1;
+    let post_guard_2 = fep_buf_addr + (comm_area::contention::TOTAL_WORDS as u32) + 2;
+
+    let sentinel_pre1 = Word::new(CdrCode::Next, DataType::Character, 0x1111_AAAA);
+    let sentinel_pre2 = Word::new(CdrCode::Jump, DataType::Fixnum, 0x2222_BBBB);
+    let sentinel_post0 = Word::new(CdrCode::Next, DataType::Symbol, 0x3333_CCCC);
+    let sentinel_post1 = Word::new(CdrCode::Normal, DataType::Locative, 0x4444_DDDD);
+    let sentinel_post2 = Word::new(CdrCode::Next, DataType::Fixnum, 0x5555_EEEE);
+
+    initial_bus.write_word(pre_guard_1, sentinel_pre1);
+    initial_bus.write_word(pre_guard_2, sentinel_pre2);
+    initial_bus.write_word(post_guard_0, sentinel_post0);
+    initial_bus.write_word(post_guard_1, sentinel_post1);
+    initial_bus.write_word(post_guard_2, sentinel_post2);
+
+    // Initialize ContentionBuffer words
+    cb.write_host_flag(&mut initial_bus, -1);
+    cb.write_guest_flag(&mut initial_bus, -1);
+    cb.write_guest_passes(&mut initial_bus, 0);
+    cb.write_host_values(&mut initial_bus, 0);
+
+    let guest_pattern = [0x5501_5501u32, 0x5502_5502u32, 0x5503_5503u32, 0x5504_5504u32];
+    let host_pattern = [0xAA01_AA01u32, 0xAA02_AA02u32, 0xAA03_AA03u32, 0xAA04_AA04u32];
+
+    for i in 0..4 {
+        initial_bus.write_word(cb.guest_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, guest_pattern[i]));
+        initial_bus.write_word(cb.host_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, host_pattern[i]));
+        initial_bus.write_word(cb.share_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+        initial_bus.write_word(cb.seen_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+    }
+
+    let bus = Arc::new(Mutex::new(initial_bus));
+
+    // Concurrently run guest and host threads hammering the buffer
+    let bus_guest = bus.clone();
+    let guest_handle = thread::spawn(move || {
+        // Wait for start
+        loop {
+            let hf = {
+                let b = bus_guest.lock().unwrap();
+                cb.read_host_flag(&b)
+            };
+            if hf == 0 {
+                break;
+            }
+            thread::yield_now();
+        }
+
+        // Acknowledge ready
+        {
+            let mut b = bus_guest.lock().unwrap();
+            cb.write_guest_flag(&mut b, 0);
+        }
+
+        let mut passes = 0u32;
+        loop {
+            {
+                let mut b = bus_guest.lock().unwrap();
+                if cb.read_host_flag(&b) != 0 {
+                    break;
+                }
+                for (i, &pat_word) in guest_pattern.iter().enumerate() {
+                    b.write_word(cb.share_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, pat_word));
+                }
+                passes += 1;
+                cb.write_guest_passes(&mut b, passes);
+            }
+            thread::yield_now();
+        }
+
+        {
+            let mut b = bus_guest.lock().unwrap();
+            cb.write_guest_flag(&mut b, 1);
+        }
+        passes
+    });
+
+    // Host starts test
+    {
+        let mut b = bus.lock().unwrap();
+        cb.write_host_flag(&mut b, 0);
+    }
+
+    // Wait for guest ready
+    loop {
+        let gf = {
+            let b = bus.lock().unwrap();
+            cb.read_guest_flag(&b)
+        };
+        if gf == 0 {
+            break;
+        }
+        thread::yield_now();
+    }
+
+    // Contention passes
+    let mut host_passes = 0;
+    while host_passes < 300 || {
+        let b = bus.lock().unwrap();
+        cb.read_guest_passes(&b) < 30
+    } {
+        {
+            let mut b = bus.lock().unwrap();
+            for (i, &pat_word) in host_pattern.iter().enumerate() {
+                b.write_word(cb.share_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, pat_word));
+            }
+        }
+        host_passes += 1;
+        thread::yield_now();
+    }
+
+    // Stop guest
+    {
+        let mut b = bus.lock().unwrap();
+        cb.write_host_flag(&mut b, -1);
+    }
+
+    // Wait for guest completion
+    loop {
+        let gf = {
+            let b = bus.lock().unwrap();
+            cb.read_guest_flag(&b)
+        };
+        if gf != 0 {
+            break;
+        }
+        thread::yield_now();
+    }
+
+    let guest_passes = guest_handle.join().expect("Guest thread panicked");
+    assert!(guest_passes >= 30, "Guest must have executed at least 30 passes");
+
+    // CRUCIAL ASSERTION: Verify that adjacent boundary memory outside the 20-word buffer is 100% UNTOUCHED!
+    let b = bus.lock().unwrap();
+    assert_eq!(b.read_word(pre_guard_1), sentinel_pre1, "pre_guard_1 corrupted by ContentionBuffer!");
+    assert_eq!(b.read_word(pre_guard_2), sentinel_pre2, "pre_guard_2 corrupted by ContentionBuffer!");
+    assert_eq!(b.read_word(post_guard_0), sentinel_post0, "post_guard_0 corrupted by ContentionBuffer!");
+    assert_eq!(b.read_word(post_guard_1), sentinel_post1, "post_guard_1 corrupted by ContentionBuffer!");
+    assert_eq!(b.read_word(post_guard_2), sentinel_post2, "post_guard_2 corrupted by ContentionBuffer!");
+}
