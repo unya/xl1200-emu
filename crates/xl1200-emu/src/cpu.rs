@@ -546,6 +546,7 @@ impl IvoryCpu {
                         // NON-CALLABLE TARGET:
                         // Do NOT push a call frame! Do NOT advance SP! Do NOT assert cr.call-started!
                         // Raise an illegal operand exception / halt cleanly.
+                        self.state.halted = true;
                         return Err(format!(
                             "call-indirect-non-callable-target: target at {:?} has non-executable tag {:?} (data=0x{:08x})",
                             phys_addr, target_fn.tag(), target_fn.data()

@@ -1,73 +1,66 @@
-# Project: Symbolics UX1200 Coprocessor Boot and FEP Interaction
+# Project: Ivory Emulator — Debugger on Halt, UX1200 Early Halt Resolution, and World Loading
 
 ## Architecture
-- Host Personality: `HostPersonality::UX1200` (`SystemTypeUX1200S = 0o1012`) operating in coprocessor mode.
-- Firmware Layer:
-  - `solstice-device.prom` (18,464 words, IFEP promE) mapped into Boot ROM space (`0o777400000` .. `0o777444037`).
-  - `IFEP-Kernel` (49,019 words) mapped dynamically in RAM above the device PROM boundary (`0o777444040` .. `0o777603632`).
-  - Reset vector at `0o777400100` (`0x00f88e40`) jumps directly into Solstice kernel entry point at word 17,952 of `IFEP-Kernel` (`0o777507100`) without bus byte-swapping.
-- Life Support & Shared Memory (`EMB-COMMUNICATION-AREA` at `0o001011000`):
-  - Magic identifier: `'DBME'` (`0x44424D45` / `"EMBD"` on Ivory).
-  - Version: `1`, Number of slots: `45`.
-  - Reset Request & Progression: `device_prom_reset_request_count` incremented on `BootReset` and `DevicePROMReset`.
-  - Status word: `fep_status` (`RunningFEPStatus = 0`, `HaltedFEPStatus = 255`), `fep_busy` (bit 21), `fep_error` (bit 22).
-- Cold Load Channel (Type 6 at `0o001012000`):
-  - Display output queue (50 words): `clsoDrawChar` (0000L), `clsoSetCursorpos` (0001L), `clsoClearRestOfLine` (0002L), `clsoClearRestOfWindow` (0003L), `clsoLozengedChar` (0005L), `clsoBeep` (0012L).
-  - Keyboard input queue (100 words): `clsoInputChar` (0200L), `ASCIItoLispM` translation (`\n` -> `SK_Return` 0215, `\r` -> `SK_Line` 0212, DEL -> `SK_Rubout` 0207).
-  - Flow control: gated on `fep_status == RunningFEPStatus && !fep_busy && !fep_error`.
-- Testing & Interaction Infrastructure:
-  - Diagnostic Probing (`test-ivory` / `test.c`): Comm area validation, reset count progression, status transition monitoring.
-  - Autoboot Scripting (`autoboot.c` / `cold_x.c`): Command injection, output queue decoding, prompt detection, automated FEP commands (`Show Status`, `Help`, `Hello`).
-  - Interactive Terminal Streaming: Stdio / PTY connection to guest queues in `--ux1200 --no-gui`.
+- Interactive Debugger & Diagnostic Subsystem:
+  - `--debugger-on-halt` CLI flag in `xl1200-emu` (defaults to active in interactive terminal mode, inactive in batch mode).
+  - Interception of all CPU exceptions: sequencer errors, `%halt`, unsupported macroinstructions, non-callable indirect calls, bus faults, and uninitialized `DataType::Null` fetches.
+  - Safe terminal mode transition: teardown of `RawTerminalGuard` and `NonBlockingStdinReader` before launching Rustyline REPL.
+  - Non-interactive / batch safety: detection of non-TTY stdin (`!std::io::stdin().is_terminal()`) to emit diagnostic summary and post-mortem state capture without hanging.
+  - REPL command enhancements: addition of `"u"` alias for disassembly.
+- Firmware & Reset Vector Addressing:
+  - Authentic Boot ROM virtual pointer translation: `0x00f8` prefix addresses are word offsets relative to `BOOT_ROM_START` (`0o777400000`).
+  - Elimination of erroneous `+ bus.rom.word_count()` double-offset in `cpu.rs:117-124`, preventing entry into static type descriptor tables (`SmallRatio` .. `Null`).
+- Storage Subsystem & Genera World Loading:
+  - `DiskChannel` (Channel Type 1) with 1280-byte Ivory page size (`256 words * 5 bytes`).
+  - Apple Partition Map (APM) partition offset support (`0x87d4bb00`) for `macivory/MacIvory_Virginal_9GB.img`.
+  - Multi-DAP scatter-gather buffer transfer support in `EmbDiskQueueElement`.
+  - Signal assertion: setting `DiskSignal` (bit 4) in `host_to_guest_signals` upon disk command completion.
+  - Autoboot flow: FEP prompt -> `Hello I328` (loads `I328-LOADERS.FLOD` from DPN 860) -> `Load World FEP0:>Genera-8-3-Y2K-fixed.ilod.1` (DPN 1,045,324) -> `Start`.
 
 ## Feature Inventory
 | # | Feature | Description | Milestone | Source |
 |---|---------|-------------|-----------|--------|
-| 1 | UX1200 Host Personality | SystemTypeUX1200S (`0o1012`), VMEbus life-support structures | M1 | ORIGINAL_REQUEST R1 |
-| 2 | Solstice Device PROM Loading | Parse and load 18,464-word `solstice-device.prom` into `0o777400000` | M1 | ORIGINAL_REQUEST R1 |
-| 3 | Dynamic Kernel RAM Mapping | Map `IFEP-Kernel` at `BOOT_ROM_START + rom.word_count()` (`0o777444040`) | M1 | survey_ux_prom_loader |
-| 4 | Canonical Reset Vector Execution | Execute from `0o777400100` (`0x00f88e40`) into Solstice entry (word 17,952) without bus byte-swapping | M1 | survey_ux_prom_loader |
-| 5 | Comm Area Reset Request Count | Expose and increment `device_prom_reset_request_count` in `EmbCommArea` on `BootReset`/`DevicePROMReset` | M1 | survey_ux_spec_miner |
-| 6 | CLI UX1200 Default ROM | Set `--ux1200` default ROM to `solstice-device.prom` in `main.rs` | M1 | survey_ux_emu_life_support |
-| 7 | Communication Area Integrity Validation | Test harness validates `'EMBD'` identifier, version 1, and system type `0o1012` | M2 | ORIGINAL_REQUEST R2 |
-| 8 | Device PROM Reset Count Probing | Test harness monitors `device_prom_reset_request_count` transitions during cold boot | M2 | ORIGINAL_REQUEST R2 |
-| 9 | FEP Status & Busy/Error Transitions | Test harness detects `HaltedFEPStatus` -> `RunningFEPStatus` and checks `!fep_busy && !fep_error` | M2 | ORIGINAL_REQUEST R2 |
-| 10 | Display Output Queue Packet Decoding | Decode `clsoDrawChar`, `clsoSetCursorpos`, `clsoClearRestOfLine`, `clsoClearRestOfWindow`, `clsoLozengedChar` | M3 | ORIGINAL_REQUEST R3 |
-| 11 | Keyboard Input Queue Injection | Inject `clsoInputChar` packets with `ASCIItoLispM` character translation | M3 | ORIGINAL_REQUEST R3 |
-| 12 | Autoboot Command Execution Runner | Automated runner for resident FEP commands (`Show Status`, `Help`, `Hello`) and prompt detection | M3 | ORIGINAL_REQUEST R3 |
-| 13 | Interactive Terminal Streaming Mode | Live stdio/PTY streaming between host terminal and Cold Load queues in `--ux1200 --no-gui` | M4 | ORIGINAL_REQUEST R4 |
-| 14 | Anti-Cheating & Integrity Verification | Ensure zero synthetic instructions, no fake strings, genuine CPU cycle progression | M1-M4 | ORIGINAL_REQUEST R5 |
+| 1 | Debugger On Halt CLI Option | Add `--debugger-on-halt` flag to `main.rs`, enabled by default in interactive terminal streaming | M1 | ORIGINAL_REQUEST R1 |
+| 2 | Unified CPU Halt Interception | Intercept `%halt`, sequencer errors, bus faults, non-callable calls, and traps in stepping loop | M1 | explorer_v6_debugger |
+| 3 | Diagnostic Summary Formatter | Rich post-mortem output (PC, instruction, disassembly, registers SP/FP/LP/TOS/Cont/Ctrl, stack) | M1 | ORIGINAL_REQUEST R1 |
+| 4 | Terminal Guard Safe Teardown | Safely exit raw termios and stop background stdin reader before launching REPL | M1 | explorer_v6_debugger |
+| 5 | Non-Interactive Batch Safety | Prevent stdin deadlocks in automated test runs via `stdin().is_terminal()` discrimination | M1 | ORIGINAL_REQUEST R1 |
+| 6 | Debugger Disassembly Alias `u` | Add `"u"` alias to `"disasm" | "d"` in `debugger.rs` | M1 | ORIGINAL_REQUEST R1 |
+| 7 | Fix `CallIndirect` Halt Flag | Set `self.state.halted = true;` when indirect call target is non-callable | M1 | explorer_v6_debugger |
+| 8 | Fix Reset Vector Base Offset | Remove erroneous `+ bus.rom.word_count()` double-offset addition in `cpu.rs:117-124` | M2 | ORIGINAL_REQUEST R2 |
+| 9 | Authentic Boot ROM Routine Addressing | Align `0x00f8` prefix addresses to `BOOT_ROM_START` offset relative mapping | M2 | explorer_v6_ux_halt |
+| 10 | Authentic UX1200 Boot Stepping Past Cycle 20 | Step past cycle 20 through FEP initialization without executing data descriptor tables | M2 | ORIGINAL_REQUEST R2 |
+| 11 | Fix Disk Logical Page Size (1280 Bytes) | Change `WORDS_PER_PAGE * 4` (1024) to 1280 bytes per page in `disk.rs` | M3 | explorer_v6_world_load |
+| 12 | APM Partition Base Offset Support | Support `0x87d4bb00` partition offset for `MacIvory FEP0` in `macivory/MacIvory_Virginal_9GB.img` | M3 | ORIGINAL_REQUEST R3 |
+| 13 | Multi-DAP Scatter-Gather Transfers | Iterate through all buffer address pointers in `EmbDiskQueueElement` | M3 | explorer_v6_world_load |
+| 14 | Disk Signal Assertion | Assert `DiskSignal` in `host_to_guest_signals` upon disk transaction completion | M3 | explorer_v6_world_load |
+| 15 | Autoboot Genera World Loading | Script/drive FEP command loop to read `I328-LOADERS.FLOD` and load Genera world image | M3 | ORIGINAL_REQUEST R3 |
+| 16 | Full Workspace Regression & 1GB Limit | Verify full test suite under `./scripts/test_1gb.sh` within 1GB memory limit | M4 | ORIGINAL_REQUEST R4 |
+| 17 | Anti-Cheating Forensic Verification | Verify zero synthetic guest instructions, no mock bootloaders, real binary execution | M4 | ORIGINAL_REQUEST R4 |
 
 ## Milestones
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
-| M1 | Authentic UX1200 Firmware Loading & Life Support | HostPersonality::UX1200, solstice-device.prom loading, dynamic kernel mapping, reset count, CLI default | none | DONE |
-| M2 | FEP Diagnostic & Status Probing Harness | Phase 1 priority: test.c / test-ivory model diagnostic test suite | M1 | DONE |
-| M3 | Autoboot Cold Load Command Execution | Phase 2 priority: autoboot.c & cold_x.c model command injection and output decoding | M2 | DONE |
-| M4 | Interactive Terminal Streaming & E2E Acceptance | Phase 3 priority: CLI interactive mode, full regression suite, acceptance criteria | M3 | DONE |
+| M1 | Debugger on Halt Facility | `--debugger-on-halt`, diagnostic summary, REPL terminal teardown, batch safety, `"u"` alias | none | IN_PROGRESS |
+| M2 | UX1200 Early Halt Resolution | Fix reset vector calculation in `cpu.rs`, authentic Boot ROM offset, step past cycle 20 | M1 | PLANNED |
+| M3 | Disk Subsystem & World Loading | 1280B page size, APM offset, multi-DAP, DiskSignal, autoboot Genera world | M2 | PLANNED |
+| M4 | E2E Acceptance & Anti-Cheating Audit | `./scripts/test_1gb.sh`, forensic integrity audit, zero regressions | M3 | PLANNED |
 
 ## Interface Contracts
-### `crates/xl1200-emu/src/life_support/mod.rs` ↔ `cpu.rs` & `bus.rs`
-- `LifeSupportManager::init(bus, personality, rom_path, kernel_path)`:
-  - Dynamically computes `rom_base = bus.rom.word_count()` (18,464 words for UX1200, 17,120 words for MacIvory).
-  - Maps `IFEP-Kernel` at `Address::BOOT_ROM_START + rom_base`.
-- `LifeSupportManager::poll(&mut bus, personality)`:
-  - Handles `ResetRequest::BootReset` and `ResetRequest::DevicePROMReset` by incrementing `device_prom_reset_request_count` at offset in `EmbCommArea`.
-  - Manages `fep_status`, `fep_busy`, and `fep_error` flags in `fepstat` word.
+### `crates/xl1200-emu/src/debugger.rs` ↔ `main.rs`
+- `Debugger::format_diagnostic_summary(&self, reason: &str) -> String`:
+  Formats fault reason, cycle count, PC, PMA, memory word, disassembly, registers (SP, FP, LP, TOS, Continuation, Control), surrounding disassembly context, and top 8 control stack elements.
+- `Debugger::print_diagnostic_summary(&self, reason: &str)`:
+  Emits formatted diagnostic summary to stdout.
 
-### `crates/xl1200-emu/src/life_support/cold_load.rs` ↔ Guest Ivory CPU
-- `ColdLoadChannel::process_display_word(word)`:
-  - Opcode `<31:24>`: 0 = `clsoDrawChar`, 1 = `clsoSetCursorpos`, 2 = `clsoClearRestOfLine`, 3 = `clsoClearRestOfWindow`, 5 = `clsoLozengedChar`, 10 = `clsoBeep`.
-- `ColdLoadChannel::send_char(ch)`:
-  - Transmits `(clsoInputChar << 24) | (modifiers << 12) | translated_char` into `keyboard_input_queue`.
+### `crates/xl1200-emu/src/life_support/disk.rs` ↔ Guest Ivory CPU
+- Page size contract: `FEP_PAGE_SIZE = 1280` bytes.
+- Offset formula: `byte_offset = partition_base + (cmd.page as u64 * FEP_PAGE_SIZE as u64)`.
+- Signal contract: assert `CommAreaSlot::HostToGuestSignals` bit `DiskSignal (0x10)`.
 
 ## Code Layout
-- `crates/xl1200-emu/src/life_support/mod.rs`: Manager, dynamic PROM sizing, reset handling.
-- `crates/xl1200-emu/src/life_support/comm_area.rs`: Comm area slots, `device_prom_reset_request_count`.
-- `crates/xl1200-emu/src/life_support/cold_load.rs`: Cold Load queues, drawing opcodes, character translations.
-- `crates/xl1200-emu/src/terminal.rs`: Raw terminal guard, non-blocking stdin reader thread.
-- `crates/xl1200-emu/src/main.rs`: CLI arguments, default paths for `--ux1200`, interactive streaming mode.
-- `crates/xl1200-emu/tests/ux1200_diagnostic_tests.rs`: Milestone 2 diagnostic probing tests.
-- `crates/xl1200-emu/tests/ux1200_autoboot_tests.rs`: Milestone 3 autoboot & command execution tests.
-- `crates/xl1200-emu/tests/ux1200_terminal_streaming_tests.rs`: Milestone 4 interactive terminal streaming & E2E acceptance suite.
-- `crates/xl1200-emu/tests/e2e_fep_tests.rs`: Multi-tier FEP lifecycle & regression tests.
+- `crates/xl1200-emu/src/debugger.rs`: Diagnostic summary formatter, REPL command handling, disassembly alias `"u"`.
+- `crates/xl1200-emu/src/main.rs`: `--debugger-on-halt` CLI argument, execution loop halt interception, terminal guard teardown, non-interactive TTY discrimination.
+- `crates/xl1200-emu/src/cpu.rs`: Reset vector calculation, non-callable indirect call halt flag.
+- `crates/xl1200-emu/src/life_support/disk.rs`: 1280-byte page size, APM partition base offset, multi-DAP iteration, `DiskSignal` handshake.
+- `crates/xl1200-emu/tests/`: Diagnostic tests, UX1200 boot tests, disk and autoboot tests.

@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use ivory_core::address::Address;
 use ivory_rom::RomImage;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use xl1200_emu::terminal::{NonBlockingStdinReader, RawTerminalGuard, StdinEvent};
 use xl1200_emu::{Debugger, EmulatorSnapshot, HostPersonality, LifeSupportManager, SystemBus, XephyrServer};
@@ -78,6 +79,10 @@ struct Args {
     /// Launch interactive debugger REPL
     #[arg(short = 'i', long)]
     interactive: bool,
+
+    /// Automatically drop into interactive debugger REPL on CPU halt or sequencer exception
+    #[arg(short = 'H', long)]
+    debugger_on_halt: bool,
 
     /// Restore emulator state from a JSON snapshot file
     #[arg(long)]
@@ -385,12 +390,16 @@ fn main() -> Result<()> {
         }
 
         let is_streaming_mode = is_coprocessor && (!enable_gui || args.no_gui);
-        let raw_guard = if is_streaming_mode {
+        let is_interactive_terminal = std::io::stdin().is_terminal();
+        let default_debugger_on_halt = is_interactive_terminal && continuous && args.send_command.is_none();
+        let debugger_on_halt = args.debugger_on_halt || default_debugger_on_halt;
+
+        let mut raw_guard = if is_streaming_mode {
             RawTerminalGuard::enter().ok()
         } else {
             None
         };
-        let stdin_reader = if is_streaming_mode {
+        let mut stdin_reader = if is_streaming_mode {
             Some(NonBlockingStdinReader::spawn())
         } else {
             None
@@ -516,25 +525,43 @@ fn main() -> Result<()> {
                 }
             }
 
-            match dbg.step_instruction() {
+            let halt_reason: Option<String> = match dbg.step_instruction() {
                 Ok(hit_bp) => {
                     if hit_bp {
                         println!("[*] Breakpoint hit at: {}", dbg.cpu.state.pc.address);
                         break;
                     }
+                    if dbg.cpu.state.halted {
+                        Some("CPU executed HALT instruction (%halt)".to_string())
+                    } else {
+                        None
+                    }
                 }
-                Err(e) => {
+                Err(e) => Some(e),
+            };
+
+            if let Some(reason) = halt_reason {
+                if debugger_on_halt {
+                    // Tear down raw terminal guard and background reader before REPL
+                    drop(raw_guard.take());
+                    drop(stdin_reader.take());
+
+                    dbg.print_diagnostic_summary(&reason);
+
+                    if std::io::stdin().is_terminal() {
+                        println!("[*] Dropping into interactive debugger REPL. Type 'help' for commands.");
+                        dbg.run_interactive()?;
+                    } else {
+                        println!("[*] Non-interactive environment detected (stdin is not a TTY). Post-mortem state captured above.");
+                    }
+                    break;
+                } else {
                     if dbg.cpu.state.halted {
                         println!("[*] CPU halted at cycle {}", dbg.cpu.state.cycle_count);
                         break;
                     }
-                    return Err(anyhow::anyhow!("CPU execution error at cycle {}: {}", dbg.cpu.state.cycle_count, e));
+                    return Err(anyhow::anyhow!("CPU execution error at cycle {}: {}", dbg.cpu.state.cycle_count, reason));
                 }
-            }
-
-            if dbg.cpu.state.halted {
-                println!("[*] CPU halted at cycle {}", dbg.cpu.state.cycle_count);
-                break;
             }
 
             step_count += 1;
@@ -551,17 +578,20 @@ fn main() -> Result<()> {
             }
         }
 
-        drop(raw_guard);
-        drop(stdin_reader);
+        drop(raw_guard.take());
+        drop(stdin_reader.take());
 
         // If command was specified, ensure it was injected and consumed unless interrupted
         if let Some(cmd) = &args.send_command {
             if continuous && !command_injected && !interrupted {
                 anyhow::bail!("FEP> prompt was not reached during execution; command {:?} was not injected", cmd);
             }
-            if continuous && !command_consumed && !interrupted {
+            if !dbg.cpu.state.halted && continuous && !command_consumed && !interrupted {
                 println!("[*] Stepping until command {:?} is consumed by FEP...", cmd);
                 for _ in 0..3000 {
+                    if dbg.cpu.state.halted {
+                        break;
+                    }
                     if let Some(ref ls) = dbg.life_support {
                         if ls.cold_load.pending_keys.is_empty() && ls.cold_load.keyboard_queue.filled(&dbg.bus) == 0 {
                             command_consumed = true;
@@ -586,8 +616,11 @@ fn main() -> Result<()> {
             }
 
             // Step until command evaluation and response emission completes
-            if command_consumed && !interrupted {
+            if !dbg.cpu.state.halted && command_consumed && !interrupted {
                 for _ in 0..50000 {
+                    if dbg.cpu.state.halted {
+                        break;
+                    }
                     if let Some(ref ls) = dbg.life_support {
                         if ls.cold_load.display_queue.filled(&dbg.bus) == 0
                             && dbg.bus.read_word(Address(0o000010002)).data() == 0

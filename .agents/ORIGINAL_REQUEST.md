@@ -369,3 +369,51 @@ Integrity mode: development
 ### Automated Test Suite
 - [ ] All new tests run non-interactively and pass cleanly under cargo test --workspace.
 - [ ] Existing MacIvory, XL1200, and instruction unit tests suffer no regressions.
+
+## 2026-09-08T15:08:12Z
+
+Implement "debugger on halt" behavior in xl1200-emu, and use this diagnostic facility to resolve why attempting to run UX1200 emulation halts early (at cycle 19-20 / 0o777553163), enabling the emulator to progress through FEP initialization all the way to autoboot and attempt loading the Genera world from the attached disk.
+
+Working directory: /home/pl/projects/ivory
+Integrity mode: development
+
+## Requirements
+
+### R1. Debugger on Halt Facility
+- When the guest CPU encounters an unhandled halt condition (such as sequencer errors, %halt, unsupported macroinstructions, unhandled traps, or uninitialized memory fetches), the emulator must automatically intercept the halt and drop into the interactive debugger REPL rather than abruptly exiting.
+- Add a --debugger-on-halt CLI flag (and default behavior in interactive/terminal modes) that prints a diagnostic summary (faulting PC, instruction, stack pointer, frame pointer, TOS) and hands control to the REPL.
+- Ensure that batch test execution without interactive input handles halts cleanly with descriptive error messages or post-mortem state capture.
+
+### R2. Diagnose & Resolve UX1200 Early Halt
+- Investigate the root cause of the early halt at cycle 19-20 (0o777553163, where instruction fetch hits uninitialized DataType::Null).
+- Determine why the PC is executing words sequentially through the data table at 0o777553140:
+  - Analyze whether the table starting at 0o777553140 contains dispatch addresses, function pointers, or data constants that the reset routine or life support was expected to read rather than execute sequentially.
+  - Check whether the reset vector or entry point offset in solstice-device.prom / IFEP-Kernel should branch to an authentic executable code block or whether a calling convention/dispatch mechanism was missed.
+  - Cross-reference Genera 8.3 sources (genera-original/sun/sun-ux-support/src/ and genera-original/sys.sct/) for the authentic Sun-UX / Solstice boot entry point protocol.
+- Resolve the execution path so the CPU cleanly executes through authentic FEP initialization without hitting sequencer halt barriers.
+
+### R3. Progression Through Autoboot & World Loading
+- Verify that with life-support channels active (ColdLoad, Disk, HostFile, SCSI), the FEP progresses to the cold load console prompt (FEP> ) and executes the autoboot command sequence.
+- Ensure the disk channel and SCSI interface properly serve requests from the MacIvory disk image (macivory/MacIvory_Virginal_9GB.img) so that the FEP can read FEP files / overlays and attempt loading the Genera world (.vlmf or .ilod).
+
+## Acceptance Criteria
+
+### Interactive Diagnostics
+- [ ] Running with --debugger-on-halt intercepts any unexpected CPU halt or sequencer exception, displays the faulting instruction/PC/stack, and opens the interactive debugger REPL.
+- [ ] Debugger REPL allows inspecting registers (r), stepping (s), dumping memory (m), and disassembling (u).
+
+### UX1200 Execution Continuity
+- [ ] xl1200-emu --ux1200 stepping progresses past cycle 20 without halting on uninitialized Null or unexpected data table fetches.
+- [ ] Authentic FEP binary stepping demonstrates valid PC advancement, stack mutations, and communication area interaction matching Sun-UX life support protocols.
+
+### Cold Load & Autoboot Verification
+- [ ] The emulator reaches the interactive FEP Cold Load prompt (FEP> ) in terminal streaming mode (--no-gui).
+- [ ] When autoboot commands (or --send-command) are executed, the FEP initiates disk reads from macivory/MacIvory_Virginal_9GB.img to locate boot files and attempt world loading.
+
+### Test & Regression Suite
+- [ ] All new tests and regression suites pass cleanly under ./scripts/test_1gb.sh within the 1GB host memory ceiling.
+- [ ] No synthetic guest code, fake prompt emitters, or mock bootloaders are used (strictly adhering to AGENTS.md § 6).
+
+## Follow-up — 2026-09-08T15:23:21Z
+
+User Guidance: Note that "l-system", "l-sys", "l-compiler" refer to 3600-series machines (36-bit L-machine), NOT Ivory. For Ivory architecture (40-bit tagged), always use the "i-" subsystems such as "i-sys", "i-compiler", "i-system", etc. Do not reference or confuse 3600/L-machine files for Ivory hardware behavior.

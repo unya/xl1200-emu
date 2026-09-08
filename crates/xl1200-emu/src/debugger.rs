@@ -291,6 +291,79 @@ impl Debugger {
         }
     }
 
+    /// Format a comprehensive diagnostic summary on halt or sequencer exception.
+    pub fn format_diagnostic_summary(&self, reason: &str) -> String {
+        let mut s = String::new();
+        s.push_str("================================================================================\n");
+        s.push_str("                 IVORY CPU HALT / EXCEPTION INTERCEPTED\n");
+        s.push_str("================================================================================\n");
+        s.push_str(&format!("  Fault Reason:   {}\n", reason));
+        s.push_str(&format!("  Cycle Count:    {}\n", self.cpu.state.cycle_count));
+
+        let pc = self.cpu.state.pc;
+        let pma = self.bus.normalize_pma(pc.address);
+        s.push_str(&format!(
+            "  Faulting PC:    {} (0x{:08x}) [Phase: {:?}] (PMA: 0o{:010o} / 0x{:08x})\n",
+            pc.address, pc.address.as_u32(), pc.phase, pma, pma
+        ));
+
+        let fault_word = self.bus.read_word(pc.address);
+        s.push_str(&format!(
+            "  Memory Word:    {} (Tag: {:?} / 0o{:02o}, CDR: {:?}, Data: 0x{:08x})\n",
+            fault_word, fault_word.tag(), fault_word.tag_bits(), fault_word.cdr(), fault_word.data()
+        ));
+        s.push_str(&format!(
+            "  Disassembly:    => {}\n",
+            disassemble_word(pc.address, fault_word)
+        ));
+
+        s.push_str("\n--- Register State ---\n");
+        s.push_str(&format!("  SP:             {} (0x{:08x})\n", self.cpu.state.sp, self.cpu.state.sp.as_u32()));
+        s.push_str(&format!("  FP:             {} (0x{:08x})\n", self.cpu.state.fp, self.cpu.state.fp.as_u32()));
+        s.push_str(&format!("  LP:             {} (0x{:08x})\n", self.cpu.state.lp, self.cpu.state.lp.as_u32()));
+        s.push_str(&format!(
+            "  TOS:            {} (Tag: {:?}, Data: 0x{:08x}, Signed: {})\n",
+            self.cpu.state.tos, self.cpu.state.tos.tag(), self.cpu.state.tos.data(), self.cpu.state.tos.signed_data()
+        ));
+        s.push_str(&format!("  Continuation:   {}\n", self.cpu.registers.continuation));
+        let ctrl = self.cpu.state.control;
+        s.push_str(&format!(
+            "  Control:        0x{:08x} (TrapMode={}, Preempt={}, CallerFrameSize={}, ArgSize={})\n",
+            ctrl,
+            (ctrl >> 8) & 1,
+            (ctrl >> 10) & 1,
+            (ctrl >> 9) & 0xFF,
+            ctrl & 0xFF
+        ));
+
+        s.push_str("\n--- Disassembly Context ---\n");
+        let start_addr = Address(pc.address.as_u32().saturating_sub(3));
+        for i in 0..7 {
+            let addr = start_addr + (i as u32);
+            let w = self.bus.read_word(addr);
+            let marker = if addr == pc.address { "=>" } else { "  " };
+            s.push_str(&format!("  {} {}\n", marker, disassemble_word(addr, w)));
+        }
+
+        s.push_str("\n--- Control Stack (Top Words) ---\n");
+        let sp_addr = self.cpu.state.sp.as_u32();
+        let depth = 8.min(sp_addr as usize + 1);
+        for i in 0..depth {
+            let addr = Address(sp_addr.saturating_sub(i as u32));
+            let w = self.bus.read_word(addr);
+            let marker = if i == 0 { "TOS" } else { "   " };
+            let rel_sp = -(i as i32);
+            s.push_str(&format!("  [{}] SP[{:+03}] {}: {}\n", marker, rel_sp, addr, w));
+        }
+        s.push_str("================================================================================\n");
+        s
+    }
+
+    /// Print the diagnostic summary to stdout.
+    pub fn print_diagnostic_summary(&self, reason: &str) {
+        println!("{}", self.format_diagnostic_summary(reason));
+    }
+
     /// Run the interactive debugger REPL.
     pub fn run_interactive(&mut self) -> Result<()> {
         let mut rl = DefaultEditor::new().context("Failed to initialize readline editor")?;
@@ -388,7 +461,7 @@ impl Debugger {
                             }
                         }
 
-                        "disasm" | "d" => {
+                        "disasm" | "d" | "u" => {
                             let addr = parts.get(1)
                                 .and_then(|s| Self::parse_address(s).ok())
                                 .unwrap_or(self.cpu.state.pc.address);
@@ -586,7 +659,7 @@ impl Debugger {
         println!("  break <addr> / b <addr>  Set breakpoint (e.g. 0o777400100)");
         println!("  delete <idx/addr> / del  Remove a breakpoint");
         println!("  breakpoints / bl         List all active breakpoints");
-        println!("  disasm [addr] [count] / d Disassemble memory/ROM");
+        println!("  disasm [addr] [count] / d / u Disassemble memory/ROM");
         println!("  regs / r                 Display CPU registers and flags");
         println!("  reg <name> [value]       Read or modify internal hardware register");
         println!("  mem <addr> [count] / m   Inspect memory words");
