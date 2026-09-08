@@ -18,6 +18,10 @@ pub enum CdrCode {
 }
 
 impl CdrCode {
+    /// CDR-NIL alias (CdrCode::Illegal = 1 in hardware, represents CDR-NIL)
+    #[allow(non_upper_case_globals)]
+    pub const Nil: CdrCode = CdrCode::Illegal;
+
     #[inline]
     pub const fn from_bits(bits: u8) -> Self {
         match bits & 0x3 {
@@ -45,9 +49,10 @@ pub enum DataType {
     MonitorForward = 0o01,
     HeaderP = 0o02,
     HeaderI = 0o03,
-    OneQForward = 0o04,
-    HeaderForward = 0o05,
-    ElementForward = 0o06,
+    ExternalValueCellPointer = 0o04,
+    OneQForward = 0o05,
+    HeaderForward = 0o06,
+    ElementForward = 0o07,
 
     Fixnum = 0o10,
     SmallRatio = 0o11,
@@ -77,11 +82,10 @@ pub enum DataType {
     SparePointer2 = 0o37,
 
     PhysicalAddress = 0o40,
-    LogicVariable = 0o41,
-    SparePointer3 = 0o42,
+    SpareImmediate1 = 0o41,
+    BoundLocation = 0o42,
     Character = 0o43,
-    SparePointer4 = 0o44,
-
+    LogicVariable = 0o44,
     GcForward = 0o45,
 
     EvenPc = 0o46,
@@ -96,7 +100,7 @@ pub enum DataType {
     IndirectPrefetch = 0o56,
     GenericPrefetch = 0o57,
 
-    /// Instruction ranges (octal 0o66..=0o77)
+    /// Instruction ranges (octal 0o60..=0o77)
     PackedInstruction(u8),
 
     /// Other raw tag
@@ -104,12 +108,11 @@ pub enum DataType {
 }
 
 impl DataType {
-    /// Alias for DataType::LogicVariable (0o41).
+    /// Backward compatibility aliases
     #[allow(non_upper_case_globals)]
-    pub const SpareImmediate1: DataType = DataType::LogicVariable;
-    /// ExternalValueCellPointer is an alias for OneQForward (0o04) in Genera/Ivory.
+    pub const SparePointer3: DataType = DataType::BoundLocation;
     #[allow(non_upper_case_globals)]
-    pub const ExternalValueCellPointer: DataType = DataType::OneQForward;
+    pub const SparePointer4: DataType = DataType::LogicVariable;
 
     #[inline]
     pub const fn from_bits(tag: u8) -> Self {
@@ -119,9 +122,10 @@ impl DataType {
             0o01 => DataType::MonitorForward,
             0o02 => DataType::HeaderP,
             0o03 => DataType::HeaderI,
-            0o04 => DataType::OneQForward,
-            0o05 => DataType::HeaderForward,
-            0o06 => DataType::ElementForward,
+            0o04 => DataType::ExternalValueCellPointer,
+            0o05 => DataType::OneQForward,
+            0o06 => DataType::HeaderForward,
+            0o07 => DataType::ElementForward,
             0o10 => DataType::Fixnum,
             0o11 => DataType::SmallRatio,
             0o12 => DataType::SingleFloat,
@@ -147,10 +151,10 @@ impl DataType {
             0o36 => DataType::SparePointer1,
             0o37 => DataType::SparePointer2,
             0o40 => DataType::PhysicalAddress,
-            0o41 => DataType::LogicVariable,
-            0o42 => DataType::SparePointer3,
+            0o41 => DataType::SpareImmediate1,
+            0o42 => DataType::BoundLocation,
             0o43 => DataType::Character,
-            0o44 => DataType::SparePointer4,
+            0o44 => DataType::LogicVariable,
             0o45 => DataType::GcForward,
             0o46 => DataType::EvenPc,
             0o47 => DataType::OddPc,
@@ -162,7 +166,7 @@ impl DataType {
             0o55 => DataType::CallCompiledOddPrefetch,
             0o56 => DataType::IndirectPrefetch,
             0o57 => DataType::GenericPrefetch,
-            0o66..=0o77 => DataType::PackedInstruction(tag),
+            0o60..=0o77 => DataType::PackedInstruction(tag),
             other => DataType::Unknown(other),
         }
     }
@@ -174,9 +178,10 @@ impl DataType {
             DataType::MonitorForward => 0o01,
             DataType::HeaderP => 0o02,
             DataType::HeaderI => 0o03,
-            DataType::OneQForward => 0o04,
-            DataType::HeaderForward => 0o05,
-            DataType::ElementForward => 0o06,
+            DataType::ExternalValueCellPointer => 0o04,
+            DataType::OneQForward => 0o05,
+            DataType::HeaderForward => 0o06,
+            DataType::ElementForward => 0o07,
             DataType::Fixnum => 0o10,
             DataType::SmallRatio => 0o11,
             DataType::SingleFloat => 0o12,
@@ -202,10 +207,10 @@ impl DataType {
             DataType::SparePointer1 => 0o36,
             DataType::SparePointer2 => 0o37,
             DataType::PhysicalAddress => 0o40,
-            DataType::LogicVariable => 0o41,
-            DataType::SparePointer3 => 0o42,
+            DataType::SpareImmediate1 => 0o41,
+            DataType::BoundLocation => 0o42,
             DataType::Character => 0o43,
-            DataType::SparePointer4 => 0o44,
+            DataType::LogicVariable => 0o44,
             DataType::GcForward => 0o45,
             DataType::EvenPc => 0o46,
             DataType::OddPc => 0o47,
@@ -349,7 +354,8 @@ impl Word {
     pub fn is_forward(self) -> bool {
         matches!(
             self.tag(),
-            DataType::OneQForward
+            DataType::ExternalValueCellPointer
+                | DataType::OneQForward
                 | DataType::HeaderForward
                 | DataType::ElementForward
                 | DataType::MonitorForward

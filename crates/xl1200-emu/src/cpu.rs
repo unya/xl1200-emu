@@ -6,7 +6,7 @@ use ivory_core::instruction::{op, AddressingMode, HalfwordInstruction};
 use ivory_core::types::{CdrCode, DataType, Word};
 use crate::bus::SystemBus;
 use crate::registers::{reg, InternalRegisters};
-use crate::subprimitives::AluSubprimitives;
+use crate::subprimitives::{AluSubprimitives, MemorySubprimitives};
 
 pub const SYMBOL_T_ADDRESS: u32 = 0o001011005;
 pub const SYMBOL_NIL_ADDRESS: u32 = 0o001011000;
@@ -146,6 +146,7 @@ impl IvoryCpu {
         self.registers.write(reg::FP, Word::new(CdrCode::Next, DataType::PhysicalAddress, self.state.fp.as_u32()));
         self.registers.write(reg::LP, Word::new(CdrCode::Next, DataType::PhysicalAddress, self.state.lp.as_u32()));
         self.registers.write(reg::TOS, self.state.tos);
+        self.registers.write(reg::BINDING_STACK_POINTER, Word::new(CdrCode::Next, DataType::Locative, self.binding_stack_pointer.as_u32()));
     }
 
     /// Synchronize pipeline state from CPU register file.
@@ -155,6 +156,7 @@ impl IvoryCpu {
         self.state.sp = Address(self.registers.sp.data());
         self.state.control = self.registers.control.data();
         self.state.tos = self.registers.tos;
+        self.binding_stack_pointer = Address(self.registers.binding_stack_pointer.data());
     }
 
     /// Push a word onto the control stack in memory.
@@ -455,6 +457,107 @@ impl IvoryCpu {
         Ok(pulled)
     }
 
+    /// Take a pre-trap per Ivory architecture specification and VLM TakePreTrap.
+    pub fn take_pre_trap(
+        &mut self,
+        bus: &mut SystemBus,
+        index: u32,
+        fault_pc: Pc,
+        microstate: Option<Word>,
+        vma: Option<Word>,
+    ) -> Result<(), String> {
+        let restart_sp = self.state.sp;
+        let old_fp = self.state.fp;
+        let ret_cont = self.registers.read(reg::CONTINUATION).unwrap_or_else(|| {
+            let pc_tag = if fault_pc.phase == Phase::Odd { DataType::OddPc } else { DataType::EvenPc };
+            Word::new(CdrCode::Jump, pc_tag, fault_pc.address.as_u32())
+        });
+        let saved_control = self.state.control;
+
+        // Push trap frame header
+        self.push_stack(bus, ret_cont.with_cdr(CdrCode::Jump));
+        self.push_stack(bus, Word::new(CdrCode::Jump, DataType::Fixnum, saved_control));
+
+        // Fixed trap arguments: index and faulting PC
+        self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, index));
+        let pc_tag = if fault_pc.phase == Phase::Odd { DataType::OddPc } else { DataType::EvenPc };
+        self.push_stack(bus, Word::new(CdrCode::Next, pc_tag, fault_pc.address.as_u32()));
+
+        // Optional extra trap arguments (microstate, vma)
+        if let Some(m) = microstate {
+            self.push_stack(bus, m.with_cdr(CdrCode::Next));
+        }
+        if let Some(v) = vma {
+            self.push_stack(bus, v.with_cdr(CdrCode::Next));
+        }
+
+        let new_fp = restart_sp + 1;
+        let new_lp = self.state.sp + 1;
+        let arg_size = new_lp.as_u32().saturating_sub(new_fp.as_u32());
+        let caller_frame_size = new_fp.as_u32().saturating_sub(old_fp.as_u32());
+
+        let mut new_control = self.state.control & !(
+            (1 << 17) // ControlApply
+            | (0x7 << 24) // ControlCleanupBits
+            | (1 << 8) // ControlExtraArgument
+            | (1 << 22) // ControlCallStarted
+            | 0xFF // ControlArgumentSize
+            | (0x3 << 18) // ControlValueDisposition
+            | (0xFF << 9) // ControlCallerFrameSize
+        );
+        new_control |= arg_size & 0xFF;
+        // ValueDispositionEffect is 0
+        new_control |= (caller_frame_size & 0xFF) << 9;
+
+        // Return continuation points to the faulting instruction for pre-trap retry
+        self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, pc_tag, fault_pc.address.as_u32()));
+
+        // Resolve trap vector entry
+        let trap_mode = (self.state.control >> 30) & 0x3;
+        let fep_mode_vec_word = self.registers.read(reg::FEP_MODE_TRAP_VECTOR);
+        let entry_vma = if trap_mode == 3 || fep_mode_vec_word.is_some() {
+            let fep_vec = fep_mode_vec_word.map(|w| w.data()).unwrap_or(0xf804_0a47);
+            Self::resolve_target_address(fep_vec)
+        } else {
+            let trap_base = 0xf804_0000u32;
+            let pma = Self::resolve_target_address(trap_base.wrapping_add(index));
+            let entry_word = bus.read_word(pma);
+            if entry_word.tag() != DataType::Null && entry_word.data() != 0 {
+                pma
+            } else {
+                let fep_vec = fep_mode_vec_word.map(|w| w.data()).unwrap_or(0xf804_0a47);
+                Self::resolve_target_address(fep_vec)
+            }
+        };
+
+        let entry = bus.read_word(entry_vma);
+        if entry.tag() == DataType::Null && entry.data() == 0 {
+            return Err(format!("take_pre_trap: uninitialized trap vector entry at {:?}", entry_vma));
+        }
+
+        let (target_pc, phase) = Self::resolve_function_entry(entry, entry_vma);
+
+        // Update trap mode to max(current, entry.cdr)
+        let entry_mode = entry.cdr() as u32;
+        if ((new_control >> 30) & 0x3) < entry_mode {
+            new_control = (new_control & !(0x3 << 30)) | (entry_mode << 30);
+        }
+
+        self.state.fp = new_fp;
+        self.state.lp = new_lp;
+        self.state.control = new_control;
+        self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, new_control));
+        self.state.pc = Pc::new(target_pc, phase);
+        self.sync_registers_from_state();
+
+        tracing::info!(
+            "take_pre_trap: index {:#o}, fault_pc {}, vector {:?}, dispatching to {}",
+            index, fault_pc, entry_vma, self.state.pc
+        );
+
+        Ok(())
+    }
+
     /// Resolve a raw 32-bit address (VMA/PMA/BootROM) to a physical bus address.
     #[inline]
     pub fn resolve_target_address(raw_addr: u32) -> Address {
@@ -719,6 +822,19 @@ impl IvoryCpu {
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, DataType::GenericFunction, target_addr.0));
                     self.state.pc = ret_pc;
                 }
+                DataType::ExternalValueCellPointer => {
+                    // In VLM DispatchPushExternalValueCellPointer:
+                    // MemoryReadData (cp->operand, sp + 1);
+                    // sp++;
+                    // sp->TAG &= TagTypeMask;
+                    let target_addr = Self::resolve_target_address(word.data());
+                    let val = match MemorySubprimitives::follow_forwarding(bus, bus.read_word(target_addr), 16) {
+                        Ok((w, _)) => w.with_cdr(CdrCode::Next),
+                        Err(_) => bus.read_word(target_addr).with_cdr(CdrCode::Next),
+                    };
+                    self.push_stack(bus, val);
+                    self.state.pc = Self::next_sequential_pc(current_pc, word.cdr(), true)?;
+                }
                 _ => {
                     // Push constant / literal to evaluation stack (strip CDR code to Next)
                     self.push_stack(bus, word.with_cdr(CdrCode::Next));
@@ -824,6 +940,30 @@ impl IvoryCpu {
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, target_addr));
             }
 
+            op::TAKE_VALUES => {
+                // In Ivory/VLM (emulator.c:3396-3404):
+                // TOS must be a Fixnum representing the count of returned values.
+                if self.state.tos.tag() != DataType::Fixnum {
+                    return Err(format!("TAKE_VALUES requires Fixnum at TOS, got {:?}", self.state.tos.tag()));
+                }
+                let returned = self.state.tos.signed_data();
+                // Pop the count of returned values
+                self.pop_stack(bus);
+                let expected = inst.offset as i32;
+                let diff = expected - returned;
+                if diff > 0 {
+                    for _ in 0..diff {
+                        self.push_stack(bus, Word::new(CdrCode::Next, DataType::Nil, 0));
+                    }
+                } else if diff < 0 {
+                    let discard = (-diff) as u32;
+                    let new_sp = self.state.sp.as_u32().saturating_sub(discard);
+                    self.state.sp = Address(new_sp);
+                    self.state.tos = bus.read_word(Address(new_sp));
+                    self.sync_registers_from_state();
+                }
+            }
+
             op::STACK_BLT_ADDRESS => {
                 if self.state.tos.tag() != DataType::Locative {
                     return Err(format!("STACK_BLT_ADDRESS requires Locative at TOS, got {:?}", self.state.tos.tag()));
@@ -911,8 +1051,10 @@ impl IvoryCpu {
             op::SET_SP_TO_ADDRESS_SAVE_TOS => {
                 let tos = self.state.tos;
                 let addr = self.get_operand_address(inst);
+                bus.write_word(addr, tos);
                 self.state.sp = addr;
-                self.push_stack(bus, tos);
+                self.state.tos = tos;
+                self.sync_registers_from_state();
             }
 
             op::PUSH_LEXICAL_VAR_0..=op::PUSH_LEXICAL_VAR_7 => {
@@ -1030,38 +1172,73 @@ impl IvoryCpu {
                 let mut supplied = (self.state.control & 0xFF) as i32;
 
                 let mut is_apply = (self.state.control & (1 << 17)) != 0;
-                while is_apply && supplied < max_args {
+                if is_apply {
                     if Self::is_nil(self.state.tos) || self.state.tos.data() == 0 {
                         self.pop_stack(bus);
                         self.state.control &= !(1 << 17);
                         self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, self.state.control));
                         is_apply = false;
-                        break;
+                    } else if supplied > max_args {
+                        // VLM emulator.c:3031-3039:
+                        // sp[0].TAG = SetTagCdr(sp[0].TAG, CdrNil);
+                        // sp[-1].TAG = SetTagCdr(sp[-1].TAG, CdrNormal);
+                        // PushConstant (TypeList, ps->StackCacheBase + (fp - ps->StackCache) + maximum);
+                        // lp++;
+                        // WriteControlArgumentSize(ps->control, 1 + supplied);
+                        // pc.DATA.u += (maximum - minimum + 2);
+                        let top = bus.read_word(self.state.sp);
+                        bus.write_word(self.state.sp, top.with_cdr(CdrCode::Nil));
+                        let prev = bus.read_word(self.state.sp - 1);
+                        bus.write_word(self.state.sp - 1, prev.with_cdr(CdrCode::Normal));
+                        let rest_list_addr = self.state.fp + (max_args as u32);
+                        self.push_stack(bus, Word::new(CdrCode::Next, DataType::List, rest_list_addr.as_u32()));
+                        self.state.lp = self.state.lp + 1;
+                        self.state.control = (self.state.control & !0xFF) | (((supplied + 1) as u32) & 0xFF);
+                        self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, self.state.control));
+                        let disp_words = ((max_args - min_args).max(0) + 2) as u32;
+                        self.state.pc = Pc::new(inst_pc.address + disp_words, Phase::Even);
+                        self.sync_registers_from_state();
+                        return Ok(());
+                    } else if supplied < max_args {
+                        while is_apply && supplied < max_args {
+                            if Self::is_nil(self.state.tos) || self.state.tos.data() == 0 {
+                                self.pop_stack(bus);
+                                self.state.control &= !(1 << 17);
+                                self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, self.state.control));
+                                is_apply = false;
+                                break;
+                            } else {
+                                let pull_count = (max_args - supplied) as usize;
+                                self.pull_apply_args(bus, pull_count)?;
+                                supplied = (self.state.control & 0xFF) as i32;
+                                is_apply = (self.state.control & (1 << 17)) != 0;
+                            }
+                        }
                     } else {
-                        let pull_count = (max_args - supplied) as usize;
-                        self.pull_apply_args(bus, pull_count)?;
-                        supplied = (self.state.control & 0xFF) as i32;
-                        is_apply = (self.state.control & (1 << 17)) != 0;
+                        // supplied == max_args: applied list at TOS already forms the &rest argument
+                        let disp_words = ((max_args - min_args).max(0) + 2) as u32;
+                        self.state.pc = Pc::new(inst_pc.address + disp_words, Phase::Even);
+                        self.sync_registers_from_state();
+                        return Ok(());
                     }
                 }
 
-                if is_apply {
-                    // Remaining apply list elements form the &rest argument (already at TOS)
-                    let disp_words = ((max_args - min_args).max(0) + 2) as u32;
-                    self.state.pc = Pc::new(inst_pc.address + disp_words, Phase::Even);
-                } else if supplied > max_args {
-                    let last_arg = bus.read_word(self.state.sp);
-                    bus.write_word(self.state.sp, last_arg.with_cdr(CdrCode::Illegal));
-                    let rest_list_addr = self.state.fp + (max_args as u32);
-                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::List, rest_list_addr.as_u32()));
-                    let disp_words = ((max_args - min_args).max(0) + 2) as u32;
-                    self.state.pc = Pc::new(inst_pc.address + disp_words, Phase::Even);
-                } else if supplied < min_args {
-                    return Err(format!("too-few-arguments: supplied {} < min {}", supplied, min_args));
-                } else {
-                    let diff_words = (supplied - min_args + 1) as u32;
-                    self.state.pc = Pc::new(inst_pc.address + diff_words, Phase::Even);
+                if !is_apply {
+                    if supplied > max_args {
+                        let top = bus.read_word(self.state.sp);
+                        bus.write_word(self.state.sp, top.with_cdr(CdrCode::Nil));
+                        let rest_list_addr = self.state.fp + (max_args as u32);
+                        self.push_stack(bus, Word::new(CdrCode::Next, DataType::List, rest_list_addr.as_u32()));
+                        let disp_words = ((max_args - min_args).max(0) + 2) as u32;
+                        self.state.pc = Pc::new(inst_pc.address + disp_words, Phase::Even);
+                    } else if supplied < min_args {
+                        return Err(format!("too-few-arguments: supplied {} < min {}", supplied, min_args));
+                    } else {
+                        let diff_words = (supplied - min_args + 1) as u32;
+                        self.state.pc = Pc::new(inst_pc.address + diff_words, Phase::Even);
+                    }
                 }
+                self.sync_registers_from_state();
             }
 
             op::ENTRY_REST_NOT_ACCEPTED => {
@@ -1089,12 +1266,13 @@ impl IvoryCpu {
 
                 if supplied < min_args {
                     return Err(format!("too-few-arguments: supplied {} < min {}", supplied, min_args));
-                } else if supplied > max_args && max_args >= min_args {
+                } else if supplied > max_args {
                     return Err(format!("too-many-arguments: supplied {} > max {}", supplied, max_args));
                 } else {
                     let diff_words = (supplied - min_args + 1) as u32;
                     self.state.pc = Pc::new(inst_pc.address + diff_words, Phase::Even);
                 }
+                self.sync_registers_from_state();
             }
 
             op::JUMP => {
@@ -1103,13 +1281,7 @@ impl IvoryCpu {
                     DataType::EvenPc => (Self::resolve_target_address(target.data()), Phase::Even),
                     DataType::OddPc => (Self::resolve_target_address(target.data()), Phase::Odd),
                     DataType::CompiledFunction => (Self::resolve_target_address(target.data()), Phase::Even),
-                    _ => {
-                        if (target.data() & 1) != 0 {
-                            (Self::resolve_target_address(target.data() >> 1), Phase::Odd)
-                        } else {
-                            (Self::resolve_target_address(target.data() >> 1), Phase::Even)
-                        }
-                    }
+                    _ => (Self::resolve_target_address(target.data()), Phase::Even),
                 };
                 self.state.pc = Pc::new(target_addr, phase);
             }
@@ -1138,53 +1310,114 @@ impl IvoryCpu {
             }
 
             op::EQ | op::EQ_NO_POP => {
-                let arg1 = if inst.opcode == op::EQ { self.pop_stack(bus) } else { self.state.tos };
-                let arg2 = self.read_operand(inst, bus);
+                let arg2 = if inst.mode == AddressingMode::Immediate {
+                    Word::new(CdrCode::Next, DataType::Fixnum, (inst.offset as i8 as i32) as u32)
+                } else {
+                    self.read_operand(inst, bus)
+                };
+                let arg1 = self.state.tos;
                 let res = arg1.tag_bits() == arg2.tag_bits() && arg1.data() == arg2.data();
-                self.push_stack(bus, Self::make_boolean(res));
+                let val = Self::make_boolean(res);
+                if inst.opcode == op::EQ {
+                    self.state.tos = val;
+                    bus.write_word(self.state.sp, val);
+                } else {
+                    self.push_stack(bus, val);
+                }
             }
 
             op::EQL | op::EQL_NO_POP => {
-                let arg1 = if inst.opcode == op::EQL { self.pop_stack(bus) } else { self.state.tos };
-                let arg2 = self.read_operand(inst, bus);
-                let res = arg1.data() == arg2.data();
-                self.push_stack(bus, Self::make_boolean(res));
+                let arg2 = if inst.mode == AddressingMode::Immediate {
+                    Word::new(CdrCode::Next, DataType::Fixnum, (inst.offset as i8 as i32) as u32)
+                } else {
+                    self.read_operand(inst, bus)
+                };
+                let arg1 = self.state.tos;
+                let res = arg1.data() == arg2.data() && arg1.tag() == arg2.tag();
+                let val = Self::make_boolean(res);
+                if inst.opcode == op::EQL {
+                    self.state.tos = val;
+                    bus.write_word(self.state.sp, val);
+                } else {
+                    self.push_stack(bus, val);
+                }
             }
 
             op::EQUAL_NUMBER | op::EQUAL_NUMBER_NO_POP => {
-                let arg1 = if inst.opcode == op::EQUAL_NUMBER { self.pop_stack(bus) } else { self.state.tos };
-                let arg2 = self.read_operand(inst, bus);
+                let arg2 = if inst.mode == AddressingMode::Immediate {
+                    Word::new(CdrCode::Next, DataType::Fixnum, (inst.offset as i8 as i32) as u32)
+                } else {
+                    self.read_operand(inst, bus)
+                };
+                let arg1 = self.state.tos;
                 let res = (arg1.data() as i32) == (arg2.data() as i32);
-                self.push_stack(bus, Self::make_boolean(res));
+                let val = Self::make_boolean(res);
+                if inst.opcode == op::EQUAL_NUMBER {
+                    self.state.tos = val;
+                    bus.write_word(self.state.sp, val);
+                } else {
+                    self.push_stack(bus, val);
+                }
             }
 
             op::LESSP | op::LESSP_NO_POP => {
-                let arg1 = if inst.opcode == op::LESSP { self.pop_stack(bus) } else { self.state.tos };
-                let arg2 = self.read_operand(inst, bus);
+                let arg2 = if inst.mode == AddressingMode::Immediate {
+                    Word::new(CdrCode::Next, DataType::Fixnum, (inst.offset as i8 as i32) as u32)
+                } else {
+                    self.read_operand(inst, bus)
+                };
+                let arg1 = self.state.tos;
                 let res = (arg1.data() as i32) < (arg2.data() as i32);
-                self.push_stack(bus, Self::make_boolean(res));
+                let val = Self::make_boolean(res);
+                if inst.opcode == op::LESSP {
+                    self.state.tos = val;
+                    bus.write_word(self.state.sp, val);
+                } else {
+                    self.push_stack(bus, val);
+                }
             }
 
             op::GREATERP | op::GREATERP_NO_POP => {
-                let arg1 = if inst.opcode == op::GREATERP { self.pop_stack(bus) } else { self.state.tos };
-                let arg2 = self.read_operand(inst, bus);
+                let arg2 = if inst.mode == AddressingMode::Immediate {
+                    Word::new(CdrCode::Next, DataType::Fixnum, (inst.offset as i8 as i32) as u32)
+                } else {
+                    self.read_operand(inst, bus)
+                };
+                let arg1 = self.state.tos;
                 let res = (arg1.data() as i32) > (arg2.data() as i32);
-                self.push_stack(bus, Self::make_boolean(res));
+                let val = Self::make_boolean(res);
+                if inst.opcode == op::GREATERP {
+                    self.state.tos = val;
+                    bus.write_word(self.state.sp, val);
+                } else {
+                    self.push_stack(bus, val);
+                }
             }
 
             op::TYPE_MEMBER_0..=op::TYPE_MEMBER_7 => {
-                let mask = AluSubprimitives::type_member_mask(inst.raw);
-                let tag = (self.state.tos.tag_bits() & 0x3F) as usize;
-                let matched = ((mask >> tag) & 1) != 0;
+                // VLM emulator.c:1509-1540 (DispatchTypeMember / DispatchTypeMemberNoPop):
+                // 12-bit unsigned immediate operand:
+                // short n = (cp->operand >> 8) & 0x0F;
+                // short mask = cp->operand & 0xFF;
+                // short dtp = ((int) TagType(sp->TAG)) - (n * 4);
+                // SetPredicate((0 <= dtp) && (dtp <= 7) && ((1 << dtp) & mask));
+                let operand12 = inst.raw & 0xFFF;
+                let n = ((operand12 >> 8) & 0x0F) as i32;
+                let mask = (operand12 & 0xFF) as u32;
+                let tag = (self.state.tos.tag_bits() & 0x3F) as i32;
+                let dtp = tag - (n * 4);
+                let matched = (0..=7).contains(&dtp) && ((mask >> dtp) & 1) != 0;
                 let res = if matched {
                     Word::new(CdrCode::Next, DataType::Symbol, SYMBOL_T_ADDRESS)
                 } else {
                     Word::new(CdrCode::Next, DataType::Nil, 0)
                 };
                 if inst.opcode <= op::TYPE_MEMBER_3 {
+                    // SetPredicate: replaces TOS
                     self.state.tos = res;
                     bus.write_word(self.state.sp, res);
                 } else {
+                    // PushPredicate: pushes to stack
                     self.push_stack(bus, res);
                 }
             }
@@ -1211,8 +1444,8 @@ impl IvoryCpu {
             // Arithmetic & Logic
             // ============================================================
             op::ADD | op::PLUS_32_BIT => {
-                let arg1 = self.pop_stack(bus);
                 let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
                 let sum = arg1.data().wrapping_add(arg2.data());
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, sum));
             }
@@ -1225,8 +1458,8 @@ impl IvoryCpu {
             }
 
             op::MULTIPLY => {
-                let arg1 = self.pop_stack(bus);
                 let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
                 let prod = (arg1.data() as i32).wrapping_mul(arg2.data() as i32) as u32;
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, prod));
             }
@@ -1342,27 +1575,39 @@ impl IvoryCpu {
             }
 
             op::MIN => {
-                let arg1 = self.pop_stack(bus);
                 let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
                 let m = (arg1.data() as i32).min(arg2.data() as i32) as u32;
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, m));
             }
 
             op::MAX => {
-                let arg1 = self.pop_stack(bus);
                 let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
                 let m = (arg1.data() as i32).max(arg2.data() as i32) as u32;
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, m));
             }
 
             op::INCREMENT => {
-                let arg = self.read_operand(inst, bus);
-                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, arg.data().wrapping_add(1)));
+                let addr = self.get_operand_address(inst);
+                let word = bus.read_word(addr);
+                let updated = Word::new(word.cdr(), word.tag(), word.data().wrapping_add(1));
+                bus.write_word(addr, updated);
+                if addr == self.state.sp {
+                    self.state.tos = updated;
+                }
+                self.sync_registers_from_state();
             }
 
             op::DECREMENT => {
-                let arg = self.read_operand(inst, bus);
-                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, arg.data().wrapping_sub(1)));
+                let addr = self.get_operand_address(inst);
+                let word = bus.read_word(addr);
+                let updated = Word::new(word.cdr(), word.tag(), word.data().wrapping_sub(1));
+                bus.write_word(addr, updated);
+                if addr == self.state.sp {
+                    self.state.tos = updated;
+                }
+                self.sync_registers_from_state();
             }
 
             op::UNARY_MINUS => {
@@ -1372,33 +1617,47 @@ impl IvoryCpu {
             }
 
             op::LOGAND => {
-                let arg1 = self.pop_stack(bus);
                 let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, arg1.data() & arg2.data()));
             }
 
             op::LOGIOR => {
-                let arg1 = self.pop_stack(bus);
                 let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, arg1.data() | arg2.data()));
             }
 
             op::LOGXOR => {
-                let arg1 = self.pop_stack(bus);
                 let arg2 = self.read_operand(inst, bus);
+                let arg1 = self.pop_stack(bus);
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, arg1.data() ^ arg2.data()));
             }
 
             op::LOGTEST | op::LOGTEST_NO_POP => {
-                let arg1 = if inst.opcode == op::LOGTEST { self.pop_stack(bus) } else { self.state.tos };
-                let arg2 = self.read_operand(inst, bus);
+                let arg2 = if inst.mode == AddressingMode::Immediate {
+                    Word::new(CdrCode::Next, DataType::Fixnum, (inst.offset as i8 as i32) as u32)
+                } else {
+                    self.read_operand(inst, bus)
+                };
+                let arg1 = self.state.tos;
                 let res = (arg1.data() & arg2.data()) != 0;
-                self.push_stack(bus, Self::make_boolean(res));
+                let val = Self::make_boolean(res);
+                if inst.opcode == op::LOGTEST {
+                    self.state.tos = val;
+                    bus.write_word(self.state.sp, val);
+                } else {
+                    self.push_stack(bus, val);
+                }
             }
 
             op::ASH => {
-                let count_word = self.pop_stack(bus);
-                let val_word = self.read_operand(inst, bus);
+                let count_word = if inst.mode == AddressingMode::Immediate {
+                    Word::new(CdrCode::Next, DataType::Fixnum, (inst.offset as i8 as i32) as u32)
+                } else {
+                    self.read_operand(inst, bus)
+                };
+                let val_word = self.pop_stack(bus);
                 let count = count_word.data() as i32;
                 let val = val_word.data() as i32;
                 let res = if count >= 0 {
@@ -1448,22 +1707,35 @@ impl IvoryCpu {
             }
 
             op::POINTER_PLUS => {
-                let offset = self.pop_stack(bus);
-                let base = self.read_operand(inst, bus);
-                let sum = base.data().wrapping_add(offset.data());
-                self.push_stack(bus, Word::new(base.cdr(), base.tag(), sum));
+                let op2 = if inst.mode == AddressingMode::Immediate {
+                    (inst.offset as i8 as i32) as u32
+                } else {
+                    self.read_operand(inst, bus).data()
+                };
+                let sum = self.state.tos.data().wrapping_add(op2);
+                self.state.tos = self.state.tos.with_data(sum);
+                bus.write_word(self.state.sp, self.state.tos);
             }
 
             op::POINTER_DIFFERENCE => {
-                let arg2 = self.pop_stack(bus);
-                let arg1 = self.read_operand(inst, bus);
-                let diff = arg1.data().wrapping_sub(arg2.data());
-                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, diff));
+                let op2 = if inst.mode == AddressingMode::Immediate {
+                    (inst.offset as i8 as i32) as u32
+                } else {
+                    self.read_operand(inst, bus).data()
+                };
+                let diff = self.state.tos.data().wrapping_sub(op2);
+                self.state.tos = Word::new(CdrCode::Next, DataType::Fixnum, diff);
+                bus.write_word(self.state.sp, self.state.tos);
             }
 
             op::POINTER_INCREMENT => {
-                let ptr = self.read_operand(inst, bus);
-                self.push_stack(bus, Word::new(ptr.cdr(), ptr.tag(), ptr.data().wrapping_add(1)));
+                let addr = self.get_operand_address(inst);
+                let old = bus.read_word(addr);
+                let updated = old.with_data(old.data().wrapping_add(1));
+                bus.write_word(addr, updated);
+                if addr == self.state.sp {
+                    self.state.tos = updated;
+                }
             }
 
             // ============================================================
@@ -1528,16 +1800,105 @@ impl IvoryCpu {
                 bus.write_word(target_addr, updated);
             }
 
-            op::MEMORY_READ | op::MEMORY_READ_HEADER => {
-                let ptr = self.read_operand(inst, bus);
-                let val = bus.read_word(Address(ptr.data()));
-                self.push_stack(bus, val);
+            op::MEMORY_READ => {
+                let cycle = ((inst.operand_10 & 0o1700) >> 6) as u8;
+                let fixnum_only = (inst.operand_10 & 0o40) != 0;
+                let cdr_next = (inst.operand_10 & 0o20) != 0;
+
+                let mut curr_vma = self.state.tos.data();
+                let mut final_word = Word::new(CdrCode::Next, DataType::Null, 0);
+
+                for _ in 0..16 {
+                    let target_addr = Self::resolve_target_address(curr_vma);
+                    let word = bus.read_word(target_addr);
+                    final_word = word;
+                    let follow = match cycle {
+                        6 | 7 => word.tag() == DataType::HeaderForward,
+                        11 | 12 | 8 | 10 => false,
+                        _ => word.is_forward(),
+                    };
+                    if follow {
+                        curr_vma = word.data();
+                    } else {
+                        break;
+                    }
+                }
+
+                if fixnum_only && final_word.tag() != DataType::Fixnum {
+                    return self.take_pre_trap(
+                        bus,
+                        0o5100, // %ERROR-TRAP-VECTOR
+                        inst_pc,
+                        Some(Word::new(CdrCode::Next, DataType::Fixnum, 0)),
+                        Some(Word::new(CdrCode::Next, DataType::Locative, curr_vma)),
+                    );
+                }
+
+                let mut result = final_word;
+                if cdr_next {
+                    result = result.with_cdr(CdrCode::Next);
+                }
+                self.state.tos = result;
+                bus.write_word(self.state.sp, result);
+            }
+
+            op::MEMORY_READ_HEADER => {
+                // Opcode 0o117 is %memory-read-address (defopcode %memory-read-address 117 (2 1 (10-bit-immediate)))
+                let cycle = ((inst.operand_10 & 0o1700) >> 6) as u8;
+                let fixnum_only = (inst.operand_10 & 0o40) != 0;
+                let cdr_next = (inst.operand_10 & 0o20) != 0;
+
+                let mut curr_vma = self.state.tos.data();
+                let mut final_word = Word::new(CdrCode::Next, DataType::Null, 0);
+
+                for _ in 0..16 {
+                    let target_addr = Self::resolve_target_address(curr_vma);
+                    let word = bus.read_word(target_addr);
+                    final_word = word;
+                    let follow = match cycle {
+                        6 | 7 => word.tag() == DataType::HeaderForward,
+                        11 | 12 | 8 | 10 => false,
+                        _ => word.is_forward(),
+                    };
+                    if follow {
+                        curr_vma = word.data();
+                    } else {
+                        break;
+                    }
+                }
+
+                if fixnum_only && final_word.tag() != DataType::Fixnum {
+                    return self.take_pre_trap(
+                        bus,
+                        0o5100, // %ERROR-TRAP-VECTOR
+                        inst_pc,
+                        Some(Word::new(CdrCode::Next, DataType::Fixnum, 0)),
+                        Some(Word::new(CdrCode::Next, DataType::Locative, curr_vma)),
+                    );
+                }
+
+                let mut result = Word::new(self.state.tos.cdr(), self.state.tos.tag(), curr_vma);
+                if cdr_next {
+                    result = result.with_cdr(CdrCode::Next);
+                }
+                self.state.tos = result;
+                bus.write_word(self.state.sp, result);
             }
 
             op::MEMORY_WRITE => {
-                let val = self.pop_stack(bus);
-                let ptr = self.read_operand(inst, bus);
-                bus.write_word(Address(ptr.data()), val);
+                let val = self.read_operand(inst, bus);
+                let addr_word = self.pop_stack(bus);
+                let target_addr = Self::resolve_target_address(addr_word.data());
+                bus.write_word(target_addr, val);
+            }
+
+            op::P_STORE_CONTENTS => {
+                let val = self.read_operand(inst, bus);
+                let addr_word = self.pop_stack(bus);
+                let target_addr = Self::resolve_target_address(addr_word.data());
+                let old_word = bus.read_word(target_addr);
+                let updated = Word::new(old_word.cdr(), val.tag(), val.data());
+                bus.write_word(target_addr, updated);
             }
 
             op::STORE_CONDITIONAL => {
@@ -1678,49 +2039,54 @@ impl IvoryCpu {
             op::RGETF => {
                 let plist_arg = self.read_operand(inst, bus);
                 let key = self.state.tos;
-                let mut curr = plist_arg;
-                let mut found = None;
-                while !Self::is_nil(curr) && curr.data() != 0 {
-                    if curr.tag() == DataType::Locative {
-                        curr = bus.read_word(Address(curr.data()));
-                        continue;
-                    }
-                    if curr.tag() != DataType::List {
-                        return Err(format!("ListTypeException: RGETF expected list, got {:?} ({:#x})", curr.tag(), curr.data()));
-                    }
-                    let prop_key = bus.read_word(Address(curr.data()));
-                    let val_cell = match prop_key.cdr() {
-                        CdrCode::Next => Word::new(CdrCode::Next, DataType::List, curr.data() + 1),
-                        CdrCode::Normal => bus.read_word(Address(curr.data() + 1)),
-                        _ => {
-                            return Err("odd-length plist in RGETF".to_string());
-                        }
-                    };
-                    if Self::is_nil(val_cell) || val_cell.data() == 0 {
-                        return Err("odd-length plist in RGETF".to_string());
-                    }
-                    let prop_val = bus.read_word(Address(val_cell.data()));
-                    let next_plist = match prop_val.cdr() {
-                        CdrCode::Next => Word::new(CdrCode::Next, DataType::List, val_cell.data() + 1),
-                        CdrCode::Normal => bus.read_word(Address(val_cell.data() + 1)),
-                        CdrCode::Illegal => Word::new(CdrCode::Next, DataType::Nil, 0),
-                        _ => Word::new(CdrCode::Next, DataType::Nil, 0),
-                    };
-                    if prop_key.tag_bits() == key.tag_bits() && prop_key.data() == key.data() {
-                        found = Some((prop_val, next_plist));
+                let mut scratch = plist_arg;
+                loop {
+                    if Self::is_nil(scratch) || scratch.data() == 0 {
+                        self.state.tos = Word::new(CdrCode::Next, DataType::Nil, 0);
+                        bus.write_word(self.state.sp, self.state.tos);
+                        self.push_stack(bus, Word::new(CdrCode::Next, DataType::Nil, 0));
                         break;
                     }
-                    curr = next_plist;
+                    if scratch.tag() == DataType::Locative {
+                        scratch = bus.read_word(Self::resolve_target_address(scratch.data()));
+                        continue;
+                    }
+                    if scratch.tag() != DataType::List {
+                        return Err(format!("ListTypeException: RGETF expected list, got {:?} ({:#x})", scratch.tag(), scratch.data()));
+                    }
+                    let car = bus.read_word(Self::resolve_target_address(scratch.data()));
+                    let cdr = match car.cdr() {
+                        CdrCode::Next => Word::new(CdrCode::Next, DataType::List, scratch.data().wrapping_add(1)),
+                        CdrCode::Normal => bus.read_word(Self::resolve_target_address(scratch.data().wrapping_add(1))),
+                        _ => Word::new(CdrCode::Next, DataType::Nil, 0),
+                    };
+
+                    if car.tag_bits() == key.tag_bits() && car.data() == key.data() {
+                        if cdr.tag() == DataType::List {
+                            let val = bus.read_word(Self::resolve_target_address(cdr.data()));
+                            self.state.tos = Word::new(CdrCode::Next, val.tag(), val.data());
+                            bus.write_word(self.state.sp, self.state.tos);
+                            self.push_stack(bus, Word::new(CdrCode::Next, DataType::List, cdr.data()));
+                            break;
+                        } else {
+                            return Err("odd-length plist in RGETF (key found without value)".to_string());
+                        }
+                    } else {
+                        scratch = if Self::is_nil(cdr) || cdr.data() == 0 {
+                            Word::new(CdrCode::Next, DataType::Nil, 0)
+                        } else if cdr.tag() == DataType::List {
+                            let cdr_elem = bus.read_word(Self::resolve_target_address(cdr.data()));
+                            match cdr_elem.cdr() {
+                                CdrCode::Next => Word::new(CdrCode::Next, DataType::List, cdr.data().wrapping_add(1)),
+                                CdrCode::Normal => bus.read_word(Self::resolve_target_address(cdr.data().wrapping_add(1))),
+                                _ => Word::new(CdrCode::Next, DataType::Nil, 0),
+                            }
+                        } else {
+                            return Err(format!("Illegal operand in RGETF: cdr is {:?}", cdr.tag()));
+                        };
+                    }
                 }
-                if let Some((v, tail)) = found {
-                    self.state.tos = Word::new(CdrCode::Next, v.tag(), v.data());
-                    bus.write_word(self.state.sp, self.state.tos);
-                    self.push_stack(bus, Word::new(CdrCode::Next, tail.tag(), tail.data()));
-                } else {
-                    self.state.tos = Word::new(CdrCode::Next, DataType::Nil, 0);
-                    bus.write_word(self.state.sp, self.state.tos);
-                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::Nil, 0));
-                }
+                self.sync_registers_from_state();
             }
 
             op::UNIFY => {
@@ -1925,6 +2291,87 @@ impl IvoryCpu {
                     }
                 }
                 self.registers.write(reg::BAR0, Word::new(CdrCode::Next, DataType::Locative, self.binding_stack_pointer.as_u32()));
+                self.registers.write(reg::BINDING_STACK_POINTER, Word::new(CdrCode::Next, DataType::Locative, self.binding_stack_pointer.as_u32()));
+            }
+
+            op::CATCH_OPEN => {
+                let newpointer = self.state.sp;
+                let unwindprotect = (inst.offset & 1) != 0;
+
+                // Push cbp[1]: binding stack pointer (CDR = unwindprotect ? Nil : Next)
+                let bsp_cdr = if unwindprotect { CdrCode::Nil } else { CdrCode::Next };
+                self.push_stack(bus, Word::new(bsp_cdr, DataType::Locative, self.binding_stack_pointer.as_u32()));
+
+                // Push cbp[2]: previous catch block pointer
+                // prev_flags = (extra_arg << 1) | cleanup_catch
+                let extra_arg = (self.state.control >> 8) & 1;
+                let cleanup_catch = (self.state.control >> 26) & 1;
+                let prev_flags = ((extra_arg << 1) | cleanup_catch) as u8;
+                let old_cbp = self.registers.read(reg::CATCH_BLOCK_POINTER).unwrap_or(Word::new(CdrCode::Next, DataType::Nil, 0));
+                self.push_stack(bus, Word::new(CdrCode::from_bits(prev_flags), old_cbp.tag(), old_cbp.data()));
+
+                // If not unwind-protect, push cbp[3]: continuation
+                if !unwindprotect {
+                    let cont = self.registers.read(reg::CONTINUATION).unwrap_or(Word::new(CdrCode::Next, DataType::EvenPc, 0));
+                    let dest_cdr = (inst.offset >> 6) & 0x3;
+                    self.push_stack(bus, Word::new(CdrCode::from_bits(dest_cdr), cont.tag(), cont.data()));
+                }
+
+                // Update CatchBlockPointer
+                self.registers.write(reg::CATCH_BLOCK_POINTER, Word::new(CdrCode::Next, DataType::Locative, newpointer.as_u32()));
+
+                // Set ControlCleanupCatch (bit 26)
+                self.state.control |= 1 << 26;
+                self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, self.state.control));
+                self.sync_registers_from_state();
+            }
+
+            op::CATCH_CLOSE => {
+                let cbp_word = self.registers.read(reg::CATCH_BLOCK_POINTER).unwrap_or(Word::new(CdrCode::Next, DataType::Nil, 0));
+                let cbp_addr = Address(cbp_word.data());
+                let cbp0 = bus.read_word(cbp_addr);
+                let cbp1 = bus.read_word(cbp_addr + 1);
+                let cbp2 = bus.read_word(cbp_addr + 2);
+
+                // Restore binding stack if needed
+                let target_bsp = cbp1.data();
+                while self.binding_stack_pointer.as_u32() > target_bsp && self.binding_stack_pointer.as_u32() >= 2 {
+                    let old_val = bus.read_word(self.binding_stack_pointer);
+                    let loc = bus.read_word(self.binding_stack_pointer - 1);
+                    bus.write_word(Address(loc.data()), old_val);
+                    self.binding_stack_pointer = self.binding_stack_pointer - 2;
+                }
+                self.registers.write(reg::BAR0, Word::new(CdrCode::Next, DataType::Locative, self.binding_stack_pointer.as_u32()));
+                self.registers.write(reg::BINDING_STACK_POINTER, Word::new(CdrCode::Next, DataType::Locative, self.binding_stack_pointer.as_u32()));
+
+                // Restore ExtraArgument (bit 8) and CleanupCatch (bit 26) from cbp[2].cdr()
+                let cbp2_cdr = cbp2.cdr().as_bits();
+                let extra_arg = (cbp2_cdr >> 1) & 1;
+                let cleanup_catch = cbp2_cdr & 1;
+
+                self.state.control = (self.state.control & !(1 << 8)) | ((extra_arg as u32) << 8);
+                self.state.control = (self.state.control & !(1 << 26)) | ((cleanup_catch as u32) << 26);
+                self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, self.state.control));
+
+                // Restore CatchBlockPointer to cbp[2] with CDR Next
+                self.registers.write(reg::CATCH_BLOCK_POINTER, cbp2.with_cdr(CdrCode::Next));
+
+                // Check unwind-protect: bit 0 of cbp[1].cdr()
+                let unwindprotect = (cbp1.cdr().as_bits() & 1) != 0;
+                if unwindprotect {
+                    let next_pc = self.state.pc;
+                    let cleanup_in_progress = (self.state.control >> 23) & 1;
+                    let ret_cdr = CdrCode::from_bits(2 | (cleanup_in_progress as u8));
+                    let next_pc_tag = if next_pc.phase == Phase::Odd { DataType::OddPc } else { DataType::EvenPc };
+                    self.push_stack(bus, Word::new(ret_cdr, next_pc_tag, next_pc.address.as_u32()));
+
+                    self.state.control |= 1 << 23; // ControlCleanupInProgress = 1
+                    self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, self.state.control));
+
+                    let target_phase = if cbp0.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
+                    self.state.pc = Pc::new(Address(cbp0.data()), target_phase);
+                }
+                self.sync_registers_from_state();
             }
 
             op::EPHEMERALP => {
@@ -2032,6 +2479,7 @@ impl IvoryCpu {
                     };
 
                     self.state.sp = Address(self.state.fp.as_u32().saturating_sub(1));
+                    self.state.tos = bus.read_word(self.state.sp);
                     self.state.fp = caller_fp;
                     self.state.lp = self.state.fp + arg_size;
                     self.state.control = control_register.data();
@@ -2072,8 +2520,8 @@ impl IvoryCpu {
                 for _ in 0..count {
                     vals.push(self.pop_stack(bus));
                 }
-                let val_disp = (self.state.control >> 18) & 0x3;
-                if self.state.fp.as_u32() > 0 {
+                while self.state.fp.as_u32() > 0 {
+                    let val_disp = (self.state.control >> 18) & 0x3;
                     let ret_cont = bus.read_word(self.state.fp);
                     let control_register = bus.read_word(self.state.fp + 1);
 
@@ -2096,37 +2544,45 @@ impl IvoryCpu {
                     };
 
                     self.state.sp = Address(self.state.fp.as_u32().saturating_sub(1));
+                    self.state.tos = bus.read_word(self.state.sp);
                     self.state.fp = caller_fp;
                     self.state.lp = self.state.fp + arg_size;
                     self.state.control = control_register.data();
                     self.registers.write(reg::CONTROL_REGISTER, control_register);
                     self.sync_registers_from_state();
-                }
-                match val_disp {
-                    0 => {
-                        // ValueDispositionEffect: Discard all values; caller SP remains at caller's initial SP.
+
+                    if val_disp == 2 {
+                        // ValueDispositionReturn: Tail-call return. Unwind caller frame as well.
+                        continue;
                     }
-                    1 => {
-                        // ValueDispositionValue: If N > 1, return ONLY primary value V0. If N == 0, push Nil.
-                        if count == 0 {
-                            self.push_stack(bus, Word::new(CdrCode::Next, DataType::Nil, 0));
-                        } else {
-                            let v0 = vals.into_iter().last().unwrap();
-                            self.push_stack(bus, Word::new(CdrCode::Next, v0.tag(), v0.data()));
+
+                    match val_disp {
+                        0 => {
+                            // ValueDispositionEffect: Discard all values; caller SP remains at caller's initial SP.
+                        }
+                        1 => {
+                            // ValueDispositionValue: If N > 1, return ONLY primary value V0. If N == 0, push Nil.
+                            if count == 0 {
+                                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Nil, 0));
+                            } else {
+                                let v0 = vals.last().unwrap();
+                                self.push_stack(bus, Word::new(CdrCode::Next, v0.tag(), v0.data()));
+                            }
+                        }
+                        3 => {
+                            // ValueDispositionMultiple: Push all N values (V0..VN-1) to caller stack, and THEN push Fixnum N to TOS.
+                            for v in vals.iter().rev() {
+                                self.push_stack(bus, Word::new(CdrCode::Next, v.tag(), v.data()));
+                            }
+                            self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, count as u32));
+                        }
+                        _ => {
+                            for v in vals.iter().rev() {
+                                self.push_stack(bus, *v);
+                            }
                         }
                     }
-                    3 => {
-                        // ValueDispositionMultiple: Push all N values (V0..VN-1) to caller stack, and THEN push Fixnum N to TOS.
-                        for v in vals.into_iter().rev() {
-                            self.push_stack(bus, Word::new(CdrCode::Next, v.tag(), v.data()));
-                        }
-                        self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, count as u32));
-                    }
-                    _ => {
-                        for v in vals.into_iter().rev() {
-                            self.push_stack(bus, v);
-                        }
-                    }
+                    break;
                 }
             }
 
@@ -2343,7 +2799,7 @@ impl IvoryCpu {
                         return Err(format!("Subscript bounds error: index {} >= length {}", index, length));
                     }
                     if packing == 0 {
-                        let elem_addr = Address(array_word.data() + 1 + index);
+                        let elem_addr = Self::resolve_target_address(array_word.data().wrapping_add(1).wrapping_add(index));
                         let elem = bus.read_word(elem_addr);
                         self.push_stack(bus, elem);
                     } else {
@@ -2351,7 +2807,7 @@ impl IvoryCpu {
                         let elem_size = 32 >> packing;
                         let shift = (index & ((1 << packing) - 1)) * elem_size;
                         let mask = (1u32 << elem_size) - 1;
-                        let raw_word = bus.read_word(Address(array_word.data() + 1 + word_index)).data();
+                        let raw_word = bus.read_word(Self::resolve_target_address(array_word.data().wrapping_add(1).wrapping_add(word_index))).data();
                         let raw_elem = (raw_word >> shift) & mask;
                         let elem_word = match elem_type {
                             1 => Word::new(CdrCode::Next, DataType::Character, raw_elem),
@@ -2368,7 +2824,7 @@ impl IvoryCpu {
                         self.push_stack(bus, elem_word);
                     }
                 } else if array_word.tag() == DataType::Locative {
-                    let elem_addr = Self::resolve_target_address(array_word.data() + index);
+                    let elem_addr = Self::resolve_target_address(array_word.data().wrapping_add(index));
                     let elem = bus.read_word(elem_addr);
                     self.push_stack(bus, elem);
                 } else {
@@ -2381,7 +2837,8 @@ impl IvoryCpu {
                 let array_word = self.pop_stack(bus);
                 let new_val = self.pop_stack(bus);
                 if array_word.tag() == DataType::Array || array_word.tag() == DataType::String {
-                    let header = bus.read_word(Address(array_word.data()));
+                    let phys_array = Self::resolve_target_address(array_word.data());
+                    let header = bus.read_word(phys_array);
                     if header.tag() != DataType::HeaderI {
                         return Err(format!("ASET_1 invalid array header: got {:?}", header.tag()));
                     }
@@ -2392,7 +2849,7 @@ impl IvoryCpu {
                         return Err(format!("Subscript bounds error: index {} >= length {}", index, length));
                     }
                     if packing == 0 {
-                        let elem_addr = Address(array_word.data() + 1 + index);
+                        let elem_addr = Self::resolve_target_address(array_word.data().wrapping_add(1).wrapping_add(index));
                         bus.write_word(elem_addr, new_val);
                     } else {
                         let word_index = index >> packing;
@@ -2408,13 +2865,13 @@ impl IvoryCpu {
                         } else {
                             new_val.data() & mask
                         };
-                        let addr = Address(array_word.data() + 1 + word_index);
+                        let addr = Self::resolve_target_address(array_word.data().wrapping_add(1).wrapping_add(word_index));
                         let old_word = bus.read_word(addr);
                         let updated = (old_word.data() & !(mask << shift)) | ((val_bits & mask) << shift);
                         bus.write_word(addr, Word::new(old_word.cdr(), old_word.tag(), updated));
                     }
                 } else if array_word.tag() == DataType::Locative {
-                    let elem_addr = Self::resolve_target_address(array_word.data() + index);
+                    let elem_addr = Self::resolve_target_address(array_word.data().wrapping_add(index));
                     bus.write_word(elem_addr, new_val);
                 } else {
                     return Err(format!("ASET_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
