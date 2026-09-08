@@ -46,7 +46,7 @@ pub mod vme {
     pub const MERLIN_II_VME_COMM_AREA_WORDS: usize = 64 * 1024 - MERLIN_II_VME_SLAVE_TRIGGER_WORDS;       // 65,472 words
     pub const MERLIN_II_VME_COMM_AREA_BASE_OFFSET: usize = MERLIN_II_VME_SLAVE_BUFFER_BYTES - MERLIN_II_VME_COMM_AREA_BYTES - MERLIN_II_VME_SLAVE_TRIGGER_BYTES; // 0xC0000 = 786,432 bytes
     pub const MERLIN_II_VME_COMM_AREA_BASE_WORD_OFFSET: usize = MERLIN_II_VME_COMM_AREA_BASE_OFFSET / 4; // 196,608 words
-    pub const MERLIN_II_VME_SLAVE_TRIGGER_OFFSET: usize = MERLIN_II_VME_SLAVE_BUFFER_BYTES - MERLIN_II_VME_SLAVE_TRIGGER_BYTES; // 0xFFFC0 = 1,048,320 bytes
+    pub const MERLIN_II_VME_SLAVE_TRIGGER_OFFSET: usize = MERLIN_II_VME_SLAVE_BUFFER_BYTES - MERLIN_II_VME_SLAVE_TRIGGER_BYTES; // 0xFFF00 = 1,048,320 bytes
     pub const MERLIN_II_VME_MMAP_BYTES: usize = MERLIN_II_VME_COMM_AREA_BYTES + MERLIN_II_VME_SLAVE_TRIGGER_BYTES; // 262,144 bytes
 
     // Merlin-I / UX400S
@@ -64,6 +64,102 @@ pub mod vme {
     pub const MERLIN_VME_MAILBOX_SIZE: usize = 4;
     pub const MERLIN_VME_MAILBOX_RESET: u32 = 1;
     pub const MERLIN_VME_MAILBOX_INIT: u32 = 2;
+}
+
+/// VMEbus Contention Buffer structure layout matching Sun-UX `life.h` / `test.c` (lines 938-952).
+/// Located at `EmbCommArea.fep_buffer_start` in VME slave buffer memory.
+pub mod contention {
+    pub const HOST_FLAG: u32 = 0;       // Host test state: -1 = halted, 0 = running
+    pub const GUEST_FLAG: u32 = 1;      // Guest test state: -1 = halted, 0 = running/ready, 1 = normal exit, 2 = error
+    pub const GUEST_0: u32 = 2;         // Pattern word 0 to be written by guest
+    pub const GUEST_1: u32 = 3;
+    pub const GUEST_2: u32 = 4;
+    pub const GUEST_3: u32 = 5;
+    pub const SHARE_0: u32 = 6;         // Shared contention word 0
+    pub const SHARE_1: u32 = 7;
+    pub const SHARE_2: u32 = 8;
+    pub const SHARE_3: u32 = 9;
+    pub const HOST_0: u32 = 10;        // Pattern word 0 to be written by host
+    pub const HOST_1: u32 = 11;
+    pub const HOST_2: u32 = 12;
+    pub const HOST_3: u32 = 13;
+    pub const SEEN_0: u32 = 14;        // Miscompare diagnostic: unexpected word read in slot 0
+    pub const SEEN_1: u32 = 15;
+    pub const SEEN_2: u32 = 16;
+    pub const SEEN_3: u32 = 17;
+    pub const GUEST_PASSES: u32 = 18;  // Total guest contention passes completed
+    pub const HOST_VALUES: u32 = 19;   // Count of host values observed in share buffer
+    pub const TOTAL_WORDS: usize = 20; // 20 words = 80 bytes
+}
+
+/// Helper wrapper representing `struct contention_buffer` at a base address in `SystemBus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentionBuffer {
+    pub base: Address,
+}
+
+impl ContentionBuffer {
+    #[inline]
+    pub const fn new(base: Address) -> Self {
+        Self { base }
+    }
+
+    #[inline]
+    pub fn host_flag_addr(&self) -> Address { self.base + contention::HOST_FLAG }
+    #[inline]
+    pub fn guest_flag_addr(&self) -> Address { self.base + contention::GUEST_FLAG }
+    #[inline]
+    pub fn guest_word_addr(&self, i: usize) -> Address { self.base + contention::GUEST_0 + (i as u32) }
+    #[inline]
+    pub fn share_word_addr(&self, i: usize) -> Address { self.base + contention::SHARE_0 + (i as u32) }
+    #[inline]
+    pub fn host_word_addr(&self, i: usize) -> Address { self.base + contention::HOST_0 + (i as u32) }
+    #[inline]
+    pub fn seen_word_addr(&self, i: usize) -> Address { self.base + contention::SEEN_0 + (i as u32) }
+    #[inline]
+    pub fn guest_passes_addr(&self) -> Address { self.base + contention::GUEST_PASSES }
+    #[inline]
+    pub fn host_values_addr(&self) -> Address { self.base + contention::HOST_VALUES }
+
+    #[inline]
+    pub fn write_host_flag(&self, bus: &mut SystemBus, val: i32) {
+        bus.write_word(self.host_flag_addr(), Word::new(CdrCode::Next, DataType::Fixnum, val as u32));
+    }
+
+    #[inline]
+    pub fn read_host_flag(&self, bus: &SystemBus) -> i32 {
+        bus.read_word(self.host_flag_addr()).data() as i32
+    }
+
+    #[inline]
+    pub fn write_guest_flag(&self, bus: &mut SystemBus, val: i32) {
+        bus.write_word(self.guest_flag_addr(), Word::new(CdrCode::Next, DataType::Fixnum, val as u32));
+    }
+
+    #[inline]
+    pub fn read_guest_flag(&self, bus: &SystemBus) -> i32 {
+        bus.read_word(self.guest_flag_addr()).data() as i32
+    }
+
+    #[inline]
+    pub fn write_guest_passes(&self, bus: &mut SystemBus, val: u32) {
+        bus.write_word(self.guest_passes_addr(), Word::new(CdrCode::Next, DataType::Fixnum, val));
+    }
+
+    #[inline]
+    pub fn read_guest_passes(&self, bus: &SystemBus) -> u32 {
+        bus.read_word(self.guest_passes_addr()).data()
+    }
+
+    #[inline]
+    pub fn write_host_values(&self, bus: &mut SystemBus, val: u32) {
+        bus.write_word(self.host_values_addr(), Word::new(CdrCode::Next, DataType::Fixnum, val));
+    }
+
+    #[inline]
+    pub fn read_host_values(&self, bus: &SystemBus) -> u32 {
+        bus.read_word(self.host_values_addr()).data()
+    }
 }
 
 /// Slot offsets (in 32-bit words) from EMB_COMM_AREA_ADDRESS matching `docs/reference/macivory/substrate/embed.h`.

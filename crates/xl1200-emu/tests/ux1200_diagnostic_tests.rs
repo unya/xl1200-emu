@@ -18,9 +18,9 @@
 //!    and IFEP-Kernel boot stepping).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
+
 
 use ivory_core::address::Address;
 use ivory_core::cpu::{Pc, Phase};
@@ -122,7 +122,7 @@ fn test_comm_area_magic_identifier_and_version() {
     // 6. Number of slots is positive and within Ivory-visible range
     let num_slots = bus.read_word(comm_base + slot::NUMBER_OF_SLOTS).data();
     assert!(
-        num_slots >= 45 && num_slots <= 64,
+        (45..=64).contains(&num_slots),
         "Number of slots must cover Ivory-visible area (45..64), got {}",
         num_slots
     );
@@ -370,10 +370,10 @@ fn test_device_prom_reset_chunk_progression_and_monotonicity() {
     assert_eq!(ls.kernel_chunk_offset, 8192);
 
     // Verify first chunk data in FEP buffer
-    for i in 0..8192 {
+    for (i, &expected_word) in test_image.iter().enumerate().take(8192) {
         assert_eq!(
             bus.read_word(fep_buf_addr + (i as u32)),
-            test_image[i],
+            expected_word,
             "Chunk 0 word {} mismatch",
             i
         );
@@ -792,84 +792,279 @@ fn test_vme_slave_buffer_subword_transfers() {
 
 #[test]
 fn test_vme_contention_buffer_concurrent_handshake() {
-    // Modeled on ContentionTest in test.c:
-    // struct contention_buffer { long host_flag, guest_flag, guest_0..3, share_0..3, host_0..3, ... }
-    let host_flag = Arc::new(AtomicI32::new(-1));
-    let guest_flag = Arc::new(AtomicI32::new(-1));
-    let share = Arc::new([
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-    ]);
-    let stop = Arc::new(AtomicBool::new(false));
+    // Modeled directly on ContentionTest in test.c lines 938-1066:
+    // struct contention_buffer { long host_flag, guest_flag, guest_0..3, share_0..3, host_0..3, seen_0..3, guest_passes, host_values; }
+    // Mapped dynamically to EmbCommAreaPtr->fep_buffer_start in VME slave memory.
+    let mut initial_bus = SystemBus::new(RomImage::empty());
+    let _ls = LifeSupportManager::init(&mut initial_bus, HostPersonality::UX1200, None, None, None, 0);
 
-    let host_flag_g = host_flag.clone();
-    let guest_flag_g = guest_flag.clone();
-    let share_g = share.clone();
-    let stop_g = stop.clone();
+    let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+    let fep_buf_ptr = initial_bus.read_word(comm_base + slot::FEP_BUFFER_START).data();
+    let fep_buf_addr = comm_area::from_emb_ptr(fep_buf_ptr);
+    assert_eq!(
+        fep_buf_addr,
+        Address(LifeSupportManager::FEP_BUFFER_ADDR),
+        "fep_buffer_start must match LifeSupportManager::FEP_BUFFER_ADDR (0o001030000)"
+    );
 
-    // Spawn Guest thread (simulating Ivory coprocessor contention tester)
+    let cb = comm_area::ContentionBuffer::new(fep_buf_addr);
+
+    // Authentic test patterns from test.c (checkerboard vs inverse checkerboard)
+    let guest_pattern = [0x5555_5555u32, 0x3333_3333u32, 0x0F0F_0F0Fu32, 0x00FF_00FFu32];
+    let host_pattern = [0xAAAA_AAAAu32, 0xCCCC_CCCCu32, 0xF0F0_F0F0u32, 0xFF00_FF00u32];
+
+    // Initialize contention_buffer directly on SystemBus (test.c: LoadDiagnosticPROM & ContentionTest lines 958-995)
+    cb.write_host_flag(&mut initial_bus, -1);
+    cb.write_guest_flag(&mut initial_bus, -1);
+    for i in 0..4 {
+        initial_bus.write_word(cb.guest_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, guest_pattern[i]));
+        initial_bus.write_word(cb.host_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, host_pattern[i]));
+        initial_bus.write_word(cb.share_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+        initial_bus.write_word(cb.seen_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+    }
+    cb.write_guest_passes(&mut initial_bus, 0);
+    cb.write_host_values(&mut initial_bus, 0);
+
+    // Wrap SystemBus in Arc<Mutex<SystemBus>> to model concurrent VME bus arbitration
+    let bus = Arc::new(Mutex::new(initial_bus));
+
+    // Spawn Guest thread (simulating Ivory coprocessor running diagnostic PROM routine)
+    let bus_guest = bus.clone();
     let guest_handle = thread::spawn(move || {
-        let mut guest_passes = 0usize;
-        let guest_pattern = [0x5555_1111u32, 0x5555_2222u32, 0x5555_3333u32, 0x5555_4444u32];
-
-        // Signal ready
-        guest_flag_g.store(0, Ordering::SeqCst);
-
-        while !stop_g.load(Ordering::Relaxed) {
-            // Wait for host to write
-            if host_flag_g.load(Ordering::SeqCst) == 0 {
-                // Write guest pattern into share buffer
-                for i in 0..4 {
-                    share_g[i].store(guest_pattern[i], Ordering::SeqCst);
-                }
-                guest_passes += 1;
-                // Acknowledge pass
-                guest_flag_g.store(guest_passes as i32, Ordering::SeqCst);
+        // 1. Wait for host to signal start (host_flag == 0)
+        loop {
+            let hf = {
+                let b = bus_guest.lock().unwrap();
+                cb.read_host_flag(&b)
+            };
+            if hf == 0 {
+                break;
             }
             thread::yield_now();
         }
-        guest_passes
+
+        // 2. Read assigned pattern from buffer on SystemBus
+        let (my_pat, expected_host_pat) = {
+            let b = bus_guest.lock().unwrap();
+            let mut gp = [0u32; 4];
+            let mut hp = [0u32; 4];
+            for i in 0..4 {
+                gp[i] = b.read_word(cb.guest_word_addr(i)).data();
+                hp[i] = b.read_word(cb.host_word_addr(i)).data();
+            }
+            (gp, hp)
+        };
+
+        // 3. Acknowledge ready to start (guest_flag = 0)
+        {
+            let mut b = bus_guest.lock().unwrap();
+            cb.write_guest_flag(&mut b, 0);
+        }
+
+        let mut passes = 0u32;
+        let mut host_vals_seen = 0u32;
+
+        // 4. Contention loop while host_flag == 0
+        loop {
+            {
+                let mut b = bus_guest.lock().unwrap();
+                if cb.read_host_flag(&b) != 0 {
+                    break;
+                }
+
+                // Write guest pattern into share_0..3
+                for (i, &pat_word) in my_pat.iter().enumerate() {
+                    b.write_word(
+                        cb.share_word_addr(i),
+                        Word::new(CdrCode::Next, DataType::Fixnum, pat_word),
+                    );
+                }
+
+                // Read back share_0..3 and verify integrity
+                for i in 0..4 {
+                    let w = b.read_word(cb.share_word_addr(i));
+                    let val = w.data();
+                    if val == expected_host_pat[i] {
+                        host_vals_seen += 1;
+                    } else if val != my_pat[i] {
+                        // Miscompare detected: record seen value and set error flag
+                        b.write_word(
+                            cb.seen_word_addr(i),
+                            Word::new(CdrCode::Next, DataType::Fixnum, val),
+                        );
+                        cb.write_guest_flag(&mut b, 2); // 2 = error
+                        return passes;
+                    }
+                }
+
+                passes += 1;
+                cb.write_guest_passes(&mut b, passes);
+                cb.write_host_values(&mut b, host_vals_seen);
+            }
+            thread::yield_now();
+        }
+
+        // 5. Normal completion: signal finished (guest_flag = 1)
+        {
+            let mut b = bus_guest.lock().unwrap();
+            cb.write_guest_flag(&mut b, 1);
+        }
+        passes
     });
 
     // Host thread (simulating test-ivory runner)
-    let host_pattern = [0xAAAA_1111u32, 0xAAAA_2222u32, 0xAAAA_3333u32, 0xAAAA_4444u32];
-    // Wait for guest to initialize
-    while guest_flag.load(Ordering::SeqCst) == -1 {
+    // 1. Start the test by writing host_flag = 0 (test.c: line 1002)
+    {
+        let mut b = bus.lock().unwrap();
+        cb.write_host_flag(&mut b, 0);
+    }
+
+    // 2. Wait for guest to start and acknowledge (test.c: line 1004: while(cb->guest_flag);)
+    loop {
+        let gf = {
+            let b = bus.lock().unwrap();
+            cb.read_guest_flag(&b)
+        };
+        if gf == 0 {
+            break;
+        }
         thread::yield_now();
     }
 
-    let iterations = 500;
+    // 3. Contention iterations with bidirectional synchronization
+    let min_host_iterations = 200;
+    let min_guest_passes = 20;
+    let max_host_iterations = 20_000;
     let mut host_passes = 0;
-    for _ in 0..iterations {
-        // Write host pattern into share buffer
-        for i in 0..4 {
-            share[i].store(host_pattern[i], Ordering::SeqCst);
-        }
-        host_flag.store(0, Ordering::SeqCst);
 
-        // Read back share buffer — must either match host pattern or guest pattern
-        for i in 0..4 {
-            let val = share[i].load(Ordering::SeqCst);
-            let valid = (val == host_pattern[i])
-                || (val == [0x5555_1111u32, 0x5555_2222u32, 0x5555_3333u32, 0x5555_4444u32][i]);
-            assert!(
-                valid,
-                "Contention corruption in slot {}: read {:#010X}",
-                i, val
-            );
+    // Continue hammering until BOTH host has reached min_host_iterations AND guest has reached min_guest_passes
+    while (host_passes < min_host_iterations || {
+        let b = bus.lock().unwrap();
+        cb.read_guest_passes(&b) < min_guest_passes
+    }) && host_passes < max_host_iterations
+    {
+        {
+            let mut b = bus.lock().unwrap();
+            // Write host pattern into share_0..3
+            for (i, &pat_word) in host_pattern.iter().enumerate() {
+                b.write_word(
+                    cb.share_word_addr(i),
+                    Word::new(CdrCode::Next, DataType::Fixnum, pat_word),
+                );
+            }
+
+            // Read back and verify share buffer
+            for i in 0..4 {
+                let w = b.read_word(cb.share_word_addr(i));
+                assert_eq!(w.tag(), DataType::Fixnum, "Tag must remain Fixnum");
+                let val = w.data();
+                assert!(
+                    val == host_pattern[i] || val == guest_pattern[i],
+                    "Contention corruption in slot {}: read {:#010X}",
+                    i, val
+                );
+            }
         }
         host_passes += 1;
         thread::yield_now();
     }
 
-    stop.store(true, Ordering::SeqCst);
-    host_flag.store(-1, Ordering::SeqCst);
-    let guest_passes = guest_handle.join().unwrap();
+    // 4. Deterministic Synchronization check:
+    // Verify guest thread has executed at least min_guest_passes before initiating stop
+    let gp = {
+        let b = bus.lock().unwrap();
+        cb.read_guest_passes(&b)
+    };
+    assert!(
+        gp >= min_guest_passes,
+        "Guest must have executed at least {} passes (got {})",
+        min_guest_passes,
+        gp
+    );
 
-    assert!(host_passes >= iterations);
-    assert!(guest_passes > 0, "Guest must have executed contention passes");
+    // 5. Stop the guest by writing host_flag = -1 (test.c: line 1026: cb->host_flag = -1;)
+    {
+        let mut b = bus.lock().unwrap();
+        cb.write_host_flag(&mut b, -1);
+    }
+
+    // 6. Wait for guest to report completion (test.c: line 1028: while(!cb->guest_flag);)
+    loop {
+        let gf = {
+            let b = bus.lock().unwrap();
+            cb.read_guest_flag(&b)
+        };
+        if gf != 0 {
+            break;
+        }
+        thread::yield_now();
+    }
+
+    let guest_passes = guest_handle.join().expect("Guest thread panicked");
+
+    // 7. Verify final results from SystemBus memory
+    let b = bus.lock().unwrap();
+    assert_eq!(cb.read_host_flag(&b), -1, "Host flag must be -1 (stopped)");
+    assert_eq!(cb.read_guest_flag(&b), 1, "Guest flag must be 1 (normal completion)");
+    assert!(host_passes >= min_host_iterations, "Host must have completed all iterations");
+    assert!(guest_passes >= min_guest_passes, "Guest must have executed at least min_guest_passes");
+    assert_eq!(cb.read_guest_passes(&b), guest_passes, "Guest passes in bus RAM must match returned count");
+
+    for i in 0..4 {
+        assert_eq!(b.read_word(cb.seen_word_addr(i)).data(), 0, "Seen miscompare word {} must be 0", i);
+        let w = b.read_word(cb.share_word_addr(i));
+        assert_eq!(w.tag(), DataType::Fixnum, "Share word {} tag must be Fixnum", i);
+        let val = w.data();
+        assert!(val == host_pattern[i] || val == guest_pattern[i], "Share word {} must match host or guest pattern", i);
+    }
+}
+
+#[test]
+fn test_vme_contention_buffer_layout_and_offsets_in_fep_buffer() {
+    // Verify the authentic 20-word structure layout of struct contention_buffer
+    // in fep_buffer_start matching Sun-UX test.c lines 938-960.
+    let mut bus = SystemBus::new(RomImage::empty());
+    let _ls = LifeSupportManager::init(&mut bus, HostPersonality::UX1200, None, None, None, 0);
+
+    let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+    let fep_buf_ptr = bus.read_word(comm_base + slot::FEP_BUFFER_START).data();
+    let fep_buf_addr = comm_area::from_emb_ptr(fep_buf_ptr);
+    assert_eq!(fep_buf_addr, Address(LifeSupportManager::FEP_BUFFER_ADDR));
+
+    let cb = comm_area::ContentionBuffer::new(fep_buf_addr);
+
+    // Verify all 20 word addresses relative to fep_buffer_start
+    assert_eq!(cb.host_flag_addr(), fep_buf_addr + comm_area::contention::HOST_FLAG);
+    assert_eq!(cb.guest_flag_addr(), fep_buf_addr + comm_area::contention::GUEST_FLAG);
+    for i in 0..4 {
+        assert_eq!(cb.guest_word_addr(i), fep_buf_addr + comm_area::contention::GUEST_0 + (i as u32));
+        assert_eq!(cb.share_word_addr(i), fep_buf_addr + comm_area::contention::SHARE_0 + (i as u32));
+        assert_eq!(cb.host_word_addr(i), fep_buf_addr + comm_area::contention::HOST_0 + (i as u32));
+        assert_eq!(cb.seen_word_addr(i), fep_buf_addr + comm_area::contention::SEEN_0 + (i as u32));
+    }
+    assert_eq!(cb.guest_passes_addr(), fep_buf_addr + comm_area::contention::GUEST_PASSES);
+    assert_eq!(cb.host_values_addr(), fep_buf_addr + comm_area::contention::HOST_VALUES);
+    assert_eq!(comm_area::contention::TOTAL_WORDS, 20);
+
+    // Simulate LoadDiagnosticPROM() initialization:
+    cb.write_host_flag(&mut bus, -1);
+    cb.write_guest_flag(&mut bus, -1);
+
+    let guest_pattern = [0x5555_1111u32, 0x5555_2222u32, 0x5555_3333u32, 0x5555_4444u32];
+    let host_pattern = [0xAAAA_1111u32, 0xAAAA_2222u32, 0xAAAA_3333u32, 0xAAAA_4444u32];
+
+    for i in 0..4 {
+        bus.write_word(cb.guest_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, guest_pattern[i]));
+        bus.write_word(cb.host_word_addr(i), Word::new(CdrCode::Next, DataType::Fixnum, host_pattern[i]));
+    }
+
+    // Verify word values and isolation in fep_buffer_start
+    assert_eq!(cb.read_host_flag(&bus), -1);
+    assert_eq!(cb.read_guest_flag(&bus), -1);
+    for i in 0..4 {
+        assert_eq!(bus.read_word(cb.guest_word_addr(i)).data(), guest_pattern[i]);
+        assert_eq!(bus.read_word(cb.host_word_addr(i)).data(), host_pattern[i]);
+    }
 }
 
 #[test]
@@ -983,15 +1178,24 @@ fn test_vme_slave_trigger_area_and_cpu_wait_unblocking() {
     assert!(cpu.waiting_for_event, "CPU must be in waiting_for_event state");
     assert!(!cpu.interrupt_pending, "No interrupt should be pending yet");
 
-    // 2. Host asserts VME interrupt: sets signal bit in host_to_guest_signals and writes trigger area
+    // Stepping CPU while no signals are asserted burns idle cycles without unblocking
+    let cycle_before = cpu.state.cycle_count;
+    cpu.step(&mut bus).unwrap();
+    assert!(cpu.waiting_for_event, "CPU must remain in waiting_for_event state while signals == 0");
+    assert_eq!(cpu.state.cycle_count, cycle_before + 1, "Idle wait step increments cycle count");
+
+    // 2. Host asserts coprocessor signal in host_to_guest_signals.
+    // Architectural Note:
+    // In physical Sun-UX hardware (life.h / ivory_signal.c: EmbSendSignal()), the host driver
+    // sets ep->host_to_guest_signals in shared memory and then writes *ep->slave_trigger = 0
+    // at VME slave offset 0x000FFF00 to trip the hardware VIC068 gate array interrupt wire.
+    // In the emulator's memory-mapped coprocessor architecture (matching ORIGINAL_REQUEST.md R2),
+    // life-support signal synchronization and wait-state unblocking are authentically driven
+    // by asserting HOST_TO_GUEST_SIGNALS at comm_base + slot::HOST_TO_GUEST_SIGNALS.
     bus.write_word(
         comm_base + slot::HOST_TO_GUEST_SIGNALS,
         Word::new(CdrCode::Next, DataType::Fixnum, NetworkSignal),
     );
-
-    // Simulate write to slave trigger area (life.h: offset 0x000FFF00)
-    let trigger_addr = Address(0o001011000 + (vme::MERLIN_II_VME_SLAVE_TRIGGER_WORDS as u32));
-    bus.write_word(trigger_addr, Word::new(CdrCode::Next, DataType::Fixnum, 0));
 
     // 3. Executing WaitForEvent (%coprocessor-read 0o1211) senses pending signal and unblocks the CPU
     let wait_read = HalfwordInstruction::from_raw(((op::COPROCESSOR_READ as u32) << 10) | 0o1211);
@@ -1000,6 +1204,9 @@ fn test_vme_slave_trigger_area_and_cpu_wait_unblocking() {
     assert!(cpu.interrupt_pending, "CPU must have interrupt_pending set by signal");
     assert_eq!(cpu.state.tos.tag(), DataType::Symbol);
     assert_eq!(cpu.state.tos.data(), 0o001011005, "WaitForEvent returns symbol T");
+
+    // 4. Verify check_wait_unblock also detects pending signals
+    assert!(cpu.check_wait_unblock(&bus), "check_wait_unblock must report unblocked");
 }
 
 // ============================================================================

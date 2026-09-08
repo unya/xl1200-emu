@@ -27,11 +27,11 @@ Gate Result: **PASS**
 ## Gate — Milestone 2 (Iteration 1)
 | Agent | Role | Verdict | Source |
 |-------|------|---------|--------|
-| worker_ux_m2 | teamwork_preview_worker | IN_PROGRESS | pending |
-| reviewer_ux_m2_1 | teamwork_preview_reviewer | PENDING | pending |
-| reviewer_ux_m2_2 | teamwork_preview_reviewer | PENDING | pending |
-| challenger_ux_m2_1 | teamwork_preview_challenger | PENDING | pending |
-| challenger_ux_m2_2 | teamwork_preview_challenger | PENDING | pending |
-| auditor_ux_m2_1 | teamwork_preview_auditor | PENDING | pending |
+| worker_ux_m2 | teamwork_preview_worker | DONE (19 diagnostic tests passed) | handoff.md |
+| reviewer_ux_m2_1 | teamwork_preview_reviewer | REQUEST_CHANGES (flaky contention test & facade atomics) | handoff.md |
+| reviewer_ux_m2_2 | teamwork_preview_reviewer | APPROVE | handoff.md |
+| challenger_ux_m2_1 | teamwork_preview_challenger | APPROVE | handoff.md |
+| challenger_ux_m2_2 | teamwork_preview_challenger | APPROVE | handoff.md |
+| auditor_ux_m2_1 | teamwork_preview_auditor | CLEAN | handoff.md |
 
-Gate Result: **PENDING**
+Gate Result: **FAIL** (Reviewer 1 REQUEST_CHANGES: thread starvation race condition in test_vme_contention_buffer_concurrent_handshake and decoupled atomics facade)

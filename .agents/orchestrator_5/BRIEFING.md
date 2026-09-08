@@ -53,12 +53,21 @@ Implement authentic Symbolics UX1200 coprocessor boot in the Ivory emulator to a
 ## Team Roster
 | Agent | Type | Work Item | Status | Conv ID |
 |-------|------|-----------|--------|---------|
-| worker_ux_m2 | teamwork_preview_worker | Milestone 2 Diagnostic Harness | in-progress | a66eb81b-6ead-4374-9424-4ac9fdc150b6 |
+| worker_ux_m2 | teamwork_preview_worker | Milestone 2 Diagnostic Harness | completed | a66eb81b-6ead-4374-9424-4ac9fdc150b6 |
+| reviewer_ux_m2_1 | teamwork_preview_reviewer | M2 Reviewer 1 | completed (REQUEST_CHANGES) | 24073f8f-a00e-4b07-9c7f-cc48c55e4965 |
+| reviewer_ux_m2_2 | teamwork_preview_reviewer | M2 Reviewer 2 | completed (APPROVE) | f4be9418-e19f-4434-8b86-820104bf59c4 |
+| challenger_ux_m2_1 | teamwork_preview_challenger | M2 Challenger 1 | completed (APPROVE) | dd2ed817-9077-4b6e-b588-80078018c17b |
+| challenger_ux_m2_2 | teamwork_preview_challenger | M2 Challenger 2 | completed (APPROVE) | 6343a233-f320-4cdd-be06-c8cbab8dcbab |
+| auditor_ux_m2_1 | teamwork_preview_auditor | M2 Forensic Auditor | completed (CLEAN) | 0a51a1b7-dfcb-42ca-8645-c40baaeda4e4 |
+| explorer_ux_m2_r2_1 | teamwork_preview_explorer | M2 R2 Sync Explorer | completed | 0ee74855-68ee-4906-b491-37d4ed589018 |
+| explorer_ux_m2_r2_2 | teamwork_preview_explorer | M2 R2 Memory Explorer | completed | e23a9762-1e93-4e3a-86af-574cf092d361 |
+| explorer_ux_m2_r2_3 | teamwork_preview_explorer | M2 R2 Trigger Explorer | completed | 667caeaa-5351-40f4-915b-ac7579bb0d7a |
+| worker_ux_m2_r2 | teamwork_preview_worker | M2 R2 Remediation Worker | in-progress | 7e94e854-ee93-4a1e-af01-0447b4887659 |
 
 ## Succession Status
 - Succession required: no
-- Spawn count: 1 / 16 (Epoch 2)
-- Pending subagents: a66eb81b-6ead-4374-9424-4ac9fdc150b6
+- Spawn count: 10 / 16 (Epoch 2)
+- Pending subagents: 7e94e854-ee93-4a1e-af01-0447b4887659
 - Predecessor: none
 - Successor: not applicable
 
