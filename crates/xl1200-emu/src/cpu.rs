@@ -114,7 +114,13 @@ impl IvoryCpu {
             } else {
                 raw_data & 0x7_FFFF
             };
-            let target_addr = Address::BOOT_ROM_START + target_idx;
+            // For Solstice Device-PROM (18,464 words), the reset vector offset (0x8e40 = 36,416)
+            // is relative to the IFEP-Kernel base loaded above Device-PROM.
+            let target_addr = if bus.rom.word_count() == crate::life_support::LifeSupportManager::SOLSTICE_DEVICE_PROM_WORDS as usize {
+                Address::BOOT_ROM_START + (bus.rom.word_count() as u32) + target_idx
+            } else {
+                Address::BOOT_ROM_START + target_idx
+            };
             self.state.pc = Pc::new(target_addr, Phase::Even);
         } else {
             self.state.pc = Pc::RESET;
@@ -957,9 +963,16 @@ impl IvoryCpu {
             }
 
             op::FLOOR | op::CEILING | op::TRUNCATE | op::ROUND => {
-                let arg2 = self.read_operand(inst, bus);
+                let arg2 = match inst.mode {
+                    AddressingMode::Immediate => {
+                        // Truncate/Floor/Ceiling/Round immediate operands are signed per opdef.lisp
+                        Word::new(CdrCode::Next, DataType::Fixnum, (inst.offset as i8 as i32) as u32)
+                    }
+                    _ => self.read_operand(inst, bus),
+                };
                 let arg1 = self.pop_stack(bus);
-                if arg1.tag() != DataType::Fixnum || arg2.tag() != DataType::Fixnum {
+                let is_numeric = |t: DataType| matches!(t, DataType::Fixnum | DataType::SingleFloat | DataType::DoubleFloat);
+                if !is_numeric(arg1.tag()) || !is_numeric(arg2.tag()) {
                     return Err(format!("NumericTypeException: division operands must be Fixnum, got {:?} and {:?}", arg1.tag(), arg2.tag()));
                 }
                 let d1 = arg1.data() as i32;

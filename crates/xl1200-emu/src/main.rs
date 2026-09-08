@@ -67,7 +67,7 @@ struct Args {
     x11_display: Option<u32>,
 
     /// Number of instruction halfwords to step in batch mode (runs continuously if omitted)
-    #[arg(short = 's', long)]
+    #[arg(short = 's', long, alias = "step-count")]
     steps: Option<usize>,
 
     /// Drop into interactive debugger REPL if interrupted by Ctrl-C

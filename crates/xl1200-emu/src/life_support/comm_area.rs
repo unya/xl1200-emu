@@ -32,6 +32,40 @@ pub enum SystemType {
     VLM = 0o1016,         // Virtual Lisp Machine
 }
 
+/// VMEbus Slave Buffer and Control Architecture Constants for Sun-UX (Solstice UX1200S / UX400S).
+/// Maps directly to `genera-original/sun/sun-ux-support/src/life.h` and `test.c`.
+pub mod vme {
+    // Merlin-II / UX1200S (Solstice)
+    pub const MERLIN_II_VME_SLAVE_BUFFER_BASE: u32 = 0xFAC0_0000;
+    pub const MERLIN_II_VME_MAILBOX_ADDRESS: u32 = 0xFAD0_0000;
+    pub const MERLIN_II_VME_SLAVE_BUFFER_BYTES: usize = 256 * 1024 * 4; // 1 MiB (1,048,576 bytes)
+    pub const MERLIN_II_VME_SLAVE_BUFFER_WORDS: usize = 256 * 1024;     // 262,144 words
+    pub const MERLIN_II_VME_SLAVE_TRIGGER_BYTES: usize = 64 * 4;         // 256 bytes
+    pub const MERLIN_II_VME_SLAVE_TRIGGER_WORDS: usize = 64;             // 64 words
+    pub const MERLIN_II_VME_COMM_AREA_BYTES: usize = (64 * 1024 * 4) - MERLIN_II_VME_SLAVE_TRIGGER_BYTES; // 261,888 bytes
+    pub const MERLIN_II_VME_COMM_AREA_WORDS: usize = 64 * 1024 - MERLIN_II_VME_SLAVE_TRIGGER_WORDS;       // 65,472 words
+    pub const MERLIN_II_VME_COMM_AREA_BASE_OFFSET: usize = MERLIN_II_VME_SLAVE_BUFFER_BYTES - MERLIN_II_VME_COMM_AREA_BYTES - MERLIN_II_VME_SLAVE_TRIGGER_BYTES; // 0xC0000 = 786,432 bytes
+    pub const MERLIN_II_VME_COMM_AREA_BASE_WORD_OFFSET: usize = MERLIN_II_VME_COMM_AREA_BASE_OFFSET / 4; // 196,608 words
+    pub const MERLIN_II_VME_SLAVE_TRIGGER_OFFSET: usize = MERLIN_II_VME_SLAVE_BUFFER_BYTES - MERLIN_II_VME_SLAVE_TRIGGER_BYTES; // 0xFFFC0 = 1,048,320 bytes
+    pub const MERLIN_II_VME_MMAP_BYTES: usize = MERLIN_II_VME_COMM_AREA_BYTES + MERLIN_II_VME_SLAVE_TRIGGER_BYTES; // 262,144 bytes
+
+    // Merlin-I / UX400S
+    pub const MERLIN_VME_SLAVE_BUFFER_BASE: u32 = 0xFADC_0000;
+    pub const MERLIN_VME_MAILBOX_ADDRESS: u32 = 0xFADE_0000;
+    pub const MERLIN_VME_SLAVE_BUFFER_BYTES: usize = 32 * 1024 * 4;  // 128 KiB (131,072 bytes)
+    pub const MERLIN_VME_SLAVE_BUFFER_WORDS: usize = 32 * 1024;      // 32,768 words
+    pub const MERLIN_VME_SLAVE_TRIGGER_BYTES: usize = 64 * 4;        // 256 bytes
+    pub const MERLIN_VME_COMM_AREA_BYTES: usize = (16 * 1024 * 4) - MERLIN_VME_SLAVE_TRIGGER_BYTES; // 65,280 bytes
+    pub const MERLIN_VME_COMM_AREA_WORDS: usize = 16 * 1024 - 64;    // 16,320 words
+    pub const MERLIN_VME_COMM_AREA_BASE_OFFSET: usize = 0x10000;     // 65,536 bytes
+    pub const MERLIN_VME_COMM_AREA_BASE_WORD_OFFSET: usize = 0x4000; // 16,384 words
+
+    // Mailbox commands
+    pub const MERLIN_VME_MAILBOX_SIZE: usize = 4;
+    pub const MERLIN_VME_MAILBOX_RESET: u32 = 1;
+    pub const MERLIN_VME_MAILBOX_INIT: u32 = 2;
+}
+
 /// Slot offsets (in 32-bit words) from EMB_COMM_AREA_ADDRESS matching `docs/reference/macivory/substrate/embed.h`.
 pub mod slot {
     pub const IDENTIFIER: u32 = 0;
@@ -282,7 +316,49 @@ impl FepCommStatus {
             lisp_is_loaded: (val & (1 << 11)) != 0,
         }
     }
+
+    pub fn is_halted(&self) -> bool {
+        self.status == FEPStatus::Halted
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.status == FEPStatus::Running
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.status == FEPStatus::Idle
+    }
+
+    /// True if FEP is actively running at command prompt and ready for input
+    pub fn is_prompt_ready(&self) -> bool {
+        self.status == FEPStatus::Running && !self.busy && !self.error
+    }
 }
+
+/// Bit position and mask definitions for `fepstat` word (Slot 39).
+/// Matches `genera-original/sun/sun-ux-support/src/embed.h`.
+pub mod fepstat {
+    /// LSB-0 bit positions (standard Little-Endian bit indices)
+    pub const CURSOR_BIT: u32 = 8;
+    pub const BUSY_BIT: u32 = 9;
+    pub const ERROR_BIT: u32 = 10;
+    pub const LISP_IS_LOADED_BIT: u32 = 11;
+
+    /// Bitmasks in 32-bit fepstat word
+    pub const STATUS_MASK: u32 = 0x0000_00FF;
+    pub const CURSOR_MASK: u32 = 1 << CURSOR_BIT;        // 0x0000_0100
+    pub const BUSY_MASK: u32 = 1 << BUSY_BIT;            // 0x0000_0200
+    pub const ERROR_MASK: u32 = 1 << ERROR_BIT;          // 0x0000_0400
+    pub const LISP_IS_LOADED_MASK: u32 = 1 << LISP_IS_LOADED_BIT; // 0x0000_0800
+
+    /// Big-Endian bit numbers (MSB = 0) matching Motorola/Sun C struct bitfields:
+    /// struct { int pad:20, lisp_is_loaded:1, error:1, busy:1, cursor:1, status:8; }
+    pub const MSB_LISP_IS_LOADED_BIT: u32 = 20; // 31 - 11 = 20
+    pub const MSB_ERROR_BIT: u32 = 21;          // 31 - 10 = 21
+    pub const MSB_BUSY_BIT: u32 = 22;           // 31 - 9 = 22
+    pub const MSB_CURSOR_BIT: u32 = 23;         // 31 - 8 = 23
+}
+
 
 /// Null pointer representation in communication area (word offset -1).
 pub const NULL_EMB_PTR: u32 = 0xFFFF_FFFF;

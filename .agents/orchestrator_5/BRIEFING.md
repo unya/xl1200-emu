@@ -25,13 +25,13 @@ Implement authentic Symbolics UX1200 coprocessor boot in the Ivory emulator to a
 4. **Succession**:
    - Self-succeed at 16 spawns: write handoff.md, cancel crons, spawn successor
 - **Work items**:
-  1. Survey & Architecture Mapping [pending]
-  2. Milestone 1: UX1200 Firmware Loading & Life Support [pending]
-  3. Milestone 2: FEP Diagnostic & Status Probing Harness [pending]
+  1. Survey & Architecture Mapping [done]
+  2. Milestone 1: UX1200 Firmware Loading & Life Support [done]
+  3. Milestone 2: FEP Diagnostic & Status Probing Harness [in-progress]
   4. Milestone 3: Autoboot Cold Load Command Execution [pending]
   5. Milestone 4: Interactive Terminal Streaming & Acceptance Suite [pending]
-- **Current phase**: Survey & Architecture Mapping
-- **Current focus**: Surveying existing codebase and references
+- **Current phase**: Milestone 2: FEP Diagnostic & Status Probing Harness
+- **Current focus**: Milestone 2 Implementation & Test Suite
 
 ## 🔒 Key Constraints
 - NEVER write, modify, or create source code files directly (DISPATCH-ONLY orchestrator).
@@ -44,34 +44,26 @@ Implement authentic Symbolics UX1200 coprocessor boot in the Ivory emulator to a
 
 ## Current Parent
 - Conversation ID: fd556ef7-9bed-4203-8493-ec215360ee1f
-- Updated: 2026-09-08T11:03:01Z
+- Updated: 2026-09-08T12:15:30Z
 
 ## Key Decisions Made
-- Project pattern selected for multi-milestone development of UX1200 coprocessor boot and FEP interaction.
-- Decomposed into 4 sequential milestones per user specifications and priority phases.
+- Milestone 1 passed gate with organic reset vector dispatch to 0o777553140, DoubleFloat TRUNCATE support, and unconditional life-support reset clearing.
+- Transitioning to Milestone 2: FEP Diagnostic & Status Probing Harness (modeled on test.c / test-ivory).
 
 ## Team Roster
 | Agent | Type | Work Item | Status | Conv ID |
 |-------|------|-----------|--------|---------|
-| survey_ux_spec_miner | teamwork_preview_spec_miner | Sun-UX Spec Mining (boot.c, test.c, etc.) | completed | cf3b7dc8-4e95-47c0-aa64-60506682ff98 |
-| survey_ux_prom_loader | teamwork_preview_explorer | Solstice PROM & Loader Exploration | completed | c86f9cfe-4ff7-486a-968f-16a4068f3acd |
-| survey_ux_emu_life_support | teamwork_preview_explorer | Life Support & Cold Load Infrastructure | completed | 8a72fe4f-54eb-4768-8503-f59a712460c1 |
-| worker_ux_m1 | teamwork_preview_worker | Milestone 1 Implementation | completed | ffa4b442-7caa-4e2a-83e3-4f3594b3fe82 |
-| reviewer_ux_m1_1 | teamwork_preview_reviewer | M1 Reviewer 1 | in-progress | fc4dc98a-a227-496f-b64e-38123a630823 |
-| reviewer_ux_m1_2 | teamwork_preview_reviewer | M1 Reviewer 2 | in-progress | cd5fe7d0-d0dc-4645-91f9-1721418e515d |
-| challenger_ux_m1_1 | teamwork_preview_challenger | M1 Challenger 1 | in-progress | 232bc8ac-b618-48c4-b43c-437134089502 |
-| challenger_ux_m1_2 | teamwork_preview_challenger | M1 Challenger 2 | in-progress | 45f7760e-34ab-4e35-8de5-9f8afb5ab677 |
-| auditor_ux_m1_1 | teamwork_preview_auditor | M1 Forensic Auditor | in-progress | 6eebdad7-259c-4e45-8fdb-1dd8b0bca1e3 |
+| worker_ux_m2 | teamwork_preview_worker | Milestone 2 Diagnostic Harness | in-progress | a66eb81b-6ead-4374-9424-4ac9fdc150b6 |
 
 ## Succession Status
 - Succession required: no
-- Spawn count: 9 / 16
-- Pending subagents: fc4dc98a-a227-496f-b64e-38123a630823, cd5fe7d0-d0dc-4645-91f9-1721418e515d, 232bc8ac-b618-48c4-b43c-437134089502, 45f7760e-34ab-4e35-8de5-9f8afb5ab677, 6eebdad7-259c-4e45-8fdb-1dd8b0bca1e3
+- Spawn count: 1 / 16 (Epoch 2)
+- Pending subagents: a66eb81b-6ead-4374-9424-4ac9fdc150b6
 - Predecessor: none
-- Successor: not yet spawned
+- Successor: not applicable
 
 ## Active Timers
-- Heartbeat cron: bf391ea3-ffb9-4ec1-8b42-2478354ff5d2/task-14
+- Heartbeat cron: bf391ea3-ffb9-4ec1-8b42-2478354ff5d2/task-272
 - Safety timer: none
 
 ## Artifact Index

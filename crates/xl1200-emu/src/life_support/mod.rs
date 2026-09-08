@@ -325,6 +325,10 @@ impl LifeSupportManager {
 
                     // Acknowledge by writing 0 to reset_request
                     bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+                } else if self.personality == HostPersonality::UX1200 {
+                    // Under Sun-UX (ivory_life.c:235-247), host unconditionally acknowledges reset_request
+                    // even when no kernel words are present.
+                    bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, 0));
                 }
             }
             ResetRequest::FEPReset => {
@@ -372,6 +376,65 @@ impl LifeSupportManager {
         self.network.poll(bus);
         self.scsi.poll(bus);
         self.command.poll(bus);
+    }
+
+    /// Read the decoded FEP communication status from shared memory (slot 39).
+    pub fn read_fep_status(&self, bus: &SystemBus) -> FepCommStatus {
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        let word_val = bus.read_word(comm_base + slot::FEP_STATUS).data();
+        FepCommStatus::from_u32(word_val)
+    }
+
+    /// Write the FEP communication status into shared memory (slot 39).
+    pub fn write_fep_status(&self, bus: &mut SystemBus, status: FepCommStatus) {
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        bus.write_word(
+            comm_base + slot::FEP_STATUS,
+            Word::new(CdrCode::Next, DataType::Fixnum, status.to_u32()),
+        );
+    }
+
+    /// Read the device PROM reset request count from shared memory (slot 195).
+    pub fn read_device_prom_reset_request_count(&self, bus: &SystemBus) -> u32 {
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        bus.read_word(comm_base + slot::DEVICE_PROM_RESET_REQUEST_COUNT).data()
+    }
+
+    /// Set the device PROM reset request count in shared memory (slot 195).
+    pub fn set_device_prom_reset_request_count(&self, bus: &mut SystemBus, count: u32) {
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        bus.write_word(
+            comm_base + slot::DEVICE_PROM_RESET_REQUEST_COUNT,
+            Word::new(CdrCode::Next, DataType::Fixnum, count),
+        );
+    }
+
+    /// Pulse the VME mailbox register (simulating host IVORYINIT or IVORYRESET ioctl).
+    pub fn pulse_mailbox(&mut self, bus: &mut SystemBus, command: u32) {
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        match command {
+            comm_area::vme::MERLIN_VME_MAILBOX_INIT => {
+                bus.write_word(
+                    comm_base + slot::RESET_REQUEST,
+                    Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::BootReset as u32),
+                );
+                bus.write_word(
+                    comm_base + slot::FEP_STATUS,
+                    Word::new(CdrCode::Next, DataType::Fixnum, FepCommStatus::new(FEPStatus::Halted).to_u32()),
+                );
+                bus.write_word(
+                    comm_base + slot::GUEST_STATUS,
+                    Word::new(CdrCode::Next, DataType::Fixnum, GuestStatus::Initializing as u32),
+                );
+            }
+            comm_area::vme::MERLIN_VME_MAILBOX_RESET => {
+                bus.write_word(
+                    comm_base + slot::RESET_REQUEST,
+                    Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::FEPReset as u32),
+                );
+            }
+            _ => {}
+        }
     }
 }
 
@@ -794,5 +857,27 @@ mod tests {
         // Verify that MacIvory kernel start (0o777441340) is inside Device PROM and NOT overwritten
         let mac_k_start = Address(LifeSupportManager::KERNEL_RAM_START);
         assert_eq!(bus.read_word(mac_k_start).data(), 0); // Still 0 from PROM
+    }
+
+    #[test]
+    fn test_device_prom_reset_request_unconditional_ack_when_kernel_empty() {
+        let mut bus = SystemBus::new(RomImage::empty());
+        let mut ls = LifeSupportManager::init(&mut bus, HostPersonality::UX1200, None, None, None, 0);
+        // Do NOT populate ls.kernel_rom_words (it is empty)
+        assert!(ls.kernel_rom_words.is_empty());
+        let comm_base = Address(EMB_COMM_AREA_ADDRESS);
+        let count_addr = comm_base + slot::DEVICE_PROM_RESET_REQUEST_COUNT;
+
+        // BootReset request increments count to 1 and clears reset_request to 0 even with empty kernel
+        bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::BootReset as u32));
+        ls.poll(&mut bus);
+        assert_eq!(bus.read_word(count_addr).data(), 1);
+        assert_eq!(bus.read_word(comm_base + slot::RESET_REQUEST).data(), 0);
+
+        // DevicePROMReset request increments count to 2 and clears reset_request to 0 even with empty kernel
+        bus.write_word(comm_base + slot::RESET_REQUEST, Word::new(CdrCode::Next, DataType::Fixnum, ResetRequest::DevicePROMReset as u32));
+        ls.poll(&mut bus);
+        assert_eq!(bus.read_word(count_addr).data(), 2);
+        assert_eq!(bus.read_word(comm_base + slot::RESET_REQUEST).data(), 0);
     }
 }

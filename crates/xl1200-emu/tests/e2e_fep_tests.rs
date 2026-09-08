@@ -849,19 +849,17 @@ fn test_tier4_ux1200_authentic_reset_vector_dispatch_and_kernel_stepping() {
     dbg.life_support = Some(ls);
 
     // Verify initial CPU state matches authentic Solstice reset vector
-    assert_eq!(dbg.cpu.state.pc.address, Address(0o777507100));
+    assert_eq!(dbg.cpu.state.pc.address, Address(0o777553140));
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
     assert!(!dbg.cpu.state.halted);
 
-
-    // Verify UX1200 table in IFEP-Kernel at 0o777553140 (word 36,416)
-    dbg.cpu.state.pc = Pc::new(Address(0o777553140), Phase::Even);
-    for cycle in 1..=8 {
+    // Step directly from the initial PC (UX1200 table in IFEP-Kernel at 0o777553140, word 36,416)
+    for cycle in 1..=10 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok(), "Cycle {} execution failed: {:?}", cycle, step_res.err());
     }
 
-    assert_eq!(dbg.cpu.state.cycle_count, 8);
+    assert_eq!(dbg.cpu.state.cycle_count, 10);
     assert_ne!(dbg.cpu.state.pc.address, Address(0o777553140));
     assert!(!dbg.cpu.state.halted, "CPU must not halt during authentic Solstice kernel table stepping");
 

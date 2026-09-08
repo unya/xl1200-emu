@@ -11,3 +11,27 @@
 | auditor_ux_m1_1 | teamwork_preview_auditor | CLEAN | handoff.md |
 
 Gate Result: **FAIL** (Reviewers and Challengers reject test facade PC override and cycle 0 crash on authentic reset vector)
+
+## Gate — Milestone 1 (Iteration 2)
+| Agent | Role | Verdict | Source |
+|-------|------|---------|--------|
+| worker_ux_m1_r2 | teamwork_preview_worker | DONE (build & tests passed) | handoff.md |
+| reviewer_ux_m1_r2_1 | teamwork_preview_reviewer | APPROVE | handoff.md |
+| reviewer_ux_m1_r2_2 | teamwork_preview_reviewer | APPROVE | handoff.md |
+| challenger_ux_m1_r2_1 | teamwork_preview_challenger | APPROVE | handoff.md |
+| challenger_ux_m1_r2_2 | teamwork_preview_challenger | APPROVE | handoff.md |
+| auditor_ux_m1_r2_1 | teamwork_preview_auditor | CLEAN | handoff.md |
+
+Gate Result: **PASS**
+
+## Gate — Milestone 2 (Iteration 1)
+| Agent | Role | Verdict | Source |
+|-------|------|---------|--------|
+| worker_ux_m2 | teamwork_preview_worker | IN_PROGRESS | pending |
+| reviewer_ux_m2_1 | teamwork_preview_reviewer | PENDING | pending |
+| reviewer_ux_m2_2 | teamwork_preview_reviewer | PENDING | pending |
+| challenger_ux_m2_1 | teamwork_preview_challenger | PENDING | pending |
+| challenger_ux_m2_2 | teamwork_preview_challenger | PENDING | pending |
+| auditor_ux_m2_1 | teamwork_preview_auditor | PENDING | pending |
+
+Gate Result: **PENDING**

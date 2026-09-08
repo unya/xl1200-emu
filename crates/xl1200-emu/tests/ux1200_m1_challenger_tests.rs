@@ -209,18 +209,25 @@ fn challenge_reset_vector_dispatch_and_stepping_at_reset_pc() {
     let mut dbg = Debugger::new(bus);
     dbg.life_support = Some(ls);
 
-    // Initial PC set by reset_with_bus from solstice-device.prom reset vector
-    assert_eq!(dbg.cpu.state.pc.address, Address(0o777507100));
+    // Initial PC set organically by reset_with_bus to authentic Solstice UX1200 table in IFEP-Kernel
+    assert_eq!(dbg.cpu.state.pc.address, Address(0o777553140));
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
     assert!(!dbg.cpu.state.halted);
 
-    // Empirical Challenge: Step from 0o777507100 as dispatched by reset_with_bus.
-    // Observation: Word at 0o777507100 is Kernel[17952], which has data 0x00261bfe (Truncate IMM[0xfe]).
-    // Because stack is uninitialized at reset, Truncate pops Null and raises NumericTypeException.
-    let step_res = dbg.step_instruction();
-    println!("Step result from 0o777507100: {:?}", step_res);
-    // Document exact behavior observed
-    assert!(step_res.is_err(), "Stepping from 0o777507100 must fail because Kernel[17952] is a CCA header decoding as Truncate on empty stack");
+    // Step from authentic reset PC (10 cycles through Truncate)
+    for cycle in 1..=10 {
+        let step_res = dbg.step_instruction();
+        assert!(step_res.is_ok(), "Cycle {} from authentic reset PC failed: {:?}", cycle, step_res.err());
+    }
+    assert_eq!(dbg.cpu.state.cycle_count, 10);
+    assert!(!dbg.cpu.state.halted);
+
+    // Also verify that un-relocated address 0o777507100 (Kernel[17952]) would fail if entered on empty stack
+    let mut dbg_cca = Debugger::new(SystemBus::new(RomImage::from_dump_file(&prom_path).unwrap()));
+    dbg_cca.life_support = Some(LifeSupportManager::init(&mut dbg_cca.bus, HostPersonality::UX1200, Some(&kernel_path), None, None, 0));
+    dbg_cca.cpu.state.pc = Pc::new(Address(0o777507100), Phase::Even);
+    let step_res = dbg_cca.step_instruction();
+    assert!(step_res.is_err(), "Stepping from 0o777507100 on empty stack must fail");
     let err_msg = step_res.unwrap_err();
     assert!(err_msg.contains("NumericTypeException: division operands must be Fixnum"), "Unexpected error: {}", err_msg);
 }
