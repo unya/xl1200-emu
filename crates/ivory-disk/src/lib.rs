@@ -3,12 +3,14 @@
 pub mod block;
 pub mod dir;
 pub mod error;
+pub mod fepfs;
 pub mod fs;
 pub mod geometry;
 pub mod kernel;
 pub mod label;
 pub mod verify;
 
+pub use fepfs::{FepExtent, FepdEntry, FepfBlock, Fepfs, FepfsError, FepfsFileInfo, LablBlock};
 pub use block::{FepBlock, FepBlockHeader, BLOCK_SIZE, CHECKWORD_A, CHECKWORD_B, FEPF_MAGIC, PAYLOAD_SIZE};
 pub use dir::{
     coalesce_extents, DataMapExtent, DirError, FepDirEntry, FepFileEntry, FEP_BLOCK_DATA_SIZE,

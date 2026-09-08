@@ -107,24 +107,34 @@ impl IvoryCpu {
         self.registers.write(reg::BAR0, Word::new(CdrCode::Next, DataType::Locative, default_binding_stack.as_u32()));
         self.registers.write(reg::BAR1, Word::new(CdrCode::Next, DataType::Locative, default_binding_limit.as_u32()));
 
-        // Inspect reset vector at 0o777400100
-        let reset_word = bus.read_word(Address::RESET_PC);
-        if reset_word.tag() == DataType::CompiledFunction {
-            let raw_data = reset_word.data();
-            // Hardware reset vector in physical EPROMs (fep330/rom.dump, 26214 words)
-            // has byte-swapped low 16-bit offset. Extracted/Coprocessor ROMs are unswapped.
-            let target_idx = if bus.rom.word_count() == 26214 {
-                (((raw_data & 0xFF) << 8) | ((raw_data >> 8) & 0xFF)) & 0x7_FFFF
-            } else {
-                raw_data & 0x7_FFFF
-            };
-            // Authentic Ivory virtual Boot ROM routine pointer resolution:
-            // High bits (0x00f8 prefix) indicate Boot ROM address space.
-            // Lower 19 bits (& 0x7_FFFF) represent the word offset relative to BOOT_ROM_START.
-            let target_addr = Address::BOOT_ROM_START + target_idx;
+        self.state.control = 2; // ArgumentSize = 2 (0 user arguments + 2 frame header words)
+        self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, 2));
+
+        // 1. Inspect authentic FEP kernel entry point if loaded into RAM at 0x0000_C000 (word 0o20 = 0x0000_C010)
+        let kernel_entry = bus.read_word(Address(0x0000_C010));
+        if kernel_entry.tag() == DataType::CompiledFunction {
+            let target_addr = Self::resolve_target_address(kernel_entry.data());
             self.state.pc = Pc::new(target_addr, Phase::Even);
+        // 2. Inspect reset vector at 0o777400100 (EPROM / Device-PROM)
         } else {
-            self.state.pc = Pc::RESET;
+            let reset_word = bus.read_word(Address::RESET_PC);
+            if reset_word.tag() == DataType::CompiledFunction {
+                let raw_data = reset_word.data();
+                // Hardware reset vector in physical EPROMs (fep330/rom.dump, 26214 words)
+                // has byte-swapped low 16-bit offset. Extracted/Coprocessor ROMs are unswapped.
+                let target_idx = if bus.rom.word_count() == 26214 {
+                    (((raw_data & 0xFF) << 8) | ((raw_data >> 8) & 0xFF)) & 0x7_FFFF
+                } else {
+                    raw_data & 0x7_FFFF
+                };
+                // Authentic Ivory virtual Boot ROM routine pointer resolution:
+                // High bits (0x00f8 prefix) indicate Boot ROM address space.
+                // Lower 19 bits (& 0x7_FFFF) represent the word offset relative to BOOT_ROM_START.
+                let target_addr = Address::BOOT_ROM_START + target_idx;
+                self.state.pc = Pc::new(target_addr, Phase::Even);
+            } else {
+                self.state.pc = Pc::RESET;
+            }
         }
 
         self.sync_state_from_registers();
@@ -171,10 +181,11 @@ impl IvoryCpu {
         val
     }
 
-    /// Check if word is Lisp NIL. Only DataType::Nil (0o24) is boolean false in Ivory Lisp.
+    /// Check if word is Lisp NIL (DataType::Nil or Symbol NIL).
     #[inline]
     pub fn is_nil(word: Word) -> bool {
         word.tag() == DataType::Nil
+            || (word.tag() == DataType::Symbol && word.data() == SYMBOL_NIL_ADDRESS)
     }
 
     /// Make a canonical Lisp boolean word (Fixnum 1 for true, Nil for false).
@@ -259,6 +270,42 @@ impl IvoryCpu {
         }
     }
 
+    /// Calculate the authentic Ivory hardware sequential successor PC from the current PC and word CDR code.
+    pub fn next_sequential_pc(current_pc: Pc, cdr: CdrCode, is_fullword: bool) -> Result<Pc, String> {
+        if is_fullword {
+            match cdr {
+                CdrCode::Next | CdrCode::Jump => Ok(Pc::new(current_pc.address + 1, Phase::Even)),
+                CdrCode::Normal => Ok(Pc::new(
+                    Address(current_pc.address.as_u32().saturating_sub(1)),
+                    Phase::Odd,
+                )),
+                CdrCode::Illegal => Err(format!(
+                    "Sequencer fence (CDR-NIL) encountered at fullword PC {:?}",
+                    current_pc
+                )),
+            }
+        } else {
+            match (current_pc.phase, cdr) {
+                (Phase::Even, CdrCode::Next) => Ok(Pc::new(current_pc.address, Phase::Odd)),
+                (Phase::Odd, CdrCode::Next) => Ok(Pc::new(current_pc.address + 1, Phase::Even)),
+
+                (Phase::Even, CdrCode::Normal) => Ok(Pc::new(
+                    Address(current_pc.address.as_u32().saturating_sub(1)),
+                    Phase::Odd,
+                )),
+                (Phase::Odd, CdrCode::Normal) => Ok(Pc::new(current_pc.address, Phase::Even)),
+
+                (Phase::Even, CdrCode::Jump) => Ok(Pc::new(current_pc.address + 1, Phase::Even)),
+                (Phase::Odd, CdrCode::Jump) => Ok(Pc::new(current_pc.address + 2, Phase::Even)),
+
+                (_, CdrCode::Illegal) => Err(format!(
+                    "Sequencer fence (CDR-NIL) encountered at packed PC {:?}",
+                    current_pc
+                )),
+            }
+        }
+    }
+
     /// Apply a signed 10-bit halfword displacement to the program counter.
     pub fn apply_branch(&mut self, inst_pc: Pc, disp: i32) {
         let current_hw = (inst_pc.address.as_u32() << 1) | (if inst_pc.phase == Phase::Odd { 1 } else { 0 });
@@ -273,11 +320,14 @@ impl IvoryCpu {
     /// - `FP + 0`: Continuation (`ret_pc`, CDR code Jump)
     /// - `FP + 1`: Control Register (caller's saved control register)
     pub fn push_call_frame(&mut self, bus: &mut SystemBus, ret_pc: Pc) {
-        let ret_tag = if ret_pc.phase == Phase::Even { DataType::EvenPc } else { DataType::OddPc };
+        let current_cont = self.registers.read(reg::CONTINUATION).unwrap_or_else(|| {
+            let ret_tag = if ret_pc.phase == Phase::Even { DataType::EvenPc } else { DataType::OddPc };
+            Word::new(CdrCode::Jump, ret_tag, ret_pc.address.as_u32())
+        });
         let saved_control = self.state.control;
 
         // FP + 0: Continuation
-        self.push_stack(bus, Word::new(CdrCode::Jump, ret_tag, ret_pc.address.as_u32()));
+        self.push_stack(bus, current_cont);
         // FP + 1: Control Register
         self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, saved_control));
 
@@ -300,6 +350,60 @@ impl IvoryCpu {
         self.state.control = new_control;
         self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, new_control));
         self.sync_registers_from_state();
+    }
+
+    /// Pull arguments from an applied list onto the evaluation stack (per VLM PullApplyArgsQuickly).
+    pub fn pull_apply_args(&mut self, bus: &mut SystemBus, count: usize) -> Result<usize, String> {
+        let applied_list = self.pop_stack(bus);
+        let mut curr = applied_list;
+        let supplied = (self.state.control & 0xFF) as usize;
+        let mut pulled = 0;
+
+        while pulled < count {
+            if Self::is_nil(curr) || curr.data() == 0 {
+                break;
+            }
+            if curr.tag() != DataType::List {
+                return Err(format!("pull_apply_args: expected List, got {:?}", curr.tag()));
+            }
+
+            let cell_addr = Address(curr.data());
+            let car_word = bus.read_word(cell_addr);
+            self.push_stack(bus, Word::new(CdrCode::Next, car_word.tag(), car_word.data()));
+            pulled += 1;
+
+            match car_word.cdr() {
+                CdrCode::Next => {
+                    curr = Word::new(CdrCode::Next, DataType::List, cell_addr.as_u32() + 1);
+                }
+                CdrCode::Normal => {
+                    let cdr_word = bus.read_word(cell_addr + 1);
+                    curr = cdr_word;
+                }
+                CdrCode::Jump | CdrCode::Illegal => {
+                    curr = Word::new(CdrCode::Next, DataType::Nil, 0);
+                    break;
+                }
+            }
+        }
+
+        let new_supplied = supplied + pulled;
+        let mut new_control = (self.state.control & !0xFF) | ((new_supplied as u32) & 0xFF);
+        self.state.lp = Address(self.state.lp.as_u32() + (pulled as u32));
+
+        if Self::is_nil(curr) || curr.data() == 0 {
+            // All apply args consumed: clear ControlApply (bit 17)
+            new_control &= !(1 << 17);
+        } else {
+            // Still have remaining apply arguments: push remaining list back
+            self.push_stack(bus, curr);
+        }
+
+        self.state.control = new_control;
+        self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, new_control));
+        self.sync_registers_from_state();
+
+        Ok(pulled)
     }
 
     /// Resolve a raw 32-bit address (VMA/PMA/BootROM) to a physical bus address.
@@ -365,6 +469,8 @@ impl IvoryCpu {
             }
         };
 
+
+
         // Validate that instruction word is not uninitialized DataType::Null
         if word.tag() == DataType::Null {
             self.state.halted = true;
@@ -378,28 +484,18 @@ impl IvoryCpu {
         if word.tag_bits() < 0o60 {
             match word.tag() {
                 DataType::CallCompiledEven | DataType::CallCompiledEvenPrefetch => {
-                    let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
-                    self.push_call_frame(bus, ret_pc);
                     let target_addr = Self::resolve_target_address(word.data());
+                    let ret_pc = Self::next_sequential_pc(current_pc, word.cdr(), true)?;
+                    self.push_call_frame(bus, ret_pc);
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, DataType::EvenPc, target_addr.0));
-                    if word.cdr() == CdrCode::Jump {
-                        self.activate_jump_call_frame(bus);
-                        self.state.pc = Pc::new(target_addr, Phase::Even);
-                    } else {
-                        self.state.pc = Pc::new(current_pc.address + 1, Phase::Even);
-                    }
+                    self.state.pc = ret_pc;
                 }
                 DataType::CallCompiledOdd | DataType::CallCompiledOddPrefetch => {
-                    let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
-                    self.push_call_frame(bus, ret_pc);
                     let target_addr = Self::resolve_target_address(word.data());
+                    let ret_pc = Self::next_sequential_pc(current_pc, word.cdr(), true)?;
+                    self.push_call_frame(bus, ret_pc);
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, DataType::OddPc, target_addr.0));
-                    if word.cdr() == CdrCode::Jump {
-                        self.activate_jump_call_frame(bus);
-                        self.state.pc = Pc::new(target_addr, Phase::Odd);
-                    } else {
-                        self.state.pc = Pc::new(current_pc.address + 1, Phase::Even);
-                    }
+                    self.state.pc = ret_pc;
                 }
                 DataType::CallIndirect | DataType::IndirectPrefetch => {
                     let mut phys_addr = Self::resolve_target_address(word.data());
@@ -560,61 +656,39 @@ impl IvoryCpu {
                     }
 
                     // CALLEE CONFIRMED VALID:
-                    // Push 2-word call frame header (Continuation + Control Register) to stack
-                    let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
-                    self.push_call_frame(bus, ret_pc);
-
                     let (entry_addr, phase) = Self::resolve_function_entry(target_fn, phys_addr);
+                    let ret_pc = Self::next_sequential_pc(current_pc, word.cdr(), true)?;
+                    self.push_call_frame(bus, ret_pc);
                     let phase_tag = if phase == Phase::Odd { DataType::OddPc } else { DataType::EvenPc };
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, phase_tag, entry_addr.0));
-
-                    if word.cdr() == CdrCode::Jump {
-                        // Tail-call / Jump call: Branch immediately to callee entry point
-                        self.activate_jump_call_frame(bus);
-                        self.state.pc = Pc::new(entry_addr, phase);
-                    } else {
-                        // Normal call: Continuation is set; advance sequentially to evaluate arguments
-                        self.state.pc = Pc::new(current_pc.address + 1, Phase::Even);
-                    }
+                    self.state.pc = ret_pc;
                 }
                 DataType::CallGeneric | DataType::GenericPrefetch => {
-                    let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
-                    self.push_call_frame(bus, ret_pc);
                     let target_addr = Self::resolve_target_address(word.data());
+                    let ret_pc = Self::next_sequential_pc(current_pc, word.cdr(), true)?;
+                    self.push_call_frame(bus, ret_pc);
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, DataType::GenericFunction, target_addr.0));
-                    if word.cdr() == CdrCode::Jump {
-                        self.activate_jump_call_frame(bus);
-                        self.state.pc = Pc::new(target_addr, Phase::Even);
-                    } else {
-                        self.state.pc = Pc::new(current_pc.address + 1, Phase::Even);
-                    }
+                    self.state.pc = ret_pc;
                 }
                 _ => {
                     // Push constant / literal to evaluation stack
                     self.push_stack(bus, word);
-                    self.state.pc = Pc::new(current_pc.address + 1, Phase::Even);
+                    self.state.pc = Self::next_sequential_pc(current_pc, word.cdr(), true)?;
                 }
             }
             self.state.cycle_count += 1;
             return Ok(());
         }
 
-        // Fetch 18-bit halfword instruction depending on phase and CDR sequencing code
-        let (inst, next_phase, next_addr) = match current_pc.phase {
-            Phase::Even => {
-                if word.cdr() == CdrCode::Jump {
-                    // CdrCode::Jump (3) indicates only the Even halfword is present in this word
-                    (word.even_instruction(), Phase::Even, current_pc.address + 1)
-                } else {
-                    (word.even_instruction(), Phase::Odd, current_pc.address)
-                }
-            }
-            Phase::Odd => (word.odd_instruction(), Phase::Even, current_pc.address + 1),
+        // Fetch 18-bit halfword instruction depending on phase
+        let inst = match current_pc.phase {
+            Phase::Even => word.even_instruction(),
+            Phase::Odd => word.odd_instruction(),
         };
 
-        // Advance PC to default sequential successor
-        self.state.pc.phase = next_phase;
-        self.state.pc.address = next_addr;
+        // Advance PC to default sequential successor per hardware CDR sequencing code
+        let next_pc = Self::next_sequential_pc(current_pc, word.cdr(), false)?;
+        self.state.pc = next_pc;
 
         self.execute_instruction(inst, current_pc, bus)?;
         self.state.cycle_count += 1;
@@ -820,18 +894,95 @@ impl IvoryCpu {
                 }
             }
 
-            op::ENTRY_REST_ACCEPTED | op::ENTRY_REST_NOT_ACCEPTED => {
+            op::ENTRY_REST_ACCEPTED => {
+                let inst_word = bus.read_word(inst_pc.address);
                 let min_args = (inst.raw & 0xFF) as i32;
-                let _max_args = ((inst.raw >> 8) & 0xFF) as i32;
-                let supplied = ((self.state.control & 0xFF) as i32).saturating_sub(2);
-                let skip_halfwords = (supplied - min_args + 1).max(1);
-                self.apply_branch(inst_pc, skip_halfwords);
+                let max_args = inst_word.odd_instruction().offset as i32;
+                let mut supplied = (self.state.control & 0xFF) as i32;
+
+                let mut is_apply = (self.state.control & (1 << 17)) != 0;
+                while is_apply && supplied < max_args {
+                    if Self::is_nil(self.state.tos) || self.state.tos.data() == 0 {
+                        self.pop_stack(bus);
+                        self.state.control &= !(1 << 17);
+                        self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, self.state.control));
+                        is_apply = false;
+                        break;
+                    } else {
+                        let pull_count = (max_args - supplied) as usize;
+                        self.pull_apply_args(bus, pull_count)?;
+                        supplied = (self.state.control & 0xFF) as i32;
+                        is_apply = (self.state.control & (1 << 17)) != 0;
+                    }
+                }
+
+                if is_apply {
+                    // Remaining apply list elements form the &rest argument (already at TOS)
+                    let disp_words = ((max_args - min_args).max(0) + 2) as u32;
+                    self.state.pc = Pc::new(inst_pc.address + disp_words, Phase::Even);
+                } else if supplied > max_args {
+                    let last_arg = bus.read_word(self.state.sp);
+                    bus.write_word(self.state.sp, last_arg.with_cdr(CdrCode::Illegal));
+                    let rest_list_addr = self.state.fp + (max_args as u32);
+                    self.push_stack(bus, Word::new(CdrCode::Next, DataType::List, rest_list_addr.as_u32()));
+                    let disp_words = ((max_args - min_args).max(0) + 2) as u32;
+                    self.state.pc = Pc::new(inst_pc.address + disp_words, Phase::Even);
+                } else if supplied < min_args {
+                    return Err(format!("too-few-arguments: supplied {} < min {}", supplied, min_args));
+                } else {
+                    let diff_words = (supplied - min_args + 1) as u32;
+                    self.state.pc = Pc::new(inst_pc.address + diff_words, Phase::Even);
+                }
+            }
+
+            op::ENTRY_REST_NOT_ACCEPTED => {
+                let inst_word = bus.read_word(inst_pc.address);
+                let min_args = (inst.raw & 0xFF) as i32;
+                let max_args = inst_word.odd_instruction().offset as i32;
+                let mut supplied = (self.state.control & 0xFF) as i32;
+
+                let mut is_apply = (self.state.control & (1 << 17)) != 0;
+                while is_apply {
+                    if Self::is_nil(self.state.tos) || self.state.tos.data() == 0 {
+                        self.pop_stack(bus);
+                        self.state.control &= !(1 << 17);
+                        self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, self.state.control));
+                        break;
+                    }
+                    if supplied >= max_args {
+                        return Err(format!("too-many-arguments: applied call with supplied {} >= max {}", supplied, max_args));
+                    }
+                    let pull_count = (max_args - supplied) as usize;
+                    self.pull_apply_args(bus, pull_count)?;
+                    supplied = (self.state.control & 0xFF) as i32;
+                    is_apply = (self.state.control & (1 << 17)) != 0;
+                }
+
+                if supplied < min_args {
+                    return Err(format!("too-few-arguments: supplied {} < min {}", supplied, min_args));
+                } else if supplied > max_args && max_args >= min_args {
+                    return Err(format!("too-many-arguments: supplied {} > max {}", supplied, max_args));
+                } else {
+                    let diff_words = (supplied - min_args + 1) as u32;
+                    self.state.pc = Pc::new(inst_pc.address + diff_words, Phase::Even);
+                }
             }
 
             op::JUMP => {
                 let target = self.read_operand(inst, bus);
-                self.state.pc.address = Address(target.data() >> 1);
-                self.state.pc.phase = if (target.data() & 1) != 0 { Phase::Odd } else { Phase::Even };
+                let (target_addr, phase) = match target.tag() {
+                    DataType::EvenPc => (Self::resolve_target_address(target.data()), Phase::Even),
+                    DataType::OddPc => (Self::resolve_target_address(target.data()), Phase::Odd),
+                    DataType::CompiledFunction => (Self::resolve_target_address(target.data()), Phase::Even),
+                    _ => {
+                        if (target.data() & 1) != 0 {
+                            (Self::resolve_target_address(target.data() >> 1), Phase::Odd)
+                        } else {
+                            (Self::resolve_target_address(target.data() >> 1), Phase::Even)
+                        }
+                    }
+                };
+                self.state.pc = Pc::new(target_addr, phase);
             }
 
             // ============================================================
@@ -1308,18 +1459,28 @@ impl IvoryCpu {
                 self.push_stack(bus, car);
             }
 
-            op::RPLACA => {
-                let new_car = self.pop_stack(bus);
-                let cell_ptr = self.read_operand(inst, bus);
-                let old_word = bus.read_word(Address(cell_ptr.data()));
-                let updated = Word::new(old_word.cdr(), new_car.tag(), new_car.data());
-                bus.write_word(Address(cell_ptr.data()), updated);
-            }
-
-            op::RPLACD => {
-                let new_cdr = self.pop_stack(bus);
-                let cell_ptr = self.read_operand(inst, bus);
-                bus.write_word(Address(cell_ptr.data() + 1), new_cdr);
+            op::RPLACA | op::RPLACD => {
+                let new_val = self.read_operand(inst, bus);
+                let cell_ptr = self.pop_stack(bus);
+                let target_addr = if cell_ptr.tag() == DataType::Locative {
+                    Address(cell_ptr.data())
+                } else if cell_ptr.tag() == DataType::List {
+                    if inst.opcode == op::RPLACA {
+                        Address(cell_ptr.data())
+                    } else {
+                        let car_word = bus.read_word(Address(cell_ptr.data()));
+                        if car_word.cdr() == CdrCode::Normal {
+                            Address(cell_ptr.data() + 1)
+                        } else {
+                            Address(cell_ptr.data())
+                        }
+                    }
+                } else {
+                    Address(cell_ptr.data())
+                };
+                let old_word = bus.read_word(target_addr);
+                let updated = Word::new(old_word.cdr(), new_val.tag(), new_val.data());
+                bus.write_word(target_addr, updated);
             }
 
             op::MEMORY_READ | op::MEMORY_READ_HEADER => {
@@ -1480,7 +1641,7 @@ impl IvoryCpu {
                         continue;
                     }
                     if curr.tag() != DataType::List {
-                        return Err(format!("ListTypeException: RGETF expected list, got {:?}", curr.tag()));
+                        return Err(format!("ListTypeException: RGETF expected list, got {:?} ({:#x})", curr.tag(), curr.data()));
                     }
                     let prop_key = bus.read_word(Address(curr.data()));
                     let val_cell = match prop_key.cdr() {
@@ -1570,15 +1731,79 @@ impl IvoryCpu {
             }
 
             op::BLOCK_0_WRITE..=op::BLOCK_3_WRITE => {
-                let val = self.pop_stack(bus);
-                let dest = self.read_operand(inst, bus);
-                bus.write_word(Address(dest.data()), val);
+                let bar_idx = (inst.opcode - op::BLOCK_0_WRITE) as usize;
+                let bar_val = self.registers.bar[bar_idx];
+                let vma = bar_val.data();
+                let val = self.read_operand(inst, bus);
+                bus.write_word(Address(vma), val);
+
+                let next_vma = vma.wrapping_add(1);
+                self.registers.bar[bar_idx] = Word::new(bar_val.cdr(), bar_val.tag(), next_vma);
+                self.bar[bar_idx].base = Address(next_vma);
             }
 
             op::BLOCK_0_READ..=op::BLOCK_3_READ => {
-                let src = self.read_operand(inst, bus);
-                let val = bus.read_word(Address(src.data()));
+                let bar_idx = (inst.opcode - op::BLOCK_0_READ) as usize;
+                let bar_val = self.registers.bar[bar_idx];
+                let vma = bar_val.data();
+
+                let op = (inst.raw & 0x3FF) as u32;
+                let no_increment = (op & 4) != 0;
+                let cdr_code_next = (op & 16) != 0;
+                let fixnum_only = (op & 32) != 0;
+
+                let mut val = bus.read_word(Address(vma));
+                if fixnum_only && val.tag() != DataType::Fixnum {
+                    return Err(format!("block-read-fixnum-only violation: got {:?}", val.tag()));
+                }
+                if cdr_code_next {
+                    val = Word::new(CdrCode::Next, val.tag(), val.data());
+                }
+
+                if !no_increment {
+                    let next_vma = vma.wrapping_add(1);
+                    self.registers.bar[bar_idx] = Word::new(bar_val.cdr(), bar_val.tag(), next_vma);
+                    self.bar[bar_idx].base = Address(next_vma);
+                }
+
                 self.push_stack(bus, val);
+            }
+
+            op::BLOCK_0_READ_SHIFT..=op::BLOCK_3_READ_SHIFT => {
+                let bar_idx = (inst.opcode - op::BLOCK_0_READ_SHIFT) as usize;
+                let bar_val = self.registers.bar[bar_idx];
+                let vma = bar_val.data();
+
+                let op = (inst.raw & 0x3FF) as u32;
+                let no_increment = (op & 4) != 0;
+                let cdr_code_next = (op & 16) != 0;
+                let fixnum_only = (op & 32) != 0;
+
+                let mut val = bus.read_word(Address(vma));
+                if fixnum_only && val.tag() != DataType::Fixnum {
+                    return Err(format!("block-read-shift-fixnum-only violation: got {:?}", val.tag()));
+                }
+                if cdr_code_next {
+                    val = Word::new(CdrCode::Next, val.tag(), val.data());
+                }
+
+                if !no_increment {
+                    let next_vma = vma.wrapping_add(1);
+                    self.registers.bar[bar_idx] = Word::new(bar_val.cdr(), bar_val.tag(), next_vma);
+                    self.bar[bar_idx].base = Address(next_vma);
+                }
+
+                let alu_and_rotate = self.registers.alu_and_rotate_control.data();
+                // ALUFunctionByte (class 1), DPB (func 1), enable rotate latch (bit 12), bgnd = rotate latch (bgnd 1)
+                let alu_ctrl = (1 << 14) | (1 << 13) | (1 << 12) | (1 << 10) | (alu_and_rotate & 0x3FF);
+                let alu_res = crate::subprimitives::AluSubprimitives::alu_compute(
+                    alu_ctrl,
+                    val.data(),
+                    val.data(),
+                    &mut self.rotate_latch,
+                )?;
+                let shifted_val = Word::new(val.cdr(), val.tag(), alu_res.result);
+                self.push_stack(bus, shifted_val);
             }
 
             op::SETUP_1D_ARRAY | op::SETUP_FORCE_1D_ARRAY => {
@@ -1677,8 +1902,7 @@ impl IvoryCpu {
                 let n_args_plus_1 = if inst.opcode == op::FINISH_CALL_TOS || inst.opcode == op::FINISH_CALL_TOS_APPLY {
                     self.pop_stack(bus).data().saturating_add(1)
                 } else {
-                    let raw_arg = inst.raw & 0xFF;
-                    raw_arg.saturating_add(1)
+                    inst.raw & 0xFF
                 };
                 let val_disp = (inst.raw >> 8) & 0x3;
                 let extra_arg = if (self.state.control & (1 << 8)) != 0 { 1 } else { 0 };
@@ -1715,7 +1939,8 @@ impl IvoryCpu {
                 let return_pc = self.state.pc;
                 let ret_tag = if return_pc.phase == Phase::Odd { DataType::OddPc } else { DataType::EvenPc };
                 self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, ret_tag, return_pc.address.as_u32()));
-                bus.write_word(new_fp, Word::new(CdrCode::Jump, ret_tag, return_pc.address.as_u32()));
+                // Note: new_fp[0] already holds the caller's saved continuation pushed during start_call/call_indirect.
+                // Do not overwrite new_fp[0] here!
 
                 self.state.fp = new_fp;
                 self.state.lp = new_lp;
@@ -1726,17 +1951,34 @@ impl IvoryCpu {
             }
 
             op::RETURN_SINGLE => {
-                let return_val = self.pop_stack(bus);
-                let val_disp = (self.state.control >> 18) & 0x3;
-                if self.state.fp.as_u32() > 0 {
+                let return_val = match inst.operand_10 {
+                    0 | 0o1000 => bus.read_word(self.state.sp),
+                    0o40 | 0o1040 => self.registers.read(reg::CONSTANT_NIL).unwrap_or_else(|| Word::new(CdrCode::Next, DataType::Nil, 0)),
+                    0o41 | 0o1041 => self.registers.read(reg::CONSTANT_T).unwrap_or_else(|| Word::new(CdrCode::Next, DataType::Symbol, 0o001011005)),
+                    regno => if let Some(w) = self.registers.read(regno as u32) {
+                        w
+                    } else {
+                        self.read_operand(inst, bus)
+                    },
+                };
+
+                let ret_val = return_val;
+                while self.state.fp.as_u32() > 0 {
+                    let val_disp = (self.state.control >> 18) & 0x3;
                     let ret_cont = bus.read_word(self.state.fp);
                     let control_register = bus.read_word(self.state.fp + 1);
 
                     let caller_frame_size = (self.state.control >> 9) & 0xFF;
                     let arg_size = control_register.data() & 0xFF;
 
-                    let phase = if ret_cont.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
-                    self.state.pc = Pc::new(Address(ret_cont.data()), phase);
+                    if val_disp != 2 {
+                        // Not ValueDispositionReturn: PC comes from CONTINUATION register
+                        let cont = self.registers.read(reg::CONTINUATION).unwrap_or(ret_cont);
+                        let phase = if cont.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
+                        self.state.pc = Pc::new(Address(cont.data()), phase);
+                    }
+                    // Restore caller's continuation from saved FP[0]
+                    self.registers.write(reg::CONTINUATION, ret_cont);
 
                     let caller_fp = if self.state.fp.as_u32() >= caller_frame_size {
                         self.state.fp - caller_frame_size
@@ -1744,32 +1986,32 @@ impl IvoryCpu {
                         Address(0)
                     };
 
-                    if caller_fp.as_u32() > 0 {
-                        let caller_cont = bus.read_word(caller_fp);
-                        self.registers.write(reg::CONTINUATION, caller_cont);
-                    } else {
-                        self.registers.write(reg::CONTINUATION, ret_cont);
-                    }
-
                     self.state.sp = Address(self.state.fp.as_u32().saturating_sub(1));
                     self.state.fp = caller_fp;
                     self.state.lp = self.state.fp + arg_size;
                     self.state.control = control_register.data();
                     self.registers.write(reg::CONTROL_REGISTER, control_register);
                     self.sync_registers_from_state();
-                }
-                match val_disp {
-                    0 => {
-                        // ValueDispositionEffect: Discard return value
+
+                    if val_disp == 2 {
+                        // ValueDispositionReturn: Tail-call return. Unwind caller frame as well.
+                        continue;
                     }
-                    3 => {
-                        // ValueDispositionMultiple: Push V0, and push Fixnum 1 to TOS
-                        self.push_stack(bus, Word::new(CdrCode::Next, return_val.tag(), return_val.data()));
-                        self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+
+                    match val_disp {
+                        0 => {
+                            // ValueDispositionEffect: Discard return value
+                        }
+                        3 => {
+                            // ValueDispositionMultiple: Push V0, and push Fixnum 1 to TOS
+                            self.push_stack(bus, Word::new(CdrCode::Next, ret_val.tag(), ret_val.data()));
+                            self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+                        }
+                        _ => {
+                            self.push_stack(bus, ret_val);
+                        }
                     }
-                    _ => {
-                        self.push_stack(bus, return_val);
-                    }
+                    break;
                 }
             }
 
@@ -1793,21 +2035,20 @@ impl IvoryCpu {
                     let caller_frame_size = (self.state.control >> 9) & 0xFF;
                     let arg_size = control_register.data() & 0xFF;
 
-                    let phase = if ret_cont.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
-                    self.state.pc = Pc::new(Address(ret_cont.data()), phase);
+                    if val_disp != 2 {
+                        // Not ValueDispositionReturn: PC comes from CONTINUATION register
+                        let cont = self.registers.read(reg::CONTINUATION).unwrap_or(ret_cont);
+                        let phase = if cont.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
+                        self.state.pc = Pc::new(Address(cont.data()), phase);
+                    }
+                    // Restore caller's continuation from saved FP[0]
+                    self.registers.write(reg::CONTINUATION, ret_cont);
 
                     let caller_fp = if self.state.fp.as_u32() >= caller_frame_size {
                         self.state.fp - caller_frame_size
                     } else {
                         Address(0)
                     };
-
-                    if caller_fp.as_u32() > 0 {
-                        let caller_cont = bus.read_word(caller_fp);
-                        self.registers.write(reg::CONTINUATION, caller_cont);
-                    } else {
-                        self.registers.write(reg::CONTINUATION, ret_cont);
-                    }
 
                     self.state.sp = Address(self.state.fp.as_u32().saturating_sub(1));
                     self.state.fp = caller_fp;
@@ -1931,40 +2172,37 @@ impl IvoryCpu {
                 }
             }
 
-            op::LDB | op::CHAR_LDB => {
+            op::LDB => {
                 let rotation = (inst.raw & 0x1F) as u8;
                 let size = (((inst.raw >> 5) & 0x1F) + 1) as u8;
                 let from = self.pop_stack(bus);
-                if inst.opcode == op::CHAR_LDB {
-                    if from.tag() != DataType::Character {
-                        return Err(format!("CHAR_LDB requires Character operand: got {:?}", from.tag()));
-                    }
-                } else if from.tag() != DataType::Fixnum {
-                    return Err(format!("LDB requires Fixnum operand: got {:?}", from.tag()));
+                if matches!(from.tag(), DataType::List | DataType::Nil | DataType::Symbol | DataType::Locative | DataType::Character) {
+                    return Err(format!("ldb-type-error: LDB rejects tag {:?}", from.tag()));
                 }
                 let result = crate::subprimitives::AluSubprimitives::ldb_rotated(size, rotation, from.data());
                 self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, result));
             }
 
-            op::DPB | op::CHAR_DPB => {
+            op::CHAR_LDB => {
+                let rotation = (inst.raw & 0x1F) as u8;
+                let size = (((inst.raw >> 5) & 0x1F) + 1) as u8;
+                let from = self.pop_stack(bus);
+                if from.tag() != DataType::Character {
+                    return Err(format!("char-ldb-type-error: CHAR_LDB requires Character operand, got {:?}", from.tag()));
+                }
+                let result = crate::subprimitives::AluSubprimitives::ldb_rotated(size, rotation, from.data());
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, result));
+            }
+
+            op::DPB => {
                 let position = (inst.raw & 0x1F) as u8;
                 let size = (((inst.raw >> 5) & 0x1F) + 1) as u8;
                 let integer = self.pop_stack(bus);
                 let newbyte = self.pop_stack(bus);
-                if inst.opcode == op::CHAR_DPB {
-                    if newbyte.tag() != DataType::Fixnum {
-                        return Err(format!("CHAR_DPB requires Fixnum newbyte: got {:?}", newbyte.tag()));
-                    }
-                    if integer.tag() != DataType::Character {
-                        return Err(format!("CHAR_DPB requires Character target: got {:?}", integer.tag()));
-                    }
-                } else {
-                    if newbyte.tag() != DataType::Fixnum {
-                        return Err(format!("DPB requires Fixnum newbyte: got {:?}", newbyte.tag()));
-                    }
-                    if integer.tag() != DataType::Fixnum {
-                        return Err(format!("DPB requires Fixnum target: got {:?}", integer.tag()));
-                    }
+                if matches!(integer.tag(), DataType::List | DataType::Nil | DataType::Symbol | DataType::Locative)
+                    || matches!(newbyte.tag(), DataType::List | DataType::Nil | DataType::Symbol | DataType::Locative)
+                {
+                    return Err(format!("dpb-type-error: DPB rejects operand tags: {:?} and {:?}", integer.tag(), newbyte.tag()));
                 }
                 let result = crate::subprimitives::AluSubprimitives::dpb(
                     newbyte.data(),
@@ -1972,12 +2210,27 @@ impl IvoryCpu {
                     position,
                     integer.data(),
                 );
-                let tag = if inst.opcode == op::CHAR_DPB {
-                    DataType::Character
-                } else {
-                    DataType::Fixnum
-                };
-                self.push_stack(bus, Word::new(CdrCode::Next, tag, result));
+                self.push_stack(bus, Word::new(CdrCode::Next, integer.tag(), result));
+            }
+
+            op::CHAR_DPB => {
+                let position = (inst.raw & 0x1F) as u8;
+                let size = (((inst.raw >> 5) & 0x1F) + 1) as u8;
+                let integer = self.pop_stack(bus);
+                let newbyte = self.pop_stack(bus);
+                if integer.tag() != DataType::Character {
+                    return Err(format!("char-dpb-type-error: CHAR_DPB requires Character target, got {:?}", integer.tag()));
+                }
+                if newbyte.tag() != DataType::Fixnum {
+                    return Err(format!("char-dpb-type-error: CHAR_DPB requires Fixnum newbyte, got {:?}", newbyte.tag()));
+                }
+                let result = crate::subprimitives::AluSubprimitives::dpb(
+                    newbyte.data(),
+                    size,
+                    position,
+                    integer.data(),
+                );
+                self.push_stack(bus, Word::new(CdrCode::Next, DataType::Character, result));
             }
 
             op::P_LDB => {
@@ -2509,11 +2762,12 @@ mod tests {
         assert_eq!(cont.data(), target_raw);
 
         // 3. Two-word stack frame header must be pushed
+        // 3. Two-word stack frame header must be pushed (FP[0] holds caller's saved continuation)
         assert_eq!(cpu.state.sp, initial_sp + 2);
         let pushed_ret_pc = bus.read_word(initial_sp + 1);
         let pushed_control = bus.read_word(initial_sp + 2);
         assert_eq!(pushed_ret_pc.tag(), DataType::EvenPc);
-        assert_eq!(pushed_ret_pc.data(), (call_pc.address + 1).as_u32());
+        assert_eq!(pushed_ret_pc.data(), call_pc.address.as_u32());
         assert_eq!(pushed_control.tag(), DataType::Fixnum);
 
         // 4. Control register must have call-started bit (bit 22) set
@@ -2537,8 +2791,8 @@ mod tests {
 
         cpu.step(&mut bus).unwrap();
 
-        // 1. Must branch immediately to target entry: target_raw, Phase::Even
-        assert_eq!(cpu.state.pc.address, Address(target_raw));
+        // 1. Must advance sequentially in caller: PC.address + 1, Phase::Even
+        assert_eq!(cpu.state.pc.address, call_pc.address + 1);
         assert_eq!(cpu.state.pc.phase, Phase::Even);
 
         // 2. reg::CONTINUATION must record target entry
@@ -2546,12 +2800,12 @@ mod tests {
         assert_eq!(cont.tag(), DataType::EvenPc);
         assert_eq!(cont.data(), target_raw);
 
-        // 3. Two-word stack frame header must be pushed with ret_pc = call_pc + 1
+        // 3. Two-word stack frame header must be pushed with caller's saved continuation
         assert_eq!(cpu.state.sp, initial_sp + 2);
         let pushed_ret_pc = bus.read_word(initial_sp + 1);
         let pushed_control = bus.read_word(initial_sp + 2);
         assert_eq!(pushed_ret_pc.tag(), DataType::EvenPc);
-        assert_eq!(pushed_ret_pc.data(), (call_pc.address + 1).as_u32());
+        assert_eq!(pushed_ret_pc.data(), call_pc.address.as_u32());
         assert_eq!(pushed_control.tag(), DataType::Fixnum);
 
         // 4. Control register must have call-started bit (bit 22) set
@@ -2580,8 +2834,8 @@ mod tests {
         cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 42));
         cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 99));
 
-        // Step 3: FinishCallN with 2 args (n_args = 2, val_disp = 1 -> Value)
-        let finish_call_inst = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 2);
+        // Step 3: FinishCallN with 2 args (n_args_+1 = 3, val_disp = 1 -> Value)
+        let finish_call_inst = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 3);
         cpu.execute_instruction(finish_call_inst, cpu.state.pc, &mut bus).unwrap();
 
         // Verify state inside callee:

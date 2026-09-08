@@ -213,7 +213,7 @@ impl InternalRegisters {
             reg::EPHEMERAL_OLDSPACE => self.ephemeral_oldspace,
             reg::ZONE_OLDSPACE => self.zone_oldspace,
             reg::CHIP_REVISION => Word::new(CdrCode::Next, DataType::Fixnum, 0), // Rev 0
-            reg::FP_COPROCESSOR_PRESENT => Word::new(CdrCode::Next, DataType::Fixnum, 0),
+            reg::FP_COPROCESSOR_PRESENT => self.extra.get(&reg::FP_COPROCESSOR_PRESENT).copied().unwrap_or(Word::new(CdrCode::Next, DataType::Fixnum, 0)),
 
             reg::TOS => self.tos,
             reg::BINDING_STACK_POINTER => self.binding_stack_pointer,
@@ -228,7 +228,7 @@ impl InternalRegisters {
             reg::MAXIMUM_FRAME_SIZE => Word::new(CdrCode::Next, DataType::Fixnum, 119),
             reg::STACK_CACHE_DUMP_QUANTUM => Word::new(CdrCode::Next, DataType::Fixnum, 32),
 
-            reg::CONSTANT_NIL => Word::new(CdrCode::Next, DataType::Symbol, 0o001011000),
+            reg::CONSTANT_NIL => Word::new(CdrCode::Next, DataType::Nil, 0o001011000),
             reg::CONSTANT_T => Word::new(CdrCode::Next, DataType::Symbol, 0o001011005),
 
             other => *self.extra.get(&other)?,

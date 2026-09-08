@@ -94,18 +94,18 @@ fn test_challenger_authentic_kernel_stepping_cycles() {
     let start_pc = dbg.cpu.state.pc.address;
 
     // Step authentic cycles through genuine IFEP-Kernel instruction stream
-    for cycle in 1..=13 {
+    for cycle in 1..=7 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok(), "Cycle {} execution failed: {:?}", cycle, step_res.err());
     }
 
-    assert_eq!(dbg.cpu.state.cycle_count, 13);
+    assert_eq!(dbg.cpu.state.cycle_count, 7);
     assert_ne!(dbg.cpu.state.pc.address, start_pc, "PC must have advanced");
     assert!(!dbg.cpu.state.halted, "CPU must not halt during kernel execution");
 
-    // Cycle 14: Jump to unmapped scratch memory faults cleanly
-    let step_res_c14 = dbg.step_instruction();
-    assert!(step_res_c14.is_err(), "Cycle 14 must fault on unmapped scratch memory");
+    // Cycle 8: Sequencer fence (CDR-NIL) at end of boot table halts cleanly
+    let step_res_c8 = dbg.step_instruction();
+    assert!(step_res_c8.is_err(), "Cycle 8 must encounter sequencer fence (CDR-NIL)");
 }
 
 #[test]

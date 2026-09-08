@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use ivory_disk::fs::FepFilesystem;
 use ivory_disk::kernel::KernelPackager;
 use ivory_disk::verify::DiskVerifier;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process;
 
@@ -97,6 +98,78 @@ enum Commands {
         /// Verbose output for each verified block
         #[arg(short, long)]
         verbose: bool,
+    },
+
+    /// List directory contents of authentic FEPFS partition (Sun-UX compatible)
+    FepfsLs {
+        /// Path to the disk image or raw partition file
+        #[arg(short, long)]
+        image: PathBuf,
+
+        /// Explicit partition base byte offset (auto-detected if omitted)
+        #[arg(short, long)]
+        offset: Option<u64>,
+
+        /// Verbose output showing extent lists
+        #[arg(short, long)]
+        verbose: bool,
+    },
+
+    /// View or dump the contents of an authentic FEPFS file
+    FepfsCat {
+        /// Path to the disk image or raw partition file
+        #[arg(short, long)]
+        image: PathBuf,
+
+        /// Filename to display (e.g. Boot.boot.1 or Hello.boot)
+        #[arg(short, long)]
+        file: String,
+
+        /// Explicit partition base byte offset (auto-detected if omitted)
+        #[arg(short, long)]
+        offset: Option<u64>,
+
+        /// Output raw bytes without Genera character translation
+        #[arg(long)]
+        raw: bool,
+    },
+
+    /// Extract a file from an authentic FEPFS partition to a local file
+    FepfsExtract {
+        /// Path to the disk image or raw partition file
+        #[arg(short, long)]
+        image: PathBuf,
+
+        /// Filename to extract (e.g. I328-KERNEL.FEP.1)
+        #[arg(short, long)]
+        file: String,
+
+        /// Destination local file path
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Explicit partition base byte offset (auto-detected if omitted)
+        #[arg(short, long)]
+        offset: Option<u64>,
+
+        /// Extract raw bytes without Genera character translation
+        #[arg(long)]
+        raw: bool,
+    },
+
+    /// Install boot kernel into authentic FEPFS disk label
+    FepfsInstallKernel {
+        /// Path to the disk image or raw partition file
+        #[arg(short, long)]
+        image: PathBuf,
+
+        /// Kernel filename to set as default (e.g. I328-KERNEL.FEP.1)
+        #[arg(short, long)]
+        file: String,
+
+        /// Explicit partition base byte offset (auto-detected if omitted)
+        #[arg(short, long)]
+        offset: Option<u64>,
     },
 }
 
@@ -239,6 +312,120 @@ fn run_command(cli: Cli) -> Result<()> {
             if !report.is_ok() {
                 process::exit(1);
             }
+        }
+
+        Commands::FepfsLs {
+            image,
+            offset,
+            verbose,
+        } => {
+            let mut fepfs = ivory_disk::Fepfs::open_file(&image, offset)
+                .context("Failed to open FEPFS partition")?;
+
+            let label = fepfs.label();
+            println!("Pack Name:   '{}'", label.pack_name);
+            println!("Partition @: 0x{:x} ({} bytes)", fepfs.partition_offset(), fepfs.partition_offset());
+            println!("Total Size:  {} blocks ({} MB)", fepfs.disk_size_blocks(), (fepfs.disk_size_blocks() as u64 * 1280) / (1024 * 1024));
+            println!("Root Dir:    DPN {}", label.root_directory_dpn);
+            println!("Boot Kernel: DPN {} (raw 0x{:08x})", label.kernel_dpn(), label.fep_dpn);
+            println!("{:-<78}", "");
+            println!(
+                "{:<32} {:<6} {:<5} {:<10} {:<8} {:<8}",
+                "Name", "Type", "Ver", "Bytes", "Blocks", "DPN"
+            );
+            println!("{:-<78}", "");
+
+            for file in fepfs.list_files()? {
+                println!(
+                    "{:<32} {:<6} {:<5} {:<10} {:<8} {:<8}",
+                    file.name,
+                    file.ftype,
+                    file.version,
+                    file.byte_length,
+                    file.block_length,
+                    file.header_dpn,
+                );
+                if verbose {
+                    for (i, ext) in file.extents.iter().enumerate() {
+                        println!(
+                            "    extent[{}]: DPN {}..{} ({} blocks, indirect={})",
+                            i,
+                            ext.dpn,
+                            ext.dpn + ext.blocks,
+                            ext.blocks,
+                            ext.indirect,
+                        );
+                    }
+                }
+            }
+            println!("{:-<78}", "");
+        }
+
+        Commands::FepfsCat {
+            image,
+            file,
+            offset,
+            raw,
+        } => {
+            let mut fepfs = ivory_disk::Fepfs::open_file(&image, offset)
+                .context("Failed to open FEPFS partition")?;
+
+            let data = fepfs.read_file(&file, !raw)
+                .with_context(|| format!("Failed to read file '{file}' from FEPFS"))?;
+
+            if raw {
+                std::io::stdout().write_all(&data)?;
+            } else {
+                // Genera text in FEPFS raw files is little-endian 32-bit words
+                let mut padded = data.clone();
+                while padded.len() % 4 != 0 {
+                    padded.push(0);
+                }
+                let mut text = String::new();
+                for chunk in padded.chunks_exact(4) {
+                    let w = u32::from_le_bytes(chunk.try_into().unwrap());
+                    for b in w.to_be_bytes() {
+                        let ch = (b & 0x7F) as char;
+                        if ch >= ' ' || ch == '\n' || ch == '\r' || ch == '\t' {
+                            text.push(ch);
+                        }
+                    }
+                }
+                print!("{text}");
+                if !text.ends_with('\n') {
+                    println!();
+                }
+            }
+        }
+
+        Commands::FepfsExtract {
+            image,
+            file,
+            output,
+            offset,
+            raw,
+        } => {
+            let mut fepfs = ivory_disk::Fepfs::open_file(&image, offset)
+                .context("Failed to open FEPFS partition")?;
+
+            let n = fepfs.extract_file_to_disk(&file, &output, !raw)
+                .with_context(|| format!("Failed to extract file '{file}' to {}", output.display()))?;
+
+            println!("[+] Extracted '{file}' ({n} bytes) -> {}", output.display());
+        }
+
+        Commands::FepfsInstallKernel {
+            image,
+            file,
+            offset,
+        } => {
+            let mut fepfs = ivory_disk::Fepfs::open_file(&image, offset)
+                .context("Failed to open FEPFS partition")?;
+
+            let dpn = fepfs.install_kernel(&file)
+                .with_context(|| format!("Failed to install kernel '{file}'"))?;
+
+            println!("[+] Installed boot kernel '{file}' at DPN {dpn} across all 64 LABL copies");
         }
     }
 

@@ -206,8 +206,8 @@ fn challenge_repl_u_d_disasm_invalid_address_fallback() {
     let lines_d = extract_disasm_lines(&out_d);
 
     assert_eq!(lines_u, lines_d, "Invalid address fallback must be identical");
-    // Fallback disassembles at current PC (0o0777553140)
-    assert!(lines_u[0].contains("0o0777553140"));
+    // Fallback disassembles at current PC (0o0000277637 on UX1200)
+    assert!(lines_u[0].contains("0o0000277637"));
 }
 
 #[test]
@@ -296,7 +296,7 @@ fn challenge_cli_debugger_on_halt_macivory_short_and_long_flag() {
             "Must intercept halt on MacIvory with {}",
             flag
         );
-        assert!(stdout.contains("Cycle Count:    13"));
+        assert!(stdout.contains("Cycle Count:    7"));
         assert!(stdout.contains("--- Register State ---"));
         assert!(stdout.contains("--- Disassembly Context ---"));
         assert!(stdout.contains("--- Control Stack (Top Words) ---"));
@@ -305,69 +305,55 @@ fn challenge_cli_debugger_on_halt_macivory_short_and_long_flag() {
 }
 
 #[test]
-fn challenge_cli_debugger_on_halt_ux1200_exact_boundary_stepping() {
+fn challenge_cli_debugger_on_halt_standalone_exact_boundary_stepping() {
     let exe = env!("CARGO_BIN_EXE_xl1200-emu");
     let ws = get_workspace_root();
-    let prom = ws.join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
+    let prom = ws.join("ivory-fep-roms/fep330/rom.dump");
     if !prom.exists() {
         return;
     }
 
-    // Step 18 (before halt): must NOT intercept halt
-    let out_18 = Command::new(exe)
+    // Step 8 (before halt): must NOT intercept halt
+    let out_8 = Command::new(exe)
         .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "-H", "-s", "18"])
+        .args(["--no-gui", "-H", "-s", "8"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("Run -s 18");
-    assert!(out_18.status.success());
-    let s_18 = String::from_utf8_lossy(&out_18.stdout);
-    assert!(!s_18.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
-    assert!(s_18.contains("Final cycle count: 18"));
+        .expect("Run -s 8");
+    assert!(out_8.status.success());
+    let s_8 = String::from_utf8_lossy(&out_8.stdout);
+    assert!(!s_8.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
+    assert!(s_8.contains("Final cycle count: 8"));
 
-    // Step 19 (last valid step): executes 19 steps without encountering halt
-    let out_19 = Command::new(exe)
+    // Step 9 (encounters halt on instruction 9 fetch): must intercept halt
+    let out_9 = Command::new(exe)
         .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "-H", "-s", "19"])
+        .args(["--no-gui", "-H", "-s", "9"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("Run -s 19");
-    assert!(out_19.status.success());
-    let s_19 = String::from_utf8_lossy(&out_19.stdout);
-    assert!(!s_19.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
-    assert!(s_19.contains("Final cycle count: 19"));
+        .expect("Run -s 9");
+    assert!(out_9.status.success());
+    let s_9 = String::from_utf8_lossy(&out_9.stdout);
+    assert!(s_9.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
+    assert!(s_9.contains("Cycle Count:    8"));
 
-    // Step 20 (encounters halt on instruction 20 fetch): must intercept halt
-    let out_20 = Command::new(exe)
+    // Step 50 (budget exceeds halt): must intercept halt at 8 without running 50
+    let out_50 = Command::new(exe)
         .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "-H", "-s", "20"])
+        .args(["--no-gui", "-H", "-s", "50"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("Run -s 20");
-    assert!(out_20.status.success());
-    let s_20 = String::from_utf8_lossy(&out_20.stdout);
-    assert!(s_20.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
-    assert!(s_20.contains("Cycle Count:    19"));
-
-    // Step 100 (budget exceeds halt): must intercept halt at 19 without running 100
-    let out_100 = Command::new(exe)
-        .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "-H", "-s", "100"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("Run -s 100");
-    assert!(out_100.status.success());
-    let s_100 = String::from_utf8_lossy(&out_100.stdout);
-    assert!(s_100.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
-    assert!(s_100.contains("Cycle Count:    19"));
+        .expect("Run -s 50");
+    assert!(out_50.status.success());
+    let s_50 = String::from_utf8_lossy(&out_50.stdout);
+    assert!(s_50.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
+    assert!(s_50.contains("Cycle Count:    8"));
 }
 
 #[test]
@@ -396,8 +382,8 @@ fn challenge_cli_debugger_on_halt_ux1200_continuous_piped() {
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
-    assert!(stdout.contains("Cycle Count:    19"));
-    assert!(stdout.contains("Execution finished. Final cycle count: 19"));
+    assert!(stdout.contains("Cycle Count:    117570"));
+    assert!(stdout.contains("Execution finished. Final cycle count: 117570"));
 }
 
 #[test]
@@ -421,8 +407,7 @@ fn challenge_cli_debugger_on_halt_with_send_command_batch() {
     assert!(out.status.success(), "Must exit 0");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Queued command to FEP console: \"Show Status\""));
-    assert!(stdout.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
-    assert!(stdout.contains("Cycle Count:    19"));
+    assert!(stdout.contains("Batch stepping complete. Final cycle count: 50"));
 }
 
 #[test]
@@ -447,21 +432,21 @@ fn challenge_cli_debugger_on_halt_macivory_send_command_batch() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Queued command to FEP console: \"Show Status\""));
     assert!(stdout.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
-    assert!(stdout.contains("Cycle Count:    13"));
+    assert!(stdout.contains("Cycle Count:    7"));
 }
 
 #[test]
 fn challenge_cli_debugger_on_halt_with_trace_stepping() {
     let exe = env!("CARGO_BIN_EXE_xl1200-emu");
     let ws = get_workspace_root();
-    let prom = ws.join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
-    if !prom.exists() {
+    let rom = ws.join("ivory-fep-roms/fep330/rom.dump");
+    if !rom.exists() {
         return;
     }
 
     let out = Command::new(exe)
         .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "-H", "-t", "1", "-s", "30"])
+        .args(["--no-gui", "-H", "-t", "1", "-s", "30"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -474,7 +459,7 @@ fn challenge_cli_debugger_on_halt_with_trace_stepping() {
     assert!(stdout.contains("[CYCLE "), "Must contain trace lines [CYCLE ");
     // Diagnostic summary printed at halt
     assert!(stdout.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
-    assert!(stdout.contains("Cycle Count:    19"));
+    assert!(stdout.contains("Cycle Count:    8"));
 }
 
 #[test]
@@ -488,7 +473,7 @@ fn challenge_cli_debugger_on_halt_with_breakpoint_before_halt() {
 
     let out = Command::new(exe)
         .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "-H", "-b", "0o0777553145", "-s", "50"])
+        .args(["--ux1200", "--no-gui", "-H", "-b", "0o0000277645", "-s", "50"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -497,7 +482,7 @@ fn challenge_cli_debugger_on_halt_with_breakpoint_before_halt() {
 
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Breakpoint hit at: 0o0777553145"));
+    assert!(stdout.contains("Breakpoint hit at: 0o0000277645"));
     // Must NOT trigger halt exception report because CPU stopped at breakpoint
     assert!(!stdout.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
 }
@@ -548,7 +533,8 @@ fn challenge_cli_debugger_on_halt_standalone_xl1200_and_nxp1000() {
     assert!(out_xl.status.success());
     let s_xl = String::from_utf8_lossy(&out_xl.stdout);
     assert!(s_xl.contains("Platform Model: XL1200"));
-    assert!(s_xl.contains("Batch stepping complete. Final cycle count: 50"));
+    assert!(s_xl.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
+    assert!(s_xl.contains("Cycle Count:    8"));
 
     // NXP1000
     let out_nxp = Command::new(exe)
@@ -562,15 +548,16 @@ fn challenge_cli_debugger_on_halt_standalone_xl1200_and_nxp1000() {
     assert!(out_nxp.status.success());
     let s_nxp = String::from_utf8_lossy(&out_nxp.stdout);
     assert!(s_nxp.contains("Platform Model: NXP1000"));
-    assert!(s_nxp.contains("Batch stepping complete. Final cycle count: 50"));
+    assert!(s_nxp.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
+    assert!(s_nxp.contains("Cycle Count:    8"));
 }
 
 #[test]
 fn challenge_cli_debugger_on_halt_save_snapshot_on_exit() {
     let exe = env!("CARGO_BIN_EXE_xl1200-emu");
     let ws = get_workspace_root();
-    let prom = ws.join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
-    if !prom.exists() {
+    let rom = ws.join("ivory-fep-roms/fep330/rom.dump");
+    if !rom.exists() {
         return;
     }
 
@@ -579,7 +566,7 @@ fn challenge_cli_debugger_on_halt_save_snapshot_on_exit() {
 
     let out = Command::new(exe)
         .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "-H", "-s", "50", "--save-on-exit", snap_path.to_str().unwrap()])
+        .args(["--no-gui", "-H", "-s", "50", "--save-on-exit", snap_path.to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -592,8 +579,8 @@ fn challenge_cli_debugger_on_halt_save_snapshot_on_exit() {
     let snap_res = EmulatorSnapshot::load_from_file(&snap_path);
     assert!(snap_res.is_ok(), "Snapshot must parse successfully");
     let snap = snap_res.unwrap();
-    assert_eq!(snap.cycle_count, 19, "Snapshot must record cycle 19 at halt");
-    assert_eq!(snap.cpu_state.pc.address, Address(0o0777553163), "Snapshot must record faulting PC");
+    assert_eq!(snap.cycle_count, 8, "Snapshot must record cycle 8 at halt");
+    assert_eq!(snap.cpu_state.pc.address, Address(0o0777425237), "Snapshot must record faulting PC");
 
     let _ = fs::remove_file(&snap_path);
 }

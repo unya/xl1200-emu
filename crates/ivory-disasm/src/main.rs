@@ -154,7 +154,7 @@ fn main() -> Result<()> {
         let offset = if start_addr.0 >= Address::BOOT_ROM_START.0 {
             (start_addr.0 - Address::BOOT_ROM_START.0) as usize
         } else {
-            0
+            start_addr.0 as usize
         };
 
         let count = args.count.min(fep.word_count().saturating_sub(offset));

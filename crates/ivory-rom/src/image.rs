@@ -43,10 +43,16 @@ impl RomImage {
         }
     }
 
-    /// Load boot ROM from a combined 128 KiB binary dump file (e.g. `rom.dump`).
+    /// Load boot ROM from a combined binary dump file (e.g. `rom.dump` or `.fep` kernel).
     pub fn from_dump_file<P: AsRef<Path>>(path: P) -> Result<Self, RomError> {
-        let bytes = fs::read(path)?;
-        Self::from_bytes(bytes)
+        let p = path.as_ref();
+        let bytes = fs::read(p)?;
+        let file_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if bytes.len() % 1280 == 0 && (file_name.contains(".fep") || file_name.contains(".fep.~")) {
+            Self::from_fep_bytes(bytes)
+        } else {
+            Self::from_bytes(bytes)
+        }
     }
 
     /// Load boot ROM from two 64 KiB PROM binaries (115988 and 115989).
@@ -61,6 +67,45 @@ impl RomImage {
         }
         b88.extend_from_slice(&b89);
         Self::from_bytes(b88)
+    }
+
+    /// Load an authentic `.fep` binary (e.g. `i328-kernel.fep`) with 20-byte chunk interleaving.
+    ///
+    /// Each 1,280-byte sector page contains 64 20-byte chunks:
+    /// - Bytes 0..3: 4 Tag/CDR bytes [Tag0, Tag1, Tag2, Tag3]
+    /// - Bytes 4..7: Word 0 Data Payload (32-bit Little Endian)
+    /// - Bytes 8..11: Word 1 Data Payload (32-bit Little Endian)
+    /// - Bytes 12..15: Word 2 Data Payload (32-bit Little Endian)
+    /// - Bytes 16..19: Word 3 Data Payload (32-bit Little Endian)
+    /// Yields 256 40-bit Ivory words per 1,280-byte page.
+    pub fn from_fep_bytes(bytes: Vec<u8>) -> Result<Self, RomError> {
+        let n_pages = bytes.len() / 1280;
+        let mut words = Vec::with_capacity(n_pages * 256);
+
+        for p in 0..n_pages {
+            let page = &bytes[p * 1280..(p + 1) * 1280];
+            for c in 0..64 {
+                let chunk = &page[c * 20..(c + 1) * 20];
+                let tags = [chunk[0], chunk[1], chunk[2], chunk[3]];
+
+                for w in 0..4 {
+                    let tag_byte = tags[w];
+                    let cdr = CdrCode::from_bits((tag_byte >> 6) & 3);
+                    let tag = DataType::from_bits(tag_byte & 0x3F);
+                    let off = 4 + w * 4;
+                    let data = u32::from_le_bytes(chunk[off..off + 4].try_into().unwrap());
+                    words.push(Word::new(cdr, tag, data));
+                }
+            }
+        }
+
+        Ok(Self { bytes, words })
+    }
+
+    /// Load an authentic `.fep` binary from file.
+    pub fn from_fep_file<P: AsRef<Path>>(path: P) -> Result<Self, RomError> {
+        let bytes = fs::read(path)?;
+        Self::from_fep_bytes(bytes)
     }
 
     /// Load boot ROM or FEP binary from raw byte vector.

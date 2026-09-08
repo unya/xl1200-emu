@@ -201,9 +201,20 @@ impl LifeSupportManager {
                 tracing::info!("Loaded {} words from kernel image {}", rom.words().len(), kp.display());
                 kernel_rom_words = rom.words().to_vec();
                 let rom_base = Self::compute_rom_base(bus, personality);
-                for (i, &word) in kernel_rom_words.iter().enumerate() {
-                    let addr = Address::BOOT_ROM_START + rom_base + (i as u32);
-                    bus.write_word_ram(addr, word);
+                if personality == HostPersonality::UX1200 && kernel_rom_words.len() >= rom_base as usize {
+                    let kernel_ram_base = 0x0000_C000;
+                    for (i, &word) in kernel_rom_words.iter().enumerate() {
+                        bus.write_word_ram(Address(kernel_ram_base + (i as u32)), word);
+                    }
+                    for (i, &word) in kernel_rom_words.iter().enumerate() {
+                        let addr = Address::BOOT_ROM_START + rom_base + (i as u32);
+                        bus.write_word_ram(addr, word);
+                    }
+                } else {
+                    for (i, &word) in kernel_rom_words.iter().enumerate() {
+                        let addr = Address::BOOT_ROM_START + rom_base + (i as u32);
+                        bus.write_word_ram(addr, word);
+                    }
                 }
             }
         }
@@ -227,9 +238,20 @@ impl LifeSupportManager {
     pub fn load_kernel_rom(&mut self, bus: &mut SystemBus, rom: &ivory_rom::RomImage) {
         self.kernel_rom_words = rom.words().to_vec();
         let rom_base = Self::compute_rom_base(bus, self.personality);
-        for (i, &word) in self.kernel_rom_words.iter().enumerate() {
-            let addr = Address::BOOT_ROM_START + rom_base + (i as u32);
-            bus.write_word_ram(addr, word);
+        if self.personality == HostPersonality::UX1200 && self.kernel_rom_words.len() >= rom_base as usize {
+            let kernel_ram_base = 0x0000_C000;
+            for (i, &word) in self.kernel_rom_words.iter().enumerate() {
+                bus.write_word_ram(Address(kernel_ram_base + (i as u32)), word);
+            }
+            for (i, &word) in self.kernel_rom_words.iter().enumerate() {
+                let addr = Address::BOOT_ROM_START + rom_base + (i as u32);
+                bus.write_word_ram(addr, word);
+            }
+        } else {
+            for (i, &word) in self.kernel_rom_words.iter().enumerate() {
+                let addr = Address::BOOT_ROM_START + rom_base + (i as u32);
+                bus.write_word_ram(addr, word);
+            }
         }
     }
 

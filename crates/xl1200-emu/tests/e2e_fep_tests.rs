@@ -130,10 +130,10 @@ fn test_tier1_cpu_reset_vector_execution() {
             let mut dbg = Debugger::new(bus);
             let initial_pc = dbg.cpu.state.pc.address;
 
-            for cycle in 1..=13 {
+            for cycle in 1..=7 {
                 assert!(dbg.step_instruction().is_ok(), "Cycle {} step failed", cycle);
             }
-            assert_eq!(dbg.cpu.state.cycle_count, 13);
+            assert_eq!(dbg.cpu.state.cycle_count, 7);
             assert_ne!(dbg.cpu.state.pc.address, initial_pc);
         }
     }
@@ -607,12 +607,12 @@ fn test_tier4_e2e_stepping_past_reset_vector() {
     let initial_pc = dbg.cpu.state.pc.address;
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
 
-    // Step 13 authentic instructions through IFEP-Kernel
-    for cycle in 1..=13 {
+    // Step 7 authentic instructions through IFEP-Kernel boot table
+    for cycle in 1..=7 {
         assert!(dbg.step_instruction().is_ok(), "Cycle {} step failed", cycle);
     }
 
-    assert_eq!(dbg.cpu.state.cycle_count, 13);
+    assert_eq!(dbg.cpu.state.cycle_count, 7);
     assert_ne!(dbg.cpu.state.pc.address, initial_pc, "PC must have advanced past initial entry point");
 }
 
@@ -684,19 +684,19 @@ fn test_tier4_authentic_reset_vector_dispatch_and_kernel_stepping() {
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
     assert!(!dbg.cpu.state.halted);
 
-    // Step authentic guest cycles through IFEP-Kernel
-    for cycle in 1..=13 {
+    // Step authentic guest cycles through IFEP-Kernel boot table
+    for cycle in 1..=7 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok(), "Cycle {} execution failed: {:?}", cycle, step_res.err());
     }
 
-    assert_eq!(dbg.cpu.state.cycle_count, 13);
+    assert_eq!(dbg.cpu.state.cycle_count, 7);
     assert_ne!(dbg.cpu.state.pc.address, Address(xl1200_emu::macivory::COPROCESSOR_BOOT_ENTRY));
     assert!(!dbg.cpu.state.halted, "CPU must not halt during authentic kernel stepping");
 
-    // Cycle 14: Jump to unmapped scratch memory halts cleanly
-    let step_res_c14 = dbg.step_instruction();
-    assert!(step_res_c14.is_err(), "Cycle 14 must fault on unmapped scratch memory");
+    // Cycle 8: Sequencer fence (CDR-NIL) at end of boot table halts cleanly
+    let step_res_c8 = dbg.step_instruction();
+    assert!(step_res_c8.is_err(), "Cycle 8 must encounter sequencer fence (CDR-NIL)");
 }
 
 #[test]
@@ -829,7 +829,7 @@ fn test_tier4_ux1200_authentic_rom_and_kernel_memory_mapping() {
 #[test]
 fn test_tier4_ux1200_authentic_reset_vector_dispatch_and_kernel_stepping() {
     let prom_path = get_workspace_root().join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
-    let kernel_path = get_workspace_root().join("docs/reference/macivory/fep/IFEP-Kernel");
+    let kernel_path = get_workspace_root().join("genera-original/sys.sct/ifep/i328-kernel.fep.~44~");
     if !prom_path.exists() || !kernel_path.exists() {
         return;
     }
@@ -848,19 +848,19 @@ fn test_tier4_ux1200_authentic_reset_vector_dispatch_and_kernel_stepping() {
     let mut dbg = Debugger::new(bus);
     dbg.life_support = Some(ls);
 
-    // Verify initial CPU state matches authentic Solstice reset vector
-    assert_eq!(dbg.cpu.state.pc.address, Address(0o777553140));
+    // Verify initial CPU state matches authentic Solstice kernel entry point (0x00017f9f)
+    assert_eq!(dbg.cpu.state.pc.address, Address(0x0001_7f9f));
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
     assert!(!dbg.cpu.state.halted);
 
-    // Step directly from the initial PC (UX1200 table in IFEP-Kernel at 0o777553140, word 36,416)
+    // Step directly from the initial PC (UX1200 entry point in i328-kernel.fep at 0x00017f9f)
     for cycle in 1..=10 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok(), "Cycle {} execution failed: {:?}", cycle, step_res.err());
     }
 
     assert_eq!(dbg.cpu.state.cycle_count, 10);
-    assert_ne!(dbg.cpu.state.pc.address, Address(0o777553140));
+    assert_ne!(dbg.cpu.state.pc.address, Address(0x0001_7f9f));
     assert!(!dbg.cpu.state.halted, "CPU must not halt during authentic Solstice kernel table stepping");
 
 }

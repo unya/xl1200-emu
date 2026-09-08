@@ -390,7 +390,7 @@ fn test_adversarial_return_multiple_disposition_effect() {
         bus.write_word_ram(caller_pc.address, Word::new(CdrCode::Next, DataType::CallCompiledEven, callee_target.as_u32()));
         cpu.step(&mut bus).unwrap();
 
-        let finish_eff = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (0 << 8) | 0);
+        let finish_eff = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (0 << 8) | 1);
         cpu.execute_instruction(finish_eff, cpu.state.pc, &mut bus).unwrap();
 
         for i in 0..count {
@@ -421,7 +421,7 @@ fn test_adversarial_return_multiple_disposition_value_count0_and_count1() {
         bus.write_word_ram(caller_pc.address, Word::new(CdrCode::Next, DataType::CallCompiledEven, callee_target.as_u32()));
         cpu.step(&mut bus).unwrap();
 
-        let finish_val = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 0);
+        let finish_val = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 1);
         cpu.execute_instruction(finish_val, cpu.state.pc, &mut bus).unwrap();
 
         let ret_0 = HalfwordInstruction::from_raw(((op::RETURN_MULTIPLE as u32) << 10) | 0);
@@ -439,7 +439,7 @@ fn test_adversarial_return_multiple_disposition_value_count0_and_count1() {
         bus.write_word_ram(caller_pc.address, Word::new(CdrCode::Next, DataType::CallCompiledEven, callee_target.as_u32()));
         cpu.step(&mut bus).unwrap();
 
-        let finish_val = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 0);
+        let finish_val = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 1);
         cpu.execute_instruction(finish_val, cpu.state.pc, &mut bus).unwrap();
 
         cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 42));
@@ -464,7 +464,7 @@ fn test_adversarial_return_multiple_disposition_value_prune_multiple() {
     bus.write_word_ram(caller_pc.address, Word::new(CdrCode::Next, DataType::CallCompiledEven, callee_target.as_u32()));
     cpu.step(&mut bus).unwrap();
 
-    let finish_val = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 0);
+    let finish_val = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 1);
     cpu.execute_instruction(finish_val, cpu.state.pc, &mut bus).unwrap();
 
     // Push V0, V1, V2
@@ -497,7 +497,7 @@ fn test_adversarial_return_multiple_disposition_multiple_pushes_count() {
         bus.write_word_ram(caller_pc.address, Word::new(CdrCode::Next, DataType::CallCompiledEven, callee_target.as_u32()));
         cpu.step(&mut bus).unwrap();
 
-        let finish_mult = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (3 << 8) | 0);
+        let finish_mult = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (3 << 8) | 1);
         cpu.execute_instruction(finish_mult, cpu.state.pc, &mut bus).unwrap();
 
         let ret_0 = HalfwordInstruction::from_raw(((op::RETURN_MULTIPLE as u32) << 10) | 0);
@@ -520,7 +520,7 @@ fn test_adversarial_return_multiple_disposition_multiple_pushes_count() {
         bus.write_word_ram(caller_pc.address, Word::new(CdrCode::Next, DataType::CallCompiledEven, callee_target.as_u32()));
         cpu.step(&mut bus).unwrap();
 
-        let finish_mult = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (3 << 8) | 0);
+        let finish_mult = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (3 << 8) | 1);
         cpu.execute_instruction(finish_mult, cpu.state.pc, &mut bus).unwrap();
 
         cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 100));
@@ -569,7 +569,7 @@ fn test_adversarial_nested_calls_and_returns_stack_balance() {
     cpu.step(&mut bus).unwrap();
 
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 99)); // arg to A
-    let finish_a = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 1);
+    let finish_a = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 2);
     cpu.execute_instruction(finish_a, cpu.state.pc, &mut bus).unwrap();
 
     assert_eq!(cpu.state.pc.address, fn_a_addr);
@@ -581,7 +581,7 @@ fn test_adversarial_nested_calls_and_returns_stack_balance() {
 
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 11)); // arg 1 to B
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 22)); // arg 2 to B
-    let finish_b = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 2);
+    let finish_b = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 3);
     cpu.execute_instruction(finish_b, cpu.state.pc, &mut bus).unwrap();
 
     assert_eq!(cpu.state.pc.address, fn_b_addr);

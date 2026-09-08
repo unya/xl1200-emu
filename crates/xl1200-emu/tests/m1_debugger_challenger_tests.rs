@@ -280,9 +280,9 @@ fn test_adversarial_call_indirect_forwarding_chain_ending_in_non_callable() {
 fn test_adversarial_piped_empty_stdin_with_debugger_on_halt() {
     let exe = env!("CARGO_BIN_EXE_xl1200-emu");
     let ws = get_workspace_root();
-    let prom_path = ws.join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
+    let prom_path = ws.join("ivory-fep-roms/fep330/rom.dump");
     if !prom_path.exists() {
-        eprintln!("Skipping: authentic solstice-device.prom missing");
+        eprintln!("Skipping: authentic fep330/rom.dump missing");
         return;
     }
 
@@ -290,7 +290,7 @@ fn test_adversarial_piped_empty_stdin_with_debugger_on_halt() {
     // Spawn with piped stdin, but write nothing and close immediately (simulate empty pipe /dev/null)
     let mut child = Command::new(exe)
         .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "--debugger-on-halt", "-s", "50"])
+        .args(["--no-gui", "--debugger-on-halt", "-s", "50"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -325,9 +325,9 @@ fn test_adversarial_piped_empty_stdin_with_debugger_on_halt() {
 fn test_adversarial_closed_stdin_null_with_debugger_on_halt() {
     let exe = env!("CARGO_BIN_EXE_xl1200-emu");
     let ws = get_workspace_root();
-    let prom_path = ws.join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
+    let prom_path = ws.join("ivory-fep-roms/fep330/rom.dump");
     if !prom_path.exists() {
-        eprintln!("Skipping: authentic solstice-device.prom missing");
+        eprintln!("Skipping: authentic fep330/rom.dump missing");
         return;
     }
 
@@ -335,7 +335,7 @@ fn test_adversarial_closed_stdin_null_with_debugger_on_halt() {
     // Spawn with Stdio::null() (no stdin at all)
     let child = Command::new(exe)
         .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "-H", "-s", "50"])
+        .args(["--no-gui", "-H", "-s", "50"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

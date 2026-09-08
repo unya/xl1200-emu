@@ -101,6 +101,20 @@ pub fn format_halfword_with_pc(inst: HalfwordInstruction, pc: Option<Address>) -
         } else {
             format!("REG[{:#05o}]", inst.operand_10)
         }
+    } else if inst.opcode == 0o115 {
+        // ReturnSingle (10-bit register operand)
+        match inst.operand_10 {
+            0 | 0o1000 => "STACK".to_string(),
+            0o40 | 0o1040 => "NIL".to_string(),
+            0o41 | 0o1041 => "T".to_string(),
+            reg => {
+                if let Some(reg_name) = get_register_name(reg, false) {
+                    format!("{reg_name} ({:#05o})", reg)
+                } else {
+                    format!("REG[{:#05o}]", reg)
+                }
+            }
+        }
     } else if ivory_core::instruction::is_branch_opcode(inst.opcode) {
         let disp = inst.branch_displacement();
         if let Some(current_pc) = pc {

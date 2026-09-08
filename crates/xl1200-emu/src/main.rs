@@ -202,7 +202,15 @@ fn main() -> Result<()> {
         let bus = SystemBus::new(rom);
         let mut d = Debugger::new(bus);
 
-        let default_kernel = {
+        let default_kernel = if is_ux1200 {
+            let p = PathBuf::from("genera-original/sys.sct/ifep/i328-kernel.fep.~44~");
+            if p.exists() {
+                p
+            } else {
+                let parent_p = PathBuf::from("../../genera-original/sys.sct/ifep/i328-kernel.fep.~44~");
+                if parent_p.exists() { parent_p } else { p }
+            }
+        } else {
             let p = PathBuf::from("docs/reference/macivory/fep/IFEP-Kernel");
             if p.exists() {
                 p
@@ -219,11 +227,24 @@ fn main() -> Result<()> {
             }
         });
 
+        let default_disk = if is_ux1200 {
+            let p = PathBuf::from("macivory/macivory_fep0.raw");
+            if p.exists() {
+                Some(p)
+            } else {
+                let parent_p = PathBuf::from("../../macivory/macivory_fep0.raw");
+                if parent_p.exists() { Some(parent_p) } else { None }
+            }
+        } else {
+            None
+        };
+        let disk_path = args.disk.as_ref().or(default_disk.as_ref());
+
         let ls = LifeSupportManager::init(
             &mut d.bus,
             personality,
             kernel_path.map(|p| p.as_path()),
-            args.disk.as_deref(),
+            disk_path.map(|p| p.as_path()),
             args.hostfs.as_deref(),
             x11_display_num,
         );
