@@ -692,6 +692,8 @@ impl IvoryCpu {
                         || target_fn.tag() == DataType::EvenPc
                         || target_fn.tag() == DataType::OddPc
                         || target_fn.tag() == DataType::GenericFunction
+                        || target_fn.tag() == DataType::LexicalClosure
+                        || target_fn.tag() == DataType::Symbol
                         || target_fn.tag_bits() >= 0o60;
 
                     let is_diagnostic_vector = {
@@ -821,11 +823,23 @@ impl IvoryCpu {
                     }
 
                     // CALLEE CONFIRMED VALID:
-                    let (entry_addr, phase) = Self::resolve_function_entry(target_fn, phys_addr);
                     let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
-                    self.push_call_frame(bus, ret_pc);
-                    let phase_tag = if phase == Phase::Odd { DataType::OddPc } else { DataType::EvenPc };
-                    self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, phase_tag, entry_addr.0));
+                    let call_word = if target_fn.tag_bits() >= 0o60 {
+                        Word::new(CdrCode::Next, DataType::EvenPc, phys_addr.0)
+                    } else {
+                        target_fn
+                    };
+                    if let Err(err) = crate::subprimitives::FrameSubprimitives::start_call(
+                        &mut self.state,
+                        &mut self.registers,
+                        bus,
+                        call_word,
+                        ret_pc,
+                        self.trace_ssp,
+                    ) {
+                        self.state.halted = true;
+                        return Err(format!("call-indirect-non-callable-target: {}", err));
+                    }
                     self.state.pc = ret_pc;
                 }
                 DataType::CallGeneric | DataType::GenericPrefetch => {

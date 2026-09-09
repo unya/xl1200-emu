@@ -18,13 +18,7 @@ impl FrameSubprimitives {
     /// Resolve raw address to 27-bit physical or boot ROM unmapped space.
     #[inline]
     pub fn resolve_target_address(raw_data: u32) -> Address {
-        let masked = raw_data & 0x07FF_FFFF;
-        if (raw_data & 0x00F8_0000) == 0x00F8_0000 || (raw_data & 0x0500_0000) == 0x0500_0000 {
-            let offset = raw_data & 0x7FFFF;
-            Address(0o0777400000 + offset)
-        } else {
-            Address(masked)
-        }
+        crate::cpu::IvoryCpu::resolve_target_address(raw_data)
     }
 
     /// Push a call frame header onto the stack (Alpha VLM `push-frame`).
