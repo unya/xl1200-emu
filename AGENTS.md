@@ -148,6 +148,23 @@ When reverse engineering and implementing the emulator:
     - **Chunked Physical Memory Storage**: In `xl1200-emu`, `PhysicalMemory` is stored as an on-demand chunked array (64 KWords = 512 KiB per chunk; 32 KiB root directory) capped at 128 chunks (8MW = 64 MiB host memory) rather than eager multi-gigabyte flat vectors, preventing out-of-memory errors during test execution.
   - **Boot ROM Diagnostic Routine Dispatch Vectors**:
     - In FEP Boot ROM (`rom.dump`), indirect calls with prefix `0x00f80000` (e.g. `0x00f80003`, `0x00f80300`, `0x00f80500`, `0x00f86003`, `0x00f86103`, `0x00f86203`, `0x00f86303`, `0x00f8a320`, `0x00f8d404`) are authentic diagnostic and I/O dispatch entry points. When their target in ROM has tag `Fixnum` (normally non-callable in Lisp), they follow FEP diagnostic calling conventions and must not be rejected as `call-indirect-non-callable-target`.
+  - **Ground Truth Hierarchy (Alpha VLM & Genera 8.3 Sources)**:
+    - **Primary Ground Truth**: The Alpha VLM sources ([`linux-vlm/alpha-emulator/`](file:///home/pl/projects/ivory/linux-vlm/alpha-emulator/) `*.as`, `*.lisp`) and generated C stubs ([`linux-vlm/stub/`](file:///home/pl/projects/ivory/linux-vlm/stub/) `i*.c`, `stub.c`) along with Genera 8.3 system sources ([`genera-original/sys.sct/`](file:///home/pl/projects/ivory/genera-original/sys.sct/)) are the authoritative ground truth for instruction semantics, frame layouts, and ALU operations.
+    - **Legacy C Emulator**: [`linux-vlm/c-emulator/emulator.c`](file:///home/pl/projects/ivory/linux-vlm/c-emulator/emulator.c) is superseded by Alpha VLM and should be treated with caution due to known bugs and omitted edge cases.
+  - **Sub-Sub-Primitives Architecture & Tracing**:
+    - Common stack manipulations, frame creation, lexical closures, ALU operations, and memory forwarding must be implemented as reusable "sub-sub-primitives" in [`crates/xl1200-emu/src/subprimitives/`](file:///home/pl/projects/ivory/crates/xl1200-emu/src/subprimitives/) (`frame.rs`, `lexical.rs`, etc.).
+    - When an instruction's stack or frame behavior is fixed, it must be fixed in the shared sub-sub-primitive so that all related macroinstructions inherit the correct behavior simultaneously.
+    - Tracing of sub-sub-primitive transitions is exposed via the environment variable `IVORY_TRACE_SSP=1`.
+  - **Function Calling & Closure Invariants**:
+    - **`FINISH_CALL_N` Operand**: Per Genera `i-defs.lisp:187-189`, `i-back-end.lisp:596-608`, and Alpha VLM `ifuncom1.as:210-216`, the lower 8 bits of the instruction operand encode `(1+ n-args)` (i.e. `n-args-+1`). Calling with 0 arguments encodes low byte `1`; calling with 2 arguments encodes low byte `3`.
+    - **`StartCall` Sequencing**: Call Starters (`0o50..=0o57`) advance sequentially to caller's `current_pc.address + 1, Phase::Even`, registering the callee entry in `reg::CONTINUATION` and asserting `cr.call_started = 1`.
+    - **`DataType::LexicalClosure`**: Closures point to `[environment, compiled_function]`. `StartCall` / `CallIndirect` unpacks the pair, pushes the `environment` onto the stack frame as an extra argument, sets `cr.extra_argument = 1`, and points `reg::CONTINUATION` to the inner compiled function. `FinishCall` computes `new_fp = iSP - nargs - (extra_arg ? 1 : 0)`, aligning `FP` with the frame header.
+  - **Physical Ivory (Rev 0–4) vs VLM (Rev 5) Boundaries**:
+    - **`ChipRevision` Register**: Physical Ivory chips return `1`, `2`, `3`, or `4` (`%REGISTER-CHIP-REVISION`). VLM returns `5`.
+    - **Boot Sequence**: Physical Ivory boots from physical Boot ROM EPROMs (`0o777400000`, reset vector `0o777400100`), initializing physical PHT and executing FEP firmware (`IFEP-Kernel`). VLM has no Boot ROM or FEP; host C life-support directly maps `.vlmf` worlds into memory.
+    - **I/O & Life Support Compatibility**: VLM compatibility with physical UX1200 hardware applies **strictly to `embChannel` structures** in shared memory (`embDiskChannel`, `embNetChannel`, console buffers). Motherboard-level hardware (WD33C93 SCSI, Merlin ECO registers, 82586 Ethernet, Z8530 UART) exists only on physical hardware and is not present in VLM.
+  - **Unified Address Resolution Invariant**:
+    - Target address resolution must exclusively route through `IvoryCpu::resolve_target_address` to maintain a single ground truth for Boot ROM physical ranges (`0o777400000`..`0o777577777`), Zone 31 PMA windows (`0xF800_0000`..), and virtual ROM routine prefixes (`0x00F8`, `0x04F8`, `0x0500`) without false-positive bitmasking.
 
 ---
 
