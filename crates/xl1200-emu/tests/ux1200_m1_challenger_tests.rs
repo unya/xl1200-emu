@@ -255,6 +255,7 @@ fn challenge_stepping_from_function_entry_17955() {
     dbg.life_support = Some(ls);
 
     // Test stepping from word 17,955 (0o777507103), the authentic EntryRestAccepted instruction
+    dbg.cpu.state.control = 24; // Min args required by function entry header
     dbg.cpu.state.pc = Pc::new(Address(0o777507103), Phase::Even);
     println!("Word at 0o777507103: {:?}", dbg.bus.read_word(Address(0o777507103)));
     let step_res = dbg.step_instruction();

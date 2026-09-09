@@ -37,6 +37,8 @@ pub struct IvoryCpu {
     pub alu_borrow: bool,
     /// ALU signed less-than indicator
     pub alu_less_than: bool,
+    /// Enable sub-sub-primitive execution tracing
+    pub trace_ssp: bool,
 }
 
 impl Default for IvoryCpu {
@@ -60,6 +62,7 @@ impl IvoryCpu {
             alu_overflow: false,
             alu_borrow: false,
             alu_less_than: false,
+            trace_ssp: std::env::var("IVORY_TRACE_SSP").is_ok(),
         }
     }
 
@@ -97,7 +100,7 @@ impl IvoryCpu {
         self.binding_stack_pointer = default_binding_stack;
         self.binding_stack_limit = default_binding_limit;
 
-        let initial_tos = Word::new(CdrCode::Next, DataType::Fixnum, 0);
+        let initial_tos = Word::new(CdrCode::Next, DataType::Nil, 0);
         self.state.tos = initial_tos;
         self.registers.write(reg::TOS, initial_tos);
 
@@ -130,7 +133,13 @@ impl IvoryCpu {
                 // Authentic Ivory virtual Boot ROM routine pointer resolution:
                 // High bits (0x00f8 prefix) indicate Boot ROM address space.
                 // Lower 19 bits (& 0x7_FFFF) represent the word offset relative to BOOT_ROM_START.
-                let target_addr = Address::BOOT_ROM_START + target_idx;
+                // For Solstice Device-PROM (18,464 words), the reset vector offset (0x8e40 = 36,416)
+                // is relative to the IFEP-Kernel base loaded above Device-PROM.
+                let target_addr = if bus.rom.word_count() == crate::life_support::LifeSupportManager::SOLSTICE_DEVICE_PROM_WORDS as usize {
+                    Address::BOOT_ROM_START + (bus.rom.word_count() as u32) + target_idx
+                } else {
+                    Address::BOOT_ROM_START + target_idx
+                };
                 self.state.pc = Pc::new(target_addr, Phase::Even);
             } else {
                 self.state.pc = Pc::RESET;
@@ -325,15 +334,11 @@ impl IvoryCpu {
     pub fn next_sequential_pc(current_pc: Pc, cdr: CdrCode, is_fullword: bool) -> Result<Pc, String> {
         if is_fullword {
             match cdr {
-                CdrCode::Next | CdrCode::Jump => Ok(Pc::new(current_pc.address + 1, Phase::Even)),
                 CdrCode::Normal => Ok(Pc::new(
                     Address(current_pc.address.as_u32().saturating_sub(1)),
                     Phase::Odd,
                 )),
-                CdrCode::Illegal => Err(format!(
-                    "Sequencer fence (CDR-NIL) encountered at fullword PC {:?}",
-                    current_pc
-                )),
+                _ => Ok(Pc::new(current_pc.address + 1, Phase::Even)),
             }
         } else {
             match (current_pc.phase, cdr) {
@@ -365,25 +370,33 @@ impl IvoryCpu {
         self.state.pc.phase = if (target_hw & 1) != 0 { Phase::Odd } else { Phase::Even };
     }
 
-    /// Push an authentic two-word call frame header for function calls.
+    /// Push an authentic call frame header for function calls.
     ///
-    /// Stack frame header consists of exactly:
+    /// Stack frame header consists of:
     /// - `FP + 0`: Continuation (`ret_pc`, CDR code Jump)
-    /// - `FP + 1`: Control Register (caller's saved control register)
+    /// - `FP + 1`: Control Register (caller's saved control register, CDR code Jump)
+    /// - `FP + 2`: Optional extra argument (e.g. lexical environment for closures)
     pub fn push_call_frame(&mut self, bus: &mut SystemBus, ret_pc: Pc) {
-        let current_cont = self.registers.read(reg::CONTINUATION).unwrap_or_else(|| {
-            let ret_tag = if ret_pc.phase == Phase::Even { DataType::EvenPc } else { DataType::OddPc };
-            Word::new(CdrCode::Jump, ret_tag, ret_pc.address.as_u32())
-        });
-        let saved_control = self.state.control;
+        crate::subprimitives::FrameSubprimitives::push_frame(
+            &mut self.state,
+            &mut self.registers,
+            bus,
+            ret_pc,
+            None,
+            self.trace_ssp,
+        );
+    }
 
-        // FP + 0: Continuation
-        self.push_stack(bus, current_cont);
-        // FP + 1: Control Register
-        self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, saved_control));
-
-        self.state.control |= 1 << 22; // cr.call-started
-        self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, self.state.control));
+    /// Push an authentic call frame header with an extra argument (e.g. lexical environment).
+    pub fn push_call_frame_with_extra(&mut self, bus: &mut SystemBus, ret_pc: Pc, extra_arg: Option<Word>) {
+        crate::subprimitives::FrameSubprimitives::push_frame(
+            &mut self.state,
+            &mut self.registers,
+            bus,
+            ret_pc,
+            extra_arg,
+            self.trace_ssp,
+        );
     }
 
     /// Activate a call frame immediately for tail-call / jump calls where no subsequent
@@ -637,14 +650,14 @@ impl IvoryCpu {
             match word.tag() {
                 DataType::CallCompiledEven | DataType::CallCompiledEvenPrefetch => {
                     let target_addr = Self::resolve_target_address(word.data());
-                    let ret_pc = Self::next_sequential_pc(current_pc, word.cdr(), true)?;
+                    let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
                     self.push_call_frame(bus, ret_pc);
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, DataType::EvenPc, target_addr.0));
                     self.state.pc = ret_pc;
                 }
                 DataType::CallCompiledOdd | DataType::CallCompiledOddPrefetch => {
                     let target_addr = Self::resolve_target_address(word.data());
-                    let ret_pc = Self::next_sequential_pc(current_pc, word.cdr(), true)?;
+                    let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
                     self.push_call_frame(bus, ret_pc);
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, DataType::OddPc, target_addr.0));
                     self.state.pc = ret_pc;
@@ -809,7 +822,7 @@ impl IvoryCpu {
 
                     // CALLEE CONFIRMED VALID:
                     let (entry_addr, phase) = Self::resolve_function_entry(target_fn, phys_addr);
-                    let ret_pc = Self::next_sequential_pc(current_pc, word.cdr(), true)?;
+                    let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
                     self.push_call_frame(bus, ret_pc);
                     let phase_tag = if phase == Phase::Odd { DataType::OddPc } else { DataType::EvenPc };
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, phase_tag, entry_addr.0));
@@ -817,7 +830,7 @@ impl IvoryCpu {
                 }
                 DataType::CallGeneric | DataType::GenericPrefetch => {
                     let target_addr = Self::resolve_target_address(word.data());
-                    let ret_pc = Self::next_sequential_pc(current_pc, word.cdr(), true)?;
+                    let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
                     self.push_call_frame(bus, ret_pc);
                     self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, DataType::GenericFunction, target_addr.0));
                     self.state.pc = ret_pc;
@@ -1059,19 +1072,71 @@ impl IvoryCpu {
 
             op::PUSH_LEXICAL_VAR_0..=op::PUSH_LEXICAL_VAR_7 => {
                 let var_idx = (inst.opcode - op::PUSH_LEXICAL_VAR_0) as u32;
-                let val = bus.read_word(self.state.fp + var_idx);
-                self.push_stack(bus, val);
+                let operand = self.read_operand(inst, bus);
+                if let Err(err) = crate::subprimitives::LexicalSubprimitives::push_lexical_var(
+                    &mut self.state,
+                    bus,
+                    operand,
+                    var_idx,
+                    self.trace_ssp,
+                ) {
+                    if let Err(trap_err) = self.take_pre_trap(
+                        bus,
+                        0o5100, // %ERROR-TRAP-VECTOR
+                        inst_pc,
+                        Some(Word::new(CdrCode::Next, DataType::Fixnum, 0)),
+                        Some(Word::new(CdrCode::Next, DataType::Locative, operand.data())),
+                    ) {
+                        self.state.halted = true;
+                        return Err(format!("PushLexicalVar error at PC {:?}: {} (trap error: {})", inst_pc, err, trap_err));
+                    }
+                }
             }
 
             op::POP_LEXICAL_VAR_0..=op::POP_LEXICAL_VAR_7 => {
                 let var_idx = (inst.opcode - op::POP_LEXICAL_VAR_0) as u32;
-                let val = self.pop_stack(bus);
-                bus.write_word(self.state.fp + var_idx, val);
+                let operand = self.read_operand(inst, bus);
+                if let Err(err) = crate::subprimitives::LexicalSubprimitives::pop_lexical_var(
+                    &mut self.state,
+                    bus,
+                    operand,
+                    var_idx,
+                    self.trace_ssp,
+                ) {
+                    if let Err(trap_err) = self.take_pre_trap(
+                        bus,
+                        0o5100, // %ERROR-TRAP-VECTOR
+                        inst_pc,
+                        Some(Word::new(CdrCode::Next, DataType::Fixnum, 0)),
+                        Some(Word::new(CdrCode::Next, DataType::Locative, operand.data())),
+                    ) {
+                        self.state.halted = true;
+                        return Err(format!("PopLexicalVar error at PC {:?}: {} (trap error: {})", inst_pc, err, trap_err));
+                    }
+                }
             }
 
             op::MOVEM_LEXICAL_VAR_0..=op::MOVEM_LEXICAL_VAR_7 => {
                 let var_idx = (inst.opcode - op::MOVEM_LEXICAL_VAR_0) as u32;
-                bus.write_word(self.state.fp + var_idx, self.state.tos);
+                let operand = self.read_operand(inst, bus);
+                if let Err(err) = crate::subprimitives::LexicalSubprimitives::movem_lexical_var(
+                    &self.state,
+                    bus,
+                    operand,
+                    var_idx,
+                    self.trace_ssp,
+                ) {
+                    if let Err(trap_err) = self.take_pre_trap(
+                        bus,
+                        0o5100, // %ERROR-TRAP-VECTOR
+                        inst_pc,
+                        Some(Word::new(CdrCode::Next, DataType::Fixnum, 0)),
+                        Some(Word::new(CdrCode::Next, DataType::Locative, operand.data())),
+                    ) {
+                        self.state.halted = true;
+                        return Err(format!("MovemLexicalVar error at PC {:?}: {} (trap error: {})", inst_pc, err, trap_err));
+                    }
+                }
             }
 
             // ============================================================
@@ -2382,11 +2447,17 @@ impl IvoryCpu {
             op::START_CALL => {
                 let fn_val = self.read_operand(inst, bus);
                 let ret_pc = self.state.pc;
-                self.push_call_frame(bus, ret_pc);
-
-                let (target_addr, phase) = Self::resolve_function_entry(fn_val, Address::RESET_PC);
-                let phase_tag = if phase == Phase::Odd { DataType::OddPc } else { DataType::EvenPc };
-                self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, phase_tag, target_addr.0));
+                if let Err(err) = crate::subprimitives::FrameSubprimitives::start_call(
+                    &mut self.state,
+                    &mut self.registers,
+                    bus,
+                    fn_val,
+                    ret_pc,
+                    self.trace_ssp,
+                ) {
+                    self.state.halted = true;
+                    return Err(format!("StartCall error at PC {:?}: {}", inst_pc, err));
+                }
             }
 
             op::FINISH_CALL_N | op::FINISH_CALL_N_APPLY | op::FINISH_CALL_TOS | op::FINISH_CALL_TOS_APPLY => {
@@ -2397,48 +2468,21 @@ impl IvoryCpu {
                     inst.raw & 0xFF
                 };
                 let val_disp = (inst.raw >> 8) & 0x3;
-                let extra_arg = if (self.state.control & (1 << 8)) != 0 { 1 } else { 0 };
-
-                let new_fp = Address(self.state.sp.as_u32().saturating_sub(n_args_plus_1 + extra_arg));
-                let new_lp = if is_apply { self.state.sp } else { self.state.sp + 1 };
-                let arg_size = new_lp.as_u32().saturating_sub(new_fp.as_u32());
-                let caller_frame_size = new_fp.as_u32().saturating_sub(self.state.fp.as_u32());
-
-                let mut new_control = self.state.control & !(
-                    (1 << 17) // ControlApply
-                    | (0x7 << 24) // ControlCleanupBits
-                    | (1 << 8) // ControlExtraArgument
-                    | (1 << 22) // ControlCallStarted
-                    | 0xFF // ControlArgumentSize
-                    | (0x3 << 18) // ControlValueDisposition
-                    | (0xFF << 9) // ControlCallerFrameSize
-                );
-                if is_apply {
-                    new_control |= 1 << 17;
-                }
-                new_control |= arg_size & 0xFF;
-                new_control |= (val_disp & 0x3) << 18;
-                new_control |= (caller_frame_size & 0xFF) << 9;
-
-                let callee_target = self.registers.read(reg::CONTINUATION).unwrap_or_default();
-                let phase = if callee_target.tag() == DataType::OddPc {
-                    Phase::Odd
-                } else {
-                    Phase::Even
-                };
-                let target_addr = Address(callee_target.data());
-
                 let return_pc = self.state.pc;
-                let ret_tag = if return_pc.phase == Phase::Odd { DataType::OddPc } else { DataType::EvenPc };
-                self.registers.write(reg::CONTINUATION, Word::new(CdrCode::Next, ret_tag, return_pc.address.as_u32()));
-                // Note: new_fp[0] already holds the caller's saved continuation pushed during start_call/call_indirect.
-                // Do not overwrite new_fp[0] here!
 
-                self.state.fp = new_fp;
-                self.state.lp = new_lp;
-                self.state.control = new_control;
-                self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, new_control));
-                self.state.pc = Pc::new(target_addr, phase);
+                if let Err(err) = crate::subprimitives::FrameSubprimitives::finish_call(
+                    &mut self.state,
+                    &mut self.registers,
+                    bus,
+                    n_args_plus_1,
+                    val_disp,
+                    is_apply,
+                    return_pc,
+                    self.trace_ssp,
+                ) {
+                    self.state.halted = true;
+                    return Err(format!("FinishCall error at PC {:?}: {}", inst_pc, err));
+                }
                 self.sync_registers_from_state();
             }
 
@@ -2454,58 +2498,17 @@ impl IvoryCpu {
                     },
                 };
 
-                let ret_val = return_val;
-                while self.state.fp.as_u32() > 0 {
-                    let val_disp = (self.state.control >> 18) & 0x3;
-                    let ret_cont = bus.read_word(self.state.fp);
-                    let control_register = bus.read_word(self.state.fp + 1);
-
-                    let caller_frame_size = (self.state.control >> 9) & 0xFF;
-                    let arg_size = control_register.data() & 0xFF;
-
-                    if val_disp != 2 {
-                        // Not ValueDispositionReturn: PC comes from CONTINUATION register
-                        let cont = self.registers.read(reg::CONTINUATION).unwrap_or(ret_cont);
-                        let phase = if cont.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
-                        self.state.pc = Pc::new(Address(cont.data()), phase);
-                    }
-                    // Restore caller's continuation from saved FP[0]
-                    self.registers.write(reg::CONTINUATION, ret_cont);
-
-                    let caller_fp = if self.state.fp.as_u32() >= caller_frame_size {
-                        self.state.fp - caller_frame_size
-                    } else {
-                        Address(0)
-                    };
-
-                    self.state.sp = Address(self.state.fp.as_u32().saturating_sub(1));
-                    self.state.tos = bus.read_word(self.state.sp);
-                    self.state.fp = caller_fp;
-                    self.state.lp = self.state.fp + arg_size;
-                    self.state.control = control_register.data();
-                    self.registers.write(reg::CONTROL_REGISTER, control_register);
-                    self.sync_registers_from_state();
-
-                    if val_disp == 2 {
-                        // ValueDispositionReturn: Tail-call return. Unwind caller frame as well.
-                        continue;
-                    }
-
-                    match val_disp {
-                        0 => {
-                            // ValueDispositionEffect: Discard return value
-                        }
-                        3 => {
-                            // ValueDispositionMultiple: Push V0, and push Fixnum 1 to TOS
-                            self.push_stack(bus, Word::new(CdrCode::Next, ret_val.tag(), ret_val.data()));
-                            self.push_stack(bus, Word::new(CdrCode::Next, DataType::Fixnum, 1));
-                        }
-                        _ => {
-                            self.push_stack(bus, ret_val);
-                        }
-                    }
-                    break;
+                if let Err(err) = crate::subprimitives::FrameSubprimitives::return_single(
+                    &mut self.state,
+                    &mut self.registers,
+                    bus,
+                    return_val,
+                    self.trace_ssp,
+                ) {
+                    self.state.halted = true;
+                    return Err(format!("ReturnSingle error at PC {:?}: {}", inst_pc, err));
                 }
+                self.sync_registers_from_state();
             }
 
             op::RETURN_MULTIPLE | op::RETURN_KLUDGE => {
@@ -2828,7 +2831,14 @@ impl IvoryCpu {
                     let elem = bus.read_word(elem_addr);
                     self.push_stack(bus, elem);
                 } else {
-                    return Err(format!("AREF_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
+                    self.push_stack(bus, array_word);
+                    return self.take_pre_trap(
+                        bus,
+                        0o5100, // %ERROR-TRAP-VECTOR
+                        inst_pc,
+                        Some(Word::new(CdrCode::Next, DataType::Fixnum, 0)),
+                        Some(Word::new(CdrCode::Next, DataType::Locative, array_word.data())),
+                    );
                 }
             }
 
@@ -2874,7 +2884,15 @@ impl IvoryCpu {
                     let elem_addr = Self::resolve_target_address(array_word.data().wrapping_add(index));
                     bus.write_word(elem_addr, new_val);
                 } else {
-                    return Err(format!("ASET_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
+                    self.push_stack(bus, new_val);
+                    self.push_stack(bus, array_word);
+                    return self.take_pre_trap(
+                        bus,
+                        0o5100, // %ERROR-TRAP-VECTOR
+                        inst_pc,
+                        Some(Word::new(CdrCode::Next, DataType::Fixnum, 0)),
+                        Some(Word::new(CdrCode::Next, DataType::Locative, array_word.data())),
+                    );
                 }
             }
 
@@ -2923,7 +2941,14 @@ impl IvoryCpu {
                     let elem_addr = Self::resolve_target_address(array_word.data() + index);
                     self.push_stack(bus, Word::new(CdrCode::Next, DataType::Locative, elem_addr.as_u32()));
                 } else {
-                    return Err(format!("ALOC_1 requires Array, String, or Locative operand, got {:?}", array_word.tag()));
+                    self.push_stack(bus, array_word);
+                    return self.take_pre_trap(
+                        bus,
+                        0o5100, // %ERROR-TRAP-VECTOR
+                        inst_pc,
+                        Some(Word::new(CdrCode::Next, DataType::Fixnum, 0)),
+                        Some(Word::new(CdrCode::Next, DataType::Locative, array_word.data())),
+                    );
                 }
             }
 
@@ -3293,7 +3318,9 @@ mod tests {
 
         cpu.step(&mut bus).unwrap();
 
-        // 1. Must advance sequentially in caller: PC.address + 1, Phase::Even
+        // 1. Fullword call instructions are Call Starters (StartCall). Regardless of CdrCode::Jump,
+        // sequential execution advances to caller's next instruction (call_pc.address + 1) to allow
+        // argument pushes, while reg::CONTINUATION holds target entry point until FinishCall branches.
         assert_eq!(cpu.state.pc.address, call_pc.address + 1);
         assert_eq!(cpu.state.pc.phase, Phase::Even);
 

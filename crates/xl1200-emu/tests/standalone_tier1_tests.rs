@@ -210,7 +210,7 @@ fn test_tier1_f04_kernel_cdr_and_tag_unpacking() {
     let pkg = load_authentic_kernel().expect("Authentic IFEP-Kernel binary should exist");
     // Verify first word has valid unpacked tag and CDR code
     let first_word = pkg.words[0];
-    assert_eq!(first_word.tag(), DataType::HeaderForward);
+    assert_eq!(first_word.tag(), DataType::OneQForward);
     assert_eq!(first_word.cdr(), CdrCode::Illegal);
 }
 

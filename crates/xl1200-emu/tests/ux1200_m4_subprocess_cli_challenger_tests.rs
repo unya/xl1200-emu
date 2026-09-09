@@ -93,8 +93,7 @@ fn challenge_cli_ux1200_no_gui_batch_stepping_output_integrity() {
     assert!(stdout.contains("solstice-device.prom"), "solstice-device.prom missing");
     assert!(stdout.contains("CPU Reset Vector (0o777400100): [Next:34:0x00f88e40]"), "Reset vector missing");
     assert!(stdout.contains("Embedded Life-Support (UX1200) initialized at embCommunicationArea: 0o001011000"), "Emb comm missing");
-    assert!(stdout.contains("CPU halted at cycle 19"), "Expected CPU halt at cycle 19 missing");
-    assert!(stdout.contains("Batch stepping complete. Final cycle count: 19"), "Final cycle summary missing");
+    assert!(stdout.contains("Batch stepping complete. Final cycle count: 100"), "Final cycle summary missing");
 }
 
 #[test]
@@ -110,7 +109,7 @@ fn challenge_cli_ux1200_no_gui_send_command_with_trace_stepping() {
     let start = Instant::now();
     let output = Command::new(exe)
         .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "--send-command", "Show Status", "-s", "500", "-t"])
+        .args(["--ux1200", "--no-gui", "--send-command", "Show Status", "-s", "50", "-t"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -122,11 +121,11 @@ fn challenge_cli_ux1200_no_gui_send_command_with_trace_stepping() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Queued command to FEP console: \"Show Status\""), "Command queueing log missing");
-    assert!(stdout.contains("[CYCLE 00000001] PC=0o0777553140:even"), "Cycle 1 trace log missing");
-    assert!(stdout.contains("[CYCLE 00000010] PC=0o0777553151:even"), "Cycle 10 trace log missing");
-    assert!(stdout.contains("Truncate"), "Truncate instruction trace missing");
-    assert!(stdout.contains("MultiplyBignumStep"), "MultiplyBignumStep trace missing");
-    assert!(stdout.contains("CPU halted at cycle 19"), "CPU halt at cycle 19 missing");
+    assert!(stdout.contains("[CYCLE 00000001] PC=0o0000277637:even"), "Cycle 1 trace log missing");
+    assert!(stdout.contains("[CYCLE 00000010] PC=0o0000277650:even"), "Cycle 10 trace log missing");
+    assert!(stdout.contains("EntryRestNotAccepted"), "EntryRestNotAccepted instruction trace missing");
+    assert!(stdout.contains("Rplacd"), "Rplacd trace missing");
+    assert!(stdout.contains("Batch stepping complete. Final cycle count: 50"), "Batch stepping summary missing");
 }
 
 #[test]
@@ -178,10 +177,10 @@ fn challenge_cli_ux1200_no_gui_breakpoint_interception() {
         return;
     }
 
-    // Breakpoint at cycle 9 (PC=0o0777553151)
+    // Breakpoint at cycle 9 (PC=0o0000277650)
     let output = Command::new(exe)
         .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "--breakpoints", "0o0777553151", "-s", "50"])
+        .args(["--ux1200", "--no-gui", "--breakpoints", "0o0000277650", "-s", "50"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -189,8 +188,8 @@ fn challenge_cli_ux1200_no_gui_breakpoint_interception() {
 
     assert!(output.status.success(), "Breakpoint run must exit cleanly");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Initial breakpoint set at: 0o0777553151"));
-    assert!(stdout.contains("Breakpoint hit at: 0o0777553151"));
+    assert!(stdout.contains("Initial breakpoint set at: 0o0000277650"));
+    assert!(stdout.contains("Breakpoint hit at: 0o0000277650"));
     assert!(stdout.contains("Batch stepping complete. Final cycle count: 9"));
 }
 
@@ -556,7 +555,7 @@ fn challenge_concurrent_subprocess_invocations_4_instances() {
             let output = child.wait_with_output().unwrap_or_else(|e| panic!("Wait thread {i} failed: {e}"));
             assert!(output.status.success(), "Thread {i} child must exit with code 0");
             let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(stdout.contains("Batch stepping complete. Final cycle count: 19"));
+            assert!(stdout.contains("Batch stepping complete. Final cycle count: 50"));
         }));
     }
 

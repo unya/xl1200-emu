@@ -685,18 +685,19 @@ fn test_tier4_authentic_reset_vector_dispatch_and_kernel_stepping() {
     assert!(!dbg.cpu.state.halted);
 
     // Step authentic guest cycles through IFEP-Kernel boot table
-    for cycle in 1..=7 {
+    for cycle in 1..=13 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok(), "Cycle {} execution failed: {:?}", cycle, step_res.err());
     }
 
-    assert_eq!(dbg.cpu.state.cycle_count, 7);
+    assert_eq!(dbg.cpu.state.cycle_count, 13);
     assert_ne!(dbg.cpu.state.pc.address, Address(xl1200_emu::macivory::COPROCESSOR_BOOT_ENTRY));
     assert!(!dbg.cpu.state.halted, "CPU must not halt during authentic kernel stepping");
 
-    // Cycle 8: Sequencer fence (CDR-NIL) at end of boot table halts cleanly
-    let step_res_c8 = dbg.step_instruction();
-    assert!(step_res_c8.is_err(), "Cycle 8 must encounter sequencer fence (CDR-NIL)");
+    // Cycle 14: Instruction fetch from unmapped address 0 halts cleanly
+    let step_res_c14 = dbg.step_instruction();
+    assert!(step_res_c14.is_err(), "Cycle 14 must encounter halt on unmapped memory");
+    assert!(dbg.cpu.state.halted);
 }
 
 #[test]

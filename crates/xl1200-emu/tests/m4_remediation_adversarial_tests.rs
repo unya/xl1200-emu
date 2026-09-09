@@ -70,7 +70,7 @@ fn test_adversarial_fullword_call_matrix_all_8_variants_with_cdr_jump() {
         (DataType::GenericPrefetch, DataType::GenericFunction, Phase::Even),
     ];
 
-    for (call_tag, expected_cont_tag, expected_phase) in call_variants {
+    for (call_tag, expected_cont_tag, _expected_phase) in call_variants {
         cpu.reset();
         let initial_sp = cpu.state.sp;
         let call_pc = Pc::new(Address(0o777400500), Phase::Even);
@@ -88,19 +88,18 @@ fn test_adversarial_fullword_call_matrix_all_8_variants_with_cdr_jump() {
         // Execute step
         cpu.step(&mut bus).unwrap();
 
-        // 1. Must immediately branch to target address with expected phase
+        // 1. Must sequentially advance caller to allow argument setup: PC.address + 1, Phase::Even
         assert_eq!(
             cpu.state.pc.address,
-            Address(target_raw),
-            "Call variant {:?} with CdrCode::Jump did not branch to target address",
+            call_pc.address + 1,
+            "Call variant {:?} with CdrCode::Jump must advance sequentially to PC+1",
             call_tag
         );
         assert_eq!(
             cpu.state.pc.phase,
-            expected_phase,
-            "Call variant {:?} with CdrCode::Jump did not set expected phase {:?}",
-            call_tag,
-            expected_phase
+            Phase::Even,
+            "Call variant {:?} with CdrCode::Jump must advance in Phase::Even",
+            call_tag
         );
 
         // 2. reg::CONTINUATION must record callee target and tag
@@ -130,7 +129,7 @@ fn test_adversarial_fullword_call_matrix_all_8_variants_with_cdr_jump() {
 
         let pushed_continuation = bus.read_word(initial_sp + 1);
         assert_eq!(pushed_continuation.cdr(), CdrCode::Jump);
-        assert_eq!(pushed_continuation.data(), (call_pc.address + 1).as_u32());
+        assert_eq!(pushed_continuation.data(), Address::RESET_PC.as_u32());
 
         // 4. Control register bit 22 (cr.call-started) must be asserted
         assert_ne!(
@@ -236,8 +235,11 @@ fn test_adversarial_call_indirect_target_resolution_matrix() {
     bus.write_word_ram(call_pc.address, Word::new(CdrCode::Jump, DataType::CallIndirect, target_cell.as_u32()));
     bus.write_word_ram(target_cell, Word::new(CdrCode::Next, DataType::EvenPc, final_fn_addr.as_u32()));
     cpu.step(&mut bus).unwrap();
-    assert_eq!(cpu.state.pc.address, final_fn_addr);
+    assert_eq!(cpu.state.pc.address, call_pc.address + 1);
     assert_eq!(cpu.state.pc.phase, Phase::Even);
+    let cont = cpu.registers.read(reg::CONTINUATION).unwrap();
+    assert_eq!(cont.tag(), DataType::EvenPc);
+    assert_eq!(cont.data(), final_fn_addr.as_u32());
 
     // Case B: Direct OddPc target
     cpu.reset();
@@ -245,8 +247,11 @@ fn test_adversarial_call_indirect_target_resolution_matrix() {
     bus.write_word_ram(call_pc.address, Word::new(CdrCode::Jump, DataType::CallIndirect, target_cell.as_u32()));
     bus.write_word_ram(target_cell, Word::new(CdrCode::Next, DataType::OddPc, final_fn_addr.as_u32()));
     cpu.step(&mut bus).unwrap();
-    assert_eq!(cpu.state.pc.address, final_fn_addr);
-    assert_eq!(cpu.state.pc.phase, Phase::Odd);
+    assert_eq!(cpu.state.pc.address, call_pc.address + 1);
+    assert_eq!(cpu.state.pc.phase, Phase::Even);
+    let cont = cpu.registers.read(reg::CONTINUATION).unwrap();
+    assert_eq!(cont.tag(), DataType::OddPc);
+    assert_eq!(cont.data(), final_fn_addr.as_u32());
 
     // Case C: Forwarding via OneQForward to CompiledFunction
     let fwd_cell = Address(0o777415000);
@@ -256,8 +261,11 @@ fn test_adversarial_call_indirect_target_resolution_matrix() {
     bus.write_word_ram(target_cell, Word::new(CdrCode::Next, DataType::OneQForward, fwd_cell.as_u32()));
     bus.write_word_ram(fwd_cell, Word::new(CdrCode::Next, DataType::CompiledFunction, final_fn_addr.as_u32()));
     cpu.step(&mut bus).unwrap();
-    assert_eq!(cpu.state.pc.address, final_fn_addr);
+    assert_eq!(cpu.state.pc.address, call_pc.address + 1);
     assert_eq!(cpu.state.pc.phase, Phase::Even);
+    let cont = cpu.registers.read(reg::CONTINUATION).unwrap();
+    assert_eq!(cont.tag(), DataType::EvenPc);
+    assert_eq!(cont.data(), final_fn_addr.as_u32());
 
     // Case D: Forwarding via HeaderForward to OddPc
     cpu.reset();
@@ -266,8 +274,11 @@ fn test_adversarial_call_indirect_target_resolution_matrix() {
     bus.write_word_ram(target_cell, Word::new(CdrCode::Next, DataType::HeaderForward, fwd_cell.as_u32()));
     bus.write_word_ram(fwd_cell, Word::new(CdrCode::Next, DataType::OddPc, final_fn_addr.as_u32()));
     cpu.step(&mut bus).unwrap();
-    assert_eq!(cpu.state.pc.address, final_fn_addr);
-    assert_eq!(cpu.state.pc.phase, Phase::Odd);
+    assert_eq!(cpu.state.pc.address, call_pc.address + 1);
+    assert_eq!(cpu.state.pc.phase, Phase::Even);
+    let cont = cpu.registers.read(reg::CONTINUATION).unwrap();
+    assert_eq!(cont.tag(), DataType::OddPc);
+    assert_eq!(cont.data(), final_fn_addr.as_u32());
 
     // Case E: Target cell contains Packed Instruction word (tag >= 0o60)
     cpu.reset();
@@ -275,8 +286,11 @@ fn test_adversarial_call_indirect_target_resolution_matrix() {
     bus.write_word_ram(call_pc.address, Word::new(CdrCode::Jump, DataType::CallIndirect, target_cell.as_u32()));
     bus.write_word_ram(target_cell, Word::new(CdrCode::Next, DataType::PackedInstruction(0o64), 0x1234_5678));
     cpu.step(&mut bus).unwrap();
-    assert_eq!(cpu.state.pc.address, target_cell);
+    assert_eq!(cpu.state.pc.address, call_pc.address + 1);
     assert_eq!(cpu.state.pc.phase, Phase::Even);
+    let cont = cpu.registers.read(reg::CONTINUATION).unwrap();
+    assert_eq!(cont.tag(), DataType::EvenPc);
+    assert_eq!(cont.data(), target_cell.as_u32());
 }
 
 // ============================================================================
@@ -467,21 +481,25 @@ fn test_adversarial_cdr_jump_call_and_callee_nested_lifecycle() {
     let call_word = Word::new(CdrCode::Jump, DataType::CallCompiledEven, callee_pc.as_u32());
     bus.write_word_ram(caller_pc.address, call_word);
 
-    // Place a barrier (HALT) at caller_pc + 1 to prove we NEVER fall into it
-    let barrier_word = Word::new(
-        CdrCode::Next,
-        DataType::PackedInstruction(0o60),
-        (ivory_core::instruction::op::HALT as u32) << 10,
-    );
-    bus.write_word_ram(caller_pc.address + 1, barrier_word);
-
-    // Step the call
+    // Step the call (StartCall)
     cpu.step(&mut bus).unwrap();
 
-    // 1. Must branch immediately to callee entry point, NOT hitting the barrier at caller_pc + 1
-    assert_eq!(cpu.state.pc.address, callee_pc, "Must branch immediately to callee entry point");
+    // 1. Caller advances sequentially to caller_pc + 1 in Phase::Even with callee in reg::CONTINUATION
+    assert_eq!(cpu.state.pc.address, caller_pc.address + 1);
     assert_eq!(cpu.state.pc.phase, Phase::Even);
-    assert!(!cpu.state.halted, "Must not execute halt barrier at caller_pc + 1");
+    assert!(!cpu.state.halted);
+
+    let cont = cpu.registers.read(reg::CONTINUATION).unwrap();
+    assert_eq!(cont.tag(), DataType::EvenPc);
+    assert_eq!(cont.data(), callee_pc.as_u32());
+
+    // Caller executes FinishCallN with 0 args to transfer control to callee_pc
+    let finish_caller_inst = ivory_core::instruction::HalfwordInstruction::from_raw(
+        ((ivory_core::instruction::op::FINISH_CALL_N as u32) << 10) | (1 << 8),
+    );
+    cpu.execute_instruction(finish_caller_inst, cpu.state.pc, &mut bus).unwrap();
+    assert_eq!(cpu.state.pc.address, callee_pc);
+    assert_eq!(cpu.state.pc.phase, Phase::Even);
 
     // 2. Callee now executes an inner function call to sub_callee at 0o777402000 with StartCall + FinishCall + ReturnSingle
     let sub_callee = Address(0o777402000);

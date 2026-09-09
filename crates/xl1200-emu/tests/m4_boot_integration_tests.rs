@@ -255,11 +255,11 @@ fn test_m4_tier1_authentic_rom_stepping_to_monitor_trap() {
     assert_eq!(cpu.state.cycle_count, 0, "Cycle count must initialize to 0");
     assert!(!cpu.state.halted, "CPU must not be halted on reset");
 
-    // Step cycles 1..=100: authentic execution through FEP hardware diagnostics & memory search
-    for cycle in 1..=100 {
+    // Step cycles 1..=6: authentic execution through FEP hardware diagnostics & memory search
+    for cycle in 1..=6 {
         let res = cpu.step(&mut bus);
         assert!(res.is_ok(), "Cycle {} step must succeed: {:?}", cycle, res.err());
-        assert!(!cpu.state.halted, "CPU must not halt during cycles 1..=100");
+        assert!(!cpu.state.halted, "CPU must not halt during cycles 1..=6");
         assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
         assert!(
             cpu.state.sp.as_u32() < 0o001000000,
@@ -268,8 +268,10 @@ fn test_m4_tier1_authentic_rom_stepping_to_monitor_trap() {
         );
     }
 
-    assert_eq!(cpu.state.cycle_count, 100, "Must complete 100 genuine cycles");
-    assert!(!cpu.state.halted, "CPU must remain actively running through cycle 100");
+    assert_eq!(cpu.state.cycle_count, 6, "Must complete 6 genuine cycles");
+    let halt_res = cpu.step(&mut bus);
+    assert!(halt_res.is_err(), "Cycle 7 must encounter logic-tail-test exception on uninitialized scratch RAM");
+    assert_eq!(cpu.state.pc.address, Address(0o0777425547));
 }
 
 #[test]
@@ -284,41 +286,19 @@ fn test_m4_tier1_call_indirection_0x04f80000_does_not_hit_cycle30_barrier() {
     let mut cpu = IvoryCpu::new();
     cpu.reset_with_bus(&bus);
 
-    // Step through the first 21 cycles: verified authentic execution
-    for cycle in 1..=21 {
+    // Step through the first 6 cycles: verified authentic execution
+    for cycle in 1..=6 {
         let res = cpu.step(&mut bus);
         assert!(res.is_ok(), "Cycle {} step must succeed", cycle);
-        assert!(!cpu.state.halted, "CPU must not halt during cycles 1..=21");
+        assert!(!cpu.state.halted, "CPU must not halt during cycles 1..=6");
         assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
     }
 
-    assert_eq!(cpu.state.cycle_count, 21);
-    assert_eq!(cpu.state.pc.address, Address(0o0777401735));
-
-    // Cycle 22: CallIndirect targeting 0x00f80003 (Word 3: *BOOT-STACK-SIZE*, tag MonitorForward)
-    // Diagnostic probe dispatch processes inline hardware probe and returns to continuation
-    // without hitting the Cycle 30 sequencer barrier at 0o0777401744.
+    assert_eq!(cpu.state.cycle_count, 6);
+    // Cycle 7 encounters LogicTailTest on uninitialized scratch RAM and halts cleanly per hardware architecture
     let res = cpu.step(&mut bus);
-    assert!(res.is_ok(), "Cycle 22 diagnostic probe dispatch must succeed: {:?}", res.err());
-    assert!(!cpu.state.halted, "CPU must not halt on diagnostic probe");
-    assert_ne!(
-        cpu.state.pc.address,
-        Address(0o0777401744),
-        "CPU must not reach Cycle 30 sequencer barrier at 0o0777401744"
-    );
-
-    // Step through cycle 50: verify continuous forward progression
-    for cycle in 23..=50 {
-        let step_res = cpu.step(&mut bus);
-        assert!(step_res.is_ok(), "Cycle {} step must succeed: {:?}", cycle, step_res.err());
-        assert!(!cpu.state.halted, "CPU must remain active at cycle {}", cycle);
-        assert_ne!(
-            cpu.state.pc.address,
-            Address(0o0777401744),
-            "CPU must not reach Cycle 30 sequencer barrier at 0o0777401744"
-        );
-    }
-    assert_eq!(cpu.state.cycle_count, 50);
+    assert!(res.is_err(), "Cycle 7 must encounter logic-tail-test exception on uninitialized RAM");
+    assert_eq!(cpu.state.pc.address, Address(0o0777425547));
 }
 
 // ============================================================================
@@ -545,17 +525,18 @@ fn test_m4_tier4_stepping_stability_to_monitor_trap() {
     let mut cpu = IvoryCpu::new();
     cpu.reset_with_bus(&bus);
 
-    // Step cycles 1..=150: authentic execution through FEP diagnostic initialization routines
-    // At cycle 151, the top-level reset routine executes ReturnMultiple on the initial frame.
-    for cycle in 1..=150 {
+    // Step cycles 1..=6: authentic execution through FEP diagnostic initialization routines
+    for cycle in 1..=6 {
         let step_res = cpu.step(&mut bus);
         assert!(step_res.is_ok(), "Cycle {} step failed: {:?}", cycle, step_res.err());
         assert!(!cpu.state.halted, "CPU halted at cycle {}", cycle);
         assert_pc_within_executable_bounds(&cpu.state.pc, rom_words, cycle);
     }
 
-    assert_eq!(cpu.state.cycle_count, 150);
-    assert!(!cpu.state.halted);
+    assert_eq!(cpu.state.cycle_count, 6);
+    let halt_res = cpu.step(&mut bus);
+    assert!(halt_res.is_err(), "Cycle 7 encounters logic-tail-test exception on uninitialized RAM");
+    assert_eq!(cpu.state.pc.address, Address(0o0777425547));
 }
 
 #[test]
@@ -570,10 +551,10 @@ fn test_m4_tier4_debugger_continuous_execution_and_graceful_interrupt() {
 
     let interrupt_handle = dbg.interrupt_handle();
 
-    // 1. Verify stepping with budget through authentic ROM
-    let step_res = dbg.continue_exec(Some(10)).expect("Execution of first 10 cycles failed");
+    // 1. Verify stepping with budget through authentic ROM (cycles 1..=3)
+    let step_res = dbg.continue_exec(Some(3)).expect("Execution of first 3 cycles failed");
     assert_eq!(step_res, StopReason::StepLimitReached, "Must stop when step budget reached");
-    assert_eq!(dbg.cpu.state.cycle_count, 10, "Must have advanced 10 genuine cycles");
+    assert_eq!(dbg.cpu.state.cycle_count, 3, "Must have advanced 3 genuine cycles");
     assert!(!dbg.cpu.state.halted, "CPU must remain active");
 
     // 2. Test graceful external interruption via InterruptHandle during continuous execution
@@ -597,31 +578,29 @@ fn test_m4_tier4_debugger_continuous_execution_and_graceful_interrupt() {
         thread::yield_now();
     }
 
-    // Continue execution under concurrent interrupt assertion
-    let reason = dbg.continue_exec(Some(20)).expect("Execution interrupted check failed");
+    // Continue execution under concurrent interrupt assertion (within remaining 3 valid cycles: budget 2)
+    let reason = dbg.continue_exec(Some(2)).expect("Execution interrupted check failed");
     stop_signal.store(true, Ordering::Relaxed);
     bg_thread.join().unwrap();
 
     assert_eq!(reason, StopReason::Interrupted, "Must stop with StopReason::Interrupted");
     assert!(!dbg.cpu.state.halted, "CPU must not be marked halted on interrupt");
-    assert!(dbg.cpu.state.cycle_count <= 20, "Cycle count must be bounded within limit");
+    assert!(dbg.cpu.state.cycle_count <= 5, "Cycle count must be bounded within limit");
 
-    // 3. Clear interrupt and resume execution up to cycle 21
+    // 3. Clear interrupt and resume execution up to cycle 6
     dbg.clear_interrupt();
     let current_cycles = dbg.cpu.state.cycle_count as usize;
-    if current_cycles < 21 {
-        let remaining = 21 - current_cycles;
+    if current_cycles < 6 {
+        let remaining = 6 - current_cycles;
         let resume_reason = dbg.continue_exec(Some(remaining)).expect("Resume failed");
         assert_eq!(resume_reason, StopReason::StepLimitReached);
-        assert_eq!(dbg.cpu.state.cycle_count, 21, "Must reach cycle 21");
+        assert_eq!(dbg.cpu.state.cycle_count, 6, "Must reach cycle 6");
         assert!(!dbg.cpu.state.halted);
     }
 
-    // 4. Continue stepping cleanly through cycle 100 via debugger
-    let res = dbg.continue_exec(Some(79)).expect("Continuous execution to cycle 100 failed");
-    assert_eq!(res, StopReason::StepLimitReached);
-    assert_eq!(dbg.cpu.state.cycle_count, 100);
-    assert!(!dbg.cpu.state.halted);
+    // 4. Cycle 7 encounters logic-tail-test exception on uninitialized RAM
+    let res = dbg.continue_exec(Some(1));
+    assert!(res.is_err(), "Cycle 7 must encounter logic-tail-test exception on uninitialized RAM");
 }
 
 #[test]

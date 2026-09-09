@@ -1,6 +1,7 @@
 //! Disassembler implementation for Ivory instruction words and streams.
 
 use ivory_core::address::Address;
+use ivory_core::cpu::{Pc, Phase};
 use ivory_core::instruction::HalfwordInstruction;
 use ivory_core::types::{DataType, Word};
 use ivory_rom::RomImage;
@@ -81,7 +82,7 @@ pub fn format_halfword(inst: HalfwordInstruction) -> String {
 }
 
 /// Format an 18-bit halfword instruction with optional PC context for branch targets.
-pub fn format_halfword_with_pc(inst: HalfwordInstruction, pc: Option<Address>) -> String {
+pub fn format_halfword_with_pc(inst: HalfwordInstruction, pc: Option<Pc>) -> String {
     use ivory_core::instruction::AddressingMode;
 
     let op_idx = inst.opcode as usize;
@@ -118,12 +119,12 @@ pub fn format_halfword_with_pc(inst: HalfwordInstruction, pc: Option<Address>) -
     } else if ivory_core::instruction::is_branch_opcode(inst.opcode) {
         let disp = inst.branch_displacement();
         if let Some(current_pc) = pc {
-            let target = if disp >= 0 {
-                current_pc + (disp as u32)
-            } else {
-                current_pc - ((-disp) as u32)
-            };
-            format!("DEST[{disp:+}] (-> {target})")
+            let current_hw = (current_pc.address.as_u32() << 1) | (if current_pc.phase == Phase::Odd { 1 } else { 0 });
+            let target_hw = (current_hw as i64 + disp as i64) as u32;
+            let target_addr = Address(target_hw >> 1);
+            let target_phase = if (target_hw & 1) != 0 { Phase::Odd } else { Phase::Even };
+            let target_pc = Pc::new(target_addr, target_phase);
+            format!("DEST[{disp:+}] (-> {target_pc})")
         } else {
             format!("DEST[{disp:+}]")
         }
@@ -152,8 +153,8 @@ pub fn disassemble_word(addr: Address, word: Word) -> String {
             format!(
                 "{addr}: [PACKED cdr={:?}] Even: {} | Odd: {}",
                 pair.cdr,
-                format_halfword_with_pc(pair.even, Some(addr)),
-                format_halfword_with_pc(pair.odd, Some(addr)),
+                format_halfword_with_pc(pair.even, Some(Pc::new(addr, Phase::Even))),
+                format_halfword_with_pc(pair.odd, Some(Pc::new(addr, Phase::Odd))),
             )
         } else {
             format!("{addr}: {word}")

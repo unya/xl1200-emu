@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use ivory_core::cpu::Pc;
 use ivory_core::instruction::HalfwordInstruction;
 use ivory_core::types::Word;
-use ivory_disasm::format_halfword;
+use ivory_disasm::format_halfword_with_pc;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -94,7 +94,7 @@ impl ExecutionTracer {
             };
             ("FULLWORD".to_string(), desc)
         } else {
-            (format!("{:#06o}", inst.raw), format_halfword(inst))
+            (format!("{:#06o}", inst.raw), format_halfword_with_pc(inst, Some(pc)))
         };
 
         let log_entry = format!(

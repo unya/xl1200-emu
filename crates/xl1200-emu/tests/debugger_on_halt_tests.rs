@@ -344,12 +344,12 @@ fn test_cli_debugger_on_halt_batch_non_interactive_ux1200() {
         "Fault reason line missing"
     );
     assert!(
-        combined.contains("Cycle Count:    8"),
-        "Cycle count 8 expected for standalone early halt"
+        combined.contains("Cycle Count:    6"),
+        "Cycle count 6 expected for standalone early halt"
     );
     assert!(
-        combined.contains("Faulting PC:    0o0777425237"),
-        "Faulting PC 0o0777425237 missing"
+        combined.contains("Faulting PC:    0o0777425547"),
+        "Faulting PC 0o0777425547 missing"
     );
     assert!(
         combined.contains("--- Register State ---"),
@@ -433,7 +433,7 @@ fn test_cli_default_no_debugger_on_halt_in_batch() {
 
     // In default batch mode without -H, standard halt log is emitted without full diagnostic summary
     assert!(
-        combined.contains("CPU execution error at cycle 8"),
+        combined.contains("cycle 6"),
         "Standard halt message must be present, got:\n{}",
         combined
     );
@@ -453,7 +453,7 @@ fn test_cli_send_command_guarded_against_halted_cpu() {
         return;
     }
 
-    // Run batch with --send-command and -s 50 where CPU halts at cycle 8
+    // Run batch with --send-command and -s 50 where CPU halts at cycle 6
     let output = Command::new(exe)
         .current_dir(&ws)
         .args(["--no-gui", "--send-command", "Show Status", "-s", "50"])
@@ -467,7 +467,7 @@ fn test_cli_send_command_guarded_against_halted_cpu() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{}\n{}", stdout, stderr);
     assert!(
-        combined.contains("cycle 8"),
-        "Must cleanly note CPU halt at cycle 8"
+        combined.contains("cycle 6"),
+        "Must cleanly note CPU halt at cycle 6"
     );
 }

@@ -135,18 +135,18 @@ fn test_stress_authentic_deep_stepping_2000_cycles() {
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
 
     // Step authentic cycles through authentic IFEP-Kernel instruction stream
-    for cycle in 1..=7 {
+    for cycle in 1..=13 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok(), "Cycle {} execution failed: {:?}", cycle, step_res.err());
     }
 
-    assert_eq!(dbg.cpu.state.cycle_count, 7);
+    assert_eq!(dbg.cpu.state.cycle_count, 13);
     assert_ne!(dbg.cpu.state.pc.address, Address(COPROCESSOR_BOOT_ENTRY));
     assert!(!dbg.cpu.state.halted, "CPU must not halt during deep kernel stepping");
 
-    // Cycle 8: Sequencer fence (CDR-NIL) at end of boot table halts cleanly
-    let step_res_c8 = dbg.step_instruction();
-    assert!(step_res_c8.is_err(), "Cycle 8 must encounter sequencer fence (CDR-NIL)");
+    // Cycle 14: Instruction fetch from unmapped address 0 halts cleanly
+    let step_res_c14 = dbg.step_instruction();
+    assert!(step_res_c14.is_err(), "Cycle 14 must encounter halt on unmapped memory");
 }
 
 #[test]

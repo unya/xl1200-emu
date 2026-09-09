@@ -638,16 +638,16 @@ fn test_adversarial_cycle_stepping_stress_500_1000_2000() {
     assert_eq!(cpu.state.pc.phase, Phase::Even);
 
     // Step authentic cycles through IFEP-Kernel boot table
-    for cycle in 1..=7 {
+    for cycle in 1..=13 {
         cpu.step(&mut bus).unwrap_or_else(|e| panic!("Step failed at cycle {cycle}: {e}"));
     }
-    assert_eq!(cpu.state.cycle_count, 7);
+    assert_eq!(cpu.state.cycle_count, 13);
     assert_ne!(cpu.state.pc.address, Address(0o777550473));
     assert!(!cpu.state.halted, "CPU must not halt during authentic kernel stepping");
 
-    // Cycle 8: Sequencer fence (CDR-NIL) at end of boot table halts cleanly
-    let res_c8 = cpu.step(&mut bus);
-    assert!(res_c8.is_err(), "Cycle 8 must encounter sequencer fence (CDR-NIL)");
+    // Cycle 14: Instruction fetch from unmapped address 0 halts cleanly
+    let res_c14 = cpu.step(&mut bus);
+    assert!(res_c14.is_err(), "Cycle 14 must encounter halt on unmapped memory");
 }
 
 // ============================================================================

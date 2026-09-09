@@ -410,7 +410,7 @@ fn test_return_multiple_disposition_matrix() {
     bus.write_word_ram(caller_pc.address, Word::new(CdrCode::Next, DataType::CallCompiledEven, call_target.as_u32()));
     cpu.step(&mut bus).unwrap();
 
-    let finish_mult = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (3 << 8) | 0);
+    let finish_mult = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (3 << 8) | 1);
     cpu.execute_instruction(finish_mult, cpu.state.pc, &mut bus).unwrap();
 
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 10));
@@ -433,7 +433,7 @@ fn test_return_multiple_disposition_matrix() {
     bus.write_word_ram(caller_pc.address, Word::new(CdrCode::Next, DataType::CallCompiledEven, call_target.as_u32()));
     cpu.step(&mut bus).unwrap();
 
-    let finish_val = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 0);
+    let finish_val = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 1);
     cpu.execute_instruction(finish_val, cpu.state.pc, &mut bus).unwrap();
 
     let ret_zero = HalfwordInstruction::from_raw(((op::RETURN_MULTIPLE as u32) << 10) | 0);
@@ -448,7 +448,7 @@ fn test_return_multiple_disposition_matrix() {
     bus.write_word_ram(caller_pc.address, Word::new(CdrCode::Next, DataType::CallCompiledEven, call_target.as_u32()));
     cpu.step(&mut bus).unwrap();
 
-    let finish_val2 = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 0);
+    let finish_val2 = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (1 << 8) | 1);
     cpu.execute_instruction(finish_val2, cpu.state.pc, &mut bus).unwrap();
 
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 100));
@@ -467,7 +467,7 @@ fn test_return_multiple_disposition_matrix() {
     bus.write_word_ram(caller_pc.address, Word::new(CdrCode::Next, DataType::CallCompiledEven, call_target.as_u32()));
     cpu.step(&mut bus).unwrap();
 
-    let finish_eff = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (0 << 8) | 0);
+    let finish_eff = HalfwordInstruction::from_raw(((op::FINISH_CALL_N as u32) << 10) | (0 << 8) | 1);
     cpu.execute_instruction(finish_eff, cpu.state.pc, &mut bus).unwrap();
 
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 1));
@@ -496,8 +496,8 @@ fn test_finish_call_n_and_apply() {
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 100));
     cpu.push_stack(&mut bus, Word::new(CdrCode::Next, DataType::Fixnum, 200));
 
-    // FINISH_CALL_N_APPLY with 2 arguments: opcode 0o135, disposition = 1, nargs = 2
-    let finish_apply = HalfwordInstruction::from_raw(((op::FINISH_CALL_N_APPLY as u32) << 10) | (1 << 8) | 2);
+    // FINISH_CALL_N_APPLY with 2 arguments: opcode 0o135, disposition = 1, n-args-+1 = 3
+    let finish_apply = HalfwordInstruction::from_raw(((op::FINISH_CALL_N_APPLY as u32) << 10) | (1 << 8) | 3);
     cpu.execute_instruction(finish_apply, cpu.state.pc, &mut bus).unwrap();
 
     // Verify PC entered callee

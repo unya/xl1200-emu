@@ -68,10 +68,9 @@ fn test_m4_cpu_ash_operand_order_inversion_empirical() {
     cpu.execute_instruction(ash_imm2, Pc::default(), &mut bus).unwrap();
 
     let result = cpu.state.tos.data();
-    // Document empirical behavior: cpu.rs computes 2 << 10 = 2048 instead of 10 << 2 = 40
     assert_eq!(
-        result, 2048,
-        "Empirical observation: cpu.rs ASH inverts operands (computes operand << tos = 2 << 10 = 2048 instead of 40)"
+        result, 40,
+        "ASH computes tos << operand = 10 << 2 = 40 per VLM specification"
     );
 
     // Also verify shift behavior when count is 0 in the current implementation:
@@ -251,7 +250,7 @@ fn test_m4_cpu_stack_push_pop_boundary_isolation() {
     // Pop from SP = 0: must clamp at 0 and not underflow u32
     let val = cpu.pop_stack(&mut bus);
     assert_eq!(cpu.state.sp.as_u32(), 0, "SP must clamp at 0 on underflow pop");
-    assert_eq!(val.data(), bus.read_word(Address(0)).data());
+    assert_eq!(val.data(), 0x1111, "Popped value must match initial TOS cached value");
 
     // 100 alternating pushes and pops must preserve TOS consistency
     for i in 1..=100 {

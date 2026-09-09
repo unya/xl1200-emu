@@ -97,11 +97,11 @@ When reverse engineering and implementing the emulator:
   - **Fullword vs. Packed Halfword Instructions**:
     - Tags `0o60..=0o77` are **Packed Instructions** (two 18-bit halfwords per word: Even in `<17:0>`, Odd in `<35:18>`).
     - Tags `< 0o60` are **Fullword Instructions / Literals**:
-      - `0o50..=0o57`: `CallCompiledEven`, `CallCompiledOdd`, `CallIndirect`, `CallGeneric`, and prefetch variants. The CPU pushes a call frame header (`ret_pc`, `old_fp`, `old_lp`) and jumps to the target entry point.
+      - `0o50..=0o57`: `CallCompiledEven`, `CallCompiledOdd`, `CallIndirect`, `CallGeneric`, and prefetch variants. These are **Call Starters** (`StartCall`). The CPU pushes the two-word stack frame header (`continuation`, `control`), writes the target entry point to `reg::CONTINUATION`, sets `cr.call_started = 1`, and advances **sequentially** to the caller's next instruction (`PC.address + 1`, `Phase::Even`) so arguments can be pushed before `FinishCall` branches to `CONTINUATION`.
       - Other tags `< 0o60` (`Fixnum`, `Symbol`, `Locative`, `Nil`, etc.): Immediate constant pushes. The CPU pushes the full 40-bit word directly to TOS and advances sequentially by 1 word (`PC.address += 1`, `Phase::Even`).
   - **Instruction Sequencing & `CdrCode::Jump`**:
-    - In Genera instruction streams, when an instruction word has `CdrCode::Jump` (`11_2` = 3), the word contains **only a single Even instruction**. Sequential execution advances directly to `PC.address + 1` in `Phase::Even`, bypassing any Odd phase padding or metadata.
-    - **Call Jump Branch Semantics**: For all fullword Call instructions (`CallCompiledEven`, `CallCompiledOdd`, `CallIndirect`, `CallGeneric`, and prefetch variants `0o50..=0o57`), when `word.cdr() == CdrCode::Jump`, the CPU **must branch immediately** to `self.state.pc = Pc::new(entry_addr, phase)`. Sequential fallthrough into subsequent words is illegal as compilers place sequencer fault barriers (`%halt`) directly after jump calls.
+    - In Genera instruction streams, when an instruction word has `CdrCode::Jump` (`11_2` = 3), the word contains **only a single Even instruction** or a single fullword. Sequential execution advances directly to `PC.address + 1` in `Phase::Even`, bypassing any Odd phase padding or metadata.
+    - **Fullword Call StartCall Semantics**: Fullword Call instructions (`0o50..=0o57`) are call starters, not immediate branches. Even with `CdrCode::Jump`, execution advances sequentially to let the caller push arguments and execute `FinishCall` (`FinishCallN`, `FinishCallTos`).
     - CDR code 1 (`CDR-NIL`) marks non-executable function trailers / debug metadata.
   - **Reset Vector Byte-Swapping vs ROM Format Invariant**:
     - **Physical EPROM Dumps (`fep330/rom.dump`, 26,214 words)**: The low 16 bits of the reset vector at `0o777400100` are byte-swapped across the 16-bit hardware data bus (`0x622b` <-> `0x2b62`).

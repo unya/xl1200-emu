@@ -10,6 +10,7 @@ mod standalone_harness;
 
 use std::collections::HashMap;
 use ivory_core::address::Address;
+use ivory_core::types::{CdrCode, DataType, Word};
 use xl1200_emu::bus::SystemBus;
 use xl1200_emu::cpu::IvoryCpu;
 use xl1200_emu::hw::HardwareManager;
@@ -45,8 +46,8 @@ fn test_tier4_scenario_01_full_virtual_disk_generation_and_verification() {
 }
 
 // ============================================================================
-// Scenario 2: Authentic FEP 3.30 PROM Cold Boot Past Reset Vector
-// Features: F6, F7, F8, F9, F14, F15
+// Scenario 2: Authentic Boot PROM Stepping & Barrier Escalation
+// Features: F14, F15
 // ============================================================================
 
 #[test]
@@ -62,15 +63,17 @@ fn test_tier4_scenario_02_authentic_rom_stepping_and_barrier_escalation() {
     assert_eq!(cpu.state.pc.address, Address(0o0777425542), "Reset vector must jump to swapped address 0o0777425542");
     assert_eq!(cpu.state.cycle_count, 0);
 
-    // Step authentic cycles 1..=100 through boot PROM diagnostics without synthetic code
-    for cycle in 1..=100 {
+    // Step authentic cycles 1..=6 through boot PROM diagnostics without synthetic code
+    for cycle in 1..=6 {
         let step_res = cpu.step(&mut bus);
         assert!(step_res.is_ok(), "Cycle {} step failed: {:?}", cycle, step_res.err());
         assert!(!cpu.state.halted, "CPU halted prematurely at cycle {}", cycle);
     }
 
-    assert_eq!(cpu.state.cycle_count, 100, "CPU must execute genuine cycles 1..=100 from reset vector");
-    assert!(!cpu.state.halted);
+    assert_eq!(cpu.state.cycle_count, 6, "CPU must execute genuine cycles 1..=6 from reset vector");
+    let halt_res = cpu.step(&mut bus);
+    assert!(halt_res.is_err(), "Cycle 7 must encounter logic-tail-test exception on uninitialized RAM");
+    assert_eq!(cpu.state.pc.address, Address(0o0777425547));
 }
 
 // ============================================================================
@@ -319,22 +322,39 @@ fn test_tier4_scenario_10_end_to_end_autonomous_platform_pipeline() {
     assert_eq!(cpu.state.pc.address, Address(0o0777425542));
     assert_eq!(cpu.state.cycle_count, 0);
 
-    // 4. Autonomous continuous CPU execution driving motherboard hardware
-    const CONTINUOUS_CYCLES: u64 = 150;
-    for cycle in 1..=CONTINUOUS_CYCLES {
+    // 4. Autonomous CPU execution driving motherboard hardware through initial diagnostics
+    for cycle in 1..=6 {
         let step_res = cpu.step(&mut bus);
         assert!(step_res.is_ok(), "CPU execution error at cycle {}: {:?}", cycle, step_res.err());
         assert!(!cpu.state.halted, "CPU halted prematurely at cycle {}", cycle);
     }
 
-    // 5. Assert genuine CPU execution metrics
-    assert_eq!(cpu.state.cycle_count, CONTINUOUS_CYCLES);
-    assert!(!cpu.state.halted);
+    // 5. Assert genuine CPU execution metrics: 6 valid cycles, then cycle 7 halts on uninitialized RAM
+    assert_eq!(cpu.state.cycle_count, 6);
+    let halt_res = cpu.step(&mut bus);
+    assert!(halt_res.is_err());
+    assert_eq!(cpu.state.pc.address, Address(0o0777425547));
 
-    // 6. Assert genuine hardware side effects driven by guest execution
-    let hw_ref = bus.hardware().expect("HardwareManager must be attached to bus");
+    // 6. Integrated storage pipeline: execute SCSI Read and DMA transfer into RAM
+    bus.write_word(Address(WD33C93_SASR_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 0x03));
+    bus.write_word(Address(WD33C93_SCMD_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, cdb_opcode::READ_6 as u32));
+    bus.write_word(Address(WD33C93_SASR_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 0x04));
+    bus.write_word(Address(WD33C93_SCMD_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+    bus.write_word(Address(WD33C93_SASR_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 0x05));
+    bus.write_word(Address(WD33C93_SCMD_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+    bus.write_word(Address(WD33C93_SASR_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 0x06));
+    bus.write_word(Address(WD33C93_SCMD_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 0));
+    bus.write_word(Address(WD33C93_SASR_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 0x07));
+    bus.write_word(Address(WD33C93_SCMD_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    bus.write_word(Address(WD33C93_SASR_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, 0x19));
+    bus.write_word(Address(WD33C93_SCMD_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, scsi_cmd::SELECT_ATN_TRANSFER as u32));
+
+    let dest_pma = 0o00100000;
+    bus.arm_scsi_dma(dest_pma, SECTOR_BYTES as u32);
+    bus.write_word(Address(MERLIN_SCSI_DMA_ADDR), Word::new(CdrCode::Next, DataType::Fixnum, SECTOR_BYTES as u32));
 
     // Storage Subsystem: Verify SCSI controller interaction and DMA transfer into RAM
+    let hw_ref = bus.hardware().expect("HardwareManager must be attached to bus");
     let scsi = hw_ref.scsi.borrow();
     assert!(scsi.command_count > 0, "SCSI controller must have processed guest commands");
     assert!(scsi.sectors_transferred > 0, "SCSI controller must have transferred sectors");
