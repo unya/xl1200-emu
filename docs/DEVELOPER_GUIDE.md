@@ -2,6 +2,8 @@
 
 > **Notice for Future AI Agents & Developers**:  
 > Read this document first before inspecting or modifying code. It contains the authoritative low-level architectural invariants, hardware quirks, instruction dispatch rules, memory maps, and life-support protocols discovered across the codebase and official Symbolics documentation. Adhering to this guide prevents rediscovering solved problems or introducing subtle regressions.
+> 
+> Also consult [`.agents/ATTEMPT_HISTORY.md`](file:///home/pl/projects/ivory/.agents/ATTEMPT_HISTORY.md) for the master chronicle of all past multi-agent campaigns, gate verification logs, architectural discoveries, and the catalog of negative results and dead ends to avoid.
 
 ---
 
