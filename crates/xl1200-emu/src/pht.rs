@@ -207,6 +207,10 @@ impl PageHashTable {
                 let pht0 = read_word(entry_addr);
                 let pht1 = read_word(entry_addr + 1);
                 let entry = PhtEntry::decode(pht0, pht1);
+                // If slot is empty, the VPN is not resident
+                if pht0.data() == 0 || (entry.vpn == 0 && !entry.wired) {
+                    return Err(PhtError::PageNotResident);
+                }
 
                 // Check if VPN matches
                 if entry.vpn == vpn {
@@ -227,7 +231,78 @@ impl PageHashTable {
             pht_offset = (rehash_state << 3) & self.mask;
         }
 
+        Err(PhtError::PageNotResident)
+    }
+
+    /// Insert a PHT entry into the Page Hash Table using a memory access closure.
+    ///
+    /// When `access(addr, None)` is called, the word at `addr` is read and returned.
+    /// When `access(addr, Some(word))` is called, `word` is written to `addr`.
+    pub fn insert<F>(
+        &self,
+        entry: PhtEntry,
+        mut access: F,
+    ) -> Result<(), PhtError>
+    where
+        F: FnMut(Address, Option<Word>) -> Word,
+    {
+        let vma = entry.vpn << 8;
+        let mut pht_offset = pht_hashbox(vma) & self.mask;
+        let mut rehash_state = entry.vpn;
+
+        for _probe in 0..self.num_buckets {
+            let bucket_base = self.base + pht_offset;
+
+            for entry_idx in 0..4 {
+                let entry_addr = bucket_base + (entry_idx * 2_u32);
+                let pht0 = access(entry_addr, None);
+                let pht1 = access(entry_addr + 1, None);
+                let existing = PhtEntry::decode(pht0, pht1);
+
+                // Slot is free if:
+                // 1) pht0 data is 0 or NULL (unoccupied slot)
+                // 2) existing.vpn matches entry.vpn (update in-place)
+                // 3) existing.vpn == 0 && !existing.wired
+                if pht0.data() == 0 || existing.vpn == entry.vpn || (existing.vpn == 0 && !existing.wired) {
+                    access(entry_addr, Some(entry.encode_pht0()));
+                    access(entry_addr + 1, Some(entry.encode_pht1()));
+                    return Ok(());
+                }
+
+                // If on last entry of bucket and it had end_collision_chain, we are extending the chain
+                if entry_idx == 3 && existing.end_collision_chain {
+                    let mut cleared = existing;
+                    cleared.end_collision_chain = false;
+                    access(entry_addr, Some(cleared.encode_pht0()));
+                }
+            }
+
+            rehash_state = pht_next(rehash_state);
+            pht_offset = (rehash_state << 3) & self.mask;
+        }
+
         Err(PhtError::MaxCollisionsExceeded)
+    }
+
+    /// Insert a PHT entry using separate read and write closures.
+    pub fn insert_rw<R, W>(
+        &self,
+        entry: PhtEntry,
+        mut read_word: R,
+        mut write_word: W,
+    ) -> Result<(), PhtError>
+    where
+        R: FnMut(Address) -> Word,
+        W: FnMut(Address, Word),
+    {
+        self.insert(entry, |addr, val| {
+            if let Some(w) = val {
+                write_word(addr, w);
+                Word::NULL
+            } else {
+                read_word(addr)
+            }
+        })
     }
 }
 
@@ -270,5 +345,36 @@ mod tests {
         assert!(decoded.write_protect);
         assert!(decoded.wired);
         assert!(!decoded.fault_request);
+    }
+
+    #[test]
+    fn test_pht_insert_and_lookup() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        let pht = PageHashTable::new(Address(0x1000), 16);
+        let mem = RefCell::new(HashMap::new());
+
+        let entry1 = PhtEntry::new(0x100, 0x200, false, true);
+        pht.insert_rw(
+            entry1,
+            |addr| *mem.borrow().get(&addr.as_u32()).unwrap_or(&Word::NULL),
+            |addr, word| {
+                mem.borrow_mut().insert(addr.as_u32(), word);
+            },
+        )
+        .expect("insert entry1");
+
+        let found = pht
+            .lookup(0x100, |addr| *mem.borrow().get(&addr.as_u32()).unwrap_or(&Word::NULL))
+            .expect("lookup entry1");
+
+        assert_eq!(found.vpn, 0x100);
+        assert_eq!(found.ppn, 0x200);
+        assert!(found.wired);
+
+        // Lookup nonexistent page should fail
+        let missing = pht.lookup(0x999, |addr| *mem.borrow().get(&addr.as_u32()).unwrap_or(&Word::NULL));
+        assert!(missing.is_err());
     }
 }

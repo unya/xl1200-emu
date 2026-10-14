@@ -3,7 +3,8 @@
 //! Implements the full 80+ internal hardware register map specified in
 //! Section 3.1.2 / Table 11 of the I-Machine Architecture Specification.
 
-use crate::pht::pht_hashbox;
+use crate::bus::SystemBus;
+use crate::pht::{pht_hashbox, PageHashTable};
 use ivory_core::address::Address;
 use ivory_core::types::{CdrCode, DataType, Word};
 use serde::{Deserialize, Serialize};
@@ -277,6 +278,35 @@ impl InternalRegisters {
         }
         true
     }
+
+    /// Return the physical base address configured in %REGISTER-PHT-BASE.
+    pub fn pht_base(&self) -> Address {
+        Address(self.pht_base.data() & 0x07FF_FFFF)
+    }
+
+    /// Return the bucket mask configured in %REGISTER-PHT-MASK.
+    pub fn pht_mask(&self) -> u32 {
+        self.pht_mask.data() & 0x0FFF_FFF8
+    }
+
+    /// Return the bucket count derived from %REGISTER-PHT-MASK.
+    pub fn pht_buckets(&self) -> usize {
+        (((self.pht_mask() >> 3) + 1) as usize).next_power_of_two().max(1)
+    }
+
+    /// Construct a PageHashTable descriptor matching the register settings.
+    pub fn create_pht(&self) -> PageHashTable {
+        PageHashTable::new(self.pht_base(), self.pht_buckets())
+    }
+
+    /// Write an internal register and synchronize bus PHT if PHT_BASE or PHT_MASK was modified.
+    pub fn write_with_bus_sync(&mut self, regno: u32, word: Word, bus: &mut SystemBus) -> bool {
+        let ok = self.write(regno, word);
+        if ok && (regno == reg::PHT_BASE || regno == reg::PHT_MASK) {
+            bus.sync_pht_from_registers(self);
+        }
+        ok
+    }
 }
 
 #[cfg(test)]
@@ -314,5 +344,32 @@ mod tests {
         let val = Word::new(CdrCode::Next, DataType::Fixnum, 999);
         assert!(!regs.write(reg::CHIP_REVISION, val));
         assert_eq!(regs.read(reg::CHIP_REVISION).unwrap().data(), 0);
+    }
+
+    #[test]
+    fn test_pht_register_bus_sync() {
+        use ivory_rom::RomImage;
+
+        let mut regs = InternalRegisters::new();
+        let mut bus = SystemBus::new(RomImage::empty());
+
+        assert!(bus.pht.is_none());
+
+        regs.write_with_bus_sync(
+            reg::PHT_BASE,
+            Word::new(CdrCode::Next, DataType::Locative, 0x00040000),
+            &mut bus,
+        );
+        assert!(bus.pht.is_some());
+        let pht = bus.pht.as_ref().unwrap();
+        assert_eq!(pht.base, Address(0x00040000));
+
+        regs.write_with_bus_sync(
+            reg::PHT_MASK,
+            Word::new(CdrCode::Next, DataType::Fixnum, (2047) << 3),
+            &mut bus,
+        );
+        let pht = bus.pht.as_ref().unwrap();
+        assert_eq!(pht.num_buckets, 2048);
     }
 }

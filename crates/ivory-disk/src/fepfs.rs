@@ -135,6 +135,13 @@ pub fn translate_unix_to_genera(buf: &mut [u8]) {
     }
 }
 
+/// Swap bytes of 32-bit words in-place across a byte buffer.
+pub fn bswap32_slice(buf: &mut [u8]) {
+    for chunk in buf.chunks_exact_mut(4) {
+        chunk.reverse();
+    }
+}
+
 /// In-memory representation of an authentic FEPFS `LABL` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LablBlock {
@@ -648,6 +655,15 @@ impl<T: Read + Write + Seek> Fepfs<T> {
             .ok_or_else(|| FepfsError::FileNotFound(pathname.to_string()))?;
 
         self.read_file_by_info(&info, translate_chars)
+    }
+
+    /// Read raw file bytes and apply 32-bit word byte-swapping matching Sun-UX read-fep-file.c.
+    pub fn read_file_bswapped(&mut self, pathname: &str) -> Result<Vec<u8>, FepfsError> {
+        let mut data = self.read_file(pathname, false)?;
+        let padded_len = (data.len() + 3) & !3;
+        data.resize(padded_len, 0);
+        bswap32_slice(&mut data);
+        Ok(data)
     }
 
     /// Read file bytes given its parsed `FepfsFileInfo`.

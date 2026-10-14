@@ -506,3 +506,337 @@ fn challenge_status_queue_saturation_command_loss() {
     assert_eq!(disk.command_queue.filled(&bus), 0, "Command was removed from command_queue");
     assert_eq!(queue_items, 31, "Status queue could not hold the 32nd command");
 }
+
+// ============================================================================
+// Challenge 8: Extreme multi-DAP commands (32 DAPs and 64 DAPs, memory & file)
+// Stress-tests scatter-gather far beyond the original 16-DAP limit.
+// ============================================================================
+#[test]
+fn challenge_extreme_multi_dap_32_and_64_scatter_gather() {
+    let mut bus = SystemBus::new(RomImage::empty());
+    let disk_addr = Address(0o001014000);
+    let cmd_addr = Address(0o001057000);
+
+    let mut disk = DiskChannel::new_memory(&mut bus, disk_addr, 0, 20);
+
+    // ------------------------------------------------------------------------
+    // Sub-test 8A: 32 DAPs, untagged 32-bit words (32 * 10 = 320 words = 1 page)
+    // ------------------------------------------------------------------------
+    const DAP_COUNT_32: usize = 32;
+    const WORDS_PER_DAP_32: u32 = 10;
+    let mut write_addrs_32 = Vec::new();
+    let mut read_addrs_32 = Vec::new();
+
+    for i in 0..DAP_COUNT_32 {
+        write_addrs_32.push(Address(0o001100000 + (i as u32) * 0o40));
+        read_addrs_32.push(Address(0o001200000 + (i as u32) * 0o40));
+    }
+
+    // Populate 32 disjoint write buffers with unique pattern
+    for (dap_idx, &addr) in write_addrs_32.iter().enumerate() {
+        for w in 0..WORDS_PER_DAP_32 {
+            let val = ((dap_idx as u32 + 1) << 20) | (w + 1);
+            bus.write_word(addr + w, Word::new(CdrCode::Next, DataType::Fixnum, val));
+        }
+    }
+
+    // Write Page 2 using 32 DAPs
+    bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, DiskCmd::Write.opcode()));
+    bus.write_word(cmd_addr + 3, Word::new(CdrCode::Next, DataType::Fixnum, 2)); // Page 2
+    bus.write_word(cmd_addr + 4, Word::new(CdrCode::Next, DataType::Fixnum, 1)); // 1 page
+    bus.write_word(cmd_addr + 5, Word::new(CdrCode::Next, DataType::Fixnum, DAP_COUNT_32 as u32));
+
+    for (dap_idx, &addr) in write_addrs_32.iter().enumerate() {
+        let dap_addr = cmd_addr + 8 + (dap_idx as u32) * 2;
+        bus.write_word(dap_addr, Word::new(CdrCode::Next, DataType::Fixnum, to_emb_ptr(addr)));
+        bus.write_word(dap_addr + 1, Word::new(CdrCode::Next, DataType::Fixnum, WORDS_PER_DAP_32));
+    }
+
+    disk.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+    disk.poll(&mut bus);
+
+    assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Won as u32);
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 0);
+
+    // Verify all 32 DAPs were genuinely written to disk backing
+    if let DiskBacking::Memory(ref mem) = disk.backing {
+        let page2_off = (2 * FEP_PAGE_SIZE) as usize;
+        for dap_idx in 0..DAP_COUNT_32 {
+            let dap_off = page2_off + dap_idx * (WORDS_PER_DAP_32 as usize * 4);
+            for w in 0..WORDS_PER_DAP_32 {
+                let off = dap_off + (w as usize) * 4;
+                let val = u32::from_be_bytes([mem[off], mem[off + 1], mem[off + 2], mem[off + 3]]);
+                let expected = ((dap_idx as u32 + 1) << 20) | (w + 1);
+                assert_eq!(
+                    val, expected,
+                    "Memory backing mismatch on Page 2 at DAP {dap_idx}, word {w}: expected {expected:#010X}, got {val:#010X}"
+                );
+            }
+        }
+    }
+
+    // Read back Page 2 into 32 completely disjoint destination buffers
+    for &addr in &read_addrs_32 {
+        for w in 0..WORDS_PER_DAP_32 {
+            bus.write_word(addr + w, Word::new(CdrCode::Next, DataType::Fixnum, 0));
+        }
+    }
+
+    bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, DiskCmd::Read.opcode()));
+    bus.write_word(cmd_addr + 3, Word::new(CdrCode::Next, DataType::Fixnum, 2));
+    bus.write_word(cmd_addr + 4, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    bus.write_word(cmd_addr + 5, Word::new(CdrCode::Next, DataType::Fixnum, DAP_COUNT_32 as u32));
+
+    for (dap_idx, &addr) in read_addrs_32.iter().enumerate() {
+        let dap_addr = cmd_addr + 8 + (dap_idx as u32) * 2;
+        bus.write_word(dap_addr, Word::new(CdrCode::Next, DataType::Fixnum, to_emb_ptr(addr)));
+        bus.write_word(dap_addr + 1, Word::new(CdrCode::Next, DataType::Fixnum, WORDS_PER_DAP_32));
+    }
+
+    disk.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+    disk.poll(&mut bus);
+
+    assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Won as u32);
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 0);
+
+    for (dap_idx, &addr) in read_addrs_32.iter().enumerate() {
+        for w in 0..WORDS_PER_DAP_32 {
+            let actual = bus.read_word(addr + w).data();
+            let expected = ((dap_idx as u32 + 1) << 20) | (w + 1);
+            assert_eq!(
+                actual, expected,
+                "Read-back mismatch on 32 DAPs at DAP {dap_idx}, word {w}: expected {expected:#010X}, got {actual:#010X}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Sub-test 8B: 32 DAPs, 40-bit tagged words (32 * 8 = 256 words = 1 page)
+    // ------------------------------------------------------------------------
+    const WORDS_PER_DAP_TAGGED: u32 = 8;
+    let mut write_addrs_tagged = Vec::new();
+    let mut read_addrs_tagged = Vec::new();
+
+    for i in 0..DAP_COUNT_32 {
+        write_addrs_tagged.push(Address(0o001300000 + (i as u32) * 0o40));
+        read_addrs_tagged.push(Address(0o001400000 + (i as u32) * 0o40));
+    }
+
+    let cdrs = [CdrCode::Next, CdrCode::Nil, CdrCode::Jump];
+    let dtps = [DataType::Fixnum, DataType::Symbol, DataType::List, DataType::SingleFloat, DataType::Locative];
+
+    for (dap_idx, &addr) in write_addrs_tagged.iter().enumerate() {
+        for w in 0..WORDS_PER_DAP_TAGGED {
+            let cdr = cdrs[(dap_idx + w as usize) % cdrs.len()];
+            let dtp = dtps[(dap_idx * 3 + w as usize) % dtps.len()];
+            let val = ((dap_idx as u32 + 1) << 24) | 0x00FF_0000 | (w + 1);
+            bus.write_word(addr + w, Word::new(cdr, dtp, val));
+        }
+    }
+
+    // Write Page 4 in tagged mode (op = 2 | 0x08 = 0x0A)
+    bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, 2 | 0x08));
+    bus.write_word(cmd_addr + 3, Word::new(CdrCode::Next, DataType::Fixnum, 4));
+    bus.write_word(cmd_addr + 4, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    bus.write_word(cmd_addr + 5, Word::new(CdrCode::Next, DataType::Fixnum, DAP_COUNT_32 as u32));
+
+    for (dap_idx, &addr) in write_addrs_tagged.iter().enumerate() {
+        let dap_addr = cmd_addr + 8 + (dap_idx as u32) * 2;
+        bus.write_word(dap_addr, Word::new(CdrCode::Next, DataType::Fixnum, to_emb_ptr(addr)));
+        bus.write_word(dap_addr + 1, Word::new(CdrCode::Next, DataType::Fixnum, WORDS_PER_DAP_TAGGED));
+    }
+
+    disk.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+    disk.poll(&mut bus);
+
+    assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Won as u32);
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 0);
+
+    // Read back Page 4 in tagged mode (op = 1 | 0x08 = 0x09)
+    bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, 1 | 0x08));
+    bus.write_word(cmd_addr + 3, Word::new(CdrCode::Next, DataType::Fixnum, 4));
+    bus.write_word(cmd_addr + 4, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    bus.write_word(cmd_addr + 5, Word::new(CdrCode::Next, DataType::Fixnum, DAP_COUNT_32 as u32));
+
+    for (dap_idx, &addr) in read_addrs_tagged.iter().enumerate() {
+        let dap_addr = cmd_addr + 8 + (dap_idx as u32) * 2;
+        bus.write_word(dap_addr, Word::new(CdrCode::Next, DataType::Fixnum, to_emb_ptr(addr)));
+        bus.write_word(dap_addr + 1, Word::new(CdrCode::Next, DataType::Fixnum, WORDS_PER_DAP_TAGGED));
+    }
+
+    disk.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+    disk.poll(&mut bus);
+
+    assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Won as u32);
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 0);
+
+    for (dap_idx, &addr) in read_addrs_tagged.iter().enumerate() {
+        for w in 0..WORDS_PER_DAP_TAGGED {
+            let expected_cdr = cdrs[(dap_idx + w as usize) % cdrs.len()];
+            let expected_dtp = dtps[(dap_idx * 3 + w as usize) % dtps.len()];
+            let expected_val = ((dap_idx as u32 + 1) << 24) | 0x00FF_0000 | (w + 1);
+
+            let word = bus.read_word(addr + w);
+            assert_eq!(word.cdr(), expected_cdr, "Tagged CDR mismatch at DAP {dap_idx}, word {w}");
+            assert_eq!(word.tag(), expected_dtp, "Tagged DataType mismatch at DAP {dap_idx}, word {w}");
+            assert_eq!(word.data(), expected_val, "Tagged Data mismatch at DAP {dap_idx}, word {w}");
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Sub-test 8C: Extreme 64 DAPs, 2 pages (64 * 10 = 640 words = 2 pages)
+    // ------------------------------------------------------------------------
+    const DAP_COUNT_64: usize = 64;
+    let mut write_addrs_64 = Vec::new();
+    let mut read_addrs_64 = Vec::new();
+
+    for i in 0..DAP_COUNT_64 {
+        write_addrs_64.push(Address(0o001500000 + (i as u32) * 0o40));
+        read_addrs_64.push(Address(0o001600000 + (i as u32) * 0o40));
+    }
+
+    for (dap_idx, &addr) in write_addrs_64.iter().enumerate() {
+        for w in 0..10 {
+            let val = ((dap_idx as u32 + 1) << 16) | 0xABCD_0000 | (w + 1);
+            bus.write_word(addr + w, Word::new(CdrCode::Next, DataType::Fixnum, val));
+        }
+    }
+
+    // Write Pages 6 and 7 using 64 DAPs
+    bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, DiskCmd::Write.opcode()));
+    bus.write_word(cmd_addr + 3, Word::new(CdrCode::Next, DataType::Fixnum, 6)); // Page 6
+    bus.write_word(cmd_addr + 4, Word::new(CdrCode::Next, DataType::Fixnum, 2)); // 2 pages
+    bus.write_word(cmd_addr + 5, Word::new(CdrCode::Next, DataType::Fixnum, DAP_COUNT_64 as u32));
+
+    for (dap_idx, &addr) in write_addrs_64.iter().enumerate() {
+        let dap_addr = cmd_addr + 8 + (dap_idx as u32) * 2;
+        bus.write_word(dap_addr, Word::new(CdrCode::Next, DataType::Fixnum, to_emb_ptr(addr)));
+        bus.write_word(dap_addr + 1, Word::new(CdrCode::Next, DataType::Fixnum, 10));
+    }
+
+    disk.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+    disk.poll(&mut bus);
+
+    assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Won as u32);
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 0);
+
+    // Read back Pages 6 and 7 into 64 buffers
+    bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, DiskCmd::Read.opcode()));
+    bus.write_word(cmd_addr + 3, Word::new(CdrCode::Next, DataType::Fixnum, 6));
+    bus.write_word(cmd_addr + 4, Word::new(CdrCode::Next, DataType::Fixnum, 2));
+    bus.write_word(cmd_addr + 5, Word::new(CdrCode::Next, DataType::Fixnum, DAP_COUNT_64 as u32));
+
+    for (dap_idx, &addr) in read_addrs_64.iter().enumerate() {
+        let dap_addr = cmd_addr + 8 + (dap_idx as u32) * 2;
+        bus.write_word(dap_addr, Word::new(CdrCode::Next, DataType::Fixnum, to_emb_ptr(addr)));
+        bus.write_word(dap_addr + 1, Word::new(CdrCode::Next, DataType::Fixnum, 10));
+    }
+
+    disk.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+    disk.poll(&mut bus);
+
+    assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Won as u32);
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 0);
+
+    for (dap_idx, &addr) in read_addrs_64.iter().enumerate() {
+        for w in 0..10 {
+            let actual = bus.read_word(addr + w).data();
+            let expected = ((dap_idx as u32 + 1) << 16) | 0xABCD_0000 | (w + 1);
+            assert_eq!(
+                actual, expected,
+                "64-DAP read mismatch at DAP {dap_idx}, word {w}: expected {expected:#010X}, got {actual:#010X}"
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Challenge 9: Extreme 32-DAP streaming transfer with File backing
+// ============================================================================
+#[test]
+fn challenge_extreme_32_dap_file_backing_stream() {
+    let mut bus = SystemBus::new(RomImage::empty());
+    let disk_addr = Address(0o001014000);
+    let cmd_addr = Address(0o001057000);
+
+    let temp_dir = std::env::temp_dir();
+    let temp_file_path = temp_dir.join(format!("xl1200_test_disk_32dap_{}.img", std::process::id()));
+
+    // Create a 10-page file (12800 bytes)
+    {
+        let mut f = std::fs::File::create(&temp_file_path).expect("Failed to create temp disk file");
+        use std::io::Write;
+        f.write_all(&vec![0u8; (10 * FEP_PAGE_SIZE) as usize]).expect("Failed to initialize temp disk file");
+    }
+
+    let mut disk = DiskChannel::new_file(&mut bus, disk_addr, 0, temp_file_path.clone())
+        .expect("Failed to open file-backed DiskChannel");
+
+    // 32 DAPs of 10 words each = 320 words = 1 page
+    const DAP_COUNT: usize = 32;
+    const WORDS_PER_DAP: u32 = 10;
+    let mut write_addrs = Vec::new();
+    let mut read_addrs = Vec::new();
+
+    for i in 0..DAP_COUNT {
+        write_addrs.push(Address(0o001100000 + (i as u32) * 0o40));
+        read_addrs.push(Address(0o001200000 + (i as u32) * 0o40));
+    }
+
+    for (dap_idx, &addr) in write_addrs.iter().enumerate() {
+        for w in 0..WORDS_PER_DAP {
+            let val = 0x5500_0000 | ((dap_idx as u32 + 1) << 12) | w;
+            bus.write_word(addr + w, Word::new(CdrCode::Next, DataType::Fixnum, val));
+        }
+    }
+
+    // Write to page 1 via File backing with 32 DAPs
+    bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, DiskCmd::Write.opcode()));
+    bus.write_word(cmd_addr + 3, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    bus.write_word(cmd_addr + 4, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    bus.write_word(cmd_addr + 5, Word::new(CdrCode::Next, DataType::Fixnum, DAP_COUNT as u32));
+
+    for (dap_idx, &addr) in write_addrs.iter().enumerate() {
+        let dap_addr = cmd_addr + 8 + (dap_idx as u32) * 2;
+        bus.write_word(dap_addr, Word::new(CdrCode::Next, DataType::Fixnum, to_emb_ptr(addr)));
+        bus.write_word(dap_addr + 1, Word::new(CdrCode::Next, DataType::Fixnum, WORDS_PER_DAP));
+    }
+
+    disk.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+    disk.poll(&mut bus);
+
+    assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Won as u32);
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 0);
+
+    // Read back from page 1 into read_addrs with 32 DAPs
+    bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, DiskCmd::Read.opcode()));
+    bus.write_word(cmd_addr + 3, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    bus.write_word(cmd_addr + 4, Word::new(CdrCode::Next, DataType::Fixnum, 1));
+    bus.write_word(cmd_addr + 5, Word::new(CdrCode::Next, DataType::Fixnum, DAP_COUNT as u32));
+
+    for (dap_idx, &addr) in read_addrs.iter().enumerate() {
+        let dap_addr = cmd_addr + 8 + (dap_idx as u32) * 2;
+        bus.write_word(dap_addr, Word::new(CdrCode::Next, DataType::Fixnum, to_emb_ptr(addr)));
+        bus.write_word(dap_addr + 1, Word::new(CdrCode::Next, DataType::Fixnum, WORDS_PER_DAP));
+    }
+
+    disk.command_queue.put_word(&mut bus, to_emb_ptr(cmd_addr));
+    disk.poll(&mut bus);
+
+    assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Won as u32);
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 0);
+
+    for (dap_idx, &addr) in read_addrs.iter().enumerate() {
+        for w in 0..WORDS_PER_DAP {
+            let actual = bus.read_word(addr + w).data();
+            let expected = 0x5500_0000 | ((dap_idx as u32 + 1) << 12) | w;
+            assert_eq!(
+                actual, expected,
+                "File-backed 32-DAP read mismatch at DAP {dap_idx}, word {w}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_file(&temp_file_path);
+}
+

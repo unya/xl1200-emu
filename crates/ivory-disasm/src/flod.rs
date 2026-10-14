@@ -49,6 +49,23 @@ impl FlodFile {
             bail!("FLOD file is too small ({} bytes)", bytes.len());
         }
 
+        let mut swapped_buf;
+        let bytes = if bytes.len() >= 4 && &bytes[0..4] == b"PEFI" {
+            swapped_buf = bytes.to_vec();
+            let padded_len = (swapped_buf.len() + 3) & !3;
+            swapped_buf.resize(padded_len, 0);
+            for chunk in swapped_buf.chunks_exact_mut(4) {
+                chunk.reverse();
+            }
+            &swapped_buf[..]
+        } else {
+            bytes
+        };
+
+        if bytes.len() < 25 {
+            bail!("FLOD file is too small ({} bytes)", bytes.len());
+        }
+
         if &bytes[0..13] != FLOD_MAGIC {
             bail!(
                 "Invalid FLOD magic: expected {:?}, got {:?}",
@@ -177,6 +194,11 @@ impl FlodFile {
     pub fn total_words(&self) -> usize {
         self.sections.iter().map(|s| s.words.len()).sum()
     }
+
+    /// Lookup a command by name (case-insensitive).
+    pub fn lookup_command(&self, name: &str) -> Option<&FlodCommand> {
+        self.commands.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +244,32 @@ mod tests {
         assert!(cmd_names.contains(&"Load World"));
         assert!(cmd_names.contains(&"Netboot"));
         assert!(cmd_names.contains(&"Start"));
+        assert_eq!(flod.total_words(), 11034);
+    }
+
+    #[test]
+    fn test_parse_pefi_swapped_flod() {
+        let path = "genera-original/sys.sct/ifep/i328-loaders.flod.~24~";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+
+        let mut raw = fs::read(path).expect("read loaders.flod");
+        let padded_len = (raw.len() + 3) & !3;
+        raw.resize(padded_len, 0);
+        for chunk in raw.chunks_exact_mut(4) {
+            chunk.reverse();
+        }
+        assert_eq!(&raw[0..4], b"PEFI");
+
+        let flod = FlodFile::parse(&raw).expect("parse PEFI-swapped flod");
+        assert_eq!(flod.version, 1);
+        assert_eq!(flod.kernel_uid, [92, 57, 49, 174, 243, 231, 90, 147]);
+        assert_eq!(flod.commands.len(), 28);
+        let start_cmd = flod.lookup_command("Start").expect("Start command");
+        assert_eq!(start_cmd.entry_address, Address(0xF8001ADD));
+        let load_cmd = flod.lookup_command("Load World").expect("Load World command");
+        assert_eq!(load_cmd.entry_address, Address(0xF80028C4));
         assert_eq!(flod.total_words(), 11034);
     }
 }

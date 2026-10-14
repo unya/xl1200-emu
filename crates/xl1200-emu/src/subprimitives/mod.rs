@@ -14,6 +14,7 @@ pub mod frame;
 pub mod lexical;
 pub mod memory;
 pub mod register;
+pub mod start;
 
 pub use alu::{AluResult, AluSubprimitives, ArithmeticTrap};
 pub use bar::{ArrayElementType, ArrayFault, BarRegister, BarSubprimitives};
@@ -21,3 +22,7 @@ pub use frame::FrameSubprimitives;
 pub use lexical::LexicalSubprimitives;
 pub use memory::{MemoryCycle, MemoryFault, MemorySubprimitives};
 pub use register::RegisterSubprimitives;
+pub use start::{
+    read_startup_vector, setup_genera_start_frame, GeneraStartupInfo,
+    CANONICAL_SYSTEM_STARTUP_ADDR, FEP_COMM_SLOT_STARTUP, INIT_SP, SYSTEM_COMM_SLOT_STARTUP,
+};

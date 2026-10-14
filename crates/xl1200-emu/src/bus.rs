@@ -1,7 +1,7 @@
 //! System bus and memory interconnect for XL1200 hardware.
 
 use crate::hw::HardwareManager;
-use crate::pht::{PageHashTable, PhtError};
+use crate::pht::{PageHashTable, PhtEntry, PhtError};
 use ivory_core::address::Address;
 use ivory_core::types::{DataType, Word};
 use ivory_rom::RomImage;
@@ -429,7 +429,21 @@ impl SystemBus {
     /// Fetch an instruction word from the bus at the specified PC address.
     /// Returns Err if the address points to non-existent or unmapped memory.
     pub fn fetch_instruction_word(&self, addr: Address) -> Result<Word, String> {
-        let pma = self.normalize_pma(addr);
+        let pma_addr = if self.pht.is_some() && addr.as_u32() < Address::ZONE31_VMA_BASE && !addr.is_boot_rom() {
+            match self.translate_vma(addr) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Err(format!(
+                        "Bus fault: instruction fetch page fault at VMA {:#010x}: {:?}",
+                        addr.as_u32(),
+                        e
+                    ))
+                }
+            }
+        } else {
+            addr
+        };
+        let pma = self.normalize_pma(pma_addr);
 
         // 1. Hardware register space is data I/O, not executable memory
         if let Some(hw) = &self.hw {
@@ -585,6 +599,27 @@ impl SystemBus {
         let pma = self.translate_vma(vma)?;
         self.write_word(pma, word);
         Ok(())
+    }
+
+    /// Insert an entry into the active Page Hash Table (PHT).
+    pub fn insert_pht_entry(&mut self, entry: PhtEntry) -> Result<(), PhtError> {
+        let pht = self.pht.clone().ok_or(PhtError::PageNotResident)?;
+        pht.insert(entry, |addr, write_val| {
+            if let Some(word) = write_val {
+                self.write_word(addr, word);
+                Word::NULL
+            } else {
+                self.read_word(addr)
+            }
+        })
+    }
+
+    /// Synchronize the active Page Hash Table from CPU internal registers (%REGISTER-PHT-BASE, %REGISTER-PHT-MASK).
+    pub fn sync_pht_from_registers(&mut self, regs: &crate::registers::InternalRegisters) {
+        let base = Address(regs.pht_base.data() & 0x07FF_FFFF);
+        let mask = regs.pht_mask.data() & 0x0FFF_FFF8;
+        let num_buckets = (((mask >> 3) + 1) as usize).next_power_of_two().max(1);
+        self.pht = Some(PageHashTable::new(base, num_buckets));
     }
 }
 

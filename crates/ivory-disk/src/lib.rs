@@ -6,11 +6,16 @@ pub mod error;
 pub mod fepfs;
 pub mod fs;
 pub mod geometry;
+pub mod ilod;
 pub mod kernel;
 pub mod label;
 pub mod verify;
 
-pub use fepfs::{FepExtent, FepdEntry, FepfBlock, Fepfs, FepfsError, FepfsFileInfo, LablBlock};
+pub use fepfs::{bswap32_slice, FepExtent, FepdEntry, FepfBlock, Fepfs, FepfsError, FepfsFileInfo, LablBlock};
+pub use ilod::{
+    detect_ilod_endianness, unpack_ilod_page, IlodHeader, IlodMapEntry, IlodWorld,
+    NEW_WORLD_HEADER_COOKIE_BE, NEW_WORLD_HEADER_COOKIE_LE,
+};
 pub use block::{FepBlock, FepBlockHeader, BLOCK_SIZE, CHECKWORD_A, CHECKWORD_B, FEPF_MAGIC, PAYLOAD_SIZE};
 pub use dir::{
     coalesce_extents, DataMapExtent, DirError, FepDirEntry, FepFileEntry, FEP_BLOCK_DATA_SIZE,

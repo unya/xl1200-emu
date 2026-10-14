@@ -328,13 +328,7 @@ impl IvoryCpu {
     /// Calculate the authentic Ivory hardware sequential successor PC from the current PC and word CDR code.
     pub fn next_sequential_pc(current_pc: Pc, cdr: CdrCode, is_fullword: bool) -> Result<Pc, String> {
         if is_fullword {
-            match cdr {
-                CdrCode::Normal => Ok(Pc::new(
-                    Address(current_pc.address.as_u32().saturating_sub(1)),
-                    Phase::Odd,
-                )),
-                _ => Ok(Pc::new(current_pc.address + 1, Phase::Even)),
-            }
+            Ok(Pc::new(current_pc.address + 1, Phase::Even))
         } else {
             match (current_pc.phase, cdr) {
                 (Phase::Even, CdrCode::Next) => Ok(Pc::new(current_pc.address, Phase::Odd)),
@@ -808,17 +802,9 @@ impl IvoryCpu {
                             return Ok(());
                         }
 
-                        // NON-CALLABLE TARGET:
-                        // Do NOT push a call frame! Do NOT advance SP! Do NOT assert cr.call-started!
-                        // Raise an illegal operand exception / halt cleanly.
-                        self.state.halted = true;
-                        return Err(format!(
-                            "call-indirect-non-callable-target: target at {:?} has non-executable tag {:?} (data=0x{:08x})",
-                            phys_addr, target_fn.tag(), target_fn.data()
-                        ));
                     }
 
-                    // CALLEE CONFIRMED VALID:
+                    // CALLEE VALID OR TRAP VECTOR DISPATCH via FrameSubprimitives:
                     let ret_pc = Pc::new(current_pc.address + 1, Phase::Even);
                     let call_word = if target_fn.tag_bits() >= 0o60 {
                         Word::new(CdrCode::Next, DataType::EvenPc, phys_addr.0)
