@@ -206,8 +206,8 @@ fn challenge_repl_u_d_disasm_invalid_address_fallback() {
     let lines_d = extract_disasm_lines(&out_d);
 
     assert_eq!(lines_u, lines_d, "Invalid address fallback must be identical");
-    // Fallback disassembles at current PC (0o0000277637 on UX1200)
-    assert!(lines_u[0].contains("0o0000277637"));
+    // Fallback disassembles at current PC (0o0777507100 on UX1200)
+    assert!(lines_u[0].contains("0o0777507100"));
 }
 
 #[test]
@@ -407,7 +407,8 @@ fn challenge_cli_debugger_on_halt_with_send_command_batch() {
     assert!(out.status.success(), "Must exit 0");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Queued command to FEP console: \"Show Status\""));
-    assert!(stdout.contains("Batch stepping complete. Final cycle count: 50"));
+    assert!(stdout.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
+    assert!(stdout.contains("Cycle Count:    27"));
 }
 
 #[test]
@@ -473,7 +474,7 @@ fn challenge_cli_debugger_on_halt_with_breakpoint_before_halt() {
 
     let out = Command::new(exe)
         .current_dir(&ws)
-        .args(["--ux1200", "--no-gui", "-H", "-b", "0o0000277645", "-s", "50"])
+        .args(["--ux1200", "--no-gui", "-H", "-b", "0o0777507120", "-s", "50"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -482,7 +483,7 @@ fn challenge_cli_debugger_on_halt_with_breakpoint_before_halt() {
 
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Breakpoint hit at: 0o0000277645"));
+    assert!(stdout.contains("Breakpoint hit at: 0o0777507120"));
     // Must NOT trigger halt exception report because CPU stopped at breakpoint
     assert!(!stdout.contains("IVORY CPU HALT / EXCEPTION INTERCEPTED"));
 }

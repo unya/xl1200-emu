@@ -566,6 +566,7 @@ fn test_m4_tier4_debugger_continuous_execution_and_graceful_interrupt() {
 
     // Spawn background thread that asserts interrupt concurrently
     let bg_thread = thread::spawn(move || {
+        handle.interrupt();
         started_clone.store(true, Ordering::Release);
         while !stop_clone.load(Ordering::Relaxed) {
             handle.interrupt();

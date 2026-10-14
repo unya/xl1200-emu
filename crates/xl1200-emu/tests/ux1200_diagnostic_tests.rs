@@ -1216,7 +1216,7 @@ fn test_vme_slave_trigger_area_and_cpu_wait_unblocking() {
 #[test]
 fn test_authentic_solstice_firmware_diagnostic_boot_integrity() {
     let prom_path = get_workspace_root().join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
-    let kernel_path = get_workspace_root().join("docs/reference/macivory/fep/IFEP-Kernel");
+    let kernel_path = get_workspace_root().join("genera-original/sys.sct/ifep/i328-kernel.fep.~44~");
     if !prom_path.exists() || !kernel_path.exists() {
         eprintln!("Solstice PROM or Kernel not found, skipping authentic firmware test");
         return;
@@ -1262,8 +1262,8 @@ fn test_authentic_solstice_firmware_diagnostic_boot_integrity() {
         SystemType::UX1200S as u32
     );
 
-    // Initial PC set to authentic Solstice UX1200 table in IFEP-Kernel (0o777553140)
-    assert_eq!(dbg.cpu.state.pc.address, Address(0o777553140));
+    // Initial PC set to authentic Solstice UX1200 entry point (0o777507100)
+    assert_eq!(dbg.cpu.state.pc.address, Address(0o777507100));
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
     assert!(!dbg.cpu.state.halted);
 

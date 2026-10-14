@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 use ivory_core::address::Address;
-use ivory_core::cpu::Pc;
+use ivory_core::cpu::{Pc, Phase};
 use ivory_core::instruction::{op, HalfwordInstruction};
 use ivory_core::types::{CdrCode, DataType, Word};
 use ivory_rom::RomImage;
@@ -328,8 +328,10 @@ fn challenge_authentic_solstice_truncate_stack_state() {
     let mut dbg = Debugger::new(bus);
     dbg.life_support = Some(ls);
 
-    // Initial PC set organically to 0o777553140
-    assert_eq!(dbg.cpu.state.pc.address, Address(0o777553140));
+    // Organic reset lands on authentic reset entry
+    assert_eq!(dbg.cpu.state.pc.address, Address(0o777507100));
+    // Test Truncate instruction execution sequence at 0o777553140 in IFEP-Kernel
+    dbg.cpu.state.pc = Pc::new(Address(0o777553140), Phase::Even);
 
     // Step 9 cycles: pushes 8 literals + 1 DoubleFloat
     for cycle in 1..=9 {

@@ -198,7 +198,6 @@ impl Debugger {
     /// Continue execution until breakpoint, halt, interrupt, or optional step limit.
     pub fn continue_exec(&mut self, step_limit: Option<usize>) -> Result<StopReason, String> {
         let mut count: usize = 0;
-        self.clear_interrupt();
 
         loop {
             if self.is_interrupted() {

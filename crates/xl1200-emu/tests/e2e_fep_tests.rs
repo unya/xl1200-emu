@@ -849,19 +849,19 @@ fn test_tier4_ux1200_authentic_reset_vector_dispatch_and_kernel_stepping() {
     let mut dbg = Debugger::new(bus);
     dbg.life_support = Some(ls);
 
-    // Verify initial CPU state matches authentic Solstice kernel entry point (0x00017f9f)
-    assert_eq!(dbg.cpu.state.pc.address, Address(0x0001_7f9f));
+    // Verify initial CPU state matches authentic Solstice kernel entry point (0o0777507100)
+    assert_eq!(dbg.cpu.state.pc.address, Address(0o0777507100));
     assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
     assert!(!dbg.cpu.state.halted);
 
-    // Step directly from the initial PC (UX1200 entry point in i328-kernel.fep at 0x00017f9f)
+    // Step directly from the initial PC (UX1200 entry point in i328-kernel.fep at 0o0777507100)
     for cycle in 1..=10 {
         let step_res = dbg.step_instruction();
         assert!(step_res.is_ok(), "Cycle {} execution failed: {:?}", cycle, step_res.err());
     }
 
     assert_eq!(dbg.cpu.state.cycle_count, 10);
-    assert_ne!(dbg.cpu.state.pc.address, Address(0x0001_7f9f));
+    assert_ne!(dbg.cpu.state.pc.address, Address(0o0777507100));
     assert!(!dbg.cpu.state.halted, "CPU must not halt during authentic Solstice kernel table stepping");
 
 }

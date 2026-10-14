@@ -115,7 +115,10 @@ impl IvoryCpu {
 
         // Inspect reset vector at 0o777400100 (EPROM / Device-PROM)
         let reset_word = bus.read_word(Address::RESET_PC);
-        if reset_word.tag() == DataType::CompiledFunction {
+        if reset_word.tag() == DataType::CompiledFunction
+            || reset_word.tag() == DataType::EvenPc
+            || reset_word.tag() == DataType::OddPc
+        {
             let raw_data = reset_word.data();
             // Hardware reset vector in physical EPROMs (fep330/rom.dump, 26214 words)
             // has byte-swapped low 16-bit offset. Extracted/Coprocessor ROMs are unswapped.
@@ -128,7 +131,12 @@ impl IvoryCpu {
             // High bits (0x00f8 prefix) indicate Boot ROM address space.
             // Lower 19 bits (& 0x7_FFFF) represent the word offset relative to BOOT_ROM_START.
             let target_addr = Address::BOOT_ROM_START + target_idx;
-            self.state.pc = Pc::new(target_addr, Phase::Even);
+            let phase = if reset_word.tag() == DataType::OddPc {
+                Phase::Odd
+            } else {
+                Phase::Even
+            };
+            self.state.pc = Pc::new(target_addr, phase);
         } else {
             self.state.pc = Pc::RESET;
         }

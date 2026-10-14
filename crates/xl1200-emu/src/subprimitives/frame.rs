@@ -151,6 +151,36 @@ impl FrameSubprimitives {
                         let phase = if inner_fn.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
                         (target, phase, Some(env_word))
                     }
+                    DataType::GenericFunction => {
+                        let trap_base = 0xF804_0000u32;
+                        let vec_addr = Self::resolve_target_address(trap_base + 0o5114); // %GENERIC-DISPATCH-TRAP-VECTOR
+                        let trap_entry = bus.read_word(vec_addr);
+                        if trap_entry.tag() == DataType::EvenPc || trap_entry.tag() == DataType::OddPc || trap_entry.tag() == DataType::CompiledFunction {
+                            let target = Self::resolve_target_address(trap_entry.data());
+                            let phase = if trap_entry.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
+                            (target, phase, Some(fn_cell))
+                        } else {
+                            return Err(format!(
+                                "call-indirect-non-callable-target: uninitialized generic dispatch trap vector at {:?} for symbol {:?} (tag={:?})",
+                                vec_addr, fn_val, trap_entry.tag()
+                            ));
+                        }
+                    }
+                    DataType::Instance => {
+                        let trap_base = 0xF804_0000u32;
+                        let vec_addr = Self::resolve_target_address(trap_base + 0o5116); // %MESSAGE-DISPATCH-TRAP-VECTOR
+                        let trap_entry = bus.read_word(vec_addr);
+                        if trap_entry.tag() == DataType::EvenPc || trap_entry.tag() == DataType::OddPc || trap_entry.tag() == DataType::CompiledFunction {
+                            let target = Self::resolve_target_address(trap_entry.data());
+                            let phase = if trap_entry.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
+                            (target, phase, Some(fn_cell))
+                        } else {
+                            return Err(format!(
+                                "call-indirect-non-callable-target: uninitialized message dispatch trap vector at {:?} for symbol {:?} (tag={:?})",
+                                vec_addr, fn_val, trap_entry.tag()
+                            ));
+                        }
+                    }
                     _ => {
                         // Reconcile with Alpha VLM fcallmac.lisp:114-155 (start-call-escape on unbound symbol / non-callable cell)
                         // and Genera 8.3 istack.lisp:470-520 (start-call-values OTHERWISE branch).
@@ -169,12 +199,16 @@ impl FrameSubprimitives {
                             let fep_vec_word = registers.read(crate::registers::reg::FEP_MODE_TRAP_VECTOR);
                             let fep_vec_addr = fep_vec_word.map(|w| w.data()).unwrap_or(0xf804_0a47);
                             let fep_entry = bus.read_word(Self::resolve_target_address(fep_vec_addr));
-                            let (target, phase) = if fep_entry.tag() == DataType::EvenPc || fep_entry.tag() == DataType::OddPc || fep_entry.tag() == DataType::CompiledFunction {
-                                (Self::resolve_target_address(fep_entry.data()), if fep_entry.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even })
+                            if fep_entry.tag() == DataType::EvenPc || fep_entry.tag() == DataType::OddPc || fep_entry.tag() == DataType::CompiledFunction {
+                                let target = Self::resolve_target_address(fep_entry.data());
+                                let phase = if fep_entry.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
+                                (target, phase, Some(extra))
                             } else {
-                                (Self::resolve_target_address(fep_vec_addr), Phase::Even)
-                            };
-                            (target, phase, Some(extra))
+                                return Err(format!(
+                                    "call-indirect-non-callable-target: unbound symbol {:?} function cell {:?} with uninitialized trap vector at {:?} (trap_entry tag={:?}, fep_entry tag={:?})",
+                                    fn_val, fn_cell, vec_vma, trap_entry.tag(), fep_entry.tag()
+                                ));
+                            }
                         }
                     }
                 }
@@ -188,7 +222,26 @@ impl FrameSubprimitives {
                 } else if trap_entry.tag() == DataType::EvenPc || trap_entry.tag() == DataType::CompiledFunction {
                     (Self::resolve_target_address(trap_entry.data()), Phase::Even)
                 } else {
-                    (vec_addr, Phase::Even)
+                    return Err(format!(
+                        "call-indirect-non-callable-target: uninitialized generic dispatch trap vector at {:?}",
+                        vec_addr
+                    ));
+                };
+                (target, phase, Some(fn_val))
+            }
+            DataType::Instance => {
+                let trap_base = 0xF804_0000u32;
+                let vec_addr = Self::resolve_target_address(trap_base + 0o5116); // %MESSAGE-DISPATCH-TRAP-VECTOR
+                let trap_entry = bus.read_word(vec_addr);
+                let (target, phase) = if trap_entry.tag() == DataType::OddPc {
+                    (Self::resolve_target_address(trap_entry.data()), Phase::Odd)
+                } else if trap_entry.tag() == DataType::EvenPc || trap_entry.tag() == DataType::CompiledFunction {
+                    (Self::resolve_target_address(trap_entry.data()), Phase::Even)
+                } else {
+                    return Err(format!(
+                        "call-indirect-non-callable-target: uninitialized message dispatch trap vector at {:?}",
+                        vec_addr
+                    ));
                 };
                 (target, phase, Some(fn_val))
             }
@@ -206,12 +259,16 @@ impl FrameSubprimitives {
                     let fep_vec_word = registers.read(crate::registers::reg::FEP_MODE_TRAP_VECTOR);
                     let fep_vec_addr = fep_vec_word.map(|w| w.data()).unwrap_or(0xf804_0a47);
                     let fep_entry = bus.read_word(Self::resolve_target_address(fep_vec_addr));
-                    let (target, phase) = if fep_entry.tag() == DataType::EvenPc || fep_entry.tag() == DataType::OddPc || fep_entry.tag() == DataType::CompiledFunction {
-                        (Self::resolve_target_address(fep_entry.data()), if fep_entry.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even })
+                    if fep_entry.tag() == DataType::EvenPc || fep_entry.tag() == DataType::OddPc || fep_entry.tag() == DataType::CompiledFunction {
+                        let target = Self::resolve_target_address(fep_entry.data());
+                        let phase = if fep_entry.tag() == DataType::OddPc { Phase::Odd } else { Phase::Even };
+                        (target, phase, Some(extra))
                     } else {
-                        (Self::resolve_target_address(fep_vec_addr), Phase::Even)
-                    };
-                    (target, phase, Some(extra))
+                        return Err(format!(
+                            "call-indirect-non-callable-target: non-callable function tag {:?} ({:?}) with uninitialized trap vector at {:?} (trap_entry tag={:?}, fep_vec={:?} tag={:?})",
+                            fn_val.tag(), fn_val, vec_vma, trap_entry.tag(), fep_vec_addr, fep_entry.tag()
+                        ));
+                    }
                 }
             }
         };
