@@ -242,13 +242,12 @@ impl DiskChannel {
             let is_oob = page.checked_add(count).is_none_or(|end| end > self.number_of_pages);
             if is_oob {
                 status = DiskStatus::Lost;
-                error_code = 5; // EIO
+                error_code = 22; // EINVAL (per disks.c:356, ivory_disk.c:142)
             } else {
                 match cmd {
                     DiskCmd::Read => {
                         let mut current_offset = self.base_offset + (page as u64) * FEP_PAGE_SIZE;
-                        let daps_to_process = n_addresses.min(16);
-                        for dap_idx in 0..daps_to_process {
+                        for dap_idx in 0..n_addresses {
                             let dap_addr = cmd_addr + 8 + (dap_idx as u32) * 2;
                             let buf_ptr = bus.read_word(dap_addr).data();
                             let mut n_words = bus.read_word(dap_addr + 1).data() as usize;
@@ -355,8 +354,7 @@ impl DiskChannel {
                     }
                     DiskCmd::Write => {
                         let mut current_offset = self.base_offset + (page as u64) * FEP_PAGE_SIZE;
-                        let daps_to_process = n_addresses.min(16);
-                        for dap_idx in 0..daps_to_process {
+                        for dap_idx in 0..n_addresses {
                             let dap_addr = cmd_addr + 8 + (dap_idx as u32) * 2;
                             let buf_ptr = bus.read_word(dap_addr).data();
                             let mut n_words = bus.read_word(dap_addr + 1).data() as usize;

@@ -455,7 +455,7 @@ fn test_m4_disk_channel_boundary_violations_and_inval() {
     disk.poll(&mut bus);
 
     assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Lost as u32);
-    assert_eq!(bus.read_word(cmd_addr + 7).data(), 5, "Out of bounds read must return EIO (5)");
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 22, "Out of bounds read must return EINVAL (22)");
 }
 
 // ============================================================================

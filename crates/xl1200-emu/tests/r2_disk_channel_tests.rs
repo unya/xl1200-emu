@@ -555,7 +555,7 @@ fn test_r2_disk_channel_bounds_and_error_handling() {
     disk.poll(&mut bus);
 
     assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Lost as u32);
-    assert_eq!(bus.read_word(cmd_addr + 7).data(), 5, "Out of bounds read must return EIO (5)");
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 22, "Out of bounds read must return EINVAL (22)");
 
     // Case 2: Out of bounds with count: page 8 + count 5 = 13 > 10
     bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, DiskCmd::Read.opcode()));
@@ -569,7 +569,7 @@ fn test_r2_disk_channel_bounds_and_error_handling() {
     disk.poll(&mut bus);
 
     assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Lost as u32);
-    assert_eq!(bus.read_word(cmd_addr + 7).data(), 5, "Page + count out of bounds must return EIO (5)");
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 22, "Page + count out of bounds must return EINVAL (22)");
 
     // Case 3: Integer overflow on page + count (u32::MAX + 1)
     bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, DiskCmd::Read.opcode()));
@@ -583,7 +583,7 @@ fn test_r2_disk_channel_bounds_and_error_handling() {
     disk.poll(&mut bus);
 
     assert_eq!(bus.read_word(cmd_addr + 6).data(), DiskStatus::Lost as u32);
-    assert_eq!(bus.read_word(cmd_addr + 7).data(), 5, "Integer overflow must return EIO (5)");
+    assert_eq!(bus.read_word(cmd_addr + 7).data(), 22, "Integer overflow must return EINVAL (22)");
 
     // Case 4: Invalid opcode 7
     bus.write_word(cmd_addr + 2, Word::new(CdrCode::Next, DataType::Fixnum, 7));
