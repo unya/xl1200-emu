@@ -298,10 +298,9 @@ fn main() -> Result<()> {
         // 3. Attach Virtual Disk Image if specified
         if let Some(disk_path) = &args.disk {
             println!("[*] Loading virtual disk image from: {}", disk_path.display());
-            let disk_bytes = std::fs::read(disk_path)
-                .with_context(|| format!("Failed to read virtual disk: {}", disk_path.display()))?;
-            println!("    Disk geometry: {} sectors ({} bytes)", disk_bytes.len() / 1280, disk_bytes.len());
-            let disk = xl1200_emu::hw::RawImageBlockDevice::new(disk_bytes);
+            let disk = xl1200_emu::hw::scsi_wd33c93::FileBlockDevice::open(disk_path)
+                .with_context(|| format!("Failed to open virtual disk: {}", disk_path.display()))?;
+            println!("    Disk geometry: {} sectors", disk.total_sectors());
             hw.attach_disk(disk);
         } else {
             println!("[*] No virtual disk specified; SCSI bus initialized with empty bus slots");

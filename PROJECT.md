@@ -45,7 +45,7 @@
 ## Milestones
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
-| M1 | UX1200 & MacIvory Boot Pipeline Stabilization | Features 1–5: double-offset fix, synthetic override removal, boot harmonization, symbol trap, test assertion updates | none | IN_PROGRESS |
+| M1 | UX1200 & MacIvory Boot Pipeline Stabilization | Features 1–5: double-offset fix, synthetic override removal, boot harmonization, symbol trap, test assertion updates | none | DONE |
 | M2 | Authentic 1280-Byte DiskChannel & Partition Mounting | Features 6–10: 1280B page sizing, multi-DAP scatter-gather, DiskSignal handshake, APM offset, streaming FileBlockDevice | none | PLANNED |
 | M3 | FEP Overlay Loading (.flod) & World Loading (.ilod) | Features 11–14: FEP0 directory read, I328-LOADERS.FLOD execution, .ilod parsing, Genera Start transition | M1, M2 | PLANNED |
 | M4 | Final Milestone: 100% E2E Pass & Adversarial Hardening | Features 15–17: test_1gb.sh pass, forensic anti-cheating audit, adversarial coverage hardening | M1, M2, M3 | PLANNED |

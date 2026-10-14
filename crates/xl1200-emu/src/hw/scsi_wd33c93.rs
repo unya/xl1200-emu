@@ -7,7 +7,9 @@
 use ivory_core::address::Address;
 use ivory_core::types::{CdrCode, DataType, Word};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex};
 
 // Motherboard physical PMA addresses (Zone 31)
 pub const WD33C93_SASR_ADDR: u32 = 0x0088_4001; // 0o0042040001
@@ -128,6 +130,74 @@ impl ScsiBlockDevice for MemoryBlockDevice {
 
     fn write_sector(&mut self, dpn: u32, data: &[u8; SECTOR_BYTES]) -> Result<(), String> {
         self.sectors.insert(dpn, *data);
+        Ok(())
+    }
+}
+
+/// On-demand streaming file-backed block device for SCSI disks under 1GB memory limit.
+pub struct FileBlockDevice {
+    file: Mutex<File>,
+    base_offset: u64,
+    total_sectors: u32,
+}
+
+impl std::fmt::Debug for FileBlockDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileBlockDevice")
+            .field("base_offset", &self.base_offset)
+            .field("total_sectors", &self.total_sectors)
+            .finish()
+    }
+}
+
+impl FileBlockDevice {
+    pub fn open<P: AsRef<std::path::Path>>(path: P) -> Result<Self, std::io::Error> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.as_ref())
+            .or_else(|_| std::fs::OpenOptions::new().read(true).open(path.as_ref()))?;
+        let metadata = file.metadata()?;
+        let file_len = metadata.len();
+        let total_sectors = (file_len / (SECTOR_BYTES as u64)) as u32;
+        Ok(Self {
+            file: Mutex::new(file),
+            base_offset: 0,
+            total_sectors,
+        })
+    }
+
+    pub fn with_offset(mut self, offset: u64) -> Self {
+        self.base_offset = offset;
+        self
+    }
+
+    pub fn total_sectors(&self) -> u32 {
+        self.total_sectors
+    }
+}
+
+impl ScsiBlockDevice for FileBlockDevice {
+    fn read_sector(&self, dpn: u32) -> Option<[u8; SECTOR_BYTES]> {
+        if dpn >= self.total_sectors {
+            return None;
+        }
+        let offset = self.base_offset + (dpn as u64) * (SECTOR_BYTES as u64);
+        let mut file = self.file.lock().ok()?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = [0u8; SECTOR_BYTES];
+        file.read_exact(&mut buf).ok()?;
+        Some(buf)
+    }
+
+    fn write_sector(&mut self, dpn: u32, data: &[u8; SECTOR_BYTES]) -> Result<(), String> {
+        if dpn >= self.total_sectors {
+            return Err("DPN out of bounds".to_string());
+        }
+        let offset = self.base_offset + (dpn as u64) * (SECTOR_BYTES as u64);
+        let mut file = self.file.lock().map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+        file.write_all(data).map_err(|e| e.to_string())?;
         Ok(())
     }
 }
