@@ -293,7 +293,7 @@ fn test_stdio_pump_stdout_transcript_drain() {
 #[test]
 fn test_stdio_pump_bidirectional_lockstep_stepping() {
     let prom_path = get_workspace_root().join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
-    let kernel_path = get_workspace_root().join("docs/reference/macivory/fep/IFEP-Kernel");
+    let kernel_path = get_workspace_root().join("genera-original/sys.sct/ifep/i328-kernel.fep.~44~");
     if !prom_path.exists() || !kernel_path.exists() {
         eprintln!("Skipping: authentic firmware files missing");
         return;
@@ -938,7 +938,7 @@ fn test_anti_cheating_no_fake_string_injectors() {
 #[test]
 fn test_anti_cheating_genuine_cpu_cycles_and_pc_movement() {
     let prom_path = get_workspace_root().join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
-    let kernel_path = get_workspace_root().join("docs/reference/macivory/fep/IFEP-Kernel");
+    let kernel_path = get_workspace_root().join("genera-original/sys.sct/ifep/i328-kernel.fep.~44~");
     if !prom_path.exists() || !kernel_path.exists() {
         eprintln!("Skipping: authentic firmware files missing");
         return;
@@ -959,20 +959,15 @@ fn test_anti_cheating_genuine_cpu_cycles_and_pc_movement() {
     dbg.life_support = Some(ls);
 
     let initial_pc = dbg.cpu.state.pc;
-    assert_eq!(initial_pc.address, Address(0o777553140), "Authentic Solstice kernel reset entry");
+    assert_eq!(initial_pc.address, Address(0o777507100), "Authentic Solstice kernel reset entry");
     assert_eq!(initial_pc.phase, Phase::Even);
 
-    for i in 1..=19 {
+    for i in 1..=25 {
         let step_res = dbg.step_instruction();
-        assert!(step_res.is_ok(), "Instruction step {i} must execute cleanly");
+        assert!(step_res.is_ok(), "Instruction step {i} must execute cleanly: {:?}", step_res.err());
         assert_eq!(dbg.cpu.state.cycle_count, i as u64);
-        assert!(!dbg.cpu.state.halted, "CPU must not halt during valid stepping");
+        assert!(!dbg.cpu.state.halted, "CPU must not halt during valid stepping at cycle {i}");
     }
-
-    // Step 20 hits DataType::Null at 0o777553163 and transitions cleanly to halted
-    let step_res_20 = dbg.step_instruction();
-    assert!(step_res_20.is_err(), "Step 20 must halt on DataType::Null");
-    assert!(dbg.cpu.state.halted, "CPU must be halted after step 20");
 
     assert_ne!(dbg.cpu.state.pc, initial_pc, "PC must have advanced authentically");
 }

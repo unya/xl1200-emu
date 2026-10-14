@@ -113,37 +113,24 @@ impl IvoryCpu {
         self.state.control = 2; // ArgumentSize = 2 (0 user arguments + 2 frame header words)
         self.registers.write(reg::CONTROL_REGISTER, Word::new(CdrCode::Next, DataType::Fixnum, 2));
 
-        // 1. Inspect authentic FEP kernel entry point if loaded into RAM at 0x0000_C000 (word 0o20 = 0x0000_C010)
-        let kernel_entry = bus.read_word(Address(0x0000_C010));
-        if kernel_entry.tag() == DataType::CompiledFunction {
-            let target_addr = Self::resolve_target_address(kernel_entry.data());
-            self.state.pc = Pc::new(target_addr, Phase::Even);
-        // 2. Inspect reset vector at 0o777400100 (EPROM / Device-PROM)
-        } else {
-            let reset_word = bus.read_word(Address::RESET_PC);
-            if reset_word.tag() == DataType::CompiledFunction {
-                let raw_data = reset_word.data();
-                // Hardware reset vector in physical EPROMs (fep330/rom.dump, 26214 words)
-                // has byte-swapped low 16-bit offset. Extracted/Coprocessor ROMs are unswapped.
-                let target_idx = if bus.rom.word_count() == 26214 {
-                    (((raw_data & 0xFF) << 8) | ((raw_data >> 8) & 0xFF)) & 0x7_FFFF
-                } else {
-                    raw_data & 0x7_FFFF
-                };
-                // Authentic Ivory virtual Boot ROM routine pointer resolution:
-                // High bits (0x00f8 prefix) indicate Boot ROM address space.
-                // Lower 19 bits (& 0x7_FFFF) represent the word offset relative to BOOT_ROM_START.
-                // For Solstice Device-PROM (18,464 words), the reset vector offset (0x8e40 = 36,416)
-                // is relative to the IFEP-Kernel base loaded above Device-PROM.
-                let target_addr = if bus.rom.word_count() == crate::life_support::LifeSupportManager::SOLSTICE_DEVICE_PROM_WORDS as usize {
-                    Address::BOOT_ROM_START + (bus.rom.word_count() as u32) + target_idx
-                } else {
-                    Address::BOOT_ROM_START + target_idx
-                };
-                self.state.pc = Pc::new(target_addr, Phase::Even);
+        // Inspect reset vector at 0o777400100 (EPROM / Device-PROM)
+        let reset_word = bus.read_word(Address::RESET_PC);
+        if reset_word.tag() == DataType::CompiledFunction {
+            let raw_data = reset_word.data();
+            // Hardware reset vector in physical EPROMs (fep330/rom.dump, 26214 words)
+            // has byte-swapped low 16-bit offset. Extracted/Coprocessor ROMs are unswapped.
+            let target_idx = if bus.rom.word_count() == 26214 {
+                (((raw_data & 0xFF) << 8) | ((raw_data >> 8) & 0xFF)) & 0x7_FFFF
             } else {
-                self.state.pc = Pc::RESET;
-            }
+                raw_data & 0x7_FFFF
+            };
+            // Authentic Ivory virtual Boot ROM routine pointer resolution:
+            // High bits (0x00f8 prefix) indicate Boot ROM address space.
+            // Lower 19 bits (& 0x7_FFFF) represent the word offset relative to BOOT_ROM_START.
+            let target_addr = Address::BOOT_ROM_START + target_idx;
+            self.state.pc = Pc::new(target_addr, Phase::Even);
+        } else {
+            self.state.pc = Pc::RESET;
         }
 
         self.sync_state_from_registers();
@@ -545,6 +532,7 @@ impl IvoryCpu {
 
         let entry = bus.read_word(entry_vma);
         if entry.tag() == DataType::Null && entry.data() == 0 {
+            self.state.halted = true;
             return Err(format!("take_pre_trap: uninitialized trap vector entry at {:?}", entry_vma));
         }
 

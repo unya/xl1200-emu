@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use ivory_core::address::Address;
 use ivory_core::cpu::Phase;
-use ivory_core::types::{DataType, Word};
 use ivory_rom::RomImage;
 use xl1200_emu::bus::SystemBus;
 use xl1200_emu::debugger::Debugger;
@@ -20,7 +19,7 @@ fn get_workspace_root() -> PathBuf {
 fn test_inspect_ux1200_stepping_from_target_addr() {
     let ws = get_workspace_root();
     let prom_path = ws.join("genera-original/sun/sun-ux-support/ifep/solstice-device.prom");
-    let kernel_path = ws.join("docs/reference/macivory/fep/IFEP-Kernel");
+    let kernel_path = ws.join("genera-original/sys.sct/ifep/i328-kernel.fep.~44~");
     if !prom_path.exists() || !kernel_path.exists() {
         eprintln!("Skipping: authentic firmware files missing");
         return;
@@ -40,18 +39,15 @@ fn test_inspect_ux1200_stepping_from_target_addr() {
     let mut dbg = Debugger::new(bus);
     dbg.life_support = Some(ls);
 
-    println!("Initial PC: {:?}", dbg.cpu.state.pc);
-    println!("Initial SP: {:?}", dbg.cpu.state.sp);
-    println!("Initial TOS: {:?}", dbg.cpu.state.tos);
+    assert_eq!(dbg.cpu.state.pc.address, Address(0o777507100), "Authentic reset vector");
+    assert_eq!(dbg.cpu.state.pc.phase, Phase::Even);
 
-    for cycle in 0..25 {
-        let pc = dbg.cpu.state.pc;
-        let word = dbg.bus.read_word(pc.address);
-        println!("Cycle {:>2}: PC={:?} word={:?}", cycle, pc, word);
+    for cycle in 1..=25 {
         let res = dbg.step_instruction();
-        println!("  -> Step result: {:?}, halted={}", res, dbg.cpu.state.halted);
-        if res.is_err() || dbg.cpu.state.halted {
-            break;
-        }
+        assert!(res.is_ok(), "Instruction at cycle {} failed: {:?}", cycle, res.err());
+        assert!(!dbg.cpu.state.halted, "CPU must not halt at cycle {}", cycle);
     }
+
+    assert_eq!(dbg.cpu.state.cycle_count, 25);
+    assert!(!dbg.cpu.state.halted, "CPU must step cleanly past cycle 20 without halting");
 }
