@@ -1158,8 +1158,18 @@ static void test_bus_routing_and_faults(void) {
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
     assert(merlin_io_read(&board, id_rom_base + 1U, &w) == IVORY_OK);
     assert(((w.q.pointer >> 8) & 0xFFU) == 0x55U); /* checkword[1] */
+    /* Verify default Symbolics IEEE OUI 08:00:05:00:00:01 across ID ROM, NVRAM, & Ethernet */
+    {
+        static const uint8_t default_mac[6] = { 0x08U, 0x00U, 0x05U, 0x00U, 0x00U, 0x01U };
+        assert(board.io0_id_rom[16] == 0x08U && board.io0_id_rom[17] == 0x00U &&
+               board.io0_id_rom[18] == 0x05U);
+        assert(memcmp(&board.io0_id_rom[16], default_mac, 6U) == 0);
+        assert(memcmp(&board.nvram.ram[0x20U], default_mac, 6U) == 0);
+        assert(memcmp(board.eth.mac_addr, default_mac, 6U) == 0);
+    }
+
     assert(merlin_io_read(&board, id_rom_base + 28U, &w) == IVORY_OK);
-    assert(((w.q.pointer >> 8) & 0xFFU) == 0xA9U); /* rotated-byte checksum */
+    assert(((w.q.pointer >> 8) & 0xFFU) == 0x7BU); /* rotated-byte checksum */
     assert(merlin_io_read(&board, id_rom_base + 29U, &w) == IVORY_OK);
     assert(((w.q.pointer >> 8) & 0xFFU) == 28U);   /* n-checksummed-locs */
     assert(merlin_io_read(&board, id_rom_base + 30U, &w) == IVORY_OK);

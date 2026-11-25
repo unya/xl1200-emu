@@ -95,6 +95,7 @@ static void print_usage(const char *prog) {
             "  --eth-veth <ifname>     Attach Intel 82586 Ethernet via AF_PACKET raw socket\n"
             "  --eth-mac <xx:xx:xx:xx:xx:xx>\n"
             "                          Set 48-bit MAC in NVRAM, I/O ID ROM, and Intel 82586\n"
+            "                          (FEP expects Symbolics OUI 08:00:05:xx:xx:xx; default 08:00:05:00:00:01)\n"
             "  --dump-pbm <path>       Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
             "  --dump-panel-ppm <path> Dump composite VRAM + LED status bar to P6 PPM on exit\n"
             "  --no-status-bar         Disable bottom 28px XL1200 hardware LED status strip\n"

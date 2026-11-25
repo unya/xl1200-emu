@@ -587,6 +587,8 @@ static void test_address_filtering(IvoryWord *sram, uint32_t words) {
 static void test_backend_error_handling(void) {
     Eth82586 eth;
     eth_82586_init(&eth, NULL);
+    static const uint8_t k_expected_default_mac[6] = { 0x08U, 0x00U, 0x05U, 0x00U, 0x00U, 0x01U };
+    assert(memcmp(eth.mac_addr, k_expected_default_mac, 6U) == 0);
 
     /* Invalid arguments */
     assert(eth_82586_open_tap(NULL, "tap0") == IVORY_ERR_INVALID_ARG);

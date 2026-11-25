@@ -497,9 +497,9 @@ static void merlin_init_io0_id_rom(uint8_t rom[32]) {
     rom[13] = 0x00U; /* minor rev */
     rom[14] = 0x42U; /* mfg date 3650 (0x0E42) days since 1982-01-01 LE */
     rom[15] = 0x0EU;
-    rom[16] = 0x02U; /* 6-byte Ethernet MAC matching nvram_mk48t02.c */
+    rom[16] = 0x08U; /* Symbolics IEEE OUI 08:00:05 (required by i328-loaders.flod) */
     rom[17] = 0x00U;
-    rom[18] = 0x12U;
+    rom[18] = 0x05U;
     rom[19] = 0x00U;
     rom[20] = 0x00U;
     rom[21] = 0x01U;

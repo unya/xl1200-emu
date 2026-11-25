@@ -890,7 +890,8 @@ void eth_82586_init(Eth82586 *eth, const uint8_t mac_addr[6]) {
     if (mac_addr != NULL) {
         memcpy(eth->mac_addr, mac_addr, 6U);
     } else {
-        static const uint8_t k_default_mac[6] = { 0x02U, 0x00U, 0x12U, 0x00U, 0x00U, 0x01U };
+        /* Symbolics IEEE OUI 08:00:05 required by i328-loaders.flod */
+        static const uint8_t k_default_mac[6] = { 0x08U, 0x00U, 0x05U, 0x00U, 0x00U, 0x01U };
         memcpy(eth->mac_addr, k_default_mac, 6U);
     }
 

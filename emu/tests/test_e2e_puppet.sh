@@ -351,7 +351,7 @@ dd if=/dev/zero of="${TMP_DISK6}" bs=1280 count=16 status=none
 printf '\xff\xff\xff\xff' > "${TMP_TAPE6}"
 
 "${EMU_BIN}" --headless --debug-sock "${DBG_SOCK}" --rom "${ROM_PATH}" \
-    --eth-mac 02:00:12:34:56:78 \
+    --eth-mac 08:00:05:34:56:78 \
     --scsi-disk "2:${TMP_DISK6}:ro" \
     --scsi-tape "5:${TMP_TAPE6}:rw" >/tmp/e2e_xl1200_dbg_$$.log 2>&1 &
 EMU_PID=$!
@@ -388,7 +388,7 @@ OUT6_BT="$("${CTL_BIN}" --sock "${DBG_SOCK}" bt)"
 OUT6_HW="$("${CTL_BIN}" --sock "${DBG_SOCK}" hw)"
 [[ "${OUT6_HW}" == *"OK hw"* && "${OUT6_HW}" == *"merlin"* && \
    "${OUT6_HW}" == *"pit c0="* && \
-   "${OUT6_HW}" == *"mac=02:00:12:34:56:78"* && \
+   "${OUT6_HW}" == *"mac=08:00:05:34:56:78"* && \
    "${OUT6_HW}" == *"target2 : kind=disk"* && \
    "${OUT6_HW}" == *"target5 : kind=tape"* ]] || \
     fail_with_output "Check 6" "unexpected hw output (missing eth-mac/pit/multi-scsi fields)" "${OUT6_HW}"
