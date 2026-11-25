@@ -1410,6 +1410,7 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, const IvoryM
         }
 
         if (cpu->halted) {
+            st = ((int)cpu->last_status < 0) ? cpu->last_status : IVORY_HALTED;
             break;
         }
         if (bounded && remaining == 0U) {

@@ -996,7 +996,11 @@ int main(int argc, char **argv) {
                         break;
                     }
                     if (!halt_announced) {
-                        halt_status = ((int)run_status < 0) ? run_status : IVORY_HALTED;
+                        halt_status = ((int)run_status < 0)
+                                          ? run_status
+                                          : (((int)cpu->last_status < 0)
+                                                 ? cpu->last_status
+                                                 : IVORY_HALTED);
                         cpu->halted = true;
                         dbg.paused = false;
                         board->console.cpu_halted = true;
