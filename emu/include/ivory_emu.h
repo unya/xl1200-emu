@@ -41,6 +41,7 @@ extern "C" {
 #define XL1200_CONSOLE_WIDTH          1152U
 #define XL1200_CONSOLE_HEIGHT         896U
 #define XL1200_CONSOLE_WORDS_PER_LINE 64U /* 2048-px hardware stride (36 visible words) */
+#define XL1200_STATUS_BAR_HEIGHT      28U
 
 /* ========================================================================== *
  * 2. STATUS CODES, MEMORY CYCLES & TRAP VECTORS                              *
@@ -176,6 +177,8 @@ struct Wd33c93Scsi {
     bool           irq_pending;
     bool           dma_pending;
     bool           pending_disconnect;
+    uint64_t       activity_count;
+    bool           last_was_write;
     ScsiDiskTarget targets[WD33C93_MAX_TARGETS];
 };
 
@@ -246,6 +249,10 @@ struct Xl1200Console {
     bool     irq_pending;
     bool     headless;
     bool     quit_requested;
+    bool     status_bar_enabled;
+    bool     cpu_halted;
+    uint64_t last_scsi_activity;
+    uint8_t  scsi_led_hold;
     void    *sdl_handle;
 };
 
@@ -262,6 +269,9 @@ void        console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint3
 IvoryStatus sdl_console_open(Xl1200Console *con, const char *title);
 void        sdl_console_close(Xl1200Console *con);
 void        sdl_console_present(Xl1200Console *con, const IvoryMem *mem);
+void        sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
+                                      uint32_t *dst_argb, uint32_t width,
+                                      uint32_t total_height);
 void        sdl_console_poll_events(Xl1200Console *con);
 
 /* ========================================================================== *

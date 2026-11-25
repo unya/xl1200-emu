@@ -611,6 +611,11 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
         break;
     }
 
+    scsi->activity_count++;
+    scsi->last_was_write = (op == SCSI_OP_WRITE_6 ||
+                            op == SCSI_OP_WRITE_10 ||
+                            op == SCSI_OP_WRITE_AND_VERIFY_10);
+
     scsi->regs[WD_REG_TARGET_LUN] = scsi_status;
     scsi->regs[WD_REG_CMD_PHASE] = 0x60U;
 
@@ -713,6 +718,8 @@ void scsi_wd33c93_reset(Wd33c93Scsi *scsi) {
     scsi->irq_pending = false;
     scsi->dma_pending = false;
     scsi->pending_disconnect = false;
+    scsi->activity_count = 0U;
+    scsi->last_was_write = false;
 }
 
 IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,

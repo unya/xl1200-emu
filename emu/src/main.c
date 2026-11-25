@@ -28,10 +28,12 @@ typedef struct EmuCliConfig {
     const char *overlay_file_path;
     const char *cdrom_path;
     const char *dump_pbm_path;
+    const char *dump_panel_ppm_path;
     const char *puppet_inline;
     const char *puppet_file;
     bool        puppet_stdio;
     bool        headless;
+    bool        no_status_bar;
     bool        trace;
     bool        has_steps;
     uint64_t    max_steps;
@@ -51,6 +53,8 @@ static void print_usage(const char *prog) {
             "  --overlay-file <path>   Optional persistent sparse delta file paired with --disk-overlay\n"
             "  --cdrom <path>          Attach SCSI CD-ROM ISO image (target ID %u)\n"
             "  --dump-pbm <path>       Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
+            "  --dump-panel-ppm <path> Dump composite VRAM + LED status bar to P6 PPM on exit\n"
+            "  --no-status-bar         Disable bottom 28px XL1200 hardware LED status strip\n"
             "  --puppet <commands>     Run semicolon/newline-separated puppet script\n"
             "  --puppet-file <path>    Run puppet command script from file\n"
             "  --puppet-stdio          Run interactive line-by-line puppet on stdin/stdout\n"
@@ -177,6 +181,14 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->dump_pbm_path = argv[++i];
+        } else if (strcmp(arg, "--dump-panel-ppm") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --dump-panel-ppm requires a path\n");
+                return false;
+            }
+            cfg->dump_panel_ppm_path = argv[++i];
+        } else if (strcmp(arg, "--no-status-bar") == 0) {
+            cfg->no_status_bar = true;
         } else if (strcmp(arg, "--puppet") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --puppet requires a command string\n");
@@ -378,6 +390,71 @@ static IvoryStatus dump_vram_pbm(const char *path, const MerlinBoard *board,
     return IVORY_OK;
 }
 
+static IvoryStatus dump_panel_ppm(const char *path, Xl1200Console *con,
+                                  const IvoryMem *mem, bool verbose) {
+    if (!path || !con || !mem) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    uint32_t w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
+    uint32_t h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    uint32_t total_h = con->status_bar_enabled ? (h + XL1200_STATUS_BAR_HEIGHT) : h;
+
+    size_t pixel_count = (size_t)w * (size_t)total_h;
+    uint32_t *argb = (uint32_t *)malloc(pixel_count * sizeof(uint32_t));
+    if (!argb) {
+        return IVORY_ERR_OOM;
+    }
+
+    sdl_console_compose_frame(con, mem, argb, w, total_h);
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        free(argb);
+        return IVORY_ERR_IO;
+    }
+    if (fprintf(fp, "P6\n%u %u\n255\n", w, total_h) < 0) {
+        fclose(fp);
+        free(argb);
+        return IVORY_ERR_IO;
+    }
+
+    size_t row_rgb_len = (size_t)w * 3U;
+    uint8_t *row_rgb = (uint8_t *)malloc(row_rgb_len);
+    if (!row_rgb) {
+        fclose(fp);
+        free(argb);
+        return IVORY_ERR_OOM;
+    }
+
+    for (uint32_t y = 0U; y < total_h; y++) {
+        const uint32_t *src = argb + (size_t)y * (size_t)w;
+        for (uint32_t x = 0U; x < w; x++) {
+            uint32_t px = src[x];
+            row_rgb[(size_t)x * 3U + 0U] = (uint8_t)((px >> 16) & 0xFFU);
+            row_rgb[(size_t)x * 3U + 1U] = (uint8_t)((px >> 8) & 0xFFU);
+            row_rgb[(size_t)x * 3U + 2U] = (uint8_t)(px & 0xFFU);
+        }
+        if (fwrite(row_rgb, 1U, row_rgb_len, fp) != row_rgb_len) {
+            free(row_rgb);
+            fclose(fp);
+            free(argb);
+            return IVORY_ERR_IO;
+        }
+    }
+
+    free(row_rgb);
+    free(argb);
+    if (fclose(fp) != 0) {
+        return IVORY_ERR_IO;
+    }
+    if (verbose) {
+        printf("  dumped panel = %s (%ux%u, status_bar=%u)\n",
+               path, w, total_h, con->status_bar_enabled ? 1U : 0U);
+    }
+    return IVORY_OK;
+}
+
 static void print_final_state(const IvoryCpu *cpu, const MerlinBoard *board,
                               const IvoryMem *mem, IvoryStatus status) {
     size_t vram_nonzero = 0U;
@@ -441,6 +518,7 @@ static IvoryStatus run_cpu_budget(IvoryCpu *cpu, MerlinBoard *board, const Ivory
                 remaining = (delta >= remaining) ? 0U : (remaining - delta);
             }
             sdl_console_poll_events(&board->console);
+            board->console.cpu_halted = cpu->halted;
             sdl_console_present(&board->console, mem);
             if (st != IVORY_OK) {
                 break;
@@ -783,6 +861,28 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
         return true;
     }
 
+    if (strcmp(line, "dump-panel") == 0) {
+        if (*rest == '\0') {
+            printf("ERR dump-panel requires a path\n");
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        ctx->board->console.cpu_halted = ctx->cpu->halted;
+        IvoryStatus st = dump_panel_ppm(rest, &ctx->board->console, ctx->mem, false);
+        if (st != IVORY_OK) {
+            printf("ERR dump-panel path=%s status=%d (%s)\n", rest, (int)st, status_name(st));
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        uint64_t vram_hash = 0U;
+        compute_vram_metrics(ctx->board, ctx->mem, NULL, NULL, &vram_hash);
+        printf("OK dump-panel path=%s vram_hash=0x%016" PRIX64 "\n", rest, vram_hash);
+        fflush(stdout);
+        return true;
+    }
+
     printf("ERR unknown command '%s'\n", line);
     fflush(stdout);
     ctx->had_error = true;
@@ -908,6 +1008,9 @@ int main(int argc, char **argv) {
     bool sdl_opened = false;
 
     merlin_init(board, cfg.headless);
+    if (cfg.no_status_bar) {
+        board->console.status_bar_enabled = false;
+    }
 
     if (cfg.disk_path) {
         IvoryStatus st = scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_path, true);
@@ -1064,6 +1167,17 @@ int main(int argc, char **argv) {
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to dump PBM '%s' (status %d: %s)\n",
                     cfg.dump_pbm_path, (int)st, status_name(st));
+            exit_code = 1;
+        }
+    }
+
+    if (cfg.dump_panel_ppm_path) {
+        board->console.cpu_halted = cpu->halted;
+        IvoryStatus st = dump_panel_ppm(cfg.dump_panel_ppm_path, &board->console,
+                                        mem, !puppet_active);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to dump panel PPM '%s' (status %d: %s)\n",
+                    cfg.dump_panel_ppm_path, (int)st, status_name(st));
             exit_code = 1;
         }
     }

@@ -369,6 +369,136 @@ static void test_sdl_headless_lifecycle(void) {
     printf("PASS: test_sdl_headless_lifecycle\n");
 }
 
+static size_t count_color_in_bar(const uint32_t *fb, uint32_t w, uint32_t bar_y,
+                                 uint32_t x0, uint32_t x1, uint32_t color) {
+    size_t n = 0U;
+    for (uint32_t y = bar_y; y < bar_y + XL1200_STATUS_BAR_HEIGHT; y++) {
+        for (uint32_t x = x0; x < x1; x++) {
+            if (fb[(size_t)y * (size_t)w + (size_t)x] == color) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+static void test_status_led_strip_composition(void) {
+    const uint32_t w = XL1200_CONSOLE_WIDTH;
+    const uint32_t h_vram = XL1200_CONSOLE_HEIGHT;
+    const uint32_t h_total = h_vram + XL1200_STATUS_BAR_HEIGHT;
+    const uint32_t cy = h_vram + 14U;
+
+    MerlinBoard board;
+    memset(&board, 0, sizeof(board));
+    console_hw_init(&board.console, true);
+    assert(board.console.status_bar_enabled);
+    assert(!board.console.cpu_halted);
+    assert(board.console.last_scsi_activity == 0U);
+    assert(board.console.scsi_led_hold == 0U);
+
+    IvoryMem mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.vram_words = IVORY_EMU_VRAM_WORDS;
+    mem.vram = (IvoryWord *)calloc(mem.vram_words, sizeof(IvoryWord));
+    mem.board = &board;
+    assert(mem.vram != NULL);
+
+    /* Populate distinctive pattern in VRAM and snapshot it to verify immutability. */
+    mem.vram[0] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xA5A55A5A));
+    mem.vram[64] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x00000001));
+    mem.vram[895U * 64U + 35U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x80000000));
+
+    uint32_t *fb_no_bar = (uint32_t *)calloc((size_t)w * (size_t)h_vram, sizeof(uint32_t));
+    uint32_t *fb_with_bar = (uint32_t *)calloc((size_t)w * (size_t)h_total, sizeof(uint32_t));
+    assert(fb_no_bar != NULL && fb_with_bar != NULL);
+
+    /* 1. Top 1152x896 VRAM region must be identical at height 896 and 924, and VRAM untouched. */
+    sdl_console_compose_frame(&board.console, &mem, fb_no_bar, w, h_vram);
+    sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
+    assert(memcmp(fb_no_bar, fb_with_bar, (size_t)w * (size_t)h_vram * sizeof(uint32_t)) == 0);
+    assert(mem.vram[0].q.pointer == UINT32_C(0xA5A55A5A));
+    assert(mem.vram[64].q.pointer == UINT32_C(0x00000001));
+    assert(mem.vram[895U * 64U + 35U].q.pointer == UINT32_C(0x80000000));
+
+    /* Panel PWR (x=58) and I/O +12V (x=372) are always lit green. */
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 58U] == UINT32_C(0xFF2EE86C));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 372U] == UINT32_C(0xFF2EE86C));
+
+    /* 2. Main Board LED dot centers: FAULT=152, RUN=208, U1=252, U0=290. */
+    board.leds = 0x00U;
+    sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 152U] == UINT32_C(0xFF3D1917));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 208U] == UINT32_C(0xFF163822));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 252U] == UINT32_C(0xFF3D3314));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 290U] == UINT32_C(0xFF3D3314));
+
+    board.leds = 0x08U; /* FAULT red */
+    sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 152U] == UINT32_C(0xFFFF3B30));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 208U] == UINT32_C(0xFF163822));
+
+    board.leds = 0x04U; /* RUN green */
+    sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 152U] == UINT32_C(0xFF3D1917));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 208U] == UINT32_C(0xFF2EE86C));
+
+    board.leds = 0x02U; /* U1 yellow */
+    sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 252U] == UINT32_C(0xFFFFD426));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 290U] == UINT32_C(0xFF3D3314));
+
+    board.leds = 0x01U; /* U0 yellow */
+    sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 252U] == UINT32_C(0xFF3D3314));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 290U] == UINT32_C(0xFFFFD426));
+
+    /* 3. SCSI LED (x=548): idle green -> activity amber -> decays back after 6 frames. */
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 548U] == UINT32_C(0xFF26A65B));
+
+    board.scsi.activity_count = 1U;
+    board.scsi.last_was_write = false;
+    for (int f = 0; f < 6; f++) {
+        sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
+        assert(fb_with_bar[(size_t)cy * (size_t)w + 548U] == UINT32_C(0xFFFFB020));
+    }
+    /* 7th frame (after 6 held frames) decays back to termination-power green. */
+    sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 548U] == UINT32_C(0xFF26A65B));
+    assert(board.console.scsi_led_hold == 0U);
+
+    /* Write activity lights bright orange-amber. */
+    board.scsi.activity_count = 2U;
+    board.scsi.last_was_write = true;
+    sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 548U] == UINT32_C(0xFFFF8C1A));
+
+    /* 4. Right-side DISK:OVL (cyan) and HALT (red) badges render cleanly when toggled. */
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFF38BDF8)) == 0U);
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFFFF3B30)) == 0U);
+
+    board.scsi.targets[0].attached = true;
+    board.scsi.targets[0].overlay_enabled = true;
+    board.scsi.targets[4].attached = true;
+    board.console.cpu_halted = true;
+    sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFF38BDF8)) > 50U);
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFF34D399)) > 50U);
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFFFF3B30)) > 50U);
+
+    /* console_hw_reset preserves status_bar_enabled while resetting cpu_halted/scsi_led_hold. */
+    board.console.status_bar_enabled = false;
+    console_hw_reset(&board.console);
+    assert(!board.console.status_bar_enabled);
+    assert(!board.console.cpu_halted);
+    assert(board.console.last_scsi_activity == 0U);
+    assert(board.console.scsi_led_hold == 0U);
+
+    free(fb_no_bar);
+    free(fb_with_bar);
+    free(mem.vram);
+    printf("PASS: test_status_led_strip_composition\n");
+}
+
 int main(void) {
     test_duscc_polled_rw_and_channels();
     test_dmac_8237_latching();
@@ -376,6 +506,7 @@ int main(void) {
     test_slb_packets_and_irq();
     test_slb_ascii_named_keys_and_dma();
     test_sdl_headless_lifecycle();
+    test_status_led_strip_composition();
     printf("ALL CONSOLE TESTS PASSED\n");
     return 0;
 }

@@ -1,9 +1,11 @@
 /*
- * sdl_console.c — SDL3 1152x896 Monochrome Display & Input Frontend for XL1200
+ * sdl_console.c — SDL3 1152x896 Monochrome Display, Authentic XL1200 Status
+ *                 LED Strip, and Input Frontend
  *
  * Clean-room implementation derived from:
  *   - emu/include/{ivory_hw.h, ivory_emu.h}
  *   - docs/hardware-reference/05-xl1200-workstation-peripherals.md
+ *   - bitsavers/software/genera_8/XL_User_s_Guide.pdf (Figs. 98-100 LEDs)
  *   - genera-original/sys.sct/i-sys/{console.lisp, wired-console.lisp}
  *   - genera-original/sys.sct/sys/console.lisp (*symbolics-keyboard-mapping*)
  */
@@ -11,6 +13,7 @@
 #include "ivory_emu.h"
 
 #include <SDL3/SDL.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,6 +29,43 @@
 #define ARGB_WHITE UINT32_C(0xFFFFFFFF)
 #define ARGB_BLACK UINT32_C(0xFF000000)
 
+/* XL1200 Status LED Strip Palette (ARGB8888) */
+#define BAR_BG_COLOR            UINT32_C(0xFF1B1E22)
+#define BAR_TOP_BORDER_COLOR    UINT32_C(0xFF3A3F47)
+#define BAR_DIVIDER_COLOR       UINT32_C(0xFF2E343D)
+#define BAR_HEADER_COLOR        UINT32_C(0xFF7D8694)
+#define BAR_LABEL_COLOR         UINT32_C(0xFFC4CCD6)
+#define BAR_LED_RIM_COLOR       UINT32_C(0xFF0D0F12)
+
+#define LED_GREEN_ON            UINT32_C(0xFF2EE86C)
+#define LED_GREEN_OFF           UINT32_C(0xFF163822)
+#define LED_GREEN_SPECULAR      UINT32_C(0xFFC6FFD8)
+
+#define LED_RED_ON              UINT32_C(0xFFFF3B30)
+#define LED_RED_OFF             UINT32_C(0xFF3D1917)
+#define LED_RED_SPECULAR        UINT32_C(0xFFFFC8C4)
+
+#define LED_YELLOW_ON           UINT32_C(0xFFFFD426)
+#define LED_YELLOW_OFF          UINT32_C(0xFF3D3314)
+#define LED_YELLOW_SPECULAR     UINT32_C(0xFFFFF6B8)
+
+#define LED_AMBER_ON            UINT32_C(0xFFFFB020)
+#define LED_AMBER_WRITE         UINT32_C(0xFFFF8C1A)
+#define LED_AMBER_OFF           UINT32_C(0xFF362A14)
+#define LED_AMBER_SPECULAR      UINT32_C(0xFFFFE4B5)
+
+#define LED_SCSI_TERM_GREEN     UINT32_C(0xFF26A65B)
+#define LED_SCSI_TERM_SPECULAR  UINT32_C(0xFF9EE8BC)
+
+#define BADGE_BG_DARK           UINT32_C(0xFF232830)
+#define BADGE_TEXT_LIGHT        UINT32_C(0xFFD8DEE9)
+#define BADGE_TEXT_DARK         UINT32_C(0xFF0D1117)
+#define BADGE_CYAN              UINT32_C(0xFF38BDF8)
+#define BADGE_AMBER             UINT32_C(0xFFF59E0B)
+#define BADGE_MUTED             UINT32_C(0xFF94A3B8)
+#define BADGE_CD_GREEN          UINT32_C(0xFF34D399)
+#define BADGE_HALT_RED          UINT32_C(0xFFFF3B30)
+
 typedef struct SdlConsoleState {
     SDL_Window   *window;
     SDL_Renderer *renderer;
@@ -34,6 +74,320 @@ typedef struct SdlConsoleState {
     uint32_t      width;
     uint32_t      height;
 } SdlConsoleState;
+
+/* ========================================================================== *
+ * Built-In 5x7 Bitmap Font (zero external font dependencies)                 *
+ * ========================================================================== */
+
+static const uint8_t *font5x7_glyph(char c) {
+    static const uint8_t g_space[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t g_plus[7]  = {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00};
+    static const uint8_t g_minus[7] = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
+    static const uint8_t g_colon[7] = {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00};
+    static const uint8_t g_slash[7] = {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10};
+    static const uint8_t g_dot[7]   = {0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06};
+    static const uint8_t g_under[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F};
+    static const uint8_t g_lx[7]    = {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11};
+
+    static const uint8_t g_digits[10][7] = {
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, /* 0 */
+        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, /* 1 */
+        {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}, /* 2 */
+        {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E}, /* 3 */
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, /* 4 */
+        {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}, /* 5 */
+        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, /* 6 */
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, /* 7 */
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, /* 8 */
+        {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}  /* 9 */
+    };
+
+    static const uint8_t g_upper[26][7] = {
+        {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, /* A */
+        {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}, /* B */
+        {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}, /* C */
+        {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C}, /* D */
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, /* E */
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}, /* F */
+        {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}, /* G */
+        {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, /* H */
+        {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}, /* I */
+        {0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C}, /* J */
+        {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}, /* K */
+        {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}, /* L */
+        {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11}, /* M */
+        {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}, /* N */
+        {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, /* O */
+        {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}, /* P */
+        {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D}, /* Q */
+        {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}, /* R */
+        {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}, /* S */
+        {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, /* T */
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, /* U */
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}, /* V */
+        {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}, /* W */
+        {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, /* X */
+        {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}, /* Y */
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}  /* Z */
+    };
+
+    if (c >= '0' && c <= '9') {
+        return g_digits[c - '0'];
+    }
+    if (c >= 'A' && c <= 'Z') {
+        return g_upper[c - 'A'];
+    }
+    if (c == 'x') {
+        return g_lx;
+    }
+    if (c >= 'a' && c <= 'z') {
+        return g_upper[c - 'a'];
+    }
+    switch (c) {
+    case '+': return g_plus;
+    case '-': return g_minus;
+    case ':': return g_colon;
+    case '/': return g_slash;
+    case '.': return g_dot;
+    case '_': return g_under;
+    default:  return g_space;
+    }
+}
+
+static void put_px(uint32_t *dst, uint32_t w, uint32_t h, int32_t x, int32_t y, uint32_t color) {
+    if (x >= 0 && y >= 0 && (uint32_t)x < w && (uint32_t)y < h) {
+        dst[(size_t)y * (size_t)w + (size_t)x] = color;
+    }
+}
+
+static void draw_rect(uint32_t *dst, uint32_t w, uint32_t h,
+                      int32_t x, int32_t y, int32_t rw, int32_t rh, uint32_t color) {
+    for (int32_t dy = 0; dy < rh; dy++) {
+        for (int32_t dx = 0; dx < rw; dx++) {
+            put_px(dst, w, h, x + dx, y + dy, color);
+        }
+    }
+}
+
+static void draw_rect_outline(uint32_t *dst, uint32_t w, uint32_t h,
+                              int32_t x, int32_t y, int32_t rw, int32_t rh, uint32_t color) {
+    if (rw <= 0 || rh <= 0) {
+        return;
+    }
+    for (int32_t dx = 0; dx < rw; dx++) {
+        put_px(dst, w, h, x + dx, y, color);
+        put_px(dst, w, h, x + dx, y + rh - 1, color);
+    }
+    for (int32_t dy = 0; dy < rh; dy++) {
+        put_px(dst, w, h, x, y + dy, color);
+        put_px(dst, w, h, x + rw - 1, y + dy, color);
+    }
+}
+
+static uint32_t text5x7_width(const char *text) {
+    size_t len = text ? strlen(text) : 0U;
+    if (len == 0U) {
+        return 0U;
+    }
+    return (uint32_t)(len * 6U - 1U);
+}
+
+static void draw_text5x7(uint32_t *dst, uint32_t w, uint32_t h,
+                         int32_t x, int32_t y, const char *text, uint32_t color) {
+    if (!text) {
+        return;
+    }
+    int32_t cur_x = x;
+    for (const char *p = text; *p != '\0'; p++) {
+        const uint8_t *glyph = font5x7_glyph(*p);
+        for (int32_t row = 0; row < 7; row++) {
+            uint8_t bits = glyph[row];
+            for (int32_t col = 0; col < 5; col++) {
+                if ((bits & (1U << (4 - col))) != 0U) {
+                    put_px(dst, w, h, cur_x + col, y + row, color);
+                }
+            }
+        }
+        cur_x += 6;
+    }
+}
+
+/*
+ * Draw a crisp circular hardware LED dot centered at (cx, cy):
+ *   - r=5 subtle dark housing rim (dx^2 + dy^2 <= 25)
+ *   - r=4 LED lens fill (dx^2 + dy^2 <= 16) in exact lit/off color
+ *   - small specular highlight offset at (cx-2, cy-2) / (cx-1, cy-2) when lit
+ *     so the exact center pixel (cx, cy) always preserves the pure LED color.
+ */
+static void draw_led_dot(uint32_t *dst, uint32_t w, uint32_t h,
+                         int32_t cx, int32_t cy,
+                         bool lit, uint32_t on_color, uint32_t off_color, uint32_t spec_color) {
+    uint32_t body = lit ? on_color : off_color;
+    for (int32_t dy = -5; dy <= 5; dy++) {
+        for (int32_t dx = -5; dx <= 5; dx++) {
+            int32_t d2 = dx * dx + dy * dy;
+            if (d2 <= 16) {
+                put_px(dst, w, h, cx + dx, cy + dy, body);
+            } else if (d2 <= 25) {
+                put_px(dst, w, h, cx + dx, cy + dy, BAR_LED_RIM_COLOR);
+            }
+        }
+    }
+    if (lit) {
+        put_px(dst, w, h, cx - 2, cy - 2, spec_color);
+        put_px(dst, w, h, cx - 1, cy - 2, spec_color);
+        put_px(dst, w, h, cx - 2, cy - 1, spec_color);
+    }
+}
+
+static int32_t draw_badge_right(uint32_t *dst, uint32_t w, uint32_t h,
+                                int32_t right_x, int32_t bar_y,
+                                const char *label, uint32_t fill_color,
+                                uint32_t border_color, uint32_t text_color) {
+    int32_t tw = (int32_t)text5x7_width(label);
+    int32_t pad_x = 6;
+    int32_t pill_w = tw + pad_x * 2;
+    int32_t pill_h = 17;
+    int32_t pill_x = right_x - pill_w;
+    int32_t pill_y = bar_y + 6;
+
+    draw_rect(dst, w, h, pill_x + 1, pill_y + 1, pill_w - 2, pill_h - 2, fill_color);
+    draw_rect_outline(dst, w, h, pill_x, pill_y, pill_w, pill_h, border_color);
+    /* Soften the 4 outer corners to give a clean rounded-pill silhouette. */
+    put_px(dst, w, h, pill_x, pill_y, BAR_BG_COLOR);
+    put_px(dst, w, h, pill_x + pill_w - 1, pill_y, BAR_BG_COLOR);
+    put_px(dst, w, h, pill_x, pill_y + pill_h - 1, BAR_BG_COLOR);
+    put_px(dst, w, h, pill_x + pill_w - 1, pill_y + pill_h - 1, BAR_BG_COLOR);
+
+    draw_text5x7(dst, w, h, pill_x + pad_x, bar_y + 11, label, text_color);
+    return pill_x - 8;
+}
+
+static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
+                              uint32_t *dst, uint32_t w, uint32_t total_h,
+                              uint32_t bar_y) {
+    const MerlinBoard *board = mem ? mem->board : NULL;
+    uint32_t leds = board ? board->leds : 0U;
+
+    /* Background and top bezel border */
+    draw_rect(dst, w, total_h, 0, (int32_t)bar_y, (int32_t)w, 1, BAR_TOP_BORDER_COLOR);
+    draw_rect(dst, w, total_h, 0, (int32_t)bar_y + 1, (int32_t)w,
+              (int32_t)XL1200_STATUS_BAR_HEIGHT - 1, BAR_BG_COLOR);
+
+    int32_t cy = (int32_t)bar_y + 14;
+    int32_t ty = (int32_t)bar_y + 11;
+
+    /* Section 1: PANEL (Fig. 98) */
+    draw_text5x7(dst, w, total_h, 14, ty, "PANEL", BAR_HEADER_COLOR);
+    draw_led_dot(dst, w, total_h, 58, cy, true,
+                 LED_GREEN_ON, LED_GREEN_OFF, LED_GREEN_SPECULAR);
+    draw_text5x7(dst, w, total_h, 68, ty, "PWR", BAR_LABEL_COLOR);
+    draw_rect(dst, w, total_h, 100, (int32_t)bar_y + 5, 1, 18, BAR_DIVIDER_COLOR);
+
+    /* Section 2: MAIN BOARD (Fig. 99, board->leds <3:0> at 0x0A000000) */
+    draw_text5x7(dst, w, total_h, 114, ty, "MAIN", BAR_HEADER_COLOR);
+
+    bool led_fault = (leds & UINT32_C(0x08)) != 0U;
+    bool led_run   = (leds & UINT32_C(0x04)) != 0U;
+    bool led_u1    = (leds & UINT32_C(0x02)) != 0U;
+    bool led_u0    = (leds & UINT32_C(0x01)) != 0U;
+
+    draw_led_dot(dst, w, total_h, 152, cy, led_fault,
+                 LED_RED_ON, LED_RED_OFF, LED_RED_SPECULAR);
+    draw_text5x7(dst, w, total_h, 162, ty, "FAULT", BAR_LABEL_COLOR);
+
+    draw_led_dot(dst, w, total_h, 208, cy, led_run,
+                 LED_GREEN_ON, LED_GREEN_OFF, LED_GREEN_SPECULAR);
+    draw_text5x7(dst, w, total_h, 218, ty, "RUN", BAR_LABEL_COLOR);
+
+    draw_led_dot(dst, w, total_h, 252, cy, led_u1,
+                 LED_YELLOW_ON, LED_YELLOW_OFF, LED_YELLOW_SPECULAR);
+    draw_text5x7(dst, w, total_h, 262, ty, "U1", BAR_LABEL_COLOR);
+
+    draw_led_dot(dst, w, total_h, 290, cy, led_u0,
+                 LED_YELLOW_ON, LED_YELLOW_OFF, LED_YELLOW_SPECULAR);
+    draw_text5x7(dst, w, total_h, 300, ty, "U0", BAR_LABEL_COLOR);
+
+    draw_rect(dst, w, total_h, 326, (int32_t)bar_y + 5, 1, 18, BAR_DIVIDER_COLOR);
+
+    /* Section 3: I/O BOARD (Fig. 100) */
+    draw_text5x7(dst, w, total_h, 340, ty, "I/O", BAR_HEADER_COLOR);
+
+    draw_led_dot(dst, w, total_h, 372, cy, true,
+                 LED_GREEN_ON, LED_GREEN_OFF, LED_GREEN_SPECULAR);
+    draw_text5x7(dst, w, total_h, 382, ty, "+12V", BAR_LABEL_COLOR);
+
+    draw_led_dot(dst, w, total_h, 422, cy, false,
+                 LED_AMBER_ON, LED_AMBER_OFF, LED_AMBER_SPECULAR);
+    draw_text5x7(dst, w, total_h, 432, ty, "RCV", BAR_LABEL_COLOR);
+
+    draw_led_dot(dst, w, total_h, 466, cy, false,
+                 LED_RED_ON, LED_RED_OFF, LED_RED_SPECULAR);
+    draw_text5x7(dst, w, total_h, 476, ty, "CD", BAR_LABEL_COLOR);
+
+    draw_led_dot(dst, w, total_h, 504, cy, false,
+                 LED_AMBER_ON, LED_AMBER_OFF, LED_AMBER_SPECULAR);
+    draw_text5x7(dst, w, total_h, 514, ty, "XMT", BAR_LABEL_COLOR);
+
+    /* SCSI LED: steady termination-power green idle, amber/orange pulse on activity. */
+    bool scsi_active = false;
+    bool scsi_write = false;
+    if (board) {
+        if (board->scsi.activity_count != con->last_scsi_activity) {
+            con->last_scsi_activity = board->scsi.activity_count;
+            con->scsi_led_hold = 6U;
+        } else if (con->scsi_led_hold > 0U) {
+            con->scsi_led_hold--;
+        }
+        scsi_active = (con->scsi_led_hold > 0U);
+        scsi_write = board->scsi.last_was_write;
+    }
+
+    uint32_t scsi_color = scsi_active
+                              ? (scsi_write ? LED_AMBER_WRITE : LED_AMBER_ON)
+                              : LED_SCSI_TERM_GREEN;
+    uint32_t scsi_spec = scsi_active ? LED_AMBER_SPECULAR : LED_SCSI_TERM_SPECULAR;
+    draw_led_dot(dst, w, total_h, 548, cy, true, scsi_color, LED_GREEN_OFF, scsi_spec);
+    draw_text5x7(dst, w, total_h, 558, ty, "SCSI", BAR_LABEL_COLOR);
+
+    draw_rect(dst, w, total_h, 596, (int32_t)bar_y + 5, 1, 18, BAR_DIVIDER_COLOR);
+
+    /* Right-aligned compact hardware badges (drawn right-to-left) */
+    int32_t right_x = (int32_t)w - 14;
+
+    if (con->cpu_halted) {
+        right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   "HALT", BADGE_HALT_RED, BADGE_HALT_RED, ARGB_WHITE);
+    }
+
+    char led_buf[16];
+    snprintf(led_buf, sizeof(led_buf), "LED:0x%X", (unsigned)(leds & 0x0FU));
+    right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                               led_buf, BADGE_BG_DARK, BAR_TOP_BORDER_COLOR, BADGE_TEXT_LIGHT);
+
+    if (board && board->scsi.targets[4].attached) {
+        right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   "CD", BADGE_CD_GREEN, BADGE_CD_GREEN, BADGE_TEXT_DARK);
+    }
+
+    if (board && board->scsi.targets[0].attached) {
+        const ScsiDiskTarget *t0 = &board->scsi.targets[0];
+        if (t0->overlay_enabled) {
+            (void)draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   "DISK:OVL", BADGE_BG_DARK, BADGE_CYAN, BADGE_CYAN);
+        } else if (!t0->read_only) {
+            (void)draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   "DISK:RW", BADGE_BG_DARK, BADGE_AMBER, BADGE_AMBER);
+        } else {
+            (void)draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   "DISK:RO", BADGE_BG_DARK, BADGE_MUTED, BADGE_MUTED);
+        }
+    }
+}
+
+/* ========================================================================== *
+ * SDL3 Scancode & Mouse Mapping                                              *
+ * ========================================================================== */
 
 /*
  * Map SDL3 physical scancodes onto authentic Symbolics SLB 7-bit key numbers
@@ -141,6 +495,72 @@ static uint8_t sdl_mouse_mask_to_buttons(SDL_MouseButtonFlags state) {
     return buttons;
 }
 
+/* ========================================================================== *
+ * Pure Framebuffer Composition (Zero SDL Calls)                              *
+ * ========================================================================== */
+
+void sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
+                               uint32_t *dst_argb, uint32_t width,
+                               uint32_t total_height) {
+    if (!con || !dst_argb || width == 0U || total_height == 0U) {
+        return;
+    }
+
+    uint32_t vram_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    uint32_t blit_h = (total_height < vram_h) ? total_height : vram_h;
+    uint32_t words_per_line = (con->words_per_line != 0U)
+                                  ? con->words_per_line
+                                  : XL1200_VRAM_STRIDE_WORDS;
+    uint32_t visible_words = (width + 31U) / 32U;
+    if (visible_words > words_per_line) {
+        visible_words = words_per_line;
+    }
+
+    bool enabled = (con->video_ctrl & VIDEO_CTRL_ENABLE) != 0U;
+    bool black_mode = (con->video_ctrl & VIDEO_CTRL_BLACK_MODE) != 0U;
+    bool bow_mode = (con->video_ctrl & VIDEO_CTRL_BOW_MODE) == 0U; /* 0 = Black-on-White */
+
+    if (!enabled || black_mode || !mem || !mem->vram) {
+        size_t total_px = (size_t)width * (size_t)blit_h;
+        for (size_t i = 0U; i < total_px; i++) {
+            dst_argb[i] = ARGB_BLACK;
+        }
+    } else {
+        uint32_t fg = bow_mode ? ARGB_BLACK : ARGB_WHITE;
+        uint32_t bg = bow_mode ? ARGB_WHITE : ARGB_BLACK;
+
+        for (uint32_t y = 0U; y < blit_h; y++) {
+            uint32_t *dst_row = &dst_argb[(size_t)y * (size_t)width];
+            size_t row_word_base = (size_t)y * (size_t)words_per_line;
+
+            for (uint32_t wx = 0U; wx < visible_words; wx++) {
+                size_t word_idx = row_word_base + (size_t)wx;
+                uint32_t bits = (word_idx < (size_t)mem->vram_words)
+                                    ? mem->vram[word_idx].q.pointer
+                                    : 0U;
+                uint32_t x_base = wx * 32U;
+                uint32_t px_count = (x_base + 32U <= width) ? 32U : (width - x_base);
+
+                /* Bit 0 (LSB) is the leftmost pixel in each 32-bit VRAM word. */
+                for (uint32_t b = 0U; b < px_count; b++) {
+                    dst_row[x_base + b] = ((bits & (UINT32_C(1) << b)) != 0U) ? fg : bg;
+                }
+            }
+            for (uint32_t x = visible_words * 32U; x < width; x++) {
+                dst_row[x] = bg;
+            }
+        }
+    }
+
+    if (total_height >= (vram_h + XL1200_STATUS_BAR_HEIGHT)) {
+        render_status_bar(con, mem, dst_argb, width, total_height, vram_h);
+    }
+}
+
+/* ========================================================================== *
+ * SDL3 Window Lifecycle & Event Loop                                         *
+ * ========================================================================== */
+
 IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     if (!con) {
         return IVORY_ERR_INVALID_ARG;
@@ -155,6 +575,7 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
 
     uint32_t w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
     uint32_t h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    uint32_t total_h = con->status_bar_enabled ? (h + XL1200_STATUS_BAR_HEIGHT) : h;
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         return IVORY_ERR_IO;
@@ -167,8 +588,8 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
         return IVORY_ERR_OOM;
     }
     state->width = w;
-    state->height = h;
-    state->pixels = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+    state->height = total_h;
+    state->pixels = (uint32_t *)calloc((size_t)w * (size_t)total_h, sizeof(uint32_t));
     if (!state->pixels) {
         free(state);
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -177,7 +598,7 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     }
 
     state->window = SDL_CreateWindow(title ? title : "Symbolics XL1200 Console",
-                                     (int)w, (int)h, 0);
+                                     (int)w, (int)total_h, 0);
     if (!state->window) {
         free(state->pixels);
         free(state);
@@ -199,7 +620,7 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     state->texture = SDL_CreateTexture(state->renderer,
                                        SDL_PIXELFORMAT_ARGB8888,
                                        SDL_TEXTUREACCESS_STREAMING,
-                                       (int)w, (int)h);
+                                       (int)w, (int)total_h);
     if (!state->texture) {
         SDL_DestroyRenderer(state->renderer);
         SDL_DestroyWindow(state->window);
@@ -244,50 +665,10 @@ void sdl_console_present(Xl1200Console *con, const IvoryMem *mem) {
     }
 
     SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
-    uint32_t w = state->width;
-    uint32_t h = state->height;
-    uint32_t words_per_line = (con->words_per_line != 0U)
-                                  ? con->words_per_line
-                                  : XL1200_VRAM_STRIDE_WORDS;
-    uint32_t visible_words = (w + 31U) / 32U;
-    if (visible_words > words_per_line) {
-        visible_words = words_per_line;
-    }
+    sdl_console_compose_frame(con, mem, state->pixels, state->width, state->height);
 
-    bool enabled = (con->video_ctrl & VIDEO_CTRL_ENABLE) != 0U;
-    bool black_mode = (con->video_ctrl & VIDEO_CTRL_BLACK_MODE) != 0U;
-    bool bow_mode = (con->video_ctrl & VIDEO_CTRL_BOW_MODE) == 0U; /* 0 = Black-on-White */
-
-    if (!enabled || black_mode) {
-        size_t total_px = (size_t)w * (size_t)h;
-        for (size_t i = 0U; i < total_px; i++) {
-            state->pixels[i] = ARGB_BLACK;
-        }
-    } else {
-        uint32_t fg = bow_mode ? ARGB_BLACK : ARGB_WHITE;
-        uint32_t bg = bow_mode ? ARGB_WHITE : ARGB_BLACK;
-
-        for (uint32_t y = 0U; y < h; y++) {
-            uint32_t *dst_row = &state->pixels[(size_t)y * (size_t)w];
-            size_t row_word_base = (size_t)y * (size_t)words_per_line;
-
-            for (uint32_t wx = 0U; wx < visible_words; wx++) {
-                size_t word_idx = row_word_base + (size_t)wx;
-                uint32_t bits = (word_idx < (size_t)mem->vram_words)
-                                    ? mem->vram[word_idx].q.pointer
-                                    : 0U;
-                uint32_t x_base = wx * 32U;
-                uint32_t px_count = (x_base + 32U <= w) ? 32U : (w - x_base);
-
-                /* Bit 0 (LSB) is the leftmost pixel in each 32-bit VRAM word. */
-                for (uint32_t b = 0U; b < px_count; b++) {
-                    dst_row[x_base + b] = ((bits & (UINT32_C(1) << b)) != 0U) ? fg : bg;
-                }
-            }
-        }
-    }
-
-    SDL_UpdateTexture(state->texture, NULL, state->pixels, (int)(w * sizeof(uint32_t)));
+    SDL_UpdateTexture(state->texture, NULL, state->pixels,
+                      (int)(state->width * sizeof(uint32_t)));
     SDL_RenderClear(state->renderer);
     SDL_RenderTexture(state->renderer, state->texture, NULL, NULL);
     SDL_RenderPresent(state->renderer);

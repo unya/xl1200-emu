@@ -334,11 +334,15 @@ static void test_scsi_registers_and_streaming_disk(void) {
     assert((wd_read_reg(&board, 0x1FU) & 0x80U) != 0U);
     assert(wd_read_reg(&board, 0x17U) == 0x01U);
 
-    /* Missing target 3 -> Selection Timeout (0x42) */
+    /* Missing target 3 -> Selection Timeout (0x42); must not bump activity_count */
+    assert(board.scsi.activity_count == 0U);
+    assert(board.scsi.last_was_write == false);
     wd_write_reg(&board, 0x15U, 0x43U);
     wd_write_reg(&board, 0x03U, 0x00U); /* TEST_UNIT_READY */
     wd_write_reg(&board, 0x18U, 0x08U);
     assert(wd_read_reg(&board, 0x17U) == 0x42U);
+    assert(board.scsi.activity_count == 0U);
+    assert(board.scsi.last_was_write == false);
 
     /* Target 0: TEST_UNIT_READY */
     wd_write_reg(&board, 0x15U, 0x40U);
@@ -348,6 +352,8 @@ static void test_scsi_registers_and_streaming_disk(void) {
     assert(wd_read_reg(&board, 0x17U) == 0x16U);
     assert(wd_read_reg(&board, 0x0FU) == 0x00U);
     assert(!merlin_irq_asserted(&board));
+    assert(board.scsi.activity_count == 1U);
+    assert(board.scsi.last_was_write == false);
 
     /* Target 0: INQUIRY (36 bytes) */
     wd_write_reg(&board, 0x12U, 0U);
@@ -429,6 +435,8 @@ static void test_scsi_registers_and_streaming_disk(void) {
     wd_write_reg(&board, 0x18U, 0x08U);
     assert(wd_read_reg(&board, 0x17U) == 0x16U);
     assert(wd_read_reg(&board, 0x0FU) == 0x00U);
+    assert(board.scsi.activity_count == 5U);
+    assert(board.scsi.last_was_write == true);
 
     wd_write_reg(&board, 0x15U, 0x40U); /* Target 0, in/read */
     wd_write_reg(&board, 0x12U, 0U);
@@ -440,6 +448,8 @@ static void test_scsi_registers_and_streaming_disk(void) {
     wd_write_reg(&board, 0x18U, 0x08U);
     assert(wd_read_reg(&board, 0x17U) == 0x16U);
     assert(wd_read_reg(&board, 0x0FU) == 0x00U);
+    assert(board.scsi.activity_count == 6U);
+    assert(board.scsi.last_was_write == false);
     for (uint32_t i = 0U; i < 1280U; i++) {
         assert(wd_read_reg(&board, 0x19U) == (uint8_t)((i ^ 0x5AU) & 0xFFU));
     }
@@ -532,11 +542,15 @@ static void test_scsi_registers_and_streaming_disk(void) {
     wd_write_reg(&board, 0x18U, 0x08U);
     assert(board.scsi.dma_pending == true);
     assert(!merlin_irq_asserted(&board));
+    assert(board.scsi.activity_count == 8U);
+    assert(board.scsi.last_was_write == false);
     scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
     assert(board.scsi.dma_pending == false);
     assert(merlin_irq_asserted(&board));
     assert(wd_read_reg(&board, 0x17U) == 0x16U);
     assert(wd_read_reg(&board, 0x0FU) == 0x00U);
+    assert(board.scsi.activity_count == 9U);
+    assert(board.scsi.last_was_write == true);
 
     memset(&io_sram[0x5000U], 0, (1280U / 4U) * sizeof(IvoryWord));
     assert(merlin_io_write(&board, MERLIN_SCSI_DMA_COUNTER_PMA,
@@ -698,6 +712,34 @@ static void test_scsi_registers_and_streaming_disk(void) {
             assert(got == (uint8_t)((1U * 73U + i) & 0xFFU));
         }
     }
+
+    assert(board.scsi.activity_count == 14U);
+    assert(board.scsi.last_was_write == false);
+
+    /* Verify WRITE_6 sets last_was_write=true, and scsi_wd33c93_reset() clears activity telemetry */
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB7U)) == IVORY_OK);
+    for (uint32_t i = 0U; i < 1280U; i++) {
+        wd_write_reg(&board, 0x19U, (uint8_t)(i & 0xFFU));
+    }
+    wd_write_reg(&board, 0x15U, 0x00U); /* Target 0, write */
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, (1280U >> 8) & 0xFFU);
+    wd_write_reg(&board, 0x14U, 1280U & 0xFFU);
+    wd_write_reg(&board, 0x03U, 0x0AU); /* WRITE_6 */
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U); /* LBA 0 */
+    wd_write_reg(&board, 0x07U, 1U); /* 1 sector */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U);
+    assert(wd_read_reg(&board, 0x0FU) == 0x00U);
+    assert(board.scsi.activity_count == 15U);
+    assert(board.scsi.last_was_write == true);
+
+    scsi_wd33c93_reset(&board.scsi);
+    assert(board.scsi.activity_count == 0U);
+    assert(board.scsi.last_was_write == false);
 
     free(io_sram);
     scsi_wd33c93_detach_all(&board.scsi);
