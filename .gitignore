@@ -1,5 +1,6 @@
 # C emulator build artifacts
 emu/build/
+emu/disks/
 
 # Nix & direnv
 .direnv/
