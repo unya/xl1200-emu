@@ -165,11 +165,29 @@ static void test_lifecycle_and_physical_routing(void) {
     assert(mem.scsi_io_buf == mem.io_sram + 0x5000U);
 
     /* Verify XL1200 Boot Communication Area words */
+    const IvoryWord nil_word =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_NIL, IVORY_VMA_EQUALS_PMA_BASE | IVORY_NIL_PMA);
+    assert(mem.boot_comm[0x00].raw == nil_word.raw);
     assert(mem.boot_comm[0x01].q.data_type == DTP_FIXNUM && mem.boot_comm[0x01].q.pointer == 0x209U);
     assert(mem.boot_comm[0x02].q.data_type == DTP_LOCATIVE && mem.boot_comm[0x02].q.pointer == 0xF8008000U);
     assert(mem.boot_comm[0x03].q.data_type == DTP_FIXNUM && mem.boot_comm[0x03].q.pointer == 0x1000U);
+    assert(mem.boot_comm[0x04].raw == nil_word.raw);
+    assert(mem.boot_comm[0x05].raw == nil_word.raw);
+    assert(mem.boot_comm[0x06].raw == nil_word.raw);
     assert(mem.boot_comm[0x07].q.data_type == DTP_LOCATIVE && mem.boot_comm[0x07].q.pointer == 0xF8040940U);
+    assert(mem.boot_comm[0x08].raw == nil_word.raw);
+    assert(mem.boot_comm[0x09].raw == nil_word.raw);
     assert(mem.boot_comm[0x0A].q.data_type == DTP_FIXNUM && mem.boot_comm[0x0A].q.pointer == 330U);
+    assert(mem.boot_comm[0x3F].raw == nil_word.raw);
+
+    /* Verify BOOT-DATA-AREA at 0x00040940 (+0x2E..+0x38) */
+    assert(mem.ram[0x00040940U + 0x2EU].q.data_type == DTP_FIXNUM &&
+           mem.ram[0x00040940U + 0x2EU].q.pointer == 0U);
+    assert(mem.ram[0x00040940U + 0x2FU].q.data_type == DTP_FIXNUM &&
+           mem.ram[0x00040940U + 0x2FU].q.pointer == 0U);
+    for (uint32_t off = 0x30U; off <= 0x38U; off++) {
+        assert(mem.ram[0x00040940U + off].raw == nil_word.raw);
+    }
 
     /* DRAM read/write & out-of-bounds */
     IvoryWord w = ivory_make_word(IVORY_CDR_NORMAL, DTP_LIST, 0x12345678U);
@@ -222,13 +240,15 @@ static void test_lifecycle_and_physical_routing(void) {
     assert(ivory_mem_raw_read_pma(&mem, MERLIN_VIC068_BASE_PMA, &out) == IVORY_OK);
     assert(g_mmio_read_calls == 3U && g_last_mmio_pma == MERLIN_VIC068_BASE_PMA);
 
-    /* Reset clears RAM/VRAM/IO SRAM, re-inits boot_comm, preserves Boot PROM */
+    /* Reset clears RAM/VRAM/IO SRAM, re-inits boot_comm & BOOT-DATA-AREA, preserves Boot PROM */
     ivory_mem_reset(&mem);
     assert(mem.ram[0x007FFFFFU].raw == 0U);
     assert(mem.vram[10].raw == 0U);
     assert(mem.scsi_io_buf[3].raw == 0U);
-    assert(mem.boot_comm[4].raw == 0U);
+    assert(mem.boot_comm[0].raw == nil_word.raw);
+    assert(mem.boot_comm[4].raw == nil_word.raw);
     assert(mem.boot_comm[1].q.pointer == 0x209U);
+    assert(mem.ram[0x00040940U + 0x36U].raw == nil_word.raw);
     assert(ivory_mem_raw_read_pma(&mem, IVORY_RESET_VECTOR_PMA, &out) == IVORY_OK);
     assert(out.q.pointer == 0xF8007162U);
 
@@ -241,6 +261,14 @@ static void test_zone31_dtp_phys_and_stack_cache(void) {
     MerlinBoard board;
     IvoryCpu cpu;
     setup_env(&mem, &board, &cpu);
+
+    /* Zone 31 DATA_READ of *BOOT-EMB-COMMUNICATION-AREA* (0xFFFE0000) returns DTP_NIL without trap */
+    IvoryWord boot_emb = { 0 };
+    assert(ivory_mem_cycle_read(&cpu, IVORY_BOOT_COMM_AREA_VMA, DTP_LOCATIVE,
+                                IVORY_MEM_DATA_READ, &boot_emb, NULL) == IVORY_OK);
+    assert(boot_emb.q.data_type == DTP_NIL &&
+           boot_emb.q.pointer == (IVORY_VMA_EQUALS_PMA_BASE | IVORY_NIL_PMA));
+    assert(g_trap_calls == 0U);
 
     /* Zone 31 VMA=PMA bypasses PHT and strips top 5 bits */
     uint32_t vma_z31 = 0xF8001234U;
@@ -260,6 +288,7 @@ static void test_zone31_dtp_phys_and_stack_cache(void) {
 
     /* DTP_PHYSICAL_ADDRESS uses full 32-bit PMA (no Zone 31 truncation, bypasses stack cache) */
     cpu.stack_cache_lower_bound = 0xF8008000U;
+    cpu.sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8008020U);
     cpu.stack_cache_overflow_limit = 0xF8008070U;
     cpu.stack_cache[0x40005010U & 0x7FU] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 999U);
     IvoryWord sram_val = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 777U);
@@ -285,6 +314,21 @@ static void test_zone31_dtp_phys_and_stack_cache(void) {
     assert(ivory_mem_cycle_write(&cpu, 0xF8008010U, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE, w2, NULL) == IVORY_OK);
     assert(cpu.stack_cache[0xF8008010U & 0x7FU].q.pointer == 888U);
     assert(mem.ram[0x00008010U].q.pointer == 888U);
+
+    /*
+     * Regression (#53 Bug #2): stack_cache_overflow_limit is a 5-bit circular comparator
+     * (<6:2>) and may be <= lower_bound (e.g. 0x00000020 while lower_bound = 0xF8000000).
+     * Shadowing must still hit cpu.stack_cache for lower_bound <= vma <= sp (< 128 words).
+     */
+    reset_stubs();
+    cpu.stack_cache_lower_bound = 0xF8000000U;
+    cpu.sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8000020U);
+    cpu.stack_cache_overflow_limit = 0x00000020U;
+    mem.ram[0x00000012U].raw = 0U; /* stale DTP_NULL in backing RAM */
+    cpu.stack_cache[0xF8000012U & 0x7FU] = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0xBEEFU);
+    assert(ivory_mem_cycle_read(&cpu, 0xF8000012U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+    assert(out.q.data_type == DTP_FIXNUM && out.q.pointer == 0xBEEFU && out.q.cdr_code == IVORY_CDR_NIL);
+    assert(g_trap_calls == 0U);
 
     ivory_mem_destroy(&mem);
     printf("PASS: test_zone31_dtp_phys_and_stack_cache\n");

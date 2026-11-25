@@ -27,6 +27,65 @@ static IvoryStatus sys_mem_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_
     if (!cpu->mem) {
         return IVORY_ERR_BUS_FAULT;
     }
+
+    /*
+     * %MEMORY-READ, %MEMORY-READ-ADDRESS, and %BLOCK-N-READ* legally accept write
+     * cycle types (DATA_WRITE=1, BIND_WRITE=3, BIND_WRITE_NO_MONITOR=5) to perform
+     * Table-13 forwarding-pointer resolution without DTP_NULL or transport traps
+     * (e.g. FOLLOW-CELL-FORWARDING in sys/iprim.lisp:409-413).
+     */
+    if (cycle == IVORY_MEM_DATA_WRITE ||
+        cycle == IVORY_MEM_BIND_WRITE ||
+        cycle == IVORY_MEM_BIND_WRITE_NO_MONITOR) {
+        uint32_t cur_vma = vma;
+        IvoryDataType cur_dtp = addr_dtp;
+        for (uint32_t hop = 0U; hop < IVORY_EMU_MAX_INDIRECTIONS; hop++) {
+            IvoryWord word;
+            IvoryStatus st = ivory_mem_cycle_read(cpu, cur_vma, cur_dtp,
+                                                  IVORY_MEM_RAW_READ, &word, NULL);
+            if (st != IVORY_OK) {
+                return st;
+            }
+            cpu->memory_data = word;
+            switch ((IvoryDataType)word.q.data_type) {
+            case DTP_HEADER_P:
+            case DTP_HEADER_I:
+            case DTP_GC_FORWARD:
+                return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma,
+                                           (uint32_t)cycle, false);
+            case DTP_HEADER_FORWARD:
+            case DTP_ELEMENT_FORWARD:
+            case DTP_ONE_Q_FORWARD:
+                cur_vma = (uint32_t)word.q.pointer;
+                cur_dtp = DTP_LOCATIVE;
+                continue;
+            case DTP_EXTERNAL_VALUE_CELL_POINTER:
+                if (cycle == IVORY_MEM_DATA_WRITE) {
+                    cur_vma = (uint32_t)word.q.pointer;
+                    cur_dtp = DTP_LOCATIVE;
+                    continue;
+                }
+                break;
+            case DTP_MONITOR_FORWARD:
+                if (cycle == IVORY_MEM_BIND_WRITE_NO_MONITOR) {
+                    cur_vma = (uint32_t)word.q.pointer;
+                    cur_dtp = DTP_LOCATIVE;
+                    continue;
+                }
+                return ivory_cpu_take_trap(cpu, IVORY_TRAP_MONITOR, cur_vma,
+                                           (uint32_t)cycle, false);
+            default:
+                break;
+            }
+            if (resolved_vma) {
+                *resolved_vma = cur_vma;
+            }
+            *out = word;
+            return IVORY_OK;
+        }
+        return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma, (uint32_t)cycle, false);
+    }
+
     return ivory_mem_cycle_read(cpu, vma, addr_dtp, cycle, out, resolved_vma);
 }
 

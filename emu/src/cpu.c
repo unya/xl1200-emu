@@ -20,7 +20,18 @@
 #define IVORY_DEFAULT_FP_VMA    UINT32_C(0xF8008000)
 
 static bool cpu_is_in_stack_cache(const IvoryCpu *cpu, uint32_t vma) {
-    return (uint32_t)(vma - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE;
+    if ((uint32_t)(vma - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE) {
+        return true;
+    }
+    /* During stack switches (istack.lisp:1534-1555), software temporarily moves
+     * stack_cache_lower_bound before updating SP/FP; hardware stack cache RAM
+     * is still directly indexed by VMA<6:0> for the active stack window. */
+    uint32_t sp_vma = (uint32_t)cpu->sp.q.pointer;
+    if ((uint32_t)(sp_vma - cpu->stack_cache_lower_bound) >= IVORY_EMU_STACK_CACHE_SIZE &&
+        (uint32_t)(sp_vma - vma) < IVORY_EMU_STACK_CACHE_SIZE) {
+        return true;
+    }
+    return false;
 }
 
 static IvoryStatus cpu_mem_raw_read_vma(IvoryCpu *cpu, uint32_t vma, IvoryWord *out) {
@@ -57,7 +68,7 @@ static IvoryStatus cpu_spill_stack_cache(IvoryCpu *cpu, uint32_t count) {
             }
         }
     }
-    cpu->stack_cache_overflow_limit = cpu->stack_cache_lower_bound + 112U;
+    cpu->stack_cache_overflow_limit += (count >= 4U) ? count : 4U;
     return IVORY_OK;
 }
 
@@ -70,6 +81,7 @@ static IvoryStatus cpu_fill_stack_cache_down_to(IvoryCpu *cpu, uint32_t target_v
     }
 
     /* Hardware refills stack cache in strictly decreasing VMA order */
+    uint32_t loaded = 0U;
     while (cpu->stack_cache_lower_bound > target_vma) {
         uint32_t load_vma = cpu->stack_cache_lower_bound - 1U;
         IvoryWord w = ivory_make_word(IVORY_CDR_NEXT, DTP_NIL, IVORY_CANONICAL_NIL_VMA);
@@ -81,8 +93,9 @@ static IvoryStatus cpu_fill_stack_cache_down_to(IvoryCpu *cpu, uint32_t target_v
         }
         cpu->stack_cache_lower_bound = load_vma;
         cpu->stack_cache[load_vma & IVORY_STACK_CACHE_MASK] = w;
+        loaded++;
     }
-    cpu->stack_cache_overflow_limit = cpu->stack_cache_lower_bound + 112U;
+    cpu->stack_cache_overflow_limit -= loaded;
     return IVORY_OK;
 }
 
@@ -198,25 +211,27 @@ IvoryStatus ivory_cpu_push(IvoryCpu *cpu, IvoryWord val) {
         return IVORY_ERR_INVALID_ARG;
     }
     uint32_t new_sp = (uint32_t)cpu->sp.q.pointer + 1U;
-    bool hit_overflow_limit =
-        (cpu->stack_cache_overflow_limit > cpu->stack_cache_lower_bound) &&
-        (new_sp >= cpu->stack_cache_overflow_limit);
-    if ((uint32_t)(new_sp - cpu->stack_cache_lower_bound) >= IVORY_EMU_STACK_CACHE_SIZE ||
-        hit_overflow_limit) {
+    /* Hardware stack-cache overflow comparator (istack.lisp:1534-1536):
+     *   (= D.SP<6:2> stack-cache-overflow-limit<6:2>)
+     */
+    if ((new_sp & 0x7CU) == (cpu->stack_cache_overflow_limit & 0x7CU)) {
         uint32_t quantum = (uint32_t)cpu->scratchpad[IVORY_REG_STACK_CACHE_DUMP_QUANTUM - 01000].q.pointer;
-        if (quantum == 0U || quantum > 64U) {
+        if (quantum < 4U || quantum > 64U) {
             quantum = 64U;
         }
-        uint32_t limit_span = hit_overflow_limit
-                                  ? (cpu->stack_cache_overflow_limit - cpu->stack_cache_lower_bound)
-                                  : IVORY_EMU_STACK_CACHE_SIZE;
-        uint32_t min_spill = (new_sp - cpu->stack_cache_lower_bound) - limit_span + 1U;
-        if (quantum < min_spill) {
-            quantum = min_spill;
-        }
-        IvoryStatus st = cpu_spill_stack_cache(cpu, quantum);
-        if (st != IVORY_OK) {
-            return st;
+        uint32_t active = (uint32_t)(new_sp - cpu->stack_cache_lower_bound);
+        if (active < IVORY_EMU_STACK_CACHE_SIZE) {
+            if (quantum > active) {
+                quantum = active;
+            }
+            if (quantum > 0U) {
+                IvoryStatus st = cpu_spill_stack_cache(cpu, quantum);
+                if (st != IVORY_OK) {
+                    return st;
+                }
+            } else {
+                cpu->stack_cache_overflow_limit = cpu->stack_cache_lower_bound + 112U;
+            }
         }
     }
 
@@ -231,7 +246,8 @@ IvoryStatus ivory_cpu_pop(IvoryCpu *cpu, IvoryWord *out) {
         return IVORY_ERR_INVALID_ARG;
     }
     uint32_t cur_sp = (uint32_t)cpu->sp.q.pointer;
-    if (cur_sp < cpu->stack_cache_lower_bound) {
+    if (cur_sp < cpu->stack_cache_lower_bound &&
+        (uint32_t)(cpu->stack_cache_lower_bound - cur_sp) <= IVORY_EMU_STACK_CACHE_SIZE) {
         IvoryStatus st = cpu_fill_stack_cache_down_to(cpu, cur_sp);
         if (st != IVORY_OK) {
             return st;

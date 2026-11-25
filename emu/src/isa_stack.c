@@ -122,11 +122,11 @@ static IvoryStatus take_arith_trap1(IvoryCpu *cpu, uint32_t opcode, IvoryWord ar
 }
 
 static IvoryStatus branch_to_offset(IvoryCpu *cpu, int32_t offset) {
-    uint32_t cur_hw = (cpu->pc.q.pointer << 1) |
-                      ((cpu->pc.q.data_type == DTP_ODD_PC) ? 1U : 0U);
-    uint32_t target_hw = (uint32_t)((int32_t)cur_hw + offset);
-    IvoryDataType pc_dtp = (target_hw & 1U) ? DTP_ODD_PC : DTP_EVEN_PC;
-    cpu->pc = ivory_make_word(IVORY_CDR_NEXT, pc_dtp, target_hw >> 1);
+    uint64_t cur_hw = ((uint64_t)cpu->pc.q.pointer << 1) |
+                      ((cpu->pc.q.data_type == DTP_ODD_PC) ? 1ULL : 0ULL);
+    uint64_t target_hw = (uint64_t)((int64_t)cur_hw + (int64_t)offset);
+    IvoryDataType pc_dtp = (target_hw & 1ULL) ? DTP_ODD_PC : DTP_EVEN_PC;
+    cpu->pc = ivory_make_word(IVORY_CDR_NEXT, pc_dtp, (uint32_t)(target_hw >> 1));
     return IVORY_OK;
 }
 
@@ -297,10 +297,8 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
 
     case OP_UNSIGNED_LESSP:
     case OP_UNSIGNED_LESSP_NO_POP:
-        if (arg1.q.data_type != DTP_FIXNUM || arg2.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
-        }
-        result = (arg1.q.pointer < arg2.q.pointer);
+        /* Compares raw 32-bit unsigned pointer fields of any data types */
+        result = ((uint32_t)arg1.q.pointer < (uint32_t)arg2.q.pointer);
         break;
 
     case OP_EQUAL_NUMBER:

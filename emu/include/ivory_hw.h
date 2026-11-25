@@ -1017,9 +1017,9 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
  * ========================================================================== */
 
 /* Physical Boot ROM, Boot Comm Area & Wired Low Memory (Zone 31 / 27-bit Bus) */
-#define IVORY_BOOT_PROM_BASE_PMA         UINT32_C(0x07F80000) /* #o777400000 (64 KW) */
-#define IVORY_BOOT_PROM_END_PMA          UINT32_C(0x07F9FFFF) /* #o777577777         */
-#define IVORY_RESET_VECTOR_PMA           UINT32_C(0x07F80040) /* #o777400100 (Even)  */
+#define IVORY_BOOT_PROM_BASE_PMA         UINT32_C(0x07FE0000) /* #o777400000 (64 KW) */
+#define IVORY_BOOT_PROM_END_PMA          UINT32_C(0x07FEFFFF) /* #o777577777         */
+#define IVORY_RESET_VECTOR_PMA           UINT32_C(0x07FE0040) /* #o777400100 (Even)  */
 #define IVORY_BOOT_COMM_AREA_PMA         UINT32_C(0x07FE0000) /* #o37777400000 & 27b */
 #define IVORY_BOOT_COMM_AREA_VMA         UINT32_C(0xFFFE0000) /* #o37777400000       */
 #define IVORY_BOOT_COMM_AREA_WORDS       64U                  /* 64-word wired block */

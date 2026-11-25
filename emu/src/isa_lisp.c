@@ -690,6 +690,10 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (st != IVORY_OK) {
             return st;
         }
+        if (orig.q.data_type == DTP_LIST_INSTANCE) {
+            return take_instr_trap1(cpu, opcode,
+                                    ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea));
+        }
         st = compute_car(cpu, opcode, orig, &car_w);
         if (st != IVORY_OK) {
             return st;
@@ -709,6 +713,10 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (st != IVORY_OK) {
             return st;
         }
+        if (orig.q.data_type == DTP_LIST_INSTANCE) {
+            return take_instr_trap1(cpu, opcode,
+                                    ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea));
+        }
         st = compute_cdr(cpu, opcode, orig, &cdr_w);
         if (st != IVORY_OK) {
             return st;
@@ -727,6 +735,10 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         st = ivory_cpu_read_stack(cpu, ea, &orig);
         if (st != IVORY_OK) {
             return st;
+        }
+        if (orig.q.data_type == DTP_LIST_INSTANCE) {
+            return take_instr_trap1(cpu, opcode,
+                                    ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea));
         }
         st = compute_car(cpu, opcode, orig, &car_w);
         if (st != IVORY_OK) {

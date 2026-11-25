@@ -149,33 +149,43 @@ static void print_ifep_summary(const char *label, const char *path, const IfepIm
     }
 }
 
-static void print_final_state(const IvoryCpu *cpu, const MerlinBoard *board, IvoryStatus status) {
+static void print_final_state(const IvoryCpu *cpu, const MerlinBoard *board,
+                              const IvoryMem *mem, IvoryStatus status) {
     const char *phase = (cpu->pc.q.data_type == DTP_EVEN_PC) ? "EVEN" :
                         (cpu->pc.q.data_type == DTP_ODD_PC)  ? "ODD"  : "OTHER";
+    size_t vram_nonzero = 0U;
+    if (mem && mem->vram) {
+        for (uint32_t i = 0; i < mem->vram_words; i++) {
+            if (mem->vram[i].q.pointer != 0U) {
+                vram_nonzero++;
+            }
+        }
+    }
     printf("\n=== XL1200 Final State ===\n");
-    printf("  status      = %d (%s)\n", (int)status, status_name(status));
-    printf("  instr_count = %" PRIu64 " (cycles=%" PRIu64 ")\n",
+    printf("  status       = %d (%s)\n", (int)status, status_name(status));
+    printf("  instr_count  = %" PRIu64 " (cycles=%" PRIu64 ")\n",
            cpu->instr_count, cpu->cycle_count);
-    printf("  PC          = %s:0x%08X  CONT = 0x%08X\n",
+    printf("  PC           = %s:0x%08X  CONT = 0x%08X\n",
            phase, (uint32_t)cpu->pc.q.pointer, (uint32_t)cpu->continuation.q.pointer);
-    printf("  FP          = 0x%08X  LP = 0x%08X  SP = 0x%08X\n",
+    printf("  FP           = 0x%08X  LP = 0x%08X  SP = 0x%08X\n",
            (uint32_t)cpu->fp.q.pointer,
            (uint32_t)cpu->lp.q.pointer,
            (uint32_t)cpu->sp.q.pointer);
-    printf("  CR          = 0x%08X (trap_mode=%u arg_size=%u caller_sz=%u disp=%u cs=%u)\n",
+    printf("  CR           = 0x%08X (trap_mode=%u arg_size=%u caller_sz=%u disp=%u cs=%u)\n",
            cpu->cr.raw,
            (unsigned)cpu->cr.bits.trap_mode,
            (unsigned)cpu->cr.bits.argument_size,
            (unsigned)cpu->cr.bits.caller_frame_size,
            (unsigned)cpu->cr.bits.value_disposition,
            (unsigned)cpu->cr.bits.call_started);
-    printf("  leds        = 0x%08X  vram_dirty = %s\n",
-           board->leds, board->console.vram_dirty ? "true" : "false");
-    printf("  last_status = %d (%s)  last_trap = 0o%04o  last_fault_vma = 0x%08X\n",
+    printf("  leds         = 0x%08X  vram_dirty = %s  vram_nonzero = %zu  video_ctrl = 0x%08X\n",
+           board->leds, board->console.vram_dirty ? "true" : "false",
+           vram_nonzero, board->console.video_ctrl);
+    printf("  last_status  = %d (%s)  last_trap = 0o%04o  last_fault_vma = 0x%08X\n",
            (int)cpu->last_status, status_name(cpu->last_status),
            (unsigned)cpu->last_trap, cpu->last_fault_vma);
     if (cpu->error_msg[0] != '\0') {
-        printf("  error_msg   = %s\n", cpu->error_msg);
+        printf("  error_msg    = %s\n", cpu->error_msg);
     }
 }
 
@@ -335,7 +345,7 @@ int main(int argc, char **argv) {
                                    cfg.break_vma, cfg.has_break);
     }
 
-    print_final_state(cpu, board, run_status);
+    print_final_state(cpu, board, mem, run_status);
 
     if ((int)run_status < 0) {
         exit_code = 1;

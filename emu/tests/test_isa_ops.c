@@ -345,12 +345,51 @@ static void test_format1_addressing_and_stack_ops(void) {
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
                   ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, cpu.fp.q.pointer + 5U));
 
-    /* PUSH-ADDRESS-SP-RELATIVE: SP_initial - arg - 1 */
+    /* PUSH-ADDRESS-SP-RELATIVE: SP_initial - arg - 1 across Immediate, SP|255, SP-pop, FP, LP */
     uint32_t sp_rel_before = cpu.sp.q.pointer;
     CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_PUSH_ADDRESS_SP_RELATIVE,
                                                       IVORY_ADDR_IMMEDIATE, 2)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
                   ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, sp_rel_before - 3U));
+
+    /* SP|255 (mode=2, off=255): reads TOS fixnum without popping; result = sp_initial - tos - 1 */
+    ivory_cpu_push(&cpu, TEST_FIX(4));
+    sp_rel_before = cpu.sp.q.pointer;
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_PUSH_ADDRESS_SP_RELATIVE,
+                                                      IVORY_ADDR_SP, 255)) == IVORY_OK);
+    CHECK(cpu.sp.q.pointer == sp_rel_before + 1U);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, sp_rel_before - 5U));
+
+    /* SP-pop (mode=2, off=0): pops TOS fixnum, MUST use sp_initial BEFORE the pop */
+    ivory_cpu_push(&cpu, TEST_FIX(3));
+    sp_rel_before = cpu.sp.q.pointer;
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_PUSH_ADDRESS_SP_RELATIVE,
+                                                      IVORY_ADDR_SP, 0)) == IVORY_OK);
+    CHECK(cpu.sp.q.pointer == sp_rel_before);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, sp_rel_before - 4U));
+
+    /* Non-fixnum operand on SP|255 must fire IVORY_TRAP_ERROR */
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_NIL);
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_PUSH_ADDRESS_SP_RELATIVE,
+                                                      IVORY_ADDR_SP, 255)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+
+    /* SET-SP-TO-ADDRESS & SET-SP-TO-ADDRESS-SAVE-TOS (preserves all 40 bits incl. CDR code) */
+    cpu_init_test(&cpu);
+    ivory_cpu_push(&cpu, TEST_FIX(10));
+    ivory_cpu_push(&cpu, TEST_FIX(20));
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 777U));
+    uint32_t save_target = cpu.sp.q.pointer - 2U;
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_SET_SP_TO_ADDRESS_SAVE_TOS,
+                                                      IVORY_ADDR_SP, 253)) == IVORY_OK);
+    CHECK(cpu.sp.q.pointer == save_target);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 777U));
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_SET_SP_TO_ADDRESS,
+                                                      IVORY_ADDR_LP, 1)) == IVORY_OK);
+    CHECK(cpu.sp.q.pointer == cpu.lp.q.pointer + 1U);
 
     /* STACK-BLT (to = pop, from = operand): copies from..sp to to.. and sets sp = to + count - 1 */
     cpu_init_test(&cpu);
@@ -428,6 +467,24 @@ static void test_predicates_canonical_t_nil_and_order(void) {
     CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_UNSIGNED_LESSP,
                                                       IVORY_ADDR_IMMEDIATE, (uint8_t)-1)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T); /* 1u < 0xFFFFFFFFu */
+
+    /* UNSIGNED-LESSP / -NO-POP compare raw 32-bit unsigned pointers of ANY data types */
+    mem_put(cpu.fp.q.pointer + 5U, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8002000U));
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0xF8001000U));
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_UNSIGNED_LESSP, IVORY_ADDR_FP, 5)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
+
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8003000U));
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_UNSIGNED_LESSP_NO_POP,
+                                                      IVORY_ADDR_FP, 5)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
+    CHECK_WORD_EQ(mem_get(cpu.sp.q.pointer - 1U),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8003000U));
+
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x00000010U));
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_UNSIGNED_LESSP,
+                                                      IVORY_ADDR_IMMEDIATE, 0x20)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
 
     cpu_init_test(&cpu);
     ivory_cpu_push(&cpu, TEST_FIX(0x0C));
@@ -559,6 +616,29 @@ static void test_branches_and_loops(void) {
                                make_immed10_instr(OP_LOOP_INCREMENT_TOS_LESS_THAN, -2)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(3));
     CHECK(cpu.pc.q.pointer == 0x00010000U && cpu.sp.q.pointer == sp0); /* NOT popped */
+
+    /* Zone 31 (bit 31 set) branch & loop regression: 0xF8003F36 + 12 halfwords -> 0xF8003F3C */
+    cpu_init_test(&cpu);
+    cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0xF8003F36U);
+    CHECK(ivory_isa_exec_stack(&cpu, make_immed10_instr(OP_BRANCH, 12)) == IVORY_OK);
+    CHECK(cpu.pc.q.pointer == 0xF8003F3CU && cpu.pc.q.data_type == DTP_EVEN_PC);
+
+    cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_ODD_PC, 0xF8003F36U);
+    ivory_cpu_push(&cpu, TEST_T);
+    CHECK(ivory_isa_exec_stack(&cpu, make_immed10_instr(OP_BRANCH_TRUE, -3)) == IVORY_OK);
+    CHECK(cpu.pc.q.pointer == 0xF8003F35U && cpu.pc.q.data_type == DTP_EVEN_PC);
+
+    cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0xF8003F36U);
+    ivory_cpu_push(&cpu, TEST_FIX(3));
+    CHECK(ivory_isa_exec_stack(&cpu, make_immed10_instr(OP_LOOP_DECREMENT_TOS, -5)) == IVORY_OK);
+    CHECK(cpu.pc.q.pointer == 0xF8003F33U && cpu.pc.q.data_type == DTP_ODD_PC);
+
+    cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0xF8003F36U);
+    ivory_cpu_push(&cpu, TEST_FIX(5));
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    CHECK(ivory_isa_exec_stack(&cpu,
+                               make_immed10_instr(OP_LOOP_INCREMENT_TOS_LESS_THAN, -2)) == IVORY_OK);
+    CHECK(cpu.pc.q.pointer == 0xF8003F35U && cpu.pc.q.data_type == DTP_EVEN_PC);
 }
 
 /* -------------------------------------------------------------------------
@@ -915,11 +995,37 @@ static void test_lisp_lists_and_allocation(void) {
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ENDP, IVORY_ADDR_FP, 1)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
 
-    /* SET-TO-CDR-PUSH-CAR on CDR-NEXT encoded cons (0x2010) */
-    mem_put(cpu.fp.q.pointer + 2U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x2010U));
+    /* SET-TO-CDR-PUSH-CAR on CDR-NEXT encoded cons (0x2010), preserving operand's CDR code */
+    mem_put(cpu.fp.q.pointer + 2U, ivory_make_word(IVORY_CDR_NORMAL, DTP_LIST, 0x2010U));
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TO_CDR_PUSH_CAR, IVORY_ADDR_FP, 2)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(20));
-    CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 2U), ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x2011U));
+    CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 2U),
+                  ivory_make_word(IVORY_CDR_NORMAL, DTP_LIST, 0x2011U));
+
+    /* SET-TO-CDR on DTP_NIL, DTP_LOCATIVE, and DTP_LIST_INSTANCE (pushes locative ea!) */
+    mem_put(cpu.fp.q.pointer + 4U, ivory_make_word(IVORY_CDR_NIL, DTP_NIL, 0xF8041200U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TO_CDR, IVORY_ADDR_FP, 4)) == IVORY_OK);
+    CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 4U),
+                  ivory_make_word(IVORY_CDR_NIL, DTP_NIL, 0xF8041200U));
+
+    mem_put(0x2020U, TEST_FIX(555));
+    mem_put(cpu.fp.q.pointer + 5U, ivory_make_word(IVORY_CDR_NORMAL, DTP_LOCATIVE, 0x2020U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TO_CDR, IVORY_ADDR_FP, 5)) == IVORY_OK);
+    CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 5U),
+                  ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 555U));
+
+    trap_reset();
+    mem_put(cpu.fp.q.pointer + 6U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST_INSTANCE, 0x7000U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TO_CDR, IVORY_ADDR_FP, 6)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_SET_TO_CDR));
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, cpu.fp.q.pointer + 6U));
+
+    trap_reset();
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TO_CAR, IVORY_ADDR_FP, 6)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_SET_TO_CAR));
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, cpu.fp.q.pointer + 6U));
 
     /* RPLACA preserves CDR code of car cell */
     ivory_cpu_push(&cpu, lst);

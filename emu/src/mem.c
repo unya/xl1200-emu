@@ -130,10 +130,13 @@ static inline bool is_stack_cache_shadowed(const IvoryCpu *cpu, uint32_t vma, Iv
     if (addr_dtp == DTP_PHYSICAL_ADDRESS) {
         return false;
     }
-    if (cpu->stack_cache_overflow_limit <= cpu->stack_cache_lower_bound) {
+    uint32_t sp_vma = (uint32_t)cpu->sp.q.pointer;
+    if (cpu->stack_cache_lower_bound == 0U && sp_vma == 0U) {
         return false;
     }
-    return vma >= cpu->stack_cache_lower_bound && vma < cpu->stack_cache_overflow_limit;
+    return vma >= cpu->stack_cache_lower_bound &&
+           vma <= sp_vma &&
+           (vma - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE;
 }
 
 /* ========================================================================== *
@@ -202,13 +205,41 @@ void ivory_boot_comm_init_xl1200(IvoryMem *mem) {
     if (!mem) {
         return;
     }
-    memset(mem->boot_comm, 0, sizeof(mem->boot_comm));
-    /* Stage-0 XL1200 Boot Communication Area (0xFFFE0000..0xFFFE003F) */
+    const IvoryWord nil_word =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_NIL, IVORY_VMA_EQUALS_PMA_BASE | IVORY_NIL_PMA);
+
+    /*
+     * Stage-0 XL1200 Boot Communication Area (0xFFFE0000..0xFFFE003F, sysdf1.lisp:155-167).
+     * Initialize unused standalone slots (including 0xFFFE0000 *BOOT-EMB-COMMUNICATION-AREA*,
+     * 0xFFFE0004..0xFFFE0006, 0xFFFE0008..0xFFFE0009) to canonical DTP_NIL (0xF8041200)
+     * so standalone XL1200 reads NIL instead of trapping on unbound DTP_NULL.
+     */
+    for (uint32_t i = 0U; i < IVORY_BOOT_COMM_AREA_WORDS; i++) {
+        mem->boot_comm[i] = nil_word;
+    }
     mem->boot_comm[0x01] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x209));
     mem->boot_comm[0x02] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8008000));
     mem->boot_comm[0x03] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x1000));
     mem->boot_comm[0x07] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8040940));
     mem->boot_comm[0x0A] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 330U);
+
+    /*
+     * BOOT-DATA-AREA at %SPY-BLOCK-BASE (0xF8040940 / PMA 0x00040940, sysdf1.lisp:175-190).
+     * :REFERENCE-OFFSET 56 (octal #o56 = 0x2E) precedes 11 fields (+0x2E..+0x38):
+     *   +0x2E BOOT-SPY-COMMAND = %SPY-COMMAND-RUN (0)
+     *   +0x2F BOOT-SPY-STATUS  = %SPY-STATUS-RUNNING (0)
+     *   +0x30..+0x38 CRASH-ACTION..BOOT-SELECTED-CONSOLE-TYPE = NIL
+     */
+    const uint32_t spy_block_pma = UINT32_C(0x00040940);
+    if (mem->ram && mem->ram_words > spy_block_pma + UINT32_C(0x38)) {
+        mem->ram[spy_block_pma + UINT32_C(0x2E)] =
+            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+        mem->ram[spy_block_pma + UINT32_C(0x2F)] =
+            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+        for (uint32_t off = UINT32_C(0x30); off <= UINT32_C(0x38); off++) {
+            mem->ram[spy_block_pma + off] = nil_word;
+        }
+    }
 }
 
 IvoryStatus ivory_mem_raw_read_pma(IvoryMem *mem, uint32_t pma, IvoryWord *out) {
@@ -221,18 +252,18 @@ IvoryStatus ivory_mem_raw_read_pma(IvoryMem *mem, uint32_t pma, IvoryWord *out) 
         return IVORY_OK;
     }
 
+    if (pma >= IVORY_BOOT_COMM_AREA_PMA &&
+        pma < IVORY_BOOT_COMM_AREA_PMA + IVORY_BOOT_COMM_AREA_WORDS) {
+        *out = mask_ivory_word(mem->boot_comm[pma - IVORY_BOOT_COMM_AREA_PMA]);
+        return IVORY_OK;
+    }
+
     if (pma >= IVORY_BOOT_PROM_BASE_PMA && pma <= IVORY_BOOT_PROM_END_PMA) {
         uint32_t off = pma - IVORY_BOOT_PROM_BASE_PMA;
         if (!mem->boot_prom || off >= mem->boot_prom_words) {
             return IVORY_ERR_BUS_FAULT;
         }
         *out = mask_ivory_word(mem->boot_prom[off]);
-        return IVORY_OK;
-    }
-
-    if (pma >= IVORY_BOOT_COMM_AREA_PMA &&
-        pma < IVORY_BOOT_COMM_AREA_PMA + IVORY_BOOT_COMM_AREA_WORDS) {
-        *out = mask_ivory_word(mem->boot_comm[pma - IVORY_BOOT_COMM_AREA_PMA]);
         return IVORY_OK;
     }
 
@@ -279,14 +310,14 @@ IvoryStatus ivory_mem_raw_write_pma(IvoryMem *mem, uint32_t pma, IvoryWord val) 
         return IVORY_OK;
     }
 
-    if (pma >= IVORY_BOOT_PROM_BASE_PMA && pma <= IVORY_BOOT_PROM_END_PMA) {
-        return IVORY_ERR_BUS_FAULT;
-    }
-
     if (pma >= IVORY_BOOT_COMM_AREA_PMA &&
         pma < IVORY_BOOT_COMM_AREA_PMA + IVORY_BOOT_COMM_AREA_WORDS) {
         mem->boot_comm[pma - IVORY_BOOT_COMM_AREA_PMA] = masked;
         return IVORY_OK;
+    }
+
+    if (pma >= IVORY_BOOT_PROM_BASE_PMA && pma <= IVORY_BOOT_PROM_END_PMA) {
+        return IVORY_ERR_BUS_FAULT;
     }
 
     if (pma >= MERLIN_IO_BOARD0_BASE_PMA &&
