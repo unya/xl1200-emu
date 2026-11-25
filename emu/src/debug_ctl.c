@@ -905,11 +905,12 @@ static bool handle_cmd_hw(int fd, const MerlinBoard *board) {
         return false;
     }
     if (!send_fmt(fd,
-                  "  console : video_ctrl=0x%08X vpos=%u serial_ctrl=0x%08X kbd_q=%u rx_fifo=%u dmac0_addr=0x%04X dmac0_cnt=0x%04X mask=0x%02X\n",
+                  "  console : video_ctrl=0x%08X vpos=%u serial_ctrl=0x%08X kbd_q=%u rx_fifo=%u dmac0_addr=0x%04X dmac0_cnt=0x%04X mask=0x%02X dmac0_mode=0x%02X dmac_stat=0x%02X\n",
                   con->video_ctrl, con->video_vpos, con->serial_ctrl,
                   (unsigned)kbd_q, (unsigned)rx_q,
                   (unsigned)con->dmac_ch_addr[0], (unsigned)con->dmac_ch_count[0],
-                  (unsigned)con->dmac_mask)) {
+                  (unsigned)con->dmac_mask,
+                  (unsigned)con->dmac_ch_mode[0], (unsigned)con->dmac_status)) {
         return false;
     }
     if (!send_fmt(fd,

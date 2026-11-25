@@ -180,6 +180,7 @@ static void console_reset_serial_chips(Xl1200Console *con) {
     memset(con->dmac_ch_base_count, 0, sizeof(con->dmac_ch_base_count));
     memset(con->dmac_ch_mode, 0, sizeof(con->dmac_ch_mode));
     con->dmac_mask = 0x0FU;
+    con->dmac_status = 0U;
     con->dmac_flipflop = false;
     /* All 4 DMA channels start masked after 8237 master clear. */
     con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] = 0x0FU;
@@ -301,8 +302,12 @@ static uint8_t dmac_read_reg(Xl1200Console *con, uint32_t reg) {
         return byte_val;
     }
     if (r == DMAC_REG_COMMAND_STATUS) {
-        /* Status register: TC bits <3:0> and REQ bits <7:4>; reading clears TC. */
-        return 0U;
+        uint8_t status = (uint8_t)(con->dmac_status & 0x0FU);
+        if (!rx_fifo_empty(con) && (con->dmac_mask & 0x01U) == 0U) {
+            status |= 0x10U; /* Channel 0 DREQ pending (<4>) */
+        }
+        con->dmac_status &= (uint8_t)~0x0FU; /* Reading status clears TC bits <3:0> */
+        return status;
     }
     if (r == DMAC_REG_TEMP_MASTER_CLR) {
         return con->dmac_regs[DMAC_REG_TEMP_MASTER_CLR];
@@ -352,14 +357,18 @@ static void dmac_write_reg(Xl1200Console *con, uint32_t reg, uint8_t val) {
         con->dmac_regs[DMAC_REG_CLEAR_BP] = val;
         break;
     case DMAC_REG_TEMP_MASTER_CLR:
-        memset(con->dmac_regs, 0, sizeof(con->dmac_regs));
-        memset(con->dmac_ch_addr, 0, sizeof(con->dmac_ch_addr));
-        memset(con->dmac_ch_count, 0, sizeof(con->dmac_ch_count));
-        memset(con->dmac_ch_base_addr, 0, sizeof(con->dmac_ch_base_addr));
-        memset(con->dmac_ch_base_count, 0, sizeof(con->dmac_ch_base_count));
-        memset(con->dmac_ch_mode, 0, sizeof(con->dmac_ch_mode));
-        con->dmac_mask = 0x0FU;
+        /*
+         * Per the Intel 8237A datasheet, Master Clear (0x0D) clears Command,
+         * Status, Request, Temporary, and the First/Last Flip-Flop and sets
+         * all 4 Mask bits (0x0F). It preserves Mode and Base/Current registers
+         * (relied on by fep330/rom.dump 0xF8001A2A..0xF8001A30).
+         */
+        con->dmac_regs[DMAC_REG_COMMAND_STATUS] = 0U;
+        con->dmac_regs[DMAC_REG_REQUEST] = 0U;
+        con->dmac_regs[DMAC_REG_TEMP_MASTER_CLR] = 0U;
+        con->dmac_status = 0U;
         con->dmac_flipflop = false;
+        con->dmac_mask = 0x0FU;
         con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] = 0x0FU;
         break;
     case DMAC_REG_CLEAR_MASK:
@@ -926,6 +935,7 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
         uint16_t prev_cnt = con->dmac_ch_count[0];
         if (prev_cnt == 0U) {
             /* Terminal count reached on Channel 0. */
+            con->dmac_status |= 0x01U;
             con->irq_pending = true;
             if (auto_init) {
                 con->dmac_ch_addr[0] = con->dmac_ch_base_addr[0];

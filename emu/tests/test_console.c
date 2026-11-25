@@ -308,13 +308,61 @@ static void test_slb_ascii_named_keys_and_dma(void) {
     assert(con.dmac_ch_count[0] == 0x0003U);
     assert((con.dmac_mask & 0x01U) == 0U);
     assert(con.irq_pending);
+    /* Auto-init TC also latches DMAC status bit 0; reading clears TC bits <3:0>. */
+    assert((con.dmac_status & 0x01U) == 0x01U);
+    assert(polled_dmac_read(&con, 0x08U) == 0x01U);
+    assert(polled_dmac_read(&con, 0x08U) == 0x00U);
 
     /* Push 1-byte mouse move (+1, 0 -> 0x94): wraps cleanly to byte 0 (<7:0>), hw_idx = 1. */
     console_hw_push_mouse(&con, 1, 0, 0U);
+    /* Before DMA services it, status bit 4 (Ch.0 DREQ) reflects pending rx_fifo data. */
+    assert(polled_dmac_read(&con, 0x08U) == 0x10U);
     console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
     assert(io_sram[0x4000U].q.pointer == UINT32_C(0x0CD00C94));
     assert(con.dmac_ch_addr[0] == 0x0001U);
     assert(con.dmac_ch_count[0] == 0x0002U);
+    assert(polled_dmac_read(&con, 0x08U) == 0x00U);
+
+    /*
+     * Single-shot Ch.0 DMA hitting TC: latches dmac_status bit 0 (0x01),
+     * masks Ch.0, leaves extra queued bytes intact in rx_fifo, and re-arming
+     * Ch.0 drains the remaining bytes cleanly.
+     */
+    io_sram[0x4000U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    io_sram[0x4001U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    polled_dmac_write(&con, 0x0BU, 0x44U); /* single-shot write mode (auto-init bit 4 = 0) */
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x00U, 0x00U);
+    polled_dmac_write(&con, 0x00U, 0x00U);
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x01U, 0x03U); /* 4 bytes to TC */
+    polled_dmac_write(&con, 0x01U, 0x00U);
+    polled_dmac_write(&con, 0x0AU, 0x00U); /* Unmask Ch.0 */
+
+    /* Queue 8 bytes (shifted 'H': [0xC0, 0x18, 0xC0, 0x23] + [0xD0, 0x23, 0xD0, 0x18]). */
+    assert(console_hw_push_ascii(&con, 'H'));
+    console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
+
+    assert(io_sram[0x4000U].q.pointer == UINT32_C(0x23C018C0));
+    assert(io_sram[0x4001U].q.pointer == UINT32_C(0x00000000)); /* 2nd half still queued */
+    assert((con.dmac_mask & 0x01U) == 0x01U); /* Masked on single-shot TC */
+    assert((con.dmac_status & 0x01U) == 0x01U);
+    assert(polled_dmac_read(&con, 0x08U) == 0x01U); /* TC bit 0 set once */
+    assert(polled_dmac_read(&con, 0x08U) == 0x00U); /* Cleared on read */
+
+    /* Re-arm single-shot Ch.0 at byte offset 4, count 3 -> drains remaining 4 bytes. */
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x00U, 0x04U);
+    polled_dmac_write(&con, 0x00U, 0x00U);
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x01U, 0x03U);
+    polled_dmac_write(&con, 0x01U, 0x00U);
+    polled_dmac_write(&con, 0x0AU, 0x00U);
+    console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
+
+    assert(io_sram[0x4001U].q.pointer == UINT32_C(0x18D023D0));
+    assert(polled_dmac_read(&con, 0x08U) == 0x01U);
+    assert(polled_dmac_read(&con, 0x08U) == 0x00U);
 
     /*
      * Shifted ASCII 'H' (Shift=0o30=0x18, H=0o43=0x23) over 8-byte auto-init ring:
@@ -324,18 +372,66 @@ static void test_slb_ascii_named_keys_and_dma(void) {
      */
     io_sram[0x4000U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
     io_sram[0x4001U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    polled_dmac_write(&con, 0x0BU, 0x54U); /* Restore auto-init write mode */
     polled_dmac_write(&con, 0x0CU, 0x00U);
     polled_dmac_write(&con, 0x00U, 0x00U);
     polled_dmac_write(&con, 0x00U, 0x00U);
     polled_dmac_write(&con, 0x0CU, 0x00U);
     polled_dmac_write(&con, 0x01U, 0x07U);
     polled_dmac_write(&con, 0x01U, 0x00U);
+    polled_dmac_write(&con, 0x0AU, 0x00U); /* Unmask Ch.0 */
     assert(console_hw_push_ascii(&con, 'H'));
     console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
     assert(io_sram[0x4000U].q.pointer == UINT32_C(0x23C018C0));
     assert(io_sram[0x4001U].q.pointer == UINT32_C(0x18D023D0));
     assert(con.dmac_ch_addr[0] == 0x0000U);
     assert(con.dmac_ch_count[0] == 0x0007U);
+    assert(polled_dmac_read(&con, 0x08U) == 0x01U);
+
+    /*
+     * Reproduce fep330/rom.dump init order (0xF8001A2A..0xF8001A30):
+     *   1. DMAC_REG_MODE (0x0B) = 0x54 (Ch.0 Auto-Init Write)
+     *   2. DMAC_REG_MODE (0x0B) = 0x49 (Ch.1)
+     *   3. DMAC_REG_TEMP_MASTER_CLR (0x0D) = 0x00
+     * Master Clear must preserve dmac_ch_mode[] while masking channels and
+     * clearing status/flip-flop, so streaming >2x ring size wraps continuously.
+     */
+    console_hw_reset(&con);
+    console_hw_write(&con, MERLIN_SERIAL_CTRL_PMA, 0x00ECU); /* bank bit 5 = 1 */
+    polled_dmac_write(&con, 0x0BU, 0x54U);
+    polled_dmac_write(&con, 0x0BU, 0x49U);
+    con.dmac_status = 0x03U;
+    con.dmac_flipflop = true;
+    polled_dmac_write(&con, 0x0DU, 0x00U); /* Master Clear */
+    assert(con.dmac_ch_mode[0] == 0x54U);
+    assert(con.dmac_ch_mode[1] == 0x49U);
+    assert(con.dmac_mask == 0x0FU);
+    assert(con.dmac_status == 0x00U);
+    assert(!con.dmac_flipflop);
+
+    /* Program 4-byte ring (base=0, count=3), unmask Ch.0, enable DMAC. */
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x00U, 0x00U);
+    polled_dmac_write(&con, 0x00U, 0x00U);
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x01U, 0x03U);
+    polled_dmac_write(&con, 0x01U, 0x00U);
+    polled_dmac_write(&con, 0x0AU, 0x00U);
+    polled_dmac_write(&con, 0x08U, 0x40U);
+
+    /* Stream 12 bytes (3 full wraps: Space + 'a' + Return) and confirm continuous auto-init! */
+    assert(console_hw_push_named_key(&con, "Space", true, true));
+    assert(console_hw_push_ascii(&con, 'a'));
+    assert(console_hw_push_named_key(&con, "Return", true, true));
+    console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
+
+    /* Last 4 bytes (Return = 0o46 = 0x26 -> [0xC0, 0x26, 0xD0, 0x26]) land in io_sram[0x4000]. */
+    assert(io_sram[0x4000U].q.pointer == UINT32_C(0x26D026C0));
+    assert((con.dmac_mask & 0x01U) == 0U);
+    assert(con.dmac_ch_addr[0] == 0x0000U);
+    assert(con.dmac_ch_count[0] == 0x0003U);
+    assert(con.rx_head == con.rx_tail);
+    assert(polled_dmac_read(&con, 0x08U) == 0x01U);
 
     free(io_sram);
     printf("PASS: test_slb_ascii_named_keys_and_dma\n");

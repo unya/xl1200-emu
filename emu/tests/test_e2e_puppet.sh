@@ -379,6 +379,44 @@ OUT6_BT="$("${CTL_BIN}" --sock "${DBG_SOCK}" bt)"
 OUT6_HW="$("${CTL_BIN}" --sock "${DBG_SOCK}" hw)"
 [[ "${OUT6_HW}" == *"OK hw"* && "${OUT6_HW}" == *"merlin"* ]] || fail_with_output "Check 6" "unexpected hw output" "${OUT6_HW}"
 
+# Wait for PROM to arm 8237 DMAC Ch.0 (mode=0x54 auto-init, mask=0x0E), then stream
+# >1,200 bytes of mouse packets across the 1,024-byte ring and verify post-wrap keyboard DMA.
+DMAC_READY=0
+for _ in $(seq 1 80); do
+    OUT6_HW="$("${CTL_BIN}" --sock "${DBG_SOCK}" hw)"
+    if [[ "${OUT6_HW}" == *"dmac0_mode=0x54"* && "${OUT6_HW}" == *"mask=0x0E"* ]]; then
+        DMAC_READY=1
+        break
+    fi
+    sleep 0.05
+done
+if (( DMAC_READY != 1 )); then
+    fail_with_output "Check 6" "8237 DMAC Ch.0 never reached dmac0_mode=0x54 mask=0x0E" "${OUT6_HW}"
+fi
+
+for _ in 1 2 3 4 5 6; do
+    OUT6_MOUSE="$("${CTL_BIN}" --sock "${DBG_SOCK}" mouse 200 0 0)"
+    [[ "${OUT6_MOUSE}" == *"OK mouse dx=200 dy=0 buttons=0x00"* ]] || fail_with_output "Check 6" "unexpected mouse output" "${OUT6_MOUSE}"
+    "${CTL_BIN}" --sock "${DBG_SOCK}" sample 5000 >/dev/null
+done
+
+OUT6_HW_WRAP="$("${CTL_BIN}" --sock "${DBG_SOCK}" hw)"
+[[ "${OUT6_HW_WRAP}" == *"dmac0_mode=0x54"* && "${OUT6_HW_WRAP}" == *"mask=0x0E"* && "${OUT6_HW_WRAP}" == *"rx_fifo=0"* ]] || \
+    fail_with_output "Check 6" "8237 DMAC Ch.0 failed auto-init wraparound (>1200B)" "${OUT6_HW_WRAP}"
+
+DMAC_ADDR_PRE="$(printf '%s\n' "${OUT6_HW_WRAP}" | awk '/console :/ { for (i=1; i<=NF; i++) if ($i ~ /^dmac0_addr=/) { sub(/^dmac0_addr=/, "", $i); print $i; exit } }')"
+OUT6_KEY="$("${CTL_BIN}" --sock "${DBG_SOCK}" key Space)"
+[[ "${OUT6_KEY}" == *"OK key "* && "${OUT6_KEY}" == *"halted=false"* ]] || fail_with_output "Check 6" "unexpected post-wrap key Space output" "${OUT6_KEY}"
+
+OUT6_HW_KEY="$("${CTL_BIN}" --sock "${DBG_SOCK}" hw)"
+DMAC_ADDR_POST="$(printf '%s\n' "${OUT6_HW_KEY}" | awk '/console :/ { for (i=1; i<=NF; i++) if ($i ~ /^dmac0_addr=/) { sub(/^dmac0_addr=/, "", $i); print $i; exit } }')"
+if [[ "${OUT6_HW_KEY}" != *"dmac0_mode=0x54"* || "${OUT6_HW_KEY}" != *"mask=0x0E"* || "${OUT6_HW_KEY}" != *"rx_fifo=0"* ]]; then
+    fail_with_output "Check 6" "8237 DMAC Ch.0 lost auto-init or stuck rx_fifo after post-wrap key Space" "${OUT6_HW_KEY}"
+fi
+if [[ -z "${DMAC_ADDR_PRE}" || -z "${DMAC_ADDR_POST}" || "${DMAC_ADDR_PRE}" == "${DMAC_ADDR_POST}" ]]; then
+    fail_with_output "Check 6" "dmac0_addr did not advance after post-wrap key Space (${DMAC_ADDR_PRE} -> ${DMAC_ADDR_POST})" "${OUT6_HW_KEY}"
+fi
+
 OUT6_PAUSE="$("${CTL_BIN}" --sock "${DBG_SOCK}" pause)"
 [[ "${OUT6_PAUSE}" == *"OK pause paused=true "* ]] || fail_with_output "Check 6" "unexpected pause output" "${OUT6_PAUSE}"
 
@@ -465,7 +503,7 @@ fi
 
 rm -f "${TMP_PANEL}"
 trap - EXIT
-echo "PASS [Check 6]: live --debug-sock + xl1200-ctl.sh (state/sample/regs/bt/hw/pause/dump-panel/quit + SIGINT-while-paused clean unlink)"
+echo "PASS [Check 6]: live --debug-sock + xl1200-ctl.sh (state/sample/regs/bt/hw + 8237 DMAC >1200B wraparound (${DMAC_ADDR_PRE} -> ${DMAC_ADDR_POST}) + pause/dump-panel/quit + SIGINT-while-paused clean unlink)"
 
 if (( CDROM_CHECKS_RAN == 1 )); then
     echo "ALL E2E PUPPET CHECKS PASSED (6/6)"

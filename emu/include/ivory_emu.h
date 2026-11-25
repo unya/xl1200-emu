@@ -231,6 +231,7 @@ struct Xl1200Console {
     uint16_t dmac_ch_base_count[4];
     uint8_t  dmac_ch_mode[4];
     uint8_t  dmac_mask;
+    uint8_t  dmac_status;
     bool     dmac_flipflop;
 
     uint16_t kbd_queue[XL1200_KBD_QUEUE_CAP];
