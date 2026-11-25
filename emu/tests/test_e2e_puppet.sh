@@ -411,9 +411,61 @@ if [[ -e "${DBG_SOCK}" ]]; then
     fail_with_output "Check 6" "debug socket ${DBG_SOCK} was not cleanly unlinked on exit" "${LOG6}"
 fi
 
+# Verify SIGINT while paused also wakes immediately and cleanly unlinks socket
+"${EMU_BIN}" --headless --debug-sock "${DBG_SOCK}" --rom "${ROM_PATH}" >/tmp/e2e_xl1200_dbg_$$.log 2>&1 &
+EMU_PID=$!
+SOCK_READY=0
+for _ in $(seq 1 100); do
+    if [[ -S "${DBG_SOCK}" ]]; then
+        SOCK_READY=1
+        break
+    fi
+    if ! kill -0 "${EMU_PID}" 2>/dev/null; then
+        break
+    fi
+    sleep 0.05
+done
+if (( SOCK_READY != 1 )); then
+    LOG6="$(cat "/tmp/e2e_xl1200_dbg_$$.log" 2>/dev/null || true)"
+    rm -f "/tmp/e2e_xl1200_dbg_$$.log"
+    fail_with_output "Check 6" "second debug socket ${DBG_SOCK} never appeared" "${LOG6}"
+fi
+
+OUT6_PAUSE2="$("${CTL_BIN}" --sock "${DBG_SOCK}" pause)"
+[[ "${OUT6_PAUSE2}" == *"OK pause paused=true "* ]] || fail_with_output "Check 6" "unexpected second pause output" "${OUT6_PAUSE2}"
+
+kill -INT "${EMU_PID}"
+EXITED_INT=0
+for _ in $(seq 1 40); do
+    if ! kill -0 "${EMU_PID}" 2>/dev/null; then
+        EXITED_INT=1
+        break
+    fi
+    sleep 0.05
+done
+if (( EXITED_INT != 1 )); then
+    LOG6="$(cat "/tmp/e2e_xl1200_dbg_$$.log" 2>/dev/null || true)"
+    rm -f "/tmp/e2e_xl1200_dbg_$$.log"
+    fail_with_output "Check 6" "paused emulator did not exit promptly on SIGINT" "${LOG6}"
+fi
+set +e
+wait "${EMU_PID}"
+EMU_RC=$?
+set -e
+EMU_PID=""
+LOG6="$(cat "/tmp/e2e_xl1200_dbg_$$.log" 2>/dev/null || true)"
+rm -f "/tmp/e2e_xl1200_dbg_$$.log"
+
+if (( EMU_RC != 0 )); then
+    fail_with_output "Check 6" "paused emulator exited non-zero (${EMU_RC}) on SIGINT" "${LOG6}"
+fi
+if [[ -e "${DBG_SOCK}" ]]; then
+    fail_with_output "Check 6" "debug socket ${DBG_SOCK} was not unlinked after SIGINT while paused" "${LOG6}"
+fi
+
 rm -f "${TMP_PANEL}"
 trap - EXIT
-echo "PASS [Check 6]: live --debug-sock + xl1200-ctl.sh (state/sample/regs/bt/hw/pause/dump-panel/quit, clean unlink)"
+echo "PASS [Check 6]: live --debug-sock + xl1200-ctl.sh (state/sample/regs/bt/hw/pause/dump-panel/quit + SIGINT-while-paused clean unlink)"
 
 if (( CDROM_CHECKS_RAN == 1 )); then
     echo "ALL E2E PUPPET CHECKS PASSED (6/6)"

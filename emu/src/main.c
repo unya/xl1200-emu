@@ -982,13 +982,29 @@ int main(int argc, char **argv) {
                                               sdl_opened, NULL);
         } else {
             while (!g_stop_requested && !board->console.quit_requested && !dbg.quit_requested) {
-                if (cpu->halted && !(dbg.active && dbg.paused)) {
+                if (dbg.active) {
+                    (void)debug_ctl_poll(&dbg, cpu, board, mem, sdl_opened);
+                    if (g_stop_requested || board->console.quit_requested || dbg.quit_requested) {
+                        break;
+                    }
+                    if (dbg.paused) {
+                        board->console.cpu_halted = cpu->halted;
+                        board->console.cpu_paused = true;
+                        if (sdl_opened) {
+                            sdl_console_poll_events(&board->console);
+                            sdl_console_present(&board->console, mem);
+                        }
+                        (void)debug_ctl_wait_fds(&dbg, 16);
+                        continue;
+                    }
+                }
+                if (cpu->halted) {
                     break;
                 }
                 run_status = debug_ctl_run_budget(cpu, board, mem, dbg.active ? &dbg : NULL,
                                                   MAIN_CONTINUOUS_SLICE, cfg.break_vma, cfg.has_break,
                                                   sdl_opened, NULL);
-                if ((int)run_status < 0 || run_status == IVORY_HALTED) {
+                if (g_stop_requested || (int)run_status < 0 || run_status == IVORY_HALTED) {
                     break;
                 }
                 if (cfg.has_break && (uint32_t)cpu->pc.q.pointer == cfg.break_vma) {

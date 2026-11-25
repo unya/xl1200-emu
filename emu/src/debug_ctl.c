@@ -524,11 +524,7 @@ int debug_ctl_wait_fds(const DebugCtlServer *srv, int timeout_ms) {
         }
     }
 
-    int r = poll(fds, nfds, timeout_ms);
-    if (r < 0 && errno == EINTR) {
-        return 0;
-    }
-    return r;
+    return poll(fds, nfds, timeout_ms);
 }
 
 /* ========================================================================== *
