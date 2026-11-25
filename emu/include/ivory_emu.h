@@ -42,17 +42,6 @@ extern "C" {
 #define XL1200_CONSOLE_HEIGHT         896U
 #define XL1200_CONSOLE_WORDS_PER_LINE 36U
 
-/* Merlin-II SCSI C-Bus DMA / Buffer Registers (merlin-scsi-hardware.lisp) */
-#define MERLIN_SCSI_CTRL_PMA          UINT32_C(0x08802A00) /* #o10400250000 */
-#define MERLIN_SCSI_POLL_WRITE_PMA    UINT32_C(0x08802F00) /* #o10400274000 */
-#define MERLIN_SCSI_POLL_READ_PMA     UINT32_C(0x08802F20) /* #o10400274400 */
-#define MERLIN_SCSI_START_WRAP_PMA    UINT32_C(0x08803400) /* #o10400320000 */
-#define MERLIN_SCSI_OVERRUN_PMA       UINT32_C(0x08803500) /* #o10400324000 */
-#define MERLIN_SCSI_TRIGGER_PMA       UINT32_C(0x08803600) /* #o10400330000 */
-#define MERLIN_SCSI_DMA_COUNTER_PMA   UINT32_C(0x08803700) /* #o10400334000 */
-#define MERLIN_SCSI_IO_BUF_BASE_PMA   UINT32_C(0x08000500) /* #o10000050000 */
-#define MERLIN_SCSI_IO_BUF_WORDS      UINT32_C(0x00002000) /* #o20000 */
-
 /* ========================================================================== *
  * 2. STATUS CODES, MEMORY CYCLES & TRAP VECTORS                              *
  * ========================================================================== */
@@ -194,13 +183,19 @@ struct Xl1200Console {
     uint32_t width;
     uint32_t height;
     uint32_t words_per_line;
-    uint32_t shape_reg;
+    uint32_t video_ctrl;
+    uint32_t video_vpos;
     bool     vram_dirty;
 
     uint32_t serial_ctrl;
     uint32_t serial_poll;
-    uint8_t  scc_regs[2][16];
-    uint8_t  dmac_regs[64];
+    uint8_t  duscc_regs[64];
+    uint32_t duscc_poll_val;
+    bool     duscc_poll_ready;
+    uint8_t  dmac_regs[16];
+    uint16_t dmac_ch_addr[4];
+    uint16_t dmac_ch_count[4];
+    bool     dmac_flipflop;
 
     uint16_t kbd_queue[XL1200_KBD_QUEUE_CAP];
     uint16_t kbd_head;
@@ -237,6 +232,10 @@ struct MerlinBoard {
     MerlinProcessorConfigReg  proc_config;
     MerlinProcessorControlReg proc_control;
     uint32_t                  mem_control;
+
+    uint32_t                  leds;
+    uint32_t                  timers[16];
+    uint32_t                  vic068[0x100];
 
     uint32_t                  interval_timer_count;
     uint32_t                  interval_timer_ctrl;
@@ -283,6 +282,8 @@ struct IvoryMem {
     uint32_t           vram_words;
     IvoryWord         *boot_prom;
     uint32_t           boot_prom_words;
+    IvoryWord          boot_comm[IVORY_BOOT_COMM_AREA_WORDS];
+    IvoryWord         *io_sram; /* 64 KW at MERLIN_IO_BOARD0_BASE_PMA */
     IvoryWord         *scsi_io_buf;
     IvoryMapCacheEntry map_cache[IVORY_EMU_MAP_CACHE_SIZE];
     MerlinBoard       *board;
@@ -291,6 +292,7 @@ struct IvoryMem {
 IvoryStatus ivory_mem_init(IvoryMem *mem, uint32_t ram_words, MerlinBoard *board);
 void        ivory_mem_destroy(IvoryMem *mem);
 void        ivory_mem_reset(IvoryMem *mem);
+void        ivory_boot_comm_init_xl1200(IvoryMem *mem);
 IvoryStatus ivory_mem_raw_read_pma(IvoryMem *mem, uint32_t pma, IvoryWord *out);
 IvoryStatus ivory_mem_raw_write_pma(IvoryMem *mem, uint32_t pma, IvoryWord val);
 IvoryStatus ivory_mem_cycle_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,

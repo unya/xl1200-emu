@@ -1016,11 +1016,13 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
  *            genera-original/sys.sct/i-sys/{merlin-scsi-hardware.lisp, ...}  *
  * ========================================================================== */
 
-/* Physical Boot ROM & Reset Vector (Zone 31 / 27-bit Physical Bus) */
+/* Physical Boot ROM, Boot Comm Area & Wired Low Memory (Zone 31 / 27-bit Bus) */
 #define IVORY_BOOT_PROM_BASE_PMA         UINT32_C(0x07F80000) /* #o777400000 (64 KW) */
 #define IVORY_BOOT_PROM_END_PMA          UINT32_C(0x07F9FFFF) /* #o777577777         */
 #define IVORY_RESET_VECTOR_PMA           UINT32_C(0x07F80040) /* #o777400100 (Even)  */
-#define IVORY_IBUS_IO_BASE_PMA           UINT32_C(0x07FA0000) /* #o777600000 (64 KW) */
+#define IVORY_BOOT_COMM_AREA_PMA         UINT32_C(0x07FE0000) /* #o37777400000 & 27b */
+#define IVORY_BOOT_COMM_AREA_VMA         UINT32_C(0xFFFE0000) /* #o37777400000       */
+#define IVORY_BOOT_COMM_AREA_WORDS       64U                  /* 64-word wired block */
 #define IVORY_TRAP_VECTOR_BASE_PMA       UINT32_C(0x00040000) /* #o001000000         */
 #define IVORY_TRAP_VECTOR_BASE_VMA       UINT32_C(0xF8040000) /* #o37001000000       */
 #define IVORY_FEP_COMM_AREA_PMA          UINT32_C(0x00041000) /* #o001010000         */
@@ -1028,56 +1030,62 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define IVORY_NIL_PMA                    UINT32_C(0x00041200) /* #o001011000         */
 #define IVORY_T_PMA                      UINT32_C(0x00041208) /* #o001011010         */
 
-/* Standard XL1200 / UX1200S Main RAM Limit before 0x00880000 Framebuffer */
+/* Standard XL1200 / UX1200S Main RAM Limit */
 #define IVORY_MERLIN_MAX_CONTIG_RAM_WORDS UINT32_C(0x00800000) /* 8 MegaWords        */
 
 /*
- * Merlin-II On-Board Register Physical Addresses (I-Bus / C-Bus)
- * Source: genera-original/sys.sct/i-sys/io-register-definitions.lisp:15-343
+ * Merlin-II Mother-Board & I/O Board 0 Physical Memory Addresses (DTP-PHYSICAL-ADDRESS)
+ * Ground truth: genera-original/sys.sct/i-sys/{io-register-definitions.lisp,
+ *               console.lisp, wired-screen.lisp, merlin-scsi-hardware.lisp,
+ *               vme-defs.lisp, i-clocks.lisp}, serial/channel-defs.lisp
  */
-#define MERLIN_IBUS_PROCESSOR_CONFIG_REG  UINT32_C(0xFFFE0000) /* #o37777400000      */
-#define MERLIN_IBUS_PROCESSOR_CONTROL_REG UINT32_C(0xFFFE0001) /* #o37777400001      */
-#define MERLIN_IBUS_MEMORY_CONTROL_REG    UINT32_C(0xFFFE0002) /* #o37777400002      */
-#define MERLIN_IBUS_CONSOLE_SHAPE_REG     UINT32_C(0xFFFF0120) /* #o37777600440      */
+#define MERLIN_TIMER_BASE_PMA            UINT32_C(0x08000000) /* 16 words            */
+#define MERLIN_NVRAM_BASE_PMA            UINT32_C(0x09000000) /* #o01100000000 (2KB) */
+#define MERLIN_NVRAM_TOD_CONTROL_PMA     UINT32_C(0x090007F8) /* #o01100003770       */
+#define MERLIN_NVRAM_TOD_SECONDS_PMA     UINT32_C(0x090007F9)
+#define MERLIN_NVRAM_TOD_MINUTES_PMA     UINT32_C(0x090007FA)
+#define MERLIN_NVRAM_TOD_HOURS_PMA       UINT32_C(0x090007FB)
+#define MERLIN_NVRAM_TOD_DAY_PMA         UINT32_C(0x090007FC)
+#define MERLIN_NVRAM_TOD_DATE_PMA        UINT32_C(0x090007FD)
+#define MERLIN_NVRAM_TOD_MONTH_PMA       UINT32_C(0x090007FE)
+#define MERLIN_NVRAM_TOD_YEAR_PMA        UINT32_C(0x090007FF)
 
-#define MERLIN_CBUS_BASE_PMA              UINT32_C(0x0A000000)
-#define MERLIN_CBUS_INTERVAL_TIMER_COUNT  UINT32_C(0x0A000001)
-#define MERLIN_CBUS_INTERVAL_TIMER_CTRL   UINT32_C(0x0A000002)
-#define MERLIN_CBUS_AUDIO_REGISTER        UINT32_C(0x0A000003) /* Bit 0: speaker     */
-#define MERLIN_CBUS_BBUS_TO_CBUS_WRITE    UINT32_C(0x0A000004)
-#define MERLIN_CBUS_BBUS_TO_CBUS_READ     UINT32_C(0x0A000005)
-#define MERLIN_CBUS_CBUS_TO_BBUS_WRITE    UINT32_C(0x0A000006)
-#define MERLIN_CBUS_CBUS_TO_BBUS_READ     UINT32_C(0x0A000007)
-#define MERLIN_CBUS_VME_TIMEOUT_REG       UINT32_C(0x0A000008)
-#define MERLIN_CBUS_VME_INT_REQ_AND_VEC   UINT32_C(0x0A000009)
-#define MERLIN_CBUS_VME_OWNERSHIP_REG     UINT32_C(0x0A00000A)
-#define MERLIN_CBUS_BBUS_LOCK_REG         UINT32_C(0x0A00000B)
-#define MERLIN_CBUS_INTERRUPT_CTRL_REG    UINT32_C(0x0A00000C)
-#define MERLIN_CBUS_HOST_ITIMER_RETURN    UINT32_C(0x0A00000D)
-#define MERLIN_CBUS_HOST_CLEAR_INTR       UINT32_C(0x0A00000E)
-#define MERLIN_CBUS_HOST_ASSERT_INTR      UINT32_C(0x0A00000F)
+#define MERLIN_LEDS_PMA                  UINT32_C(0x0A000000) /* #o01200000000       */
+#define MERLIN_VME_TIMEOUT_PMA           UINT32_C(0x0A000008)
+#define MERLIN_IRQ_REG_PMA               UINT32_C(0x0A00000C) /* %merlin-ii-interrupt*/
+
+/* Merlin I/O Board 0 (64 KW DMA SRAM + SCN68562 DUSCC + 8237 DMAC + WD33C93 + VRAM) */
+#define MERLIN_IO_BOARD0_BASE_PMA        UINT32_C(0x40000000) /* #o10000000000       */
+#define MERLIN_IO_SRAM_WORDS             UINT32_C(0x00010000) /* 64 KWords           */
+#define MERLIN_SERIAL_DMA_BUF_BASE_PMA   UINT32_C(0x40004200) /* + #o41000           */
+#define MERLIN_SERIAL_DMA_BUF_WORDS      UINT32_C(0x00000E00) /* #o7000 words        */
+#define MERLIN_SCSI_IO_BUF_BASE_PMA      UINT32_C(0x40005000) /* + #o50000           */
+#define MERLIN_SCSI_IO_BUF_WORDS         UINT32_C(0x00002000) /* #o20000 words       */
+
+#define MERLIN_SERIAL_CTRL_PMA           UINT32_C(0x44014800) /* #o10400244000       */
+#define MERLIN_SCSI_CTRL_PMA             UINT32_C(0x44015000) /* #o10400250000       */
+#define MERLIN_DUSCC_WRITE_PMA           UINT32_C(0x44017000) /* #o10400270000       */
+#define MERLIN_DUSCC_READ_PMA            UINT32_C(0x44017100) /* #o10400270400       */
+#define MERLIN_DMAC_WRITE_PMA            UINT32_C(0x44017200) /* #o10400271000       */
+#define MERLIN_DMAC_READ_PMA             UINT32_C(0x44017300) /* #o10400271400       */
+#define MERLIN_SCSI_POLL_WRITE_PMA       UINT32_C(0x44017800) /* #o10400274000       */
+#define MERLIN_SCSI_POLL_READ_PMA        UINT32_C(0x44017900) /* #o10400274400       */
+#define MERLIN_SCSI_START_WRAP_PMA       UINT32_C(0x4401A000) /* #o10400320000       */
+#define MERLIN_SCSI_OVERRUN_PMA          UINT32_C(0x4401A800) /* #o10400324000       */
+#define MERLIN_SCSI_TRIGGER_PMA          UINT32_C(0x4401B000) /* #o10400330000       */
+#define MERLIN_SCSI_DMA_COUNTER_PMA      UINT32_C(0x4401B800) /* #o10400334000       */
+#define MERLIN_VIDEO_VPOS_PMA            UINT32_C(0x44024000) /* #o10400440000       */
+#define MERLIN_VIDEO_CTRL_PMA            UINT32_C(0x4402C000) /* #o10400540000       */
+#define MERLIN_VRAM_BASE_PMA             UINT32_C(0x48000000) /* 512 KW monochrome   */
+
+/* Merlin I/O Board 1 (unpopulated -> bus fault) & VME / VIC068 */
+#define MERLIN_IO_BOARD1_BASE_PMA        UINT32_C(0x50000000)
+#define MERLIN_VIC068_BASE_PMA           UINT32_C(0x88000000)
+#define MERLIN_VME_CTL0_BASE_PMA         UINT32_C(0x80000000) /* 0x80000000..0x8000000F */
+#define MERLIN_VME_CTL1_BASE_PMA         UINT32_C(0x8FF80000) /* 0x8FF80000..0x8FF8000F */
 
 /*
- * XL1200 On-Board Peripheral Physical Addresses
- */
-#define XL1200_CONSOLE_VRAM_BASE_PMA      UINT32_C(0x00880000) /* #o0042000000       */
-#define XL1200_AIC6250_SCSI_ADDR_PORT     UINT32_C(0x09000000)
-#define XL1200_AIC6250_SCSI_REG_PORT      UINT32_C(0x09000001)
-#define XL1200_WD33C93A_SCSI_ADDR_PORT    UINT32_C(0x0B000000)
-#define XL1200_WD33C93A_SCSI_DATA_PORT    UINT32_C(0x0B000001)
-#define XL1200_MK48T02_NVRAM_BASE_PMA     UINT32_C(0x0E000000) /* 2048 bytes (1 word/b) */
-#define XL1200_MK48T02_TOD_CONTROL_PMA    UINT32_C(0x0E0007F8)
-#define XL1200_MK48T02_TOD_SECONDS_PMA    UINT32_C(0x0E0007F9)
-#define XL1200_MK48T02_TOD_MINUTES_PMA    UINT32_C(0x0E0007FA)
-#define XL1200_MK48T02_TOD_HOURS_PMA      UINT32_C(0x0E0007FB)
-#define XL1200_MK48T02_TOD_DAY_PMA        UINT32_C(0x0E0007FC)
-#define XL1200_MK48T02_TOD_DATE_PMA       UINT32_C(0x0E0007FD)
-#define XL1200_MK48T02_TOD_MONTH_PMA      UINT32_C(0x0E0007FE)
-#define XL1200_MK48T02_TOD_YEAR_PMA       UINT32_C(0x0E0007FF)
-#define XL1200_82586_CHANNEL_ATTENTION    UINT32_C(0x0F000000)
-
-/*
- * Merlin-II Processor Configuration Register (#xFFFE0000)
+ * Merlin-II Processor Configuration Register (software/diagnostic view)
  * Source: io-register-definitions.lisp:18-45
  */
 typedef union MerlinProcessorConfigReg {
@@ -1086,7 +1094,7 @@ typedef union MerlinProcessorConfigReg {
         uint32_t _unused0             : 4;  /* <3:0>                             */
         uint32_t board_eco_jumper     : 4;  /* <7:4>  %%PROCESSOR-CONFIG-ECO     */
         uint32_t board_revision       : 4;  /* <11:8> %%PROCESSOR-CONFIG-REV     */
-        uint32_t clock_Period_code    : 4;  /* <15:12>                           */
+        uint32_t clock_period_code    : 4;  /* <15:12>                           */
         uint32_t console_present_l    : 1;  /* <16>   0 = Monochrome console present */
         uint32_t vme_syscon           : 1;  /* <17>   1 = VME system controller  */
         uint32_t _unused1             : 14; /* <31:18>                           */
@@ -1094,7 +1102,7 @@ typedef union MerlinProcessorConfigReg {
 } MerlinProcessorConfigReg;
 
 /*
- * Merlin-II Processor Control Register (#xFFFE0001)
+ * Merlin-II Processor Control Register
  * Source: io-register-definitions.lisp:47-105
  */
 typedef union MerlinProcessorControlReg {
@@ -1104,7 +1112,7 @@ typedef union MerlinProcessorControlReg {
         uint32_t ivory_reset          : 1;  /* <1>    Assert Ivory reset         */
         uint32_t cbus_reset           : 1;  /* <2>    Reset C-Bus devices        */
         uint32_t vme_sysreset         : 1;  /* <3>    Assert VME SYSRESET*       */
-        uint32_t bus_Lock             : 1;  /* <4>    Lock B-Bus/VME             */
+        uint32_t bus_lock             : 1;  /* <4>    Lock B-Bus/VME             */
         uint32_t step_clock           : 1;  /* <5>    Single-step Ivory clock    */
         uint32_t quad_latch_select    : 2;  /* <7:6>  4-word block word select   */
         uint32_t run_light            : 1;  /* <8>    Front-panel / board LED    */
@@ -1116,40 +1124,33 @@ typedef union MerlinProcessorControlReg {
 } MerlinProcessorControlReg;
 
 /*
- * Merlin-II Interrupt Control & Status Register (#x0A00000C)
- * Source: io-register-definitions.lisp:187-284
+ * Merlin-II Interrupt Status Register (MERLIN_IRQ_REG_PMA = #x0A00000C)
+ * Source: genera-original/sys.sct/i-sys/io-register-definitions.lisp:92-112
  */
 typedef union MerlinInterruptControlReg {
     uint32_t raw;
     struct {
-        uint32_t enable_all           : 1; /* <0>  Master interrupt enable       */
-        uint32_t enable_serial        : 1; /* <1>  Enable serial/console DMA irq */
-        uint32_t enable_scsi          : 1; /* <2>  Enable WD33C93/AIC6250 irq    */
-        uint32_t enable_ethernet      : 1; /* <3>  Enable Intel 82586 irq        */
-        uint32_t enable_vme_1         : 1; /* <4>  Enable VME IRQ1               */
-        uint32_t enable_vme_2         : 1; /* <5>  Enable VME IRQ2               */
-        uint32_t enable_vme_3         : 1; /* <6>  Enable VME IRQ3               */
-        uint32_t enable_vme_4         : 1; /* <7>  Enable VME IRQ4               */
-        uint32_t enable_vme_5         : 1; /* <8>  Enable VME IRQ5               */
-        uint32_t enable_vme_6         : 1; /* <9>  Enable VME IRQ6               */
-        uint32_t enable_vme_7         : 1; /* <10> Enable VME IRQ7               */
-        uint32_t enable_itimer        : 1; /* <11> Enable interval timer irq     */
-        uint32_t enable_host          : 1; /* <12> Enable VME host interrupt     */
-        uint32_t _unused              : 3; /* <15:13>                            */
-        uint32_t pending_any          : 1; /* <16> Any interrupt pending (RO)    */
-        uint32_t pending_serial       : 1; /* <17> Serial/console irq pending    */
-        uint32_t pending_scsi         : 1; /* <18> On-board SCSI irq pending     */
-        uint32_t pending_ethernet     : 1; /* <19> On-board Ethernet irq pending */
-        uint32_t pending_vme_1        : 1; /* <20> VME IRQ1 pending              */
-        uint32_t pending_vme_2        : 1; /* <21> VME IRQ2 pending              */
-        uint32_t pending_vme_3        : 1; /* <22> VME IRQ3 pending              */
-        uint32_t pending_vme_4        : 1; /* <23> VME IRQ4 pending              */
-        uint32_t pending_vme_5        : 1; /* <24> VME IRQ5 pending              */
-        uint32_t pending_vme_6        : 1; /* <25> VME IRQ6 pending              */
-        uint32_t pending_vme_7        : 1; /* <26> VME IRQ7 pending              */
-        uint32_t pending_itimer       : 1; /* <27> Interval timer irq pending    */
-        uint32_t pending_host         : 1; /* <28> Host door-bell irq pending    */
-        uint32_t _unused2             : 3; /* <31:29>                            */
+        uint32_t timer0               : 1;  /* <0>     Timer0 interrupt           */
+        uint32_t timer1_2             : 1;  /* <1>     Timer1&2 interrupt         */
+        uint32_t vme_lp               : 1;  /* <2>     VME low-priority (MII)     */
+        uint32_t vme_hp               : 1;  /* <3>     VME high-priority (MII)    */
+        uint32_t vme_bus              : 1;  /* <4>     VME bus interrupt (MI)     */
+        uint32_t vme_slave_trigger    : 1;  /* <5>     VME slave trigger (MI)     */
+        uint32_t vme_bus_error        : 1;  /* <6>     VME bus error (MI)         */
+        uint32_t _spare0              : 1;  /* <7>     Spare                      */
+        uint32_t scsi_controller      : 1;  /* <8>     SCSI controller            */
+        uint32_t scsi_trigger         : 1;  /* <9>     SCSI trigger               */
+        uint32_t scsi_overrun         : 1;  /* <10>    SCSI overrun               */
+        uint32_t scsi_reset           : 1;  /* <11>    SCSI reset                 */
+        uint32_t esdi_controller      : 1;  /* <12>    ESDI controller            */
+        uint32_t esdi_trigger         : 1;  /* <13>    ESDI trigger               */
+        uint32_t esdi_overrun         : 1;  /* <14>    ESDI overrun               */
+        uint32_t esdi_cable           : 1;  /* <15>    ESDI cable                 */
+        uint32_t serial_scc           : 1;  /* <16>    Serial SCN68562 controller */
+        uint32_t serial_dmac          : 1;  /* <17>    Serial 8237 DMA            */
+        uint32_t net_controller       : 1;  /* <18>    Ethernet controller        */
+        uint32_t _spare1              : 1;  /* <19>    Spare                      */
+        uint32_t board1_irqs          : 12; /* <31:20> Same as <8:19> for IO bd 1 */
     } bits;
 } MerlinInterruptControlReg;
 
