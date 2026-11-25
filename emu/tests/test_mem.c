@@ -573,11 +573,120 @@ static void test_table13_memory_cycles(void) {
     printf("PASS: test_table13_memory_cycles\n");
 }
 
+static void test_side_effect_free_peek(void) {
+    IvoryMem mem;
+    MerlinBoard board;
+    IvoryCpu cpu;
+    setup_env(&mem, &board, &cpu);
+
+    IvoryWord out = { 0 };
+    uint32_t pma = 0U;
+
+    /* 1. Peek PMA across RAM, boot_comm, boot_prom, io_sram, vram */
+    IvoryWord ram_w = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 0x11223344U);
+    IvoryWord sram_w = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x55667788U);
+    IvoryWord vram_w = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xA5A5A5A5U);
+    IvoryWord prom_w = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0xF8007162U);
+
+    assert(ivory_mem_raw_write_pma(&mem, 0x00001234U, ram_w) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, MERLIN_SCSI_IO_BUF_BASE_PMA + 2U, sram_w) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, MERLIN_VRAM_BASE_PMA + 7U, vram_w) == IVORY_OK);
+    mem.boot_prom[0x40] = prom_w;
+
+    assert(ivory_mem_peek_pma(&mem, 0x00001234U, &out) && out.raw == ram_w.raw);
+    assert(ivory_mem_peek_pma(&mem, IVORY_BOOT_COMM_AREA_PMA + 1U, &out) &&
+           out.q.data_type == DTP_FIXNUM && out.q.pointer == 0x209U);
+    assert(ivory_mem_peek_pma(&mem, IVORY_RESET_VECTOR_PMA, &out) && out.raw == prom_w.raw);
+    assert(ivory_mem_peek_pma(&mem, MERLIN_SCSI_IO_BUF_BASE_PMA + 2U, &out) && out.raw == sram_w.raw);
+    assert(ivory_mem_peek_pma(&mem, MERLIN_VRAM_BASE_PMA + 7U, &out) && out.raw == vram_w.raw);
+
+    /* MMIO, Board 1, and out-of-range DRAM must return false with ZERO merlin_io_read calls or traps */
+    reset_stubs();
+    assert(!ivory_mem_peek_pma(&mem, MERLIN_NVRAM_BASE_PMA, &out));
+    assert(!ivory_mem_peek_pma(&mem, MERLIN_LEDS_PMA, &out));
+    assert(!ivory_mem_peek_pma(&mem, MERLIN_SCSI_CTRL_PMA, &out));
+    assert(!ivory_mem_peek_pma(&mem, MERLIN_VIC068_BASE_PMA, &out));
+    assert(!ivory_mem_peek_pma(&mem, MERLIN_IO_BOARD1_BASE_PMA, &out));
+    assert(!ivory_mem_peek_pma(&mem, 0x00800000U, &out));
+    assert(g_mmio_read_calls == 0U && g_trap_calls == 0U);
+
+    /* 2. Zone 31 VMA peek (RAM, boot_comm, boot_prom) + stack-cache shadowing */
+    assert(ivory_mem_peek_vma(&cpu, 0xF8001234U, &out, &pma));
+    assert(out.raw == ram_w.raw && pma == 0x00001234U);
+    assert(ivory_mem_peek_vma(&cpu, IVORY_BOOT_COMM_AREA_VMA + 1U, &out, &pma));
+    assert(out.q.pointer == 0x209U && pma == IVORY_BOOT_COMM_AREA_PMA + 1U);
+    assert(ivory_mem_peek_vma(&cpu, IVORY_VMA_EQUALS_PMA_BASE | IVORY_RESET_VECTOR_PMA, &out, &pma));
+    assert(out.raw == prom_w.raw && pma == IVORY_RESET_VECTOR_PMA);
+
+    cpu.stack_cache_lower_bound = 0xF8000000U;
+    cpu.sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8000020U);
+    mem.ram[0x00000010U].raw = 0U; /* stale RAM */
+    cpu.stack_cache[0x10U] = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0xFEEDU);
+    assert(ivory_mem_peek_vma(&cpu, 0xF8000010U, &out, &pma));
+    assert(out.q.pointer == 0xFEEDU && out.q.cdr_code == IVORY_CDR_NIL && pma == 0x00000010U);
+
+    /* 3. Map-cache VMA peek */
+    uint32_t mc_vma = 0x10003022U;
+    uint32_t mc_ppn = 0x0015U;
+    uint32_t mc_pma = (mc_ppn << 8) | 0x22U;
+    IvoryWord mc_w = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x13579U);
+    assert(ivory_mem_raw_write_pma(&mem, mc_pma, mc_w) == IVORY_OK);
+    ivory_mem_load_map_entry(&mem, mc_vma, make_pht1_raw(mc_ppn, false, false, false, false, 0U), false);
+    assert(ivory_mem_peek_vma(&cpu, mc_vma, &out, &pma));
+    assert(out.raw == mc_w.raw && pma == mc_pma);
+
+    /* 4. PHT rehash VMA peek MUST NOT mutate map_cache, PHT0.age, COUNT_MAP_RELOADS, or trap */
+    uint32_t pht_pma = 0x00060000U;
+    uint32_t num_buckets = 16U;
+    init_test_pht(&cpu, pht_pma, num_buckets);
+    uint32_t bucket_mask = (num_buckets - 1U) << 3;
+
+    uint32_t pht_vma = 0x14004567U;
+    uint32_t pht_vpn = pht_vma >> 8;
+    uint32_t pht_ppn = 0x0018U;
+    uint32_t target_pma = (pht_ppn << 8) | 0x67U;
+    uint32_t b0 = ivory_pht_hash(pht_vma) & bucket_mask;
+    uint32_t b1 = (ivory_pht_rehash_next(pht_vpn) << 3) & bucket_mask;
+    for (uint32_t s = 0U; s < 4U; s++) {
+        write_pht_slot(&mem, pht_pma, b0, s, pht_vpn + 50U + s, 3U, false, false, 0x30U + s, false, false, false, 0U);
+    }
+    write_pht_slot(&mem, pht_pma, b1, 1U, pht_vpn, 7U, false, true, pht_ppn, false, false, false, 0U);
+    IvoryWord pht_w = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xCAFEBABEU);
+    assert(ivory_mem_raw_write_pma(&mem, target_pma, pht_w) == IVORY_OK);
+
+    uint32_t mc_idx = pht_vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U);
+    assert(!mem.map_cache[mc_idx].valid);
+    reset_stubs();
+    assert(ivory_mem_peek_vma(&cpu, pht_vma, &out, &pma));
+    assert(out.raw == pht_w.raw && pma == target_pma);
+    /* Verify zero side effects */
+    assert(!mem.map_cache[mc_idx].valid);
+    assert(cpu.scratchpad[IVORY_REG_COUNT_MAP_RELOADS - 01000].q.pointer == 0U);
+    IvoryWord pht0_chk;
+    assert(ivory_mem_raw_read_pma(&mem, pht_pma + b1 + 2U, &pht0_chk) == IVORY_OK);
+    IvoryPhtEntry chk_e;
+    chk_e.pht0.raw = pht0_chk.raw;
+    assert(chk_e.pht0.bits.age == 7U);
+    assert(g_trap_calls == 0U);
+
+    /* Unmapped VMA and fault-request page return false cleanly without trapping */
+    uint32_t fault_vma = 0x24001000U;
+    uint32_t fb = ivory_pht_hash(fault_vma) & bucket_mask;
+    write_pht_slot(&mem, pht_pma, fb, 0U, fault_vma >> 8, 0U, true, true, 0x40U, false, false, false, 0U);
+    assert(!ivory_mem_peek_vma(&cpu, 0x28000000U, &out, &pma));
+    assert(!ivory_mem_peek_vma(&cpu, fault_vma, &out, &pma));
+    assert(g_trap_calls == 0U);
+
+    ivory_mem_destroy(&mem);
+    printf("PASS: test_side_effect_free_peek\n");
+}
+
 int main(void) {
     test_lifecycle_and_physical_routing();
     test_zone31_dtp_phys_and_stack_cache();
     test_pht_rehash_map_cache_and_faults();
     test_table13_memory_cycles();
+    test_side_effect_free_peek();
     printf("ALL MEM TESTS PASSED\n");
     return 0;
 }

@@ -1,0 +1,1461 @@
+#define _POSIX_C_SOURCE 200809L
+
+/*
+ * debug_ctl.c — Simultaneous Live AF_UNIX Debug & Puppet Control Server
+ *               + Shared Status, VRAM Metrics, and PBM/PPM Dump Helpers
+ *
+ * Clean-room C11 implementation providing non-blocking multi-client AF_UNIX
+ * control alongside interactive SDL3 GUI or headless execution.
+ */
+
+#include "ivory_emu.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#define DEBUG_CTL_SLICE_STEPS     UINT64_C(5000)
+#define DEBUG_CTL_KEY_EDGE_STEPS  UINT64_C(50000)
+#define DEBUG_CTL_SAMPLE_TABLE    1024U
+#define DEBUG_CTL_SAMPLE_MAX      UINT64_C(500000)
+#define FNV1A_64_OFFSET           UINT64_C(0xCBF29CE484222325)
+#define FNV1A_64_PRIME            UINT64_C(0x00000100000001B3)
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+/* ========================================================================== *
+ * Shared Status, VRAM Metrics & PBM/PPM Dump Helpers                         *
+ * ========================================================================== */
+
+const char *debug_ctl_status_name(IvoryStatus st) {
+    switch (st) {
+    case IVORY_OK:                       return "OK";
+    case IVORY_HALTED:                   return "HALTED";
+    case IVORY_TRAP_TAKEN:               return "TRAP_TAKEN";
+    case IVORY_ERR_UNIMPLEMENTED_OPCODE: return "ERR_UNIMPLEMENTED_OPCODE";
+    case IVORY_ERR_ILLEGAL_INSTRUCTION:  return "ERR_ILLEGAL_INSTRUCTION";
+    case IVORY_ERR_BUS_FAULT:            return "ERR_BUS_FAULT";
+    case IVORY_ERR_STACK_OVERFLOW:       return "ERR_STACK_OVERFLOW";
+    case IVORY_ERR_STACK_UNDERFLOW:      return "ERR_STACK_UNDERFLOW";
+    case IVORY_ERR_INVALID_ARG:          return "ERR_INVALID_ARG";
+    case IVORY_ERR_IO:                   return "ERR_IO";
+    case IVORY_ERR_BAD_FORMAT:           return "ERR_BAD_FORMAT";
+    case IVORY_ERR_BAD_CHECKSUM:         return "ERR_BAD_CHECKSUM";
+    case IVORY_ERR_OOM:                  return "ERR_OOM";
+    case IVORY_ERR_DOUBLE_FAULT:         return "ERR_DOUBLE_FAULT";
+    default:                             return "UNKNOWN";
+    }
+}
+
+static const char *pc_phase_str(IvoryWord pc) {
+    if (pc.q.data_type == DTP_EVEN_PC) {
+        return "EVEN";
+    }
+    if (pc.q.data_type == DTP_ODD_PC) {
+        return "ODD";
+    }
+    return "OTHER";
+}
+
+void debug_ctl_compute_vram_metrics(const MerlinBoard *board, const IvoryMem *mem,
+                                    size_t *out_nonzero, size_t *out_nonbg, uint64_t *out_hash) {
+    size_t nonzero = 0U;
+    size_t nonbg = 0U;
+    uint64_t hash = FNV1A_64_OFFSET;
+
+    if (mem && mem->vram) {
+        for (uint32_t i = 0U; i < mem->vram_words; i++) {
+            uint32_t w = (uint32_t)mem->vram[i].q.pointer;
+            if (w != 0U) {
+                nonzero++;
+                if (w != UINT32_C(0xFFFFFFFF)) {
+                    nonbg++;
+                }
+            }
+        }
+
+        uint32_t width = (board && board->console.width != 0U)
+                             ? board->console.width
+                             : XL1200_CONSOLE_WIDTH;
+        uint32_t height = (board && board->console.height != 0U)
+                              ? board->console.height
+                              : XL1200_CONSOLE_HEIGHT;
+        uint32_t stride = (board && board->console.words_per_line != 0U)
+                              ? board->console.words_per_line
+                              : XL1200_CONSOLE_WORDS_PER_LINE;
+        uint32_t visible_words = (width + 31U) / 32U;
+
+        for (uint32_t y = 0U; y < height; y++) {
+            size_t row_base = (size_t)y * (size_t)stride;
+            for (uint32_t wx = 0U; wx < visible_words; wx++) {
+                size_t idx = row_base + (size_t)wx;
+                uint32_t bits = (idx < (size_t)mem->vram_words)
+                                    ? (uint32_t)mem->vram[idx].q.pointer
+                                    : 0U;
+                hash ^= (uint64_t)(bits & 0xFFU);
+                hash *= FNV1A_64_PRIME;
+                hash ^= (uint64_t)((bits >> 8) & 0xFFU);
+                hash *= FNV1A_64_PRIME;
+                hash ^= (uint64_t)((bits >> 16) & 0xFFU);
+                hash *= FNV1A_64_PRIME;
+                hash ^= (uint64_t)((bits >> 24) & 0xFFU);
+                hash *= FNV1A_64_PRIME;
+            }
+        }
+    }
+
+    if (out_nonzero) {
+        *out_nonzero = nonzero;
+    }
+    if (out_nonbg) {
+        *out_nonbg = nonbg;
+    }
+    if (out_hash) {
+        *out_hash = hash;
+    }
+}
+
+IvoryStatus debug_ctl_dump_vram_pbm(const char *path, const MerlinBoard *board,
+                                    const IvoryMem *mem, bool verbose) {
+    if (!path || !board || !mem || !mem->vram) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    uint32_t w = (board->console.width != 0U) ? board->console.width : XL1200_CONSOLE_WIDTH;
+    uint32_t h = (board->console.height != 0U) ? board->console.height : XL1200_CONSOLE_HEIGHT;
+    uint32_t stride = (board->console.words_per_line != 0U)
+                          ? board->console.words_per_line
+                          : XL1200_CONSOLE_WORDS_PER_LINE;
+    bool bow_mode = (board->console.video_ctrl & UINT32_C(1)) == 0U;
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        return IVORY_ERR_IO;
+    }
+    if (fprintf(fp, "P4\n%u %u\n", w, h) < 0) {
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
+
+    size_t row_bytes_len = (size_t)((w + 7U) / 8U);
+    uint8_t *row_bytes = (uint8_t *)malloc(row_bytes_len);
+    if (!row_bytes) {
+        fclose(fp);
+        return IVORY_ERR_OOM;
+    }
+
+    for (uint32_t y = 0U; y < h; y++) {
+        memset(row_bytes, 0, row_bytes_len);
+        size_t row_base = (size_t)y * (size_t)stride;
+        for (uint32_t x = 0U; x < w; x++) {
+            size_t word_idx = row_base + (size_t)(x >> 5);
+            uint32_t bits = (word_idx < (size_t)mem->vram_words)
+                                ? (uint32_t)mem->vram[word_idx].q.pointer
+                                : 0U;
+            bool px_on = ((bits >> (x & 31U)) & 1U) != 0U;
+            bool is_black = bow_mode ? px_on : !px_on;
+            if (is_black) {
+                row_bytes[x >> 3] |= (uint8_t)(0x80U >> (x & 7U));
+            }
+        }
+        if (fwrite(row_bytes, 1U, row_bytes_len, fp) != row_bytes_len) {
+            free(row_bytes);
+            fclose(fp);
+            return IVORY_ERR_IO;
+        }
+    }
+
+    free(row_bytes);
+    if (fclose(fp) != 0) {
+        return IVORY_ERR_IO;
+    }
+    if (verbose) {
+        printf("  dumped PBM   = %s (%ux%u, stride=%u words/line, bow=%u)\n",
+               path, w, h, stride, bow_mode ? 1U : 0U);
+    }
+    return IVORY_OK;
+}
+
+IvoryStatus debug_ctl_dump_panel_ppm(const char *path, Xl1200Console *con,
+                                     const IvoryMem *mem, bool verbose) {
+    if (!path || !con || !mem) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    uint32_t w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
+    uint32_t h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    uint32_t total_h = con->status_bar_enabled ? (h + XL1200_STATUS_BAR_HEIGHT) : h;
+
+    size_t pixel_count = (size_t)w * (size_t)total_h;
+    uint32_t *argb = (uint32_t *)malloc(pixel_count * sizeof(uint32_t));
+    if (!argb) {
+        return IVORY_ERR_OOM;
+    }
+
+    sdl_console_compose_frame(con, mem, argb, w, total_h);
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        free(argb);
+        return IVORY_ERR_IO;
+    }
+    if (fprintf(fp, "P6\n%u %u\n255\n", w, total_h) < 0) {
+        fclose(fp);
+        free(argb);
+        return IVORY_ERR_IO;
+    }
+
+    size_t row_rgb_len = (size_t)w * 3U;
+    uint8_t *row_rgb = (uint8_t *)malloc(row_rgb_len);
+    if (!row_rgb) {
+        fclose(fp);
+        free(argb);
+        return IVORY_ERR_OOM;
+    }
+
+    for (uint32_t y = 0U; y < total_h; y++) {
+        const uint32_t *src = argb + (size_t)y * (size_t)w;
+        for (uint32_t x = 0U; x < w; x++) {
+            uint32_t px = src[x];
+            row_rgb[(size_t)x * 3U + 0U] = (uint8_t)((px >> 16) & 0xFFU);
+            row_rgb[(size_t)x * 3U + 1U] = (uint8_t)((px >> 8) & 0xFFU);
+            row_rgb[(size_t)x * 3U + 2U] = (uint8_t)(px & 0xFFU);
+        }
+        if (fwrite(row_rgb, 1U, row_rgb_len, fp) != row_rgb_len) {
+            free(row_rgb);
+            fclose(fp);
+            free(argb);
+            return IVORY_ERR_IO;
+        }
+    }
+
+    free(row_rgb);
+    free(argb);
+    if (fclose(fp) != 0) {
+        return IVORY_ERR_IO;
+    }
+    if (verbose) {
+        printf("  dumped panel = %s (%ux%u, status_bar=%u)\n",
+               path, w, total_h, con->status_bar_enabled ? 1U : 0U);
+    }
+    return IVORY_OK;
+}
+
+/* ========================================================================== *
+ * Socket & Parsing Helpers                                                   *
+ * ========================================================================== */
+
+static bool set_fd_nonblock_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return false;
+    }
+    int fdflags = fcntl(fd, F_GETFD, 0);
+    if (fdflags < 0 || fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC) < 0) {
+        return false;
+    }
+    return true;
+}
+
+static bool send_all(int fd, const char *buf, size_t len) {
+    size_t off = 0U;
+    while (off < len) {
+        ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, 50);
+            if (pr > 0) {
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool send_fmt(int fd, const char *fmt, ...) {
+    char buf[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        return false;
+    }
+    size_t len = (size_t)n;
+    if (len >= sizeof(buf)) {
+        len = sizeof(buf) - 1U;
+    }
+    return send_all(fd, buf, len);
+}
+
+static char *trim_ws(char *s) {
+    while (*s != '\0' && isspace((unsigned char)*s)) {
+        s++;
+    }
+    size_t len = strlen(s);
+    while (len > 0U && isspace((unsigned char)s[len - 1U])) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+static bool parse_u64_base(const char *s, int base, uint64_t *out) {
+    if (!s || *s == '\0') {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, base);
+    if (errno != 0 || !end || *end != '\0') {
+        return false;
+    }
+    *out = (uint64_t)v;
+    return true;
+}
+
+static bool parse_i64_base(const char *s, int base, int64_t *out) {
+    if (!s || *s == '\0') {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(s, &end, base);
+    if (errno != 0 || !end || *end != '\0') {
+        return false;
+    }
+    *out = (int64_t)v;
+    return true;
+}
+
+static bool parse_hex_vma(const char *s, uint32_t *out) {
+    uint64_t v = 0U;
+    if (!parse_u64_base(s, 16, &v) || v > UINT32_MAX) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static bool send_state_reply(int fd, const char *cmd, const DebugCtlServer *srv,
+                             const IvoryCpu *cpu, const MerlinBoard *board,
+                             const IvoryMem *mem) {
+    uint64_t vram_hash = 0U;
+    debug_ctl_compute_vram_metrics(board, mem, NULL, NULL, &vram_hash);
+    return send_fmt(fd,
+                    "OK %s paused=%s halted=%s instr=%" PRIu64 " cycles=%" PRIu64
+                    " pc=%s:0x%08X fp=0x%08X lp=0x%08X sp=0x%08X leds=0x%08X"
+                    " scsi_act=%" PRIu64 " last_trap=0o%04o vram_hash=0x%016" PRIX64 "\n",
+                    cmd,
+                    (srv && srv->paused) ? "true" : "false",
+                    cpu->halted ? "true" : "false",
+                    cpu->instr_count,
+                    cpu->cycle_count,
+                    pc_phase_str(cpu->pc),
+                    (uint32_t)cpu->pc.q.pointer,
+                    (uint32_t)cpu->fp.q.pointer,
+                    (uint32_t)cpu->lp.q.pointer,
+                    (uint32_t)cpu->sp.q.pointer,
+                    board->leds,
+                    board->scsi.activity_count,
+                    (unsigned)cpu->last_trap,
+                    vram_hash);
+}
+
+/* ========================================================================== *
+ * Server Lifecycle & Breakpoints                                             *
+ * ========================================================================== */
+
+void debug_ctl_init(DebugCtlServer *srv) {
+    if (!srv) {
+        return;
+    }
+    memset(srv, 0, sizeof(*srv));
+    srv->listen_fd = -1;
+    for (size_t i = 0U; i < DEBUG_CTL_MAX_CLIENTS; i++) {
+        srv->clients[i].fd = -1;
+    }
+}
+
+IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
+    if (!srv || !sock_path || sock_path[0] == '\0') {
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    size_t path_len = strlen(sock_path);
+    if (path_len >= sizeof(addr.sun_path) || path_len >= DEBUG_CTL_PATH_CAP) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    debug_ctl_close(srv);
+    debug_ctl_init(srv);
+
+    (void)unlink(sock_path);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return IVORY_ERR_IO;
+    }
+    if (!set_fd_nonblock_cloexec(fd)) {
+        close(fd);
+        return IVORY_ERR_IO;
+    }
+
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, path_len + 1U);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return IVORY_ERR_IO;
+    }
+    (void)chmod(sock_path, 0600);
+
+    if (listen(fd, 4) < 0) {
+        close(fd);
+        (void)unlink(sock_path);
+        return IVORY_ERR_IO;
+    }
+
+    srv->listen_fd = fd;
+    memcpy(srv->sock_path, sock_path, path_len + 1U);
+    srv->active = true;
+    return IVORY_OK;
+}
+
+void debug_ctl_close(DebugCtlServer *srv) {
+    if (!srv) {
+        return;
+    }
+    for (size_t i = 0U; i < DEBUG_CTL_MAX_CLIENTS; i++) {
+        if (srv->clients[i].fd >= 0) {
+            close(srv->clients[i].fd);
+            srv->clients[i].fd = -1;
+            srv->clients[i].rx_len = 0U;
+        }
+    }
+    if (srv->listen_fd >= 0) {
+        close(srv->listen_fd);
+        srv->listen_fd = -1;
+    }
+    if (srv->sock_path[0] != '\0') {
+        (void)unlink(srv->sock_path);
+        srv->sock_path[0] = '\0';
+    }
+    srv->active = false;
+}
+
+bool debug_ctl_has_breakpoint(const DebugCtlServer *srv, uint32_t vma) {
+    if (!srv) {
+        return false;
+    }
+    for (size_t i = 0U; i < srv->num_breakpoints; i++) {
+        if (srv->breakpoints[i] == vma) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool debug_ctl_add_breakpoint(DebugCtlServer *srv, uint32_t vma) {
+    if (debug_ctl_has_breakpoint(srv, vma)) {
+        return true;
+    }
+    if (srv->num_breakpoints >= DEBUG_CTL_MAX_BREAKPOINTS) {
+        return false;
+    }
+    srv->breakpoints[srv->num_breakpoints++] = vma;
+    return true;
+}
+
+static bool debug_ctl_del_breakpoint(DebugCtlServer *srv, uint32_t vma) {
+    for (size_t i = 0U; i < srv->num_breakpoints; i++) {
+        if (srv->breakpoints[i] == vma) {
+            for (size_t j = i + 1U; j < srv->num_breakpoints; j++) {
+                srv->breakpoints[j - 1U] = srv->breakpoints[j];
+            }
+            srv->num_breakpoints--;
+            return true;
+        }
+    }
+    return false;
+}
+
+int debug_ctl_wait_fds(const DebugCtlServer *srv, int timeout_ms) {
+    if (!srv || !srv->active || srv->listen_fd < 0) {
+        return 0;
+    }
+    struct pollfd fds[1U + DEBUG_CTL_MAX_CLIENTS];
+    nfds_t nfds = 0U;
+    fds[nfds].fd = srv->listen_fd;
+    fds[nfds].events = POLLIN;
+    fds[nfds].revents = 0;
+    nfds++;
+
+    for (size_t i = 0U; i < DEBUG_CTL_MAX_CLIENTS; i++) {
+        if (srv->clients[i].fd >= 0) {
+            fds[nfds].fd = srv->clients[i].fd;
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+    }
+
+    int r = poll(fds, nfds, timeout_ms);
+    if (r < 0 && errno == EINTR) {
+        return 0;
+    }
+    return r;
+}
+
+/* ========================================================================== *
+ * Sampling & Inspection Command Implementations                              *
+ * ========================================================================== */
+
+typedef struct SampleBucket {
+    uint32_t pc;
+    uint8_t  phase;
+    bool     used;
+    uint32_t count;
+} SampleBucket;
+
+static int cmp_sample_desc(const void *a, const void *b) {
+    const SampleBucket *sa = (const SampleBucket *)a;
+    const SampleBucket *sb = (const SampleBucket *)b;
+    if (sa->count != sb->count) {
+        return (sb->count > sa->count) ? 1 : -1;
+    }
+    if (sa->pc != sb->pc) {
+        return (sa->pc < sb->pc) ? -1 : 1;
+    }
+    if (sa->phase != sb->phase) {
+        return (sa->phase < sb->phase) ? -1 : 1;
+    }
+    return 0;
+}
+
+static bool handle_cmd_sample(int fd, DebugCtlServer *srv, IvoryCpu *cpu,
+                              MerlinBoard *board, const IvoryMem *mem,
+                              bool sdl_opened, const char *rest) {
+    uint64_t n_samples = UINT64_C(20000);
+    if (*rest != '\0') {
+        if (!parse_u64_base(rest, 0, &n_samples) || n_samples == 0U) {
+            return send_fmt(fd, "ERR sample invalid count '%s'\n", rest);
+        }
+        if (n_samples > DEBUG_CTL_SAMPLE_MAX) {
+            n_samples = DEBUG_CTL_SAMPLE_MAX;
+        }
+    }
+
+    SampleBucket *table = (SampleBucket *)calloc(DEBUG_CTL_SAMPLE_TABLE, sizeof(*table));
+    if (!table) {
+        return send_fmt(fd, "ERR sample out of memory\n");
+    }
+
+    uint64_t executed = 0U;
+    uint64_t traps = 0U;
+    size_t unique_pcs = 0U;
+    IvoryStatus st = IVORY_OK;
+
+    while (executed < n_samples && !cpu->halted && !board->console.quit_requested) {
+        uint32_t cur_pc = (uint32_t)cpu->pc.q.pointer;
+        uint8_t cur_phase = (uint8_t)cpu->pc.q.data_type;
+
+        if (executed > 0U && srv->num_breakpoints > 0U &&
+            debug_ctl_has_breakpoint(srv, cur_pc)) {
+            srv->paused = true;
+            srv->break_hit = true;
+            srv->break_hit_vma = cur_pc;
+            break;
+        }
+
+        uint32_t h = (cur_pc * UINT32_C(2654435761)) ^ ((uint32_t)cur_phase * UINT32_C(40503));
+        uint32_t slot = h & (DEBUG_CTL_SAMPLE_TABLE - 1U);
+        for (uint32_t probe = 0U; probe < DEBUG_CTL_SAMPLE_TABLE; probe++) {
+            uint32_t idx = (slot + probe) & (DEBUG_CTL_SAMPLE_TABLE - 1U);
+            if (!table[idx].used) {
+                table[idx].used = true;
+                table[idx].pc = cur_pc;
+                table[idx].phase = cur_phase;
+                table[idx].count = 1U;
+                unique_pcs++;
+                break;
+            }
+            if (table[idx].pc == cur_pc && table[idx].phase == cur_phase) {
+                table[idx].count++;
+                break;
+            }
+        }
+
+        st = ivory_cpu_step(cpu);
+        executed++;
+        if (st == IVORY_TRAP_TAKEN) {
+            traps++;
+        } else if (st != IVORY_OK) {
+            break;
+        }
+
+        if (sdl_opened && (executed % DEBUG_CTL_SLICE_STEPS) == 0U) {
+            sdl_console_poll_events(&board->console);
+            board->console.cpu_halted = cpu->halted;
+            board->console.cpu_paused = srv->paused;
+            sdl_console_present(&board->console, mem);
+        }
+    }
+
+    SampleBucket *compact = NULL;
+    size_t n_compact = 0U;
+    if (unique_pcs > 0U) {
+        compact = (SampleBucket *)malloc(unique_pcs * sizeof(*compact));
+        if (compact) {
+            for (uint32_t i = 0U; i < DEBUG_CTL_SAMPLE_TABLE; i++) {
+                if (table[i].used && n_compact < unique_pcs) {
+                    compact[n_compact++] = table[i];
+                }
+            }
+            qsort(compact, n_compact, sizeof(*compact), cmp_sample_desc);
+        }
+    }
+
+    bool ok = true;
+    size_t show = (n_compact < 16U) ? n_compact : 16U;
+    for (size_t i = 0U; i < show && ok; i++) {
+        IvoryWord w;
+        uint32_t pma = 0U;
+        bool mapped = ivory_mem_peek_vma(cpu, compact[i].pc, &w, &pma);
+        double pct = (executed > 0U) ? (100.0 * (double)compact[i].count / (double)executed) : 0.0;
+        const char *ph = (compact[i].phase == DTP_EVEN_PC) ? "EVEN"
+                         : (compact[i].phase == DTP_ODD_PC) ? "ODD"
+                                                            : "OTHER";
+        if (mapped) {
+            ok = send_fmt(fd,
+                          "  #%02zu %s:0x%08X count=%u (%.1f%%) word=cdr:%u dtp:0o%02o ptr:0x%08X\n",
+                          i + 1U, ph, compact[i].pc, compact[i].count, pct,
+                          (unsigned)w.q.cdr_code, (unsigned)w.q.data_type,
+                          (uint32_t)w.q.pointer);
+        } else {
+            ok = send_fmt(fd,
+                          "  #%02zu %s:0x%08X count=%u (%.1f%%) word=<unmapped>\n",
+                          i + 1U, ph, compact[i].pc, compact[i].count, pct);
+        }
+    }
+
+    free(compact);
+    free(table);
+
+    if (!ok) {
+        return false;
+    }
+    if ((int)st < 0) {
+        return send_fmt(fd, "ERR sample status=%d (%s) executed=%" PRIu64 " traps=%" PRIu64 "\n",
+                        (int)st, debug_ctl_status_name(st), executed, traps);
+    }
+    return send_fmt(fd, "OK sample executed=%" PRIu64 " traps=%" PRIu64 " unique_pcs=%zu\n",
+                    executed, traps, unique_pcs);
+}
+
+static bool handle_cmd_regs(int fd, const IvoryCpu *cpu) {
+    if (!send_fmt(fd, "  PC           = %s:0x%08X  CONT = %s:0x%08X\n",
+                  pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer,
+                  pc_phase_str(cpu->continuation), (uint32_t)cpu->continuation.q.pointer)) {
+        return false;
+    }
+    if (!send_fmt(fd, "  FP           = 0x%08X  LP   = 0x%08X  SP = 0x%08X\n",
+                  (uint32_t)cpu->fp.q.pointer, (uint32_t)cpu->lp.q.pointer,
+                  (uint32_t)cpu->sp.q.pointer)) {
+        return false;
+    }
+    if (!send_fmt(fd,
+                  "  CR           = 0x%08X (tm=%u csz=%u asz=%u disp=%u cs=%u extra=%u catch=%u env=%u trap_on_exit=%u)\n",
+                  cpu->cr.raw,
+                  (unsigned)cpu->cr.bits.trap_mode,
+                  (unsigned)cpu->cr.bits.caller_frame_size,
+                  (unsigned)cpu->cr.bits.argument_size,
+                  (unsigned)cpu->cr.bits.value_disposition,
+                  (unsigned)cpu->cr.bits.call_started,
+                  (unsigned)cpu->cr.bits.extra_argument,
+                  (unsigned)cpu->cr.bits.cleanup_catch,
+                  (unsigned)cpu->cr.bits.cleanup_bindings,
+                  (unsigned)cpu->cr.bits.trap_on_exit)) {
+        return false;
+    }
+    if (!send_fmt(fd,
+                  "  BAR0..3      = 0x%08X 0x%08X 0x%08X 0x%08X\n",
+                  (uint32_t)cpu->bar[0].q.pointer,
+                  (uint32_t)cpu->bar[1].q.pointer,
+                  (uint32_t)cpu->bar[2].q.pointer,
+                  (uint32_t)cpu->bar[3].q.pointer)) {
+        return false;
+    }
+    if (!send_fmt(fd,
+                  "  PREEMPT_REG  = 0x%08X  MICROSECOND_CLOCK = 0x%08X  CHIP_REV = %u\n",
+                  cpu->preempt_reg, cpu->microsecond_clock, cpu->chip_revision)) {
+        return false;
+    }
+    if (!send_fmt(fd,
+                  "  STACK_CACHE  = lower=0x%08X overflow=0x%08X\n",
+                  cpu->stack_cache_lower_bound, cpu->stack_cache_overflow_limit)) {
+        return false;
+    }
+    if (!send_fmt(fd,
+                  "  LAST         = status=%d (%s) trap=0o%04o fault_vma=0x%08X error=\"%s\"\n",
+                  (int)cpu->last_status, debug_ctl_status_name(cpu->last_status),
+                  (unsigned)cpu->last_trap, cpu->last_fault_vma, cpu->error_msg)) {
+        return false;
+    }
+    return send_fmt(fd, "OK regs\n");
+}
+
+static bool handle_cmd_bt(int fd, const IvoryCpu *cpu, const char *rest) {
+    uint64_t max_frames = 16U;
+    if (*rest != '\0') {
+        if (!parse_u64_base(rest, 0, &max_frames) || max_frames == 0U) {
+            return send_fmt(fd, "ERR bt invalid max_frames '%s'\n", rest);
+        }
+        if (max_frames > 64U) {
+            max_frames = 64U;
+        }
+    }
+
+    uint32_t cur_fp = (uint32_t)cpu->fp.q.pointer;
+    IvoryWord cur_pc = cpu->pc;
+    IvoryControlRegister cur_cr = cpu->cr;
+    uint32_t frames = 0U;
+
+    while (frames < (uint32_t)max_frames) {
+        IvoryWord hdr0, hdr1;
+        bool ok0 = ivory_mem_peek_vma(cpu, cur_fp, &hdr0, NULL);
+        bool ok1 = ivory_mem_peek_vma(cpu, cur_fp + 1U, &hdr1, NULL);
+
+        if (!ok0 || !ok1) {
+            if (!send_fmt(fd, "  #%02u fp=0x%08X pc=%s:0x%08X <unmapped frame header>\n",
+                          frames, cur_fp, pc_phase_str(cur_pc), (uint32_t)cur_pc.q.pointer)) {
+                return false;
+            }
+            frames++;
+            break;
+        }
+
+        if (!send_fmt(fd,
+                      "  #%02u fp=0x%08X pc=%s:0x%08X cr=0x%08X(tm=%u csz=%u asz=%u) saved_cont=%s:0x%08X saved_cr=0x%08X\n",
+                      frames,
+                      cur_fp,
+                      pc_phase_str(cur_pc),
+                      (uint32_t)cur_pc.q.pointer,
+                      cur_cr.raw,
+                      (unsigned)cur_cr.bits.trap_mode,
+                      (unsigned)cur_cr.bits.caller_frame_size,
+                      (unsigned)cur_cr.bits.argument_size,
+                      pc_phase_str(hdr0),
+                      (uint32_t)hdr0.q.pointer,
+                      (uint32_t)hdr1.q.pointer)) {
+            return false;
+        }
+        frames++;
+
+        uint32_t csz = cur_cr.bits.caller_frame_size;
+        if (csz == 0U || cur_fp < csz) {
+            break;
+        }
+        if (hdr0.q.data_type == DTP_NIL ||
+            (hdr0.q.data_type != DTP_EVEN_PC && hdr0.q.data_type != DTP_ODD_PC)) {
+            break;
+        }
+
+        uint32_t next_fp = cur_fp - csz;
+        if (next_fp >= cur_fp) {
+            break;
+        }
+        cur_fp = next_fp;
+        cur_pc = hdr0;
+        cur_cr.raw = (uint32_t)hdr1.q.pointer;
+    }
+
+    return send_fmt(fd, "OK bt frames=%u\n", frames);
+}
+
+static bool send_word_line(int fd, const char *prefix, uint32_t addr, IvoryWord w,
+                           bool has_pma, uint32_t pma) {
+    uint8_t dtp = (uint8_t)w.q.data_type;
+    if (dtp >= 060U) {
+        uint32_t ev = (uint32_t)w.packed_instr.even_instr;
+        uint32_t od = (uint32_t)w.packed_instr.odd_instr;
+        if (has_pma) {
+            return send_fmt(fd,
+                            "  %s 0x%08X (pma=0x%08X): cdr=%u dtp=0o%02o ptr=0x%08X E=0o%06o O=0o%06o\n",
+                            prefix, addr, pma, (unsigned)w.q.cdr_code, (unsigned)dtp,
+                            (uint32_t)w.q.pointer, ev, od);
+        }
+        return send_fmt(fd,
+                        "  %s 0x%08X: cdr=%u dtp=0o%02o ptr=0x%08X E=0o%06o O=0o%06o\n",
+                        prefix, addr, (unsigned)w.q.cdr_code, (unsigned)dtp,
+                        (uint32_t)w.q.pointer, ev, od);
+    }
+    if (has_pma) {
+        return send_fmt(fd, "  %s 0x%08X (pma=0x%08X): cdr=%u dtp=0o%02o ptr=0x%08X\n",
+                        prefix, addr, pma, (unsigned)w.q.cdr_code, (unsigned)dtp,
+                        (uint32_t)w.q.pointer);
+    }
+    return send_fmt(fd, "  %s 0x%08X: cdr=%u dtp=0o%02o ptr=0x%08X\n",
+                    prefix, addr, (unsigned)w.q.cdr_code, (unsigned)dtp,
+                    (uint32_t)w.q.pointer);
+}
+
+static bool handle_cmd_mem(int fd, const IvoryCpu *cpu, const char *rest) {
+    char saddr[64] = {0};
+    char scnt[64] = {0};
+    int ntok = sscanf(rest, "%63s %63s", saddr, scnt);
+    uint32_t vma = 0U;
+    uint64_t count = 16U;
+    if (ntok < 1 || !parse_hex_vma(saddr, &vma)) {
+        return send_fmt(fd, "ERR mem invalid vma '%s'\n", rest);
+    }
+    if (ntok >= 2 && (!parse_u64_base(scnt, 0, &count) || count == 0U)) {
+        return send_fmt(fd, "ERR mem invalid count '%s'\n", scnt);
+    }
+    if (count > 128U) {
+        count = 128U;
+    }
+
+    for (uint64_t i = 0U; i < count; i++) {
+        uint32_t cur = vma + (uint32_t)i;
+        IvoryWord w;
+        uint32_t pma = 0U;
+        if (ivory_mem_peek_vma(cpu, cur, &w, &pma)) {
+            if (!send_word_line(fd, "vma", cur, w, true, pma)) {
+                return false;
+            }
+        } else {
+            if (!send_fmt(fd, "  vma 0x%08X: <unmapped>\n", cur)) {
+                return false;
+            }
+        }
+    }
+    return send_fmt(fd, "OK mem vma=0x%08X count=%" PRIu64 "\n", vma, count);
+}
+
+static bool handle_cmd_pma(int fd, const IvoryMem *mem, const char *rest) {
+    char saddr[64] = {0};
+    char scnt[64] = {0};
+    int ntok = sscanf(rest, "%63s %63s", saddr, scnt);
+    uint32_t pma = 0U;
+    uint64_t count = 16U;
+    if (ntok < 1 || !parse_hex_vma(saddr, &pma)) {
+        return send_fmt(fd, "ERR pma invalid pma '%s'\n", rest);
+    }
+    if (ntok >= 2 && (!parse_u64_base(scnt, 0, &count) || count == 0U)) {
+        return send_fmt(fd, "ERR pma invalid count '%s'\n", scnt);
+    }
+    if (count > 128U) {
+        count = 128U;
+    }
+
+    for (uint64_t i = 0U; i < count; i++) {
+        uint32_t cur = pma + (uint32_t)i;
+        IvoryWord w;
+        if (ivory_mem_peek_pma(mem, cur, &w)) {
+            if (!send_word_line(fd, "pma", cur, w, false, 0U)) {
+                return false;
+            }
+        } else {
+            if (!send_fmt(fd, "  pma 0x%08X: <unmapped/mmio>\n", cur)) {
+                return false;
+            }
+        }
+    }
+    return send_fmt(fd, "OK pma pma=0x%08X count=%" PRIu64 "\n", pma, count);
+}
+
+static bool handle_cmd_hw(int fd, const MerlinBoard *board) {
+    const Xl1200Console *con = &board->console;
+    const Wd33c93Scsi *scsi = &board->scsi;
+    uint16_t kbd_q = (uint16_t)((con->kbd_tail - con->kbd_head) & (XL1200_KBD_QUEUE_CAP - 1U));
+    uint16_t rx_q = (uint16_t)((con->rx_tail - con->rx_head) & (XL1200_RX_FIFO_CAP - 1U));
+
+    if (!send_fmt(fd,
+                  "  merlin  : leds=0x%08X irq_ctrl=0x%08X proc_ctrl=0x%08X hi_irq=%u lo_irq=%u\n",
+                  board->leds, board->irq_ctrl.raw, board->proc_control.raw,
+                  merlin_high_prio_irq_asserted(board) ? 1U : 0U,
+                  merlin_low_prio_irq_asserted(board) ? 1U : 0U)) {
+        return false;
+    }
+    if (!send_fmt(fd,
+                  "  timers  : interval_cnt=0x%08X interval_ctrl=0x%08X t0=0x%08X t1=0x%08X\n",
+                  board->interval_timer_count, board->interval_timer_ctrl,
+                  board->timers[0], board->timers[1])) {
+        return false;
+    }
+    if (!send_fmt(fd,
+                  "  console : video_ctrl=0x%08X vpos=%u serial_ctrl=0x%08X kbd_q=%u rx_fifo=%u dmac0_addr=0x%04X dmac0_cnt=0x%04X mask=0x%02X\n",
+                  con->video_ctrl, con->video_vpos, con->serial_ctrl,
+                  (unsigned)kbd_q, (unsigned)rx_q,
+                  (unsigned)con->dmac_ch_addr[0], (unsigned)con->dmac_ch_count[0],
+                  (unsigned)con->dmac_mask)) {
+        return false;
+    }
+    if (!send_fmt(fd,
+                  "  scsi    : aux=0x%02X stat=0x%02X irq=%u dma=%u pend_disc=%u mctrl=0x%02X act=%" PRIu64 " last_wr=%u\n",
+                  (unsigned)scsi->aux_status, (unsigned)scsi->regs[0x17],
+                  scsi->irq_pending ? 1U : 0U, scsi->dma_pending ? 1U : 0U,
+                  scsi->pending_disconnect ? 1U : 0U,
+                  (unsigned)(scsi->merlin_ctrl & 0xFFU),
+                  scsi->activity_count, scsi->last_was_write ? 1U : 0U)) {
+        return false;
+    }
+    for (uint32_t tid = 0U; tid < WD33C93_MAX_TARGETS; tid++) {
+        const ScsiDiskTarget *t = &scsi->targets[tid];
+        if (t->attached) {
+            if (!send_fmt(fd,
+                          "  target%u : kind=%s ro=%u ovl=%u ovl_blocks=%u blk=%u size=%" PRIu64 "\n",
+                          tid, t->is_cdrom ? "cdrom" : "disk",
+                          t->read_only ? 1U : 0U, t->overlay_enabled ? 1U : 0U,
+                          t->overlay_count, t->block_size, t->size_bytes)) {
+                return false;
+            }
+        }
+    }
+    return send_fmt(fd, "OK hw\n");
+}
+
+/* ========================================================================== *
+ * Command Dispatcher                                                         *
+ * ========================================================================== */
+
+static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
+                                IvoryCpu *cpu, MerlinBoard *board,
+                                const IvoryMem *mem, bool sdl_opened) {
+    char *line = trim_ws(raw_line);
+    if (line[0] == '\0' || line[0] == '#') {
+        return send_fmt(fd, "OK noop\n");
+    }
+
+    char *sp = line;
+    while (*sp != '\0' && !isspace((unsigned char)*sp)) {
+        sp++;
+    }
+    char *rest = sp;
+    if (*sp != '\0') {
+        *sp = '\0';
+        rest = sp + 1;
+        while (*rest != '\0' && (*rest == ' ' || *rest == '\t')) {
+            rest++;
+        }
+    }
+
+    if (strcmp(line, "help") == 0) {
+        static const char help_body[] =
+            "  state                       - show paused/halted/PC/FP/LP/SP/LEDs/SCSI/VRAM hash\n"
+            "  pause | cont | resume       - pause or resume live CPU execution\n"
+            "  step [N]                    - execute N instructions (default 1) then pause\n"
+            "  break <hex> | del <hex> | clear | list - manage up to 8 VMA breakpoints\n"
+            "  trace on | off              - toggle instruction trace\n"
+            "  regs                        - dump full Ivory CPU register state\n"
+            "  bt [max_frames]             - non-destructive stack frame backtrace\n"
+            "  sample [N]                  - run N steps (default 20000) and show top-16 hot PCs\n"
+            "  mem <hex_vma> [count]       - peek virtual memory (stack cache + Zone31 + PHT)\n"
+            "  pma <hex_pma> [count]       - peek physical memory (RAM/PROM/VRAM/IO SRAM)\n"
+            "  hw                          - dump Merlin-II LEDs, IRQs, timers, console, SCSI\n"
+            "  type <text> | key <name> | keydown <name> | keyup <name> | mouse <dx> <dy> <btn>\n"
+            "  dump <path.pbm> | dump-panel <path.ppm> - dump VRAM or composite LED panel\n"
+            "  quit                        - cleanly stop emulator and close socket\n";
+        if (!send_all(fd, help_body, sizeof(help_body) - 1U)) {
+            return false;
+        }
+        return send_fmt(fd, "OK help\n");
+    }
+
+    if (strcmp(line, "state") == 0) {
+        return send_state_reply(fd, "state", srv, cpu, board, mem);
+    }
+
+    if (strcmp(line, "pause") == 0) {
+        srv->paused = true;
+        board->console.cpu_paused = true;
+        return send_state_reply(fd, "pause", srv, cpu, board, mem);
+    }
+
+    if (strcmp(line, "cont") == 0 || strcmp(line, "resume") == 0) {
+        srv->paused = false;
+        srv->break_hit = false;
+        board->console.cpu_paused = false;
+        return send_state_reply(fd, "cont", srv, cpu, board, mem);
+    }
+
+    if (strcmp(line, "step") == 0) {
+        uint64_t n = 1U;
+        if (*rest != '\0' && (!parse_u64_base(rest, 0, &n) || n == 0U)) {
+            return send_fmt(fd, "ERR step invalid count '%s'\n", rest);
+        }
+        uint64_t executed = 0U;
+        IvoryStatus st = IVORY_OK;
+        srv->break_hit = false;
+        while (executed < n && !cpu->halted && !board->console.quit_requested) {
+            uint32_t cur_pc = (uint32_t)cpu->pc.q.pointer;
+            if (executed > 0U && srv->num_breakpoints > 0U &&
+                debug_ctl_has_breakpoint(srv, cur_pc)) {
+                srv->break_hit = true;
+                srv->break_hit_vma = cur_pc;
+                break;
+            }
+            st = ivory_cpu_step(cpu);
+            executed++;
+            if (st != IVORY_OK && st != IVORY_TRAP_TAKEN) {
+                break;
+            }
+        }
+        srv->paused = true;
+        board->console.cpu_halted = cpu->halted;
+        board->console.cpu_paused = true;
+        if (sdl_opened) {
+            sdl_console_present(&board->console, mem);
+        }
+        if ((int)st < 0) {
+            return send_fmt(fd, "ERR step status=%d (%s) executed=%" PRIu64 " pc=%s:0x%08X\n",
+                            (int)st, debug_ctl_status_name(st), executed,
+                            pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer);
+        }
+        return send_state_reply(fd, "step", srv, cpu, board, mem);
+    }
+
+    if (strcmp(line, "break") == 0) {
+        char tok1[64] = {0};
+        char tok2[64] = {0};
+        int ntok = sscanf(rest, "%63s %63s", tok1, tok2);
+        if (ntok < 1 || strcmp(tok1, "list") == 0) {
+            for (size_t i = 0U; i < srv->num_breakpoints; i++) {
+                if (!send_fmt(fd, "  bp[%zu] = 0x%08X\n", i, srv->breakpoints[i])) {
+                    return false;
+                }
+            }
+            return send_fmt(fd, "OK break count=%zu\n", srv->num_breakpoints);
+        }
+        if (strcmp(tok1, "clear") == 0) {
+            srv->num_breakpoints = 0U;
+            srv->break_hit = false;
+            return send_fmt(fd, "OK break cleared\n");
+        }
+        if (strcmp(tok1, "del") == 0) {
+            uint32_t vma = 0U;
+            if (ntok < 2 || !parse_hex_vma(tok2, &vma)) {
+                return send_fmt(fd, "ERR break del invalid vma '%s'\n", tok2);
+            }
+            if (!debug_ctl_del_breakpoint(srv, vma)) {
+                return send_fmt(fd, "ERR break not found 0x%08X\n", vma);
+            }
+            return send_fmt(fd, "OK break del=0x%08X count=%zu\n", vma, srv->num_breakpoints);
+        }
+        uint32_t vma = 0U;
+        if (!parse_hex_vma(tok1, &vma)) {
+            return send_fmt(fd, "ERR break invalid vma '%s'\n", tok1);
+        }
+        if (!debug_ctl_add_breakpoint(srv, vma)) {
+            return send_fmt(fd, "ERR break table full (max %u)\n", DEBUG_CTL_MAX_BREAKPOINTS);
+        }
+        return send_fmt(fd, "OK break vma=0x%08X count=%zu\n", vma, srv->num_breakpoints);
+    }
+
+    if (strcmp(line, "trace") == 0) {
+        if (strcmp(rest, "on") == 0) {
+            cpu->trace_enabled = true;
+            return send_fmt(fd, "OK trace enabled=true\n");
+        }
+        if (strcmp(rest, "off") == 0) {
+            cpu->trace_enabled = false;
+            return send_fmt(fd, "OK trace enabled=false\n");
+        }
+        return send_fmt(fd, "ERR trace expected 'on' or 'off'\n");
+    }
+
+    if (strcmp(line, "regs") == 0) {
+        return handle_cmd_regs(fd, cpu);
+    }
+
+    if (strcmp(line, "bt") == 0) {
+        return handle_cmd_bt(fd, cpu, rest);
+    }
+
+    if (strcmp(line, "sample") == 0) {
+        return handle_cmd_sample(fd, srv, cpu, board, mem, sdl_opened, rest);
+    }
+
+    if (strcmp(line, "mem") == 0) {
+        return handle_cmd_mem(fd, cpu, rest);
+    }
+
+    if (strcmp(line, "pma") == 0) {
+        return handle_cmd_pma(fd, mem, rest);
+    }
+
+    if (strcmp(line, "hw") == 0) {
+        return handle_cmd_hw(fd, board);
+    }
+
+    if (strcmp(line, "keydown") == 0) {
+        if (*rest == '\0' || !console_hw_push_named_key(&board->console, rest, true, false)) {
+            return send_fmt(fd, "ERR keydown unknown '%s'\n", rest);
+        }
+        return send_fmt(fd, "OK keydown name=%s\n", rest);
+    }
+
+    if (strcmp(line, "keyup") == 0) {
+        if (*rest == '\0' || !console_hw_push_named_key(&board->console, rest, false, true)) {
+            return send_fmt(fd, "ERR keyup unknown '%s'\n", rest);
+        }
+        return send_fmt(fd, "OK keyup name=%s\n", rest);
+    }
+
+    if (strcmp(line, "key") == 0) {
+        if (srv->paused) {
+            return send_fmt(fd, "ERR key emulator is paused\n");
+        }
+        if (*rest == '\0' || !console_hw_push_named_key(&board->console, rest, true, false)) {
+            return send_fmt(fd, "ERR key unknown '%s'\n", rest);
+        }
+        IvoryStatus st = debug_ctl_run_budget(cpu, board, mem, NULL, DEBUG_CTL_KEY_EDGE_STEPS,
+                                              0U, false, sdl_opened, NULL);
+        if ((int)st < 0) {
+            return send_fmt(fd, "ERR key status=%d (%s)\n", (int)st, debug_ctl_status_name(st));
+        }
+        (void)console_hw_push_named_key(&board->console, rest, false, true);
+        st = debug_ctl_run_budget(cpu, board, mem, NULL, DEBUG_CTL_KEY_EDGE_STEPS,
+                                  0U, false, sdl_opened, NULL);
+        if ((int)st < 0) {
+            return send_fmt(fd, "ERR key status=%d (%s)\n", (int)st, debug_ctl_status_name(st));
+        }
+        return send_state_reply(fd, "key", srv, cpu, board, mem);
+    }
+
+    if (strcmp(line, "type") == 0) {
+        if (srv->paused) {
+            return send_fmt(fd, "ERR type emulator is paused\n");
+        }
+        size_t sent = 0U;
+        for (const char *p = rest; *p != '\0'; p++) {
+            int ch = (unsigned char)*p;
+            if (*p == '\\' && p[1] != '\0') {
+                p++;
+                switch (*p) {
+                case 'n':  ch = '\n'; break;
+                case 'r':  ch = '\r'; break;
+                case 't':  ch = '\t'; break;
+                case 'b':  ch = '\b'; break;
+                case 'e':  ch = 0x1B; break;
+                case '\\': ch = '\\'; break;
+                default:   ch = (unsigned char)*p; break;
+                }
+            }
+            if (!console_hw_push_ascii(&board->console, ch)) {
+                return send_fmt(fd, "ERR type unsupported char 0x%02X\n", (unsigned)ch);
+            }
+            sent++;
+            IvoryStatus st = debug_ctl_run_budget(cpu, board, mem, NULL, DEBUG_CTL_KEY_EDGE_STEPS,
+                                                  0U, false, sdl_opened, NULL);
+            if ((int)st < 0) {
+                return send_fmt(fd, "ERR type status=%d (%s) sent=%zu\n",
+                                (int)st, debug_ctl_status_name(st), sent);
+            }
+        }
+        return send_fmt(fd, "OK type chars=%zu instr=%" PRIu64 " pc=%s:0x%08X\n",
+                        sent, cpu->instr_count, pc_phase_str(cpu->pc),
+                        (uint32_t)cpu->pc.q.pointer);
+    }
+
+    if (strcmp(line, "mouse") == 0) {
+        char sdx[32] = {0};
+        char sdy[32] = {0};
+        char sbtn[32] = {0};
+        int64_t dx = 0;
+        int64_t dy = 0;
+        uint64_t btn = 0U;
+        if (sscanf(rest, "%31s %31s %31s", sdx, sdy, sbtn) != 3 ||
+            !parse_i64_base(sdx, 0, &dx) || !parse_i64_base(sdy, 0, &dy) ||
+            !parse_u64_base(sbtn, 0, &btn) || btn > 0xFFU) {
+            return send_fmt(fd, "ERR mouse invalid args '%s'\n", rest);
+        }
+        console_hw_push_mouse(&board->console, (int32_t)dx, (int32_t)dy, (uint8_t)btn);
+        return send_fmt(fd, "OK mouse dx=%" PRId64 " dy=%" PRId64 " buttons=0x%02X\n",
+                        dx, dy, (unsigned)btn);
+    }
+
+    if (strcmp(line, "dump") == 0) {
+        if (*rest == '\0') {
+            return send_fmt(fd, "ERR dump requires a path\n");
+        }
+        IvoryStatus st = debug_ctl_dump_vram_pbm(rest, board, mem, false);
+        if (st != IVORY_OK) {
+            return send_fmt(fd, "ERR dump path=%s status=%d (%s)\n",
+                            rest, (int)st, debug_ctl_status_name(st));
+        }
+        uint64_t vram_hash = 0U;
+        debug_ctl_compute_vram_metrics(board, mem, NULL, NULL, &vram_hash);
+        return send_fmt(fd, "OK dump path=%s vram_hash=0x%016" PRIX64 "\n", rest, vram_hash);
+    }
+
+    if (strcmp(line, "dump-panel") == 0) {
+        if (*rest == '\0') {
+            return send_fmt(fd, "ERR dump-panel requires a path\n");
+        }
+        board->console.cpu_halted = cpu->halted;
+        board->console.cpu_paused = srv->paused;
+        IvoryStatus st = debug_ctl_dump_panel_ppm(rest, &board->console, mem, false);
+        if (st != IVORY_OK) {
+            return send_fmt(fd, "ERR dump-panel path=%s status=%d (%s)\n",
+                            rest, (int)st, debug_ctl_status_name(st));
+        }
+        uint64_t vram_hash = 0U;
+        debug_ctl_compute_vram_metrics(board, mem, NULL, NULL, &vram_hash);
+        return send_fmt(fd, "OK dump-panel path=%s vram_hash=0x%016" PRIX64 "\n", rest, vram_hash);
+    }
+
+    if (strcmp(line, "quit") == 0) {
+        srv->quit_requested = true;
+        board->console.quit_requested = true;
+        return send_fmt(fd, "OK quit\n");
+    }
+
+    return send_fmt(fd, "ERR unknown command '%s'\n", line);
+}
+
+/* ========================================================================== *
+ * Non-Blocking Poll & Execution Budget Loop                                  *
+ * ========================================================================== */
+
+bool debug_ctl_poll(DebugCtlServer *srv, IvoryCpu *cpu,
+                    MerlinBoard *board, const IvoryMem *mem,
+                    bool sdl_opened) {
+    if (!srv || !srv->active || srv->listen_fd < 0) {
+        return false;
+    }
+
+    bool handled = false;
+
+    /* 1. Accept any pending incoming connections */
+    for (;;) {
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (!set_fd_nonblock_cloexec(cfd)) {
+            close(cfd);
+            continue;
+        }
+        bool placed = false;
+        for (size_t i = 0U; i < DEBUG_CTL_MAX_CLIENTS; i++) {
+            if (srv->clients[i].fd < 0) {
+                srv->clients[i].fd = cfd;
+                srv->clients[i].rx_len = 0U;
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            (void)send_fmt(cfd, "ERR server busy (max %u clients)\n", DEBUG_CTL_MAX_CLIENTS);
+            close(cfd);
+        }
+    }
+
+    /* 2. Drain non-blocking RX from all connected clients */
+    for (size_t i = 0U; i < DEBUG_CTL_MAX_CLIENTS; i++) {
+        DebugCtlClient *cl = &srv->clients[i];
+        if (cl->fd < 0) {
+            continue;
+        }
+
+        for (;;) {
+            if (cl->rx_len >= sizeof(cl->rx_buf) - 1U) {
+                /* Line too long without newline — reset and report error */
+                cl->rx_len = 0U;
+                if (!send_fmt(cl->fd, "ERR command line too long\n")) {
+                    close(cl->fd);
+                    cl->fd = -1;
+                }
+                break;
+            }
+            ssize_t n = recv(cl->fd, cl->rx_buf + cl->rx_len,
+                             (sizeof(cl->rx_buf) - 1U) - cl->rx_len, 0);
+            if (n > 0) {
+                cl->rx_len += (size_t)n;
+                cl->rx_buf[cl->rx_len] = '\0';
+
+                char *start = cl->rx_buf;
+                char *nl = NULL;
+                while ((nl = strchr(start, '\n')) != NULL) {
+                    *nl = '\0';
+                    handled = true;
+                    bool ok = debug_ctl_exec_line(srv, cl->fd, start, cpu, board, mem, sdl_opened);
+                    if (!ok) {
+                        close(cl->fd);
+                        cl->fd = -1;
+                        cl->rx_len = 0U;
+                        break;
+                    }
+                    start = nl + 1;
+                }
+                if (cl->fd < 0) {
+                    break;
+                }
+                size_t rem = (size_t)((cl->rx_buf + cl->rx_len) - start);
+                if (rem > 0U && start != cl->rx_buf) {
+                    memmove(cl->rx_buf, start, rem);
+                }
+                cl->rx_len = rem;
+                cl->rx_buf[cl->rx_len] = '\0';
+                continue;
+            }
+            if (n == 0) {
+                close(cl->fd);
+                cl->fd = -1;
+                cl->rx_len = 0U;
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            close(cl->fd);
+            cl->fd = -1;
+            cl->rx_len = 0U;
+            break;
+        }
+    }
+
+    return handled;
+}
+
+IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, const IvoryMem *mem,
+                                 DebugCtlServer *dbg, uint64_t steps,
+                                 uint32_t break_vma, bool has_break,
+                                 bool sdl_opened, uint64_t *out_executed) {
+    uint64_t start_instr = cpu->instr_count;
+    IvoryStatus st = IVORY_OK;
+
+    bool dbg_active = (dbg != NULL && dbg->active);
+    bool bounded = (steps > 0U);
+
+    /* Pure fast path when neither SDL nor debug server is active */
+    if (!sdl_opened && !dbg_active) {
+        st = ivory_cpu_run(cpu, steps, break_vma, has_break);
+        if (out_executed) {
+            *out_executed = cpu->instr_count - start_instr;
+        }
+        return st;
+    }
+
+    uint64_t remaining = steps;
+    while (!board->console.quit_requested && !(dbg_active && dbg->quit_requested)) {
+        if (dbg_active) {
+            (void)debug_ctl_poll(dbg, cpu, board, mem, sdl_opened);
+            if (dbg->quit_requested || board->console.quit_requested) {
+                break;
+            }
+        }
+
+        if (dbg_active && dbg->paused) {
+            board->console.cpu_halted = cpu->halted;
+            board->console.cpu_paused = true;
+            if (sdl_opened) {
+                sdl_console_poll_events(&board->console);
+                sdl_console_present(&board->console, mem);
+            }
+            if (debug_ctl_wait_fds(dbg, 16) < 0 && errno == EINTR) {
+                break;
+            }
+            continue;
+        }
+
+        if (cpu->halted) {
+            break;
+        }
+        if (bounded && remaining == 0U) {
+            break;
+        }
+
+        uint64_t slice = DEBUG_CTL_SLICE_STEPS;
+        if (bounded && remaining < slice) {
+            slice = remaining;
+        }
+
+        uint64_t before = cpu->instr_count;
+        if (dbg_active && dbg->num_breakpoints > 0U) {
+            uint64_t done = 0U;
+            while (done < slice && !cpu->halted) {
+                uint32_t cur_pc = (uint32_t)cpu->pc.q.pointer;
+                if (has_break && cur_pc == break_vma) {
+                    break;
+                }
+                if (debug_ctl_has_breakpoint(dbg, cur_pc)) {
+                    if (!dbg->break_hit || dbg->break_hit_vma != cur_pc) {
+                        dbg->paused = true;
+                        dbg->break_hit = true;
+                        dbg->break_hit_vma = cur_pc;
+                        break;
+                    }
+                } else {
+                    dbg->break_hit = false;
+                }
+                st = ivory_cpu_step(cpu);
+                done++;
+                if (st != IVORY_OK && st != IVORY_TRAP_TAKEN) {
+                    break;
+                }
+            }
+            if (st == IVORY_TRAP_TAKEN) {
+                st = IVORY_OK;
+            }
+        } else {
+            st = ivory_cpu_run(cpu, slice, break_vma, has_break);
+        }
+
+        uint64_t delta = cpu->instr_count - before;
+        if (bounded) {
+            remaining = (delta >= remaining) ? 0U : (remaining - delta);
+        }
+
+        board->console.cpu_halted = cpu->halted;
+        board->console.cpu_paused = dbg_active ? dbg->paused : false;
+        if (sdl_opened) {
+            sdl_console_poll_events(&board->console);
+            sdl_console_present(&board->console, mem);
+        }
+
+        if (st != IVORY_OK) {
+            break;
+        }
+        if (has_break && (uint32_t)cpu->pc.q.pointer == break_vma) {
+            break;
+        }
+    }
+
+    if (out_executed) {
+        *out_executed = cpu->instr_count - start_instr;
+    }
+    return st;
+}

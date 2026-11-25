@@ -255,6 +255,7 @@ echo "  Mode  : ${MODE_DESC}"
 if (( ATTACH_CDROM == 1 )); then
     echo "  CD-ROM: ${CDROM_PATH} (SCSI ID 4 / CART11:)"
 fi
+echo "  Debug : ./scripts/xl1200-ctl.sh (live inspect/pause/sample/puppet while running)"
 if (( INSTALL_MODE == 1 )); then
     echo "  Install steps:"
     echo "    1. Press Space at Device PROM, choose: 1 -> 4 -> Y -> Y"

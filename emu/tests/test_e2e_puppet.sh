@@ -316,8 +316,107 @@ if [[ -f "${CDROM_PATH}" ]]; then
     cleanup_check5
     trap - EXIT
     echo "PASS [Check 5]: --create-fepfs 16MB + --disk-overlay immutable (${SHA5_BEFORE:0:12}...) and Show Directory FEP7: expanded vram_nonbg ${NONBG5_1} -> ${NONBG5_2}"
-    echo "ALL E2E PUPPET CHECKS PASSED (5/5)"
+    CDROM_CHECKS_RAN=1
 else
     echo "SKIP [Check 4 & Check 5]: CD-ROM image not present at ${CDROM_PATH}"
-    echo "ALL E2E PUPPET CHECKS PASSED (3/3; Checks 4-5 skipped)"
+    CDROM_CHECKS_RAN=0
+fi
+
+# ==============================================================================
+# Check 6: Live AF_UNIX debug & puppet server (--debug-sock + scripts/xl1200-ctl.sh)
+# ==============================================================================
+echo "=== E2E Check 6: Live AF_UNIX debug & puppet control (--debug-sock + xl1200-ctl.sh) ==="
+CTL_BIN="${REPO_ROOT}/scripts/xl1200-ctl.sh"
+if [[ ! -x "${CTL_BIN}" ]]; then
+    echo "FAIL [Check 6]: control helper not found or not executable: ${CTL_BIN}" >&2
+    exit 1
+fi
+
+DBG_SOCK="/tmp/e2e_xl1200_dbg_$$.sock"
+TMP_PANEL="/tmp/e2e_xl1200_panel_$$.ppm"
+EMU_PID=""
+cleanup_check6() {
+    if [[ -n "${EMU_PID}" ]] && kill -0 "${EMU_PID}" 2>/dev/null; then
+        kill "${EMU_PID}" 2>/dev/null || true
+        wait "${EMU_PID}" 2>/dev/null || true
+    fi
+    rm -f "${DBG_SOCK}" "${TMP_PANEL}"
+}
+trap cleanup_check6 EXIT
+
+"${EMU_BIN}" --headless --debug-sock "${DBG_SOCK}" --rom "${ROM_PATH}" >/tmp/e2e_xl1200_dbg_$$.log 2>&1 &
+EMU_PID=$!
+
+SOCK_READY=0
+for _ in $(seq 1 100); do
+    if [[ -S "${DBG_SOCK}" ]]; then
+        SOCK_READY=1
+        break
+    fi
+    if ! kill -0 "${EMU_PID}" 2>/dev/null; then
+        break
+    fi
+    sleep 0.05
+done
+if (( SOCK_READY != 1 )); then
+    LOG6="$(cat "/tmp/e2e_xl1200_dbg_$$.log" 2>/dev/null || true)"
+    rm -f "/tmp/e2e_xl1200_dbg_$$.log"
+    fail_with_output "Check 6" "debug socket ${DBG_SOCK} never appeared" "${LOG6}"
+fi
+
+OUT6_STATE="$("${CTL_BIN}" --sock "${DBG_SOCK}" state)"
+[[ "${OUT6_STATE}" == *"OK state "* ]] || fail_with_output "Check 6" "unexpected state output" "${OUT6_STATE}"
+
+OUT6_SAMPLE="$("${CTL_BIN}" --sock "${DBG_SOCK}" sample 20000)"
+[[ "${OUT6_SAMPLE}" == *"OK sample executed=20000"* ]] || fail_with_output "Check 6" "unexpected sample output" "${OUT6_SAMPLE}"
+
+OUT6_REGS="$("${CTL_BIN}" --sock "${DBG_SOCK}" regs)"
+[[ "${OUT6_REGS}" == *"OK regs"* && "${OUT6_REGS}" == *"PC           ="* ]] || fail_with_output "Check 6" "unexpected regs output" "${OUT6_REGS}"
+
+OUT6_BT="$("${CTL_BIN}" --sock "${DBG_SOCK}" bt)"
+[[ "${OUT6_BT}" == *"OK bt frames="* ]] || fail_with_output "Check 6" "unexpected bt output" "${OUT6_BT}"
+
+OUT6_HW="$("${CTL_BIN}" --sock "${DBG_SOCK}" hw)"
+[[ "${OUT6_HW}" == *"OK hw"* && "${OUT6_HW}" == *"merlin"* ]] || fail_with_output "Check 6" "unexpected hw output" "${OUT6_HW}"
+
+OUT6_PAUSE="$("${CTL_BIN}" --sock "${DBG_SOCK}" pause)"
+[[ "${OUT6_PAUSE}" == *"OK pause paused=true "* ]] || fail_with_output "Check 6" "unexpected pause output" "${OUT6_PAUSE}"
+
+OUT6_DUMP="$("${CTL_BIN}" --sock "${DBG_SOCK}" dump-panel "${TMP_PANEL}")"
+[[ "${OUT6_DUMP}" == *"OK dump-panel path=${TMP_PANEL}"* ]] || fail_with_output "Check 6" "unexpected dump-panel output" "${OUT6_DUMP}"
+
+if [[ ! -f "${TMP_PANEL}" ]]; then
+    fail_with_output "Check 6" "dump-panel did not create ${TMP_PANEL}" "${OUT6_DUMP}"
+fi
+PPM_HDR="$(head -n 2 "${TMP_PANEL}" | tr '\n' ' ')"
+if [[ "${PPM_HDR}" != "P6 1152 924 "* ]]; then
+    fail_with_output "Check 6" "unexpected PPM header '${PPM_HDR}' (expected 'P6 1152 924 ')" "${OUT6_DUMP}"
+fi
+
+OUT6_QUIT="$("${CTL_BIN}" --sock "${DBG_SOCK}" quit)"
+[[ "${OUT6_QUIT}" == *"OK quit"* ]] || fail_with_output "Check 6" "unexpected quit output" "${OUT6_QUIT}"
+
+set +e
+wait "${EMU_PID}"
+EMU_RC=$?
+set -e
+EMU_PID=""
+LOG6="$(cat "/tmp/e2e_xl1200_dbg_$$.log" 2>/dev/null || true)"
+rm -f "/tmp/e2e_xl1200_dbg_$$.log"
+
+if (( EMU_RC != 0 )); then
+    fail_with_output "Check 6" "emulator exited non-zero (${EMU_RC}) after live quit" "${LOG6}"
+fi
+if [[ -e "${DBG_SOCK}" ]]; then
+    fail_with_output "Check 6" "debug socket ${DBG_SOCK} was not cleanly unlinked on exit" "${LOG6}"
+fi
+
+rm -f "${TMP_PANEL}"
+trap - EXIT
+echo "PASS [Check 6]: live --debug-sock + xl1200-ctl.sh (state/sample/regs/bt/hw/pause/dump-panel/quit, clean unlink)"
+
+if (( CDROM_CHECKS_RAN == 1 )); then
+    echo "ALL E2E PUPPET CHECKS PASSED (6/6)"
+else
+    echo "ALL E2E PUPPET CHECKS PASSED (4/4; Checks 4-5 skipped)"
 fi

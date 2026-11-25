@@ -358,6 +358,9 @@ static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
     if (con->cpu_halted) {
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
                                    "HALT", BADGE_HALT_RED, BADGE_HALT_RED, ARGB_WHITE);
+    } else if (con->cpu_paused) {
+        right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   "PAUSED", BADGE_AMBER, BADGE_AMBER, BADGE_TEXT_DARK);
     }
 
     char led_buf[16];

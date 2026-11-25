@@ -436,6 +436,162 @@ static bool pht_get_base_and_mask(const IvoryCpu *cpu, uint32_t *out_base_pma,
     return true;
 }
 
+/* ========================================================================== *
+ * 2b. SIDE-EFFECT-FREE DEBUGGER PEEK API                                     *
+ * ========================================================================== */
+
+bool ivory_mem_peek_pma(const IvoryMem *mem, uint32_t pma, IvoryWord *out) {
+    if (!mem || !out) {
+        return false;
+    }
+
+    if (mem->ram && pma < mem->ram_words) {
+        *out = mask_ivory_word(mem->ram[pma]);
+        return true;
+    }
+
+    if (pma >= IVORY_BOOT_COMM_AREA_PMA &&
+        pma < IVORY_BOOT_COMM_AREA_PMA + IVORY_BOOT_COMM_AREA_WORDS) {
+        *out = mask_ivory_word(mem->boot_comm[pma - IVORY_BOOT_COMM_AREA_PMA]);
+        return true;
+    }
+
+    if (pma >= IVORY_BOOT_PROM_BASE_PMA && pma <= IVORY_BOOT_PROM_END_PMA) {
+        uint32_t off = pma - IVORY_BOOT_PROM_BASE_PMA;
+        if (!mem->boot_prom || off >= mem->boot_prom_words) {
+            return false;
+        }
+        *out = mask_ivory_word(mem->boot_prom[off]);
+        return true;
+    }
+
+    if (pma >= MERLIN_IO_BOARD0_BASE_PMA &&
+        pma < MERLIN_IO_BOARD0_BASE_PMA + MERLIN_IO_SRAM_WORDS) {
+        if (!mem->io_sram) {
+            return false;
+        }
+        *out = mask_ivory_word(mem->io_sram[pma - MERLIN_IO_BOARD0_BASE_PMA]);
+        return true;
+    }
+
+    if (pma >= MERLIN_VRAM_BASE_PMA && pma < MERLIN_VRAM_BASE_PMA + mem->vram_words) {
+        if (!mem->vram) {
+            return false;
+        }
+        *out = mask_ivory_word(mem->vram[pma - MERLIN_VRAM_BASE_PMA]);
+        return true;
+    }
+
+    /* MMIO, Board 1, and out-of-range PMAs are never read during peek */
+    return false;
+}
+
+static bool pht_peek_ppn(const IvoryCpu *cpu, uint32_t vma, uint32_t *out_ppn) {
+    uint32_t base_pma = 0U;
+    uint32_t bucket_mask = 0U;
+    if (!pht_get_base_and_mask(cpu, &base_pma, &bucket_mask)) {
+        return false;
+    }
+
+    uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+    uint32_t num_buckets = (bucket_mask >> 3) + 1U;
+    uint32_t state = vpn;
+
+    for (uint32_t probe = 0U; probe < num_buckets; probe++) {
+        uint32_t offset = (probe == 0U)
+                              ? (ivory_pht_hash(vma) & bucket_mask)
+                              : ((state << 3) & bucket_mask);
+
+        bool end_chain = false;
+        for (uint32_t i = 0U; i < 4U; i++) {
+            uint32_t entry_pma = base_pma + offset + (i * 2U);
+            IvoryWord pht0_word;
+            if (!ivory_mem_peek_pma(cpu->mem, entry_pma, &pht0_word)) {
+                return false;
+            }
+
+            IvoryPhtEntry entry;
+            entry.pht0.raw = pht0_word.raw;
+            entry.pht1.raw = 0U;
+
+            if ((uint32_t)entry.pht0.bits.vpn == vpn) {
+                if (entry.pht0.bits.fault_request != 0U) {
+                    return false;
+                }
+                IvoryWord pht1_word;
+                if (!ivory_mem_peek_pma(cpu->mem, entry_pma + 1U, &pht1_word)) {
+                    return false;
+                }
+                entry.pht1.raw = pht1_word.raw;
+                *out_ppn = (uint32_t)entry.pht1.bits.ppn;
+                return true;
+            }
+
+            if (i == 3U) {
+                end_chain = (entry.pht0.bits.end_collision_chain != 0U);
+            }
+        }
+
+        if (end_chain) {
+            return false;
+        }
+
+        state = ivory_pht_rehash_next(state);
+    }
+
+    return false;
+}
+
+bool ivory_mem_peek_vma(const IvoryCpu *cpu, uint32_t vma, IvoryWord *out,
+                        uint32_t *out_pma) {
+    if (!cpu || !cpu->mem || !out) {
+        return false;
+    }
+
+    const IvoryMem *mem = cpu->mem;
+    uint32_t pma = 0U;
+    bool have_pma = false;
+
+    if (((vma >> 27) & 0x1FU) == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+        pma = vma & IVORY_VMA_EQUALS_PMA_MASK;
+        have_pma = true;
+    } else {
+        uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+        uint32_t idx = vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U);
+        const IvoryMapCacheEntry *mc = &mem->map_cache[idx];
+        if (mc->valid && mc->vpn == vpn) {
+            pma = (mc->ppn << IVORY_PAGE_OFFSET_BITS) | (vma & 0xFFU);
+            have_pma = true;
+        } else {
+            uint32_t ppn = 0U;
+            if (pht_peek_ppn(cpu, vma, &ppn)) {
+                pma = (ppn << IVORY_PAGE_OFFSET_BITS) | (vma & 0xFFU);
+                have_pma = true;
+            }
+        }
+    }
+
+    if (is_stack_cache_shadowed(cpu, vma, DTP_LOCATIVE)) {
+        *out = mask_ivory_word(cpu->stack_cache[vma & (IVORY_EMU_STACK_CACHE_SIZE - 1U)]);
+        if (out_pma) {
+            *out_pma = have_pma ? pma : 0U;
+        }
+        return true;
+    }
+
+    if (!have_pma) {
+        return false;
+    }
+
+    if (!ivory_mem_peek_pma(mem, pma, out)) {
+        return false;
+    }
+    if (out_pma) {
+        *out_pma = pma;
+    }
+    return true;
+}
+
 /*
  * Search PHT for `vma`. Returns:
  *   IVORY_OK with *out_entry_pma and *out_entry populated (and *out_fault_req set if fault_request!=0)

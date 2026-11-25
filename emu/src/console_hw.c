@@ -580,6 +580,7 @@ void console_hw_init(Xl1200Console *con, bool headless) {
     con->headless = headless;
     con->status_bar_enabled = true;
     con->cpu_halted = false;
+    con->cpu_paused = false;
     con->last_scsi_activity = 0U;
     con->scsi_led_hold = 0U;
     console_hw_reset(con);
@@ -620,6 +621,7 @@ void console_hw_reset(Xl1200Console *con) {
     con->speaker_bit = false;
     con->irq_pending = false;
     con->cpu_halted = false;
+    con->cpu_paused = false;
     con->last_scsi_activity = 0U;
     con->scsi_led_hold = 0U;
 }

@@ -251,6 +251,7 @@ struct Xl1200Console {
     bool     quit_requested;
     bool     status_bar_enabled;
     bool     cpu_halted;
+    bool     cpu_paused;
     uint64_t last_scsi_activity;
     uint8_t  scsi_led_hold;
     void    *sdl_handle;
@@ -362,6 +363,9 @@ void        ivory_mem_invalidate_map_cache(IvoryMem *mem);
 void        ivory_mem_invalidate_map_entry(IvoryMem *mem, uint32_t vma);
 void        ivory_mem_load_map_entry(IvoryMem *mem, uint32_t vma, uint32_t pht1_raw,
                                      bool only_if_matching);
+bool        ivory_mem_peek_pma(const IvoryMem *mem, uint32_t pma, IvoryWord *out);
+bool        ivory_mem_peek_vma(const IvoryCpu *cpu, uint32_t vma, IvoryWord *out,
+                               uint32_t *out_pma);
 
 /* ========================================================================== *
  * 9. IVORY CPU STATE & ISA DISPATCH (cpu.c, isa_*.c)                         *
@@ -463,6 +467,57 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr);
 IvoryStatus ivory_isa_exec_call(IvoryCpu *cpu, IvoryHalfwordInstr instr);
 IvoryStatus ivory_isa_exec_fullword_call(IvoryCpu *cpu, IvoryWord call_word);
 IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr);
+
+/* ========================================================================== *
+ * 10. LIVE DEBUG & PUPPET CONTROL SERVER (debug_ctl.c)                       *
+ * ========================================================================== */
+
+#define DEBUG_CTL_MAX_CLIENTS     4U
+#define DEBUG_CTL_MAX_BREAKPOINTS 8U
+#define DEBUG_CTL_PATH_CAP        256U
+
+typedef struct DebugCtlClient {
+    int    fd;
+    char   rx_buf[4096];
+    size_t rx_len;
+} DebugCtlClient;
+
+typedef struct DebugCtlServer {
+    int            listen_fd;
+    char           sock_path[DEBUG_CTL_PATH_CAP];
+    bool           active;
+    bool           paused;
+    bool           quit_requested;
+    uint64_t       step_budget;
+    uint32_t       breakpoints[DEBUG_CTL_MAX_BREAKPOINTS];
+    size_t         num_breakpoints;
+    bool           break_hit;
+    uint32_t       break_hit_vma;
+    DebugCtlClient clients[DEBUG_CTL_MAX_CLIENTS];
+} DebugCtlServer;
+
+void        debug_ctl_init(DebugCtlServer *srv);
+IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path);
+void        debug_ctl_close(DebugCtlServer *srv);
+bool        debug_ctl_has_breakpoint(const DebugCtlServer *srv, uint32_t vma);
+IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, const IvoryMem *mem,
+                                 DebugCtlServer *dbg, uint64_t steps,
+                                 uint32_t break_vma, bool has_break,
+                                 bool sdl_opened, uint64_t *out_executed);
+bool        debug_ctl_poll(DebugCtlServer *srv, IvoryCpu *cpu,
+                           MerlinBoard *board, const IvoryMem *mem,
+                           bool sdl_opened);
+int         debug_ctl_wait_fds(const DebugCtlServer *srv, int timeout_ms);
+
+/* Shared status/VRAM/dump helpers used by both main.c and debug_ctl.c */
+const char *debug_ctl_status_name(IvoryStatus st);
+void        debug_ctl_compute_vram_metrics(const MerlinBoard *board, const IvoryMem *mem,
+                                           size_t *out_nonzero, size_t *out_nonbg,
+                                           uint64_t *out_hash);
+IvoryStatus debug_ctl_dump_vram_pbm(const char *path, const MerlinBoard *board,
+                                    const IvoryMem *mem, bool verbose);
+IvoryStatus debug_ctl_dump_panel_ppm(const char *path, Xl1200Console *con,
+                                     const IvoryMem *mem, bool verbose);
 
 #ifdef __cplusplus
 }

@@ -393,6 +393,7 @@ static void test_status_led_strip_composition(void) {
     console_hw_init(&board.console, true);
     assert(board.console.status_bar_enabled);
     assert(!board.console.cpu_halted);
+    assert(!board.console.cpu_paused);
     assert(board.console.last_scsi_activity == 0U);
     assert(board.console.scsi_led_hold == 0U);
 
@@ -472,24 +473,35 @@ static void test_status_led_strip_composition(void) {
     sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
     assert(fb_with_bar[(size_t)cy * (size_t)w + 548U] == UINT32_C(0xFFFF8C1A));
 
-    /* 4. Right-side DISK:OVL (cyan) and HALT (red) badges render cleanly when toggled. */
+    /* 4. Right-side DISK:OVL (cyan), CD (green), PAUSED (amber), and HALT (red) badges. */
     assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFF38BDF8)) == 0U);
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFFF59E0B)) == 0U);
     assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFFFF3B30)) == 0U);
 
     board.scsi.targets[0].attached = true;
     board.scsi.targets[0].overlay_enabled = true;
     board.scsi.targets[4].attached = true;
-    board.console.cpu_halted = true;
+    board.console.cpu_paused = true;
+    board.console.cpu_halted = false;
     sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
     assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFF38BDF8)) > 50U);
     assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFF34D399)) > 50U);
-    assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFFFF3B30)) > 50U);
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFFF59E0B)) > 200U);
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFFFF3B30)) == 0U);
+    assert(mem.vram[0].q.pointer == UINT32_C(0xA5A55A5A));
 
-    /* console_hw_reset preserves status_bar_enabled while resetting cpu_halted/scsi_led_hold. */
+    /* HALT takes precedence over PAUSED when both are set. */
+    board.console.cpu_halted = true;
+    sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFFFF3B30)) > 50U);
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFFF59E0B)) == 0U);
+
+    /* console_hw_reset preserves status_bar_enabled while resetting cpu_halted/cpu_paused/scsi. */
     board.console.status_bar_enabled = false;
     console_hw_reset(&board.console);
     assert(!board.console.status_bar_enabled);
     assert(!board.console.cpu_halted);
+    assert(!board.console.cpu_paused);
     assert(board.console.last_scsi_activity == 0U);
     assert(board.console.scsi_led_hold == 0U);
 
