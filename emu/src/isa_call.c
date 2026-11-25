@@ -35,42 +35,38 @@ static IvoryStatus call_mem_write(IvoryCpu *cpu, uint32_t vma, IvoryDataType add
 }
 
 /*
- * Shared two-phase StartCall helper:
- *   1. Saves (continuation, CR) with CDR_ERROR onto stack and sets CR.call_started = 1.
- *   2. Resolves callable target (CompiledFunction, Even/OddPC, Symbol, LexicalClosure,
- *      GenericFunction, Instance, or interpreter-function vector), pushing any
- *      implicit extra argument and updating CR.extra_argument and continuation.
+ * Shared two-phase StartCall helper (pre-trap atomic):
+ *   1. Resolves callable target (CompiledFunction, Even/OddPC, Symbol,
+ *      LexicalClosure, GenericFunction, Instance, or interpreter-function
+ *      vector) into locals without mutating stack, CR, or continuation.
+ *   2. Once resolved with zero memory faults, pushes (saved_cont, saved_cr)
+ *      with CDR_JUMP plus any implicit extra argument, and updates CR and
+ *      continuation.
  */
 static IvoryStatus start_call_common(IvoryCpu *cpu, IvoryWord callable) {
-    IvoryWord saved_cont = cpu->continuation;
-    saved_cont.q.cdr_code = IVORY_CDR_JUMP;
-    IvoryWord saved_cr = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, cpu->cr.raw);
-
-    IvoryStatus st = ivory_cpu_push(cpu, saved_cont);
-    if (st != IVORY_OK) {
-        return st;
-    }
-    st = ivory_cpu_push(cpu, saved_cr);
-    if (st != IVORY_OK) {
-        return st;
-    }
-
-    cpu->cr.bits.call_started = 1U;
-    cpu->cr.bits.extra_argument = 0U;
+    IvoryWord next_cont = make_nil();
+    IvoryWord extra_word = make_nil();
+    bool has_extra = false;
+    bool resolved = false;
+    IvoryStatus st = IVORY_OK;
 
     for (uint32_t hops = 0U; hops < IVORY_EMU_MAX_INDIRECTIONS; hops++) {
         IvoryDataType dtp = (IvoryDataType)callable.q.data_type;
         switch (dtp) {
         case DTP_COMPILED_FUNCTION:
-            cpu->continuation = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC,
-                                                (uint32_t)callable.q.pointer);
-            return IVORY_OK;
+            next_cont = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC,
+                                        (uint32_t)callable.q.pointer);
+            has_extra = false;
+            resolved = true;
+            break;
 
         case DTP_EVEN_PC:
         case DTP_ODD_PC:
-            callable.q.cdr_code = IVORY_CDR_NEXT;
-            cpu->continuation = callable;
-            return IVORY_OK;
+            next_cont = callable;
+            next_cont.q.cdr_code = IVORY_CDR_NEXT;
+            has_extra = false;
+            resolved = true;
+            break;
 
         case DTP_SYMBOL: {
             /* Symbol function cell is at symbol_vma + 2 */
@@ -81,7 +77,7 @@ static IvoryStatus start_call_common(IvoryCpu *cpu, IvoryWord callable) {
                 return st;
             }
             callable = fn_cell;
-            break;
+            continue;
         }
 
         case DTP_LEXICAL_CLOSURE: {
@@ -97,22 +93,14 @@ static IvoryStatus start_call_common(IvoryCpu *cpu, IvoryWord callable) {
                 return st;
             }
             if (inner_fn.q.data_type == DTP_COMPILED_FUNCTION) {
-                env_word.q.cdr_code = IVORY_CDR_NEXT;
-                st = ivory_cpu_push(cpu, env_word);
-                if (st != IVORY_OK) {
-                    return st;
-                }
-                cpu->cr.bits.extra_argument = 1U;
-                cpu->continuation = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC,
-                                                    (uint32_t)inner_fn.q.pointer);
-                return IVORY_OK;
+                extra_word = env_word;
+                extra_word.q.cdr_code = IVORY_CDR_NEXT;
+                has_extra = true;
+                next_cont = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC,
+                                            (uint32_t)inner_fn.q.pointer);
+                resolved = true;
+                break;
             }
-            callable.q.cdr_code = IVORY_CDR_NEXT;
-            st = ivory_cpu_push(cpu, callable);
-            if (st != IVORY_OK) {
-                return st;
-            }
-            cpu->cr.bits.extra_argument = 1U;
             IvoryWord interp;
             st = call_mem_read(cpu,
                                IVORY_TRAP_VECTOR_BASE_VMA + IVORY_TRAP_INTERPRETER_FN_BASE +
@@ -121,42 +109,39 @@ static IvoryStatus start_call_common(IvoryCpu *cpu, IvoryWord callable) {
             if (st != IVORY_OK) {
                 return st;
             }
+            if (interp.q.data_type == DTP_COMPILED_FUNCTION) {
+                interp.q.data_type = DTP_EVEN_PC;
+            }
             interp.q.cdr_code = IVORY_CDR_NEXT;
-            cpu->continuation = interp;
-            return IVORY_OK;
+            extra_word = callable;
+            extra_word.q.cdr_code = IVORY_CDR_NEXT;
+            has_extra = true;
+            next_cont = interp;
+            resolved = true;
+            break;
         }
 
         case DTP_GENERIC_FUNCTION:
-            callable.q.cdr_code = IVORY_CDR_NEXT;
-            st = ivory_cpu_push(cpu, callable);
-            if (st != IVORY_OK) {
-                return st;
-            }
-            cpu->cr.bits.extra_argument = 1U;
-            cpu->continuation = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC,
-                                                IVORY_TRAP_VECTOR_BASE_VMA +
-                                                    IVORY_TRAP_GENERIC_DISPATCH);
-            return IVORY_OK;
+            extra_word = callable;
+            extra_word.q.cdr_code = IVORY_CDR_NEXT;
+            has_extra = true;
+            next_cont = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC,
+                                        IVORY_TRAP_VECTOR_BASE_VMA +
+                                            IVORY_TRAP_GENERIC_DISPATCH);
+            resolved = true;
+            break;
 
         case DTP_INSTANCE:
-            callable.q.cdr_code = IVORY_CDR_NEXT;
-            st = ivory_cpu_push(cpu, callable);
-            if (st != IVORY_OK) {
-                return st;
-            }
-            cpu->cr.bits.extra_argument = 1U;
-            cpu->continuation = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC,
-                                                IVORY_TRAP_VECTOR_BASE_VMA +
-                                                    IVORY_TRAP_MESSAGE_DISPATCH);
-            return IVORY_OK;
+            extra_word = callable;
+            extra_word.q.cdr_code = IVORY_CDR_NEXT;
+            has_extra = true;
+            next_cont = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC,
+                                        IVORY_TRAP_VECTOR_BASE_VMA +
+                                            IVORY_TRAP_MESSAGE_DISPATCH);
+            resolved = true;
+            break;
 
         default: {
-            callable.q.cdr_code = IVORY_CDR_NEXT;
-            st = ivory_cpu_push(cpu, callable);
-            if (st != IVORY_OK) {
-                return st;
-            }
-            cpu->cr.bits.extra_argument = 1U;
             IvoryWord interp;
             st = call_mem_read(cpu,
                                IVORY_TRAP_VECTOR_BASE_VMA + IVORY_TRAP_INTERPRETER_FN_BASE +
@@ -169,13 +154,46 @@ static IvoryStatus start_call_common(IvoryCpu *cpu, IvoryWord callable) {
                 interp.q.data_type = DTP_EVEN_PC;
             }
             interp.q.cdr_code = IVORY_CDR_NEXT;
-            cpu->continuation = interp;
-            return IVORY_OK;
+            extra_word = callable;
+            extra_word.q.cdr_code = IVORY_CDR_NEXT;
+            has_extra = true;
+            next_cont = interp;
+            resolved = true;
+            break;
         }
+        }
+        if (resolved) {
+            break;
         }
     }
 
-    return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)callable.q.pointer, 0U, false);
+    if (!resolved) {
+        return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)callable.q.pointer, 0U, false);
+    }
+
+    IvoryWord saved_cont = cpu->continuation;
+    saved_cont.q.cdr_code = IVORY_CDR_JUMP;
+    IvoryWord saved_cr = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, cpu->cr.raw);
+
+    st = ivory_cpu_push(cpu, saved_cont);
+    if (st != IVORY_OK) {
+        return st;
+    }
+    st = ivory_cpu_push(cpu, saved_cr);
+    if (st != IVORY_OK) {
+        return st;
+    }
+    if (has_extra) {
+        st = ivory_cpu_push(cpu, extra_word);
+        if (st != IVORY_OK) {
+            return st;
+        }
+    }
+
+    cpu->cr.bits.call_started = 1U;
+    cpu->cr.bits.extra_argument = has_extra ? 1U : 0U;
+    cpu->continuation = next_cont;
+    return IVORY_OK;
 }
 
 IvoryStatus ivory_isa_exec_fullword_call(IvoryCpu *cpu, IvoryWord call_word) {
@@ -338,10 +356,6 @@ static IvoryStatus exec_bind_locative_common(IvoryCpu *cpu, IvoryWord loc, bool 
         return st;
     }
 
-    cpu->scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000] =
-        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, bsp + 2U);
-    cpu->cr.bits.cleanup_bindings = 1U;
-
     if (write_new_val) {
         st = call_mem_write(cpu, (uint32_t)loc.q.pointer,
                             (IvoryDataType)loc.q.data_type,
@@ -350,6 +364,10 @@ static IvoryStatus exec_bind_locative_common(IvoryCpu *cpu, IvoryWord loc, bool 
             return st;
         }
     }
+
+    cpu->scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, bsp + 2U);
+    cpu->cr.bits.cleanup_bindings = 1U;
 
     return IVORY_OK;
 }
@@ -717,18 +735,19 @@ static IvoryStatus exec_entry(IvoryCpu *cpu, bool rest_accepted) {
 
     /*
      * Step 1: If an apply list was supplied and fewer than max_args spread args
-     * are on the stack, pull up to (max_biased - nargs_biased) elements first,
-     * then perform the 4-way Figure-25 argument matchup on the updated state.
+     * are on the stack, resolve up to (max_biased - nargs_biased) elements into
+     * a local buffer BEFORE mutating the stack, LP, or CR (pre-trap atomic).
      */
     if (apply_supplied && nargs_biased < max_biased) {
-        IvoryWord apply_arg;
-        IvoryStatus st = ivory_cpu_pop(cpu, &apply_arg);
-        if (st != IVORY_OK) {
-            return st;
-        }
+        IvoryWord apply_arg = ivory_cpu_tos(cpu);
         uint32_t to_pull = max_biased - nargs_biased;
 
         if (apply_arg.q.data_type == DTP_NIL) {
+            IvoryWord discarded;
+            IvoryStatus st = ivory_cpu_pop(cpu, &discarded);
+            if (st != IVORY_OK) {
+                return st;
+            }
             cpu->cr.bits.apply = 0U;
             cpu->lp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE,
                                       (uint32_t)cpu->sp.q.pointer + 1U);
@@ -737,9 +756,12 @@ static IvoryStatus exec_entry(IvoryCpu *cpu, bool rest_accepted) {
             return ivory_cpu_take_trap(cpu, IVORY_TRAP_PULL_APPLY_ARGS,
                                        (uint32_t)apply_arg.q.pointer, to_pull, false);
         } else {
+            IvoryWord pulled_vals[256];
             uint32_t pulled = 0U;
             IvoryWord cur = apply_arg;
-            while (pulled < to_pull && cur.q.data_type == DTP_LIST) {
+            IvoryStatus st = IVORY_OK;
+
+            while (pulled < to_pull && pulled < 256U && cur.q.data_type == DTP_LIST) {
                 uint32_t cell_vma = (uint32_t)cur.q.pointer;
                 IvoryWord car_val, cdr_val;
                 if (cell_vma >= cpu->stack_cache_lower_bound &&
@@ -750,10 +772,6 @@ static IvoryStatus exec_entry(IvoryCpu *cpu, bool rest_accepted) {
                     }
                     IvoryCdrCode c = (IvoryCdrCode)car_val.q.cdr_code;
                     car_val.q.cdr_code = IVORY_CDR_NEXT;
-                    st = ivory_cpu_push(cpu, car_val);
-                    if (st != IVORY_OK) {
-                        return st;
-                    }
                     if (c == IVORY_CDR_NEXT) {
                         cur = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, cell_vma + 1U);
                     } else if (c == IVORY_CDR_NIL) {
@@ -777,10 +795,6 @@ static IvoryStatus exec_entry(IvoryCpu *cpu, bool rest_accepted) {
                         return st;
                     }
                     car_val.q.cdr_code = IVORY_CDR_NEXT;
-                    st = ivory_cpu_push(cpu, car_val);
-                    if (st != IVORY_OK) {
-                        return st;
-                    }
                     IvoryCdrCode c = (IvoryCdrCode)raw_cell.q.cdr_code;
                     if (c == IVORY_CDR_NEXT) {
                         cur = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, cell_vma + 1U);
@@ -797,7 +811,20 @@ static IvoryStatus exec_entry(IvoryCpu *cpu, bool rest_accepted) {
                         return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cell_vma, 0U, false);
                     }
                 }
-                pulled++;
+                pulled_vals[pulled++] = car_val;
+            }
+
+            /* All list reads succeeded — commit stack, LP, and CR atomically */
+            IvoryWord discarded;
+            st = ivory_cpu_pop(cpu, &discarded);
+            if (st != IVORY_OK) {
+                return st;
+            }
+            for (uint32_t i = 0U; i < pulled; i++) {
+                st = ivory_cpu_push(cpu, pulled_vals[i]);
+                if (st != IVORY_OK) {
+                    return st;
+                }
             }
 
             cpu->cr.bits.argument_size = (cpu->cr.bits.argument_size + pulled) & 0xFFU;
@@ -910,8 +937,14 @@ static IvoryStatus exec_entry(IvoryCpu *cpu, bool rest_accepted) {
     }
     last.q.cdr_code = IVORY_CDR_NIL;
     prev.q.cdr_code = IVORY_CDR_NORMAL;
-    ivory_cpu_write_stack(cpu, sp_vma, last);
-    ivory_cpu_write_stack(cpu, sp_vma - 1U, prev);
+    st = ivory_cpu_write_stack(cpu, sp_vma, last);
+    if (st != IVORY_OK) {
+        return st;
+    }
+    st = ivory_cpu_write_stack(cpu, sp_vma - 1U, prev);
+    if (st != IVORY_OK) {
+        return st;
+    }
 
     uint32_t rest_head = (uint32_t)cpu->fp.q.pointer + max_biased;
     st = ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, rest_head));

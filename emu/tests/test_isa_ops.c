@@ -30,6 +30,9 @@ static uint32_t        g_last_microstate = 0;
 static bool            g_last_post_trap = false;
 static uint32_t        g_last_num_extra_args = 0;
 static IvoryWord       g_last_extra_args[4];
+static bool            g_fault_read_enabled = false;
+static uint32_t        g_fault_read_vma = 0;
+static IvoryTrapVector g_fault_read_trap = IVORY_TRAP_PAGE_NOT_RESIDENT;
 
 static int g_tests_run = 0;
 static int g_tests_failed = 0;
@@ -83,6 +86,8 @@ static void trap_reset(void) {
     g_last_post_trap = false;
     g_last_num_extra_args = 0;
     memset(g_last_extra_args, 0, sizeof(g_last_extra_args));
+    g_fault_read_enabled = false;
+    g_fault_read_vma = 0;
 }
 
 static void cpu_init_test(IvoryCpu *cpu) {
@@ -179,8 +184,10 @@ static uint32_t follow_forwarding(uint32_t vma, IvoryMemCycle cycle, IvoryWord *
 IvoryStatus ivory_mem_cycle_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
                                  IvoryMemCycle cycle, IvoryWord *out,
                                  uint32_t *resolved_vma) {
-    (void)cpu;
     (void)addr_dtp;
+    if (g_fault_read_enabled && vma == g_fault_read_vma) {
+        return ivory_cpu_take_trap(cpu, g_fault_read_trap, vma, 0U, false);
+    }
     IvoryWord w = TEST_NIL;
     uint32_t res = follow_forwarding(vma, cycle, &w);
     *out = w;
@@ -1397,10 +1404,24 @@ static void test_lisp_lexical_instance_logic_and_dispatch(void) {
     CHECK_WORD_EQ(cpu.pc, meth_pc);
     CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 2U), map_arr);
 
-    /* MESSAGE-DISPATCH: FP|2=instance, FP|3=message_key -> swaps FP|2<->FP|3 and dispatches */
+    /* MESSAGE-DISPATCH pre-trap atomicity: PAGE_NOT_RESIDENT on flavor hash table
+     * MUST NOT swap FP|2 and FP|3 before retrying */
+    trap_reset();
     cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0x00010000U);
     mem_put(cpu.fp.q.pointer + 2U, inst);
     mem_put(cpu.fp.q.pointer + 3U, gkey);
+    g_fault_read_enabled = true;
+    g_fault_read_vma = 0x7209U;
+    g_fault_read_trap = IVORY_TRAP_PAGE_NOT_RESIDENT;
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_MESSAGE_DISPATCH,
+                                                     IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_PAGE_NOT_RESIDENT && !g_last_post_trap);
+    CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 2U), inst);
+    CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 3U), gkey);
+    CHECK(cpu.pc.q.pointer == 0x00010000U);
+
+    /* Clear fault and retry MESSAGE-DISPATCH: swaps FP|2<->FP|3 and dispatches */
+    trap_reset();
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_MESSAGE_DISPATCH,
                                                      IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
     CHECK_WORD_EQ(cpu.pc, meth_pc);

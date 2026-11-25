@@ -562,22 +562,9 @@ static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_messa
         return st;
     }
 
-    if (is_message) {
-        st = ivory_cpu_write_stack(cpu, fp + 2U, w3);
-        if (st != IVORY_OK) {
-            return st;
-        }
-        st = ivory_cpu_write_stack(cpu, fp + 3U, w2);
-        if (st != IVORY_OK) {
-            return st;
-        }
-        IvoryWord tmp = w2;
-        w2 = w3;
-        w3 = tmp;
-    }
-
-    IvoryWord key = w2;
-    IvoryWord instance = w3;
+    IvoryWord key = is_message ? w3 : w2;
+    IvoryWord instance = is_message ? w2 : w3;
+    bool inst_forwarded = false;
     uint32_t flavor_hash_mask_vma = 0U;
 
     if (is_instance_dtp((uint32_t)instance.q.data_type)) {
@@ -591,10 +578,7 @@ static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_messa
         }
         if (inst_base != instance.q.pointer) {
             instance.q.pointer = inst_base;
-            st = ivory_cpu_write_stack(cpu, fp + 3U, instance);
-            if (st != IVORY_OK) {
-                return st;
-            }
+            inst_forwarded = true;
         }
         flavor_hash_mask_vma = inst_hdr.q.pointer;
     } else {
@@ -652,15 +636,28 @@ static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_messa
         return st;
     }
 
+    if (entry_method.q.data_type != DTP_EVEN_PC && entry_method.q.data_type != DTP_ODD_PC) {
+        return trap_error(cpu, entry_vma + 1U, 0U);
+    }
+
+    /* All reads and validation succeeded — commit stack updates and PC atomically */
     if (entry_param.q.data_type != DTP_NIL) {
         st = ivory_cpu_write_stack(cpu, fp + 2U, entry_param);
         if (st != IVORY_OK) {
             return st;
         }
+    } else if (is_message) {
+        st = ivory_cpu_write_stack(cpu, fp + 2U, key);
+        if (st != IVORY_OK) {
+            return st;
+        }
     }
 
-    if (entry_method.q.data_type != DTP_EVEN_PC && entry_method.q.data_type != DTP_ODD_PC) {
-        return trap_error(cpu, entry_vma + 1U, 0U);
+    if (is_message || inst_forwarded) {
+        st = ivory_cpu_write_stack(cpu, fp + 3U, instance);
+        if (st != IVORY_OK) {
+            return st;
+        }
     }
 
     entry_method.q.cdr_code = IVORY_CDR_NEXT;

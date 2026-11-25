@@ -25,6 +25,12 @@ static uint64_t g_stub_merlin_ticks = 0U;
 static uint64_t g_stub_merlin_calls = 0U;
 static uint32_t g_stub_map_cache_invalidations = 0U;
 static IvoryWord g_stub_boot_comm[IVORY_BOOT_COMM_AREA_WORDS];
+static bool g_fault_read_enabled = false;
+static uint32_t g_fault_read_vma = 0U;
+static IvoryTrapVector g_fault_read_trap = IVORY_TRAP_PAGE_NOT_RESIDENT;
+static bool g_fault_write_enabled = false;
+static uint32_t g_fault_write_vma = 0U;
+static IvoryTrapVector g_fault_write_trap = IVORY_TRAP_PAGE_WRITE_FAULT;
 
 static IvoryWord *lookup_test_mem(uint32_t vma, IvoryDataType dtp) {
     uint32_t pma = (dtp == DTP_PHYSICAL_ADDRESS) ? vma
@@ -53,6 +59,10 @@ static void reset_test_env(IvoryCpu *cpu, IvoryMem *mem, MerlinBoard *board, uin
     g_stub_merlin_ticks = 0U;
     g_stub_merlin_calls = 0U;
     g_stub_map_cache_invalidations = 0U;
+    g_fault_read_enabled = false;
+    g_fault_read_vma = 0U;
+    g_fault_write_enabled = false;
+    g_fault_write_vma = 0U;
     mem->board = board;
     ivory_cpu_init(cpu, mem);
     ivory_cpu_reset(cpu, entry_vma);
@@ -146,6 +156,9 @@ IvoryStatus ivory_mem_cycle_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr
     (void)cpu;
     uint32_t cur_vma = vma;
     for (uint32_t hops = 0U; hops < IVORY_EMU_MAX_INDIRECTIONS; hops++) {
+        if (g_fault_read_enabled && cur_vma == g_fault_read_vma) {
+            return ivory_cpu_take_trap(cpu, g_fault_read_trap, cur_vma, 0U, false);
+        }
         IvoryWord *slot = lookup_test_mem(cur_vma, addr_dtp);
         if (!slot) {
             return IVORY_ERR_BUS_FAULT;
@@ -174,7 +187,9 @@ IvoryStatus ivory_mem_cycle_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr
 
 IvoryStatus ivory_mem_cycle_write(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
                                   IvoryMemCycle cycle, IvoryWord val, uint32_t *resolved_vma) {
-    (void)cpu;
+    if (g_fault_write_enabled && vma == g_fault_write_vma) {
+        return ivory_cpu_take_trap(cpu, g_fault_write_trap, vma, 0U, false);
+    }
     IvoryWord *slot = lookup_test_mem(vma, addr_dtp);
     if (!slot) {
         return IVORY_ERR_BUS_FAULT;
@@ -1255,6 +1270,171 @@ static void test_verifier_regressions(void) {
     assert(checksum6 == 40959U);
 }
 
+static void test_pre_trap_atomicity(void) {
+    IvoryCpu cpu;
+    IvoryMem mem;
+    MerlinBoard board;
+
+    /* 1. OP_START_CALL (SP POP) on DTP_SYMBOL faulting on symbol+2 (PAGE_NOT_RESIDENT) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002000));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+
+    /* Trap handler at 0xF8002500: RETURN-SINGLE (returns to fault_pc and restores macro_sp) */
+    g_ram[0x2500] = pack_pair(IVORY_CDR_NEXT, hw_imm10(OP_RETURN_SINGLE, 0),
+                              hw_enc(OP_NO_OP, 0, 0));
+    g_trap_mem[IVORY_TRAP_PAGE_NOT_RESIDENT] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, UINT32_C(0xF8002500));
+
+    /* Code at 0xF8002000: Even = START-CALL (SP POP), Odd = FINISH-CALL-N 1 (0 args) */
+    g_ram[0x2000] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_START_CALL, IVORY_ADDR_SP, 0),
+                              hw_imm10(OP_FINISH_CALL_N, 1));
+    /* Target compiled function at 0xF8002600 */
+    g_ram[0x2600] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_NO_OP, 0, 0), hw_enc(OP_NO_OP, 0, 0));
+    /* Symbol at 0xF8003000 -> function cell at 0xF8003002 */
+    IvoryWord sym = ivory_make_word(IVORY_CDR_NEXT, DTP_SYMBOL, UINT32_C(0xF8003000));
+    g_ram[0x3002] = ivory_make_word(IVORY_CDR_NEXT, DTP_COMPILED_FUNCTION, UINT32_C(0xF8002600));
+
+    assert(ivory_cpu_push(&cpu, sym) == IVORY_OK);
+    uint32_t macro_sp = (uint32_t)cpu.sp.q.pointer;
+
+    g_fault_read_enabled = true;
+    g_fault_read_vma = UINT32_C(0xF8003002);
+    g_fault_read_trap = IVORY_TRAP_PAGE_NOT_RESIDENT;
+
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_PAGE_NOT_RESIDENT);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8002500));
+
+    /* stack_cache[macro_sp] MUST still hold DTP_SYMBOL (not saved_cont) and saved_cr.call_started == 0 */
+    IvoryWord preserved = cpu.stack_cache[macro_sp & (IVORY_EMU_STACK_CACHE_SIZE - 1U)];
+    assert(preserved.q.data_type == DTP_SYMBOL && preserved.q.pointer == UINT32_C(0xF8003000));
+    IvoryWord saved_cr_w;
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 1U, &saved_cr_w) == IVORY_OK);
+    IvoryControlRegister saved_cr;
+    saved_cr.raw = (uint32_t)saved_cr_w.q.pointer;
+    assert(saved_cr.bits.call_started == 0U);
+
+    /* Map page, return from trap, retry START-CALL and FINISH-CALL-N */
+    g_fault_read_enabled = false;
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* RETURN-SINGLE -> EVEN:0xF8002000 */
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8002000));
+    assert((uint32_t)cpu.sp.q.pointer == macro_sp);
+    assert(ivory_cpu_tos(&cpu).q.data_type == DTP_SYMBOL);
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* START-CALL (SP POP) succeeds */
+    assert(cpu.cr.bits.call_started == 1U);
+    assert(cpu.continuation.q.data_type == DTP_EVEN_PC &&
+           cpu.continuation.q.pointer == UINT32_C(0xF8002600));
+    assert(cpu.pc.q.data_type == DTP_ODD_PC && cpu.pc.q.pointer == UINT32_C(0xF8002000));
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* FINISH-CALL-N -> EVEN:0xF8002600 */
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8002600));
+
+    /* 2. OP_BIND_LOCATIVE_TO_VALUE faulting on IVORY_MEM_BIND_WRITE (PAGE_WRITE_FAULT) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002010));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_ram[0x2500] = pack_pair(IVORY_CDR_NEXT, hw_imm10(OP_RETURN_SINGLE, 0),
+                              hw_enc(OP_NO_OP, 0, 0));
+    g_trap_mem[IVORY_TRAP_PAGE_WRITE_FAULT] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, UINT32_C(0xF8002500));
+
+    g_ram[0x2010] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_BIND_LOCATIVE_TO_VALUE, IVORY_ADDR_IMMEDIATE, 42),
+                              hw_enc(OP_NO_OP, 0, 0));
+    g_ram[0x3100] = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 111U);
+
+    uint32_t init_bsp = UINT32_C(0xF8004000);
+    cpu.scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, init_bsp);
+    cpu.scratchpad[IVORY_REG_BINDING_STACK_LIMIT - 01000] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8004100));
+
+    IvoryWord bind_loc = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8003100));
+    assert(ivory_cpu_push(&cpu, bind_loc) == IVORY_OK);
+    macro_sp = (uint32_t)cpu.sp.q.pointer;
+
+    g_fault_write_enabled = true;
+    g_fault_write_vma = UINT32_C(0xF8003100);
+    g_fault_write_trap = IVORY_TRAP_PAGE_WRITE_FAULT;
+
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_PAGE_WRITE_FAULT);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8002500));
+
+    /* BSP and saved CR.cleanup_bindings MUST remain unchanged on trap */
+    assert(cpu.scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000].q.pointer == init_bsp);
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 1U, &saved_cr_w) == IVORY_OK);
+    saved_cr.raw = (uint32_t)saved_cr_w.q.pointer;
+    assert(saved_cr.bits.cleanup_bindings == 0U);
+    preserved = cpu.stack_cache[macro_sp & (IVORY_EMU_STACK_CACHE_SIZE - 1U)];
+    assert(preserved.q.data_type == DTP_LOCATIVE && preserved.q.pointer == UINT32_C(0xF8003100));
+
+    /* Clear write-protect, return from trap, retry */
+    g_fault_write_enabled = false;
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* RETURN-SINGLE -> EVEN:0xF8002010 */
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8002010));
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* BIND-LOCATIVE-TO-VALUE succeeds */
+    assert(cpu.scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000].q.pointer == init_bsp + 2U);
+    assert(cpu.cr.bits.cleanup_bindings == 1U);
+    assert(g_ram[0x3100].q.data_type == DTP_FIXNUM && g_ram[0x3100].q.pointer == 42U);
+    assert(g_ram[0x3100].q.cdr_code == IVORY_CDR_NORMAL);
+    assert(g_ram[0x4002].q.data_type == DTP_FIXNUM && g_ram[0x4002].q.pointer == 111U);
+
+    /* 3. OP_ENTRY_REST_NOT_ACCEPTED pulling 2-element apply list when 2nd element page-faults */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002020));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_ram[0x2500] = pack_pair(IVORY_CDR_NEXT, hw_imm10(OP_RETURN_SINGLE, 0),
+                              hw_enc(OP_NO_OP, 0, 0));
+    g_trap_mem[IVORY_TRAP_PAGE_NOT_RESIDENT] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, UINT32_C(0xF8002500));
+
+    g_ram[0x2020] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 4U, 4U);
+    g_ram[0x2021] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_NO_OP, 0, 0), hw_enc(OP_NO_OP, 0, 0));
+
+    /* Apply list: (10 20) across 0xF8003200 -> 0xF8003300 */
+    g_ram[0x3200] = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 10U);
+    g_ram[0x3201] = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, UINT32_C(0xF8003300));
+    g_ram[0x3300] = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 20U);
+
+    cpu.cr.bits.argument_size = 2U;
+    cpu.cr.bits.apply = 1U;
+    IvoryWord apply_list = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, UINT32_C(0xF8003200));
+    assert(ivory_cpu_push(&cpu, apply_list) == IVORY_OK);
+    macro_sp = (uint32_t)cpu.sp.q.pointer;
+    cpu.lp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, macro_sp);
+
+    g_fault_read_enabled = true;
+    g_fault_read_vma = UINT32_C(0xF8003300);
+    g_fault_read_trap = IVORY_TRAP_PAGE_NOT_RESIDENT;
+
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_PAGE_NOT_RESIDENT);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8002500));
+
+    /* stack_cache[macro_sp] MUST still hold apply_list, and saved CR must keep apply=1, arg_size=2 */
+    preserved = cpu.stack_cache[macro_sp & (IVORY_EMU_STACK_CACHE_SIZE - 1U)];
+    assert(preserved.q.data_type == DTP_LIST && preserved.q.pointer == UINT32_C(0xF8003200));
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 1U, &saved_cr_w) == IVORY_OK);
+    saved_cr.raw = (uint32_t)saved_cr_w.q.pointer;
+    assert(saved_cr.bits.apply == 1U && saved_cr.bits.argument_size == 2U);
+
+    /* Map 2nd element, return from trap, retry ENTRY */
+    g_fault_read_enabled = false;
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* RETURN-SINGLE -> EVEN:0xF8002020 */
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8002020));
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* ENTRY succeeds -> EVEN:0xF8002021 */
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8002021));
+    assert(cpu.cr.bits.apply == 0U && cpu.cr.bits.argument_size == 4U);
+    IvoryWord a0, a1;
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 2U, &a0) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 3U, &a1) == IVORY_OK);
+    assert(a0.q.data_type == DTP_FIXNUM && a0.q.pointer == 10U);
+    assert(a1.q.data_type == DTP_FIXNUM && a1.q.pointer == 20U);
+}
+
 int main(void) {
     test_cold_boot_and_internal_regs();
     test_stack_cache_spill_and_fill();
@@ -1263,6 +1443,7 @@ int main(void) {
     test_sys_bar_mem_and_catch_bind();
     test_entry_rest_return_multi_and_block_ops();
     test_verifier_regressions();
+    test_pre_trap_atomicity();
     printf("test_cpu_core: ALL TESTS PASSED\n");
     return 0;
 }
