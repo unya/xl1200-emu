@@ -545,8 +545,9 @@ static IvoryStatus deref_logic_var(IvoryCpu *cpu, IvoryWord w, IvoryWord *out) {
 static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_message) {
     if (cpu->cr.bits.argument_size < 4U) {
         if (cpu->cr.bits.apply != 0U) {
+            uint32_t to_pull = 4U - cpu->cr.bits.argument_size;
             return ivory_cpu_take_trap(cpu, IVORY_TRAP_PULL_APPLY_ARGS,
-                                       cpu->pc.q.pointer, 0U, false);
+                                       0U, to_pull, false);
         }
         return trap_error(cpu, cpu->pc.q.pointer, 0U);
     }

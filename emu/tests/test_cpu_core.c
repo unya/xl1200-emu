@@ -1268,6 +1268,83 @@ static void test_verifier_regressions(void) {
     uint32_t checksum6 = sum[5] + carry[5];
     assert(checksum1 == 007200027U); /* %IVORY-REVISION-4A */
     assert(checksum6 == 40959U);
+
+    /* 11. IVORY_TRAP_PULL_APPLY_ARGS (#o5102) pops apply_arg, preserves tag, RETURN_KLUDGE restores (#308) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001F20));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_PULL_APPLY_ARGS] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8001F40));
+    /* Caller frame has spread arg 0x1111 at FP+2 and non-DTP_LIST apply tail (DTP_LIST_INSTANCE, 0xF8004444) at FP+3 */
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x1111))) == IVORY_OK);
+    uint32_t spread_slot = (uint32_t)cpu.sp.q.pointer;
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NIL, DTP_LIST_INSTANCE, UINT32_C(0xF8004444))) == IVORY_OK);
+    uint32_t apply_slot = (uint32_t)cpu.sp.q.pointer;
+    cpu.macro_sp = cpu.sp;
+    /* Trap handler at 0xF8001F40 pushes 2 pulled args (22, 33) and executes RETURN_KLUDGE imm 2 */
+    g_ram[0x1F40] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 22U),
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 33U));
+    g_ram[0x1F41] = pack_pair(IVORY_CDR_JUMP,
+                              hw_enc(OP_RETURN_KLUDGE, IVORY_ADDR_IMMEDIATE, 2U),
+                              0U);
+
+    assert(ivory_cpu_take_trap(&cpu, IVORY_TRAP_PULL_APPLY_ARGS, 0U, 2U, false) == IVORY_TRAP_TAKEN);
+    /* apply_arg was popped off caller stack BEFORE trap frame header was pushed, so new_fp == apply_slot */
+    assert((uint32_t)cpu.fp.q.pointer == apply_slot);
+    assert(cpu.cr.bits.argument_size == 6U); /* header(2) + idx + pc + to_pull + apply_arg */
+    assert(cpu.last_fault_vma == UINT32_C(0xF8004444));
+    IvoryWord pa_spread, pa_count, pa_tail;
+    assert(ivory_cpu_read_stack(&cpu, spread_slot, &pa_spread) == IVORY_OK);
+    assert(pa_spread.q.data_type == DTP_FIXNUM && pa_spread.q.pointer == UINT32_C(0x1111));
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 4U, &pa_count) == IVORY_OK);
+    assert(pa_count.q.data_type == DTP_FIXNUM && pa_count.q.pointer == 2U);
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 5U, &pa_tail) == IVORY_OK);
+    assert(pa_tail.q.data_type == DTP_LIST_INSTANCE &&
+           pa_tail.q.pointer == UINT32_C(0xF8004444) &&
+           pa_tail.q.cdr_code == IVORY_CDR_NEXT);
+
+    /* Run handler (PUSH 22, PUSH 33, RETURN_KLUDGE 2) -> lands 22 at apply_slot and 33 at apply_slot+1 */
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001F20));
+    assert((uint32_t)cpu.sp.q.pointer == apply_slot + 1U);
+    IvoryWord rk0, rk1, rk2;
+    assert(ivory_cpu_read_stack(&cpu, spread_slot, &rk0) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, apply_slot, &rk1) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, apply_slot + 1U, &rk2) == IVORY_OK);
+    assert(rk0.q.data_type == DTP_FIXNUM && rk0.q.pointer == UINT32_C(0x1111));
+    assert(rk1.q.data_type == DTP_FIXNUM && rk1.q.pointer == 22U);
+    assert(rk2.q.data_type == DTP_FIXNUM && rk2.q.pointer == 33U);
+
+    /* 12. Stack-cache range_ov safety net when SP is placed past OV with <6:2> != OV<6:2> (#308) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001F80));
+    /* Seed lower stack slots 0xF8000000..0xF8000077 in stack cache, set SP = 0xF8000077 (active=119),
+     * and set OV = 0xF8000070 so new_sp=0xF8000078 (active=120) has (new_sp & 0x7C)=0x78 != 0x70. */
+    cpu.stack_cache_lower_bound = UINT32_C(0xF8000000);
+    cpu.stack_cache_overflow_limit = UINT32_C(0xF8000070);
+    for (uint32_t i = 0U; i < 120U; i++) {
+        cpu.stack_cache[i] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xCAFE0000) + i);
+    }
+    cpu.sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000077));
+    for (uint32_t j = 0U; j < 10U; j++) {
+        assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xFACE0000) + j)) == IVORY_OK);
+        uint32_t cur_span = (uint32_t)((uint32_t)cpu.sp.q.pointer - cpu.stack_cache_lower_bound);
+        assert(cur_span < 112U);
+        assert(cpu.stack_cache_overflow_limit == cpu.stack_cache_lower_bound + 112U);
+    }
+    /* Verify lower spilled slots 0x00..0x3F landed intact in g_ram and were never clobbered */
+    for (uint32_t i = 0U; i < 64U; i++) {
+        IvoryWord spilled_w;
+        assert(ivory_cpu_read_stack(&cpu, UINT32_C(0xF8000000) + i, &spilled_w) == IVORY_OK);
+        assert(spilled_w.q.data_type == DTP_FIXNUM && spilled_w.q.pointer == UINT32_C(0xCAFE0000) + i);
+    }
+    /* Verify all 10 pushed values pop back cleanly */
+    for (uint32_t j = 10U; j > 0U; j--) {
+        IvoryWord pv;
+        assert(ivory_cpu_pop(&cpu, &pv) == IVORY_OK);
+        assert(pv.q.data_type == DTP_FIXNUM && pv.q.pointer == UINT32_C(0xFACE0000) + (j - 1U));
+    }
 }
 
 static void test_pre_trap_atomicity(void) {

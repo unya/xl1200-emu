@@ -218,6 +218,13 @@ IvoryStatus ivory_cpu_resolve_operand(IvoryCpu *cpu, IvoryHalfwordInstr instr,
     }
 }
 
+static inline void sync_tos_cache(IvoryCpu *cpu) {
+    uint32_t sp_vma = (uint32_t)cpu->sp.q.pointer;
+    if ((uint32_t)(sp_vma - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE) {
+        cpu->scratchpad[0] = cpu->stack_cache[sp_vma & (IVORY_EMU_STACK_CACHE_SIZE - 1U)];
+    }
+}
+
 static IvoryStatus exec_stack_blt_range(IvoryCpu *cpu, uint32_t to_vma, uint32_t from_vma) {
     uint32_t sp_vma = cpu->sp.q.pointer;
     if (from_vma > sp_vma) {
@@ -252,6 +259,7 @@ static IvoryStatus exec_stack_blt_range(IvoryCpu *cpu, uint32_t to_vma, uint32_t
     }
 
     cpu->sp.q.pointer = to_vma + count - 1U;
+    sync_tos_cache(cpu);
     return IVORY_OK;
 }
 
@@ -506,6 +514,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         cpu->sp.q.pointer = ea;
+        sync_tos_cache(cpu);
         return IVORY_OK;
     }
 
@@ -521,6 +530,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         cpu->sp.q.pointer = ea;
+        sync_tos_cache(cpu);
         return IVORY_OK;
     }
 

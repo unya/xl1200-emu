@@ -98,6 +98,8 @@ static void cpu_init_test(IvoryCpu *cpu) {
     cpu->fp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8000100U);
     cpu->lp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8000110U);
     cpu->sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8000120U);
+    cpu->stack_cache_lower_bound = 0xF8000100U;
+    cpu->stack_cache_overflow_limit = 0xF8000170U;
     cpu->pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0x00010000U);
     cpu->fp_coprocessor_present = 1;
 
@@ -112,14 +114,21 @@ IvoryStatus ivory_cpu_read_stack(IvoryCpu *cpu, uint32_t vma, IvoryWord *out) {
 }
 
 IvoryStatus ivory_cpu_write_stack(IvoryCpu *cpu, uint32_t vma, IvoryWord val) {
-    (void)cpu;
+    if ((uint32_t)(vma - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE) {
+        cpu->stack_cache[vma & (IVORY_EMU_STACK_CACHE_SIZE - 1U)] = val;
+    }
     mem_put(vma, val);
     return IVORY_OK;
 }
 
 IvoryStatus ivory_cpu_push(IvoryCpu *cpu, IvoryWord val) {
     cpu->sp.q.pointer += 1U;
-    mem_put(cpu->sp.q.pointer, val);
+    uint32_t sp_vma = (uint32_t)cpu->sp.q.pointer;
+    if ((uint32_t)(sp_vma - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE) {
+        cpu->stack_cache[sp_vma & (IVORY_EMU_STACK_CACHE_SIZE - 1U)] = val;
+    }
+    cpu->scratchpad[0] = val;
+    mem_put(sp_vma, val);
     return IVORY_OK;
 }
 
@@ -398,7 +407,7 @@ static void test_format1_addressing_and_stack_ops(void) {
                                                       IVORY_ADDR_SP, 255)) == TEST_TRAP_STATUS);
     CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
 
-    /* SET-SP-TO-ADDRESS & SET-SP-TO-ADDRESS-SAVE-TOS (preserves all 40 bits incl. CDR code) */
+    /* SET-SP-TO-ADDRESS & SET-SP-TO-ADDRESS-SAVE-TOS (preserves all 40 bits & refreshes scratchpad[0]) */
     cpu_init_test(&cpu);
     ivory_cpu_push(&cpu, TEST_FIX(10));
     ivory_cpu_push(&cpu, TEST_FIX(20));
@@ -408,9 +417,12 @@ static void test_format1_addressing_and_stack_ops(void) {
                                                       IVORY_ADDR_SP, 253)) == IVORY_OK);
     CHECK(cpu.sp.q.pointer == save_target);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 777U));
+    CHECK_WORD_EQ(cpu.scratchpad[0], ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 777U));
+    ivory_cpu_write_stack(&cpu, cpu.lp.q.pointer + 1U, TEST_FIX(321));
     CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_SET_SP_TO_ADDRESS,
                                                       IVORY_ADDR_LP, 1)) == IVORY_OK);
     CHECK(cpu.sp.q.pointer == cpu.lp.q.pointer + 1U);
+    CHECK_WORD_EQ(cpu.scratchpad[0], TEST_FIX(321));
 
     /* STACK-BLT (to = pop, from = operand): copies from..sp to to.. and sets sp = to + count - 1 */
     cpu_init_test(&cpu);
@@ -1428,14 +1440,34 @@ static void test_lisp_lexical_instance_logic_and_dispatch(void) {
     CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 2U), map_arr);
     CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 3U), inst);
 
-    /* GENERIC-DISPATCH with argument_size < 4 and apply=1 -> IVORY_TRAP_PULL_APPLY_ARGS */
+    /* GENERIC-DISPATCH & MESSAGE-DISPATCH with argument_size < 4 and apply=1 -> IVORY_TRAP_PULL_APPLY_ARGS
+     * with microstate = to_pull (4 - argument_size) and !post_trap */
     trap_reset();
     cpu.cr.bits.argument_size = 2;
     cpu.cr.bits.apply = 1;
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_GENERIC_DISPATCH,
                                                      IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
-    CHECK(g_trap_fired);
+    CHECK(g_trap_fired && !g_last_post_trap);
     CHECK(g_last_trap == IVORY_TRAP_PULL_APPLY_ARGS);
+    CHECK(g_last_fault_vma == 0U && g_last_microstate == 2U);
+
+    trap_reset();
+    cpu.cr.bits.argument_size = 2;
+    cpu.cr.bits.apply = 1;
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_MESSAGE_DISPATCH,
+                                                     IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && !g_last_post_trap);
+    CHECK(g_last_trap == IVORY_TRAP_PULL_APPLY_ARGS);
+    CHECK(g_last_fault_vma == 0U && g_last_microstate == 2U);
+
+    trap_reset();
+    cpu.cr.bits.argument_size = 3;
+    cpu.cr.bits.apply = 1;
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_GENERIC_DISPATCH,
+                                                     IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && !g_last_post_trap);
+    CHECK(g_last_trap == IVORY_TRAP_PULL_APPLY_ARGS);
+    CHECK(g_last_fault_vma == 0U && g_last_microstate == 1U);
 }
 
 int main(void) {

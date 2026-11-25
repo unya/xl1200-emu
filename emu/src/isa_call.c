@@ -541,10 +541,10 @@ static IvoryStatus restore_caller_frame(IvoryCpu *cpu, IvoryWord *next_pc_out, u
     cpu->sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, new_sp);
 
     if (new_fp < cpu->stack_cache_lower_bound) {
-        /* Ensure caller's frame words are back in stack cache */
+        /* Ensure caller's frame words are back in stack cache (cap at CONTROL-STACK-MAX-FRAME-SIZE = 112) */
         uint32_t fill_to = new_fp;
-        if ((uint32_t)(new_sp - fill_to) >= IVORY_EMU_STACK_CACHE_SIZE) {
-            fill_to = new_sp - (IVORY_EMU_STACK_CACHE_SIZE - 1U);
+        if ((uint32_t)(new_sp - fill_to) >= 112U) {
+            fill_to = new_sp - 111U;
         }
         uint32_t loaded = 0U;
         for (uint32_t addr = cpu->stack_cache_lower_bound; addr > fill_to; addr--) {
@@ -553,6 +553,7 @@ static IvoryStatus restore_caller_frame(IvoryCpu *cpu, IvoryWord *next_pc_out, u
             if (cpu->mem) {
                 st = call_mem_read(cpu, load_vma, DTP_LOCATIVE, IVORY_MEM_RAW_READ, &w);
                 if (st != IVORY_OK) {
+                    cpu->stack_cache_overflow_limit -= loaded;
                     return st;
                 }
             }
@@ -561,6 +562,9 @@ static IvoryStatus restore_caller_frame(IvoryCpu *cpu, IvoryWord *next_pc_out, u
             loaded++;
         }
         cpu->stack_cache_overflow_limit -= loaded;
+    }
+    if ((uint32_t)(new_sp - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE) {
+        cpu->scratchpad[0] = cpu->stack_cache[new_sp & (IVORY_EMU_STACK_CACHE_SIZE - 1U)];
     }
 
     return IVORY_OK;
@@ -753,8 +757,7 @@ static IvoryStatus exec_entry(IvoryCpu *cpu, bool rest_accepted) {
                                       (uint32_t)cpu->sp.q.pointer + 1U);
             apply_supplied = false;
         } else if (apply_arg.q.data_type != DTP_LIST) {
-            return ivory_cpu_take_trap(cpu, IVORY_TRAP_PULL_APPLY_ARGS,
-                                       (uint32_t)apply_arg.q.pointer, to_pull, false);
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_PULL_APPLY_ARGS, 0U, to_pull, false);
         } else {
             IvoryWord pulled_vals[256];
             uint32_t pulled = 0U;
@@ -812,6 +815,11 @@ static IvoryStatus exec_entry(IvoryCpu *cpu, bool rest_accepted) {
                     }
                 }
                 pulled_vals[pulled++] = car_val;
+            }
+
+            /* Non-NIL, non-LIST tail before reaching to_pull: delegate atomically to PULL-APPLY-ARGS trap */
+            if (pulled < to_pull && cur.q.data_type != DTP_NIL && cur.q.data_type != DTP_LIST) {
+                return ivory_cpu_take_trap(cpu, IVORY_TRAP_PULL_APPLY_ARGS, 0U, to_pull, false);
             }
 
             /* All list reads succeeded — commit stack, LP, and CR atomically */

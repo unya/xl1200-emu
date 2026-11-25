@@ -56,19 +56,22 @@ static IvoryStatus cpu_spill_stack_cache(IvoryCpu *cpu, uint32_t count) {
         count = IVORY_EMU_STACK_CACHE_SIZE;
     }
 
+    uint32_t spilled = 0U;
     for (uint32_t i = 0U; i < count; i++) {
         uint32_t spill_vma = cpu->stack_cache_lower_bound;
         IvoryWord w = cpu->stack_cache[spill_vma & IVORY_STACK_CACHE_MASK];
         /* Advance lower bound before memory write so mem.c writes to RAM, not stack cache */
         cpu->stack_cache_lower_bound = spill_vma + 1U;
+        spilled++;
         if (cpu->mem) {
             IvoryStatus st = cpu_mem_raw_write_vma(cpu, spill_vma, w);
             if (st != IVORY_OK) {
+                cpu->stack_cache_overflow_limit += spilled;
                 return st;
             }
         }
     }
-    cpu->stack_cache_overflow_limit += (count >= 4U) ? count : 4U;
+    cpu->stack_cache_overflow_limit += (spilled >= 4U) ? spilled : 4U;
     return IVORY_OK;
 }
 
@@ -88,6 +91,7 @@ static IvoryStatus cpu_fill_stack_cache_down_to(IvoryCpu *cpu, uint32_t target_v
         if (cpu->mem) {
             IvoryStatus st = cpu_mem_raw_read_vma(cpu, load_vma, &w);
             if (st != IVORY_OK) {
+                cpu->stack_cache_overflow_limit -= loaded;
                 return st;
             }
         }
@@ -221,27 +225,36 @@ IvoryStatus ivory_cpu_push(IvoryCpu *cpu, IvoryWord val) {
         return IVORY_ERR_INVALID_ARG;
     }
     uint32_t new_sp = (uint32_t)cpu->sp.q.pointer + 1U;
+    uint32_t active = (uint32_t)(new_sp - cpu->stack_cache_lower_bound);
     /* Hardware stack-cache overflow comparator (istack.lisp:1534-1536):
      *   (= D.SP<6:2> stack-cache-overflow-limit<6:2>)
-     */
-    if ((new_sp & 0x7CU) == (cpu->stack_cache_overflow_limit & 0x7CU)) {
+     * Plus range safety net for active in [112..128] so a missed OV band never
+     * silently wraps the 128-word ring buffer while preserving stack switches. */
+    bool ov_match = ((new_sp & 0x7CU) == (cpu->stack_cache_overflow_limit & 0x7CU)) &&
+                    (active < IVORY_EMU_STACK_CACHE_SIZE);
+    bool range_ov = (active >= 112U && active <= IVORY_EMU_STACK_CACHE_SIZE);
+    if (ov_match || range_ov) {
         uint32_t quantum = (uint32_t)cpu->scratchpad[IVORY_REG_STACK_CACHE_DUMP_QUANTUM - 01000].q.pointer;
         if (quantum < 4U || quantum > 64U) {
             quantum = 64U;
         }
-        uint32_t active = (uint32_t)(new_sp - cpu->stack_cache_lower_bound);
-        if (active < IVORY_EMU_STACK_CACHE_SIZE) {
-            if (quantum > active) {
-                quantum = active;
+        uint32_t to_spill = quantum;
+        if (range_ov && (active - 111U) > to_spill) {
+            to_spill = active - 111U;
+        }
+        if (to_spill > active) {
+            to_spill = active;
+        }
+        if (to_spill > 0U) {
+            IvoryStatus st = cpu_spill_stack_cache(cpu, to_spill);
+            if (st != IVORY_OK) {
+                return st;
             }
-            if (quantum > 0U) {
-                IvoryStatus st = cpu_spill_stack_cache(cpu, quantum);
-                if (st != IVORY_OK) {
-                    return st;
-                }
-            } else {
+            if (range_ov) {
                 cpu->stack_cache_overflow_limit = cpu->stack_cache_lower_bound + 112U;
             }
+        } else {
+            cpu->stack_cache_overflow_limit = cpu->stack_cache_lower_bound + 112U;
         }
     }
 
@@ -577,12 +590,25 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
         return IVORY_ERR_DOUBLE_FAULT;
     }
 
+    IvoryWord pull_apply_arg = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, fault_vma);
     if (!post_trap) {
         /* I-Machine Spec § 5.1 (p. 284): Restore stack to its state at instruction start */
         cpu->sp = cpu->macro_sp;
         uint32_t sp_vma = (uint32_t)cpu->sp.q.pointer;
         if (cpu_is_in_stack_cache(cpu, sp_vma)) {
             cpu->scratchpad[0] = cpu->stack_cache[sp_vma & IVORY_STACK_CACHE_MASK];
+        }
+        /* I-Machine Spec § 5.5.9 (p. 293): pull-apply-args pops the apply argument
+         * off the caller's stack before pushing the trap frame and preserves its tag. */
+        if (trap == IVORY_TRAP_PULL_APPLY_ARGS && num_extra_args == 0U) {
+            if (ivory_cpu_pop(cpu, &pull_apply_arg) != IVORY_OK) {
+                trap_depth--;
+                cpu->halted = true;
+                cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
+                return IVORY_ERR_DOUBLE_FAULT;
+            }
+            cpu->last_fault_vma = (uint32_t)pull_apply_arg.q.pointer;
+            pull_apply_arg.q.cdr_code = IVORY_CDR_NEXT;
         }
     }
 
@@ -652,7 +678,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
         }
     } else if (trap == IVORY_TRAP_PULL_APPLY_ARGS) {
         if (ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, microstate)) != IVORY_OK ||
-            ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, fault_vma)) != IVORY_OK) {
+            ivory_cpu_push(cpu, pull_apply_arg) != IVORY_OK) {
             trap_depth--;
             cpu->halted = true;
             cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
