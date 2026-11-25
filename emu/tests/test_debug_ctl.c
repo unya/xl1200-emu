@@ -284,7 +284,68 @@ int main(void) {
     ASSERT_TRUE(strstr(resp, "OK dump-panel path=") != NULL && file_exists(ppm_path),
                 "dump-panel did not create PPM");
 
-    /* 11. quit sets quit_requested cleanly */
+    /* 11. Halted CPU post-mortem inspection: inspect/dump succeed, run cmds cleanly error */
+    cpu->halted = true;
+    cpu->last_status = IVORY_HALTED;
+    srv.paused = false;
+    board->console.cpu_halted = true;
+    board->console.cpu_paused = false;
+    uint64_t halted_instr = cpu->instr_count;
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "state", resp, sizeof(resp)),
+                "halted state failed");
+    ASSERT_TRUE(strstr(resp, "OK state paused=false halted=true ") != NULL,
+                "halted state did not report halted=true");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "regs", resp, sizeof(resp)),
+                "halted regs failed");
+    ASSERT_TRUE(strstr(resp, "OK regs") != NULL, "halted regs missing OK regs");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "bt 8", resp, sizeof(resp)),
+                "halted bt failed");
+    ASSERT_TRUE(strstr(resp, "OK bt frames=") != NULL, "halted bt missing OK bt");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "hw", resp, sizeof(resp)),
+                "halted hw failed");
+    ASSERT_TRUE(strstr(resp, "OK hw") != NULL && strstr(resp, "dmac0_mode=") != NULL,
+                "halted hw missing expected fields");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "mem 0xF8007162 2", resp, sizeof(resp)),
+                "halted mem failed");
+    ASSERT_TRUE(strstr(resp, "OK mem vma=0xF8007162 count=2") != NULL,
+                "halted mem missing OK mem");
+
+    snprintf(cmd_buf, sizeof(cmd_buf), "dump-panel %s", ppm_path);
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, cmd_buf, resp, sizeof(resp)),
+                "halted dump-panel failed");
+    ASSERT_TRUE(strstr(resp, "OK dump-panel path=") != NULL && file_exists(ppm_path),
+                "halted dump-panel failed to write PPM");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "cont", resp, sizeof(resp)),
+                "halted cont recv failed");
+    ASSERT_TRUE(strstr(resp, "ERR cont cpu is halted") != NULL, "halted cont must error");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "step 1", resp, sizeof(resp)),
+                "halted step recv failed");
+    ASSERT_TRUE(strstr(resp, "ERR step cpu is halted") != NULL, "halted step must error");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "sample 10", resp, sizeof(resp)),
+                "halted sample recv failed");
+    ASSERT_TRUE(strstr(resp, "ERR sample cpu is halted") != NULL, "halted sample must error");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "key Space", resp, sizeof(resp)),
+                "halted key recv failed");
+    ASSERT_TRUE(strstr(resp, "ERR key cpu is halted") != NULL, "halted key must error");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "type hi", resp, sizeof(resp)),
+                "halted type recv failed");
+    ASSERT_TRUE(strstr(resp, "ERR type cpu is halted") != NULL, "halted type must error");
+
+    ASSERT_TRUE(cpu->halted && !srv.paused && !board->console.cpu_paused &&
+                cpu->instr_count == halted_instr,
+                "halted inspection mutated halt/pause state or instr_count");
+
+    /* 12. quit sets quit_requested cleanly */
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "quit", resp, sizeof(resp)),
                 "quit failed");
     ASSERT_TRUE(strstr(resp, "OK quit") != NULL && srv.quit_requested &&

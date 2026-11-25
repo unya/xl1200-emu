@@ -981,35 +981,70 @@ int main(int argc, char **argv) {
                                               cfg.max_steps, cfg.break_vma, cfg.has_break,
                                               sdl_opened, NULL);
         } else {
+            bool halt_announced = false;
+            IvoryStatus halt_status = IVORY_OK;
+
             while (!g_stop_requested && !board->console.quit_requested && !dbg.quit_requested) {
                 if (dbg.active) {
                     (void)debug_ctl_poll(&dbg, cpu, board, mem, sdl_opened);
                     if (g_stop_requested || board->console.quit_requested || dbg.quit_requested) {
                         break;
                     }
-                    if (dbg.paused) {
-                        board->console.cpu_halted = cpu->halted;
-                        board->console.cpu_paused = true;
-                        if (sdl_opened) {
-                            sdl_console_poll_events(&board->console);
-                            sdl_console_present(&board->console, mem);
-                        }
-                        (void)debug_ctl_wait_fds(&dbg, 16);
-                        continue;
-                    }
                 }
-                if (cpu->halted) {
-                    break;
+                if (cpu->halted || halt_announced || (int)run_status < 0) {
+                    if (!dbg.active) {
+                        break;
+                    }
+                    if (!halt_announced) {
+                        halt_status = ((int)run_status < 0) ? run_status : IVORY_HALTED;
+                        cpu->halted = true;
+                        dbg.paused = false;
+                        board->console.cpu_halted = true;
+                        board->console.cpu_paused = false;
+                        printf("\n[HALTED] status=%d (%s) pc=%s:0x%08X leds=0x%08X — debug socket remains active at %s (close window, Ctrl-C, or 'xl1200-ctl.sh quit' to exit)\n",
+                               (int)halt_status, debug_ctl_status_name(halt_status),
+                               pc_phase_name(cpu), (uint32_t)cpu->pc.q.pointer,
+                               board->leds, dbg.sock_path);
+                        fflush(stdout);
+                        halt_announced = true;
+                    }
+                    board->console.cpu_halted = cpu->halted;
+                    board->console.cpu_paused = false;
+                    if (sdl_opened) {
+                        sdl_console_poll_events(&board->console);
+                        sdl_console_present(&board->console, mem);
+                    }
+                    (void)debug_ctl_wait_fds(&dbg, 16);
+                    continue;
+                }
+                if (dbg.active && dbg.paused) {
+                    board->console.cpu_halted = cpu->halted;
+                    board->console.cpu_paused = true;
+                    if (sdl_opened) {
+                        sdl_console_poll_events(&board->console);
+                        sdl_console_present(&board->console, mem);
+                    }
+                    (void)debug_ctl_wait_fds(&dbg, 16);
+                    continue;
                 }
                 run_status = debug_ctl_run_budget(cpu, board, mem, dbg.active ? &dbg : NULL,
                                                   MAIN_CONTINUOUS_SLICE, cfg.break_vma, cfg.has_break,
                                                   sdl_opened, NULL);
-                if (g_stop_requested || (int)run_status < 0 || run_status == IVORY_HALTED) {
+                if (g_stop_requested) {
                     break;
+                }
+                if ((int)run_status < 0 || run_status == IVORY_HALTED || cpu->halted) {
+                    if (!dbg.active) {
+                        break;
+                    }
+                    continue;
                 }
                 if (cfg.has_break && (uint32_t)cpu->pc.q.pointer == cfg.break_vma) {
                     break;
                 }
+            }
+            if (halt_announced) {
+                run_status = halt_status;
             }
         }
         print_final_state(cpu, board, mem, run_status);
@@ -1029,7 +1064,7 @@ int main(int argc, char **argv) {
 
     if (cfg.dump_panel_ppm_path) {
         board->console.cpu_halted = cpu->halted;
-        board->console.cpu_paused = dbg.active ? dbg.paused : false;
+        board->console.cpu_paused = (dbg.active && !cpu->halted) ? dbg.paused : false;
         IvoryStatus st = debug_ctl_dump_panel_ppm(cfg.dump_panel_ppm_path, &board->console,
                                                   mem, !puppet_active);
         if (st != IVORY_OK) {

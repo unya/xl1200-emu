@@ -556,6 +556,9 @@ static int cmp_sample_desc(const void *a, const void *b) {
 static bool handle_cmd_sample(int fd, DebugCtlServer *srv, IvoryCpu *cpu,
                               MerlinBoard *board, const IvoryMem *mem,
                               bool sdl_opened, const char *rest) {
+    if (cpu->halted) {
+        return send_fmt(fd, "ERR sample cpu is halted\n");
+    }
     uint64_t n_samples = UINT64_C(20000);
     if (*rest != '\0') {
         if (!parse_u64_base(rest, 0, &n_samples) || n_samples == 0U) {
@@ -989,12 +992,21 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "pause") == 0) {
-        srv->paused = true;
-        board->console.cpu_paused = true;
+        if (!cpu->halted) {
+            srv->paused = true;
+            board->console.cpu_paused = true;
+        } else {
+            srv->paused = false;
+            board->console.cpu_halted = true;
+            board->console.cpu_paused = false;
+        }
         return send_state_reply(fd, "pause", srv, cpu, board, mem);
     }
 
     if (strcmp(line, "cont") == 0 || strcmp(line, "resume") == 0) {
+        if (cpu->halted) {
+            return send_fmt(fd, "ERR cont cpu is halted\n");
+        }
         srv->paused = false;
         srv->break_hit = false;
         board->console.cpu_paused = false;
@@ -1002,6 +1014,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "step") == 0) {
+        if (cpu->halted) {
+            return send_fmt(fd, "ERR step cpu is halted\n");
+        }
         uint64_t n = 1U;
         if (*rest != '\0' && (!parse_u64_base(rest, 0, &n) || n == 0U)) {
             return send_fmt(fd, "ERR step invalid count '%s'\n", rest);
@@ -1023,9 +1038,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
                 break;
             }
         }
-        srv->paused = true;
+        srv->paused = !cpu->halted;
         board->console.cpu_halted = cpu->halted;
-        board->console.cpu_paused = true;
+        board->console.cpu_paused = !cpu->halted;
         if (sdl_opened) {
             sdl_console_present(&board->console, mem);
         }
@@ -1125,6 +1140,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "key") == 0) {
+        if (cpu->halted) {
+            return send_fmt(fd, "ERR key cpu is halted\n");
+        }
         if (srv->paused) {
             return send_fmt(fd, "ERR key emulator is paused\n");
         }
@@ -1146,6 +1164,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "type") == 0) {
+        if (cpu->halted) {
+            return send_fmt(fd, "ERR type cpu is halted\n");
+        }
         if (srv->paused) {
             return send_fmt(fd, "ERR type emulator is paused\n");
         }
@@ -1216,7 +1237,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
             return send_fmt(fd, "ERR dump-panel requires a path\n");
         }
         board->console.cpu_halted = cpu->halted;
-        board->console.cpu_paused = srv->paused;
+        board->console.cpu_paused = cpu->halted ? false : srv->paused;
         IvoryStatus st = debug_ctl_dump_panel_ppm(rest, &board->console, mem, false);
         if (st != IVORY_OK) {
             return send_fmt(fd, "ERR dump-panel path=%s status=%d (%s)\n",
