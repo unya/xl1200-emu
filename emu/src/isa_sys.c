@@ -129,7 +129,6 @@ static bool sys_is_pointer_type(IvoryDataType dtp) {
     case DTP_SPARE_POINTER_2:
     case DTP_BOUND_LOCATION:
     case DTP_LOGIC_VARIABLE:
-    case DTP_GC_FORWARD:
     case DTP_EVEN_PC:
     case DTP_ODD_PC:
     case DTP_CALL_COMPILED_EVEN:

@@ -1345,6 +1345,49 @@ static void test_verifier_regressions(void) {
         assert(ivory_cpu_pop(&cpu, &pv) == IVORY_OK);
         assert(pv.q.data_type == DTP_FIXNUM && pv.q.pointer == UINT32_C(0xFACE0000) + (j - 1U));
     }
+
+    /* 13. %clear-map-cache on IVORY_REG_MAP_CACHE_CONTROL (#o026) & DTP_GC_FORWARD non-pointer (#317) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001FA0));
+    uint32_t mc_inv = g_stub_map_cache_invalidations;
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_MAP_CACHE_CONTROL,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U)) == IVORY_OK);
+    assert(g_stub_map_cache_invalidations == mc_inv);
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_MAP_CACHE_CONTROL,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    assert(g_stub_map_cache_invalidations == mc_inv + 1U);
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_MAP_CACHE_CONTROL,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U)) == IVORY_OK);
+    assert(g_stub_map_cache_invalidations == mc_inv + 1U);
+
+    /* DTP_GC_FORWARD pointing into Zone 0 oldspace must NOT test true for EPHEMERALP or OP1-OLDSPACEP */
+    cpu.ephemeral_oldspace = UINT32_C(0xFFFFFFFF); /* half=1 levels are oldspace -> 0x04000010 is oldspace */
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_GC_FORWARD, UINT32_C(0x04000010))) == IVORY_OK);
+    hw.raw = hw_enc(OP_EPHEMERALP, IVORY_ADDR_SP, 0U);
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+    IvoryWord eph_res;
+    assert(ivory_cpu_pop(&cpu, &eph_res) == IVORY_OK);
+    assert(eph_res.q.data_type == DTP_NIL);
+
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0x04000010))) == IVORY_OK);
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+    assert(ivory_cpu_pop(&cpu, &eph_res) == IVORY_OK);
+    assert(eph_res.q.data_type == DTP_SYMBOL);
+
+    /* BLOCK_1_READ_TEST with OP1-OLDSPACEP (condition 026): false for DTP_GC_FORWARD, true for DTP_LOCATIVE */
+    g_ram[0x3900] = ivory_make_word(IVORY_CDR_NEXT, DTP_GC_FORWARD, UINT32_C(0x04000010));
+    g_ram[0x3901] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0x04000010));
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_BAR_1,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8003900))) == IVORY_OK);
+    cpu.alu_ctrl.raw = 0U;
+    cpu.alu_ctrl.bits.condition = 026U; /* OP1-OLDSPACEP */
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, UINT32_C(0xF8001FC0))) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    hw.raw = hw_imm10(OP_BLOCK_1_READ_TEST, (uint16_t)(IVORY_MEM_RAW_READ << 6));
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001FA0)); /* did NOT branch for DTP_GC_FORWARD */
+
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001FC0)); /* DID branch for DTP_LOCATIVE in oldspace */
 }
 
 static void test_pre_trap_atomicity(void) {

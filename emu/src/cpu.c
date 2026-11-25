@@ -471,7 +471,12 @@ IvoryStatus ivory_cpu_write_internal_reg(IvoryCpu *cpu, uint16_t reg_no, IvoryWo
     case 0023U: cpu->preempt_reg = (uint32_t)val.q.pointer & 0x03U; break;
     case 0024U: cpu->icache_ctrl = (uint32_t)val.q.pointer; break;
     case 0025U: cpu->prefetcher_ctrl = (uint32_t)val.q.pointer; break;
-    case 0026U: cpu->map_cache_ctrl = (uint32_t)val.q.pointer; break;
+    case 0026U:
+        cpu->map_cache_ctrl = (uint32_t)val.q.pointer;
+        if (cpu->mem && (cpu->map_cache_ctrl & 1U) == 0U) {
+            ivory_mem_invalidate_map_cache(cpu->mem);
+        }
+        break;
     case 0027U: cpu->memory_ctrl = (uint32_t)val.q.pointer; break;
     case 0032U:
         if (cpu->mem) {

@@ -425,6 +425,50 @@ static void test_pht_rehash_map_cache_and_faults(void) {
     assert(ivory_mem_cycle_read(&cpu, fault_vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
     assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_PAGE_FAULT_REQUEST && g_last_fault_vma == fault_vma);
 
+    /*
+     * Regression (#318): Stale Map Cache transport_trap refresh via ivory_mem_invalidate_map_cache.
+     * Cache page with transport_trap=0 -> oldspace DTP_LOCATIVE read succeeds; then set
+     * PHT1.transport_trap=1 in RAM + invalidate map cache -> reload fires IVORY_TRAP_TRANSPORT.
+     */
+    uint32_t tt_vma = 0x14002010U;
+    uint32_t tt_vpn = tt_vma >> 8;
+    uint32_t tt_ppn = 0x0024U;
+    uint32_t tt_pma = (tt_ppn << 8) | (tt_vma & 0xFFU);
+    uint32_t tt_b = ivory_pht_hash(tt_vma) & bucket_mask;
+    write_pht_slot(&mem, pht_pma, tt_b, 0U, tt_vpn, 0U, false, true, tt_ppn, false, false, false, 0U);
+    cpu.zone_oldspace = (1U << 6); /* Zone 6 condemned as oldspace */
+    IvoryWord old_loc = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, (6U << 27) | 0x44U);
+    assert(ivory_mem_raw_write_pma(&mem, tt_pma, old_loc) == IVORY_OK);
+
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, tt_vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+    assert(out.raw == old_loc.raw && g_trap_calls == 0U);
+
+    /* Update PHT1.transport_trap = 1 in RAM and flush Map Cache (%clear-map-cache) */
+    write_pht_slot(&mem, pht_pma, tt_b, 0U, tt_vpn, 0U, false, true, tt_ppn, false, false, true, 0U);
+    ivory_mem_invalidate_map_cache(&mem);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, tt_vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_TRANSPORT && g_last_fault_vma == tt_vma);
+
+    /*
+     * Regression (#318): DTP_GC_FORWARD is excluded from pointer types (I-Machine Spec p. 27),
+     * so writing DTP_GC_FORWARD pointing into Zone 0 must NOT set PHT1.ephemeral_reference bits.
+     */
+    uint32_t gc_vma = 0x1C003020U;
+    uint32_t gc_vpn = gc_vma >> 8;
+    uint32_t gc_ppn = 0x0025U;
+    uint32_t gc_b = ivory_pht_hash(gc_vma) & bucket_mask;
+    write_pht_slot(&mem, pht_pma, gc_b, 0U, gc_vpn, 0U, false, true, gc_ppn, false, false, false, 0U);
+    IvoryWord gc_fwd_zone0 = ivory_make_word(IVORY_CDR_NEXT, DTP_GC_FORWARD, 0x03000100U); /* Zone 0 group 3 */
+    assert(ivory_mem_cycle_write(&cpu, gc_vma, DTP_LOCATIVE, IVORY_MEM_RAW_READ, gc_fwd_zone0, NULL) == IVORY_OK);
+    IvoryWord gc_pht1;
+    assert(ivory_mem_raw_read_pma(&mem, pht_pma + gc_b + 1U, &gc_pht1) == IVORY_OK);
+    chk.pht1.raw = gc_pht1.raw;
+    assert(chk.pht1.bits.modified == 1U);
+    assert(chk.pht1.bits.ephemeral_reference == 0U);
+    assert(mem.map_cache[gc_vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)].ephemeral_ref == 0U);
+
     ivory_mem_destroy(&mem);
     printf("PASS: test_pht_rehash_map_cache_and_faults\n");
 }
