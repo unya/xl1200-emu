@@ -1,13 +1,16 @@
 /*
- * main.c — Symbolics XL1200 Hardware Emulator CLI Entry Point
+ * main.c — Symbolics XL1200 Hardware Emulator CLI & SDL3 Execution Loop
  */
 
 #include "ivory_emu.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define SDL_FRAME_SLICE_STEPS UINT64_C(5000)
 
 typedef struct EmuCliConfig {
     const char *rom_path;
@@ -34,6 +37,26 @@ static void print_usage(const char *prog) {
             "  --break <hex_vma> Break at VMA (hex, e.g. 0xF8007162)\n"
             "  -h, --help        Show this help message\n",
             prog);
+}
+
+static const char *status_name(IvoryStatus st) {
+    switch (st) {
+    case IVORY_OK:                       return "OK";
+    case IVORY_HALTED:                   return "HALTED";
+    case IVORY_TRAP_TAKEN:               return "TRAP_TAKEN";
+    case IVORY_ERR_UNIMPLEMENTED_OPCODE: return "ERR_UNIMPLEMENTED_OPCODE";
+    case IVORY_ERR_ILLEGAL_INSTRUCTION:  return "ERR_ILLEGAL_INSTRUCTION";
+    case IVORY_ERR_BUS_FAULT:            return "ERR_BUS_FAULT";
+    case IVORY_ERR_STACK_OVERFLOW:       return "ERR_STACK_OVERFLOW";
+    case IVORY_ERR_STACK_UNDERFLOW:      return "ERR_STACK_UNDERFLOW";
+    case IVORY_ERR_INVALID_ARG:          return "ERR_INVALID_ARG";
+    case IVORY_ERR_IO:                   return "ERR_IO";
+    case IVORY_ERR_BAD_FORMAT:           return "ERR_BAD_FORMAT";
+    case IVORY_ERR_BAD_CHECKSUM:         return "ERR_BAD_CHECKSUM";
+    case IVORY_ERR_OOM:                  return "ERR_OOM";
+    case IVORY_ERR_DOUBLE_FAULT:         return "ERR_DOUBLE_FAULT";
+    default:                             return "UNKNOWN";
+    }
 }
 
 static bool parse_u64(const char *s, int base, uint64_t *out) {
@@ -126,6 +149,36 @@ static void print_ifep_summary(const char *label, const char *path, const IfepIm
     }
 }
 
+static void print_final_state(const IvoryCpu *cpu, const MerlinBoard *board, IvoryStatus status) {
+    const char *phase = (cpu->pc.q.data_type == DTP_EVEN_PC) ? "EVEN" :
+                        (cpu->pc.q.data_type == DTP_ODD_PC)  ? "ODD"  : "OTHER";
+    printf("\n=== XL1200 Final State ===\n");
+    printf("  status      = %d (%s)\n", (int)status, status_name(status));
+    printf("  instr_count = %" PRIu64 " (cycles=%" PRIu64 ")\n",
+           cpu->instr_count, cpu->cycle_count);
+    printf("  PC          = %s:0x%08X  CONT = 0x%08X\n",
+           phase, (uint32_t)cpu->pc.q.pointer, (uint32_t)cpu->continuation.q.pointer);
+    printf("  FP          = 0x%08X  LP = 0x%08X  SP = 0x%08X\n",
+           (uint32_t)cpu->fp.q.pointer,
+           (uint32_t)cpu->lp.q.pointer,
+           (uint32_t)cpu->sp.q.pointer);
+    printf("  CR          = 0x%08X (trap_mode=%u arg_size=%u caller_sz=%u disp=%u cs=%u)\n",
+           cpu->cr.raw,
+           (unsigned)cpu->cr.bits.trap_mode,
+           (unsigned)cpu->cr.bits.argument_size,
+           (unsigned)cpu->cr.bits.caller_frame_size,
+           (unsigned)cpu->cr.bits.value_disposition,
+           (unsigned)cpu->cr.bits.call_started);
+    printf("  leds        = 0x%08X  vram_dirty = %s\n",
+           board->leds, board->console.vram_dirty ? "true" : "false");
+    printf("  last_status = %d (%s)  last_trap = 0o%04o  last_fault_vma = 0x%08X\n",
+           (int)cpu->last_status, status_name(cpu->last_status),
+           (unsigned)cpu->last_trap, cpu->last_fault_vma);
+    if (cpu->error_msg[0] != '\0') {
+        printf("  error_msg   = %s\n", cpu->error_msg);
+    }
+}
+
 int main(int argc, char **argv) {
     EmuCliConfig cfg;
     bool show_help = false;
@@ -145,45 +198,159 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    IfepImage rom_img;
-    bool has_rom = false;
-    if (cfg.rom_path) {
-        IvoryStatus st = ifep_load_file(cfg.rom_path, &rom_img);
-        if (st != IVORY_OK) {
-            fprintf(stderr, "error: failed to load ROM '%s' (status %d)\n", cfg.rom_path, (int)st);
-            return 1;
-        }
-        has_rom = true;
-        print_ifep_summary("ROM", cfg.rom_path, &rom_img);
-    }
-
-    IfepImage kernel_img;
-    bool has_kernel = false;
-    if (cfg.kernel_path) {
-        IvoryStatus st = ifep_load_file(cfg.kernel_path, &kernel_img);
-        if (st != IVORY_OK) {
-            fprintf(stderr, "error: failed to load kernel '%s' (status %d)\n",
-                    cfg.kernel_path, (int)st);
-            if (has_rom) {
-                ifep_free(&rom_img);
-            }
-            return 1;
-        }
-        has_kernel = true;
-        print_ifep_summary("Kernel", cfg.kernel_path, &kernel_img);
-    }
-
-    if (has_rom) {
-        ifep_free(&rom_img);
-    }
-    if (has_kernel) {
-        ifep_free(&kernel_img);
-    }
-
-    if (cfg.has_steps || cfg.has_break || cfg.disk_path || cfg.trace) {
-        fprintf(stderr, "error: CPU/board execution not yet linked (Wave 1 scaffold)\n");
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(*board));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(*mem));
+    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(*cpu));
+    if (!board || !mem || !cpu) {
+        fprintf(stderr, "error: out of memory allocating emulator state\n");
+        free(cpu);
+        free(mem);
+        free(board);
         return 1;
     }
 
-    return 0;
+    int exit_code = 0;
+    bool mem_ready = false;
+    bool sdl_opened = false;
+
+    merlin_init(board, cfg.headless);
+
+    if (cfg.disk_path) {
+        IvoryStatus st = scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_path, false);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to attach SCSI disk '%s' (status %d: %s)\n",
+                    cfg.disk_path, (int)st, status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+
+    {
+        IvoryStatus st = ivory_mem_init(mem, IVORY_EMU_DEFAULT_RAM_WORDS, board);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: ivory_mem_init failed (status %d: %s)\n",
+                    (int)st, status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+        mem_ready = true;
+    }
+
+    ivory_boot_comm_init_xl1200(mem);
+
+    uint32_t entry_vma = 0U;
+    bool have_entry = false;
+
+    if (cfg.rom_path) {
+        IfepImage rom_img;
+        IvoryStatus st = ifep_load_file(cfg.rom_path, &rom_img);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to load ROM '%s' (status %d: %s)\n",
+                    cfg.rom_path, (int)st, status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+        print_ifep_summary("ROM", cfg.rom_path, &rom_img);
+        st = ifep_install(&rom_img, mem);
+        entry_vma = rom_img.entry_vma;
+        have_entry = true;
+        ifep_free(&rom_img);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to install ROM '%s' (status %d: %s)\n",
+                    cfg.rom_path, (int)st, status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+
+    if (cfg.kernel_path) {
+        IfepImage kernel_img;
+        IvoryStatus st = ifep_load_file(cfg.kernel_path, &kernel_img);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to load kernel '%s' (status %d: %s)\n",
+                    cfg.kernel_path, (int)st, status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+        print_ifep_summary("Kernel", cfg.kernel_path, &kernel_img);
+        st = ifep_install(&kernel_img, mem);
+        if (!have_entry) {
+            entry_vma = kernel_img.entry_vma;
+            have_entry = true;
+        }
+        ifep_free(&kernel_img);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to install kernel '%s' (status %d: %s)\n",
+                    cfg.kernel_path, (int)st, status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+
+    ivory_cpu_init(cpu, mem);
+    ivory_cpu_reset(cpu, entry_vma);
+    cpu->trace_enabled = cfg.trace;
+
+    IvoryStatus run_status = IVORY_OK;
+
+    if (!cfg.headless) {
+        IvoryStatus st = sdl_console_open(&board->console, "Symbolics XL1200 — Ivory Rev 4");
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: sdl_console_open failed (status %d: %s)\n",
+                    (int)st, status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+        sdl_opened = true;
+
+        uint64_t remaining = cfg.has_steps ? cfg.max_steps : 0U;
+        while (!board->console.quit_requested && !cpu->halted) {
+            if (cfg.has_steps && remaining == 0U) {
+                break;
+            }
+            uint64_t slice = SDL_FRAME_SLICE_STEPS;
+            if (cfg.has_steps && remaining < slice) {
+                slice = remaining;
+            }
+
+            uint64_t before = cpu->instr_count;
+            run_status = ivory_cpu_run(cpu, slice, cfg.break_vma, cfg.has_break);
+            uint64_t executed = cpu->instr_count - before;
+            if (cfg.has_steps) {
+                remaining = (executed >= remaining) ? 0U : (remaining - executed);
+            }
+
+            sdl_console_poll_events(&board->console);
+            sdl_console_present(&board->console, mem);
+
+            if (run_status != IVORY_OK) {
+                break;
+            }
+            if (cfg.has_break && (uint32_t)cpu->pc.q.pointer == cfg.break_vma) {
+                break;
+            }
+        }
+    } else {
+        run_status = ivory_cpu_run(cpu, cfg.has_steps ? cfg.max_steps : 0U,
+                                   cfg.break_vma, cfg.has_break);
+    }
+
+    print_final_state(cpu, board, run_status);
+
+    if ((int)run_status < 0) {
+        exit_code = 1;
+    }
+
+cleanup:
+    if (sdl_opened) {
+        sdl_console_close(&board->console);
+    }
+    scsi_wd33c93_detach_all(&board->scsi);
+    if (mem_ready) {
+        ivory_mem_destroy(mem);
+    }
+    free(cpu);
+    free(mem);
+    free(board);
+    return exit_code;
 }

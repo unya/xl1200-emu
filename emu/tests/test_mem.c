@@ -1,0 +1,530 @@
+/*
+ * test_mem.c — Unit tests for emu/src/mem.c
+ *
+ * Tests memory lifecycle, physical routing, Boot Communication Area,
+ * PHT hash/rehash, map cache, stack cache shadowing, GC barriers,
+ * and all 13 Table-13 memory cycles.
+ */
+
+#include "ivory_emu.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+/* ========================================================================== *
+ * Local Test Stubs (ONLY inside test_mem.c)                                  *
+ * ========================================================================== */
+
+static uint32_t g_mmio_read_calls = 0;
+static uint32_t g_mmio_write_calls = 0;
+static uint32_t g_last_mmio_pma = 0;
+static IvoryWord g_last_mmio_val = { 0 };
+static IvoryWord g_mmio_ret_val = { 0 };
+
+static uint32_t g_trap_calls = 0;
+static IvoryTrapVector g_last_trap = 0;
+static uint32_t g_last_fault_vma = 0;
+static uint32_t g_last_microstate = 0;
+static bool g_last_post_trap = false;
+
+static void reset_stubs(void) {
+    g_mmio_read_calls = 0;
+    g_mmio_write_calls = 0;
+    g_last_mmio_pma = 0;
+    g_last_mmio_val.raw = 0;
+    g_mmio_ret_val = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x12345678U);
+
+    g_trap_calls = 0;
+    g_last_trap = (IvoryTrapVector)0;
+    g_last_fault_vma = 0;
+    g_last_microstate = 0;
+    g_last_post_trap = false;
+}
+
+IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
+    (void)board;
+    g_mmio_read_calls++;
+    g_last_mmio_pma = pma;
+    *out = g_mmio_ret_val;
+    return IVORY_OK;
+}
+
+IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
+    (void)board;
+    g_mmio_write_calls++;
+    g_last_mmio_pma = pma;
+    g_last_mmio_val = val;
+    return IVORY_OK;
+}
+
+IvoryStatus ivory_cpu_take_trap(IvoryCpu *cpu, IvoryTrapVector trap,
+                                uint32_t fault_vma, uint32_t microstate, bool post_trap) {
+    (void)cpu;
+    g_trap_calls++;
+    g_last_trap = trap;
+    g_last_fault_vma = fault_vma;
+    g_last_microstate = microstate;
+    g_last_post_trap = post_trap;
+    return IVORY_TRAP_TAKEN;
+}
+
+/* ========================================================================== *
+ * Test Helpers                                                               *
+ * ========================================================================== */
+
+static void setup_env(IvoryMem *mem, MerlinBoard *board, IvoryCpu *cpu) {
+    reset_stubs();
+    memset(board, 0, sizeof(*board));
+    assert(ivory_mem_init(mem, IVORY_EMU_DEFAULT_RAM_WORDS, board) == IVORY_OK);
+    memset(cpu, 0, sizeof(*cpu));
+    cpu->mem = mem;
+}
+
+static void init_test_pht(IvoryCpu *cpu, uint32_t pht_pma, uint32_t num_buckets) {
+    assert((num_buckets & (num_buckets - 1U)) == 0U);
+    uint32_t total_entries = num_buckets * 4U;
+    IvoryPhtEntry e;
+    e.pht0.raw = 0;
+    e.pht0.bits.vpn = IVORY_PHT_INVALID_VPN;
+    e.pht0.bits.fault_request = 1U;
+    e.pht0.bits.data_type = DTP_FIXNUM;
+    e.pht0.bits.end_collision_chain = 1U;
+    e.pht1.raw = 0;
+    e.pht1.bits.data_type = DTP_FIXNUM;
+
+    for (uint32_t i = 0; i < total_entries; i++) {
+        assert(ivory_mem_raw_write_pma(cpu->mem, pht_pma + i * 2U,
+                                       (IvoryWord){ .raw = e.pht0.raw }) == IVORY_OK);
+        assert(ivory_mem_raw_write_pma(cpu->mem, pht_pma + i * 2U + 1U,
+                                       (IvoryWord){ .raw = e.pht1.raw }) == IVORY_OK);
+    }
+
+    cpu->scratchpad[IVORY_REG_PHT_BASE - 01000] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_PHYSICAL_ADDRESS, pht_pma);
+    /* Include high software flags in <31:28> like Genera storage.lisp does */
+    cpu->scratchpad[IVORY_REG_PHT_MASK - 01000] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+                        UINT32_C(0xF0000000) | ((num_buckets - 1U) << 3));
+    cpu->scratchpad[IVORY_REG_COUNT_MAP_RELOADS - 01000] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+}
+
+static uint32_t make_pht1_raw(uint32_t ppn, bool modified, bool write_protect,
+                              bool cache_inhibit, bool transport_trap, uint8_t eph_ref) {
+    IvoryPhtEntry e;
+    e.pht1.raw = 0;
+    e.pht1.bits.ppn = ppn;
+    e.pht1.bits.modified = modified ? 1U : 0U;
+    e.pht1.bits.write_protect = write_protect ? 1U : 0U;
+    e.pht1.bits.cache_inhibit = cache_inhibit ? 1U : 0U;
+    e.pht1.bits.transport_trap = transport_trap ? 1U : 0U;
+    e.pht1.bits.ephemeral_reference = eph_ref & 0x0FU;
+    return (uint32_t)e.pht1.raw;
+}
+
+static void write_pht_slot(IvoryMem *mem, uint32_t pht_pma, uint32_t bucket_off,
+                           uint32_t slot, uint32_t vpn, uint32_t age, bool fault_req,
+                           bool end_chain, uint32_t ppn, bool modified, bool write_protect,
+                           bool transport_trap, uint8_t eph_ref) {
+    IvoryPhtEntry e;
+    e.pht0.raw = 0;
+    e.pht0.bits.age = age & 0x0FU;
+    e.pht0.bits.fault_request = fault_req ? 1U : 0U;
+    e.pht0.bits.vpn = vpn;
+    e.pht0.bits.data_type = DTP_FIXNUM;
+    e.pht0.bits.end_collision_chain = end_chain ? 1U : 0U;
+
+    e.pht1.raw = 0;
+    e.pht1.bits.ppn = ppn;
+    e.pht1.bits.modified = modified ? 1U : 0U;
+    e.pht1.bits.write_protect = write_protect ? 1U : 0U;
+    e.pht1.bits.transport_trap = transport_trap ? 1U : 0U;
+    e.pht1.bits.ephemeral_reference = eph_ref & 0x0FU;
+    e.pht1.bits.data_type = DTP_FIXNUM;
+
+    uint32_t pma = pht_pma + bucket_off + slot * 2U;
+    assert(ivory_mem_raw_write_pma(mem, pma, (IvoryWord){ .raw = e.pht0.raw }) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(mem, pma + 1U, (IvoryWord){ .raw = e.pht1.raw }) == IVORY_OK);
+}
+
+/* ========================================================================== *
+ * Tests                                                                      *
+ * ========================================================================== */
+
+static void test_lifecycle_and_physical_routing(void) {
+    IvoryMem mem;
+    MerlinBoard board;
+    memset(&board, 0, sizeof(board));
+    reset_stubs();
+
+    assert(ivory_mem_init(&mem, 0U, &board) == IVORY_OK);
+    assert(mem.ram_words == IVORY_EMU_DEFAULT_RAM_WORDS);
+    assert(mem.vram_words == IVORY_EMU_VRAM_WORDS);
+    assert(mem.boot_prom_words == IVORY_EMU_BOOT_PROM_WORDS);
+    assert(mem.scsi_io_buf == mem.io_sram + 0x5000U);
+
+    /* Verify XL1200 Boot Communication Area words */
+    assert(mem.boot_comm[0x01].q.data_type == DTP_FIXNUM && mem.boot_comm[0x01].q.pointer == 0x209U);
+    assert(mem.boot_comm[0x02].q.data_type == DTP_LOCATIVE && mem.boot_comm[0x02].q.pointer == 0xF8008000U);
+    assert(mem.boot_comm[0x03].q.data_type == DTP_FIXNUM && mem.boot_comm[0x03].q.pointer == 0x1000U);
+    assert(mem.boot_comm[0x07].q.data_type == DTP_LOCATIVE && mem.boot_comm[0x07].q.pointer == 0xF8040940U);
+    assert(mem.boot_comm[0x0A].q.data_type == DTP_FIXNUM && mem.boot_comm[0x0A].q.pointer == 330U);
+
+    /* DRAM read/write & out-of-bounds */
+    IvoryWord w = ivory_make_word(IVORY_CDR_NORMAL, DTP_LIST, 0x12345678U);
+    IvoryWord out = { 0 };
+    assert(ivory_mem_raw_write_pma(&mem, 0x00000000U, w) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, 0x007FFFFFU, w) == IVORY_OK);
+    assert(ivory_mem_raw_read_pma(&mem, 0x007FFFFFU, &out) == IVORY_OK);
+    assert(out.raw == w.raw);
+    assert(ivory_mem_raw_read_pma(&mem, 0x00800000U, &out) == IVORY_ERR_BUS_FAULT);
+    assert(ivory_mem_raw_write_pma(&mem, 0x00800000U, w) == IVORY_ERR_BUS_FAULT);
+
+    /* Boot PROM is readable, not writable via PMA */
+    mem.boot_prom[0x40] = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0xF8007162U);
+    assert(ivory_mem_raw_read_pma(&mem, IVORY_RESET_VECTOR_PMA, &out) == IVORY_OK);
+    assert(out.q.pointer == 0xF8007162U);
+    assert(ivory_mem_raw_write_pma(&mem, IVORY_RESET_VECTOR_PMA, w) == IVORY_ERR_BUS_FAULT);
+
+    /* boot_comm via PMA */
+    assert(ivory_mem_raw_read_pma(&mem, IVORY_BOOT_COMM_AREA_PMA + 1U, &out) == IVORY_OK);
+    assert(out.q.pointer == 0x209U);
+    assert(ivory_mem_raw_write_pma(&mem, IVORY_BOOT_COMM_AREA_PMA + 4U, w) == IVORY_OK);
+    assert(mem.boot_comm[4].raw == w.raw);
+
+    /* IO SRAM & scsi_io_buf */
+    assert(ivory_mem_raw_write_pma(&mem, MERLIN_SCSI_IO_BUF_BASE_PMA + 3U, w) == IVORY_OK);
+    assert(mem.scsi_io_buf[3].raw == w.raw);
+    assert(ivory_mem_raw_read_pma(&mem, MERLIN_SCSI_IO_BUF_BASE_PMA + 3U, &out) == IVORY_OK);
+    assert(out.raw == w.raw);
+
+    /* VRAM sets vram_dirty */
+    assert(!board.console.vram_dirty);
+    assert(ivory_mem_raw_write_pma(&mem, MERLIN_VRAM_BASE_PMA + 10U, w) == IVORY_OK);
+    assert(board.console.vram_dirty);
+    assert(ivory_mem_raw_read_pma(&mem, MERLIN_VRAM_BASE_PMA + 10U, &out) == IVORY_OK);
+    assert(out.raw == w.raw);
+
+    /* Board 1 (0x50000000..0x5FFFFFFF) returns IVORY_ERR_BUS_FAULT directly */
+    assert(ivory_mem_raw_read_pma(&mem, MERLIN_IO_BOARD1_BASE_PMA, &out) == IVORY_ERR_BUS_FAULT);
+    assert(ivory_mem_raw_read_pma(&mem, 0x50004200U, &out) == IVORY_ERR_BUS_FAULT);
+    assert(ivory_mem_raw_write_pma(&mem, 0x5FFFFFFFU, w) == IVORY_ERR_BUS_FAULT);
+    assert(g_mmio_read_calls == 0U && g_mmio_write_calls == 0U);
+
+    /* Merlin-II MMIO routing */
+    assert(ivory_mem_raw_read_pma(&mem, MERLIN_NVRAM_BASE_PMA + 1U, &out) == IVORY_OK);
+    assert(g_mmio_read_calls == 1U && g_last_mmio_pma == MERLIN_NVRAM_BASE_PMA + 1U);
+    assert(ivory_mem_raw_write_pma(&mem, MERLIN_LEDS_PMA, w) == IVORY_OK);
+    assert(g_mmio_write_calls == 1U && g_last_mmio_pma == MERLIN_LEDS_PMA && g_last_mmio_val.raw == w.raw);
+    assert(ivory_mem_raw_read_pma(&mem, MERLIN_SCSI_CTRL_PMA, &out) == IVORY_OK);
+    assert(g_mmio_read_calls == 2U && g_last_mmio_pma == MERLIN_SCSI_CTRL_PMA);
+    assert(ivory_mem_raw_read_pma(&mem, MERLIN_VIC068_BASE_PMA, &out) == IVORY_OK);
+    assert(g_mmio_read_calls == 3U && g_last_mmio_pma == MERLIN_VIC068_BASE_PMA);
+
+    /* Reset clears RAM/VRAM/IO SRAM, re-inits boot_comm, preserves Boot PROM */
+    ivory_mem_reset(&mem);
+    assert(mem.ram[0x007FFFFFU].raw == 0U);
+    assert(mem.vram[10].raw == 0U);
+    assert(mem.scsi_io_buf[3].raw == 0U);
+    assert(mem.boot_comm[4].raw == 0U);
+    assert(mem.boot_comm[1].q.pointer == 0x209U);
+    assert(ivory_mem_raw_read_pma(&mem, IVORY_RESET_VECTOR_PMA, &out) == IVORY_OK);
+    assert(out.q.pointer == 0xF8007162U);
+
+    ivory_mem_destroy(&mem);
+    printf("PASS: test_lifecycle_and_physical_routing\n");
+}
+
+static void test_zone31_dtp_phys_and_stack_cache(void) {
+    IvoryMem mem;
+    MerlinBoard board;
+    IvoryCpu cpu;
+    setup_env(&mem, &board, &cpu);
+
+    /* Zone 31 VMA=PMA bypasses PHT and strips top 5 bits */
+    uint32_t vma_z31 = 0xF8001234U;
+    IvoryWord val = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 42U);
+    assert(ivory_mem_cycle_write(&cpu, vma_z31, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE, val, NULL) == IVORY_OK);
+    assert(mem.ram[0x00001234U].q.pointer == 42U);
+
+    /* Even if zone_oldspace is all 1s, Zone 31 must NOT take transport trap */
+    cpu.zone_oldspace = 0xFFFFFFFFU;
+    cpu.ephemeral_oldspace = 0U;
+    IvoryWord ptr_to_zone1 = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x08001000U);
+    assert(ivory_mem_raw_write_pma(&mem, 0x00001235U, ptr_to_zone1) == IVORY_OK);
+    IvoryWord out = { 0 };
+    assert(ivory_mem_cycle_read(&cpu, 0xF8001235U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+    assert(out.raw == ptr_to_zone1.raw);
+    assert(g_trap_calls == 0U);
+
+    /* DTP_PHYSICAL_ADDRESS uses full 32-bit PMA (no Zone 31 truncation, bypasses stack cache) */
+    cpu.stack_cache_lower_bound = 0xF8008000U;
+    cpu.stack_cache_overflow_limit = 0xF8008070U;
+    cpu.stack_cache[0x40005010U & 0x7FU] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 999U);
+    IvoryWord sram_val = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 777U);
+    assert(ivory_mem_cycle_write(&cpu, 0x40005010U, DTP_PHYSICAL_ADDRESS,
+                                 IVORY_MEM_RAW_READ, sram_val, NULL) == IVORY_OK);
+    assert(mem.scsi_io_buf[0x10].raw == sram_val.raw);
+    assert(ivory_mem_cycle_read(&cpu, 0x40005010U, DTP_PHYSICAL_ADDRESS,
+                                IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+    assert(out.raw == sram_val.raw);
+
+    /* DTP_PHYSICAL_ADDRESS to Board 1 -> bus error trap #o5124 */
+    assert(ivory_mem_cycle_read(&cpu, 0x50004200U, DTP_PHYSICAL_ADDRESS,
+                                IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_MEMORY_BUS_ERROR);
+    assert(g_last_fault_vma == 0x50004200U);
+
+    /* Stack cache shadowing for normal VMA */
+    cpu.stack_cache[0xF8008010U & 0x7FU] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 555U);
+    assert(ivory_mem_cycle_read(&cpu, 0xF8008010U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+    assert(out.q.pointer == 555U);
+    /* Write through updates both stack_cache and RAM */
+    IvoryWord w2 = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 888U);
+    assert(ivory_mem_cycle_write(&cpu, 0xF8008010U, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE, w2, NULL) == IVORY_OK);
+    assert(cpu.stack_cache[0xF8008010U & 0x7FU].q.pointer == 888U);
+    assert(mem.ram[0x00008010U].q.pointer == 888U);
+
+    ivory_mem_destroy(&mem);
+    printf("PASS: test_zone31_dtp_phys_and_stack_cache\n");
+}
+
+static void test_pht_rehash_map_cache_and_faults(void) {
+    IvoryMem mem;
+    MerlinBoard board;
+    IvoryCpu cpu;
+    setup_env(&mem, &board, &cpu);
+
+    uint32_t pht_pma = 0x00050000U;
+    uint32_t num_buckets = 16U;
+    init_test_pht(&cpu, pht_pma, num_buckets);
+    uint32_t bucket_mask = (num_buckets - 1U) << 3;
+
+    /* Put a page in Zone 2 via PHT rehash (bucket 0 full with end_chain=0, entry in rehash bucket) */
+    uint32_t vma = 0x10002345U;
+    uint32_t vpn = vma >> 8;
+    uint32_t ppn = 0x0012U; /* PMA 0x001245 */
+    uint32_t b0 = ivory_pht_hash(vma) & bucket_mask;
+    uint32_t b1 = (ivory_pht_rehash_next(vpn) << 3) & bucket_mask;
+
+    /* Fill b0 with dummy entries and clear end_collision_chain on slot 3 */
+    for (uint32_t s = 0; s < 4U; s++) {
+        write_pht_slot(&mem, pht_pma, b0, s, vpn + 100U + s, 0U, false, false, 0x20U + s, false, false, false, 0U);
+    }
+    /* Place target entry in b1 slot 2 with non-zero age=5 */
+    write_pht_slot(&mem, pht_pma, b1, 2U, vpn, 5U, false, true, ppn, false, false, false, 0U);
+
+    /* Put data at physical address (ppn << 8) | 0x45 */
+    uint32_t target_pma = (ppn << 8) | (vma & 0xFFU);
+    assert(ivory_mem_raw_write_pma(&mem, target_pma,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xCAFEU)) == IVORY_OK);
+
+    IvoryWord out = { 0 };
+    assert(ivory_mem_cycle_read(&cpu, vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+    assert(out.q.pointer == 0xCAFEU);
+    assert(cpu.scratchpad[IVORY_REG_COUNT_MAP_RELOADS - 01000].q.pointer == 1U);
+
+    /* Verify PHT0 age was cleared to 0 */
+    IvoryWord pht0_after;
+    assert(ivory_mem_raw_read_pma(&mem, pht_pma + b1 + 4U, &pht0_after) == IVORY_OK);
+    IvoryPhtEntry chk;
+    chk.pht0.raw = pht0_after.raw;
+    assert(chk.pht0.bits.age == 0U);
+
+    /* Map cache hit does not increment reload counter */
+    assert(ivory_mem_cycle_read(&cpu, vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+    assert(cpu.scratchpad[IVORY_REG_COUNT_MAP_RELOADS - 01000].q.pointer == 1U);
+
+    /* Write barrier: writing a Zone 0 ephemeral group 2 pointer updates modified=1 and eph_ref bit 2 */
+    IvoryWord eph_ptr = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x02000100U); /* group = (0x02000100 >> 24)&3 = 2 */
+    assert(ivory_mem_cycle_write(&cpu, vma, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE, eph_ptr, NULL) == IVORY_OK);
+    IvoryWord pht1_after;
+    assert(ivory_mem_raw_read_pma(&mem, pht_pma + b1 + 5U, &pht1_after) == IVORY_OK);
+    chk.pht1.raw = pht1_after.raw;
+    assert(chk.pht1.bits.modified == 1U);
+    assert((chk.pht1.bits.ephemeral_reference & (1U << 2)) != 0U);
+
+    /* load_map_entry only_if_matching vs unconditional & invalidate */
+    ivory_mem_load_map_entry(&mem, 0x18000000U, make_pht1_raw(0x30U, false, true, false, false, 0U), true);
+    assert(!mem.map_cache[(0x18000000U >> 8) & 1023U].valid);
+
+    ivory_mem_load_map_entry(&mem, 0x18000000U, make_pht1_raw(0x30U, false, true, false, false, 0U), false);
+    assert(mem.map_cache[(0x18000000U >> 8) & 1023U].valid);
+
+    /* Write-protected page triggers #o5122 */
+    reset_stubs();
+    assert(ivory_mem_cycle_write(&cpu, 0x18000005U, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE, eph_ptr, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_PAGE_WRITE_FAULT && g_last_fault_vma == 0x18000005U);
+
+    /* Invalidate single entry and test PHT miss -> #o5120 */
+    ivory_mem_invalidate_map_entry(&mem, 0x18000000U);
+    assert(!mem.map_cache[(0x18000000U >> 8) & 1023U].valid);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, 0x18000005U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_PAGE_NOT_RESIDENT && g_last_fault_vma == 0x18000005U);
+
+    /* Fault-request=1 -> #o5121 */
+    uint32_t fault_vma = 0x20001000U;
+    uint32_t fb = ivory_pht_hash(fault_vma) & bucket_mask;
+    write_pht_slot(&mem, pht_pma, fb, 0U, fault_vma >> 8, 0U, true, true, 0x40U, false, false, false, 0U);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, fault_vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_PAGE_FAULT_REQUEST && g_last_fault_vma == fault_vma);
+
+    ivory_mem_destroy(&mem);
+    printf("PASS: test_pht_rehash_map_cache_and_faults\n");
+}
+
+static void test_table13_memory_cycles(void) {
+    IvoryMem mem;
+    MerlinBoard board;
+    IvoryCpu cpu;
+    setup_env(&mem, &board, &cpu);
+
+    /* Use Zone 1 (0x08000000..) mapped via Map Cache to RAM PPNs 0x10..0x1F so transport_trap works */
+    uint32_t vma_base = 0x08001000U;
+    uint32_t ppn_base = 0x0010U;
+    uint32_t pma_base = ppn_base << 8;
+    ivory_mem_load_map_entry(&mem, vma_base,
+                             make_pht1_raw(ppn_base, false, false, false, true, 0U), false);
+
+    /* Chain: +0(OneQForward->+1) -> +1(ElemFwd->+2) -> +2(HeaderFwd->+3) -> +3(EVCP->+4) -> +4(Fixnum 100, CDR_NORMAL) */
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 0U, ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, vma_base + 1U)) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 1U, ivory_make_word(IVORY_CDR_NIL, DTP_ELEMENT_FORWARD, vma_base + 2U)) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 2U, ivory_make_word(IVORY_CDR_JUMP, DTP_HEADER_FORWARD, vma_base + 3U)) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 3U, ivory_make_word(IVORY_CDR_NIL, DTP_EXTERNAL_VALUE_CELL_POINTER, vma_base + 4U)) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 4U, ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 100U)) == IVORY_OK);
+
+    IvoryWord out = { 0 };
+    uint32_t resolved = 0U;
+
+    /* 1. DATA_READ follows full chain */
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 0U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, &resolved) == IVORY_OK);
+    assert(out.q.data_type == DTP_FIXNUM && out.q.pointer == 100U && resolved == vma_base + 4U);
+
+    /* 2. DATA_WRITE follows full chain and PRESERVES CDR_NORMAL at +4 */
+    IvoryWord new_val = ivory_make_word(IVORY_CDR_NEXT, DTP_CHARACTER, 'A');
+    assert(ivory_mem_cycle_write(&cpu, vma_base + 0U, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE, new_val, &resolved) == IVORY_OK);
+    assert(resolved == vma_base + 4U);
+    assert(mem.ram[pma_base + 4U].q.data_type == DTP_CHARACTER);
+    assert(mem.ram[pma_base + 4U].q.pointer == 'A');
+    assert(mem.ram[pma_base + 4U].q.cdr_code == IVORY_CDR_NORMAL);
+
+    /* 3. BIND_READ stops at EVCP (+3), does NOT follow it */
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 0U, DTP_LOCATIVE, IVORY_MEM_BIND_READ, &out, &resolved) == IVORY_OK);
+    assert(out.q.data_type == DTP_EXTERNAL_VALUE_CELL_POINTER && resolved == vma_base + 3U);
+
+    /* 4. BIND_WRITE stops at EVCP (+3) and preserves its CDR_NIL */
+    assert(ivory_mem_cycle_write(&cpu, vma_base + 0U, DTP_LOCATIVE, IVORY_MEM_BIND_WRITE,
+                                 ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 99U), &resolved) == IVORY_OK);
+    assert(resolved == vma_base + 3U);
+    assert(mem.ram[pma_base + 3U].q.data_type == DTP_FIXNUM && mem.ram[pma_base + 3U].q.pointer == 99U);
+    assert(mem.ram[pma_base + 3U].q.cdr_code == IVORY_CDR_NIL);
+
+    /* 5. CDR_READ follows EFWD/HFWD, stops at 1FWD (+0) */
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 0U, DTP_LOCATIVE, IVORY_MEM_CDR_READ, &out, &resolved) == IVORY_OK);
+    assert(resolved == vma_base + 0U && out.q.cdr_code == IVORY_CDR_NEXT);
+    /* Starting at +1 (EFWD -> +2 HFWD -> +3 CDR_NIL) */
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 1U, DTP_LOCATIVE, IVORY_MEM_CDR_READ, &out, &resolved) == IVORY_OK);
+    assert(resolved == vma_base + 3U && out.q.cdr_code == IVORY_CDR_NIL);
+
+    /* 6. Monitor forward: BIND_READ traps #o5112; BIND_READ_NO_MONITOR & BIND_WRITE_NO_MONITOR follow */
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 10U, ivory_make_word(IVORY_CDR_NEXT, DTP_MONITOR_FORWARD, vma_base + 11U)) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 11U, ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 55U)) == IVORY_OK);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 10U, DTP_LOCATIVE, IVORY_MEM_BIND_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_MONITOR);
+
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 10U, DTP_LOCATIVE, IVORY_MEM_BIND_READ_NO_MONITOR, &out, &resolved) == IVORY_OK);
+    assert(resolved == vma_base + 11U && out.q.pointer == 55U);
+
+    assert(ivory_mem_cycle_write(&cpu, vma_base + 10U, DTP_LOCATIVE, IVORY_MEM_BIND_WRITE_NO_MONITOR,
+                                 ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 77U), &resolved) == IVORY_OK);
+    assert(resolved == vma_base + 11U);
+    assert(mem.ram[pma_base + 11U].q.pointer == 77U);
+    assert(mem.ram[pma_base + 11U].q.cdr_code == IVORY_CDR_JUMP);
+
+    /* 7. HEADER_READ & STRUCTURE_OFFSET */
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 20U, ivory_make_word(IVORY_CDR_NEXT, DTP_HEADER_FORWARD, vma_base + 21U)) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 21U, ivory_make_word(IVORY_CDR_NIL, DTP_HEADER_I, 0x123U)) == IVORY_OK);
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 20U, DTP_LOCATIVE, IVORY_MEM_HEADER_READ, &out, &resolved) == IVORY_OK);
+    assert(resolved == vma_base + 21U && out.q.data_type == DTP_HEADER_I);
+
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 11U, DTP_LOCATIVE, IVORY_MEM_HEADER_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 20U, DTP_LOCATIVE, IVORY_MEM_STRUCTURE_OFFSET, &out, &resolved) == IVORY_OK);
+    assert(resolved == vma_base + 21U && out.q.data_type == DTP_HEADER_I);
+
+    /* 8. DTP_NULL traps on DATA_READ, allowed on DATA_WRITE / BIND_READ */
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 30U, ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, vma_base + 30U)) == IVORY_OK);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 30U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 30U, DTP_LOCATIVE, IVORY_MEM_BIND_READ, &out, NULL) == IVORY_OK);
+    assert(out.q.data_type == DTP_NULL);
+    assert(ivory_mem_cycle_write(&cpu, vma_base + 30U, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE,
+                                 ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U), NULL) == IVORY_OK);
+
+    /* 9. GC_FORWARD traps on SCAVENGE/GC_COPY/DATA_READ, ok on RAW_READ */
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 40U, ivory_make_word(IVORY_CDR_NEXT, DTP_GC_FORWARD, 0x20000000U)) == IVORY_OK);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 40U, DTP_LOCATIVE, IVORY_MEM_SCAVENGE, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 40U, DTP_LOCATIVE, IVORY_MEM_GC_COPY, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 40U, DTP_LOCATIVE, IVORY_MEM_RAW_READ, &out, NULL) == IVORY_OK);
+    assert(out.q.data_type == DTP_GC_FORWARD);
+
+    /* 10. Transport trap (#o5106) on oldspace zone and ephemeral half-level */
+    cpu.zone_oldspace = (1U << 5); /* Zone 5 oldspace */
+    cpu.ephemeral_oldspace = (1U << 3); /* Ephemeral level 3 upper half (bit 26=1) is oldspace */
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 50U,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, (5U << 27) | 0x10U)) == IVORY_OK);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 50U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_TRANSPORT);
+
+    /* Ephemeral level 3 upper half -> transport trap on SCAVENGE */
+    uint32_t eph_old_addr = (1U << 26) | (3U << 21) | 0x20U;
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 51U,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_SYMBOL, eph_old_addr)) == IVORY_OK);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 51U, DTP_LOCATIVE, IVORY_MEM_SCAVENGE, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_TRANSPORT);
+    /* GC_COPY must NOT trigger transport trap */
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 51U, DTP_LOCATIVE, IVORY_MEM_GC_COPY, &out, NULL) == IVORY_OK);
+
+    /* Ephemeral level 3 lower half -> newspace -> NO transport trap */
+    uint32_t eph_new_addr = (0U << 26) | (3U << 21) | 0x20U;
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 52U,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_SYMBOL, eph_new_addr)) == IVORY_OK);
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 52U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+
+    /* 11. RAW_TRANSLATE returns DTP_PHYSICAL_ADDRESS without reading MMIO */
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 52U, DTP_LOCATIVE, IVORY_MEM_RAW_TRANSLATE, &out, NULL) == IVORY_OK);
+    assert(out.q.data_type == DTP_PHYSICAL_ADDRESS && out.q.pointer == pma_base + 52U);
+
+    /* 12. Indirection cycle limit -> #o5100 */
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 60U,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, vma_base + 60U)) == IVORY_OK);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 60U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+
+    ivory_mem_destroy(&mem);
+    printf("PASS: test_table13_memory_cycles\n");
+}
+
+int main(void) {
+    test_lifecycle_and_physical_routing();
+    test_zone31_dtp_phys_and_stack_cache();
+    test_pht_rehash_map_cache_and_faults();
+    test_table13_memory_cycles();
+    printf("ALL MEM TESTS PASSED\n");
+    return 0;
+}

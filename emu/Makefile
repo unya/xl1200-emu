@@ -1,6 +1,6 @@
 CC ?= gcc
 CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -Iinclude
-LDFLAGS :=
+LDFLAGS := -lm
 
 SDL3_CFLAGS := $(shell pkg-config --cflags sdl3 2>/dev/null)
 SDL3_LIBS := $(shell pkg-config --libs sdl3 2>/dev/null)
@@ -13,10 +13,6 @@ TEST_DIR := tests
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
 
-# Automatically pick up all emulator library modules in src/ (excluding main.c).
-# Expected Wave 2 modules:
-#   mem.c, cpu.c, isa_stack.c, isa_arith.c, isa_lisp.c, isa_call.c, isa_sys.c,
-#   merlin.c, nvram_mk48t02.c, scsi_wd33c93.c, console_hw.c, sdl_console.c
 ALL_SRCS := $(sort $(wildcard $(SRC_DIR)/*.c))
 LIB_SRCS := $(filter-out $(SRC_DIR)/main.c,$(ALL_SRCS))
 LIB_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(LIB_SRCS))
@@ -24,8 +20,13 @@ MAIN_OBJ := $(OBJ_DIR)/main.o
 
 TARGET := $(BUILD_DIR)/ivory-xl1200
 
-TEST_SRCS := $(sort $(wildcard $(TEST_DIR)/test_*.c))
-TEST_BINS := $(patsubst $(TEST_DIR)/%.c,$(BUILD_DIR)/%,$(TEST_SRCS))
+TEST_BINS := \
+	$(BUILD_DIR)/test_loader \
+	$(BUILD_DIR)/test_mem \
+	$(BUILD_DIR)/test_cpu_core \
+	$(BUILD_DIR)/test_isa_ops \
+	$(BUILD_DIR)/test_merlin \
+	$(BUILD_DIR)/test_console
 
 .PHONY: all test clean
 
@@ -37,8 +38,23 @@ $(TARGET): $(MAIN_OBJ) $(LIB_OBJS) | $(BUILD_DIR)
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c include/ivory_emu.h include/ivory_hw.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BUILD_DIR)/test_%: $(TEST_DIR)/test_%.c $(LIB_OBJS) include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $< $(LIB_OBJS) $(LDFLAGS)
+$(BUILD_DIR)/test_loader: $(TEST_DIR)/test_loader.c $(OBJ_DIR)/loader.o include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_loader.c $(OBJ_DIR)/loader.o -lm
+
+$(BUILD_DIR)/test_mem: $(TEST_DIR)/test_mem.c $(OBJ_DIR)/mem.o include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(OBJ_DIR)/mem.o -lm
+
+$(BUILD_DIR)/test_cpu_core: $(TEST_DIR)/test_cpu_core.c $(OBJ_DIR)/cpu.o $(OBJ_DIR)/isa_call.o $(OBJ_DIR)/isa_sys.o include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(OBJ_DIR)/cpu.o $(OBJ_DIR)/isa_call.o $(OBJ_DIR)/isa_sys.o -lm
+
+$(BUILD_DIR)/test_isa_ops: $(TEST_DIR)/test_isa_ops.c $(OBJ_DIR)/isa_stack.o $(OBJ_DIR)/isa_arith.o $(OBJ_DIR)/isa_lisp.o include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_isa_ops.c $(OBJ_DIR)/isa_stack.o $(OBJ_DIR)/isa_arith.o $(OBJ_DIR)/isa_lisp.o -lm
+
+$(BUILD_DIR)/test_merlin: $(TEST_DIR)/test_merlin.c $(OBJ_DIR)/merlin.o $(OBJ_DIR)/nvram_mk48t02.o $(OBJ_DIR)/scsi_wd33c93.o include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_merlin.c $(OBJ_DIR)/merlin.o $(OBJ_DIR)/nvram_mk48t02.o $(OBJ_DIR)/scsi_wd33c93.o -lm
+
+$(BUILD_DIR)/test_console: $(TEST_DIR)/test_console.c $(OBJ_DIR)/console_hw.o $(OBJ_DIR)/sdl_console.o include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_console.c $(OBJ_DIR)/console_hw.o $(OBJ_DIR)/sdl_console.o $(LDFLAGS)
 
 $(BUILD_DIR) $(OBJ_DIR):
 	mkdir -p $@

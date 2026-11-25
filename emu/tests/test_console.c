@@ -1,0 +1,209 @@
+/*
+ * test_console.c — Unit Tests for XL1200 Console HW, DUSCC, DMAC, Video & Headless SDL3
+ */
+
+#include "ivory_emu.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint8_t polled_duscc_read(Xl1200Console *con, uint8_t reg) {
+    console_hw_write(con, MERLIN_DUSCC_READ_PMA + (uint32_t)reg, 0U);
+    return (uint8_t)(console_hw_read(con, MERLIN_DUSCC_WRITE_PMA) & 0xFFU);
+}
+
+static void polled_duscc_write(Xl1200Console *con, uint8_t reg, uint8_t val) {
+    console_hw_write(con, MERLIN_DUSCC_WRITE_PMA + (uint32_t)reg, (uint32_t)val);
+    (void)console_hw_read(con, MERLIN_DUSCC_WRITE_PMA);
+}
+
+static uint8_t polled_dmac_read(Xl1200Console *con, uint8_t reg) {
+    console_hw_write(con, MERLIN_DMAC_READ_PMA + (uint32_t)reg, 0U);
+    return (uint8_t)(console_hw_read(con, MERLIN_DUSCC_WRITE_PMA) & 0xFFU);
+}
+
+static void polled_dmac_write(Xl1200Console *con, uint8_t reg, uint8_t val) {
+    console_hw_write(con, MERLIN_DMAC_WRITE_PMA + (uint32_t)reg, (uint32_t)val);
+    (void)console_hw_read(con, MERLIN_DUSCC_WRITE_PMA);
+}
+
+static void test_duscc_polled_rw_and_channels(void) {
+    Xl1200Console con;
+    console_hw_init(&con, true);
+
+    /* Initial GSR (0x1B) must report TXRDY-A (bit 1) and TXRDY-B (bit 5) ready. */
+    uint8_t gsr = polled_duscc_read(&con, 0x1BU);
+    assert((gsr & 0x22U) == 0x22U);
+    assert(con.duscc_poll_ready);
+
+    /* Channel A (bit<5>=0) vs Channel B (bit<5>=1) independent registers (CMR1 = 0x00). */
+    polled_duscc_write(&con, 0x00U, 0xA5U);
+    polled_duscc_write(&con, 0x20U, 0x5AU);
+    assert(polled_duscc_read(&con, 0x00U) == 0xA5U);
+    assert(polled_duscc_read(&con, 0x20U) == 0x5AU);
+
+    /* Direct read at MERLIN_DUSCC_READ_PMA + reg matches polled read. */
+    assert(console_hw_read(&con, MERLIN_DUSCC_READ_PMA + 0x00U) == 0xA5U);
+    assert(console_hw_read(&con, MERLIN_DUSCC_READ_PMA + 0x20U) == 0x5AU);
+
+    /* Shared IVR (0x1E) visible via IVRM (0x3E). */
+    polled_duscc_write(&con, 0x1EU, 0x4CU);
+    assert(polled_duscc_read(&con, 0x3EU) == 0x4CU);
+
+    /* Serial control register active-low reset (<7>=0) resets DUSCC & DMAC. */
+    console_hw_write(&con, MERLIN_SERIAL_CTRL_PMA, 0x0040U); /* bit 7 = 0 */
+    assert(polled_duscc_read(&con, 0x00U) == 0x00U);
+    assert(polled_duscc_read(&con, 0x20U) == 0x00U);
+    assert((polled_duscc_read(&con, 0x1BU) & 0x22U) == 0x22U);
+
+    printf("PASS: test_duscc_polled_rw_and_channels\n");
+}
+
+static void test_dmac_8237_latching(void) {
+    Xl1200Console con;
+    console_hw_init(&con, true);
+
+    /* Master clear masks all 4 channels. */
+    polled_dmac_write(&con, 0x0DU, 0x00U);
+    assert(con.dmac_regs[0x0FU] == 0x0FU);
+    assert(!con.dmac_flipflop);
+
+    /* Clear byte pointer, then write 16-bit base addr for Ch.1 (reg 0x02): 0x8420. */
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x02U, 0x20U);
+    polled_dmac_write(&con, 0x02U, 0x84U);
+    assert(con.dmac_ch_addr[1] == 0x8420U);
+
+    /* Read back 16-bit base addr via clear-bp + two polled reads. */
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    uint8_t lo = polled_dmac_read(&con, 0x02U);
+    uint8_t hi = polled_dmac_read(&con, 0x02U);
+    assert(lo == 0x20U && hi == 0x84U);
+
+    /* Write 16-bit count for Ch.2 (reg 0x05): 0x1234. */
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x05U, 0x34U);
+    polled_dmac_write(&con, 0x05U, 0x12U);
+    assert(con.dmac_ch_count[2] == 0x1234U);
+
+    /* Single channel mask set/clear (0x0A) and mode register (0x0B). */
+    polled_dmac_write(&con, 0x0AU, 0x01U); /* clear mask on ch 1 */
+    assert((con.dmac_regs[0x0FU] & 0x02U) == 0U);
+    polled_dmac_write(&con, 0x0AU, 0x05U); /* set mask on ch 1 */
+    assert((con.dmac_regs[0x0FU] & 0x02U) == 0x02U);
+    polled_dmac_write(&con, 0x0BU, 0x49U);
+    assert(con.dmac_regs[0x0BU] == 0x49U);
+
+    printf("PASS: test_dmac_8237_latching\n");
+}
+
+static void test_video_ctrl_and_raster_vpos(void) {
+    Xl1200Console con;
+    console_hw_init(&con, true);
+
+    assert(console_hw_read(&con, MERLIN_VIDEO_CTRL_PMA) == 0x02U); /* enable=1, bow=0 */
+    assert(!con.speaker_bit);
+
+    /* Set WOB (<0>=1), enable (<1>=1), black (<2>=1), audio (<3>=1). */
+    console_hw_write(&con, MERLIN_VIDEO_CTRL_PMA, 0x0FU);
+    assert(console_hw_read(&con, MERLIN_VIDEO_CTRL_PMA) == 0x0FU);
+    assert(con.speaker_bit);
+    assert(con.vram_dirty);
+
+    /* Toggle audio off. */
+    console_hw_write(&con, MERLIN_VIDEO_CTRL_PMA, 0x02U);
+    assert(!con.speaker_bit);
+
+    /* Vertical raster position toggles cleanly across <9:0> so retrace loops exit. */
+    uint32_t v0 = console_hw_read(&con, MERLIN_VIDEO_VPOS_PMA) & 0x3FFU;
+    uint32_t v1 = console_hw_read(&con, MERLIN_VIDEO_VPOS_PMA) & 0x3FFU;
+    uint32_t v2 = console_hw_read(&con, MERLIN_VIDEO_VPOS_PMA) & 0x3FFU;
+    assert(v0 == 0U);
+    assert(v1 != 0U);
+    assert(v2 == 0U);
+
+    printf("PASS: test_video_ctrl_and_raster_vpos\n");
+}
+
+static void test_slb_packets_and_irq(void) {
+    Xl1200Console con;
+    console_hw_init(&con, true);
+    assert(!con.irq_pending);
+
+    /* Key down, key up, all-keys-up 16-bit SLB packets. */
+    console_hw_push_key(&con, 0x4010U); /* %TYPE-KEY-DOWN (4), key 0x10 */
+    console_hw_push_key(&con, 0x5010U); /* %TYPE-KEY-UP (5), key 0x10 */
+    console_hw_push_key(&con, 0x2000U); /* %TYPE-ALL-KEYS-UP (2), shifts=0 */
+    assert(con.irq_pending);
+    assert(con.kbd_head == 3U);
+    assert(con.kbd_tail == 0U);
+    assert(con.kbd_queue[0] == 0x4010U);
+    assert(con.kbd_queue[1] == 0x5010U);
+    assert(con.kbd_queue[2] == 0x2000U);
+
+    /* GSR RXRDY-A bit (0x01) reflects queued input. */
+    assert((polled_duscc_read(&con, 0x1BU) & 0x01U) == 0x01U);
+
+    /* Clear IRQ via serial control bit <6> active-low. */
+    console_hw_write(&con, MERLIN_SERIAL_CTRL_PMA, 0x0080U);
+    assert(!con.irq_pending);
+
+    /* Mouse button press (Left=bit 0 -> bit-reversed <10:8> = 0b100 = 4) + motion (+1, -1). */
+    console_hw_push_mouse(&con, 1, -1, 0x01U);
+    assert(con.irq_pending);
+    assert(con.mouse_buttons == 0x01U);
+    assert(con.mouse_dx == 1);
+    assert(con.mouse_dy == -1);
+    assert(con.kbd_head == 5U);
+
+    uint16_t sw_pkt = con.kbd_queue[3];
+    assert(((sw_pkt >> 12) & 0x07U) == 0U);   /* %TYPE-MOUSE-SWITCH */
+    assert(((sw_pkt >> 8) & 0x07U) == 0x04U); /* bit-reversed Left=0x01 -> 0x04 */
+
+    uint16_t mv_pkt = con.kbd_queue[4];
+    assert(((mv_pkt >> 12) & 0x07U) == 1U);   /* %TYPE-MOUSE-MOVE */
+    assert(((mv_pkt >> 10) & 0x03U) == 1U);   /* dx = +1 -> 1 */
+    assert(((mv_pkt >> 8) & 0x03U) == 2U);    /* dy = -1 -> 2 */
+
+    printf("PASS: test_slb_packets_and_irq\n");
+}
+
+static void test_sdl_headless_lifecycle(void) {
+    Xl1200Console con;
+    console_hw_init(&con, true);
+
+    IvoryMem mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.vram_words = IVORY_EMU_VRAM_WORDS;
+    mem.vram = (IvoryWord *)calloc(mem.vram_words, sizeof(IvoryWord));
+    assert(mem.vram != NULL);
+
+    /* Headless open/present/poll/close must be safe no-ops without SDL init. */
+    assert(sdl_console_open(&con, "XL1200 Headless Test") == IVORY_OK);
+    assert(con.sdl_handle == NULL);
+    sdl_console_present(&con, &mem);
+    sdl_console_poll_events(&con);
+    assert(!con.quit_requested);
+    sdl_console_close(&con);
+
+    /* Invalid NULL argument check. */
+    assert(sdl_console_open(NULL, "bad") == IVORY_ERR_INVALID_ARG);
+    sdl_console_present(NULL, &mem);
+    sdl_console_poll_events(NULL);
+    sdl_console_close(NULL);
+
+    free(mem.vram);
+    printf("PASS: test_sdl_headless_lifecycle\n");
+}
+
+int main(void) {
+    test_duscc_polled_rw_and_channels();
+    test_dmac_8237_latching();
+    test_video_ctrl_and_raster_vpos();
+    test_slb_packets_and_irq();
+    test_sdl_headless_lifecycle();
+    printf("ALL CONSOLE TESTS PASSED\n");
+    return 0;
+}
