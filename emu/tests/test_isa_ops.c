@@ -28,6 +28,8 @@ static IvoryTrapVector g_last_trap = 0;
 static uint32_t        g_last_fault_vma = 0;
 static uint32_t        g_last_microstate = 0;
 static bool            g_last_post_trap = false;
+static uint32_t        g_last_num_extra_args = 0;
+static IvoryWord       g_last_extra_args[4];
 
 static int g_tests_run = 0;
 static int g_tests_failed = 0;
@@ -79,6 +81,8 @@ static void trap_reset(void) {
     g_last_fault_vma = 0;
     g_last_microstate = 0;
     g_last_post_trap = false;
+    g_last_num_extra_args = 0;
+    memset(g_last_extra_args, 0, sizeof(g_last_extra_args));
 }
 
 static void cpu_init_test(IvoryCpu *cpu) {
@@ -124,15 +128,25 @@ IvoryWord ivory_cpu_tos(const IvoryCpu *cpu) {
     return mem_get(cpu->sp.q.pointer);
 }
 
-IvoryStatus ivory_cpu_take_trap(IvoryCpu *cpu, IvoryTrapVector trap,
-                                uint32_t fault_vma, uint32_t microstate, bool post_trap) {
+IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
+                                     uint32_t fault_vma, uint32_t microstate, bool post_trap,
+                                     const IvoryWord *extra_args, uint32_t num_extra_args) {
     (void)cpu;
     g_trap_fired = true;
     g_last_trap = trap;
     g_last_fault_vma = fault_vma;
     g_last_microstate = microstate;
     g_last_post_trap = post_trap;
+    g_last_num_extra_args = num_extra_args;
+    for (uint32_t i = 0U; i < num_extra_args && i < 4U; i++) {
+        g_last_extra_args[i] = extra_args[i];
+    }
     return TEST_TRAP_STATUS;
+}
+
+IvoryStatus ivory_cpu_take_trap(IvoryCpu *cpu, IvoryTrapVector trap,
+                                uint32_t fault_vma, uint32_t microstate, bool post_trap) {
+    return ivory_cpu_take_trap_args(cpu, trap, fault_vma, microstate, post_trap, NULL, 0U);
 }
 
 static uint32_t follow_forwarding(uint32_t vma, IvoryMemCycle cycle, IvoryWord *out_word) {
@@ -639,6 +653,30 @@ static void test_branches_and_loops(void) {
     CHECK(ivory_isa_exec_stack(&cpu,
                                make_immed10_instr(OP_LOOP_INCREMENT_TOS_LESS_THAN, -2)) == IVORY_OK);
     CHECK(cpu.pc.q.pointer == 0xF8003F35U && cpu.pc.q.data_type == DTP_EVEN_PC);
+
+    /* Post-trap extra_args regression for LOOP_DECREMENT_TOS & LOOP_INCREMENT_TOS_LESS_THAN */
+    cpu_init_test(&cpu);
+    uint32_t sp_base = cpu.sp.q.pointer;
+    ivory_cpu_push(&cpu, TEST_FIX(INT32_MIN));
+    CHECK(ivory_isa_exec_stack(&cpu, make_immed10_instr(OP_LOOP_DECREMENT_TOS, -2)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_post_trap);
+    CHECK(g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_LOOP_DECREMENT_TOS));
+    CHECK(g_last_num_extra_args == 1U);
+    CHECK_WORD_EQ(g_last_extra_args[0], TEST_FIX(INT32_MIN));
+    CHECK(cpu.sp.q.pointer == sp_base); /* popped off caller stack, passed via extra_args */
+
+    cpu_init_test(&cpu);
+    sp_base = cpu.sp.q.pointer;
+    ivory_cpu_push(&cpu, TEST_FIX(10));
+    ivory_cpu_push(&cpu, TEST_FIX(INT32_MAX));
+    CHECK(ivory_isa_exec_stack(&cpu,
+                               make_immed10_instr(OP_LOOP_INCREMENT_TOS_LESS_THAN, -2)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_post_trap);
+    CHECK(g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_LOOP_INCREMENT_TOS_LESS_THAN));
+    CHECK(g_last_num_extra_args == 2U);
+    CHECK_WORD_EQ(g_last_extra_args[0], TEST_FIX(10));
+    CHECK_WORD_EQ(g_last_extra_args[1], TEST_FIX(INT32_MAX));
+    CHECK(cpu.sp.q.pointer == sp_base);
 }
 
 /* -------------------------------------------------------------------------
@@ -736,13 +774,18 @@ static void test_arith_fixnum_and_traps(void) {
     CHECK(!g_trap_fired);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0x7FFFFFFF));
 
-    /* ADD overflow MUST fire architectural arithmetic trap */
+    /* ADD overflow MUST fire architectural arithmetic post-trap with args via extra_args (not caller stack) */
     cpu_init_test(&cpu);
+    uint32_t sp_before_add = cpu.sp.q.pointer;
     ivory_cpu_push(&cpu, TEST_FIX(0x7FFFFFFF));
     CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ADD, IVORY_ADDR_IMMEDIATE, 1)) == TEST_TRAP_STATUS);
-    CHECK(g_trap_fired);
+    CHECK(g_trap_fired && g_last_post_trap);
     CHECK(g_last_trap == (IVORY_TRAP_ARITH_EXCEPTION_BASE | ((OP_ADD & 0x1FU) << 6) |
                           ((DTP_FIXNUM & 7U) << 3) | (DTP_FIXNUM & 7U)));
+    CHECK(g_last_num_extra_args == 2U);
+    CHECK_WORD_EQ(g_last_extra_args[0], TEST_FIX(0x7FFFFFFF));
+    CHECK_WORD_EQ(g_last_extra_args[1], TEST_FIX(1));
+    CHECK(cpu.sp.q.pointer == sp_before_add);
 
     /* Non-fixnum numeric ADD (double-float) traps with exact tag-based #o0000 vector */
     cpu_init_test(&cpu);
@@ -1015,17 +1058,24 @@ static void test_lisp_lists_and_allocation(void) {
                   ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 555U));
 
     trap_reset();
+    uint32_t sp_before_trap = cpu.sp.q.pointer;
     mem_put(cpu.fp.q.pointer + 6U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST_INSTANCE, 0x7000U));
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TO_CDR, IVORY_ADDR_FP, 6)) == TEST_TRAP_STATUS);
-    CHECK(g_trap_fired && g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_SET_TO_CDR));
-    CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
+    CHECK(g_trap_fired && g_last_post_trap);
+    CHECK(g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_SET_TO_CDR));
+    CHECK(g_last_num_extra_args == 1U);
+    CHECK_WORD_EQ(g_last_extra_args[0],
                   ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, cpu.fp.q.pointer + 6U));
+    CHECK(cpu.sp.q.pointer == sp_before_trap);
 
     trap_reset();
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TO_CAR, IVORY_ADDR_FP, 6)) == TEST_TRAP_STATUS);
-    CHECK(g_trap_fired && g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_SET_TO_CAR));
-    CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
+    CHECK(g_trap_fired && g_last_post_trap);
+    CHECK(g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_SET_TO_CAR));
+    CHECK(g_last_num_extra_args == 1U);
+    CHECK_WORD_EQ(g_last_extra_args[0],
                   ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, cpu.fp.q.pointer + 6U));
+    CHECK(cpu.sp.q.pointer == sp_before_trap);
 
     /* RPLACA preserves CDR code of car cell */
     ivory_cpu_push(&cpu, lst);
@@ -1119,13 +1169,32 @@ static void test_lisp_arrays_and_fast_aref(void) {
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_FAST_ASET_1, IVORY_ADDR_FP, ctrl_fp_off)) == IVORY_OK);
     CHECK_WORD_EQ(mem_get(0x4002U), TEST_FIX(88));
 
-    /* Event count mismatch must trap */
+    /* Event count mismatch must trap with extra_args (not pushed onto caller stack) */
     trap_reset();
+    uint32_t sp_before_fast = cpu.sp.q.pointer;
     cpu.scratchpad[IVORY_REG_EVENT_COUNT - 01000U] = TEST_FIX(8);
     ivory_cpu_push(&cpu, TEST_FIX(0));
     CHECK(ivory_isa_exec_lisp(&cpu,
                               make_stack_instr(OP_FAST_AREF_1, IVORY_ADDR_FP, ctrl_fp_off)) == TEST_TRAP_STATUS);
-    CHECK(g_trap_fired);
+    CHECK(g_trap_fired && g_last_post_trap);
+    CHECK(g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_FAST_AREF_1));
+    CHECK(g_last_num_extra_args == 2U);
+    CHECK_WORD_EQ(g_last_extra_args[0], TEST_FIX(0));
+    CHECK_WORD_EQ(g_last_extra_args[1],
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, cpu.fp.q.pointer + ctrl_fp_off));
+    CHECK(cpu.sp.q.pointer == sp_before_fast);
+
+    /* SETUP-1D-ARRAY on DTP_ARRAY_INSTANCE traps 0o4003 passing array_w via extra_args */
+    trap_reset();
+    IvoryWord arr_inst = ivory_make_word(IVORY_CDR_NEXT, DTP_ARRAY_INSTANCE, 0x7000U);
+    mem_put(cpu.fp.q.pointer + 2U, arr_inst);
+    sp_before_fast = cpu.sp.q.pointer;
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SETUP_1D_ARRAY, IVORY_ADDR_FP, 2)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_post_trap);
+    CHECK(g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_SETUP_1D_ARRAY));
+    CHECK(g_last_num_extra_args == 1U);
+    CHECK_WORD_EQ(g_last_extra_args[0], arr_inst);
+    CHECK(cpu.sp.q.pointer == sp_before_fast);
 
     /* String packing (8-bit chars: packing=2 => 4 chars/word) & Array leader */
     cpu_init_test(&cpu);

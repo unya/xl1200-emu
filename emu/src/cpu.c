@@ -489,8 +489,9 @@ void ivory_cpu_advance_pc_sequential(IvoryCpu *cpu, IvoryCdrCode seq_code, bool 
                               (uint32_t)(next_hw_pc >> 1));
 }
 
-IvoryStatus ivory_cpu_take_trap(IvoryCpu *cpu, IvoryTrapVector trap,
-                                uint32_t fault_vma, uint32_t microstate, bool post_trap) {
+IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
+                                     uint32_t fault_vma, uint32_t microstate, bool post_trap,
+                                     const IvoryWord *extra_args, uint32_t num_extra_args) {
     if (!cpu) {
         return IVORY_ERR_INVALID_ARG;
     }
@@ -543,6 +544,15 @@ IvoryStatus ivory_cpu_take_trap(IvoryCpu *cpu, IvoryTrapVector trap,
         return IVORY_ERR_DOUBLE_FAULT;
     }
 
+    if (!post_trap) {
+        /* I-Machine Spec § 5.1 (p. 284): Restore stack to its state at instruction start */
+        cpu->sp = cpu->macro_sp;
+        uint32_t sp_vma = (uint32_t)cpu->sp.q.pointer;
+        if (cpu_is_in_stack_cache(cpu, sp_vma)) {
+            cpu->scratchpad[0] = cpu->stack_cache[sp_vma & IVORY_STACK_CACHE_MASK];
+        }
+    }
+
     uint32_t old_fp = (uint32_t)cpu->fp.q.pointer;
     uint32_t saved_cr_raw = cpu->cr.raw;
     if (post_trap && cpu->cr.bits.instruction_trace) {
@@ -575,7 +585,18 @@ IvoryStatus ivory_cpu_take_trap(IvoryCpu *cpu, IvoryTrapVector trap,
         return IVORY_ERR_DOUBLE_FAULT;
     }
 
-    if (trap == IVORY_TRAP_ERROR) {
+    if (num_extra_args > 0U && extra_args != NULL) {
+        for (uint32_t i = 0U; i < num_extra_args; i++) {
+            IvoryWord arg = extra_args[i];
+            arg.q.cdr_code = IVORY_CDR_NEXT;
+            if (ivory_cpu_push(cpu, arg) != IVORY_OK) {
+                trap_depth--;
+                cpu->halted = true;
+                cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
+                return IVORY_ERR_DOUBLE_FAULT;
+            }
+        }
+    } else if (trap == IVORY_TRAP_ERROR) {
         if (ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, microstate)) != IVORY_OK ||
             ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, fault_vma)) != IVORY_OK) {
             trap_depth--;
@@ -643,6 +664,11 @@ IvoryStatus ivory_cpu_take_trap(IvoryCpu *cpu, IvoryTrapVector trap,
     trap_depth--;
     cpu->last_status = IVORY_TRAP_TAKEN;
     return IVORY_TRAP_TAKEN;
+}
+
+IvoryStatus ivory_cpu_take_trap(IvoryCpu *cpu, IvoryTrapVector trap,
+                                uint32_t fault_vma, uint32_t microstate, bool post_trap) {
+    return ivory_cpu_take_trap_args(cpu, trap, fault_vma, microstate, post_trap, NULL, 0U);
 }
 
 static IvoryStatus cpu_dispatch_packed_opcode(IvoryCpu *cpu, IvoryHalfwordInstr hw) {
@@ -916,6 +942,9 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
         return IVORY_HALTED;
     }
 
+    /* Record instruction-start SP before any pre-fetch or instruction pre-trap */
+    cpu->macro_sp = cpu->sp;
+
     /* Check asynchronous interrupts / preempt / trace pending before fetch */
     if (!cpu->cr.bits.call_started) {
         if (cpu->mem && cpu->mem->board &&
@@ -943,7 +972,6 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
     }
 
     bool was_instr_trace = (cpu->cr.bits.instruction_trace != 0U);
-    cpu->macro_sp = cpu->sp;
 
     uint32_t fetch_vma = (uint32_t)cpu->pc.q.pointer;
     IvoryWord instr_word;

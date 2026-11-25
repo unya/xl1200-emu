@@ -93,32 +93,54 @@ static IvoryStatus trap_error(IvoryCpu *cpu, uint32_t fault_vma, uint32_t micros
 }
 
 static IvoryStatus take_arith_trap2(IvoryCpu *cpu, uint32_t opcode, IvoryWord arg1, IvoryWord arg2) {
-    IvoryWord a1 = arg1;
-    IvoryWord a2 = arg2;
-    a1.q.cdr_code = IVORY_CDR_NEXT;
-    a2.q.cdr_code = IVORY_CDR_NEXT;
-    IvoryStatus st = ivory_cpu_push(cpu, a1);
-    if (st != IVORY_OK) {
-        return st;
-    }
-    st = ivory_cpu_push(cpu, a2);
-    if (st != IVORY_OK) {
-        return st;
-    }
+    IvoryWord args[2];
+    args[0] = arg1;
+    args[1] = arg2;
+    args[0].q.cdr_code = IVORY_CDR_NEXT;
+    args[1].q.cdr_code = IVORY_CDR_NEXT;
     IvoryTrapVector vec = arith_trap_vector(opcode, (uint32_t)arg1.q.data_type,
                                             (uint32_t)arg2.q.data_type);
-    return ivory_cpu_take_trap(cpu, vec, cpu->pc.q.pointer, 0U, true);
+    return ivory_cpu_take_trap_args(cpu, vec, cpu->pc.q.pointer, 0U, true, args, 2U);
 }
 
 static IvoryStatus take_arith_trap1(IvoryCpu *cpu, uint32_t opcode, IvoryWord arg1) {
-    IvoryWord a1 = arg1;
-    a1.q.cdr_code = IVORY_CDR_NEXT;
-    IvoryStatus st = ivory_cpu_push(cpu, a1);
+    IvoryWord args[1];
+    args[0] = arg1;
+    args[0].q.cdr_code = IVORY_CDR_NEXT;
+    IvoryTrapVector vec = arith_trap_vector(opcode, (uint32_t)arg1.q.data_type, 0U);
+    return ivory_cpu_take_trap_args(cpu, vec, cpu->pc.q.pointer, 0U, true, args, 1U);
+}
+
+static IvoryStatus take_loop_trap1(IvoryCpu *cpu, uint32_t opcode) {
+    IvoryWord arg1;
+    IvoryStatus st = ivory_cpu_pop(cpu, &arg1);
     if (st != IVORY_OK) {
         return st;
     }
-    IvoryTrapVector vec = arith_trap_vector(opcode, (uint32_t)arg1.q.data_type, 0U);
-    return ivory_cpu_take_trap(cpu, vec, cpu->pc.q.pointer, 0U, true);
+    arg1.q.cdr_code = IVORY_CDR_NEXT;
+    return ivory_cpu_take_trap_args(
+        cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + opcode),
+        cpu->pc.q.pointer, 0U, true, &arg1, 1U);
+}
+
+static IvoryStatus take_loop_trap2(IvoryCpu *cpu, uint32_t opcode) {
+    IvoryWord arg2, arg1;
+    IvoryStatus st = ivory_cpu_pop(cpu, &arg2);
+    if (st != IVORY_OK) {
+        return st;
+    }
+    st = ivory_cpu_pop(cpu, &arg1);
+    if (st != IVORY_OK) {
+        return st;
+    }
+    IvoryWord args[2];
+    args[0] = arg1;
+    args[1] = arg2;
+    args[0].q.cdr_code = IVORY_CDR_NEXT;
+    args[1].q.cdr_code = IVORY_CDR_NEXT;
+    return ivory_cpu_take_trap_args(
+        cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + opcode),
+        cpu->pc.q.pointer, 0U, true, args, 2U);
 }
 
 static IvoryStatus branch_to_offset(IvoryCpu *cpu, int32_t offset) {
@@ -745,9 +767,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return trap_error(cpu, cpu->pc.q.pointer, 0U);
         }
         if (tos.q.data_type != DTP_FIXNUM || tos.fixnum.value == INT32_MIN) {
-            return ivory_cpu_take_trap(
-                cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_LOOP_DECREMENT_TOS),
-                cpu->pc.q.pointer, 0U, true);
+            return take_loop_trap1(cpu, OP_LOOP_DECREMENT_TOS);
         }
         int32_t next_val = tos.fixnum.value - 1;
         IvoryWord updated = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)next_val);
@@ -779,11 +799,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             int32_t bound = nos.fixnum.value;
             int32_t idx = tos.fixnum.value;
             if (idx == INT32_MAX) {
-                return ivory_cpu_take_trap(
-                    cpu,
-                    (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE +
-                                      OP_LOOP_INCREMENT_TOS_LESS_THAN),
-                    cpu->pc.q.pointer, 0U, true);
+                return take_loop_trap2(cpu, OP_LOOP_INCREMENT_TOS_LESS_THAN);
             }
             bool take = (idx < bound);
             int32_t next_idx = idx + 1;
@@ -802,11 +818,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             float bound = nos.single_float.value;
             float idx = tos.single_float.value;
             if (isnan(bound) || isnan(idx)) {
-                return ivory_cpu_take_trap(
-                    cpu,
-                    (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE +
-                                      OP_LOOP_INCREMENT_TOS_LESS_THAN),
-                    cpu->pc.q.pointer, 0U, true);
+                return take_loop_trap2(cpu, OP_LOOP_INCREMENT_TOS_LESS_THAN);
             }
             bool take = (idx < bound);
             float next_idx = idx + 1.0f;
@@ -822,10 +834,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             }
             return IVORY_OK;
         }
-        return ivory_cpu_take_trap(
-            cpu,
-            (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_LOOP_INCREMENT_TOS_LESS_THAN),
-            cpu->pc.q.pointer, 0U, true);
+        return take_loop_trap2(cpu, OP_LOOP_INCREMENT_TOS_LESS_THAN);
     }
 
     default:

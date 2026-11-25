@@ -838,6 +838,75 @@ static void test_verifier_regressions(void) {
     IvoryWord sum_w;
     assert(ivory_cpu_pop(&cpu, &sum_w) == IVORY_OK);
     assert(sum_w.q.data_type == DTP_FIXNUM && sum_w.q.pointer == 100U);
+
+    /* 7. Post-trap extra_args inside trap frame + pre-trap macro_sp restore (#64/#66) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001B00));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    /* Install post-trap handler for OP_SETUP_1D_ARRAY (0o4003) */
+    IvoryTrapVector setup_trap = (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_SETUP_1D_ARRAY);
+    g_trap_mem[setup_trap] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8001B80));
+    /* Caller stack sentinel below trap frame */
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x1111))) == IVORY_OK);
+    uint32_t pre_trap_sp = (uint32_t)cpu.sp.q.pointer;
+    cpu.macro_sp = cpu.sp;
+    cpu.current_instruction = pack_pair(IVORY_CDR_NEXT,
+                                        hw_enc(OP_SETUP_1D_ARRAY, IVORY_ADDR_FP, 2U),
+                                        hw_imm10(OP_HALT, 0U));
+    IvoryWord post_args[2] = {
+        ivory_make_word(IVORY_CDR_NIL, DTP_ARRAY, UINT32_C(0xF8004000)),
+        ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 77U)
+    };
+    assert(ivory_cpu_take_trap_args(&cpu, setup_trap, UINT32_C(0xF8001B00), 0U, true, post_args, 2U)
+           == IVORY_TRAP_TAKEN);
+    /* Trap frame starts immediately above caller's sentinel */
+    assert((uint32_t)cpu.fp.q.pointer == pre_trap_sp + 1U);
+    assert(cpu.cr.bits.argument_size == 6U); /* 4 + 2 extra_args */
+    assert((uint32_t)cpu.lp.q.pointer == (uint32_t)cpu.fp.q.pointer + 6U);
+    assert((uint32_t)cpu.sp.q.pointer == (uint32_t)cpu.fp.q.pointer + 5U);
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8001B80));
+    /* Post-trap return continuation is advanced next PC (ODD:0xF8001B00), while FP|3 is fault PC */
+    assert(cpu.continuation.q.data_type == DTP_ODD_PC && cpu.continuation.q.pointer == UINT32_C(0xF8001B00));
+    IvoryWord tf_idx, tf_pc, tf_a0, tf_a1, sentinel;
+    assert(ivory_cpu_read_stack(&cpu, pre_trap_sp, &sentinel) == IVORY_OK);
+    assert(sentinel.q.data_type == DTP_FIXNUM && sentinel.q.pointer == UINT32_C(0x1111));
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 2U, &tf_idx) == IVORY_OK);
+    assert(tf_idx.q.data_type == DTP_FIXNUM && tf_idx.q.pointer == (uint32_t)setup_trap);
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 3U, &tf_pc) == IVORY_OK);
+    assert(tf_pc.q.data_type == DTP_EVEN_PC && tf_pc.q.pointer == UINT32_C(0xF8001B00));
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 4U, &tf_a0) == IVORY_OK);
+    assert(tf_a0.q.data_type == DTP_ARRAY && tf_a0.q.pointer == UINT32_C(0xF8004000) &&
+           tf_a0.q.cdr_code == IVORY_CDR_NEXT);
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 5U, &tf_a1) == IVORY_OK);
+    assert(tf_a1.q.data_type == DTP_FIXNUM && tf_a1.q.pointer == 77U &&
+           tf_a1.q.cdr_code == IVORY_CDR_NEXT);
+
+    /* Pre-trap restores SP = macro_sp (undoing partial pops) and preserves unadvanced fault PC */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001C00));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_IO, DTP_EVEN_PC, UINT32_C(0xF8001C80));
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xAAAA))) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xBBBB))) == IVORY_OK);
+    uint32_t start_sp = (uint32_t)cpu.sp.q.pointer;
+    cpu.macro_sp = cpu.sp;
+    /* Simulate partial pop before pre-trap */
+    IvoryWord partial_pop;
+    assert(ivory_cpu_pop(&cpu, &partial_pop) == IVORY_OK);
+    assert((uint32_t)cpu.sp.q.pointer == start_sp - 1U);
+    assert(ivory_cpu_take_trap_args(&cpu, IVORY_TRAP_ERROR, UINT32_C(0xF8001C00), 123U, false, NULL, 0U)
+           == IVORY_TRAP_TAKEN);
+    /* SP was restored to start_sp before pushing trap frame, preserving 0xBBBB below new_fp */
+    assert((uint32_t)cpu.fp.q.pointer == start_sp + 1U);
+    assert(cpu.cr.bits.argument_size == 6U); /* header(2) + idx + pc + microstate + fault_vma */
+    assert(cpu.continuation.q.data_type == DTP_EVEN_PC && cpu.continuation.q.pointer == UINT32_C(0xF8001C00));
+    IvoryWord kept_top, tf_ms, tf_vma;
+    assert(ivory_cpu_read_stack(&cpu, start_sp, &kept_top) == IVORY_OK);
+    assert(kept_top.q.data_type == DTP_FIXNUM && kept_top.q.pointer == UINT32_C(0xBBBB));
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 4U, &tf_ms) == IVORY_OK);
+    assert(tf_ms.q.data_type == DTP_FIXNUM && tf_ms.q.pointer == 123U);
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 5U, &tf_vma) == IVORY_OK);
+    assert(tf_vma.q.data_type == DTP_LOCATIVE && tf_vma.q.pointer == UINT32_C(0xF8001C00));
 }
 
 int main(void) {

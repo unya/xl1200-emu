@@ -381,6 +381,9 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu);
 IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma, bool has_break);
 IvoryStatus ivory_cpu_take_trap(IvoryCpu *cpu, IvoryTrapVector trap,
                                 uint32_t fault_vma, uint32_t microstate, bool post_trap);
+IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
+                                     uint32_t fault_vma, uint32_t microstate, bool post_trap,
+                                     const IvoryWord *extra_args, uint32_t num_extra_args);
 
 /* Stack & operand helpers (cpu.c / isa_stack.c) */
 IvoryStatus ivory_cpu_push(IvoryCpu *cpu, IvoryWord val);

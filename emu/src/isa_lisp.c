@@ -42,55 +42,37 @@ static IvoryStatus trap_error(IvoryCpu *cpu, uint32_t fault_vma, uint32_t micros
 }
 
 static IvoryStatus take_instr_trap1(IvoryCpu *cpu, uint32_t opcode, IvoryWord arg1) {
-    IvoryWord a1 = arg1;
-    a1.q.cdr_code = IVORY_CDR_NEXT;
-    IvoryStatus st = ivory_cpu_push(cpu, a1);
-    if (st != IVORY_OK) {
-        return st;
-    }
-    return ivory_cpu_take_trap(cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + opcode),
-                               cpu->pc.q.pointer, 0U, true);
+    IvoryWord args[1];
+    args[0] = arg1;
+    args[0].q.cdr_code = IVORY_CDR_NEXT;
+    return ivory_cpu_take_trap_args(
+        cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + opcode),
+        cpu->pc.q.pointer, 0U, true, args, 1U);
 }
 
 static IvoryStatus take_instr_trap2(IvoryCpu *cpu, uint32_t opcode, IvoryWord arg1, IvoryWord arg2) {
-    IvoryWord a1 = arg1;
-    IvoryWord a2 = arg2;
-    a1.q.cdr_code = IVORY_CDR_NEXT;
-    a2.q.cdr_code = IVORY_CDR_NEXT;
-    IvoryStatus st = ivory_cpu_push(cpu, a1);
-    if (st != IVORY_OK) {
-        return st;
-    }
-    st = ivory_cpu_push(cpu, a2);
-    if (st != IVORY_OK) {
-        return st;
-    }
-    return ivory_cpu_take_trap(cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + opcode),
-                               cpu->pc.q.pointer, 0U, true);
+    IvoryWord args[2];
+    args[0] = arg1;
+    args[1] = arg2;
+    args[0].q.cdr_code = IVORY_CDR_NEXT;
+    args[1].q.cdr_code = IVORY_CDR_NEXT;
+    return ivory_cpu_take_trap_args(
+        cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + opcode),
+        cpu->pc.q.pointer, 0U, true, args, 2U);
 }
 
 static IvoryStatus take_instr_trap3(IvoryCpu *cpu, uint32_t opcode,
                                     IvoryWord arg1, IvoryWord arg2, IvoryWord arg3) {
-    IvoryWord a1 = arg1;
-    IvoryWord a2 = arg2;
-    IvoryWord a3 = arg3;
-    a1.q.cdr_code = IVORY_CDR_NEXT;
-    a2.q.cdr_code = IVORY_CDR_NEXT;
-    a3.q.cdr_code = IVORY_CDR_NEXT;
-    IvoryStatus st = ivory_cpu_push(cpu, a1);
-    if (st != IVORY_OK) {
-        return st;
-    }
-    st = ivory_cpu_push(cpu, a2);
-    if (st != IVORY_OK) {
-        return st;
-    }
-    st = ivory_cpu_push(cpu, a3);
-    if (st != IVORY_OK) {
-        return st;
-    }
-    return ivory_cpu_take_trap(cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + opcode),
-                               cpu->pc.q.pointer, 0U, true);
+    IvoryWord args[3];
+    args[0] = arg1;
+    args[1] = arg2;
+    args[2] = arg3;
+    args[0].q.cdr_code = IVORY_CDR_NEXT;
+    args[1].q.cdr_code = IVORY_CDR_NEXT;
+    args[2].q.cdr_code = IVORY_CDR_NEXT;
+    return ivory_cpu_take_trap_args(
+        cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + opcode),
+        cpu->pc.q.pointer, 0U, true, args, 3U);
 }
 
 /* ========================================================================== *
