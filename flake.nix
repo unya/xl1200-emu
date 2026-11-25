@@ -14,18 +14,11 @@
       {
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
-            cargo
-            rustc
-            rustfmt
-            clippy
-            rust-analyzer
             pkg-config
             sdl3
             xorg-server # provides Xephyr
             poke # GNU Poke for .pk pickle analysis
           ];
-
-          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         };
       });
 }

@@ -1,5 +1,0 @@
-[env]
-RUST_TEST_THREADS = "4"
-
-[alias]
-test-1gb = "test --workspace -- --test-threads=4"
