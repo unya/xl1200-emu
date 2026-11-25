@@ -16,6 +16,7 @@ typedef struct EmuCliConfig {
     const char *rom_path;
     const char *kernel_path;
     const char *disk_path;
+    const char *dump_pbm_path;
     bool        headless;
     bool        trace;
     bool        has_steps;
@@ -31,6 +32,7 @@ static void print_usage(const char *prog) {
             "  --rom <path>      Load IFEP Boot PROM image\n"
             "  --kernel <path>   Load IFEP Kernel image\n"
             "  --disk <path>     Attach SCSI disk image (target ID 0)\n"
+            "  --dump-pbm <path> Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
             "  --headless        Disable SDL3 console window\n"
             "  --trace           Enable instruction execution trace\n"
             "  --steps <count>   Stop after <count> instructions\n"
@@ -100,6 +102,12 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->disk_path = argv[++i];
+        } else if (strcmp(arg, "--dump-pbm") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --dump-pbm requires a path\n");
+                return false;
+            }
+            cfg->dump_pbm_path = argv[++i];
         } else if (strcmp(arg, "--headless") == 0) {
             cfg->headless = true;
         } else if (strcmp(arg, "--trace") == 0) {
@@ -147,6 +155,63 @@ static void print_ifep_summary(const char *label, const char *path, const IfepIm
         printf("  section[%zu]: 0x%08X..0x%08X (%u words)\n",
                i, sec->vma_base, sec->vma_base + sec->word_count, sec->word_count);
     }
+}
+
+static IvoryStatus dump_vram_pbm(const char *path, const MerlinBoard *board, const IvoryMem *mem) {
+    if (!path || !board || !mem || !mem->vram) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    uint32_t w = (board->console.width != 0U) ? board->console.width : XL1200_CONSOLE_WIDTH;
+    uint32_t h = (board->console.height != 0U) ? board->console.height : XL1200_CONSOLE_HEIGHT;
+    uint32_t stride = (board->console.words_per_line != 0U)
+                          ? board->console.words_per_line
+                          : XL1200_CONSOLE_WORDS_PER_LINE;
+    bool bow_mode = (board->console.video_ctrl & UINT32_C(1)) == 0U; /* 0 = black-on-white */
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        return IVORY_ERR_IO;
+    }
+    if (fprintf(fp, "P4\n%u %u\n", w, h) < 0) {
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
+
+    size_t row_bytes_len = (size_t)((w + 7U) / 8U);
+    uint8_t *row_bytes = (uint8_t *)malloc(row_bytes_len);
+    if (!row_bytes) {
+        fclose(fp);
+        return IVORY_ERR_OOM;
+    }
+
+    for (uint32_t y = 0U; y < h; y++) {
+        memset(row_bytes, 0, row_bytes_len);
+        size_t row_base = (size_t)y * (size_t)stride;
+        for (uint32_t x = 0U; x < w; x++) {
+            size_t word_idx = row_base + (size_t)(x >> 5);
+            uint32_t bits = (word_idx < (size_t)mem->vram_words)
+                                ? (uint32_t)mem->vram[word_idx].q.pointer
+                                : 0U;
+            bool px_on = ((bits >> (x & 31U)) & 1U) != 0U;
+            bool is_black = bow_mode ? px_on : !px_on;
+            if (is_black) {
+                row_bytes[x >> 3] |= (uint8_t)(0x80U >> (x & 7U));
+            }
+        }
+        if (fwrite(row_bytes, 1U, row_bytes_len, fp) != row_bytes_len) {
+            free(row_bytes);
+            fclose(fp);
+            return IVORY_ERR_IO;
+        }
+    }
+
+    free(row_bytes);
+    if (fclose(fp) != 0) {
+        return IVORY_ERR_IO;
+    }
+    printf("  dumped PBM   = %s (%ux%u, stride=%u words/line, bow=%u)\n",
+           path, w, h, stride, bow_mode ? 1U : 0U);
+    return IVORY_OK;
 }
 
 static void print_final_state(const IvoryCpu *cpu, const MerlinBoard *board,
@@ -351,6 +416,15 @@ int main(int argc, char **argv) {
     }
 
     print_final_state(cpu, board, mem, run_status);
+
+    if (cfg.dump_pbm_path) {
+        IvoryStatus st = dump_vram_pbm(cfg.dump_pbm_path, board, mem);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to dump PBM '%s' (status %d: %s)\n",
+                    cfg.dump_pbm_path, (int)st, status_name(st));
+            exit_code = 1;
+        }
+    }
 
     if ((int)run_status < 0) {
         exit_code = 1;

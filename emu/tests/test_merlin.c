@@ -492,6 +492,12 @@ static void test_bus_routing_and_faults(void) {
     assert(merlin_io_read(&board, MERLIN_VME_CTL1_BASE_PMA + 0x07U, &w) == IVORY_OK);
     assert(w.q.pointer == 0x34U);
 
+    /* Populated I/O Board 0 undecoded space (0x47FFFF7F CRT guard) ACKs cleanly */
+    assert(merlin_io_read(&board, UINT32_C(0x47FFFF7F), &w) == IVORY_OK);
+    assert(w.q.data_type == DTP_FIXNUM && w.q.pointer == 0U);
+    assert(merlin_io_write(&board, UINT32_C(0x47FFFF7F),
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xDEADBEEFU)) == IVORY_OK);
+
     /* Unpopulated I/O Board 1 -> IVORY_ERR_BUS_FAULT */
     assert(merlin_io_read(&board, MERLIN_IO_BOARD1_BASE_PMA + 0x4200U, &w) == IVORY_ERR_BUS_FAULT);
     assert(merlin_io_write(&board, MERLIN_IO_BOARD1_BASE_PMA + 0x4A00U,

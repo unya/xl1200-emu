@@ -21,6 +21,8 @@
 #define VIDEO_CTRL_ENABLE     UINT32_C(0x02)
 #define VIDEO_CTRL_BLACK_MODE UINT32_C(0x04)
 
+#define XL1200_VRAM_STRIDE_WORDS UINT32_C(64)
+
 #define ARGB_WHITE UINT32_C(0xFFFFFFFF)
 #define ARGB_BLACK UINT32_C(0xFF000000)
 
@@ -217,7 +219,11 @@ void sdl_console_present(Xl1200Console *con, const IvoryMem *mem) {
     uint32_t h = state->height;
     uint32_t words_per_line = (con->words_per_line != 0U)
                                   ? con->words_per_line
-                                  : XL1200_CONSOLE_WORDS_PER_LINE;
+                                  : XL1200_VRAM_STRIDE_WORDS;
+    uint32_t visible_words = (w + 31U) / 32U;
+    if (visible_words > words_per_line) {
+        visible_words = words_per_line;
+    }
 
     bool enabled = (con->video_ctrl & VIDEO_CTRL_ENABLE) != 0U;
     bool black_mode = (con->video_ctrl & VIDEO_CTRL_BLACK_MODE) != 0U;
@@ -236,13 +242,13 @@ void sdl_console_present(Xl1200Console *con, const IvoryMem *mem) {
             uint32_t *dst_row = &state->pixels[(size_t)y * (size_t)w];
             size_t row_word_base = (size_t)y * (size_t)words_per_line;
 
-            for (uint32_t wx = 0U; wx < words_per_line; wx++) {
+            for (uint32_t wx = 0U; wx < visible_words; wx++) {
                 size_t word_idx = row_word_base + (size_t)wx;
                 uint32_t bits = (word_idx < (size_t)mem->vram_words)
                                     ? mem->vram[word_idx].q.pointer
                                     : 0U;
                 uint32_t x_base = wx * 32U;
-                uint32_t px_count = (x_base + 32U <= w) ? 32U : ((w > x_base) ? (w - x_base) : 0U);
+                uint32_t px_count = (x_base + 32U <= w) ? 32U : (w - x_base);
 
                 /* Bit 0 (LSB) is the leftmost pixel in each 32-bit VRAM word. */
                 for (uint32_t b = 0U; b < px_count; b++) {

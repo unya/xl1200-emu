@@ -355,6 +355,12 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
         }
     }
 
+    /* Populated I/O Board 0 undecoded space (e.g., CRT alignment guard 0x47FFFF7F..0x47FFFFFF) */
+    if (pma >= MERLIN_IO_BOARD0_BASE_PMA && pma < MERLIN_VRAM_BASE_PMA) {
+        *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+        return IVORY_OK;
+    }
+
     return IVORY_ERR_BUS_FAULT;
 }
 
@@ -454,6 +460,11 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
             *slot = data;
             return IVORY_OK;
         }
+    }
+
+    /* Populated I/O Board 0 undecoded space ACKs cleanly (writes ignored) */
+    if (pma >= MERLIN_IO_BOARD0_BASE_PMA && pma < MERLIN_VRAM_BASE_PMA) {
+        return IVORY_OK;
     }
 
     return IVORY_ERR_BUS_FAULT;

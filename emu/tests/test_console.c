@@ -103,7 +103,12 @@ static void test_video_ctrl_and_raster_vpos(void) {
     Xl1200Console con;
     console_hw_init(&con, true);
 
-    assert(console_hw_read(&con, MERLIN_VIDEO_CTRL_PMA) == 0x02U); /* enable=1, bow=0 */
+    /* XL1200 monochrome geometry: 1152x896 visible, 64-word (2048-px) HW stride. */
+    assert(con.width == XL1200_CONSOLE_WIDTH);
+    assert(con.height == XL1200_CONSOLE_HEIGHT);
+    assert(con.words_per_line == 64U);
+
+    assert(console_hw_read(&con, MERLIN_VIDEO_CTRL_PMA) == 0x02U); /* enable=1, bow=0 (BOW) */
     assert(!con.speaker_bit);
 
     /* Set WOB (<0>=1), enable (<1>=1), black (<2>=1), audio (<3>=1). */

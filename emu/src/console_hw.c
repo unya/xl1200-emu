@@ -66,6 +66,7 @@
 #define DMAC_REG_WRITE_ALL_MASK   0x0FU
 
 /* Video / Audio control bits (console.lisp:117-121) */
+#define XL1200_VRAM_STRIDE_WORDS  UINT32_C(64)   /* 2048-px power-of-two HW stride */
 #define VIDEO_CTRL_BOW_MODE       UINT32_C(0x01) /* <0>: 0=BOW, 1=WOB         */
 #define VIDEO_CTRL_ENABLE         UINT32_C(0x02) /* <1>: 1=enabled            */
 #define VIDEO_CTRL_BLACK_MODE     UINT32_C(0x04) /* <2>: 1=forced black       */
@@ -271,7 +272,7 @@ void console_hw_init(Xl1200Console *con, bool headless) {
     memset(con, 0, sizeof(*con));
     con->width = XL1200_CONSOLE_WIDTH;
     con->height = XL1200_CONSOLE_HEIGHT;
-    con->words_per_line = XL1200_CONSOLE_WORDS_PER_LINE;
+    con->words_per_line = XL1200_VRAM_STRIDE_WORDS;
     con->headless = headless;
     console_hw_reset(con);
 }
@@ -287,7 +288,7 @@ void console_hw_reset(Xl1200Console *con) {
         con->height = XL1200_CONSOLE_HEIGHT;
     }
     if (con->words_per_line == 0U) {
-        con->words_per_line = XL1200_CONSOLE_WORDS_PER_LINE;
+        con->words_per_line = XL1200_VRAM_STRIDE_WORDS;
     }
 
     con->video_ctrl = VIDEO_CTRL_ENABLE; /* BOW=0 (Black-on-White), enable=1 */

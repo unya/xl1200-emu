@@ -40,7 +40,7 @@ extern "C" {
 
 #define XL1200_CONSOLE_WIDTH          1152U
 #define XL1200_CONSOLE_HEIGHT         896U
-#define XL1200_CONSOLE_WORDS_PER_LINE 36U
+#define XL1200_CONSOLE_WORDS_PER_LINE 64U /* 2048-px hardware stride (36 visible words) */
 
 /* ========================================================================== *
  * 2. STATUS CODES, MEMORY CYCLES & TRAP VECTORS                              *
