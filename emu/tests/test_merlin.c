@@ -78,6 +78,13 @@ MERLIN_TEST_WEAK void console_hw_write(Xl1200Console *con, uint32_t pma, uint32_
     }
 }
 
+MERLIN_TEST_WEAK void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram,
+                                             uint32_t io_sram_words) {
+    (void)con;
+    (void)io_sram;
+    (void)io_sram_words;
+}
+
 static uint8_t to_bcd_u8(int v) {
     return (uint8_t)(((v / 10) << 4) | (v % 10));
 }
@@ -431,6 +438,126 @@ static void test_scsi_registers_and_streaming_disk(void) {
         assert(wd_read_reg(&board, 0x19U) == (uint8_t)((i ^ 0x5AU) & 0xFFU));
     }
 
+    /* Target 0: REZERO_UNIT (0x01) -> GOOD */
+    wd_write_reg(&board, 0x15U, 0x40U);
+    wd_write_reg(&board, 0x03U, 0x01U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(merlin_irq_asserted(&board));
+    assert(wd_read_reg(&board, 0x17U) == 0x16U);
+    assert(wd_read_reg(&board, 0x0FU) == 0x00U);
+    assert(!merlin_irq_asserted(&board));
+
+    /* DMA READ_6 and WRITE_10 via scsi_wd33c93_service_dma into mock Board 0 SRAM */
+    IvoryWord *io_sram = (IvoryWord *)calloc(MERLIN_IO_SRAM_WORDS, sizeof(IvoryWord));
+    assert(io_sram != NULL);
+
+    /* Configure ROM-style start=4, wrap=7 (0x3C) with non-zero dma_counter=0x200 -> 0x4200 */
+    assert(merlin_io_write(&board, MERLIN_SCSI_START_WRAP_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x3CU)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_DMA_COUNTER_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x200U)) == IVORY_OK);
+    /* Enable DMA read (bit 7 DMA_DISABLE=0, bit 6 DMA_TRANSMIT=0 -> 0x37) */
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x37U)) == IVORY_OK);
+    wd_write_reg(&board, 0x15U, 0x40U); /* Target 0, read */
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, (1280U >> 8) & 0xFFU);
+    wd_write_reg(&board, 0x14U, 1280U & 0xFFU);
+    wd_write_reg(&board, 0x03U, 0x08U); /* READ_6 */
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 2U); /* LBA 2 */
+    wd_write_reg(&board, 0x07U, 1U); /* 1 sector */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    /* IRQ must be deferred until scsi_wd33c93_service_dma() completes */
+    assert(board.scsi.dma_pending == true);
+    assert((wd_read_reg(&board, 0x1FU) & 0x80U) == 0U);
+    assert(!merlin_irq_asserted(&board));
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(board.scsi.dma_pending == false);
+    assert(merlin_irq_asserted(&board));
+    assert((wd_read_reg(&board, 0x1FU) & 0x80U) != 0U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U);
+    assert(wd_read_reg(&board, 0x0FU) == 0x00U);
+    {
+        IvoryWord cnt_w = {0};
+        assert(merlin_io_read(&board, MERLIN_SCSI_DMA_COUNTER_PMA, &cnt_w) == IVORY_OK);
+        assert(cnt_w.q.pointer == (0x4200U + (1280U / 4U)));
+    }
+    for (uint32_t widx = 0U; widx < (1280U / 4U); widx++) {
+        IvoryWord sw_word = io_sram[0x4200U + widx];
+        assert(sw_word.q.data_type == DTP_FIXNUM);
+        for (uint32_t lane = 0U; lane < 4U; lane++) {
+            uint32_t i = widx * 4U + lane;
+            uint8_t got = (uint8_t)((sw_word.q.pointer >> (lane * 8U)) & 0xFFU);
+            assert(got == (uint8_t)((2U * 37U + i) & 0xFFU));
+        }
+    }
+
+    /* Switch to Genera-style start=5, wrap=7 (0x3D), dma_counter=0 -> 0x5000 for DMA WRITE_10 */
+    assert(merlin_io_write(&board, MERLIN_SCSI_START_WRAP_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x3DU)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_DMA_COUNTER_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    for (uint32_t widx = 0U; widx < (1280U / 4U); widx++) {
+        uint32_t packed = 0U;
+        for (uint32_t lane = 0U; lane < 4U; lane++) {
+            uint32_t i = widx * 4U + lane;
+            packed |= ((uint32_t)((i ^ 0xA5U) & 0xFFU)) << (lane * 8U);
+        }
+        io_sram[0x5000U + widx] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, packed);
+    }
+    /* Enable DMA transmit (bit 7 DMA_DISABLE=0, bit 6 DMA_TRANSMIT=1 -> 0x77) */
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x77U)) == IVORY_OK);
+    wd_write_reg(&board, 0x15U, 0x00U); /* Target 0, write */
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, (1280U >> 8) & 0xFFU);
+    wd_write_reg(&board, 0x14U, 1280U & 0xFFU);
+    wd_write_reg(&board, 0x03U, 0x2AU); /* WRITE_10 */
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 0U);
+    wd_write_reg(&board, 0x08U, 1U); /* LBA 1 */
+    wd_write_reg(&board, 0x09U, 0U);
+    wd_write_reg(&board, 0x0AU, 0U);
+    wd_write_reg(&board, 0x0BU, 1U); /* 1 sector */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(board.scsi.dma_pending == true);
+    assert(!merlin_irq_asserted(&board));
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(board.scsi.dma_pending == false);
+    assert(merlin_irq_asserted(&board));
+    assert(wd_read_reg(&board, 0x17U) == 0x16U);
+    assert(wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    memset(&io_sram[0x5000U], 0, (1280U / 4U) * sizeof(IvoryWord));
+    assert(merlin_io_write(&board, MERLIN_SCSI_DMA_COUNTER_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x37U)) == IVORY_OK);
+    wd_write_reg(&board, 0x15U, 0x40U); /* Target 0, read */
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, (1280U >> 8) & 0xFFU);
+    wd_write_reg(&board, 0x14U, 1280U & 0xFFU);
+    wd_write_reg(&board, 0x03U, 0x28U); /* READ_10 */
+    wd_write_reg(&board, 0x08U, 1U);
+    wd_write_reg(&board, 0x0BU, 1U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U);
+    for (uint32_t widx = 0U; widx < (1280U / 4U); widx++) {
+        IvoryWord sw_word = io_sram[0x5000U + widx];
+        assert(sw_word.q.data_type == DTP_FIXNUM);
+        for (uint32_t lane = 0U; lane < 4U; lane++) {
+            uint32_t i = widx * 4U + lane;
+            uint8_t got = (uint8_t)((sw_word.q.pointer >> (lane * 8U)) & 0xFFU);
+            assert(got == (uint8_t)((i ^ 0xA5U) & 0xFFU));
+        }
+    }
+    free(io_sram);
+
     scsi_wd33c93_detach_all(&board.scsi);
     remove(disk_path);
     printf("PASS: test_scsi_registers_and_streaming_disk\n");
@@ -491,6 +618,30 @@ static void test_bus_routing_and_faults(void) {
     assert(w.q.pointer == 0x12U);
     assert(merlin_io_read(&board, MERLIN_VME_CTL1_BASE_PMA + 0x07U, &w) == IVORY_OK);
     assert(w.q.pointer == 0x34U);
+
+    /* ESDI cable status & DP8466 controller (reenable + self-test) */
+    assert(merlin_io_read(&board, MERLIN_ESDI_CABLE_STATUS_PMA, &w) == IVORY_OK);
+    assert(w.q.data_type == DTP_FIXNUM && w.q.pointer == 0U);
+
+    assert(merlin_io_write(&board, MERLIN_ESDI_DP8466_BASE_PMA + 0x11U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x01U)) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_ESDI_DP8466_BASE_PMA + 0x00U, &w) == IVORY_OK);
+    assert(w.q.pointer == 0x00U);
+
+    assert(merlin_io_write(&board, MERLIN_ESDI_DP8466_BASE_PMA + 0x10U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x03U)) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_ESDI_DP8466_BASE_PMA + 0x00U, &w) == IVORY_OK);
+    assert((w.q.pointer & 0x02U) != 0U);
+
+    assert(merlin_io_write(&board, MERLIN_ESDI_DP8466_BASE_PMA + 0x11U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x40U)) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_ESDI_DP8466_BASE_PMA + 0x00U, &w) == IVORY_OK);
+    assert((w.q.pointer & 0x42U) == 0x42U);
+
+    assert(merlin_io_write(&board, MERLIN_ESDI_DP8466_BASE_PMA + 0x11U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x01U)) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_ESDI_DP8466_BASE_PMA + 0x00U, &w) == IVORY_OK);
+    assert(w.q.pointer == 0x00U);
 
     /* Populated I/O Board 0 undecoded space (0x47FFFF7F CRT guard) ACKs cleanly */
     assert(merlin_io_read(&board, UINT32_C(0x47FFFF7F), &w) == IVORY_OK);

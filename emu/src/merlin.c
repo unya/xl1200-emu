@@ -185,6 +185,8 @@ void merlin_reset(MerlinBoard *board) {
     board->leds = 0U;
     memset(board->timers, 0, sizeof(board->timers));
     memset(board->vic068, 0, sizeof(board->vic068));
+    memset(board->esdi_dp8466, 0, sizeof(board->esdi_dp8466));
+    board->esdi_cable_status = 0U;
 
     board->interval_timer_count = 0U;
     board->interval_timer_ctrl = 0U;
@@ -203,8 +205,16 @@ void merlin_reset(MerlinBoard *board) {
 }
 
 void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
-    (void)cpu;
-    if (board == NULL || delta_us == 0U) {
+    if (board == NULL) {
+        return;
+    }
+
+    if (cpu != NULL && cpu->mem != NULL && cpu->mem->io_sram != NULL) {
+        console_hw_service_dma(&board->console, cpu->mem->io_sram, MERLIN_IO_SRAM_WORDS);
+        scsi_wd33c93_service_dma(&board->scsi, cpu->mem->io_sram, MERLIN_IO_SRAM_WORDS);
+    }
+
+    if (delta_us == 0U) {
         return;
     }
 
@@ -332,6 +342,18 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
         return IVORY_OK;
     }
 
+    /* I/O Board 0 ESDI Cable Status & DP8466 Controller */
+    if (pma == MERLIN_ESDI_CABLE_STATUS_PMA) {
+        *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, board->esdi_cable_status);
+        return IVORY_OK;
+    }
+    if (pma >= MERLIN_ESDI_DP8466_BASE_PMA &&
+        pma < (MERLIN_ESDI_DP8466_BASE_PMA + MERLIN_ESDI_DP8466_REGS)) {
+        uint32_t reg = pma - MERLIN_ESDI_DP8466_BASE_PMA;
+        *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, board->esdi_dp8466[reg]);
+        return IVORY_OK;
+    }
+
     /* I/O Board 0 Console / Serial / Video */
     if (merlin_is_console_pma(pma)) {
         uint32_t val = console_hw_read(&board->console, pma);
@@ -437,6 +459,31 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
             break;
         default:
             break;
+        }
+        return IVORY_OK;
+    }
+
+    /* I/O Board 0 ESDI Cable Status & DP8466 Controller */
+    if (pma == MERLIN_ESDI_CABLE_STATUS_PMA) {
+        board->esdi_cable_status = data;
+        return IVORY_OK;
+    }
+    if (pma >= MERLIN_ESDI_DP8466_BASE_PMA &&
+        pma < (MERLIN_ESDI_DP8466_BASE_PMA + MERLIN_ESDI_DP8466_REGS)) {
+        uint32_t reg = pma - MERLIN_ESDI_DP8466_BASE_PMA;
+        uint8_t val8 = (uint8_t)(data & 0xFFU);
+        board->esdi_dp8466[reg] = val8;
+        if (reg == 0x11U) {
+            if ((val8 & 0x01U) != 0U) {
+                board->esdi_dp8466[0x00U] = 0U;
+            }
+            if ((val8 & 0x40U) != 0U) {
+                board->esdi_dp8466[0x00U] |= 0x40U;
+            }
+        } else if (reg == 0x10U) {
+            if (val8 == 0x03U) {
+                board->esdi_dp8466[0x00U] |= 0x02U;
+            }
         }
         return IVORY_OK;
     }

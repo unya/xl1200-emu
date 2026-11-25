@@ -1,16 +1,19 @@
 /*
  * console_hw.c — Symbolics XL1200 Console, SCN68562 DUSCC, Intel 8237 DMAC,
- *                Video/Audio Control, and SLB Keyboard/Mouse Hardware
+ *                Am8158 Video Timing, Video/Audio Control, and SLB Input HW
  *
  * Clean-room implementation derived from:
  *   - emu/include/{ivory_hw.h, ivory_emu.h}
  *   - docs/hardware-reference/05-xl1200-workstation-peripherals.md
  *   - genera-original/sys.sct/i-sys/{console.lisp, wired-console.lisp}
+ *   - genera-original/sys.sct/l-sys/wired-console.lisp
+ *   - genera-original/sys.sct/sys/console.lisp (*symbolics-keyboard-mapping*)
  *   - genera-original/sys.sct/serial/{channel-defs.lisp, channels.lisp}
  */
 
 #include "ivory_emu.h"
 
+#include <ctype.h>
 #include <string.h>
 
 /* ========================================================================== *
@@ -25,6 +28,7 @@
 #define SERIAL_CTRL_RW_MASK       UINT32_C(0x00FF) /* <7:2> R/W control bits  */
 #define SERIAL_CTRL_RESET_L       UINT32_C(0x0080) /* <7> active-low reset    */
 #define SERIAL_CTRL_DMAC_IRQ_CLR  UINT32_C(0x0040) /* <6> active-low IRQ clr  */
+#define SERIAL_CTRL_DMAC_BANK_L   UINT32_C(0x0020) /* <5> active-low bank bit */
 #define SERIAL_CTRL_DEFAULT       UINT32_C(0x00CC) /* reset=1,irq=1,dtr=1,nmi=1 */
 
 /* SCN68562 DUSCC register indices (bits <5:0>, bit <5> = channel A/B) */
@@ -85,9 +89,75 @@
 #define SLB_TYPE_SERIAL_WINDOW    6U
 #define SLB_TYPE_SERIAL_IN        7U
 
+/* Authentic Symbolics SLB key numbers (sys/console.lisp:1137-1226, octal) */
+#define SLB_KEY_LOCAL             0000U
+#define SLB_KEY_CAPS_LOCK         0001U
+#define SLB_KEY_LEFT_HYPER        0002U
+#define SLB_KEY_LEFT_META         0003U
+#define SLB_KEY_RIGHT_CONTROL     0004U
+#define SLB_KEY_RIGHT_SUPER       0005U
+#define SLB_KEY_SCROLL            0006U
+#define SLB_KEY_MODE_LOCK         0007U
+#define SLB_KEY_SELECT            0010U
+#define SLB_KEY_LEFT_SYMBOL       0011U
+#define SLB_KEY_LEFT_SUPER        0012U
+#define SLB_KEY_LEFT_CONTROL      0013U
+#define SLB_KEY_SPACE             0014U
+#define SLB_KEY_RIGHT_META        0015U
+#define SLB_KEY_RIGHT_HYPER       0016U
+#define SLB_KEY_END               0017U
+#define SLB_KEY_RIGHT_SHIFT       0025U
+#define SLB_KEY_REPEAT            0026U
+#define SLB_KEY_ABORT             0027U
+#define SLB_KEY_LEFT_SHIFT        0030U
+#define SLB_KEY_RIGHT_SYMBOL      0036U
+#define SLB_KEY_HELP              0037U
+#define SLB_KEY_RUBOUT            0040U
+#define SLB_KEY_RETURN            0046U
+#define SLB_KEY_COMPLETE          0047U
+#define SLB_KEY_NETWORK           0050U
+#define SLB_KEY_LINE              0057U
+#define SLB_KEY_FUNCTION          0060U
+#define SLB_KEY_PAGE              0067U
+#define SLB_KEY_TAB               0070U
+#define SLB_KEY_BACKSPACE         0077U
+#define SLB_KEY_ESCAPE            0120U
+#define SLB_KEY_REFRESH           0121U
+#define SLB_KEY_SQUARE            0122U
+#define SLB_KEY_CIRCLE            0123U
+#define SLB_KEY_TRIANGLE          0124U
+#define SLB_KEY_CLEAR_INPUT       0125U
+#define SLB_KEY_SUSPEND           0126U
+#define SLB_KEY_RESUME            0127U
+
+#define SLB_PKT_KEY_DOWN(k)       ((uint16_t)(0xC000U | ((uint16_t)(k) & 0x7FU)))
+#define SLB_PKT_KEY_UP(k)         ((uint16_t)(0xD000U | ((uint16_t)(k) & 0x7FU)))
+
 /* ========================================================================== *
- * Internal Helpers                                                           *
+ * Internal FIFO & Serial Helpers                                             *
  * ========================================================================== */
+
+static bool rx_fifo_empty(const Xl1200Console *con) {
+    return con->rx_head == con->rx_tail;
+}
+
+static void rx_fifo_push(Xl1200Console *con, uint8_t byte_val) {
+    uint16_t next_head = (uint16_t)((con->rx_head + 1U) % XL1200_RX_FIFO_CAP);
+    if (next_head == con->rx_tail) {
+        return;
+    }
+    con->rx_fifo[con->rx_head] = byte_val;
+    con->rx_head = next_head;
+}
+
+static bool rx_fifo_pop(Xl1200Console *con, uint8_t *out) {
+    if (rx_fifo_empty(con)) {
+        return false;
+    }
+    *out = con->rx_fifo[con->rx_tail];
+    con->rx_tail = (uint16_t)((con->rx_tail + 1U) % XL1200_RX_FIFO_CAP);
+    return true;
+}
 
 static void console_reset_serial_chips(Xl1200Console *con) {
     memset(con->duscc_regs, 0, sizeof(con->duscc_regs));
@@ -99,16 +169,20 @@ static void console_reset_serial_chips(Xl1200Console *con) {
     con->duscc_poll_ready = false;
     con->serial_poll = 0U;
 
+    memset(con->rx_fifo, 0, sizeof(con->rx_fifo));
+    con->rx_head = 0U;
+    con->rx_tail = 0U;
+
     memset(con->dmac_regs, 0, sizeof(con->dmac_regs));
     memset(con->dmac_ch_addr, 0, sizeof(con->dmac_ch_addr));
     memset(con->dmac_ch_count, 0, sizeof(con->dmac_ch_count));
+    memset(con->dmac_ch_base_addr, 0, sizeof(con->dmac_ch_base_addr));
+    memset(con->dmac_ch_base_count, 0, sizeof(con->dmac_ch_base_count));
+    memset(con->dmac_ch_mode, 0, sizeof(con->dmac_ch_mode));
+    con->dmac_mask = 0x0FU;
     con->dmac_flipflop = false;
     /* All 4 DMA channels start masked after 8237 master clear. */
     con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] = 0x0FU;
-}
-
-static bool kbd_queue_empty(const Xl1200Console *con) {
-    return con->kbd_head == con->kbd_tail;
 }
 
 static void kbd_queue_push(Xl1200Console *con, uint16_t packet) {
@@ -120,7 +194,32 @@ static void kbd_queue_push(Xl1200Console *con, uint16_t packet) {
     con->kbd_head = next_head;
 }
 
-static uint8_t duscc_read_reg(const Xl1200Console *con, uint32_t reg) {
+/*
+ * Serialize a 16-bit SLB console packet onto the 8-bit serial wire format
+ * (l-sys/wired-console.lisp:272-337):
+ *   - Byte 1 (command): bit 7 = 1, bits <6:4> = packet type, bits <3:0> = cmd low
+ *   - Byte 2 (data, for 2-byte types 2,3,4,5,7): bit 7 = 0, bits <6:0> = payload
+ */
+static void slb_enqueue_wire_bytes(Xl1200Console *con, uint16_t packet) {
+    uint8_t pkt_type = (uint8_t)((packet >> 12) & 0x07U);
+    uint8_t cmd_byte = (uint8_t)(0x80U | ((packet >> 8) & 0x7FU));
+    rx_fifo_push(con, cmd_byte);
+
+    switch (pkt_type) {
+    case SLB_TYPE_ALL_KEYS_UP:
+    case SLB_TYPE_STATUS:
+    case SLB_TYPE_KEY_DOWN:
+    case SLB_TYPE_KEY_UP:
+    case SLB_TYPE_SERIAL_IN:
+        rx_fifo_push(con, (uint8_t)(packet & 0x7FU));
+        break;
+    default:
+        /* 1-byte commands: MOUSE-SWITCH, MOUSE-MOVE, SERIAL-WINDOW */
+        break;
+    }
+}
+
+static uint8_t duscc_read_reg(Xl1200Console *con, uint32_t reg) {
     uint32_t r = reg & DUSCC_REG_MASK;
     uint32_t local = r & DUSCC_LOCAL_MASK;
 
@@ -130,7 +229,7 @@ static uint8_t duscc_read_reg(const Xl1200Console *con, uint32_t reg) {
     if (local == DUSCC_REG_GSR) {
         uint8_t gsr = (uint8_t)(con->duscc_regs[DUSCC_REG_GSR] |
                                 DUSCC_GSR_TXRDY_A | DUSCC_GSR_TXRDY_B);
-        if (!kbd_queue_empty(con)) {
+        if (!rx_fifo_empty(con)) {
             gsr |= DUSCC_GSR_RXRDY_A;
         }
         return gsr;
@@ -140,6 +239,14 @@ static uint8_t duscc_read_reg(const Xl1200Console *con, uint32_t reg) {
     }
     if (local == DUSCC_REG_TRSR) {
         return (uint8_t)(con->duscc_regs[r] | DUSCC_TRSR_TX_EMPTY);
+    }
+    if (r == DUSCC_REG_RXFIFO) {
+        uint8_t byte_val = 0U;
+        if (rx_fifo_pop(con, &byte_val)) {
+            con->duscc_regs[DUSCC_REG_RXFIFO] = byte_val;
+            return byte_val;
+        }
+        return con->duscc_regs[DUSCC_REG_RXFIFO];
     }
     return con->duscc_regs[r];
 }
@@ -165,6 +272,10 @@ static void duscc_write_reg(Xl1200Console *con, uint32_t reg, uint8_t val) {
         } else if (val == DUSCC_CMD_RECV_RESET) {
             con->duscc_regs[ch_base | DUSCC_REG_RSR] = 0U;
             con->duscc_regs[ch_base | DUSCC_REG_RXFIFO] = 0U;
+            if (ch_base == 0U) {
+                con->rx_head = 0U;
+                con->rx_tail = 0U;
+            }
         }
         return;
     }
@@ -204,12 +315,13 @@ static void dmac_write_reg(Xl1200Console *con, uint32_t reg, uint8_t val) {
 
     if (r <= 0x07U) {
         uint32_t ch = r >> 1;
-        uint16_t *target = ((r & 1U) == 0U) ? &con->dmac_ch_addr[ch] : &con->dmac_ch_count[ch];
-        if (!con->dmac_flipflop) {
-            *target = (uint16_t)((*target & 0xFF00U) | val);
-        } else {
-            *target = (uint16_t)((*target & 0x00FFU) | ((uint16_t)val << 8));
-        }
+        uint16_t *cur = ((r & 1U) == 0U) ? &con->dmac_ch_addr[ch] : &con->dmac_ch_count[ch];
+        uint16_t *base = ((r & 1U) == 0U) ? &con->dmac_ch_base_addr[ch] : &con->dmac_ch_base_count[ch];
+        uint16_t next_val = !con->dmac_flipflop
+                                ? (uint16_t)((*cur & 0xFF00U) | val)
+                                : (uint16_t)((*cur & 0x00FFU) | ((uint16_t)val << 8));
+        *cur = next_val;
+        *base = next_val;
         con->dmac_flipflop = !con->dmac_flipflop;
         con->dmac_regs[r] = val;
         return;
@@ -218,16 +330,20 @@ static void dmac_write_reg(Xl1200Console *con, uint32_t reg, uint8_t val) {
     switch (r) {
     case DMAC_REG_COMMAND_STATUS:
     case DMAC_REG_REQUEST:
+        con->dmac_regs[r] = val;
+        break;
     case DMAC_REG_MODE:
         con->dmac_regs[r] = val;
+        con->dmac_ch_mode[val & 0x03U] = val;
         break;
     case DMAC_REG_SINGLE_MASK: {
         uint8_t ch_bit = (uint8_t)(1U << (val & 0x03U));
         if ((val & 0x04U) != 0U) {
-            con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] |= ch_bit;
+            con->dmac_mask |= ch_bit;
         } else {
-            con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] &= (uint8_t)~ch_bit;
+            con->dmac_mask &= (uint8_t)~ch_bit;
         }
+        con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] = con->dmac_mask;
         con->dmac_regs[DMAC_REG_SINGLE_MASK] = val;
         break;
     }
@@ -239,15 +355,21 @@ static void dmac_write_reg(Xl1200Console *con, uint32_t reg, uint8_t val) {
         memset(con->dmac_regs, 0, sizeof(con->dmac_regs));
         memset(con->dmac_ch_addr, 0, sizeof(con->dmac_ch_addr));
         memset(con->dmac_ch_count, 0, sizeof(con->dmac_ch_count));
+        memset(con->dmac_ch_base_addr, 0, sizeof(con->dmac_ch_base_addr));
+        memset(con->dmac_ch_base_count, 0, sizeof(con->dmac_ch_base_count));
+        memset(con->dmac_ch_mode, 0, sizeof(con->dmac_ch_mode));
+        con->dmac_mask = 0x0FU;
         con->dmac_flipflop = false;
         con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] = 0x0FU;
         break;
     case DMAC_REG_CLEAR_MASK:
+        con->dmac_mask = 0x00U;
         con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] = 0x00U;
         con->dmac_regs[DMAC_REG_CLEAR_MASK] = val;
         break;
     case DMAC_REG_WRITE_ALL_MASK:
-        con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] = (uint8_t)(val & 0x0FU);
+        con->dmac_mask = (uint8_t)(val & 0x0FU);
+        con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] = con->dmac_mask;
         break;
     default:
         con->dmac_regs[r] = val;
@@ -260,6 +382,188 @@ static void latch_serial_poll(Xl1200Console *con, uint8_t byte_val) {
     con->serial_poll = (uint32_t)byte_val;
     con->duscc_poll_ready = true;
 }
+
+/* ========================================================================== *
+ * Authentic Symbolics SLB Keymap Lookup (sys/console.lisp:1137-1226)         *
+ * ========================================================================== */
+
+static bool slb_lookup_ascii(int ch, uint8_t *out_key, bool *out_shift) {
+    uint8_t key = 0U;
+    bool shift = false;
+
+    if (ch >= 'a' && ch <= 'z') {
+        static const uint8_t lower_keys[26] = {
+            0051U, /* a */ 0022U, /* b */ 0021U, /* c */ 0052U, /* d */
+            0072U, /* e */ 0042U, /* f */ 0053U, /* g */ 0043U, /* h */
+            0064U, /* i */ 0054U, /* j */ 0044U, /* k */ 0055U, /* l */
+            0023U, /* m */ 0033U, /* n */ 0075U, /* o */ 0065U, /* p */
+            0071U, /* q */ 0062U, /* r */ 0041U, /* s */ 0073U, /* t */
+            0074U, /* u */ 0032U, /* v */ 0061U, /* w */ 0031U, /* x */
+            0063U, /* y */ 0020U  /* z */
+        };
+        key = lower_keys[ch - 'a'];
+        shift = false;
+    } else if (ch >= 'A' && ch <= 'Z') {
+        if (!slb_lookup_ascii(ch + ('a' - 'A'), out_key, out_shift)) {
+            return false;
+        }
+        *out_shift = true;
+        return true;
+    } else {
+        switch (ch) {
+        case ' ':  key = SLB_KEY_SPACE; break;
+        case '\r':
+        case '\n': key = SLB_KEY_RETURN; break;
+        case '\t': key = SLB_KEY_TAB; break;
+        case '\b': key = SLB_KEY_BACKSPACE; break;
+        case '\f': key = SLB_KEY_PAGE; break;
+        case 0x1B: key = SLB_KEY_ESCAPE; break;
+        case 0x7F: key = SLB_KEY_RUBOUT; break;
+
+        case '0':  key = 0105U; break;
+        case '1':  key = 0110U; break;
+        case '!':  key = 0110U; shift = true; break;
+        case '2':  key = 0101U; break;
+        case '@':  key = 0101U; shift = true; break;
+        case '3':  key = 0111U; break;
+        case '#':  key = 0111U; shift = true; break;
+        case '4':  key = 0102U; break;
+        case '$':  key = 0102U; shift = true; break;
+        case '5':  key = 0112U; break;
+        case '%':  key = 0112U; shift = true; break;
+        case '6':  key = 0103U; break;
+        case '^':  key = 0103U; shift = true; break;
+        case '7':  key = 0113U; break;
+        case '&':  key = 0113U; shift = true; break;
+        case '8':  key = 0104U; break;
+        case '*':  key = 0104U; shift = true; break;
+        case '9':  key = 0114U; break;
+
+        /* Symbolics new keyboard layout (sys/console.lisp:1158-1217) */
+        case '.':  key = 0024U; break;
+        case '>':  key = 0024U; shift = true; break;
+        case ',':  key = 0034U; break;
+        case '<':  key = 0034U; shift = true; break;
+        case '/':  key = 0035U; break;
+        case '?':  key = 0035U; shift = true; break;
+        case ';':  key = 0045U; break;
+        case ':':  key = 0100U; break; /* Dedicated unshifted Colon key */
+        case '\'': key = 0056U; break;
+        case '"':  key = 0056U; shift = true; break;
+        case ')':  key = 0066U; break; /* Unshifted ) / shifted ] */
+        case ']':  key = 0066U; shift = true; break;
+        case '(':  key = 0076U; break; /* Unshifted ( / shifted [ */
+        case '[':  key = 0076U; shift = true; break;
+        case '=':  key = 0106U; break;
+        case '+':  key = 0106U; shift = true; break;
+        case '\\': key = 0107U; break; /* Unshifted \ / shifted { */
+        case '{':  key = 0107U; shift = true; break;
+        case '-':  key = 0115U; break;
+        case '_':  key = 0115U; shift = true; break;
+        case '`':  key = 0116U; break;
+        case '~':  key = 0116U; shift = true; break;
+        case '|':  key = 0117U; break; /* Unshifted | / shifted } */
+        case '}':  key = 0117U; shift = true; break;
+
+        default:
+            return false;
+        }
+    }
+
+    *out_key = key;
+    *out_shift = shift;
+    return true;
+}
+
+static bool ascii_ieq(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+typedef struct SlbNamedKeyEntry {
+    const char *name;
+    uint8_t     key;
+} SlbNamedKeyEntry;
+
+static const SlbNamedKeyEntry g_slb_named_keys[] = {
+    { "return",        SLB_KEY_RETURN },
+    { "enter",         SLB_KEY_RETURN },
+    { "ret",           SLB_KEY_RETURN },
+    { "space",         SLB_KEY_SPACE },
+    { "sp",            SLB_KEY_SPACE },
+    { "escape",        SLB_KEY_ESCAPE },
+    { "esc",           SLB_KEY_ESCAPE },
+    { "tab",           SLB_KEY_TAB },
+    { "rubout",        SLB_KEY_RUBOUT },
+    { "delete",        SLB_KEY_RUBOUT },
+    { "del",           SLB_KEY_RUBOUT },
+    { "backspace",     SLB_KEY_BACKSPACE },
+    { "bs",            SLB_KEY_BACKSPACE },
+    { "help",          SLB_KEY_HELP },
+    { "abort",         SLB_KEY_ABORT },
+    { "suspend",       SLB_KEY_SUSPEND },
+    { "resume",        SLB_KEY_RESUME },
+    { "clear-input",   SLB_KEY_CLEAR_INPUT },
+    { "clearinput",    SLB_KEY_CLEAR_INPUT },
+    { "clear",         SLB_KEY_CLEAR_INPUT },
+    { "refresh",       SLB_KEY_REFRESH },
+    { "complete",      SLB_KEY_COMPLETE },
+    { "end",           SLB_KEY_END },
+    { "select",        SLB_KEY_SELECT },
+    { "network",       SLB_KEY_NETWORK },
+    { "function",      SLB_KEY_FUNCTION },
+    { "func",          SLB_KEY_FUNCTION },
+    { "line",          SLB_KEY_LINE },
+    { "page",          SLB_KEY_PAGE },
+    { "scroll",        SLB_KEY_SCROLL },
+    { "local",         SLB_KEY_LOCAL },
+    { "square",        SLB_KEY_SQUARE },
+    { "circle",        SLB_KEY_CIRCLE },
+    { "triangle",      SLB_KEY_TRIANGLE },
+    { "shift",         SLB_KEY_LEFT_SHIFT },
+    { "left-shift",    SLB_KEY_LEFT_SHIFT },
+    { "lshift",        SLB_KEY_LEFT_SHIFT },
+    { "right-shift",   SLB_KEY_RIGHT_SHIFT },
+    { "rshift",        SLB_KEY_RIGHT_SHIFT },
+    { "control",       SLB_KEY_LEFT_CONTROL },
+    { "ctrl",          SLB_KEY_LEFT_CONTROL },
+    { "left-control",  SLB_KEY_LEFT_CONTROL },
+    { "lctrl",         SLB_KEY_LEFT_CONTROL },
+    { "right-control", SLB_KEY_RIGHT_CONTROL },
+    { "rctrl",         SLB_KEY_RIGHT_CONTROL },
+    { "meta",          SLB_KEY_LEFT_META },
+    { "alt",           SLB_KEY_LEFT_META },
+    { "left-meta",     SLB_KEY_LEFT_META },
+    { "lmeta",         SLB_KEY_LEFT_META },
+    { "right-meta",    SLB_KEY_RIGHT_META },
+    { "rmeta",         SLB_KEY_RIGHT_META },
+    { "super",         SLB_KEY_LEFT_SUPER },
+    { "left-super",    SLB_KEY_LEFT_SUPER },
+    { "lsuper",        SLB_KEY_LEFT_SUPER },
+    { "right-super",   SLB_KEY_RIGHT_SUPER },
+    { "rsuper",        SLB_KEY_RIGHT_SUPER },
+    { "hyper",         SLB_KEY_LEFT_HYPER },
+    { "left-hyper",    SLB_KEY_LEFT_HYPER },
+    { "lhyper",        SLB_KEY_LEFT_HYPER },
+    { "right-hyper",   SLB_KEY_RIGHT_HYPER },
+    { "rhyper",        SLB_KEY_RIGHT_HYPER },
+    { "symbol",        SLB_KEY_LEFT_SYMBOL },
+    { "left-symbol",   SLB_KEY_LEFT_SYMBOL },
+    { "lsymbol",       SLB_KEY_LEFT_SYMBOL },
+    { "right-symbol",  SLB_KEY_RIGHT_SYMBOL },
+    { "rsymbol",       SLB_KEY_RIGHT_SYMBOL },
+    { "caps-lock",     SLB_KEY_CAPS_LOCK },
+    { "capslock",      SLB_KEY_CAPS_LOCK },
+    { "mode-lock",     SLB_KEY_MODE_LOCK },
+    { "modelock",      SLB_KEY_MODE_LOCK },
+    { "repeat",        SLB_KEY_REPEAT }
+};
 
 /* ========================================================================== *
  * Public API                                                                 *
@@ -448,18 +752,8 @@ void console_hw_push_key(Xl1200Console *con, uint16_t key_packet) {
     if (!con) {
         return;
     }
-    uint8_t pkt_type = (uint8_t)((key_packet >> 12) & 0x07U);
-    if (pkt_type != SLB_TYPE_ALL_KEYS_UP &&
-        pkt_type != SLB_TYPE_KEY_DOWN &&
-        pkt_type != SLB_TYPE_KEY_UP &&
-        pkt_type != SLB_TYPE_STATUS &&
-        pkt_type != SLB_TYPE_SERIAL_WINDOW &&
-        pkt_type != SLB_TYPE_SERIAL_IN &&
-        pkt_type != SLB_TYPE_MOUSE_SWITCH &&
-        pkt_type != SLB_TYPE_MOUSE_MOVE) {
-        return;
-    }
     kbd_queue_push(con, key_packet);
+    slb_enqueue_wire_bytes(con, key_packet);
     con->irq_pending = true;
 }
 
@@ -476,8 +770,7 @@ void console_hw_push_mouse(Xl1200Console *con, int32_t dx, int32_t dy, uint8_t b
         /*
          * wired-console.lisp:307-312 bit-reverses bits <10:8> of %TYPE-MOUSE-SWITCH
          * when loading wired-mouse-buttons, so pre-reverse <2:0> here.
-         * Bit 15 is set to guarantee a non-zero 16-bit SLB packet even when all
-         * buttons are released (wired-slb-console-handler stops on 0).
+         * Bit 15 is set to match the authentic SLB wire command byte (0x80..0x87).
          */
         uint16_t rev_buttons = (uint16_t)(((masked_buttons & 0x01U) << 2) |
                                           (masked_buttons & 0x02U) |
@@ -486,6 +779,7 @@ void console_hw_push_mouse(Xl1200Console *con, int32_t dx, int32_t dy, uint8_t b
                                      (SLB_TYPE_MOUSE_SWITCH << 12) |
                                      ((rev_buttons & 0x07U) << 8));
         kbd_queue_push(con, sw_pkt);
+        slb_enqueue_wire_bytes(con, sw_pkt);
         queued = true;
     }
 
@@ -502,10 +796,12 @@ void console_hw_push_mouse(Xl1200Console *con, int32_t dx, int32_t dy, uint8_t b
             int32_t sy = (rem_y > 0) ? 1 : ((rem_y < 0) ? -1 : 0);
             uint16_t xm = (sx > 0) ? 1U : ((sx < 0) ? 2U : 0U);
             uint16_t ym = (sy > 0) ? 1U : ((sy < 0) ? 2U : 0U);
-            uint16_t mv_pkt = (uint16_t)((SLB_TYPE_MOUSE_MOVE << 12) |
+            uint16_t mv_pkt = (uint16_t)(0x8000U |
+                                         (SLB_TYPE_MOUSE_MOVE << 12) |
                                          (xm << 10) |
                                          (ym << 8));
             kbd_queue_push(con, mv_pkt);
+            slb_enqueue_wire_bytes(con, mv_pkt);
             rem_x -= sx;
             rem_y -= sy;
             steps++;
@@ -515,5 +811,125 @@ void console_hw_push_mouse(Xl1200Console *con, int32_t dx, int32_t dy, uint8_t b
 
     if (queued) {
         con->irq_pending = true;
+    }
+}
+
+bool console_hw_push_ascii(Xl1200Console *con, int ch) {
+    if (!con) {
+        return false;
+    }
+    uint8_t key = 0U;
+    bool shift = false;
+    if (!slb_lookup_ascii(ch, &key, &shift)) {
+        return false;
+    }
+    if (shift) {
+        console_hw_push_key(con, SLB_PKT_KEY_DOWN(SLB_KEY_LEFT_SHIFT));
+    }
+    console_hw_push_key(con, SLB_PKT_KEY_DOWN(key));
+    console_hw_push_key(con, SLB_PKT_KEY_UP(key));
+    if (shift) {
+        console_hw_push_key(con, SLB_PKT_KEY_UP(SLB_KEY_LEFT_SHIFT));
+    }
+    return true;
+}
+
+bool console_hw_push_named_key(Xl1200Console *con, const char *name, bool down, bool up) {
+    if (!con || !name || name[0] == '\0') {
+        return false;
+    }
+
+    uint8_t key = 0U;
+    bool shift = false;
+    bool found = false;
+
+    for (size_t i = 0U; i < (sizeof(g_slb_named_keys) / sizeof(g_slb_named_keys[0])); i++) {
+        if (ascii_ieq(name, g_slb_named_keys[i].name)) {
+            key = g_slb_named_keys[i].key;
+            shift = false;
+            found = true;
+            break;
+        }
+    }
+
+    if (!found && name[1] == '\0') {
+        found = slb_lookup_ascii((unsigned char)name[0], &key, &shift);
+    }
+
+    if (!found) {
+        return false;
+    }
+
+    if (down) {
+        if (shift) {
+            console_hw_push_key(con, SLB_PKT_KEY_DOWN(SLB_KEY_LEFT_SHIFT));
+        }
+        console_hw_push_key(con, SLB_PKT_KEY_DOWN(key));
+    }
+    if (up) {
+        console_hw_push_key(con, SLB_PKT_KEY_UP(key));
+        if (shift) {
+            console_hw_push_key(con, SLB_PKT_KEY_UP(SLB_KEY_LEFT_SHIFT));
+        }
+    }
+    return true;
+}
+
+void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_sram_words) {
+    if (!con || !io_sram || io_sram_words == 0U || rx_fifo_empty(con)) {
+        return;
+    }
+
+    /* Check Intel 8237 controller enable (command bit <2> == 0) and Ch.0 unmasked (<0> == 0). */
+    if ((con->dmac_regs[DMAC_REG_COMMAND_STATUS] & 0x04U) != 0U) {
+        return;
+    }
+    if ((con->dmac_mask & 0x01U) != 0U) {
+        return;
+    }
+
+    /*
+     * Merlin I/O Board 0 8237 Ch.0 (console RX) maps its 16-bit byte address
+     * plus bit 16 from %merlin-serial-control-register bit <5> (0x20U -> +0x10000
+     * byte offset = word 0x4000 in io_sram).
+     *
+     * Byte lane within each 32-bit DTP_FIXNUM SRAM word (halfword byte-swapped):
+     *   idx&3 == 0 -> <15:8>, 1 -> <7:0>, 2 -> <31:24>, 3 -> <23:16>,
+     *   i.e., shift = ((byte_addr & 3U) ^ 1U) * 8U.
+     */
+    uint32_t bank_byte_base = ((con->serial_ctrl & SERIAL_CTRL_DMAC_BANK_L) != 0U)
+                                  ? UINT32_C(0x10000)
+                                  : UINT32_C(0x00000);
+    bool auto_init = (con->dmac_ch_mode[0] & 0x10U) != 0U;
+
+    uint8_t byte_val = 0U;
+    while (rx_fifo_pop(con, &byte_val)) {
+        uint32_t byte_addr = bank_byte_base + (uint32_t)con->dmac_ch_addr[0];
+        uint32_t word_idx = byte_addr >> 2;
+        if (word_idx < io_sram_words) {
+            uint32_t shift = ((byte_addr & 3U) ^ 1U) * 8U;
+            uint32_t ptr = io_sram[word_idx].q.pointer;
+            ptr = (ptr & ~(UINT32_C(0xFF) << shift)) | ((uint32_t)byte_val << shift);
+            io_sram[word_idx] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, ptr);
+        }
+
+        uint16_t prev_cnt = con->dmac_ch_count[0];
+        if (prev_cnt == 0U) {
+            /* Terminal count reached on Channel 0. */
+            con->irq_pending = true;
+            if (auto_init) {
+                con->dmac_ch_addr[0] = con->dmac_ch_base_addr[0];
+                con->dmac_ch_count[0] = con->dmac_ch_base_count[0];
+            } else {
+                con->dmac_ch_addr[0] = (uint16_t)(con->dmac_ch_addr[0] + 1U);
+                con->dmac_ch_count[0] = 0xFFFFU;
+                con->dmac_mask |= 0x01U;
+                con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] = con->dmac_mask;
+                break;
+            }
+        } else {
+            con->dmac_ch_addr[0] = (uint16_t)(con->dmac_ch_addr[0] + 1U);
+            con->dmac_ch_count[0] = (uint16_t)(prev_cnt - 1U);
+        }
     }
 }

@@ -65,6 +65,7 @@
 
 /* Standard SCSI CDB opcodes & status bytes */
 #define SCSI_OP_TEST_UNIT_READY 0x00U
+#define SCSI_OP_REZERO_UNIT     0x01U
 #define SCSI_OP_REQUEST_SENSE   0x03U
 #define SCSI_OP_READ_6          0x08U
 #define SCSI_OP_WRITE_6         0x0AU
@@ -104,9 +105,14 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
     uint8_t op = cdb[0];
     uint32_t xfer_req = wd_get_xfer_count(scsi);
     uint8_t scsi_status = SCSI_STATUS_GOOD;
+    bool dma_enabled = (scsi->merlin_ctrl & MERLIN_SCSI_CTRL_DMA_DISABLE) == 0U;
+    bool dma_transmit = (scsi->merlin_ctrl & MERLIN_SCSI_CTRL_DMA_TRANSMIT) != 0U;
+
+    scsi->dma_pending = false;
 
     switch (op) {
     case SCSI_OP_TEST_UNIT_READY:
+    case SCSI_OP_REZERO_UNIT:
         scsi->fifo_pos = 0U;
         scsi->fifo_len = 0U;
         break;
@@ -128,7 +134,6 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
         }
         scsi->fifo_pos = 0U;
         scsi->fifo_len = len;
-        scsi->dma_counter += len;
         wd_set_xfer_count(scsi, (xfer_req > len) ? (xfer_req - len) : 0U);
         break;
     }
@@ -151,7 +156,6 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
         memcpy(scsi->fifo, inquiry_data, len);
         scsi->fifo_pos = 0U;
         scsi->fifo_len = len;
-        scsi->dma_counter += len;
         wd_set_xfer_count(scsi, (xfer_req > len) ? (xfer_req - len) : 0U);
         break;
     }
@@ -174,7 +178,6 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
         memcpy(scsi->fifo, cap, len);
         scsi->fifo_pos = 0U;
         scsi->fifo_len = len;
-        scsi->dma_counter += len;
         wd_set_xfer_count(scsi, (xfer_req > len) ? (xfer_req - len) : 0U);
         break;
     }
@@ -227,7 +230,6 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
                     uint32_t done = (uint32_t)got;
                     scsi->fifo_pos = 0U;
                     scsi->fifo_len = done;
-                    scsi->dma_counter += done;
                     wd_set_xfer_count(scsi, (xfer_req > done) ? (xfer_req - done) : 0U);
                 }
             }
@@ -266,6 +268,15 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
             total_bytes = WD33C93_FIFO_SIZE;
         }
 
+        if (dma_enabled && dma_transmit && scsi->fifo_len == 0U && total_bytes > 0U &&
+            !target->read_only && target->fp != NULL &&
+            byte_off <= target->size_bytes &&
+            total_bytes <= (target->size_bytes - byte_off)) {
+            /* Wait for scsi_wd33c93_service_dma() to pull write payload from io_sram */
+            scsi->dma_pending = true;
+            return;
+        }
+
         if (target->read_only || target->fp == NULL ||
             byte_off > target->size_bytes ||
             total_bytes > (target->size_bytes - byte_off) ||
@@ -280,7 +291,6 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
                 uint32_t done = (uint32_t)total_bytes;
                 scsi->fifo_pos = 0U;
                 scsi->fifo_len = 0U;
-                scsi->dma_counter += done;
                 wd_set_xfer_count(scsi, (xfer_req > done) ? (xfer_req - done) : 0U);
             }
         }
@@ -296,6 +306,13 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
 
     scsi->regs[WD_REG_TARGET_LUN] = scsi_status;
     scsi->regs[WD_REG_CMD_PHASE] = 0x60U;
+
+    if (dma_enabled && !dma_transmit && scsi->fifo_len > 0U && scsi_status == SCSI_STATUS_GOOD) {
+        /* Defer INT until scsi_wd33c93_service_dma() finishes copying into io_sram */
+        scsi->dma_pending = true;
+        return;
+    }
+
     wd_raise_irq(scsi, WD_STAT_SELECT_XFER_OK);
 }
 
@@ -381,6 +398,7 @@ void scsi_wd33c93_reset(Wd33c93Scsi *scsi) {
     scsi->regs[WD_REG_STATUS] = WD_STAT_RESET_PLAIN;
     scsi->aux_status = WD_AUX_INT;
     scsi->irq_pending = false;
+    scsi->dma_pending = false;
 }
 
 IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
@@ -513,6 +531,7 @@ void scsi_wd33c93_write_port(Wd33c93Scsi *scsi, uint32_t pma, uint32_t value) {
     }
     if (pma == MERLIN_SCSI_START_WRAP_PMA) {
         scsi->start_wrap = value;
+        scsi->dma_counter = ((value & 0x07U) << 12) | (scsi->dma_counter & 0x0FFFU);
         return;
     }
     if (pma == MERLIN_SCSI_OVERRUN_PMA) {
@@ -524,7 +543,8 @@ void scsi_wd33c93_write_port(Wd33c93Scsi *scsi, uint32_t pma, uint32_t value) {
         return;
     }
     if (pma == MERLIN_SCSI_DMA_COUNTER_PMA) {
-        scsi->dma_counter = value;
+        uint32_t start_seg = scsi->start_wrap & 0x07U;
+        scsi->dma_counter = (start_seg << 12) | (value & 0x0FFFU);
         return;
     }
 
@@ -549,5 +569,98 @@ void scsi_wd33c93_write_port(Wd33c93Scsi *scsi, uint32_t pma, uint32_t value) {
     if (pma >= MERLIN_SCSI_POLL_READ_PMA && pma <= (MERLIN_SCSI_POLL_READ_PMA + 0x1FU)) {
         scsi->addr_reg = (uint8_t)(pma - MERLIN_SCSI_POLL_READ_PMA);
         return;
+    }
+}
+
+void scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint32_t io_sram_words) {
+    if (scsi == NULL || io_sram == NULL || io_sram_words == 0U || !scsi->dma_pending) {
+        return;
+    }
+    if ((scsi->merlin_ctrl & MERLIN_SCSI_CTRL_DMA_DISABLE) != 0U) {
+        return;
+    }
+
+    uint32_t start_seg = scsi->start_wrap & 0x07U;
+    uint32_t wrap_seg = (scsi->start_wrap >> 3) & 0x07U;
+    uint32_t idx = scsi->dma_counter & 0x7FFFU;
+    bool dma_transmit = (scsi->merlin_ctrl & MERLIN_SCSI_CTRL_DMA_TRANSMIT) != 0U;
+
+    if (!dma_transmit) {
+        /*
+         * SCSI -> Board 0 SRAM DMA read:
+         * Pack bytes in standard little-endian 32-bit DTP_FIXNUM words per
+         * merlin-scsi-disk-driver.lisp:244-254,518-536; dma_counter is a
+         * 15-bit 32-bit word offset into io_sram[0..0x7FFF].
+         */
+        uint32_t n = (scsi->fifo_len > scsi->fifo_pos) ? (scsi->fifo_len - scsi->fifo_pos) : 0U;
+        uint32_t off = 0U;
+
+        while (off < n) {
+            uint32_t w = 0U;
+            for (uint32_t lane = 0U; lane < 4U && (off + lane) < n; lane++) {
+                w |= ((uint32_t)scsi->fifo[scsi->fifo_pos + off + lane]) << (lane * 8U);
+            }
+            if (idx < io_sram_words) {
+                io_sram[idx] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, w);
+            }
+            idx = (idx + 1U) & 0x7FFFU;
+            if (wrap_seg != start_seg && ((idx >> 12) & 0x07U) == wrap_seg) {
+                idx = start_seg << 12;
+            }
+            off += 4U;
+        }
+
+        scsi->dma_counter = idx;
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        scsi->aux_status &= (uint8_t)~WD_AUX_DBR;
+        scsi->dma_pending = false;
+        wd_raise_irq(scsi, WD_STAT_SELECT_XFER_OK);
+    } else {
+        /*
+         * Board 0 SRAM -> SCSI DMA write:
+         * Pull write payload from io_sram[dma_counter..] into fifo and complete CDB.
+         */
+        uint8_t target_id = (uint8_t)(scsi->regs[WD_REG_DEST_ID] & 0x07U);
+        ScsiDiskTarget *target = &scsi->targets[target_id];
+        const uint8_t *cdb = &scsi->regs[WD_REG_CDB0];
+        uint8_t op = cdb[0];
+        uint32_t blk_sz = target->block_size ? target->block_size : WD33C93_BLOCK_SIZE_BYTES;
+        uint32_t blocks = 0U;
+        if (op == SCSI_OP_WRITE_6) {
+            blocks = (cdb[4] == 0U) ? 256U : (uint32_t)cdb[4];
+        } else if (op == SCSI_OP_WRITE_10) {
+            blocks = ((uint32_t)cdb[7] << 8) | (uint32_t)cdb[8];
+        }
+        uint32_t xfer_req = wd_get_xfer_count(scsi);
+        uint64_t total_bytes = (uint64_t)blocks * (uint64_t)blk_sz;
+        if (xfer_req > 0U && (uint64_t)xfer_req < total_bytes) {
+            total_bytes = xfer_req;
+        }
+        if (total_bytes > WD33C93_FIFO_SIZE) {
+            total_bytes = WD33C93_FIFO_SIZE;
+        }
+
+        uint32_t n = (uint32_t)total_bytes;
+        uint32_t off = 0U;
+        while (off < n) {
+            uint32_t w = (idx < io_sram_words) ? io_sram[idx].q.pointer : 0U;
+            for (uint32_t lane = 0U; lane < 4U && (off + lane) < n; lane++) {
+                scsi->fifo[off + lane] = (uint8_t)((w >> (lane * 8U)) & 0xFFU);
+            }
+            idx = (idx + 1U) & 0x7FFFU;
+            if (wrap_seg != start_seg && ((idx >> 12) & 0x07U) == wrap_seg) {
+                idx = start_seg << 12;
+            }
+            off += 4U;
+        }
+
+        scsi->dma_counter = idx;
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = n;
+        scsi->dma_pending = false;
+        if (target->attached) {
+            wd_execute_cdb(scsi, target);
+        }
     }
 }

@@ -1062,6 +1062,7 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define MERLIN_SCSI_IO_BUF_BASE_PMA      UINT32_C(0x40005000) /* + #o50000           */
 #define MERLIN_SCSI_IO_BUF_WORDS         UINT32_C(0x00002000) /* #o20000 words       */
 
+#define MERLIN_ESDI_CABLE_STATUS_PMA     UINT32_C(0x44014000)
 #define MERLIN_SERIAL_CTRL_PMA           UINT32_C(0x44014800) /* #o10400244000       */
 #define MERLIN_SCSI_CTRL_PMA             UINT32_C(0x44015000) /* #o10400250000       */
 #define MERLIN_DUSCC_WRITE_PMA           UINT32_C(0x44017000) /* #o10400270000       */
@@ -1074,6 +1075,8 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define MERLIN_SCSI_OVERRUN_PMA          UINT32_C(0x4401A800) /* #o10400324000       */
 #define MERLIN_SCSI_TRIGGER_PMA          UINT32_C(0x4401B000) /* #o10400330000       */
 #define MERLIN_SCSI_DMA_COUNTER_PMA      UINT32_C(0x4401B800) /* #o10400334000       */
+#define MERLIN_ESDI_DP8466_BASE_PMA      UINT32_C(0x44020000) /* DP8466 ESDI ctrl    */
+#define MERLIN_ESDI_DP8466_REGS          UINT32_C(0x40)
 #define MERLIN_VIDEO_VPOS_PMA            UINT32_C(0x44024000) /* #o10400440000       */
 #define MERLIN_VIDEO_CTRL_PMA            UINT32_C(0x4402C000) /* #o10400540000       */
 #define MERLIN_VIDEO_8158_DATA_PMA       UINT32_C(0x4402D000) /* #o10400550000       */

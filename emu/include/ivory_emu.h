@@ -162,6 +162,7 @@ struct Wd33c93Scsi {
     uint32_t       fifo_pos;
     uint32_t       fifo_len;
     bool           irq_pending;
+    bool           dma_pending;
     ScsiDiskTarget targets[WD33C93_MAX_TARGETS];
 };
 
@@ -172,12 +173,14 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
 void        scsi_wd33c93_detach_all(Wd33c93Scsi *scsi);
 uint32_t    scsi_wd33c93_read_port(Wd33c93Scsi *scsi, uint32_t pma);
 void        scsi_wd33c93_write_port(Wd33c93Scsi *scsi, uint32_t pma, uint32_t value);
+void        scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint32_t io_sram_words);
 
 /* ========================================================================== *
  * 6. XL1200 CONSOLE HARDWARE & SDL3 FRONTEND (console_hw.c, sdl_console.c)   *
  * ========================================================================== */
 
 #define XL1200_KBD_QUEUE_CAP 256U
+#define XL1200_RX_FIFO_CAP   512U
 
 struct Xl1200Console {
     uint32_t width;
@@ -198,11 +201,19 @@ struct Xl1200Console {
     uint8_t  dmac_regs[16];
     uint16_t dmac_ch_addr[4];
     uint16_t dmac_ch_count[4];
+    uint16_t dmac_ch_base_addr[4];
+    uint16_t dmac_ch_base_count[4];
+    uint8_t  dmac_ch_mode[4];
+    uint8_t  dmac_mask;
     bool     dmac_flipflop;
 
     uint16_t kbd_queue[XL1200_KBD_QUEUE_CAP];
     uint16_t kbd_head;
     uint16_t kbd_tail;
+
+    uint8_t  rx_fifo[XL1200_RX_FIFO_CAP];
+    uint16_t rx_head;
+    uint16_t rx_tail;
 
     int32_t  mouse_dx;
     int32_t  mouse_dy;
@@ -221,6 +232,9 @@ uint32_t    console_hw_read(Xl1200Console *con, uint32_t pma);
 void        console_hw_write(Xl1200Console *con, uint32_t pma, uint32_t value);
 void        console_hw_push_key(Xl1200Console *con, uint16_t key_packet);
 void        console_hw_push_mouse(Xl1200Console *con, int32_t dx, int32_t dy, uint8_t buttons);
+bool        console_hw_push_ascii(Xl1200Console *con, int ch);
+bool        console_hw_push_named_key(Xl1200Console *con, const char *name, bool down, bool up);
+void        console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_sram_words);
 
 IvoryStatus sdl_console_open(Xl1200Console *con, const char *title);
 void        sdl_console_close(Xl1200Console *con);
@@ -239,6 +253,8 @@ struct MerlinBoard {
     uint32_t                  leds;
     uint32_t                  timers[16];
     uint32_t                  vic068[0x100];
+    uint8_t                   esdi_dp8466[64];
+    uint32_t                  esdi_cable_status;
 
     uint32_t                  interval_timer_count;
     uint32_t                  interval_timer_ctrl;

@@ -1,22 +1,30 @@
 /*
- * main.c — Symbolics XL1200 Hardware Emulator CLI & SDL3 Execution Loop
+ * main.c — Symbolics XL1200 Hardware Emulator CLI, SDL3 Loop & Console Puppet
  */
 
 #include "ivory_emu.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define SDL_FRAME_SLICE_STEPS UINT64_C(5000)
+#define SDL_FRAME_SLICE_STEPS     UINT64_C(5000)
+#define PUPPET_DEFAULT_WAIT_CHUNK UINT64_C(50000)
+#define PUPPET_KEY_EDGE_STEPS     UINT64_C(50000)
+#define FNV1A_64_OFFSET           UINT64_C(0xCBF29CE484222325)
+#define FNV1A_64_PRIME            UINT64_C(0x00000100000001B3)
 
 typedef struct EmuCliConfig {
     const char *rom_path;
     const char *kernel_path;
     const char *disk_path;
     const char *dump_pbm_path;
+    const char *puppet_inline;
+    const char *puppet_file;
+    bool        puppet_stdio;
     bool        headless;
     bool        trace;
     bool        has_steps;
@@ -29,15 +37,18 @@ static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [OPTIONS]\n"
             "Options:\n"
-            "  --rom <path>      Load IFEP Boot PROM image\n"
-            "  --kernel <path>   Load IFEP Kernel image\n"
-            "  --disk <path>     Attach SCSI disk image (target ID 0)\n"
-            "  --dump-pbm <path> Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
-            "  --headless        Disable SDL3 console window\n"
-            "  --trace           Enable instruction execution trace\n"
-            "  --steps <count>   Stop after <count> instructions\n"
-            "  --break <hex_vma> Break at VMA (hex, e.g. 0xF8007162)\n"
-            "  -h, --help        Show this help message\n",
+            "  --rom <path>          Load IFEP Boot PROM image\n"
+            "  --kernel <path>       Load IFEP Kernel image\n"
+            "  --disk <path>         Attach SCSI disk image (target ID 0)\n"
+            "  --dump-pbm <path>     Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
+            "  --puppet <commands>   Run semicolon/newline-separated puppet script\n"
+            "  --puppet-file <path>  Run puppet command script from file\n"
+            "  --puppet-stdio        Run interactive line-by-line puppet on stdin/stdout\n"
+            "  --headless            Disable SDL3 console window\n"
+            "  --trace               Enable instruction execution trace\n"
+            "  --steps <count>       Stop after <count> instructions\n"
+            "  --break <hex_vma>     Break at VMA (hex, e.g. 0xF8007162)\n"
+            "  -h, --help            Show this help message\n",
             prog);
 }
 
@@ -61,6 +72,16 @@ static const char *status_name(IvoryStatus st) {
     }
 }
 
+static const char *pc_phase_name(const IvoryCpu *cpu) {
+    if (cpu->pc.q.data_type == DTP_EVEN_PC) {
+        return "EVEN";
+    }
+    if (cpu->pc.q.data_type == DTP_ODD_PC) {
+        return "ODD";
+    }
+    return "OTHER";
+}
+
 static bool parse_u64(const char *s, int base, uint64_t *out) {
     if (!s || *s == '\0') {
         return false;
@@ -72,6 +93,20 @@ static bool parse_u64(const char *s, int base, uint64_t *out) {
         return false;
     }
     *out = (uint64_t)val;
+    return true;
+}
+
+static bool parse_i64(const char *s, int base, int64_t *out) {
+    if (!s || *s == '\0') {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    long long val = strtoll(s, &end, base);
+    if (errno != 0 || !end || *end != '\0') {
+        return false;
+    }
+    *out = (int64_t)val;
     return true;
 }
 
@@ -108,6 +143,20 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->dump_pbm_path = argv[++i];
+        } else if (strcmp(arg, "--puppet") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --puppet requires a command string\n");
+                return false;
+            }
+            cfg->puppet_inline = argv[++i];
+        } else if (strcmp(arg, "--puppet-file") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --puppet-file requires a path\n");
+                return false;
+            }
+            cfg->puppet_file = argv[++i];
+        } else if (strcmp(arg, "--puppet-stdio") == 0) {
+            cfg->puppet_stdio = true;
         } else if (strcmp(arg, "--headless") == 0) {
             cfg->headless = true;
         } else if (strcmp(arg, "--trace") == 0) {
@@ -142,6 +191,14 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
         }
     }
 
+    int puppet_modes = (cfg->puppet_inline != NULL ? 1 : 0) +
+                       (cfg->puppet_file != NULL ? 1 : 0) +
+                       (cfg->puppet_stdio ? 1 : 0);
+    if (puppet_modes > 1) {
+        fprintf(stderr, "error: specify at most one of --puppet, --puppet-file, --puppet-stdio\n");
+        return false;
+    }
+
     return true;
 }
 
@@ -157,7 +214,66 @@ static void print_ifep_summary(const char *label, const char *path, const IfepIm
     }
 }
 
-static IvoryStatus dump_vram_pbm(const char *path, const MerlinBoard *board, const IvoryMem *mem) {
+static void compute_vram_metrics(const MerlinBoard *board, const IvoryMem *mem,
+                                 size_t *out_nonzero, size_t *out_nonbg, uint64_t *out_hash) {
+    size_t nonzero = 0U;
+    size_t nonbg = 0U;
+    uint64_t hash = FNV1A_64_OFFSET;
+
+    if (mem && mem->vram) {
+        for (uint32_t i = 0U; i < mem->vram_words; i++) {
+            uint32_t w = (uint32_t)mem->vram[i].q.pointer;
+            if (w != 0U) {
+                nonzero++;
+                if (w != UINT32_C(0xFFFFFFFF)) {
+                    nonbg++;
+                }
+            }
+        }
+
+        uint32_t width = (board && board->console.width != 0U)
+                             ? board->console.width
+                             : XL1200_CONSOLE_WIDTH;
+        uint32_t height = (board && board->console.height != 0U)
+                              ? board->console.height
+                              : XL1200_CONSOLE_HEIGHT;
+        uint32_t stride = (board && board->console.words_per_line != 0U)
+                              ? board->console.words_per_line
+                              : XL1200_CONSOLE_WORDS_PER_LINE;
+        uint32_t visible_words = (width + 31U) / 32U;
+
+        for (uint32_t y = 0U; y < height; y++) {
+            size_t row_base = (size_t)y * (size_t)stride;
+            for (uint32_t wx = 0U; wx < visible_words; wx++) {
+                size_t idx = row_base + (size_t)wx;
+                uint32_t bits = (idx < (size_t)mem->vram_words)
+                                    ? (uint32_t)mem->vram[idx].q.pointer
+                                    : 0U;
+                hash ^= (uint64_t)(bits & 0xFFU);
+                hash *= FNV1A_64_PRIME;
+                hash ^= (uint64_t)((bits >> 8) & 0xFFU);
+                hash *= FNV1A_64_PRIME;
+                hash ^= (uint64_t)((bits >> 16) & 0xFFU);
+                hash *= FNV1A_64_PRIME;
+                hash ^= (uint64_t)((bits >> 24) & 0xFFU);
+                hash *= FNV1A_64_PRIME;
+            }
+        }
+    }
+
+    if (out_nonzero) {
+        *out_nonzero = nonzero;
+    }
+    if (out_nonbg) {
+        *out_nonbg = nonbg;
+    }
+    if (out_hash) {
+        *out_hash = hash;
+    }
+}
+
+static IvoryStatus dump_vram_pbm(const char *path, const MerlinBoard *board,
+                                 const IvoryMem *mem, bool verbose) {
     if (!path || !board || !mem || !mem->vram) {
         return IVORY_ERR_INVALID_ARG;
     }
@@ -209,34 +325,27 @@ static IvoryStatus dump_vram_pbm(const char *path, const MerlinBoard *board, con
     if (fclose(fp) != 0) {
         return IVORY_ERR_IO;
     }
-    printf("  dumped PBM   = %s (%ux%u, stride=%u words/line, bow=%u)\n",
-           path, w, h, stride, bow_mode ? 1U : 0U);
+    if (verbose) {
+        printf("  dumped PBM   = %s (%ux%u, stride=%u words/line, bow=%u)\n",
+               path, w, h, stride, bow_mode ? 1U : 0U);
+    }
     return IVORY_OK;
 }
 
 static void print_final_state(const IvoryCpu *cpu, const MerlinBoard *board,
                               const IvoryMem *mem, IvoryStatus status) {
-    const char *phase = (cpu->pc.q.data_type == DTP_EVEN_PC) ? "EVEN" :
-                        (cpu->pc.q.data_type == DTP_ODD_PC)  ? "ODD"  : "OTHER";
     size_t vram_nonzero = 0U;
     size_t vram_nonbg = 0U;
-    if (mem && mem->vram) {
-        for (uint32_t i = 0; i < mem->vram_words; i++) {
-            uint32_t w = (uint32_t)mem->vram[i].q.pointer;
-            if (w != 0U) {
-                vram_nonzero++;
-                if (w != UINT32_C(0xFFFFFFFF)) {
-                    vram_nonbg++;
-                }
-            }
-        }
-    }
+    uint64_t vram_hash = 0U;
+    compute_vram_metrics(board, mem, &vram_nonzero, &vram_nonbg, &vram_hash);
+
     printf("\n=== XL1200 Final State ===\n");
     printf("  status       = %d (%s)\n", (int)status, status_name(status));
     printf("  instr_count  = %" PRIu64 " (cycles=%" PRIu64 ")\n",
            cpu->instr_count, cpu->cycle_count);
     printf("  PC           = %s:0x%08X  CONT = 0x%08X\n",
-           phase, (uint32_t)cpu->pc.q.pointer, (uint32_t)cpu->continuation.q.pointer);
+           pc_phase_name(cpu), (uint32_t)cpu->pc.q.pointer,
+           (uint32_t)cpu->continuation.q.pointer);
     printf("  FP           = 0x%08X  LP = 0x%08X  SP = 0x%08X\n",
            (uint32_t)cpu->fp.q.pointer,
            (uint32_t)cpu->lp.q.pointer,
@@ -251,12 +360,471 @@ static void print_final_state(const IvoryCpu *cpu, const MerlinBoard *board,
     printf("  leds         = 0x%08X  vram_dirty = %s  vram_nonzero = %zu  vram_nonbg = %zu  video_ctrl = 0x%08X\n",
            board->leds, board->console.vram_dirty ? "true" : "false",
            vram_nonzero, vram_nonbg, board->console.video_ctrl);
+    printf("  vram_hash    = 0x%016" PRIX64 "\n", vram_hash);
     printf("  last_status  = %d (%s)  last_trap = 0o%04o  last_fault_vma = 0x%08X\n",
            (int)cpu->last_status, status_name(cpu->last_status),
            (unsigned)cpu->last_trap, cpu->last_fault_vma);
     if (cpu->error_msg[0] != '\0') {
         printf("  error_msg    = %s\n", cpu->error_msg);
     }
+}
+
+static IvoryStatus run_cpu_budget(IvoryCpu *cpu, MerlinBoard *board, const IvoryMem *mem,
+                                  uint64_t steps, uint32_t break_vma, bool has_break,
+                                  bool sdl_opened, uint64_t *out_executed) {
+    uint64_t start_instr = cpu->instr_count;
+    IvoryStatus st = IVORY_OK;
+
+    if (!sdl_opened) {
+        st = ivory_cpu_run(cpu, steps, break_vma, has_break);
+    } else {
+        uint64_t remaining = steps;
+        bool bounded = (steps > 0U);
+        while (!board->console.quit_requested && !cpu->halted) {
+            if (bounded && remaining == 0U) {
+                break;
+            }
+            uint64_t slice = SDL_FRAME_SLICE_STEPS;
+            if (bounded && remaining < slice) {
+                slice = remaining;
+            }
+            uint64_t before = cpu->instr_count;
+            st = ivory_cpu_run(cpu, slice, break_vma, has_break);
+            uint64_t delta = cpu->instr_count - before;
+            if (bounded) {
+                remaining = (delta >= remaining) ? 0U : (remaining - delta);
+            }
+            sdl_console_poll_events(&board->console);
+            sdl_console_present(&board->console, mem);
+            if (st != IVORY_OK) {
+                break;
+            }
+            if (has_break && (uint32_t)cpu->pc.q.pointer == break_vma) {
+                break;
+            }
+        }
+    }
+
+    if (out_executed) {
+        *out_executed = cpu->instr_count - start_instr;
+    }
+    return st;
+}
+
+/* ========================================================================== *
+ * Hardware-Level Console Puppet Driver                                       *
+ * ========================================================================== */
+
+typedef struct PuppetContext {
+    IvoryCpu    *cpu;
+    MerlinBoard *board;
+    const IvoryMem *mem;
+    uint32_t     break_vma;
+    bool         has_break;
+    bool         sdl_opened;
+    bool         quit_requested;
+    IvoryStatus  last_run_status;
+    bool         had_error;
+} PuppetContext;
+
+static void puppet_print_state_line(const char *cmd, const PuppetContext *ctx) {
+    size_t vram_nonzero = 0U;
+    size_t vram_nonbg = 0U;
+    uint64_t vram_hash = 0U;
+    compute_vram_metrics(ctx->board, ctx->mem, &vram_nonzero, &vram_nonbg, &vram_hash);
+    printf("OK %s instr=%" PRIu64 " pc=%s:0x%08X leds=0x%08X vram_nonzero=%zu "
+           "vram_nonbg=%zu vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X halted=%s\n",
+           cmd,
+           ctx->cpu->instr_count,
+           pc_phase_name(ctx->cpu),
+           (uint32_t)ctx->cpu->pc.q.pointer,
+           ctx->board->leds,
+           vram_nonzero,
+           vram_nonbg,
+           vram_hash,
+           ctx->board->console.video_ctrl,
+           ctx->cpu->halted ? "true" : "false");
+    fflush(stdout);
+}
+
+static char *trim_whitespace(char *s) {
+    while (*s != '\0' && isspace((unsigned char)*s)) {
+        s++;
+    }
+    size_t len = strlen(s);
+    while (len > 0U && isspace((unsigned char)s[len - 1U])) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
+    char *line = trim_whitespace(raw_line);
+    if (line[0] == '\0' || line[0] == '#') {
+        return true;
+    }
+
+    /* Extract command token without destroying spaces in trailing `type <text>` */
+    char *sp = line;
+    while (*sp != '\0' && !isspace((unsigned char)*sp)) {
+        sp++;
+    }
+    char *rest = sp;
+    if (*sp != '\0') {
+        *sp = '\0';
+        rest = sp + 1;
+        while (*rest != '\0' && (*rest == ' ' || *rest == '\t')) {
+            rest++;
+        }
+    }
+
+    if (strcmp(line, "state") == 0) {
+        puppet_print_state_line("state", ctx);
+        return true;
+    }
+
+    if (strcmp(line, "quit") == 0) {
+        ctx->quit_requested = true;
+        printf("OK quit\n");
+        fflush(stdout);
+        return true;
+    }
+
+    if (strcmp(line, "step") == 0) {
+        uint64_t n = 0U;
+        if (!parse_u64(rest, 0, &n) || n == 0U) {
+            printf("ERR step invalid count '%s'\n", rest);
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        uint64_t exec = 0U;
+        IvoryStatus st = run_cpu_budget(ctx->cpu, ctx->board, ctx->mem, n,
+                                        ctx->break_vma, ctx->has_break, ctx->sdl_opened, &exec);
+        ctx->last_run_status = st;
+        if ((int)st < 0) {
+            printf("ERR step status=%d (%s) executed=%" PRIu64 " pc=%s:0x%08X\n",
+                   (int)st, status_name(st), exec, pc_phase_name(ctx->cpu),
+                   (uint32_t)ctx->cpu->pc.q.pointer);
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        puppet_print_state_line("step", ctx);
+        return true;
+    }
+
+    if (strcmp(line, "wait-vram") == 0) {
+        char arg1[64] = {0};
+        char arg2[64] = {0};
+        int ntok = sscanf(rest, "%63s %63s", arg1, arg2);
+        uint64_t max_steps = 0U;
+        uint64_t chunk = PUPPET_DEFAULT_WAIT_CHUNK;
+        if (ntok < 1 || !parse_u64(arg1, 0, &max_steps) || max_steps == 0U) {
+            printf("ERR wait-vram invalid max_steps '%s'\n", rest);
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        if (ntok >= 2 && (!parse_u64(arg2, 0, &chunk) || chunk == 0U)) {
+            printf("ERR wait-vram invalid chunk '%s'\n", arg2);
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+
+        uint64_t initial_hash = 0U;
+        compute_vram_metrics(ctx->board, ctx->mem, NULL, NULL, &initial_hash);
+
+        uint64_t total = 0U;
+        bool changed = false;
+        uint64_t cur_hash = initial_hash;
+        IvoryStatus st = IVORY_OK;
+
+        while (total < max_steps && !ctx->cpu->halted && !ctx->board->console.quit_requested) {
+            uint64_t slice = (max_steps - total < chunk) ? (max_steps - total) : chunk;
+            uint64_t exec = 0U;
+            st = run_cpu_budget(ctx->cpu, ctx->board, ctx->mem, slice,
+                                ctx->break_vma, ctx->has_break, ctx->sdl_opened, &exec);
+            ctx->last_run_status = st;
+            total += exec;
+
+            compute_vram_metrics(ctx->board, ctx->mem, NULL, NULL, &cur_hash);
+            if (cur_hash != initial_hash) {
+                changed = true;
+                break;
+            }
+            if (st != IVORY_OK || exec == 0U) {
+                break;
+            }
+            if (ctx->has_break && (uint32_t)ctx->cpu->pc.q.pointer == ctx->break_vma) {
+                break;
+            }
+        }
+
+        if ((int)st < 0) {
+            printf("ERR wait-vram status=%d (%s) steps=%" PRIu64 " pc=%s:0x%08X\n",
+                   (int)st, status_name(st), total, pc_phase_name(ctx->cpu),
+                   (uint32_t)ctx->cpu->pc.q.pointer);
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+
+        size_t vram_nonzero = 0U;
+        size_t vram_nonbg = 0U;
+        compute_vram_metrics(ctx->board, ctx->mem, &vram_nonzero, &vram_nonbg, &cur_hash);
+        printf("OK wait-vram changed=%s steps=%" PRIu64 " instr=%" PRIu64
+               " pc=%s:0x%08X leds=0x%08X vram_nonzero=%zu vram_nonbg=%zu "
+               "vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X halted=%s\n",
+               changed ? "true" : "false",
+               total,
+               ctx->cpu->instr_count,
+               pc_phase_name(ctx->cpu),
+               (uint32_t)ctx->cpu->pc.q.pointer,
+               ctx->board->leds,
+               vram_nonzero,
+               vram_nonbg,
+               cur_hash,
+               ctx->board->console.video_ctrl,
+               ctx->cpu->halted ? "true" : "false");
+        fflush(stdout);
+        return true;
+    }
+
+    if (strcmp(line, "key") == 0) {
+        if (*rest == '\0') {
+            printf("ERR key requires a key name\n");
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        if (!console_hw_push_named_key(&ctx->board->console, rest, true, false)) {
+            printf("ERR key unknown '%s'\n", rest);
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        IvoryStatus st = run_cpu_budget(ctx->cpu, ctx->board, ctx->mem, PUPPET_KEY_EDGE_STEPS,
+                                        ctx->break_vma, ctx->has_break, ctx->sdl_opened, NULL);
+        ctx->last_run_status = st;
+        if ((int)st < 0) {
+            printf("ERR key status=%d (%s) name=%s\n", (int)st, status_name(st), rest);
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        (void)console_hw_push_named_key(&ctx->board->console, rest, false, true);
+        st = run_cpu_budget(ctx->cpu, ctx->board, ctx->mem, PUPPET_KEY_EDGE_STEPS,
+                            ctx->break_vma, ctx->has_break, ctx->sdl_opened, NULL);
+        ctx->last_run_status = st;
+        if ((int)st < 0) {
+            printf("ERR key status=%d (%s) name=%s\n", (int)st, status_name(st), rest);
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        puppet_print_state_line("key", ctx);
+        return true;
+    }
+
+    if (strcmp(line, "keydown") == 0) {
+        if (*rest == '\0' || !console_hw_push_named_key(&ctx->board->console, rest, true, false)) {
+            printf("ERR keydown unknown '%s'\n", rest);
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        printf("OK keydown name=%s\n", rest);
+        fflush(stdout);
+        return true;
+    }
+
+    if (strcmp(line, "keyup") == 0) {
+        if (*rest == '\0' || !console_hw_push_named_key(&ctx->board->console, rest, false, true)) {
+            printf("ERR keyup unknown '%s'\n", rest);
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        printf("OK keyup name=%s\n", rest);
+        fflush(stdout);
+        return true;
+    }
+
+    if (strcmp(line, "type") == 0) {
+        size_t sent = 0U;
+        for (const char *p = rest; *p != '\0'; p++) {
+            int ch = (unsigned char)*p;
+            if (*p == '\\' && p[1] != '\0') {
+                p++;
+                switch (*p) {
+                case 'n':  ch = '\n'; break;
+                case 'r':  ch = '\r'; break;
+                case 't':  ch = '\t'; break;
+                case 'b':  ch = '\b'; break;
+                case 'e':  ch = 0x1B; break;
+                case '\\': ch = '\\'; break;
+                default:   ch = (unsigned char)*p; break;
+                }
+            }
+            if (!console_hw_push_ascii(&ctx->board->console, ch)) {
+                printf("ERR type unsupported char 0x%02X\n", (unsigned)ch);
+                fflush(stdout);
+                ctx->had_error = true;
+                return false;
+            }
+            sent++;
+            IvoryStatus st = run_cpu_budget(ctx->cpu, ctx->board, ctx->mem, PUPPET_KEY_EDGE_STEPS,
+                                            ctx->break_vma, ctx->has_break, ctx->sdl_opened, NULL);
+            ctx->last_run_status = st;
+            if ((int)st < 0) {
+                printf("ERR type status=%d (%s) sent=%zu\n", (int)st, status_name(st), sent);
+                fflush(stdout);
+                ctx->had_error = true;
+                return false;
+            }
+        }
+        uint64_t vram_hash = 0U;
+        compute_vram_metrics(ctx->board, ctx->mem, NULL, NULL, &vram_hash);
+        printf("OK type chars=%zu instr=%" PRIu64 " pc=%s:0x%08X leds=0x%08X vram_hash=0x%016" PRIX64 "\n",
+               sent, ctx->cpu->instr_count, pc_phase_name(ctx->cpu),
+               (uint32_t)ctx->cpu->pc.q.pointer, ctx->board->leds, vram_hash);
+        fflush(stdout);
+        return true;
+    }
+
+    if (strcmp(line, "mouse") == 0) {
+        char sdx[32] = {0};
+        char sdy[32] = {0};
+        char sbtn[32] = {0};
+        int64_t dx = 0;
+        int64_t dy = 0;
+        uint64_t btn = 0U;
+        if (sscanf(rest, "%31s %31s %31s", sdx, sdy, sbtn) != 3 ||
+            !parse_i64(sdx, 0, &dx) || !parse_i64(sdy, 0, &dy) ||
+            !parse_u64(sbtn, 0, &btn) || btn > 0xFFU) {
+            printf("ERR mouse invalid args '%s'\n", rest);
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        console_hw_push_mouse(&ctx->board->console, (int32_t)dx, (int32_t)dy, (uint8_t)btn);
+        printf("OK mouse dx=%" PRId64 " dy=%" PRId64 " buttons=0x%02X\n",
+               dx, dy, (unsigned)btn);
+        fflush(stdout);
+        return true;
+    }
+
+    if (strcmp(line, "dump") == 0) {
+        if (*rest == '\0') {
+            printf("ERR dump requires a path\n");
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        IvoryStatus st = dump_vram_pbm(rest, ctx->board, ctx->mem, false);
+        if (st != IVORY_OK) {
+            printf("ERR dump path=%s status=%d (%s)\n", rest, (int)st, status_name(st));
+            fflush(stdout);
+            ctx->had_error = true;
+            return false;
+        }
+        uint64_t vram_hash = 0U;
+        compute_vram_metrics(ctx->board, ctx->mem, NULL, NULL, &vram_hash);
+        printf("OK dump path=%s vram_hash=0x%016" PRIX64 "\n", rest, vram_hash);
+        fflush(stdout);
+        return true;
+    }
+
+    printf("ERR unknown command '%s'\n", line);
+    fflush(stdout);
+    ctx->had_error = true;
+    return false;
+}
+
+static bool puppet_run_buffer(PuppetContext *ctx, const char *script) {
+    size_t len = strlen(script);
+    char *copy = (char *)malloc(len + 1U);
+    if (!copy) {
+        fprintf(stderr, "error: out of memory copying puppet script\n");
+        ctx->had_error = true;
+        return false;
+    }
+    memcpy(copy, script, len + 1U);
+
+    char *p = copy;
+    while (*p != '\0' && !ctx->quit_requested && !ctx->board->console.quit_requested) {
+        char *sep = p;
+        while (*sep != '\0' && *sep != ';' && *sep != '\n' && *sep != '\r') {
+            sep++;
+        }
+        char saved = *sep;
+        *sep = '\0';
+        bool ok = puppet_exec_command(ctx, p);
+        if (!ok) {
+            free(copy);
+            return false;
+        }
+        if (saved == '\0') {
+            break;
+        }
+        p = sep + 1;
+    }
+
+    free(copy);
+    return true;
+}
+
+static bool puppet_run_file(PuppetContext *ctx, const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        fprintf(stderr, "error: failed to open puppet file '%s'\n", path);
+        ctx->had_error = true;
+        return false;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        ctx->had_error = true;
+        return false;
+    }
+    long flen = ftell(fp);
+    if (flen < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        ctx->had_error = true;
+        return false;
+    }
+    size_t len = (size_t)flen;
+    char *buf = (char *)malloc(len + 1U);
+    if (!buf) {
+        fclose(fp);
+        ctx->had_error = true;
+        return false;
+    }
+    if (len > 0U && fread(buf, 1U, len, fp) != len) {
+        free(buf);
+        fclose(fp);
+        ctx->had_error = true;
+        return false;
+    }
+    buf[len] = '\0';
+    fclose(fp);
+
+    bool ok = puppet_run_buffer(ctx, buf);
+    free(buf);
+    return ok;
+}
+
+static bool puppet_run_stdio(PuppetContext *ctx) {
+    char line[4096];
+    while (!ctx->quit_requested && !ctx->board->console.quit_requested &&
+           fgets(line, sizeof(line), stdin) != NULL) {
+        (void)puppet_exec_command(ctx, line);
+        if ((int)ctx->last_run_status < 0) {
+            return false;
+        }
+    }
+    return !ctx->had_error && ((int)ctx->last_run_status >= 0);
 }
 
 int main(int argc, char **argv) {
@@ -296,7 +864,7 @@ int main(int argc, char **argv) {
     merlin_init(board, cfg.headless);
 
     if (cfg.disk_path) {
-        IvoryStatus st = scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_path, false);
+        IvoryStatus st = scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_path, true);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to attach SCSI disk '%s' (status %d: %s)\n",
                     cfg.disk_path, (int)st, status_name(st));
@@ -371,8 +939,6 @@ int main(int argc, char **argv) {
     ivory_cpu_reset(cpu, entry_vma);
     cpu->trace_enabled = cfg.trace;
 
-    IvoryStatus run_status = IVORY_OK;
-
     if (!cfg.headless) {
         IvoryStatus st = sdl_console_open(&board->console, "Symbolics XL1200 — Ivory Rev 4");
         if (st != IVORY_OK) {
@@ -382,52 +948,50 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         sdl_opened = true;
-
-        uint64_t remaining = cfg.has_steps ? cfg.max_steps : 0U;
-        while (!board->console.quit_requested && !cpu->halted) {
-            if (cfg.has_steps && remaining == 0U) {
-                break;
-            }
-            uint64_t slice = SDL_FRAME_SLICE_STEPS;
-            if (cfg.has_steps && remaining < slice) {
-                slice = remaining;
-            }
-
-            uint64_t before = cpu->instr_count;
-            run_status = ivory_cpu_run(cpu, slice, cfg.break_vma, cfg.has_break);
-            uint64_t executed = cpu->instr_count - before;
-            if (cfg.has_steps) {
-                remaining = (executed >= remaining) ? 0U : (remaining - executed);
-            }
-
-            sdl_console_poll_events(&board->console);
-            sdl_console_present(&board->console, mem);
-
-            if (run_status != IVORY_OK) {
-                break;
-            }
-            if (cfg.has_break && (uint32_t)cpu->pc.q.pointer == cfg.break_vma) {
-                break;
-            }
-        }
-    } else {
-        run_status = ivory_cpu_run(cpu, cfg.has_steps ? cfg.max_steps : 0U,
-                                   cfg.break_vma, cfg.has_break);
     }
 
-    print_final_state(cpu, board, mem, run_status);
+    IvoryStatus run_status = IVORY_OK;
+    bool puppet_active = (cfg.puppet_inline != NULL) || (cfg.puppet_file != NULL) || cfg.puppet_stdio;
+
+    if (puppet_active) {
+        PuppetContext pctx;
+        memset(&pctx, 0, sizeof(pctx));
+        pctx.cpu = cpu;
+        pctx.board = board;
+        pctx.mem = mem;
+        pctx.break_vma = cfg.break_vma;
+        pctx.has_break = cfg.has_break;
+        pctx.sdl_opened = sdl_opened;
+        pctx.last_run_status = IVORY_OK;
+
+        bool ok = true;
+        if (cfg.puppet_inline) {
+            ok = puppet_run_buffer(&pctx, cfg.puppet_inline);
+        } else if (cfg.puppet_file) {
+            ok = puppet_run_file(&pctx, cfg.puppet_file);
+        } else {
+            ok = puppet_run_stdio(&pctx);
+        }
+        run_status = pctx.last_run_status;
+        if (!ok || pctx.had_error || (int)run_status < 0) {
+            exit_code = 1;
+        }
+    } else {
+        run_status = run_cpu_budget(cpu, board, mem, cfg.has_steps ? cfg.max_steps : 0U,
+                                    cfg.break_vma, cfg.has_break, sdl_opened, NULL);
+        print_final_state(cpu, board, mem, run_status);
+        if ((int)run_status < 0) {
+            exit_code = 1;
+        }
+    }
 
     if (cfg.dump_pbm_path) {
-        IvoryStatus st = dump_vram_pbm(cfg.dump_pbm_path, board, mem);
+        IvoryStatus st = dump_vram_pbm(cfg.dump_pbm_path, board, mem, !puppet_active);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to dump PBM '%s' (status %d: %s)\n",
                     cfg.dump_pbm_path, (int)st, status_name(st));
             exit_code = 1;
         }
-    }
-
-    if ((int)run_status < 0) {
-        exit_code = 1;
     }
 
 cleanup:

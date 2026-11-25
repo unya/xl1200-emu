@@ -172,18 +172,25 @@ static void test_slb_packets_and_irq(void) {
     assert(!con.irq_pending);
 
     /* Key down, key up, all-keys-up 16-bit SLB packets. */
-    console_hw_push_key(&con, 0x4010U); /* %TYPE-KEY-DOWN (4), key 0x10 */
-    console_hw_push_key(&con, 0x5010U); /* %TYPE-KEY-UP (5), key 0x10 */
-    console_hw_push_key(&con, 0x2000U); /* %TYPE-ALL-KEYS-UP (2), shifts=0 */
+    console_hw_push_key(&con, 0xC029U); /* %TYPE-KEY-DOWN (4), key 0o51 ('a') */
+    console_hw_push_key(&con, 0xD029U); /* %TYPE-KEY-UP (5), key 0o51 ('a') */
+    console_hw_push_key(&con, 0xA000U); /* %TYPE-ALL-KEYS-UP (2), shifts=0 */
     assert(con.irq_pending);
     assert(con.kbd_head == 3U);
     assert(con.kbd_tail == 0U);
-    assert(con.kbd_queue[0] == 0x4010U);
-    assert(con.kbd_queue[1] == 0x5010U);
-    assert(con.kbd_queue[2] == 0x2000U);
+    assert(con.kbd_queue[0] == 0xC029U);
+    assert(con.kbd_queue[1] == 0xD029U);
+    assert(con.kbd_queue[2] == 0xA000U);
 
-    /* GSR RXRDY-A bit (0x01) reflects queued input. */
+    /* GSR RXRDY-A bit (0x01) reflects queued SLB wire bytes, and RXFIFO drains them. */
     assert((polled_duscc_read(&con, 0x1BU) & 0x01U) == 0x01U);
+    assert(polled_duscc_read(&con, 0x14U) == 0xC0U);
+    assert(polled_duscc_read(&con, 0x14U) == 0x29U);
+    assert(polled_duscc_read(&con, 0x14U) == 0xD0U);
+    assert(polled_duscc_read(&con, 0x14U) == 0x29U);
+    assert(polled_duscc_read(&con, 0x14U) == 0xA0U);
+    assert(polled_duscc_read(&con, 0x14U) == 0x00U);
+    assert((polled_duscc_read(&con, 0x1BU) & 0x01U) == 0x00U);
 
     /* Clear IRQ via serial control bit <6> active-low. */
     console_hw_write(&con, MERLIN_SERIAL_CTRL_PMA, 0x0080U);
@@ -206,7 +213,111 @@ static void test_slb_packets_and_irq(void) {
     assert(((mv_pkt >> 10) & 0x03U) == 1U);   /* dx = +1 -> 1 */
     assert(((mv_pkt >> 8) & 0x03U) == 2U);    /* dy = -1 -> 2 */
 
+    /* Mouse packets are 1-byte SLB wire commands (0x84, 0x96). */
+    assert(polled_duscc_read(&con, 0x14U) == 0x84U);
+    assert(polled_duscc_read(&con, 0x14U) == 0x96U);
+    assert((polled_duscc_read(&con, 0x1BU) & 0x01U) == 0x00U);
+
     printf("PASS: test_slb_packets_and_irq\n");
+}
+
+static void test_slb_ascii_named_keys_and_dma(void) {
+    Xl1200Console con;
+    console_hw_init(&con, true);
+
+    /* Unshifted lowercase 'a' -> 0o51 (0x29): KEY_DOWN + KEY_UP. */
+    assert(console_hw_push_ascii(&con, 'a'));
+    assert(con.kbd_head == 2U);
+    assert(con.kbd_queue[0] == 0xC029U);
+    assert(con.kbd_queue[1] == 0xD029U);
+
+    /* Shifted uppercase 'A' -> Left-Shift (0o30 = 0x18) wrap around 0o51. */
+    assert(console_hw_push_ascii(&con, 'A'));
+    assert(con.kbd_head == 6U);
+    assert(con.kbd_queue[2] == 0xC018U);
+    assert(con.kbd_queue[3] == 0xC029U);
+    assert(con.kbd_queue[4] == 0xD029U);
+    assert(con.kbd_queue[5] == 0xD018U);
+
+    /* Symbolics unshifted '(' (0o76 = 0x3E) and shifted '[' (0o76 with Shift). */
+    assert(console_hw_push_ascii(&con, '('));
+    assert(con.kbd_head == 8U);
+    assert(con.kbd_queue[6] == 0xC03EU);
+    assert(con.kbd_queue[7] == 0xD03EU);
+
+    assert(console_hw_push_ascii(&con, '['));
+    assert(con.kbd_head == 12U);
+    assert(con.kbd_queue[8] == 0xC018U);
+    assert(con.kbd_queue[9] == 0xC03EU);
+    assert(con.kbd_queue[10] == 0xD03EU);
+    assert(con.kbd_queue[11] == 0xD018U);
+
+    /* Named keys: Return (0o46 = 0x26), Help (0o37 = 0x1F), Abort (0o27 = 0x17). */
+    assert(console_hw_push_named_key(&con, "Return", true, true));
+    assert(con.kbd_queue[12] == 0xC026U);
+    assert(con.kbd_queue[13] == 0xD026U);
+
+    assert(console_hw_push_named_key(&con, "HELP", true, false));
+    assert(console_hw_push_named_key(&con, "help", false, true));
+    assert(con.kbd_queue[14] == 0xC01FU);
+    assert(con.kbd_queue[15] == 0xD01FU);
+
+    assert(console_hw_push_named_key(&con, "Clear-Input", true, true));
+    assert(con.kbd_queue[16] == 0xC055U);
+    assert(con.kbd_queue[17] == 0xD055U);
+
+    assert(!console_hw_push_named_key(&con, "NoSuchKey", true, true));
+    assert(!console_hw_push_ascii(&con, 0x01));
+
+    /* Test 8237 DMAC Ch.0 auto-init RX DMA into Board 0 io_sram at 0x4000 (bank bit 5 = 1). */
+    console_hw_reset(&con);
+    IvoryWord *io_sram = (IvoryWord *)calloc(MERLIN_IO_SRAM_WORDS, sizeof(IvoryWord));
+    assert(io_sram != NULL);
+
+    /* Set serial_ctrl bit <5> = 1 (byte base 0x10000 -> word 0x4000), reset/irq inactive. */
+    console_hw_write(&con, MERLIN_SERIAL_CTRL_PMA, 0x00ECU);
+    /* Program 8237 Ch.0: auto-init write mode (0x54), base addr = 0x0000, count = 0x0003 (4 bytes). */
+    polled_dmac_write(&con, 0x0BU, 0x54U);
+    assert(con.dmac_ch_mode[0] == 0x54U);
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x00U, 0x00U);
+    polled_dmac_write(&con, 0x00U, 0x00U);
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x01U, 0x03U);
+    polled_dmac_write(&con, 0x01U, 0x00U);
+    assert(con.dmac_ch_base_addr[0] == 0x0000U);
+    assert(con.dmac_ch_base_count[0] == 0x0003U);
+    polled_dmac_write(&con, 0x0AU, 0x00U); /* Unmask Ch.0 */
+    assert((con.dmac_mask & 0x01U) == 0U);
+    polled_dmac_write(&con, 0x08U, 0x40U); /* DMAC enabled (bit 2 = 0) */
+
+    /*
+     * Push Space (0o14 = 0x0C): 4 wire bytes [0xC0, 0x0C, 0xD0, 0x0C].
+     * Halfword byte-swap lane shift = ((idx & 3) ^ 1) * 8:
+     *   idx 0 (0xC0) -> <15:8>, idx 1 (0x0C) -> <7:0>,
+     *   idx 2 (0xD0) -> <31:24>, idx 3 (0x0C) -> <23:16>  =>  0xD00CC00C!
+     */
+    assert(console_hw_push_named_key(&con, "Space", true, true));
+    console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
+
+    assert(io_sram[0x4000U].q.data_type == DTP_FIXNUM);
+    assert(io_sram[0x4000U].q.cdr_code == IVORY_CDR_NEXT);
+    assert(io_sram[0x4000U].q.pointer == UINT32_C(0xD00CC00C));
+    /* Auto-init reloads base addr (0x0000) and base count (0x0003) on TC! */
+    assert(con.dmac_ch_addr[0] == 0x0000U);
+    assert(con.dmac_ch_count[0] == 0x0003U);
+    assert((con.dmac_mask & 0x01U) == 0U);
+    assert(con.irq_pending);
+
+    /* Push 1-byte mouse move (+1, 0 -> 0x94): wraps cleanly to byte 0 (<15:8>), hw_idx = 1. */
+    console_hw_push_mouse(&con, 1, 0, 0U);
+    console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(io_sram[0x4000U].q.pointer == UINT32_C(0xD00C940C));
+    assert(con.dmac_ch_addr[0] == 0x0001U);
+    assert(con.dmac_ch_count[0] == 0x0002U);
+
+    free(io_sram);
+    printf("PASS: test_slb_ascii_named_keys_and_dma\n");
 }
 
 static void test_sdl_headless_lifecycle(void) {
@@ -242,6 +353,7 @@ int main(void) {
     test_dmac_8237_latching();
     test_video_ctrl_and_raster_vpos();
     test_slb_packets_and_irq();
+    test_slb_ascii_named_keys_and_dma();
     test_sdl_headless_lifecycle();
     printf("ALL CONSOLE TESTS PASSED\n");
     return 0;
