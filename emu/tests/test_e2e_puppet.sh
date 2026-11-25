@@ -14,6 +14,11 @@ CONVERT_BIN="${CONVERT_BIN:-${EMU_DIR}/build/ivory-fep-convert}"
 ROM_PATH="${ROM_PATH:-${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump}"
 CDROM_PATH="${CDROM_PATH:-${REPO_ROOT}/macivory/macivory_cdrom.iso}"
 
+HEADLESS_ARGS=(--headless)
+if [[ "${XL1200_SHOW_GUI:-0}" == "1" ]]; then
+    HEADLESS_ARGS=()
+fi
+
 if [[ ! -x "${EMU_BIN}" ]]; then
     echo "FAIL: emulator binary not found or not executable: ${EMU_BIN}" >&2
     exit 1
@@ -57,7 +62,7 @@ fail_with_output() {
 echo "=== E2E Check 1: Unattended boot past ESDI init (20M steps) ==="
 OUT1="$("${EMU_BIN}" \
     --rom "${ROM_PATH}" \
-    --headless \
+    ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
     --puppet "step 20000000; state")"
 
 STATE1="$(printf '%s\n' "${OUT1}" | grep -E '^OK state ' | tail -n 1 || true)"
@@ -90,7 +95,7 @@ echo "PASS [Check 1]: instr=${INSTR1} leds=${LEDS1} vram_nonbg=${NONBG1} halted=
 echo "=== E2E Check 2: Interactive Device PROM menu (SLB + 8237 RX DMA) ==="
 OUT2="$("${EMU_BIN}" \
     --rom "${ROM_PATH}" \
-    --headless \
+    ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
     --puppet 'step 3100000; key Space; wait-vram 1000000 50000; state; type 0\r; wait-vram 5000000 50000; state')"
 
 WAIT_LINES="$(printf '%s\n' "${OUT2}" | grep -E '^OK wait-vram ' || true)"
@@ -158,7 +163,7 @@ echo "=== E2E Check 3: --puppet-stdio interactive line protocol ==="
 OUT3="$(printf 'state\nstep 100000\nmouse 5 -3 1\nstate\nquit\n' | \
     "${EMU_BIN}" \
     --rom "${ROM_PATH}" \
-    --headless \
+    ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
     --puppet-stdio)"
 
 if printf '%s\n' "${OUT3}" | grep -qE '^ERR '; then
@@ -199,7 +204,7 @@ if [[ -f "${CDROM_PATH}" ]]; then
     OUT4="$("${EMU_BIN}" \
         --rom "${ROM_PATH}" \
         --cdrom "${CDROM_PATH}" \
-        --headless \
+        ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
         --puppet 'step 3100000; key Space; wait-vram 1000000 50000; type 1\r; wait-vram 5000000 50000; type 4\r; wait-vram 1000000 50000; wait-vram 5000000 50000; wait-vram 1000000 50000; type Y\r; step 6000000; type Y\r; step 15000000; state; key Help; step 4000000; state')"
 
     if printf '%s\n' "${OUT4}" | grep -qE '^ERR '; then
@@ -268,7 +273,7 @@ if [[ -f "${CDROM_PATH}" ]]; then
         --cdrom "${CDROM_PATH}" \
         --disk-overlay "${TMP_FEPFS}" \
         --overlay-file "${TMP_OVL}" \
-        --headless \
+        ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
         --puppet 'step 3100000; key Space; wait-vram 1000000 50000; type 1\r; wait-vram 5000000 50000; type 4\r; wait-vram 1000000 50000; wait-vram 5000000 50000; wait-vram 1000000 50000; type Y\r; step 6000000; type Y\r; step 15000000; state; type Show Directory FEP7:\r; step 10000000; state')"
 
     SHA5_AFTER="$(sha256sum "${TMP_FEPFS}" | awk '{print $1}')"
@@ -350,7 +355,7 @@ trap cleanup_check6 EXIT
 dd if=/dev/zero of="${TMP_DISK6}" bs=1280 count=16 status=none
 printf '\xff\xff\xff\xff' > "${TMP_TAPE6}"
 
-"${EMU_BIN}" --headless --debug-sock "${DBG_SOCK}" --rom "${ROM_PATH}" \
+"${EMU_BIN}" ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} --debug-sock "${DBG_SOCK}" --rom "${ROM_PATH}" \
     --eth-mac 08:00:05:34:56:78 \
     --scsi-disk "2:${TMP_DISK6}:ro" \
     --scsi-tape "5:${TMP_TAPE6}:rw" >/tmp/e2e_xl1200_dbg_$$.log 2>&1 &
@@ -467,7 +472,7 @@ if [[ -e "${DBG_SOCK}" ]]; then
 fi
 
 # Verify SIGINT while paused also wakes immediately and cleanly unlinks socket
-"${EMU_BIN}" --headless --debug-sock "${DBG_SOCK}" --rom "${ROM_PATH}" >/tmp/e2e_xl1200_dbg_$$.log 2>&1 &
+"${EMU_BIN}" ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} --debug-sock "${DBG_SOCK}" --rom "${ROM_PATH}" >/tmp/e2e_xl1200_dbg_$$.log 2>&1 &
 EMU_PID=$!
 SOCK_READY=0
 for _ in $(seq 1 100); do

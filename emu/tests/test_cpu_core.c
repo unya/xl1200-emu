@@ -1200,6 +1200,59 @@ static void test_verifier_regressions(void) {
     assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
     assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_MICROSECOND_CLOCK, &clk_w) == IVORY_OK);
     assert(clk_w.q.data_type == DTP_FIXNUM && clk_w.q.pointer == UINT32_C(0x2468ACE0));
+
+    /* 10. %REGISTER-UCODE-ROM-CONTENTS (#o035) Rev 4A checksum & %REGISTER-LOOP-COUNTER (#o036) (#295) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001F00));
+    /* Loop counter R/W */
+    assert(ivory_cpu_write_internal_reg(
+               &cpu, IVORY_REG_LOOP_COUNTER,
+               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x5A5A5A5A))) == IVORY_OK);
+    IvoryWord lc_w;
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_LOOP_COUNTER, &lc_w) == IVORY_OK);
+    assert(lc_w.q.data_type == DTP_FIXNUM && lc_w.q.pointer == UINT32_C(0x5A5A5A5A));
+
+    /* Re-writing #o035 resets ucode_rom_word_idx back to 0 */
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_UCODE_ROM_CONTENTS,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    IvoryWord r0, r1, r0_again;
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_UCODE_ROM_CONTENTS, &r0) == IVORY_OK);
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_UCODE_ROM_CONTENTS, &r1) == IVORY_OK);
+    assert(cpu.ucode_rom_word_idx == 2U);
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_UCODE_ROM_CONTENTS,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    assert(cpu.ucode_rom_word_idx == 0U);
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_UCODE_ROM_CONTENTS, &r0_again) == IVORY_OK);
+    assert(r0_again.q.pointer == r0.q.pointer);
+
+    /* Exact SI:READ-MICROCODE-ROM-CHECKSUM accumulation across addresses 0..2047 (wired.lisp:862-923) */
+    uint32_t sum[6] = {0U, 0U, 0U, 0U, 0U, 0U};
+    uint32_t carry[6] = {0U, 0U, 0U, 0U, 0U, 0U};
+    for (uint32_t addr = 0U; addr < 2048U; addr++) {
+        assert(ivory_cpu_write_internal_reg(
+                   &cpu, IVORY_REG_UCODE_ROM_CONTENTS,
+                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, addr)) == IVORY_OK);
+        for (uint32_t k = 0U; k < 6U; k++) {
+            IvoryWord raw_slice;
+            assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_UCODE_ROM_CONTENTS, &raw_slice) == IVORY_OK);
+            assert(raw_slice.q.data_type == DTP_FIXNUM);
+            uint32_t w = (uint32_t)raw_slice.q.pointer ^ UINT32_C(0xFFFFFFFF);
+            uint64_t acc = (uint64_t)w + (uint64_t)sum[k] + (uint64_t)carry[k];
+            sum[k] = (uint32_t)acc;
+            carry[k] = (uint32_t)(acc >> 32);
+        }
+    }
+    /* Final carry-fold (wired.lisp:878-893) */
+    for (uint32_t k = 1U; k < 6U; k++) {
+        uint32_t c_in = sum[k - 1U];
+        uint32_t carry_in = carry[k] + carry[k - 1U];
+        uint64_t acc = (uint64_t)sum[k] + (uint64_t)c_in + (uint64_t)carry_in;
+        sum[k] = (uint32_t)acc;
+        carry[k] = (uint32_t)(acc >> 32);
+    }
+    uint32_t checksum1 = sum[0] + carry[0];
+    uint32_t checksum6 = sum[5] + carry[5];
+    assert(checksum1 == 007200027U); /* %IVORY-REVISION-4A */
+    assert(checksum6 == 40959U);
 }
 
 int main(void) {

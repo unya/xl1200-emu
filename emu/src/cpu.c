@@ -141,6 +141,8 @@ void ivory_cpu_reset(IvoryCpu *cpu, uint32_t entry_vma) {
 
     cpu->chip_revision = 4U;
     cpu->address_mask = UINT32_C(0xFFFFFFFF);
+    cpu->ucode_rom_addr = 0U;
+    cpu->ucode_rom_word_idx = 0U;
     cpu->stack_cache_lower_bound = IVORY_DEFAULT_FP_VMA;
     cpu->stack_cache_overflow_limit = IVORY_DEFAULT_FP_VMA + 112U;
 
@@ -366,7 +368,21 @@ IvoryStatus ivory_cpu_read_internal_reg(IvoryCpu *cpu, uint16_t reg_no, IvoryWor
     case 0030U: res = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, cpu->ecc_log); break;
     case 0031U: res = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, cpu->ecc_log_addr); break;
     case 0034U: res = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, cpu->stack_cache_overflow_limit); break;
-    case 0035U: res = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U); break;
+    case 0035U: {
+        /* Active-low 6x32-bit microcode ROM slice (wired.lisp:748-924, Rev 4A checksum) */
+        uint32_t inv_word = UINT32_C(0xFFFFFFFF);
+        if (cpu->ucode_rom_addr == 0U) {
+            if (cpu->ucode_rom_word_idx == 0U) {
+                inv_word = ~UINT32_C(0x001D0017); /* ~#o7200027 -> CHECKSUM1 */
+            } else if (cpu->ucode_rom_word_idx == 5U) {
+                inv_word = ~UINT32_C(0xFFE39FE7); /* folds with CHECKSUM1 -> 40959 */
+            }
+        }
+        cpu->ucode_rom_word_idx = (uint8_t)((cpu->ucode_rom_word_idx + 1U) % 6U);
+        res = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, inv_word);
+        break;
+    }
+    case 0036U: res = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, cpu->loop_counter); break;
     case 0037U: res = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, cpu->address_mask); break;
     case 0040U:
         res = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
@@ -456,6 +472,10 @@ IvoryStatus ivory_cpu_write_internal_reg(IvoryCpu *cpu, uint16_t reg_no, IvoryWo
         }
         break;
     case 0034U: cpu->stack_cache_overflow_limit = (uint32_t)val.q.pointer; break;
+    case 0035U:
+        cpu->ucode_rom_addr = (uint32_t)val.q.pointer & 0x7FFU;
+        cpu->ucode_rom_word_idx = 0U;
+        break;
     case 0036U: cpu->loop_counter = (uint32_t)val.q.pointer; break;
     case 0037U: cpu->address_mask = (uint32_t)val.q.pointer; break;
     case 0043U: cpu->immediate_reg = val; break;

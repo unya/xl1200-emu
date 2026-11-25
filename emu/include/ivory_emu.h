@@ -561,6 +561,8 @@ struct IvoryCpu {
     IvoryWord               current_instruction;
     IvoryWord               immediate_reg;
     uint32_t                loop_counter;
+    uint32_t                ucode_rom_addr;
+    uint8_t                 ucode_rom_word_idx;
 
     /* Scratchpad registers (#o1000..#o1077) */
     IvoryWord               scratchpad[64];
