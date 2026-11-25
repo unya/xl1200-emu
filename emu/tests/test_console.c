@@ -124,6 +124,40 @@ static void test_video_ctrl_and_raster_vpos(void) {
     assert(v1 != 0U);
     assert(v2 == 0U);
 
+    /* Am8158 Video Timing Controller (0x4402D000 data, 0x4402D001 ctrl). */
+    static const uint8_t fep_sync[10] = {
+        0x38U, 0x0EU, 0x09U, 0x04U, 0x6DU, 0x23U, 0x00U, 0xC0U, 0x00U, 0x00U
+    };
+    console_hw_write(&con, MERLIN_VIDEO_8158_CTRL_PMA, 0x00U);
+    assert(console_hw_read(&con, MERLIN_VIDEO_8158_CTRL_PMA) == 0x00U);
+    assert(con.video_8158_idx == 0U);
+
+    for (size_t i = 0U; i < sizeof(fep_sync); i++) {
+        console_hw_write(&con, MERLIN_VIDEO_8158_DATA_PMA, fep_sync[i]);
+    }
+    assert(con.video_8158_idx == 10U);
+    for (size_t i = 0U; i < sizeof(fep_sync); i++) {
+        assert(con.video_8158_regs[i] == fep_sync[i]);
+    }
+
+    /* Reset index via ctrl write and verify sequential data read-back. */
+    console_hw_write(&con, MERLIN_VIDEO_8158_CTRL_PMA, 0x29U);
+    assert(console_hw_read(&con, MERLIN_VIDEO_8158_CTRL_PMA) == 0x29U);
+    assert(con.video_8158_idx == 0U);
+    for (size_t i = 0U; i < sizeof(fep_sync); i++) {
+        assert(console_hw_read(&con, MERLIN_VIDEO_8158_DATA_PMA) == fep_sync[i]);
+    }
+
+    /* Verify wrap-around mod 16 and reset clearing. */
+    for (size_t i = 0U; i < 6U; i++) {
+        console_hw_write(&con, MERLIN_VIDEO_8158_DATA_PMA, (uint32_t)(0xA0U + i));
+    }
+    assert(con.video_8158_idx == 0U);
+    console_hw_reset(&con);
+    assert(con.video_8158_ctrl == 0U);
+    assert(con.video_8158_idx == 0U);
+    assert(con.video_8158_regs[0] == 0U);
+
     printf("PASS: test_video_ctrl_and_raster_vpos\n");
 }
 

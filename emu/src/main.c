@@ -154,10 +154,15 @@ static void print_final_state(const IvoryCpu *cpu, const MerlinBoard *board,
     const char *phase = (cpu->pc.q.data_type == DTP_EVEN_PC) ? "EVEN" :
                         (cpu->pc.q.data_type == DTP_ODD_PC)  ? "ODD"  : "OTHER";
     size_t vram_nonzero = 0U;
+    size_t vram_nonbg = 0U;
     if (mem && mem->vram) {
         for (uint32_t i = 0; i < mem->vram_words; i++) {
-            if (mem->vram[i].q.pointer != 0U) {
+            uint32_t w = (uint32_t)mem->vram[i].q.pointer;
+            if (w != 0U) {
                 vram_nonzero++;
+                if (w != UINT32_C(0xFFFFFFFF)) {
+                    vram_nonbg++;
+                }
             }
         }
     }
@@ -178,9 +183,9 @@ static void print_final_state(const IvoryCpu *cpu, const MerlinBoard *board,
            (unsigned)cpu->cr.bits.caller_frame_size,
            (unsigned)cpu->cr.bits.value_disposition,
            (unsigned)cpu->cr.bits.call_started);
-    printf("  leds         = 0x%08X  vram_dirty = %s  vram_nonzero = %zu  video_ctrl = 0x%08X\n",
+    printf("  leds         = 0x%08X  vram_dirty = %s  vram_nonzero = %zu  vram_nonbg = %zu  video_ctrl = 0x%08X\n",
            board->leds, board->console.vram_dirty ? "true" : "false",
-           vram_nonzero, board->console.video_ctrl);
+           vram_nonzero, vram_nonbg, board->console.video_ctrl);
     printf("  last_status  = %d (%s)  last_trap = 0o%04o  last_fault_vma = 0x%08X\n",
            (int)cpu->last_status, status_name(cpu->last_status),
            (unsigned)cpu->last_trap, cpu->last_fault_vma);

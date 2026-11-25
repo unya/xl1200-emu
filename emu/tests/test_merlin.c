@@ -34,6 +34,9 @@ MERLIN_TEST_WEAK void console_hw_init(Xl1200Console *con, bool headless) {
 MERLIN_TEST_WEAK void console_hw_reset(Xl1200Console *con) {
     con->video_ctrl = 0U;
     con->video_vpos = 0U;
+    memset(con->video_8158_regs, 0, sizeof(con->video_8158_regs));
+    con->video_8158_ctrl = 0U;
+    con->video_8158_idx = 0U;
     con->serial_ctrl = 0U;
     con->irq_pending = false;
 }
@@ -46,6 +49,12 @@ MERLIN_TEST_WEAK uint32_t console_hw_read(Xl1200Console *con, uint32_t pma) {
         con->video_vpos = (con->video_vpos + 1U) & 0x3FFU;
         return con->video_vpos;
     }
+    if (pma == MERLIN_VIDEO_8158_CTRL_PMA) {
+        return con->video_8158_ctrl;
+    }
+    if (pma == MERLIN_VIDEO_8158_DATA_PMA) {
+        return con->video_8158_regs[con->video_8158_idx & 0x0FU];
+    }
     if (pma == MERLIN_SERIAL_CTRL_PMA) {
         return con->serial_ctrl;
     }
@@ -55,6 +64,12 @@ MERLIN_TEST_WEAK uint32_t console_hw_read(Xl1200Console *con, uint32_t pma) {
 MERLIN_TEST_WEAK void console_hw_write(Xl1200Console *con, uint32_t pma, uint32_t value) {
     if (pma == MERLIN_VIDEO_CTRL_PMA) {
         con->video_ctrl = value;
+    } else if (pma == MERLIN_VIDEO_8158_CTRL_PMA) {
+        con->video_8158_ctrl = (uint8_t)(value & 0xFFU);
+        con->video_8158_idx = 0U;
+    } else if (pma == MERLIN_VIDEO_8158_DATA_PMA) {
+        con->video_8158_regs[con->video_8158_idx & 0x0FU] = (uint8_t)(value & 0xFFU);
+        con->video_8158_idx = (uint8_t)((con->video_8158_idx + 1U) & 0x0FU);
     } else if (pma == MERLIN_SERIAL_CTRL_PMA) {
         con->serial_ctrl = value;
     } else if (pma >= MERLIN_DUSCC_WRITE_PMA && pma < (MERLIN_DUSCC_WRITE_PMA + 64U)) {
@@ -437,11 +452,26 @@ static void test_bus_routing_and_faults(void) {
     assert(((w.q.pointer >> 16) & 0xFU) != 0xFU); /* IO Board 0 present */
     assert(((w.q.pointer >> 20) & 0xFU) == 0xFU); /* IO Board 1 absent */
 
-    /* Console routing */
+    /* Console routing (including Am8158 Video Timing Controller) */
     assert(merlin_io_write(&board, MERLIN_VIDEO_CTRL_PMA,
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x3U)) == IVORY_OK);
     assert(merlin_io_read(&board, MERLIN_VIDEO_CTRL_PMA, &w) == IVORY_OK);
     assert(w.q.pointer == 0x3U);
+
+    assert(merlin_io_write(&board, MERLIN_VIDEO_8158_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x00U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_VIDEO_8158_DATA_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x38U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_VIDEO_8158_DATA_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x0EU)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_VIDEO_8158_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x29U)) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_VIDEO_8158_CTRL_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == 0x29U);
+    assert(board.console.video_8158_regs[0] == 0x38U);
+    assert(board.console.video_8158_regs[1] == 0x0EU);
+    assert(merlin_io_read(&board, MERLIN_VIDEO_8158_DATA_PMA, &w) == IVORY_OK);
+    assert(w.q.data_type == DTP_FIXNUM);
 
     /* VIC068 & VMEbus registers */
     assert(merlin_io_write(&board, MERLIN_VIC068_BASE_PMA + 0x40U,

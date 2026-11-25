@@ -292,6 +292,9 @@ void console_hw_reset(Xl1200Console *con) {
 
     con->video_ctrl = VIDEO_CTRL_ENABLE; /* BOW=0 (Black-on-White), enable=1 */
     con->video_vpos = 0U;
+    memset(con->video_8158_regs, 0, sizeof(con->video_8158_regs));
+    con->video_8158_ctrl = 0U;
+    con->video_8158_idx = 0U;
     con->vram_dirty = true;
 
     con->serial_ctrl = SERIAL_CTRL_DEFAULT;
@@ -347,6 +350,17 @@ uint32_t console_hw_read(Xl1200Console *con, uint32_t pma) {
 
     if (pma == MERLIN_VIDEO_CTRL_PMA) {
         return con->video_ctrl & VIDEO_CTRL_MASK;
+    }
+
+    if (pma == MERLIN_VIDEO_8158_DATA_PMA) {
+        uint8_t idx = (uint8_t)(con->video_8158_idx & 0x0FU);
+        uint8_t val = con->video_8158_regs[idx];
+        con->video_8158_idx = (uint8_t)((idx + 1U) & 0x0FU);
+        return (uint32_t)val;
+    }
+
+    if (pma == MERLIN_VIDEO_8158_CTRL_PMA) {
+        return (uint32_t)con->video_8158_ctrl;
     }
 
     return 0U;
@@ -412,6 +426,19 @@ void console_hw_write(Xl1200Console *con, uint32_t pma, uint32_t value) {
         }
         con->video_ctrl = next_ctrl;
         con->speaker_bit = ((next_ctrl & VIDEO_CTRL_AUDIO_ENABLE) != 0U);
+        return;
+    }
+
+    if (pma == MERLIN_VIDEO_8158_DATA_PMA) {
+        uint8_t idx = (uint8_t)(con->video_8158_idx & 0x0FU);
+        con->video_8158_regs[idx] = (uint8_t)(value & 0xFFU);
+        con->video_8158_idx = (uint8_t)((idx + 1U) & 0x0FU);
+        return;
+    }
+
+    if (pma == MERLIN_VIDEO_8158_CTRL_PMA) {
+        con->video_8158_ctrl = (uint8_t)(value & 0xFFU);
+        con->video_8158_idx = 0U;
         return;
     }
 }

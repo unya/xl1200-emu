@@ -65,7 +65,9 @@ static bool merlin_is_console_pma(uint32_t pma) {
     return (pma == MERLIN_SERIAL_CTRL_PMA) ||
            (pma >= MERLIN_DUSCC_WRITE_PMA && pma <= (MERLIN_DMAC_READ_PMA + 0xFFU)) ||
            (pma == MERLIN_VIDEO_VPOS_PMA) ||
-           (pma == MERLIN_VIDEO_CTRL_PMA);
+           (pma == MERLIN_VIDEO_CTRL_PMA) ||
+           (pma == MERLIN_VIDEO_8158_DATA_PMA) ||
+           (pma == MERLIN_VIDEO_8158_CTRL_PMA);
 }
 
 static bool merlin_is_scsi_pma(uint32_t pma) {

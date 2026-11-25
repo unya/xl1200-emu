@@ -1076,6 +1076,8 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define MERLIN_SCSI_DMA_COUNTER_PMA      UINT32_C(0x4401B800) /* #o10400334000       */
 #define MERLIN_VIDEO_VPOS_PMA            UINT32_C(0x44024000) /* #o10400440000       */
 #define MERLIN_VIDEO_CTRL_PMA            UINT32_C(0x4402C000) /* #o10400540000       */
+#define MERLIN_VIDEO_8158_DATA_PMA       UINT32_C(0x4402D000) /* #o10400550000       */
+#define MERLIN_VIDEO_8158_CTRL_PMA       UINT32_C(0x4402D001) /* #o10400550001       */
 #define MERLIN_VRAM_BASE_PMA             UINT32_C(0x48000000) /* 512 KW monochrome   */
 
 /* Merlin I/O Board 1 (unpopulated -> bus fault) & VME / VIC068 */

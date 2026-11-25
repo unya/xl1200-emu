@@ -147,7 +147,9 @@ void ivory_cpu_reset(IvoryCpu *cpu, uint32_t entry_vma) {
     for (size_t i = 0; i < 64U; i++) {
         cpu->scratchpad[i] = nil_word;
     }
+    IvoryWord zero_fixnum = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
     cpu->scratchpad[IVORY_REG_TOS - 01000] = nil_word;
+    cpu->scratchpad[IVORY_REG_EVENT_COUNT - 01000] = zero_fixnum;
     cpu->scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000] =
         ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8009000));
     cpu->scratchpad[IVORY_REG_CATCH_BLOCK_LIST - 01000] = nil_word;
@@ -157,9 +159,15 @@ void ivory_cpu_reset(IvoryCpu *cpu, uint32_t entry_vma) {
         ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_DEFAULT_FP_VMA + 0x1000U);
     cpu->scratchpad[IVORY_REG_BINDING_STACK_LIMIT - 01000] =
         ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF800A000));
+    cpu->scratchpad[IVORY_REG_PHT_MASK - 01000] = zero_fixnum;
+    cpu->scratchpad[IVORY_REG_COUNT_MAP_RELOADS - 01000] = zero_fixnum;
+    cpu->scratchpad[IVORY_REG_LIST_CACHE_LENGTH - 01000] = zero_fixnum;
+    cpu->scratchpad[IVORY_REG_STRUCTURE_CACHE_LENGTH - 01000] = zero_fixnum;
+    cpu->scratchpad[IVORY_REG_DYNAMIC_BINDING_CACHE_MASK - 01000] = zero_fixnum;
     cpu->scratchpad[IVORY_REG_FEP_MODE_TRAP_VECTOR_ADDRESS - 01000] =
         ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE,
                         IVORY_TRAP_VECTOR_BASE_VMA + IVORY_TRAP_FEP_MODE);
+    cpu->scratchpad[IVORY_REG_MAPPING_TABLE_LENGTH - 01000] = zero_fixnum;
     cpu->scratchpad[IVORY_REG_STACK_FRAME_MAXIMUM_SIZE - 01000] =
         ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 128U);
     cpu->scratchpad[IVORY_REG_STACK_CACHE_DUMP_QUANTUM - 01000] =

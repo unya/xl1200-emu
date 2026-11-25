@@ -185,6 +185,9 @@ struct Xl1200Console {
     uint32_t words_per_line;
     uint32_t video_ctrl;
     uint32_t video_vpos;
+    uint8_t  video_8158_regs[16];
+    uint8_t  video_8158_ctrl;
+    uint8_t  video_8158_idx;
     bool     vram_dirty;
 
     uint32_t serial_ctrl;

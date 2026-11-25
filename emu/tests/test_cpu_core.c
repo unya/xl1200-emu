@@ -255,6 +255,21 @@ static void test_cold_boot_and_internal_regs(void) {
     assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_CONSTANT_T, &w) == IVORY_OK);
     assert(w.q.data_type == DTP_SYMBOL && w.q.pointer == UINT32_C(0xF8041208));
 
+    /* Fixnum scratchpad counters/lengths/masks must reset to (DTP_FIXNUM, 0) (#72) */
+    static const uint16_t fixnum_regs[] = {
+        IVORY_REG_EVENT_COUNT,
+        IVORY_REG_PHT_MASK,
+        IVORY_REG_COUNT_MAP_RELOADS,
+        IVORY_REG_LIST_CACHE_LENGTH,
+        IVORY_REG_STRUCTURE_CACHE_LENGTH,
+        IVORY_REG_DYNAMIC_BINDING_CACHE_MASK,
+        IVORY_REG_MAPPING_TABLE_LENGTH
+    };
+    for (size_t i = 0; i < sizeof(fixnum_regs) / sizeof(fixnum_regs[0]); i++) {
+        assert(ivory_cpu_read_internal_reg(&cpu, fixnum_regs[i], &w) == IVORY_OK);
+        assert(w.q.data_type == DTP_FIXNUM && w.q.pointer == 0U && w.q.cdr_code == IVORY_CDR_NEXT);
+    }
+
     /* BAR1 write & PHT_HASH_1 read */
     IvoryWord bar1_val = ivory_make_word(IVORY_CDR_NIL, DTP_LOCATIVE, UINT32_C(0x12345600));
     assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_BAR_1, bar1_val) == IVORY_OK);
