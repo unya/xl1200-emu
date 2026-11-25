@@ -13,13 +13,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAIN_CONTINUOUS_SLICE     UINT64_C(50000)
+#define MAIN_MAX_TICK_US          UINT64_C(20000)
 #define PUPPET_DEFAULT_WAIT_CHUNK UINT64_C(50000)
 #define PUPPET_KEY_EDGE_STEPS     UINT64_C(50000)
 
 #define DEFAULT_CDROM_SCSI_ID     UINT8_C(4)
+#define MAX_CLI_SCSI_DEVS         16U
 
 static volatile sig_atomic_t g_stop_requested = 0;
 
@@ -27,6 +30,20 @@ static void handle_stop_signal(int signo) {
     (void)signo;
     g_stop_requested = 1;
 }
+
+typedef enum CliScsiMode {
+    CLI_SCSI_RO      = 0,
+    CLI_SCSI_RW      = 1,
+    CLI_SCSI_OVERLAY = 2
+} CliScsiMode;
+
+typedef struct CliScsiSpec {
+    uint8_t        target_id;
+    ScsiDeviceKind kind;
+    CliScsiMode    mode;
+    char           path[512];
+    char           overlay_path[512];
+} CliScsiSpec;
 
 typedef struct EmuCliConfig {
     const char *rom_path;
@@ -36,6 +53,12 @@ typedef struct EmuCliConfig {
     const char *disk_overlay_path;
     const char *overlay_file_path;
     const char *cdrom_path;
+    const char *eth_tap_ifname;
+    const char *eth_veth_ifname;
+    bool        has_eth_mac;
+    uint8_t     eth_mac[6];
+    CliScsiSpec scsi_devs[MAX_CLI_SCSI_DEVS];
+    size_t      num_scsi_devs;
     const char *dump_pbm_path;
     const char *dump_panel_ppm_path;
     const char *debug_sock_path;
@@ -63,6 +86,15 @@ static void print_usage(const char *prog) {
             "  --disk-overlay <path>   Attach SCSI disk image with non-destructive write overlay (target ID 0)\n"
             "  --overlay-file <path>   Optional persistent sparse delta file paired with --disk-overlay\n"
             "  --cdrom <path>          Attach SCSI CD-ROM ISO image (target ID %u)\n"
+            "  --scsi-disk <id>:<path>[:ro|:rw|:overlay[=<ovl>]]\n"
+            "                          Attach SCSI disk on target ID 0..6 (repeatable; default :ro)\n"
+            "  --scsi-cdrom <id>:<path> Attach SCSI CD-ROM on target ID 0..6 (repeatable)\n"
+            "  --scsi-tape <id>:<path>[:ro|:rw]\n"
+            "                          Attach SIMH .tap SCSI tape on target ID 0..6 (repeatable; default :rw)\n"
+            "  --eth-tap <ifname>      Attach Intel 82586 Ethernet to Linux TAP interface\n"
+            "  --eth-veth <ifname>     Attach Intel 82586 Ethernet via AF_PACKET raw socket\n"
+            "  --eth-mac <xx:xx:xx:xx:xx:xx>\n"
+            "                          Set 48-bit MAC in NVRAM, I/O ID ROM, and Intel 82586\n"
             "  --dump-pbm <path>       Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
             "  --dump-panel-ppm <path> Dump composite VRAM + LED status bar to P6 PPM on exit\n"
             "  --no-status-bar         Disable bottom 28px XL1200 hardware LED status strip\n"
@@ -117,6 +149,121 @@ static bool parse_i64(const char *s, int base, int64_t *out) {
     return true;
 }
 
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+static bool parse_eth_mac(const char *s, uint8_t out_mac[6]) {
+    if (!s || strlen(s) != 17U) {
+        return false;
+    }
+    char sep = s[2];
+    if (sep != ':' && sep != '-') {
+        return false;
+    }
+    for (size_t i = 0U; i < 6U; i++) {
+        size_t off = i * 3U;
+        int hi = hex_nibble(s[off]);
+        int lo = hex_nibble(s[off + 1U]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        if (i < 5U && s[off + 2U] != sep) {
+            return false;
+        }
+        out_mac[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static bool parse_scsi_spec(const char *arg, ScsiDeviceKind kind, CliScsiSpec *out) {
+    if (!arg || !out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->kind = kind;
+
+    const char *first_colon = strchr(arg, ':');
+    if (!first_colon || first_colon == arg || first_colon[1] == '\0') {
+        return false;
+    }
+
+    char id_buf[16];
+    size_t id_len = (size_t)(first_colon - arg);
+    if (id_len >= sizeof(id_buf)) {
+        return false;
+    }
+    memcpy(id_buf, arg, id_len);
+    id_buf[id_len] = '\0';
+
+    uint64_t tid = 0U;
+    if (!parse_u64(id_buf, 10, &tid) || tid > 6U) {
+        return false;
+    }
+    out->target_id = (uint8_t)tid;
+
+    const char *rest = first_colon + 1;
+    const char *path_end = rest + strlen(rest);
+
+    if (kind == SCSI_DEV_DISK) {
+        out->mode = CLI_SCSI_RO;
+        const char *last_colon = strrchr(rest, ':');
+        if (last_colon && last_colon > rest) {
+            const char *suf = last_colon + 1;
+            if (strcmp(suf, "ro") == 0) {
+                out->mode = CLI_SCSI_RO;
+                path_end = last_colon;
+            } else if (strcmp(suf, "rw") == 0) {
+                out->mode = CLI_SCSI_RW;
+                path_end = last_colon;
+            } else if (strcmp(suf, "overlay") == 0) {
+                out->mode = CLI_SCSI_OVERLAY;
+                path_end = last_colon;
+            } else if (strncmp(suf, "overlay=", 8U) == 0 && suf[8] != '\0') {
+                size_t ovl_len = strlen(suf + 8);
+                if (ovl_len >= sizeof(out->overlay_path)) {
+                    return false;
+                }
+                out->mode = CLI_SCSI_OVERLAY;
+                memcpy(out->overlay_path, suf + 8, ovl_len + 1U);
+                path_end = last_colon;
+            }
+        }
+    } else if (kind == SCSI_DEV_TAPE) {
+        out->mode = CLI_SCSI_RW;
+        const char *last_colon = strrchr(rest, ':');
+        if (last_colon && last_colon > rest) {
+            const char *suf = last_colon + 1;
+            if (strcmp(suf, "ro") == 0) {
+                out->mode = CLI_SCSI_RO;
+                path_end = last_colon;
+            } else if (strcmp(suf, "rw") == 0) {
+                out->mode = CLI_SCSI_RW;
+                path_end = last_colon;
+            }
+        }
+    } else {
+        out->mode = CLI_SCSI_RO;
+    }
+
+    size_t path_len = (size_t)(path_end - rest);
+    if (path_len == 0U || path_len >= sizeof(out->path)) {
+        return false;
+    }
+    memcpy(out->path, rest, path_len);
+    out->path[path_len] = '\0';
+    return true;
+}
+
 static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help) {
     memset(cfg, 0, sizeof(*cfg));
     *show_help = false;
@@ -168,6 +315,49 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->cdrom_path = argv[++i];
+        } else if (strcmp(arg, "--scsi-disk") == 0 ||
+                   strcmp(arg, "--scsi-cdrom") == 0 ||
+                   strcmp(arg, "--scsi-tape") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: %s requires <id>:<path>\n", arg);
+                return false;
+            }
+            if (cfg->num_scsi_devs >= MAX_CLI_SCSI_DEVS) {
+                fprintf(stderr, "error: too many --scsi-* options (max %u)\n", MAX_CLI_SCSI_DEVS);
+                return false;
+            }
+            ScsiDeviceKind sk = (strcmp(arg, "--scsi-disk") == 0) ? SCSI_DEV_DISK
+                                : (strcmp(arg, "--scsi-cdrom") == 0) ? SCSI_DEV_CDROM
+                                                                      : SCSI_DEV_TAPE;
+            const char *spec = argv[++i];
+            if (!parse_scsi_spec(spec, sk, &cfg->scsi_devs[cfg->num_scsi_devs])) {
+                fprintf(stderr, "error: invalid %s spec '%s' (expected <0..6>:<path>)\n", arg, spec);
+                return false;
+            }
+            cfg->num_scsi_devs++;
+        } else if (strcmp(arg, "--eth-tap") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eth-tap requires an interface name\n");
+                return false;
+            }
+            cfg->eth_tap_ifname = argv[++i];
+        } else if (strcmp(arg, "--eth-veth") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eth-veth requires an interface name\n");
+                return false;
+            }
+            cfg->eth_veth_ifname = argv[++i];
+        } else if (strcmp(arg, "--eth-mac") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eth-mac requires xx:xx:xx:xx:xx:xx\n");
+                return false;
+            }
+            const char *ms = argv[++i];
+            if (!parse_eth_mac(ms, cfg->eth_mac)) {
+                fprintf(stderr, "error: invalid --eth-mac '%s' (expected xx:xx:xx:xx:xx:xx)\n", ms);
+                return false;
+            }
+            cfg->has_eth_mac = true;
         } else if (strcmp(arg, "--dump-pbm") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --dump-pbm requires a path\n");
@@ -260,6 +450,31 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
     if (cfg->debug_sock_path && cfg->no_debug_sock) {
         fprintf(stderr, "error: --debug-sock and --no-debug-sock are mutually exclusive\n");
         return false;
+    }
+    if (cfg->eth_tap_ifname && cfg->eth_veth_ifname) {
+        fprintf(stderr, "error: --eth-tap and --eth-veth are mutually exclusive\n");
+        return false;
+    }
+
+    bool used_scsi_id[WD33C93_MAX_TARGETS];
+    memset(used_scsi_id, 0, sizeof(used_scsi_id));
+    if (disk_modes > 0) {
+        used_scsi_id[0] = true;
+    }
+    if (cfg->cdrom_path) {
+        used_scsi_id[DEFAULT_CDROM_SCSI_ID] = true;
+    }
+    for (size_t i = 0U; i < cfg->num_scsi_devs; i++) {
+        uint8_t tid = cfg->scsi_devs[i].target_id;
+        if (tid >= 7U) {
+            fprintf(stderr, "error: SCSI target ID %u out of range (must be 0..6)\n", (unsigned)tid);
+            return false;
+        }
+        if (used_scsi_id[tid]) {
+            fprintf(stderr, "error: duplicate SCSI target ID %u\n", (unsigned)tid);
+            return false;
+        }
+        used_scsi_id[tid] = true;
     }
 
     return true;
@@ -756,6 +971,63 @@ static bool puppet_run_stdio(PuppetContext *ctx) {
     return !ctx->had_error && ((int)ctx->last_run_status >= 0);
 }
 
+static uint64_t timespec_diff_us(const struct timespec *a, const struct timespec *b) {
+    int64_t ds = (int64_t)b->tv_sec - (int64_t)a->tv_sec;
+    int64_t dn = (int64_t)b->tv_nsec - (int64_t)a->tv_nsec;
+    int64_t total_us = ds * INT64_C(1000000) + dn / INT64_C(1000);
+    if (total_us <= 0) {
+        return 0U;
+    }
+    return (uint64_t)total_us;
+}
+
+static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
+                                         DebugCtlServer *dbg,
+                                         bool *halt_announced,
+                                         IvoryStatus *run_status) {
+    if (board->console.nmi_requested) {
+        board->console.nmi_requested = false;
+        IvoryStatus nst = ivory_cpu_assert_reset_pin(cpu);
+        board->console.cpu_halted = cpu->halted;
+        if (!cpu->halted) {
+            if (halt_announced) {
+                *halt_announced = false;
+            }
+            if (run_status) {
+                *run_status = IVORY_OK;
+            }
+            if (dbg && dbg->active) {
+                dbg->break_hit = false;
+                board->console.cpu_paused = dbg->paused;
+            }
+        }
+        printf("\n[PANEL] NMI asserted (RESET trap 0o5101) -> status=%d (%s) pc=%s:0x%08X halted=%s\n",
+               (int)nst, debug_ctl_status_name(nst),
+               pc_phase_name(cpu), (uint32_t)cpu->pc.q.pointer,
+               cpu->halted ? "true" : "false");
+        fflush(stdout);
+    }
+
+    if (board->console.reset_requested) {
+        board->console.reset_requested = false;
+        merlin_warm_reset(board);
+        (void)ivory_cpu_assert_init(cpu);
+        if (halt_announced) {
+            *halt_announced = false;
+        }
+        if (run_status) {
+            *run_status = IVORY_OK;
+        }
+        if (dbg && dbg->active) {
+            dbg->break_hit = false;
+            board->console.cpu_paused = dbg->paused;
+        }
+        board->console.cpu_halted = false;
+        printf("\n[PANEL] VMEbus RESET asserted (SYSRESET* / INIT -> 0xFFFE0040)\n");
+        fflush(stdout);
+    }
+}
+
 int main(int argc, char **argv) {
     EmuCliConfig cfg;
     bool show_help = false;
@@ -809,6 +1081,27 @@ int main(int argc, char **argv) {
         board->console.status_bar_enabled = false;
     }
 
+    if (cfg.has_eth_mac) {
+        merlin_set_mac(board, cfg.eth_mac);
+    }
+    if (cfg.eth_tap_ifname) {
+        IvoryStatus st = eth_82586_open_tap(&board->eth, cfg.eth_tap_ifname);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to open Ethernet TAP '%s' (status %d: %s)\n",
+                    cfg.eth_tap_ifname, (int)st, debug_ctl_status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+    } else if (cfg.eth_veth_ifname) {
+        IvoryStatus st = eth_82586_open_packet(&board->eth, cfg.eth_veth_ifname);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to open Ethernet AF_PACKET '%s' (status %d: %s)\n",
+                    cfg.eth_veth_ifname, (int)st, debug_ctl_status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+
     if (cfg.disk_path) {
         IvoryStatus st = scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_path, true);
         if (st != IVORY_OK) {
@@ -842,6 +1135,31 @@ int main(int argc, char **argv) {
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to attach SCSI CD-ROM '%s' (status %d: %s)\n",
                     cfg.cdrom_path, (int)st, debug_ctl_status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+
+    for (size_t i = 0U; i < cfg.num_scsi_devs; i++) {
+        const CliScsiSpec *sp = &cfg.scsi_devs[i];
+        IvoryStatus st = IVORY_ERR_INVALID_ARG;
+        if (sp->kind == SCSI_DEV_DISK) {
+            if (sp->mode == CLI_SCSI_OVERLAY) {
+                const char *ovl = (sp->overlay_path[0] != '\0') ? sp->overlay_path : NULL;
+                st = scsi_wd33c93_attach_disk_overlay(&board->scsi, sp->target_id, sp->path, ovl);
+            } else {
+                st = scsi_wd33c93_attach_disk(&board->scsi, sp->target_id, sp->path,
+                                              sp->mode == CLI_SCSI_RO);
+            }
+        } else if (sp->kind == SCSI_DEV_CDROM) {
+            st = scsi_wd33c93_attach_cdrom(&board->scsi, sp->target_id, sp->path);
+        } else if (sp->kind == SCSI_DEV_TAPE) {
+            st = scsi_wd33c93_attach_tape(&board->scsi, sp->target_id, sp->path,
+                                          sp->mode == CLI_SCSI_RO);
+        }
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to attach SCSI target %u '%s' (status %d: %s)\n",
+                    (unsigned)sp->target_id, sp->path, (int)st, debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
         }
@@ -983,6 +1301,8 @@ int main(int argc, char **argv) {
         } else {
             bool halt_announced = false;
             IvoryStatus halt_status = IVORY_OK;
+            struct timespec last_ts;
+            bool have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
 
             while (!g_stop_requested && !board->console.quit_requested && !dbg.quit_requested) {
                 if (dbg.active) {
@@ -990,7 +1310,15 @@ int main(int argc, char **argv) {
                     if (g_stop_requested || board->console.quit_requested || dbg.quit_requested) {
                         break;
                     }
+                    /* If live debug command (nmi/reset/power-reset) un-halted CPU, exit halted wait */
+                    if (halt_announced && !cpu->halted) {
+                        halt_announced = false;
+                        run_status = IVORY_OK;
+                        have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
+                    }
                 }
+                service_panel_reset_requests(cpu, board, dbg.active ? &dbg : NULL,
+                                             &halt_announced, &run_status);
                 if (cpu->halted || halt_announced || (int)run_status < 0) {
                     if (!dbg.active) {
                         break;
@@ -1016,7 +1344,13 @@ int main(int argc, char **argv) {
                     board->console.cpu_paused = false;
                     if (sdl_opened) {
                         sdl_console_poll_events(&board->console);
+                        service_panel_reset_requests(cpu, board, dbg.active ? &dbg : NULL,
+                                                     &halt_announced, &run_status);
                         sdl_console_present(&board->console, mem);
+                    }
+                    have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
+                    if (!cpu->halted && !halt_announced) {
+                        continue;
                     }
                     (void)debug_ctl_wait_fds(&dbg, 16);
                     continue;
@@ -1026,14 +1360,39 @@ int main(int argc, char **argv) {
                     board->console.cpu_paused = true;
                     if (sdl_opened) {
                         sdl_console_poll_events(&board->console);
+                        service_panel_reset_requests(cpu, board, dbg.active ? &dbg : NULL,
+                                                     &halt_announced, &run_status);
                         sdl_console_present(&board->console, mem);
                     }
+                    have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
                     (void)debug_ctl_wait_fds(&dbg, 16);
                     continue;
                 }
+                uint64_t executed = 0U;
                 run_status = debug_ctl_run_budget(cpu, board, mem, dbg.active ? &dbg : NULL,
                                                   MAIN_CONTINUOUS_SLICE, cfg.break_vma, cfg.has_break,
-                                                  sdl_opened, NULL);
+                                                  sdl_opened, &executed);
+                service_panel_reset_requests(cpu, board, dbg.active ? &dbg : NULL,
+                                             &halt_announced, &run_status);
+                if (!cpu->halted && !(dbg.active && dbg.paused)) {
+                    uint64_t exec_us = executed;
+                    struct timespec now_ts;
+                    uint64_t real_us = 0U;
+                    if (have_ts && clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0) {
+                        real_us = timespec_diff_us(&last_ts, &now_ts);
+                        last_ts = now_ts;
+                        if (real_us > MAIN_MAX_TICK_US) {
+                            real_us = MAIN_MAX_TICK_US;
+                        }
+                    } else {
+                        have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
+                    }
+                    uint64_t catchup_us = (real_us > exec_us) ? (real_us - exec_us) : 0U;
+                    merlin_tick(board, cpu, catchup_us);
+                    if (mem->io_sram) {
+                        eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
+                    }
+                }
                 if (g_stop_requested) {
                     break;
                 }
@@ -1083,6 +1442,7 @@ cleanup:
     if (sdl_opened) {
         sdl_console_close(&board->console);
     }
+    eth_82586_close(&board->eth);
     scsi_wd33c93_detach_all(&board->scsi);
     if (mem_ready) {
         ivory_mem_destroy(mem);

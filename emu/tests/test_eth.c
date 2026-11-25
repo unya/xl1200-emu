@@ -1,0 +1,633 @@
+/*
+ * test_eth.c — Unit tests for Intel 82586 Ethernet Controller (eth_82586.c)
+ */
+
+#include "ivory_emu.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ========================================================================== *
+ * Test SRAM Helpers (matching Merlin I/O Board 0 4-byte little-endian words) *
+ * ========================================================================== */
+
+static uint8_t t_read8(const IvoryWord *sram, uint32_t byte_addr) {
+    uint32_t w = byte_addr >> 2;
+    uint32_t s = (byte_addr & 3U) * 8U;
+    return (uint8_t)((sram[w].tagged_u32.u32 >> s) & 0xFFU);
+}
+
+static void t_write8(IvoryWord *sram, uint32_t byte_addr, uint8_t val) {
+    uint32_t w = byte_addr >> 2;
+    uint32_t s = (byte_addr & 3U) * 8U;
+    uint32_t cur = sram[w].tagged_u32.u32;
+    uint32_t nxt = (cur & ~(UINT32_C(0xFF) << s)) | ((uint32_t)val << s);
+    sram[w] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, nxt);
+}
+
+static uint16_t t_read16(const IvoryWord *sram, uint32_t byte_addr) {
+    return (uint16_t)(t_read8(sram, byte_addr) | ((uint16_t)t_read8(sram, byte_addr + 1U) << 8));
+}
+
+static void t_write16(IvoryWord *sram, uint32_t byte_addr, uint16_t val) {
+    t_write8(sram, byte_addr, (uint8_t)(val & 0xFFU));
+    t_write8(sram, byte_addr + 1U, (uint8_t)((val >> 8) & 0xFFU));
+}
+
+static void t_write32(IvoryWord *sram, uint32_t byte_addr, uint32_t val) {
+    t_write8(sram, byte_addr + 0U, (uint8_t)(val & 0xFFU));
+    t_write8(sram, byte_addr + 1U, (uint8_t)((val >> 8) & 0xFFU));
+    t_write8(sram, byte_addr + 2U, (uint8_t)((val >> 16) & 0xFFU));
+    t_write8(sram, byte_addr + 3U, (uint8_t)((val >> 24) & 0xFFU));
+}
+
+static void t_write_bytes(IvoryWord *sram, uint32_t byte_addr, const uint8_t *src, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        t_write8(sram, byte_addr + (uint32_t)i, src[i]);
+    }
+}
+
+static void t_read_bytes(const IvoryWord *sram, uint32_t byte_addr, uint8_t *dst, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        dst[i] = t_read8(sram, byte_addr + (uint32_t)i);
+    }
+}
+
+/* Pulse CA falling edge (1 -> 0 -> 1) keeping INHIBIT_RESET=1 and optional loopback */
+static void pulse_ca(Eth82586 *eth, IvoryWord *sram, uint32_t words, bool ext_loopback) {
+    uint32_t base = ETH_82586_CTRL_INHIBIT_RESET |
+                    (ext_loopback ? 0U : ETH_82586_CTRL_INHIBIT_LOOPBACK);
+    eth_82586_write_ctrl(eth, base | ETH_82586_CTRL_CA, sram, words);
+    eth_82586_write_ctrl(eth, base, sram, words);
+    eth_82586_write_ctrl(eth, base | ETH_82586_CTRL_CA, sram, words);
+}
+
+/* Initialize Genera Merlin layout: SCB-BASE=0x1C000, SCP=0x1FFF4, ISCP=0x1C000, SCB=0x1C008 */
+static void setup_genera_init(Eth82586 *eth, IvoryWord *sram, uint32_t words) {
+    memset(sram, 0, words * sizeof(IvoryWord));
+    for (uint32_t i = 0; i < words; i++) {
+        sram[i] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    }
+
+    const uint8_t mac[6] = { 0x00U, 0x00U, 0x2BU, 0xAAU, 0xBBU, 0xCCU };
+    eth_82586_init(eth, mac);
+
+    /* Assert reset, unloopback, set CA high (exact Genera 82586-RESET-INTERNAL order) */
+    eth_82586_write_ctrl(eth, ETH_82586_CTRL_INHIBIT_LOOPBACK | ETH_82586_CTRL_CA, sram, words);
+    assert(eth->in_reset);
+    assert(!eth->initialized);
+    assert(!eth_82586_irq_pending(eth));
+
+    const uint32_t scb_base = 0x1C000U;
+    const uint32_t scp_addr = 0x1FFF4U;
+    const uint32_t iscp_addr = scb_base;
+    const uint16_t scb_off = 8U;
+
+    /* SCP at 0x1FFF4 */
+    t_write32(sram, scp_addr + 0U, 0U);         /* SYSBUS = 0 (16-bit) */
+    t_write32(sram, scp_addr + 4U, 0U);
+    t_write32(sram, scp_addr + 8U, iscp_addr);  /* ISCP address = 0x1C000 */
+
+    /* ISCP at 0x1C000 */
+    t_write8(sram, iscp_addr + 0U, 1U);         /* BUSY = 1 */
+    t_write16(sram, iscp_addr + 2U, scb_off);   /* SCB offset = 8 */
+    t_write32(sram, iscp_addr + 4U, scb_base);  /* SCB base = 0x1C000 */
+
+    /* SCB at 0x1C008 */
+    t_write16(sram, scb_base + scb_off + 0U, 0U);
+    t_write16(sram, scb_base + scb_off + 2U, 0U);
+    t_write16(sram, scb_base + scb_off + 4U, 0xFFFFU);
+    t_write16(sram, scb_base + scb_off + 6U, 0xFFFFU);
+
+    /* Release reset (CA still high -> no CA yet) */
+    eth_82586_write_ctrl(eth, ETH_82586_CTRL_INHIBIT_RESET |
+                              ETH_82586_CTRL_INHIBIT_LOOPBACK |
+                              ETH_82586_CTRL_CA, sram, words);
+    assert(!eth->in_reset);
+    assert(!eth->initialized);
+    assert(t_read8(sram, iscp_addr) == 1U);
+
+    /* Pulse CA (1 -> 0 -> 1) */
+    pulse_ca(eth, sram, words, false);
+
+    assert(eth->initialized);
+    assert(t_read8(sram, iscp_addr) == 0U); /* ISCP.BUSY cleared */
+    assert(eth->scb_base == scb_base);
+    assert(eth->scb_offset == scb_off);
+    assert(t_read16(sram, scb_base + scb_off) == 0xA000U); /* CX | CNA */
+    assert(eth_82586_irq_pending(eth));
+
+    /* Acknowledge CX | CNA */
+    t_write16(sram, scb_base + scb_off + 2U, 0xA000U);
+    pulse_ca(eth, sram, words, false);
+    assert(t_read16(sram, scb_base + scb_off + 2U) == 0U); /* SCB.COMMAND zeroed */
+    assert((t_read16(sram, scb_base + scb_off) & 0xF000U) == 0U);
+    assert(!eth_82586_irq_pending(eth));
+}
+
+/* Issue a single CB and ack the resulting CX/CNA interrupt */
+static uint16_t run_single_cb(Eth82586 *eth, IvoryWord *sram, uint32_t words,
+                              uint16_t cb_off, bool ext_loopback) {
+    uint32_t scb_addr = eth->scb_base + eth->scb_offset;
+    t_write16(sram, scb_addr + 4U, cb_off);
+    t_write16(sram, scb_addr + 2U, 0x0100U); /* CUC = START */
+    pulse_ca(eth, sram, words, ext_loopback);
+    assert(t_read16(sram, scb_addr + 2U) == 0U);
+    return t_read16(sram, eth->scb_base + cb_off);
+}
+
+static void ack_scb_irqs(Eth82586 *eth, IvoryWord *sram, uint32_t words, bool ext_loopback) {
+    uint32_t scb_addr = eth->scb_base + eth->scb_offset;
+    uint16_t st = t_read16(sram, scb_addr) & 0xF000U;
+    if (st != 0U) {
+        t_write16(sram, scb_addr + 2U, st);
+        pulse_ca(eth, sram, words, ext_loopback);
+    }
+    assert(!eth_82586_irq_pending(eth));
+}
+
+/* Build a Genera-style circular RFA: n_rfd RFDs and n_rbd RBDs of buf_size bytes */
+static void setup_rfa(Eth82586 *eth, IvoryWord *sram, uint32_t words,
+                      uint16_t rbd_base_off, uint16_t rfd_base_off,
+                      uint32_t n_rbd, uint32_t n_rfd, uint16_t buf_size,
+                      uint16_t *out_first_rfd) {
+    uint32_t scb_base = eth->scb_base;
+    uint16_t rbd_stride = (uint16_t)(12U + ((buf_size + 3U) & ~3U));
+    uint16_t rfd_stride = 24U;
+
+    /* Circular RBD list (exact Genera reverse link order: RBD[0] has EL=1, first is RBD[n-1]) */
+    for (uint32_t i = 0; i < n_rbd; i++) {
+        uint16_t off  = (uint16_t)(rbd_base_off + i * rbd_stride);
+        uint16_t next = (uint16_t)(rbd_base_off + ((i == 0U) ? (n_rbd - 1U) : (i - 1U)) * rbd_stride);
+        t_write16(sram, scb_base + off + 0U, 0U);
+        t_write16(sram, scb_base + off + 2U, next);
+        t_write32(sram, scb_base + off + 4U, scb_base + off + 12U); /* 24-bit absolute byte addr */
+        t_write16(sram, scb_base + off + 8U, (uint16_t)(buf_size | ((i == 0U) ? 0x8000U : 0U)));
+    }
+    uint16_t first_rbd = (uint16_t)(rbd_base_off + (n_rbd - 1U) * rbd_stride);
+
+    /* Circular RFD list (RFD[0] has EL=1, first is RFD[n-1]; only first has RBD offset!) */
+    for (uint32_t i = 0; i < n_rfd; i++) {
+        uint16_t off  = (uint16_t)(rfd_base_off + i * rfd_stride);
+        uint16_t next = (uint16_t)(rfd_base_off + ((i == 0U) ? (n_rfd - 1U) : (i - 1U)) * rfd_stride);
+        t_write16(sram, scb_base + off + 0U, 0U);
+        t_write16(sram, scb_base + off + 2U, (i == 0U) ? 0x8000U : 0U);
+        t_write16(sram, scb_base + off + 4U, next);
+        t_write16(sram, scb_base + off + 6U, 0xFFFFU);
+    }
+    uint16_t first_rfd = (uint16_t)(rfd_base_off + (n_rfd - 1U) * rfd_stride);
+    t_write16(sram, scb_base + first_rfd + 6U, first_rbd);
+
+    /* Point SCB.RFA-OFFSET to first_rfd and issue RUC=START */
+    uint32_t scb_addr = scb_base + eth->scb_offset;
+    t_write16(sram, scb_addr + 6U, first_rfd);
+    t_write16(sram, scb_addr + 2U, 0x0010U); /* RUC = START */
+    pulse_ca(eth, sram, words, false);
+    assert(((t_read16(sram, scb_addr) >> 4) & 0x7U) == 4U); /* RUS = READY */
+
+    if (out_first_rfd != NULL) {
+        *out_first_rfd = first_rfd;
+    }
+}
+
+/* ========================================================================== *
+ * Test Cases                                                                 *
+ * ========================================================================== */
+
+static void test_init_and_basic_cbs(IvoryWord *sram, uint32_t words) {
+    Eth82586 eth;
+    setup_genera_init(&eth, sram, words);
+
+    const uint32_t sb = eth.scb_base;
+    const uint16_t cb_off = 0x0200U;
+
+    /* 1. NOP with I=1 and EL=1 */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0xA000U); /* EL | I | NOP */
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    uint16_t st = run_single_cb(&eth, sram, words, cb_off, false);
+    assert(st == 0xA000U); /* C | OK */
+    assert((t_read16(sram, sb + eth.scb_offset) & 0xF000U) == 0xA000U); /* CX | CNA */
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* 2. IA-SETUP */
+    const uint8_t ia[6] = { 0x00U, 0x00U, 0x2BU, 0x11U, 0x22U, 0x33U };
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8001U); /* EL | IA-SETUP */
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write_bytes(sram, sb + cb_off + 6U, ia, 6U);
+    st = run_single_cb(&eth, sram, words, cb_off, false);
+    assert(st == 0xA000U);
+    assert(memcmp(eth.ia_addr, ia, 6U) == 0);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* 3. CONFIGURE (Genera AL-LOC=1, INT-LPBCK=1, PRM=0, BC-DIS=0, MIN-FRM-LEN=64) */
+    uint8_t cfg[12] = {
+        0x0CU, 0x0AU, 0x00U, 0x6EU, /* BYTE-CNT=12, FIFO=10, ADDR=6|AL-LOC=1|PREAM=2|INT-LP=1 */
+        0x00U, 0x60U, 0x00U, 0xF2U,
+        0x10U, 0x00U, 0x40U, 0x00U  /* NCRC-INS=1, MIN-FRM-LEN=64 */
+    };
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8002U); /* EL | CONFIGURE */
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write_bytes(sram, sb + cb_off + 6U, cfg, 12U);
+    st = run_single_cb(&eth, sram, words, cb_off, false);
+    assert(st == 0xA000U);
+    assert(eth.al_loc);
+    assert(eth.int_loopback);
+    assert(!eth.promiscuous);
+    assert(!eth.broadcast_disable);
+    assert(eth.crc_in_mem);
+    assert(eth.min_frame_len == 64U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* 4. MC-SETUP (2 multicast addresses) */
+    const uint8_t mc1[6] = { 0x01U, 0x00U, 0x5EU, 0x00U, 0x00U, 0x01U };
+    const uint8_t mc2[6] = { 0x33U, 0x33U, 0x00U, 0x00U, 0x00U, 0x02U };
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8003U); /* EL | MC-SETUP */
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write16(sram, sb + cb_off + 6U, 12U);
+    t_write_bytes(sram, sb + cb_off + 8U, mc1, 6U);
+    t_write_bytes(sram, sb + cb_off + 14U, mc2, 6U);
+    st = run_single_cb(&eth, sram, words, cb_off, false);
+    assert(st == 0xA000U);
+    assert(eth.num_mc_addrs == 2U);
+    assert(memcmp(eth.mc_addrs[0], mc1, 6U) == 0);
+    assert(memcmp(eth.mc_addrs[1], mc2, 6U) == 0);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* 5. DIAGNOSE */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8007U); /* EL | DIAGNOSE */
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    st = run_single_cb(&eth, sram, words, cb_off, false);
+    assert(st == 0xA000U);
+    assert((st & 0x0800U) == 0U); /* FAIL = 0 */
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* 6. TDR */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8005U); /* EL | TDR */
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write16(sram, sb + cb_off + 6U, 0U);
+    st = run_single_cb(&eth, sram, words, cb_off, false);
+    assert(st == 0xA000U);
+    assert(t_read16(sram, sb + cb_off + 6U) == 0x8000U); /* LNK-OK */
+    assert(eth.last_tdr == 0x8000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* 7. DUMP (170-byte status block) */
+    const uint16_t dump_off = 0x0400U;
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8006U); /* EL | DUMP */
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write16(sram, sb + cb_off + 6U, dump_off);
+    st = run_single_cb(&eth, sram, words, cb_off, false);
+    assert(st == 0xA000U);
+    uint8_t dump[170];
+    t_read_bytes(sram, sb + dump_off, dump, sizeof(dump));
+    assert(memcmp(dump, cfg, 12U) == 0);
+    assert(memcmp(dump + 12U, ia, 6U) == 0);
+    assert(dump[44] == 0x00U && dump[45] == 0x80U); /* TDR LNK-OK */
+    assert(dump[100] == 0x08U && dump[101] == 0x00U); /* SCB offset */
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* 8. CU SUSPEND (CB S=1) + RESUME chaining */
+    const uint16_t cb1 = 0x0200U;
+    const uint16_t cb2 = 0x0220U;
+    t_write16(sram, sb + cb1 + 0U, 0U);
+    t_write16(sram, sb + cb1 + 2U, 0x4000U); /* S=1 | NOP */
+    t_write16(sram, sb + cb1 + 4U, cb2);
+    t_write16(sram, sb + cb2 + 0U, 0U);
+    t_write16(sram, sb + cb2 + 2U, 0x8000U); /* EL=1 | NOP */
+    t_write16(sram, sb + cb2 + 4U, 0xFFFFU);
+
+    st = run_single_cb(&eth, sram, words, cb1, false);
+    assert(st == 0xA000U);
+    assert(t_read16(sram, sb + cb2) == 0U); /* cb2 not yet executed */
+    assert(((t_read16(sram, sb + eth.scb_offset) >> 8) & 0x7U) == 1U); /* CUS = SUSPENDED */
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* Resume CU */
+    t_write16(sram, sb + eth.scb_offset + 2U, 0x0200U); /* CUC = RESUME */
+    pulse_ca(&eth, sram, words, false);
+    assert(t_read16(sram, sb + cb2) == 0xA000U);
+    assert(((t_read16(sram, sb + eth.scb_offset) >> 8) & 0x7U) == 0U); /* CUS = IDLE */
+    ack_scb_irqs(&eth, sram, words, false);
+
+    eth_82586_close(&eth);
+}
+
+static void test_loopback_tx_rx_and_multirbd(IvoryWord *sram, uint32_t words) {
+    Eth82586 eth;
+    setup_genera_init(&eth, sram, words);
+
+    const uint32_t sb = eth.scb_base;
+    const uint16_t cb_off = 0x2000U;
+
+    /* Set IA */
+    const uint8_t my_mac[6] = { 0x00U, 0x00U, 0x2BU, 0x01U, 0x02U, 0x03U };
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8001U);
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write_bytes(sram, sb + cb_off + 6U, my_mac, 6U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* Configure AL-LOC=1, INT-LPBCK=1 */
+    uint8_t cfg[12] = { 0x0CU, 0x0AU, 0x00U, 0x6EU, 0x00U, 0x60U, 0x00U, 0xF2U, 0x00U, 0x00U, 0x40U, 0x00U };
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8002U);
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write_bytes(sram, sb + cb_off + 6U, cfg, 12U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* Setup RFA with 8 RBDs (192 bytes each) and 4 RFDs */
+    uint16_t rfd0 = 0U;
+    setup_rfa(&eth, sram, words, 0x0040U, 0x0800U, 8U, 4U, 192U, &rfd0);
+
+    /* Transmit a 420-byte frame split across 2 TBDs (spanning 3 RBDs on RX!) */
+    uint8_t tx_frame[420];
+    memcpy(tx_frame + 0U, my_mac, 6U);
+    memcpy(tx_frame + 6U, my_mac, 6U);
+    tx_frame[12] = 0x08U;
+    tx_frame[13] = 0x00U;
+    for (size_t i = 14U; i < sizeof(tx_frame); i++) {
+        tx_frame[i] = (uint8_t)((i * 37U) & 0xFFU);
+    }
+
+    const uint16_t tbd1 = 0x2040U;
+    const uint16_t tbd2 = 0x2050U;
+    const uint16_t data1 = 0x2100U;
+    const uint16_t data2 = 0x2200U;
+
+    t_write_bytes(sram, sb + data1, tx_frame, 200U);
+    t_write_bytes(sram, sb + data2, tx_frame + 200U, 220U);
+
+    t_write16(sram, sb + tbd1 + 0U, 200U);          /* EOF = 0 */
+    t_write16(sram, sb + tbd1 + 2U, tbd2);
+    t_write32(sram, sb + tbd1 + 4U, sb + data1);
+
+    t_write16(sram, sb + tbd2 + 0U, 0x8000U | 220U); /* EOF = 1 */
+    t_write16(sram, sb + tbd2 + 2U, 0xFFFFU);
+    t_write32(sram, sb + tbd2 + 4U, sb + data2);
+
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8004U); /* EL | TRANSMIT */
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write16(sram, sb + cb_off + 6U, tbd1);
+
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    assert(eth.tx_packets == 1U);
+    assert(eth.rx_packets == 1U);
+
+    /* SCB status should report FR | CNA */
+    uint16_t scb_st = t_read16(sram, sb + eth.scb_offset);
+    assert((scb_st & 0x4000U) != 0U); /* FR */
+    assert((scb_st & 0x2000U) != 0U); /* CNA */
+    assert(eth_82586_irq_pending(&eth));
+
+    /* Walk RFD0 + chained RBDs and reconstruct received frame */
+    assert(t_read16(sram, sb + rfd0) == 0xA000U); /* C | OK */
+    uint16_t rbd_off = t_read16(sram, sb + rfd0 + 6U);
+    uint8_t rx_frame[512];
+    size_t rx_len = 0U;
+    uint32_t rbd_count = 0U;
+    for (;;) {
+        uint16_t rbd_st = t_read16(sram, sb + rbd_off);
+        assert((rbd_st & 0x4000U) != 0U); /* F bit set */
+        uint16_t act = rbd_st & 0x3FFFU;
+        uint32_t buf_addr = t_read16(sram, sb + rbd_off + 4U) |
+                            ((uint32_t)t_read16(sram, sb + rbd_off + 6U) << 16);
+        t_read_bytes(sram, buf_addr, rx_frame + rx_len, act);
+        rx_len += act;
+        rbd_count++;
+        if ((rbd_st & 0x8000U) != 0U) {
+            break;
+        }
+        rbd_off = t_read16(sram, sb + rbd_off + 2U);
+    }
+    assert(rbd_count == 3U); /* 192 + 192 + 36 = 420 */
+    assert(rx_len == sizeof(tx_frame));
+    assert(memcmp(rx_frame, tx_frame, sizeof(tx_frame)) == 0);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* Send 3 more packets to exhaust all 4 RFDs -> verify RNR / NO_RESOURCES */
+    for (int k = 0; k < 3; k++) {
+        t_write16(sram, sb + tbd1 + 0U, 0x8000U | 60U); /* 60-byte single TBD */
+        t_write16(sram, sb + cb_off + 0U, 0U);
+        t_write16(sram, sb + cb_off + 2U, 0x8004U);
+        assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    }
+    assert(eth.rx_packets == 4U);
+    scb_st = t_read16(sram, sb + eth.scb_offset);
+    assert((scb_st & 0x1000U) != 0U);       /* RNR set */
+    assert(((scb_st >> 4) & 0x7U) == 2U);   /* RUS = NO_RESOURCES */
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* Test AL-LOC = 0 (header in TCB/RFD, payload in TBD/RBD) + external loopback pin */
+    uint8_t cfg_al0[12] = { 0x0CU, 0x0AU, 0x00U, 0x26U, 0x00U, 0x60U, 0x00U, 0xF2U, 0x00U, 0x00U, 0x40U, 0x00U };
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8002U);
+    t_write_bytes(sram, sb + cb_off + 6U, cfg_al0, 12U);
+    assert(run_single_cb(&eth, sram, words, cb_off, true) == 0xA000U);
+    assert(!eth.al_loc);
+    assert(!eth.int_loopback);
+    assert(eth.ext_loopback);
+    ack_scb_irqs(&eth, sram, words, true);
+
+    setup_rfa(&eth, sram, words, 0x0040U, 0x0800U, 4U, 4U, 192U, &rfd0);
+
+    const uint8_t payload[16] = {
+        'S','Y','M','B','O','L','I','C','S','_','X','L','1','2','0','0'
+    };
+    t_write_bytes(sram, sb + data1, payload, sizeof(payload));
+    t_write16(sram, sb + tbd1 + 0U, (uint16_t)(0x8000U | sizeof(payload)));
+    t_write16(sram, sb + tbd1 + 2U, 0xFFFFU);
+    t_write32(sram, sb + tbd1 + 4U, sb + data1);
+
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8004U);
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write16(sram, sb + cb_off + 6U, tbd1);
+    t_write_bytes(sram, sb + cb_off + 8U, my_mac, 6U);
+    t_write8(sram, sb + cb_off + 14U, 0x08U);
+    t_write8(sram, sb + cb_off + 15U, 0x04U); /* Chaosnet EtherType */
+
+    assert(run_single_cb(&eth, sram, words, cb_off, true) == 0xA000U);
+    assert(eth.rx_packets == 5U);
+    assert(t_read16(sram, sb + rfd0) == 0xA000U);
+
+    uint8_t rfd_hdr[14];
+    t_read_bytes(sram, sb + rfd0 + 8U, rfd_hdr, 14U);
+    assert(memcmp(rfd_hdr + 0U, my_mac, 6U) == 0);
+    assert(memcmp(rfd_hdr + 6U, my_mac, 6U) == 0);
+    assert(rfd_hdr[12] == 0x08U && rfd_hdr[13] == 0x04U);
+
+    uint16_t al0_rbd = t_read16(sram, sb + rfd0 + 6U);
+    uint16_t al0_st  = t_read16(sram, sb + al0_rbd);
+    assert((al0_st & 0xC000U) == 0xC000U); /* F | EOF */
+    assert((al0_st & 0x3FFFU) == sizeof(payload));
+    uint32_t al0_buf = t_read16(sram, sb + al0_rbd + 4U) |
+                       ((uint32_t)t_read16(sram, sb + al0_rbd + 6U) << 16);
+    uint8_t rx_payload[16];
+    t_read_bytes(sram, al0_buf, rx_payload, sizeof(rx_payload));
+    assert(memcmp(rx_payload, payload, sizeof(payload)) == 0);
+
+    eth_82586_close(&eth);
+}
+
+static void test_address_filtering(IvoryWord *sram, uint32_t words) {
+    Eth82586 eth;
+    setup_genera_init(&eth, sram, words);
+
+    const uint32_t sb = eth.scb_base;
+    const uint16_t cb_off = 0x2000U;
+    const uint16_t tbd_off = 0x2040U;
+    const uint16_t data_off = 0x2100U;
+
+    const uint8_t my_mac[6]    = { 0x00U, 0x00U, 0x2BU, 0x10U, 0x20U, 0x30U };
+    const uint8_t other_mac[6] = { 0x00U, 0x00U, 0x2BU, 0x99U, 0x88U, 0x77U };
+    const uint8_t bcast_mac[6] = { 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU };
+    const uint8_t mc_ok[6]     = { 0x01U, 0x00U, 0x5EU, 0x01U, 0x02U, 0x03U };
+    const uint8_t mc_bad[6]    = { 0x01U, 0x00U, 0x5EU, 0x09U, 0x09U, 0x09U };
+
+    /* Program IA */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8001U);
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write_bytes(sram, sb + cb_off + 6U, my_mac, 6U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* Program MC list with mc_ok only */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8003U);
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write16(sram, sb + cb_off + 6U, 6U);
+    t_write_bytes(sram, sb + cb_off + 8U, mc_ok, 6U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* Configure AL-LOC=1, INT-LPBCK=1, PRM=0, BC-DIS=0 */
+    uint8_t cfg[12] = { 0x0CU, 0x0AU, 0x00U, 0x6EU, 0x00U, 0x60U, 0x00U, 0xF2U, 0x00U, 0x00U, 0x40U, 0x00U };
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8002U);
+    t_write_bytes(sram, sb + cb_off + 6U, cfg, 12U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    setup_rfa(&eth, sram, words, 0x0040U, 0x0800U, 8U, 8U, 192U, NULL);
+
+    /* Helper macro to send 60-byte frame to dst */
+    uint8_t pkt[60];
+    memset(pkt, 0x5AU, sizeof(pkt));
+    memcpy(pkt + 6U, my_mac, 6U);
+    pkt[12] = 0x08U;
+    pkt[13] = 0x06U;
+
+    const uint8_t *dsts[5] = { my_mac, other_mac, bcast_mac, mc_ok, mc_bad };
+    const uint64_t expected_rx[5] = { 1U, 1U, 2U, 3U, 3U };
+    for (int i = 0; i < 5; i++) {
+        memcpy(pkt, dsts[i], 6U);
+        t_write_bytes(sram, sb + data_off, pkt, sizeof(pkt));
+        t_write16(sram, sb + tbd_off + 0U, (uint16_t)(0x8000U | sizeof(pkt)));
+        t_write16(sram, sb + tbd_off + 2U, 0xFFFFU);
+        t_write32(sram, sb + tbd_off + 4U, sb + data_off);
+        t_write16(sram, sb + cb_off + 0U, 0U);
+        t_write16(sram, sb + cb_off + 2U, 0x8004U);
+        t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+        t_write16(sram, sb + cb_off + 6U, tbd_off);
+        assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+        assert(eth.rx_packets == expected_rx[i]);
+        ack_scb_irqs(&eth, sram, words, false);
+    }
+
+    /* Enable BC-DIS=1 -> broadcast rejected */
+    cfg[8] = 0x02U; /* BC-DIS = 1 */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8002U);
+    t_write_bytes(sram, sb + cb_off + 6U, cfg, 12U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    memcpy(pkt, bcast_mac, 6U);
+    t_write_bytes(sram, sb + data_off, pkt, sizeof(pkt));
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8004U);
+    t_write16(sram, sb + cb_off + 6U, tbd_off);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    assert(eth.rx_packets == 3U); /* rejected */
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* Enable PRM=1 (promiscuous) -> other_mac and mc_bad now accepted */
+    cfg[8] = 0x03U; /* PRM=1, BC-DIS=1 (PRM overrides) */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8002U);
+    t_write_bytes(sram, sb + cb_off + 6U, cfg, 12U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    memcpy(pkt, other_mac, 6U);
+    t_write_bytes(sram, sb + data_off, pkt, sizeof(pkt));
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8004U);
+    t_write16(sram, sb + cb_off + 6U, tbd_off);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    assert(eth.rx_packets == 4U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    eth_82586_close(&eth);
+}
+
+static void test_backend_error_handling(void) {
+    Eth82586 eth;
+    eth_82586_init(&eth, NULL);
+
+    /* Invalid arguments */
+    assert(eth_82586_open_tap(NULL, "tap0") == IVORY_ERR_INVALID_ARG);
+    assert(eth_82586_open_tap(&eth, NULL) == IVORY_ERR_INVALID_ARG);
+    assert(eth_82586_open_tap(&eth, "") == IVORY_ERR_INVALID_ARG);
+    assert(eth_82586_open_tap(&eth, "this_interface_name_is_way_too_long_for_ifreq") == IVORY_ERR_INVALID_ARG);
+
+    assert(eth_82586_open_packet(NULL, "eth0") == IVORY_ERR_INVALID_ARG);
+    assert(eth_82586_open_packet(&eth, NULL) == IVORY_ERR_INVALID_ARG);
+    assert(eth_82586_open_packet(&eth, "") == IVORY_ERR_INVALID_ARG);
+    assert(eth_82586_open_packet(&eth, "this_interface_name_is_way_too_long_for_ifreq") == IVORY_ERR_INVALID_ARG);
+
+    /* Non-existent interface (fails cleanly with IVORY_ERR_IO, leaving backend NONE and fd -1) */
+    IvoryStatus st = eth_82586_open_packet(&eth, "no_such_if99");
+    assert(st == IVORY_ERR_IO);
+    assert(eth.backend == ETH_BACKEND_NONE);
+    assert(eth.fd == -1);
+
+    /* Safe ctrl write with NULL io_sram (e.g. before first merlin_tick) */
+    eth_82586_write_ctrl(&eth, ETH_82586_CTRL_INHIBIT_RESET | ETH_82586_CTRL_CA, NULL, 0U);
+    eth_82586_write_ctrl(&eth, ETH_82586_CTRL_INHIBIT_RESET, NULL, 0U);
+    assert(!eth.in_reset);
+    assert(!eth.initialized);
+
+    /* Safe double-close and poll_rx on NONE backend */
+    eth_82586_poll_rx(&eth, NULL, 0U);
+    eth_82586_close(&eth);
+    eth_82586_close(&eth);
+}
+
+int main(void) {
+    const uint32_t words = MERLIN_IO_SRAM_WORDS; /* 64 KW */
+    IvoryWord *sram = (IvoryWord *)calloc(words, sizeof(IvoryWord));
+    assert(sram != NULL);
+
+    test_init_and_basic_cbs(sram, words);
+    test_loopback_tx_rx_and_multirbd(sram, words);
+    test_address_filtering(sram, words);
+    test_backend_error_handling();
+
+    free(sram);
+    printf("test_eth: ALL PASSED\n");
+    return 0;
+}

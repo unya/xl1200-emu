@@ -1,6 +1,7 @@
 /*
  * sdl_console.c — SDL3 1152x896 Monochrome Display, Authentic XL1200 Status
- *                 LED Strip, and Input Frontend
+ *                 LED Strip (Panel NMI/RST Buttons + Live Ethernet & SCSI LEDs),
+ *                 and Input Frontend
  *
  * Clean-room implementation derived from:
  *   - emu/include/{ivory_hw.h, ivory_emu.h}
@@ -65,6 +66,19 @@
 #define BADGE_MUTED             UINT32_C(0xFF94A3B8)
 #define BADGE_CD_GREEN          UINT32_C(0xFF34D399)
 #define BADGE_HALT_RED          UINT32_C(0xFFFF3B30)
+
+#define PANEL_BTN_BG            UINT32_C(0xFF282E36)
+#define PANEL_BTN_NMI_BORDER    UINT32_C(0xFFD97706)
+#define PANEL_BTN_NMI_TEXT      UINT32_C(0xFFFBBF24)
+#define PANEL_BTN_RST_BORDER    UINT32_C(0xFFDC2626)
+#define PANEL_BTN_RST_TEXT      UINT32_C(0xFFF87171)
+
+/* Status bar button hitboxes (relative to bar top bar_y) */
+#define PANEL_BTN_NMI_X         94
+#define PANEL_BTN_RST_X         128
+#define PANEL_BTN_W             29
+#define PANEL_BTN_Y_OFF         6
+#define PANEL_BTN_H             17
 
 typedef struct SdlConsoleState {
     SDL_Window   *window;
@@ -240,16 +254,14 @@ static void draw_led_dot(uint32_t *dst, uint32_t w, uint32_t h,
     }
 }
 
-static int32_t draw_badge_right(uint32_t *dst, uint32_t w, uint32_t h,
-                                int32_t right_x, int32_t bar_y,
-                                const char *label, uint32_t fill_color,
-                                uint32_t border_color, uint32_t text_color) {
+static void draw_pill(uint32_t *dst, uint32_t w, uint32_t h,
+                      int32_t pill_x, int32_t bar_y, int32_t pill_w,
+                      const char *label, uint32_t fill_color,
+                      uint32_t border_color, uint32_t text_color) {
+    int32_t pill_h = PANEL_BTN_H;
+    int32_t pill_y = bar_y + PANEL_BTN_Y_OFF;
     int32_t tw = (int32_t)text5x7_width(label);
-    int32_t pad_x = 6;
-    int32_t pill_w = tw + pad_x * 2;
-    int32_t pill_h = 17;
-    int32_t pill_x = right_x - pill_w;
-    int32_t pill_y = bar_y + 6;
+    int32_t tx = pill_x + (pill_w - tw) / 2;
 
     draw_rect(dst, w, h, pill_x + 1, pill_y + 1, pill_w - 2, pill_h - 2, fill_color);
     draw_rect_outline(dst, w, h, pill_x, pill_y, pill_w, pill_h, border_color);
@@ -259,8 +271,28 @@ static int32_t draw_badge_right(uint32_t *dst, uint32_t w, uint32_t h,
     put_px(dst, w, h, pill_x, pill_y + pill_h - 1, BAR_BG_COLOR);
     put_px(dst, w, h, pill_x + pill_w - 1, pill_y + pill_h - 1, BAR_BG_COLOR);
 
-    draw_text5x7(dst, w, h, pill_x + pad_x, bar_y + 11, label, text_color);
+    draw_text5x7(dst, w, h, tx, bar_y + 11, label, text_color);
+}
+
+static int32_t draw_badge_right(uint32_t *dst, uint32_t w, uint32_t h,
+                                int32_t right_x, int32_t bar_y,
+                                const char *label, uint32_t fill_color,
+                                uint32_t border_color, uint32_t text_color) {
+    int32_t tw = (int32_t)text5x7_width(label);
+    int32_t pill_w = tw + 12;
+    int32_t pill_x = right_x - pill_w;
+    draw_pill(dst, w, h, pill_x, bar_y, pill_w, label, fill_color, border_color, text_color);
     return pill_x - 8;
+}
+
+static bool update_activity_hold(uint64_t current_count, uint64_t *last_count, uint8_t *hold) {
+    if (current_count != *last_count) {
+        *last_count = current_count;
+        *hold = 6U;
+    } else if (*hold > 0U) {
+        (*hold)--;
+    }
+    return (*hold > 0U);
 }
 
 static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
@@ -277,80 +309,87 @@ static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
     int32_t cy = (int32_t)bar_y + 14;
     int32_t ty = (int32_t)bar_y + 11;
 
-    /* Section 1: PANEL (Fig. 98) */
+    /* Section 1: PANEL (Fig. 98) — PWR LED + clickable NMI / RST buttons */
     draw_text5x7(dst, w, total_h, 14, ty, "PANEL", BAR_HEADER_COLOR);
     draw_led_dot(dst, w, total_h, 58, cy, true,
                  LED_GREEN_ON, LED_GREEN_OFF, LED_GREEN_SPECULAR);
     draw_text5x7(dst, w, total_h, 68, ty, "PWR", BAR_LABEL_COLOR);
-    draw_rect(dst, w, total_h, 100, (int32_t)bar_y + 5, 1, 18, BAR_DIVIDER_COLOR);
+    draw_pill(dst, w, total_h, PANEL_BTN_NMI_X, (int32_t)bar_y, PANEL_BTN_W,
+              "NMI", PANEL_BTN_BG, PANEL_BTN_NMI_BORDER, PANEL_BTN_NMI_TEXT);
+    draw_pill(dst, w, total_h, PANEL_BTN_RST_X, (int32_t)bar_y, PANEL_BTN_W,
+              "RST", PANEL_BTN_BG, PANEL_BTN_RST_BORDER, PANEL_BTN_RST_TEXT);
+    draw_rect(dst, w, total_h, 166, (int32_t)bar_y + 5, 1, 18, BAR_DIVIDER_COLOR);
 
     /* Section 2: MAIN BOARD (Fig. 99, board->leds <3:0> at 0x0A000000) */
-    draw_text5x7(dst, w, total_h, 114, ty, "MAIN", BAR_HEADER_COLOR);
+    draw_text5x7(dst, w, total_h, 180, ty, "MAIN", BAR_HEADER_COLOR);
 
     bool led_fault = (leds & UINT32_C(0x08)) != 0U;
     bool led_run   = (leds & UINT32_C(0x04)) != 0U;
     bool led_u1    = (leds & UINT32_C(0x02)) != 0U;
     bool led_u0    = (leds & UINT32_C(0x01)) != 0U;
 
-    draw_led_dot(dst, w, total_h, 152, cy, led_fault,
+    draw_led_dot(dst, w, total_h, 218, cy, led_fault,
                  LED_RED_ON, LED_RED_OFF, LED_RED_SPECULAR);
-    draw_text5x7(dst, w, total_h, 162, ty, "FAULT", BAR_LABEL_COLOR);
+    draw_text5x7(dst, w, total_h, 228, ty, "FAULT", BAR_LABEL_COLOR);
 
-    draw_led_dot(dst, w, total_h, 208, cy, led_run,
+    draw_led_dot(dst, w, total_h, 274, cy, led_run,
                  LED_GREEN_ON, LED_GREEN_OFF, LED_GREEN_SPECULAR);
-    draw_text5x7(dst, w, total_h, 218, ty, "RUN", BAR_LABEL_COLOR);
+    draw_text5x7(dst, w, total_h, 284, ty, "RUN", BAR_LABEL_COLOR);
 
-    draw_led_dot(dst, w, total_h, 252, cy, led_u1,
+    draw_led_dot(dst, w, total_h, 318, cy, led_u1,
                  LED_YELLOW_ON, LED_YELLOW_OFF, LED_YELLOW_SPECULAR);
-    draw_text5x7(dst, w, total_h, 262, ty, "U1", BAR_LABEL_COLOR);
+    draw_text5x7(dst, w, total_h, 328, ty, "U1", BAR_LABEL_COLOR);
 
-    draw_led_dot(dst, w, total_h, 290, cy, led_u0,
+    draw_led_dot(dst, w, total_h, 356, cy, led_u0,
                  LED_YELLOW_ON, LED_YELLOW_OFF, LED_YELLOW_SPECULAR);
-    draw_text5x7(dst, w, total_h, 300, ty, "U0", BAR_LABEL_COLOR);
+    draw_text5x7(dst, w, total_h, 366, ty, "U0", BAR_LABEL_COLOR);
 
-    draw_rect(dst, w, total_h, 326, (int32_t)bar_y + 5, 1, 18, BAR_DIVIDER_COLOR);
+    draw_rect(dst, w, total_h, 392, (int32_t)bar_y + 5, 1, 18, BAR_DIVIDER_COLOR);
 
-    /* Section 3: I/O BOARD (Fig. 100) */
-    draw_text5x7(dst, w, total_h, 340, ty, "I/O", BAR_HEADER_COLOR);
+    /* Section 3: I/O BOARD (Fig. 100) — +12V, live Ethernet RCV/CD/XMT, SCSI */
+    draw_text5x7(dst, w, total_h, 406, ty, "I/O", BAR_HEADER_COLOR);
 
-    draw_led_dot(dst, w, total_h, 372, cy, true,
+    draw_led_dot(dst, w, total_h, 438, cy, true,
                  LED_GREEN_ON, LED_GREEN_OFF, LED_GREEN_SPECULAR);
-    draw_text5x7(dst, w, total_h, 382, ty, "+12V", BAR_LABEL_COLOR);
+    draw_text5x7(dst, w, total_h, 448, ty, "+12V", BAR_LABEL_COLOR);
 
-    draw_led_dot(dst, w, total_h, 422, cy, false,
-                 LED_AMBER_ON, LED_AMBER_OFF, LED_AMBER_SPECULAR);
-    draw_text5x7(dst, w, total_h, 432, ty, "RCV", BAR_LABEL_COLOR);
-
-    draw_led_dot(dst, w, total_h, 466, cy, false,
-                 LED_RED_ON, LED_RED_OFF, LED_RED_SPECULAR);
-    draw_text5x7(dst, w, total_h, 476, ty, "CD", BAR_LABEL_COLOR);
-
-    draw_led_dot(dst, w, total_h, 504, cy, false,
-                 LED_AMBER_ON, LED_AMBER_OFF, LED_AMBER_SPECULAR);
-    draw_text5x7(dst, w, total_h, 514, ty, "XMT", BAR_LABEL_COLOR);
-
-    /* SCSI LED: steady termination-power green idle, amber/orange pulse on activity. */
+    bool eth_rx_active = false;
+    bool eth_cd_active = false;
+    bool eth_tx_active = false;
     bool scsi_active = false;
     bool scsi_write = false;
     if (board) {
-        if (board->scsi.activity_count != con->last_scsi_activity) {
-            con->last_scsi_activity = board->scsi.activity_count;
-            con->scsi_led_hold = 6U;
-        } else if (con->scsi_led_hold > 0U) {
-            con->scsi_led_hold--;
-        }
-        scsi_active = (con->scsi_led_hold > 0U);
+        eth_rx_active = update_activity_hold(board->eth.rx_packets,
+                                             &con->last_eth_rx, &con->eth_rx_hold);
+        eth_cd_active = update_activity_hold(board->eth.cd_events,
+                                             &con->last_eth_cd, &con->eth_cd_hold);
+        eth_tx_active = update_activity_hold(board->eth.tx_packets,
+                                             &con->last_eth_tx, &con->eth_tx_hold);
+        scsi_active = update_activity_hold(board->scsi.activity_count,
+                                           &con->last_scsi_activity, &con->scsi_led_hold);
         scsi_write = board->scsi.last_was_write;
     }
+
+    draw_led_dot(dst, w, total_h, 488, cy, eth_rx_active,
+                 LED_AMBER_ON, LED_AMBER_OFF, LED_AMBER_SPECULAR);
+    draw_text5x7(dst, w, total_h, 498, ty, "RCV", BAR_LABEL_COLOR);
+
+    draw_led_dot(dst, w, total_h, 532, cy, eth_cd_active,
+                 LED_RED_ON, LED_RED_OFF, LED_RED_SPECULAR);
+    draw_text5x7(dst, w, total_h, 542, ty, "CD", BAR_LABEL_COLOR);
+
+    draw_led_dot(dst, w, total_h, 570, cy, eth_tx_active,
+                 LED_AMBER_ON, LED_AMBER_OFF, LED_AMBER_SPECULAR);
+    draw_text5x7(dst, w, total_h, 580, ty, "XMT", BAR_LABEL_COLOR);
 
     uint32_t scsi_color = scsi_active
                               ? (scsi_write ? LED_AMBER_WRITE : LED_AMBER_ON)
                               : LED_SCSI_TERM_GREEN;
     uint32_t scsi_spec = scsi_active ? LED_AMBER_SPECULAR : LED_SCSI_TERM_SPECULAR;
-    draw_led_dot(dst, w, total_h, 548, cy, true, scsi_color, LED_GREEN_OFF, scsi_spec);
-    draw_text5x7(dst, w, total_h, 558, ty, "SCSI", BAR_LABEL_COLOR);
+    draw_led_dot(dst, w, total_h, 614, cy, true, scsi_color, LED_GREEN_OFF, scsi_spec);
+    draw_text5x7(dst, w, total_h, 624, ty, "SCSI", BAR_LABEL_COLOR);
 
-    draw_rect(dst, w, total_h, 596, (int32_t)bar_y + 5, 1, 18, BAR_DIVIDER_COLOR);
+    draw_rect(dst, w, total_h, 662, (int32_t)bar_y + 5, 1, 18, BAR_DIVIDER_COLOR);
 
     /* Right-aligned compact hardware badges (drawn right-to-left) */
     int32_t right_x = (int32_t)w - 14;
@@ -683,6 +722,7 @@ void sdl_console_poll_events(Xl1200Console *con) {
         return;
     }
 
+    uint32_t vram_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
@@ -712,6 +752,23 @@ void sdl_console_poll_events(Xl1200Console *con) {
 
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP: {
+            if (con->status_bar_enabled && ev.button.y >= (float)vram_h) {
+                if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+                    ev.button.button == SDL_BUTTON_LEFT) {
+                    int32_t bx = (int32_t)ev.button.x;
+                    int32_t by = (int32_t)ev.button.y - (int32_t)vram_h;
+                    if (by >= (PANEL_BTN_Y_OFF - 2) &&
+                        by < (PANEL_BTN_Y_OFF + PANEL_BTN_H + 2)) {
+                        if (bx >= PANEL_BTN_NMI_X && bx < (PANEL_BTN_NMI_X + PANEL_BTN_W)) {
+                            con->nmi_requested = true;
+                        } else if (bx >= PANEL_BTN_RST_X && bx < (PANEL_BTN_RST_X + PANEL_BTN_W)) {
+                            con->reset_requested = true;
+                        }
+                    }
+                }
+                break;
+            }
+
             uint8_t bit = 0U;
             if (ev.button.button == SDL_BUTTON_LEFT) {
                 bit = 0x01U;

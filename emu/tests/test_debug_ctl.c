@@ -136,9 +136,24 @@ int main(void) {
     char sock_path[128];
     char pbm_path[128];
     char ppm_path[128];
+    char tap_path[128];
     snprintf(sock_path, sizeof(sock_path), "/tmp/test_ivory_dbg_%ld.sock", (long)getpid());
     snprintf(pbm_path, sizeof(pbm_path), "/tmp/test_ivory_dbg_%ld.pbm", (long)getpid());
     snprintf(ppm_path, sizeof(ppm_path), "/tmp/test_ivory_dbg_%ld.ppm", (long)getpid());
+    snprintf(tap_path, sizeof(tap_path), "/tmp/test_ivory_dbg_%ld.tap", (long)getpid());
+
+    /* Configure custom MAC & attach a SIMH tape target on ID 5 for hw inspection */
+    {
+        const uint8_t test_mac[6] = { 0x02U, 0x00U, 0xCAU, 0xFEU, 0xBAU, 0xBEU };
+        merlin_set_mac(board, test_mac);
+        FILE *tfp = fopen(tap_path, "wb");
+        ASSERT_TRUE(tfp != NULL, "failed to create temp tape file");
+        uint32_t eom = UINT32_C(0xFFFFFFFF);
+        ASSERT_TRUE(fwrite(&eom, sizeof(eom), 1U, tfp) == 1U, "failed to write temp tape EOM");
+        fclose(tfp);
+        ASSERT_TRUE(scsi_wd33c93_attach_tape(&board->scsi, 5U, tap_path, false) == IVORY_OK,
+                    "scsi_wd33c93_attach_tape failed");
+    }
 
     DebugCtlServer srv;
     debug_ctl_init(&srv);
@@ -307,8 +322,11 @@ int main(void) {
 
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "hw", resp, sizeof(resp)),
                 "halted hw failed");
-    ASSERT_TRUE(strstr(resp, "OK hw") != NULL && strstr(resp, "dmac0_mode=") != NULL,
-                "halted hw missing expected fields");
+    ASSERT_TRUE(strstr(resp, "OK hw") != NULL && strstr(resp, "dmac0_mode=") != NULL &&
+                strstr(resp, "pit c0=") != NULL &&
+                strstr(resp, "mac=02:00:CA:FE:BA:BE") != NULL &&
+                strstr(resp, "target5 : kind=tape ") != NULL,
+                "halted hw missing expected eth/pit/scsi-tape fields");
 
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "mem 0xF8007162 2", resp, sizeof(resp)),
                 "halted mem failed");
@@ -345,7 +363,41 @@ int main(void) {
                 cpu->instr_count == halted_instr,
                 "halted inspection mutated halt/pause state or instr_count");
 
-    /* 12. quit sets quit_requested cleanly */
+    /* 12. nmi from halted state with valid 0o5101 trap vector wakes CPU */
+    {
+        uint32_t reset_vec_pma = IVORY_TRAP_VECTOR_BASE_PMA + (uint32_t)IVORY_TRAP_RESET;
+        mem->ram[reset_vec_pma] = ivory_make_word(IVORY_CDR_NORMAL, DTP_EVEN_PC, UINT32_C(0xF8007162));
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "nmi", resp, sizeof(resp)),
+                    "nmi failed");
+        ASSERT_TRUE(strstr(resp, "OK nmi pc=EVEN:0xF8007162 halted=false") != NULL && !cpu->halted,
+                    "nmi did not wake CPU to 0o5101 vector");
+    }
+
+    /* 13. reset (warm VMEbus INIT) preserves Main RAM marker while resetting PC to 0xFFFE0040 */
+    {
+        const uint32_t marker_idx = UINT32_C(0x00001234);
+        const IvoryWord marker_val = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xCAFEBABE));
+        mem->ram[marker_idx] = marker_val;
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "reset", resp, sizeof(resp)),
+                    "reset failed");
+        ASSERT_TRUE(strstr(resp, "OK reset pc=EVEN:0xFFFE0040 halted=false") != NULL,
+                    "reset unexpected reply");
+        ASSERT_TRUE(mem->ram[marker_idx].raw == marker_val.raw,
+                    "warm reset must preserve Main RAM");
+
+        /* 14. power-reset clears Main RAM marker while preserving Boot PROM */
+        IvoryWord prom_before = mem->boot_prom[0x40];
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "power-reset", resp, sizeof(resp)),
+                    "power-reset failed");
+        ASSERT_TRUE(strstr(resp, "OK power-reset pc=EVEN:0xFFFE0040 halted=false") != NULL,
+                    "power-reset unexpected reply");
+        ASSERT_TRUE(mem->ram[marker_idx].raw == 0U,
+                    "power-reset must clear Main RAM");
+        ASSERT_TRUE(mem->boot_prom[0x40].raw == prom_before.raw,
+                    "power-reset must preserve Boot PROM");
+    }
+
+    /* 15. quit sets quit_requested cleanly */
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "quit", resp, sizeof(resp)),
                 "quit failed");
     ASSERT_TRUE(strstr(resp, "OK quit") != NULL && srv.quit_requested &&
@@ -359,13 +411,16 @@ int main(void) {
 
     unlink(pbm_path);
     unlink(ppm_path);
+    unlink(tap_path);
 
+    eth_82586_close(&board->eth);
+    scsi_wd33c93_detach_all(&board->scsi);
     ivory_mem_destroy(mem);
     free(cpu);
     free(mem);
     free(board);
 
-    printf("PASS: test_debug_ctl (concurrent AF_UNIX clients, 18 commands, clean unlink)\n");
+    printf("PASS: test_debug_ctl (concurrent AF_UNIX clients, 21 commands incl. nmi/reset/power-reset/eth/pit/tape, clean unlink)\n");
     printf("ALL DEBUG_CTL TESTS PASSED\n");
     return 0;
 }

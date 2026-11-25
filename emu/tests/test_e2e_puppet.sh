@@ -334,17 +334,26 @@ fi
 
 DBG_SOCK="/tmp/e2e_xl1200_dbg_$$.sock"
 TMP_PANEL="/tmp/e2e_xl1200_panel_$$.ppm"
+TMP_DISK6="/tmp/e2e_xl1200_disk6_$$.raw"
+TMP_TAPE6="/tmp/e2e_xl1200_tape6_$$.tap"
 EMU_PID=""
 cleanup_check6() {
     if [[ -n "${EMU_PID}" ]] && kill -0 "${EMU_PID}" 2>/dev/null; then
         kill "${EMU_PID}" 2>/dev/null || true
         wait "${EMU_PID}" 2>/dev/null || true
     fi
-    rm -f "${DBG_SOCK}" "${TMP_PANEL}"
+    rm -f "${DBG_SOCK}" "${TMP_PANEL}" "${TMP_DISK6}" "${TMP_TAPE6}"
 }
 trap cleanup_check6 EXIT
 
-"${EMU_BIN}" --headless --debug-sock "${DBG_SOCK}" --rom "${ROM_PATH}" >/tmp/e2e_xl1200_dbg_$$.log 2>&1 &
+# Prepare tiny authentic blank disk + SIMH .tap file for multi-SCSI + --eth-mac check
+dd if=/dev/zero of="${TMP_DISK6}" bs=1280 count=16 status=none
+printf '\xff\xff\xff\xff' > "${TMP_TAPE6}"
+
+"${EMU_BIN}" --headless --debug-sock "${DBG_SOCK}" --rom "${ROM_PATH}" \
+    --eth-mac 02:00:12:34:56:78 \
+    --scsi-disk "2:${TMP_DISK6}:ro" \
+    --scsi-tape "5:${TMP_TAPE6}:rw" >/tmp/e2e_xl1200_dbg_$$.log 2>&1 &
 EMU_PID=$!
 
 SOCK_READY=0
@@ -377,7 +386,12 @@ OUT6_BT="$("${CTL_BIN}" --sock "${DBG_SOCK}" bt)"
 [[ "${OUT6_BT}" == *"OK bt frames="* ]] || fail_with_output "Check 6" "unexpected bt output" "${OUT6_BT}"
 
 OUT6_HW="$("${CTL_BIN}" --sock "${DBG_SOCK}" hw)"
-[[ "${OUT6_HW}" == *"OK hw"* && "${OUT6_HW}" == *"merlin"* ]] || fail_with_output "Check 6" "unexpected hw output" "${OUT6_HW}"
+[[ "${OUT6_HW}" == *"OK hw"* && "${OUT6_HW}" == *"merlin"* && \
+   "${OUT6_HW}" == *"pit c0="* && \
+   "${OUT6_HW}" == *"mac=02:00:12:34:56:78"* && \
+   "${OUT6_HW}" == *"target2 : kind=disk"* && \
+   "${OUT6_HW}" == *"target5 : kind=tape"* ]] || \
+    fail_with_output "Check 6" "unexpected hw output (missing eth-mac/pit/multi-scsi fields)" "${OUT6_HW}"
 
 # Wait for PROM to arm 8237 DMAC Ch.0 (mode=0x54 auto-init, mask=0x0E), then stream
 # >1,200 bytes of mouse packets across the 1,024-byte ring and verify post-wrap keyboard DMA.
@@ -430,6 +444,9 @@ PPM_HDR="$(head -n 2 "${TMP_PANEL}" | tr '\n' ' ')"
 if [[ "${PPM_HDR}" != "P6 1152 924 "* ]]; then
     fail_with_output "Check 6" "unexpected PPM header '${PPM_HDR}' (expected 'P6 1152 924 ')" "${OUT6_DUMP}"
 fi
+
+OUT6_RESET="$("${CTL_BIN}" --sock "${DBG_SOCK}" reset)"
+[[ "${OUT6_RESET}" == *"OK reset pc=EVEN:0xFFFE0040 halted=false"* ]] || fail_with_output "Check 6" "unexpected reset output" "${OUT6_RESET}"
 
 OUT6_QUIT="$("${CTL_BIN}" --sock "${DBG_SOCK}" quit)"
 [[ "${OUT6_QUIT}" == *"OK quit"* ]] || fail_with_output "Check 6" "unexpected quit output" "${OUT6_QUIT}"
@@ -501,9 +518,9 @@ if [[ -e "${DBG_SOCK}" ]]; then
     fail_with_output "Check 6" "debug socket ${DBG_SOCK} was not unlinked after SIGINT while paused" "${LOG6}"
 fi
 
-rm -f "${TMP_PANEL}"
+rm -f "${TMP_PANEL}" "${TMP_DISK6}" "${TMP_TAPE6}"
 trap - EXIT
-echo "PASS [Check 6]: live --debug-sock + xl1200-ctl.sh (state/sample/regs/bt/hw + 8237 DMAC >1200B wraparound (${DMAC_ADDR_PRE} -> ${DMAC_ADDR_POST}) + pause/dump-panel/quit + SIGINT-while-paused clean unlink)"
+echo "PASS [Check 6]: live --debug-sock + xl1200-ctl.sh (state/sample/regs/bt/hw/eth-mac/multi-scsi/tape + 8237 DMAC >1200B wraparound (${DMAC_ADDR_PRE} -> ${DMAC_ADDR_POST}) + pause/dump-panel/reset/quit + SIGINT-while-paused clean unlink)"
 
 if (( CDROM_CHECKS_RAN == 1 )); then
     echo "ALL E2E PUPPET CHECKS PASSED (6/6)"

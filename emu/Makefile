@@ -27,6 +27,7 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_cpu_core \
 	$(BUILD_DIR)/test_isa_ops \
 	$(BUILD_DIR)/test_merlin \
+	$(BUILD_DIR)/test_eth \
 	$(BUILD_DIR)/test_console \
 	$(BUILD_DIR)/test_fep_convert \
 	$(BUILD_DIR)/test_debug_ctl
@@ -56,8 +57,11 @@ $(BUILD_DIR)/test_cpu_core: $(TEST_DIR)/test_cpu_core.c $(OBJ_DIR)/cpu.o $(OBJ_D
 $(BUILD_DIR)/test_isa_ops: $(TEST_DIR)/test_isa_ops.c $(OBJ_DIR)/isa_stack.o $(OBJ_DIR)/isa_arith.o $(OBJ_DIR)/isa_lisp.o include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_isa_ops.c $(OBJ_DIR)/isa_stack.o $(OBJ_DIR)/isa_arith.o $(OBJ_DIR)/isa_lisp.o -lm
 
-$(BUILD_DIR)/test_merlin: $(TEST_DIR)/test_merlin.c $(OBJ_DIR)/merlin.o $(OBJ_DIR)/nvram_mk48t02.o $(OBJ_DIR)/scsi_wd33c93.o include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_merlin.c $(OBJ_DIR)/merlin.o $(OBJ_DIR)/nvram_mk48t02.o $(OBJ_DIR)/scsi_wd33c93.o -lm
+$(BUILD_DIR)/test_merlin: $(TEST_DIR)/test_merlin.c $(OBJ_DIR)/merlin.o $(OBJ_DIR)/nvram_mk48t02.o $(OBJ_DIR)/scsi_wd33c93.o $(OBJ_DIR)/eth_82586.o include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_merlin.c $(OBJ_DIR)/merlin.o $(OBJ_DIR)/nvram_mk48t02.o $(OBJ_DIR)/scsi_wd33c93.o $(OBJ_DIR)/eth_82586.o -lm
+
+$(BUILD_DIR)/test_eth: $(TEST_DIR)/test_eth.c $(OBJ_DIR)/eth_82586.o include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_eth.c $(OBJ_DIR)/eth_82586.o -lm
 
 $(BUILD_DIR)/test_console: $(TEST_DIR)/test_console.c $(OBJ_DIR)/console_hw.o $(OBJ_DIR)/sdl_console.o include/ivory_emu.h include/ivory_hw.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_console.c $(OBJ_DIR)/console_hw.o $(OBJ_DIR)/sdl_console.o $(LDFLAGS)

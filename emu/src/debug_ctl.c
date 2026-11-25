@@ -888,9 +888,30 @@ static bool handle_cmd_pma(int fd, const IvoryMem *mem, const char *rest) {
     return send_fmt(fd, "OK pma pma=0x%08X count=%" PRIu64 "\n", pma, count);
 }
 
-static bool handle_cmd_hw(int fd, const MerlinBoard *board) {
+static const char *eth_backend_name(EthBackendKind kind) {
+    switch (kind) {
+    case ETH_BACKEND_TAP:    return "tap";
+    case ETH_BACKEND_PACKET: return "veth";
+    case ETH_BACKEND_NONE:
+    default:                 return "none";
+    }
+}
+
+static const char *scsi_kind_name(const ScsiDiskTarget *t) {
+    if (t->kind == SCSI_DEV_TAPE) {
+        return "tape";
+    }
+    if (t->kind == SCSI_DEV_CDROM || t->is_cdrom) {
+        return "cdrom";
+    }
+    return "disk";
+}
+
+static bool handle_cmd_hw(int fd, const IvoryCpu *cpu, const MerlinBoard *board) {
     const Xl1200Console *con = &board->console;
     const Wd33c93Scsi *scsi = &board->scsi;
+    const Eth82586 *eth = &board->eth;
+    const Pit8254 *pit = &board->pit;
     uint16_t kbd_q = (uint16_t)((con->kbd_tail - con->kbd_head) & (XL1200_KBD_QUEUE_CAP - 1U));
     uint16_t rx_q = (uint16_t)((con->rx_tail - con->rx_head) & (XL1200_RX_FIFO_CAP - 1U));
 
@@ -902,18 +923,47 @@ static bool handle_cmd_hw(int fd, const MerlinBoard *board) {
         return false;
     }
     if (!send_fmt(fd,
-                  "  timers  : interval_cnt=0x%08X interval_ctrl=0x%08X t0=0x%08X t1=0x%08X\n",
-                  board->interval_timer_count, board->interval_timer_ctrl,
-                  board->timers[0], board->timers[1])) {
+                  "  timers  : pit c0=%u(a=%u) c1=%u(a=%u) c2=%u(a=%u) irq=0x%02X us_clock=0x%08X interval_cnt=0x%08X interval_ctrl=0x%08X\n",
+                  (unsigned)pit->ch[0].count, pit->ch[0].armed ? 1U : 0U,
+                  (unsigned)pit->ch[1].count, pit->ch[1].armed ? 1U : 0U,
+                  (unsigned)pit->ch[2].count, pit->ch[2].armed ? 1U : 0U,
+                  (unsigned)(board->timers[9] & 0xFFU),
+                  cpu ? cpu->microsecond_clock : 0U,
+                  board->interval_timer_count, board->interval_timer_ctrl)) {
         return false;
     }
     if (!send_fmt(fd,
-                  "  console : video_ctrl=0x%08X vpos=%u serial_ctrl=0x%08X kbd_q=%u rx_fifo=%u dmac0_addr=0x%04X dmac0_cnt=0x%04X mask=0x%02X dmac0_mode=0x%02X dmac_stat=0x%02X\n",
+                  "  eth     : backend=%s if=%s mac=%02X:%02X:%02X:%02X:%02X:%02X ctrl=0x%02X reset=%u init=%u scb=0x%04X cu=%u ru=%u tx=%" PRIu64 " rx=%" PRIu64 " cd=%" PRIu64 " irq=%u\n",
+                  eth_backend_name(eth->backend),
+                  (eth->ifname[0] != '\0') ? eth->ifname : "-",
+                  (unsigned)eth->mac_addr[0], (unsigned)eth->mac_addr[1],
+                  (unsigned)eth->mac_addr[2], (unsigned)eth->mac_addr[3],
+                  (unsigned)eth->mac_addr[4], (unsigned)eth->mac_addr[5],
+                  (unsigned)eth->ctrl_bits,
+                  eth->in_reset ? 1U : 0U,
+                  eth->initialized ? 1U : 0U,
+                  (unsigned)eth->scb_status,
+                  (unsigned)eth->cu_state, (unsigned)eth->ru_state,
+                  eth->tx_packets, eth->rx_packets, eth->cd_events,
+                  eth_82586_irq_pending(eth) ? 1U : 0U)) {
+        return false;
+    }
+    if (!send_fmt(fd,
+                  "  console : video_ctrl=0x%08X vpos=%u serial_ctrl=0x%08X scc_irq=%u dmac_irq=%u kbd_q=%u rx_fifo=%u dmac0_addr=0x%04X dmac0_cnt=0x%04X dmac0_mode=0x%02X mask=0x%02X dmac_stat=0x%02X\n",
                   con->video_ctrl, con->video_vpos, con->serial_ctrl,
+                  con->scc_irq_pending ? 1U : 0U,
+                  con->dmac_irq_pending ? 1U : 0U,
                   (unsigned)kbd_q, (unsigned)rx_q,
                   (unsigned)con->dmac_ch_addr[0], (unsigned)con->dmac_ch_count[0],
-                  (unsigned)con->dmac_mask,
-                  (unsigned)con->dmac_ch_mode[0], (unsigned)con->dmac_status)) {
+                  (unsigned)con->dmac_ch_mode[0],
+                  (unsigned)con->dmac_mask, (unsigned)con->dmac_status)) {
+        return false;
+    }
+    if (!send_fmt(fd,
+                  "  dmac1..3: ch1=(0x%04X,0x%04X,m=0x%02X) ch2=(0x%04X,0x%04X,m=0x%02X) ch3=(0x%04X,0x%04X,m=0x%02X)\n",
+                  (unsigned)con->dmac_ch_addr[1], (unsigned)con->dmac_ch_count[1], (unsigned)con->dmac_ch_mode[1],
+                  (unsigned)con->dmac_ch_addr[2], (unsigned)con->dmac_ch_count[2], (unsigned)con->dmac_ch_mode[2],
+                  (unsigned)con->dmac_ch_addr[3], (unsigned)con->dmac_ch_count[3], (unsigned)con->dmac_ch_mode[3])) {
         return false;
     }
     if (!send_fmt(fd,
@@ -928,12 +978,23 @@ static bool handle_cmd_hw(int fd, const MerlinBoard *board) {
     for (uint32_t tid = 0U; tid < WD33C93_MAX_TARGETS; tid++) {
         const ScsiDiskTarget *t = &scsi->targets[tid];
         if (t->attached) {
-            if (!send_fmt(fd,
-                          "  target%u : kind=%s ro=%u ovl=%u ovl_blocks=%u blk=%u size=%" PRIu64 "\n",
-                          tid, t->is_cdrom ? "cdrom" : "disk",
-                          t->read_only ? 1U : 0U, t->overlay_enabled ? 1U : 0U,
-                          t->overlay_count, t->block_size, t->size_bytes)) {
-                return false;
+            if (t->kind == SCSI_DEV_TAPE) {
+                if (!send_fmt(fd,
+                              "  target%u : kind=tape ro=%u tape_pos=%" PRIu64 " blk=%u bot=%u eom=%u loaded=%u\n",
+                              tid, t->read_only ? 1U : 0U,
+                              t->tape_pos, t->tape_block_len,
+                              t->tape_bot ? 1U : 0U, t->tape_eom ? 1U : 0U,
+                              t->tape_loaded ? 1U : 0U)) {
+                    return false;
+                }
+            } else {
+                if (!send_fmt(fd,
+                              "  target%u : kind=%s ro=%u ovl=%u ovl_blocks=%u blk=%u size=%" PRIu64 "\n",
+                              tid, scsi_kind_name(t),
+                              t->read_only ? 1U : 0U, t->overlay_enabled ? 1U : 0U,
+                              t->overlay_count, t->block_size, t->size_bytes)) {
+                    return false;
+                }
             }
         }
     }
@@ -977,7 +1038,8 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
             "  sample [N]                  - run N steps (default 20000) and show top-16 hot PCs\n"
             "  mem <hex_vma> [count]       - peek virtual memory (stack cache + Zone31 + PHT)\n"
             "  pma <hex_pma> [count]       - peek physical memory (RAM/PROM/VRAM/IO SRAM)\n"
-            "  hw                          - dump Merlin-II LEDs, IRQs, timers, console, SCSI\n"
+            "  hw                          - dump Merlin-II LEDs, IRQs, PIT/timers, Ethernet, console, SCSI\n"
+            "  nmi | reset | power-reset   - assert Ivory NMI (0o5101), VMEbus warm reset, or cold power reset\n"
             "  type <text> | key <name> | keydown <name> | keyup <name> | mouse <dx> <dy> <btn>\n"
             "  dump <path.pbm> | dump-panel <path.ppm> - dump VRAM or composite LED panel\n"
             "  quit                        - cleanly stop emulator and close socket\n";
@@ -1122,7 +1184,67 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "hw") == 0) {
-        return handle_cmd_hw(fd, board);
+        return handle_cmd_hw(fd, cpu, board);
+    }
+
+    if (strcmp(line, "nmi") == 0) {
+        IvoryStatus st = ivory_cpu_assert_reset_pin(cpu);
+        board->console.cpu_halted = cpu->halted;
+        if (!cpu->halted) {
+            srv->break_hit = false;
+            board->console.cpu_paused = srv->paused;
+        } else {
+            board->console.cpu_paused = false;
+        }
+        if (sdl_opened) {
+            sdl_console_present(&board->console, mem);
+        }
+        return send_fmt(fd, "OK nmi pc=%s:0x%08X halted=%s status=%d (%s)\n",
+                        pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer,
+                        cpu->halted ? "true" : "false",
+                        (int)st, debug_ctl_status_name(st));
+    }
+
+    if (strcmp(line, "reset") == 0) {
+        merlin_warm_reset(board);
+        (void)ivory_cpu_assert_init(cpu);
+        srv->break_hit = false;
+        board->console.cpu_halted = false;
+        board->console.cpu_paused = srv->paused;
+        if (sdl_opened) {
+            sdl_console_present(&board->console, mem);
+        }
+        return send_fmt(fd, "OK reset pc=%s:0x%08X halted=false\n",
+                        pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer);
+    }
+
+    if (strcmp(line, "power-reset") == 0) {
+        IvoryMem *m = cpu->mem;
+        if (!m) {
+            return send_fmt(fd, "ERR power-reset no memory\n");
+        }
+        if (m->ram && m->ram_words > 0U) {
+            memset(m->ram, 0, (size_t)m->ram_words * sizeof(IvoryWord));
+        }
+        if (m->vram && m->vram_words > 0U) {
+            memset(m->vram, 0, (size_t)m->vram_words * sizeof(IvoryWord));
+        }
+        if (m->io_sram) {
+            memset(m->io_sram, 0, (size_t)MERLIN_IO_SRAM_WORDS * sizeof(IvoryWord));
+        }
+        ivory_mem_invalidate_map_cache(m);
+        merlin_reset(board);
+        ivory_boot_comm_init_xl1200(m);
+        ivory_cpu_reset(cpu, IVORY_BOOT_COMM_AREA_VMA + 0100U);
+        srv->break_hit = false;
+        board->console.cpu_halted = false;
+        board->console.cpu_paused = srv->paused;
+        board->console.vram_dirty = true;
+        if (sdl_opened) {
+            sdl_console_present(&board->console, m);
+        }
+        return send_fmt(fd, "OK power-reset pc=%s:0x%08X halted=false\n",
+                        pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer);
     }
 
     if (strcmp(line, "keydown") == 0) {

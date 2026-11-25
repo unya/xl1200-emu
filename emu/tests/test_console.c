@@ -517,57 +517,74 @@ static void test_status_led_strip_composition(void) {
     assert(mem.vram[64].q.pointer == UINT32_C(0x00000001));
     assert(mem.vram[895U * 64U + 35U].q.pointer == UINT32_C(0x80000000));
 
-    /* Panel PWR (x=58) and I/O +12V (x=372) are always lit green. */
+    /* Panel PWR (x=58) and I/O +12V (x=438) are always lit green; NMI/RST buttons visible. */
     assert(fb_with_bar[(size_t)cy * (size_t)w + 58U] == UINT32_C(0xFF2EE86C));
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 372U] == UINT32_C(0xFF2EE86C));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 438U] == UINT32_C(0xFF2EE86C));
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 90U, 130U, UINT32_C(0xFFD97706)) > 30U);
+    assert(count_color_in_bar(fb_with_bar, w, h_vram, 124U, 164U, UINT32_C(0xFFDC2626)) > 30U);
 
-    /* 2. Main Board LED dot centers: FAULT=152, RUN=208, U1=252, U0=290. */
+    /* 2. Main Board LED dot centers: FAULT=218, RUN=274, U1=318, U0=356. */
     board.leds = 0x00U;
     sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 152U] == UINT32_C(0xFF3D1917));
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 208U] == UINT32_C(0xFF163822));
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 252U] == UINT32_C(0xFF3D3314));
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 290U] == UINT32_C(0xFF3D3314));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 218U] == UINT32_C(0xFF3D1917));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 274U] == UINT32_C(0xFF163822));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 318U] == UINT32_C(0xFF3D3314));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 356U] == UINT32_C(0xFF3D3314));
 
     board.leds = 0x08U; /* FAULT red */
     sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 152U] == UINT32_C(0xFFFF3B30));
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 208U] == UINT32_C(0xFF163822));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 218U] == UINT32_C(0xFFFF3B30));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 274U] == UINT32_C(0xFF163822));
 
     board.leds = 0x04U; /* RUN green */
     sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 152U] == UINT32_C(0xFF3D1917));
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 208U] == UINT32_C(0xFF2EE86C));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 218U] == UINT32_C(0xFF3D1917));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 274U] == UINT32_C(0xFF2EE86C));
 
     board.leds = 0x02U; /* U1 yellow */
     sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 252U] == UINT32_C(0xFFFFD426));
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 290U] == UINT32_C(0xFF3D3314));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 318U] == UINT32_C(0xFFFFD426));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 356U] == UINT32_C(0xFF3D3314));
 
     board.leds = 0x01U; /* U0 yellow */
     sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 252U] == UINT32_C(0xFF3D3314));
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 290U] == UINT32_C(0xFFFFD426));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 318U] == UINT32_C(0xFF3D3314));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 356U] == UINT32_C(0xFFFFD426));
 
-    /* 3. SCSI LED (x=548): idle green -> activity amber -> decays back after 6 frames. */
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 548U] == UINT32_C(0xFF26A65B));
+    /* 3. Live Ethernet I/O LEDs (RCV=488, CD=532, XMT=570) + SCSI LED (614). */
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 488U] == UINT32_C(0xFF362A14));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 532U] == UINT32_C(0xFF3D1917));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 570U] == UINT32_C(0xFF362A14));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 614U] == UINT32_C(0xFF26A65B));
 
+    board.eth.rx_packets = 1U;
+    board.eth.cd_events = 1U;
+    board.eth.tx_packets = 1U;
     board.scsi.activity_count = 1U;
     board.scsi.last_was_write = false;
     for (int f = 0; f < 6; f++) {
         sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
-        assert(fb_with_bar[(size_t)cy * (size_t)w + 548U] == UINT32_C(0xFFFFB020));
+        assert(fb_with_bar[(size_t)cy * (size_t)w + 488U] == UINT32_C(0xFFFFB020));
+        assert(fb_with_bar[(size_t)cy * (size_t)w + 532U] == UINT32_C(0xFFFF3B30));
+        assert(fb_with_bar[(size_t)cy * (size_t)w + 570U] == UINT32_C(0xFFFFB020));
+        assert(fb_with_bar[(size_t)cy * (size_t)w + 614U] == UINT32_C(0xFFFFB020));
     }
-    /* 7th frame (after 6 held frames) decays back to termination-power green. */
+    /* 7th frame (after 6 held frames) decays Ethernet LEDs off and SCSI back to green. */
     sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 548U] == UINT32_C(0xFF26A65B));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 488U] == UINT32_C(0xFF362A14));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 532U] == UINT32_C(0xFF3D1917));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 570U] == UINT32_C(0xFF362A14));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 614U] == UINT32_C(0xFF26A65B));
     assert(board.console.scsi_led_hold == 0U);
+    assert(board.console.eth_rx_hold == 0U);
+    assert(board.console.eth_cd_hold == 0U);
+    assert(board.console.eth_tx_hold == 0U);
 
     /* Write activity lights bright orange-amber. */
     board.scsi.activity_count = 2U;
     board.scsi.last_was_write = true;
     sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
-    assert(fb_with_bar[(size_t)cy * (size_t)w + 548U] == UINT32_C(0xFFFF8C1A));
+    assert(fb_with_bar[(size_t)cy * (size_t)w + 614U] == UINT32_C(0xFFFF8C1A));
 
     /* 4. Right-side DISK:OVL (cyan), CD (green), PAUSED (amber), and HALT (red) badges. */
     assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFF38BDF8)) == 0U);
@@ -607,6 +624,155 @@ static void test_status_led_strip_composition(void) {
     printf("PASS: test_status_led_strip_composition\n");
 }
 
+typedef struct TestSerialMock {
+    uint8_t tx_log[2][64];
+    size_t  tx_len[2];
+    uint8_t rx_feed[2][64];
+    size_t  rx_pos[2];
+    size_t  rx_len[2];
+    uint8_t modem[2];
+} TestSerialMock;
+
+static void mock_on_tx(void *ctx, uint8_t ch, uint8_t byte_val) {
+    TestSerialMock *m = (TestSerialMock *)ctx;
+    if (ch < 2U && m->tx_len[ch] < sizeof(m->tx_log[ch])) {
+        m->tx_log[ch][m->tx_len[ch]++] = byte_val;
+    }
+}
+
+static bool mock_poll_rx(void *ctx, uint8_t ch, uint8_t *out_byte) {
+    TestSerialMock *m = (TestSerialMock *)ctx;
+    if (ch < 2U && m->rx_pos[ch] < m->rx_len[ch]) {
+        *out_byte = m->rx_feed[ch][m->rx_pos[ch]++];
+        return true;
+    }
+    return false;
+}
+
+static uint8_t mock_modem_status(void *ctx, uint8_t ch) {
+    TestSerialMock *m = (TestSerialMock *)ctx;
+    return (ch < 2U) ? m->modem[ch] : 0U;
+}
+
+static void test_duscc_ch_b_dmac_ch23_loopback_and_irqs(void) {
+    Xl1200Console con;
+    console_hw_init(&con, true);
+
+    IvoryWord *io_sram = (IvoryWord *)calloc(MERLIN_IO_SRAM_WORDS, sizeof(IvoryWord));
+    assert(io_sram != NULL);
+
+    TestSerialMock mock;
+    memset(&mock, 0, sizeof(mock));
+    mock.modem[1] = 0x0CU; /* DCD + CTS active on Ch. B */
+    Xl1200SerialCallbacks cb = {
+        .ctx = &mock,
+        .on_tx_byte = mock_on_tx,
+        .poll_rx_byte = mock_poll_rx,
+        .modem_status = mock_modem_status
+    };
+    console_hw_set_serial_callbacks(&con, &cb);
+
+    /* 1. DUSCC Ch. B local loopback (CMR2<7:6> = 2 -> 0x80) + 8237 DMAC Ch. 3 TX -> Ch. 2 RX. */
+    console_hw_write(&con, MERLIN_SERIAL_CTRL_PMA, 0x00ECU); /* bank bit 5 = 1 (+0x10000 -> word 0x4000) */
+    polled_duscc_write(&con, 0x21U, 0x90U); /* Ch. B CMR2: local loopback (0x80) + full-single DMA */
+    assert((polled_duscc_read(&con, 0x3AU) & 0x0FU) == 0x0CU); /* Live modem status in ICTSR B */
+
+    /* Stage 4 TX bytes ("IVRY" = 0x59525649 LE) at io_sram[0x4200] (byte offset 0x0800). */
+    io_sram[0x4200U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x59525649));
+    io_sram[0x4201U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+
+    /* Program DMAC Ch. 3 (Ch. B TX): addr=0x0800, count=3 (4 bytes), single-shot read mode. */
+    polled_dmac_write(&con, 0x0BU, 0x4BU); /* Ch. 3 single inc read */
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x06U, 0x00U);
+    polled_dmac_write(&con, 0x06U, 0x08U);
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x07U, 0x03U);
+    polled_dmac_write(&con, 0x07U, 0x00U);
+
+    /* Program DMAC Ch. 2 (Ch. B RX): addr=0x0804 (word 0x4201), count=3 (4 bytes), single-shot write. */
+    polled_dmac_write(&con, 0x0BU, 0x46U); /* Ch. 2 single inc write */
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x04U, 0x04U);
+    polled_dmac_write(&con, 0x04U, 0x08U);
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x05U, 0x03U);
+    polled_dmac_write(&con, 0x05U, 0x00U);
+
+    polled_dmac_write(&con, 0x08U, 0x00U); /* DMAC enabled */
+    polled_dmac_write(&con, 0x0AU, 0x02U); /* Unmask Ch. 2 */
+    polled_dmac_write(&con, 0x0AU, 0x03U); /* Unmask Ch. 3 */
+
+    console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
+
+    /* Verify loopback landed intact in io_sram[0x4201], TX callback fired, and TC/IRQ latched. */
+    assert(io_sram[0x4201U].q.data_type == DTP_FIXNUM);
+    assert(io_sram[0x4201U].q.pointer == UINT32_C(0x59525649));
+    assert(con.serial_tx_count[1] == 4U);
+    assert(con.serial_rx_count[1] == 4U);
+    assert(mock.tx_len[1] == 4U && memcmp(mock.tx_log[1], "IVRY", 4U) == 0);
+    assert(con.dmac_irq_pending);
+    assert(!con.scc_irq_pending);
+    assert(con.irq_pending);
+    assert(polled_dmac_read(&con, 0x08U) == 0x0CU); /* Ch. 2 (bit 2) + Ch. 3 (bit 3) TC */
+    assert(polled_dmac_read(&con, 0x08U) == 0x00U);
+
+    /* Pop TX bytes via host API. */
+    uint8_t tb = 0U;
+    assert(console_hw_pop_serial_tx(&con, 1U, &tb) && tb == 'I');
+    assert(console_hw_pop_serial_tx(&con, 1U, &tb) && tb == 'V');
+    assert(console_hw_pop_serial_tx(&con, 1U, &tb) && tb == 'R');
+    assert(console_hw_pop_serial_tx(&con, 1U, &tb) && tb == 'Y');
+    assert(!console_hw_pop_serial_tx(&con, 1U, &tb));
+
+    /* Clear DMAC IRQ via SERIAL_CTRL_DMAC_IRQ_CLR (bit <6> = 0). */
+    console_hw_write(&con, MERLIN_SERIAL_CTRL_PMA, 0x00ACU);
+    assert(!con.dmac_irq_pending);
+    assert(!con.irq_pending);
+
+    /* 2. IVRM dynamic vector computation & scc_irq_pending separation. */
+    polled_duscc_write(&con, 0x1EU, 0x40U); /* IVR = 0x40 */
+    polled_duscc_write(&con, 0x1FU, 0x05U); /* ICR: vector-includes-status (0x04) + master-en-B (0x01) */
+    polled_duscc_write(&con, 0x3CU, 0x10U); /* Ch. B IER: RXRDY (0x10) */
+    assert(!con.scc_irq_pending);
+
+    /* Push Ch. B RX byte via host API -> RXRDY-B (source code 4) -> IVRM = 0x40 | 4 = 0x44! */
+    assert(console_hw_push_serial_rx(&con, 1U, 0x5AU));
+    assert(con.scc_irq_pending);
+    assert(!con.dmac_irq_pending);
+    assert(con.irq_pending);
+    assert((polled_duscc_read(&con, 0x1BU) & 0x10U) == 0x10U); /* GSR RXRDY-B */
+    assert(polled_duscc_read(&con, 0x3EU) == 0x44U);           /* IVRM = IVR + src 4 */
+
+    /* ICR bits-to-modify=<4:2> (bit 3 = 0x08): IVRM = 0x40 | (4 << 2) = 0x50. */
+    polled_duscc_write(&con, 0x1FU, 0x0DU);
+    assert(polled_duscc_read(&con, 0x3EU) == 0x50U);
+
+    /* Clearing DMAC IRQ must NOT clear scc_irq_pending! */
+    console_hw_write(&con, MERLIN_SERIAL_CTRL_PMA, 0x00ACU);
+    assert(con.scc_irq_pending);
+    assert(con.irq_pending);
+
+    /* Reading Ch. B RXFIFO (0x34) drains byte and deasserts scc_irq_pending. */
+    assert(polled_duscc_read(&con, 0x34U) == 0x5AU);
+    assert(!con.scc_irq_pending);
+    assert(!con.irq_pending);
+
+    /* 3. Host poll_rx_byte callback feeds Ch. B RX during console_hw_service_dma. */
+    mock.rx_feed[1][0] = 0xA7U;
+    mock.rx_len[1] = 1U;
+    console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(con.scc_irq_pending);
+    assert(polled_duscc_read(&con, 0x34U) == 0xA7U);
+    assert(!con.scc_irq_pending);
+
+    /* Clear callbacks cleanly. */
+    console_hw_set_serial_callbacks(&con, NULL);
+
+    free(io_sram);
+    printf("PASS: test_duscc_ch_b_dmac_ch23_loopback_and_irqs\n");
+}
+
 int main(void) {
     test_duscc_polled_rw_and_channels();
     test_dmac_8237_latching();
@@ -615,6 +781,7 @@ int main(void) {
     test_slb_ascii_named_keys_and_dma();
     test_sdl_headless_lifecycle();
     test_status_led_strip_composition();
+    test_duscc_ch_b_dmac_ch23_loopback_and_irqs();
     printf("ALL CONSOLE TESTS PASSED\n");
     return 0;
 }

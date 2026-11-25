@@ -24,10 +24,10 @@
 #define TOD_REG_YEAR    7U
 
 /* Control / status bits per i-clocks.lisp:93-97 */
-#define TOD_CTRL_READ_BIT  UINT8_C(0x40) /* Reg 0 bit 6 */
-#define TOD_CTRL_WRITE_BIT UINT8_C(0x80) /* Reg 0 bit 7 */
-#define TOD_SEC_STOP_BIT   UINT8_C(0x80) /* Reg 1 bit 7 */
-#define TOD_HOUR_START_BIT UINT8_C(0x80) /* Reg 3 bit 7 */
+#define TOD_CTRL_READ_BIT  UINT8_C(0x40) /* Reg 0 bit 6: freeze external regs for read */
+#define TOD_CTRL_WRITE_BIT UINT8_C(0x80) /* Reg 0 bit 7: halt updates for write */
+#define TOD_SEC_STOP_BIT   UINT8_C(0x80) /* Reg 1 bit 7: stop oscillator */
+#define TOD_HOUR_START_BIT UINT8_C(0x80) /* Reg 3 bit 7: kick-start oscillator */
 
 /* Merlin NVRAM cookie offsets (+1..+4) and MAC offset */
 #define MERLIN_NVRAM_MAC_OFFSET 0x20U
@@ -42,7 +42,19 @@ static uint8_t to_bcd(int val) {
 }
 
 static int from_bcd(uint8_t bcd) {
-    return ((int)(bcd >> 4) * 10) + (int)(bcd & 0x0FU);
+    int hi = (int)((bcd >> 4) & 0x0FU);
+    int lo = (int)(bcd & 0x0FU);
+    if (hi > 9) {
+        hi = 9;
+    }
+    if (lo > 9) {
+        lo = 9;
+    }
+    return hi * 10 + lo;
+}
+
+static bool tod_is_stopped(const Mk48t02Nvram *nvram) {
+    return (nvram->ram[MK48T02_TOD_OFFSET + TOD_REG_SECONDS] & TOD_SEC_STOP_BIT) != 0U;
 }
 
 /*
@@ -61,6 +73,15 @@ static int64_t civil_utc_to_epoch(int year, int month, int day,
 }
 
 static void capture_live_tod(const Mk48t02Nvram *nvram, uint8_t regs[8]) {
+    if (tod_is_stopped(nvram)) {
+        /* Oscillator stopped: return frozen register contents verbatim */
+        for (uint32_t i = 0U; i < 8U; i++) {
+            regs[i] = nvram->ram[MK48T02_TOD_OFFSET + i];
+        }
+        regs[TOD_REG_CONTROL] &= (uint8_t)~(TOD_CTRL_READ_BIT | TOD_CTRL_WRITE_BIT);
+        return;
+    }
+
     time_t now = time(NULL);
     time_t adj = (time_t)((int64_t)now + nvram->time_offset_sec);
     struct tm *utc = gmtime(&adj);
@@ -91,28 +112,47 @@ static void capture_live_tod(const Mk48t02Nvram *nvram, uint8_t regs[8]) {
     regs[TOD_REG_YEAR]    = to_bcd(utc->tm_year % 100);
 }
 
-static void commit_write_latch(Mk48t02Nvram *nvram) {
-    int sec  = from_bcd((uint8_t)(nvram->write_latch[TOD_REG_SECONDS] & 0x7FU));
-    int min  = from_bcd((uint8_t)(nvram->write_latch[TOD_REG_MINUTES] & 0x7FU));
-    int hour = from_bcd((uint8_t)(nvram->write_latch[TOD_REG_HOURS] & 0x3FU));
-    int day  = from_bcd((uint8_t)(nvram->write_latch[TOD_REG_DATE] & 0x3FU));
-    int mon  = from_bcd((uint8_t)(nvram->write_latch[TOD_REG_MONTH] & 0x1FU));
-    int yr2  = from_bcd(nvram->write_latch[TOD_REG_YEAR]);
+static void update_offset_from_regs(Mk48t02Nvram *nvram, const uint8_t regs[8]) {
+    int sec  = from_bcd((uint8_t)(regs[TOD_REG_SECONDS] & 0x7FU));
+    int min  = from_bcd((uint8_t)(regs[TOD_REG_MINUTES] & 0x7FU));
+    int hour = from_bcd((uint8_t)(regs[TOD_REG_HOURS] & 0x3FU));
+    int day  = from_bcd((uint8_t)(regs[TOD_REG_DATE] & 0x3FU));
+    int mon  = from_bcd((uint8_t)(regs[TOD_REG_MONTH] & 0x1FU));
+    int yr2  = from_bcd(regs[TOD_REG_YEAR]);
     int full_year = (yr2 >= 70) ? (1900 + yr2) : (2000 + yr2);
 
-    if (day < 1) {
-        day = 1;
+    if (sec > 59) {
+        sec = 59;
+    }
+    if (min > 59) {
+        min = 59;
+    }
+    if (hour > 23) {
+        hour = 23;
     }
     if (mon < 1) {
         mon = 1;
+    } else if (mon > 12) {
+        mon = 12;
+    }
+    if (day < 1) {
+        day = 1;
+    } else if (day > 31) {
+        day = 31;
     }
 
     int64_t target = civil_utc_to_epoch(full_year, mon, day, hour, min, sec);
     int64_t host_now = (int64_t)time(NULL);
     nvram->time_offset_sec = target - host_now;
+}
 
+static void commit_write_latch(Mk48t02Nvram *nvram) {
     for (uint32_t i = 1U; i < 8U; i++) {
         nvram->ram[MK48T02_TOD_OFFSET + i] = nvram->write_latch[i];
+    }
+
+    if ((nvram->write_latch[TOD_REG_SECONDS] & TOD_SEC_STOP_BIT) == 0U) {
+        update_offset_from_regs(nvram, nvram->write_latch);
     }
 }
 
@@ -200,15 +240,18 @@ uint32_t nvram_mk48t02_read(Mk48t02Nvram *nvram, uint32_t offset) {
     }
 
     uint32_t reg = off - MK48T02_TOD_OFFSET;
+    if (reg == TOD_REG_CONTROL) {
+        return nvram->ram[MK48T02_TOD_OFFSET + TOD_REG_CONTROL];
+    }
+    if (nvram->write_latched) {
+        return nvram->write_latch[reg];
+    }
     if (nvram->read_frozen) {
         return nvram->read_latch[reg];
     }
 
     uint8_t live[8];
     capture_live_tod(nvram, live);
-    if (reg == TOD_REG_CONTROL) {
-        return nvram->ram[MK48T02_TOD_OFFSET + TOD_REG_CONTROL];
-    }
     return live[reg];
 }
 
@@ -253,8 +296,31 @@ void nvram_mk48t02_write(Mk48t02Nvram *nvram, uint32_t offset, uint32_t value) {
         return;
     }
 
-    nvram->ram[off] = val;
     if (nvram->write_latched) {
         nvram->write_latch[reg] = val;
+        nvram->ram[off] = val;
+        return;
     }
+
+    /* Direct write while WRITE bit is 0: handle STOP transitions cleanly */
+    if (reg == TOD_REG_SECONDS) {
+        bool was_stopped = tod_is_stopped(nvram);
+        bool now_stopped = (val & TOD_SEC_STOP_BIT) != 0U;
+        if (!was_stopped && now_stopped) {
+            uint8_t snap[8];
+            capture_live_tod(nvram, snap);
+            for (uint32_t i = 1U; i < 8U; i++) {
+                nvram->ram[MK48T02_TOD_OFFSET + i] = snap[i];
+            }
+            nvram->ram[off] = val;
+        } else if (was_stopped && !now_stopped) {
+            nvram->ram[off] = val;
+            update_offset_from_regs(nvram, &nvram->ram[MK48T02_TOD_OFFSET]);
+        } else {
+            nvram->ram[off] = val;
+        }
+        return;
+    }
+
+    nvram->ram[off] = val;
 }

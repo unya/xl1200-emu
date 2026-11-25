@@ -359,9 +359,23 @@ IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         return IVORY_OK;
 
     case OP_HALT:
-    case OP_HACK:
+    case OP_HACK: {
+        uint32_t vec_vma =
+            (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_FEP)
+                ? (uint32_t)cpu->scratchpad[IVORY_REG_FEP_MODE_TRAP_VECTOR_ADDRESS - 01000].q.pointer
+                : (IVORY_TRAP_VECTOR_BASE_VMA + (uint32_t)IVORY_TRAP_INSTR_EXCEPTION_BASE + (uint32_t)op);
+        IvoryWord vec_entry;
+        if (cpu->mem && ivory_mem_peek_vma(cpu, vec_vma, &vec_entry, NULL)) {
+            IvoryDataType dtp = (IvoryDataType)vec_entry.q.data_type;
+            if (dtp == DTP_EVEN_PC || dtp == DTP_ODD_PC || dtp == DTP_COMPILED_FUNCTION) {
+                return ivory_cpu_take_trap(cpu,
+                                           (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + op),
+                                           (uint32_t)cpu->pc.q.pointer, 0U, true);
+            }
+        }
         cpu->halted = true;
         return IVORY_HALTED;
+    }
 
     case OP_PROC_BREAKPOINT:
         return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)cpu->pc.q.pointer, op, false);

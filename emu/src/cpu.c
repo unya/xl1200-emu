@@ -526,7 +526,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
     cpu->last_fault_vma = fault_vma;
 
     uint32_t vec_vma;
-    if (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_FEP) {
+    if (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_FEP && trap != IVORY_TRAP_RESET) {
         vec_vma = (uint32_t)cpu->scratchpad[IVORY_REG_FEP_MODE_TRAP_VECTOR_ADDRESS - 01000].q.pointer;
     } else {
         vec_vma = IVORY_TRAP_VECTOR_BASE_VMA + (uint32_t)trap;
@@ -682,6 +682,40 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
 IvoryStatus ivory_cpu_take_trap(IvoryCpu *cpu, IvoryTrapVector trap,
                                 uint32_t fault_vma, uint32_t microstate, bool post_trap) {
     return ivory_cpu_take_trap_args(cpu, trap, fault_vma, microstate, post_trap, NULL, 0U);
+}
+
+IvoryStatus ivory_cpu_assert_reset_pin(IvoryCpu *cpu) {
+    if (!cpu) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    uint32_t vec_vma = IVORY_TRAP_VECTOR_BASE_VMA + (uint32_t)IVORY_TRAP_RESET;
+    IvoryWord entry = ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, 0U);
+    if (!cpu->mem || !ivory_mem_peek_vma(cpu, vec_vma, &entry, NULL)) {
+        cpu->halted = true;
+        cpu->last_status = IVORY_HALTED;
+        return IVORY_HALTED;
+    }
+    IvoryDataType dtp = (IvoryDataType)entry.q.data_type;
+    if (dtp != DTP_EVEN_PC && dtp != DTP_ODD_PC && dtp != DTP_COMPILED_FUNCTION) {
+        cpu->halted = true;
+        cpu->last_status = IVORY_HALTED;
+        return IVORY_HALTED;
+    }
+    cpu->halted = false;
+    cpu->macro_sp = cpu->sp;
+    return ivory_cpu_take_trap(cpu, IVORY_TRAP_RESET,
+                               (uint32_t)cpu->pc.q.pointer, 0U, false);
+}
+
+IvoryStatus ivory_cpu_assert_init(IvoryCpu *cpu) {
+    if (!cpu) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (cpu->mem) {
+        ivory_mem_invalidate_map_cache(cpu->mem);
+    }
+    ivory_cpu_reset(cpu, IVORY_BOOT_COMM_AREA_VMA + 0100U);
+    return IVORY_OK;
 }
 
 static IvoryStatus cpu_dispatch_packed_opcode(IvoryCpu *cpu, IvoryHalfwordInstr hw) {
@@ -1076,10 +1110,11 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
 
     cpu->instr_count++;
     cpu->cycle_count++;
-    cpu->microsecond_clock++;
 
     if (cpu->mem && cpu->mem->board) {
         merlin_tick(cpu->mem->board, cpu, 1U);
+    } else {
+        cpu->microsecond_clock++;
     }
 
     if (was_instr_trace && st == IVORY_OK && !cpu->halted) {

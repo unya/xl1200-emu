@@ -85,6 +85,45 @@ MERLIN_TEST_WEAK void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_s
     (void)io_sram_words;
 }
 
+MERLIN_TEST_WEAK void eth_82586_init(Eth82586 *eth, const uint8_t mac_addr[6]) {
+    memset(eth, 0, sizeof(*eth));
+    eth->fd = -1;
+    if (mac_addr != NULL) {
+        memcpy(eth->mac_addr, mac_addr, 6U);
+    }
+}
+
+MERLIN_TEST_WEAK void eth_82586_reset(Eth82586 *eth) {
+    eth->in_reset = true;
+    eth->initialized = false;
+    eth->irq_pending = false;
+}
+
+MERLIN_TEST_WEAK void eth_82586_set_mac(Eth82586 *eth, const uint8_t mac_addr[6]) {
+    if (mac_addr != NULL) {
+        memcpy(eth->mac_addr, mac_addr, 6U);
+    }
+}
+
+MERLIN_TEST_WEAK void eth_82586_write_ctrl(Eth82586 *eth, uint32_t ctrl_val,
+                                           IvoryWord *io_sram, uint32_t io_sram_words) {
+    (void)io_sram;
+    (void)io_sram_words;
+    eth->ctrl_bits = (uint8_t)(ctrl_val & 0xFFU);
+    eth->in_reset = (ctrl_val & ETH_82586_CTRL_INHIBIT_RESET) == 0U;
+}
+
+MERLIN_TEST_WEAK void eth_82586_poll_rx(Eth82586 *eth, IvoryWord *io_sram,
+                                        uint32_t io_sram_words) {
+    (void)eth;
+    (void)io_sram;
+    (void)io_sram_words;
+}
+
+MERLIN_TEST_WEAK bool eth_82586_irq_pending(const Eth82586 *eth) {
+    return (eth != NULL) ? eth->irq_pending : false;
+}
+
 static uint8_t to_bcd_u8(int v) {
     return (uint8_t)(((v / 10) << 4) | (v % 10));
 }
@@ -165,6 +204,37 @@ static void test_nvram_and_tod(void) {
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x00U)) == IVORY_OK);
     assert(board.nvram.read_frozen == false);
 
+    /* Verify STOP bit (reg 1 <7>) freezes oscillator and KICK-START (reg 3 <7>) latches */
+    assert(merlin_io_write(&board, MERLIN_NVRAM_TOD_CONTROL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x80U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_NVRAM_TOD_SECONDS_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x80U | to_bcd_u8(42))) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_NVRAM_TOD_HOURS_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x80U | to_bcd_u8(11))) == IVORY_OK);
+    /* Reading while WRITE=1 returns latched write values */
+    assert(merlin_io_read(&board, MERLIN_NVRAM_TOD_SECONDS_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == (0x80U | to_bcd_u8(42)));
+    assert(merlin_io_write(&board, MERLIN_NVRAM_TOD_CONTROL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x00U)) == IVORY_OK);
+    /* With STOP=1, live read returns frozen values including STOP & START bits */
+    assert(merlin_io_read(&board, MERLIN_NVRAM_TOD_SECONDS_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == (0x80U | to_bcd_u8(42)));
+    assert(merlin_io_read(&board, MERLIN_NVRAM_TOD_HOURS_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == (0x80U | to_bcd_u8(11)));
+    /* Clear STOP & START to resume oscillator */
+    assert(merlin_io_write(&board, MERLIN_NVRAM_TOD_CONTROL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x80U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_NVRAM_TOD_SECONDS_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, to_bcd_u8(42))) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_NVRAM_TOD_HOURS_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, to_bcd_u8(11))) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_NVRAM_TOD_CONTROL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x00U)) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_NVRAM_TOD_SECONDS_PMA, &w) == IVORY_OK);
+    assert((w.q.pointer & 0x80U) == 0U);
+    assert(merlin_io_read(&board, MERLIN_NVRAM_TOD_HOURS_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == to_bcd_u8(11));
+
     /* Save and load roundtrip */
     char nv_path_buf[128];
     const char *nv_path = resolve_build_artifact("test_nvram.bin", nv_path_buf, sizeof(nv_path_buf));
@@ -185,15 +255,21 @@ static void test_timers_and_irq_aggregation(void) {
 
     assert(!merlin_irq_asserted(&board));
 
-    /* Program 82C54 Counter 2 (periodic timer -> timer0 bit 0) for 500 us */
+    /* Program 82C54 Counter 2 (periodic timer -> timer0 bit 0) at 10 MHz for 500 us (5000 ticks) */
     assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB0U)) == IVORY_OK);
     assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 2U,
-                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 500U & 0xFFU)) == IVORY_OK);
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 5000U & 0xFFU)) == IVORY_OK);
     assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 2U,
-                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (500U >> 8) & 0xFFU)) == IVORY_OK);
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (5000U >> 8) & 0xFFU)) == IVORY_OK);
 
-    /* Program cascaded Counter 1 (100 us) -> Counter 0 (3) -> timer1&2 bit 1 (300 us total) */
+    /*
+     * Program cascaded Counter 1 (1 MHz, 100 us) -> Counter 0 (3) -> timer1&2 bit 1 (300 us total)
+     * using Genera's exact start-82C54-interval-timer Mode 2->0->2 priming sequence
+     * (interrupts.lisp:1596-1635) and verify Counter 0's count is not corrupted.
+     */
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x70U)) == IVORY_OK);
     assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x30U)) == IVORY_OK);
     assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 0U,
@@ -202,20 +278,45 @@ static void test_timers_and_irq_aggregation(void) {
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
     assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x74U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x70U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x74U)) == IVORY_OK);
+    assert(board.pit.ch[0].count == 3U && board.pit.ch[0].armed);
     assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 1U,
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 100U)) == IVORY_OK);
     assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 1U,
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
 
-    /* Tick 250 us: neither timer has expired yet */
-    merlin_tick(&board, NULL, 250U);
+    /* Verify Ivory microsecond_clock advances in merlin_tick() */
+    IvoryCpu mock_cpu;
+    memset(&mock_cpu, 0, sizeof(mock_cpu));
+    mock_cpu.microsecond_clock = 1000U;
+
+    /* Tick 250 us: Counter 2 = 5000 - 2500 = 2500 (10 MHz); neither timer expired yet */
+    merlin_tick(&board, &mock_cpu, 250U);
+    assert(mock_cpu.microsecond_clock == 1250U);
+    assert(board.pit.ch[2].count == 2500U);
+
+    /* Verify 82C54 Read-Back Command (latch BOTH status & count for Counter 2) */
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xC8U)) == IVORY_OK);
+    IvoryWord rb_stat = {0}, rb_lo = {0}, rb_hi = {0};
+    assert(merlin_io_read(&board, MERLIN_TIMER_BASE_PMA + 2U, &rb_stat) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_TIMER_BASE_PMA + 2U, &rb_lo) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_TIMER_BASE_PMA + 2U, &rb_hi) == IVORY_OK);
+    /* Status: OUT=0, NULL_COUNT=0, RW=3 (0x30), MODE=0, BCD=0 -> 0x30 */
+    assert(rb_stat.q.pointer == 0x30U);
+    assert(((rb_hi.q.pointer << 8) | rb_lo.q.pointer) == 2500U);
+
     IvoryWord irq_w = {0};
     assert(merlin_io_read(&board, MERLIN_IRQ_REG_PMA, &irq_w) == IVORY_OK);
     assert((irq_w.q.pointer & 0x3U) == 0U);
     assert(!merlin_irq_asserted(&board));
 
     /* Tick 100 us (total 350 us): interval timer1&2 (bit 1) fires; masked off initially */
-    merlin_tick(&board, NULL, 100U);
+    merlin_tick(&board, &mock_cpu, 100U);
+    assert(mock_cpu.microsecond_clock == 1350U);
     assert(merlin_io_read(&board, MERLIN_IRQ_REG_PMA, &irq_w) == IVORY_OK);
     assert((irq_w.q.pointer & 0x3U) == 0x2U);
     assert(!merlin_irq_asserted(&board));
@@ -232,7 +333,7 @@ static void test_timers_and_irq_aggregation(void) {
     assert(!merlin_high_prio_irq_asserted(&board));
 
     /* Tick 200 us (total 550 us): periodic timer0 (bit 0) also fires -> both HP & LP */
-    merlin_tick(&board, NULL, 200U);
+    merlin_tick(&board, &mock_cpu, 200U);
     assert(merlin_io_read(&board, MERLIN_IRQ_REG_PMA, &irq_w) == IVORY_OK);
     assert((irq_w.q.pointer & 0x3U) == 0x3U);
     assert(merlin_high_prio_irq_asserted(&board));
@@ -251,7 +352,53 @@ static void test_timers_and_irq_aggregation(void) {
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
     assert(!merlin_irq_asserted(&board));
 
-    /* Console & SCSI IRQ aggregation (bits 16 and 8) */
+    /* Test 82C54 Mode 3 (Square Wave), Mode 4 (Software Strobe), BCD, & Counter Latch */
+    /* Counter 2: Mode 3 square wave, LSB-only, count=100 (10 us at 10 MHz) */
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x96U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 2U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 100U)) == IVORY_OK);
+    merlin_tick(&board, NULL, 3U); /* 30 ticks -> count=70, OUT=1 (>50) */
+    assert(board.pit.ch[2].count == 70U && board.pit.ch[2].out == true);
+    merlin_tick(&board, NULL, 3U); /* 30 ticks -> count=40, OUT=0 (<=50) */
+    assert(board.pit.ch[2].count == 40U && board.pit.ch[2].out == false);
+    /* Counter Latch command on Counter 2 (rw=0 -> 0x80) */
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x80U)) == IVORY_OK);
+    merlin_tick(&board, NULL, 2U); /* advances count to 20, latch holds 40 */
+    assert(merlin_io_read(&board, MERLIN_TIMER_BASE_PMA + 2U, &rb_lo) == IVORY_OK);
+    assert(rb_lo.q.pointer == 40U);
+
+    /* Counter 2: Mode 4 (Software Strobe) + BCD, count=0x0150 (150 ticks = 15 us at 10 MHz) */
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB9U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 2U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x50U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 2U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x01U)) == IVORY_OK);
+    merlin_tick(&board, NULL, 6U); /* 60 ticks -> 150 - 60 = 90 -> BCD 0x0090 */
+    assert(board.pit.ch[2].count == 0x0090U);
+    assert((board.timers[9] & 0x01U) == 0U);
+    merlin_tick(&board, NULL, 10U); /* 100 ticks -> expires Mode 4 strobe -> timer0 IRQ */
+    assert((board.timers[9] & 0x01U) != 0U);
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA + 0xDU,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+
+    /* Merlin C-Bus hardware interval timer (0x0A000001 / 0x0A000002) */
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA + 1U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 50U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA + 2U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U)) == IVORY_OK);
+    merlin_tick(&board, NULL, 20U);
+    assert(board.interval_timer_count == 30U);
+    assert((board.timers[9] & 0x02U) == 0U);
+    merlin_tick(&board, NULL, 30U);
+    assert(board.interval_timer_count == 0U);
+    assert((board.timers[9] & 0x02U) != 0U);
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA + 0xDU,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+
+    /* Console SCC (<16>), Console DMAC (<17>), Ethernet (<18>), & SCSI (<8>) IRQ aggregation */
     board.scsi.irq_pending = true;
     assert(merlin_io_read(&board, MERLIN_IRQ_REG_PMA, &irq_w) == IVORY_OK);
     assert((irq_w.q.pointer & (1U << 8)) != 0U);
@@ -262,11 +409,37 @@ static void test_timers_and_irq_aggregation(void) {
     assert(merlin_irq_asserted(&board));
 
     board.scsi.irq_pending = false;
+    board.console.scc_irq_pending = true;
     board.console.irq_pending = true;
     assert(!merlin_irq_asserted(&board));
     assert(merlin_io_write(&board, MERLIN_IRQ_REG_PMA,
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (1U << 16))) == IVORY_OK);
     assert(merlin_irq_asserted(&board));
+    assert(merlin_io_read(&board, MERLIN_IRQ_REG_PMA, &irq_w) == IVORY_OK);
+    assert((irq_w.q.pointer & ((1U << 16) | (1U << 17))) == (1U << 16));
+
+    /* Separate DMAC IRQ bit <17> */
+    board.console.scc_irq_pending = false;
+    board.console.dmac_irq_pending = true;
+    board.console.irq_pending = true;
+    assert(!merlin_irq_asserted(&board));
+    assert(merlin_io_read(&board, MERLIN_IRQ_REG_PMA, &irq_w) == IVORY_OK);
+    assert((irq_w.q.pointer & ((1U << 16) | (1U << 17))) == (1U << 17));
+    assert(merlin_io_write(&board, MERLIN_IRQ_REG_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (1U << 17))) == IVORY_OK);
+    assert(merlin_irq_asserted(&board));
+
+    /* Intel 82586 Ethernet IRQ bit <18> */
+    board.console.dmac_irq_pending = false;
+    board.console.irq_pending = false;
+    board.eth.irq_pending = true;
+    assert(!merlin_irq_asserted(&board));
+    assert(merlin_io_read(&board, MERLIN_IRQ_REG_PMA, &irq_w) == IVORY_OK);
+    assert((irq_w.q.pointer & (1U << 18)) != 0U);
+    assert(merlin_io_write(&board, MERLIN_IRQ_REG_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (1U << 18))) == IVORY_OK);
+    assert(merlin_irq_asserted(&board));
+    assert(merlin_high_prio_irq_asserted(&board));
 
     printf("PASS: test_timers_and_irq_aggregation\n");
 }
@@ -947,19 +1120,42 @@ static void test_bus_routing_and_faults(void) {
     assert(((w.q.pointer >> 16) & 0xFU) == 4U);    /* IO Board 0 present & upgraded */
     assert(((w.q.pointer >> 20) & 0xFU) == 0xFU);  /* IO Board 1 absent */
 
-    /* Console Video/Audio/Ethernet Ctrl (0x4402C000 <7:0>, clean without ID ROM bits) */
+    /* Console Video/Audio Ctrl (0x4402C000 <4:0> only; never touches 82586 Ethernet) */
     assert(merlin_io_write(&board, MERLIN_VIDEO_CTRL_PMA,
-                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xA3U)) == IVORY_OK);
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x13U)) == IVORY_OK);
     assert(merlin_io_read(&board, MERLIN_VIDEO_CTRL_PMA, &w) == IVORY_OK);
-    assert(w.q.pointer == 0xA3U);
+    assert(w.q.pointer == 0x13U);
 
-    /* Primary I/O Board 0 ID ROM (0x44016000..0x4401601F, #o10400260000, bits <15:8>) */
-    const uint32_t id_rom_base = UINT32_C(0x44016000);
-    /* Writes to read-only ID ROM are ignored */
-    assert(merlin_io_write(&board, id_rom_base,
-                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    /*
+     * Primary I/O Board 0 ID ROM (0x44016000..0x4401601F, #o10400260000, bits <15:8>)
+     * shared at 0x44016000 <7:5> with Intel 82586 Ethernet Control Register.
+     */
+    const uint32_t id_rom_base = MERLIN_IO0_ID_ROM_BASE_PMA;
+    /* RMW 82586 unreset + CA high + unloopback (0xE0) at 0x44016000 preserves ID_ROM[0] */
     assert(merlin_io_read(&board, id_rom_base + 0U, &w) == IVORY_OK);
     assert(((w.q.pointer >> 8) & 0xFFU) == 0xAAU); /* checkword[0] */
+    assert(merlin_io_write(&board, id_rom_base,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+                                           (w.q.pointer & ~UINT32_C(0xE0)) | UINT32_C(0xE0))) == IVORY_OK);
+    assert(board.eth.in_reset == false);
+    assert((board.eth.ctrl_bits & 0xE0U) == 0xE0U);
+    assert(merlin_io_read(&board, id_rom_base + 0U, &w) == IVORY_OK);
+    assert(w.q.pointer == 0xAAE0U);
+    /* Writing MERLIN_VIDEO_CTRL_PMA (0x4402C000) must NOT reset board.eth */
+    assert(merlin_io_write(&board, MERLIN_VIDEO_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x05U)) == IVORY_OK);
+    assert(board.eth.in_reset == false);
+    assert((board.eth.ctrl_bits & 0xE0U) == 0xE0U);
+    /* RMW CA falling edge (clear bit 6 -> 0xA0) preserves ID_ROM[0] and unreset state */
+    assert(merlin_io_write(&board, id_rom_base,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+                                           w.q.pointer & ~UINT32_C(0x40))) == IVORY_OK);
+    assert(merlin_io_read(&board, id_rom_base + 0U, &w) == IVORY_OK);
+    assert(w.q.pointer == 0xAAA0U);
+    assert(board.eth.in_reset == false);
+    /* Writes to read-only ID ROM bytes 1..31 are ignored */
+    assert(merlin_io_write(&board, id_rom_base + 1U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
     assert(merlin_io_read(&board, id_rom_base + 1U, &w) == IVORY_OK);
     assert(((w.q.pointer >> 8) & 0xFFU) == 0x55U); /* checkword[1] */
     assert(merlin_io_read(&board, id_rom_base + 28U, &w) == IVORY_OK);
@@ -1058,7 +1254,481 @@ static void test_bus_routing_and_faults(void) {
     assert(merlin_io_write(&board, UINT32_C(0x60000000),
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_ERR_BUS_FAULT);
 
+    /* Test merlin_set_mac() updates NVRAM, ID ROM + rotated checksum, and Ethernet MAC */
+    {
+        static const uint8_t new_mac[6] = { 0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U };
+        merlin_set_mac(&board, new_mac);
+        assert(memcmp(&board.nvram.ram[0x20U], new_mac, 6U) == 0);
+        assert(memcmp(&board.io0_id_rom[16], new_mac, 6U) == 0);
+        assert(memcmp(board.eth.mac_addr, new_mac, 6U) == 0);
+        uint32_t sum = 0U;
+        for (uint32_t idx = 0U; idx < 28U; idx++) {
+            assert(merlin_io_read(&board, id_rom_base + idx, &w) == IVORY_OK);
+            uint32_t b = (w.q.pointer >> 8) & 0xFFU;
+            uint32_t rot = idx & 7U;
+            uint32_t r = (rot == 0U) ? b : (((b << rot) | (b >> (8U - rot))) & 0xFFU);
+            sum = (sum + r) & 0xFFU;
+        }
+        assert(merlin_io_read(&board, id_rom_base + 28U, &w) == IVORY_OK);
+        assert(((w.q.pointer >> 8) & 0xFFU) == sum);
+
+        /* Test merlin_warm_reset() clears board regs while preserving NVRAM & MAC */
+        board.leds = 0xAAU;
+        board.irq_ctrl.raw = 0xFFFFU;
+        merlin_warm_reset(&board);
+        assert(board.leds == 0U);
+        assert(board.irq_ctrl.raw == 0U);
+        assert(memcmp(&board.nvram.ram[0x20U], new_mac, 6U) == 0);
+        assert(memcmp(&board.io0_id_rom[16], new_mac, 6U) == 0);
+    }
+
     printf("PASS: test_bus_routing_and_faults\n");
+}
+
+static void wd_issue_sense(MerlinBoard *board, uint8_t target_id, uint8_t out_sense[18]) {
+    wd_write_reg(board, 0x15U, (uint8_t)(0x40U | (target_id & 0x07U)));
+    wd_write_reg(board, 0x12U, 0U);
+    wd_write_reg(board, 0x13U, 0U);
+    wd_write_reg(board, 0x14U, 18U);
+    wd_write_reg(board, 0x03U, 0x03U); /* REQUEST_SENSE */
+    wd_write_reg(board, 0x04U, 0U);
+    wd_write_reg(board, 0x05U, 0U);
+    wd_write_reg(board, 0x06U, 0U);
+    wd_write_reg(board, 0x07U, 18U);
+    wd_write_reg(board, 0x08U, 0U);
+    wd_write_reg(board, 0x18U, 0x08U);
+    assert(wd_read_reg(board, 0x17U) == 0x16U);
+    assert(wd_read_reg(board, 0x0FU) == 0x00U);
+    for (int i = 0; i < 18; i++) {
+        out_sense[i] = wd_read_reg(board, 0x19U);
+    }
+}
+
+static void test_scsi_tape_simh_and_multi_device(void) {
+    char disk_buf[128], cd_buf[128], tap_buf[128];
+    const char *disk_path = resolve_build_artifact("test_multi_disk.img", disk_buf, sizeof(disk_buf));
+    const char *cd_path   = resolve_build_artifact("test_multi_cd.iso", cd_buf, sizeof(cd_buf));
+    const char *tap_path  = resolve_build_artifact("test_scsi_tape.tap", tap_buf, sizeof(tap_buf));
+    remove(tap_path);
+
+    /* Minimal disk & CD-ROM files for simultaneous multi-target test */
+    {
+        uint8_t z[2048];
+        memset(z, 0, sizeof(z));
+        FILE *f = fopen(disk_path, "wb");
+        assert(f != NULL && fwrite(z, 1U, 1280U, f) == 1280U);
+        fclose(f);
+        f = fopen(cd_path, "wb");
+        assert(f != NULL && fwrite(z, 1U, 2048U, f) == 2048U);
+        fclose(f);
+    }
+
+    MerlinBoard board;
+    merlin_init(&board, true);
+    assert(scsi_wd33c93_attach_disk(&board.scsi, 0U, disk_path, true) == IVORY_OK);
+    assert(scsi_wd33c93_attach_cdrom(&board.scsi, 4U, cd_path) == IVORY_OK);
+    assert(scsi_wd33c93_attach_tape(&board.scsi, 5U, tap_path, false) == IVORY_OK);
+
+    assert(board.scsi.targets[0].kind == SCSI_DEV_DISK);
+    assert(board.scsi.targets[4].kind == SCSI_DEV_CDROM);
+    assert(board.scsi.targets[5].kind == SCSI_DEV_TAPE);
+    assert(board.scsi.targets[5].tape_bot == true);
+    assert(board.scsi.targets[5].tape_loaded == true);
+
+    /* Target 5: INQUIRY -> type 0x01, RMB 0x80, SYMBOLIC EXABYTE-8200 1.0 */
+    wd_write_reg(&board, 0x15U, 0x45U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, 36U);
+    wd_write_reg(&board, 0x03U, 0x12U);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 36U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    uint8_t inq[36];
+    for (int i = 0; i < 36; i++) {
+        inq[i] = wd_read_reg(&board, 0x19U);
+    }
+    assert(inq[0] == 0x01U && inq[1] == 0x80U);
+    assert(memcmp(&inq[8], "SYMBOLIC", 8U) == 0);
+    assert(memcmp(&inq[16], "EXABYTE-8200    ", 16U) == 0);
+    assert(memcmp(&inq[32], "1.0 ", 4U) == 0);
+
+    /* Target 5: READ_BLOCK_LIMITS (0x05) -> max=65536, min=1 */
+    wd_write_reg(&board, 0x15U, 0x45U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, 6U);
+    wd_write_reg(&board, 0x03U, 0x05U);
+    for (uint8_t r = 0x04U; r <= 0x08U; r++) {
+        wd_write_reg(&board, r, 0U);
+    }
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    uint8_t lim[6];
+    for (int i = 0; i < 6; i++) {
+        lim[i] = wd_read_reg(&board, 0x19U);
+    }
+    assert(lim[0] == 0x00U && lim[1] == 0x01U && lim[2] == 0x00U &&
+           lim[3] == 0x00U && lim[4] == 0x00U && lim[5] == 0x01U);
+
+    /* Target 5: MODE_SENSE_6 default (variable block_len=0, buffered=1, WP=0) */
+    wd_write_reg(&board, 0x15U, 0x45U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, 12U);
+    wd_write_reg(&board, 0x03U, 0x1AU);
+    wd_write_reg(&board, 0x07U, 12U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    uint8_t ms[12];
+    for (int i = 0; i < 12; i++) {
+        ms[i] = wd_read_reg(&board, 0x19U);
+    }
+    assert(ms[0] == 0x0BU && ms[2] == 0x10U && ms[3] == 0x08U);
+    assert(ms[9] == 0U && ms[10] == 0U && ms[11] == 0U);
+
+    /* Variable-length WRITE_6: rec0 (17B odd length), rec1 (64B), 1 FM, rec2 (32B), 2 FMs */
+    const uint8_t rec0_len = 17U;
+    for (uint32_t i = 0U; i < rec0_len; i++) {
+        wd_write_reg(&board, 0x19U, (uint8_t)(0xA0U + i));
+    }
+    wd_write_reg(&board, 0x15U, 0x05U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, rec0_len);
+    wd_write_reg(&board, 0x03U, 0x0AU); /* WRITE_6 */
+    wd_write_reg(&board, 0x04U, 0x00U); /* FIXED=0 */
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, rec0_len);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    const uint8_t rec1_len = 64U;
+    for (uint32_t i = 0U; i < rec1_len; i++) {
+        wd_write_reg(&board, 0x19U, (uint8_t)(i ^ 0x55U));
+    }
+    wd_write_reg(&board, 0x14U, rec1_len);
+    wd_write_reg(&board, 0x07U, rec1_len);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    /* WRITE_FILEMARKS (0x10): 1 filemark */
+    wd_write_reg(&board, 0x14U, 0U);
+    wd_write_reg(&board, 0x03U, 0x10U);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 1U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    /* Write rec2 (32B) in file 1 */
+    const uint8_t rec2_len = 32U;
+    for (uint32_t i = 0U; i < rec2_len; i++) {
+        wd_write_reg(&board, 0x19U, (uint8_t)(0x30U + i));
+    }
+    wd_write_reg(&board, 0x14U, rec2_len);
+    wd_write_reg(&board, 0x03U, 0x0AU);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x07U, rec2_len);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    /* WRITE_FILEMARKS: 2 trailing filemarks */
+    wd_write_reg(&board, 0x03U, 0x10U);
+    wd_write_reg(&board, 0x07U, 2U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    /* REWIND (0x01) */
+    wd_write_reg(&board, 0x03U, 0x01U);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x07U, 0U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    assert(board.scsi.targets[5].tape_pos == 0U && board.scsi.targets[5].tape_bot == true);
+
+    /* Variable READ_6 exact match for rec0 (17B) */
+    wd_write_reg(&board, 0x15U, 0x45U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, rec0_len);
+    wd_write_reg(&board, 0x03U, 0x08U);
+    wd_write_reg(&board, 0x04U, 0x00U); /* FIXED=0 */
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, rec0_len);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    for (uint32_t i = 0U; i < rec0_len; i++) {
+        assert(wd_read_reg(&board, 0x19U) == (uint8_t)(0xA0U + i));
+    }
+
+    /* Variable READ_6 requesting 100B for 64B rec1 -> CHECK_CONDITION + ILI residual=+36 */
+    wd_write_reg(&board, 0x14U, 100U);
+    wd_write_reg(&board, 0x07U, 100U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x02U);
+    for (uint32_t i = 0U; i < rec1_len; i++) {
+        assert(wd_read_reg(&board, 0x19U) == (uint8_t)(i ^ 0x55U));
+    }
+    uint8_t sense[18];
+    wd_issue_sense(&board, 5U, sense);
+    assert(sense[0] == 0xF0U); /* valid=1, class=7 */
+    assert(sense[2] == 0x20U); /* ILI=1, sense_key=0 */
+    uint32_t info = ((uint32_t)sense[3] << 24) | ((uint32_t)sense[4] << 16) |
+                    ((uint32_t)sense[5] << 8)  | (uint32_t)sense[6];
+    assert(info == 36U);       /* 100 - 64 = +36 */
+
+    /* Next READ_6 hits Filemark -> CHECK_CONDITION + FILEMARK=1, advances past FM */
+    wd_write_reg(&board, 0x15U, 0x45U);
+    wd_write_reg(&board, 0x14U, 64U);
+    wd_write_reg(&board, 0x03U, 0x08U);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x07U, 64U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x02U);
+    wd_issue_sense(&board, 5U, sense);
+    assert(sense[0] == 0xF0U && sense[2] == 0x80U); /* FILEMARK=1, sense_key=0 */
+
+    /* Next READ_6 reads rec2 (32B) cleanly */
+    wd_write_reg(&board, 0x15U, 0x45U);
+    wd_write_reg(&board, 0x14U, rec2_len);
+    wd_write_reg(&board, 0x03U, 0x08U);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x07U, rec2_len);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    for (uint32_t i = 0U; i < rec2_len; i++) {
+        assert(wd_read_reg(&board, 0x19U) == (uint8_t)(0x30U + i));
+    }
+
+    /* SPACE backward 1 block (code=0, count=-1 = 0xFFFFFF) and re-read rec2 */
+    wd_write_reg(&board, 0x03U, 0x11U); /* SPACE */
+    wd_write_reg(&board, 0x04U, 0x00U); /* code=0 (blocks) */
+    wd_write_reg(&board, 0x05U, 0xFFU);
+    wd_write_reg(&board, 0x06U, 0xFFU);
+    wd_write_reg(&board, 0x07U, 0xFFU); /* -1 */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    wd_write_reg(&board, 0x14U, rec2_len);
+    wd_write_reg(&board, 0x03U, 0x08U);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, rec2_len);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    for (uint32_t i = 0U; i < rec2_len; i++) {
+        assert(wd_read_reg(&board, 0x19U) == (uint8_t)(0x30U + i));
+    }
+
+    /* SPACE to EOD (code=3) -> subsequent READ_6 hits EOM / BLANK_CHECK (0x08) */
+    wd_write_reg(&board, 0x03U, 0x11U);
+    wd_write_reg(&board, 0x04U, 0x03U); /* code=3 (EOD) */
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 0U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    wd_write_reg(&board, 0x14U, 16U);
+    wd_write_reg(&board, 0x03U, 0x08U);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x07U, 16U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x02U);
+    wd_issue_sense(&board, 5U, sense);
+    assert(sense[0] == 0xF0U && sense[2] == (0x40U | 0x08U)); /* EOM=1, BLANK_CHECK=8 */
+
+    /* SPACE backward 2 filemarks (code=1, count=-2 = 0xFFFFFE), then forward 1 FM -> lands on rec2 */
+    wd_write_reg(&board, 0x03U, 0x11U);
+    wd_write_reg(&board, 0x04U, 0x01U); /* code=1 (filemarks) */
+    wd_write_reg(&board, 0x05U, 0xFFU);
+    wd_write_reg(&board, 0x06U, 0xFFU);
+    wd_write_reg(&board, 0x07U, 0xFEU); /* -2 */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    /* SPACE backward 1 more filemark -> BOT side of FM 0; then forward 1 FM -> positioned at rec2 */
+    wd_write_reg(&board, 0x07U, 0xFFU); /* -1 */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 1U); /* +1 filemark */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    wd_write_reg(&board, 0x15U, 0x45U);
+    wd_write_reg(&board, 0x14U, rec2_len);
+    wd_write_reg(&board, 0x03U, 0x08U);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x07U, rec2_len);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    assert(wd_read_reg(&board, 0x19U) == 0x30U);
+    for (uint32_t i = 1U; i < rec2_len; i++) {
+        (void)wd_read_reg(&board, 0x19U);
+    }
+
+    /* MODE_SELECT_6: set fixed block_len=512 (0x000200), density=0x15, buffered=1 */
+    uint8_t mode_sel[12] = {
+        0x00U, 0x00U, 0x10U, 0x08U,
+        0x15U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x02U, 0x00U
+    };
+    for (int i = 0; i < 12; i++) {
+        wd_write_reg(&board, 0x19U, mode_sel[i]);
+    }
+    wd_write_reg(&board, 0x15U, 0x05U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, 12U);
+    wd_write_reg(&board, 0x03U, 0x15U); /* MODE_SELECT_6 */
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x07U, 12U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    assert(board.scsi.targets[5].tape_block_len == 512U);
+    assert(board.scsi.targets[5].tape_density == 0x15U);
+
+    /* REWIND + ERASE (0x19), then Fixed-Block DMA WRITE_6 (2x512B) + DMA READ_6 (2x512B) */
+    wd_write_reg(&board, 0x03U, 0x01U); /* REWIND */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    wd_write_reg(&board, 0x03U, 0x19U); /* ERASE */
+    wd_write_reg(&board, 0x04U, 0x01U); /* LONG=1 */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    IvoryWord *io_sram = (IvoryWord *)calloc(MERLIN_IO_SRAM_WORDS, sizeof(IvoryWord));
+    assert(io_sram != NULL);
+    for (uint32_t widx = 0U; widx < (1024U / 4U); widx++) {
+        uint32_t packed = 0U;
+        for (uint32_t lane = 0U; lane < 4U; lane++) {
+            uint32_t i = widx * 4U + lane;
+            packed |= ((uint32_t)((i * 7U + 3U) & 0xFFU)) << (lane * 8U);
+        }
+        io_sram[0x5000U + widx] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, packed);
+    }
+    assert(merlin_io_write(&board, MERLIN_SCSI_START_WRAP_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x3DU)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_DMA_COUNTER_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x77U)) == IVORY_OK);
+    wd_write_reg(&board, 0x15U, 0x05U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, (1024U >> 8) & 0xFFU);
+    wd_write_reg(&board, 0x14U, 1024U & 0xFFU);
+    wd_write_reg(&board, 0x03U, 0x0AU); /* WRITE_6 */
+    wd_write_reg(&board, 0x04U, 0x01U); /* FIXED=1 */
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 2U);    /* 2 blocks of 512B */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(board.scsi.dma_pending == true);
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    /* REWIND and Fixed-Block DMA READ_6 (2x512B) back into io_sram */
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB7U)) == IVORY_OK);
+    wd_write_reg(&board, 0x03U, 0x01U); /* REWIND */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    memset(&io_sram[0x5000U], 0, (1024U / 4U) * sizeof(IvoryWord));
+    assert(merlin_io_write(&board, MERLIN_SCSI_DMA_COUNTER_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x37U)) == IVORY_OK);
+    wd_write_reg(&board, 0x15U, 0x45U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, (1024U >> 8) & 0xFFU);
+    wd_write_reg(&board, 0x14U, 1024U & 0xFFU);
+    wd_write_reg(&board, 0x03U, 0x08U); /* READ_6 */
+    wd_write_reg(&board, 0x04U, 0x01U); /* FIXED=1 */
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 2U);    /* 2 blocks of 512B */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(board.scsi.dma_pending == true);
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    for (uint32_t widx = 0U; widx < (1024U / 4U); widx++) {
+        IvoryWord sw_word = io_sram[0x5000U + widx];
+        assert(sw_word.q.data_type == DTP_FIXNUM);
+        for (uint32_t lane = 0U; lane < 4U; lane++) {
+            uint32_t i = widx * 4U + lane;
+            uint8_t got = (uint8_t)((sw_word.q.pointer >> (lane * 8U)) & 0xFFU);
+            assert(got == (uint8_t)((i * 7U + 3U) & 0xFFU));
+        }
+    }
+
+    /* LOAD_UNLOAD unload -> TEST_UNIT_READY fails NOT_READY (0x02), reload -> GOOD */
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB7U)) == IVORY_OK);
+    wd_write_reg(&board, 0x15U, 0x45U);
+    wd_write_reg(&board, 0x03U, 0x1BU); /* LOAD_UNLOAD */
+    wd_write_reg(&board, 0x07U, 0x00U); /* load=0 */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    wd_write_reg(&board, 0x03U, 0x00U); /* TEST_UNIT_READY */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x02U);
+    wd_issue_sense(&board, 5U, sense);
+    assert((sense[2] & 0x0FU) == 0x02U); /* NOT_READY */
+
+    wd_write_reg(&board, 0x03U, 0x1BU); /* LOAD_UNLOAD */
+    wd_write_reg(&board, 0x07U, 0x01U); /* load=1 */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    wd_write_reg(&board, 0x03U, 0x00U); /* TEST_UNIT_READY */
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+
+    /* Re-attach tape read-only -> WP=0x80 and WRITE_6 fails DATA_PROTECT (0x07) */
+    assert(scsi_wd33c93_attach_tape(&board.scsi, 5U, tap_path, true) == IVORY_OK);
+    wd_write_reg(&board, 0x15U, 0x45U);
+    wd_write_reg(&board, 0x14U, 12U);
+    wd_write_reg(&board, 0x03U, 0x1AU); /* MODE_SENSE_6 */
+    wd_write_reg(&board, 0x07U, 12U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    (void)wd_read_reg(&board, 0x19U);
+    (void)wd_read_reg(&board, 0x19U);
+    assert((wd_read_reg(&board, 0x19U) & 0x80U) == 0x80U); /* WP=1 */
+    for (int i = 3; i < 12; i++) {
+        (void)wd_read_reg(&board, 0x19U);
+    }
+
+    wd_write_reg(&board, 0x15U, 0x05U);
+    wd_write_reg(&board, 0x14U, 4U);
+    wd_write_reg(&board, 0x03U, 0x0AU); /* WRITE_6 */
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x07U, 4U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x02U);
+    wd_issue_sense(&board, 5U, sense);
+    assert((sense[2] & 0x0FU) == 0x07U); /* DATA_PROTECT */
+
+    free(io_sram);
+    scsi_wd33c93_detach_all(&board.scsi);
+    remove(tap_path);
+    remove(cd_path);
+    remove(disk_path);
+    printf("PASS: test_scsi_tape_simh_and_multi_device\n");
 }
 
 int main(void) {
@@ -1067,6 +1737,7 @@ int main(void) {
     test_scsi_registers_and_streaming_disk();
     test_scsi_disk_overlay();
     test_bus_routing_and_faults();
+    test_scsi_tape_simh_and_multi_device();
     printf("ALL MERLIN TESTS PASSED\n");
     return 0;
 }

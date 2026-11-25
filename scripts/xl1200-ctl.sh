@@ -30,6 +30,9 @@ Examples:
   $(basename "$0") pause
   $(basename "$0") step 10
   $(basename "$0") cont
+  $(basename "$0") nmi            # assert Ivory RESET pin (0o5101 NMI)
+  $(basename "$0") reset          # assert VMEbus SYSRESET* / warm INIT (0xFFFE0040)
+  $(basename "$0") power-reset    # cold power cycle (zero RAM/VRAM, boot 0xFFFE0040)
   $(basename "$0") dump-panel /tmp/live.ppm
   $(basename "$0")                # interactive REPL (xl1200> )
 EOF

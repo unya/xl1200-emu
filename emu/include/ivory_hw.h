@@ -1065,6 +1065,8 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define MERLIN_ESDI_CABLE_STATUS_PMA     UINT32_C(0x44014000)
 #define MERLIN_SERIAL_CTRL_PMA           UINT32_C(0x44014800) /* #o10400244000       */
 #define MERLIN_SCSI_CTRL_PMA             UINT32_C(0x44015000) /* #o10400250000       */
+#define MERLIN_IO0_ID_ROM_BASE_PMA       UINT32_C(0x44016000) /* Primary I/O 0 IDROM */
+#define MERLIN_IO0_ID_ROM_SIZE           32U                  /* 32-byte ID ROM      */
 #define MERLIN_DUSCC_WRITE_PMA           UINT32_C(0x44017000) /* #o10400270000       */
 #define MERLIN_DUSCC_READ_PMA            UINT32_C(0x44017100) /* #o10400270400       */
 #define MERLIN_DMAC_WRITE_PMA            UINT32_C(0x44017200) /* #o10400271000       */
@@ -1079,6 +1081,9 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define MERLIN_ESDI_DP8466_REGS          UINT32_C(0x40)
 #define MERLIN_VIDEO_VPOS_PMA            UINT32_C(0x44024000) /* #o10400440000       */
 #define MERLIN_VIDEO_CTRL_PMA            UINT32_C(0x4402C000) /* #o10400540000       */
+#define ETH_82586_CTRL_INHIBIT_RESET     UINT32_C(0x80)       /* <7>: 0=reset, 1=run */
+#define ETH_82586_CTRL_CA                UINT32_C(0x40)       /* <6>: 1->0 CA pulse  */
+#define ETH_82586_CTRL_INHIBIT_LOOPBACK  UINT32_C(0x20)       /* <5>: 0=ext loopback */
 #define MERLIN_VIDEO_8158_DATA_PMA       UINT32_C(0x4402D000) /* #o10400550000       */
 #define MERLIN_VIDEO_8158_CTRL_PMA       UINT32_C(0x4402D001) /* #o10400550001       */
 #define MERLIN_VRAM_BASE_PMA             UINT32_C(0x48000000) /* 512 KW monochrome   */

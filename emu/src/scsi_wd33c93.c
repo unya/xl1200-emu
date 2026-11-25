@@ -1,20 +1,32 @@
 /*
- * scsi_wd33c93.c — Western Digital WD33C93A SCSI Controller & 1280B Sector Disk Backend
+ * scsi_wd33c93.c — Western Digital WD33C93A SCSI Controller & Multi-Device Backend
+ *                  (1280B Disk, 2048B CD-ROM, Copy-on-Write Overlay, SIMH .tap Tape)
  *
  * Clean-room implementation derived from:
  *   - emu/include/ivory_hw.h, emu/include/ivory_emu.h
  *   - genera-original/sys.sct/i-sys/merlin-scsi-hardware.lisp
+ *   - genera-original/sys.sct/sys/scsi-tools.lisp
+ *   - genera-original/sys.sct/lmtape/scsi-tape.lisp
  */
+
+#define _POSIX_C_SOURCE 200809L
 
 #include "ivory_emu.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define WD33C93_BLOCK_SIZE_BYTES 1280U
 #define WD33C93_CDROM_BLOCK_SIZE 2048U
 #define SCSI_OVERLAY_HEADER_SIZE 16U
 #define SCSI_OVERLAY_INIT_CAP    256U
+
+/* SIMH .tap record markers (little-endian 32-bit words) */
+#define SIMH_TAP_MARK_EOF        UINT32_C(0x00000000)
+#define SIMH_TAP_MARK_EOM        UINT32_C(0xFFFFFFFF)
+#define SIMH_TAP_MARK_ERASE_GAP  UINT32_C(0xFFFFFFFE)
+#define SIMH_TAP_LEN_MASK        UINT32_C(0x00FFFFFF)
 
 /* WD33C93 register indices (merlin-scsi-hardware.lisp:149-164) */
 #define WD_REG_OWN_ID        0x00U
@@ -67,17 +79,21 @@
 #define MERLIN_SCSI_CTRL_DMA_DISABLE      UINT32_C(0x80)
 #define MERLIN_SCSI_CTRL_DEFAULT          UINT32_C(0xB7)
 
-/* Standard SCSI CDB opcodes & status bytes */
+/* Standard SCSI-1 CDB opcodes (scsi-tools.lisp) */
 #define SCSI_OP_TEST_UNIT_READY     0x00U
-#define SCSI_OP_REZERO_UNIT         0x01U
+#define SCSI_OP_REZERO_UNIT         0x01U /* REWIND for sequential tape */
 #define SCSI_OP_REQUEST_SENSE       0x03U
 #define SCSI_OP_FORMAT_UNIT         0x04U
+#define SCSI_OP_READ_BLOCK_LIMITS   0x05U /* Sequential tape */
 #define SCSI_OP_READ_6              0x08U
 #define SCSI_OP_WRITE_6             0x0AU
+#define SCSI_OP_WRITE_FILEMARKS     0x10U /* Sequential tape */
+#define SCSI_OP_SPACE               0x11U /* Sequential tape */
 #define SCSI_OP_INQUIRY             0x12U
 #define SCSI_OP_MODE_SELECT_6       0x15U
+#define SCSI_OP_ERASE               0x19U /* Sequential tape */
 #define SCSI_OP_MODE_SENSE_6        0x1AU
-#define SCSI_OP_START_STOP_UNIT     0x1BU
+#define SCSI_OP_START_STOP_UNIT     0x1BU /* LOAD_UNLOAD for sequential tape */
 #define SCSI_OP_PREVENT_ALLOW_REMOV 0x1EU
 #define SCSI_OP_READ_CAPACITY       0x25U
 #define SCSI_OP_READ_10             0x28U
@@ -87,6 +103,45 @@
 
 #define SCSI_STATUS_GOOD            0x00U
 #define SCSI_STATUS_CHECK_CONDITION 0x02U
+
+/* Standard SCSI-1 Sense Keys (scsi-tools.lisp:373-377) */
+#define SCSI_SK_NO_SENSE            0x00U
+#define SCSI_SK_NOT_READY           0x02U
+#define SCSI_SK_MEDIUM_ERROR        0x03U
+#define SCSI_SK_ILLEGAL_REQUEST     0x05U
+#define SCSI_SK_DATA_PROTECT        0x07U
+#define SCSI_SK_BLANK_CHECK         0x08U
+
+/* -------------------------------------------------------------------------- *
+ * Extended Sense Helpers                                                     *
+ * -------------------------------------------------------------------------- */
+
+static void scsi_clear_sense(ScsiDiskTarget *t) {
+    t->sense_key = SCSI_SK_NO_SENSE;
+    t->sense_asc = 0U;
+    t->sense_ascq = 0U;
+    t->sense_info = 0U;
+    t->sense_filemark = false;
+    t->sense_eom = false;
+    t->sense_ili = false;
+    t->sense_valid = false;
+}
+
+static void scsi_set_sense(ScsiDiskTarget *t, uint8_t key, uint8_t asc, uint8_t ascq,
+                           bool valid, uint32_t info, bool fm, bool eom, bool ili) {
+    t->sense_key = key;
+    t->sense_asc = asc;
+    t->sense_ascq = ascq;
+    t->sense_info = info;
+    t->sense_filemark = fm;
+    t->sense_eom = eom;
+    t->sense_ili = ili;
+    t->sense_valid = valid;
+}
+
+/* -------------------------------------------------------------------------- *
+ * Sparse Copy-On-Write Disk Overlay Helpers                                  *
+ * -------------------------------------------------------------------------- */
 
 static uint64_t overlay_hash_lba(uint64_t lba) {
     uint64_t h = lba * UINT64_C(11400714819323198485);
@@ -307,6 +362,165 @@ static bool target_write_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_b
     return true;
 }
 
+/* -------------------------------------------------------------------------- *
+ * SIMH .tap Sequential Tape Helpers                                          *
+ * -------------------------------------------------------------------------- */
+
+static bool tap_write_u32_at(FILE *fp, uint64_t pos, uint32_t val) {
+    uint8_t buf[4];
+    put_le32(buf, val);
+    return (fseek(fp, (long)pos, SEEK_SET) == 0) &&
+           (fwrite(buf, 1U, 4U, fp) == 4U);
+}
+
+static bool tap_read_u32_at(FILE *fp, uint64_t pos, uint32_t *out) {
+    uint8_t buf[4];
+    if (fseek(fp, (long)pos, SEEK_SET) != 0 || fread(buf, 1U, 4U, fp) != 4U) {
+        return false;
+    }
+    *out = get_le32(buf);
+    return true;
+}
+
+static bool tap_write_eom_and_truncate(ScsiDiskTarget *t) {
+    if (t->fp == NULL) {
+        return false;
+    }
+    if (!tap_write_u32_at(t->fp, t->tape_pos, SIMH_TAP_MARK_EOM)) {
+        return false;
+    }
+    fflush(t->fp);
+    if (ftruncate(fileno(t->fp), (off_t)(t->tape_pos + 4U)) != 0) {
+        return false;
+    }
+    t->size_bytes = t->tape_pos + 4U;
+    return true;
+}
+
+static bool tap_write_record(ScsiDiskTarget *t, const uint8_t *data, uint32_t len) {
+    if (t->fp == NULL || len == 0U || len > SIMH_TAP_LEN_MASK) {
+        return false;
+    }
+    uint8_t hdr[4];
+    put_le32(hdr, len);
+    if (fseek(t->fp, (long)t->tape_pos, SEEK_SET) != 0 ||
+        fwrite(hdr, 1U, 4U, t->fp) != 4U ||
+        fwrite(data, 1U, len, t->fp) != len) {
+        return false;
+    }
+    uint32_t padded = (len + 1U) & ~1U;
+    if (padded > len) {
+        uint8_t pad = 0U;
+        if (fwrite(&pad, 1U, 1U, t->fp) != 1U) {
+            return false;
+        }
+    }
+    if (fwrite(hdr, 1U, 4U, t->fp) != 4U) {
+        return false;
+    }
+    t->tape_pos += 8U + (uint64_t)padded;
+    t->tape_bot = false;
+    t->tape_eom = false;
+    return true;
+}
+
+typedef enum TapNextKind {
+    TAP_NEXT_EOM  = 0,
+    TAP_NEXT_MARK = 1,
+    TAP_NEXT_DATA = 2
+} TapNextKind;
+
+/*
+ * Inspect next SIMH .tap record at t->tape_pos (skipping any erase gaps).
+ * For TAP_NEXT_DATA, fills *out_len (exact record bytes) and *out_data_pos
+ * (file offset of first data byte), and *out_next_pos (file offset after trailer).
+ * For TAP_NEXT_MARK, fills *out_next_pos = file offset after the 4-byte tape mark.
+ */
+static TapNextKind tap_peek_next(ScsiDiskTarget *t, uint32_t *out_len,
+                                 uint64_t *out_data_pos, uint64_t *out_next_pos) {
+    if (t->fp == NULL) {
+        return TAP_NEXT_EOM;
+    }
+    for (;;) {
+        uint32_t hdr = 0U;
+        if (!tap_read_u32_at(t->fp, t->tape_pos, &hdr)) {
+            return TAP_NEXT_EOM;
+        }
+        if (hdr == SIMH_TAP_MARK_ERASE_GAP) {
+            t->tape_pos += 4U;
+            continue;
+        }
+        if (hdr == SIMH_TAP_MARK_EOM) {
+            return TAP_NEXT_EOM;
+        }
+        if (hdr == SIMH_TAP_MARK_EOF) {
+            if (out_len != NULL) *out_len = 0U;
+            if (out_data_pos != NULL) *out_data_pos = t->tape_pos;
+            if (out_next_pos != NULL) *out_next_pos = t->tape_pos + 4U;
+            return TAP_NEXT_MARK;
+        }
+        uint32_t rec_len = hdr & SIMH_TAP_LEN_MASK;
+        uint32_t padded = (rec_len + 1U) & ~1U;
+        if (out_len != NULL) *out_len = rec_len;
+        if (out_data_pos != NULL) *out_data_pos = t->tape_pos + 4U;
+        if (out_next_pos != NULL) *out_next_pos = t->tape_pos + 8U + (uint64_t)padded;
+        return TAP_NEXT_DATA;
+    }
+}
+
+/*
+ * Step backward one SIMH .tap element from t->tape_pos.
+ * Returns TAP_NEXT_EOM if already at BOT (tape_pos == 0), TAP_NEXT_MARK if stepped
+ * backward over a tape mark, or TAP_NEXT_DATA if stepped backward over a data record.
+ */
+static TapNextKind tap_step_prev(ScsiDiskTarget *t) {
+    if (t->fp == NULL || t->tape_pos < 4U) {
+        t->tape_pos = 0U;
+        t->tape_bot = true;
+        return TAP_NEXT_EOM;
+    }
+    for (;;) {
+        if (t->tape_pos < 4U) {
+            t->tape_pos = 0U;
+            t->tape_bot = true;
+            return TAP_NEXT_EOM;
+        }
+        uint32_t trl = 0U;
+        if (!tap_read_u32_at(t->fp, t->tape_pos - 4U, &trl)) {
+            t->tape_pos = 0U;
+            t->tape_bot = true;
+            return TAP_NEXT_EOM;
+        }
+        if (trl == SIMH_TAP_MARK_ERASE_GAP || trl == SIMH_TAP_MARK_EOM) {
+            t->tape_pos -= 4U;
+            t->tape_bot = (t->tape_pos == 0U);
+            continue;
+        }
+        if (trl == SIMH_TAP_MARK_EOF) {
+            t->tape_pos -= 4U;
+            t->tape_bot = (t->tape_pos == 0U);
+            t->tape_eom = false;
+            return TAP_NEXT_MARK;
+        }
+        uint32_t rec_len = trl & SIMH_TAP_LEN_MASK;
+        uint32_t padded = (rec_len + 1U) & ~1U;
+        uint64_t step = 8U + (uint64_t)padded;
+        if (t->tape_pos <= step) {
+            t->tape_pos = 0U;
+            t->tape_bot = true;
+        } else {
+            t->tape_pos -= step;
+            t->tape_bot = false;
+        }
+        t->tape_eom = false;
+        return TAP_NEXT_DATA;
+    }
+}
+
+/* -------------------------------------------------------------------------- *
+ * WD33C93A Register & CDB Execution                                          *
+ * -------------------------------------------------------------------------- */
+
 static uint32_t wd_get_xfer_count(const Wd33c93Scsi *scsi) {
     return ((uint32_t)scsi->regs[WD_REG_XFER_CNT_2] << 16) |
            ((uint32_t)scsi->regs[WD_REG_XFER_CNT_1] << 8)  |
@@ -330,6 +544,541 @@ static void wd_raise_irq(Wd33c93Scsi *scsi, uint8_t status_code) {
     scsi->irq_pending = true;
 }
 
+static uint8_t wd_execute_tape_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target,
+                                   bool dma_enabled, bool dma_transmit,
+                                   uint32_t xfer_req, bool *out_deferred) {
+    const uint8_t *cdb = &scsi->regs[WD_REG_CDB0];
+    uint8_t op = cdb[0];
+    uint8_t scsi_status = SCSI_STATUS_GOOD;
+    *out_deferred = false;
+
+    if (op != SCSI_OP_REQUEST_SENSE && op != SCSI_OP_INQUIRY) {
+        scsi_clear_sense(target);
+    }
+
+    /* Offline / unloaded media check for media-accessing commands */
+    if (!target->tape_loaded &&
+        op != SCSI_OP_INQUIRY && op != SCSI_OP_REQUEST_SENSE &&
+        op != SCSI_OP_START_STOP_UNIT && op != SCSI_OP_PREVENT_ALLOW_REMOV) {
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        scsi_set_sense(target, SCSI_SK_NOT_READY, 0x3AU, 0x00U, false, 0U, false, false, false);
+        return SCSI_STATUS_CHECK_CONDITION;
+    }
+
+    switch (op) {
+    case SCSI_OP_TEST_UNIT_READY:
+    case SCSI_OP_PREVENT_ALLOW_REMOV:
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        break;
+
+    case SCSI_OP_REZERO_UNIT: /* REWIND (0x01) */
+        target->tape_pos = 0U;
+        target->tape_bot = true;
+        target->tape_eom = false;
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        break;
+
+    case SCSI_OP_START_STOP_UNIT: { /* LOAD_UNLOAD (0x1B) */
+        bool load = (cdb[4] & 0x01U) != 0U;
+        target->tape_loaded = load;
+        if (load) {
+            target->tape_pos = 0U;
+            target->tape_bot = true;
+            target->tape_eom = false;
+        }
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        break;
+    }
+
+    case SCSI_OP_READ_BLOCK_LIMITS: {
+        static const uint8_t limits[6] = {
+            0x00U,
+            0x01U, 0x00U, 0x00U, /* max block length = 65536 */
+            0x00U, 0x01U         /* min block length = 1 */
+        };
+        uint32_t len = (xfer_req > 0U && xfer_req < 6U) ? xfer_req : 6U;
+        memcpy(scsi->fifo, limits, len);
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = len;
+        wd_set_xfer_count(scsi, (xfer_req > len) ? (xfer_req - len) : 0U);
+        break;
+    }
+
+    case SCSI_OP_INQUIRY: {
+        static const uint8_t tape_inquiry[36] = {
+            0x01U, 0x80U, 0x02U, 0x02U, 31U, 0x00U, 0x00U, 0x00U,
+            'S', 'Y', 'M', 'B', 'O', 'L', 'I', 'C',
+            'E', 'X', 'A', 'B', 'Y', 'T', 'E', '-',
+            '8', '2', '0', '0', ' ', ' ', ' ', ' ',
+            '1', '.', '0', ' '
+        };
+        uint32_t len = cdb[4];
+        if (xfer_req > 0U && xfer_req < len) {
+            len = xfer_req;
+        }
+        if (len > (uint32_t)sizeof(tape_inquiry)) {
+            len = (uint32_t)sizeof(tape_inquiry);
+        }
+        memcpy(scsi->fifo, tape_inquiry, len);
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = len;
+        wd_set_xfer_count(scsi, (xfer_req > len) ? (xfer_req - len) : 0U);
+        break;
+    }
+
+    case SCSI_OP_MODE_SENSE_6: {
+        uint8_t mode[12];
+        mode[0]  = 0x0BU; /* Mode data length = 11 bytes following */
+        mode[1]  = 0x00U; /* Medium type */
+        mode[2]  = (uint8_t)((target->read_only ? 0x80U : 0x00U) |
+                             ((target->tape_buffered_mode & 0x07U) << 4));
+        mode[3]  = 0x08U; /* Block descriptor length = 8 bytes */
+        mode[4]  = target->tape_density;
+        mode[5]  = 0x00U; /* Number of blocks (0 = sequential / unspecified) */
+        mode[6]  = 0x00U;
+        mode[7]  = 0x00U;
+        mode[8]  = 0x00U; /* Reserved */
+        mode[9]  = (uint8_t)((target->tape_block_len >> 16) & 0xFFU);
+        mode[10] = (uint8_t)((target->tape_block_len >> 8) & 0xFFU);
+        mode[11] = (uint8_t)(target->tape_block_len & 0xFFU);
+
+        uint32_t len = cdb[4];
+        if (xfer_req > 0U && xfer_req < len) {
+            len = xfer_req;
+        }
+        if (len > (uint32_t)sizeof(mode)) {
+            len = (uint32_t)sizeof(mode);
+        }
+        memcpy(scsi->fifo, mode, len);
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = len;
+        wd_set_xfer_count(scsi, (xfer_req > len) ? (xfer_req - len) : 0U);
+        break;
+    }
+
+    case SCSI_OP_MODE_SELECT_6: {
+        uint32_t param_len = cdb[4];
+        if (xfer_req > 0U && xfer_req < param_len) {
+            param_len = xfer_req;
+        }
+        if (param_len > WD33C93_FIFO_SIZE) {
+            param_len = WD33C93_FIFO_SIZE;
+        }
+        if (dma_enabled && dma_transmit && scsi->fifo_len == 0U && param_len > 0U) {
+            scsi->dma_pending = true;
+            *out_deferred = true;
+            return SCSI_STATUS_GOOD;
+        }
+        uint32_t avail = (param_len < scsi->fifo_len) ? param_len : scsi->fifo_len;
+        if (avail >= 4U) {
+            target->tape_buffered_mode = (uint8_t)((scsi->fifo[2] >> 4) & 0x07U);
+            uint8_t bd_len = scsi->fifo[3];
+            if (bd_len >= 8U && avail >= 12U) {
+                target->tape_density = scsi->fifo[4];
+                target->tape_block_len = ((uint32_t)scsi->fifo[9] << 16) |
+                                         ((uint32_t)scsi->fifo[10] << 8) |
+                                         (uint32_t)scsi->fifo[11];
+            }
+        }
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        wd_set_xfer_count(scsi, (xfer_req > param_len) ? (xfer_req - param_len) : 0U);
+        break;
+    }
+
+    case SCSI_OP_READ_6: {
+        bool fixed = (cdb[1] & 0x01U) != 0U;
+        uint32_t tlen = ((uint32_t)cdb[2] << 16) |
+                        ((uint32_t)cdb[3] << 8)  |
+                        (uint32_t)cdb[4];
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+
+        if (tlen == 0U) {
+            break;
+        }
+
+        if (fixed) {
+            uint32_t blk_len = target->tape_block_len;
+            if (blk_len == 0U) {
+                scsi_set_sense(target, SCSI_SK_ILLEGAL_REQUEST, 0x24U, 0x00U,
+                               false, 0U, false, false, false);
+                scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                break;
+            }
+            uint32_t bytes_done = 0U;
+            for (uint32_t b = 0U; b < tlen; b++) {
+                uint32_t rec_len = 0U;
+                uint64_t data_pos = 0U;
+                uint64_t next_pos = 0U;
+                TapNextKind kind = tap_peek_next(target, &rec_len, &data_pos, &next_pos);
+
+                if (kind == TAP_NEXT_EOM) {
+                    target->tape_eom = true;
+                    scsi_set_sense(target, SCSI_SK_BLANK_CHECK, 0x00U, 0x05U,
+                                   true, tlen - b, false, true, false);
+                    scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                    break;
+                }
+                if (kind == TAP_NEXT_MARK) {
+                    target->tape_pos = next_pos;
+                    target->tape_bot = false;
+                    scsi_set_sense(target, SCSI_SK_NO_SENSE, 0x00U, 0x01U,
+                                   true, tlen - b, true, false, false);
+                    scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                    break;
+                }
+
+                target->tape_pos = next_pos;
+                target->tape_bot = false;
+
+                if (rec_len != blk_len) {
+                    uint32_t copy_len = (rec_len < blk_len) ? rec_len : blk_len;
+                    if (bytes_done + copy_len > WD33C93_FIFO_SIZE) {
+                        copy_len = WD33C93_FIFO_SIZE - bytes_done;
+                    }
+                    if (copy_len > 0U && fseek(target->fp, (long)data_pos, SEEK_SET) == 0) {
+                        size_t got = fread(&scsi->fifo[bytes_done], 1U, copy_len, target->fp);
+                        bytes_done += (uint32_t)got;
+                    }
+                    scsi_set_sense(target, SCSI_SK_NO_SENSE, 0x00U, 0x00U,
+                                   true, tlen - b, false, false, true);
+                    scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                    break;
+                }
+
+                if (bytes_done + blk_len > WD33C93_FIFO_SIZE) {
+                    scsi_set_sense(target, SCSI_SK_ILLEGAL_REQUEST, 0x24U, 0x00U,
+                                   true, tlen - b, false, false, false);
+                    scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                    break;
+                }
+                if (fseek(target->fp, (long)data_pos, SEEK_SET) != 0 ||
+                    fread(&scsi->fifo[bytes_done], 1U, blk_len, target->fp) != blk_len) {
+                    scsi_set_sense(target, SCSI_SK_MEDIUM_ERROR, 0x11U, 0x00U,
+                                   true, tlen - b, false, false, false);
+                    scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                    break;
+                }
+                bytes_done += blk_len;
+            }
+            scsi->fifo_len = bytes_done;
+            wd_set_xfer_count(scsi, (xfer_req > bytes_done) ? (xfer_req - bytes_done) : 0U);
+        } else {
+            /* Variable-length single record read */
+            uint32_t rec_len = 0U;
+            uint64_t data_pos = 0U;
+            uint64_t next_pos = 0U;
+            TapNextKind kind = tap_peek_next(target, &rec_len, &data_pos, &next_pos);
+
+            if (kind == TAP_NEXT_EOM) {
+                target->tape_eom = true;
+                scsi_set_sense(target, SCSI_SK_BLANK_CHECK, 0x00U, 0x05U,
+                               true, tlen, false, true, false);
+                scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                break;
+            }
+            if (kind == TAP_NEXT_MARK) {
+                target->tape_pos = next_pos;
+                target->tape_bot = false;
+                scsi_set_sense(target, SCSI_SK_NO_SENSE, 0x00U, 0x01U,
+                               true, tlen, true, false, false);
+                scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                break;
+            }
+
+            uint32_t copy_len = (rec_len < tlen) ? rec_len : tlen;
+            if (copy_len > WD33C93_FIFO_SIZE) {
+                copy_len = WD33C93_FIFO_SIZE;
+            }
+            if (copy_len > 0U) {
+                if (fseek(target->fp, (long)data_pos, SEEK_SET) != 0 ||
+                    fread(scsi->fifo, 1U, copy_len, target->fp) != copy_len) {
+                    scsi_set_sense(target, SCSI_SK_MEDIUM_ERROR, 0x11U, 0x00U,
+                                   true, tlen, false, false, false);
+                    scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                    break;
+                }
+            }
+            target->tape_pos = next_pos;
+            target->tape_bot = false;
+            scsi->fifo_len = copy_len;
+            wd_set_xfer_count(scsi, (xfer_req > copy_len) ? (xfer_req - copy_len) : 0U);
+
+            if (rec_len != tlen) {
+                /* Signed 32-bit residual: requested - actual (SCSI-1 ILI contract) */
+                int32_t residual = (int32_t)tlen - (int32_t)rec_len;
+                scsi_set_sense(target, SCSI_SK_NO_SENSE, 0x00U, 0x00U,
+                               true, (uint32_t)residual, false, false, true);
+                scsi_status = SCSI_STATUS_CHECK_CONDITION;
+            }
+        }
+        break;
+    }
+
+    case SCSI_OP_WRITE_6: {
+        bool fixed = (cdb[1] & 0x01U) != 0U;
+        uint32_t tlen = ((uint32_t)cdb[2] << 16) |
+                        ((uint32_t)cdb[3] << 8)  |
+                        (uint32_t)cdb[4];
+
+        if (target->read_only) {
+            scsi->fifo_pos = 0U;
+            scsi->fifo_len = 0U;
+            scsi_set_sense(target, SCSI_SK_DATA_PROTECT, 0x27U, 0x00U,
+                           false, 0U, false, false, false);
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+            break;
+        }
+        if (fixed && target->tape_block_len == 0U) {
+            scsi->fifo_pos = 0U;
+            scsi->fifo_len = 0U;
+            scsi_set_sense(target, SCSI_SK_ILLEGAL_REQUEST, 0x24U, 0x00U,
+                           false, 0U, false, false, false);
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+            break;
+        }
+
+        uint64_t total_bytes = fixed ? ((uint64_t)tlen * (uint64_t)target->tape_block_len)
+                                     : (uint64_t)tlen;
+        if (total_bytes > WD33C93_FIFO_SIZE) {
+            scsi_set_sense(target, SCSI_SK_ILLEGAL_REQUEST, 0x24U, 0x00U,
+                           false, 0U, false, false, false);
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+            break;
+        }
+
+        if (dma_enabled && dma_transmit && scsi->fifo_len == 0U && total_bytes > 0U) {
+            scsi->dma_pending = true;
+            *out_deferred = true;
+            return SCSI_STATUS_GOOD;
+        }
+
+        if (total_bytes == 0U) {
+            scsi->fifo_pos = 0U;
+            scsi->fifo_len = 0U;
+            break;
+        }
+        if (total_bytes > (uint64_t)scsi->fifo_len) {
+            scsi_set_sense(target, SCSI_SK_MEDIUM_ERROR, 0x0CU, 0x00U,
+                           false, 0U, false, false, false);
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+            break;
+        }
+
+        bool ok = true;
+        if (fixed) {
+            uint32_t blk_len = target->tape_block_len;
+            for (uint32_t b = 0U; b < tlen; b++) {
+                if (!tap_write_record(target, &scsi->fifo[b * blk_len], blk_len)) {
+                    ok = false;
+                    break;
+                }
+            }
+        } else {
+            ok = tap_write_record(target, scsi->fifo, (uint32_t)total_bytes);
+        }
+
+        if (ok) {
+            ok = tap_write_eom_and_truncate(target);
+        }
+        if (!ok) {
+            scsi_set_sense(target, SCSI_SK_MEDIUM_ERROR, 0x0CU, 0x00U,
+                           false, 0U, false, false, false);
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+        } else {
+            uint32_t done = (uint32_t)total_bytes;
+            wd_set_xfer_count(scsi, (xfer_req > done) ? (xfer_req - done) : 0U);
+        }
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        break;
+    }
+
+    case SCSI_OP_WRITE_FILEMARKS: {
+        uint32_t count = ((uint32_t)cdb[2] << 16) |
+                         ((uint32_t)cdb[3] << 8)  |
+                         (uint32_t)cdb[4];
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+
+        if (target->read_only) {
+            scsi_set_sense(target, SCSI_SK_DATA_PROTECT, 0x27U, 0x00U,
+                           false, 0U, false, false, false);
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+            break;
+        }
+        bool ok = true;
+        for (uint32_t i = 0U; i < count; i++) {
+            if (!tap_write_u32_at(target->fp, target->tape_pos, SIMH_TAP_MARK_EOF)) {
+                ok = false;
+                break;
+            }
+            target->tape_pos += 4U;
+            target->tape_bot = false;
+        }
+        if (ok) {
+            ok = tap_write_eom_and_truncate(target);
+        }
+        if (!ok) {
+            scsi_set_sense(target, SCSI_SK_MEDIUM_ERROR, 0x0CU, 0x00U,
+                           false, 0U, false, false, false);
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+        }
+        break;
+    }
+
+    case SCSI_OP_SPACE: {
+        uint8_t code = (uint8_t)(cdb[1] & 0x03U);
+        uint32_t raw_cnt = ((uint32_t)cdb[2] << 16) |
+                           ((uint32_t)cdb[3] << 8)  |
+                           (uint32_t)cdb[4];
+        int32_t count = ((raw_cnt & 0x800000U) != 0U)
+                            ? (int32_t)(raw_cnt | 0xFF000000U)
+                            : (int32_t)raw_cnt;
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+
+        if (code == 3U) {
+            /* Space to End-of-Data (EOD) */
+            for (;;) {
+                uint64_t next_pos = 0U;
+                TapNextKind kind = tap_peek_next(target, NULL, NULL, &next_pos);
+                if (kind == TAP_NEXT_EOM) {
+                    target->tape_eom = true;
+                    break;
+                }
+                target->tape_pos = next_pos;
+                target->tape_bot = false;
+            }
+        } else if (code == 0U) {
+            /* Space blocks (forward > 0 or backward < 0) */
+            if (count > 0) {
+                uint32_t rem = (uint32_t)count;
+                while (rem > 0U) {
+                    uint64_t next_pos = 0U;
+                    TapNextKind kind = tap_peek_next(target, NULL, NULL, &next_pos);
+                    if (kind == TAP_NEXT_EOM) {
+                        target->tape_eom = true;
+                        scsi_set_sense(target, SCSI_SK_BLANK_CHECK, 0x00U, 0x05U,
+                                       true, rem, false, true, false);
+                        scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                        break;
+                    }
+                    target->tape_pos = next_pos;
+                    target->tape_bot = false;
+                    if (kind == TAP_NEXT_MARK) {
+                        scsi_set_sense(target, SCSI_SK_NO_SENSE, 0x00U, 0x01U,
+                                       true, rem, true, false, false);
+                        scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                        break;
+                    }
+                    rem--;
+                }
+            } else if (count < 0) {
+                uint32_t rem = (uint32_t)(-count);
+                while (rem > 0U) {
+                    TapNextKind kind = tap_step_prev(target);
+                    if (kind == TAP_NEXT_EOM) {
+                        /* Reached BOM (Beginning of Medium) */
+                        scsi_set_sense(target, SCSI_SK_NO_SENSE, 0x00U, 0x04U,
+                                       true, rem, false, true, false);
+                        scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                        break;
+                    }
+                    if (kind == TAP_NEXT_MARK) {
+                        scsi_set_sense(target, SCSI_SK_NO_SENSE, 0x00U, 0x01U,
+                                       true, rem, true, false, false);
+                        scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                        break;
+                    }
+                    rem--;
+                }
+            }
+        } else if (code == 1U) {
+            /* Space filemarks (forward > 0 or backward < 0) */
+            if (count > 0) {
+                uint32_t rem = (uint32_t)count;
+                while (rem > 0U) {
+                    uint64_t next_pos = 0U;
+                    TapNextKind kind = tap_peek_next(target, NULL, NULL, &next_pos);
+                    if (kind == TAP_NEXT_EOM) {
+                        target->tape_eom = true;
+                        scsi_set_sense(target, SCSI_SK_BLANK_CHECK, 0x00U, 0x05U,
+                                       true, rem, false, true, false);
+                        scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                        break;
+                    }
+                    target->tape_pos = next_pos;
+                    target->tape_bot = false;
+                    if (kind == TAP_NEXT_MARK) {
+                        rem--;
+                    }
+                }
+            } else if (count < 0) {
+                uint32_t rem = (uint32_t)(-count);
+                while (rem > 0U) {
+                    TapNextKind kind = tap_step_prev(target);
+                    if (kind == TAP_NEXT_EOM) {
+                        /* Reached BOM */
+                        scsi_set_sense(target, SCSI_SK_NO_SENSE, 0x00U, 0x04U,
+                                       true, rem, false, true, false);
+                        scsi_status = SCSI_STATUS_CHECK_CONDITION;
+                        break;
+                    }
+                    if (kind == TAP_NEXT_MARK) {
+                        rem--;
+                    }
+                }
+            }
+        } else {
+            scsi_set_sense(target, SCSI_SK_ILLEGAL_REQUEST, 0x24U, 0x00U,
+                           false, 0U, false, false, false);
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+        }
+        break;
+    }
+
+    case SCSI_OP_ERASE: {
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        if (target->read_only) {
+            scsi_set_sense(target, SCSI_SK_DATA_PROTECT, 0x27U, 0x00U,
+                           false, 0U, false, false, false);
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+            break;
+        }
+        if ((cdb[1] & 0x01U) != 0U) {
+            /* Long erase from BOT */
+            target->tape_pos = 0U;
+            target->tape_bot = true;
+        }
+        if (!tap_write_eom_and_truncate(target)) {
+            scsi_set_sense(target, SCSI_SK_MEDIUM_ERROR, 0x0CU, 0x00U,
+                           false, 0U, false, false, false);
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+        } else {
+            target->tape_eom = true;
+        }
+        break;
+    }
+
+    default:
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        scsi_set_sense(target, SCSI_SK_ILLEGAL_REQUEST, 0x20U, 0x00U,
+                       false, 0U, false, false, false);
+        scsi_status = SCSI_STATUS_CHECK_CONDITION;
+        break;
+    }
+
+    return scsi_status;
+}
+
 static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
     const uint8_t *cdb = &scsi->regs[WD_REG_CDB0];
     uint8_t op = cdb[0];
@@ -339,6 +1088,55 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
     bool dma_transmit = (scsi->merlin_ctrl & MERLIN_SCSI_CTRL_DMA_TRANSMIT) != 0U;
 
     scsi->dma_pending = false;
+
+    /* Common Extended REQUEST_SENSE (0x03) for all device kinds (scsi-tools.lisp:57-80) */
+    if (op == SCSI_OP_REQUEST_SENSE) {
+        uint8_t sense[18];
+        memset(sense, 0, sizeof(sense));
+        sense[0]  = target->sense_valid ? 0xF0U : 0x70U;
+        sense[1]  = 0x00U;
+        sense[2]  = (uint8_t)((target->sense_key & 0x0FU) |
+                              (target->sense_ili ? 0x20U : 0x00U) |
+                              (target->sense_eom ? 0x40U : 0x00U) |
+                              (target->sense_filemark ? 0x80U : 0x00U));
+        sense[3]  = (uint8_t)((target->sense_info >> 24) & 0xFFU);
+        sense[4]  = (uint8_t)((target->sense_info >> 16) & 0xFFU);
+        sense[5]  = (uint8_t)((target->sense_info >> 8)  & 0xFFU);
+        sense[6]  = (uint8_t)(target->sense_info & 0xFFU);
+        sense[7]  = 10U; /* additional sense length */
+        sense[12] = target->sense_asc;
+        sense[13] = target->sense_ascq;
+
+        uint32_t len = cdb[4];
+        if (xfer_req > 0U && xfer_req < len) {
+            len = xfer_req;
+        }
+        if (len > (uint32_t)sizeof(sense)) {
+            len = (uint32_t)sizeof(sense);
+        }
+        memcpy(scsi->fifo, sense, len);
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = len;
+        wd_set_xfer_count(scsi, (xfer_req > len) ? (xfer_req - len) : 0U);
+        scsi_clear_sense(target);
+        goto finish_cdb;
+    }
+
+    /* Sequential-access tape target dispatch */
+    if (target->kind == SCSI_DEV_TAPE) {
+        bool deferred = false;
+        scsi_status = wd_execute_tape_cdb(scsi, target, dma_enabled, dma_transmit,
+                                          xfer_req, &deferred);
+        if (deferred) {
+            return;
+        }
+        goto finish_cdb;
+    }
+
+    /* Direct-access disk & CD-ROM target dispatch */
+    if (op != SCSI_OP_INQUIRY) {
+        scsi_clear_sense(target);
+    }
 
     switch (op) {
     case SCSI_OP_TEST_UNIT_READY:
@@ -351,6 +1149,8 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
 
     case SCSI_OP_FORMAT_UNIT:
         if (target->read_only && !target->overlay_enabled) {
+            scsi_set_sense(target, SCSI_SK_DATA_PROTECT, 0x27U, 0x00U,
+                           false, 0U, false, false, false);
             scsi_status = SCSI_STATUS_CHECK_CONDITION;
         }
         scsi->fifo_pos = 0U;
@@ -376,27 +1176,6 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
         break;
     }
 
-    case SCSI_OP_REQUEST_SENSE: {
-        uint32_t len = cdb[4];
-        if (xfer_req > 0U && xfer_req < len) {
-            len = xfer_req;
-        }
-        if (len > 18U) {
-            len = 18U;
-        }
-        memset(scsi->fifo, 0, len);
-        if (len > 0U) {
-            scsi->fifo[0] = 0x70U;
-        }
-        if (len > 7U) {
-            scsi->fifo[7] = 10U;
-        }
-        scsi->fifo_pos = 0U;
-        scsi->fifo_len = len;
-        wd_set_xfer_count(scsi, (xfer_req > len) ? (xfer_req - len) : 0U);
-        break;
-    }
-
     case SCSI_OP_INQUIRY: {
         uint8_t inquiry_data[36] = {
             0x00U, 0x00U, 0x02U, 0x02U, 31U, 0x00U, 0x00U, 0x00U,
@@ -405,7 +1184,7 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
             'I', 'S', 'K', ' ', ' ', ' ', ' ', ' ',
             '0', '0', '0', '1'
         };
-        if (target->is_cdrom) {
+        if (target->kind == SCSI_DEV_CDROM || target->is_cdrom) {
             static const char cdrom_prod[] = "XL1200 CD-ROM   ";
             inquiry_data[0] = 0x05U; /* CD-ROM peripheral device type */
             inquiry_data[1] = 0x80U; /* RMB = removable medium */
@@ -511,11 +1290,15 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
             total_bytes > (target->size_bytes - byte_off)) {
             scsi->fifo_pos = 0U;
             scsi->fifo_len = 0U;
+            scsi_set_sense(target, SCSI_SK_ILLEGAL_REQUEST, 0x21U, 0x00U,
+                           false, 0U, false, false, false);
             scsi_status = SCSI_STATUS_CHECK_CONDITION;
         } else if (total_bytes > 0U) {
             if (!target_read_bytes(target, lba, (uint32_t)total_bytes, blk_sz, scsi->fifo)) {
                 scsi->fifo_pos = 0U;
                 scsi->fifo_len = 0U;
+                scsi_set_sense(target, SCSI_SK_MEDIUM_ERROR, 0x11U, 0x00U,
+                               false, 0U, false, false, false);
                 scsi_status = SCSI_STATUS_CHECK_CONDITION;
             } else {
                 uint32_t done = (uint32_t)total_bytes;
@@ -572,9 +1355,16 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
             byte_off > target->size_bytes ||
             total_bytes > (target->size_bytes - byte_off) ||
             total_bytes > (uint64_t)scsi->fifo_len) {
+            uint8_t sk = (target->read_only && !target->overlay_enabled)
+                             ? SCSI_SK_DATA_PROTECT
+                             : SCSI_SK_ILLEGAL_REQUEST;
+            uint8_t asc = (sk == SCSI_SK_DATA_PROTECT) ? 0x27U : 0x21U;
+            scsi_set_sense(target, sk, asc, 0x00U, false, 0U, false, false, false);
             scsi_status = SCSI_STATUS_CHECK_CONDITION;
         } else if (total_bytes > 0U) {
             if (!target_write_bytes(target, lba, (uint32_t)total_bytes, blk_sz, scsi->fifo)) {
+                scsi_set_sense(target, SCSI_SK_MEDIUM_ERROR, 0x0CU, 0x00U,
+                               false, 0U, false, false, false);
                 scsi_status = SCSI_STATUS_CHECK_CONDITION;
             } else {
                 uint32_t done = (uint32_t)total_bytes;
@@ -599,6 +1389,8 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
         scsi->fifo_len = 0U;
         if (target->fp == NULL || byte_off > target->size_bytes ||
             total_bytes > (target->size_bytes - byte_off)) {
+            scsi_set_sense(target, SCSI_SK_ILLEGAL_REQUEST, 0x21U, 0x00U,
+                           false, 0U, false, false, false);
             scsi_status = SCSI_STATUS_CHECK_CONDITION;
         }
         break;
@@ -607,19 +1399,24 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
     default:
         scsi->fifo_pos = 0U;
         scsi->fifo_len = 0U;
+        scsi_set_sense(target, SCSI_SK_ILLEGAL_REQUEST, 0x20U, 0x00U,
+                       false, 0U, false, false, false);
         scsi_status = SCSI_STATUS_CHECK_CONDITION;
         break;
     }
 
+finish_cdb:
     scsi->activity_count++;
     scsi->last_was_write = (op == SCSI_OP_WRITE_6 ||
                             op == SCSI_OP_WRITE_10 ||
-                            op == SCSI_OP_WRITE_AND_VERIFY_10);
+                            op == SCSI_OP_WRITE_AND_VERIFY_10 ||
+                            op == SCSI_OP_WRITE_FILEMARKS ||
+                            op == SCSI_OP_ERASE);
 
     scsi->regs[WD_REG_TARGET_LUN] = scsi_status;
     scsi->regs[WD_REG_CMD_PHASE] = 0x60U;
 
-    if (dma_enabled && !dma_transmit && scsi->fifo_len > 0U && scsi_status == SCSI_STATUS_GOOD) {
+    if (dma_enabled && !dma_transmit && scsi->fifo_len > 0U) {
         /* Defer INT until scsi_wd33c93_service_dma() finishes copying into io_sram */
         scsi->dma_pending = true;
         return;
@@ -691,6 +1488,10 @@ static void wd_execute_command(Wd33c93Scsi *scsi, uint8_t cmd) {
     }
 }
 
+/* -------------------------------------------------------------------------- *
+ * Public API                                                                 *
+ * -------------------------------------------------------------------------- */
+
 void scsi_wd33c93_init(Wd33c93Scsi *scsi) {
     if (scsi == NULL) {
         return;
@@ -722,6 +1523,15 @@ void scsi_wd33c93_reset(Wd33c93Scsi *scsi) {
     scsi->last_was_write = false;
 }
 
+static void scsi_detach_target(ScsiDiskTarget *t) {
+    overlay_free(t);
+    if (t->fp != NULL) {
+        fclose(t->fp);
+        t->fp = NULL;
+    }
+    memset(t, 0, sizeof(*t));
+}
+
 IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
                                      const char *image_path, bool read_only) {
     if (scsi == NULL || target_id >= WD33C93_MAX_TARGETS || image_path == NULL) {
@@ -729,14 +1539,7 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
     }
 
     ScsiDiskTarget *t = &scsi->targets[target_id];
-    overlay_free(t);
-    if (t->fp != NULL) {
-        fclose(t->fp);
-        t->fp = NULL;
-    }
-    t->attached = false;
-    t->size_bytes = 0U;
-    t->is_cdrom = false;
+    scsi_detach_target(t);
 
     FILE *fp = fopen(image_path, read_only ? "rb" : "r+b");
     if (fp == NULL) {
@@ -757,9 +1560,11 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
     t->fp = fp;
     t->size_bytes = (uint64_t)sz;
     t->block_size = WD33C93_BLOCK_SIZE_BYTES;
+    t->kind = SCSI_DEV_DISK;
     t->attached = true;
     t->read_only = read_only;
     t->is_cdrom = false;
+    scsi_clear_sense(t);
     return IVORY_OK;
 }
 
@@ -770,7 +1575,73 @@ IvoryStatus scsi_wd33c93_attach_cdrom(Wd33c93Scsi *scsi, uint8_t target_id,
         return st;
     }
     scsi->targets[target_id].block_size = WD33C93_CDROM_BLOCK_SIZE;
+    scsi->targets[target_id].kind = SCSI_DEV_CDROM;
     scsi->targets[target_id].is_cdrom = true;
+    return IVORY_OK;
+}
+
+IvoryStatus scsi_wd33c93_attach_tape(Wd33c93Scsi *scsi, uint8_t target_id,
+                                     const char *image_path, bool read_only) {
+    if (scsi == NULL || target_id >= WD33C93_MAX_TARGETS || image_path == NULL) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    ScsiDiskTarget *t = &scsi->targets[target_id];
+    scsi_detach_target(t);
+
+    FILE *fp = NULL;
+    bool newly_created = false;
+    if (read_only) {
+        fp = fopen(image_path, "rb");
+        if (fp == NULL) {
+            return IVORY_ERR_IO;
+        }
+    } else {
+        fp = fopen(image_path, "r+b");
+        if (fp == NULL) {
+            fp = fopen(image_path, "w+b");
+            if (fp == NULL) {
+                return IVORY_ERR_IO;
+            }
+            newly_created = true;
+        }
+    }
+
+    if (fseek(fp, 0L, SEEK_END) != 0) {
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
+    long sz = ftell(fp);
+    if (sz < 0L) {
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
+
+    if (!read_only && (newly_created || sz == 0L)) {
+        if (!tap_write_u32_at(fp, 0U, SIMH_TAP_MARK_EOM)) {
+            fclose(fp);
+            return IVORY_ERR_IO;
+        }
+        fflush(fp);
+        sz = 4L;
+    }
+    rewind(fp);
+
+    t->fp = fp;
+    t->size_bytes = (uint64_t)sz;
+    t->block_size = 0U;
+    t->kind = SCSI_DEV_TAPE;
+    t->attached = true;
+    t->read_only = read_only;
+    t->is_cdrom = false;
+    t->tape_pos = 0U;
+    t->tape_block_len = 0U;      /* Variable-length mode default (MODE_SELECT sets fixed) */
+    t->tape_density = 0x14U;     /* Exabyte 8mm sequential density */
+    t->tape_buffered_mode = 1U;
+    t->tape_bot = true;
+    t->tape_eom = false;
+    t->tape_loaded = true;
+    scsi_clear_sense(t);
     return IVORY_OK;
 }
 
@@ -795,18 +1666,14 @@ IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_i
     if (ofp == NULL) {
         ofp = fopen(overlay_path, "w+b");
         if (ofp == NULL) {
-            overlay_free(t);
-            fclose(t->fp);
-            memset(t, 0, sizeof(*t));
+            scsi_detach_target(t);
             return IVORY_ERR_IO;
         }
         need_header = true;
     } else {
         if (fseek(ofp, 0L, SEEK_END) != 0) {
             fclose(ofp);
-            overlay_free(t);
-            fclose(t->fp);
-            memset(t, 0, sizeof(*t));
+            scsi_detach_target(t);
             return IVORY_ERR_IO;
         }
         long osz = ftell(ofp);
@@ -815,9 +1682,7 @@ IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_i
             need_header = true;
         } else if (osz < (long)SCSI_OVERLAY_HEADER_SIZE) {
             fclose(ofp);
-            overlay_free(t);
-            fclose(t->fp);
-            memset(t, 0, sizeof(*t));
+            scsi_detach_target(t);
             return IVORY_ERR_BAD_FORMAT;
         } else {
             uint8_t hdr[SCSI_OVERLAY_HEADER_SIZE];
@@ -825,17 +1690,13 @@ IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_i
                 memcmp(hdr, magic, 8U) != 0 ||
                 get_le32(&hdr[8]) != t->block_size) {
                 fclose(ofp);
-                overlay_free(t);
-                fclose(t->fp);
-                memset(t, 0, sizeof(*t));
+                scsi_detach_target(t);
                 return IVORY_ERR_BAD_FORMAT;
             }
             uint8_t *blk_buf = (uint8_t *)malloc(t->block_size);
             if (blk_buf == NULL) {
                 fclose(ofp);
-                overlay_free(t);
-                fclose(t->fp);
-                memset(t, 0, sizeof(*t));
+                scsi_detach_target(t);
                 return IVORY_ERR_OOM;
             }
             uint8_t lba_le[8];
@@ -846,18 +1707,14 @@ IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_i
                 if (!overlay_put_mem(t, get_le64(lba_le), blk_buf, t->block_size)) {
                     free(blk_buf);
                     fclose(ofp);
-                    overlay_free(t);
-                    fclose(t->fp);
-                    memset(t, 0, sizeof(*t));
+                    scsi_detach_target(t);
                     return IVORY_ERR_OOM;
                 }
             }
             free(blk_buf);
             if (fseek(ofp, 0L, SEEK_END) != 0) {
                 fclose(ofp);
-                overlay_free(t);
-                fclose(t->fp);
-                memset(t, 0, sizeof(*t));
+                scsi_detach_target(t);
                 return IVORY_ERR_IO;
             }
         }
@@ -870,9 +1727,7 @@ IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_i
         put_le32(&hdr[12], 0U);
         if (fwrite(hdr, 1U, SCSI_OVERLAY_HEADER_SIZE, ofp) != SCSI_OVERLAY_HEADER_SIZE) {
             fclose(ofp);
-            overlay_free(t);
-            fclose(t->fp);
-            memset(t, 0, sizeof(*t));
+            scsi_detach_target(t);
             return IVORY_ERR_IO;
         }
         fflush(ofp);
@@ -888,11 +1743,7 @@ void scsi_wd33c93_detach_all(Wd33c93Scsi *scsi) {
     }
 
     for (uint32_t i = 0U; i < WD33C93_MAX_TARGETS; i++) {
-        overlay_free(&scsi->targets[i]);
-        if (scsi->targets[i].fp != NULL) {
-            fclose(scsi->targets[i].fp);
-        }
-        memset(&scsi->targets[i], 0, sizeof(scsi->targets[i]));
+        scsi_detach_target(&scsi->targets[i]);
     }
 }
 
@@ -1089,11 +1940,18 @@ void scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint32_t io
         ScsiDiskTarget *target = &scsi->targets[target_id];
         const uint8_t *cdb = &scsi->regs[WD_REG_CDB0];
         uint8_t op = cdb[0];
-        uint32_t blk_sz = target->block_size ? target->block_size : WD33C93_BLOCK_SIZE_BYTES;
         uint64_t total_bytes = 0U;
         if (op == SCSI_OP_MODE_SELECT_6) {
             total_bytes = cdb[4];
+        } else if (target->kind == SCSI_DEV_TAPE && op == SCSI_OP_WRITE_6) {
+            bool fixed = (cdb[1] & 0x01U) != 0U;
+            uint32_t tlen = ((uint32_t)cdb[2] << 16) |
+                            ((uint32_t)cdb[3] << 8)  |
+                            (uint32_t)cdb[4];
+            total_bytes = fixed ? ((uint64_t)tlen * (uint64_t)target->tape_block_len)
+                                : (uint64_t)tlen;
         } else {
+            uint32_t blk_sz = target->block_size ? target->block_size : WD33C93_BLOCK_SIZE_BYTES;
             uint32_t blocks = 0U;
             if (op == SCSI_OP_WRITE_6) {
                 blocks = (cdb[4] == 0U) ? 256U : (uint32_t)cdb[4];

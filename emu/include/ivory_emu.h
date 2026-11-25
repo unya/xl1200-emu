@@ -78,6 +78,8 @@ typedef struct MerlinBoard   MerlinBoard;
 typedef struct Xl1200Console Xl1200Console;
 typedef struct Wd33c93Scsi   Wd33c93Scsi;
 typedef struct Mk48t02Nvram  Mk48t02Nvram;
+typedef struct Eth82586      Eth82586;
+typedef struct Pit8254       Pit8254;
 typedef struct IfepImage     IfepImage;
 
 /* ========================================================================== *
@@ -142,6 +144,13 @@ void        nvram_mk48t02_write(Mk48t02Nvram *nvram, uint32_t offset, uint32_t v
 #define WD33C93_MAX_TARGETS 8U
 #define WD33C93_FIFO_SIZE   262144U
 
+typedef enum ScsiDeviceKind {
+    SCSI_DEV_NONE  = 0,
+    SCSI_DEV_DISK  = 1,
+    SCSI_DEV_CDROM = 2,
+    SCSI_DEV_TAPE  = 3
+} ScsiDeviceKind;
+
 typedef struct ScsiOverlayEntry {
     uint64_t lba;
     uint8_t *data;  /* block_size bytes */
@@ -152,6 +161,7 @@ typedef struct ScsiDiskTarget {
     FILE             *fp;
     uint64_t          size_bytes;
     uint32_t          block_size;
+    ScsiDeviceKind    kind;
     bool              attached;
     bool              read_only;
     bool              is_cdrom;
@@ -160,6 +170,23 @@ typedef struct ScsiDiskTarget {
     uint32_t          overlay_count;
     FILE             *overlay_fp;
     bool              overlay_enabled;
+    /* Extended sense data */
+    uint8_t           sense_key;
+    uint8_t           sense_asc;
+    uint8_t           sense_ascq;
+    uint32_t          sense_info;
+    bool              sense_filemark;
+    bool              sense_eom;
+    bool              sense_ili;
+    bool              sense_valid;
+    /* Sequential-access tape (SIMH .tap) state */
+    uint64_t          tape_pos;
+    uint32_t          tape_block_len;
+    uint8_t           tape_density;
+    uint8_t           tape_buffered_mode;
+    bool              tape_bot;
+    bool              tape_eom;
+    bool              tape_loaded;
 } ScsiDiskTarget;
 
 struct Wd33c93Scsi {
@@ -188,6 +215,8 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
                                      const char *image_path, bool read_only);
 IvoryStatus scsi_wd33c93_attach_cdrom(Wd33c93Scsi *scsi, uint8_t target_id,
                                       const char *image_path);
+IvoryStatus scsi_wd33c93_attach_tape(Wd33c93Scsi *scsi, uint8_t target_id,
+                                     const char *image_path, bool read_only);
 /*
  * Attach a read-only base disk image with a sparse copy-on-write block overlay.
  * Writes never mutate base_path. If overlay_path != NULL, modified blocks are
@@ -207,6 +236,13 @@ void        scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint
 
 #define XL1200_KBD_QUEUE_CAP 256U
 #define XL1200_RX_FIFO_CAP   512U
+
+typedef struct Xl1200SerialCallbacks {
+    void *ctx;
+    void (*on_tx_byte)(void *ctx, uint8_t channel, uint8_t byte_val);
+    bool (*poll_rx_byte)(void *ctx, uint8_t channel, uint8_t *out_byte);
+    uint8_t (*modem_status)(void *ctx, uint8_t channel);
+} Xl1200SerialCallbacks;
 
 struct Xl1200Console {
     uint32_t width;
@@ -242,6 +278,20 @@ struct Xl1200Console {
     uint16_t rx_head;
     uint16_t rx_tail;
 
+    uint8_t  ch_b_rx_fifo[XL1200_RX_FIFO_CAP];
+    uint16_t ch_b_rx_head;
+    uint16_t ch_b_rx_tail;
+
+    uint8_t  tx_fifo[2][XL1200_RX_FIFO_CAP];
+    uint16_t tx_head[2];
+    uint16_t tx_tail[2];
+
+    uint64_t serial_tx_count[2];
+    uint64_t serial_rx_count[2];
+    bool     scc_irq_pending;
+    bool     dmac_irq_pending;
+    Xl1200SerialCallbacks serial_cb;
+
     int32_t  mouse_dx;
     int32_t  mouse_dy;
     uint8_t  mouse_buttons;
@@ -250,11 +300,19 @@ struct Xl1200Console {
     bool     irq_pending;
     bool     headless;
     bool     quit_requested;
+    bool     reset_requested;
+    bool     nmi_requested;
     bool     status_bar_enabled;
     bool     cpu_halted;
     bool     cpu_paused;
     uint64_t last_scsi_activity;
     uint8_t  scsi_led_hold;
+    uint64_t last_eth_tx;
+    uint64_t last_eth_rx;
+    uint64_t last_eth_cd;
+    uint8_t  eth_tx_hold;
+    uint8_t  eth_rx_hold;
+    uint8_t  eth_cd_hold;
     void    *sdl_handle;
 };
 
@@ -267,6 +325,9 @@ void        console_hw_push_mouse(Xl1200Console *con, int32_t dx, int32_t dy, ui
 bool        console_hw_push_ascii(Xl1200Console *con, int ch);
 bool        console_hw_push_named_key(Xl1200Console *con, const char *name, bool down, bool up);
 void        console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_sram_words);
+void        console_hw_set_serial_callbacks(Xl1200Console *con, const Xl1200SerialCallbacks *cb);
+bool        console_hw_push_serial_rx(Xl1200Console *con, uint8_t channel, uint8_t byte_val);
+bool        console_hw_pop_serial_tx(Xl1200Console *con, uint8_t channel, uint8_t *out_byte);
 
 IvoryStatus sdl_console_open(Xl1200Console *con, const char *title);
 void        sdl_console_close(Xl1200Console *con);
@@ -277,8 +338,90 @@ void        sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
 void        sdl_console_poll_events(Xl1200Console *con);
 
 /* ========================================================================== *
- * 7. MERLIN-II MOTHERBOARD & MMIO DISPATCH (merlin.c)                        *
+ * 7. INTEL 82586 ETHERNET, 82C54 PIT & MERLIN-II MOTHERBOARD (merlin.c)      *
  * ========================================================================== */
+
+typedef enum EthBackendKind {
+    ETH_BACKEND_NONE   = 0,
+    ETH_BACKEND_TAP    = 1,
+    ETH_BACKEND_PACKET = 2
+} EthBackendKind;
+
+#define ETH_82586_MAX_MC_ADDRS 64U
+
+struct Eth82586 {
+    EthBackendKind backend;
+    int            fd;
+    int            if_index;
+    char           ifname[64];
+    uint8_t        mac_addr[6];
+    uint8_t        ia_addr[6];
+    uint8_t        mc_addrs[ETH_82586_MAX_MC_ADDRS][6];
+    uint32_t       num_mc_addrs;
+    uint8_t        ctrl_bits;
+    bool           in_reset;
+    bool           ca_prev;
+    bool           ext_loopback;
+    bool           initialized;
+    bool           irq_pending;
+    uint8_t        cfg_bytes[12];
+    bool           al_loc;
+    bool           int_loopback;
+    bool           promiscuous;
+    bool           broadcast_disable;
+    bool           crc_in_mem;
+    uint8_t        min_frame_len;
+    uint32_t       scp_byte_addr;
+    uint32_t       scb_base;
+    uint32_t       scb_offset;
+    uint16_t       scb_status;
+    uint8_t        cu_state;
+    uint8_t        ru_state;
+    uint32_t       cu_next_cb_off;
+    uint32_t       ru_cur_rfd_off;
+    uint64_t       tx_packets;
+    uint64_t       rx_packets;
+    uint64_t       tx_errors;
+    uint64_t       rx_errors;
+    uint64_t       cd_events;
+    uint32_t       last_tdr;
+};
+
+void        eth_82586_init(Eth82586 *eth, const uint8_t mac_addr[6]);
+void        eth_82586_reset(Eth82586 *eth);
+void        eth_82586_close(Eth82586 *eth);
+IvoryStatus eth_82586_open_tap(Eth82586 *eth, const char *ifname);
+IvoryStatus eth_82586_open_packet(Eth82586 *eth, const char *ifname);
+void        eth_82586_set_mac(Eth82586 *eth, const uint8_t mac_addr[6]);
+void        eth_82586_write_ctrl(Eth82586 *eth, uint32_t ctrl_val,
+                                 IvoryWord *io_sram, uint32_t io_sram_words);
+void        eth_82586_poll_rx(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_words);
+bool        eth_82586_irq_pending(const Eth82586 *eth);
+
+typedef struct Pit8254Channel {
+    uint16_t count;
+    uint16_t reload;
+    uint16_t latch;
+    uint8_t  mode;
+    uint8_t  rw_mode;
+    uint8_t  status_latch;
+    bool     bcd;
+    bool     count_latched;
+    bool     status_latched;
+    bool     read_hi;
+    bool     write_hi;
+    bool     gate;
+    bool     out;
+    bool     null_count;
+    bool     armed;
+    uint64_t frac_accum;
+} Pit8254Channel;
+
+struct Pit8254 {
+    Pit8254Channel ch[3];
+    uint8_t        ctrl_word;
+    bool           irq_pending;
+};
 
 struct MerlinBoard {
     MerlinProcessorConfigReg  proc_config;
@@ -287,6 +430,7 @@ struct MerlinBoard {
 
     uint32_t                  leds;
     uint32_t                  timers[16];
+    Pit8254                   pit;
     uint32_t                  vic068[0x100];
     uint8_t                   esdi_dp8466[64];
     uint32_t                  esdi_cable_status;
@@ -308,10 +452,13 @@ struct MerlinBoard {
     Wd33c93Scsi               scsi;
     Mk48t02Nvram              nvram;
     Xl1200Console             console;
+    Eth82586                  eth;
 };
 
 void        merlin_init(MerlinBoard *board, bool headless);
 void        merlin_reset(MerlinBoard *board);
+void        merlin_warm_reset(MerlinBoard *board);
+void        merlin_set_mac(MerlinBoard *board, const uint8_t mac[6]);
 void        merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us);
 bool        merlin_irq_asserted(const MerlinBoard *board);
 bool        merlin_high_prio_irq_asserted(const MerlinBoard *board);
@@ -439,6 +586,8 @@ struct IvoryCpu {
 /* Core CPU lifecycle & execution (cpu.c) */
 void        ivory_cpu_init(IvoryCpu *cpu, IvoryMem *mem);
 void        ivory_cpu_reset(IvoryCpu *cpu, uint32_t entry_vma);
+IvoryStatus ivory_cpu_assert_reset_pin(IvoryCpu *cpu);
+IvoryStatus ivory_cpu_assert_init(IvoryCpu *cpu);
 IvoryStatus ivory_cpu_step(IvoryCpu *cpu);
 IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma, bool has_break);
 IvoryStatus ivory_cpu_take_trap(IvoryCpu *cpu, IvoryTrapVector trap,
