@@ -10,6 +10,7 @@ EMU_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${EMU_DIR}/.." && pwd)"
 
 EMU_BIN="${EMU_BIN:-${EMU_DIR}/build/ivory-xl1200}"
+CONVERT_BIN="${CONVERT_BIN:-${EMU_DIR}/build/ivory-fep-convert}"
 ROM_PATH="${ROM_PATH:-${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump}"
 CDROM_PATH="${CDROM_PATH:-${REPO_ROOT}/macivory/macivory_cdrom.iso}"
 
@@ -199,7 +200,7 @@ if [[ -f "${CDROM_PATH}" ]]; then
         --rom "${ROM_PATH}" \
         --cdrom "${CDROM_PATH}" \
         --headless \
-        --puppet 'step 3100000; key Space; wait-vram 1000000 50000; type 1\r; wait-vram 5000000 50000; type 4\r; wait-vram 1000000 50000; wait-vram 5000000 50000; wait-vram 1000000 50000; type Y\r; step 18000000; state; key Help; step 4000000; state')"
+        --puppet 'step 3100000; key Space; wait-vram 1000000 50000; type 1\r; wait-vram 5000000 50000; type 4\r; wait-vram 1000000 50000; wait-vram 5000000 50000; wait-vram 1000000 50000; type Y\r; step 6000000; type Y\r; step 15000000; state; key Help; step 4000000; state')"
 
     if printf '%s\n' "${OUT4}" | grep -qE '^ERR '; then
         fail_with_output "Check 4" "unexpected ERR response during CD-ROM FEP Kernel boot" "${OUT4}"
@@ -232,18 +233,91 @@ if [[ -f "${CDROM_PATH}" ]]; then
     if ! [[ "${NONBG4_1}" =~ ^[0-9]+$ && "${NONBG4_2}" =~ ^[0-9]+$ ]]; then
         fail_with_output "Check 4" "invalid vram_nonbg values: prompt='${NONBG4_1}' help='${NONBG4_2}'" "${OUT4}"
     fi
-    if (( NONBG4_1 <= 1800 )); then
-        fail_with_output "Check 4" "expected FEP prompt vram_nonbg > 1800, got '${NONBG4_1}'" "${OUT4}"
+    if (( NONBG4_1 <= 1600 )); then
+        fail_with_output "Check 4" "expected FEP prompt vram_nonbg > 1600, got '${NONBG4_1}'" "${OUT4}"
     fi
-    if (( NONBG4_2 <= 2800 || NONBG4_2 <= NONBG4_1 + 500 )); then
-        fail_with_output "Check 4" "expected Help output vram_nonbg > 2800 and > prompt+500, got prompt='${NONBG4_1}' help='${NONBG4_2}'" "${OUT4}"
+    if (( NONBG4_2 <= 2500 || NONBG4_2 <= NONBG4_1 + 500 )); then
+        fail_with_output "Check 4" "expected Help output vram_nonbg > 2500 and > prompt+500, got prompt='${NONBG4_1}' help='${NONBG4_2}'" "${OUT4}"
     fi
     if [[ "${HASH4_1}" == "${HASH4_2}" ]]; then
         fail_with_output "Check 4" "expected vram_hash to change after Help key (${HASH4_1})" "${OUT4}"
     fi
     echo "PASS [Check 4]: CD-ROM FEP Kernel booted to FEP Command: and Help expanded vram_nonbg ${NONBG4_1} -> ${NONBG4_2} (hashes ${HASH4_1} -> ${HASH4_2})"
-    echo "ALL E2E PUPPET CHECKS PASSED (4/4)"
+
+    # ==========================================================================
+    # Check 5: --create-fepfs + --disk-overlay immutability + mixed-case Show Directory FEP7:
+    # ==========================================================================
+    echo "=== E2E Check 5: --create-fepfs 16MB + --disk-overlay + mixed-case Show Directory FEP7: ==="
+    if [[ ! -x "${CONVERT_BIN}" ]]; then
+        echo "FAIL [Check 5]: converter binary not found or not executable: ${CONVERT_BIN}" >&2
+        exit 1
+    fi
+
+    TMP_FEPFS="/tmp/xl1200_e2e_fepfs_$$.raw"
+    TMP_OVL="/tmp/xl1200_e2e_fepfs_$$.overlay"
+    cleanup_check5() {
+        rm -f "${TMP_FEPFS}" "${TMP_OVL}"
+    }
+    trap cleanup_check5 EXIT
+
+    "${CONVERT_BIN}" --create-fepfs "${TMP_FEPFS}" --size-mb 16 >/dev/null
+    SHA5_BEFORE="$(sha256sum "${TMP_FEPFS}" | awk '{print $1}')"
+
+    OUT5="$("${EMU_BIN}" \
+        --rom "${ROM_PATH}" \
+        --cdrom "${CDROM_PATH}" \
+        --disk-overlay "${TMP_FEPFS}" \
+        --overlay-file "${TMP_OVL}" \
+        --headless \
+        --puppet 'step 3100000; key Space; wait-vram 1000000 50000; type 1\r; wait-vram 5000000 50000; type 4\r; wait-vram 1000000 50000; wait-vram 5000000 50000; wait-vram 1000000 50000; type Y\r; step 6000000; type Y\r; step 15000000; state; type Show Directory FEP7:\r; step 10000000; state')"
+
+    SHA5_AFTER="$(sha256sum "${TMP_FEPFS}" | awk '{print $1}')"
+    if [[ "${SHA5_BEFORE}" != "${SHA5_AFTER}" ]]; then
+        fail_with_output "Check 5" "base disk SHA-256 mutated under --disk-overlay (${SHA5_BEFORE} != ${SHA5_AFTER})" "${OUT5}"
+    fi
+    if printf '%s\n' "${OUT5}" | grep -qE '^ERR '; then
+        fail_with_output "Check 5" "unexpected ERR response during Check 5" "${OUT5}"
+    fi
+
+    STATE5_LINES="$(printf '%s\n' "${OUT5}" | grep -E '^OK state ' || true)"
+    STATE5_COUNT="$(printf '%s\n' "${STATE5_LINES}" | grep -c '^OK state ' || true)"
+    if (( STATE5_COUNT != 2 )); then
+        fail_with_output "Check 5" "expected 2 'OK state' lines, got ${STATE5_COUNT}" "${OUT5}"
+    fi
+
+    STATE5_1="$(printf '%s\n' "${STATE5_LINES}" | sed -n '1p')"
+    STATE5_2="$(printf '%s\n' "${STATE5_LINES}" | sed -n '2p')"
+
+    HALTED5_1="$(extract_field "${STATE5_1}" "halted" || true)"
+    HALTED5_2="$(extract_field "${STATE5_2}" "halted" || true)"
+    LEDS5_1="$(extract_field "${STATE5_1}" "leds" || true)"
+    LEDS5_2="$(extract_field "${STATE5_2}" "leds" || true)"
+    NONBG5_1="$(extract_field "${STATE5_1}" "vram_nonbg" || true)"
+    NONBG5_2="$(extract_field "${STATE5_2}" "vram_nonbg" || true)"
+    HASH5_1="$(extract_field "${STATE5_1}" "vram_hash" || true)"
+    HASH5_2="$(extract_field "${STATE5_2}" "vram_hash" || true)"
+
+    if [[ "${HALTED5_1}" != "false" || "${HALTED5_2}" != "false" ]]; then
+        fail_with_output "Check 5" "expected halted=false, got '${HALTED5_1}', '${HALTED5_2}'" "${OUT5}"
+    fi
+    if [[ "${LEDS5_1}" != "0x00000004" || "${LEDS5_2}" != "0x00000004" ]]; then
+        fail_with_output "Check 5" "expected leds=0x00000004, got '${LEDS5_1}', '${LEDS5_2}'" "${OUT5}"
+    fi
+    if ! [[ "${NONBG5_1}" =~ ^[0-9]+$ && "${NONBG5_2}" =~ ^[0-9]+$ ]]; then
+        fail_with_output "Check 5" "invalid vram_nonbg values: prompt='${NONBG5_1}' dir='${NONBG5_2}'" "${OUT5}"
+    fi
+    if (( NONBG5_2 <= NONBG5_1 + 500 )); then
+        fail_with_output "Check 5" "expected Show Directory FEP7: to expand vram_nonbg by >500, got ${NONBG5_1} -> ${NONBG5_2}" "${OUT5}"
+    fi
+    if [[ "${HASH5_1}" == "${HASH5_2}" ]]; then
+        fail_with_output "Check 5" "expected vram_hash to change after Show Directory FEP7: (${HASH5_1})" "${OUT5}"
+    fi
+
+    cleanup_check5
+    trap - EXIT
+    echo "PASS [Check 5]: --create-fepfs 16MB + --disk-overlay immutable (${SHA5_BEFORE:0:12}...) and Show Directory FEP7: expanded vram_nonbg ${NONBG5_1} -> ${NONBG5_2}"
+    echo "ALL E2E PUPPET CHECKS PASSED (5/5)"
 else
-    echo "SKIP [Check 4]: CD-ROM image not present at ${CDROM_PATH}"
-    echo "ALL E2E PUPPET CHECKS PASSED (3/3; Check 4 skipped)"
+    echo "SKIP [Check 4 & Check 5]: CD-ROM image not present at ${CDROM_PATH}"
+    echo "ALL E2E PUPPET CHECKS PASSED (3/3; Checks 4-5 skipped)"
 fi

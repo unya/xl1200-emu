@@ -893,9 +893,10 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
      * plus bit 16 from %merlin-serial-control-register bit <5> (0x20U -> +0x10000
      * byte offset = word 0x4000 in io_sram).
      *
-     * Byte lane within each 32-bit DTP_FIXNUM SRAM word (halfword byte-swapped):
-     *   idx&3 == 0 -> <15:8>, 1 -> <7:0>, 2 -> <31:24>, 3 -> <23:16>,
-     *   i.e., shift = ((byte_addr & 3U) ^ 1U) * 8U.
+     * Byte lane within each 32-bit DTP_FIXNUM SRAM word (standard little-endian
+     * per serial/channels.lisp:426-430):
+     *   idx&3 == 0 -> <7:0>, 1 -> <15:8>, 2 -> <23:16>, 3 -> <31:24>,
+     *   i.e., shift = (byte_addr & 3U) * 8U.
      */
     uint32_t bank_byte_base = ((con->serial_ctrl & SERIAL_CTRL_DMAC_BANK_L) != 0U)
                                   ? UINT32_C(0x10000)
@@ -907,7 +908,7 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
         uint32_t byte_addr = bank_byte_base + (uint32_t)con->dmac_ch_addr[0];
         uint32_t word_idx = byte_addr >> 2;
         if (word_idx < io_sram_words) {
-            uint32_t shift = ((byte_addr & 3U) ^ 1U) * 8U;
+            uint32_t shift = (byte_addr & 3U) * 8U;
             uint32_t ptr = io_sram[word_idx].q.pointer;
             ptr = (ptr & ~(UINT32_C(0xFF) << shift)) | ((uint32_t)byte_val << shift);
             io_sram[word_idx] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, ptr);

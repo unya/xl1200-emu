@@ -23,6 +23,9 @@ typedef struct EmuCliConfig {
     const char *rom_path;
     const char *kernel_path;
     const char *disk_path;
+    const char *disk_rw_path;
+    const char *disk_overlay_path;
+    const char *overlay_file_path;
     const char *cdrom_path;
     const char *dump_pbm_path;
     const char *puppet_inline;
@@ -40,19 +43,22 @@ static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [OPTIONS]\n"
             "Options:\n"
-            "  --rom <path>          Load IFEP Boot PROM image\n"
-            "  --kernel <path>       Load IFEP Kernel image\n"
-            "  --disk <path>         Attach SCSI disk image (target ID 0)\n"
-            "  --cdrom <path>        Attach SCSI CD-ROM ISO image (target ID %u)\n"
-            "  --dump-pbm <path>     Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
-            "  --puppet <commands>   Run semicolon/newline-separated puppet script\n"
-            "  --puppet-file <path>  Run puppet command script from file\n"
-            "  --puppet-stdio        Run interactive line-by-line puppet on stdin/stdout\n"
-            "  --headless            Disable SDL3 console window\n"
-            "  --trace               Enable instruction execution trace\n"
-            "  --steps <count>       Stop after <count> instructions\n"
-            "  --break <hex_vma>     Break at VMA (hex, e.g. 0xF8007162)\n"
-            "  -h, --help            Show this help message\n",
+            "  --rom <path>            Load IFEP Boot PROM image\n"
+            "  --kernel <path>         Load IFEP Kernel image\n"
+            "  --disk <path>           Attach SCSI disk image read-only (target ID 0)\n"
+            "  --disk-rw <path>        Attach SCSI disk image read-write (target ID 0)\n"
+            "  --disk-overlay <path>   Attach SCSI disk image with non-destructive write overlay (target ID 0)\n"
+            "  --overlay-file <path>   Optional persistent sparse delta file paired with --disk-overlay\n"
+            "  --cdrom <path>          Attach SCSI CD-ROM ISO image (target ID %u)\n"
+            "  --dump-pbm <path>       Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
+            "  --puppet <commands>     Run semicolon/newline-separated puppet script\n"
+            "  --puppet-file <path>    Run puppet command script from file\n"
+            "  --puppet-stdio          Run interactive line-by-line puppet on stdin/stdout\n"
+            "  --headless              Disable SDL3 console window\n"
+            "  --trace                 Enable instruction execution trace\n"
+            "  --steps <count>         Stop after <count> instructions\n"
+            "  --break <hex_vma>       Break at VMA (hex, e.g. 0xF8007162)\n"
+            "  -h, --help              Show this help message\n",
             prog, (unsigned)DEFAULT_CDROM_SCSI_ID);
 }
 
@@ -141,6 +147,24 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->disk_path = argv[++i];
+        } else if (strcmp(arg, "--disk-rw") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --disk-rw requires a path\n");
+                return false;
+            }
+            cfg->disk_rw_path = argv[++i];
+        } else if (strcmp(arg, "--disk-overlay") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --disk-overlay requires a path\n");
+                return false;
+            }
+            cfg->disk_overlay_path = argv[++i];
+        } else if (strcmp(arg, "--overlay-file") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --overlay-file requires a path\n");
+                return false;
+            }
+            cfg->overlay_file_path = argv[++i];
         } else if (strcmp(arg, "--cdrom") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --cdrom requires a path\n");
@@ -206,6 +230,18 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                        (cfg->puppet_stdio ? 1 : 0);
     if (puppet_modes > 1) {
         fprintf(stderr, "error: specify at most one of --puppet, --puppet-file, --puppet-stdio\n");
+        return false;
+    }
+
+    int disk_modes = (cfg->disk_path != NULL ? 1 : 0) +
+                     (cfg->disk_rw_path != NULL ? 1 : 0) +
+                     (cfg->disk_overlay_path != NULL ? 1 : 0);
+    if (disk_modes > 1) {
+        fprintf(stderr, "error: specify at most one of --disk, --disk-rw, --disk-overlay\n");
+        return false;
+    }
+    if (cfg->overlay_file_path && !cfg->disk_overlay_path) {
+        fprintf(stderr, "error: --overlay-file requires --disk-overlay\n");
         return false;
     }
 
@@ -878,6 +914,24 @@ int main(int argc, char **argv) {
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to attach SCSI disk '%s' (status %d: %s)\n",
                     cfg.disk_path, (int)st, status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+    } else if (cfg.disk_rw_path) {
+        IvoryStatus st = scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_rw_path, false);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to attach RW SCSI disk '%s' (status %d: %s)\n",
+                    cfg.disk_rw_path, (int)st, status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+    } else if (cfg.disk_overlay_path) {
+        IvoryStatus st = scsi_wd33c93_attach_disk_overlay(&board->scsi, 0U,
+                                                          cfg.disk_overlay_path,
+                                                          cfg.overlay_file_path);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to attach overlay SCSI disk '%s' (status %d: %s)\n",
+                    cfg.disk_overlay_path, (int)st, status_name(st));
             exit_code = 1;
             goto cleanup;
         }

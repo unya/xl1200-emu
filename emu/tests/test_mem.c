@@ -169,8 +169,8 @@ static void test_lifecycle_and_physical_routing(void) {
         ivory_make_word(IVORY_CDR_NEXT, DTP_NIL, IVORY_VMA_EQUALS_PMA_BASE | IVORY_NIL_PMA);
     assert(mem.boot_comm[0x00].raw == nil_word.raw);
     assert(mem.boot_comm[0x01].q.data_type == DTP_FIXNUM && mem.boot_comm[0x01].q.pointer == 0x209U);
-    assert(mem.boot_comm[0x02].q.data_type == DTP_LOCATIVE && mem.boot_comm[0x02].q.pointer == 0xF8008000U);
-    assert(mem.boot_comm[0x03].q.data_type == DTP_FIXNUM && mem.boot_comm[0x03].q.pointer == 0x1000U);
+    assert(mem.boot_comm[0x02].q.data_type == DTP_LOCATIVE && mem.boot_comm[0x02].q.pointer == 0xF8000000U);
+    assert(mem.boot_comm[0x03].q.data_type == DTP_FIXNUM && mem.boot_comm[0x03].q.pointer == 0x0C00U);
     assert(mem.boot_comm[0x04].raw == nil_word.raw);
     assert(mem.boot_comm[0x05].raw == nil_word.raw);
     assert(mem.boot_comm[0x06].raw == nil_word.raw);
@@ -178,7 +178,16 @@ static void test_lifecycle_and_physical_routing(void) {
     assert(mem.boot_comm[0x08].raw == nil_word.raw);
     assert(mem.boot_comm[0x09].raw == nil_word.raw);
     assert(mem.boot_comm[0x0A].q.data_type == DTP_FIXNUM && mem.boot_comm[0x0A].q.pointer == 330U);
-    assert(mem.boot_comm[0x3F].raw == nil_word.raw);
+    assert(mem.boot_comm[0x1F].raw == nil_word.raw);
+
+    /* Verify Merlin Main Board ID ROM (0x07FE0020..0x07FE003F) holds DTP_FIXNUM bytes */
+    assert(mem.boot_comm[0x20].q.data_type == DTP_FIXNUM && mem.boot_comm[0x20].q.pointer == 0xB0U);
+    assert(mem.boot_comm[0x21].q.data_type == DTP_FIXNUM && mem.boot_comm[0x21].q.pointer == 0x04U);
+    assert(mem.boot_comm[0x22].q.data_type == DTP_FIXNUM && mem.boot_comm[0x22].q.pointer == 0x00U);
+    assert(mem.boot_comm[0x23].q.data_type == DTP_FIXNUM && mem.boot_comm[0x23].q.pointer == 0x00U);
+    for (uint32_t i = 0x24U; i < IVORY_BOOT_COMM_AREA_WORDS; i++) {
+        assert(mem.boot_comm[i].q.data_type == DTP_FIXNUM && mem.boot_comm[i].q.pointer == 0U);
+    }
 
     /* Verify BOOT-DATA-AREA at 0x00040940 (+0x2E..+0x38) */
     assert(mem.ram[0x00040940U + 0x2EU].q.data_type == DTP_FIXNUM &&

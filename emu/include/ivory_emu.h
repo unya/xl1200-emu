@@ -141,13 +141,24 @@ void        nvram_mk48t02_write(Mk48t02Nvram *nvram, uint32_t offset, uint32_t v
 #define WD33C93_MAX_TARGETS 8U
 #define WD33C93_FIFO_SIZE   262144U
 
+typedef struct ScsiOverlayEntry {
+    uint64_t lba;
+    uint8_t *data;  /* block_size bytes */
+    uint8_t  state; /* 0=empty, 1=occupied, 2=tombstone */
+} ScsiOverlayEntry;
+
 typedef struct ScsiDiskTarget {
-    FILE    *fp;
-    uint64_t size_bytes;
-    uint32_t block_size;
-    bool     attached;
-    bool     read_only;
-    bool     is_cdrom;
+    FILE             *fp;
+    uint64_t          size_bytes;
+    uint32_t          block_size;
+    bool              attached;
+    bool              read_only;
+    bool              is_cdrom;
+    ScsiOverlayEntry *overlay_table;
+    uint32_t          overlay_cap;
+    uint32_t          overlay_count;
+    FILE             *overlay_fp;
+    bool              overlay_enabled;
 } ScsiDiskTarget;
 
 struct Wd33c93Scsi {
@@ -174,6 +185,14 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
                                      const char *image_path, bool read_only);
 IvoryStatus scsi_wd33c93_attach_cdrom(Wd33c93Scsi *scsi, uint8_t target_id,
                                       const char *image_path);
+/*
+ * Attach a read-only base disk image with a sparse copy-on-write block overlay.
+ * Writes never mutate base_path. If overlay_path != NULL, modified blocks are
+ * loaded from and persisted to overlay_path; if overlay_path == NULL, writes
+ * live in RAM only for the duration of the session.
+ */
+IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_id,
+                                             const char *base_path, const char *overlay_path);
 void        scsi_wd33c93_detach_all(Wd33c93Scsi *scsi);
 uint32_t    scsi_wd33c93_read_port(Wd33c93Scsi *scsi, uint32_t pma);
 void        scsi_wd33c93_write_port(Wd33c93Scsi *scsi, uint32_t pma, uint32_t value);
@@ -271,6 +290,9 @@ struct MerlinBoard {
     uint32_t                  bbus_lock;
     MerlinInterruptControlReg irq_ctrl;
 
+    uint8_t                   io0_id_rom[32];
+    uint32_t                  io0_ctrl_latch;
+
     Wd33c93Scsi               scsi;
     Mk48t02Nvram              nvram;
     Xl1200Console             console;
@@ -280,6 +302,8 @@ void        merlin_init(MerlinBoard *board, bool headless);
 void        merlin_reset(MerlinBoard *board);
 void        merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us);
 bool        merlin_irq_asserted(const MerlinBoard *board);
+bool        merlin_high_prio_irq_asserted(const MerlinBoard *board);
+bool        merlin_low_prio_irq_asserted(const MerlinBoard *board);
 IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out);
 IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val);
 

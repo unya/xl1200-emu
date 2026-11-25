@@ -17,7 +17,7 @@
 #define IVORY_STACK_CACHE_MASK (IVORY_EMU_STACK_CACHE_SIZE - 1U)
 #define IVORY_CANONICAL_NIL_VMA UINT32_C(0xF8041200)
 #define IVORY_CANONICAL_T_VMA   UINT32_C(0xF8041208)
-#define IVORY_DEFAULT_FP_VMA    UINT32_C(0xF8008000)
+#define IVORY_DEFAULT_FP_VMA    UINT32_C(0xF8000000)
 
 static bool cpu_is_in_stack_cache(const IvoryCpu *cpu, uint32_t vma) {
     if ((uint32_t)(vma - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE) {
@@ -151,14 +151,14 @@ void ivory_cpu_reset(IvoryCpu *cpu, uint32_t entry_vma) {
     cpu->scratchpad[IVORY_REG_TOS - 01000] = nil_word;
     cpu->scratchpad[IVORY_REG_EVENT_COUNT - 01000] = zero_fixnum;
     cpu->scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000] =
-        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8009000));
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_DEFAULT_FP_VMA + 0x0C00U);
     cpu->scratchpad[IVORY_REG_CATCH_BLOCK_LIST - 01000] = nil_word;
     cpu->scratchpad[IVORY_REG_CONTROL_STACK_LIMIT - 01000] =
-        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_DEFAULT_FP_VMA + 0x0C00U);
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_DEFAULT_FP_VMA + 0x0A00U);
     cpu->scratchpad[IVORY_REG_CONTROL_STACK_EXTRA_LIMIT - 01000] =
-        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_DEFAULT_FP_VMA + 0x1000U);
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_DEFAULT_FP_VMA + 0x0C00U);
     cpu->scratchpad[IVORY_REG_BINDING_STACK_LIMIT - 01000] =
-        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF800A000));
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_DEFAULT_FP_VMA + 0x1000U);
     cpu->scratchpad[IVORY_REG_PHT_MASK - 01000] = zero_fixnum;
     cpu->scratchpad[IVORY_REG_COUNT_MAP_RELOADS - 01000] = zero_fixnum;
     cpu->scratchpad[IVORY_REG_LIST_CACHE_LENGTH - 01000] = zero_fixnum;
@@ -347,9 +347,14 @@ IvoryStatus ivory_cpu_read_internal_reg(IvoryCpu *cpu, uint16_t reg_no, IvoryWor
     case 0021U: res = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, cpu->fp_coprocessor_present); break;
     case 0022U: res = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U); break;
     case 0023U: {
-        uint32_t pv = cpu->preempt_reg;
-        if (cpu->mem && cpu->mem->board && merlin_irq_asserted(cpu->mem->board)) {
-            pv |= 0x02U;
+        uint32_t pv = cpu->preempt_reg & 0x03U;
+        if (cpu->mem && cpu->mem->board) {
+            if (merlin_low_prio_irq_asserted(cpu->mem->board)) {
+                pv |= 0x04U; /* bit <2>: low-priority sequence break pin */
+            }
+            if (merlin_high_prio_irq_asserted(cpu->mem->board)) {
+                pv |= 0x08U; /* bit <3>: high-priority sequence break pin */
+            }
         }
         res = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, pv);
         break;
@@ -434,7 +439,7 @@ IvoryStatus ivory_cpu_write_internal_reg(IvoryCpu *cpu, uint16_t reg_no, IvoryWo
     case 0016U: cpu->ephemeral_oldspace = (uint32_t)val.q.pointer; break;
     case 0017U: cpu->zone_oldspace = (uint32_t)val.q.pointer; break;
     case 0021U: cpu->fp_coprocessor_present = (uint32_t)val.q.pointer & 1U; break;
-    case 0023U: cpu->preempt_reg = (uint32_t)val.q.pointer & 0x0FU; break;
+    case 0023U: cpu->preempt_reg = (uint32_t)val.q.pointer & 0x03U; break;
     case 0024U: cpu->icache_ctrl = (uint32_t)val.q.pointer; break;
     case 0025U: cpu->prefetcher_ctrl = (uint32_t)val.q.pointer; break;
     case 0026U: cpu->map_cache_ctrl = (uint32_t)val.q.pointer; break;
@@ -953,12 +958,24 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
     /* Record instruction-start SP before any pre-fetch or instruction pre-trap */
     cpu->macro_sp = cpu->sp;
 
-    /* Check asynchronous interrupts / preempt / trace pending before fetch */
+    /* Check asynchronous interrupts / preempt / trace pending before fetch
+     * Priority per I-Machine Spec § 5.5.6-5.5.7 (pp. 290-292):
+     *   1. HIGH_PRIO_SEQ_BREAK (0o5111) when trap_mode <= EXTRA_STACK (1)
+     *   2. LOW_PRIO_SEQ_BREAK  (0o5110) when trap_mode == EMULATOR (0)
+     *   3. PREEMPT_REQUEST     (0o5105) when preempt_pending && trap_mode == EMULATOR (0)
+     *   4. TRACE               (0o5104) when cr.trace_pending
+     */
     if (!cpu->cr.bits.call_started) {
         if (cpu->mem && cpu->mem->board &&
-            merlin_irq_asserted(cpu->mem->board) &&
+            merlin_high_prio_irq_asserted(cpu->mem->board) &&
             cpu->cr.bits.trap_mode <= IVORY_TRAP_MODE_EXTRA_STACK) {
             return ivory_cpu_take_trap(cpu, IVORY_TRAP_HIGH_PRIO_SEQ_BREAK,
+                                       (uint32_t)cpu->pc.q.pointer, 0U, false);
+        }
+        if (cpu->mem && cpu->mem->board &&
+            merlin_low_prio_irq_asserted(cpu->mem->board) &&
+            cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_LOW_PRIO_SEQ_BREAK,
                                        (uint32_t)cpu->pc.q.pointer, 0U, false);
         }
         if ((cpu->preempt_reg & 0x01U) != 0U &&

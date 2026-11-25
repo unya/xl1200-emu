@@ -8,10 +8,13 @@
 
 #include "ivory_emu.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define WD33C93_BLOCK_SIZE_BYTES 1280U
 #define WD33C93_CDROM_BLOCK_SIZE 2048U
+#define SCSI_OVERLAY_HEADER_SIZE 16U
+#define SCSI_OVERLAY_INIT_CAP    256U
 
 /* WD33C93 register indices (merlin-scsi-hardware.lisp:149-164) */
 #define WD_REG_OWN_ID        0x00U
@@ -65,19 +68,244 @@
 #define MERLIN_SCSI_CTRL_DEFAULT          UINT32_C(0xB7)
 
 /* Standard SCSI CDB opcodes & status bytes */
-#define SCSI_OP_TEST_UNIT_READY 0x00U
-#define SCSI_OP_REZERO_UNIT     0x01U
-#define SCSI_OP_REQUEST_SENSE   0x03U
-#define SCSI_OP_READ_6          0x08U
-#define SCSI_OP_WRITE_6         0x0AU
-#define SCSI_OP_INQUIRY         0x12U
-#define SCSI_OP_MODE_SENSE_6    0x1AU
-#define SCSI_OP_READ_CAPACITY   0x25U
-#define SCSI_OP_READ_10         0x28U
-#define SCSI_OP_WRITE_10        0x2AU
+#define SCSI_OP_TEST_UNIT_READY     0x00U
+#define SCSI_OP_REZERO_UNIT         0x01U
+#define SCSI_OP_REQUEST_SENSE       0x03U
+#define SCSI_OP_FORMAT_UNIT         0x04U
+#define SCSI_OP_READ_6              0x08U
+#define SCSI_OP_WRITE_6             0x0AU
+#define SCSI_OP_INQUIRY             0x12U
+#define SCSI_OP_MODE_SELECT_6       0x15U
+#define SCSI_OP_MODE_SENSE_6        0x1AU
+#define SCSI_OP_START_STOP_UNIT     0x1BU
+#define SCSI_OP_PREVENT_ALLOW_REMOV 0x1EU
+#define SCSI_OP_READ_CAPACITY       0x25U
+#define SCSI_OP_READ_10             0x28U
+#define SCSI_OP_WRITE_10            0x2AU
+#define SCSI_OP_WRITE_AND_VERIFY_10 0x2EU
+#define SCSI_OP_VERIFY_10           0x2FU
 
 #define SCSI_STATUS_GOOD            0x00U
 #define SCSI_STATUS_CHECK_CONDITION 0x02U
+
+static uint64_t overlay_hash_lba(uint64_t lba) {
+    uint64_t h = lba * UINT64_C(11400714819323198485);
+    return h ^ (h >> 32);
+}
+
+static void overlay_free(ScsiDiskTarget *t) {
+    if (t == NULL) {
+        return;
+    }
+    if (t->overlay_table != NULL) {
+        for (uint32_t i = 0U; i < t->overlay_cap; i++) {
+            if (t->overlay_table[i].state == 1U && t->overlay_table[i].data != NULL) {
+                free(t->overlay_table[i].data);
+            }
+        }
+        free(t->overlay_table);
+        t->overlay_table = NULL;
+    }
+    if (t->overlay_fp != NULL) {
+        fclose(t->overlay_fp);
+        t->overlay_fp = NULL;
+    }
+    t->overlay_cap = 0U;
+    t->overlay_count = 0U;
+    t->overlay_enabled = false;
+}
+
+static ScsiOverlayEntry *overlay_find(const ScsiDiskTarget *t, uint64_t lba) {
+    if (t == NULL || t->overlay_table == NULL || t->overlay_cap == 0U) {
+        return NULL;
+    }
+    uint32_t mask = t->overlay_cap - 1U;
+    uint32_t slot = (uint32_t)(overlay_hash_lba(lba) & mask);
+    for (uint32_t probe = 0U; probe < t->overlay_cap; probe++) {
+        ScsiOverlayEntry *e = &t->overlay_table[slot];
+        if (e->state == 0U) {
+            return NULL;
+        }
+        if (e->state == 1U && e->lba == lba) {
+            return e;
+        }
+        slot = (slot + 1U) & mask;
+    }
+    return NULL;
+}
+
+static bool overlay_grow(ScsiDiskTarget *t) {
+    uint32_t new_cap = (t->overlay_cap == 0U) ? SCSI_OVERLAY_INIT_CAP : (t->overlay_cap * 2U);
+    ScsiOverlayEntry *new_tbl = (ScsiOverlayEntry *)calloc(new_cap, sizeof(ScsiOverlayEntry));
+    if (new_tbl == NULL) {
+        return false;
+    }
+    uint32_t mask = new_cap - 1U;
+    if (t->overlay_table != NULL) {
+        for (uint32_t i = 0U; i < t->overlay_cap; i++) {
+            if (t->overlay_table[i].state == 1U) {
+                uint32_t slot = (uint32_t)(overlay_hash_lba(t->overlay_table[i].lba) & mask);
+                while (new_tbl[slot].state == 1U) {
+                    slot = (slot + 1U) & mask;
+                }
+                new_tbl[slot] = t->overlay_table[i];
+            }
+        }
+        free(t->overlay_table);
+    }
+    t->overlay_table = new_tbl;
+    t->overlay_cap = new_cap;
+    return true;
+}
+
+static bool overlay_put_mem(ScsiDiskTarget *t, uint64_t lba, const uint8_t *blk, uint32_t blk_sz) {
+    if (t->overlay_cap == 0U || ((t->overlay_count + 1U) * 2U >= t->overlay_cap)) {
+        if (!overlay_grow(t)) {
+            return false;
+        }
+    }
+    uint32_t mask = t->overlay_cap - 1U;
+    uint32_t slot = (uint32_t)(overlay_hash_lba(lba) & mask);
+    for (uint32_t probe = 0U; probe < t->overlay_cap; probe++) {
+        ScsiOverlayEntry *e = &t->overlay_table[slot];
+        if (e->state == 0U || e->state == 2U) {
+            uint8_t *buf = (uint8_t *)malloc(blk_sz);
+            if (buf == NULL) {
+                return false;
+            }
+            memcpy(buf, blk, blk_sz);
+            e->lba = lba;
+            e->data = buf;
+            e->state = 1U;
+            t->overlay_count++;
+            return true;
+        }
+        if (e->state == 1U && e->lba == lba) {
+            memcpy(e->data, blk, blk_sz);
+            return true;
+        }
+        slot = (slot + 1U) & mask;
+    }
+    return false;
+}
+
+static void put_le32(uint8_t dst[4], uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFU);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFU);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFU);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static uint32_t get_le32(const uint8_t src[4]) {
+    return (uint32_t)src[0] |
+           ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) |
+           ((uint32_t)src[3] << 24);
+}
+
+static void put_le64(uint8_t dst[8], uint64_t v) {
+    for (uint32_t i = 0U; i < 8U; i++) {
+        dst[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
+    }
+}
+
+static uint64_t get_le64(const uint8_t src[8]) {
+    uint64_t v = 0U;
+    for (uint32_t i = 0U; i < 8U; i++) {
+        v |= ((uint64_t)src[i]) << (i * 8U);
+    }
+    return v;
+}
+
+static bool overlay_write_block(ScsiDiskTarget *t, uint64_t lba, const uint8_t *blk, uint32_t blk_sz) {
+    if (!overlay_put_mem(t, lba, blk, blk_sz)) {
+        return false;
+    }
+    if (t->overlay_fp != NULL) {
+        uint8_t lba_le[8];
+        put_le64(lba_le, lba);
+        if (fseek(t->overlay_fp, 0L, SEEK_END) != 0 ||
+            fwrite(lba_le, 1U, 8U, t->overlay_fp) != 8U ||
+            fwrite(blk, 1U, blk_sz, t->overlay_fp) != blk_sz) {
+            return false;
+        }
+        fflush(t->overlay_fp);
+    }
+    return true;
+}
+
+static bool target_read_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_bytes,
+                              uint32_t blk_sz, uint8_t *dst) {
+    if (!t->overlay_enabled) {
+        uint64_t byte_off = lba * (uint64_t)blk_sz;
+        return (fseek(t->fp, (long)byte_off, SEEK_SET) == 0) &&
+               (fread(dst, 1U, total_bytes, t->fp) == total_bytes);
+    }
+
+    uint32_t done = 0U;
+    uint64_t cur_lba = lba;
+    while (done < total_bytes) {
+        uint32_t chunk = total_bytes - done;
+        if (chunk > blk_sz) {
+            chunk = blk_sz;
+        }
+        ScsiOverlayEntry *e = overlay_find(t, cur_lba);
+        if (e != NULL) {
+            memcpy(dst + done, e->data, chunk);
+        } else {
+            uint64_t byte_off = cur_lba * (uint64_t)blk_sz;
+            if (fseek(t->fp, (long)byte_off, SEEK_SET) != 0 ||
+                fread(dst + done, 1U, chunk, t->fp) != chunk) {
+                return false;
+            }
+        }
+        done += chunk;
+        cur_lba++;
+    }
+    return true;
+}
+
+static bool target_write_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_bytes,
+                               uint32_t blk_sz, const uint8_t *src) {
+    if (!t->overlay_enabled) {
+        uint64_t byte_off = lba * (uint64_t)blk_sz;
+        if (fseek(t->fp, (long)byte_off, SEEK_SET) != 0 ||
+            fwrite(src, 1U, total_bytes, t->fp) != total_bytes) {
+            return false;
+        }
+        fflush(t->fp);
+        return true;
+    }
+
+    uint32_t done = 0U;
+    uint64_t cur_lba = lba;
+    while (done < total_bytes) {
+        uint32_t chunk = total_bytes - done;
+        if (chunk >= blk_sz) {
+            if (!overlay_write_block(t, cur_lba, src + done, blk_sz)) {
+                return false;
+            }
+            done += blk_sz;
+        } else {
+            uint8_t *tmp = (uint8_t *)malloc(blk_sz);
+            if (tmp == NULL) {
+                return false;
+            }
+            bool ok = target_read_bytes(t, cur_lba, blk_sz, blk_sz, tmp);
+            if (ok) {
+                memcpy(tmp, src + done, chunk);
+                ok = overlay_write_block(t, cur_lba, tmp, blk_sz);
+            }
+            free(tmp);
+            if (!ok) {
+                return false;
+            }
+            done += chunk;
+        }
+        cur_lba++;
+    }
+    return true;
+}
 
 static uint32_t wd_get_xfer_count(const Wd33c93Scsi *scsi) {
     return ((uint32_t)scsi->regs[WD_REG_XFER_CNT_2] << 16) |
@@ -115,9 +343,38 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
     switch (op) {
     case SCSI_OP_TEST_UNIT_READY:
     case SCSI_OP_REZERO_UNIT:
+    case SCSI_OP_START_STOP_UNIT:
+    case SCSI_OP_PREVENT_ALLOW_REMOV:
         scsi->fifo_pos = 0U;
         scsi->fifo_len = 0U;
         break;
+
+    case SCSI_OP_FORMAT_UNIT:
+        if (target->read_only && !target->overlay_enabled) {
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+        }
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        wd_set_xfer_count(scsi, 0U);
+        break;
+
+    case SCSI_OP_MODE_SELECT_6: {
+        uint32_t param_len = cdb[4];
+        if (xfer_req > 0U && xfer_req < param_len) {
+            param_len = xfer_req;
+        }
+        if (param_len > WD33C93_FIFO_SIZE) {
+            param_len = WD33C93_FIFO_SIZE;
+        }
+        if (dma_enabled && dma_transmit && scsi->fifo_len == 0U && param_len > 0U) {
+            scsi->dma_pending = true;
+            return;
+        }
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        wd_set_xfer_count(scsi, (xfer_req > param_len) ? (xfer_req - param_len) : 0U);
+        break;
+    }
 
     case SCSI_OP_REQUEST_SENSE: {
         uint32_t len = cdb[4];
@@ -175,7 +432,7 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
         uint8_t mode[12];
         mode[0]  = 0x0BU; /* Mode data length = 11 bytes following */
         mode[1]  = 0x00U; /* Medium type */
-        mode[2]  = target->read_only ? 0x80U : 0x00U; /* WP bit */
+        mode[2]  = (target->read_only && !target->overlay_enabled) ? 0x80U : 0x00U; /* WP bit */
         mode[3]  = 0x08U; /* Block descriptor length = 8 bytes */
         mode[4]  = 0x00U; /* Density code */
         mode[5]  = (uint8_t)((desc_blocks >> 16) & 0xFFU);
@@ -256,22 +513,15 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
             scsi->fifo_len = 0U;
             scsi_status = SCSI_STATUS_CHECK_CONDITION;
         } else if (total_bytes > 0U) {
-            if (fseek(target->fp, (long)byte_off, SEEK_SET) != 0) {
+            if (!target_read_bytes(target, lba, (uint32_t)total_bytes, blk_sz, scsi->fifo)) {
                 scsi->fifo_pos = 0U;
                 scsi->fifo_len = 0U;
                 scsi_status = SCSI_STATUS_CHECK_CONDITION;
             } else {
-                size_t got = fread(scsi->fifo, 1U, (size_t)total_bytes, target->fp);
-                if (got != (size_t)total_bytes) {
-                    scsi->fifo_pos = 0U;
-                    scsi->fifo_len = 0U;
-                    scsi_status = SCSI_STATUS_CHECK_CONDITION;
-                } else {
-                    uint32_t done = (uint32_t)got;
-                    scsi->fifo_pos = 0U;
-                    scsi->fifo_len = done;
-                    wd_set_xfer_count(scsi, (xfer_req > done) ? (xfer_req - done) : 0U);
-                }
+                uint32_t done = (uint32_t)total_bytes;
+                scsi->fifo_pos = 0U;
+                scsi->fifo_len = done;
+                wd_set_xfer_count(scsi, (xfer_req > done) ? (xfer_req - done) : 0U);
             }
         } else {
             scsi->fifo_pos = 0U;
@@ -281,7 +531,8 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
     }
 
     case SCSI_OP_WRITE_6:
-    case SCSI_OP_WRITE_10: {
+    case SCSI_OP_WRITE_10:
+    case SCSI_OP_WRITE_AND_VERIFY_10: {
         uint32_t blk_sz = target->block_size ? target->block_size : WD33C93_BLOCK_SIZE_BYTES;
         uint64_t lba = 0U;
         uint32_t blocks = 0U;
@@ -309,7 +560,7 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
         }
 
         if (dma_enabled && dma_transmit && scsi->fifo_len == 0U && total_bytes > 0U &&
-            !target->read_only && target->fp != NULL &&
+            (!target->read_only || target->overlay_enabled) && target->fp != NULL &&
             byte_off <= target->size_bytes &&
             total_bytes <= (target->size_bytes - byte_off)) {
             /* Wait for scsi_wd33c93_service_dma() to pull write payload from io_sram */
@@ -317,22 +568,38 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
             return;
         }
 
-        if (target->read_only || target->fp == NULL ||
+        if ((target->read_only && !target->overlay_enabled) || target->fp == NULL ||
             byte_off > target->size_bytes ||
             total_bytes > (target->size_bytes - byte_off) ||
             total_bytes > (uint64_t)scsi->fifo_len) {
             scsi_status = SCSI_STATUS_CHECK_CONDITION;
         } else if (total_bytes > 0U) {
-            if (fseek(target->fp, (long)byte_off, SEEK_SET) != 0 ||
-                fwrite(scsi->fifo, 1U, (size_t)total_bytes, target->fp) != (size_t)total_bytes) {
+            if (!target_write_bytes(target, lba, (uint32_t)total_bytes, blk_sz, scsi->fifo)) {
                 scsi_status = SCSI_STATUS_CHECK_CONDITION;
             } else {
-                fflush(target->fp);
                 uint32_t done = (uint32_t)total_bytes;
                 scsi->fifo_pos = 0U;
                 scsi->fifo_len = 0U;
                 wd_set_xfer_count(scsi, (xfer_req > done) ? (xfer_req - done) : 0U);
             }
+        }
+        break;
+    }
+
+    case SCSI_OP_VERIFY_10: {
+        uint32_t blk_sz = target->block_size ? target->block_size : WD33C93_BLOCK_SIZE_BYTES;
+        uint64_t lba = ((uint64_t)cdb[2] << 24) |
+                       ((uint64_t)cdb[3] << 16) |
+                       ((uint64_t)cdb[4] << 8)  |
+                       (uint64_t)cdb[5];
+        uint32_t blocks = ((uint32_t)cdb[7] << 8) | (uint32_t)cdb[8];
+        uint64_t byte_off = lba * (uint64_t)blk_sz;
+        uint64_t total_bytes = (uint64_t)blocks * (uint64_t)blk_sz;
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = 0U;
+        if (target->fp == NULL || byte_off > target->size_bytes ||
+            total_bytes > (target->size_bytes - byte_off)) {
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
         }
         break;
     }
@@ -455,6 +722,7 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
     }
 
     ScsiDiskTarget *t = &scsi->targets[target_id];
+    overlay_free(t);
     if (t->fp != NULL) {
         fclose(t->fp);
         t->fp = NULL;
@@ -499,12 +767,121 @@ IvoryStatus scsi_wd33c93_attach_cdrom(Wd33c93Scsi *scsi, uint8_t target_id,
     return IVORY_OK;
 }
 
+IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_id,
+                                             const char *base_path, const char *overlay_path) {
+    IvoryStatus st = scsi_wd33c93_attach_disk(scsi, target_id, base_path, true);
+    if (st != IVORY_OK) {
+        return st;
+    }
+
+    ScsiDiskTarget *t = &scsi->targets[target_id];
+    t->read_only = false;
+    t->overlay_enabled = true;
+
+    if (overlay_path == NULL) {
+        return IVORY_OK;
+    }
+
+    static const uint8_t magic[8] = { 'I', 'V', 'O', 'V', 'L', '0', '0', '1' };
+    FILE *ofp = fopen(overlay_path, "r+b");
+    bool need_header = false;
+    if (ofp == NULL) {
+        ofp = fopen(overlay_path, "w+b");
+        if (ofp == NULL) {
+            overlay_free(t);
+            fclose(t->fp);
+            memset(t, 0, sizeof(*t));
+            return IVORY_ERR_IO;
+        }
+        need_header = true;
+    } else {
+        if (fseek(ofp, 0L, SEEK_END) != 0) {
+            fclose(ofp);
+            overlay_free(t);
+            fclose(t->fp);
+            memset(t, 0, sizeof(*t));
+            return IVORY_ERR_IO;
+        }
+        long osz = ftell(ofp);
+        rewind(ofp);
+        if (osz == 0L) {
+            need_header = true;
+        } else if (osz < (long)SCSI_OVERLAY_HEADER_SIZE) {
+            fclose(ofp);
+            overlay_free(t);
+            fclose(t->fp);
+            memset(t, 0, sizeof(*t));
+            return IVORY_ERR_BAD_FORMAT;
+        } else {
+            uint8_t hdr[SCSI_OVERLAY_HEADER_SIZE];
+            if (fread(hdr, 1U, SCSI_OVERLAY_HEADER_SIZE, ofp) != SCSI_OVERLAY_HEADER_SIZE ||
+                memcmp(hdr, magic, 8U) != 0 ||
+                get_le32(&hdr[8]) != t->block_size) {
+                fclose(ofp);
+                overlay_free(t);
+                fclose(t->fp);
+                memset(t, 0, sizeof(*t));
+                return IVORY_ERR_BAD_FORMAT;
+            }
+            uint8_t *blk_buf = (uint8_t *)malloc(t->block_size);
+            if (blk_buf == NULL) {
+                fclose(ofp);
+                overlay_free(t);
+                fclose(t->fp);
+                memset(t, 0, sizeof(*t));
+                return IVORY_ERR_OOM;
+            }
+            uint8_t lba_le[8];
+            while (fread(lba_le, 1U, 8U, ofp) == 8U) {
+                if (fread(blk_buf, 1U, t->block_size, ofp) != t->block_size) {
+                    break;
+                }
+                if (!overlay_put_mem(t, get_le64(lba_le), blk_buf, t->block_size)) {
+                    free(blk_buf);
+                    fclose(ofp);
+                    overlay_free(t);
+                    fclose(t->fp);
+                    memset(t, 0, sizeof(*t));
+                    return IVORY_ERR_OOM;
+                }
+            }
+            free(blk_buf);
+            if (fseek(ofp, 0L, SEEK_END) != 0) {
+                fclose(ofp);
+                overlay_free(t);
+                fclose(t->fp);
+                memset(t, 0, sizeof(*t));
+                return IVORY_ERR_IO;
+            }
+        }
+    }
+
+    if (need_header) {
+        uint8_t hdr[SCSI_OVERLAY_HEADER_SIZE];
+        memcpy(hdr, magic, 8U);
+        put_le32(&hdr[8], t->block_size);
+        put_le32(&hdr[12], 0U);
+        if (fwrite(hdr, 1U, SCSI_OVERLAY_HEADER_SIZE, ofp) != SCSI_OVERLAY_HEADER_SIZE) {
+            fclose(ofp);
+            overlay_free(t);
+            fclose(t->fp);
+            memset(t, 0, sizeof(*t));
+            return IVORY_ERR_IO;
+        }
+        fflush(ofp);
+    }
+
+    t->overlay_fp = ofp;
+    return IVORY_OK;
+}
+
 void scsi_wd33c93_detach_all(Wd33c93Scsi *scsi) {
     if (scsi == NULL) {
         return;
     }
 
     for (uint32_t i = 0U; i < WD33C93_MAX_TARGETS; i++) {
+        overlay_free(&scsi->targets[i]);
         if (scsi->targets[i].fp != NULL) {
             fclose(scsi->targets[i].fp);
         }
@@ -706,14 +1083,19 @@ void scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint32_t io
         const uint8_t *cdb = &scsi->regs[WD_REG_CDB0];
         uint8_t op = cdb[0];
         uint32_t blk_sz = target->block_size ? target->block_size : WD33C93_BLOCK_SIZE_BYTES;
-        uint32_t blocks = 0U;
-        if (op == SCSI_OP_WRITE_6) {
-            blocks = (cdb[4] == 0U) ? 256U : (uint32_t)cdb[4];
-        } else if (op == SCSI_OP_WRITE_10) {
-            blocks = ((uint32_t)cdb[7] << 8) | (uint32_t)cdb[8];
+        uint64_t total_bytes = 0U;
+        if (op == SCSI_OP_MODE_SELECT_6) {
+            total_bytes = cdb[4];
+        } else {
+            uint32_t blocks = 0U;
+            if (op == SCSI_OP_WRITE_6) {
+                blocks = (cdb[4] == 0U) ? 256U : (uint32_t)cdb[4];
+            } else if (op == SCSI_OP_WRITE_10 || op == SCSI_OP_WRITE_AND_VERIFY_10) {
+                blocks = ((uint32_t)cdb[7] << 8) | (uint32_t)cdb[8];
+            }
+            total_bytes = (uint64_t)blocks * (uint64_t)blk_sz;
         }
         uint32_t xfer_req = wd_get_xfer_count(scsi);
-        uint64_t total_bytes = (uint64_t)blocks * (uint64_t)blk_sz;
         if (xfer_req > 0U && (uint64_t)xfer_req < total_bytes) {
             total_bytes = xfer_req;
         }

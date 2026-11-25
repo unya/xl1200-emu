@@ -293,28 +293,49 @@ static void test_slb_ascii_named_keys_and_dma(void) {
 
     /*
      * Push Space (0o14 = 0x0C): 4 wire bytes [0xC0, 0x0C, 0xD0, 0x0C].
-     * Halfword byte-swap lane shift = ((idx & 3) ^ 1) * 8:
-     *   idx 0 (0xC0) -> <15:8>, idx 1 (0x0C) -> <7:0>,
-     *   idx 2 (0xD0) -> <31:24>, idx 3 (0x0C) -> <23:16>  =>  0xD00CC00C!
+     * Standard little-endian lane shift = (idx & 3) * 8 (channels.lisp:426-430):
+     *   idx 0 (0xC0) -> <7:0>, idx 1 (0x0C) -> <15:8>,
+     *   idx 2 (0xD0) -> <23:16>, idx 3 (0x0C) -> <31:24>  =>  0x0CD00CC0!
      */
     assert(console_hw_push_named_key(&con, "Space", true, true));
     console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
 
     assert(io_sram[0x4000U].q.data_type == DTP_FIXNUM);
     assert(io_sram[0x4000U].q.cdr_code == IVORY_CDR_NEXT);
-    assert(io_sram[0x4000U].q.pointer == UINT32_C(0xD00CC00C));
+    assert(io_sram[0x4000U].q.pointer == UINT32_C(0x0CD00CC0));
     /* Auto-init reloads base addr (0x0000) and base count (0x0003) on TC! */
     assert(con.dmac_ch_addr[0] == 0x0000U);
     assert(con.dmac_ch_count[0] == 0x0003U);
     assert((con.dmac_mask & 0x01U) == 0U);
     assert(con.irq_pending);
 
-    /* Push 1-byte mouse move (+1, 0 -> 0x94): wraps cleanly to byte 0 (<15:8>), hw_idx = 1. */
+    /* Push 1-byte mouse move (+1, 0 -> 0x94): wraps cleanly to byte 0 (<7:0>), hw_idx = 1. */
     console_hw_push_mouse(&con, 1, 0, 0U);
     console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
-    assert(io_sram[0x4000U].q.pointer == UINT32_C(0xD00C940C));
+    assert(io_sram[0x4000U].q.pointer == UINT32_C(0x0CD00C94));
     assert(con.dmac_ch_addr[0] == 0x0001U);
     assert(con.dmac_ch_count[0] == 0x0002U);
+
+    /*
+     * Shifted ASCII 'H' (Shift=0o30=0x18, H=0o43=0x23) over 8-byte auto-init ring:
+     * Wire stream must land in exact LE order without byte-pair swapping:
+     *   word 0 (bytes 0..3): [0xC0, 0x18, 0xC0, 0x23] => 0x23C018C0
+     *   word 1 (bytes 4..7): [0xD0, 0x23, 0xD0, 0x18] => 0x18D023D0
+     */
+    io_sram[0x4000U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    io_sram[0x4001U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x00U, 0x00U);
+    polled_dmac_write(&con, 0x00U, 0x00U);
+    polled_dmac_write(&con, 0x0CU, 0x00U);
+    polled_dmac_write(&con, 0x01U, 0x07U);
+    polled_dmac_write(&con, 0x01U, 0x00U);
+    assert(console_hw_push_ascii(&con, 'H'));
+    console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(io_sram[0x4000U].q.pointer == UINT32_C(0x23C018C0));
+    assert(io_sram[0x4001U].q.pointer == UINT32_C(0x18D023D0));
+    assert(con.dmac_ch_addr[0] == 0x0000U);
+    assert(con.dmac_ch_count[0] == 0x0007U);
 
     free(io_sram);
     printf("PASS: test_slb_ascii_named_keys_and_dma\n");

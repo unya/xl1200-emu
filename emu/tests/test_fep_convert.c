@@ -1,0 +1,244 @@
+/*
+ * test_fep_convert.c — Unit tests for ivory-fep-convert (MacIvory -> XL1200 FEPFS & blank disk)
+ */
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int fep_create_blank_disk(const char *out_path, uint64_t size_mb);
+extern int fep_create_initial_fepfs(const char *out_path, uint64_t size_mb);
+extern int fep_convert_macivory_to_xl1200(const char *in_path, const char *out_path);
+
+#define PAGE_BYTES 1280U
+
+static void write_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFFU);
+    p[1] = (uint8_t)((v >> 16) & 0xFFU);
+    p[2] = (uint8_t)((v >> 8) & 0xFFU);
+    p[3] = (uint8_t)(v & 0xFFU);
+}
+
+static uint32_t read_le32(const uint8_t *p) {
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void test_macivory_conversion(void) {
+    const char *in_path = "/tmp/test_fep_convert_in.raw";
+    const char *out_path = "/tmp/test_fep_convert_out.raw";
+    const uint32_t cyl = 10U;
+    const uint32_t heads = 1U;
+    const uint32_t ppt = 8U;
+    const uint32_t total_pages = cyl * heads * ppt; /* 80 pages */
+    const uint32_t prefix = 0x400U;
+    const uint32_t trailer = 0x200U;
+
+    size_t in_size = (size_t)prefix + (size_t)total_pages * PAGE_BYTES + (size_t)trailer;
+    uint8_t *in_buf = (uint8_t *)calloc(1U, in_size);
+    assert(in_buf != NULL);
+
+    /* Pages 0..12 remain zeroed, pages 13..63 contain big-endian "LBAL" label */
+    uint8_t labl_be[PAGE_BYTES];
+    memset(labl_be, 0, sizeof(labl_be));
+    labl_be[0] = 'L';
+    labl_be[1] = 'B';
+    labl_be[2] = 'A';
+    labl_be[3] = 'L';
+    write_be32(&labl_be[5U * 4U], cyl);
+    write_be32(&labl_be[6U * 4U], heads);
+    write_be32(&labl_be[7U * 4U], ppt);
+    write_be32(&labl_be[53U * 4U], 0x180001C5U); /* fep_dpn marker */
+
+    for (uint32_t pg = 13U; pg < 64U; pg++) {
+        memcpy(in_buf + prefix + (size_t)pg * PAGE_BYTES, labl_be, PAGE_BYTES);
+    }
+
+    /* Page 64 ("FEPD" stored big-endian as "DPEF") + known word pattern */
+    uint8_t *pg64 = in_buf + prefix + (size_t)64U * PAGE_BYTES;
+    pg64[0] = 'D';
+    pg64[1] = 'P';
+    pg64[2] = 'E';
+    pg64[3] = 'F';
+    write_be32(pg64 + 4U, 0x12345678U);
+
+    /* Last page (79) sentinel "cJIH" -> "HIJc" */
+    uint8_t *pg79 = in_buf + prefix + (size_t)(total_pages - 1U) * PAGE_BYTES;
+    pg79[0] = 'c';
+    pg79[1] = 'J';
+    pg79[2] = 'I';
+    pg79[3] = 'H';
+
+    FILE *fp = fopen(in_path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(in_buf, 1U, in_size, fp) == in_size);
+    assert(fclose(fp) == 0);
+    free(in_buf);
+
+    assert(fep_convert_macivory_to_xl1200(in_path, out_path) == 0);
+
+    FILE *out = fopen(out_path, "rb");
+    assert(out != NULL);
+    assert(fseeko(out, 0, SEEK_END) == 0);
+    off_t out_sz = ftello(out);
+    assert(out_sz == (off_t)((size_t)total_pages * PAGE_BYTES));
+    rewind(out);
+
+    uint8_t page[PAGE_BYTES];
+    /* Verify pages 0..63 all contain native LE "LABL" and LE geometry */
+    for (uint32_t pg = 0U; pg < 64U; pg++) {
+        assert(fread(page, 1U, PAGE_BYTES, out) == PAGE_BYTES);
+        assert(memcmp(page, "LABL", 4U) == 0);
+        assert(read_le32(&page[5U * 4U]) == cyl);
+        assert(read_le32(&page[6U * 4U]) == heads);
+        assert(read_le32(&page[7U * 4U]) == ppt);
+        assert(read_le32(&page[53U * 4U]) == 0x180001C5U);
+    }
+
+    /* Verify page 64 converted "DPEF" -> "FEPD" and 0x12345678 BE -> LE */
+    assert(fread(page, 1U, PAGE_BYTES, out) == PAGE_BYTES);
+    assert(memcmp(page, "FEPD", 4U) == 0);
+    assert(read_le32(&page[4U]) == 0x12345678U);
+
+    /* Verify last page 79 converted "cJIH" -> "HIJc" */
+    assert(fseeko(out, (off_t)((size_t)(total_pages - 1U) * PAGE_BYTES), SEEK_SET) == 0);
+    assert(fread(page, 1U, PAGE_BYTES, out) == PAGE_BYTES);
+    assert(memcmp(page, "HIJc", 4U) == 0);
+
+    assert(fclose(out) == 0);
+    (void)remove(in_path);
+    (void)remove(out_path);
+    printf("PASS: test_macivory_conversion\n");
+}
+
+static void test_create_blank_disk(void) {
+    const char *blank_path = "/tmp/test_fep_blank_1mb.raw";
+    assert(fep_create_blank_disk(blank_path, 1U) == 0);
+
+    FILE *fp = fopen(blank_path, "rb");
+    assert(fp != NULL);
+    assert(fseeko(fp, 0, SEEK_END) == 0);
+    off_t sz = ftello(fp);
+    /* floor(1048576 / 1280) = 819 pages = 1,048,320 bytes */
+    assert(sz == (off_t)(819U * PAGE_BYTES));
+    assert((sz % PAGE_BYTES) == 0);
+
+    rewind(fp);
+    uint8_t first[PAGE_BYTES];
+    assert(fread(first, 1U, PAGE_BYTES, fp) == PAGE_BYTES);
+    for (size_t i = 0U; i < PAGE_BYTES; i++) {
+        assert(first[i] == 0U);
+    }
+    assert(fclose(fp) == 0);
+    (void)remove(blank_path);
+    printf("PASS: test_create_blank_disk\n");
+}
+
+static void test_create_initial_fepfs(void) {
+    const char *fepfs_path = "/tmp/test_fep_init_4mb.raw";
+    assert(fep_create_initial_fepfs(fepfs_path, 4U) == 0);
+
+    FILE *fp = fopen(fepfs_path, "rb");
+    assert(fp != NULL);
+    assert(fseeko(fp, 0, SEEK_END) == 0);
+    off_t sz = ftello(fp);
+    /* floor(4 MiB / 1280) = 3276, aligned down to multiple of 16 = 3264 pages */
+    const uint32_t expected_pages = 3264U;
+    assert(sz == (off_t)((uint64_t)expected_pages * PAGE_BYTES));
+    rewind(fp);
+
+    uint8_t blk[PAGE_BYTES];
+    uint32_t root_hdr = 0U;
+    uint32_t diag_hdr = 0U;
+
+    /* Verify all 64 redundant LABL blocks in native XL1200 LE order */
+    for (uint32_t i = 0U; i < 64U; i++) {
+        assert(fread(blk, 1U, PAGE_BYTES, fp) == PAGE_BYTES);
+        assert(memcmp(blk, "LABL", 4U) == 0);
+        assert(read_le32(blk + 1U * 4U) == 2U); /* header_version = 2 */
+        assert(read_le32(blk + 2U * 4U) == 1U); /* npages = 1 */
+        assert(read_le32(blk + 5U * 4U) * read_le32(blk + 6U * 4U) * read_le32(blk + 7U * 4U)
+               == expected_pages);
+        if (i == 0U) {
+            root_hdr = read_le32(blk + 48U * 4U);
+            diag_hdr = read_le32(blk + 52U * 4U);
+        } else {
+            assert(read_le32(blk + 48U * 4U) == root_hdr);
+            assert(read_le32(blk + 52U * 4U) == diag_hdr);
+        }
+        assert(read_le32(blk + 53U * 4U) == 0U); /* fep_dpn = 0 */
+    }
+
+    /* Block 64: FEPD root directory with 6 bootstrap entries */
+    assert(fread(blk, 1U, PAGE_BYTES, fp) == PAGE_BYTES);
+    assert(memcmp(blk, "FEPD", 4U) == 0);
+    assert(read_le32(blk + 1U * 4U) == 1U);  /* header_version = 1 */
+    assert(read_le32(blk + 13U * 4U) == 6U); /* 6 bootstrap entries */
+
+    static const char *const names[6] = {
+        "ROOT-DIRECTORY", "DISK-LABEL", "BAD-BLOCKS",
+        "FREE-PAGES", "SEQUENCE-NUMBER", "DIAGNOSTIC"
+    };
+    static const char *const types[6] = {
+        "DIR", "FEP", "FEP", "FEP", "FEP", "FEP"
+    };
+    uint32_t hdr_dpns[6];
+    for (uint32_t e = 0U; e < 6U; e++) {
+        const uint8_t *ent = blk + 56U + (size_t)e * 44U;
+        assert(strcmp((const char *)ent, names[e]) == 0);
+        assert(strcmp((const char *)(ent + 32U), types[e]) == 0);
+        assert(read_le32(ent + 36U) == 1U); /* version = 1 */
+        hdr_dpns[e] = read_le32(ent + 40U);
+    }
+    assert(hdr_dpns[0] == root_hdr);
+    assert(hdr_dpns[5] == diag_hdr);
+
+    /* Verify all 6 FEPF headers */
+    for (uint32_t e = 0U; e < 6U; e++) {
+        assert(fseeko(fp, (off_t)((uint64_t)hdr_dpns[e] * PAGE_BYTES), SEEK_SET) == 0);
+        assert(fread(blk, 1U, PAGE_BYTES, fp) == PAGE_BYTES);
+        assert(memcmp(blk, "FEPF", 4U) == 0);
+        assert(read_le32(blk + 1U * 4U) == 1U); /* header_version = 1 */
+        assert(strcmp((const char *)(blk + 16U * 4U), names[e]) == 0);
+        assert(strcmp((const char *)(blk + 7U * 4U), types[e]) == 0);
+    }
+
+    /* Verify FREE-PAGES bitmap has bit 0 allocated and bit 200 free, bit >= expected_pages set */
+    assert(fseeko(fp, (off_t)(129ULL * PAGE_BYTES), SEEK_SET) == 0);
+    assert(fread(blk, 1U, PAGE_BYTES, fp) == PAGE_BYTES);
+    assert((read_le32(blk + 0U) & 1U) == 1U);             /* block 0 allocated */
+    assert(((read_le32(blk + (200U / 32U) * 4U) >> (200U % 32U)) & 1U) == 0U); /* block 200 free */
+    assert(((read_le32(blk + (expected_pages / 32U) * 4U) >> (expected_pages % 32U)) & 1U) == 1U);
+
+    /* Verify SEQUENCE-NUMBER block (block 130) has all 320 words == 8 */
+    assert(fseeko(fp, (off_t)(130ULL * PAGE_BYTES), SEEK_SET) == 0);
+    assert(fread(blk, 1U, PAGE_BYTES, fp) == PAGE_BYTES);
+    for (uint32_t w = 0U; w < 320U; w++) {
+        assert(read_le32(blk + (size_t)w * 4U) == 8U);
+    }
+
+    assert(fclose(fp) == 0);
+    (void)remove(fepfs_path);
+    printf("PASS: test_create_initial_fepfs\n");
+}
+
+static void test_error_cases(void) {
+    assert(fep_convert_macivory_to_xl1200("/tmp/same.raw", "/tmp/same.raw") != 0);
+    assert(fep_create_blank_disk("/tmp/bad.raw", 0U) != 0);
+    assert(fep_create_initial_fepfs("/tmp/bad.raw", 0U) != 0);
+    assert(fep_convert_macivory_to_xl1200("/tmp/nonexistent_fep_in.raw", "/tmp/bad_out.raw") != 0);
+    printf("PASS: test_error_cases\n");
+}
+
+int main(void) {
+    test_macivory_conversion();
+    test_create_blank_disk();
+    test_create_initial_fepfs();
+    test_error_cases();
+    printf("ALL FEP CONVERT TESTS PASSED\n");
+    return 0;
+}

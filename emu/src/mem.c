@@ -209,19 +209,34 @@ void ivory_boot_comm_init_xl1200(IvoryMem *mem) {
         ivory_make_word(IVORY_CDR_NEXT, DTP_NIL, IVORY_VMA_EQUALS_PMA_BASE | IVORY_NIL_PMA);
 
     /*
-     * Stage-0 XL1200 Boot Communication Area (0xFFFE0000..0xFFFE003F, sysdf1.lisp:155-167).
+     * Stage-0 XL1200 Boot Communication Area (0xFFFE0000..0xFFFE001F, sysdf1.lisp:155-167).
      * Initialize unused standalone slots (including 0xFFFE0000 *BOOT-EMB-COMMUNICATION-AREA*,
      * 0xFFFE0004..0xFFFE0006, 0xFFFE0008..0xFFFE0009) to canonical DTP_NIL (0xF8041200)
      * so standalone XL1200 reads NIL instead of trapping on unbound DTP_NULL.
      */
-    for (uint32_t i = 0U; i < IVORY_BOOT_COMM_AREA_WORDS; i++) {
+    for (uint32_t i = 0U; i < 0x20U; i++) {
         mem->boot_comm[i] = nil_word;
     }
     mem->boot_comm[0x01] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x209));
-    mem->boot_comm[0x02] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8008000));
-    mem->boot_comm[0x03] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x1000));
+    mem->boot_comm[0x02] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000000));
+    mem->boot_comm[0x03] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x0C00));
     mem->boot_comm[0x07] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8040940));
     mem->boot_comm[0x0A] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 330U);
+
+    /*
+     * Merlin Main Board 16-byte ID ROM at PMA 0x07FE0020..0x07FE002F (#o777400040)
+     * and fallback ID ROM at PMA 0x07FE0030..0x07FE003F (#o777400060)
+     * (genera-original/sys.sct/i-sys/configuration.lisp:102-116, 400-414).
+     * Read via BLOCK-READ :FIXNUM-ONLY T; bytes 0..3 hold little-endian serial number (1200).
+     */
+    const IvoryWord zero_fixnum = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    for (uint32_t i = 0x20U; i < IVORY_BOOT_COMM_AREA_WORDS; i++) {
+        mem->boot_comm[i] = zero_fixnum;
+    }
+    mem->boot_comm[0x20] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xB0));
+    mem->boot_comm[0x21] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x04));
+    mem->boot_comm[0x22] = zero_fixnum;
+    mem->boot_comm[0x23] = zero_fixnum;
 
     /*
      * BOOT-DATA-AREA at %SPY-BLOCK-BASE (0xF8040940 / PMA 0x00040940, sysdf1.lisp:175-190).

@@ -19,7 +19,8 @@
 
 static IvoryWord g_ram[TEST_RAM_WORDS];
 static IvoryWord g_trap_mem[TEST_TRAP_WORDS];
-static bool g_stub_irq_asserted = false;
+static bool g_stub_high_irq_asserted = false;
+static bool g_stub_low_irq_asserted = false;
 static uint64_t g_stub_merlin_ticks = 0U;
 static IvoryWord g_stub_boot_comm[IVORY_BOOT_COMM_AREA_WORDS];
 
@@ -45,7 +46,8 @@ static void reset_test_env(IvoryCpu *cpu, IvoryMem *mem, MerlinBoard *board, uin
     memset(g_stub_boot_comm, 0, sizeof(g_stub_boot_comm));
     memset(mem, 0, sizeof(*mem));
     memset(board, 0, sizeof(*board));
-    g_stub_irq_asserted = false;
+    g_stub_high_irq_asserted = false;
+    g_stub_low_irq_asserted = false;
     g_stub_merlin_ticks = 0U;
     mem->board = board;
     ivory_cpu_init(cpu, mem);
@@ -89,7 +91,17 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
 
 bool merlin_irq_asserted(const MerlinBoard *board) {
     (void)board;
-    return g_stub_irq_asserted;
+    return g_stub_high_irq_asserted || g_stub_low_irq_asserted;
+}
+
+bool merlin_high_prio_irq_asserted(const MerlinBoard *board) {
+    (void)board;
+    return g_stub_high_irq_asserted;
+}
+
+bool merlin_low_prio_irq_asserted(const MerlinBoard *board) {
+    (void)board;
+    return g_stub_low_irq_asserted;
 }
 
 void ivory_mem_invalidate_map_entry(IvoryMem *mem, uint32_t vma) {
@@ -239,10 +251,14 @@ static void test_cold_boot_and_internal_regs(void) {
     assert(cpu.pc.q.pointer == UINT32_C(0xF8007162));
     assert(cpu.cr.bits.trap_mode == IVORY_TRAP_MODE_FEP);
     assert(cpu.cr.bits.argument_size == 2U);
-    assert(cpu.fp.q.pointer == UINT32_C(0xF8008000));
-    assert(cpu.lp.q.pointer == UINT32_C(0xF8008002));
-    assert(cpu.sp.q.pointer == UINT32_C(0xF8008001));
-    assert(cpu.stack_cache_lower_bound == UINT32_C(0xF8008000));
+    assert(cpu.fp.q.pointer == UINT32_C(0xF8000000));
+    assert(cpu.lp.q.pointer == UINT32_C(0xF8000002));
+    assert(cpu.sp.q.pointer == UINT32_C(0xF8000001));
+    assert(cpu.stack_cache_lower_bound == UINT32_C(0xF8000000));
+    assert(cpu.scratchpad[IVORY_REG_CONTROL_STACK_LIMIT - 01000].q.pointer == UINT32_C(0xF8000A00));
+    assert(cpu.scratchpad[IVORY_REG_CONTROL_STACK_EXTRA_LIMIT - 01000].q.pointer == UINT32_C(0xF8000C00));
+    assert(cpu.scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000].q.pointer == UINT32_C(0xF8000C00));
+    assert(cpu.scratchpad[IVORY_REG_BINDING_STACK_LIMIT - 01000].q.pointer == UINT32_C(0xF8001000));
     assert(cpu.chip_revision == 4U);
 
     IvoryWord w;
@@ -289,11 +305,21 @@ static void test_cold_boot_and_internal_regs(void) {
     assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_MICROSECOND_CLOCK, &w) == IVORY_OK);
     assert(w.q.pointer == 4242U);
 
-    /* PREEMPT_REGISTER reflects merlin_irq_asserted */
-    g_stub_irq_asserted = true;
+    /* PREEMPT_REGISTER reflects software bits <1:0>, low-prio IRQ bit <2>, high-prio IRQ bit <3> */
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_PREEMPT_REGISTER,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x0FU)) == IVORY_OK);
     assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_PREEMPT_REGISTER, &w) == IVORY_OK);
-    assert((w.q.pointer & 0x02U) != 0U);
-    g_stub_irq_asserted = false;
+    assert(w.q.pointer == 0x03U);
+    g_stub_low_irq_asserted = true;
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_PREEMPT_REGISTER, &w) == IVORY_OK);
+    assert(w.q.pointer == (0x03U | 0x04U));
+    g_stub_high_irq_asserted = true;
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_PREEMPT_REGISTER, &w) == IVORY_OK);
+    assert(w.q.pointer == (0x03U | 0x04U | 0x08U));
+    g_stub_low_irq_asserted = false;
+    g_stub_high_irq_asserted = false;
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_PREEMPT_REGISTER,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
 }
 
 static void test_stack_cache_spill_and_fill(void) {
@@ -306,11 +332,11 @@ static void test_stack_cache_spill_and_fill(void) {
     for (uint32_t i = 0U; i < 160U; i++) {
         assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, i)) == IVORY_OK);
     }
-    assert(cpu.stack_cache_lower_bound > UINT32_C(0xF8008000));
+    assert(cpu.stack_cache_lower_bound > UINT32_C(0xF8000000));
 
     /* Read an older word below lower_bound via ivory_cpu_read_stack */
     IvoryWord old_w;
-    assert(ivory_cpu_read_stack(&cpu, UINT32_C(0xF8008002), &old_w) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, UINT32_C(0xF8000002), &old_w) == IVORY_OK);
     assert(old_w.q.data_type == DTP_FIXNUM && old_w.q.pointer == 0U);
 
     /* Pop all 160 fixnums back (forcing refill from memory) */
@@ -321,19 +347,19 @@ static void test_stack_cache_spill_and_fill(void) {
     }
 
     /* Stack-switch transition (istack.lisp:1534-1555):
-     * Move overflow_limit 32 words away in <6:2>, move lower_bound to 0xF8000000
-     * while SP is still at 0xF8008001, then push/pop a locative without spurious
+     * Move overflow_limit 32 words away in <6:2>, move lower_bound to 0xF8004000
+     * while SP is still at 0xF8000001, then push/pop a locative without spurious
      * spill or RAM fallback. */
     uint32_t safe_limit = (uint32_t)cpu.sp.q.pointer + 32U;
     assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_STACK_CACHE_OVERFLOW_LIMIT,
                                         ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, safe_limit)) == IVORY_OK);
     assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_STACK_CACHE_LOWER_BOUND,
-                                        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000000))) == IVORY_OK);
-    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000000))) == IVORY_OK);
-    assert(cpu.stack_cache_lower_bound == UINT32_C(0xF8000000));
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8004000))) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8004000))) == IVORY_OK);
+    assert(cpu.stack_cache_lower_bound == UINT32_C(0xF8004000));
     IvoryWord sw;
     assert(ivory_cpu_pop(&cpu, &sw) == IVORY_OK);
-    assert(sw.q.data_type == DTP_LOCATIVE && sw.q.pointer == UINT32_C(0xF8000000));
+    assert(sw.q.data_type == DTP_LOCATIVE && sw.q.pointer == UINT32_C(0xF8004000));
 
     /* Regression (#53/#57): overflow_limit triggering with < quantum active words
      * must cap the spill to active cached words so lower_bound never exceeds new_sp. */
@@ -403,7 +429,7 @@ static void test_sequencer_evcp_calls_and_closures(void) {
     assert(cpu.halted);
     IvoryWord tos = ivory_cpu_tos(&cpu);
     assert(tos.q.data_type == DTP_FIXNUM && tos.q.pointer == 92U);
-    assert(cpu.fp.q.pointer == UINT32_C(0xF8008000));
+    assert(cpu.fp.q.pointer == UINT32_C(0xF8000000));
     assert(g_stub_merlin_ticks == cpu.instr_count);
 }
 
@@ -598,16 +624,96 @@ static void test_entry_rest_return_multi_and_block_ops(void) {
     assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
     assert(cpu.pc.q.pointer == UINT32_C(0xF8001999));
 
-    /* Test IRQ assertion triggers HIGH_PRIO_SEQ_BREAK when trap_mode <= 1 */
+    /* Test Ivory Rev 4 async interrupt priority, trap_mode gating, PREEMPT_REQUEST, and !call_started */
     reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001500));
-    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_ram[0x1500] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_NO_OP, 0U), 0U);
     g_trap_mem[IVORY_TRAP_HIGH_PRIO_SEQ_BREAK] =
         ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_IO, DTP_EVEN_PC, UINT32_C(0xF8001600));
-    g_stub_irq_asserted = true;
+    g_trap_mem[IVORY_TRAP_LOW_PRIO_SEQ_BREAK] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8001610));
+    g_trap_mem[IVORY_TRAP_PREEMPT_REQUEST] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EMULATOR, DTP_EVEN_PC, UINT32_C(0xF8001620));
+    g_trap_mem[IVORY_TRAP_TRACE] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8001630));
+
+    /* 1) Priority: HIGH_PRIO beats LOW_PRIO, PREEMPT_REQUEST, and TRACE in EMULATOR mode */
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    cpu.preempt_reg = 0x01U;
+    cpu.cr.bits.trace_pending = 1U;
+    g_stub_low_irq_asserted = true;
+    g_stub_high_irq_asserted = true;
     assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
     assert(cpu.last_trap == IVORY_TRAP_HIGH_PRIO_SEQ_BREAK);
     assert(cpu.pc.q.pointer == UINT32_C(0xF8001600));
     assert(cpu.cr.bits.trap_mode == IVORY_TRAP_MODE_IO);
+
+    /* 2) HIGH_PRIO still fires in EXTRA_STACK (mode 1), escalating to IO (mode 2) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001500));
+    g_ram[0x1500] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_NO_OP, 0U), 0U);
+    g_trap_mem[IVORY_TRAP_HIGH_PRIO_SEQ_BREAK] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_IO, DTP_EVEN_PC, UINT32_C(0xF8001600));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EXTRA_STACK;
+    g_stub_high_irq_asserted = true;
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_HIGH_PRIO_SEQ_BREAK);
+    assert(cpu.cr.bits.trap_mode == IVORY_TRAP_MODE_IO);
+
+    /* 3) HIGH_PRIO is masked in IO (mode 2) and FEP (mode 3) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001500));
+    g_ram[0x1500] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_NO_OP, 0U), 0U);
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_IO;
+    g_stub_high_irq_asserted = true;
+    g_stub_low_irq_asserted = true;
+    cpu.preempt_reg = 0x01U;
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001501));
+
+    /* 4) LOW_PRIO beats PREEMPT_REQUEST and TRACE in EMULATOR mode, escalating to EXTRA_STACK */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001500));
+    g_ram[0x1500] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_NO_OP, 0U), 0U);
+    g_trap_mem[IVORY_TRAP_LOW_PRIO_SEQ_BREAK] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8001610));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    cpu.preempt_reg = 0x01U;
+    cpu.cr.bits.trace_pending = 1U;
+    g_stub_low_irq_asserted = true;
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_LOW_PRIO_SEQ_BREAK);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001610));
+    assert(cpu.cr.bits.trap_mode == IVORY_TRAP_MODE_EXTRA_STACK);
+
+    /* 5) LOW_PRIO and PREEMPT_REQUEST are masked in EXTRA_STACK (mode 1) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001500));
+    g_ram[0x1500] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_NO_OP, 0U), 0U);
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EXTRA_STACK;
+    g_stub_low_irq_asserted = true;
+    cpu.preempt_reg = 0x01U;
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001501));
+
+    /* 6) PREEMPT_REQUEST beats TRACE in EMULATOR mode */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001500));
+    g_ram[0x1500] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_NO_OP, 0U), 0U);
+    g_trap_mem[IVORY_TRAP_PREEMPT_REQUEST] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EMULATOR, DTP_EVEN_PC, UINT32_C(0xF8001620));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    cpu.preempt_reg = 0x01U;
+    cpu.cr.bits.trace_pending = 1U;
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_PREEMPT_REQUEST);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001620));
+
+    /* 7) call_started == 1 masks ALL async traps (HIGH, LOW, PREEMPT, TRACE) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001500));
+    g_ram[0x1500] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_NO_OP, 0U), 0U);
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    cpu.cr.bits.call_started = 1U;
+    cpu.preempt_reg = 0x01U;
+    cpu.cr.bits.trace_pending = 1U;
+    g_stub_high_irq_asserted = true;
+    g_stub_low_irq_asserted = true;
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001501));
 }
 
 static void test_verifier_regressions(void) {
