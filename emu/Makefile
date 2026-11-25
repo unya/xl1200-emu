@@ -28,7 +28,7 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_merlin \
 	$(BUILD_DIR)/test_console
 
-.PHONY: all test clean
+.PHONY: all test test-e2e clean
 
 all: $(TARGET)
 
@@ -64,6 +64,9 @@ test: $(TEST_BINS)
 		echo "=== Running $$t ==="; \
 		./$$t || exit 1; \
 	done
+
+test-e2e: all
+	./$(TEST_DIR)/test_e2e_puppet.sh
 
 clean:
 	rm -rf $(BUILD_DIR)

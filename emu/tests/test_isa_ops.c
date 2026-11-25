@@ -1169,10 +1169,51 @@ static void test_lisp_arrays_and_fast_aref(void) {
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_FAST_ASET_1, IVORY_ADDR_FP, ctrl_fp_off)) == IVORY_OK);
     CHECK_WORD_EQ(mem_get(0x4002U), TEST_FIX(88));
 
-    /* Event count mismatch must trap with extra_args (not pushed onto caller stack) */
+    /* Stale EVENT_COUNT on short-prefix 1D array MUST refresh in place without trapping */
+    trap_reset();
+    cpu.scratchpad[IVORY_REG_EVENT_COUNT - 01000U] = TEST_FIX(8);
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_FAST_AREF_1, IVORY_ADDR_FP, ctrl_fp_off)) == IVORY_OK);
+    CHECK(!g_trap_fired);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(11));
+    CHECK((mem_get(reg_base + 1U).q.pointer & UINT32_C(0x3FFFFF)) == 8U);
+
+    /* Stale EVENT_COUNT on short-prefix 1D array in FAST-ASET-1 also refreshes in place */
+    trap_reset();
+    cpu.scratchpad[IVORY_REG_EVENT_COUNT - 01000U] = TEST_FIX(9);
+    ivory_cpu_push(&cpu, TEST_FIX(99));
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_FAST_ASET_1, IVORY_ADDR_FP, ctrl_fp_off)) == IVORY_OK);
+    CHECK(!g_trap_fired);
+    CHECK_WORD_EQ(mem_get(0x4001U), TEST_FIX(99));
+    CHECK((mem_get(reg_base + 1U).q.pointer & UINT32_C(0x3FFFFF)) == 9U);
+
+    /* Stale EVENT_COUNT on short-prefix DTP_STRING ("FEP0:") refreshes in place without trapping */
+    mem_put(0x4200U, make_array_hdr(IVORY_ARRAY_ELT_CHARACTER, 2U, 5U, 0U));
+    mem_put(0x4201U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+                                     ('0' << 24) | ('P' << 16) | ('E' << 8) | 'F'));
+    mem_put(0x4202U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, ':'));
+    uint32_t str_reg_base = cpu.sp.q.pointer + 1U;
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_STRING, 0x4200U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SETUP_1D_ARRAY, IVORY_ADDR_SP, 0)) == IVORY_OK);
+    uint8_t str_ctrl_off = (uint8_t)((str_reg_base + 1U) - cpu.fp.q.pointer);
+    trap_reset();
+    cpu.scratchpad[IVORY_REG_EVENT_COUNT - 01000U] = TEST_FIX(10);
+    ivory_cpu_push(&cpu, TEST_FIX(4));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_FAST_AREF_1, IVORY_ADDR_FP, str_ctrl_off)) == IVORY_OK);
+    CHECK(!g_trap_fired);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NEXT, DTP_CHARACTER, ':'));
+    CHECK((mem_get(str_reg_base + 1U).q.pointer & UINT32_C(0x3FFFFF)) == 10U);
+
+    /* Stale EVENT_COUNT on long-prefix array MUST trap 0o4350 / 0o4351 with extra_args */
+    IvoryWord long_hdr = make_array_hdr(IVORY_ARRAY_ELT_OBJECT, 0U, 1U, 0U);
+    long_hdr.array_header.long_prefix_bit = 1;
+    mem_put(0x4100U, long_hdr);
+    mem_put(reg_base, ivory_make_word(IVORY_CDR_NEXT, DTP_ARRAY, 0x4100U));
+
     trap_reset();
     uint32_t sp_before_fast = cpu.sp.q.pointer;
-    cpu.scratchpad[IVORY_REG_EVENT_COUNT - 01000U] = TEST_FIX(8);
+    cpu.scratchpad[IVORY_REG_EVENT_COUNT - 01000U] = TEST_FIX(10);
     ivory_cpu_push(&cpu, TEST_FIX(0));
     CHECK(ivory_isa_exec_lisp(&cpu,
                               make_stack_instr(OP_FAST_AREF_1, IVORY_ADDR_FP, ctrl_fp_off)) == TEST_TRAP_STATUS);
@@ -1181,6 +1222,21 @@ static void test_lisp_arrays_and_fast_aref(void) {
     CHECK(g_last_num_extra_args == 2U);
     CHECK_WORD_EQ(g_last_extra_args[0], TEST_FIX(0));
     CHECK_WORD_EQ(g_last_extra_args[1],
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, cpu.fp.q.pointer + ctrl_fp_off));
+    CHECK(cpu.sp.q.pointer == sp_before_fast);
+
+    trap_reset();
+    sp_before_fast = cpu.sp.q.pointer;
+    ivory_cpu_push(&cpu, TEST_FIX(123));
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    CHECK(ivory_isa_exec_lisp(&cpu,
+                              make_stack_instr(OP_FAST_ASET_1, IVORY_ADDR_FP, ctrl_fp_off)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_post_trap);
+    CHECK(g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_FAST_ASET_1));
+    CHECK(g_last_num_extra_args == 3U);
+    CHECK_WORD_EQ(g_last_extra_args[0], TEST_FIX(123));
+    CHECK_WORD_EQ(g_last_extra_args[1], TEST_FIX(0));
+    CHECK_WORD_EQ(g_last_extra_args[2],
                   ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, cpu.fp.q.pointer + ctrl_fp_off));
     CHECK(cpu.sp.q.pointer == sp_before_fast);
 

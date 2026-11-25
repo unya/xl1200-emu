@@ -596,7 +596,13 @@ static IvoryStatus exec_return_single(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             cpu->pc = next_pc;
             return IVORY_OK;
         }
-        /* IVORY_DISP_RETURN: tail-return through caller's frame */
+        /* IVORY_DISP_RETURN: stage TOS return value on caller frame before caller cleanup */
+        if (reg_no == IVORY_REG_TOS) {
+            st = ivory_cpu_push(cpu, ret_val);
+            if (st != IVORY_OK) {
+                return st;
+            }
+        }
     }
 }
 

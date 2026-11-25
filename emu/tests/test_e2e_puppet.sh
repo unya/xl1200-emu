@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# End-to-end hardware puppet regression test suite for XL1200 emulator.
+# Runs unmodified ivory-fep-roms/fep330/rom.dump in --headless mode with zero
+# synthetic guest code.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+EMU_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${EMU_DIR}/.." && pwd)"
+
+EMU_BIN="${EMU_BIN:-${EMU_DIR}/build/ivory-xl1200}"
+ROM_PATH="${ROM_PATH:-${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump}"
+CDROM_PATH="${CDROM_PATH:-${REPO_ROOT}/macivory/macivory_cdrom.iso}"
+
+if [[ ! -x "${EMU_BIN}" ]]; then
+    echo "FAIL: emulator binary not found or not executable: ${EMU_BIN}" >&2
+    exit 1
+fi
+
+if [[ ! -f "${ROM_PATH}" ]]; then
+    echo "FAIL: authentic Boot PROM not found: ${ROM_PATH}" >&2
+    exit 1
+fi
+
+extract_field() {
+    local line="$1"
+    local key="$2"
+    printf '%s\n' "${line}" | awk -v k="${key}=" '
+        {
+            for (i = 1; i <= NF; i++) {
+                if (index($i, k) == 1) {
+                    print substr($i, length(k) + 1)
+                    exit 0
+                }
+            }
+            exit 1
+        }
+    '
+}
+
+fail_with_output() {
+    local check="$1"
+    local msg="$2"
+    local out="$3"
+    echo "FAIL [${check}]: ${msg}" >&2
+    echo "--- emulator output ---" >&2
+    printf '%s\n' "${out}" >&2
+    echo "-----------------------" >&2
+    exit 1
+}
+
+# ==============================================================================
+# Check 1: Unattended boot past ESDI disk controller initialization
+# ==============================================================================
+echo "=== E2E Check 1: Unattended boot past ESDI init (20M steps) ==="
+OUT1="$("${EMU_BIN}" \
+    --rom "${ROM_PATH}" \
+    --headless \
+    --puppet "step 20000000; state")"
+
+STATE1="$(printf '%s\n' "${OUT1}" | grep -E '^OK state ' | tail -n 1 || true)"
+if [[ -z "${STATE1}" ]]; then
+    fail_with_output "Check 1" "missing 'OK state' line" "${OUT1}"
+fi
+
+HALTED1="$(extract_field "${STATE1}" "halted" || true)"
+LEDS1="$(extract_field "${STATE1}" "leds" || true)"
+NONBG1="$(extract_field "${STATE1}" "vram_nonbg" || true)"
+INSTR1="$(extract_field "${STATE1}" "instr" || true)"
+
+if [[ "${HALTED1}" != "false" ]]; then
+    fail_with_output "Check 1" "expected halted=false, got '${HALTED1}'" "${OUT1}"
+fi
+if [[ "${LEDS1}" != "0x00000004" ]]; then
+    fail_with_output "Check 1" "expected leds=0x00000004, got '${LEDS1}'" "${OUT1}"
+fi
+if ! [[ "${NONBG1}" =~ ^[0-9]+$ ]] || (( NONBG1 <= 2000 )); then
+    fail_with_output "Check 1" "expected vram_nonbg > 2000, got '${NONBG1}'" "${OUT1}"
+fi
+if ! [[ "${INSTR1}" =~ ^[0-9]+$ ]] || (( INSTR1 < 20000000 )); then
+    fail_with_output "Check 1" "expected instr >= 20000000, got '${INSTR1}'" "${OUT1}"
+fi
+echo "PASS [Check 1]: instr=${INSTR1} leds=${LEDS1} vram_nonbg=${NONBG1} halted=${HALTED1}"
+
+# ==============================================================================
+# Check 2: Interactive Device PROM menu via authentic SLB + 8237 DMA
+# ==============================================================================
+echo "=== E2E Check 2: Interactive Device PROM menu (SLB + 8237 RX DMA) ==="
+OUT2="$("${EMU_BIN}" \
+    --rom "${ROM_PATH}" \
+    --headless \
+    --puppet 'step 3100000; key Space; wait-vram 1000000 50000; state; type 0\r; wait-vram 5000000 50000; state')"
+
+WAIT_LINES="$(printf '%s\n' "${OUT2}" | grep -E '^OK wait-vram ' || true)"
+WAIT_COUNT="$(printf '%s\n' "${WAIT_LINES}" | grep -c '^OK wait-vram ' || true)"
+if (( WAIT_COUNT != 2 )); then
+    fail_with_output "Check 2" "expected 2 'OK wait-vram' lines, got ${WAIT_COUNT}" "${OUT2}"
+fi
+
+WAIT2_1="$(printf '%s\n' "${WAIT_LINES}" | sed -n '1p')"
+WAIT2_2="$(printf '%s\n' "${WAIT_LINES}" | sed -n '2p')"
+
+CHANGED2_1="$(extract_field "${WAIT2_1}" "changed" || true)"
+CHANGED2_2="$(extract_field "${WAIT2_2}" "changed" || true)"
+if [[ "${CHANGED2_1}" != "true" ]]; then
+    fail_with_output "Check 2" "first wait-vram expected changed=true, got '${CHANGED2_1}'" "${OUT2}"
+fi
+if [[ "${CHANGED2_2}" != "true" ]]; then
+    fail_with_output "Check 2" "second wait-vram expected changed=true, got '${CHANGED2_2}'" "${OUT2}"
+fi
+
+STATE_LINES="$(printf '%s\n' "${OUT2}" | grep -E '^OK state ' || true)"
+STATE_COUNT="$(printf '%s\n' "${STATE_LINES}" | grep -c '^OK state ' || true)"
+if (( STATE_COUNT != 2 )); then
+    fail_with_output "Check 2" "expected 2 'OK state' lines, got ${STATE_COUNT}" "${OUT2}"
+fi
+
+STATE2_1="$(printf '%s\n' "${STATE_LINES}" | sed -n '1p')"
+STATE2_2="$(printf '%s\n' "${STATE_LINES}" | sed -n '2p')"
+
+STEP2_LINE="$(printf '%s\n' "${OUT2}" | grep -E '^OK step ' | head -n 1 || true)"
+NONBG2_PRE="$(extract_field "${STEP2_LINE}" "vram_nonbg" || true)"
+NONBG2_1="$(extract_field "${STATE2_1}" "vram_nonbg" || true)"
+NONBG2_2="$(extract_field "${STATE2_2}" "vram_nonbg" || true)"
+HASH2_1="$(extract_field "${STATE2_1}" "vram_hash" || true)"
+HASH2_2="$(extract_field "${STATE2_2}" "vram_hash" || true)"
+HALTED2_1="$(extract_field "${STATE2_1}" "halted" || true)"
+HALTED2_2="$(extract_field "${STATE2_2}" "halted" || true)"
+LEDS2_1="$(extract_field "${STATE2_1}" "leds" || true)"
+LEDS2_2="$(extract_field "${STATE2_2}" "leds" || true)"
+
+if [[ "${HALTED2_1}" != "false" || "${HALTED2_2}" != "false" ]]; then
+    fail_with_output "Check 2" "expected halted=false on both states, got '${HALTED2_1}', '${HALTED2_2}'" "${OUT2}"
+fi
+if [[ "${LEDS2_1}" != "0x00000004" || "${LEDS2_2}" != "0x00000004" ]]; then
+    fail_with_output "Check 2" "expected leds=0x00000004 on both states, got '${LEDS2_1}', '${LEDS2_2}'" "${OUT2}"
+fi
+if ! [[ "${NONBG2_PRE}" =~ ^[0-9]+$ && "${NONBG2_1}" =~ ^[0-9]+$ && "${NONBG2_2}" =~ ^[0-9]+$ ]]; then
+    fail_with_output "Check 2" "invalid vram_nonbg values: pre='${NONBG2_PRE}' menu='${NONBG2_1}' choice0='${NONBG2_2}'" "${OUT2}"
+fi
+if (( NONBG2_1 <= NONBG2_PRE )); then
+    fail_with_output "Check 2" "expected menu vram_nonbg (${NONBG2_1}) > pre-menu (${NONBG2_PRE})" "${OUT2}"
+fi
+if (( NONBG2_2 <= NONBG2_1 )); then
+    fail_with_output "Check 2" "expected choice-0 prompt vram_nonbg (${NONBG2_2}) > menu (${NONBG2_1})" "${OUT2}"
+fi
+if [[ "${HASH2_1}" == "${HASH2_2}" ]]; then
+    fail_with_output "Check 2" "expected vram_hash to change after typing 0\\r (${HASH2_1})" "${OUT2}"
+fi
+echo "PASS [Check 2]: vram_nonbg progression ${NONBG2_PRE} -> ${NONBG2_1} -> ${NONBG2_2} (hashes ${HASH2_1} -> ${HASH2_2})"
+
+# ==============================================================================
+# Check 3: --puppet-stdio interactive line protocol
+# ==============================================================================
+echo "=== E2E Check 3: --puppet-stdio interactive line protocol ==="
+OUT3="$(printf 'state\nstep 100000\nmouse 5 -3 1\nstate\nquit\n' | \
+    "${EMU_BIN}" \
+    --rom "${ROM_PATH}" \
+    --headless \
+    --puppet-stdio)"
+
+if printf '%s\n' "${OUT3}" | grep -qE '^ERR '; then
+    fail_with_output "Check 3" "unexpected ERR response in --puppet-stdio output" "${OUT3}"
+fi
+
+OK_LINES="$(printf '%s\n' "${OUT3}" | grep -E '^OK ' || true)"
+OK_COUNT="$(printf '%s\n' "${OK_LINES}" | grep -c '^OK ' || true)"
+if (( OK_COUNT != 5 )); then
+    fail_with_output "Check 3" "expected 5 'OK ...' responses, got ${OK_COUNT}" "${OUT3}"
+fi
+
+L1="$(printf '%s\n' "${OK_LINES}" | sed -n '1p')"
+L2="$(printf '%s\n' "${OK_LINES}" | sed -n '2p')"
+L3="$(printf '%s\n' "${OK_LINES}" | sed -n '3p')"
+L4="$(printf '%s\n' "${OK_LINES}" | sed -n '4p')"
+L5="$(printf '%s\n' "${OK_LINES}" | sed -n '5p')"
+
+[[ "${L1}" == "OK state "* ]] || fail_with_output "Check 3" "line 1 not 'OK state': ${L1}" "${OUT3}"
+[[ "${L2}" == "OK step "* ]]  || fail_with_output "Check 3" "line 2 not 'OK step': ${L2}" "${OUT3}"
+[[ "${L3}" == "OK mouse dx=5 dy=-3 buttons=0x01" ]] || fail_with_output "Check 3" "line 3 unexpected mouse response: ${L3}" "${OUT3}"
+[[ "${L4}" == "OK state "* ]] || fail_with_output "Check 3" "line 4 not 'OK state': ${L4}" "${OUT3}"
+[[ "${L5}" == "OK quit" ]]    || fail_with_output "Check 3" "line 5 not 'OK quit': ${L5}" "${OUT3}"
+
+INSTR3_0="$(extract_field "${L1}" "instr" || true)"
+INSTR3_1="$(extract_field "${L4}" "instr" || true)"
+HALTED3="$(extract_field "${L4}" "halted" || true)"
+if [[ "${INSTR3_0}" != "0" || "${INSTR3_1}" != "100000" || "${HALTED3}" != "false" ]]; then
+    fail_with_output "Check 3" "unexpected state progression: instr0='${INSTR3_0}' instr1='${INSTR3_1}' halted='${HALTED3}'" "${OUT3}"
+fi
+echo "PASS [Check 3]: --puppet-stdio returned 5/5 OK responses (instr ${INSTR3_0} -> ${INSTR3_1}, mouse dx=5 dy=-3 buttons=0x01)"
+
+# ==============================================================================
+# Check 4: Live CD-ROM IFEP Kernel boot -> FEP Command: prompt + Help key
+# ==============================================================================
+if [[ -f "${CDROM_PATH}" ]]; then
+    echo "=== E2E Check 4: Live CD-ROM IFEP Kernel boot -> FEP Command: + Help ==="
+    OUT4="$("${EMU_BIN}" \
+        --rom "${ROM_PATH}" \
+        --cdrom "${CDROM_PATH}" \
+        --headless \
+        --puppet 'step 3100000; key Space; wait-vram 1000000 50000; type 1\r; wait-vram 5000000 50000; type 4\r; wait-vram 1000000 50000; wait-vram 5000000 50000; wait-vram 1000000 50000; type Y\r; step 18000000; state; key Help; step 4000000; state')"
+
+    if printf '%s\n' "${OUT4}" | grep -qE '^ERR '; then
+        fail_with_output "Check 4" "unexpected ERR response during CD-ROM FEP Kernel boot" "${OUT4}"
+    fi
+
+    STATE4_LINES="$(printf '%s\n' "${OUT4}" | grep -E '^OK state ' || true)"
+    STATE4_COUNT="$(printf '%s\n' "${STATE4_LINES}" | grep -c '^OK state ' || true)"
+    if (( STATE4_COUNT != 2 )); then
+        fail_with_output "Check 4" "expected 2 'OK state' lines, got ${STATE4_COUNT}" "${OUT4}"
+    fi
+
+    STATE4_1="$(printf '%s\n' "${STATE4_LINES}" | sed -n '1p')"
+    STATE4_2="$(printf '%s\n' "${STATE4_LINES}" | sed -n '2p')"
+
+    HALTED4_1="$(extract_field "${STATE4_1}" "halted" || true)"
+    HALTED4_2="$(extract_field "${STATE4_2}" "halted" || true)"
+    LEDS4_1="$(extract_field "${STATE4_1}" "leds" || true)"
+    LEDS4_2="$(extract_field "${STATE4_2}" "leds" || true)"
+    NONBG4_1="$(extract_field "${STATE4_1}" "vram_nonbg" || true)"
+    NONBG4_2="$(extract_field "${STATE4_2}" "vram_nonbg" || true)"
+    HASH4_1="$(extract_field "${STATE4_1}" "vram_hash" || true)"
+    HASH4_2="$(extract_field "${STATE4_2}" "vram_hash" || true)"
+
+    if [[ "${HALTED4_1}" != "false" || "${HALTED4_2}" != "false" ]]; then
+        fail_with_output "Check 4" "expected halted=false at FEP prompt and after Help, got '${HALTED4_1}', '${HALTED4_2}'" "${OUT4}"
+    fi
+    if [[ "${LEDS4_1}" != "0x00000004" || "${LEDS4_2}" != "0x00000004" ]]; then
+        fail_with_output "Check 4" "expected leds=0x00000004 at FEP prompt and after Help, got '${LEDS4_1}', '${LEDS4_2}'" "${OUT4}"
+    fi
+    if ! [[ "${NONBG4_1}" =~ ^[0-9]+$ && "${NONBG4_2}" =~ ^[0-9]+$ ]]; then
+        fail_with_output "Check 4" "invalid vram_nonbg values: prompt='${NONBG4_1}' help='${NONBG4_2}'" "${OUT4}"
+    fi
+    if (( NONBG4_1 <= 1800 )); then
+        fail_with_output "Check 4" "expected FEP prompt vram_nonbg > 1800, got '${NONBG4_1}'" "${OUT4}"
+    fi
+    if (( NONBG4_2 <= 2800 || NONBG4_2 <= NONBG4_1 + 500 )); then
+        fail_with_output "Check 4" "expected Help output vram_nonbg > 2800 and > prompt+500, got prompt='${NONBG4_1}' help='${NONBG4_2}'" "${OUT4}"
+    fi
+    if [[ "${HASH4_1}" == "${HASH4_2}" ]]; then
+        fail_with_output "Check 4" "expected vram_hash to change after Help key (${HASH4_1})" "${OUT4}"
+    fi
+    echo "PASS [Check 4]: CD-ROM FEP Kernel booted to FEP Command: and Help expanded vram_nonbg ${NONBG4_1} -> ${NONBG4_2} (hashes ${HASH4_1} -> ${HASH4_2})"
+    echo "ALL E2E PUPPET CHECKS PASSED (4/4)"
+else
+    echo "SKIP [Check 4]: CD-ROM image not present at ${CDROM_PATH}"
+    echo "ALL E2E PUPPET CHECKS PASSED (3/3; Check 4 skipped)"
+fi

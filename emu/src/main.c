@@ -17,10 +17,13 @@
 #define FNV1A_64_OFFSET           UINT64_C(0xCBF29CE484222325)
 #define FNV1A_64_PRIME            UINT64_C(0x00000100000001B3)
 
+#define DEFAULT_CDROM_SCSI_ID     UINT8_C(4)
+
 typedef struct EmuCliConfig {
     const char *rom_path;
     const char *kernel_path;
     const char *disk_path;
+    const char *cdrom_path;
     const char *dump_pbm_path;
     const char *puppet_inline;
     const char *puppet_file;
@@ -40,6 +43,7 @@ static void print_usage(const char *prog) {
             "  --rom <path>          Load IFEP Boot PROM image\n"
             "  --kernel <path>       Load IFEP Kernel image\n"
             "  --disk <path>         Attach SCSI disk image (target ID 0)\n"
+            "  --cdrom <path>        Attach SCSI CD-ROM ISO image (target ID %u)\n"
             "  --dump-pbm <path>     Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
             "  --puppet <commands>   Run semicolon/newline-separated puppet script\n"
             "  --puppet-file <path>  Run puppet command script from file\n"
@@ -49,7 +53,7 @@ static void print_usage(const char *prog) {
             "  --steps <count>       Stop after <count> instructions\n"
             "  --break <hex_vma>     Break at VMA (hex, e.g. 0xF8007162)\n"
             "  -h, --help            Show this help message\n",
-            prog);
+            prog, (unsigned)DEFAULT_CDROM_SCSI_ID);
 }
 
 static const char *status_name(IvoryStatus st) {
@@ -137,6 +141,12 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->disk_path = argv[++i];
+        } else if (strcmp(arg, "--cdrom") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --cdrom requires a path\n");
+                return false;
+            }
+            cfg->cdrom_path = argv[++i];
         } else if (strcmp(arg, "--dump-pbm") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --dump-pbm requires a path\n");
@@ -868,6 +878,16 @@ int main(int argc, char **argv) {
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to attach SCSI disk '%s' (status %d: %s)\n",
                     cfg.disk_path, (int)st, status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+
+    if (cfg.cdrom_path) {
+        IvoryStatus st = scsi_wd33c93_attach_cdrom(&board->scsi, DEFAULT_CDROM_SCSI_ID, cfg.cdrom_path);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to attach SCSI CD-ROM '%s' (status %d: %s)\n",
+                    cfg.cdrom_path, (int)st, status_name(st));
             exit_code = 1;
             goto cleanup;
         }

@@ -305,6 +305,68 @@ static IvoryStatus read_short_array_header(IvoryCpu *cpu, uint32_t opcode, Ivory
     return IVORY_OK;
 }
 
+static void build_short_array_register(IvoryWord hdr, uint32_t hdr_vma, uint32_t cur_evt,
+                                       IvoryWord *out_ctrl, IvoryWord *out_base,
+                                       IvoryWord *out_len) {
+    uint32_t ctrl_bits = (hdr.q.pointer & UINT32_C(0xF8000000)) | (cur_evt & UINT32_C(0x003FFFFF));
+    *out_ctrl = make_fixnum((int32_t)ctrl_bits);
+    *out_base = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, hdr_vma + 1U);
+    *out_len = make_fixnum((int32_t)hdr.array_header.short_length);
+}
+
+static IvoryStatus refresh_short_array_register(IvoryCpu *cpu, uint32_t ea, uint32_t cur_evt,
+                                                IvoryWord *io_ctrl, IvoryWord *io_base,
+                                                IvoryWord *io_len, bool *out_refreshed) {
+    *out_refreshed = false;
+
+    IvoryWord array_w;
+    IvoryStatus st = ivory_cpu_read_stack(cpu, ea - 1U, &array_w);
+    if (st != IVORY_OK) {
+        return st;
+    }
+
+    uint32_t dtp = (uint32_t)array_w.q.data_type;
+    if (dtp != DTP_ARRAY && dtp != DTP_STRING) {
+        return IVORY_OK;
+    }
+
+    uint32_t hdr_vma = array_w.q.pointer;
+    IvoryWord hdr;
+    st = ivory_mem_cycle_read(cpu, array_w.q.pointer, (IvoryDataType)dtp,
+                              IVORY_MEM_HEADER_READ, &hdr, &hdr_vma);
+    if (st != IVORY_OK) {
+        return st;
+    }
+
+    if (hdr.q.data_type != DTP_HEADER_I ||
+        hdr.array_header.header_type != IVORY_HEADER_I_ARRAY ||
+        hdr.array_header.long_prefix_bit != 0U) {
+        return IVORY_OK;
+    }
+
+    IvoryWord new_ctrl, new_base, new_len;
+    build_short_array_register(hdr, hdr_vma, cur_evt, &new_ctrl, &new_base, &new_len);
+
+    st = ivory_cpu_write_stack(cpu, ea, new_ctrl);
+    if (st != IVORY_OK) {
+        return st;
+    }
+    st = ivory_cpu_write_stack(cpu, ea + 1U, new_base);
+    if (st != IVORY_OK) {
+        return st;
+    }
+    st = ivory_cpu_write_stack(cpu, ea + 2U, new_len);
+    if (st != IVORY_OK) {
+        return st;
+    }
+
+    *io_ctrl = new_ctrl;
+    *io_base = new_base;
+    *io_len = new_len;
+    *out_refreshed = true;
+    return IVORY_OK;
+}
+
 /* ========================================================================== *
  * Instance Variable & Dispatch Helpers                                       *
  * ========================================================================== */
@@ -1130,22 +1192,23 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return take_instr_trap1(cpu, opcode, array_w);
         }
         uint32_t evt = cpu->scratchpad[IVORY_REG_EVENT_COUNT - 01000U].q.pointer & UINT32_C(0x3FFFFF);
-        uint32_t ctrl_bits = (hdr.q.pointer & UINT32_C(0xF8000000)) | evt;
+        IvoryWord ctrl_w, base_w, len_w;
+        build_short_array_register(hdr, hdr_vma, evt, &ctrl_w, &base_w, &len_w);
 
         array_w.q.cdr_code = IVORY_CDR_NEXT;
         st = ivory_cpu_push(cpu, array_w);
         if (st != IVORY_OK) {
             return st;
         }
-        st = ivory_cpu_push(cpu, make_fixnum((int32_t)ctrl_bits));
+        st = ivory_cpu_push(cpu, ctrl_w);
         if (st != IVORY_OK) {
             return st;
         }
-        st = ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, hdr_vma + 1U));
+        st = ivory_cpu_push(cpu, base_w);
         if (st != IVORY_OK) {
             return st;
         }
-        return ivory_cpu_push(cpu, make_fixnum((int32_t)hdr.array_header.short_length));
+        return ivory_cpu_push(cpu, len_w);
     }
 
     case OP_FAST_AREF_1: {
@@ -1174,9 +1237,16 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         }
         uint32_t cur_evt = cpu->scratchpad[IVORY_REG_EVENT_COUNT - 01000U].q.pointer & UINT32_C(0x3FFFFF);
         uint32_t reg_evt = ctrl.q.pointer & UINT32_C(0x3FFFFF);
-        if (cur_evt != reg_evt) {
-            return take_instr_trap2(cpu, opcode, index_w,
-                                    ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea));
+        if (ctrl.q.data_type != DTP_FIXNUM || cur_evt != reg_evt) {
+            bool refreshed = false;
+            st = refresh_short_array_register(cpu, ea, cur_evt, &ctrl, &base, &len, &refreshed);
+            if (st != IVORY_OK) {
+                return st;
+            }
+            if (!refreshed) {
+                return take_instr_trap2(cpu, opcode, index_w,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea));
+            }
         }
         if (index_w.q.data_type != DTP_FIXNUM || len.q.data_type != DTP_FIXNUM ||
             index_w.q.pointer >= len.q.pointer) {
@@ -1224,9 +1294,16 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         }
         uint32_t cur_evt = cpu->scratchpad[IVORY_REG_EVENT_COUNT - 01000U].q.pointer & UINT32_C(0x3FFFFF);
         uint32_t reg_evt = ctrl.q.pointer & UINT32_C(0x3FFFFF);
-        if (cur_evt != reg_evt) {
-            return take_instr_trap3(cpu, opcode, val_w, index_w,
-                                    ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea));
+        if (ctrl.q.data_type != DTP_FIXNUM || cur_evt != reg_evt) {
+            bool refreshed = false;
+            st = refresh_short_array_register(cpu, ea, cur_evt, &ctrl, &base, &len, &refreshed);
+            if (st != IVORY_OK) {
+                return st;
+            }
+            if (!refreshed) {
+                return take_instr_trap3(cpu, opcode, val_w, index_w,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea));
+            }
         }
         if (index_w.q.data_type != DTP_FIXNUM || len.q.data_type != DTP_FIXNUM ||
             index_w.q.pointer >= len.q.pointer) {

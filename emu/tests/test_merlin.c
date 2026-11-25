@@ -547,6 +547,17 @@ static void test_scsi_registers_and_streaming_disk(void) {
     wd_write_reg(&board, 0x18U, 0x08U);
     scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
     assert(wd_read_reg(&board, 0x17U) == 0x16U);
+    /* Disable DMA (0xB7) as ROM does, then verify follow-up 0x85 DISCONNECT IRQ */
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB7U)) == IVORY_OK);
+    assert(board.scsi.pending_disconnect == true);
+    assert(!merlin_irq_asserted(&board));
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(board.scsi.pending_disconnect == false);
+    assert(merlin_irq_asserted(&board));
+    assert((wd_read_reg(&board, 0x1FU) & 0x80U) != 0U);
+    assert(wd_read_reg(&board, 0x17U) == 0x85U);
+    assert(!merlin_irq_asserted(&board));
     for (uint32_t widx = 0U; widx < (1280U / 4U); widx++) {
         IvoryWord sw_word = io_sram[0x5000U + widx];
         assert(sw_word.q.data_type == DTP_FIXNUM);
@@ -556,9 +567,135 @@ static void test_scsi_registers_and_streaming_disk(void) {
             assert(got == (uint8_t)((i ^ 0xA5U) & 0xFFU));
         }
     }
-    free(io_sram);
 
+    /* Target 4: CD-ROM (2048-byte sectors, INQUIRY 0x05/0x80, MODE_SENSE_6, READ_CAPACITY, READ_10 DMA) */
+    char cd_path_buf[128];
+    const char *cd_path = resolve_build_artifact("test_scsi_cdrom.iso",
+                                                 cd_path_buf, sizeof(cd_path_buf));
+    FILE *cdfp = fopen(cd_path, "wb");
+    assert(cdfp != NULL);
+    uint8_t cd_sec[2048];
+    for (uint32_t s = 0U; s < 3U; s++) {
+        for (uint32_t i = 0U; i < 2048U; i++) {
+            cd_sec[i] = (uint8_t)((s * 73U + i) & 0xFFU);
+        }
+        assert(fwrite(cd_sec, 1U, sizeof(cd_sec), cdfp) == sizeof(cd_sec));
+    }
+    fclose(cdfp);
+
+    assert(scsi_wd33c93_attach_cdrom(&board.scsi, 4U, cd_path) == IVORY_OK);
+    assert(board.scsi.targets[4].is_cdrom == true);
+    assert(board.scsi.targets[4].read_only == true);
+    assert(board.scsi.targets[4].block_size == 2048U);
+
+    /* CD-ROM INQUIRY via PIO -> type 0x05, RMB 0x80 */
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB7U)) == IVORY_OK);
+    wd_write_reg(&board, 0x15U, 0x44U); /* Target 4, read */
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, 36U);
+    wd_write_reg(&board, 0x03U, 0x12U); /* INQUIRY */
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 36U);
+    wd_write_reg(&board, 0x18U, 0x09U); /* SELECT_NO_ATN_AND_XFER */
+    assert(wd_read_reg(&board, 0x17U) == 0x16U);
+    assert(wd_read_reg(&board, 0x0FU) == 0x00U);
+    assert(wd_read_reg(&board, 0x19U) == 0x05U);
+    assert(wd_read_reg(&board, 0x19U) == 0x80U);
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(wd_read_reg(&board, 0x17U) == 0x85U);
+
+    /* CD-ROM MODE_SENSE_6 (0x1A, 12 bytes) -> WP=0x80, block_size=2048 (0x000800) */
+    wd_write_reg(&board, 0x15U, 0x44U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, 12U);
+    wd_write_reg(&board, 0x03U, 0x1AU);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 12U);
+    wd_write_reg(&board, 0x18U, 0x09U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U);
+    uint8_t mode_resp[12];
+    for (int i = 0; i < 12; i++) {
+        mode_resp[i] = wd_read_reg(&board, 0x19U);
+    }
+    assert(mode_resp[0] == 0x0BU);
+    assert(mode_resp[2] == 0x80U);
+    assert(mode_resp[3] == 0x08U);
+    assert(mode_resp[7] == 3U); /* 3 blocks */
+    assert(mode_resp[9] == 0x00U && mode_resp[10] == 0x08U && mode_resp[11] == 0x00U); /* 2048 */
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(wd_read_reg(&board, 0x17U) == 0x85U);
+
+    /* CD-ROM READ_CAPACITY -> last_lba=2, blk_sz=2048 */
+    wd_write_reg(&board, 0x15U, 0x44U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, 8U);
+    wd_write_reg(&board, 0x03U, 0x25U);
+    for (uint8_t r = 0x04U; r <= 0x0CU; r++) {
+        wd_write_reg(&board, r, 0U);
+    }
+    wd_write_reg(&board, 0x18U, 0x09U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U);
+    uint32_t cd_last_lba = ((uint32_t)wd_read_reg(&board, 0x19U) << 24) |
+                           ((uint32_t)wd_read_reg(&board, 0x19U) << 16) |
+                           ((uint32_t)wd_read_reg(&board, 0x19U) << 8)  |
+                           (uint32_t)wd_read_reg(&board, 0x19U);
+    uint32_t cd_blk_sz = ((uint32_t)wd_read_reg(&board, 0x19U) << 24) |
+                         ((uint32_t)wd_read_reg(&board, 0x19U) << 16) |
+                         ((uint32_t)wd_read_reg(&board, 0x19U) << 8)  |
+                         (uint32_t)wd_read_reg(&board, 0x19U);
+    assert(cd_last_lba == 2U);
+    assert(cd_blk_sz == 2048U);
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(wd_read_reg(&board, 0x17U) == 0x85U);
+
+    /* CD-ROM READ_10 DMA (sector 1, 2048B) -> io_sram[0x4200..] + 0x16 -> 0x85 */
+    assert(merlin_io_write(&board, MERLIN_SCSI_START_WRAP_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x3CU)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_DMA_COUNTER_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x200U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x37U)) == IVORY_OK);
+    wd_write_reg(&board, 0x15U, 0x44U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, (2048U >> 8) & 0xFFU);
+    wd_write_reg(&board, 0x14U, 2048U & 0xFFU);
+    wd_write_reg(&board, 0x03U, 0x28U); /* READ_10 */
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 0U);
+    wd_write_reg(&board, 0x08U, 1U); /* LBA 1 */
+    wd_write_reg(&board, 0x09U, 0U);
+    wd_write_reg(&board, 0x0AU, 0U);
+    wd_write_reg(&board, 0x0BU, 1U); /* 1 sector (2048B) */
+    wd_write_reg(&board, 0x18U, 0x09U);
+    assert(board.scsi.dma_pending == true);
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U);
+    assert(wd_read_reg(&board, 0x0FU) == 0x00U);
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(wd_read_reg(&board, 0x17U) == 0x85U);
+    for (uint32_t widx = 0U; widx < (2048U / 4U); widx++) {
+        IvoryWord sw_word = io_sram[0x4200U + widx];
+        assert(sw_word.q.data_type == DTP_FIXNUM);
+        for (uint32_t lane = 0U; lane < 4U; lane++) {
+            uint32_t i = widx * 4U + lane;
+            uint8_t got = (uint8_t)((sw_word.q.pointer >> (lane * 8U)) & 0xFFU);
+            assert(got == (uint8_t)((1U * 73U + i) & 0xFFU));
+        }
+    }
+
+    free(io_sram);
     scsi_wd33c93_detach_all(&board.scsi);
+    remove(cd_path);
     remove(disk_path);
     printf("PASS: test_scsi_registers_and_streaming_disk\n");
 }

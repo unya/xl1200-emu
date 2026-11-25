@@ -139,7 +139,7 @@ void        nvram_mk48t02_write(Mk48t02Nvram *nvram, uint32_t offset, uint32_t v
  * ========================================================================== */
 
 #define WD33C93_MAX_TARGETS 8U
-#define WD33C93_FIFO_SIZE   65536U
+#define WD33C93_FIFO_SIZE   262144U
 
 typedef struct ScsiDiskTarget {
     FILE    *fp;
@@ -147,6 +147,7 @@ typedef struct ScsiDiskTarget {
     uint32_t block_size;
     bool     attached;
     bool     read_only;
+    bool     is_cdrom;
 } ScsiDiskTarget;
 
 struct Wd33c93Scsi {
@@ -163,6 +164,7 @@ struct Wd33c93Scsi {
     uint32_t       fifo_len;
     bool           irq_pending;
     bool           dma_pending;
+    bool           pending_disconnect;
     ScsiDiskTarget targets[WD33C93_MAX_TARGETS];
 };
 
@@ -170,6 +172,8 @@ void        scsi_wd33c93_init(Wd33c93Scsi *scsi);
 void        scsi_wd33c93_reset(Wd33c93Scsi *scsi);
 IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
                                      const char *image_path, bool read_only);
+IvoryStatus scsi_wd33c93_attach_cdrom(Wd33c93Scsi *scsi, uint8_t target_id,
+                                      const char *image_path);
 void        scsi_wd33c93_detach_all(Wd33c93Scsi *scsi);
 uint32_t    scsi_wd33c93_read_port(Wd33c93Scsi *scsi, uint32_t pma);
 void        scsi_wd33c93_write_port(Wd33c93Scsi *scsi, uint32_t pma, uint32_t value);

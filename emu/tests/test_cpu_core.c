@@ -922,6 +922,66 @@ static void test_verifier_regressions(void) {
     assert(tf_ms.q.data_type == DTP_FIXNUM && tf_ms.q.pointer == 123U);
     assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 5U, &tf_vma) == IVORY_OK);
     assert(tf_vma.q.data_type == DTP_LOCATIVE && tf_vma.q.pointer == UINT32_C(0xF8001C00));
+
+    /* 8. RETURN_SINGLE(TOS) tail-returning (IVORY_DISP_RETURN) through UNWIND-PROTECT (#125/#126) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001D00));
+    uint32_t outer_sp_before = (uint32_t)cpu.sp.q.pointer;
+    /* Outer caller at 0x1D00 calls mid at 0x1D10 with disp=VALUE */
+    g_ram[0x1D00] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8001D10));
+    g_ram[0x1D01] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_FINISH_CALL_N, (1U << 8) | 1U),
+                              hw_imm10(OP_HALT, 0U));
+    /* Mid at 0x1D10 installs UNWIND-PROTECT (cleanup at 0x1D30), pushes stale local 99,
+     * then tail-calls leaf at 0x1D20 with disp=RETURN (2) */
+    g_ram[0x1D10] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 2U, 2U);
+    g_ram[0x1D11] = ivory_make_word(IVORY_CDR_JUMP, DTP_EVEN_PC, UINT32_C(0xF8001D30));
+    g_ram[0x1D12] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_CATCH_OPEN, 1U),
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 99U));
+    g_ram[0x1D13] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8001D20));
+    g_ram[0x1D14] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_FINISH_CALL_N, (2U << 8) | 1U),
+                              hw_imm10(OP_HALT, 0U));
+    /* Leaf at 0x1D20 pushes (DTP_SYMBOL, 0xFC00004A) and executes RETURN_SINGLE(IVORY_REG_TOS) */
+    g_ram[0x1D20] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 2U, 2U);
+    g_ram[0x1D21] = ivory_make_word(IVORY_CDR_JUMP, DTP_SYMBOL, UINT32_C(0xFC00004A));
+    g_ram[0x1D22] = pack_pair(IVORY_CDR_JUMP,
+                              hw_imm10(OP_RETURN_SINGLE, IVORY_REG_TOS),
+                              0U);
+    /* Cleanup at 0x1D30 pops ret_pc (0x1D22) and resumes RETURN_SINGLE(IVORY_REG_TOS) */
+    g_ram[0x1D30] = pack_pair(IVORY_CDR_JUMP,
+                              hw_enc(OP_JUMP, IVORY_ADDR_SP, 0U),
+                              0U);
+
+    assert(ivory_cpu_run(&cpu, 100U, 0U, false) == IVORY_HALTED);
+    assert((uint32_t)cpu.sp.q.pointer == outer_sp_before + 1U);
+    assert(cpu.cr.bits.cleanup_in_progress == 0U);
+    IvoryWord tail_ret;
+    assert(ivory_cpu_pop(&cpu, &tail_ret) == IVORY_OK);
+    assert(tail_ret.q.data_type == DTP_SYMBOL && tail_ret.q.pointer == UINT32_C(0xFC00004A));
+
+    /* Also verify RETURN_SINGLE(TOS) tail-returning through a frame WITHOUT cleanup (no SP leak) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001D40));
+    outer_sp_before = (uint32_t)cpu.sp.q.pointer;
+    g_ram[0x1D40] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8001D50));
+    g_ram[0x1D41] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_FINISH_CALL_N, (1U << 8) | 1U),
+                              hw_imm10(OP_HALT, 0U));
+    g_ram[0x1D50] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 2U, 2U);
+    g_ram[0x1D51] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8001D60));
+    g_ram[0x1D52] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_FINISH_CALL_N, (2U << 8) | 1U),
+                              hw_imm10(OP_HALT, 0U));
+    g_ram[0x1D60] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 2U, 2U);
+    g_ram[0x1D61] = ivory_make_word(IVORY_CDR_JUMP, DTP_SYMBOL, UINT32_C(0xFC0000CB));
+    g_ram[0x1D62] = pack_pair(IVORY_CDR_JUMP,
+                              hw_imm10(OP_RETURN_SINGLE, IVORY_REG_TOS),
+                              0U);
+
+    assert(ivory_cpu_run(&cpu, 100U, 0U, false) == IVORY_HALTED);
+    assert((uint32_t)cpu.sp.q.pointer == outer_sp_before + 1U);
+    assert(ivory_cpu_pop(&cpu, &tail_ret) == IVORY_OK);
+    assert(tail_ret.q.data_type == DTP_SYMBOL && tail_ret.q.pointer == UINT32_C(0xFC0000CB));
 }
 
 int main(void) {

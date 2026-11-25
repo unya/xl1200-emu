@@ -11,6 +11,7 @@
 #include <string.h>
 
 #define WD33C93_BLOCK_SIZE_BYTES 1280U
+#define WD33C93_CDROM_BLOCK_SIZE 2048U
 
 /* WD33C93 register indices (merlin-scsi-hardware.lisp:149-164) */
 #define WD_REG_OWN_ID        0x00U
@@ -70,6 +71,7 @@
 #define SCSI_OP_READ_6          0x08U
 #define SCSI_OP_WRITE_6         0x0AU
 #define SCSI_OP_INQUIRY         0x12U
+#define SCSI_OP_MODE_SENSE_6    0x1AU
 #define SCSI_OP_READ_CAPACITY   0x25U
 #define SCSI_OP_READ_10         0x28U
 #define SCSI_OP_WRITE_10        0x2AU
@@ -139,13 +141,19 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
     }
 
     case SCSI_OP_INQUIRY: {
-        static const uint8_t inquiry_data[36] = {
+        uint8_t inquiry_data[36] = {
             0x00U, 0x00U, 0x02U, 0x02U, 31U, 0x00U, 0x00U, 0x00U,
             'S', 'Y', 'M', 'B', 'O', 'L', 'I', 'C',
             'X', 'L', '1', '2', '0', '0', ' ', 'D',
             'I', 'S', 'K', ' ', ' ', ' ', ' ', ' ',
             '0', '0', '0', '1'
         };
+        if (target->is_cdrom) {
+            static const char cdrom_prod[] = "XL1200 CD-ROM   ";
+            inquiry_data[0] = 0x05U; /* CD-ROM peripheral device type */
+            inquiry_data[1] = 0x80U; /* RMB = removable medium */
+            memcpy(&inquiry_data[16], cdrom_prod, 16U);
+        }
         uint32_t len = cdb[4];
         if (xfer_req > 0U && xfer_req < len) {
             len = xfer_req;
@@ -154,6 +162,38 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
             len = (uint32_t)sizeof(inquiry_data);
         }
         memcpy(scsi->fifo, inquiry_data, len);
+        scsi->fifo_pos = 0U;
+        scsi->fifo_len = len;
+        wd_set_xfer_count(scsi, (xfer_req > len) ? (xfer_req - len) : 0U);
+        break;
+    }
+
+    case SCSI_OP_MODE_SENSE_6: {
+        uint32_t blk_sz = target->block_size ? target->block_size : WD33C93_BLOCK_SIZE_BYTES;
+        uint64_t total_blocks = target->size_bytes / blk_sz;
+        uint32_t desc_blocks = (total_blocks > 0xFFFFFFU) ? 0xFFFFFFU : (uint32_t)total_blocks;
+        uint8_t mode[12];
+        mode[0]  = 0x0BU; /* Mode data length = 11 bytes following */
+        mode[1]  = 0x00U; /* Medium type */
+        mode[2]  = target->read_only ? 0x80U : 0x00U; /* WP bit */
+        mode[3]  = 0x08U; /* Block descriptor length = 8 bytes */
+        mode[4]  = 0x00U; /* Density code */
+        mode[5]  = (uint8_t)((desc_blocks >> 16) & 0xFFU);
+        mode[6]  = (uint8_t)((desc_blocks >> 8) & 0xFFU);
+        mode[7]  = (uint8_t)(desc_blocks & 0xFFU);
+        mode[8]  = 0x00U; /* Reserved */
+        mode[9]  = (uint8_t)((blk_sz >> 16) & 0xFFU);
+        mode[10] = (uint8_t)((blk_sz >> 8) & 0xFFU);
+        mode[11] = (uint8_t)(blk_sz & 0xFFU);
+
+        uint32_t len = cdb[4];
+        if (xfer_req > 0U && xfer_req < len) {
+            len = xfer_req;
+        }
+        if (len > (uint32_t)sizeof(mode)) {
+            len = (uint32_t)sizeof(mode);
+        }
+        memcpy(scsi->fifo, mode, len);
         scsi->fifo_pos = 0U;
         scsi->fifo_len = len;
         wd_set_xfer_count(scsi, (xfer_req > len) ? (xfer_req - len) : 0U);
@@ -313,6 +353,7 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
         return;
     }
 
+    scsi->pending_disconnect = true;
     wd_raise_irq(scsi, WD_STAT_SELECT_XFER_OK);
 }
 
@@ -325,6 +366,8 @@ static void wd_execute_command(Wd33c93Scsi *scsi, uint8_t cmd) {
         uint8_t rst_status = (own_id & 0x08U) ? WD_STAT_RESET_EAF : WD_STAT_RESET_PLAIN;
         scsi->fifo_pos = 0U;
         scsi->fifo_len = 0U;
+        scsi->dma_pending = false;
+        scsi->pending_disconnect = false;
         scsi->regs[WD_REG_CMD_PHASE] = 0x00U;
         wd_raise_irq(scsi, rst_status);
         break;
@@ -337,12 +380,14 @@ static void wd_execute_command(Wd33c93Scsi *scsi, uint8_t cmd) {
         break;
 
     case WD_CMD_DISCONNECT:
+        scsi->pending_disconnect = false;
         wd_raise_irq(scsi, WD_STAT_DISCONNECT);
         break;
 
     case WD_CMD_SELECT_WITH_ATN:
     case WD_CMD_SELECT_WITHOUT_ATN: {
         uint8_t target_id = (uint8_t)(scsi->regs[WD_REG_DEST_ID] & 0x07U);
+        scsi->pending_disconnect = false;
         if (!scsi->targets[target_id].attached) {
             wd_raise_irq(scsi, WD_STAT_SELECT_TIMEOUT);
         } else {
@@ -354,6 +399,7 @@ static void wd_execute_command(Wd33c93Scsi *scsi, uint8_t cmd) {
     case WD_CMD_SELECT_ATN_AND_XFER:
     case WD_CMD_SELECT_NO_ATN_AND_XFER: {
         uint8_t target_id = (uint8_t)(scsi->regs[WD_REG_DEST_ID] & 0x07U);
+        scsi->pending_disconnect = false;
         if (!scsi->targets[target_id].attached) {
             wd_raise_irq(scsi, WD_STAT_SELECT_TIMEOUT);
         } else {
@@ -399,6 +445,7 @@ void scsi_wd33c93_reset(Wd33c93Scsi *scsi) {
     scsi->aux_status = WD_AUX_INT;
     scsi->irq_pending = false;
     scsi->dma_pending = false;
+    scsi->pending_disconnect = false;
 }
 
 IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
@@ -414,6 +461,7 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
     }
     t->attached = false;
     t->size_bytes = 0U;
+    t->is_cdrom = false;
 
     FILE *fp = fopen(image_path, read_only ? "rb" : "r+b");
     if (fp == NULL) {
@@ -436,6 +484,18 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
     t->block_size = WD33C93_BLOCK_SIZE_BYTES;
     t->attached = true;
     t->read_only = read_only;
+    t->is_cdrom = false;
+    return IVORY_OK;
+}
+
+IvoryStatus scsi_wd33c93_attach_cdrom(Wd33c93Scsi *scsi, uint8_t target_id,
+                                      const char *image_path) {
+    IvoryStatus st = scsi_wd33c93_attach_disk(scsi, target_id, image_path, true);
+    if (st != IVORY_OK) {
+        return st;
+    }
+    scsi->targets[target_id].block_size = WD33C93_CDROM_BLOCK_SIZE;
+    scsi->targets[target_id].is_cdrom = true;
     return IVORY_OK;
 }
 
@@ -520,11 +580,15 @@ void scsi_wd33c93_write_port(Wd33c93Scsi *scsi, uint32_t pma, uint32_t value) {
             scsi->regs[WD_REG_STATUS] = WD_STAT_RESET_PLAIN;
             scsi->aux_status = WD_AUX_INT;
             scsi->irq_pending = false;
+            scsi->dma_pending = false;
+            scsi->pending_disconnect = false;
         } else if ((prev & MERLIN_SCSI_CTRL_INHIBIT_WD_RESET) == 0U &&
                    (value & MERLIN_SCSI_CTRL_INHIBIT_WD_RESET) != 0U) {
             /* Releasing hardware reset sets WD33C93 reset-complete interrupt */
             scsi->fifo_pos = 0U;
             scsi->fifo_len = 0U;
+            scsi->dma_pending = false;
+            scsi->pending_disconnect = false;
             wd_raise_irq(scsi, WD_STAT_RESET_PLAIN);
         }
         return;
@@ -573,7 +637,22 @@ void scsi_wd33c93_write_port(Wd33c93Scsi *scsi, uint32_t pma, uint32_t value) {
 }
 
 void scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint32_t io_sram_words) {
-    if (scsi == NULL || io_sram == NULL || io_sram_words == 0U || !scsi->dma_pending) {
+    if (scsi == NULL) {
+        return;
+    }
+
+    /*
+     * Stage 2 of WD33C93A SELECT_AND_TRANSFER: after guest reads WD_REG_STATUS
+     * (0x16) clearing AUX_STATUS.INT, raise follow-up WD_STAT_DISCONNECT (0x85)
+     * even if guest has already restored DMA_DISABLE=1 (0xB7).
+     */
+    if (scsi->pending_disconnect && (scsi->aux_status & WD_AUX_INT) == 0U) {
+        scsi->pending_disconnect = false;
+        wd_raise_irq(scsi, WD_STAT_DISCONNECT);
+        return;
+    }
+
+    if (io_sram == NULL || io_sram_words == 0U || !scsi->dma_pending) {
         return;
     }
     if ((scsi->merlin_ctrl & MERLIN_SCSI_CTRL_DMA_DISABLE) != 0U) {
@@ -615,6 +694,7 @@ void scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint32_t io
         scsi->fifo_len = 0U;
         scsi->aux_status &= (uint8_t)~WD_AUX_DBR;
         scsi->dma_pending = false;
+        scsi->pending_disconnect = true;
         wd_raise_irq(scsi, WD_STAT_SELECT_XFER_OK);
     } else {
         /*
