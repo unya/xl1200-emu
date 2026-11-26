@@ -20,6 +20,7 @@
 
 #define MAIN_CONTINUOUS_SLICE     UINT64_C(50000)
 #define MAIN_MAX_TICK_US          UINT64_C(20000)
+#define MAIN_MAX_CATCHUP_US       UINT64_C(2000) /* Strictly < Genera 2.5 ms periodic timer */
 #define PUPPET_DEFAULT_WAIT_CHUNK UINT64_C(50000)
 #define PUPPET_KEY_EDGE_STEPS     UINT64_C(50000)
 
@@ -1574,7 +1575,7 @@ int main(int argc, char **argv) {
                 service_panel_reset_requests(cpu, board, &dbg,
                                              &halt_announced, &run_status);
                 if (!cpu->halted && !(dbg.active && dbg.paused)) {
-                    uint64_t exec_us = executed;
+                    uint64_t exec_us = executed / IVORY_INSTRS_PER_US;
                     struct timespec now_ts;
                     uint64_t real_us = 0U;
                     if (have_ts && clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0) {
@@ -1587,8 +1588,13 @@ int main(int argc, char **argv) {
                         have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
                     }
                     uint64_t catchup_us = (real_us > exec_us) ? (real_us - exec_us) : 0U;
+                    if (catchup_us > MAIN_MAX_CATCHUP_US) {
+                        catchup_us = MAIN_MAX_CATCHUP_US;
+                    }
                     if (api) {
-                        api->merlin_tick(board, cpu, catchup_us);
+                        if (catchup_us > 0U && cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
+                            api->merlin_tick(board, cpu, catchup_us);
+                        }
                         if (mem->io_sram) {
                             api->eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
                         }

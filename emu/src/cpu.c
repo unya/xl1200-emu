@@ -1188,10 +1188,11 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
     cpu->instr_count++;
     cpu->cycle_count++;
 
+    uint64_t tick_us = ((cpu->cycle_count % IVORY_INSTRS_PER_US) == 0U) ? 1U : 0U;
     if (cpu->mem && cpu->mem->board) {
-        merlin_tick(cpu->mem->board, cpu, 1U);
-    } else {
-        cpu->microsecond_clock++;
+        merlin_tick(cpu->mem->board, cpu, tick_us);
+    } else if (tick_us > 0U) {
+        cpu->microsecond_clock += (uint32_t)tick_us;
     }
 
     if (was_instr_trace && st == IVORY_OK && !cpu->halted) {

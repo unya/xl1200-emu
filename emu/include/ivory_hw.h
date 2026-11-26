@@ -59,6 +59,14 @@ extern "C" {
 #define IVORY_HALFWORD_MASK      UINT32_C(0x0003FFFF)
 
 /*
+ * Authentic XL1200 / Ivory Rev 4 macroinstruction-to-microsecond pacing (~4 MIPS
+ * at 8-10 MHz clock). One microsecond advances every IVORY_INSTRS_PER_US
+ * instructions, so Genera's 2.5 ms periodic timer (*TIMER-PERIOD* = 25000 ticks
+ * at 10 MHz) fires every 10,000 instructions.
+ */
+#define IVORY_INSTRS_PER_US      4U
+
+/*
  * CDR Codes (*CDR-CODES*, sysdef.lisp:496-500)
  * Stored in bits <39:38> (%%Q-CDR-CODE = (byte 2 38.)).
  */

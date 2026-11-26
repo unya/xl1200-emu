@@ -471,8 +471,36 @@ static void test_sequencer_evcp_calls_and_closures(void) {
     assert(tos.q.data_type == DTP_FIXNUM && tos.q.pointer == 92U);
     assert(cpu.fp.q.pointer == UINT32_C(0xF8000000));
     assert(g_stub_merlin_calls == cpu.instr_count);
-    assert(g_stub_merlin_ticks == cpu.instr_count);
+    assert(g_stub_merlin_ticks == (cpu.instr_count / IVORY_INSTRS_PER_US));
     assert(cpu.microsecond_clock == 0U); /* merlin_tick owns clock when board is attached */
+
+    /* Verify exact 4-instruction-per-us pacing with board attached (1us on every 4th instr, 0us on others) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001040));
+    for (uint32_t w = 0U; w < 4U; w++) {
+        g_ram[0x1040U + w] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_NO_OP, 0U, 0U),
+                                       hw_enc(OP_NO_OP, 0U, 0U));
+    }
+    for (uint64_t step = 1U; step <= 8U; step++) {
+        uint64_t prev_ticks = g_stub_merlin_ticks;
+        assert(ivory_cpu_step(&cpu) == IVORY_OK);
+        assert(g_stub_merlin_calls == step);
+        uint64_t delta = g_stub_merlin_ticks - prev_ticks;
+        assert(delta == (((step % IVORY_INSTRS_PER_US) == 0U) ? 1U : 0U));
+    }
+    assert(g_stub_merlin_ticks == 2U);
+
+    /* Verify fallback microsecond_clock without a board increments by 1 every 4 instructions */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001040));
+    mem.board = NULL;
+    for (uint32_t w = 0U; w < 4U; w++) {
+        g_ram[0x1040U + w] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_NO_OP, 0U, 0U),
+                                       hw_enc(OP_NO_OP, 0U, 0U));
+    }
+    for (uint64_t step = 1U; step <= 8U; step++) {
+        assert(ivory_cpu_step(&cpu) == IVORY_OK);
+        assert(cpu.microsecond_clock == (uint32_t)(step / IVORY_INSTRS_PER_US));
+    }
+    assert(g_stub_merlin_calls == 0U);
 }
 
 static void test_traps_fep_and_double_fault(void) {

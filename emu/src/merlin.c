@@ -285,8 +285,6 @@ static void merlin_timer_write(MerlinBoard *board, uint32_t offset, uint32_t val
                 board->timers[TIMER_IDX_IRQ] &= ~0x01U;
             } else if (sc == 0U) {
                 board->timers[TIMER_IDX_IRQ] &= ~0x02U;
-            } else if (sc == 1U && mode == 0U && !board->pit.ch[0].armed) {
-                board->timers[TIMER_IDX_IRQ] &= ~0x02U;
             }
         }
         pit_sync_mirror(board);
@@ -577,7 +575,8 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
 
     /*
      * Interval timer: 82C54 Counter 1 clocked at 1 MHz (mode 2 rate generator)
-     * cascaded into Counter 0 (mode 0) -> %%merlin-interrupt-timer1&2 (bit 1)
+     * physically cascaded into Counter 0 (OUT1 -> CLK0, mode 0) -> timer1&2 (bit 1).
+     * Counter 0 never advances when Counter 1 is disarmed.
      */
     if (board->pit.ch[1].armed) {
         uint64_t c1_pulses = pit_advance_channel(&board->pit.ch[1], delta_us);
@@ -585,10 +584,6 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
             if (pit_advance_channel(&board->pit.ch[0], c1_pulses) > 0U) {
                 board->timers[TIMER_IDX_IRQ] |= 0x02U;
             }
-        }
-    } else if (board->pit.ch[0].armed) {
-        if (pit_advance_channel(&board->pit.ch[0], delta_us) > 0U) {
-            board->timers[TIMER_IDX_IRQ] |= 0x02U;
         }
     }
 

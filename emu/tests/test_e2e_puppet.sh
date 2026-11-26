@@ -58,12 +58,14 @@ fail_with_output() {
 
 # ==============================================================================
 # Check 1: Unattended boot past ESDI disk controller initialization
+# (At 4 MIPS / IVORY_INSTRS_PER_US=4U, 45M steps = 11.25s simulated time,
+#  clearing FEP Device PROM's ~7s auto-boot countdown.)
 # ==============================================================================
-echo "=== E2E Check 1: Unattended boot past ESDI init (20M steps) ==="
+echo "=== E2E Check 1: Unattended boot past ESDI init (45M steps) ==="
 OUT1="$("${EMU_BIN}" \
     --rom "${ROM_PATH}" \
     ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
-    --puppet "step 20000000; state")"
+    --puppet "step 45000000; state")"
 
 STATE1="$(printf '%s\n' "${OUT1}" | grep -E '^OK state ' | tail -n 1 || true)"
 if [[ -z "${STATE1}" ]]; then
@@ -84,8 +86,8 @@ fi
 if ! [[ "${NONBG1}" =~ ^[0-9]+$ ]] || (( NONBG1 <= 2000 )); then
     fail_with_output "Check 1" "expected vram_nonbg > 2000, got '${NONBG1}'" "${OUT1}"
 fi
-if ! [[ "${INSTR1}" =~ ^[0-9]+$ ]] || (( INSTR1 < 20000000 )); then
-    fail_with_output "Check 1" "expected instr >= 20000000, got '${INSTR1}'" "${OUT1}"
+if ! [[ "${INSTR1}" =~ ^[0-9]+$ ]] || (( INSTR1 < 45000000 )); then
+    fail_with_output "Check 1" "expected instr >= 45000000, got '${INSTR1}'" "${OUT1}"
 fi
 echo "PASS [Check 1]: instr=${INSTR1} leds=${LEDS1} vram_nonbg=${NONBG1} halted=${HALTED1}"
 
@@ -96,7 +98,7 @@ echo "=== E2E Check 2: Interactive Device PROM menu (SLB + 8237 RX DMA) ==="
 OUT2="$("${EMU_BIN}" \
     --rom "${ROM_PATH}" \
     ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
-    --puppet 'step 3100000; key Space; wait-vram 1000000 50000; state; type 0\r; wait-vram 5000000 50000; state')"
+    --puppet 'step 3100000; key Space; wait-vram 1000000 50000; state; type 0\r; wait-vram 20000000 50000; state')"
 
 WAIT_LINES="$(printf '%s\n' "${OUT2}" | grep -E '^OK wait-vram ' || true)"
 WAIT_COUNT="$(printf '%s\n' "${WAIT_LINES}" | grep -c '^OK wait-vram ' || true)"
@@ -205,7 +207,7 @@ if [[ -f "${CDROM_PATH}" ]]; then
         --rom "${ROM_PATH}" \
         --cdrom "${CDROM_PATH}" \
         ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
-        --puppet 'step 3100000; key Space; wait-vram 1000000 50000; type 1\r; wait-vram 5000000 50000; type 4\r; wait-vram 1000000 50000; wait-vram 5000000 50000; wait-vram 1000000 50000; type Y\r; step 6000000; type Y\r; step 15000000; state; key Help; step 4000000; state')"
+        --puppet 'step 3100000; key Space; wait-vram 1000000 50000; type 1\r; wait-vram 20000000 50000; type 4\r; wait-vram 2000000 50000; wait-vram 5000000 50000; wait-vram 2000000 50000; type Y\r; step 6000000; type Y\r; step 25000000; state; key Help; step 4000000; state')"
 
     if printf '%s\n' "${OUT4}" | grep -qE '^ERR '; then
         fail_with_output "Check 4" "unexpected ERR response during CD-ROM FEP Kernel boot" "${OUT4}"
@@ -274,7 +276,7 @@ if [[ -f "${CDROM_PATH}" ]]; then
         --disk-overlay "${TMP_FEPFS}" \
         --overlay-file "${TMP_OVL}" \
         ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
-        --puppet 'step 3100000; key Space; wait-vram 1000000 50000; type 1\r; wait-vram 5000000 50000; type 4\r; wait-vram 1000000 50000; wait-vram 5000000 50000; wait-vram 1000000 50000; type Y\r; step 6000000; type Y\r; step 15000000; state; type Show Directory FEP7:\r; step 10000000; state')"
+        --puppet 'step 3100000; key Space; wait-vram 1000000 50000; type 1\r; wait-vram 20000000 50000; type 4\r; wait-vram 2000000 50000; wait-vram 5000000 50000; wait-vram 2000000 50000; type Y\r; step 6000000; type Y\r; step 25000000; state; type Show Directory FEP7:\r; step 35000000; state')"
 
     SHA5_AFTER="$(sha256sum "${TMP_FEPFS}" | awk '{print $1}')"
     if [[ "${SHA5_BEFORE}" != "${SHA5_AFTER}" ]]; then

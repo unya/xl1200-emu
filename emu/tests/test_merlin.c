@@ -352,6 +352,50 @@ static void test_timers_and_irq_aggregation(void) {
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
     assert(!merlin_irq_asserted(&board));
 
+    /*
+     * Regression test for Genera start-82C54-interval-timer cascade wiring (OUT1 -> CLK0):
+     * After loading Counter 0 while Counter 1 is stopped (#x70), Counter 0 must NOT
+     * count down during intermediate ticks before Counter 1 is primed (#x74/#x70/#x74)
+     * and loaded, nor may Counter 1 control writes (#x70) wipe timer1&2 IRQ bit 1.
+     */
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x70U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x30U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 0U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 3U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 0U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    merlin_tick(&board, NULL, 50U);
+    assert(board.pit.ch[0].count == 3U);
+    assert(board.pit.ch[0].armed == true);
+    assert((board.timers[9] & 0x02U) == 0U);
+    /* Complete Mode 2->0->2 priming on Counter 1 and load low-interval = 10 us */
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x74U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x70U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x74U)) == IVORY_OK);
+    assert(board.pit.ch[0].count == 3U && board.pit.ch[0].armed == true);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 1U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 10U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 1U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    merlin_tick(&board, NULL, 29U);
+    assert((board.timers[9] & 0x02U) == 0U);
+    assert(board.pit.ch[0].armed == true);
+    merlin_tick(&board, NULL, 1U);
+    assert((board.timers[9] & 0x02U) == 0x02U);
+    assert(board.pit.ch[0].armed == false);
+    /* Counter 1 control write (#x70) must NOT clear timer1&2 IRQ bit 1; Counter 0 (#x30) does */
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x70U)) == IVORY_OK);
+    assert((board.timers[9] & 0x02U) == 0x02U);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x30U)) == IVORY_OK);
+    assert((board.timers[9] & 0x02U) == 0U);
+
     /* Test 82C54 Mode 3 (Square Wave), Mode 4 (Software Strobe), BCD, & Counter Latch */
     /* Counter 2: Mode 3 square wave, LSB-only, count=100 (10 us at 10 MHz) */
     assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
