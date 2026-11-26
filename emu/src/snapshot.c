@@ -1032,6 +1032,20 @@ void ivory_ckpt_record_reset(IvoryCheckpointStore *store, uint64_t instr_count) 
     append_input_event(store, ev);
 }
 
+void ivory_ckpt_record_timer_tick(IvoryCheckpointStore *store, uint64_t instr_count,
+                                  uint32_t delta_us) {
+    if (delta_us == 0U) {
+        return;
+    }
+    IvoryInputEvent ev;
+    ev.instr_count = instr_count;
+    ev.kind = IVORY_INPUT_TIMER_TICK;
+    ev.arg0 = 0;
+    ev.arg1 = 0;
+    ev.arg2 = delta_us;
+    append_input_event(store, ev);
+}
+
 void ivory_ckpt_truncate_log_after(IvoryCheckpointStore *store, uint64_t instr_count) {
     if (store == NULL || store->input_log == NULL) {
         return;
@@ -1048,7 +1062,6 @@ void ivory_ckpt_truncate_log_after(IvoryCheckpointStore *store, uint64_t instr_c
 uint32_t ivory_ckpt_replay_events_at(const IvoryCheckpointStore *store, uint64_t instr_count,
                                      size_t *cursor, IvoryCpu *cpu, MerlinBoard *board,
                                      const IvoryCoreApi *api) {
-    (void)cpu;
     if (store == NULL || board == NULL || store->input_log == NULL) {
         return 0U;
     }
@@ -1084,6 +1097,11 @@ uint32_t ivory_ckpt_replay_events_at(const IvoryCheckpointStore *store, uint64_t
             break;
         case IVORY_INPUT_RESET:
             board->console.reset_requested = true;
+            break;
+        case IVORY_INPUT_TIMER_TICK:
+            if (api != NULL && api->merlin_tick != NULL && ev->arg2 > 0U) {
+                api->merlin_tick(board, cpu, (uint64_t)ev->arg2);
+            }
             break;
         default:
             break;

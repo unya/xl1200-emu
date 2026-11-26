@@ -635,7 +635,9 @@ struct IvoryCpu {
 
     IvoryMem               *mem;
     int                     trap_depth;
-    uint64_t                _reserved[16];
+    bool                    external_clock;
+    uint8_t                 _clk_pad[7];
+    uint64_t                _reserved[15];
 };
 
 /* Core CPU lifecycle & execution (cpu.c) */
@@ -701,9 +703,15 @@ typedef struct DebugCtlServer {
     DebugCtlClient        clients[DEBUG_CTL_MAX_CLIENTS];
     IvoryCoreLoader      *core;
     IvoryCheckpointStore *ckpts;
+    bool                  realtime_clock;
+    uint64_t              rt_last_ns;
+    uint64_t              rt_rem_ns;
+    uint64_t              rt_pending_us;
 } DebugCtlServer;
 
 void        debug_ctl_init(DebugCtlServer *srv);
+void        debug_ctl_set_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu, bool enabled);
+void        debug_ctl_clock_reset_anchor(DebugCtlServer *srv);
 IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path);
 void        debug_ctl_close(DebugCtlServer *srv);
 bool        debug_ctl_has_breakpoint(const DebugCtlServer *srv, uint32_t vma);

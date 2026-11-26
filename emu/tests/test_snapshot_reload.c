@@ -499,16 +499,27 @@ static void test_deterministic_input_log_and_replay(const IvoryCoreApi *api) {
     api->ivory_cpu_reset(cpu, 0xF8001000U);
     assert(cpu->instr_count == 0U);
 
+    /* Arm 82C54 Counter 2 (Mode 0, 5000 ticks = 500 us at 10 MHz) to verify TIMER_TICK replay */
+    assert(api->merlin_io_write(board, MERLIN_TIMER_BASE_PMA + 3U,
+                                ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB0U)) == IVORY_OK);
+    assert(api->merlin_io_write(board, MERLIN_TIMER_BASE_PMA + 2U,
+                                ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 5000U & 0xFFU)) == IVORY_OK);
+    assert(api->merlin_io_write(board, MERLIN_TIMER_BASE_PMA + 2U,
+                                ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (5000U >> 8) & 0xFFU)) == IVORY_OK);
+    assert(board->pit.ch[2].armed && board->pit.ch[2].count == 5000U);
+
     uint32_t cp0 = 0U;
     assert(ivory_ckpt_take(&store, cpu, mem, board, api, "t0", true, &cp0) == IVORY_OK);
 
-    /* Record all 5 event types at distinct instruction counts */
+    /* Record all 6 event types at distinct instruction counts (delta_us=0 must be ignored) */
     ivory_ckpt_record_key(&store, 1U, 0x0123U);
     ivory_ckpt_record_mouse(&store, 2U, 7, -4, 0x05U);
     ivory_ckpt_record_serial_rx(&store, 3U, 0U, (uint8_t)'Z');
     ivory_ckpt_record_nmi(&store, 4U);
     ivory_ckpt_record_reset(&store, 5U);
-    assert(store.input_count == 5U);
+    ivory_ckpt_record_timer_tick(&store, 6U, 0U);
+    ivory_ckpt_record_timer_tick(&store, 6U, 125U);
+    assert(store.input_count == 6U);
 
     /* Restore t0 and deterministically step + replay */
     assert(ivory_ckpt_restore(&store, cp0, cpu, mem, board, api) == IVORY_OK);
@@ -556,15 +567,24 @@ static void test_deterministic_input_log_and_replay(const IvoryCoreApi *api) {
     assert(cpu->instr_count == 5U);
     assert(ivory_ckpt_replay_events_at(&store, cpu->instr_count, &cursor, cpu, board, api) == 1U);
     assert(board->console.reset_requested == true);
-    assert(cursor == 5U);
+
+    /* Step to instr 6 -> TIMER_TICK (125 us -> microsecond_clock += 125, PIT ch[2] -= 1250) */
+    assert(api->ivory_cpu_step(cpu) == IVORY_OK);
+    assert(cpu->instr_count == 6U);
+    uint32_t us_before = cpu->microsecond_clock;
+    uint16_t c2_before = board->pit.ch[2].count;
+    assert(ivory_ckpt_replay_events_at(&store, cpu->instr_count, &cursor, cpu, board, api) == 1U);
+    assert(cpu->microsecond_clock == us_before + 125U);
+    assert(board->pit.ch[2].count == (uint16_t)(c2_before - 1250U));
+    assert(cursor == 6U);
 
     /* Verify auto-checkpoint & find_nearest */
     ivory_ckpt_configure(&store, 10U, 0U, 2U);
     assert(ivory_ckpt_maybe_auto(&store, cpu, mem, board, api) == true);
     const IvoryCheckpoint *nearest = ivory_ckpt_find_nearest(&store, 4U);
     assert(nearest != NULL && nearest->id == cp0);
-    nearest = ivory_ckpt_find_nearest(&store, 5U);
-    assert(nearest != NULL && nearest->instr_count == 5U);
+    nearest = ivory_ckpt_find_nearest(&store, 6U);
+    assert(nearest != NULL && nearest->instr_count == 6U);
 
     /* Verify truncate_log_after */
     ivory_ckpt_truncate_log_after(&store, 2U);

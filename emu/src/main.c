@@ -19,8 +19,6 @@
 #include <unistd.h>
 
 #define MAIN_CONTINUOUS_SLICE     UINT64_C(50000)
-#define MAIN_MAX_TICK_US          UINT64_C(20000)
-#define MAIN_MAX_CATCHUP_US       UINT64_C(2000) /* Strictly < Genera 2.5 ms periodic timer */
 #define PUPPET_DEFAULT_WAIT_CHUNK UINT64_C(50000)
 #define PUPPET_KEY_EDGE_STEPS     UINT64_C(50000)
 
@@ -33,6 +31,12 @@ static void handle_stop_signal(int signo) {
     (void)signo;
     g_stop_requested = 1;
 }
+
+typedef enum ClockMode {
+    CLOCK_MODE_AUTO          = 0,
+    CLOCK_MODE_REALTIME      = 1,
+    CLOCK_MODE_DETERMINISTIC = 2
+} ClockMode;
 
 typedef enum CliScsiMode {
     CLI_SCSI_RO      = 0,
@@ -81,6 +85,7 @@ typedef struct EmuCliConfig {
     uint64_t    max_steps;
     bool        has_break;
     uint32_t    break_vma;
+    ClockMode   clock_mode;
 } EmuCliConfig;
 
 static void print_usage(const char *prog) {
@@ -121,6 +126,9 @@ static void print_usage(const char *prog) {
             "  --trace                 Enable instruction execution trace\n"
             "  --steps <count>         Stop after <count> instructions\n"
             "  --break <hex_vma>       Break at VMA (hex, e.g. 0xF8007162)\n"
+            "  --clock <realtime|deterministic>\n"
+            "                          Timer pacing mode (default: realtime for continuous runs,\n"
+            "                          deterministic for --steps / --puppet)\n"
             "  -h, --help              Show this help message\n",
             prog, (unsigned)DEFAULT_CDROM_SCSI_ID);
 }
@@ -481,6 +489,21 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
             }
             cfg->has_break = true;
             cfg->break_vma = (uint32_t)val;
+        } else if (strcmp(arg, "--clock") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --clock requires 'realtime' or 'deterministic'\n");
+                return false;
+            }
+            const char *mode = argv[++i];
+            if (strcmp(mode, "realtime") == 0) {
+                cfg->clock_mode = CLOCK_MODE_REALTIME;
+            } else if (strcmp(mode, "deterministic") == 0) {
+                cfg->clock_mode = CLOCK_MODE_DETERMINISTIC;
+            } else {
+                fprintf(stderr, "error: invalid --clock mode '%s' (expected 'realtime' or 'deterministic')\n",
+                        mode);
+                return false;
+            }
         } else {
             fprintf(stderr, "error: unknown option '%s'\n", arg);
             return false;
@@ -1093,16 +1116,6 @@ static bool puppet_run_stdio(PuppetContext *ctx) {
     return !ctx->had_error && ((int)ctx->last_run_status >= 0);
 }
 
-static uint64_t timespec_diff_us(const struct timespec *a, const struct timespec *b) {
-    int64_t ds = (int64_t)b->tv_sec - (int64_t)a->tv_sec;
-    int64_t dn = (int64_t)b->tv_nsec - (int64_t)a->tv_nsec;
-    int64_t total_us = ds * INT64_C(1000000) + dn / INT64_C(1000);
-    if (total_us <= 0) {
-        return 0U;
-    }
-    return (uint64_t)total_us;
-}
-
 static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
                                          DebugCtlServer *dbg,
                                          bool *halt_announced,
@@ -1126,9 +1139,12 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
             if (run_status) {
                 *run_status = IVORY_OK;
             }
-            if (dbg && dbg->active) {
-                dbg->break_hit = false;
-                board->console.cpu_paused = dbg->paused;
+            if (dbg) {
+                if (dbg->active) {
+                    dbg->break_hit = false;
+                    board->console.cpu_paused = dbg->paused;
+                }
+                debug_ctl_clock_reset_anchor(dbg);
             }
         }
         printf("\n[PANEL] NMI asserted (RESET trap 0o5101) -> status=%d (%s) pc=%s:0x%08X halted=%s\n",
@@ -1151,9 +1167,13 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
         if (run_status) {
             *run_status = IVORY_OK;
         }
-        if (dbg && dbg->active) {
-            dbg->break_hit = false;
-            board->console.cpu_paused = dbg->paused;
+        if (dbg) {
+            if (dbg->active) {
+                dbg->break_hit = false;
+                board->console.cpu_paused = dbg->paused;
+            }
+            cpu->external_clock = dbg->realtime_clock;
+            debug_ctl_clock_reset_anchor(dbg);
         }
         board->console.cpu_halted = false;
         printf("\n[PANEL] VMEbus RESET asserted (SYSRESET* / INIT -> 0xFFFE0040)\n");
@@ -1442,6 +1462,8 @@ int main(int argc, char **argv) {
 
     IvoryStatus run_status = IVORY_OK;
     bool puppet_active = (cfg.puppet_inline != NULL) || (cfg.puppet_file != NULL) || cfg.puppet_stdio;
+    bool use_realtime = (cfg.clock_mode == CLOCK_MODE_REALTIME) ||
+                        (cfg.clock_mode == CLOCK_MODE_AUTO && !puppet_active && !cfg.has_steps);
 
     /* Open live AF_UNIX debug/puppet control socket */
     if (cfg.debug_sock_path) {
@@ -1466,6 +1488,9 @@ int main(int argc, char **argv) {
                     auto_sock, (int)st, debug_ctl_status_name(st));
         }
     }
+
+    /* Configure timer pacing mode (also overrides loaded legacy .snap external_clock) */
+    debug_ctl_set_realtime_clock(&dbg, cpu, use_realtime);
 
     if (puppet_active) {
         PuppetContext pctx;
@@ -1499,8 +1524,6 @@ int main(int argc, char **argv) {
         } else {
             bool halt_announced = false;
             IvoryStatus halt_status = IVORY_OK;
-            struct timespec last_ts;
-            bool have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
 
             while (!g_stop_requested && !board->console.quit_requested && !dbg.quit_requested) {
                 if (dbg.active) {
@@ -1512,7 +1535,7 @@ int main(int argc, char **argv) {
                     if (halt_announced && !cpu->halted) {
                         halt_announced = false;
                         run_status = IVORY_OK;
-                        have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
+                        debug_ctl_clock_reset_anchor(&dbg);
                     }
                 }
                 api = core_loader.api;
@@ -1547,7 +1570,7 @@ int main(int argc, char **argv) {
                                                      &halt_announced, &run_status);
                         sdl_console_present(&board->console, mem);
                     }
-                    have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
+                    debug_ctl_clock_reset_anchor(&dbg);
                     if (!cpu->halted && !halt_announced) {
                         continue;
                     }
@@ -1563,42 +1586,18 @@ int main(int argc, char **argv) {
                                                      &halt_announced, &run_status);
                         sdl_console_present(&board->console, mem);
                     }
-                    have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
+                    debug_ctl_clock_reset_anchor(&dbg);
                     (void)debug_ctl_wait_fds(&dbg, 16);
                     continue;
                 }
-                uint64_t executed = 0U;
                 run_status = debug_ctl_run_budget(cpu, board, mem, &dbg,
                                                   MAIN_CONTINUOUS_SLICE, cfg.break_vma, cfg.has_break,
-                                                  sdl_opened, &executed);
+                                                  sdl_opened, NULL);
                 api = core_loader.api;
                 service_panel_reset_requests(cpu, board, &dbg,
                                              &halt_announced, &run_status);
-                if (!cpu->halted && !(dbg.active && dbg.paused)) {
-                    uint64_t exec_us = executed / IVORY_INSTRS_PER_US;
-                    struct timespec now_ts;
-                    uint64_t real_us = 0U;
-                    if (have_ts && clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0) {
-                        real_us = timespec_diff_us(&last_ts, &now_ts);
-                        last_ts = now_ts;
-                        if (real_us > MAIN_MAX_TICK_US) {
-                            real_us = MAIN_MAX_TICK_US;
-                        }
-                    } else {
-                        have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
-                    }
-                    uint64_t catchup_us = (real_us > exec_us) ? (real_us - exec_us) : 0U;
-                    if (catchup_us > MAIN_MAX_CATCHUP_US) {
-                        catchup_us = MAIN_MAX_CATCHUP_US;
-                    }
-                    if (api) {
-                        if (catchup_us > 0U && cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
-                            api->merlin_tick(board, cpu, catchup_us);
-                        }
-                        if (mem->io_sram) {
-                            api->eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
-                        }
-                    }
+                if (!cpu->halted && !(dbg.active && dbg.paused) && api && mem->io_sram) {
+                    api->eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
                 }
                 if (g_stop_requested) {
                     break;

@@ -574,6 +574,47 @@ int main(void) {
                     "stepping after live reload failed");
     }
 
+    /* 19b. Live clock mode query/switching & hw clock= output */
+    {
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "clock", resp, sizeof(resp)),
+                    "clock query failed");
+        ASSERT_TRUE(strstr(resp, "OK clock mode=deterministic") != NULL &&
+                    !srv.realtime_clock && !cpu->external_clock,
+                    "expected default deterministic clock mode");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "hw", resp, sizeof(resp)),
+                    "hw (deterministic) failed");
+        ASSERT_TRUE(strstr(resp, "clock=deterministic") != NULL,
+                    "hw missing clock=deterministic");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "clock realtime", resp, sizeof(resp)),
+                    "clock realtime failed");
+        ASSERT_TRUE(strstr(resp, "OK clock mode=realtime") != NULL &&
+                    srv.realtime_clock && cpu->external_clock,
+                    "clock realtime did not enable external_clock");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "clock", resp, sizeof(resp)),
+                    "clock query (realtime) failed");
+        ASSERT_TRUE(strstr(resp, "OK clock mode=realtime") != NULL,
+                    "clock query did not reflect realtime");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "hw", resp, sizeof(resp)),
+                    "hw (realtime) failed");
+        ASSERT_TRUE(strstr(resp, "clock=realtime") != NULL,
+                    "hw missing clock=realtime");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "clock invalid", resp, sizeof(resp)),
+                    "clock invalid failed");
+        ASSERT_TRUE(strstr(resp, "ERR clock") != NULL,
+                    "expected ERR for invalid clock mode");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "clock deterministic", resp, sizeof(resp)),
+                    "clock deterministic failed");
+        ASSERT_TRUE(strstr(resp, "OK clock mode=deterministic") != NULL &&
+                    !srv.realtime_clock && !cpu->external_clock,
+                    "clock deterministic did not restore deterministic mode");
+    }
+
     /* 20. quit sets quit_requested cleanly */
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "quit", resp, sizeof(resp)),
                 "quit failed");

@@ -19,11 +19,12 @@ extern "C" {
 #define IVORY_SNAP_VERSION 1U
 
 typedef enum IvoryInputEventKind {
-    IVORY_INPUT_KEY_PKT   = 1,
-    IVORY_INPUT_MOUSE     = 2,
-    IVORY_INPUT_SERIAL_RX = 3,
-    IVORY_INPUT_NMI       = 4,
-    IVORY_INPUT_RESET     = 5
+    IVORY_INPUT_KEY_PKT    = 1,
+    IVORY_INPUT_MOUSE      = 2,
+    IVORY_INPUT_SERIAL_RX  = 3,
+    IVORY_INPUT_NMI        = 4,
+    IVORY_INPUT_RESET      = 5,
+    IVORY_INPUT_TIMER_TICK = 6
 } IvoryInputEventKind;
 
 typedef struct IvoryInputEvent {
@@ -124,6 +125,8 @@ void        ivory_ckpt_record_serial_rx(IvoryCheckpointStore *store, uint64_t in
                                         uint8_t channel, uint8_t byte_val);
 void        ivory_ckpt_record_nmi(IvoryCheckpointStore *store, uint64_t instr_count);
 void        ivory_ckpt_record_reset(IvoryCheckpointStore *store, uint64_t instr_count);
+void        ivory_ckpt_record_timer_tick(IvoryCheckpointStore *store, uint64_t instr_count,
+                                         uint32_t delta_us);
 void        ivory_ckpt_truncate_log_after(IvoryCheckpointStore *store, uint64_t instr_count);
 uint32_t    ivory_ckpt_replay_events_at(const IvoryCheckpointStore *store, uint64_t instr_count,
                                         size_t *cursor, IvoryCpu *cpu, MerlinBoard *board,

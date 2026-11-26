@@ -24,10 +24,14 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
-#define DEBUG_CTL_SLICE_STEPS     UINT64_C(5000)
-#define DEBUG_CTL_KEY_EDGE_STEPS  UINT64_C(50000)
+#define DEBUG_CTL_SLICE_STEPS        UINT64_C(5000)
+#define DEBUG_CTL_RT_SLICE_STEPS     UINT64_C(2000)
+#define DEBUG_CTL_RT_MAX_POLL_US     UINT64_C(20000)
+#define DEBUG_CTL_RT_NON_EMU_CAP_US  UINT64_C(500)
+#define DEBUG_CTL_KEY_EDGE_STEPS     UINT64_C(50000)
 #define DEBUG_CTL_SAMPLE_TABLE    1024U
 #define DEBUG_CTL_SAMPLE_MAX      UINT64_C(500000)
 #define FNV1A_64_OFFSET           UINT64_C(0xCBF29CE484222325)
@@ -429,19 +433,28 @@ static void record_new_kbd_packets(DebugCtlServer *srv, uint64_t instr_count,
     }
 }
 
+static void debug_ctl_pump_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu,
+                                          MerlinBoard *board, const IvoryCoreApi *api);
+
 static IvoryStatus run_key_edge_steps(const IvoryCoreApi *api, IvoryCpu *cpu,
                                       MerlinBoard *board, IvoryMem *mem,
                                       DebugCtlServer *srv, bool sdl_opened) {
     uint64_t remaining = DEBUG_CTL_KEY_EDGE_STEPS;
     IvoryStatus st = IVORY_OK;
     while (remaining > 0U && !cpu->halted && !board->console.quit_requested) {
-        uint64_t slice = (remaining < DEBUG_CTL_SLICE_STEPS) ? remaining : DEBUG_CTL_SLICE_STEPS;
+        uint64_t step_cap = (srv && srv->realtime_clock)
+                                ? DEBUG_CTL_RT_SLICE_STEPS
+                                : DEBUG_CTL_SLICE_STEPS;
+        uint64_t slice = (remaining < step_cap) ? remaining : step_cap;
         uint64_t before = cpu->instr_count;
         st = api->ivory_cpu_run(cpu, slice, 0U, false);
         uint64_t delta = cpu->instr_count - before;
         remaining = (delta >= remaining) ? 0U : (remaining - delta);
         if (srv && srv->ckpts) {
             (void)ivory_ckpt_maybe_auto(srv->ckpts, cpu, mem, board, api);
+        }
+        if (srv && srv->realtime_clock && !cpu->halted) {
+            debug_ctl_pump_realtime_clock(srv, cpu, board, api);
         }
         if (sdl_opened) {
             sdl_console_poll_events(&board->console);
@@ -457,8 +470,74 @@ static IvoryStatus run_key_edge_steps(const IvoryCoreApi *api, IvoryCpu *cpu,
 }
 
 /* ========================================================================== *
- * Server Lifecycle & Breakpoints                                             *
+ * Server Lifecycle, Real-Time Clock Pumping & Breakpoints                    *
  * ========================================================================== */
+
+static uint64_t debug_ctl_now_mono_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0U;
+    }
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+void debug_ctl_clock_reset_anchor(DebugCtlServer *srv) {
+    if (!srv) {
+        return;
+    }
+    srv->rt_last_ns = debug_ctl_now_mono_ns();
+    srv->rt_rem_ns = 0U;
+    srv->rt_pending_us = 0U;
+}
+
+void debug_ctl_set_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu, bool enabled) {
+    if (srv) {
+        srv->realtime_clock = enabled;
+        debug_ctl_clock_reset_anchor(srv);
+    }
+    if (cpu) {
+        cpu->external_clock = enabled;
+    }
+}
+
+static void debug_ctl_pump_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu,
+                                          MerlinBoard *board, const IvoryCoreApi *api) {
+    if (!srv || !srv->realtime_clock || !cpu || cpu->halted || !api || !api->merlin_tick) {
+        return;
+    }
+    uint64_t now_ns = debug_ctl_now_mono_ns();
+    if (srv->rt_last_ns == 0U) {
+        srv->rt_last_ns = now_ns;
+        return;
+    }
+    uint64_t delta_ns = (now_ns > srv->rt_last_ns) ? (now_ns - srv->rt_last_ns) : 0U;
+    srv->rt_last_ns = now_ns;
+
+    uint64_t total_ns = srv->rt_rem_ns + delta_ns;
+    uint64_t elapsed_us = total_ns / UINT64_C(1000);
+    srv->rt_rem_ns = total_ns % UINT64_C(1000);
+    if (elapsed_us > DEBUG_CTL_RT_MAX_POLL_US) {
+        elapsed_us = DEBUG_CTL_RT_MAX_POLL_US;
+    }
+
+    srv->rt_pending_us += elapsed_us;
+    if (srv->rt_pending_us > DEBUG_CTL_RT_MAX_POLL_US) {
+        srv->rt_pending_us = DEBUG_CTL_RT_MAX_POLL_US;
+    }
+
+    uint64_t deliver_us = srv->rt_pending_us;
+    if (cpu->cr.bits.trap_mode != IVORY_TRAP_MODE_EMULATOR &&
+        deliver_us > DEBUG_CTL_RT_NON_EMU_CAP_US) {
+        deliver_us = DEBUG_CTL_RT_NON_EMU_CAP_US;
+    }
+    if (deliver_us > 0U) {
+        if (srv->ckpts != NULL && (srv->ckpts->count > 0U || srv->ckpts->auto_interval > 0U)) {
+            ivory_ckpt_record_timer_tick(srv->ckpts, cpu->instr_count, (uint32_t)deliver_us);
+        }
+        api->merlin_tick(board, cpu, deliver_us);
+        srv->rt_pending_us -= deliver_us;
+    }
+}
 
 void debug_ctl_init(DebugCtlServer *srv) {
     if (!srv) {
@@ -485,10 +564,15 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
 
     IvoryCoreLoader *saved_core = srv->core;
     IvoryCheckpointStore *saved_ckpts = srv->ckpts;
+    bool saved_rt = srv->realtime_clock;
     debug_ctl_close(srv);
     debug_ctl_init(srv);
     srv->core = saved_core;
     srv->ckpts = saved_ckpts;
+    srv->realtime_clock = saved_rt;
+    if (saved_rt) {
+        debug_ctl_clock_reset_anchor(srv);
+    }
 
     (void)unlink(sock_path);
 
@@ -702,6 +786,9 @@ static bool handle_cmd_sample(int fd, DebugCtlServer *srv, IvoryCpu *cpu,
             break;
         }
 
+        if (srv->realtime_clock && !srv->paused && (executed % DEBUG_CTL_RT_SLICE_STEPS) == 0U) {
+            debug_ctl_pump_realtime_clock(srv, cpu, board, api);
+        }
         if (sdl_opened && (executed % DEBUG_CTL_SLICE_STEPS) == 0U) {
             sdl_console_poll_events(&board->console);
             board->console.cpu_halted = cpu->halted;
@@ -710,6 +797,9 @@ static bool handle_cmd_sample(int fd, DebugCtlServer *srv, IvoryCpu *cpu,
         }
     }
 
+    if (srv->realtime_clock) {
+        debug_ctl_clock_reset_anchor(srv);
+    }
     if (srv->ckpts) {
         (void)ivory_ckpt_maybe_auto(srv->ckpts, cpu, mem, board, api);
     }
@@ -1005,8 +1095,8 @@ static const char *scsi_kind_name(const ScsiDiskTarget *t) {
     return "disk";
 }
 
-static bool handle_cmd_hw(int fd, const IvoryCoreApi *api, const IvoryCpu *cpu,
-                          const MerlinBoard *board) {
+static bool handle_cmd_hw(int fd, const DebugCtlServer *srv, const IvoryCoreApi *api,
+                          const IvoryCpu *cpu, const MerlinBoard *board) {
     if (!api) {
         return send_fmt(fd, "ERR hw core not loaded\n");
     }
@@ -1025,7 +1115,8 @@ static bool handle_cmd_hw(int fd, const IvoryCoreApi *api, const IvoryCpu *cpu,
         return false;
     }
     if (!send_fmt(fd,
-                  "  timers  : pit c0=%u(a=%u) c1=%u(a=%u) c2=%u(a=%u) irq=0x%02X us_clock=0x%08X interval_cnt=0x%08X interval_ctrl=0x%08X\n",
+                  "  timers  : clock=%s pit c0=%u(a=%u) c1=%u(a=%u) c2=%u(a=%u) irq=0x%02X us_clock=0x%08X interval_cnt=0x%08X interval_ctrl=0x%08X\n",
+                  (srv && srv->realtime_clock) ? "realtime" : "deterministic",
                   (unsigned)pit->ch[0].count, pit->ch[0].armed ? 1U : 0U,
                   (unsigned)pit->ch[1].count, pit->ch[1].armed ? 1U : 0U,
                   (unsigned)pit->ch[2].count, pit->ch[2].armed ? 1U : 0U,
@@ -1315,6 +1406,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
             "  break <hex> | del <hex> | clear | list - manage up to 8 VMA breakpoints\n"
             "  watch pma|vma <hex> | list | clear [idx] - manage up to 4 write watchpoints\n"
             "  trace on | off              - toggle instruction trace\n"
+            "  clock [realtime|deterministic] - query or switch timer pacing mode\n"
             "  regs                        - dump full Ivory CPU register state\n"
             "  bt [max_frames]             - non-destructive stack frame backtrace\n"
             "  sample [N]                  - run N steps (default 20000) and show top-16 hot PCs\n"
@@ -1361,6 +1453,8 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         srv->paused = false;
         srv->break_hit = false;
         board->console.cpu_paused = false;
+        cpu->external_clock = srv->realtime_clock;
+        debug_ctl_clock_reset_anchor(srv);
         return send_state_reply(fd, "cont", srv, cpu, board, mem);
     }
 
@@ -1484,8 +1578,24 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         return handle_cmd_pma(fd, api, mem, rest);
     }
 
+    if (strcmp(line, "clock") == 0) {
+        if (*rest == '\0') {
+            return send_fmt(fd, "OK clock mode=%s\n",
+                            srv->realtime_clock ? "realtime" : "deterministic");
+        }
+        if (strcmp(rest, "realtime") == 0) {
+            debug_ctl_set_realtime_clock(srv, cpu, true);
+            return send_fmt(fd, "OK clock mode=realtime\n");
+        }
+        if (strcmp(rest, "deterministic") == 0) {
+            debug_ctl_set_realtime_clock(srv, cpu, false);
+            return send_fmt(fd, "OK clock mode=deterministic\n");
+        }
+        return send_fmt(fd, "ERR clock expected 'realtime' or 'deterministic'\n");
+    }
+
     if (strcmp(line, "hw") == 0) {
-        return handle_cmd_hw(fd, api, cpu, board);
+        return handle_cmd_hw(fd, srv, api, cpu, board);
     }
 
     if (strcmp(line, "watch") == 0) {
@@ -1528,6 +1638,8 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         }
         srv->paused = !cpu->halted;
         srv->break_hit = false;
+        cpu->external_clock = srv->realtime_clock;
+        debug_ctl_clock_reset_anchor(srv);
         board->console.cpu_halted = cpu->halted;
         board->console.cpu_paused = srv->paused;
         if (sdl_opened) {
@@ -1595,6 +1707,8 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
             }
         }
         srv->paused = !cpu->halted;
+        cpu->external_clock = srv->realtime_clock;
+        debug_ctl_clock_reset_anchor(srv);
         board->console.cpu_halted = cpu->halted;
         board->console.cpu_paused = srv->paused;
         if (sdl_opened) {
@@ -1637,6 +1751,8 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         }
         srv->paused = !cpu->halted;
         srv->break_hit = false;
+        cpu->external_clock = srv->realtime_clock;
+        debug_ctl_clock_reset_anchor(srv);
         board->console.cpu_halted = cpu->halted;
         board->console.cpu_paused = srv->paused;
         if (sdl_opened) {
@@ -1661,6 +1777,8 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         const char *bid = (srv->core->api && srv->core->api->build_id)
                               ? srv->core->api->build_id
                               : "unknown";
+        cpu->external_clock = srv->realtime_clock;
+        debug_ctl_clock_reset_anchor(srv);
         return send_fmt(fd, "OK reload gen=%u reloads=%u build=\"%s\" path=%s\n",
                         srv->core->generation, srv->core->reload_count, bid,
                         srv->core->source_path);
@@ -1700,6 +1818,8 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         api->merlin_warm_reset(board);
         (void)api->ivory_cpu_assert_init(cpu);
         srv->break_hit = false;
+        cpu->external_clock = srv->realtime_clock;
+        debug_ctl_clock_reset_anchor(srv);
         board->console.cpu_halted = false;
         board->console.cpu_paused = srv->paused;
         if (sdl_opened) {
@@ -1732,6 +1852,8 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         api->ivory_boot_comm_init_xl1200(m);
         api->ivory_cpu_reset(cpu, IVORY_BOOT_COMM_AREA_VMA + 0100U);
         srv->break_hit = false;
+        cpu->external_clock = srv->realtime_clock;
+        debug_ctl_clock_reset_anchor(srv);
         board->console.cpu_halted = false;
         board->console.cpu_paused = srv->paused;
         board->console.vram_dirty = true;
@@ -2044,12 +2166,13 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
     IvoryStatus st = IVORY_OK;
 
     bool dbg_active = (dbg != NULL && dbg->active);
+    bool realtime = (dbg != NULL && dbg->realtime_clock);
     bool has_auto_ckpt = (dbg != NULL && dbg->ckpts != NULL && dbg->ckpts->auto_interval > 0U);
     bool has_watch = (mem != NULL && mem->num_watchpoints > 0U);
     bool bounded = (steps > 0U);
 
-    /* Pure fast path when neither SDL, debug server, watchpoints, nor auto-checkpoints are active */
-    if (!sdl_opened && !dbg_active && !has_watch && !has_auto_ckpt) {
+    /* Pure fast path when neither SDL, debug server, watchpoints, auto-checkpoints, nor realtime clock are active */
+    if (!sdl_opened && !dbg_active && !has_watch && !has_auto_ckpt && !realtime) {
         st = api->ivory_cpu_run(cpu, steps, break_vma, has_break);
         if (out_executed) {
             *out_executed = cpu->instr_count - start_instr;
@@ -2061,8 +2184,9 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
     while (!board->console.quit_requested && !(dbg_active && dbg->quit_requested)) {
         if (dbg_active) {
             (void)debug_ctl_poll(dbg, cpu, board, mem, sdl_opened);
-            /* Reload may have swapped core_loader->api */
+            /* Reload may have swapped core_loader->api; live 'clock' cmd may toggle realtime */
             api = srv_core_api(dbg);
+            realtime = dbg->realtime_clock;
             if (!api) {
                 st = IVORY_ERR_INVALID_ARG;
                 break;
@@ -2073,6 +2197,7 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
         }
 
         if (dbg_active && dbg->paused) {
+            debug_ctl_clock_reset_anchor(dbg);
             board->console.cpu_halted = cpu->halted;
             board->console.cpu_paused = true;
             if (sdl_opened) {
@@ -2100,7 +2225,7 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
             break;
         }
 
-        uint64_t slice = DEBUG_CTL_SLICE_STEPS;
+        uint64_t slice = realtime ? DEBUG_CTL_RT_SLICE_STEPS : DEBUG_CTL_SLICE_STEPS;
         if (bounded && remaining < slice) {
             slice = remaining;
         }
@@ -2160,6 +2285,10 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
 
         if (dbg && dbg->ckpts && !cpu->halted) {
             (void)ivory_ckpt_maybe_auto(dbg->ckpts, cpu, mem, board, api);
+        }
+
+        if (realtime && !cpu->halted && !(dbg_active && dbg->paused)) {
+            debug_ctl_pump_realtime_clock(dbg, cpu, board, api);
         }
 
         board->console.cpu_halted = cpu->halted;

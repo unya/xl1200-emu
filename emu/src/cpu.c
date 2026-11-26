@@ -118,9 +118,11 @@ void ivory_cpu_reset(IvoryCpu *cpu, uint32_t entry_vma) {
     }
     IvoryMem *mem = cpu->mem;
     bool trace = cpu->trace_enabled;
+    bool ext_clk = cpu->external_clock;
     memset(cpu, 0, sizeof(*cpu));
     cpu->mem = mem;
     cpu->trace_enabled = trace;
+    cpu->external_clock = ext_clk;
 
     IvoryWord nil_word = ivory_make_word(IVORY_CDR_NEXT, DTP_NIL, IVORY_CANONICAL_NIL_VMA);
     IvoryWord t_word = ivory_make_word(IVORY_CDR_NEXT, DTP_SYMBOL, IVORY_CANONICAL_T_VMA);
@@ -1188,7 +1190,10 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
     cpu->instr_count++;
     cpu->cycle_count++;
 
-    uint64_t tick_us = ((cpu->cycle_count % IVORY_INSTRS_PER_US) == 0U) ? 1U : 0U;
+    uint64_t tick_us = 0U;
+    if (!cpu->external_clock && (cpu->cycle_count % IVORY_INSTRS_PER_US) == 0U) {
+        tick_us = 1U;
+    }
     if (cpu->mem && cpu->mem->board) {
         merlin_tick(cpu->mem->board, cpu, tick_us);
     } else if (tick_us > 0U) {
