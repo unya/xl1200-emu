@@ -1282,14 +1282,19 @@ static void test_bus_routing_and_faults(void) {
         assert(merlin_io_read(&board, id_rom_base + 28U, &w) == IVORY_OK);
         assert(((w.q.pointer >> 8) & 0xFFU) == sum);
 
-        /* Test merlin_warm_reset() clears board regs while preserving NVRAM & MAC */
+        /* Test merlin_warm_reset() clears board regs while preserving NVRAM, MAC, & io_sram */
+        IvoryWord dummy_sram[4];
+        memset(dummy_sram, 0, sizeof(dummy_sram));
+        board.io_sram = dummy_sram;
         board.leds = 0xAAU;
         board.irq_ctrl.raw = 0xFFFFU;
         merlin_warm_reset(&board);
         assert(board.leds == 0U);
         assert(board.irq_ctrl.raw == 0U);
+        assert(board.io_sram == dummy_sram);
         assert(memcmp(&board.nvram.ram[0x20U], new_mac, 6U) == 0);
         assert(memcmp(&board.io0_id_rom[16], new_mac, 6U) == 0);
+        board.io_sram = NULL;
     }
 
     printf("PASS: test_bus_routing_and_faults\n");
@@ -1741,6 +1746,150 @@ static void test_scsi_tape_simh_and_multi_device(void) {
     printf("PASS: test_scsi_tape_simh_and_multi_device\n");
 }
 
+static void wd_pio_write_sector(MerlinBoard *board, uint8_t target_id, uint32_t lba, uint8_t xor_mask) {
+    for (uint32_t i = 0U; i < 1280U; i++) {
+        wd_write_reg(board, 0x19U, (uint8_t)((i ^ xor_mask) & 0xFFU));
+    }
+    wd_write_reg(board, 0x15U, (uint8_t)(target_id & 0x07U));
+    wd_write_reg(board, 0x12U, 0U);
+    wd_write_reg(board, 0x13U, (1280U >> 8) & 0xFFU);
+    wd_write_reg(board, 0x14U, 1280U & 0xFFU);
+    wd_write_reg(board, 0x03U, 0x2AU); /* WRITE_10 */
+    wd_write_reg(board, 0x04U, 0U);
+    wd_write_reg(board, 0x05U, 0U);
+    wd_write_reg(board, 0x06U, 0U);
+    wd_write_reg(board, 0x07U, 0U);
+    wd_write_reg(board, 0x08U, (uint8_t)(lba & 0xFFU));
+    wd_write_reg(board, 0x09U, 0U);
+    wd_write_reg(board, 0x0AU, 0U);
+    wd_write_reg(board, 0x0BU, 1U);
+    wd_write_reg(board, 0x18U, 0x08U);
+    assert(wd_read_reg(board, 0x17U) == 0x16U && wd_read_reg(board, 0x0FU) == 0x00U);
+}
+
+static void wd_pio_read_sector(MerlinBoard *board, uint8_t target_id, uint32_t lba, uint8_t out[1280]) {
+    wd_write_reg(board, 0x15U, (uint8_t)(0x40U | (target_id & 0x07U)));
+    wd_write_reg(board, 0x12U, 0U);
+    wd_write_reg(board, 0x13U, (1280U >> 8) & 0xFFU);
+    wd_write_reg(board, 0x14U, 1280U & 0xFFU);
+    wd_write_reg(board, 0x03U, 0x28U); /* READ_10 */
+    wd_write_reg(board, 0x04U, 0U);
+    wd_write_reg(board, 0x05U, 0U);
+    wd_write_reg(board, 0x06U, 0U);
+    wd_write_reg(board, 0x07U, 0U);
+    wd_write_reg(board, 0x08U, (uint8_t)(lba & 0xFFU));
+    wd_write_reg(board, 0x09U, 0U);
+    wd_write_reg(board, 0x0AU, 0U);
+    wd_write_reg(board, 0x0BU, 1U);
+    wd_write_reg(board, 0x18U, 0x08U);
+    assert(wd_read_reg(board, 0x17U) == 0x16U && wd_read_reg(board, 0x0FU) == 0x00U);
+    for (uint32_t i = 0U; i < 1280U; i++) {
+        out[i] = wd_read_reg(board, 0x19U);
+    }
+}
+
+static void test_scsi_overlay_export_import(void) {
+    char base_buf[128];
+    char ovl_buf[128];
+    const char *base_path = resolve_build_artifact("test_ovl_exp_base.img",
+                                                   base_buf, sizeof(base_buf));
+    const char *ovl_path  = resolve_build_artifact("test_ovl_exp_delta.ovl",
+                                                   ovl_buf, sizeof(ovl_buf));
+    remove(ovl_path);
+
+    /* Create 4-sector base image */
+    FILE *bfp = fopen(base_path, "wb");
+    assert(bfp != NULL);
+    uint8_t sec[1280];
+    for (uint32_t s = 0U; s < 4U; s++) {
+        for (uint32_t i = 0U; i < 1280U; i++) {
+            sec[i] = (uint8_t)((s * 29U + i) & 0xFFU);
+        }
+        assert(fwrite(sec, 1U, sizeof(sec), bfp) == sizeof(sec));
+    }
+    fclose(bfp);
+
+    MerlinBoard board;
+    merlin_init(&board, true);
+    assert(scsi_wd33c93_attach_disk_overlay(&board.scsi, 0U, base_path, ovl_path) == IVORY_OK);
+
+    /* Empty overlay export yields count=0, blocks=NULL */
+    ScsiOverlayBlock *blocks = NULL;
+    uint32_t count = 99U;
+    assert(scsi_wd33c93_export_overlay(&board.scsi, 0U, &blocks, &count) == IVORY_OK);
+    assert(blocks == NULL && count == 0U);
+
+    /* Write LBA 2 (0xAA) and LBA 1 (0x55), then export snapshot */
+    wd_pio_write_sector(&board, 0U, 2U, 0xAAU);
+    wd_pio_write_sector(&board, 0U, 1U, 0x55U);
+
+    assert(scsi_wd33c93_export_overlay(&board.scsi, 0U, &blocks, &count) == IVORY_OK);
+    assert(blocks != NULL && count == 2U);
+    /* Exported blocks must be sorted by LBA ascending */
+    assert(blocks[0].lba == 1U && blocks[0].block_size == 1280U);
+    assert(blocks[1].lba == 2U && blocks[1].block_size == 1280U);
+    for (uint32_t i = 0U; i < 1280U; i++) {
+        assert(blocks[0].data[i] == (uint8_t)((i ^ 0x55U) & 0xFFU));
+        assert(blocks[1].data[i] == (uint8_t)((i ^ 0xAAU) & 0xFFU));
+    }
+
+    /* Mutate LBA 2 (0xFF) and dirty LBA 3 (0x33) after snapshot */
+    wd_pio_write_sector(&board, 0U, 2U, 0xFFU);
+    wd_pio_write_sector(&board, 0U, 3U, 0x33U);
+    assert(board.scsi.targets[0].overlay_count == 3U);
+
+    /* Import snapshot -> restores LBA 1 (0x55), LBA 2 (0xAA), reverts LBA 3 to base */
+    assert(scsi_wd33c93_import_overlay(&board.scsi, 0U, blocks, count) == IVORY_OK);
+    assert(board.scsi.targets[0].overlay_count == 2U);
+    assert(board.scsi.targets[0].attached && board.scsi.targets[0].overlay_enabled);
+    assert(board.scsi.targets[0].fp != NULL && board.scsi.targets[0].overlay_fp != NULL);
+
+    wd_pio_read_sector(&board, 0U, 0U, sec);
+    for (uint32_t i = 0U; i < 1280U; i++) {
+        assert(sec[i] == (uint8_t)((0U * 29U + i) & 0xFFU));
+    }
+    wd_pio_read_sector(&board, 0U, 1U, sec);
+    for (uint32_t i = 0U; i < 1280U; i++) {
+        assert(sec[i] == (uint8_t)((i ^ 0x55U) & 0xFFU));
+    }
+    wd_pio_read_sector(&board, 0U, 2U, sec);
+    for (uint32_t i = 0U; i < 1280U; i++) {
+        assert(sec[i] == (uint8_t)((i ^ 0xAAU) & 0xFFU));
+    }
+    wd_pio_read_sector(&board, 0U, 3U, sec);
+    for (uint32_t i = 0U; i < 1280U; i++) {
+        assert(sec[i] == (uint8_t)((3U * 29U + i) & 0xFFU));
+    }
+
+    /* Detach & re-attach persistent .ovl file to verify on-disk file was truncated/rewritten */
+    scsi_wd33c93_detach_all(&board.scsi);
+    merlin_init(&board, true);
+    assert(scsi_wd33c93_attach_disk_overlay(&board.scsi, 0U, base_path, ovl_path) == IVORY_OK);
+    assert(board.scsi.targets[0].overlay_count == 2U);
+    wd_pio_read_sector(&board, 0U, 2U, sec);
+    for (uint32_t i = 0U; i < 1280U; i++) {
+        assert(sec[i] == (uint8_t)((i ^ 0xAAU) & 0xFFU));
+    }
+    wd_pio_read_sector(&board, 0U, 3U, sec);
+    for (uint32_t i = 0U; i < 1280U; i++) {
+        assert(sec[i] == (uint8_t)((3U * 29U + i) & 0xFFU));
+    }
+
+    /* Empty import clears all overlay entries & reverts all sectors to base */
+    assert(scsi_wd33c93_import_overlay(&board.scsi, 0U, NULL, 0U) == IVORY_OK);
+    assert(board.scsi.targets[0].overlay_count == 0U);
+    wd_pio_read_sector(&board, 0U, 1U, sec);
+    for (uint32_t i = 0U; i < 1280U; i++) {
+        assert(sec[i] == (uint8_t)((1U * 29U + i) & 0xFFU));
+    }
+
+    scsi_wd33c93_free_overlay_blocks(blocks, count);
+    scsi_wd33c93_detach_all(&board.scsi);
+    remove(ovl_path);
+    remove(base_path);
+    printf("PASS: test_scsi_overlay_export_import\n");
+}
+
 int main(void) {
     test_nvram_and_tod();
     test_timers_and_irq_aggregation();
@@ -1748,6 +1897,7 @@ int main(void) {
     test_scsi_disk_overlay();
     test_bus_routing_and_faults();
     test_scsi_tape_simh_and_multi_device();
+    test_scsi_overlay_export_import();
     printf("ALL MERLIN TESTS PASSED\n");
     return 0;
 }

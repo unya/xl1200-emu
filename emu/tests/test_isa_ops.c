@@ -958,10 +958,18 @@ static void test_arith_alu_byte_and_bignum(void) {
     CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
 
-    /* OP1-EPHEMERALP (011): non-pointer DTP_SMALL_RATIO -> NIL; DTP_LIST in zone 0 -> T */
+    /* OP1-EPHEMERALP (011): non-pointer DTP_SMALL_RATIO & DTP_GC_FORWARD -> NIL; DTP_LIST in zone 0 -> T */
     cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 5, 0, 011 /* OP1-EPHEMERALP */, 0, 1, 0, 0);
     ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SMALL_RATIO, 0x00000100U));
     CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
+
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_GC_FORWARD, 0x00000100U));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
+
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_GC_FORWARD, 0x00000100U));
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_EPHEMERALP, IVORY_ADDR_SP, 0)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
 
     ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x00000100U));

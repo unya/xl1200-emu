@@ -1,0 +1,97 @@
+/*
+ * core_api.c — Hot-Reloadable libivory_core.so Function-Table Export
+ *
+ * Exports ivory_core_get_api() returning a read-only IvoryCoreApi vtable
+ * containing ABI sizes, build timestamp, and all core subsystem entry points.
+ */
+
+#include "ivory_core_api.h"
+
+static const IvoryCoreApi k_ivory_core_api = {
+    .abi_version = IVORY_CORE_ABI_VERSION,
+    .struct_size = (uint32_t)sizeof(IvoryCoreApi),
+    .cpu_size    = (uint32_t)sizeof(IvoryCpu),
+    .mem_size    = (uint32_t)sizeof(IvoryMem),
+    .board_size  = (uint32_t)sizeof(MerlinBoard),
+    .build_id    = __DATE__ " " __TIME__,
+
+    /* Memory subsystem (mem.c) */
+    .ivory_mem_init                 = ivory_mem_init,
+    .ivory_mem_destroy              = ivory_mem_destroy,
+    .ivory_mem_reset                = ivory_mem_reset,
+    .ivory_boot_comm_init_xl1200    = ivory_boot_comm_init_xl1200,
+    .ivory_mem_raw_read_pma         = ivory_mem_raw_read_pma,
+    .ivory_mem_raw_write_pma        = ivory_mem_raw_write_pma,
+    .ivory_mem_cycle_read           = ivory_mem_cycle_read,
+    .ivory_mem_cycle_write          = ivory_mem_cycle_write,
+    .ivory_mem_invalidate_map_cache = ivory_mem_invalidate_map_cache,
+    .ivory_mem_invalidate_map_entry = ivory_mem_invalidate_map_entry,
+    .ivory_mem_load_map_entry       = ivory_mem_load_map_entry,
+    .ivory_mem_peek_pma             = ivory_mem_peek_pma,
+    .ivory_mem_peek_vma             = ivory_mem_peek_vma,
+    .ivory_mem_mark_ram_dirty       = ivory_mem_mark_ram_dirty,
+    .ivory_mem_clear_dirty_bitmaps  = ivory_mem_clear_dirty_bitmaps,
+    .ivory_mem_watch_add            = ivory_mem_watch_add,
+    .ivory_mem_watch_clear          = ivory_mem_watch_clear,
+    .ivory_mem_watch_clear_hit      = ivory_mem_watch_clear_hit,
+
+    /* CPU core (cpu.c) */
+    .ivory_cpu_init               = ivory_cpu_init,
+    .ivory_cpu_reset              = ivory_cpu_reset,
+    .ivory_cpu_assert_reset_pin   = ivory_cpu_assert_reset_pin,
+    .ivory_cpu_assert_init        = ivory_cpu_assert_init,
+    .ivory_cpu_step               = ivory_cpu_step,
+    .ivory_cpu_run                = ivory_cpu_run,
+    .ivory_cpu_read_stack         = ivory_cpu_read_stack,
+    .ivory_cpu_write_stack        = ivory_cpu_write_stack,
+    .ivory_cpu_read_internal_reg  = ivory_cpu_read_internal_reg,
+    .ivory_cpu_write_internal_reg = ivory_cpu_write_internal_reg,
+    .ivory_cpu_dump_state         = ivory_cpu_dump_state,
+
+    /* Merlin-II motherboard & timers (merlin.c) */
+    .merlin_init                   = merlin_init,
+    .merlin_reset                  = merlin_reset,
+    .merlin_warm_reset             = merlin_warm_reset,
+    .merlin_set_mac                = merlin_set_mac,
+    .merlin_tick                   = merlin_tick,
+    .merlin_irq_asserted           = merlin_irq_asserted,
+    .merlin_high_prio_irq_asserted = merlin_high_prio_irq_asserted,
+    .merlin_low_prio_irq_asserted  = merlin_low_prio_irq_asserted,
+    .merlin_io_read                = merlin_io_read,
+    .merlin_io_write               = merlin_io_write,
+
+    /* Console & serial hardware (console_hw.c) */
+    .console_hw_init           = console_hw_init,
+    .console_hw_reset          = console_hw_reset,
+    .console_hw_push_key       = console_hw_push_key,
+    .console_hw_push_mouse     = console_hw_push_mouse,
+    .console_hw_push_ascii     = console_hw_push_ascii,
+    .console_hw_push_named_key = console_hw_push_named_key,
+    .console_hw_push_serial_rx = console_hw_push_serial_rx,
+    .console_hw_pop_serial_tx  = console_hw_pop_serial_tx,
+
+    /* NVRAM / TOD clock (nvram_mk48t02.c) */
+    .nvram_mk48t02_load_file = nvram_mk48t02_load_file,
+    .nvram_mk48t02_save_file = nvram_mk48t02_save_file,
+
+    /* WD33C93A SCSI & sparse overlays (scsi_wd33c93.c) */
+    .scsi_wd33c93_attach_disk         = scsi_wd33c93_attach_disk,
+    .scsi_wd33c93_attach_cdrom        = scsi_wd33c93_attach_cdrom,
+    .scsi_wd33c93_attach_tape         = scsi_wd33c93_attach_tape,
+    .scsi_wd33c93_attach_disk_overlay = scsi_wd33c93_attach_disk_overlay,
+    .scsi_wd33c93_detach_all          = scsi_wd33c93_detach_all,
+    .scsi_wd33c93_export_overlay      = scsi_wd33c93_export_overlay,
+    .scsi_wd33c93_free_overlay_blocks = scsi_wd33c93_free_overlay_blocks,
+    .scsi_wd33c93_import_overlay      = scsi_wd33c93_import_overlay,
+
+    /* Intel 82586 Ethernet (eth_82586.c) */
+    .eth_82586_open_tap    = eth_82586_open_tap,
+    .eth_82586_open_packet = eth_82586_open_packet,
+    .eth_82586_close       = eth_82586_close,
+    .eth_82586_poll_rx     = eth_82586_poll_rx,
+    .eth_82586_irq_pending = eth_82586_irq_pending
+};
+
+const IvoryCoreApi *ivory_core_get_api(void) {
+    return &k_ivory_core_api;
+}

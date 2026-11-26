@@ -1,0 +1,151 @@
+/*
+ * ivory_core_api.h — Hot-Reloadable libivory_core.so Function-Table ABI
+ *
+ * Clean-room C11 ABI contract between the thin host shell (main.c, sdl_console.c,
+ * debug_ctl.c, snapshot.c, loader.c) and the dynamically reloadable emulator core
+ * (libivory_core.so: mem.c, cpu.c, isa_*.c, merlin.c, nvram_mk48t02.c,
+ * scsi_wd33c93.c, console_hw.c, eth_82586.c, core_export.c).
+ */
+
+#ifndef IVORY_CORE_API_H
+#define IVORY_CORE_API_H
+
+#include "ivory_emu.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define IVORY_CORE_ABI_VERSION 1U
+
+typedef struct IvoryCoreApi {
+    uint32_t    abi_version;
+    uint32_t    struct_size;
+    uint32_t    cpu_size;
+    uint32_t    mem_size;
+    uint32_t    board_size;
+    const char *build_id;
+
+    /* Memory subsystem (mem.c) */
+    IvoryStatus (*ivory_mem_init)(IvoryMem *mem, uint32_t ram_words, MerlinBoard *board);
+    void        (*ivory_mem_destroy)(IvoryMem *mem);
+    void        (*ivory_mem_reset)(IvoryMem *mem);
+    void        (*ivory_boot_comm_init_xl1200)(IvoryMem *mem);
+    IvoryStatus (*ivory_mem_raw_read_pma)(IvoryMem *mem, uint32_t pma, IvoryWord *out);
+    IvoryStatus (*ivory_mem_raw_write_pma)(IvoryMem *mem, uint32_t pma, IvoryWord val);
+    IvoryStatus (*ivory_mem_cycle_read)(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
+                                        IvoryMemCycle cycle, IvoryWord *out,
+                                        uint32_t *resolved_vma);
+    IvoryStatus (*ivory_mem_cycle_write)(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
+                                         IvoryMemCycle cycle, IvoryWord val,
+                                         uint32_t *resolved_vma);
+    void        (*ivory_mem_invalidate_map_cache)(IvoryMem *mem);
+    void        (*ivory_mem_invalidate_map_entry)(IvoryMem *mem, uint32_t vma);
+    void        (*ivory_mem_load_map_entry)(IvoryMem *mem, uint32_t vma, uint32_t pht1_raw,
+                                            bool only_if_matching);
+    bool        (*ivory_mem_peek_pma)(const IvoryMem *mem, uint32_t pma, IvoryWord *out);
+    bool        (*ivory_mem_peek_vma)(const IvoryCpu *cpu, uint32_t vma, IvoryWord *out,
+                                      uint32_t *out_pma);
+    void        (*ivory_mem_mark_ram_dirty)(IvoryMem *mem, uint32_t pma_start, uint32_t word_count);
+    void        (*ivory_mem_clear_dirty_bitmaps)(IvoryMem *mem);
+    bool        (*ivory_mem_watch_add)(IvoryMem *mem, bool is_vma, uint32_t addr, uint32_t *out_idx);
+    bool        (*ivory_mem_watch_clear)(IvoryMem *mem, int idx);
+    void        (*ivory_mem_watch_clear_hit)(IvoryMem *mem);
+
+    /* CPU core (cpu.c) */
+    void        (*ivory_cpu_init)(IvoryCpu *cpu, IvoryMem *mem);
+    void        (*ivory_cpu_reset)(IvoryCpu *cpu, uint32_t entry_vma);
+    IvoryStatus (*ivory_cpu_assert_reset_pin)(IvoryCpu *cpu);
+    IvoryStatus (*ivory_cpu_assert_init)(IvoryCpu *cpu);
+    IvoryStatus (*ivory_cpu_step)(IvoryCpu *cpu);
+    IvoryStatus (*ivory_cpu_run)(IvoryCpu *cpu, uint64_t max_steps,
+                                 uint32_t break_vma, bool has_break);
+    IvoryStatus (*ivory_cpu_read_stack)(IvoryCpu *cpu, uint32_t vma, IvoryWord *out);
+    IvoryStatus (*ivory_cpu_write_stack)(IvoryCpu *cpu, uint32_t vma, IvoryWord val);
+    IvoryStatus (*ivory_cpu_read_internal_reg)(IvoryCpu *cpu, uint16_t reg_no, IvoryWord *out);
+    IvoryStatus (*ivory_cpu_write_internal_reg)(IvoryCpu *cpu, uint16_t reg_no, IvoryWord val);
+    void        (*ivory_cpu_dump_state)(const IvoryCpu *cpu, FILE *out);
+
+    /* Merlin-II motherboard & timers (merlin.c) */
+    void        (*merlin_init)(MerlinBoard *board, bool headless);
+    void        (*merlin_reset)(MerlinBoard *board);
+    void        (*merlin_warm_reset)(MerlinBoard *board);
+    void        (*merlin_set_mac)(MerlinBoard *board, const uint8_t mac[6]);
+    void        (*merlin_tick)(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us);
+    bool        (*merlin_irq_asserted)(const MerlinBoard *board);
+    bool        (*merlin_high_prio_irq_asserted)(const MerlinBoard *board);
+    bool        (*merlin_low_prio_irq_asserted)(const MerlinBoard *board);
+    IvoryStatus (*merlin_io_read)(MerlinBoard *board, uint32_t pma, IvoryWord *out);
+    IvoryStatus (*merlin_io_write)(MerlinBoard *board, uint32_t pma, IvoryWord val);
+
+    /* Console & serial hardware (console_hw.c) */
+    void        (*console_hw_init)(Xl1200Console *con, bool headless);
+    void        (*console_hw_reset)(Xl1200Console *con);
+    void        (*console_hw_push_key)(Xl1200Console *con, uint16_t key_packet);
+    void        (*console_hw_push_mouse)(Xl1200Console *con, int32_t dx, int32_t dy,
+                                         uint8_t buttons);
+    bool        (*console_hw_push_ascii)(Xl1200Console *con, int ch);
+    bool        (*console_hw_push_named_key)(Xl1200Console *con, const char *name,
+                                             bool down, bool up);
+    bool        (*console_hw_push_serial_rx)(Xl1200Console *con, uint8_t channel,
+                                             uint8_t byte_val);
+    bool        (*console_hw_pop_serial_tx)(Xl1200Console *con, uint8_t channel,
+                                            uint8_t *out_byte);
+
+    /* NVRAM / TOD clock (nvram_mk48t02.c) */
+    IvoryStatus (*nvram_mk48t02_load_file)(Mk48t02Nvram *nvram, const char *path);
+    IvoryStatus (*nvram_mk48t02_save_file)(const Mk48t02Nvram *nvram, const char *path);
+
+    /* WD33C93A SCSI & sparse overlays (scsi_wd33c93.c) */
+    IvoryStatus (*scsi_wd33c93_attach_disk)(Wd33c93Scsi *scsi, uint8_t target_id,
+                                            const char *image_path, bool read_only);
+    IvoryStatus (*scsi_wd33c93_attach_cdrom)(Wd33c93Scsi *scsi, uint8_t target_id,
+                                             const char *image_path);
+    IvoryStatus (*scsi_wd33c93_attach_tape)(Wd33c93Scsi *scsi, uint8_t target_id,
+                                            const char *image_path, bool read_only);
+    IvoryStatus (*scsi_wd33c93_attach_disk_overlay)(Wd33c93Scsi *scsi, uint8_t target_id,
+                                                    const char *base_path,
+                                                    const char *overlay_path);
+    void        (*scsi_wd33c93_detach_all)(Wd33c93Scsi *scsi);
+    IvoryStatus (*scsi_wd33c93_export_overlay)(const Wd33c93Scsi *scsi, uint8_t target_id,
+                                               ScsiOverlayBlock **out_blocks,
+                                               uint32_t *out_count);
+    void        (*scsi_wd33c93_free_overlay_blocks)(ScsiOverlayBlock *blocks, uint32_t count);
+    IvoryStatus (*scsi_wd33c93_import_overlay)(Wd33c93Scsi *scsi, uint8_t target_id,
+                                               const ScsiOverlayBlock *blocks, uint32_t count);
+
+    /* Intel 82586 Ethernet (eth_82586.c) */
+    IvoryStatus (*eth_82586_open_tap)(Eth82586 *eth, const char *ifname);
+    IvoryStatus (*eth_82586_open_packet)(Eth82586 *eth, const char *ifname);
+    void        (*eth_82586_close)(Eth82586 *eth);
+    void        (*eth_82586_poll_rx)(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_words);
+    bool        (*eth_82586_irq_pending)(const Eth82586 *eth);
+} IvoryCoreApi;
+
+typedef const IvoryCoreApi *(*IvoryCoreGetApiFn)(void);
+
+/* Exported symbol in libivory_core.so (and static builds) */
+const IvoryCoreApi *ivory_core_get_api(void);
+
+struct IvoryCoreLoader {
+    void               *dl_handle;
+    char                source_path[512];
+    char                active_tmp_path[512];
+    uint32_t            generation;
+    uint32_t            reload_count;
+    bool                owned_dl;
+    const IvoryCoreApi *api;
+};
+
+void        ivory_core_loader_init_static(IvoryCoreLoader *loader, const IvoryCoreApi *api);
+IvoryStatus ivory_core_loader_open(IvoryCoreLoader *loader, const char *so_path,
+                                   char *err_buf, size_t err_cap);
+IvoryStatus ivory_core_loader_reload(IvoryCoreLoader *loader, const char *so_path_or_null,
+                                     char *err_buf, size_t err_cap);
+void        ivory_core_loader_close(IvoryCoreLoader *loader);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* IVORY_CORE_API_H */

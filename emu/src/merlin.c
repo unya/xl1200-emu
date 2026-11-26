@@ -37,55 +37,6 @@
 #define MERLIN_BOARD1_END        UINT32_C(0x5FFFFFFF)
 #define MERLIN_NVRAM_MAC_OFFSET  0x20U
 
-/*
- * Lightweight non-owning cache mapping active MerlinBoard* -> io_sram so
- * synchronous MERLIN_IO0_ID_ROM_BASE_PMA (0x44016000) writes can pulse Intel
- * 82586 Channel Attention immediately without altering merlin_io_write()'s signature.
- */
-#define MERLIN_SRAM_CACHE_CAP 8U
-typedef struct MerlinSramBinding {
-    const MerlinBoard *board;
-    IvoryWord         *io_sram;
-} MerlinSramBinding;
-
-static MerlinSramBinding g_sram_cache[MERLIN_SRAM_CACHE_CAP];
-
-static void merlin_bind_io_sram(const MerlinBoard *board, IvoryWord *io_sram) {
-    if (board == NULL) {
-        return;
-    }
-    for (uint32_t i = 0U; i < MERLIN_SRAM_CACHE_CAP; i++) {
-        if (g_sram_cache[i].board == board) {
-            g_sram_cache[i].io_sram = io_sram;
-            return;
-        }
-    }
-    if (io_sram == NULL) {
-        return;
-    }
-    for (uint32_t i = 0U; i < MERLIN_SRAM_CACHE_CAP; i++) {
-        if (g_sram_cache[i].board == NULL || g_sram_cache[i].io_sram == NULL) {
-            g_sram_cache[i].board = board;
-            g_sram_cache[i].io_sram = io_sram;
-            return;
-        }
-    }
-    g_sram_cache[0].board = board;
-    g_sram_cache[0].io_sram = io_sram;
-}
-
-static IvoryWord *merlin_lookup_io_sram(const MerlinBoard *board) {
-    if (board == NULL) {
-        return NULL;
-    }
-    for (uint32_t i = 0U; i < MERLIN_SRAM_CACHE_CAP; i++) {
-        if (g_sram_cache[i].board == board) {
-            return g_sram_cache[i].io_sram;
-        }
-    }
-    return NULL;
-}
-
 /* -------------------------------------------------------------------------- *
  * Intel 82C54 Programmable Interval Timer                                    *
  * -------------------------------------------------------------------------- */
@@ -521,7 +472,6 @@ void merlin_init(MerlinBoard *board, bool headless) {
     }
 
     memset(board, 0, sizeof(*board));
-    merlin_bind_io_sram(board, NULL);
 
     board->proc_config.bits.board_eco_jumper = 0x1U;
     board->proc_config.bits.board_revision   = 0x2U;
@@ -565,6 +515,8 @@ void merlin_reset(MerlinBoard *board) {
     board->vme_ownership = 0U;
     board->bbus_lock = 0U;
     board->irq_ctrl.raw = 0U;
+    board->eth_rx_poll_div = 0U;
+    /* Note: board->io_sram is preserved across merlin_reset & merlin_warm_reset. */
 
     scsi_wd33c93_reset(&board->scsi);
     console_hw_reset(&board->console);
@@ -597,12 +549,11 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
     }
 
     if (cpu != NULL && cpu->mem != NULL && cpu->mem->io_sram != NULL) {
-        static uint32_t eth_rx_poll_div = 0U;
         IvoryWord *io_sram = cpu->mem->io_sram;
-        merlin_bind_io_sram(board, io_sram);
+        board->io_sram = io_sram;
         console_hw_service_dma(&board->console, io_sram, MERLIN_IO_SRAM_WORDS);
         scsi_wd33c93_service_dma(&board->scsi, io_sram, MERLIN_IO_SRAM_WORDS);
-        if (delta_us >= 2U || (delta_us == 1U && (++eth_rx_poll_div & 0xFFU) == 0U)) {
+        if (delta_us >= 2U || (delta_us == 1U && (++board->eth_rx_poll_div & 0xFFU) == 0U)) {
             eth_82586_poll_rx(&board->eth, io_sram, MERLIN_IO_SRAM_WORDS);
         }
     }
@@ -923,7 +874,7 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
      * (82586-ethernet-driver.lisp:462-533,836,860).
      */
     if (pma == MERLIN_IO0_ID_ROM_BASE_PMA) {
-        IvoryWord *io_sram = merlin_lookup_io_sram(board);
+        IvoryWord *io_sram = board->io_sram;
         eth_82586_write_ctrl(&board->eth, data, io_sram,
                              io_sram != NULL ? MERLIN_IO_SRAM_WORDS : 0U);
         return IVORY_OK;

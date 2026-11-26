@@ -725,12 +725,121 @@ static void test_side_effect_free_peek(void) {
     printf("PASS: test_side_effect_free_peek\n");
 }
 
+static bool bitmap_is_set(const uint64_t *bm, uint32_t words, uint32_t page) {
+    uint32_t wi = page >> 6;
+    assert(wi < words);
+    return (bm[wi] & (UINT64_C(1) << (page & 63U))) != 0U;
+}
+
+static void test_dirty_bitmaps_and_watchpoints(void) {
+    IvoryMem mem;
+    MerlinBoard board;
+    IvoryCpu cpu;
+    setup_env(&mem, &board, &cpu);
+
+    /* Verify board->io_sram bound and dirty bitmaps allocated & zeroed */
+    assert(board.io_sram == mem.io_sram);
+    assert(mem.ram_dirty_bitmap != NULL && mem.ram_dirty_words == ((mem.ram_words / IVORY_SNAP_PAGE_WORDS) + 63U) / 64U);
+    assert(mem.vram_dirty_bitmap != NULL && mem.vram_dirty_words == ((mem.vram_words / IVORY_SNAP_PAGE_WORDS) + 63U) / 64U);
+    assert(!bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 0U));
+    assert(!bitmap_is_set(mem.vram_dirty_bitmap, mem.vram_dirty_words, 0U));
+
+    /* RAM write sets exact 256-word page bit */
+    IvoryWord w1 = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x1111U);
+    IvoryWord w2 = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0x2222U);
+    assert(ivory_mem_raw_write_pma(&mem, 0x00000305U, w1) == IVORY_OK); /* page 3 */
+    assert(bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 3U));
+    assert(!bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 2U));
+    assert(!bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 4U));
+
+    /* VRAM write sets exact 256-word VRAM page bit */
+    assert(ivory_mem_raw_write_pma(&mem, MERLIN_VRAM_BASE_PMA + 0x0510U, w1) == IVORY_OK); /* VRAM page 5 */
+    assert(bitmap_is_set(mem.vram_dirty_bitmap, mem.vram_dirty_words, 5U));
+    assert(!bitmap_is_set(mem.vram_dirty_bitmap, mem.vram_dirty_words, 4U));
+
+    /* ivory_mem_mark_ram_dirty spans multiple pages */
+    ivory_mem_clear_dirty_bitmaps(&mem);
+    assert(!bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 3U));
+    assert(!bitmap_is_set(mem.vram_dirty_bitmap, mem.vram_dirty_words, 5U));
+    ivory_mem_mark_ram_dirty(&mem, 0x000001F0U, 0x00000220U); /* pages 1, 2, 3, 4 (0x1F0..0x40F) */
+    assert(!bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 0U));
+    assert(bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 1U));
+    assert(bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 2U));
+    assert(bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 3U));
+    assert(bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 4U));
+    assert(!bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 5U));
+
+    /* PMA watchpoint add/hit/clear */
+    uint32_t wp_pma_idx = 99U;
+    assert(ivory_mem_watch_add(&mem, false, 0x00000305U, &wp_pma_idx));
+    assert(wp_pma_idx == 0U && mem.num_watchpoints == 1U && !mem.watch_hit);
+    assert(ivory_mem_raw_write_pma(&mem, 0x00000305U, w2) == IVORY_OK);
+    assert(mem.watch_hit);
+    assert(mem.watch_hit_idx == 0U);
+    assert(mem.watch_hit_pma == 0x00000305U);
+    assert(mem.watch_hit_vma == UINT32_C(0xFFFFFFFF));
+    assert(mem.watch_hit_old.raw == w1.raw);
+    assert(mem.watch_hit_new.raw == w2.raw);
+
+    /* Watchpoint hit cleared explicitly; reset preserves active watchpoints & clears dirty bitmaps/hit */
+    ivory_mem_watch_clear_hit(&mem);
+    assert(!mem.watch_hit);
+    assert(ivory_mem_raw_write_pma(&mem, 0x00000305U, w1) == IVORY_OK);
+    assert(mem.watch_hit);
+    ivory_mem_reset(&mem);
+    assert(!mem.watch_hit);
+    assert(mem.num_watchpoints == 1U && mem.watchpoints[0].active);
+    assert(!bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 3U));
+
+    /* VMA watchpoint through forwarding pointer (resolved effective VMA + preserved CDR code) */
+    uint32_t vma_src = 0xF8001000U;
+    uint32_t vma_dst = 0xF8001004U;
+    IvoryWord old_dst = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 0xAAAAU);
+    assert(ivory_mem_raw_write_pma(&mem, 0x00001000U,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, vma_dst)) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, 0x00001004U, old_dst) == IVORY_OK);
+
+    uint32_t wp_vma_idx = 99U;
+    assert(ivory_mem_watch_add(&mem, true, vma_dst, &wp_vma_idx));
+    assert(wp_vma_idx == 1U && mem.num_watchpoints == 2U);
+
+    IvoryWord req_new = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xBBBBU);
+    uint32_t resolved = 0U;
+    assert(ivory_mem_cycle_write(&cpu, vma_src, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE,
+                                 req_new, &resolved) == IVORY_OK);
+    assert(resolved == vma_dst);
+    assert(mem.watch_hit);
+    assert(mem.watch_hit_idx == 1U);
+    assert(mem.watch_hit_vma == vma_dst);
+    assert(mem.watch_hit_pma == 0x00001004U);
+    assert(mem.watch_hit_old.raw == old_dst.raw);
+    assert(mem.watch_hit_new.q.data_type == DTP_FIXNUM &&
+           mem.watch_hit_new.q.pointer == 0xBBBBU &&
+           mem.watch_hit_new.q.cdr_code == IVORY_CDR_NORMAL);
+
+    /* Max watchpoints (4) and clear single / clear all (-1) */
+    uint32_t idx2 = 0U, idx3 = 0U;
+    assert(ivory_mem_watch_add(&mem, false, 0x00002000U, &idx2));
+    assert(ivory_mem_watch_add(&mem, true, 0xF8002004U, &idx3));
+    assert(mem.num_watchpoints == 4U);
+    assert(!ivory_mem_watch_add(&mem, false, 0x00003000U, NULL)); /* full */
+    assert(ivory_mem_watch_clear(&mem, (int)wp_vma_idx));
+    assert(mem.num_watchpoints == 3U && !mem.watch_hit);
+    assert(ivory_mem_watch_clear(&mem, -1));
+    assert(mem.num_watchpoints == 0U);
+
+    ivory_mem_destroy(&mem);
+    assert(board.io_sram == NULL);
+    printf("PASS: test_dirty_bitmaps_and_watchpoints\n");
+}
+
 int main(void) {
     test_lifecycle_and_physical_routing();
     test_zone31_dtp_phys_and_stack_cache();
     test_pht_rehash_map_cache_and_faults();
     test_table13_memory_cycles();
     test_side_effect_free_peek();
+    test_dirty_bitmaps_and_watchpoints();
     printf("ALL MEM TESTS PASSED\n");
     return 0;
 }

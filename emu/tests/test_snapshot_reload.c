@@ -1,0 +1,904 @@
+/*
+ * test_snapshot_reload.c — End-to-End Tests for COW Checkpoints, Input Log Replay,
+ *                          Watchpoints, Sparse .snap Files, and dlopen Hot-Reload
+ *
+ * Strictly exercises libivory_core.so dynamically through IvoryCoreLoader + IvoryCoreApi
+ * (zero direct core symbol links).
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include "ivory_core_api.h"
+#include "ivory_snapshot.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+/* ========================================================================== *
+ * HELPERS                                                                    *
+ * ========================================================================== */
+
+static const char *resolve_core_so_path(void) {
+    static const char *const candidates[] = {
+        "emu/build/libivory_core.so",
+        "build/libivory_core.so",
+        "./libivory_core.so"
+    };
+    for (size_t i = 0U; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (access(candidates[i], R_OK) == 0) {
+            return candidates[i];
+        }
+    }
+    return NULL; /* let ivory_core_loader_open resolve relative to /proc/self/exe */
+}
+
+static void wd_write_reg(const IvoryCoreApi *api, MerlinBoard *board, uint32_t reg, uint8_t val) {
+    IvoryWord w = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, val);
+    assert(api->merlin_io_write(board, MERLIN_SCSI_POLL_WRITE_PMA + reg, w) == IVORY_OK);
+}
+
+static uint8_t wd_read_reg(const IvoryCoreApi *api, MerlinBoard *board, uint32_t reg) {
+    IvoryWord w = {0};
+    assert(api->merlin_io_read(board, MERLIN_SCSI_POLL_READ_PMA + reg, &w) == IVORY_OK);
+    return (uint8_t)(w.q.pointer & 0xFFU);
+}
+
+static void scsi_pio_write_sector(const IvoryCoreApi *api, MerlinBoard *board,
+                                  uint8_t target_id, uint32_t lba,
+                                  const uint8_t *buf, uint32_t blk_sz) {
+    /* PIO mode: DMA_DISABLE=1 (0xB7) */
+    assert(api->merlin_io_write(board, MERLIN_SCSI_CTRL_PMA,
+                                ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB7U)) == IVORY_OK);
+    for (uint32_t i = 0U; i < blk_sz; i++) {
+        wd_write_reg(api, board, 0x19U, buf[i]);
+    }
+    wd_write_reg(api, board, 0x15U, target_id & 0x07U); /* out/write */
+    wd_write_reg(api, board, 0x12U, (uint8_t)((blk_sz >> 16) & 0xFFU));
+    wd_write_reg(api, board, 0x13U, (uint8_t)((blk_sz >> 8) & 0xFFU));
+    wd_write_reg(api, board, 0x14U, (uint8_t)(blk_sz & 0xFFU));
+    wd_write_reg(api, board, 0x03U, 0x2AU); /* WRITE_10 */
+    wd_write_reg(api, board, 0x04U, 0U);
+    wd_write_reg(api, board, 0x05U, (uint8_t)((lba >> 24) & 0xFFU));
+    wd_write_reg(api, board, 0x06U, (uint8_t)((lba >> 16) & 0xFFU));
+    wd_write_reg(api, board, 0x07U, (uint8_t)((lba >> 8) & 0xFFU));
+    wd_write_reg(api, board, 0x08U, (uint8_t)(lba & 0xFFU));
+    wd_write_reg(api, board, 0x09U, 0U);
+    wd_write_reg(api, board, 0x0AU, 0U);
+    wd_write_reg(api, board, 0x0BU, 1U); /* 1 sector */
+    wd_write_reg(api, board, 0x18U, 0x08U); /* SELECT_AND_TRANSFER */
+    assert(wd_read_reg(api, board, 0x17U) == 0x16U);
+    assert(wd_read_reg(api, board, 0x0FU) == 0x00U);
+}
+
+static void scsi_pio_read_sector(const IvoryCoreApi *api, MerlinBoard *board,
+                                 uint8_t target_id, uint32_t lba,
+                                 uint8_t *out_buf, uint32_t blk_sz) {
+    assert(api->merlin_io_write(board, MERLIN_SCSI_CTRL_PMA,
+                                ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB7U)) == IVORY_OK);
+    wd_write_reg(api, board, 0x15U, (uint8_t)(0x40U | (target_id & 0x07U))); /* in/read */
+    wd_write_reg(api, board, 0x12U, (uint8_t)((blk_sz >> 16) & 0xFFU));
+    wd_write_reg(api, board, 0x13U, (uint8_t)((blk_sz >> 8) & 0xFFU));
+    wd_write_reg(api, board, 0x14U, (uint8_t)(blk_sz & 0xFFU));
+    wd_write_reg(api, board, 0x03U, 0x28U); /* READ_10 */
+    wd_write_reg(api, board, 0x04U, 0U);
+    wd_write_reg(api, board, 0x05U, (uint8_t)((lba >> 24) & 0xFFU));
+    wd_write_reg(api, board, 0x06U, (uint8_t)((lba >> 16) & 0xFFU));
+    wd_write_reg(api, board, 0x07U, (uint8_t)((lba >> 8) & 0xFFU));
+    wd_write_reg(api, board, 0x08U, (uint8_t)(lba & 0xFFU));
+    wd_write_reg(api, board, 0x09U, 0U);
+    wd_write_reg(api, board, 0x0AU, 0U);
+    wd_write_reg(api, board, 0x0BU, 1U);
+    wd_write_reg(api, board, 0x18U, 0x08U);
+    assert(wd_read_reg(api, board, 0x17U) == 0x16U);
+    assert(wd_read_reg(api, board, 0x0FU) == 0x00U);
+    for (uint32_t i = 0U; i < blk_sz; i++) {
+        out_buf[i] = wd_read_reg(api, board, 0x19U);
+    }
+}
+
+static void create_temp_base_disk(const char *path, uint32_t num_sectors, uint32_t blk_sz) {
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    uint8_t *sec = (uint8_t *)malloc(blk_sz);
+    assert(sec != NULL);
+    for (uint32_t s = 0U; s < num_sectors; s++) {
+        for (uint32_t i = 0U; i < blk_sz; i++) {
+            sec[i] = (uint8_t)((s * 31U + i) & 0xFFU);
+        }
+        assert(fwrite(sec, 1U, blk_sz, fp) == blk_sz);
+    }
+    free(sec);
+    assert(fclose(fp) == 0);
+}
+
+/* ========================================================================== *
+ * TEST 1: COW DIRTY-PAGE SHARING                                             *
+ * ========================================================================== */
+
+static void test_cow_dirty_page_sharing(const IvoryCoreApi *api) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    IvoryCheckpointStore store;
+    assert(board != NULL && mem != NULL && cpu != NULL);
+
+    api->merlin_init(board, true);
+    assert(api->ivory_mem_init(mem, 0U, board) == IVORY_OK); /* 8 MW = 32,768 pages */
+    api->ivory_cpu_init(cpu, mem);
+    assert(ivory_ckpt_init(&store, mem->ram_words, mem->vram_words) == IVORY_OK);
+
+    /* Write baseline unmodified RAM page 10 and VRAM page 2 */
+    IvoryWord base_ram_w = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x10101010U);
+    IvoryWord base_vram_w = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xAAAAAAAAU);
+    assert(api->ivory_mem_raw_write_pma(mem, 10U * IVORY_SNAP_PAGE_WORDS + 3U, base_ram_w) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, MERLIN_VRAM_BASE_PMA + 2U * IVORY_SNAP_PAGE_WORDS + 7U,
+                                        base_vram_w) == IVORY_OK);
+
+    uint32_t ids[5] = {0};
+    for (uint32_t k = 0U; k < 5U; k++) {
+        uint32_t pa = 100U + k * 2U;
+        uint32_t pb = 100U + k * 2U + 1U;
+        IvoryWord wa = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xA0000000U + k);
+        IvoryWord wb = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0xB0000000U + k);
+        assert(api->ivory_mem_raw_write_pma(mem, pa * IVORY_SNAP_PAGE_WORDS + 1U, wa) == IVORY_OK);
+        assert(api->ivory_mem_raw_write_pma(mem, pb * IVORY_SNAP_PAGE_WORDS + 2U, wb) == IVORY_OK);
+        cpu->instr_count = (uint64_t)(k + 1U) * 100U;
+
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), "step-%u", k);
+        assert(ivory_ckpt_take(&store, cpu, mem, board, api, lbl, false, &ids[k]) == IVORY_OK);
+    }
+
+    assert(store.count == 5U);
+    /* Only 1 baseline RAM page + 1 VRAM page + 10 distinct modified RAM pages = 12 unique pages */
+    uint64_t uniq = ivory_ckpt_unique_pages(&store);
+    assert(uniq > 0U && uniq < 64U);
+    assert(ivory_ckpt_memory_bytes(&store) > 0U);
+
+    /* Unmodified baseline page must share identical IvorySnapPage pointer across all 5 checkpoints */
+    const IvoryCheckpoint *c0 = ivory_ckpt_find_by_id(&store, ids[0]);
+    const IvoryCheckpoint *c4 = ivory_ckpt_find_by_id(&store, ids[4]);
+    assert(c0 != NULL && c4 != NULL);
+    assert(c0->ram_pages[10] != NULL);
+    assert(c0->ram_pages[10] == c4->ram_pages[10]);
+    assert(c0->ram_pages[10]->refcount >= 5U);
+    assert(c0->vram_pages[2] != NULL);
+    assert(c0->vram_pages[2] == c4->vram_pages[2]);
+
+    /* Overwrite baseline page temporarily to ensure dirty differential restore fixes it too */
+    assert(api->ivory_mem_raw_write_pma(mem, 10U * IVORY_SNAP_PAGE_WORDS + 3U,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x99999999U)) == IVORY_OK);
+
+    /* Restore checkpoints 0, 2, 4 and check exact page state */
+    const uint32_t check_idxs[3] = { 0U, 2U, 4U };
+    for (size_t ci = 0U; ci < 3U; ci++) {
+        uint32_t k = check_idxs[ci];
+        assert(ivory_ckpt_restore(&store, ids[k], cpu, mem, board, api) == IVORY_OK);
+        assert(cpu->instr_count == (uint64_t)(k + 1U) * 100U);
+
+        IvoryWord got = {0};
+        assert(api->ivory_mem_raw_read_pma(mem, 10U * IVORY_SNAP_PAGE_WORDS + 3U, &got) == IVORY_OK);
+        assert(got.raw == base_ram_w.raw);
+        assert(api->ivory_mem_raw_read_pma(mem, MERLIN_VRAM_BASE_PMA + 2U * IVORY_SNAP_PAGE_WORDS + 7U,
+                                           &got) == IVORY_OK);
+        assert(got.raw == base_vram_w.raw);
+
+        for (uint32_t j = 0U; j < 5U; j++) {
+            uint32_t pa = 100U + j * 2U;
+            uint32_t pb = 100U + j * 2U + 1U;
+            IvoryWord ga = {0}, gb = {0};
+            assert(api->ivory_mem_raw_read_pma(mem, pa * IVORY_SNAP_PAGE_WORDS + 1U, &ga) == IVORY_OK);
+            assert(api->ivory_mem_raw_read_pma(mem, pb * IVORY_SNAP_PAGE_WORDS + 2U, &gb) == IVORY_OK);
+            if (j <= k) {
+                assert(ga.raw == ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xA0000000U + j).raw);
+                assert(gb.raw == ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0xB0000000U + j).raw);
+            } else {
+                assert(ga.raw == 0U);
+                assert(gb.raw == 0U);
+            }
+        }
+    }
+
+    ivory_ckpt_destroy(&store);
+    api->ivory_mem_destroy(mem);
+    free(cpu);
+    free(mem);
+    free(board);
+    printf("PASS: test_cow_dirty_page_sharing\n");
+}
+
+/* ========================================================================== *
+ * TEST 2: CIRCULAR BUFFER EVICTION & PINNING                                 *
+ * ========================================================================== */
+
+static void test_circular_eviction_and_pinning(const IvoryCoreApi *api) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    IvoryCheckpointStore store;
+    assert(board != NULL && mem != NULL && cpu != NULL);
+
+    api->merlin_init(board, true);
+    assert(api->ivory_mem_init(mem, 4096U, board) == IVORY_OK);
+    api->ivory_cpu_init(cpu, mem);
+    assert(ivory_ckpt_init(&store, mem->ram_words, mem->vram_words) == IVORY_OK);
+
+    /* Part A: max_checkpoints = 3, 5 unpinned checkpoints -> oldest 2 evicted */
+    ivory_ckpt_configure(&store, 3U, 0U, 0U);
+    uint32_t ids[5] = {0};
+    for (uint32_t i = 0U; i < 5U; i++) {
+        assert(api->ivory_mem_raw_write_pma(
+                   mem, i * IVORY_SNAP_PAGE_WORDS,
+                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x100U + i)) == IVORY_OK);
+        cpu->instr_count = (uint64_t)(i + 1U) * 10U;
+        assert(ivory_ckpt_take(&store, cpu, mem, board, api, "ring", false, &ids[i]) == IVORY_OK);
+    }
+
+    assert(store.count == 3U);
+    assert(ivory_ckpt_find_by_id(&store, ids[0]) == NULL);
+    assert(ivory_ckpt_find_by_id(&store, ids[1]) == NULL);
+    assert(ivory_ckpt_find_by_id(&store, ids[2]) != NULL);
+    assert(ivory_ckpt_find_by_id(&store, ids[3]) != NULL);
+    assert(ivory_ckpt_find_by_id(&store, ids[4]) != NULL);
+
+    /* Part B: pin first checkpoint -> survives while oldest UNPINNED are evicted */
+    assert(ivory_ckpt_clear(&store, true) == 3U);
+    assert(store.count == 0U);
+    assert(ivory_ckpt_unique_pages(&store) == 0U);
+
+    ivory_ckpt_configure(&store, 3U, 0U, 0U);
+    uint32_t pids[5] = {0};
+    for (uint32_t i = 0U; i < 5U; i++) {
+        assert(api->ivory_mem_raw_write_pma(
+                   mem, (5U + i) * IVORY_SNAP_PAGE_WORDS,
+                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x200U + i)) == IVORY_OK);
+        cpu->instr_count = (uint64_t)(i + 1U) * 50U;
+        assert(ivory_ckpt_take(&store, cpu, mem, board, api, "pin-test", false, &pids[i]) == IVORY_OK);
+        if (i == 0U) {
+            assert(ivory_ckpt_pin(&store, pids[0], true));
+        }
+    }
+
+    assert(store.count == 3U);
+    const IvoryCheckpoint *pinned_cp = ivory_ckpt_find_by_id(&store, pids[0]);
+    assert(pinned_cp != NULL && pinned_cp->pinned);
+    assert(ivory_ckpt_find_by_id(&store, pids[1]) == NULL);
+    assert(ivory_ckpt_find_by_id(&store, pids[2]) == NULL);
+    assert(ivory_ckpt_find_by_id(&store, pids[3]) != NULL);
+    assert(ivory_ckpt_find_by_id(&store, pids[4]) != NULL);
+
+    /* Clear unpinned only -> pinned survives */
+    assert(ivory_ckpt_clear(&store, false) == 2U);
+    assert(store.count == 1U);
+    assert(ivory_ckpt_find_by_id(&store, pids[0]) != NULL);
+    assert(ivory_ckpt_delete(&store, pids[0]));
+    assert(store.count == 0U);
+
+    ivory_ckpt_destroy(&store);
+    api->ivory_mem_destroy(mem);
+    free(cpu);
+    free(mem);
+    free(board);
+    printf("PASS: test_circular_eviction_and_pinning\n");
+}
+
+/* ========================================================================== *
+ * TEST 3: TTL / AGE PURGE                                                    *
+ * ========================================================================== */
+
+static void test_ttl_age_purge(const IvoryCoreApi *api) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    IvoryCheckpointStore store;
+    assert(board != NULL && mem != NULL && cpu != NULL);
+
+    api->merlin_init(board, true);
+    assert(api->ivory_mem_init(mem, 4096U, board) == IVORY_OK);
+    api->ivory_cpu_init(cpu, mem);
+    assert(ivory_ckpt_init(&store, mem->ram_words, mem->vram_words) == IVORY_OK);
+
+    uint32_t ids[4] = {0};
+    for (uint32_t i = 0U; i < 4U; i++) {
+        /* Give each checkpoint its own distinct modified page(s) */
+        assert(api->ivory_mem_raw_write_pma(
+                   mem, i * IVORY_SNAP_PAGE_WORDS,
+                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x300U + i)) == IVORY_OK);
+        /* Zero out previous page so each checkpoint owns unique page(s) */
+        if (i > 0U) {
+            assert(api->ivory_mem_raw_write_pma(
+                       mem, (i - 1U) * IVORY_SNAP_PAGE_WORDS,
+                       ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, 0U)) == IVORY_OK);
+        }
+        cpu->instr_count = (uint64_t)(i + 1U) * 100U;
+        assert(ivory_ckpt_take(&store, cpu, mem, board, api, "ttl", (i == 1U), &ids[i]) == IVORY_OK);
+    }
+
+    uint64_t uniq_before = ivory_ckpt_unique_pages(&store);
+    assert(uniq_before >= 4U);
+
+    /* Backdate items 0 (unpinned), 1 (pinned), 2 (unpinned) beyond 60s threshold */
+    uint64_t now_sec = store.items[3]->created_mono_sec;
+    uint64_t max_age = (now_sec >= 120U) ? 60U : (now_sec > 1U ? (now_sec / 2U) : 0U);
+    for (uint32_t i = 0U; i < 3U; i++) {
+        store.items[i]->created_mono_sec = (now_sec >= 120U) ? (now_sec - 120U) : 0U;
+    }
+
+    if (max_age > 0U) {
+        uint32_t purged = ivory_ckpt_purge_older_than(&store, max_age);
+        assert(purged == 2U);
+        assert(store.count == 2U);
+        assert(ivory_ckpt_find_by_id(&store, ids[0]) == NULL);
+        assert(ivory_ckpt_find_by_id(&store, ids[1]) != NULL); /* pinned survived */
+        assert(ivory_ckpt_find_by_id(&store, ids[2]) == NULL);
+        assert(ivory_ckpt_find_by_id(&store, ids[3]) != NULL); /* fresh survived */
+        assert(ivory_ckpt_unique_pages(&store) < uniq_before);
+    }
+
+    ivory_ckpt_destroy(&store);
+    api->ivory_mem_destroy(mem);
+    free(cpu);
+    free(mem);
+    free(board);
+    printf("PASS: test_ttl_age_purge\n");
+}
+
+/* ========================================================================== *
+ * TEST 4: REWIND + SCSI OVERLAY & HOST HANDLE PRESERVATION                   *
+ * ========================================================================== */
+
+static void test_rewind_scsi_overlay_and_host_handles(const IvoryCoreApi *api) {
+    char disk_path[128];
+    snprintf(disk_path, sizeof(disk_path), "/tmp/test_snap_disk_%ld.img", (long)getpid());
+    create_temp_base_disk(disk_path, 4U, 1280U);
+
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    IvoryCheckpointStore store;
+    assert(board != NULL && mem != NULL && cpu != NULL);
+
+    api->merlin_init(board, true);
+    assert(api->ivory_mem_init(mem, 8192U, board) == IVORY_OK);
+    api->ivory_cpu_init(cpu, mem);
+    assert(ivory_ckpt_init(&store, mem->ram_words, mem->vram_words) == IVORY_OK);
+    assert(api->scsi_wd33c93_attach_disk_overlay(&board->scsi, 0U, disk_path, NULL) == IVORY_OK);
+
+    uint32_t blk_sz = board->scsi.targets[0].block_size;
+    assert(blk_sz == 1280U);
+
+    /* Record live host handles (including sentinel SDL/eth handles to verify preservation) */
+    void *sentinel_sdl = (void *)(uintptr_t)0xDEADBEEFU;
+    board->console.sdl_handle = sentinel_sdl;
+    board->console.status_bar_enabled = true;
+    board->eth.fd = 42;
+    board->eth.backend = ETH_BACKEND_TAP;
+    snprintf(board->eth.ifname, sizeof(board->eth.ifname), "tap-test0");
+
+    IvoryWord *orig_ram = mem->ram;
+    IvoryWord *orig_io_sram = board->io_sram;
+    FILE *orig_fp = board->scsi.targets[0].fp;
+    assert(orig_ram != NULL && orig_io_sram == mem->io_sram && orig_fp != NULL);
+
+    uint8_t sec_a[1280], sec_b[1280], sec_c[1280], sec_rd[1280];
+    for (uint32_t i = 0U; i < blk_sz; i++) {
+        sec_a[i] = (uint8_t)(0xA0U ^ (i & 0xFFU));
+        sec_b[i] = (uint8_t)(0x55U ^ (i & 0xFFU));
+        sec_c[i] = (uint8_t)(0xC3U ^ (i & 0xFFU));
+    }
+
+    /* Write sector 1 = A, populate RAM, VRAM, IO SRAM, CPU regs */
+    scsi_pio_write_sector(api, board, 0U, 1U, sec_a, blk_sz);
+    IvoryWord ram_a = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x11223344U);
+    IvoryWord vram_a = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x55667788U);
+    IvoryWord sram_a = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x77665544U);
+    assert(api->ivory_mem_raw_write_pma(mem, 512U, ram_a) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, MERLIN_VRAM_BASE_PMA + 32U, vram_a) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, MERLIN_IO_BOARD0_BASE_PMA + 16U, sram_a) == IVORY_OK);
+    cpu->instr_count = 500U;
+    cpu->ea = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8001234U);
+    cpu->scratchpad[5] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xCAFEBABEU);
+
+    uint32_t cp_id = 0U;
+    assert(ivory_ckpt_take(&store, cpu, mem, board, api, "before-mutate", true, &cp_id) == IVORY_OK);
+
+    /* Mutate sector 1 -> B, sector 2 -> C, RAM, VRAM, IO SRAM, CPU */
+    scsi_pio_write_sector(api, board, 0U, 1U, sec_b, blk_sz);
+    scsi_pio_write_sector(api, board, 0U, 2U, sec_c, blk_sz);
+    assert(api->ivory_mem_raw_write_pma(mem, 512U,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x99999999U)) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, MERLIN_VRAM_BASE_PMA + 32U,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x12345678U)) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, MERLIN_IO_BOARD0_BASE_PMA + 16U,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x0U)) == IVORY_OK);
+    cpu->instr_count = 999U;
+    cpu->ea = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    cpu->scratchpad[5] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+
+    scsi_pio_read_sector(api, board, 0U, 1U, sec_rd, blk_sz);
+    assert(memcmp(sec_rd, sec_b, blk_sz) == 0);
+
+    /* Restore checkpoint */
+    assert(ivory_ckpt_restore(&store, cp_id, cpu, mem, board, api) == IVORY_OK);
+
+    /* Verify CPU, RAM, VRAM, IO SRAM, and SCSI overlay all reverted */
+    assert(cpu->instr_count == 500U);
+    assert(cpu->ea.raw == ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8001234U).raw);
+    assert(cpu->scratchpad[5].raw == ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xCAFEBABEU).raw);
+
+    IvoryWord got = {0};
+    assert(api->ivory_mem_raw_read_pma(mem, 512U, &got) == IVORY_OK && got.raw == ram_a.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, MERLIN_VRAM_BASE_PMA + 32U, &got) == IVORY_OK &&
+           got.raw == vram_a.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, MERLIN_IO_BOARD0_BASE_PMA + 16U, &got) == IVORY_OK &&
+           got.raw == sram_a.raw);
+
+    scsi_pio_read_sector(api, board, 0U, 1U, sec_rd, blk_sz);
+    assert(memcmp(sec_rd, sec_a, blk_sz) == 0);
+
+    /* Sector 2 must revert to original base disk content */
+    scsi_pio_read_sector(api, board, 0U, 2U, sec_rd, blk_sz);
+    for (uint32_t i = 0U; i < blk_sz; i++) {
+        assert(sec_rd[i] == (uint8_t)((2U * 31U + i) & 0xFFU));
+    }
+
+    /* Verify host handles remained completely intact */
+    assert(mem->ram == orig_ram);
+    assert(cpu->mem == mem);
+    assert(board->io_sram == orig_io_sram);
+    assert(board->scsi.targets[0].fp == orig_fp);
+    assert(board->scsi.targets[0].attached == true);
+    assert(board->scsi.targets[0].overlay_enabled == true);
+    assert(board->console.sdl_handle == sentinel_sdl);
+    assert(board->console.status_bar_enabled == true);
+    assert(board->console.headless == true);
+    assert(board->eth.fd == 42);
+    assert(board->eth.backend == ETH_BACKEND_TAP);
+    assert(strcmp(board->eth.ifname, "tap-test0") == 0);
+
+    /* Clean up fake sentinel handles before destroy */
+    board->console.sdl_handle = NULL;
+    board->eth.fd = -1;
+    board->eth.backend = ETH_BACKEND_NONE;
+
+    api->scsi_wd33c93_detach_all(&board->scsi);
+    ivory_ckpt_destroy(&store);
+    api->ivory_mem_destroy(mem);
+    free(cpu);
+    free(mem);
+    free(board);
+    (void)unlink(disk_path);
+    printf("PASS: test_rewind_scsi_overlay_and_host_handles\n");
+}
+
+/* ========================================================================== *
+ * TEST 5: DETERMINISTIC INPUT LOG, REPLAY, TRUNCATION & AUTO-CHECKPOINTS     *
+ * ========================================================================== */
+
+static void test_deterministic_input_log_and_replay(const IvoryCoreApi *api) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    IvoryCheckpointStore store;
+    assert(board != NULL && mem != NULL && cpu != NULL);
+
+    api->merlin_init(board, true);
+    assert(api->ivory_mem_init(mem, 16384U, board) == IVORY_OK);
+    api->ivory_cpu_init(cpu, mem);
+    assert(ivory_ckpt_init(&store, mem->ram_words, mem->vram_words) == IVORY_OK);
+
+    /* Place 8 fullword fixnum constant pushes at 0xF8001000..0xF8001007 */
+    for (uint32_t i = 0U; i < 8U; i++) {
+        assert(api->ivory_mem_raw_write_pma(
+                   mem, 0x00001000U + i,
+                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x10U + i)) == IVORY_OK);
+    }
+    api->ivory_cpu_reset(cpu, 0xF8001000U);
+    assert(cpu->instr_count == 0U);
+
+    uint32_t cp0 = 0U;
+    assert(ivory_ckpt_take(&store, cpu, mem, board, api, "t0", true, &cp0) == IVORY_OK);
+
+    /* Record all 5 event types at distinct instruction counts */
+    ivory_ckpt_record_key(&store, 1U, 0x0123U);
+    ivory_ckpt_record_mouse(&store, 2U, 7, -4, 0x05U);
+    ivory_ckpt_record_serial_rx(&store, 3U, 0U, (uint8_t)'Z');
+    ivory_ckpt_record_nmi(&store, 4U);
+    ivory_ckpt_record_reset(&store, 5U);
+    assert(store.input_count == 5U);
+
+    /* Restore t0 and deterministically step + replay */
+    assert(ivory_ckpt_restore(&store, cp0, cpu, mem, board, api) == IVORY_OK);
+    size_t cursor = 0U;
+    assert(ivory_ckpt_replay_events_at(&store, cpu->instr_count, &cursor, cpu, board, api) == 0U);
+    assert(board->console.kbd_head == board->console.kbd_tail);
+    assert(board->console.mouse_dx == 0 && board->console.mouse_dy == 0);
+    assert(board->console.rx_head == board->console.rx_tail);
+    assert(!board->console.nmi_requested);
+    assert(!board->console.reset_requested);
+
+    /* Step to instr 1 -> KEY */
+    assert(api->ivory_cpu_step(cpu) == IVORY_OK);
+    assert(cpu->instr_count == 1U);
+    assert(ivory_ckpt_replay_events_at(&store, cpu->instr_count, &cursor, cpu, board, api) == 1U);
+    assert(board->console.kbd_head != board->console.kbd_tail);
+    assert(board->console.kbd_queue[board->console.kbd_tail] == 0x0123U);
+
+    /* Step to instr 2 -> MOUSE */
+    assert(api->ivory_cpu_step(cpu) == IVORY_OK);
+    assert(cpu->instr_count == 2U);
+    assert(ivory_ckpt_replay_events_at(&store, cpu->instr_count, &cursor, cpu, board, api) == 1U);
+    assert(board->console.mouse_dx == 7);
+    assert(board->console.mouse_dy == -4);
+    assert(board->console.mouse_buttons == 0x05U);
+
+    /* Step to instr 3 -> SERIAL RX */
+    uint64_t rx_before = board->console.serial_rx_count[0];
+    assert(api->ivory_cpu_step(cpu) == IVORY_OK);
+    assert(cpu->instr_count == 3U);
+    assert(ivory_ckpt_replay_events_at(&store, cpu->instr_count, &cursor, cpu, board, api) == 1U);
+    assert(board->console.serial_rx_count[0] == rx_before + 1U);
+    assert(board->console.rx_head != board->console.rx_tail);
+    assert(board->console.rx_fifo[(board->console.rx_head + XL1200_RX_FIFO_CAP - 1U) %
+                                  XL1200_RX_FIFO_CAP] == (uint8_t)'Z');
+
+    /* Step to instr 4 -> NMI */
+    assert(api->ivory_cpu_step(cpu) == IVORY_OK);
+    assert(cpu->instr_count == 4U);
+    assert(ivory_ckpt_replay_events_at(&store, cpu->instr_count, &cursor, cpu, board, api) == 1U);
+    assert(board->console.nmi_requested == true);
+
+    /* Step to instr 5 -> RESET */
+    assert(api->ivory_cpu_step(cpu) == IVORY_OK);
+    assert(cpu->instr_count == 5U);
+    assert(ivory_ckpt_replay_events_at(&store, cpu->instr_count, &cursor, cpu, board, api) == 1U);
+    assert(board->console.reset_requested == true);
+    assert(cursor == 5U);
+
+    /* Verify auto-checkpoint & find_nearest */
+    ivory_ckpt_configure(&store, 10U, 0U, 2U);
+    assert(ivory_ckpt_maybe_auto(&store, cpu, mem, board, api) == true);
+    const IvoryCheckpoint *nearest = ivory_ckpt_find_nearest(&store, 4U);
+    assert(nearest != NULL && nearest->id == cp0);
+    nearest = ivory_ckpt_find_nearest(&store, 5U);
+    assert(nearest != NULL && nearest->instr_count == 5U);
+
+    /* Verify truncate_log_after */
+    ivory_ckpt_truncate_log_after(&store, 2U);
+    assert(store.input_count == 2U);
+    assert(store.input_log[0].instr_count == 1U && store.input_log[0].kind == IVORY_INPUT_KEY_PKT);
+    assert(store.input_log[1].instr_count == 2U && store.input_log[1].kind == IVORY_INPUT_MOUSE);
+
+    ivory_ckpt_destroy(&store);
+    api->ivory_mem_destroy(mem);
+    free(cpu);
+    free(mem);
+    free(board);
+    printf("PASS: test_deterministic_input_log_and_replay\n");
+}
+
+/* ========================================================================== *
+ * TEST 6: PMA & VMA WRITE WATCHPOINTS                                        *
+ * ========================================================================== */
+
+static void test_pma_and_vma_watchpoints(const IvoryCoreApi *api) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    assert(board != NULL && mem != NULL && cpu != NULL);
+
+    api->merlin_init(board, true);
+    assert(api->ivory_mem_init(mem, 16384U, board) == IVORY_OK);
+    api->ivory_cpu_init(cpu, mem);
+
+    const uint32_t pma_addr = 0x00001234U;
+    const uint32_t vma_addr = 0xF8002345U;
+    const uint32_t vma_pma = 0x00002345U;
+
+    IvoryWord old_pma = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x00000011U);
+    IvoryWord new_pma = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x00000022U);
+    IvoryWord old_vma = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0x00000033U);
+    IvoryWord new_vma_req = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x00000044U);
+    IvoryWord new_vma_expected = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0x00000044U);
+
+    assert(api->ivory_mem_raw_write_pma(mem, pma_addr, old_pma) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, vma_pma, old_vma) == IVORY_OK);
+
+    uint32_t idx_pma = 99U, idx_vma = 99U;
+    assert(api->ivory_mem_watch_add(mem, false, pma_addr, &idx_pma));
+    assert(api->ivory_mem_watch_add(mem, true, vma_addr, &idx_vma));
+    assert(mem->num_watchpoints == 2U);
+    assert(!mem->watch_hit);
+
+    /* Trigger PMA watchpoint */
+    assert(api->ivory_mem_raw_write_pma(mem, pma_addr, new_pma) == IVORY_OK);
+    assert(mem->watch_hit == true);
+    assert(mem->watch_hit_idx == idx_pma);
+    assert(mem->watch_hit_pma == pma_addr);
+    assert(mem->watch_hit_vma == UINT32_C(0xFFFFFFFF));
+    assert(mem->watch_hit_old.raw == old_pma.raw);
+    assert(mem->watch_hit_new.raw == new_pma.raw);
+
+    api->ivory_mem_watch_clear_hit(mem);
+    assert(!mem->watch_hit);
+
+    /* Trigger VMA watchpoint via Table-13 DATA_WRITE (preserving destination CDR_NIL) */
+    assert(api->ivory_mem_cycle_write(cpu, vma_addr, DTP_LOCATIVE,
+                                      IVORY_MEM_DATA_WRITE, new_vma_req, NULL) == IVORY_OK);
+    assert(mem->watch_hit == true);
+    assert(mem->watch_hit_idx == idx_vma);
+    assert(mem->watch_hit_vma == vma_addr);
+    assert(mem->watch_hit_pma == vma_pma);
+    assert(mem->watch_hit_old.raw == old_vma.raw);
+    assert(mem->watch_hit_new.raw == new_vma_expected.raw);
+
+    /* Clear single watchpoint and verify no hit */
+    api->ivory_mem_watch_clear_hit(mem);
+    assert(api->ivory_mem_watch_clear(mem, (int)idx_pma));
+    assert(mem->num_watchpoints == 1U);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_addr,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x77U)) == IVORY_OK);
+    assert(!mem->watch_hit);
+
+    /* Clear all watchpoints */
+    assert(api->ivory_mem_watch_clear(mem, -1));
+    assert(mem->num_watchpoints == 0U);
+
+    api->ivory_mem_destroy(mem);
+    free(cpu);
+    free(mem);
+    free(board);
+    printf("PASS: test_pma_and_vma_watchpoints\n");
+}
+
+/* ========================================================================== *
+ * TEST 7: VERSIONED SPARSE .snap FILE SAVE / LOAD & CORRUPTION DETECTION     *
+ * ========================================================================== */
+
+static void test_snap_file_save_load_and_corruption(const IvoryCoreApi *api) {
+    char disk_path[128], snap_path[128], bad_path[128];
+    long pid = (long)getpid();
+    snprintf(disk_path, sizeof(disk_path), "/tmp/test_snap_disk2_%ld.img", pid);
+    snprintf(snap_path, sizeof(snap_path), "/tmp/test_snap_reload_%ld.snap", pid);
+    snprintf(bad_path, sizeof(bad_path), "/tmp/test_snap_reload_bad_%ld.snap", pid);
+    create_temp_base_disk(disk_path, 4U, 1280U);
+
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    IvoryCheckpointStore store;
+    assert(board != NULL && mem != NULL && cpu != NULL);
+
+    api->merlin_init(board, true);
+    assert(api->ivory_mem_init(mem, 16384U, board) == IVORY_OK);
+    api->ivory_cpu_init(cpu, mem);
+    assert(ivory_ckpt_init(&store, mem->ram_words, mem->vram_words) == IVORY_OK);
+    assert(api->scsi_wd33c93_attach_disk_overlay(&board->scsi, 0U, disk_path, NULL) == IVORY_OK);
+
+    uint32_t blk_sz = board->scsi.targets[0].block_size;
+    uint8_t sec_x[1280], sec_y[1280], sec_rd[1280];
+    for (uint32_t i = 0U; i < blk_sz; i++) {
+        sec_x[i] = (uint8_t)(0x3CU ^ (i & 0xFFU));
+        sec_y[i] = (uint8_t)(0xE1U ^ (i & 0xFFU));
+    }
+    scsi_pio_write_sector(api, board, 0U, 0U, sec_x, blk_sz);
+
+    IvoryWord w_ram = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x13579BDFU);
+    IvoryWord w_vram = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x2468ACE0U);
+    IvoryWord w_prom = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xFEDCBA98U);
+    IvoryWord w_sram = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x0F1E2D3CU);
+    assert(api->ivory_mem_raw_write_pma(mem, 1024U, w_ram) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, MERLIN_VRAM_BASE_PMA + 64U, w_vram) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, MERLIN_IO_BOARD0_BASE_PMA + 8U, w_sram) == IVORY_OK);
+    mem->boot_prom[42] = w_prom;
+    cpu->instr_count = 7777U;
+    cpu->scratchpad[3] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x42424242U);
+
+    ivory_ckpt_record_key(&store, 100U, 0x0041U);
+    ivory_ckpt_record_mouse(&store, 200U, -3, 9, 0x02U);
+    ivory_ckpt_record_serial_rx(&store, 300U, 1U, (uint8_t)'K');
+
+    assert(ivory_snap_save_file(snap_path, cpu, mem, board, &store, api) == IVORY_OK);
+
+    /* Mutate live state */
+    IvoryWord w_mut = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xBAD0BEEFU);
+    assert(api->ivory_mem_raw_write_pma(mem, 1024U, w_mut) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, MERLIN_VRAM_BASE_PMA + 64U, w_mut) == IVORY_OK);
+    mem->boot_prom[42] = w_mut;
+    cpu->instr_count = 99999U;
+    cpu->scratchpad[3] = w_mut;
+    scsi_pio_write_sector(api, board, 0U, 0U, sec_y, blk_sz);
+    ivory_ckpt_truncate_log_after(&store, 0U);
+    assert(store.input_count == 0U);
+
+    /* Copy snap_path -> bad_path and flip 1 byte in payload -> IVORY_ERR_BAD_CHECKSUM */
+    FILE *src = fopen(snap_path, "rb");
+    FILE *dst = fopen(bad_path, "wb");
+    assert(src != NULL && dst != NULL);
+    assert(fseeko(src, 0, SEEK_END) == 0);
+    off_t sz = ftello(src);
+    assert(sz > 64);
+    assert(fseeko(src, 0, SEEK_SET) == 0);
+    uint8_t *raw = (uint8_t *)malloc((size_t)sz);
+    assert(raw != NULL);
+    assert(fread(raw, 1U, (size_t)sz, src) == (size_t)sz);
+    fclose(src);
+    raw[sz - 1] ^= 0xFFU; /* corrupt payload byte */
+    assert(fwrite(raw, 1U, (size_t)sz, dst) == (size_t)sz);
+    fclose(dst);
+
+    assert(ivory_snap_load_file(bad_path, cpu, mem, board, &store, api) == IVORY_ERR_BAD_CHECKSUM);
+    /* Live mutated state must be completely untouched */
+    assert(cpu->instr_count == 99999U);
+    IvoryWord check_mut = {0};
+    assert(api->ivory_mem_raw_read_pma(mem, 1024U, &check_mut) == IVORY_OK &&
+           check_mut.raw == w_mut.raw);
+    scsi_pio_read_sector(api, board, 0U, 0U, sec_rd, blk_sz);
+    assert(memcmp(sec_rd, sec_y, blk_sz) == 0);
+
+    /* Corrupt magic byte -> IVORY_ERR_BAD_FORMAT */
+    raw[sz - 1] ^= 0xFFU;
+    raw[0] ^= 0x01U;
+    dst = fopen(bad_path, "wb");
+    assert(dst != NULL);
+    assert(fwrite(raw, 1U, (size_t)sz, dst) == (size_t)sz);
+    fclose(dst);
+    free(raw);
+    assert(ivory_snap_load_file(bad_path, cpu, mem, board, &store, api) == IVORY_ERR_BAD_FORMAT);
+    assert(cpu->instr_count == 99999U);
+
+    /* Restore valid snapshot */
+    FILE *saved_fp = board->scsi.targets[0].fp;
+    assert(ivory_snap_load_file(snap_path, cpu, mem, board, &store, api) == IVORY_OK);
+
+    assert(cpu->instr_count == 7777U);
+    assert(cpu->mem == mem);
+    assert(cpu->scratchpad[3].raw == ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x42424242U).raw);
+    assert(board->io_sram == mem->io_sram);
+    assert(board->scsi.targets[0].fp == saved_fp);
+
+    IvoryWord got = {0};
+    assert(api->ivory_mem_raw_read_pma(mem, 1024U, &got) == IVORY_OK && got.raw == w_ram.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, MERLIN_VRAM_BASE_PMA + 64U, &got) == IVORY_OK &&
+           got.raw == w_vram.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, MERLIN_IO_BOARD0_BASE_PMA + 8U, &got) == IVORY_OK &&
+           got.raw == w_sram.raw);
+    assert(mem->boot_prom[42].raw == w_prom.raw);
+
+    scsi_pio_read_sector(api, board, 0U, 0U, sec_rd, blk_sz);
+    assert(memcmp(sec_rd, sec_x, blk_sz) == 0);
+
+    assert(store.input_count == 3U);
+    assert(store.input_log[0].instr_count == 100U && store.input_log[0].kind == IVORY_INPUT_KEY_PKT &&
+           store.input_log[0].arg0 == 0x0041);
+    assert(store.input_log[1].instr_count == 200U && store.input_log[1].kind == IVORY_INPUT_MOUSE &&
+           store.input_log[1].arg0 == -3 && store.input_log[1].arg1 == 9 &&
+           store.input_log[1].arg2 == 0x02U);
+    assert(store.input_log[2].instr_count == 300U && store.input_log[2].kind == IVORY_INPUT_SERIAL_RX &&
+           store.input_log[2].arg0 == 1 && store.input_log[2].arg1 == (int32_t)'K');
+
+    api->scsi_wd33c93_detach_all(&board->scsi);
+    ivory_ckpt_destroy(&store);
+    api->ivory_mem_destroy(mem);
+    free(cpu);
+    free(mem);
+    free(board);
+    (void)unlink(disk_path);
+    (void)unlink(snap_path);
+    (void)unlink(bad_path);
+    printf("PASS: test_snap_file_save_load_and_corruption\n");
+}
+
+/* ========================================================================== *
+ * TEST 8: REAL dlopen HOT-RELOAD OF libivory_core.so                         *
+ * ========================================================================== */
+
+static void test_dlopen_hot_reload(const char *so_path) {
+    IvoryCoreLoader loader;
+    memset(&loader, 0, sizeof(loader));
+    char err[256] = {0};
+
+    assert(ivory_core_loader_open(&loader, so_path, err, sizeof(err)) == IVORY_OK);
+    assert(loader.api != NULL);
+    assert(loader.api->abi_version == IVORY_CORE_ABI_VERSION);
+    assert(loader.api->struct_size == sizeof(IvoryCoreApi));
+    assert(loader.api->cpu_size == sizeof(IvoryCpu));
+    assert(loader.api->mem_size == sizeof(IvoryMem));
+    assert(loader.api->board_size == sizeof(MerlinBoard));
+    assert(loader.reload_count == 0U);
+
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    assert(board != NULL && mem != NULL && cpu != NULL);
+
+    loader.api->merlin_init(board, true);
+    assert(loader.api->ivory_mem_init(mem, 16384U, board) == IVORY_OK);
+    loader.api->ivory_cpu_init(cpu, mem);
+
+    /* Place 4 fullword fixnum constant pushes at 0xF8001000..0xF8001003 */
+    for (uint32_t i = 0U; i < 4U; i++) {
+        assert(loader.api->ivory_mem_raw_write_pma(
+                   mem, 0x00001000U + i,
+                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x50U + i)) == IVORY_OK);
+    }
+    IvoryWord sentinel = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x12345678U);
+    assert(loader.api->ivory_mem_raw_write_pma(mem, 0x00000500U, sentinel) == IVORY_OK);
+
+    loader.api->ivory_cpu_reset(cpu, 0xF8001000U);
+    assert(loader.api->ivory_cpu_step(cpu) == IVORY_OK);
+    assert(loader.api->ivory_cpu_step(cpu) == IVORY_OK);
+    assert(cpu->instr_count == 2U);
+
+    /* Hot-reload libivory_core.so in-place while guest state stays live */
+    assert(ivory_core_loader_reload(&loader, NULL, err, sizeof(err)) == IVORY_OK);
+    assert(loader.reload_count == 1U);
+    assert(loader.api != NULL);
+    assert(loader.api->abi_version == IVORY_CORE_ABI_VERSION);
+
+    /* Continue executing and reading live RAM with reloaded core */
+    IvoryWord got = {0};
+    assert(loader.api->ivory_mem_raw_read_pma(mem, 0x00000500U, &got) == IVORY_OK);
+    assert(got.raw == sentinel.raw);
+
+    assert(loader.api->ivory_cpu_step(cpu) == IVORY_OK);
+    assert(loader.api->ivory_cpu_step(cpu) == IVORY_OK);
+    assert(cpu->instr_count == 4U);
+
+    IvoryWord tos = {0};
+    assert(loader.api->ivory_cpu_read_stack(cpu, (uint32_t)cpu->sp.q.pointer, &tos) == IVORY_OK);
+    assert(tos.q.data_type == DTP_FIXNUM && tos.q.pointer == 0x53U);
+
+    /* Reloading a missing/invalid .so must fail gracefully and keep previous working core */
+    assert(ivory_core_loader_reload(&loader, "/tmp/nonexistent_ivory_core_missing.so",
+                                    err, sizeof(err)) != IVORY_OK);
+    assert(loader.reload_count == 1U);
+    assert(loader.api != NULL);
+    got.raw = 0U;
+    assert(loader.api->ivory_mem_raw_read_pma(mem, 0x00000500U, &got) == IVORY_OK);
+    assert(got.raw == sentinel.raw);
+
+    loader.api->ivory_mem_destroy(mem);
+    ivory_core_loader_close(&loader);
+    free(cpu);
+    free(mem);
+    free(board);
+    printf("PASS: test_dlopen_hot_reload\n");
+}
+
+/* ========================================================================== *
+ * MAIN                                                                       *
+ * ========================================================================== */
+
+int main(void) {
+    const char *so_path = resolve_core_so_path();
+
+    /* Run tests 1..7 via dynamically loaded libivory_core.so */
+    IvoryCoreLoader loader;
+    memset(&loader, 0, sizeof(loader));
+    char err[256] = {0};
+    if (ivory_core_loader_open(&loader, so_path, err, sizeof(err)) != IVORY_OK) {
+        fprintf(stderr, "FATAL: failed to load libivory_core.so (%s): %s\n",
+                so_path ? so_path : "<auto>", err);
+        return 1;
+    }
+
+    test_cow_dirty_page_sharing(loader.api);
+    test_circular_eviction_and_pinning(loader.api);
+    test_ttl_age_purge(loader.api);
+    test_rewind_scsi_overlay_and_host_handles(loader.api);
+    test_deterministic_input_log_and_replay(loader.api);
+    test_pma_and_vma_watchpoints(loader.api);
+    test_snap_file_save_load_and_corruption(loader.api);
+
+    ivory_core_loader_close(&loader);
+
+    /* Test 8 manages its own open/reload/failure/close lifecycle */
+    test_dlopen_hot_reload(so_path);
+
+    printf("ALL SNAPSHOT & HOT-RELOAD TESTS PASSED\n");
+    return 0;
+}

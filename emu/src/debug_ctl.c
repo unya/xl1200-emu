@@ -8,7 +8,9 @@
  * control alongside interactive SDL3 GUI or headless execution.
  */
 
+#include "ivory_core_api.h"
 #include "ivory_emu.h"
+#include "ivory_snapshot.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -364,6 +366,33 @@ static bool send_state_reply(int fd, const char *cmd, const DebugCtlServer *srv,
                              const IvoryMem *mem) {
     uint64_t vram_hash = 0U;
     debug_ctl_compute_vram_metrics(board, mem, NULL, NULL, &vram_hash);
+    if (mem && mem->watch_hit) {
+        return send_fmt(fd,
+                        "OK %s paused=%s halted=%s instr=%" PRIu64 " cycles=%" PRIu64
+                        " pc=%s:0x%08X fp=0x%08X lp=0x%08X sp=0x%08X leds=0x%08X"
+                        " scsi_act=%" PRIu64 " last_trap=0o%04o vram_hash=0x%016" PRIX64
+                        " watch_hit=true watch_idx=%u watch_vma=0x%08X watch_pma=0x%08X"
+                        " watch_old=0x%010" PRIX64 " watch_new=0x%010" PRIX64 "\n",
+                        cmd,
+                        (srv && srv->paused) ? "true" : "false",
+                        cpu->halted ? "true" : "false",
+                        cpu->instr_count,
+                        cpu->cycle_count,
+                        pc_phase_str(cpu->pc),
+                        (uint32_t)cpu->pc.q.pointer,
+                        (uint32_t)cpu->fp.q.pointer,
+                        (uint32_t)cpu->lp.q.pointer,
+                        (uint32_t)cpu->sp.q.pointer,
+                        board->leds,
+                        board->scsi.activity_count,
+                        (unsigned)cpu->last_trap,
+                        vram_hash,
+                        mem->watch_hit_idx,
+                        mem->watch_hit_vma,
+                        mem->watch_hit_pma,
+                        mem->watch_hit_old.raw,
+                        mem->watch_hit_new.raw);
+    }
     return send_fmt(fd,
                     "OK %s paused=%s halted=%s instr=%" PRIu64 " cycles=%" PRIu64
                     " pc=%s:0x%08X fp=0x%08X lp=0x%08X sp=0x%08X leds=0x%08X"
@@ -382,6 +411,49 @@ static bool send_state_reply(int fd, const char *cmd, const DebugCtlServer *srv,
                     board->scsi.activity_count,
                     (unsigned)cpu->last_trap,
                     vram_hash);
+}
+
+static const IvoryCoreApi *srv_core_api(const DebugCtlServer *srv) {
+    return (srv && srv->core) ? srv->core->api : NULL;
+}
+
+static void record_new_kbd_packets(DebugCtlServer *srv, uint64_t instr_count,
+                                   const Xl1200Console *con, uint16_t old_tail) {
+    if (!srv || !srv->ckpts || !con) {
+        return;
+    }
+    uint16_t t = old_tail;
+    while (t != con->kbd_tail) {
+        ivory_ckpt_record_key(srv->ckpts, instr_count, con->kbd_queue[t]);
+        t = (uint16_t)((t + 1U) & (XL1200_KBD_QUEUE_CAP - 1U));
+    }
+}
+
+static IvoryStatus run_key_edge_steps(const IvoryCoreApi *api, IvoryCpu *cpu,
+                                      MerlinBoard *board, IvoryMem *mem,
+                                      DebugCtlServer *srv, bool sdl_opened) {
+    uint64_t remaining = DEBUG_CTL_KEY_EDGE_STEPS;
+    IvoryStatus st = IVORY_OK;
+    while (remaining > 0U && !cpu->halted && !board->console.quit_requested) {
+        uint64_t slice = (remaining < DEBUG_CTL_SLICE_STEPS) ? remaining : DEBUG_CTL_SLICE_STEPS;
+        uint64_t before = cpu->instr_count;
+        st = api->ivory_cpu_run(cpu, slice, 0U, false);
+        uint64_t delta = cpu->instr_count - before;
+        remaining = (delta >= remaining) ? 0U : (remaining - delta);
+        if (srv && srv->ckpts) {
+            (void)ivory_ckpt_maybe_auto(srv->ckpts, cpu, mem, board, api);
+        }
+        if (sdl_opened) {
+            sdl_console_poll_events(&board->console);
+            board->console.cpu_halted = cpu->halted;
+            board->console.cpu_paused = srv ? srv->paused : false;
+            sdl_console_present(&board->console, mem);
+        }
+        if (st != IVORY_OK || (mem && mem->watch_hit)) {
+            break;
+        }
+    }
+    return st;
 }
 
 /* ========================================================================== *
@@ -411,8 +483,12 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
         return IVORY_ERR_INVALID_ARG;
     }
 
+    IvoryCoreLoader *saved_core = srv->core;
+    IvoryCheckpointStore *saved_ckpts = srv->ckpts;
     debug_ctl_close(srv);
     debug_ctl_init(srv);
+    srv->core = saved_core;
+    srv->ckpts = saved_ckpts;
 
     (void)unlink(sock_path);
 
@@ -554,8 +630,12 @@ static int cmp_sample_desc(const void *a, const void *b) {
 }
 
 static bool handle_cmd_sample(int fd, DebugCtlServer *srv, IvoryCpu *cpu,
-                              MerlinBoard *board, const IvoryMem *mem,
+                              MerlinBoard *board, IvoryMem *mem,
                               bool sdl_opened, const char *rest) {
+    const IvoryCoreApi *api = srv_core_api(srv);
+    if (!api) {
+        return send_fmt(fd, "ERR sample core not loaded\n");
+    }
     if (cpu->halted) {
         return send_fmt(fd, "ERR sample cpu is halted\n");
     }
@@ -609,11 +689,16 @@ static bool handle_cmd_sample(int fd, DebugCtlServer *srv, IvoryCpu *cpu,
             }
         }
 
-        st = ivory_cpu_step(cpu);
+        st = api->ivory_cpu_step(cpu);
         executed++;
         if (st == IVORY_TRAP_TAKEN) {
             traps++;
         } else if (st != IVORY_OK) {
+            break;
+        }
+        if (mem && mem->watch_hit) {
+            srv->paused = true;
+            board->console.cpu_paused = true;
             break;
         }
 
@@ -623,6 +708,10 @@ static bool handle_cmd_sample(int fd, DebugCtlServer *srv, IvoryCpu *cpu,
             board->console.cpu_paused = srv->paused;
             sdl_console_present(&board->console, mem);
         }
+    }
+
+    if (srv->ckpts) {
+        (void)ivory_ckpt_maybe_auto(srv->ckpts, cpu, mem, board, api);
     }
 
     SampleBucket *compact = NULL;
@@ -644,7 +733,7 @@ static bool handle_cmd_sample(int fd, DebugCtlServer *srv, IvoryCpu *cpu,
     for (size_t i = 0U; i < show && ok; i++) {
         IvoryWord w;
         uint32_t pma = 0U;
-        bool mapped = ivory_mem_peek_vma(cpu, compact[i].pc, &w, &pma);
+        bool mapped = api->ivory_mem_peek_vma(cpu, compact[i].pc, &w, &pma);
         double pct = (executed > 0U) ? (100.0 * (double)compact[i].count / (double)executed) : 0.0;
         const char *ph = (compact[i].phase == DTP_EVEN_PC) ? "EVEN"
                          : (compact[i].phase == DTP_ODD_PC) ? "ODD"
@@ -728,7 +817,10 @@ static bool handle_cmd_regs(int fd, const IvoryCpu *cpu) {
     return send_fmt(fd, "OK regs\n");
 }
 
-static bool handle_cmd_bt(int fd, const IvoryCpu *cpu, const char *rest) {
+static bool handle_cmd_bt(int fd, const IvoryCoreApi *api, const IvoryCpu *cpu, const char *rest) {
+    if (!api) {
+        return send_fmt(fd, "ERR bt core not loaded\n");
+    }
     uint64_t max_frames = 16U;
     if (*rest != '\0') {
         if (!parse_u64_base(rest, 0, &max_frames) || max_frames == 0U) {
@@ -746,8 +838,8 @@ static bool handle_cmd_bt(int fd, const IvoryCpu *cpu, const char *rest) {
 
     while (frames < (uint32_t)max_frames) {
         IvoryWord hdr0, hdr1;
-        bool ok0 = ivory_mem_peek_vma(cpu, cur_fp, &hdr0, NULL);
-        bool ok1 = ivory_mem_peek_vma(cpu, cur_fp + 1U, &hdr1, NULL);
+        bool ok0 = api->ivory_mem_peek_vma(cpu, cur_fp, &hdr0, NULL);
+        bool ok1 = api->ivory_mem_peek_vma(cpu, cur_fp + 1U, &hdr1, NULL);
 
         if (!ok0 || !ok1) {
             if (!send_fmt(fd, "  #%02u fp=0x%08X pc=%s:0x%08X <unmapped frame header>\n",
@@ -823,7 +915,10 @@ static bool send_word_line(int fd, const char *prefix, uint32_t addr, IvoryWord 
                     (uint32_t)w.q.pointer);
 }
 
-static bool handle_cmd_mem(int fd, const IvoryCpu *cpu, const char *rest) {
+static bool handle_cmd_mem(int fd, const IvoryCoreApi *api, const IvoryCpu *cpu, const char *rest) {
+    if (!api) {
+        return send_fmt(fd, "ERR mem core not loaded\n");
+    }
     char saddr[64] = {0};
     char scnt[64] = {0};
     int ntok = sscanf(rest, "%63s %63s", saddr, scnt);
@@ -843,7 +938,7 @@ static bool handle_cmd_mem(int fd, const IvoryCpu *cpu, const char *rest) {
         uint32_t cur = vma + (uint32_t)i;
         IvoryWord w;
         uint32_t pma = 0U;
-        if (ivory_mem_peek_vma(cpu, cur, &w, &pma)) {
+        if (api->ivory_mem_peek_vma(cpu, cur, &w, &pma)) {
             if (!send_word_line(fd, "vma", cur, w, true, pma)) {
                 return false;
             }
@@ -856,7 +951,10 @@ static bool handle_cmd_mem(int fd, const IvoryCpu *cpu, const char *rest) {
     return send_fmt(fd, "OK mem vma=0x%08X count=%" PRIu64 "\n", vma, count);
 }
 
-static bool handle_cmd_pma(int fd, const IvoryMem *mem, const char *rest) {
+static bool handle_cmd_pma(int fd, const IvoryCoreApi *api, const IvoryMem *mem, const char *rest) {
+    if (!api) {
+        return send_fmt(fd, "ERR pma core not loaded\n");
+    }
     char saddr[64] = {0};
     char scnt[64] = {0};
     int ntok = sscanf(rest, "%63s %63s", saddr, scnt);
@@ -875,7 +973,7 @@ static bool handle_cmd_pma(int fd, const IvoryMem *mem, const char *rest) {
     for (uint64_t i = 0U; i < count; i++) {
         uint32_t cur = pma + (uint32_t)i;
         IvoryWord w;
-        if (ivory_mem_peek_pma(mem, cur, &w)) {
+        if (api->ivory_mem_peek_pma(mem, cur, &w)) {
             if (!send_word_line(fd, "pma", cur, w, false, 0U)) {
                 return false;
             }
@@ -907,7 +1005,11 @@ static const char *scsi_kind_name(const ScsiDiskTarget *t) {
     return "disk";
 }
 
-static bool handle_cmd_hw(int fd, const IvoryCpu *cpu, const MerlinBoard *board) {
+static bool handle_cmd_hw(int fd, const IvoryCoreApi *api, const IvoryCpu *cpu,
+                          const MerlinBoard *board) {
+    if (!api) {
+        return send_fmt(fd, "ERR hw core not loaded\n");
+    }
     const Xl1200Console *con = &board->console;
     const Wd33c93Scsi *scsi = &board->scsi;
     const Eth82586 *eth = &board->eth;
@@ -918,8 +1020,8 @@ static bool handle_cmd_hw(int fd, const IvoryCpu *cpu, const MerlinBoard *board)
     if (!send_fmt(fd,
                   "  merlin  : leds=0x%08X irq_ctrl=0x%08X proc_ctrl=0x%08X hi_irq=%u lo_irq=%u\n",
                   board->leds, board->irq_ctrl.raw, board->proc_control.raw,
-                  merlin_high_prio_irq_asserted(board) ? 1U : 0U,
-                  merlin_low_prio_irq_asserted(board) ? 1U : 0U)) {
+                  api->merlin_high_prio_irq_asserted(board) ? 1U : 0U,
+                  api->merlin_low_prio_irq_asserted(board) ? 1U : 0U)) {
         return false;
     }
     if (!send_fmt(fd,
@@ -945,7 +1047,8 @@ static bool handle_cmd_hw(int fd, const IvoryCpu *cpu, const MerlinBoard *board)
                   (unsigned)eth->scb_status,
                   (unsigned)eth->cu_state, (unsigned)eth->ru_state,
                   eth->tx_packets, eth->rx_packets, eth->cd_events,
-                  eth_82586_irq_pending(eth) ? 1U : 0U)) {
+                  (api->eth_82586_irq_pending ? (api->eth_82586_irq_pending(eth) ? 1U : 0U)
+                                              : (eth->irq_pending ? 1U : 0U)))) {
         return false;
     }
     if (!send_fmt(fd,
@@ -1001,13 +1104,191 @@ static bool handle_cmd_hw(int fd, const IvoryCpu *cpu, const MerlinBoard *board)
     return send_fmt(fd, "OK hw\n");
 }
 
+static bool handle_cmd_ckpt(int fd, DebugCtlServer *srv, IvoryCpu *cpu,
+                            MerlinBoard *board, IvoryMem *mem, const char *rest) {
+    const IvoryCoreApi *api = srv_core_api(srv);
+    IvoryCheckpointStore *store = srv->ckpts;
+    if (!store) {
+        return send_fmt(fd, "ERR ckpt checkpoint store not initialized\n");
+    }
+
+    char sub[64] = {0};
+    const char *p = rest;
+    size_t slen = 0U;
+    while (*p != '\0' && !isspace((unsigned char)*p) && slen + 1U < sizeof(sub)) {
+        sub[slen++] = *p++;
+    }
+    sub[slen] = '\0';
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+
+    if (sub[0] == '\0' || strcmp(sub, "take") == 0) {
+        uint32_t id = 0U;
+        IvoryStatus st = ivory_ckpt_take(store, cpu, mem, board, api,
+                                         (*p != '\0') ? p : NULL, false, &id);
+        if (st != IVORY_OK) {
+            return send_fmt(fd, "ERR ckpt take status=%d (%s)\n", (int)st, debug_ctl_status_name(st));
+        }
+        uint64_t upages = ivory_ckpt_unique_pages(store);
+        uint64_t mbytes = ivory_ckpt_memory_bytes(store);
+        return send_fmt(fd, "OK ckpt id=%u instr=%" PRIu64 " unique_pages=%" PRIu64 " mem_kb=%" PRIu64 "\n",
+                        id, cpu->instr_count, upages, mbytes / 1024U);
+    }
+
+    if (strcmp(sub, "list") == 0) {
+        for (uint32_t i = 0U; i < store->count; i++) {
+            const IvoryCheckpoint *ck = store->items[i];
+            if (!ck) {
+                continue;
+            }
+            if (!send_fmt(fd, "  id=%u instr=%" PRIu64 " pinned=%s label=%s\n",
+                          ck->id, ck->instr_count, ck->pinned ? "true" : "false",
+                          ck->label[0] != '\0' ? ck->label : "-")) {
+                return false;
+            }
+        }
+        uint64_t upages = ivory_ckpt_unique_pages(store);
+        uint64_t mbytes = ivory_ckpt_memory_bytes(store);
+        return send_fmt(fd,
+                        "OK ckpt count=%u unique_pages=%" PRIu64 " mem_kb=%" PRIu64
+                        " max=%u ttl=%" PRIu64 " interval=%" PRIu64 "\n",
+                        store->count, upages, mbytes / 1024U,
+                        store->max_checkpoints, store->ttl_seconds, store->auto_interval);
+    }
+
+    if (strcmp(sub, "config") == 0) {
+        uint32_t max_ck = store->max_checkpoints;
+        uint64_t ttl_s = store->ttl_seconds;
+        uint64_t interval = store->auto_interval;
+        char tok[64];
+        char val[64];
+        while (*p != '\0') {
+            int nread = 0;
+            if (sscanf(p, "%63s %63s%n", tok, val, &nread) != 2) {
+                return send_fmt(fd, "ERR ckpt config invalid args '%s'\n", p);
+            }
+            uint64_t num = 0U;
+            if (!parse_u64_base(val, 0, &num)) {
+                return send_fmt(fd, "ERR ckpt config invalid value '%s'\n", val);
+            }
+            if (strcmp(tok, "interval") == 0) {
+                interval = num;
+            } else if (strcmp(tok, "max") == 0) {
+                max_ck = (uint32_t)num;
+            } else if (strcmp(tok, "ttl") == 0) {
+                ttl_s = num;
+            } else {
+                return send_fmt(fd, "ERR ckpt config unknown key '%s'\n", tok);
+            }
+            p += nread;
+            while (*p == ' ' || *p == '\t') {
+                p++;
+            }
+        }
+        ivory_ckpt_configure(store, max_ck, ttl_s, interval);
+        return send_fmt(fd, "OK ckpt config max=%u ttl=%" PRIu64 " interval=%" PRIu64 "\n",
+                        store->max_checkpoints, store->ttl_seconds, store->auto_interval);
+    }
+
+    if (strcmp(sub, "purge") == 0) {
+        uint64_t age_s = 0U;
+        if (!parse_u64_base(p, 0, &age_s)) {
+            return send_fmt(fd, "ERR ckpt purge invalid age '%s'\n", p);
+        }
+        uint32_t purged = ivory_ckpt_purge_older_than(store, age_s);
+        return send_fmt(fd, "OK ckpt purged=%u remaining=%u\n", purged, store->count);
+    }
+
+    if (strcmp(sub, "pin") == 0 || strcmp(sub, "unpin") == 0) {
+        uint64_t id = 0U;
+        if (!parse_u64_base(p, 0, &id) || id > UINT32_MAX) {
+            return send_fmt(fd, "ERR ckpt %s invalid id '%s'\n", sub, p);
+        }
+        bool pin_val = (strcmp(sub, "pin") == 0);
+        if (!ivory_ckpt_pin(store, (uint32_t)id, pin_val)) {
+            return send_fmt(fd, "ERR ckpt id %" PRIu64 " not found\n", id);
+        }
+        return send_fmt(fd, "OK ckpt pin id=%u pinned=%s\n", (unsigned)id, pin_val ? "true" : "false");
+    }
+
+    if (strcmp(sub, "del") == 0) {
+        uint64_t id = 0U;
+        if (!parse_u64_base(p, 0, &id) || id > UINT32_MAX) {
+            return send_fmt(fd, "ERR ckpt del invalid id '%s'\n", p);
+        }
+        if (!ivory_ckpt_delete(store, (uint32_t)id)) {
+            return send_fmt(fd, "ERR ckpt id %" PRIu64 " not found\n", id);
+        }
+        return send_fmt(fd, "OK ckpt del id=%u remaining=%u\n", (unsigned)id, store->count);
+    }
+
+    if (strcmp(sub, "clear") == 0) {
+        bool inc_pinned = (strcmp(p, "all") == 0);
+        uint32_t cleared = ivory_ckpt_clear(store, inc_pinned);
+        return send_fmt(fd, "OK ckpt cleared=%u remaining=%u\n", cleared, store->count);
+    }
+
+    return send_fmt(fd, "ERR ckpt unknown subcommand '%s'\n", sub);
+}
+
+static bool handle_cmd_watch(int fd, const IvoryCoreApi *api, IvoryMem *mem, const char *rest) {
+    if (!api || !mem) {
+        return send_fmt(fd, "ERR watch core/memory not ready\n");
+    }
+    char tok1[64] = {0};
+    char tok2[64] = {0};
+    int ntok = sscanf(rest, "%63s %63s", tok1, tok2);
+    if (ntok < 1 || strcmp(tok1, "list") == 0) {
+        for (uint32_t i = 0U; i < IVORY_MAX_WATCHPOINTS; i++) {
+            if (mem->watchpoints[i].active) {
+                if (!send_fmt(fd, "  wp[%u] kind=%s addr=0x%08X\n",
+                              i, mem->watchpoints[i].is_vma ? "vma" : "pma",
+                              mem->watchpoints[i].addr)) {
+                    return false;
+                }
+            }
+        }
+        return send_fmt(fd, "OK watch count=%u\n", mem->num_watchpoints);
+    }
+    if (strcmp(tok1, "clear") == 0) {
+        if (ntok < 2) {
+            (void)api->ivory_mem_watch_clear(mem, -1);
+            return send_fmt(fd, "OK watch cleared count=%u\n", mem->num_watchpoints);
+        }
+        uint64_t idx = 0U;
+        if (!parse_u64_base(tok2, 0, &idx) || idx >= IVORY_MAX_WATCHPOINTS) {
+            return send_fmt(fd, "ERR watch clear invalid idx '%s'\n", tok2);
+        }
+        if (!api->ivory_mem_watch_clear(mem, (int)idx)) {
+            return send_fmt(fd, "ERR watch idx=%u not active\n", (unsigned)idx);
+        }
+        return send_fmt(fd, "OK watch cleared idx=%u count=%u\n", (unsigned)idx, mem->num_watchpoints);
+    }
+    if (strcmp(tok1, "pma") == 0 || strcmp(tok1, "vma") == 0) {
+        uint32_t addr = 0U;
+        if (ntok < 2 || !parse_hex_vma(tok2, &addr)) {
+            return send_fmt(fd, "ERR watch %s invalid addr '%s'\n", tok1, tok2);
+        }
+        bool is_vma = (strcmp(tok1, "vma") == 0);
+        uint32_t idx = 0U;
+        if (!api->ivory_mem_watch_add(mem, is_vma, addr, &idx)) {
+            return send_fmt(fd, "ERR watch table full (max %u)\n", IVORY_MAX_WATCHPOINTS);
+        }
+        return send_fmt(fd, "OK watch idx=%u kind=%s addr=0x%08X count=%u\n",
+                        idx, tok1, addr, mem->num_watchpoints);
+    }
+    return send_fmt(fd, "ERR watch expected pma|vma|list|clear\n");
+}
+
 /* ========================================================================== *
  * Command Dispatcher                                                         *
  * ========================================================================== */
 
 static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
                                 IvoryCpu *cpu, MerlinBoard *board,
-                                const IvoryMem *mem, bool sdl_opened) {
+                                IvoryMem *mem, bool sdl_opened) {
+    const IvoryCoreApi *api = srv_core_api(srv);
     char *line = trim_ws(raw_line);
     if (line[0] == '\0' || line[0] == '#') {
         return send_fmt(fd, "OK noop\n");
@@ -1028,10 +1309,11 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
 
     if (strcmp(line, "help") == 0) {
         static const char help_body[] =
-            "  state                       - show paused/halted/PC/FP/LP/SP/LEDs/SCSI/VRAM hash\n"
+            "  state | status              - show paused/halted/PC/FP/LP/SP/LEDs/SCSI/VRAM/watch\n"
             "  pause | cont | resume       - pause or resume live CPU execution\n"
             "  step [N]                    - execute N instructions (default 1) then pause\n"
             "  break <hex> | del <hex> | clear | list - manage up to 8 VMA breakpoints\n"
+            "  watch pma|vma <hex> | list | clear [idx] - manage up to 4 write watchpoints\n"
             "  trace on | off              - toggle instruction trace\n"
             "  regs                        - dump full Ivory CPU register state\n"
             "  bt [max_frames]             - non-destructive stack frame backtrace\n"
@@ -1040,7 +1322,11 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
             "  pma <hex_pma> [count]       - peek physical memory (RAM/PROM/VRAM/IO SRAM)\n"
             "  hw                          - dump Merlin-II LEDs, IRQs, PIT/timers, Ethernet, console, SCSI\n"
             "  nmi | reset | power-reset   - assert Ivory NMI (0o5101), VMEbus warm reset, or cold power reset\n"
-            "  type <text> | key <name> | keydown <name> | keyup <name> | mouse <dx> <dy> <btn>\n"
+            "  ckpt [take [lbl]|list|config|purge|pin|unpin|del|clear] - dirty-page COW checkpoints\n"
+            "  rewind [id|-N] | goto <instr> - time-travel restore / deterministic input replay\n"
+            "  save <path> | load <path>   - persistent versioned sparse .snap save/load\n"
+            "  reload [path]               - hot-reload libivory_core.so live\n"
+            "  type <text> | key <name> | keydown <name> | keyup <name> | mouse <dx> <dy> <btn> | serial-rx <ch> <hex>\n"
             "  dump <path.pbm> | dump-panel <path.ppm> - dump VRAM or composite LED panel\n"
             "  quit                        - cleanly stop emulator and close socket\n";
         if (!send_all(fd, help_body, sizeof(help_body) - 1U)) {
@@ -1049,8 +1335,8 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         return send_fmt(fd, "OK help\n");
     }
 
-    if (strcmp(line, "state") == 0) {
-        return send_state_reply(fd, "state", srv, cpu, board, mem);
+    if (strcmp(line, "state") == 0 || strcmp(line, "status") == 0) {
+        return send_state_reply(fd, line, srv, cpu, board, mem);
     }
 
     if (strcmp(line, "pause") == 0) {
@@ -1069,6 +1355,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         if (cpu->halted) {
             return send_fmt(fd, "ERR cont cpu is halted\n");
         }
+        if (api && mem) {
+            api->ivory_mem_watch_clear_hit(mem);
+        }
         srv->paused = false;
         srv->break_hit = false;
         board->console.cpu_paused = false;
@@ -1076,12 +1365,18 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "step") == 0) {
+        if (!api) {
+            return send_fmt(fd, "ERR step core not loaded\n");
+        }
         if (cpu->halted) {
             return send_fmt(fd, "ERR step cpu is halted\n");
         }
         uint64_t n = 1U;
         if (*rest != '\0' && (!parse_u64_base(rest, 0, &n) || n == 0U)) {
             return send_fmt(fd, "ERR step invalid count '%s'\n", rest);
+        }
+        if (mem) {
+            api->ivory_mem_watch_clear_hit(mem);
         }
         uint64_t executed = 0U;
         IvoryStatus st = IVORY_OK;
@@ -1094,11 +1389,17 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
                 srv->break_hit_vma = cur_pc;
                 break;
             }
-            st = ivory_cpu_step(cpu);
+            st = api->ivory_cpu_step(cpu);
             executed++;
             if (st != IVORY_OK && st != IVORY_TRAP_TAKEN) {
                 break;
             }
+            if (mem && mem->watch_hit) {
+                break;
+            }
+        }
+        if (srv->ckpts) {
+            (void)ivory_ckpt_maybe_auto(srv->ckpts, cpu, mem, board, api);
         }
         srv->paused = !cpu->halted;
         board->console.cpu_halted = cpu->halted;
@@ -1168,7 +1469,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "bt") == 0) {
-        return handle_cmd_bt(fd, cpu, rest);
+        return handle_cmd_bt(fd, api, cpu, rest);
     }
 
     if (strcmp(line, "sample") == 0) {
@@ -1176,19 +1477,203 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "mem") == 0) {
-        return handle_cmd_mem(fd, cpu, rest);
+        return handle_cmd_mem(fd, api, cpu, rest);
     }
 
     if (strcmp(line, "pma") == 0) {
-        return handle_cmd_pma(fd, mem, rest);
+        return handle_cmd_pma(fd, api, mem, rest);
     }
 
     if (strcmp(line, "hw") == 0) {
-        return handle_cmd_hw(fd, cpu, board);
+        return handle_cmd_hw(fd, api, cpu, board);
+    }
+
+    if (strcmp(line, "watch") == 0) {
+        return handle_cmd_watch(fd, api, mem, rest);
+    }
+
+    if (strcmp(line, "ckpt") == 0) {
+        return handle_cmd_ckpt(fd, srv, cpu, board, mem, rest);
+    }
+
+    if (strcmp(line, "rewind") == 0) {
+        if (!srv->ckpts || srv->ckpts->count == 0U) {
+            return send_fmt(fd, "ERR rewind no checkpoints available\n");
+        }
+        uint32_t target_id = 0U;
+        if (*rest == '\0') {
+            target_id = srv->ckpts->items[srv->ckpts->count - 1U]->id;
+        } else if (rest[0] == '-') {
+            uint64_t rel = 0U;
+            if (!parse_u64_base(rest + 1, 10, &rel) || rel == 0U || rel > srv->ckpts->count) {
+                return send_fmt(fd, "ERR rewind invalid relative offset '%s' (count=%u)\n",
+                                rest, srv->ckpts->count);
+            }
+            target_id = srv->ckpts->items[srv->ckpts->count - (uint32_t)rel]->id;
+        } else {
+            uint64_t id_val = 0U;
+            if (!parse_u64_base(rest, 0, &id_val) || id_val > UINT32_MAX) {
+                return send_fmt(fd, "ERR rewind invalid id '%s'\n", rest);
+            }
+            target_id = (uint32_t)id_val;
+        }
+        IvoryStatus st = ivory_ckpt_restore(srv->ckpts, target_id, cpu, mem, board, api);
+        if (st != IVORY_OK) {
+            return send_fmt(fd, "ERR rewind id=%u status=%d (%s)\n",
+                            target_id, (int)st, debug_ctl_status_name(st));
+        }
+        ivory_ckpt_truncate_log_after(srv->ckpts, cpu->instr_count);
+        if (api && mem) {
+            api->ivory_mem_watch_clear_hit(mem);
+        }
+        srv->paused = !cpu->halted;
+        srv->break_hit = false;
+        board->console.cpu_halted = cpu->halted;
+        board->console.cpu_paused = srv->paused;
+        if (sdl_opened) {
+            sdl_console_present(&board->console, mem);
+        }
+        return send_fmt(fd, "OK rewind id=%u instr=%" PRIu64 " pc=%s:0x%08X halted=%s\n",
+                        target_id, cpu->instr_count,
+                        pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer,
+                        cpu->halted ? "true" : "false");
+    }
+
+    if (strcmp(line, "goto") == 0) {
+        if (!api || !srv->ckpts) {
+            return send_fmt(fd, "ERR goto core/checkpoints not ready\n");
+        }
+        uint64_t target_instr = 0U;
+        if (*rest == '\0' || !parse_u64_base(rest, 0, &target_instr)) {
+            return send_fmt(fd, "ERR goto invalid target instr '%s'\n", rest);
+        }
+        const IvoryCheckpoint *ck = ivory_ckpt_find_nearest(srv->ckpts, target_instr);
+        if (!ck) {
+            return send_fmt(fd, "ERR goto no checkpoint <= %" PRIu64 "\n", target_instr);
+        }
+        uint32_t ck_id = ck->id;
+        IvoryStatus st = ivory_ckpt_restore(srv->ckpts, ck_id, cpu, mem, board, api);
+        if (st != IVORY_OK) {
+            return send_fmt(fd, "ERR goto restore ckpt=%u status=%d (%s)\n",
+                            ck_id, (int)st, debug_ctl_status_name(st));
+        }
+        if (mem) {
+            api->ivory_mem_watch_clear_hit(mem);
+        }
+        size_t cursor = 0U;
+        while (cursor < srv->ckpts->input_count &&
+               srv->ckpts->input_log[cursor].instr_count < cpu->instr_count) {
+            cursor++;
+        }
+        uint32_t replayed = 0U;
+        const char *stopped = "target";
+        uint64_t executed = 0U;
+        while (cpu->instr_count < target_instr && !cpu->halted && !board->console.quit_requested) {
+            replayed += ivory_ckpt_replay_events_at(srv->ckpts, cpu->instr_count, &cursor,
+                                                    cpu, board, api);
+            uint32_t cur_pc = (uint32_t)cpu->pc.q.pointer;
+            if (executed > 0U && srv->num_breakpoints > 0U &&
+                debug_ctl_has_breakpoint(srv, cur_pc)) {
+                srv->break_hit = true;
+                srv->break_hit_vma = cur_pc;
+                stopped = "breakpoint";
+                break;
+            }
+            st = api->ivory_cpu_step(cpu);
+            executed++;
+            if (mem && mem->watch_hit) {
+                stopped = "watchpoint";
+                break;
+            }
+            if ((int)st < 0) {
+                stopped = "error";
+                break;
+            }
+            if (cpu->halted || st == IVORY_HALTED) {
+                stopped = "halted";
+                break;
+            }
+        }
+        srv->paused = !cpu->halted;
+        board->console.cpu_halted = cpu->halted;
+        board->console.cpu_paused = srv->paused;
+        if (sdl_opened) {
+            sdl_console_present(&board->console, mem);
+        }
+        if ((int)st < 0) {
+            return send_fmt(fd, "ERR goto status=%d (%s) instr=%" PRIu64 " pc=%s:0x%08X\n",
+                            (int)st, debug_ctl_status_name(st), cpu->instr_count,
+                            pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer);
+        }
+        return send_fmt(fd,
+                        "OK goto instr=%" PRIu64 " target=%" PRIu64 " ckpt=%u replayed=%u stopped=%s pc=%s:0x%08X\n",
+                        cpu->instr_count, target_instr, ck_id, replayed, stopped,
+                        pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer);
+    }
+
+    if (strcmp(line, "save") == 0) {
+        if (*rest == '\0') {
+            return send_fmt(fd, "ERR save requires a path\n");
+        }
+        IvoryStatus st = ivory_snap_save_file(rest, cpu, mem, board, srv->ckpts, api);
+        if (st != IVORY_OK) {
+            return send_fmt(fd, "ERR save path=%s status=%d (%s)\n",
+                            rest, (int)st, debug_ctl_status_name(st));
+        }
+        return send_fmt(fd, "OK save path=%s instr=%" PRIu64 "\n", rest, cpu->instr_count);
+    }
+
+    if (strcmp(line, "load") == 0) {
+        if (*rest == '\0') {
+            return send_fmt(fd, "ERR load requires a path\n");
+        }
+        IvoryStatus st = ivory_snap_load_file(rest, cpu, mem, board, srv->ckpts, api);
+        if (st != IVORY_OK) {
+            return send_fmt(fd, "ERR load path=%s status=%d (%s)\n",
+                            rest, (int)st, debug_ctl_status_name(st));
+        }
+        if (api && mem) {
+            api->ivory_mem_watch_clear_hit(mem);
+        }
+        srv->paused = !cpu->halted;
+        srv->break_hit = false;
+        board->console.cpu_halted = cpu->halted;
+        board->console.cpu_paused = srv->paused;
+        if (sdl_opened) {
+            sdl_console_present(&board->console, mem);
+        }
+        return send_fmt(fd, "OK load path=%s instr=%" PRIu64 " pc=%s:0x%08X\n",
+                        rest, cpu->instr_count,
+                        pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer);
+    }
+
+    if (strcmp(line, "reload") == 0) {
+        if (!srv->core) {
+            return send_fmt(fd, "ERR reload core loader not configured\n");
+        }
+        char err_buf[256] = {0};
+        IvoryStatus st = ivory_core_loader_reload(srv->core, (*rest != '\0') ? rest : NULL,
+                                                  err_buf, sizeof(err_buf));
+        if (st != IVORY_OK) {
+            return send_fmt(fd, "ERR reload %s\n",
+                            err_buf[0] != '\0' ? err_buf : debug_ctl_status_name(st));
+        }
+        const char *bid = (srv->core->api && srv->core->api->build_id)
+                              ? srv->core->api->build_id
+                              : "unknown";
+        return send_fmt(fd, "OK reload gen=%u reloads=%u build=\"%s\" path=%s\n",
+                        srv->core->generation, srv->core->reload_count, bid,
+                        srv->core->source_path);
     }
 
     if (strcmp(line, "nmi") == 0) {
-        IvoryStatus st = ivory_cpu_assert_reset_pin(cpu);
+        if (!api) {
+            return send_fmt(fd, "ERR nmi core not loaded\n");
+        }
+        if (srv->ckpts) {
+            ivory_ckpt_record_nmi(srv->ckpts, cpu->instr_count);
+        }
+        IvoryStatus st = api->ivory_cpu_assert_reset_pin(cpu);
         board->console.cpu_halted = cpu->halted;
         if (!cpu->halted) {
             srv->break_hit = false;
@@ -1206,8 +1691,14 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "reset") == 0) {
-        merlin_warm_reset(board);
-        (void)ivory_cpu_assert_init(cpu);
+        if (!api) {
+            return send_fmt(fd, "ERR reset core not loaded\n");
+        }
+        if (srv->ckpts) {
+            ivory_ckpt_record_reset(srv->ckpts, cpu->instr_count);
+        }
+        api->merlin_warm_reset(board);
+        (void)api->ivory_cpu_assert_init(cpu);
         srv->break_hit = false;
         board->console.cpu_halted = false;
         board->console.cpu_paused = srv->paused;
@@ -1219,12 +1710,16 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "power-reset") == 0) {
+        if (!api) {
+            return send_fmt(fd, "ERR power-reset core not loaded\n");
+        }
         IvoryMem *m = cpu->mem;
         if (!m) {
             return send_fmt(fd, "ERR power-reset no memory\n");
         }
         if (m->ram && m->ram_words > 0U) {
             memset(m->ram, 0, (size_t)m->ram_words * sizeof(IvoryWord));
+            api->ivory_mem_mark_ram_dirty(m, 0U, m->ram_words);
         }
         if (m->vram && m->vram_words > 0U) {
             memset(m->vram, 0, (size_t)m->vram_words * sizeof(IvoryWord));
@@ -1232,10 +1727,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         if (m->io_sram) {
             memset(m->io_sram, 0, (size_t)MERLIN_IO_SRAM_WORDS * sizeof(IvoryWord));
         }
-        ivory_mem_invalidate_map_cache(m);
-        merlin_reset(board);
-        ivory_boot_comm_init_xl1200(m);
-        ivory_cpu_reset(cpu, IVORY_BOOT_COMM_AREA_VMA + 0100U);
+        api->ivory_mem_invalidate_map_cache(m);
+        api->merlin_reset(board);
+        api->ivory_boot_comm_init_xl1200(m);
+        api->ivory_cpu_reset(cpu, IVORY_BOOT_COMM_AREA_VMA + 0100U);
         srv->break_hit = false;
         board->console.cpu_halted = false;
         board->console.cpu_paused = srv->paused;
@@ -1248,37 +1743,52 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "keydown") == 0) {
-        if (*rest == '\0' || !console_hw_push_named_key(&board->console, rest, true, false)) {
+        if (!api) {
+            return send_fmt(fd, "ERR keydown core not loaded\n");
+        }
+        uint16_t old_tail = board->console.kbd_tail;
+        if (*rest == '\0' || !api->console_hw_push_named_key(&board->console, rest, true, false)) {
             return send_fmt(fd, "ERR keydown unknown '%s'\n", rest);
         }
+        record_new_kbd_packets(srv, cpu->instr_count, &board->console, old_tail);
         return send_fmt(fd, "OK keydown name=%s\n", rest);
     }
 
     if (strcmp(line, "keyup") == 0) {
-        if (*rest == '\0' || !console_hw_push_named_key(&board->console, rest, false, true)) {
+        if (!api) {
+            return send_fmt(fd, "ERR keyup core not loaded\n");
+        }
+        uint16_t old_tail = board->console.kbd_tail;
+        if (*rest == '\0' || !api->console_hw_push_named_key(&board->console, rest, false, true)) {
             return send_fmt(fd, "ERR keyup unknown '%s'\n", rest);
         }
+        record_new_kbd_packets(srv, cpu->instr_count, &board->console, old_tail);
         return send_fmt(fd, "OK keyup name=%s\n", rest);
     }
 
-    if (strcmp(line, "key") == 0) {
+    if (strcmp(line, "key") == 0 || strcmp(line, "keys") == 0) {
+        if (!api) {
+            return send_fmt(fd, "ERR key core not loaded\n");
+        }
         if (cpu->halted) {
             return send_fmt(fd, "ERR key cpu is halted\n");
         }
         if (srv->paused) {
             return send_fmt(fd, "ERR key emulator is paused\n");
         }
-        if (*rest == '\0' || !console_hw_push_named_key(&board->console, rest, true, false)) {
+        uint16_t old_tail = board->console.kbd_tail;
+        if (*rest == '\0' || !api->console_hw_push_named_key(&board->console, rest, true, false)) {
             return send_fmt(fd, "ERR key unknown '%s'\n", rest);
         }
-        IvoryStatus st = debug_ctl_run_budget(cpu, board, mem, NULL, DEBUG_CTL_KEY_EDGE_STEPS,
-                                              0U, false, sdl_opened, NULL);
+        record_new_kbd_packets(srv, cpu->instr_count, &board->console, old_tail);
+        IvoryStatus st = run_key_edge_steps(api, cpu, board, mem, srv, sdl_opened);
         if ((int)st < 0) {
             return send_fmt(fd, "ERR key status=%d (%s)\n", (int)st, debug_ctl_status_name(st));
         }
-        (void)console_hw_push_named_key(&board->console, rest, false, true);
-        st = debug_ctl_run_budget(cpu, board, mem, NULL, DEBUG_CTL_KEY_EDGE_STEPS,
-                                  0U, false, sdl_opened, NULL);
+        old_tail = board->console.kbd_tail;
+        (void)api->console_hw_push_named_key(&board->console, rest, false, true);
+        record_new_kbd_packets(srv, cpu->instr_count, &board->console, old_tail);
+        st = run_key_edge_steps(api, cpu, board, mem, srv, sdl_opened);
         if ((int)st < 0) {
             return send_fmt(fd, "ERR key status=%d (%s)\n", (int)st, debug_ctl_status_name(st));
         }
@@ -1286,6 +1796,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "type") == 0) {
+        if (!api) {
+            return send_fmt(fd, "ERR type core not loaded\n");
+        }
         if (cpu->halted) {
             return send_fmt(fd, "ERR type cpu is halted\n");
         }
@@ -1307,12 +1820,13 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
                 default:   ch = (unsigned char)*p; break;
                 }
             }
-            if (!console_hw_push_ascii(&board->console, ch)) {
+            uint16_t old_tail = board->console.kbd_tail;
+            if (!api->console_hw_push_ascii(&board->console, ch)) {
                 return send_fmt(fd, "ERR type unsupported char 0x%02X\n", (unsigned)ch);
             }
+            record_new_kbd_packets(srv, cpu->instr_count, &board->console, old_tail);
             sent++;
-            IvoryStatus st = debug_ctl_run_budget(cpu, board, mem, NULL, DEBUG_CTL_KEY_EDGE_STEPS,
-                                                  0U, false, sdl_opened, NULL);
+            IvoryStatus st = run_key_edge_steps(api, cpu, board, mem, srv, sdl_opened);
             if ((int)st < 0) {
                 return send_fmt(fd, "ERR type status=%d (%s) sent=%zu\n",
                                 (int)st, debug_ctl_status_name(st), sent);
@@ -1324,6 +1838,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "mouse") == 0) {
+        if (!api) {
+            return send_fmt(fd, "ERR mouse core not loaded\n");
+        }
         char sdx[32] = {0};
         char sdy[32] = {0};
         char sbtn[32] = {0};
@@ -1335,9 +1852,33 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
             !parse_u64_base(sbtn, 0, &btn) || btn > 0xFFU) {
             return send_fmt(fd, "ERR mouse invalid args '%s'\n", rest);
         }
-        console_hw_push_mouse(&board->console, (int32_t)dx, (int32_t)dy, (uint8_t)btn);
+        if (srv->ckpts) {
+            ivory_ckpt_record_mouse(srv->ckpts, cpu->instr_count,
+                                    (int32_t)dx, (int32_t)dy, (uint8_t)btn);
+        }
+        api->console_hw_push_mouse(&board->console, (int32_t)dx, (int32_t)dy, (uint8_t)btn);
         return send_fmt(fd, "OK mouse dx=%" PRId64 " dy=%" PRId64 " buttons=0x%02X\n",
                         dx, dy, (unsigned)btn);
+    }
+
+    if (strcmp(line, "serial-rx") == 0) {
+        if (!api) {
+            return send_fmt(fd, "ERR serial-rx core not loaded\n");
+        }
+        char sch[32] = {0};
+        char sbyte[32] = {0};
+        uint64_t ch = 0U;
+        uint64_t bval = 0U;
+        if (sscanf(rest, "%31s %31s", sch, sbyte) != 2 ||
+            !parse_u64_base(sch, 0, &ch) || ch > 1U ||
+            !parse_u64_base(sbyte, 16, &bval) || bval > 0xFFU) {
+            return send_fmt(fd, "ERR serial-rx invalid args '%s'\n", rest);
+        }
+        if (srv->ckpts) {
+            ivory_ckpt_record_serial_rx(srv->ckpts, cpu->instr_count, (uint8_t)ch, (uint8_t)bval);
+        }
+        (void)api->console_hw_push_serial_rx(&board->console, (uint8_t)ch, (uint8_t)bval);
+        return send_fmt(fd, "OK serial-rx ch=%u byte=0x%02X\n", (unsigned)ch, (unsigned)bval);
     }
 
     if (strcmp(line, "dump") == 0) {
@@ -1384,7 +1925,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
  * ========================================================================== */
 
 bool debug_ctl_poll(DebugCtlServer *srv, IvoryCpu *cpu,
-                    MerlinBoard *board, const IvoryMem *mem,
+                    MerlinBoard *board, IvoryMem *mem,
                     bool sdl_opened) {
     if (!srv || !srv->active || srv->listen_fd < 0) {
         return false;
@@ -1490,19 +2031,26 @@ bool debug_ctl_poll(DebugCtlServer *srv, IvoryCpu *cpu,
     return handled;
 }
 
-IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, const IvoryMem *mem,
+IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
                                  DebugCtlServer *dbg, uint64_t steps,
                                  uint32_t break_vma, bool has_break,
                                  bool sdl_opened, uint64_t *out_executed) {
+    const IvoryCoreApi *api = srv_core_api(dbg);
+    if (!api) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+
     uint64_t start_instr = cpu->instr_count;
     IvoryStatus st = IVORY_OK;
 
     bool dbg_active = (dbg != NULL && dbg->active);
+    bool has_auto_ckpt = (dbg != NULL && dbg->ckpts != NULL && dbg->ckpts->auto_interval > 0U);
+    bool has_watch = (mem != NULL && mem->num_watchpoints > 0U);
     bool bounded = (steps > 0U);
 
-    /* Pure fast path when neither SDL nor debug server is active */
-    if (!sdl_opened && !dbg_active) {
-        st = ivory_cpu_run(cpu, steps, break_vma, has_break);
+    /* Pure fast path when neither SDL, debug server, watchpoints, nor auto-checkpoints are active */
+    if (!sdl_opened && !dbg_active && !has_watch && !has_auto_ckpt) {
+        st = api->ivory_cpu_run(cpu, steps, break_vma, has_break);
         if (out_executed) {
             *out_executed = cpu->instr_count - start_instr;
         }
@@ -1513,6 +2061,12 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, const IvoryM
     while (!board->console.quit_requested && !(dbg_active && dbg->quit_requested)) {
         if (dbg_active) {
             (void)debug_ctl_poll(dbg, cpu, board, mem, sdl_opened);
+            /* Reload may have swapped core_loader->api */
+            api = srv_core_api(dbg);
+            if (!api) {
+                st = IVORY_ERR_INVALID_ARG;
+                break;
+            }
             if (dbg->quit_requested || board->console.quit_requested) {
                 break;
             }
@@ -1535,6 +2089,13 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, const IvoryM
             st = ((int)cpu->last_status < 0) ? cpu->last_status : IVORY_HALTED;
             break;
         }
+        if (mem && mem->watch_hit) {
+            if (dbg_active) {
+                dbg->paused = true;
+                board->console.cpu_paused = true;
+            }
+            break;
+        }
         if (bounded && remaining == 0U) {
             break;
         }
@@ -1543,27 +2104,44 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, const IvoryM
         if (bounded && remaining < slice) {
             slice = remaining;
         }
+        if (dbg && dbg->ckpts && dbg->ckpts->auto_interval > 0U &&
+            dbg->ckpts->next_auto_instr > cpu->instr_count) {
+            uint64_t until_ckpt = dbg->ckpts->next_auto_instr - cpu->instr_count;
+            if (until_ckpt < slice) {
+                slice = until_ckpt;
+            }
+        }
 
         uint64_t before = cpu->instr_count;
-        if (dbg_active && dbg->num_breakpoints > 0U) {
+        bool need_step = (dbg_active && dbg->num_breakpoints > 0U) ||
+                         (mem != NULL && mem->num_watchpoints > 0U);
+        if (need_step) {
             uint64_t done = 0U;
             while (done < slice && !cpu->halted) {
                 uint32_t cur_pc = (uint32_t)cpu->pc.q.pointer;
                 if (has_break && cur_pc == break_vma) {
                     break;
                 }
-                if (debug_ctl_has_breakpoint(dbg, cur_pc)) {
+                if (dbg_active && dbg->num_breakpoints > 0U &&
+                    debug_ctl_has_breakpoint(dbg, cur_pc)) {
                     if (!dbg->break_hit || dbg->break_hit_vma != cur_pc) {
                         dbg->paused = true;
                         dbg->break_hit = true;
                         dbg->break_hit_vma = cur_pc;
                         break;
                     }
-                } else {
+                } else if (dbg_active) {
                     dbg->break_hit = false;
                 }
-                st = ivory_cpu_step(cpu);
+                st = api->ivory_cpu_step(cpu);
                 done++;
+                if (mem && mem->watch_hit) {
+                    if (dbg_active) {
+                        dbg->paused = true;
+                        board->console.cpu_paused = true;
+                    }
+                    break;
+                }
                 if (st != IVORY_OK && st != IVORY_TRAP_TAKEN) {
                     break;
                 }
@@ -1572,12 +2150,16 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, const IvoryM
                 st = IVORY_OK;
             }
         } else {
-            st = ivory_cpu_run(cpu, slice, break_vma, has_break);
+            st = api->ivory_cpu_run(cpu, slice, break_vma, has_break);
         }
 
         uint64_t delta = cpu->instr_count - before;
         if (bounded) {
             remaining = (delta >= remaining) ? 0U : (remaining - delta);
+        }
+
+        if (dbg && dbg->ckpts && !cpu->halted) {
+            (void)ivory_ckpt_maybe_auto(dbg->ckpts, cpu, mem, board, api);
         }
 
         board->console.cpu_halted = cpu->halted;
@@ -1588,6 +2170,9 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, const IvoryM
         }
 
         if (st != IVORY_OK) {
+            break;
+        }
+        if (mem && mem->watch_hit) {
             break;
         }
         if (has_break && (uint32_t)cpu->pc.q.pointer == break_vma) {

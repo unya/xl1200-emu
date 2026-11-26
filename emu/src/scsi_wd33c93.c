@@ -1747,6 +1747,144 @@ void scsi_wd33c93_detach_all(Wd33c93Scsi *scsi) {
     }
 }
 
+static int cmp_overlay_block_lba(const void *a, const void *b) {
+    const ScsiOverlayBlock *ba = (const ScsiOverlayBlock *)a;
+    const ScsiOverlayBlock *bb = (const ScsiOverlayBlock *)b;
+    if (ba->lba < bb->lba) {
+        return -1;
+    }
+    if (ba->lba > bb->lba) {
+        return 1;
+    }
+    return 0;
+}
+
+IvoryStatus scsi_wd33c93_export_overlay(const Wd33c93Scsi *scsi, uint8_t target_id,
+                                        ScsiOverlayBlock **out_blocks, uint32_t *out_count) {
+    if (scsi == NULL || target_id >= WD33C93_MAX_TARGETS ||
+        out_blocks == NULL || out_count == NULL) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    *out_blocks = NULL;
+    *out_count = 0U;
+
+    const ScsiDiskTarget *t = &scsi->targets[target_id];
+    if (!t->attached || !t->overlay_enabled || t->overlay_table == NULL || t->overlay_count == 0U) {
+        return IVORY_OK;
+    }
+
+    uint32_t blk_sz = t->block_size ? t->block_size : WD33C93_BLOCK_SIZE_BYTES;
+    ScsiOverlayBlock *blocks = (ScsiOverlayBlock *)calloc(t->overlay_count, sizeof(ScsiOverlayBlock));
+    if (blocks == NULL) {
+        return IVORY_ERR_OOM;
+    }
+
+    uint32_t filled = 0U;
+    for (uint32_t i = 0U; i < t->overlay_cap && filled < t->overlay_count; i++) {
+        const ScsiOverlayEntry *e = &t->overlay_table[i];
+        if (e->state == 1U && e->data != NULL) {
+            uint8_t *copy = (uint8_t *)malloc(blk_sz);
+            if (copy == NULL) {
+                scsi_wd33c93_free_overlay_blocks(blocks, filled);
+                return IVORY_ERR_OOM;
+            }
+            memcpy(copy, e->data, blk_sz);
+            blocks[filled].lba = e->lba;
+            blocks[filled].block_size = blk_sz;
+            blocks[filled].data = copy;
+            filled++;
+        }
+    }
+
+    if (filled > 1U) {
+        qsort(blocks, filled, sizeof(ScsiOverlayBlock), cmp_overlay_block_lba);
+    }
+
+    *out_blocks = blocks;
+    *out_count = filled;
+    return IVORY_OK;
+}
+
+void scsi_wd33c93_free_overlay_blocks(ScsiOverlayBlock *blocks, uint32_t count) {
+    if (blocks == NULL) {
+        return;
+    }
+    for (uint32_t i = 0U; i < count; i++) {
+        free(blocks[i].data);
+    }
+    free(blocks);
+}
+
+IvoryStatus scsi_wd33c93_import_overlay(Wd33c93Scsi *scsi, uint8_t target_id,
+                                        const ScsiOverlayBlock *blocks, uint32_t count) {
+    if (scsi == NULL || target_id >= WD33C93_MAX_TARGETS || (count > 0U && blocks == NULL)) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    ScsiDiskTarget *t = &scsi->targets[target_id];
+    if (!t->attached || !t->overlay_enabled) {
+        return (count == 0U) ? IVORY_OK : IVORY_ERR_INVALID_ARG;
+    }
+
+    uint32_t blk_sz = t->block_size ? t->block_size : WD33C93_BLOCK_SIZE_BYTES;
+    for (uint32_t i = 0U; i < count; i++) {
+        if (blocks[i].data == NULL) {
+            return IVORY_ERR_INVALID_ARG;
+        }
+        if (blocks[i].block_size != blk_sz) {
+            return IVORY_ERR_BAD_FORMAT;
+        }
+    }
+
+    /* Replace in-memory overlay_table while preserving fp, overlay_fp, and target metadata */
+    if (t->overlay_table != NULL) {
+        for (uint32_t i = 0U; i < t->overlay_cap; i++) {
+            if (t->overlay_table[i].state == 1U && t->overlay_table[i].data != NULL) {
+                free(t->overlay_table[i].data);
+            }
+        }
+        free(t->overlay_table);
+        t->overlay_table = NULL;
+    }
+    t->overlay_cap = 0U;
+    t->overlay_count = 0U;
+
+    for (uint32_t i = 0U; i < count; i++) {
+        if (!overlay_put_mem(t, blocks[i].lba, blocks[i].data, blk_sz)) {
+            return IVORY_ERR_OOM;
+        }
+    }
+
+    /* Keep persistent on-disk overlay file coherent with imported snapshot */
+    if (t->overlay_fp != NULL) {
+        static const uint8_t magic[8] = { 'I', 'V', 'O', 'V', 'L', '0', '0', '1' };
+        uint8_t hdr[SCSI_OVERLAY_HEADER_SIZE];
+        memcpy(hdr, magic, 8U);
+        put_le32(&hdr[8], blk_sz);
+        put_le32(&hdr[12], 0U);
+
+        rewind(t->overlay_fp);
+        if (ftruncate(fileno(t->overlay_fp), 0) != 0) {
+            return IVORY_ERR_IO;
+        }
+        if (fwrite(hdr, 1U, SCSI_OVERLAY_HEADER_SIZE, t->overlay_fp) != SCSI_OVERLAY_HEADER_SIZE) {
+            return IVORY_ERR_IO;
+        }
+        for (uint32_t i = 0U; i < count; i++) {
+            uint8_t lba_le[8];
+            put_le64(lba_le, blocks[i].lba);
+            if (fwrite(lba_le, 1U, 8U, t->overlay_fp) != 8U ||
+                fwrite(blocks[i].data, 1U, blk_sz, t->overlay_fp) != blk_sz) {
+                return IVORY_ERR_IO;
+            }
+        }
+        fflush(t->overlay_fp);
+    }
+
+    return IVORY_OK;
+}
+
 uint32_t scsi_wd33c93_read_port(Wd33c93Scsi *scsi, uint32_t pma) {
     if (scsi == NULL) {
         return 0U;

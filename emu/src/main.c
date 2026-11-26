@@ -4,7 +4,9 @@
  * main.c — Symbolics XL1200 Hardware Emulator CLI, SDL3 Loop & Console Puppet
  */
 
+#include "ivory_core_api.h"
 #include "ivory_emu.h"
+#include "ivory_snapshot.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -62,6 +64,11 @@ typedef struct EmuCliConfig {
     const char *dump_pbm_path;
     const char *dump_panel_ppm_path;
     const char *debug_sock_path;
+    const char *core_so_path;
+    const char *load_snap_path;
+    uint64_t    ckpt_interval;
+    uint32_t    ckpt_max;
+    uint64_t    ckpt_ttl;
     const char *puppet_inline;
     const char *puppet_file;
     bool        puppet_stdio;
@@ -101,6 +108,11 @@ static void print_usage(const char *prog) {
             "  --no-status-bar         Disable bottom 28px XL1200 hardware LED status strip\n"
             "  --debug-sock <path>     Listen for live AF_UNIX debug/puppet control on <path>\n"
             "  --no-debug-sock         Disable automatic /tmp/ivory-xl1200-<pid>.sock in GUI mode\n"
+            "  --core-so <path>        Override path to hot-reloadable libivory_core.so\n"
+            "  --load <path>           Load saved sparse .snap file after device setup\n"
+            "  --ckpt-interval <N>     Auto-checkpoint every N instructions (0 = disabled)\n"
+            "  --ckpt-max <M>          Max retained checkpoints before evicting oldest unpinned (0 = unlimited)\n"
+            "  --ckpt-ttl <sec>        Expire unpinned checkpoints older than <sec> seconds (0 = disabled)\n"
             "  --puppet <commands>     Run semicolon/newline-separated puppet script\n"
             "  --puppet-file <path>    Run puppet command script from file\n"
             "  --puppet-stdio          Run interactive line-by-line puppet on stdin/stdout\n"
@@ -381,6 +393,51 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
             cfg->debug_sock_path = argv[++i];
         } else if (strcmp(arg, "--no-debug-sock") == 0) {
             cfg->no_debug_sock = true;
+        } else if (strcmp(arg, "--core-so") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --core-so requires a path\n");
+                return false;
+            }
+            cfg->core_so_path = argv[++i];
+        } else if (strcmp(arg, "--load") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --load requires a path\n");
+                return false;
+            }
+            cfg->load_snap_path = argv[++i];
+        } else if (strcmp(arg, "--ckpt-interval") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --ckpt-interval requires an integer\n");
+                return false;
+            }
+            uint64_t val = 0U;
+            if (!parse_u64(argv[++i], 0, &val)) {
+                fprintf(stderr, "error: invalid --ckpt-interval value '%s'\n", argv[i]);
+                return false;
+            }
+            cfg->ckpt_interval = val;
+        } else if (strcmp(arg, "--ckpt-max") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --ckpt-max requires an integer\n");
+                return false;
+            }
+            uint64_t val = 0U;
+            if (!parse_u64(argv[++i], 0, &val) || val > UINT32_MAX) {
+                fprintf(stderr, "error: invalid --ckpt-max value '%s'\n", argv[i]);
+                return false;
+            }
+            cfg->ckpt_max = (uint32_t)val;
+        } else if (strcmp(arg, "--ckpt-ttl") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --ckpt-ttl requires an integer\n");
+                return false;
+            }
+            uint64_t val = 0U;
+            if (!parse_u64(argv[++i], 0, &val)) {
+                fprintf(stderr, "error: invalid --ckpt-ttl value '%s'\n", argv[i]);
+                return false;
+            }
+            cfg->ckpt_ttl = val;
         } else if (strcmp(arg, "--puppet") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --puppet requires a command string\n");
@@ -534,10 +591,39 @@ static void print_final_state(const IvoryCpu *cpu, const MerlinBoard *board,
  * Hardware-Level Console Puppet Driver                                       *
  * ========================================================================== */
 
+typedef struct MainInputCtx {
+    IvoryCoreLoader      *core;
+    IvoryCheckpointStore *ckpts;
+    const IvoryCpu       *cpu;
+} MainInputCtx;
+
+static void main_input_on_key(void *ctx, Xl1200Console *con, uint16_t key_packet) {
+    MainInputCtx *mctx = (MainInputCtx *)ctx;
+    if (!mctx || !mctx->core || !mctx->core->api) {
+        return;
+    }
+    if (mctx->ckpts && mctx->cpu) {
+        ivory_ckpt_record_key(mctx->ckpts, mctx->cpu->instr_count, key_packet);
+    }
+    mctx->core->api->console_hw_push_key(con, key_packet);
+}
+
+static void main_input_on_mouse(void *ctx, Xl1200Console *con, int32_t dx, int32_t dy,
+                                uint8_t buttons) {
+    MainInputCtx *mctx = (MainInputCtx *)ctx;
+    if (!mctx || !mctx->core || !mctx->core->api) {
+        return;
+    }
+    if (mctx->ckpts && mctx->cpu) {
+        ivory_ckpt_record_mouse(mctx->ckpts, mctx->cpu->instr_count, dx, dy, buttons);
+    }
+    mctx->core->api->console_hw_push_mouse(con, dx, dy, buttons);
+}
+
 typedef struct PuppetContext {
     IvoryCpu       *cpu;
     MerlinBoard    *board;
-    const IvoryMem *mem;
+    IvoryMem       *mem;
     DebugCtlServer *dbg;
     uint32_t        break_vma;
     bool            has_break;
@@ -546,6 +632,18 @@ typedef struct PuppetContext {
     IvoryStatus     last_run_status;
     bool            had_error;
 } PuppetContext;
+
+static void puppet_record_new_kbd_packets(PuppetContext *ctx, uint16_t old_tail) {
+    if (!ctx || !ctx->dbg || !ctx->dbg->ckpts) {
+        return;
+    }
+    const Xl1200Console *con = &ctx->board->console;
+    uint16_t pos = old_tail;
+    while (pos != con->kbd_tail) {
+        ivory_ckpt_record_key(ctx->dbg->ckpts, ctx->cpu->instr_count, con->kbd_queue[pos]);
+        pos = (uint16_t)((pos + 1U) % XL1200_KBD_QUEUE_CAP);
+    }
+}
 
 static void puppet_print_state_line(const char *cmd, const PuppetContext *ctx) {
     size_t vram_nonzero = 0U;
@@ -712,6 +810,8 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
         return true;
     }
 
+    const IvoryCoreApi *api = (ctx->dbg && ctx->dbg->core) ? ctx->dbg->core->api : NULL;
+
     if (strcmp(line, "key") == 0) {
         if (*rest == '\0') {
             printf("ERR key requires a key name\n");
@@ -719,12 +819,14 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
             ctx->had_error = true;
             return false;
         }
-        if (!console_hw_push_named_key(&ctx->board->console, rest, true, false)) {
+        uint16_t old_tail = ctx->board->console.kbd_tail;
+        if (!api || !api->console_hw_push_named_key(&ctx->board->console, rest, true, false)) {
             printf("ERR key unknown '%s'\n", rest);
             fflush(stdout);
             ctx->had_error = true;
             return false;
         }
+        puppet_record_new_kbd_packets(ctx, old_tail);
         IvoryStatus st = debug_ctl_run_budget(ctx->cpu, ctx->board, ctx->mem, ctx->dbg,
                                               PUPPET_KEY_EDGE_STEPS,
                                               ctx->break_vma, ctx->has_break, ctx->sdl_opened, NULL);
@@ -735,7 +837,12 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
             ctx->had_error = true;
             return false;
         }
-        (void)console_hw_push_named_key(&ctx->board->console, rest, false, true);
+        api = (ctx->dbg && ctx->dbg->core) ? ctx->dbg->core->api : NULL;
+        old_tail = ctx->board->console.kbd_tail;
+        if (api) {
+            (void)api->console_hw_push_named_key(&ctx->board->console, rest, false, true);
+            puppet_record_new_kbd_packets(ctx, old_tail);
+        }
         st = debug_ctl_run_budget(ctx->cpu, ctx->board, ctx->mem, ctx->dbg, PUPPET_KEY_EDGE_STEPS,
                                   ctx->break_vma, ctx->has_break, ctx->sdl_opened, NULL);
         ctx->last_run_status = st;
@@ -750,24 +857,30 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
     }
 
     if (strcmp(line, "keydown") == 0) {
-        if (*rest == '\0' || !console_hw_push_named_key(&ctx->board->console, rest, true, false)) {
+        uint16_t old_tail = ctx->board->console.kbd_tail;
+        if (*rest == '\0' || !api ||
+            !api->console_hw_push_named_key(&ctx->board->console, rest, true, false)) {
             printf("ERR keydown unknown '%s'\n", rest);
             fflush(stdout);
             ctx->had_error = true;
             return false;
         }
+        puppet_record_new_kbd_packets(ctx, old_tail);
         printf("OK keydown name=%s\n", rest);
         fflush(stdout);
         return true;
     }
 
     if (strcmp(line, "keyup") == 0) {
-        if (*rest == '\0' || !console_hw_push_named_key(&ctx->board->console, rest, false, true)) {
+        uint16_t old_tail = ctx->board->console.kbd_tail;
+        if (*rest == '\0' || !api ||
+            !api->console_hw_push_named_key(&ctx->board->console, rest, false, true)) {
             printf("ERR keyup unknown '%s'\n", rest);
             fflush(stdout);
             ctx->had_error = true;
             return false;
         }
+        puppet_record_new_kbd_packets(ctx, old_tail);
         printf("OK keyup name=%s\n", rest);
         fflush(stdout);
         return true;
@@ -789,12 +902,15 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
                 default:   ch = (unsigned char)*p; break;
                 }
             }
-            if (!console_hw_push_ascii(&ctx->board->console, ch)) {
+            api = (ctx->dbg && ctx->dbg->core) ? ctx->dbg->core->api : NULL;
+            uint16_t old_tail = ctx->board->console.kbd_tail;
+            if (!api || !api->console_hw_push_ascii(&ctx->board->console, ch)) {
                 printf("ERR type unsupported char 0x%02X\n", (unsigned)ch);
                 fflush(stdout);
                 ctx->had_error = true;
                 return false;
             }
+            puppet_record_new_kbd_packets(ctx, old_tail);
             sent++;
             IvoryStatus st = debug_ctl_run_budget(ctx->cpu, ctx->board, ctx->mem, ctx->dbg,
                                                   PUPPET_KEY_EDGE_STEPS,
@@ -825,13 +941,17 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
         uint64_t btn = 0U;
         if (sscanf(rest, "%31s %31s %31s", sdx, sdy, sbtn) != 3 ||
             !parse_i64(sdx, 0, &dx) || !parse_i64(sdy, 0, &dy) ||
-            !parse_u64(sbtn, 0, &btn) || btn > 0xFFU) {
+            !parse_u64(sbtn, 0, &btn) || btn > 0xFFU || !api) {
             printf("ERR mouse invalid args '%s'\n", rest);
             fflush(stdout);
             ctx->had_error = true;
             return false;
         }
-        console_hw_push_mouse(&ctx->board->console, (int32_t)dx, (int32_t)dy, (uint8_t)btn);
+        if (ctx->dbg && ctx->dbg->ckpts) {
+            ivory_ckpt_record_mouse(ctx->dbg->ckpts, ctx->cpu->instr_count,
+                                    (int32_t)dx, (int32_t)dy, (uint8_t)btn);
+        }
+        api->console_hw_push_mouse(&ctx->board->console, (int32_t)dx, (int32_t)dy, (uint8_t)btn);
         printf("OK mouse dx=%" PRId64 " dy=%" PRId64 " buttons=0x%02X\n",
                dx, dy, (unsigned)btn);
         fflush(stdout);
@@ -986,9 +1106,17 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
                                          DebugCtlServer *dbg,
                                          bool *halt_announced,
                                          IvoryStatus *run_status) {
+    const IvoryCoreApi *api = (dbg && dbg->core) ? dbg->core->api : NULL;
+    if (!api) {
+        return;
+    }
+
     if (board->console.nmi_requested) {
         board->console.nmi_requested = false;
-        IvoryStatus nst = ivory_cpu_assert_reset_pin(cpu);
+        if (dbg && dbg->ckpts) {
+            ivory_ckpt_record_nmi(dbg->ckpts, cpu->instr_count);
+        }
+        IvoryStatus nst = api->ivory_cpu_assert_reset_pin(cpu);
         board->console.cpu_halted = cpu->halted;
         if (!cpu->halted) {
             if (halt_announced) {
@@ -1011,8 +1139,11 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
 
     if (board->console.reset_requested) {
         board->console.reset_requested = false;
-        merlin_warm_reset(board);
-        (void)ivory_cpu_assert_init(cpu);
+        if (dbg && dbg->ckpts) {
+            ivory_ckpt_record_reset(dbg->ckpts, cpu->instr_count);
+        }
+        api->merlin_warm_reset(board);
+        (void)api->ivory_cpu_assert_init(cpu);
         if (halt_announced) {
             *halt_announced = false;
         }
@@ -1042,8 +1173,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (!cfg.rom_path && !cfg.kernel_path) {
-        fprintf(stderr, "error: specify at least --rom or --kernel\n");
+    if (!cfg.rom_path && !cfg.kernel_path && !cfg.load_snap_path) {
+        fprintf(stderr, "error: specify at least --rom, --kernel, or --load\n");
         print_usage(argv[0]);
         return 1;
     }
@@ -1060,10 +1191,39 @@ int main(int argc, char **argv) {
     }
 
     int exit_code = 0;
+    bool core_ready = false;
     bool mem_ready = false;
+    bool ckpts_ready = false;
     bool sdl_opened = false;
+
+    IvoryCoreLoader core_loader;
+    memset(&core_loader, 0, sizeof(core_loader));
+    IvoryCheckpointStore ckpts;
+    memset(&ckpts, 0, sizeof(ckpts));
     DebugCtlServer dbg;
     debug_ctl_init(&dbg);
+    dbg.core = &core_loader;
+    dbg.ckpts = &ckpts;
+
+    char core_err[256];
+    memset(core_err, 0, sizeof(core_err));
+    {
+        IvoryStatus st = ivory_core_loader_open(&core_loader, cfg.core_so_path,
+                                                core_err, sizeof(core_err));
+        if (st != IVORY_OK || !core_loader.api) {
+            fprintf(stderr, "error: failed to load libivory_core.so: %s\n",
+                    core_err[0] != '\0' ? core_err : debug_ctl_status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+        core_ready = true;
+    }
+    const IvoryCoreApi *api = core_loader.api;
+
+    MainInputCtx input_ctx;
+    input_ctx.core = &core_loader;
+    input_ctx.ckpts = &ckpts;
+    input_ctx.cpu = cpu;
 
     /* Ignore SIGPIPE for AF_UNIX clients; handle SIGINT/SIGTERM for clean socket unlink */
     (void)signal(SIGPIPE, SIG_IGN);
@@ -1077,16 +1237,19 @@ int main(int argc, char **argv) {
         (void)sigaction(SIGTERM, &sa, NULL);
     }
 
-    merlin_init(board, cfg.headless);
+    api->merlin_init(board, cfg.headless);
+    board->console.input_sink.ctx = &input_ctx;
+    board->console.input_sink.on_key = main_input_on_key;
+    board->console.input_sink.on_mouse = main_input_on_mouse;
     if (cfg.no_status_bar) {
         board->console.status_bar_enabled = false;
     }
 
     if (cfg.has_eth_mac) {
-        merlin_set_mac(board, cfg.eth_mac);
+        api->merlin_set_mac(board, cfg.eth_mac);
     }
     if (cfg.eth_tap_ifname) {
-        IvoryStatus st = eth_82586_open_tap(&board->eth, cfg.eth_tap_ifname);
+        IvoryStatus st = api->eth_82586_open_tap(&board->eth, cfg.eth_tap_ifname);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to open Ethernet TAP '%s' (status %d: %s)\n",
                     cfg.eth_tap_ifname, (int)st, debug_ctl_status_name(st));
@@ -1094,7 +1257,7 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
     } else if (cfg.eth_veth_ifname) {
-        IvoryStatus st = eth_82586_open_packet(&board->eth, cfg.eth_veth_ifname);
+        IvoryStatus st = api->eth_82586_open_packet(&board->eth, cfg.eth_veth_ifname);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to open Ethernet AF_PACKET '%s' (status %d: %s)\n",
                     cfg.eth_veth_ifname, (int)st, debug_ctl_status_name(st));
@@ -1104,7 +1267,7 @@ int main(int argc, char **argv) {
     }
 
     if (cfg.disk_path) {
-        IvoryStatus st = scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_path, true);
+        IvoryStatus st = api->scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_path, true);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to attach SCSI disk '%s' (status %d: %s)\n",
                     cfg.disk_path, (int)st, debug_ctl_status_name(st));
@@ -1112,7 +1275,7 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
     } else if (cfg.disk_rw_path) {
-        IvoryStatus st = scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_rw_path, false);
+        IvoryStatus st = api->scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_rw_path, false);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to attach RW SCSI disk '%s' (status %d: %s)\n",
                     cfg.disk_rw_path, (int)st, debug_ctl_status_name(st));
@@ -1120,9 +1283,9 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
     } else if (cfg.disk_overlay_path) {
-        IvoryStatus st = scsi_wd33c93_attach_disk_overlay(&board->scsi, 0U,
-                                                          cfg.disk_overlay_path,
-                                                          cfg.overlay_file_path);
+        IvoryStatus st = api->scsi_wd33c93_attach_disk_overlay(&board->scsi, 0U,
+                                                               cfg.disk_overlay_path,
+                                                               cfg.overlay_file_path);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to attach overlay SCSI disk '%s' (status %d: %s)\n",
                     cfg.disk_overlay_path, (int)st, debug_ctl_status_name(st));
@@ -1132,7 +1295,8 @@ int main(int argc, char **argv) {
     }
 
     if (cfg.cdrom_path) {
-        IvoryStatus st = scsi_wd33c93_attach_cdrom(&board->scsi, DEFAULT_CDROM_SCSI_ID, cfg.cdrom_path);
+        IvoryStatus st = api->scsi_wd33c93_attach_cdrom(&board->scsi, DEFAULT_CDROM_SCSI_ID,
+                                                        cfg.cdrom_path);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to attach SCSI CD-ROM '%s' (status %d: %s)\n",
                     cfg.cdrom_path, (int)st, debug_ctl_status_name(st));
@@ -1147,16 +1311,16 @@ int main(int argc, char **argv) {
         if (sp->kind == SCSI_DEV_DISK) {
             if (sp->mode == CLI_SCSI_OVERLAY) {
                 const char *ovl = (sp->overlay_path[0] != '\0') ? sp->overlay_path : NULL;
-                st = scsi_wd33c93_attach_disk_overlay(&board->scsi, sp->target_id, sp->path, ovl);
+                st = api->scsi_wd33c93_attach_disk_overlay(&board->scsi, sp->target_id, sp->path, ovl);
             } else {
-                st = scsi_wd33c93_attach_disk(&board->scsi, sp->target_id, sp->path,
-                                              sp->mode == CLI_SCSI_RO);
+                st = api->scsi_wd33c93_attach_disk(&board->scsi, sp->target_id, sp->path,
+                                                   sp->mode == CLI_SCSI_RO);
             }
         } else if (sp->kind == SCSI_DEV_CDROM) {
-            st = scsi_wd33c93_attach_cdrom(&board->scsi, sp->target_id, sp->path);
+            st = api->scsi_wd33c93_attach_cdrom(&board->scsi, sp->target_id, sp->path);
         } else if (sp->kind == SCSI_DEV_TAPE) {
-            st = scsi_wd33c93_attach_tape(&board->scsi, sp->target_id, sp->path,
-                                          sp->mode == CLI_SCSI_RO);
+            st = api->scsi_wd33c93_attach_tape(&board->scsi, sp->target_id, sp->path,
+                                               sp->mode == CLI_SCSI_RO);
         }
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to attach SCSI target %u '%s' (status %d: %s)\n",
@@ -1167,7 +1331,7 @@ int main(int argc, char **argv) {
     }
 
     {
-        IvoryStatus st = ivory_mem_init(mem, IVORY_EMU_DEFAULT_RAM_WORDS, board);
+        IvoryStatus st = api->ivory_mem_init(mem, IVORY_EMU_DEFAULT_RAM_WORDS, board);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: ivory_mem_init failed (status %d: %s)\n",
                     (int)st, debug_ctl_status_name(st));
@@ -1177,7 +1341,19 @@ int main(int argc, char **argv) {
         mem_ready = true;
     }
 
-    ivory_boot_comm_init_xl1200(mem);
+    {
+        IvoryStatus st = ivory_ckpt_init(&ckpts, mem->ram_words, mem->vram_words);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: ivory_ckpt_init failed (status %d: %s)\n",
+                    (int)st, debug_ctl_status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+        ivory_ckpt_configure(&ckpts, cfg.ckpt_max, cfg.ckpt_ttl, cfg.ckpt_interval);
+        ckpts_ready = true;
+    }
+
+    api->ivory_boot_comm_init_xl1200(mem);
 
     uint32_t entry_vma = 0U;
     bool have_entry = false;
@@ -1228,9 +1404,29 @@ int main(int argc, char **argv) {
         }
     }
 
-    ivory_cpu_init(cpu, mem);
-    ivory_cpu_reset(cpu, entry_vma);
+    api->ivory_cpu_init(cpu, mem);
+    api->ivory_cpu_reset(cpu, entry_vma);
     cpu->trace_enabled = cfg.trace;
+
+    if (cfg.load_snap_path) {
+        IvoryStatus st = ivory_snap_load_file(cfg.load_snap_path, cpu, mem, board, &ckpts, api);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to load snapshot '%s' (status %d: %s)\n",
+                    cfg.load_snap_path, (int)st, debug_ctl_status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+        board->console.input_sink.ctx = &input_ctx;
+        board->console.input_sink.on_key = main_input_on_key;
+        board->console.input_sink.on_mouse = main_input_on_mouse;
+        if (cfg.trace) {
+            cpu->trace_enabled = true;
+        }
+        printf("Snapshot: %s (instr=%" PRIu64 " pc=%s:0x%08X)\n",
+               cfg.load_snap_path, cpu->instr_count,
+               pc_phase_name(cpu), (uint32_t)cpu->pc.q.pointer);
+        fflush(stdout);
+    }
 
     if (!cfg.headless) {
         IvoryStatus st = sdl_console_open(&board->console, "Symbolics XL1200 — Ivory Rev 4");
@@ -1276,7 +1472,7 @@ int main(int argc, char **argv) {
         pctx.cpu = cpu;
         pctx.board = board;
         pctx.mem = mem;
-        pctx.dbg = dbg.active ? &dbg : NULL;
+        pctx.dbg = &dbg;
         pctx.break_vma = cfg.break_vma;
         pctx.has_break = cfg.has_break;
         pctx.sdl_opened = sdl_opened;
@@ -1296,7 +1492,7 @@ int main(int argc, char **argv) {
         }
     } else {
         if (cfg.has_steps) {
-            run_status = debug_ctl_run_budget(cpu, board, mem, dbg.active ? &dbg : NULL,
+            run_status = debug_ctl_run_budget(cpu, board, mem, &dbg,
                                               cfg.max_steps, cfg.break_vma, cfg.has_break,
                                               sdl_opened, NULL);
         } else {
@@ -1311,14 +1507,15 @@ int main(int argc, char **argv) {
                     if (g_stop_requested || board->console.quit_requested || dbg.quit_requested) {
                         break;
                     }
-                    /* If live debug command (nmi/reset/power-reset) un-halted CPU, exit halted wait */
+                    /* If live debug command (nmi/reset/power-reset/rewind/load) un-halted CPU, exit halted wait */
                     if (halt_announced && !cpu->halted) {
                         halt_announced = false;
                         run_status = IVORY_OK;
                         have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
                     }
                 }
-                service_panel_reset_requests(cpu, board, dbg.active ? &dbg : NULL,
+                api = core_loader.api;
+                service_panel_reset_requests(cpu, board, &dbg,
                                              &halt_announced, &run_status);
                 if (cpu->halted || halt_announced || (int)run_status < 0) {
                     if (!dbg.active) {
@@ -1345,7 +1542,7 @@ int main(int argc, char **argv) {
                     board->console.cpu_paused = false;
                     if (sdl_opened) {
                         sdl_console_poll_events(&board->console);
-                        service_panel_reset_requests(cpu, board, dbg.active ? &dbg : NULL,
+                        service_panel_reset_requests(cpu, board, &dbg,
                                                      &halt_announced, &run_status);
                         sdl_console_present(&board->console, mem);
                     }
@@ -1361,7 +1558,7 @@ int main(int argc, char **argv) {
                     board->console.cpu_paused = true;
                     if (sdl_opened) {
                         sdl_console_poll_events(&board->console);
-                        service_panel_reset_requests(cpu, board, dbg.active ? &dbg : NULL,
+                        service_panel_reset_requests(cpu, board, &dbg,
                                                      &halt_announced, &run_status);
                         sdl_console_present(&board->console, mem);
                     }
@@ -1370,10 +1567,11 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 uint64_t executed = 0U;
-                run_status = debug_ctl_run_budget(cpu, board, mem, dbg.active ? &dbg : NULL,
+                run_status = debug_ctl_run_budget(cpu, board, mem, &dbg,
                                                   MAIN_CONTINUOUS_SLICE, cfg.break_vma, cfg.has_break,
                                                   sdl_opened, &executed);
-                service_panel_reset_requests(cpu, board, dbg.active ? &dbg : NULL,
+                api = core_loader.api;
+                service_panel_reset_requests(cpu, board, &dbg,
                                              &halt_announced, &run_status);
                 if (!cpu->halted && !(dbg.active && dbg.paused)) {
                     uint64_t exec_us = executed;
@@ -1389,9 +1587,11 @@ int main(int argc, char **argv) {
                         have_ts = (clock_gettime(CLOCK_MONOTONIC, &last_ts) == 0);
                     }
                     uint64_t catchup_us = (real_us > exec_us) ? (real_us - exec_us) : 0U;
-                    merlin_tick(board, cpu, catchup_us);
-                    if (mem->io_sram) {
-                        eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
+                    if (api) {
+                        api->merlin_tick(board, cpu, catchup_us);
+                        if (mem->io_sram) {
+                            api->eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
+                        }
                     }
                 }
                 if (g_stop_requested) {
@@ -1443,10 +1643,18 @@ cleanup:
     if (sdl_opened) {
         sdl_console_close(&board->console);
     }
-    eth_82586_close(&board->eth);
-    scsi_wd33c93_detach_all(&board->scsi);
-    if (mem_ready) {
-        ivory_mem_destroy(mem);
+    if (ckpts_ready) {
+        ivory_ckpt_destroy(&ckpts);
+    }
+    if (core_ready && core_loader.api) {
+        core_loader.api->eth_82586_close(&board->eth);
+        core_loader.api->scsi_wd33c93_detach_all(&board->scsi);
+        if (mem_ready) {
+            core_loader.api->ivory_mem_destroy(mem);
+        }
+    }
+    if (core_ready) {
+        ivory_core_loader_close(&core_loader);
     }
     free(cpu);
     free(mem);

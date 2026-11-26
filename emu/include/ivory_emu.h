@@ -78,9 +78,11 @@ typedef struct MerlinBoard   MerlinBoard;
 typedef struct Xl1200Console Xl1200Console;
 typedef struct Wd33c93Scsi   Wd33c93Scsi;
 typedef struct Mk48t02Nvram  Mk48t02Nvram;
-typedef struct Eth82586      Eth82586;
-typedef struct Pit8254       Pit8254;
-typedef struct IfepImage     IfepImage;
+typedef struct Eth82586             Eth82586;
+typedef struct Pit8254              Pit8254;
+typedef struct IfepImage            IfepImage;
+typedef struct IvoryCoreLoader      IvoryCoreLoader;
+typedef struct IvoryCheckpointStore IvoryCheckpointStore;
 
 /* ========================================================================== *
  * 3. IFEP PROM LOADER STRUCTURES & API (loader.c)                            *
@@ -157,6 +159,12 @@ typedef struct ScsiOverlayEntry {
     uint8_t  state; /* 0=empty, 1=occupied, 2=tombstone */
 } ScsiOverlayEntry;
 
+typedef struct ScsiOverlayBlock {
+    uint64_t lba;
+    uint32_t block_size;
+    uint8_t *data;
+} ScsiOverlayBlock;
+
 typedef struct ScsiDiskTarget {
     FILE             *fp;
     uint64_t          size_bytes;
@@ -226,6 +234,11 @@ IvoryStatus scsi_wd33c93_attach_tape(Wd33c93Scsi *scsi, uint8_t target_id,
 IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_id,
                                              const char *base_path, const char *overlay_path);
 void        scsi_wd33c93_detach_all(Wd33c93Scsi *scsi);
+IvoryStatus scsi_wd33c93_export_overlay(const Wd33c93Scsi *scsi, uint8_t target_id,
+                                        ScsiOverlayBlock **out_blocks, uint32_t *out_count);
+void        scsi_wd33c93_free_overlay_blocks(ScsiOverlayBlock *blocks, uint32_t count);
+IvoryStatus scsi_wd33c93_import_overlay(Wd33c93Scsi *scsi, uint8_t target_id,
+                                        const ScsiOverlayBlock *blocks, uint32_t count);
 uint32_t    scsi_wd33c93_read_port(Wd33c93Scsi *scsi, uint32_t pma);
 void        scsi_wd33c93_write_port(Wd33c93Scsi *scsi, uint32_t pma, uint32_t value);
 void        scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint32_t io_sram_words);
@@ -243,6 +256,12 @@ typedef struct Xl1200SerialCallbacks {
     bool (*poll_rx_byte)(void *ctx, uint8_t channel, uint8_t *out_byte);
     uint8_t (*modem_status)(void *ctx, uint8_t channel);
 } Xl1200SerialCallbacks;
+
+typedef struct Xl1200InputSink {
+    void *ctx;
+    void (*on_key)(void *ctx, Xl1200Console *con, uint16_t key_packet);
+    void (*on_mouse)(void *ctx, Xl1200Console *con, int32_t dx, int32_t dy, uint8_t buttons);
+} Xl1200InputSink;
 
 struct Xl1200Console {
     uint32_t width;
@@ -291,6 +310,7 @@ struct Xl1200Console {
     bool     scc_irq_pending;
     bool     dmac_irq_pending;
     Xl1200SerialCallbacks serial_cb;
+    Xl1200InputSink       input_sink;
 
     int32_t  mouse_dx;
     int32_t  mouse_dy;
@@ -453,6 +473,9 @@ struct MerlinBoard {
     Mk48t02Nvram              nvram;
     Xl1200Console             console;
     Eth82586                  eth;
+    IvoryWord                *io_sram;
+    uint32_t                  eth_rx_poll_div;
+    uint64_t                  _reserved[16];
 };
 
 void        merlin_init(MerlinBoard *board, bool headless);
@@ -481,6 +504,15 @@ typedef struct IvoryMapCacheEntry {
     bool     valid;
 } IvoryMapCacheEntry;
 
+#define IVORY_MAX_WATCHPOINTS 4U
+#define IVORY_SNAP_PAGE_WORDS 256U
+
+typedef struct IvoryWatchpoint {
+    bool     active;
+    bool     is_vma;
+    uint32_t addr;
+} IvoryWatchpoint;
+
 struct IvoryMem {
     IvoryWord         *ram;
     uint32_t           ram_words;
@@ -493,6 +525,20 @@ struct IvoryMem {
     IvoryWord         *scsi_io_buf;
     IvoryMapCacheEntry map_cache[IVORY_EMU_MAP_CACHE_SIZE];
     MerlinBoard       *board;
+
+    uint64_t          *ram_dirty_bitmap;
+    uint32_t           ram_dirty_words;
+    uint64_t          *vram_dirty_bitmap;
+    uint32_t           vram_dirty_words;
+    IvoryWatchpoint    watchpoints[IVORY_MAX_WATCHPOINTS];
+    uint32_t           num_watchpoints;
+    bool               watch_hit;
+    uint32_t           watch_hit_idx;
+    uint32_t           watch_hit_pma;
+    uint32_t           watch_hit_vma;
+    IvoryWord          watch_hit_old;
+    IvoryWord          watch_hit_new;
+    uint64_t           _reserved[16];
 };
 
 IvoryStatus ivory_mem_init(IvoryMem *mem, uint32_t ram_words, MerlinBoard *board);
@@ -514,6 +560,11 @@ void        ivory_mem_load_map_entry(IvoryMem *mem, uint32_t vma, uint32_t pht1_
 bool        ivory_mem_peek_pma(const IvoryMem *mem, uint32_t pma, IvoryWord *out);
 bool        ivory_mem_peek_vma(const IvoryCpu *cpu, uint32_t vma, IvoryWord *out,
                                uint32_t *out_pma);
+void        ivory_mem_mark_ram_dirty(IvoryMem *mem, uint32_t pma_start, uint32_t word_count);
+void        ivory_mem_clear_dirty_bitmaps(IvoryMem *mem);
+bool        ivory_mem_watch_add(IvoryMem *mem, bool is_vma, uint32_t addr, uint32_t *out_idx);
+bool        ivory_mem_watch_clear(IvoryMem *mem, int idx);
+void        ivory_mem_watch_clear_hit(IvoryMem *mem);
 
 /* ========================================================================== *
  * 9. IVORY CPU STATE & ISA DISPATCH (cpu.c, isa_*.c)                         *
@@ -583,6 +634,8 @@ struct IvoryCpu {
     char                    error_msg[256];
 
     IvoryMem               *mem;
+    int                     trap_depth;
+    uint64_t                _reserved[16];
 };
 
 /* Core CPU lifecycle & execution (cpu.c) */
@@ -635,29 +688,31 @@ typedef struct DebugCtlClient {
 } DebugCtlClient;
 
 typedef struct DebugCtlServer {
-    int            listen_fd;
-    char           sock_path[DEBUG_CTL_PATH_CAP];
-    bool           active;
-    bool           paused;
-    bool           quit_requested;
-    uint64_t       step_budget;
-    uint32_t       breakpoints[DEBUG_CTL_MAX_BREAKPOINTS];
-    size_t         num_breakpoints;
-    bool           break_hit;
-    uint32_t       break_hit_vma;
-    DebugCtlClient clients[DEBUG_CTL_MAX_CLIENTS];
+    int                   listen_fd;
+    char                  sock_path[DEBUG_CTL_PATH_CAP];
+    bool                  active;
+    bool                  paused;
+    bool                  quit_requested;
+    uint64_t              step_budget;
+    uint32_t              breakpoints[DEBUG_CTL_MAX_BREAKPOINTS];
+    size_t                num_breakpoints;
+    bool                  break_hit;
+    uint32_t              break_hit_vma;
+    DebugCtlClient        clients[DEBUG_CTL_MAX_CLIENTS];
+    IvoryCoreLoader      *core;
+    IvoryCheckpointStore *ckpts;
 } DebugCtlServer;
 
 void        debug_ctl_init(DebugCtlServer *srv);
 IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path);
 void        debug_ctl_close(DebugCtlServer *srv);
 bool        debug_ctl_has_breakpoint(const DebugCtlServer *srv, uint32_t vma);
-IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, const IvoryMem *mem,
+IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
                                  DebugCtlServer *dbg, uint64_t steps,
                                  uint32_t break_vma, bool has_break,
                                  bool sdl_opened, uint64_t *out_executed);
 bool        debug_ctl_poll(DebugCtlServer *srv, IvoryCpu *cpu,
-                           MerlinBoard *board, const IvoryMem *mem,
+                           MerlinBoard *board, IvoryMem *mem,
                            bool sdl_opened);
 int         debug_ctl_wait_fds(const DebugCtlServer *srv, int timeout_ms);
 

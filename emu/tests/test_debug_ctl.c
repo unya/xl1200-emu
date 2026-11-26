@@ -4,7 +4,9 @@
  * test_debug_ctl.c — Unit & protocol tests for simultaneous AF_UNIX debug_ctl server
  */
 
+#include "ivory_core_api.h"
 #include "ivory_emu.h"
+#include "ivory_snapshot.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -46,7 +48,7 @@ static int connect_unix_client(const char *sock_path) {
 }
 
 static bool send_and_recv_cmd(DebugCtlServer *srv, IvoryCpu *cpu,
-                              MerlinBoard *board, const IvoryMem *mem,
+                              MerlinBoard *board, IvoryMem *mem,
                               int client_fd, const char *cmd,
                               char *out_buf, size_t out_cap) {
     char line[512];
@@ -114,15 +116,32 @@ int main(void) {
     }
     ASSERT_TRUE(file_exists(rom_path), "authentic fep330/rom.dump not found");
 
+    const char *so_path = "build/libivory_core.so";
+    if (!file_exists(so_path)) {
+        so_path = "emu/build/libivory_core.so";
+    }
+    ASSERT_TRUE(file_exists(so_path), "libivory_core.so not found");
+
+    IvoryCoreLoader core_loader;
+    char core_err[256] = {0};
+    ASSERT_TRUE(ivory_core_loader_open(&core_loader, so_path, core_err, sizeof(core_err)) == IVORY_OK,
+                "ivory_core_loader_open failed");
+    const IvoryCoreApi *api = core_loader.api;
+    ASSERT_TRUE(api != NULL, "core_loader.api is NULL");
+
     MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(*board));
     IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(*mem));
     IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(*cpu));
     ASSERT_TRUE(board && mem && cpu, "allocation failed");
 
-    merlin_init(board, true);
-    ASSERT_TRUE(ivory_mem_init(mem, IVORY_EMU_DEFAULT_RAM_WORDS, board) == IVORY_OK,
+    api->merlin_init(board, true);
+    ASSERT_TRUE(api->ivory_mem_init(mem, IVORY_EMU_DEFAULT_RAM_WORDS, board) == IVORY_OK,
                 "ivory_mem_init failed");
-    ivory_boot_comm_init_xl1200(mem);
+    api->ivory_boot_comm_init_xl1200(mem);
+
+    IvoryCheckpointStore ckpts;
+    ASSERT_TRUE(ivory_ckpt_init(&ckpts, mem->ram_words, mem->vram_words) == IVORY_OK,
+                "ivory_ckpt_init failed");
 
     IfepImage rom_img;
     ASSERT_TRUE(ifep_load_file(rom_path, &rom_img) == IVORY_OK, "ifep_load_file failed");
@@ -130,33 +149,37 @@ int main(void) {
     uint32_t entry_vma = rom_img.entry_vma;
     ifep_free(&rom_img);
 
-    ivory_cpu_init(cpu, mem);
-    ivory_cpu_reset(cpu, entry_vma);
+    api->ivory_cpu_init(cpu, mem);
+    api->ivory_cpu_reset(cpu, entry_vma);
 
     char sock_path[128];
     char pbm_path[128];
     char ppm_path[128];
     char tap_path[128];
+    char snap_path[128];
     snprintf(sock_path, sizeof(sock_path), "/tmp/test_ivory_dbg_%ld.sock", (long)getpid());
     snprintf(pbm_path, sizeof(pbm_path), "/tmp/test_ivory_dbg_%ld.pbm", (long)getpid());
     snprintf(ppm_path, sizeof(ppm_path), "/tmp/test_ivory_dbg_%ld.ppm", (long)getpid());
     snprintf(tap_path, sizeof(tap_path), "/tmp/test_ivory_dbg_%ld.tap", (long)getpid());
+    snprintf(snap_path, sizeof(snap_path), "/tmp/test_ivory_dbg_%ld.snap", (long)getpid());
 
     /* Configure custom MAC & attach a SIMH tape target on ID 5 for hw inspection */
     {
         const uint8_t test_mac[6] = { 0x02U, 0x00U, 0xCAU, 0xFEU, 0xBAU, 0xBEU };
-        merlin_set_mac(board, test_mac);
+        api->merlin_set_mac(board, test_mac);
         FILE *tfp = fopen(tap_path, "wb");
         ASSERT_TRUE(tfp != NULL, "failed to create temp tape file");
         uint32_t eom = UINT32_C(0xFFFFFFFF);
         ASSERT_TRUE(fwrite(&eom, sizeof(eom), 1U, tfp) == 1U, "failed to write temp tape EOM");
         fclose(tfp);
-        ASSERT_TRUE(scsi_wd33c93_attach_tape(&board->scsi, 5U, tap_path, false) == IVORY_OK,
+        ASSERT_TRUE(api->scsi_wd33c93_attach_tape(&board->scsi, 5U, tap_path, false) == IVORY_OK,
                     "scsi_wd33c93_attach_tape failed");
     }
 
     DebugCtlServer srv;
     debug_ctl_init(&srv);
+    srv.core = &core_loader;
+    srv.ckpts = &ckpts;
     ASSERT_TRUE(debug_ctl_open(&srv, sock_path) == IVORY_OK, "debug_ctl_open failed");
     ASSERT_TRUE(file_exists(sock_path), "AF_UNIX socket file not created");
 
@@ -397,7 +420,161 @@ int main(void) {
                     "power-reset must preserve Boot PROM");
     }
 
-    /* 15. quit sets quit_requested cleanly */
+    /* 15. status alias + serial-rx (re-install ROM into Main RAM after power-reset cleared RAM) */
+    {
+        IfepImage rom_img2;
+        ASSERT_TRUE(ifep_load_file(rom_path, &rom_img2) == IVORY_OK, "ifep_load_file reload failed");
+        ASSERT_TRUE(ifep_install(&rom_img2, mem) == IVORY_OK, "ifep_install reload failed");
+        ifep_free(&rom_img2);
+    }
+    api->ivory_cpu_reset(cpu, entry_vma);
+    srv.paused = false;
+    board->console.cpu_halted = false;
+    board->console.cpu_paused = false;
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "status", resp, sizeof(resp)),
+                "status failed");
+    ASSERT_TRUE(strstr(resp, "OK status paused=") != NULL && strstr(resp, "watch_hit=true") == NULL,
+                "status reply missing expected fields");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "serial-rx 0 41", resp, sizeof(resp)),
+                "serial-rx failed");
+    ASSERT_TRUE(strstr(resp, "OK serial-rx ch=0 byte=0x41") != NULL,
+                "serial-rx unexpected reply");
+
+    /* 16. COW checkpoints: take, list, config, pin, unpin, rewind, goto, del */
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "pause", resp, sizeof(resp)),
+                "pause before ckpt failed");
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "step 10", resp, sizeof(resp)),
+                "step 10 before ckpt failed");
+    uint64_t ckpt1_instr = cpu->instr_count;
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "ckpt take pre", resp, sizeof(resp)),
+                "ckpt take pre failed");
+    ASSERT_TRUE(strstr(resp, "OK ckpt id=1 ") != NULL, "expected ckpt id=1");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "ckpt config interval 0 max 8 ttl 3600",
+                                  resp, sizeof(resp)),
+                "ckpt config failed");
+    ASSERT_TRUE(strstr(resp, "OK ckpt config max=8 ttl=3600 interval=0") != NULL,
+                "ckpt config unexpected reply");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "ckpt pin 1", resp, sizeof(resp)),
+                "ckpt pin 1 failed");
+    ASSERT_TRUE(strstr(resp, "OK ckpt pin id=1 pinned=true") != NULL, "ckpt pin reply mismatch");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "ckpt list", resp, sizeof(resp)),
+                "ckpt list failed");
+    ASSERT_TRUE(strstr(resp, "OK ckpt count=1") != NULL && strstr(resp, "pre") != NULL,
+                "ckpt list missing checkpoint #1");
+
+    /* Advance and mutate RAM, then rewind back to ckpt #1 */
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "step 25", resp, sizeof(resp)),
+                "step 25 after ckpt failed");
+    ASSERT_TRUE(cpu->instr_count == ckpt1_instr + 25U, "expected +25 instructions");
+    const uint32_t ckpt_marker_pma = UINT32_C(0x00010000);
+    const uint64_t ckpt_marker_orig = mem->ram[ckpt_marker_pma].raw;
+    const IvoryWord ckpt_marker_val = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xDEADBEEF));
+    ASSERT_TRUE(core_loader.api->ivory_mem_raw_write_pma(mem, ckpt_marker_pma, ckpt_marker_val) == IVORY_OK,
+                "raw_write_pma marker failed");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "rewind 1", resp, sizeof(resp)),
+                "rewind 1 failed");
+    ASSERT_TRUE(strstr(resp, "OK rewind id=1 ") != NULL && cpu->instr_count == ckpt1_instr,
+                "rewind 1 did not restore instr_count");
+    ASSERT_TRUE(mem->ram[ckpt_marker_pma].raw == ckpt_marker_orig,
+                "rewind 1 did not restore RAM word");
+
+    /* goto replays forward deterministically from ckpt #1 */
+    {
+        char goto_cmd[64];
+        snprintf(goto_cmd, sizeof(goto_cmd), "goto %llu", (unsigned long long)(ckpt1_instr + 15U));
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, goto_cmd, resp, sizeof(resp)),
+                    "goto failed");
+        ASSERT_TRUE(strstr(resp, "OK goto ") != NULL &&
+                    strstr(resp, "ckpt=1 ") != NULL &&
+                    strstr(resp, "stopped=target ") != NULL &&
+                    cpu->instr_count == ckpt1_instr + 15U,
+                    "goto did not reach exact target instruction");
+    }
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "ckpt unpin 1", resp, sizeof(resp)),
+                "ckpt unpin 1 failed");
+    ASSERT_TRUE(strstr(resp, "OK ckpt pin id=1 pinned=false") != NULL, "ckpt unpin reply mismatch");
+
+    /* 17. Write watchpoints: add pma/vma, list, trigger hit via raw write, inspect status, clear */
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "watch pma 0x00010001", resp, sizeof(resp)),
+                "watch pma failed");
+    ASSERT_TRUE(strstr(resp, "OK watch idx=0 kind=pma addr=0x00010001") != NULL,
+                "watch pma unexpected reply");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "watch vma 0xF8010002", resp, sizeof(resp)),
+                "watch vma failed");
+    ASSERT_TRUE(strstr(resp, "OK watch idx=1 kind=vma addr=0xF8010002") != NULL,
+                "watch vma unexpected reply");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "watch list", resp, sizeof(resp)),
+                "watch list failed");
+    ASSERT_TRUE(strstr(resp, "OK watch count=2") != NULL &&
+                strstr(resp, "0x00010001") != NULL &&
+                strstr(resp, "0xF8010002") != NULL,
+                "watch list missing entries");
+
+    ASSERT_TRUE(core_loader.api->ivory_mem_raw_write_pma(
+                    mem, UINT32_C(0x00010001),
+                    ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, UINT32_C(0x13572468))) == IVORY_OK,
+                "raw_write_pma watch trigger failed");
+    ASSERT_TRUE(mem->watch_hit && mem->watch_hit_pma == UINT32_C(0x00010001),
+                "watchpoint did not latch hit");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "status", resp, sizeof(resp)),
+                "status on watch_hit failed");
+    ASSERT_TRUE(strstr(resp, "watch_hit=true") != NULL &&
+                strstr(resp, "watch_pma=0x00010001") != NULL,
+                "status did not report watch_hit details");
+
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "watch clear", resp, sizeof(resp)),
+                "watch clear failed");
+    ASSERT_TRUE(strstr(resp, "OK watch cleared") != NULL && !mem->watch_hit,
+                "watch clear did not clear watchpoints/hit");
+
+    /* 18. Persistent sparse .snap save & load */
+    {
+        uint64_t saved_instr = cpu->instr_count;
+        uint32_t saved_pc = (uint32_t)cpu->pc.q.pointer;
+        snprintf(cmd_buf, sizeof(cmd_buf), "save %s", snap_path);
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, cmd_buf, resp, sizeof(resp)),
+                    "save snap failed");
+        ASSERT_TRUE(strstr(resp, "OK save path=") != NULL && file_exists(snap_path),
+                    "save did not create .snap file");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "step 12", resp, sizeof(resp)),
+                    "step 12 after save failed");
+        ASSERT_TRUE(cpu->instr_count == saved_instr + 12U, "expected +12 after save");
+
+        snprintf(cmd_buf, sizeof(cmd_buf), "load %s", snap_path);
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, cmd_buf, resp, sizeof(resp)),
+                    "load snap failed");
+        ASSERT_TRUE(strstr(resp, "OK load path=") != NULL &&
+                    cpu->instr_count == saved_instr &&
+                    (uint32_t)cpu->pc.q.pointer == saved_pc,
+                    "load did not restore saved instr_count & PC");
+    }
+
+    /* 19. Live hot-reload of libivory_core.so */
+    {
+        uint64_t pre_reload_instr = cpu->instr_count;
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "reload", resp, sizeof(resp)),
+                    "reload failed");
+        ASSERT_TRUE(strstr(resp, "OK reload gen=2 reloads=1") != NULL &&
+                    core_loader.reload_count == 1U,
+                    "reload reply/counter mismatch");
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "step 5", resp, sizeof(resp)),
+                    "step 5 after reload failed");
+        ASSERT_TRUE(cpu->instr_count == pre_reload_instr + 5U,
+                    "stepping after live reload failed");
+    }
+
+    /* 20. quit sets quit_requested cleanly */
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "quit", resp, sizeof(resp)),
                 "quit failed");
     ASSERT_TRUE(strstr(resp, "OK quit") != NULL && srv.quit_requested &&
@@ -412,15 +589,19 @@ int main(void) {
     unlink(pbm_path);
     unlink(ppm_path);
     unlink(tap_path);
+    unlink(snap_path);
 
-    eth_82586_close(&board->eth);
-    scsi_wd33c93_detach_all(&board->scsi);
-    ivory_mem_destroy(mem);
+    ivory_ckpt_destroy(&ckpts);
+    api = core_loader.api;
+    api->eth_82586_close(&board->eth);
+    api->scsi_wd33c93_detach_all(&board->scsi);
+    api->ivory_mem_destroy(mem);
+    ivory_core_loader_close(&core_loader);
     free(cpu);
     free(mem);
     free(board);
 
-    printf("PASS: test_debug_ctl (concurrent AF_UNIX clients, 21 commands incl. nmi/reset/power-reset/eth/pit/tape, clean unlink)\n");
+    printf("PASS: test_debug_ctl (concurrent AF_UNIX clients, ckpt/rewind/goto/watch/save/load/reload/serial-rx, clean unlink)\n");
     printf("ALL DEBUG_CTL TESTS PASSED\n");
     return 0;
 }

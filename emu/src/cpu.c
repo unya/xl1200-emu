@@ -147,6 +147,7 @@ void ivory_cpu_reset(IvoryCpu *cpu, uint32_t entry_vma) {
     cpu->address_mask = UINT32_C(0xFFFFFFFF);
     cpu->ucode_rom_addr = 0U;
     cpu->ucode_rom_word_idx = 0U;
+    cpu->trap_depth = 0;
     cpu->stack_cache_lower_bound = IVORY_DEFAULT_FP_VMA;
     cpu->stack_cache_overflow_limit = IVORY_DEFAULT_FP_VMA + 112U;
 
@@ -547,8 +548,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
         return IVORY_ERR_INVALID_ARG;
     }
 
-    static int trap_depth = 0;
-    if (trap_depth > 0 ||
+    if (cpu->trap_depth > 0 ||
         (trap == IVORY_TRAP_STACK_OVERFLOW && cpu->cr.bits.trap_mode >= IVORY_TRAP_MODE_EXTRA_STACK)) {
         cpu->halted = true;
         cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
@@ -558,7 +558,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
         return IVORY_ERR_DOUBLE_FAULT;
     }
 
-    trap_depth++;
+    cpu->trap_depth++;
 
     cpu->last_trap = trap;
     cpu->last_fault_vma = fault_vma;
@@ -573,7 +573,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
     IvoryWord entry = ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, 0U);
     IvoryStatus st = cpu_mem_raw_read_vma(cpu, vec_vma, &entry);
     if (st != IVORY_OK) {
-        trap_depth--;
+        cpu->trap_depth--;
         cpu->halted = true;
         cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
         snprintf(cpu->error_msg, sizeof(cpu->error_msg),
@@ -586,7 +586,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
         target_dtp = DTP_EVEN_PC;
     }
     if (target_dtp != DTP_EVEN_PC && target_dtp != DTP_ODD_PC) {
-        trap_depth--;
+        cpu->trap_depth--;
         cpu->halted = true;
         cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
         snprintf(cpu->error_msg, sizeof(cpu->error_msg),
@@ -607,7 +607,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
          * off the caller's stack before pushing the trap frame and preserves its tag. */
         if (trap == IVORY_TRAP_PULL_APPLY_ARGS && num_extra_args == 0U) {
             if (ivory_cpu_pop(cpu, &pull_apply_arg) != IVORY_OK) {
-                trap_depth--;
+                cpu->trap_depth--;
                 cpu->halted = true;
                 cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
                 return IVORY_ERR_DOUBLE_FAULT;
@@ -629,7 +629,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
 
     if (ivory_cpu_push(cpu, saved_cont) != IVORY_OK ||
         ivory_cpu_push(cpu, saved_cr) != IVORY_OK) {
-        trap_depth--;
+        cpu->trap_depth--;
         cpu->halted = true;
         cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
         return IVORY_ERR_DOUBLE_FAULT;
@@ -643,7 +643,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
     /* Push standard trap arguments: (trap-vector-index, fault-pc, ...) */
     if (ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)trap)) != IVORY_OK ||
         ivory_cpu_push(cpu, fault_pc) != IVORY_OK) {
-        trap_depth--;
+        cpu->trap_depth--;
         cpu->halted = true;
         cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
         return IVORY_ERR_DOUBLE_FAULT;
@@ -654,7 +654,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
             IvoryWord arg = extra_args[i];
             arg.q.cdr_code = IVORY_CDR_NEXT;
             if (ivory_cpu_push(cpu, arg) != IVORY_OK) {
-                trap_depth--;
+                cpu->trap_depth--;
                 cpu->halted = true;
                 cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
                 return IVORY_ERR_DOUBLE_FAULT;
@@ -663,7 +663,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
     } else if (trap == IVORY_TRAP_ERROR) {
         if (ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, microstate)) != IVORY_OK ||
             ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, fault_vma)) != IVORY_OK) {
-            trap_depth--;
+            cpu->trap_depth--;
             cpu->halted = true;
             cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
             return IVORY_ERR_DOUBLE_FAULT;
@@ -676,7 +676,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
                trap == IVORY_TRAP_UNCORRECTABLE_MEM ||
                trap == IVORY_TRAP_MEMORY_BUS_ERROR) {
         if (ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, fault_vma)) != IVORY_OK) {
-            trap_depth--;
+            cpu->trap_depth--;
             cpu->halted = true;
             cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
             return IVORY_ERR_DOUBLE_FAULT;
@@ -684,7 +684,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
     } else if (trap == IVORY_TRAP_PULL_APPLY_ARGS) {
         if (ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, microstate)) != IVORY_OK ||
             ivory_cpu_push(cpu, pull_apply_arg) != IVORY_OK) {
-            trap_depth--;
+            cpu->trap_depth--;
             cpu->halted = true;
             cpu->last_status = IVORY_ERR_DOUBLE_FAULT;
             return IVORY_ERR_DOUBLE_FAULT;
@@ -725,7 +725,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
     cpu->lp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, (uint32_t)cpu->sp.q.pointer + 1U);
     cpu->pc = ivory_make_word(IVORY_CDR_NEXT, target_dtp, (uint32_t)entry.q.pointer);
 
-    trap_depth--;
+    cpu->trap_depth--;
     cpu->last_status = IVORY_TRAP_TAKEN;
     return IVORY_TRAP_TAKEN;
 }

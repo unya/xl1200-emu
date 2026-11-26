@@ -33,6 +33,14 @@ Examples:
   $(basename "$0") nmi            # assert Ivory RESET pin (0o5101 NMI)
   $(basename "$0") reset          # assert VMEbus SYSRESET* / warm INIT (0xFFFE0040)
   $(basename "$0") power-reset    # cold power cycle (zero RAM/VRAM, boot 0xFFFE0040)
+  $(basename "$0") ckpt take pre  # take COW dirty-page checkpoint
+  $(basename "$0") ckpt list      # list checkpoints and COW memory footprint
+  $(basename "$0") rewind -1      # rewind to previous checkpoint
+  $(basename "$0") goto 1500000   # deterministic rewind + input replay to instr
+  $(basename "$0") save /tmp/g.snap
+  $(basename "$0") load /tmp/g.snap
+  $(basename "$0") reload         # hot-reload libivory_core.so live!
+  $(basename "$0") watch vma 0xF80002C3
   $(basename "$0") dump-panel /tmp/live.ppm
   $(basename "$0")                # interactive REPL (xl1200> )
 EOF

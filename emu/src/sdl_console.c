@@ -733,11 +733,12 @@ void sdl_console_poll_events(Xl1200Console *con) {
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP: {
             int keynum = sdl_scancode_to_symbolics_key(ev.key.scancode);
-            if (keynum >= 0) {
+            if (keynum >= 0 && con->input_sink.on_key != NULL) {
                 uint16_t prefix = (ev.type == SDL_EVENT_KEY_DOWN)
                                       ? SLB_PKT_KEY_DOWN
                                       : SLB_PKT_KEY_UP;
-                console_hw_push_key(con, (uint16_t)(prefix | ((uint16_t)keynum & 0x7FU)));
+                con->input_sink.on_key(con->input_sink.ctx, con,
+                                       (uint16_t)(prefix | ((uint16_t)keynum & 0x7FU)));
             }
             break;
         }
@@ -746,7 +747,11 @@ void sdl_console_poll_events(Xl1200Console *con) {
             int32_t dx = (int32_t)ev.motion.xrel;
             int32_t dy = (int32_t)ev.motion.yrel;
             uint8_t buttons = sdl_mouse_mask_to_buttons(ev.motion.state);
-            console_hw_push_mouse(con, dx, dy, buttons);
+            if (con->input_sink.on_mouse != NULL) {
+                con->input_sink.on_mouse(con->input_sink.ctx, con, dx, dy, buttons);
+            } else {
+                con->mouse_buttons = buttons;
+            }
             break;
         }
 
@@ -781,7 +786,11 @@ void sdl_console_poll_events(Xl1200Console *con) {
                 uint8_t next_buttons = ev.button.down
                                            ? (uint8_t)(con->mouse_buttons | bit)
                                            : (uint8_t)(con->mouse_buttons & (uint8_t)~bit);
-                console_hw_push_mouse(con, 0, 0, next_buttons);
+                if (con->input_sink.on_mouse != NULL) {
+                    con->input_sink.on_mouse(con->input_sink.ctx, con, 0, 0, next_buttons);
+                } else {
+                    con->mouse_buttons = next_buttons;
+                }
             }
             break;
         }
