@@ -10,26 +10,84 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
 #define MAIN_CONTINUOUS_SLICE     UINT64_C(50000)
+#define MAIN_IDLE_PROBE_SLICE     UINT64_C(2000)
 #define PUPPET_DEFAULT_WAIT_CHUNK UINT64_C(50000)
 #define PUPPET_KEY_EDGE_STEPS     UINT64_C(50000)
+#define MAIN_IDLE_YIELD_MIN_US    UINT64_C(50)
+#define MAIN_IDLE_YIELD_MAX_US    UINT64_C(1500)
+#define HOST_INPUT_Q_CAP          256U
 
 #define DEFAULT_CDROM_SCSI_ID     UINT8_C(4)
 #define MAX_CLI_SCSI_DEVS         16U
 
 static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_signal_main_wake_fd = -1;
+static volatile sig_atomic_t g_signal_dbg_wake_fd = -1;
 
 static void handle_stop_signal(int signo) {
     (void)signo;
     g_stop_requested = 1;
+    uint8_t b = 1U;
+    int mfd = (int)g_signal_main_wake_fd;
+    if (mfd >= 0) {
+        ssize_t n = write(mfd, &b, 1U);
+        (void)n;
+    }
+    int dfd = (int)g_signal_dbg_wake_fd;
+    if (dfd >= 0) {
+        ssize_t n = write(dfd, &b, 1U);
+        (void)n;
+    }
+}
+
+static void *alloc_page_aligned(size_t size) {
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, 4096U, size) != 0 || ptr == NULL) {
+        return NULL;
+    }
+    memset(ptr, 0, size);
+    return ptr;
+}
+
+static uint64_t main_now_mono_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0U;
+    }
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static void main_apply_overscan_config(Xl1200Console *con, bool trim) {
+    if (!con) {
+        return;
+    }
+    con->overscan_trim = trim;
+    if (trim) {
+        con->view_x = XL1200_OVERSCAN_TRIM_X;
+        con->view_y = XL1200_OVERSCAN_TRIM_Y;
+        con->view_w = XL1200_OVERSCAN_TRIM_W;
+        con->view_h = XL1200_OVERSCAN_TRIM_H;
+    } else {
+        con->view_x = 0U;
+        con->view_y = 0U;
+        con->view_w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
+        con->view_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    }
 }
 
 typedef enum ClockMode {
@@ -86,7 +144,10 @@ typedef struct EmuCliConfig {
     bool        has_break;
     uint32_t    break_vma;
     ClockMode   clock_mode;
-    bool        mouse_relative_mode;
+    bool        mouse_capture_mode;
+    bool        overscan_trim;
+    bool        idle_yield;
+    bool        mlock_state;
     const char *record_y4m_path;
     uint32_t    record_fps;
 } EmuCliConfig;
@@ -132,8 +193,12 @@ static void print_usage(const char *prog) {
             "  --clock <realtime|deterministic>\n"
             "                          Timer pacing mode (default: realtime for continuous runs,\n"
             "                          deterministic for --steps / --puppet)\n"
-            "  --mouse-mode <absolute|relative>\n"
-            "                          Host pointer tracking mode (default: absolute 1:1 sync)\n"
+            "  --overscan <trim|full>  Display/capture viewport (default: trim 1084x812; full 1152x896)\n"
+            "  --mouse-mode <capture|relative>\n"
+            "                          Host pointer mode (default: capture on click; relative uncaptured)\n"
+            "  --idle-yield            Enable hardware-only idle yield in realtime mode (default)\n"
+            "  --no-idle-yield         Disable idle yield (full-speed spin for throughput benchmarks)\n"
+            "  --mlock-state           Lock page-aligned CPU/Mem/Board state structs in RAM via mlock()\n"
             "  --record-y4m <path>     Record YUV4MPEG2 (.y4m) video to <path>\n"
             "  --record-fps <N>        Video recording frame rate 1..60 (default: 15)\n"
             "  -h, --help              Show this help message\n",
@@ -296,6 +361,9 @@ static bool parse_scsi_spec(const char *arg, ScsiDeviceKind kind, CliScsiSpec *o
 static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->record_fps = 15U;
+    cfg->mouse_capture_mode = true;
+    cfg->overscan_trim = true;
+    cfg->idle_yield = true;
     *show_help = false;
 
     for (int i = 1; i < argc; i++) {
@@ -512,21 +580,42 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                         mode);
                 return false;
             }
-        } else if (strcmp(arg, "--mouse-mode") == 0) {
+        } else if (strcmp(arg, "--overscan") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "error: --mouse-mode requires 'absolute' or 'relative'\n");
+                fprintf(stderr, "error: --overscan requires 'trim' or 'full'\n");
                 return false;
             }
             const char *mode = argv[++i];
-            if (strcmp(mode, "absolute") == 0) {
-                cfg->mouse_relative_mode = false;
-            } else if (strcmp(mode, "relative") == 0) {
-                cfg->mouse_relative_mode = true;
+            if (strcmp(mode, "trim") == 0) {
+                cfg->overscan_trim = true;
+            } else if (strcmp(mode, "full") == 0) {
+                cfg->overscan_trim = false;
             } else {
-                fprintf(stderr, "error: invalid --mouse-mode '%s' (expected 'absolute' or 'relative')\n",
+                fprintf(stderr, "error: invalid --overscan mode '%s' (expected 'trim' or 'full')\n",
                         mode);
                 return false;
             }
+        } else if (strcmp(arg, "--mouse-mode") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --mouse-mode requires 'capture' or 'relative'\n");
+                return false;
+            }
+            const char *mode = argv[++i];
+            if (strcmp(mode, "capture") == 0) {
+                cfg->mouse_capture_mode = true;
+            } else if (strcmp(mode, "relative") == 0) {
+                cfg->mouse_capture_mode = false;
+            } else {
+                fprintf(stderr, "error: invalid --mouse-mode '%s' (expected 'capture' or 'relative')\n",
+                        mode);
+                return false;
+            }
+        } else if (strcmp(arg, "--idle-yield") == 0) {
+            cfg->idle_yield = true;
+        } else if (strcmp(arg, "--no-idle-yield") == 0) {
+            cfg->idle_yield = false;
+        } else if (strcmp(arg, "--mlock-state") == 0) {
+            cfg->mlock_state = true;
         } else if (strcmp(arg, "--record-y4m") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --record-y4m requires a path\n");
@@ -655,33 +744,210 @@ static void print_final_state(const IvoryCpu *cpu, const MerlinBoard *board,
  * Hardware-Level Console Puppet Driver                                       *
  * ========================================================================== */
 
+typedef enum HostInputKind {
+    HOST_IN_KEY_PKT      = 1,
+    HOST_IN_MOUSE        = 2,
+    HOST_IN_NMI          = 3,
+    HOST_IN_RESET        = 4,
+    HOST_IN_PAUSE_TOGGLE = 5,
+    HOST_IN_QUIT         = 6
+} HostInputKind;
+
+typedef struct HostInputEvent {
+    HostInputKind kind;
+    uint16_t      key_packet;
+    int32_t       dx;
+    int32_t       dy;
+    uint8_t       buttons;
+} HostInputEvent;
+
+typedef struct EmuRuntime {
+    IvoryCpu             *cpu;
+    IvoryMem             *mem;
+    MerlinBoard          *board;
+    DebugCtlServer       *dbg;
+    IvoryCoreLoader      *core_loader;
+    IvoryCheckpointStore *ckpts;
+    uint32_t              break_vma;
+    bool                  has_break;
+    bool                  sdl_opened;
+    IvoryStatus           run_status;
+
+    pthread_mutex_t       state_mu;
+    pthread_cond_t        wake_cv;
+    pthread_mutex_t       input_mu;
+    HostInputEvent        input_q[HOST_INPUT_Q_CAP];
+    uint32_t              input_head;
+    uint32_t              input_tail;
+
+    int                   main_stop_pipe[2];
+    int                   dbg_wake_pipe[2];
+    atomic_int            ctl_waiters;
+    atomic_bool           stop_requested;
+    atomic_bool           emu_done;
+} EmuRuntime;
+
+static bool pipe_init_nonblock(int fds[2]) {
+    fds[0] = -1;
+    fds[1] = -1;
+    if (pipe(fds) != 0) {
+        return false;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(fds[i], F_GETFL, 0);
+        if (fl >= 0) {
+            (void)fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
+        }
+        int fdfl = fcntl(fds[i], F_GETFD, 0);
+        if (fdfl >= 0) {
+            (void)fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
+        }
+    }
+    return true;
+}
+
+static void pipe_signal_byte(int wfd) {
+    if (wfd < 0) {
+        return;
+    }
+    uint8_t b = 1U;
+    ssize_t n = write(wfd, &b, 1U);
+    (void)n;
+}
+
+static void pipe_drain(int rfd) {
+    if (rfd < 0) {
+        return;
+    }
+    uint8_t buf[64];
+    for (;;) {
+        ssize_t n = read(rfd, buf, sizeof(buf));
+        if (n <= 0) {
+            break;
+        }
+    }
+}
+
+static void rt_signal_stop(EmuRuntime *rt) {
+    if (!rt) {
+        return;
+    }
+    atomic_store(&rt->stop_requested, true);
+    pipe_signal_byte(rt->main_stop_pipe[1]);
+    pipe_signal_byte(rt->dbg_wake_pipe[1]);
+}
+
+/* Lock hierarchy: state_mu -> input_mu (input_mu is always a leaf mutex). */
+static void rt_lock_state(EmuRuntime *rt) {
+    atomic_fetch_add(&rt->ctl_waiters, 1);
+    pthread_mutex_lock(&rt->state_mu);
+}
+
+static void rt_unlock_state(EmuRuntime *rt, bool wake_emu) {
+    int prev = atomic_fetch_sub(&rt->ctl_waiters, 1);
+    if (prev == 1 || wake_emu) {
+        pthread_cond_broadcast(&rt->wake_cv);
+    }
+    pthread_mutex_unlock(&rt->state_mu);
+}
+
+static void host_input_push(EmuRuntime *rt, const HostInputEvent *ev) {
+    if (!rt || !ev) {
+        return;
+    }
+    pthread_mutex_lock(&rt->input_mu);
+    uint32_t next_tail = (rt->input_tail + 1U) % HOST_INPUT_Q_CAP;
+    if (next_tail != rt->input_head) {
+        rt->input_q[rt->input_tail] = *ev;
+        rt->input_tail = next_tail;
+    }
+    pthread_mutex_unlock(&rt->input_mu);
+}
+
+static bool host_input_pop(EmuRuntime *rt, HostInputEvent *out) {
+    if (!rt || !out) {
+        return false;
+    }
+    bool got = false;
+    pthread_mutex_lock(&rt->input_mu);
+    if (rt->input_head != rt->input_tail) {
+        *out = rt->input_q[rt->input_head];
+        rt->input_head = (rt->input_head + 1U) % HOST_INPUT_Q_CAP;
+        got = true;
+    }
+    pthread_mutex_unlock(&rt->input_mu);
+    return got;
+}
+
+static bool host_input_has_pending(EmuRuntime *rt) {
+    if (!rt) {
+        return false;
+    }
+    pthread_mutex_lock(&rt->input_mu);
+    bool pending = (rt->input_head != rt->input_tail);
+    pthread_mutex_unlock(&rt->input_mu);
+    return pending;
+}
+
 typedef struct MainInputCtx {
     IvoryCoreLoader      *core;
     IvoryCheckpointStore *ckpts;
     const IvoryCpu       *cpu;
+    MerlinBoard          *board;
+    EmuRuntime           *rt;
 } MainInputCtx;
 
 static void main_input_on_key(void *ctx, Xl1200Console *con, uint16_t key_packet) {
     MainInputCtx *mctx = (MainInputCtx *)ctx;
-    if (!mctx || !mctx->core || !mctx->core->api) {
+    if (!mctx) {
+        return;
+    }
+    if (mctx->rt != NULL) {
+        HostInputEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = HOST_IN_KEY_PKT;
+        ev.key_packet = key_packet;
+        host_input_push(mctx->rt, &ev);
+        return;
+    }
+    if (!mctx->core || !mctx->core->api) {
         return;
     }
     if (mctx->ckpts && mctx->cpu) {
         ivory_ckpt_record_key(mctx->ckpts, mctx->cpu->instr_count, key_packet);
     }
     mctx->core->api->console_hw_push_key(con, key_packet);
+    if (mctx->board) {
+        mctx->board->dma_service_pending |= 0x01U;
+    }
 }
 
 static void main_input_on_mouse(void *ctx, Xl1200Console *con, int32_t dx, int32_t dy,
                                 uint8_t buttons) {
     MainInputCtx *mctx = (MainInputCtx *)ctx;
-    if (!mctx || !mctx->core || !mctx->core->api) {
+    if (!mctx) {
+        return;
+    }
+    if (mctx->rt != NULL) {
+        HostInputEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = HOST_IN_MOUSE;
+        ev.dx = dx;
+        ev.dy = dy;
+        ev.buttons = buttons;
+        host_input_push(mctx->rt, &ev);
+        return;
+    }
+    if (!mctx->core || !mctx->core->api) {
         return;
     }
     if (mctx->ckpts && mctx->cpu) {
         ivory_ckpt_record_mouse(mctx->ckpts, mctx->cpu->instr_count, dx, dy, buttons);
     }
     mctx->core->api->console_hw_push_mouse(con, dx, dy, buttons);
+    if (mctx->board) {
+        mctx->board->dma_service_pending |= 0x01U;
+    }
 }
 
 typedef struct PuppetContext {
@@ -890,6 +1156,7 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
             ctx->had_error = true;
             return false;
         }
+        ctx->board->dma_service_pending |= 0x01U;
         puppet_record_new_kbd_packets(ctx, old_tail);
         IvoryStatus st = debug_ctl_run_budget(ctx->cpu, ctx->board, ctx->mem, ctx->dbg,
                                               PUPPET_KEY_EDGE_STEPS,
@@ -905,6 +1172,7 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
         old_tail = ctx->board->console.kbd_tail;
         if (api) {
             (void)api->console_hw_push_named_key(&ctx->board->console, rest, false, true);
+            ctx->board->dma_service_pending |= 0x01U;
             puppet_record_new_kbd_packets(ctx, old_tail);
         }
         st = debug_ctl_run_budget(ctx->cpu, ctx->board, ctx->mem, ctx->dbg, PUPPET_KEY_EDGE_STEPS,
@@ -929,6 +1197,7 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
             ctx->had_error = true;
             return false;
         }
+        ctx->board->dma_service_pending |= 0x01U;
         puppet_record_new_kbd_packets(ctx, old_tail);
         printf("OK keydown name=%s\n", rest);
         fflush(stdout);
@@ -944,6 +1213,7 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
             ctx->had_error = true;
             return false;
         }
+        ctx->board->dma_service_pending |= 0x01U;
         puppet_record_new_kbd_packets(ctx, old_tail);
         printf("OK keyup name=%s\n", rest);
         fflush(stdout);
@@ -974,6 +1244,7 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
                 ctx->had_error = true;
                 return false;
             }
+            ctx->board->dma_service_pending |= 0x01U;
             puppet_record_new_kbd_packets(ctx, old_tail);
             sent++;
             IvoryStatus st = debug_ctl_run_budget(ctx->cpu, ctx->board, ctx->mem, ctx->dbg,
@@ -1002,10 +1273,10 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
         char sbtn[32] = {0};
         int64_t dx = 0;
         int64_t dy = 0;
-        uint64_t btn = 0U;
-        if (sscanf(rest, "%31s %31s %31s", sdx, sdy, sbtn) != 3 ||
-            !parse_i64(sdx, 0, &dx) || !parse_i64(sdy, 0, &dy) ||
-            !parse_u64(sbtn, 0, &btn) || btn > 0xFFU || !api) {
+        uint64_t btn = ctx->board->console.mouse_buttons;
+        int ntok = sscanf(rest, "%31s %31s %31s", sdx, sdy, sbtn);
+        if (ntok < 2 || !parse_i64(sdx, 0, &dx) || !parse_i64(sdy, 0, &dy) ||
+            (ntok >= 3 && (!parse_u64(sbtn, 0, &btn) || btn > 0xFFU)) || !api) {
             printf("ERR mouse invalid args '%s'\n", rest);
             fflush(stdout);
             ctx->had_error = true;
@@ -1016,6 +1287,7 @@ static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
                                     (int32_t)dx, (int32_t)dy, (uint8_t)btn);
         }
         api->console_hw_push_mouse(&ctx->board->console, (int32_t)dx, (int32_t)dy, (uint8_t)btn);
+        ctx->board->dma_service_pending |= 0x01U;
         printf("OK mouse dx=%" PRId64 " dy=%" PRId64 " buttons=0x%02X\n",
                dx, dy, (unsigned)btn);
         fflush(stdout);
@@ -1159,14 +1431,15 @@ static bool puppet_run_stdio(PuppetContext *ctx) {
 static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
                                          DebugCtlServer *dbg,
                                          bool *halt_announced,
-                                         IvoryStatus *run_status) {
+                                         IvoryStatus *run_status,
+                                         bool do_nmi,
+                                         bool do_reset) {
     const IvoryCoreApi *api = (dbg && dbg->core) ? dbg->core->api : NULL;
     if (!api) {
         return;
     }
 
-    if (board->console.nmi_requested) {
-        board->console.nmi_requested = false;
+    if (do_nmi) {
         if (dbg && dbg->ckpts) {
             ivory_ckpt_record_nmi(dbg->ckpts, cpu->instr_count);
         }
@@ -1194,8 +1467,7 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
         fflush(stdout);
     }
 
-    if (board->console.reset_requested) {
-        board->console.reset_requested = false;
+    if (do_reset) {
         if (dbg && dbg->ckpts) {
             ivory_ckpt_record_reset(dbg->ckpts, cpu->instr_count);
         }
@@ -1208,13 +1480,10 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
             *run_status = IVORY_OK;
         }
         if (dbg) {
-            if (dbg->active) {
-                dbg->break_hit = false;
-                board->console.cpu_paused = dbg->paused;
-            }
+            dbg->break_hit = false;
+            board->console.cpu_paused = dbg->paused;
             cpu->external_clock = dbg->realtime_clock;
             debug_ctl_clock_reset_anchor(dbg);
-            mouse_sync_init(&dbg->mouse_sync, dbg->mouse_relative_mode);
             if (dbg->video_rec.active) {
                 dbg->video_rec.has_last_us = false;
             }
@@ -1223,6 +1492,398 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
         printf("\n[PANEL] VMEbus RESET asserted (SYSRESET* / INIT -> 0xFFFE0040)\n");
         fflush(stdout);
     }
+}
+
+/* ========================================================================== *
+ * Threaded Continuous Runtime (main=SDL/UI, emu_thread=CPU, dbg_thread=IPC)  *
+ * ========================================================================== */
+
+static struct timespec make_mono_deadline_us(uint64_t delta_us) {
+    struct timespec ts;
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t ns = (uint64_t)ts.tv_nsec + delta_us * UINT64_C(1000);
+    ts.tv_sec += (time_t)(ns / UINT64_C(1000000000));
+    ts.tv_nsec = (long)(ns % UINT64_C(1000000000));
+    return ts;
+}
+
+static void *dbg_thread_main(void *arg) {
+    EmuRuntime *rt = (EmuRuntime *)arg;
+    DebugCtlServer *dbg = rt->dbg;
+
+    while (!atomic_load(&rt->stop_requested) && !g_stop_requested && !atomic_load(&rt->emu_done)) {
+        struct pollfd fds[2U + DEBUG_CTL_MAX_CLIENTS];
+        nfds_t nfds = 0U;
+
+        fds[nfds].fd = rt->dbg_wake_pipe[0];
+        fds[nfds].events = POLLIN;
+        fds[nfds].revents = 0;
+        nfds++;
+
+        /* Only dbg_thread modifies dbg->clients[] once running, so snapshotting fds is lock-free */
+        if (dbg->active && dbg->listen_fd >= 0) {
+            fds[nfds].fd = dbg->listen_fd;
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+            for (size_t i = 0U; i < DEBUG_CTL_MAX_CLIENTS; i++) {
+                if (dbg->clients[i].fd >= 0) {
+                    fds[nfds].fd = dbg->clients[i].fd;
+                    fds[nfds].events = POLLIN;
+                    fds[nfds].revents = 0;
+                    nfds++;
+                }
+            }
+        }
+
+        int pr = poll(fds, nfds, 50);
+        if (pr <= 0) {
+            continue;
+        }
+        if ((fds[0].revents & POLLIN) != 0) {
+            pipe_drain(rt->dbg_wake_pipe[0]);
+        }
+        bool sock_ready = false;
+        for (nfds_t i = 1U; i < nfds; i++) {
+            if (fds[i].revents != 0) {
+                sock_ready = true;
+                break;
+            }
+        }
+        if (!sock_ready) {
+            continue;
+        }
+
+        rt_lock_state(rt);
+        /* Never call SDL functions from dbg_thread (sdl_opened = false) */
+        (void)debug_ctl_poll(dbg, rt->cpu, rt->board, rt->mem, false);
+        if (dbg->quit_requested || rt->board->console.quit_requested) {
+            rt_signal_stop(rt);
+        }
+        rt_unlock_state(rt, true);
+    }
+
+    return NULL;
+}
+
+static void *emu_thread_main(void *arg) {
+    EmuRuntime *rt = (EmuRuntime *)arg;
+    IvoryCpu *cpu = rt->cpu;
+    IvoryMem *mem = rt->mem;
+    MerlinBoard *board = rt->board;
+    DebugCtlServer *dbg = rt->dbg;
+
+    bool halt_announced = false;
+    IvoryStatus halt_status = IVORY_OK;
+    IvoryStatus run_status = IVORY_OK;
+    uint32_t idle_streak = 0U;
+    uint32_t idle_cooldown = 0U;
+
+    pthread_mutex_lock(&rt->state_mu);
+
+    while (!atomic_load(&rt->stop_requested) && !g_stop_requested &&
+           !dbg->quit_requested && !board->console.quit_requested) {
+        if (atomic_load(&rt->ctl_waiters) > 0) {
+            while (atomic_load(&rt->ctl_waiters) > 0 &&
+                   !atomic_load(&rt->stop_requested) && !g_stop_requested) {
+                (void)pthread_cond_wait(&rt->wake_cv, &rt->state_mu);
+            }
+            continue;
+        }
+
+        const IvoryCoreApi *api = rt->core_loader->api;
+        if (!api) {
+            run_status = IVORY_ERR_INVALID_ARG;
+            break;
+        }
+
+        /* Drain host input queue (keys, relative mouse, panel NMI/RST/PAUSE/QUIT) */
+        HostInputEvent ev;
+        while (host_input_pop(rt, &ev)) {
+            idle_streak = 0U;
+            idle_cooldown = 0U;
+            switch (ev.kind) {
+            case HOST_IN_KEY_PKT:
+                if (rt->ckpts) {
+                    ivory_ckpt_record_key(rt->ckpts, cpu->instr_count, ev.key_packet);
+                }
+                api->console_hw_push_key(&board->console, ev.key_packet);
+                board->dma_service_pending |= 0x01U;
+                break;
+            case HOST_IN_MOUSE:
+                if (rt->ckpts) {
+                    ivory_ckpt_record_mouse(rt->ckpts, cpu->instr_count,
+                                            ev.dx, ev.dy, ev.buttons);
+                }
+                api->console_hw_push_mouse(&board->console, ev.dx, ev.dy, ev.buttons);
+                board->dma_service_pending |= 0x01U;
+                break;
+            case HOST_IN_NMI:
+                service_panel_reset_requests(cpu, board, dbg, &halt_announced, &run_status,
+                                             true, false);
+                break;
+            case HOST_IN_RESET:
+                service_panel_reset_requests(cpu, board, dbg, &halt_announced, &run_status,
+                                             false, true);
+                break;
+            case HOST_IN_PAUSE_TOGGLE:
+                if (!cpu->halted) {
+                    dbg->paused = !dbg->paused;
+                    board->console.cpu_paused = dbg->paused;
+                    if (!dbg->paused) {
+                        debug_ctl_clock_reset_anchor(dbg);
+                    }
+                }
+                break;
+            case HOST_IN_QUIT:
+                atomic_store(&rt->stop_requested, true);
+                board->console.quit_requested = true;
+                break;
+            }
+        }
+
+        if (atomic_load(&rt->stop_requested) || g_stop_requested ||
+            dbg->quit_requested || board->console.quit_requested) {
+            break;
+        }
+
+        /* If live debug command (nmi/reset/power-reset/rewind/load) un-halted CPU, exit halted wait */
+        if (halt_announced && !cpu->halted) {
+            halt_announced = false;
+            run_status = IVORY_OK;
+            debug_ctl_clock_reset_anchor(dbg);
+        }
+
+        if (cpu->halted || halt_announced || (int)run_status < 0) {
+            if (!dbg->active && !rt->sdl_opened) {
+                break;
+            }
+            if (!halt_announced) {
+                halt_status = ((int)run_status < 0)
+                                  ? run_status
+                                  : (((int)cpu->last_status < 0)
+                                         ? cpu->last_status
+                                         : IVORY_HALTED);
+                cpu->halted = true;
+                dbg->paused = false;
+                board->console.cpu_halted = true;
+                board->console.cpu_paused = false;
+                printf("\n[HALTED] status=%d (%s) pc=%s:0x%08X leds=0x%08X — %s%s\n",
+                       (int)halt_status, debug_ctl_status_name(halt_status),
+                       pc_phase_name(cpu), (uint32_t)cpu->pc.q.pointer,
+                       board->leds,
+                       dbg->active ? "debug socket remains active at " : "close window or Ctrl-C to exit",
+                       dbg->active ? dbg->sock_path : "");
+                fflush(stdout);
+                halt_announced = true;
+            }
+            board->console.cpu_halted = cpu->halted;
+            board->console.cpu_paused = false;
+            debug_ctl_clock_reset_anchor(dbg);
+            struct timespec dl = make_mono_deadline_us(16000U);
+            (void)pthread_cond_timedwait(&rt->wake_cv, &rt->state_mu, &dl);
+            continue;
+        }
+
+        if (dbg->paused) {
+            board->console.cpu_halted = cpu->halted;
+            board->console.cpu_paused = true;
+            debug_ctl_clock_reset_anchor(dbg);
+            idle_streak = 0U;
+            idle_cooldown = 0U;
+            struct timespec dl = make_mono_deadline_us(16000U);
+            (void)pthread_cond_timedwait(&rt->wake_cv, &rt->state_mu, &dl);
+            continue;
+        }
+
+        /* Snapshot hardware activity counters prior to slice */
+        uint64_t prev_scsi = board->scsi.activity_count;
+        uint64_t prev_tx = board->eth.tx_packets;
+        uint64_t prev_rx = board->eth.rx_packets;
+        uint64_t prev_ser = board->console.serial_rx_count[0] + board->console.serial_tx_count[0];
+        uint64_t prev_vram_wr = board->vram_write_count;
+
+        bool idle_probe = (idle_streak > 0U || idle_cooldown > 0U) ||
+                          (dbg->realtime_clock &&
+                           dbg->idle_yield_enabled &&
+                           board->run_light_seen_active &&
+                           ((board->leds & UINT32_C(0x02)) == 0U) &&
+                           (cpu->cr.bits.trap_mode <= IVORY_TRAP_MODE_EXTRA_STACK));
+        uint64_t slice = idle_probe ? MAIN_IDLE_PROBE_SLICE : MAIN_CONTINUOUS_SLICE;
+        if (rt->ckpts && rt->ckpts->auto_interval > 0U &&
+            rt->ckpts->next_auto_instr > cpu->instr_count) {
+            uint64_t until_ckpt = rt->ckpts->next_auto_instr - cpu->instr_count;
+            if (until_ckpt < slice) {
+                slice = until_ckpt;
+            }
+        }
+
+        bool need_step = (dbg->active && dbg->num_breakpoints > 0U) ||
+                         (mem->num_watchpoints > 0U);
+        if (need_step) {
+            uint64_t done = 0U;
+            IvoryStatus st = IVORY_OK;
+            while (done < slice && !cpu->halted) {
+                uint32_t cur_pc = (uint32_t)cpu->pc.q.pointer;
+                if (rt->has_break && cur_pc == rt->break_vma) {
+                    break;
+                }
+                if (dbg->active && dbg->num_breakpoints > 0U &&
+                    debug_ctl_has_breakpoint(dbg, cur_pc)) {
+                    if (!dbg->break_hit || dbg->break_hit_vma != cur_pc) {
+                        dbg->paused = true;
+                        dbg->break_hit = true;
+                        dbg->break_hit_vma = cur_pc;
+                        break;
+                    }
+                } else if (dbg->active) {
+                    dbg->break_hit = false;
+                }
+                st = api->ivory_cpu_step(cpu);
+                done++;
+                if (mem->watch_hit) {
+                    if (dbg->active) {
+                        dbg->paused = true;
+                        board->console.cpu_paused = true;
+                    }
+                    break;
+                }
+                if (st != IVORY_OK && st != IVORY_TRAP_TAKEN) {
+                    break;
+                }
+            }
+            if (st == IVORY_TRAP_TAKEN) {
+                st = IVORY_OK;
+            }
+            run_status = st;
+        } else {
+            run_status = api->ivory_cpu_run(cpu, slice, rt->break_vma, rt->has_break);
+        }
+
+        if (rt->ckpts && !cpu->halted) {
+            (void)ivory_ckpt_maybe_auto(rt->ckpts, cpu, mem, board, api);
+        }
+
+        if (dbg->realtime_clock && !cpu->halted && !dbg->paused) {
+            debug_ctl_pump_realtime_clock(dbg, cpu, board, api);
+        }
+        if (!cpu->halted && !dbg->paused && mem->io_sram) {
+            api->eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
+        }
+        if (dbg->video_rec.active) {
+            video_rec_maybe_capture(&dbg->video_rec, &board->console, mem, cpu->microsecond_clock);
+        }
+
+        board->console.cpu_halted = cpu->halted;
+        board->console.cpu_paused = dbg->paused;
+
+        if ((int)run_status < 0 || run_status == IVORY_HALTED || cpu->halted) {
+            idle_streak = 0U;
+            idle_cooldown = 0U;
+            if (!dbg->active && !rt->sdl_opened) {
+                break;
+            }
+            continue;
+        }
+        if (rt->has_break && (uint32_t)cpu->pc.q.pointer == rt->break_vma) {
+            break;
+        }
+
+        /* Hardware-only idle yield check (strictly hardware LEDs/IRQs/I/O counters, zero RAM peeking) */
+        bool slice_idle =
+            dbg->realtime_clock &&
+            dbg->idle_yield_enabled &&
+            !need_step &&
+            !cpu->halted &&
+            !dbg->paused &&
+            (cpu->cr.bits.trap_mode <= IVORY_TRAP_MODE_EXTRA_STACK) &&
+            board->run_light_seen_active &&
+            ((board->leds & UINT32_C(0x02)) == 0U) &&
+            (board->irq_active_cached == 0U) &&
+            (board->scsi.activity_count == prev_scsi) &&
+            (board->eth.tx_packets == prev_tx) &&
+            (board->eth.rx_packets == prev_rx) &&
+            ((board->console.serial_rx_count[0] + board->console.serial_tx_count[0]) == prev_ser) &&
+            (board->vram_write_count == prev_vram_wr) &&
+            !host_input_has_pending(rt) &&
+            (atomic_load(&rt->ctl_waiters) == 0);
+
+        if (slice_idle) {
+            idle_streak++;
+            if (idle_streak >= 2U || (idle_cooldown > 0U && idle_streak >= 1U)) {
+                uint64_t wait_us = api->merlin_us_until_next_timer_irq(board);
+                if (wait_us > MAIN_IDLE_YIELD_MAX_US) {
+                    wait_us = MAIN_IDLE_YIELD_MAX_US;
+                }
+                if (wait_us >= MAIN_IDLE_YIELD_MIN_US) {
+                    uint64_t t0_ns = main_now_mono_ns();
+                    struct timespec dl = make_mono_deadline_us(wait_us);
+                    (void)pthread_cond_timedwait(&rt->wake_cv, &rt->state_mu, &dl);
+                    uint64_t t1_ns = main_now_mono_ns();
+                    uint64_t slept_us = (t1_ns > t0_ns) ? ((t1_ns - t0_ns) / UINT64_C(1000)) : 0U;
+                    dbg->idle_yield_count++;
+                    dbg->idle_yield_us += slept_us;
+                    api = rt->core_loader->api;
+                    if (api && dbg->realtime_clock && !cpu->halted && !dbg->paused) {
+                        debug_ctl_pump_realtime_clock(dbg, cpu, board, api);
+                    }
+                }
+                idle_cooldown = 6U;
+            }
+        } else {
+            idle_streak = 0U;
+            if (((board->leds & UINT32_C(0x02)) != 0U) ||
+                (board->scsi.activity_count != prev_scsi) ||
+                (board->eth.tx_packets != prev_tx) ||
+                (board->eth.rx_packets != prev_rx) ||
+                host_input_has_pending(rt) ||
+                !dbg->idle_yield_enabled) {
+                idle_cooldown = 0U;
+            } else if (idle_cooldown > 0U) {
+                idle_cooldown--;
+            }
+        }
+    }
+
+    if (halt_announced) {
+        run_status = halt_status;
+    }
+    rt->run_status = run_status;
+    pthread_mutex_unlock(&rt->state_mu);
+
+    atomic_store(&rt->emu_done, true);
+    pipe_signal_byte(rt->main_stop_pipe[1]);
+    pipe_signal_byte(rt->dbg_wake_pipe[1]);
+    return NULL;
+}
+
+static bool main_drain_panel_flags(EmuRuntime *rt, Xl1200Console *con) {
+    bool drained = false;
+    if (con->nmi_requested) {
+        con->nmi_requested = false;
+        HostInputEvent ev = { .kind = HOST_IN_NMI };
+        host_input_push(rt, &ev);
+        drained = true;
+    }
+    if (con->reset_requested) {
+        con->reset_requested = false;
+        HostInputEvent ev = { .kind = HOST_IN_RESET };
+        host_input_push(rt, &ev);
+        drained = true;
+    }
+    if (con->pause_toggle_requested) {
+        con->pause_toggle_requested = false;
+        HostInputEvent ev = { .kind = HOST_IN_PAUSE_TOGGLE };
+        host_input_push(rt, &ev);
+        drained = true;
+    }
+    if (con->quit_requested) {
+        HostInputEvent ev = { .kind = HOST_IN_QUIT };
+        host_input_push(rt, &ev);
+        rt_signal_stop(rt);
+        drained = true;
+    }
+    return drained;
 }
 
 int main(int argc, char **argv) {
@@ -1244,11 +1905,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(*board));
-    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(*mem));
-    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(*cpu));
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(*board));
+    IvoryMem *mem = (IvoryMem *)alloc_page_aligned(sizeof(*mem));
+    IvoryCpu *cpu = (IvoryCpu *)alloc_page_aligned(sizeof(*cpu));
     if (!board || !mem || !cpu) {
-        fprintf(stderr, "error: out of memory allocating emulator state\n");
+        fprintf(stderr, "error: out of memory allocating page-aligned emulator state\n");
         free(cpu);
         free(mem);
         free(board);
@@ -1260,6 +1921,9 @@ int main(int argc, char **argv) {
     bool mem_ready = false;
     bool ckpts_ready = false;
     bool sdl_opened = false;
+    bool cpu_mlocked = false;
+    bool mem_mlocked = false;
+    bool board_mlocked = false;
 
     IvoryCoreLoader core_loader;
     memset(&core_loader, 0, sizeof(core_loader));
@@ -1269,8 +1933,34 @@ int main(int argc, char **argv) {
     debug_ctl_init(&dbg);
     dbg.core = &core_loader;
     dbg.ckpts = &ckpts;
-    dbg.mouse_relative_mode = cfg.mouse_relative_mode;
-    mouse_sync_init(&dbg.mouse_sync, cfg.mouse_relative_mode);
+    dbg.mouse_capture_mode = cfg.mouse_capture_mode;
+    dbg.overscan_trim = cfg.overscan_trim;
+    dbg.idle_yield_enabled = cfg.idle_yield;
+
+    if (cfg.mlock_state) {
+        bool ok_cpu = (mlock(cpu, sizeof(*cpu)) == 0);
+        if (ok_cpu) {
+            cpu_mlocked = true;
+        }
+        bool ok_mem = (mlock(mem, sizeof(*mem)) == 0);
+        if (ok_mem) {
+            mem_mlocked = true;
+        }
+        bool ok_board = (mlock(board, sizeof(*board)) == 0);
+        if (ok_board) {
+            board_mlocked = true;
+        }
+        if (ok_cpu && ok_mem && ok_board) {
+            dbg.state_mlocked = true;
+        } else {
+            fprintf(stderr, "warning: --mlock-state failed (%s); continuing unlocked\n",
+                    strerror(errno));
+            if (board_mlocked) { (void)munlock(board, sizeof(*board)); board_mlocked = false; }
+            if (mem_mlocked) { (void)munlock(mem, sizeof(*mem)); mem_mlocked = false; }
+            if (cpu_mlocked) { (void)munlock(cpu, sizeof(*cpu)); cpu_mlocked = false; }
+            dbg.state_mlocked = false;
+        }
+    }
 
     char core_err[256];
     memset(core_err, 0, sizeof(core_err));
@@ -1291,6 +1981,8 @@ int main(int argc, char **argv) {
     input_ctx.core = &core_loader;
     input_ctx.ckpts = &ckpts;
     input_ctx.cpu = cpu;
+    input_ctx.board = board;
+    input_ctx.rt = NULL;
 
     /* Ignore SIGPIPE for AF_UNIX clients; handle SIGINT/SIGTERM for clean socket unlink */
     (void)signal(SIGPIPE, SIG_IGN);
@@ -1305,6 +1997,7 @@ int main(int argc, char **argv) {
     }
 
     api->merlin_init(board, cfg.headless);
+    main_apply_overscan_config(&board->console, cfg.overscan_trim);
     board->console.input_sink.ctx = &input_ctx;
     board->console.input_sink.on_key = main_input_on_key;
     board->console.input_sink.on_mouse = main_input_on_mouse;
@@ -1486,7 +2179,7 @@ int main(int argc, char **argv) {
         board->console.input_sink.ctx = &input_ctx;
         board->console.input_sink.on_key = main_input_on_key;
         board->console.input_sink.on_mouse = main_input_on_mouse;
-        mouse_sync_init(&dbg.mouse_sync, cfg.mouse_relative_mode);
+        main_apply_overscan_config(&board->console, cfg.overscan_trim);
         if (cfg.trace) {
             cpu->trace_enabled = true;
         }
@@ -1505,7 +2198,6 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         sdl_opened = true;
-        sdl_console_set_mouse_sync(&board->console, &dbg.mouse_sync);
     }
 
     IvoryStatus run_status = IVORY_OK;
@@ -1585,99 +2277,133 @@ int main(int argc, char **argv) {
                                               cfg.max_steps, cfg.break_vma, cfg.has_break,
                                               sdl_opened, NULL);
         } else {
-            bool halt_announced = false;
-            IvoryStatus halt_status = IVORY_OK;
+            /* Threaded continuous execution: main=SDL/wait, emu_thread=CPU, dbg_thread=IPC */
+            EmuRuntime rt;
+            memset(&rt, 0, sizeof(rt));
+            rt.cpu = cpu;
+            rt.mem = mem;
+            rt.board = board;
+            rt.dbg = &dbg;
+            rt.core_loader = &core_loader;
+            rt.ckpts = &ckpts;
+            rt.break_vma = cfg.break_vma;
+            rt.has_break = cfg.has_break;
+            rt.sdl_opened = sdl_opened;
+            rt.run_status = IVORY_OK;
+            rt.main_stop_pipe[0] = -1;
+            rt.main_stop_pipe[1] = -1;
+            rt.dbg_wake_pipe[0] = -1;
+            rt.dbg_wake_pipe[1] = -1;
+            atomic_init(&rt.ctl_waiters, 0);
+            atomic_init(&rt.stop_requested, false);
+            atomic_init(&rt.emu_done, false);
 
-            while (!g_stop_requested && !board->console.quit_requested && !dbg.quit_requested) {
+            if (!pipe_init_nonblock(rt.main_stop_pipe)) {
+                fprintf(stderr, "error: pipe() failed: %s\n", strerror(errno));
+                exit_code = 1;
+                goto cleanup;
+            }
+            if (!pipe_init_nonblock(rt.dbg_wake_pipe)) {
+                fprintf(stderr, "error: pipe() failed: %s\n", strerror(errno));
+                close(rt.main_stop_pipe[0]);
+                close(rt.main_stop_pipe[1]);
+                exit_code = 1;
+                goto cleanup;
+            }
+
+            pthread_mutex_init(&rt.state_mu, NULL);
+            pthread_mutex_init(&rt.input_mu, NULL);
+            {
+                pthread_condattr_t cattr;
+                pthread_condattr_init(&cattr);
+                (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+                pthread_cond_init(&rt.wake_cv, &cattr);
+                pthread_condattr_destroy(&cattr);
+            }
+
+            input_ctx.rt = &rt;
+            g_signal_main_wake_fd = rt.main_stop_pipe[1];
+            g_signal_dbg_wake_fd = rt.dbg_wake_pipe[1];
+
+            pthread_t emu_tid;
+            pthread_t dbg_tid;
+            bool emu_started = false;
+            bool dbg_started = false;
+
+            if (pthread_create(&emu_tid, NULL, emu_thread_main, &rt) != 0) {
+                fprintf(stderr, "error: failed to spawn emu_thread\n");
+                exit_code = 1;
+            } else {
+                emu_started = true;
                 if (dbg.active) {
-                    (void)debug_ctl_poll(&dbg, cpu, board, mem, sdl_opened);
-                    if (g_stop_requested || board->console.quit_requested || dbg.quit_requested) {
-                        break;
+                    if (pthread_create(&dbg_tid, NULL, dbg_thread_main, &rt) != 0) {
+                        fprintf(stderr, "error: failed to spawn dbg_thread\n");
+                        rt_signal_stop(&rt);
+                        exit_code = 1;
+                    } else {
+                        dbg_started = true;
                     }
-                    /* If live debug command (nmi/reset/power-reset/rewind/load) un-halted CPU, exit halted wait */
-                    if (halt_announced && !cpu->halted) {
-                        halt_announced = false;
-                        run_status = IVORY_OK;
-                        debug_ctl_clock_reset_anchor(&dbg);
-                    }
-                }
-                api = core_loader.api;
-                service_panel_reset_requests(cpu, board, &dbg,
-                                             &halt_announced, &run_status);
-                if (cpu->halted || halt_announced || (int)run_status < 0) {
-                    if (!dbg.active) {
-                        break;
-                    }
-                    if (!halt_announced) {
-                        halt_status = ((int)run_status < 0)
-                                          ? run_status
-                                          : (((int)cpu->last_status < 0)
-                                                 ? cpu->last_status
-                                                 : IVORY_HALTED);
-                        cpu->halted = true;
-                        dbg.paused = false;
-                        board->console.cpu_halted = true;
-                        board->console.cpu_paused = false;
-                        printf("\n[HALTED] status=%d (%s) pc=%s:0x%08X leds=0x%08X — debug socket remains active at %s (close window, Ctrl-C, or 'xl1200-ctl.sh quit' to exit)\n",
-                               (int)halt_status, debug_ctl_status_name(halt_status),
-                               pc_phase_name(cpu), (uint32_t)cpu->pc.q.pointer,
-                               board->leds, dbg.sock_path);
-                        fflush(stdout);
-                        halt_announced = true;
-                    }
-                    board->console.cpu_halted = cpu->halted;
-                    board->console.cpu_paused = false;
-                    if (sdl_opened) {
-                        sdl_console_poll_events(&board->console);
-                        service_panel_reset_requests(cpu, board, &dbg,
-                                                     &halt_announced, &run_status);
-                        sdl_console_present(&board->console, mem);
-                    }
-                    debug_ctl_clock_reset_anchor(&dbg);
-                    if (!cpu->halted && !halt_announced) {
-                        continue;
-                    }
-                    (void)debug_ctl_wait_fds(&dbg, 16);
-                    continue;
-                }
-                if (dbg.active && dbg.paused) {
-                    board->console.cpu_halted = cpu->halted;
-                    board->console.cpu_paused = true;
-                    if (sdl_opened) {
-                        sdl_console_poll_events(&board->console);
-                        service_panel_reset_requests(cpu, board, &dbg,
-                                                     &halt_announced, &run_status);
-                        sdl_console_present(&board->console, mem);
-                    }
-                    debug_ctl_clock_reset_anchor(&dbg);
-                    (void)debug_ctl_wait_fds(&dbg, 16);
-                    continue;
-                }
-                run_status = debug_ctl_run_budget(cpu, board, mem, &dbg,
-                                                  MAIN_CONTINUOUS_SLICE, cfg.break_vma, cfg.has_break,
-                                                  sdl_opened, NULL);
-                api = core_loader.api;
-                service_panel_reset_requests(cpu, board, &dbg,
-                                             &halt_announced, &run_status);
-                if (!cpu->halted && !(dbg.active && dbg.paused) && api && mem->io_sram) {
-                    api->eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
-                }
-                if (g_stop_requested) {
-                    break;
-                }
-                if ((int)run_status < 0 || run_status == IVORY_HALTED || cpu->halted) {
-                    if (!dbg.active) {
-                        break;
-                    }
-                    continue;
-                }
-                if (cfg.has_break && (uint32_t)cpu->pc.q.pointer == cfg.break_vma) {
-                    break;
                 }
             }
-            if (halt_announced) {
-                run_status = halt_status;
+
+            if (emu_started && exit_code == 0) {
+                if (sdl_opened) {
+                    while (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
+                           !atomic_load(&rt.emu_done)) {
+                        rt_lock_state(&rt);
+                        sdl_console_poll_events(&board->console);
+                        bool had_input = main_drain_panel_flags(&rt, &board->console) ||
+                                         host_input_has_pending(&rt);
+                        bool tex_dirty = sdl_console_prepare_frame(&board->console, mem);
+                        rt_unlock_state(&rt, had_input);
+
+                        sdl_console_flush_present(&board->console, tex_dirty);
+
+                        struct pollfd pfd;
+                        pfd.fd = rt.main_stop_pipe[0];
+                        pfd.events = POLLIN;
+                        pfd.revents = 0;
+                        if (poll(&pfd, 1, 16) > 0 && (pfd.revents & POLLIN) != 0) {
+                            pipe_drain(rt.main_stop_pipe[0]);
+                        }
+                    }
+                } else {
+                    while (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
+                           !atomic_load(&rt.emu_done)) {
+                        struct pollfd pfd;
+                        pfd.fd = rt.main_stop_pipe[0];
+                        pfd.events = POLLIN;
+                        pfd.revents = 0;
+                        if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN) != 0) {
+                            pipe_drain(rt.main_stop_pipe[0]);
+                        }
+                    }
+                }
             }
+
+            rt_signal_stop(&rt);
+            rt_lock_state(&rt);
+            rt_unlock_state(&rt, true);
+
+            if (emu_started) {
+                (void)pthread_join(emu_tid, NULL);
+            }
+            if (dbg_started) {
+                (void)pthread_join(dbg_tid, NULL);
+            }
+
+            g_signal_main_wake_fd = -1;
+            g_signal_dbg_wake_fd = -1;
+            input_ctx.rt = NULL;
+            pthread_cond_destroy(&rt.wake_cv);
+            pthread_mutex_destroy(&rt.input_mu);
+            pthread_mutex_destroy(&rt.state_mu);
+            close(rt.dbg_wake_pipe[0]);
+            close(rt.dbg_wake_pipe[1]);
+            close(rt.main_stop_pipe[0]);
+            close(rt.main_stop_pipe[1]);
+
+            run_status = rt.run_status;
         }
         print_final_state(cpu, board, mem, run_status);
         if ((int)run_status < 0) {
@@ -1696,7 +2422,7 @@ int main(int argc, char **argv) {
 
     if (cfg.dump_panel_ppm_path) {
         board->console.cpu_halted = cpu->halted;
-        board->console.cpu_paused = (dbg.active && !cpu->halted) ? dbg.paused : false;
+        board->console.cpu_paused = !cpu->halted ? dbg.paused : false;
         IvoryStatus st = debug_ctl_dump_panel_ppm(cfg.dump_panel_ppm_path, &board->console,
                                                   mem, !puppet_active);
         if (st != IVORY_OK) {
@@ -1726,6 +2452,15 @@ cleanup:
     }
     if (core_ready) {
         ivory_core_loader_close(&core_loader);
+    }
+    if (board_mlocked) {
+        (void)munlock(board, sizeof(*board));
+    }
+    if (mem_mlocked) {
+        (void)munlock(mem, sizeof(*mem));
+    }
+    if (cpu_mlocked) {
+        (void)munlock(cpu, sizeof(*cpu));
     }
     free(cpu);
     free(mem);

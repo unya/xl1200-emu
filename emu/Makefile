@@ -1,6 +1,7 @@
 CC ?= gcc
 CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC -Iinclude
-LDFLAGS := -lm
+CORE_CFLAGS := -std=c11 -Wall -Wextra -Werror -O3 -g -fPIC -fvisibility=hidden -flto=auto -ffat-lto-objects -Iinclude
+LDFLAGS := -lm -pthread
 
 SDL3_CFLAGS := $(shell pkg-config --cflags sdl3 2>/dev/null)
 SDL3_LIBS := $(shell pkg-config --libs sdl3 2>/dev/null)
@@ -12,6 +13,8 @@ SRC_DIR := src
 TEST_DIR := tests
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
+CORE_OBJ_DIR := $(OBJ_DIR)/core
+TEST_OBJ_DIR := $(OBJ_DIR)/test
 
 HEADERS := \
 	include/ivory_hw.h \
@@ -43,7 +46,7 @@ SHELL_SRCS := \
 	$(SRC_DIR)/snapshot.c \
 	$(SRC_DIR)/core_loader.c
 
-CORE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(CORE_SRCS))
+CORE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CORE_OBJ_DIR)/%.o,$(CORE_SRCS))
 SHELL_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SHELL_SRCS))
 
 CORE_SO := $(BUILD_DIR)/libivory_core.so
@@ -69,7 +72,7 @@ core: $(CORE_SO)
 all: $(CORE_SO) $(TARGET) $(CONVERT_TARGET)
 
 $(CORE_SO): $(CORE_OBJS) | $(BUILD_DIR)
-	$(CC) -shared -o $@ $^ -lm
+	$(CC) -shared -O3 -g -flto=auto -o $@ $^ -lm
 
 $(TARGET): $(SHELL_OBJS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(SHELL_OBJS) -ldl $(LDFLAGS)
@@ -77,29 +80,35 @@ $(TARGET): $(SHELL_OBJS) | $(BUILD_DIR)
 $(CONVERT_TARGET): $(SRC_DIR)/fep_convert.c | $(BUILD_DIR)
 	$(CC) -std=c11 -D_FILE_OFFSET_BITS=64 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O2 -g -o $@ $<
 
+$(CORE_OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(CORE_OBJ_DIR)
+	$(CC) $(CORE_CFLAGS) -c -o $@ $<
+
+$(TEST_OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(TEST_OBJ_DIR)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BUILD_DIR)/test_loader: $(TEST_DIR)/test_loader.c $(OBJ_DIR)/loader.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_loader.c $(OBJ_DIR)/loader.o -lm
+$(BUILD_DIR)/test_loader: $(TEST_DIR)/test_loader.c $(TEST_OBJ_DIR)/loader.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_loader.c $(TEST_OBJ_DIR)/loader.o -lm -pthread
 
-$(BUILD_DIR)/test_mem: $(TEST_DIR)/test_mem.c $(OBJ_DIR)/mem.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(OBJ_DIR)/mem.o -lm
+$(BUILD_DIR)/test_mem: $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o -lm -pthread
 
-$(BUILD_DIR)/test_cpu_core: $(TEST_DIR)/test_cpu_core.c $(OBJ_DIR)/cpu.o $(OBJ_DIR)/isa_call.o $(OBJ_DIR)/isa_sys.o $(OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(OBJ_DIR)/cpu.o $(OBJ_DIR)/isa_call.o $(OBJ_DIR)/isa_sys.o $(OBJ_DIR)/fpa_w3x64.o -lm
+$(BUILD_DIR)/test_cpu_core: $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o -lm -pthread
 
-$(BUILD_DIR)/test_isa_ops: $(TEST_DIR)/test_isa_ops.c $(OBJ_DIR)/isa_stack.o $(OBJ_DIR)/isa_arith.o $(OBJ_DIR)/isa_lisp.o $(OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_isa_ops.c $(OBJ_DIR)/isa_stack.o $(OBJ_DIR)/isa_arith.o $(OBJ_DIR)/isa_lisp.o $(OBJ_DIR)/fpa_w3x64.o -lm
+$(BUILD_DIR)/test_isa_ops: $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o -lm -pthread
 
-$(BUILD_DIR)/test_merlin: $(TEST_DIR)/test_merlin.c $(OBJ_DIR)/merlin.o $(OBJ_DIR)/nvram_mk48t02.o $(OBJ_DIR)/scsi_wd33c93.o $(OBJ_DIR)/eth_82586.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_merlin.c $(OBJ_DIR)/merlin.o $(OBJ_DIR)/nvram_mk48t02.o $(OBJ_DIR)/scsi_wd33c93.o $(OBJ_DIR)/eth_82586.o -lm
+$(BUILD_DIR)/test_merlin: $(TEST_DIR)/test_merlin.c $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_merlin.c $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o -lm -pthread
 
-$(BUILD_DIR)/test_eth: $(TEST_DIR)/test_eth.c $(OBJ_DIR)/eth_82586.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_eth.c $(OBJ_DIR)/eth_82586.o -lm
+$(BUILD_DIR)/test_eth: $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o -lm -pthread
 
-$(BUILD_DIR)/test_console: $(TEST_DIR)/test_console.c $(OBJ_DIR)/console_hw.o $(OBJ_DIR)/sdl_console.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_console.c $(OBJ_DIR)/console_hw.o $(OBJ_DIR)/sdl_console.o $(LDFLAGS)
+$(BUILD_DIR)/test_console: $(TEST_DIR)/test_console.c $(TEST_OBJ_DIR)/console_hw.o $(TEST_OBJ_DIR)/sdl_console.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_console.c $(TEST_OBJ_DIR)/console_hw.o $(TEST_OBJ_DIR)/sdl_console.o $(LDFLAGS)
 
 $(BUILD_DIR)/test_fep_convert: $(TEST_DIR)/test_fep_convert.c $(SRC_DIR)/fep_convert.c | $(BUILD_DIR)
 	$(CC) -std=c11 -D_FILE_OFFSET_BITS=64 -D_POSIX_C_SOURCE=200809L -DFEP_CONVERT_NO_MAIN -Wall -Wextra -Werror -O2 -g -o $@ $(TEST_DIR)/test_fep_convert.c $(SRC_DIR)/fep_convert.c
@@ -108,9 +117,9 @@ $(BUILD_DIR)/test_debug_ctl: $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o -ldl $(LDFLAGS)
 
 $(BUILD_DIR)/test_snapshot_reload: $(TEST_DIR)/test_snapshot_reload.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_snapshot_reload.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o -ldl -lm
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_snapshot_reload.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o -ldl -lm -pthread
 
-$(BUILD_DIR) $(OBJ_DIR):
+$(BUILD_DIR) $(OBJ_DIR) $(CORE_OBJ_DIR) $(TEST_OBJ_DIR):
 	mkdir -p $@
 
 test: $(TEST_BINS)

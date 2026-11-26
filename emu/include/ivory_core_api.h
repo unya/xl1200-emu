@@ -16,7 +16,13 @@
 extern "C" {
 #endif
 
-#define IVORY_CORE_ABI_VERSION 1U
+#define IVORY_CORE_ABI_VERSION 2U
+
+#if defined(__GNUC__) || defined(__clang__)
+#define IVORY_CORE_EXPORT __attribute__((visibility("default")))
+#else
+#define IVORY_CORE_EXPORT
+#endif
 
 typedef struct IvoryCoreApi {
     uint32_t    abi_version;
@@ -72,6 +78,8 @@ typedef struct IvoryCoreApi {
     void        (*merlin_warm_reset)(MerlinBoard *board);
     void        (*merlin_set_mac)(MerlinBoard *board, const uint8_t mac[6]);
     void        (*merlin_tick)(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us);
+    uint64_t    (*merlin_us_until_next_timer_irq)(const MerlinBoard *board);
+    void        (*merlin_refresh_irq_cache)(MerlinBoard *board);
     bool        (*merlin_irq_asserted)(const MerlinBoard *board);
     bool        (*merlin_high_prio_irq_asserted)(const MerlinBoard *board);
     bool        (*merlin_low_prio_irq_asserted)(const MerlinBoard *board);
@@ -125,7 +133,7 @@ typedef struct IvoryCoreApi {
 typedef const IvoryCoreApi *(*IvoryCoreGetApiFn)(void);
 
 /* Exported symbol in libivory_core.so (and static builds) */
-const IvoryCoreApi *ivory_core_get_api(void);
+IVORY_CORE_EXPORT const IvoryCoreApi *ivory_core_get_api(void);
 
 struct IvoryCoreLoader {
     void               *dl_handle;

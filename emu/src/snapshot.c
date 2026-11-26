@@ -177,6 +177,13 @@ static void checkpoint_free(IvoryCheckpoint *cp) {
  * 2. HOST-HANDLE SANITIZATION & RESTORATION                                  *
  * ========================================================================== */
 
+static void sanitize_map_cache_copy(const IvoryMapCacheEntry *src, IvoryMapCacheEntry *dst) {
+    memcpy(dst, src, (size_t)IVORY_EMU_MAP_CACHE_SIZE * sizeof(IvoryMapCacheEntry));
+    for (uint32_t i = 0U; i < IVORY_EMU_MAP_CACHE_SIZE; i++) {
+        dst[i].host_page = NULL;
+    }
+}
+
 static void sanitize_cpu_copy(const IvoryCpu *src, IvoryCpu *dst) {
     *dst = *src;
     dst->mem = NULL;
@@ -198,6 +205,10 @@ static void sanitize_board_copy(const MerlinBoard *src, MerlinBoard *dst) {
     dst->console.headless = false;
     dst->console.quit_requested = false;
     dst->console.status_bar_enabled = false;
+    dst->console.pause_toggle_requested = false;
+    dst->console.shutdown_armed = false;
+    dst->console.shutdown_arm_ms = 0U;
+    dst->console.mouse_captured = false;
 
     dst->eth.backend = ETH_BACKEND_NONE;
     dst->eth.fd = -1;
@@ -245,6 +256,14 @@ static void restore_board_preserving_handles(MerlinBoard *dst, const MerlinBoard
     bool                  saved_headless = dst->console.headless;
     bool                  saved_quit_requested = dst->console.quit_requested;
     bool                  saved_status_bar = dst->console.status_bar_enabled;
+    bool                  saved_overscan_trim = dst->console.overscan_trim;
+    bool                  saved_mouse_captured = dst->console.mouse_captured;
+    bool                  saved_shutdown_armed = dst->console.shutdown_armed;
+    uint64_t              saved_shutdown_arm_ms = dst->console.shutdown_arm_ms;
+    uint32_t              saved_view_x = dst->console.view_x;
+    uint32_t              saved_view_y = dst->console.view_y;
+    uint32_t              saved_view_w = dst->console.view_w;
+    uint32_t              saved_view_h = dst->console.view_h;
 
     EthBackendKind saved_eth_backend = dst->eth.backend;
     int            saved_eth_fd = dst->eth.fd;
@@ -279,6 +298,15 @@ static void restore_board_preserving_handles(MerlinBoard *dst, const MerlinBoard
     dst->console.headless = saved_headless;
     dst->console.quit_requested = saved_quit_requested;
     dst->console.status_bar_enabled = saved_status_bar;
+    dst->console.overscan_trim = saved_overscan_trim;
+    dst->console.mouse_captured = saved_mouse_captured;
+    dst->console.shutdown_armed = saved_shutdown_armed;
+    dst->console.shutdown_arm_ms = saved_shutdown_arm_ms;
+    dst->console.pause_toggle_requested = false;
+    dst->console.view_x = saved_view_x;
+    dst->console.view_y = saved_view_y;
+    dst->console.view_w = saved_view_w;
+    dst->console.view_h = saved_view_h;
     dst->console.vram_dirty = true;
 
     dst->eth.backend = saved_eth_backend;
@@ -576,7 +604,7 @@ IvoryStatus ivory_ckpt_take(IvoryCheckpointStore *store, const IvoryCpu *cpu,
     sanitize_cpu_copy(cpu, &cp->cpu);
     sanitize_board_copy(board, &cp->board);
     memcpy(cp->boot_comm, mem->boot_comm, sizeof(cp->boot_comm));
-    memcpy(cp->map_cache, mem->map_cache, sizeof(cp->map_cache));
+    sanitize_map_cache_copy(mem->map_cache, cp->map_cache);
     if (mem->io_sram != NULL) {
         memcpy(cp->io_sram, mem->io_sram, (size_t)MERLIN_IO_SRAM_WORDS * sizeof(IvoryWord));
     }
@@ -692,6 +720,16 @@ IvoryStatus ivory_ckpt_restore(IvoryCheckpointStore *store, uint32_t id,
                 }
             }
         }
+    }
+
+    if (api != NULL && api->ivory_mem_invalidate_map_cache != NULL) {
+        api->ivory_mem_invalidate_map_cache(mem);
+    } else {
+        memset(mem->map_cache, 0, sizeof(mem->map_cache));
+        mem->map_epoch++;
+    }
+    if (api != NULL && api->merlin_refresh_irq_cache != NULL) {
+        api->merlin_refresh_irq_cache(board);
     }
 
     if (api != NULL && api->ivory_mem_watch_clear_hit != NULL) {
@@ -1371,21 +1409,25 @@ IvoryStatus ivory_snap_save_file(const char *path, const IvoryCpu *cpu,
     /* Sanitized CPU & MerlinBoard (no dangling host pointers) */
     IvoryCpu *cpu_san = (IvoryCpu *)malloc(sizeof(IvoryCpu));
     MerlinBoard *board_san = (MerlinBoard *)malloc(sizeof(MerlinBoard));
-    if (cpu_san == NULL || board_san == NULL) {
+    IvoryMapCacheEntry *mc_san = (IvoryMapCacheEntry *)malloc(sizeof(mem->map_cache));
+    if (cpu_san == NULL || board_san == NULL || mc_san == NULL) {
         free(cpu_san);
         free(board_san);
+        free(mc_san);
         free(sb.data);
         return IVORY_ERR_OOM;
     }
     sanitize_cpu_copy(cpu, cpu_san);
     sanitize_board_copy(board, board_san);
+    sanitize_map_cache_copy(mem->map_cache, mc_san);
 
     ok = snap_buf_write_bytes(&sb, cpu_san, sizeof(IvoryCpu)) &&
          snap_buf_write_bytes(&sb, board_san, sizeof(MerlinBoard)) &&
          snap_buf_write_bytes(&sb, mem->boot_comm, sizeof(mem->boot_comm)) &&
-         snap_buf_write_bytes(&sb, mem->map_cache, sizeof(mem->map_cache));
+         snap_buf_write_bytes(&sb, mc_san, sizeof(mem->map_cache));
     free(cpu_san);
     free(board_san);
+    free(mc_san);
     if (!ok) {
         free(sb.data);
         return IVORY_ERR_OOM;
@@ -1751,6 +1793,16 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
             }
         }
         free(blocks);
+    }
+
+    if (api != NULL && api->ivory_mem_invalidate_map_cache != NULL) {
+        api->ivory_mem_invalidate_map_cache(mem);
+    } else {
+        memset(mem->map_cache, 0, sizeof(mem->map_cache));
+        mem->map_epoch++;
+    }
+    if (api != NULL && api->merlin_refresh_irq_cache != NULL) {
+        api->merlin_refresh_irq_cache(board);
     }
 
     if (api != NULL && api->ivory_mem_watch_clear_hit != NULL) {

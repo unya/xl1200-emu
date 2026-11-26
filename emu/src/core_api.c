@@ -54,6 +54,8 @@ static const IvoryCoreApi k_ivory_core_api = {
     .merlin_warm_reset             = merlin_warm_reset,
     .merlin_set_mac                = merlin_set_mac,
     .merlin_tick                   = merlin_tick,
+    .merlin_us_until_next_timer_irq = merlin_us_until_next_timer_irq,
+    .merlin_refresh_irq_cache      = merlin_refresh_irq_cache,
     .merlin_irq_asserted           = merlin_irq_asserted,
     .merlin_high_prio_irq_asserted = merlin_high_prio_irq_asserted,
     .merlin_low_prio_irq_asserted  = merlin_low_prio_irq_asserted,
@@ -92,6 +94,6 @@ static const IvoryCoreApi k_ivory_core_api = {
     .eth_82586_irq_pending = eth_82586_irq_pending
 };
 
-const IvoryCoreApi *ivory_core_get_api(void) {
+IVORY_CORE_EXPORT const IvoryCoreApi *ivory_core_get_api(void) {
     return &k_ivory_core_api;
 }

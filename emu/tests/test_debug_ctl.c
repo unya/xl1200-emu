@@ -615,39 +615,37 @@ int main(void) {
                     "clock deterministic did not restore deterministic mode");
     }
 
-    /* 19c. Mouse sync (mouse_pos / mouse_abs) and Y4M video recording (record start/status/stop) */
+    /* 19c. Hardware idle-yield control & Y4M video recording (default 1084x840 overscan trim) */
     {
         char y4m_path[128];
         snprintf(y4m_path, sizeof(y4m_path), "/tmp/test_ivory_dbg_%ld.y4m", (long)getpid());
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "mouse_pos", resp, sizeof(resp)),
-                    "mouse_pos failed");
-        ASSERT_TRUE(strstr(resp, "OK valid=false ") != NULL &&
-                    strstr(resp, "guest=(0,0) ") != NULL &&
-                    strstr(resp, "pending=false ") != NULL,
-                    "unexpected initial mouse_pos reply");
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "idle-yield status", resp, sizeof(resp)),
+                    "idle-yield status failed");
+        ASSERT_TRUE(strstr(resp, "OK idle-yield enabled=on count=0 us=0") != NULL,
+                    "unexpected initial idle-yield status reply");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "mouse_abs 512 384", resp, sizeof(resp)),
-                    "mouse_abs failed");
-        ASSERT_TRUE(strstr(resp, "OK mouse_abs target=(512,384) pending=true") != NULL &&
-                    srv.mouse_sync.pending && srv.mouse_sync.target_x == 512 &&
-                    srv.mouse_sync.target_y == 384,
-                    "mouse_abs did not set pending target");
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "idle-yield off", resp, sizeof(resp)),
+                    "idle-yield off failed");
+        ASSERT_TRUE(strstr(resp, "OK idle-yield enabled=off") != NULL && !srv.idle_yield_enabled,
+                    "idle-yield off did not disable");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "mouse_pos", resp, sizeof(resp)),
-                    "mouse_pos after mouse_abs failed");
-        ASSERT_TRUE(strstr(resp, "target=(512,384) pending=true") != NULL,
-                    "mouse_pos did not reflect target");
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "idle-yield on", resp, sizeof(resp)),
+                    "idle-yield on failed");
+        ASSERT_TRUE(strstr(resp, "OK idle-yield enabled=on") != NULL && srv.idle_yield_enabled,
+                    "idle-yield on did not enable");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "mouse_abs 100 200 1", resp, sizeof(resp)),
-                    "mouse_abs with buttons failed");
-        ASSERT_TRUE(strstr(resp, "OK mouse_abs target=(100,200) pending=true") != NULL &&
-                    srv.mouse_sync.pending_btn_valid && srv.mouse_sync.pending_buttons == 1U,
-                    "mouse_abs did not latch pending buttons");
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "idle-yield bogus", resp, sizeof(resp)),
+                    "idle-yield bogus failed");
+        ASSERT_TRUE(strstr(resp, "ERR idle-yield") != NULL, "expected ERR for invalid idle-yield");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "mouse_abs bad", resp, sizeof(resp)),
-                    "mouse_abs bad failed");
-        ASSERT_TRUE(strstr(resp, "ERR mouse_abs") != NULL, "expected ERR for invalid mouse_abs");
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "hw", resp, sizeof(resp)),
+                    "hw idle-yield check failed");
+        ASSERT_TRUE(strstr(resp, "run_light=") != NULL &&
+                    strstr(resp, "irq_cached=") != NULL &&
+                    strstr(resp, "idle_yield=on") != NULL &&
+                    strstr(resp, "mlock=off") != NULL,
+                    "hw missing Wave 11 merlin/idle_yield/mlock fields");
 
         ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "record status", resp, sizeof(resp)),
                     "record status (inactive) failed");
@@ -658,7 +656,7 @@ int main(void) {
         ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, cmd_buf, resp, sizeof(resp)),
                     "record start failed");
         ASSERT_TRUE(strstr(resp, "OK record start ") != NULL &&
-                    strstr(resp, "fps=10 size=1152x924 frames=1") != NULL &&
+                    strstr(resp, "fps=10 size=1084x840 frames=1") != NULL &&
                     srv.video_rec.active,
                     "record start unexpected reply");
 
@@ -681,7 +679,7 @@ int main(void) {
         ASSERT_TRUE(fread(yhdr, 1U, 45U, yfp) == 45U, "short y4m header");
         fclose(yfp);
         unlink(y4m_path);
-        ASSERT_TRUE(strncmp(yhdr, "YUV4MPEG2 W1152 H924 F10:1 Ip A1:1 C420mpeg2\n", 45U) == 0,
+        ASSERT_TRUE(strncmp(yhdr, "YUV4MPEG2 W1084 H840 F10:1 Ip A1:1 C420mpeg2\n", 45U) == 0,
                     "unexpected YUV4MPEG2 header from debug_ctl record");
     }
 

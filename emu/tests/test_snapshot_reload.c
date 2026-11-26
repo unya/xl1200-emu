@@ -21,6 +21,13 @@
  * HELPERS                                                                    *
  * ========================================================================== */
 
+static void *alloc_page_aligned(size_t size) {
+    void *ptr = NULL;
+    assert(posix_memalign(&ptr, 4096U, size) == 0 && ptr != NULL);
+    memset(ptr, 0, size);
+    return ptr;
+}
+
 static const char *resolve_core_so_path(void) {
     static const char *const candidates[] = {
         "emu/build/libivory_core.so",
@@ -119,9 +126,9 @@ static void create_temp_base_disk(const char *path, uint32_t num_sectors, uint32
  * ========================================================================== */
 
 static void test_cow_dirty_page_sharing(const IvoryCoreApi *api) {
-    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
-    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
-    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
     IvoryCheckpointStore store;
     assert(board != NULL && mem != NULL && cpu != NULL);
 
@@ -215,9 +222,9 @@ static void test_cow_dirty_page_sharing(const IvoryCoreApi *api) {
  * ========================================================================== */
 
 static void test_circular_eviction_and_pinning(const IvoryCoreApi *api) {
-    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
-    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
-    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
     IvoryCheckpointStore store;
     assert(board != NULL && mem != NULL && cpu != NULL);
 
@@ -290,9 +297,9 @@ static void test_circular_eviction_and_pinning(const IvoryCoreApi *api) {
  * ========================================================================== */
 
 static void test_ttl_age_purge(const IvoryCoreApi *api) {
-    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
-    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
-    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
     IvoryCheckpointStore store;
     assert(board != NULL && mem != NULL && cpu != NULL);
 
@@ -355,9 +362,9 @@ static void test_rewind_scsi_overlay_and_host_handles(const IvoryCoreApi *api) {
     snprintf(disk_path, sizeof(disk_path), "/tmp/test_snap_disk_%ld.img", (long)getpid());
     create_temp_base_disk(disk_path, 4U, 1280U);
 
-    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
-    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
-    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
     IvoryCheckpointStore store;
     assert(board != NULL && mem != NULL && cpu != NULL);
 
@@ -479,9 +486,9 @@ static void test_rewind_scsi_overlay_and_host_handles(const IvoryCoreApi *api) {
  * ========================================================================== */
 
 static void test_deterministic_input_log_and_replay(const IvoryCoreApi *api) {
-    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
-    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
-    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
     IvoryCheckpointStore store;
     assert(board != NULL && mem != NULL && cpu != NULL);
 
@@ -605,9 +612,9 @@ static void test_deterministic_input_log_and_replay(const IvoryCoreApi *api) {
  * ========================================================================== */
 
 static void test_pma_and_vma_watchpoints(const IvoryCoreApi *api) {
-    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
-    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
-    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
     assert(board != NULL && mem != NULL && cpu != NULL);
 
     api->merlin_init(board, true);
@@ -686,9 +693,9 @@ static void test_snap_file_save_load_and_corruption(const IvoryCoreApi *api) {
     snprintf(bad_path, sizeof(bad_path), "/tmp/test_snap_reload_bad_%ld.snap", pid);
     create_temp_base_disk(disk_path, 4U, 1280U);
 
-    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
-    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
-    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
     IvoryCheckpointStore store;
     assert(board != NULL && mem != NULL && cpu != NULL);
 
@@ -830,9 +837,9 @@ static void test_dlopen_hot_reload(const char *so_path) {
     assert(loader.api->board_size == sizeof(MerlinBoard));
     assert(loader.reload_count == 0U);
 
-    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
-    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
-    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
     assert(board != NULL && mem != NULL && cpu != NULL);
 
     loader.api->merlin_init(board, true);

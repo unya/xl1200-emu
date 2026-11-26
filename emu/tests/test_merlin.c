@@ -23,12 +23,15 @@
 #define MERLIN_TEST_WEAK
 #endif
 
+static uint32_t g_console_dma_calls = 0U;
+
 MERLIN_TEST_WEAK void console_hw_init(Xl1200Console *con, bool headless) {
     memset(con, 0, sizeof(*con));
     con->width = XL1200_CONSOLE_WIDTH;
     con->height = XL1200_CONSOLE_HEIGHT;
     con->words_per_line = XL1200_CONSOLE_WORDS_PER_LINE;
     con->headless = headless;
+    con->dmac_mask = 0x0FU;
 }
 
 MERLIN_TEST_WEAK void console_hw_reset(Xl1200Console *con) {
@@ -38,6 +41,7 @@ MERLIN_TEST_WEAK void console_hw_reset(Xl1200Console *con) {
     con->video_8158_ctrl = 0U;
     con->video_8158_idx = 0U;
     con->serial_ctrl = 0U;
+    con->dmac_mask = 0x0FU;
     con->irq_pending = false;
 }
 
@@ -83,6 +87,7 @@ MERLIN_TEST_WEAK void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_s
     (void)con;
     (void)io_sram;
     (void)io_sram_words;
+    g_console_dma_calls++;
 }
 
 MERLIN_TEST_WEAK void eth_82586_init(Eth82586 *eth, const uint8_t mac_addr[6]) {
@@ -2014,6 +2019,196 @@ static void test_merlin_cache_control(void) {
     printf("PASS: test_merlin_cache_control\n");
 }
 
+static void test_dma_fastpath_irq_cache_and_idle_helpers(void) {
+    MerlinBoard board;
+    merlin_init(&board, true);
+
+    static IvoryWord fake_io_sram[MERLIN_IO_SRAM_WORDS];
+    memset(fake_io_sram, 0, sizeof(fake_io_sram));
+    board.io_sram = fake_io_sram;
+
+    IvoryWord w = {0};
+
+    /* 1. Initial state */
+    assert(board.dma_service_pending == 0U);
+    assert(board.run_light_seen_active == false);
+    assert(board.irq_active_cached == 0U);
+    assert(board.mmio_activity_count == 0U);
+    assert(merlin_us_until_next_timer_irq(NULL) == 0U);
+    assert(merlin_us_until_next_timer_irq(&board) == UINT64_MAX);
+
+    /* 2. Hardware run-light tracking (0x0A000000 U1 bit 0x02 ONLY; ignore U0 heartbeat 0x01 and RUN 0x04) */
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x04U)) == IVORY_OK);
+    assert(board.run_light_seen_active == false);
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x05U)) == IVORY_OK);
+    assert(board.run_light_seen_active == false);
+    /* Bit 1 (U1, 0x02) latches run_light_seen_active */
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x02U)) == IVORY_OK);
+    assert(board.run_light_seen_active == true);
+    /* Turning bit 1 back off (0x00 / 0x04 / 0x05) must NOT clear run_light_seen_active */
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x00U)) == IVORY_OK);
+    assert(board.run_light_seen_active == true);
+    merlin_warm_reset(&board);
+    assert(board.run_light_seen_active == false);
+
+    /* 3. Event-driven DMA & MMIO activity tracking */
+    board.io_sram = fake_io_sram;
+    g_console_dma_calls = 0U;
+    merlin_service_dma(&board, NULL);
+    assert(g_console_dma_calls == 0U);
+
+    /* Console MMIO write sets pending bit 0x01 and increments mmio_activity_count */
+    assert(merlin_io_write(&board, MERLIN_DUSCC_WRITE_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x41U)) == IVORY_OK);
+    assert((board.dma_service_pending & 0x01U) != 0U);
+    assert(board.mmio_activity_count == 1U);
+
+    /* With all DMAC channels masked, one merlin_service_dma services & clears bit 0x01 */
+    merlin_service_dma(&board, NULL);
+    assert(g_console_dma_calls == 1U);
+    assert((board.dma_service_pending & 0x01U) == 0U);
+    merlin_service_dma(&board, NULL);
+    assert(g_console_dma_calls == 1U);
+
+    /* Unmasked TX channel (Ch.1) keeps bit 0x01 set until masked again */
+    board.console.dmac_mask = 0x0DU;
+    assert(merlin_io_write(&board, MERLIN_SERIAL_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xCCU)) == IVORY_OK);
+    assert((board.dma_service_pending & 0x01U) != 0U);
+    assert(board.mmio_activity_count == 2U);
+    merlin_service_dma(&board, NULL);
+    assert(g_console_dma_calls == 2U);
+    assert((board.dma_service_pending & 0x01U) != 0U);
+    board.console.dmac_mask = 0x0FU;
+    merlin_service_dma(&board, NULL);
+    assert(g_console_dma_calls == 3U);
+    assert((board.dma_service_pending & 0x01U) == 0U);
+
+    /* Unmasked RX channel (Ch.0) with queued RX bytes keeps bit 0x01 set until drained */
+    board.console.dmac_mask = 0x0EU;
+    board.console.rx_head = 1U;
+    board.console.rx_tail = 0U;
+    assert(merlin_io_write(&board, MERLIN_VIDEO_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x02U)) == IVORY_OK);
+    assert(board.mmio_activity_count == 3U);
+    merlin_service_dma(&board, NULL);
+    assert((board.dma_service_pending & 0x01U) != 0U);
+    board.console.rx_tail = 1U;
+    merlin_service_dma(&board, NULL);
+    assert((board.dma_service_pending & 0x01U) == 0U);
+
+    /* Ethernet ctrl MMIO write increments mmio_activity_count */
+    assert(merlin_io_write(&board, MERLIN_IO0_ID_ROM_BASE_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xAAE0U)) == IVORY_OK);
+    assert(board.mmio_activity_count == 4U);
+
+    /* SCSI MMIO write/read sets bit 0x02 when pending_disconnect or dma_pending is active */
+    board.scsi.pending_disconnect = true;
+    board.scsi.aux_status = 0U; /* WD_AUX_INT clear -> service_dma will post disconnect */
+    assert(merlin_io_read(&board, MERLIN_SCSI_CTRL_PMA, &w) == IVORY_OK);
+    assert((board.dma_service_pending & 0x02U) != 0U);
+    merlin_service_dma(&board, NULL);
+    assert(board.scsi.pending_disconnect == false);
+    assert((board.dma_service_pending & 0x02U) == 0U);
+    /* SCSI write increments mmio_activity_count */
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x00U)) == IVORY_OK);
+    assert(board.mmio_activity_count == 5U);
+
+    /* 4. Cached IRQ mask (irq_active_cached) */
+    merlin_reset(&board);
+    board.io_sram = fake_io_sram;
+    assert(board.irq_active_cached == 0U);
+    /* Enable timer0 (bit 0) + timer1&2 (bit 1) + SCSI (bit 8) */
+    const uint32_t irq_mask = 0x00000103U;
+    assert(merlin_io_write(&board, MERLIN_IRQ_REG_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, irq_mask)) == IVORY_OK);
+    assert(board.irq_active_cached == 0U);
+
+    /* External SCSI IRQ refresh via merlin_refresh_irq_cache */
+    board.scsi.irq_pending = true;
+    merlin_refresh_irq_cache(&board);
+    assert(board.irq_active_cached == 0x00000100U);
+    assert(merlin_high_prio_irq_asserted(&board));
+    board.scsi.irq_pending = false;
+    merlin_refresh_irq_cache(&board);
+    assert(board.irq_active_cached == 0U);
+
+    /* 5. merlin_us_until_next_timer_irq across Counter 2, Cascaded 1+0, and C-Bus interval timer */
+    /* Arm Counter 2 (10 MHz, mode 2, LSB+MSB) with count = 101 -> ceil(101/10) = 11 us */
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB4U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 2U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 101U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 2U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    assert(merlin_us_until_next_timer_irq(&board) == 11U);
+
+    /* Disarm Counter 2 via gate=false -> UINT64_MAX */
+    board.pit.ch[2].gate = false;
+    assert(merlin_us_until_next_timer_irq(&board) == UINT64_MAX);
+    board.pit.ch[2].gate = true;
+
+    /* Count = 1 -> min 1 us */
+    board.pit.ch[2].count = 1U;
+    assert(merlin_us_until_next_timer_irq(&board) == 1U);
+
+    /* Reset timers and test cascaded Counter 1 (1 MHz, reload 1000) -> Counter 0 (count 16) = 16000 us */
+    merlin_reset(&board);
+    board.io_sram = fake_io_sram;
+    assert(merlin_io_write(&board, MERLIN_IRQ_REG_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x03U)) == IVORY_OK);
+    /* Counter 1 mode 2, LSB+MSB, reload = 1000 (0x03E8) */
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x74U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 1U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xE8U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 1U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x03U)) == IVORY_OK);
+    /* Counter 0 mode 0, LSB+MSB, count = 16 */
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 3U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x30U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 0U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 16U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_TIMER_BASE_PMA + 0U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    assert(merlin_us_until_next_timer_irq(&board) == 16000U);
+
+    /* Add C-Bus interval timer (count = 250, ctrl = 1) -> min(16000, 250) = 250 us */
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA + 1U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 250U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA + 2U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U)) == IVORY_OK);
+    assert(merlin_us_until_next_timer_irq(&board) == 250U);
+
+    /* Disable C-Bus interval timer -> back to 16000 us */
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA + 2U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    assert(merlin_us_until_next_timer_irq(&board) == 16000U);
+
+    /* Tick 15999 us -> 1 us remaining, no IRQ yet */
+    merlin_tick(&board, NULL, 15999U);
+    assert(board.irq_active_cached == 0U);
+    assert(merlin_us_until_next_timer_irq(&board) == 1U);
+
+    /* Tick 1 more us -> timer1&2 fires, cached IRQ updated, remaining == 0 */
+    merlin_tick(&board, NULL, 1U);
+    assert(board.irq_active_cached == 0x02U);
+    assert(merlin_low_prio_irq_asserted(&board));
+    assert(merlin_us_until_next_timer_irq(&board) == 0U);
+
+    /* Ack timer IRQ via 0x0A00000D -> clears irq_active_cached immediately */
+    assert(merlin_io_write(&board, MERLIN_LEDS_PMA + 0xDU,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    assert(board.irq_active_cached == 0U);
+
+    printf("PASS: test_dma_fastpath_irq_cache_and_idle_helpers\n");
+}
+
 int main(void) {
     test_nvram_and_tod();
     test_timers_and_irq_aggregation();
@@ -2023,6 +2218,7 @@ int main(void) {
     test_scsi_tape_simh_and_multi_device();
     test_scsi_overlay_export_import();
     test_merlin_cache_control();
+    test_dma_fastpath_irq_cache_and_idle_helpers();
     printf("ALL MERLIN TESTS PASSED\n");
     return 0;
 }

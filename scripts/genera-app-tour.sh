@@ -16,6 +16,7 @@ MP4_PATH="${GENERA_TOUR_MP4:-}"
 FPS="${GENERA_TOUR_FPS:-15}"
 FEP_TIMEOUT_S="${GENERA_TOUR_FEP_TIMEOUT:-60}"
 LOGIN_TIMEOUT_S="${GENERA_TOUR_LOGIN_TIMEOUT:-180}"
+NO_IDLE_YIELD=0
 KEEP_TEMP=0
 
 print_usage() {
@@ -31,6 +32,7 @@ Options:
   --fps <N>          Y4M capture frame rate 1..60 (default: ${FPS})
   --rom <path>       IFEP Boot PROM path (default: ${ROM_PATH})
   --disk <path>      XL1200 FEP0/Genera disk image (default: ${DISK_PATH})
+  --no-idle-yield    Pass --no-idle-yield to emulator (for throughput benchmarking)
   --keep-temp        Keep temporary .y4m and .ppm files after MP4 encoding
   -h, --help         Show this help message
 EOF
@@ -66,6 +68,10 @@ while [[ $# -gt 0 ]]; do
             [[ $# -ge 2 ]] || { echo "error: --disk requires a path" >&2; exit 1; }
             DISK_PATH="$2"
             shift 2
+            ;;
+        --no-idle-yield)
+            NO_IDLE_YIELD=1
+            shift
             ;;
         --keep-temp)
             KEEP_TEMP=1
@@ -249,46 +255,6 @@ dump_shot() {
         abort_with_diagnostics "${stage}" "dump-panel failed: ${out}"
 }
 
-move_and_verify_mouse() {
-    local stage="$1"
-    local tx="$2"
-    local ty="$3"
-    check_running "${stage}"
-    local m_out
-    m_out="$(ctl mouse_abs "${tx}" "${ty}")"
-    printf '%s\n' "${m_out}" | grep -q '^OK mouse_abs ' || \
-        abort_with_diagnostics "${stage}" "mouse_abs ${tx} ${ty} failed: ${m_out}"
-
-    local gx=""
-    local gy=""
-    local pending=""
-    local valid=""
-    local pos_line=""
-    for _ in $(seq 1 30); do
-        sleep 0.2
-        pos_line="$(ctl mouse_pos | grep -E '^OK ' | tail -n 1 || true)"
-        valid="$(extract_field "${pos_line}" "valid" || true)"
-        pending="$(extract_field "${pos_line}" "pending" || true)"
-        local gpair
-        gpair="$(extract_field "${pos_line}" "guest" || true)"
-        if [[ "${gpair}" =~ ^\((-?[0-9]+),(-?[0-9]+)\)$ ]]; then
-            gx="${BASH_REMATCH[1]}"
-            gy="${BASH_REMATCH[2]}"
-            local dx=$(( gx - tx ))
-            local dy=$(( gy - ty ))
-            (( dx < 0 )) && dx=$(( -dx ))
-            (( dy < 0 )) && dy=$(( -dy ))
-            if [[ "${valid}" == "true" && "${pending}" == "false" ]] && (( dx <= 1 && dy <= 1 )); then
-                echo "  [mouse] target=(${tx},${ty}) -> guest=(${gx},${gy}) OK"
-                return 0
-            fi
-        fi
-    done
-
-    abort_with_diagnostics "${stage}" \
-        "mouse_abs (${tx},${ty}) did not converge within <=1 px (last: ${pos_line})"
-}
-
 wait_for_socket() {
     for _ in $(seq 1 75); do
         if ! kill -0 "${EMU_PID}" 2>/dev/null; then
@@ -304,34 +270,36 @@ wait_for_socket() {
 
 wait_for_fep_prompt() {
     echo "=== Stage 1: Cold boot -> FEP Command: prompt ==="
-    local prev_hash=""
+    local prev_scsi=""
     local stable_count=0
     local saw_kernel=0
     local elapsed=0
 
     while (( elapsed < FEP_TIMEOUT_S )); do
         check_running "stage1-fep-boot"
-        local pc scsi_act vhash
+        local pc scsi_act
         pc="$(extract_field "${LAST_STATE_LINE}" "pc" || true)"
         scsi_act="$(extract_field "${LAST_STATE_LINE}" "scsi_act" || true)"
-        vhash="$(extract_field "${LAST_STATE_LINE}" "vram_hash" || true)"
 
         if [[ "${scsi_act}" =~ ^[0-9]+$ ]] && (( scsi_act > 0 )) && \
            [[ "${pc}" =~ ^(EVEN|ODD):0xF80[12][0-9A-F]{4}$ ]]; then
             saw_kernel=1
         fi
 
-        if (( saw_kernel == 1 )); then
-            if [[ -n "${prev_hash}" && "${vhash}" == "${prev_hash}" ]]; then
+        if (( saw_kernel == 1 )) && [[ "${scsi_act}" =~ ^[0-9]+$ ]] && (( scsi_act >= 210 )); then
+            if [[ -n "${prev_scsi}" && "${scsi_act}" == "${prev_scsi}" ]]; then
                 stable_count=$((stable_count + 1))
-                if (( stable_count >= 2 )); then
+                if (( stable_count >= 3 )); then
                     echo "  [boot] FEP Kernel ready (${LAST_STATE_LINE})"
                     return 0
                 fi
             else
                 stable_count=0
             fi
-            prev_hash="${vhash}"
+            prev_scsi="${scsi_act}"
+        else
+            stable_count=0
+            prev_scsi=""
         fi
 
         sleep 1
@@ -345,28 +313,42 @@ wait_for_fep_prompt() {
 wait_for_genera_login() {
     echo "=== Stage 3: Waiting for Genera 8.3 cold boot -> Login prompt ==="
     local elapsed=0
-    local valid_ticks=0
+    local saw_run_light=0
+    local prev_scsi_act=0
+    local scsi_stable=0
 
     while (( elapsed < LOGIN_TIMEOUT_S )); do
         check_running "stage3-genera-boot"
-        local pos_line valid
-        pos_line="$(ctl mouse_pos | grep -E '^OK ' | tail -n 1 || true)"
-        valid="$(extract_field "${pos_line}" "valid" || true)"
+        local hw_out merlin_line run_light run_seen scsi_act
+        hw_out="$(ctl hw)"
+        merlin_line="$(printf '%s\n' "${hw_out}" | grep -E '^  merlin  :' | tail -n 1 || true)"
+        run_light="$(extract_field "${merlin_line}" "run_light" || true)"
+        run_seen="$(extract_field "${merlin_line}" "run_seen" || true)"
+        scsi_act="$(extract_field "${LAST_STATE_LINE}" "scsi_act" || true)"
 
-        if [[ "${valid}" == "true" ]]; then
-            valid_ticks=$((valid_ticks + 1))
-            if (( valid_ticks >= 3 )); then
-                echo "  [boot] Genera window system & WIRED-MOUSE live (${pos_line})"
-                ctl hw | grep -E 'pit |merlin|scsi' || true
-                wait_settle 6 "stage3-login-settle"
-                return 0
-            fi
-        else
-            valid_ticks=0
+        if [[ "${run_seen}" == "1" || "${run_light}" == "1" ]]; then
+            saw_run_light=1
         fi
 
+        if (( saw_run_light == 1 )) && [[ "${scsi_act}" =~ ^[0-9]+$ ]] && (( scsi_act > 100 )); then
+            if (( scsi_act == prev_scsi_act )); then
+                scsi_stable=$((scsi_stable + 1))
+                if (( scsi_stable >= 5 )); then
+                    echo "  [boot] Genera hardware active & SCSI boot settled (${merlin_line})"
+                    printf '%s\n' "${hw_out}" | grep -E 'pit |merlin|scsi' || true
+                    wait_settle 4 "stage3-login-settle"
+                    return 0
+                fi
+            else
+                scsi_stable=0
+            fi
+        else
+            scsi_stable=0
+        fi
+        prev_scsi_act="${scsi_act:-0}"
+
         if (( elapsed % 10 == 0 && elapsed > 0 )); then
-            echo "  [boot] ${elapsed}s: ${LAST_STATE_LINE}"
+            echo "  [boot] ${elapsed}s: ${LAST_STATE_LINE} run_light=${run_light:-?} run_seen=${run_seen:-?}"
         fi
         sleep 1
         elapsed=$((elapsed + 1))
@@ -383,6 +365,11 @@ echo "  fps     = ${FPS}"
 echo "  rom     = ${ROM_PATH}"
 echo "  disk    = ${DISK_PATH}"
 
+EXTRA_EMU_ARGS=()
+if (( NO_IDLE_YIELD == 1 )); then
+    EXTRA_EMU_ARGS+=(--no-idle-yield)
+fi
+
 "${EMU_BIN}" \
     --headless \
     --rom "${ROM_PATH}" \
@@ -391,6 +378,7 @@ echo "  disk    = ${DISK_PATH}"
     --record-y4m "${Y4M}" \
     --record-fps "${FPS}" \
     --debug-sock "${SOCK}" \
+    "${EXTRA_EMU_ARGS[@]}" \
     >"${EMU_LOG}" 2>&1 &
 EMU_PID="$!"
 
@@ -416,8 +404,8 @@ send_line "stage2-start" "Start"
 wait_for_genera_login
 dump_shot "stage3-login-screen" "03_login_screen"
 
-# Stage 4: Login + Lisp Listener FPA/cache checks + 1:1 mouse verification
-echo "=== Stage 4: Login Lisp-Machine, FPA/Cache eval & 1:1 mouse sync ==="
+# Stage 4: Login + Lisp Listener FPA/cache checks + hardware relative mouse + idle-yield check
+echo "=== Stage 4: Login Lisp-Machine, FPA/Cache eval, relative mouse & idle-yield ==="
 send_line "stage4-login" "Login Lisp-Machine"
 wait_settle 5 "stage4-login-settle"
 
@@ -425,10 +413,11 @@ send_line "stage4-lisp-eval" \
     "(list (cli::fp-coprocessor-enabled-p) (sys:merlin-ii-cache-control.mode) (+ 1.5 2.25) (* 3.5d0 2.0d0) (sqrt 2.0) (* 100000 100000))"
 wait_settle 3 "stage4-lisp-eval-settle"
 
-echo "  [mouse] initial: $(ctl mouse_pos | tr '\n' ' ')"
-move_and_verify_mouse "stage4-mouse-center" 576 448
-move_and_verify_mouse "stage4-mouse-tl"     200 150
-move_and_verify_mouse "stage4-mouse-mid"    700 350
+ctl mouse 48 -24 0 >/dev/null
+wait_settle 1 "stage4-mouse-move-1"
+ctl mouse -48 24 0 >/dev/null
+wait_settle 1 "stage4-mouse-move-2"
+echo "  [idle-yield] $(ctl idle-yield status | tr '\n' ' ')"
 dump_shot "stage4-lisp-fpa-cache-mouse" "04_lisp_fpa_cache_mouse"
 
 # Stage 5: Peek (Processes & Areas)

@@ -448,8 +448,18 @@ if [[ ! -f "${TMP_PANEL}" ]]; then
     fail_with_output "Check 6" "dump-panel did not create ${TMP_PANEL}" "${OUT6_DUMP}"
 fi
 PPM_HDR="$(head -n 2 "${TMP_PANEL}" | tr '\n' ' ')"
-if [[ "${PPM_HDR}" != "P6 1152 924 "* ]]; then
-    fail_with_output "Check 6" "unexpected PPM header '${PPM_HDR}' (expected 'P6 1152 924 ')" "${OUT6_DUMP}"
+if [[ "${PPM_HDR}" != "P6 1084 840 "* ]]; then
+    fail_with_output "Check 6" "unexpected PPM header '${PPM_HDR}' (expected 'P6 1084 840 ')" "${OUT6_DUMP}"
+fi
+
+# Verify --overscan full produces full 1152x924 composite panel PPM
+TMP_PANEL_FULL="/tmp/e2e_xl1200_panel_full_$$.ppm"
+"${EMU_BIN}" ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} --rom "${ROM_PATH}" \
+    --overscan full --steps 1 --dump-panel-ppm "${TMP_PANEL_FULL}" >/dev/null 2>&1
+PPM_FULL_HDR="$(head -n 2 "${TMP_PANEL_FULL}" | tr '\n' ' ')"
+rm -f "${TMP_PANEL_FULL}"
+if [[ "${PPM_FULL_HDR}" != "P6 1152 924 "* ]]; then
+    fail_with_output "Check 6" "unexpected --overscan full PPM header '${PPM_FULL_HDR}' (expected 'P6 1152 924 ')" "${OUT6_DUMP}"
 fi
 
 OUT6_RESET="$("${CTL_BIN}" --sock "${DBG_SOCK}" reset)"

@@ -167,9 +167,10 @@ static bool validate_core_api(const IvoryCoreApi *api, char *err_buf, size_t err
     if (!api->ivory_mem_init || !api->ivory_mem_destroy || !api->ivory_mem_peek_pma ||
         !api->ivory_mem_peek_vma || !api->ivory_cpu_init || !api->ivory_cpu_reset ||
         !api->ivory_cpu_step || !api->ivory_cpu_run || !api->merlin_init ||
-        !api->merlin_tick || !api->console_hw_push_key || !api->console_hw_push_mouse ||
-        !api->scsi_wd33c93_export_overlay || !api->scsi_wd33c93_import_overlay ||
-        !api->eth_82586_close) {
+        !api->merlin_tick || !api->merlin_us_until_next_timer_irq ||
+        !api->merlin_refresh_irq_cache || !api->console_hw_push_key ||
+        !api->console_hw_push_mouse || !api->scsi_wd33c93_export_overlay ||
+        !api->scsi_wd33c93_import_overlay || !api->eth_82586_close) {
         set_err(err_buf, err_cap, "IvoryCoreApi missing required function pointers");
         return false;
     }

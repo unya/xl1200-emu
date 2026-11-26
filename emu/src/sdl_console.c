@@ -1,7 +1,10 @@
+#define _POSIX_C_SOURCE 200809L
+
 /*
- * sdl_console.c — SDL3 1152x896 Monochrome Display, Authentic XL1200 Status
- *                 LED Strip (Panel NMI/RST Buttons + Live Ethernet & SCSI LEDs),
- *                 and Input Frontend
+ * sdl_console.c — SDL3 Resizable Letterbox Display (Overscan Trim / Full),
+ *                 Authentic XL1200 Status LED Strip (NMI/RST/PAUSE/OFF + Live
+ *                 Ethernet & SCSI LEDs + Mouse Capture Badge), Hardware Mouse
+ *                 Capture, and Async YUV4MPEG2 (.y4m) Video Recorder
  *
  * Clean-room implementation derived from:
  *   - emu/include/{ivory_hw.h, ivory_emu.h}
@@ -11,18 +14,13 @@
  *   - genera-original/sys.sct/sys/console.lisp (*symbolics-keyboard-mapping*)
  */
 
-#include "ivory_core_api.h"
 #include "ivory_emu.h"
 
 #include <SDL3/SDL.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(__GNUC__) || defined(__clang__)
-extern void ivory_ckpt_record_mouse(IvoryCheckpointStore *store, uint64_t instr_count,
-                                    int32_t dx, int32_t dy, uint8_t buttons) __attribute__((weak));
-#endif
 
 #define SLB_PKT_KEY_DOWN    0xC000U
 #define SLB_PKT_KEY_UP      0xD000U
@@ -83,32 +81,124 @@ extern void ivory_ckpt_record_mouse(IvoryCheckpointStore *store, uint64_t instr_
 #define PANEL_BTN_NMI_X         94
 #define PANEL_BTN_RST_X         128
 #define PANEL_BTN_W             29
+#define PANEL_BTN_PAUSE_X       674
+#define PANEL_BTN_PAUSE_W       48
+#define PANEL_BTN_OFF_X         728
+#define PANEL_BTN_OFF_W         44
 #define PANEL_BTN_Y_OFF         6
 #define PANEL_BTN_H             17
 
+#define SHUTDOWN_ARM_TIMEOUT_MS UINT64_C(3000)
+
 typedef struct SdlConsoleState {
-    SDL_Window      *window;
-    SDL_Renderer    *renderer;
-    SDL_Texture     *texture;
-    uint32_t        *pixels;
-    uint32_t         width;
-    uint32_t         height;
-    Xl1200MouseSync *mouse_sync;
+    Xl1200Console *owner;
+    SDL_Window    *window;
+    SDL_Renderer  *renderer;
+    SDL_Texture   *texture;
+    uint32_t      *pixels;
+    uint32_t       width;
+    uint32_t       height;
+    uint32_t       vram_h;
+    bool           has_presented;
+    uint64_t       prev_panel_sig;
+    uint8_t        captured_buttons;
 } SdlConsoleState;
+
+/* Main-thread-only active SDL handle so unlocked sdl_console_flush_present() never races with board snapshot copies */
+static SdlConsoleState *g_sdl_active_state = NULL;
+
+typedef struct VideoStatusSnap {
+    bool     has_board;
+    uint32_t leds;
+    bool     scsi_targets_attached[8];
+    bool     t0_overlay;
+    bool     t0_ro;
+    uint64_t scsi_act;
+    bool     scsi_wr;
+    uint64_t eth_rx;
+    uint64_t eth_tx;
+    uint64_t eth_cd;
+} VideoStatusSnap;
+
+typedef struct VideoLedHoldState {
+    uint64_t last_scsi_activity;
+    uint8_t  scsi_led_hold;
+    uint64_t last_eth_tx;
+    uint64_t last_eth_rx;
+    uint64_t last_eth_cd;
+    uint8_t  eth_tx_hold;
+    uint8_t  eth_rx_hold;
+    uint8_t  eth_cd_hold;
+} VideoLedHoldState;
+
+/* ========================================================================== *
+ * Viewport Resolution (Overscan Trim vs Full 1152x896)                       *
+ * ========================================================================== */
+
+static void resolve_viewport(const Xl1200Console *con,
+                             uint32_t *out_vx, uint32_t *out_vy,
+                             uint32_t *out_vw, uint32_t *out_vh) {
+    uint32_t full_w = (con && con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
+    uint32_t full_h = (con && con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    uint32_t vx = 0U;
+    uint32_t vy = 0U;
+    uint32_t vw = full_w;
+    uint32_t vh = full_h;
+
+    if (con && con->overscan_trim) {
+        if (con->view_w == 0U && con->view_h == 0U && con->view_x == 0U && con->view_y == 0U) {
+            vx = XL1200_OVERSCAN_TRIM_X;
+            vy = XL1200_OVERSCAN_TRIM_Y;
+            vw = XL1200_OVERSCAN_TRIM_W;
+            vh = XL1200_OVERSCAN_TRIM_H;
+        } else {
+            vx = con->view_x;
+            vy = con->view_y;
+            vw = (con->view_w != 0U) ? con->view_w : XL1200_OVERSCAN_TRIM_W;
+            vh = (con->view_h != 0U) ? con->view_h : XL1200_OVERSCAN_TRIM_H;
+        }
+        if (vx >= full_w) {
+            vx = 0U;
+        }
+        if (vy >= full_h) {
+            vy = 0U;
+        }
+        if (vx + vw > full_w) {
+            vw = full_w - vx;
+        }
+        if (vy + vh > full_h) {
+            vh = full_h - vy;
+        }
+    }
+
+    if (out_vx) {
+        *out_vx = vx;
+    }
+    if (out_vy) {
+        *out_vy = vy;
+    }
+    if (out_vw) {
+        *out_vw = vw;
+    }
+    if (out_vh) {
+        *out_vh = vh;
+    }
+}
 
 /* ========================================================================== *
  * Built-In 5x7 Bitmap Font (zero external font dependencies)                 *
  * ========================================================================== */
 
 static const uint8_t *font5x7_glyph(char c) {
-    static const uint8_t g_space[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-    static const uint8_t g_plus[7]  = {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00};
-    static const uint8_t g_minus[7] = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
-    static const uint8_t g_colon[7] = {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00};
-    static const uint8_t g_slash[7] = {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10};
-    static const uint8_t g_dot[7]   = {0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06};
-    static const uint8_t g_under[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F};
-    static const uint8_t g_lx[7]    = {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11};
+    static const uint8_t g_space[7]    = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t g_plus[7]     = {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00};
+    static const uint8_t g_minus[7]    = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
+    static const uint8_t g_colon[7]    = {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00};
+    static const uint8_t g_slash[7]    = {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10};
+    static const uint8_t g_dot[7]      = {0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06};
+    static const uint8_t g_under[7]    = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F};
+    static const uint8_t g_lx[7]       = {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11};
+    static const uint8_t g_question[7] = {0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04};
 
     static const uint8_t g_digits[10][7] = {
         {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, /* 0 */
@@ -171,6 +261,7 @@ static const uint8_t *font5x7_glyph(char c) {
     case '/': return g_slash;
     case '.': return g_dot;
     case '_': return g_under;
+    case '?': return g_question;
     default:  return g_space;
     }
 }
@@ -302,11 +393,33 @@ static bool update_activity_hold(uint64_t current_count, uint64_t *last_count, u
     return (*hold > 0U);
 }
 
-static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
-                              uint32_t *dst, uint32_t w, uint32_t total_h,
-                              uint32_t bar_y) {
+static void capture_status_snap(const IvoryMem *mem, VideoStatusSnap *out) {
+    memset(out, 0, sizeof(*out));
     const MerlinBoard *board = mem ? mem->board : NULL;
-    uint32_t leds = board ? board->leds : 0U;
+    if (!board) {
+        return;
+    }
+    out->has_board = true;
+    out->leds = board->leds;
+    for (uint32_t i = 0U; i < WD33C93_MAX_TARGETS && i < 8U; i++) {
+        out->scsi_targets_attached[i] = board->scsi.targets[i].attached;
+    }
+    out->t0_overlay = board->scsi.targets[0].overlay_enabled;
+    out->t0_ro = board->scsi.targets[0].read_only;
+    out->scsi_act = board->scsi.activity_count;
+    out->scsi_wr = board->scsi.last_was_write;
+    out->eth_rx = board->eth.rx_packets;
+    out->eth_tx = board->eth.tx_packets;
+    out->eth_cd = board->eth.cd_events;
+}
+
+static void render_status_bar_snap(bool cpu_halted, bool cpu_paused,
+                                   bool shutdown_armed, bool mouse_captured,
+                                   const VideoStatusSnap *snap,
+                                   VideoLedHoldState *holds,
+                                   uint32_t *dst, uint32_t w, uint32_t total_h,
+                                   uint32_t bar_y) {
+    uint32_t leds = (snap && snap->has_board) ? snap->leds : 0U;
 
     /* Background and top bezel border */
     draw_rect(dst, w, total_h, 0, (int32_t)bar_y, (int32_t)w, 1, BAR_TOP_BORDER_COLOR);
@@ -365,16 +478,16 @@ static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
     bool eth_tx_active = false;
     bool scsi_active = false;
     bool scsi_write = false;
-    if (board) {
-        eth_rx_active = update_activity_hold(board->eth.rx_packets,
-                                             &con->last_eth_rx, &con->eth_rx_hold);
-        eth_cd_active = update_activity_hold(board->eth.cd_events,
-                                             &con->last_eth_cd, &con->eth_cd_hold);
-        eth_tx_active = update_activity_hold(board->eth.tx_packets,
-                                             &con->last_eth_tx, &con->eth_tx_hold);
-        scsi_active = update_activity_hold(board->scsi.activity_count,
-                                           &con->last_scsi_activity, &con->scsi_led_hold);
-        scsi_write = board->scsi.last_was_write;
+    if (snap && snap->has_board && holds) {
+        eth_rx_active = update_activity_hold(snap->eth_rx,
+                                             &holds->last_eth_rx, &holds->eth_rx_hold);
+        eth_cd_active = update_activity_hold(snap->eth_cd,
+                                             &holds->last_eth_cd, &holds->eth_cd_hold);
+        eth_tx_active = update_activity_hold(snap->eth_tx,
+                                             &holds->last_eth_tx, &holds->eth_tx_hold);
+        scsi_active = update_activity_hold(snap->scsi_act,
+                                           &holds->last_scsi_activity, &holds->scsi_led_hold);
+        scsi_write = snap->scsi_wr;
     }
 
     draw_led_dot(dst, w, total_h, 488, cy, eth_rx_active,
@@ -398,13 +511,30 @@ static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
 
     draw_rect(dst, w, total_h, 662, (int32_t)bar_y + 5, 1, 18, BAR_DIVIDER_COLOR);
 
+    /* Section 4: Interactive Host Controls — PAUSE/RESUME + Two-Click OFF/SURE? */
+    if (cpu_paused) {
+        draw_pill(dst, w, total_h, PANEL_BTN_PAUSE_X, (int32_t)bar_y, PANEL_BTN_PAUSE_W,
+                  "RESUME", BADGE_AMBER, BADGE_AMBER, BADGE_TEXT_DARK);
+    } else {
+        draw_pill(dst, w, total_h, PANEL_BTN_PAUSE_X, (int32_t)bar_y, PANEL_BTN_PAUSE_W,
+                  "PAUSE", PANEL_BTN_BG, BADGE_CYAN, BADGE_CYAN);
+    }
+
+    if (shutdown_armed) {
+        draw_pill(dst, w, total_h, PANEL_BTN_OFF_X, (int32_t)bar_y, PANEL_BTN_OFF_W,
+                  "SURE?", BADGE_HALT_RED, BADGE_HALT_RED, ARGB_WHITE);
+    } else {
+        draw_pill(dst, w, total_h, PANEL_BTN_OFF_X, (int32_t)bar_y, PANEL_BTN_OFF_W,
+                  "OFF", PANEL_BTN_BG, PANEL_BTN_RST_BORDER, PANEL_BTN_RST_TEXT);
+    }
+
     /* Right-aligned compact hardware badges (drawn right-to-left) */
     int32_t right_x = (int32_t)w - 14;
 
-    if (con->cpu_halted) {
+    if (cpu_halted) {
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
                                    "HALT", BADGE_HALT_RED, BADGE_HALT_RED, ARGB_WHITE);
-    } else if (con->cpu_paused) {
+    } else if (cpu_paused) {
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
                                    "PAUSED", BADGE_AMBER, BADGE_AMBER, BADGE_TEXT_DARK);
     }
@@ -414,24 +544,58 @@ static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
     right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
                                led_buf, BADGE_BG_DARK, BAR_TOP_BORDER_COLOR, BADGE_TEXT_LIGHT);
 
-    if (board && board->scsi.targets[4].attached) {
+    if (snap && snap->has_board && snap->scsi_targets_attached[4]) {
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
                                    "CD", BADGE_CD_GREEN, BADGE_CD_GREEN, BADGE_TEXT_DARK);
     }
 
-    if (board && board->scsi.targets[0].attached) {
-        const ScsiDiskTarget *t0 = &board->scsi.targets[0];
-        if (t0->overlay_enabled) {
-            (void)draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                   "DISK:OVL", BADGE_BG_DARK, BADGE_CYAN, BADGE_CYAN);
-        } else if (!t0->read_only) {
-            (void)draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                   "DISK:RW", BADGE_BG_DARK, BADGE_AMBER, BADGE_AMBER);
+    if (snap && snap->has_board && snap->scsi_targets_attached[0]) {
+        if (snap->t0_overlay) {
+            right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                       "DISK:OVL", BADGE_BG_DARK, BADGE_CYAN, BADGE_CYAN);
+        } else if (!snap->t0_ro) {
+            right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                       "DISK:RW", BADGE_BG_DARK, BADGE_AMBER, BADGE_AMBER);
         } else {
-            (void)draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                   "DISK:RO", BADGE_BG_DARK, BADGE_MUTED, BADGE_MUTED);
+            right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                       "DISK:RO", BADGE_BG_DARK, BADGE_MUTED, BADGE_MUTED);
         }
     }
+
+    if (mouse_captured) {
+        (void)draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                               "CAP", BADGE_BG_DARK, BADGE_CYAN, BADGE_CYAN);
+    }
+}
+
+static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
+                              uint32_t *dst, uint32_t w, uint32_t total_h,
+                              uint32_t bar_y) {
+    VideoStatusSnap snap;
+    capture_status_snap(mem, &snap);
+
+    VideoLedHoldState holds;
+    holds.last_scsi_activity = con->last_scsi_activity;
+    holds.scsi_led_hold = con->scsi_led_hold;
+    holds.last_eth_tx = con->last_eth_tx;
+    holds.last_eth_rx = con->last_eth_rx;
+    holds.last_eth_cd = con->last_eth_cd;
+    holds.eth_tx_hold = con->eth_tx_hold;
+    holds.eth_rx_hold = con->eth_rx_hold;
+    holds.eth_cd_hold = con->eth_cd_hold;
+
+    render_status_bar_snap(con->cpu_halted, con->cpu_paused,
+                           con->shutdown_armed, con->mouse_captured,
+                           &snap, &holds, dst, w, total_h, bar_y);
+
+    con->last_scsi_activity = holds.last_scsi_activity;
+    con->scsi_led_hold = holds.scsi_led_hold;
+    con->last_eth_tx = holds.last_eth_tx;
+    con->last_eth_rx = holds.last_eth_rx;
+    con->last_eth_cd = holds.last_eth_cd;
+    con->eth_tx_hold = holds.eth_tx_hold;
+    con->eth_rx_hold = holds.eth_rx_hold;
+    con->eth_cd_hold = holds.eth_cd_hold;
 }
 
 /* ========================================================================== *
@@ -548,6 +712,69 @@ static uint8_t sdl_mouse_mask_to_buttons(SDL_MouseButtonFlags state) {
  * Pure Framebuffer Composition (Zero SDL Calls)                              *
  * ========================================================================== */
 
+static void blit_vram_region_u32(const uint32_t *vram_bits, uint32_t vram_words,
+                                 uint32_t video_ctrl, uint32_t full_w, uint32_t full_h,
+                                 uint32_t words_per_line, uint32_t src_x, uint32_t src_y,
+                                 uint32_t *dst_argb, uint32_t width, uint32_t blit_h) {
+    bool enabled = (video_ctrl & VIDEO_CTRL_ENABLE) != 0U;
+    bool black_mode = (video_ctrl & VIDEO_CTRL_BLACK_MODE) != 0U;
+    bool bow_mode = (video_ctrl & VIDEO_CTRL_BOW_MODE) == 0U; /* 0 = Black-on-White */
+
+    if (!enabled || black_mode || !vram_bits) {
+        size_t total_px = (size_t)width * (size_t)blit_h;
+        for (size_t i = 0U; i < total_px; i++) {
+            dst_argb[i] = ARGB_BLACK;
+        }
+        return;
+    }
+
+    uint32_t fg = bow_mode ? ARGB_BLACK : ARGB_WHITE;
+    uint32_t bg = bow_mode ? ARGB_WHITE : ARGB_BLACK;
+
+    for (uint32_t y = 0U; y < blit_h; y++) {
+        uint32_t *dst_row = &dst_argb[(size_t)y * (size_t)width];
+        uint32_t vram_y = src_y + y;
+        if (vram_y >= full_h) {
+            for (uint32_t x = 0U; x < width; x++) {
+                dst_row[x] = bg;
+            }
+            continue;
+        }
+
+        size_t row_word_base = (size_t)vram_y * (size_t)words_per_line;
+        uint32_t x = 0U;
+        while (x < width) {
+            uint32_t vram_x = src_x + x;
+            if (vram_x >= full_w) {
+                dst_row[x++] = bg;
+                continue;
+            }
+            uint32_t wx = vram_x >> 5;
+            uint32_t start_bit = vram_x & 31U;
+            size_t word_idx = row_word_base + (size_t)wx;
+            uint32_t bits = (word_idx < (size_t)vram_words) ? vram_bits[word_idx] : 0U;
+
+            uint32_t rem_word = 32U - start_bit;
+            uint32_t rem_dst = width - x;
+            uint32_t rem_src = full_w - vram_x;
+            uint32_t run = rem_word;
+            if (rem_dst < run) {
+                run = rem_dst;
+            }
+            if (rem_src < run) {
+                run = rem_src;
+            }
+
+            uint32_t shifted = bits >> start_bit;
+            for (uint32_t b = 0U; b < run; b++) {
+                dst_row[x + b] = ((shifted & 1U) != 0U) ? fg : bg;
+                shifted >>= 1;
+            }
+            x += run;
+        }
+    }
+}
+
 void sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
                                uint32_t *dst_argb, uint32_t width,
                                uint32_t total_height) {
@@ -555,15 +782,23 @@ void sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
         return;
     }
 
-    uint32_t vram_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
-    uint32_t blit_h = (total_height < vram_h) ? total_height : vram_h;
+    uint32_t full_w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
+    uint32_t full_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
     uint32_t words_per_line = (con->words_per_line != 0U)
                                   ? con->words_per_line
                                   : XL1200_VRAM_STRIDE_WORDS;
-    uint32_t visible_words = (width + 31U) / 32U;
-    if (visible_words > words_per_line) {
-        visible_words = words_per_line;
-    }
+
+    uint32_t vx = 0U;
+    uint32_t vy = 0U;
+    uint32_t vw = full_w;
+    uint32_t vh = full_h;
+    resolve_viewport(con, &vx, &vy, &vw, &vh);
+
+    bool use_trim = (con->overscan_trim && width < full_w);
+    uint32_t src_x = use_trim ? vx : 0U;
+    uint32_t src_y = use_trim ? vy : 0U;
+    uint32_t vram_h = use_trim ? vh : full_h;
+    uint32_t blit_h = (total_height < vram_h) ? total_height : vram_h;
 
     bool enabled = (con->video_ctrl & VIDEO_CTRL_ENABLE) != 0U;
     bool black_mode = (con->video_ctrl & VIDEO_CTRL_BLACK_MODE) != 0U;
@@ -580,29 +815,138 @@ void sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
 
         for (uint32_t y = 0U; y < blit_h; y++) {
             uint32_t *dst_row = &dst_argb[(size_t)y * (size_t)width];
-            size_t row_word_base = (size_t)y * (size_t)words_per_line;
+            uint32_t vram_y = src_y + y;
+            if (vram_y >= full_h) {
+                for (uint32_t x = 0U; x < width; x++) {
+                    dst_row[x] = bg;
+                }
+                continue;
+            }
 
-            for (uint32_t wx = 0U; wx < visible_words; wx++) {
+            size_t row_word_base = (size_t)vram_y * (size_t)words_per_line;
+            uint32_t x = 0U;
+            while (x < width) {
+                uint32_t vram_x = src_x + x;
+                if (vram_x >= full_w) {
+                    dst_row[x++] = bg;
+                    continue;
+                }
+                uint32_t wx = vram_x >> 5;
+                uint32_t start_bit = vram_x & 31U;
                 size_t word_idx = row_word_base + (size_t)wx;
                 uint32_t bits = (word_idx < (size_t)mem->vram_words)
-                                    ? mem->vram[word_idx].q.pointer
+                                    ? (uint32_t)mem->vram[word_idx].q.pointer
                                     : 0U;
-                uint32_t x_base = wx * 32U;
-                uint32_t px_count = (x_base + 32U <= width) ? 32U : (width - x_base);
+
+                uint32_t rem_word = 32U - start_bit;
+                uint32_t rem_dst = width - x;
+                uint32_t rem_src = full_w - vram_x;
+                uint32_t run = rem_word;
+                if (rem_dst < run) {
+                    run = rem_dst;
+                }
+                if (rem_src < run) {
+                    run = rem_src;
+                }
 
                 /* Bit 0 (LSB) is the leftmost pixel in each 32-bit VRAM word. */
-                for (uint32_t b = 0U; b < px_count; b++) {
-                    dst_row[x_base + b] = ((bits & (UINT32_C(1) << b)) != 0U) ? fg : bg;
+                uint32_t shifted = bits >> start_bit;
+                for (uint32_t b = 0U; b < run; b++) {
+                    dst_row[x + b] = ((shifted & 1U) != 0U) ? fg : bg;
+                    shifted >>= 1;
                 }
-            }
-            for (uint32_t x = visible_words * 32U; x < width; x++) {
-                dst_row[x] = bg;
+                x += run;
             }
         }
     }
 
-    if (total_height >= (vram_h + XL1200_STATUS_BAR_HEIGHT)) {
-        render_status_bar(con, mem, dst_argb, width, total_height, vram_h);
+    if (total_height >= (blit_h + XL1200_STATUS_BAR_HEIGHT)) {
+        render_status_bar(con, mem, dst_argb, width, total_height,
+                          total_height - XL1200_STATUS_BAR_HEIGHT);
+    }
+}
+
+/* ========================================================================== *
+ * Aspect-Preserving Letterbox Math & Dirty Signature                         *
+ * ========================================================================== */
+
+static void compute_letterbox_rect(float area_w, float area_h,
+                                   uint32_t fb_w, uint32_t fb_h,
+                                   SDL_FRect *out_rect) {
+    if (area_w <= 0.0f || area_h <= 0.0f || fb_w == 0U || fb_h == 0U) {
+        out_rect->x = 0.0f;
+        out_rect->y = 0.0f;
+        out_rect->w = (float)fb_w;
+        out_rect->h = (float)fb_h;
+        return;
+    }
+    float sx = area_w / (float)fb_w;
+    float sy = area_h / (float)fb_h;
+    float scale = (sx < sy) ? sx : sy;
+    float rw = (float)fb_w * scale;
+    float rh = (float)fb_h * scale;
+    out_rect->x = (area_w - rw) * 0.5f;
+    out_rect->y = (area_h - rh) * 0.5f;
+    out_rect->w = rw;
+    out_rect->h = rh;
+}
+
+static uint64_t compute_panel_sig(const Xl1200Console *con, const IvoryMem *mem) {
+    uint64_t h = UINT64_C(0xCBF29CE484222325);
+    const uint64_t prime = UINT64_C(0x00000100000001B3);
+    const MerlinBoard *board = mem ? mem->board : NULL;
+
+    uint64_t vals[9];
+    vals[0] = (uint64_t)con->video_ctrl |
+              ((uint64_t)(con->cpu_halted ? 1U : 0U) << 32) |
+              ((uint64_t)(con->cpu_paused ? 1U : 0U) << 33) |
+              ((uint64_t)(con->shutdown_armed ? 1U : 0U) << 34) |
+              ((uint64_t)(con->mouse_captured ? 1U : 0U) << 35) |
+              ((uint64_t)(con->status_bar_enabled ? 1U : 0U) << 36);
+    vals[1] = board ? (uint64_t)board->leds : 0U;
+    vals[2] = board ? board->scsi.activity_count : 0U;
+    vals[3] = board ? (uint64_t)(board->scsi.last_was_write ? 1U : 0U) : 0U;
+    vals[4] = board ? board->eth.rx_packets : 0U;
+    vals[5] = board ? board->eth.tx_packets : 0U;
+    vals[6] = board ? board->eth.cd_events : 0U;
+    vals[7] = board ? ((uint64_t)(board->scsi.targets[0].attached ? 1U : 0U) |
+                       ((uint64_t)(board->scsi.targets[0].overlay_enabled ? 1U : 0U) << 1) |
+                       ((uint64_t)(board->scsi.targets[0].read_only ? 1U : 0U) << 2) |
+                       ((uint64_t)(board->scsi.targets[4].attached ? 1U : 0U) << 3))
+                    : 0U;
+    vals[8] = (uint64_t)con->scsi_led_hold |
+              ((uint64_t)con->eth_rx_hold << 8) |
+              ((uint64_t)con->eth_tx_hold << 16) |
+              ((uint64_t)con->eth_cd_hold << 24);
+
+    for (size_t i = 0U; i < 9U; i++) {
+        h ^= vals[i];
+        h *= prime;
+    }
+    return h;
+}
+
+static void release_mouse_capture(SdlConsoleState *state, Xl1200Console *con) {
+    if (state) {
+        state->captured_buttons = 0U;
+    }
+    if (!con || !con->mouse_captured) {
+        return;
+    }
+    if (state && state->window) {
+        (void)SDL_SetWindowRelativeMouseMode(state->window, false);
+    }
+    con->mouse_captured = false;
+}
+
+static void check_shutdown_arm_timeout(Xl1200Console *con) {
+    if (!con || !con->shutdown_armed) {
+        return;
+    }
+    uint64_t now_ms = SDL_GetTicks();
+    if (now_ms >= con->shutdown_arm_ms &&
+        (now_ms - con->shutdown_arm_ms) >= SHUTDOWN_ARM_TIMEOUT_MS) {
+        con->shutdown_armed = false;
     }
 }
 
@@ -622,9 +966,10 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
         return IVORY_OK;
     }
 
-    uint32_t w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
-    uint32_t h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
-    uint32_t total_h = con->status_bar_enabled ? (h + XL1200_STATUS_BAR_HEIGHT) : h;
+    uint32_t vw = XL1200_CONSOLE_WIDTH;
+    uint32_t vh = XL1200_CONSOLE_HEIGHT;
+    resolve_viewport(con, NULL, NULL, &vw, &vh);
+    uint32_t total_h = con->status_bar_enabled ? (vh + XL1200_STATUS_BAR_HEIGHT) : vh;
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         return IVORY_ERR_IO;
@@ -636,9 +981,10 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
         SDL_Quit();
         return IVORY_ERR_OOM;
     }
-    state->width = w;
+    state->width = vw;
     state->height = total_h;
-    state->pixels = (uint32_t *)calloc((size_t)w * (size_t)total_h, sizeof(uint32_t));
+    state->vram_h = vh;
+    state->pixels = (uint32_t *)calloc((size_t)vw * (size_t)total_h, sizeof(uint32_t));
     if (!state->pixels) {
         free(state);
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -647,7 +993,7 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     }
 
     state->window = SDL_CreateWindow(title ? title : "Symbolics XL1200 Console",
-                                     (int)w, (int)total_h, 0);
+                                     (int)vw, (int)total_h, SDL_WINDOW_RESIZABLE);
     if (!state->window) {
         free(state->pixels);
         free(state);
@@ -669,7 +1015,7 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     state->texture = SDL_CreateTexture(state->renderer,
                                        SDL_PIXELFORMAT_ARGB8888,
                                        SDL_TEXTUREACCESS_STREAMING,
-                                       (int)w, (int)total_h);
+                                       (int)vw, (int)total_h);
     if (!state->texture) {
         SDL_DestroyRenderer(state->renderer);
         SDL_DestroyWindow(state->window);
@@ -679,9 +1025,14 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
         SDL_Quit();
         return IVORY_ERR_IO;
     }
+    (void)SDL_SetTextureScaleMode(state->texture, SDL_SCALEMODE_LINEAR);
 
+    state->owner = con;
     con->sdl_handle = state;
-    con->vram_dirty = true;
+    g_sdl_active_state = state;
+    con->mouse_captured = false;
+    con->shutdown_armed = false;
+    __atomic_store_n(&con->vram_dirty, true, __ATOMIC_RELEASE);
     return IVORY_OK;
 }
 
@@ -691,6 +1042,10 @@ void sdl_console_close(Xl1200Console *con) {
     }
 
     SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+    release_mouse_capture(state, con);
+    if (g_sdl_active_state == state) {
+        g_sdl_active_state = NULL;
+    }
     if (state->texture) {
         SDL_DestroyTexture(state->texture);
     }
@@ -703,25 +1058,75 @@ void sdl_console_close(Xl1200Console *con) {
     free(state->pixels);
     free(state);
     con->sdl_handle = NULL;
+    con->shutdown_armed = false;
 
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
     SDL_Quit();
+}
+
+bool sdl_console_prepare_frame(Xl1200Console *con, const IvoryMem *mem) {
+    if (!con || con->headless || !con->sdl_handle || !mem || !mem->vram) {
+        return false;
+    }
+
+    SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+    check_shutdown_arm_timeout(con);
+    if (con->cpu_paused && con->mouse_captured) {
+        release_mouse_capture(state, con);
+    }
+
+    bool vram_was_dirty = __atomic_exchange_n(&con->vram_dirty, false, __ATOMIC_ACQ_REL);
+    uint64_t panel_sig = compute_panel_sig(con, mem);
+    bool hold_active = (con->scsi_led_hold > 0U || con->eth_rx_hold > 0U ||
+                        con->eth_tx_hold > 0U || con->eth_cd_hold > 0U);
+
+    if (!state->has_presented || vram_was_dirty || hold_active ||
+        panel_sig != state->prev_panel_sig) {
+        sdl_console_compose_frame(con, mem, state->pixels, state->width, state->height);
+        state->prev_panel_sig = compute_panel_sig(con, mem);
+        state->has_presented = true;
+        return true;
+    }
+    return false;
+}
+
+void sdl_console_flush_present(Xl1200Console *con, bool texture_dirty) {
+    if (!con) {
+        return;
+    }
+    SdlConsoleState *state = g_sdl_active_state;
+    if (!state || state->owner != con || !state->renderer || !state->texture) {
+        return;
+    }
+
+    if (texture_dirty) {
+        SDL_UpdateTexture(state->texture, NULL, state->pixels,
+                          (int)(state->width * sizeof(uint32_t)));
+    }
+
+    int out_w = (int)state->width;
+    int out_h = (int)state->height;
+    if (!SDL_GetCurrentRenderOutputSize(state->renderer, &out_w, &out_h) ||
+        out_w <= 0 || out_h <= 0) {
+        out_w = (int)state->width;
+        out_h = (int)state->height;
+    }
+
+    SDL_FRect dst_rect;
+    compute_letterbox_rect((float)out_w, (float)out_h, state->width, state->height, &dst_rect);
+
+    SDL_SetRenderDrawColor(state->renderer, 0, 0, 0, 255);
+    SDL_RenderClear(state->renderer);
+    SDL_RenderTexture(state->renderer, state->texture, NULL, &dst_rect);
+    SDL_RenderPresent(state->renderer);
 }
 
 void sdl_console_present(Xl1200Console *con, const IvoryMem *mem) {
     if (!con || con->headless || !con->sdl_handle || !mem || !mem->vram) {
         return;
     }
-
-    SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
-    sdl_console_compose_frame(con, mem, state->pixels, state->width, state->height);
-
-    SDL_UpdateTexture(state->texture, NULL, state->pixels,
-                      (int)(state->width * sizeof(uint32_t)));
-    SDL_RenderClear(state->renderer);
-    SDL_RenderTexture(state->renderer, state->texture, NULL, NULL);
-    SDL_RenderPresent(state->renderer);
-    con->vram_dirty = false;
+    bool dirty = sdl_console_prepare_frame(con, mem);
+    sdl_console_flush_present(con, dirty);
 }
 
 void sdl_console_poll_events(Xl1200Console *con) {
@@ -730,8 +1135,10 @@ void sdl_console_poll_events(Xl1200Console *con) {
     }
 
     SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
-    uint32_t vram_w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
-    uint32_t vram_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    check_shutdown_arm_timeout(con);
+    if (con->cpu_paused && con->mouse_captured) {
+        release_mouse_capture(state, con);
+    }
 
     int win_w = (int)state->width;
     int win_h = (int)state->height;
@@ -743,8 +1150,8 @@ void sdl_console_poll_events(Xl1200Console *con) {
             win_h = gh;
         }
     }
-    float scale_x = (win_w > 0) ? ((float)state->width / (float)win_w) : 1.0f;
-    float scale_y = (win_h > 0) ? ((float)state->height / (float)win_h) : 1.0f;
+    SDL_FRect win_rect;
+    compute_letterbox_rect((float)win_w, (float)win_h, state->width, state->height, &win_rect);
 
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
@@ -753,8 +1160,19 @@ void sdl_console_poll_events(Xl1200Console *con) {
             con->quit_requested = true;
             break;
 
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            release_mouse_capture(state, con);
+            con->shutdown_armed = false;
+            break;
+
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP: {
+            if (ev.type == SDL_EVENT_KEY_DOWN &&
+                ev.key.scancode == SDL_SCANCODE_RCTRL &&
+                con->mouse_captured) {
+                release_mouse_capture(state, con);
+                break;
+            }
             int keynum = sdl_scancode_to_symbolics_key(ev.key.scancode);
             if (keynum >= 0 && con->input_sink.on_key != NULL) {
                 uint16_t prefix = (ev.type == SDL_EVENT_KEY_DOWN)
@@ -767,29 +1185,11 @@ void sdl_console_poll_events(Xl1200Console *con) {
         }
 
         case SDL_EVENT_MOUSE_MOTION: {
-            Xl1200MouseSync *sync = state->mouse_sync;
-            if (sync && !sync->relative_mode && sync->valid) {
-                int32_t tx = (int32_t)(ev.motion.x * scale_x);
-                int32_t ty = (int32_t)(ev.motion.y * scale_y);
-                if (tx < 0) {
-                    tx = 0;
-                } else if ((uint32_t)tx >= vram_w) {
-                    tx = (int32_t)(vram_w - 1U);
-                }
-                if (ty < 0) {
-                    ty = 0;
-                } else if ((uint32_t)ty >= vram_h) {
-                    ty = (int32_t)(vram_h - 1U);
-                }
-                sync->target_x = tx;
-                sync->target_y = ty;
-                sync->pending = true;
-                sync->stall_count = 0U;
-                sync->servo_armed = false;
-            } else {
+            if (con->mouse_captured) {
                 int32_t dx = (int32_t)ev.motion.xrel;
                 int32_t dy = (int32_t)ev.motion.yrel;
                 uint8_t buttons = sdl_mouse_mask_to_buttons(ev.motion.state);
+                state->captured_buttons = buttons;
                 if (con->input_sink.on_mouse != NULL) {
                     con->input_sink.on_mouse(con->input_sink.ctx, con, dx, dy, buttons);
                 } else {
@@ -801,71 +1201,84 @@ void sdl_console_poll_events(Xl1200Console *con) {
 
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP: {
-            float mx = ev.button.x * scale_x;
-            float my = ev.button.y * scale_y;
-            if (con->status_bar_enabled && my >= (float)vram_h) {
-                if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
-                    ev.button.button == SDL_BUTTON_LEFT) {
-                    int32_t bx = (int32_t)mx;
-                    int32_t by = (int32_t)my - (int32_t)vram_h;
-                    if (by >= (PANEL_BTN_Y_OFF - 2) &&
-                        by < (PANEL_BTN_Y_OFF + PANEL_BTN_H + 2)) {
-                        if (bx >= PANEL_BTN_NMI_X && bx < (PANEL_BTN_NMI_X + PANEL_BTN_W)) {
-                            con->nmi_requested = true;
-                        } else if (bx >= PANEL_BTN_RST_X && bx < (PANEL_BTN_RST_X + PANEL_BTN_W)) {
-                            con->reset_requested = true;
-                        }
+            if (con->mouse_captured) {
+                uint8_t bit = 0U;
+                if (ev.button.button == SDL_BUTTON_LEFT) {
+                    bit = 0x01U;
+                } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
+                    bit = 0x02U;
+                } else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    bit = 0x04U;
+                }
+                if (bit != 0U) {
+                    uint8_t next_buttons = ev.button.down
+                                               ? (uint8_t)(state->captured_buttons | bit)
+                                               : (uint8_t)(state->captured_buttons & (uint8_t)~bit);
+                    state->captured_buttons = next_buttons;
+                    if (con->input_sink.on_mouse != NULL) {
+                        con->input_sink.on_mouse(con->input_sink.ctx, con, 0, 0, next_buttons);
+                    } else {
+                        con->mouse_buttons = next_buttons;
                     }
                 }
                 break;
             }
 
-            uint8_t bit = 0U;
-            if (ev.button.button == SDL_BUTTON_LEFT) {
-                bit = 0x01U;
-            } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
-                bit = 0x02U;
-            } else if (ev.button.button == SDL_BUTTON_RIGHT) {
-                bit = 0x04U;
+            if (ev.type != SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                ev.button.button != SDL_BUTTON_LEFT) {
+                break;
             }
-            if (bit != 0U) {
-                uint8_t next_buttons = ev.button.down
-                                           ? (uint8_t)(con->mouse_buttons | bit)
-                                           : (uint8_t)(con->mouse_buttons & (uint8_t)~bit);
-                Xl1200MouseSync *sync = state->mouse_sync;
-                if (sync && !sync->relative_mode && sync->valid) {
-                    int32_t tx = (int32_t)mx;
-                    int32_t ty = (int32_t)my;
-                    if (tx < 0) {
-                        tx = 0;
-                    } else if ((uint32_t)tx >= vram_w) {
-                        tx = (int32_t)(vram_w - 1U);
-                    }
-                    if (ty < 0) {
-                        ty = 0;
-                    } else if ((uint32_t)ty >= vram_h) {
-                        ty = (int32_t)(vram_h - 1U);
-                    }
-                    sync->target_x = tx;
-                    sync->target_y = ty;
-                    if (!sync->pending && sync->last_guest_x == tx && sync->last_guest_y == ty) {
-                        if (con->input_sink.on_mouse != NULL) {
-                            con->input_sink.on_mouse(con->input_sink.ctx, con, 0, 0, next_buttons);
+
+            if (win_rect.w <= 0.0f || win_rect.h <= 0.0f) {
+                break;
+            }
+            float fx = (ev.button.x - win_rect.x) * ((float)state->width / win_rect.w);
+            float fy = (ev.button.y - win_rect.y) * ((float)state->height / win_rect.h);
+            if (fx < 0.0f || fy < 0.0f ||
+                fx >= (float)state->width || fy >= (float)state->height) {
+                con->shutdown_armed = false;
+                break;
+            }
+
+            if (con->status_bar_enabled && fy >= (float)state->vram_h) {
+                int32_t bx = (int32_t)fx;
+                int32_t by = (int32_t)fy - (int32_t)state->vram_h;
+                if (by >= (PANEL_BTN_Y_OFF - 2) &&
+                    by < (PANEL_BTN_Y_OFF + PANEL_BTN_H + 2)) {
+                    if (bx >= PANEL_BTN_NMI_X && bx < (PANEL_BTN_NMI_X + PANEL_BTN_W)) {
+                        con->nmi_requested = true;
+                        con->shutdown_armed = false;
+                    } else if (bx >= PANEL_BTN_RST_X && bx < (PANEL_BTN_RST_X + PANEL_BTN_W)) {
+                        con->reset_requested = true;
+                        con->shutdown_armed = false;
+                    } else if (bx >= PANEL_BTN_PAUSE_X &&
+                               bx < (PANEL_BTN_PAUSE_X + PANEL_BTN_PAUSE_W)) {
+                        con->pause_toggle_requested = true;
+                        con->shutdown_armed = false;
+                    } else if (bx >= PANEL_BTN_OFF_X &&
+                               bx < (PANEL_BTN_OFF_X + PANEL_BTN_OFF_W)) {
+                        if (!con->shutdown_armed) {
+                            con->shutdown_armed = true;
+                            con->shutdown_arm_ms = SDL_GetTicks();
                         } else {
-                            con->mouse_buttons = next_buttons;
+                            con->shutdown_armed = false;
+                            con->quit_requested = true;
                         }
                     } else {
-                        sync->pending = true;
-                        sync->pending_btn_valid = true;
-                        sync->pending_buttons = next_buttons;
-                        sync->stall_count = 0U;
-                        sync->servo_armed = false;
+                        con->shutdown_armed = false;
                     }
-                } else if (con->input_sink.on_mouse != NULL) {
-                    con->input_sink.on_mouse(con->input_sink.ctx, con, 0, 0, next_buttons);
                 } else {
-                    con->mouse_buttons = next_buttons;
+                    con->shutdown_armed = false;
                 }
+                break;
+            }
+
+            /* Left-click inside VRAM canvas enters hardware relative mouse capture */
+            con->shutdown_armed = false;
+            if (!con->cpu_paused && state->window &&
+                SDL_SetWindowRelativeMouseMode(state->window, true)) {
+                state->captured_buttons = (uint8_t)(con->mouse_buttons & 0x07U);
+                con->mouse_captured = true;
             }
             break;
         }
@@ -877,621 +1290,46 @@ void sdl_console_poll_events(Xl1200Console *con) {
 }
 
 /* ========================================================================== *
- * Non-Relative 1:1 Pointer-Matching Mouse (Xl1200MouseSync)                  *
- * Ground truth: genera-original/sys.sct/i-sys/wired-console.lisp:158-684     *
+ * Async YUV4MPEG2 (.y4m) Video Recorder (Xl1200VideoRec + SdlVideoRecWorker) *
  * ========================================================================== */
 
-#define WM_OFF_FEP_X         0U
-#define WM_OFF_FEP_Y         1U
-#define WM_OFF_X_POS         4U
-#define WM_OFF_Y_POS         5U
-#define WM_OFF_X_SPEED      12U
-#define WM_OFF_Y_SPEED      13U
-#define WM_OFF_X_SCALE      14U
-#define WM_OFF_Y_SCALE      15U
-#define WM_OFF_LAST_FEP_X   22U
-#define WM_OFF_LAST_FEP_Y   23U
-#define WM_OFF_X_FRAC       25U
-#define WM_OFF_Y_FRAC       26U
-#define WM_OFF_SCR_BUF_ADDR 28U
-#define WM_OFF_SCR_LOC_LINE 29U
-#define WM_OFF_SCR_BIT_OFF  30U
-#define WM_OFF_SCR_WIDTH    31U
-#define WM_OFF_SCR_HEIGHT   32U
-#define WM_OFF_SCR_BPP      33U
+#define VIDEO_REC_RING_SLOTS 2U
 
-#define MOUSE_SYNC_RESCAN_INSTR UINT64_C(5000000)
-#define MOUSE_SYNC_SERVO_INSTR  UINT64_C(20000)
-#define MOUSE_SYNC_STALL_LIMIT  3U
+typedef struct VideoRecSlot {
+    uint32_t       *vram_bits;
+    uint32_t        vram_cap;
+    uint32_t        vram_words;
+    uint32_t        video_ctrl;
+    uint32_t        full_w;
+    uint32_t        full_h;
+    uint32_t        words_per_line;
+    uint32_t        src_x;
+    uint32_t        src_y;
+    uint32_t        blit_h;
+    bool            draw_bar;
+    bool            cpu_halted;
+    bool            cpu_paused;
+    bool            shutdown_armed;
+    bool            mouse_captured;
+    VideoStatusSnap status;
+    uint32_t        repeat_count;
+} VideoRecSlot;
 
-typedef void (*MouseSyncRecordFn)(IvoryCheckpointStore *, uint64_t, int32_t, int32_t, uint8_t);
-
-static void mouse_sync_record_event(IvoryCheckpointStore *ckpts, uint64_t instr_count,
-                                    int32_t dx, int32_t dy, uint8_t buttons) {
-#if defined(__GNUC__) || defined(__clang__)
-    MouseSyncRecordFn fn = ivory_ckpt_record_mouse;
-    if (ckpts && fn) {
-        fn(ckpts, instr_count, dx, dy, buttons);
-    }
-#else
-    (void)ckpts;
-    (void)instr_count;
-    (void)dx;
-    (void)dy;
-    (void)buttons;
-#endif
-}
-
-static bool mouse_peek_slot(const IvoryCpu *cpu, const IvoryMem *mem,
-                            const IvoryCoreApi *api, uint32_t pma, IvoryWord *out) {
-    if (!mem || !api || !api->ivory_mem_peek_pma || !out) {
-        return false;
-    }
-    IvoryWord w;
-    if (!api->ivory_mem_peek_pma(mem, pma, &w)) {
-        return false;
-    }
-    for (int hop = 0; hop < 8; hop++) {
-        uint8_t dtp = (uint8_t)w.q.data_type;
-        if (dtp != DTP_ONE_Q_FORWARD && dtp != DTP_EXTERNAL_VALUE_CELL_POINTER) {
-            *out = w;
-            return true;
-        }
-        if (!cpu || !api->ivory_mem_peek_vma) {
-            return false;
-        }
-        if (!api->ivory_mem_peek_vma(cpu, (uint32_t)w.q.pointer, &w, NULL)) {
-            return false;
-        }
-    }
-    return false;
-}
-
-static bool mouse_peek_fixnum(const IvoryCpu *cpu, const IvoryMem *mem,
-                              const IvoryCoreApi *api, uint32_t pma, int32_t *out) {
-    IvoryWord w;
-    if (!mouse_peek_slot(cpu, mem, api, pma, &w)) {
-        return false;
-    }
-    if (w.q.data_type != DTP_FIXNUM) {
-        return false;
-    }
-    if (out) {
-        *out = w.fixnum.value;
-    }
-    return true;
-}
-
-static bool mouse_check_screen_words(const MerlinBoard *board, const IvoryMem *mem,
-                                     const IvoryCoreApi *api, uint32_t base_pma) {
-    if (!mem || !api || !api->ivory_mem_peek_pma) {
-        return false;
-    }
-    if (mem->ram_words <= (WM_OFF_SCR_BPP + 1U) ||
-        base_pma > (mem->ram_words - (WM_OFF_SCR_BPP + 1U))) {
-        return false;
-    }
-
-    uint32_t exp_stride = (board && board->console.words_per_line != 0U)
-                              ? board->console.words_per_line
-                              : XL1200_VRAM_STRIDE_WORDS;
-    uint32_t vram_span = (mem->vram_words != 0U) ? mem->vram_words : IVORY_EMU_VRAM_WORDS;
-
-    IvoryWord w;
-    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_BUF_ADDR, &w) ||
-        w.q.data_type != DTP_PHYSICAL_ADDRESS ||
-        (uint32_t)w.q.pointer < MERLIN_VRAM_BASE_PMA ||
-        (uint32_t)w.q.pointer >= (MERLIN_VRAM_BASE_PMA + vram_span)) {
-        return false;
-    }
-    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_LOC_LINE, &w) ||
-        w.q.data_type != DTP_FIXNUM || (uint32_t)w.q.pointer != exp_stride) {
-        return false;
-    }
-    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_BIT_OFF, &w) ||
-        w.q.data_type != DTP_FIXNUM || (uint32_t)w.q.pointer > 31U) {
-        return false;
-    }
-    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_WIDTH, &w) ||
-        w.q.data_type != DTP_FIXNUM ||
-        (uint32_t)w.q.pointer < 256U || (uint32_t)w.q.pointer > 2048U) {
-        return false;
-    }
-    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_HEIGHT, &w) ||
-        w.q.data_type != DTP_FIXNUM ||
-        (uint32_t)w.q.pointer < 200U || (uint32_t)w.q.pointer > 2048U) {
-        return false;
-    }
-    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_BPP, &w) ||
-        w.q.data_type != DTP_FIXNUM || (uint32_t)w.q.pointer != 1U) {
-        return false;
-    }
-    return true;
-}
-
-static bool mouse_validate_candidate(const IvoryCpu *cpu, const MerlinBoard *board,
-                                     const IvoryMem *mem, const IvoryCoreApi *api,
-                                     uint32_t base_pma) {
-    if (!mouse_check_screen_words(board, mem, api, base_pma)) {
-        return false;
-    }
-
-    int32_t gx = 0;
-    int32_t gy = 0;
-    int32_t xfrac = 0;
-    int32_t yfrac = 0;
-    int32_t fx = 0;
-    int32_t fy = 0;
-    int32_t lfx = 0;
-    int32_t lfy = 0;
-
-    if (!mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_X_POS, &gx) ||
-        gx < 0 || gx > 2048) {
-        return false;
-    }
-    if (!mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_Y_POS, &gy) ||
-        gy < 0 || gy > 2048) {
-        return false;
-    }
-    if (!mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_X_FRAC, &xfrac) ||
-        xfrac < 0 || xfrac > 1023) {
-        return false;
-    }
-    if (!mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_Y_FRAC, &yfrac) ||
-        yfrac < 0 || yfrac > 1023) {
-        return false;
-    }
-    if (!mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_FEP_X, &fx) ||
-        !mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_FEP_Y, &fy) ||
-        !mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_LAST_FEP_X, &lfx) ||
-        !mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_LAST_FEP_Y, &lfy)) {
-        return false;
-    }
-    return true;
-}
-
-static bool mouse_locate_struct(Xl1200MouseSync *ms, const IvoryCpu *cpu,
-                                const MerlinBoard *board, const IvoryMem *mem,
-                                const IvoryCoreApi *api) {
-    if (!ms || !cpu || !board || !mem || !api || !api->ivory_mem_peek_pma) {
-        return false;
-    }
-
-    if (ms->valid) {
-        if (mouse_check_screen_words(board, mem, api, ms->struct_pma)) {
-            return true;
-        }
-        ms->valid = false;
-    }
-
-    if (mem->ram_words <= (WM_OFF_SCR_BPP + 1U)) {
-        ms->locator_checked = true;
-        ms->valid = false;
-        return false;
-    }
-
-    uint32_t vram_span = (mem->vram_words != 0U) ? mem->vram_words : IVORY_EMU_VRAM_WORDS;
-    uint32_t limit = mem->ram_words - (WM_OFF_SCR_BPP - WM_OFF_SCR_BUF_ADDR);
-
-    for (uint32_t p = WM_OFF_SCR_BUF_ADDR; p < limit; p++) {
-        IvoryWord w0;
-        if (!api->ivory_mem_peek_pma(mem, p, &w0)) {
-            continue;
-        }
-        if (w0.q.data_type != DTP_PHYSICAL_ADDRESS ||
-            (uint32_t)w0.q.pointer < MERLIN_VRAM_BASE_PMA ||
-            (uint32_t)w0.q.pointer >= (MERLIN_VRAM_BASE_PMA + vram_span)) {
-            continue;
-        }
-        uint32_t base_pma = p - WM_OFF_SCR_BUF_ADDR;
-        if (mouse_validate_candidate(cpu, board, mem, api, base_pma)) {
-            ms->struct_pma = base_pma;
-            ms->off_fep_x = WM_OFF_FEP_X;
-            ms->off_fep_y = WM_OFF_FEP_Y;
-            ms->off_x_pos = WM_OFF_X_POS;
-            ms->off_y_pos = WM_OFF_Y_POS;
-            ms->off_x_speed = WM_OFF_X_SPEED;
-            ms->off_y_speed = WM_OFF_Y_SPEED;
-            ms->off_x_scale = WM_OFF_X_SCALE;
-            ms->off_y_scale = WM_OFF_Y_SCALE;
-            ms->off_last_fep_x = WM_OFF_LAST_FEP_X;
-            ms->off_last_fep_y = WM_OFF_LAST_FEP_Y;
-            ms->off_x_frac = WM_OFF_X_FRAC;
-            ms->off_y_frac = WM_OFF_Y_FRAC;
-            ms->off_screen_w = WM_OFF_SCR_WIDTH;
-            ms->valid = true;
-            ms->locator_checked = true;
-            return true;
-        }
-    }
-
-    ms->valid = false;
-    ms->locator_checked = true;
-    return false;
-}
-
-static void mouse_read_scale_array(const IvoryCpu *cpu, const IvoryMem *mem,
-                                   const IvoryCoreApi *api, uint32_t slot_pma,
-                                   bool is_y, int32_t out_scale[16]) {
-    /* Authentic Genera defaults (wired-console.lisp:677-684) */
-    out_scale[0] = 80;
-    out_scale[1] = is_y ? 614 : 682;
-    out_scale[2] = INT32_MAX;
-    out_scale[3] = is_y ? 1228 : 1365;
-    for (int i = 4; i < 16; i++) {
-        out_scale[i] = 2000;
-    }
-
-    if (!cpu || !mem || !api || !api->ivory_mem_peek_vma) {
-        return;
-    }
-
-    IvoryWord slot_word;
-    if (!mouse_peek_slot(cpu, mem, api, slot_pma, &slot_word) ||
-        slot_word.q.data_type != DTP_ARRAY) {
-        return;
-    }
-
-    uint32_t arr_vma = (uint32_t)slot_word.q.pointer;
-    IvoryWord hdr;
-    for (int hop = 0; hop < 4; hop++) {
-        if (!api->ivory_mem_peek_vma(cpu, arr_vma, &hdr, NULL)) {
-            return;
-        }
-        uint8_t dtp = (uint8_t)hdr.q.data_type;
-        if (dtp == DTP_HEADER_FORWARD || dtp == DTP_ONE_Q_FORWARD || dtp == DTP_GC_FORWARD) {
-            arr_vma = (uint32_t)hdr.q.pointer;
-            continue;
-        }
-        break;
-    }
-
-    if (hdr.q.data_type != DTP_HEADER_I ||
-        hdr.array_header.header_type != IVORY_HEADER_I_ARRAY ||
-        hdr.array_header.byte_packing != 0U) {
-        return;
-    }
-
-    uint8_t elt_type = (uint8_t)hdr.array_header.element_type;
-    if (elt_type != IVORY_ARRAY_ELT_FIXNUM && elt_type != IVORY_ARRAY_ELT_OBJECT) {
-        return;
-    }
-
-    uint32_t len = 0U;
-    uint32_t data_vma = 0U;
-    if (hdr.array_header.long_prefix_bit == 0U) {
-        len = (uint32_t)hdr.array_header.short_length;
-        data_vma = arr_vma + 1U;
-    } else if (hdr.long_array_header.displaced == 0U &&
-               hdr.long_array_header.dimensions == 1U) {
-        IvoryWord len_w;
-        if (!api->ivory_mem_peek_vma(cpu, arr_vma + 1U, &len_w, NULL) ||
-            len_w.q.data_type != DTP_FIXNUM) {
-            return;
-        }
-        len = (uint32_t)len_w.q.pointer;
-        data_vma = arr_vma + 2U;
-    } else {
-        return;
-    }
-
-    if (len < 4U) {
-        return;
-    }
-    uint32_t count = (len < 16U) ? len : 16U;
-    int32_t tmp[16];
-    for (int i = 0; i < 16; i++) {
-        tmp[i] = out_scale[i];
-    }
-
-    for (uint32_t i = 0U; i < count; i++) {
-        IvoryWord ew;
-        if (!api->ivory_mem_peek_vma(cpu, data_vma + i, &ew, NULL)) {
-            return;
-        }
-        if (elt_type == IVORY_ARRAY_ELT_OBJECT && ew.q.data_type != DTP_FIXNUM) {
-            return;
-        }
-        tmp[i] = ew.fixnum.value;
-    }
-
-    if (tmp[1] <= 0 || tmp[3] <= 0) {
-        return;
-    }
-    for (int i = 0; i < 16; i++) {
-        out_scale[i] = tmp[i];
-    }
-}
-
-static int32_t ash_right_10(int64_t val) {
-    if (val >= 0) {
-        return (int32_t)(val >> 10);
-    }
-    return (int32_t)(-(((-val) + 1023) >> 10));
-}
-
-/*
- * Exact inverse of Genera `scale-one` (wired-console.lisp:449-466) for one axis.
- */
-static int32_t mouse_solve_axis_delta(int32_t err, int32_t frac, int32_t speed,
-                                      const int32_t scale[16]) {
-    if (err == 0) {
-        return 0;
-    }
-    int32_t dir = (err > 0) ? 1 : -1;
-    int32_t decayed = 0;
-    if (speed > 0) {
-        decayed = speed - (int32_t)(((uint32_t)speed >> 4) & UINT32_C(0x07FFFFFF)) - 1;
-        if (decayed < 0) {
-            decayed = 0;
-        }
-    }
-
-    int32_t best_d = dir;
-    int64_t best_rem = INT64_MAX;
-    bool best_moves = false;
-
-    for (int32_t mag = 1; mag <= 64; mag++) {
-        int32_t d = dir * mag;
-        int32_t sp1 = decayed + 4 * mag;
-        int32_t mult = scale[15];
-        for (int i = 0; i < 14; i += 2) {
-            if (scale[i] > sp1) {
-                mult = scale[i + 1];
-                break;
-            }
-        }
-        int64_t scaled = (int64_t)frac + (int64_t)mult * (int64_t)d;
-        int32_t delta_px = ash_right_10(scaled);
-        int64_t diff = (int64_t)delta_px - (int64_t)err;
-        int64_t rem = (diff < 0) ? -diff : diff;
-        bool moves = (delta_px != 0);
-
-        bool better = false;
-        if (rem < best_rem) {
-            better = true;
-        } else if (rem == best_rem && moves && !best_moves) {
-            better = true;
-        }
-        if (better) {
-            best_rem = rem;
-            best_d = d;
-            best_moves = moves;
-            if (rem == 0) {
-                break;
-            }
-        }
-    }
-
-    /*
-     * If high-speed scaling (decayed >= scale[0]) would overshoot so far that
-     * even |d| == 1 fails to reduce |err| (e.g. err=+1, mult=1365 -> delta=+2),
-     * return 0 so speed decays cleanly below scale[0] without oscillating.
-     */
-    int64_t abs_err = (err < 0) ? -(int64_t)err : (int64_t)err;
-    if (best_rem >= abs_err && decayed >= scale[0]) {
-        return 0;
-    }
-
-    return best_d;
-}
-
-void sdl_console_set_mouse_sync(Xl1200Console *con, Xl1200MouseSync *sync) {
-    if (!con || !con->sdl_handle) {
-        return;
-    }
-    SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
-    state->mouse_sync = sync;
-}
-
-void mouse_sync_init(Xl1200MouseSync *ms, bool relative_mode) {
-    if (!ms) {
-        return;
-    }
-    memset(ms, 0, sizeof(*ms));
-    ms->relative_mode = relative_mode;
-}
-
-bool mouse_sync_get_guest_pos(Xl1200MouseSync *ms, const IvoryCpu *cpu,
-                              const MerlinBoard *board, const IvoryMem *mem,
-                              const IvoryCoreApi *api,
-                              int32_t *out_x, int32_t *out_y) {
-    if (!ms || !cpu || !board || !mem || !api || !api->ivory_mem_peek_pma) {
-        if (out_x) {
-            *out_x = 0;
-        }
-        if (out_y) {
-            *out_y = 0;
-        }
-        return false;
-    }
-
-    if (!mouse_locate_struct(ms, cpu, board, mem, api)) {
-        if (out_x) {
-            *out_x = 0;
-        }
-        if (out_y) {
-            *out_y = 0;
-        }
-        return false;
-    }
-
-    int32_t gx = 0;
-    int32_t gy = 0;
-    if (!mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_x_pos, &gx) ||
-        !mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_y_pos, &gy)) {
-        ms->valid = false;
-        if (out_x) {
-            *out_x = 0;
-        }
-        if (out_y) {
-            *out_y = 0;
-        }
-        return false;
-    }
-
-    ms->last_guest_x = gx;
-    ms->last_guest_y = gy;
-    if (out_x) {
-        *out_x = gx;
-    }
-    if (out_y) {
-        *out_y = gy;
-    }
-    return true;
-}
-
-void mouse_sync_step(Xl1200MouseSync *ms, const IvoryCpu *cpu,
-                     MerlinBoard *board, const IvoryMem *mem,
-                     const IvoryCoreApi *api, IvoryCheckpointStore *ckpts) {
-    if (!ms || !cpu || !board || !mem || !api || !api->console_hw_push_mouse || cpu->halted) {
-        return;
-    }
-    if (ms->relative_mode) {
-        return;
-    }
-
-    if (!ms->valid) {
-        bool due = !ms->locator_checked ||
-                   (cpu->instr_count < ms->last_servo_instr) ||
-                   ((cpu->instr_count - ms->last_servo_instr) >= MOUSE_SYNC_RESCAN_INSTR);
-        if (due) {
-            (void)mouse_locate_struct(ms, cpu, board, mem, api);
-            ms->last_servo_instr = cpu->instr_count;
-        }
-        if (!ms->valid) {
-            return;
-        }
-    }
-
-    if (!ms->pending && !ms->pending_btn_valid) {
-        return;
-    }
-
-    /* Wait until SLB Ch.A RX FIFO is drained by guest DMA/ISR */
-    if (board->console.rx_head != board->console.rx_tail) {
-        return;
-    }
-
-    /* Rate-limit bursts to give Genera's 15ms motion handler time to process */
-    if (ms->last_servo_instr != 0U &&
-        cpu->instr_count >= ms->last_servo_instr &&
-        (cpu->instr_count - ms->last_servo_instr) < MOUSE_SYNC_SERVO_INSTR) {
-        return;
-    }
-
-    int32_t prev_gx = ms->last_guest_x;
-    int32_t prev_gy = ms->last_guest_y;
-    int32_t gx = 0;
-    int32_t gy = 0;
-    if (!mouse_sync_get_guest_pos(ms, cpu, board, mem, api, &gx, &gy)) {
-        return;
-    }
-
-    /* Wait for Genera's 15ms wired-mouse-handle-motion to consume prior FEP delta */
-    int32_t fep_x = 0;
-    int32_t fep_y = 0;
-    int32_t last_fep_x = 0;
-    int32_t last_fep_y = 0;
-    if (!mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_fep_x, &fep_x) ||
-        !mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_fep_y, &fep_y) ||
-        !mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_last_fep_x, &last_fep_x) ||
-        !mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_last_fep_y, &last_fep_y)) {
-        return;
-    }
-    if (fep_x != last_fep_x || fep_y != last_fep_y) {
-        return;
-    }
-
-    int32_t err_x = ms->target_x - gx;
-    int32_t err_y = ms->target_y - gy;
-
-    if (err_x == 0 && err_y == 0) {
-        ms->pending = false;
-        ms->stall_count = 0U;
-        ms->servo_armed = false;
-        if (ms->pending_btn_valid) {
-            uint8_t btns = ms->pending_buttons;
-            ms->pending_btn_valid = false;
-            mouse_sync_record_event(ckpts, cpu->instr_count, 0, 0, btns);
-            api->console_hw_push_mouse(&board->console, 0, 0, btns);
-            ms->packets_sent++;
-            ms->last_servo_instr = cpu->instr_count;
-        }
-        return;
-    }
-
-    int32_t x_spd = 0;
-    int32_t y_spd = 0;
-    int32_t x_frac = 0;
-    int32_t y_frac = 0;
-    (void)mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_x_speed, &x_spd);
-    (void)mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_y_speed, &y_spd);
-    (void)mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_x_frac, &x_frac);
-    (void)mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_y_frac, &y_frac);
-    if (x_frac < 0 || x_frac > 1023) {
-        x_frac &= 1023;
-    }
-    if (y_frac < 0 || y_frac > 1023) {
-        y_frac &= 1023;
-    }
-
-    int32_t x_scale[16];
-    int32_t y_scale[16];
-    mouse_read_scale_array(cpu, mem, api, ms->struct_pma + ms->off_x_scale, false, x_scale);
-    mouse_read_scale_array(cpu, mem, api, ms->struct_pma + ms->off_y_scale, true, y_scale);
-
-    int32_t dx = mouse_solve_axis_delta(err_x, x_frac, x_spd, x_scale);
-    int32_t dy = mouse_solve_axis_delta(err_y, y_frac, y_spd, y_scale);
-    bool cooling = (err_x != 0 && dx == 0) || (err_y != 0 && dy == 0);
-
-    /*
-     * Edge-clamp / stall guard: if Genera clamps tv:mouse-x / tv:mouse-y at a
-     * sheet or screen boundary and 3 consecutive settled ticks produce zero
-     * cursor movement (gx == prev_gx && gy == prev_gy) while no axis is waiting
-     * for high-speed decay, stop retrying and deliver any deferred button edge.
-     */
-    if (ms->servo_armed && !cooling) {
-        if (gx != prev_gx || gy != prev_gy) {
-            ms->stall_count = 0U;
-        } else {
-            ms->stall_count++;
-            if (ms->stall_count >= MOUSE_SYNC_STALL_LIMIT) {
-                ms->pending = false;
-                ms->stall_count = 0U;
-                ms->servo_armed = false;
-                if (ms->pending_btn_valid) {
-                    uint8_t btns = ms->pending_buttons;
-                    ms->pending_btn_valid = false;
-                    mouse_sync_record_event(ckpts, cpu->instr_count, 0, 0, btns);
-                    api->console_hw_push_mouse(&board->console, 0, 0, btns);
-                    ms->packets_sent++;
-                    ms->last_servo_instr = cpu->instr_count;
-                }
-                return;
-            }
-        }
-    }
-
-    if (dx == 0 && dy == 0) {
-        ms->last_servo_instr = cpu->instr_count;
-        return;
-    }
-
-    uint8_t cur_buttons = board->console.mouse_buttons;
-    mouse_sync_record_event(ckpts, cpu->instr_count, dx, dy, cur_buttons);
-    api->console_hw_push_mouse(&board->console, dx, dy, cur_buttons);
-
-    uint32_t ax = (uint32_t)(dx < 0 ? -dx : dx);
-    uint32_t ay = (uint32_t)(dy < 0 ? -dy : dy);
-    ms->packets_sent += (uint64_t)((ax > ay) ? ax : ay);
-    ms->last_servo_instr = cpu->instr_count;
-    ms->servo_armed = true;
-}
-
-/* ========================================================================== *
- * Built-In YUV4MPEG2 (.y4m) Video Recorder (Xl1200VideoRec)                  *
- * ========================================================================== */
+typedef struct SdlVideoRecWorker {
+    pthread_t         thread;
+    bool              thread_started;
+    pthread_mutex_t   mu;
+    pthread_cond_t    cv_ready;
+    pthread_cond_t    cv_space;
+    bool              stop;
+    bool              io_error;
+    VideoRecSlot      slots[VIDEO_REC_RING_SLOTS];
+    uint32_t          head;
+    uint32_t          tail;
+    uint32_t          count;
+    Xl1200VideoRec   *rec;
+    VideoLedHoldState holds;
+} SdlVideoRecWorker;
 
 static uint8_t clamp_u8(int32_t v) {
     if (v < 0) {
@@ -1503,14 +1341,11 @@ static uint8_t clamp_u8(int32_t v) {
     return (uint8_t)v;
 }
 
-static void video_rec_encode_bt601(Xl1200VideoRec *rec, Xl1200Console *con,
-                                   const IvoryMem *mem) {
+static void video_rec_encode_argb_to_bt601(Xl1200VideoRec *rec) {
     uint32_t w = rec->width;
     uint32_t h = rec->height;
     uint32_t cw = w >> 1;
     uint32_t ch = h >> 1;
-
-    sdl_console_compose_frame(con, mem, rec->argb_buf, w, h);
 
     for (uint32_t y = 0U; y < h; y++) {
         const uint32_t *src = rec->argb_buf + (size_t)y * (size_t)w;
@@ -1549,7 +1384,7 @@ static void video_rec_encode_bt601(Xl1200VideoRec *rec, Xl1200Console *con,
     }
 }
 
-static bool video_rec_flush_encoded_frame(Xl1200VideoRec *rec) {
+static bool video_rec_write_encoded_frame(Xl1200VideoRec *rec) {
     size_t y_bytes = (size_t)rec->width * (size_t)rec->height;
     size_t uv_bytes = (size_t)(rec->width >> 1) * (size_t)(rec->height >> 1);
     if (fwrite("FRAME\n", 1U, 6U, rec->fp) != 6U ||
@@ -1558,7 +1393,141 @@ static bool video_rec_flush_encoded_frame(Xl1200VideoRec *rec) {
         fwrite(rec->v_buf, 1U, uv_bytes, rec->fp) != uv_bytes) {
         return false;
     }
-    rec->frames_written++;
+    return true;
+}
+
+static void *video_rec_worker_main(void *arg) {
+    SdlVideoRecWorker *w = (SdlVideoRecWorker *)arg;
+    Xl1200VideoRec *rec = w->rec;
+
+    for (;;) {
+        pthread_mutex_lock(&w->mu);
+        while (w->count == 0U && !w->stop) {
+            pthread_cond_wait(&w->cv_ready, &w->mu);
+        }
+        if (w->count == 0U && w->stop) {
+            pthread_mutex_unlock(&w->mu);
+            break;
+        }
+        uint32_t slot_idx = w->head;
+        bool had_err = w->io_error;
+        pthread_mutex_unlock(&w->mu);
+
+        bool write_ok = !had_err;
+        if (write_ok) {
+            const VideoRecSlot *s = &w->slots[slot_idx];
+            blit_vram_region_u32(s->vram_bits, s->vram_words, s->video_ctrl,
+                                 s->full_w, s->full_h, s->words_per_line,
+                                 s->src_x, s->src_y,
+                                 rec->argb_buf, rec->width, s->blit_h);
+            if (s->draw_bar && rec->height >= (s->blit_h + XL1200_STATUS_BAR_HEIGHT)) {
+                render_status_bar_snap(s->cpu_halted, s->cpu_paused,
+                                       s->shutdown_armed, s->mouse_captured,
+                                       &s->status, &w->holds,
+                                       rec->argb_buf, rec->width, rec->height,
+                                       rec->height - XL1200_STATUS_BAR_HEIGHT);
+            }
+            video_rec_encode_argb_to_bt601(rec);
+            for (uint32_t r = 0U; r < s->repeat_count; r++) {
+                if (!video_rec_write_encoded_frame(rec)) {
+                    write_ok = false;
+                    break;
+                }
+            }
+        }
+
+        pthread_mutex_lock(&w->mu);
+        if (!write_ok) {
+            w->io_error = true;
+        }
+        w->head = (w->head + 1U) % VIDEO_REC_RING_SLOTS;
+        w->count--;
+        pthread_cond_signal(&w->cv_space);
+        pthread_mutex_unlock(&w->mu);
+    }
+
+    return NULL;
+}
+
+static bool video_rec_enqueue_snapshot(Xl1200VideoRec *rec, const Xl1200Console *con,
+                                       const IvoryMem *mem, uint32_t repeat_count) {
+    if (!rec || !rec->active || !rec->worker || !con || !mem || repeat_count == 0U) {
+        return false;
+    }
+
+    SdlVideoRecWorker *w = (SdlVideoRecWorker *)rec->worker;
+
+    pthread_mutex_lock(&w->mu);
+    while (w->count >= VIDEO_REC_RING_SLOTS && !w->stop && !w->io_error) {
+        pthread_cond_wait(&w->cv_space, &w->mu);
+    }
+    if (w->stop || w->io_error) {
+        pthread_mutex_unlock(&w->mu);
+        return false;
+    }
+    uint32_t slot_idx = w->tail;
+    pthread_mutex_unlock(&w->mu);
+
+    VideoRecSlot *s = &w->slots[slot_idx];
+    uint32_t full_w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
+    uint32_t full_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    uint32_t words_per_line = (con->words_per_line != 0U)
+                                  ? con->words_per_line
+                                  : XL1200_VRAM_STRIDE_WORDS;
+    uint32_t vx = 0U;
+    uint32_t vy = 0U;
+    uint32_t vw = full_w;
+    uint32_t vh = full_h;
+    resolve_viewport(con, &vx, &vy, &vw, &vh);
+
+    bool use_trim = (con->overscan_trim && rec->width < full_w);
+    uint32_t src_x = use_trim ? vx : 0U;
+    uint32_t src_y = use_trim ? vy : 0U;
+    uint32_t vram_h = use_trim ? vh : full_h;
+    uint32_t blit_h = (rec->height < vram_h) ? rec->height : vram_h;
+
+    uint32_t max_row = src_y + blit_h;
+    if (max_row > full_h) {
+        max_row = full_h;
+    }
+    uint32_t copy_words = max_row * words_per_line;
+    if (copy_words > s->vram_cap) {
+        copy_words = s->vram_cap;
+    }
+    if (mem->vram && copy_words > 0U) {
+        uint32_t avail = (mem->vram_words < copy_words) ? mem->vram_words : copy_words;
+        for (uint32_t i = 0U; i < avail; i++) {
+            s->vram_bits[i] = (uint32_t)mem->vram[i].q.pointer;
+        }
+        if (avail < copy_words) {
+            memset(s->vram_bits + avail, 0, (size_t)(copy_words - avail) * sizeof(uint32_t));
+        }
+        s->vram_words = copy_words;
+    } else {
+        s->vram_words = 0U;
+    }
+
+    s->video_ctrl = con->video_ctrl;
+    s->full_w = full_w;
+    s->full_h = full_h;
+    s->words_per_line = words_per_line;
+    s->src_x = src_x;
+    s->src_y = src_y;
+    s->blit_h = blit_h;
+    s->draw_bar = (rec->height >= (blit_h + XL1200_STATUS_BAR_HEIGHT));
+    s->cpu_halted = con->cpu_halted;
+    s->cpu_paused = con->cpu_paused;
+    s->shutdown_armed = con->shutdown_armed;
+    s->mouse_captured = con->mouse_captured;
+    capture_status_snap(mem, &s->status);
+    s->repeat_count = repeat_count;
+
+    pthread_mutex_lock(&w->mu);
+    w->tail = (w->tail + 1U) % VIDEO_REC_RING_SLOTS;
+    w->count++;
+    rec->frames_written += (uint64_t)repeat_count;
+    pthread_cond_signal(&w->cv_ready);
+    pthread_mutex_unlock(&w->mu);
     return true;
 }
 
@@ -1576,12 +1545,13 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
         clamped_fps = 60U;
     }
 
-    uint32_t w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
-    uint32_t h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
-    uint32_t total_h = con->status_bar_enabled ? (h + XL1200_STATUS_BAR_HEIGHT) : h;
-    w &= ~UINT32_C(1);
+    uint32_t vw = XL1200_CONSOLE_WIDTH;
+    uint32_t vh = XL1200_CONSOLE_HEIGHT;
+    resolve_viewport(con, NULL, NULL, &vw, &vh);
+    uint32_t total_h = con->status_bar_enabled ? (vh + XL1200_STATUS_BAR_HEIGHT) : vh;
+    vw &= ~UINT32_C(1);
     total_h &= ~UINT32_C(1);
-    if (w == 0U || total_h == 0U) {
+    if (vw == 0U || total_h == 0U) {
         return IVORY_ERR_INVALID_ARG;
     }
 
@@ -1590,13 +1560,35 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
         return IVORY_ERR_IO;
     }
 
-    size_t y_bytes = (size_t)w * (size_t)total_h;
-    size_t uv_bytes = (size_t)(w >> 1) * (size_t)(total_h >> 1);
+    size_t y_bytes = (size_t)vw * (size_t)total_h;
+    size_t uv_bytes = (size_t)(vw >> 1) * (size_t)(total_h >> 1);
     uint32_t *argb_buf = (uint32_t *)malloc(y_bytes * sizeof(uint32_t));
     uint8_t *y_buf = (uint8_t *)malloc(y_bytes);
     uint8_t *u_buf = (uint8_t *)malloc(uv_bytes);
     uint8_t *v_buf = (uint8_t *)malloc(uv_bytes);
-    if (!argb_buf || !y_buf || !u_buf || !v_buf) {
+    SdlVideoRecWorker *worker = (SdlVideoRecWorker *)calloc(1U, sizeof(SdlVideoRecWorker));
+
+    uint32_t full_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    uint32_t stride = (con->words_per_line != 0U) ? con->words_per_line : XL1200_VRAM_STRIDE_WORDS;
+    uint32_t slot_cap = full_h * stride;
+
+    bool alloc_ok = (argb_buf && y_buf && u_buf && v_buf && worker);
+    if (alloc_ok) {
+        for (uint32_t i = 0U; i < VIDEO_REC_RING_SLOTS; i++) {
+            worker->slots[i].vram_bits = (uint32_t *)malloc((size_t)slot_cap * sizeof(uint32_t));
+            worker->slots[i].vram_cap = slot_cap;
+            if (!worker->slots[i].vram_bits) {
+                alloc_ok = false;
+            }
+        }
+    }
+    if (!alloc_ok) {
+        if (worker) {
+            for (uint32_t i = 0U; i < VIDEO_REC_RING_SLOTS; i++) {
+                free(worker->slots[i].vram_bits);
+            }
+            free(worker);
+        }
         free(argb_buf);
         free(y_buf);
         free(u_buf);
@@ -1605,7 +1597,11 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
         return IVORY_ERR_OOM;
     }
 
-    if (fprintf(fp, "YUV4MPEG2 W%u H%u F%u:1 Ip A1:1 C420mpeg2\n", w, total_h, clamped_fps) < 0) {
+    if (fprintf(fp, "YUV4MPEG2 W%u H%u F%u:1 Ip A1:1 C420mpeg2\n", vw, total_h, clamped_fps) < 0) {
+        for (uint32_t i = 0U; i < VIDEO_REC_RING_SLOTS; i++) {
+            free(worker->slots[i].vram_bits);
+        }
+        free(worker);
         free(argb_buf);
         free(y_buf);
         free(u_buf);
@@ -1619,7 +1615,7 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
     rec->active = true;
     rec->fps = clamped_fps;
     rec->frame_interval_us = UINT32_C(1000000) / clamped_fps;
-    rec->width = w;
+    rec->width = vw;
     rec->height = total_h;
     rec->has_last_us = true;
     rec->last_clock_us = cur_clock_us;
@@ -1630,10 +1626,39 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
     rec->y_buf = y_buf;
     rec->u_buf = u_buf;
     rec->v_buf = v_buf;
+    rec->worker = worker;
     snprintf(rec->path, sizeof(rec->path), "%s", path);
 
-    video_rec_encode_bt601(rec, con, mem);
-    if (!video_rec_flush_encoded_frame(rec)) {
+    worker->rec = rec;
+    pthread_mutex_init(&worker->mu, NULL);
+    pthread_cond_init(&worker->cv_ready, NULL);
+    pthread_cond_init(&worker->cv_space, NULL);
+
+    if (pthread_create(&worker->thread, NULL, video_rec_worker_main, worker) != 0) {
+        pthread_cond_destroy(&worker->cv_space);
+        pthread_cond_destroy(&worker->cv_ready);
+        pthread_mutex_destroy(&worker->mu);
+        for (uint32_t i = 0U; i < VIDEO_REC_RING_SLOTS; i++) {
+            free(worker->slots[i].vram_bits);
+        }
+        free(worker);
+        rec->worker = NULL;
+        free(argb_buf);
+        free(y_buf);
+        free(u_buf);
+        free(v_buf);
+        rec->argb_buf = NULL;
+        rec->y_buf = NULL;
+        rec->u_buf = NULL;
+        rec->v_buf = NULL;
+        fclose(fp);
+        rec->fp = NULL;
+        rec->active = false;
+        return IVORY_ERR_IO;
+    }
+    worker->thread_started = true;
+
+    if (!video_rec_enqueue_snapshot(rec, con, mem, 1U)) {
         video_rec_stop(rec, NULL, NULL);
         return IVORY_ERR_IO;
     }
@@ -1642,7 +1667,7 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
 
 void video_rec_maybe_capture(Xl1200VideoRec *rec, Xl1200Console *con,
                              const IvoryMem *mem, uint32_t cur_clock_us) {
-    if (!rec || !rec->active || !rec->fp || !con || !mem) {
+    if (!rec || !rec->active || !rec->fp || !rec->worker || !con || !mem) {
         return;
     }
 
@@ -1660,8 +1685,7 @@ void video_rec_maybe_capture(Xl1200VideoRec *rec, Xl1200Console *con,
 
     if (delta_us > UINT32_C(1000000)) {
         /* Large forward jump or clock rewind/load: emit 1 resync frame cleanly */
-        video_rec_encode_bt601(rec, con, mem);
-        if (!video_rec_flush_encoded_frame(rec)) {
+        if (!video_rec_enqueue_snapshot(rec, con, mem, 1U)) {
             video_rec_stop(rec, NULL, NULL);
             return;
         }
@@ -1674,18 +1698,17 @@ void video_rec_maybe_capture(Xl1200VideoRec *rec, Xl1200Console *con,
         return;
     }
 
-    video_rec_encode_bt601(rec, con, mem);
-    uint32_t written = 0U;
-    while (rec->virtual_us >= rec->next_capture_us && written < 4U) {
-        if (!video_rec_flush_encoded_frame(rec)) {
-            video_rec_stop(rec, NULL, NULL);
-            return;
-        }
+    uint32_t repeat = 0U;
+    while (rec->virtual_us >= rec->next_capture_us && repeat < 4U) {
         rec->next_capture_us += (uint64_t)rec->frame_interval_us;
-        written++;
+        repeat++;
     }
     if (rec->virtual_us >= rec->next_capture_us) {
         rec->next_capture_us = rec->virtual_us + (uint64_t)rec->frame_interval_us;
+    }
+
+    if (repeat > 0U && !video_rec_enqueue_snapshot(rec, con, mem, repeat)) {
+        video_rec_stop(rec, NULL, NULL);
     }
 }
 
@@ -1693,10 +1716,32 @@ void video_rec_stop(Xl1200VideoRec *rec, Xl1200Console *con, const IvoryMem *mem
     if (!rec) {
         return;
     }
-    if (rec->active && rec->fp && con && mem) {
-        video_rec_encode_bt601(rec, con, mem);
-        (void)video_rec_flush_encoded_frame(rec);
+
+    if (rec->active && rec->fp && rec->worker && con && mem) {
+        (void)video_rec_enqueue_snapshot(rec, con, mem, 1U);
     }
+
+    SdlVideoRecWorker *w = (SdlVideoRecWorker *)rec->worker;
+    if (w) {
+        if (w->thread_started) {
+            pthread_mutex_lock(&w->mu);
+            w->stop = true;
+            pthread_cond_broadcast(&w->cv_ready);
+            pthread_cond_broadcast(&w->cv_space);
+            pthread_mutex_unlock(&w->mu);
+            (void)pthread_join(w->thread, NULL);
+            w->thread_started = false;
+        }
+        pthread_cond_destroy(&w->cv_space);
+        pthread_cond_destroy(&w->cv_ready);
+        pthread_mutex_destroy(&w->mu);
+        for (uint32_t i = 0U; i < VIDEO_REC_RING_SLOTS; i++) {
+            free(w->slots[i].vram_bits);
+        }
+        free(w);
+        rec->worker = NULL;
+    }
+
     if (rec->fp) {
         fflush(rec->fp);
         fclose(rec->fp);

@@ -23,6 +23,9 @@ static bool g_stub_high_irq_asserted = false;
 static bool g_stub_low_irq_asserted = false;
 static uint64_t g_stub_merlin_ticks = 0U;
 static uint64_t g_stub_merlin_calls = 0U;
+static uint64_t g_stub_dma_service_calls = 0U;
+static uint64_t g_stub_icache_resolve_calls = 0U;
+static bool g_stub_icache_enabled = true;
 static uint32_t g_stub_map_cache_invalidations = 0U;
 static IvoryWord g_stub_boot_comm[IVORY_BOOT_COMM_AREA_WORDS];
 static bool g_fault_read_enabled = false;
@@ -58,6 +61,9 @@ static void reset_test_env(IvoryCpu *cpu, IvoryMem *mem, MerlinBoard *board, uin
     g_stub_low_irq_asserted = false;
     g_stub_merlin_ticks = 0U;
     g_stub_merlin_calls = 0U;
+    g_stub_dma_service_calls = 0U;
+    g_stub_icache_resolve_calls = 0U;
+    g_stub_icache_enabled = true;
     g_stub_map_cache_invalidations = 0U;
     g_fault_read_enabled = false;
     g_fault_read_vma = 0U;
@@ -104,6 +110,25 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
     g_stub_merlin_ticks += delta_us;
 }
 
+void merlin_service_dma(MerlinBoard *board, IvoryCpu *cpu) {
+    (void)board;
+    (void)cpu;
+    g_stub_dma_service_calls++;
+}
+
+void merlin_refresh_irq_cache(MerlinBoard *board) {
+    if (!board) {
+        return;
+    }
+    board->irq_active_cached =
+        (g_stub_high_irq_asserted ? 1U : 0U) | (g_stub_low_irq_asserted ? 2U : 0U);
+}
+
+uint64_t merlin_us_until_next_timer_irq(const MerlinBoard *board) {
+    (void)board;
+    return UINT64_MAX;
+}
+
 bool merlin_irq_asserted(const MerlinBoard *board) {
     (void)board;
     return g_stub_high_irq_asserted || g_stub_low_irq_asserted;
@@ -120,20 +145,42 @@ bool merlin_low_prio_irq_asserted(const MerlinBoard *board) {
 }
 
 void ivory_mem_invalidate_map_cache(IvoryMem *mem) {
-    (void)mem;
+    if (mem) {
+        mem->map_epoch++;
+    }
     g_stub_map_cache_invalidations++;
 }
 
 void ivory_mem_invalidate_map_entry(IvoryMem *mem, uint32_t vma) {
-    (void)mem;
+    if (mem) {
+        mem->map_epoch++;
+    }
     (void)vma;
 }
 
 void ivory_mem_load_map_entry(IvoryMem *mem, uint32_t vma, uint32_t pht1_raw, bool only_if_matching) {
-    (void)mem;
+    if (mem) {
+        mem->map_epoch++;
+    }
     (void)vma;
     (void)pht1_raw;
     (void)only_if_matching;
+}
+
+const IvoryWord *ivory_mem_resolve_icache_page(IvoryCpu *cpu, uint32_t vma, uint32_t *out_epoch) {
+    g_stub_icache_resolve_calls++;
+    if (!g_stub_icache_enabled || !cpu || !cpu->mem) {
+        return NULL;
+    }
+    uint32_t pma = (vma >= IVORY_VMA_EQUALS_PMA_BASE) ? (vma & IVORY_VMA_EQUALS_PMA_MASK) : vma;
+    uint32_t base_pma = pma & ~UINT32_C(0xFF);
+    if (base_pma < TEST_RAM_WORDS && (TEST_RAM_WORDS - base_pma) >= 256U) {
+        if (out_epoch) {
+            *out_epoch = cpu->mem->map_epoch;
+        }
+        return &g_ram[base_pma];
+    }
+    return NULL;
 }
 
 bool ivory_mem_peek_vma(const IvoryCpu *cpu, uint32_t vma, IvoryWord *out, uint32_t *out_pma) {
@@ -470,11 +517,11 @@ static void test_sequencer_evcp_calls_and_closures(void) {
     IvoryWord tos = ivory_cpu_tos(&cpu);
     assert(tos.q.data_type == DTP_FIXNUM && tos.q.pointer == 92U);
     assert(cpu.fp.q.pointer == UINT32_C(0xF8000000));
-    assert(g_stub_merlin_calls == cpu.instr_count);
+    assert(g_stub_merlin_calls == (cpu.instr_count / IVORY_INSTRS_PER_US));
     assert(g_stub_merlin_ticks == (cpu.instr_count / IVORY_INSTRS_PER_US));
     assert(cpu.microsecond_clock == 0U); /* merlin_tick owns clock when board is attached */
 
-    /* Verify exact 4-instruction-per-us pacing with board attached (1us on every 4th instr, 0us on others) */
+    /* Verify exact 4-instruction-per-us pacing with board attached (merlin_tick called only on 4th instr) */
     reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001040));
     for (uint32_t w = 0U; w < 4U; w++) {
         g_ram[0x1040U + w] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_NO_OP, 0U, 0U),
@@ -483,11 +530,12 @@ static void test_sequencer_evcp_calls_and_closures(void) {
     for (uint64_t step = 1U; step <= 8U; step++) {
         uint64_t prev_ticks = g_stub_merlin_ticks;
         assert(ivory_cpu_step(&cpu) == IVORY_OK);
-        assert(g_stub_merlin_calls == step);
+        assert(g_stub_merlin_calls == (step / IVORY_INSTRS_PER_US));
         uint64_t delta = g_stub_merlin_ticks - prev_ticks;
         assert(delta == (((step % IVORY_INSTRS_PER_US) == 0U) ? 1U : 0U));
     }
     assert(g_stub_merlin_ticks == 2U);
+    assert(g_stub_dma_service_calls == 0U);
 
     /* Verify fallback microsecond_clock without a board increments by 1 every 4 instructions */
     reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001040));
@@ -503,20 +551,17 @@ static void test_sequencer_evcp_calls_and_closures(void) {
     assert(g_stub_merlin_calls == 0U);
 
     /*
-     * Verify external_clock (CLOCK_MONOTONIC real-time mode) & IvoryCpu ABI layout:
-     *   - _reserved keeps 9 uint64_t slots alongside external_clock + _clk_pad[7] + fpa (48 B).
-     *   - When external_clock == true: merlin_tick is called every instruction with
-     *     tick_us == 0U (DMA remains immediate), and microsecond_clock stays unchanged.
-     *   - Toggling external_clock == false resumes 1U every IVORY_INSTRS_PER_US (4) instrs.
+     * Verify external_clock (CLOCK_MONOTONIC real-time mode), DMA pending fast path,
+     * stack-local 1-page I-cache + map_epoch invalidation, and page-aligned IvoryCpu ABI:
      */
-    _Static_assert((sizeof(((IvoryCpu *)0)->_reserved) / sizeof(uint64_t)) == 9U,
-                   "IvoryCpu._reserved must remain 9 uint64_t slots");
+    _Static_assert(sizeof(IvoryCpu) == 4096U && (sizeof(IvoryCpu) % 4096U) == 0U,
+                   "IvoryCpu ABI size must be 4096 bytes");
+    _Static_assert((sizeof(((IvoryCpu *)0)->_reserved) / sizeof(uint64_t)) == 248U,
+                   "IvoryCpu._reserved must remain 248 uint64_t slots");
     _Static_assert(sizeof(((IvoryCpu *)0)->external_clock) + sizeof(((IvoryCpu *)0)->_clk_pad) == 8U,
                    "external_clock + _clk_pad must occupy 8 bytes");
     _Static_assert(sizeof(IvoryFpaState) == 48U,
                    "IvoryFpaState must occupy 48 bytes (6 uint64_t slots)");
-    _Static_assert(sizeof(IvoryCpu) == 2184U,
-                   "IvoryCpu ABI size must remain 2184 bytes");
 
     reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001040));
     for (uint32_t w = 0U; w < 16U; w++) {
@@ -524,20 +569,43 @@ static void test_sequencer_evcp_calls_and_closures(void) {
                                        hw_enc(OP_NO_OP, 0U, 0U));
     }
     cpu.external_clock = true;
+    board.dma_service_pending = 0U;
     for (uint64_t step = 1U; step <= 16U; step++) {
         assert(ivory_cpu_step(&cpu) == IVORY_OK);
     }
-    assert(g_stub_merlin_calls == 16U);
+    /* Zero per-instruction merlin_tick or DMA service calls when external_clock && !dma_pending */
+    assert(g_stub_merlin_calls == 0U);
     assert(g_stub_merlin_ticks == 0U);
+    assert(g_stub_dma_service_calls == 0U);
     assert(cpu.microsecond_clock == 0U);
 
-    /* Toggle external_clock off -> resumes advancing 1U every 4 instructions */
+    /* When dma_service_pending != 0 in external_clock mode, merlin_service_dma runs without merlin_tick */
+    board.dma_service_pending = 1U;
+    for (uint64_t step = 1U; step <= 4U; step++) {
+        assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    }
+    assert(g_stub_merlin_calls == 0U);
+    assert(g_stub_dma_service_calls == 4U);
+    board.dma_service_pending = 0U;
+
+    /* Toggle external_clock off -> resumes 1U merlin_tick every 4 instructions */
     cpu.external_clock = false;
     for (uint64_t step = 1U; step <= 8U; step++) {
         assert(ivory_cpu_step(&cpu) == IVORY_OK);
     }
-    assert(g_stub_merlin_calls == 24U);
+    assert(g_stub_merlin_calls == 2U);
     assert(g_stub_merlin_ticks == 2U);
+    assert(g_stub_dma_service_calls == 4U);
+
+    /* With external_clock == false and dma_service_pending != 0: 3 DMA calls + 1 merlin_tick per 4 instrs */
+    board.dma_service_pending = 1U;
+    for (uint64_t step = 1U; step <= 4U; step++) {
+        assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    }
+    assert(g_stub_merlin_calls == 3U);
+    assert(g_stub_merlin_ticks == 3U);
+    assert(g_stub_dma_service_calls == 7U);
+    board.dma_service_pending = 0U;
 
     /* Verify external_clock == true with no board attached leaves microsecond_clock unchanged */
     reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001040));
@@ -556,6 +624,29 @@ static void test_sequencer_evcp_calls_and_closures(void) {
     /* Reset preserves external_clock flag */
     ivory_cpu_reset(&cpu, UINT32_C(0xF8001040));
     assert(cpu.external_clock == true);
+
+    /* Verify stack-local 1-page I-cache in ivory_cpu_run(), page crossing, and map_epoch invalidation */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF80010FE));
+    /* Two words on page 0x10 (0x10FE, 0x10FF) + two words on page 0x11 (0x1100, 0x1101):
+     * 0x10FE: NO_OP | NO_OP (1st resolve)
+     * 0x10FF: NO_OP | NO_OP (same page -> cache hit)
+     * 0x1100: WRITE_INTERNAL_REGISTER(MAP_CACHE_CONTROL=0o026) | NO_OP (page cross -> 2nd resolve;
+     *         write with bit 0 == 0 calls ivory_mem_invalidate_map_cache -> bumps map_epoch!)
+     * 0x1101: NO_OP | NO_OP (same page, but map_epoch bumped -> 3rd resolve!)
+     */
+    g_ram[0x10FE] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_NO_OP, 0U, 0U), hw_enc(OP_NO_OP, 0U, 0U));
+    g_ram[0x10FF] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_NO_OP, 0U, 0U), hw_enc(OP_NO_OP, 0U, 0U));
+    g_ram[0x1100] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_MAP_CACHE_CONTROL),
+                              hw_enc(OP_NO_OP, 0U, 0U));
+    g_ram[0x1101] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_NO_OP, 0U, 0U), hw_enc(OP_NO_OP, 0U, 0U));
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+
+    uint32_t epoch_before = mem.map_epoch;
+    assert(ivory_cpu_run(&cpu, 8U, 0U, false) == IVORY_OK);
+    assert(cpu.instr_count == 8U);
+    assert(mem.map_epoch == epoch_before + 1U);
+    assert(g_stub_icache_resolve_calls == 3U); /* page 0x10, page 0x11, then post-epoch-bump re-resolve */
 }
 
 static void test_traps_fep_and_double_fault(void) {
@@ -767,6 +858,7 @@ static void test_entry_rest_return_multi_and_block_ops(void) {
     cpu.cr.bits.trace_pending = 1U;
     g_stub_low_irq_asserted = true;
     g_stub_high_irq_asserted = true;
+    merlin_refresh_irq_cache(&board);
     assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
     assert(cpu.last_trap == IVORY_TRAP_HIGH_PRIO_SEQ_BREAK);
     assert(cpu.pc.q.pointer == UINT32_C(0xF8001600));
@@ -779,6 +871,7 @@ static void test_entry_rest_return_multi_and_block_ops(void) {
         ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_IO, DTP_EVEN_PC, UINT32_C(0xF8001600));
     cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EXTRA_STACK;
     g_stub_high_irq_asserted = true;
+    merlin_refresh_irq_cache(&board);
     assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
     assert(cpu.last_trap == IVORY_TRAP_HIGH_PRIO_SEQ_BREAK);
     assert(cpu.cr.bits.trap_mode == IVORY_TRAP_MODE_IO);
@@ -789,6 +882,7 @@ static void test_entry_rest_return_multi_and_block_ops(void) {
     cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_IO;
     g_stub_high_irq_asserted = true;
     g_stub_low_irq_asserted = true;
+    merlin_refresh_irq_cache(&board);
     cpu.preempt_reg = 0x01U;
     assert(ivory_cpu_step(&cpu) == IVORY_OK);
     assert(cpu.pc.q.pointer == UINT32_C(0xF8001501));
@@ -802,6 +896,7 @@ static void test_entry_rest_return_multi_and_block_ops(void) {
     cpu.preempt_reg = 0x01U;
     cpu.cr.bits.trace_pending = 1U;
     g_stub_low_irq_asserted = true;
+    merlin_refresh_irq_cache(&board);
     assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
     assert(cpu.last_trap == IVORY_TRAP_LOW_PRIO_SEQ_BREAK);
     assert(cpu.pc.q.pointer == UINT32_C(0xF8001610));
@@ -812,6 +907,7 @@ static void test_entry_rest_return_multi_and_block_ops(void) {
     g_ram[0x1500] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_NO_OP, 0U), 0U);
     cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EXTRA_STACK;
     g_stub_low_irq_asserted = true;
+    merlin_refresh_irq_cache(&board);
     cpu.preempt_reg = 0x01U;
     assert(ivory_cpu_step(&cpu) == IVORY_OK);
     assert(cpu.pc.q.pointer == UINT32_C(0xF8001501));
@@ -837,8 +933,25 @@ static void test_entry_rest_return_multi_and_block_ops(void) {
     cpu.cr.bits.trace_pending = 1U;
     g_stub_high_irq_asserted = true;
     g_stub_low_irq_asserted = true;
+    merlin_refresh_irq_cache(&board);
     assert(ivory_cpu_step(&cpu) == IVORY_OK);
     assert(cpu.pc.q.pointer == UINT32_C(0xF8001501));
+
+    /* 8) Cached IRQ gate: irq_active_cached == 0 skips IRQ polling until refreshed */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001500));
+    g_ram[0x1500] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_NO_OP, 0U), 0U);
+    g_ram[0x1501] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_NO_OP, 0U), 0U);
+    g_trap_mem[IVORY_TRAP_HIGH_PRIO_SEQ_BREAK] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_IO, DTP_EVEN_PC, UINT32_C(0xF8001600));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_stub_high_irq_asserted = true;
+    board.irq_active_cached = 0U;
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001501));
+    merlin_refresh_irq_cache(&board);
+    assert(board.irq_active_cached != 0U);
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_HIGH_PRIO_SEQ_BREAK);
 }
 
 static void test_verifier_regressions(void) {

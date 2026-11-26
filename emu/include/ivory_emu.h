@@ -43,6 +43,11 @@ extern "C" {
 #define XL1200_CONSOLE_WORDS_PER_LINE 64U /* 2048-px hardware stride (36 visible words) */
 #define XL1200_STATUS_BAR_HEIGHT      28U
 
+#define XL1200_OVERSCAN_TRIM_X        34U
+#define XL1200_OVERSCAN_TRIM_Y        34U
+#define XL1200_OVERSCAN_TRIM_W        1084U
+#define XL1200_OVERSCAN_TRIM_H        812U
+
 /* ========================================================================== *
  * 2. STATUS CODES, MEMORY CYCLES & TRAP VECTORS                              *
  * ========================================================================== */
@@ -334,6 +339,15 @@ struct Xl1200Console {
     uint8_t  eth_tx_hold;
     uint8_t  eth_rx_hold;
     uint8_t  eth_cd_hold;
+    bool     overscan_trim;
+    bool     pause_toggle_requested;
+    bool     shutdown_armed;
+    bool     mouse_captured;
+    uint64_t shutdown_arm_ms;
+    uint32_t view_x;
+    uint32_t view_y;
+    uint32_t view_w;
+    uint32_t view_h;
     void    *sdl_handle;
 };
 
@@ -349,37 +363,6 @@ void        console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint3
 void        console_hw_set_serial_callbacks(Xl1200Console *con, const Xl1200SerialCallbacks *cb);
 bool        console_hw_push_serial_rx(Xl1200Console *con, uint8_t channel, uint8_t byte_val);
 bool        console_hw_pop_serial_tx(Xl1200Console *con, uint8_t channel, uint8_t *out_byte);
-
-typedef struct Xl1200MouseSync {
-    bool     relative_mode;
-    bool     locator_checked;
-    bool     valid;
-    bool     pending;
-    bool     pending_btn_valid;
-    uint8_t  pending_buttons;
-    uint8_t  stall_count;
-    bool     servo_armed;
-    uint32_t struct_pma;
-    uint32_t off_fep_x;
-    uint32_t off_fep_y;
-    uint32_t off_x_pos;
-    uint32_t off_y_pos;
-    uint32_t off_x_speed;
-    uint32_t off_y_speed;
-    uint32_t off_x_scale;
-    uint32_t off_y_scale;
-    uint32_t off_last_fep_x;
-    uint32_t off_last_fep_y;
-    uint32_t off_x_frac;
-    uint32_t off_y_frac;
-    uint32_t off_screen_w;
-    int32_t  target_x;
-    int32_t  target_y;
-    int32_t  last_guest_x;
-    int32_t  last_guest_y;
-    uint64_t last_servo_instr;
-    uint64_t packets_sent;
-} Xl1200MouseSync;
 
 typedef struct Xl1200VideoRec {
     FILE     *fp;
@@ -397,26 +380,19 @@ typedef struct Xl1200VideoRec {
     uint8_t  *y_buf;
     uint8_t  *u_buf;
     uint8_t  *v_buf;
+    void     *worker;
     char      path[512];
 } Xl1200VideoRec;
 
 IvoryStatus sdl_console_open(Xl1200Console *con, const char *title);
 void        sdl_console_close(Xl1200Console *con);
+bool        sdl_console_prepare_frame(Xl1200Console *con, const IvoryMem *mem);
+void        sdl_console_flush_present(Xl1200Console *con, bool texture_dirty);
 void        sdl_console_present(Xl1200Console *con, const IvoryMem *mem);
 void        sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
                                       uint32_t *dst_argb, uint32_t width,
                                       uint32_t total_height);
 void        sdl_console_poll_events(Xl1200Console *con);
-void        sdl_console_set_mouse_sync(Xl1200Console *con, Xl1200MouseSync *sync);
-
-void        mouse_sync_init(Xl1200MouseSync *ms, bool relative_mode);
-bool        mouse_sync_get_guest_pos(Xl1200MouseSync *ms, const IvoryCpu *cpu,
-                                     const MerlinBoard *board, const IvoryMem *mem,
-                                     const IvoryCoreApi *api,
-                                     int32_t *out_x, int32_t *out_y);
-void        mouse_sync_step(Xl1200MouseSync *ms, const IvoryCpu *cpu,
-                            MerlinBoard *board, const IvoryMem *mem,
-                            const IvoryCoreApi *api, IvoryCheckpointStore *ckpts);
 
 IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
                             Xl1200Console *con, const IvoryMem *mem, uint32_t cur_clock_us);
@@ -543,14 +519,25 @@ struct MerlinBoard {
     IvoryWord                *io_sram;
     uint32_t                  eth_rx_poll_div;
     uint32_t                  cache_control;
-    uint64_t                  _reserved[16];
+    uint8_t                   dma_service_pending;
+    bool                      run_light_seen_active;
+    uint32_t                  irq_active_cached;
+    uint64_t                  vram_write_count;
+    uint64_t                  mmio_activity_count;
+    uint64_t                  _reserved[1058];
 };
+
+_Static_assert(sizeof(MerlinBoard) == 278528U && (sizeof(MerlinBoard) % 4096U) == 0U,
+               "MerlinBoard must be page-aligned multiple of 4096 bytes");
 
 void        merlin_init(MerlinBoard *board, bool headless);
 void        merlin_reset(MerlinBoard *board);
 void        merlin_warm_reset(MerlinBoard *board);
 void        merlin_set_mac(MerlinBoard *board, const uint8_t mac[6]);
 void        merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us);
+void        merlin_service_dma(MerlinBoard *board, IvoryCpu *cpu);
+void        merlin_refresh_irq_cache(MerlinBoard *board);
+uint64_t    merlin_us_until_next_timer_irq(const MerlinBoard *board);
 bool        merlin_irq_asserted(const MerlinBoard *board);
 bool        merlin_high_prio_irq_asserted(const MerlinBoard *board);
 bool        merlin_low_prio_irq_asserted(const MerlinBoard *board);
@@ -562,14 +549,15 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val);
  * ========================================================================== */
 
 typedef struct IvoryMapCacheEntry {
-    uint32_t vpn;
-    uint32_t ppn;
-    uint8_t  ephemeral_ref; /* 4 bits (<3:0> of PHT1) */
-    bool     cache_inhibit; /* <5> of PHT1 */
-    bool     modified;      /* <7> of PHT1 */
-    bool     write_protect; /* <6> of PHT1 */
-    bool     transport_trap;/* <4> of PHT1 */
-    bool     valid;
+    uint32_t   vpn;
+    uint32_t   ppn;
+    uint8_t    ephemeral_ref; /* 4 bits (<3:0> of PHT1) */
+    bool       cache_inhibit; /* <5> of PHT1 */
+    bool       modified;      /* <7> of PHT1 */
+    bool       write_protect; /* <6> of PHT1 */
+    bool       transport_trap;/* <4> of PHT1 */
+    bool       valid;
+    IvoryWord *host_page;
 } IvoryMapCacheEntry;
 
 #define IVORY_MAX_WATCHPOINTS 4U
@@ -598,6 +586,7 @@ struct IvoryMem {
     uint32_t           ram_dirty_words;
     uint64_t          *vram_dirty_bitmap;
     uint32_t           vram_dirty_words;
+    uint32_t           map_epoch;
     IvoryWatchpoint    watchpoints[IVORY_MAX_WATCHPOINTS];
     uint32_t           num_watchpoints;
     bool               watch_hit;
@@ -606,26 +595,30 @@ struct IvoryMem {
     uint32_t           watch_hit_vma;
     IvoryWord          watch_hit_old;
     IvoryWord          watch_hit_new;
-    uint64_t           _reserved[16];
+    uint64_t           _reserved[938];
 };
 
-IvoryStatus ivory_mem_init(IvoryMem *mem, uint32_t ram_words, MerlinBoard *board);
-void        ivory_mem_destroy(IvoryMem *mem);
-void        ivory_mem_reset(IvoryMem *mem);
-void        ivory_boot_comm_init_xl1200(IvoryMem *mem);
-IvoryStatus ivory_mem_raw_read_pma(IvoryMem *mem, uint32_t pma, IvoryWord *out);
-IvoryStatus ivory_mem_raw_write_pma(IvoryMem *mem, uint32_t pma, IvoryWord val);
-IvoryStatus ivory_mem_cycle_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
-                                 IvoryMemCycle cycle, IvoryWord *out,
-                                 uint32_t *resolved_vma);
-IvoryStatus ivory_mem_cycle_write(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
-                                  IvoryMemCycle cycle, IvoryWord val,
-                                  uint32_t *resolved_vma);
-void        ivory_mem_invalidate_map_cache(IvoryMem *mem);
-void        ivory_mem_invalidate_map_entry(IvoryMem *mem, uint32_t vma);
-void        ivory_mem_load_map_entry(IvoryMem *mem, uint32_t vma, uint32_t pht1_raw,
-                                     bool only_if_matching);
-bool        ivory_mem_peek_pma(const IvoryMem *mem, uint32_t pma, IvoryWord *out);
+_Static_assert(sizeof(IvoryMem) == 32768U && (sizeof(IvoryMem) % 4096U) == 0U,
+               "IvoryMem must be page-aligned multiple of 4096 bytes");
+
+IvoryStatus      ivory_mem_init(IvoryMem *mem, uint32_t ram_words, MerlinBoard *board);
+void             ivory_mem_destroy(IvoryMem *mem);
+void             ivory_mem_reset(IvoryMem *mem);
+void             ivory_boot_comm_init_xl1200(IvoryMem *mem);
+IvoryStatus      ivory_mem_raw_read_pma(IvoryMem *mem, uint32_t pma, IvoryWord *out);
+IvoryStatus      ivory_mem_raw_write_pma(IvoryMem *mem, uint32_t pma, IvoryWord val);
+IvoryStatus      ivory_mem_cycle_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
+                                      IvoryMemCycle cycle, IvoryWord *out,
+                                      uint32_t *resolved_vma);
+IvoryStatus      ivory_mem_cycle_write(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
+                                       IvoryMemCycle cycle, IvoryWord val,
+                                       uint32_t *resolved_vma);
+void             ivory_mem_invalidate_map_cache(IvoryMem *mem);
+void             ivory_mem_invalidate_map_entry(IvoryMem *mem, uint32_t vma);
+void             ivory_mem_load_map_entry(IvoryMem *mem, uint32_t vma, uint32_t pht1_raw,
+                                          bool only_if_matching);
+const IvoryWord *ivory_mem_resolve_icache_page(IvoryCpu *cpu, uint32_t vma, uint32_t *out_epoch);
+bool             ivory_mem_peek_pma(const IvoryMem *mem, uint32_t pma, IvoryWord *out);
 bool        ivory_mem_peek_vma(const IvoryCpu *cpu, uint32_t vma, IvoryWord *out,
                                uint32_t *out_pma);
 void        ivory_mem_mark_ram_dirty(IvoryMem *mem, uint32_t pma_start, uint32_t word_count);
@@ -721,8 +714,11 @@ struct IvoryCpu {
     bool                    external_clock;
     uint8_t                 _clk_pad[7];
     IvoryFpaState           fpa;
-    uint64_t                _reserved[9];
+    uint64_t                _reserved[248];
 };
+
+_Static_assert(sizeof(IvoryCpu) == 4096U && (sizeof(IvoryCpu) % 4096U) == 0U,
+               "IvoryCpu must be page-aligned multiple of 4096 bytes");
 
 /* Weitek W3x64 Floating-Point Accelerator (fpa_w3x64.c) */
 void      ivory_fpa_reset(IvoryFpaState *fpa);
@@ -798,14 +794,20 @@ typedef struct DebugCtlServer {
     uint64_t              rt_last_ns;
     uint64_t              rt_rem_ns;
     uint64_t              rt_pending_us;
-    bool                  mouse_relative_mode;
-    Xl1200MouseSync       mouse_sync;
+    bool                  mouse_capture_mode;
+    bool                  overscan_trim;
+    bool                  idle_yield_enabled;
+    bool                  state_mlocked;
+    uint64_t              idle_yield_count;
+    uint64_t              idle_yield_us;
     Xl1200VideoRec        video_rec;
 } DebugCtlServer;
 
 void        debug_ctl_init(DebugCtlServer *srv);
 void        debug_ctl_set_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu, bool enabled);
 void        debug_ctl_clock_reset_anchor(DebugCtlServer *srv);
+void        debug_ctl_pump_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu,
+                                          MerlinBoard *board, const IvoryCoreApi *api);
 IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path);
 void        debug_ctl_close(DebugCtlServer *srv);
 bool        debug_ctl_has_breakpoint(const DebugCtlServer *srv, uint32_t vma);

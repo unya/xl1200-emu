@@ -211,6 +211,7 @@ IvoryStatus ivory_mem_init(IvoryMem *mem, uint32_t ram_words, MerlinBoard *board
     }
 
     ivory_boot_comm_init_xl1200(mem);
+    mem->map_epoch++;
     return IVORY_OK;
 }
 
@@ -296,6 +297,7 @@ bool ivory_mem_watch_add(IvoryMem *mem, bool is_vma, uint32_t addr, uint32_t *ou
             mem->watchpoints[i].is_vma = is_vma;
             mem->watchpoints[i].addr = addr;
             mem->num_watchpoints++;
+            mem->map_epoch++;
             if (out_idx) {
                 *out_idx = i;
             }
@@ -313,6 +315,7 @@ bool ivory_mem_watch_clear(IvoryMem *mem, int idx) {
         memset(mem->watchpoints, 0, sizeof(mem->watchpoints));
         mem->num_watchpoints = 0U;
         ivory_mem_watch_clear_hit(mem);
+        mem->map_epoch++;
         return true;
     }
     if ((uint32_t)idx >= IVORY_MAX_WATCHPOINTS || !mem->watchpoints[idx].active) {
@@ -331,6 +334,7 @@ bool ivory_mem_watch_clear(IvoryMem *mem, int idx) {
     if (mem->watch_hit && mem->watch_hit_idx == (uint32_t)idx) {
         ivory_mem_watch_clear_hit(mem);
     }
+    mem->map_epoch++;
     return true;
 }
 
@@ -506,7 +510,8 @@ IvoryStatus ivory_mem_raw_write_pma(IvoryMem *mem, uint32_t pma, IvoryWord val) 
         mark_bitmap_page(mem->vram_dirty_bitmap, mem->vram_dirty_words,
                          idx / IVORY_SNAP_PAGE_WORDS);
         if (mem->board) {
-            mem->board->console.vram_dirty = true;
+            mem->board->vram_write_count++;
+            __atomic_store_n(&mem->board->console.vram_dirty, true, __ATOMIC_RELEASE);
         }
         return IVORY_OK;
     }
@@ -532,6 +537,7 @@ void ivory_mem_invalidate_map_cache(IvoryMem *mem) {
         return;
     }
     memset(mem->map_cache, 0, sizeof(mem->map_cache));
+    mem->map_epoch++;
 }
 
 void ivory_mem_invalidate_map_entry(IvoryMem *mem, uint32_t vma) {
@@ -543,7 +549,9 @@ void ivory_mem_invalidate_map_entry(IvoryMem *mem, uint32_t vma) {
     IvoryMapCacheEntry *entry = &mem->map_cache[idx];
     if (entry->valid && entry->vpn == vpn) {
         entry->valid = false;
+        entry->host_page = NULL;
     }
+    mem->map_epoch++;
 }
 
 void ivory_mem_load_map_entry(IvoryMem *mem, uint32_t vma, uint32_t pht1_raw,
@@ -567,6 +575,82 @@ void ivory_mem_load_map_entry(IvoryMem *mem, uint32_t vma, uint32_t pht1_raw,
     entry->transport_trap = ((pht1_raw >> 4) & 1U) != 0U;
     entry->ephemeral_ref  = (uint8_t)(pht1_raw & 0x0FU);
     entry->valid          = true;
+
+    uint32_t page_base = entry->ppn << IVORY_PAGE_OFFSET_BITS;
+    entry->host_page = (!entry->cache_inhibit &&
+                        mem->ram != NULL &&
+                        page_base < mem->ram_words &&
+                        (mem->ram_words - page_base) >= IVORY_SNAP_PAGE_WORDS)
+                           ? &mem->ram[page_base]
+                           : NULL;
+    mem->map_epoch++;
+}
+
+const IvoryWord *ivory_mem_resolve_icache_page(IvoryCpu *cpu, uint32_t vma, uint32_t *out_epoch) {
+    if (!cpu || !cpu->mem) {
+        return NULL;
+    }
+    IvoryMem *mem = cpu->mem;
+    if (mem->num_watchpoints > 0U || is_stack_cache_shadowed(cpu, vma, DTP_LOCATIVE)) {
+        return NULL;
+    }
+
+    /* Do not cache a page that overlaps the live control stack cache window */
+    uint32_t sp_vma = (uint32_t)cpu->sp.q.pointer;
+    if ((cpu->stack_cache_lower_bound != 0U || sp_vma != 0U) &&
+        cpu->stack_cache_lower_bound <= sp_vma) {
+        uint32_t sc_lo = cpu->stack_cache_lower_bound;
+        uint32_t sc_hi = sp_vma;
+        if (sc_hi - sc_lo >= IVORY_EMU_STACK_CACHE_SIZE) {
+            sc_hi = sc_lo + IVORY_EMU_STACK_CACHE_SIZE - 1U;
+        }
+        uint32_t page_start = vma & ~UINT32_C(0xFF);
+        uint32_t page_end = page_start | UINT32_C(0xFF);
+        if (page_end >= sc_lo && page_start <= sc_hi) {
+            return NULL;
+        }
+    }
+
+    if (((vma >> 27) & 0x1FU) == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+        uint32_t pma = vma & IVORY_VMA_EQUALS_PMA_MASK;
+        uint32_t base_pma = pma & ~UINT32_C(0xFF);
+        if (mem->ram != NULL &&
+            base_pma < mem->ram_words &&
+            (mem->ram_words - base_pma) >= IVORY_SNAP_PAGE_WORDS) {
+            if (out_epoch) {
+                *out_epoch = mem->map_epoch;
+            }
+            return &mem->ram[base_pma];
+        }
+        if (mem->boot_prom != NULL &&
+            pma >= IVORY_BOOT_PROM_BASE_PMA &&
+            pma <= IVORY_BOOT_PROM_END_PMA) {
+            /* First 256-word PROM page overlaps boot_comm[0..63]; route via raw_read_pma */
+            if (base_pma < IVORY_BOOT_COMM_AREA_PMA + IVORY_BOOT_COMM_AREA_WORDS &&
+                (base_pma + IVORY_SNAP_PAGE_WORDS) > IVORY_BOOT_COMM_AREA_PMA) {
+                return NULL;
+            }
+            uint32_t off = base_pma - IVORY_BOOT_PROM_BASE_PMA;
+            if (off < mem->boot_prom_words &&
+                (mem->boot_prom_words - off) >= IVORY_SNAP_PAGE_WORDS) {
+                if (out_epoch) {
+                    *out_epoch = mem->map_epoch;
+                }
+                return &mem->boot_prom[off];
+            }
+        }
+        return NULL;
+    }
+
+    uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+    const IvoryMapCacheEntry *mc = &mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+    if (mc->valid && mc->vpn == vpn && mc->host_page != NULL) {
+        if (out_epoch) {
+            *out_epoch = mem->map_epoch;
+        }
+        return mc->host_page;
+    }
+    return NULL;
 }
 
 static bool pht_get_base_and_mask(const IvoryCpu *cpu, uint32_t *out_base_pma,
@@ -943,6 +1027,35 @@ static IvoryStatus translate_vma(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr
 static IvoryStatus read_word_with_translation(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
                                               IvoryWord *out_word, bool *out_transport_trap,
                                               uint32_t *out_pma) {
+    IvoryMem *mem = cpu->mem;
+    if (addr_dtp != DTP_PHYSICAL_ADDRESS &&
+        mem->num_watchpoints == 0U &&
+        !is_stack_cache_shadowed(cpu, vma, addr_dtp)) {
+        if (((vma >> 27) & 0x1FU) == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+            uint32_t pma = vma & IVORY_VMA_EQUALS_PMA_MASK;
+            if (mem->ram != NULL && pma < mem->ram_words) {
+                if (out_pma) {
+                    *out_pma = pma;
+                }
+                *out_transport_trap = false;
+                *out_word = mask_ivory_word(mem->ram[pma]);
+                return IVORY_OK;
+            }
+        } else {
+            uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+            const IvoryMapCacheEntry *mc = &mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+            if (mc->valid && mc->vpn == vpn && mc->host_page != NULL) {
+                uint32_t off = vma & 0xFFU;
+                if (out_pma) {
+                    *out_pma = (mc->ppn << IVORY_PAGE_OFFSET_BITS) | off;
+                }
+                *out_transport_trap = mc->transport_trap;
+                *out_word = mask_ivory_word(mc->host_page[off]);
+                return IVORY_OK;
+            }
+        }
+    }
+
     uint32_t pma = 0U;
     bool transport_trap = false;
     IvoryStatus st = translate_vma(cpu, vma, addr_dtp, false, (IvoryWord){ .raw = 0U },
@@ -961,7 +1074,7 @@ static IvoryStatus read_word_with_translation(IvoryCpu *cpu, uint32_t vma, Ivory
         return IVORY_OK;
     }
 
-    st = ivory_mem_raw_read_pma(cpu->mem, pma, out_word);
+    st = ivory_mem_raw_read_pma(mem, pma, out_word);
     if (st != IVORY_OK) {
         return ivory_cpu_take_trap(cpu, IVORY_TRAP_MEMORY_BUS_ERROR, vma, 0U, false);
     }
@@ -970,15 +1083,44 @@ static IvoryStatus read_word_with_translation(IvoryCpu *cpu, uint32_t vma, Ivory
 
 static IvoryStatus write_word_with_translation(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
                                                IvoryWord val) {
+    IvoryMem *mem = cpu->mem;
+    IvoryWord masked = mask_ivory_word(val);
+
+    if (addr_dtp != DTP_PHYSICAL_ADDRESS &&
+        mem->num_watchpoints == 0U &&
+        !is_stack_cache_shadowed(cpu, vma, addr_dtp)) {
+        if (((vma >> 27) & 0x1FU) == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+            uint32_t pma = vma & IVORY_VMA_EQUALS_PMA_MASK;
+            if (mem->ram != NULL && pma < mem->ram_words) {
+                mem->ram[pma] = masked;
+                mark_bitmap_page(mem->ram_dirty_bitmap, mem->ram_dirty_words,
+                                 pma / IVORY_SNAP_PAGE_WORDS);
+                return IVORY_OK;
+            }
+        } else {
+            uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+            const IvoryMapCacheEntry *mc = &mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+            if (mc->valid && mc->vpn == vpn && mc->host_page != NULL && !mc->write_protect) {
+                uint8_t eph_bit = ephemeral_group_bit(masked);
+                if (mc->modified && (eph_bit == 0U || (mc->ephemeral_ref & eph_bit) != 0U)) {
+                    uint32_t off = vma & 0xFFU;
+                    uint32_t pma = (mc->ppn << IVORY_PAGE_OFFSET_BITS) | off;
+                    mc->host_page[off] = masked;
+                    mark_bitmap_page(mem->ram_dirty_bitmap, mem->ram_dirty_words,
+                                     pma / IVORY_SNAP_PAGE_WORDS);
+                    return IVORY_OK;
+                }
+            }
+        }
+    }
+
     uint32_t pma = 0U;
     bool transport_trap = false;
-    IvoryStatus st = translate_vma(cpu, vma, addr_dtp, true, val, &pma, &transport_trap);
+    IvoryStatus st = translate_vma(cpu, vma, addr_dtp, true, masked, &pma, &transport_trap);
     if (st != IVORY_OK) {
         return st;
     }
 
-    IvoryWord masked = mask_ivory_word(val);
-    IvoryMem *mem = cpu->mem;
     if (addr_dtp != DTP_PHYSICAL_ADDRESS && mem->num_watchpoints > 0U && !mem->watch_hit) {
         for (uint32_t i = 0U; i < IVORY_MAX_WATCHPOINTS; i++) {
             const IvoryWatchpoint *wp = &mem->watchpoints[i];

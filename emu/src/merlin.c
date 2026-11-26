@@ -33,9 +33,11 @@
 #define MERLIN_ECO_DEFAULT       UINT32_C(0x0FF4FF11) /* Main=1, Mem0=1, IO0=4 (upgraded XL1200); IO1/IO2=0xF absent */
 #define MERLIN_IRQ_HP_MASK       UINT32_C(0x4FF7FF0D) /* High-priority sequence break sources (interrupts.lisp:1236) */
 #define MERLIN_IRQ_LP_MASK       UINT32_C(0x00000002) /* Low-priority sequence break source (timer1&2 bit 1) */
-#define MERLIN_SCSI_MMIO_END     UINT32_C(0x4401B8FF)
-#define MERLIN_BOARD1_END        UINT32_C(0x5FFFFFFF)
-#define MERLIN_NVRAM_MAC_OFFSET  0x20U
+#define MERLIN_SCSI_MMIO_END       UINT32_C(0x4401B8FF)
+#define MERLIN_BOARD1_END          UINT32_C(0x5FFFFFFF)
+#define MERLIN_NVRAM_MAC_OFFSET    0x20U
+#define MERLIN_DMA_PENDING_CONSOLE 0x01U
+#define MERLIN_DMA_PENDING_SCSI    0x02U
 
 /* -------------------------------------------------------------------------- *
  * Intel 82C54 Programmable Interval Timer                                    *
@@ -373,6 +375,25 @@ static uint32_t merlin_pending_irqs(const MerlinBoard *board) {
     return pending.raw;
 }
 
+static bool merlin_console_needs_dma(const Xl1200Console *con) {
+    /* Intel 8237A Command Register bit <2> == 1 disables the DMAC controller */
+    if ((con->dmac_regs[0x08U] & 0x04U) != 0U) {
+        return false;
+    }
+    /* Active unmasked TX channels (Ch.1 = Console Ch.A TX, Ch.3 = Bulkhead Ch.B TX) */
+    if ((con->dmac_mask & 0x0AU) != 0x0AU) {
+        return true;
+    }
+    /* Active unmasked RX channels (Ch.0 = Console Ch.A RX, Ch.2 = Bulkhead Ch.B RX) with queued bytes */
+    if (((con->dmac_mask & 0x01U) == 0U) && (con->rx_head != con->rx_tail)) {
+        return true;
+    }
+    if (((con->dmac_mask & 0x04U) == 0U) && (con->ch_b_rx_head != con->ch_b_rx_tail)) {
+        return true;
+    }
+    return false;
+}
+
 static bool merlin_is_console_pma(uint32_t pma) {
     return (pma == MERLIN_SERIAL_CTRL_PMA) ||
            (pma >= MERLIN_DUSCC_WRITE_PMA && pma <= (MERLIN_DMAC_READ_PMA + 0xFFU)) ||
@@ -515,11 +536,17 @@ void merlin_reset(MerlinBoard *board) {
     board->irq_ctrl.raw = 0U;
     board->eth_rx_poll_div = 0U;
     board->cache_control = MERLIN_CACHE_MODE_ENABLED;
+    board->dma_service_pending = 0U;
+    board->run_light_seen_active = false;
+    board->irq_active_cached = 0U;
+    board->vram_write_count = 0U;
+    board->mmio_activity_count = 0U;
     /* Note: board->io_sram is preserved across merlin_reset & merlin_warm_reset. */
 
     scsi_wd33c93_reset(&board->scsi);
     console_hw_reset(&board->console);
     eth_82586_reset(&board->eth);
+    merlin_refresh_irq_cache(board);
 }
 
 void merlin_warm_reset(MerlinBoard *board) {
@@ -542,22 +569,126 @@ void merlin_set_mac(MerlinBoard *board, const uint8_t mac[6]) {
     eth_82586_set_mac(&board->eth, mac);
 }
 
+void merlin_refresh_irq_cache(MerlinBoard *board) {
+    if (board == NULL) {
+        return;
+    }
+    board->irq_active_cached = merlin_pending_irqs(board) & board->irq_ctrl.raw;
+}
+
+void merlin_service_dma(MerlinBoard *board, IvoryCpu *cpu) {
+    if (board == NULL) {
+        return;
+    }
+
+    IvoryWord *io_sram = board->io_sram;
+    if (cpu != NULL && cpu->mem != NULL && cpu->mem->io_sram != NULL) {
+        io_sram = cpu->mem->io_sram;
+        board->io_sram = io_sram;
+    }
+
+    if ((board->dma_service_pending & MERLIN_DMA_PENDING_CONSOLE) != 0U) {
+        if (io_sram != NULL) {
+            console_hw_service_dma(&board->console, io_sram, MERLIN_IO_SRAM_WORDS);
+        }
+        if (!merlin_console_needs_dma(&board->console)) {
+            board->dma_service_pending &= (uint8_t)~MERLIN_DMA_PENDING_CONSOLE;
+        }
+    }
+
+    if ((board->dma_service_pending & MERLIN_DMA_PENDING_SCSI) != 0U) {
+        scsi_wd33c93_service_dma(&board->scsi, io_sram,
+                                 (io_sram != NULL) ? MERLIN_IO_SRAM_WORDS : 0U);
+        if (!board->scsi.dma_pending && !board->scsi.pending_disconnect) {
+            board->dma_service_pending &= (uint8_t)~MERLIN_DMA_PENDING_SCSI;
+        }
+    }
+
+    merlin_refresh_irq_cache(board);
+}
+
+uint64_t merlin_us_until_next_timer_irq(const MerlinBoard *board) {
+    if (board == NULL || (board->timers[TIMER_IDX_IRQ] & 0x03U) != 0U) {
+        return 0U;
+    }
+
+    uint64_t best = UINT64_MAX;
+
+    /* 82C54 Counter 2 (10 MHz clock -> timer0 bit 0) */
+    const Pit8254Channel *ch2 = &board->pit.ch[2];
+    if (ch2->armed && ch2->gate) {
+        uint32_t cur2 = pit_effective_count(ch2->count, ch2->bcd);
+        uint64_t us = ((uint64_t)cur2 + 9U) / 10U;
+        if (us == 0U) {
+            us = 1U;
+        }
+        if (us < best) {
+            best = us;
+        }
+    }
+
+    /* Cascaded 82C54 Counter 1 (1 MHz) -> Counter 0 -> timer1&2 bit 1 */
+    const Pit8254Channel *ch1 = &board->pit.ch[1];
+    const Pit8254Channel *ch0 = &board->pit.ch[0];
+    if (ch1->armed && ch1->gate && ch0->armed && ch0->gate) {
+        uint32_t cur1 = pit_effective_count(ch1->count, ch1->bcd);
+        uint32_t rel1 = pit_effective_count(ch1->reload, ch1->bcd);
+        if (ch1->mode == 3U && rel1 < 2U) {
+            rel1 = 2U;
+        }
+        uint32_t cur0 = pit_effective_count(ch0->count, ch0->bcd);
+        uint64_t us = (uint64_t)cur1 +
+                      ((cur0 > 1U) ? (uint64_t)(cur0 - 1U) * (uint64_t)rel1 : 0U);
+        if (us < best) {
+            best = us;
+        }
+    }
+
+    /* C-Bus hardware interval timer (0x0A000001 / 0x0A000002 -> timer1&2 bit 1) */
+    if ((board->interval_timer_ctrl & 0x01U) != 0U && board->interval_timer_count > 0U) {
+        uint64_t us = (uint64_t)board->interval_timer_count;
+        if (us < best) {
+            best = us;
+        }
+    }
+
+    return best;
+}
+
 void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
     if (board == NULL) {
         return;
     }
 
+    IvoryWord *io_sram = board->io_sram;
     if (cpu != NULL && cpu->mem != NULL && cpu->mem->io_sram != NULL) {
-        IvoryWord *io_sram = cpu->mem->io_sram;
+        io_sram = cpu->mem->io_sram;
         board->io_sram = io_sram;
-        console_hw_service_dma(&board->console, io_sram, MERLIN_IO_SRAM_WORDS);
-        scsi_wd33c93_service_dma(&board->scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    }
+
+    if (io_sram != NULL) {
+        if ((board->dma_service_pending & MERLIN_DMA_PENDING_CONSOLE) != 0U ||
+            merlin_console_needs_dma(&board->console) ||
+            board->console.serial_cb.poll_rx_byte != NULL) {
+            console_hw_service_dma(&board->console, io_sram, MERLIN_IO_SRAM_WORDS);
+            if (!merlin_console_needs_dma(&board->console)) {
+                board->dma_service_pending &= (uint8_t)~MERLIN_DMA_PENDING_CONSOLE;
+            }
+        }
+        if ((board->dma_service_pending & MERLIN_DMA_PENDING_SCSI) != 0U ||
+            board->scsi.dma_pending || board->scsi.pending_disconnect) {
+            scsi_wd33c93_service_dma(&board->scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+            if (!board->scsi.dma_pending && !board->scsi.pending_disconnect) {
+                board->dma_service_pending &= (uint8_t)~MERLIN_DMA_PENDING_SCSI;
+            }
+        }
         if (delta_us >= 2U || (delta_us == 1U && (++board->eth_rx_poll_div & 0xFFU) == 0U)) {
             eth_82586_poll_rx(&board->eth, io_sram, MERLIN_IO_SRAM_WORDS);
         }
     }
 
     if (delta_us == 0U) {
+        merlin_refresh_irq_cache(board);
         return;
     }
 
@@ -599,6 +730,7 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
     }
 
     pit_sync_mirror(board);
+    merlin_refresh_irq_cache(board);
 }
 
 bool merlin_irq_asserted(const MerlinBoard *board) {
@@ -640,6 +772,7 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
     if (pma >= MERLIN_TIMER_BASE_PMA && pma <= (MERLIN_TIMER_BASE_PMA + 0x0FU)) {
         uint32_t val = merlin_timer_read(board, pma - MERLIN_TIMER_BASE_PMA);
         *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, val);
+        merlin_refresh_irq_cache(board);
         return IVORY_OK;
     }
 
@@ -733,6 +866,7 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
     if (pma == MERLIN_VIDEO_CTRL_PMA) {
         uint32_t ctrl = console_hw_read(&board->console, pma) & 0x1FU;
         *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, ctrl);
+        merlin_refresh_irq_cache(board);
         return IVORY_OK;
     }
 
@@ -740,13 +874,18 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
     if (merlin_is_console_pma(pma)) {
         uint32_t val = console_hw_read(&board->console, pma);
         *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, val);
+        merlin_refresh_irq_cache(board);
         return IVORY_OK;
     }
 
     /* I/O Board 0 WD33C93A SCSI */
     if (merlin_is_scsi_pma(pma)) {
         uint32_t val = scsi_wd33c93_read_port(&board->scsi, pma);
+        if (board->scsi.dma_pending || board->scsi.pending_disconnect) {
+            board->dma_service_pending |= MERLIN_DMA_PENDING_SCSI;
+        }
         *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, val);
+        merlin_refresh_irq_cache(board);
         return IVORY_OK;
     }
 
@@ -755,6 +894,7 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
         uint32_t *slot = merlin_vic068_slot(board, pma);
         if (slot != NULL) {
             *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, *slot);
+            merlin_refresh_irq_cache(board);
             return IVORY_OK;
         }
     }
@@ -783,6 +923,7 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
     /* Merlin-II 82C54 Timers (0x08000000..0x0800000F) */
     if (pma >= MERLIN_TIMER_BASE_PMA && pma <= (MERLIN_TIMER_BASE_PMA + 0x0FU)) {
         merlin_timer_write(board, pma - MERLIN_TIMER_BASE_PMA, data);
+        merlin_refresh_irq_cache(board);
         return IVORY_OK;
     }
 
@@ -798,6 +939,9 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
         switch (reg) {
         case 0x0U:
             board->leds = data;
+            if ((data & UINT32_C(0x02)) != 0U) {
+                board->run_light_seen_active = true;
+            }
             break;
         case 0x1U:
             board->interval_timer_count = data;
@@ -850,6 +994,7 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
         default:
             break;
         }
+        merlin_refresh_irq_cache(board);
         return IVORY_OK;
     }
 
@@ -885,8 +1030,10 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
      */
     if (pma == MERLIN_IO0_ID_ROM_BASE_PMA) {
         IvoryWord *io_sram = board->io_sram;
+        board->mmio_activity_count++;
         eth_82586_write_ctrl(&board->eth, data, io_sram,
                              io_sram != NULL ? MERLIN_IO_SRAM_WORDS : 0U);
+        merlin_refresh_irq_cache(board);
         return IVORY_OK;
     }
     if (pma > MERLIN_IO0_ID_ROM_BASE_PMA &&
@@ -897,19 +1044,30 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
     /* I/O Board 0 Video/Audio Control (0x4402C000 <4:0> only; does not touch 82586) */
     if (pma == MERLIN_VIDEO_CTRL_PMA) {
         board->io0_ctrl_latch = data & 0x1FU;
+        board->mmio_activity_count++;
         console_hw_write(&board->console, pma, data);
+        board->dma_service_pending |= MERLIN_DMA_PENDING_CONSOLE;
+        merlin_refresh_irq_cache(board);
         return IVORY_OK;
     }
 
     /* I/O Board 0 Console / Serial / Video */
     if (merlin_is_console_pma(pma)) {
+        board->mmio_activity_count++;
         console_hw_write(&board->console, pma, data);
+        board->dma_service_pending |= MERLIN_DMA_PENDING_CONSOLE;
+        merlin_refresh_irq_cache(board);
         return IVORY_OK;
     }
 
     /* I/O Board 0 WD33C93A SCSI */
     if (merlin_is_scsi_pma(pma)) {
+        board->mmio_activity_count++;
         scsi_wd33c93_write_port(&board->scsi, pma, data);
+        if (board->scsi.dma_pending || board->scsi.pending_disconnect) {
+            board->dma_service_pending |= MERLIN_DMA_PENDING_SCSI;
+        }
+        merlin_refresh_irq_cache(board);
         return IVORY_OK;
     }
 
@@ -918,6 +1076,7 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
         uint32_t *slot = merlin_vic068_slot(board, pma);
         if (slot != NULL) {
             *slot = data;
+            merlin_refresh_irq_cache(board);
             return IVORY_OK;
         }
     }

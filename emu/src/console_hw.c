@@ -984,6 +984,11 @@ void console_hw_init(Xl1200Console *con, bool headless) {
     con->words_per_line = XL1200_VRAM_STRIDE_WORDS;
     con->headless = headless;
     con->status_bar_enabled = true;
+    con->overscan_trim = true;
+    con->view_x = XL1200_OVERSCAN_TRIM_X;
+    con->view_y = XL1200_OVERSCAN_TRIM_Y;
+    con->view_w = XL1200_OVERSCAN_TRIM_W;
+    con->view_h = XL1200_OVERSCAN_TRIM_H;
     console_hw_reset(con);
 }
 
@@ -999,6 +1004,19 @@ void console_hw_reset(Xl1200Console *con) {
     }
     if (con->words_per_line == 0U) {
         con->words_per_line = XL1200_VRAM_STRIDE_WORDS;
+    }
+    if (con->view_w == 0U || con->view_h == 0U) {
+        if (con->overscan_trim) {
+            con->view_x = XL1200_OVERSCAN_TRIM_X;
+            con->view_y = XL1200_OVERSCAN_TRIM_Y;
+            con->view_w = XL1200_OVERSCAN_TRIM_W;
+            con->view_h = XL1200_OVERSCAN_TRIM_H;
+        } else {
+            con->view_x = 0U;
+            con->view_y = 0U;
+            con->view_w = con->width;
+            con->view_h = con->height;
+        }
     }
 
     con->video_ctrl = VIDEO_CTRL_ENABLE; /* BOW=0 (Black-on-White), enable=1 */

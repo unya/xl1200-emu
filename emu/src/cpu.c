@@ -19,6 +19,14 @@
 #define IVORY_CANONICAL_T_VMA   UINT32_C(0xF8041208)
 #define IVORY_DEFAULT_FP_VMA    UINT32_C(0xF8000000)
 
+#if defined(__GNUC__) || defined(__clang__)
+#define IVORY_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define IVORY_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define IVORY_LIKELY(x)   (x)
+#define IVORY_UNLIKELY(x) (x)
+#endif
+
 static bool cpu_is_in_stack_cache(const IvoryCpu *cpu, uint32_t vma) {
     if ((uint32_t)(vma - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE) {
         return true;
@@ -1061,16 +1069,19 @@ static bool cpu_opcode_always_sets_pc(uint8_t op) {
     }
 }
 
-IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
-    if (!cpu) {
+static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
+                                            uint32_t *ic_epoch, const IvoryWord **ic_page) {
+    if (IVORY_UNLIKELY(!cpu)) {
         return IVORY_ERR_INVALID_ARG;
     }
-    if (cpu->halted) {
+    if (IVORY_UNLIKELY(cpu->halted)) {
         return IVORY_HALTED;
     }
 
     /* Record instruction-start SP before any pre-fetch or instruction pre-trap */
     cpu->macro_sp = cpu->sp;
+
+    MerlinBoard *board = (cpu->mem != NULL) ? cpu->mem->board : NULL;
 
     /* Check asynchronous interrupts / preempt / trace pending before fetch
      * Priority per I-Machine Spec § 5.5.6-5.5.7 (pp. 290-292):
@@ -1079,25 +1090,25 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
      *   3. PREEMPT_REQUEST     (0o5105) when preempt_pending && trap_mode == EMULATOR (0)
      *   4. TRACE               (0o5104) when cr.trace_pending
      */
-    if (!cpu->cr.bits.call_started) {
-        if (cpu->mem && cpu->mem->board &&
-            merlin_high_prio_irq_asserted(cpu->mem->board) &&
-            cpu->cr.bits.trap_mode <= IVORY_TRAP_MODE_EXTRA_STACK) {
-            return ivory_cpu_take_trap(cpu, IVORY_TRAP_HIGH_PRIO_SEQ_BREAK,
-                                       (uint32_t)cpu->pc.q.pointer, 0U, false);
+    if (IVORY_LIKELY(!cpu->cr.bits.call_started)) {
+        if (IVORY_UNLIKELY(board != NULL && board->irq_active_cached != 0U)) {
+            if (merlin_high_prio_irq_asserted(board) &&
+                cpu->cr.bits.trap_mode <= IVORY_TRAP_MODE_EXTRA_STACK) {
+                return ivory_cpu_take_trap(cpu, IVORY_TRAP_HIGH_PRIO_SEQ_BREAK,
+                                           (uint32_t)cpu->pc.q.pointer, 0U, false);
+            }
+            if (merlin_low_prio_irq_asserted(board) &&
+                cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
+                return ivory_cpu_take_trap(cpu, IVORY_TRAP_LOW_PRIO_SEQ_BREAK,
+                                           (uint32_t)cpu->pc.q.pointer, 0U, false);
+            }
         }
-        if (cpu->mem && cpu->mem->board &&
-            merlin_low_prio_irq_asserted(cpu->mem->board) &&
-            cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
-            return ivory_cpu_take_trap(cpu, IVORY_TRAP_LOW_PRIO_SEQ_BREAK,
-                                       (uint32_t)cpu->pc.q.pointer, 0U, false);
-        }
-        if ((cpu->preempt_reg & 0x01U) != 0U &&
-            cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
+        if (IVORY_UNLIKELY((cpu->preempt_reg & 0x01U) != 0U &&
+                           cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR)) {
             return ivory_cpu_take_trap(cpu, IVORY_TRAP_PREEMPT_REQUEST,
                                        (uint32_t)cpu->pc.q.pointer, 0U, false);
         }
-        if (cpu->cr.bits.trace_pending) {
+        if (IVORY_UNLIKELY(cpu->cr.bits.trace_pending != 0U)) {
             cpu->cr.bits.trace_pending = 0U;
             return ivory_cpu_take_trap(cpu, IVORY_TRAP_TRACE,
                                        (uint32_t)cpu->pc.q.pointer, 0U, false);
@@ -1105,7 +1116,7 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
     }
 
     IvoryDataType pc_dtp = (IvoryDataType)cpu->pc.q.data_type;
-    if (pc_dtp != DTP_EVEN_PC && pc_dtp != DTP_ODD_PC) {
+    if (IVORY_UNLIKELY(pc_dtp != DTP_EVEN_PC && pc_dtp != DTP_ODD_PC)) {
         return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR,
                                    (uint32_t)cpu->pc.q.pointer, pc_dtp, false);
     }
@@ -1114,8 +1125,26 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
 
     uint32_t fetch_vma = (uint32_t)cpu->pc.q.pointer;
     IvoryWord instr_word;
-    IvoryStatus st = cpu_mem_raw_read_vma(cpu, fetch_vma, &instr_word);
-    if (st != IVORY_OK) {
+    IvoryStatus st;
+    if (IVORY_LIKELY(!cpu->trace_enabled && ic_page != NULL && ic_vpn != NULL &&
+                     ic_epoch != NULL && cpu->mem != NULL)) {
+        uint32_t vpn = fetch_vma >> IVORY_PAGE_OFFSET_BITS;
+        if (IVORY_UNLIKELY(vpn != *ic_vpn || *ic_page == NULL ||
+                           cpu->mem->map_epoch != *ic_epoch)) {
+            *ic_page = ivory_mem_resolve_icache_page(cpu, fetch_vma, ic_epoch);
+            *ic_vpn = (*ic_page != NULL) ? vpn : UINT32_MAX;
+        }
+        if (IVORY_LIKELY(*ic_page != NULL)) {
+            instr_word = (*ic_page)[fetch_vma & 0xFFU];
+            instr_word.raw &= IVORY_WORD_MASK;
+            st = IVORY_OK;
+        } else {
+            st = cpu_mem_raw_read_vma(cpu, fetch_vma, &instr_word);
+        }
+    } else {
+        st = cpu_mem_raw_read_vma(cpu, fetch_vma, &instr_word);
+    }
+    if (IVORY_UNLIKELY(st != IVORY_OK)) {
         if (st == IVORY_ERR_BUS_FAULT) {
             return ivory_cpu_take_trap(cpu, IVORY_TRAP_MEMORY_BUS_ERROR, fetch_vma, 0U, false);
         }
@@ -1127,18 +1156,18 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
     cpu->d_pc = cpu->pc;
     IvoryWord old_pc = cpu->pc;
 
-    if (cpu->trace_enabled) {
+    if (IVORY_UNLIKELY(cpu->trace_enabled)) {
         fprintf(stderr, "[TRACE] PC=%c:%08X raw=%010" PRIX64 " FP=%08X SP=%08X CR=%08X\n",
                 (pc_dtp == DTP_EVEN_PC) ? 'E' : 'O',
                 fetch_vma, instr_word.raw & IVORY_WORD_MASK,
                 (uint32_t)cpu->fp.q.pointer, (uint32_t)cpu->sp.q.pointer, cpu->cr.raw);
     }
 
-    if ((IvoryInstructionSequenceCode)instr_word.q.cdr_code == IVORY_SEQ_FENCE) {
+    if (IVORY_UNLIKELY((IvoryInstructionSequenceCode)instr_word.q.cdr_code == IVORY_SEQ_FENCE)) {
         /* CDR=1 (SEQUENCING-FENCE) is non-executable and always traps */
         st = ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, fetch_vma,
                                  (uint32_t)instr_word.q.data_type, false);
-    } else if (ivory_is_packed_instruction(instr_word)) {
+    } else if (IVORY_LIKELY(ivory_is_packed_instruction(instr_word))) {
         uint32_t hw_raw = (pc_dtp == DTP_ODD_PC)
                               ? (uint32_t)instr_word.packed_instr.odd_instr
                               : (uint32_t)instr_word.packed_instr.even_instr;
@@ -1191,21 +1220,26 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
     cpu->instr_count++;
     cpu->cycle_count++;
 
-    uint64_t tick_us = 0U;
-    if (!cpu->external_clock && (cpu->cycle_count % IVORY_INSTRS_PER_US) == 0U) {
-        tick_us = 1U;
-    }
-    if (cpu->mem && cpu->mem->board) {
-        merlin_tick(cpu->mem->board, cpu, tick_us);
-    } else if (tick_us > 0U) {
-        cpu->microsecond_clock += (uint32_t)tick_us;
+    if (!cpu->external_clock) {
+        uint64_t tick_us = ((cpu->cycle_count % IVORY_INSTRS_PER_US) == 0U) ? 1U : 0U;
+        if (tick_us > 0U) {
+            if (board != NULL) {
+                merlin_tick(board, cpu, tick_us);
+            } else {
+                cpu->microsecond_clock += (uint32_t)tick_us;
+            }
+        } else if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
+            merlin_service_dma(board, cpu);
+        }
+    } else if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
+        merlin_service_dma(board, cpu);
     }
 
-    if (was_instr_trace && st == IVORY_OK && !cpu->halted) {
+    if (IVORY_UNLIKELY(was_instr_trace && st == IVORY_OK && !cpu->halted)) {
         cpu->cr.bits.trace_pending = 1U;
     }
 
-    if (cpu->halted) {
+    if (IVORY_UNLIKELY(cpu->halted)) {
         cpu->last_status = (st == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
         return cpu->last_status;
     }
@@ -1214,21 +1248,28 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
     return st;
 }
 
+IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
+    return cpu_step_internal(cpu, NULL, NULL, NULL);
+}
+
 IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma, bool has_break) {
-    if (!cpu) {
+    if (IVORY_UNLIKELY(!cpu)) {
         return IVORY_ERR_INVALID_ARG;
     }
+    uint32_t ic_vpn = UINT32_MAX;
+    uint32_t ic_epoch = 0U;
+    const IvoryWord *ic_page = NULL;
     uint64_t steps = 0U;
-    while (!cpu->halted) {
-        if (max_steps > 0U && steps >= max_steps) {
+    while (IVORY_LIKELY(!cpu->halted)) {
+        if (IVORY_UNLIKELY(max_steps > 0U && steps >= max_steps)) {
             return IVORY_OK;
         }
-        if (has_break && (uint32_t)cpu->pc.q.pointer == break_vma) {
+        if (IVORY_UNLIKELY(has_break && (uint32_t)cpu->pc.q.pointer == break_vma)) {
             return IVORY_OK;
         }
-        IvoryStatus st = ivory_cpu_step(cpu);
+        IvoryStatus st = cpu_step_internal(cpu, &ic_vpn, &ic_epoch, &ic_page);
         steps++;
-        if (st != IVORY_OK && st != IVORY_TRAP_TAKEN) {
+        if (IVORY_UNLIKELY(st != IVORY_OK && st != IVORY_TRAP_TAKEN)) {
             return st;
         }
     }

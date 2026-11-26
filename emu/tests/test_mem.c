@@ -833,6 +833,150 @@ static void test_dirty_bitmaps_and_watchpoints(void) {
     printf("PASS: test_dirty_bitmaps_and_watchpoints\n");
 }
 
+static void test_fast_paths_epoch_and_icache(void) {
+    IvoryMem mem;
+    MerlinBoard board;
+    IvoryCpu cpu;
+    setup_env(&mem, &board, &cpu);
+
+    /* 1. map_epoch bumps on init, reset, invalidate, load, watch_add, watch_clear */
+    uint32_t ep = mem.map_epoch;
+    assert(ep >= 1U);
+
+    ivory_mem_reset(&mem);
+    assert(mem.map_epoch > ep);
+    ep = mem.map_epoch;
+
+    ivory_mem_invalidate_map_cache(&mem);
+    assert(mem.map_epoch > ep);
+    ep = mem.map_epoch;
+
+    uint32_t vma = 0x12004500U;
+    uint32_t ppn = 0x0024U;
+    uint32_t pma_base = ppn << IVORY_PAGE_OFFSET_BITS;
+    uint32_t mc_idx = (vma >> IVORY_PAGE_OFFSET_BITS) & (IVORY_EMU_MAP_CACHE_SIZE - 1U);
+
+    ivory_mem_load_map_entry(&mem, vma, make_pht1_raw(ppn, true, false, false, false, 0x02U), false);
+    assert(mem.map_epoch > ep);
+    ep = mem.map_epoch;
+    assert(mem.map_cache[mc_idx].valid);
+    assert(mem.map_cache[mc_idx].host_page == &mem.ram[pma_base]);
+
+    /* cache_inhibit must set host_page == NULL */
+    ivory_mem_load_map_entry(&mem, vma, make_pht1_raw(ppn, true, false, true, false, 0x02U), false);
+    assert(mem.map_epoch > ep);
+    ep = mem.map_epoch;
+    assert(mem.map_cache[mc_idx].valid);
+    assert(mem.map_cache[mc_idx].host_page == NULL);
+
+    /* invalidate_map_entry clears valid & host_page and bumps map_epoch */
+    ivory_mem_load_map_entry(&mem, vma, make_pht1_raw(ppn, true, false, false, false, 0x02U), false);
+    assert(mem.map_cache[mc_idx].host_page == &mem.ram[pma_base]);
+    ep = mem.map_epoch;
+    ivory_mem_invalidate_map_entry(&mem, vma);
+    assert(mem.map_epoch > ep);
+    assert(!mem.map_cache[mc_idx].valid);
+    assert(mem.map_cache[mc_idx].host_page == NULL);
+
+    ep = mem.map_epoch;
+    uint32_t wp_idx = 0U;
+    assert(ivory_mem_watch_add(&mem, false, 0x00001000U, &wp_idx));
+    assert(mem.map_epoch > ep);
+    ep = mem.map_epoch;
+    assert(ivory_mem_watch_clear(&mem, (int)wp_idx));
+    assert(mem.map_epoch > ep);
+
+    /* 2. host_page fast-path read/write + ram_dirty_bitmap + write_protect + ephemeral_ref */
+    uint32_t pht_pma = 0x00070000U;
+    uint32_t num_buckets = 16U;
+    init_test_pht(&cpu, pht_pma, num_buckets);
+    uint32_t bucket_mask = (num_buckets - 1U) << 3;
+    uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+    uint32_t b0 = ivory_pht_hash(vma) & bucket_mask;
+    write_pht_slot(&mem, pht_pma, b0, 0U, vpn, 0U, false, true, ppn, true, false, false, 0x01U);
+
+    ivory_mem_load_map_entry(&mem, vma, make_pht1_raw(ppn, true, false, false, false, 0x01U), false);
+    assert(mem.map_cache[mc_idx].host_page == &mem.ram[pma_base]);
+
+    /* Fast-path Zone 31 RAM write sets dirty bit, read returns exact word */
+    ivory_mem_clear_dirty_bitmaps(&mem);
+    IvoryWord z31_w = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0x12345U);
+    assert(ivory_mem_cycle_write(&cpu, 0xF8000605U, DTP_LOCATIVE, IVORY_MEM_RAW_READ, z31_w, NULL) == IVORY_OK);
+    assert(bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, 6U));
+    IvoryWord out = { 0 };
+    assert(ivory_mem_cycle_read(&cpu, 0xF8000605U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+    assert(out.raw == z31_w.raw);
+
+    /* Fast-path mapped RAM write (modified=1, non-ephemeral fixnum) updates RAM + dirty bit */
+    ivory_mem_clear_dirty_bitmaps(&mem);
+    IvoryWord m_w = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 0x77777U);
+    assert(ivory_mem_cycle_write(&cpu, vma + 0x12U, DTP_LOCATIVE, IVORY_MEM_RAW_READ, m_w, NULL) == IVORY_OK);
+    assert(mem.ram[pma_base + 0x12U].raw == m_w.raw);
+    assert(bitmap_is_set(mem.ram_dirty_bitmap, mem.ram_dirty_words, ppn));
+    assert(ivory_mem_cycle_read(&cpu, vma + 0x12U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+    assert(out.raw == m_w.raw);
+
+    /* Writing an ephemeral pointer in group 2 (bit 0x04 not in ephemeral_ref 0x01) must sync PHT1 */
+    IvoryWord eph_g2 = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, (2U << 24) | 0x40U);
+    assert(ivory_mem_cycle_write(&cpu, vma + 0x13U, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE, eph_g2, NULL) == IVORY_OK);
+    assert((mem.map_cache[mc_idx].ephemeral_ref & 0x04U) != 0U);
+    IvoryWord pht1_after = { 0 };
+    assert(ivory_mem_raw_read_pma(&mem, pht_pma + b0 + 1U, &pht1_after) == IVORY_OK);
+    assert((pht1_after.raw & 0x04U) != 0U);
+
+    /* Write-protected page with host_page != NULL must still trap IVORY_TRAP_PAGE_WRITE_FAULT */
+    ivory_mem_load_map_entry(&mem, vma, make_pht1_raw(ppn, true, true, false, false, 0x0FU), false);
+    assert(mem.map_cache[mc_idx].host_page == &mem.ram[pma_base]);
+    reset_stubs();
+    assert(ivory_mem_cycle_write(&cpu, vma + 0x12U, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE,
+                                 ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U), NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_PAGE_WRITE_FAULT);
+
+    /* 3. VRAM write bumps board->vram_write_count and sets atomic vram_dirty */
+    board.vram_write_count = 0U;
+    board.console.vram_dirty = false;
+    assert(ivory_mem_raw_write_pma(&mem, MERLIN_VRAM_BASE_PMA + 10U, z31_w) == IVORY_OK);
+    assert(board.vram_write_count == 1U);
+    assert(__atomic_load_n(&board.console.vram_dirty, __ATOMIC_ACQUIRE) == true);
+
+    /* 4. ivory_mem_resolve_icache_page across Zone 31 RAM, Boot PROM, mapped page, stack shadow, invalidation */
+    uint32_t ic_ep = 0U;
+    const IvoryWord *pg = ivory_mem_resolve_icache_page(&cpu, 0xF8000605U, &ic_ep);
+    assert(pg == &mem.ram[0x00000600U] && ic_ep == mem.map_epoch);
+
+    /* Boot PROM page 0 overlaps boot_comm[0..63] -> must return NULL; page 1+ caches directly */
+    assert(ivory_mem_resolve_icache_page(&cpu, IVORY_BOOT_COMM_AREA_VMA, &ic_ep) == NULL);
+    assert(ivory_mem_resolve_icache_page(&cpu, IVORY_VMA_EQUALS_PMA_BASE | IVORY_RESET_VECTOR_PMA, &ic_ep) == NULL);
+    pg = ivory_mem_resolve_icache_page(&cpu, IVORY_VMA_EQUALS_PMA_BASE | (IVORY_BOOT_PROM_BASE_PMA + 0x105U), &ic_ep);
+    assert(pg == &mem.boot_prom[0x100U] && ic_ep == mem.map_epoch);
+
+    /* Mapped RAM page */
+    pg = ivory_mem_resolve_icache_page(&cpu, vma + 0x12U, &ic_ep);
+    assert(pg == &mem.ram[pma_base] && ic_ep == mem.map_epoch);
+
+    /* After invalidation, mapped page returns NULL and epoch advanced */
+    ivory_mem_invalidate_map_entry(&mem, vma);
+    assert(mem.map_epoch != ic_ep);
+    assert(ivory_mem_resolve_icache_page(&cpu, vma + 0x12U, &ic_ep) == NULL);
+
+    /* Stack-cache shadowed VMA (and page overlapping stack cache) returns NULL */
+    cpu.stack_cache_lower_bound = 0xF8000600U;
+    cpu.sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xF8000620U);
+    assert(ivory_mem_resolve_icache_page(&cpu, 0xF8000605U, &ic_ep) == NULL);
+    assert(ivory_mem_resolve_icache_page(&cpu, 0xF80006F0U, &ic_ep) == NULL);
+    /* Non-overlapping page still resolves */
+    assert(ivory_mem_resolve_icache_page(&cpu, 0xF8000705U, &ic_ep) == &mem.ram[0x00000700U]);
+
+    /* Active watchpoint disables icache page resolution */
+    assert(ivory_mem_watch_add(&mem, true, 0xF8000705U, NULL));
+    assert(ivory_mem_resolve_icache_page(&cpu, 0xF8000705U, &ic_ep) == NULL);
+    assert(ivory_mem_watch_clear(&mem, -1));
+    assert(ivory_mem_resolve_icache_page(&cpu, 0xF8000705U, &ic_ep) == &mem.ram[0x00000700U]);
+
+    ivory_mem_destroy(&mem);
+    printf("PASS: test_fast_paths_epoch_and_icache\n");
+}
+
 int main(void) {
     test_lifecycle_and_physical_routing();
     test_zone31_dtp_phys_and_stack_cache();
@@ -840,6 +984,7 @@ int main(void) {
     test_table13_memory_cycles();
     test_side_effect_free_peek();
     test_dirty_bitmaps_and_watchpoints();
+    test_fast_paths_epoch_and_icache();
     printf("ALL MEM TESTS PASSED\n");
     return 0;
 }

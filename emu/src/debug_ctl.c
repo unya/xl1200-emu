@@ -27,10 +27,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define DEBUG_CTL_SLICE_STEPS        UINT64_C(5000)
-#define DEBUG_CTL_RT_SLICE_STEPS     UINT64_C(2000)
+#define DEBUG_CTL_SLICE_STEPS        UINT64_C(50000)
+#define DEBUG_CTL_RT_SLICE_STEPS     UINT64_C(50000)
 #define DEBUG_CTL_RT_MAX_POLL_US     UINT64_C(20000)
-#define DEBUG_CTL_RT_NON_EMU_CAP_US  UINT64_C(500)
+#define DEBUG_CTL_RT_NON_EMU_CAP_US  UINT64_C(2500)
+#define DEBUG_CTL_SDL_PRESENT_NS     UINT64_C(16667000)
 #define DEBUG_CTL_KEY_EDGE_STEPS     UINT64_C(50000)
 #define DEBUG_CTL_SAMPLE_TABLE    1024U
 #define DEBUG_CTL_SAMPLE_MAX      UINT64_C(500000)
@@ -199,8 +200,28 @@ IvoryStatus debug_ctl_dump_panel_ppm(const char *path, Xl1200Console *con,
         return IVORY_ERR_INVALID_ARG;
     }
 
-    uint32_t w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
-    uint32_t h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    uint32_t full_w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
+    uint32_t full_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    uint32_t w = full_w;
+    uint32_t h = full_h;
+    if (con->overscan_trim) {
+        uint32_t vx = (con->view_w != 0U) ? con->view_x : XL1200_OVERSCAN_TRIM_X;
+        uint32_t vy = (con->view_h != 0U) ? con->view_y : XL1200_OVERSCAN_TRIM_Y;
+        uint32_t vw = (con->view_w != 0U) ? con->view_w : XL1200_OVERSCAN_TRIM_W;
+        uint32_t vh = (con->view_h != 0U) ? con->view_h : XL1200_OVERSCAN_TRIM_H;
+        if (vx < full_w && vy < full_h) {
+            if (vx + vw > full_w) {
+                vw = full_w - vx;
+            }
+            if (vy + vh > full_h) {
+                vh = full_h - vy;
+            }
+            if (vw > 0U && vh > 0U) {
+                w = vw;
+                h = vh;
+            }
+        }
+    }
     uint32_t total_h = con->status_bar_enabled ? (h + XL1200_STATUS_BAR_HEIGHT) : h;
 
     size_t pixel_count = (size_t)w * (size_t)total_h;
@@ -433,13 +454,13 @@ static void record_new_kbd_packets(DebugCtlServer *srv, uint64_t instr_count,
     }
 }
 
-static void debug_ctl_pump_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu,
-                                          MerlinBoard *board, const IvoryCoreApi *api);
+static uint64_t debug_ctl_now_mono_ns(void);
 
 static IvoryStatus run_key_edge_steps(const IvoryCoreApi *api, IvoryCpu *cpu,
                                       MerlinBoard *board, IvoryMem *mem,
                                       DebugCtlServer *srv, bool sdl_opened) {
     uint64_t remaining = DEBUG_CTL_KEY_EDGE_STEPS;
+    uint64_t last_present_ns = sdl_opened ? debug_ctl_now_mono_ns() : 0U;
     IvoryStatus st = IVORY_OK;
     while (remaining > 0U && !cpu->halted && !board->console.quit_requested) {
         uint64_t step_cap = (srv && srv->realtime_clock)
@@ -460,7 +481,11 @@ static IvoryStatus run_key_edge_steps(const IvoryCoreApi *api, IvoryCpu *cpu,
             sdl_console_poll_events(&board->console);
             board->console.cpu_halted = cpu->halted;
             board->console.cpu_paused = srv ? srv->paused : false;
-            sdl_console_present(&board->console, mem);
+            uint64_t now_ns = debug_ctl_now_mono_ns();
+            if (now_ns - last_present_ns >= DEBUG_CTL_SDL_PRESENT_NS) {
+                sdl_console_present(&board->console, mem);
+                last_present_ns = now_ns;
+            }
         }
         if (st != IVORY_OK || (mem && mem->watch_hit)) {
             break;
@@ -500,8 +525,8 @@ void debug_ctl_set_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu, bool enabl
     }
 }
 
-static void debug_ctl_pump_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu,
-                                          MerlinBoard *board, const IvoryCoreApi *api) {
+void debug_ctl_pump_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu,
+                                   MerlinBoard *board, const IvoryCoreApi *api) {
     if (!srv || !srv->realtime_clock || !cpu || cpu->halted || !api || !api->merlin_tick) {
         return;
     }
@@ -545,6 +570,9 @@ void debug_ctl_init(DebugCtlServer *srv) {
     }
     memset(srv, 0, sizeof(*srv));
     srv->listen_fd = -1;
+    srv->mouse_capture_mode = true;
+    srv->overscan_trim = true;
+    srv->idle_yield_enabled = true;
     for (size_t i = 0U; i < DEBUG_CTL_MAX_CLIENTS; i++) {
         srv->clients[i].fd = -1;
     }
@@ -565,8 +593,12 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
     IvoryCoreLoader *saved_core = srv->core;
     IvoryCheckpointStore *saved_ckpts = srv->ckpts;
     bool saved_rt = srv->realtime_clock;
-    bool saved_mouse_rel = srv->mouse_relative_mode;
-    Xl1200MouseSync saved_mouse_sync = srv->mouse_sync;
+    bool saved_mouse_cap = srv->mouse_capture_mode;
+    bool saved_overscan = srv->overscan_trim;
+    bool saved_idle_en = srv->idle_yield_enabled;
+    bool saved_mlocked = srv->state_mlocked;
+    uint64_t saved_idle_cnt = srv->idle_yield_count;
+    uint64_t saved_idle_us = srv->idle_yield_us;
     Xl1200VideoRec saved_video_rec = srv->video_rec;
     memset(&srv->video_rec, 0, sizeof(srv->video_rec));
     debug_ctl_close(srv);
@@ -574,8 +606,12 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
     srv->core = saved_core;
     srv->ckpts = saved_ckpts;
     srv->realtime_clock = saved_rt;
-    srv->mouse_relative_mode = saved_mouse_rel;
-    srv->mouse_sync = saved_mouse_sync;
+    srv->mouse_capture_mode = saved_mouse_cap;
+    srv->overscan_trim = saved_overscan;
+    srv->idle_yield_enabled = saved_idle_en;
+    srv->state_mlocked = saved_mlocked;
+    srv->idle_yield_count = saved_idle_cnt;
+    srv->idle_yield_us = saved_idle_us;
     srv->video_rec = saved_video_rec;
     if (saved_rt) {
         debug_ctl_clock_reset_anchor(srv);
@@ -1118,10 +1154,19 @@ static bool handle_cmd_hw(int fd, const DebugCtlServer *srv, const IvoryCoreApi 
     uint16_t rx_q = (uint16_t)((con->rx_tail - con->rx_head) & (XL1200_RX_FIFO_CAP - 1U));
 
     if (!send_fmt(fd,
-                  "  merlin  : leds=0x%08X irq_ctrl=0x%08X proc_ctrl=0x%08X hi_irq=%u lo_irq=%u\n",
-                  board->leds, board->irq_ctrl.raw, board->proc_control.raw,
+                  "  merlin  : leds=0x%08X run_light=%d run_seen=%d irq_ctrl=0x%08X irq_cached=0x%08X proc_ctrl=0x%08X hi_irq=%u lo_irq=%u idle_yield=%s count=%" PRIu64 " us=%" PRIu64 " mlock=%s\n",
+                  board->leds,
+                  ((board->leds & UINT32_C(0x02)) != 0U) ? 1 : 0,
+                  board->run_light_seen_active ? 1 : 0,
+                  board->irq_ctrl.raw,
+                  board->irq_active_cached,
+                  board->proc_control.raw,
                   api->merlin_high_prio_irq_asserted(board) ? 1U : 0U,
-                  api->merlin_low_prio_irq_asserted(board) ? 1U : 0U)) {
+                  api->merlin_low_prio_irq_asserted(board) ? 1U : 0U,
+                  (srv && srv->idle_yield_enabled) ? "on" : "off",
+                  srv ? srv->idle_yield_count : UINT64_C(0),
+                  srv ? srv->idle_yield_us : UINT64_C(0),
+                  (srv && srv->state_mlocked) ? "on" : "off")) {
         return false;
     }
     if (!send_fmt(fd,
@@ -1417,6 +1462,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
             "  watch pma|vma <hex> | list | clear [idx] - manage up to 4 write watchpoints\n"
             "  trace on | off              - toggle instruction trace\n"
             "  clock [realtime|deterministic] - query or switch timer pacing mode\n"
+            "  idle-yield [on|off|status]  - query or toggle hardware-only idle yield\n"
             "  regs                        - dump full Ivory CPU register state\n"
             "  bt [max_frames]             - non-destructive stack frame backtrace\n"
             "  sample [N]                  - run N steps (default 20000) and show top-16 hot PCs\n"
@@ -1428,8 +1474,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
             "  rewind [id|-N] | goto <instr> - time-travel restore / deterministic input replay\n"
             "  save <path> | load <path>   - persistent versioned sparse .snap save/load\n"
             "  reload [path]               - hot-reload libivory_core.so live\n"
-            "  type <text> | key <name> | keydown <name> | keyup <name> | mouse <dx> <dy> <btn> | serial-rx <ch> <hex>\n"
-            "  mouse_pos | mouse_abs <x> <y> [btn] - query or move guest cursor via 1:1 SLB sync\n"
+            "  type <text> | key <name> | keydown <name> | keyup <name> | mouse <dx> <dy> [btn] | serial-rx <ch> <hex>\n"
             "  record start <path> [fps] | stop | status - record YUV4MPEG2 (.y4m) video\n"
             "  dump <path.pbm> | dump-panel <path.ppm> - dump VRAM or composite LED panel\n"
             "  quit                        - cleanly stop emulator and close socket\n";
@@ -1606,6 +1651,25 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         return send_fmt(fd, "ERR clock expected 'realtime' or 'deterministic'\n");
     }
 
+    if (strcmp(line, "idle-yield") == 0) {
+        if (*rest == '\0' || strcmp(rest, "status") == 0) {
+            return send_fmt(fd, "OK idle-yield enabled=%s count=%" PRIu64 " us=%" PRIu64 "\n",
+                            srv->idle_yield_enabled ? "on" : "off",
+                            srv->idle_yield_count, srv->idle_yield_us);
+        }
+        if (strcmp(rest, "on") == 0) {
+            srv->idle_yield_enabled = true;
+            return send_fmt(fd, "OK idle-yield enabled=on count=%" PRIu64 " us=%" PRIu64 "\n",
+                            srv->idle_yield_count, srv->idle_yield_us);
+        }
+        if (strcmp(rest, "off") == 0) {
+            srv->idle_yield_enabled = false;
+            return send_fmt(fd, "OK idle-yield enabled=off count=%" PRIu64 " us=%" PRIu64 "\n",
+                            srv->idle_yield_count, srv->idle_yield_us);
+        }
+        return send_fmt(fd, "ERR idle-yield expected 'on', 'off', or 'status'\n");
+    }
+
     if (strcmp(line, "hw") == 0) {
         return handle_cmd_hw(fd, srv, api, cpu, board);
     }
@@ -1652,7 +1716,6 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         srv->break_hit = false;
         cpu->external_clock = srv->realtime_clock;
         debug_ctl_clock_reset_anchor(srv);
-        mouse_sync_init(&srv->mouse_sync, srv->mouse_relative_mode);
         if (srv->video_rec.active) {
             srv->video_rec.has_last_us = false;
         }
@@ -1725,7 +1788,6 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         srv->paused = !cpu->halted;
         cpu->external_clock = srv->realtime_clock;
         debug_ctl_clock_reset_anchor(srv);
-        mouse_sync_init(&srv->mouse_sync, srv->mouse_relative_mode);
         if (srv->video_rec.active) {
             srv->video_rec.has_last_us = false;
         }
@@ -1773,7 +1835,6 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         srv->break_hit = false;
         cpu->external_clock = srv->realtime_clock;
         debug_ctl_clock_reset_anchor(srv);
-        mouse_sync_init(&srv->mouse_sync, srv->mouse_relative_mode);
         if (srv->video_rec.active) {
             srv->video_rec.has_last_us = false;
         }
@@ -1844,7 +1905,6 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         srv->break_hit = false;
         cpu->external_clock = srv->realtime_clock;
         debug_ctl_clock_reset_anchor(srv);
-        mouse_sync_init(&srv->mouse_sync, srv->mouse_relative_mode);
         if (srv->video_rec.active) {
             srv->video_rec.has_last_us = false;
         }
@@ -1882,7 +1942,6 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         srv->break_hit = false;
         cpu->external_clock = srv->realtime_clock;
         debug_ctl_clock_reset_anchor(srv);
-        mouse_sync_init(&srv->mouse_sync, srv->mouse_relative_mode);
         if (srv->video_rec.active) {
             srv->video_rec.has_last_us = false;
         }
@@ -1904,6 +1963,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         if (*rest == '\0' || !api->console_hw_push_named_key(&board->console, rest, true, false)) {
             return send_fmt(fd, "ERR keydown unknown '%s'\n", rest);
         }
+        board->dma_service_pending |= 0x01U;
         record_new_kbd_packets(srv, cpu->instr_count, &board->console, old_tail);
         return send_fmt(fd, "OK keydown name=%s\n", rest);
     }
@@ -1916,6 +1976,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         if (*rest == '\0' || !api->console_hw_push_named_key(&board->console, rest, false, true)) {
             return send_fmt(fd, "ERR keyup unknown '%s'\n", rest);
         }
+        board->dma_service_pending |= 0x01U;
         record_new_kbd_packets(srv, cpu->instr_count, &board->console, old_tail);
         return send_fmt(fd, "OK keyup name=%s\n", rest);
     }
@@ -1934,6 +1995,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         if (*rest == '\0' || !api->console_hw_push_named_key(&board->console, rest, true, false)) {
             return send_fmt(fd, "ERR key unknown '%s'\n", rest);
         }
+        board->dma_service_pending |= 0x01U;
         record_new_kbd_packets(srv, cpu->instr_count, &board->console, old_tail);
         IvoryStatus st = run_key_edge_steps(api, cpu, board, mem, srv, sdl_opened);
         if ((int)st < 0) {
@@ -1941,6 +2003,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         }
         old_tail = board->console.kbd_tail;
         (void)api->console_hw_push_named_key(&board->console, rest, false, true);
+        board->dma_service_pending |= 0x01U;
         record_new_kbd_packets(srv, cpu->instr_count, &board->console, old_tail);
         st = run_key_edge_steps(api, cpu, board, mem, srv, sdl_opened);
         if ((int)st < 0) {
@@ -1978,6 +2041,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
             if (!api->console_hw_push_ascii(&board->console, ch)) {
                 return send_fmt(fd, "ERR type unsupported char 0x%02X\n", (unsigned)ch);
             }
+            board->dma_service_pending |= 0x01U;
             record_new_kbd_packets(srv, cpu->instr_count, &board->console, old_tail);
             sent++;
             IvoryStatus st = run_key_edge_steps(api, cpu, board, mem, srv, sdl_opened);
@@ -2000,10 +2064,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         char sbtn[32] = {0};
         int64_t dx = 0;
         int64_t dy = 0;
-        uint64_t btn = 0U;
-        if (sscanf(rest, "%31s %31s %31s", sdx, sdy, sbtn) != 3 ||
-            !parse_i64_base(sdx, 0, &dx) || !parse_i64_base(sdy, 0, &dy) ||
-            !parse_u64_base(sbtn, 0, &btn) || btn > 0xFFU) {
+        uint64_t btn = board->console.mouse_buttons;
+        int ntok = sscanf(rest, "%31s %31s %31s", sdx, sdy, sbtn);
+        if (ntok < 2 || !parse_i64_base(sdx, 0, &dx) || !parse_i64_base(sdy, 0, &dy) ||
+            (ntok >= 3 && (!parse_u64_base(sbtn, 0, &btn) || btn > 0xFFU))) {
             return send_fmt(fd, "ERR mouse invalid args '%s'\n", rest);
         }
         if (srv->ckpts) {
@@ -2011,102 +2075,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
                                     (int32_t)dx, (int32_t)dy, (uint8_t)btn);
         }
         api->console_hw_push_mouse(&board->console, (int32_t)dx, (int32_t)dy, (uint8_t)btn);
+        board->dma_service_pending |= 0x01U;
         return send_fmt(fd, "OK mouse dx=%" PRId64 " dy=%" PRId64 " buttons=0x%02X\n",
                         dx, dy, (unsigned)btn);
-    }
-
-    if (strcmp(line, "mouse_pos") == 0) {
-        int32_t gx = 0;
-        int32_t gy = 0;
-        int32_t fx = 0;
-        int32_t fy = 0;
-        int32_t lfx = 0;
-        int32_t lfy = 0;
-        bool valid = mouse_sync_get_guest_pos(&srv->mouse_sync, cpu, board, mem, api, &gx, &gy);
-        if (valid && api && api->ivory_mem_peek_pma) {
-            const uint32_t offs[4] = {
-                srv->mouse_sync.off_fep_x,
-                srv->mouse_sync.off_fep_y,
-                srv->mouse_sync.off_last_fep_x,
-                srv->mouse_sync.off_last_fep_y
-            };
-            int32_t *outs[4] = { &fx, &fy, &lfx, &lfy };
-            for (int k = 0; k < 4; k++) {
-                IvoryWord w;
-                if (!api->ivory_mem_peek_pma(mem, srv->mouse_sync.struct_pma + offs[k], &w)) {
-                    continue;
-                }
-                for (int hop = 0; hop < 8; hop++) {
-                    uint8_t dtp = (uint8_t)w.q.data_type;
-                    if (dtp != DTP_ONE_Q_FORWARD && dtp != DTP_EXTERNAL_VALUE_CELL_POINTER) {
-                        break;
-                    }
-                    if (!api->ivory_mem_peek_vma ||
-                        !api->ivory_mem_peek_vma(cpu, (uint32_t)w.q.pointer, &w, NULL)) {
-                        w.q.data_type = DTP_NULL;
-                        break;
-                    }
-                }
-                if (w.q.data_type == DTP_FIXNUM) {
-                    *outs[k] = w.fixnum.value;
-                }
-            }
-        }
-        return send_fmt(fd,
-                        "OK valid=%s guest=(%d,%d) target=(%d,%d) pending=%s fep=(%d,%d) last_fep=(%d,%d) pma=0x%08X\n",
-                        valid ? "true" : "false",
-                        (int)gx, (int)gy,
-                        (int)srv->mouse_sync.target_x, (int)srv->mouse_sync.target_y,
-                        srv->mouse_sync.pending ? "true" : "false",
-                        (int)fx, (int)fy, (int)lfx, (int)lfy,
-                        valid ? srv->mouse_sync.struct_pma : 0U);
-    }
-
-    if (strcmp(line, "mouse_abs") == 0) {
-        char sx[32] = {0};
-        char sy[32] = {0};
-        char sbtn[32] = {0};
-        int ntok = sscanf(rest, "%31s %31s %31s", sx, sy, sbtn);
-        int64_t tx = 0;
-        int64_t ty = 0;
-        uint64_t btn = 0U;
-        if (ntok < 2 || !parse_i64_base(sx, 0, &tx) || !parse_i64_base(sy, 0, &ty)) {
-            return send_fmt(fd, "ERR mouse_abs invalid args '%s'\n", rest);
-        }
-        bool has_btn = false;
-        if (ntok >= 3) {
-            if (!parse_u64_base(sbtn, 0, &btn) || btn > 0x07U) {
-                return send_fmt(fd, "ERR mouse_abs invalid buttons '%s'\n", sbtn);
-            }
-            has_btn = true;
-        }
-        uint32_t w = (board->console.width != 0U) ? board->console.width : XL1200_CONSOLE_WIDTH;
-        uint32_t h = (board->console.height != 0U) ? board->console.height : XL1200_CONSOLE_HEIGHT;
-        if (tx < 0) {
-            tx = 0;
-        } else if ((uint64_t)tx >= (uint64_t)w) {
-            tx = (int64_t)(w - 1U);
-        }
-        if (ty < 0) {
-            ty = 0;
-        } else if ((uint64_t)ty >= (uint64_t)h) {
-            ty = (int64_t)(h - 1U);
-        }
-        if (!srv->mouse_sync.valid) {
-            (void)mouse_sync_get_guest_pos(&srv->mouse_sync, cpu, board, mem, api, NULL, NULL);
-        }
-        srv->mouse_sync.target_x = (int32_t)tx;
-        srv->mouse_sync.target_y = (int32_t)ty;
-        srv->mouse_sync.pending = true;
-        srv->mouse_sync.stall_count = 0U;
-        srv->mouse_sync.servo_armed = false;
-        if (has_btn) {
-            srv->mouse_sync.pending_btn_valid = true;
-            srv->mouse_sync.pending_buttons = (uint8_t)btn;
-        }
-        return send_fmt(fd, "OK mouse_abs target=(%d,%d) pending=true valid=%s\n",
-                        (int)srv->mouse_sync.target_x, (int)srv->mouse_sync.target_y,
-                        srv->mouse_sync.valid ? "true" : "false");
     }
 
     if (strcmp(line, "record") == 0) {
@@ -2176,6 +2147,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
             ivory_ckpt_record_serial_rx(srv->ckpts, cpu->instr_count, (uint8_t)ch, (uint8_t)bval);
         }
         (void)api->console_hw_push_serial_rx(&board->console, (uint8_t)ch, (uint8_t)bval);
+        board->dma_service_pending |= 0x01U;
         return send_fmt(fd, "OK serial-rx ch=%u byte=0x%02X\n", (unsigned)ch, (unsigned)bval);
     }
 
@@ -2346,14 +2318,12 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
     bool has_auto_ckpt = (dbg != NULL && dbg->ckpts != NULL && dbg->ckpts->auto_interval > 0U);
     bool has_watch = (mem != NULL && mem->num_watchpoints > 0U);
     bool has_video_rec = (dbg != NULL && dbg->video_rec.active);
-    bool has_mouse_pending = (dbg != NULL && !dbg->mouse_relative_mode &&
-                              (dbg->mouse_sync.pending || dbg->mouse_sync.pending_btn_valid));
     bool bounded = (steps > 0U);
 
     /* Pure fast path when neither SDL, debug server, watchpoints, auto-checkpoints, realtime clock,
-     * video recording, nor pending absolute mouse sync are active */
+     * nor video recording are active */
     if (!sdl_opened && !dbg_active && !has_watch && !has_auto_ckpt && !realtime &&
-        !has_video_rec && !has_mouse_pending) {
+        !has_video_rec) {
         st = api->ivory_cpu_run(cpu, steps, break_vma, has_break);
         if (out_executed) {
             *out_executed = cpu->instr_count - start_instr;
@@ -2361,6 +2331,7 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
         return st;
     }
 
+    uint64_t last_present_ns = sdl_opened ? debug_ctl_now_mono_ns() : 0U;
     uint64_t remaining = steps;
     while (!board->console.quit_requested && !(dbg_active && dbg->quit_requested)) {
         if (dbg_active) {
@@ -2474,15 +2445,16 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
 
         board->console.cpu_halted = cpu->halted;
         board->console.cpu_paused = dbg_active ? dbg->paused : false;
-        if (dbg && !cpu->halted && !(dbg_active && dbg->paused)) {
-            mouse_sync_step(&dbg->mouse_sync, cpu, board, mem, api, dbg->ckpts);
-        }
         if (dbg && dbg->video_rec.active) {
             video_rec_maybe_capture(&dbg->video_rec, &board->console, mem, cpu->microsecond_clock);
         }
         if (sdl_opened) {
             sdl_console_poll_events(&board->console);
-            sdl_console_present(&board->console, mem);
+            uint64_t now_ns = debug_ctl_now_mono_ns();
+            if (now_ns - last_present_ns >= DEBUG_CTL_SDL_PRESENT_NS) {
+                sdl_console_present(&board->console, mem);
+                last_present_ns = now_ns;
+            }
         }
 
         if (st != IVORY_OK) {
