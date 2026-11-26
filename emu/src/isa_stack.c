@@ -102,6 +102,25 @@ static IvoryStatus take_arith_trap2(IvoryCpu *cpu, uint32_t opcode, IvoryWord ar
     return ivory_cpu_take_trap_args(cpu, vec, cpu->pc.q.pointer, 0U, true, args, 2U);
 }
 
+static IvoryStatus take_pred_arith_trap2(IvoryCpu *cpu, uint32_t opcode, bool no_pop,
+                                         IvoryWord arg1, IvoryWord arg2) {
+    if (no_pop) {
+        /*
+         * Per genera-original/sys.sct/sys/iarithdefs.lisp:221-252, all 5
+         * -NO-POP binary arithmetic predicate trap handlers return 2 values
+         * (VALUES arg1 result). Pop arg1 before taking the post-trap so the
+         * trap frame starts at arg1's slot and returning 2 values overwrites
+         * arg1 and pushes result without shifting SP by +1.
+         */
+        IvoryWord discard;
+        IvoryStatus ps = ivory_cpu_pop(cpu, &discard);
+        if (ps != IVORY_OK) {
+            return ps;
+        }
+    }
+    return take_arith_trap2(cpu, opcode, arg1, arg2);
+}
+
 static IvoryStatus take_arith_trap1(IvoryCpu *cpu, uint32_t opcode, IvoryWord arg1) {
     IvoryWord args[1];
     args[0] = arg1;
@@ -303,7 +322,7 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
             case DTP_BIG_RATIO:
             case DTP_COMPLEX:
             case DTP_SPARE_NUMBER:
-                return take_arith_trap2(cpu, opcode, arg1, arg2);
+                return take_pred_arith_trap2(cpu, opcode, no_pop, arg1, arg2);
             default:
                 /* Note: for DTP_SINGLE_FLOAT, +0.0 and -0.0 have different bit patterns */
                 result = false;
@@ -319,7 +338,7 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
             return trap_error(cpu, cpu->pc.q.pointer, 0U);
         }
         if (arg1.q.data_type != DTP_FIXNUM || arg2.q.data_type != DTP_FIXNUM) {
-            return take_arith_trap2(cpu, opcode, arg1, arg2);
+            return take_pred_arith_trap2(cpu, opcode, no_pop, arg1, arg2);
         }
         result = ((arg1.q.pointer & arg2.q.pointer) != 0U);
         break;
@@ -356,7 +375,7 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
             float f1 = arg1.single_float.value;
             float f2 = arg2.single_float.value;
             if (isnan(f1) || isnan(f2)) {
-                return take_arith_trap2(cpu, opcode, arg1, arg2);
+                return take_pred_arith_trap2(cpu, opcode, no_pop, arg1, arg2);
             }
             if (opcode == OP_EQUAL_NUMBER || opcode == OP_EQUAL_NUMBER_NO_POP) {
                 result = (f1 == f2);
@@ -366,7 +385,7 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
                 result = (f1 > f2);
             }
         } else {
-            return take_arith_trap2(cpu, opcode, arg1, arg2);
+            return take_pred_arith_trap2(cpu, opcode, no_pop, arg1, arg2);
         }
         break;
     }

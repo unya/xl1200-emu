@@ -554,6 +554,107 @@ static void test_predicates_canonical_t_nil_and_order(void) {
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
     CHECK_WORD_EQ(mem_get(cpu.sp.q.pointer - 1U),
                   ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0x3F800000U));
+
+    /*
+     * Regression for -NO-POP arithmetic predicate post-traps (sys/iarithdefs.lisp:221-252):
+     * All 5 -NO-POP handlers return 2 values (VALUES arg1 result), so the emulator MUST pop
+     * arg1 before taking the post-trap (new_fp = sp + 1 == old_sp) so returning 2 values
+     * overwrites arg1 at old_sp and pushes result at old_sp + 1 without shifting SP by +1.
+     */
+    const IvoryWord sf_075 = ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0x3F400000U); /* 0.75 */
+    const IvoryWord sf_nan = ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0x7FC00000U); /* qNaN */
+    const IvoryWord big_a = ivory_make_word(IVORY_CDR_NEXT, DTP_BIGNUM, 0x20001000U);
+    const IvoryWord big_b = ivory_make_word(IVORY_CDR_NEXT, DTP_BIGNUM, 0x20002000U);
+
+    /* GREATERP-NO-POP / LESSP-NO-POP / EQUAL-NUMBER-NO-POP: 0.75 vs immediate fixnum 0 */
+    const uint8_t cmp_no_pop_ops[3] = {
+        OP_GREATERP_NO_POP, OP_LESSP_NO_POP, OP_EQUAL_NUMBER_NO_POP
+    };
+    for (size_t i = 0; i < 3U; i++) {
+        cpu_init_test(&cpu);
+        trap_reset();
+        ivory_cpu_push(&cpu, sf_075);
+        uint32_t old_sp = cpu.sp.q.pointer;
+        CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(cmp_no_pop_ops[i],
+                                                          IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+        CHECK(g_trap_fired && g_last_post_trap);
+        CHECK(g_last_trap == (IVORY_TRAP_ARITH_EXCEPTION_BASE |
+                              (((uint32_t)cmp_no_pop_ops[i] & 0x1FU) << 6) |
+                              ((DTP_SINGLE_FLOAT & 7U) << 3) | (DTP_FIXNUM & 7U)));
+        CHECK(g_last_num_extra_args == 2U);
+        CHECK_WORD_EQ(g_last_extra_args[0], sf_075);
+        CHECK_WORD_EQ(g_last_extra_args[1], TEST_FIX(0));
+        /* arg1 popped: new_fp = cpu.sp + 1 == old_sp */
+        CHECK(cpu.sp.q.pointer == old_sp - 1U);
+        /* Simulate ReturnMultiple of 2 values (VALUES arg1 T): restores exact stack alignment */
+        ivory_cpu_push(&cpu, g_last_extra_args[0]);
+        ivory_cpu_push(&cpu, TEST_T);
+        CHECK(cpu.sp.q.pointer == old_sp + 1U);
+        CHECK_WORD_EQ(mem_get(old_sp), sf_075);
+        CHECK_WORD_EQ(mem_get(old_sp + 1U), TEST_T);
+    }
+
+    /* GREATERP-NO-POP with single-float NaN (FPA enabled) + FP operand also pops arg1 */
+    cpu_init_test(&cpu);
+    trap_reset();
+    mem_put(cpu.fp.q.pointer + 5U, sf_075);
+    ivory_cpu_push(&cpu, sf_nan);
+    {
+        uint32_t old_sp = cpu.sp.q.pointer;
+        CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_GREATERP_NO_POP,
+                                                          IVORY_ADDR_FP, 5)) == TEST_TRAP_STATUS);
+        CHECK(g_trap_fired && g_last_post_trap);
+        CHECK(g_last_trap == (IVORY_TRAP_ARITH_EXCEPTION_BASE |
+                              ((OP_GREATERP_NO_POP & 0x1FU) << 6) |
+                              ((DTP_SINGLE_FLOAT & 7U) << 3) | (DTP_SINGLE_FLOAT & 7U)));
+        CHECK(cpu.sp.q.pointer == old_sp - 1U);
+    }
+
+    /* EQL-NO-POP: two distinct bignum pointers (SP-pop arg2) pops both arg2 and arg1 */
+    cpu_init_test(&cpu);
+    trap_reset();
+    ivory_cpu_push(&cpu, big_a);
+    uint32_t arg1_slot = cpu.sp.q.pointer;
+    ivory_cpu_push(&cpu, big_b);
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_EQL_NO_POP,
+                                                      IVORY_ADDR_SP, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_post_trap);
+    CHECK(g_last_trap == (IVORY_TRAP_ARITH_EXCEPTION_BASE |
+                          ((OP_EQL_NO_POP & 0x1FU) << 6) |
+                          ((DTP_BIGNUM & 7U) << 3) | (DTP_BIGNUM & 7U)));
+    CHECK(g_last_num_extra_args == 2U);
+    CHECK_WORD_EQ(g_last_extra_args[0], big_a);
+    CHECK_WORD_EQ(g_last_extra_args[1], big_b);
+    /* arg2 popped by SP-pop, arg1 popped by take_pred_arith_trap2 -> new_fp == arg1_slot */
+    CHECK(cpu.sp.q.pointer == arg1_slot - 1U);
+    ivory_cpu_push(&cpu, g_last_extra_args[0]);
+    ivory_cpu_push(&cpu, TEST_NIL);
+    CHECK(cpu.sp.q.pointer == arg1_slot + 1U);
+    CHECK_WORD_EQ(mem_get(arg1_slot), big_a);
+    CHECK_WORD_EQ(mem_get(arg1_slot + 1U), TEST_NIL);
+
+    /* LOGTEST-NO-POP: bignum vs immediate fixnum pops arg1 */
+    cpu_init_test(&cpu);
+    trap_reset();
+    ivory_cpu_push(&cpu, big_a);
+    {
+        uint32_t old_sp = cpu.sp.q.pointer;
+        CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_LOGTEST_NO_POP,
+                                                          IVORY_ADDR_IMMEDIATE, 3)) == TEST_TRAP_STATUS);
+        CHECK(g_trap_fired && g_last_post_trap);
+        CHECK(g_last_trap == (IVORY_TRAP_ARITH_EXCEPTION_BASE |
+                              ((OP_LOGTEST_NO_POP & 0x1FU) << 6) |
+                              ((DTP_BIGNUM & 7U) << 3) | (DTP_FIXNUM & 7U)));
+        CHECK(g_last_num_extra_args == 2U);
+        CHECK_WORD_EQ(g_last_extra_args[0], big_a);
+        CHECK_WORD_EQ(g_last_extra_args[1], TEST_FIX(3));
+        CHECK(cpu.sp.q.pointer == old_sp - 1U);
+        ivory_cpu_push(&cpu, g_last_extra_args[0]);
+        ivory_cpu_push(&cpu, TEST_T);
+        CHECK(cpu.sp.q.pointer == old_sp + 1U);
+        CHECK_WORD_EQ(mem_get(old_sp), big_a);
+        CHECK_WORD_EQ(mem_get(old_sp + 1U), TEST_T);
+    }
 }
 
 /* -------------------------------------------------------------------------
