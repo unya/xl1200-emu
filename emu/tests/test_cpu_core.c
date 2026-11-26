@@ -1388,6 +1388,55 @@ static void test_verifier_regressions(void) {
 
     assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
     assert(cpu.pc.q.pointer == UINT32_C(0xF8001FC0)); /* DID branch for DTP_LOCATIVE in oldspace */
+
+    /* 14. Table 11 BAR0..3 (loc/pa) and FP/LP/SP/MACRO-SP (loc) tag coercion (#346) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001FE0));
+    static const uint16_t bar_regs[4] = {
+        IVORY_REG_BAR_0, IVORY_REG_BAR_1, IVORY_REG_BAR_2, IVORY_REG_BAR_3
+    };
+    for (uint32_t b = 0U; b < 4U; b++) {
+        uint32_t addr = UINT32_C(0x04010000) + (b << 8);
+        /* DTP_FIXNUM -> coerced to DTP_LOCATIVE + CDR_NEXT */
+        assert(ivory_cpu_write_internal_reg(&cpu, bar_regs[b],
+                                            ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, addr)) == IVORY_OK);
+        assert(cpu.bar[b].q.data_type == DTP_LOCATIVE &&
+               cpu.bar[b].q.cdr_code == IVORY_CDR_NEXT &&
+               cpu.bar[b].q.pointer == addr);
+        IvoryWord br;
+        assert(ivory_cpu_read_internal_reg(&cpu, bar_regs[b], &br) == IVORY_OK);
+        assert(br.q.data_type == DTP_LOCATIVE && br.q.cdr_code == IVORY_CDR_NEXT && br.q.pointer == addr);
+
+        /* DTP_PHYSICAL_ADDRESS -> preserved as DTP_PHYSICAL_ADDRESS + CDR_NEXT */
+        uint32_t pa = UINT32_C(0x4402C000) + b;
+        assert(ivory_cpu_write_internal_reg(&cpu, bar_regs[b],
+                                            ivory_make_word(IVORY_CDR_JUMP, DTP_PHYSICAL_ADDRESS, pa)) == IVORY_OK);
+        assert(cpu.bar[b].q.data_type == DTP_PHYSICAL_ADDRESS &&
+               cpu.bar[b].q.cdr_code == IVORY_CDR_NEXT &&
+               cpu.bar[b].q.pointer == pa);
+        assert(ivory_cpu_read_internal_reg(&cpu, bar_regs[b], &br) == IVORY_OK);
+        assert(br.q.data_type == DTP_PHYSICAL_ADDRESS && br.q.cdr_code == IVORY_CDR_NEXT && br.q.pointer == pa);
+    }
+
+    /* FP / LP / SP / MACRO-SP coerce to DTP_LOCATIVE + CDR_NEXT */
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_FP,
+                                        ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, UINT32_C(0xF8000010))) == IVORY_OK);
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_LP,
+                                        ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, UINT32_C(0xF8000014))) == IVORY_OK);
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_SP,
+                                        ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, UINT32_C(0xF8000018))) == IVORY_OK);
+    cpu.macro_sp = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, UINT32_C(0xF8000016));
+    assert(cpu.fp.q.data_type == DTP_LOCATIVE && cpu.fp.q.pointer == UINT32_C(0xF8000010));
+    assert(cpu.lp.q.data_type == DTP_LOCATIVE && cpu.lp.q.pointer == UINT32_C(0xF8000014));
+    assert(cpu.sp.q.data_type == DTP_LOCATIVE && cpu.sp.q.pointer == UINT32_C(0xF8000018));
+    IvoryWord sr;
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_FP, &sr) == IVORY_OK);
+    assert(sr.q.data_type == DTP_LOCATIVE && sr.q.cdr_code == IVORY_CDR_NEXT && sr.q.pointer == UINT32_C(0xF8000010));
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_LP, &sr) == IVORY_OK);
+    assert(sr.q.data_type == DTP_LOCATIVE && sr.q.cdr_code == IVORY_CDR_NEXT && sr.q.pointer == UINT32_C(0xF8000014));
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_SP, &sr) == IVORY_OK);
+    assert(sr.q.data_type == DTP_LOCATIVE && sr.q.cdr_code == IVORY_CDR_NEXT && sr.q.pointer == UINT32_C(0xF8000018));
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_MACRO_SP, &sr) == IVORY_OK);
+    assert(sr.q.data_type == DTP_LOCATIVE && sr.q.cdr_code == IVORY_CDR_NEXT && sr.q.pointer == UINT32_C(0xF8000016));
 }
 
 static void test_pre_trap_atomicity(void) {

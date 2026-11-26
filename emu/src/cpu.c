@@ -341,12 +341,28 @@ IvoryStatus ivory_cpu_read_internal_reg(IvoryCpu *cpu, uint16_t reg_no, IvoryWor
 
     switch (base) {
     case 0000U: res = cpu->ea; break;
-    case 0001U: res = cpu->fp; break;
-    case 0002U: res = cpu->lp; break;
-    case 0003U: res = cpu->sp; break;
-    case 0004U: res = cpu->macro_sp; break;
-    case 0005U: res = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, cpu->stack_cache_lower_bound); break;
-    case 0006U: res = cpu->bar[bar_idx]; break;
+    case 0001U:
+        res = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, (uint32_t)cpu->fp.q.pointer);
+        break;
+    case 0002U:
+        res = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, (uint32_t)cpu->lp.q.pointer);
+        break;
+    case 0003U:
+        res = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, (uint32_t)cpu->sp.q.pointer);
+        break;
+    case 0004U:
+        res = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, (uint32_t)cpu->macro_sp.q.pointer);
+        break;
+    case 0005U:
+        res = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, cpu->stack_cache_lower_bound);
+        break;
+    case 0006U: {
+        IvoryDataType dt = ((IvoryDataType)cpu->bar[bar_idx].q.data_type == DTP_PHYSICAL_ADDRESS)
+                               ? DTP_PHYSICAL_ADDRESS
+                               : DTP_LOCATIVE;
+        res = ivory_make_word(IVORY_CDR_NEXT, dt, (uint32_t)cpu->bar[bar_idx].q.pointer);
+        break;
+    }
     case 0007U:
         res = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
                               ivory_pht_hash((uint32_t)cpu->bar[bar_idx].q.pointer));
@@ -452,16 +468,26 @@ IvoryStatus ivory_cpu_write_internal_reg(IvoryCpu *cpu, uint16_t reg_no, IvoryWo
 
     switch (base) {
     case 0000U: cpu->ea = val; break;
-    case 0001U: cpu->fp = val; break;
-    case 0002U: cpu->lp = val; break;
+    case 0001U:
+        cpu->fp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, (uint32_t)val.q.pointer);
+        break;
+    case 0002U:
+        cpu->lp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, (uint32_t)val.q.pointer);
+        break;
     case 0003U:
-        cpu->sp = val;
+        cpu->sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, (uint32_t)val.q.pointer);
         if (cpu_is_in_stack_cache(cpu, (uint32_t)val.q.pointer)) {
             cpu->scratchpad[0] = cpu->stack_cache[val.q.pointer & IVORY_STACK_CACHE_MASK];
         }
         break;
     case 0005U: cpu->stack_cache_lower_bound = (uint32_t)val.q.pointer; break;
-    case 0006U: cpu->bar[bar_idx] = val; break;
+    case 0006U: {
+        IvoryDataType dt = ((IvoryDataType)val.q.data_type == DTP_PHYSICAL_ADDRESS)
+                               ? DTP_PHYSICAL_ADDRESS
+                               : DTP_LOCATIVE;
+        cpu->bar[bar_idx] = ivory_make_word(IVORY_CDR_NEXT, dt, (uint32_t)val.q.pointer);
+        break;
+    }
     case 0010U: cpu->pc = val; break;
     case 0012U: cpu->continuation = val; break;
     case 0013U: cpu->alu_ctrl.raw = (uint32_t)val.q.pointer; break;

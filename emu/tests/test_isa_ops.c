@@ -1146,7 +1146,23 @@ static void test_lisp_lists_and_allocation(void) {
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x10100U));
     CHECK(cpu.scratchpad[IVORY_REG_LIST_CACHE_ADDRESS - 01000U].q.pointer == 0x10104U);
     CHECK_WORD_EQ(cpu.scratchpad[IVORY_REG_LIST_CACHE_LENGTH - 01000U], TEST_FIX(12));
-    CHECK(cpu.bar[1].q.pointer == 0x10100U);
+    CHECK_WORD_EQ(cpu.bar[1], ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0x10100U));
+
+    /* ALLOCATE-STRUCTURE-BLOCK: BAR1 must carry DTP_LOCATIVE (IVORY_CDR_NEXT) even
+     * when STRUCTURE-CACHE-ADDRESS holds DTP_FIXNUM (I-Machine Spec Table 11: loc/pa). */
+    cpu_init_test(&cpu);
+    cpu.scratchpad[IVORY_REG_STRUCTURE_CACHE_AREA - 01000U] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0x20000U);
+    cpu.scratchpad[IVORY_REG_STRUCTURE_CACHE_ADDRESS - 01000U] = TEST_FIX(0x20200);
+    cpu.scratchpad[IVORY_REG_STRUCTURE_CACHE_LENGTH - 01000U] = TEST_FIX(32);
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0x20000U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ALLOCATE_STRUCTURE_BLOCK,
+                                                     IVORY_ADDR_IMMEDIATE, 8)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0x20200));
+    CHECK(cpu.scratchpad[IVORY_REG_STRUCTURE_CACHE_ADDRESS - 01000U].q.pointer == 0x20208U);
+    CHECK_WORD_EQ(cpu.scratchpad[IVORY_REG_STRUCTURE_CACHE_LENGTH - 01000U], TEST_FIX(24));
+    CHECK_WORD_EQ(cpu.bar[1], ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0x20200U));
+    CHECK(cpu.cr.bits.trap_mode == IVORY_TRAP_MODE_EXTRA_STACK);
 }
 
 static void test_lisp_arrays_and_fast_aref(void) {

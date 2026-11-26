@@ -1060,7 +1060,11 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         cpu->scratchpad[len_idx].q.pointer = cache_len.q.pointer - size_w.q.pointer;
         IvoryWord allocated = cache_addr;
         allocated.q.cdr_code = IVORY_CDR_NEXT;
-        cpu->bar[1] = allocated;
+        /* I-Machine Spec Table 11: BAR0..BAR3 carry hardware type loc/pa.
+         * Coerce BAR1 to DTP_LOCATIVE so Ephemeral GC relocates it across
+         * preemption even when STRUCTURE/LIST-CACHE-ADDRESS holds DTP_FIXNUM. */
+        cpu->bar[1] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE,
+                                      (uint32_t)cache_addr.q.pointer);
         if (cpu->cr.bits.trap_mode < IVORY_TRAP_MODE_EXTRA_STACK) {
             cpu->cr.bits.trap_mode = IVORY_TRAP_MODE_EXTRA_STACK;
         }
