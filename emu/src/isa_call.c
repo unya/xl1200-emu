@@ -304,6 +304,19 @@ static IvoryStatus exec_finish_call(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
 
     cpu->pc = callee_pc;
 
+    /*
+     * Per I-Machine Architecture Specification p. 255 (PDF p. 281):
+     * "If the stack overflows in normal mode, a stack-overflow trap will be
+     * taken after the end of the finish-call instruction before executing the
+     * first instruction of the target function."
+     * Commit the completed finish-call SP to macro_sp before taking the
+     * pre-trap at callee_pc so that:
+     *   1. OP_FINISH_CALL_TOS does not un-pop n_args back onto the callee frame,
+     *   2. fault_pc and trap-return continuation remain callee_pc (rather than
+     *      post_trap advancing callee_pc with the caller's finish-call CDR).
+     */
+    cpu->macro_sp = cpu->sp;
+
     /* Check control stack overflow against current mode's limit */
     if (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
         uint32_t limit = (uint32_t)cpu->scratchpad[IVORY_REG_CONTROL_STACK_LIMIT - 01000].q.pointer;

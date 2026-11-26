@@ -1602,6 +1602,104 @@ static void test_pre_trap_atomicity(void) {
     assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 3U, &a1) == IVORY_OK);
     assert(a0.q.data_type == DTP_FIXNUM && a0.q.pointer == 10U);
     assert(a1.q.data_type == DTP_FIXNUM && a1.q.pointer == 20U);
+
+    /*
+     * 4. Regression (#354): OP_FINISH_CALL_TOS triggering IVORY_TRAP_STACK_OVERFLOW (0o5103)
+     *    Must NOT un-pop n_args back onto the callee frame, and must preserve callee_pc
+     *    as fault_pc / trap-return continuation so returning executes callee's ENTRY.
+     */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002030));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+
+    /* STACK_OVERFLOW trap handler at 0xF8002510 (escalating to EXTRA_STACK via CDR=1):
+     * executes RETURN-KLUDGE imm 0 to resume callee at EVEN:0xF8002610. */
+    g_ram[0x2510] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_RETURN_KLUDGE, IVORY_ADDR_IMMEDIATE, 0),
+                              hw_enc(OP_NO_OP, 0, 0));
+    g_trap_mem[IVORY_TRAP_STACK_OVERFLOW] =
+        ivory_make_word(IVORY_CDR_NIL /* 1 = EXTRA_STACK */, DTP_EVEN_PC, UINT32_C(0xF8002510));
+
+    /* Caller at 0xF8002030:
+     *   0x2030: fullword CALL_COMPILED_EVEN -> 0xF8002610 (pushes frame header)
+     *   0x2031: packed (CDR_NEXT) Even = FINISH_CALL_TOS (disp=VALUE, imm10 = 1<<8), Odd = NO_OP
+     * Note: CDR_NEXT on FINISH_CALL_TOS ensures that if post_trap=true were wrongly used,
+     * callee_pc would be corrupted from EVEN:0x2610 to ODD:0x2610, skipping ENTRY! */
+    g_ram[0x2030] = ivory_make_word(IVORY_CDR_NEXT, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002610));
+    g_ram[0x2031] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_FINISH_CALL_TOS, (uint16_t)(IVORY_DISP_VALUE << 8)),
+                              hw_enc(OP_NO_OP, 0, 0));
+
+    /* Callee at 0xF8002610:
+     *   0x2610: ENTRY_REST_NOT_ACCEPTED (min=4, max=4 -> exact 2 args)
+     *   0x2611: RETURN_SINGLE TOS (returns 2nd arg = 20, NOT popped n_args = 2) */
+    g_ram[0x2610] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 4U, 4U);
+    g_ram[0x2611] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_RETURN_SINGLE, IVORY_REG_TOS),
+                              hw_enc(OP_NO_OP, 0, 0));
+
+    /* Step CALL_COMPILED_EVEN -> pushes 2-word frame header, advances to 0xF8002031 */
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8002031));
+
+    /* Push 2 args (10, 20) + n_args (2) for FINISH_CALL_TOS */
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 10U)) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 20U)) == IVORY_OK);
+    uint32_t expected_callee_sp = (uint32_t)cpu.sp.q.pointer;
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 2U)) == IVORY_OK);
+    uint32_t sp_before_finish_tos = (uint32_t)cpu.sp.q.pointer;
+    assert(sp_before_finish_tos == expected_callee_sp + 1U);
+
+    /* Set CONTROL_STACK_LIMIT = expected_callee_sp - 1 so post-pop sp_vma > limit */
+    cpu.scratchpad[IVORY_REG_CONTROL_STACK_LIMIT - 01000] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, expected_callee_sp - 1U);
+    cpu.scratchpad[IVORY_REG_CONTROL_STACK_EXTRA_LIMIT - 01000] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, expected_callee_sp + 64U);
+
+    /* Execute OP_FINISH_CALL_TOS -> must take IVORY_TRAP_STACK_OVERFLOW (0o5103) */
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_STACK_OVERFLOW);
+    assert(cpu.cr.bits.trap_mode == IVORY_TRAP_MODE_EXTRA_STACK);
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8002510));
+
+    /* Trap frame MUST start immediately after popped callee SP (at sp_before_finish_tos),
+     * NOT at sp_before_finish_tos + 1 (which would have un-popped n_args = 2). */
+    uint32_t trap_fp = (uint32_t)cpu.fp.q.pointer;
+    assert(trap_fp == expected_callee_sp + 1U);
+    assert(trap_fp == sp_before_finish_tos);
+
+    /* Callee's TOS (trap_fp - 1) MUST be arg2 = 20, and saved callee CR has argument_size == 4 */
+    IvoryWord callee_tos;
+    assert(ivory_cpu_read_stack(&cpu, trap_fp - 1U, &callee_tos) == IVORY_OK);
+    assert(callee_tos.q.data_type == DTP_FIXNUM && callee_tos.q.pointer == 20U);
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 1U, &saved_cr_w) == IVORY_OK);
+    saved_cr.raw = (uint32_t)saved_cr_w.q.pointer;
+    assert(saved_cr.bits.argument_size == 4U);
+    assert(cpu.cr.bits.caller_frame_size == 4U);
+
+    /* Trap continuation & fault_pc MUST be EVEN:0xF8002610 (callee ENTRY, not ODD:0x2610!) */
+    assert(cpu.continuation.q.data_type == DTP_EVEN_PC &&
+           cpu.continuation.q.pointer == UINT32_C(0xF8002610));
+    IvoryWord fault_pc_w;
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 3U, &fault_pc_w) == IVORY_OK);
+    assert(fault_pc_w.q.data_type == DTP_EVEN_PC && fault_pc_w.q.pointer == UINT32_C(0xF8002610));
+
+    /* Raise limit, return from STACK_OVERFLOW handler -> resumes at EVEN:0xF8002610 */
+    cpu.scratchpad[IVORY_REG_CONTROL_STACK_LIMIT - 01000] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, expected_callee_sp + 32U);
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* RETURN-KLUDGE 0 -> EVEN:0xF8002610 */
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8002610));
+    assert(cpu.cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR);
+    assert((uint32_t)cpu.sp.q.pointer == expected_callee_sp);
+    assert(ivory_cpu_tos(&cpu).q.data_type == DTP_FIXNUM && ivory_cpu_tos(&cpu).q.pointer == 20U);
+
+    /* Step callee ENTRY_REST_NOT_ACCEPTED (min=4, max=4) -> succeeds -> EVEN:0xF8002611 */
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8002611));
+
+    /* Step callee RETURN_SINGLE TOS -> returns 20 to caller at ODD:0xF8002031 */
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(cpu.pc.q.data_type == DTP_ODD_PC && cpu.pc.q.pointer == UINT32_C(0xF8002031));
+    assert(ivory_cpu_tos(&cpu).q.data_type == DTP_FIXNUM && ivory_cpu_tos(&cpu).q.pointer == 20U);
 }
 
 int main(void) {
