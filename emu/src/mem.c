@@ -1374,7 +1374,8 @@ IvoryStatus ivory_mem_cycle_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr
                                                    &cycle_transports);
 
         if (act == MEM_ACT_TRAP) {
-            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma, (uint32_t)cycle, false);
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma,
+                                       IVORY_REV4_USTATE_MEMORY_DATA_ERROR, false);
         }
 
         if (act == MEM_ACT_IND || act == MEM_ACT_MTRP) {
@@ -1403,7 +1404,8 @@ IvoryStatus ivory_mem_cycle_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr
         return IVORY_OK;
     }
 
-    return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma, (uint32_t)cycle, false);
+    return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma,
+                               IVORY_REV4_USTATE_MEMORY_DATA_ERROR, false);
 }
 
 IvoryStatus ivory_mem_cycle_write(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
@@ -1448,7 +1450,8 @@ IvoryStatus ivory_mem_cycle_write(IvoryCpu *cpu, uint32_t vma, IvoryDataType add
         (void)cycle_transports;
 
         if (act == MEM_ACT_TRAP) {
-            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma, (uint32_t)cycle, false);
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma,
+                                       IVORY_REV4_USTATE_MEMORY_DATA_ERROR, false);
         }
 
         if (act == MEM_ACT_IND || act == MEM_ACT_MTRP) {
@@ -1479,5 +1482,6 @@ IvoryStatus ivory_mem_cycle_write(IvoryCpu *cpu, uint32_t vma, IvoryDataType add
         return IVORY_OK;
     }
 
-    return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma, (uint32_t)cycle, false);
+    return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma,
+                               IVORY_REV4_USTATE_MEMORY_DATA_ERROR, false);
 }

@@ -551,28 +551,56 @@ static void test_table13_memory_cycles(void) {
     reset_stubs();
     assert(ivory_mem_cycle_read(&cpu, vma_base + 11U, DTP_LOCATIVE, IVORY_MEM_HEADER_READ, &out, NULL) == IVORY_TRAP_TAKEN);
     assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    assert(g_last_microstate == IVORY_REV4_USTATE_MEMORY_DATA_ERROR && g_last_microstate == UINT32_C(0x0047));
+    assert(g_last_fault_vma == vma_base + 11U);
 
     assert(ivory_mem_cycle_read(&cpu, vma_base + 20U, DTP_LOCATIVE, IVORY_MEM_STRUCTURE_OFFSET, &out, &resolved) == IVORY_OK);
     assert(resolved == vma_base + 21U && out.q.data_type == DTP_HEADER_I);
 
-    /* 8. DTP_NULL traps on DATA_READ, allowed on DATA_WRITE / BIND_READ */
+    /* 8. DTP_NULL traps on DATA_READ with MEMORY_DATA_ERROR (0x0047), allowed on DATA_WRITE / BIND_READ */
     assert(ivory_mem_raw_write_pma(&mem, pma_base + 30U, ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, vma_base + 30U)) == IVORY_OK);
     reset_stubs();
     assert(ivory_mem_cycle_read(&cpu, vma_base + 30U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
     assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    assert(g_last_microstate == IVORY_REV4_USTATE_MEMORY_DATA_ERROR && g_last_microstate == UINT32_C(0x0047));
+    assert(g_last_fault_vma == vma_base + 30U);
     assert(ivory_mem_cycle_read(&cpu, vma_base + 30U, DTP_LOCATIVE, IVORY_MEM_BIND_READ, &out, NULL) == IVORY_OK);
     assert(out.q.data_type == DTP_NULL);
     assert(ivory_mem_cycle_write(&cpu, vma_base + 30U, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE,
                                  ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U), NULL) == IVORY_OK);
 
-    /* 9. GC_FORWARD traps on SCAVENGE/GC_COPY/DATA_READ, ok on RAW_READ */
+    /* 9. Header / GC_FORWARD traps push MEMORY_DATA_ERROR (0x0047); GC_FORWARD ok on RAW_READ */
     assert(ivory_mem_raw_write_pma(&mem, pma_base + 40U, ivory_make_word(IVORY_CDR_NEXT, DTP_GC_FORWARD, 0x20000000U)) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, pma_base + 41U, ivory_make_word(IVORY_CDR_NEXT, DTP_HEADER_P, 0x456U)) == IVORY_OK);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 40U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    assert(g_last_microstate == IVORY_REV4_USTATE_MEMORY_DATA_ERROR && g_last_microstate == UINT32_C(0x0047));
+    assert(g_last_fault_vma == vma_base + 40U);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 21U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    assert(g_last_microstate == IVORY_REV4_USTATE_MEMORY_DATA_ERROR && g_last_microstate == UINT32_C(0x0047));
+    assert(g_last_fault_vma == vma_base + 21U);
+    reset_stubs();
+    assert(ivory_mem_cycle_read(&cpu, vma_base + 41U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    assert(g_last_microstate == IVORY_REV4_USTATE_MEMORY_DATA_ERROR && g_last_microstate == UINT32_C(0x0047));
+    assert(g_last_fault_vma == vma_base + 41U);
+    reset_stubs();
+    assert(ivory_mem_cycle_write(&cpu, vma_base + 21U, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE,
+                                 ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 2U), NULL) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    assert(g_last_microstate == IVORY_REV4_USTATE_MEMORY_DATA_ERROR && g_last_microstate == UINT32_C(0x0047));
+    assert(g_last_fault_vma == vma_base + 21U);
     reset_stubs();
     assert(ivory_mem_cycle_read(&cpu, vma_base + 40U, DTP_LOCATIVE, IVORY_MEM_SCAVENGE, &out, NULL) == IVORY_TRAP_TAKEN);
     assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    assert(g_last_microstate == IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
     reset_stubs();
     assert(ivory_mem_cycle_read(&cpu, vma_base + 40U, DTP_LOCATIVE, IVORY_MEM_GC_COPY, &out, NULL) == IVORY_TRAP_TAKEN);
     assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    assert(g_last_microstate == IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
     assert(ivory_mem_cycle_read(&cpu, vma_base + 40U, DTP_LOCATIVE, IVORY_MEM_RAW_READ, &out, NULL) == IVORY_OK);
     assert(out.q.data_type == DTP_GC_FORWARD);
 
@@ -606,12 +634,13 @@ static void test_table13_memory_cycles(void) {
     assert(ivory_mem_cycle_read(&cpu, vma_base + 52U, DTP_LOCATIVE, IVORY_MEM_RAW_TRANSLATE, &out, NULL) == IVORY_OK);
     assert(out.q.data_type == DTP_PHYSICAL_ADDRESS && out.q.pointer == pma_base + 52U);
 
-    /* 12. Indirection cycle limit -> #o5100 */
+    /* 12. Indirection cycle limit -> #o5100 with MEMORY_DATA_ERROR */
     assert(ivory_mem_raw_write_pma(&mem, pma_base + 60U,
                                    ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, vma_base + 60U)) == IVORY_OK);
     reset_stubs();
     assert(ivory_mem_cycle_read(&cpu, vma_base + 60U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_TRAP_TAKEN);
     assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR);
+    assert(g_last_microstate == IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
 
     ivory_mem_destroy(&mem);
     printf("PASS: test_table13_memory_cycles\n");

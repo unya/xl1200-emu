@@ -1118,7 +1118,8 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
     IvoryDataType pc_dtp = (IvoryDataType)cpu->pc.q.data_type;
     if (IVORY_UNLIKELY(pc_dtp != DTP_EVEN_PC && pc_dtp != DTP_ODD_PC)) {
         return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR,
-                                   (uint32_t)cpu->pc.q.pointer, pc_dtp, false);
+                                   (uint32_t)cpu->pc.q.pointer,
+                                   IVORY_REV4_USTATE_I_STAGE_ERROR, false);
     }
 
     bool was_instr_trace = (cpu->cr.bits.instruction_trace != 0U);
@@ -1166,7 +1167,7 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
     if (IVORY_UNLIKELY((IvoryInstructionSequenceCode)instr_word.q.cdr_code == IVORY_SEQ_FENCE)) {
         /* CDR=1 (SEQUENCING-FENCE) is non-executable and always traps */
         st = ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, fetch_vma,
-                                 (uint32_t)instr_word.q.data_type, false);
+                                 IVORY_REV4_USTATE_I_STAGE_ERROR, false);
     } else if (IVORY_LIKELY(ivory_is_packed_instruction(instr_word))) {
         uint32_t hw_raw = (pc_dtp == DTP_ODD_PC)
                               ? (uint32_t)instr_word.packed_instr.odd_instr
@@ -1182,7 +1183,7 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
     } else if (pc_dtp == DTP_ODD_PC) {
         /* Fullword instructions/constants cannot begin at Odd PC */
         st = ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, fetch_vma,
-                                 (uint32_t)instr_word.q.data_type, false);
+                                 IVORY_REV4_USTATE_I_STAGE_ERROR, false);
     } else if (ivory_is_call_starter(instr_word)) {
         st = ivory_isa_exec_fullword_call(cpu, instr_word);
         if (st == IVORY_OK && cpu->pc.raw == old_pc.raw) {
@@ -1214,7 +1215,7 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
     } else {
         /* Illegal fullword tag */
         st = ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, fetch_vma,
-                                 (uint32_t)instr_word.q.data_type, false);
+                                 IVORY_REV4_USTATE_ILLEGAL_FULLWORD_INSTR, false);
     }
 
     cpu->instr_count++;

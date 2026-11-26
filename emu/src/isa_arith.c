@@ -359,7 +359,7 @@ static IvoryStatus exec_binary_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr, bo
     uint32_t t1 = (uint32_t)arg1.q.data_type;
     uint32_t t2 = (uint32_t)arg2.q.data_type;
     if (!is_numeric_dtp(t1) || !is_numeric_dtp(t2)) {
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
     }
 
     /* Hardware fast path: Fixnum + Fixnum */
@@ -391,7 +391,7 @@ static IvoryStatus exec_binary_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr, bo
         }
         case OP_QUOTIENT:
             if (b == 0) {
-                return trap_error(cpu, cpu->pc.q.pointer, 0U);
+                return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_DIVIDE_BY_ZERO);
             }
             if (a == INT32_MIN && b == -1) {
                 return take_arith_trap2(cpu, opcode, arg1, arg2);
@@ -400,7 +400,7 @@ static IvoryStatus exec_binary_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr, bo
 
         case OP_REMAINDER:
             if (b == 0) {
-                return trap_error(cpu, cpu->pc.q.pointer, 0U);
+                return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_DIVIDE_BY_ZERO);
             }
             if (a == INT32_MIN && b == -1) {
                 return take_arith_trap2(cpu, opcode, arg1, arg2);
@@ -409,7 +409,7 @@ static IvoryStatus exec_binary_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr, bo
 
         case OP_RATIONAL_QUOTIENT:
             if (b == 0) {
-                return trap_error(cpu, cpu->pc.q.pointer, 0U);
+                return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_DIVIDE_BY_ZERO);
             }
             if ((a == INT32_MIN && b == -1) || ((a % b) != 0)) {
                 return take_arith_trap2(cpu, opcode, arg1, arg2);
@@ -421,7 +421,7 @@ static IvoryStatus exec_binary_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr, bo
         case OP_TRUNCATE:
         case OP_ROUND: {
             if (b == 0) {
-                return trap_error(cpu, cpu->pc.q.pointer, 0U);
+                return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_DIVIDE_BY_ZERO);
             }
             if (a == INT32_MIN && b == -1) {
                 return take_arith_trap2(cpu, opcode, arg1, arg2);
@@ -573,7 +573,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (val_w.q.data_type != DTP_FIXNUM || count_w.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_FIXNUMS);
         }
         uint32_t res = rotl32(val_w.q.pointer, count_w.q.pointer & 31U);
         return ivory_cpu_push(cpu, make_fixnum((int32_t)res));
@@ -590,7 +590,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (val_w.q.data_type != DTP_FIXNUM || count_w.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_FIXNUMS);
         }
         int32_t cnt = count_w.fixnum.value;
         uint32_t res = 0U;
@@ -616,7 +616,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (!is_numeric_dtp((uint32_t)val.q.data_type)) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
         }
         if (val.q.data_type != DTP_FIXNUM) {
             return take_instr_trap1(cpu, opcode, val);
@@ -635,7 +635,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (val.q.data_type != DTP_CHARACTER) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_CHARACTER);
         }
         uint32_t mask = (size == 32U) ? UINT32_MAX : ((UINT32_C(1) << size) - 1U);
         uint32_t res = rotl32(val.q.pointer, rot) & mask;
@@ -656,7 +656,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         }
         if (!is_numeric_dtp((uint32_t)new_byte.q.data_type) ||
             !is_numeric_dtp((uint32_t)target.q.data_type)) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
         }
         if (new_byte.q.data_type != DTP_FIXNUM || target.q.data_type != DTP_FIXNUM) {
             return take_instr_trap2(cpu, opcode, new_byte, target);
@@ -681,7 +681,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (new_byte.q.data_type != DTP_FIXNUM || target.q.data_type != DTP_CHARACTER) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_CHAR_FIXNUM);
         }
         uint64_t mask64 = (size == 32U) ? UINT64_C(0xFFFFFFFF) : ((UINT64_C(1) << size) - 1ULL);
         uint32_t shifted_mask = (uint32_t)(mask64 << pos);
@@ -715,7 +715,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         }
         uint32_t dtp = (uint32_t)arg.q.data_type;
         if (!is_numeric_dtp(dtp)) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
         }
         if (dtp == DTP_FIXNUM) {
             if (arg.fixnum.value == INT32_MIN) {
@@ -751,7 +751,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         }
         uint32_t dtp = (uint32_t)w.q.data_type;
         if (!is_numeric_dtp(dtp)) {
-            return trap_error(cpu, ea, 0U);
+            return trap_error(cpu, ea, IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
         }
         if (dtp == DTP_FIXNUM) {
             if (opcode == OP_INCREMENT) {
@@ -789,7 +789,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (arg1.q.data_type != DTP_FIXNUM || arg2.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_FIXNUMS);
         }
         uint32_t res = (opcode == OP_32_BIT_PLUS)
                            ? (arg1.q.pointer + arg2.q.pointer)
@@ -809,7 +809,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (arg1.q.data_type != DTP_FIXNUM || arg2.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_FIXNUMS);
         }
         int64_t prod = (int64_t)arg1.fixnum.value * (int64_t)arg2.fixnum.value;
         uint64_t uprod = (uint64_t)prod;
@@ -836,7 +836,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         }
         if (arg1.q.data_type != DTP_FIXNUM || arg2.q.data_type != DTP_FIXNUM ||
             arg3.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_TERN_FIXNUMS);
         }
         uint64_t sum = (uint64_t)arg1.q.pointer + (uint64_t)arg2.q.pointer +
                        (uint64_t)arg3.q.pointer;
@@ -863,7 +863,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         }
         if (arg1.q.data_type != DTP_FIXNUM || arg2.q.data_type != DTP_FIXNUM ||
             arg3.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_TERN_FIXNUMS);
         }
         uint64_t a = (uint64_t)arg1.q.pointer;
         uint64_t sub = (uint64_t)arg2.q.pointer + (uint64_t)arg3.q.pointer;
@@ -890,7 +890,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (arg1.q.data_type != DTP_FIXNUM || arg2.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_FIXNUMS);
         }
         uint64_t prod = (uint64_t)arg1.q.pointer * (uint64_t)arg2.q.pointer;
         st = ivory_cpu_push(cpu, make_fixnum((int32_t)(uint32_t)prod));
@@ -914,9 +914,12 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (st != IVORY_OK) {
             return st;
         }
-        if (arg1.q.data_type != DTP_FIXNUM || arg2.q.data_type != DTP_FIXNUM ||
-            arg3.q.data_type != DTP_FIXNUM || arg3.q.pointer == 0U) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        if (arg1.q.data_type != DTP_FIXNUM) {
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_TERN_FIXNUMS);
+        }
+        if (arg2.q.data_type != DTP_FIXNUM || arg3.q.data_type != DTP_FIXNUM ||
+            arg3.q.pointer == 0U) {
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_DIVIDE_BIGNUM_STEP);
         }
         uint64_t dividend = ((uint64_t)arg2.q.pointer << 32) | (uint64_t)arg1.q.pointer;
         uint64_t divisor = (uint64_t)arg3.q.pointer;
@@ -945,7 +948,7 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         }
         if (arg1.q.data_type != DTP_FIXNUM || arg2.q.data_type != DTP_FIXNUM ||
             arg3.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_TERN_FIXNUMS);
         }
         uint32_t shift = arg3.q.pointer;
         uint32_t res = 0U;

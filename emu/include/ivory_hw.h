@@ -761,12 +761,72 @@ typedef enum IvoryTrapVector {
 } IvoryTrapVector;
 
 /*
- * Ivory Rev 4 Error-Trap Microstate for CR.trap_on_exit (#o2311 = 1225).
- * Source: genera-original/sys.sct/debugger/{itrap-dispatch.lisp,error-table-compiler.lisp}
- *         (ERROR-TRAP-HANDLER compares (LDB (BYTE 11. 0) MICROSTATE) against
- *          Rev 4 DBG::*TRAP-ON-EXIT-MICROSTATE* to invoke HANDLE-TRAP-ON-EXIT).
+ * Ivory Rev 4 (= Rev 4A) Error-Trap Microstate Codes (#o0000..#o3777).
+ * Source: genera-original/sys.sct/debugger/{itrap-dispatch.lisp,itrap-defs.lisp,error-table-compiler.lisp}
+ *         and Genera 8.3 Rev 4 *TRAP-DISPATCH-TABLE* (identical for Rev 4 and Rev 4A,
+ *         since both report %REGISTER-CHIP-REVISION = 4).
  */
-#define IVORY_REV4_TRAP_ON_EXIT_MICROSTATE UINT32_C(0x04C9)
+#define IVORY_REV4_TRAP_ON_EXIT_MICROSTATE                    UINT32_C(0x04C9) /* #o2311 */
+
+/* Misc error conditions (genera-original/sys.sct/debugger/itrap-defs.lisp) */
+#define IVORY_REV4_USTATE_ILLEGAL_FULLWORD_INSTR              UINT32_C(0x0000) /* #o0000 */
+#define IVORY_REV4_USTATE_TOO_FEW_ARGUMENTS                   UINT32_C(0x0034) /* #o0064 */
+#define IVORY_REV4_USTATE_FIXNUM_ARRAY_ASET_TYPE_ERROR        UINT32_C(0x0044) /* #o0104 */
+#define IVORY_REV4_USTATE_CHAR_ARRAY_ASET_TYPE_ERROR          UINT32_C(0x0045) /* #o0105 */
+#define IVORY_REV4_USTATE_MEMORY_DATA_ERROR                   UINT32_C(0x0047) /* #o0107, vma_valid=1 */
+#define IVORY_REV4_USTATE_BYTE_ARRAY_WORD_TYPE_CHECK          UINT32_C(0x0048) /* #o0110, vma_valid=1 */
+#define IVORY_REV4_USTATE_NON_16_BIT_CHARACTER                UINT32_C(0x004D) /* #o0115 */
+#define IVORY_REV4_USTATE_NON_8_BIT_CHARACTER                 UINT32_C(0x004E) /* #o0116 */
+#define IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST               UINT32_C(0x0056) /* #o0126, vma_valid=1 */
+#define IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY              UINT32_C(0x0057) /* #o0127, vma_valid=1 */
+#define IVORY_REV4_USTATE_SHALLOW_BIND_IN_DEEP_MODE           UINT32_C(0x007A) /* #o0172, vma_valid=1 */
+#define IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR              UINT32_C(0x008F) /* #o0217 */
+#define IVORY_REV4_USTATE_ALOC_NON_OBJECT_ARRAY               UINT32_C(0x0098) /* #o0230 */
+#define IVORY_REV4_USTATE_ARRAY_REG_FORMAT_ERROR              UINT32_C(0x00A0) /* #o0240 */
+#define IVORY_REV4_USTATE_FRAME_OVERFLOW                      UINT32_C(0x00B5) /* #o0265 */
+#define IVORY_REV4_USTATE_I_STAGE_ERROR                       UINT32_C(0x011E) /* #o0436 */
+#define IVORY_REV4_USTATE_GENERIC_SEARCH_ENTRY_NOT_PC         UINT32_C(0x040B) /* #o2013, vma_valid=1 */
+#define IVORY_REV4_USTATE_SELF_MAPPING_TABLE_TYPE_ERROR       UINT32_C(0x0520) /* #o2440 */
+#define IVORY_REV4_USTATE_SELF_TYPE_ERROR                     UINT32_C(0x0528) /* #o2450 */
+#define IVORY_REV4_USTATE_DIVIDE_BY_ZERO                      UINT32_C(0x0559) /* #o2531 */
+#define IVORY_REV4_USTATE_TAKE_VALUES_TYPE_ERROR              UINT32_C(0x0586) /* #o2606 */
+#define IVORY_REV4_USTATE_BRANCH_DOT_ERROR                    UINT32_C(0x058F) /* #o2617 */
+#define IVORY_REV4_USTATE_ASSOC_LIST_ELEMENT_NOT_LIST         UINT32_C(0x05BA) /* #o2672, vma_valid=1 */
+#define IVORY_REV4_USTATE_TOO_MANY_ARGUMENTS                  UINT32_C(0x0613) /* #o3023 */
+#define IVORY_REV4_USTATE_INSTANCE_FLAVOR_TABLE_NOT_LOCATIVE  UINT32_C(0x06F6) /* #o3366, vma_valid=1 */
+#define IVORY_REV4_USTATE_FLAVOR_SEARCH_MASK_NOT_FIXNUM       UINT32_C(0x076B) /* #o3553, vma_valid=1 */
+#define IVORY_REV4_USTATE_FLAVOR_SEARCH_TABLE_NOT_LOCATIVE    UINT32_C(0x076F) /* #o3557, vma_valid=1 */
+#define IVORY_REV4_USTATE_INTERPRETER_TABLE_NOT_PC            UINT32_C(0x07BE) /* #o3676, vma_valid=1 */
+#define IVORY_REV4_USTATE_BINDING_STACK_UNDERFLOW             UINT32_C(0x07CD) /* #o3715 */
+#define IVORY_REV4_USTATE_BINDING_STACK_OVERFLOW              UINT32_C(0x07D7) /* #o3727 */
+#define IVORY_REV4_USTATE_DIVIDE_OVERFLOW                     UINT32_C(0x07FB) /* #o3773 */
+
+/* Wrong-Type-Argument (WTA) & combo microstates (error-table-compiler.lisp) */
+#define IVORY_REV4_USTATE_WTA_ARG1_LIST_OR_NIL                UINT32_C(0x0408) /* #o2010 */
+#define IVORY_REV4_USTATE_WTA_ARG1_ARRAY                      UINT32_C(0x040C) /* #o2014 */
+#define IVORY_REV4_USTATE_WTA_ARG1_LOCATIVE                   UINT32_C(0x0414) /* #o2024 */
+#define IVORY_REV4_USTATE_WTA_ARG1_PC                         UINT32_C(0x0424) /* #o2044 */
+#define IVORY_REV4_USTATE_WTA_ARG1_LIST_OR_LOCATIVE           UINT32_C(0x0440) /* #o2100 */
+#define IVORY_REV4_USTATE_WTA_ARG1_NUMBER                     UINT32_C(0x0470) /* #o2160 */
+#define IVORY_REV4_USTATE_WTA_ARG1_CONS_OR_LOCATIVE           UINT32_C(0x04BA) /* #o2272 */
+#define IVORY_REV4_USTATE_WTA_ARG1_LIST_LOCATIVE_OR_NIL       UINT32_C(0x04BE) /* #o2276 */
+#define IVORY_REV4_USTATE_WTA_ARG1_FIXNUM                     UINT32_C(0x0508) /* #o2410 */
+#define IVORY_REV4_USTATE_WTA_ARG1_CHARACTER                  UINT32_C(0x05E4) /* #o2744 */
+#define IVORY_REV4_USTATE_WTA_ARG2_LIST_OR_LOCATIVE           UINT32_C(0x0680) /* #o3200 */
+#define IVORY_REV4_USTATE_WTA_ARG2_FIXNUM                     UINT32_C(0x0724) /* #o3444 */
+#define IVORY_REV4_USTATE_WTA_BIN_NUMBERS                     UINT32_C(0x0608) /* #o3010 */
+#define IVORY_REV4_USTATE_WTA_BIN_FIXNUMS                     UINT32_C(0x0640) /* #o3100 */
+#define IVORY_REV4_USTATE_WTA_BIN_LOCATIVES                   UINT32_C(0x0650) /* #o3120 */
+#define IVORY_REV4_USTATE_WTA_BIN_ARRAY_FIXNUM                UINT32_C(0x0738) /* #o3470 */
+#define IVORY_REV4_USTATE_WTA_BIN_INSTANCE_FIXNUM             UINT32_C(0x0750) /* #o3520 */
+#define IVORY_REV4_USTATE_WTA_BIN_CHAR_FIXNUM                 UINT32_C(0x07E4) /* #o3744 */
+#define IVORY_REV4_USTATE_WTA_TERN_FIXNUMS                    UINT32_C(0x04A2) /* #o2242 */
+#define IVORY_REV4_USTATE_WTA_TERN_ARRAY_FIXNUM               UINT32_C(0x0730) /* #o3460 */
+#define IVORY_REV4_USTATE_WTA_TERN_INSTANCE_FIXNUM            UINT32_C(0x0754) /* #o3524 */
+#define IVORY_REV4_USTATE_ARRAY_ACCESS_BIN                    UINT32_C(0x0728) /* #o3450: OOB|WTA(1,ARR)|WTA(2,FIX) */
+#define IVORY_REV4_USTATE_ARRAY_ACCESS_TERN                   UINT32_C(0x0720) /* #o3440: OOB|WTA(2,ARR)|WTA(3,FIX) */
+#define IVORY_REV4_USTATE_DIVIDE_BIGNUM_STEP                  UINT32_C(0x071C) /* #o3434: DIV0|WTA(2,FIX)|WTA(3,FIX) */
+#define IVORY_REV4_USTATE_ARRAY_REG_OR_INDEX                  UINT32_C(0x009B) /* #o0233: ARR_REG_FMT|WTA(0,FIX) */
 
 /*
  * Control Register (CR) Value Disposition & Trap Modes (sysdef.lisp:902-933)

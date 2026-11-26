@@ -188,14 +188,14 @@ IvoryStatus ivory_cpu_resolve_address(IvoryCpu *cpu, IvoryHalfwordInstr instr, u
     case IVORY_ADDR_SP:
         if (offset == 0U) {
             /* SP-pop is illegal as an address-operand */
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_I_STAGE_ERROR);
         }
         *out_vma = cpu->sp.q.pointer + offset - 255U;
         return IVORY_OK;
     case IVORY_ADDR_IMMEDIATE:
     default:
         /* Immediate is illegal as an address-operand */
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_I_STAGE_ERROR);
     }
 }
 
@@ -246,7 +246,7 @@ static inline void sync_tos_cache(IvoryCpu *cpu) {
 static IvoryStatus exec_stack_blt_range(IvoryCpu *cpu, uint32_t to_vma, uint32_t from_vma) {
     uint32_t sp_vma = cpu->sp.q.pointer;
     if (from_vma > sp_vma) {
-        return trap_error(cpu, from_vma, 0U);
+        return trap_error(cpu, from_vma, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
     }
 
     uint32_t count = sp_vma - from_vma + 1U;
@@ -335,7 +335,7 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
     case OP_LOGTEST_NO_POP:
         if (!is_numeric_dtp((uint32_t)arg1.q.data_type) ||
             !is_numeric_dtp((uint32_t)arg2.q.data_type)) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
         }
         if (arg1.q.data_type != DTP_FIXNUM || arg2.q.data_type != DTP_FIXNUM) {
             return take_pred_arith_trap2(cpu, opcode, no_pop, arg1, arg2);
@@ -358,7 +358,7 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
         uint32_t t1 = (uint32_t)arg1.q.data_type;
         uint32_t t2 = (uint32_t)arg2.q.data_type;
         if (!is_numeric_dtp(t1) || !is_numeric_dtp(t2)) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
         }
         if (t1 == DTP_FIXNUM && t2 == DTP_FIXNUM) {
             int32_t v1 = arg1.fixnum.value;
@@ -407,7 +407,7 @@ static IvoryStatus exec_unary_arith_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr
 
     uint32_t dtp = (uint32_t)arg.q.data_type;
     if (!is_numeric_dtp(dtp)) {
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
     }
 
     bool result = false;
@@ -489,7 +489,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (count_word.q.data_type != DTP_FIXNUM || count_word.fixnum.value < 0) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_FIXNUM);
         }
         uint32_t n = count_word.q.pointer;
         IvoryWord nil_w = make_nil();
@@ -519,7 +519,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (arg.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_FIXNUM);
         }
         uint32_t addr = sp_initial - arg.q.pointer - 1U;
         return ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, addr));
@@ -563,7 +563,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (to_w.q.data_type != DTP_LOCATIVE || from_w.q.data_type != DTP_LOCATIVE) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_LOCATIVES);
         }
         return exec_stack_blt_range(cpu, to_w.q.pointer, from_w.q.pointer);
     }
@@ -580,7 +580,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (to_w.q.data_type != DTP_LOCATIVE) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_LOCATIVES);
         }
         return exec_stack_blt_range(cpu, to_w.q.pointer, from_vma);
     }
@@ -771,7 +771,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         int32_t offset = sign_extend_10(instr.immed10_op.immed10);
 
         if (taken && offset == 0) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_BRANCH_DOT_ERROR);
         }
 
         uint32_t pops = taken ? taken_pops : else_pops;
@@ -792,7 +792,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
     case OP_LOOP_DECREMENT_TOS: {
         IvoryWord tos = ivory_cpu_tos(cpu);
         if (!is_numeric_dtp((uint32_t)tos.q.data_type)) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
         }
         if (tos.q.data_type != DTP_FIXNUM || tos.fixnum.value == INT32_MIN) {
             return take_loop_trap1(cpu, OP_LOOP_DECREMENT_TOS);
@@ -821,7 +821,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         }
         if (!is_numeric_dtp((uint32_t)nos.q.data_type) ||
             !is_numeric_dtp((uint32_t)tos.q.data_type)) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
         }
         if (nos.q.data_type == DTP_FIXNUM && tos.q.data_type == DTP_FIXNUM) {
             int32_t bound = nos.fixnum.value;

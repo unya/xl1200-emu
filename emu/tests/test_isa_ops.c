@@ -400,12 +400,13 @@ static void test_format1_addressing_and_stack_ops(void) {
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
                   ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, sp_rel_before - 4U));
 
-    /* Non-fixnum operand on SP|255 must fire IVORY_TRAP_ERROR */
+    /* Non-fixnum operand on SP|255 must fire IVORY_TRAP_ERROR with WTA(1, FIXNUM) */
     trap_reset();
     ivory_cpu_push(&cpu, TEST_NIL);
     CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_PUSH_ADDRESS_SP_RELATIVE,
                                                       IVORY_ADDR_SP, 255)) == TEST_TRAP_STATUS);
-    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR &&
+          g_last_microstate == IVORY_REV4_USTATE_WTA_ARG1_FIXNUM);
 
     /* SET-SP-TO-ADDRESS & SET-SP-TO-ADDRESS-SAVE-TOS (preserves all 40 bits & refreshes scratchpad[0]) */
     cpu_init_test(&cpu);
@@ -916,12 +917,13 @@ static void test_arith_fixnum_and_traps(void) {
     CHECK(g_last_trap == (IVORY_TRAP_ARITH_EXCEPTION_BASE | ((OP_ADD & 0x1FU) << 6) |
                           ((DTP_FIXNUM & 7U) << 3) | (DTP_DOUBLE_FLOAT & 7U)));
 
-    /* Non-numeric ADD (NIL) fires IVORY_TRAP_ERROR (#o5100) */
+    /* Non-numeric ADD (NIL) fires IVORY_TRAP_ERROR (#o5100) with WTA(bin, NUMBER) */
     cpu_init_test(&cpu);
     ivory_cpu_push(&cpu, TEST_FIX(1));
     CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ADD, IVORY_ADDR_FP, 0)) == TEST_TRAP_STATUS);
     CHECK(g_trap_fired);
     CHECK(g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
 
     /* SINGLE_FLOAT with FPA present vs absent */
     cpu_init_test(&cpu);
@@ -1814,6 +1816,271 @@ static void test_fpa_w3x64(void) {
                           ((DTP_SINGLE_FLOAT & 7U) << 3)));
 }
 
+static void test_error_trap_microstates(void) {
+    IvoryCpu cpu;
+
+    /* 1. DIVIDE_BY_ZERO & DIVIDE_BIGNUM_STEP */
+    const uint16_t div_ops[4] = {
+        OP_QUOTIENT, OP_REMAINDER, OP_RATIONAL_QUOTIENT, OP_FLOOR
+    };
+    for (size_t i = 0; i < 4U; i++) {
+        cpu_init_test(&cpu);
+        ivory_cpu_push(&cpu, TEST_FIX(10));
+        CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(div_ops[i],
+                                                          IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+        CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR && !g_last_post_trap);
+        CHECK(g_last_microstate == IVORY_REV4_USTATE_DIVIDE_BY_ZERO);
+    }
+
+    cpu_init_test(&cpu);
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_DIVIDE_BIGNUM_STEP,
+                                                      IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_DIVIDE_BIGNUM_STEP);
+
+    cpu_init_test(&cpu);
+    ivory_cpu_push(&cpu, TEST_NIL);
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_DIVIDE_BIGNUM_STEP,
+                                                      IVORY_ADDR_IMMEDIATE, 2)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_WTA_TERN_FIXNUMS);
+
+    /* 2. BAD_CDR_CODE_IN_MEMORY (CDR=3 in CDR and RPLACD) */
+    cpu_init_test(&cpu);
+    mem_put(0x2100U, ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 42U));
+    IvoryWord bad_cdr_list = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x2100U);
+    mem_put(cpu.fp.q.pointer + 1U, bad_cdr_list);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_CDR, IVORY_ADDR_FP, 1)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_fault_vma == 0x2100U);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, bad_cdr_list);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_RPLACD, IVORY_ADDR_IMMEDIATE, 99)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_fault_vma == 0x2100U);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY);
+
+    /* 3. SUBSCRIPT_BOUNDS_ERROR (AREF-1, ASET-1, ALOC-1, ARRAY-LEADER, FAST-AREF-1, INSTANCE-REF) */
+    cpu_init_test(&cpu);
+    mem_put(0x4000U, make_array_hdr(IVORY_ARRAY_ELT_OBJECT, 0U, 4U, 2U));
+    IvoryWord obj_arr = ivory_make_word(IVORY_CDR_NEXT, DTP_ARRAY, 0x4000U);
+
+    ivory_cpu_push(&cpu, obj_arr);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_AREF_1, IVORY_ADDR_IMMEDIATE, 4)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    ivory_cpu_push(&cpu, obj_arr);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ASET_1, IVORY_ADDR_IMMEDIATE, 4)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, obj_arr);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ALOC_1, IVORY_ADDR_IMMEDIATE, 4)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, obj_arr);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ARRAY_LEADER,
+                                                     IVORY_ADDR_IMMEDIATE, 2)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
+
+    /* FAST-AREF-1 OOB & non-fixnum index */
+    cpu_init_test(&cpu);
+    cpu.scratchpad[IVORY_REG_EVENT_COUNT - 01000U] = TEST_FIX(1);
+    mem_put(0x4000U, make_array_hdr(IVORY_ARRAY_ELT_OBJECT, 0U, 4U, 0U));
+    uint32_t reg_base = cpu.sp.q.pointer + 1U;
+    ivory_cpu_push(&cpu, obj_arr);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SETUP_1D_ARRAY, IVORY_ADDR_SP, 0)) == IVORY_OK);
+    uint8_t ctrl_fp_off = (uint8_t)((reg_base + 1U) - cpu.fp.q.pointer);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(4));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_FAST_AREF_1,
+                                                     IVORY_ADDR_FP, ctrl_fp_off)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_NIL);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_FAST_AREF_1,
+                                                     IVORY_ADDR_FP, ctrl_fp_off)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_ARRAY_REG_OR_INDEX);
+
+    /* 4. ALOC_NON_OBJECT_ARRAY */
+    cpu_init_test(&cpu);
+    mem_put(0x4300U, make_array_hdr(IVORY_ARRAY_ELT_CHARACTER, 2U, 4U, 0U));
+    mem_put(0x4310U, make_array_hdr(IVORY_ARRAY_ELT_FIXNUM, 0U, 4U, 0U));
+
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_STRING, 0x4300U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ALOC_1, IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_ALOC_NON_OBJECT_ARRAY);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_ARRAY, 0x4310U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ALOC_1, IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_ALOC_NON_OBJECT_ARRAY);
+
+    /* 5. Representative WTA, array element, list, instance, and control traps */
+    cpu_init_test(&cpu);
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_CAR, IVORY_ADDR_SP, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_ARG1_LIST_LOCATIVE_OR_NIL);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ENDP, IVORY_ADDR_SP, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_ARG1_LIST_OR_NIL);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_NIL);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_RPLACA, IVORY_ADDR_IMMEDIATE, 1)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_ARG1_CONS_OR_LOCATIVE);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SETUP_1D_ARRAY,
+                                                     IVORY_ADDR_SP, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_ARG1_ARRAY);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_AREF_1, IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_ARRAY_ACCESS_BIN);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    ivory_cpu_push(&cpu, obj_arr);
+    mem_put(0x4000U, make_array_hdr(IVORY_ARRAY_ELT_OBJECT, 0U, 4U, 0U));
+    mem_put(cpu.fp.q.pointer + 2U, TEST_NIL);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ASET_1, IVORY_ADDR_FP, 2)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_ARRAY_ACCESS_TERN);
+
+    /* Specialized array ASET type checks */
+    trap_reset();
+    mem_put(0x4300U, make_array_hdr(IVORY_ARRAY_ELT_CHARACTER, 2U, 4U, 0U));
+    mem_put(0x4310U, make_array_hdr(IVORY_ARRAY_ELT_FIXNUM, 0U, 4U, 0U));
+    ivory_cpu_push(&cpu, TEST_NIL);
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_ARRAY, 0x4310U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ASET_1, IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_FIXNUM_ARRAY_ASET_TYPE_ERROR);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(65));
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_STRING, 0x4300U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ASET_1, IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_CHAR_ARRAY_ASET_TYPE_ERROR);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_CHARACTER, 0x100U));
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_STRING, 0x4300U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ASET_1, IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_NON_8_BIT_CHARACTER);
+
+    trap_reset();
+    mem_put(0x4320U, make_array_hdr(IVORY_ARRAY_ELT_CHARACTER, 1U, 4U, 0U));
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_CHARACTER, 0x10000U));
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_STRING, 0x4320U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ASET_1, IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_NON_16_BIT_CHARACTER);
+
+    /* Lexical / SET-TAG / Instance WTA traps */
+    trap_reset();
+    mem_put(cpu.fp.q.pointer + 3U, TEST_FIX(1));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_PUSH_LEXICAL_VAR_0,
+                                                     IVORY_ADDR_FP, 3)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_ARG1_LIST_OR_LOCATIVE);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(99));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_POP_LEXICAL_VAR_0,
+                                                     IVORY_ADDR_FP, 3)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_ARG2_LIST_OR_LOCATIVE);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TAG, IVORY_ADDR_FP, 2)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_ARG2_FIXNUM);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_NIL);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_INSTANCE_REF,
+                                                     IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_BIN_INSTANCE_FIXNUM);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_INSTANCE, 0x7000U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_INSTANCE_SET,
+                                                     IVORY_ADDR_FP, 2)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_TERN_INSTANCE_FIXNUM);
+
+    /* Stack / Arith WTA + BRANCH_DOT_ERROR + I_STAGE_ERROR */
+    trap_reset();
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_ZEROP, IVORY_ADDR_FP, 2)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(65));
+    CHECK(ivory_isa_exec_arith(&cpu, make_immed10_instr(OP_CHAR_LDB, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_ARG1_CHARACTER);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    ivory_cpu_push(&cpu, TEST_FIX(65));
+    CHECK(ivory_isa_exec_arith(&cpu, make_immed10_instr(OP_CHAR_DPB, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_BIN_CHAR_FIXNUM);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_NIL);
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_LSH, IVORY_ADDR_IMMEDIATE, 1)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_BIN_FIXNUMS);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_STACK_BLT,
+                                                      IVORY_ADDR_IMMEDIATE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_WTA_BIN_LOCATIVES);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_T);
+    CHECK(ivory_isa_exec_stack(&cpu, make_immed10_instr(OP_BRANCH_TRUE, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_BRANCH_DOT_ERROR);
+
+    trap_reset();
+    uint32_t ea = 0U;
+    CHECK(ivory_cpu_resolve_address(&cpu, make_stack_instr(OP_POP, IVORY_ADDR_IMMEDIATE, 0),
+                                    &ea) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_I_STAGE_ERROR);
+
+    /* List tail & assoc element errors */
+    trap_reset();
+    mem_put(0x3100U, ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 1U));
+    mem_put(0x3101U, TEST_FIX(99));
+    mem_put(cpu.fp.q.pointer + 4U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3100U));
+    ivory_cpu_push(&cpu, TEST_FIX(2));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_MEMBER, IVORY_ADDR_FP, 4)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(2));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ASSOC, IVORY_ADDR_FP, 4)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_ASSOC_LIST_ELEMENT_NOT_LIST);
+}
+
 int main(void) {
     RUN_TEST(test_format1_addressing_and_stack_ops);
     RUN_TEST(test_predicates_canonical_t_nil_and_order);
@@ -1824,6 +2091,7 @@ int main(void) {
     RUN_TEST(test_lisp_arrays_and_fast_aref);
     RUN_TEST(test_lisp_lexical_instance_logic_and_dispatch);
     RUN_TEST(test_fpa_w3x64);
+    RUN_TEST(test_error_trap_microstates);
 
     printf("\nSummary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

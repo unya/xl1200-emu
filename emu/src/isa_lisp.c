@@ -100,7 +100,7 @@ static IvoryStatus compute_car(IvoryCpu *cpu, uint32_t opcode, IvoryWord list_w,
     if (dtp == DTP_LIST_INSTANCE) {
         return take_instr_trap1(cpu, opcode, list_w);
     }
-    return trap_error(cpu, cpu->pc.q.pointer, 0U);
+    return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_LIST_LOCATIVE_OR_NIL);
 }
 
 static IvoryStatus compute_cdr(IvoryCpu *cpu, uint32_t opcode, IvoryWord list_w,
@@ -149,13 +149,13 @@ static IvoryStatus compute_cdr(IvoryCpu *cpu, uint32_t opcode, IvoryWord list_w,
         }
         case IVORY_CDR_JUMP:
         default:
-            return trap_error(cpu, resolved, 0U);
+            return trap_error(cpu, resolved, IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY);
         }
     }
     if (dtp == DTP_LIST_INSTANCE) {
         return take_instr_trap1(cpu, opcode, list_w);
     }
-    return trap_error(cpu, cpu->pc.q.pointer, 0U);
+    return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_LIST_LOCATIVE_OR_NIL);
 }
 
 /* ========================================================================== *
@@ -166,7 +166,7 @@ static IvoryStatus array_read_element(IvoryCpu *cpu, uint32_t base_vma, IvoryDat
                                       uint32_t elt_type, uint32_t packing,
                                       uint32_t eff_index, IvoryWord *out_val) {
     if (packing > 5U) {
-        return trap_error(cpu, base_vma, 0U);
+        return trap_error(cpu, base_vma, IVORY_REV4_USTATE_ARRAY_REG_FORMAT_ERROR);
     }
 
     uint32_t word_vma = base_vma + (eff_index >> packing);
@@ -200,7 +200,7 @@ static IvoryStatus array_read_element(IvoryCpu *cpu, uint32_t base_vma, IvoryDat
         *out_val = (field != 0U) ? make_t() : make_nil();
         return IVORY_OK;
     default:
-        return trap_error(cpu, word_vma, 0U);
+        return trap_error(cpu, word_vma, IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
     }
 }
 
@@ -208,7 +208,7 @@ static IvoryStatus array_write_element(IvoryCpu *cpu, uint32_t base_vma, IvoryDa
                                        uint32_t elt_type, uint32_t packing,
                                        uint32_t eff_index, IvoryWord val) {
     if (packing > 5U) {
-        return trap_error(cpu, base_vma, 0U);
+        return trap_error(cpu, base_vma, IVORY_REV4_USTATE_ARRAY_REG_FORMAT_ERROR);
     }
 
     uint32_t word_vma = base_vma + (eff_index >> packing);
@@ -227,16 +227,18 @@ static IvoryStatus array_write_element(IvoryCpu *cpu, uint32_t base_vma, IvoryDa
     switch (elt_type) {
     case IVORY_ARRAY_ELT_FIXNUM:
         if (val.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, word_vma, 0U);
+            return trap_error(cpu, word_vma, IVORY_REV4_USTATE_FIXNUM_ARRAY_ASET_TYPE_ERROR);
         }
         payload = val.q.pointer & mask;
         break;
     case IVORY_ARRAY_ELT_CHARACTER:
         if (val.q.data_type != DTP_CHARACTER) {
-            return trap_error(cpu, word_vma, 0U);
+            return trap_error(cpu, word_vma, IVORY_REV4_USTATE_CHAR_ARRAY_ASET_TYPE_ERROR);
         }
         if ((val.q.pointer & ~mask) != 0U) {
-            return trap_error(cpu, word_vma, 0U);
+            return trap_error(cpu, word_vma,
+                              (packing == 1U) ? IVORY_REV4_USTATE_NON_16_BIT_CHARACTER
+                                              : IVORY_REV4_USTATE_NON_8_BIT_CHARACTER);
         }
         payload = val.q.pointer & mask;
         break;
@@ -244,7 +246,7 @@ static IvoryStatus array_write_element(IvoryCpu *cpu, uint32_t base_vma, IvoryDa
         payload = (val.q.data_type != DTP_NIL) ? 1U : 0U;
         break;
     default:
-        return trap_error(cpu, word_vma, 0U);
+        return trap_error(cpu, word_vma, IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
     }
 
     if (packing == 0U) {
@@ -284,7 +286,26 @@ static IvoryStatus read_short_array_header(IvoryCpu *cpu, uint32_t opcode, Ivory
     }
     if (dtp != DTP_ARRAY && dtp != DTP_STRING) {
         *out_trapped = true;
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        uint32_t ustate = IVORY_REV4_USTATE_WTA_ARG1_ARRAY;
+        switch (opcode) {
+        case OP_AREF_1:
+        case OP_ALOC_1:
+            ustate = IVORY_REV4_USTATE_ARRAY_ACCESS_BIN;
+            break;
+        case OP_ASET_1:
+            ustate = IVORY_REV4_USTATE_ARRAY_ACCESS_TERN;
+            break;
+        case OP_ARRAY_LEADER:
+        case OP_ALOC_LEADER:
+            ustate = IVORY_REV4_USTATE_WTA_BIN_ARRAY_FIXNUM;
+            break;
+        case OP_STORE_ARRAY_LEADER:
+            ustate = IVORY_REV4_USTATE_WTA_TERN_ARRAY_FIXNUM;
+            break;
+        default:
+            break;
+        }
+        return trap_error(cpu, cpu->pc.q.pointer, ustate);
     }
 
     uint32_t resolved = array_w.q.pointer;
@@ -298,7 +319,7 @@ static IvoryStatus read_short_array_header(IvoryCpu *cpu, uint32_t opcode, Ivory
     if (hdr.q.data_type != DTP_HEADER_I ||
         hdr.array_header.header_type != IVORY_HEADER_I_ARRAY) {
         *out_trapped = true;
-        return trap_error(cpu, resolved, 0U);
+        return trap_error(cpu, resolved, IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
     }
     *out_hdr = hdr;
     *out_hdr_vma = resolved;
@@ -377,7 +398,9 @@ static IvoryStatus resolve_self_slot_mapped(IvoryCpu *cpu, uint32_t opcode,
     *out_handled = false;
     if (idx_w.q.data_type != DTP_FIXNUM) {
         *out_handled = true;
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cpu->pc.q.pointer,
+                          has_val ? IVORY_REV4_USTATE_WTA_ARG2_FIXNUM
+                                  : IVORY_REV4_USTATE_WTA_ARG1_FIXNUM);
     }
 
     IvoryWord mt, self;
@@ -392,9 +415,14 @@ static IvoryStatus resolve_self_slot_mapped(IvoryCpu *cpu, uint32_t opcode,
         return st;
     }
 
-    if (mt.q.data_type != DTP_ARRAY || !is_instance_dtp((uint32_t)self.q.data_type)) {
+    if (mt.q.data_type != DTP_ARRAY) {
         *out_handled = true;
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cpu->pc.q.pointer,
+                          IVORY_REV4_USTATE_SELF_MAPPING_TABLE_TYPE_ERROR);
+    }
+    if (!is_instance_dtp((uint32_t)self.q.data_type)) {
+        *out_handled = true;
+        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_SELF_TYPE_ERROR);
     }
 
     uint32_t mt_hdr_vma = mt.q.pointer;
@@ -407,7 +435,7 @@ static IvoryStatus resolve_self_slot_mapped(IvoryCpu *cpu, uint32_t opcode,
     }
     if (idx_w.q.pointer >= mt_hdr.array_header.short_length) {
         *out_handled = true;
-        return trap_error(cpu, mt_hdr_vma, 0U);
+        return trap_error(cpu, mt_hdr_vma, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
     }
 
     IvoryWord entry;
@@ -448,10 +476,15 @@ static IvoryStatus resolve_self_slot_mapped(IvoryCpu *cpu, uint32_t opcode,
     return IVORY_OK;
 }
 
-static IvoryStatus resolve_self_slot_ordered(IvoryCpu *cpu, IvoryWord offset_w,
+static IvoryStatus resolve_self_slot_ordered(IvoryCpu *cpu, IvoryWord offset_w, bool has_val,
                                              uint32_t *out_slot_vma) {
-    if (offset_w.q.data_type != DTP_FIXNUM || offset_w.q.pointer == 0U) {
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+    if (offset_w.q.data_type != DTP_FIXNUM) {
+        return trap_error(cpu, cpu->pc.q.pointer,
+                          has_val ? IVORY_REV4_USTATE_WTA_ARG2_FIXNUM
+                                  : IVORY_REV4_USTATE_WTA_ARG1_FIXNUM);
+    }
+    if (offset_w.q.pointer == 0U) {
+        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
     }
     IvoryWord self;
     IvoryStatus st = ivory_cpu_read_stack(cpu, cpu->fp.q.pointer + 3U, &self);
@@ -459,7 +492,7 @@ static IvoryStatus resolve_self_slot_ordered(IvoryCpu *cpu, IvoryWord offset_w,
         return st;
     }
     if (!is_instance_dtp((uint32_t)self.q.data_type)) {
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_SELF_TYPE_ERROR);
     }
 
     uint32_t inst_base = self.q.pointer;
@@ -484,9 +517,12 @@ static IvoryStatus resolve_self_slot_ordered(IvoryCpu *cpu, IvoryWord offset_w,
 }
 
 static IvoryStatus resolve_arbitrary_instance_slot(IvoryCpu *cpu, IvoryWord inst_w,
-                                                 IvoryWord offset_w, uint32_t *out_slot_vma) {
+                                                 IvoryWord offset_w, bool is_three_arg,
+                                                 uint32_t *out_slot_vma) {
     if (!is_instance_dtp((uint32_t)inst_w.q.data_type) || offset_w.q.data_type != DTP_FIXNUM) {
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cpu->pc.q.pointer,
+                          is_three_arg ? IVORY_REV4_USTATE_WTA_TERN_INSTANCE_FIXNUM
+                                       : IVORY_REV4_USTATE_WTA_BIN_INSTANCE_FIXNUM);
     }
     uint32_t inst_base = inst_w.q.pointer;
     IvoryWord inst_hdr;
@@ -498,7 +534,7 @@ static IvoryStatus resolve_arbitrary_instance_slot(IvoryCpu *cpu, IvoryWord inst
     }
     if (inst_hdr.q.data_type != DTP_HEADER_P ||
         inst_hdr.q.cdr_code != IVORY_HEADER_P_INSTANCE) {
-        return trap_error(cpu, inst_base, 0U);
+        return trap_error(cpu, inst_base, IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
     }
 
     /* Instance header points to %FLAVOR-HASH-MASK; %FLAVOR-INSTANCE-SIZE is at -1 */
@@ -508,8 +544,11 @@ static IvoryStatus resolve_arbitrary_instance_slot(IvoryCpu *cpu, IvoryWord inst
     if (st != IVORY_OK) {
         return st;
     }
-    if (size_w.q.data_type != DTP_FIXNUM || offset_w.q.pointer >= size_w.q.pointer) {
-        return trap_error(cpu, inst_base, 0U);
+    if (size_w.q.data_type != DTP_FIXNUM) {
+        return trap_error(cpu, inst_hdr.q.pointer - 1U, IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
+    }
+    if (offset_w.q.pointer >= size_w.q.pointer) {
+        return trap_error(cpu, inst_base, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
     }
 
     *out_slot_vma = inst_base + offset_w.q.pointer;
@@ -539,7 +578,7 @@ static IvoryStatus deref_logic_var(IvoryCpu *cpu, IvoryWord w, IvoryWord *out) {
         }
         cur = next;
     }
-    return trap_error(cpu, cur.q.pointer, 0U);
+    return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
 }
 
 static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_message) {
@@ -549,7 +588,7 @@ static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_messa
             return ivory_cpu_take_trap(cpu, IVORY_TRAP_PULL_APPLY_ARGS,
                                        0U, to_pull, false);
         }
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_TOO_FEW_ARGUMENTS);
     }
 
     uint32_t fp = cpu->fp.q.pointer;
@@ -583,17 +622,17 @@ static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_messa
         }
         flavor_hash_mask_vma = inst_hdr.q.pointer;
     } else {
+        uint32_t tbl_vma = IVORY_TRAP_VECTOR_BASE_VMA + IVORY_TRAP_GENERIC_DISPATCH_TBL +
+                           (uint32_t)instance.q.data_type;
         IvoryWord tbl_entry;
-        st = ivory_mem_cycle_read(
-            cpu,
-            IVORY_TRAP_VECTOR_BASE_VMA + IVORY_TRAP_GENERIC_DISPATCH_TBL +
-                (uint32_t)instance.q.data_type,
-            DTP_LOCATIVE, IVORY_MEM_DATA_READ, &tbl_entry, NULL);
+        st = ivory_mem_cycle_read(cpu, tbl_vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ,
+                                  &tbl_entry, NULL);
         if (st != IVORY_OK) {
             return st;
         }
         if (tbl_entry.q.data_type == DTP_NULL || tbl_entry.q.data_type == DTP_NIL) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, tbl_vma,
+                              IVORY_REV4_USTATE_INSTANCE_FLAVOR_TABLE_NOT_LOCATIVE);
         }
         flavor_hash_mask_vma = tbl_entry.q.pointer;
     }
@@ -638,7 +677,7 @@ static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_messa
     }
 
     if (entry_method.q.data_type != DTP_EVEN_PC && entry_method.q.data_type != DTP_ODD_PC) {
-        return trap_error(cpu, entry_vma + 1U, 0U);
+        return trap_error(cpu, entry_vma + 1U, IVORY_REV4_USTATE_GENERIC_SEARCH_ENTRY_NOT_PC);
     }
 
     /* All reads and validation succeeded — commit stack updates and PC atomically */
@@ -718,7 +757,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (arg.q.data_type == DTP_LIST || arg.q.data_type == DTP_LIST_INSTANCE) {
             return ivory_cpu_push(cpu, make_nil());
         }
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_LIST_OR_NIL);
     }
 
     case OP_SET_TO_CAR: {
@@ -814,7 +853,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return take_instr_trap2(cpu, opcode, list_w, new_car);
         }
         if (dtp != DTP_LIST && dtp != DTP_LOCATIVE) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_CONS_OR_LOCATIVE);
         }
         return ivory_mem_cycle_write(cpu, list_w.q.pointer, (IvoryDataType)dtp,
                                      IVORY_MEM_DATA_WRITE, new_car, NULL);
@@ -839,7 +878,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                                          IVORY_MEM_DATA_WRITE, new_cdr, NULL);
         }
         if (dtp != DTP_LIST) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_CONS_OR_LOCATIVE);
         }
         IvoryWord cell;
         uint32_t resolved = list_w.q.pointer;
@@ -855,7 +894,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (cell.q.cdr_code == IVORY_CDR_NEXT || cell.q.cdr_code == IVORY_CDR_NIL) {
             return take_instr_trap2(cpu, opcode, list_w, new_cdr);
         }
-        return trap_error(cpu, resolved, 0U);
+        return trap_error(cpu, resolved, IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY);
     }
 
     case OP_MEMBER: {
@@ -880,7 +919,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                 return take_instr_trap2(cpu, opcode, item_w, list_w);
             }
             if (cur.q.data_type != DTP_LIST) {
-                return trap_error(cpu, cpu->pc.q.pointer, 0U);
+                return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
             }
             IvoryWord elem;
             st = compute_car(cpu, opcode, cur, &elem);
@@ -896,7 +935,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                 return st;
             }
         }
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
     }
 
     case OP_ASSOC: {
@@ -921,7 +960,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                 return take_instr_trap2(cpu, opcode, key_w, alist_w);
             }
             if (cur.q.data_type != DTP_LIST) {
-                return trap_error(cpu, cpu->pc.q.pointer, 0U);
+                return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
             }
             IvoryWord entry;
             st = compute_car(cpu, opcode, cur, &entry);
@@ -941,14 +980,14 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             } else if (entry.q.data_type == DTP_LIST_INSTANCE) {
                 return take_instr_trap2(cpu, opcode, key_w, alist_w);
             } else if (entry.q.data_type != DTP_NIL) {
-                return trap_error(cpu, cpu->pc.q.pointer, 0U);
+                return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_ASSOC_LIST_ELEMENT_NOT_LIST);
             }
             st = compute_cdr(cpu, opcode, cur, &cur);
             if (st != IVORY_OK) {
                 return st;
             }
         }
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
     }
 
     case OP_RGETF: {
@@ -977,7 +1016,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                 return take_instr_trap2(cpu, opcode, ind_w, plist_w);
             }
             if (cur.q.data_type != DTP_LIST) {
-                return trap_error(cpu, cpu->pc.q.pointer, 0U);
+                return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
             }
             IvoryWord car_ind, tail;
             st = compute_car(cpu, opcode, cur, &car_ind);
@@ -993,7 +1032,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                     return take_instr_trap2(cpu, opcode, ind_w, plist_w);
                 }
                 if (tail.q.data_type != DTP_LIST) {
-                    return trap_error(cpu, cpu->pc.q.pointer, 0U);
+                    return trap_error(cpu, tail.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
                 }
                 IvoryWord prop_val;
                 st = compute_car(cpu, opcode, tail, &prop_val);
@@ -1018,14 +1057,14 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                 return take_instr_trap2(cpu, opcode, ind_w, plist_w);
             }
             if (tail.q.data_type != DTP_LIST) {
-                return trap_error(cpu, cpu->pc.q.pointer, 0U);
+                return trap_error(cpu, tail.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
             }
             st = compute_cdr(cpu, opcode, tail, &cur);
             if (st != IVORY_OK) {
                 return st;
             }
         }
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
     }
 
     case OP_ALLOCATE_LIST_BLOCK:
@@ -1094,9 +1133,11 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (hdr.array_header.long_prefix_bit != 0U) {
             return take_instr_trap2(cpu, opcode, array_w, index_w);
         }
-        if (index_w.q.data_type != DTP_FIXNUM ||
-            index_w.q.pointer >= hdr.array_header.short_length) {
-            return trap_error(cpu, hdr_vma, 0U);
+        if (index_w.q.data_type != DTP_FIXNUM) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_ARRAY_ACCESS_BIN);
+        }
+        if (index_w.q.pointer >= hdr.array_header.short_length) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
         }
         IvoryWord elt;
         st = array_read_element(cpu, hdr_vma + 1U, (IvoryDataType)array_w.q.data_type,
@@ -1134,9 +1175,11 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (hdr.array_header.long_prefix_bit != 0U) {
             return take_instr_trap3(cpu, opcode, val_w, array_w, index_w);
         }
-        if (index_w.q.data_type != DTP_FIXNUM ||
-            index_w.q.pointer >= hdr.array_header.short_length) {
-            return trap_error(cpu, hdr_vma, 0U);
+        if (index_w.q.data_type != DTP_FIXNUM) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_ARRAY_ACCESS_TERN);
+        }
+        if (index_w.q.pointer >= hdr.array_header.short_length) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
         }
         return array_write_element(cpu, hdr_vma + 1U, (IvoryDataType)array_w.q.data_type,
                                    (uint32_t)hdr.array_header.element_type,
@@ -1165,11 +1208,15 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (hdr.array_header.long_prefix_bit != 0U) {
             return take_instr_trap2(cpu, opcode, array_w, index_w);
         }
+        if (index_w.q.data_type != DTP_FIXNUM) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_ARRAY_ACCESS_BIN);
+        }
         if (hdr.array_header.element_type != IVORY_ARRAY_ELT_OBJECT ||
-            hdr.array_header.byte_packing != 0U ||
-            index_w.q.data_type != DTP_FIXNUM ||
-            index_w.q.pointer >= hdr.array_header.short_length) {
-            return trap_error(cpu, hdr_vma, 0U);
+            hdr.array_header.byte_packing != 0U) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_ALOC_NON_OBJECT_ARRAY);
+        }
+        if (index_w.q.pointer >= hdr.array_header.short_length) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
         }
         return ivory_cpu_push(
             cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, hdr_vma + 1U + index_w.q.pointer));
@@ -1250,9 +1297,14 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                                         ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea));
             }
         }
-        if (index_w.q.data_type != DTP_FIXNUM || len.q.data_type != DTP_FIXNUM ||
-            index_w.q.pointer >= len.q.pointer) {
-            return trap_error(cpu, ea, 0U);
+        if (index_w.q.data_type != DTP_FIXNUM) {
+            return trap_error(cpu, ea, IVORY_REV4_USTATE_ARRAY_REG_OR_INDEX);
+        }
+        if (len.q.data_type != DTP_FIXNUM) {
+            return trap_error(cpu, ea, IVORY_REV4_USTATE_ARRAY_REG_FORMAT_ERROR);
+        }
+        if (index_w.q.pointer >= len.q.pointer) {
+            return trap_error(cpu, ea, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
         }
         uint32_t byte_offset = (ctrl.q.pointer >> 22) & 0x1FU;
         uint32_t packing = (ctrl.q.pointer >> 27) & 0x7U;
@@ -1307,9 +1359,14 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                                         ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea));
             }
         }
-        if (index_w.q.data_type != DTP_FIXNUM || len.q.data_type != DTP_FIXNUM ||
-            index_w.q.pointer >= len.q.pointer) {
-            return trap_error(cpu, ea, 0U);
+        if (index_w.q.data_type != DTP_FIXNUM) {
+            return trap_error(cpu, ea, IVORY_REV4_USTATE_ARRAY_REG_OR_INDEX);
+        }
+        if (len.q.data_type != DTP_FIXNUM) {
+            return trap_error(cpu, ea, IVORY_REV4_USTATE_ARRAY_REG_FORMAT_ERROR);
+        }
+        if (index_w.q.pointer >= len.q.pointer) {
+            return trap_error(cpu, ea, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
         }
         uint32_t byte_offset = (ctrl.q.pointer >> 22) & 0x1FU;
         uint32_t packing = (ctrl.q.pointer >> 27) & 0x7U;
@@ -1336,9 +1393,11 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (trapped) {
             return st;
         }
-        if (index_w.q.data_type != DTP_FIXNUM ||
-            index_w.q.pointer >= hdr.array_header.leader_length) {
-            return trap_error(cpu, hdr_vma, 0U);
+        if (index_w.q.data_type != DTP_FIXNUM) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_WTA_BIN_ARRAY_FIXNUM);
+        }
+        if (index_w.q.pointer >= hdr.array_header.leader_length) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
         }
         IvoryWord val;
         st = ivory_mem_cycle_read(cpu, hdr_vma - 1U - index_w.q.pointer,
@@ -1373,9 +1432,11 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (trapped) {
             return st;
         }
-        if (index_w.q.data_type != DTP_FIXNUM ||
-            index_w.q.pointer >= hdr.array_header.leader_length) {
-            return trap_error(cpu, hdr_vma, 0U);
+        if (index_w.q.data_type != DTP_FIXNUM) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_WTA_TERN_ARRAY_FIXNUM);
+        }
+        if (index_w.q.pointer >= hdr.array_header.leader_length) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
         }
         return ivory_mem_cycle_write(cpu, hdr_vma - 1U - index_w.q.pointer,
                                      (IvoryDataType)array_w.q.data_type,
@@ -1400,9 +1461,11 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (trapped) {
             return st;
         }
-        if (index_w.q.data_type != DTP_FIXNUM ||
-            index_w.q.pointer >= hdr.array_header.leader_length) {
-            return trap_error(cpu, hdr_vma, 0U);
+        if (index_w.q.data_type != DTP_FIXNUM) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_WTA_BIN_ARRAY_FIXNUM);
+        }
+        if (index_w.q.pointer >= hdr.array_header.leader_length) {
+            return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
         }
         return ivory_cpu_push(
             cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, hdr_vma - 1U - index_w.q.pointer));
@@ -1424,7 +1487,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (env_w.q.data_type != DTP_LIST && env_w.q.data_type != DTP_LOCATIVE) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_LIST_OR_LOCATIVE);
         }
         IvoryWord val;
         st = ivory_mem_cycle_read(cpu, env_w.q.pointer + slot, (IvoryDataType)env_w.q.data_type,
@@ -1455,7 +1518,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (env_w.q.data_type != DTP_LIST && env_w.q.data_type != DTP_LOCATIVE) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG2_LIST_OR_LOCATIVE);
         }
         return ivory_mem_cycle_write(cpu, env_w.q.pointer + slot, (IvoryDataType)env_w.q.data_type,
                                      IVORY_MEM_DATA_WRITE, val_w, NULL);
@@ -1476,7 +1539,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (env_w.q.data_type != DTP_LIST && env_w.q.data_type != DTP_LOCATIVE) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG2_LIST_OR_LOCATIVE);
         }
         IvoryWord tos = ivory_cpu_tos(cpu);
         return ivory_mem_cycle_write(cpu, env_w.q.pointer + slot, (IvoryDataType)env_w.q.data_type,
@@ -1565,7 +1628,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         uint32_t slot_vma = 0U;
-        st = resolve_self_slot_ordered(cpu, off_w, &slot_vma);
+        st = resolve_self_slot_ordered(cpu, off_w, false, &slot_vma);
         if (st != IVORY_OK) {
             return st;
         }
@@ -1589,7 +1652,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         uint32_t slot_vma = 0U;
-        st = resolve_self_slot_ordered(cpu, off_w, &slot_vma);
+        st = resolve_self_slot_ordered(cpu, off_w, true, &slot_vma);
         if (st != IVORY_OK) {
             return st;
         }
@@ -1604,7 +1667,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         uint32_t slot_vma = 0U;
-        st = resolve_self_slot_ordered(cpu, off_w, &slot_vma);
+        st = resolve_self_slot_ordered(cpu, off_w, true, &slot_vma);
         if (st != IVORY_OK) {
             return st;
         }
@@ -1620,7 +1683,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         uint32_t slot_vma = 0U;
-        st = resolve_self_slot_ordered(cpu, off_w, &slot_vma);
+        st = resolve_self_slot_ordered(cpu, off_w, false, &slot_vma);
         if (st != IVORY_OK) {
             return st;
         }
@@ -1639,7 +1702,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         uint32_t slot_vma = 0U;
-        st = resolve_arbitrary_instance_slot(cpu, inst_w, off_w, &slot_vma);
+        st = resolve_arbitrary_instance_slot(cpu, inst_w, off_w, false, &slot_vma);
         if (st != IVORY_OK) {
             return st;
         }
@@ -1667,7 +1730,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         uint32_t slot_vma = 0U;
-        st = resolve_arbitrary_instance_slot(cpu, inst_w, off_w, &slot_vma);
+        st = resolve_arbitrary_instance_slot(cpu, inst_w, off_w, true, &slot_vma);
         if (st != IVORY_OK) {
             return st;
         }
@@ -1686,7 +1749,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         uint32_t slot_vma = 0U;
-        st = resolve_arbitrary_instance_slot(cpu, inst_w, off_w, &slot_vma);
+        st = resolve_arbitrary_instance_slot(cpu, inst_w, off_w, false, &slot_vma);
         if (st != IVORY_OK) {
             return st;
         }
@@ -1704,7 +1767,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (tag_w.q.data_type != DTP_FIXNUM) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG2_FIXNUM);
         }
         word_w.tagged_u32.tag = (uint8_t)(tag_w.q.pointer & 0xFFU);
         return ivory_cpu_push(cpu, word_w);
@@ -1744,7 +1807,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (deref.q.data_type == DTP_LOGIC_VARIABLE) {
             return ivory_cpu_push(cpu, make_t());
         }
-        return trap_error(cpu, cpu->pc.q.pointer, 0U);
+        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_LIST_OR_NIL);
     }
 
     case OP_PUSH_GLOBAL_LOGIC_VARIABLE: {
@@ -1766,7 +1829,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (count_w.q.data_type != DTP_FIXNUM || count_w.fixnum.value < 0) {
-            return trap_error(cpu, cpu->pc.q.pointer, 0U);
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_FIXNUM);
         }
         uint32_t n = count_w.q.pointer;
         for (uint32_t i = 0U; i < n; i++) {

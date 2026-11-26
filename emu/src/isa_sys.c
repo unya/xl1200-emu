@@ -52,7 +52,7 @@ static IvoryStatus sys_mem_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_
             case DTP_HEADER_I:
             case DTP_GC_FORWARD:
                 return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma,
-                                           (uint32_t)cycle, false);
+                                           IVORY_REV4_USTATE_MEMORY_DATA_ERROR, false);
             case DTP_HEADER_FORWARD:
             case DTP_ELEMENT_FORWARD:
             case DTP_ONE_Q_FORWARD:
@@ -83,7 +83,8 @@ static IvoryStatus sys_mem_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_
             *out = word;
             return IVORY_OK;
         }
-        return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma, (uint32_t)cycle, false);
+        return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cur_vma,
+                                   IVORY_REV4_USTATE_MEMORY_DATA_ERROR, false);
     }
 
     return ivory_mem_cycle_read(cpu, vma, addr_dtp, cycle, out, resolved_vma);
@@ -293,7 +294,8 @@ static IvoryStatus exec_block_read_common(IvoryCpu *cpu, uint32_t bar_idx, uint3
     }
 
     if (fixnum_only && word.q.data_type != DTP_FIXNUM) {
-        return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, resolved_vma, 0U, false);
+        return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, resolved_vma,
+                                   IVORY_REV4_USTATE_MEMORY_DATA_ERROR, false);
     }
 
     if (test) {
@@ -312,7 +314,7 @@ static IvoryStatus exec_block_read_common(IvoryCpu *cpu, uint32_t bar_idx, uint3
             }
             if (target_pc.q.data_type != DTP_EVEN_PC && target_pc.q.data_type != DTP_ODD_PC) {
                 return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)cpu->pc.q.pointer,
-                                           0U, false);
+                                           IVORY_REV4_USTATE_WTA_ARG1_PC, false);
             }
             target_pc.q.cdr_code = IVORY_CDR_NEXT;
             cpu->pc = target_pc;
@@ -377,7 +379,9 @@ IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
     }
 
     case OP_PROC_BREAKPOINT:
-        return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)cpu->pc.q.pointer, op, false);
+        return ivory_cpu_take_trap(cpu,
+                                   (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + op),
+                                   (uint32_t)cpu->pc.q.pointer, 0U, true);
 
     case OP_CHECK_PREEMPT_REQUEST:
         if ((cpu->preempt_reg & 0x02U) != 0U) {
@@ -524,7 +528,8 @@ IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         if (fixnum_only && word.q.data_type != DTP_FIXNUM) {
-            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, resolved_vma, 0U, false);
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, resolved_vma,
+                                       IVORY_REV4_USTATE_MEMORY_DATA_ERROR, false);
         }
         if (op == OP_MEMORY_READ_ADDRESS) {
             IvoryWord res = addr;

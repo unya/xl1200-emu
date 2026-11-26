@@ -670,7 +670,10 @@ static void test_traps_fep_and_double_fault(void) {
     assert(cpu.last_trap == IVORY_TRAP_ERROR);
     /* Error trap frame has 4 args: vector_idx, fault_pc, microstate, fault_vma */
     assert(cpu.cr.bits.argument_size == 6U);
-    IvoryWord arg_vma;
+    IvoryWord arg_ustate, arg_vma;
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 4U, &arg_ustate) == IVORY_OK);
+    assert(arg_ustate.q.data_type == DTP_FIXNUM &&
+           arg_ustate.q.pointer == IVORY_REV4_USTATE_ILLEGAL_FULLWORD_INSTR);
     assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 5U, &arg_vma) == IVORY_OK);
     assert(arg_vma.q.data_type == DTP_LOCATIVE && arg_vma.q.pointer == UINT32_C(0xF8001100));
 
@@ -682,6 +685,9 @@ static void test_traps_fep_and_double_fault(void) {
     g_ram[0x1100] = ivory_make_word(IVORY_CDR_JUMP, DTP_HEADER_I, 0U);
     assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
     assert(cpu.cr.bits.trap_mode == IVORY_TRAP_MODE_IO);
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 4U, &arg_ustate) == IVORY_OK);
+    assert(arg_ustate.q.data_type == DTP_FIXNUM &&
+           arg_ustate.q.pointer == IVORY_REV4_USTATE_ILLEGAL_FULLWORD_INSTR);
 
     /* Test double fault when trap vector entry is invalid (DTP_NULL) */
     reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001100));
@@ -986,7 +992,7 @@ static void test_verifier_regressions(void) {
         assert(w.q.data_type == DTP_FIXNUM && w.q.pointer == expected);
     }
 
-    /* 1b. CDR=1 (IVORY_SEQ_FENCE) traps with IVORY_TRAP_ERROR */
+    /* 1b. CDR=1 (IVORY_SEQ_FENCE) traps with IVORY_TRAP_ERROR and I_STAGE_ERROR microstate */
     reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001710));
     g_trap_mem[IVORY_TRAP_FEP_MODE] =
         ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_FEP, DTP_EVEN_PC, UINT32_C(0xF8001720));
@@ -994,6 +1000,10 @@ static void test_verifier_regressions(void) {
     assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
     assert(cpu.last_trap == IVORY_TRAP_ERROR);
     assert(cpu.pc.q.pointer == UINT32_C(0xF8001720));
+    IvoryWord fence_ustate;
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 4U, &fence_ustate) == IVORY_OK);
+    assert(fence_ustate.q.data_type == DTP_FIXNUM &&
+           fence_ustate.q.pointer == IVORY_REV4_USTATE_I_STAGE_ERROR);
 
     /* 1c. Explicit JUMP to self (old_pc) must NOT auto-advance PC */
     reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001730));
@@ -2179,6 +2189,133 @@ static void test_trap_on_exit_and_chained_return(void) {
     assert(v0_w.q.data_type == DTP_FIXNUM && v0_w.q.pointer == 111U);
 }
 
+static void assert_error_trap_ustate(IvoryCpu *cpu, uint32_t expected_ustate) {
+    assert(cpu->last_trap == IVORY_TRAP_ERROR);
+    assert(cpu->cr.bits.argument_size == 6U);
+    IvoryWord ustate_w;
+    assert(ivory_cpu_read_stack(cpu, (uint32_t)cpu->fp.q.pointer + 4U, &ustate_w) == IVORY_OK);
+    assert(ustate_w.q.data_type == DTP_FIXNUM && ustate_w.q.pointer == expected_ustate);
+}
+
+static void test_error_trap_microstates(void) {
+    IvoryCpu cpu;
+    IvoryMem mem;
+    MerlinBoard board;
+
+    /* 1. I_STAGE_ERROR: Odd PC targeting a fullword instruction */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002200));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8002520));
+    cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_ODD_PC, UINT32_C(0xF8002200));
+    g_ram[0x2200] = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 42U);
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_I_STAGE_ERROR);
+
+    /* 2. ILLEGAL_FULLWORD_INSTR: Fullword instruction with illegal tag (DTP_LOGIC_VARIABLE) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002200));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8002520));
+    g_ram[0x2200] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOGIC_VARIABLE, 0U);
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_ILLEGAL_FULLWORD_INSTR);
+
+    /* 3. TOO_FEW_ARGUMENTS: ENTRY_REST_NOT_ACCEPTED with nargs_biased < min_biased */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002200));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8002520));
+    g_ram[0x2200] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 3U, 4U);
+    cpu.cr.bits.argument_size = 2U; /* 0 args supplied, 1 required */
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_TOO_FEW_ARGUMENTS);
+
+    /* 4. TOO_MANY_ARGUMENTS: ENTRY_REST_NOT_ACCEPTED with nargs_biased > max_biased */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002200));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8002520));
+    g_ram[0x2200] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 2U, 3U);
+    cpu.cr.bits.argument_size = 4U; /* 2 args supplied, max 1 allowed */
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_TOO_MANY_ARGUMENTS);
+
+    /* 5. BINDING_STACK_UNDERFLOW: UNBIND_N with cleanup_bindings == 0 */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002200));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8002520));
+    g_ram[0x2200] = pack_pair(IVORY_CDR_JUMP, hw_enc(OP_UNBIND_N, IVORY_ADDR_IMMEDIATE, 1U), 0U);
+    cpu.cr.bits.cleanup_bindings = 0U;
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_BINDING_STACK_UNDERFLOW);
+
+    /* 6. WTA_ARG1_LOCATIVE: BIND_LOCATIVE & BIND_LOCATIVE_TO_VALUE with non-locative */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002200));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8002520));
+    g_ram[0x2200] = pack_pair(IVORY_CDR_JUMP, hw_enc(OP_BIND_LOCATIVE, IVORY_ADDR_IMMEDIATE, 99U), 0U);
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_WTA_ARG1_LOCATIVE);
+
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002200));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8002520));
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 77U)) == IVORY_OK);
+    cpu.macro_sp = cpu.sp;
+    g_ram[0x2200] =
+        pack_pair(IVORY_CDR_JUMP, hw_enc(OP_BIND_LOCATIVE_TO_VALUE, IVORY_ADDR_IMMEDIATE, 42U), 0U);
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_WTA_ARG1_LOCATIVE);
+
+    /* 7. Additional isa_call microstates: TAKE_VALUES_TYPE_ERROR, WTA_ARG1_PC, FRAME_OVERFLOW,
+     *    and BINDING_STACK_OVERFLOW */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002200));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8002520));
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SYMBOL, UINT32_C(0xF8041208))) == IVORY_OK);
+    cpu.macro_sp = cpu.sp;
+    g_ram[0x2200] = pack_pair(IVORY_CDR_JUMP, hw_enc(OP_TAKE_VALUES, IVORY_ADDR_IMMEDIATE, 2U), 0U);
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_TAKE_VALUES_TYPE_ERROR);
+
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002200));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8002520));
+    g_ram[0x2200] = pack_pair(IVORY_CDR_JUMP, hw_enc(OP_JUMP, IVORY_ADDR_IMMEDIATE, 1U), 0U);
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_WTA_ARG1_PC);
+
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002200));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8002520));
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 65U)) == IVORY_OK);
+    cpu.macro_sp = cpu.sp;
+    g_ram[0x2200] = pack_pair(IVORY_CDR_JUMP, hw_enc(OP_RETURN_MULTIPLE, IVORY_ADDR_SP, 0U), 0U);
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_FRAME_OVERFLOW);
+
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002200));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8002520));
+    uint32_t bsp =
+        (uint32_t)cpu.scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000].q.pointer;
+    cpu.scratchpad[IVORY_REG_BINDING_STACK_LIMIT - 01000] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, bsp + 1U);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8003100))) == IVORY_OK);
+    cpu.macro_sp = cpu.sp;
+    g_ram[0x2200] = pack_pair(IVORY_CDR_JUMP, hw_enc(OP_BIND_LOCATIVE, IVORY_ADDR_SP, 0U), 0U);
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_BINDING_STACK_OVERFLOW);
+}
+
 int main(void) {
     test_cold_boot_and_internal_regs();
     test_stack_cache_spill_and_fill();
@@ -2189,6 +2326,7 @@ int main(void) {
     test_verifier_regressions();
     test_pre_trap_atomicity();
     test_trap_on_exit_and_chained_return();
+    test_error_trap_microstates();
     printf("test_cpu_core: ALL TESTS PASSED\n");
     return 0;
 }
