@@ -226,3 +226,78 @@ Hold **`Symbol`** (`←` on both keyboards; also `Menu`, `KP 7`, or `KP 8` on Re
 | `115` | `- / _` | `-` | `125` | `Clear-Input` | `F11`, `KP -` |
 | `116` | `` ` / ~ `` | `` ` `` | `126` | `Suspend` | `F7` |
 | `117` | `\| / }` | `→`, `Insert`, `KP /`, (`ISO \`) | `127` | `Resume` | `F5` |
+
+---
+
+## 8. Switchable Clean-Room Keymap Profiles (`emu/src/keymap.c`)
+
+Nine clean-room keyboard profiles are available via `IvoryKeymapId` (`emu/include/ivory_keymap.h`):
+
+| ID | CLI Name (`aliases`) | Badge | Profile | Clean-Room Source |
+|---|---|---|---|---|
+| `0` | `xl1200` (`default`, `xl`) | `XL` | XL1200 Unified (Realforce + G14) | `emu/src/sdl_console.c` |
+| `1` | `nxp-default` (`nxp`) | `NXP` | NXP1000 / Genera X11 Default | `x11/screen/keyboards.lisp` (`:default`) |
+| `2` | `ncd-n101` (`ncd`, `ncd-n-101`) | `NCD` | NCD N-101 X Terminal | `x11/screen/keyboards.lisp` (`:ncd-n-101`) |
+| `3` | `nds` | `NDS` | Northwest Digital Systems | `x11/screen/keyboards.lisp` (`:nds`) |
+| `4` | `sun-type-4` (`sun4`, `sun-type4`) | `SUN4` | Sun Type 4 | `x11/screen/keyboards.lisp` (`:sun-type-4`) |
+| `5` | `sgi-iris` (`sgi`) | `SGI` | SGI Iris | `x11/screen/keyboards.lisp` (`:sgi-iris`) |
+| `6` | `pc-101` (`pc`) | `PC` | IBM PC 101 / MS-Windows | `embedding/keyboards/pc-keyboards.lisp` |
+| `7` | `mac-ext` (`mac`) | `MAC` | Apple Extended Keyboard II | `embedding/keyboards/mac-kcap.lisp` |
+| `8` | `nxp-ascii` (`asc`, `ascii`) | `ASC` | NXP1000 Serial ASCII (`Ctrl-_`) | `NXP1000_User_s_Guide.pdf` (pp. 11–12) |
+
+### Profile Highlights
+
+- **`nxp-default`**: `LAlt`/`RAlt` = `Left-Symbol`/`Right-Symbol`, `LGUI`/`RGUI` = `Left-Meta`/`Right-Meta`, `Menu` = `Right-Symbol`, `KP .` = `Rubout`, `KP 1/3/5/9` = `End`/`Scroll`/`Right-Symbol`/`Page`.
+- **`ncd-n101`**: `LAlt`/`RAlt` = `Left-Meta`/`Right-Meta`, `Menu` = `Right-Symbol`.
+- **`nds`**: `LAlt` = `Left-Meta`, `RAlt` = `Right-Super`, `Insert` = `Line` (`0057`).
+- **`sun-type-4`**: `LAlt` = `Left-Symbol`, `RAlt` (`AltGr`) = `Right-Hyper`, `Menu`/`Compose` = `Right-Super`, `LGUI`/`RGUI` = `Left-Meta`/`Right-Meta`, `Stop`/`Cancel` = `Abort`, `Help` = `Help`.
+- **`sgi-iris`**: `LAlt`/`RAlt` = `Left-Meta`/`Right-Meta`, `Pause` = `Suspend`, `ScrollLock` = `Mode-Lock`.
+- **`pc-101`**: `F1`=`Abort`, `F2`=`Resume`, `F3`=`Function`, `F4`=`Network`, `F5`=`Select`, `F6`=`Backspace` (`0077`), `F7`=`Help`, `F8`=`Left-Symbol`, `F9`=`Left-Hyper`, `F10`=`Left-Super`, `F11`=`Clear-Input`, `F12`=`Refresh`; `LAlt`/`RAlt`=`Left-Meta`/`Right-Meta`, `Home`=`Complete`, `End`=`End`, `PgUp`=`Page`, `PgDn`=`Line`, `Pause`=`Suspend`, `ScrollLock`=`Mode-Lock`, `KP+`=`Scroll`, `KP-`=`Refresh`, and shifted `KP 1/3/5/7/9` = `End`/`Line`/`Clear-Input`/`Complete`/`Page`.
+- **`mac-ext`**: `Esc`=`Select`, `LAlt`/`RAlt` (Option)=`Left-Meta`/`Right-Meta`, `LGUI`/`RGUI` (Cmd)=`Left-Super`/`Right-Super`, `F1`–`F5` unmapped, `F6`=`Square`, `F7`=`Circle`, `F8`=`Triangle`, `F9`=`Function`, `F10`=`Escape`, `F11`=`Network`, `F12`=`Refresh`, `F13`/`PrtSc`=`Local`, `F15`/`ScrollLock`=`Mode-Lock`, `Insert`/`Help`=`Help`, `Home`=`Complete`, `End`=`End`, `PgUp`=`Page`, `PgDn`=`Line`, `Delete`=`Backspace`, `←`=`Left-Hyper`, `↑`=`Left-Symbol`, `KP*`=`Abort`, `KP/`=`Resume`, `KP Enter`=`Scroll`, `KP-`/`KP=`=`Suspend`, `NumLock`/`Clear`=`Clear-Input`.
+
+### NXP1000 / Genera X11 `F1`–`F12` Dual-Legend Table (`nxp-default`, `ncd-n101`, `nds`, `sun-type-4`, `sgi-iris`)
+
+When `Shift` is held on a dual-legend key, the keymap suppresses held `Shift` (`KEY_UP`), emits the shifted SLB key (`KEY_DOWN`), and restores `Shift` on release:
+
+| Host Key | Unshifted SLB (`Octal`) | `Shift + Key` SLB (`Octal`) |
+|---|---|---|
+| **`F1`** | `Select` (`0010`) | `Square` (`0122`) |
+| **`F2`** | `Network` (`0050`) | `Circle` (`0123`) |
+| **`F3`** | `Function` (`0060`) | `Triangle` (`0124`) |
+| **`F4`** | `Suspend` (`0126`) | `Mode-Lock` (`0007`) |
+| **`F5`** | `Resume` (`0127`) | `Resume` (`0127`) |
+| **`F6`** | `Abort` (`0027`) | `Abort` (`0027`) |
+| **`F7`** | `Left-Super` (`0012`) | `Left-Super` (`0012`) |
+| **`F8`** | `Left-Hyper` (`0002`) | `Left-Hyper` (`0002`) |
+| **`F9`** | `Scroll` (`0006`) | `Page` (`0067`) |
+| **`F10`** | `Clear-Input` (`0125`) | `Refresh` (`0121`) |
+| **`F11`** | `Complete` (`0047`) | `End` (`0017`) |
+| **`F12`** | `Help` (`0037`) | `Help` (`0037`) |
+
+### NXP1000 `Ctrl-_` Serial ASCII Table (`nxp-ascii`, `NXP1000_User_s_Guide.pdf` pp. 11–12)
+
+Pressing **`Ctrl+-`** (`Ctrl+_`) arms the prefix (suppressing `-`) so the next key emits the corresponding Symbolics key or one-shot `Symbol` modifier:
+
+| Prefix + Key | Symbolics Key (`Octal`) | Prefix + Key | Symbolics Key (`Octal`) |
+|---|---|---|---|
+| **`Ctrl-_ A`** | `Abort` (`0027`) | **`Ctrl-_ R`** | `Resume` (`0127`) |
+| **`Ctrl-_ B`** | `Backspace` (`0077`) | **`Ctrl-_ S`** | `Suspend` (`0126`) |
+| **`Ctrl-_ C`** | `Complete` (`0047`) | **`Ctrl-_ X`** | `Escape` (`0120`) |
+| **`Ctrl-_ E`** | `End` (`0017`) | **`Ctrl-_ @`** (`Shift+2`) | `Select` (`0010`) |
+| **`Ctrl-_ F`** | `Refresh` (`0121`) | **`Ctrl-_ #`** (`Shift+3`) | `Function` (`0060`) |
+| **`Ctrl-_ H`** | `Help` (`0037`) | **`Ctrl-_ Space`** | `Scroll` (`0006`) |
+| **`Ctrl-_ I`** | `Clear-Input` (`0125`) | **`Ctrl-_ 1`** | `Square` (`0122`) |
+| **`Ctrl-_ L`** | `Line` (`0057`) | **`Ctrl-_ 2`** | `Circle` (`0123`) |
+| **`Ctrl-_ N`** | `Network` (`0050`) | **`Ctrl-_ 3`** | `Triangle` (`0124`) |
+| **`Ctrl-_ P`** | `Page` (`0067`) | **`Ctrl-_ 0`** | `Null` *(no-op)* |
+| **`Ctrl-_ _`** (`Shift+-`) | One-shot **`Symbol`** toggle | **`Ctrl-_ ?`** | Help table *(no-op)* |
+
+**Un-prefixed One-Shot Modifiers (`nxp-ascii`)** *(wrap the next emitted SLB key with modifier `KEY_DOWN`/`KEY_UP`)*:
+
+| Sequence | One-Shot Modifier Bit |
+|---|---|
+| **`Ctrl+Shift+2`** (`C-@`) | Toggle **Shift** (`0x01`) |
+| **`Ctrl+6`** (`C-^`) | Toggle **Control** (`0x02`) |
+| **`Ctrl+[`** (`C-[`) | Toggle **Meta** (`0x04`) |
+| **`Ctrl+]`** (`C-]`) | Toggle **Super** (`0x08`) |
+| **`Ctrl+\`** (`C-\`) | Toggle **Hyper** (`0x10`) |

@@ -1,6 +1,6 @@
 /*
- * fep_convert.c — Standalone MacIvory FEPFS -> XL1200 Little-Endian SCSI Disk Converter
- *                 & Blank 1280B-Sector Disk Image Creator
+ * fep_convert.c — Standalone MacIvory FEPFS -> XL1200 Little-Endian SCSI Disk Converter,
+ *                 Blank/FEPFS/SIMH-Tape Image Creator, and Image Inspector
  *
  * Clean-room C11 tool derived from:
  *   - genera-original/sun/sun-ux-support/src/fepfs.c (1280B page = 320 x 32-bit words,
@@ -9,8 +9,12 @@
  * Usage:
  *   ivory-fep-convert <input_macivory_fep0.raw> <output_xl1200_fep0.raw>
  *   ivory-fep-convert --create-blank <output_blank.raw> --size-mb <N>
+ *   ivory-fep-convert --create-fepfs <output_fepfs.raw> --size-mb <N>
+ *   ivory-fep-convert --create-tape <output.tap>
+ *   ivory-fep-convert --info <image_path>
  */
 
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
@@ -20,22 +24,34 @@
 #include <string.h>
 #include <time.h>
 
-#define FEP_PAGE_BYTES       1280U
-#define FEP_PAGE_WORDS       320U
-#define FEP_LABEL_COPIES     64U
-#define FEP_DIAG_PAGES       64U
-#define FEP_BITS_PER_BLOCK   (FEP_PAGE_WORDS * 32U) /* 10240 bits per 1280B block */
-#define FEP_SECTORS_PER_TRK  16U
-#define FEP_UNIVERSAL_EPOCH  UINT64_C(2208988800) /* 1900-01-01 to 1970-01-01 */
-#define MACIVORY_PREFIX      UINT64_C(0x400)
-#define MACIVORY_FIRST_LABL  13U  /* Pages 0..12 zeroed in macivory_fep0.raw; 13..63 hold LABL */
-#define CHUNK_PAGES          819U /* 819 * 1280 = 1,048,320 bytes (~1 MiB streaming buffer) */
+#define FEP_PAGE_BYTES          1280U
+#define FEP_PAGE_WORDS          320U
+#define FEP_LABEL_COPIES        64U
+#define FEP_DIAG_PAGES          64U
+#define FEP_BITS_PER_BLOCK      (FEP_PAGE_WORDS * 32U) /* 10240 bits per 1280B block */
+#define FEP_SECTORS_PER_TRK     16U
+#define FEP_UNIVERSAL_EPOCH     UINT64_C(2208988800) /* 1900-01-01 to 1970-01-01 */
+#define MACIVORY_PREFIX         UINT64_C(0x400)
+#define MACIVORY_FIRST_LABL     13U  /* Pages 0..12 zeroed in macivory_fep0.raw; 13..63 hold LABL */
+#define CHUNK_PAGES             819U /* 819 * 1280 = 1,048,320 bytes (~1 MiB streaming buffer) */
+
+#define SIMH_TAP_MARK_EOF       UINT32_C(0x00000000)
+#define SIMH_TAP_MARK_EOM       UINT32_C(0xFFFFFFFF)
+#define SIMH_TAP_MARK_ERASE_GAP UINT32_C(0xFFFFFFFE)
+#define SIMH_TAP_LEN_MASK       UINT32_C(0x00FFFFFF)
 
 static uint32_t read_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) |
            ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8)  |
            (uint32_t)p[3];
+}
+
+static uint32_t read_le32(const uint8_t *p) {
+    return ((uint32_t)p[0])       |
+           ((uint32_t)p[1] << 8)  |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
 }
 
 static void write_le32(uint8_t *p, uint32_t v) {
@@ -523,14 +539,290 @@ int fep_convert_macivory_to_xl1200(const char *in_path, const char *out_path) {
     return 0;
 }
 
+int fep_create_blank_tape(const char *out_path) {
+    if (!out_path || out_path[0] == '\0') {
+        fprintf(stderr, "error: empty tape output path\n");
+        return 1;
+    }
+
+    FILE *out = fopen(out_path, "wb");
+    if (!out) {
+        fprintf(stderr, "error: cannot create tape '%s': %s\n", out_path, strerror(errno));
+        return 1;
+    }
+
+    uint8_t eom[4];
+    write_le32(eom, SIMH_TAP_MARK_EOM);
+    if (fwrite(eom, 1U, sizeof(eom), out) != sizeof(eom)) {
+        fprintf(stderr, "error: failed writing EOM marker to '%s': %s\n",
+                out_path, strerror(errno));
+        fclose(out);
+        return 1;
+    }
+
+    if (fclose(out) != 0) {
+        fprintf(stderr, "error: fclose failed for '%s': %s\n", out_path, strerror(errno));
+        return 1;
+    }
+
+    printf("Created blank SIMH .tap tape: %s (4 bytes, EOM=0xFFFFFFFF)\n", out_path);
+    return 0;
+}
+
+static bool has_tap_extension(const char *path) {
+    if (!path) {
+        return false;
+    }
+    size_t len = strlen(path);
+    if (len < 4U) {
+        return false;
+    }
+    const char *ext = path + (len - 4U);
+    return ext[0] == '.' &&
+           tolower((unsigned char)ext[1]) == 't' &&
+           tolower((unsigned char)ext[2]) == 'a' &&
+           tolower((unsigned char)ext[3]) == 'p';
+}
+
+static int inspect_simh_tap(FILE *fp, const char *path, uint64_t file_size) {
+    if (fseeko(fp, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "error: cannot rewind '%s': %s\n", path, strerror(errno));
+        return 1;
+    }
+
+    uint64_t pos = 0U;
+    uint64_t records = 0U;
+    uint64_t filemarks = 0U;
+    uint64_t erase_gaps = 0U;
+    uint64_t data_bytes = 0U;
+    bool has_eom = false;
+
+    while (pos < file_size) {
+        uint8_t hdr4[4];
+        if (pos + 4U > file_size || fread(hdr4, 1U, 4U, fp) != 4U) {
+            fprintf(stderr, "error: truncated SIMH .tap header at offset %" PRIu64 " in '%s'\n",
+                    pos, path);
+            return 1;
+        }
+        uint32_t hdr = read_le32(hdr4);
+
+        if (hdr == SIMH_TAP_MARK_EOM) {
+            has_eom = true;
+            pos += 4U;
+            break;
+        }
+        if (hdr == SIMH_TAP_MARK_ERASE_GAP) {
+            erase_gaps++;
+            pos += 4U;
+            continue;
+        }
+        if (hdr == SIMH_TAP_MARK_EOF) {
+            filemarks++;
+            pos += 4U;
+            continue;
+        }
+
+        uint32_t rec_len = hdr & SIMH_TAP_LEN_MASK;
+        if (rec_len == 0U) {
+            fprintf(stderr, "error: invalid SIMH .tap record header 0x%08X at offset %" PRIu64 " in '%s'\n",
+                    hdr, pos, path);
+            return 1;
+        }
+
+        uint64_t padded = (uint64_t)((rec_len + 1U) & ~1U);
+        if (pos + 8U + padded > file_size) {
+            fprintf(stderr,
+                    "error: truncated SIMH .tap record (len=%u) at offset %" PRIu64 " in '%s'\n",
+                    rec_len, pos, path);
+            return 1;
+        }
+
+        if (fseeko(fp, (off_t)padded, SEEK_CUR) != 0) {
+            fprintf(stderr, "error: fseeko failed inside SIMH .tap '%s': %s\n",
+                    path, strerror(errno));
+            return 1;
+        }
+
+        uint8_t trl4[4];
+        if (fread(trl4, 1U, 4U, fp) != 4U) {
+            fprintf(stderr, "error: failed reading SIMH .tap trailer at offset %" PRIu64 " in '%s'\n",
+                    pos + 4U + padded, path);
+            return 1;
+        }
+        uint32_t trl = read_le32(trl4);
+        if (trl != hdr) {
+            fprintf(stderr,
+                    "error: SIMH .tap header/trailer mismatch (0x%08X != 0x%08X) at offset %" PRIu64 " in '%s'\n",
+                    hdr, trl, pos, path);
+            return 1;
+        }
+
+        records++;
+        data_bytes += (uint64_t)rec_len;
+        pos += 8U + padded;
+    }
+
+    printf("Image: %s\n", path);
+    printf("  format     : SIMH .tap sequential tape\n");
+    printf("  file_size  : %" PRIu64 " bytes\n", file_size);
+    printf("  records    : %" PRIu64 "\n", records);
+    printf("  filemarks  : %" PRIu64 "\n", filemarks);
+    if (erase_gaps > 0U) {
+        printf("  erase_gaps : %" PRIu64 "\n", erase_gaps);
+    }
+    printf("  data_bytes : %" PRIu64 "\n", data_bytes);
+    printf("  eom        : %s\n", has_eom ? "present (0xFFFFFFFF)" : "missing (EOF reached)");
+    return 0;
+}
+
+int fep_inspect_image(const char *path) {
+    if (!path || path[0] == '\0') {
+        fprintf(stderr, "error: empty image path\n");
+        return 1;
+    }
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        fprintf(stderr, "error: cannot open '%s': %s\n", path, strerror(errno));
+        return 1;
+    }
+
+    if (fseeko(fp, 0, SEEK_END) != 0) {
+        fprintf(stderr, "error: cannot seek '%s': %s\n", path, strerror(errno));
+        fclose(fp);
+        return 1;
+    }
+    off_t sz_off = ftello(fp);
+    if (sz_off < 0) {
+        fprintf(stderr, "error: cannot determine size of '%s'\n", path);
+        fclose(fp);
+        return 1;
+    }
+    uint64_t file_size = (uint64_t)sz_off;
+    if (file_size == 0U) {
+        fprintf(stderr, "error: '%s' is empty (0 bytes)\n", path);
+        fclose(fp);
+        return 1;
+    }
+
+    /* 1. Probe for XL1200 FEPFS ('LABL' LE) or MacIvory FEPFS ('LBAL' BE) */
+    const struct {
+        uint64_t prefix;
+        uint32_t page;
+    } probes[] = {
+        { 0U,              0U },
+        { MACIVORY_PREFIX, MACIVORY_FIRST_LABL },
+        { MACIVORY_PREFIX, 0U },
+        { 0U,              MACIVORY_FIRST_LABL }
+    };
+
+    uint8_t labl_page[FEP_PAGE_BYTES];
+    for (size_t p = 0U; p < sizeof(probes) / sizeof(probes[0]); p++) {
+        uint64_t off = probes[p].prefix + (uint64_t)probes[p].page * (uint64_t)FEP_PAGE_BYTES;
+        if (off + FEP_PAGE_BYTES > file_size) {
+            continue;
+        }
+        if (fseeko(fp, (off_t)off, SEEK_SET) != 0) {
+            continue;
+        }
+        if (fread(labl_page, 1U, FEP_PAGE_BYTES, fp) != FEP_PAGE_BYTES) {
+            continue;
+        }
+
+        bool is_le = (memcmp(labl_page, "LABL", 4U) == 0);
+        bool is_be = (memcmp(labl_page, "LBAL", 4U) == 0);
+        if (!is_le && !is_be) {
+            continue;
+        }
+
+        uint32_t (*r32)(const uint8_t *) = is_be ? read_be32 : read_le32;
+        uint32_t ncylinders = r32(&labl_page[5U * 4U]);
+        uint32_t nheads = r32(&labl_page[6U * 4U]);
+        uint32_t nppt = r32(&labl_page[7U * 4U]);
+        uint64_t total_pages = (uint64_t)ncylinders * (uint64_t)nheads * (uint64_t)nppt;
+        if (ncylinders == 0U || nheads == 0U || nppt == 0U || total_pages < FEP_LABEL_COPIES) {
+            continue;
+        }
+
+        uint32_t root_dir_dpn = r32(&labl_page[48U * 4U]);
+        uint32_t diag_dpn = r32(&labl_page[52U * 4U]);
+        uint32_t fep_dpn = r32(&labl_page[53U * 4U]);
+        uint64_t disk_bytes = total_pages * (uint64_t)FEP_PAGE_BYTES;
+        double mib = (double)disk_bytes / (1024.0 * 1024.0);
+
+        printf("Image: %s\n", path);
+        printf("  format     : %s (%s)\n",
+               is_be ? "MacIvory FEPFS" : "XL1200 FEPFS",
+               is_be ? "LBAL big-endian" : "LABL little-endian");
+        printf("  magic      : %s (offset=0x%" PRIX64 ", first_label_page=%u)\n",
+               is_be ? "LBAL" : "LABL", off, probes[p].page);
+        printf("  geometry   : %u cyl x %u heads x %u ppt\n", ncylinders, nheads, nppt);
+        printf("  total_pages: %" PRIu64 " (%" PRIu64 " bytes, %.2f MiB; file %" PRIu64 " bytes)\n",
+               total_pages, disk_bytes, mib, file_size);
+        printf("  root_dir   : dpn %u\n", root_dir_dpn);
+        printf("  diagnostic : dpn %u\n", diag_dpn);
+        printf("  fep_dpn    : %u (0x%08X) [%s]\n",
+               fep_dpn, fep_dpn, (fep_dpn != 0U) ? "kernel installed" : "no kernel");
+        fclose(fp);
+        return 0;
+    }
+
+    /* 2. Check SIMH .tap by extension or EOM / valid record structure */
+    bool looks_like_tap = has_tap_extension(path);
+    if (!looks_like_tap && file_size >= 4U) {
+        uint8_t hdr4[4];
+        if (fseeko(fp, 0, SEEK_SET) == 0 && fread(hdr4, 1U, 4U, fp) == 4U) {
+            uint32_t first = read_le32(hdr4);
+            if (first == SIMH_TAP_MARK_EOM || first == SIMH_TAP_MARK_ERASE_GAP) {
+                looks_like_tap = true;
+            } else if (first != 0U && (first & ~SIMH_TAP_LEN_MASK) == 0U) {
+                uint64_t padded = (uint64_t)((first + 1U) & ~1U);
+                if (8U + padded <= file_size) {
+                    uint8_t trl4[4];
+                    if (fseeko(fp, (off_t)(4U + padded), SEEK_SET) == 0 &&
+                        fread(trl4, 1U, 4U, fp) == 4U &&
+                        read_le32(trl4) == first) {
+                        looks_like_tap = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (looks_like_tap) {
+        int rc = inspect_simh_tap(fp, path, file_size);
+        fclose(fp);
+        return rc;
+    }
+
+    /* 3. Unformatted / blank 1280B-sector disk image */
+    if (file_size >= FEP_PAGE_BYTES && (file_size % FEP_PAGE_BYTES) == 0U) {
+        uint64_t pages = file_size / (uint64_t)FEP_PAGE_BYTES;
+        double mib = (double)file_size / (1024.0 * 1024.0);
+        printf("Image: %s\n", path);
+        printf("  format     : Blank / unformatted 1280B-sector disk\n");
+        printf("  total_pages: %" PRIu64 " (%" PRIu64 " bytes, %.2f MiB)\n",
+               pages, file_size, mib);
+        fclose(fp);
+        return 0;
+    }
+
+    fprintf(stderr, "error: unrecognized image format (not FEPFS LABL/LBAL, SIMH .tap, or 1280B disk): %s\n",
+            path);
+    fclose(fp);
+    return 1;
+}
+
 #ifndef FEP_CONVERT_NO_MAIN
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage:\n"
             "  %s <input_macivory_fep0.raw> <output_xl1200_fep0.raw>\n"
             "  %s --create-blank <output_blank.raw> --size-mb <N>\n"
-            "  %s --create-fepfs <output_fepfs.raw> --size-mb <N>\n",
-            prog, prog, prog);
+            "  %s --create-fepfs <output_fepfs.raw> --size-mb <N>\n"
+            "  %s --create-tape <output.tap>\n"
+            "  %s --info <image_path>\n",
+            prog, prog, prog, prog, prog);
 }
 
 static bool parse_u64_strict(const char *s, uint64_t *out) {
@@ -551,6 +843,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
         print_usage(argv[0]);
         return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--create-tape") == 0) {
+        return fep_create_blank_tape(argv[2]);
+    }
+    if (argc == 3 && strcmp(argv[1], "--info") == 0) {
+        return fep_inspect_image(argv[2]);
     }
     if (argc == 5 && strcmp(argv[1], "--create-blank") == 0 && strcmp(argv[3], "--size-mb") == 0) {
         uint64_t size_mb = 0U;

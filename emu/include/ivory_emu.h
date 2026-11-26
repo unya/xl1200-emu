@@ -396,6 +396,26 @@ void        sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
 void        sdl_console_poll_events(Xl1200Console *con);
 int         sdl_console_scancode_to_symbolics_key(uint32_t sdl_scancode);
 
+typedef enum Xl1200MediaOp {
+    XL1200_MEDIA_NONE = 0,
+    XL1200_MEDIA_ATTACH_CDROM = 1,
+    XL1200_MEDIA_ATTACH_TAPE_RW = 2,
+    XL1200_MEDIA_ATTACH_TAPE_RO = 3,
+    XL1200_MEDIA_CREATE_TAPE_RW = 4,
+    XL1200_MEDIA_DETACH = 5
+} Xl1200MediaOp;
+
+typedef struct Xl1200UiCallbacks {
+    void *ctx;
+    void (*on_media_request)(void *ctx, Xl1200MediaOp op, uint8_t target_id, const char *path);
+    void (*on_keymap_changed)(void *ctx, uint32_t keymap_id);
+} Xl1200UiCallbacks;
+
+void        sdl_console_set_ui_callbacks(Xl1200Console *con, const Xl1200UiCallbacks *cb);
+void        sdl_console_set_keymap(Xl1200Console *con, uint32_t keymap_id);
+uint32_t    sdl_console_get_keymap(const Xl1200Console *con);
+void        sdl_console_set_media_label(Xl1200Console *con, uint8_t target_id, const char *path_or_null);
+
 IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
                             Xl1200Console *con, const IvoryMem *mem, uint32_t cur_clock_us);
 void        video_rec_maybe_capture(Xl1200VideoRec *rec, Xl1200Console *con,

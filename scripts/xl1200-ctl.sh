@@ -45,6 +45,9 @@ Examples:
   $(basename "$0") reload         # hot-reload libivory_core.so live!
   $(basename "$0") watch vma 0xF80002C3
   $(basename "$0") idle-yield status  # query or toggle hardware-only idle yield (on|off|status)
+  $(basename "$0") keymap status  # show active keyboard mapping profile
+  $(basename "$0") keymap list    # list all supported keyboard mappings
+  $(basename "$0") keymap set sun4 # switch keyboard mapping live
   $(basename "$0") record start /tmp/demo.y4m 15  # start YUV4MPEG2 capture
   $(basename "$0") record status  # show active Y4M recorder status/frames
   $(basename "$0") record stop    # finalize and close Y4M video capture

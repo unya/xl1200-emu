@@ -26,7 +26,8 @@ HEADERS := \
 	include/ivory_hw.h \
 	include/ivory_emu.h \
 	include/ivory_core_api.h \
-	include/ivory_snapshot.h
+	include/ivory_snapshot.h \
+	include/ivory_keymap.h
 
 CORE_SRCS := \
 	$(SRC_DIR)/mem.c \
@@ -48,6 +49,7 @@ SHELL_SRCS := \
 	$(SRC_DIR)/main.c \
 	$(SRC_DIR)/loader.c \
 	$(SRC_DIR)/sdl_console.c \
+	$(SRC_DIR)/keymap.c \
 	$(SRC_DIR)/debug_ctl.c \
 	$(SRC_DIR)/snapshot.c \
 	$(SRC_DIR)/core_loader.c \
@@ -68,6 +70,7 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_merlin \
 	$(BUILD_DIR)/test_eth \
 	$(BUILD_DIR)/test_console \
+	$(BUILD_DIR)/test_keymap \
 	$(BUILD_DIR)/test_fep_convert \
 	$(BUILD_DIR)/test_debug_ctl \
 	$(BUILD_DIR)/test_snapshot_reload
@@ -114,14 +117,17 @@ $(BUILD_DIR)/test_merlin: $(TEST_DIR)/test_merlin.c $(TEST_OBJ_DIR)/merlin.o $(T
 $(BUILD_DIR)/test_eth: $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(OBJ_DIR)/eth_slirp.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(OBJ_DIR)/eth_slirp.o $(LDFLAGS)
 
-$(BUILD_DIR)/test_console: $(TEST_DIR)/test_console.c $(TEST_OBJ_DIR)/console_hw.o $(TEST_OBJ_DIR)/sdl_console.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_console.c $(TEST_OBJ_DIR)/console_hw.o $(TEST_OBJ_DIR)/sdl_console.o $(LDFLAGS)
+$(BUILD_DIR)/test_console: $(TEST_DIR)/test_console.c $(TEST_OBJ_DIR)/console_hw.o $(TEST_OBJ_DIR)/sdl_console.o $(TEST_OBJ_DIR)/keymap.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_console.c $(TEST_OBJ_DIR)/console_hw.o $(TEST_OBJ_DIR)/sdl_console.o $(TEST_OBJ_DIR)/keymap.o $(LDFLAGS)
+
+$(BUILD_DIR)/test_keymap: $(TEST_DIR)/test_keymap.c $(TEST_OBJ_DIR)/keymap.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_keymap.c $(TEST_OBJ_DIR)/keymap.o -lm -pthread
 
 $(BUILD_DIR)/test_fep_convert: $(TEST_DIR)/test_fep_convert.c $(SRC_DIR)/fep_convert.c | $(BUILD_DIR)
 	$(CC) -std=c11 -D_FILE_OFFSET_BITS=64 -D_POSIX_C_SOURCE=200809L -DFEP_CONVERT_NO_MAIN -Wall -Wextra -Werror -O2 -g -o $@ $(TEST_DIR)/test_fep_convert.c $(SRC_DIR)/fep_convert.c
 
-$(BUILD_DIR)/test_debug_ctl: $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o -ldl $(LDFLAGS)
+$(BUILD_DIR)/test_debug_ctl: $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o -ldl $(LDFLAGS)
 
 $(BUILD_DIR)/test_snapshot_reload: $(TEST_DIR)/test_snapshot_reload.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_snapshot_reload.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o -ldl -lm -pthread

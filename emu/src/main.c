@@ -6,6 +6,7 @@
 
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
+#include "ivory_keymap.h"
 #include "ivory_snapshot.h"
 
 #include <ctype.h>
@@ -150,13 +151,26 @@ typedef struct EmuCliConfig {
     bool        has_break;
     uint32_t    break_vma;
     ClockMode   clock_mode;
-    bool        mouse_capture_mode;
-    bool        overscan_trim;
-    bool        idle_yield;
-    bool        mlock_state;
-    const char *record_y4m_path;
-    uint32_t    record_fps;
+    bool          mouse_capture_mode;
+    bool          overscan_trim;
+    bool          idle_yield;
+    bool          mlock_state;
+    IvoryKeymapId keymap_id;
+    bool          list_keymaps;
+    const char   *record_y4m_path;
+    uint32_t      record_fps;
 } EmuCliConfig;
+
+static void print_keymaps_list(void) {
+    printf("Available keyboard mappings (%u profiles):\n", (unsigned)IVORY_KEYMAP_COUNT);
+    for (uint32_t i = 0U; i < (uint32_t)IVORY_KEYMAP_COUNT; i++) {
+        const IvoryKeymapInfo *info = ivory_keymap_info((IvoryKeymapId)i);
+        if (info) {
+            printf("  %-12s [%-4s] %-34s (%s)\n",
+                   info->cli_name, info->badge_tag, info->display_name, info->source_ref);
+        }
+    }
+}
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
@@ -206,6 +220,8 @@ static void print_usage(const char *prog) {
             "  --overscan <trim|full>  Display/capture viewport (default: trim 1084x812; full 1152x896)\n"
             "  --mouse-mode <capture|relative>\n"
             "                          Host pointer mode (default: capture on click; relative uncaptured)\n"
+            "  --keymap <name>         Select host keyboard mapping profile (default: xl1200)\n"
+            "  --list-keymaps          List all supported keyboard mapping profiles and exit\n"
             "  --idle-yield            Enable hardware-only idle yield in realtime mode (default)\n"
             "  --no-idle-yield         Disable idle yield (full-speed spin for throughput benchmarks)\n"
             "  --mlock-state           Lock page-aligned CPU/Mem/Board state structs in RAM via mlock()\n"
@@ -374,12 +390,16 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
     cfg->mouse_capture_mode = true;
     cfg->overscan_trim = true;
     cfg->idle_yield = true;
+    cfg->keymap_id = IVORY_KEYMAP_XL1200;
     *show_help = false;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
             *show_help = true;
+            return true;
+        } else if (strcmp(arg, "--list-keymaps") == 0) {
+            cfg->list_keymaps = true;
             return true;
         } else if (strcmp(arg, "--rom") == 0) {
             if (i + 1 >= argc) {
@@ -646,6 +666,17 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                         mode);
                 return false;
             }
+        } else if (strcmp(arg, "--keymap") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --keymap requires a profile name (use --list-keymaps)\n");
+                return false;
+            }
+            const char *kname = argv[++i];
+            if (!ivory_keymap_parse_name(kname, &cfg->keymap_id)) {
+                fprintf(stderr, "error: unknown --keymap '%s' (use --list-keymaps to list profiles)\n",
+                        kname);
+                return false;
+            }
         } else if (strcmp(arg, "--idle-yield") == 0) {
             cfg->idle_yield = true;
         } else if (strcmp(arg, "--no-idle-yield") == 0) {
@@ -793,7 +824,10 @@ typedef enum HostInputKind {
     HOST_IN_NMI          = 3,
     HOST_IN_RESET        = 4,
     HOST_IN_PAUSE_TOGGLE = 5,
-    HOST_IN_QUIT         = 6
+    HOST_IN_QUIT         = 6,
+    HOST_IN_MEDIA_ATTACH = 7,
+    HOST_IN_MEDIA_DETACH = 8,
+    HOST_IN_KEYMAP_SET   = 9
 } HostInputKind;
 
 typedef struct HostInputEvent {
@@ -802,9 +836,14 @@ typedef struct HostInputEvent {
     int32_t       dx;
     int32_t       dy;
     uint8_t       buttons;
+    uint8_t       target_id;
+    Xl1200MediaOp media_op;
+    uint32_t      keymap_id;
+    char          media_path[512];
 } HostInputEvent;
 
 typedef struct EmuRuntime {
+    EmuCliConfig         *cfg;
     IvoryCpu             *cpu;
     IvoryMem             *mem;
     MerlinBoard          *board;
@@ -991,6 +1030,40 @@ static void main_input_on_mouse(void *ctx, Xl1200Console *con, int32_t dx, int32
     if (mctx->board) {
         mctx->board->dma_service_pending |= 0x01U;
     }
+}
+
+static void main_ui_on_media_request(void *ctx, Xl1200MediaOp op, uint8_t target_id,
+                                     const char *path) {
+    MainInputCtx *mctx = (MainInputCtx *)ctx;
+    if (!mctx || !mctx->rt) {
+        return;
+    }
+    HostInputEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.target_id = target_id;
+    ev.media_op = op;
+    if (op == XL1200_MEDIA_DETACH) {
+        ev.kind = HOST_IN_MEDIA_DETACH;
+    } else {
+        if (!path || path[0] == '\0') {
+            return;
+        }
+        ev.kind = HOST_IN_MEDIA_ATTACH;
+        snprintf(ev.media_path, sizeof(ev.media_path), "%s", path);
+    }
+    host_input_push(mctx->rt, &ev);
+}
+
+static void main_ui_on_keymap_changed(void *ctx, uint32_t keymap_id) {
+    MainInputCtx *mctx = (MainInputCtx *)ctx;
+    if (!mctx || !mctx->rt) {
+        return;
+    }
+    HostInputEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HOST_IN_KEYMAP_SET;
+    ev.keymap_id = keymap_id;
+    host_input_push(mctx->rt, &ev);
 }
 
 typedef struct PuppetContext {
@@ -1682,6 +1755,72 @@ static void *emu_thread_main(void *arg) {
                 atomic_store(&rt->stop_requested, true);
                 board->console.quit_requested = true;
                 break;
+            case HOST_IN_MEDIA_ATTACH: {
+                IvoryStatus mst = IVORY_ERR_INVALID_ARG;
+                const char *op_name = "media";
+                if (ev.media_op == XL1200_MEDIA_ATTACH_CDROM) {
+                    op_name = "CD-ROM";
+                    mst = api->scsi_wd33c93_attach_cdrom(&board->scsi, ev.target_id, ev.media_path);
+                } else if (ev.media_op == XL1200_MEDIA_ATTACH_TAPE_RW) {
+                    op_name = "Tape (RW)";
+                    mst = api->scsi_wd33c93_attach_tape(&board->scsi, ev.target_id,
+                                                        ev.media_path, false);
+                } else if (ev.media_op == XL1200_MEDIA_ATTACH_TAPE_RO) {
+                    op_name = "Tape (RO)";
+                    mst = api->scsi_wd33c93_attach_tape(&board->scsi, ev.target_id,
+                                                        ev.media_path, true);
+                } else if (ev.media_op == XL1200_MEDIA_CREATE_TAPE_RW) {
+                    op_name = "New Blank Tape (RW)";
+                    FILE *tfp = fopen(ev.media_path, "wb");
+                    if (!tfp) {
+                        fprintf(stderr, "[UI] Failed to create blank tape '%s': %s\n",
+                                ev.media_path, strerror(errno));
+                        mst = IVORY_ERR_IO;
+                    } else {
+                        static const uint8_t eom[4] = { 0xFFU, 0xFFU, 0xFFU, 0xFFU };
+                        bool wrote_ok = (fwrite(eom, 1U, sizeof(eom), tfp) == sizeof(eom));
+                        if (fclose(tfp) != 0) {
+                            wrote_ok = false;
+                        }
+                        if (!wrote_ok) {
+                            fprintf(stderr, "[UI] Failed to write SIMH EOM marker to '%s'\n",
+                                    ev.media_path);
+                            mst = IVORY_ERR_IO;
+                        } else {
+                            mst = api->scsi_wd33c93_attach_tape(&board->scsi, ev.target_id,
+                                                                ev.media_path, false);
+                        }
+                    }
+                }
+                if (mst == IVORY_OK) {
+                    sdl_console_set_media_label(&board->console, ev.target_id, ev.media_path);
+                    fprintf(stderr, "[UI] Attached %s on SCSI target %u: %s\n",
+                            op_name, (unsigned)ev.target_id, ev.media_path);
+                } else {
+                    fprintf(stderr, "[UI] Failed to attach %s on SCSI target %u '%s' (status %d: %s)\n",
+                            op_name, (unsigned)ev.target_id, ev.media_path,
+                            (int)mst, debug_ctl_status_name(mst));
+                }
+                break;
+            }
+            case HOST_IN_MEDIA_DETACH:
+                if (api->scsi_wd33c93_detach_target) {
+                    api->scsi_wd33c93_detach_target(&board->scsi, ev.target_id);
+                }
+                sdl_console_set_media_label(&board->console, ev.target_id, NULL);
+                fprintf(stderr, "[UI] Ejected SCSI target %u\n", (unsigned)ev.target_id);
+                break;
+            case HOST_IN_KEYMAP_SET: {
+                if (rt->cfg && ev.keymap_id < (uint32_t)IVORY_KEYMAP_COUNT) {
+                    rt->cfg->keymap_id = (IvoryKeymapId)ev.keymap_id;
+                }
+                const IvoryKeymapInfo *kinfo = ivory_keymap_info((IvoryKeymapId)ev.keymap_id);
+                fprintf(stderr, "[UI] Keyboard mapping -> %s [%s] (%s)\n",
+                        kinfo ? kinfo->cli_name : "unknown",
+                        kinfo ? kinfo->badge_tag : "?",
+                        kinfo ? kinfo->display_name : "unknown");
+                break;
+            }
             }
         }
 
@@ -1942,6 +2081,10 @@ int main(int argc, char **argv) {
         print_usage(argv[0]);
         return 0;
     }
+    if (cfg.list_keymaps) {
+        print_keymaps_list();
+        return 0;
+    }
 
     if (!cfg.rom_path && !cfg.kernel_path && !cfg.load_snap_path) {
         fprintf(stderr, "error: specify at least --rom, --kernel, or --load\n");
@@ -2043,6 +2186,7 @@ int main(int argc, char **argv) {
 
     api->merlin_init(board, cfg.headless);
     main_apply_overscan_config(&board->console, cfg.overscan_trim);
+    sdl_console_set_keymap(&board->console, (uint32_t)cfg.keymap_id);
     board->console.input_sink.ctx = &input_ctx;
     board->console.input_sink.on_key = main_input_on_key;
     board->console.input_sink.on_mouse = main_input_on_mouse;
@@ -2127,6 +2271,7 @@ int main(int argc, char **argv) {
             exit_code = 1;
             goto cleanup;
         }
+        sdl_console_set_media_label(&board->console, DEFAULT_CDROM_SCSI_ID, cfg.cdrom_path);
     }
 
     for (size_t i = 0U; i < cfg.num_scsi_devs; i++) {
@@ -2151,6 +2296,9 @@ int main(int argc, char **argv) {
                     (unsigned)sp->target_id, sp->path, (int)st, debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
+        }
+        if (sp->kind == SCSI_DEV_CDROM || sp->kind == SCSI_DEV_TAPE) {
+            sdl_console_set_media_label(&board->console, sp->target_id, sp->path);
         }
     }
 
@@ -2262,6 +2410,7 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         sdl_opened = true;
+        sdl_console_set_keymap(&board->console, (uint32_t)cfg.keymap_id);
     }
 
     IvoryStatus run_status = IVORY_OK;
@@ -2344,6 +2493,7 @@ int main(int argc, char **argv) {
             /* Threaded continuous execution: main=SDL/wait, emu_thread=CPU, dbg_thread=IPC */
             EmuRuntime rt;
             memset(&rt, 0, sizeof(rt));
+            rt.cfg = &cfg;
             rt.cpu = cpu;
             rt.mem = mem;
             rt.board = board;
@@ -2386,6 +2536,14 @@ int main(int argc, char **argv) {
             }
 
             input_ctx.rt = &rt;
+            if (sdl_opened) {
+                Xl1200UiCallbacks ui_cb;
+                memset(&ui_cb, 0, sizeof(ui_cb));
+                ui_cb.ctx = &input_ctx;
+                ui_cb.on_media_request = main_ui_on_media_request;
+                ui_cb.on_keymap_changed = main_ui_on_keymap_changed;
+                sdl_console_set_ui_callbacks(&board->console, &ui_cb);
+            }
             g_signal_main_wake_fd = rt.main_stop_pipe[1];
             g_signal_dbg_wake_fd = rt.dbg_wake_pipe[1];
 
@@ -2458,6 +2616,9 @@ int main(int argc, char **argv) {
 
             g_signal_main_wake_fd = -1;
             g_signal_dbg_wake_fd = -1;
+            if (sdl_opened) {
+                sdl_console_set_ui_callbacks(&board->console, NULL);
+            }
             input_ctx.rt = NULL;
             pthread_cond_destroy(&rt.wake_cv);
             pthread_mutex_destroy(&rt.input_mu);

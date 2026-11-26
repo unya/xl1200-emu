@@ -57,6 +57,7 @@ Launcher options:
   --net-cidr <cidr>  Virtual IPv4 subnet for --net user (default: 10.0.2.0/24)
   --hostfwd <spec>   Forward host port with --net user: <tcp|udp>:[haddr]:<hp>-[gaddr]:<gp> (repeatable)
   --mac <addr>       Set 48-bit Ethernet MAC (xx:xx:xx:xx:xx:xx)
+  --keymap <name>    Select host keyboard mapping profile (default: xl1200)
   --rebuild          Force rebuild of ivory-xl1200 and ivory-fep-convert
   -h, --help         Show this help and equivalent raw commands
 
@@ -88,6 +89,7 @@ EOF
 }
 
 SIZE_MB="256"
+SIZE_MB_SET=0
 INSTALL_MODE=0
 RECREATE=0
 MODE=""
@@ -101,6 +103,7 @@ NET_MODE="none"
 NET_CIDR=""
 HOSTFWDS=()
 ETH_MAC=""
+KEYMAP=""
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -118,12 +121,22 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --size-mb)
-            if [[ $# -lt 2 ]]; then
+            if [[ $# -lt 2 || -z "$2" ]]; then
                 echo "error: --size-mb requires an integer argument" >&2
                 exit 1
             fi
             SIZE_MB="$2"
+            SIZE_MB_SET=1
             shift 2
+            ;;
+        --size-mb=*)
+            SIZE_MB="${1#--size-mb=}"
+            if [[ -z "${SIZE_MB}" ]]; then
+                echo "error: --size-mb requires an integer argument" >&2
+                exit 1
+            fi
+            SIZE_MB_SET=1
+            shift
             ;;
         --persist)
             if (( MODE_SET != 0 )); then
@@ -161,34 +174,77 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --extra-disk)
-            [[ $# -ge 2 ]] || { echo "error: --extra-disk requires <id>:<path>[:ro|:rw|:overlay]" >&2; exit 1; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --extra-disk requires <id>:<path>[:ro|:rw|:overlay]" >&2; exit 1; }
             EXTRA_DISKS+=("$2")
             shift 2
             ;;
+        --extra-disk=*)
+            val="${1#--extra-disk=}"
+            [[ -n "${val}" ]] || { echo "error: --extra-disk requires <id>:<path>[:ro|:rw|:overlay]" >&2; exit 1; }
+            EXTRA_DISKS+=("${val}")
+            shift
+            ;;
         --tape)
-            [[ $# -ge 2 ]] || { echo "error: --tape requires <id>:<path>[:ro|:rw]" >&2; exit 1; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --tape requires <id>:<path>[:ro|:rw]" >&2; exit 1; }
             TAPES+=("$2")
             shift 2
             ;;
+        --tape=*)
+            val="${1#--tape=}"
+            [[ -n "${val}" ]] || { echo "error: --tape requires <id>:<path>[:ro|:rw]" >&2; exit 1; }
+            TAPES+=("${val}")
+            shift
+            ;;
         --net)
-            [[ $# -ge 2 ]] || { echo "error: --net requires user|tap:<if>|veth:<if>|none" >&2; exit 1; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --net requires user|tap:<if>|veth:<if>|none" >&2; exit 1; }
             NET_MODE="$2"
             shift 2
             ;;
+        --net=*)
+            NET_MODE="${1#--net=}"
+            [[ -n "${NET_MODE}" ]] || { echo "error: --net requires user|tap:<if>|veth:<if>|none" >&2; exit 1; }
+            shift
+            ;;
         --net-cidr)
-            [[ $# -ge 2 ]] || { echo "error: --net-cidr requires an IPv4 CIDR" >&2; exit 1; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --net-cidr requires an IPv4 CIDR" >&2; exit 1; }
             NET_CIDR="$2"
             shift 2
             ;;
+        --net-cidr=*)
+            NET_CIDR="${1#--net-cidr=}"
+            [[ -n "${NET_CIDR}" ]] || { echo "error: --net-cidr requires an IPv4 CIDR" >&2; exit 1; }
+            shift
+            ;;
         --hostfwd)
-            [[ $# -ge 2 ]] || { echo "error: --hostfwd requires a forwarding spec" >&2; exit 1; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --hostfwd requires a forwarding spec" >&2; exit 1; }
             HOSTFWDS+=("$2")
             shift 2
             ;;
+        --hostfwd=*)
+            val="${1#--hostfwd=}"
+            [[ -n "${val}" ]] || { echo "error: --hostfwd requires a forwarding spec" >&2; exit 1; }
+            HOSTFWDS+=("${val}")
+            shift
+            ;;
         --mac)
-            [[ $# -ge 2 ]] || { echo "error: --mac requires xx:xx:xx:xx:xx:xx" >&2; exit 1; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --mac requires xx:xx:xx:xx:xx:xx" >&2; exit 1; }
             ETH_MAC="$2"
             shift 2
+            ;;
+        --mac=*)
+            ETH_MAC="${1#--mac=}"
+            [[ -n "${ETH_MAC}" ]] || { echo "error: --mac requires xx:xx:xx:xx:xx:xx" >&2; exit 1; }
+            shift
+            ;;
+        --keymap)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --keymap requires a keymap profile name" >&2; exit 1; }
+            KEYMAP="$2"
+            shift 2
+            ;;
+        --keymap=*)
+            KEYMAP="${1#--keymap=}"
+            [[ -n "${KEYMAP}" ]] || { echo "error: --keymap requires a keymap profile name" >&2; exit 1; }
+            shift
             ;;
         --rebuild)
             REBUILD=1
@@ -207,6 +263,23 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ ! "${SIZE_MB}" =~ ^[0-9]+$ ]] || (( 10#${SIZE_MB} < 1 || 10#${SIZE_MB} > 16384 )); then
+    echo "error: --size-mb must be a decimal integer in 1..16384 (got '${SIZE_MB}')" >&2
+    exit 1
+fi
+SIZE_MB=$((10#${SIZE_MB}))
+
+if (( SIZE_MB_SET == 1 && RECREATE == 0 )) && [[ -f "${DISK_PATH}" ]]; then
+    cur_bytes="$(stat -c%s "${DISK_PATH}")"
+    cur_mib=$(( (cur_bytes + 524288) / 1048576 ))
+    echo "error: --size-mb ${SIZE_MB} cannot be applied because '${DISK_PATH}' already exists (${cur_mib} MiB / ${cur_bytes} bytes)." >&2
+    echo "hints:" >&2
+    echo "  - Recreate and erase existing disk:  $0 --recreate --size-mb ${SIZE_MB}" >&2
+    echo "  - Create a new disk at another path: XL1200_DISK=/path/to/new.raw $0 --size-mb ${SIZE_MB}" >&2
+    echo "  - Create an additional extra disk:   ./scripts/xl1200-disk.sh create extra --size-mb ${SIZE_MB}" >&2
+    exit 1
+fi
 
 if (( INSTALL_MODE == 1 )) && [[ "${MODE}" == "ro" || "${MODE}" == "overlay-persist" ]]; then
     echo "error: --install cannot be combined with --ro or --persist (requires writable disk)" >&2
@@ -321,6 +394,9 @@ esac
 if [[ -n "${ETH_MAC}" ]]; then
     CMD+=(--eth-mac "${ETH_MAC}")
 fi
+if [[ -n "${KEYMAP}" ]]; then
+    CMD+=(--keymap "${KEYMAP}")
+fi
 
 if (( ${#EXTRA_ARGS[@]} > 0 )); then
     CMD+=("${EXTRA_ARGS[@]}")
@@ -341,6 +417,9 @@ for tp in "${TAPES[@]}"; do
 done
 if [[ "${NET_MODE}" != "none" && -n "${NET_MODE}" ]]; then
     echo "  Net   : ${NET_MODE}${NET_CIDR:+ (${NET_CIDR})}${ETH_MAC:+ mac=${ETH_MAC}}"
+fi
+if [[ -n "${KEYMAP}" ]]; then
+    echo "  Keymap: ${KEYMAP}"
 fi
 echo "  Debug : ./scripts/xl1200-ctl.sh (live inspect/pause/sample/puppet while running)"
 if (( INSTALL_MODE == 1 )); then

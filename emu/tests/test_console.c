@@ -3,6 +3,7 @@
  */
 
 #include "ivory_emu.h"
+#include "ivory_keymap.h"
 
 #include <SDL3/SDL_scancode.h>
 #include <assert.h>
@@ -10,6 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+_Static_assert(sizeof(MerlinBoard) == 278528U, "MerlinBoard ABI size must stay 278528U");
+
+extern void sdl_console_set_popover_for_test(int menu, int hover_row);
+extern int32_t sdl_console_last_right_badge_left_x(void);
 
 static uint8_t polled_duscc_read(Xl1200Console *con, uint8_t reg) {
     console_hw_write(con, MERLIN_DUSCC_READ_PMA + (uint32_t)reg, 0U);
@@ -1005,6 +1011,211 @@ static void test_sdl_keyboard_completeness(void) {
     printf("PASS: test_sdl_keyboard_completeness (88/88 SLB keys reachable)\n");
 }
 
+static uint32_t count_color_in_rect(const uint32_t *fb, uint32_t w,
+                                    uint32_t x0, uint32_t y0,
+                                    uint32_t x1, uint32_t y1,
+                                    uint32_t argb) {
+    uint32_t n = 0U;
+    for (uint32_t y = y0; y < y1; y++) {
+        for (uint32_t x = x0; x < x1; x++) {
+            if (fb[(size_t)y * (size_t)w + (size_t)x] == argb) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+static void write_argb_ppm(const char *path, const uint32_t *fb, uint32_t w, uint32_t h) {
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "P6\n%u %u\n255\n", w, h);
+    uint8_t *row = (uint8_t *)malloc((size_t)w * 3U);
+    assert(row != NULL);
+    for (uint32_t y = 0U; y < h; y++) {
+        for (uint32_t x = 0U; x < w; x++) {
+            uint32_t px = fb[(size_t)y * (size_t)w + (size_t)x];
+            row[(size_t)x * 3U + 0U] = (uint8_t)((px >> 16) & 0xFFU);
+            row[(size_t)x * 3U + 1U] = (uint8_t)((px >> 8) & 0xFFU);
+            row[(size_t)x * 3U + 2U] = (uint8_t)(px & 0xFFU);
+        }
+        assert(fwrite(row, 1U, (size_t)w * 3U, fp) == (size_t)w * 3U);
+    }
+    free(row);
+    fclose(fp);
+}
+
+static void dummy_media_cb(void *ctx, Xl1200MediaOp op, uint8_t target_id, const char *path) {
+    (void)ctx;
+    (void)op;
+    (void)target_id;
+    (void)path;
+}
+
+static void dummy_keymap_cb(void *ctx, uint32_t profile_id) {
+    (void)ctx;
+    (void)profile_id;
+}
+
+static void test_keymap_ui_badges_and_popovers(void) {
+    MerlinBoard board;
+    memset(&board, 0, sizeof(board));
+    console_hw_init(&board.console, true);
+
+    /* 1. Keymap API + UI callbacks + media labels work cleanly headless. */
+    assert(sdl_console_get_keymap(&board.console) == (uint32_t)IVORY_KEYMAP_XL1200);
+    sdl_console_set_keymap(&board.console, (uint32_t)IVORY_KEYMAP_SUN_TYPE4);
+    assert(sdl_console_get_keymap(&board.console) == (uint32_t)IVORY_KEYMAP_SUN_TYPE4);
+    /* Invalid profile ID is safely ignored. */
+    sdl_console_set_keymap(&board.console, 999U);
+    assert(sdl_console_get_keymap(&board.console) == (uint32_t)IVORY_KEYMAP_SUN_TYPE4);
+    sdl_console_set_keymap(&board.console, (uint32_t)IVORY_KEYMAP_NXP_DEFAULT);
+    assert(sdl_console_get_keymap(&board.console) == (uint32_t)IVORY_KEYMAP_NXP_DEFAULT);
+    sdl_console_set_keymap(&board.console, (uint32_t)IVORY_KEYMAP_SUN_TYPE4);
+
+    Xl1200UiCallbacks ui_cb = {
+        .ctx = &board,
+        .on_media_request = dummy_media_cb,
+        .on_keymap_changed = dummy_keymap_cb,
+    };
+    sdl_console_set_ui_callbacks(&board.console, &ui_cb);
+    sdl_console_set_media_label(&board.console, 4U, "/images/genera-8-3-dist.iso");
+    sdl_console_set_media_label(&board.console, 5U, "/images/backup-tape.tap");
+
+    IvoryMem mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.vram_words = IVORY_EMU_VRAM_WORDS;
+    mem.vram = (IvoryWord *)calloc(mem.vram_words, sizeof(IvoryWord));
+    mem.board = &board;
+    assert(mem.vram != NULL);
+
+    /* Populate a subtle monochrome desktop frame inside trimmed VRAM (34..1117, 34..845). */
+    for (uint32_t y = 34U; y < 846U; y++) {
+        uint32_t row_base = y * 64U;
+        if (y == 34U || y == 35U || y == 58U || y == 812U || y == 844U || y == 845U) {
+            for (uint32_t widx = 1U; widx < 35U; widx++) {
+                mem.vram[row_base + widx] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xFFFFFFFF));
+            }
+        } else if (y > 35U && y < 58U) {
+            for (uint32_t widx = 2U; widx < 34U; widx++) {
+                mem.vram[row_base + widx] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+                                                            (y & 1U) ? UINT32_C(0xAAAAAAAA) : UINT32_C(0x55555555));
+            }
+        } else if ((y % 18U) == 0U && y > 80U && y < 780U) {
+            for (uint32_t widx = 3U; widx < 20U; widx++) {
+                mem.vram[row_base + widx] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x3C7E663C));
+            }
+        }
+    }
+
+    const uint32_t tw = XL1200_OVERSCAN_TRIM_W;
+    const uint32_t th_vram = XL1200_OVERSCAN_TRIM_H;
+    const uint32_t th_total = th_vram + XL1200_STATUS_BAR_HEIGHT;
+    uint32_t *fb_bare = (uint32_t *)calloc((size_t)tw * (size_t)th_total, sizeof(uint32_t));
+    uint32_t *fb_pop  = (uint32_t *)calloc((size_t)tw * (size_t)th_total, sizeof(uint32_t));
+    assert(fb_bare != NULL && fb_pop != NULL);
+
+    /* 2. Worst-case 1084x840 badge non-overlap check:
+     *    PAUSED + LED:0xF + NET:USR + TAPE + CD:- + DISK:OVL + KM:SUN4 */
+    board.console.overscan_trim = true;
+    board.console.status_bar_enabled = true;
+    board.console.cpu_paused = true;
+    board.console.cpu_halted = false;
+    board.console.mouse_captured = false;
+    board.leds = 0x0FU;
+    board.eth.backend = ETH_BACKEND_USER;
+    board.scsi.targets[0].attached = true;
+    board.scsi.targets[0].kind = SCSI_DEV_DISK;
+    board.scsi.targets[0].overlay_enabled = true;
+    board.scsi.targets[4].attached = false;
+    board.scsi.targets[5].attached = true;
+    board.scsi.targets[5].kind = SCSI_DEV_TAPE;
+
+    sdl_console_set_popover_for_test(0, -1);
+    sdl_console_compose_frame(&board.console, &mem, fb_bare, tw, th_total);
+    int32_t left_case1 = sdl_console_last_right_badge_left_x();
+    assert(left_case1 >= 774); /* Strictly clear of OFF button end at x=772 */
+
+    /* Worst-case #2: CAP + PAUSED + LED:0xF + NET:USR + TAPE + CD + 7xDISK + KM:SUN4 */
+    board.console.mouse_captured = true;
+    for (int t = 0; t < 7; t++) {
+        if (t == 4) {
+            board.scsi.targets[t].attached = true;
+            board.scsi.targets[t].kind = SCSI_DEV_CDROM;
+        } else if (t == 5) {
+            board.scsi.targets[t].attached = true;
+            board.scsi.targets[t].kind = SCSI_DEV_TAPE;
+        } else {
+            board.scsi.targets[t].attached = true;
+            board.scsi.targets[t].kind = SCSI_DEV_DISK;
+        }
+    }
+    sdl_console_compose_frame(&board.console, &mem, fb_bare, tw, th_total);
+    int32_t left_case2 = sdl_console_last_right_badge_left_x();
+    assert(left_case2 >= 774); /* Still strictly clear of OFF button end at x=772! */
+
+    /* Restore realistic single-disk + CD + TAPE state for popover tests. */
+    for (int t = 1; t < 7; t++) {
+        if (t != 4 && t != 5) {
+            board.scsi.targets[t].attached = false;
+        }
+    }
+    board.console.cpu_paused = false;
+    board.console.mouse_captured = false;
+    sdl_console_set_keymap(&board.console, (uint32_t)IVORY_KEYMAP_XL1200);
+    sdl_console_compose_frame(&board.console, &mem, fb_bare, tw, th_total);
+
+    /* 3. Popover rendering: MENU_KEYMAP (3), MENU_CDROM (1), MENU_TAPE (2). */
+    const uint32_t POP_BG     = UINT32_C(0xFF1E232B);
+    const uint32_t POP_HDR    = UINT32_C(0xFF14181F);
+    const uint32_t POP_HOVER  = UINT32_C(0xFF2D3748);
+    const uint32_t POP_ACTIVE = UINT32_C(0xFF818CF8);
+
+    /* MENU_KEYMAP (menu=3, hover=2) */
+    sdl_console_set_popover_for_test(3, 2);
+    sdl_console_compose_frame(&board.console, &mem, fb_pop, tw, th_total);
+    assert(memcmp(fb_bare, fb_pop, (size_t)tw * (size_t)th_total * sizeof(uint32_t)) != 0);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_BG) > 20000U);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_HDR) > 3000U);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_HOVER) > 3000U);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_ACTIVE) > 80U);
+
+    const char *dump_path = getenv("XL1200_DUMP_POPOVER_PPM");
+    if (dump_path && dump_path[0] != '\0') {
+        write_argb_ppm(dump_path, fb_pop, tw, th_total);
+    }
+
+    /* MENU_CDROM (menu=1, hover=0) */
+    sdl_console_set_popover_for_test(1, 0);
+    sdl_console_compose_frame(&board.console, &mem, fb_pop, tw, th_total);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_BG) > 4000U);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_HDR) > 2000U);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_HOVER) > 2000U);
+
+    /* MENU_TAPE (menu=2, hover=1) */
+    sdl_console_set_popover_for_test(2, 1);
+    sdl_console_compose_frame(&board.console, &mem, fb_pop, tw, th_total);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_BG) > 6000U);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_HDR) > 2000U);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_HOVER) > 2000U);
+
+    /* Dismissing popover restores exact bare frame. */
+    sdl_console_set_popover_for_test(0, -1);
+    sdl_console_compose_frame(&board.console, &mem, fb_pop, tw, th_total);
+    assert(memcmp(fb_bare, fb_pop, (size_t)tw * (size_t)th_total * sizeof(uint32_t)) == 0);
+
+    /* Clean up media labels and callbacks. */
+    sdl_console_set_media_label(&board.console, 4U, NULL);
+    sdl_console_set_media_label(&board.console, 5U, NULL);
+    sdl_console_set_ui_callbacks(&board.console, NULL);
+
+    free(fb_bare);
+    free(fb_pop);
+    free(mem.vram);
+    printf("PASS: test_keymap_ui_badges_and_popovers (worst-case badge left_x=%d/%d >= 774)\n",
+           left_case1, left_case2);
+}
+
 int main(void) {
     test_duscc_polled_rw_and_channels();
     test_dmac_8237_latching();
@@ -1016,6 +1227,7 @@ int main(void) {
     test_duscc_ch_b_dmac_ch23_loopback_and_irqs();
     test_video_rec_y4m();
     test_sdl_keyboard_completeness();
+    test_keymap_ui_badges_and_popovers();
     printf("ALL CONSOLE TESTS PASSED\n");
     return 0;
 }

@@ -10,6 +10,7 @@
 
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
+#include "ivory_keymap.h"
 #include "ivory_snapshot.h"
 
 #include <ctype.h>
@@ -1487,6 +1488,7 @@ static bool handle_cmd_scsi(int fd, DebugCtlServer *srv, MerlinBoard *board, con
             return send_fmt(fd, "ERR scsi_wd33c93_detach_target unavailable in core\n");
         }
         api->scsi_wd33c93_detach_target(&board->scsi, (uint8_t)tid);
+        sdl_console_set_media_label(&board->console, (uint8_t)tid, NULL);
         return send_fmt(fd, "OK scsi detach target=%u\n", (unsigned)tid);
     }
 
@@ -1531,12 +1533,66 @@ static bool handle_cmd_scsi(int fd, DebugCtlServer *srv, MerlinBoard *board, con
             return send_fmt(fd, "ERR scsi attach target=%u status=%d (%s)\n",
                             (unsigned)tid, (int)st, debug_ctl_status_name(st));
         }
+        if (strcmp(skind, "cdrom") == 0 || strcmp(skind, "tape") == 0) {
+            sdl_console_set_media_label(&board->console, (uint8_t)tid, spath);
+        }
         return send_fmt(fd, "OK scsi attach target=%u kind=%s blk=%u size=%" PRIu64 "\n",
                         (unsigned)tid, scsi_kind_name(&board->scsi.targets[tid]),
                         board->scsi.targets[tid].block_size, board->scsi.targets[tid].size_bytes);
     }
 
     return send_fmt(fd, "ERR unknown scsi subcommand '%s'\n", sub);
+}
+
+static bool handle_cmd_keymap(int fd, MerlinBoard *board, const char *rest) {
+    char sub[32] = {0};
+    const char *p = rest;
+    size_t slen = 0U;
+    while (*p != '\0' && !isspace((unsigned char)*p) && slen + 1U < sizeof(sub)) {
+        sub[slen++] = *p++;
+    }
+    while (*p != '\0' && isspace((unsigned char)*p)) {
+        p++;
+    }
+
+    if (sub[0] == '\0' || strcmp(sub, "status") == 0) {
+        IvoryKeymapId cur = (IvoryKeymapId)sdl_console_get_keymap(&board->console);
+        const IvoryKeymapInfo *info = ivory_keymap_info(cur);
+        return send_fmt(fd, "OK keymap id=%s tag=%s name=%s\n",
+                        info ? info->cli_name : "unknown",
+                        info ? info->badge_tag : "?",
+                        info ? info->display_name : "unknown");
+    }
+
+    if (strcmp(sub, "list") == 0) {
+        for (uint32_t i = 0U; i < (uint32_t)IVORY_KEYMAP_COUNT; i++) {
+            const IvoryKeymapInfo *info = ivory_keymap_info((IvoryKeymapId)i);
+            if (info && !send_fmt(fd, "  %-12s [%-4s] %s\n",
+                                  info->cli_name, info->badge_tag, info->display_name)) {
+                return false;
+            }
+        }
+        return send_fmt(fd, "OK keymap count=%u\n", (unsigned)IVORY_KEYMAP_COUNT);
+    }
+
+    if (strcmp(sub, "set") == 0) {
+        char kname[64] = {0};
+        size_t klen = 0U;
+        while (*p != '\0' && !isspace((unsigned char)*p) && klen + 1U < sizeof(kname)) {
+            kname[klen++] = *p++;
+        }
+        IvoryKeymapId kid = IVORY_KEYMAP_XL1200;
+        if (kname[0] == '\0' || !ivory_keymap_parse_name(kname, &kid)) {
+            return send_fmt(fd, "ERR unknown keymap '%s'\n", kname);
+        }
+        sdl_console_set_keymap(&board->console, (uint32_t)kid);
+        const IvoryKeymapInfo *info = ivory_keymap_info(kid);
+        return send_fmt(fd, "OK keymap id=%s tag=%s\n",
+                        info ? info->cli_name : "unknown",
+                        info ? info->badge_tag : "?");
+    }
+
+    return send_fmt(fd, "ERR keymap expected status|list|set <name>\n");
 }
 
 /* ========================================================================== *
@@ -1575,6 +1631,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
             "  trace on | off              - toggle instruction trace\n"
             "  clock [realtime|deterministic] - query or switch timer pacing mode\n"
             "  idle-yield [on|off|status]  - query or toggle hardware-only idle yield\n"
+            "  keymap [status|list|set <name>] - query, list, or switch host keyboard mapping\n"
             "  regs                        - dump full Ivory CPU register state\n"
             "  bt [max_frames]             - non-destructive stack frame backtrace\n"
             "  sample [N]                  - run N steps (default 20000) and show top-16 hot PCs\n"
@@ -2295,6 +2352,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
 
     if (strcmp(line, "scsi") == 0) {
         return handle_cmd_scsi(fd, srv, board, rest);
+    }
+
+    if (strcmp(line, "keymap") == 0) {
+        return handle_cmd_keymap(fd, board, rest);
     }
 
     if (strcmp(line, "quit") == 0) {

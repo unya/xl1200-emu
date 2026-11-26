@@ -11,6 +11,8 @@
 extern int fep_create_blank_disk(const char *out_path, uint64_t size_mb);
 extern int fep_create_initial_fepfs(const char *out_path, uint64_t size_mb);
 extern int fep_convert_macivory_to_xl1200(const char *in_path, const char *out_path);
+extern int fep_create_blank_tape(const char *out_path);
+extern int fep_inspect_image(const char *path);
 
 #define PAGE_BYTES 1280U
 
@@ -80,6 +82,8 @@ static void test_macivory_conversion(void) {
     free(in_buf);
 
     assert(fep_convert_macivory_to_xl1200(in_path, out_path) == 0);
+    assert(fep_inspect_image(in_path) == 0);
+    assert(fep_inspect_image(out_path) == 0);
 
     FILE *out = fopen(out_path, "rb");
     assert(out != NULL);
@@ -226,11 +230,94 @@ static void test_create_initial_fepfs(void) {
     printf("PASS: test_create_initial_fepfs\n");
 }
 
+static void test_create_blank_tape_and_info(void) {
+    const char *tap_path = "/tmp/test_fep_blank.tap";
+    const char *rec_tap_path = "/tmp/test_fep_records.tap";
+    const char *bad_tap_path = "/tmp/test_fep_bad.tap";
+
+    assert(fep_create_blank_tape(tap_path) == 0);
+    FILE *fp = fopen(tap_path, "rb");
+    assert(fp != NULL);
+    assert(fseeko(fp, 0, SEEK_END) == 0);
+    assert(ftello(fp) == 4);
+    rewind(fp);
+    uint8_t eom[4] = {0};
+    assert(fread(eom, 1U, 4U, fp) == 4U);
+    assert(read_le32(eom) == 0xFFFFFFFFU);
+    assert(fclose(fp) == 0);
+
+    assert(fep_inspect_image(tap_path) == 0);
+
+    /* Multi-record SIMH .tap: odd-length record (5 -> padded 6), filemark, even record (4), EOM */
+    fp = fopen(rec_tap_path, "wb");
+    assert(fp != NULL);
+    uint8_t rec1[4U + 6U + 4U] = {
+        5U, 0U, 0U, 0U,
+        'H', 'E', 'L', 'L', 'O', 0U,
+        5U, 0U, 0U, 0U
+    };
+    uint8_t eof_mark[4] = {0U, 0U, 0U, 0U};
+    uint8_t rec2[4U + 4U + 4U] = {
+        4U, 0U, 0U, 0U,
+        'T', 'E', 'S', 'T',
+        4U, 0U, 0U, 0U
+    };
+    uint8_t eom_mark[4] = {0xFFU, 0xFFU, 0xFFU, 0xFFU};
+    assert(fwrite(rec1, 1U, sizeof(rec1), fp) == sizeof(rec1));
+    assert(fwrite(eof_mark, 1U, sizeof(eof_mark), fp) == sizeof(eof_mark));
+    assert(fwrite(rec2, 1U, sizeof(rec2), fp) == sizeof(rec2));
+    assert(fwrite(eom_mark, 1U, sizeof(eom_mark), fp) == sizeof(eom_mark));
+    assert(fclose(fp) == 0);
+    assert(fep_inspect_image(rec_tap_path) == 0);
+
+    /* Truncated .tap must fail inspection */
+    fp = fopen(bad_tap_path, "wb");
+    assert(fp != NULL);
+    uint8_t bad_hdr[4] = {16U, 0U, 0U, 0U};
+    assert(fwrite(bad_hdr, 1U, sizeof(bad_hdr), fp) == sizeof(bad_hdr));
+    assert(fclose(fp) == 0);
+    assert(fep_inspect_image(bad_tap_path) != 0);
+
+    (void)remove(tap_path);
+    (void)remove(rec_tap_path);
+    (void)remove(bad_tap_path);
+    printf("PASS: test_create_blank_tape_and_info\n");
+}
+
+static void test_8gb_sparse_fepfs_and_info(void) {
+    const char *path = "/tmp/test_fep_8192mb.raw";
+    assert(fep_create_initial_fepfs(path, 8192U) == 0);
+
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    assert(fseeko(fp, 0, SEEK_END) == 0);
+    off_t sz = ftello(fp);
+    const uint64_t expected_pages = UINT64_C(6710880);
+    assert(sz == (off_t)(expected_pages * (uint64_t)PAGE_BYTES));
+
+    rewind(fp);
+    uint8_t blk[PAGE_BYTES];
+    assert(fread(blk, 1U, PAGE_BYTES, fp) == PAGE_BYTES);
+    assert(memcmp(blk, "LABL", 4U) == 0);
+    uint64_t geom_pages = (uint64_t)read_le32(blk + 5U * 4U) *
+                          (uint64_t)read_le32(blk + 6U * 4U) *
+                          (uint64_t)read_le32(blk + 7U * 4U);
+    assert(geom_pages == expected_pages);
+    assert(read_le32(blk + 53U * 4U) == 0U);
+    assert(fclose(fp) == 0);
+
+    assert(fep_inspect_image(path) == 0);
+    (void)remove(path);
+    printf("PASS: test_8gb_sparse_fepfs_and_info\n");
+}
+
 static void test_error_cases(void) {
     assert(fep_convert_macivory_to_xl1200("/tmp/same.raw", "/tmp/same.raw") != 0);
     assert(fep_create_blank_disk("/tmp/bad.raw", 0U) != 0);
     assert(fep_create_initial_fepfs("/tmp/bad.raw", 0U) != 0);
     assert(fep_convert_macivory_to_xl1200("/tmp/nonexistent_fep_in.raw", "/tmp/bad_out.raw") != 0);
+    assert(fep_create_blank_tape("") != 0);
+    assert(fep_inspect_image("/tmp/nonexistent_fep_inspect.raw") != 0);
     printf("PASS: test_error_cases\n");
 }
 
@@ -238,6 +325,8 @@ int main(void) {
     test_macivory_conversion();
     test_create_blank_disk();
     test_create_initial_fepfs();
+    test_create_blank_tape_and_info();
+    test_8gb_sparse_fepfs_and_info();
     test_error_cases();
     printf("ALL FEP CONVERT TESTS PASSED\n");
     return 0;

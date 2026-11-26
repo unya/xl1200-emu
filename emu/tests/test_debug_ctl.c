@@ -726,6 +726,42 @@ int main(void) {
         unlink(scsi_disk_path);
     }
 
+    /* 19c. Live keymap status / list / set commands */
+    {
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "keymap", resp, sizeof(resp)),
+                    "keymap status failed");
+        ASSERT_TRUE(strstr(resp, "OK keymap id=xl1200 tag=XL name=") != NULL,
+                    "unexpected initial keymap status reply");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "keymap list", resp, sizeof(resp)),
+                    "keymap list failed");
+        ASSERT_TRUE(strstr(resp, "xl1200") != NULL &&
+                    strstr(resp, "ncd-n101") != NULL &&
+                    strstr(resp, "sun-type-4") != NULL &&
+                    strstr(resp, "OK keymap count=9") != NULL,
+                    "unexpected keymap list reply");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "keymap set ncd-n101", resp, sizeof(resp)),
+                    "keymap set ncd-n101 failed");
+        ASSERT_TRUE(strstr(resp, "OK keymap id=ncd-n101 tag=NCD") != NULL,
+                    "keymap set ncd-n101 unexpected reply");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "keymap set sun4", resp, sizeof(resp)),
+                    "keymap set sun4 alias failed");
+        ASSERT_TRUE(strstr(resp, "OK keymap id=sun-type-4 tag=SUN4") != NULL,
+                    "keymap set sun4 alias did not resolve to sun-type-4");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "keymap set xl1200", resp, sizeof(resp)),
+                    "keymap set xl1200 failed");
+        ASSERT_TRUE(strstr(resp, "OK keymap id=xl1200 tag=XL") != NULL,
+                    "keymap set xl1200 unexpected reply");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "keymap set nope", resp, sizeof(resp)),
+                    "keymap set nope failed");
+        ASSERT_TRUE(strstr(resp, "ERR unknown keymap 'nope'") != NULL,
+                    "expected ERR for unknown keymap 'nope'");
+    }
+
     /* 20. quit sets quit_requested cleanly */
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "quit", resp, sizeof(resp)),
                 "quit failed");

@@ -3,11 +3,12 @@
 /*
  * sdl_console.c — SDL3 Resizable Letterbox Display (Overscan Trim / Full),
  *                 Authentic XL1200 Status LED Strip (NMI/RST/PAUSE/OFF + Live
- *                 Ethernet & SCSI LEDs + Mouse Capture Badge), Hardware Mouse
- *                 Capture, and Async YUV4MPEG2 (.y4m) Video Recorder
+ *                 Ethernet & SCSI LEDs + Clickable KM/CD/TAPE Popovers +
+ *                 Native SDL3 File Dialogs), Multi-Profile Keymap Engine,
+ *                 Hardware Mouse Capture, and Async YUV4MPEG2 (.y4m) Recorder
  *
  * Clean-room implementation derived from:
- *   - emu/include/{ivory_hw.h, ivory_emu.h}
+ *   - emu/include/{ivory_hw.h, ivory_emu.h, ivory_keymap.h}
  *   - docs/hardware-reference/05-xl1200-workstation-peripherals.md
  *   - bitsavers/software/genera_8/XL_User_s_Guide.pdf (Figs. 98-100 LEDs)
  *   - genera-original/sys.sct/i-sys/{console.lisp, wired-console.lisp}
@@ -15,15 +16,13 @@
  */
 
 #include "ivory_emu.h"
+#include "ivory_keymap.h"
 
 #include <SDL3/SDL.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define SLB_PKT_KEY_DOWN    0xC000U
-#define SLB_PKT_KEY_UP      0xD000U
 
 #define VIDEO_CTRL_BOW_MODE   UINT32_C(0x01)
 #define VIDEO_CTRL_ENABLE     UINT32_C(0x02)
@@ -70,12 +69,23 @@
 #define BADGE_MUTED             UINT32_C(0xFF94A3B8)
 #define BADGE_CD_GREEN          UINT32_C(0xFF34D399)
 #define BADGE_HALT_RED          UINT32_C(0xFFFF3B30)
+#define BADGE_KM_INDIGO         UINT32_C(0xFF818CF8)
 
 #define PANEL_BTN_BG            UINT32_C(0xFF282E36)
 #define PANEL_BTN_NMI_BORDER    UINT32_C(0xFFD97706)
 #define PANEL_BTN_NMI_TEXT      UINT32_C(0xFFFBBF24)
 #define PANEL_BTN_RST_BORDER    UINT32_C(0xFFDC2626)
 #define PANEL_BTN_RST_TEXT      UINT32_C(0xFFF87171)
+
+/* Popover Overlay Palette (ARGB8888) */
+#define POP_SHADOW_COLOR        UINT32_C(0xFF0A0C10)
+#define POP_BG_COLOR            UINT32_C(0xFF1E232B)
+#define POP_HDR_BG_COLOR        UINT32_C(0xFF14181F)
+#define POP_BORDER_COLOR        UINT32_C(0xFF4B5563)
+#define POP_HOVER_BG_COLOR      UINT32_C(0xFF2D3748)
+#define POP_ACTIVE_BG_COLOR     UINT32_C(0xFF222D3D)
+#define POP_TEXT_COLOR          UINT32_C(0xFFE2E8F0)
+#define POP_DIM_TEXT_COLOR      UINT32_C(0xFF64748B)
 
 /* Status bar button hitboxes (relative to bar top bar_y) */
 #define PANEL_BTN_NMI_X         94
@@ -90,24 +100,106 @@
 
 #define SHUTDOWN_ARM_TIMEOUT_MS UINT64_C(3000)
 
+typedef enum SdlPopoverMenu {
+    MENU_NONE   = 0,
+    MENU_CDROM  = 1,
+    MENU_TAPE   = 2,
+    MENU_KEYMAP = 3
+} SdlPopoverMenu;
+
+typedef struct UiRect {
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+    bool    valid;
+} UiRect;
+
+typedef struct PopoverLayout {
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+    int32_t hdr_h;
+    int32_t row_y0;
+    int32_t row_h;
+    int32_t num_rows;
+} PopoverLayout;
+
 typedef struct SdlConsoleState {
-    Xl1200Console *owner;
-    SDL_Window    *window;
-    SDL_Renderer  *renderer;
-    SDL_Texture   *texture;
-    uint32_t      *pixels;
-    uint32_t       width;
-    uint32_t       height;
-    uint32_t       vram_h;
-    bool           has_presented;
-    uint64_t       prev_panel_sig;
-    uint8_t        captured_buttons;
-    bool           rctrl_down;
-    bool           rctrl_chorded;
+    Xl1200Console    *owner;
+    SDL_Window       *window;
+    SDL_Renderer     *renderer;
+    SDL_Texture      *texture;
+    uint32_t         *pixels;
+    uint32_t          width;
+    uint32_t          height;
+    uint32_t          vram_h;
+    bool              has_presented;
+    uint64_t          prev_panel_sig;
+    uint8_t           captured_buttons;
+    bool              rctrl_down;
+    bool              rctrl_chorded;
+    IvoryKeymapState  keymap;
+    Xl1200UiCallbacks ui_cb;
+    SdlPopoverMenu    active_menu;
+    int32_t           hover_row;
+    UiRect            km_badge_rect;
+    UiRect            cd_badge_rect;
+    UiRect            tape_badge_rect;
+    bool              cd_attached;
+    bool              tape_attached;
+    uint8_t           tape_target_id;
+    char              cdrom_label[128];
+    char              tape_label[128];
 } SdlConsoleState;
 
-/* Main-thread-only active SDL handle so unlocked sdl_console_flush_present() never races with board snapshot copies */
-static SdlConsoleState *g_sdl_active_state = NULL;
+typedef struct SdlDialogMailbox {
+    pthread_mutex_t mu;
+    uint64_t        active_gen;
+    bool            in_flight;
+    bool            result_ready;
+    Xl1200MediaOp   result_op;
+    uint8_t         result_target;
+    char            result_path[1024];
+} SdlDialogMailbox;
+
+typedef struct SdlDialogRequest {
+    uint64_t      gen;
+    Xl1200MediaOp op;
+    uint8_t       target_id;
+} SdlDialogRequest;
+
+static const SDL_DialogFileFilter k_cdrom_dialog_filters[2] = {
+    { "CD-ROM Images (*.iso, *.img)", "iso;img" },
+    { "All Files", "*" }
+};
+
+static const SDL_DialogFileFilter k_tape_dialog_filters[2] = {
+    { "SIMH Tape Images (*.tap, *.tpc)", "tap;tpc" },
+    { "All Files", "*" }
+};
+
+/* Shell-only active state & headless-safe fallbacks */
+static SdlConsoleState  *g_sdl_active_state = NULL;
+static uint32_t          g_active_keymap_id = (uint32_t)IVORY_KEYMAP_XL1200;
+static Xl1200UiCallbacks g_ui_callbacks = { NULL, NULL, NULL };
+static char              g_cdrom_label[128] = "";
+static char              g_tape_label[128] = "";
+static uint8_t           g_tape_target_id = 5U;
+static int               g_test_popover_menu = (int)MENU_NONE;
+static int32_t           g_test_popover_hover = -1;
+static int32_t           g_last_right_badge_left_x = 0;
+
+static SdlDialogMailbox g_dialog_mb = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .active_gen = 0U,
+    .in_flight = false,
+    .result_ready = false,
+    .result_op = XL1200_MEDIA_NONE,
+    .result_target = 0U,
+    .result_path = { 0 }
+};
 
 typedef struct VideoStatusSnap {
     bool           has_board;
@@ -118,6 +210,7 @@ typedef struct VideoStatusSnap {
     bool           disk_any_rw;
     bool           has_cdrom;
     bool           has_tape;
+    uint8_t        tape_target_id;
     EthBackendKind eth_backend;
     bool           t0_overlay;
     bool           t0_ro;
@@ -138,6 +231,113 @@ typedef struct VideoLedHoldState {
     uint8_t  eth_rx_hold;
     uint8_t  eth_cd_hold;
 } VideoLedHoldState;
+
+typedef struct BadgeHitboxes {
+    UiRect  km;
+    UiRect  cd;
+    UiRect  tape;
+    int32_t leftmost_x;
+} BadgeHitboxes;
+
+/* ========================================================================== *
+ * Test-Only Introspection Hooks (shell-only, zero ABI impact)                *
+ * ========================================================================== */
+
+void sdl_console_set_popover_for_test(int menu, int hover_row) {
+    if (menu < (int)MENU_NONE || menu > (int)MENU_KEYMAP) {
+        menu = (int)MENU_NONE;
+    }
+    g_test_popover_menu = menu;
+    g_test_popover_hover = (int32_t)hover_row;
+}
+
+int32_t sdl_console_last_right_badge_left_x(void) {
+    return g_last_right_badge_left_x;
+}
+
+/* ========================================================================== *
+ * Keymap & UI Callback Management                                            *
+ * ========================================================================== */
+
+static void keymap_emit_to_console(void *ctx, uint16_t slb_packet) {
+    Xl1200Console *con = (Xl1200Console *)ctx;
+    if (con && con->input_sink.on_key != NULL) {
+        con->input_sink.on_key(con->input_sink.ctx, con, slb_packet);
+    }
+}
+
+static void extract_basename(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0U) {
+        return;
+    }
+    if (!path || path[0] == '\0') {
+        out[0] = '\0';
+        return;
+    }
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; p++) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    snprintf(out, cap, "%s", base);
+}
+
+void sdl_console_set_ui_callbacks(Xl1200Console *con, const Xl1200UiCallbacks *cb) {
+    if (cb) {
+        g_ui_callbacks = *cb;
+    } else {
+        memset(&g_ui_callbacks, 0, sizeof(g_ui_callbacks));
+    }
+    if (con && con->sdl_handle) {
+        SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+        state->ui_cb = g_ui_callbacks;
+    }
+}
+
+void sdl_console_set_keymap(Xl1200Console *con, uint32_t keymap_id) {
+    if (keymap_id >= (uint32_t)IVORY_KEYMAP_COUNT) {
+        return;
+    }
+    g_active_keymap_id = keymap_id;
+    if (con && con->sdl_handle) {
+        SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+        ivory_keymap_set_profile(&state->keymap, (IvoryKeymapId)keymap_id,
+                                 keymap_emit_to_console, con);
+    }
+}
+
+uint32_t sdl_console_get_keymap(const Xl1200Console *con) {
+    if (con && con->sdl_handle) {
+        const SdlConsoleState *state = (const SdlConsoleState *)con->sdl_handle;
+        return (uint32_t)state->keymap.profile;
+    }
+    return g_active_keymap_id;
+}
+
+void sdl_console_set_media_label(Xl1200Console *con, uint8_t target_id, const char *path_or_null) {
+    char base[128];
+    extract_basename(path_or_null, base, sizeof(base));
+    if (target_id == 4U) {
+        snprintf(g_cdrom_label, sizeof(g_cdrom_label), "%s", base);
+        if (con && con->sdl_handle) {
+            SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+            snprintf(state->cdrom_label, sizeof(state->cdrom_label), "%s", base);
+        }
+    } else {
+        snprintf(g_tape_label, sizeof(g_tape_label), "%s", base);
+        if (base[0] != '\0' && target_id <= 6U) {
+            g_tape_target_id = target_id;
+        }
+        if (con && con->sdl_handle) {
+            SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+            snprintf(state->tape_label, sizeof(state->tape_label), "%s", base);
+            if (base[0] != '\0' && target_id <= 6U) {
+                state->tape_target_id = target_id;
+            }
+        }
+    }
+}
 
 /* ========================================================================== *
  * Viewport Resolution (Overscan Trim vs Full 1152x896)                       *
@@ -204,9 +404,18 @@ static const uint8_t *font5x7_glyph(char c) {
     static const uint8_t g_colon[7]    = {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00};
     static const uint8_t g_slash[7]    = {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10};
     static const uint8_t g_dot[7]      = {0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06};
+    static const uint8_t g_comma[7]    = {0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08};
     static const uint8_t g_under[7]    = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F};
     static const uint8_t g_lx[7]       = {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11};
     static const uint8_t g_question[7] = {0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04};
+    static const uint8_t g_lparen[7]   = {0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02};
+    static const uint8_t g_rparen[7]   = {0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08};
+    static const uint8_t g_lbrack[7]   = {0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E};
+    static const uint8_t g_rbrack[7]   = {0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E};
+    static const uint8_t g_star[7]     = {0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00};
+    static const uint8_t g_lt[7]       = {0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02};
+    static const uint8_t g_gt[7]       = {0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08};
+    static const uint8_t g_apos[7]     = {0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00};
 
     static const uint8_t g_digits[10][7] = {
         {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, /* 0 */
@@ -263,14 +472,23 @@ static const uint8_t *font5x7_glyph(char c) {
         return g_upper[c - 'a'];
     }
     switch (c) {
-    case '+': return g_plus;
-    case '-': return g_minus;
-    case ':': return g_colon;
-    case '/': return g_slash;
-    case '.': return g_dot;
-    case '_': return g_under;
-    case '?': return g_question;
-    default:  return g_space;
+    case '+':  return g_plus;
+    case '-':  return g_minus;
+    case ':':  return g_colon;
+    case '/':  return g_slash;
+    case '.':  return g_dot;
+    case ',':  return g_comma;
+    case '_':  return g_under;
+    case '?':  return g_question;
+    case '(':  return g_lparen;
+    case ')':  return g_rparen;
+    case '[':  return g_lbrack;
+    case ']':  return g_rbrack;
+    case '*':  return g_star;
+    case '<':  return g_lt;
+    case '>':  return g_gt;
+    case '\'': return g_apos;
+    default:   return g_space;
     }
 }
 
@@ -312,14 +530,22 @@ static uint32_t text5x7_width(const char *text) {
     return (uint32_t)(len * 6U - 1U);
 }
 
-static void draw_text5x7(uint32_t *dst, uint32_t w, uint32_t h,
-                         int32_t x, int32_t y, const char *text, uint32_t color) {
+static void draw_text5x7_clipped(uint32_t *dst, uint32_t w, uint32_t h,
+                                 int32_t x, int32_t y, int32_t max_x,
+                                 const char *text, uint32_t color) {
     if (!text) {
         return;
     }
     int32_t cur_x = x;
     for (const char *p = text; *p != '\0'; p++) {
-        const uint8_t *glyph = font5x7_glyph(*p);
+        if (cur_x + 5 > max_x) {
+            break;
+        }
+        char ch = *p;
+        if (ch == 'x' && !(p > text && p[-1] >= '0' && p[-1] <= '9')) {
+            ch = 'X';
+        }
+        const uint8_t *glyph = font5x7_glyph(ch);
         for (int32_t row = 0; row < 7; row++) {
             uint8_t bits = glyph[row];
             for (int32_t col = 0; col < 5; col++) {
@@ -330,6 +556,18 @@ static void draw_text5x7(uint32_t *dst, uint32_t w, uint32_t h,
         }
         cur_x += 6;
     }
+}
+
+static void draw_text5x7(uint32_t *dst, uint32_t w, uint32_t h,
+                         int32_t x, int32_t y, const char *text, uint32_t color) {
+    draw_text5x7_clipped(dst, w, h, x, y, (int32_t)w, text, color);
+}
+
+static bool point_in_rect(int32_t x, int32_t y, const UiRect *r) {
+    if (!r || !r->valid) {
+        return false;
+    }
+    return x >= r->x && x < (r->x + r->w) && y >= r->y && y < (r->y + r->h);
 }
 
 /*
@@ -380,15 +618,29 @@ static void draw_pill(uint32_t *dst, uint32_t w, uint32_t h,
     draw_text5x7(dst, w, h, tx, bar_y + 11, label, text_color);
 }
 
+/*
+ * Compact right-aligned status bar badge (2px border+pad on each side, 3px gap).
+ * Fits worst-case combination (PAUSED + LED:0xF + NET:USR + TAPE + CD:- +
+ * DISK:OVL + KM:SUN4) strictly >= 779 (> PANEL_BTN_OFF_X + PANEL_BTN_OFF_W = 772)
+ * at 1084px overscan-trimmed width.
+ */
 static int32_t draw_badge_right(uint32_t *dst, uint32_t w, uint32_t h,
                                 int32_t right_x, int32_t bar_y,
                                 const char *label, uint32_t fill_color,
-                                uint32_t border_color, uint32_t text_color) {
+                                uint32_t border_color, uint32_t text_color,
+                                UiRect *out_rect) {
     int32_t tw = (int32_t)text5x7_width(label);
-    int32_t pill_w = tw + 12;
+    int32_t pill_w = tw + 4;
     int32_t pill_x = right_x - pill_w;
     draw_pill(dst, w, h, pill_x, bar_y, pill_w, label, fill_color, border_color, text_color);
-    return pill_x - 8;
+    if (out_rect) {
+        out_rect->x = pill_x;
+        out_rect->y = bar_y + PANEL_BTN_Y_OFF;
+        out_rect->w = pill_w;
+        out_rect->h = PANEL_BTN_H;
+        out_rect->valid = true;
+    }
+    return pill_x - 3;
 }
 
 static bool update_activity_hold(uint64_t current_count, uint64_t *last_count, uint8_t *hold) {
@@ -403,12 +655,14 @@ static bool update_activity_hold(uint64_t current_count, uint64_t *last_count, u
 
 static void capture_status_snap(const IvoryMem *mem, VideoStatusSnap *out) {
     memset(out, 0, sizeof(*out));
+    out->tape_target_id = g_tape_target_id;
     const MerlinBoard *board = mem ? mem->board : NULL;
     if (!board) {
         return;
     }
     out->has_board = true;
     out->leds = board->leds;
+    bool found_tape = false;
     for (uint32_t i = 0U; i < WD33C93_MAX_TARGETS && i < 8U; i++) {
         const ScsiDiskTarget *t = &board->scsi.targets[i];
         out->scsi_targets_attached[i] = t->attached;
@@ -417,6 +671,10 @@ static void capture_status_snap(const IvoryMem *mem, VideoStatusSnap *out) {
         }
         if (t->kind == SCSI_DEV_TAPE) {
             out->has_tape = true;
+            if (!found_tape && i <= 6U) {
+                out->tape_target_id = (uint8_t)i;
+                found_tape = true;
+            }
         } else if (t->kind == SCSI_DEV_CDROM || (i == 4U && t->kind == SCSI_DEV_NONE)) {
             out->has_cdrom = true;
         } else {
@@ -440,11 +698,14 @@ static void capture_status_snap(const IvoryMem *mem, VideoStatusSnap *out) {
 
 static void render_status_bar_snap(bool cpu_halted, bool cpu_paused,
                                    bool shutdown_armed, bool mouse_captured,
+                                   uint32_t keymap_id, SdlPopoverMenu active_menu,
                                    const VideoStatusSnap *snap,
                                    VideoLedHoldState *holds,
                                    uint32_t *dst, uint32_t w, uint32_t total_h,
-                                   uint32_t bar_y) {
+                                   uint32_t bar_y, BadgeHitboxes *out_hits) {
     uint32_t leds = (snap && snap->has_board) ? snap->leds : 0U;
+    BadgeHitboxes hits;
+    memset(&hits, 0, sizeof(hits));
 
     /* Background and top bezel border */
     draw_rect(dst, w, total_h, 0, (int32_t)bar_y, (int32_t)w, 1, BAR_TOP_BORDER_COLOR);
@@ -553,38 +814,64 @@ static void render_status_bar_snap(bool cpu_halted, bool cpu_paused,
                   "OFF", PANEL_BTN_BG, PANEL_BTN_RST_BORDER, PANEL_BTN_RST_TEXT);
     }
 
-    /* Right-aligned compact hardware badges (drawn right-to-left) */
-    int32_t right_x = (int32_t)w - 14;
+    /*
+     * Section 5: Right-aligned compact hardware & interactive badges (right-to-left):
+     *   [CAP] [HALT|PAUSED] [LED:0xX] [NET:*] [TAPE|TP:-] [CD|CD:-] [DISK|NxDISK] [KM:<TAG>]
+     */
+    int32_t right_x = (int32_t)w - 8;
+
+    if (mouse_captured) {
+        right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   "CAP", BADGE_BG_DARK, BADGE_CYAN, BADGE_CYAN, NULL);
+    }
 
     if (cpu_halted) {
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                   "HALT", BADGE_HALT_RED, BADGE_HALT_RED, ARGB_WHITE);
+                                   "HALT", BADGE_HALT_RED, BADGE_HALT_RED, ARGB_WHITE, NULL);
     } else if (cpu_paused) {
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                   "PAUSED", BADGE_AMBER, BADGE_AMBER, BADGE_TEXT_DARK);
+                                   "PAUSED", BADGE_AMBER, BADGE_AMBER, BADGE_TEXT_DARK, NULL);
     }
 
     char led_buf[16];
     snprintf(led_buf, sizeof(led_buf), "LED:0x%X", (unsigned)(leds & 0x0FU));
     right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                               led_buf, BADGE_BG_DARK, BAR_TOP_BORDER_COLOR, BADGE_TEXT_LIGHT);
+                               led_buf, BADGE_BG_DARK, BAR_TOP_BORDER_COLOR,
+                               BADGE_TEXT_LIGHT, NULL);
 
     if (snap && snap->has_board && snap->eth_backend != ETH_BACKEND_NONE) {
         const char *net_lbl = (snap->eth_backend == ETH_BACKEND_USER) ? "NET:USR"
                             : (snap->eth_backend == ETH_BACKEND_TAP)  ? "NET:TAP"
                                                                       : "NET:PKT";
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                   net_lbl, BADGE_BG_DARK, BADGE_CYAN, BADGE_CYAN);
+                                   net_lbl, BADGE_BG_DARK, BADGE_CYAN, BADGE_CYAN, NULL);
     }
 
-    if (snap && snap->has_board && snap->has_tape) {
+    bool has_tape = (snap && snap->has_board && snap->has_tape);
+    if (has_tape) {
+        uint32_t fill = (active_menu == MENU_TAPE) ? BADGE_AMBER : BADGE_BG_DARK;
+        uint32_t txt  = (active_menu == MENU_TAPE) ? BADGE_TEXT_DARK : BADGE_AMBER;
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                   "TAPE", BADGE_BG_DARK, BADGE_AMBER, BADGE_AMBER);
+                                   "TAPE", fill, BADGE_AMBER, txt, &hits.tape);
+    } else {
+        uint32_t fill = (active_menu == MENU_TAPE) ? POP_HOVER_BG_COLOR : BADGE_BG_DARK;
+        uint32_t bdr  = (active_menu == MENU_TAPE) ? BADGE_AMBER : BAR_TOP_BORDER_COLOR;
+        uint32_t txt  = (active_menu == MENU_TAPE) ? BADGE_TEXT_LIGHT : BADGE_MUTED;
+        right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   "TP:-", fill, bdr, txt, &hits.tape);
     }
 
-    if (snap && snap->has_board && snap->has_cdrom) {
+    bool has_cdrom = (snap && snap->has_board && snap->has_cdrom);
+    if (has_cdrom) {
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                   "CD", BADGE_CD_GREEN, BADGE_CD_GREEN, BADGE_TEXT_DARK);
+                                   "CD", BADGE_CD_GREEN, BADGE_CD_GREEN,
+                                   BADGE_TEXT_DARK, &hits.cd);
+    } else {
+        uint32_t fill = (active_menu == MENU_CDROM) ? POP_HOVER_BG_COLOR : BADGE_BG_DARK;
+        uint32_t bdr  = (active_menu == MENU_CDROM) ? BADGE_CD_GREEN : BAR_TOP_BORDER_COLOR;
+        uint32_t txt  = (active_menu == MENU_CDROM) ? BADGE_TEXT_LIGHT : BADGE_MUTED;
+        right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   "CD:-", fill, bdr, txt, &hits.cd);
     }
 
     if (snap && snap->has_board && snap->scsi_disk_count > 0U) {
@@ -602,12 +889,185 @@ static void render_status_bar_snap(bool cpu_halted, bool cpu_paused,
             snprintf(disk_lbl, sizeof(disk_lbl), "DISK:RO");
         }
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                   disk_lbl, BADGE_BG_DARK, col, col);
+                                   disk_lbl, BADGE_BG_DARK, col, col, NULL);
     }
 
-    if (mouse_captured) {
-        (void)draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                               "CAP", BADGE_BG_DARK, BADGE_CYAN, BADGE_CYAN);
+    const IvoryKeymapInfo *kinfo = ivory_keymap_info((IvoryKeymapId)keymap_id);
+    char km_buf[16];
+    snprintf(km_buf, sizeof(km_buf), "KM:%s", (kinfo && kinfo->badge_tag) ? kinfo->badge_tag : "XL");
+    uint32_t km_fill = (active_menu == MENU_KEYMAP) ? BADGE_KM_INDIGO : BADGE_BG_DARK;
+    uint32_t km_txt  = (active_menu == MENU_KEYMAP) ? BADGE_TEXT_DARK : BADGE_TEXT_LIGHT;
+    right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                               km_buf, km_fill, BADGE_KM_INDIGO, km_txt, &hits.km);
+
+    hits.leftmost_x = hits.km.valid ? hits.km.x : (right_x + 3);
+    if (out_hits) {
+        *out_hits = hits;
+    }
+}
+
+/* ========================================================================== *
+ * Pixel-Rendered Popover Overlays (MENU_CDROM, MENU_TAPE, MENU_KEYMAP)       *
+ * ========================================================================== */
+
+static bool compute_popover_layout(SdlPopoverMenu menu, uint32_t fb_w, uint32_t bar_y,
+                                   const UiRect *anchor, PopoverLayout *out) {
+    if (!out || menu == MENU_NONE) {
+        return false;
+    }
+
+    int32_t pop_w = 272;
+    int32_t num_rows = 0;
+    if (menu == MENU_CDROM) {
+        pop_w = 264;
+        num_rows = 2;
+    } else if (menu == MENU_TAPE) {
+        pop_w = 264;
+        num_rows = 4;
+    } else if (menu == MENU_KEYMAP) {
+        pop_w = 304;
+        num_rows = (int32_t)IVORY_KEYMAP_COUNT;
+    } else {
+        return false;
+    }
+
+    const int32_t hdr_h = 22;
+    const int32_t row_h = 20;
+    const int32_t pad_y = 4;
+    int32_t pop_h = hdr_h + num_rows * row_h + pad_y * 2;
+
+    int32_t pop_x = (int32_t)fb_w - pop_w - 8;
+    if (anchor && anchor->valid) {
+        pop_x = anchor->x + anchor->w - pop_w;
+    }
+    if (pop_x < 8) {
+        pop_x = 8;
+    }
+    if (pop_x + pop_w > (int32_t)fb_w - 8) {
+        pop_x = (int32_t)fb_w - pop_w - 8;
+    }
+    int32_t pop_y = (int32_t)bar_y - pop_h - 4;
+    if (pop_y < 4) {
+        pop_y = 4;
+    }
+
+    out->x = pop_x;
+    out->y = pop_y;
+    out->w = pop_w;
+    out->h = pop_h;
+    out->hdr_h = hdr_h;
+    out->row_y0 = pop_y + hdr_h + pad_y;
+    out->row_h = row_h;
+    out->num_rows = num_rows;
+    return true;
+}
+
+static void render_popover_overlay(SdlPopoverMenu menu, int32_t hover_row,
+                                   uint32_t keymap_id,
+                                   bool cd_attached, const char *cd_label,
+                                   bool tape_attached, uint8_t tape_tid, const char *tape_label,
+                                   const BadgeHitboxes *hits,
+                                   uint32_t *dst, uint32_t w, uint32_t total_h,
+                                   uint32_t bar_y) {
+    if (menu == MENU_NONE) {
+        return;
+    }
+    const UiRect *anchor = NULL;
+    if (hits) {
+        if (menu == MENU_CDROM) {
+            anchor = &hits->cd;
+        } else if (menu == MENU_TAPE) {
+            anchor = &hits->tape;
+        } else if (menu == MENU_KEYMAP) {
+            anchor = &hits->km;
+        }
+    }
+
+    PopoverLayout lay;
+    if (!compute_popover_layout(menu, w, bar_y, anchor, &lay)) {
+        return;
+    }
+
+    /* Drop shadow + panel background + crisp outer border */
+    draw_rect(dst, w, total_h, lay.x + 2, lay.y + 2, lay.w, lay.h, POP_SHADOW_COLOR);
+    draw_rect(dst, w, total_h, lay.x, lay.y, lay.w, lay.h, POP_BG_COLOR);
+    draw_rect(dst, w, total_h, lay.x + 1, lay.y + 1, lay.w - 2, lay.hdr_h - 1, POP_HDR_BG_COLOR);
+    draw_rect(dst, w, total_h, lay.x + 1, lay.y + lay.hdr_h, lay.w - 2, 1, BAR_DIVIDER_COLOR);
+    draw_rect_outline(dst, w, total_h, lay.x, lay.y, lay.w, lay.h, POP_BORDER_COLOR);
+
+    int32_t text_x = lay.x + 10;
+    int32_t text_max_x = lay.x + lay.w - 8;
+
+    char hdr_buf[160];
+    if (menu == MENU_CDROM) {
+        const char *lbl = (cd_attached && cd_label && cd_label[0] != '\0')
+                              ? cd_label
+                              : (cd_attached ? "attached" : "empty");
+        snprintf(hdr_buf, sizeof(hdr_buf), "CD-ROM (ID 4): %s", lbl);
+        draw_text5x7_clipped(dst, w, total_h, text_x, lay.y + 8, text_max_x,
+                             hdr_buf, BADGE_CD_GREEN);
+
+        const char *rows[2] = { "Insert / Swap ISO...", "Eject CD-ROM" };
+        bool enabled[2] = { true, cd_attached };
+        for (int32_t r = 0; r < 2; r++) {
+            int32_t ry = lay.row_y0 + r * lay.row_h;
+            if (enabled[r] && r == hover_row) {
+                draw_rect(dst, w, total_h, lay.x + 3, ry, lay.w - 6, lay.row_h, POP_HOVER_BG_COLOR);
+            }
+            uint32_t col = enabled[r] ? (r == hover_row ? ARGB_WHITE : POP_TEXT_COLOR)
+                                      : POP_DIM_TEXT_COLOR;
+            draw_text5x7_clipped(dst, w, total_h, text_x, ry + 6, text_max_x, rows[r], col);
+        }
+    } else if (menu == MENU_TAPE) {
+        const char *lbl = (tape_attached && tape_label && tape_label[0] != '\0')
+                              ? tape_label
+                              : (tape_attached ? "attached" : "empty");
+        snprintf(hdr_buf, sizeof(hdr_buf), "TAPE (ID %u): %s", (unsigned)tape_tid, lbl);
+        draw_text5x7_clipped(dst, w, total_h, text_x, lay.y + 8, text_max_x,
+                             hdr_buf, BADGE_AMBER);
+
+        const char *rows[4] = {
+            "Insert Tape (RW)...",
+            "Insert Tape (RO)...",
+            "New Blank Tape...",
+            "Eject Tape"
+        };
+        bool enabled[4] = { true, true, true, tape_attached };
+        for (int32_t r = 0; r < 4; r++) {
+            int32_t ry = lay.row_y0 + r * lay.row_h;
+            if (enabled[r] && r == hover_row) {
+                draw_rect(dst, w, total_h, lay.x + 3, ry, lay.w - 6, lay.row_h, POP_HOVER_BG_COLOR);
+            }
+            uint32_t col = enabled[r] ? (r == hover_row ? ARGB_WHITE : POP_TEXT_COLOR)
+                                      : POP_DIM_TEXT_COLOR;
+            draw_text5x7_clipped(dst, w, total_h, text_x, ry + 6, text_max_x, rows[r], col);
+        }
+    } else if (menu == MENU_KEYMAP) {
+        draw_text5x7_clipped(dst, w, total_h, text_x, lay.y + 8, text_max_x,
+                             "Keyboard Mapping", BADGE_KM_INDIGO);
+        for (int32_t r = 0; r < (int32_t)IVORY_KEYMAP_COUNT; r++) {
+            const IvoryKeymapInfo *info = ivory_keymap_info((IvoryKeymapId)r);
+            int32_t ry = lay.row_y0 + r * lay.row_h;
+            bool is_cur = ((uint32_t)r == keymap_id);
+            bool is_hov = (r == hover_row);
+            if (is_hov) {
+                draw_rect(dst, w, total_h, lay.x + 3, ry, lay.w - 6, lay.row_h, POP_HOVER_BG_COLOR);
+            } else if (is_cur) {
+                draw_rect(dst, w, total_h, lay.x + 3, ry, lay.w - 6, lay.row_h, POP_ACTIVE_BG_COLOR);
+            }
+            if (is_cur) {
+                draw_rect(dst, w, total_h, lay.x + 3, ry + 2, 3, lay.row_h - 4, BADGE_KM_INDIGO);
+            }
+            char line[128];
+            snprintf(line, sizeof(line), "%c [%s] %s",
+                     is_cur ? '*' : ' ',
+                     (info && info->badge_tag) ? info->badge_tag : "?",
+                     (info && info->display_name) ? info->display_name : "Unknown");
+            uint32_t col = is_hov ? ARGB_WHITE
+                         : is_cur ? BADGE_CYAN
+                                  : POP_TEXT_COLOR;
+            draw_text5x7_clipped(dst, w, total_h, text_x, ry + 6, text_max_x, line, col);
+        }
     }
 }
 
@@ -627,9 +1087,18 @@ static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
     holds.eth_rx_hold = con->eth_rx_hold;
     holds.eth_cd_hold = con->eth_cd_hold;
 
+    SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+    uint32_t km_id = state ? (uint32_t)state->keymap.profile : g_active_keymap_id;
+    SdlPopoverMenu active_menu = state ? state->active_menu : (SdlPopoverMenu)g_test_popover_menu;
+    int32_t hover_row = state ? state->hover_row : g_test_popover_hover;
+
+    BadgeHitboxes hits;
     render_status_bar_snap(con->cpu_halted, con->cpu_paused,
                            con->shutdown_armed, con->mouse_captured,
-                           &snap, &holds, dst, w, total_h, bar_y);
+                           km_id, active_menu, &snap, &holds,
+                           dst, w, total_h, bar_y, &hits);
+
+    g_last_right_badge_left_x = hits.leftmost_x;
 
     con->last_scsi_activity = holds.last_scsi_activity;
     con->scsi_led_hold = holds.scsi_led_hold;
@@ -639,140 +1108,34 @@ static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
     con->eth_tx_hold = holds.eth_tx_hold;
     con->eth_rx_hold = holds.eth_rx_hold;
     con->eth_cd_hold = holds.eth_cd_hold;
+
+    if (state) {
+        state->km_badge_rect = hits.km;
+        state->cd_badge_rect = hits.cd;
+        state->tape_badge_rect = hits.tape;
+        state->cd_attached = (snap.has_board && snap.has_cdrom);
+        state->tape_attached = (snap.has_board && snap.has_tape);
+        state->tape_target_id = snap.tape_target_id;
+    }
+
+    if (active_menu != MENU_NONE) {
+        bool cd_att = state ? state->cd_attached : (snap.has_board && snap.has_cdrom);
+        bool tp_att = state ? state->tape_attached : (snap.has_board && snap.has_tape);
+        uint8_t tp_tid = state ? state->tape_target_id : snap.tape_target_id;
+        const char *cd_lbl = state ? state->cdrom_label : g_cdrom_label;
+        const char *tp_lbl = state ? state->tape_label : g_tape_label;
+        render_popover_overlay(active_menu, hover_row, km_id,
+                               cd_att, cd_lbl, tp_att, tp_tid, tp_lbl,
+                               &hits, dst, w, total_h, bar_y);
+    }
 }
 
 /* ========================================================================== *
  * SDL3 Scancode & Mouse Mapping                                              *
  * ========================================================================== */
 
-/*
- * Map SDL3 physical scancodes onto authentic Symbolics SLB 7-bit key numbers
- * (sys/console.lisp:1137-1226, *symbolics-keyboard-mapping*, octal 000..0127).
- * Unified layout supports both ASUS ROG Zephyrus G14 and Topre Realforce 104UG-HiPro
- * without relying on WM-intercepted LGUI/RGUI (Win) or PRINTSCREEN keys.
- * Returns -1 if the scancode has no Symbolics mapping.
- */
 int sdl_console_scancode_to_symbolics_key(uint32_t sdl_scancode) {
-    switch ((SDL_Scancode)sdl_scancode) {
-    case SDL_SCANCODE_A:              return 0051;
-    case SDL_SCANCODE_B:              return 0022;
-    case SDL_SCANCODE_C:              return 0021;
-    case SDL_SCANCODE_D:              return 0052;
-    case SDL_SCANCODE_E:              return 0072;
-    case SDL_SCANCODE_F:              return 0042;
-    case SDL_SCANCODE_G:              return 0053;
-    case SDL_SCANCODE_H:              return 0043;
-    case SDL_SCANCODE_I:              return 0064;
-    case SDL_SCANCODE_J:              return 0054;
-    case SDL_SCANCODE_K:              return 0044;
-    case SDL_SCANCODE_L:              return 0055;
-    case SDL_SCANCODE_M:              return 0023;
-    case SDL_SCANCODE_N:              return 0033;
-    case SDL_SCANCODE_O:              return 0075;
-    case SDL_SCANCODE_P:              return 0065;
-    case SDL_SCANCODE_Q:              return 0071;
-    case SDL_SCANCODE_R:              return 0062;
-    case SDL_SCANCODE_S:              return 0041;
-    case SDL_SCANCODE_T:              return 0073;
-    case SDL_SCANCODE_U:              return 0074;
-    case SDL_SCANCODE_V:              return 0032;
-    case SDL_SCANCODE_W:              return 0061;
-    case SDL_SCANCODE_X:              return 0031;
-    case SDL_SCANCODE_Y:              return 0063;
-    case SDL_SCANCODE_Z:              return 0020;
-
-    case SDL_SCANCODE_1:              return 0110;
-    case SDL_SCANCODE_2:              return 0101;
-    case SDL_SCANCODE_3:              return 0111;
-    case SDL_SCANCODE_4:              return 0102;
-    case SDL_SCANCODE_5:              return 0112;
-    case SDL_SCANCODE_6:              return 0103;
-    case SDL_SCANCODE_7:              return 0113;
-    case SDL_SCANCODE_8:              return 0104;
-    case SDL_SCANCODE_9:              return 0114;
-    case SDL_SCANCODE_0:              return 0105;
-
-    case SDL_SCANCODE_RETURN:         return 0046; /* Return */
-    case SDL_SCANCODE_ESCAPE:         return 0120; /* Escape */
-    case SDL_SCANCODE_BACKSPACE:      return 0040; /* Rubout */
-    case SDL_SCANCODE_TAB:            return 0070; /* Tab */
-    case SDL_SCANCODE_SPACE:          return 0014; /* Space */
-    case SDL_SCANCODE_MINUS:          return 0115; /* - / _ */
-    case SDL_SCANCODE_EQUALS:         return 0106; /* = / + */
-    case SDL_SCANCODE_LEFTBRACKET:    return 0076; /* ( / [ */
-    case SDL_SCANCODE_RIGHTBRACKET:   return 0066; /* ) / ] */
-    case SDL_SCANCODE_BACKSLASH:      return 0107; /* \ / { */
-    case SDL_SCANCODE_NONUSBACKSLASH: return 0117; /* | / } (ISO extra key) */
-    case SDL_SCANCODE_SEMICOLON:      return 0045; /* ; / : */
-    case SDL_SCANCODE_APOSTROPHE:     return 0056; /* ' / " */
-    case SDL_SCANCODE_GRAVE:          return 0116; /* ` / ~ */
-    case SDL_SCANCODE_COMMA:          return 0034; /* , / < */
-    case SDL_SCANCODE_PERIOD:         return 0024; /* . / > */
-    case SDL_SCANCODE_SLASH:          return 0035; /* / / ? */
-
-    /* Modifiers & Locks (RAlt=Right-Super, RCtrl=Right-Hyper avoid WM Win/PrtSc) */
-    case SDL_SCANCODE_CAPSLOCK:       return 0001; /* Caps-Lock */
-    case SDL_SCANCODE_LSHIFT:         return 0030; /* Left-Shift */
-    case SDL_SCANCODE_RSHIFT:         return 0025; /* Right-Shift */
-    case SDL_SCANCODE_LCTRL:          return 0013; /* Left-Control */
-    case SDL_SCANCODE_RCTRL:          return 0016; /* Right-Hyper (solo-tap ungrabs mouse) */
-    case SDL_SCANCODE_LALT:           return 0003; /* Left-Meta */
-    case SDL_SCANCODE_RALT:           return 0005; /* Right-Super */
-    case SDL_SCANCODE_LGUI:           return 0012; /* Left-Super (fallback if WM lets through) */
-    case SDL_SCANCODE_RGUI:           return 0005; /* Right-Super (fallback if WM lets through) */
-    case SDL_SCANCODE_APPLICATION:    return 0036; /* Menu -> Right-Symbol */
-
-    /* Nav cluster & Arrows (works on both Zephyrus G14 and Realforce 104UG-HiPro) */
-    case SDL_SCANCODE_INSERT:         return 0117; /* | / } */
-    case SDL_SCANCODE_DELETE:         return 0077; /* Backspace (overstrike) */
-    case SDL_SCANCODE_HOME:           return 0057; /* Line (Fn+Left on G14) */
-    case SDL_SCANCODE_END:            return 0017; /* End (Fn+Right on G14) */
-    case SDL_SCANCODE_PAGEUP:         return 0067; /* Page (Fn+Up on G14) */
-    case SDL_SCANCODE_PAGEDOWN:       return 0006; /* Scroll (Fn+Down on G14) */
-    case SDL_SCANCODE_LEFT:           return 0011; /* Left-Symbol */
-    case SDL_SCANCODE_RIGHT:          return 0117; /* | / } */
-    case SDL_SCANCODE_UP:             return 0007; /* Mode-Lock */
-    case SDL_SCANCODE_DOWN:           return 0026; /* Repeat */
-    case SDL_SCANCODE_SCROLLLOCK:     return 0007; /* Mode-Lock */
-    case SDL_SCANCODE_PAUSE:          return 0026; /* Repeat */
-
-    /* Function row F1..F12 (+ F13..F15 optional aliases for Square/Circle/Triangle) */
-    case SDL_SCANCODE_F1:             return 0010; /* Select */
-    case SDL_SCANCODE_F2:             return 0060; /* Function */
-    case SDL_SCANCODE_F3:             return 0050; /* Network */
-    case SDL_SCANCODE_F4:             return 0000; /* Local */
-    case SDL_SCANCODE_F5:             return 0127; /* Resume */
-    case SDL_SCANCODE_F6:             return 0027; /* Abort */
-    case SDL_SCANCODE_F7:             return 0126; /* Suspend */
-    case SDL_SCANCODE_F8:             return 0037; /* Help */
-    case SDL_SCANCODE_F9:             return 0047; /* Complete */
-    case SDL_SCANCODE_F10:            return 0017; /* End */
-    case SDL_SCANCODE_F11:            return 0125; /* Clear-Input */
-    case SDL_SCANCODE_F12:            return 0121; /* Refresh */
-    case SDL_SCANCODE_F13:            return 0122; /* Square */
-    case SDL_SCANCODE_F14:            return 0123; /* Circle */
-    case SDL_SCANCODE_F15:            return 0124; /* Triangle */
-
-    /* Full-size Numpad (Realforce 104UG-HiPro): complete L/R modifiers, shapes & ':' */
-    case SDL_SCANCODE_KP_DIVIDE:      return 0117; /* | / } */
-    case SDL_SCANCODE_KP_MULTIPLY:    return 0100; /* Dedicated ':' key */
-    case SDL_SCANCODE_KP_MINUS:       return 0125; /* Clear-Input */
-    case SDL_SCANCODE_KP_PLUS:        return 0026; /* Repeat */
-    case SDL_SCANCODE_KP_ENTER:       return 0057; /* Line */
-    case SDL_SCANCODE_KP_0:           return 0014; /* Space */
-    case SDL_SCANCODE_KP_PERIOD:      return 0077; /* Backspace */
-    case SDL_SCANCODE_KP_1:           return 0122; /* Square */
-    case SDL_SCANCODE_KP_2:           return 0123; /* Circle */
-    case SDL_SCANCODE_KP_3:           return 0124; /* Triangle */
-    case SDL_SCANCODE_KP_4:           return 0002; /* Left-Hyper */
-    case SDL_SCANCODE_KP_5:           return 0012; /* Left-Super */
-    case SDL_SCANCODE_KP_6:           return 0015; /* Right-Meta */
-    case SDL_SCANCODE_KP_7:           return 0011; /* Left-Symbol */
-    case SDL_SCANCODE_KP_8:           return 0036; /* Right-Symbol */
-    case SDL_SCANCODE_KP_9:           return 0004; /* Right-Control */
-
-    default:                          return -1;
-    }
+    return ivory_keymap_scancode_to_slb(IVORY_KEYMAP_XL1200, sdl_scancode, false);
 }
 
 static uint8_t sdl_mouse_mask_to_buttons(SDL_MouseButtonFlags state) {
@@ -787,6 +1150,96 @@ static uint8_t sdl_mouse_mask_to_buttons(SDL_MouseButtonFlags state) {
         buttons |= 0x04U;
     }
     return buttons;
+}
+
+/* ========================================================================== *
+ * Native SDL3 File Dialog Dispatch (Thread-Safe Delivery)                    *
+ * ========================================================================== */
+
+static void SDLCALL sdl_dialog_file_cb(void *userdata, const char * const *filelist, int filter) {
+    (void)filter;
+    SdlDialogRequest *req = (SdlDialogRequest *)userdata;
+    if (!req) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_dialog_mb.mu);
+    if (req->gen == g_dialog_mb.active_gen) {
+        g_dialog_mb.in_flight = false;
+        if (filelist && filelist[0] && filelist[0][0] != '\0') {
+            g_dialog_mb.result_ready = true;
+            g_dialog_mb.result_op = req->op;
+            g_dialog_mb.result_target = req->target_id;
+            snprintf(g_dialog_mb.result_path, sizeof(g_dialog_mb.result_path), "%s", filelist[0]);
+        }
+    }
+    pthread_mutex_unlock(&g_dialog_mb.mu);
+    free(req);
+}
+
+static void launch_media_file_dialog(SdlConsoleState *state, Xl1200MediaOp op, uint8_t target_id) {
+    if (!state) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_dialog_mb.mu);
+    if (g_dialog_mb.in_flight) {
+        pthread_mutex_unlock(&g_dialog_mb.mu);
+        return;
+    }
+    uint64_t gen = g_dialog_mb.active_gen;
+    g_dialog_mb.in_flight = true;
+    pthread_mutex_unlock(&g_dialog_mb.mu);
+
+    SdlDialogRequest *req = (SdlDialogRequest *)malloc(sizeof(SdlDialogRequest));
+    if (!req) {
+        pthread_mutex_lock(&g_dialog_mb.mu);
+        if (g_dialog_mb.active_gen == gen) {
+            g_dialog_mb.in_flight = false;
+        }
+        pthread_mutex_unlock(&g_dialog_mb.mu);
+        return;
+    }
+    req->gen = gen;
+    req->op = op;
+    req->target_id = target_id;
+
+    if (op == XL1200_MEDIA_ATTACH_CDROM) {
+        SDL_ShowOpenFileDialog(sdl_dialog_file_cb, req, state->window,
+                               k_cdrom_dialog_filters, 2, NULL, false);
+    } else if (op == XL1200_MEDIA_CREATE_TAPE_RW) {
+        SDL_ShowSaveFileDialog(sdl_dialog_file_cb, req, state->window,
+                               k_tape_dialog_filters, 2, NULL);
+    } else {
+        SDL_ShowOpenFileDialog(sdl_dialog_file_cb, req, state->window,
+                               k_tape_dialog_filters, 2, NULL, false);
+    }
+}
+
+static void drain_pending_dialog_result(SdlConsoleState *state) {
+    if (!state) {
+        return;
+    }
+    Xl1200MediaOp op = XL1200_MEDIA_NONE;
+    uint8_t target_id = 0U;
+    char path_copy[1024];
+    bool ready = false;
+
+    pthread_mutex_lock(&g_dialog_mb.mu);
+    if (g_dialog_mb.result_ready) {
+        ready = true;
+        op = g_dialog_mb.result_op;
+        target_id = g_dialog_mb.result_target;
+        snprintf(path_copy, sizeof(path_copy), "%s", g_dialog_mb.result_path);
+        g_dialog_mb.result_ready = false;
+        g_dialog_mb.result_op = XL1200_MEDIA_NONE;
+        g_dialog_mb.result_path[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_dialog_mb.mu);
+
+    if (ready && state->ui_cb.on_media_request != NULL) {
+        state->ui_cb.on_media_request(state->ui_cb.ctx, op, target_id, path_copy);
+    }
 }
 
 /* ========================================================================== *
@@ -972,12 +1425,25 @@ static void compute_letterbox_rect(float area_w, float area_h,
     out_rect->h = rh;
 }
 
+static uint64_t hash_str_fnv(uint64_t h, const char *s) {
+    const uint64_t prime = UINT64_C(0x00000100000001B3);
+    if (!s) {
+        return h;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        h ^= (uint64_t)(*p);
+        h *= prime;
+    }
+    return h;
+}
+
 static uint64_t compute_panel_sig(const Xl1200Console *con, const IvoryMem *mem) {
     uint64_t h = UINT64_C(0xCBF29CE484222325);
     const uint64_t prime = UINT64_C(0x00000100000001B3);
     const MerlinBoard *board = mem ? mem->board : NULL;
+    const SdlConsoleState *state = (const SdlConsoleState *)con->sdl_handle;
 
-    uint64_t vals[9];
+    uint64_t vals[10];
     vals[0] = (uint64_t)con->video_ctrl |
               ((uint64_t)(con->cpu_halted ? 1U : 0U) << 32) |
               ((uint64_t)(con->cpu_paused ? 1U : 0U) << 33) |
@@ -1009,10 +1475,19 @@ static uint64_t compute_panel_sig(const Xl1200Console *con, const IvoryMem *mem)
               ((uint64_t)con->eth_rx_hold << 8) |
               ((uint64_t)con->eth_tx_hold << 16) |
               ((uint64_t)con->eth_cd_hold << 24);
+    uint32_t km_id = state ? (uint32_t)state->keymap.profile : g_active_keymap_id;
+    uint32_t menu  = state ? (uint32_t)state->active_menu : (uint32_t)g_test_popover_menu;
+    uint32_t hov   = (uint32_t)(state ? (state->hover_row + 1) : (g_test_popover_hover + 1));
+    vals[9] = (uint64_t)km_id | ((uint64_t)menu << 8) | ((uint64_t)hov << 16);
 
-    for (size_t i = 0U; i < 9U; i++) {
+    for (size_t i = 0U; i < 10U; i++) {
         h ^= vals[i];
         h *= prime;
+    }
+    if (menu == (uint32_t)MENU_CDROM) {
+        h = hash_str_fnv(h, state ? state->cdrom_label : g_cdrom_label);
+    } else if (menu == (uint32_t)MENU_TAPE) {
+        h = hash_str_fnv(h, state ? state->tape_label : g_tape_label);
     }
     return h;
 }
@@ -1020,6 +1495,9 @@ static uint64_t compute_panel_sig(const Xl1200Console *con, const IvoryMem *mem)
 static void release_mouse_capture(SdlConsoleState *state, Xl1200Console *con) {
     if (state) {
         state->captured_buttons = 0U;
+        if (con) {
+            ivory_keymap_release_all(&state->keymap, keymap_emit_to_console, con);
+        }
     }
     if (!con || !con->mouse_captured) {
         return;
@@ -1075,6 +1553,14 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     state->width = vw;
     state->height = total_h;
     state->vram_h = vh;
+    state->hover_row = -1;
+    state->active_menu = MENU_NONE;
+    state->tape_target_id = g_tape_target_id;
+    state->ui_cb = g_ui_callbacks;
+    snprintf(state->cdrom_label, sizeof(state->cdrom_label), "%s", g_cdrom_label);
+    snprintf(state->tape_label, sizeof(state->tape_label), "%s", g_tape_label);
+    ivory_keymap_init(&state->keymap, (IvoryKeymapId)g_active_keymap_id);
+
     state->pixels = (uint32_t *)calloc((size_t)vw * (size_t)total_h, sizeof(uint32_t));
     if (!state->pixels) {
         free(state);
@@ -1118,6 +1604,14 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     }
     (void)SDL_SetTextureScaleMode(state->texture, SDL_SCALEMODE_LINEAR);
 
+    pthread_mutex_lock(&g_dialog_mb.mu);
+    g_dialog_mb.active_gen++;
+    g_dialog_mb.in_flight = false;
+    g_dialog_mb.result_ready = false;
+    g_dialog_mb.result_op = XL1200_MEDIA_NONE;
+    g_dialog_mb.result_path[0] = '\0';
+    pthread_mutex_unlock(&g_dialog_mb.mu);
+
     state->owner = con;
     con->sdl_handle = state;
     g_sdl_active_state = state;
@@ -1133,6 +1627,12 @@ void sdl_console_close(Xl1200Console *con) {
     }
 
     SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+    pthread_mutex_lock(&g_dialog_mb.mu);
+    g_dialog_mb.active_gen++;
+    g_dialog_mb.in_flight = false;
+    g_dialog_mb.result_ready = false;
+    pthread_mutex_unlock(&g_dialog_mb.mu);
+
     release_mouse_capture(state, con);
     if (g_sdl_active_state == state) {
         g_sdl_active_state = NULL;
@@ -1220,6 +1720,58 @@ void sdl_console_present(Xl1200Console *con, const IvoryMem *mem) {
     sdl_console_flush_present(con, dirty);
 }
 
+static bool get_active_popover_layout(const SdlConsoleState *state, PopoverLayout *out) {
+    if (!state || state->active_menu == MENU_NONE) {
+        return false;
+    }
+    const UiRect *anchor = NULL;
+    if (state->active_menu == MENU_CDROM) {
+        anchor = &state->cd_badge_rect;
+    } else if (state->active_menu == MENU_TAPE) {
+        anchor = &state->tape_badge_rect;
+    } else if (state->active_menu == MENU_KEYMAP) {
+        anchor = &state->km_badge_rect;
+    }
+    return compute_popover_layout(state->active_menu, state->width, state->vram_h, anchor, out);
+}
+
+static void handle_popover_click(SdlConsoleState *state, Xl1200Console *con, int32_t row) {
+    SdlPopoverMenu menu = state->active_menu;
+    state->active_menu = MENU_NONE;
+    state->hover_row = -1;
+
+    if (menu == MENU_CDROM) {
+        if (row == 0) {
+            launch_media_file_dialog(state, XL1200_MEDIA_ATTACH_CDROM, 4U);
+        } else if (row == 1 && state->cd_attached) {
+            if (state->ui_cb.on_media_request != NULL) {
+                state->ui_cb.on_media_request(state->ui_cb.ctx, XL1200_MEDIA_DETACH, 4U, NULL);
+            }
+        }
+    } else if (menu == MENU_TAPE) {
+        uint8_t tid = state->tape_target_id;
+        if (row == 0) {
+            launch_media_file_dialog(state, XL1200_MEDIA_ATTACH_TAPE_RW, tid);
+        } else if (row == 1) {
+            launch_media_file_dialog(state, XL1200_MEDIA_ATTACH_TAPE_RO, tid);
+        } else if (row == 2) {
+            launch_media_file_dialog(state, XL1200_MEDIA_CREATE_TAPE_RW, tid);
+        } else if (row == 3 && state->tape_attached) {
+            if (state->ui_cb.on_media_request != NULL) {
+                state->ui_cb.on_media_request(state->ui_cb.ctx, XL1200_MEDIA_DETACH, tid, NULL);
+            }
+        }
+    } else if (menu == MENU_KEYMAP) {
+        if (row >= 0 && row < (int32_t)IVORY_KEYMAP_COUNT) {
+            uint32_t next_id = (uint32_t)row;
+            sdl_console_set_keymap(con, next_id);
+            if (state->ui_cb.on_keymap_changed != NULL) {
+                state->ui_cb.on_keymap_changed(state->ui_cb.ctx, next_id);
+            }
+        }
+    }
+}
+
 void sdl_console_poll_events(Xl1200Console *con) {
     if (!con || con->headless || !con->sdl_handle) {
         return;
@@ -1230,6 +1782,9 @@ void sdl_console_poll_events(Xl1200Console *con) {
     if (con->cpu_paused && con->mouse_captured) {
         release_mouse_capture(state, con);
     }
+
+    /* Drain any completed native file dialog result from portal thread */
+    drain_pending_dialog_result(state);
 
     int win_w = (int)state->width;
     int win_h = (int)state->height;
@@ -1254,6 +1809,8 @@ void sdl_console_poll_events(Xl1200Console *con) {
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             state->rctrl_down = false;
             state->rctrl_chorded = false;
+            state->active_menu = MENU_NONE;
+            state->hover_row = -1;
             release_mouse_capture(state, con);
             con->shutdown_armed = false;
             break;
@@ -1261,6 +1818,12 @@ void sdl_console_poll_events(Xl1200Console *con) {
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP: {
             bool is_down = (ev.type == SDL_EVENT_KEY_DOWN);
+            if (state->active_menu != MENU_NONE && is_down &&
+                ev.key.scancode == SDL_SCANCODE_ESCAPE) {
+                state->active_menu = MENU_NONE;
+                state->hover_row = -1;
+                break;
+            }
             if (is_down) {
                 if (ev.key.scancode == SDL_SCANCODE_RCTRL) {
                     if (!ev.key.repeat) {
@@ -1272,12 +1835,9 @@ void sdl_console_poll_events(Xl1200Console *con) {
                 }
             }
 
-            int keynum = sdl_console_scancode_to_symbolics_key((uint32_t)ev.key.scancode);
-            if (keynum >= 0 && con->input_sink.on_key != NULL) {
-                uint16_t prefix = is_down ? SLB_PKT_KEY_DOWN : SLB_PKT_KEY_UP;
-                con->input_sink.on_key(con->input_sink.ctx, con,
-                                       (uint16_t)(prefix | ((uint16_t)keynum & 0x7FU)));
-            }
+            ivory_keymap_handle_key(&state->keymap, (uint32_t)ev.key.scancode,
+                                    is_down, ev.key.repeat,
+                                    keymap_emit_to_console, con);
 
             if (!is_down && ev.key.scancode == SDL_SCANCODE_RCTRL) {
                 bool solo = state->rctrl_down && !state->rctrl_chorded;
@@ -1301,6 +1861,19 @@ void sdl_console_poll_events(Xl1200Console *con) {
                 } else {
                     con->mouse_buttons = buttons;
                 }
+            } else if (state->active_menu != MENU_NONE && win_rect.w > 0.0f && win_rect.h > 0.0f) {
+                int32_t mx = (int32_t)((ev.motion.x - win_rect.x) *
+                                       ((float)state->width / win_rect.w));
+                int32_t my = (int32_t)((ev.motion.y - win_rect.y) *
+                                       ((float)state->height / win_rect.h));
+                PopoverLayout lay;
+                int32_t next_hover = -1;
+                if (get_active_popover_layout(state, &lay) &&
+                    mx >= lay.x && mx < (lay.x + lay.w) &&
+                    my >= lay.row_y0 && my < (lay.row_y0 + lay.num_rows * lay.row_h)) {
+                    next_hover = (my - lay.row_y0) / lay.row_h;
+                }
+                state->hover_row = next_hover;
             }
             break;
         }
@@ -1343,15 +1916,70 @@ void sdl_console_poll_events(Xl1200Console *con) {
             }
             float fx = (ev.button.x - win_rect.x) * ((float)state->width / win_rect.w);
             float fy = (ev.button.y - win_rect.y) * ((float)state->height / win_rect.h);
+            int32_t px = (int32_t)fx;
+            int32_t py = (int32_t)fy;
+
             if (fx < 0.0f || fy < 0.0f ||
                 fx >= (float)state->width || fy >= (float)state->height) {
                 con->shutdown_armed = false;
+                state->active_menu = MENU_NONE;
+                state->hover_row = -1;
                 break;
             }
 
+            /* 1. If a popover is open, check click inside popover first */
+            if (state->active_menu != MENU_NONE) {
+                PopoverLayout lay;
+                if (get_active_popover_layout(state, &lay) &&
+                    px >= lay.x && px < (lay.x + lay.w) &&
+                    py >= lay.y && py < (lay.y + lay.h)) {
+                    if (py >= lay.row_y0 && py < (lay.row_y0 + lay.num_rows * lay.row_h)) {
+                        int32_t row = (py - lay.row_y0) / lay.row_h;
+                        handle_popover_click(state, con, row);
+                    }
+                    break;
+                }
+                /* If click wasn't on a status bar badge, dismiss popover WITHOUT capturing */
+                if (!con->status_bar_enabled || fy < (float)state->vram_h) {
+                    state->active_menu = MENU_NONE;
+                    state->hover_row = -1;
+                    con->shutdown_armed = false;
+                    break;
+                }
+            }
+
+            /* 2. Status bar controls & interactive badges */
             if (con->status_bar_enabled && fy >= (float)state->vram_h) {
-                int32_t bx = (int32_t)fx;
-                int32_t by = (int32_t)fy - (int32_t)state->vram_h;
+                if (point_in_rect(px, py, &state->km_badge_rect)) {
+                    state->active_menu = (state->active_menu == MENU_KEYMAP)
+                                             ? MENU_NONE
+                                             : MENU_KEYMAP;
+                    state->hover_row = -1;
+                    con->shutdown_armed = false;
+                    break;
+                }
+                if (point_in_rect(px, py, &state->cd_badge_rect)) {
+                    state->active_menu = (state->active_menu == MENU_CDROM)
+                                             ? MENU_NONE
+                                             : MENU_CDROM;
+                    state->hover_row = -1;
+                    con->shutdown_armed = false;
+                    break;
+                }
+                if (point_in_rect(px, py, &state->tape_badge_rect)) {
+                    state->active_menu = (state->active_menu == MENU_TAPE)
+                                             ? MENU_NONE
+                                             : MENU_TAPE;
+                    state->hover_row = -1;
+                    con->shutdown_armed = false;
+                    break;
+                }
+
+                state->active_menu = MENU_NONE;
+                state->hover_row = -1;
+
+                int32_t bx = px;
+                int32_t by = py - (int32_t)state->vram_h;
                 if (by >= (PANEL_BTN_Y_OFF - 2) &&
                     by < (PANEL_BTN_Y_OFF + PANEL_BTN_H + 2)) {
                     if (bx >= PANEL_BTN_NMI_X && bx < (PANEL_BTN_NMI_X + PANEL_BTN_W)) {
@@ -1382,7 +2010,7 @@ void sdl_console_poll_events(Xl1200Console *con) {
                 break;
             }
 
-            /* Left-click inside VRAM canvas enters hardware relative mouse capture */
+            /* 3. Left-click inside VRAM canvas enters hardware relative mouse capture */
             con->shutdown_armed = false;
             if (!con->cpu_paused && state->window &&
                 SDL_SetWindowRelativeMouseMode(state->window, true)) {
@@ -1420,6 +2048,7 @@ typedef struct VideoRecSlot {
     bool            cpu_paused;
     bool            shutdown_armed;
     bool            mouse_captured;
+    uint32_t        keymap_id;
     VideoStatusSnap status;
     uint32_t        repeat_count;
 } VideoRecSlot;
@@ -1532,9 +2161,10 @@ static void *video_rec_worker_main(void *arg) {
             if (s->draw_bar && rec->height >= (s->blit_h + XL1200_STATUS_BAR_HEIGHT)) {
                 render_status_bar_snap(s->cpu_halted, s->cpu_paused,
                                        s->shutdown_armed, s->mouse_captured,
+                                       s->keymap_id, MENU_NONE,
                                        &s->status, &w->holds,
                                        rec->argb_buf, rec->width, rec->height,
-                                       rec->height - XL1200_STATUS_BAR_HEIGHT);
+                                       rec->height - XL1200_STATUS_BAR_HEIGHT, NULL);
             }
             video_rec_encode_argb_to_bt601(rec);
             for (uint32_t r = 0U; r < s->repeat_count; r++) {
@@ -1628,6 +2258,7 @@ static bool video_rec_enqueue_snapshot(Xl1200VideoRec *rec, const Xl1200Console 
     s->cpu_paused = con->cpu_paused;
     s->shutdown_armed = con->shutdown_armed;
     s->mouse_captured = con->mouse_captured;
+    s->keymap_id = sdl_console_get_keymap(con);
     capture_status_snap(mem, &s->status);
     s->repeat_count = repeat_count;
 
