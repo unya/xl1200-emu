@@ -41,6 +41,11 @@ Examples:
   $(basename "$0") load /tmp/g.snap
   $(basename "$0") reload         # hot-reload libivory_core.so live!
   $(basename "$0") watch vma 0xF80002C3
+  $(basename "$0") mouse_pos      # inspect guest WIRED-MOUSE & 1:1 sync target
+  $(basename "$0") mouse_abs 512 384 [btn]  # move guest pointer to exact pixel
+  $(basename "$0") record start /tmp/demo.y4m 15  # start YUV4MPEG2 capture
+  $(basename "$0") record status  # show active Y4M recorder status/frames
+  $(basename "$0") record stop    # finalize and close Y4M video capture
   $(basename "$0") dump-panel /tmp/live.ppm
   $(basename "$0")                # interactive REPL (xl1200> )
 EOF

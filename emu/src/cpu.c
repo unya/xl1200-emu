@@ -147,6 +147,7 @@ void ivory_cpu_reset(IvoryCpu *cpu, uint32_t entry_vma) {
 
     cpu->chip_revision = 4U;
     cpu->address_mask = UINT32_C(0xFFFFFFFF);
+    ivory_fpa_reset(&cpu->fpa);
     cpu->ucode_rom_addr = 0U;
     cpu->ucode_rom_word_idx = 0U;
     cpu->trap_depth = 0;

@@ -11,12 +11,18 @@
  *   - genera-original/sys.sct/sys/console.lisp (*symbolics-keyboard-mapping*)
  */
 
+#include "ivory_core_api.h"
 #include "ivory_emu.h"
 
 #include <SDL3/SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+extern void ivory_ckpt_record_mouse(IvoryCheckpointStore *store, uint64_t instr_count,
+                                    int32_t dx, int32_t dy, uint8_t buttons) __attribute__((weak));
+#endif
 
 #define SLB_PKT_KEY_DOWN    0xC000U
 #define SLB_PKT_KEY_UP      0xD000U
@@ -81,12 +87,13 @@
 #define PANEL_BTN_H             17
 
 typedef struct SdlConsoleState {
-    SDL_Window   *window;
-    SDL_Renderer *renderer;
-    SDL_Texture  *texture;
-    uint32_t     *pixels;
-    uint32_t      width;
-    uint32_t      height;
+    SDL_Window      *window;
+    SDL_Renderer    *renderer;
+    SDL_Texture     *texture;
+    uint32_t        *pixels;
+    uint32_t         width;
+    uint32_t         height;
+    Xl1200MouseSync *mouse_sync;
 } SdlConsoleState;
 
 /* ========================================================================== *
@@ -722,7 +729,23 @@ void sdl_console_poll_events(Xl1200Console *con) {
         return;
     }
 
+    SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+    uint32_t vram_w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
     uint32_t vram_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+
+    int win_w = (int)state->width;
+    int win_h = (int)state->height;
+    if (state->window) {
+        int gw = 0;
+        int gh = 0;
+        if (SDL_GetWindowSize(state->window, &gw, &gh) && gw > 0 && gh > 0) {
+            win_w = gw;
+            win_h = gh;
+        }
+    }
+    float scale_x = (win_w > 0) ? ((float)state->width / (float)win_w) : 1.0f;
+    float scale_y = (win_h > 0) ? ((float)state->height / (float)win_h) : 1.0f;
+
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
@@ -744,24 +767,47 @@ void sdl_console_poll_events(Xl1200Console *con) {
         }
 
         case SDL_EVENT_MOUSE_MOTION: {
-            int32_t dx = (int32_t)ev.motion.xrel;
-            int32_t dy = (int32_t)ev.motion.yrel;
-            uint8_t buttons = sdl_mouse_mask_to_buttons(ev.motion.state);
-            if (con->input_sink.on_mouse != NULL) {
-                con->input_sink.on_mouse(con->input_sink.ctx, con, dx, dy, buttons);
+            Xl1200MouseSync *sync = state->mouse_sync;
+            if (sync && !sync->relative_mode && sync->valid) {
+                int32_t tx = (int32_t)(ev.motion.x * scale_x);
+                int32_t ty = (int32_t)(ev.motion.y * scale_y);
+                if (tx < 0) {
+                    tx = 0;
+                } else if ((uint32_t)tx >= vram_w) {
+                    tx = (int32_t)(vram_w - 1U);
+                }
+                if (ty < 0) {
+                    ty = 0;
+                } else if ((uint32_t)ty >= vram_h) {
+                    ty = (int32_t)(vram_h - 1U);
+                }
+                sync->target_x = tx;
+                sync->target_y = ty;
+                sync->pending = true;
+                sync->stall_count = 0U;
+                sync->servo_armed = false;
             } else {
-                con->mouse_buttons = buttons;
+                int32_t dx = (int32_t)ev.motion.xrel;
+                int32_t dy = (int32_t)ev.motion.yrel;
+                uint8_t buttons = sdl_mouse_mask_to_buttons(ev.motion.state);
+                if (con->input_sink.on_mouse != NULL) {
+                    con->input_sink.on_mouse(con->input_sink.ctx, con, dx, dy, buttons);
+                } else {
+                    con->mouse_buttons = buttons;
+                }
             }
             break;
         }
 
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP: {
-            if (con->status_bar_enabled && ev.button.y >= (float)vram_h) {
+            float mx = ev.button.x * scale_x;
+            float my = ev.button.y * scale_y;
+            if (con->status_bar_enabled && my >= (float)vram_h) {
                 if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
                     ev.button.button == SDL_BUTTON_LEFT) {
-                    int32_t bx = (int32_t)ev.button.x;
-                    int32_t by = (int32_t)ev.button.y - (int32_t)vram_h;
+                    int32_t bx = (int32_t)mx;
+                    int32_t by = (int32_t)my - (int32_t)vram_h;
                     if (by >= (PANEL_BTN_Y_OFF - 2) &&
                         by < (PANEL_BTN_Y_OFF + PANEL_BTN_H + 2)) {
                         if (bx >= PANEL_BTN_NMI_X && bx < (PANEL_BTN_NMI_X + PANEL_BTN_W)) {
@@ -786,7 +832,36 @@ void sdl_console_poll_events(Xl1200Console *con) {
                 uint8_t next_buttons = ev.button.down
                                            ? (uint8_t)(con->mouse_buttons | bit)
                                            : (uint8_t)(con->mouse_buttons & (uint8_t)~bit);
-                if (con->input_sink.on_mouse != NULL) {
+                Xl1200MouseSync *sync = state->mouse_sync;
+                if (sync && !sync->relative_mode && sync->valid) {
+                    int32_t tx = (int32_t)mx;
+                    int32_t ty = (int32_t)my;
+                    if (tx < 0) {
+                        tx = 0;
+                    } else if ((uint32_t)tx >= vram_w) {
+                        tx = (int32_t)(vram_w - 1U);
+                    }
+                    if (ty < 0) {
+                        ty = 0;
+                    } else if ((uint32_t)ty >= vram_h) {
+                        ty = (int32_t)(vram_h - 1U);
+                    }
+                    sync->target_x = tx;
+                    sync->target_y = ty;
+                    if (!sync->pending && sync->last_guest_x == tx && sync->last_guest_y == ty) {
+                        if (con->input_sink.on_mouse != NULL) {
+                            con->input_sink.on_mouse(con->input_sink.ctx, con, 0, 0, next_buttons);
+                        } else {
+                            con->mouse_buttons = next_buttons;
+                        }
+                    } else {
+                        sync->pending = true;
+                        sync->pending_btn_valid = true;
+                        sync->pending_buttons = next_buttons;
+                        sync->stall_count = 0U;
+                        sync->servo_armed = false;
+                    }
+                } else if (con->input_sink.on_mouse != NULL) {
                     con->input_sink.on_mouse(con->input_sink.ctx, con, 0, 0, next_buttons);
                 } else {
                     con->mouse_buttons = next_buttons;
@@ -799,4 +874,841 @@ void sdl_console_poll_events(Xl1200Console *con) {
             break;
         }
     }
+}
+
+/* ========================================================================== *
+ * Non-Relative 1:1 Pointer-Matching Mouse (Xl1200MouseSync)                  *
+ * Ground truth: genera-original/sys.sct/i-sys/wired-console.lisp:158-684     *
+ * ========================================================================== */
+
+#define WM_OFF_FEP_X         0U
+#define WM_OFF_FEP_Y         1U
+#define WM_OFF_X_POS         4U
+#define WM_OFF_Y_POS         5U
+#define WM_OFF_X_SPEED      12U
+#define WM_OFF_Y_SPEED      13U
+#define WM_OFF_X_SCALE      14U
+#define WM_OFF_Y_SCALE      15U
+#define WM_OFF_LAST_FEP_X   22U
+#define WM_OFF_LAST_FEP_Y   23U
+#define WM_OFF_X_FRAC       25U
+#define WM_OFF_Y_FRAC       26U
+#define WM_OFF_SCR_BUF_ADDR 28U
+#define WM_OFF_SCR_LOC_LINE 29U
+#define WM_OFF_SCR_BIT_OFF  30U
+#define WM_OFF_SCR_WIDTH    31U
+#define WM_OFF_SCR_HEIGHT   32U
+#define WM_OFF_SCR_BPP      33U
+
+#define MOUSE_SYNC_RESCAN_INSTR UINT64_C(5000000)
+#define MOUSE_SYNC_SERVO_INSTR  UINT64_C(20000)
+#define MOUSE_SYNC_STALL_LIMIT  3U
+
+typedef void (*MouseSyncRecordFn)(IvoryCheckpointStore *, uint64_t, int32_t, int32_t, uint8_t);
+
+static void mouse_sync_record_event(IvoryCheckpointStore *ckpts, uint64_t instr_count,
+                                    int32_t dx, int32_t dy, uint8_t buttons) {
+#if defined(__GNUC__) || defined(__clang__)
+    MouseSyncRecordFn fn = ivory_ckpt_record_mouse;
+    if (ckpts && fn) {
+        fn(ckpts, instr_count, dx, dy, buttons);
+    }
+#else
+    (void)ckpts;
+    (void)instr_count;
+    (void)dx;
+    (void)dy;
+    (void)buttons;
+#endif
+}
+
+static bool mouse_peek_slot(const IvoryCpu *cpu, const IvoryMem *mem,
+                            const IvoryCoreApi *api, uint32_t pma, IvoryWord *out) {
+    if (!mem || !api || !api->ivory_mem_peek_pma || !out) {
+        return false;
+    }
+    IvoryWord w;
+    if (!api->ivory_mem_peek_pma(mem, pma, &w)) {
+        return false;
+    }
+    for (int hop = 0; hop < 8; hop++) {
+        uint8_t dtp = (uint8_t)w.q.data_type;
+        if (dtp != DTP_ONE_Q_FORWARD && dtp != DTP_EXTERNAL_VALUE_CELL_POINTER) {
+            *out = w;
+            return true;
+        }
+        if (!cpu || !api->ivory_mem_peek_vma) {
+            return false;
+        }
+        if (!api->ivory_mem_peek_vma(cpu, (uint32_t)w.q.pointer, &w, NULL)) {
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool mouse_peek_fixnum(const IvoryCpu *cpu, const IvoryMem *mem,
+                              const IvoryCoreApi *api, uint32_t pma, int32_t *out) {
+    IvoryWord w;
+    if (!mouse_peek_slot(cpu, mem, api, pma, &w)) {
+        return false;
+    }
+    if (w.q.data_type != DTP_FIXNUM) {
+        return false;
+    }
+    if (out) {
+        *out = w.fixnum.value;
+    }
+    return true;
+}
+
+static bool mouse_check_screen_words(const MerlinBoard *board, const IvoryMem *mem,
+                                     const IvoryCoreApi *api, uint32_t base_pma) {
+    if (!mem || !api || !api->ivory_mem_peek_pma) {
+        return false;
+    }
+    if (mem->ram_words <= (WM_OFF_SCR_BPP + 1U) ||
+        base_pma > (mem->ram_words - (WM_OFF_SCR_BPP + 1U))) {
+        return false;
+    }
+
+    uint32_t exp_stride = (board && board->console.words_per_line != 0U)
+                              ? board->console.words_per_line
+                              : XL1200_VRAM_STRIDE_WORDS;
+    uint32_t vram_span = (mem->vram_words != 0U) ? mem->vram_words : IVORY_EMU_VRAM_WORDS;
+
+    IvoryWord w;
+    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_BUF_ADDR, &w) ||
+        w.q.data_type != DTP_PHYSICAL_ADDRESS ||
+        (uint32_t)w.q.pointer < MERLIN_VRAM_BASE_PMA ||
+        (uint32_t)w.q.pointer >= (MERLIN_VRAM_BASE_PMA + vram_span)) {
+        return false;
+    }
+    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_LOC_LINE, &w) ||
+        w.q.data_type != DTP_FIXNUM || (uint32_t)w.q.pointer != exp_stride) {
+        return false;
+    }
+    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_BIT_OFF, &w) ||
+        w.q.data_type != DTP_FIXNUM || (uint32_t)w.q.pointer > 31U) {
+        return false;
+    }
+    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_WIDTH, &w) ||
+        w.q.data_type != DTP_FIXNUM ||
+        (uint32_t)w.q.pointer < 256U || (uint32_t)w.q.pointer > 2048U) {
+        return false;
+    }
+    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_HEIGHT, &w) ||
+        w.q.data_type != DTP_FIXNUM ||
+        (uint32_t)w.q.pointer < 200U || (uint32_t)w.q.pointer > 2048U) {
+        return false;
+    }
+    if (!api->ivory_mem_peek_pma(mem, base_pma + WM_OFF_SCR_BPP, &w) ||
+        w.q.data_type != DTP_FIXNUM || (uint32_t)w.q.pointer != 1U) {
+        return false;
+    }
+    return true;
+}
+
+static bool mouse_validate_candidate(const IvoryCpu *cpu, const MerlinBoard *board,
+                                     const IvoryMem *mem, const IvoryCoreApi *api,
+                                     uint32_t base_pma) {
+    if (!mouse_check_screen_words(board, mem, api, base_pma)) {
+        return false;
+    }
+
+    int32_t gx = 0;
+    int32_t gy = 0;
+    int32_t xfrac = 0;
+    int32_t yfrac = 0;
+    int32_t fx = 0;
+    int32_t fy = 0;
+    int32_t lfx = 0;
+    int32_t lfy = 0;
+
+    if (!mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_X_POS, &gx) ||
+        gx < 0 || gx > 2048) {
+        return false;
+    }
+    if (!mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_Y_POS, &gy) ||
+        gy < 0 || gy > 2048) {
+        return false;
+    }
+    if (!mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_X_FRAC, &xfrac) ||
+        xfrac < 0 || xfrac > 1023) {
+        return false;
+    }
+    if (!mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_Y_FRAC, &yfrac) ||
+        yfrac < 0 || yfrac > 1023) {
+        return false;
+    }
+    if (!mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_FEP_X, &fx) ||
+        !mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_FEP_Y, &fy) ||
+        !mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_LAST_FEP_X, &lfx) ||
+        !mouse_peek_fixnum(cpu, mem, api, base_pma + WM_OFF_LAST_FEP_Y, &lfy)) {
+        return false;
+    }
+    return true;
+}
+
+static bool mouse_locate_struct(Xl1200MouseSync *ms, const IvoryCpu *cpu,
+                                const MerlinBoard *board, const IvoryMem *mem,
+                                const IvoryCoreApi *api) {
+    if (!ms || !cpu || !board || !mem || !api || !api->ivory_mem_peek_pma) {
+        return false;
+    }
+
+    if (ms->valid) {
+        if (mouse_check_screen_words(board, mem, api, ms->struct_pma)) {
+            return true;
+        }
+        ms->valid = false;
+    }
+
+    if (mem->ram_words <= (WM_OFF_SCR_BPP + 1U)) {
+        ms->locator_checked = true;
+        ms->valid = false;
+        return false;
+    }
+
+    uint32_t vram_span = (mem->vram_words != 0U) ? mem->vram_words : IVORY_EMU_VRAM_WORDS;
+    uint32_t limit = mem->ram_words - (WM_OFF_SCR_BPP - WM_OFF_SCR_BUF_ADDR);
+
+    for (uint32_t p = WM_OFF_SCR_BUF_ADDR; p < limit; p++) {
+        IvoryWord w0;
+        if (!api->ivory_mem_peek_pma(mem, p, &w0)) {
+            continue;
+        }
+        if (w0.q.data_type != DTP_PHYSICAL_ADDRESS ||
+            (uint32_t)w0.q.pointer < MERLIN_VRAM_BASE_PMA ||
+            (uint32_t)w0.q.pointer >= (MERLIN_VRAM_BASE_PMA + vram_span)) {
+            continue;
+        }
+        uint32_t base_pma = p - WM_OFF_SCR_BUF_ADDR;
+        if (mouse_validate_candidate(cpu, board, mem, api, base_pma)) {
+            ms->struct_pma = base_pma;
+            ms->off_fep_x = WM_OFF_FEP_X;
+            ms->off_fep_y = WM_OFF_FEP_Y;
+            ms->off_x_pos = WM_OFF_X_POS;
+            ms->off_y_pos = WM_OFF_Y_POS;
+            ms->off_x_speed = WM_OFF_X_SPEED;
+            ms->off_y_speed = WM_OFF_Y_SPEED;
+            ms->off_x_scale = WM_OFF_X_SCALE;
+            ms->off_y_scale = WM_OFF_Y_SCALE;
+            ms->off_last_fep_x = WM_OFF_LAST_FEP_X;
+            ms->off_last_fep_y = WM_OFF_LAST_FEP_Y;
+            ms->off_x_frac = WM_OFF_X_FRAC;
+            ms->off_y_frac = WM_OFF_Y_FRAC;
+            ms->off_screen_w = WM_OFF_SCR_WIDTH;
+            ms->valid = true;
+            ms->locator_checked = true;
+            return true;
+        }
+    }
+
+    ms->valid = false;
+    ms->locator_checked = true;
+    return false;
+}
+
+static void mouse_read_scale_array(const IvoryCpu *cpu, const IvoryMem *mem,
+                                   const IvoryCoreApi *api, uint32_t slot_pma,
+                                   bool is_y, int32_t out_scale[16]) {
+    /* Authentic Genera defaults (wired-console.lisp:677-684) */
+    out_scale[0] = 80;
+    out_scale[1] = is_y ? 614 : 682;
+    out_scale[2] = INT32_MAX;
+    out_scale[3] = is_y ? 1228 : 1365;
+    for (int i = 4; i < 16; i++) {
+        out_scale[i] = 2000;
+    }
+
+    if (!cpu || !mem || !api || !api->ivory_mem_peek_vma) {
+        return;
+    }
+
+    IvoryWord slot_word;
+    if (!mouse_peek_slot(cpu, mem, api, slot_pma, &slot_word) ||
+        slot_word.q.data_type != DTP_ARRAY) {
+        return;
+    }
+
+    uint32_t arr_vma = (uint32_t)slot_word.q.pointer;
+    IvoryWord hdr;
+    for (int hop = 0; hop < 4; hop++) {
+        if (!api->ivory_mem_peek_vma(cpu, arr_vma, &hdr, NULL)) {
+            return;
+        }
+        uint8_t dtp = (uint8_t)hdr.q.data_type;
+        if (dtp == DTP_HEADER_FORWARD || dtp == DTP_ONE_Q_FORWARD || dtp == DTP_GC_FORWARD) {
+            arr_vma = (uint32_t)hdr.q.pointer;
+            continue;
+        }
+        break;
+    }
+
+    if (hdr.q.data_type != DTP_HEADER_I ||
+        hdr.array_header.header_type != IVORY_HEADER_I_ARRAY ||
+        hdr.array_header.byte_packing != 0U) {
+        return;
+    }
+
+    uint8_t elt_type = (uint8_t)hdr.array_header.element_type;
+    if (elt_type != IVORY_ARRAY_ELT_FIXNUM && elt_type != IVORY_ARRAY_ELT_OBJECT) {
+        return;
+    }
+
+    uint32_t len = 0U;
+    uint32_t data_vma = 0U;
+    if (hdr.array_header.long_prefix_bit == 0U) {
+        len = (uint32_t)hdr.array_header.short_length;
+        data_vma = arr_vma + 1U;
+    } else if (hdr.long_array_header.displaced == 0U &&
+               hdr.long_array_header.dimensions == 1U) {
+        IvoryWord len_w;
+        if (!api->ivory_mem_peek_vma(cpu, arr_vma + 1U, &len_w, NULL) ||
+            len_w.q.data_type != DTP_FIXNUM) {
+            return;
+        }
+        len = (uint32_t)len_w.q.pointer;
+        data_vma = arr_vma + 2U;
+    } else {
+        return;
+    }
+
+    if (len < 4U) {
+        return;
+    }
+    uint32_t count = (len < 16U) ? len : 16U;
+    int32_t tmp[16];
+    for (int i = 0; i < 16; i++) {
+        tmp[i] = out_scale[i];
+    }
+
+    for (uint32_t i = 0U; i < count; i++) {
+        IvoryWord ew;
+        if (!api->ivory_mem_peek_vma(cpu, data_vma + i, &ew, NULL)) {
+            return;
+        }
+        if (elt_type == IVORY_ARRAY_ELT_OBJECT && ew.q.data_type != DTP_FIXNUM) {
+            return;
+        }
+        tmp[i] = ew.fixnum.value;
+    }
+
+    if (tmp[1] <= 0 || tmp[3] <= 0) {
+        return;
+    }
+    for (int i = 0; i < 16; i++) {
+        out_scale[i] = tmp[i];
+    }
+}
+
+static int32_t ash_right_10(int64_t val) {
+    if (val >= 0) {
+        return (int32_t)(val >> 10);
+    }
+    return (int32_t)(-(((-val) + 1023) >> 10));
+}
+
+/*
+ * Exact inverse of Genera `scale-one` (wired-console.lisp:449-466) for one axis.
+ */
+static int32_t mouse_solve_axis_delta(int32_t err, int32_t frac, int32_t speed,
+                                      const int32_t scale[16]) {
+    if (err == 0) {
+        return 0;
+    }
+    int32_t dir = (err > 0) ? 1 : -1;
+    int32_t decayed = 0;
+    if (speed > 0) {
+        decayed = speed - (int32_t)(((uint32_t)speed >> 4) & UINT32_C(0x07FFFFFF)) - 1;
+        if (decayed < 0) {
+            decayed = 0;
+        }
+    }
+
+    int32_t best_d = dir;
+    int64_t best_rem = INT64_MAX;
+    bool best_moves = false;
+
+    for (int32_t mag = 1; mag <= 64; mag++) {
+        int32_t d = dir * mag;
+        int32_t sp1 = decayed + 4 * mag;
+        int32_t mult = scale[15];
+        for (int i = 0; i < 14; i += 2) {
+            if (scale[i] > sp1) {
+                mult = scale[i + 1];
+                break;
+            }
+        }
+        int64_t scaled = (int64_t)frac + (int64_t)mult * (int64_t)d;
+        int32_t delta_px = ash_right_10(scaled);
+        int64_t diff = (int64_t)delta_px - (int64_t)err;
+        int64_t rem = (diff < 0) ? -diff : diff;
+        bool moves = (delta_px != 0);
+
+        bool better = false;
+        if (rem < best_rem) {
+            better = true;
+        } else if (rem == best_rem && moves && !best_moves) {
+            better = true;
+        }
+        if (better) {
+            best_rem = rem;
+            best_d = d;
+            best_moves = moves;
+            if (rem == 0) {
+                break;
+            }
+        }
+    }
+
+    /*
+     * If high-speed scaling (decayed >= scale[0]) would overshoot so far that
+     * even |d| == 1 fails to reduce |err| (e.g. err=+1, mult=1365 -> delta=+2),
+     * return 0 so speed decays cleanly below scale[0] without oscillating.
+     */
+    int64_t abs_err = (err < 0) ? -(int64_t)err : (int64_t)err;
+    if (best_rem >= abs_err && decayed >= scale[0]) {
+        return 0;
+    }
+
+    return best_d;
+}
+
+void sdl_console_set_mouse_sync(Xl1200Console *con, Xl1200MouseSync *sync) {
+    if (!con || !con->sdl_handle) {
+        return;
+    }
+    SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+    state->mouse_sync = sync;
+}
+
+void mouse_sync_init(Xl1200MouseSync *ms, bool relative_mode) {
+    if (!ms) {
+        return;
+    }
+    memset(ms, 0, sizeof(*ms));
+    ms->relative_mode = relative_mode;
+}
+
+bool mouse_sync_get_guest_pos(Xl1200MouseSync *ms, const IvoryCpu *cpu,
+                              const MerlinBoard *board, const IvoryMem *mem,
+                              const IvoryCoreApi *api,
+                              int32_t *out_x, int32_t *out_y) {
+    if (!ms || !cpu || !board || !mem || !api || !api->ivory_mem_peek_pma) {
+        if (out_x) {
+            *out_x = 0;
+        }
+        if (out_y) {
+            *out_y = 0;
+        }
+        return false;
+    }
+
+    if (!mouse_locate_struct(ms, cpu, board, mem, api)) {
+        if (out_x) {
+            *out_x = 0;
+        }
+        if (out_y) {
+            *out_y = 0;
+        }
+        return false;
+    }
+
+    int32_t gx = 0;
+    int32_t gy = 0;
+    if (!mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_x_pos, &gx) ||
+        !mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_y_pos, &gy)) {
+        ms->valid = false;
+        if (out_x) {
+            *out_x = 0;
+        }
+        if (out_y) {
+            *out_y = 0;
+        }
+        return false;
+    }
+
+    ms->last_guest_x = gx;
+    ms->last_guest_y = gy;
+    if (out_x) {
+        *out_x = gx;
+    }
+    if (out_y) {
+        *out_y = gy;
+    }
+    return true;
+}
+
+void mouse_sync_step(Xl1200MouseSync *ms, const IvoryCpu *cpu,
+                     MerlinBoard *board, const IvoryMem *mem,
+                     const IvoryCoreApi *api, IvoryCheckpointStore *ckpts) {
+    if (!ms || !cpu || !board || !mem || !api || !api->console_hw_push_mouse || cpu->halted) {
+        return;
+    }
+    if (ms->relative_mode) {
+        return;
+    }
+
+    if (!ms->valid) {
+        bool due = !ms->locator_checked ||
+                   (cpu->instr_count < ms->last_servo_instr) ||
+                   ((cpu->instr_count - ms->last_servo_instr) >= MOUSE_SYNC_RESCAN_INSTR);
+        if (due) {
+            (void)mouse_locate_struct(ms, cpu, board, mem, api);
+            ms->last_servo_instr = cpu->instr_count;
+        }
+        if (!ms->valid) {
+            return;
+        }
+    }
+
+    if (!ms->pending && !ms->pending_btn_valid) {
+        return;
+    }
+
+    /* Wait until SLB Ch.A RX FIFO is drained by guest DMA/ISR */
+    if (board->console.rx_head != board->console.rx_tail) {
+        return;
+    }
+
+    /* Rate-limit bursts to give Genera's 15ms motion handler time to process */
+    if (ms->last_servo_instr != 0U &&
+        cpu->instr_count >= ms->last_servo_instr &&
+        (cpu->instr_count - ms->last_servo_instr) < MOUSE_SYNC_SERVO_INSTR) {
+        return;
+    }
+
+    int32_t prev_gx = ms->last_guest_x;
+    int32_t prev_gy = ms->last_guest_y;
+    int32_t gx = 0;
+    int32_t gy = 0;
+    if (!mouse_sync_get_guest_pos(ms, cpu, board, mem, api, &gx, &gy)) {
+        return;
+    }
+
+    /* Wait for Genera's 15ms wired-mouse-handle-motion to consume prior FEP delta */
+    int32_t fep_x = 0;
+    int32_t fep_y = 0;
+    int32_t last_fep_x = 0;
+    int32_t last_fep_y = 0;
+    if (!mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_fep_x, &fep_x) ||
+        !mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_fep_y, &fep_y) ||
+        !mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_last_fep_x, &last_fep_x) ||
+        !mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_last_fep_y, &last_fep_y)) {
+        return;
+    }
+    if (fep_x != last_fep_x || fep_y != last_fep_y) {
+        return;
+    }
+
+    int32_t err_x = ms->target_x - gx;
+    int32_t err_y = ms->target_y - gy;
+
+    if (err_x == 0 && err_y == 0) {
+        ms->pending = false;
+        ms->stall_count = 0U;
+        ms->servo_armed = false;
+        if (ms->pending_btn_valid) {
+            uint8_t btns = ms->pending_buttons;
+            ms->pending_btn_valid = false;
+            mouse_sync_record_event(ckpts, cpu->instr_count, 0, 0, btns);
+            api->console_hw_push_mouse(&board->console, 0, 0, btns);
+            ms->packets_sent++;
+            ms->last_servo_instr = cpu->instr_count;
+        }
+        return;
+    }
+
+    int32_t x_spd = 0;
+    int32_t y_spd = 0;
+    int32_t x_frac = 0;
+    int32_t y_frac = 0;
+    (void)mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_x_speed, &x_spd);
+    (void)mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_y_speed, &y_spd);
+    (void)mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_x_frac, &x_frac);
+    (void)mouse_peek_fixnum(cpu, mem, api, ms->struct_pma + ms->off_y_frac, &y_frac);
+    if (x_frac < 0 || x_frac > 1023) {
+        x_frac &= 1023;
+    }
+    if (y_frac < 0 || y_frac > 1023) {
+        y_frac &= 1023;
+    }
+
+    int32_t x_scale[16];
+    int32_t y_scale[16];
+    mouse_read_scale_array(cpu, mem, api, ms->struct_pma + ms->off_x_scale, false, x_scale);
+    mouse_read_scale_array(cpu, mem, api, ms->struct_pma + ms->off_y_scale, true, y_scale);
+
+    int32_t dx = mouse_solve_axis_delta(err_x, x_frac, x_spd, x_scale);
+    int32_t dy = mouse_solve_axis_delta(err_y, y_frac, y_spd, y_scale);
+    bool cooling = (err_x != 0 && dx == 0) || (err_y != 0 && dy == 0);
+
+    /*
+     * Edge-clamp / stall guard: if Genera clamps tv:mouse-x / tv:mouse-y at a
+     * sheet or screen boundary and 3 consecutive settled ticks produce zero
+     * cursor movement (gx == prev_gx && gy == prev_gy) while no axis is waiting
+     * for high-speed decay, stop retrying and deliver any deferred button edge.
+     */
+    if (ms->servo_armed && !cooling) {
+        if (gx != prev_gx || gy != prev_gy) {
+            ms->stall_count = 0U;
+        } else {
+            ms->stall_count++;
+            if (ms->stall_count >= MOUSE_SYNC_STALL_LIMIT) {
+                ms->pending = false;
+                ms->stall_count = 0U;
+                ms->servo_armed = false;
+                if (ms->pending_btn_valid) {
+                    uint8_t btns = ms->pending_buttons;
+                    ms->pending_btn_valid = false;
+                    mouse_sync_record_event(ckpts, cpu->instr_count, 0, 0, btns);
+                    api->console_hw_push_mouse(&board->console, 0, 0, btns);
+                    ms->packets_sent++;
+                    ms->last_servo_instr = cpu->instr_count;
+                }
+                return;
+            }
+        }
+    }
+
+    if (dx == 0 && dy == 0) {
+        ms->last_servo_instr = cpu->instr_count;
+        return;
+    }
+
+    uint8_t cur_buttons = board->console.mouse_buttons;
+    mouse_sync_record_event(ckpts, cpu->instr_count, dx, dy, cur_buttons);
+    api->console_hw_push_mouse(&board->console, dx, dy, cur_buttons);
+
+    uint32_t ax = (uint32_t)(dx < 0 ? -dx : dx);
+    uint32_t ay = (uint32_t)(dy < 0 ? -dy : dy);
+    ms->packets_sent += (uint64_t)((ax > ay) ? ax : ay);
+    ms->last_servo_instr = cpu->instr_count;
+    ms->servo_armed = true;
+}
+
+/* ========================================================================== *
+ * Built-In YUV4MPEG2 (.y4m) Video Recorder (Xl1200VideoRec)                  *
+ * ========================================================================== */
+
+static uint8_t clamp_u8(int32_t v) {
+    if (v < 0) {
+        return 0U;
+    }
+    if (v > 255) {
+        return 255U;
+    }
+    return (uint8_t)v;
+}
+
+static void video_rec_encode_bt601(Xl1200VideoRec *rec, Xl1200Console *con,
+                                   const IvoryMem *mem) {
+    uint32_t w = rec->width;
+    uint32_t h = rec->height;
+    uint32_t cw = w >> 1;
+    uint32_t ch = h >> 1;
+
+    sdl_console_compose_frame(con, mem, rec->argb_buf, w, h);
+
+    for (uint32_t y = 0U; y < h; y++) {
+        const uint32_t *src = rec->argb_buf + (size_t)y * (size_t)w;
+        uint8_t *dst_y = rec->y_buf + (size_t)y * (size_t)w;
+        for (uint32_t x = 0U; x < w; x++) {
+            uint32_t px = src[x];
+            int32_t r = (int32_t)((px >> 16) & 0xFFU);
+            int32_t g = (int32_t)((px >> 8) & 0xFFU);
+            int32_t b = (int32_t)(px & 0xFFU);
+            dst_y[x] = clamp_u8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+        }
+    }
+
+    for (uint32_t by = 0U; by < ch; by++) {
+        const uint32_t *row0 = rec->argb_buf + (size_t)(by * 2U) * (size_t)w;
+        const uint32_t *row1 = row0 + (size_t)w;
+        uint8_t *dst_u = rec->u_buf + (size_t)by * (size_t)cw;
+        uint8_t *dst_v = rec->v_buf + (size_t)by * (size_t)cw;
+        for (uint32_t bx = 0U; bx < cw; bx++) {
+            uint32_t x0 = bx * 2U;
+            uint32_t p00 = row0[x0];
+            uint32_t p01 = row0[x0 + 1U];
+            uint32_t p10 = row1[x0];
+            uint32_t p11 = row1[x0 + 1U];
+
+            int32_t r = (int32_t)(((p00 >> 16) & 0xFFU) + ((p01 >> 16) & 0xFFU) +
+                                  ((p10 >> 16) & 0xFFU) + ((p11 >> 16) & 0xFFU) + 2U) >> 2;
+            int32_t g = (int32_t)(((p00 >> 8) & 0xFFU) + ((p01 >> 8) & 0xFFU) +
+                                  ((p10 >> 8) & 0xFFU) + ((p11 >> 8) & 0xFFU) + 2U) >> 2;
+            int32_t b = (int32_t)((p00 & 0xFFU) + (p01 & 0xFFU) +
+                                  (p10 & 0xFFU) + (p11 & 0xFFU) + 2U) >> 2;
+
+            dst_u[bx] = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+            dst_v[bx] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+        }
+    }
+}
+
+static bool video_rec_flush_encoded_frame(Xl1200VideoRec *rec) {
+    size_t y_bytes = (size_t)rec->width * (size_t)rec->height;
+    size_t uv_bytes = (size_t)(rec->width >> 1) * (size_t)(rec->height >> 1);
+    if (fwrite("FRAME\n", 1U, 6U, rec->fp) != 6U ||
+        fwrite(rec->y_buf, 1U, y_bytes, rec->fp) != y_bytes ||
+        fwrite(rec->u_buf, 1U, uv_bytes, rec->fp) != uv_bytes ||
+        fwrite(rec->v_buf, 1U, uv_bytes, rec->fp) != uv_bytes) {
+        return false;
+    }
+    rec->frames_written++;
+    return true;
+}
+
+IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
+                            Xl1200Console *con, const IvoryMem *mem, uint32_t cur_clock_us) {
+    if (!rec || !path || path[0] == '\0' || !con || !mem) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (rec->active) {
+        video_rec_stop(rec, NULL, NULL);
+    }
+
+    uint32_t clamped_fps = (fps == 0U) ? 15U : fps;
+    if (clamped_fps > 60U) {
+        clamped_fps = 60U;
+    }
+
+    uint32_t w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
+    uint32_t h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    uint32_t total_h = con->status_bar_enabled ? (h + XL1200_STATUS_BAR_HEIGHT) : h;
+    w &= ~UINT32_C(1);
+    total_h &= ~UINT32_C(1);
+    if (w == 0U || total_h == 0U) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        return IVORY_ERR_IO;
+    }
+
+    size_t y_bytes = (size_t)w * (size_t)total_h;
+    size_t uv_bytes = (size_t)(w >> 1) * (size_t)(total_h >> 1);
+    uint32_t *argb_buf = (uint32_t *)malloc(y_bytes * sizeof(uint32_t));
+    uint8_t *y_buf = (uint8_t *)malloc(y_bytes);
+    uint8_t *u_buf = (uint8_t *)malloc(uv_bytes);
+    uint8_t *v_buf = (uint8_t *)malloc(uv_bytes);
+    if (!argb_buf || !y_buf || !u_buf || !v_buf) {
+        free(argb_buf);
+        free(y_buf);
+        free(u_buf);
+        free(v_buf);
+        fclose(fp);
+        return IVORY_ERR_OOM;
+    }
+
+    if (fprintf(fp, "YUV4MPEG2 W%u H%u F%u:1 Ip A1:1 C420mpeg2\n", w, total_h, clamped_fps) < 0) {
+        free(argb_buf);
+        free(y_buf);
+        free(u_buf);
+        free(v_buf);
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
+
+    memset(rec, 0, sizeof(*rec));
+    rec->fp = fp;
+    rec->active = true;
+    rec->fps = clamped_fps;
+    rec->frame_interval_us = UINT32_C(1000000) / clamped_fps;
+    rec->width = w;
+    rec->height = total_h;
+    rec->has_last_us = true;
+    rec->last_clock_us = cur_clock_us;
+    rec->virtual_us = 0U;
+    rec->next_capture_us = (uint64_t)rec->frame_interval_us;
+    rec->frames_written = 0U;
+    rec->argb_buf = argb_buf;
+    rec->y_buf = y_buf;
+    rec->u_buf = u_buf;
+    rec->v_buf = v_buf;
+    snprintf(rec->path, sizeof(rec->path), "%s", path);
+
+    video_rec_encode_bt601(rec, con, mem);
+    if (!video_rec_flush_encoded_frame(rec)) {
+        video_rec_stop(rec, NULL, NULL);
+        return IVORY_ERR_IO;
+    }
+    return IVORY_OK;
+}
+
+void video_rec_maybe_capture(Xl1200VideoRec *rec, Xl1200Console *con,
+                             const IvoryMem *mem, uint32_t cur_clock_us) {
+    if (!rec || !rec->active || !rec->fp || !con || !mem) {
+        return;
+    }
+
+    if (!rec->has_last_us) {
+        rec->has_last_us = true;
+        rec->last_clock_us = cur_clock_us;
+        return;
+    }
+
+    uint32_t delta_us = (uint32_t)(cur_clock_us - rec->last_clock_us);
+    rec->last_clock_us = cur_clock_us;
+    if (delta_us == 0U) {
+        return;
+    }
+
+    if (delta_us > UINT32_C(1000000)) {
+        /* Large forward jump or clock rewind/load: emit 1 resync frame cleanly */
+        video_rec_encode_bt601(rec, con, mem);
+        if (!video_rec_flush_encoded_frame(rec)) {
+            video_rec_stop(rec, NULL, NULL);
+            return;
+        }
+        rec->next_capture_us = rec->virtual_us + (uint64_t)rec->frame_interval_us;
+        return;
+    }
+
+    rec->virtual_us += (uint64_t)delta_us;
+    if (rec->virtual_us < rec->next_capture_us) {
+        return;
+    }
+
+    video_rec_encode_bt601(rec, con, mem);
+    uint32_t written = 0U;
+    while (rec->virtual_us >= rec->next_capture_us && written < 4U) {
+        if (!video_rec_flush_encoded_frame(rec)) {
+            video_rec_stop(rec, NULL, NULL);
+            return;
+        }
+        rec->next_capture_us += (uint64_t)rec->frame_interval_us;
+        written++;
+    }
+    if (rec->virtual_us >= rec->next_capture_us) {
+        rec->next_capture_us = rec->virtual_us + (uint64_t)rec->frame_interval_us;
+    }
+}
+
+void video_rec_stop(Xl1200VideoRec *rec, Xl1200Console *con, const IvoryMem *mem) {
+    if (!rec) {
+        return;
+    }
+    if (rec->active && rec->fp && con && mem) {
+        video_rec_encode_bt601(rec, con, mem);
+        (void)video_rec_flush_encoded_frame(rec);
+    }
+    if (rec->fp) {
+        fflush(rec->fp);
+        fclose(rec->fp);
+        rec->fp = NULL;
+    }
+    free(rec->argb_buf);
+    free(rec->y_buf);
+    free(rec->u_buf);
+    free(rec->v_buf);
+    rec->argb_buf = NULL;
+    rec->y_buf = NULL;
+    rec->u_buf = NULL;
+    rec->v_buf = NULL;
+    rec->active = false;
 }

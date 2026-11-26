@@ -1934,6 +1934,86 @@ static void test_scsi_overlay_export_import(void) {
     printf("PASS: test_scsi_overlay_export_import\n");
 }
 
+static void test_merlin_cache_control(void) {
+    MerlinBoard board;
+    merlin_init(&board, true);
+
+    IvoryWord w = {0};
+
+    /* Verify register PMA and reset defaults (sysdef.lisp:2147-2163, command-loop.lisp:256-259) */
+    assert(MERLIN_CACHE_CTRL_PMA == UINT32_C(0x0A000004));
+    assert(board.proc_control.bits.disable_cache == 0U);
+    assert(merlin_io_read(&board, MERLIN_CACHE_CTRL_PMA, &w) == IVORY_OK);
+    assert(w.q.data_type == DTP_FIXNUM);
+    assert(w.q.pointer == MERLIN_CACHE_MODE_ENABLED);
+    assert((w.q.pointer & MERLIN_CACHE_MODE_MASK) == 2U);
+
+    /* Genera with-merlin-II-cache-disabled RMW sequence (debugger/itrap-dispatch.lisp:300-311) */
+    uint32_t saved = w.q.pointer;
+    uint32_t disabled = (saved & ~MERLIN_CACHE_MODE_MASK) | MERLIN_CACHE_MODE_DISABLED;
+    assert(merlin_io_write(&board, MERLIN_CACHE_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, disabled)) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_CACHE_CTRL_PMA, &w) == IVORY_OK);
+    assert(w.q.data_type == DTP_FIXNUM && w.q.pointer == MERLIN_CACHE_MODE_DISABLED);
+
+    uint32_t restored = (w.q.pointer & ~MERLIN_CACHE_MODE_MASK) | (saved & MERLIN_CACHE_MODE_MASK);
+    assert(merlin_io_write(&board, MERLIN_CACHE_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, restored)) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_CACHE_CTRL_PMA, &w) == IVORY_OK);
+    assert(w.q.data_type == DTP_FIXNUM && w.q.pointer == MERLIN_CACHE_MODE_ENABLED);
+
+    /* All 2-bit mode values round-trip cleanly */
+    const uint32_t modes[4] = {
+        MERLIN_CACHE_MODE_RESERVED,
+        MERLIN_CACHE_MODE_INST_ENABLED,
+        MERLIN_CACHE_MODE_ENABLED,
+        MERLIN_CACHE_MODE_DISABLED,
+    };
+    for (uint32_t i = 0U; i < 4U; i++) {
+        assert(merlin_io_write(&board, MERLIN_CACHE_CTRL_PMA,
+                               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, modes[i])) == IVORY_OK);
+        assert(merlin_io_read(&board, MERLIN_CACHE_CTRL_PMA, &w) == IVORY_OK);
+        assert(w.q.pointer == modes[i]);
+    }
+
+    /* DIAGNOSTIC-MODE (<2>) persists; CLEAR-TAGS (<3>) and reserved high bits self-clear */
+    uint32_t diag_enabled = MERLIN_CACHE_MODE_ENABLED | MERLIN_CACHE_DIAG_MODE_BIT;
+    assert(merlin_io_write(&board, MERLIN_CACHE_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, diag_enabled)) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_CACHE_CTRL_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == diag_enabled);
+
+    assert(merlin_io_write(&board, MERLIN_CACHE_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+                                           diag_enabled | MERLIN_CACHE_CLEAR_TAGS_BIT)) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_CACHE_CTRL_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == diag_enabled);
+    assert((w.q.pointer & MERLIN_CACHE_CLEAR_TAGS_BIT) == 0U);
+
+    assert(merlin_io_write(&board, MERLIN_CACHE_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+                                           UINT32_C(0xFFFFFFF8) | MERLIN_CACHE_MODE_ENABLED)) == IVORY_OK);
+    assert(merlin_io_read(&board, MERLIN_CACHE_CTRL_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == MERLIN_CACHE_MODE_ENABLED);
+
+    /* Cold and warm resets restore MERLIN_CACHE_MODE_ENABLED (2) */
+    assert(merlin_io_write(&board, MERLIN_CACHE_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+                                           MERLIN_CACHE_MODE_DISABLED | MERLIN_CACHE_DIAG_MODE_BIT)) == IVORY_OK);
+    merlin_reset(&board);
+    assert(merlin_io_read(&board, MERLIN_CACHE_CTRL_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == MERLIN_CACHE_MODE_ENABLED);
+
+    assert(merlin_io_write(&board, MERLIN_CACHE_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+                                           MERLIN_CACHE_MODE_DISABLED | MERLIN_CACHE_DIAG_MODE_BIT)) == IVORY_OK);
+    merlin_warm_reset(&board);
+    assert(merlin_io_read(&board, MERLIN_CACHE_CTRL_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == MERLIN_CACHE_MODE_ENABLED);
+
+    printf("PASS: test_merlin_cache_control\n");
+}
+
 int main(void) {
     test_nvram_and_tod();
     test_timers_and_irq_aggregation();
@@ -1942,6 +2022,7 @@ int main(void) {
     test_bus_routing_and_faults();
     test_scsi_tape_simh_and_multi_device();
     test_scsi_overlay_export_import();
+    test_merlin_cache_control();
     printf("ALL MERLIN TESTS PASSED\n");
     return 0;
 }

@@ -504,15 +504,19 @@ static void test_sequencer_evcp_calls_and_closures(void) {
 
     /*
      * Verify external_clock (CLOCK_MONOTONIC real-time mode) & IvoryCpu ABI layout:
-     *   - _reserved keeps 15 uint64_t slots alongside external_clock + _clk_pad[7].
+     *   - _reserved keeps 9 uint64_t slots alongside external_clock + _clk_pad[7] + fpa (48 B).
      *   - When external_clock == true: merlin_tick is called every instruction with
      *     tick_us == 0U (DMA remains immediate), and microsecond_clock stays unchanged.
      *   - Toggling external_clock == false resumes 1U every IVORY_INSTRS_PER_US (4) instrs.
      */
-    _Static_assert((sizeof(((IvoryCpu *)0)->_reserved) / sizeof(uint64_t)) == 15U,
-                   "IvoryCpu._reserved must remain 15 uint64_t slots");
+    _Static_assert((sizeof(((IvoryCpu *)0)->_reserved) / sizeof(uint64_t)) == 9U,
+                   "IvoryCpu._reserved must remain 9 uint64_t slots");
     _Static_assert(sizeof(((IvoryCpu *)0)->external_clock) + sizeof(((IvoryCpu *)0)->_clk_pad) == 8U,
                    "external_clock + _clk_pad must occupy 8 bytes");
+    _Static_assert(sizeof(IvoryFpaState) == 48U,
+                   "IvoryFpaState must occupy 48 bytes (6 uint64_t slots)");
+    _Static_assert(sizeof(IvoryCpu) == 2184U,
+                   "IvoryCpu ABI size must remain 2184 bytes");
 
     reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001040));
     for (uint32_t w = 0U; w < 16U; w++) {

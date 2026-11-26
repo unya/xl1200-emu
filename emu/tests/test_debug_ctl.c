@@ -615,6 +615,76 @@ int main(void) {
                     "clock deterministic did not restore deterministic mode");
     }
 
+    /* 19c. Mouse sync (mouse_pos / mouse_abs) and Y4M video recording (record start/status/stop) */
+    {
+        char y4m_path[128];
+        snprintf(y4m_path, sizeof(y4m_path), "/tmp/test_ivory_dbg_%ld.y4m", (long)getpid());
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "mouse_pos", resp, sizeof(resp)),
+                    "mouse_pos failed");
+        ASSERT_TRUE(strstr(resp, "OK valid=false ") != NULL &&
+                    strstr(resp, "guest=(0,0) ") != NULL &&
+                    strstr(resp, "pending=false ") != NULL,
+                    "unexpected initial mouse_pos reply");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "mouse_abs 512 384", resp, sizeof(resp)),
+                    "mouse_abs failed");
+        ASSERT_TRUE(strstr(resp, "OK mouse_abs target=(512,384) pending=true") != NULL &&
+                    srv.mouse_sync.pending && srv.mouse_sync.target_x == 512 &&
+                    srv.mouse_sync.target_y == 384,
+                    "mouse_abs did not set pending target");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "mouse_pos", resp, sizeof(resp)),
+                    "mouse_pos after mouse_abs failed");
+        ASSERT_TRUE(strstr(resp, "target=(512,384) pending=true") != NULL,
+                    "mouse_pos did not reflect target");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "mouse_abs 100 200 1", resp, sizeof(resp)),
+                    "mouse_abs with buttons failed");
+        ASSERT_TRUE(strstr(resp, "OK mouse_abs target=(100,200) pending=true") != NULL &&
+                    srv.mouse_sync.pending_btn_valid && srv.mouse_sync.pending_buttons == 1U,
+                    "mouse_abs did not latch pending buttons");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "mouse_abs bad", resp, sizeof(resp)),
+                    "mouse_abs bad failed");
+        ASSERT_TRUE(strstr(resp, "ERR mouse_abs") != NULL, "expected ERR for invalid mouse_abs");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "record status", resp, sizeof(resp)),
+                    "record status (inactive) failed");
+        ASSERT_TRUE(strstr(resp, "OK record active=false") != NULL,
+                    "expected record active=false initially");
+
+        snprintf(cmd_buf, sizeof(cmd_buf), "record start %s 10", y4m_path);
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, cmd_buf, resp, sizeof(resp)),
+                    "record start failed");
+        ASSERT_TRUE(strstr(resp, "OK record start ") != NULL &&
+                    strstr(resp, "fps=10 size=1152x924 frames=1") != NULL &&
+                    srv.video_rec.active,
+                    "record start unexpected reply");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "record status", resp, sizeof(resp)),
+                    "record status (active) failed");
+        ASSERT_TRUE(strstr(resp, "OK record active=true fps=10 frames=1") != NULL,
+                    "record status did not report active=true");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "record stop", resp, sizeof(resp)),
+                    "record stop failed");
+        ASSERT_TRUE(strstr(resp, "OK record stop ") != NULL &&
+                    strstr(resp, "frames=2") != NULL &&
+                    !srv.video_rec.active && file_exists(y4m_path),
+                    "record stop unexpected reply or missing file");
+
+        FILE *yfp = fopen(y4m_path, "rb");
+        ASSERT_TRUE(yfp != NULL, "failed to open recorded y4m");
+        char yhdr[64];
+        memset(yhdr, 0, sizeof(yhdr));
+        ASSERT_TRUE(fread(yhdr, 1U, 45U, yfp) == 45U, "short y4m header");
+        fclose(yfp);
+        unlink(y4m_path);
+        ASSERT_TRUE(strncmp(yhdr, "YUV4MPEG2 W1152 H924 F10:1 Ip A1:1 C420mpeg2\n", 45U) == 0,
+                    "unexpected YUV4MPEG2 header from debug_ctl record");
+    }
+
     /* 20. quit sets quit_requested cleanly */
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "quit", resp, sizeof(resp)),
                 "quit failed");

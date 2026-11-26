@@ -2,12 +2,14 @@
  * test_console.c — Unit Tests for XL1200 Console HW, DUSCC, DMAC, Video & Headless SDL3
  */
 
+#include "ivory_core_api.h"
 #include "ivory_emu.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static uint8_t polled_duscc_read(Xl1200Console *con, uint8_t reg) {
     console_hw_write(con, MERLIN_DUSCC_READ_PMA + (uint32_t)reg, 0U);
@@ -773,6 +775,395 @@ static void test_duscc_ch_b_dmac_ch23_loopback_and_irqs(void) {
     printf("PASS: test_duscc_ch_b_dmac_ch23_loopback_and_irqs\n");
 }
 
+static bool test_mock_peek_pma(const IvoryMem *mem, uint32_t pma, IvoryWord *out) {
+    if (!mem || !mem->ram || !out || pma >= mem->ram_words) {
+        return false;
+    }
+    *out = mem->ram[pma];
+    return true;
+}
+
+static bool test_mock_peek_vma(const IvoryCpu *cpu, uint32_t vma, IvoryWord *out,
+                               uint32_t *out_pma) {
+    if (!cpu || !cpu->mem || !cpu->mem->ram || !out) {
+        return false;
+    }
+    uint32_t pma = vma & UINT32_C(0x07FFFFFF);
+    if (pma >= cpu->mem->ram_words) {
+        return false;
+    }
+    *out = cpu->mem->ram[pma];
+    if (out_pma) {
+        *out_pma = pma;
+    }
+    return true;
+}
+
+static int32_t test_ash_right_10(int64_t v) {
+    if (v >= 0) {
+        return (int32_t)(v >> 10);
+    }
+    return (int32_t)(-(((-v) + 1023) >> 10));
+}
+
+static void test_guest_scale_one(int32_t *coord, int32_t fep_coord, int32_t *last_fep,
+                                 int32_t *speed, const int32_t scale[16], int32_t *frac) {
+    int32_t delta = fep_coord - *last_fep;
+    *last_fep = fep_coord;
+    int32_t sp = *speed;
+    if (sp != 0) {
+        sp = sp - (int32_t)(((uint32_t)sp >> 4) & UINT32_C(0x07FFFFFF)) - 1;
+        if (sp < 0) {
+            sp = 0;
+        }
+    }
+    int32_t ad = (delta < 0) ? -delta : delta;
+    sp += ad * 4;
+    *speed = sp;
+    if (delta != 0) {
+        int32_t mult = scale[15];
+        for (int i = 0; i < 14; i += 2) {
+            if (scale[i] > sp) {
+                mult = scale[i + 1];
+                break;
+            }
+        }
+        int64_t val = (int64_t)(*frac) + (int64_t)mult * (int64_t)delta;
+        *frac = (int32_t)(val & 1023);
+        *coord += test_ash_right_10(val);
+    }
+}
+
+static void test_mouse_sync_closed_loop(void) {
+    MerlinBoard board;
+    memset(&board, 0, sizeof(board));
+    console_hw_init(&board.console, true);
+
+    IvoryMem mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.ram_words = 4096U;
+    mem.ram = (IvoryWord *)calloc(mem.ram_words, sizeof(IvoryWord));
+    mem.vram_words = IVORY_EMU_VRAM_WORDS;
+    mem.board = &board;
+    assert(mem.ram != NULL);
+
+    IvoryCpu cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.mem = &mem;
+    cpu.instr_count = UINT64_C(100000);
+
+    /* Build authentic WIRED-MOUSE layout at PMA 0x0200 with DTP_ONE_Q_FORWARD cells at 0x0400. */
+    const uint32_t wm_base = 0x0200U;
+    const uint32_t sym_base = 0x0400U;
+    const uint32_t x_arr_pma = 0x0500U;
+    const uint32_t y_arr_pma = 0x0540U;
+    const uint32_t z31 = UINT32_C(0xF8000000);
+
+    const int32_t x_scale_vals[16] = {
+        80, 682, INT32_MAX, 1365, 2000, 2000, 2000, 2000,
+        2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000
+    };
+    const int32_t y_scale_vals[16] = {
+        80, 614, INT32_MAX, 1228, 2000, 2000, 2000, 2000,
+        2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000
+    };
+
+    IvoryWord arr_hdr;
+    arr_hdr.raw = 0U;
+    arr_hdr.array_header.short_length = 16U;
+    arr_hdr.array_header.long_prefix_bit = 0U;
+    arr_hdr.array_header.byte_packing = 0U;
+    arr_hdr.array_header.element_type = IVORY_ARRAY_ELT_FIXNUM;
+    arr_hdr.array_header.data_type = DTP_HEADER_I;
+    arr_hdr.array_header.header_type = IVORY_HEADER_I_ARRAY;
+
+    mem.ram[x_arr_pma] = arr_hdr;
+    mem.ram[y_arr_pma] = arr_hdr;
+    for (uint32_t i = 0U; i < 16U; i++) {
+        mem.ram[x_arr_pma + 1U + i] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)x_scale_vals[i]);
+        mem.ram[y_arr_pma + 1U + i] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)y_scale_vals[i]);
+    }
+
+    /* Forwarded symbol cells */
+    const uint32_t cell_fep_x = sym_base + 0U;
+    const uint32_t cell_fep_y = sym_base + 1U;
+    const uint32_t cell_x_pos = sym_base + 2U;
+    const uint32_t cell_y_pos = sym_base + 3U;
+    const uint32_t cell_x_spd = sym_base + 4U;
+    const uint32_t cell_y_spd = sym_base + 5U;
+    const uint32_t cell_x_scl = sym_base + 6U;
+    const uint32_t cell_y_scl = sym_base + 7U;
+
+    mem.ram[cell_fep_x] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    mem.ram[cell_fep_y] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    mem.ram[cell_x_pos] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 100U);
+    mem.ram[cell_y_pos] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 100U);
+    mem.ram[cell_x_spd] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    mem.ram[cell_y_spd] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    mem.ram[cell_x_scl] = ivory_make_word(IVORY_CDR_NEXT, DTP_ARRAY, z31 | x_arr_pma);
+    mem.ram[cell_y_scl] = ivory_make_word(IVORY_CDR_NEXT, DTP_ARRAY, z31 | y_arr_pma);
+
+    /* WIRED-MOUSE forwarded slots */
+    mem.ram[wm_base + 0U]  = ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, z31 | cell_fep_x);
+    mem.ram[wm_base + 1U]  = ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, z31 | cell_fep_y);
+    mem.ram[wm_base + 4U]  = ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, z31 | cell_x_pos);
+    mem.ram[wm_base + 5U]  = ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, z31 | cell_y_pos);
+    mem.ram[wm_base + 12U] = ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, z31 | cell_x_spd);
+    mem.ram[wm_base + 13U] = ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, z31 | cell_y_spd);
+    mem.ram[wm_base + 14U] = ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, z31 | cell_x_scl);
+    mem.ram[wm_base + 15U] = ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, z31 | cell_y_scl);
+
+    /* Non-forwarded internal slots + live Genera SI:WIRED-MOUSE screen descriptor words (2048x789) */
+    mem.ram[wm_base + 22U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);    /* last-fep-x */
+    mem.ram[wm_base + 23U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);    /* last-fep-y */
+    mem.ram[wm_base + 25U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);    /* x-fraction */
+    mem.ram[wm_base + 26U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);    /* y-fraction */
+    mem.ram[wm_base + 28U] = ivory_make_word(IVORY_CDR_NEXT, DTP_PHYSICAL_ADDRESS, MERLIN_VRAM_BASE_PMA);
+    mem.ram[wm_base + 29U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 64U);   /* screen-locations-per-line */
+    mem.ram[wm_base + 30U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);    /* screen-buffer-bit-offset */
+    mem.ram[wm_base + 31U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 2048U); /* screen-width (live Genera) */
+    mem.ram[wm_base + 32U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 789U);  /* screen-height (live Genera) */
+    mem.ram[wm_base + 33U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U);    /* screen-bits-per-pixel */
+
+    IvoryCoreApi mock_api;
+    memset(&mock_api, 0, sizeof(mock_api));
+    mock_api.ivory_mem_peek_pma = test_mock_peek_pma;
+    mock_api.ivory_mem_peek_vma = test_mock_peek_vma;
+    mock_api.console_hw_push_mouse = console_hw_push_mouse;
+
+    Xl1200MouseSync ms;
+    mouse_sync_init(&ms, false);
+
+    int32_t gx = -1;
+    int32_t gy = -1;
+    assert(mouse_sync_get_guest_pos(&ms, &cpu, &board, &mem, &mock_api, &gx, &gy));
+    assert(ms.valid && ms.struct_pma == wm_base);
+    assert(gx == 100 && gy == 100);
+
+    const int32_t targets[3][2] = { { 731, 419 }, { 730, 420 }, { 0, 0 } };
+    uint8_t guest_buttons = 0U;
+
+    for (int t = 0; t < 3; t++) {
+        ms.target_x = targets[t][0];
+        ms.target_y = targets[t][1];
+        ms.pending = true;
+        if (t == 0) {
+            ms.pending_btn_valid = true;
+            ms.pending_buttons = 0x01U; /* Left click deferred until convergence */
+        }
+
+        int iters = 0;
+        while ((ms.pending || ms.pending_btn_valid) && iters < 64) {
+            cpu.instr_count += UINT64_C(25000);
+            mouse_sync_step(&ms, &cpu, &board, &mem, &mock_api, NULL);
+
+            /* Simulate guest draining SLB Ch.A RX FIFO + running wired-mouse-handle-motion */
+            int32_t fx = mem.ram[cell_fep_x].fixnum.value;
+            int32_t fy = mem.ram[cell_fep_y].fixnum.value;
+            while (board.console.rx_head != board.console.rx_tail) {
+                uint8_t b = polled_duscc_read(&board.console, 0x14U);
+                uint8_t ptype = (uint8_t)((b >> 4) & 0x07U);
+                if (ptype == 1U) { /* %TYPE-MOUSE-MOVE */
+                    uint8_t xm = (uint8_t)((b >> 2) & 0x03U);
+                    uint8_t ym = (uint8_t)(b & 0x03U);
+                    fx += (xm == 2U) ? -1 : (int32_t)xm;
+                    fy += (ym == 2U) ? -1 : (int32_t)ym;
+                } else if (ptype == 0U) { /* %TYPE-MOUSE-SWITCH (bit-reversed) */
+                    uint8_t rb = (uint8_t)(b & 0x07U);
+                    guest_buttons = (uint8_t)(((rb & 0x01U) << 2) | (rb & 0x02U) | ((rb & 0x04U) >> 2));
+                    /* Deferred click must only arrive once cursor has reached (731, 419)! */
+                    if (t == 0) {
+                        assert(mem.ram[cell_x_pos].fixnum.value == 731);
+                        assert(mem.ram[cell_y_pos].fixnum.value == 419);
+                    }
+                }
+            }
+            mem.ram[cell_fep_x] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)fx);
+            mem.ram[cell_fep_y] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)fy);
+
+            int32_t cx = mem.ram[cell_x_pos].fixnum.value;
+            int32_t cy = mem.ram[cell_y_pos].fixnum.value;
+            int32_t lfx = mem.ram[wm_base + 22U].fixnum.value;
+            int32_t lfy = mem.ram[wm_base + 23U].fixnum.value;
+            int32_t xsp = mem.ram[cell_x_spd].fixnum.value;
+            int32_t ysp = mem.ram[cell_y_spd].fixnum.value;
+            int32_t xfr = mem.ram[wm_base + 25U].fixnum.value;
+            int32_t yfr = mem.ram[wm_base + 26U].fixnum.value;
+
+            test_guest_scale_one(&cx, fx, &lfx, &xsp, x_scale_vals, &xfr);
+            test_guest_scale_one(&cy, fy, &lfy, &ysp, y_scale_vals, &yfr);
+
+            mem.ram[cell_x_pos]    = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)cx);
+            mem.ram[cell_y_pos]    = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)cy);
+            mem.ram[wm_base + 22U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)lfx);
+            mem.ram[wm_base + 23U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)lfy);
+            mem.ram[cell_x_spd]    = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)xsp);
+            mem.ram[cell_y_spd]    = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)ysp);
+            mem.ram[wm_base + 25U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)xfr);
+            mem.ram[wm_base + 26U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)yfr);
+            iters++;
+        }
+
+        assert(!ms.pending && !ms.pending_btn_valid);
+        assert(mouse_sync_get_guest_pos(&ms, &cpu, &board, &mem, &mock_api, &gx, &gy));
+        assert(gx == targets[t][0] && gy == targets[t][1]);
+        if (t == 0) {
+            assert(guest_buttons == 0x01U);
+        }
+    }
+    assert(ms.packets_sent > 0U);
+
+    /*
+     * Edge-clamp / stall termination test: simulate Genera clamping tv:mouse-y <= 788
+     * while target_y = 850 with a pending right-click (0x04). Must converge in x, stop
+     * retrying after 3 zero-progress ticks, clear pending, and deliver the right-click!
+     */
+    ms.target_x = 400;
+    ms.target_y = 850;
+    ms.pending = true;
+    ms.pending_btn_valid = true;
+    ms.pending_buttons = 0x04U;
+    ms.stall_count = 0U;
+    ms.servo_armed = false;
+
+    int clamp_iters = 0;
+    while ((ms.pending || ms.pending_btn_valid) && clamp_iters < 128) {
+        cpu.instr_count += UINT64_C(25000);
+        mouse_sync_step(&ms, &cpu, &board, &mem, &mock_api, NULL);
+
+        int32_t fx = mem.ram[cell_fep_x].fixnum.value;
+        int32_t fy = mem.ram[cell_fep_y].fixnum.value;
+        while (board.console.rx_head != board.console.rx_tail) {
+            uint8_t b = polled_duscc_read(&board.console, 0x14U);
+            uint8_t ptype = (uint8_t)((b >> 4) & 0x07U);
+            if (ptype == 1U) {
+                uint8_t xm = (uint8_t)((b >> 2) & 0x03U);
+                uint8_t ym = (uint8_t)(b & 0x03U);
+                fx += (xm == 2U) ? -1 : (int32_t)xm;
+                fy += (ym == 2U) ? -1 : (int32_t)ym;
+            } else if (ptype == 0U) {
+                uint8_t rb = (uint8_t)(b & 0x07U);
+                guest_buttons = (uint8_t)(((rb & 0x01U) << 2) | (rb & 0x02U) | ((rb & 0x04U) >> 2));
+            }
+        }
+        mem.ram[cell_fep_x] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)fx);
+        mem.ram[cell_fep_y] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)fy);
+
+        int32_t cx = mem.ram[cell_x_pos].fixnum.value;
+        int32_t cy = mem.ram[cell_y_pos].fixnum.value;
+        int32_t lfx = mem.ram[wm_base + 22U].fixnum.value;
+        int32_t lfy = mem.ram[wm_base + 23U].fixnum.value;
+        int32_t xsp = mem.ram[cell_x_spd].fixnum.value;
+        int32_t ysp = mem.ram[cell_y_spd].fixnum.value;
+        int32_t xfr = mem.ram[wm_base + 25U].fixnum.value;
+        int32_t yfr = mem.ram[wm_base + 26U].fixnum.value;
+
+        test_guest_scale_one(&cx, fx, &lfx, &xsp, x_scale_vals, &xfr);
+        test_guest_scale_one(&cy, fy, &lfy, &ysp, y_scale_vals, &yfr);
+        if (cy > 788) {
+            cy = 788; /* Simulated sheet/screen boundary clamp */
+        }
+
+        mem.ram[cell_x_pos]    = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)cx);
+        mem.ram[cell_y_pos]    = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)cy);
+        mem.ram[wm_base + 22U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)lfx);
+        mem.ram[wm_base + 23U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)lfy);
+        mem.ram[cell_x_spd]    = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)xsp);
+        mem.ram[cell_y_spd]    = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)ysp);
+        mem.ram[wm_base + 25U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)xfr);
+        mem.ram[wm_base + 26U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)yfr);
+        clamp_iters++;
+    }
+    /* Drain final deferred click byte from rx_fifo */
+    while (board.console.rx_head != board.console.rx_tail) {
+        uint8_t b = polled_duscc_read(&board.console, 0x14U);
+        if (((b >> 4) & 0x07U) == 0U) {
+            uint8_t rb = (uint8_t)(b & 0x07U);
+            guest_buttons = (uint8_t)(((rb & 0x01U) << 2) | (rb & 0x02U) | ((rb & 0x04U) >> 2));
+        }
+    }
+    assert(!ms.pending && !ms.pending_btn_valid && clamp_iters < 128);
+    assert(mouse_sync_get_guest_pos(&ms, &cpu, &board, &mem, &mock_api, &gx, &gy));
+    assert(gx == 400 && gy == 788);
+    assert(guest_buttons == 0x04U);
+
+    free(mem.ram);
+    printf("PASS: test_mouse_sync_closed_loop\n");
+}
+
+static void test_video_rec_y4m(void) {
+    MerlinBoard board;
+    memset(&board, 0, sizeof(board));
+    console_hw_init(&board.console, true);
+    board.leds = 0x05U;
+
+    IvoryMem mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.vram_words = IVORY_EMU_VRAM_WORDS;
+    mem.vram = (IvoryWord *)calloc(mem.vram_words, sizeof(IvoryWord));
+    mem.board = &board;
+    assert(mem.vram != NULL);
+    mem.vram[0] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xF0F0F0F0));
+
+    char y4m_path[128];
+    snprintf(y4m_path, sizeof(y4m_path), "/tmp/test_console_rec_%ld.y4m", (long)getpid());
+
+    Xl1200VideoRec rec;
+    memset(&rec, 0, sizeof(rec));
+    assert(video_rec_start(&rec, y4m_path, 10U, &board.console, &mem, UINT32_C(1000000)) == IVORY_OK);
+    assert(rec.active);
+    assert(rec.fps == 10U);
+    assert(rec.width == 1152U && rec.height == 924U);
+    assert(rec.frames_written == 1U);
+
+    /* +50 ms (< 100 ms interval): no new frame */
+    video_rec_maybe_capture(&rec, &board.console, &mem, UINT32_C(1050000));
+    assert(rec.frames_written == 1U);
+
+    /* +100 ms total: 2nd frame */
+    video_rec_maybe_capture(&rec, &board.console, &mem, UINT32_C(1100000));
+    assert(rec.frames_written == 2U);
+
+    /* +250 ms jump: 2 catch-up frames (frames 3 & 4) */
+    video_rec_maybe_capture(&rec, &board.console, &mem, UINT32_C(1350000));
+    assert(rec.frames_written == 4U);
+
+    /* Wild jump > 1s: 1 resync frame (frame 5) */
+    video_rec_maybe_capture(&rec, &board.console, &mem, UINT32_C(6000000));
+    assert(rec.frames_written == 5U);
+
+    /* Stop writes 1 final frame (frame 6) and frees buffers */
+    video_rec_stop(&rec, &board.console, &mem);
+    assert(!rec.active && rec.fp == NULL && rec.argb_buf == NULL);
+    assert(rec.frames_written == 6U);
+
+    /* Verify exact YUV4MPEG2 header, FRAME tags, and byte size */
+    FILE *fp = fopen(y4m_path, "rb");
+    assert(fp != NULL);
+    char hdr[64];
+    memset(hdr, 0, sizeof(hdr));
+    const char *exp_hdr = "YUV4MPEG2 W1152 H924 F10:1 Ip A1:1 C420mpeg2\n";
+    size_t exp_hdr_len = strlen(exp_hdr);
+    assert(fread(hdr, 1U, exp_hdr_len, fp) == exp_hdr_len);
+    assert(memcmp(hdr, exp_hdr, exp_hdr_len) == 0);
+
+    char ftag[6];
+    assert(fread(ftag, 1U, 6U, fp) == 6U);
+    assert(memcmp(ftag, "FRAME\n", 6U) == 0);
+
+    assert(fseek(fp, 0, SEEK_END) == 0);
+    long fsize = ftell(fp);
+    fclose(fp);
+    unlink(y4m_path);
+
+    size_t per_frame = 6U + ((size_t)1152U * (size_t)924U * 3U) / 2U;
+    size_t exp_size = exp_hdr_len + 6U * per_frame;
+    assert(fsize == (long)exp_size);
+
+    free(mem.vram);
+    printf("PASS: test_video_rec_y4m\n");
+}
+
 int main(void) {
     test_duscc_polled_rw_and_channels();
     test_dmac_8237_latching();
@@ -782,6 +1173,8 @@ int main(void) {
     test_sdl_headless_lifecycle();
     test_status_led_strip_composition();
     test_duscc_ch_b_dmac_ch23_loopback_and_irqs();
+    test_mouse_sync_closed_loop();
+    test_video_rec_y4m();
     printf("ALL CONSOLE TESTS PASSED\n");
     return 0;
 }

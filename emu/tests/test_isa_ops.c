@@ -1494,6 +1494,225 @@ static void test_lisp_lexical_instance_logic_and_dispatch(void) {
     CHECK(g_last_fault_vma == 0U && g_last_microstate == 1U);
 }
 
+static uint32_t f32_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static void f64_bits(double d, uint32_t *hi, uint32_t *lo) {
+    uint64_t u;
+    memcpy(&u, &d, sizeof(u));
+    *hi = (uint32_t)(u >> 32);
+    *lo = (uint32_t)u;
+}
+
+static double bits_to_f64(uint32_t hi, uint32_t lo) {
+    uint64_t u = ((uint64_t)hi << 32) | (uint64_t)lo;
+    double d;
+    memcpy(&d, &u, sizeof(d));
+    return d;
+}
+
+static void test_fpa_w3x64(void) {
+    IvoryCpu cpu;
+    cpu_init_test(&cpu);
+
+    /* Reset + INITIALIZE-W3X64 default setup (SR0: FPEX-STICKY=1, NEAREST; SR2: INV|DVZ|DNRM|OVF|UNF|IOVF = 0x7D) */
+    ivory_fpa_write(&cpu, 0624U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0600U, TEST_FIX((int32_t)(0x40U << 24)));
+    ivory_fpa_write(&cpu, 0602U, TEST_FIX((int32_t)(0x7DU << 24)));
+    ivory_fpa_write(&cpu, 0606U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0613U, TEST_FIX(0));
+
+    /* 1. W3X64-EXISTS-P exact probe (float.lisp:341-346) */
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0xAAAAAAAAU));
+    ivory_fpa_write(&cpu, 0011U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0xEA200000U));
+    IvoryWord probe = ivory_fpa_read(&cpu, 0002U);
+    CHECK_WORD_EQ(probe, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0x55555554U));
+    CHECK(cpu.fpa.last_fpex == 0U);
+    CHECK((ivory_fpa_read(&cpu, 0613U).q.pointer & (0xC0U << 24)) == 0U); /* FPEX=0, DSR=0 */
+
+    /* 2. Single-precision add/sub/mul/div/sqrt/abs/unary-minus/compares */
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(12.5f)));
+    ivory_fpa_write(&cpu, 0001U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(3.25f)));
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0002U),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(15.75f)));
+
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(12.5f)));
+    ivory_fpa_write(&cpu, 0005U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(3.25f)));
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0002U),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(9.25f)));
+
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(7.0f)));
+    ivory_fpa_write(&cpu, 0015U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(2.0f)));
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0002U),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(3.5f)));
+
+    ivory_fpa_write(&cpu, 0511U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(9.0f)));
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0002U),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(3.0f)));
+
+    ivory_fpa_write(&cpu, 0061U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(4.5f)));
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0002U),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(-4.5f)));
+
+    ivory_fpa_write(&cpu, 0555U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(-4.5f)));
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0002U),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(4.5f)));
+
+    /* Single compares: LT, EQ, GT, ZEROP, MINUSP, PLUSP */
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(2.0f)));
+    ivory_fpa_write(&cpu, 0105U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(5.0f)));
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0106U), TEST_T);
+    ivory_fpa_write(&cpu, 0111U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(5.0f)));
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0112U), TEST_NIL);
+    ivory_fpa_write(&cpu, 0161U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(-0.0f)));
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0162U), TEST_T);
+    ivory_fpa_write(&cpu, 0165U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(-1.0f)));
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0166U), TEST_T);
+    ivory_fpa_write(&cpu, 0171U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(1.0f)));
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0172U), TEST_T);
+
+    /* Rounding modes in SR0<2:1>: 0=nearest, 1=zero, 2=+inf, 3=-inf on 1.0f / 3.0f */
+    ivory_fpa_write(&cpu, 0600U, TEST_FIX((int32_t)((0x40U | (2U << 1)) << 24))); /* UPWARD */
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(1.0f)));
+    ivory_fpa_write(&cpu, 0015U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(3.0f)));
+    uint32_t third_up = ivory_fpa_read(&cpu, 0002U).q.pointer;
+    ivory_fpa_write(&cpu, 0600U, TEST_FIX((int32_t)((0x40U | (3U << 1)) << 24))); /* DOWNWARD */
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(1.0f)));
+    ivory_fpa_write(&cpu, 0015U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(3.0f)));
+    uint32_t third_down = ivory_fpa_read(&cpu, 0002U).q.pointer;
+    CHECK(third_up == third_down + 1U);
+    ivory_fpa_write(&cpu, 0600U, TEST_FIX((int32_t)(0x40U << 24))); /* restore NEAREST */
+
+    /* 3. Double-precision add/sub/mul/div/sqrt/compare */
+    uint32_t ahi, alo, bhi, blo;
+    f64_bits(10.5, &ahi, &alo);
+    f64_bits(2.25, &bhi, &blo);
+    ivory_fpa_write(&cpu, 0000U, TEST_FIX((int32_t)ahi));
+    ivory_fpa_write(&cpu, 0002U, TEST_FIX((int32_t)alo));
+    ivory_fpa_write(&cpu, 0003U, TEST_FIX((int32_t)blo));
+    ivory_fpa_write(&cpu, 0201U, TEST_FIX((int32_t)bhi)); /* DOUBLE-ADD */
+    IvoryWord dhi = ivory_fpa_read(&cpu, 0002U);
+    IvoryWord dlo = ivory_fpa_read(&cpu, 0003U);
+    CHECK(dhi.q.data_type == DTP_SINGLE_FLOAT);
+    CHECK(bits_to_f64(dhi.q.pointer, dlo.q.pointer) == 12.75);
+
+    ivory_fpa_write(&cpu, 0000U, TEST_FIX((int32_t)ahi));
+    ivory_fpa_write(&cpu, 0002U, TEST_FIX((int32_t)alo));
+    ivory_fpa_write(&cpu, 0003U, TEST_FIX((int32_t)blo));
+    ivory_fpa_write(&cpu, 0211U, TEST_FIX((int32_t)bhi)); /* DOUBLE-MULTIPLY */
+    CHECK(bits_to_f64(ivory_fpa_read(&cpu, 0002U).q.pointer,
+                      ivory_fpa_read(&cpu, 0003U).q.pointer) == 23.625);
+
+    f64_bits(16.0, &bhi, &blo);
+    ivory_fpa_write(&cpu, 0003U, TEST_FIX((int32_t)blo));
+    ivory_fpa_write(&cpu, 0501U, TEST_FIX((int32_t)bhi)); /* DOUBLE-SQRT */
+    CHECK(bits_to_f64(ivory_fpa_read(&cpu, 0002U).q.pointer,
+                      ivory_fpa_read(&cpu, 0003U).q.pointer) == 4.0);
+
+    f64_bits(3.0, &ahi, &alo);
+    f64_bits(5.0, &bhi, &blo);
+    ivory_fpa_write(&cpu, 0000U, TEST_FIX((int32_t)ahi));
+    ivory_fpa_write(&cpu, 0002U, TEST_FIX((int32_t)alo));
+    ivory_fpa_write(&cpu, 0003U, TEST_FIX((int32_t)blo));
+    ivory_fpa_write(&cpu, 0305U, TEST_FIX((int32_t)bhi)); /* DOUBLE-LESSP */
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0306U), TEST_T);
+
+    /* 4. Conversions: FIXNUM<->SINGLE/DOUBLE, SINGLE<->DOUBLE, round vs trunc */
+    ivory_fpa_write(&cpu, 0435U, TEST_FIX(-42)); /* FIXNUM->SINGLE */
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0002U),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(-42.0f)));
+
+    ivory_fpa_write(&cpu, 0431U, TEST_FIX(123456789)); /* FIXNUM->DOUBLE */
+    CHECK(bits_to_f64(ivory_fpa_read(&cpu, 0002U).q.pointer,
+                      ivory_fpa_read(&cpu, 0003U).q.pointer) == 123456789.0);
+
+    ivory_fpa_write(&cpu, 0411U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(2.5f)));
+    IvoryWord s2i_r = ivory_fpa_read(&cpu, 0400U); /* SINGLE->FIXNUM round-to-even -> 2 */
+    CHECK(s2i_r.q.data_type == DTP_SINGLE_FLOAT && s2i_r.fixnum.value == 2);
+
+    ivory_fpa_write(&cpu, 0415U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(-3.9f)));
+    IvoryWord s2i_t = ivory_fpa_read(&cpu, 0400U); /* SINGLE->FIXNUM trunc -> -3 */
+    CHECK(s2i_t.q.data_type == DTP_SINGLE_FLOAT && s2i_t.fixnum.value == -3);
+
+    f64_bits(3.5, &bhi, &blo);
+    ivory_fpa_write(&cpu, 0003U, TEST_FIX((int32_t)blo));
+    ivory_fpa_write(&cpu, 0401U, TEST_FIX((int32_t)bhi)); /* DOUBLE->FIXNUM round-to-even -> 4 */
+    CHECK(ivory_fpa_read(&cpu, 0400U).fixnum.value == 4);
+
+    ivory_fpa_write(&cpu, 0003U, TEST_FIX((int32_t)blo));
+    ivory_fpa_write(&cpu, 0405U, TEST_FIX((int32_t)bhi)); /* DOUBLE->FIXNUM trunc -> 3 */
+    CHECK(ivory_fpa_read(&cpu, 0400U).fixnum.value == 3);
+
+    ivory_fpa_write(&cpu, 0451U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(6.25f)));
+    CHECK(bits_to_f64(ivory_fpa_read(&cpu, 0002U).q.pointer,
+                      ivory_fpa_read(&cpu, 0003U).q.pointer) == 6.25);
+
+    f64_bits(-7.5, &bhi, &blo);
+    ivory_fpa_write(&cpu, 0003U, TEST_FIX((int32_t)blo));
+    ivory_fpa_write(&cpu, 0441U, TEST_FIX((int32_t)bhi)); /* DOUBLE->SINGLE */
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0002U),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(-7.5f)));
+
+    /* 5. FIXNUM-MULTIPLY normal + overflow setting IOVF + MSTAT=15 + last_fpex=1 */
+    ivory_fpa_write(&cpu, 0603U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0613U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0374U, TEST_FIX(1000));
+    ivory_fpa_write(&cpu, 0375U, TEST_FIX(-250));
+    IvoryWord fmul_ok = ivory_fpa_read(&cpu, 0400U);
+    CHECK(fmul_ok.q.data_type == DTP_SINGLE_FLOAT && fmul_ok.fixnum.value == -250000);
+    CHECK(cpu.fpa.last_fpex == 0U);
+
+    ivory_fpa_write(&cpu, 0374U, TEST_FIX(100000));
+    ivory_fpa_write(&cpu, 0375U, TEST_FIX(100000)); /* 10^10 > INT32_MAX */
+    IvoryWord fmul_ovf = ivory_fpa_read(&cpu, 0400U);
+    CHECK(fmul_ovf.q.data_type == DTP_FIXNUM);
+    CHECK(cpu.fpa.last_fpex == 1U);
+    CHECK((cpu.fpa.status_regs[3] & 0x01U) != 0U); /* IOVF */
+    CHECK((cpu.fpa.status_regs[6] & 0x0FU) == 15U); /* %W3X64-INTEGER-OVERFLOW */
+    CHECK((cpu.fpa.status_regs[11] & 0x80U) != 0U); /* FPEX-TAKEN */
+
+    /* 6. Denormalized input sets DNRM + DTP_FIXNUM result when enabled */
+    ivory_fpa_write(&cpu, 0603U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0613U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0x00000001U));
+    ivory_fpa_write(&cpu, 0001U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(1.0f)));
+    IvoryWord dnrm_res = ivory_fpa_read(&cpu, 0002U);
+    CHECK(dnrm_res.q.data_type == DTP_FIXNUM);
+    CHECK(cpu.fpa.last_fpex == 1U);
+    CHECK((cpu.fpa.status_regs[3] & 0x10U) != 0U); /* DNRM */
+
+    /* 7. OP_QUOTIENT single-float div-by-zero takes arith trap + populates FPA status */
+    trap_reset();
+    ivory_fpa_write(&cpu, 0603U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0613U, TEST_FIX(0));
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(1.0f)));
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(0.0f)));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_QUOTIENT, IVORY_ADDR_SP, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_post_trap);
+    CHECK(g_last_trap == (IVORY_TRAP_ARITH_EXCEPTION_BASE | ((OP_QUOTIENT & 0x1FU) << 6) |
+                          ((DTP_SINGLE_FLOAT & 7U) << 3) | (DTP_SINGLE_FLOAT & 7U)));
+    CHECK(cpu.fpa.last_fpex == 1U);
+    CHECK((cpu.fpa.status_regs[3] & 0x20U) != 0U);  /* DVZ */
+    CHECK((cpu.fpa.status_regs[11] & 0x80U) != 0U); /* FPEX-TAKEN */
+
+    /* 8. OP_UNARY_MINUS traps cleanly on NaN/subnormal, negates normal single-float */
+    trap_reset();
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(3.5f)));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_UNARY_MINUS, IVORY_ADDR_SP, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(-3.5f)));
+
+    trap_reset();
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0x7FC00000U)); /* qNaN */
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_UNARY_MINUS, IVORY_ADDR_SP, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_post_trap);
+    CHECK(g_last_trap == (IVORY_TRAP_ARITH_EXCEPTION_BASE | ((OP_UNARY_MINUS & 0x1FU) << 6) |
+                          ((DTP_SINGLE_FLOAT & 7U) << 3)));
+}
+
 int main(void) {
     RUN_TEST(test_format1_addressing_and_stack_ops);
     RUN_TEST(test_predicates_canonical_t_nil_and_order);
@@ -1503,6 +1722,7 @@ int main(void) {
     RUN_TEST(test_lisp_lists_and_allocation);
     RUN_TEST(test_lisp_arrays_and_fast_aref);
     RUN_TEST(test_lisp_lexical_instance_logic_and_dispatch);
+    RUN_TEST(test_fpa_w3x64);
 
     printf("\nSummary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

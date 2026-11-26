@@ -514,6 +514,7 @@ void merlin_reset(MerlinBoard *board) {
     board->bbus_lock = 0U;
     board->irq_ctrl.raw = 0U;
     board->eth_rx_poll_div = 0U;
+    board->cache_control = MERLIN_CACHE_MODE_ENABLED;
     /* Note: board->io_sram is preserved across merlin_reset & merlin_warm_reset. */
 
     scsi_wd33c93_reset(&board->scsi);
@@ -666,6 +667,13 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
         case 0x3U:
             val = board->audio_reg;
             break;
+        case 0x4U:
+            /*
+             * Merlin-II On-Board Memory Cache Control Register (0x0A000004):
+             * <1:0> MODE, <2> DIAGNOSTIC-MODE; <3> CLEAR-TAGS is write-only (reads 0).
+             */
+            val = board->cache_control & (MERLIN_CACHE_MODE_MASK | MERLIN_CACHE_DIAG_MODE_BIT);
+            break;
         case 0x5U:
             *out = board->b_to_c_latch[board->proc_control.bits.quad_latch_select & 0x3U];
             return IVORY_OK;
@@ -801,7 +809,14 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
             board->audio_reg = data;
             break;
         case 0x4U:
-            board->b_to_c_latch[board->proc_control.bits.quad_latch_select & 0x3U] = val;
+            /*
+             * Merlin-II On-Board Memory Cache Control Register (0x0A000004,
+             * sysdef.lisp:2147-2163, itrap-dispatch.lisp:300-311):
+             *   <1:0> MODE (0=reserved, 1=inst-only, 2=enabled, 3=disabled)
+             *   <2>   DIAGNOSTIC-MODE
+             *   <3>   CLEAR-TAGS (self-clearing write-only pulse; reads 0)
+             */
+            board->cache_control = data & (MERLIN_CACHE_MODE_MASK | MERLIN_CACHE_DIAG_MODE_BIT);
             break;
         case 0x6U:
             board->c_to_b_latch[board->proc_control.bits.quad_latch_select & 0x3U] = val;

@@ -81,6 +81,7 @@ typedef struct Mk48t02Nvram  Mk48t02Nvram;
 typedef struct Eth82586             Eth82586;
 typedef struct Pit8254              Pit8254;
 typedef struct IfepImage            IfepImage;
+typedef struct IvoryCoreApi         IvoryCoreApi;
 typedef struct IvoryCoreLoader      IvoryCoreLoader;
 typedef struct IvoryCheckpointStore IvoryCheckpointStore;
 
@@ -349,6 +350,56 @@ void        console_hw_set_serial_callbacks(Xl1200Console *con, const Xl1200Seri
 bool        console_hw_push_serial_rx(Xl1200Console *con, uint8_t channel, uint8_t byte_val);
 bool        console_hw_pop_serial_tx(Xl1200Console *con, uint8_t channel, uint8_t *out_byte);
 
+typedef struct Xl1200MouseSync {
+    bool     relative_mode;
+    bool     locator_checked;
+    bool     valid;
+    bool     pending;
+    bool     pending_btn_valid;
+    uint8_t  pending_buttons;
+    uint8_t  stall_count;
+    bool     servo_armed;
+    uint32_t struct_pma;
+    uint32_t off_fep_x;
+    uint32_t off_fep_y;
+    uint32_t off_x_pos;
+    uint32_t off_y_pos;
+    uint32_t off_x_speed;
+    uint32_t off_y_speed;
+    uint32_t off_x_scale;
+    uint32_t off_y_scale;
+    uint32_t off_last_fep_x;
+    uint32_t off_last_fep_y;
+    uint32_t off_x_frac;
+    uint32_t off_y_frac;
+    uint32_t off_screen_w;
+    int32_t  target_x;
+    int32_t  target_y;
+    int32_t  last_guest_x;
+    int32_t  last_guest_y;
+    uint64_t last_servo_instr;
+    uint64_t packets_sent;
+} Xl1200MouseSync;
+
+typedef struct Xl1200VideoRec {
+    FILE     *fp;
+    bool      active;
+    uint32_t  fps;
+    uint32_t  frame_interval_us;
+    uint32_t  width;
+    uint32_t  height;
+    uint64_t  next_capture_us;
+    bool      has_last_us;
+    uint32_t  last_clock_us;
+    uint64_t  virtual_us;
+    uint64_t  frames_written;
+    uint32_t *argb_buf;
+    uint8_t  *y_buf;
+    uint8_t  *u_buf;
+    uint8_t  *v_buf;
+    char      path[512];
+} Xl1200VideoRec;
+
 IvoryStatus sdl_console_open(Xl1200Console *con, const char *title);
 void        sdl_console_close(Xl1200Console *con);
 void        sdl_console_present(Xl1200Console *con, const IvoryMem *mem);
@@ -356,6 +407,22 @@ void        sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
                                       uint32_t *dst_argb, uint32_t width,
                                       uint32_t total_height);
 void        sdl_console_poll_events(Xl1200Console *con);
+void        sdl_console_set_mouse_sync(Xl1200Console *con, Xl1200MouseSync *sync);
+
+void        mouse_sync_init(Xl1200MouseSync *ms, bool relative_mode);
+bool        mouse_sync_get_guest_pos(Xl1200MouseSync *ms, const IvoryCpu *cpu,
+                                     const MerlinBoard *board, const IvoryMem *mem,
+                                     const IvoryCoreApi *api,
+                                     int32_t *out_x, int32_t *out_y);
+void        mouse_sync_step(Xl1200MouseSync *ms, const IvoryCpu *cpu,
+                            MerlinBoard *board, const IvoryMem *mem,
+                            const IvoryCoreApi *api, IvoryCheckpointStore *ckpts);
+
+IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
+                            Xl1200Console *con, const IvoryMem *mem, uint32_t cur_clock_us);
+void        video_rec_maybe_capture(Xl1200VideoRec *rec, Xl1200Console *con,
+                                    const IvoryMem *mem, uint32_t cur_clock_us);
+void        video_rec_stop(Xl1200VideoRec *rec, Xl1200Console *con, const IvoryMem *mem);
 
 /* ========================================================================== *
  * 7. INTEL 82586 ETHERNET, 82C54 PIT & MERLIN-II MOTHERBOARD (merlin.c)      *
@@ -475,6 +542,7 @@ struct MerlinBoard {
     Eth82586                  eth;
     IvoryWord                *io_sram;
     uint32_t                  eth_rx_poll_div;
+    uint32_t                  cache_control;
     uint64_t                  _reserved[16];
 };
 
@@ -567,8 +635,23 @@ bool        ivory_mem_watch_clear(IvoryMem *mem, int idx);
 void        ivory_mem_watch_clear_hit(IvoryMem *mem);
 
 /* ========================================================================== *
- * 9. IVORY CPU STATE & ISA DISPATCH (cpu.c, isa_*.c)                         *
+ * 9. IVORY CPU STATE & ISA DISPATCH (cpu.c, isa_*.c, fpa_w3x64.c)            *
  * ========================================================================== */
+
+typedef struct IvoryFpaState {
+    uint32_t r0_hi;
+    uint32_t r0_lo;
+    uint32_t r1_hi;
+    uint32_t r1_lo;
+    uint32_t r2_hi;
+    uint32_t r2_lo;
+    uint32_t res_hi;
+    uint32_t res_lo;
+    uint8_t  status_regs[12];
+    uint8_t  last_fpex;
+    uint8_t  last_cond;
+    uint16_t last_op;
+} IvoryFpaState; /* 48 bytes = 6 uint64_t slots */
 
 struct IvoryCpu {
     /* Program counters & control flow */
@@ -637,8 +720,16 @@ struct IvoryCpu {
     int                     trap_depth;
     bool                    external_clock;
     uint8_t                 _clk_pad[7];
-    uint64_t                _reserved[15];
+    IvoryFpaState           fpa;
+    uint64_t                _reserved[9];
 };
+
+/* Weitek W3x64 Floating-Point Accelerator (fpa_w3x64.c) */
+void      ivory_fpa_reset(IvoryFpaState *fpa);
+IvoryWord ivory_fpa_read(IvoryCpu *cpu, uint32_t reg);
+void      ivory_fpa_write(IvoryCpu *cpu, uint32_t reg, IvoryWord val);
+bool      ivory_fpa_exec_single_op(IvoryCpu *cpu, uint32_t fpa_opcode,
+                                   IvoryWord a, IvoryWord b, IvoryWord *out);
 
 /* Core CPU lifecycle & execution (cpu.c) */
 void        ivory_cpu_init(IvoryCpu *cpu, IvoryMem *mem);
@@ -707,6 +798,9 @@ typedef struct DebugCtlServer {
     uint64_t              rt_last_ns;
     uint64_t              rt_rem_ns;
     uint64_t              rt_pending_us;
+    bool                  mouse_relative_mode;
+    Xl1200MouseSync       mouse_sync;
+    Xl1200VideoRec        video_rec;
 } DebugCtlServer;
 
 void        debug_ctl_init(DebugCtlServer *srv);

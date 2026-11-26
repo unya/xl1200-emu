@@ -1067,6 +1067,16 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define MERLIN_NVRAM_TOD_YEAR_PMA        UINT32_C(0x090007FF)
 
 #define MERLIN_LEDS_PMA                  UINT32_C(0x0A000000) /* #o01200000000       */
+/* Merlin-II On-Board Memory Cache Control Register (sysdef.lisp:2147-2163) */
+#define MERLIN_CACHE_CTRL_PMA            UINT32_C(0x0A000004) /* #o01200000004       */
+#define MERLIN_CACHE_MODE_MASK           UINT32_C(0x03)
+#define MERLIN_CACHE_MODE_RESERVED       0U
+#define MERLIN_CACHE_MODE_INST_ENABLED   1U
+#define MERLIN_CACHE_MODE_ENABLED        2U
+#define MERLIN_CACHE_MODE_DISABLED       3U
+#define MERLIN_CACHE_DIAG_MODE_BIT       UINT32_C(0x04)
+#define MERLIN_CACHE_CLEAR_TAGS_BIT      UINT32_C(0x08)
+
 #define MERLIN_VME_TIMEOUT_PMA           UINT32_C(0x0A000008)
 #define MERLIN_IRQ_REG_PMA               UINT32_C(0x0A00000C) /* %merlin-ii-interrupt*/
 

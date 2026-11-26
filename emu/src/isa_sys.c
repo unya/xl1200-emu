@@ -405,8 +405,11 @@ IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
 
     case OP_COPROCESSOR_READ: {
         uint32_t reg = instr.immed10_op.immed10;
-        uint32_t val = (reg == IVORY_COPROC_CLOCK_REG) ? cpu->microsecond_clock : 0U;
-        return ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, val));
+        if (reg == IVORY_COPROC_CLOCK_REG) {
+            return ivory_cpu_push(
+                cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, cpu->microsecond_clock));
+        }
+        return ivory_cpu_push(cpu, ivory_fpa_read(cpu, reg));
     }
 
     case OP_COPROCESSOR_WRITE: {
@@ -415,8 +418,11 @@ IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (st != IVORY_OK) {
             return st;
         }
-        if (instr.immed10_op.immed10 == IVORY_COPROC_CLOCK_REG) {
+        uint32_t reg = instr.immed10_op.immed10;
+        if (reg == IVORY_COPROC_CLOCK_REG) {
             cpu->microsecond_clock = (uint32_t)val.q.pointer;
+        } else {
+            ivory_fpa_write(cpu, reg, val);
         }
         return IVORY_OK;
     }

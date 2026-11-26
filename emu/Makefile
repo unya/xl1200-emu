@@ -32,6 +32,7 @@ CORE_SRCS := \
 	$(SRC_DIR)/scsi_wd33c93.c \
 	$(SRC_DIR)/eth_82586.c \
 	$(SRC_DIR)/console_hw.c \
+	$(SRC_DIR)/fpa_w3x64.c \
 	$(SRC_DIR)/core_api.c
 
 SHELL_SRCS := \
@@ -85,11 +86,11 @@ $(BUILD_DIR)/test_loader: $(TEST_DIR)/test_loader.c $(OBJ_DIR)/loader.o $(HEADER
 $(BUILD_DIR)/test_mem: $(TEST_DIR)/test_mem.c $(OBJ_DIR)/mem.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(OBJ_DIR)/mem.o -lm
 
-$(BUILD_DIR)/test_cpu_core: $(TEST_DIR)/test_cpu_core.c $(OBJ_DIR)/cpu.o $(OBJ_DIR)/isa_call.o $(OBJ_DIR)/isa_sys.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(OBJ_DIR)/cpu.o $(OBJ_DIR)/isa_call.o $(OBJ_DIR)/isa_sys.o -lm
+$(BUILD_DIR)/test_cpu_core: $(TEST_DIR)/test_cpu_core.c $(OBJ_DIR)/cpu.o $(OBJ_DIR)/isa_call.o $(OBJ_DIR)/isa_sys.o $(OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(OBJ_DIR)/cpu.o $(OBJ_DIR)/isa_call.o $(OBJ_DIR)/isa_sys.o $(OBJ_DIR)/fpa_w3x64.o -lm
 
-$(BUILD_DIR)/test_isa_ops: $(TEST_DIR)/test_isa_ops.c $(OBJ_DIR)/isa_stack.o $(OBJ_DIR)/isa_arith.o $(OBJ_DIR)/isa_lisp.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_isa_ops.c $(OBJ_DIR)/isa_stack.o $(OBJ_DIR)/isa_arith.o $(OBJ_DIR)/isa_lisp.o -lm
+$(BUILD_DIR)/test_isa_ops: $(TEST_DIR)/test_isa_ops.c $(OBJ_DIR)/isa_stack.o $(OBJ_DIR)/isa_arith.o $(OBJ_DIR)/isa_lisp.o $(OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_isa_ops.c $(OBJ_DIR)/isa_stack.o $(OBJ_DIR)/isa_arith.o $(OBJ_DIR)/isa_lisp.o $(OBJ_DIR)/fpa_w3x64.o -lm
 
 $(BUILD_DIR)/test_merlin: $(TEST_DIR)/test_merlin.c $(OBJ_DIR)/merlin.o $(OBJ_DIR)/nvram_mk48t02.o $(OBJ_DIR)/scsi_wd33c93.o $(OBJ_DIR)/eth_82586.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_merlin.c $(OBJ_DIR)/merlin.o $(OBJ_DIR)/nvram_mk48t02.o $(OBJ_DIR)/scsi_wd33c93.o $(OBJ_DIR)/eth_82586.o -lm

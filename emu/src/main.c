@@ -86,6 +86,9 @@ typedef struct EmuCliConfig {
     bool        has_break;
     uint32_t    break_vma;
     ClockMode   clock_mode;
+    bool        mouse_relative_mode;
+    const char *record_y4m_path;
+    uint32_t    record_fps;
 } EmuCliConfig;
 
 static void print_usage(const char *prog) {
@@ -129,6 +132,10 @@ static void print_usage(const char *prog) {
             "  --clock <realtime|deterministic>\n"
             "                          Timer pacing mode (default: realtime for continuous runs,\n"
             "                          deterministic for --steps / --puppet)\n"
+            "  --mouse-mode <absolute|relative>\n"
+            "                          Host pointer tracking mode (default: absolute 1:1 sync)\n"
+            "  --record-y4m <path>     Record YUV4MPEG2 (.y4m) video to <path>\n"
+            "  --record-fps <N>        Video recording frame rate 1..60 (default: 15)\n"
             "  -h, --help              Show this help message\n",
             prog, (unsigned)DEFAULT_CDROM_SCSI_ID);
 }
@@ -288,6 +295,7 @@ static bool parse_scsi_spec(const char *arg, ScsiDeviceKind kind, CliScsiSpec *o
 
 static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help) {
     memset(cfg, 0, sizeof(*cfg));
+    cfg->record_fps = 15U;
     *show_help = false;
 
     for (int i = 1; i < argc; i++) {
@@ -504,6 +512,38 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                         mode);
                 return false;
             }
+        } else if (strcmp(arg, "--mouse-mode") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --mouse-mode requires 'absolute' or 'relative'\n");
+                return false;
+            }
+            const char *mode = argv[++i];
+            if (strcmp(mode, "absolute") == 0) {
+                cfg->mouse_relative_mode = false;
+            } else if (strcmp(mode, "relative") == 0) {
+                cfg->mouse_relative_mode = true;
+            } else {
+                fprintf(stderr, "error: invalid --mouse-mode '%s' (expected 'absolute' or 'relative')\n",
+                        mode);
+                return false;
+            }
+        } else if (strcmp(arg, "--record-y4m") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --record-y4m requires a path\n");
+                return false;
+            }
+            cfg->record_y4m_path = argv[++i];
+        } else if (strcmp(arg, "--record-fps") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --record-fps requires an integer 1..60\n");
+                return false;
+            }
+            uint64_t val = 0U;
+            if (!parse_u64(argv[++i], 0, &val) || val == 0U || val > 60U) {
+                fprintf(stderr, "error: invalid --record-fps value '%s' (expected 1..60)\n", argv[i]);
+                return false;
+            }
+            cfg->record_fps = (uint32_t)val;
         } else {
             fprintf(stderr, "error: unknown option '%s'\n", arg);
             return false;
@@ -1174,6 +1214,10 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
             }
             cpu->external_clock = dbg->realtime_clock;
             debug_ctl_clock_reset_anchor(dbg);
+            mouse_sync_init(&dbg->mouse_sync, dbg->mouse_relative_mode);
+            if (dbg->video_rec.active) {
+                dbg->video_rec.has_last_us = false;
+            }
         }
         board->console.cpu_halted = false;
         printf("\n[PANEL] VMEbus RESET asserted (SYSRESET* / INIT -> 0xFFFE0040)\n");
@@ -1225,6 +1269,8 @@ int main(int argc, char **argv) {
     debug_ctl_init(&dbg);
     dbg.core = &core_loader;
     dbg.ckpts = &ckpts;
+    dbg.mouse_relative_mode = cfg.mouse_relative_mode;
+    mouse_sync_init(&dbg.mouse_sync, cfg.mouse_relative_mode);
 
     char core_err[256];
     memset(core_err, 0, sizeof(core_err));
@@ -1440,6 +1486,7 @@ int main(int argc, char **argv) {
         board->console.input_sink.ctx = &input_ctx;
         board->console.input_sink.on_key = main_input_on_key;
         board->console.input_sink.on_mouse = main_input_on_mouse;
+        mouse_sync_init(&dbg.mouse_sync, cfg.mouse_relative_mode);
         if (cfg.trace) {
             cpu->trace_enabled = true;
         }
@@ -1458,6 +1505,7 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         sdl_opened = true;
+        sdl_console_set_mouse_sync(&board->console, &dbg.mouse_sync);
     }
 
     IvoryStatus run_status = IVORY_OK;
@@ -1491,6 +1539,21 @@ int main(int argc, char **argv) {
 
     /* Configure timer pacing mode (also overrides loaded legacy .snap external_clock) */
     debug_ctl_set_realtime_clock(&dbg, cpu, use_realtime);
+
+    if (cfg.record_y4m_path) {
+        IvoryStatus st = video_rec_start(&dbg.video_rec, cfg.record_y4m_path, cfg.record_fps,
+                                         &board->console, mem, cpu->microsecond_clock);
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to start Y4M recording '%s' (status %d: %s)\n",
+                    cfg.record_y4m_path, (int)st, debug_ctl_status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+        printf("  record_y4m   = %s (%u fps, %ux%u)\n",
+               dbg.video_rec.path, dbg.video_rec.fps,
+               dbg.video_rec.width, dbg.video_rec.height);
+        fflush(stdout);
+    }
 
     if (puppet_active) {
         PuppetContext pctx;
@@ -1644,6 +1707,9 @@ int main(int argc, char **argv) {
     }
 
 cleanup:
+    if (dbg.video_rec.active) {
+        video_rec_stop(&dbg.video_rec, &board->console, mem);
+    }
     debug_ctl_close(&dbg);
     if (sdl_opened) {
         sdl_console_close(&board->console);

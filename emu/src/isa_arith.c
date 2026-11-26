@@ -505,21 +505,25 @@ static IvoryStatus exec_binary_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr, bo
     /* Hardware fast path: Single-Float + Single-Float (when FPA present) */
     if (t1 == DTP_SINGLE_FLOAT && t2 == DTP_SINGLE_FLOAT &&
         (cpu->fp_coprocessor_present & 1U) != 0U) {
+        uint32_t fpa_op = UINT32_MAX;
+        switch (opcode) {
+        case OP_ADD:               fpa_op = 0000U; break;
+        case OP_SUB:               fpa_op = 0004U; break;
+        case OP_MULTIPLY:          fpa_op = 0010U; break;
+        case OP_QUOTIENT:          fpa_op = 0014U; break;
+        case OP_RATIONAL_QUOTIENT: fpa_op = 0044U; break;
+        default: break;
+        }
+        if (fpa_op != UINT32_MAX) {
+            IvoryWord out;
+            if (ivory_fpa_exec_single_op(cpu, fpa_op, arg1, arg2, &out)) {
+                return ivory_cpu_push(cpu, out);
+            }
+            return take_arith_trap2(cpu, opcode, arg1, arg2);
+        }
         float fa = arg1.single_float.value;
         float fb = arg2.single_float.value;
         switch (opcode) {
-        case OP_ADD:
-            return ivory_cpu_push(cpu, make_single_float(fa + fb));
-        case OP_SUB:
-            return ivory_cpu_push(cpu, make_single_float(fa - fb));
-        case OP_MULTIPLY:
-            return ivory_cpu_push(cpu, make_single_float(fa * fb));
-        case OP_QUOTIENT:
-        case OP_RATIONAL_QUOTIENT:
-            if (fb == 0.0f) {
-                return trap_error(cpu, cpu->pc.q.pointer, 0U);
-            }
-            return ivory_cpu_push(cpu, make_single_float(fa / fb));
         case OP_MIN:
             if (isnan(fa) || isnan(fb)) {
                 return take_arith_trap2(cpu, opcode, arg1, arg2);
@@ -720,9 +724,15 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return ivory_cpu_push(cpu, make_fixnum(-arg.fixnum.value));
         }
         if (dtp == DTP_SINGLE_FLOAT && (cpu->fp_coprocessor_present & 1U) != 0U) {
+            uint32_t u = (uint32_t)arg.q.pointer;
+            uint32_t exp = (u >> 23) & 0xFFU;
+            uint32_t frac = u & UINT32_C(0x007FFFFF);
+            if (exp == 0xFFU || (exp == 0U && frac != 0U)) {
+                return take_arith_trap1(cpu, opcode, arg);
+            }
             return ivory_cpu_push(
                 cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT,
-                                     arg.q.pointer ^ UINT32_C(0x80000000)));
+                                     u ^ UINT32_C(0x80000000)));
         }
         return take_arith_trap1(cpu, opcode, arg);
     }
