@@ -619,6 +619,190 @@ static void test_backend_error_handling(void) {
     eth_82586_close(&eth);
 }
 
+static uint16_t ip_checksum16(const uint8_t *hdr, size_t len) {
+    uint32_t sum = 0U;
+    for (size_t i = 0U; i + 1U < len; i += 2U) {
+        sum += ((uint32_t)hdr[i] << 8) | (uint32_t)hdr[i + 1U];
+    }
+    while ((sum >> 16) != 0U) {
+        sum = (sum & 0xFFFFU) + (sum >> 16);
+    }
+    return (uint16_t)(~sum & 0xFFFFU);
+}
+
+static void test_user_slirp_arp_icmp_and_hostfwd(IvoryWord *sram, uint32_t words) {
+    EthSlirpHostFwd fwd;
+    assert(eth_slirp_parse_hostfwd("tcp::2323-:23", &fwd));
+    assert(!fwd.is_udp && fwd.host_addr[0] == '\0' && fwd.host_port == 2323U);
+    assert(fwd.guest_addr[0] == '\0' && fwd.guest_port == 23U);
+    assert(eth_slirp_parse_hostfwd("udp:127.0.0.1:4500-10.0.2.15:4501", &fwd));
+    assert(fwd.is_udp && strcmp(fwd.host_addr, "127.0.0.1") == 0 && fwd.host_port == 4500U);
+    assert(strcmp(fwd.guest_addr, "10.0.2.15") == 0 && fwd.guest_port == 4501U);
+    assert(!eth_slirp_parse_hostfwd("icmp::10-:10", &fwd));
+    assert(!eth_slirp_parse_hostfwd("tcp::0-:23", &fwd));
+    assert(!eth_slirp_parse_hostfwd("tcp::23", &fwd));
+
+#ifdef HAVE_LIBSLIRP
+    char err_buf[256];
+    memset(err_buf, 0, sizeof(err_buf));
+    EthSlirpConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.net_cidr = "10.0.2.0/24";
+    EthSlirpBackend *slirp = eth_slirp_create(&scfg, err_buf, sizeof(err_buf));
+    assert(slirp != NULL);
+
+    static const uint8_t guest_mac[6] = { 0x08U, 0x00U, 0x05U, 0x11U, 0x22U, 0x33U };
+    Eth82586 eth;
+    setup_genera_init(&eth, sram, words);
+    memcpy(eth.mac_addr, guest_mac, 6U);
+
+    EthHostCallbacks cb;
+    eth_slirp_fill_callbacks(slirp, &cb);
+    eth_82586_set_callbacks(&eth, &cb, eth_slirp_summary(slirp));
+    assert(eth.backend == ETH_BACKEND_USER);
+
+    /* Ensure in_reset=false, non-loopback (INHIBIT_RESET | INHIBIT_LOOPBACK) */
+    eth_82586_write_ctrl(&eth, ETH_82586_CTRL_INHIBIT_RESET | ETH_82586_CTRL_INHIBIT_LOOPBACK,
+                         sram, words);
+
+    uint32_t sb = eth.scb_base;
+    /* Configure AL-LOC=0 (bit 3 = 0), non-loopback */
+    uint8_t cfg[12] = {
+        0x0CU, 0x0AU, 0x00U, 0x26U, 0x00U, 0x60U,
+        0x00U, 0xF2U, 0x00U, 0x00U, 0x40U, 0x00U
+    };
+    t_write16(sram, sb + 0x0200U, 0U);
+    t_write16(sram, sb + 0x0202U, 0x8002U); /* CONFIGURE */
+    t_write16(sram, sb + 0x0204U, 0xFFFFU);
+    t_write_bytes(sram, sb + 0x0206U, cfg, 12U);
+    assert(run_single_cb(&eth, sram, words, 0x0200U, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* IA_SETUP = guest_mac */
+    t_write16(sram, sb + 0x0200U, 0U);
+    t_write16(sram, sb + 0x0202U, 0x8001U);
+    t_write16(sram, sb + 0x0204U, 0xFFFFU);
+    t_write_bytes(sram, sb + 0x0206U, guest_mac, 6U);
+    assert(run_single_cb(&eth, sram, words, 0x0200U, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* Start Receive Unit with 2 RFDs + 2 RBDs */
+    const uint16_t rfd0 = 0x1000U, rfd1 = 0x1040U;
+    const uint16_t rbd0 = 0x1200U, rbd1 = 0x1240U;
+    const uint32_t rbuf0 = sb + 0x1400U, rbuf1 = sb + 0x1C00U;
+    t_write16(sram, sb + rfd0 + 0U, 0U);
+    t_write16(sram, sb + rfd0 + 2U, 0U);
+    t_write16(sram, sb + rfd0 + 4U, rfd1);
+    t_write16(sram, sb + rfd0 + 6U, rbd0);
+
+    t_write16(sram, sb + rfd1 + 0U, 0U);
+    t_write16(sram, sb + rfd1 + 2U, 0x8000U); /* EL */
+    t_write16(sram, sb + rfd1 + 4U, 0xFFFFU);
+    t_write16(sram, sb + rfd1 + 6U, 0xFFFFU);
+
+    t_write16(sram, sb + rbd0 + 0U, 0U);
+    t_write16(sram, sb + rbd0 + 2U, rbd1);
+    t_write32(sram, sb + rbd0 + 4U, rbuf0);
+    t_write16(sram, sb + rbd0 + 8U, 1600U);
+
+    t_write16(sram, sb + rbd1 + 0U, 0U);
+    t_write16(sram, sb + rbd1 + 2U, 0xFFFFU);
+    t_write32(sram, sb + rbd1 + 4U, rbuf1);
+    t_write16(sram, sb + rbd1 + 8U, 1600U | 0x8000U); /* EL */
+
+    t_write16(sram, sb + eth.scb_offset + 6U, rfd0);
+    t_write16(sram, sb + eth.scb_offset + 2U, 0x0010U); /* RUC=START */
+    pulse_ca(&eth, sram, words, false);
+
+    /* 1. Transmit ARP Request: 10.0.2.15 asks for 10.0.2.2 */
+    static const uint8_t arp_req_payload[28] = {
+        0x00U, 0x01U, 0x08U, 0x00U, 0x06U, 0x04U, 0x00U, 0x01U,
+        0x08U, 0x00U, 0x05U, 0x11U, 0x22U, 0x33U, 10U, 0U, 2U, 15U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 10U, 0U, 2U, 2U
+    };
+    const uint16_t tx_cb = 0x0300U, tx_tbd = 0x0340U;
+    const uint32_t tx_buf = sb + 0x0400U;
+    t_write_bytes(sram, tx_buf, arp_req_payload, sizeof(arp_req_payload));
+    t_write16(sram, sb + tx_tbd + 0U, (uint16_t)(sizeof(arp_req_payload) | 0x8000U));
+    t_write16(sram, sb + tx_tbd + 2U, 0xFFFFU);
+    t_write32(sram, sb + tx_tbd + 4U, tx_buf);
+
+    t_write16(sram, sb + tx_cb + 0U, 0U);
+    t_write16(sram, sb + tx_cb + 2U, 0x8004U); /* TRANSMIT | EL */
+    t_write16(sram, sb + tx_cb + 4U, 0xFFFFU);
+    t_write16(sram, sb + tx_cb + 6U, tx_tbd);
+    static const uint8_t bcast[6] = { 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU };
+    t_write_bytes(sram, sb + tx_cb + 8U, bcast, 6U);
+    t_write16(sram, sb + tx_cb + 14U, 0x0608U); /* EtherType 0x0806 big-endian on wire */
+
+    assert(run_single_cb(&eth, sram, words, tx_cb, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    eth_82586_poll_rx(&eth, sram, words);
+    assert(eth.rx_packets >= 1U);
+    assert((t_read16(sram, sb + rfd0) & 0xA000U) == 0xA000U);
+
+    uint8_t rx_hdr0[14];
+    t_read_bytes(sram, sb + rfd0 + 8U, rx_hdr0, 14U);
+    assert(rx_hdr0[12] == 0x08U && rx_hdr0[13] == 0x06U); /* ARP reply */
+
+    uint8_t arp_rep[28];
+    t_read_bytes(sram, rbuf0, arp_rep, sizeof(arp_rep));
+    assert(arp_rep[6] == 0x00U && arp_rep[7] == 0x02U); /* ARP Reply opcode */
+    assert(arp_rep[14] == 10U && arp_rep[15] == 0U && arp_rep[16] == 2U && arp_rep[17] == 2U);
+    uint8_t gw_mac[6];
+    memcpy(gw_mac, &arp_rep[8], 6U);
+
+    /* 2. Transmit ICMP Echo Request to slirp gateway 10.0.2.2 -> expect ICMP Echo Reply */
+    uint8_t ip_icmp[28];
+    memset(ip_icmp, 0, sizeof(ip_icmp));
+    ip_icmp[0] = 0x45U;
+    ip_icmp[2] = 0x00U; ip_icmp[3] = 28U; /* Total len 28 */
+    ip_icmp[8] = 64U;   /* TTL */
+    ip_icmp[9] = 1U;    /* ICMP */
+    ip_icmp[12] = 10U; ip_icmp[13] = 0U; ip_icmp[14] = 2U; ip_icmp[15] = 15U;
+    ip_icmp[16] = 10U; ip_icmp[17] = 0U; ip_icmp[18] = 2U; ip_icmp[19] = 2U;
+    uint16_t ip_cs = ip_checksum16(ip_icmp, 20U);
+    ip_icmp[10] = (uint8_t)(ip_cs >> 8);
+    ip_icmp[11] = (uint8_t)(ip_cs & 0xFFU);
+
+    ip_icmp[20] = 8U;   /* Echo request */
+    ip_icmp[24] = 0x12U; ip_icmp[25] = 0x34U;
+    ip_icmp[26] = 0x00U; ip_icmp[27] = 0x01U;
+    uint16_t icmp_cs = ip_checksum16(&ip_icmp[20], 8U);
+    ip_icmp[22] = (uint8_t)(icmp_cs >> 8);
+    ip_icmp[23] = (uint8_t)(icmp_cs & 0xFFU);
+
+    t_write_bytes(sram, tx_buf, ip_icmp, sizeof(ip_icmp));
+    t_write16(sram, sb + tx_tbd + 0U, (uint16_t)(sizeof(ip_icmp) | 0x8000U));
+    t_write16(sram, sb + tx_cb + 0U, 0U);
+    t_write16(sram, sb + tx_cb + 2U, 0x8004U);
+    t_write_bytes(sram, sb + tx_cb + 8U, gw_mac, 6U);
+    t_write16(sram, sb + tx_cb + 14U, 0x0008U); /* EtherType 0x0800 big-endian on wire */
+
+    assert(run_single_cb(&eth, sram, words, tx_cb, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    eth_82586_poll_rx(&eth, sram, words);
+    assert(eth.rx_packets >= 2U);
+    assert((t_read16(sram, sb + rfd1) & 0xA000U) == 0xA000U);
+
+    uint8_t rx_hdr1[14];
+    t_read_bytes(sram, sb + rfd1 + 8U, rx_hdr1, 14U);
+    assert(rx_hdr1[12] == 0x08U && rx_hdr1[13] == 0x00U); /* IPv4 */
+
+    uint8_t rx_icmp[28];
+    t_read_bytes(sram, rbuf1, rx_icmp, sizeof(rx_icmp));
+    assert(rx_icmp[9] == 1U);   /* ICMP */
+    assert(rx_icmp[12] == 10U && rx_icmp[15] == 2U);  /* Src 10.0.2.2 */
+    assert(rx_icmp[16] == 10U && rx_icmp[19] == 15U); /* Dst 10.0.2.15 */
+    assert(rx_icmp[20] == 0U && rx_icmp[21] == 0U);   /* Echo Reply */
+
+    eth_82586_close(&eth);
+    eth_slirp_destroy(slirp);
+#endif
+}
+
 int main(void) {
     const uint32_t words = MERLIN_IO_SRAM_WORDS; /* 64 KW */
     IvoryWord *sram = (IvoryWord *)calloc(words, sizeof(IvoryWord));
@@ -628,6 +812,7 @@ int main(void) {
     test_loopback_tx_rx_and_multirbd(sram, words);
     test_address_filtering(sram, words);
     test_backend_error_handling();
+    test_user_slirp_arp_icmp_and_hostfwd(sram, words);
 
     free(sram);
     printf("test_eth: ALL PASSED\n");

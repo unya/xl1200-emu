@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define IVORY_CORE_ABI_VERSION 2U
+#define IVORY_CORE_ABI_VERSION 3U
 
 #if defined(__GNUC__) || defined(__clang__)
 #define IVORY_CORE_EXPORT __attribute__((visibility("default")))
@@ -114,6 +114,7 @@ typedef struct IvoryCoreApi {
     IvoryStatus (*scsi_wd33c93_attach_disk_overlay)(Wd33c93Scsi *scsi, uint8_t target_id,
                                                     const char *base_path,
                                                     const char *overlay_path);
+    void        (*scsi_wd33c93_detach_target)(Wd33c93Scsi *scsi, uint8_t target_id);
     void        (*scsi_wd33c93_detach_all)(Wd33c93Scsi *scsi);
     IvoryStatus (*scsi_wd33c93_export_overlay)(const Wd33c93Scsi *scsi, uint8_t target_id,
                                                ScsiOverlayBlock **out_blocks,
@@ -125,6 +126,8 @@ typedef struct IvoryCoreApi {
     /* Intel 82586 Ethernet (eth_82586.c) */
     IvoryStatus (*eth_82586_open_tap)(Eth82586 *eth, const char *ifname);
     IvoryStatus (*eth_82586_open_packet)(Eth82586 *eth, const char *ifname);
+    void        (*eth_82586_set_callbacks)(Eth82586 *eth, const EthHostCallbacks *cb,
+                                           const char *label);
     void        (*eth_82586_close)(Eth82586 *eth);
     void        (*eth_82586_poll_rx)(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_words);
     bool        (*eth_82586_irq_pending)(const Eth82586 *eth);

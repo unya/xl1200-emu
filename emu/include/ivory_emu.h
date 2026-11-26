@@ -239,6 +239,7 @@ IvoryStatus scsi_wd33c93_attach_tape(Wd33c93Scsi *scsi, uint8_t target_id,
  */
 IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_id,
                                              const char *base_path, const char *overlay_path);
+void        scsi_wd33c93_detach_target(Wd33c93Scsi *scsi, uint8_t target_id);
 void        scsi_wd33c93_detach_all(Wd33c93Scsi *scsi);
 IvoryStatus scsi_wd33c93_export_overlay(const Wd33c93Scsi *scsi, uint8_t target_id,
                                         ScsiOverlayBlock **out_blocks, uint32_t *out_count);
@@ -408,10 +409,17 @@ void        video_rec_stop(Xl1200VideoRec *rec, Xl1200Console *con, const IvoryM
 typedef enum EthBackendKind {
     ETH_BACKEND_NONE   = 0,
     ETH_BACKEND_TAP    = 1,
-    ETH_BACKEND_PACKET = 2
+    ETH_BACKEND_PACKET = 2,
+    ETH_BACKEND_USER   = 3
 } EthBackendKind;
 
 #define ETH_82586_MAX_MC_ADDRS 64U
+
+typedef struct EthHostCallbacks {
+    void *ctx;
+    bool (*on_tx_frame)(void *ctx, const uint8_t *frame, size_t len);
+    int  (*poll_rx_frame)(void *ctx, uint8_t *dst, size_t cap);
+} EthHostCallbacks;
 
 struct Eth82586 {
     EthBackendKind backend;
@@ -449,6 +457,7 @@ struct Eth82586 {
     uint64_t       rx_errors;
     uint64_t       cd_events;
     uint32_t       last_tdr;
+    EthHostCallbacks host_cb;
 };
 
 void        eth_82586_init(Eth82586 *eth, const uint8_t mac_addr[6]);
@@ -456,11 +465,35 @@ void        eth_82586_reset(Eth82586 *eth);
 void        eth_82586_close(Eth82586 *eth);
 IvoryStatus eth_82586_open_tap(Eth82586 *eth, const char *ifname);
 IvoryStatus eth_82586_open_packet(Eth82586 *eth, const char *ifname);
+void        eth_82586_set_callbacks(Eth82586 *eth, const EthHostCallbacks *cb, const char *label);
 void        eth_82586_set_mac(Eth82586 *eth, const uint8_t mac_addr[6]);
 void        eth_82586_write_ctrl(Eth82586 *eth, uint32_t ctrl_val,
                                  IvoryWord *io_sram, uint32_t io_sram_words);
 void        eth_82586_poll_rx(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_words);
 bool        eth_82586_irq_pending(const Eth82586 *eth);
+
+/* Shell user-mode TCP/IP NAT networking (eth_slirp.c) */
+typedef struct EthSlirpBackend EthSlirpBackend;
+
+typedef struct EthSlirpHostFwd {
+    bool     is_udp;
+    char     host_addr[64];
+    uint16_t host_port;
+    char     guest_addr[64];
+    uint16_t guest_port;
+} EthSlirpHostFwd;
+
+typedef struct EthSlirpConfig {
+    const char            *net_cidr; /* NULL -> "10.0.2.0/24" */
+    const EthSlirpHostFwd *hostfwds;
+    size_t                 num_hostfwds;
+} EthSlirpConfig;
+
+bool             eth_slirp_parse_hostfwd(const char *spec, EthSlirpHostFwd *out);
+EthSlirpBackend *eth_slirp_create(const EthSlirpConfig *cfg, char *err_buf, size_t err_cap);
+void             eth_slirp_destroy(EthSlirpBackend *slirp);
+void             eth_slirp_fill_callbacks(EthSlirpBackend *slirp, EthHostCallbacks *out_cb);
+const char      *eth_slirp_summary(const EthSlirpBackend *slirp);
 
 typedef struct Pit8254Channel {
     uint16_t count;
@@ -525,7 +558,7 @@ struct MerlinBoard {
     uint32_t                  irq_active_cached;
     uint64_t                  vram_write_count;
     uint64_t                  mmio_activity_count;
-    uint64_t                  _reserved[1058];
+    uint64_t                  _reserved[1055];
 };
 
 _Static_assert(sizeof(MerlinBoard) == 278528U && (sizeof(MerlinBoard) % 4096U) == 0U,

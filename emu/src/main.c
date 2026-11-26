@@ -110,18 +110,24 @@ typedef struct CliScsiSpec {
     char           overlay_path[512];
 } CliScsiSpec;
 
+#define MAX_CLI_ETH_HOSTFWDS 16U
+
 typedef struct EmuCliConfig {
-    const char *rom_path;
-    const char *kernel_path;
-    const char *disk_path;
-    const char *disk_rw_path;
-    const char *disk_overlay_path;
-    const char *overlay_file_path;
-    const char *cdrom_path;
-    const char *eth_tap_ifname;
-    const char *eth_veth_ifname;
-    bool        has_eth_mac;
-    uint8_t     eth_mac[6];
+    const char      *rom_path;
+    const char      *kernel_path;
+    const char      *disk_path;
+    const char      *disk_rw_path;
+    const char      *disk_overlay_path;
+    const char      *overlay_file_path;
+    const char      *cdrom_path;
+    const char      *eth_tap_ifname;
+    const char      *eth_veth_ifname;
+    bool             eth_user;
+    const char      *eth_net_cidr;
+    EthSlirpHostFwd  eth_hostfwds[MAX_CLI_ETH_HOSTFWDS];
+    size_t           num_eth_hostfwds;
+    bool             has_eth_mac;
+    uint8_t          eth_mac[6];
     CliScsiSpec scsi_devs[MAX_CLI_SCSI_DEVS];
     size_t      num_scsi_devs;
     const char *dump_pbm_path;
@@ -170,6 +176,10 @@ static void print_usage(const char *prog) {
             "                          Attach SIMH .tap SCSI tape on target ID 0..6 (repeatable; default :rw)\n"
             "  --eth-tap <ifname>      Attach Intel 82586 Ethernet to Linux TAP interface\n"
             "  --eth-veth <ifname>     Attach Intel 82586 Ethernet via AF_PACKET raw socket\n"
+            "  --eth-user              Attach unprivileged user-mode TCP/IP NAT via libslirp\n"
+            "  --eth-net <cidr>        Virtual subnet for --eth-user (default: 10.0.2.0/24)\n"
+            "  --eth-hostfwd <spec>    Forward host port for --eth-user (repeatable;\n"
+            "                          tcp|udp:[hostaddr]:<hport>-[guestaddr]:<gport>)\n"
             "  --eth-mac <xx:xx:xx:xx:xx:xx>\n"
             "                          Set 48-bit MAC in NVRAM, I/O ID ROM, and Intel 82586\n"
             "                          (FEP expects Symbolics OUI 08:00:05:xx:xx:xx; default 08:00:05:00:00:01)\n"
@@ -445,6 +455,32 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->eth_veth_ifname = argv[++i];
+        } else if (strcmp(arg, "--eth-user") == 0) {
+            cfg->eth_user = true;
+        } else if (strcmp(arg, "--eth-net") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eth-net requires an IPv4 CIDR (e.g. 10.0.2.0/24)\n");
+                return false;
+            }
+            cfg->eth_net_cidr = argv[++i];
+        } else if (strcmp(arg, "--eth-hostfwd") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eth-hostfwd requires <tcp|udp>:[haddr]:<hport>-[gaddr]:<gport>\n");
+                return false;
+            }
+            if (cfg->num_eth_hostfwds >= MAX_CLI_ETH_HOSTFWDS) {
+                fprintf(stderr, "error: too many --eth-hostfwd options (max %u)\n",
+                        MAX_CLI_ETH_HOSTFWDS);
+                return false;
+            }
+            const char *fw_spec = argv[++i];
+            if (!eth_slirp_parse_hostfwd(fw_spec, &cfg->eth_hostfwds[cfg->num_eth_hostfwds])) {
+                fprintf(stderr,
+                        "error: invalid --eth-hostfwd '%s' (expected tcp|udp:[haddr]:<hport>-[gaddr]:<gport>)\n",
+                        fw_spec);
+                return false;
+            }
+            cfg->num_eth_hostfwds++;
         } else if (strcmp(arg, "--eth-mac") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --eth-mac requires xx:xx:xx:xx:xx:xx\n");
@@ -662,8 +698,15 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
         fprintf(stderr, "error: --debug-sock and --no-debug-sock are mutually exclusive\n");
         return false;
     }
-    if (cfg->eth_tap_ifname && cfg->eth_veth_ifname) {
-        fprintf(stderr, "error: --eth-tap and --eth-veth are mutually exclusive\n");
+    int eth_modes = (cfg->eth_tap_ifname ? 1 : 0) +
+                    (cfg->eth_veth_ifname ? 1 : 0) +
+                    (cfg->eth_user ? 1 : 0);
+    if (eth_modes > 1) {
+        fprintf(stderr, "error: --eth-tap, --eth-veth, and --eth-user are mutually exclusive\n");
+        return false;
+    }
+    if ((cfg->eth_net_cidr != NULL || cfg->num_eth_hostfwds > 0U) && !cfg->eth_user) {
+        fprintf(stderr, "error: --eth-net and --eth-hostfwd require --eth-user\n");
         return false;
     }
 
@@ -1769,6 +1812,7 @@ static void *emu_thread_main(void *arg) {
         }
         if (!cpu->halted && !dbg->paused && mem->io_sram) {
             api->eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
+            api->merlin_refresh_irq_cache(board);
         }
         if (dbg->video_rec.active) {
             video_rec_maybe_capture(&dbg->video_rec, &board->console, mem, cpu->microsecond_clock);
@@ -1924,6 +1968,7 @@ int main(int argc, char **argv) {
     bool cpu_mlocked = false;
     bool mem_mlocked = false;
     bool board_mlocked = false;
+    EthSlirpBackend *eth_slirp = NULL;
 
     IvoryCoreLoader core_loader;
     memset(&core_loader, 0, sizeof(core_loader));
@@ -2024,6 +2069,25 @@ int main(int argc, char **argv) {
             exit_code = 1;
             goto cleanup;
         }
+    } else if (cfg.eth_user) {
+        EthSlirpConfig scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.net_cidr = cfg.eth_net_cidr;
+        scfg.hostfwds = cfg.eth_hostfwds;
+        scfg.num_hostfwds = cfg.num_eth_hostfwds;
+
+        char slirp_err[256];
+        memset(slirp_err, 0, sizeof(slirp_err));
+        eth_slirp = eth_slirp_create(&scfg, slirp_err, sizeof(slirp_err));
+        if (!eth_slirp) {
+            fprintf(stderr, "error: failed to initialize --eth-user (%s)\n",
+                    slirp_err[0] != '\0' ? slirp_err : "unknown error");
+            exit_code = 1;
+            goto cleanup;
+        }
+        EthHostCallbacks cb;
+        eth_slirp_fill_callbacks(eth_slirp, &cb);
+        api->eth_82586_set_callbacks(&board->eth, &cb, eth_slirp_summary(eth_slirp));
     }
 
     if (cfg.disk_path) {
@@ -2449,6 +2513,10 @@ cleanup:
         if (mem_ready) {
             core_loader.api->ivory_mem_destroy(mem);
         }
+    }
+    if (eth_slirp) {
+        eth_slirp_destroy(eth_slirp);
+        eth_slirp = NULL;
     }
     if (core_ready) {
         ivory_core_loader_close(&core_loader);

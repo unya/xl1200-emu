@@ -660,6 +660,20 @@ static void test_status_led_strip_composition(void) {
         /* CAP badge appears to the left of DISK:OVL in x=780..900 */
         assert(count_color_in_bar(fb_trim, tw, th_vram, 780U, tw, UINT32_C(0xFF38BDF8)) > 150U);
 
+        /* Multi-drive (2xDISK) + TAPE + NET:USR status badges */
+        board.scsi.targets[1].attached = true;
+        board.scsi.targets[1].kind = SCSI_DEV_DISK;
+        board.scsi.targets[2].attached = true;
+        board.scsi.targets[2].kind = SCSI_DEV_TAPE;
+        board.eth.backend = ETH_BACKEND_USER;
+        board.console.cpu_paused = false;
+        board.console.shutdown_armed = false;
+        board.console.mouse_captured = false;
+        sdl_console_compose_frame(&board.console, &mem, fb_trim, tw, th_total);
+        assert(count_color_in_bar(fb_trim, tw, th_vram, 770U, tw, UINT32_C(0xFF38BDF8)) > 120U);
+        assert(count_color_in_bar(fb_trim, tw, th_vram, 770U, tw, UINT32_C(0xFFF59E0B)) > 40U);
+        assert(count_color_in_bar(fb_trim, tw, th_vram, 770U, tw, UINT32_C(0xFF34D399)) > 50U);
+
         free(fb_trim);
     }
 

@@ -45,6 +45,13 @@ Launcher options:
   --rw               Attach converted disk directly read-write (--disk-rw)
   --ro               Attach converted disk strictly read-only (--disk)
   --cdrom            Also attach Genera 8.3 CD-ROM on SCSI ID 4 (${CDROM_PATH})
+  --extra-disk <spec>
+                     Attach extra SCSI disk: <id>:<path>[:ro|:rw|:overlay[=<ovl>]] (repeatable)
+  --tape <spec>      Attach SIMH .tap SCSI tape: <id>:<path>[:ro|:rw] (repeatable)
+  --net <mode>       Connect 82586 Ethernet: user | tap:<if> | veth:<if> | none (default: none)
+  --net-cidr <cidr>  Virtual IPv4 subnet for --net user (default: 10.0.2.0/24)
+  --hostfwd <spec>   Forward host port with --net user: <tcp|udp>:[haddr]:<hp>-[gaddr]:<gp> (repeatable)
+  --mac <addr>       Set 48-bit Ethernet MAC (xx:xx:xx:xx:xx:xx)
   --rebuild          Force rebuild of ivory-xl1200 and ivory-fep-convert
   -h, --help         Show this help and equivalent raw commands
 
@@ -72,6 +79,12 @@ MODE_SET=0
 RESET_OVERLAY=0
 ATTACH_CDROM=0
 REBUILD=0
+EXTRA_DISKS=()
+TAPES=()
+NET_MODE="none"
+NET_CIDR=""
+HOSTFWDS=()
+ETH_MAC=""
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -114,6 +127,36 @@ while [[ $# -gt 0 ]]; do
         --cdrom)
             ATTACH_CDROM=1
             shift
+            ;;
+        --extra-disk)
+            [[ $# -ge 2 ]] || { echo "error: --extra-disk requires <id>:<path>[:ro|:rw|:overlay]" >&2; exit 1; }
+            EXTRA_DISKS+=("$2")
+            shift 2
+            ;;
+        --tape)
+            [[ $# -ge 2 ]] || { echo "error: --tape requires <id>:<path>[:ro|:rw]" >&2; exit 1; }
+            TAPES+=("$2")
+            shift 2
+            ;;
+        --net)
+            [[ $# -ge 2 ]] || { echo "error: --net requires user|tap:<if>|veth:<if>|none" >&2; exit 1; }
+            NET_MODE="$2"
+            shift 2
+            ;;
+        --net-cidr)
+            [[ $# -ge 2 ]] || { echo "error: --net-cidr requires an IPv4 CIDR" >&2; exit 1; }
+            NET_CIDR="$2"
+            shift 2
+            ;;
+        --hostfwd)
+            [[ $# -ge 2 ]] || { echo "error: --hostfwd requires a forwarding spec" >&2; exit 1; }
+            HOSTFWDS+=("$2")
+            shift 2
+            ;;
+        --mac)
+            [[ $# -ge 2 ]] || { echo "error: --mac requires xx:xx:xx:xx:xx:xx" >&2; exit 1; }
+            ETH_MAC="$2"
+            shift 2
             ;;
         --rebuild)
             REBUILD=1
@@ -195,6 +238,41 @@ if (( ATTACH_CDROM == 1 )); then
     CMD+=(--cdrom "${CDROM_PATH}")
 fi
 
+for ed in "${EXTRA_DISKS[@]}"; do
+    CMD+=(--scsi-disk "${ed}")
+done
+for tp in "${TAPES[@]}"; do
+    CMD+=(--scsi-tape "${tp}")
+done
+
+case "${NET_MODE}" in
+    none|"")
+        ;;
+    user)
+        CMD+=(--eth-user)
+        if [[ -n "${NET_CIDR}" ]]; then
+            CMD+=(--eth-net "${NET_CIDR}")
+        fi
+        for fw in "${HOSTFWDS[@]}"; do
+            CMD+=(--eth-hostfwd "${fw}")
+        done
+        ;;
+    tap:*)
+        CMD+=(--eth-tap "${NET_MODE#tap:}")
+        ;;
+    veth:*)
+        CMD+=(--eth-veth "${NET_MODE#veth:}")
+        ;;
+    *)
+        echo "error: invalid --net '${NET_MODE}' (expected user, tap:<if>, veth:<if>, or none)" >&2
+        exit 1
+        ;;
+esac
+
+if [[ -n "${ETH_MAC}" ]]; then
+    CMD+=(--eth-mac "${ETH_MAC}")
+fi
+
 if (( ${#EXTRA_ARGS[@]} > 0 )); then
     CMD+=("${EXTRA_ARGS[@]}")
 fi
@@ -205,6 +283,15 @@ echo "  Disk  : ${DISK_PATH}"
 echo "  Mode  : ${MODE_DESC}"
 if (( ATTACH_CDROM == 1 )); then
     echo "  CD-ROM: ${CDROM_PATH} (SCSI ID 4 / CART11:)"
+fi
+for ed in "${EXTRA_DISKS[@]}"; do
+    echo "  Extra : ${ed}"
+done
+for tp in "${TAPES[@]}"; do
+    echo "  Tape  : ${tp}"
+done
+if [[ "${NET_MODE}" != "none" && -n "${NET_MODE}" ]]; then
+    echo "  Net   : ${NET_MODE}${NET_CIDR:+ (${NET_CIDR})}${ETH_MAC:+ mac=${ETH_MAC}}"
 fi
 echo "  Debug : ./scripts/xl1200-ctl.sh (live inspect/pause/sample/puppet while running)"
 echo "  Tips  : At 'FEP Command:' try:"

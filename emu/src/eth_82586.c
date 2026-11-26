@@ -588,6 +588,12 @@ static uint16_t eth_exec_cb_transmit(Eth82586 *eth, uint32_t cb_addr,
                 eth->tx_errors++;
             }
         }
+    } else if (eth->backend == ETH_BACKEND_USER && eth->host_cb.on_tx_frame != NULL) {
+        if (frame_len >= 14U) {
+            if (!eth->host_cb.on_tx_frame(eth->host_cb.ctx, frame, frame_len)) {
+                eth->tx_errors++;
+            }
+        }
     }
 
     return (uint16_t)(CB_STAT_C | CB_STAT_OK);
@@ -934,6 +940,7 @@ void eth_82586_close(Eth82586 *eth) {
     eth->backend   = ETH_BACKEND_NONE;
     eth->if_index  = -1;
     eth->ifname[0] = '\0';
+    memset(&eth->host_cb, 0, sizeof(eth->host_cb));
 }
 
 IvoryStatus eth_82586_open_tap(Eth82586 *eth, const char *ifname) {
@@ -1028,6 +1035,21 @@ IvoryStatus eth_82586_open_packet(Eth82586 *eth, const char *ifname) {
     return IVORY_OK;
 }
 
+void eth_82586_set_callbacks(Eth82586 *eth, const EthHostCallbacks *cb, const char *label) {
+    if (eth == NULL) {
+        return;
+    }
+    eth_82586_close(eth);
+    if (cb != NULL && (cb->on_tx_frame != NULL || cb->poll_rx_frame != NULL)) {
+        eth->host_cb  = *cb;
+        eth->backend  = ETH_BACKEND_USER;
+        eth->fd       = -1;
+        eth->if_index = -1;
+        snprintf(eth->ifname, sizeof(eth->ifname), "%s",
+                 (label != NULL && label[0] != '\0') ? label : "slirp");
+    }
+}
+
 void eth_82586_set_mac(Eth82586 *eth, const uint8_t mac_addr[6]) {
     if (eth == NULL || mac_addr == NULL) {
         return;
@@ -1078,7 +1100,14 @@ void eth_82586_poll_rx(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_words
     if (eth->in_reset || !eth->initialized) {
         return;
     }
-    if (eth->backend == ETH_BACKEND_NONE || eth->fd < 0) {
+    if (eth->backend == ETH_BACKEND_NONE) {
+        return;
+    }
+    if (eth->backend == ETH_BACKEND_USER) {
+        if (eth->host_cb.poll_rx_frame == NULL) {
+            return;
+        }
+    } else if (eth->fd < 0) {
         return;
     }
     if (eth->ru_state != SCB_RUS_READY) {
@@ -1091,7 +1120,13 @@ void eth_82586_poll_rx(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_words
             break;
         }
         ssize_t n;
-        if (eth->backend == ETH_BACKEND_TAP) {
+        if (eth->backend == ETH_BACKEND_USER) {
+            int got = eth->host_cb.poll_rx_frame(eth->host_cb.ctx, frame, sizeof(frame));
+            if (got <= 0) {
+                break;
+            }
+            n = (ssize_t)got;
+        } else if (eth->backend == ETH_BACKEND_TAP) {
             n = read(eth->fd, frame, sizeof(frame));
         } else {
             struct sockaddr_ll sll;

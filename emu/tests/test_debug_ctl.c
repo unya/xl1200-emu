@@ -683,6 +683,49 @@ int main(void) {
                     "unexpected YUV4MPEG2 header from debug_ctl record");
     }
 
+    /* 19b. Live scsi list / attach / detach commands */
+    {
+        char scsi_disk_path[128];
+        snprintf(scsi_disk_path, sizeof(scsi_disk_path), "/tmp/test_ctl_disk_%ld.raw", (long)getpid());
+        FILE *dfp = fopen(scsi_disk_path, "wb");
+        ASSERT_TRUE(dfp != NULL, "failed to create temp scsi disk");
+        uint8_t sec[1280];
+        memset(sec, 0x5A, sizeof(sec));
+        ASSERT_TRUE(fwrite(sec, 1U, sizeof(sec), dfp) == sizeof(sec), "short temp scsi disk write");
+        fclose(dfp);
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "scsi list", resp, sizeof(resp)),
+                    "scsi list (initial) failed");
+        ASSERT_TRUE(strstr(resp, "target5 : kind=tape") != NULL &&
+                    strstr(resp, "OK scsi targets=1") != NULL,
+                    "expected 1 initial scsi target (tape target5)");
+
+        snprintf(cmd_buf, sizeof(cmd_buf), "scsi attach 2 disk %s overlay", scsi_disk_path);
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, cmd_buf, resp, sizeof(resp)),
+                    "scsi attach failed");
+        ASSERT_TRUE(strstr(resp, "OK scsi attach target=2 kind=disk") != NULL &&
+                    board->scsi.targets[2].attached && board->scsi.targets[2].overlay_enabled,
+                    "scsi attach target=2 unexpected reply or state");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "scsi list", resp, sizeof(resp)),
+                    "scsi list (after attach) failed");
+        ASSERT_TRUE(strstr(resp, "target2 : kind=disk") != NULL &&
+                    strstr(resp, "target5 : kind=tape") != NULL &&
+                    strstr(resp, "OK scsi targets=2") != NULL,
+                    "scsi list did not show target2 and target5");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "scsi detach 2", resp, sizeof(resp)),
+                    "scsi detach failed");
+        ASSERT_TRUE(strstr(resp, "OK scsi detach target=2") != NULL &&
+                    !board->scsi.targets[2].attached,
+                    "scsi detach did not detach target2");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "scsi attach 7 disk /tmp/x ro", resp, sizeof(resp)),
+                    "scsi attach invalid target failed");
+        ASSERT_TRUE(strstr(resp, "ERR scsi") != NULL, "expected ERR for target 7");
+        unlink(scsi_disk_path);
+    }
+
     /* 20. quit sets quit_requested cleanly */
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "quit", resp, sizeof(resp)),
                 "quit failed");

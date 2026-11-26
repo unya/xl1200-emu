@@ -110,16 +110,22 @@ typedef struct SdlConsoleState {
 static SdlConsoleState *g_sdl_active_state = NULL;
 
 typedef struct VideoStatusSnap {
-    bool     has_board;
-    uint32_t leds;
-    bool     scsi_targets_attached[8];
-    bool     t0_overlay;
-    bool     t0_ro;
-    uint64_t scsi_act;
-    bool     scsi_wr;
-    uint64_t eth_rx;
-    uint64_t eth_tx;
-    uint64_t eth_cd;
+    bool           has_board;
+    uint32_t       leds;
+    bool           scsi_targets_attached[8];
+    uint8_t        scsi_disk_count;
+    bool           disk_any_ovl;
+    bool           disk_any_rw;
+    bool           has_cdrom;
+    bool           has_tape;
+    EthBackendKind eth_backend;
+    bool           t0_overlay;
+    bool           t0_ro;
+    uint64_t       scsi_act;
+    bool           scsi_wr;
+    uint64_t       eth_rx;
+    uint64_t       eth_tx;
+    uint64_t       eth_cd;
 } VideoStatusSnap;
 
 typedef struct VideoLedHoldState {
@@ -404,8 +410,25 @@ static void capture_status_snap(const IvoryMem *mem, VideoStatusSnap *out) {
     out->has_board = true;
     out->leds = board->leds;
     for (uint32_t i = 0U; i < WD33C93_MAX_TARGETS && i < 8U; i++) {
-        out->scsi_targets_attached[i] = board->scsi.targets[i].attached;
+        const ScsiDiskTarget *t = &board->scsi.targets[i];
+        out->scsi_targets_attached[i] = t->attached;
+        if (!t->attached) {
+            continue;
+        }
+        if (t->kind == SCSI_DEV_TAPE) {
+            out->has_tape = true;
+        } else if (t->kind == SCSI_DEV_CDROM || (i == 4U && t->kind == SCSI_DEV_NONE)) {
+            out->has_cdrom = true;
+        } else {
+            out->scsi_disk_count++;
+            if (t->overlay_enabled) {
+                out->disk_any_ovl = true;
+            } else if (!t->read_only) {
+                out->disk_any_rw = true;
+            }
+        }
     }
+    out->eth_backend = board->eth.backend;
     out->t0_overlay = board->scsi.targets[0].overlay_enabled;
     out->t0_ro = board->scsi.targets[0].read_only;
     out->scsi_act = board->scsi.activity_count;
@@ -546,22 +569,40 @@ static void render_status_bar_snap(bool cpu_halted, bool cpu_paused,
     right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
                                led_buf, BADGE_BG_DARK, BAR_TOP_BORDER_COLOR, BADGE_TEXT_LIGHT);
 
-    if (snap && snap->has_board && snap->scsi_targets_attached[4]) {
+    if (snap && snap->has_board && snap->eth_backend != ETH_BACKEND_NONE) {
+        const char *net_lbl = (snap->eth_backend == ETH_BACKEND_USER) ? "NET:USR"
+                            : (snap->eth_backend == ETH_BACKEND_TAP)  ? "NET:TAP"
+                                                                      : "NET:PKT";
+        right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   net_lbl, BADGE_BG_DARK, BADGE_CYAN, BADGE_CYAN);
+    }
+
+    if (snap && snap->has_board && snap->has_tape) {
+        right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   "TAPE", BADGE_BG_DARK, BADGE_AMBER, BADGE_AMBER);
+    }
+
+    if (snap && snap->has_board && snap->has_cdrom) {
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
                                    "CD", BADGE_CD_GREEN, BADGE_CD_GREEN, BADGE_TEXT_DARK);
     }
 
-    if (snap && snap->has_board && snap->scsi_targets_attached[0]) {
-        if (snap->t0_overlay) {
-            right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                       "DISK:OVL", BADGE_BG_DARK, BADGE_CYAN, BADGE_CYAN);
-        } else if (!snap->t0_ro) {
-            right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                       "DISK:RW", BADGE_BG_DARK, BADGE_AMBER, BADGE_AMBER);
+    if (snap && snap->has_board && snap->scsi_disk_count > 0U) {
+        char disk_lbl[16];
+        uint32_t col = snap->disk_any_ovl ? BADGE_CYAN
+                     : snap->disk_any_rw  ? BADGE_AMBER
+                                          : BADGE_MUTED;
+        if (snap->scsi_disk_count > 1U) {
+            snprintf(disk_lbl, sizeof(disk_lbl), "%uxDISK", (unsigned)snap->scsi_disk_count);
+        } else if (snap->disk_any_ovl) {
+            snprintf(disk_lbl, sizeof(disk_lbl), "DISK:OVL");
+        } else if (snap->disk_any_rw) {
+            snprintf(disk_lbl, sizeof(disk_lbl), "DISK:RW");
         } else {
-            right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
-                                       "DISK:RO", BADGE_BG_DARK, BADGE_MUTED, BADGE_MUTED);
+            snprintf(disk_lbl, sizeof(disk_lbl), "DISK:RO");
         }
+        right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   disk_lbl, BADGE_BG_DARK, col, col);
     }
 
     if (mouse_captured) {
@@ -949,11 +990,21 @@ static uint64_t compute_panel_sig(const Xl1200Console *con, const IvoryMem *mem)
     vals[4] = board ? board->eth.rx_packets : 0U;
     vals[5] = board ? board->eth.tx_packets : 0U;
     vals[6] = board ? board->eth.cd_events : 0U;
-    vals[7] = board ? ((uint64_t)(board->scsi.targets[0].attached ? 1U : 0U) |
-                       ((uint64_t)(board->scsi.targets[0].overlay_enabled ? 1U : 0U) << 1) |
-                       ((uint64_t)(board->scsi.targets[0].read_only ? 1U : 0U) << 2) |
-                       ((uint64_t)(board->scsi.targets[4].attached ? 1U : 0U) << 3))
-                    : 0U;
+    uint64_t scsi_mask = 0U;
+    if (board) {
+        for (uint32_t i = 0U; i < WD33C93_MAX_TARGETS && i < 8U; i++) {
+            const ScsiDiskTarget *t = &board->scsi.targets[i];
+            if (t->attached) {
+                uint64_t bits = 0x01U |
+                                ((uint64_t)(t->kind & 0x03U) << 1) |
+                                (t->overlay_enabled ? UINT64_C(0x08) : 0U) |
+                                (t->read_only ? UINT64_C(0x10) : 0U);
+                scsi_mask |= (bits << (i * 5U));
+            }
+        }
+        scsi_mask |= ((uint64_t)board->eth.backend << 48);
+    }
+    vals[7] = scsi_mask;
     vals[8] = (uint64_t)con->scsi_led_hold |
               ((uint64_t)con->eth_rx_hold << 8) |
               ((uint64_t)con->eth_tx_hold << 16) |

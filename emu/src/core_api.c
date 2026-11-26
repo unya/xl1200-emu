@@ -81,15 +81,17 @@ static const IvoryCoreApi k_ivory_core_api = {
     .scsi_wd33c93_attach_cdrom        = scsi_wd33c93_attach_cdrom,
     .scsi_wd33c93_attach_tape         = scsi_wd33c93_attach_tape,
     .scsi_wd33c93_attach_disk_overlay = scsi_wd33c93_attach_disk_overlay,
+    .scsi_wd33c93_detach_target       = scsi_wd33c93_detach_target,
     .scsi_wd33c93_detach_all          = scsi_wd33c93_detach_all,
     .scsi_wd33c93_export_overlay      = scsi_wd33c93_export_overlay,
     .scsi_wd33c93_free_overlay_blocks = scsi_wd33c93_free_overlay_blocks,
     .scsi_wd33c93_import_overlay      = scsi_wd33c93_import_overlay,
 
     /* Intel 82586 Ethernet (eth_82586.c) */
-    .eth_82586_open_tap    = eth_82586_open_tap,
-    .eth_82586_open_packet = eth_82586_open_packet,
-    .eth_82586_close       = eth_82586_close,
+    .eth_82586_open_tap      = eth_82586_open_tap,
+    .eth_82586_open_packet   = eth_82586_open_packet,
+    .eth_82586_set_callbacks = eth_82586_set_callbacks,
+    .eth_82586_close         = eth_82586_close,
     .eth_82586_poll_rx     = eth_82586_poll_rx,
     .eth_82586_irq_pending = eth_82586_irq_pending
 };

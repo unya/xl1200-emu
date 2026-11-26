@@ -2209,6 +2209,101 @@ static void test_dma_fastpath_irq_cache_and_idle_helpers(void) {
     printf("PASS: test_dma_fastpath_irq_cache_and_idle_helpers\n");
 }
 
+static void test_scsi_lun_filtering_multidisk_and_detach(void) {
+    MerlinBoard board;
+    merlin_init(&board, true);
+
+    static IvoryWord io_sram[MERLIN_IO_SRAM_WORDS];
+    memset(io_sram, 0, sizeof(io_sram));
+    board.io_sram = io_sram;
+
+    const char *p0 = "/tmp/test_merlin_multi0.raw";
+    const char *p1 = "/tmp/test_merlin_multi1.raw";
+    const char *p2 = "/tmp/test_merlin_multi2.raw";
+
+    uint8_t sec0[1280], sec1[1280], sec2[1280];
+    memset(sec0, 0x10, sizeof(sec0));
+    memset(sec1, 0x21, sizeof(sec1));
+    memset(sec2, 0x32, sizeof(sec2));
+    FILE *f0 = fopen(p0, "wb"); assert(f0 != NULL);
+    assert(fwrite(sec0, 1U, sizeof(sec0), f0) == sizeof(sec0));
+    assert(fwrite(sec0, 1U, sizeof(sec0), f0) == sizeof(sec0));
+    fclose(f0);
+    FILE *f1 = fopen(p1, "wb"); assert(f1 != NULL);
+    assert(fwrite(sec1, 1U, sizeof(sec1), f1) == sizeof(sec1));
+    assert(fwrite(sec1, 1U, sizeof(sec1), f1) == sizeof(sec1));
+    fclose(f1);
+    FILE *f2 = fopen(p2, "wb"); assert(f2 != NULL);
+    assert(fwrite(sec2, 1U, sizeof(sec2), f2) == sizeof(sec2));
+    assert(fwrite(sec2, 1U, sizeof(sec2), f2) == sizeof(sec2));
+    fclose(f2);
+
+    assert(scsi_wd33c93_attach_disk(&board.scsi, 0U, p0, true) == IVORY_OK);
+    assert(scsi_wd33c93_attach_disk_overlay(&board.scsi, 1U, p1, NULL) == IVORY_OK);
+    assert(scsi_wd33c93_attach_disk(&board.scsi, 2U, p2, false) == IVORY_OK);
+
+    /* LUN 0 INQUIRY on target 1 -> device type 0x00 (direct-access disk) */
+    scsi_wd33c93_write_port(&board.scsi, MERLIN_SCSI_POLL_WRITE_PMA + 0x15U, 1U); /* DEST_ID = 1 */
+    scsi_wd33c93_write_port(&board.scsi, MERLIN_SCSI_POLL_WRITE_PMA + 0x01U, 0U); /* CONTROL = 0 (polled) */
+    board.scsi.merlin_ctrl = 0xB7U;       /* DMA_DISABLE=1 (polled FIFO) */
+    board.scsi.regs[0x03] = 0x12U;        /* INQUIRY */
+    board.scsi.regs[0x04] = 0x00U;        /* LUN 0 */
+    board.scsi.regs[0x05] = 0U;
+    board.scsi.regs[0x06] = 0U;
+    board.scsi.regs[0x07] = 36U;
+    board.scsi.regs[0x08] = 0U;
+    board.scsi.regs[0x12] = 0U;
+    board.scsi.regs[0x13] = 0U;
+    board.scsi.regs[0x14] = 36U;
+    scsi_wd33c93_write_port(&board.scsi, MERLIN_SCSI_POLL_WRITE_PMA + 0x18U, 0x09U);
+    assert(board.scsi.regs[0x0FU] == 0x00U); /* GOOD */
+    assert(scsi_wd33c93_read_port(&board.scsi, MERLIN_SCSI_POLL_READ_PMA + 0x19U) == 0x00U);
+    (void)scsi_wd33c93_read_port(&board.scsi, MERLIN_SCSI_POLL_READ_PMA + 0x17U);
+
+    /* LUN 1 INQUIRY on target 1 -> 0x7F (LUN not present; prevents 8x LUN aliasing!) */
+    board.scsi.fifo_pos = 0U;
+    board.scsi.fifo_len = 0U;
+    board.scsi.regs[0x03] = 0x12U;        /* INQUIRY */
+    board.scsi.regs[0x04] = 0x20U;        /* LUN 1 (bits <7:5> = 1) */
+    board.scsi.regs[0x07] = 36U;
+    board.scsi.regs[0x12] = 0U;
+    board.scsi.regs[0x13] = 0U;
+    board.scsi.regs[0x14] = 36U;
+    scsi_wd33c93_write_port(&board.scsi, MERLIN_SCSI_POLL_WRITE_PMA + 0x18U, 0x09U);
+    assert(board.scsi.regs[0x0FU] == 0x00U); /* GOOD */
+    assert(scsi_wd33c93_read_port(&board.scsi, MERLIN_SCSI_POLL_READ_PMA + 0x19U) == 0x7FU);
+    (void)scsi_wd33c93_read_port(&board.scsi, MERLIN_SCSI_POLL_READ_PMA + 0x17U);
+
+    /* LUN 2 READ_6 on target 1 -> CHECK CONDITION + Sense Key 0x05 / ASC 0x25 */
+    board.scsi.fifo_pos = 0U;
+    board.scsi.fifo_len = 0U;
+    board.scsi.regs[0x03] = 0x08U;        /* READ_6 */
+    board.scsi.regs[0x04] = 0x40U;        /* LUN 2 */
+    board.scsi.regs[0x05] = 0U;
+    board.scsi.regs[0x06] = 0U;
+    board.scsi.regs[0x07] = 1U;
+    board.scsi.regs[0x14] = 0U;
+    scsi_wd33c93_write_port(&board.scsi, MERLIN_SCSI_POLL_WRITE_PMA + 0x18U, 0x09U);
+    assert(board.scsi.regs[0x0FU] == 0x02U); /* CHECK CONDITION */
+    assert(board.scsi.targets[1].sense_key == 0x05U);
+    assert(board.scsi.targets[1].sense_asc == 0x25U);
+    (void)scsi_wd33c93_read_port(&board.scsi, MERLIN_SCSI_POLL_READ_PMA + 0x17U);
+
+    /* Detached target 1 times out, leaving targets 0 and 2 attached */
+    scsi_wd33c93_detach_target(&board.scsi, 1U);
+    assert(!board.scsi.targets[1].attached);
+    assert(board.scsi.targets[0].attached && board.scsi.targets[2].attached);
+    scsi_wd33c93_write_port(&board.scsi, MERLIN_SCSI_POLL_WRITE_PMA + 0x15U, 1U);
+    scsi_wd33c93_write_port(&board.scsi, MERLIN_SCSI_POLL_WRITE_PMA + 0x18U, 0x06U); /* SELECT_WITH_ATN */
+    assert(board.scsi.regs[0x17] == 0x42U); /* SELECT_TIMEOUT */
+
+    scsi_wd33c93_detach_all(&board.scsi);
+    remove(p0);
+    remove(p1);
+    remove(p2);
+    printf("PASS: test_scsi_lun_filtering_multidisk_and_detach\n");
+}
+
 int main(void) {
     test_nvram_and_tod();
     test_timers_and_irq_aggregation();
@@ -2219,6 +2314,7 @@ int main(void) {
     test_scsi_overlay_export_import();
     test_merlin_cache_control();
     test_dma_fastpath_irq_cache_and_idle_helpers();
+    test_scsi_lun_filtering_multidisk_and_detach();
     printf("ALL MERLIN TESTS PASSED\n");
     return 0;
 }

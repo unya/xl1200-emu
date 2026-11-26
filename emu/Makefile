@@ -5,9 +5,15 @@ LDFLAGS := -lm -pthread
 
 SDL3_CFLAGS := $(shell pkg-config --cflags sdl3 2>/dev/null)
 SDL3_LIBS := $(shell pkg-config --libs sdl3 2>/dev/null)
+SLIRP_CFLAGS := $(shell pkg-config --cflags slirp 2>/dev/null)
+SLIRP_LIBS := $(shell pkg-config --libs slirp 2>/dev/null)
 
 CFLAGS += $(SDL3_CFLAGS)
 LDFLAGS += $(SDL3_LIBS)
+ifneq ($(strip $(SLIRP_LIBS)),)
+CFLAGS += -DHAVE_LIBSLIRP=1 $(SLIRP_CFLAGS)
+LDFLAGS += $(SLIRP_LIBS)
+endif
 
 SRC_DIR := src
 TEST_DIR := tests
@@ -44,7 +50,8 @@ SHELL_SRCS := \
 	$(SRC_DIR)/sdl_console.c \
 	$(SRC_DIR)/debug_ctl.c \
 	$(SRC_DIR)/snapshot.c \
-	$(SRC_DIR)/core_loader.c
+	$(SRC_DIR)/core_loader.c \
+	$(SRC_DIR)/eth_slirp.c
 
 CORE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CORE_OBJ_DIR)/%.o,$(CORE_SRCS))
 SHELL_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SHELL_SRCS))
@@ -104,8 +111,8 @@ $(BUILD_DIR)/test_isa_ops: $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.
 $(BUILD_DIR)/test_merlin: $(TEST_DIR)/test_merlin.c $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_merlin.c $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o -lm -pthread
 
-$(BUILD_DIR)/test_eth: $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o -lm -pthread
+$(BUILD_DIR)/test_eth: $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(OBJ_DIR)/eth_slirp.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(OBJ_DIR)/eth_slirp.o $(LDFLAGS)
 
 $(BUILD_DIR)/test_console: $(TEST_DIR)/test_console.c $(TEST_OBJ_DIR)/console_hw.o $(TEST_OBJ_DIR)/sdl_console.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_console.c $(TEST_OBJ_DIR)/console_hw.o $(TEST_OBJ_DIR)/sdl_console.o $(LDFLAGS)

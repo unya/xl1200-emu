@@ -214,6 +214,7 @@ static void sanitize_board_copy(const MerlinBoard *src, MerlinBoard *dst) {
     dst->eth.fd = -1;
     dst->eth.if_index = 0;
     memset(dst->eth.ifname, 0, sizeof(dst->eth.ifname));
+    memset(&dst->eth.host_cb, 0, sizeof(dst->eth.host_cb));
 
     for (uint32_t i = 0U; i < WD33C93_MAX_TARGETS; i++) {
         ScsiDiskTarget *t = &dst->scsi.targets[i];
@@ -265,10 +266,11 @@ static void restore_board_preserving_handles(MerlinBoard *dst, const MerlinBoard
     uint32_t              saved_view_w = dst->console.view_w;
     uint32_t              saved_view_h = dst->console.view_h;
 
-    EthBackendKind saved_eth_backend = dst->eth.backend;
-    int            saved_eth_fd = dst->eth.fd;
-    int            saved_eth_if_index = dst->eth.if_index;
-    char           saved_eth_ifname[sizeof(dst->eth.ifname)];
+    EthBackendKind   saved_eth_backend = dst->eth.backend;
+    int              saved_eth_fd = dst->eth.fd;
+    int              saved_eth_if_index = dst->eth.if_index;
+    char             saved_eth_ifname[sizeof(dst->eth.ifname)];
+    EthHostCallbacks saved_eth_host_cb = dst->eth.host_cb;
     memcpy(saved_eth_ifname, dst->eth.ifname, sizeof(saved_eth_ifname));
 
     SavedTargetHostState saved_targets[WD33C93_MAX_TARGETS];
@@ -313,6 +315,7 @@ static void restore_board_preserving_handles(MerlinBoard *dst, const MerlinBoard
     dst->eth.fd = saved_eth_fd;
     dst->eth.if_index = saved_eth_if_index;
     memcpy(dst->eth.ifname, saved_eth_ifname, sizeof(dst->eth.ifname));
+    dst->eth.host_cb = saved_eth_host_cb;
 
     for (uint32_t i = 0U; i < WD33C93_MAX_TARGETS; i++) {
         ScsiDiskTarget *t = &dst->scsi.targets[i];

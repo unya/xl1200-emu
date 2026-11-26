@@ -16,6 +16,8 @@
           packages = with pkgs; [
             pkg-config
             sdl3
+            libslirp
+            glib
             xorg-server # provides Xephyr
             poke # GNU Poke for .pk pickle analysis
           ];

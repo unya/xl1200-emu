@@ -26,6 +26,9 @@ Examples:
   $(basename "$0") regs
   $(basename "$0") bt
   $(basename "$0") hw
+  $(basename "$0") scsi list
+  $(basename "$0") scsi attach 1 disk emu/disks/extra.raw overlay
+  $(basename "$0") scsi detach 1
   $(basename "$0") mem 0xF8007162 8
   $(basename "$0") pause
   $(basename "$0") step 10

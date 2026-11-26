@@ -1126,6 +1126,7 @@ static const char *eth_backend_name(EthBackendKind kind) {
     switch (kind) {
     case ETH_BACKEND_TAP:    return "tap";
     case ETH_BACKEND_PACKET: return "veth";
+    case ETH_BACKEND_USER:   return "user";
     case ETH_BACKEND_NONE:
     default:                 return "none";
     }
@@ -1425,6 +1426,117 @@ static bool handle_cmd_watch(int fd, const IvoryCoreApi *api, IvoryMem *mem, con
                         idx, tok1, addr, mem->num_watchpoints);
     }
     return send_fmt(fd, "ERR watch expected pma|vma|list|clear\n");
+}
+
+static bool handle_cmd_scsi(int fd, DebugCtlServer *srv, MerlinBoard *board, const char *rest) {
+    const IvoryCoreApi *api = srv_core_api(srv);
+    if (!api) {
+        return send_fmt(fd, "ERR scsi core api unavailable\n");
+    }
+
+    char sub[32] = {0};
+    const char *p = rest;
+    size_t slen = 0U;
+    while (*p != '\0' && !isspace((unsigned char)*p) && slen + 1U < sizeof(sub)) {
+        sub[slen++] = *p++;
+    }
+    while (*p != '\0' && isspace((unsigned char)*p)) {
+        p++;
+    }
+
+    if (sub[0] == '\0' || strcmp(sub, "list") == 0) {
+        uint32_t count = 0U;
+        for (uint32_t tid = 0U; tid < WD33C93_MAX_TARGETS; tid++) {
+            const ScsiDiskTarget *t = &board->scsi.targets[tid];
+            if (!t->attached) {
+                continue;
+            }
+            count++;
+            if (t->kind == SCSI_DEV_TAPE) {
+                if (!send_fmt(fd,
+                              "  target%u : kind=tape ro=%u tape_pos=%" PRIu64 " blk=%u bot=%u eom=%u loaded=%u\n",
+                              tid, t->read_only ? 1U : 0U,
+                              t->tape_pos, t->tape_block_len,
+                              t->tape_bot ? 1U : 0U, t->tape_eom ? 1U : 0U,
+                              t->tape_loaded ? 1U : 0U)) {
+                    return false;
+                }
+            } else {
+                if (!send_fmt(fd,
+                              "  target%u : kind=%s ro=%u ovl=%u ovl_blocks=%u blk=%u size=%" PRIu64 "\n",
+                              tid, scsi_kind_name(t),
+                              t->read_only ? 1U : 0U, t->overlay_enabled ? 1U : 0U,
+                              t->overlay_count, t->block_size, t->size_bytes)) {
+                    return false;
+                }
+            }
+        }
+        return send_fmt(fd, "OK scsi targets=%u\n", count);
+    }
+
+    if (strcmp(sub, "detach") == 0) {
+        uint64_t tid = 0U;
+        char stid[32] = {0};
+        if (sscanf(p, "%31s", stid) != 1 || !parse_u64_base(stid, 10, &tid) || tid > 6U) {
+            return send_fmt(fd, "ERR scsi detach requires target id 0..6\n");
+        }
+        if (!board->scsi.targets[tid].attached) {
+            return send_fmt(fd, "ERR scsi target %u is not attached\n", (unsigned)tid);
+        }
+        if (!api->scsi_wd33c93_detach_target) {
+            return send_fmt(fd, "ERR scsi_wd33c93_detach_target unavailable in core\n");
+        }
+        api->scsi_wd33c93_detach_target(&board->scsi, (uint8_t)tid);
+        return send_fmt(fd, "OK scsi detach target=%u\n", (unsigned)tid);
+    }
+
+    if (strcmp(sub, "attach") == 0) {
+        char stid[32] = {0};
+        char skind[32] = {0};
+        char spath[512] = {0};
+        char smode[528] = {0};
+        int n = sscanf(p, "%31s %31s %511s %527s", stid, skind, spath, smode);
+        uint64_t tid = 0U;
+        if (n < 3 || !parse_u64_base(stid, 10, &tid) || tid > 6U) {
+            return send_fmt(fd,
+                            "ERR scsi attach usage: scsi attach <0..6> <disk|cdrom|tape> <path> [ro|rw|overlay[=<ovl>]]\n");
+        }
+
+        IvoryStatus st = IVORY_ERR_INVALID_ARG;
+        if (strcmp(skind, "disk") == 0) {
+            if (n < 4 || strcmp(smode, "ro") == 0) {
+                st = api->scsi_wd33c93_attach_disk(&board->scsi, (uint8_t)tid, spath, true);
+            } else if (strcmp(smode, "rw") == 0) {
+                st = api->scsi_wd33c93_attach_disk(&board->scsi, (uint8_t)tid, spath, false);
+            } else if (strcmp(smode, "overlay") == 0) {
+                st = api->scsi_wd33c93_attach_disk_overlay(&board->scsi, (uint8_t)tid, spath, NULL);
+            } else if (strncmp(smode, "overlay=", 8U) == 0 && smode[8] != '\0') {
+                st = api->scsi_wd33c93_attach_disk_overlay(&board->scsi, (uint8_t)tid, spath, smode + 8);
+            } else {
+                return send_fmt(fd, "ERR scsi invalid disk mode '%s'\n", smode);
+            }
+        } else if (strcmp(skind, "cdrom") == 0) {
+            st = api->scsi_wd33c93_attach_cdrom(&board->scsi, (uint8_t)tid, spath);
+        } else if (strcmp(skind, "tape") == 0) {
+            bool ro = (n >= 4 && strcmp(smode, "ro") == 0);
+            if (n >= 4 && !ro && strcmp(smode, "rw") != 0) {
+                return send_fmt(fd, "ERR scsi invalid tape mode '%s'\n", smode);
+            }
+            st = api->scsi_wd33c93_attach_tape(&board->scsi, (uint8_t)tid, spath, ro);
+        } else {
+            return send_fmt(fd, "ERR scsi unknown kind '%s' (disk|cdrom|tape)\n", skind);
+        }
+
+        if (st != IVORY_OK) {
+            return send_fmt(fd, "ERR scsi attach target=%u status=%d (%s)\n",
+                            (unsigned)tid, (int)st, debug_ctl_status_name(st));
+        }
+        return send_fmt(fd, "OK scsi attach target=%u kind=%s blk=%u size=%" PRIu64 "\n",
+                        (unsigned)tid, scsi_kind_name(&board->scsi.targets[tid]),
+                        board->scsi.targets[tid].block_size, board->scsi.targets[tid].size_bytes);
+    }
+
+    return send_fmt(fd, "ERR unknown scsi subcommand '%s'\n", sub);
 }
 
 /* ========================================================================== *
@@ -2179,6 +2291,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
         uint64_t vram_hash = 0U;
         debug_ctl_compute_vram_metrics(board, mem, NULL, NULL, &vram_hash);
         return send_fmt(fd, "OK dump-panel path=%s vram_hash=0x%016" PRIX64 "\n", rest, vram_hash);
+    }
+
+    if (strcmp(line, "scsi") == 0) {
+        return handle_cmd_scsi(fd, srv, board, rest);
     }
 
     if (strcmp(line, "quit") == 0) {

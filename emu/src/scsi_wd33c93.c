@@ -1122,6 +1122,37 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
         goto finish_cdb;
     }
 
+    /* Logical Unit > 0 filtering so multi-target probing does not alias LUN 0 across LUNs 1..7 */
+    uint8_t lun = (uint8_t)((cdb[1] >> 5) & 0x07U);
+    if (lun != 0U) {
+        if (op == SCSI_OP_INQUIRY) {
+            uint8_t bad_inq[36];
+            memset(bad_inq, 0, sizeof(bad_inq));
+            bad_inq[0] = 0x7FU; /* Peripheral Qualifier 011b (not capable/present), DevType 0x1F */
+            bad_inq[2] = 0x02U;
+            bad_inq[3] = 0x02U;
+            bad_inq[4] = 31U;
+            uint32_t len = cdb[4];
+            if (xfer_req > 0U && xfer_req < len) {
+                len = xfer_req;
+            }
+            if (len > (uint32_t)sizeof(bad_inq)) {
+                len = (uint32_t)sizeof(bad_inq);
+            }
+            memcpy(scsi->fifo, bad_inq, len);
+            scsi->fifo_pos = 0U;
+            scsi->fifo_len = len;
+            wd_set_xfer_count(scsi, (xfer_req > len) ? (xfer_req - len) : 0U);
+        } else {
+            scsi->fifo_pos = 0U;
+            scsi->fifo_len = 0U;
+            scsi_set_sense(target, SCSI_SK_ILLEGAL_REQUEST, 0x25U, 0x00U,
+                           false, 0U, false, false, false);
+            scsi_status = SCSI_STATUS_CHECK_CONDITION;
+        }
+        goto finish_cdb;
+    }
+
     /* Sequential-access tape target dispatch */
     if (target->kind == SCSI_DEV_TAPE) {
         bool deferred = false;
@@ -1735,6 +1766,13 @@ IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_i
 
     t->overlay_fp = ofp;
     return IVORY_OK;
+}
+
+void scsi_wd33c93_detach_target(Wd33c93Scsi *scsi, uint8_t target_id) {
+    if (scsi == NULL || target_id >= WD33C93_MAX_TARGETS) {
+        return;
+    }
+    scsi_detach_target(&scsi->targets[target_id]);
 }
 
 void scsi_wd33c93_detach_all(Wd33c93Scsi *scsi) {
