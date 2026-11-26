@@ -1702,6 +1702,287 @@ static void test_pre_trap_atomicity(void) {
     assert(ivory_cpu_tos(&cpu).q.data_type == DTP_FIXNUM && ivory_cpu_tos(&cpu).q.pointer == 20U);
 }
 
+static void test_trap_on_exit_and_chained_return(void) {
+    IvoryCpu cpu;
+    IvoryMem mem;
+    MerlinBoard board;
+
+    /*
+     * Test A1: RETURN-SINGLE with CR.trap_on_exit == 1
+     * Must dispatch IVORY_TRAP_ERROR (05100) with microstate == IVORY_REV4_TRAP_ON_EXIT_MICROSTATE
+     * (0x04C9), preserve trap_on_exit == 1 in saved CR (trap_fp + 1), clear trap_on_exit in active
+     * trap handler CR, and complete cleanly after handler clears bit 24 and runs RETURN-KLUDGE 0.
+     */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002100));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+
+    /* ERROR-TRAP-HANDLER stub at 0xF8002520 (escalates to EXTRA_STACK via CDR=1): RETURN-KLUDGE 0 */
+    g_ram[0x2520] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_RETURN_KLUDGE, IVORY_ADDR_IMMEDIATE, 0),
+                              hw_enc(OP_NO_OP, 0, 0));
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word(IVORY_CDR_NIL /* 1 = EXTRA_STACK */, DTP_EVEN_PC, UINT32_C(0xF8002520));
+
+    /* Caller at 0xF8002100: CALL_COMPILED_EVEN 0xF8002620 -> FINISH_CALL_N 1 (0 args, disp=VALUE) */
+    g_ram[0x2100] = ivory_make_word(IVORY_CDR_NEXT, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002620));
+    g_ram[0x2101] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_FINISH_CALL_N, (uint16_t)((IVORY_DISP_VALUE << 8) | 1U)),
+                              hw_enc(OP_NO_OP, 0, 0));
+    /* Callee at 0xF8002620: RETURN_SINGLE TOS */
+    g_ram[0x2620] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_RETURN_SINGLE, IVORY_REG_TOS),
+                              hw_enc(OP_NO_OP, 0, 0));
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* CALL_COMPILED_EVEN */
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* FINISH_CALL_N -> EVEN:0xF8002620 */
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 4242U)) == IVORY_OK);
+    cpu.cr.bits.trap_on_exit = 1U;
+
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_ERROR);
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8002520));
+    assert(cpu.cr.bits.trap_mode == IVORY_TRAP_MODE_EXTRA_STACK);
+    assert(cpu.cr.bits.trap_on_exit == 0U);
+
+    uint32_t trap_fp = (uint32_t)cpu.fp.q.pointer;
+    IvoryWord saved_cr_w, trap_idx_w, fault_pc_w, microstate_w;
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 1U, &saved_cr_w) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 2U, &trap_idx_w) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 3U, &fault_pc_w) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 4U, &microstate_w) == IVORY_OK);
+
+    IvoryControlRegister saved_cr;
+    saved_cr.raw = (uint32_t)saved_cr_w.q.pointer;
+    assert(saved_cr.bits.trap_on_exit == 1U);
+    assert(trap_idx_w.q.data_type == DTP_FIXNUM && trap_idx_w.q.pointer == IVORY_TRAP_ERROR);
+    assert(fault_pc_w.q.data_type == DTP_EVEN_PC && fault_pc_w.q.pointer == UINT32_C(0xF8002620));
+    assert(microstate_w.q.data_type == DTP_FIXNUM &&
+           microstate_w.q.pointer == IVORY_REV4_TRAP_ON_EXIT_MICROSTATE);
+
+    /* Simulate HANDLE-TRAP-ON-EXIT clearing bit 24 in saved CR (trap_fp + 1) */
+    saved_cr.bits.trap_on_exit = 0U;
+    saved_cr_w.q.pointer = saved_cr.raw;
+    assert(ivory_cpu_write_stack(&cpu, trap_fp + 1U, saved_cr_w) == IVORY_OK);
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* RETURN-KLUDGE 0 -> EVEN:0xF8002620 */
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8002620));
+    assert(cpu.cr.bits.trap_on_exit == 0U);
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* retried RETURN-SINGLE -> ODD:0xF8002101 */
+    assert(cpu.pc.q.data_type == DTP_ODD_PC && cpu.pc.q.pointer == UINT32_C(0xF8002101));
+    assert(ivory_cpu_tos(&cpu).q.data_type == DTP_FIXNUM && ivory_cpu_tos(&cpu).q.pointer == 4242U);
+
+    /*
+     * Test A2: RETURN-MULTIPLE SP|0 with CR.trap_on_exit == 1
+     */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002110));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_ram[0x2520] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_RETURN_KLUDGE, IVORY_ADDR_IMMEDIATE, 0),
+                              hw_enc(OP_NO_OP, 0, 0));
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word(IVORY_CDR_NIL, DTP_EVEN_PC, UINT32_C(0xF8002520));
+
+    g_ram[0x2110] = ivory_make_word(IVORY_CDR_NEXT, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002630));
+    g_ram[0x2111] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_FINISH_CALL_N, (uint16_t)((IVORY_DISP_MULTIPLE << 8) | 1U)),
+                              hw_enc(OP_NO_OP, 0, 0));
+    g_ram[0x2630] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_RETURN_MULTIPLE, IVORY_ADDR_SP, 0),
+                              hw_enc(OP_NO_OP, 0, 0));
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 101U)) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 202U)) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 2U)) == IVORY_OK);
+    cpu.cr.bits.trap_on_exit = 1U;
+
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_ERROR);
+    assert(cpu.cr.bits.trap_on_exit == 0U);
+    trap_fp = (uint32_t)cpu.fp.q.pointer;
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 1U, &saved_cr_w) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 4U, &microstate_w) == IVORY_OK);
+    saved_cr.raw = (uint32_t)saved_cr_w.q.pointer;
+    assert(saved_cr.bits.trap_on_exit == 1U);
+    assert(microstate_w.q.data_type == DTP_FIXNUM &&
+           microstate_w.q.pointer == IVORY_REV4_TRAP_ON_EXIT_MICROSTATE);
+
+    saved_cr.bits.trap_on_exit = 0U;
+    saved_cr_w.q.pointer = saved_cr.raw;
+    assert(ivory_cpu_write_stack(&cpu, trap_fp + 1U, saved_cr_w) == IVORY_OK);
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* RETURN-KLUDGE 0 -> EVEN:0xF8002630 */
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* retried RETURN-MULTIPLE -> ODD:0xF8002111 */
+    assert(cpu.pc.q.data_type == DTP_ODD_PC && cpu.pc.q.pointer == UINT32_C(0xF8002111));
+    IvoryWord cnt_w, v1_w, v0_w;
+    assert(ivory_cpu_pop(&cpu, &cnt_w) == IVORY_OK);
+    assert(ivory_cpu_pop(&cpu, &v1_w) == IVORY_OK);
+    assert(ivory_cpu_pop(&cpu, &v0_w) == IVORY_OK);
+    assert(cnt_w.q.data_type == DTP_FIXNUM && cnt_w.q.pointer == 2U);
+    assert(v1_w.q.data_type == DTP_FIXNUM && v1_w.q.pointer == 202U);
+    assert(v0_w.q.data_type == DTP_FIXNUM && v0_w.q.pointer == 101U);
+
+    /*
+     * Test B1: Chained IVORY_DISP_RETURN with RETURN-SINGLE TOS into caller having
+     * CR.trap_on_exit == 1. Verifies macro_sp is committed after staging ret_val on caller's
+     * stack so trap_fp sits directly above the staged value (not rolled back into dead callee).
+     */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002120));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_ram[0x2520] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_RETURN_KLUDGE, IVORY_ADDR_IMMEDIATE, 0),
+                              hw_enc(OP_NO_OP, 0, 0));
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word(IVORY_CDR_NIL, DTP_EVEN_PC, UINT32_C(0xF8002520));
+
+    /* Grandparent at 0x2120 calls Caller at 0x2640 (disp=VALUE) */
+    g_ram[0x2120] = ivory_make_word(IVORY_CDR_NEXT, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002640));
+    g_ram[0x2121] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_FINISH_CALL_N, (uint16_t)((IVORY_DISP_VALUE << 8) | 1U)),
+                              hw_enc(OP_NO_OP, 0, 0));
+    /* Caller at 0x2640 tail-calls Callee at 0x2650 (disp=RETURN) */
+    g_ram[0x2640] = ivory_make_word(IVORY_CDR_NEXT, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002650));
+    g_ram[0x2641] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_FINISH_CALL_N, (uint16_t)((IVORY_DISP_RETURN << 8) | 1U)),
+                              hw_enc(OP_NO_OP, 0, 0));
+    /* Callee at 0x2650 executes RETURN_SINGLE TOS */
+    g_ram[0x2650] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_RETURN_SINGLE, IVORY_REG_TOS),
+                              hw_enc(OP_NO_OP, 0, 0));
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* Grandparent CALL_COMPILED_EVEN */
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* Grandparent FINISH_CALL_N -> Caller 0x2640 */
+    uint32_t caller_fp = (uint32_t)cpu.fp.q.pointer;
+    cpu.cr.bits.trap_on_exit = 1U;            /* Arm trap-on-exit on Caller frame! */
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* Caller CALL_COMPILED_EVEN */
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* Caller FINISH_CALL_N (disp=RETURN) -> Callee 0x2650 */
+    uint32_t callee_fp = (uint32_t)cpu.fp.q.pointer;
+    /* Push dummy locals + ret_val = 777 so callee SP is far above caller's staged SP */
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U)) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 2U)) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 3U)) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 777U)) == IVORY_OK);
+
+    /* Callee RETURN_SINGLE TOS tears down Callee, stages 777 at callee_fp, hits Caller's trap_on_exit */
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_ERROR);
+    trap_fp = (uint32_t)cpu.fp.q.pointer;
+    /* Staged 777 MUST sit at callee_fp, and trap_fp MUST sit directly above it at callee_fp + 1! */
+    assert(trap_fp == callee_fp + 1U);
+    assert(cpu.cr.bits.caller_frame_size == (trap_fp - caller_fp));
+
+    IvoryWord staged_val;
+    assert(ivory_cpu_read_stack(&cpu, callee_fp, &staged_val) == IVORY_OK);
+    assert(staged_val.q.data_type == DTP_FIXNUM && staged_val.q.pointer == 777U);
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 1U, &saved_cr_w) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 4U, &microstate_w) == IVORY_OK);
+    saved_cr.raw = (uint32_t)saved_cr_w.q.pointer;
+    assert(saved_cr.bits.trap_on_exit == 1U);
+    assert(saved_cr.bits.value_disposition == IVORY_DISP_VALUE);
+    assert(microstate_w.q.data_type == DTP_FIXNUM &&
+           microstate_w.q.pointer == IVORY_REV4_TRAP_ON_EXIT_MICROSTATE);
+
+    /* Clear trap_on_exit in trap_fp + 1, RETURN-KLUDGE 0, retry RETURN_SINGLE TOS -> Grandparent */
+    saved_cr.bits.trap_on_exit = 0U;
+    saved_cr_w.q.pointer = saved_cr.raw;
+    assert(ivory_cpu_write_stack(&cpu, trap_fp + 1U, saved_cr_w) == IVORY_OK);
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* RETURN-KLUDGE 0 -> Caller frame @ EVEN:0x2650 */
+    assert((uint32_t)cpu.fp.q.pointer == caller_fp);
+    assert((uint32_t)cpu.sp.q.pointer == callee_fp);
+    assert(ivory_cpu_tos(&cpu).q.data_type == DTP_FIXNUM && ivory_cpu_tos(&cpu).q.pointer == 777U);
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* Retried RETURN_SINGLE TOS -> Grandparent ODD:0x2121 */
+    assert(cpu.pc.q.data_type == DTP_ODD_PC && cpu.pc.q.pointer == UINT32_C(0xF8002121));
+    assert(ivory_cpu_tos(&cpu).q.data_type == DTP_FIXNUM && ivory_cpu_tos(&cpu).q.pointer == 777U);
+
+    /*
+     * Test B2: Chained IVORY_DISP_RETURN with RETURN-MULTIPLE SP|0 (sp-pop) into caller
+     * having CR.trap_on_exit == 1. Verifies macro_sp commits staged vals + count on caller frame.
+     */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002130));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_ram[0x2520] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_RETURN_KLUDGE, IVORY_ADDR_IMMEDIATE, 0),
+                              hw_enc(OP_NO_OP, 0, 0));
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word(IVORY_CDR_NIL, DTP_EVEN_PC, UINT32_C(0xF8002520));
+
+    /* Grandparent at 0x2130 calls Caller at 0x2660 (disp=MULTIPLE) */
+    g_ram[0x2130] = ivory_make_word(IVORY_CDR_NEXT, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002660));
+    g_ram[0x2131] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_FINISH_CALL_N, (uint16_t)((IVORY_DISP_MULTIPLE << 8) | 1U)),
+                              hw_enc(OP_NO_OP, 0, 0));
+    /* Caller at 0x2660 tail-calls Callee at 0x2670 (disp=RETURN) */
+    g_ram[0x2660] = ivory_make_word(IVORY_CDR_NEXT, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002670));
+    g_ram[0x2661] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_FINISH_CALL_N, (uint16_t)((IVORY_DISP_RETURN << 8) | 1U)),
+                              hw_enc(OP_NO_OP, 0, 0));
+    /* Callee at 0x2670 executes RETURN_MULTIPLE SP|0 (sp-pop) */
+    g_ram[0x2670] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_RETURN_MULTIPLE, IVORY_ADDR_SP, 0),
+                              hw_enc(OP_NO_OP, 0, 0));
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* Grandparent CALL_COMPILED_EVEN */
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* Grandparent FINISH_CALL_N -> Caller 0x2660 */
+    caller_fp = (uint32_t)cpu.fp.q.pointer;
+    cpu.cr.bits.trap_on_exit = 1U;            /* Arm trap-on-exit on Caller frame! */
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* Caller CALL_COMPILED_EVEN */
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* Caller FINISH_CALL_N (disp=RETURN) -> Callee 0x2670 */
+    callee_fp = (uint32_t)cpu.fp.q.pointer;
+    /* Push dummy locals + 2 return values (111, 222) + count (2) */
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 9U)) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 8U)) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 111U)) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 222U)) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 2U)) == IVORY_OK);
+
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.last_trap == IVORY_TRAP_ERROR);
+    trap_fp = (uint32_t)cpu.fp.q.pointer;
+    /* Staged [111, 222, 2] MUST sit at [callee_fp, callee_fp+1, callee_fp+2], trap_fp == callee_fp+3 */
+    assert(trap_fp == callee_fp + 3U);
+    assert(cpu.cr.bits.caller_frame_size == (trap_fp - caller_fp));
+
+    IvoryWord sv0, sv1, scnt;
+    assert(ivory_cpu_read_stack(&cpu, callee_fp + 0U, &sv0) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, callee_fp + 1U, &sv1) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, callee_fp + 2U, &scnt) == IVORY_OK);
+    assert(sv0.q.data_type == DTP_FIXNUM && sv0.q.pointer == 111U);
+    assert(sv1.q.data_type == DTP_FIXNUM && sv1.q.pointer == 222U);
+    assert(scnt.q.data_type == DTP_FIXNUM && scnt.q.pointer == 2U);
+
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 1U, &saved_cr_w) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, trap_fp + 4U, &microstate_w) == IVORY_OK);
+    saved_cr.raw = (uint32_t)saved_cr_w.q.pointer;
+    assert(saved_cr.bits.trap_on_exit == 1U);
+    assert(saved_cr.bits.value_disposition == IVORY_DISP_MULTIPLE);
+    assert(microstate_w.q.data_type == DTP_FIXNUM &&
+           microstate_w.q.pointer == IVORY_REV4_TRAP_ON_EXIT_MICROSTATE);
+
+    /* Clear trap_on_exit in trap_fp + 1, RETURN-KLUDGE 0, retry RETURN_MULTIPLE SP|0 -> Grandparent */
+    saved_cr.bits.trap_on_exit = 0U;
+    saved_cr_w.q.pointer = saved_cr.raw;
+    assert(ivory_cpu_write_stack(&cpu, trap_fp + 1U, saved_cr_w) == IVORY_OK);
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* RETURN-KLUDGE 0 -> Caller frame @ EVEN:0x2670 */
+    assert((uint32_t)cpu.fp.q.pointer == caller_fp);
+    assert((uint32_t)cpu.sp.q.pointer == callee_fp + 2U);
+
+    assert(ivory_cpu_step(&cpu) == IVORY_OK); /* Retried RETURN_MULTIPLE SP|0 -> Grandparent ODD:0x2131 */
+    assert(cpu.pc.q.data_type == DTP_ODD_PC && cpu.pc.q.pointer == UINT32_C(0xF8002131));
+    assert(ivory_cpu_pop(&cpu, &cnt_w) == IVORY_OK);
+    assert(ivory_cpu_pop(&cpu, &v1_w) == IVORY_OK);
+    assert(ivory_cpu_pop(&cpu, &v0_w) == IVORY_OK);
+    assert(cnt_w.q.data_type == DTP_FIXNUM && cnt_w.q.pointer == 2U);
+    assert(v1_w.q.data_type == DTP_FIXNUM && v1_w.q.pointer == 222U);
+    assert(v0_w.q.data_type == DTP_FIXNUM && v0_w.q.pointer == 111U);
+}
+
 int main(void) {
     test_cold_boot_and_internal_regs();
     test_stack_cache_spill_and_fill();
@@ -1711,6 +1992,7 @@ int main(void) {
     test_entry_rest_return_multi_and_block_ops();
     test_verifier_regressions();
     test_pre_trap_atomicity();
+    test_trap_on_exit_and_chained_return();
     printf("test_cpu_core: ALL TESTS PASSED\n");
     return 0;
 }

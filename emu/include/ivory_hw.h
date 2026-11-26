@@ -753,6 +753,14 @@ typedef enum IvoryTrapVector {
 } IvoryTrapVector;
 
 /*
+ * Ivory Rev 4 Error-Trap Microstate for CR.trap_on_exit (#o2311 = 1225).
+ * Source: genera-original/sys.sct/debugger/{itrap-dispatch.lisp,error-table-compiler.lisp}
+ *         (ERROR-TRAP-HANDLER compares (LDB (BYTE 11. 0) MICROSTATE) against
+ *          Rev 4 DBG::*TRAP-ON-EXIT-MICROSTATE* to invoke HANDLE-TRAP-ON-EXIT).
+ */
+#define IVORY_REV4_TRAP_ON_EXIT_MICROSTATE UINT32_C(0x04C9)
+
+/*
  * Control Register (CR) Value Disposition & Trap Modes (sysdef.lisp:902-933)
  */
 typedef enum IvoryValueDisposition {

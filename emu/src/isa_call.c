@@ -487,7 +487,7 @@ static IvoryStatus exec_catch_close(IvoryCpu *cpu, bool from_return) {
 /*
  * Performs frame cleanup before returning.
  * Returns IVORY_OK if ready to tear down frame, IVORY_TRAP_TAKEN if diverted to
- * unwind-protect cleanup handler or trace trap.
+ * unwind-protect cleanup handler or trap-on-exit error trap.
  */
 static IvoryStatus perform_frame_cleanup(IvoryCpu *cpu, bool *diverted) {
     *diverted = false;
@@ -518,10 +518,16 @@ static IvoryStatus perform_frame_cleanup(IvoryCpu *cpu, bool *diverted) {
             continue;
         }
         if (cpu->cr.bits.trap_on_exit) {
-            cpu->cr.bits.trap_on_exit = 0U;
+            /*
+             * Per I-Machine Architecture Specification pp. 268-271 (PDF pp. 302-305)
+             * and genera-original/sys.sct/debugger/itrap-dispatch.lisp:
+             * Leave CR.trap_on_exit = 1 in the saved CR at trap_fp + 1 so
+             * HANDLE-TRAP-ON-EXIT can inspect and clear it; ivory_cpu_take_trap()
+             * clears trap_on_exit in the active trap handler CR.
+             */
             *diverted = true;
-            return ivory_cpu_take_trap(cpu, IVORY_TRAP_TRACE,
-                                       (uint32_t)cpu->pc.q.pointer, 0U, false);
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)cpu->pc.q.pointer,
+                                       IVORY_REV4_TRAP_ON_EXIT_MICROSTATE, false);
         }
     }
     return IVORY_OK;
@@ -638,6 +644,8 @@ static IvoryStatus exec_return_single(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                 return st;
             }
         }
+        /* Commit caller frame SP so any pre-trap during caller cleanup preserves staged values */
+        cpu->macro_sp = cpu->sp;
     }
 }
 
@@ -740,6 +748,8 @@ static IvoryStatus exec_return_multi_common(IvoryCpu *cpu, IvoryHalfwordInstr in
                 return st;
             }
         }
+        /* Commit caller frame SP so any pre-trap during caller cleanup preserves staged values */
+        cpu->macro_sp = cpu->sp;
     }
 }
 
