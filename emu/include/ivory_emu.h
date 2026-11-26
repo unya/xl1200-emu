@@ -409,6 +409,7 @@ typedef struct Xl1200UiCallbacks {
     void *ctx;
     void (*on_media_request)(void *ctx, Xl1200MediaOp op, uint8_t target_id, const char *path);
     void (*on_keymap_changed)(void *ctx, uint32_t keymap_id);
+    void (*on_power_reset)(void *ctx);
 } Xl1200UiCallbacks;
 
 void        sdl_console_set_ui_callbacks(Xl1200Console *con, const Xl1200UiCallbacks *cb);
@@ -854,6 +855,9 @@ typedef struct DebugCtlServer {
     bool                  state_mlocked;
     uint64_t              idle_yield_count;
     uint64_t              idle_yield_us;
+    const char           *boot_rom_path;
+    const char           *boot_kernel_path;
+    uint32_t              boot_entry_vma;
     Xl1200VideoRec        video_rec;
 } DebugCtlServer;
 
@@ -873,6 +877,9 @@ bool        debug_ctl_poll(DebugCtlServer *srv, IvoryCpu *cpu,
                            MerlinBoard *board, IvoryMem *mem,
                            bool sdl_opened);
 int         debug_ctl_wait_fds(const DebugCtlServer *srv, int timeout_ms);
+IvoryStatus debug_ctl_power_reset(DebugCtlServer *srv, IvoryCpu *cpu,
+                                  MerlinBoard *board, bool unpause,
+                                  char *err_buf, size_t err_cap);
 
 /* Shared status/VRAM/dump helpers used by both main.c and debug_ctl.c */
 const char *debug_ctl_status_name(IvoryStatus st);

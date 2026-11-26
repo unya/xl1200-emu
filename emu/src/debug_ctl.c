@@ -600,6 +600,9 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
     bool saved_mlocked = srv->state_mlocked;
     uint64_t saved_idle_cnt = srv->idle_yield_count;
     uint64_t saved_idle_us = srv->idle_yield_us;
+    const char *saved_rom_path = srv->boot_rom_path;
+    const char *saved_kernel_path = srv->boot_kernel_path;
+    uint32_t saved_entry_vma = srv->boot_entry_vma;
     Xl1200VideoRec saved_video_rec = srv->video_rec;
     memset(&srv->video_rec, 0, sizeof(srv->video_rec));
     debug_ctl_close(srv);
@@ -613,6 +616,9 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
     srv->state_mlocked = saved_mlocked;
     srv->idle_yield_count = saved_idle_cnt;
     srv->idle_yield_us = saved_idle_us;
+    srv->boot_rom_path = saved_rom_path;
+    srv->boot_kernel_path = saved_kernel_path;
+    srv->boot_entry_vma = saved_entry_vma;
     srv->video_rec = saved_video_rec;
     if (saved_rt) {
         debug_ctl_clock_reset_anchor(srv);
@@ -673,6 +679,111 @@ void debug_ctl_close(DebugCtlServer *srv) {
         srv->sock_path[0] = '\0';
     }
     srv->active = false;
+}
+
+static IvoryStatus reload_ifep_path(const char *label, const char *path, IvoryMem *mem,
+                                    uint32_t *out_entry_vma, bool *have_entry,
+                                    char *err_buf, size_t err_cap) {
+    IfepImage img;
+    IvoryStatus st = ifep_load_file(path, &img);
+    if (st != IVORY_OK) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "failed to load %s '%s' (%s)",
+                     label, path, debug_ctl_status_name(st));
+        }
+        return st;
+    }
+    st = ifep_install(&img, mem);
+    uint32_t entry = img.entry_vma;
+    ifep_free(&img);
+    if (st != IVORY_OK) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "failed to install %s '%s' (%s)",
+                     label, path, debug_ctl_status_name(st));
+        }
+        return st;
+    }
+    if (!*have_entry) {
+        *out_entry_vma = entry;
+        *have_entry = true;
+    }
+    return IVORY_OK;
+}
+
+IvoryStatus debug_ctl_power_reset(DebugCtlServer *srv, IvoryCpu *cpu,
+                                  MerlinBoard *board, bool unpause,
+                                  char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
+    if (!srv || !srv->core || !srv->core->api) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "core not loaded");
+        }
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (!cpu || !cpu->mem || !board) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "no memory or board");
+        }
+        return IVORY_ERR_INVALID_ARG;
+    }
+    const IvoryCoreApi *api = srv->core->api;
+    IvoryMem *m = cpu->mem;
+
+    if (srv->ckpts) {
+        ivory_ckpt_record_reset(srv->ckpts, cpu->instr_count);
+    }
+    if (m->ram && m->ram_words > 0U) {
+        memset(m->ram, 0, (size_t)m->ram_words * sizeof(IvoryWord));
+        api->ivory_mem_mark_ram_dirty(m, 0U, m->ram_words);
+    }
+    if (m->vram && m->vram_words > 0U) {
+        memset(m->vram, 0, (size_t)m->vram_words * sizeof(IvoryWord));
+    }
+    if (m->io_sram) {
+        memset(m->io_sram, 0, (size_t)MERLIN_IO_SRAM_WORDS * sizeof(IvoryWord));
+    }
+    api->ivory_mem_invalidate_map_cache(m);
+    api->merlin_reset(board);
+    api->ivory_boot_comm_init_xl1200(m);
+
+    uint32_t reset_vma = 0U;
+    bool have_entry = false;
+    if (srv->boot_rom_path != NULL) {
+        IvoryStatus st = reload_ifep_path("ROM", srv->boot_rom_path, m,
+                                          &reset_vma, &have_entry, err_buf, err_cap);
+        if (st != IVORY_OK) {
+            return st;
+        }
+    }
+    if (srv->boot_kernel_path != NULL) {
+        IvoryStatus st = reload_ifep_path("kernel", srv->boot_kernel_path, m,
+                                          &reset_vma, &have_entry, err_buf, err_cap);
+        if (st != IVORY_OK) {
+            return st;
+        }
+    }
+    if (!have_entry) {
+        reset_vma = (srv->boot_entry_vma != 0U)
+                        ? srv->boot_entry_vma
+                        : (IVORY_BOOT_COMM_AREA_VMA + 0100U);
+    }
+
+    api->ivory_cpu_reset(cpu, reset_vma);
+    srv->break_hit = false;
+    if (unpause) {
+        srv->paused = false;
+    }
+    cpu->external_clock = srv->realtime_clock;
+    debug_ctl_clock_reset_anchor(srv);
+    if (srv->video_rec.active) {
+        srv->video_rec.has_last_us = false;
+    }
+    board->console.cpu_halted = false;
+    board->console.cpu_paused = srv->paused;
+    __atomic_store_n(&board->console.vram_dirty, true, __ATOMIC_RELEASE);
+    return IVORY_OK;
 }
 
 bool debug_ctl_has_breakpoint(const DebugCtlServer *srv, uint32_t vma) {
@@ -2087,38 +2198,15 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, int fd, char *raw_line,
     }
 
     if (strcmp(line, "power-reset") == 0) {
-        if (!api) {
-            return send_fmt(fd, "ERR power-reset core not loaded\n");
+        char err_buf[256];
+        memset(err_buf, 0, sizeof(err_buf));
+        IvoryStatus pst = debug_ctl_power_reset(srv, cpu, board, false, err_buf, sizeof(err_buf));
+        if (pst != IVORY_OK) {
+            return send_fmt(fd, "ERR power-reset %s\n",
+                            err_buf[0] != '\0' ? err_buf : debug_ctl_status_name(pst));
         }
-        IvoryMem *m = cpu->mem;
-        if (!m) {
-            return send_fmt(fd, "ERR power-reset no memory\n");
-        }
-        if (m->ram && m->ram_words > 0U) {
-            memset(m->ram, 0, (size_t)m->ram_words * sizeof(IvoryWord));
-            api->ivory_mem_mark_ram_dirty(m, 0U, m->ram_words);
-        }
-        if (m->vram && m->vram_words > 0U) {
-            memset(m->vram, 0, (size_t)m->vram_words * sizeof(IvoryWord));
-        }
-        if (m->io_sram) {
-            memset(m->io_sram, 0, (size_t)MERLIN_IO_SRAM_WORDS * sizeof(IvoryWord));
-        }
-        api->ivory_mem_invalidate_map_cache(m);
-        api->merlin_reset(board);
-        api->ivory_boot_comm_init_xl1200(m);
-        api->ivory_cpu_reset(cpu, IVORY_BOOT_COMM_AREA_VMA + 0100U);
-        srv->break_hit = false;
-        cpu->external_clock = srv->realtime_clock;
-        debug_ctl_clock_reset_anchor(srv);
-        if (srv->video_rec.active) {
-            srv->video_rec.has_last_us = false;
-        }
-        board->console.cpu_halted = false;
-        board->console.cpu_paused = srv->paused;
-        board->console.vram_dirty = true;
         if (sdl_opened) {
-            sdl_console_present(&board->console, m);
+            sdl_console_present(&board->console, mem);
         }
         return send_fmt(fd, "OK power-reset pc=%s:0x%08X halted=false\n",
                         pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer);

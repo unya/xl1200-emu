@@ -418,6 +418,30 @@ int main(void) {
                     "power-reset must clear Main RAM");
         ASSERT_TRUE(mem->boot_prom[0x40].raw == prom_before.raw,
                     "power-reset must preserve Boot PROM");
+
+        /* 14b. power-reset with boot_rom_path wipes RAM, reloads ROM over section[0], and boots entry_vma */
+        const uint32_t free_ram_idx = UINT32_C(0x00020000);
+        srv.boot_rom_path = rom_path;
+        srv.boot_entry_vma = entry_vma;
+        mem->ram[marker_idx] = marker_val;
+        mem->ram[free_ram_idx] = marker_val;
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "power-reset", resp, sizeof(resp)),
+                    "power-reset with boot_rom_path failed");
+        char expected_pc[64];
+        snprintf(expected_pc, sizeof(expected_pc), "OK power-reset pc=EVEN:0x%08X halted=false",
+                 entry_vma);
+        ASSERT_TRUE(strstr(resp, expected_pc) != NULL,
+                    "power-reset with boot_rom_path did not reset PC to entry_vma");
+        ASSERT_TRUE(mem->ram[free_ram_idx].raw == 0U,
+                    "power-reset with boot_rom_path must wipe stale RAM outside ROM sections");
+        ASSERT_TRUE(mem->ram[marker_idx].raw != marker_val.raw && mem->ram[marker_idx].raw != 0U,
+                    "power-reset with boot_rom_path must reload ROM into section[0]");
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "step 100", resp, sizeof(resp)),
+                    "step 100 after power-reset ROM reload failed");
+        ASSERT_TRUE(strstr(resp, "OK step ") != NULL && !cpu->halted,
+                    "CPU halted or errored executing reloaded ROM after power-reset");
+        srv.boot_rom_path = NULL;
+        srv.boot_entry_vma = 0U;
     }
 
     /* 15. status alias + serial-rx (re-install ROM into Main RAM after power-reset cleared RAM) */

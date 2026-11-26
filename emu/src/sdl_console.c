@@ -104,7 +104,8 @@ typedef enum SdlPopoverMenu {
     MENU_NONE   = 0,
     MENU_CDROM  = 1,
     MENU_TAPE   = 2,
-    MENU_KEYMAP = 3
+    MENU_KEYMAP = 3,
+    MENU_RESET  = 4
 } SdlPopoverMenu;
 
 typedef struct UiRect {
@@ -183,7 +184,7 @@ static const SDL_DialogFileFilter k_tape_dialog_filters[2] = {
 /* Shell-only active state & headless-safe fallbacks */
 static SdlConsoleState  *g_sdl_active_state = NULL;
 static uint32_t          g_active_keymap_id = (uint32_t)IVORY_KEYMAP_XL1200;
-static Xl1200UiCallbacks g_ui_callbacks = { NULL, NULL, NULL };
+static Xl1200UiCallbacks g_ui_callbacks = { NULL, NULL, NULL, NULL };
 static char              g_cdrom_label[128] = "";
 static char              g_tape_label[128] = "";
 static uint8_t           g_tape_target_id = 5U;
@@ -244,7 +245,7 @@ typedef struct BadgeHitboxes {
  * ========================================================================== */
 
 void sdl_console_set_popover_for_test(int menu, int hover_row) {
-    if (menu < (int)MENU_NONE || menu > (int)MENU_KEYMAP) {
+    if (menu < (int)MENU_NONE || menu > (int)MENU_RESET) {
         menu = (int)MENU_NONE;
     }
     g_test_popover_menu = menu;
@@ -723,7 +724,10 @@ static void render_status_bar_snap(bool cpu_halted, bool cpu_paused,
     draw_pill(dst, w, total_h, PANEL_BTN_NMI_X, (int32_t)bar_y, PANEL_BTN_W,
               "NMI", PANEL_BTN_BG, PANEL_BTN_NMI_BORDER, PANEL_BTN_NMI_TEXT);
     draw_pill(dst, w, total_h, PANEL_BTN_RST_X, (int32_t)bar_y, PANEL_BTN_W,
-              "RST", PANEL_BTN_BG, PANEL_BTN_RST_BORDER, PANEL_BTN_RST_TEXT);
+              "RST",
+              (active_menu == MENU_RESET) ? BADGE_HALT_RED : PANEL_BTN_BG,
+              (active_menu == MENU_RESET) ? ARGB_WHITE : PANEL_BTN_RST_BORDER,
+              (active_menu == MENU_RESET) ? ARGB_WHITE : PANEL_BTN_RST_TEXT);
     draw_rect(dst, w, total_h, 166, (int32_t)bar_y + 5, 1, 18, BAR_DIVIDER_COLOR);
 
     /* Section 2: MAIN BOARD (Fig. 99, board->leds <3:0> at 0x0A000000) */
@@ -927,6 +931,9 @@ static bool compute_popover_layout(SdlPopoverMenu menu, uint32_t fb_w, uint32_t 
     } else if (menu == MENU_KEYMAP) {
         pop_w = 304;
         num_rows = (int32_t)IVORY_KEYMAP_COUNT;
+    } else if (menu == MENU_RESET) {
+        pop_w = 226;
+        num_rows = 2;
     } else {
         return false;
     }
@@ -937,7 +944,9 @@ static bool compute_popover_layout(SdlPopoverMenu menu, uint32_t fb_w, uint32_t 
     int32_t pop_h = hdr_h + num_rows * row_h + pad_y * 2;
 
     int32_t pop_x = (int32_t)fb_w - pop_w - 8;
-    if (anchor && anchor->valid) {
+    if (menu == MENU_RESET) {
+        pop_x = (anchor && anchor->valid) ? anchor->x : PANEL_BTN_RST_X;
+    } else if (anchor && anchor->valid) {
         pop_x = anchor->x + anchor->w - pop_w;
     }
     if (pop_x < 8) {
@@ -1067,6 +1076,23 @@ static void render_popover_overlay(SdlPopoverMenu menu, int32_t hover_row,
                          : is_cur ? BADGE_CYAN
                                   : POP_TEXT_COLOR;
             draw_text5x7_clipped(dst, w, total_h, text_x, ry + 6, text_max_x, line, col);
+        }
+    } else if (menu == MENU_RESET) {
+        draw_text5x7_clipped(dst, w, total_h, text_x, lay.y + 8, text_max_x,
+                             "SYSTEM RESET", PANEL_BTN_RST_TEXT);
+        const char *rows[2] = {
+            "Cold Power Reset (Wipe RAM)",
+            "Warm Reset (SYSRESET*)"
+        };
+        for (int32_t r = 0; r < 2; r++) {
+            int32_t ry = lay.row_y0 + r * lay.row_h;
+            if (r == hover_row) {
+                draw_rect(dst, w, total_h, lay.x + 3, ry, lay.w - 6, lay.row_h, POP_HOVER_BG_COLOR);
+            }
+            uint32_t col = (r == hover_row) ? ARGB_WHITE
+                         : (r == 0)         ? BADGE_AMBER
+                                            : POP_TEXT_COLOR;
+            draw_text5x7_clipped(dst, w, total_h, text_x, ry + 6, text_max_x, rows[r], col);
         }
     }
 }
@@ -1731,6 +1757,11 @@ static bool get_active_popover_layout(const SdlConsoleState *state, PopoverLayou
         anchor = &state->tape_badge_rect;
     } else if (state->active_menu == MENU_KEYMAP) {
         anchor = &state->km_badge_rect;
+    } else if (state->active_menu == MENU_RESET) {
+        static const UiRect rst_rect = {
+            PANEL_BTN_RST_X, 0, PANEL_BTN_W, PANEL_BTN_H, true
+        };
+        anchor = &rst_rect;
     }
     return compute_popover_layout(state->active_menu, state->width, state->vram_h, anchor, out);
 }
@@ -1768,6 +1799,17 @@ static void handle_popover_click(SdlConsoleState *state, Xl1200Console *con, int
             if (state->ui_cb.on_keymap_changed != NULL) {
                 state->ui_cb.on_keymap_changed(state->ui_cb.ctx, next_id);
             }
+        }
+    } else if (menu == MENU_RESET) {
+        ivory_keymap_release_all(&state->keymap, keymap_emit_to_console, con);
+        if (row == 0) {
+            if (state->ui_cb.on_power_reset != NULL) {
+                state->ui_cb.on_power_reset(state->ui_cb.ctx);
+            } else {
+                con->reset_requested = true;
+            }
+        } else if (row == 1) {
+            con->reset_requested = true;
         }
     }
 }
@@ -1975,25 +2017,32 @@ void sdl_console_poll_events(Xl1200Console *con) {
                     break;
                 }
 
-                state->active_menu = MENU_NONE;
-                state->hover_row = -1;
-
                 int32_t bx = px;
                 int32_t by = py - (int32_t)state->vram_h;
                 if (by >= (PANEL_BTN_Y_OFF - 2) &&
                     by < (PANEL_BTN_Y_OFF + PANEL_BTN_H + 2)) {
-                    if (bx >= PANEL_BTN_NMI_X && bx < (PANEL_BTN_NMI_X + PANEL_BTN_W)) {
-                        con->nmi_requested = true;
+                    if (bx >= PANEL_BTN_RST_X && bx < (PANEL_BTN_RST_X + PANEL_BTN_W)) {
+                        state->active_menu = (state->active_menu == MENU_RESET)
+                                                 ? MENU_NONE
+                                                 : MENU_RESET;
+                        state->hover_row = -1;
                         con->shutdown_armed = false;
-                    } else if (bx >= PANEL_BTN_RST_X && bx < (PANEL_BTN_RST_X + PANEL_BTN_W)) {
-                        con->reset_requested = true;
+                        break;
+                    } else if (bx >= PANEL_BTN_NMI_X && bx < (PANEL_BTN_NMI_X + PANEL_BTN_W)) {
+                        state->active_menu = MENU_NONE;
+                        state->hover_row = -1;
+                        con->nmi_requested = true;
                         con->shutdown_armed = false;
                     } else if (bx >= PANEL_BTN_PAUSE_X &&
                                bx < (PANEL_BTN_PAUSE_X + PANEL_BTN_PAUSE_W)) {
+                        state->active_menu = MENU_NONE;
+                        state->hover_row = -1;
                         con->pause_toggle_requested = true;
                         con->shutdown_armed = false;
                     } else if (bx >= PANEL_BTN_OFF_X &&
                                bx < (PANEL_BTN_OFF_X + PANEL_BTN_OFF_W)) {
+                        state->active_menu = MENU_NONE;
+                        state->hover_row = -1;
                         if (!con->shutdown_armed) {
                             con->shutdown_armed = true;
                             con->shutdown_arm_ms = SDL_GetTicks();
@@ -2002,9 +2051,13 @@ void sdl_console_poll_events(Xl1200Console *con) {
                             con->quit_requested = true;
                         }
                     } else {
+                        state->active_menu = MENU_NONE;
+                        state->hover_row = -1;
                         con->shutdown_armed = false;
                     }
                 } else {
+                    state->active_menu = MENU_NONE;
+                    state->hover_row = -1;
                     con->shutdown_armed = false;
                 }
                 break;

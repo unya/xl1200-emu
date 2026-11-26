@@ -1057,6 +1057,10 @@ static void dummy_keymap_cb(void *ctx, uint32_t profile_id) {
     (void)profile_id;
 }
 
+static void dummy_power_reset_cb(void *ctx) {
+    (void)ctx;
+}
+
 static void test_keymap_ui_badges_and_popovers(void) {
     MerlinBoard board;
     memset(&board, 0, sizeof(board));
@@ -1077,6 +1081,7 @@ static void test_keymap_ui_badges_and_popovers(void) {
         .ctx = &board,
         .on_media_request = dummy_media_cb,
         .on_keymap_changed = dummy_keymap_cb,
+        .on_power_reset = dummy_power_reset_cb,
     };
     sdl_console_set_ui_callbacks(&board.console, &ui_cb);
     sdl_console_set_media_label(&board.console, 4U, "/images/genera-8-3-dist.iso");
@@ -1196,6 +1201,13 @@ static void test_keymap_ui_badges_and_popovers(void) {
     sdl_console_set_popover_for_test(2, 1);
     sdl_console_compose_frame(&board.console, &mem, fb_pop, tw, th_total);
     assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_BG) > 6000U);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_HDR) > 2000U);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_HOVER) > 2000U);
+
+    /* MENU_RESET (menu=4, hover=0) */
+    sdl_console_set_popover_for_test(4, 0);
+    sdl_console_compose_frame(&board.console, &mem, fb_pop, tw, th_total);
+    assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_BG) > 4000U);
     assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_HDR) > 2000U);
     assert(count_color_in_rect(fb_pop, tw, 0U, 0U, tw, th_vram, POP_HOVER) > 2000U);
 

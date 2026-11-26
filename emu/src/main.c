@@ -827,7 +827,8 @@ typedef enum HostInputKind {
     HOST_IN_QUIT         = 6,
     HOST_IN_MEDIA_ATTACH = 7,
     HOST_IN_MEDIA_DETACH = 8,
-    HOST_IN_KEYMAP_SET   = 9
+    HOST_IN_KEYMAP_SET   = 9,
+    HOST_IN_POWER_RESET  = 10
 } HostInputKind;
 
 typedef struct HostInputEvent {
@@ -1063,6 +1064,17 @@ static void main_ui_on_keymap_changed(void *ctx, uint32_t keymap_id) {
     memset(&ev, 0, sizeof(ev));
     ev.kind = HOST_IN_KEYMAP_SET;
     ev.keymap_id = keymap_id;
+    host_input_push(mctx->rt, &ev);
+}
+
+static void main_ui_on_power_reset(void *ctx) {
+    MainInputCtx *mctx = (MainInputCtx *)ctx;
+    if (!mctx || !mctx->rt) {
+        return;
+    }
+    HostInputEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HOST_IN_POWER_RESET;
     host_input_push(mctx->rt, &ev);
 }
 
@@ -1588,7 +1600,17 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
             ivory_ckpt_record_reset(dbg->ckpts, cpu->instr_count);
         }
         api->merlin_warm_reset(board);
-        (void)api->ivory_cpu_assert_init(cpu);
+        IvoryMem *m = cpu->mem;
+        if (m && m->boot_prom && m->boot_prom_words > 0x40U && m->boot_prom[0x40].raw != 0U) {
+            (void)api->ivory_cpu_assert_init(cpu);
+        } else if (dbg && dbg->boot_entry_vma != 0U) {
+            if (m) {
+                api->ivory_mem_invalidate_map_cache(m);
+            }
+            api->ivory_cpu_reset(cpu, dbg->boot_entry_vma);
+        } else {
+            (void)api->ivory_cpu_assert_init(cpu);
+        }
         if (halt_announced) {
             *halt_announced = false;
         }
@@ -1596,8 +1618,8 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
             *run_status = IVORY_OK;
         }
         if (dbg) {
+            dbg->paused = false;
             dbg->break_hit = false;
-            board->console.cpu_paused = dbg->paused;
             cpu->external_clock = dbg->realtime_clock;
             debug_ctl_clock_reset_anchor(dbg);
             if (dbg->video_rec.active) {
@@ -1605,9 +1627,34 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
             }
         }
         board->console.cpu_halted = false;
-        printf("\n[PANEL] VMEbus RESET asserted (SYSRESET* / INIT -> 0xFFFE0040)\n");
+        board->console.cpu_paused = false;
+        printf("\n[PANEL] VMEbus RESET asserted (SYSRESET* / INIT -> 0x%08X)\n",
+               (uint32_t)cpu->pc.q.pointer);
         fflush(stdout);
     }
+}
+
+static void perform_cold_power_reset(IvoryCpu *cpu, MerlinBoard *board,
+                                     DebugCtlServer *dbg, bool *halt_announced,
+                                     IvoryStatus *run_status) {
+    char err_buf[256];
+    memset(err_buf, 0, sizeof(err_buf));
+    IvoryStatus st = debug_ctl_power_reset(dbg, cpu, board, true, err_buf, sizeof(err_buf));
+    if (st != IVORY_OK) {
+        fprintf(stderr, "\n[PANEL] Cold Power Reset failed: %s\n",
+                err_buf[0] != '\0' ? err_buf : debug_ctl_status_name(st));
+        fflush(stderr);
+        return;
+    }
+    if (halt_announced) {
+        *halt_announced = false;
+    }
+    if (run_status) {
+        *run_status = IVORY_OK;
+    }
+    printf("\n[PANEL] Cold Power Reset (RAM/VRAM/IO-SRAM wiped -> 0x%08X)\n",
+           (uint32_t)cpu->pc.q.pointer);
+    fflush(stdout);
 }
 
 /* ========================================================================== *
@@ -1741,6 +1788,9 @@ static void *emu_thread_main(void *arg) {
             case HOST_IN_RESET:
                 service_panel_reset_requests(cpu, board, dbg, &halt_announced, &run_status,
                                              false, true);
+                break;
+            case HOST_IN_POWER_RESET:
+                perform_cold_power_reset(cpu, board, dbg, &halt_announced, &run_status);
                 break;
             case HOST_IN_PAUSE_TOGGLE:
                 if (!cpu->halted) {
@@ -2376,6 +2426,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    dbg.boot_rom_path = cfg.rom_path;
+    dbg.boot_kernel_path = cfg.kernel_path;
+    dbg.boot_entry_vma = have_entry ? entry_vma : 0U;
+
     api->ivory_cpu_init(cpu, mem);
     api->ivory_cpu_reset(cpu, entry_vma);
     cpu->trace_enabled = cfg.trace;
@@ -2542,6 +2596,7 @@ int main(int argc, char **argv) {
                 ui_cb.ctx = &input_ctx;
                 ui_cb.on_media_request = main_ui_on_media_request;
                 ui_cb.on_keymap_changed = main_ui_on_keymap_changed;
+                ui_cb.on_power_reset = main_ui_on_power_reset;
                 sdl_console_set_ui_callbacks(&board->console, &ui_cb);
             }
             g_signal_main_wake_fd = rt.main_stop_pipe[1];

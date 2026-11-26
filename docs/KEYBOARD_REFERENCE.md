@@ -18,7 +18,7 @@ Clean-room SDL3 scancode mapping (`emu/src/sdl_console.c`) against authentic Sym
 | **Tap `Right-Ctrl` alone** *(press & release with no other key/click)* | Release mouse capture cleanly |
 | **Hold `Right-Ctrl` + key or mouse click** | Sends **`Hyper`** (`Right-Hyper`, `0016`) chord **without** dropping mouse capture |
 | **3-Button Symbolics Mouse** | Host Left = L, Middle = M, Right = R *(emits SLB `%TYPE-MOUSE-SWITCH` / `%TYPE-MOUSE-MOVE`)* |
-| **Status Bar `NMI` / `RST`** *(when uncaptured)* | `NMI` interrupts to FEP / Ivory reset trap (`0o5101`); `RST` asserts VMEbus `SYSRESET*` |
+| **Status Bar `NMI` / `RST`** *(when uncaptured)* | `NMI` interrupts to FEP / Ivory reset trap (`0o5101`); `RST` opens a reset menu with **`Cold Power Reset (Wipe RAM)`** *(wipes RAM/VRAM/IO-SRAM and cold-boots ROM `0xFFFE0040`, keeping disks/CD/tapes)* and **`Warm Reset (SYSRESET*)`** *(also available headless via `./scripts/xl1200-ctl.sh power-reset` / `reset`)* |
 | **Status Bar `PAUSE` / `OFF`** *(when uncaptured)* | `PAUSE`/`RESUME` freezes CPU cleanly (and releases capture); two-click `OFF` → `SURE?` (3 s disarm) quits |
 
 ---
