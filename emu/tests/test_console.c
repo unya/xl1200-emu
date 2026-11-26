@@ -4,6 +4,7 @@
 
 #include "ivory_emu.h"
 
+#include <SDL3/SDL_scancode.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -916,6 +917,80 @@ static void test_video_rec_y4m(void) {
     printf("PASS: test_video_rec_y4m\n");
 }
 
+static void test_sdl_keyboard_completeness(void) {
+    bool seen[0130];
+    memset(seen, 0, sizeof(seen));
+
+    for (uint32_t sc = 0U; sc < (uint32_t)SDL_SCANCODE_COUNT; sc++) {
+        if (sc == (uint32_t)SDL_SCANCODE_LGUI ||
+            sc == (uint32_t)SDL_SCANCODE_RGUI ||
+            sc == (uint32_t)SDL_SCANCODE_PRINTSCREEN ||
+            sc == (uint32_t)SDL_SCANCODE_NONUSBACKSLASH ||
+            sc == (uint32_t)SDL_SCANCODE_F13 ||
+            sc == (uint32_t)SDL_SCANCODE_F14 ||
+            sc == (uint32_t)SDL_SCANCODE_F15) {
+            continue;
+        }
+        int keynum = sdl_console_scancode_to_symbolics_key(sc);
+        if (keynum >= 0) {
+            assert(keynum < 0130);
+            seen[keynum] = true;
+        }
+    }
+
+    for (int k = 0; k < 0130; k++) {
+        if (!seen[k]) {
+            fprintf(stderr, "Missing Symbolics SLB key 0o%03o (%d) without WM-blocked keys\n", k, k);
+        }
+        assert(seen[k]);
+    }
+
+    /* Zephyrus G14 / unified laptop + Realforce core bindings */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_RALT) == 0005);     /* Right-Super */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_RCTRL) == 0016);    /* Right-Hyper */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_LEFT) == 0011);     /* Left-Symbol */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_RIGHT) == 0117);    /* | / } */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_UP) == 0007);       /* Mode-Lock */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_DOWN) == 0026);     /* Repeat */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_HOME) == 0057);     /* Line */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_END) == 0017);      /* End */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_F10) == 0017);      /* End */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_PAGEUP) == 0067);   /* Page */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_PAGEDOWN) == 0006); /* Scroll */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_BACKSPACE) == 0040);/* Rubout */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_DELETE) == 0077);   /* Backspace */
+
+    /* Realforce 104UG-HiPro Nav + Numpad completeness */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_APPLICATION) == 0036); /* Right-Symbol */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_INSERT) == 0117);      /* | / } */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_SCROLLLOCK) == 0007);  /* Mode-Lock */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_PAUSE) == 0026);       /* Repeat */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_DIVIDE) == 0117);   /* | / } */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_MULTIPLY) == 0100); /* ':' */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_MINUS) == 0125);    /* Clear-Input */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_PLUS) == 0026);     /* Repeat */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_ENTER) == 0057);    /* Line */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_0) == 0014);        /* Space */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_PERIOD) == 0077);   /* Backspace */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_1) == 0122);        /* Square */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_2) == 0123);        /* Circle */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_3) == 0124);        /* Triangle */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_4) == 0002);        /* Left-Hyper */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_5) == 0012);        /* Left-Super */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_6) == 0015);        /* Right-Meta */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_7) == 0011);        /* Left-Symbol */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_8) == 0036);        /* Right-Symbol */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_KP_9) == 0004);        /* Right-Control */
+
+    /* WM-reserved/unmapped checks + LGUI/RGUI fallbacks */
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_PRINTSCREEN) == -1);
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_NUMLOCKCLEAR) == -1);
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_LGUI) == 0012);
+    assert(sdl_console_scancode_to_symbolics_key((uint32_t)SDL_SCANCODE_RGUI) == 0005);
+
+    printf("PASS: test_sdl_keyboard_completeness (88/88 SLB keys reachable)\n");
+}
+
 int main(void) {
     test_duscc_polled_rw_and_channels();
     test_dmac_8237_latching();
@@ -926,6 +1001,7 @@ int main(void) {
     test_status_led_strip_composition();
     test_duscc_ch_b_dmac_ch23_loopback_and_irqs();
     test_video_rec_y4m();
+    test_sdl_keyboard_completeness();
     printf("ALL CONSOLE TESTS PASSED\n");
     return 0;
 }

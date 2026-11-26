@@ -393,6 +393,7 @@ void        sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
                                       uint32_t *dst_argb, uint32_t width,
                                       uint32_t total_height);
 void        sdl_console_poll_events(Xl1200Console *con);
+int         sdl_console_scancode_to_symbolics_key(uint32_t sdl_scancode);
 
 IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
                             Xl1200Console *con, const IvoryMem *mem, uint32_t cur_clock_us);

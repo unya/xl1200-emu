@@ -102,6 +102,8 @@ typedef struct SdlConsoleState {
     bool           has_presented;
     uint64_t       prev_panel_sig;
     uint8_t        captured_buttons;
+    bool           rctrl_down;
+    bool           rctrl_chorded;
 } SdlConsoleState;
 
 /* Main-thread-only active SDL handle so unlocked sdl_console_flush_present() never races with board snapshot copies */
@@ -605,92 +607,130 @@ static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
 /*
  * Map SDL3 physical scancodes onto authentic Symbolics SLB 7-bit key numbers
  * (sys/console.lisp:1137-1226, *symbolics-keyboard-mapping*, octal 000..0127).
+ * Unified layout supports both ASUS ROG Zephyrus G14 and Topre Realforce 104UG-HiPro
+ * without relying on WM-intercepted LGUI/RGUI (Win) or PRINTSCREEN keys.
  * Returns -1 if the scancode has no Symbolics mapping.
  */
-static int sdl_scancode_to_symbolics_key(SDL_Scancode sc) {
-    switch (sc) {
-    case SDL_SCANCODE_A:            return 0051;
-    case SDL_SCANCODE_B:            return 0022;
-    case SDL_SCANCODE_C:            return 0021;
-    case SDL_SCANCODE_D:            return 0052;
-    case SDL_SCANCODE_E:            return 0072;
-    case SDL_SCANCODE_F:            return 0042;
-    case SDL_SCANCODE_G:            return 0053;
-    case SDL_SCANCODE_H:            return 0043;
-    case SDL_SCANCODE_I:            return 0064;
-    case SDL_SCANCODE_J:            return 0054;
-    case SDL_SCANCODE_K:            return 0044;
-    case SDL_SCANCODE_L:            return 0055;
-    case SDL_SCANCODE_M:            return 0023;
-    case SDL_SCANCODE_N:            return 0033;
-    case SDL_SCANCODE_O:            return 0075;
-    case SDL_SCANCODE_P:            return 0065;
-    case SDL_SCANCODE_Q:            return 0071;
-    case SDL_SCANCODE_R:            return 0062;
-    case SDL_SCANCODE_S:            return 0041;
-    case SDL_SCANCODE_T:            return 0073;
-    case SDL_SCANCODE_U:            return 0074;
-    case SDL_SCANCODE_V:            return 0032;
-    case SDL_SCANCODE_W:            return 0061;
-    case SDL_SCANCODE_X:            return 0031;
-    case SDL_SCANCODE_Y:            return 0063;
-    case SDL_SCANCODE_Z:            return 0020;
+int sdl_console_scancode_to_symbolics_key(uint32_t sdl_scancode) {
+    switch ((SDL_Scancode)sdl_scancode) {
+    case SDL_SCANCODE_A:              return 0051;
+    case SDL_SCANCODE_B:              return 0022;
+    case SDL_SCANCODE_C:              return 0021;
+    case SDL_SCANCODE_D:              return 0052;
+    case SDL_SCANCODE_E:              return 0072;
+    case SDL_SCANCODE_F:              return 0042;
+    case SDL_SCANCODE_G:              return 0053;
+    case SDL_SCANCODE_H:              return 0043;
+    case SDL_SCANCODE_I:              return 0064;
+    case SDL_SCANCODE_J:              return 0054;
+    case SDL_SCANCODE_K:              return 0044;
+    case SDL_SCANCODE_L:              return 0055;
+    case SDL_SCANCODE_M:              return 0023;
+    case SDL_SCANCODE_N:              return 0033;
+    case SDL_SCANCODE_O:              return 0075;
+    case SDL_SCANCODE_P:              return 0065;
+    case SDL_SCANCODE_Q:              return 0071;
+    case SDL_SCANCODE_R:              return 0062;
+    case SDL_SCANCODE_S:              return 0041;
+    case SDL_SCANCODE_T:              return 0073;
+    case SDL_SCANCODE_U:              return 0074;
+    case SDL_SCANCODE_V:              return 0032;
+    case SDL_SCANCODE_W:              return 0061;
+    case SDL_SCANCODE_X:              return 0031;
+    case SDL_SCANCODE_Y:              return 0063;
+    case SDL_SCANCODE_Z:              return 0020;
 
-    case SDL_SCANCODE_1:            return 0110;
-    case SDL_SCANCODE_2:            return 0101;
-    case SDL_SCANCODE_3:            return 0111;
-    case SDL_SCANCODE_4:            return 0102;
-    case SDL_SCANCODE_5:            return 0112;
-    case SDL_SCANCODE_6:            return 0103;
-    case SDL_SCANCODE_7:            return 0113;
-    case SDL_SCANCODE_8:            return 0104;
-    case SDL_SCANCODE_9:            return 0114;
-    case SDL_SCANCODE_0:            return 0105;
+    case SDL_SCANCODE_1:              return 0110;
+    case SDL_SCANCODE_2:              return 0101;
+    case SDL_SCANCODE_3:              return 0111;
+    case SDL_SCANCODE_4:              return 0102;
+    case SDL_SCANCODE_5:              return 0112;
+    case SDL_SCANCODE_6:              return 0103;
+    case SDL_SCANCODE_7:              return 0113;
+    case SDL_SCANCODE_8:              return 0104;
+    case SDL_SCANCODE_9:              return 0114;
+    case SDL_SCANCODE_0:              return 0105;
 
-    case SDL_SCANCODE_RETURN:       return 0046; /* Return */
-    case SDL_SCANCODE_ESCAPE:       return 0120; /* Escape */
-    case SDL_SCANCODE_BACKSPACE:    return 0040; /* Rubout */
-    case SDL_SCANCODE_TAB:          return 0070; /* Tab */
-    case SDL_SCANCODE_SPACE:        return 0014; /* Space */
-    case SDL_SCANCODE_MINUS:        return 0115; /* - / _ */
-    case SDL_SCANCODE_EQUALS:       return 0106; /* = / + */
-    case SDL_SCANCODE_LEFTBRACKET:  return 0076; /* ( / [ */
-    case SDL_SCANCODE_RIGHTBRACKET: return 0066; /* ) / ] */
-    case SDL_SCANCODE_BACKSLASH:    return 0107; /* \ / { */
-    case SDL_SCANCODE_SEMICOLON:    return 0045; /* ; / : */
-    case SDL_SCANCODE_APOSTROPHE:   return 0056; /* ' / " */
-    case SDL_SCANCODE_GRAVE:        return 0116; /* ` / ~ */
-    case SDL_SCANCODE_COMMA:        return 0034; /* , / < */
-    case SDL_SCANCODE_PERIOD:       return 0024; /* . / > */
-    case SDL_SCANCODE_SLASH:        return 0035; /* / / ? */
+    case SDL_SCANCODE_RETURN:         return 0046; /* Return */
+    case SDL_SCANCODE_ESCAPE:         return 0120; /* Escape */
+    case SDL_SCANCODE_BACKSPACE:      return 0040; /* Rubout */
+    case SDL_SCANCODE_TAB:            return 0070; /* Tab */
+    case SDL_SCANCODE_SPACE:          return 0014; /* Space */
+    case SDL_SCANCODE_MINUS:          return 0115; /* - / _ */
+    case SDL_SCANCODE_EQUALS:         return 0106; /* = / + */
+    case SDL_SCANCODE_LEFTBRACKET:    return 0076; /* ( / [ */
+    case SDL_SCANCODE_RIGHTBRACKET:   return 0066; /* ) / ] */
+    case SDL_SCANCODE_BACKSLASH:      return 0107; /* \ / { */
+    case SDL_SCANCODE_NONUSBACKSLASH: return 0117; /* | / } (ISO extra key) */
+    case SDL_SCANCODE_SEMICOLON:      return 0045; /* ; / : */
+    case SDL_SCANCODE_APOSTROPHE:     return 0056; /* ' / " */
+    case SDL_SCANCODE_GRAVE:          return 0116; /* ` / ~ */
+    case SDL_SCANCODE_COMMA:          return 0034; /* , / < */
+    case SDL_SCANCODE_PERIOD:         return 0024; /* . / > */
+    case SDL_SCANCODE_SLASH:          return 0035; /* / / ? */
 
-    case SDL_SCANCODE_CAPSLOCK:     return 0001; /* Caps-Lock */
-    case SDL_SCANCODE_LSHIFT:       return 0030; /* Left-Shift */
-    case SDL_SCANCODE_RSHIFT:       return 0025; /* Right-Shift */
-    case SDL_SCANCODE_LCTRL:        return 0013; /* Left-Control */
-    case SDL_SCANCODE_RCTRL:        return 0004; /* Right-Control */
-    case SDL_SCANCODE_LALT:         return 0003; /* Left-Meta */
-    case SDL_SCANCODE_RALT:         return 0015; /* Right-Meta */
-    case SDL_SCANCODE_LGUI:         return 0012; /* Left-Super */
-    case SDL_SCANCODE_RGUI:         return 0005; /* Right-Super */
+    /* Modifiers & Locks (RAlt=Right-Super, RCtrl=Right-Hyper avoid WM Win/PrtSc) */
+    case SDL_SCANCODE_CAPSLOCK:       return 0001; /* Caps-Lock */
+    case SDL_SCANCODE_LSHIFT:         return 0030; /* Left-Shift */
+    case SDL_SCANCODE_RSHIFT:         return 0025; /* Right-Shift */
+    case SDL_SCANCODE_LCTRL:          return 0013; /* Left-Control */
+    case SDL_SCANCODE_RCTRL:          return 0016; /* Right-Hyper (solo-tap ungrabs mouse) */
+    case SDL_SCANCODE_LALT:           return 0003; /* Left-Meta */
+    case SDL_SCANCODE_RALT:           return 0005; /* Right-Super */
+    case SDL_SCANCODE_LGUI:           return 0012; /* Left-Super (fallback if WM lets through) */
+    case SDL_SCANCODE_RGUI:           return 0005; /* Right-Super (fallback if WM lets through) */
+    case SDL_SCANCODE_APPLICATION:    return 0036; /* Menu -> Right-Symbol */
 
-    case SDL_SCANCODE_DELETE:       return 0077; /* Backspace */
-    case SDL_SCANCODE_END:          return 0017; /* End */
-    case SDL_SCANCODE_PAGEUP:       return 0067; /* Page */
-    case SDL_SCANCODE_PAGEDOWN:     return 0006; /* Scroll */
-    case SDL_SCANCODE_F1:           return 0010; /* Select */
-    case SDL_SCANCODE_F2:           return 0060; /* Function */
-    case SDL_SCANCODE_F3:           return 0050; /* Network */
-    case SDL_SCANCODE_F4:           return 0000; /* Local */
-    case SDL_SCANCODE_F5:           return 0127; /* Resume */
-    case SDL_SCANCODE_F6:           return 0027; /* Abort */
-    case SDL_SCANCODE_F7:           return 0126; /* Suspend */
-    case SDL_SCANCODE_F8:           return 0037; /* Help */
-    case SDL_SCANCODE_F9:           return 0047; /* Complete */
-    case SDL_SCANCODE_F10:          return 0017; /* End */
-    case SDL_SCANCODE_F11:          return 0125; /* Clear-Input */
-    case SDL_SCANCODE_F12:          return 0121; /* Refresh */
-    default:                        return -1;
+    /* Nav cluster & Arrows (works on both Zephyrus G14 and Realforce 104UG-HiPro) */
+    case SDL_SCANCODE_INSERT:         return 0117; /* | / } */
+    case SDL_SCANCODE_DELETE:         return 0077; /* Backspace (overstrike) */
+    case SDL_SCANCODE_HOME:           return 0057; /* Line (Fn+Left on G14) */
+    case SDL_SCANCODE_END:            return 0017; /* End (Fn+Right on G14) */
+    case SDL_SCANCODE_PAGEUP:         return 0067; /* Page (Fn+Up on G14) */
+    case SDL_SCANCODE_PAGEDOWN:       return 0006; /* Scroll (Fn+Down on G14) */
+    case SDL_SCANCODE_LEFT:           return 0011; /* Left-Symbol */
+    case SDL_SCANCODE_RIGHT:          return 0117; /* | / } */
+    case SDL_SCANCODE_UP:             return 0007; /* Mode-Lock */
+    case SDL_SCANCODE_DOWN:           return 0026; /* Repeat */
+    case SDL_SCANCODE_SCROLLLOCK:     return 0007; /* Mode-Lock */
+    case SDL_SCANCODE_PAUSE:          return 0026; /* Repeat */
+
+    /* Function row F1..F12 (+ F13..F15 optional aliases for Square/Circle/Triangle) */
+    case SDL_SCANCODE_F1:             return 0010; /* Select */
+    case SDL_SCANCODE_F2:             return 0060; /* Function */
+    case SDL_SCANCODE_F3:             return 0050; /* Network */
+    case SDL_SCANCODE_F4:             return 0000; /* Local */
+    case SDL_SCANCODE_F5:             return 0127; /* Resume */
+    case SDL_SCANCODE_F6:             return 0027; /* Abort */
+    case SDL_SCANCODE_F7:             return 0126; /* Suspend */
+    case SDL_SCANCODE_F8:             return 0037; /* Help */
+    case SDL_SCANCODE_F9:             return 0047; /* Complete */
+    case SDL_SCANCODE_F10:            return 0017; /* End */
+    case SDL_SCANCODE_F11:            return 0125; /* Clear-Input */
+    case SDL_SCANCODE_F12:            return 0121; /* Refresh */
+    case SDL_SCANCODE_F13:            return 0122; /* Square */
+    case SDL_SCANCODE_F14:            return 0123; /* Circle */
+    case SDL_SCANCODE_F15:            return 0124; /* Triangle */
+
+    /* Full-size Numpad (Realforce 104UG-HiPro): complete L/R modifiers, shapes & ':' */
+    case SDL_SCANCODE_KP_DIVIDE:      return 0117; /* | / } */
+    case SDL_SCANCODE_KP_MULTIPLY:    return 0100; /* Dedicated ':' key */
+    case SDL_SCANCODE_KP_MINUS:       return 0125; /* Clear-Input */
+    case SDL_SCANCODE_KP_PLUS:        return 0026; /* Repeat */
+    case SDL_SCANCODE_KP_ENTER:       return 0057; /* Line */
+    case SDL_SCANCODE_KP_0:           return 0014; /* Space */
+    case SDL_SCANCODE_KP_PERIOD:      return 0077; /* Backspace */
+    case SDL_SCANCODE_KP_1:           return 0122; /* Square */
+    case SDL_SCANCODE_KP_2:           return 0123; /* Circle */
+    case SDL_SCANCODE_KP_3:           return 0124; /* Triangle */
+    case SDL_SCANCODE_KP_4:           return 0002; /* Left-Hyper */
+    case SDL_SCANCODE_KP_5:           return 0012; /* Left-Super */
+    case SDL_SCANCODE_KP_6:           return 0015; /* Right-Meta */
+    case SDL_SCANCODE_KP_7:           return 0011; /* Left-Symbol */
+    case SDL_SCANCODE_KP_8:           return 0036; /* Right-Symbol */
+    case SDL_SCANCODE_KP_9:           return 0004; /* Right-Control */
+
+    default:                          return -1;
     }
 }
 
@@ -1161,25 +1201,40 @@ void sdl_console_poll_events(Xl1200Console *con) {
             break;
 
         case SDL_EVENT_WINDOW_FOCUS_LOST:
+            state->rctrl_down = false;
+            state->rctrl_chorded = false;
             release_mouse_capture(state, con);
             con->shutdown_armed = false;
             break;
 
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP: {
-            if (ev.type == SDL_EVENT_KEY_DOWN &&
-                ev.key.scancode == SDL_SCANCODE_RCTRL &&
-                con->mouse_captured) {
-                release_mouse_capture(state, con);
-                break;
+            bool is_down = (ev.type == SDL_EVENT_KEY_DOWN);
+            if (is_down) {
+                if (ev.key.scancode == SDL_SCANCODE_RCTRL) {
+                    if (!ev.key.repeat) {
+                        state->rctrl_down = true;
+                        state->rctrl_chorded = false;
+                    }
+                } else if (state->rctrl_down) {
+                    state->rctrl_chorded = true;
+                }
             }
-            int keynum = sdl_scancode_to_symbolics_key(ev.key.scancode);
+
+            int keynum = sdl_console_scancode_to_symbolics_key((uint32_t)ev.key.scancode);
             if (keynum >= 0 && con->input_sink.on_key != NULL) {
-                uint16_t prefix = (ev.type == SDL_EVENT_KEY_DOWN)
-                                      ? SLB_PKT_KEY_DOWN
-                                      : SLB_PKT_KEY_UP;
+                uint16_t prefix = is_down ? SLB_PKT_KEY_DOWN : SLB_PKT_KEY_UP;
                 con->input_sink.on_key(con->input_sink.ctx, con,
                                        (uint16_t)(prefix | ((uint16_t)keynum & 0x7FU)));
+            }
+
+            if (!is_down && ev.key.scancode == SDL_SCANCODE_RCTRL) {
+                bool solo = state->rctrl_down && !state->rctrl_chorded;
+                state->rctrl_down = false;
+                state->rctrl_chorded = false;
+                if (solo && con->mouse_captured) {
+                    release_mouse_capture(state, con);
+                }
             }
             break;
         }
@@ -1202,6 +1257,9 @@ void sdl_console_poll_events(Xl1200Console *con) {
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP: {
             if (con->mouse_captured) {
+                if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && state->rctrl_down) {
+                    state->rctrl_chorded = true;
+                }
                 uint8_t bit = 0U;
                 if (ev.button.button == SDL_BUTTON_LEFT) {
                     bit = 0x01U;

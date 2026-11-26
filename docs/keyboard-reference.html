@@ -1,0 +1,927 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Symbolics XL1200 (Genera 8.3) — Printable Keyboard &amp; Mouse Reference</title>
+<style>
+  @page {
+    size: landscape;
+    margin: 7mm;
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  :root {
+    --bg: #ffffff;
+    --ink: #111827;
+    --muted: #4b5563;
+    --border: #9ca3af;
+    --card-bg: #f8fafc;
+    --card-border: #cbd5e1;
+
+    --k-alpha-bg: #fcfbf7;
+    --k-alpha-bd: #9ca3af;
+
+    --k-quirk-bg: #fef3c7;
+    --k-quirk-bd: #d97706;
+    --k-quirk-tx: #92400e;
+
+    --k-fn-bg: #dbeafe;
+    --k-fn-bd: #2563eb;
+    --k-fn-tx: #1e40af;
+
+    --k-ctrl-bg: #e0f2fe;
+    --k-ctrl-bd: #0284c7;
+    --k-ctrl-tx: #075985;
+
+    --k-meta-bg: #ede9fe;
+    --k-meta-bd: #7c3aed;
+    --k-meta-tx: #5b21b6;
+
+    --k-super-bg: #fce7f3;
+    --k-super-bd: #db2777;
+    --k-super-tx: #9d174d;
+
+    --k-hyper-bg: #fee2e2;
+    --k-hyper-bd: #dc2626;
+    --k-hyper-tx: #991b1b;
+
+    --k-sym-bg: #d1fae5;
+    --k-sym-bd: #059669;
+    --k-sym-tx: #065f46;
+
+    --k-wm-bg: repeating-linear-gradient(
+      -45deg,
+      #e5e7eb,
+      #e5e7eb 3px,
+      #d1d5db 3px,
+      #d1d5db 6px
+    );
+    --k-wm-bd: #6b7280;
+    --k-wm-tx: #374151;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Inter", "Liberation Sans", "DejaVu Sans", system-ui, sans-serif;
+    font-size: 9.2px;
+    line-height: 1.25;
+  }
+
+  .screen-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: #1e293b;
+    color: #f8fafc;
+    padding: 8px 16px;
+    font-size: 12px;
+    gap: 12px;
+  }
+
+  .screen-toolbar button {
+    background: #38bdf8;
+    color: #0f172a;
+    border: none;
+    border-radius: 5px;
+    padding: 6px 14px;
+    font-weight: 700;
+    cursor: pointer;
+    font-size: 12px;
+  }
+
+  .page {
+    width: 100%;
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 8px 10px 6px;
+  }
+
+  .page-break {
+    page-break-before: always;
+    break-before: page;
+  }
+
+  @media print {
+    .screen-toolbar {
+      display: none !important;
+    }
+    .page {
+      max-width: none;
+      padding: 0;
+    }
+  }
+
+  .header-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    border-bottom: 2px solid #0f172a;
+    padding-bottom: 3px;
+    margin-bottom: 5px;
+  }
+
+  .header-row h1 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+  }
+
+  .header-row .meta {
+    font-size: 9px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 5px;
+    align-items: center;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    font-size: 8.3px;
+    font-weight: 600;
+  }
+
+  .swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    border: 1px solid rgba(0,0,0,0.35);
+    display: inline-block;
+  }
+
+  .kbd-section {
+    border: 1px solid var(--card-border);
+    background: var(--card-bg);
+    border-radius: 6px;
+    padding: 5px 6px 6px;
+    margin-bottom: 6px;
+  }
+
+  .kbd-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 4px;
+  }
+
+  .kbd-title h2 {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 800;
+    color: #0f172a;
+  }
+
+  .kbd-title span {
+    font-size: 8.5px;
+    color: var(--muted);
+  }
+
+  /* Physical Keyboard Grid Mechanics: 1u = 28px */
+  .kbd-board {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+  }
+
+  .kbd-block {
+    display: flex;
+    flex-direction: column;
+    gap: 2.5px;
+  }
+
+  .kbd-row {
+    display: flex;
+    gap: 2.5px;
+    align-items: stretch;
+  }
+
+  .row-gap {
+    margin-top: 4px;
+  }
+
+  .gap-025 { width: 7px; flex: none; }
+  .gap-050 { width: 14px; flex: none; }
+  .gap-100 { width: 28px; flex: none; }
+
+  .key {
+    --u: 1;
+    width: calc(var(--u) * 28px + (var(--u) - 1) * 2.5px);
+    height: 30px;
+    flex: none;
+    border-radius: 4px;
+    border: 1px solid var(--k-alpha-bd);
+    background: var(--k-alpha-bg);
+    position: relative;
+    padding: 1.5px 2.5px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+    box-shadow: inset 0 -1px 0 rgba(0,0,0,0.08);
+  }
+
+  .key.tall-2u {
+    height: 62.5px;
+  }
+
+  .key-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    font-size: 6.7px;
+    line-height: 1;
+    color: #6b7280;
+    font-weight: 600;
+  }
+
+  .key-pc {
+    white-space: nowrap;
+  }
+
+  .key-sh {
+    color: #111827;
+    font-weight: 700;
+    font-family: "DejaVu Sans Mono", monospace;
+  }
+
+  .key-mid {
+    text-align: center;
+    font-size: 8.5px;
+    font-weight: 800;
+    line-height: 1.05;
+    color: #0f172a;
+    white-space: nowrap;
+  }
+
+  .key-mid.sm { font-size: 7.2px; }
+  .key-mid.xs { font-size: 6.5px; }
+
+  .key-bot {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    font-size: 6.7px;
+    line-height: 1;
+    font-family: "DejaVu Sans Mono", monospace;
+    color: #047857;
+    font-weight: 700;
+  }
+
+  .key-oct {
+    font-size: 5.8px;
+    color: #9ca3af;
+    font-weight: 500;
+  }
+
+  /* Keycap Roles */
+  .k-quirk { background: var(--k-quirk-bg); border-color: var(--k-quirk-bd); }
+  .k-quirk .key-mid { color: var(--k-quirk-tx); }
+
+  .k-fn { background: var(--k-fn-bg); border-color: var(--k-fn-bd); }
+  .k-fn .key-mid { color: var(--k-fn-tx); }
+
+  .k-ctrl { background: var(--k-ctrl-bg); border-color: var(--k-ctrl-bd); }
+  .k-ctrl .key-mid { color: var(--k-ctrl-tx); }
+
+  .k-meta { background: var(--k-meta-bg); border-color: var(--k-meta-bd); }
+  .k-meta .key-mid { color: var(--k-meta-tx); }
+
+  .k-super { background: var(--k-super-bg); border-color: var(--k-super-bd); }
+  .k-super .key-mid { color: var(--k-super-tx); }
+
+  .k-hyper { background: var(--k-hyper-bg); border-color: var(--k-hyper-bd); }
+  .k-hyper .key-mid { color: var(--k-hyper-tx); }
+
+  .k-sym { background: var(--k-sym-bg); border-color: var(--k-sym-bd); }
+  .k-sym .key-mid { color: var(--k-sym-tx); }
+
+  .k-wm { background: var(--k-wm-bg); border-color: var(--k-wm-bd); }
+  .k-wm .key-mid { color: var(--k-wm-tx); font-weight: 700; }
+
+  /* Numpad vertical + and Enter alignment */
+  .np-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 28px);
+    grid-auto-rows: 30px;
+    gap: 2.5px;
+  }
+  .np-grid .key { width: 100%; height: 100%; }
+  .span-2v { grid-row: span 2; }
+  .span-2h { grid-column: span 2; }
+
+  /* Bottom Bar on Page 1 */
+  .p1-footer {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 6px;
+  }
+
+  .mini-box {
+    border: 1px solid var(--card-border);
+    background: var(--card-bg);
+    border-radius: 5px;
+    padding: 4px 7px;
+    font-size: 8.3px;
+  }
+
+  .mini-box strong { color: #0f172a; }
+
+  /* Page 2 Layout */
+  .p2-grid {
+    display: grid;
+    grid-template-columns: 1.05fr 1.05fr 1.1fr;
+    gap: 7px;
+    margin-bottom: 6px;
+  }
+
+  .card {
+    border: 1px solid var(--card-border);
+    background: var(--card-bg);
+    border-radius: 5px;
+    padding: 5px 6px;
+  }
+
+  .card h3 {
+    margin: 0 0 4px;
+    font-size: 10px;
+    font-weight: 800;
+    color: #0f172a;
+    border-bottom: 1px solid #cbd5e1;
+    padding-bottom: 2px;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 8px;
+  }
+
+  th, td {
+    border: 1px solid #d1d5db;
+    padding: 2px 4px;
+    text-align: left;
+    vertical-align: top;
+  }
+
+  th {
+    background: #e2e8f0;
+    font-weight: 700;
+    color: #0f172a;
+  }
+
+  tr:nth-child(even) td {
+    background: #ffffff;
+  }
+
+  code, .mono {
+    font-family: "DejaVu Sans Mono", "JetBrains Mono", monospace;
+    font-size: 7.9px;
+    background: #e5e7eb;
+    padding: 0 2.5px;
+    border-radius: 2px;
+    font-weight: 700;
+  }
+
+  .oct-grid {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 2px;
+    font-size: 7px;
+  }
+
+  .oct-cell {
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    border-radius: 3px;
+    padding: 1.5px 3px;
+    display: flex;
+    justify-content: space-between;
+    gap: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .oct-cell b { font-family: "DejaVu Sans Mono", monospace; color: #1e40af; }
+  .oct-cell span { font-weight: 700; color: #111827; overflow: hidden; text-overflow: ellipsis; }
+  .oct-cell em { font-style: normal; color: #4b5563; font-size: 6.4px; }
+</style>
+</head>
+<body>
+
+<div class="screen-toolbar">
+  <div><strong>Symbolics XL1200 (Genera 8.3)</strong> — Printable 2-Page Landscape Keyboard &amp; Mouse Reference (88/88 SLB keys, WM-safe)</div>
+  <button onclick="window.print()">Print / Save PDF (Landscape)</button>
+</div>
+
+<!-- ==================== PAGE 1: VISUAL KEYBOARD DIAGRAMS ==================== -->
+<div class="page">
+  <div class="header-row">
+    <h1>Symbolics XL1200 (Genera 8.3) — Physical Keyboard Mapping</h1>
+    <div class="meta">WM-Safe: Win &amp; PrtSc unused &bull; Top legend = PC cap | Center bold = Symbolics key | Bottom-left = Symbol layer</div>
+  </div>
+
+  <div class="legend">
+    <span class="chip"><span class="swatch" style="background:var(--k-alpha-bg)"></span>Standard Key</span>
+    <span class="chip"><span class="swatch" style="background:var(--k-quirk-bg)"></span>Bracket / Punctuation Difference / Rubout vs Backspace</span>
+    <span class="chip"><span class="swatch" style="background:var(--k-fn-bg)"></span>Genera Function / Nav</span>
+    <span class="chip"><span class="swatch" style="background:var(--k-ctrl-bg)"></span>Control / Locks</span>
+    <span class="chip"><span class="swatch" style="background:var(--k-meta-bg)"></span>Meta (m-)</span>
+    <span class="chip"><span class="swatch" style="background:var(--k-super-bg)"></span>Super (s-)</span>
+    <span class="chip"><span class="swatch" style="background:var(--k-hyper-bg)"></span>Hyper (h- / RCtrl ungrab tap)</span>
+    <span class="chip"><span class="swatch" style="background:var(--k-sym-bg)"></span>Symbol Layer</span>
+    <span class="chip"><span class="swatch" style="background:var(--k-wm-bg)"></span>WM Reserved (ignored)</span>
+  </div>
+
+  <!-- 1. TOPRE REALFORCE 104UG-HIPRO -->
+  <div class="kbd-section">
+    <div class="kbd-title">
+      <h2>1. Topre Realforce 104UG-HiPro (Full-Size ANSI — 88 / 88 Symbolics Keys Reachable)</h2>
+      <span>All Left/Right modifier halves + dedicated <b>:</b> + Square / Circle / Triangle mapped via Nav &amp; Numpad</span>
+    </div>
+
+    <div class="kbd-board">
+      <!-- MAIN + F-ROW -->
+      <div class="kbd-block">
+        <!-- F-row -->
+        <div class="kbd-row">
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">Esc</span><span></span></div><div class="key-mid sm">Esc</div><div class="key-bot"><span>&#x25CA;</span><span class="key-oct">120</span></div></div>
+          <div class="gap-100"></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F1</span></div><div class="key-mid xs">Select</div><div class="key-bot"><span></span><span class="key-oct">010</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F2</span></div><div class="key-mid xs">Function</div><div class="key-bot"><span></span><span class="key-oct">060</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F3</span></div><div class="key-mid xs">Network</div><div class="key-bot"><span></span><span class="key-oct">050</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F4</span></div><div class="key-mid xs">Local</div><div class="key-bot"><span></span><span class="key-oct">000</span></div></div>
+          <div class="gap-050"></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F5</span></div><div class="key-mid xs">Resume</div><div class="key-bot"><span></span><span class="key-oct">127</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F6</span></div><div class="key-mid xs">Abort</div><div class="key-bot"><span></span><span class="key-oct">027</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F7</span></div><div class="key-mid xs">Suspend</div><div class="key-bot"><span></span><span class="key-oct">126</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F8</span></div><div class="key-mid xs">Help</div><div class="key-bot"><span>SHlp</span><span class="key-oct">037</span></div></div>
+          <div class="gap-050"></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F9</span></div><div class="key-mid xs">Complete</div><div class="key-bot"><span></span><span class="key-oct">047</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F10</span></div><div class="key-mid xs">End</div><div class="key-bot"><span></span><span class="key-oct">017</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F11</span></div><div class="key-mid xs">ClearIn</div><div class="key-bot"><span></span><span class="key-oct">125</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F12</span></div><div class="key-mid xs">Refresh</div><div class="key-bot"><span></span><span class="key-oct">121</span></div></div>
+        </div>
+
+        <!-- Number row -->
+        <div class="kbd-row row-gap">
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">`</span><span class="key-sh">~</span></div><div class="key-mid">`</div><div class="key-bot"><span>&equiv;</span><span class="key-oct">116</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">1</span><span class="key-sh">!</span></div><div class="key-mid">1</div><div class="key-bot"><span></span><span class="key-oct">110</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">2</span><span class="key-sh">@</span></div><div class="key-mid">2</div><div class="key-bot"><span></span><span class="key-oct">101</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">3</span><span class="key-sh">#</span></div><div class="key-mid">3</div><div class="key-bot"><span></span><span class="key-oct">111</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">4</span><span class="key-sh">$</span></div><div class="key-mid">4</div><div class="key-bot"><span></span><span class="key-oct">102</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">5</span><span class="key-sh">%</span></div><div class="key-mid">5</div><div class="key-bot"><span></span><span class="key-oct">112</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">6</span><span class="key-sh">^</span></div><div class="key-mid">6</div><div class="key-bot"><span></span><span class="key-oct">103</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">7</span><span class="key-sh">&amp;</span></div><div class="key-mid">7</div><div class="key-bot"><span></span><span class="key-oct">113</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">8</span><span class="key-sh">*</span></div><div class="key-mid">8</div><div class="key-bot"><span>S:&otimes;</span><span class="key-oct">104</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">9</span><span class="key-sh">(</span></div><div class="key-mid">9</div><div class="key-bot"><span></span><span class="key-oct">114</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">0</span><span class="key-sh">)</span></div><div class="key-mid">0</div><div class="key-bot"><span></span><span class="key-oct">105</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">-</span><span class="key-sh">_</span></div><div class="key-mid">-</div><div class="key-bot"><span>&not;</span><span class="key-oct">115</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">=</span><span class="key-sh">+</span></div><div class="key-mid">=</div><div class="key-bot"><span>&ne;/&oplus;</span><span class="key-oct">106</span></div></div>
+          <div class="key k-quirk" style="--u:2"><div class="key-top"><span class="key-pc">BackSpace</span></div><div class="key-mid sm">Rubout</div><div class="key-bot"><span>del left</span><span class="key-oct">040</span></div></div>
+        </div>
+
+        <!-- QWERTY row -->
+        <div class="kbd-row">
+          <div class="key k-fn" style="--u:1.5"><div class="key-top"><span class="key-pc">Tab</span></div><div class="key-mid sm">Tab</div><div class="key-bot"><span></span><span class="key-oct">070</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">Q</span></div><div class="key-mid">Q</div><div class="key-bot"><span>&and;</span><span class="key-oct">071</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">W</span></div><div class="key-mid">W</div><div class="key-bot"><span>&or;</span><span class="key-oct">061</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">E</span></div><div class="key-mid">E</div><div class="key-bot"><span>&cap;/&epsilon;</span><span class="key-oct">072</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">R</span></div><div class="key-mid">R</div><div class="key-bot"><span>&cup;</span><span class="key-oct">062</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">T</span></div><div class="key-mid">T</div><div class="key-bot"><span>&sub;</span><span class="key-oct">073</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">Y</span></div><div class="key-mid">Y</div><div class="key-bot"><span>&sup;</span><span class="key-oct">063</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">U</span></div><div class="key-mid">U</div><div class="key-bot"><span>&forall;</span><span class="key-oct">074</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">I</span></div><div class="key-mid">I</div><div class="key-bot"><span>&infin;</span><span class="key-oct">064</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">O</span></div><div class="key-mid">O</div><div class="key-bot"><span>&exist;</span><span class="key-oct">075</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">P</span></div><div class="key-mid">P</div><div class="key-bot"><span>&part;/&pi;</span><span class="key-oct">065</span></div></div>
+          <div class="key k-quirk" style="--u:1"><div class="key-top"><span class="key-pc">[</span><span class="key-sh">[</span></div><div class="key-mid">(</div><div class="key-bot"><span>Sh=[</span><span class="key-oct">076</span></div></div>
+          <div class="key k-quirk" style="--u:1"><div class="key-top"><span class="key-pc">]</span><span class="key-sh">]</span></div><div class="key-mid">)</div><div class="key-bot"><span>Sh=]</span><span class="key-oct">066</span></div></div>
+          <div class="key k-quirk" style="--u:1.5"><div class="key-top"><span class="key-pc">\</span><span class="key-sh">{</span></div><div class="key-mid">\</div><div class="key-bot"><span>Sh={</span><span class="key-oct">107</span></div></div>
+        </div>
+
+        <!-- Home row -->
+        <div class="kbd-row">
+          <div class="key k-ctrl" style="--u:1.75"><div class="key-top"><span class="key-pc">CapsLock</span></div><div class="key-mid sm">Caps-Lock</div><div class="key-bot"><span></span><span class="key-oct">001</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">A</span></div><div class="key-mid">A</div><div class="key-bot"><span>S:&alpha;</span><span class="key-oct">051</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">S</span></div><div class="key-mid">S</div><div class="key-bot"><span></span><span class="key-oct">041</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">D</span></div><div class="key-mid">D</div><div class="key-bot"><span>S:&delta;</span><span class="key-oct">052</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">F</span></div><div class="key-mid">F</div><div class="key-bot"><span></span><span class="key-oct">042</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">G</span></div><div class="key-mid">G</div><div class="key-bot"><span>&uarr;/&gamma;</span><span class="key-oct">053</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">H</span></div><div class="key-mid">H</div><div class="key-bot"><span>&darr;</span><span class="key-oct">043</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">J</span></div><div class="key-mid">J</div><div class="key-bot"><span>&larr;</span><span class="key-oct">054</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">K</span></div><div class="key-mid">K</div><div class="key-bot"><span>&rarr;</span><span class="key-oct">044</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">L</span></div><div class="key-mid">L</div><div class="key-bot"><span>&harr;/&lambda;</span><span class="key-oct">055</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">;</span><span class="key-sh">:</span></div><div class="key-mid">;</div><div class="key-bot"><span>S:&plusmn;</span><span class="key-oct">045</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">'</span><span class="key-sh">"</span></div><div class="key-mid">'</div><div class="key-bot"><span>&middot;</span><span class="key-oct">056</span></div></div>
+          <div class="key k-fn" style="--u:2.25"><div class="key-top"><span class="key-pc">Enter</span></div><div class="key-mid sm">Return</div><div class="key-bot"><span></span><span class="key-oct">046</span></div></div>
+        </div>
+
+        <!-- Shift row -->
+        <div class="kbd-row">
+          <div class="key k-ctrl" style="--u:2.25"><div class="key-top"><span class="key-pc">LShift</span></div><div class="key-mid sm">Left-Shift</div><div class="key-bot"><span></span><span class="key-oct">030</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">Z</span></div><div class="key-mid">Z</div><div class="key-bot"><span></span><span class="key-oct">020</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">X</span></div><div class="key-mid">X</div><div class="key-bot"><span></span><span class="key-oct">031</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">C</span></div><div class="key-mid">C</div><div class="key-bot"><span></span><span class="key-oct">021</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">V</span></div><div class="key-mid">V</div><div class="key-bot"><span></span><span class="key-oct">032</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">B</span></div><div class="key-mid">B</div><div class="key-bot"><span>S:&beta;</span><span class="key-oct">022</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">N</span></div><div class="key-mid">N</div><div class="key-bot"><span></span><span class="key-oct">033</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">M</span></div><div class="key-mid">M</div><div class="key-bot"><span></span><span class="key-oct">023</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">,</span><span class="key-sh">&lt;</span></div><div class="key-mid">,</div><div class="key-bot"><span>&le;</span><span class="key-oct">034</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">.</span><span class="key-sh">&gt;</span></div><div class="key-mid">.</div><div class="key-bot"><span>&ge;</span><span class="key-oct">024</span></div></div>
+          <div class="key" style="--u:1"><div class="key-top"><span class="key-pc">/</span><span class="key-sh">?</span></div><div class="key-mid">/</div><div class="key-bot"><span>&int;</span><span class="key-oct">035</span></div></div>
+          <div class="key k-ctrl" style="--u:2.75"><div class="key-top"><span class="key-pc">RShift</span></div><div class="key-mid sm">Right-Shift</div><div class="key-bot"><span></span><span class="key-oct">025</span></div></div>
+        </div>
+
+        <!-- Bottom Mod row -->
+        <div class="kbd-row">
+          <div class="key k-ctrl" style="--u:1.25"><div class="key-top"><span class="key-pc">LCtrl</span></div><div class="key-mid xs">L-Control</div><div class="key-bot"><span></span><span class="key-oct">013</span></div></div>
+          <div class="key k-wm" style="--u:1.25"><div class="key-top"><span class="key-pc">LWin</span></div><div class="key-mid xs">WM (KP5)</div><div class="key-bot"><span></span><span class="key-oct">012</span></div></div>
+          <div class="key k-meta" style="--u:1.25"><div class="key-top"><span class="key-pc">LAlt</span></div><div class="key-mid xs">L-Meta</div><div class="key-bot"><span></span><span class="key-oct">003</span></div></div>
+          <div class="key" style="--u:6.25"><div class="key-top"><span class="key-pc">Space</span></div><div class="key-mid sm">Space</div><div class="key-bot"><span></span><span class="key-oct">014</span></div></div>
+          <div class="key k-super" style="--u:1.25"><div class="key-top"><span class="key-pc">RAlt</span></div><div class="key-mid xs">R-Super</div><div class="key-bot"><span></span><span class="key-oct">005</span></div></div>
+          <div class="key k-wm" style="--u:1.25"><div class="key-top"><span class="key-pc">RWin</span></div><div class="key-mid xs">WM (RAlt)</div><div class="key-bot"><span></span><span class="key-oct">005</span></div></div>
+          <div class="key k-sym" style="--u:1.25"><div class="key-top"><span class="key-pc">Menu</span></div><div class="key-mid xs">R-Symbol</div><div class="key-bot"><span></span><span class="key-oct">036</span></div></div>
+          <div class="key k-hyper" style="--u:1.25"><div class="key-top"><span class="key-pc">RCtrl</span></div><div class="key-mid xs">R-Hyper</div><div class="key-bot"><span>ungrab</span><span class="key-oct">016</span></div></div>
+        </div>
+      </div>
+
+      <!-- NAV CLUSTER (Realforce) -->
+      <div class="kbd-block">
+        <div class="kbd-row">
+          <div class="key k-wm" style="--u:1"><div class="key-top"><span class="key-pc">PrtSc</span></div><div class="key-mid xs">WM</div><div class="key-bot"><span>&mdash;</span></div></div>
+          <div class="key k-ctrl" style="--u:1"><div class="key-top"><span class="key-pc">ScrLk</span></div><div class="key-mid xs">ModeLck</div><div class="key-bot"><span></span><span class="key-oct">007</span></div></div>
+          <div class="key k-ctrl" style="--u:1"><div class="key-top"><span class="key-pc">Pause</span></div><div class="key-mid xs">Repeat</div><div class="key-bot"><span></span><span class="key-oct">026</span></div></div>
+        </div>
+        <div class="kbd-row row-gap">
+          <div class="key k-quirk" style="--u:1"><div class="key-top"><span class="key-pc">Ins</span><span class="key-sh">}</span></div><div class="key-mid">| / }</div><div class="key-bot"><span></span><span class="key-oct">117</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">Home</span></div><div class="key-mid xs">Line</div><div class="key-bot"><span>LF</span><span class="key-oct">057</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">PgUp</span></div><div class="key-mid xs">Page</div><div class="key-bot"><span></span><span class="key-oct">067</span></div></div>
+        </div>
+        <div class="kbd-row">
+          <div class="key k-quirk" style="--u:1"><div class="key-top"><span class="key-pc">Del</span></div><div class="key-mid xs">BkSpace</div><div class="key-bot"><span>overstr</span><span class="key-oct">077</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">End</span></div><div class="key-mid xs">End</div><div class="key-bot"><span></span><span class="key-oct">017</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">PgDn</span></div><div class="key-mid xs">Scroll</div><div class="key-bot"><span></span><span class="key-oct">006</span></div></div>
+        </div>
+        <div class="kbd-row" style="height:30px"></div>
+        <div class="kbd-row">
+          <div class="gap-100"></div>
+          <div class="key k-ctrl" style="--u:1"><div class="key-top"><span class="key-pc">&uarr;</span></div><div class="key-mid xs">ModeLck</div><div class="key-bot"><span></span><span class="key-oct">007</span></div></div>
+          <div class="gap-100"></div>
+        </div>
+        <div class="kbd-row">
+          <div class="key k-sym" style="--u:1"><div class="key-top"><span class="key-pc">&larr;</span></div><div class="key-mid xs">L-Symb</div><div class="key-bot"><span></span><span class="key-oct">011</span></div></div>
+          <div class="key k-ctrl" style="--u:1"><div class="key-top"><span class="key-pc">&darr;</span></div><div class="key-mid xs">Repeat</div><div class="key-bot"><span></span><span class="key-oct">026</span></div></div>
+          <div class="key k-quirk" style="--u:1"><div class="key-top"><span class="key-pc">&rarr;</span><span class="key-sh">}</span></div><div class="key-mid">| / }</div><div class="key-bot"><span></span><span class="key-oct">117</span></div></div>
+        </div>
+      </div>
+
+      <!-- NUMPAD (Realforce) -->
+      <div class="kbd-block">
+        <div class="kbd-row" style="height:30px; align-items:center; justify-content:center; font-size:7.5px; color:#475569; font-weight:700;">
+          NUMPAD (NumLock independent)
+        </div>
+        <div class="np-grid row-gap">
+          <div class="key k-wm"><div class="key-top"><span class="key-pc">NumLk</span></div><div class="key-mid xs">OS free</div><div class="key-bot"><span>&mdash;</span></div></div>
+          <div class="key k-quirk"><div class="key-top"><span class="key-pc">KP /</span><span class="key-sh">}</span></div><div class="key-mid">| / }</div><div class="key-bot"><span></span><span class="key-oct">117</span></div></div>
+          <div class="key k-quirk"><div class="key-top"><span class="key-pc">KP *</span></div><div class="key-mid">:</div><div class="key-bot"><span>&plusmn;</span><span class="key-oct">100</span></div></div>
+          <div class="key k-fn"><div class="key-top"><span class="key-pc">KP -</span></div><div class="key-mid xs">ClearIn</div><div class="key-bot"><span></span><span class="key-oct">125</span></div></div>
+
+          <div class="key k-sym"><div class="key-top"><span class="key-pc">KP 7</span></div><div class="key-mid xs">L-Symb</div><div class="key-bot"><span></span><span class="key-oct">011</span></div></div>
+          <div class="key k-sym"><div class="key-top"><span class="key-pc">KP 8</span></div><div class="key-mid xs">R-Symb</div><div class="key-bot"><span></span><span class="key-oct">036</span></div></div>
+          <div class="key k-ctrl"><div class="key-top"><span class="key-pc">KP 9</span></div><div class="key-mid xs">R-Ctrl</div><div class="key-bot"><span></span><span class="key-oct">004</span></div></div>
+          <div class="key k-ctrl span-2v"><div class="key-top"><span class="key-pc">KP +</span></div><div class="key-mid xs">Repeat</div><div class="key-bot"><span></span><span class="key-oct">026</span></div></div>
+
+          <div class="key k-hyper"><div class="key-top"><span class="key-pc">KP 4</span></div><div class="key-mid xs">L-Hyper</div><div class="key-bot"><span></span><span class="key-oct">002</span></div></div>
+          <div class="key k-super"><div class="key-top"><span class="key-pc">KP 5</span></div><div class="key-mid xs">L-Super</div><div class="key-bot"><span></span><span class="key-oct">012</span></div></div>
+          <div class="key k-meta"><div class="key-top"><span class="key-pc">KP 6</span></div><div class="key-mid xs">R-Meta</div><div class="key-bot"><span></span><span class="key-oct">015</span></div></div>
+
+          <div class="key k-fn"><div class="key-top"><span class="key-pc">KP 1</span></div><div class="key-mid xs">Square</div><div class="key-bot"><span>I</span><span class="key-oct">122</span></div></div>
+          <div class="key k-fn"><div class="key-top"><span class="key-pc">KP 2</span></div><div class="key-mid xs">Circle</div><div class="key-bot"><span>II</span><span class="key-oct">123</span></div></div>
+          <div class="key k-fn"><div class="key-top"><span class="key-pc">KP 3</span></div><div class="key-mid xs">Triang</div><div class="key-bot"><span>III</span><span class="key-oct">124</span></div></div>
+          <div class="key k-fn span-2v"><div class="key-top"><span class="key-pc">KPEnt</span></div><div class="key-mid xs">Line</div><div class="key-bot"><span>LF</span><span class="key-oct">057</span></div></div>
+
+          <div class="key span-2h"><div class="key-top"><span class="key-pc">KP 0</span></div><div class="key-mid sm">Space</div><div class="key-bot"><span></span><span class="key-oct">014</span></div></div>
+          <div class="key k-quirk"><div class="key-top"><span class="key-pc">KP .</span></div><div class="key-mid xs">BkSpace</div><div class="key-bot"><span></span><span class="key-oct">077</span></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. ASUS ROG ZEPHYRUS G14 LAPTOP -->
+  <div class="kbd-section">
+    <div class="kbd-title">
+      <h2>2. ASUS ROG Zephyrus G14 Laptop Keyboard (Compact ANSI — All Functional Keys &amp; Modifiers)</h2>
+      <span>Main rows identical to Diagram 1 &bull; Compact F-row, Delete/PrtSc corner, bottom-right modifiers &amp; Fn-Arrow Nav shown below</span>
+    </div>
+
+    <div class="kbd-board" style="justify-content:space-between; align-items:stretch;">
+      <div class="kbd-block" style="flex:1;">
+        <div class="kbd-row">
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">Esc</span></div><div class="key-mid sm">Esc</div><div class="key-bot"><span>&#x25CA;</span><span class="key-oct">120</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F1</span></div><div class="key-mid xs">Select</div><div class="key-bot"><span></span><span class="key-oct">010</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F2</span></div><div class="key-mid xs">Function</div><div class="key-bot"><span></span><span class="key-oct">060</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F3</span></div><div class="key-mid xs">Network</div><div class="key-bot"><span></span><span class="key-oct">050</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F4</span></div><div class="key-mid xs">Local</div><div class="key-bot"><span></span><span class="key-oct">000</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F5</span></div><div class="key-mid xs">Resume</div><div class="key-bot"><span></span><span class="key-oct">127</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F6</span></div><div class="key-mid xs">Abort</div><div class="key-bot"><span></span><span class="key-oct">027</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F7</span></div><div class="key-mid xs">Suspend</div><div class="key-bot"><span></span><span class="key-oct">126</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F8</span></div><div class="key-mid xs">Help</div><div class="key-bot"><span>SHlp</span><span class="key-oct">037</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F9</span></div><div class="key-mid xs">Complete</div><div class="key-bot"><span></span><span class="key-oct">047</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F10</span></div><div class="key-mid xs">End</div><div class="key-bot"><span></span><span class="key-oct">017</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F11</span></div><div class="key-mid xs">ClearIn</div><div class="key-bot"><span></span><span class="key-oct">125</span></div></div>
+          <div class="key k-fn" style="--u:1"><div class="key-top"><span class="key-pc">F12</span></div><div class="key-mid xs">Refresh</div><div class="key-bot"><span></span><span class="key-oct">121</span></div></div>
+          <div class="key k-wm" style="--u:1"><div class="key-top"><span class="key-pc">PrtSc</span></div><div class="key-mid xs">WM</div><div class="key-bot"><span>&mdash;</span></div></div>
+          <div class="key k-quirk" style="--u:1"><div class="key-top"><span class="key-pc">Del</span></div><div class="key-mid xs">BkSpace</div><div class="key-bot"><span>overstr</span><span class="key-oct">077</span></div></div>
+        </div>
+
+        <div class="kbd-row row-gap">
+          <div class="key k-ctrl" style="--u:1.25"><div class="key-top"><span class="key-pc">LCtrl</span></div><div class="key-mid xs">L-Control</div><div class="key-bot"><span></span><span class="key-oct">013</span></div></div>
+          <div class="key k-wm" style="--u:1"><div class="key-top"><span class="key-pc">Fn</span></div><div class="key-mid xs">HW Fn</div><div class="key-bot"><span>&rarr;Nav</span></div></div>
+          <div class="key k-wm" style="--u:1"><div class="key-top"><span class="key-pc">LWin</span></div><div class="key-mid xs">WM</div><div class="key-bot"><span>&mdash;</span></div></div>
+          <div class="key k-meta" style="--u:1.25"><div class="key-top"><span class="key-pc">LAlt</span></div><div class="key-mid xs">L-Meta</div><div class="key-bot"><span></span><span class="key-oct">003</span></div></div>
+          <div class="key" style="--u:5.25"><div class="key-top"><span class="key-pc">Space</span></div><div class="key-mid sm">Space</div><div class="key-bot"><span></span><span class="key-oct">014</span></div></div>
+          <div class="key k-super" style="--u:1.25"><div class="key-top"><span class="key-pc">RAlt</span></div><div class="key-mid xs">R-Super</div><div class="key-bot"><span></span><span class="key-oct">005</span></div></div>
+          <div class="key k-hyper" style="--u:1.25"><div class="key-top"><span class="key-pc">RCtrl</span></div><div class="key-mid xs">R-Hyper</div><div class="key-bot"><span>ungrab</span><span class="key-oct">016</span></div></div>
+          <div class="key k-sym" style="--u:1"><div class="key-top"><span class="key-pc">&larr;</span><span class="key-sh">Fn</span></div><div class="key-mid xs">L-Symb</div><div class="key-bot"><span>Fn:Line</span><span class="key-oct">011</span></div></div>
+          <div class="key k-ctrl" style="--u:1"><div class="key-top"><span class="key-pc">&uarr;/&darr;</span></div><div class="key-mid xs">MdLk/Rpt</div><div class="key-bot"><span>PgUp/Dn</span></div></div>
+          <div class="key k-quirk" style="--u:1"><div class="key-top"><span class="key-pc">&rarr;</span><span class="key-sh">}</span></div><div class="key-mid">| / }</div><div class="key-bot"><span>Fn:End</span><span class="key-oct">117</span></div></div>
+        </div>
+      </div>
+
+      <div class="mini-box" style="width:270px; background:#ffffff;">
+        <strong>G14 Arrows &amp; Fn-Combos</strong>
+        <ul style="margin:2px 0 0 13px; padding:0; line-height:1.3;">
+          <li><code>&larr;</code> = <b>Symbol</b> &nbsp;|&nbsp; <code>&rarr;</code> = <b>| / }</b> &nbsp;|&nbsp; <code>&uarr;</code> = <b>Mode-Lock</b> &nbsp;|&nbsp; <code>&darr;</code> = <b>Repeat</b></li>
+          <li><code>Fn+&larr;</code> (Home) = <b>Line</b> &nbsp;|&nbsp; <code>Fn+&rarr;</code> (End) or <code>F10</code> = <b>End</b></li>
+          <li><code>Fn+&uarr;</code> (PgUp) = <b>Page</b> &nbsp;|&nbsp; <code>Fn+&darr;</code> (PgDn) = <b>Scroll</b></li>
+          <li>G14 reaches <b>79/88</b> codes (100% of Genera functions; only L/R duplicate halves + user Square/Circle/Triangle omitted).</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <!-- BOTTOM MOUSE + QUICK START STRIP -->
+  <div class="p1-footer">
+    <div class="mini-box">
+      <strong>Mouse Capture &amp; Status Strip:</strong>
+      Left-click inside display to capture mouse (<b>CAP</b> badge turns cyan; L/M/R buttons map 1:1 to Symbolics L/M/R).
+      <b>Tap <code>Right-Ctrl</code> alone</b> to release capture; <b>hold <code>Right-Ctrl</code> + key/click</b> to chord <b>Hyper</b> cleanly without losing capture.
+      Status bar buttons (uncaptured): <b><code>NMI</code></b> (FEP break), <b><code>RST</code></b> (VMEbus reset), <b><code>PAUSE</code>/<code>RESUME</code></b>, <b><code>OFF</code>&rarr;<code>SURE?</code></b> (3s disarm).
+    </div>
+    <div class="mini-box">
+      <strong>Critical Non-ANSI Habits:</strong>
+      <b>BackSpace</b> = <b>Rubout</b> (erase left); <b>Delete</b> = <b>Backspace</b> (overstrike).
+      Type <code>(</code>/<code>)</code> unshifted via <code>[</code>/<code>]</code> or shifted <code>9</code>/<code>0</code>.
+      Type <code>[</code> / <code>]</code> via <b><code>Shift+[</code> / <code>Shift+]</code></b>!
+      Type <code>{</code> / <code>}</code> via <b><code>Shift+\</code> / <code>Shift+&rarr;</code></b> (or <code>Shift+Ins</code> / <code>Shift+KP/</code>).
+      Type <code>|</code> via unshifted <b><code>&rarr;</code></b> / <code>Ins</code> / <code>KP/</code>.
+    </div>
+  </div>
+</div>
+
+<!-- ==================== PAGE 2: CHORDS, SYMBOL LAYER & AUDIT TABLE ==================== -->
+<div class="page page-break">
+  <div class="header-row">
+    <h1>Symbolics XL1200 (Genera 8.3) — Chords, Symbol-Layer Glyphs &amp; 88-Key Audit</h1>
+    <div class="meta">Modifiers combine freely: <code>c-</code> Control (LCtrl) &bull; <code>m-</code> Meta (LAlt) &bull; <code>s-</code> Super (RAlt) &bull; <code>h-</code> Hyper (RCtrl)</div>
+  </div>
+
+  <div class="p2-grid">
+    <!-- COLUMN 1: CHORDS + SELECT + GOTCHAS -->
+    <div style="display:flex; flex-direction:column; gap:6px;">
+      <div class="card">
+        <h3>Essential Genera 8.3 &amp; FEP Chords</h3>
+        <table>
+          <thead><tr><th>Genera Name</th><th>PC Keys</th><th>Action</th></tr></thead>
+          <tbody>
+            <tr><td><b>h-c-Function</b></td><td><code>RCtrl+LCtrl+F2</code></td><td>Drop out to <b>FEP Command:</b> prompt</td></tr>
+            <tr><td><b>Abort</b></td><td><code>F6</code></td><td>Abort / throw out one command level</td></tr>
+            <tr><td><b>c-Abort</b> / <b>m-Abort</b></td><td><code>LCtrl+F6</code> / <code>LAlt+F6</code></td><td>Immediate abort / throw out of all levels</td></tr>
+            <tr><td><b>Suspend</b> / <b>c-m-Suspend</b></td><td><code>F7</code> / <code>LCtrl+LAlt+F7</code></td><td>Asynchronous break into Debugger</td></tr>
+            <tr><td><b>Resume</b></td><td><code>F5</code></td><td>Continue execution from Debugger / error</td></tr>
+            <tr><td><b>Local-G</b></td><td><code>F4 + G</code></td><td>Ring XL1200 console audio bell</td></tr>
+            <tr><td><b>Complete</b> / <b>End</b></td><td><code>F9</code> / <code>F10</code> (<code>Fn+&rarr;</code>)</td><td>Symbol/command completion / accept form</td></tr>
+            <tr><td><b>Clear-Input</b> / <b>Refresh</b></td><td><code>F11</code> / <code>F12</code></td><td>Erase type-in line / redraw display</td></tr>
+            <tr><td><b>Scroll</b> / <b>m-Scroll</b></td><td><code>PgDn</code> / <code>LAlt+PgDn</code></td><td>Scroll screen forward / backward</td></tr>
+            <tr><td><b>Symbol-Help</b></td><td><code>&larr; + F8</code></td><td>Pop up interactive Symbol Key Help window</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>Select Activity Switcher (<code>F1</code>, then key)</h3>
+        <table>
+          <thead><tr><th>Chord</th><th>Program / Window</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td><code>F1</code> then <code>L</code></td><td><b>Lisp Listener</b></td><td><code>F1</code> then <code>LCtrl+L</code> creates a new Listener</td></tr>
+            <tr><td><code>F1</code> then <code>E</code></td><td><b>ZMacs Editor</b></td><td><code>Line</code> (<code>Home</code> / <code>KPEnt</code>) indents next line</td></tr>
+            <tr><td><code>F1</code> then <code>P</code></td><td><b>Peek</b></td><td>Processes, Areas, Meters, Hostat</td></tr>
+            <tr><td><code>F1</code> then <code>D</code></td><td><b>Document Examiner</b></td><td>Online Genera manuals &amp; glossary</td></tr>
+            <tr><td><code>F1</code> then <code>N</code></td><td><b>Namespace Editor</b></td><td>Hosts, users, sites</td></tr>
+            <tr><td><code>F1</code> then <code>F</code></td><td><b>File System Maint.</b></td><td>LMFS / SCSI maintenance frame</td></tr>
+            <tr><td><code>F1</code> then <code>C</code> / <code>T</code></td><td><b>Converse</b> / <b>Terminal</b></td><td>Converse chat / Telnet-Chaos terminal</td></tr>
+            <tr><td><code>F1</code> then <code>?</code></td><td><b>Select Key Help</b></td><td>List all active <code>Select</code> activity keys</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- COLUMN 2: SYMBOL LAYER GREEK & MATH -->
+    <div class="card">
+      <h3>Symbol-Layer Chart (Hold <code>&larr;</code> or <code>Menu</code> / <code>KP7</code> / <code>KP8</code>)</h3>
+      <table>
+        <thead><tr><th>Key</th><th>Symbol + Key</th><th>Symbol + Shift + Key</th></tr></thead>
+        <tbody>
+          <tr><td><code>Q</code></td><td><b>&and;</b> And-sign</td><td>&mdash;</td></tr>
+          <tr><td><code>W</code></td><td><b>&or;</b> Or-sign</td><td>&mdash;</td></tr>
+          <tr><td><code>E</code></td><td><b>&cap;</b> Intersection</td><td><b>&epsilon;</b> Epsilon</td></tr>
+          <tr><td><code>R</code></td><td><b>&cup;</b> Union</td><td>&mdash;</td></tr>
+          <tr><td><code>T</code></td><td><b>&sub;</b> Subset</td><td>&mdash;</td></tr>
+          <tr><td><code>Y</code></td><td><b>&sup;</b> Right-Horseshoe</td><td>&mdash;</td></tr>
+          <tr><td><code>U</code></td><td><b>&forall;</b> For-All</td><td>&mdash;</td></tr>
+          <tr><td><code>I</code></td><td><b>&infin;</b> Infinity</td><td>&mdash;</td></tr>
+          <tr><td><code>O</code></td><td><b>&exist;</b> There-Exists</td><td>&mdash;</td></tr>
+          <tr><td><code>P</code></td><td><b>&part;</b> Partial-Delta</td><td><b>&pi;</b> Pi</td></tr>
+          <tr><td><code>A</code></td><td>&mdash;</td><td><b>&alpha;</b> Alpha</td></tr>
+          <tr><td><code>B</code></td><td>&mdash;</td><td><b>&beta;</b> Beta</td></tr>
+          <tr><td><code>D</code></td><td>&mdash;</td><td><b>&delta;</b> Delta</td></tr>
+          <tr><td><code>G</code></td><td><b>&uarr;</b> Up-Arrow</td><td><b>&gamma;</b> Gamma</td></tr>
+          <tr><td><code>H</code></td><td><b>&darr;</b> Down-Arrow</td><td>&mdash;</td></tr>
+          <tr><td><code>J</code></td><td><b>&larr;</b> Left-Arrow</td><td>&mdash;</td></tr>
+          <tr><td><code>K</code></td><td><b>&rarr;</b> Right-Arrow</td><td>&mdash;</td></tr>
+          <tr><td><code>L</code></td><td><b>&harr;</b> Double-Arrow</td><td><b>&lambda;</b> Lambda</td></tr>
+          <tr><td><code>8 / *</code></td><td>&mdash;</td><td><b>&otimes;</b> Circle-X (Tensor)</td></tr>
+          <tr><td><code>- / _</code></td><td><b>&not;</b> Not-sign</td><td>&mdash;</td></tr>
+          <tr><td><code>= / +</code></td><td><b>&ne;</b> Not-Equals</td><td><b>&oplus;</b> Circle-Plus</td></tr>
+          <tr><td><code>` / ~</code></td><td><b>&equiv;</b> Equivalence</td><td>&mdash;</td></tr>
+          <tr><td><code>;</code> / <code>KP*</code></td><td><b>&plusmn;</b> on <code>KP*</code></td><td><b>&plusmn;</b> Plus-Minus (on <code>;</code> &amp; <code>KP*</code>)</td></tr>
+          <tr><td><code>' / "</code></td><td><b>&middot;</b> Center-Dot</td><td>&mdash;</td></tr>
+          <tr><td><code>, / &lt;</code></td><td><b>&le;</b> Less-Or-Equal</td><td>&mdash;</td></tr>
+          <tr><td><code>. / &gt;</code></td><td><b>&ge;</b> Greater-Or-Equal</td><td>&mdash;</td></tr>
+          <tr><td><code>/ / ?</code></td><td><b>&int;</b> Integral</td><td>&mdash;</td></tr>
+          <tr><td><code>Esc</code></td><td><b>&#x25CA;</b> Lozenge (Alt)</td><td><b>&#x25CA;</b> Lozenge</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- COLUMN 3: NON-ANSI PUNCTUATION + QUICK TROUBLESHOOTING -->
+    <div style="display:flex; flex-direction:column; gap:6px;">
+      <div class="card">
+        <h3>Non-ANSI Punctuation &amp; Modifier Rules</h3>
+        <table>
+          <thead><tr><th>Goal</th><th>Press on Host PC</th><th>Underlying Symbolics Key</th></tr></thead>
+          <tbody>
+            <tr><td><code>(</code> / <code>)</code></td><td><code>Shift+9</code>/<code>0</code> or unshifted <code>[</code>/<code>]</code></td><td><code>9/(</code>, <code>0/)</code>, <code>(/[</code>, <code>)/]</code></td></tr>
+            <tr><td><code>[</code> / <code>]</code></td><td><b><code>Shift+[</code> / <code>Shift+]</code></b></td><td><code>(/ [</code> (<code>0076</code>), <code>)/ ]</code> (<code>0066</code>)</td></tr>
+            <tr><td><code>\</code> / <code>{</code></td><td><code>\</code> / <code>Shift+\</code></td><td><code>\/ {</code> (<code>0107</code>)</td></tr>
+            <tr><td><code>|</code> / <code>}</code></td><td><code>&rarr;</code> / <code>Shift+&rarr;</code> (or <code>Ins</code> / <code>KP/</code>)</td><td><code>|/ }</code> (<code>0117</code>)</td></tr>
+            <tr><td><code>:</code></td><td><code>Shift+;</code> or unshifted <code>KP *</code></td><td><code>;/:</code> (<code>0045</code>), ded. <code>:</code> (<code>0100</code>)</td></tr>
+            <tr><td>Erase Left</td><td><code>BackSpace</code></td><td><code>Rubout</code> (<code>0040</code>)</td></tr>
+            <tr><td>Overstrike</td><td><code>Delete</code> or <code>KP .</code></td><td><code>Backspace</code> (<code>0077</code>)</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>ZMacs Quick Keys</h3>
+        <table>
+          <thead><tr><th>Key Sequence</th><th>ZMacs Command</th></tr></thead>
+          <tbody>
+            <tr><td><code>LCtrl+X LCtrl+F</code> / <code>LCtrl+S</code></td><td>Find File / Save File</td></tr>
+            <tr><td><code>LAlt+X</code> / <code>LAlt+.</code></td><td>Extended Command / Edit Definition</td></tr>
+            <tr><td><code>LCtrl+Shift+C</code> / <code>LCtrl+LAlt+X</code></td><td>Compile Defun / Evaluate Defun</td></tr>
+            <tr><td><code>LCtrl+G</code> vs <code>F6</code></td><td>Keyboard Quit vs Top-Level Abort</td></tr>
+            <tr><td><code>Home</code> / <code>KP Enter</code></td><td><code>Line</code> (newline + Lisp auto-indent)</td></tr>
+            <tr><td><code>End</code> (<code>F10</code>) / <code>Help</code> (<code>F8</code>)</td><td>Finish ZMacs minibuffer / Arglist help</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- COMPACT 88-KEY OCTAL MATRIX (000..127) -->
+  <div class="card">
+    <h3>Complete 88-Key Physical Octal Matrix (<code>0o000</code>–<code>0o127</code> &bull; verified 88/88 without Win/PrtSc)</h3>
+    <div class="oct-grid">
+      <div class="oct-cell"><b>000</b><span>Local</span><em>F4</em></div>
+      <div class="oct-cell"><b>001</b><span>CapsLock</span><em>CapsLk</em></div>
+      <div class="oct-cell"><b>002</b><span>L-Hyper</span><em>KP4</em></div>
+      <div class="oct-cell"><b>003</b><span>L-Meta</span><em>LAlt</em></div>
+      <div class="oct-cell"><b>004</b><span>R-Ctrl</span><em>KP9</em></div>
+      <div class="oct-cell"><b>005</b><span>R-Super</span><em>RAlt</em></div>
+      <div class="oct-cell"><b>006</b><span>Scroll</span><em>PgDn</em></div>
+      <div class="oct-cell"><b>007</b><span>ModeLock</span><em>&uarr;/ScrLk</em></div>
+
+      <div class="oct-cell"><b>010</b><span>Select</span><em>F1</em></div>
+      <div class="oct-cell"><b>011</b><span>L-Symbol</span><em>&larr;/KP7</em></div>
+      <div class="oct-cell"><b>012</b><span>L-Super</span><em>KP5</em></div>
+      <div class="oct-cell"><b>013</b><span>L-Ctrl</span><em>LCtrl</em></div>
+      <div class="oct-cell"><b>014</b><span>Space</span><em>Sp/KP0</em></div>
+      <div class="oct-cell"><b>015</b><span>R-Meta</span><em>KP6</em></div>
+      <div class="oct-cell"><b>016</b><span>R-Hyper</span><em>RCtrl</em></div>
+      <div class="oct-cell"><b>017</b><span>End</span><em>End/F10</em></div>
+
+      <div class="oct-cell"><b>020</b><span>Z</span><em>Z</em></div>
+      <div class="oct-cell"><b>021</b><span>C</span><em>C</em></div>
+      <div class="oct-cell"><b>022</b><span>B</span><em>B</em></div>
+      <div class="oct-cell"><b>023</b><span>M</span><em>M</em></div>
+      <div class="oct-cell"><b>024</b><span>. / &gt;</span><em>.</em></div>
+      <div class="oct-cell"><b>025</b><span>R-Shift</span><em>RShift</em></div>
+      <div class="oct-cell"><b>026</b><span>Repeat</span><em>&darr;/KP+</em></div>
+      <div class="oct-cell"><b>027</b><span>Abort</span><em>F6</em></div>
+
+      <div class="oct-cell"><b>030</b><span>L-Shift</span><em>LShift</em></div>
+      <div class="oct-cell"><b>031</b><span>X</span><em>X</em></div>
+      <div class="oct-cell"><b>032</b><span>V</span><em>V</em></div>
+      <div class="oct-cell"><b>033</b><span>N</span><em>N</em></div>
+      <div class="oct-cell"><b>034</b><span>, / &lt;</span><em>,</em></div>
+      <div class="oct-cell"><b>035</b><span>/ / ?</span><em>/</em></div>
+      <div class="oct-cell"><b>036</b><span>R-Symbol</span><em>Menu/KP8</em></div>
+      <div class="oct-cell"><b>037</b><span>Help</span><em>F8</em></div>
+
+      <div class="oct-cell"><b>040</b><span>Rubout</span><em>BkSp</em></div>
+      <div class="oct-cell"><b>041</b><span>S</span><em>S</em></div>
+      <div class="oct-cell"><b>042</b><span>F</span><em>F</em></div>
+      <div class="oct-cell"><b>043</b><span>H</span><em>H</em></div>
+      <div class="oct-cell"><b>044</b><span>K</span><em>K</em></div>
+      <div class="oct-cell"><b>045</b><span>; / :</span><em>;</em></div>
+      <div class="oct-cell"><b>046</b><span>Return</span><em>Enter</em></div>
+      <div class="oct-cell"><b>047</b><span>Complete</span><em>F9</em></div>
+
+      <div class="oct-cell"><b>050</b><span>Network</span><em>F3</em></div>
+      <div class="oct-cell"><b>051</b><span>A</span><em>A</em></div>
+      <div class="oct-cell"><b>052</b><span>D</span><em>D</em></div>
+      <div class="oct-cell"><b>053</b><span>G</span><em>G</em></div>
+      <div class="oct-cell"><b>054</b><span>J</span><em>J</em></div>
+      <div class="oct-cell"><b>055</b><span>L</span><em>L</em></div>
+      <div class="oct-cell"><b>056</b><span>' / "</span><em>'</em></div>
+      <div class="oct-cell"><b>057</b><span>Line</span><em>Home/KPE</em></div>
+
+      <div class="oct-cell"><b>060</b><span>Function</span><em>F2</em></div>
+      <div class="oct-cell"><b>061</b><span>W</span><em>W</em></div>
+      <div class="oct-cell"><b>062</b><span>R</span><em>R</em></div>
+      <div class="oct-cell"><b>063</b><span>Y</span><em>Y</em></div>
+      <div class="oct-cell"><b>064</b><span>I</span><em>I</em></div>
+      <div class="oct-cell"><b>065</b><span>P</span><em>P</em></div>
+      <div class="oct-cell"><b>066</b><span>) / ]</span><em>]</em></div>
+      <div class="oct-cell"><b>067</b><span>Page</span><em>PgUp</em></div>
+
+      <div class="oct-cell"><b>070</b><span>Tab</span><em>Tab</em></div>
+      <div class="oct-cell"><b>071</b><span>Q</span><em>Q</em></div>
+      <div class="oct-cell"><b>072</b><span>E</span><em>E</em></div>
+      <div class="oct-cell"><b>073</b><span>T</span><em>T</em></div>
+      <div class="oct-cell"><b>074</b><span>U</span><em>U</em></div>
+      <div class="oct-cell"><b>075</b><span>O</span><em>O</em></div>
+      <div class="oct-cell"><b>076</b><span>( / [</span><em>[</em></div>
+      <div class="oct-cell"><b>077</b><span>BackSpace</span><em>Del/KP.</em></div>
+
+      <div class="oct-cell"><b>100</b><span>: (ded.)</span><em>KP*</em></div>
+      <div class="oct-cell"><b>101</b><span>2 / @</span><em>2</em></div>
+      <div class="oct-cell"><b>102</b><span>4 / $</span><em>4</em></div>
+      <div class="oct-cell"><b>103</b><span>6 / ^</span><em>6</em></div>
+      <div class="oct-cell"><b>104</b><span>8 / *</span><em>8</em></div>
+      <div class="oct-cell"><b>105</b><span>0 / )</span><em>0</em></div>
+      <div class="oct-cell"><b>106</b><span>= / +</span><em>=</em></div>
+      <div class="oct-cell"><b>107</b><span>\ / {</span><em>\</em></div>
+
+      <div class="oct-cell"><b>110</b><span>1 / !</span><em>1</em></div>
+      <div class="oct-cell"><b>111</b><span>3 / #</span><em>3</em></div>
+      <div class="oct-cell"><b>112</b><span>5 / %</span><em>5</em></div>
+      <div class="oct-cell"><b>113</b><span>7 / &amp;</span><em>7</em></div>
+      <div class="oct-cell"><b>114</b><span>9 / (</span><em>9</em></div>
+      <div class="oct-cell"><b>115</b><span>- / _</span><em>-</em></div>
+      <div class="oct-cell"><b>116</b><span>` / ~</span><em>`</em></div>
+      <div class="oct-cell"><b>117</b><span>| / }</span><em>&rarr;/Ins/KP/</em></div>
+
+      <div class="oct-cell"><b>120</b><span>Escape</span><em>Esc</em></div>
+      <div class="oct-cell"><b>121</b><span>Refresh</span><em>F12</em></div>
+      <div class="oct-cell"><b>122</b><span>Square</span><em>KP1</em></div>
+      <div class="oct-cell"><b>123</b><span>Circle</span><em>KP2</em></div>
+      <div class="oct-cell"><b>124</b><span>Triangle</span><em>KP3</em></div>
+      <div class="oct-cell"><b>125</b><span>Clear-In</span><em>F11/KP-</em></div>
+      <div class="oct-cell"><b>126</b><span>Suspend</span><em>F7</em></div>
+      <div class="oct-cell"><b>127</b><span>Resume</span><em>F5</em></div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>
