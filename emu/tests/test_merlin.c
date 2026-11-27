@@ -2304,6 +2304,413 @@ static void test_scsi_lun_filtering_multidisk_and_detach(void) {
     printf("PASS: test_scsi_lun_filtering_multidisk_and_detach\n");
 }
 
+static void wd_port_write_reg(Wd33c93Scsi *scsi, uint8_t reg, uint8_t val) {
+    scsi_wd33c93_write_port(scsi, MERLIN_SCSI_POLL_WRITE_PMA + reg, val);
+    (void)scsi_wd33c93_read_port(scsi, MERLIN_SCSI_POLL_WRITE_PMA + reg);
+}
+
+static uint8_t wd_port_read_reg(Wd33c93Scsi *scsi, uint8_t reg) {
+    scsi_wd33c93_write_port(scsi, MERLIN_SCSI_POLL_READ_PMA + reg, 0U);
+    return (uint8_t)(scsi_wd33c93_read_port(scsi, MERLIN_SCSI_POLL_READ_PMA + reg) & 0xFFU);
+}
+
+static void wd_port_set_xfer_count(Wd33c93Scsi *scsi, uint32_t count) {
+    wd_port_write_reg(scsi, 0x12U, (uint8_t)((count >> 16) & 0xFFU));
+    wd_port_write_reg(scsi, 0x13U, (uint8_t)((count >> 8) & 0xFFU));
+    wd_port_write_reg(scsi, 0x14U, (uint8_t)(count & 0xFFU));
+}
+
+static uint32_t wd_port_get_xfer_count(Wd33c93Scsi *scsi) {
+    uint32_t b2 = wd_port_read_reg(scsi, 0x12U);
+    uint32_t b1 = wd_port_read_reg(scsi, 0x13U);
+    uint32_t b0 = wd_port_read_reg(scsi, 0x14U);
+    return (b2 << 16) | (b1 << 8) | b0;
+}
+
+static void wd_port_write_cdb6(Wd33c93Scsi *scsi, const uint8_t cdb[6]) {
+    for (uint8_t i = 0U; i < 6U; i++) {
+        wd_port_write_reg(scsi, (uint8_t)(0x03U + i), cdb[i]);
+    }
+    for (uint8_t i = 6U; i < 12U; i++) {
+        wd_port_write_reg(scsi, (uint8_t)(0x03U + i), 0U);
+    }
+}
+
+static void wd_port_write_cdb10(Wd33c93Scsi *scsi, const uint8_t cdb[10]) {
+    for (uint8_t i = 0U; i < 10U; i++) {
+        wd_port_write_reg(scsi, (uint8_t)(0x03U + i), cdb[i]);
+    }
+    wd_port_write_reg(scsi, 0x0DU, 0U);
+    wd_port_write_reg(scsi, 0x0EU, 0U);
+}
+
+static void wd_fill_sram_bytes(IvoryWord *io_sram, uint32_t word_base,
+                               const uint8_t *src, uint32_t nbytes) {
+    for (uint32_t off = 0U; off < nbytes; off += 4U) {
+        uint32_t packed = 0U;
+        for (uint32_t lane = 0U; lane < 4U && (off + lane) < nbytes; lane++) {
+            packed |= ((uint32_t)src[off + lane]) << (lane * 8U);
+        }
+        io_sram[word_base + (off >> 2)] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, packed);
+    }
+}
+
+static void wd_verify_sram_bytes(const IvoryWord *io_sram, uint32_t word_base,
+                                 const uint8_t *expected, uint32_t nbytes) {
+    for (uint32_t off = 0U; off < nbytes; off += 4U) {
+        IvoryWord sw = io_sram[word_base + (off >> 2)];
+        assert(sw.q.data_type == DTP_FIXNUM);
+        for (uint32_t lane = 0U; lane < 4U && (off + lane) < nbytes; lane++) {
+            uint8_t got = (uint8_t)((sw.q.pointer >> (lane * 8U)) & 0xFFU);
+            assert(got == expected[off + lane]);
+        }
+    }
+}
+
+static void write_simh_tap_u32(FILE *fp, uint32_t val) {
+    uint8_t le[4];
+    le[0] = (uint8_t)(val & 0xFFU);
+    le[1] = (uint8_t)((val >> 8) & 0xFFU);
+    le[2] = (uint8_t)((val >> 16) & 0xFFU);
+    le[3] = (uint8_t)((val >> 24) & 0xFFU);
+    assert(fwrite(le, 1U, 4U, fp) == 4U);
+}
+
+static void write_simh_tap_record(FILE *fp, const uint8_t *data, uint32_t len) {
+    write_simh_tap_u32(fp, len);
+    if (len > 0U) {
+        assert(fwrite(data, 1U, len, fp) == len);
+        if ((len & 1U) != 0U) {
+            uint8_t pad = 0U;
+            assert(fwrite(&pad, 1U, 1U, fp) == 1U);
+        }
+    }
+    write_simh_tap_u32(fp, len);
+}
+
+static void wd_dma_begin_chunk(Wd33c93Scsi *scsi, uint32_t ctrl_val) {
+    scsi_wd33c93_write_port(scsi, MERLIN_SCSI_CTRL_PMA, 0xB7U);
+    scsi_wd33c93_write_port(scsi, MERLIN_SCSI_DMA_COUNTER_PMA, 0U);
+    scsi_wd33c93_write_port(scsi, MERLIN_SCSI_CTRL_PMA, ctrl_val);
+}
+
+static void wd_dma_expect_disconnect(Wd33c93Scsi *scsi, IvoryWord *io_sram) {
+    assert(scsi->pending_disconnect == true);
+    scsi_wd33c93_write_port(scsi, MERLIN_SCSI_CTRL_PMA, 0xB7U);
+    scsi_wd33c93_service_dma(scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(scsi->pending_disconnect == false);
+    assert((wd_port_read_reg(scsi, 0x1FU) & 0x80U) != 0U);
+    assert(wd_port_read_reg(scsi, 0x17U) == 0x85U);
+}
+
+static void wd_dma_read_10_multichunk(Wd33c93Scsi *scsi, IvoryWord *io_sram,
+                                      uint8_t target_id, uint32_t lba, uint16_t blocks,
+                                      const uint32_t *chunks, uint32_t num_chunks,
+                                      const uint8_t *expected) {
+    uint32_t done = 0U;
+    for (uint32_t c = 0U; c < num_chunks; c++) {
+        uint32_t chunk = chunks[c];
+        memset(&io_sram[0x5000U], 0, MERLIN_SCSI_IO_BUF_WORDS * sizeof(IvoryWord));
+        wd_dma_begin_chunk(scsi, 0x37U);
+        wd_port_set_xfer_count(scsi, chunk);
+
+        if (c == 0U) {
+            uint8_t cdb[10] = {
+                0x28U, 0x00U,
+                (uint8_t)((lba >> 24) & 0xFFU),
+                (uint8_t)((lba >> 16) & 0xFFU),
+                (uint8_t)((lba >> 8) & 0xFFU),
+                (uint8_t)(lba & 0xFFU),
+                0x00U,
+                (uint8_t)((blocks >> 8) & 0xFFU),
+                (uint8_t)(blocks & 0xFFU),
+                0x00U
+            };
+            wd_port_write_reg(scsi, 0x15U, (uint8_t)(0x40U | (target_id & 0x07U)));
+            wd_port_write_reg(scsi, 0x0FU, 0x00U);
+            wd_port_write_reg(scsi, 0x10U, 0x00U);
+            wd_port_write_cdb10(scsi, cdb);
+            wd_port_write_reg(scsi, 0x18U, 0x08U); /* SELECT_ATN_AND_XFER */
+        } else {
+            /* Mimic Genera's scsi-transfer-reconnect: low 3 bits of DEST_ID zeroed */
+            wd_port_write_reg(scsi, 0x15U, 0x40U);
+            wd_port_write_reg(scsi, 0x10U, 0x45U);
+            wd_port_write_reg(scsi, 0x18U, 0x09U); /* SELECT_NO_ATN_AND_XFER */
+        }
+
+        assert(scsi->dma_pending == true);
+        scsi_wd33c93_service_dma(scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+        assert(scsi->dma_pending == false);
+        assert((wd_port_read_reg(scsi, 0x1FU) & 0x80U) != 0U);
+
+        if ((c + 1U) < num_chunks) {
+            assert(wd_port_read_reg(scsi, 0x17U) == 0x19U); /* WD_STAT_PAUSED_DATA_IN */
+            assert(wd_port_read_reg(scsi, 0x10U) == 0x45U);
+            assert(wd_port_get_xfer_count(scsi) == 0U);
+            assert(scsi->pending_disconnect == false);
+        } else {
+            assert(wd_port_read_reg(scsi, 0x17U) == 0x16U); /* WD_STAT_SELECT_XFER_OK */
+            assert(wd_port_read_reg(scsi, 0x10U) == 0x60U);
+            assert(wd_port_read_reg(scsi, 0x0FU) == 0x00U);
+            assert(wd_port_get_xfer_count(scsi) == 0U);
+            wd_dma_expect_disconnect(scsi, io_sram);
+        }
+
+        wd_verify_sram_bytes(io_sram, 0x5000U, expected + done, chunk);
+        done += chunk;
+    }
+}
+
+static void test_scsi_multichunk_dma(void) {
+    const char *cd_path   = "/tmp/test_merlin_cd64k.iso";
+    const char *disk_path = "/tmp/test_merlin_disk96k.img";
+    const char *tap_path  = "/tmp/test_merlin_tape64k.tap";
+    remove(cd_path);
+    remove(disk_path);
+    remove(tap_path);
+
+    IvoryWord *io_sram = (IvoryWord *)calloc(MERLIN_IO_SRAM_WORDS, sizeof(IvoryWord));
+    assert(io_sram != NULL);
+
+    MerlinBoard board;
+    merlin_init(&board, true);
+    board.io_sram = io_sram;
+    Wd33c93Scsi *scsi = &board.scsi;
+
+    /* Configure Merlin 32 KiB SCSI DMA ring (start=5, wrap=7 -> 0x5000..0x6FFF) and DMA mode */
+    scsi_wd33c93_write_port(scsi, MERLIN_SCSI_START_WRAP_PMA, 0x3DU);
+    wd_port_write_reg(scsi, 0x01U, 0x85U);
+
+    /*
+     * 1. 64 KiB CD-ROM READ_10 (32 x 2048 B = 65,536 bytes on target 4, 2 x 32,768 B chunks)
+     */
+    const uint32_t cd_bytes = 32U * 2048U;
+    uint8_t *cd_truth = (uint8_t *)malloc(cd_bytes);
+    assert(cd_truth != NULL);
+    for (uint32_t s = 0U; s < 32U; s++) {
+        for (uint32_t i = 0U; i < 2048U; i++) {
+            cd_truth[s * 2048U + i] =
+                (uint8_t)(((s + 1U) * 73U + (i * 13U) + (i >> 8)) & 0xFFU);
+        }
+    }
+    FILE *cdfp = fopen(cd_path, "wb");
+    assert(cdfp != NULL);
+    assert(fwrite(cd_truth, 1U, cd_bytes, cdfp) == cd_bytes);
+    fclose(cdfp);
+
+    assert(scsi_wd33c93_attach_cdrom(scsi, 4U, cd_path) == IVORY_OK);
+    static const uint32_t cd_chunks[2] = { 32768U, 32768U };
+    wd_dma_read_10_multichunk(scsi, io_sram, 4U, 0U, 32U, cd_chunks, 2U, cd_truth);
+
+    /*
+     * 2. 96 KiB Disk READ_10 (75 x 1280 B = 96,000 bytes on target 1 across 3 chunks:
+     *    32,768 + 32,768 + 30,464)
+     */
+    const uint32_t disk_sectors = 80U;
+    const uint32_t disk_total_bytes = disk_sectors * 1280U;
+    uint8_t *disk_truth = (uint8_t *)malloc(disk_total_bytes);
+    assert(disk_truth != NULL);
+    for (uint32_t s = 0U; s < disk_sectors; s++) {
+        for (uint32_t i = 0U; i < 1280U; i++) {
+            disk_truth[s * 1280U + i] =
+                (uint8_t)(((s + 3U) * 41U + (i * 7U) + (i >> 7)) & 0xFFU);
+        }
+    }
+    FILE *dfp = fopen(disk_path, "wb");
+    assert(dfp != NULL);
+    assert(fwrite(disk_truth, 1U, disk_total_bytes, dfp) == disk_total_bytes);
+    fclose(dfp);
+
+    assert(scsi_wd33c93_attach_disk(scsi, 1U, disk_path, false) == IVORY_OK);
+    static const uint32_t disk_read_chunks[3] = { 32768U, 32768U, 30464U };
+    wd_dma_read_10_multichunk(scsi, io_sram, 1U, 2U, 75U, disk_read_chunks, 3U,
+                              disk_truth + (2U * 1280U));
+
+    /*
+     * 3. 64 KiB Disk WRITE_10 (50 x 1280 B = 64,000 bytes on target 1 across 2 chunks:
+     *    32,768 + 31,232, with DEST_ID = 0x00 on chunk 2 reconnect) + READ_10 verify
+     */
+    const uint32_t write_bytes = 50U * 1280U;
+    uint8_t *write_truth = (uint8_t *)malloc(write_bytes);
+    assert(write_truth != NULL);
+    for (uint32_t s = 0U; s < 50U; s++) {
+        for (uint32_t i = 0U; i < 1280U; i++) {
+            write_truth[s * 1280U + i] =
+                (uint8_t)((((s + 11U) * 59U) + (i * 3U)) ^ 0xA5U);
+        }
+    }
+
+    /* Write chunk 1 (32,768 B) */
+    wd_fill_sram_bytes(io_sram, 0x5000U, write_truth, 32768U);
+    wd_dma_begin_chunk(scsi, 0x77U); /* DMA_DISABLE=0, DMA_TRANSMIT=1 */
+    wd_port_set_xfer_count(scsi, 32768U);
+    {
+        static const uint8_t write_cdb[10] = {
+            0x2AU, 0x00U,
+            0x00U, 0x00U, 0x00U, 0x04U, /* LBA 4 */
+            0x00U,
+            0x00U, 50U,                 /* 50 blocks = 64,000 bytes */
+            0x00U
+        };
+        wd_port_write_reg(scsi, 0x15U, 0x01U); /* Target 1, Data-Out */
+        wd_port_write_reg(scsi, 0x0FU, 0x00U);
+        wd_port_write_reg(scsi, 0x10U, 0x00U);
+        wd_port_write_cdb10(scsi, write_cdb);
+        wd_port_write_reg(scsi, 0x18U, 0x08U); /* SELECT_ATN_AND_XFER */
+    }
+    assert(scsi->dma_pending == true);
+    scsi_wd33c93_service_dma(scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(scsi->dma_pending == false);
+    assert((wd_port_read_reg(scsi, 0x1FU) & 0x80U) != 0U);
+    assert(wd_port_read_reg(scsi, 0x17U) == 0x18U); /* WD_STAT_PAUSED_DATA_OUT */
+    assert(wd_port_read_reg(scsi, 0x10U) == 0x45U);
+    assert(wd_port_get_xfer_count(scsi) == 0U);
+    assert(scsi->pending_disconnect == false);
+
+    /* Write chunk 2 (31,232 B) with DEST_ID = 0x00 */
+    memset(&io_sram[0x5000U], 0, MERLIN_SCSI_IO_BUF_WORDS * sizeof(IvoryWord));
+    wd_fill_sram_bytes(io_sram, 0x5000U, write_truth + 32768U, 31232U);
+    wd_dma_begin_chunk(scsi, 0x77U);
+    wd_port_set_xfer_count(scsi, 31232U);
+    wd_port_write_reg(scsi, 0x15U, 0x00U); /* low 3 bits zeroed on reconnect */
+    wd_port_write_reg(scsi, 0x10U, 0x45U);
+    wd_port_write_reg(scsi, 0x18U, 0x09U); /* SELECT_NO_ATN_AND_XFER */
+    assert(scsi->dma_pending == true);
+    scsi_wd33c93_service_dma(scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(scsi->dma_pending == false);
+    assert((wd_port_read_reg(scsi, 0x1FU) & 0x80U) != 0U);
+    assert(wd_port_read_reg(scsi, 0x17U) == 0x16U);
+    assert(wd_port_read_reg(scsi, 0x10U) == 0x60U);
+    assert(wd_port_read_reg(scsi, 0x0FU) == 0x00U);
+    assert(wd_port_get_xfer_count(scsi) == 0U);
+    wd_dma_expect_disconnect(scsi, io_sram);
+
+    /* Read back all 64,000 bytes via 2-chunk DMA READ_10 to verify persistence */
+    static const uint32_t disk_verify_chunks[2] = { 32768U, 31232U };
+    wd_dma_read_10_multichunk(scsi, io_sram, 1U, 4U, 50U, disk_verify_chunks, 2U, write_truth);
+
+    /*
+     * 4. 64 KiB Variable-Length Tape READ_6 (65,536-byte SIMH .tap record in
+     *    2 x 32,768-byte DMA chunks) + short-record xfer_count residual check
+     */
+    const uint32_t tape_rec0_len = 65536U;
+    const uint32_t tape_rec1_len = 1024U;
+    uint8_t *tape_rec0 = (uint8_t *)malloc(tape_rec0_len);
+    uint8_t *tape_rec1 = (uint8_t *)malloc(tape_rec1_len);
+    assert(tape_rec0 != NULL && tape_rec1 != NULL);
+    for (uint32_t i = 0U; i < tape_rec0_len; i++) {
+        tape_rec0[i] = (uint8_t)(((i * 17U) + (i >> 9) + 0x2DU) & 0xFFU);
+    }
+    for (uint32_t i = 0U; i < tape_rec1_len; i++) {
+        tape_rec1[i] = (uint8_t)(((i * 9U) ^ 0x6BU) & 0xFFU);
+    }
+    FILE *tfp = fopen(tap_path, "wb");
+    assert(tfp != NULL);
+    write_simh_tap_record(tfp, tape_rec0, tape_rec0_len);
+    write_simh_tap_record(tfp, tape_rec1, tape_rec1_len);
+    write_simh_tap_u32(tfp, 0x00000000U); /* Filemark */
+    write_simh_tap_u32(tfp, 0xFFFFFFFFU); /* EOM */
+    fclose(tfp);
+
+    assert(scsi_wd33c93_attach_tape(scsi, 5U, tap_path, false) == IVORY_OK);
+
+    /* Chunk 1 of 65,536-byte variable-length tape READ_6 */
+    memset(&io_sram[0x5000U], 0, MERLIN_SCSI_IO_BUF_WORDS * sizeof(IvoryWord));
+    wd_dma_begin_chunk(scsi, 0x37U);
+    wd_port_set_xfer_count(scsi, 32768U);
+    {
+        static const uint8_t tap_cdb6[6] = {
+            0x08U, /* READ_6 */
+            0x00U, /* FIXED=0 (variable-length) */
+            0x01U, 0x00U, 0x00U, /* 65,536 bytes */
+            0x00U
+        };
+        wd_port_write_reg(scsi, 0x15U, 0x45U); /* Target 5, Data-In */
+        wd_port_write_reg(scsi, 0x0FU, 0x00U);
+        wd_port_write_reg(scsi, 0x10U, 0x00U);
+        wd_port_write_cdb6(scsi, tap_cdb6);
+        wd_port_write_reg(scsi, 0x18U, 0x08U); /* SELECT_ATN_AND_XFER */
+    }
+    assert(scsi->dma_pending == true);
+    scsi_wd33c93_service_dma(scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(scsi->dma_pending == false);
+    assert((wd_port_read_reg(scsi, 0x1FU) & 0x80U) != 0U);
+    assert(wd_port_read_reg(scsi, 0x17U) == 0x19U);
+    assert(wd_port_read_reg(scsi, 0x10U) == 0x45U);
+    assert(wd_port_get_xfer_count(scsi) == 0U);
+    assert(scsi->pending_disconnect == false);
+    wd_verify_sram_bytes(io_sram, 0x5000U, tape_rec0, 32768U);
+
+    /* Chunk 2 of 65,536-byte variable-length tape READ_6 */
+    memset(&io_sram[0x5000U], 0, MERLIN_SCSI_IO_BUF_WORDS * sizeof(IvoryWord));
+    wd_dma_begin_chunk(scsi, 0x37U);
+    wd_port_set_xfer_count(scsi, 32768U);
+    wd_port_write_reg(scsi, 0x15U, 0x40U); /* low 3 bits zeroed on reconnect */
+    wd_port_write_reg(scsi, 0x10U, 0x45U);
+    wd_port_write_reg(scsi, 0x18U, 0x09U); /* SELECT_NO_ATN_AND_XFER */
+    assert(scsi->dma_pending == true);
+    scsi_wd33c93_service_dma(scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(scsi->dma_pending == false);
+    assert((wd_port_read_reg(scsi, 0x1FU) & 0x80U) != 0U);
+    assert(wd_port_read_reg(scsi, 0x17U) == 0x16U);
+    assert(wd_port_read_reg(scsi, 0x10U) == 0x60U);
+    assert(wd_port_read_reg(scsi, 0x0FU) == 0x00U);
+    assert(wd_port_get_xfer_count(scsi) == 0U);
+    wd_dma_expect_disconnect(scsi, io_sram);
+    wd_verify_sram_bytes(io_sram, 0x5000U, tape_rec0 + 32768U, 32768U);
+
+    /* Short-record variable-length tape READ_6: request 4096 B, record is 1024 B -> residual 3072 */
+    memset(&io_sram[0x5000U], 0, MERLIN_SCSI_IO_BUF_WORDS * sizeof(IvoryWord));
+    wd_dma_begin_chunk(scsi, 0x37U);
+    wd_port_set_xfer_count(scsi, 4096U);
+    {
+        static const uint8_t short_cdb6[6] = {
+            0x08U, /* READ_6 */
+            0x00U, /* FIXED=0 */
+            0x00U, 0x10U, 0x00U, /* 4096 bytes requested */
+            0x00U
+        };
+        wd_port_write_reg(scsi, 0x15U, 0x45U);
+        wd_port_write_reg(scsi, 0x0FU, 0x00U);
+        wd_port_write_reg(scsi, 0x10U, 0x00U);
+        wd_port_write_cdb6(scsi, short_cdb6);
+        wd_port_write_reg(scsi, 0x18U, 0x08U);
+    }
+    assert(scsi->dma_pending == true);
+    scsi_wd33c93_service_dma(scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(scsi->dma_pending == false);
+    assert((wd_port_read_reg(scsi, 0x1FU) & 0x80U) != 0U);
+    assert(wd_port_read_reg(scsi, 0x17U) == 0x16U);
+    assert(wd_port_read_reg(scsi, 0x10U) == 0x60U);
+    assert(wd_port_read_reg(scsi, 0x0FU) == 0x02U); /* CHECK_CONDITION (ILI) */
+    assert(wd_port_get_xfer_count(scsi) == (4096U - tape_rec1_len));
+    wd_dma_expect_disconnect(scsi, io_sram);
+    wd_verify_sram_bytes(io_sram, 0x5000U, tape_rec1, tape_rec1_len);
+
+    /* Confirm extended sense ILI=1 and residual=3072 */
+    {
+        uint8_t sense[18];
+        wd_issue_sense(&board, 5U, sense);
+        assert(sense[0] == 0xF0U);
+        assert(sense[2] == 0x20U);
+        uint32_t info = ((uint32_t)sense[3] << 24) | ((uint32_t)sense[4] << 16) |
+                        ((uint32_t)sense[5] << 8)  | (uint32_t)sense[6];
+        assert(info == (4096U - tape_rec1_len));
+    }
+
+    free(tape_rec1);
+    free(tape_rec0);
+    free(write_truth);
+    free(disk_truth);
+    free(cd_truth);
+    free(io_sram);
+    scsi_wd33c93_detach_all(scsi);
+    remove(tap_path);
+    remove(disk_path);
+    remove(cd_path);
+    printf("PASS: test_scsi_multichunk_dma\n");
+}
+
 int main(void) {
     test_nvram_and_tod();
     test_timers_and_irq_aggregation();
@@ -2315,6 +2722,7 @@ int main(void) {
     test_merlin_cache_control();
     test_dma_fastpath_irq_cache_and_idle_helpers();
     test_scsi_lun_filtering_multidisk_and_detach();
+    test_scsi_multichunk_dma();
     printf("ALL MERLIN TESTS PASSED\n");
     return 0;
 }
