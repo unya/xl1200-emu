@@ -1,6 +1,10 @@
 CC ?= gcc
-CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC -Iinclude
-CORE_CFLAGS := -std=c11 -Wall -Wextra -Werror -O3 -g -fPIC -fvisibility=hidden -flto=auto -ffat-lto-objects -Iinclude
+SHELL_OPT_FLAGS ?= -O2
+# Allow -march=native/-mtune=native inside Nix devShells (otherwise cc-wrapper strips them)
+export NIX_ENFORCE_NO_NATIVE := 0
+CORE_OPT_FLAGS ?= -O3 -march=native -mtune=native -funroll-loops
+CFLAGS := -std=c11 -Wall -Wextra -Werror $(SHELL_OPT_FLAGS) -g -fPIC -Iinclude
+CORE_CFLAGS := -std=c11 -Wall -Wextra -Werror $(CORE_OPT_FLAGS) -g -fPIC -fvisibility=hidden -flto=auto -ffat-lto-objects -Iinclude
 LDFLAGS := -lm -pthread
 
 SDL3_CFLAGS := $(shell pkg-config --cflags sdl3 2>/dev/null)
@@ -82,7 +86,7 @@ core: $(CORE_SO)
 all: $(CORE_SO) $(TARGET) $(CONVERT_TARGET)
 
 $(CORE_SO): $(CORE_OBJS) | $(BUILD_DIR)
-	$(CC) -shared -O3 -g -flto=auto -o $@ $^ -lm
+	$(CC) -shared $(CORE_OPT_FLAGS) -g -flto=auto -o $@ $^ -lm
 
 $(TARGET): $(SHELL_OBJS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(SHELL_OBJS) -ldl $(LDFLAGS)

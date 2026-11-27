@@ -13,6 +13,7 @@
 
 #include "ivory_emu.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -292,12 +293,57 @@ static bool overlay_write_block(ScsiDiskTarget *t, uint64_t lba, const uint8_t *
     return true;
 }
 
+static bool fd_pread_all(int fd, uint8_t *dst, size_t len, uint64_t off) {
+    if (fd < 0) {
+        return false;
+    }
+    size_t done = 0U;
+    while (done < len) {
+        ssize_t n = pread(fd, dst + done, len - done, (off_t)(off + done));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        done += (size_t)n;
+    }
+    return true;
+}
+
+static bool fd_pwrite_all(int fd, const uint8_t *src, size_t len, uint64_t off) {
+    if (fd < 0) {
+        return false;
+    }
+    size_t done = 0U;
+    while (done < len) {
+        ssize_t n = pwrite(fd, src + done, len - done, (off_t)(off + done));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        done += (size_t)n;
+    }
+    return true;
+}
+
 static bool target_read_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_bytes,
                               uint32_t blk_sz, uint8_t *dst) {
+    if (t == NULL || t->fp == NULL) {
+        return false;
+    }
+    int fd = fileno(t->fp);
     if (!t->overlay_enabled) {
         uint64_t byte_off = lba * (uint64_t)blk_sz;
-        return (fseek(t->fp, (long)byte_off, SEEK_SET) == 0) &&
-               (fread(dst, 1U, total_bytes, t->fp) == total_bytes);
+        return fd_pread_all(fd, dst, (size_t)total_bytes, byte_off);
     }
 
     uint32_t done = 0U;
@@ -312,8 +358,7 @@ static bool target_read_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_by
             memcpy(dst + done, e->data, chunk);
         } else {
             uint64_t byte_off = cur_lba * (uint64_t)blk_sz;
-            if (fseek(t->fp, (long)byte_off, SEEK_SET) != 0 ||
-                fread(dst + done, 1U, chunk, t->fp) != chunk) {
+            if (!fd_pread_all(fd, dst + done, (size_t)chunk, byte_off)) {
                 return false;
             }
         }
@@ -325,14 +370,12 @@ static bool target_read_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_by
 
 static bool target_write_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_bytes,
                                uint32_t blk_sz, const uint8_t *src) {
+    if (t == NULL || t->fp == NULL) {
+        return false;
+    }
     if (!t->overlay_enabled) {
         uint64_t byte_off = lba * (uint64_t)blk_sz;
-        if (fseek(t->fp, (long)byte_off, SEEK_SET) != 0 ||
-            fwrite(src, 1U, total_bytes, t->fp) != total_bytes) {
-            return false;
-        }
-        fflush(t->fp);
-        return true;
+        return fd_pwrite_all(fileno(t->fp), src, (size_t)total_bytes, byte_off);
     }
 
     uint32_t done = 0U;
@@ -2156,12 +2199,42 @@ void scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint32_t io
                              : 0U;
         uint32_t xfer_req = wd_get_xfer_count(scsi);
         uint32_t chunk = (xfer_req > 0U && xfer_req < avail) ? xfer_req : avail;
+        const uint8_t *src = &scsi->fifo[scsi->fifo_pos];
         uint32_t off = 0U;
+        uint32_t full_bytes = chunk & ~UINT32_C(3);
 
-        while (off < chunk) {
+        while (off < full_bytes) {
+            uint32_t words_rem = (full_bytes - off) >> 2;
+            uint32_t seg_words = (wrap_seg != start_seg && ((idx >> 12) & 0x07U) == wrap_seg)
+                                     ? 1U
+                                     : (4096U - (idx & 0x0FFFU));
+            uint32_t run = (words_rem < seg_words) ? words_rem : seg_words;
+            if (idx < io_sram_words) {
+                uint32_t avail_sram = io_sram_words - idx;
+                if (run > avail_sram) {
+                    run = avail_sram;
+                }
+                const uint8_t *p = src + off;
+                IvoryWord *dst_w = &io_sram[idx];
+                for (uint32_t k = 0U; k < run; k++) {
+                    uint32_t w = (uint32_t)p[0] |
+                                 ((uint32_t)p[1] << 8) |
+                                 ((uint32_t)p[2] << 16) |
+                                 ((uint32_t)p[3] << 24);
+                    dst_w[k] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, w);
+                    p += 4;
+                }
+            }
+            off += run << 2;
+            idx = (idx + run) & 0x7FFFU;
+            if (wrap_seg != start_seg && ((idx >> 12) & 0x07U) == wrap_seg) {
+                idx = start_seg << 12;
+            }
+        }
+        if (off < chunk) {
             uint32_t w = 0U;
-            for (uint32_t lane = 0U; lane < 4U && (off + lane) < chunk; lane++) {
-                w |= ((uint32_t)scsi->fifo[scsi->fifo_pos + off + lane]) << (lane * 8U);
+            for (uint32_t lane = 0U; (off + lane) < chunk; lane++) {
+                w |= ((uint32_t)src[off + lane]) << (lane * 8U);
             }
             if (idx < io_sram_words) {
                 io_sram[idx] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, w);
@@ -2170,7 +2243,6 @@ void scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint32_t io
             if (wrap_seg != start_seg && ((idx >> 12) & 0x07U) == wrap_seg) {
                 idx = start_seg << 12;
             }
-            off += 4U;
         }
 
         scsi->dma_counter = idx;
@@ -2231,18 +2303,49 @@ void scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint32_t io
         uint32_t xfer_req = wd_get_xfer_count(scsi);
         uint32_t chunk = (xfer_req > 0U && xfer_req < rem) ? xfer_req : rem;
         uint32_t dst_base = scsi->fifo_len;
+        uint8_t *dst = &scsi->fifo[dst_base];
         uint32_t off = 0U;
+        uint32_t full_bytes = chunk & ~UINT32_C(3);
 
-        while (off < chunk) {
+        while (off < full_bytes) {
+            uint32_t words_rem = (full_bytes - off) >> 2;
+            uint32_t seg_words = (wrap_seg != start_seg && ((idx >> 12) & 0x07U) == wrap_seg)
+                                     ? 1U
+                                     : (4096U - (idx & 0x0FFFU));
+            uint32_t run = (words_rem < seg_words) ? words_rem : seg_words;
+            if (idx < io_sram_words) {
+                uint32_t avail_sram = io_sram_words - idx;
+                if (run > avail_sram) {
+                    run = avail_sram;
+                }
+                const IvoryWord *src_w = &io_sram[idx];
+                uint8_t *p = dst + off;
+                for (uint32_t k = 0U; k < run; k++) {
+                    uint32_t w = src_w[k].q.pointer;
+                    p[0] = (uint8_t)(w & 0xFFU);
+                    p[1] = (uint8_t)((w >> 8) & 0xFFU);
+                    p[2] = (uint8_t)((w >> 16) & 0xFFU);
+                    p[3] = (uint8_t)((w >> 24) & 0xFFU);
+                    p += 4;
+                }
+            } else {
+                memset(dst + off, 0, (size_t)run << 2);
+            }
+            off += run << 2;
+            idx = (idx + run) & 0x7FFFU;
+            if (wrap_seg != start_seg && ((idx >> 12) & 0x07U) == wrap_seg) {
+                idx = start_seg << 12;
+            }
+        }
+        if (off < chunk) {
             uint32_t w = (idx < io_sram_words) ? io_sram[idx].q.pointer : 0U;
-            for (uint32_t lane = 0U; lane < 4U && (off + lane) < chunk; lane++) {
-                scsi->fifo[dst_base + off + lane] = (uint8_t)((w >> (lane * 8U)) & 0xFFU);
+            for (uint32_t lane = 0U; (off + lane) < chunk; lane++) {
+                dst[off + lane] = (uint8_t)((w >> (lane * 8U)) & 0xFFU);
             }
             idx = (idx + 1U) & 0x7FFFU;
             if (wrap_seg != start_seg && ((idx >> 12) & 0x07U) == wrap_seg) {
                 idx = start_seg << 12;
             }
-            off += 4U;
         }
 
         scsi->dma_counter = idx;

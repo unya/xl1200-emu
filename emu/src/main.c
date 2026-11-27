@@ -1928,19 +1928,18 @@ static void *emu_thread_main(void *arg) {
             continue;
         }
 
-        /* Snapshot hardware activity counters prior to slice */
+        /* Snapshot hardware activity counters and CPU locality registers prior to slice */
         uint64_t prev_scsi = board->scsi.activity_count;
         uint64_t prev_tx = board->eth.tx_packets;
         uint64_t prev_rx = board->eth.rx_packets;
         uint64_t prev_ser = board->console.serial_rx_count[0] + board->console.serial_tx_count[0];
         uint64_t prev_vram_wr = board->vram_write_count;
+        uint64_t prev_mmio = board->mmio_activity_count;
+        uint32_t prev_fp = (uint32_t)cpu->fp.q.pointer;
+        uint32_t prev_lp = (uint32_t)cpu->lp.q.pointer;
+        uint32_t prev_pc = (uint32_t)cpu->pc.q.pointer;
 
-        bool idle_probe = (idle_streak > 0U || idle_cooldown > 0U) ||
-                          (dbg->realtime_clock &&
-                           dbg->idle_yield_enabled &&
-                           board->run_light_seen_active &&
-                           ((board->leds & UINT32_C(0x02)) == 0U) &&
-                           (cpu->cr.bits.trap_mode <= IVORY_TRAP_MODE_EXTRA_STACK));
+        bool idle_probe = (idle_streak >= 3U || idle_cooldown > 0U);
         uint64_t slice = idle_probe ? MAIN_IDLE_PROBE_SLICE : MAIN_CONTINUOUS_SLICE;
         if (rt->ckpts && rt->ckpts->auto_interval > 0U &&
             rt->ckpts->next_auto_instr > cpu->instr_count) {
@@ -2022,7 +2021,13 @@ static void *emu_thread_main(void *arg) {
             break;
         }
 
-        /* Hardware-only idle yield check (strictly hardware LEDs/IRQs/I/O counters, zero RAM peeking) */
+        uint32_t cur_fp = (uint32_t)cpu->fp.q.pointer;
+        uint32_t cur_lp = (uint32_t)cpu->lp.q.pointer;
+        uint32_t cur_pc = (uint32_t)cpu->pc.q.pointer;
+        uint32_t pc_delta = (cur_pc >= prev_pc) ? (cur_pc - prev_pc) : (prev_pc - cur_pc);
+        bool cpu_in_tight_loop = (cur_fp == prev_fp) && (cur_lp == prev_lp) && (pc_delta <= 64U);
+
+        /* Hardware-only idle yield check (strictly CPU locality + IRQs/I/O counters, zero RAM peeking) */
         bool slice_idle =
             dbg->realtime_clock &&
             dbg->idle_yield_enabled &&
@@ -2031,8 +2036,9 @@ static void *emu_thread_main(void *arg) {
             !dbg->paused &&
             (cpu->cr.bits.trap_mode <= IVORY_TRAP_MODE_EXTRA_STACK) &&
             board->run_light_seen_active &&
-            ((board->leds & UINT32_C(0x02)) == 0U) &&
+            cpu_in_tight_loop &&
             (board->irq_active_cached == 0U) &&
+            (board->mmio_activity_count == prev_mmio) &&
             (board->scsi.activity_count == prev_scsi) &&
             (board->eth.tx_packets == prev_tx) &&
             (board->eth.rx_packets == prev_rx) &&
@@ -2043,7 +2049,7 @@ static void *emu_thread_main(void *arg) {
 
         if (slice_idle) {
             idle_streak++;
-            if (idle_streak >= 2U || (idle_cooldown > 0U && idle_streak >= 1U)) {
+            if (idle_streak >= 3U || (idle_cooldown > 0U && idle_streak >= 2U)) {
                 uint64_t wait_us = api->merlin_us_until_next_timer_irq(board);
                 if (wait_us > MAIN_IDLE_YIELD_MAX_US) {
                     wait_us = MAIN_IDLE_YIELD_MAX_US;
@@ -2065,12 +2071,16 @@ static void *emu_thread_main(void *arg) {
             }
         } else {
             idle_streak = 0U;
-            if (((board->leds & UINT32_C(0x02)) != 0U) ||
+            if (!cpu_in_tight_loop ||
+                (board->mmio_activity_count != prev_mmio) ||
                 (board->scsi.activity_count != prev_scsi) ||
                 (board->eth.tx_packets != prev_tx) ||
                 (board->eth.rx_packets != prev_rx) ||
+                ((board->console.serial_rx_count[0] + board->console.serial_tx_count[0]) != prev_ser) ||
+                (board->vram_write_count != prev_vram_wr) ||
                 host_input_has_pending(rt) ||
-                !dbg->idle_yield_enabled) {
+                !dbg->idle_yield_enabled ||
+                !board->run_light_seen_active) {
                 idle_cooldown = 0U;
             } else if (idle_cooldown > 0U) {
                 idle_cooldown--;
