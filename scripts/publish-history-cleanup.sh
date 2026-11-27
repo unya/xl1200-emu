@@ -47,6 +47,8 @@ PURGE_PATHS=(
   ".agents/survey_fs_explorer/xl_users_guide.txt"
   ".agents/teamwork_preview_spec_miner_ifep_cmds/ifep_sab_strings.txt"
   ".agents/teamwork_preview_spec_miner_ifep_cmds/site_ops_text.txt"
+  ".agents/teamwork"
+  ".agents/todos"
 )
 
 # Paths that must never appear anywhere in history (verified in step 7).

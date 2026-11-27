@@ -120,7 +120,7 @@ Every file is pinned by sha256 in [scripts/assets.tsv](scripts/assets.tsv).
 │   └── xl1200.scm.example   # Sample machine configuration
 ├── docs/                    # Architecture & reverse-engineering notes (start with DEVELOPER_GUIDE.md)
 ├── scripts/                 # fetch-assets.sh, assets.tsv, fetch-linux-vlm.sh, run/ctl/disk helpers
-├── .agents/                 # Development journals, worklogs and todos
+├── .agents/                 # Development journals and worklogs
 ├── flake.nix                # Nix package + dev shell
 ├── ivory.hexpat, ivory.pk   # ImHex / GNU Poke patterns for 40-bit Ivory words
 ├── LICENSE                  # MIT
