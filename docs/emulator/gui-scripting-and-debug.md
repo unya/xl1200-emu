@@ -52,7 +52,7 @@ Automatic immediate boot happens when any of these are true:
 
 Implemented in [sdl_console.c](../../emu/src/sdl_console.c) and [keymap.c](../../emu/src/keymap.c):
 
-- **Resizable Letterboxed Viewport**: Renders the 1-bit monochrome XL1200 VRAM (`1152x896` full raster, `36` 32-bit words/line) as an `SDL_PIXELFORMAT_ARGB8888` streaming texture with aspect-ratio-preserving letterboxing below the `22 px` top menu bar (or full window height in fullscreen `F11`).
+- **Resizable Letterboxed Viewport**: Renders the 1-bit monochrome XL1200 VRAM (`1152x896` full raster, `36` 32-bit words/line) as an `SDL_PIXELFORMAT_ARGB8888` streaming texture with aspect-ratio-preserving letterboxing below the `28 px` top menu bar (or full window height in fullscreen `F11`).
 - **Overscan Modes (`:trim` vs `:full`)**:
   - `:full`: renders the full `1152x896` framebuffer (`1152x924` when the `28 px` LED bezel is enabled).
   - `:trim`: crops the Genera dark overscan border to the active `1084x812` console region (`1084x840` with LED bar). Toggleable live via `View -> Toggle Overscan Trim` or `:overscan` / `--overscan`.
@@ -84,7 +84,7 @@ Implemented in [sdl_console.c](../../emu/src/sdl_console.c) and [keymap.c](../..
 
 ## 3. `microui` Workbench UI (`ui_workbench.c`, `ivory_ui.h`)
 
-The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SDL3 texture atlas via a `22 px` (`XL1200_TOP_MENUBAR_HEIGHT`) top menu bar and 5 draggable, resizable floating windows:
+The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SDL3 texture atlas with embedded antialiased proportional typography (`15 px` Normal and toggleable `18 px` Large UI Font in `emu/include/ui_font_atlas.h`) via a `28 px` (`XL1200_TOP_MENUBAR_HEIGHT`) top menu bar and 5 draggable, resizable floating windows:
 
 ### Top Menu Bar (`ui_draw_top_menubar`, hidden in `F11` Fullscreen)
 - **Menus**:
@@ -93,7 +93,7 @@ The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SD
   - `Net & Serial`: `Network & Serial...`
   - `Actions`: dynamic buttons for every `(define-action ...)` registered in `s7` (showing `[hotkey]`), `Load Script (.scm)...`, `Cancel Running Actions`
   - `Debug`: `Debug & Snapshots...`, `s7 Lisp REPL...`, `Save Snapshot...`, `Load Snapshot...`, `Save Screenshot...`, `Hot-Reload Core`
-  - `View`: `Toggle Fullscreen (F11)`, `Toggle Overscan Trim`, `Toggle Status LED Bezel`, `Keyboard Mapping...` (opens the 9-profile `TOP_MENU_KEYMAP` picker)
+  - `View`: `Toggle Fullscreen (F11)`, `Toggle Overscan Trim`, `Toggle Status LED Bezel`, `Large UI Font (18px)` toggle, `Keyboard Mapping...` (opens the 9-profile `TOP_MENU_KEYMAP` picker)
 - **Quick Controls**: `| Stop Task` (shown while Scheme coroutines are active), `Power On` / `Pause` / `Resume` button, `KM:<badge>` quick keymap selector, and live status hint (`Setup Machine to Boot`, `Powered off (Power On)`, `Paused (Click Resume)`, `Click screen to capture`, or recent toast).
 
 ### 5 Floating Workbench Windows

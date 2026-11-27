@@ -217,23 +217,23 @@ int main(void) {
            vy, XL1200_TOP_MENUBAR_HEIGHT);
 
     /* 4. TextInput focus gate: click inside Machine Name textbox inside Machine Setup
-     *    (window at x=60,y=44; title=22 + pad=5 + profile=18+4 + btns=22+4 + tabs=22+4 -> y=145..165). */
-    ui_click_at(&board->console, mem, 260.0f, 152.0f);
+     *    (window at x=52,y=42; title=28 + pad=8 + profile=22+6 + btns=27+6 + tabs=27+6 -> y=172..197). */
+    ui_click_at(&board->console, mem, 300.0f, 184.0f);
     ui_workbench_get_state_for_test(wb, &st);
     assert(st.want_text_input);
     assert(!board->console.mouse_captured);
 
     /* Click in empty VRAM outside Machine Setup -> unfocuses textbox, want_text_input false. */
-    ui_click_at(&board->console, mem, 900.0f, 600.0f);
+    ui_click_at(&board->console, mem, 960.0f, 680.0f);
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.want_text_input);
     assert(!board->console.mouse_captured); /* Still blocked because unconfigured == true! */
     printf("PASS: test_text_input_focus_gate\n");
 
-    /* 5. Close Machine Setup (click close X at top-right of title bar: x=60+680-11=729, y=44+11=55)
+    /* 5. Close Machine Setup (click close X at top-right of title bar: x=52+760-14=798, y=42+14=56)
      *    and mark machine configured. */
-    const float setup_close_x = 729.0f;
-    const float setup_close_y = 55.0f;
+    const float setup_close_x = 798.0f;
+    const float setup_close_y = 56.0f;
     ui_click_at(&board->console, mem, setup_close_x, setup_close_y);
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.machine_setup_open);
@@ -246,8 +246,8 @@ int main(void) {
     sdl_console_present(&board->console, mem);
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.allow_mouse_capture);
-    float power_btn_x = (float)st.last_out_w - 296.0f;
-    ui_click_at(&board->console, mem, power_btn_x, 10.0f);
+    float power_btn_x = (float)st.last_out_w - 305.0f;
+    ui_click_at(&board->console, mem, power_btn_x, 14.0f);
     ui_workbench_get_state_for_test(wb, &st);
     assert(power_ctx.cold_boot_calls == 1);
     assert(dbg.powered_off);
@@ -255,7 +255,7 @@ int main(void) {
 
     /* Now let Power On succeed; click Power On again and close Machine Setup. */
     power_ctx.succeed = true;
-    ui_click_at(&board->console, mem, power_btn_x, 10.0f);
+    ui_click_at(&board->console, mem, power_btn_x, 14.0f);
     assert(power_ctx.cold_boot_calls == 2);
     assert(!dbg.powered_off && !dbg.paused);
     ui_click_at(&board->console, mem, setup_close_x, setup_close_y);
@@ -264,10 +264,10 @@ int main(void) {
     printf("PASS: test_powered_off_power_on_flow\n");
 
     /* 5c. Menu -> Configure Machine... cleanly reopens Machine Setup even after closing via X. */
-    ui_click_at(&board->console, mem, 25.0f, 10.0f); /* Open Machine dropdown */
+    ui_click_at(&board->console, mem, 40.0f, 14.0f); /* Open Machine dropdown */
     ui_workbench_get_state_for_test(wb, &st);
     assert(st.menubar_open);
-    ui_click_at(&board->console, mem, 40.0f, 35.0f); /* Click "Configure Machine..." */
+    ui_click_at(&board->console, mem, 60.0f, 48.0f); /* Click "Configure Machine..." */
     sdl_console_present(&board->console, mem);       /* Verify it stays open on subsequent frames */
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.menubar_open);
@@ -278,10 +278,10 @@ int main(void) {
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.machine_setup_open);
 
-    ui_click_at(&board->console, mem, 92.0f, 10.0f); /* Open Media dropdown */
+    ui_click_at(&board->console, mem, 115.0f, 14.0f); /* Open Media dropdown */
     ui_workbench_get_state_for_test(wb, &st);
     assert(st.menubar_open);
-    ui_click_at(&board->console, mem, 110.0f, 35.0f); /* Click "Configure SCSI Disks..." */
+    ui_click_at(&board->console, mem, 140.0f, 48.0f); /* Click "Configure SCSI Disks..." */
     sdl_console_present(&board->console, mem);
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.menubar_open);
@@ -289,11 +289,11 @@ int main(void) {
     printf("PASS: test_menu_reopen_machine_setup_after_close\n");
 
     /* 5d. Configure SCSI Target 0 in Machine Setup -> Disks & SCSI tab and save to .scm.
-     *     Target 0 row (y=193..213): Kind button x=184, Mode button x=243, Path textbox x=400. */
-    ui_click_at(&board->console, mem, 184.0f, 203.0f); /* Empty -> Disk */
-    ui_click_at(&board->console, mem, 243.0f, 203.0f); /* RW -> RO */
-    ui_click_at(&board->console, mem, 243.0f, 203.0f); /* RO -> Ovl */
-    ui_click_at(&board->console, mem, 400.0f, 203.0f); /* Focus target 0 path textbox */
+     *     Target 0 row (y=233..258): Kind button x=194, Mode button x=265, Path textbox x=420. */
+    ui_click_at(&board->console, mem, 194.0f, 245.0f); /* Empty -> Disk */
+    ui_click_at(&board->console, mem, 265.0f, 245.0f); /* RW -> RO */
+    ui_click_at(&board->console, mem, 265.0f, 245.0f); /* RO -> Ovl */
+    ui_click_at(&board->console, mem, 420.0f, 245.0f); /* Focus target 0 path textbox */
     push_text_input("genera-sys.dsk");
     sdl_console_poll_events(&board->console);
     sdl_console_present(&board->console, mem);
@@ -302,7 +302,7 @@ int main(void) {
     assert(emu_temp_dir(tmp_dir, sizeof(tmp_dir)));
     snprintf(active_cfg_path, sizeof(active_cfg_path),
              "%s/ivory_ui_test_cfg_%u.scm", tmp_dir, (unsigned)emu_pid());
-    ui_click_at(&board->console, mem, 218.0f, 104.0f); /* Click "Save" button */
+    ui_click_at(&board->console, mem, 242.0f, 119.0f); /* Click "Save" button */
     assert(cfg.scsi[0].kind == SCSI_DEV_DISK);
     assert(strcmp(cfg.scsi[0].path, "genera-sys.dsk") == 0);
     assert(cfg.scsi[0].overlay_enabled);
@@ -323,41 +323,41 @@ int main(void) {
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.machine_setup_open);
 
-    ui_click_at(&board->console, mem, 92.0f, 10.0f);  /* Open Media dropdown */
-    ui_click_at(&board->console, mem, 110.0f, 59.0f); /* Click "Disk & Image Tools..." */
+    ui_click_at(&board->console, mem, 115.0f, 14.0f); /* Open Media dropdown */
+    ui_click_at(&board->console, mem, 140.0f, 80.0f); /* Click "Disk & Image Tools..." */
     sdl_console_present(&board->console, mem);
     ui_workbench_get_state_for_test(wb, &st);
     assert(st.media_manager_open);
-    ui_click_at(&board->console, mem, 749.0f, 67.0f); /* Close Disk & Image Tools via X */
+    ui_click_at(&board->console, mem, 798.0f, 68.0f); /* Close Disk & Image Tools via X */
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.media_manager_open);
-    ui_click_at(&board->console, mem, 92.0f, 10.0f);  /* Reopen via Media dropdown */
-    ui_click_at(&board->console, mem, 110.0f, 59.0f);
+    ui_click_at(&board->console, mem, 115.0f, 14.0f); /* Reopen via Media dropdown */
+    ui_click_at(&board->console, mem, 140.0f, 80.0f);
     sdl_console_present(&board->console, mem);
     ui_workbench_get_state_for_test(wb, &st);
     assert(st.media_manager_open);
-    ui_click_at(&board->console, mem, 749.0f, 67.0f); /* Close again before capture guard test */
+    ui_click_at(&board->console, mem, 798.0f, 68.0f); /* Close again before capture guard test */
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.media_manager_open);
     printf("PASS: test_machine_setup_scsi_disks_and_tools_reopen\n");
 
-    /* 6. Dropdown click-through guard: click "Machine" in top bar (x=25, y=10) -> opens dropdown. */
-    ui_click_at(&board->console, mem, 25.0f, 10.0f);
+    /* 6. Dropdown click-through guard: click "Machine" in top bar (x=40, y=14) -> opens dropdown. */
+    ui_click_at(&board->console, mem, 40.0f, 14.0f);
     ui_workbench_get_state_for_test(wb, &st);
     assert(st.menubar_open);
     assert(!st.allow_mouse_capture);
 
-    /* Click inside VRAM (900, 600) while dropdown is open -> dismisses menu WITHOUT capturing! */
-    ui_click_at(&board->console, mem, 900.0f, 600.0f);
+    /* Click inside VRAM (960, 680) while dropdown is open -> dismisses menu WITHOUT capturing! */
+    ui_click_at(&board->console, mem, 960.0f, 680.0f);
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.menubar_open);
     assert(!board->console.mouse_captured);
 
-    /* Now with menu closed and cursor over empty VRAM (900, 600), click enters capture! */
+    /* Now with menu closed and cursor over empty VRAM (960, 680), click enters capture! */
     assert(st.allow_mouse_capture);
-    push_mouse_click(900.0f, 600.0f, true);
+    push_mouse_click(960.0f, 680.0f, true);
     sdl_console_poll_events(&board->console);
-    push_mouse_click(900.0f, 600.0f, false);
+    push_mouse_click(960.0f, 680.0f, false);
     sdl_console_poll_events(&board->console);
     /* Under SDL dummy video driver, SDL_SetWindowRelativeMouseMode succeeds -> captured! */
     assert(board->console.mouse_captured);

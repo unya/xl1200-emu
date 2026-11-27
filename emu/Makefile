@@ -114,7 +114,8 @@ HEADERS := \
 	include/ivory_script.h \
 	include/ivory_fep_tools.h \
 	include/ivory_serial_host.h \
-	include/ivory_ui.h
+	include/ivory_ui.h \
+	include/ui_font_atlas.h
 
 CORE_SRCS := \
 	$(SRC_DIR)/mem.c \

@@ -32,6 +32,7 @@
 #include "ivory_script.h"
 #include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
+#include "ui_font_atlas.h"
 #include "microui.h"
 
 #include <SDL3/SDL.h>
@@ -42,192 +43,56 @@
 #include <string.h>
 
 /* ========================================================================== *
- * 1. Embedded 8x14 Monospace Bitmap Font (ASCII 0x20..0x7E) & UI Icons       *
+ * 1. Embedded Antialiased Proportional UI Font Atlases (Normal 15px / 18px)  *
  * ========================================================================== */
 
-#define UI_FONT_W          8
-#define UI_FONT_H          14
-#define UI_ATLAS_COLS      16
-#define UI_ATLAS_ROWS      7
-#define UI_ATLAS_W         (UI_ATLAS_COLS * UI_FONT_W)
-#define UI_ATLAS_H         (UI_ATLAS_ROWS * UI_FONT_H)
-
-/* Crisp 5x7 core bitmaps rendered at 1:1 with clean baseline/descender spacing inside 8x14 */
-static const uint8_t k_ascii_5x7[96][7] = {
-    /* 0x20 ' ' */ { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
-    /* 0x21 '!' */ { 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 },
-    /* 0x22 '"' */ { 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00 },
-    /* 0x23 '#' */ { 0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00 },
-    /* 0x24 '$' */ { 0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04 },
-    /* 0x25 '%' */ { 0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03 },
-    /* 0x26 '&' */ { 0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D },
-    /* 0x27 ''' */ { 0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00 },
-    /* 0x28 '(' */ { 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02 },
-    /* 0x29 ')' */ { 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08 },
-    /* 0x2A '*' */ { 0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00 },
-    /* 0x2B '+' */ { 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00 },
-    /* 0x2C ',' */ { 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08 },
-    /* 0x2D '-' */ { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 },
-    /* 0x2E '.' */ { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C },
-    /* 0x2F '/' */ { 0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10 },
-    /* 0x30 '0' */ { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },
-    /* 0x31 '1' */ { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },
-    /* 0x32 '2' */ { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F },
-    /* 0x33 '3' */ { 0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E },
-    /* 0x34 '4' */ { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 },
-    /* 0x35 '5' */ { 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E },
-    /* 0x36 '6' */ { 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E },
-    /* 0x37 '7' */ { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 },
-    /* 0x38 '8' */ { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E },
-    /* 0x39 '9' */ { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C },
-    /* 0x3A ':' */ { 0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00 },
-    /* 0x3B ';' */ { 0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08 },
-    /* 0x3C '<' */ { 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02 },
-    /* 0x3D '=' */ { 0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00 },
-    /* 0x3E '>' */ { 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08 },
-    /* 0x3F '?' */ { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04 },
-    /* 0x40 '@' */ { 0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E },
-    /* 0x41 'A' */ { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 },
-    /* 0x42 'B' */ { 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E },
-    /* 0x43 'C' */ { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E },
-    /* 0x44 'D' */ { 0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E },
-    /* 0x45 'E' */ { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F },
-    /* 0x46 'F' */ { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 },
-    /* 0x47 'G' */ { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E },
-    /* 0x48 'H' */ { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 },
-    /* 0x49 'I' */ { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E },
-    /* 0x4A 'J' */ { 0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C },
-    /* 0x4B 'K' */ { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 },
-    /* 0x4C 'L' */ { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F },
-    /* 0x4D 'M' */ { 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 },
-    /* 0x4E 'N' */ { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 },
-    /* 0x4F 'O' */ { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E },
-    /* 0x50 'P' */ { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 },
-    /* 0x51 'Q' */ { 0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D },
-    /* 0x52 'R' */ { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 },
-    /* 0x53 'S' */ { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E },
-    /* 0x54 'T' */ { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 },
-    /* 0x55 'U' */ { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E },
-    /* 0x56 'V' */ { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 },
-    /* 0x57 'W' */ { 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11 },
-    /* 0x58 'X' */ { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 },
-    /* 0x59 'Y' */ { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 },
-    /* 0x5A 'Z' */ { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F },
-    /* 0x5B '[' */ { 0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E },
-    /* 0x5C '\' */ { 0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01 },
-    /* 0x5D ']' */ { 0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E },
-    /* 0x5E '^' */ { 0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00 },
-    /* 0x5F '_' */ { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F },
-    /* 0x60 '`' */ { 0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00 },
-    /* 0x61 'a' */ { 0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F },
-    /* 0x62 'b' */ { 0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E },
-    /* 0x63 'c' */ { 0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E },
-    /* 0x64 'd' */ { 0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F },
-    /* 0x65 'e' */ { 0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E },
-    /* 0x66 'f' */ { 0x06, 0x08, 0x1C, 0x08, 0x08, 0x08, 0x08 },
-    /* 0x67 'g' */ { 0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E },
-    /* 0x68 'h' */ { 0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11 },
-    /* 0x69 'i' */ { 0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E },
-    /* 0x6A 'j' */ { 0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C },
-    /* 0x6B 'k' */ { 0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12 },
-    /* 0x6C 'l' */ { 0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E },
-    /* 0x6D 'm' */ { 0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11 },
-    /* 0x6E 'n' */ { 0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11 },
-    /* 0x6F 'o' */ { 0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E },
-    /* 0x70 'p' */ { 0x00, 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10 },
-    /* 0x71 'q' */ { 0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x01 },
-    /* 0x72 'r' */ { 0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10 },
-    /* 0x73 's' */ { 0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E },
-    /* 0x74 't' */ { 0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06 },
-    /* 0x75 'u' */ { 0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D },
-    /* 0x76 'v' */ { 0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04 },
-    /* 0x77 'w' */ { 0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A },
-    /* 0x78 'x' */ { 0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11 },
-    /* 0x79 'y' */ { 0x00, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x0E },
-    /* 0x7A 'z' */ { 0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F },
-    /* 0x7B '{' */ { 0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02 },
-    /* 0x7C '|' */ { 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 },
-    /* 0x7D '}' */ { 0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08 },
-    /* 0x7E '~' */ { 0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00 },
-    /* 0x7F DEL */ { 0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F }
-};
-
-/* 4 microui icons (7x7 bitmaps centered in row 6 of the 8x14 atlas) */
-static const uint8_t k_icon_7x7[4][7] = {
-    /* MU_ICON_CLOSE (1): X */
-    { 0x41, 0x22, 0x14, 0x08, 0x14, 0x22, 0x41 },
-    /* MU_ICON_CHECK (2): checkmark */
-    { 0x00, 0x01, 0x02, 0x44, 0x28, 0x10, 0x00 },
-    /* MU_ICON_COLLAPSED (3): right triangle */
-    { 0x20, 0x30, 0x38, 0x3C, 0x38, 0x30, 0x20 },
-    /* MU_ICON_EXPANDED (4): down triangle */
-    { 0x00, 0x7F, 0x3E, 0x1C, 0x08, 0x00, 0x00 }
-};
+static const UiFontAtlas *ui_font_from_mu(mu_Font font) {
+    return font ? (const UiFontAtlas *)font : &k_ui_font_normal_atlas;
+}
 
 static int ui_text_width(mu_Font font, const char *str, int len) {
-    (void)font;
     if (!str) {
         return 0;
     }
+    const UiFontAtlas *at = ui_font_from_mu(font);
     if (len < 0) {
         len = (int)strlen(str);
     }
-    return len * UI_FONT_W;
+    int w = 0;
+    for (int i = 0; i < len && str[i] != '\0'; i++) {
+        unsigned char ch = (unsigned char)str[i];
+        if (ch >= 0x20U && ch <= 0x7EU) {
+            w += (int)at->glyphs[ch - 0x20U].advance;
+        } else {
+            w += (int)at->glyphs[0].advance;
+        }
+    }
+    return w;
 }
 
 static int ui_text_height(mu_Font font) {
-    (void)font;
-    return UI_FONT_H;
+    return ui_font_from_mu(font)->line_height;
 }
 
-static SDL_Texture *ui_build_atlas_texture(SDL_Renderer *renderer) {
-    if (!renderer) {
+static SDL_Texture *ui_build_atlas_texture(SDL_Renderer *renderer, const UiFontAtlas *at) {
+    if (!renderer || !at || !at->alpha || at->atlas_w <= 0 || at->atlas_h <= 0) {
         return NULL;
     }
-    uint32_t *rgba = (uint32_t *)calloc((size_t)UI_ATLAS_W * (size_t)UI_ATLAS_H, sizeof(uint32_t));
+    size_t n_px = (size_t)at->atlas_w * (size_t)at->atlas_h;
+    uint32_t *rgba = (uint32_t *)malloc(n_px * sizeof(uint32_t));
     if (!rgba) {
         return NULL;
     }
-
-    /* Rows 0..5: ASCII 0x20..0x7F */
-    for (int idx = 0; idx < 96; idx++) {
-        int col = idx % UI_ATLAS_COLS;
-        int row = idx / UI_ATLAS_COLS;
-        int base_x = col * UI_FONT_W + 1;
-        int base_y = row * UI_FONT_H + 3;
-        for (int gy = 0; gy < 7; gy++) {
-            uint8_t bits = k_ascii_5x7[idx][gy];
-            for (int gx = 0; gx < 5; gx++) {
-                if ((bits & (1U << (4 - gx))) != 0U) {
-                    int px = base_x + gx;
-                    int py = base_y + gy;
-                    rgba[(size_t)py * (size_t)UI_ATLAS_W + (size_t)px] = UINT32_C(0xFFFFFFFF);
-                }
-            }
-        }
-    }
-
-    /* Row 6 cols 0..3: MU_ICON_CLOSE..MU_ICON_EXPANDED */
-    for (int ic = 0; ic < 4; ic++) {
-        int base_x = ic * UI_FONT_W;
-        int base_y = 6 * UI_FONT_H + 3;
-        for (int gy = 0; gy < 7; gy++) {
-            uint8_t bits = k_icon_7x7[ic][gy];
-            for (int gx = 0; gx < 7; gx++) {
-                if ((bits & (1U << (6 - gx))) != 0U) {
-                    int px = base_x + gx;
-                    int py = base_y + gy;
-                    rgba[(size_t)py * (size_t)UI_ATLAS_W + (size_t)px] = UINT32_C(0xFFFFFFFF);
-                }
-            }
-        }
+    for (size_t i = 0U; i < n_px; i++) {
+        /* SDL_PIXELFORMAT_RGBA32: little-endian 0xAABBGGRR -> white RGB with 8-bit glyph alpha */
+        rgba[i] = UINT32_C(0x00FFFFFF) | ((uint32_t)at->alpha[i] << 24);
     }
 
     SDL_Texture *tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
                                          SDL_TEXTUREACCESS_STATIC,
-                                         UI_ATLAS_W, UI_ATLAS_H);
+                                         at->atlas_w, at->atlas_h);
     if (tex) {
-        (void)SDL_UpdateTexture(tex, NULL, rgba, UI_ATLAS_W * (int)sizeof(uint32_t));
+        (void)SDL_UpdateTexture(tex, NULL, rgba, at->atlas_w * (int)sizeof(uint32_t));
         (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
         (void)SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
     }
@@ -342,8 +207,9 @@ static const SDL_DialogFileFilter k_y4m_filters[2] = {
 struct UiWorkbench {
     UiWorkbenchHost host;
     mu_Context      mu;
-    SDL_Texture    *atlas_tex;
+    SDL_Texture    *atlas_tex[2];
     SDL_Renderer   *atlas_renderer;
+    bool            large_font;
     UiDialogMailbox *dlg_mb; /* Heap-allocated; ref-kept or generation-guarded */
 
     /* Menu & floating window visibility */
@@ -1212,20 +1078,11 @@ static void ui_drain_dialog_result(UiWorkbench *wb) {
  * 4. microui Rendering into SDL3 SDL_Renderer                                *
  * ========================================================================== */
 
-static void ui_draw_atlas_glyph(SDL_Renderer *r, SDL_Texture *atlas,
-                                int atlas_idx, float dx, float dy, mu_Color col) {
-    int c = atlas_idx % UI_ATLAS_COLS;
-    int row = atlas_idx / UI_ATLAS_COLS;
-    SDL_FRect src = {
-        (float)(c * UI_FONT_W),
-        (float)(row * UI_FONT_H),
-        (float)UI_FONT_W,
-        (float)UI_FONT_H
-    };
-    SDL_FRect dst = { dx, dy, (float)UI_FONT_W, (float)UI_FONT_H };
-    SDL_SetTextureColorMod(atlas, col.r, col.g, col.b);
-    SDL_SetTextureAlphaMod(atlas, col.a);
-    SDL_RenderTexture(r, atlas, &src, &dst);
+static void ui_apply_dark_theme(UiWorkbench *wb);
+
+static int ui_btn_w(const mu_Context *ctx, const char *label, int min_w) {
+    int w = ui_text_width(ctx->style->font, label, -1) + 18;
+    return (w > min_w) ? w : min_w;
 }
 
 static void ui_flush_mu_commands(UiWorkbench *wb, SDL_Renderer *r) {
@@ -1233,13 +1090,20 @@ static void ui_flush_mu_commands(UiWorkbench *wb, SDL_Renderer *r) {
         return;
     }
     if (wb->atlas_renderer != r) {
-        if (wb->atlas_tex) {
-            SDL_DestroyTexture(wb->atlas_tex);
-            wb->atlas_tex = NULL;
+        for (int i = 0; i < 2; i++) {
+            if (wb->atlas_tex[i]) {
+                SDL_DestroyTexture(wb->atlas_tex[i]);
+                wb->atlas_tex[i] = NULL;
+            }
         }
         wb->atlas_renderer = r;
-        wb->atlas_tex = ui_build_atlas_texture(r);
+        wb->atlas_tex[0] = ui_build_atlas_texture(r, &k_ui_font_normal_atlas);
+        wb->atlas_tex[1] = ui_build_atlas_texture(r, &k_ui_font_large_atlas);
     }
+
+    int font_idx = wb->large_font ? 1 : 0;
+    const UiFontAtlas *at = wb->large_font ? &k_ui_font_large_atlas : &k_ui_font_normal_atlas;
+    SDL_Texture *tex = wb->atlas_tex[font_idx];
 
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     mu_Command *cmd = NULL;
@@ -1273,28 +1137,55 @@ static void ui_flush_mu_commands(UiWorkbench *wb, SDL_Renderer *r) {
         }
 
         case MU_COMMAND_TEXT:
-            if (wb->atlas_tex) {
-                float tx = (float)cmd->text.pos.x;
-                float ty = (float)cmd->text.pos.y;
+            if (tex) {
+                const UiFontAtlas *cmd_at = ui_font_from_mu(cmd->text.font);
+                SDL_Texture *cmd_tex = (cmd_at == &k_ui_font_large_atlas)
+                                           ? wb->atlas_tex[1]
+                                           : wb->atlas_tex[0];
+                if (!cmd_tex) {
+                    cmd_tex = tex;
+                    cmd_at = at;
+                }
+                SDL_SetTextureColorMod(cmd_tex, cmd->text.color.r, cmd->text.color.g,
+                                       cmd->text.color.b);
+                SDL_SetTextureAlphaMod(cmd_tex, cmd->text.color.a);
+                int pen_x = cmd->text.pos.x;
+                int pen_y = cmd->text.pos.y;
                 for (const char *p = cmd->text.str; *p != '\0'; p++) {
                     unsigned char ch = (unsigned char)*p;
-                    if (ch >= 0x20U && ch <= 0x7FU) {
-                        ui_draw_atlas_glyph(r, wb->atlas_tex, (int)(ch - 0x20U),
-                                            tx, ty, cmd->text.color);
+                    const UiFontGlyph *g = (ch >= 0x20U && ch <= 0x7EU)
+                                               ? &cmd_at->glyphs[ch - 0x20U]
+                                               : &cmd_at->glyphs[0];
+                    if (g->w > 0U && g->h > 0U) {
+                        SDL_FRect src = {
+                            (float)g->x, (float)g->y, (float)g->w, (float)g->h
+                        };
+                        SDL_FRect dst = {
+                            (float)(pen_x + g->xoff),
+                            (float)(pen_y + g->yoff),
+                            (float)g->w,
+                            (float)g->h
+                        };
+                        SDL_RenderTexture(r, cmd_tex, &src, &dst);
                     }
-                    tx += (float)UI_FONT_W;
+                    pen_x += (int)g->advance;
                 }
             }
             break;
 
         case MU_COMMAND_ICON:
-            if (wb->atlas_tex && cmd->icon.id >= MU_ICON_CLOSE && cmd->icon.id < MU_ICON_MAX) {
-                int slot = 96 + (cmd->icon.id - MU_ICON_CLOSE);
-                float ix = (float)cmd->icon.rect.x +
-                           (float)(cmd->icon.rect.w - UI_FONT_W) * 0.5f;
-                float iy = (float)cmd->icon.rect.y +
-                           (float)(cmd->icon.rect.h - UI_FONT_H) * 0.5f;
-                ui_draw_atlas_glyph(r, wb->atlas_tex, slot, ix, iy, cmd->icon.color);
+            if (tex && cmd->icon.id >= MU_ICON_CLOSE && cmd->icon.id < MU_ICON_MAX) {
+                const UiFontIcon *ic = &at->icons[cmd->icon.id - MU_ICON_CLOSE];
+                SDL_FRect src = {
+                    (float)ic->x, (float)ic->y, (float)ic->w, (float)ic->h
+                };
+                int ix = cmd->icon.rect.x + (cmd->icon.rect.w - (int)ic->w) / 2;
+                int iy = cmd->icon.rect.y + (cmd->icon.rect.h - (int)ic->h) / 2;
+                SDL_FRect dst = { (float)ix, (float)iy, (float)ic->w, (float)ic->h };
+                SDL_SetTextureColorMod(tex, cmd->icon.color.r, cmd->icon.color.g,
+                                       cmd->icon.color.b);
+                SDL_SetTextureAlphaMod(tex, cmd->icon.color.a);
+                SDL_RenderTexture(r, tex, &src, &dst);
             }
             break;
 
@@ -1408,8 +1299,8 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
 
     int old_pad = ctx->style->padding;
     int old_spc = ctx->style->spacing;
-    ctx->style->padding = 2;
-    ctx->style->spacing = 2;
+    ctx->style->padding = 3;
+    ctx->style->spacing = 4;
 
     int opt = MU_OPT_NOTITLE | MU_OPT_NORESIZE | MU_OPT_NOSCROLL | MU_OPT_NOCLOSE;
     if (mu_begin_window_ex(ctx, "##menubar", mu_rect(0, 0, out_w, XL1200_TOP_MENUBAR_HEIGHT), opt)) {
@@ -1417,55 +1308,79 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
         size_t active_tasks = sc ? emu_script_task_count(sc) : 0U;
         bool is_paused = wb->host.con ? wb->host.con->cpu_paused : false;
         bool is_unconf = wb->host.unconfigured ? *wb->host.unconfigured : false;
+        bool is_off = wb_powered_off(wb);
         uint32_t km_id = wb->host.con ? sdl_console_get_keymap(wb->host.con) : 0U;
         const IvoryKeymapInfo *kinfo = ivory_keymap_info((IvoryKeymapId)km_id);
 
         char km_lbl[24];
         snprintf(km_lbl, sizeof(km_lbl), "KM:%s", (kinfo && kinfo->badge_tag) ? kinfo->badge_tag : "XL");
 
-        /* Compute flexible spacer width between left menus and right quick-controls */
-        int left_w = 66 + 52 + 104 + 66 + 52 + 46 + 12;
-        int stop_w = (active_tasks > 0U) ? 88 : 0;
-        int pause_w = 72;
-        int km_w = 64;
-        int hint_w = 186;
-        int right_w = stop_w + pause_w + km_w + hint_w + 16;
+        const char *pwr_lbl = is_off ? "Power On" : is_paused ? "Resume" : "Pause";
+        const char *hint = is_unconf ? "Setup Machine to Boot"
+                         : is_off    ? "Powered off (Power On)"
+                         : is_paused ? "Paused (Click Resume)"
+                                     : "Click screen to capture";
+
+        /* Compute proportional widths from active font metrics so labels never clip */
+        int w_mach = ui_btn_w(ctx, "Machine", 72);
+        int w_med  = ui_btn_w(ctx, "Media", 58);
+        int w_net  = ui_btn_w(ctx, "Net & Serial", 98);
+        int w_act  = ui_btn_w(ctx, "Actions", 68);
+        int w_dbg  = ui_btn_w(ctx, "Debug", 62);
+        int w_view = ui_btn_w(ctx, "View", 52);
+
+        int x_mach = 3;
+        int x_med  = x_mach + w_mach + 4;
+        int x_net  = x_med  + w_med  + 4;
+        int x_act  = x_net  + w_net  + 4;
+        int x_dbg  = x_act  + w_act  + 4;
+        int x_view = x_dbg  + w_dbg  + 4;
+
+        int left_w = x_view + w_view + 4;
+        int stop_w = (active_tasks > 0U) ? ui_btn_w(ctx, "| Stop Task", 96) : 0;
+        int pause_w = ui_btn_w(ctx, "Power On", 84);
+        int km_w = ui_btn_w(ctx, km_lbl, 68);
+        int hint_w = ui_text_width(ctx->style->font, "Click screen to capture", -1) + 12;
+        int right_w = stop_w + (stop_w ? 4 : 0) + pause_w + 4 + km_w + 4 + hint_w + 8;
         int spacer_w = out_w - left_w - right_w;
         if (spacer_w < 8) {
             spacer_w = 8;
         }
 
+        int bar_row_h = XL1200_TOP_MENUBAR_HEIGHT - 6;
         if (active_tasks > 0U) {
-            int widths[11] = { 66, 52, 104, 66, 52, 46, spacer_w, stop_w, pause_w, km_w, hint_w };
-            mu_layout_row(ctx, 11, widths, 18);
+            int widths[11] = { w_mach, w_med, w_net, w_act, w_dbg, w_view,
+                               spacer_w, stop_w, pause_w, km_w, hint_w };
+            mu_layout_row(ctx, 11, widths, bar_row_h);
         } else {
-            int widths[10] = { 66, 52, 104, 66, 52, 46, spacer_w, pause_w, km_w, hint_w };
-            mu_layout_row(ctx, 10, widths, 18);
+            int widths[10] = { w_mach, w_med, w_net, w_act, w_dbg, w_view,
+                               spacer_w, pause_w, km_w, hint_w };
+            mu_layout_row(ctx, 10, widths, bar_row_h);
         }
 
         if (mu_button(ctx, "Machine")) {
             wb->open_menu = (wb->open_menu == TOP_MENU_MACHINE) ? TOP_MENU_NONE : TOP_MENU_MACHINE;
-            wb->open_menu_x = 2;
+            wb->open_menu_x = x_mach;
         }
         if (mu_button(ctx, "Media")) {
             wb->open_menu = (wb->open_menu == TOP_MENU_MEDIA) ? TOP_MENU_NONE : TOP_MENU_MEDIA;
-            wb->open_menu_x = 70;
+            wb->open_menu_x = x_med;
         }
         if (mu_button(ctx, "Net & Serial")) {
             wb->open_menu = (wb->open_menu == TOP_MENU_NET) ? TOP_MENU_NONE : TOP_MENU_NET;
-            wb->open_menu_x = 124;
+            wb->open_menu_x = x_net;
         }
         if (mu_button(ctx, "Actions")) {
             wb->open_menu = (wb->open_menu == TOP_MENU_ACTIONS) ? TOP_MENU_NONE : TOP_MENU_ACTIONS;
-            wb->open_menu_x = 230;
+            wb->open_menu_x = x_act;
         }
         if (mu_button(ctx, "Debug")) {
             wb->open_menu = (wb->open_menu == TOP_MENU_DEBUG) ? TOP_MENU_NONE : TOP_MENU_DEBUG;
-            wb->open_menu_x = 298;
+            wb->open_menu_x = x_dbg;
         }
         if (mu_button(ctx, "View")) {
             wb->open_menu = (wb->open_menu == TOP_MENU_VIEW) ? TOP_MENU_NONE : TOP_MENU_VIEW;
-            wb->open_menu_x = 352;
+            wb->open_menu_x = x_view;
         }
 
         /* Flexible spacer / brief status notice */
@@ -1482,23 +1397,18 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
             }
         }
 
-        bool is_off = wb_powered_off(wb);
-        if (mu_button(ctx, is_off ? "Power On" : is_paused ? "Resume" : "Pause")) {
+        if (mu_button(ctx, pwr_lbl)) {
             ui_toggle_pause(wb);
         }
 
         if (mu_button(ctx, km_lbl)) {
             wb->open_menu = (wb->open_menu == TOP_MENU_KEYMAP) ? TOP_MENU_NONE : TOP_MENU_KEYMAP;
-            wb->open_menu_x = out_w - 260;
+            wb->open_menu_x = out_w - 340;
             if (wb->open_menu_x < 4) {
                 wb->open_menu_x = 4;
             }
         }
 
-        const char *hint = is_unconf ? "Setup Machine to Boot"
-                         : is_off    ? "Powered off (Power On)"
-                         : is_paused ? "Paused (Click Resume)"
-                                     : "Click screen to capture";
         mu_label(ctx, hint);
 
         mu_end_window(ctx);
@@ -1568,7 +1478,7 @@ static int ui_dropdown_item_count(const UiWorkbench *wb) {
         return (int)((n_act > 0U ? n_act : 1U) + 2U);
     }
     case TOP_MENU_DEBUG:   return 6;
-    case TOP_MENU_VIEW:    return 4;
+    case TOP_MENU_VIEW:    return 5;
     case TOP_MENU_KEYMAP:  return (int)IVORY_KEYMAP_COUNT;
     default:               return 1;
     }
@@ -1580,9 +1490,10 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
         return;
     }
     mu_Context *ctx = &wb->mu;
-    int drop_w = (wb->open_menu == TOP_MENU_KEYMAP) ? 284
-               : (wb->open_menu == TOP_MENU_ACTIONS) ? 240
-                                                     : 232;
+    int drop_row_h = wb->large_font ? 30 : 26;
+    int drop_w = (wb->open_menu == TOP_MENU_KEYMAP)  ? (wb->large_font ? 390 : 336)
+               : (wb->open_menu == TOP_MENU_ACTIONS) ? (wb->large_font ? 310 : 272)
+                                                     : (wb->large_font ? 300 : 260);
     int drop_x = wb->open_menu_x;
     if (drop_x + drop_w > out_w - 4) {
         drop_x = out_w - drop_w - 4;
@@ -1592,7 +1503,8 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
     }
 
     int n_items = ui_dropdown_item_count(wb);
-    int drop_h = n_items * 20 + (n_items > 1 ? (n_items - 1) * ctx->style->spacing : 0) +
+    int drop_h = n_items * drop_row_h +
+                 (n_items > 1 ? (n_items - 1) * ctx->style->spacing : 0) +
                  ctx->style->padding * 2 + 2;
     mu_Rect drop_rect = mu_rect(drop_x, XL1200_TOP_MENUBAR_HEIGHT, drop_w, drop_h);
     wb->dropdown_rect = drop_rect;
@@ -1606,7 +1518,7 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
     }
 
     if (mu_begin_window_ex(ctx, "##dropdown", drop_rect, opt)) {
-        mu_layout_row(ctx, 1, (int[]){ drop_w - 12 }, 20);
+        mu_layout_row(ctx, 1, (int[]){ -1 }, drop_row_h);
 
         if (wb->open_menu == TOP_MENU_MACHINE) {
             if (mu_button_ex(ctx, "Configure Machine...", 0, 0)) {
@@ -1809,6 +1721,12 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 }
                 wb->open_menu = TOP_MENU_NONE;
             }
+            if (mu_button_ex(ctx, wb->large_font ? "* Large UI Font (18px)" : "  Large UI Font (18px)", 0, 0)) {
+                wb->large_font = !wb->large_font;
+                ui_apply_dark_theme(wb);
+                wb_set_status(wb, wb->large_font ? "UI Font: Large (18px)" : "UI Font: Normal (15px)");
+                wb->open_menu = TOP_MENU_NONE;
+            }
             if (mu_button_ex(ctx, "Keyboard Mapping...", 0, 0)) {
                 wb->open_menu = TOP_MENU_KEYMAP;
             }
@@ -1850,7 +1768,10 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
         wb_sync_setup_from_cfg(wb);
     }
     mu_Context *ctx = &wb->mu;
-    const mu_Rect def_rect = mu_rect(60, 44, 680, 500);
+    const int rh_lbl = wb->large_font ? 25 : 22;
+    const int rh_inp = wb->large_font ? 28 : 25;
+    const int rh_btn = wb->large_font ? 31 : 27;
+    const mu_Rect def_rect = mu_rect(52, 42, 760, 560);
     ui_prepare_window_open(wb, &wb->reopen_machine_setup, "Machine Setup", def_rect);
 
     if (mu_begin_window(ctx, "Machine Setup", def_rect)) {
@@ -1859,10 +1780,10 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                                 : "(unsaved)";
         char hdr[160];
         snprintf(hdr, sizeof(hdr), "Profile: %s", path_basename(cfg_p));
-        mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+        mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
         mu_label(ctx, hdr);
 
-        mu_layout_row(ctx, 4, (int[]){ 112, 74, 96, -1 }, 22);
+        mu_layout_row(ctx, 4, (int[]){ 132, 88, 114, -1 }, rh_btn);
         if (mu_button(ctx, "Open .scm...")) {
             ui_launch_dialog(wb, DLG_OPEN_CONFIG, 0U, false, k_scm_filters, 2);
         }
@@ -1899,7 +1820,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
         }
 
         /* Tabs */
-        mu_layout_row(ctx, 3, (int[]){ 210, 210, -1 }, 22);
+        mu_layout_row(ctx, 3, (int[]){ 238, 246, -1 }, rh_btn);
         if (mu_button(ctx, wb->setup_tab == 0 ? "[Identity & NVRAM]" : "Identity & NVRAM")) {
             wb->setup_tab = 0;
         }
@@ -1911,29 +1832,29 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
         }
 
         if (wb->setup_tab == 0) {
-            mu_layout_row(ctx, 2, (int[]){ 150, -1 }, 20);
+            mu_layout_row(ctx, 2, (int[]){ 168, -1 }, rh_inp);
             mu_label(ctx, "Machine Name:");
             mu_textbox(ctx, wb->buf_machine_name, (int)sizeof(wb->buf_machine_name));
 
-            mu_layout_row(ctx, 4, (int[]){ 150, 110, 120, -1 }, 20);
+            mu_layout_row(ctx, 4, (int[]){ 168, 130, 126, -1 }, rh_inp);
             mu_label(ctx, "Main Serial:");
             mu_textbox(ctx, wb->buf_main_serial, (int)sizeof(wb->buf_main_serial));
             mu_label(ctx, "Mfg Days:");
             mu_textbox(ctx, wb->buf_main_mfg_days, (int)sizeof(wb->buf_main_mfg_days));
 
-            mu_layout_row(ctx, 4, (int[]){ 150, 110, 120, -1 }, 20);
+            mu_layout_row(ctx, 4, (int[]){ 168, 130, 126, -1 }, rh_inp);
             mu_label(ctx, "I/O #0 Serial:");
             mu_textbox(ctx, wb->buf_io_serial, (int)sizeof(wb->buf_io_serial));
             mu_label(ctx, "I/O Part #:");
             mu_textbox(ctx, wb->buf_io_part, (int)sizeof(wb->buf_io_part));
 
-            mu_layout_row(ctx, 4, (int[]){ 150, 80, 120, -1 }, 20);
+            mu_layout_row(ctx, 4, (int[]){ 168, 96, 120, -1 }, rh_inp);
             mu_label(ctx, "Main / IO Rev:");
             mu_textbox(ctx, wb->buf_main_rev, (int)sizeof(wb->buf_main_rev));
             mu_textbox(ctx, wb->buf_io_rev, (int)sizeof(wb->buf_io_rev));
             mu_checkbox(ctx, "Sony Monitor", &wb->chk_sony_monitor);
 
-            mu_layout_row(ctx, 3, (int[]){ 150, 190, -1 }, 20);
+            mu_layout_row(ctx, 3, (int[]){ 168, 220, -1 }, rh_inp);
             mu_label(ctx, "MAC (08:00:05..):");
             mu_textbox(ctx, wb->buf_mac, (int)sizeof(wb->buf_mac));
             if (mu_button(ctx, "Gen Symbolics MAC")) {
@@ -1944,14 +1865,14 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                          (unsigned)(t & 0xFFU));
             }
 
-            mu_layout_row(ctx, 3, (int[]){ 150, -100, -1 }, 20);
+            mu_layout_row(ctx, 3, (int[]){ 168, -110, -1 }, rh_inp);
             mu_label(ctx, "NVRAM File:");
             mu_textbox(ctx, wb->buf_nvram_path, (int)sizeof(wb->buf_nvram_path));
             if (mu_button(ctx, "Browse...")) {
                 ui_launch_dialog(wb, DLG_BROWSE_NVRAM, 0U, false, k_nvram_filters, 2);
             }
 
-            mu_layout_row(ctx, 3, (int[]){ 150, 170, -1 }, 22);
+            mu_layout_row(ctx, 3, (int[]){ 168, 180, -1 }, rh_btn);
             mu_checkbox(ctx, "Historical RTC", &wb->chk_rtc_historical);
             mu_textbox(ctx, wb->buf_rtc_year, (int)sizeof(wb->buf_rtc_year));
             if (mu_button(ctx, "Save NVRAM Now")) {
@@ -1966,7 +1887,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 }
             }
         } else if (wb->setup_tab == 1) {
-            mu_layout_row(ctx, 3, (int[]){ 140, -100, -1 }, 20);
+            mu_layout_row(ctx, 3, (int[]){ 156, -110, -1 }, rh_inp);
             mu_label(ctx, "Boot PROM low:");
             mu_push_id(ctx, "rom_lo", 6);
             mu_textbox(ctx, wb->buf_rom_path, (int)sizeof(wb->buf_rom_path));
@@ -1975,7 +1896,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             }
             mu_pop_id(ctx);
 
-            mu_layout_row(ctx, 3, (int[]){ 140, -100, -1 }, 20);
+            mu_layout_row(ctx, 3, (int[]){ 156, -110, -1 }, rh_inp);
             mu_label(ctx, "Boot PROM high:");
             mu_push_id(ctx, "rom_hi", 6);
             mu_textbox(ctx, wb->buf_rom_hi_path, (int)sizeof(wb->buf_rom_hi_path));
@@ -1984,17 +1905,17 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             }
             mu_pop_id(ctx);
 
-            mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
             mu_label(ctx, "Low = 115988 chip (or combined rom.dump); high = 115989 chip, empty if combined.");
 
-            mu_layout_row(ctx, 3, (int[]){ 140, -100, -1 }, 20);
+            mu_layout_row(ctx, 3, (int[]){ 156, -110, -1 }, rh_inp);
             mu_label(ctx, "IFEP Kernel:");
             mu_textbox(ctx, wb->buf_kernel_path, (int)sizeof(wb->buf_kernel_path));
             if (mu_button(ctx, "Browse...")) {
                 ui_launch_dialog(wb, DLG_BROWSE_KERNEL, 0U, false, k_rom_filters, 2);
             }
 
-            mu_layout_row(ctx, 5, (int[]){ 140, 76, 76, 76, 76 }, 22);
+            mu_layout_row(ctx, 5, (int[]){ 156, 86, 86, 86, 86 }, rh_btn);
             mu_label(ctx, "RAM Size:");
             if (mu_button(ctx, wb->setup_ram_mw == 8 ? "[8 MW]" : "8 MW")) {
                 wb->setup_ram_mw = 8;
@@ -2009,15 +1930,15 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 wb->setup_ram_mw = 64;
             }
 
-            mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
+            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);
             mu_checkbox(ctx, "Realtime Microsecond Clock", &wb->chk_realtime_clock);
             mu_checkbox(ctx, "CPU Idle-Yield Power Saving", &wb->chk_idle_yield);
             mu_checkbox(ctx, "Overscan Trim (1084x812)", &wb->chk_overscan_trim);
         } else {
-            mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
             mu_label(ctx, "SCSI Targets 0..6 (FEP Units 7..13). Saved to .scm; apply live or on Power On.");
 
-            mu_layout_row(ctx, 2, (int[]){ 200, -1 }, 22);
+            mu_layout_row(ctx, 2, (int[]){ 238, -1 }, rh_btn);
             if (mu_button(ctx, "Apply Disk Changes Live")) {
                 ui_apply_setup_scsi_live(wb);
             }
@@ -2054,7 +1975,12 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 }
 
                 mu_push_id(ctx, &tid, (int)sizeof(tid));
-                mu_layout_row(ctx, 6, (int[]){ 84, 62, 48, -140, 76, -1 }, 20);
+                int w_id = wb->large_font ? 102 : 90;
+                int w_kind = wb->large_font ? 90 : 76;
+                int w_mode = wb->large_font ? 62 : 54;
+                int w_browse = wb->large_font ? 104 : 92;
+                int w_tail = wb->large_font ? -186 : -166;
+                mu_layout_row(ctx, 6, (int[]){ w_id, w_kind, w_mode, w_tail, w_browse, -1 }, rh_inp);
                 mu_label(ctx, id_lbl);
 
                 if (mu_button(ctx, kind_lbl)) {
@@ -2126,7 +2052,8 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
 
                 if (sc->kind == SCSI_DEV_DISK && sc->overlay_enabled) {
                     mu_push_id(ctx, "ovl", 3);
-                    mu_layout_row(ctx, 4, (int[]){ 150, -140, 76, -1 }, 18);
+                    int w_ovl_lbl = wb->large_font ? 196 : 172;
+                    mu_layout_row(ctx, 4, (int[]){ w_ovl_lbl, w_tail, w_browse, -1 }, rh_inp);
                     mu_label(ctx, "  Overlay (.ovl):");
                     mu_textbox(ctx, sc->overlay_path, (int)sizeof(sc->overlay_path));
                     if (mu_button(ctx, "Browse...")) {
@@ -2143,7 +2070,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                     snprintf(ovl_lbl, sizeof(ovl_lbl), "  Live overlay active: %u dirty blocks",
                              (unsigned)live_ovl_blocks);
                     mu_push_id(ctx, "live_ovl", 8);
-                    mu_layout_row(ctx, 3, (int[]){ -210, 102, -1 }, 18);
+                    mu_layout_row(ctx, 3, (int[]){ -250, 120, -1 }, rh_inp);
                     mu_label(ctx, ovl_lbl);
                     bool arm_c = (wb->confirm_commit_tid == (int)tid);
                     if (mu_button(ctx, arm_c ? "Sure Commit?" : "Commit Ovl")) {
@@ -2196,12 +2123,15 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
         return;
     }
     mu_Context *ctx = &wb->mu;
-    const mu_Rect def_rect = mu_rect(80, 56, 680, 440);
+    const int rh_lbl = wb->large_font ? 25 : 22;
+    const int rh_inp = wb->large_font ? 28 : 25;
+    const int rh_btn = wb->large_font ? 31 : 27;
+    const mu_Rect def_rect = mu_rect(72, 54, 740, 500);
     ui_prepare_window_open(wb, &wb->reopen_media_manager, "Disk & Image Tools", def_rect);
 
     if (mu_begin_window(ctx, "Disk & Image Tools", def_rect)) {
-        mu_layout_row(ctx, 2, (int[]){ -210, -1 }, 22);
-        mu_label(ctx, "Disk image assignments are managed in Machine Setup -> Disks & SCSI.");
+        mu_layout_row(ctx, 2, (int[]){ -230, -1 }, rh_btn);
+        mu_label(ctx, "Disk image assignments live in Machine Setup -> Disks & SCSI.");
         if (mu_button(ctx, "Configure SCSI Disks...")) {
             ui_open_setup_tab(wb, 2);
         }
@@ -2254,7 +2184,7 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
 
                 mu_push_id(ctx, &tid, (int)sizeof(tid));
                 if (ovl) {
-                    mu_layout_row(ctx, 3, (int[]){ -210, 102, -1 }, 20);
+                    mu_layout_row(ctx, 3, (int[]){ -250, 120, -1 }, rh_inp);
                     mu_label(ctx, row_lbl);
                     bool arm_c = (wb->confirm_commit_tid == (int)tid);
                     if (mu_button(ctx, arm_c ? "Sure Commit?" : "Commit Ovl")) {
@@ -2291,19 +2221,19 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
                         }
                     }
                 } else {
-                    mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
                     mu_label(ctx, row_lbl);
                 }
                 mu_pop_id(ctx);
             }
             if (attached_count == 0) {
-                mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+                mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
                 mu_label(ctx, "(No SCSI targets currently attached)");
             }
         }
 
         if (mu_header_ex(ctx, "FEPFS & Disk Image Toolkit", MU_OPT_EXPANDED)) {
-            mu_layout_row(ctx, 5, (int[]){ 86, 68, 68, 68, -1 }, 20);
+            mu_layout_row(ctx, 5, (int[]){ 104, 76, 76, 80, -1 }, rh_inp);
             mu_label(ctx, "Size (MiB):");
             if (mu_button(ctx, "256")) {
                 snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "256");
@@ -2316,13 +2246,13 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
             }
             mu_textbox(ctx, wb->buf_create_mb, (int)sizeof(wb->buf_create_mb));
 
-            mu_layout_row(ctx, 2, (int[]){ 220, -1 }, 22);
+            mu_layout_row(ctx, 2, (int[]){ 268, -1 }, rh_btn);
             mu_checkbox(ctx, "Attach Created FEPFS to ID 0", &wb->chk_attach_t0);
             if (mu_button(ctx, "Create Initialized XL1200 FEPFS Disk...")) {
                 ui_launch_dialog(wb, DLG_CREATE_FEPFS, 0U, true, k_disk_filters, 2);
             }
 
-            mu_layout_row(ctx, 4, (int[]){ 154, 154, 180, -1 }, 22);
+            mu_layout_row(ctx, 4, (int[]){ 174, 174, 190, -1 }, rh_btn);
             if (mu_button(ctx, "Create Blank Disk...")) {
                 ui_launch_dialog(wb, DLG_CREATE_BLANK, 0U, true, k_disk_filters, 2);
             }
@@ -2350,13 +2280,13 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
                          (unsigned)pi->cylinders, (unsigned)pi->heads,
                          (unsigned)pi->pages_per_track, (unsigned)pi->fep_dpn,
                          pi->num_entries);
-                mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+                mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
                 mu_label(ctx, summary);
 
                 if (pi->num_entries > 0U) {
-                    mu_layout_row(ctx, 1, (int[]){ -1 }, 90);
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, 120);
                     mu_begin_panel(ctx, "probe_entries");
-                    mu_layout_row(ctx, 1, (int[]){ -1 }, 16);
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
                     for (size_t i = 0U; i < pi->num_entries; i++) {
                         char line[128];
                         snprintf(line, sizeof(line), "%-24s.%-6s v%-3u dpn=%-6u pages=%u",
@@ -2384,7 +2314,10 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
         wb_sync_net_serial_from_cfg(wb);
     }
     mu_Context *ctx = &wb->mu;
-    const mu_Rect def_rect = mu_rect(100, 68, 560, 440);
+    const int rh_lbl = wb->large_font ? 25 : 22;
+    const int rh_inp = wb->large_font ? 28 : 25;
+    const int rh_btn = wb->large_font ? 31 : 27;
+    const mu_Rect def_rect = mu_rect(92, 64, 660, 520);
     ui_prepare_window_open(wb, &wb->reopen_net_serial, "Network & Serial", def_rect);
 
     if (mu_begin_window(ctx, "Network & Serial", def_rect)) {
@@ -2402,10 +2335,10 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
             char stat_line[128];
             snprintf(stat_line, sizeof(stat_line),
                      "Counters: TX=%" PRIu64 "  RX=%" PRIu64 "  CD=%" PRIu64, tx, rx, cd);
-            mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
             mu_label(ctx, stat_line);
 
-            mu_layout_row(ctx, 4, (int[]){ 150, 110, 80, -1 }, 22);
+            mu_layout_row(ctx, 4, (int[]){ 178, 126, 84, -1 }, rh_btn);
             if (mu_button(ctx, cur_be == ETH_BACKEND_USER ? "[User NAT (slirp)]" : "User NAT (slirp)")) {
                 if (wb->host.cfg) {
                     wb->host.cfg->net_mode = ETH_BACKEND_USER;
@@ -2438,14 +2371,14 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
                 }
             }
 
-            mu_layout_row(ctx, 4, (int[]){ 92, 160, 88, -1 }, 20);
+            mu_layout_row(ctx, 4, (int[]){ 112, 180, 108, -1 }, rh_inp);
             mu_label(ctx, "Subnet CIDR:");
             mu_textbox(ctx, wb->buf_net_cidr, (int)sizeof(wb->buf_net_cidr));
             mu_label(ctx, "TAP Ifname:");
             mu_textbox(ctx, wb->buf_net_ifname, (int)sizeof(wb->buf_net_ifname));
 
             if (wb->host.cfg) {
-                mu_layout_row(ctx, 3, (int[]){ 92, -80, -1 }, 20);
+                mu_layout_row(ctx, 3, (int[]){ 112, -92, -1 }, rh_inp);
                 mu_label(ctx, "Add hostfwd:");
                 mu_textbox(ctx, wb->buf_hostfwd_new, (int)sizeof(wb->buf_hostfwd_new));
                 if (mu_button(ctx, "Add") && wb->buf_hostfwd_new[0] != '\0') {
@@ -2459,7 +2392,7 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
 
                 for (size_t i = 0U; i < wb->host.cfg->num_hostfwds; i++) {
                     mu_push_id(ctx, &i, (int)sizeof(i));
-                    mu_layout_row(ctx, 2, (int[]){ -74, -1 }, 18);
+                    mu_layout_row(ctx, 2, (int[]){ -92, -1 }, rh_inp);
                     mu_label(ctx, wb->host.cfg->hostfwds[i]);
                     if (mu_button(ctx, "Remove")) {
                         if (i + 1U < wb->host.cfg->num_hostfwds) {
@@ -2483,7 +2416,7 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
                 size_t cap = sizeof(wb->buf_serial_a);
                 mu_push_id(ctx, &ch, (int)sizeof(ch));
 
-                mu_layout_row(ctx, 3, (int[]){ 100, -84, -1 }, 20);
+                mu_layout_row(ctx, 3, (int[]){ 118, -96, -1 }, rh_inp);
                 mu_label(ctx, (ch == 0U) ? "Ch.A (Diag):" : "Ch.B (Bulk):");
                 mu_textbox(ctx, buf, (int)cap);
                 if (mu_button(ctx, "Apply")) {
@@ -2516,7 +2449,7 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
                              (unsigned)((st.dcd_cts_dsr & XL1200_SERIAL_MODEM_DSR) != 0U),
                              st.tx_bytes, st.rx_bytes,
                              st.last_error[0] ? st.last_error : "");
-                    mu_layout_row(ctx, 1, (int[]){ -1 }, 16);
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
                     mu_label(ctx, info);
                 }
                 mu_pop_id(ctx);
@@ -2533,7 +2466,10 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
         return;
     }
     mu_Context *ctx = &wb->mu;
-    const mu_Rect def_rect = mu_rect(120, 72, 600, 480);
+    const int rh_lbl = wb->large_font ? 25 : 22;
+    const int rh_inp = wb->large_font ? 28 : 25;
+    const int rh_btn = wb->large_font ? 31 : 27;
+    const mu_Rect def_rect = mu_rect(108, 68, 700, 540);
     ui_prepare_window_open(wb, &wb->reopen_debug, "Debug & Snapshots", def_rect);
 
     if (mu_begin_window(ctx, "Debug & Snapshots", def_rect)) {
@@ -2559,7 +2495,7 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
                      pc, sp, fp, lp, leds & 0x0FU,
                      paused ? "PAUSED " : "RUN ",
                      halted ? "HALTED" : "");
-            mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
             mu_label(ctx, reg_line);
 
             char cnt_line[128];
@@ -2568,7 +2504,7 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
         }
 
         /* 2. Snapshots, Capture & Hot-Reload */
-        mu_layout_row(ctx, 5, (int[]){ 106, 106, 114, 114, -1 }, 22);
+        mu_layout_row(ctx, 5, (int[]){ 128, 128, 134, 134, -1 }, rh_btn);
         if (mu_button(ctx, "Save .snap...")) {
             ui_launch_dialog(wb, DLG_SAVE_SNAP, 0U, true, k_snap_filters, 2);
         }
@@ -2600,7 +2536,7 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
 
         /* 3. Time-Travel Checkpoints */
         if (mu_header_ex(ctx, "Time-Travel Checkpoints", MU_OPT_EXPANDED)) {
-            mu_layout_row(ctx, 4, (int[]){ 170, 64, 130, -1 }, 20);
+            mu_layout_row(ctx, 4, (int[]){ 186, 74, 152, -1 }, rh_inp);
             mu_textbox(ctx, wb->buf_ckpt_label, (int)sizeof(wb->buf_ckpt_label));
             mu_checkbox(ctx, "Pin", &wb->chk_ckpt_pin);
             if (mu_button(ctx, "Take Checkpoint") && wb->host.ckpts && wb->host.cpu &&
@@ -2626,7 +2562,7 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
                 mu_label(ctx, mem_lbl);
             }
 
-            mu_layout_row(ctx, 3, (int[]){ 150, 120, -1 }, 20);
+            mu_layout_row(ctx, 3, (int[]){ 186, 136, -1 }, rh_inp);
             mu_label(ctx, "Auto-Interval (ins):");
             mu_textbox(ctx, wb->buf_ckpt_interval, (int)sizeof(wb->buf_ckpt_interval));
             if (mu_button(ctx, "Apply Auto") && wb->host.ckpts) {
@@ -2641,7 +2577,7 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
             }
 
             if (wb->host.ckpts) {
-                mu_layout_row(ctx, 1, (int[]){ -1 }, 110);
+                mu_layout_row(ctx, 1, (int[]){ -1 }, 130);
                 mu_begin_panel(ctx, "ckpt_list");
                 wb_lock(wb);
                 size_t n_ck = wb->host.ckpts->count;
@@ -2663,7 +2599,7 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
 
                 for (size_t i = 0U; i < n_ck; i++) {
                     mu_push_id(ctx, &ids[i], (int)sizeof(ids[i]));
-                    mu_layout_row(ctx, 4, (int[]){ 330, 68, 56, -1 }, 18);
+                    mu_layout_row(ctx, 4, (int[]){ -220, 82, 68, -1 }, rh_inp);
                     char row[144];
                     snprintf(row, sizeof(row), "#%u  %" PRIu64 "  %s %.63s",
                              (unsigned)ids[i], ins[i],
@@ -2699,7 +2635,7 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
 
         /* 4. Breakpoints & Watchpoints */
         if (mu_header_ex(ctx, "Breakpoints (0..7) & Watchpoints (0..3)", MU_OPT_EXPANDED)) {
-            mu_layout_row(ctx, 4, (int[]){ 120, 120, 96, -1 }, 20);
+            mu_layout_row(ctx, 4, (int[]){ 154, 146, 118, -1 }, rh_inp);
             mu_label(ctx, "BP VMA (hex/oct):");
             mu_textbox(ctx, wb->buf_bp_addr, (int)sizeof(wb->buf_bp_addr));
             if (mu_button(ctx, "Add BP") && wb->host.dbg) {
@@ -2718,7 +2654,7 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
                 wb_unlock(wb);
             }
 
-            mu_layout_row(ctx, 4, (int[]){ 120, 120, 96, -1 }, 20);
+            mu_layout_row(ctx, 4, (int[]){ 154, 146, 118, -1 }, rh_inp);
             mu_label(ctx, "WP Addr:");
             mu_textbox(ctx, wb->buf_wp_addr, (int)sizeof(wb->buf_wp_addr));
             if (mu_button(ctx, "Add WP VMA") && wb->host.mem) {
@@ -2788,17 +2724,18 @@ static void ui_draw_repl_window(UiWorkbench *wb) {
         return;
     }
     mu_Context *ctx = &wb->mu;
-    const mu_Rect def_rect = mu_rect(140, 100, 560, 360);
+    const int rh_btn = wb->large_font ? 31 : 27;
+    const mu_Rect def_rect = mu_rect(124, 92, 660, 420);
     ui_prepare_window_open(wb, &wb->reopen_repl, "s7 Lisp REPL", def_rect);
 
     if (mu_begin_window(ctx, "s7 Lisp REPL", def_rect)) {
-        mu_layout_row(ctx, 1, (int[]){ -1 }, -28);
+        mu_layout_row(ctx, 1, (int[]){ -1 }, -(rh_btn + 8));
         mu_begin_panel(ctx, "repl_out");
         mu_layout_row(ctx, 1, (int[]){ -1 }, -1);
         mu_text(ctx, wb->repl_log[0] ? wb->repl_log : "; s7 Scheme REPL ready. Type (emu/state) and press Enter.");
         mu_end_panel(ctx);
 
-        mu_layout_row(ctx, 3, (int[]){ -128, 60, -1 }, 22);
+        mu_layout_row(ctx, 3, (int[]){ -156, 72, -1 }, rh_btn);
         int res = mu_textbox(ctx, wb->repl_input, (int)sizeof(wb->repl_input));
         wb->repl_input_id = ctx->last_id;
         if ((res & MU_RES_SUBMIT) != 0) {
@@ -3115,25 +3052,28 @@ static void ui_overlay_render(void *vctx, void *sdl_renderer,
  * 8. Public Lifecycle & Test Introspection API                               *
  * ========================================================================== */
 
-static void ui_apply_dark_theme(mu_Context *ctx) {
-    mu_Style *s = ctx->style;
-    s->title_height = 22;
-    s->padding = 5;
-    s->spacing = 4;
-    s->colors[MU_COLOR_TEXT]        = mu_color(226, 232, 240, 255);
-    s->colors[MU_COLOR_BORDER]      = mu_color(64,  74,  88,  255);
-    s->colors[MU_COLOR_WINDOWBG]    = mu_color(24,  28,  34,  245);
-    s->colors[MU_COLOR_TITLEBG]     = mu_color(17,  21,  27,  255);
-    s->colors[MU_COLOR_TITLETEXT]   = mu_color(196, 214, 240, 255);
-    s->colors[MU_COLOR_PANELBG]     = mu_color(18,  21,  26,  255);
-    s->colors[MU_COLOR_BUTTON]      = mu_color(42,  50,  62,  255);
-    s->colors[MU_COLOR_BUTTONHOVER] = mu_color(58,  72,  92,  255);
-    s->colors[MU_COLOR_BUTTONFOCUS] = mu_color(74,  94,  122, 255);
-    s->colors[MU_COLOR_BASE]        = mu_color(14,  17,  22,  255);
-    s->colors[MU_COLOR_BASEHOVER]   = mu_color(22,  27,  35,  255);
-    s->colors[MU_COLOR_BASEFOCUS]   = mu_color(30,  38,  50,  255);
-    s->colors[MU_COLOR_SCROLLBASE]  = mu_color(20,  24,  30,  255);
-    s->colors[MU_COLOR_SCROLLTHUMB] = mu_color(72,  84,  102, 255);
+static void ui_apply_dark_theme(UiWorkbench *wb) {
+    mu_Style *s = wb->mu.style;
+    s->font           = (mu_Font)(wb->large_font ? &k_ui_font_large_atlas : &k_ui_font_normal_atlas);
+    s->title_height   = wb->large_font ? 32 : 28;
+    s->padding        = wb->large_font ? 9 : 8;
+    s->spacing        = wb->large_font ? 7 : 6;
+    s->scrollbar_size = 14;
+    s->thumb_size     = 12;
+    s->colors[MU_COLOR_TEXT]        = mu_color(238, 243, 250, 255);
+    s->colors[MU_COLOR_BORDER]      = mu_color(84,  98,  120, 255);
+    s->colors[MU_COLOR_WINDOWBG]    = mu_color(22,  26,  33,  252);
+    s->colors[MU_COLOR_TITLEBG]     = mu_color(31,  38,  50,  255);
+    s->colors[MU_COLOR_TITLETEXT]   = mu_color(232, 240, 252, 255);
+    s->colors[MU_COLOR_PANELBG]     = mu_color(16,  20,  26,  255);
+    s->colors[MU_COLOR_BUTTON]      = mu_color(48,  58,  74,  255);
+    s->colors[MU_COLOR_BUTTONHOVER] = mu_color(68,  84,  108, 255);
+    s->colors[MU_COLOR_BUTTONFOCUS] = mu_color(88,  110, 144, 255);
+    s->colors[MU_COLOR_BASE]        = mu_color(13,  16,  22,  255);
+    s->colors[MU_COLOR_BASEHOVER]   = mu_color(20,  26,  36,  255);
+    s->colors[MU_COLOR_BASEFOCUS]   = mu_color(26,  36,  52,  255);
+    s->colors[MU_COLOR_SCROLLBASE]  = mu_color(18,  22,  28,  255);
+    s->colors[MU_COLOR_SCROLLTHUMB] = mu_color(82,  96,  118, 255);
 }
 
 UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
@@ -3161,7 +3101,7 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
     mu_init(&wb->mu);
     wb->mu.text_width = ui_text_width;
     wb->mu.text_height = ui_text_height;
-    ui_apply_dark_theme(&wb->mu);
+    ui_apply_dark_theme(wb);
     wb_sync_setup_from_cfg(wb);
     wb_sync_net_serial_from_cfg(wb);
     return wb;
@@ -3185,9 +3125,11 @@ void ui_workbench_destroy(UiWorkbench *wb) {
          * the tiny 1KB mailbox avoids any UAF when the callback later returns. */
         wb->dlg_mb = NULL;
     }
-    if (wb->atlas_tex) {
-        SDL_DestroyTexture(wb->atlas_tex);
-        wb->atlas_tex = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (wb->atlas_tex[i]) {
+            SDL_DestroyTexture(wb->atlas_tex[i]);
+            wb->atlas_tex[i] = NULL;
+        }
     }
     free(wb);
 }
