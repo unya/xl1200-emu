@@ -1,0 +1,28 @@
+# Clean-Room C11 XL1200 Emulator (`emu/`) Invariants
+
+## 1. Clean-Room Source Boundaries
+- **Permitted sources only**: Consult only `genera-original/`, `I_Machine/`, and `docs/hardware-reference/` when verifying Ivory, Merlin, IFEP, or Genera behavior.
+- **Strictly forbidden**: Never read, inspect, grep, or cite `linux-vlm/`, `xl1200-emu/`, or `archive/`.
+
+## 2. `libivory_core.so` Hot-Reload ABI & ELF Hygiene
+- **Frozen state struct sizes**: Maintain `sizeof(IvoryCpu) == 4096U` and `sizeof(MerlinBoard) == 278528U` across live reloads. Never append fields that grow these structs; store new internal device state in bus-isolated unused register slots (for example `WD_REG_INT_ACTIVE_TARGET = 0x1DU` in `WD33C93A` state) so guest MMIO stays isolated and live hot-reload state remains ABI-compatible.
+- **Dynamic export & linkage boundaries**:
+  - `libivory_core.so` exports only `ivory_core_get_api` and has zero SDL/libslirp dependencies.
+  - The host shell (`ivory-xl1200`) imports zero direct symbols from `libivory_core.so` outside the versioned API table.
+- **Checking `.data`/`.bss` on `emu/build/obj/core/*.o`**: Always verify zero writable `.data` and `.bss` with **`readelf -WS`**, NOT `size`. `size` folds read-only `.data.rel.ro[.local]` (such as dispatch tables in `console_hw.o` and `core_api.o`) into its `data` column and produces false positives.
+
+## 3. Verified Ivory Rev 4/4A & Merlin Hardware Invariants
+- **Ivory Rev 4 / Rev 4A Trap Microstates (`emu/include/ivory_hw.h`)**:
+  - Both Rev 4 and Rev 4A report `%REGISTER-CHIP-REVISION = 4` and share the identical 2048-entry Rev 4 `*TRAP-DISPATCH-TABLE*`.
+  - Never pass raw `0U` or `(uint32_t)cycle` to `IVORY_TRAP_ERROR` (index `0` is `ILLEGAL-FULL-WORD-INSTRUCTION`). Always pass the exact `IVORY_REV4_USTATE_*` microstate constant (e.g., `IVORY_REV4_USTATE_MEMORY_DATA_ERROR = 0x0047` so Genera's `DECODE-MEMORY-DATA-ERROR` dispatches `CLOS:SLOT-UNBOUND`).
+- **WD33C93A Multi-Chunk DMA (`> 32 KiB` Merlin SCSI Transfers)**:
+  - Merlin's SCSI SRAM ring buffer is `32 KiB`, whereas Genera streams (such as `iso9660-input-stream-mixin`) issue `64 KiB` `READ_10` requests.
+  - When chunk DMA finishes with remaining transfer count, pause at `command-phase = 0x45` (`0x19` Data-In / `0x18` Data-Out) and resume cleanly on `scsi-transfer-reconnect`. Because `scsi-transfer-reconnect` clears `DEST_ID<2:0>` to `0`, track the active target in bus-isolated `WD_REG_INT_ACTIVE_TARGET` (`0x1DU`).
+- **RAM-Resident IFEP ROMs & Cold Power Reset**:
+  - `rom.dump` (`IFEP promJ`) loads into RAM (`0xF8001000..0xF80071F2`, entry `0xF8007162`). Cold `power-reset` zeroes RAM and must reload `--rom`/`--kernel` into RAM using saved `DebugCtlServer` boot fields.
+  - `debug_ctl_open()` calls `debug_ctl_init()` (`memset` on `DebugCtlServer`); save and restore `boot_rom_path`, `boot_kernel_path`, and `boot_entry_vma` across `debug_ctl_open()`.
+  - In `power-reset` tests, free RAM markers must stay above `0x00007200` (addresses inside `0x00001088..0x000071F2` overlap reloaded `rom.dump` section `[0]`).
+
+## 4. Live User Emulator Safety
+- Never kill, interrupt, pause, reset, or inject keyboard/console input into a running user `ivory-xl1200` instance (`/tmp/ivory-xl1200-*.sock`) unless explicitly requested.
+- Perform inspection strictly read-only via `./scripts/xl1200-ctl.sh`, and only issue `reload` with explicit user approval after `make -C emu clean all test test-e2e` and ELF hygiene checks pass.
