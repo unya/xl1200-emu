@@ -1,0 +1,2717 @@
+/*
+ * ui_workbench.c — microui Top Menu Bar & Floating Workbenches for XL1200 SDL3 Shell
+ *
+ * Clean-room C11 host-shell implementation:
+ *   - Embedded crisp 8x14 ASCII monospace bitmap font + UI icons rendered via a
+ *     single SDL_Texture (SDL_SCALEMODE_NEAREST) in window coordinates.
+ *   - 22px Top Menu Bar (Machine, Media, Net & Serial, Actions, Debug, View +
+ *     right-aligned s7 task spinner / Stop Task, Pause/Resume, KM badge, capture hint),
+ *     automatically hidden in fullscreen.
+ *   - Floating microui workbenches:
+ *       1. Machine Setup (Identity & NVRAM, Firmware & Memory, Open/Save/Save & Cold Boot)
+ *       2. Disk & Media Manager (SCSI 0..6 table + 2-click Commit/Reset Overlay + FEPFS tools)
+ *       3. Network & Serial (slirp/tap/off + hostfwd rules + Ch.A/Ch.B live serial config)
+ *       4. Actions menu + dynamic hotkey dispatch + Load Script
+ *       5. Debug, Snapshots & Time-Travel Checkpoints + s7 Lisp REPL with history & clipboard
+ *   - Native SDL3 Open/Save file dialogs with generation-guarded thread-safe mailbox.
+ *
+ * Threading invariant:
+ *   All ui_workbench_* functions and overlay callbacks run strictly on the Main Thread.
+ *   Direct reads/writes to shared cpu/mem/board/dbg are bracketed by host.lock_state /
+ *   host.unlock_state; s7 Scheme calls run unlocked (emu_script locks internally).
+ */
+
+#include "emu_os.h"
+#include "emu_io.h"
+#include "ivory_ui.h"
+#include "ivory_core_api.h"
+#include "ivory_fep_tools.h"
+#include "ivory_keymap.h"
+#include "ivory_script.h"
+#include "ivory_serial_host.h"
+#include "ivory_snapshot.h"
+#include "microui.h"
+
+#include <SDL3/SDL.h>
+#include <ctype.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ========================================================================== *
+ * 1. Embedded 8x14 Monospace Bitmap Font (ASCII 0x20..0x7E) & UI Icons       *
+ * ========================================================================== */
+
+#define UI_FONT_W          8
+#define UI_FONT_H          14
+#define UI_ATLAS_COLS      16
+#define UI_ATLAS_ROWS      7
+#define UI_ATLAS_W         (UI_ATLAS_COLS * UI_FONT_W)
+#define UI_ATLAS_H         (UI_ATLAS_ROWS * UI_FONT_H)
+
+/* Crisp 5x7 core bitmaps rendered at 1:1 with clean baseline/descender spacing inside 8x14 */
+static const uint8_t k_ascii_5x7[96][7] = {
+    /* 0x20 ' ' */ { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+    /* 0x21 '!' */ { 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 },
+    /* 0x22 '"' */ { 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00 },
+    /* 0x23 '#' */ { 0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00 },
+    /* 0x24 '$' */ { 0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04 },
+    /* 0x25 '%' */ { 0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03 },
+    /* 0x26 '&' */ { 0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D },
+    /* 0x27 ''' */ { 0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00 },
+    /* 0x28 '(' */ { 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02 },
+    /* 0x29 ')' */ { 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08 },
+    /* 0x2A '*' */ { 0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00 },
+    /* 0x2B '+' */ { 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00 },
+    /* 0x2C ',' */ { 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08 },
+    /* 0x2D '-' */ { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 },
+    /* 0x2E '.' */ { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C },
+    /* 0x2F '/' */ { 0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10 },
+    /* 0x30 '0' */ { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },
+    /* 0x31 '1' */ { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },
+    /* 0x32 '2' */ { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F },
+    /* 0x33 '3' */ { 0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E },
+    /* 0x34 '4' */ { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 },
+    /* 0x35 '5' */ { 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E },
+    /* 0x36 '6' */ { 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E },
+    /* 0x37 '7' */ { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 },
+    /* 0x38 '8' */ { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E },
+    /* 0x39 '9' */ { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C },
+    /* 0x3A ':' */ { 0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00 },
+    /* 0x3B ';' */ { 0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08 },
+    /* 0x3C '<' */ { 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02 },
+    /* 0x3D '=' */ { 0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00 },
+    /* 0x3E '>' */ { 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08 },
+    /* 0x3F '?' */ { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04 },
+    /* 0x40 '@' */ { 0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E },
+    /* 0x41 'A' */ { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 },
+    /* 0x42 'B' */ { 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E },
+    /* 0x43 'C' */ { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E },
+    /* 0x44 'D' */ { 0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E },
+    /* 0x45 'E' */ { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F },
+    /* 0x46 'F' */ { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 },
+    /* 0x47 'G' */ { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E },
+    /* 0x48 'H' */ { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 },
+    /* 0x49 'I' */ { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E },
+    /* 0x4A 'J' */ { 0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C },
+    /* 0x4B 'K' */ { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 },
+    /* 0x4C 'L' */ { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F },
+    /* 0x4D 'M' */ { 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 },
+    /* 0x4E 'N' */ { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 },
+    /* 0x4F 'O' */ { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E },
+    /* 0x50 'P' */ { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 },
+    /* 0x51 'Q' */ { 0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D },
+    /* 0x52 'R' */ { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 },
+    /* 0x53 'S' */ { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E },
+    /* 0x54 'T' */ { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 },
+    /* 0x55 'U' */ { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E },
+    /* 0x56 'V' */ { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 },
+    /* 0x57 'W' */ { 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11 },
+    /* 0x58 'X' */ { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 },
+    /* 0x59 'Y' */ { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 },
+    /* 0x5A 'Z' */ { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F },
+    /* 0x5B '[' */ { 0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E },
+    /* 0x5C '\' */ { 0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01 },
+    /* 0x5D ']' */ { 0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E },
+    /* 0x5E '^' */ { 0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00 },
+    /* 0x5F '_' */ { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F },
+    /* 0x60 '`' */ { 0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00 },
+    /* 0x61 'a' */ { 0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F },
+    /* 0x62 'b' */ { 0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E },
+    /* 0x63 'c' */ { 0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E },
+    /* 0x64 'd' */ { 0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F },
+    /* 0x65 'e' */ { 0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E },
+    /* 0x66 'f' */ { 0x06, 0x08, 0x1C, 0x08, 0x08, 0x08, 0x08 },
+    /* 0x67 'g' */ { 0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E },
+    /* 0x68 'h' */ { 0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11 },
+    /* 0x69 'i' */ { 0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E },
+    /* 0x6A 'j' */ { 0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C },
+    /* 0x6B 'k' */ { 0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12 },
+    /* 0x6C 'l' */ { 0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E },
+    /* 0x6D 'm' */ { 0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11 },
+    /* 0x6E 'n' */ { 0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11 },
+    /* 0x6F 'o' */ { 0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E },
+    /* 0x70 'p' */ { 0x00, 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10 },
+    /* 0x71 'q' */ { 0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x01 },
+    /* 0x72 'r' */ { 0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10 },
+    /* 0x73 's' */ { 0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E },
+    /* 0x74 't' */ { 0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06 },
+    /* 0x75 'u' */ { 0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D },
+    /* 0x76 'v' */ { 0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04 },
+    /* 0x77 'w' */ { 0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A },
+    /* 0x78 'x' */ { 0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11 },
+    /* 0x79 'y' */ { 0x00, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x0E },
+    /* 0x7A 'z' */ { 0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F },
+    /* 0x7B '{' */ { 0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02 },
+    /* 0x7C '|' */ { 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 },
+    /* 0x7D '}' */ { 0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08 },
+    /* 0x7E '~' */ { 0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00 },
+    /* 0x7F DEL */ { 0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F }
+};
+
+/* 4 microui icons (7x7 bitmaps centered in row 6 of the 8x14 atlas) */
+static const uint8_t k_icon_7x7[4][7] = {
+    /* MU_ICON_CLOSE (1): X */
+    { 0x41, 0x22, 0x14, 0x08, 0x14, 0x22, 0x41 },
+    /* MU_ICON_CHECK (2): checkmark */
+    { 0x00, 0x01, 0x02, 0x44, 0x28, 0x10, 0x00 },
+    /* MU_ICON_COLLAPSED (3): right triangle */
+    { 0x20, 0x30, 0x38, 0x3C, 0x38, 0x30, 0x20 },
+    /* MU_ICON_EXPANDED (4): down triangle */
+    { 0x00, 0x7F, 0x3E, 0x1C, 0x08, 0x00, 0x00 }
+};
+
+static int ui_text_width(mu_Font font, const char *str, int len) {
+    (void)font;
+    if (!str) {
+        return 0;
+    }
+    if (len < 0) {
+        len = (int)strlen(str);
+    }
+    return len * UI_FONT_W;
+}
+
+static int ui_text_height(mu_Font font) {
+    (void)font;
+    return UI_FONT_H;
+}
+
+static SDL_Texture *ui_build_atlas_texture(SDL_Renderer *renderer) {
+    if (!renderer) {
+        return NULL;
+    }
+    uint32_t *rgba = (uint32_t *)calloc((size_t)UI_ATLAS_W * (size_t)UI_ATLAS_H, sizeof(uint32_t));
+    if (!rgba) {
+        return NULL;
+    }
+
+    /* Rows 0..5: ASCII 0x20..0x7F */
+    for (int idx = 0; idx < 96; idx++) {
+        int col = idx % UI_ATLAS_COLS;
+        int row = idx / UI_ATLAS_COLS;
+        int base_x = col * UI_FONT_W + 1;
+        int base_y = row * UI_FONT_H + 3;
+        for (int gy = 0; gy < 7; gy++) {
+            uint8_t bits = k_ascii_5x7[idx][gy];
+            for (int gx = 0; gx < 5; gx++) {
+                if ((bits & (1U << (4 - gx))) != 0U) {
+                    int px = base_x + gx;
+                    int py = base_y + gy;
+                    rgba[(size_t)py * (size_t)UI_ATLAS_W + (size_t)px] = UINT32_C(0xFFFFFFFF);
+                }
+            }
+        }
+    }
+
+    /* Row 6 cols 0..3: MU_ICON_CLOSE..MU_ICON_EXPANDED */
+    for (int ic = 0; ic < 4; ic++) {
+        int base_x = ic * UI_FONT_W;
+        int base_y = 6 * UI_FONT_H + 3;
+        for (int gy = 0; gy < 7; gy++) {
+            uint8_t bits = k_icon_7x7[ic][gy];
+            for (int gx = 0; gx < 7; gx++) {
+                if ((bits & (1U << (6 - gx))) != 0U) {
+                    int px = base_x + gx;
+                    int py = base_y + gy;
+                    rgba[(size_t)py * (size_t)UI_ATLAS_W + (size_t)px] = UINT32_C(0xFFFFFFFF);
+                }
+            }
+        }
+    }
+
+    SDL_Texture *tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                                         SDL_TEXTUREACCESS_STATIC,
+                                         UI_ATLAS_W, UI_ATLAS_H);
+    if (tex) {
+        (void)SDL_UpdateTexture(tex, NULL, rgba, UI_ATLAS_W * (int)sizeof(uint32_t));
+        (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
+        (void)SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    }
+    free(rgba);
+    return tex;
+}
+
+/* ========================================================================== *
+ * 2. Workbench Internal State & File Dialog Mailbox                          *
+ * ========================================================================== */
+
+typedef enum UiTopMenu {
+    TOP_MENU_NONE   = 0,
+    TOP_MENU_MACHINE,
+    TOP_MENU_MEDIA,
+    TOP_MENU_NET,
+    TOP_MENU_ACTIONS,
+    TOP_MENU_DEBUG,
+    TOP_MENU_VIEW,
+    TOP_MENU_KEYMAP
+} UiTopMenu;
+
+typedef enum UiDialogPurpose {
+    DLG_NONE = 0,
+    DLG_OPEN_CONFIG,
+    DLG_SAVE_CONFIG_AS,
+    DLG_BROWSE_ROM,
+    DLG_BROWSE_KERNEL,
+    DLG_BROWSE_NVRAM,
+    DLG_ATTACH_DISK,
+    DLG_ATTACH_CDROM,
+    DLG_ATTACH_TAPE_RW,
+    DLG_ATTACH_TAPE_RO,
+    DLG_CREATE_TAPE,
+    DLG_CREATE_FEPFS,
+    DLG_CREATE_BLANK,
+    DLG_CONVERT_SRC,
+    DLG_CONVERT_DST,
+    DLG_INSPECT_IMG,
+    DLG_LOAD_SCRIPT,
+    DLG_SAVE_SNAP,
+    DLG_LOAD_SNAP,
+    DLG_SAVE_SCREENSHOT,
+    DLG_START_VIDEO_REC
+} UiDialogPurpose;
+
+typedef struct UiDialogMailbox {
+    EmuMutex        mu;
+    uint64_t        active_gen;
+    bool            in_flight;
+    bool            result_ready;
+    UiDialogPurpose purpose;
+    uint8_t         target_id;
+    char            path[1024];
+} UiDialogMailbox;
+
+typedef struct UiDialogRequest {
+    UiDialogMailbox *mb;
+    uint64_t         gen;
+    UiDialogPurpose  purpose;
+    uint8_t          target_id;
+} UiDialogRequest;
+
+static const SDL_DialogFileFilter k_scm_filters[2] = {
+    { "Scheme Config / Script (*.scm)", "scm" },
+    { "All Files", "*" }
+};
+static const SDL_DialogFileFilter k_rom_filters[2] = {
+    { "ROM / Kernel (*.dump, *.fep, *.flod, *.bin)", "dump;fep;flod;bin" },
+    { "All Files", "*" }
+};
+static const SDL_DialogFileFilter k_nvram_filters[2] = {
+    { "NVRAM Image (*.nvram, *.bin)", "nvram;bin" },
+    { "All Files", "*" }
+};
+static const SDL_DialogFileFilter k_disk_filters[2] = {
+    { "Disk / CD / Tape (*.raw, *.img, *.iso, *.tap)", "raw;img;iso;tap;tpc" },
+    { "All Files", "*" }
+};
+static const SDL_DialogFileFilter k_cd_filters[2] = {
+    { "CD-ROM Image (*.iso, *.img)", "iso;img" },
+    { "All Files", "*" }
+};
+static const SDL_DialogFileFilter k_tape_filters[2] = {
+    { "SIMH Tape (*.tap, *.tpc)", "tap;tpc" },
+    { "All Files", "*" }
+};
+static const SDL_DialogFileFilter k_snap_filters[2] = {
+    { "Snapshot (*.snap)", "snap" },
+    { "All Files", "*" }
+};
+static const SDL_DialogFileFilter k_img_filters[2] = {
+    { "Screenshot (*.ppm, *.pbm)", "ppm;pbm" },
+    { "All Files", "*" }
+};
+static const SDL_DialogFileFilter k_y4m_filters[2] = {
+    { "YUV4MPEG2 Video (*.y4m)", "y4m" },
+    { "All Files", "*" }
+};
+
+#define UI_REPL_LOG_CAP     8192U
+#define UI_REPL_HIST_CAP    32U
+#define UI_REPL_INPUT_CAP   512U
+
+struct UiWorkbench {
+    UiWorkbenchHost host;
+    mu_Context      mu;
+    SDL_Texture    *atlas_tex;
+    SDL_Renderer   *atlas_renderer;
+    UiDialogMailbox *dlg_mb; /* Heap-allocated; ref-kept or generation-guarded */
+
+    /* Menu & floating window visibility */
+    UiTopMenu       open_menu;
+    int             open_menu_x;
+    bool            last_click_dismissed_menu;
+    bool            win_machine_setup;
+    bool            reopen_machine_setup;
+    bool            win_media_manager;
+    bool            win_net_serial;
+    bool            win_debug;
+    bool            win_repl;
+
+    /* Status banner */
+    char            status_msg[256];
+    uint32_t        frame_counter;
+
+    /* Machine Setup staging buffers */
+    int             setup_tab; /* 0 = Identity & NVRAM, 1 = Firmware & Memory */
+    bool            setup_staged;
+    char            buf_machine_name[128];
+    char            buf_main_serial[32];
+    char            buf_main_mfg_days[32];
+    char            buf_io_serial[32];
+    char            buf_io_part[32];
+    char            buf_main_rev[16];
+    char            buf_io_rev[16];
+    char            buf_mem_rev[16];
+    char            buf_bp_rev[16];
+    int             chk_sony_monitor;
+    char            buf_mac[32];
+    char            buf_nvram_path[512];
+    int             chk_rtc_historical;
+    char            buf_rtc_year[16];
+    char            buf_rom_path[512];
+    char            buf_kernel_path[512];
+    int             setup_ram_mw;
+    int             chk_realtime_clock;
+    int             chk_idle_yield;
+    int             chk_overscan_trim;
+
+    /* Media Manager staging state */
+    int             confirm_commit_tid;
+    int             confirm_reset_tid;
+    char            buf_create_mb[32];
+    int             chk_attach_t0;
+    char            buf_convert_src[512];
+    bool            has_probe_info;
+    char            probe_path[512];
+    FepImageInfo    probe_info;
+
+    /* Network & Serial staging buffers */
+    char            buf_net_cidr[64];
+    char            buf_net_ifname[64];
+    char            buf_hostfwd_new[128];
+    char            buf_serial_a[256];
+    char            buf_serial_b[256];
+    bool            net_serial_synced;
+
+    /* Debug & Checkpoints staging buffers */
+    char            buf_ckpt_label[64];
+    int             chk_ckpt_pin;
+    char            buf_ckpt_interval[32];
+    char            buf_bp_addr[32];
+    char            buf_wp_addr[32];
+
+    /* s7 REPL state */
+    char            repl_log[UI_REPL_LOG_CAP];
+    char            repl_input[UI_REPL_INPUT_CAP];
+    char            repl_hist[UI_REPL_HIST_CAP][UI_REPL_INPUT_CAP];
+    size_t          repl_hist_count;
+    int             repl_hist_pos;
+    mu_Id           repl_input_id;
+
+    /* Test & capture guard state */
+    bool            last_want_text_input;
+    bool            last_hover_any;
+    int             last_out_w;
+    int             last_out_h;
+    bool            last_is_fullscreen;
+};
+
+/* Global mutex protecting late file dialog callbacks after destroy */
+static EmuMutex g_ui_dlg_mu;
+static bool     g_ui_dlg_mu_ready = false;
+
+static void ui_dlg_mu_ensure(void) {
+    if (!g_ui_dlg_mu_ready) {
+        emu_mutex_init(&g_ui_dlg_mu);
+        g_ui_dlg_mu_ready = true;
+    }
+}
+
+static void wb_lock(UiWorkbench *wb) {
+    if (wb && wb->host.lock_state) {
+        wb->host.lock_state(wb->host.host_ctx);
+    }
+}
+
+static void wb_unlock(UiWorkbench *wb) {
+    if (wb && wb->host.unlock_state) {
+        wb->host.unlock_state(wb->host.host_ctx);
+    }
+}
+
+static void wb_set_status(UiWorkbench *wb, const char *msg) {
+    if (!wb) {
+        return;
+    }
+    snprintf(wb->status_msg, sizeof(wb->status_msg), "%s", msg ? msg : "");
+}
+
+static const char *path_basename(const char *path) {
+    if (!path || path[0] == '\0') {
+        return "(none)";
+    }
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; p++) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    return (base[0] != '\0') ? base : path;
+}
+
+static bool parse_mac_str(const char *s, uint8_t out_mac[6]) {
+    unsigned b[6];
+    if (!s || sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x",
+                     &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (b[i] > 0xFFU) {
+            return false;
+        }
+        out_mac[i] = (uint8_t)b[i];
+    }
+    return true;
+}
+
+static bool parse_u32_auto(const char *s, uint32_t *out) {
+    if (!s || s[0] == '\0' || !out) {
+        return false;
+    }
+    while (*s == ' ' || *s == '\t') {
+        s++;
+    }
+    int base = 10;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16;
+        s += 2;
+    } else if (s[0] == '#' && (s[1] == 'o' || s[1] == 'O')) {
+        base = 8;
+        s += 2;
+    } else if (s[0] == '0' && (s[1] == 'o' || s[1] == 'O')) {
+        base = 8;
+        s += 2;
+    }
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, base);
+    if (!end || end == s) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
+    if (!wb || !wb->host.cfg) {
+        return;
+    }
+    const EmuMachineConfig *c = wb->host.cfg;
+    snprintf(wb->buf_machine_name, sizeof(wb->buf_machine_name), "%s",
+             c->name[0] ? c->name : "XL1200");
+    snprintf(wb->buf_main_serial, sizeof(wb->buf_main_serial), "%u",
+             (unsigned)(c->identity.main_serial ? c->identity.main_serial : 1200U));
+    snprintf(wb->buf_main_mfg_days, sizeof(wb->buf_main_mfg_days), "%u",
+             (unsigned)(c->identity.main_mfg_days ? c->identity.main_mfg_days : 3650U));
+    snprintf(wb->buf_io_serial, sizeof(wb->buf_io_serial), "%u",
+             (unsigned)c->identity.io0_serial);
+    snprintf(wb->buf_io_part, sizeof(wb->buf_io_part), "%u",
+             (unsigned)c->identity.io0_part_number);
+    snprintf(wb->buf_main_rev, sizeof(wb->buf_main_rev), "%u", (unsigned)c->identity.io0_mfg_rev);
+    snprintf(wb->buf_io_rev, sizeof(wb->buf_io_rev), "%u", (unsigned)c->identity.io0_func_rev);
+    snprintf(wb->buf_mem_rev, sizeof(wb->buf_mem_rev), "%u", (unsigned)c->identity.io0_minor_rev);
+    snprintf(wb->buf_bp_rev, sizeof(wb->buf_bp_rev), "%u", (unsigned)c->identity.io0_mfg_days);
+    wb->chk_sony_monitor = (c->identity.monitor_type == 1U) ? 1 : 0;
+    snprintf(wb->buf_mac, sizeof(wb->buf_mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+             c->identity.mac_addr[0], c->identity.mac_addr[1], c->identity.mac_addr[2],
+             c->identity.mac_addr[3], c->identity.mac_addr[4], c->identity.mac_addr[5]);
+    snprintf(wb->buf_nvram_path, sizeof(wb->buf_nvram_path), "%s", c->nvram_path);
+    snprintf(wb->buf_rom_path, sizeof(wb->buf_rom_path), "%s", c->rom_path);
+    snprintf(wb->buf_kernel_path, sizeof(wb->buf_kernel_path), "%s", c->kernel_path);
+    wb->setup_ram_mw = (c->ram_mw >= 8U) ? (int)c->ram_mw : 8;
+    wb->chk_realtime_clock = c->realtime_clock ? 1 : 0;
+    wb->chk_idle_yield = c->idle_yield ? 1 : 0;
+    wb->chk_overscan_trim = c->overscan_trim ? 1 : 0;
+    if (wb->buf_rtc_year[0] == '\0') {
+        snprintf(wb->buf_rtc_year, sizeof(wb->buf_rtc_year), "1993");
+    }
+    wb->setup_staged = true;
+}
+
+static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
+    if (!wb || !wb->host.cfg) {
+        return;
+    }
+    EmuMachineConfig *c = wb->host.cfg;
+    uint32_t v = 0U;
+    snprintf(c->name, sizeof(c->name), "%s", wb->buf_machine_name);
+    if (parse_u32_auto(wb->buf_main_serial, &v)) {
+        c->identity.main_serial = v;
+    }
+    if (parse_u32_auto(wb->buf_main_mfg_days, &v)) {
+        c->identity.main_mfg_days = (uint16_t)v;
+    }
+    if (parse_u32_auto(wb->buf_io_serial, &v)) {
+        c->identity.io0_serial = v;
+    }
+    if (parse_u32_auto(wb->buf_io_part, &v)) {
+        c->identity.io0_part_number = v;
+    }
+    if (parse_u32_auto(wb->buf_main_rev, &v)) {
+        c->identity.io0_mfg_rev = (uint8_t)v;
+    }
+    if (parse_u32_auto(wb->buf_io_rev, &v)) {
+        c->identity.io0_func_rev = (uint8_t)v;
+    }
+    if (parse_u32_auto(wb->buf_mem_rev, &v)) {
+        c->identity.io0_minor_rev = (uint8_t)v;
+    }
+    if (parse_u32_auto(wb->buf_bp_rev, &v)) {
+        c->identity.io0_mfg_days = (uint16_t)v;
+    }
+    c->identity.monitor_type = wb->chk_sony_monitor ? 1U : 0U;
+    uint8_t parsed_mac[6];
+    if (parse_mac_str(wb->buf_mac, parsed_mac)) {
+        memcpy(c->identity.mac_addr, parsed_mac, 6U);
+        c->has_custom_mac = true;
+    }
+    snprintf(c->nvram_path, sizeof(c->nvram_path), "%s", wb->buf_nvram_path);
+    snprintf(c->rom_path, sizeof(c->rom_path), "%s", wb->buf_rom_path);
+    snprintf(c->kernel_path, sizeof(c->kernel_path), "%s", wb->buf_kernel_path);
+    c->ram_mw = (wb->setup_ram_mw >= 8) ? (uint32_t)wb->setup_ram_mw : 8U;
+    c->realtime_clock = (wb->chk_realtime_clock != 0);
+    c->clock_pref = c->realtime_clock ? EMU_CLOCK_REALTIME : EMU_CLOCK_DETERMINISTIC;
+    c->idle_yield = (wb->chk_idle_yield != 0);
+    c->overscan_trim = (wb->chk_overscan_trim != 0);
+    c->has_machine_def = true;
+}
+
+static void wb_sync_net_serial_from_cfg(UiWorkbench *wb) {
+    if (!wb) {
+        return;
+    }
+    if (wb->host.cfg) {
+        snprintf(wb->buf_net_cidr, sizeof(wb->buf_net_cidr), "%s",
+                 wb->host.cfg->net_cidr[0] ? wb->host.cfg->net_cidr : "10.0.2.0/24");
+        snprintf(wb->buf_net_ifname, sizeof(wb->buf_net_ifname), "%s",
+                 wb->host.cfg->net_ifname);
+        snprintf(wb->buf_serial_a, sizeof(wb->buf_serial_a), "%s",
+                 wb->host.cfg->serial_a[0] ? wb->host.cfg->serial_a : "none");
+        snprintf(wb->buf_serial_b, sizeof(wb->buf_serial_b), "%s",
+                 wb->host.cfg->serial_b[0] ? wb->host.cfg->serial_b : "none");
+    }
+    wb->net_serial_synced = true;
+}
+
+static void wb_repl_append(UiWorkbench *wb, const char *text) {
+    if (!wb || !text || text[0] == '\0') {
+        return;
+    }
+    size_t cur_len = strlen(wb->repl_log);
+    size_t add_len = strlen(text);
+    if (cur_len + add_len + 2U >= UI_REPL_LOG_CAP) {
+        /* Drop oldest half of transcript */
+        size_t cut = cur_len / 2U;
+        while (cut < cur_len && wb->repl_log[cut] != '\n') {
+            cut++;
+        }
+        if (cut < cur_len) {
+            cut++;
+        }
+        size_t keep = cur_len - cut;
+        memmove(wb->repl_log, wb->repl_log + cut, keep + 1U);
+        cur_len = keep;
+    }
+    if (cur_len + add_len + 1U < UI_REPL_LOG_CAP) {
+        memcpy(wb->repl_log + cur_len, text, add_len + 1U);
+        cur_len += add_len;
+        if (cur_len > 0U && wb->repl_log[cur_len - 1U] != '\n' &&
+            cur_len + 1U < UI_REPL_LOG_CAP) {
+            wb->repl_log[cur_len++] = '\n';
+            wb->repl_log[cur_len] = '\0';
+        }
+    }
+}
+
+/* ========================================================================== *
+ * 3. Thread-Safe Native SDL3 File Dialog Dispatch                            *
+ * ========================================================================== */
+
+static void SDLCALL ui_sdl_dialog_cb(void *userdata, const char * const *filelist, int filter) {
+    (void)filter;
+    UiDialogRequest *req = (UiDialogRequest *)userdata;
+    if (!req) {
+        return;
+    }
+
+    emu_mutex_lock(&g_ui_dlg_mu);
+    if (req->mb && req->gen == req->mb->active_gen) {
+        req->mb->in_flight = false;
+        if (filelist && filelist[0] && filelist[0][0] != '\0') {
+            req->mb->result_ready = true;
+            req->mb->purpose = req->purpose;
+            req->mb->target_id = req->target_id;
+            snprintf(req->mb->path, sizeof(req->mb->path), "%s", filelist[0]);
+        }
+    }
+    emu_mutex_unlock(&g_ui_dlg_mu);
+    free(req);
+}
+
+static void ui_launch_dialog(UiWorkbench *wb, UiDialogPurpose purpose, uint8_t target_id,
+                             bool is_save, const SDL_DialogFileFilter *filters, int nfilters) {
+    if (!wb || !wb->dlg_mb) {
+        return;
+    }
+    ui_dlg_mu_ensure();
+    emu_mutex_lock(&g_ui_dlg_mu);
+    if (wb->dlg_mb->in_flight) {
+        emu_mutex_unlock(&g_ui_dlg_mu);
+        return;
+    }
+    uint64_t gen = wb->dlg_mb->active_gen;
+    wb->dlg_mb->in_flight = true;
+    emu_mutex_unlock(&g_ui_dlg_mu);
+
+    UiDialogRequest *req = (UiDialogRequest *)malloc(sizeof(UiDialogRequest));
+    if (!req) {
+        emu_mutex_lock(&g_ui_dlg_mu);
+        if (wb->dlg_mb->active_gen == gen) {
+            wb->dlg_mb->in_flight = false;
+        }
+        emu_mutex_unlock(&g_ui_dlg_mu);
+        return;
+    }
+    req->mb = wb->dlg_mb;
+    req->gen = gen;
+    req->purpose = purpose;
+    req->target_id = target_id;
+
+    SDL_Window *parent = wb->atlas_renderer ? SDL_GetRenderWindow(wb->atlas_renderer) : NULL;
+    if (is_save) {
+        SDL_ShowSaveFileDialog(ui_sdl_dialog_cb, req, parent, filters, nfilters, NULL);
+    } else {
+        SDL_ShowOpenFileDialog(ui_sdl_dialog_cb, req, parent, filters, nfilters, NULL, false);
+    }
+}
+
+static void ui_attach_media_target(UiWorkbench *wb, uint8_t tid, ScsiDeviceKind kind,
+                                   const char *path, bool ro) {
+    if (!wb || !path || path[0] == '\0' || tid >= WD33C93_MAX_TARGETS) {
+        return;
+    }
+    const IvoryCoreApi *api = (wb->host.core_loader) ? wb->host.core_loader->api : NULL;
+    if (!api || !wb->host.board) {
+        wb_set_status(wb, "ERR: core API unavailable");
+        return;
+    }
+
+    IvoryStatus st = IVORY_ERR_IO;
+    wb_lock(wb);
+    if (kind == SCSI_DEV_CDROM) {
+        st = api->scsi_wd33c93_attach_cdrom(&wb->host.board->scsi, tid, path);
+    } else if (kind == SCSI_DEV_TAPE) {
+        st = api->scsi_wd33c93_attach_tape(&wb->host.board->scsi, tid, path, ro);
+    } else {
+        st = api->scsi_wd33c93_attach_disk(&wb->host.board->scsi, tid, path, ro);
+    }
+    if (st == IVORY_OK) {
+        if (wb->host.dbg) {
+            snprintf(wb->host.dbg->scsi_base_paths[tid],
+                     sizeof(wb->host.dbg->scsi_base_paths[tid]), "%s", path);
+            wb->host.dbg->scsi_overlay_paths[tid][0] = '\0';
+        }
+        if (wb->host.cfg && tid < EMU_MACHINE_MAX_SCSI) {
+            wb->host.cfg->scsi[tid].kind = kind;
+            snprintf(wb->host.cfg->scsi[tid].path,
+                     sizeof(wb->host.cfg->scsi[tid].path), "%s", path);
+            wb->host.cfg->scsi[tid].read_only = ro;
+            wb->host.cfg->scsi[tid].overlay_enabled = false;
+        }
+        if (wb->host.con && (kind == SCSI_DEV_CDROM || kind == SCSI_DEV_TAPE)) {
+            sdl_console_set_media_label(wb->host.con, tid, path);
+        }
+    }
+    wb_unlock(wb);
+
+    if (st == IVORY_OK) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Attached target %u: %s", (unsigned)tid, path_basename(path));
+        wb_set_status(wb, msg);
+    } else {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "ERR attaching target %u: %s",
+                 (unsigned)tid, debug_ctl_status_name(st));
+        wb_set_status(wb, msg);
+    }
+}
+
+static void ui_detach_media_target(UiWorkbench *wb, uint8_t tid) {
+    const IvoryCoreApi *api = (wb && wb->host.core_loader) ? wb->host.core_loader->api : NULL;
+    if (!api || !wb->host.board || tid >= WD33C93_MAX_TARGETS) {
+        return;
+    }
+    wb_lock(wb);
+    api->scsi_wd33c93_detach_target(&wb->host.board->scsi, tid);
+    if (wb->host.dbg) {
+        wb->host.dbg->scsi_base_paths[tid][0] = '\0';
+        wb->host.dbg->scsi_overlay_paths[tid][0] = '\0';
+    }
+    if (wb->host.cfg && tid < EMU_MACHINE_MAX_SCSI) {
+        wb->host.cfg->scsi[tid].kind = SCSI_DEV_NONE;
+        wb->host.cfg->scsi[tid].path[0] = '\0';
+        wb->host.cfg->scsi[tid].overlay_enabled = false;
+    }
+    if (wb->host.con) {
+        sdl_console_set_media_label(wb->host.con, tid, NULL);
+    }
+    wb_unlock(wb);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Detached SCSI target %u", (unsigned)tid);
+    wb_set_status(wb, msg);
+}
+
+static void ui_drain_dialog_result(UiWorkbench *wb) {
+    if (!wb || !wb->dlg_mb) {
+        return;
+    }
+    UiDialogPurpose purpose = DLG_NONE;
+    uint8_t tid = 0U;
+    char path[1024];
+    bool ready = false;
+
+    ui_dlg_mu_ensure();
+    emu_mutex_lock(&g_ui_dlg_mu);
+    if (wb->dlg_mb->result_ready) {
+        ready = true;
+        purpose = wb->dlg_mb->purpose;
+        tid = wb->dlg_mb->target_id;
+        snprintf(path, sizeof(path), "%s", wb->dlg_mb->path);
+        wb->dlg_mb->result_ready = false;
+        wb->dlg_mb->purpose = DLG_NONE;
+        wb->dlg_mb->path[0] = '\0';
+    }
+    emu_mutex_unlock(&g_ui_dlg_mu);
+
+    if (!ready) {
+        return;
+    }
+
+    char err[256] = "";
+    switch (purpose) {
+    case DLG_OPEN_CONFIG: {
+        EmuScriptCtx *sc = (wb->host.script_ctx) ? *wb->host.script_ctx : NULL;
+        if (sc && emu_script_eval_file(sc, path, err, sizeof(err))) {
+            if (wb->host.active_config_path && wb->host.active_config_path_cap > 0U) {
+                snprintf(wb->host.active_config_path, wb->host.active_config_path_cap, "%s", path);
+            }
+            wb_sync_setup_from_cfg(wb);
+            wb_sync_net_serial_from_cfg(wb);
+            wb_set_status(wb, "Loaded config .scm");
+        } else {
+            wb_set_status(wb, err[0] ? err : "Failed to load .scm");
+        }
+        break;
+    }
+    case DLG_SAVE_CONFIG_AS:
+        wb_stage_setup_to_cfg(wb);
+        if (wb->host.cfg && emu_script_save_machine_config(wb->host.cfg, path, err, sizeof(err))) {
+            if (wb->host.active_config_path && wb->host.active_config_path_cap > 0U) {
+                snprintf(wb->host.active_config_path, wb->host.active_config_path_cap, "%s", path);
+            }
+            wb_set_status(wb, "Saved machine config");
+        } else {
+            wb_set_status(wb, err[0] ? err : "Failed to save config");
+        }
+        break;
+
+    case DLG_BROWSE_ROM:
+        snprintf(wb->buf_rom_path, sizeof(wb->buf_rom_path), "%.511s", path);
+        break;
+    case DLG_BROWSE_KERNEL:
+        snprintf(wb->buf_kernel_path, sizeof(wb->buf_kernel_path), "%.511s", path);
+        break;
+    case DLG_BROWSE_NVRAM:
+        snprintf(wb->buf_nvram_path, sizeof(wb->buf_nvram_path), "%.511s", path);
+        break;
+
+    case DLG_ATTACH_DISK:
+        ui_attach_media_target(wb, tid, SCSI_DEV_DISK, path, false);
+        break;
+    case DLG_ATTACH_CDROM:
+        ui_attach_media_target(wb, tid, SCSI_DEV_CDROM, path, true);
+        break;
+    case DLG_ATTACH_TAPE_RW:
+        ui_attach_media_target(wb, tid, SCSI_DEV_TAPE, path, false);
+        break;
+    case DLG_ATTACH_TAPE_RO:
+        ui_attach_media_target(wb, tid, SCSI_DEV_TAPE, path, true);
+        break;
+    case DLG_CREATE_TAPE:
+        if (fep_tools_create_tape(path, err, sizeof(err)) == IVORY_OK) {
+            ui_attach_media_target(wb, tid, SCSI_DEV_TAPE, path, false);
+        } else {
+            wb_set_status(wb, err[0] ? err : "Failed to create tape");
+        }
+        break;
+    case DLG_CREATE_FEPFS: {
+        uint32_t mb = 256U;
+        (void)parse_u32_auto(wb->buf_create_mb, &mb);
+        if (mb < 8U) {
+            mb = 256U;
+        }
+        if (fep_tools_create_fepfs(path, (uint64_t)mb, err, sizeof(err)) == IVORY_OK) {
+            wb_set_status(wb, "Created FEPFS disk image");
+            if (wb->chk_attach_t0) {
+                ui_attach_media_target(wb, 0U, SCSI_DEV_DISK, path, false);
+            }
+        } else {
+            wb_set_status(wb, err[0] ? err : "Failed to create FEPFS disk");
+        }
+        break;
+    }
+    case DLG_CREATE_BLANK: {
+        uint32_t mb = 256U;
+        (void)parse_u32_auto(wb->buf_create_mb, &mb);
+        if (mb < 1U) {
+            mb = 256U;
+        }
+        if (fep_tools_create_blank(path, (uint64_t)mb, err, sizeof(err)) == IVORY_OK) {
+            wb_set_status(wb, "Created blank raw disk image");
+        } else {
+            wb_set_status(wb, err[0] ? err : "Failed to create blank disk");
+        }
+        break;
+    }
+    case DLG_CONVERT_SRC:
+        snprintf(wb->buf_convert_src, sizeof(wb->buf_convert_src), "%.511s", path);
+        ui_launch_dialog(wb, DLG_CONVERT_DST, 0U, true, k_disk_filters, 2);
+        break;
+    case DLG_CONVERT_DST:
+        if (fep_tools_convert_macivory(wb->buf_convert_src, path, err, sizeof(err)) == IVORY_OK) {
+            wb_set_status(wb, "Converted MacIvory image to XL1200");
+        } else {
+            wb_set_status(wb, err[0] ? err : "MacIvory conversion failed");
+        }
+        break;
+    case DLG_INSPECT_IMG:
+        memset(&wb->probe_info, 0, sizeof(wb->probe_info));
+        if (fep_tools_probe(path, &wb->probe_info, err, sizeof(err)) == IVORY_OK) {
+            wb->has_probe_info = true;
+            snprintf(wb->probe_path, sizeof(wb->probe_path), "%.511s", path);
+            wb_set_status(wb, "Inspected image");
+        } else {
+            wb->has_probe_info = false;
+            wb_set_status(wb, err[0] ? err : "Probe failed");
+        }
+        break;
+    case DLG_LOAD_SCRIPT: {
+        EmuScriptCtx *sc = (wb->host.script_ctx) ? *wb->host.script_ctx : NULL;
+        if (sc && emu_script_eval_file(sc, path, err, sizeof(err))) {
+            wb_set_status(wb, "Loaded script .scm");
+        } else {
+            wb_set_status(wb, err[0] ? err : "Script load failed");
+        }
+        break;
+    }
+    case DLG_SAVE_SNAP:
+        if (wb->host.save_snapshot) {
+            if (wb->host.save_snapshot(wb->host.host_ctx, path, err, sizeof(err))) {
+                wb_set_status(wb, "Snapshot saved");
+            } else {
+                wb_set_status(wb, err[0] ? err : "Snapshot save failed");
+            }
+        } else if (wb->host.cpu && wb->host.board && wb->host.mem) {
+            const IvoryCoreApi *api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+            wb_lock(wb);
+            IvoryStatus st = ivory_snap_save_file(path, wb->host.cpu, wb->host.mem,
+                                                  wb->host.board, wb->host.ckpts, api);
+            wb_unlock(wb);
+            wb_set_status(wb, (st == IVORY_OK) ? "Snapshot saved" : "Snapshot save failed");
+        }
+        break;
+    case DLG_LOAD_SNAP:
+        if (wb->host.load_snapshot) {
+            if (wb->host.load_snapshot(wb->host.host_ctx, path, err, sizeof(err))) {
+                wb_set_status(wb, "Snapshot loaded");
+            } else {
+                wb_set_status(wb, err[0] ? err : "Snapshot load failed");
+            }
+        } else if (wb->host.cpu && wb->host.board && wb->host.mem) {
+            const IvoryCoreApi *api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+            wb_lock(wb);
+            IvoryStatus st = ivory_snap_load_file(path, wb->host.cpu, wb->host.mem,
+                                                  wb->host.board, wb->host.ckpts, api);
+            wb_unlock(wb);
+            wb_set_status(wb, (st == IVORY_OK) ? "Snapshot loaded" : "Snapshot load failed");
+        }
+        break;
+    case DLG_SAVE_SCREENSHOT:
+        if (wb->host.take_screenshot) {
+            if (wb->host.take_screenshot(wb->host.host_ctx, path, true, err, sizeof(err))) {
+                wb_set_status(wb, "Screenshot saved");
+            } else {
+                wb_set_status(wb, err[0] ? err : "Screenshot failed");
+            }
+        } else if (wb->host.con && wb->host.mem) {
+            wb_lock(wb);
+            IvoryStatus st = debug_ctl_dump_panel_ppm(path, wb->host.con, wb->host.mem, false);
+            wb_unlock(wb);
+            wb_set_status(wb, (st == IVORY_OK) ? "Screenshot saved" : "Screenshot failed");
+        }
+        break;
+    case DLG_START_VIDEO_REC:
+        if (wb->host.toggle_video_rec) {
+            if (wb->host.toggle_video_rec(wb->host.host_ctx, path, 15U, err, sizeof(err))) {
+                wb_set_status(wb, "Video recording started");
+            } else {
+                wb_set_status(wb, err[0] ? err : "Video rec start failed");
+            }
+        } else if (wb->host.dbg && wb->host.con && wb->host.mem && wb->host.cpu) {
+            wb_lock(wb);
+            IvoryStatus st = video_rec_start(&wb->host.dbg->video_rec, path, 15U,
+                                             wb->host.con, wb->host.mem,
+                                             wb->host.cpu->microsecond_clock);
+            wb_unlock(wb);
+            wb_set_status(wb, (st == IVORY_OK) ? "Video recording started"
+                                               : "Video rec start failed");
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* ========================================================================== *
+ * 4. microui Rendering into SDL3 SDL_Renderer                                *
+ * ========================================================================== */
+
+static void ui_draw_atlas_glyph(SDL_Renderer *r, SDL_Texture *atlas,
+                                int atlas_idx, float dx, float dy, mu_Color col) {
+    int c = atlas_idx % UI_ATLAS_COLS;
+    int row = atlas_idx / UI_ATLAS_COLS;
+    SDL_FRect src = {
+        (float)(c * UI_FONT_W),
+        (float)(row * UI_FONT_H),
+        (float)UI_FONT_W,
+        (float)UI_FONT_H
+    };
+    SDL_FRect dst = { dx, dy, (float)UI_FONT_W, (float)UI_FONT_H };
+    SDL_SetTextureColorMod(atlas, col.r, col.g, col.b);
+    SDL_SetTextureAlphaMod(atlas, col.a);
+    SDL_RenderTexture(r, atlas, &src, &dst);
+}
+
+static void ui_flush_mu_commands(UiWorkbench *wb, SDL_Renderer *r) {
+    if (!wb || !r) {
+        return;
+    }
+    if (wb->atlas_renderer != r) {
+        if (wb->atlas_tex) {
+            SDL_DestroyTexture(wb->atlas_tex);
+            wb->atlas_tex = NULL;
+        }
+        wb->atlas_renderer = r;
+        wb->atlas_tex = ui_build_atlas_texture(r);
+    }
+
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    mu_Command *cmd = NULL;
+    while (mu_next_command(&wb->mu, &cmd)) {
+        switch (cmd->type) {
+        case MU_COMMAND_CLIP:
+            if (cmd->clip.rect.w >= 0x1000000 || cmd->clip.rect.h >= 0x1000000) {
+                SDL_SetRenderClipRect(r, NULL);
+            } else {
+                SDL_Rect cr = {
+                    cmd->clip.rect.x,
+                    cmd->clip.rect.y,
+                    cmd->clip.rect.w,
+                    cmd->clip.rect.h
+                };
+                SDL_SetRenderClipRect(r, &cr);
+            }
+            break;
+
+        case MU_COMMAND_RECT: {
+            SDL_FRect fr = {
+                (float)cmd->rect.rect.x,
+                (float)cmd->rect.rect.y,
+                (float)cmd->rect.rect.w,
+                (float)cmd->rect.rect.h
+            };
+            SDL_SetRenderDrawColor(r, cmd->rect.color.r, cmd->rect.color.g,
+                                   cmd->rect.color.b, cmd->rect.color.a);
+            SDL_RenderFillRect(r, &fr);
+            break;
+        }
+
+        case MU_COMMAND_TEXT:
+            if (wb->atlas_tex) {
+                float tx = (float)cmd->text.pos.x;
+                float ty = (float)cmd->text.pos.y;
+                for (const char *p = cmd->text.str; *p != '\0'; p++) {
+                    unsigned char ch = (unsigned char)*p;
+                    if (ch >= 0x20U && ch <= 0x7FU) {
+                        ui_draw_atlas_glyph(r, wb->atlas_tex, (int)(ch - 0x20U),
+                                            tx, ty, cmd->text.color);
+                    }
+                    tx += (float)UI_FONT_W;
+                }
+            }
+            break;
+
+        case MU_COMMAND_ICON:
+            if (wb->atlas_tex && cmd->icon.id >= MU_ICON_CLOSE && cmd->icon.id < MU_ICON_MAX) {
+                int slot = 96 + (cmd->icon.id - MU_ICON_CLOSE);
+                float ix = (float)cmd->icon.rect.x +
+                           (float)(cmd->icon.rect.w - UI_FONT_W) * 0.5f;
+                float iy = (float)cmd->icon.rect.y +
+                           (float)(cmd->icon.rect.h - UI_FONT_H) * 0.5f;
+                ui_draw_atlas_glyph(r, wb->atlas_tex, slot, ix, iy, cmd->icon.color);
+            }
+            break;
+
+        default:
+            break;
+        }
+    }
+    SDL_SetRenderClipRect(r, NULL);
+}
+
+/* ========================================================================== *
+ * 5. Top 22px Menu Bar & Dropdown Menus                                      *
+ * ========================================================================== */
+
+static void ui_toggle_pause(UiWorkbench *wb) {
+    if (!wb) {
+        return;
+    }
+    bool cur_paused = (wb->host.con) ? wb->host.con->cpu_paused : false;
+    if (wb->host.set_paused) {
+        wb->host.set_paused(wb->host.host_ctx, !cur_paused);
+    } else if (wb->host.dbg && wb->host.con) {
+        wb_lock(wb);
+        wb->host.dbg->paused = !cur_paused;
+        wb->host.con->cpu_paused = !cur_paused;
+        wb_unlock(wb);
+    }
+}
+
+static void ui_do_cold_reset(UiWorkbench *wb, bool unpause) {
+    char err[256] = "";
+    if (wb->host.cold_boot_from_cfg) {
+        if (wb->host.cold_boot_from_cfg(wb->host.host_ctx, unpause, err, sizeof(err))) {
+            wb_set_status(wb, "Cold power reset complete");
+        } else {
+            wb_set_status(wb, err[0] ? err : "Cold reset failed");
+        }
+    } else if (wb->host.dbg && wb->host.cpu && wb->host.board) {
+        wb_lock(wb);
+        IvoryStatus st = debug_ctl_power_reset(wb->host.dbg, wb->host.cpu, wb->host.board,
+                                               unpause, err, sizeof(err));
+        wb_unlock(wb);
+        wb_set_status(wb, (st == IVORY_OK) ? "Cold power reset complete"
+                                           : (err[0] ? err : "Cold reset failed"));
+    }
+}
+
+static void ui_do_reload_core(UiWorkbench *wb) {
+    char err[256] = "";
+    if (wb->host.reload_core) {
+        if (wb->host.reload_core(wb->host.host_ctx, err, sizeof(err))) {
+            wb_set_status(wb, "Core hot-reloaded");
+        } else {
+            wb_set_status(wb, err[0] ? err : "Hot-reload failed");
+        }
+    } else if (wb->host.core_loader) {
+        wb_lock(wb);
+        IvoryStatus st = ivory_core_loader_reload(wb->host.core_loader, NULL, err, sizeof(err));
+        wb_unlock(wb);
+        wb_set_status(wb, (st == IVORY_OK) ? "Core hot-reloaded"
+                                           : (err[0] ? err : "Hot-reload failed"));
+    }
+}
+
+static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
+    mu_Context *ctx = &wb->mu;
+    mu_Container *bar = mu_get_container(ctx, "##menubar");
+    if (bar) {
+        bar->rect = mu_rect(0, 0, out_w, XL1200_TOP_MENUBAR_HEIGHT);
+        bar->open = 1;
+    }
+
+    int old_pad = ctx->style->padding;
+    int old_spc = ctx->style->spacing;
+    ctx->style->padding = 2;
+    ctx->style->spacing = 2;
+
+    int opt = MU_OPT_NOTITLE | MU_OPT_NORESIZE | MU_OPT_NOSCROLL | MU_OPT_NOCLOSE;
+    if (mu_begin_window_ex(ctx, "##menubar", mu_rect(0, 0, out_w, XL1200_TOP_MENUBAR_HEIGHT), opt)) {
+        EmuScriptCtx *sc = wb->host.script_ctx ? *wb->host.script_ctx : NULL;
+        size_t active_tasks = sc ? emu_script_task_count(sc) : 0U;
+        bool is_paused = wb->host.con ? wb->host.con->cpu_paused : false;
+        bool is_unconf = wb->host.unconfigured ? *wb->host.unconfigured : false;
+        uint32_t km_id = wb->host.con ? sdl_console_get_keymap(wb->host.con) : 0U;
+        const IvoryKeymapInfo *kinfo = ivory_keymap_info((IvoryKeymapId)km_id);
+
+        char km_lbl[24];
+        snprintf(km_lbl, sizeof(km_lbl), "KM:%s", (kinfo && kinfo->badge_tag) ? kinfo->badge_tag : "XL");
+
+        /* Compute flexible spacer width between left menus and right quick-controls */
+        int left_w = 66 + 52 + 104 + 66 + 52 + 46 + 12;
+        int stop_w = (active_tasks > 0U) ? 88 : 0;
+        int pause_w = 62;
+        int km_w = 64;
+        int hint_w = 186;
+        int right_w = stop_w + pause_w + km_w + hint_w + 16;
+        int spacer_w = out_w - left_w - right_w;
+        if (spacer_w < 8) {
+            spacer_w = 8;
+        }
+
+        if (active_tasks > 0U) {
+            int widths[11] = { 66, 52, 104, 66, 52, 46, spacer_w, stop_w, pause_w, km_w, hint_w };
+            mu_layout_row(ctx, 11, widths, 18);
+        } else {
+            int widths[10] = { 66, 52, 104, 66, 52, 46, spacer_w, pause_w, km_w, hint_w };
+            mu_layout_row(ctx, 10, widths, 18);
+        }
+
+        if (mu_button(ctx, "Machine")) {
+            wb->open_menu = (wb->open_menu == TOP_MENU_MACHINE) ? TOP_MENU_NONE : TOP_MENU_MACHINE;
+            wb->open_menu_x = 2;
+        }
+        if (mu_button(ctx, "Media")) {
+            wb->open_menu = (wb->open_menu == TOP_MENU_MEDIA) ? TOP_MENU_NONE : TOP_MENU_MEDIA;
+            wb->open_menu_x = 70;
+        }
+        if (mu_button(ctx, "Net & Serial")) {
+            wb->open_menu = (wb->open_menu == TOP_MENU_NET) ? TOP_MENU_NONE : TOP_MENU_NET;
+            wb->open_menu_x = 124;
+        }
+        if (mu_button(ctx, "Actions")) {
+            wb->open_menu = (wb->open_menu == TOP_MENU_ACTIONS) ? TOP_MENU_NONE : TOP_MENU_ACTIONS;
+            wb->open_menu_x = 230;
+        }
+        if (mu_button(ctx, "Debug")) {
+            wb->open_menu = (wb->open_menu == TOP_MENU_DEBUG) ? TOP_MENU_NONE : TOP_MENU_DEBUG;
+            wb->open_menu_x = 298;
+        }
+        if (mu_button(ctx, "View")) {
+            wb->open_menu = (wb->open_menu == TOP_MENU_VIEW) ? TOP_MENU_NONE : TOP_MENU_VIEW;
+            wb->open_menu_x = 352;
+        }
+
+        /* Flexible spacer / brief status notice */
+        mu_label(ctx, wb->status_msg[0] ? wb->status_msg : "");
+
+        if (active_tasks > 0U) {
+            static const char k_spin[4] = { '|', '/', '-', '\\' };
+            char stop_lbl[32];
+            snprintf(stop_lbl, sizeof(stop_lbl), "%c Stop Task",
+                     k_spin[(wb->frame_counter >> 2) & 3U]);
+            if (mu_button(ctx, stop_lbl) && sc) {
+                emu_script_cancel_all_tasks(sc);
+                wb_set_status(wb, "Cancelled s7 tasks");
+            }
+        }
+
+        if (mu_button(ctx, is_paused ? "Resume" : "Pause")) {
+            ui_toggle_pause(wb);
+        }
+
+        if (mu_button(ctx, km_lbl)) {
+            wb->open_menu = (wb->open_menu == TOP_MENU_KEYMAP) ? TOP_MENU_NONE : TOP_MENU_KEYMAP;
+            wb->open_menu_x = out_w - 260;
+            if (wb->open_menu_x < 4) {
+                wb->open_menu_x = 4;
+            }
+        }
+
+        const char *hint = is_unconf ? "Setup Machine to Boot"
+                         : is_paused ? "Paused (Click Resume)"
+                                     : "Click screen to capture";
+        mu_label(ctx, hint);
+
+        mu_end_window(ctx);
+    }
+
+    ctx->style->padding = old_pad;
+    ctx->style->spacing = old_spc;
+}
+
+static void ui_open_window(UiWorkbench *wb, bool *flag, const char *title) {
+    if (!wb || !flag || !title) {
+        return;
+    }
+    *flag = true;
+    mu_Container *cnt = mu_get_container(&wb->mu, title);
+    if (cnt) {
+        cnt->open = 1;
+        mu_bring_to_front(&wb->mu, cnt);
+    }
+}
+
+static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
+    if (wb->open_menu == TOP_MENU_NONE) {
+        return;
+    }
+    mu_Context *ctx = &wb->mu;
+    int drop_w = (wb->open_menu == TOP_MENU_KEYMAP) ? 284
+               : (wb->open_menu == TOP_MENU_ACTIONS) ? 240
+                                                     : 224;
+    int drop_x = wb->open_menu_x;
+    if (drop_x + drop_w > out_w - 4) {
+        drop_x = out_w - drop_w - 4;
+    }
+    if (drop_x < 2) {
+        drop_x = 2;
+    }
+
+    int opt = MU_OPT_NOTITLE | MU_OPT_NORESIZE | MU_OPT_NOSCROLL | MU_OPT_NOCLOSE | MU_OPT_AUTOSIZE;
+    mu_Container *cnt = mu_get_container(ctx, "##dropdown");
+    if (cnt) {
+        cnt->rect.x = drop_x;
+        cnt->rect.y = XL1200_TOP_MENUBAR_HEIGHT;
+        cnt->rect.w = drop_w;
+        cnt->open = 1;
+        mu_bring_to_front(ctx, cnt);
+    }
+
+    if (mu_begin_window_ex(ctx, "##dropdown",
+                           mu_rect(drop_x, XL1200_TOP_MENUBAR_HEIGHT, drop_w, 120), opt)) {
+        mu_layout_row(ctx, 1, (int[]){ drop_w - 12 }, 20);
+
+        if (wb->open_menu == TOP_MENU_MACHINE) {
+            if (mu_button_ex(ctx, "Configure Machine...", 0, 0)) {
+                ui_open_window(wb, &wb->win_machine_setup, "Machine Setup");
+                wb_sync_setup_from_cfg(wb);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Open Config (.scm)...", 0, 0)) {
+                ui_launch_dialog(wb, DLG_OPEN_CONFIG, 0U, false, k_scm_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Save Config", 0, 0)) {
+                const char *p = (wb->host.active_config_path && wb->host.active_config_path[0])
+                                    ? wb->host.active_config_path
+                                    : NULL;
+                if (p && wb->host.cfg) {
+                    char err[256] = "";
+                    wb_stage_setup_to_cfg(wb);
+                    if (emu_script_save_machine_config(wb->host.cfg, p, err, sizeof(err))) {
+                        wb_set_status(wb, "Saved config");
+                    } else {
+                        wb_set_status(wb, err[0] ? err : "Save failed");
+                    }
+                } else {
+                    ui_launch_dialog(wb, DLG_SAVE_CONFIG_AS, 0U, true, k_scm_filters, 2);
+                }
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Save Config As...", 0, 0)) {
+                ui_launch_dialog(wb, DLG_SAVE_CONFIG_AS, 0U, true, k_scm_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Pause / Resume", 0, 0)) {
+                ui_toggle_pause(wb);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Send NMI (Drop to FEP)", 0, 0)) {
+                if (wb->host.con) {
+                    wb_lock(wb);
+                    wb->host.con->nmi_requested = true;
+                    wb_unlock(wb);
+                }
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Warm VME Reset", 0, 0)) {
+                if (wb->host.con) {
+                    wb_lock(wb);
+                    wb->host.con->reset_requested = true;
+                    wb_unlock(wb);
+                }
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Cold Power Reset", 0, 0)) {
+                ui_do_cold_reset(wb, true);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Quit", 0, 0)) {
+                if (wb->host.request_quit) {
+                    wb->host.request_quit(wb->host.host_ctx);
+                } else if (wb->host.con) {
+                    wb->host.con->quit_requested = true;
+                }
+                wb->open_menu = TOP_MENU_NONE;
+            }
+        } else if (wb->open_menu == TOP_MENU_MEDIA) {
+            if (mu_button_ex(ctx, "SCSI & Disk Manager...", 0, 0)) {
+                ui_open_window(wb, &wb->win_media_manager, "Disk & Media Manager");
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Insert / Swap CD (ID 4)...", 0, 0)) {
+                ui_launch_dialog(wb, DLG_ATTACH_CDROM, 4U, false, k_cd_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Eject CD-ROM (ID 4)", 0, 0)) {
+                ui_detach_media_target(wb, 4U);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Insert Tape RW (ID 5)...", 0, 0)) {
+                ui_launch_dialog(wb, DLG_ATTACH_TAPE_RW, 5U, false, k_tape_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Insert Tape RO (ID 5)...", 0, 0)) {
+                ui_launch_dialog(wb, DLG_ATTACH_TAPE_RO, 5U, false, k_tape_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Create Blank Tape...", 0, 0)) {
+                ui_launch_dialog(wb, DLG_CREATE_TAPE, 5U, true, k_tape_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Eject Tape (ID 5)", 0, 0)) {
+                ui_detach_media_target(wb, 5U);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+        } else if (wb->open_menu == TOP_MENU_NET) {
+            if (mu_button_ex(ctx, "Network & Serial...", 0, 0)) {
+                ui_open_window(wb, &wb->win_net_serial, "Network & Serial");
+                wb_sync_net_serial_from_cfg(wb);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+        } else if (wb->open_menu == TOP_MENU_ACTIONS) {
+            EmuScriptCtx *sc = wb->host.script_ctx ? *wb->host.script_ctx : NULL;
+            size_t n_act = sc ? emu_script_action_count(sc) : 0U;
+            if (n_act == 0U) {
+                mu_label(ctx, "(No actions defined)");
+            }
+            for (size_t i = 0U; i < n_act; i++) {
+                EmuScriptAction act;
+                if (emu_script_action_get(sc, i, &act)) {
+                    char row[144];
+                    if (act.hotkey[0] != '\0') {
+                        snprintf(row, sizeof(row), "%s [%s]", act.label, act.hotkey);
+                    } else {
+                        snprintf(row, sizeof(row), "%s", act.label);
+                    }
+                    mu_push_id(ctx, &i, (int)sizeof(i));
+                    if (mu_button_ex(ctx, row, 0, 0)) {
+                        char err[256] = "";
+                        if (!emu_script_run_action(sc, act.sym, err, sizeof(err))) {
+                            wb_set_status(wb, err[0] ? err : "Action error");
+                        } else {
+                            wb_set_status(wb, "Action started");
+                        }
+                        wb->open_menu = TOP_MENU_NONE;
+                    }
+                    mu_pop_id(ctx);
+                }
+            }
+            if (mu_button_ex(ctx, "Load Script (.scm)...", 0, 0)) {
+                ui_launch_dialog(wb, DLG_LOAD_SCRIPT, 0U, false, k_scm_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Cancel Running Actions", 0, 0)) {
+                if (sc) {
+                    emu_script_cancel_all_tasks(sc);
+                }
+                wb_set_status(wb, "Cancelled actions");
+                wb->open_menu = TOP_MENU_NONE;
+            }
+        } else if (wb->open_menu == TOP_MENU_DEBUG) {
+            if (mu_button_ex(ctx, "Debug & Snapshots...", 0, 0)) {
+                ui_open_window(wb, &wb->win_debug, "Debug & Snapshots");
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "s7 Lisp REPL...", 0, 0)) {
+                ui_open_window(wb, &wb->win_repl, "s7 Lisp REPL");
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Save Snapshot...", 0, 0)) {
+                ui_launch_dialog(wb, DLG_SAVE_SNAP, 0U, true, k_snap_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Load Snapshot...", 0, 0)) {
+                ui_launch_dialog(wb, DLG_LOAD_SNAP, 0U, false, k_snap_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Save Screenshot...", 0, 0)) {
+                ui_launch_dialog(wb, DLG_SAVE_SCREENSHOT, 0U, true, k_img_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Hot-Reload Core", 0, 0)) {
+                ui_do_reload_core(wb);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+        } else if (wb->open_menu == TOP_MENU_VIEW) {
+            if (mu_button_ex(ctx, "Toggle Fullscreen (F11)", 0, 0)) {
+                if (wb->host.toggle_fullscreen) {
+                    wb->host.toggle_fullscreen(wb->host.host_ctx);
+                } else if (wb->atlas_renderer) {
+                    SDL_Window *w = SDL_GetRenderWindow(wb->atlas_renderer);
+                    if (w) {
+                        bool fs = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0U;
+                        (void)SDL_SetWindowFullscreen(w, !fs);
+                    }
+                }
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Toggle Overscan Trim", 0, 0)) {
+                if (wb->host.con) {
+                    wb_lock(wb);
+                    wb->host.con->overscan_trim = !wb->host.con->overscan_trim;
+                    __atomic_store_n(&wb->host.con->vram_dirty, true, __ATOMIC_RELEASE);
+                    wb_unlock(wb);
+                }
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Toggle Status LED Bezel", 0, 0)) {
+                if (wb->host.con) {
+                    wb_lock(wb);
+                    wb->host.con->status_bar_enabled = !wb->host.con->status_bar_enabled;
+                    __atomic_store_n(&wb->host.con->vram_dirty, true, __ATOMIC_RELEASE);
+                    wb_unlock(wb);
+                }
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Keyboard Mapping...", 0, 0)) {
+                wb->open_menu = TOP_MENU_KEYMAP;
+            }
+        } else if (wb->open_menu == TOP_MENU_KEYMAP) {
+            uint32_t cur_km = wb->host.con ? sdl_console_get_keymap(wb->host.con) : 0U;
+            for (uint32_t i = 0U; i < (uint32_t)IVORY_KEYMAP_COUNT; i++) {
+                const IvoryKeymapInfo *info = ivory_keymap_info((IvoryKeymapId)i);
+                char line[128];
+                snprintf(line, sizeof(line), "%c [%s] %s",
+                         (i == cur_km) ? '*' : ' ',
+                         (info && info->badge_tag) ? info->badge_tag : "?",
+                         (info && info->display_name) ? info->display_name : "Unknown");
+                mu_push_id(ctx, &i, (int)sizeof(i));
+                if (mu_button_ex(ctx, line, 0, 0)) {
+                    if (wb->host.con) {
+                        sdl_console_set_keymap(wb->host.con, i);
+                    }
+                    if (wb->host.cfg) {
+                        wb->host.cfg->keymap_id = i;
+                    }
+                    wb->open_menu = TOP_MENU_NONE;
+                }
+                mu_pop_id(ctx);
+            }
+        }
+        mu_end_window(ctx);
+    }
+}
+
+/* ========================================================================== *
+ * 6. Floating Workbench Windows (§6.3)                                       *
+ * ========================================================================== */
+
+static void ui_draw_machine_setup(UiWorkbench *wb) {
+    if (!wb->win_machine_setup) {
+        return;
+    }
+    if (!wb->setup_staged) {
+        wb_sync_setup_from_cfg(wb);
+    }
+    mu_Context *ctx = &wb->mu;
+    if (wb->reopen_machine_setup) {
+        mu_Container *cnt = mu_get_container(ctx, "Machine Setup");
+        if (cnt) {
+            cnt->open = 1;
+            mu_bring_to_front(ctx, cnt);
+        }
+        wb->reopen_machine_setup = false;
+    }
+
+    if (mu_begin_window(ctx, "Machine Setup", mu_rect(60, 44, 560, 440))) {
+        const char *cfg_p = (wb->host.active_config_path && wb->host.active_config_path[0])
+                                ? wb->host.active_config_path
+                                : "(unsaved)";
+        char hdr[160];
+        snprintf(hdr, sizeof(hdr), "Profile: %s", path_basename(cfg_p));
+        mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+        mu_label(ctx, hdr);
+
+        mu_layout_row(ctx, 4, (int[]){ 112, 74, 96, -1 }, 22);
+        if (mu_button(ctx, "Open .scm...")) {
+            ui_launch_dialog(wb, DLG_OPEN_CONFIG, 0U, false, k_scm_filters, 2);
+        }
+        if (mu_button(ctx, "Save")) {
+            if (wb->host.active_config_path && wb->host.active_config_path[0] && wb->host.cfg) {
+                char err[256] = "";
+                wb_stage_setup_to_cfg(wb);
+                if (emu_script_save_machine_config(wb->host.cfg, wb->host.active_config_path,
+                                                   err, sizeof(err))) {
+                    wb_set_status(wb, "Saved config");
+                } else {
+                    wb_set_status(wb, err[0] ? err : "Save failed");
+                }
+            } else {
+                ui_launch_dialog(wb, DLG_SAVE_CONFIG_AS, 0U, true, k_scm_filters, 2);
+            }
+        }
+        if (mu_button(ctx, "Save As...")) {
+            ui_launch_dialog(wb, DLG_SAVE_CONFIG_AS, 0U, true, k_scm_filters, 2);
+        }
+        if (mu_button(ctx, "Save & Cold Boot")) {
+            char err[256] = "";
+            wb_stage_setup_to_cfg(wb);
+            if (wb->host.active_config_path && wb->host.active_config_path[0] && wb->host.cfg) {
+                (void)emu_script_save_machine_config(wb->host.cfg, wb->host.active_config_path,
+                                                     err, sizeof(err));
+            }
+            if (wb->host.apply_identity_and_nvram) {
+                (void)wb->host.apply_identity_and_nvram(wb->host.host_ctx, err, sizeof(err));
+            }
+            ui_do_cold_reset(wb, true);
+            if (wb->host.unconfigured) {
+                *wb->host.unconfigured = false;
+            }
+            wb->win_machine_setup = false;
+        }
+
+        /* Tabs */
+        mu_layout_row(ctx, 2, (int[]){ 200, 200 }, 22);
+        if (mu_button(ctx, wb->setup_tab == 0 ? "[Identity & NVRAM]" : "Identity & NVRAM")) {
+            wb->setup_tab = 0;
+        }
+        if (mu_button(ctx, wb->setup_tab == 1 ? "[Firmware & Memory]" : "Firmware & Memory")) {
+            wb->setup_tab = 1;
+        }
+
+        if (wb->setup_tab == 0) {
+            mu_layout_row(ctx, 2, (int[]){ 150, -1 }, 20);
+            mu_label(ctx, "Machine Name:");
+            mu_textbox(ctx, wb->buf_machine_name, (int)sizeof(wb->buf_machine_name));
+
+            mu_layout_row(ctx, 4, (int[]){ 150, 110, 120, -1 }, 20);
+            mu_label(ctx, "Main Serial:");
+            mu_textbox(ctx, wb->buf_main_serial, (int)sizeof(wb->buf_main_serial));
+            mu_label(ctx, "Mfg Days:");
+            mu_textbox(ctx, wb->buf_main_mfg_days, (int)sizeof(wb->buf_main_mfg_days));
+
+            mu_layout_row(ctx, 4, (int[]){ 150, 110, 120, -1 }, 20);
+            mu_label(ctx, "I/O #0 Serial:");
+            mu_textbox(ctx, wb->buf_io_serial, (int)sizeof(wb->buf_io_serial));
+            mu_label(ctx, "I/O Part #:");
+            mu_textbox(ctx, wb->buf_io_part, (int)sizeof(wb->buf_io_part));
+
+            mu_layout_row(ctx, 4, (int[]){ 150, 80, 120, -1 }, 20);
+            mu_label(ctx, "Main / IO Rev:");
+            mu_textbox(ctx, wb->buf_main_rev, (int)sizeof(wb->buf_main_rev));
+            mu_textbox(ctx, wb->buf_io_rev, (int)sizeof(wb->buf_io_rev));
+            mu_checkbox(ctx, "Sony Monitor", &wb->chk_sony_monitor);
+
+            mu_layout_row(ctx, 3, (int[]){ 150, 190, -1 }, 20);
+            mu_label(ctx, "MAC (08:00:05..):");
+            mu_textbox(ctx, wb->buf_mac, (int)sizeof(wb->buf_mac));
+            if (mu_button(ctx, "Gen Symbolics MAC")) {
+                uint64_t t = emu_mono_ns() ^ ((uint64_t)emu_pid() << 16);
+                snprintf(wb->buf_mac, sizeof(wb->buf_mac), "08:00:05:%02X:%02X:%02X",
+                         (unsigned)((t >> 16) & 0xFFU),
+                         (unsigned)((t >> 8) & 0xFFU),
+                         (unsigned)(t & 0xFFU));
+            }
+
+            mu_layout_row(ctx, 3, (int[]){ 150, -100, -1 }, 20);
+            mu_label(ctx, "NVRAM File:");
+            mu_textbox(ctx, wb->buf_nvram_path, (int)sizeof(wb->buf_nvram_path));
+            if (mu_button(ctx, "Browse...")) {
+                ui_launch_dialog(wb, DLG_BROWSE_NVRAM, 0U, false, k_nvram_filters, 2);
+            }
+
+            mu_layout_row(ctx, 3, (int[]){ 150, 170, -1 }, 22);
+            mu_checkbox(ctx, "Historical RTC", &wb->chk_rtc_historical);
+            mu_textbox(ctx, wb->buf_rtc_year, (int)sizeof(wb->buf_rtc_year));
+            if (mu_button(ctx, "Save NVRAM Now")) {
+                char err[256] = "";
+                wb_stage_setup_to_cfg(wb);
+                if (wb->host.save_nvram_now) {
+                    if (wb->host.save_nvram_now(wb->host.host_ctx, err, sizeof(err))) {
+                        wb_set_status(wb, "Saved NVRAM");
+                    } else {
+                        wb_set_status(wb, err[0] ? err : "NVRAM save failed");
+                    }
+                }
+            }
+        } else {
+            mu_layout_row(ctx, 3, (int[]){ 140, -100, -1 }, 20);
+            mu_label(ctx, "Boot PROM:");
+            mu_textbox(ctx, wb->buf_rom_path, (int)sizeof(wb->buf_rom_path));
+            if (mu_button(ctx, "Browse...")) {
+                ui_launch_dialog(wb, DLG_BROWSE_ROM, 0U, false, k_rom_filters, 2);
+            }
+
+            mu_layout_row(ctx, 3, (int[]){ 140, -100, -1 }, 20);
+            mu_label(ctx, "IFEP Kernel:");
+            mu_textbox(ctx, wb->buf_kernel_path, (int)sizeof(wb->buf_kernel_path));
+            if (mu_button(ctx, "Browse...")) {
+                ui_launch_dialog(wb, DLG_BROWSE_KERNEL, 0U, false, k_rom_filters, 2);
+            }
+
+            mu_layout_row(ctx, 5, (int[]){ 140, 76, 76, 76, 76 }, 22);
+            mu_label(ctx, "RAM Size:");
+            if (mu_button(ctx, wb->setup_ram_mw == 8 ? "[8 MW]" : "8 MW")) {
+                wb->setup_ram_mw = 8;
+            }
+            if (mu_button(ctx, wb->setup_ram_mw == 16 ? "[16 MW]" : "16 MW")) {
+                wb->setup_ram_mw = 16;
+            }
+            if (mu_button(ctx, wb->setup_ram_mw == 32 ? "[32 MW]" : "32 MW")) {
+                wb->setup_ram_mw = 32;
+            }
+            if (mu_button(ctx, wb->setup_ram_mw == 64 ? "[64 MW]" : "64 MW")) {
+                wb->setup_ram_mw = 64;
+            }
+
+            mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
+            mu_checkbox(ctx, "Realtime Microsecond Clock", &wb->chk_realtime_clock);
+            mu_checkbox(ctx, "CPU Idle-Yield Power Saving", &wb->chk_idle_yield);
+            mu_checkbox(ctx, "Overscan Trim (1084x812)", &wb->chk_overscan_trim);
+        }
+
+        mu_end_window(ctx);
+    } else {
+        wb->win_machine_setup = false;
+    }
+}
+
+static void ui_draw_media_manager(UiWorkbench *wb) {
+    if (!wb->win_media_manager) {
+        return;
+    }
+    mu_Context *ctx = &wb->mu;
+
+    if (mu_begin_window(ctx, "Disk & Media Manager", mu_rect(80, 56, 680, 480))) {
+        if (mu_header_ex(ctx, "SCSI Bus (Targets 0..6 / FEP Units 7..13)", MU_OPT_EXPANDED)) {
+            for (uint8_t tid = 0U; tid < WD33C93_MAX_TARGETS; tid++) {
+                bool attached = false;
+                ScsiDeviceKind kind = SCSI_DEV_NONE;
+                bool ro = false;
+                bool ovl = false;
+                uint32_t ovl_blocks = 0U;
+                uint64_t size_bytes = 0U;
+                char base_p[512] = "";
+
+                if (wb->host.board) {
+                    wb_lock(wb);
+                    const ScsiDiskTarget *t = &wb->host.board->scsi.targets[tid];
+                    attached = t->attached;
+                    kind = t->kind;
+                    ro = t->read_only;
+                    ovl = t->overlay_enabled;
+                    ovl_blocks = t->overlay_count;
+                    size_bytes = t->size_bytes;
+                    if (wb->host.dbg) {
+                        snprintf(base_p, sizeof(base_p), "%s", wb->host.dbg->scsi_base_paths[tid]);
+                    }
+                    wb_unlock(wb);
+                }
+
+                const char *kstr = !attached             ? "Empty"
+                                 : kind == SCSI_DEV_CDROM ? "CD-ROM"
+                                 : kind == SCSI_DEV_TAPE  ? "Tape"
+                                                          : "Disk";
+                char row_lbl[200];
+                if (!attached) {
+                    snprintf(row_lbl, sizeof(row_lbl), "ID %u (FEP %u): Empty",
+                             (unsigned)tid, (unsigned)(7U + tid));
+                } else if (ovl) {
+                    snprintf(row_lbl, sizeof(row_lbl), "ID %u (FEP %u) %-6s %s [OVL:%u blk, %" PRIu64 "MB]",
+                             (unsigned)tid, (unsigned)(7U + tid), kstr,
+                             path_basename(base_p), (unsigned)ovl_blocks,
+                             size_bytes / (UINT64_C(1024) * UINT64_C(1024)));
+                } else {
+                    snprintf(row_lbl, sizeof(row_lbl), "ID %u (FEP %u) %-6s %s [%s, %" PRIu64 "MB]",
+                             (unsigned)tid, (unsigned)(7U + tid), kstr,
+                             path_basename(base_p), ro ? "RO" : "RW",
+                             size_bytes / (UINT64_C(1024) * UINT64_C(1024)));
+                }
+
+                mu_push_id(ctx, &tid, (int)sizeof(tid));
+                if (ovl) {
+                    mu_layout_row(ctx, 5, (int[]){ 330, 74, 68, 92, -1 }, 20);
+                } else {
+                    mu_layout_row(ctx, 3, (int[]){ 490, 80, -1 }, 20);
+                }
+                mu_label(ctx, row_lbl);
+                if (mu_button(ctx, "Attach...")) {
+                    if (tid == 4U) {
+                        ui_launch_dialog(wb, DLG_ATTACH_CDROM, tid, false, k_cd_filters, 2);
+                    } else if (tid == 5U) {
+                        ui_launch_dialog(wb, DLG_ATTACH_TAPE_RW, tid, false, k_tape_filters, 2);
+                    } else {
+                        ui_launch_dialog(wb, DLG_ATTACH_DISK, tid, false, k_disk_filters, 2);
+                    }
+                }
+                if (mu_button(ctx, "Detach") && attached) {
+                    ui_detach_media_target(wb, tid);
+                    wb->confirm_commit_tid = -1;
+                    wb->confirm_reset_tid = -1;
+                }
+                if (ovl) {
+                    bool arm_c = (wb->confirm_commit_tid == (int)tid);
+                    if (mu_button(ctx, arm_c ? "Sure Commit?" : "Commit Ovl")) {
+                        if (!arm_c) {
+                            wb->confirm_commit_tid = (int)tid;
+                            wb->confirm_reset_tid = -1;
+                        } else {
+                            char err[256] = "";
+                            wb_lock(wb);
+                            IvoryStatus st = scsi_overlay_commit_to_base(wb->host.dbg,
+                                                                         wb->host.board,
+                                                                         tid, err, sizeof(err));
+                            wb_unlock(wb);
+                            wb->confirm_commit_tid = -1;
+                            wb_set_status(wb, (st == IVORY_OK) ? "Committed overlay to base"
+                                                               : (err[0] ? err : "Commit failed"));
+                        }
+                    }
+                    bool arm_r = (wb->confirm_reset_tid == (int)tid);
+                    if (mu_button(ctx, arm_r ? "Sure Reset?" : "Reset Ovl")) {
+                        if (!arm_r) {
+                            wb->confirm_reset_tid = (int)tid;
+                            wb->confirm_commit_tid = -1;
+                        } else {
+                            char err[256] = "";
+                            wb_lock(wb);
+                            IvoryStatus st = scsi_overlay_reset(wb->host.dbg,
+                                                                wb->host.board,
+                                                                tid, err, sizeof(err));
+                            wb_unlock(wb);
+                            wb->confirm_reset_tid = -1;
+                            wb_set_status(wb, (st == IVORY_OK) ? "Overlay reset"
+                                                               : (err[0] ? err : "Reset failed"));
+                        }
+                    }
+                }
+                mu_pop_id(ctx);
+            }
+        }
+
+        if (mu_header_ex(ctx, "FEPFS & Disk Image Toolkit", MU_OPT_EXPANDED)) {
+            mu_layout_row(ctx, 5, (int[]){ 86, 68, 68, 68, -1 }, 20);
+            mu_label(ctx, "Size (MiB):");
+            if (mu_button(ctx, "256")) {
+                snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "256");
+            }
+            if (mu_button(ctx, "512")) {
+                snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "512");
+            }
+            if (mu_button(ctx, "1024")) {
+                snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "1024");
+            }
+            mu_textbox(ctx, wb->buf_create_mb, (int)sizeof(wb->buf_create_mb));
+
+            mu_layout_row(ctx, 2, (int[]){ 220, -1 }, 22);
+            mu_checkbox(ctx, "Attach Created FEPFS to ID 0", &wb->chk_attach_t0);
+            if (mu_button(ctx, "Create Initialized XL1200 FEPFS Disk...")) {
+                ui_launch_dialog(wb, DLG_CREATE_FEPFS, 0U, true, k_disk_filters, 2);
+            }
+
+            mu_layout_row(ctx, 4, (int[]){ 154, 154, 180, -1 }, 22);
+            if (mu_button(ctx, "Create Blank Disk...")) {
+                ui_launch_dialog(wb, DLG_CREATE_BLANK, 0U, true, k_disk_filters, 2);
+            }
+            if (mu_button(ctx, "Create Blank Tape...")) {
+                ui_launch_dialog(wb, DLG_CREATE_TAPE, 5U, true, k_tape_filters, 2);
+            }
+            if (mu_button(ctx, "Convert MacIvory...")) {
+                ui_launch_dialog(wb, DLG_CONVERT_SRC, 0U, false, k_disk_filters, 2);
+            }
+            if (mu_button(ctx, "Inspect Image...")) {
+                ui_launch_dialog(wb, DLG_INSPECT_IMG, 0U, false, k_disk_filters, 2);
+            }
+
+            if (wb->has_probe_info) {
+                const FepImageInfo *pi = &wb->probe_info;
+                const char *fmt = (pi->format == FEP_IMG_XL1200_FEPFS)   ? "XL1200 FEPFS (LABL)"
+                                : (pi->format == FEP_IMG_MACIVORY_FEPFS) ? "MacIvory FEPFS (LBAL)"
+                                : (pi->format == FEP_IMG_SIMH_TAP)       ? "SIMH .tap"
+                                : (pi->format == FEP_IMG_BLANK_1280B)    ? "Blank 1280B"
+                                                                         : "Unknown";
+                char summary[256];
+                snprintf(summary, sizeof(summary),
+                         "%s: %s | %" PRIu64 " pages (%ux%ux%u) | fep_dpn=%u | %zu files",
+                         path_basename(wb->probe_path), fmt, pi->total_pages,
+                         (unsigned)pi->cylinders, (unsigned)pi->heads,
+                         (unsigned)pi->pages_per_track, (unsigned)pi->fep_dpn,
+                         pi->num_entries);
+                mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+                mu_label(ctx, summary);
+
+                if (pi->num_entries > 0U) {
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, 90);
+                    mu_begin_panel(ctx, "probe_entries");
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, 16);
+                    for (size_t i = 0U; i < pi->num_entries; i++) {
+                        char line[128];
+                        snprintf(line, sizeof(line), "%-24s.%-6s v%-3u dpn=%-6u pages=%u",
+                                 pi->entries[i].name, pi->entries[i].type,
+                                 (unsigned)pi->entries[i].version,
+                                 (unsigned)pi->entries[i].first_dpn,
+                                 (unsigned)pi->entries[i].page_count);
+                        mu_label(ctx, line);
+                    }
+                    mu_end_panel(ctx);
+                }
+            }
+        }
+        mu_end_window(ctx);
+    } else {
+        wb->win_media_manager = false;
+    }
+}
+
+static void ui_draw_net_serial(UiWorkbench *wb) {
+    if (!wb->win_net_serial) {
+        return;
+    }
+    if (!wb->net_serial_synced) {
+        wb_sync_net_serial_from_cfg(wb);
+    }
+    mu_Context *ctx = &wb->mu;
+
+    if (mu_begin_window(ctx, "Network & Serial", mu_rect(100, 68, 560, 440))) {
+        if (mu_header_ex(ctx, "Ethernet (Intel 82586)", MU_OPT_EXPANDED)) {
+            uint64_t tx = 0U, rx = 0U, cd = 0U;
+            EthBackendKind cur_be = wb->host.cfg ? wb->host.cfg->net_mode : ETH_BACKEND_NONE;
+            if (wb->host.board) {
+                wb_lock(wb);
+                tx = wb->host.board->eth.tx_packets;
+                rx = wb->host.board->eth.rx_packets;
+                cd = wb->host.board->eth.cd_events;
+                wb_unlock(wb);
+            }
+
+            char stat_line[128];
+            snprintf(stat_line, sizeof(stat_line),
+                     "Counters: TX=%" PRIu64 "  RX=%" PRIu64 "  CD=%" PRIu64, tx, rx, cd);
+            mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+            mu_label(ctx, stat_line);
+
+            mu_layout_row(ctx, 4, (int[]){ 150, 110, 80, -1 }, 22);
+            if (mu_button(ctx, cur_be == ETH_BACKEND_USER ? "[User NAT (slirp)]" : "User NAT (slirp)")) {
+                if (wb->host.cfg) {
+                    wb->host.cfg->net_mode = ETH_BACKEND_USER;
+                }
+            }
+            if (mu_button(ctx, cur_be == ETH_BACKEND_TAP ? "[Linux TAP]" : "Linux TAP")) {
+                if (wb->host.cfg) {
+                    wb->host.cfg->net_mode = ETH_BACKEND_TAP;
+                }
+            }
+            if (mu_button(ctx, cur_be == ETH_BACKEND_NONE ? "[Off]" : "Off")) {
+                if (wb->host.cfg) {
+                    wb->host.cfg->net_mode = ETH_BACKEND_NONE;
+                }
+            }
+            if (mu_button(ctx, "Apply Net")) {
+                if (wb->host.cfg) {
+                    snprintf(wb->host.cfg->net_cidr, sizeof(wb->host.cfg->net_cidr),
+                             "%s", wb->buf_net_cidr);
+                    snprintf(wb->host.cfg->net_ifname, sizeof(wb->host.cfg->net_ifname),
+                             "%s", wb->buf_net_ifname);
+                }
+                char err[256] = "";
+                if (wb->host.reconfigure_net) {
+                    if (wb->host.reconfigure_net(wb->host.host_ctx, err, sizeof(err))) {
+                        wb_set_status(wb, "Reconfigured network");
+                    } else {
+                        wb_set_status(wb, err[0] ? err : "Network reconfigure failed");
+                    }
+                }
+            }
+
+            mu_layout_row(ctx, 4, (int[]){ 92, 160, 88, -1 }, 20);
+            mu_label(ctx, "Subnet CIDR:");
+            mu_textbox(ctx, wb->buf_net_cidr, (int)sizeof(wb->buf_net_cidr));
+            mu_label(ctx, "TAP Ifname:");
+            mu_textbox(ctx, wb->buf_net_ifname, (int)sizeof(wb->buf_net_ifname));
+
+            if (wb->host.cfg) {
+                mu_layout_row(ctx, 3, (int[]){ 92, -80, -1 }, 20);
+                mu_label(ctx, "Add hostfwd:");
+                mu_textbox(ctx, wb->buf_hostfwd_new, (int)sizeof(wb->buf_hostfwd_new));
+                if (mu_button(ctx, "Add") && wb->buf_hostfwd_new[0] != '\0') {
+                    if (wb->host.cfg->num_hostfwds < EMU_MACHINE_MAX_HOSTFWDS) {
+                        snprintf(wb->host.cfg->hostfwds[wb->host.cfg->num_hostfwds],
+                                 sizeof(wb->host.cfg->hostfwds[0]), "%s", wb->buf_hostfwd_new);
+                        wb->host.cfg->num_hostfwds++;
+                        wb->buf_hostfwd_new[0] = '\0';
+                    }
+                }
+
+                for (size_t i = 0U; i < wb->host.cfg->num_hostfwds; i++) {
+                    mu_push_id(ctx, &i, (int)sizeof(i));
+                    mu_layout_row(ctx, 2, (int[]){ -74, -1 }, 18);
+                    mu_label(ctx, wb->host.cfg->hostfwds[i]);
+                    if (mu_button(ctx, "Remove")) {
+                        if (i + 1U < wb->host.cfg->num_hostfwds) {
+                            memmove(wb->host.cfg->hostfwds[i],
+                                    wb->host.cfg->hostfwds[i + 1U],
+                                    (wb->host.cfg->num_hostfwds - i - 1U) *
+                                        sizeof(wb->host.cfg->hostfwds[0]));
+                        }
+                        wb->host.cfg->num_hostfwds--;
+                        mu_pop_id(ctx);
+                        break;
+                    }
+                    mu_pop_id(ctx);
+                }
+            }
+        }
+
+        if (mu_header_ex(ctx, "Serial Ports (SCN68562 DUSCC Ch.A & Ch.B)", MU_OPT_EXPANDED)) {
+            for (uint8_t ch = 0U; ch < 2U; ch++) {
+                char *buf = (ch == 0U) ? wb->buf_serial_a : wb->buf_serial_b;
+                size_t cap = sizeof(wb->buf_serial_a);
+                mu_push_id(ctx, &ch, (int)sizeof(ch));
+
+                mu_layout_row(ctx, 3, (int[]){ 100, -84, -1 }, 20);
+                mu_label(ctx, (ch == 0U) ? "Ch.A (Diag):" : "Ch.B (Bulk):");
+                mu_textbox(ctx, buf, (int)cap);
+                if (mu_button(ctx, "Apply")) {
+                    char err[256] = "";
+                    if (wb->host.serial_host) {
+                        if (serial_host_configure(wb->host.serial_host, ch, buf, err, sizeof(err))) {
+                            if (wb->host.cfg) {
+                                char *dst = (ch == 0U) ? wb->host.cfg->serial_a
+                                                       : wb->host.cfg->serial_b;
+                                snprintf(dst, sizeof(wb->host.cfg->serial_a), "%s", buf);
+                            }
+                            wb_set_status(wb, (ch == 0U) ? "Applied Serial Ch.A"
+                                                         : "Applied Serial Ch.B");
+                        } else {
+                            wb_set_status(wb, err[0] ? err : "Serial config failed");
+                        }
+                    }
+                }
+
+                if (wb->host.serial_host) {
+                    Xl1200SerialChannelStatus st;
+                    serial_host_get_status(wb->host.serial_host, ch, &st);
+                    char info[192];
+                    snprintf(info, sizeof(info),
+                             "  %s port=%u DCD=%u CTS=%u DSR=%u TX=%" PRIu64 " RX=%" PRIu64 " %s",
+                             st.connected ? "ONLINE" : "IDLE",
+                             (unsigned)st.bound_port,
+                             (unsigned)((st.dcd_cts_dsr & XL1200_SERIAL_MODEM_DCD) != 0U),
+                             (unsigned)((st.dcd_cts_dsr & XL1200_SERIAL_MODEM_CTS) != 0U),
+                             (unsigned)((st.dcd_cts_dsr & XL1200_SERIAL_MODEM_DSR) != 0U),
+                             st.tx_bytes, st.rx_bytes,
+                             st.last_error[0] ? st.last_error : "");
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, 16);
+                    mu_label(ctx, info);
+                }
+                mu_pop_id(ctx);
+            }
+        }
+        mu_end_window(ctx);
+    } else {
+        wb->win_net_serial = false;
+    }
+}
+
+static void ui_draw_debug_window(UiWorkbench *wb) {
+    if (!wb->win_debug) {
+        return;
+    }
+    mu_Context *ctx = &wb->mu;
+
+    if (mu_begin_window(ctx, "Debug & Snapshots", mu_rect(120, 72, 600, 480))) {
+        /* 1. Live CPU Readout */
+        if (wb->host.cpu && wb->host.board) {
+            uint32_t pc = 0U, sp = 0U, fp = 0U, lp = 0U, leds = 0U;
+            uint64_t instr = 0U;
+            bool halted = false, paused = false;
+            wb_lock(wb);
+            pc = (uint32_t)wb->host.cpu->pc.q.pointer;
+            sp = (uint32_t)wb->host.cpu->sp.q.pointer;
+            fp = (uint32_t)wb->host.cpu->fp.q.pointer;
+            lp = (uint32_t)wb->host.cpu->lp.q.pointer;
+            instr = wb->host.cpu->instr_count;
+            halted = wb->host.cpu->halted;
+            leds = wb->host.board->leds;
+            paused = wb->host.con ? wb->host.con->cpu_paused : false;
+            wb_unlock(wb);
+
+            char reg_line[192];
+            snprintf(reg_line, sizeof(reg_line),
+                     "PC=0x%08X SP=0x%08X FP=0x%08X LP=0x%08X | LED=0x%X %s%s",
+                     pc, sp, fp, lp, leds & 0x0FU,
+                     paused ? "PAUSED " : "RUN ",
+                     halted ? "HALTED" : "");
+            mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+            mu_label(ctx, reg_line);
+
+            char cnt_line[128];
+            snprintf(cnt_line, sizeof(cnt_line), "Instructions: %" PRIu64, instr);
+            mu_label(ctx, cnt_line);
+        }
+
+        /* 2. Snapshots, Capture & Hot-Reload */
+        mu_layout_row(ctx, 5, (int[]){ 106, 106, 114, 114, -1 }, 22);
+        if (mu_button(ctx, "Save .snap...")) {
+            ui_launch_dialog(wb, DLG_SAVE_SNAP, 0U, true, k_snap_filters, 2);
+        }
+        if (mu_button(ctx, "Load .snap...")) {
+            ui_launch_dialog(wb, DLG_LOAD_SNAP, 0U, false, k_snap_filters, 2);
+        }
+        bool rec_active = (wb->host.dbg) ? wb->host.dbg->video_rec.active : false;
+        if (mu_button(ctx, rec_active ? "Stop .y4m Rec" : "Rec .y4m...")) {
+            if (rec_active) {
+                char err[256] = "";
+                if (wb->host.toggle_video_rec) {
+                    (void)wb->host.toggle_video_rec(wb->host.host_ctx, NULL, 15U, err, sizeof(err));
+                } else if (wb->host.dbg) {
+                    wb_lock(wb);
+                    video_rec_stop(&wb->host.dbg->video_rec, wb->host.con, wb->host.mem);
+                    wb_unlock(wb);
+                }
+                wb_set_status(wb, "Video recording stopped");
+            } else {
+                ui_launch_dialog(wb, DLG_START_VIDEO_REC, 0U, true, k_y4m_filters, 2);
+            }
+        }
+        if (mu_button(ctx, "Screenshot...")) {
+            ui_launch_dialog(wb, DLG_SAVE_SCREENSHOT, 0U, true, k_img_filters, 2);
+        }
+        if (mu_button(ctx, "Reload Core")) {
+            ui_do_reload_core(wb);
+        }
+
+        /* 3. Time-Travel Checkpoints */
+        if (mu_header_ex(ctx, "Time-Travel Checkpoints", MU_OPT_EXPANDED)) {
+            mu_layout_row(ctx, 4, (int[]){ 170, 64, 130, -1 }, 20);
+            mu_textbox(ctx, wb->buf_ckpt_label, (int)sizeof(wb->buf_ckpt_label));
+            mu_checkbox(ctx, "Pin", &wb->chk_ckpt_pin);
+            if (mu_button(ctx, "Take Checkpoint") && wb->host.ckpts && wb->host.cpu &&
+                wb->host.board && wb->host.mem) {
+                const IvoryCoreApi *api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+                uint32_t new_id = 0U;
+                wb_lock(wb);
+                IvoryStatus st = ivory_ckpt_take(wb->host.ckpts, wb->host.cpu,
+                                                 wb->host.mem, wb->host.board, api,
+                                                 wb->buf_ckpt_label, wb->chk_ckpt_pin != 0,
+                                                 &new_id);
+                wb_unlock(wb);
+                wb_set_status(wb, (st == IVORY_OK) ? "Checkpoint taken" : "Checkpoint failed");
+            }
+            if (wb->host.ckpts) {
+                wb_lock(wb);
+                uint64_t upages = ivory_ckpt_unique_pages(wb->host.ckpts);
+                uint64_t mem_kb = ivory_ckpt_memory_bytes(wb->host.ckpts) / 1024U;
+                wb_unlock(wb);
+                char mem_lbl[96];
+                snprintf(mem_lbl, sizeof(mem_lbl), "COW: %" PRIu64 " pg (%" PRIu64 " KiB)",
+                         upages, mem_kb);
+                mu_label(ctx, mem_lbl);
+            }
+
+            mu_layout_row(ctx, 3, (int[]){ 150, 120, -1 }, 20);
+            mu_label(ctx, "Auto-Interval (ins):");
+            mu_textbox(ctx, wb->buf_ckpt_interval, (int)sizeof(wb->buf_ckpt_interval));
+            if (mu_button(ctx, "Apply Auto") && wb->host.ckpts) {
+                uint32_t iv = 0U;
+                if (parse_u32_auto(wb->buf_ckpt_interval, &iv)) {
+                    wb_lock(wb);
+                    ivory_ckpt_configure(wb->host.ckpts, wb->host.ckpts->max_checkpoints,
+                                         wb->host.ckpts->ttl_seconds, (uint64_t)iv);
+                    wb_unlock(wb);
+                    wb_set_status(wb, "Updated auto-checkpoint interval");
+                }
+            }
+
+            if (wb->host.ckpts) {
+                mu_layout_row(ctx, 1, (int[]){ -1 }, 110);
+                mu_begin_panel(ctx, "ckpt_list");
+                wb_lock(wb);
+                size_t n_ck = wb->host.ckpts->count;
+                uint32_t ids[64];
+                uint64_t ins[64];
+                bool pins[64];
+                char lbls[64][64];
+                if (n_ck > 64U) {
+                    n_ck = 64U;
+                }
+                for (size_t i = 0U; i < n_ck; i++) {
+                    const IvoryCheckpoint *ck = wb->host.ckpts->items[i];
+                    ids[i] = ck->id;
+                    ins[i] = ck->instr_count;
+                    pins[i] = ck->pinned;
+                    snprintf(lbls[i], sizeof(lbls[i]), "%s", ck->label);
+                }
+                wb_unlock(wb);
+
+                for (size_t i = 0U; i < n_ck; i++) {
+                    mu_push_id(ctx, &ids[i], (int)sizeof(ids[i]));
+                    mu_layout_row(ctx, 4, (int[]){ 330, 68, 56, -1 }, 18);
+                    char row[144];
+                    snprintf(row, sizeof(row), "#%u  %" PRIu64 "  %s %.63s",
+                             (unsigned)ids[i], ins[i],
+                             pins[i] ? "[PIN]" : "     ", lbls[i]);
+                    mu_label(ctx, row);
+                    if (mu_button(ctx, "Rewind") && wb->host.cpu && wb->host.board && wb->host.mem) {
+                        const IvoryCoreApi *api = wb->host.core_loader
+                                                      ? wb->host.core_loader->api
+                                                      : NULL;
+                        wb_lock(wb);
+                        IvoryStatus st = ivory_ckpt_restore(wb->host.ckpts, ids[i],
+                                                            wb->host.cpu, wb->host.mem,
+                                                            wb->host.board, api);
+                        wb_unlock(wb);
+                        wb_set_status(wb, (st == IVORY_OK) ? "Rewound checkpoint"
+                                                           : "Rewind failed");
+                    }
+                    if (mu_button(ctx, pins[i] ? "Unpin" : "Pin")) {
+                        wb_lock(wb);
+                        (void)ivory_ckpt_pin(wb->host.ckpts, ids[i], !pins[i]);
+                        wb_unlock(wb);
+                    }
+                    if (mu_button(ctx, "Del")) {
+                        wb_lock(wb);
+                        (void)ivory_ckpt_delete(wb->host.ckpts, ids[i]);
+                        wb_unlock(wb);
+                    }
+                    mu_pop_id(ctx);
+                }
+                mu_end_panel(ctx);
+            }
+        }
+
+        /* 4. Breakpoints & Watchpoints */
+        if (mu_header_ex(ctx, "Breakpoints (0..7) & Watchpoints (0..3)", MU_OPT_EXPANDED)) {
+            mu_layout_row(ctx, 4, (int[]){ 120, 120, 96, -1 }, 20);
+            mu_label(ctx, "BP VMA (hex/oct):");
+            mu_textbox(ctx, wb->buf_bp_addr, (int)sizeof(wb->buf_bp_addr));
+            if (mu_button(ctx, "Add BP") && wb->host.dbg) {
+                uint32_t addr = 0U;
+                if (parse_u32_auto(wb->buf_bp_addr, &addr)) {
+                    wb_lock(wb);
+                    if (wb->host.dbg->num_breakpoints < DEBUG_CTL_MAX_BREAKPOINTS) {
+                        wb->host.dbg->breakpoints[wb->host.dbg->num_breakpoints++] = addr;
+                    }
+                    wb_unlock(wb);
+                }
+            }
+            if (mu_button(ctx, "Clear All BPs") && wb->host.dbg) {
+                wb_lock(wb);
+                wb->host.dbg->num_breakpoints = 0U;
+                wb_unlock(wb);
+            }
+
+            mu_layout_row(ctx, 4, (int[]){ 120, 120, 96, -1 }, 20);
+            mu_label(ctx, "WP Addr:");
+            mu_textbox(ctx, wb->buf_wp_addr, (int)sizeof(wb->buf_wp_addr));
+            if (mu_button(ctx, "Add WP VMA") && wb->host.mem) {
+                const IvoryCoreApi *api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+                uint32_t addr = 0U;
+                if (api && parse_u32_auto(wb->buf_wp_addr, &addr)) {
+                    uint32_t idx = 0U;
+                    wb_lock(wb);
+                    (void)api->ivory_mem_watch_add(wb->host.mem, true, addr, &idx);
+                    wb_unlock(wb);
+                }
+            }
+            if (mu_button(ctx, "Clear WPs") && wb->host.mem) {
+                const IvoryCoreApi *api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+                if (api) {
+                    wb_lock(wb);
+                    (void)api->ivory_mem_watch_clear(wb->host.mem, -1);
+                    wb_unlock(wb);
+                }
+            }
+        }
+        mu_end_window(ctx);
+    } else {
+        wb->win_debug = false;
+    }
+}
+
+static void ui_eval_repl_input(UiWorkbench *wb) {
+    if (!wb || wb->repl_input[0] == '\0') {
+        return;
+    }
+    char expr[UI_REPL_INPUT_CAP];
+    snprintf(expr, sizeof(expr), "%s", wb->repl_input);
+
+    /* Record history */
+    if (wb->repl_hist_count < UI_REPL_HIST_CAP) {
+        snprintf(wb->repl_hist[wb->repl_hist_count], UI_REPL_INPUT_CAP, "%s", expr);
+        wb->repl_hist_count++;
+    } else {
+        memmove(wb->repl_hist[0], wb->repl_hist[1],
+                (UI_REPL_HIST_CAP - 1U) * UI_REPL_INPUT_CAP);
+        snprintf(wb->repl_hist[UI_REPL_HIST_CAP - 1U], UI_REPL_INPUT_CAP, "%s", expr);
+    }
+    wb->repl_hist_pos = (int)wb->repl_hist_count;
+    wb->repl_input[0] = '\0';
+
+    char prompt_line[UI_REPL_INPUT_CAP + 4U];
+    snprintf(prompt_line, sizeof(prompt_line), "> %s", expr);
+    wb_repl_append(wb, prompt_line);
+
+    EmuScriptCtx *sc = wb->host.script_ctx ? *wb->host.script_ctx : NULL;
+    if (!sc) {
+        wb_repl_append(wb, "ERR: s7 script runtime not initialized");
+        return;
+    }
+    char out[2048] = "";
+    char err[512] = "";
+    if (emu_script_eval_string(sc, expr, NULL, out, sizeof(out), err, sizeof(err))) {
+        wb_repl_append(wb, out[0] ? out : "#<unspecified>");
+    } else {
+        wb_repl_append(wb, err[0] ? err : "ERR: evaluation failed");
+    }
+}
+
+static void ui_draw_repl_window(UiWorkbench *wb) {
+    if (!wb->win_repl) {
+        return;
+    }
+    mu_Context *ctx = &wb->mu;
+
+    if (mu_begin_window(ctx, "s7 Lisp REPL", mu_rect(140, 100, 560, 360))) {
+        mu_layout_row(ctx, 1, (int[]){ -1 }, -28);
+        mu_begin_panel(ctx, "repl_out");
+        mu_layout_row(ctx, 1, (int[]){ -1 }, -1);
+        mu_text(ctx, wb->repl_log[0] ? wb->repl_log : "; s7 Scheme REPL ready. Type (emu/state) and press Enter.");
+        mu_end_panel(ctx);
+
+        mu_layout_row(ctx, 3, (int[]){ -128, 60, -1 }, 22);
+        int res = mu_textbox(ctx, wb->repl_input, (int)sizeof(wb->repl_input));
+        wb->repl_input_id = ctx->last_id;
+        if ((res & MU_RES_SUBMIT) != 0) {
+            mu_set_focus(ctx, wb->repl_input_id);
+            ui_eval_repl_input(wb);
+        }
+        if (mu_button(ctx, "Eval")) {
+            ui_eval_repl_input(wb);
+        }
+        if (mu_button(ctx, "Clear")) {
+            wb->repl_log[0] = '\0';
+        }
+        mu_end_window(ctx);
+    } else {
+        wb->win_repl = false;
+    }
+}
+
+/* ========================================================================== *
+ * 7. SDL3 Input Translation, Hotkeys & Overlay Hooks                         *
+ * ========================================================================== */
+
+static int sdl_key_to_mu_key(SDL_Scancode sc) {
+    switch (sc) {
+    case SDL_SCANCODE_LSHIFT:
+    case SDL_SCANCODE_RSHIFT:    return MU_KEY_SHIFT;
+    case SDL_SCANCODE_LCTRL:
+    case SDL_SCANCODE_RCTRL:     return MU_KEY_CTRL;
+    case SDL_SCANCODE_LALT:
+    case SDL_SCANCODE_RALT:      return MU_KEY_ALT;
+    case SDL_SCANCODE_BACKSPACE: return MU_KEY_BACKSPACE;
+    case SDL_SCANCODE_RETURN:
+    case SDL_SCANCODE_KP_ENTER:  return MU_KEY_RETURN;
+    default:                     return 0;
+    }
+}
+
+static bool format_hotkey_string(const SDL_KeyboardEvent *kev, char *out, size_t cap) {
+    if (!kev || !out || cap < 8U) {
+        return false;
+    }
+    const char *keyname = NULL;
+    char single[2] = { 0, 0 };
+    if (kev->scancode >= SDL_SCANCODE_F1 && kev->scancode <= SDL_SCANCODE_F12) {
+        static const char *const k_fkeys[12] = {
+            "F1","F2","F3","F4","F5","F6","F7","F8","F9","F10","F11","F12"
+        };
+        keyname = k_fkeys[kev->scancode - SDL_SCANCODE_F1];
+    } else if (kev->scancode >= SDL_SCANCODE_A && kev->scancode <= SDL_SCANCODE_Z &&
+               (kev->mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT)) != 0U) {
+        single[0] = (char)('A' + (kev->scancode - SDL_SCANCODE_A));
+        keyname = single;
+    } else {
+        return false;
+    }
+
+    snprintf(out, cap, "%s%s%s%s",
+             ((kev->mod & SDL_KMOD_CTRL) != 0U)  ? "Ctrl+"  : "",
+             ((kev->mod & SDL_KMOD_ALT) != 0U)   ? "Alt+"   : "",
+             ((kev->mod & SDL_KMOD_SHIFT) != 0U) ? "Shift+" : "",
+             keyname);
+    return true;
+}
+
+static bool ui_point_over_container(const mu_Context *ctx, int x, int y) {
+    for (int i = 0; i < ctx->root_list.idx; i++) {
+        const mu_Container *c = ctx->root_list.items[i];
+        if (c && c->open &&
+            x >= c->rect.x && x < (c->rect.x + c->rect.w) &&
+            y >= c->rect.y && y < (c->rect.y + c->rect.h)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ui_overlay_handle_event(void *vctx, const void *sdl_event,
+                                    int out_w, int out_h, bool is_fullscreen) {
+    UiWorkbench *wb = (UiWorkbench *)vctx;
+    const SDL_Event *ev = (const SDL_Event *)sdl_event;
+    if (!wb || !ev) {
+        return false;
+    }
+    (void)out_w;
+    (void)out_h;
+
+    wb->last_click_dismissed_menu = false;
+
+    switch (ev->type) {
+    case SDL_EVENT_MOUSE_MOTION: {
+        int mx = (int)ev->motion.x;
+        int my = (int)ev->motion.y;
+        mu_input_mousemove(&wb->mu, mx, my);
+        if ((!is_fullscreen && my < XL1200_TOP_MENUBAR_HEIGHT) ||
+            wb->open_menu != TOP_MENU_NONE ||
+            ui_point_over_container(&wb->mu, mx, my)) {
+            return true;
+        }
+        return false;
+    }
+
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
+        int mx = (int)ev->button.x;
+        int my = (int)ev->button.y;
+        int mb = 0;
+        if (ev->button.button == SDL_BUTTON_LEFT) {
+            mb = MU_MOUSE_LEFT;
+        } else if (ev->button.button == SDL_BUTTON_RIGHT) {
+            mb = MU_MOUSE_RIGHT;
+        } else if (ev->button.button == SDL_BUTTON_MIDDLE) {
+            mb = MU_MOUSE_MIDDLE;
+        }
+        bool over_bar = (!is_fullscreen && my < XL1200_TOP_MENUBAR_HEIGHT);
+        bool over_ui = over_bar || ui_point_over_container(&wb->mu, mx, my);
+
+        if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+            if (wb->open_menu != TOP_MENU_NONE && !over_ui) {
+                wb->open_menu = TOP_MENU_NONE;
+                wb->last_click_dismissed_menu = true;
+                return true; /* Dismiss dropdown WITHOUT clicking through to mouse capture */
+            }
+            if (mb) {
+                mu_input_mousedown(&wb->mu, mx, my, mb);
+            }
+            return over_ui;
+        } else {
+            if (mb) {
+                mu_input_mouseup(&wb->mu, mx, my, mb);
+            }
+            return over_ui || (wb->mu.focus != 0);
+        }
+    }
+
+    case SDL_EVENT_MOUSE_WHEEL:
+        if (wb->mu.hover_root != NULL) {
+            mu_input_scroll(&wb->mu, (int)(ev->wheel.x * -30.0f), (int)(ev->wheel.y * -30.0f));
+            return true;
+        }
+        return false;
+
+    case SDL_EVENT_TEXT_INPUT:
+        if (wb->mu.focus != 0) {
+            mu_input_text(&wb->mu, ev->text.text);
+            return true;
+        }
+        return false;
+
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP: {
+        bool is_down = (ev->type == SDL_EVENT_KEY_DOWN);
+        int mk = sdl_key_to_mu_key(ev->key.scancode);
+
+        if (is_down && ev->key.scancode == SDL_SCANCODE_ESCAPE && wb->open_menu != TOP_MENU_NONE) {
+            wb->open_menu = TOP_MENU_NONE;
+            return true;
+        }
+
+        if (wb->mu.focus != 0) {
+            /* Clipboard Ctrl+V paste into focused microui textbox */
+            if (is_down && ev->key.scancode == SDL_SCANCODE_V &&
+                (ev->key.mod & SDL_KMOD_CTRL) != 0U) {
+                char *clip = SDL_GetClipboardText();
+                if (clip) {
+                    mu_input_text(&wb->mu, clip);
+                    SDL_free(clip);
+                }
+                return true;
+            }
+            /* Clipboard Ctrl+C copy of REPL input when focused */
+            if (is_down && ev->key.scancode == SDL_SCANCODE_C &&
+                (ev->key.mod & SDL_KMOD_CTRL) != 0U &&
+                wb->mu.focus == wb->repl_input_id && wb->repl_input[0] != '\0') {
+                (void)SDL_SetClipboardText(wb->repl_input);
+                return true;
+            }
+            /* REPL Up/Down history recall */
+            if (is_down && wb->mu.focus == wb->repl_input_id && wb->repl_hist_count > 0U) {
+                if (ev->key.scancode == SDL_SCANCODE_UP) {
+                    if (wb->repl_hist_pos > 0) {
+                        wb->repl_hist_pos--;
+                    }
+                    snprintf(wb->repl_input, sizeof(wb->repl_input), "%s",
+                             wb->repl_hist[wb->repl_hist_pos]);
+                    return true;
+                } else if (ev->key.scancode == SDL_SCANCODE_DOWN) {
+                    if (wb->repl_hist_pos + 1 < (int)wb->repl_hist_count) {
+                        wb->repl_hist_pos++;
+                        snprintf(wb->repl_input, sizeof(wb->repl_input), "%s",
+                                 wb->repl_hist[wb->repl_hist_pos]);
+                    } else {
+                        wb->repl_hist_pos = (int)wb->repl_hist_count;
+                        wb->repl_input[0] = '\0';
+                    }
+                    return true;
+                }
+            }
+            if (mk) {
+                if (is_down) {
+                    mu_input_keydown(&wb->mu, mk);
+                } else {
+                    mu_input_keyup(&wb->mu, mk);
+                }
+            }
+            return true;
+        }
+
+        /* Unfocused hotkeys (F11 fullscreen + registered s7 actions) */
+        if (is_down && !ev->key.repeat && wb->open_menu == TOP_MENU_NONE) {
+            if (ev->key.scancode == SDL_SCANCODE_F11) {
+                if (wb->host.toggle_fullscreen) {
+                    wb->host.toggle_fullscreen(wb->host.host_ctx);
+                } else if (wb->atlas_renderer) {
+                    SDL_Window *w = SDL_GetRenderWindow(wb->atlas_renderer);
+                    if (w) {
+                        bool fs = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0U;
+                        (void)SDL_SetWindowFullscreen(w, !fs);
+                    }
+                }
+                return true;
+            }
+            EmuScriptCtx *sc = wb->host.script_ctx ? *wb->host.script_ctx : NULL;
+            char hk[48];
+            if (sc && format_hotkey_string(&ev->key, hk, sizeof(hk))) {
+                char err[256] = "";
+                if (emu_script_trigger_hotkey(sc, hk, err, sizeof(err))) {
+                    wb_set_status(wb, "Triggered hotkey action");
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    default:
+        return false;
+    }
+}
+
+static bool ui_overlay_allow_mouse_capture(void *vctx) {
+    const UiWorkbench *wb = (const UiWorkbench *)vctx;
+    if (!wb) {
+        return true;
+    }
+    if (wb->host.unconfigured && *wb->host.unconfigured) {
+        return false;
+    }
+    if (wb->open_menu != TOP_MENU_NONE || wb->last_click_dismissed_menu) {
+        return false;
+    }
+    if (wb->mu.focus != 0 || wb->mu.hover_root != NULL || wb->last_hover_any) {
+        return false;
+    }
+    return true;
+}
+
+static void ui_overlay_render(void *vctx, void *sdl_renderer,
+                              int out_w, int out_h, bool is_fullscreen,
+                              bool *want_text_input) {
+    UiWorkbench *wb = (UiWorkbench *)vctx;
+    SDL_Renderer *r = (SDL_Renderer *)sdl_renderer;
+    if (!wb) {
+        if (want_text_input) {
+            *want_text_input = false;
+        }
+        return;
+    }
+
+    wb->frame_counter++;
+    wb->last_out_w = out_w;
+    wb->last_out_h = out_h;
+    wb->last_is_fullscreen = is_fullscreen;
+
+    /* Drain any completed native SDL3 file dialog results on Main Thread */
+    ui_drain_dialog_result(wb);
+
+    if (is_fullscreen) {
+        wb->open_menu = TOP_MENU_NONE;
+    }
+
+    mu_begin(&wb->mu);
+    if (!is_fullscreen) {
+        ui_draw_top_menubar(wb, out_w);
+    }
+    ui_draw_machine_setup(wb);
+    ui_draw_media_manager(wb);
+    ui_draw_net_serial(wb);
+    ui_draw_debug_window(wb);
+    ui_draw_repl_window(wb);
+    if (!is_fullscreen) {
+        ui_draw_open_dropdown(wb, out_w);
+    }
+    mu_end(&wb->mu);
+
+    if (r) {
+        ui_flush_mu_commands(wb, r);
+    }
+
+    wb->last_hover_any = (wb->mu.hover_root != NULL) ||
+                         (wb->open_menu != TOP_MENU_NONE);
+    wb->last_want_text_input = (wb->mu.focus != 0);
+    if (want_text_input) {
+        *want_text_input = wb->last_want_text_input;
+    }
+}
+
+/* ========================================================================== *
+ * 8. Public Lifecycle & Test Introspection API                               *
+ * ========================================================================== */
+
+static void ui_apply_dark_theme(mu_Context *ctx) {
+    mu_Style *s = ctx->style;
+    s->title_height = 22;
+    s->padding = 5;
+    s->spacing = 4;
+    s->colors[MU_COLOR_TEXT]        = mu_color(226, 232, 240, 255);
+    s->colors[MU_COLOR_BORDER]      = mu_color(64,  74,  88,  255);
+    s->colors[MU_COLOR_WINDOWBG]    = mu_color(24,  28,  34,  245);
+    s->colors[MU_COLOR_TITLEBG]     = mu_color(17,  21,  27,  255);
+    s->colors[MU_COLOR_TITLETEXT]   = mu_color(196, 214, 240, 255);
+    s->colors[MU_COLOR_PANELBG]     = mu_color(18,  21,  26,  255);
+    s->colors[MU_COLOR_BUTTON]      = mu_color(42,  50,  62,  255);
+    s->colors[MU_COLOR_BUTTONHOVER] = mu_color(58,  72,  92,  255);
+    s->colors[MU_COLOR_BUTTONFOCUS] = mu_color(74,  94,  122, 255);
+    s->colors[MU_COLOR_BASE]        = mu_color(14,  17,  22,  255);
+    s->colors[MU_COLOR_BASEHOVER]   = mu_color(22,  27,  35,  255);
+    s->colors[MU_COLOR_BASEFOCUS]   = mu_color(30,  38,  50,  255);
+    s->colors[MU_COLOR_SCROLLBASE]  = mu_color(20,  24,  30,  255);
+    s->colors[MU_COLOR_SCROLLTHUMB] = mu_color(72,  84,  102, 255);
+}
+
+UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
+    UiWorkbench *wb = (UiWorkbench *)calloc(1U, sizeof(UiWorkbench));
+    if (!wb) {
+        return NULL;
+    }
+    if (host) {
+        wb->host = *host;
+    }
+    ui_dlg_mu_ensure();
+    wb->dlg_mb = (UiDialogMailbox *)calloc(1U, sizeof(UiDialogMailbox));
+    if (!wb->dlg_mb) {
+        free(wb);
+        return NULL;
+    }
+    wb->dlg_mb->active_gen = 1U;
+    wb->confirm_commit_tid = -1;
+    wb->confirm_reset_tid = -1;
+    wb->setup_ram_mw = 8;
+    snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "256");
+    snprintf(wb->buf_ckpt_interval, sizeof(wb->buf_ckpt_interval), "0");
+    wb->chk_attach_t0 = 1;
+
+    mu_init(&wb->mu);
+    wb->mu.text_width = ui_text_width;
+    wb->mu.text_height = ui_text_height;
+    ui_apply_dark_theme(&wb->mu);
+    wb_sync_setup_from_cfg(wb);
+    wb_sync_net_serial_from_cfg(wb);
+    return wb;
+}
+
+void ui_workbench_destroy(UiWorkbench *wb) {
+    if (!wb) {
+        return;
+    }
+    if (wb->dlg_mb) {
+        bool still_in_flight = false;
+        ui_dlg_mu_ensure();
+        emu_mutex_lock(&g_ui_dlg_mu);
+        wb->dlg_mb->active_gen++;
+        still_in_flight = wb->dlg_mb->in_flight;
+        emu_mutex_unlock(&g_ui_dlg_mu);
+        if (!still_in_flight) {
+            free(wb->dlg_mb);
+        }
+        /* If a native portal dialog callback is still in-flight on exit, leaking
+         * the tiny 1KB mailbox avoids any UAF when the callback later returns. */
+        wb->dlg_mb = NULL;
+    }
+    if (wb->atlas_tex) {
+        SDL_DestroyTexture(wb->atlas_tex);
+        wb->atlas_tex = NULL;
+    }
+    free(wb);
+}
+
+void ui_workbench_open_machine_setup(UiWorkbench *wb) {
+    if (!wb) {
+        return;
+    }
+    wb_sync_setup_from_cfg(wb);
+    wb->win_machine_setup = true;
+    wb->reopen_machine_setup = true;
+}
+
+void ui_workbench_fill_overlay(UiWorkbench *wb, Xl1200UiOverlay *out_ov) {
+    if (!out_ov) {
+        return;
+    }
+    memset(out_ov, 0, sizeof(*out_ov));
+    if (!wb) {
+        return;
+    }
+    out_ov->ctx = wb;
+    out_ov->handle_event = ui_overlay_handle_event;
+    out_ov->render = ui_overlay_render;
+    out_ov->allow_mouse_capture = ui_overlay_allow_mouse_capture;
+}
+
+void ui_workbench_get_state_for_test(const UiWorkbench *wb,
+                                     UiWorkbenchTestState *out) {
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!wb) {
+        return;
+    }
+    out->menubar_open = (wb->open_menu != TOP_MENU_NONE);
+    out->machine_setup_open = wb->win_machine_setup;
+    out->media_manager_open = wb->win_media_manager;
+    out->net_serial_open = wb->win_net_serial;
+    out->debug_open = wb->win_debug;
+    out->repl_open = wb->win_repl;
+    out->want_text_input = wb->last_want_text_input;
+    out->hover_any = wb->last_hover_any;
+    out->allow_mouse_capture = ui_overlay_allow_mouse_capture((void *)wb);
+    out->last_out_w = wb->last_out_w;
+    out->last_out_h = wb->last_out_h;
+    out->last_is_fullscreen = wb->last_is_fullscreen;
+}

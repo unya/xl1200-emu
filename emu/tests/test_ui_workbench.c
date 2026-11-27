@@ -1,0 +1,240 @@
+/*
+ * test_ui_workbench.c — SDL3 Dummy-Driver Tests for microui Top Bar & Workbenches
+ *
+ * Verifies:
+ *   1. Pure hardware capture sizes (1084x840 trim / 1152x924 full) are unaffected
+ *      by the 22px microui top menu bar.
+ *   2. Windowed viewport reserves top 22px menu bar with zero overlap against vram_rect.
+ *   3. Fullscreen auto-hides the top menu bar (top_h == 0).
+ *   4. Zero-arg ui_workbench_open_machine_setup renders cleanly under SDL_VIDEODRIVER=dummy
+ *      and blocks mouse capture while unconfigured.
+ *   5. Mouse-capture click-through guard: clicking an open dropdown or hovering a UI
+ *      container blocks capture; clicking outside an open dropdown dismisses it without
+ *      capturing; clicking VRAM when clear enters capture; tapping Right-Ctrl releases it.
+ *   6. want_text_input toggles cleanly with microui textbox focus.
+ */
+
+#include "emu_os.h"
+#include "ivory_emu.h"
+#include "ivory_script.h"
+#include "ivory_serial_host.h"
+#include "ivory_ui.h"
+
+#include <SDL3/SDL.h>
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void push_mouse_move(float x, float y) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_EVENT_MOUSE_MOTION;
+    ev.motion.x = x;
+    ev.motion.y = y;
+    assert(SDL_PushEvent(&ev));
+}
+
+static void push_mouse_click(float x, float y, bool down) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    ev.button.button = SDL_BUTTON_LEFT;
+    ev.button.down = down;
+    ev.button.x = x;
+    ev.button.y = y;
+    assert(SDL_PushEvent(&ev));
+}
+
+static void push_key(SDL_Scancode sc, bool down) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    ev.key.scancode = sc;
+    ev.key.down = down;
+    ev.key.repeat = false;
+    assert(SDL_PushEvent(&ev));
+}
+
+static void ui_click_at(Xl1200Console *con, const IvoryMem *mem, float x, float y) {
+    /* Two frames after mousemove: frame 1 updates microui hover_root, frame 2 updates hover id. */
+    push_mouse_move(x, y);
+    sdl_console_poll_events(con);
+    sdl_console_present(con, mem);
+    sdl_console_present(con, mem);
+
+    push_mouse_click(x, y, true);
+    sdl_console_poll_events(con);
+    sdl_console_present(con, mem);
+
+    push_mouse_click(x, y, false);
+    sdl_console_poll_events(con);
+    sdl_console_present(con, mem);
+}
+
+static void test_pure_capture_sizes(MerlinBoard *board, IvoryMem *mem) {
+    char tmp_dir[256];
+    assert(emu_temp_dir(tmp_dir, sizeof(tmp_dir)));
+
+    char y4m_trim[384];
+    char y4m_full[384];
+    snprintf(y4m_trim, sizeof(y4m_trim), "%s/ivory_ui_test_trim_%u.y4m",
+             tmp_dir, (unsigned)emu_pid());
+    snprintf(y4m_full, sizeof(y4m_full), "%s/ivory_ui_test_full_%u.y4m",
+             tmp_dir, (unsigned)emu_pid());
+
+    Xl1200VideoRec rec;
+    memset(&rec, 0, sizeof(rec));
+    board->console.overscan_trim = true;
+    board->console.status_bar_enabled = true;
+    assert(video_rec_start(&rec, y4m_trim, 10U, &board->console, mem, 1000U) == IVORY_OK);
+    assert(rec.width == 1084U && rec.height == 840U);
+    video_rec_stop(&rec, &board->console, mem);
+    (void)emu_unlink_file(y4m_trim);
+
+    board->console.overscan_trim = false;
+    assert(video_rec_start(&rec, y4m_full, 10U, &board->console, mem, 1000U) == IVORY_OK);
+    assert(rec.width == 1152U && rec.height == 924U);
+    video_rec_stop(&rec, &board->console, mem);
+    (void)emu_unlink_file(y4m_full);
+
+    board->console.overscan_trim = true;
+    printf("PASS: test_pure_capture_sizes (1084x840 trim, 1152x924 full)\n");
+}
+
+int main(void) {
+    /* Force SDL3 dummy video driver so tests run identically headlessly on Linux & Wine. */
+    (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+
+    MerlinBoard *board = (MerlinBoard *)emu_aligned_alloc(4096U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)emu_aligned_alloc(4096U, sizeof(IvoryMem));
+    assert(board != NULL && mem != NULL);
+
+    console_hw_init(&board->console, false);
+    board->console.overscan_trim = true;
+    board->console.status_bar_enabled = true;
+    board->console.cpu_paused = false;
+
+    mem->vram_words = IVORY_EMU_VRAM_WORDS;
+    mem->vram = (IvoryWord *)calloc(mem->vram_words, sizeof(IvoryWord));
+    mem->board = board;
+    assert(mem->vram != NULL);
+
+    /* 1. Pure capture dimensions remain bit-exact (no top menu bar baked in). */
+    test_pure_capture_sizes(board, mem);
+
+    /* 2. Open SDL3 window under dummy driver & wire UiWorkbench overlay. */
+    assert(sdl_console_open(&board->console, "XL1200 UI Test") == IVORY_OK);
+
+    EmuMachineConfig cfg;
+    emu_machine_config_init_defaults(&cfg);
+    char active_cfg_path[512] = "";
+    bool unconfigured = true;
+    Xl1200SerialHost serial_host;
+    serial_host_init(&serial_host);
+
+    UiWorkbenchHost host;
+    memset(&host, 0, sizeof(host));
+    host.cfg = &cfg;
+    host.active_config_path = active_cfg_path;
+    host.active_config_path_cap = sizeof(active_cfg_path);
+    host.unconfigured = &unconfigured;
+    host.serial_host = &serial_host;
+    host.board = board;
+    host.mem = mem;
+    host.con = &board->console;
+
+    UiWorkbench *wb = ui_workbench_create(&host);
+    assert(wb != NULL);
+
+    Xl1200UiOverlay ov;
+    ui_workbench_fill_overlay(wb, &ov);
+    sdl_console_set_overlay(&board->console, &ov);
+
+    /* 3. Zero-arg Machine Setup auto-open + unconfigured capture block + 22px non-overlap. */
+    ui_workbench_open_machine_setup(wb);
+    sdl_console_present(&board->console, mem);
+
+    float vx = 0.0f, vy = 0.0f, vw = 0.0f, vh = 0.0f;
+    assert(sdl_console_get_vram_rect(&board->console, &vx, &vy, &vw, &vh));
+    assert(vy >= (float)XL1200_TOP_MENUBAR_HEIGHT);
+    assert(vw > 0.0f && vh > 0.0f);
+
+    UiWorkbenchTestState st;
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.machine_setup_open);
+    assert(!st.allow_mouse_capture);
+    assert(!st.want_text_input);
+    printf("PASS: test_menubar_non_overlap_and_zero_arg_setup (vram_y=%.1f >= %d)\n",
+           vy, XL1200_TOP_MENUBAR_HEIGHT);
+
+    /* 4. TextInput focus gate: click inside Machine Name textbox inside Machine Setup
+     *    (window at x=60,y=44; title=22 + pad=5 + profile=18+4 + btns=22+4 + tabs=22+4 -> y=145..165). */
+    ui_click_at(&board->console, mem, 260.0f, 152.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.want_text_input);
+    assert(!board->console.mouse_captured);
+
+    /* Click in empty VRAM outside Machine Setup -> unfocuses textbox, want_text_input false. */
+    ui_click_at(&board->console, mem, 900.0f, 600.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.want_text_input);
+    assert(!board->console.mouse_captured); /* Still blocked because unconfigured == true! */
+    printf("PASS: test_text_input_focus_gate\n");
+
+    /* 5. Close Machine Setup (click close X at top-right of title bar: x=60+560-11=609, y=44+11=55)
+     *    and mark machine configured. */
+    ui_click_at(&board->console, mem, 609.0f, 55.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.machine_setup_open);
+
+    unconfigured = false;
+
+    /* 6. Dropdown click-through guard: click "Machine" in top bar (x=25, y=10) -> opens dropdown. */
+    ui_click_at(&board->console, mem, 25.0f, 10.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.menubar_open);
+    assert(!st.allow_mouse_capture);
+
+    /* Click inside VRAM (900, 600) while dropdown is open -> dismisses menu WITHOUT capturing! */
+    ui_click_at(&board->console, mem, 900.0f, 600.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.menubar_open);
+    assert(!board->console.mouse_captured);
+
+    /* Now with menu closed and cursor over empty VRAM (900, 600), click enters capture! */
+    assert(st.allow_mouse_capture);
+    push_mouse_click(900.0f, 600.0f, true);
+    sdl_console_poll_events(&board->console);
+    push_mouse_click(900.0f, 600.0f, false);
+    sdl_console_poll_events(&board->console);
+    /* Under SDL dummy video driver, SDL_SetWindowRelativeMouseMode succeeds -> captured! */
+    assert(board->console.mouse_captured);
+
+    /* Solo Right-Ctrl tap releases mouse capture. */
+    push_key(SDL_SCANCODE_RCTRL, true);
+    push_key(SDL_SCANCODE_RCTRL, false);
+    sdl_console_poll_events(&board->console);
+    assert(!board->console.mouse_captured);
+    printf("PASS: test_mouse_capture_guard_and_rctrl_release\n");
+
+    /* 7. Fullscreen auto-hides top menu bar. */
+    bool fs_want_text = true;
+    ov.render(ov.ctx, NULL, 1084, 840, true, &fs_want_text);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.last_is_fullscreen);
+    assert(!st.menubar_open);
+    assert(!fs_want_text);
+    printf("PASS: test_fullscreen_hides_top_menubar\n");
+
+    sdl_console_set_overlay(&board->console, NULL);
+    ui_workbench_destroy(wb);
+    sdl_console_close(&board->console);
+    serial_host_destroy(&serial_host);
+    free(mem->vram);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
+
+    printf("ALL UI WORKBENCH TESTS PASSED\n");
+    return 0;
+}

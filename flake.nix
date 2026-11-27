@@ -105,8 +105,9 @@
 
             installPhase = ''
               runHook preInstall
-              mkdir -p "$out/bin"
+              mkdir -p "$out/bin" "$out/share/ivory-xl1200"
               cp emu/build/ivory-xl1200 emu/build/libivory_core.so emu/build/ivory-fep-convert "$out/bin/"
+              cp emu/xl1200.scm.example "$out/share/ivory-xl1200/"
               runHook postInstall
             '';
           };

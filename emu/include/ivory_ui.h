@@ -1,0 +1,127 @@
+/*
+ * ivory_ui.h — SDL3 Overlay Contract & microui Workbench API
+ *
+ * Clean-room C11 public interface connecting sdl_console.c (passive hardware
+ * VRAM + 28px LED strip + SDL3 window) with ui_workbench.c (22px top menu bar
+ * and floating microui workbenches).
+ *
+ * Isolation invariant:
+ *   sdl_console.c depends ONLY on Xl1200UiOverlay and sdl_console_set_overlay()
+ *   defined here — zero link-time dependency on microui.o, ui_workbench.o, or
+ *   emu_script.o, keeping test_console lean and libivory_core 100% UI-free.
+ */
+
+#ifndef IVORY_UI_H
+#define IVORY_UI_H
+
+#include "ivory_emu.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define XL1200_TOP_MENUBAR_HEIGHT 22
+
+/* Forward declarations so sdl_console.c stays free of script/serial/snapshot headers */
+struct EmuMachineConfig;
+struct EmuScriptCtx;
+struct Xl1200SerialHost;
+
+/* ========================================================================== *
+ * 1. SDL3 Console Overlay Hook (implemented in sdl_console.c)                *
+ * ========================================================================== */
+
+typedef struct Xl1200UiOverlay {
+    void *ctx;
+    /* Feed an SDL_Event in window coordinates; returns true if consumed by UI. */
+    bool (*handle_event)(void *ctx, const void *sdl_event,
+                         int out_w, int out_h, bool is_fullscreen);
+    /* Render UI overlay into SDL_Renderer after the console texture; sets *want_text_input. */
+    void (*render)(void *ctx, void *sdl_renderer,
+                   int out_w, int out_h, bool is_fullscreen,
+                   bool *want_text_input);
+    /* Returns true if clicking inside the VRAM rect is permitted to enter mouse capture. */
+    bool (*allow_mouse_capture)(void *ctx);
+} Xl1200UiOverlay;
+
+void sdl_console_set_overlay(Xl1200Console *con, const Xl1200UiOverlay *ov);
+bool sdl_console_get_vram_rect(const Xl1200Console *con,
+                               float *x, float *y, float *w, float *h);
+
+/* ========================================================================== *
+ * 2. microui Workbench Host Contract (implemented in ui_workbench.c)         *
+ * ========================================================================== */
+
+typedef struct UiWorkbench UiWorkbench;
+
+typedef struct UiWorkbenchHost {
+    void                    *host_ctx;
+
+    /* Shared emulator runtime state (Main Thread owned or protected by lock_state) */
+    struct EmuMachineConfig *cfg;
+    char                    *active_config_path;
+    size_t                   active_config_path_cap;
+    bool                    *unconfigured;
+    struct EmuScriptCtx    **script_ctx;
+    DebugCtlServer          *dbg;
+    struct Xl1200SerialHost *serial_host;
+    IvoryCoreLoader         *core_loader;
+    IvoryCheckpointStore    *ckpts;
+    IvoryCpu                *cpu;
+    MerlinBoard             *board;
+    IvoryMem                *mem;
+    Xl1200Console           *con;
+
+    /* Runtime synchronization & lifecycle hooks (all called on Main Thread) */
+    void (*lock_state)(void *ctx);
+    void (*unlock_state)(void *ctx);
+    void (*request_wake)(void *ctx);
+    void (*request_quit)(void *ctx);
+    void (*set_paused)(void *ctx, bool paused);
+
+    /* Optional high-level machine actions (NULL falls back to direct debug_ctl/core calls) */
+    bool (*apply_identity_and_nvram)(void *ctx, char *err_buf, size_t err_cap);
+    bool (*cold_boot_from_cfg)(void *ctx, bool unpause, char *err_buf, size_t err_cap);
+    bool (*reload_core)(void *ctx, char *err_buf, size_t err_cap);
+    bool (*reconfigure_net)(void *ctx, char *err_buf, size_t err_cap);
+    bool (*save_nvram_now)(void *ctx, char *err_buf, size_t err_cap);
+    bool (*toggle_fullscreen)(void *ctx);
+    bool (*save_snapshot)(void *ctx, const char *path, char *err_buf, size_t err_cap);
+    bool (*load_snapshot)(void *ctx, const char *path, char *err_buf, size_t err_cap);
+    bool (*take_screenshot)(void *ctx, const char *path, bool include_panel,
+                            char *err_buf, size_t err_cap);
+    bool (*toggle_video_rec)(void *ctx, const char *path_or_null, uint32_t fps,
+                             char *err_buf, size_t err_cap);
+} UiWorkbenchHost;
+
+typedef struct UiWorkbenchTestState {
+    bool menubar_open;
+    bool machine_setup_open;
+    bool media_manager_open;
+    bool net_serial_open;
+    bool debug_open;
+    bool repl_open;
+    bool want_text_input;
+    bool hover_any;
+    bool allow_mouse_capture;
+    int  last_out_w;
+    int  last_out_h;
+    bool last_is_fullscreen;
+} UiWorkbenchTestState;
+
+UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host);
+void         ui_workbench_destroy(UiWorkbench *wb);
+void         ui_workbench_open_machine_setup(UiWorkbench *wb);
+void         ui_workbench_fill_overlay(UiWorkbench *wb, Xl1200UiOverlay *out_ov);
+void         ui_workbench_get_state_for_test(const UiWorkbench *wb,
+                                             UiWorkbenchTestState *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* IVORY_UI_H */

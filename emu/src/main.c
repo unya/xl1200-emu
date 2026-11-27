@@ -11,6 +11,7 @@
 #include "ivory_script.h"
 #include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
+#include "ivory_ui.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1896,6 +1897,415 @@ static IvoryStatus script_cb_run_sync_steps(void *ctx, uint64_t max_steps) {
                                 sctx->sdl_opened, NULL);
 }
 
+/* ========================================================================== *
+ * microui Workbench Host Callbacks (Main Thread, Re-Entrant State Lock)      *
+ * ========================================================================== */
+
+typedef struct MainUiCtx {
+    EmuMachineConfig     *mcfg;
+    EmuCliConfig         *cli;
+    EmuScriptCtx        **script_ctx;
+    Xl1200SerialHost     *serial_host;
+    IvoryCoreLoader      *core_loader;
+    IvoryCheckpointStore *ckpts;
+    IvoryCpu             *cpu;
+    IvoryMem             *mem;
+    MerlinBoard          *board;
+    DebugCtlServer       *dbg;
+    MainInputCtx         *input_ctx;
+    EthSlirpBackend     **eth_slirp;
+    EthTapBackend       **eth_tap;
+    bool                 *unconfigured;
+    EmuRuntime           *rt;
+    int                   lock_depth;
+} MainUiCtx;
+
+static void ui_set_err(char *err_buf, size_t err_cap, const char *msg) {
+    if (err_buf && err_cap > 0U && msg) {
+        snprintf(err_buf, err_cap, "%s", msg);
+    }
+}
+
+static void ui_cb_lock_state(void *ctx) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->rt) {
+        return;
+    }
+    if (uctx->lock_depth == 0) {
+        rt_lock_state(uctx->rt);
+    }
+    uctx->lock_depth++;
+}
+
+static void ui_cb_unlock_state(void *ctx) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->rt || uctx->lock_depth <= 0) {
+        return;
+    }
+    uctx->lock_depth--;
+    if (uctx->lock_depth == 0) {
+        rt_unlock_state(uctx->rt, true);
+    }
+}
+
+static void ui_cb_request_wake(void *ctx) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (uctx && uctx->rt) {
+        emu_cond_broadcast(&uctx->rt->wake_cv);
+    }
+}
+
+static void ui_cb_request_quit(void *ctx) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx) {
+        return;
+    }
+    if (uctx->dbg) {
+        uctx->dbg->quit_requested = true;
+    }
+    if (uctx->board) {
+        uctx->board->console.quit_requested = true;
+    }
+    if (uctx->rt) {
+        rt_signal_stop(uctx->rt);
+        emu_cond_broadcast(&uctx->rt->wake_cv);
+    }
+}
+
+static void ui_cb_set_paused(void *ctx, bool paused) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->dbg || !uctx->board) {
+        return;
+    }
+    ui_cb_lock_state(uctx);
+    uctx->dbg->paused = paused;
+    uctx->board->console.cpu_paused = paused;
+    if (!paused) {
+        debug_ctl_clock_reset_anchor(uctx->dbg);
+    }
+    ui_cb_unlock_state(uctx);
+}
+
+static bool ui_cb_apply_identity_and_nvram(void *ctx, char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->core_loader || !uctx->core_loader->api || !uctx->board || !uctx->mcfg) {
+        ui_set_err(err_buf, err_cap, "core or machine config unavailable");
+        return false;
+    }
+    ui_cb_lock_state(uctx);
+    const IvoryCoreApi *api = uctx->core_loader->api;
+    main_apply_identity_and_nvram(api, uctx->board, uctx->mcfg);
+    if (uctx->mem && api->ivory_boot_comm_init_xl1200) {
+        api->ivory_boot_comm_init_xl1200(uctx->mem);
+    }
+    ui_cb_unlock_state(uctx);
+    return true;
+}
+
+static bool ui_cb_reconfigure_net(void *ctx, char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->core_loader || !uctx->core_loader->api || !uctx->board || !uctx->mcfg) {
+        ui_set_err(err_buf, err_cap, "core or machine config unavailable");
+        return false;
+    }
+    ui_cb_lock_state(uctx);
+    const IvoryCoreApi *api = uctx->core_loader->api;
+    const EmuMachineConfig *mcfg = uctx->mcfg;
+
+    api->eth_82586_close(&uctx->board->eth);
+    if (uctx->eth_slirp && *uctx->eth_slirp) {
+        eth_slirp_destroy(*uctx->eth_slirp);
+        *uctx->eth_slirp = NULL;
+    }
+    if (uctx->eth_tap && *uctx->eth_tap) {
+        eth_tap_linux_close(*uctx->eth_tap);
+        *uctx->eth_tap = NULL;
+    }
+
+    bool ok = true;
+    if (mcfg->net_mode == ETH_BACKEND_TAP && mcfg->net_ifname[0] != '\0') {
+        EthTapBackend *tap = eth_tap_linux_open_tap(mcfg->net_ifname, err_buf, err_cap);
+        if (!tap) {
+            ok = false;
+        } else {
+            if (uctx->eth_tap) {
+                *uctx->eth_tap = tap;
+            }
+            EthHostCallbacks cb;
+            eth_tap_linux_fill_callbacks(tap, &cb);
+            api->eth_82586_set_callbacks(&uctx->board->eth, &cb, eth_tap_linux_summary(tap));
+        }
+    } else if (mcfg->net_mode == ETH_BACKEND_PACKET && mcfg->net_ifname[0] != '\0') {
+        EthTapBackend *tap = eth_tap_linux_open_packet(mcfg->net_ifname, err_buf, err_cap);
+        if (!tap) {
+            ok = false;
+        } else {
+            if (uctx->eth_tap) {
+                *uctx->eth_tap = tap;
+            }
+            EthHostCallbacks cb;
+            eth_tap_linux_fill_callbacks(tap, &cb);
+            api->eth_82586_set_callbacks(&uctx->board->eth, &cb, eth_tap_linux_summary(tap));
+        }
+    } else if (mcfg->net_mode == ETH_BACKEND_USER) {
+        EthSlirpHostFwd fwds[EMU_MACHINE_MAX_HOSTFWDS];
+        size_t nfwds = 0U;
+        for (size_t i = 0U; i < mcfg->num_hostfwds && i < EMU_MACHINE_MAX_HOSTFWDS; i++) {
+            if (eth_slirp_parse_hostfwd(mcfg->hostfwds[i], &fwds[nfwds])) {
+                nfwds++;
+            }
+        }
+        EthSlirpConfig scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.net_cidr = (mcfg->net_cidr[0] != '\0') ? mcfg->net_cidr : NULL;
+        scfg.hostfwds = (nfwds > 0U) ? fwds : NULL;
+        scfg.num_hostfwds = nfwds;
+
+        EthSlirpBackend *sl = eth_slirp_create(&scfg, err_buf, err_cap);
+        if (!sl) {
+            ok = false;
+        } else {
+            if (uctx->eth_slirp) {
+                *uctx->eth_slirp = sl;
+            }
+            EthHostCallbacks cb;
+            eth_slirp_fill_callbacks(sl, &cb);
+            api->eth_82586_set_callbacks(&uctx->board->eth, &cb, eth_slirp_summary(sl));
+        }
+    }
+    ui_cb_unlock_state(uctx);
+    return ok;
+}
+
+static bool ui_cb_cold_boot_from_cfg(void *ctx, bool unpause, char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->core_loader || !uctx->core_loader->api ||
+        !uctx->cpu || !uctx->mem || !uctx->board || !uctx->dbg || !uctx->mcfg) {
+        ui_set_err(err_buf, err_cap, "runtime unavailable");
+        return false;
+    }
+    ui_cb_lock_state(uctx);
+    const IvoryCoreApi *api = uctx->core_loader->api;
+    const EmuMachineConfig *mcfg = uctx->mcfg;
+    DebugCtlServer *dbg = uctx->dbg;
+
+    if (mcfg->rom_path[0] == '\0' && mcfg->kernel_path[0] == '\0') {
+        ui_set_err(err_buf, err_cap, "Boot PROM or IFEP Kernel path must be set");
+        ui_cb_unlock_state(uctx);
+        return false;
+    }
+
+    dbg->boot_rom_path = (mcfg->rom_path[0] != '\0') ? mcfg->rom_path : NULL;
+    dbg->boot_kernel_path = (mcfg->kernel_path[0] != '\0') ? mcfg->kernel_path : NULL;
+    dbg->mouse_capture_mode = mcfg->mouse_capture;
+    dbg->overscan_trim = mcfg->overscan_trim;
+    dbg->idle_yield_enabled = mcfg->idle_yield;
+    main_apply_overscan_config(&uctx->board->console, mcfg->overscan_trim);
+    sdl_console_set_keymap(&uctx->board->console, mcfg->keymap_id);
+    if (uctx->ckpts) {
+        ivory_ckpt_configure(uctx->ckpts, mcfg->ckpt_max, mcfg->ckpt_ttl, mcfg->ckpt_interval);
+    }
+
+    /* Re-attach configured SCSI targets */
+    if (api->scsi_wd33c93_detach_all) {
+        api->scsi_wd33c93_detach_all(&uctx->board->scsi);
+    }
+    for (uint8_t tid = 0U; tid < (uint8_t)EMU_MACHINE_MAX_SCSI; tid++) {
+        dbg->scsi_base_paths[tid][0] = '\0';
+        dbg->scsi_overlay_paths[tid][0] = '\0';
+        sdl_console_set_media_label(&uctx->board->console, tid, NULL);
+        const EmuMachineScsiCfg *sc = &mcfg->scsi[tid];
+        if (sc->kind == SCSI_DEV_NONE || sc->path[0] == '\0') {
+            continue;
+        }
+        IvoryStatus sst = IVORY_ERR_INVALID_ARG;
+        if (sc->kind == SCSI_DEV_DISK) {
+            if (sc->overlay_enabled) {
+                const char *ovl = (sc->overlay_path[0] != '\0') ? sc->overlay_path : NULL;
+                sst = api->scsi_wd33c93_attach_disk_overlay(&uctx->board->scsi, tid, sc->path, ovl);
+            } else {
+                sst = api->scsi_wd33c93_attach_disk(&uctx->board->scsi, tid, sc->path, sc->read_only);
+            }
+        } else if (sc->kind == SCSI_DEV_CDROM) {
+            sst = api->scsi_wd33c93_attach_cdrom(&uctx->board->scsi, tid, sc->path);
+        } else if (sc->kind == SCSI_DEV_TAPE) {
+            sst = api->scsi_wd33c93_attach_tape(&uctx->board->scsi, tid, sc->path, sc->read_only);
+        }
+        if (sst == IVORY_OK) {
+            snprintf(dbg->scsi_base_paths[tid], sizeof(dbg->scsi_base_paths[tid]), "%s", sc->path);
+            if (sc->overlay_enabled && sc->overlay_path[0] != '\0') {
+                snprintf(dbg->scsi_overlay_paths[tid], sizeof(dbg->scsi_overlay_paths[tid]),
+                         "%s", sc->overlay_path);
+            }
+            if (sc->kind == SCSI_DEV_CDROM || sc->kind == SCSI_DEV_TAPE) {
+                sdl_console_set_media_label(&uctx->board->console, tid, sc->path);
+            }
+        }
+    }
+
+    (void)ui_cb_reconfigure_net(uctx, NULL, 0U);
+    if (uctx->serial_host) {
+        if (mcfg->serial_a[0] != '\0') {
+            (void)serial_host_configure(uctx->serial_host, 0U, mcfg->serial_a, NULL, 0U);
+        }
+        if (mcfg->serial_b[0] != '\0') {
+            (void)serial_host_configure(uctx->serial_host, 1U, mcfg->serial_b, NULL, 0U);
+        }
+    }
+
+    bool use_rt = (mcfg->clock_pref == EMU_CLOCK_REALTIME) ||
+                  (mcfg->clock_pref == EMU_CLOCK_AUTO);
+    debug_ctl_set_realtime_clock(dbg, uctx->cpu, use_rt);
+
+    IvoryStatus pst = debug_ctl_power_reset(dbg, uctx->cpu, uctx->board, unpause, err_buf, err_cap);
+    if (pst == IVORY_OK) {
+        main_apply_identity_and_nvram(api, uctx->board, mcfg);
+        if (api->ivory_boot_comm_init_xl1200) {
+            api->ivory_boot_comm_init_xl1200(uctx->mem);
+        }
+        if (uctx->unconfigured) {
+            *uctx->unconfigured = false;
+        }
+        if (uctx->rt) {
+            uctx->rt->unconfigured = false;
+            uctx->rt->pending_hooks |= EMU_HOOK_BOOT;
+        }
+    }
+    ui_cb_unlock_state(uctx);
+    return pst == IVORY_OK;
+}
+
+static bool ui_cb_reload_core(void *ctx, char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->core_loader || !uctx->dbg || !uctx->cpu) {
+        ui_set_err(err_buf, err_cap, "core loader unavailable");
+        return false;
+    }
+    ui_cb_lock_state(uctx);
+    IvoryStatus st = ivory_core_loader_reload(uctx->core_loader, NULL, err_buf, err_cap);
+    if (st == IVORY_OK) {
+        uctx->cpu->external_clock = uctx->dbg->realtime_clock;
+        debug_ctl_clock_reset_anchor(uctx->dbg);
+    }
+    ui_cb_unlock_state(uctx);
+    return st == IVORY_OK;
+}
+
+static bool ui_cb_save_nvram_now(void *ctx, char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->core_loader || !uctx->core_loader->api || !uctx->board || !uctx->mcfg) {
+        ui_set_err(err_buf, err_cap, "core or config unavailable");
+        return false;
+    }
+    if (uctx->mcfg->nvram_path[0] == '\0') {
+        ui_set_err(err_buf, err_cap, "no NVRAM file path configured");
+        return false;
+    }
+    ui_cb_lock_state(uctx);
+    IvoryStatus st = uctx->core_loader->api->nvram_mk48t02_save_file(
+        &uctx->board->nvram, uctx->mcfg->nvram_path);
+    ui_cb_unlock_state(uctx);
+    if (st != IVORY_OK) {
+        ui_set_err(err_buf, err_cap, debug_ctl_status_name(st));
+        return false;
+    }
+    return true;
+}
+
+static bool ui_cb_save_snapshot(void *ctx, const char *path, char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !path || !uctx->core_loader || !uctx->core_loader->api) {
+        ui_set_err(err_buf, err_cap, "invalid arguments");
+        return false;
+    }
+    ui_cb_lock_state(uctx);
+    IvoryStatus st = ivory_snap_save_file(path, uctx->cpu, uctx->mem, uctx->board,
+                                          uctx->ckpts, uctx->core_loader->api);
+    ui_cb_unlock_state(uctx);
+    if (st != IVORY_OK) {
+        ui_set_err(err_buf, err_cap, debug_ctl_status_name(st));
+        return false;
+    }
+    return true;
+}
+
+static bool ui_cb_load_snapshot(void *ctx, const char *path, char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !path || !uctx->core_loader || !uctx->core_loader->api) {
+        ui_set_err(err_buf, err_cap, "invalid arguments");
+        return false;
+    }
+    ui_cb_lock_state(uctx);
+    const IvoryCoreApi *api = uctx->core_loader->api;
+    IvoryStatus st = ivory_snap_load_file(path, uctx->cpu, uctx->mem, uctx->board,
+                                          uctx->ckpts, api);
+    if (st == IVORY_OK) {
+        uctx->board->console.input_sink.ctx = uctx->input_ctx;
+        uctx->board->console.input_sink.on_key = main_input_on_key;
+        uctx->board->console.input_sink.on_mouse = main_input_on_mouse;
+        main_apply_overscan_config(&uctx->board->console, uctx->mcfg->overscan_trim);
+        if (uctx->dbg) {
+            uctx->cpu->external_clock = uctx->dbg->realtime_clock;
+            debug_ctl_clock_reset_anchor(uctx->dbg);
+        }
+    }
+    ui_cb_unlock_state(uctx);
+    if (st != IVORY_OK) {
+        ui_set_err(err_buf, err_cap, debug_ctl_status_name(st));
+        return false;
+    }
+    return true;
+}
+
+static bool ui_cb_take_screenshot(void *ctx, const char *path, bool include_panel,
+                                  char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !path || !uctx->board || !uctx->mem) {
+        ui_set_err(err_buf, err_cap, "invalid arguments");
+        return false;
+    }
+    ui_cb_lock_state(uctx);
+    IvoryStatus st = include_panel
+                         ? debug_ctl_dump_panel_ppm(path, &uctx->board->console, uctx->mem, false)
+                         : debug_ctl_dump_vram_pbm(path, uctx->board, uctx->mem, false);
+    ui_cb_unlock_state(uctx);
+    if (st != IVORY_OK) {
+        ui_set_err(err_buf, err_cap, debug_ctl_status_name(st));
+        return false;
+    }
+    return true;
+}
+
+static bool ui_cb_toggle_video_rec(void *ctx, const char *path_or_null, uint32_t fps,
+                                   char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->dbg || !uctx->board || !uctx->mem || !uctx->cpu) {
+        ui_set_err(err_buf, err_cap, "runtime unavailable");
+        return false;
+    }
+    ui_cb_lock_state(uctx);
+    bool ok = true;
+    if (uctx->dbg->video_rec.active) {
+        video_rec_stop(&uctx->dbg->video_rec, &uctx->board->console, uctx->mem);
+    } else {
+        if (!path_or_null || path_or_null[0] == '\0') {
+            ui_set_err(err_buf, err_cap, "recording output path required");
+            ok = false;
+        } else {
+            uint32_t use_fps = (fps >= 1U && fps <= 60U) ? fps : 15U;
+            IvoryStatus st = video_rec_start(&uctx->dbg->video_rec, path_or_null, use_fps,
+                                             &uctx->board->console, uctx->mem,
+                                             uctx->cpu->microsecond_clock);
+            if (st != IVORY_OK) {
+                ui_set_err(err_buf, err_cap, debug_ctl_status_name(st));
+                ok = false;
+            }
+        }
+    }
+    ui_cb_unlock_state(uctx);
+    return ok;
+}
+
 static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const EmuCliConfig *cli) {
     if (!mcfg || !cli) {
         return;
@@ -2091,6 +2501,7 @@ int main(int argc, char **argv) {
     EthSlirpBackend *eth_slirp = NULL;
     EthTapBackend *eth_tap = NULL;
     EmuScriptCtx *script_ctx = NULL;
+    UiWorkbench *ui_wb = NULL;
 
     IvoryCoreLoader core_loader;
     memset(&core_loader, 0, sizeof(core_loader));
@@ -2265,6 +2676,7 @@ int main(int argc, char **argv) {
 
     api->merlin_init(board, cfg.headless);
     board_initialized = true;
+    board->console.cpu_paused = dbg.paused;
     main_apply_identity_and_nvram(api, board, &mcfg);
 
     if (mcfg.serial_a[0] != '\0') {
@@ -2503,6 +2915,25 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
 
+    MainUiCtx ui_ctx;
+    memset(&ui_ctx, 0, sizeof(ui_ctx));
+    ui_ctx.mcfg = &mcfg;
+    ui_ctx.cli = &cfg;
+    ui_ctx.script_ctx = &script_ctx;
+    ui_ctx.serial_host = &serial_host;
+    ui_ctx.core_loader = &core_loader;
+    ui_ctx.ckpts = &ckpts;
+    ui_ctx.cpu = cpu;
+    ui_ctx.mem = mem;
+    ui_ctx.board = board;
+    ui_ctx.dbg = &dbg;
+    ui_ctx.input_ctx = &input_ctx;
+    ui_ctx.eth_slirp = &eth_slirp;
+    ui_ctx.eth_tap = &eth_tap;
+    ui_ctx.unconfigured = &unconfigured;
+    ui_ctx.rt = NULL;
+    ui_ctx.lock_depth = 0;
+
     if (!cfg.headless) {
         const char *win_title = (mcfg.name[0] != '\0') ? mcfg.name : "Symbolics XL1200 — Ivory Rev 4";
         IvoryStatus st = sdl_console_open(&board->console, win_title);
@@ -2516,6 +2947,48 @@ int main(int argc, char **argv) {
         sctx.sdl_opened = true;
         shost.sdl_opened = true;
         sdl_console_set_keymap(&board->console, mcfg.keymap_id);
+
+        UiWorkbenchHost ui_host;
+        memset(&ui_host, 0, sizeof(ui_host));
+        ui_host.host_ctx = &ui_ctx;
+        ui_host.cfg = &mcfg;
+        ui_host.active_config_path = shost.active_config_path;
+        ui_host.active_config_path_cap = sizeof(shost.active_config_path);
+        ui_host.unconfigured = &unconfigured;
+        ui_host.script_ctx = &script_ctx;
+        ui_host.dbg = &dbg;
+        ui_host.serial_host = &serial_host;
+        ui_host.core_loader = &core_loader;
+        ui_host.ckpts = &ckpts;
+        ui_host.cpu = cpu;
+        ui_host.board = board;
+        ui_host.mem = mem;
+        ui_host.con = &board->console;
+        ui_host.lock_state = ui_cb_lock_state;
+        ui_host.unlock_state = ui_cb_unlock_state;
+        ui_host.request_wake = ui_cb_request_wake;
+        ui_host.request_quit = ui_cb_request_quit;
+        ui_host.set_paused = ui_cb_set_paused;
+        ui_host.apply_identity_and_nvram = ui_cb_apply_identity_and_nvram;
+        ui_host.cold_boot_from_cfg = ui_cb_cold_boot_from_cfg;
+        ui_host.reload_core = ui_cb_reload_core;
+        ui_host.reconfigure_net = ui_cb_reconfigure_net;
+        ui_host.save_nvram_now = ui_cb_save_nvram_now;
+        ui_host.save_snapshot = ui_cb_save_snapshot;
+        ui_host.load_snapshot = ui_cb_load_snapshot;
+        ui_host.take_screenshot = ui_cb_take_screenshot;
+        ui_host.toggle_video_rec = ui_cb_toggle_video_rec;
+
+        ui_wb = ui_workbench_create(&ui_host);
+        if (ui_wb) {
+            Xl1200UiOverlay ov;
+            memset(&ov, 0, sizeof(ov));
+            ui_workbench_fill_overlay(ui_wb, &ov);
+            sdl_console_set_overlay(&board->console, &ov);
+            if (unconfigured) {
+                ui_workbench_open_machine_setup(ui_wb);
+            }
+        }
     }
 
     IvoryStatus run_status = IVORY_OK;
@@ -2726,6 +3199,7 @@ int main(int argc, char **argv) {
 #endif
             input_ctx.rt = &rt;
             sctx.rt = &rt;
+            ui_ctx.rt = &rt;
             shost.script_step_ceiling = &rt.script_step_ceiling;
             shost.pending_hooks = &rt.pending_hooks;
 
@@ -2784,6 +3258,7 @@ int main(int argc, char **argv) {
                     bool has_tasks = (script_ctx != NULL && emu_script_task_count(script_ctx) > 0U);
                     if (sdl_opened || dbg.active || script_ctx != NULL) {
                         rt_lock_state(&rt);
+                        ui_ctx.lock_depth = 1;
                         if (sdl_opened) {
                             sdl_console_poll_events(&board->console);
                         }
@@ -2800,6 +3275,7 @@ int main(int argc, char **argv) {
                                          host_input_has_pending(&rt);
                         bool tex_dirty = sdl_opened ? sdl_console_prepare_frame(&board->console, mem)
                                                     : false;
+                        ui_ctx.lock_depth = 0;
                         rt_unlock_state(&rt, had_input || dbg_handled);
 
                         if (sdl_opened) {
@@ -2841,6 +3317,8 @@ int main(int argc, char **argv) {
                 sdl_console_set_ui_callbacks(&board->console, NULL);
             }
             sctx.rt = NULL;
+            ui_ctx.rt = NULL;
+            ui_ctx.lock_depth = 0;
             shost.script_step_ceiling = &sync_step_ceiling;
             shost.pending_hooks = &sync_pending_hooks;
             input_ctx.rt = NULL;
@@ -2895,6 +3373,13 @@ cleanup:
     }
     debug_ctl_close(&dbg);
     serial_host_destroy(&serial_host);
+    if (ui_wb) {
+        if (sdl_opened) {
+            sdl_console_set_overlay(&board->console, NULL);
+        }
+        ui_workbench_destroy(ui_wb);
+        ui_wb = NULL;
+    }
     if (sdl_opened) {
         sdl_console_close(&board->console);
     }

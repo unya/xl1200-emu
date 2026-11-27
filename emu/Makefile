@@ -73,9 +73,10 @@ ifeq ($(ISA_MODE),portable)
 CORE_OPT_FLAGS := -O3 -funroll-loops $(PORTABLE_CFLAGS)
 endif
 
-CFLAGS := -std=c11 -Wall -Wextra -Werror $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS) $(PORTABLE_CFLAGS) -Iinclude -Ivendor/s7
+CFLAGS := -std=c11 -Wall -Wextra -Werror $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS) $(PORTABLE_CFLAGS) -Iinclude -Ivendor/s7 -Ivendor/microui
 CORE_CFLAGS := -std=c11 -Wall -Wextra -Werror $(CORE_OPT_FLAGS) -g $(PIC_FLAGS) $(VIS_FLAGS) $(CORE_LTO_FLAGS) $(CORE_EXTRA_CFLAGS) -Iinclude
 S7_CFLAGS := -std=c11 $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS) -DWITH_MAIN=0 -DWITH_C_LOADER=0 -DDISABLE_DEPRECATED=1
+MICROUI_CFLAGS := -std=c11 $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS)
 
 SDL3_CFLAGS := $(shell $(PKG_CONFIG_ENV) $(PKG_CONFIG) --cflags sdl3 2>/dev/null)
 SDL3_LIBS := $(shell $(PKG_CONFIG_ENV) $(PKG_CONFIG) --libs sdl3 2>/dev/null)
@@ -106,12 +107,14 @@ HEADERS := \
 	include/emu_ipc.h \
 	include/ivory_hw.h \
 	include/ivory_emu.h \
+	include/ivory_asm_offsets.h \
 	include/ivory_core_api.h \
 	include/ivory_snapshot.h \
 	include/ivory_keymap.h \
 	include/ivory_script.h \
 	include/ivory_fep_tools.h \
-	include/ivory_serial_host.h
+	include/ivory_serial_host.h \
+	include/ivory_ui.h
 
 CORE_SRCS := \
 	$(SRC_DIR)/mem.c \
@@ -135,6 +138,7 @@ SHELL_SRCS := \
 	$(SRC_DIR)/main.c \
 	$(SRC_DIR)/loader.c \
 	$(SRC_DIR)/sdl_console.c \
+	$(SRC_DIR)/ui_workbench.c \
 	$(SRC_DIR)/keymap.c \
 	$(SRC_DIR)/debug_ctl.c \
 	$(SRC_DIR)/emu_ipc.c \
@@ -149,7 +153,7 @@ CORE_ASM_OBJS := $(if $(ASM_ENABLED),$(CORE_OBJ_DIR)/cpu_zen4_loop.o,)
 TEST_ASM_OBJS := $(if $(ASM_ENABLED),$(TEST_OBJ_DIR)/cpu_zen4_loop.o,)
 
 CORE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CORE_OBJ_DIR)/%.o,$(CORE_SRCS)) $(CORE_ASM_OBJS)
-SHELL_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SHELL_SRCS)) $(OBJ_DIR)/fep_convert_lib.o $(VENDOR_OBJ_DIR)/s7.o
+SHELL_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SHELL_SRCS)) $(OBJ_DIR)/fep_convert_lib.o $(VENDOR_OBJ_DIR)/s7.o $(VENDOR_OBJ_DIR)/microui.o
 
 CORE_SO := $(BUILD_DIR)/libivory_core$(DLL_EXT)
 TARGET := $(BUILD_DIR)/ivory-xl1200$(EXE_EXT)
@@ -168,7 +172,8 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_debug_ctl$(EXE_EXT) \
 	$(BUILD_DIR)/test_snapshot_reload$(EXE_EXT) \
 	$(BUILD_DIR)/test_s7_config$(EXE_EXT) \
-	$(BUILD_DIR)/test_serial_host$(EXE_EXT)
+	$(BUILD_DIR)/test_serial_host$(EXE_EXT) \
+	$(BUILD_DIR)/test_ui_workbench$(EXE_EXT)
 
 .PHONY: all core tests-build test test-e2e dist-win test-win test-e2e-win clean
 
@@ -205,6 +210,9 @@ $(OBJ_DIR)/fep_convert_lib.o: $(SRC_DIR)/fep_convert.c $(HEADERS) | $(OBJ_DIR)
 
 $(VENDOR_OBJ_DIR)/s7.o: vendor/s7/s7.c vendor/s7/s7.h | $(VENDOR_OBJ_DIR)
 	$(CC) $(S7_CFLAGS) -c -o $@ $<
+
+$(VENDOR_OBJ_DIR)/microui.o: vendor/microui/microui.c vendor/microui/microui.h | $(VENDOR_OBJ_DIR)
+	$(CC) $(MICROUI_CFLAGS) -c -o $@ $<
 
 $(CORE_OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(CORE_OBJ_DIR)
 	$(CC) $(CORE_CFLAGS) -c -o $@ $<
@@ -254,6 +262,9 @@ $(BUILD_DIR)/test_s7_config$(EXE_EXT): $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/e
 $(BUILD_DIR)/test_serial_host$(EXE_EXT): $(TEST_DIR)/test_serial_host.c $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/emu_ipc.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_serial_host.c $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/emu_ipc.o $(BASE_LDFLAGS)
 
+$(BUILD_DIR)/test_ui_workbench$(EXE_EXT): $(TEST_DIR)/test_ui_workbench.c $(OBJ_DIR)/ui_workbench.o $(VENDOR_OBJ_DIR)/microui.o $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_ui_workbench.c $(OBJ_DIR)/ui_workbench.o $(VENDOR_OBJ_DIR)/microui.o $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(DL_LIBS) $(LDFLAGS)
+
 $(BUILD_DIR) $(OBJ_DIR) $(CORE_OBJ_DIR) $(TEST_OBJ_DIR) $(VENDOR_OBJ_DIR):
 	mkdir -p $@
 
@@ -273,7 +284,7 @@ dist-win:
 	DIST_DIR="build-win/dist"; \
 	rm -rf "$$DIST_DIR"; \
 	mkdir -p "$$DIST_DIR"; \
-	cp build-win/ivory-xl1200.exe build-win/libivory_core.dll build-win/ivory-fep-convert.exe "$$DIST_DIR/"; \
+	cp build-win/ivory-xl1200.exe build-win/libivory_core.dll build-win/ivory-fep-convert.exe xl1200.scm.example "$$DIST_DIR/"; \
 	SEARCH_PATH="$${WIN_DLL_SEARCH_PATH:-}"; \
 	GCC_DIRS="$$(x86_64-w64-mingw32-gcc -print-search-dirs 2>/dev/null | sed -n 's/^libraries: =//p' || true)"; \
 	if [ -n "$$GCC_DIRS" ]; then \

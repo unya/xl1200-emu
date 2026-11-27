@@ -200,6 +200,55 @@
 8:
 .endm
 
+/*
+ * Fast Zone-31 RAM / Boot PROM non-forwarding IVORY_MEM_DATA_READ:
+ *   Input:  %eax = vma (uint32_t)
+ *   Output: %r10 = 40-bit word (original CDR preserved), updates cpu->memory_data.
+ *   Preserves: %rcx, %rdx, %rsi, %rdi, %r11. Clobbers: %rax, %r8, %r9.
+ *   Bails to .L_slow_trampoline on non-Zone-31, stack-cache overlap, out-of-range,
+ *   or DTP < 8 || DTP == DTP_GC_FORWARD (37).
+ */
+.macro READ_Z31_DATA_FAST
+    cmpl    $0xF8000000, %eax
+    jb      .L_slow_trampoline
+    movl    %eax, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jb      .L_slow_trampoline
+    andl    $0x07FFFFFF, %eax
+    movq    CPU_OFF_MEM(%rbx), %r8
+    testq   %r8, %r8
+    jz      .L_slow_trampoline
+    cmpl    MEM_OFF_RAM_WORDS(%r8), %eax
+    jae     .L_z31_prom_\@
+    movq    MEM_OFF_RAM(%r8), %r9
+    testq   %r9, %r9
+    jz      .L_slow_trampoline
+    movq    (%r9,%rax,8), %r10
+    jmp     .L_z31_check_\@
+.L_z31_prom_\@:
+    subl    $0x07FE0000, %eax
+    cmpl    $0x40, %eax
+    jb      .L_slow_trampoline
+    cmpl    MEM_OFF_BOOT_PROM_WORDS(%r8), %eax
+    jae     .L_slow_trampoline
+    movq    MEM_OFF_BOOT_PROM(%r8), %r9
+    testq   %r9, %r9
+    jz      .L_slow_trampoline
+    movq    (%r9,%rax,8), %r10
+.L_z31_check_\@:
+    movabsq $ASM_WORD_MASK, %r9
+    andq    %r9, %r10
+    movq    %r10, %r9
+    shrq    $32, %r9
+    andl    $0x3F, %r9d
+    cmpl    $8, %r9d
+    jb      .L_slow_trampoline
+    cmpl    $ASM_DTP_GC_FORWARD, %r9d
+    je      .L_slow_trampoline
+    movq    %r10, CPU_OFF_MEMORY_DATA(%rbx)
+.endm
+
 /* ========================================================================== *
  * ENTRY POINT: IvoryStatus ivory_cpu_run_zen4_asm(IvoryAsmLoopCtx *ctx)      *
  * ========================================================================== */
@@ -394,23 +443,19 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     jmp     .L_dispatch_after_branch
 
 .L_branch_out_of_page:
-    /* Account for this branch instruction before exiting to C page reload */
-    decq    ASM_STK_BUDGET
+    /* Target PC from signed next_slot (%eax); switch via L0 page cache without leaving ASM */
     movslq  %eax, %rcx              /* signed next_slot */
     movq    ASM_STK_CTX, %rdi
     movl    CTX_OFF_PAGE_BASE_VMA(%rdi), %eax
     shlq    $1, %rax
     addq    %rcx, %rax              /* target_hw_pc */
-    movq    %rax, %rcx
-    andl    $1, %ecx
-    addl    $ASM_DTP_EVEN_PC, %ecx  /* DTP_EVEN_PC (38) or DTP_ODD_PC (39) */
-    shlq    $32, %rcx
-    shrq    $1, %rax                /* target_vma */
-    movl    %eax, %eax              /* mask to exact 32-bit VMA (handles wrap) */
-    orq     %rcx, %rax
-    movq    %rax, CPU_OFF_PC(%rbx)
-    movl    $ASM_EXIT_BRANCH_OUT, %esi
-    jmp     .L_exit_with_pc_set
+    movl    %eax, %ecx
+    andl    $1, %ecx                /* target_phase (0 or 1) */
+    shrq    $1, %rax
+    movl    %eax, %eax              /* target_vma */
+    testl   %edx, %edx
+    js      .L_jump_target_pc_step_chk_irq
+    jmp     .L_jump_target_pc_step
 
     .p2align 4
 .L_op_branch_cond:
@@ -979,6 +1024,552 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     NEXT_STRIDE
 
 /* ========================================================================== *
+ * PHASE 4 PROFILE-GUIDED HOT HANDLERS (Call/Entry/Return, EVCP, Clock, List) *
+ * ========================================================================== */
+
+    .p2align 4
+.L_op_coproc_read:
+    /* Fast path for IVORY_COPROC_CLOCK_REG (01002 = 514) when external_clock == 0 */
+    shrq    $32, %rdx
+    andl    $0x3FF, %edx
+    cmpl    $ASM_COPROC_CLOCK_REG, %edx
+    jne     .L_slow_trampoline
+    cmpb    $0, CPU_OFF_EXTERNAL_CLOCK(%rbx)
+    jne     .L_slow_trampoline
+    CHECK_PUSH_FAST                 /* %ecx = new_sp */
+    movq    ASM_STK_CTX, %rdi
+    movq    CTX_OFF_REM_BUDGET(%rdi), %rax
+    subq    ASM_STK_BUDGET, %rax    /* pre-insn done steps */
+    addq    CPU_OFF_CYCLE_COUNT(%rbx), %rax
+    shrq    $2, %rax                /* pre-insn now_us */
+    subq    CTX_OFF_FLUSHED_US(%rdi), %rax
+    addl    CPU_OFF_US_CLOCK(%rbx), %eax /* 32-bit wrapped exact microsecond_clock */
+    movabsq $ASM_TAG_FIXNUM_HI, %r8
+    orq     %r8, %rax
+    COMMIT_PUSH %rax
+    NEXT_STRIDE
+
+    .p2align 4
+.L_fw_push_evcp:
+    /* Fast Zone-31 RAM/PROM non-forwarding EVCP read */
+    CHECK_PUSH_FAST                 /* %ecx = new_sp (preserved by READ_Z31_DATA_FAST) */
+    shrq    $32, %rdx               /* %eax = target_vma */
+    movl    %edx, %eax
+    READ_Z31_DATA_FAST              /* %r10 = word, memory_data updated */
+    movabsq $ASM_WORD_NO_CDR_MASK, %r8
+    andq    %r8, %r10               /* CDR = IVORY_CDR_NEXT */
+    COMMIT_PUSH %r10
+    NEXT_STRIDE
+
+    .p2align 4
+.L_fw_call_even:
+    shrq    $32, %rdx
+    movabsq $ASM_TAG_EVEN_PC_HI, %r8
+    leaq    (%rdx,%r8), %r10
+    jmp     .L_fw_call_commit
+
+    .p2align 4
+.L_fw_call_odd:
+    shrq    $32, %rdx
+    movabsq $ASM_TAG_ODD_PC_HI, %r8
+    leaq    (%rdx,%r8), %r10
+    jmp     .L_fw_call_commit
+
+    .p2align 4
+.L_fw_call_indirect:
+    shrq    $32, %rdx
+    movl    %edx, %eax              /* target_vma */
+    READ_Z31_DATA_FAST              /* %r10 = callable */
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_COMPILED_FN, %eax
+    je      .L_fw_call_make_even
+    cmpl    $ASM_DTP_EVEN_PC, %eax
+    je      .L_fw_call_clear_cdr
+    cmpl    $ASM_DTP_ODD_PC, %eax
+    je      .L_fw_call_clear_cdr
+    cmpl    $ASM_DTP_SYMBOL, %eax
+    jne     .L_slow_trampoline
+    /* Symbol function cell at symbol_vma + 2 */
+    leal    2(%r10d), %eax
+    READ_Z31_DATA_FAST              /* %r10 = fn_cell */
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_COMPILED_FN, %eax
+    je      .L_fw_call_make_even
+    cmpl    $ASM_DTP_EVEN_PC, %eax
+    je      .L_fw_call_clear_cdr
+    cmpl    $ASM_DTP_ODD_PC, %eax
+    jne     .L_slow_trampoline
+.L_fw_call_clear_cdr:
+    movabsq $ASM_WORD_NO_CDR_MASK, %r8
+    andq    %r8, %r10
+    jmp     .L_fw_call_commit
+.L_fw_call_make_even:
+    movl    %r10d, %r10d
+    movabsq $ASM_TAG_EVEN_PC_HI, %r8
+    orq     %r8, %r10
+.L_fw_call_commit:
+    /* Verify 2-word push (sp+1, sp+2) fits in stack cache without spilling */
+    leal    1(%r13d), %ecx          /* sp1 */
+    leal    2(%r13d), %edx          /* sp2 */
+    movl    %edx, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $112, %r8d
+    jae     .L_slow_trampoline
+    movl    CPU_OFF_SC_OVERFLOW(%rbx), %r9d
+    movl    %ecx, %r8d
+    xorl    %r9d, %r8d
+    testl   $0x7C, %r8d
+    jz      .L_slow_trampoline
+    movl    %edx, %r8d
+    xorl    %r9d, %r8d
+    testl   $0x7C, %r8d
+    jz      .L_slow_trampoline
+
+    /* saved_cont = (continuation & NO_CDR) | CDR_JUMP */
+    movq    CPU_OFF_CONT(%rbx), %rax
+    movabsq $ASM_WORD_NO_CDR_MASK, %r8
+    andq    %r8, %rax
+    movabsq $ASM_CDR_JUMP_HI, %r9
+    orq     %r9, %rax
+    andl    $127, %ecx
+    movq    %rax, CPU_OFF_STACK_CACHE(%rbx,%rcx,8)
+
+    /* saved_cr = CDR_JUMP | DTP_FIXNUM | cr.raw */
+    movl    CPU_OFF_CR(%rbx), %eax  /* zero-extended cr.raw */
+    movabsq $(ASM_CDR_JUMP_HI | ASM_TAG_FIXNUM_HI), %r8
+    orq     %r8, %rax
+    movl    %edx, %r13d
+    andl    $127, %edx
+    movq    %rax, %r12
+    movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rdx,8)
+
+    /* cr.call_started = 1 (bit 22), cr.extra_argument = 0 (bit 8) */
+    movl    CPU_OFF_CR(%rbx), %ecx
+    andl    $~0x00000100, %ecx
+    orl     $0x00400000, %ecx
+    movl    %ecx, CPU_OFF_CR(%rbx)
+    movq    %r10, CPU_OFF_CONT(%rbx)
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_finish_call_n:
+    /* OP_FINISH_CALL_N (0134): imm8 = n_args + 1, bits<9:8> = value_disposition */
+    shrq    $32, %rdx
+    movzbl  %dl, %edi               /* imm8 */
+    testl   %edi, %edi
+    jz      .L_slow_trampoline      /* imm8==0 -> I_STAGE_ERROR trap */
+    decl    %edi                    /* n_args */
+    movl    %edx, %r8d
+    shrl    $8, %r8d
+    andl    $3, %r8d                /* disp */
+
+    movl    CPU_OFF_CR(%rbx), %r9d
+    testl   $0x38000000, %r9d       /* call_trace | instr_trace | trace_pending -> C */
+    jnz     .L_slow_trampoline
+
+    /* Pre-check control stack overflow BEFORE mutating state */
+    movl    %r9d, %eax
+    shrl    $30, %eax               /* trap_mode */
+    cmpl    $2, %eax
+    jae     1f                      /* IO/FEP mode: no stack overflow trap */
+    cmpl    $0, %eax
+    jne     2f
+    movl    (CPU_OFF_SCRATCHPAD + 32)(%rbx), %ecx /* CONTROL_STACK_LIMIT */
+    testl   %ecx, %ecx
+    jz      1f
+    cmpl    %ecx, %r13d
+    ja      .L_slow_trampoline
+    jmp     1f
+2:
+    movl    (CPU_OFF_SCRATCHPAD + 40)(%rbx), %ecx /* CONTROL_STACK_EXTRA_LIMIT */
+    testl   %ecx, %ecx
+    jz      1f
+    cmpl    %ecx, %r13d
+    ja      .L_slow_trampoline
+1:
+    /* Validate callee_pc = cpu->continuation */
+    movq    CPU_OFF_CONT(%rbx), %r10
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    xorl    %esi, %esi              /* callee_phase = 0 (EVEN) */
+    cmpl    $ASM_DTP_COMPILED_FN, %eax
+    je      3f
+    cmpl    $ASM_DTP_EVEN_PC, %eax
+    je      3f
+    cmpl    $ASM_DTP_ODD_PC, %eax
+    jne     .L_slow_trampoline
+    movl    $1, %esi                /* callee_phase = 1 (ODD) */
+3:
+    /* Compute caller return PC = current_slot + slot.stride -> cpu->continuation */
+    movsbq  SLOT_OFF_STRIDE(%rbp), %r11
+    movq    %rbp, %rax
+    subq    ASM_STK_SLOTS, %rax
+    sarq    $3, %rax
+    addq    %r11, %rax              /* signed next_slot (-1..514) */
+    movq    ASM_STK_CTX, %rcx
+    movl    CTX_OFF_PAGE_BASE_VMA(%rcx), %ecx
+    shlq    $1, %rcx
+    addq    %rcx, %rax              /* ret_hw_pc */
+    movq    %rax, %rcx
+    andl    $1, %ecx
+    addl    $ASM_DTP_EVEN_PC, %ecx
+    shlq    $32, %rcx
+    shrq    $1, %rax
+    movl    %eax, %eax              /* ret_vma */
+    orq     %rcx, %rax
+    movq    %rax, CPU_OFF_CONT(%rbx)
+
+    /* Commit new_fp, new_lp, new_cr */
+    movl    %r9d, %ecx
+    shrl    $8, %ecx
+    andl    $1, %ecx                /* extra_argument */
+    movl    %r13d, %eax
+    subl    %edi, %eax
+    subl    %ecx, %eax
+    decl    %eax                    /* new_fp */
+    leal    1(%r13d), %edx          /* new_lp (zero-extended) */
+    movl    %eax, %ecx
+    subl    %r14d, %ecx
+    andl    $0xFF, %ecx
+    shll    $9, %ecx                /* caller_frame_size << 9 */
+    movl    %edx, %edi
+    subl    %eax, %edi
+    andl    $0xFF, %edi             /* argument_size */
+    shll    $18, %r8d               /* disp << 18 */
+    andl    $0xF8300000, %r9d
+    orl     %r8d, %r9d
+    orl     %ecx, %r9d
+    orl     %edi, %r9d
+    movl    %r9d, CPU_OFF_CR(%rbx)
+    movl    %eax, %r14d             /* FP = new_fp */
+    movabsq $ASM_TAG_LOCATIVE_HI, %rcx
+    orq     %rdx, %rcx
+    movq    %rcx, CPU_OFF_LP(%rbx)
+
+    /* Jump to callee_pc (%r10d, phase %esi), checking async IRQs (call_started 1->0) */
+    movl    %r10d, %eax
+    movl    %esi, %ecx
+    jmp     .L_jump_target_pc_step_chk_irq
+
+    .p2align 4
+.L_op_entry_common:
+    /* Fast path for OP_ENTRY_REST_ACCEPTED (0176) & OP_ENTRY_REST_NOT_ACCEPTED (0177):
+     * when !cr.apply && min_args <= cr.argument_size <= max_args. */
+    movl    CPU_OFF_CR(%rbx), %ecx
+    testl   $0x00020000, %ecx       /* cr.apply != 0 -> C */
+    jnz     .L_slow_trampoline
+    andl    $0xFF, %ecx             /* nargs_biased */
+    movzbl  SLOT_OFF_AUX(%rbp), %r9d /* pre-paired max_biased */
+    shrq    $32, %rdx
+    movzbl  %dl, %r8d               /* min_biased */
+    cmpl    %r8d, %ecx
+    jb      .L_slow_trampoline      /* TOO_FEW_ARGUMENTS */
+    cmpl    %r9d, %ecx
+    ja      .L_slow_trampoline      /* TOO_MANY_ARGUMENTS or rest-list push */
+
+    /* target_vma = entry_vma + 1 + (nargs_biased - min_biased), DTP_EVEN_PC */
+    subl    %r8d, %ecx
+    incl    %ecx                    /* word_delta >= 1 */
+    shll    $1, %ecx                /* slot_delta = word_delta * 2 */
+    movq    %rbp, %rax
+    subq    ASM_STK_SLOTS, %rax
+    sarq    $3, %rax                /* entry_slot (0..510, even) */
+    addl    %ecx, %eax              /* next_slot */
+    cmpl    $512, %eax
+    jae     1f
+    movq    ASM_STK_SLOTS, %rcx
+    leaq    (%rcx,%rax,8), %rbp
+    decq    ASM_STK_BUDGET
+    jz      .L_exit_budget
+    movq    (%rbp), %rdx
+    movzwl  %dx, %eax
+    movslq  (%r15,%rax,4), %rcx
+    addq    %r15, %rcx
+    jmp     *%rcx
+1:
+    shrl    $1, %eax
+    movq    ASM_STK_CTX, %rdi
+    addl    CTX_OFF_PAGE_BASE_VMA(%rdi), %eax
+    xorl    %ecx, %ecx              /* DTP_EVEN_PC */
+    jmp     .L_jump_target_pc_step
+
+    .p2align 4
+.L_op_return_single:
+    /* OP_RETURN_SINGLE (0115): fast path for TOS / NIL / T, no frame cleanup, EFFECT or VALUE */
+    shrq    $32, %rdx
+    andl    $0x3FF, %edx            /* reg_no */
+    cmpl    $ASM_REG_TOS, %edx
+    je      1f
+    cmpl    $ASM_REG_CONSTANT_NIL, %edx
+    je      2f
+    cmpl    $ASM_REG_CONSTANT_T, %edx
+    jne     .L_slow_trampoline
+    movabsq $ASM_WORD_T, %r10
+    jmp     3f
+2:
+    movabsq $ASM_WORD_NIL, %r10
+    jmp     3f
+1:
+    movl    %r13d, %eax
+    subl    CPU_OFF_SC_LOWER(%rbx), %eax
+    cmpl    $128, %eax
+    jae     .L_slow_trampoline
+    movabsq $ASM_WORD_NO_CDR_MASK, %r10
+    andq    %r12, %r10
+3:
+    movl    CPU_OFF_CR(%rbx), %r9d
+    testl   $0x07000000, %r9d       /* cleanup_catch | cleanup_bindings | trap_on_exit */
+    jnz     .L_slow_trampoline
+    movl    %r9d, %r8d
+    shrl    $18, %r8d
+    andl    $3, %r8d                /* disp */
+    cmpl    $1, %r8d                /* handle EFFECT (0) & VALUE (1) */
+    ja      .L_slow_trampoline
+
+    /* Validate next_pc = cpu->continuation is EVEN_PC or ODD_PC */
+    movq    CPU_OFF_CONT(%rbx), %r11
+    movq    %r11, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    subl    $ASM_DTP_EVEN_PC, %eax
+    cmpl    $1, %eax
+    ja      .L_slow_trampoline
+    movl    %eax, %edx              /* %edx = next_phase (0 or 1) */
+
+    /* Pre-check stack cache bounds for caller frame & return value push */
+    movl    %r9d, %ecx
+    shrl    $9, %ecx
+    andl    $0xFF, %ecx             /* caller_frame_size */
+    movl    %r14d, %esi
+    subl    %ecx, %esi              /* new_fp */
+    movl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    %ecx, %esi
+    jb      .L_slow_trampoline      /* new_fp < sc_lower -> needs stack cache refill */
+    movl    %r14d, %edi
+    subl    %ecx, %edi              /* fp_vma - sc_lower */
+    cmpl    $127, %edi              /* ensures fp_vma & fp_vma+1 both < 128 */
+    jae     .L_slow_trampoline
+    testl   %r8d, %r8d
+    jnz     4f
+    /* EFFECT: ensure new_sp = fp_vma - 1 is in stack cache */
+    leal    -1(%r14d), %eax
+    subl    %ecx, %eax
+    cmpl    $128, %eax
+    jae     .L_slow_trampoline
+    jmp     5f
+4:
+    /* VALUE: push at fp_vma must fit < 112 and avoid overflow limit */
+    cmpl    $112, %edi
+    jae     .L_slow_trampoline
+    movl    %r14d, %eax
+    xorl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
+    testl   $0x7C, %eax
+    jz      .L_slow_trampoline
+5:
+    /* Read saved continuation (fp0) & saved CR (fp1) */
+    movl    %r14d, %edi
+    andl    $127, %edi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rdi,8), %rcx /* fp0 */
+    leal    1(%r14d), %edi
+    andl    $127, %edi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rdi,8), %rax /* fp1 */
+    testl   $0x38000000, %eax       /* restored CR has trace bits -> C */
+    jnz     .L_slow_trampoline
+
+    /* Commit caller frame */
+    movabsq $ASM_WORD_NO_CDR_MASK, %rdi
+    andq    %rdi, %rcx
+    movq    %rcx, CPU_OFF_CONT(%rbx)
+    movl    %eax, CPU_OFF_CR(%rbx)
+    andl    $0xFF, %eax             /* caller cr.argument_size */
+    addl    %esi, %eax              /* new_lp (zero-extended) */
+    movabsq $ASM_TAG_LOCATIVE_HI, %rdi
+    orq     %rdi, %rax
+    movq    %rax, CPU_OFF_LP(%rbx)
+
+    testl   %r8d, %r8d
+    jnz     6f
+    /* EFFECT: sp = fp_vma - 1, reload %r12 */
+    leal    -1(%r14d), %r13d
+    movl    %esi, %r14d
+    movl    %r13d, %edi
+    andl    $127, %edi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rdi,8), %r12
+    movl    %r11d, %eax
+    movl    %edx, %ecx
+    jmp     .L_jump_target_pc_step_chk_irq
+6:
+    /* VALUE: sp = fp_vma, write ret_val (%r10) at stack_cache[fp_vma & 127] */
+    movl    %r14d, %r13d
+    movl    %esi, %r14d
+    movq    %r10, %r12
+    movl    %r13d, %edi
+    andl    $127, %edi
+    movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rdi,8)
+    movl    %r11d, %eax
+    movl    %edx, %ecx
+    jmp     .L_jump_target_pc_step_chk_irq
+
+    .p2align 4
+.L_op_car:
+    shrq    $32, %rdx
+    RESOLVE_VAL_OP 1                /* arg in %r10, is_sp_pop in %r11d */
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_NIL, %eax
+    je      1f
+    cmpl    $ASM_DTP_LIST, %eax
+    je      2f
+    cmpl    $ASM_DTP_LOCATIVE, %eax
+    jne     .L_slow_trampoline
+2:
+    movl    %r10d, %eax
+    READ_Z31_DATA_FAST              /* %r10 = car word, memory_data updated */
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %r10, %rax
+    jmp     .L_unary_commit
+1:
+    movabsq $ASM_WORD_NIL, %rax
+    jmp     .L_unary_commit
+
+    .p2align 4
+.L_op_cdr:
+    shrq    $32, %rdx
+    RESOLVE_VAL_OP 1                /* arg in %r10, is_sp_pop in %r11d */
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_NIL, %eax
+    je      1f
+    cmpl    $ASM_DTP_LOCATIVE, %eax
+    je      2f
+    cmpl    $ASM_DTP_LIST, %eax
+    jne     .L_slow_trampoline
+    /* DTP_LIST: save cell_vma in %esi, read cell (CDR_READ subset: non-forwarding data read) */
+    movl    %r10d, %esi
+    movl    %esi, %eax
+    READ_Z31_DATA_FAST              /* %r10 = cell (CDR preserved in <39:38>) */
+    shrq    $38, %r10
+    andl    $3, %r10d               /* cdr_code */
+    cmpl    $0, %r10d               /* IVORY_CDR_NEXT -> (DTP_LIST, vma + 1) */
+    je      3f
+    cmpl    $1, %r10d               /* IVORY_CDR_NIL -> NIL */
+    je      1f
+    cmpl    $2, %r10d               /* IVORY_CDR_NORMAL -> DATA_READ(vma + 1) */
+    jne     .L_slow_trampoline      /* IVORY_CDR_JUMP -> BAD_CDR_CODE trap */
+    leal    1(%esi), %eax
+    READ_Z31_DATA_FAST
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %r10, %rax
+    jmp     .L_unary_commit
+3:
+    leal    1(%esi), %eax           /* zero-extended vma + 1 */
+    movabsq $ASM_TAG_LIST_HI, %r8
+    orq     %r8, %rax
+    jmp     .L_unary_commit
+2:
+    movl    %r10d, %eax
+    READ_Z31_DATA_FAST
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %r10, %rax
+    jmp     .L_unary_commit
+1:
+    movabsq $ASM_WORD_NIL, %rax
+    jmp     .L_unary_commit
+
+/* ========================================================================== *
+ * IN-ASM 64-ENTRY L0 DECODED PAGE SWITCHER (eliminates cross-page C exits)   *
+ * ========================================================================== */
+
+    .p2align 4
+.L_jump_target_pc_step_chk_irq:
+    /* Input: %eax = target_vma, %ecx = target_phase (0 or 1) */
+    decq    ASM_STK_BUDGET
+    jz      .L_l0_miss_budget
+    movl    CPU_OFF_CR(%rbx), %r8d
+    testl   $0x00400000, %r8d       /* CR.call_started */
+    jnz     .L_switch_page_or_dispatch
+    testl   $0x38000000, %r8d       /* trace_pending | call_trace | instr_trace */
+    jnz     .L_l0_miss_branch
+    testl   $1, CPU_OFF_PREEMPT_REG(%rbx)
+    jnz     .L_l0_miss_branch
+    movq    ASM_STK_CTX, %rdi
+    movq    CTX_OFF_IRQ_ACTIVE_PTR(%rdi), %r8
+    cmpl    $0, (%r8)
+    jne     .L_l0_miss_branch
+    jmp     .L_switch_page_or_dispatch
+
+    .p2align 4
+.L_jump_target_pc_step:
+    decq    ASM_STK_BUDGET
+    jz      .L_l0_miss_budget
+
+.L_switch_page_or_dispatch:
+    /* Input: %eax = target_vma, %ecx = target_phase (0 or 1); budget already updated */
+    movq    ASM_STK_CTX, %rdi
+    movl    %eax, %r8d
+    andl    $-256, %r8d
+    cmpl    CTX_OFF_PAGE_BASE_VMA(%rdi), %r8d
+    jne     .L_switch_page_l0
+    andl    $0xFF, %eax
+    leal    (%ecx,%eax,2), %eax
+    movq    ASM_STK_SLOTS, %r10
+    leaq    (%r10,%rax,8), %rbp
+    movq    (%rbp), %rdx
+    movzwl  %dx, %eax
+    movslq  (%r15,%rax,4), %rcx
+    addq    %r15, %rcx
+    jmp     *%rcx
+
+.L_switch_page_l0:
+    movl    %eax, %r8d
+    shrl    $8, %r8d                /* vpn */
+    movl    %r8d, %r9d
+    andl    $ASM_L0_PAGES_MASK, %r9d
+    shlq    $4, %r9
+    addq    CTX_OFF_L0_PAGES(%rdi), %r9
+    cmpl    %r8d, ASM_L0_ENTRY_OFF_VPN(%r9)
+    jne     .L_l0_miss_branch
+    movl    CTX_OFF_L0_GEN(%rdi), %r10d
+    cmpl    %r10d, ASM_L0_ENTRY_OFF_GEN(%r9)
+    jne     .L_l0_miss_branch
+    /* L0 HIT: switch dpage/slots_base/page_base_vma directly inside ASM! */
+    movq    ASM_L0_ENTRY_OFF_DPAGE(%r9), %r10
+    movq    %r10, CTX_OFF_DPAGE(%rdi)
+    leaq    DPAGE_OFF_SLOTS(%r10), %r10
+    movq    %r10, CTX_OFF_SLOTS_BASE(%rdi)
+    movq    %r10, ASM_STK_SLOTS
+    shll    $8, %r8d
+    movl    %r8d, CTX_OFF_PAGE_BASE_VMA(%rdi)
+    andl    $0xFF, %eax
+    leal    (%ecx,%eax,2), %eax
+    leaq    (%r10,%rax,8), %rbp
+    movq    (%rbp), %rdx
+    movzwl  %dx, %eax
+    movslq  (%r15,%rax,4), %rcx
+    addq    %r15, %rcx
+    jmp     *%rcx
+
+.L_l0_miss_budget:
+    movl    $ASM_EXIT_BUDGET, %esi
+    jmp     .L_l0_miss_store_pc
+.L_l0_miss_branch:
+    movl    $ASM_EXIT_BRANCH_OUT, %esi
+.L_l0_miss_store_pc:
+    addl    $ASM_DTP_EVEN_PC, %ecx
+    shlq    $32, %rcx
+    movl    %eax, %eax
+    orq     %rcx, %rax
+    movq    %rax, CPU_OFF_PC(%rbx)
+    jmp     .L_exit_with_pc_set
+
+/* ========================================================================== *
  * SLOW-PATH C TRAMPOLINE & LOOP EXITS                                        *
  * ========================================================================== */
 
@@ -1066,8 +1657,19 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
 
     .p2align 4
 .L_handler_page_exit:
-    movl    $ASM_EXIT_PAGE, %esi
-    jmp     .L_exit_materialize_ip
+    /* Preceding NEXT_STRIDE already decremented ASM_STK_BUDGET; switch via L0 page cache! */
+    movq    %rbp, %rcx
+    subq    ASM_STK_SLOTS, %rcx
+    sarq    $3, %rcx                /* signed slot_idx (-1, 512, 513, or 514) */
+    movq    ASM_STK_CTX, %rdi
+    movl    CTX_OFF_PAGE_BASE_VMA(%rdi), %eax
+    shlq    $1, %rax
+    addq    %rcx, %rax              /* target_hw_pc */
+    movl    %eax, %ecx
+    andl    $1, %ecx                /* target_phase */
+    shrq    $1, %rax
+    movl    %eax, %eax              /* target_vma */
+    jmp     .L_switch_page_or_dispatch
 
     .p2align 4
 .L_exit_budget:
@@ -1136,8 +1738,9 @@ ABI_FUNC_END ivory_cpu_run_zen4_asm
 ABI_RODATA_SEC
     .p2align 6
 .L_disp_tbl:
-    /* 0000..0001 */
-    FILL_SLOW 0000, 0002
+    /* 0000..0002 */
+    SLOT_AT   0000, .L_op_car               /* OP_CAR */
+    SLOT_AT   0001, .L_op_cdr               /* OP_CDR */
     SLOT_AT   0002, .L_op_endp              /* OP_ENDP */
     FILL_SLOW 0003, 0012
     SLOT_AT   0012, .L_op_tag               /* OP_TAG */
@@ -1178,7 +1781,11 @@ ABI_RODATA_SEC
     SLOT_AT   0100, .L_op_push              /* OP_PUSH */
     FILL_SLOW 0101, 0102
     SLOT_AT   0102, .L_op_push_address_sp_rel /* OP_PUSH_ADDRESS_SP_RELATIVE */
-    FILL_SLOW 0103, 0143
+    FILL_SLOW 0103, 0115
+    SLOT_AT   0115, .L_op_return_single     /* OP_RETURN_SINGLE */
+    FILL_SLOW 0116, 0134
+    SLOT_AT   0134, .L_op_finish_call_n     /* OP_FINISH_CALL_N */
+    FILL_SLOW 0135, 0143
     SLOT_AT   0143, .L_op_increment         /* OP_INCREMENT */
     SLOT_AT   0144, .L_op_decrement         /* OP_DECREMENT */
     SLOT_AT   0145, .L_op_pointer_increment /* OP_POINTER_INCREMENT */
@@ -1186,11 +1793,16 @@ ABI_RODATA_SEC
     SLOT_AT   0150, .L_op_push_address      /* OP_PUSH_ADDRESS */
     SLOT_AT   0151, .L_op_set_sp_to_addr    /* OP_SET_SP_TO_ADDRESS */
     SLOT_AT   0152, .L_op_set_sp_to_addr_save_tos /* OP_SET_SP_TO_ADDRESS_SAVE_TOS */
-    FILL_SLOW 0153, 0170
+    FILL_SLOW 0153, 0156
+    SLOT_AT   0156, .L_op_coproc_read       /* OP_COPROCESSOR_READ */
+    FILL_SLOW 0157, 0170
     SLOT_AT   0170, .L_op_ldb               /* OP_LDB */
     FILL_SLOW 0171, 0174
     SLOT_AT   0174, .L_op_branch            /* OP_BRANCH */
-    FILL_SLOW 0175, 0230
+    FILL_SLOW 0175, 0176
+    SLOT_AT   0176, .L_op_entry_common      /* OP_ENTRY_REST_ACCEPTED */
+    SLOT_AT   0177, .L_op_entry_common      /* OP_ENTRY_REST_NOT_ACCEPTED */
+    FILL_SLOW 0200, 0230
     /* 0230..0277 */
     SLOT_AT   0230, .L_op_pointer_plus      /* OP_POINTER_PLUS */
     FILL_SLOW 0231, 0260
@@ -1219,7 +1831,15 @@ ABI_RODATA_SEC
     FILL_SLOW 0342, 0400
     /* 256..511: Fullword handlers, traps & boundary sentinel */
     SLOT_AT   ASM_HANDLER_FW_PUSH_CONST, .L_fw_push_const
-    FILL_SLOW (ASM_HANDLER_FW_PUSH_CONST + 1), ASM_HANDLER_PAGE_EXIT
+    SLOT_AT   ASM_HANDLER_FW_PUSH_EVCP,  .L_fw_push_evcp
+    SLOT_AT   ASM_HANDLER_FW_CALL_EVEN,  .L_fw_call_even
+    SLOT_AT   ASM_HANDLER_FW_CALL_ODD,   .L_fw_call_odd
+    SLOT_AT   ASM_HANDLER_FW_CALL_IND,   .L_fw_call_indirect
+    FILL_SLOW (ASM_HANDLER_FW_CALL_IND + 1), ASM_HANDLER_FW_CALL_EVEN_PREF
+    SLOT_AT   ASM_HANDLER_FW_CALL_EVEN_PREF, .L_fw_call_even
+    SLOT_AT   ASM_HANDLER_FW_CALL_ODD_PREF,  .L_fw_call_odd
+    SLOT_AT   ASM_HANDLER_FW_CALL_IND_PREF,  .L_fw_call_indirect
+    FILL_SLOW (ASM_HANDLER_FW_CALL_IND_PREF + 1), ASM_HANDLER_PAGE_EXIT
     SLOT_AT   ASM_HANDLER_PAGE_EXIT, .L_handler_page_exit
     FILL_SLOW (ASM_HANDLER_PAGE_EXIT + 1), ASM_HANDLER_TABLE_SIZE
 

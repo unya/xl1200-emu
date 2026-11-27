@@ -1,0 +1,68 @@
+;;; xl1200.scm.example — Symbolics XL1200 Machine Configuration & s7 Workbench
+;;;
+;;; Copy this file to `xl1200.scm` next to the `ivory-xl1200` binary (or pass
+;;; `--config path/to/xl1200.scm`). Paths inside `(define-machine ...)` resolve
+;;; relative to the directory containing this file unless absolute.
+;;;
+;;; Saving settings from the GUI Machine Setup window updates ONLY the
+;;; `(define-machine ...)` form in-place and preserves all user code, hooks,
+;;; and `(define-action ...)` definitions below.
+
+(define-machine
+  :name         "Symbolics XL1200 — Genera 8.3"
+
+  ;; Hardware Identity (Main Board #o777400040 + IO0 #o10400260000 + MK48T02 NVRAM + 82586)
+  :serial       1200                     ; 32-bit Main Board serial number (si:machine-model)
+  :mfg-days     3650                     ; Days since 1982-01-01
+  :io-serial    1200                     ; 32-bit I/O Board #0 serial number
+  :io-part      170082                   ; Merlin I/O Board part number
+  :io-rev       '(1 1 0)                 ; (mfg-rev func-rev minor-rev)
+  :monitor      :philips                 ; :philips (0) | :sony (1)
+  :mac          "08:00:05:00:00:01"      ; Symbolics IEEE OUI 08:00:05
+  :nvram        "xl1200.nvram"           ; Loaded at boot/power-reset; saved on clean exit
+  :rtc-offset   (emu/rtc-year 1993)      ; Pre-Y2K historical clock for unpatched Genera 8.3
+
+  ;; Memory, Firmware & Display
+  :ram-mw       8                        ; Default 8 MW (authentic XL1200 motherboard)
+  :rom          "../ivory-fep-roms/fep330/rom.dump"
+  :kernel       #f                       ; Optional IFEP-Kernel path
+  :snapshot     #f                       ; Optional .snap file loaded after init
+  :clock        :realtime                ; :realtime | :deterministic
+  :idle-yield   #t
+  :overscan     :trim                    ; :trim (1084x812) | :full (1152x896)
+  :keymap       :xl1200                  ; xl1200 | ncd-n101 | sun-type-4 | ...
+  :mouse-mode   :capture                 ; :capture | :relative
+
+  ;; SCSI Targets 0..6 (FEP unit = 7 + target_id)
+  :scsi         '((0 :disk  "disks/genera83.raw" :mode :overlay :overlay "disks/genera83.ovl")
+                  (4 :cdrom "../macivory/macivory_cdrom.iso"))
+
+  ;; Networking & Serial Host Backends
+  :net          '(:mode :user :cidr "10.0.2.0/24"
+                  :hostfwd ("tcp:127.0.0.1:2323-:23"))
+  :serial-a     '(:mode :none)           ; none | tcp-listen:[::1]:4210 | pipe:xl1200-a | file:ch-a.log
+  :serial-b     '(:mode :none)
+
+  ;; External Debug IPC & Time-Travel Checkpoints
+  :debug-local  #t                       ; Auto AF_UNIX socket / Win32 \\.\pipe\ivory-xl1200-<pid>
+  :debug-tcp    #f                       ; Optional e.g. "[::1]:4200"
+  :ckpt         '(:interval 0 :max 16 :ttl 0))
+
+;;; --------------------------------------------------------------------------
+;;; Custom GUI Actions & Workflows (populated automatically in the Actions menu)
+;;; --------------------------------------------------------------------------
+
+(define-action quick-checkpoint
+  (:label "Quick COW Checkpoint" :menu "Actions" :hotkey "Ctrl+F5")
+  (with-paused-cpu
+    (emu/cmd "ckpt take quick-save")))
+
+(define-action drop-to-fep
+  (:label "Drop to FEP (NMI)" :menu "Actions" :hotkey "Ctrl+F6")
+  (emu/nmi))
+
+(define-action boot-device-prom-menu
+  (:label "Open Device PROM Menu" :menu "Actions" :hotkey "Ctrl+F7")
+  (emu/wait-vram-change :max-steps 50000000)
+  (emu/key "Space")
+  (emu/wait-vram-change :max-steps 5000000))
