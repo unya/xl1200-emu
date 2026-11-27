@@ -175,11 +175,12 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_serial_host$(EXE_EXT) \
 	$(BUILD_DIR)/test_ui_workbench$(EXE_EXT)
 
+.DEFAULT_GOAL := all
 .PHONY: all core tests-build test test-e2e dist-win test-win test-e2e-win clean
 
-core: $(CORE_SO)
-
 all: $(CORE_SO) $(TARGET) $(CONVERT_TARGET)
+
+core: $(CORE_SO)
 
 tests-build: $(TEST_BINS)
 
