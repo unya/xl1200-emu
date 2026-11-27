@@ -11,6 +11,7 @@
 #include "emu_io.h"
 #include "emu_os.h"
 #include "ivory_core_api.h"
+#include "ivory_fep_tools.h"
 #include "ivory_script.h"
 #include "ivory_snapshot.h"
 
@@ -1182,22 +1183,17 @@ static const char *phase_kw_name(IvoryWord pc) {
     return "other";
 }
 
-static s7_pointer scm_emu_cmd(s7_scheme *sc, s7_pointer args) {
-    EmuScriptCtx *ctx = ctx_from_s7(sc);
+static s7_pointer run_debug_ctl_cmd_str(s7_scheme *sc, EmuScriptCtx *ctx, const char *cmd_str) {
     if (!ctx || !ctx->host || !ctx->host->dbg || !ctx->host->cpu || !ctx->host->board) {
         return s7_error(sc, s7_make_symbol(sc, "emu-error"),
-                        s7_list(sc, 1, s7_make_string(sc, "emu/cmd: emulator not initialized")));
-    }
-    s7_pointer p_str = s7_car(args);
-    if (!s7_is_string(p_str)) {
-        return s7_wrong_type_arg_error(sc, "emu/cmd", 1, p_str, "string");
+                        s7_list(sc, 1, s7_make_string(sc, "emulator not initialized")));
     }
 
     ScriptBufSink bs = { NULL, 0U, 0U };
     DebugCtlSink sink = { .write = script_buf_sink_write, .ctx = &bs };
 
     host_lock(ctx->host);
-    bool ok = debug_ctl_exec(ctx->host->dbg, &sink, s7_string(p_str),
+    bool ok = debug_ctl_exec(ctx->host->dbg, &sink, cmd_str,
                              ctx->host->cpu, ctx->host->board, ctx->host->mem,
                              ctx->host->sdl_opened, true);
     host_unlock(ctx->host);
@@ -1213,7 +1209,7 @@ static s7_pointer scm_emu_cmd(s7_scheme *sc, s7_pointer args) {
     }
 
     if (!ok || (bs.len >= 4U && strncmp(bs.buf, "ERR ", 4U) == 0)) {
-        s7_pointer err_msg = s7_make_string(sc, (bs.buf && bs.buf[0]) ? bs.buf : "ERR emu/cmd failed");
+        s7_pointer err_msg = s7_make_string(sc, (bs.buf && bs.buf[0]) ? bs.buf : "ERR command failed");
         free(bs.buf);
         return s7_error(sc, s7_make_symbol(sc, "emu-error"), s7_list(sc, 1, err_msg));
     }
@@ -1221,6 +1217,152 @@ static s7_pointer scm_emu_cmd(s7_scheme *sc, s7_pointer args) {
     s7_pointer res = s7_make_string(sc, bs.buf ? bs.buf : "");
     free(bs.buf);
     return res;
+}
+
+static s7_pointer scm_emu_cmd(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    s7_pointer p_str = s7_car(args);
+    if (!s7_is_string(p_str)) {
+        return s7_wrong_type_arg_error(sc, "emu/cmd", 1, p_str, "string");
+    }
+    return run_debug_ctl_cmd_str(sc, ctx, s7_string(p_str));
+}
+
+static const char *fep_format_kw_name(FepImageFormat fmt) {
+    switch (fmt) {
+    case FEP_IMG_XL1200_FEPFS:   return "xl1200-fepfs";
+    case FEP_IMG_MACIVORY_FEPFS: return "macivory-fepfs";
+    case FEP_IMG_SIMH_TAP:       return "simh-tap";
+    case FEP_IMG_BLANK_1280B:    return "blank-1280b";
+    case FEP_IMG_UNKNOWN:
+    default:                     return "unknown";
+    }
+}
+
+static s7_pointer scm_emu_fep_create(s7_scheme *sc, s7_pointer args) {
+    s7_pointer p_path = s7_car(args);
+    s7_pointer p_mb = s7_cadr(args);
+    if (!s7_is_string(p_path)) {
+        return s7_wrong_type_arg_error(sc, "emu/fep-create", 1, p_path, "string");
+    }
+    if (!s7_is_integer(p_mb) || s7_integer(p_mb) <= 0) {
+        return s7_wrong_type_arg_error(sc, "emu/fep-create", 2, p_mb, "positive integer");
+    }
+    char err[256] = {0};
+    IvoryStatus st = fep_tools_create_fepfs(s7_string(p_path), (uint64_t)s7_integer(p_mb),
+                                            err, sizeof(err));
+    if (st != IVORY_OK) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, err[0] ? err : debug_ctl_status_name(st))));
+    }
+    return s7_t(sc);
+}
+
+static s7_pointer scm_emu_fep_info(s7_scheme *sc, s7_pointer args) {
+    s7_pointer p_path = s7_car(args);
+    if (!s7_is_string(p_path)) {
+        return s7_wrong_type_arg_error(sc, "emu/fep-info", 1, p_path, "string");
+    }
+    FepImageInfo info;
+    char err[256] = {0};
+    IvoryStatus st = fep_tools_probe(s7_string(p_path), &info, err, sizeof(err));
+    if (st != IVORY_OK) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, err[0] ? err : debug_ctl_status_name(st))));
+    }
+
+    size_t count = info.num_entries;
+    if (count > 64U) {
+        count = 64U;
+    }
+    s7_pointer entries = s7_nil(sc);
+    for (size_t i = count; i > 0U; i--) {
+        const FepDirEntryInfo *e = &info.entries[i - 1U];
+        s7_pointer eplist = s7_list(sc, 12,
+                                    s7_make_keyword(sc, "name"), s7_make_string(sc, e->name),
+                                    s7_make_keyword(sc, "type"), s7_make_string(sc, e->type),
+                                    s7_make_keyword(sc, "version"), s7_make_integer(sc, (s7_int)e->version),
+                                    s7_make_keyword(sc, "byte-length"), s7_make_integer(sc, (s7_int)e->byte_length),
+                                    s7_make_keyword(sc, "first-dpn"), s7_make_integer(sc, (s7_int)e->first_dpn),
+                                    s7_make_keyword(sc, "page-count"), s7_make_integer(sc, (s7_int)e->page_count));
+        entries = s7_cons(sc, eplist, entries);
+    }
+
+    return s7_list(sc, 18,
+                   s7_make_keyword(sc, "format"), s7_make_keyword(sc, fep_format_kw_name(info.format)),
+                   s7_make_keyword(sc, "file-bytes"), s7_make_integer(sc, (s7_int)info.file_bytes),
+                   s7_make_keyword(sc, "total-pages"), s7_make_integer(sc, (s7_int)info.total_pages),
+                   s7_make_keyword(sc, "cylinders"), s7_make_integer(sc, (s7_int)info.cylinders),
+                   s7_make_keyword(sc, "heads"), s7_make_integer(sc, (s7_int)info.heads),
+                   s7_make_keyword(sc, "pages-per-track"), s7_make_integer(sc, (s7_int)info.pages_per_track),
+                   s7_make_keyword(sc, "root-dir-dpn"), s7_make_integer(sc, (s7_int)info.root_dir_dpn),
+                   s7_make_keyword(sc, "fep-dpn"), s7_make_integer(sc, (s7_int)info.fep_dpn),
+                   s7_make_keyword(sc, "entries"), entries);
+}
+
+static s7_pointer scm_emu_overlay_commit(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    s7_pointer p_tid = s7_car(args);
+    if (!s7_is_integer(p_tid) || s7_integer(p_tid) < 0 || s7_integer(p_tid) > 6) {
+        return s7_wrong_type_arg_error(sc, "emu/overlay-commit", 1, p_tid, "target id 0..6");
+    }
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "scsi commit %lld", (long long)s7_integer(p_tid));
+    return run_debug_ctl_cmd_str(sc, ctx, cmd);
+}
+
+static s7_pointer scm_emu_overlay_reset(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    s7_pointer p_tid = s7_car(args);
+    if (!s7_is_integer(p_tid) || s7_integer(p_tid) < 0 || s7_integer(p_tid) > 6) {
+        return s7_wrong_type_arg_error(sc, "emu/overlay-reset", 1, p_tid, "target id 0..6");
+    }
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "scsi reset-overlay %lld", (long long)s7_integer(p_tid));
+    return run_debug_ctl_cmd_str(sc, ctx, cmd);
+}
+
+static s7_pointer scm_emu_serial_set(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    s7_pointer p_ch = s7_car(args);
+    s7_pointer p_spec = s7_cadr(args);
+
+    char ch_letter = '\0';
+    if (s7_is_integer(p_ch)) {
+        s7_int v = s7_integer(p_ch);
+        if (v == 0) {
+            ch_letter = 'a';
+        } else if (v == 1) {
+            ch_letter = 'b';
+        }
+    } else {
+        const char *cname = sym_or_kw_name(sc, p_ch);
+        if (cname && (ascii_ieq(cname, "a") || ascii_ieq(cname, "ch-a") || ascii_ieq(cname, "0"))) {
+            ch_letter = 'a';
+        } else if (cname && (ascii_ieq(cname, "b") || ascii_ieq(cname, "ch-b") || ascii_ieq(cname, "1"))) {
+            ch_letter = 'b';
+        }
+    }
+    if (ch_letter == '\0') {
+        return s7_wrong_type_arg_error(sc, "emu/serial-set", 1, p_ch, ":a, :b, 0, or 1");
+    }
+
+    const char *spec = NULL;
+    if (s7_is_string(p_spec)) {
+        spec = s7_string(p_spec);
+    } else if (s7_is_boolean(p_spec) && !s7_boolean(sc, p_spec)) {
+        spec = "none";
+    } else {
+        return s7_wrong_type_arg_error(sc, "emu/serial-set", 2, p_spec, "string or #f");
+    }
+
+    char cmd[512];
+    int nw = snprintf(cmd, sizeof(cmd), "serial %c %s", ch_letter, spec);
+    if (nw < 0 || (size_t)nw >= sizeof(cmd)) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, "emu/serial-set: spec too long")));
+    }
+    return run_debug_ctl_cmd_str(sc, ctx, cmd);
 }
 
 static s7_pointer scm_emu_state(s7_scheme *sc, s7_pointer args) {
@@ -2340,6 +2482,16 @@ EmuScriptCtx *emu_script_create(EmuScriptHost *host, char *err_buf, size_t err_c
                        "(define-machine :key val ...) configure XL1200 hardware profile");
     s7_define_function(sc, "emu/cmd", scm_emu_cmd, 1, 0, false,
                        "(emu/cmd str) execute debug_ctl command string");
+    s7_define_function(sc, "emu/fep-create", scm_emu_fep_create, 2, 0, false,
+                       "(emu/fep-create path size-mb) create Initial FEPFS disk image");
+    s7_define_function(sc, "emu/fep-info", scm_emu_fep_info, 1, 0, false,
+                       "(emu/fep-info path) probe disk/tape image and FEPFS directory");
+    s7_define_function(sc, "emu/overlay-commit", scm_emu_overlay_commit, 1, 0, false,
+                       "(emu/overlay-commit target-id) commit SCSI COW overlay to base image");
+    s7_define_function(sc, "emu/overlay-reset", scm_emu_overlay_reset, 1, 0, false,
+                       "(emu/overlay-reset target-id) discard SCSI COW overlay blocks");
+    s7_define_function(sc, "emu/serial-set", scm_emu_serial_set, 2, 0, false,
+                       "(emu/serial-set ch spec) configure serial Ch.A/Ch.B host backend");
     s7_define_function(sc, "emu/state", scm_emu_state, 0, 0, false,
                        "(emu/state) return machine state plist");
     s7_define_function(sc, "emu/instr-count", scm_emu_instr_count, 0, 0, false,

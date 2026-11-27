@@ -5,6 +5,10 @@
 #include "emu_io.h"
 #include "emu_os.h"
 
+#include "emu_io.h"
+#include "emu_os.h"
+#include "ivory_fep_tools.h"
+
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -334,6 +338,123 @@ static void test_8gb_sparse_fepfs_and_info(void) {
     printf("PASS: test_8gb_sparse_fepfs_and_info\n");
 }
 
+static void test_fep_tools_api(void) {
+    char fepfs_path[640];
+    char blank_path[640];
+    char tap_path[640];
+    char mac_in_path[640];
+    char xl_out_path[640];
+    char bad_path[640];
+    char missing_path[640];
+    char err[256];
+
+    make_temp_path(fepfs_path, sizeof(fepfs_path), "test_tools_fepfs.raw");
+    make_temp_path(blank_path, sizeof(blank_path), "test_tools_blank.raw");
+    make_temp_path(tap_path, sizeof(tap_path), "test_tools_tape.tap");
+    make_temp_path(mac_in_path, sizeof(mac_in_path), "test_tools_mac.raw");
+    make_temp_path(xl_out_path, sizeof(xl_out_path), "test_tools_xl.raw");
+    make_temp_path(bad_path, sizeof(bad_path), "test_tools_bad.bin");
+    make_temp_path(missing_path, sizeof(missing_path), "test_tools_missing.raw");
+
+    /* 1. Create & probe XL1200 Initial FEPFS disk (including 6 bootstrap FEPD entries) */
+    assert(fep_tools_create_fepfs(fepfs_path, 4U, err, sizeof(err)) == IVORY_OK);
+    assert(err[0] == '\0');
+
+    FepImageInfo info;
+    assert(fep_tools_probe(fepfs_path, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_XL1200_FEPFS);
+    assert(info.total_pages == 3264U);
+    assert(info.cylinders == 204U && info.heads == 1U && info.pages_per_track == 16U);
+    assert(info.file_bytes == UINT64_C(3264) * UINT64_C(1280));
+    assert(info.root_dir_dpn != 0U);
+    assert(info.fep_dpn == 0U);
+    assert(info.num_entries == 6U);
+    assert(strcmp(info.entries[0].name, "ROOT-DIRECTORY") == 0);
+    assert(strcmp(info.entries[0].type, "DIR") == 0);
+    assert(info.entries[0].version == 1U);
+    assert(info.entries[0].page_count == 1U);
+    assert(strcmp(info.entries[1].name, "DISK-LABEL") == 0);
+    assert(info.entries[1].page_count == 64U);
+    assert(strcmp(info.entries[2].name, "BAD-BLOCKS") == 0);
+    assert(info.entries[2].page_count == 0U);
+
+    /* 2. Create & probe Blank 1280B disk */
+    assert(fep_tools_create_blank(blank_path, 2U, err, sizeof(err)) == IVORY_OK);
+    assert(fep_tools_probe(blank_path, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_BLANK_1280B);
+    assert(info.total_pages == (2U * 1024U * 1024U) / PAGE_BYTES);
+    assert(info.num_entries == 0U);
+
+    /* 3. Create & probe SIMH .tap tape */
+    assert(fep_tools_create_tape(tap_path, err, sizeof(err)) == IVORY_OK);
+    assert(fep_tools_probe(tap_path, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_SIMH_TAP);
+    assert(info.file_bytes == 4U);
+
+    /* 4. Synthesize minimal MacIvory LBAL image -> probe LBAL -> convert -> probe LABL */
+    const uint32_t cyl = 8U, heads = 1U, ppt = 8U;
+    const uint32_t total_pg = cyl * heads * ppt; /* 64 pages */
+    const uint32_t prefix = 0x400U;
+    size_t mac_sz = (size_t)prefix + (size_t)total_pg * PAGE_BYTES;
+    uint8_t *mac_buf = (uint8_t *)calloc(1U, mac_sz);
+    assert(mac_buf != NULL);
+    uint8_t lbal[PAGE_BYTES];
+    memset(lbal, 0, sizeof(lbal));
+    lbal[0] = 'L'; lbal[1] = 'B'; lbal[2] = 'A'; lbal[3] = 'L';
+    write_be32(&lbal[5U * 4U], cyl);
+    write_be32(&lbal[6U * 4U], heads);
+    write_be32(&lbal[7U * 4U], ppt);
+    write_be32(&lbal[53U * 4U], 0x1234U);
+    for (uint32_t pg = 13U; pg < 64U; pg++) {
+        memcpy(mac_buf + prefix + (size_t)pg * PAGE_BYTES, lbal, PAGE_BYTES);
+    }
+    FILE *mfp = fopen(mac_in_path, "wb");
+    assert(mfp != NULL);
+    assert(fwrite(mac_buf, 1U, mac_sz, mfp) == mac_sz);
+    assert(fclose(mfp) == 0);
+    free(mac_buf);
+
+    assert(fep_tools_probe(mac_in_path, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_MACIVORY_FEPFS);
+    assert(info.total_pages == total_pg);
+    assert(info.fep_dpn == 0x1234U);
+
+    assert(fep_tools_convert_macivory(mac_in_path, xl_out_path, err, sizeof(err)) == IVORY_OK);
+    assert(fep_tools_probe(xl_out_path, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_XL1200_FEPFS);
+    assert(info.total_pages == total_pg);
+    assert(info.fep_dpn == 0x1234U);
+
+    /* 5. Error buffer validation (missing, unrecognized format, invalid size, same src/dst) */
+    assert(fep_tools_probe(missing_path, &info, err, sizeof(err)) == IVORY_ERR_IO);
+    assert(err[0] != '\0');
+
+    FILE *bfp = fopen(bad_path, "wb");
+    assert(bfp != NULL);
+    assert(fwrite("BAD!", 1U, 4U, bfp) == 4U);
+    assert(fclose(bfp) == 0);
+    assert(fep_tools_probe(bad_path, &info, err, sizeof(err)) == IVORY_ERR_BAD_FORMAT);
+    assert(info.format == FEP_IMG_UNKNOWN);
+    assert(err[0] != '\0');
+
+    assert(fep_tools_create_fepfs(fepfs_path, 0U, err, sizeof(err)) == IVORY_ERR_INVALID_ARG);
+    assert(err[0] != '\0');
+    assert(fep_tools_create_blank(blank_path, 99999U, err, sizeof(err)) == IVORY_ERR_INVALID_ARG);
+    assert(err[0] != '\0');
+    assert(fep_tools_create_tape("", err, sizeof(err)) == IVORY_ERR_INVALID_ARG);
+    assert(err[0] != '\0');
+    assert(fep_tools_convert_macivory(mac_in_path, mac_in_path, err, sizeof(err)) == IVORY_ERR_INVALID_ARG);
+    assert(err[0] != '\0');
+
+    (void)remove(fepfs_path);
+    (void)remove(blank_path);
+    (void)remove(tap_path);
+    (void)remove(mac_in_path);
+    (void)remove(xl_out_path);
+    (void)remove(bad_path);
+    printf("PASS: test_fep_tools_api\n");
+}
+
 static void test_error_cases(void) {
     char same_path[640];
     char bad_path[640];
@@ -361,6 +482,7 @@ int main(void) {
     test_create_initial_fepfs();
     test_create_blank_tape_and_info();
     test_8gb_sparse_fepfs_and_info();
+    test_fep_tools_api();
     test_error_cases();
     printf("ALL FEP CONVERT TESTS PASSED\n");
     return 0;

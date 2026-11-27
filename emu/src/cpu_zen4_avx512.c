@@ -348,12 +348,16 @@ IVORY_BASELINE_X64 uint8_t ivory_host_select_tier(void) {
         if (strcmp(env, "portable") == 0) {
             return (uint8_t)IVORY_ACCEL_PORTABLE64;
         }
-        if (strcmp(env, "avx512_c") == 0 || strcmp(env, "avx512") == 0) {
+        if (strcmp(env, "avx512_c") == 0) {
             return cpu_detect_zen4_avx512() ? (uint8_t)IVORY_ACCEL_AVX512_C
                                             : (uint8_t)IVORY_ACCEL_PORTABLE64;
         }
+        if (strcmp(env, "avx512") == 0 || strcmp(env, "auto") == 0) {
+            return cpu_detect_zen4_avx512() ? (uint8_t)IVORY_ACCEL_AVX512_ASM
+                                            : (uint8_t)IVORY_ACCEL_PORTABLE64;
+        }
     }
-    return cpu_detect_zen4_avx512() ? (uint8_t)IVORY_ACCEL_AVX512_C
+    return cpu_detect_zen4_avx512() ? (uint8_t)IVORY_ACCEL_AVX512_ASM
                                     : (uint8_t)IVORY_ACCEL_PORTABLE64;
 }
 

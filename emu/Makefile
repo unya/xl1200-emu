@@ -11,6 +11,15 @@ PORTABLE_CFLAGS :=
 endif
 
 AVX512_TU_FLAGS :=
+ASM_ENABLED :=
+ifneq ($(ISA_MODE),portable)
+ifeq ($(TARGET_OS),windows)
+ASM_ENABLED := 1
+else ifneq ($(filter x86_64 amd64,$(HOST_ARCH)),)
+ASM_ENABLED := 1
+endif
+endif
+
 ifeq ($(ISA_MODE),runtime)
 ifeq ($(TARGET_OS),windows)
 AVX512_TU_FLAGS := -march=znver4
@@ -100,7 +109,9 @@ HEADERS := \
 	include/ivory_core_api.h \
 	include/ivory_snapshot.h \
 	include/ivory_keymap.h \
-	include/ivory_script.h
+	include/ivory_script.h \
+	include/ivory_fep_tools.h \
+	include/ivory_serial_host.h
 
 CORE_SRCS := \
 	$(SRC_DIR)/mem.c \
@@ -128,13 +139,17 @@ SHELL_SRCS := \
 	$(SRC_DIR)/debug_ctl.c \
 	$(SRC_DIR)/emu_ipc.c \
 	$(SRC_DIR)/emu_script.c \
+	$(SRC_DIR)/serial_host.c \
 	$(SRC_DIR)/snapshot.c \
 	$(SRC_DIR)/core_loader.c \
 	$(SRC_DIR)/eth_slirp.c \
 	$(SRC_DIR)/eth_tap_linux.c
 
-CORE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CORE_OBJ_DIR)/%.o,$(CORE_SRCS))
-SHELL_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SHELL_SRCS)) $(VENDOR_OBJ_DIR)/s7.o
+CORE_ASM_OBJS := $(if $(ASM_ENABLED),$(CORE_OBJ_DIR)/cpu_zen4_loop.o,)
+TEST_ASM_OBJS := $(if $(ASM_ENABLED),$(TEST_OBJ_DIR)/cpu_zen4_loop.o,)
+
+CORE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CORE_OBJ_DIR)/%.o,$(CORE_SRCS)) $(CORE_ASM_OBJS)
+SHELL_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SHELL_SRCS)) $(OBJ_DIR)/fep_convert_lib.o $(VENDOR_OBJ_DIR)/s7.o
 
 CORE_SO := $(BUILD_DIR)/libivory_core$(DLL_EXT)
 TARGET := $(BUILD_DIR)/ivory-xl1200$(EXE_EXT)
@@ -152,7 +167,8 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_fep_convert$(EXE_EXT) \
 	$(BUILD_DIR)/test_debug_ctl$(EXE_EXT) \
 	$(BUILD_DIR)/test_snapshot_reload$(EXE_EXT) \
-	$(BUILD_DIR)/test_s7_config$(EXE_EXT)
+	$(BUILD_DIR)/test_s7_config$(EXE_EXT) \
+	$(BUILD_DIR)/test_serial_host$(EXE_EXT)
 
 .PHONY: all core tests-build test test-e2e dist-win test-win test-e2e-win clean
 
@@ -178,6 +194,15 @@ $(CORE_OBJ_DIR)/cpu_zen4_avx512.o: $(SRC_DIR)/cpu_zen4_avx512.c $(HEADERS) | $(C
 $(TEST_OBJ_DIR)/cpu_zen4_avx512.o: $(SRC_DIR)/cpu_zen4_avx512.c $(HEADERS) | $(TEST_OBJ_DIR)
 	$(CC) $(CFLAGS) $(AVX512_TU_FLAGS) -c -o $@ $<
 
+$(CORE_OBJ_DIR)/cpu_zen4_loop.o: $(SRC_DIR)/cpu_zen4_loop.S include/ivory_asm_offsets.h $(SRC_DIR)/asm_abi.h | $(CORE_OBJ_DIR)
+	$(CC) -Iinclude -I$(SRC_DIR) $(PIC_FLAGS) $(PORTABLE_CFLAGS) -g -c -o $@ $<
+
+$(TEST_OBJ_DIR)/cpu_zen4_loop.o: $(SRC_DIR)/cpu_zen4_loop.S include/ivory_asm_offsets.h $(SRC_DIR)/asm_abi.h | $(TEST_OBJ_DIR)
+	$(CC) -Iinclude -I$(SRC_DIR) $(PIC_FLAGS) $(PORTABLE_CFLAGS) -g -c -o $@ $<
+
+$(OBJ_DIR)/fep_convert_lib.o: $(SRC_DIR)/fep_convert.c $(HEADERS) | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -DFEP_CONVERT_NO_MAIN -c -o $@ $<
+
 $(VENDOR_OBJ_DIR)/s7.o: vendor/s7/s7.c vendor/s7/s7.h | $(VENDOR_OBJ_DIR)
 	$(CC) $(S7_CFLAGS) -c -o $@ $<
 
@@ -196,8 +221,8 @@ $(BUILD_DIR)/test_loader$(EXE_EXT): $(TEST_DIR)/test_loader.c $(TEST_OBJ_DIR)/lo
 $(BUILD_DIR)/test_mem$(EXE_EXT): $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_zen4_avx512.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_zen4_avx512.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_cpu_core$(EXE_EXT): $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_zen4_avx512.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_zen4_avx512.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_cpu_core$(EXE_EXT): $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_zen4_avx512.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_zen4_avx512.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
 
 $(BUILD_DIR)/test_isa_ops$(EXE_EXT): $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
@@ -217,14 +242,17 @@ $(BUILD_DIR)/test_keymap$(EXE_EXT): $(TEST_DIR)/test_keymap.c $(TEST_OBJ_DIR)/ke
 $(BUILD_DIR)/test_fep_convert$(EXE_EXT): $(TEST_DIR)/test_fep_convert.c $(SRC_DIR)/fep_convert.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CONVERT_CFLAGS) -DFEP_CONVERT_NO_MAIN -o $@ $(TEST_DIR)/test_fep_convert.c $(SRC_DIR)/fep_convert.c
 
-$(BUILD_DIR)/test_debug_ctl$(EXE_EXT): $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(DL_LIBS) $(LDFLAGS)
+$(BUILD_DIR)/test_debug_ctl$(EXE_EXT): $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(DL_LIBS) $(LDFLAGS)
 
 $(BUILD_DIR)/test_snapshot_reload$(EXE_EXT): $(TEST_DIR)/test_snapshot_reload.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_snapshot_reload.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(DL_LIBS) $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_s7_config$(EXE_EXT): $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(DL_LIBS) $(LDFLAGS)
+$(BUILD_DIR)/test_s7_config$(EXE_EXT): $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(DL_LIBS) $(LDFLAGS)
+
+$(BUILD_DIR)/test_serial_host$(EXE_EXT): $(TEST_DIR)/test_serial_host.c $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/emu_ipc.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_serial_host.c $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/emu_ipc.o $(BASE_LDFLAGS)
 
 $(BUILD_DIR) $(OBJ_DIR) $(CORE_OBJ_DIR) $(TEST_OBJ_DIR) $(VENDOR_OBJ_DIR):
 	mkdir -p $@

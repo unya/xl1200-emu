@@ -9,6 +9,7 @@
 #include "ivory_emu.h"
 #include "ivory_keymap.h"
 #include "ivory_script.h"
+#include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
 
 #include <ctype.h>
@@ -112,6 +113,8 @@ typedef struct EmuCliConfig {
     const char      *cdrom_path;
     const char      *eth_tap_ifname;
     const char      *eth_veth_ifname;
+    const char      *serial_a;
+    const char      *serial_b;
     bool             eth_user;
     const char      *eth_net_cidr;
     EthSlirpHostFwd  eth_hostfwds[MAX_CLI_ETH_HOSTFWDS];
@@ -199,6 +202,8 @@ static void print_usage(const char *prog) {
             "  --eth-mac <xx:xx:xx:xx:xx:xx>\n"
             "                          Set 48-bit MAC in NVRAM, I/O ID ROM, and Intel 82586\n"
             "                          (FEP expects Symbolics OUI 08:00:05:xx:xx:xx; default 08:00:05:00:00:01)\n"
+            "  --serial-a <spec>       Attach Serial Ch.A (none|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
+            "  --serial-b <spec>       Attach Serial Ch.B (none|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
             "  --dump-pbm <path>       Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
             "  --dump-panel-ppm <path> Dump composite VRAM + LED status bar to P6 PPM on exit\n"
             "  --no-status-bar         Disable bottom 28px XL1200 hardware LED status strip\n"
@@ -547,6 +552,18 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->has_eth_mac = true;
+        } else if (strcmp(arg, "--serial-a") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --serial-a requires a backend spec\n");
+                return false;
+            }
+            cfg->serial_a = argv[++i];
+        } else if (strcmp(arg, "--serial-b") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --serial-b requires a backend spec\n");
+                return false;
+            }
+            cfg->serial_b = argv[++i];
         } else if (strcmp(arg, "--dump-pbm") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --dump-pbm requires a path\n");
@@ -899,6 +916,7 @@ typedef struct EmuRuntime {
     EmuCliConfig         *cfg;
     EmuMachineConfig     *mcfg;
     EmuScriptCtx         *script_ctx;
+    Xl1200SerialHost     *serial_host;
     IvoryCpu             *cpu;
     IvoryMem             *mem;
     MerlinBoard          *board;
@@ -1933,6 +1951,12 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     if (cli->eth_net_cidr) {
         snprintf(mcfg->net_cidr, sizeof(mcfg->net_cidr), "%s", cli->eth_net_cidr);
     }
+    if (cli->serial_a) {
+        snprintf(mcfg->serial_a, sizeof(mcfg->serial_a), "%s", cli->serial_a);
+    }
+    if (cli->serial_b) {
+        snprintf(mcfg->serial_b, sizeof(mcfg->serial_b), "%s", cli->serial_b);
+    }
 
     if (cli->disk_path) {
         EmuMachineScsiCfg *s = &mcfg->scsi[0];
@@ -2072,10 +2096,13 @@ int main(int argc, char **argv) {
     memset(&core_loader, 0, sizeof(core_loader));
     IvoryCheckpointStore ckpts;
     memset(&ckpts, 0, sizeof(ckpts));
+    Xl1200SerialHost serial_host;
+    serial_host_init(&serial_host);
     DebugCtlServer dbg;
     debug_ctl_init(&dbg);
     dbg.core = &core_loader;
     dbg.ckpts = &ckpts;
+    dbg.serial_host = &serial_host;
 
     if (cfg.mlock_state) {
         bool ok_cpu = emu_mlock(cpu, sizeof(*cpu));
@@ -2240,6 +2267,30 @@ int main(int argc, char **argv) {
     board_initialized = true;
     main_apply_identity_and_nvram(api, board, &mcfg);
 
+    if (mcfg.serial_a[0] != '\0') {
+        char serr[256] = {0};
+        if (!serial_host_configure(&serial_host, 0U, mcfg.serial_a, serr, sizeof(serr))) {
+            fprintf(stderr, "error: failed to configure serial Ch.A '%s': %s\n",
+                    mcfg.serial_a, serr[0] != '\0' ? serr : "unknown error");
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+    if (mcfg.serial_b[0] != '\0') {
+        char serr[256] = {0};
+        if (!serial_host_configure(&serial_host, 1U, mcfg.serial_b, serr, sizeof(serr))) {
+            fprintf(stderr, "error: failed to configure serial Ch.B '%s': %s\n",
+                    mcfg.serial_b, serr[0] != '\0' ? serr : "unknown error");
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+    if (api->console_hw_set_serial_callbacks) {
+        Xl1200SerialCallbacks scb;
+        serial_host_fill_callbacks(&serial_host, &scb);
+        api->console_hw_set_serial_callbacks(&board->console, &scb);
+    }
+
     main_apply_overscan_config(&board->console, mcfg.overscan_trim);
     sdl_console_set_keymap(&board->console, mcfg.keymap_id);
     board->console.input_sink.ctx = &input_ctx;
@@ -2333,6 +2384,13 @@ int main(int argc, char **argv) {
                     (unsigned)tid, sc->path, (int)st, debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
+        }
+        snprintf(dbg.scsi_base_paths[tid], sizeof(dbg.scsi_base_paths[tid]), "%s", sc->path);
+        if (sc->overlay_enabled && sc->overlay_path[0] != '\0') {
+            snprintf(dbg.scsi_overlay_paths[tid], sizeof(dbg.scsi_overlay_paths[tid]),
+                     "%s", sc->overlay_path);
+        } else {
+            dbg.scsi_overlay_paths[tid][0] = '\0';
         }
         if (sc->kind == SCSI_DEV_CDROM || sc->kind == SCSI_DEV_TAPE) {
             sdl_console_set_media_label(&board->console, tid, sc->path);
@@ -2641,6 +2699,7 @@ int main(int argc, char **argv) {
             rt.cfg = &cfg;
             rt.mcfg = &mcfg;
             rt.script_ctx = script_ctx;
+            rt.serial_host = &serial_host;
             rt.cpu = cpu;
             rt.mem = mem;
             rt.board = board;
@@ -2746,6 +2805,7 @@ int main(int argc, char **argv) {
                         if (sdl_opened) {
                             sdl_console_flush_present(&board->console, tex_dirty);
                         }
+                        serial_host_poll(&serial_host);
                         if (script_ctx && (hooks != 0U || has_tasks)) {
                             emu_script_tick(script_ctx, hooks);
                             if (dbg.quit_requested || board->console.quit_requested) {
@@ -2834,6 +2894,7 @@ cleanup:
         video_rec_stop(&dbg.video_rec, &board->console, mem);
     }
     debug_ctl_close(&dbg);
+    serial_host_destroy(&serial_host);
     if (sdl_opened) {
         sdl_console_close(&board->console);
     }

@@ -1024,6 +1024,9 @@ typedef struct DebugCtlServer {
     const char           *boot_kernel_path;
     uint32_t              boot_entry_vma;
     Xl1200VideoRec        video_rec;
+    void                 *serial_host; /* Xl1200SerialHost * (shell-owned) */
+    char                  scsi_base_paths[WD33C93_MAX_TARGETS][512];
+    char                  scsi_overlay_paths[WD33C93_MAX_TARGETS][512];
 } DebugCtlServer;
 
 void        debug_ctl_init(DebugCtlServer *srv);
@@ -1050,6 +1053,10 @@ bool        debug_ctl_poll(DebugCtlServer *srv, IvoryCpu *cpu,
 IvoryStatus debug_ctl_power_reset(DebugCtlServer *srv, IvoryCpu *cpu,
                                   MerlinBoard *board, bool unpause,
                                   char *err_buf, size_t err_cap);
+IvoryStatus scsi_overlay_commit_to_base(DebugCtlServer *srv, MerlinBoard *board,
+                                        uint8_t target_id, char *err_buf, size_t err_cap);
+IvoryStatus scsi_overlay_reset(DebugCtlServer *srv, MerlinBoard *board,
+                               uint8_t target_id, char *err_buf, size_t err_cap);
 
 /* Shared status/VRAM/dump helpers used by both main.c and debug_ctl.c */
 const char *debug_ctl_status_name(IvoryStatus st);

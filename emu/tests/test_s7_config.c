@@ -485,6 +485,32 @@ int main(void) {
                 err);
     ASSERT_TRUE(strcmp(out, "(halt watch break boot)") == 0, "hook dispatch order mismatch");
 
+    /* 7. FEPFS creation and probe via (emu/fep-create ...) and (emu/fep-info ...) */
+    char fep_path[512];
+    snprintf(fep_path, sizeof(fep_path), "%s/ivory_test_s7_%u.fepfs", tmp_dir, pid);
+    for (char *fp_ch = fep_path; *fp_ch != '\0'; fp_ch++) {
+        if (*fp_ch == '\\') {
+            *fp_ch = '/';
+        }
+    }
+    (void)emu_unlink_file(fep_path);
+
+    char fep_expr[1536];
+    snprintf(fep_expr, sizeof(fep_expr),
+             "(and (emu/fep-create \"%s\" 16)"
+             "     (let ((info (emu/fep-info \"%s\")))"
+             "       (and (eq? (cadr (memq :format info)) :xl1200-fepfs)"
+             "            (> (cadr (memq :total-pages info)) 0)"
+             "            (> (cadr (memq :root-dir-dpn info)) 0)"
+             "            (>= (length (cadr (memq :entries info))) 6))))",
+             fep_path, fep_path);
+    ASSERT_TRUE(emu_script_eval_string(sc, fep_expr, NULL, out, sizeof(out), err, sizeof(err)), err);
+    ASSERT_TRUE(strcmp(out, "#t") == 0, "emu/fep-create + emu/fep-info check failed");
+    ASSERT_TRUE(!emu_script_eval_string(sc, "(emu/fep-info \"/nonexistent/path/bad.raw\")",
+                                        NULL, out, sizeof(out), err, sizeof(err)),
+                "emu/fep-info should raise error on missing file");
+    (void)emu_unlink_file(fep_path);
+
     emu_script_destroy(sc);
     debug_ctl_close(&dbg);
     ivory_ckpt_destroy(&ckpts);

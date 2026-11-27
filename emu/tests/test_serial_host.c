@@ -1,0 +1,337 @@
+/*
+ * test_serial_host.c — Unit tests for Portable 2-Channel Serial Host Backends
+ *                      (IPv4/IPv6 TCP listen & connect, Named Pipe / AF_UNIX,
+ *                       file capture, lock-free SPSC rings, and DUSCC modem bits)
+ */
+
+#include "emu_os.h"
+#include "ivory_serial_host.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static bool wait_poll_connected(Xl1200SerialHost *sh, uint8_t ch, bool want_connected) {
+    for (uint32_t i = 0U; i < 200U; i++) {
+        serial_host_poll(sh);
+        Xl1200SerialChannelStatus st;
+        serial_host_get_status(sh, ch, &st);
+        if (st.connected == want_connected) {
+            return true;
+        }
+        emu_sleep_us(1000U);
+    }
+    return false;
+}
+
+static bool read_exact_endpoint(Xl1200SerialHost *sh, EmuEndpoint *ep, uint8_t *dst, size_t len) {
+    size_t got = 0U;
+    for (uint32_t iter = 0U; iter < 400U && got < len; iter++) {
+        if (sh) {
+            serial_host_poll(sh);
+        }
+        int64_t n = emu_ipc_read_nonblock(ep, dst + got, len - got);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n < 0) {
+            return false;
+        } else {
+            emu_sleep_us(1000U);
+        }
+    }
+    return got == len;
+}
+
+static bool pop_exact_rx(Xl1200SerialHost *sh, const Xl1200SerialCallbacks *cb, uint8_t ch,
+                         uint8_t *dst, size_t len) {
+    size_t got = 0U;
+    for (uint32_t iter = 0U; iter < 400U && got < len; iter++) {
+        serial_host_poll(sh);
+        uint8_t b = 0U;
+        while (got < len && cb->poll_rx_byte(cb->ctx, ch, &b)) {
+            dst[got++] = b;
+        }
+        if (got < len) {
+            emu_sleep_us(1000U);
+        }
+    }
+    return got == len;
+}
+
+static void verify_tcp_listen_roundtrip(Xl1200SerialHost *sh, const Xl1200SerialCallbacks *cb,
+                                        uint8_t ch, const char *listen_spec,
+                                        const char *connect_fmt, const char *label) {
+    char err[128] = {0};
+    assert(serial_host_configure(sh, ch, listen_spec, err, sizeof(err)));
+
+    Xl1200SerialChannelStatus st;
+    serial_host_get_status(sh, ch, &st);
+    assert(st.mode == SERIAL_MODE_TCP_LISTEN);
+    assert(!st.connected);
+    assert(st.bound_port > 0U);
+    assert(st.dcd_cts_dsr == 0U);
+    assert(cb->modem_status(cb->ctx, ch) == 0U);
+
+    char addr[128];
+    snprintf(addr, sizeof(addr), connect_fmt, (unsigned)st.bound_port);
+
+    EmuEndpoint client;
+    emu_ipc_endpoint_init(&client);
+    assert(emu_ipc_tcp_connect(addr, &client, err, sizeof(err)));
+    assert(wait_poll_connected(sh, ch, true));
+
+    serial_host_get_status(sh, ch, &st);
+    assert(st.connected);
+    assert(st.dcd_cts_dsr == XL1200_SERIAL_MODEM_ONLINE);
+    assert(cb->modem_status(cb->ctx, ch) == XL1200_SERIAL_MODEM_ONLINE);
+
+    /* Guest TX -> Host TCP peer */
+    const char *tx_msg = "Hello from XL1200 DUSCC TX!";
+    size_t tx_len = strlen(tx_msg);
+    for (size_t i = 0U; i < tx_len; i++) {
+        cb->on_tx_byte(cb->ctx, ch, (uint8_t)tx_msg[i]);
+    }
+    uint8_t peer_rx[64] = {0};
+    assert(read_exact_endpoint(sh, &client, peer_rx, tx_len));
+    assert(memcmp(peer_rx, tx_msg, tx_len) == 0);
+
+    /* Host TCP peer -> Guest RX */
+    const char *rx_msg = "Host reply over TCP!\r\n";
+    size_t rx_len = strlen(rx_msg);
+    assert(emu_ipc_write_all(&client, rx_msg, rx_len));
+    uint8_t guest_rx[64] = {0};
+    assert(pop_exact_rx(sh, cb, ch, guest_rx, rx_len));
+    assert(memcmp(guest_rx, rx_msg, rx_len) == 0);
+
+    serial_host_get_status(sh, ch, &st);
+    assert(st.tx_bytes == (uint64_t)tx_len);
+    assert(st.rx_bytes == (uint64_t)rx_len);
+
+    /* Peer disconnect clears connected & modem_bits */
+    emu_ipc_endpoint_close(&client);
+    assert(wait_poll_connected(sh, ch, false));
+    assert(cb->modem_status(cb->ctx, ch) == 0U);
+
+    printf("PASS: test_serial_%s\n", label);
+}
+
+static void test_tcp_listen_ipv4_and_ipv6(void) {
+    Xl1200SerialHost sh;
+    serial_host_init(&sh);
+    Xl1200SerialCallbacks cb;
+    serial_host_fill_callbacks(&sh, &cb);
+
+    /* Ch.A over IPv4 loopback */
+    verify_tcp_listen_roundtrip(&sh, &cb, 0U, "tcp-listen:127.0.0.1:0", "127.0.0.1:%u",
+                                "tcp_listen_ipv4_ch_a");
+
+    /* Ch.B over IPv6 loopback (skip gracefully only if host disables IPv6) */
+    char err[128] = {0};
+    if (serial_host_configure(&sh, 1U, "tcp-listen:[::1]:0", err, sizeof(err))) {
+        assert(serial_host_configure(&sh, 1U, "none", err, sizeof(err)));
+        verify_tcp_listen_roundtrip(&sh, &cb, 1U, "tcp-listen:[::1]:0", "[::1]:%u",
+                                    "tcp_listen_ipv6_ch_b");
+    } else {
+        printf("SKIP: IPv6 loopback unavailable (%s)\n", err);
+    }
+
+    serial_host_destroy(&sh);
+}
+
+static void test_tcp_connect_client_mode(void) {
+    EmuTcpListener srv;
+    emu_ipc_tcp_listener_init(&srv);
+    char err[128] = {0};
+    assert(emu_ipc_tcp_listener_open(&srv, "127.0.0.1:0", err, sizeof(err)));
+    uint16_t port = emu_ipc_bound_port(&srv);
+    assert(port > 0U);
+
+    Xl1200SerialHost sh;
+    serial_host_init(&sh);
+    Xl1200SerialCallbacks cb;
+    serial_host_fill_callbacks(&sh, &cb);
+
+    char spec[128];
+    snprintf(spec, sizeof(spec), "tcp:127.0.0.1:%u", (unsigned)port);
+    assert(serial_host_configure(&sh, 1U, spec, err, sizeof(err)));
+
+    EmuEndpoint srv_peer;
+    emu_ipc_endpoint_init(&srv_peer);
+    bool accepted = false;
+    for (uint32_t i = 0U; i < 200U; i++) {
+        serial_host_poll(&sh);
+        if (emu_ipc_tcp_listener_accept(&srv, &srv_peer) == 1) {
+            accepted = true;
+            break;
+        }
+        emu_sleep_us(1000U);
+    }
+    assert(accepted);
+    assert(wait_poll_connected(&sh, 1U, true));
+    assert(cb.modem_status(cb.ctx, 1U) == XL1200_SERIAL_MODEM_ONLINE);
+
+    /* Bidirectional check */
+    const uint8_t tx_bytes[4] = { 0x55U, 0xAAU, 0x12U, 0x34U };
+    for (size_t i = 0U; i < sizeof(tx_bytes); i++) {
+        cb.on_tx_byte(cb.ctx, 1U, tx_bytes[i]);
+    }
+    uint8_t got_tx[4] = {0};
+    assert(read_exact_endpoint(&sh, &srv_peer, got_tx, sizeof(got_tx)));
+    assert(memcmp(got_tx, tx_bytes, sizeof(tx_bytes)) == 0);
+
+    const uint8_t rx_bytes[4] = { 0xDEU, 0xADU, 0xBEU, 0xEFU };
+    assert(emu_ipc_write_all(&srv_peer, rx_bytes, sizeof(rx_bytes)));
+    uint8_t got_rx[4] = {0};
+    assert(pop_exact_rx(&sh, &cb, 1U, got_rx, sizeof(got_rx)));
+    assert(memcmp(got_rx, rx_bytes, sizeof(rx_bytes)) == 0);
+
+    emu_ipc_endpoint_close(&srv_peer);
+    emu_ipc_tcp_listener_close(&srv);
+    serial_host_destroy(&sh);
+    printf("PASS: test_serial_tcp_connect\n");
+}
+
+static void test_pipe_backend(void) {
+    char pipe_target[256];
+    char spec[300];
+#if defined(_WIN32)
+    snprintf(pipe_target, sizeof(pipe_target), "\\\\.\\pipe\\ivory-serial-test-%u",
+             (unsigned)emu_pid());
+#else
+    char tmp_dir[200];
+    assert(emu_temp_dir(tmp_dir, sizeof(tmp_dir)));
+    size_t len = strlen(tmp_dir);
+    while (len > 1U && tmp_dir[len - 1U] == '/') {
+        tmp_dir[--len] = '\0';
+    }
+    snprintf(pipe_target, sizeof(pipe_target), "%s/ivory-serial-test-%u.sock",
+             tmp_dir, (unsigned)emu_pid());
+    emu_unlink_file(pipe_target);
+#endif
+    snprintf(spec, sizeof(spec), "pipe:%s", pipe_target);
+
+    Xl1200SerialHost sh;
+    serial_host_init(&sh);
+    Xl1200SerialCallbacks cb;
+    serial_host_fill_callbacks(&sh, &cb);
+
+    char err[128] = {0};
+    assert(serial_host_configure(&sh, 0U, spec, err, sizeof(err)));
+
+    Xl1200SerialChannelStatus st;
+    serial_host_get_status(&sh, 0U, &st);
+    assert(st.mode == SERIAL_MODE_PIPE);
+    assert(!st.connected);
+    assert(cb.modem_status(cb.ctx, 0U) == 0U);
+
+    EmuEndpoint client;
+    emu_ipc_endpoint_init(&client);
+    assert(emu_ipc_local_connect(pipe_target, &client, err, sizeof(err)));
+    assert(wait_poll_connected(&sh, 0U, true));
+    assert(cb.modem_status(cb.ctx, 0U) == XL1200_SERIAL_MODEM_ONLINE);
+
+    /* TX & RX fidelity across pipe */
+    const char *tx_msg = "PIPE-TX-0123456789";
+    size_t tx_len = strlen(tx_msg);
+    for (size_t i = 0U; i < tx_len; i++) {
+        cb.on_tx_byte(cb.ctx, 0U, (uint8_t)tx_msg[i]);
+    }
+    uint8_t peer_rx[32] = {0};
+    assert(read_exact_endpoint(&sh, &client, peer_rx, tx_len));
+    assert(memcmp(peer_rx, tx_msg, tx_len) == 0);
+
+    const char *rx_msg = "PIPE-RX-ABCDEF";
+    size_t rx_len = strlen(rx_msg);
+    assert(emu_ipc_write_all(&client, rx_msg, rx_len));
+    uint8_t guest_rx[32] = {0};
+    assert(pop_exact_rx(&sh, &cb, 0U, guest_rx, rx_len));
+    assert(memcmp(guest_rx, rx_msg, rx_len) == 0);
+
+    emu_ipc_endpoint_close(&client);
+    assert(wait_poll_connected(&sh, 0U, false));
+    assert(cb.modem_status(cb.ctx, 0U) == 0U);
+
+    serial_host_destroy(&sh);
+#if !defined(_WIN32)
+    emu_unlink_file(pipe_target);
+#endif
+    printf("PASS: test_serial_pipe_backend\n");
+}
+
+static void test_file_capture_and_reconfigure(void) {
+    char tmp_dir[200];
+    assert(emu_temp_dir(tmp_dir, sizeof(tmp_dir)));
+    size_t len = strlen(tmp_dir);
+    while (len > 1U && (tmp_dir[len - 1U] == '/' || tmp_dir[len - 1U] == '\\')) {
+        tmp_dir[--len] = '\0';
+    }
+    char path[256];
+    snprintf(path, sizeof(path), "%s/ivory-serial-cap-%u.log", tmp_dir, (unsigned)emu_pid());
+    emu_unlink_file(path);
+
+    char spec[300];
+    snprintf(spec, sizeof(spec), "file:%s", path);
+
+    Xl1200SerialHost sh;
+    serial_host_init(&sh);
+    Xl1200SerialCallbacks cb;
+    serial_host_fill_callbacks(&sh, &cb);
+
+    /* Reject bad specs cleanly */
+    char err[128] = {0};
+    assert(!serial_host_configure(&sh, 0U, "bogus:foo", err, sizeof(err)));
+    assert(err[0] != '\0');
+    assert(!serial_host_configure(&sh, 2U, "none", err, sizeof(err)));
+
+    /* Configure file capture on Ch.B */
+    assert(serial_host_configure(&sh, 1U, spec, err, sizeof(err)));
+    Xl1200SerialChannelStatus st;
+    serial_host_get_status(&sh, 1U, &st);
+    assert(st.mode == SERIAL_MODE_FILE);
+    assert(st.connected);
+    assert(cb.modem_status(cb.ctx, 1U) == XL1200_SERIAL_MODEM_ONLINE);
+
+    const char *line1 = "BOOT-LOG-LINE-1\n";
+    for (size_t i = 0U; i < strlen(line1); i++) {
+        cb.on_tx_byte(cb.ctx, 1U, (uint8_t)line1[i]);
+    }
+    serial_host_poll(&sh);
+    serial_host_get_status(&sh, 1U, &st);
+    assert(st.tx_bytes == strlen(line1));
+
+    /* Live reconfigure to none closes file and clears modem bits */
+    assert(serial_host_configure(&sh, 1U, "none", err, sizeof(err)));
+    serial_host_get_status(&sh, 1U, &st);
+    assert(st.mode == SERIAL_MODE_NONE);
+    assert(!st.connected);
+    assert(cb.modem_status(cb.ctx, 1U) == 0U);
+
+    /* Re-open in append mode and verify append behavior */
+    assert(serial_host_configure(&sh, 1U, spec, err, sizeof(err)));
+    const char *line2 = "BOOT-LOG-LINE-2\n";
+    for (size_t i = 0U; i < strlen(line2); i++) {
+        cb.on_tx_byte(cb.ctx, 1U, (uint8_t)line2[i]);
+    }
+    serial_host_destroy(&sh);
+
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    char buf[128] = {0};
+    size_t n = fread(buf, 1U, sizeof(buf) - 1U, fp);
+    fclose(fp);
+    assert(n == strlen(line1) + strlen(line2));
+    assert(strcmp(buf, "BOOT-LOG-LINE-1\nBOOT-LOG-LINE-2\n") == 0);
+
+    emu_unlink_file(path);
+    printf("PASS: test_serial_file_capture_and_reconfigure\n");
+}
+
+int main(void) {
+    test_tcp_listen_ipv4_and_ipv6();
+    test_tcp_connect_client_mode();
+    test_pipe_backend();
+    test_file_capture_and_reconfigure();
+    printf("ALL SERIAL HOST TESTS PASSED\n");
+    return 0;
+}

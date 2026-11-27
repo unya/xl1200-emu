@@ -8,10 +8,13 @@
  */
 
 #include "emu_os.h"
+#include "emu_io.h"
 #include "emu_ipc.h"
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
+#include "ivory_fep_tools.h"
 #include "ivory_keymap.h"
+#include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
 
 #include <ctype.h>
@@ -776,6 +779,11 @@ IvoryStatus debug_ctl_power_reset(DebugCtlServer *srv, IvoryCpu *cpu,
     }
     api->ivory_mem_invalidate_map_cache(m);
     api->merlin_reset(board);
+    if (srv->serial_host != NULL && api->console_hw_set_serial_callbacks != NULL) {
+        Xl1200SerialCallbacks scb;
+        serial_host_fill_callbacks((Xl1200SerialHost *)srv->serial_host, &scb);
+        api->console_hw_set_serial_callbacks(&board->console, &scb);
+    }
     api->ivory_boot_comm_init_xl1200(m);
 
     uint32_t reset_vma = 0U;
@@ -1547,6 +1555,161 @@ static bool handle_cmd_watch(const DebugCtlSink *sink, const IvoryCoreApi *api, 
     return send_fmt(sink, "ERR watch expected pma|vma|list|clear\n");
 }
 
+IvoryStatus scsi_overlay_reset(DebugCtlServer *srv, MerlinBoard *board,
+                               uint8_t target_id, char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
+    const IvoryCoreApi *api = srv_core_api(srv);
+    if (!api || !board || target_id >= WD33C93_MAX_TARGETS) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "invalid arguments or core unavailable");
+        }
+        return IVORY_ERR_INVALID_ARG;
+    }
+    const ScsiDiskTarget *t = &board->scsi.targets[target_id];
+    if (!t->attached || !t->overlay_enabled) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "target %u does not have an active COW overlay",
+                     (unsigned)target_id);
+        }
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (!api->scsi_wd33c93_import_overlay) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "scsi_wd33c93_import_overlay unavailable in core");
+        }
+        return IVORY_ERR_INVALID_ARG;
+    }
+    IvoryStatus st = api->scsi_wd33c93_import_overlay(&board->scsi, target_id, NULL, 0U);
+    if (st != IVORY_OK && err_buf && err_cap > 0U) {
+        snprintf(err_buf, err_cap, "import_overlay reset failed (status %d)", (int)st);
+    }
+    return st;
+}
+
+IvoryStatus scsi_overlay_commit_to_base(DebugCtlServer *srv, MerlinBoard *board,
+                                        uint8_t target_id, char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
+    const IvoryCoreApi *api = srv_core_api(srv);
+    if (!api || !board || target_id >= WD33C93_MAX_TARGETS) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "invalid arguments or core unavailable");
+        }
+        return IVORY_ERR_INVALID_ARG;
+    }
+    const ScsiDiskTarget *t = &board->scsi.targets[target_id];
+    if (!t->attached || !t->overlay_enabled) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "target %u does not have an active COW overlay",
+                     (unsigned)target_id);
+        }
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (srv->scsi_base_paths[target_id][0] == '\0') {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "base image path unknown for target %u",
+                     (unsigned)target_id);
+        }
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (!api->scsi_wd33c93_export_overlay || !api->scsi_wd33c93_detach_target ||
+        !api->scsi_wd33c93_attach_disk_overlay || !api->scsi_wd33c93_import_overlay) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "required SCSI overlay API unavailable in core");
+        }
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    char base_path[512];
+    char ovl_path[512];
+    snprintf(base_path, sizeof(base_path), "%s", srv->scsi_base_paths[target_id]);
+    snprintf(ovl_path, sizeof(ovl_path), "%s", srv->scsi_overlay_paths[target_id]);
+
+    ScsiOverlayBlock *blocks = NULL;
+    uint32_t count = 0U;
+    IvoryStatus st = api->scsi_wd33c93_export_overlay(&board->scsi, target_id, &blocks, &count);
+    if (st != IVORY_OK) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "export_overlay failed (status %d)", (int)st);
+        }
+        return st;
+    }
+
+    api->scsi_wd33c93_detach_target(&board->scsi, target_id);
+
+    IvoryStatus write_st = IVORY_OK;
+    if (count > 0U) {
+        FILE *fp = fopen(base_path, "r+b");
+        if (!fp) {
+            write_st = IVORY_ERR_IO;
+            if (err_buf && err_cap > 0U) {
+                snprintf(err_buf, err_cap, "failed to open base image '%s' r+b: %s",
+                         base_path, strerror(errno));
+            }
+        } else {
+            for (uint32_t i = 0U; i < count; i++) {
+                uint64_t off = (uint64_t)blocks[i].lba * (uint64_t)blocks[i].block_size;
+                if (blocks[i].block_size > 0U && blocks[i].data != NULL) {
+                    if (!emu_pwrite(fp, blocks[i].data, (size_t)blocks[i].block_size, off)) {
+                        write_st = IVORY_ERR_IO;
+                        if (err_buf && err_cap > 0U) {
+                            snprintf(err_buf, err_cap,
+                                     "emu_pwrite failed at LBA %" PRIu64 " (off=%" PRIu64 ")",
+                                     blocks[i].lba, off);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (fflush(fp) != 0 && write_st == IVORY_OK) {
+                write_st = IVORY_ERR_IO;
+                if (err_buf && err_cap > 0U) {
+                    snprintf(err_buf, err_cap, "fflush failed on '%s'", base_path);
+                }
+            }
+            if (fclose(fp) != 0 && write_st == IVORY_OK) {
+                write_st = IVORY_ERR_IO;
+                if (err_buf && err_cap > 0U) {
+                    snprintf(err_buf, err_cap, "fclose failed on '%s'", base_path);
+                }
+            }
+        }
+    }
+
+    const char *ovl_arg = (ovl_path[0] != '\0') ? ovl_path : NULL;
+    IvoryStatus reattach_st = api->scsi_wd33c93_attach_disk_overlay(&board->scsi, target_id,
+                                                                     base_path, ovl_arg);
+    if (reattach_st == IVORY_OK) {
+        snprintf(srv->scsi_base_paths[target_id], sizeof(srv->scsi_base_paths[target_id]),
+                 "%s", base_path);
+        snprintf(srv->scsi_overlay_paths[target_id], sizeof(srv->scsi_overlay_paths[target_id]),
+                 "%s", ovl_path);
+        if (write_st == IVORY_OK) {
+            (void)api->scsi_wd33c93_import_overlay(&board->scsi, target_id, NULL, 0U);
+        }
+    } else if (write_st == IVORY_OK) {
+        write_st = reattach_st;
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "re-attach overlay failed (status %d)", (int)reattach_st);
+        }
+    }
+
+    if (blocks) {
+        if (api->scsi_wd33c93_free_overlay_blocks) {
+            api->scsi_wd33c93_free_overlay_blocks(blocks, count);
+        } else {
+            for (uint32_t i = 0U; i < count; i++) {
+                free(blocks[i].data);
+            }
+            free(blocks);
+        }
+    }
+    return write_st;
+}
+
 static bool handle_cmd_scsi(const DebugCtlSink *sink, DebugCtlServer *srv, MerlinBoard *board, const char *rest) {
     const IvoryCoreApi *api = srv_core_api(srv);
     if (!api) {
@@ -1606,8 +1769,42 @@ static bool handle_cmd_scsi(const DebugCtlSink *sink, DebugCtlServer *srv, Merli
             return send_fmt(sink, "ERR scsi_wd33c93_detach_target unavailable in core\n");
         }
         api->scsi_wd33c93_detach_target(&board->scsi, (uint8_t)tid);
+        srv->scsi_base_paths[tid][0] = '\0';
+        srv->scsi_overlay_paths[tid][0] = '\0';
         sdl_console_set_media_label(&board->console, (uint8_t)tid, NULL);
         return send_fmt(sink, "OK scsi detach target=%u\n", (unsigned)tid);
+    }
+
+    if (strcmp(sub, "reset-overlay") == 0) {
+        uint64_t tid = 0U;
+        char stid[32] = {0};
+        if (sscanf(p, "%31s", stid) != 1 || !parse_u64_base(stid, 10, &tid) || tid > 6U) {
+            return send_fmt(sink, "ERR scsi reset-overlay requires target id 0..6\n");
+        }
+        char err_buf[256] = {0};
+        IvoryStatus st = scsi_overlay_reset(srv, board, (uint8_t)tid, err_buf, sizeof(err_buf));
+        if (st != IVORY_OK) {
+            return send_fmt(sink, "ERR scsi reset-overlay %s\n",
+                            err_buf[0] != '\0' ? err_buf : debug_ctl_status_name(st));
+        }
+        return send_fmt(sink, "OK scsi reset-overlay target=%u\n", (unsigned)tid);
+    }
+
+    if (strcmp(sub, "commit") == 0) {
+        uint64_t tid = 0U;
+        char stid[32] = {0};
+        if (sscanf(p, "%31s", stid) != 1 || !parse_u64_base(stid, 10, &tid) || tid > 6U) {
+            return send_fmt(sink, "ERR scsi commit requires target id 0..6\n");
+        }
+        uint32_t dirty_before = board->scsi.targets[tid].overlay_count;
+        char err_buf[256] = {0};
+        IvoryStatus st = scsi_overlay_commit_to_base(srv, board, (uint8_t)tid, err_buf, sizeof(err_buf));
+        if (st != IVORY_OK) {
+            return send_fmt(sink, "ERR scsi commit %s\n",
+                            err_buf[0] != '\0' ? err_buf : debug_ctl_status_name(st));
+        }
+        return send_fmt(sink, "OK scsi commit target=%u committed=%u\n",
+                        (unsigned)tid, dirty_before);
     }
 
     if (strcmp(sub, "attach") == 0) {
@@ -1622,6 +1819,7 @@ static bool handle_cmd_scsi(const DebugCtlSink *sink, DebugCtlServer *srv, Merli
                             "ERR scsi attach usage: scsi attach <0..6> <disk|cdrom|tape> <path> [ro|rw|overlay[=<ovl>]]\n");
         }
 
+        const char *ovl_path = NULL;
         IvoryStatus st = IVORY_ERR_INVALID_ARG;
         if (strcmp(skind, "disk") == 0) {
             if (n < 4 || strcmp(smode, "ro") == 0) {
@@ -1631,7 +1829,8 @@ static bool handle_cmd_scsi(const DebugCtlSink *sink, DebugCtlServer *srv, Merli
             } else if (strcmp(smode, "overlay") == 0) {
                 st = api->scsi_wd33c93_attach_disk_overlay(&board->scsi, (uint8_t)tid, spath, NULL);
             } else if (strncmp(smode, "overlay=", 8U) == 0 && smode[8] != '\0') {
-                st = api->scsi_wd33c93_attach_disk_overlay(&board->scsi, (uint8_t)tid, spath, smode + 8);
+                ovl_path = smode + 8;
+                st = api->scsi_wd33c93_attach_disk_overlay(&board->scsi, (uint8_t)tid, spath, ovl_path);
             } else {
                 return send_fmt(sink, "ERR scsi invalid disk mode '%s'\n", smode);
             }
@@ -1651,6 +1850,17 @@ static bool handle_cmd_scsi(const DebugCtlSink *sink, DebugCtlServer *srv, Merli
             return send_fmt(sink, "ERR scsi attach target=%u status=%d (%s)\n",
                             (unsigned)tid, (int)st, debug_ctl_status_name(st));
         }
+        snprintf(srv->scsi_base_paths[tid], sizeof(srv->scsi_base_paths[tid]), "%s", spath);
+        if (ovl_path) {
+            size_t olen = strlen(ovl_path);
+            if (olen >= sizeof(srv->scsi_overlay_paths[tid])) {
+                olen = sizeof(srv->scsi_overlay_paths[tid]) - 1U;
+            }
+            memcpy(srv->scsi_overlay_paths[tid], ovl_path, olen);
+            srv->scsi_overlay_paths[tid][olen] = '\0';
+        } else {
+            srv->scsi_overlay_paths[tid][0] = '\0';
+        }
         if (strcmp(skind, "cdrom") == 0 || strcmp(skind, "tape") == 0) {
             sdl_console_set_media_label(&board->console, (uint8_t)tid, spath);
         }
@@ -1660,6 +1870,141 @@ static bool handle_cmd_scsi(const DebugCtlSink *sink, DebugCtlServer *srv, Merli
     }
 
     return send_fmt(sink, "ERR unknown scsi subcommand '%s'\n", sub);
+}
+
+static const char *fep_img_format_name(FepImageFormat fmt) {
+    switch (fmt) {
+    case FEP_IMG_XL1200_FEPFS:   return "xl1200-fepfs";
+    case FEP_IMG_MACIVORY_FEPFS: return "macivory-fepfs";
+    case FEP_IMG_SIMH_TAP:       return "simh-tap";
+    case FEP_IMG_BLANK_1280B:    return "blank-1280b";
+    default:                     return "unknown";
+    }
+}
+
+static bool handle_cmd_disk(const DebugCtlSink *sink, const char *rest) {
+    char sub[32] = {0};
+    const char *p = rest;
+    size_t slen = 0U;
+    while (*p != '\0' && !isspace((unsigned char)*p) && slen + 1U < sizeof(sub)) {
+        sub[slen++] = *p++;
+    }
+    while (*p != '\0' && isspace((unsigned char)*p)) {
+        p++;
+    }
+
+    if (strcmp(sub, "create-fepfs") == 0) {
+        char path[512] = {0};
+        char smb[32] = {0};
+        uint64_t size_mb = 0U;
+        if (sscanf(p, "%511s %31s", path, smb) != 2 || !parse_u64_base(smb, 10, &size_mb) || size_mb == 0U) {
+            return send_fmt(sink, "ERR disk create-fepfs usage: disk create-fepfs <path> <size_mb>\n");
+        }
+        char err_buf[256] = {0};
+        IvoryStatus st = fep_tools_create_fepfs(path, size_mb, err_buf, sizeof(err_buf));
+        if (st != IVORY_OK) {
+            return send_fmt(sink, "ERR disk create-fepfs %s\n",
+                            err_buf[0] != '\0' ? err_buf : debug_ctl_status_name(st));
+        }
+        return send_fmt(sink, "OK disk create-fepfs path=%s size_mb=%" PRIu64 "\n", path, size_mb);
+    }
+
+    if (strcmp(sub, "info") == 0) {
+        char path[512] = {0};
+        if (sscanf(p, "%511s", path) != 1) {
+            return send_fmt(sink, "ERR disk info usage: disk info <path>\n");
+        }
+        FepImageInfo info;
+        char err_buf[256] = {0};
+        IvoryStatus st = fep_tools_probe(path, &info, err_buf, sizeof(err_buf));
+        if (st != IVORY_OK) {
+            return send_fmt(sink, "ERR disk info %s\n",
+                            err_buf[0] != '\0' ? err_buf : debug_ctl_status_name(st));
+        }
+        if (!send_fmt(sink,
+                      "  format=%s file_bytes=%" PRIu64 " total_pages=%" PRIu64
+                      " geom=%ux%ux%u root_dir_dpn=%u fep_dpn=%u\n",
+                      fep_img_format_name(info.format), info.file_bytes, info.total_pages,
+                      info.cylinders, info.heads, info.pages_per_track,
+                      info.root_dir_dpn, info.fep_dpn)) {
+            return false;
+        }
+        for (size_t i = 0U; i < info.num_entries; i++) {
+            const FepDirEntryInfo *e = &info.entries[i];
+            if (!send_fmt(sink, "  entry[%zu] : %s.%s;%u bytes=%u dpn=%u pages=%u\n",
+                          i, e->name, e->type, e->version,
+                          e->byte_length, e->first_dpn, e->page_count)) {
+                return false;
+            }
+        }
+        return send_fmt(sink, "OK disk info format=%s entries=%zu\n",
+                        fep_img_format_name(info.format), info.num_entries);
+    }
+
+    return send_fmt(sink, "ERR disk expected create-fepfs|info\n");
+}
+
+static bool handle_cmd_serial(const DebugCtlSink *sink, DebugCtlServer *srv, const char *rest) {
+    Xl1200SerialHost *sh = (Xl1200SerialHost *)srv->serial_host;
+    if (!sh) {
+        return send_fmt(sink, "ERR serial host backend not initialized\n");
+    }
+
+    char schan[32] = {0};
+    const char *p = rest;
+    size_t slen = 0U;
+    while (*p != '\0' && !isspace((unsigned char)*p) && slen + 1U < sizeof(schan)) {
+        schan[slen++] = *p++;
+    }
+    while (*p != '\0' && isspace((unsigned char)*p)) {
+        p++;
+    }
+
+    if (schan[0] == '\0' || strcmp(schan, "status") == 0) {
+        for (uint8_t ch = 0U; ch < XL1200_SERIAL_NUM_CHANNELS; ch++) {
+            Xl1200SerialChannelStatus st;
+            serial_host_get_status(sh, ch, &st);
+            if (!send_fmt(sink,
+                          "  ch=%c mode=%u connected=%s port=%u modem=0x%02X tx=%" PRIu64 " rx=%" PRIu64 " spec=%s\n",
+                          ch == 0U ? 'a' : 'b', (unsigned)st.mode,
+                          st.connected ? "true" : "false", (unsigned)st.bound_port,
+                          (unsigned)st.dcd_cts_dsr, st.tx_bytes, st.rx_bytes,
+                          st.spec[0] != '\0' ? st.spec : "none")) {
+                return false;
+            }
+        }
+        return send_fmt(sink, "OK serial\n");
+    }
+
+    uint8_t ch = 0U;
+    if (strcmp(schan, "a") == 0 || strcmp(schan, "A") == 0 || strcmp(schan, "0") == 0) {
+        ch = 0U;
+    } else if (strcmp(schan, "b") == 0 || strcmp(schan, "B") == 0 || strcmp(schan, "1") == 0) {
+        ch = 1U;
+    } else {
+        return send_fmt(sink, "ERR serial channel must be a|b|status\n");
+    }
+
+    if (*p == '\0') {
+        Xl1200SerialChannelStatus st;
+        serial_host_get_status(sh, ch, &st);
+        return send_fmt(sink,
+                        "OK serial ch=%c mode=%u connected=%s port=%u modem=0x%02X tx=%" PRIu64 " rx=%" PRIu64 " spec=%s\n",
+                        ch == 0U ? 'a' : 'b', (unsigned)st.mode,
+                        st.connected ? "true" : "false", (unsigned)st.bound_port,
+                        (unsigned)st.dcd_cts_dsr, st.tx_bytes, st.rx_bytes,
+                        st.spec[0] != '\0' ? st.spec : "none");
+    }
+
+    char err_buf[256] = {0};
+    if (!serial_host_configure(sh, ch, p, err_buf, sizeof(err_buf))) {
+        return send_fmt(sink, "ERR serial %s\n", err_buf[0] != '\0' ? err_buf : "configure failed");
+    }
+    Xl1200SerialChannelStatus st;
+    serial_host_get_status(sh, ch, &st);
+    return send_fmt(sink, "OK serial ch=%c mode=%u port=%u spec=%s\n",
+                    ch == 0U ? 'a' : 'b', (unsigned)st.mode,
+                    (unsigned)st.bound_port, st.spec[0] != '\0' ? st.spec : "none");
 }
 
 static bool handle_cmd_keymap(const DebugCtlSink *sink, MerlinBoard *board, const char *rest) {
@@ -2305,6 +2650,11 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             ivory_ckpt_record_reset(srv->ckpts, cpu->instr_count);
         }
         api->merlin_warm_reset(board);
+        if (srv->serial_host != NULL && api->console_hw_set_serial_callbacks != NULL) {
+            Xl1200SerialCallbacks scb;
+            serial_host_fill_callbacks((Xl1200SerialHost *)srv->serial_host, &scb);
+            api->console_hw_set_serial_callbacks(&board->console, &scb);
+        }
         vram_metrics_cache_invalidate();
         (void)api->ivory_cpu_assert_init(cpu);
         srv->break_hit = false;
@@ -2565,6 +2915,14 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
 
     if (strcmp(line, "scsi") == 0) {
         return handle_cmd_scsi(sink, srv, board, rest);
+    }
+
+    if (strcmp(line, "disk") == 0) {
+        return handle_cmd_disk(sink, rest);
+    }
+
+    if (strcmp(line, "serial") == 0) {
+        return handle_cmd_serial(sink, srv, rest);
     }
 
     if (strcmp(line, "keymap") == 0) {

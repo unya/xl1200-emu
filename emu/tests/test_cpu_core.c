@@ -2703,10 +2703,13 @@ static void test_avx512_decode_and_pht_parity(void) {
     set_test_env_var("IVORY_ACCEL", "auto");
     uint8_t auto_tier = ivory_host_select_tier();
     assert(auto_tier == (uint8_t)IVORY_ACCEL_PORTABLE64 ||
-           auto_tier == (uint8_t)IVORY_ACCEL_AVX512_C);
+           auto_tier == (uint8_t)IVORY_ACCEL_AVX512_ASM);
 
     set_test_env_var("IVORY_ACCEL", "avx512_c");
-    assert(ivory_host_select_tier() == auto_tier);
+    uint8_t c_tier = ivory_host_select_tier();
+    assert(c_tier == ((auto_tier == (uint8_t)IVORY_ACCEL_AVX512_ASM)
+                          ? (uint8_t)IVORY_ACCEL_AVX512_C
+                          : (uint8_t)IVORY_ACCEL_PORTABLE64));
 
     set_test_env_var("IVORY_ACCEL", "avx512");
     assert(ivory_host_select_tier() == auto_tier);
@@ -2846,6 +2849,176 @@ static void test_avx512_decode_and_pht_parity(void) {
     assert(ivory_pht_probe_bucket_avx512(bucket, 0x009999U, NULL, NULL) == 2);
 }
 
+static void setup_asm_edge_program(IvoryCpu *cpu, IvoryMem *mem, MerlinBoard *board,
+                                   IvoryDcache *dcache) {
+    reset_test_env(cpu, mem, board, UINT32_C(0xF8001400));
+    mem->dcache = dcache;
+    cpu->cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+
+    /*
+     * Exercises ASM-inlined handlers & slow-path trampoline interplay:
+     *   - OP_PUSH (unsigned imm 200, FP, LP, SP, SP-pop)
+     *   - OP_MOVEM, OP_POP, OP_NO_OP
+     *   - OP_TAG, OP_POINTER_PLUS (signed imm -5), OP_POINTER_INCREMENT
+     *   - OP_ADD (unsigned imm 15 & SP-pop)
+     *   - OP_BRANCH (backward loop) & OP_BRANCH_TRUE/FALSE variants
+     *   - Fullword constant push (HANDLER_FW_PUSH_CONST)
+     *   - OP_COPROCESSOR_READ (microsecond clock via trampoline timer flush)
+     */
+    /* 0x1400: PUSH imm 200 | PUSH imm 10 -> stack [200, 10] */
+    g_ram[0x1400] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 200U),
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 10U));
+    /* 0x1401: ADD imm 15 (10+15=25) | TAG SP|0 -> Fixnum(DTP_FIXNUM=8) */
+    g_ram[0x1401] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_ADD, IVORY_ADDR_IMMEDIATE, 15U),
+                              hw_enc(OP_TAG, IVORY_ADDR_SP, 0U));
+    /* 0x1402: ADD SP|0 (200+8=208) | POINTER_PLUS imm -5 (208-5=203) */
+    g_ram[0x1402] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_ADD, IVORY_ADDR_SP, 0U),
+                              hw_enc(OP_POINTER_PLUS, IVORY_ADDR_IMMEDIATE, 0xFBU));
+    /* 0x1403: POINTER_INCREMENT SP|255 (203->204) | PUSH SP|0 (clears CDR) */
+    g_ram[0x1403] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_POINTER_INCREMENT, IVORY_ADDR_SP, 255U),
+                              hw_enc(OP_PUSH, IVORY_ADDR_SP, 0U));
+    /* 0x1404: Fullword Locative 0xF8002000 (CDR=3 -> EVEN:0x1405) */
+    g_ram[0x1404] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, UINT32_C(0xF8002000));
+    /* 0x1405: POINTER_PLUS imm 4 (0xF8002004) | POP LP|4 (stores locative to LP|4, TOS=204) */
+    g_ram[0x1405] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_POINTER_PLUS, IVORY_ADDR_IMMEDIATE, 4U),
+                              hw_enc(OP_POP, IVORY_ADDR_LP, 4U));
+    /* 0x1406: NO_OP | PUSH LP|4 */
+    g_ram[0x1406] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_NO_OP, 0U, 0U),
+                              hw_enc(OP_PUSH, IVORY_ADDR_LP, 4U));
+    /* 0x1407: BRANCH_TRUE +3 -> ODD:0x1408 (pops LP|0 locative, jumps!) | HALT (skipped) */
+    g_ram[0x1407] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_BRANCH_TRUE, 3U),
+                              hw_imm10(OP_HALT, 0U));
+    /* 0x1408: HALT (skipped) | PUSH imm 12 */
+    g_ram[0x1408] = pack_pair(IVORY_CDR_NEXT,
+                              hw_imm10(OP_HALT, 0U),
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 12U));
+    /* 0x1409: ADD SP|0 (204+12=216) | HALT */
+    g_ram[0x1409] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_ADD, IVORY_ADDR_SP, 0U),
+                              hw_imm10(OP_HALT, 0U));
+}
+
+static void test_zen4_asm_lockstep(void) {
+    const char *orig_env = getenv("IVORY_ACCEL");
+    char saved_env[64];
+    bool had_env = false;
+    if (orig_env != NULL) {
+        size_t len = strlen(orig_env);
+        if (len >= sizeof(saved_env)) {
+            len = sizeof(saved_env) - 1U;
+        }
+        memcpy(saved_env, orig_env, len);
+        saved_env[len] = '\0';
+        had_env = true;
+    }
+
+    /* 1. Compare portable vs avx512_c vs avx512 (ASM) on setup_lockstep_program */
+    static const char *const tiers[3] = { "portable", "avx512_c", "avx512" };
+    IvoryCpu cpus[3];
+    IvoryWord tos_res[3];
+    uint64_t ticks_res[3];
+    IvoryStatus st_res[3];
+
+    for (int t = 0; t < 3; t++) {
+        set_test_env_var("IVORY_ACCEL", tiers[t]);
+        IvoryDcache *dc = ivory_dcache_init();
+        assert(dc != NULL);
+        IvoryMem mem;
+        MerlinBoard board;
+        setup_lockstep_program(&cpus[t], &mem, &board, dc);
+        st_res[t] = ivory_cpu_run(&cpus[t], 200U, 0U, false);
+        ticks_res[t] = g_stub_merlin_ticks;
+        tos_res[t] = ivory_cpu_tos(&cpus[t]);
+        ivory_dcache_destroy(dc);
+    }
+
+    for (int t = 1; t < 3; t++) {
+        assert(st_res[t] == IVORY_HALTED && st_res[t] == st_res[0]);
+        assert(tos_res[t].raw == tos_res[0].raw);
+        assert(cpus[t].instr_count == cpus[0].instr_count);
+        assert(cpus[t].cycle_count == cpus[0].cycle_count);
+        assert(cpus[t].pc.raw == cpus[0].pc.raw);
+        assert(cpus[t].sp.raw == cpus[0].sp.raw);
+        assert(cpus[t].fp.raw == cpus[0].fp.raw);
+        assert(cpus[t].lp.raw == cpus[0].lp.raw);
+        assert(cpus[t].cr.raw == cpus[0].cr.raw);
+        assert(ticks_res[t] == ticks_res[0]);
+    }
+
+    /* 2. Compare portable vs avx512 (ASM) on setup_asm_edge_program */
+    for (int t = 0; t < 3; t++) {
+        set_test_env_var("IVORY_ACCEL", tiers[t]);
+        IvoryDcache *dc = ivory_dcache_init();
+        assert(dc != NULL);
+        IvoryMem mem;
+        MerlinBoard board;
+        setup_asm_edge_program(&cpus[t], &mem, &board, dc);
+        st_res[t] = ivory_cpu_run(&cpus[t], 200U, 0U, false);
+        ticks_res[t] = g_stub_merlin_ticks;
+        tos_res[t] = ivory_cpu_tos(&cpus[t]);
+        ivory_dcache_destroy(dc);
+    }
+    assert(st_res[0] == IVORY_HALTED);
+    assert(tos_res[0].q.data_type == DTP_FIXNUM && tos_res[0].q.pointer == 216U);
+    for (int t = 1; t < 3; t++) {
+        assert(st_res[t] == st_res[0]);
+        assert(tos_res[t].raw == tos_res[0].raw);
+        assert(cpus[t].instr_count == cpus[0].instr_count);
+        assert(cpus[t].cycle_count == cpus[0].cycle_count);
+        assert(cpus[t].pc.raw == cpus[0].pc.raw);
+        assert(cpus[t].sp.raw == cpus[0].sp.raw);
+        assert(cpus[t].fp.raw == cpus[0].fp.raw);
+        assert(cpus[t].lp.raw == cpus[0].lp.raw);
+        assert(cpus[t].cr.raw == cpus[0].cr.raw);
+        assert(ticks_res[t] == ticks_res[0]);
+    }
+
+    /* 3. Verify BRANCH_DOT_ERROR trap & backward-branch IRQ under avx512 ASM */
+    set_test_env_var("IVORY_ACCEL", "avx512");
+    IvoryDcache *dc_asm = ivory_dcache_init();
+    assert(dc_asm != NULL);
+    IvoryCpu cpu;
+    IvoryMem mem;
+    MerlinBoard board;
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001500));
+    mem.dcache = dc_asm;
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8001580));
+    g_ram[0x1580] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+    g_ram[0x1500] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 1U),
+                              hw_imm10(OP_BRANCH_TRUE, 0U)); /* delta == 0 */
+    assert(ivory_cpu_run(&cpu, 10U, 0U, false) == IVORY_HALTED);
+    assert(cpu.last_trap == IVORY_TRAP_ERROR);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_BRANCH_DOT_ERROR);
+
+    /* Backward-branch IRQ wakeup in ASM tight loop */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001600));
+    mem.dcache = dc_asm;
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_HIGH_PRIO_SEQ_BREAK] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_FEP, DTP_EVEN_PC, UINT32_C(0xF8001680));
+    g_ram[0x1680] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+    g_ram[0x1600] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_NO_OP, 0U, 0U),
+                              hw_imm10(OP_BRANCH, (uint16_t)(-1 & 0x3FF)));
+    g_stub_high_irq_asserted = true;
+    merlin_refresh_irq_cache(&board);
+    assert(ivory_cpu_run(&cpu, 100U, 0U, false) == IVORY_HALTED);
+    assert(cpu.last_trap == IVORY_TRAP_HIGH_PRIO_SEQ_BREAK);
+
+    ivory_dcache_destroy(dc_asm);
+    set_test_env_var("IVORY_ACCEL", had_env ? saved_env : NULL);
+}
+
 int main(void) {
     test_cold_boot_and_internal_regs();
     test_stack_cache_spill_and_fill();
@@ -2860,6 +3033,7 @@ int main(void) {
     test_boot_spy_halt_vector();
     test_dcache_and_threaded_loop();
     test_avx512_decode_and_pht_parity();
+    test_zen4_asm_lockstep();
     printf("test_cpu_core: ALL TESTS PASSED\n");
     return 0;
 }

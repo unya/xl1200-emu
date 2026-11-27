@@ -9,6 +9,7 @@
  */
 
 #include "ivory_emu.h"
+#include "ivory_asm_offsets.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -2322,6 +2323,456 @@ L_trap_unimp: {
 #undef DISPATCH_NEXT_STRIDE
 #undef THREADED_FINISH_CALLOUT
 }
+
+#if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+
+static inline void asm_ctx_flush_timers(IvoryAsmLoopCtx *ctx, IvoryCpu *cpu, MerlinBoard *board) {
+    uint64_t now_us = cpu->cycle_count >> 2;
+    if (now_us > ctx->flushed_us) {
+        uint64_t delta_us = now_us - ctx->flushed_us;
+        ctx->flushed_us = now_us;
+        if (!cpu->external_clock) {
+            if (board != NULL) {
+                merlin_tick(board, cpu, delta_us);
+            } else {
+                cpu->microsecond_clock += (uint32_t)delta_us;
+            }
+        }
+    }
+}
+
+static inline bool cpu_op_is_call_sync(uint8_t op) {
+    switch (op) {
+    case OP_RETURN_SINGLE:
+    case OP_RETURN_MULTIPLE:
+    case OP_RETURN_KLUDGE:
+    case OP_UNBIND_N:
+    case OP_RESTORE_BINDING_STACK:
+    case OP_CATCH_CLOSE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline bool cpu_op_is_sys_fast(uint8_t op) {
+    switch (op) {
+    case OP_EPHEMERALP:
+    case OP_TAG:
+    case OP_POINTER_INCREMENT:
+    case OP_SET_CDR_CODE_1:
+    case OP_SET_CDR_CODE_2:
+    case OP_P_LDB:
+    case OP_P_TAG_LDB:
+    case OP_POINTER_PLUS:
+    case OP_POINTER_DIFFERENCE:
+    case OP_MERGE_CDR_NO_POP:
+    case OP_P_DPB:
+    case OP_P_TAG_DPB:
+        return true;
+    default:
+        return false;
+    }
+}
+
+int ivory_cpu_slow_trampoline(IvoryAsmLoopCtx *ctx, uint32_t slot_idx) {
+    IvoryCpu *cpu = ctx->cpu;
+    IvoryMem *mem = cpu->mem;
+    MerlinBoard *board = mem->board;
+    IvoryDcache *dcache = mem->dcache;
+    const IvoryDecodedSlot cur = ctx->slots_base[slot_idx];
+    const IvoryWord old_pc = cpu->pc;
+    const uint16_t hid = cur.handler_id;
+
+    IvoryStatus st = IVORY_OK;
+    bool is_packed = false;
+    uint8_t packed_op = 0U;
+    bool force_exit = false;
+
+    if (hid < 256U) {
+        is_packed = true;
+        packed_op = (uint8_t)hid;
+        IvoryHalfwordInstr hw;
+        hw.raw = cur.imm;
+        switch (k_opcode_router[packed_op]) {
+        case CPU_OP_ROUTE_STACK:
+            st = ivory_isa_exec_stack(cpu, hw);
+            break;
+        case CPU_OP_ROUTE_ARITH:
+            st = ivory_isa_exec_arith(cpu, hw);
+            break;
+        case CPU_OP_ROUTE_LISP: {
+            st = ivory_isa_exec_lisp(cpu, hw);
+            uint64_t pair = dcache->ppn_pair[ctx->cur_set];
+            if (((uint32_t)pair != ctx->cur_ppn_tag &&
+                 (uint32_t)(pair >> 32) != ctx->cur_ppn_tag) ||
+                (board != NULL && board->dma_service_pending != 0U)) {
+                force_exit = true;
+            }
+            break;
+        }
+        case CPU_OP_ROUTE_CALL:
+            st = ivory_isa_exec_call(cpu, hw);
+            if (cpu_op_is_call_sync(packed_op)) {
+                force_exit = true;
+            }
+            break;
+        case CPU_OP_ROUTE_SYS:
+            if (cpu_op_is_sys_fast(packed_op)) {
+                st = ivory_isa_exec_sys(cpu, hw);
+            } else {
+                asm_ctx_flush_timers(ctx, cpu, board);
+                st = ivory_isa_exec_sys(cpu, hw);
+                ctx->horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx->flushed_us);
+                if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
+                    merlin_service_dma(board, cpu);
+                }
+                if (packed_op != OP_COPROCESSOR_READ ||
+                    (board != NULL && (board->irq_active_cached != 0U ||
+                                       board->dma_service_pending != 0U)) ||
+                    (cpu->preempt_reg & 0x01U) != 0U ||
+                    (cpu->cr.raw & UINT32_C(0x38000000)) != 0U) {
+                    force_exit = true;
+                }
+            }
+            break;
+        default:
+            asm_ctx_flush_timers(ctx, cpu, board);
+            st = ivory_cpu_take_trap(cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + packed_op),
+                                     (uint32_t)cpu->pc.q.pointer, packed_op, true);
+            ctx->horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx->flushed_us);
+            force_exit = true;
+            break;
+        }
+    } else if (hid == HANDLER_FW_PUSH_CONST) {
+        IvoryWord val;
+        val.raw = ((uint64_t)cur.aux << 32) | (uint64_t)cur.imm;
+        st = ivory_cpu_push(cpu, val);
+    } else if (hid == HANDLER_FW_PUSH_EVCP) {
+        IvoryWord val;
+        st = ivory_mem_cycle_read(cpu, cur.imm, DTP_EXTERNAL_VALUE_CELL_POINTER,
+                                  IVORY_MEM_DATA_READ, &val, NULL);
+        if (IVORY_LIKELY(st == IVORY_OK)) {
+            val.q.cdr_code = IVORY_CDR_NEXT;
+            st = ivory_cpu_push(cpu, val);
+        }
+    } else if (hid >= HANDLER_FW_CALL_COMPILED_EVEN &&
+               hid <= HANDLER_FW_CALL_GENERIC_PREFETCH) {
+        st = ivory_isa_exec_fullword_call(cpu, cpu->current_instruction);
+    } else if (hid == HANDLER_TRAP_FENCE || hid == HANDLER_TRAP_ODD_FULLWORD) {
+        asm_ctx_flush_timers(ctx, cpu, board);
+        st = ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)cpu->pc.q.pointer,
+                                 IVORY_REV4_USTATE_I_STAGE_ERROR, false);
+        ctx->horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx->flushed_us);
+        force_exit = true;
+    } else if (hid == HANDLER_TRAP_ILLEGAL_FULLWORD) {
+        asm_ctx_flush_timers(ctx, cpu, board);
+        st = ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)cpu->pc.q.pointer,
+                                 IVORY_REV4_USTATE_ILLEGAL_FULLWORD_INSTR, false);
+        ctx->horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx->flushed_us);
+        force_exit = true;
+    } else if (hid == HANDLER_TRAP_UNIMP_OPCODE) {
+        asm_ctx_flush_timers(ctx, cpu, board);
+        uint8_t op = cur.aux;
+        st = ivory_cpu_take_trap(cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + op),
+                                 (uint32_t)cpu->pc.q.pointer, op, true);
+        ctx->horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx->flushed_us);
+        force_exit = true;
+    } else {
+        asm_ctx_flush_timers(ctx, cpu, board);
+        ctx->exit_status = (int32_t)IVORY_ERR_UNIMPLEMENTED_OPCODE;
+        return ASM_TRAMP_EXIT;
+    }
+
+    cpu->instr_count++;
+    cpu->cycle_count++;
+    ctx->executed++;
+    if (ctx->rem_budget > 0U) {
+        ctx->rem_budget--;
+    }
+
+    if (IVORY_UNLIKELY(cpu->halted)) {
+        asm_ctx_flush_timers(ctx, cpu, board);
+        IvoryStatus hst = (st == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
+        cpu->last_status = hst;
+        ctx->exit_status = (int32_t)hst;
+        return ASM_TRAMP_EXIT;
+    }
+
+    cpu->last_status = st;
+    if (IVORY_UNLIKELY(st != IVORY_OK)) {
+        if (st != IVORY_TRAP_TAKEN) {
+            asm_ctx_flush_timers(ctx, cpu, board);
+            ctx->exit_status = (int32_t)st;
+            return ASM_TRAMP_EXIT;
+        }
+        ctx->exit_status = (int32_t)IVORY_OK;
+        return ASM_TRAMP_EXIT;
+    }
+
+    bool seq_advance = (!is_packed || !k_always_sets_pc[packed_op]) && (cpu->pc.raw == old_pc.raw);
+    if (seq_advance) {
+        const IvoryDecodedSlot *next_ip = ctx->ip + cur.stride;
+        ctx->ip = next_ip;
+        int32_t next_idx = (int32_t)(next_ip - ctx->slots_base);
+        bool budget_done = (ctx->rem_budget == 0U);
+        if (!budget_done && !cpu->external_clock) {
+            uint64_t target_cycles = ctx->horizon_target_us << 2;
+            uint64_t cth = (target_cycles > cpu->cycle_count)
+                               ? (target_cycles - cpu->cycle_count) : 0U;
+            if (cth == 0U) {
+                budget_done = true;
+            } else if (cth < ctx->rem_budget) {
+                ctx->rem_budget = cth;
+            }
+        }
+        if (force_exit || budget_done || next_idx < 0 || next_idx >= 512) {
+            int64_t nhw_s = ((int64_t)ctx->page_base_vma << 1) + (int64_t)next_idx;
+            uint64_t nhw = (uint64_t)nhw_s;
+            cpu->pc = ivory_make_word(IVORY_CDR_NEXT,
+                                      (nhw & 1ULL) ? DTP_ODD_PC : DTP_EVEN_PC,
+                                      (uint32_t)(nhw >> 1));
+            ctx->exit_status = (int32_t)IVORY_OK;
+            return ASM_TRAMP_EXIT;
+        }
+        uint32_t cur_sp = (uint32_t)cpu->sp.q.pointer;
+        if (IVORY_LIKELY((uint32_t)(cur_sp - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE)) {
+            cpu->scratchpad[0] = cpu->stack_cache[cur_sp & IVORY_STACK_CACHE_MASK];
+        }
+        return ASM_TRAMP_CONTINUE;
+    }
+
+    /* Instruction modified PC (e.g., FINISH_CALL_N, JUMP, ENTRY, LOOP_*): fast intra-page resume */
+    if (!force_exit && ctx->rem_budget > 0U &&
+        (cpu->pc.q.data_type == DTP_EVEN_PC || cpu->pc.q.data_type == DTP_ODD_PC)) {
+        uint32_t new_vma = (uint32_t)cpu->pc.q.pointer;
+        if ((new_vma & ~UINT32_C(0xFF)) == ctx->page_base_vma &&
+            !cpu->trace_enabled && mem->num_watchpoints == 0U &&
+            (cpu->cr.raw & UINT32_C(0x38000000)) == 0U) {
+            bool irq_pending = !cpu->cr.bits.call_started &&
+                               ((board != NULL && board->irq_active_cached != 0U) ||
+                                (cpu->preempt_reg & 0x01U) != 0U ||
+                                cpu->cr.bits.trace_pending != 0U);
+            bool horizon_ok = true;
+            if (!cpu->external_clock) {
+                uint64_t target_cycles = ctx->horizon_target_us << 2;
+                uint64_t cth = (target_cycles > cpu->cycle_count)
+                                   ? (target_cycles - cpu->cycle_count) : 0U;
+                if (cth == 0U) {
+                    horizon_ok = false;
+                } else if (cth < ctx->rem_budget) {
+                    ctx->rem_budget = cth;
+                }
+            }
+            if (!irq_pending && horizon_ok) {
+                uint32_t nslot = ((new_vma & 0xFFU) << 1) |
+                                 ((cpu->pc.q.data_type == DTP_ODD_PC) ? 1U : 0U);
+                ctx->ip = &ctx->slots_base[nslot];
+                uint32_t cur_sp = (uint32_t)cpu->sp.q.pointer;
+                if (IVORY_LIKELY((uint32_t)(cur_sp - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE)) {
+                    cpu->scratchpad[0] = cpu->stack_cache[cur_sp & IVORY_STACK_CACHE_MASK];
+                }
+                return ASM_TRAMP_CONTINUE;
+            }
+        }
+    }
+
+    ctx->exit_status = (int32_t)IVORY_OK;
+    return ASM_TRAMP_EXIT;
+}
+
+static IvoryStatus cpu_run_zen4_asm_driver(IvoryCpu *cpu, uint64_t max_steps) {
+    static const uint32_t k_zero_irq = 0U; /* pure .rodata sentinel when board == NULL */
+
+    IvoryMem *mem = cpu->mem;
+    IvoryDcache *dcache = mem->dcache;
+    MerlinBoard *board = mem->board;
+
+    CpuIcache64 ic_l0;
+    for (uint32_t i = 0U; i < CPU_ICACHE_SLOTS; i++) {
+        ic_l0.vpn[i] = UINT32_MAX;
+        ic_l0.epoch[i] = 0U;
+        ic_l0.page[i] = NULL;
+    }
+
+    uint64_t steps = 0U;
+    IvoryAsmLoopCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cpu = cpu;
+    ctx.irq_active_ptr = (board != NULL) ? &board->irq_active_cached : &k_zero_irq;
+    ctx.flushed_us = cpu->cycle_count >> 2;
+    ctx.horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx.flushed_us);
+
+    for (;;) {
+        if (IVORY_UNLIKELY(cpu->halted)) {
+            asm_ctx_flush_timers(&ctx, cpu, board);
+            return (cpu->last_status == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
+        }
+        if (IVORY_UNLIKELY(max_steps > 0U && steps >= max_steps)) {
+            asm_ctx_flush_timers(&ctx, cpu, board);
+            return IVORY_OK;
+        }
+
+        if (IVORY_UNLIKELY(!cpu->external_clock && (cpu->cycle_count >> 2) >= ctx.horizon_target_us)) {
+            asm_ctx_flush_timers(&ctx, cpu, board);
+            ctx.horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx.flushed_us);
+        }
+
+        if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
+            merlin_service_dma(board, cpu);
+        }
+
+        /* Check asynchronous interrupts / preempt / trace pending before fetch */
+        if (IVORY_LIKELY(!cpu->cr.bits.call_started)) {
+            if (IVORY_UNLIKELY((board != NULL && board->irq_active_cached != 0U) ||
+                               (cpu->preempt_reg & 0x01U) != 0U ||
+                               cpu->cr.bits.trace_pending != 0U)) {
+                IvoryStatus irq_st = IVORY_OK;
+                bool took_irq = false;
+                cpu->macro_sp = cpu->sp;
+                if (board != NULL && board->irq_active_cached != 0U) {
+                    if (merlin_high_prio_irq_asserted(board) &&
+                        cpu->cr.bits.trap_mode <= IVORY_TRAP_MODE_EXTRA_STACK) {
+                        irq_st = ivory_cpu_take_trap(cpu, IVORY_TRAP_HIGH_PRIO_SEQ_BREAK,
+                                                     (uint32_t)cpu->pc.q.pointer, 0U, false);
+                        took_irq = true;
+                    } else if (merlin_low_prio_irq_asserted(board) &&
+                               cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
+                        irq_st = ivory_cpu_take_trap(cpu, IVORY_TRAP_LOW_PRIO_SEQ_BREAK,
+                                                     (uint32_t)cpu->pc.q.pointer, 0U, false);
+                        took_irq = true;
+                    }
+                }
+                if (!took_irq && (cpu->preempt_reg & 0x01U) != 0U &&
+                    cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
+                    irq_st = ivory_cpu_take_trap(cpu, IVORY_TRAP_PREEMPT_REQUEST,
+                                                 (uint32_t)cpu->pc.q.pointer, 0U, false);
+                    took_irq = true;
+                }
+                if (!took_irq && cpu->cr.bits.trace_pending != 0U) {
+                    cpu->cr.bits.trace_pending = 0U;
+                    irq_st = ivory_cpu_take_trap(cpu, IVORY_TRAP_TRACE,
+                                                 (uint32_t)cpu->pc.q.pointer, 0U, false);
+                    took_irq = true;
+                }
+                if (took_irq) {
+                    steps++;
+                    if (IVORY_UNLIKELY(irq_st != IVORY_OK && irq_st != IVORY_TRAP_TAKEN)) {
+                        asm_ctx_flush_timers(&ctx, cpu, board);
+                        return irq_st;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        /* Fall back to single-step interpreter if trace/watchpoints active */
+        if (IVORY_UNLIKELY(cpu->trace_enabled || mem->num_watchpoints != 0U ||
+                           (cpu->cr.raw & UINT32_C(0x38000000)) != 0U)) {
+            asm_ctx_flush_timers(&ctx, cpu, board);
+            IvoryStatus fb_st = cpu_step_internal(cpu, &ic_l0);
+            ctx.flushed_us = cpu->cycle_count >> 2;
+            ctx.horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx.flushed_us);
+            steps++;
+            if (IVORY_UNLIKELY(fb_st != IVORY_OK && fb_st != IVORY_TRAP_TAKEN)) {
+                return fb_st;
+            }
+            continue;
+        }
+
+        IvoryDataType pc_dtp = (IvoryDataType)cpu->pc.q.data_type;
+        if (IVORY_UNLIKELY(pc_dtp != DTP_EVEN_PC && pc_dtp != DTP_ODD_PC)) {
+            cpu->macro_sp = cpu->sp;
+            IvoryStatus trap_st = ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR,
+                                                      (uint32_t)cpu->pc.q.pointer,
+                                                      IVORY_REV4_USTATE_I_STAGE_ERROR, false);
+            steps++;
+            if (IVORY_UNLIKELY(trap_st != IVORY_OK && trap_st != IVORY_TRAP_TAKEN)) {
+                asm_ctx_flush_timers(&ctx, cpu, board);
+                return trap_st;
+            }
+            continue;
+        }
+
+        uint32_t fetch_vma = (uint32_t)cpu->pc.q.pointer;
+        uint32_t vpn = fetch_vma >> IVORY_PAGE_OFFSET_BITS;
+        uint32_t l0_slot = vpn & CPU_ICACHE_MASK;
+        const IvoryWord *raw_page = ic_l0.page[l0_slot];
+        if (IVORY_UNLIKELY(raw_page == NULL || ic_l0.vpn[l0_slot] != vpn ||
+                           ic_l0.epoch[l0_slot] != mem->map_epoch)) {
+            uint32_t resolved_epoch = 0U;
+            raw_page = ivory_mem_resolve_icache_page(cpu, fetch_vma, &resolved_epoch);
+            ic_l0.page[l0_slot] = raw_page;
+            ic_l0.vpn[l0_slot] = (raw_page != NULL) ? vpn : UINT32_MAX;
+            ic_l0.epoch[l0_slot] = resolved_epoch;
+        }
+        if (IVORY_UNLIKELY(raw_page == NULL)) {
+            asm_ctx_flush_timers(&ctx, cpu, board);
+            IvoryStatus fb_st = cpu_step_internal(cpu, &ic_l0);
+            ctx.flushed_us = cpu->cycle_count >> 2;
+            ctx.horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx.flushed_us);
+            steps++;
+            if (IVORY_UNLIKELY(fb_st != IVORY_OK && fb_st != IVORY_TRAP_TAKEN)) {
+                return fb_st;
+            }
+            continue;
+        }
+
+        uint32_t ppn_tag = cpu_derive_ppn_tag(mem, raw_page, fetch_vma);
+        IvoryDecodedPage *dp = ivory_dcache_lookup_or_decode(dcache, ppn_tag, raw_page);
+        if (IVORY_UNLIKELY(dp == NULL)) {
+            asm_ctx_flush_timers(&ctx, cpu, board);
+            IvoryStatus fb_st = cpu_step_internal(cpu, &ic_l0);
+            ctx.flushed_us = cpu->cycle_count >> 2;
+            ctx.horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx.flushed_us);
+            steps++;
+            if (IVORY_UNLIKELY(fb_st != IVORY_OK && fb_st != IVORY_TRAP_TAKEN)) {
+                return fb_st;
+            }
+            continue;
+        }
+
+        uint64_t slice_budget = (max_steps > 0U) ? (max_steps - steps) : UINT64_C(4096);
+        if (!cpu->external_clock) {
+            uint64_t target_cycles = ctx.horizon_target_us << 2;
+            uint64_t cth = (target_cycles > cpu->cycle_count)
+                               ? (target_cycles - cpu->cycle_count) : 1U;
+            if (cth < slice_budget) {
+                slice_budget = cth;
+            }
+        }
+
+        /* Ensure scratchpad[0] mirrors TOS before loading %r12 in ASM */
+        uint32_t cur_sp = (uint32_t)cpu->sp.q.pointer;
+        if (IVORY_LIKELY((uint32_t)(cur_sp - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE)) {
+            cpu->scratchpad[0] = cpu->stack_cache[cur_sp & IVORY_STACK_CACHE_MASK];
+        }
+
+        const IvoryDecodedSlot *slots = DPAGE_SLOTS(dp);
+        ctx.dpage = dp;
+        ctx.slots_base = slots;
+        ctx.ip = &slots[((fetch_vma & 0xFFU) << 1) | ((pc_dtp == DTP_ODD_PC) ? 1U : 0U)];
+        ctx.page_base_vma = vpn << IVORY_PAGE_OFFSET_BITS;
+        ctx.cur_ppn_tag = ppn_tag;
+        ctx.cur_set = ivory_dcache_set_idx(ppn_tag);
+        ctx.rem_budget = slice_budget;
+        ctx.executed = 0U;
+        ctx.exit_status = (int32_t)IVORY_OK;
+        ctx.exit_reason = ASM_EXIT_BUDGET;
+
+        IvoryStatus asm_st = ivory_cpu_run_zen4_asm(&ctx);
+        steps += ctx.executed;
+
+        if (IVORY_UNLIKELY(asm_st != IVORY_OK)) {
+            return asm_st;
+        }
+        if (ctx.exit_reason == ASM_EXIT_BUDGET) {
+            asm_ctx_flush_timers(&ctx, cpu, board);
+            ctx.horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx.flushed_us);
+        }
+    }
+}
+#endif /* __x86_64__ && !IVORY_FORCE_PORTABLE */
 #endif /* __GNUC__ */
 
 IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma, bool has_break) {
@@ -2332,6 +2783,11 @@ IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma,
     if (IVORY_LIKELY(!has_break && cpu->mem != NULL && cpu->mem->dcache != NULL &&
                      !cpu->trace_enabled && cpu->mem->num_watchpoints == 0U &&
                      (cpu->cr.raw & UINT32_C(0x38000000)) == 0U)) {
+#if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+        if (cpu->mem->dcache->accel_tier >= (uint8_t)IVORY_ACCEL_AVX512_ASM) {
+            return cpu_run_zen4_asm_driver(cpu, max_steps);
+        }
+#endif
         return cpu_run_threaded(cpu, max_steps);
     }
 #endif

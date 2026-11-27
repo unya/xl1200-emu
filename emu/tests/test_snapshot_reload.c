@@ -908,6 +908,180 @@ static void test_dlopen_hot_reload(const char *so_path) {
 }
 
 /* ========================================================================== *
+ * TEST 9: 10M GENUINE rom.dump LOCKSTEP (PORTABLE vs ZEN 4 ASM + HOT-RELOAD) *
+ * ========================================================================== */
+
+static void set_snap_env_var(const char *name, const char *val) {
+#if defined(_WIN32)
+    _putenv_s(name, val ? val : "");
+#else
+    if (val != NULL) {
+        setenv(name, val, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static uint64_t hash_vram_fnv1a(const IvoryMem *mem) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    if (!mem || !mem->vram) {
+        return h;
+    }
+    for (uint32_t i = 0U; i < mem->vram_words; i++) {
+        uint64_t w = mem->vram[i].raw & IVORY_WORD_MASK;
+        for (unsigned b = 0U; b < 5U; b++) {
+            h ^= (w >> (b * 8U)) & 0xFFULL;
+            h *= UINT64_C(1099511628211);
+        }
+    }
+    return h;
+}
+
+static const char *resolve_fep330_rom_path(void) {
+    static const char *const candidates[] = {
+        "ivory-fep-roms/fep330/rom.dump",
+        "../ivory-fep-roms/fep330/rom.dump",
+        "../../ivory-fep-roms/fep330/rom.dump"
+    };
+    for (size_t i = 0U; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        FILE *fp = fopen(candidates[i], "rb");
+        if (fp) {
+            fclose(fp);
+            return candidates[i];
+        }
+    }
+    return NULL;
+}
+
+static void test_zen4_asm_10m_lockstep_and_reload(const char *so_path) {
+    const char *rom_path = resolve_fep330_rom_path();
+    if (!rom_path) {
+        printf("SKIP: test_zen4_asm_10m_lockstep_and_reload (fep330/rom.dump not found)\n");
+        return;
+    }
+
+    IfepImage rom_img;
+    assert(ifep_load_file(rom_path, &rom_img) == IVORY_OK);
+
+    const char *orig_env = getenv("IVORY_ACCEL");
+    char saved_env[64];
+    bool had_env = false;
+    if (orig_env != NULL) {
+        size_t len = strlen(orig_env);
+        if (len >= sizeof(saved_env)) {
+            len = sizeof(saved_env) - 1U;
+        }
+        memcpy(saved_env, orig_env, len);
+        saved_env[len] = '\0';
+        had_env = true;
+    }
+
+    const uint64_t half_steps  = UINT64_C(5000000);
+    const uint64_t total_steps = half_steps * 2U;
+
+    /* Run A: Baseline portable64 C threaded loop for 10,000,000 instructions */
+    set_snap_env_var("IVORY_ACCEL", "portable");
+    IvoryCoreLoader loader_a;
+    memset(&loader_a, 0, sizeof(loader_a));
+    char err[256] = {0};
+    assert(ivory_core_loader_open(&loader_a, so_path, err, sizeof(err)) == IVORY_OK);
+
+    MerlinBoard *board_a = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem *mem_a = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu *cpu_a = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
+
+    loader_a.api->merlin_init(board_a, true);
+    /* Snapshot initial NVRAM/RTC so Run B starts with identical wall-clock TOD bytes */
+    Mk48t02Nvram initial_nvram = board_a->nvram;
+
+    assert(loader_a.api->ivory_mem_init(mem_a, 0U, board_a) == IVORY_OK);
+    assert(mem_a->dcache != NULL && mem_a->dcache->accel_tier == (uint8_t)IVORY_ACCEL_PORTABLE64);
+    loader_a.api->ivory_boot_comm_init_xl1200(mem_a);
+    assert(ifep_install(&rom_img, mem_a) == IVORY_OK);
+    loader_a.api->ivory_cpu_init(cpu_a, mem_a);
+    loader_a.api->ivory_cpu_reset(cpu_a, rom_img.entry_vma);
+
+    IvoryStatus st_a = loader_a.api->ivory_cpu_run(cpu_a, total_steps, 0U, false);
+    assert(st_a == IVORY_OK || st_a == IVORY_HALTED);
+    assert(cpu_a->instr_count == total_steps);
+
+    uint64_t    ref_instr = cpu_a->instr_count;
+    uint64_t    ref_cycle = cpu_a->cycle_count;
+    IvoryWord   ref_pc    = cpu_a->pc;
+    IvoryWord   ref_sp    = cpu_a->sp;
+    IvoryWord   ref_fp    = cpu_a->fp;
+    IvoryWord   ref_lp    = cpu_a->lp;
+    uint32_t    ref_cr    = cpu_a->cr.raw;
+    IvoryStatus ref_last  = cpu_a->last_status;
+    uint32_t    ref_us    = cpu_a->microsecond_clock;
+    uint64_t    ref_vram  = hash_vram_fnv1a(mem_a);
+
+    loader_a.api->ivory_mem_destroy(mem_a);
+    ivory_core_loader_close(&loader_a);
+    emu_aligned_free(cpu_a);
+    emu_aligned_free(mem_a);
+    emu_aligned_free(board_a);
+
+    /* Run B: Zen 4 AVX-512 + ASM hot loop for 5M -> live hot-reload -> 5M (10M total) */
+    set_snap_env_var("IVORY_ACCEL", "avx512");
+    IvoryCoreLoader loader_b;
+    memset(&loader_b, 0, sizeof(loader_b));
+    assert(ivory_core_loader_open(&loader_b, so_path, err, sizeof(err)) == IVORY_OK);
+
+    MerlinBoard *board_b = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem *mem_b = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu *cpu_b = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
+
+    loader_b.api->merlin_init(board_b, true);
+    board_b->nvram = initial_nvram;
+
+    assert(loader_b.api->ivory_mem_init(mem_b, 0U, board_b) == IVORY_OK);
+    assert(mem_b->dcache != NULL);
+    uint8_t run_b_tier = mem_b->dcache->accel_tier;
+    loader_b.api->ivory_boot_comm_init_xl1200(mem_b);
+    assert(ifep_install(&rom_img, mem_b) == IVORY_OK);
+    loader_b.api->ivory_cpu_init(cpu_b, mem_b);
+    loader_b.api->ivory_cpu_reset(cpu_b, rom_img.entry_vma);
+
+    /* First 5,000,000 instructions */
+    IvoryStatus st_b1 = loader_b.api->ivory_cpu_run(cpu_b, half_steps, 0U, false);
+    assert(st_b1 == IVORY_OK);
+    assert(cpu_b->instr_count == half_steps);
+
+    /* Mid-run live libivory_core hot-reload swap (must auto-flush dcache via core_cookie) */
+    assert(ivory_core_loader_reload(&loader_b, NULL, err, sizeof(err)) == IVORY_OK);
+    assert(loader_b.reload_count == 1U);
+
+    /* Second 5,000,000 instructions on freshly reloaded core */
+    IvoryStatus st_b2 = loader_b.api->ivory_cpu_run(cpu_b, half_steps, 0U, false);
+    assert(st_b2 == st_a);
+
+    /* Assert bit-exact parity across all architectural registers, clock & VRAM */
+    assert(cpu_b->instr_count       == ref_instr);
+    assert(cpu_b->cycle_count       == ref_cycle);
+    assert(cpu_b->pc.raw            == ref_pc.raw);
+    assert(cpu_b->sp.raw            == ref_sp.raw);
+    assert(cpu_b->fp.raw            == ref_fp.raw);
+    assert(cpu_b->lp.raw            == ref_lp.raw);
+    assert(cpu_b->cr.raw            == ref_cr);
+    assert(cpu_b->last_status       == ref_last);
+    assert(cpu_b->microsecond_clock == ref_us);
+    assert(hash_vram_fnv1a(mem_b)   == ref_vram);
+
+    loader_b.api->ivory_mem_destroy(mem_b);
+    ivory_core_loader_close(&loader_b);
+    emu_aligned_free(cpu_b);
+    emu_aligned_free(mem_b);
+    emu_aligned_free(board_b);
+    ifep_free(&rom_img);
+    set_snap_env_var("IVORY_ACCEL", had_env ? saved_env : NULL);
+
+    printf("PASS: test_zen4_asm_10m_lockstep_and_reload (tier=%u, 10M steps + mid-run reload exact)\n",
+           (unsigned)run_b_tier);
+}
+
+/* ========================================================================== *
  * MAIN                                                                       *
  * ========================================================================== */
 
@@ -936,6 +1110,9 @@ int main(void) {
 
     /* Test 8 manages its own open/reload/failure/close lifecycle */
     test_dlopen_hot_reload(so_path);
+
+    /* Test 9: 10M genuine fep330/rom.dump lockstep (portable vs avx512 ASM + mid-run reload) */
+    test_zen4_asm_10m_lockstep_and_reload(so_path);
 
     printf("ALL SNAPSHOT & HOT-RELOAD TESTS PASSED\n");
     return 0;
