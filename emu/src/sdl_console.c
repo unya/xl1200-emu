@@ -1503,6 +1503,13 @@ void sdl_console_poll_events(Xl1200Console *con) {
                     state->captured_buttons = (uint8_t)(con->mouse_buttons & 0x07U);
                     con->mouse_captured = true;
                     state->mouse_captured_local = true;
+                    if (state->overlay.handle_event != NULL) {
+                        SDL_Event up_ev = ev;
+                        up_ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
+                        up_ev.button.down = false;
+                        (void)state->overlay.handle_event(state->overlay.ctx, &up_ev,
+                                                          win_w, win_h, is_fullscreen);
+                    }
                     if (state->text_input_active) {
                         (void)SDL_StopTextInput(state->window);
                         state->text_input_active = false;

@@ -2320,26 +2320,36 @@ static bool ui_cb_take_screenshot(void *ctx, const char *path, bool include_pane
 static bool ui_cb_toggle_video_rec(void *ctx, const char *path_or_null, uint32_t fps,
                                    char *err_buf, size_t err_cap) {
     MainUiCtx *uctx = (MainUiCtx *)ctx;
-    if (!uctx || !uctx->dbg || !uctx->board || !uctx->mem || !uctx->cpu) {
+    if (!uctx || !uctx->dbg || !uctx->board || !uctx->mem) {
         ui_set_err(err_buf, err_cap, "runtime unavailable");
         return false;
     }
     ui_cb_lock_state(uctx);
     bool ok = true;
     if (uctx->dbg->video_rec.active) {
+        char old_path[512];
+        snprintf(old_path, sizeof(old_path), "%s", uctx->dbg->video_rec.path);
         video_rec_stop(&uctx->dbg->video_rec, &uctx->board->console, uctx->mem);
+        fprintf(stderr, "Video recording stopped: %s (%" PRIu64 " frames)\n",
+                old_path, uctx->dbg->video_rec.frames_written);
     } else {
         if (!path_or_null || path_or_null[0] == '\0') {
             ui_set_err(err_buf, err_cap, "recording output path required");
             ok = false;
         } else {
             uint32_t use_fps = (fps >= 1U && fps <= 60U) ? fps : 15U;
+            uint32_t clk_us = uctx->cpu ? uctx->cpu->microsecond_clock : 0U;
             IvoryStatus st = video_rec_start(&uctx->dbg->video_rec, path_or_null, use_fps,
-                                             &uctx->board->console, uctx->mem,
-                                             uctx->cpu->microsecond_clock);
+                                             &uctx->board->console, uctx->mem, clk_us);
             if (st != IVORY_OK) {
                 ui_set_err(err_buf, err_cap, debug_ctl_status_name(st));
                 ok = false;
+            } else {
+                fprintf(stderr, "Video recording started: %s (%ux%u @ %u fps)\n",
+                        path_or_null,
+                        (unsigned)uctx->dbg->video_rec.width,
+                        (unsigned)uctx->dbg->video_rec.height,
+                        (unsigned)uctx->dbg->video_rec.fps);
             }
         }
     }

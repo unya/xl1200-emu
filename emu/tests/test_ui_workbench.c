@@ -383,6 +383,64 @@ int main(void) {
     (void)emu_unlink_file(br_zip);
     printf("PASS: test_ui_workbench_save_bug_report\n");
 
+    /* 7b. Video Recording UI: open via View menu, close/reopen, select 30 FPS, start/stop .y4m. */
+    ui_click_at(&board->console, mem, 435.0f, 14.0f);  /* Open View dropdown */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.menubar_open);
+    ui_click_at(&board->console, mem, 450.0f, 177.0f); /* Click "Video Recording..." (5th item) */
+    sdl_console_present(&board->console, mem);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.menubar_open);
+    assert(st.video_rec_open);
+
+    /* Close via X (124 + 620 - 14 = 730, 84 + 14 = 98) and reopen via View menu. */
+    ui_click_at(&board->console, mem, 730.0f, 98.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.video_rec_open);
+    ui_click_at(&board->console, mem, 435.0f, 14.0f);
+    ui_click_at(&board->console, mem, 450.0f, 177.0f);
+    sdl_console_present(&board->console, mem);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.video_rec_open);
+
+    /* Select 30 FPS preset (x=470, y=191), type path without .y4m (x=360, y=160), Start! */
+    ui_click_at(&board->console, mem, 470.0f, 191.0f);
+    ui_click_at(&board->console, mem, 360.0f, 160.0f);
+    char vid_base[360];
+    char vid_y4m[384];
+    snprintf(vid_base, sizeof(vid_base), "%s/ivory_ui_test_rec_%u", tmp_dir, (unsigned)emu_pid());
+    snprintf(vid_y4m, sizeof(vid_y4m), "%s.y4m", vid_base);
+    push_text_input(vid_base);
+    sdl_console_poll_events(&board->console);
+    for (int f = 0; f < 4; f++) {
+        sdl_console_present(&board->console, mem);
+    }
+
+    ui_click_at(&board->console, mem, 242.0f, 256.0f); /* Click "Start Recording" */
+    assert(dbg.video_rec.active);
+    assert(dbg.video_rec.fps == 30U);
+    assert(dbg.video_rec.width == 1084U && dbg.video_rec.height == 840U);
+
+    /* Render another frame so the top-bar live "Stop REC mm:ss" indicator executes cleanly. */
+    sdl_console_present(&board->console, mem);
+    ui_click_at(&board->console, mem, 242.0f, 256.0f); /* Click "Stop Recording" */
+    assert(!dbg.video_rec.active);
+
+    FILE *vfp = fopen(vid_y4m, "rb");
+    assert(vfp != NULL);
+    char y4m_hdr[64] = "";
+    size_t vn = fread(y4m_hdr, 1U, sizeof(y4m_hdr) - 1U, vfp);
+    fclose(vfp);
+    y4m_hdr[vn] = '\0';
+    assert(strncmp(y4m_hdr, "YUV4MPEG2 W1084 H840 F30:1 ", 27U) == 0);
+    (void)emu_unlink_file(vid_y4m);
+
+    /* Close Video Recording window via X. */
+    ui_click_at(&board->console, mem, 730.0f, 98.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.video_rec_open);
+    printf("PASS: test_video_recording_ui (30fps auto-.y4m, live Stop REC bar)\n");
+
     /* 8. Fullscreen auto-hides top menu bar. */
     bool fs_want_text = true;
     ov.render(ov.ctx, NULL, 1084, 840, true, &fs_want_text);

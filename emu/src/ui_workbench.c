@@ -42,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ========================================================================== *
  * 1. Embedded Antialiased Proportional UI Font Atlases (Normal 15px / 18px)  *
@@ -140,6 +141,7 @@ typedef enum UiDialogPurpose {
     DLG_SAVE_SNAP,
     DLG_LOAD_SNAP,
     DLG_SAVE_SCREENSHOT,
+    DLG_BROWSE_VIDEO_REC,
     DLG_START_VIDEO_REC,
     DLG_SAVE_BUG_REPORT
 } UiDialogPurpose;
@@ -231,6 +233,8 @@ struct UiWorkbench {
     bool            reopen_net_serial;
     bool            win_debug;
     bool            reopen_debug;
+    bool            win_video_rec;
+    bool            reopen_video_rec;
     bool            win_repl;
     bool            reopen_repl;
 
@@ -288,6 +292,14 @@ struct UiWorkbench {
     char            buf_ckpt_interval[32];
     char            buf_bp_addr[32];
     char            buf_wp_addr[32];
+
+    /* Video Recording staging buffers */
+    char            buf_video_path[512];
+    char            buf_video_fps[16];
+    int             video_fps;
+
+    /* Overflow queue for long clipboard pastes / IME text (>31B microui input_text limit) */
+    char            pending_text[512];
 
     /* s7 REPL state */
     char            repl_log[UI_REPL_LOG_CAP];
@@ -659,6 +671,137 @@ static void ui_launch_bug_report_dialog(UiWorkbench *wb) {
     char def_name[128];
     ivory_bug_report_default_filename(def_name, sizeof(def_name));
     ui_launch_dialog_at(wb, DLG_SAVE_BUG_REPORT, 0U, true, k_zip_filters, 2, def_name);
+}
+
+static void ui_video_default_filename(char *out, size_t cap) {
+    if (!out || cap == 0U) {
+        return;
+    }
+    time_t now = time(NULL);
+    struct tm tm_utc;
+    memset(&tm_utc, 0, sizeof(tm_utc));
+#ifdef _WIN32
+    if (gmtime_s(&tm_utc, &now) != 0) {
+        snprintf(out, cap, "ivory-video.y4m");
+        return;
+    }
+#else
+    if (gmtime_r(&now, &tm_utc) == NULL) {
+        snprintf(out, cap, "ivory-video.y4m");
+        return;
+    }
+#endif
+    snprintf(out, cap, "ivory-video-%04d%02d%02d-%02d%02d%02d.y4m",
+             tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+             tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
+}
+
+static void ui_video_format_y4m_path(const char *in_path, char *out, size_t cap) {
+    if (!out || cap == 0U) {
+        return;
+    }
+    if (!in_path || in_path[0] == '\0') {
+        out[0] = '\0';
+        return;
+    }
+    if (str_ends_with_ci(in_path, ".y4m")) {
+        snprintf(out, cap, "%.*s", (int)(cap - 1U), in_path);
+    } else {
+        size_t max_base = (cap > 5U) ? (cap - 5U) : 0U;
+        snprintf(out, cap, "%.*s.y4m", (int)max_base, in_path);
+    }
+}
+
+static uint32_t ui_video_parse_fps(UiWorkbench *wb) {
+    uint32_t v = (wb->video_fps >= 1 && wb->video_fps <= 60) ? (uint32_t)wb->video_fps : 15U;
+    uint32_t parsed = 0U;
+    if (parse_u32_auto(wb->buf_video_fps, &parsed) && parsed > 0U) {
+        v = parsed;
+    }
+    if (v < 1U) {
+        v = 1U;
+    } else if (v > 60U) {
+        v = 60U;
+    }
+    wb->video_fps = (int)v;
+    snprintf(wb->buf_video_fps, sizeof(wb->buf_video_fps), "%u", (unsigned)v);
+    return v;
+}
+
+static void ui_launch_video_save_dialog(UiWorkbench *wb, bool start_immediately) {
+    char def_name[512];
+    if (wb->buf_video_path[0] != '\0') {
+        ui_video_format_y4m_path(wb->buf_video_path, def_name, sizeof(def_name));
+    } else {
+        ui_video_default_filename(def_name, sizeof(def_name));
+    }
+    ui_launch_dialog_at(wb, start_immediately ? DLG_START_VIDEO_REC : DLG_BROWSE_VIDEO_REC,
+                        0U, true, k_y4m_filters, 2, def_name);
+}
+
+static void ui_video_stop_recording(UiWorkbench *wb) {
+    if (!wb || !wb->host.dbg) {
+        return;
+    }
+    char err[256] = "";
+    uint64_t frames = 0U;
+    bool ok = true;
+    if (wb->host.toggle_video_rec) {
+        ok = wb->host.toggle_video_rec(wb->host.host_ctx, NULL, (uint32_t)wb->video_fps,
+                                       err, sizeof(err));
+        wb_lock(wb);
+        frames = wb->host.dbg->video_rec.frames_written;
+        wb_unlock(wb);
+    } else {
+        wb_lock(wb);
+        video_rec_stop(&wb->host.dbg->video_rec, wb->host.con, wb->host.mem);
+        frames = wb->host.dbg->video_rec.frames_written;
+        wb_unlock(wb);
+    }
+    if (ok) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Video recording stopped (%" PRIu64 " frames)", frames);
+        wb_set_status(wb, msg);
+    } else {
+        wb_set_status(wb, err[0] ? err : "Failed to stop video recording");
+    }
+}
+
+static void ui_video_start_recording(UiWorkbench *wb, const char *raw_path) {
+    if (!wb || !raw_path || raw_path[0] == '\0') {
+        return;
+    }
+    char y4m_path[512];
+    ui_video_format_y4m_path(raw_path, y4m_path, sizeof(y4m_path));
+    snprintf(wb->buf_video_path, sizeof(wb->buf_video_path), "%s", y4m_path);
+    uint32_t fps = ui_video_parse_fps(wb);
+
+    char err[256] = "";
+    bool ok = false;
+    if (wb->host.toggle_video_rec) {
+        ok = wb->host.toggle_video_rec(wb->host.host_ctx, y4m_path, fps, err, sizeof(err));
+    } else if (wb->host.dbg && wb->host.con && wb->host.mem) {
+        wb_lock(wb);
+        uint32_t clk_us = wb->host.cpu ? wb->host.cpu->microsecond_clock : 0U;
+        IvoryStatus st = video_rec_start(&wb->host.dbg->video_rec, y4m_path, fps,
+                                         wb->host.con, wb->host.mem, clk_us);
+        wb_unlock(wb);
+        ok = (st == IVORY_OK);
+        if (!ok) {
+            snprintf(err, sizeof(err), "%s", debug_ctl_status_name(st));
+        }
+    } else {
+        snprintf(err, sizeof(err), "Video recorder unavailable");
+    }
+
+    if (ok) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Recording: %.180s (%u fps)",
+                 path_basename(y4m_path), (unsigned)fps);
+        wb_set_status(wb, msg);
+    } else {
+        wb_set_status(wb, err[0] ? err : "Video rec start failed");
+    }
 }
 
 static void ui_attach_media_target(UiWorkbench *wb, uint8_t tid, ScsiDeviceKind kind,
@@ -1070,22 +1213,17 @@ static void ui_drain_dialog_result(UiWorkbench *wb) {
             wb_set_status(wb, (st == IVORY_OK) ? "Screenshot saved" : "Screenshot failed");
         }
         break;
+    case DLG_BROWSE_VIDEO_REC: {
+        char y4m_path[512];
+        ui_video_format_y4m_path(path, y4m_path, sizeof(y4m_path));
+        snprintf(wb->buf_video_path, sizeof(wb->buf_video_path), "%s", y4m_path);
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Video output: %.200s", path_basename(y4m_path));
+        wb_set_status(wb, msg);
+        break;
+    }
     case DLG_START_VIDEO_REC:
-        if (wb->host.toggle_video_rec) {
-            if (wb->host.toggle_video_rec(wb->host.host_ctx, path, 15U, err, sizeof(err))) {
-                wb_set_status(wb, "Video recording started");
-            } else {
-                wb_set_status(wb, err[0] ? err : "Video rec start failed");
-            }
-        } else if (wb->host.dbg && wb->host.con && wb->host.mem && wb->host.cpu) {
-            wb_lock(wb);
-            IvoryStatus st = video_rec_start(&wb->host.dbg->video_rec, path, 15U,
-                                             wb->host.con, wb->host.mem,
-                                             wb->host.cpu->microsecond_clock);
-            wb_unlock(wb);
-            wb_set_status(wb, (st == IVORY_OK) ? "Video recording started"
-                                               : "Video rec start failed");
-        }
+        ui_video_start_recording(wb, path);
         break;
     case DLG_SAVE_BUG_REPORT: {
         char zip_path[1040];
@@ -1343,11 +1481,28 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
         bool is_paused = wb->host.con ? wb->host.con->cpu_paused : false;
         bool is_unconf = wb->host.unconfigured ? *wb->host.unconfigured : false;
         bool is_off = wb_powered_off(wb);
+        bool rec_active = false;
+        uint32_t rec_fps = 15U;
+        uint64_t rec_frames = 0U;
+        if (wb->host.dbg) {
+            wb_lock(wb);
+            rec_active = wb->host.dbg->video_rec.active;
+            rec_fps = wb->host.dbg->video_rec.fps;
+            rec_frames = wb->host.dbg->video_rec.frames_written;
+            wb_unlock(wb);
+        }
         uint32_t km_id = wb->host.con ? sdl_console_get_keymap(wb->host.con) : 0U;
         const IvoryKeymapInfo *kinfo = ivory_keymap_info((IvoryKeymapId)km_id);
 
         char km_lbl[24];
         snprintf(km_lbl, sizeof(km_lbl), "KM:%s", (kinfo && kinfo->badge_tag) ? kinfo->badge_tag : "XL");
+
+        char rec_lbl[32] = "";
+        if (rec_active) {
+            uint64_t secs = (rec_fps > 0U) ? (rec_frames / (uint64_t)rec_fps) : 0U;
+            snprintf(rec_lbl, sizeof(rec_lbl), "Stop REC %02u:%02u",
+                     (unsigned)(secs / 60U), (unsigned)(secs % 60U));
+        }
 
         const char *pwr_lbl = is_off ? "Power On" : is_paused ? "Resume" : "Pause";
         const char *hint = is_unconf ? "Setup Machine to Boot"
@@ -1372,26 +1527,40 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
 
         int left_w = x_view + w_view + 4;
         int stop_w = (active_tasks > 0U) ? ui_btn_w(ctx, "| Stop Task", 96) : 0;
+        int rec_w  = rec_active ? ui_btn_w(ctx, rec_lbl, 118) : 0;
         int bug_w = ui_btn_w(ctx, "Bug Dump", 82);
         int pause_w = ui_btn_w(ctx, "Power On", 84);
         int km_w = ui_btn_w(ctx, km_lbl, 68);
         int hint_w = ui_text_width(ctx->style->font, "Click screen to capture", -1) + 12;
-        int right_w = stop_w + (stop_w ? 4 : 0) + bug_w + 4 + pause_w + 4 + km_w + 4 + hint_w + 8;
+        int right_w = stop_w + (stop_w ? 4 : 0) +
+                      rec_w  + (rec_w  ? 4 : 0) +
+                      bug_w + 4 + pause_w + 4 + km_w + 4 + hint_w + 8;
         int spacer_w = out_w - left_w - right_w;
         if (spacer_w < 8) {
             spacer_w = 8;
         }
 
         int bar_row_h = XL1200_TOP_MENUBAR_HEIGHT - 6;
+        int widths[13];
+        int n_cols = 0;
+        widths[n_cols++] = w_mach;
+        widths[n_cols++] = w_med;
+        widths[n_cols++] = w_net;
+        widths[n_cols++] = w_act;
+        widths[n_cols++] = w_dbg;
+        widths[n_cols++] = w_view;
+        widths[n_cols++] = spacer_w;
         if (active_tasks > 0U) {
-            int widths[12] = { w_mach, w_med, w_net, w_act, w_dbg, w_view,
-                               spacer_w, stop_w, bug_w, pause_w, km_w, hint_w };
-            mu_layout_row(ctx, 12, widths, bar_row_h);
-        } else {
-            int widths[11] = { w_mach, w_med, w_net, w_act, w_dbg, w_view,
-                               spacer_w, bug_w, pause_w, km_w, hint_w };
-            mu_layout_row(ctx, 11, widths, bar_row_h);
+            widths[n_cols++] = stop_w;
         }
+        if (rec_active) {
+            widths[n_cols++] = rec_w;
+        }
+        widths[n_cols++] = bug_w;
+        widths[n_cols++] = pause_w;
+        widths[n_cols++] = km_w;
+        widths[n_cols++] = hint_w;
+        mu_layout_row(ctx, n_cols, widths, bar_row_h);
 
         if (mu_button(ctx, "Machine")) {
             wb->open_menu = (wb->open_menu == TOP_MENU_MACHINE) ? TOP_MENU_NONE : TOP_MENU_MACHINE;
@@ -1430,6 +1599,22 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
                 emu_script_cancel_all_tasks(sc);
                 wb_set_status(wb, "Cancelled s7 tasks");
             }
+        }
+
+        if (rec_active) {
+            mu_Color old_btn = ctx->style->colors[MU_COLOR_BUTTON];
+            mu_Color old_hov = ctx->style->colors[MU_COLOR_BUTTONHOVER];
+            mu_Color old_foc = ctx->style->colors[MU_COLOR_BUTTONFOCUS];
+            ctx->style->colors[MU_COLOR_BUTTON]      = mu_color(168, 38, 44, 255);
+            ctx->style->colors[MU_COLOR_BUTTONHOVER] = mu_color(196, 52, 58, 255);
+            ctx->style->colors[MU_COLOR_BUTTONFOCUS] = mu_color(214, 68, 74, 255);
+            if (mu_button(ctx, rec_lbl)) {
+                wb->open_menu = TOP_MENU_NONE;
+                ui_video_stop_recording(wb);
+            }
+            ctx->style->colors[MU_COLOR_BUTTON]      = old_btn;
+            ctx->style->colors[MU_COLOR_BUTTONHOVER] = old_hov;
+            ctx->style->colors[MU_COLOR_BUTTONFOCUS] = old_foc;
         }
 
         if (mu_button(ctx, "Bug Dump")) {
@@ -1517,8 +1702,8 @@ static int ui_dropdown_item_count(const UiWorkbench *wb) {
         size_t n_act = sc ? emu_script_action_count(sc) : 0U;
         return (int)((n_act > 0U ? n_act : 1U) + 2U);
     }
-    case TOP_MENU_DEBUG:   return 7;
-    case TOP_MENU_VIEW:    return 5;
+    case TOP_MENU_DEBUG:   return 8;
+    case TOP_MENU_VIEW:    return 6;
     case TOP_MENU_KEYMAP:  return (int)IVORY_KEYMAP_COUNT;
     default:               return 1;
     }
@@ -1726,6 +1911,10 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 ui_launch_dialog(wb, DLG_SAVE_SCREENSHOT, 0U, true, k_img_filters, 2);
                 wb->open_menu = TOP_MENU_NONE;
             }
+            if (mu_button_ex(ctx, "Video Recording...", 0, 0)) {
+                ui_open_window(&wb->win_video_rec, &wb->reopen_video_rec);
+                wb->open_menu = TOP_MENU_NONE;
+            }
             if (mu_button_ex(ctx, "Save Bug Dump (.zip)...", 0, 0)) {
                 ui_launch_bug_report_dialog(wb);
                 wb->open_menu = TOP_MENU_NONE;
@@ -1769,6 +1958,10 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 wb->large_font = !wb->large_font;
                 ui_apply_dark_theme(wb);
                 wb_set_status(wb, wb->large_font ? "UI Font: Large (18px)" : "UI Font: Normal (15px)");
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Video Recording...", 0, 0)) {
+                ui_open_window(&wb->win_video_rec, &wb->reopen_video_rec);
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, "Keyboard Mapping...", 0, 0)) {
@@ -2319,7 +2512,7 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
                                                                          : "Unknown";
                 char summary[256];
                 snprintf(summary, sizeof(summary),
-                         "%s: %s | %" PRIu64 " pages (%ux%ux%u) | fep_dpn=%u | %zu files",
+                         "%.100s: %s | %" PRIu64 " pages (%ux%ux%u) | fep_dpn=%u | %zu files",
                          path_basename(wb->probe_path), fmt, pi->total_pages,
                          (unsigned)pi->cylinders, (unsigned)pi->heads,
                          (unsigned)pi->pages_per_track, (unsigned)pi->fep_dpn,
@@ -2560,19 +2753,11 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
         }
         mu_layout_row(ctx, 3, (int[]){ 220, 220, -1 }, rh_btn);
         bool rec_active = (wb->host.dbg) ? wb->host.dbg->video_rec.active : false;
-        if (mu_button(ctx, rec_active ? "Stop .y4m Rec" : "Rec .y4m...")) {
+        if (mu_button(ctx, rec_active ? "Stop .y4m Rec" : "Video Recording...")) {
             if (rec_active) {
-                char err[256] = "";
-                if (wb->host.toggle_video_rec) {
-                    (void)wb->host.toggle_video_rec(wb->host.host_ctx, NULL, 15U, err, sizeof(err));
-                } else if (wb->host.dbg) {
-                    wb_lock(wb);
-                    video_rec_stop(&wb->host.dbg->video_rec, wb->host.con, wb->host.mem);
-                    wb_unlock(wb);
-                }
-                wb_set_status(wb, "Video recording stopped");
+                ui_video_stop_recording(wb);
             } else {
-                ui_launch_dialog(wb, DLG_START_VIDEO_REC, 0U, true, k_y4m_filters, 2);
+                ui_open_window(&wb->win_video_rec, &wb->reopen_video_rec);
             }
         }
         if (mu_button(ctx, "Screenshot...")) {
@@ -2730,6 +2915,172 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
     }
 }
 
+static void ui_draw_video_rec_window(UiWorkbench *wb) {
+    if (!wb->win_video_rec) {
+        return;
+    }
+    mu_Context *ctx = &wb->mu;
+    const int rh_lbl = wb->large_font ? 25 : 22;
+    const int rh_inp = wb->large_font ? 28 : 25;
+    const int rh_btn = wb->large_font ? 34 : 30;
+    const mu_Rect def_rect = mu_rect(124, 84, 620, 352);
+    ui_prepare_window_open(wb, &wb->reopen_video_rec, "Video Recording", def_rect);
+
+    if (mu_begin_window(ctx, "Video Recording", def_rect)) {
+        bool rec_active = false;
+        uint32_t rec_fps = 15U;
+        uint32_t rec_w = 0U, rec_h = 0U;
+        uint64_t rec_frames = 0U;
+        char rec_path[512] = "";
+        bool trim = wb->host.con ? wb->host.con->overscan_trim : true;
+        bool bezel = wb->host.con ? wb->host.con->status_bar_enabled : true;
+
+        wb_lock(wb);
+        if (wb->host.con) {
+            trim = wb->host.con->overscan_trim;
+            bezel = wb->host.con->status_bar_enabled;
+        }
+        if (wb->host.dbg) {
+            rec_active = wb->host.dbg->video_rec.active;
+            rec_fps = wb->host.dbg->video_rec.fps;
+            rec_w = wb->host.dbg->video_rec.width;
+            rec_h = wb->host.dbg->video_rec.height;
+            rec_frames = wb->host.dbg->video_rec.frames_written;
+            snprintf(rec_path, sizeof(rec_path), "%s", wb->host.dbg->video_rec.path);
+        }
+        wb_unlock(wb);
+
+        uint32_t cap_w = trim ? 1084U : 1152U;
+        uint32_t cap_h = (trim ? 812U : 896U) + (bezel ? (uint32_t)XL1200_STATUS_BAR_HEIGHT : 0U);
+        cap_w &= ~1U;
+        cap_h &= ~1U;
+
+        /* Row 1: Live Status & Telemetry */
+        char status_line[256];
+        if (rec_active) {
+            uint64_t secs = (rec_fps > 0U) ? (rec_frames / (uint64_t)rec_fps) : 0U;
+            snprintf(status_line, sizeof(status_line),
+                     "RECORDING: %.96s  |  %ux%u @ %u fps  |  %" PRIu64 " frames (%02u:%02u)",
+                     path_basename(rec_path), (unsigned)rec_w, (unsigned)rec_h,
+                     (unsigned)rec_fps, rec_frames,
+                     (unsigned)(secs / 60U), (unsigned)(secs % 60U));
+        } else {
+            snprintf(status_line, sizeof(status_line),
+                     "IDLE  |  Capture: %ux%u (YUV4MPEG2 .y4m)  |  Target FPS: %d",
+                     (unsigned)cap_w, (unsigned)cap_h, wb->video_fps);
+        }
+        mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+        mu_label(ctx, status_line);
+
+        /* Row 2: Output File (.y4m) + Browse */
+        mu_layout_row(ctx, 3, (int[]){ 118, -104, -1 }, rh_inp);
+        mu_label(ctx, "Output (.y4m):");
+        mu_textbox(ctx, wb->buf_video_path, (int)sizeof(wb->buf_video_path));
+        if (mu_button(ctx, "Browse...") && !rec_active) {
+            ui_launch_video_save_dialog(wb, false);
+        }
+
+        /* Row 3: Frame Rate Presets + Custom FPS */
+        static const int k_fps_presets[5] = { 10, 15, 24, 30, 60 };
+        mu_layout_row(ctx, 7, (int[]){ 118, 56, 56, 56, 56, 56, -1 }, rh_inp);
+        mu_label(ctx, "Frame Rate:");
+        for (int i = 0; i < 5; i++) {
+            char flbl[16];
+            snprintf(flbl, sizeof(flbl), "%d", k_fps_presets[i]);
+            bool sel = (wb->video_fps == k_fps_presets[i]);
+            mu_Color old_btn = ctx->style->colors[MU_COLOR_BUTTON];
+            if (sel) {
+                ctx->style->colors[MU_COLOR_BUTTON] = ctx->style->colors[MU_COLOR_BUTTONFOCUS];
+            }
+            if (mu_button(ctx, flbl) && !rec_active) {
+                wb->video_fps = k_fps_presets[i];
+                snprintf(wb->buf_video_fps, sizeof(wb->buf_video_fps), "%d", wb->video_fps);
+            }
+            ctx->style->colors[MU_COLOR_BUTTON] = old_btn;
+        }
+        mu_textbox(ctx, wb->buf_video_fps, (int)sizeof(wb->buf_video_fps));
+
+        /* Row 4: Capture Geometry Options */
+        if (rec_active) {
+            char lock_line[160];
+            snprintf(lock_line, sizeof(lock_line),
+                     "Geometry locked while recording (%ux%u, %s, %s)",
+                     (unsigned)rec_w, (unsigned)rec_h,
+                     trim ? "overscan trimmed" : "full 1152x896",
+                     bezel ? "LED bezel included" : "VRAM only");
+            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);
+            mu_label(ctx, lock_line);
+        } else {
+            int chk_trim = trim ? 1 : 0;
+            int chk_bezel = bezel ? 1 : 0;
+            mu_layout_row(ctx, 2, (int[]){ 280, -1 }, rh_inp);
+            if (mu_checkbox(ctx, "Trim Overscan Border", &chk_trim) && wb->host.con) {
+                wb_lock(wb);
+                wb->host.con->overscan_trim = (chk_trim != 0);
+                __atomic_store_n(&wb->host.con->vram_dirty, true, __ATOMIC_RELEASE);
+                wb_unlock(wb);
+            }
+            if (mu_checkbox(ctx, "Include Status LED Bezel", &chk_bezel) && wb->host.con) {
+                wb_lock(wb);
+                wb->host.con->status_bar_enabled = (chk_bezel != 0);
+                __atomic_store_n(&wb->host.con->vram_dirty, true, __ATOMIC_RELEASE);
+                wb_unlock(wb);
+            }
+        }
+
+        /* Row 5: Start / Stop Primary Controls */
+        mu_layout_row(ctx, 2, (int[]){ 220, -1 }, rh_btn);
+        {
+            mu_Color old_btn = ctx->style->colors[MU_COLOR_BUTTON];
+            mu_Color old_hov = ctx->style->colors[MU_COLOR_BUTTONHOVER];
+            mu_Color old_foc = ctx->style->colors[MU_COLOR_BUTTONFOCUS];
+            if (rec_active) {
+                ctx->style->colors[MU_COLOR_BUTTON]      = mu_color(168, 38, 44, 255);
+                ctx->style->colors[MU_COLOR_BUTTONHOVER] = mu_color(196, 52, 58, 255);
+                ctx->style->colors[MU_COLOR_BUTTONFOCUS] = mu_color(214, 68, 74, 255);
+                if (mu_button(ctx, "Stop Recording")) {
+                    ui_video_stop_recording(wb);
+                }
+            } else {
+                ctx->style->colors[MU_COLOR_BUTTON]      = mu_color(38, 126, 72, 255);
+                ctx->style->colors[MU_COLOR_BUTTONHOVER] = mu_color(48, 152, 88, 255);
+                ctx->style->colors[MU_COLOR_BUTTONFOCUS] = mu_color(60, 174, 102, 255);
+                if (mu_button(ctx, "Start Recording")) {
+                    if (wb->buf_video_path[0] != '\0') {
+                        ui_video_start_recording(wb, wb->buf_video_path);
+                    } else {
+                        ui_launch_video_save_dialog(wb, true);
+                    }
+                }
+            }
+            ctx->style->colors[MU_COLOR_BUTTON]      = old_btn;
+            ctx->style->colors[MU_COLOR_BUTTONHOVER] = old_hov;
+            ctx->style->colors[MU_COLOR_BUTTONFOCUS] = old_foc;
+        }
+        if (rec_active) {
+            char prog_line[128];
+            uint64_t secs = (rec_fps > 0U) ? (rec_frames / (uint64_t)rec_fps) : 0U;
+            snprintf(prog_line, sizeof(prog_line),
+                     "Async encoder active: %" PRIu64 " frames (%02u:%02u)",
+                     rec_frames, (unsigned)(secs / 60U), (unsigned)(secs % 60U));
+            mu_label(ctx, prog_line);
+        } else {
+            if (mu_button(ctx, "Save As & Start...")) {
+                ui_launch_video_save_dialog(wb, true);
+            }
+        }
+
+        /* Row 6-7: FFmpeg Conversion Hint */
+        mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+        mu_label(ctx, "Tip: Convert YUV4MPEG2 (.y4m) to MP4 with ffmpeg:");
+        mu_label(ctx, "  ffmpeg -i <file>.y4m -c:v libx264 -pix_fmt yuv420p out.mp4");
+
+        mu_end_window(ctx);
+    } else {
+        wb->win_video_rec = false;
+    }
+}
+
 static void ui_eval_repl_input(UiWorkbench *wb) {
     if (!wb || wb->repl_input[0] == '\0') {
         return;
@@ -2848,6 +3199,70 @@ static bool format_hotkey_string(const SDL_KeyboardEvent *kev, char *out, size_t
     return true;
 }
 
+static void ui_queue_text_input(UiWorkbench *wb, const char *text) {
+    if (!wb || !text || text[0] == '\0') {
+        return;
+    }
+    size_t cap = sizeof(wb->mu.input_text);
+    size_t cur = strlen(wb->mu.input_text);
+    size_t room = (cur + 1U < cap) ? (cap - 1U - cur) : 0U;
+    size_t len = strlen(text);
+
+    /* If nothing is queued yet, push the leading slice immediately into mu.input_text. */
+    size_t offset = 0U;
+    if (wb->pending_text[0] == '\0' && room > 0U) {
+        size_t take = (len < room) ? len : room;
+        char chunk[32];
+        if (take >= sizeof(chunk)) {
+            take = sizeof(chunk) - 1U;
+        }
+        memcpy(chunk, text, take);
+        chunk[take] = '\0';
+        mu_input_text(&wb->mu, chunk);
+        offset = take;
+    }
+    if (offset < len) {
+        size_t plen = strlen(wb->pending_text);
+        size_t proom = (plen + 1U < sizeof(wb->pending_text))
+                           ? (sizeof(wb->pending_text) - 1U - plen)
+                           : 0U;
+        size_t add = len - offset;
+        if (add > proom) {
+            add = proom;
+        }
+        if (add > 0U) {
+            memcpy(wb->pending_text + plen, text + offset, add);
+            wb->pending_text[plen + add] = '\0';
+        }
+    }
+}
+
+static void ui_drain_pending_text(UiWorkbench *wb) {
+    if (!wb || wb->pending_text[0] == '\0') {
+        return;
+    }
+    if (wb->mu.focus == 0) {
+        wb->pending_text[0] = '\0';
+        return;
+    }
+    size_t cap = sizeof(wb->mu.input_text);
+    size_t cur = strlen(wb->mu.input_text);
+    size_t room = (cur + 1U < cap) ? (cap - 1U - cur) : 0U;
+    if (room == 0U) {
+        return;
+    }
+    size_t plen = strlen(wb->pending_text);
+    size_t take = (plen < room) ? plen : room;
+    char chunk[32];
+    if (take >= sizeof(chunk)) {
+        take = sizeof(chunk) - 1U;
+    }
+    memcpy(chunk, wb->pending_text, take);
+    chunk[take] = '\0';
+    mu_input_text(&wb->mu, chunk);
+    memmove(wb->pending_text, wb->pending_text + take, plen - take + 1U);
+}
+
 static bool ui_point_over_container(const mu_Context *ctx, int x, int y) {
     for (int i = 0; i < ctx->root_list.idx; i++) {
         const mu_Container *c = ctx->root_list.items[i];
@@ -2935,7 +3350,7 @@ static bool ui_overlay_handle_event(void *vctx, const void *sdl_event,
 
     case SDL_EVENT_TEXT_INPUT:
         if (wb->mu.focus != 0) {
-            mu_input_text(&wb->mu, ev->text.text);
+            ui_queue_text_input(wb, ev->text.text);
             return true;
         }
         return false;
@@ -2956,7 +3371,7 @@ static bool ui_overlay_handle_event(void *vctx, const void *sdl_event,
                 (ev->key.mod & SDL_KMOD_CTRL) != 0U) {
                 char *clip = SDL_GetClipboardText();
                 if (clip) {
-                    mu_input_text(&wb->mu, clip);
+                    ui_queue_text_input(wb, clip);
                     SDL_free(clip);
                 }
                 return true;
@@ -3067,6 +3482,7 @@ static void ui_overlay_render(void *vctx, void *sdl_renderer,
 
     /* Drain any completed native SDL3 file dialog results on Main Thread */
     ui_drain_dialog_result(wb);
+    ui_drain_pending_text(wb);
 
     if (is_fullscreen) {
         wb->open_menu = TOP_MENU_NONE;
@@ -3081,6 +3497,7 @@ static void ui_overlay_render(void *vctx, void *sdl_renderer,
     ui_draw_media_manager(wb);
     ui_draw_net_serial(wb);
     ui_draw_debug_window(wb);
+    ui_draw_video_rec_window(wb);
     ui_draw_repl_window(wb);
     mu_end(&wb->mu);
 
@@ -3144,6 +3561,8 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
     wb->setup_ram_mw = 8;
     snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "256");
     snprintf(wb->buf_ckpt_interval, sizeof(wb->buf_ckpt_interval), "0");
+    wb->video_fps = 15;
+    snprintf(wb->buf_video_fps, sizeof(wb->buf_video_fps), "15");
     wb->chk_attach_t0 = 1;
 
     mu_init(&wb->mu);
@@ -3260,6 +3679,7 @@ void ui_workbench_get_state_for_test(const UiWorkbench *wb,
     out->media_manager_open = wb->win_media_manager;
     out->net_serial_open = wb->win_net_serial;
     out->debug_open = wb->win_debug;
+    out->video_rec_open = wb->win_video_rec;
     out->repl_open = wb->win_repl;
     out->want_text_input = wb->last_want_text_input;
     out->hover_any = wb->last_hover_any;

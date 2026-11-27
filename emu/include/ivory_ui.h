@@ -107,6 +107,7 @@ typedef struct UiWorkbenchTestState {
     bool media_manager_open;
     bool net_serial_open;
     bool debug_open;
+    bool video_rec_open;
     bool repl_open;
     bool want_text_input;
     bool hover_any;
