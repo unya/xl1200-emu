@@ -1,6 +1,11 @@
 # XL1200 VME Paravirtual Board (`IVPV`) & Genera 8.3 Integration Plan
 
-> **Status: Future / Proposed Design Plan** — Not yet implemented. See [`docs/emulator/README.md`](emulator/README.md) and [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the currently implemented C11 XL1200 emulator.
+> **Status: Future / Proposed Design Plan (Tier 1.5 Idle Yield → Tier 2 Full PV)** — Not yet implemented. Built on the shared Merlin-II VMEbus & VIC068 bridge in [`docs/vme-bus-plan.md`](vme-bus-plan.md) (coexisting cleanly with [`docs/color-graphics-plan.md`](color-graphics-plan.md)). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/README.md`](emulator/README.md) for the currently implemented C11 XL1200 emulator.
+>
+> **Staged Delivery & Scope Alignment**:
+> - **Tier 1.5 (Early Standalone Milestone — Wave 1B)**: Implement the **1-register `IVPV` Idle Yield Device (`PV_REG_IDLE_YIELD`)** immediately on top of `vme_bus.c` for ~0% idle host CPU *before* full mouse/RPC/`HOST:` work begins.
+> - **Tier 2 (Full `IVPV`)**: Seamless uncaptured mouse, bidirectional Solstice/UX-style RPC + **External RPC Sidecar Proxy** (Section 3.4b below, allowing external host programs to attach custom RPC modules or invoke guest RPCs), zero-copy `HOST:` filesystem, and clipboard.
+> - **Tier 3 (Lowest Priority — Decoupled Card `IVFB`)**: Linear VME Color Framebuffers (`0x1400_0000`, `screen_id = 1..4`) are decoupled into a **separate optional VME card (`IVFB`)** registered independently on `vme_bus.c` rather than bundled into `IVPV`.
 
 **Scope:** C11 `ivory-xl1200` (`emu/`) + Genera 8.3 SCT System (`emulator-pv`)
 
@@ -271,9 +276,19 @@ All words are standard 40-bit Ivory `DTP-FIXNUM`s in wired RAM (host accesses `m
    - `CompileAndLoadHostFile(host_pathname_string) -> (ok_p warnings_string)`
    - `SaveIncrementalWorld(ilod_name) -> ok_p`
 
+#### 3.4b External RPC Bridge / Sidecar Proxy (Beyond the Emulator)
+To allow external host programs (Python/Common Lisp/Rust/C tooling, IDE plugins, custom UIs, external service daemons, or AI assistants) to interact directly with Genera over the low-latency `IVPV` RPC bus **without modifying `ivory-xl1200` C code**:
+- **Local IPC Transport (`--pv-rpc-listen <addr>` / `:pv-rpc-listen`)**: Reuses [`emu/include/emu_ipc.h`](../emu/include/emu_ipc.h) to expose a framed binary/JSON-RPC proxy over `AF_UNIX` (Linux/Unix), Win32 Named Pipe (`\\.\pipe\ivory-pv-rpc-<pid>`), or opt-in localhost TCP (`127.0.0.1:<port>`).
+- **Two-Way Extensibility**:
+  1. **External Guest $\to$ Host Modules**: An attached external process sends `REGISTER_MODULE(module_id, name)` (for custom module IDs outside built-in `#x50560001`/`#x50560002`, e.g., `#x50561000..#x5056FFFF`). When Genera invokes a procedure on that module ID, `pv_rpc_host.c` forwards the little-endian RPC call packet to the registered sidecar client and relays its reply back into `h2g_reply_queue` + `PV_IRQ_RPC_RX`.
+  2. **External Host $\to$ Guest Calls**: Attached clients can invoke `PV-GUEST-CONTROL` (or any guest-registered RPC server module) asynchronously through `h2g_call_queue` and receive typed replies without going through text-only `debug_ctl` line parsing.
+- **Safety**: Disabled by default unless `--pv-rpc-listen` is passed; disconnects cleanly on sidecar exit by returning an RPC `MODULE_UNAVAILABLE` error to any in-flight guest call so Genera never hangs.
+
 ---
 
-### 3.5 Future Multi-Head Linear VME Color Framebuffers (`screen_id = 1..4`)
+### 3.5 Separate Optional VME Linear Color Card (`IVFB`, `screen_id = 1..4` — Lower Priority)
+
+> **Decoupled Card Design**: Linear color heads are modeled as a **separate optional VME card (`VME_CARD_IVFB`)** registered at VME A32 `0x1400_0000..0x15FF_FFFF` (`PMA 0xC500_0000..0xC57F_FFFF`) on the shared [`docs/vme-bus-plan.md`](vme-bus-plan.md) bus rather than required inside `IVPV`. This keeps `IVPV` minimal and lower-risk while allowing `IVFB` to be added independently later if desired.
 
 #### Capacity Analysis on Physical XL1200 Architecture
 - Physical XL1200 has a **7-slot VME chassis** (Slot 1 = Merlin-II Ivory CPU, Slot 2 = Merlin I/O, leaving **5 free VME slots**—1 for `IVPV` + up to **4 simultaneous Color Framebuffer Heads**).

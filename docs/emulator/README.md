@@ -65,6 +65,7 @@ flowchart TD
 - **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 console & LED strip, `microui` workbench windows & file dialogs, `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC, COW checkpoints, time-travel rewind/replay, and sparse `.snap` persistence.
 
 ### Related Repository References
+- **[Engineering Roadmap](../ROADMAP.md)** — Master priority-ordered index of completed and proposed next-phase plans (`debugger-profiler-plan.md`, `audio-plan.md`, `networking-chaosnet-plan.md`, `memory-expansion-plan.md`, `vme-bus-plan.md`, `genera-pv.md`, `color-graphics-plan.md`, `platforms-and-ci-plan.md`).
 - **[Developer Guide](../DEVELOPER_GUIDE.md)** — Master hardware/Genera bringup reference and reverse-engineering invariants.
 - **[Hardware Reference](../hardware-reference/README.md)** — Clean-room hardware specification (`01` through `06` + `ivory_hw.h`).
 - **[Keyboard Reference](../KEYBOARD_REFERENCE.md)** — Symbolics SLB scancodes and host keymap profiles.
@@ -105,7 +106,8 @@ flowchart TD
 | [fep_convert.c](../../emu/src/fep_convert.c) | Dual-use IFEP/EPROM toolkit (`fep_convert_lib.o` + standalone `ivory-fep-convert` CLI): unpack, inspect, create |
 | [sdl_console.c](../../emu/src/sdl_console.c) | SDL3 window/renderer, VRAM overscan crop (`:trim` / `:full`), passive LED bezel, mouse capture, async `.y4m` recorder |
 | [keymap.c](../../emu/src/keymap.c) | Multi-profile host-to-Symbolics SLB translator (`9` built-in keyboard profiles, oneshot ASCII modifiers) |
-| [ui_workbench.c](../../emu/src/ui_workbench.c) | `microui` top menu bar (`22 px`), 5 floating workbench windows, SDL3 native file dialogs, focus/capture arbitration |
+| [ui_workbench.c](../../emu/src/ui_workbench.c) | `microui` top menu bar (`28 px`), 6 floating workbench windows (incl. `Video Recording`), SDL3 native file dialogs, focus/capture arbitration |
+| [bug_report.c](../../emu/src/bug_report.c) | Clean-room PKZIP + RFC 1951 DEFLATE single-button beta-tester diagnostic archiver (`Bug Dump`) |
 | [emu_script.c](../../emu/src/emu_script.c) | Embedded `s7` Scheme runtime: `(define-machine ...)` parser, surgical config saver, `(define-action ...)`, `call/cc` scheduler |
 | [debug_ctl.c](../../emu/src/debug_ctl.c) | Line-oriented debug/puppet protocol (`AF_UNIX` / Named Pipe / TCP / `--puppet`), breakpoints, profiler, screenshot dump |
 | [emu_ipc.c](../../emu/src/emu_ipc.c) | Portable non-blocking local socket / Win32 Named Pipe (`CreateNamedPipeA`) / dual-stack TCP server |
@@ -125,7 +127,8 @@ flowchart TD
 | [ivory_keymap.h](../../emu/include/ivory_keymap.h) | `IvoryKeymapId` enum (`IVORY_KEYMAP_COUNT = 9`), `IvoryKeymapInfo`, SLB key event emitter types |
 | [ivory_serial_host.h](../../emu/include/ivory_serial_host.h) | `Xl1200SerialHost` backend configuration and polling API |
 | [ivory_script.h](../../emu/include/ivory_script.h) | `EmuMachineConfig`, `EmuScriptAction`, `EmuScriptHost`, and `emu_script_*` lifecycle/API |
-| [ivory_ui.h](../../emu/include/ivory_ui.h) | `XL1200_TOP_MENUBAR_HEIGHT` (`22`), `Xl1200UiOverlay` hook struct, `UiWorkbenchHost`, `UiWorkbenchTestState` |
+| [ivory_ui.h](../../emu/include/ivory_ui.h) | `XL1200_TOP_MENUBAR_HEIGHT` (`28`), `Xl1200UiOverlay` hook struct, `UiWorkbenchHost`, `UiWorkbenchTestState` |
+| [ivory_bug_report.h](../../emu/include/ivory_bug_report.h) | `IvoryBugReportParams`, `ivory_bug_report_default_filename()`, `ivory_bug_report_save_zip()` |
 | [ivory_snapshot.h](../../emu/include/ivory_snapshot.h) | `IVORY_SNAP_MAGIC` (`"IVRY"`), `IvoryInputEvent`, `IvoryCheckpoint`, `IvoryCheckpointStore` |
 | [emu_os.h](../../emu/include/emu_os.h) | Cross-platform mutex, condvar, thread, monotonic ns timer, aligned alloc, mlock, `dlopen`/`LoadLibraryA` helpers |
 | [emu_io.h](../../emu/include/emu_io.h) | Portable 64-bit `fopen`/`fseek64`/`ftell64`/`ftruncate64`, `pread`/`pwrite` (`OVERLAPPED` on Win32), atomic replace |
@@ -185,9 +188,9 @@ nix develop .#mingw --command make -C emu test-e2e-win TARGET_OS=windows
 ### Unit & End-to-End Test Matrix (ROM-Optional)
 | Command | Scope | ROM Behavior |
 | :--- | :--- | :--- |
-| `make -C emu test` | Runs all 14 C unit/integration test binaries (`test_loader`, `test_mem`, `test_cpu_core`, `test_isa_ops`, `test_merlin`, `test_eth`, `test_console`, `test_keymap`, `test_fep_convert`, `test_debug_ctl`, `test_snapshot_reload`, `test_s7_config`, `test_serial_host`, `test_ui_workbench`) | Exit code `77` is counted as `SKIP` ([test_rom_fixture.h](../../emu/tests/test_rom_fixture.h)) |
+| `make -C emu test` | Runs all 15 C unit/integration test binaries (`test_loader`, `test_mem`, `test_cpu_core`, `test_isa_ops`, `test_merlin`, `test_eth`, `test_console`, `test_keymap`, `test_fep_convert`, `test_debug_ctl`, `test_bug_report`, `test_snapshot_reload`, `test_s7_config`, `test_serial_host`, `test_ui_workbench`) | Exit code `77` is counted as `SKIP` ([test_rom_fixture.h](../../emu/tests/test_rom_fixture.h)) |
 | `make -C emu test-e2e` | Runs `tests/test_e2e_puppet.sh` and portable `tests/e2e_suite.scm` (headless + GUI `--eval`/`--script`, live `AF_UNIX` + TCP IPC, `.snap`, FEP tools) | Reports `[SKIP]` and exits `0` when ROM dumps are absent |
-| `make -C emu test-win TARGET_OS=windows` | Runs all 14 `.exe` unit tests under Wine (`WINEDEBUG=-all`) | Exit code `77` counted as `SKIP` |
+| `make -C emu test-win TARGET_OS=windows` | Runs all 15 `.exe` unit tests under Wine (`WINEDEBUG=-all`) | Exit code `77` counted as `SKIP` |
 | `make -C emu test-e2e-win TARGET_OS=windows` | Runs `tests/e2e_suite.scm` under Wine against `build-win/ivory-xl1200.exe` | Reports `SKIP` and exits `0` when ROMs are absent |
 
 ROM discovery for tests checks `IVORY_FEP_ROM_DIR`, then `../ivory-fep-roms/fep330` and `ivory-fep-roms/fep330`, preferring the authentic chip pair `115988-e.bin` + `115989-e.bin` and falling back to combined `rom.dump` (never bundled in the repository).

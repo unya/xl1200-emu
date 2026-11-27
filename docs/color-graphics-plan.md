@@ -1,6 +1,6 @@
 # Color Graphics Implementation Plan: VMEbus, Univision UDC-3400 & Symbolics FrameThrower
 
-> **Status: Future / Proposed Design Plan** — Not yet implemented. See [`docs/emulator/README.md`](emulator/README.md) and [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the currently implemented C11 XL1200 emulator.
+> **Status: Future / Proposed Design Plan (Tier 2)** — Not yet implemented. Depends on the shared Merlin-II VMEbus & VIC068 bridge in [`docs/vme-bus-plan.md`](vme-bus-plan.md). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/README.md`](emulator/README.md) / [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the currently implemented C11 XL1200 emulator.
 
 **Target Emulator:** Clean-room C11 XL1200 Emulator (`emu/`)  
 **Clean-Room Sources (local-only developer assets):** `genera-original/sys.sct/{i-sys,color,ifep}/`, [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](hardware-reference/04-merlin-ii-core-and-vmebus.md)
@@ -15,8 +15,8 @@ Symbolics XL400 / XL1200 (Merlin-I / Merlin-II) workstations support two VMEbus 
 2. **Symbolics FrameThrower (Photon + AVP)** (Symbolics VMEbus boardset): Uses custom Symbolics graphics ASICs (**Photon** framebuffer/DP-ALU/ASQ/VDP + **AVP** video processor) driven by compiled Ivory binaries (`color/framethrower/*.ibin`) and a 1.87 MB proprietary microcode blob (`microload-74.ibin`), plus an IFEP boot-time sync profile (`ifep/i328-framethrower.sync.~1~`).
 
 ### Recommended Order of Implementation
-1. **Phase 1 — Merlin-II VMEbus & VIC068 Bridge** (shared prerequisite for both boards).
-2. **Phase 2 — Host SDL2 Secondary Display, Snapshot & Debug Infrastructure** (shared presentation/inspection layer).
+1. **Prerequisite — Shared Merlin-II VMEbus & VIC068 Bridge**: Implemented once via [`docs/vme-bus-plan.md`](vme-bus-plan.md) (`emu/src/vme_bus.c`, `VmeDeviceOps` registry, `IVORY_CORE_ABI_VERSION = 5U`), shared cleanly with [`docs/genera-pv.md`](genera-pv.md) using disjoint VME A32 slots.
+2. **Phase 2 — Host SDL3 Secondary Display, `microui` UI, Snapshot & Debug Infrastructure** (shared presentation/inspection layer).
 3. **Phase 3 — Univision UDC-3400** (fastest path to working 8-bit/24-bit/32-bit Genera Color System + overlays, with full Lisp source truth).
 4. **Phase 4 — FrameThrower (Photon + AVP)** (staged: first IFEP `.sync` + `framethrower-ccu-console` direct mode, then Genera direct-framebuffer mode, then optional HLE of the `*MAIN-QUEUE*` / `PUSH-FRAME` command queue).
 
@@ -24,96 +24,46 @@ Symbolics XL400 / XL1200 (Merlin-I / Merlin-II) workstations support two VMEbus 
 
 ## 2. Core Emulator & ABI Invariants
 
-All changes must preserve the invariants in [`emu/AGENTS.md`](../emu/AGENTS.md):
+All changes must preserve the invariants in [`emu/AGENTS.md`](../emu/AGENTS.md) and [`docs/vme-bus-plan.md`](vme-bus-plan.md):
 
 - **Frozen hot-reload struct sizes**:
   - `sizeof(IvoryCpu) == 4096U`
   - `sizeof(MerlinBoard) == 278528U`
   - `sizeof(IvoryMem) == 32768U`
-  - Attach VMEbus state via a heap-allocated `VmeBus *vme` pointer occupying **1 `uint64_t` slot** from `MerlinBoard._reserved[1054]` (reducing `_reserved` to `1053`), keeping `sizeof(MerlinBoard)` bit-identical.
+  - Both Univision (`0x9000_0000`) and FrameThrower attach as `VmeDeviceOps` cards on the shared `VmeBus *vme` pointer defined in [`docs/vme-bus-plan.md`](vme-bus-plan.md) — requiring **zero additional `_reserved` slots** in `MerlinBoard`.
 - **Zero writable `.data`/`.bss`** in `emu/build/obj/core/*.o` (verified via `readelf -WS`).
-- **Zero SDL dependencies in `libivory_core.so`**: The core renders active color scanout into a caller-provided RGBA8888 buffer through `IvoryCoreApi` (bumping `IVORY_CORE_ABI_VERSION` from `4U` to `5U`).
+- **Zero SDL dependencies in `libivory_core.so`**: The core renders active color scanout into a caller-provided RGBA8888 buffer through `IvoryCoreApi` v5 (`vme_get_display_info` / `vme_render_rgba`).
 - **Strict clean-room provenance**: Derive all register addresses, bitfields, and semantics exclusively from `genera-original/sys.sct/`, `I_Machine/`, and `docs/hardware-reference/`.
 
 ---
 
-## 3. Phase 1: Merlin-II VMEbus & VIC068 Bridge
+## 3. Phase 1: Merlin-II VMEbus & VIC068 Bridge (Shared Foundation)
 
-Currently, [`emu/src/merlin.c`](../emu/src/merlin.c) backs VIC068 registers with a passive `uint32_t vic068[0x100]` array and routes no VMEbus transactions. Both Univision and FrameThrower depend on **both** Merlin-II VMEbus access paths defined in `genera-original/sys.sct/i-sys/vme-defs.lisp` and `vme-bus.lisp`.
-
-### 3.1 New Module: `emu/src/vme_bus.c` (+ declarations in `emu/include/ivory_hw.h`, `ivory_emu.h`)
-
-#### A. Device Registration Interface
-```c
-typedef struct VmeDeviceOps {
-    const char *name;
-    bool (*read)(void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amod, uint32_t *out);
-    bool (*write)(void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amod, uint32_t val);
-    void (*tick)(void *ctx, uint64_t delta_us);
-    void (*reset)(void *ctx);
-    void (*destroy)(void *ctx);
-    /* Optional display scanout for color boards */
-    bool (*get_display_info)(const void *ctx, VmeDisplayInfo *out);
-    bool (*render_rgba)(void *ctx, uint32_t *rgba_out, uint32_t max_pixels);
-} VmeDeviceOps;
-```
-- Support up to `VME_MAX_DEVICES` (4) registered boards, each with `[base_addr, base_addr + size)` in 32-bit VME byte-address space (`A32`, `AMOD = 0x09` / `0x0D` / etc., plus `A24` `0x39` masking if needed).
-- **Unpopulated VME addresses** return `false` → triggers **VME BERR**!
-
-#### B. Merlin-II Polled VMEbus Access (`vme-bus.lisp:521-577`, `vme-defs.lisp:108-220`)
-Used by `sys:bus-read` / `sys:bus-write`, `tv:vme-read-32`, `find-univision-controllers`, `ft::probe-system-slots`, and `set-framethrower-parameters`:
-
-| Merlin-II PMA | Register | Behavior on Access |
-|---|---|---|
-| `0x88000040` | `merlin-ii-vme-direct-am-register` | `<1:0>` = VME addr `<31:30>` window, `<3:2>` = `ASIZ`, `<5:4>` = `FC` |
-| `0x88000080` (+ shuffle `<29:28>`) | `merlin-ii-vme-polled-data-register` | Reads/writes latched 32-bit VME data applying shuffle mode (`0`=none, `1`=bytes, `2`=nibbles, `3`=bits) |
-| `0x880000C0` | `merlin-ii-vme-polled-write-request-register` | Write initiates VMEbus write to `val` (byte address) using `polled_data`, `SIZ`, and `VIC AMOD` |
-| `0x88000100` | `merlin-ii-vme-polled-read-request-register` | Write initiates VMEbus read from `val` (byte address); latches result into `polled_data` |
-| `0x88000140` | `merlin-ii-vme-polled-am-register` | `<15:14>` = `SIZ` (`0`=4B, `1`=1B, `2`=2B, `3`=3B), `<13>` = `IA` (`1`=normal, `0`=IACK), `<12>` = `MWB` |
-| VIC `AMOD` reg | `vic-amod-source` | Stores 6-bit VME Address Modifier (e.g. `#x09` = A32 non-privileged data) |
-| VIC `BESR` reg | `vic-bus-error-status-register` | Bit `<5>` (`#x20`) set on VME BERR (unmapped address); cleared when guest writes `0` |
-
-> **Critical Probing Requirement:** `find-univision-controllers` probes all 256 16 MB slots (`#x00000000`..`#xFF000000`) via `tv:vme-read-32` inside `condition-case`. Unpopulated addresses **must** set `vic-bus-error-status.VME-BERR` (`#x20`) so `bus-read-internal` signals `vme-bus-error` and moves on, rather than returning `0` silently.
-
-#### C. Merlin-II Direct VMEbus Access Window (`vme-bus.lisp:314-343`)
-Used by `sys:make-bus-address` / `sys:make-bus-array` for direct framebuffer, overlay, control-register, and 82786 display-list arrays:
-- Physical addresses with bits `<31:30> == 2'b11` (`PMA 0xC0000000..0xFFFFFFFF`):
-  - Bits `<29:28>` = **shuffle mode** (`00` none, `01` byte-swap, `10` nibble-swap, `11` bit-reverse within bytes/words per `vme-defs.lisp:423-426`).
-  - Bits `<27:0>` = 28-bit **longword** offset within the active 1 GB VME window.
-  - Full 32-bit VME byte address:
-    `vme_byte_addr = ((direct_am.addr & 0x3U) << 30) | ((pma & 0x0FFFFFFFU) << 2)`
-- Route `PMA >= 0xC0000000` in [`emu/src/mem.c`](../emu/src/mem.c) (`is_merlin_mmio_pma` / `ivory_mem_raw_{read,write}_pma`) directly to `vme_bus_direct_{read,write}` (fast path for framebuffer bulk transfers, bypassing full MMIO switch overhead).
-
-#### D. VMEbus Interrupts
-- Map VMEbus IRQ lines 1–7 through VIC068 enable/mask registers (`enable-vic-vme-interrupt` / `disable-vic-vme-interrupt` in `vme-defs.lisp:463-470`) into Merlin-II IRQ register `<3>` (`vme_hp`) and `<2>` (`vme_lp`), with IACK vector readback when `IA = 0`.
-
-### 3.2 Phase 1 Deliverables & Tests
-- `emu/src/vme_bus.c` compiled into `libivory_core.so`.
-- Unit tests verifying:
-  - All 4 shuffle modes (`:none`, `:byte`, `:nibble`, `:bit`) for both direct and polled reads/writes.
-  - Sub-word polled reads/writes (`size = 1, 2, 4` at `offset = 0..3`) matching the exact lane-shift math in `vme-bus.lisp:561-576`.
-  - VME BERR latching in `vic-bus-error-status` on unmapped probes.
+> **Extracted Specification**: The shared Merlin-II VMEbus & VIC068 bridge (`emu/src/vme_bus.c`, `VmeDeviceOps` registry, polled `0x88000040..0x88000140` access, direct `PMA >= 0xC0000000` window with all 4 shuffle modes, VIC068 `BESR.VME-BERR` `#x20` latching on unmapped probes, and VME IRQ1–7 / IACK routing) is specified in [`docs/vme-bus-plan.md`](vme-bus-plan.md). Univision (`0x9000_0000`) and FrameThrower register directly onto that shared bus alongside `IVPV` (`0x1000_0000`).
 
 ---
 
-## 4. Phase 2: Host SDL2 Multi-Screen, CLI, Snapshot & Debug Support
+## 4. Phase 2: Host SDL3 Multi-Screen, `microui` UI, CLI, Snapshot & Debug Support
 
-### 4.1 Display Architecture (`emu/src/sdl_console.c`, `emu/src/main.c`)
+### 4.1 Display Architecture (`emu/src/sdl_console.c`, `emu/src/ui_workbench.c`, `emu/src/main.c`)
 - **Dual-head by default** when a color board is attached:
-  - Window 1: Existing XL1200 monochrome B&W console (`1152×896` or `1280×1024`).
-  - Window 2: **Color Monitor window** (dynamically resized from `VmeDisplayInfo`, e.g. `1280×1024` for Univision / FrameThrower Sony CADBuffer, `640×480` / `768×576` for NTSC/PAL), rendered via an `SDL_PIXELFORMAT_ARGB8888` streaming texture updated at 60 Hz when `dirty` is set.
+  - Window 1: Existing XL1200 monochrome B&W console (`1152×896` full or `1084×812` trimmed + `28 px` LED bezel + `28 px` `microui` top menu bar).
+  - Window 2: **Color Monitor window** (dynamically resized from `VmeDisplayInfo`, e.g. `1280×1024` for Univision / FrameThrower Sony CADBuffer, `640×480` / `768×576` for NTSC/PAL), rendered via an `SDL_PIXELFORMAT_ARGB8888` streaming texture updated at 60 Hz when `dirty_seq` changes.
 - **Single-head primary-console mode** (for FrameThrower CCU boot without B&W monitor): Optional flag `--color-primary` suppresses the B&W window and routes keyboard/mouse events from the Color window to the XL1200 SLB console.
+- **Workbench UI & Config Integration (`ui_workbench.c`, `emu_script.c`)**:
+  - `Machine Setup` → `Firmware & Memory` (or `View` menu): Color board selector (`None` / `Univision UDC-3400` / `FrameThrower`) persisted in `(define-machine :color ...)`, plus `View -> Show Color Monitor` window toggle.
+  - `Bug Dump` (`bug_report.c`): Automatically includes `color-screen.ppm` in the diagnostic `.zip` when a color board is active; `Video Recording` can optionally select the color head as capture target.
 - **CLI options in `main.c`**:
   - `--color univision[:<hex_base>]` (default base `0x90000000`)
   - `--color framethrower[:<hex_base>]` (default base per `probe.ibin`)
-  - `--color-headless` (attach VME board without opening an SDL window — for automated tests)
+  - `--color-headless` (attach VME board without opening an SDL3 window — for automated tests)
 
-### 4.2 `IvoryCoreApi` Additions (`IVORY_CORE_ABI_VERSION = 5U`)
+### 4.2 `IvoryCoreApi` Additions (`IVORY_CORE_ABI_VERSION = 5U`, shared with [`docs/vme-bus-plan.md`](vme-bus-plan.md))
 Add clean, opaque VME/color hooks to [`emu/include/ivory_core_api.h`](../emu/include/ivory_core_api.h):
 - `vme_attach_univision(MerlinBoard *board, uint32_t base_addr)`
 - `vme_attach_framethrower(MerlinBoard *board, uint32_t base_addr)`
-- `vme_get_color_display_info(const MerlinBoard *board, VmeDisplayInfo *out)`
-- `vme_render_color_rgba(MerlinBoard *board, uint32_t *rgba_out, uint32_t max_pixels)`
+- `vme_get_color_display_info(const MerlinBoard *board, uint32_t head_idx, VmeDisplayInfo *out)`
+- `vme_render_color_rgba(MerlinBoard *board, uint32_t head_idx, uint32_t *rgba_out, uint32_t max_pixels)`
 
 ### 4.3 Debug & Snapshot Integration
 - **`debug_ctl.c` / `scripts/xl1200-ctl.sh`**:
@@ -230,7 +180,7 @@ Because `microload-74.ibin` is undocumented proprietary microcode for custom Sym
 1. **Univision E2E**:
    - Boot Genera 8.3 with `--color univision`.
    - Evaluate `(color:find-univision-controllers)` → detects `(:univision #x90000000 nil)`.
-   - Create an 8-bit and 32-bit color screen (`color:make-color-screen`), draw primitives and windows, verify via `dump-color-ppm` and interactive SDL2 Color window.
+   - Create an 8-bit and 32-bit color screen (`color:make-color-screen`), draw primitives and windows, verify via `dump-color-ppm` and interactive SDL3 Color window.
    - Test both `remote-drawing-enabled = nil` (CPU direct) and `t` (82786 GP accelerated).
 2. **FrameThrower E2E**:
    - Install `i328-framethrower.sync.~1~` on FEP disk (`Install Color Startup File`), cold-boot with `--color framethrower`, and verify IFEP initializes the Sony 1280×1024 display and renders the cold-load stream.
@@ -243,7 +193,7 @@ make -C emu clean all test test-e2e
 readelf -WS emu/build/obj/core/*.o | awk '$2==".data" || $2==".bss" { if ($6 != "000000") exit 1 }'
 ```
 - Confirm `sizeof(IvoryCpu) == 4096`, `sizeof(MerlinBoard) == 278528`, `sizeof(IvoryMem) == 32768`.
-- Confirm `libivory_core.so` exports only `ivory_core_get_api` and has zero `libSDL2` linkage (`ldd emu/build/libivory_core.so`).
+- Confirm `libivory_core.so` exports only `ivory_core_get_api` and has zero `libSDL3` linkage (`ldd emu/build/libivory_core.so`).
 
 ---
 
@@ -258,7 +208,7 @@ readelf -WS emu/build/obj/core/*.o | awk '$2==".data" || $2==".bss" { if ($6 != 
 | `emu/src/vme_univision.c` | New | Univision UDC-3400 (registers, 3× Bt458 RAMDACs, overlays, Intel 82786 GP engine) |
 | `emu/src/vme_framethrower.c` | New | Symbolics FrameThrower (Photon ID PROM, RAMDAC, sync banks, VRAM, HLE queue) |
 | `emu/src/merlin.c`, `mem.c` | Edit | Route VIC068 polled registers and `PMA >= 0xC0000000` direct VME window to `vme_bus.c` |
-| `emu/src/sdl_console.c`, `main.c` | Edit | Secondary SDL2 color display window, `--color` CLI flags |
-| `emu/src/debug_ctl.c`, `snapshot.c` | Edit | `color-status`, `dump-color-ppm`, and `SNAP_CHUNK_VME_COLOR` persistence |
+| `emu/src/sdl_console.c`, `ui_workbench.c`, `main.c` | Edit | Secondary SDL3 color display window, `microui` UI toggles, `--color` CLI flags |
+| `emu/src/debug_ctl.c`, `bug_report.c`, `snapshot.c` | Edit | `color-status`, `dump-color-ppm`, `color-screen.ppm` in bug dumps, and `SNAP_CHUNK_VME_COLOR` |
 | `emu/tests/test_vme_color.c` | New | Unit tests for VMEbus, Univision, and FrameThrower |
 | `docs/hardware-reference/07-vme-color-graphics.md` | New | Clean-room register reference for VMEbus, UDC-3400, and disassembled FrameThrower `.ibin`s |
