@@ -16,6 +16,14 @@
 #ifndef IVORY_EMU_H
 #define IVORY_EMU_H
 
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#  if !defined(_POSIX_C_SOURCE) || (_POSIX_C_SOURCE < 200809L)
+#    undef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
+
+#include "emu_ipc.h"
 #include "ivory_hw.h"
 
 #include <stdbool.h>
@@ -484,14 +492,21 @@ struct Eth82586 {
 void        eth_82586_init(Eth82586 *eth, const uint8_t mac_addr[6]);
 void        eth_82586_reset(Eth82586 *eth);
 void        eth_82586_close(Eth82586 *eth);
-IvoryStatus eth_82586_open_tap(Eth82586 *eth, const char *ifname);
-IvoryStatus eth_82586_open_packet(Eth82586 *eth, const char *ifname);
 void        eth_82586_set_callbacks(Eth82586 *eth, const EthHostCallbacks *cb, const char *label);
 void        eth_82586_set_mac(Eth82586 *eth, const uint8_t mac_addr[6]);
 void        eth_82586_write_ctrl(Eth82586 *eth, uint32_t ctrl_val,
                                  IvoryWord *io_sram, uint32_t io_sram_words);
 void        eth_82586_poll_rx(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_words);
 bool        eth_82586_irq_pending(const Eth82586 *eth);
+
+/* Shell Linux TAP / AF_PACKET networking (eth_tap_linux.c) */
+typedef struct EthTapBackend EthTapBackend;
+
+EthTapBackend *eth_tap_linux_open_tap(const char *ifname, char *err_buf, size_t err_cap);
+EthTapBackend *eth_tap_linux_open_packet(const char *ifname, char *err_buf, size_t err_cap);
+void           eth_tap_linux_fill_callbacks(EthTapBackend *tap, EthHostCallbacks *out_cb);
+const char    *eth_tap_linux_summary(const EthTapBackend *tap);
+void           eth_tap_linux_close(EthTapBackend *tap);
 
 /* Shell user-mode TCP/IP NAT networking (eth_slirp.c) */
 typedef struct EthSlirpBackend EthSlirpBackend;
@@ -579,16 +594,36 @@ struct MerlinBoard {
     uint32_t                  irq_active_cached;
     uint64_t                  vram_write_count;
     uint64_t                  mmio_activity_count;
-    uint64_t                  _reserved[1055];
+    uint32_t                  main_serial;    /* Default 1200 (0x000004B0) LE at #o777400040 */
+    uint16_t                  main_mfg_days;  /* Days since 1982-01-01 LE at #o777400044     */
+    uint16_t                  main_id_flags;  /* Bit 0: custom main_serial/mfg_days active   */
+    uint64_t                  _reserved[1054];
 };
 
 _Static_assert(sizeof(MerlinBoard) == 278528U && (sizeof(MerlinBoard) % 4096U) == 0U,
                "MerlinBoard must be page-aligned multiple of 4096 bytes");
 
+typedef struct MerlinIdentityConfig {
+    uint32_t main_serial;        /* #o777400040 & #o777400060 bytes 0..3 LE (si:machine-model) */
+    uint16_t main_mfg_days;      /* #o777400040 & #o777400060 bytes 4..5 LE                    */
+    uint32_t io0_serial;         /* #o10400260000 rom[7..10] LE (merlin-io-board)              */
+    uint32_t io0_part_number;    /* rom[3..6] LE (default 170082 = 0x00029862)                 */
+    uint8_t  io0_mfg_rev;        /* rom[11] (default 1)                                        */
+    uint8_t  io0_func_rev;       /* rom[12] (default 1)                                        */
+    uint8_t  io0_minor_rev;      /* rom[13] (default 0)                                        */
+    uint16_t io0_mfg_days;       /* rom[14..15] LE (default 3650 = 0x0E42)                     */
+    uint8_t  monitor_type;       /* rom[22]: 0 = Philips, 1 = Sony                             */
+    uint8_t  mac_addr[6];        /* rom[16..21], nvram[0x20..0x25], eth.mac_addr & eth.ia_addr */
+    uint32_t eco_reg;            /* board->vme_timeout (0 = keep MERLIN_ECO_DEFAULT)           */
+    int64_t  rtc_offset_sec;     /* board->nvram.time_offset_sec                               */
+    bool     update_rtc_offset;
+} MerlinIdentityConfig;
+
 void        merlin_init(MerlinBoard *board, bool headless);
 void        merlin_reset(MerlinBoard *board);
 void        merlin_warm_reset(MerlinBoard *board);
 void        merlin_set_mac(MerlinBoard *board, const uint8_t mac[6]);
+void        merlin_set_identity(MerlinBoard *board, const MerlinIdentityConfig *cfg);
 void        merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us);
 void        merlin_service_dma(MerlinBoard *board, IvoryCpu *cpu);
 void        merlin_refresh_irq_cache(MerlinBoard *board);
@@ -821,19 +856,26 @@ IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr);
  * 10. LIVE DEBUG & PUPPET CONTROL SERVER (debug_ctl.c)                       *
  * ========================================================================== */
 
-#define DEBUG_CTL_MAX_CLIENTS     4U
+#define DEBUG_CTL_MAX_CLIENTS     8U
 #define DEBUG_CTL_MAX_BREAKPOINTS 8U
 #define DEBUG_CTL_PATH_CAP        256U
 
+typedef struct DebugCtlSink {
+    bool (*write)(void *ctx, const char *buf, size_t len);
+    void  *ctx;
+} DebugCtlSink;
+
 typedef struct DebugCtlClient {
-    int    fd;
-    char   rx_buf[4096];
-    size_t rx_len;
+    EmuEndpoint ep;
+    char        rx_buf[4096];
+    size_t      rx_len;
 } DebugCtlClient;
 
 typedef struct DebugCtlServer {
-    int                   listen_fd;
+    EmuLocalServer        local_listener;
+    EmuTcpListener        tcp_listener;
     char                  sock_path[DEBUG_CTL_PATH_CAP];
+    char                  tcp_listen_spec[DEBUG_CTL_PATH_CAP];
     bool                  active;
     bool                  paused;
     bool                  quit_requested;
@@ -867,8 +909,14 @@ void        debug_ctl_clock_reset_anchor(DebugCtlServer *srv);
 void        debug_ctl_pump_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu,
                                           MerlinBoard *board, const IvoryCoreApi *api);
 IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path);
+IvoryStatus debug_ctl_open_tcp(DebugCtlServer *srv, const char *addr_port,
+                               char *err_buf, size_t err_cap);
+uint16_t    debug_ctl_tcp_port(const DebugCtlServer *srv);
 void        debug_ctl_close(DebugCtlServer *srv);
 bool        debug_ctl_has_breakpoint(const DebugCtlServer *srv, uint32_t vma);
+bool        debug_ctl_exec(DebugCtlServer *srv, const DebugCtlSink *sink, const char *line,
+                           IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
+                           bool sdl_opened, bool batch_mode);
 IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
                                  DebugCtlServer *dbg, uint64_t steps,
                                  uint32_t break_vma, bool has_break,
@@ -876,7 +924,6 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
 bool        debug_ctl_poll(DebugCtlServer *srv, IvoryCpu *cpu,
                            MerlinBoard *board, IvoryMem *mem,
                            bool sdl_opened);
-int         debug_ctl_wait_fds(const DebugCtlServer *srv, int timeout_ms);
 IvoryStatus debug_ctl_power_reset(DebugCtlServer *srv, IvoryCpu *cpu,
                                   MerlinBoard *board, bool unpause,
                                   char *err_buf, size_t err_cap);

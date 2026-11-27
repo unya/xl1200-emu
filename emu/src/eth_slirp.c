@@ -1,11 +1,16 @@
-#define _POSIX_C_SOURCE 200809L
-
 /*
  * eth_slirp.c — Shell User-Mode TCP/IP NAT Networking via libslirp
  *
  * Keeps external libslirp/glib dependencies strictly in the emulator shell,
  * wiring frames to core Eth82586 solely through EthHostCallbacks.
+ * Portable across POSIX (poll) and Windows/MinGW-w64 (Winsock2 + WSAPoll).
  */
+
+#include "emu_os.h"
+
+#ifdef _WIN32
+#  include <ws2tcpip.h>
+#endif
 
 #include "ivory_emu.h"
 
@@ -15,11 +20,17 @@
 
 #ifdef HAVE_LIBSLIRP
 
-#include <arpa/inet.h>
-#include <poll.h>
-#include <pthread.h>
+#ifndef _WIN32
+#  include <arpa/inet.h>
+#  include <poll.h>
+#endif
 #include <slirp/libslirp.h>
-#include <time.h>
+
+#ifdef _WIN32
+typedef WSAPOLLFD SlirpPollFd;
+#else
+typedef struct pollfd SlirpPollFd;
+#endif
 
 #define SLIRP_RX_RING_CAP   64U
 #define SLIRP_RX_FRAME_MAX  2048U
@@ -36,13 +47,13 @@ typedef struct SlirpTimerSlot {
 struct EthSlirpBackend {
     Slirp          *slirp;
     SlirpCb         scb;
-    pthread_mutex_t mu;
+    EmuMutex        mu;
     uint8_t         rx_frames[SLIRP_RX_RING_CAP][SLIRP_RX_FRAME_MAX];
     uint16_t        rx_lens[SLIRP_RX_RING_CAP];
     uint32_t        rx_head;
     uint32_t        rx_tail;
     uint32_t        rx_count;
-    struct pollfd  *pfds;
+    SlirpPollFd    *pfds;
     size_t          pfds_cap;
     size_t          pfds_len;
     SlirpTimerSlot  timers[SLIRP_MAX_TIMERS];
@@ -50,9 +61,7 @@ struct EthSlirpBackend {
 };
 
 static int64_t slirp_now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+    return (int64_t)emu_mono_ns();
 }
 
 static slirp_ssize_t slirp_cb_send_packet(const void *buf, size_t len, void *opaque) {
@@ -136,12 +145,12 @@ static void slirp_cb_notify(void *opaque) {
 
 static int slirp_add_poll_cb(slirp_os_socket fd, int events, void *opaque) {
     EthSlirpBackend *b = (EthSlirpBackend *)opaque;
-    if (!b || fd < 0) {
+    if (!b || fd == (slirp_os_socket)-1) {
         return -1;
     }
     if (b->pfds_len >= b->pfds_cap) {
         size_t new_cap = (b->pfds_cap == 0U) ? 32U : (b->pfds_cap * 2U);
-        struct pollfd *np = (struct pollfd *)realloc(b->pfds, new_cap * sizeof(*np));
+        SlirpPollFd *np = (SlirpPollFd *)realloc(b->pfds, new_cap * sizeof(*np));
         if (!np) {
             return -1;
         }
@@ -156,9 +165,12 @@ static int slirp_add_poll_cb(slirp_os_socket fd, int events, void *opaque) {
     if ((events & SLIRP_POLL_OUT) != 0) {
         ev |= POLLOUT;
     }
+#ifndef _WIN32
+    /* On Windows, WSAPoll rejects POLLPRI in events with WSAEINVAL (10022). */
     if ((events & SLIRP_POLL_PRI) != 0) {
         ev |= POLLPRI;
     }
+#endif
 
     size_t idx = b->pfds_len++;
     b->pfds[idx].fd = fd;
@@ -180,9 +192,11 @@ static int slirp_get_revents_cb(int idx, void *opaque) {
     if ((re & POLLOUT) != 0) {
         out |= SLIRP_POLL_OUT;
     }
+#ifndef _WIN32
     if ((re & POLLPRI) != 0) {
         out |= SLIRP_POLL_PRI;
     }
+#endif
     if ((re & POLLERR) != 0) {
         out |= SLIRP_POLL_ERR;
     }
@@ -212,7 +226,11 @@ static void slirp_pump_once_locked(EthSlirpBackend *b) {
 
     int select_err = 0;
     if (b->pfds_len > 0U) {
+#ifdef _WIN32
+        int rc = WSAPoll(b->pfds, (ULONG)b->pfds_len, 0);
+#else
         int rc = poll(b->pfds, (nfds_t)b->pfds_len, 0);
+#endif
         if (rc < 0) {
             select_err = 1;
         }
@@ -225,10 +243,10 @@ static bool slirp_on_tx_frame(void *ctx, const uint8_t *frame, size_t len) {
     if (!b || !b->slirp || !frame || len == 0U || len > SLIRP_RX_FRAME_MAX) {
         return false;
     }
-    pthread_mutex_lock(&b->mu);
+    emu_mutex_lock(&b->mu);
     slirp_input(b->slirp, frame, (int)len);
     slirp_pump_once_locked(b);
-    pthread_mutex_unlock(&b->mu);
+    emu_mutex_unlock(&b->mu);
     return true;
 }
 
@@ -239,7 +257,7 @@ static int slirp_poll_rx_frame(void *ctx, uint8_t *dst, size_t cap) {
     }
 
     int ret = 0;
-    pthread_mutex_lock(&b->mu);
+    emu_mutex_lock(&b->mu);
     if (b->rx_count == 0U) {
         slirp_pump_once_locked(b);
     }
@@ -251,7 +269,7 @@ static int slirp_poll_rx_frame(void *ctx, uint8_t *dst, size_t cap) {
         b->rx_count--;
         ret = (int)copy_len;
     }
-    pthread_mutex_unlock(&b->mu);
+    emu_mutex_unlock(&b->mu);
     return ret;
 }
 
@@ -365,6 +383,13 @@ bool eth_slirp_parse_hostfwd(const char *spec, EthSlirpHostFwd *out) {
 }
 
 EthSlirpBackend *eth_slirp_create(const EthSlirpConfig *cfg, char *err_buf, size_t err_cap) {
+    if (!emu_winsock_init()) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "Winsock2 initialization failed");
+        }
+        return NULL;
+    }
+
     uint32_t net_h = UINT32_C(0x0A000200); /* 10.0.2.0 */
     uint32_t mask_h = UINT32_C(0xFFFFFF00); /* /24 */
 
@@ -385,7 +410,7 @@ EthSlirpBackend *eth_slirp_create(const EthSlirpConfig *cfg, char *err_buf, size
         }
         return NULL;
     }
-    pthread_mutex_init(&b->mu, NULL);
+    emu_mutex_init(&b->mu);
 
     struct in_addr vnet  = { .s_addr = htonl(net_h) };
     struct in_addr vmask = { .s_addr = htonl(mask_h) };
@@ -423,7 +448,7 @@ EthSlirpBackend *eth_slirp_create(const EthSlirpConfig *cfg, char *err_buf, size
         if (err_buf && err_cap > 0U) {
             snprintf(err_buf, err_cap, "slirp_new() initialization failed");
         }
-        pthread_mutex_destroy(&b->mu);
+        emu_mutex_destroy(&b->mu);
         free(b);
         return NULL;
     }
@@ -478,19 +503,19 @@ void eth_slirp_destroy(EthSlirpBackend *slirp) {
     if (!slirp) {
         return;
     }
-    pthread_mutex_lock(&slirp->mu);
+    emu_mutex_lock(&slirp->mu);
     Slirp *inner = slirp->slirp;
     slirp->slirp = NULL;
     free(slirp->pfds);
     slirp->pfds = NULL;
     slirp->pfds_cap = 0U;
     slirp->pfds_len = 0U;
-    pthread_mutex_unlock(&slirp->mu);
+    emu_mutex_unlock(&slirp->mu);
 
     if (inner) {
         slirp_cleanup(inner);
     }
-    pthread_mutex_destroy(&slirp->mu);
+    emu_mutex_destroy(&slirp->mu);
     free(slirp);
 }
 

@@ -188,14 +188,53 @@ static void test_lifecycle_and_physical_routing(void) {
     }
     assert(mem.boot_comm[0x1F].raw == nil_word.raw);
 
-    /* Verify Merlin Main Board ID ROM (0x07FE0020..0x07FE003F) holds DTP_FIXNUM bytes */
-    assert(mem.boot_comm[0x20].q.data_type == DTP_FIXNUM && mem.boot_comm[0x20].q.pointer == 0xB0U);
-    assert(mem.boot_comm[0x21].q.data_type == DTP_FIXNUM && mem.boot_comm[0x21].q.pointer == 0x04U);
-    assert(mem.boot_comm[0x22].q.data_type == DTP_FIXNUM && mem.boot_comm[0x22].q.pointer == 0x00U);
-    assert(mem.boot_comm[0x23].q.data_type == DTP_FIXNUM && mem.boot_comm[0x23].q.pointer == 0x00U);
-    for (uint32_t i = 0x24U; i < IVORY_BOOT_COMM_AREA_WORDS; i++) {
+    /* Verify Merlin Main Board ID ROM (0x07FE0020..0x07FE002F and fallback 0x07FE0030..0x07FE003F) */
+    const uint32_t default_id_bytes[6] = { 0xB0U, 0x04U, 0x00U, 0x00U, 0x42U, 0x0EU }; /* 1200, 3650 */
+    for (uint32_t i = 0U; i < 6U; i++) {
+        assert(mem.boot_comm[0x20U + i].q.data_type == DTP_FIXNUM &&
+               mem.boot_comm[0x20U + i].q.pointer == default_id_bytes[i]);
+        assert(mem.boot_comm[0x30U + i].q.data_type == DTP_FIXNUM &&
+               mem.boot_comm[0x30U + i].q.pointer == default_id_bytes[i]);
+    }
+    for (uint32_t i = 0x26U; i < 0x30U; i++) {
         assert(mem.boot_comm[i].q.data_type == DTP_FIXNUM && mem.boot_comm[i].q.pointer == 0U);
     }
+    for (uint32_t i = 0x36U; i < IVORY_BOOT_COMM_AREA_WORDS; i++) {
+        assert(mem.boot_comm[i].q.data_type == DTP_FIXNUM && mem.boot_comm[i].q.pointer == 0U);
+    }
+
+    /* Default ID ROM survives ivory_mem_reset() */
+    ivory_mem_reset(&mem);
+    for (uint32_t i = 0U; i < 6U; i++) {
+        assert(mem.boot_comm[0x20U + i].q.data_type == DTP_FIXNUM &&
+               mem.boot_comm[0x20U + i].q.pointer == default_id_bytes[i]);
+        assert(mem.boot_comm[0x30U + i].q.data_type == DTP_FIXNUM &&
+               mem.boot_comm[0x30U + i].q.pointer == default_id_bytes[i]);
+    }
+
+    /* Custom Main Board serial & mfg_days (main_id_flags bit 0) survive ivory_mem_reset() */
+    board.main_serial = UINT32_C(0x12345678);
+    board.main_mfg_days = (uint16_t)0x1A2BU;
+    board.main_id_flags = 1U;
+    ivory_mem_reset(&mem);
+    const uint32_t custom_id_bytes[6] = { 0x78U, 0x56U, 0x34U, 0x12U, 0x2BU, 0x1AU };
+    for (uint32_t i = 0U; i < 6U; i++) {
+        assert(mem.boot_comm[0x20U + i].q.data_type == DTP_FIXNUM &&
+               mem.boot_comm[0x20U + i].q.pointer == custom_id_bytes[i]);
+        assert(mem.boot_comm[0x30U + i].q.data_type == DTP_FIXNUM &&
+               mem.boot_comm[0x30U + i].q.pointer == custom_id_bytes[i]);
+    }
+    for (uint32_t i = 0x26U; i < 0x30U; i++) {
+        assert(mem.boot_comm[i].q.data_type == DTP_FIXNUM && mem.boot_comm[i].q.pointer == 0U);
+    }
+    for (uint32_t i = 0x36U; i < IVORY_BOOT_COMM_AREA_WORDS; i++) {
+        assert(mem.boot_comm[i].q.data_type == DTP_FIXNUM && mem.boot_comm[i].q.pointer == 0U);
+    }
+    /* Restore default identity for subsequent assertions */
+    board.main_serial = 0U;
+    board.main_mfg_days = 0U;
+    board.main_id_flags = 0U;
+    ivory_mem_reset(&mem);
 
     /* Verify BOOT-DATA-AREA at 0x00040940 (+0x2E..+0x38) */
     assert(mem.ram[0x00040940U + 0x2EU].q.data_type == DTP_FIXNUM &&

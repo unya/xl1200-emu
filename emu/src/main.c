@@ -1,9 +1,10 @@
-#define _POSIX_C_SOURCE 200809L
-
 /*
- * main.c — Symbolics XL1200 Hardware Emulator CLI, SDL3 Loop & Console Puppet
+ * main.c — Symbolics XL1200 Hardware Emulator CLI, Strict 2-Thread Runtime & Puppet
  */
 
+#include "emu_os.h"
+#include "emu_io.h"
+#include "emu_ipc.h"
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
 #include "ivory_keymap.h"
@@ -11,24 +12,15 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
-#include <poll.h>
-#include <pthread.h>
-#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <time.h>
-#include <unistd.h>
 
 #define MAIN_CONTINUOUS_SLICE     UINT64_C(50000)
 #define MAIN_IDLE_PROBE_SLICE     UINT64_C(2000)
-#define PUPPET_DEFAULT_WAIT_CHUNK UINT64_C(50000)
-#define PUPPET_KEY_EDGE_STEPS     UINT64_C(50000)
 #define MAIN_IDLE_YIELD_MIN_US    UINT64_C(50)
 #define MAIN_IDLE_YIELD_MAX_US    UINT64_C(1500)
 #define HOST_INPUT_Q_CAP          256U
@@ -37,41 +29,27 @@
 #define MAX_CLI_SCSI_DEVS         16U
 
 static volatile sig_atomic_t g_stop_requested = 0;
-static volatile sig_atomic_t g_signal_main_wake_fd = -1;
-static volatile sig_atomic_t g_signal_dbg_wake_fd = -1;
 
 static void handle_stop_signal(int signo) {
     (void)signo;
     g_stop_requested = 1;
-    uint8_t b = 1U;
-    int mfd = (int)g_signal_main_wake_fd;
-    if (mfd >= 0) {
-        ssize_t n = write(mfd, &b, 1U);
-        (void)n;
-    }
-    int dfd = (int)g_signal_dbg_wake_fd;
-    if (dfd >= 0) {
-        ssize_t n = write(dfd, &b, 1U);
-        (void)n;
-    }
 }
 
-static void *alloc_page_aligned(size_t size) {
-    void *ptr = NULL;
-    if (posix_memalign(&ptr, 4096U, size) != 0 || ptr == NULL) {
-        return NULL;
-    }
-    memset(ptr, 0, size);
-    return ptr;
-}
+#if defined(_WIN32)
+static EmuCond *g_win_ctrl_wake_cv = NULL;
 
-static uint64_t main_now_mono_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0U;
+static BOOL WINAPI handle_win_ctrl(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        g_stop_requested = 1;
+        if (g_win_ctrl_wake_cv) {
+            emu_cond_broadcast(g_win_ctrl_wake_cv);
+        }
+        return TRUE;
     }
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    return FALSE;
 }
+#endif
 
 static void main_apply_overscan_config(Xl1200Console *con, bool trim) {
     if (!con) {
@@ -134,6 +112,7 @@ typedef struct EmuCliConfig {
     const char *dump_pbm_path;
     const char *dump_panel_ppm_path;
     const char *debug_sock_path;
+    const char *debug_tcp_spec;
     const char *core_so_path;
     const char *load_snap_path;
     uint64_t    ckpt_interval;
@@ -200,8 +179,11 @@ static void print_usage(const char *prog) {
             "  --dump-pbm <path>       Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
             "  --dump-panel-ppm <path> Dump composite VRAM + LED status bar to P6 PPM on exit\n"
             "  --no-status-bar         Disable bottom 28px XL1200 hardware LED status strip\n"
-            "  --debug-sock <path>     Listen for live AF_UNIX debug/puppet control on <path>\n"
-            "  --no-debug-sock         Disable automatic /tmp/ivory-xl1200-<pid>.sock in GUI mode\n"
+            "  --debug-sock <path>     Listen for live AF_UNIX / Win32 Named Pipe debug control\n"
+            "  --debug-pipe <name>     Alias for --debug-sock (Win32 Named Pipe \\\\.\\pipe\\<name>)\n"
+            "  --debug-tcp <[addr]:p>  Also listen for live debug control on dual-stack TCP\n"
+            "  --no-debug-sock         Disable automatic local debug IPC in GUI mode\n"
+            "  --no-debug-pipe         Alias for --no-debug-sock\n"
             "  --core-so <path>        Override path to hot-reloadable libivory_core.so\n"
             "  --load <path>           Load saved sparse .snap file after device setup\n"
             "  --ckpt-interval <N>     Auto-checkpoint every N instructions (0 = disabled)\n"
@@ -252,20 +234,6 @@ static bool parse_u64(const char *s, int base, uint64_t *out) {
         return false;
     }
     *out = (uint64_t)val;
-    return true;
-}
-
-static bool parse_i64(const char *s, int base, int64_t *out) {
-    if (!s || *s == '\0') {
-        return false;
-    }
-    errno = 0;
-    char *end = NULL;
-    long long val = strtoll(s, &end, base);
-    if (errno != 0 || !end || *end != '\0') {
-        return false;
-    }
-    *out = (int64_t)val;
     return true;
 }
 
@@ -469,9 +437,9 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->eth_tap_ifname = argv[++i];
-        } else if (strcmp(arg, "--eth-veth") == 0) {
+        } else if (strcmp(arg, "--eth-veth") == 0 || strcmp(arg, "--eth-packet") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "error: --eth-veth requires an interface name\n");
+                fprintf(stderr, "error: %s requires an interface name\n", arg);
                 return false;
             }
             cfg->eth_veth_ifname = argv[++i];
@@ -526,13 +494,19 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
             cfg->dump_panel_ppm_path = argv[++i];
         } else if (strcmp(arg, "--no-status-bar") == 0) {
             cfg->no_status_bar = true;
-        } else if (strcmp(arg, "--debug-sock") == 0) {
+        } else if (strcmp(arg, "--debug-sock") == 0 || strcmp(arg, "--debug-pipe") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "error: --debug-sock requires a path\n");
+                fprintf(stderr, "error: %s requires a path or pipe name\n", arg);
                 return false;
             }
             cfg->debug_sock_path = argv[++i];
-        } else if (strcmp(arg, "--no-debug-sock") == 0) {
+        } else if (strcmp(arg, "--debug-tcp") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --debug-tcp requires <[addr]:port>\n");
+                return false;
+            }
+            cfg->debug_tcp_spec = argv[++i];
+        } else if (strcmp(arg, "--no-debug-sock") == 0 || strcmp(arg, "--no-debug-pipe") == 0) {
             cfg->no_debug_sock = true;
         } else if (strcmp(arg, "--core-so") == 0) {
             if (i + 1 >= argc) {
@@ -856,95 +830,50 @@ typedef struct EmuRuntime {
     bool                  sdl_opened;
     IvoryStatus           run_status;
 
-    pthread_mutex_t       state_mu;
-    pthread_cond_t        wake_cv;
-    pthread_mutex_t       input_mu;
+    EmuMutex              state_mu;
+    EmuCond               wake_cv;
+    EmuMutex              input_mu;
     HostInputEvent        input_q[HOST_INPUT_Q_CAP];
     uint32_t              input_head;
     uint32_t              input_tail;
 
-    int                   main_stop_pipe[2];
-    int                   dbg_wake_pipe[2];
     atomic_int            ctl_waiters;
     atomic_bool           stop_requested;
     atomic_bool           emu_done;
 } EmuRuntime;
-
-static bool pipe_init_nonblock(int fds[2]) {
-    fds[0] = -1;
-    fds[1] = -1;
-    if (pipe(fds) != 0) {
-        return false;
-    }
-    for (int i = 0; i < 2; i++) {
-        int fl = fcntl(fds[i], F_GETFL, 0);
-        if (fl >= 0) {
-            (void)fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
-        }
-        int fdfl = fcntl(fds[i], F_GETFD, 0);
-        if (fdfl >= 0) {
-            (void)fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
-        }
-    }
-    return true;
-}
-
-static void pipe_signal_byte(int wfd) {
-    if (wfd < 0) {
-        return;
-    }
-    uint8_t b = 1U;
-    ssize_t n = write(wfd, &b, 1U);
-    (void)n;
-}
-
-static void pipe_drain(int rfd) {
-    if (rfd < 0) {
-        return;
-    }
-    uint8_t buf[64];
-    for (;;) {
-        ssize_t n = read(rfd, buf, sizeof(buf));
-        if (n <= 0) {
-            break;
-        }
-    }
-}
 
 static void rt_signal_stop(EmuRuntime *rt) {
     if (!rt) {
         return;
     }
     atomic_store(&rt->stop_requested, true);
-    pipe_signal_byte(rt->main_stop_pipe[1]);
-    pipe_signal_byte(rt->dbg_wake_pipe[1]);
 }
 
 /* Lock hierarchy: state_mu -> input_mu (input_mu is always a leaf mutex). */
 static void rt_lock_state(EmuRuntime *rt) {
     atomic_fetch_add(&rt->ctl_waiters, 1);
-    pthread_mutex_lock(&rt->state_mu);
+    emu_mutex_lock(&rt->state_mu);
 }
 
 static void rt_unlock_state(EmuRuntime *rt, bool wake_emu) {
     int prev = atomic_fetch_sub(&rt->ctl_waiters, 1);
     if (prev == 1 || wake_emu) {
-        pthread_cond_broadcast(&rt->wake_cv);
+        emu_cond_broadcast(&rt->wake_cv);
     }
-    pthread_mutex_unlock(&rt->state_mu);
+    emu_mutex_unlock(&rt->state_mu);
 }
 
 static void host_input_push(EmuRuntime *rt, const HostInputEvent *ev) {
     if (!rt || !ev) {
         return;
     }
-    pthread_mutex_lock(&rt->input_mu);
+    emu_mutex_lock(&rt->input_mu);
     uint32_t next_tail = (rt->input_tail + 1U) % HOST_INPUT_Q_CAP;
     if (next_tail != rt->input_head) {
         rt->input_q[rt->input_tail] = *ev;
         rt->input_tail = next_tail;
     }
-    pthread_mutex_unlock(&rt->input_mu);
+    emu_mutex_unlock(&rt->input_mu);
 }
 
 static bool host_input_pop(EmuRuntime *rt, HostInputEvent *out) {
@@ -952,13 +881,13 @@ static bool host_input_pop(EmuRuntime *rt, HostInputEvent *out) {
         return false;
     }
     bool got = false;
-    pthread_mutex_lock(&rt->input_mu);
+    emu_mutex_lock(&rt->input_mu);
     if (rt->input_head != rt->input_tail) {
         *out = rt->input_q[rt->input_head];
         rt->input_head = (rt->input_head + 1U) % HOST_INPUT_Q_CAP;
         got = true;
     }
-    pthread_mutex_unlock(&rt->input_mu);
+    emu_mutex_unlock(&rt->input_mu);
     return got;
 }
 
@@ -966,9 +895,9 @@ static bool host_input_has_pending(EmuRuntime *rt) {
     if (!rt) {
         return false;
     }
-    pthread_mutex_lock(&rt->input_mu);
+    emu_mutex_lock(&rt->input_mu);
     bool pending = (rt->input_head != rt->input_tail);
-    pthread_mutex_unlock(&rt->input_mu);
+    emu_mutex_unlock(&rt->input_mu);
     return pending;
 }
 
@@ -1078,420 +1007,52 @@ static void main_ui_on_power_reset(void *ctx) {
     host_input_push(mctx->rt, &ev);
 }
 
-typedef struct PuppetContext {
-    IvoryCpu       *cpu;
-    MerlinBoard    *board;
-    IvoryMem       *mem;
-    DebugCtlServer *dbg;
-    uint32_t        break_vma;
-    bool            has_break;
-    bool            sdl_opened;
-    bool            quit_requested;
-    IvoryStatus     last_run_status;
-    bool            had_error;
-} PuppetContext;
+typedef struct PuppetStdoutState {
+    bool saw_err;
+} PuppetStdoutState;
 
-static void puppet_record_new_kbd_packets(PuppetContext *ctx, uint16_t old_tail) {
-    if (!ctx || !ctx->dbg || !ctx->dbg->ckpts) {
-        return;
+static bool puppet_stdout_write(void *ctx, const char *buf, size_t len) {
+    PuppetStdoutState *st = (PuppetStdoutState *)ctx;
+    if (st && len >= 4U && strncmp(buf, "ERR ", 4U) == 0) {
+        st->saw_err = true;
     }
-    const Xl1200Console *con = &ctx->board->console;
-    uint16_t pos = old_tail;
-    while (pos != con->kbd_tail) {
-        ivory_ckpt_record_key(ctx->dbg->ckpts, ctx->cpu->instr_count, con->kbd_queue[pos]);
-        pos = (uint16_t)((pos + 1U) % XL1200_KBD_QUEUE_CAP);
+    if (len > 0U) {
+        (void)fwrite(buf, 1U, len, stdout);
+        fflush(stdout);
     }
+    return true;
 }
 
-static void puppet_print_state_line(const char *cmd, const PuppetContext *ctx) {
-    size_t vram_nonzero = 0U;
-    size_t vram_nonbg = 0U;
-    uint64_t vram_hash = 0U;
-    debug_ctl_compute_vram_metrics(ctx->board, ctx->mem, &vram_nonzero, &vram_nonbg, &vram_hash);
-    printf("OK %s instr=%" PRIu64 " pc=%s:0x%08X leds=0x%08X vram_nonzero=%zu "
-           "vram_nonbg=%zu vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X halted=%s\n",
-           cmd,
-           ctx->cpu->instr_count,
-           pc_phase_name(ctx->cpu),
-           (uint32_t)ctx->cpu->pc.q.pointer,
-           ctx->board->leds,
-           vram_nonzero,
-           vram_nonbg,
-           vram_hash,
-           ctx->board->console.video_ctrl,
-           ctx->cpu->halted ? "true" : "false");
-    fflush(stdout);
-}
-
-static char *trim_whitespace(char *s) {
-    while (*s != '\0' && isspace((unsigned char)*s)) {
-        s++;
-    }
-    size_t len = strlen(s);
-    while (len > 0U && isspace((unsigned char)s[len - 1U])) {
-        s[--len] = '\0';
-    }
-    return s;
-}
-
-static bool puppet_exec_command(PuppetContext *ctx, char *raw_line) {
-    char *line = trim_whitespace(raw_line);
-    if (line[0] == '\0' || line[0] == '#') {
-        return true;
-    }
-
-    /* Extract command token without destroying spaces in trailing `type <text>` */
-    char *sp = line;
-    while (*sp != '\0' && !isspace((unsigned char)*sp)) {
-        sp++;
-    }
-    char *rest = sp;
-    if (*sp != '\0') {
-        *sp = '\0';
-        rest = sp + 1;
-        while (*rest != '\0' && (*rest == ' ' || *rest == '\t')) {
-            rest++;
-        }
-    }
-
-    if (strcmp(line, "state") == 0) {
-        puppet_print_state_line("state", ctx);
-        return true;
-    }
-
-    if (strcmp(line, "quit") == 0) {
-        ctx->quit_requested = true;
-        printf("OK quit\n");
-        fflush(stdout);
-        return true;
-    }
-
-    if (strcmp(line, "step") == 0) {
-        uint64_t n = 0U;
-        if (!parse_u64(rest, 0, &n) || n == 0U) {
-            printf("ERR step invalid count '%s'\n", rest);
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        uint64_t exec = 0U;
-        IvoryStatus st = debug_ctl_run_budget(ctx->cpu, ctx->board, ctx->mem, ctx->dbg, n,
-                                              ctx->break_vma, ctx->has_break, ctx->sdl_opened, &exec);
-        ctx->last_run_status = st;
-        if ((int)st < 0) {
-            printf("ERR step status=%d (%s) executed=%" PRIu64 " pc=%s:0x%08X\n",
-                   (int)st, debug_ctl_status_name(st), exec, pc_phase_name(ctx->cpu),
-                   (uint32_t)ctx->cpu->pc.q.pointer);
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        puppet_print_state_line("step", ctx);
-        return true;
-    }
-
-    if (strcmp(line, "wait-vram") == 0) {
-        char arg1[64] = {0};
-        char arg2[64] = {0};
-        int ntok = sscanf(rest, "%63s %63s", arg1, arg2);
-        uint64_t max_steps = 0U;
-        uint64_t chunk = PUPPET_DEFAULT_WAIT_CHUNK;
-        if (ntok < 1 || !parse_u64(arg1, 0, &max_steps) || max_steps == 0U) {
-            printf("ERR wait-vram invalid max_steps '%s'\n", rest);
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        if (ntok >= 2 && (!parse_u64(arg2, 0, &chunk) || chunk == 0U)) {
-            printf("ERR wait-vram invalid chunk '%s'\n", arg2);
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-
-        uint64_t initial_hash = 0U;
-        debug_ctl_compute_vram_metrics(ctx->board, ctx->mem, NULL, NULL, &initial_hash);
-
-        uint64_t total = 0U;
-        bool changed = false;
-        uint64_t cur_hash = initial_hash;
-        IvoryStatus st = IVORY_OK;
-
-        while (total < max_steps && !ctx->cpu->halted && !ctx->board->console.quit_requested) {
-            uint64_t slice = (max_steps - total < chunk) ? (max_steps - total) : chunk;
-            uint64_t exec = 0U;
-            st = debug_ctl_run_budget(ctx->cpu, ctx->board, ctx->mem, ctx->dbg, slice,
-                                      ctx->break_vma, ctx->has_break, ctx->sdl_opened, &exec);
-            ctx->last_run_status = st;
-            total += exec;
-
-            debug_ctl_compute_vram_metrics(ctx->board, ctx->mem, NULL, NULL, &cur_hash);
-            if (cur_hash != initial_hash) {
-                changed = true;
-                break;
-            }
-            if (st != IVORY_OK || exec == 0U) {
-                break;
-            }
-            if (ctx->has_break && (uint32_t)ctx->cpu->pc.q.pointer == ctx->break_vma) {
-                break;
-            }
-        }
-
-        if ((int)st < 0) {
-            printf("ERR wait-vram status=%d (%s) steps=%" PRIu64 " pc=%s:0x%08X\n",
-                   (int)st, debug_ctl_status_name(st), total, pc_phase_name(ctx->cpu),
-                   (uint32_t)ctx->cpu->pc.q.pointer);
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-
-        size_t vram_nonzero = 0U;
-        size_t vram_nonbg = 0U;
-        debug_ctl_compute_vram_metrics(ctx->board, ctx->mem, &vram_nonzero, &vram_nonbg, &cur_hash);
-        printf("OK wait-vram changed=%s steps=%" PRIu64 " instr=%" PRIu64
-               " pc=%s:0x%08X leds=0x%08X vram_nonzero=%zu vram_nonbg=%zu "
-               "vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X halted=%s\n",
-               changed ? "true" : "false",
-               total,
-               ctx->cpu->instr_count,
-               pc_phase_name(ctx->cpu),
-               (uint32_t)ctx->cpu->pc.q.pointer,
-               ctx->board->leds,
-               vram_nonzero,
-               vram_nonbg,
-               cur_hash,
-               ctx->board->console.video_ctrl,
-               ctx->cpu->halted ? "true" : "false");
-        fflush(stdout);
-        return true;
-    }
-
-    const IvoryCoreApi *api = (ctx->dbg && ctx->dbg->core) ? ctx->dbg->core->api : NULL;
-
-    if (strcmp(line, "key") == 0) {
-        if (*rest == '\0') {
-            printf("ERR key requires a key name\n");
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        uint16_t old_tail = ctx->board->console.kbd_tail;
-        if (!api || !api->console_hw_push_named_key(&ctx->board->console, rest, true, false)) {
-            printf("ERR key unknown '%s'\n", rest);
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        ctx->board->dma_service_pending |= 0x01U;
-        puppet_record_new_kbd_packets(ctx, old_tail);
-        IvoryStatus st = debug_ctl_run_budget(ctx->cpu, ctx->board, ctx->mem, ctx->dbg,
-                                              PUPPET_KEY_EDGE_STEPS,
-                                              ctx->break_vma, ctx->has_break, ctx->sdl_opened, NULL);
-        ctx->last_run_status = st;
-        if ((int)st < 0) {
-            printf("ERR key status=%d (%s) name=%s\n", (int)st, debug_ctl_status_name(st), rest);
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        api = (ctx->dbg && ctx->dbg->core) ? ctx->dbg->core->api : NULL;
-        old_tail = ctx->board->console.kbd_tail;
-        if (api) {
-            (void)api->console_hw_push_named_key(&ctx->board->console, rest, false, true);
-            ctx->board->dma_service_pending |= 0x01U;
-            puppet_record_new_kbd_packets(ctx, old_tail);
-        }
-        st = debug_ctl_run_budget(ctx->cpu, ctx->board, ctx->mem, ctx->dbg, PUPPET_KEY_EDGE_STEPS,
-                                  ctx->break_vma, ctx->has_break, ctx->sdl_opened, NULL);
-        ctx->last_run_status = st;
-        if ((int)st < 0) {
-            printf("ERR key status=%d (%s) name=%s\n", (int)st, debug_ctl_status_name(st), rest);
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        puppet_print_state_line("key", ctx);
-        return true;
-    }
-
-    if (strcmp(line, "keydown") == 0) {
-        uint16_t old_tail = ctx->board->console.kbd_tail;
-        if (*rest == '\0' || !api ||
-            !api->console_hw_push_named_key(&ctx->board->console, rest, true, false)) {
-            printf("ERR keydown unknown '%s'\n", rest);
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        ctx->board->dma_service_pending |= 0x01U;
-        puppet_record_new_kbd_packets(ctx, old_tail);
-        printf("OK keydown name=%s\n", rest);
-        fflush(stdout);
-        return true;
-    }
-
-    if (strcmp(line, "keyup") == 0) {
-        uint16_t old_tail = ctx->board->console.kbd_tail;
-        if (*rest == '\0' || !api ||
-            !api->console_hw_push_named_key(&ctx->board->console, rest, false, true)) {
-            printf("ERR keyup unknown '%s'\n", rest);
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        ctx->board->dma_service_pending |= 0x01U;
-        puppet_record_new_kbd_packets(ctx, old_tail);
-        printf("OK keyup name=%s\n", rest);
-        fflush(stdout);
-        return true;
-    }
-
-    if (strcmp(line, "type") == 0) {
-        size_t sent = 0U;
-        for (const char *p = rest; *p != '\0'; p++) {
-            int ch = (unsigned char)*p;
-            if (*p == '\\' && p[1] != '\0') {
-                p++;
-                switch (*p) {
-                case 'n':  ch = '\n'; break;
-                case 'r':  ch = '\r'; break;
-                case 't':  ch = '\t'; break;
-                case 'b':  ch = '\b'; break;
-                case 'e':  ch = 0x1B; break;
-                case '\\': ch = '\\'; break;
-                default:   ch = (unsigned char)*p; break;
-                }
-            }
-            api = (ctx->dbg && ctx->dbg->core) ? ctx->dbg->core->api : NULL;
-            uint16_t old_tail = ctx->board->console.kbd_tail;
-            if (!api || !api->console_hw_push_ascii(&ctx->board->console, ch)) {
-                printf("ERR type unsupported char 0x%02X\n", (unsigned)ch);
-                fflush(stdout);
-                ctx->had_error = true;
-                return false;
-            }
-            ctx->board->dma_service_pending |= 0x01U;
-            puppet_record_new_kbd_packets(ctx, old_tail);
-            sent++;
-            IvoryStatus st = debug_ctl_run_budget(ctx->cpu, ctx->board, ctx->mem, ctx->dbg,
-                                                  PUPPET_KEY_EDGE_STEPS,
-                                                  ctx->break_vma, ctx->has_break, ctx->sdl_opened, NULL);
-            ctx->last_run_status = st;
-            if ((int)st < 0) {
-                printf("ERR type status=%d (%s) sent=%zu\n", (int)st, debug_ctl_status_name(st), sent);
-                fflush(stdout);
-                ctx->had_error = true;
-                return false;
-            }
-        }
-        uint64_t vram_hash = 0U;
-        debug_ctl_compute_vram_metrics(ctx->board, ctx->mem, NULL, NULL, &vram_hash);
-        printf("OK type chars=%zu instr=%" PRIu64 " pc=%s:0x%08X leds=0x%08X vram_hash=0x%016" PRIX64 "\n",
-               sent, ctx->cpu->instr_count, pc_phase_name(ctx->cpu),
-               (uint32_t)ctx->cpu->pc.q.pointer, ctx->board->leds, vram_hash);
-        fflush(stdout);
-        return true;
-    }
-
-    if (strcmp(line, "mouse") == 0) {
-        char sdx[32] = {0};
-        char sdy[32] = {0};
-        char sbtn[32] = {0};
-        int64_t dx = 0;
-        int64_t dy = 0;
-        uint64_t btn = ctx->board->console.mouse_buttons;
-        int ntok = sscanf(rest, "%31s %31s %31s", sdx, sdy, sbtn);
-        if (ntok < 2 || !parse_i64(sdx, 0, &dx) || !parse_i64(sdy, 0, &dy) ||
-            (ntok >= 3 && (!parse_u64(sbtn, 0, &btn) || btn > 0xFFU)) || !api) {
-            printf("ERR mouse invalid args '%s'\n", rest);
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        if (ctx->dbg && ctx->dbg->ckpts) {
-            ivory_ckpt_record_mouse(ctx->dbg->ckpts, ctx->cpu->instr_count,
-                                    (int32_t)dx, (int32_t)dy, (uint8_t)btn);
-        }
-        api->console_hw_push_mouse(&ctx->board->console, (int32_t)dx, (int32_t)dy, (uint8_t)btn);
-        ctx->board->dma_service_pending |= 0x01U;
-        printf("OK mouse dx=%" PRId64 " dy=%" PRId64 " buttons=0x%02X\n",
-               dx, dy, (unsigned)btn);
-        fflush(stdout);
-        return true;
-    }
-
-    if (strcmp(line, "dump") == 0) {
-        if (*rest == '\0') {
-            printf("ERR dump requires a path\n");
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        IvoryStatus st = debug_ctl_dump_vram_pbm(rest, ctx->board, ctx->mem, false);
-        if (st != IVORY_OK) {
-            printf("ERR dump path=%s status=%d (%s)\n", rest, (int)st, debug_ctl_status_name(st));
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        uint64_t vram_hash = 0U;
-        debug_ctl_compute_vram_metrics(ctx->board, ctx->mem, NULL, NULL, &vram_hash);
-        printf("OK dump path=%s vram_hash=0x%016" PRIX64 "\n", rest, vram_hash);
-        fflush(stdout);
-        return true;
-    }
-
-    if (strcmp(line, "dump-panel") == 0) {
-        if (*rest == '\0') {
-            printf("ERR dump-panel requires a path\n");
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        ctx->board->console.cpu_halted = ctx->cpu->halted;
-        ctx->board->console.cpu_paused = (ctx->dbg && ctx->dbg->active) ? ctx->dbg->paused : false;
-        IvoryStatus st = debug_ctl_dump_panel_ppm(rest, &ctx->board->console, ctx->mem, false);
-        if (st != IVORY_OK) {
-            printf("ERR dump-panel path=%s status=%d (%s)\n", rest, (int)st, debug_ctl_status_name(st));
-            fflush(stdout);
-            ctx->had_error = true;
-            return false;
-        }
-        uint64_t vram_hash = 0U;
-        debug_ctl_compute_vram_metrics(ctx->board, ctx->mem, NULL, NULL, &vram_hash);
-        printf("OK dump-panel path=%s vram_hash=0x%016" PRIX64 "\n", rest, vram_hash);
-        fflush(stdout);
-        return true;
-    }
-
-    printf("ERR unknown command '%s'\n", line);
-    fflush(stdout);
-    ctx->had_error = true;
-    return false;
-}
-
-static bool puppet_run_buffer(PuppetContext *ctx, const char *script) {
+static bool puppet_run_buffer(DebugCtlServer *dbg, IvoryCpu *cpu, MerlinBoard *board,
+                              IvoryMem *mem, bool sdl_opened, const char *script,
+                              bool *out_had_error) {
     size_t len = strlen(script);
     char *copy = (char *)malloc(len + 1U);
     if (!copy) {
         fprintf(stderr, "error: out of memory copying puppet script\n");
-        ctx->had_error = true;
+        if (out_had_error) {
+            *out_had_error = true;
+        }
         return false;
     }
     memcpy(copy, script, len + 1U);
 
+    PuppetStdoutState st = { .saw_err = false };
+    DebugCtlSink sink = { .write = puppet_stdout_write, .ctx = &st };
+
     char *p = copy;
-    while (*p != '\0' && !ctx->quit_requested && !ctx->board->console.quit_requested) {
+    while (*p != '\0' && !dbg->quit_requested && !board->console.quit_requested) {
         char *sep = p;
         while (*sep != '\0' && *sep != ';' && *sep != '\n' && *sep != '\r') {
             sep++;
         }
         char saved = *sep;
         *sep = '\0';
-        bool ok = puppet_exec_command(ctx, p);
-        if (!ok) {
+        (void)debug_ctl_exec(dbg, &sink, p, cpu, board, mem, sdl_opened, true);
+        if (st.saw_err || (int)cpu->last_status < 0) {
+            if (out_had_error) {
+                *out_had_error = true;
+            }
             free(copy);
             return false;
         }
@@ -1502,58 +1063,82 @@ static bool puppet_run_buffer(PuppetContext *ctx, const char *script) {
     }
 
     free(copy);
-    return true;
+    if (st.saw_err && out_had_error) {
+        *out_had_error = true;
+    }
+    return !st.saw_err;
 }
 
-static bool puppet_run_file(PuppetContext *ctx, const char *path) {
+static bool puppet_run_file(DebugCtlServer *dbg, IvoryCpu *cpu, MerlinBoard *board,
+                            IvoryMem *mem, bool sdl_opened, const char *path,
+                            bool *out_had_error) {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
         fprintf(stderr, "error: failed to open puppet file '%s'\n", path);
-        ctx->had_error = true;
+        if (out_had_error) {
+            *out_had_error = true;
+        }
         return false;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) {
+    if (emu_fseek64(fp, 0U, SEEK_END) != 0) {
         fclose(fp);
-        ctx->had_error = true;
+        if (out_had_error) {
+            *out_had_error = true;
+        }
         return false;
     }
-    long flen = ftell(fp);
-    if (flen < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+    int64_t flen = emu_ftell64(fp);
+    if (flen < 0 || emu_fseek64(fp, 0U, SEEK_SET) != 0) {
         fclose(fp);
-        ctx->had_error = true;
+        if (out_had_error) {
+            *out_had_error = true;
+        }
         return false;
     }
     size_t len = (size_t)flen;
     char *buf = (char *)malloc(len + 1U);
     if (!buf) {
         fclose(fp);
-        ctx->had_error = true;
+        if (out_had_error) {
+            *out_had_error = true;
+        }
         return false;
     }
     if (len > 0U && fread(buf, 1U, len, fp) != len) {
         free(buf);
         fclose(fp);
-        ctx->had_error = true;
+        if (out_had_error) {
+            *out_had_error = true;
+        }
         return false;
     }
     buf[len] = '\0';
     fclose(fp);
 
-    bool ok = puppet_run_buffer(ctx, buf);
+    bool ok = puppet_run_buffer(dbg, cpu, board, mem, sdl_opened, buf, out_had_error);
     free(buf);
     return ok;
 }
 
-static bool puppet_run_stdio(PuppetContext *ctx) {
+static bool puppet_run_stdio(DebugCtlServer *dbg, IvoryCpu *cpu, MerlinBoard *board,
+                             IvoryMem *mem, bool sdl_opened, bool *out_had_error) {
+    PuppetStdoutState st = { .saw_err = false };
+    DebugCtlSink sink = { .write = puppet_stdout_write, .ctx = &st };
     char line[4096];
-    while (!ctx->quit_requested && !ctx->board->console.quit_requested &&
+    while (!dbg->quit_requested && !board->console.quit_requested &&
            fgets(line, sizeof(line), stdin) != NULL) {
-        (void)puppet_exec_command(ctx, line);
-        if ((int)ctx->last_run_status < 0) {
+        (void)debug_ctl_exec(dbg, &sink, line, cpu, board, mem, sdl_opened, true);
+        if ((int)cpu->last_status < 0) {
+            if (out_had_error) {
+                *out_had_error = true;
+            }
             return false;
         }
     }
-    return !ctx->had_error && ((int)ctx->last_run_status >= 0);
+    if (st.saw_err && out_had_error) {
+        *out_had_error = true;
+    }
+    return !st.saw_err && ((int)cpu->last_status >= 0);
 }
 
 static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
@@ -1658,76 +1243,8 @@ static void perform_cold_power_reset(IvoryCpu *cpu, MerlinBoard *board,
 }
 
 /* ========================================================================== *
- * Threaded Continuous Runtime (main=SDL/UI, emu_thread=CPU, dbg_thread=IPC)  *
+ * Strict 2-Thread Continuous Runtime (Main Thread = SDL/UI/IPC, emu_thread)  *
  * ========================================================================== */
-
-static struct timespec make_mono_deadline_us(uint64_t delta_us) {
-    struct timespec ts;
-    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t ns = (uint64_t)ts.tv_nsec + delta_us * UINT64_C(1000);
-    ts.tv_sec += (time_t)(ns / UINT64_C(1000000000));
-    ts.tv_nsec = (long)(ns % UINT64_C(1000000000));
-    return ts;
-}
-
-static void *dbg_thread_main(void *arg) {
-    EmuRuntime *rt = (EmuRuntime *)arg;
-    DebugCtlServer *dbg = rt->dbg;
-
-    while (!atomic_load(&rt->stop_requested) && !g_stop_requested && !atomic_load(&rt->emu_done)) {
-        struct pollfd fds[2U + DEBUG_CTL_MAX_CLIENTS];
-        nfds_t nfds = 0U;
-
-        fds[nfds].fd = rt->dbg_wake_pipe[0];
-        fds[nfds].events = POLLIN;
-        fds[nfds].revents = 0;
-        nfds++;
-
-        /* Only dbg_thread modifies dbg->clients[] once running, so snapshotting fds is lock-free */
-        if (dbg->active && dbg->listen_fd >= 0) {
-            fds[nfds].fd = dbg->listen_fd;
-            fds[nfds].events = POLLIN;
-            fds[nfds].revents = 0;
-            nfds++;
-            for (size_t i = 0U; i < DEBUG_CTL_MAX_CLIENTS; i++) {
-                if (dbg->clients[i].fd >= 0) {
-                    fds[nfds].fd = dbg->clients[i].fd;
-                    fds[nfds].events = POLLIN;
-                    fds[nfds].revents = 0;
-                    nfds++;
-                }
-            }
-        }
-
-        int pr = poll(fds, nfds, 50);
-        if (pr <= 0) {
-            continue;
-        }
-        if ((fds[0].revents & POLLIN) != 0) {
-            pipe_drain(rt->dbg_wake_pipe[0]);
-        }
-        bool sock_ready = false;
-        for (nfds_t i = 1U; i < nfds; i++) {
-            if (fds[i].revents != 0) {
-                sock_ready = true;
-                break;
-            }
-        }
-        if (!sock_ready) {
-            continue;
-        }
-
-        rt_lock_state(rt);
-        /* Never call SDL functions from dbg_thread (sdl_opened = false) */
-        (void)debug_ctl_poll(dbg, rt->cpu, rt->board, rt->mem, false);
-        if (dbg->quit_requested || rt->board->console.quit_requested) {
-            rt_signal_stop(rt);
-        }
-        rt_unlock_state(rt, true);
-    }
-
-    return NULL;
-}
 
 static void *emu_thread_main(void *arg) {
     EmuRuntime *rt = (EmuRuntime *)arg;
@@ -1742,14 +1259,14 @@ static void *emu_thread_main(void *arg) {
     uint32_t idle_streak = 0U;
     uint32_t idle_cooldown = 0U;
 
-    pthread_mutex_lock(&rt->state_mu);
+    emu_mutex_lock(&rt->state_mu);
 
     while (!atomic_load(&rt->stop_requested) && !g_stop_requested &&
            !dbg->quit_requested && !board->console.quit_requested) {
         if (atomic_load(&rt->ctl_waiters) > 0) {
             while (atomic_load(&rt->ctl_waiters) > 0 &&
                    !atomic_load(&rt->stop_requested) && !g_stop_requested) {
-                (void)pthread_cond_wait(&rt->wake_cv, &rt->state_mu);
+                emu_cond_wait(&rt->wake_cv, &rt->state_mu);
             }
             continue;
         }
@@ -1912,8 +1429,7 @@ static void *emu_thread_main(void *arg) {
             board->console.cpu_halted = cpu->halted;
             board->console.cpu_paused = false;
             debug_ctl_clock_reset_anchor(dbg);
-            struct timespec dl = make_mono_deadline_us(16000U);
-            (void)pthread_cond_timedwait(&rt->wake_cv, &rt->state_mu, &dl);
+            (void)emu_cond_timedwait_us(&rt->wake_cv, &rt->state_mu, 16000U);
             continue;
         }
 
@@ -1923,8 +1439,7 @@ static void *emu_thread_main(void *arg) {
             debug_ctl_clock_reset_anchor(dbg);
             idle_streak = 0U;
             idle_cooldown = 0U;
-            struct timespec dl = make_mono_deadline_us(16000U);
-            (void)pthread_cond_timedwait(&rt->wake_cv, &rt->state_mu, &dl);
+            (void)emu_cond_timedwait_us(&rt->wake_cv, &rt->state_mu, 16000U);
             continue;
         }
 
@@ -2055,10 +1570,9 @@ static void *emu_thread_main(void *arg) {
                     wait_us = MAIN_IDLE_YIELD_MAX_US;
                 }
                 if (wait_us >= MAIN_IDLE_YIELD_MIN_US) {
-                    uint64_t t0_ns = main_now_mono_ns();
-                    struct timespec dl = make_mono_deadline_us(wait_us);
-                    (void)pthread_cond_timedwait(&rt->wake_cv, &rt->state_mu, &dl);
-                    uint64_t t1_ns = main_now_mono_ns();
+                    uint64_t t0_ns = emu_mono_ns();
+                    (void)emu_cond_timedwait_us(&rt->wake_cv, &rt->state_mu, wait_us);
+                    uint64_t t1_ns = emu_mono_ns();
                     uint64_t slept_us = (t1_ns > t0_ns) ? ((t1_ns - t0_ns) / UINT64_C(1000)) : 0U;
                     dbg->idle_yield_count++;
                     dbg->idle_yield_us += slept_us;
@@ -2092,11 +1606,9 @@ static void *emu_thread_main(void *arg) {
         run_status = halt_status;
     }
     rt->run_status = run_status;
-    pthread_mutex_unlock(&rt->state_mu);
+    emu_mutex_unlock(&rt->state_mu);
 
     atomic_store(&rt->emu_done, true);
-    pipe_signal_byte(rt->main_stop_pipe[1]);
-    pipe_signal_byte(rt->dbg_wake_pipe[1]);
     return NULL;
 }
 
@@ -2152,14 +1664,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(*board));
-    IvoryMem *mem = (IvoryMem *)alloc_page_aligned(sizeof(*mem));
-    IvoryCpu *cpu = (IvoryCpu *)alloc_page_aligned(sizeof(*cpu));
+    MerlinBoard *board = (MerlinBoard *)emu_aligned_alloc(4096U, sizeof(*board));
+    IvoryMem *mem = (IvoryMem *)emu_aligned_alloc(4096U, sizeof(*mem));
+    IvoryCpu *cpu = (IvoryCpu *)emu_aligned_alloc(4096U, sizeof(*cpu));
     if (!board || !mem || !cpu) {
         fprintf(stderr, "error: out of memory allocating page-aligned emulator state\n");
-        free(cpu);
-        free(mem);
-        free(board);
+        emu_aligned_free(cpu);
+        emu_aligned_free(mem);
+        emu_aligned_free(board);
         return 1;
     }
 
@@ -2172,6 +1684,7 @@ int main(int argc, char **argv) {
     bool mem_mlocked = false;
     bool board_mlocked = false;
     EthSlirpBackend *eth_slirp = NULL;
+    EthTapBackend *eth_tap = NULL;
 
     IvoryCoreLoader core_loader;
     memset(&core_loader, 0, sizeof(core_loader));
@@ -2186,26 +1699,25 @@ int main(int argc, char **argv) {
     dbg.idle_yield_enabled = cfg.idle_yield;
 
     if (cfg.mlock_state) {
-        bool ok_cpu = (mlock(cpu, sizeof(*cpu)) == 0);
+        bool ok_cpu = emu_mlock(cpu, sizeof(*cpu));
         if (ok_cpu) {
             cpu_mlocked = true;
         }
-        bool ok_mem = (mlock(mem, sizeof(*mem)) == 0);
+        bool ok_mem = emu_mlock(mem, sizeof(*mem));
         if (ok_mem) {
             mem_mlocked = true;
         }
-        bool ok_board = (mlock(board, sizeof(*board)) == 0);
+        bool ok_board = emu_mlock(board, sizeof(*board));
         if (ok_board) {
             board_mlocked = true;
         }
         if (ok_cpu && ok_mem && ok_board) {
             dbg.state_mlocked = true;
         } else {
-            fprintf(stderr, "warning: --mlock-state failed (%s); continuing unlocked\n",
-                    strerror(errno));
-            if (board_mlocked) { (void)munlock(board, sizeof(*board)); board_mlocked = false; }
-            if (mem_mlocked) { (void)munlock(mem, sizeof(*mem)); mem_mlocked = false; }
-            if (cpu_mlocked) { (void)munlock(cpu, sizeof(*cpu)); cpu_mlocked = false; }
+            fprintf(stderr, "warning: --mlock-state failed; continuing unlocked\n");
+            if (board_mlocked) { (void)emu_munlock(board, sizeof(*board)); board_mlocked = false; }
+            if (mem_mlocked) { (void)emu_munlock(mem, sizeof(*mem)); mem_mlocked = false; }
+            if (cpu_mlocked) { (void)emu_munlock(cpu, sizeof(*cpu)); cpu_mlocked = false; }
             dbg.state_mlocked = false;
         }
     }
@@ -2216,7 +1728,8 @@ int main(int argc, char **argv) {
         IvoryStatus st = ivory_core_loader_open(&core_loader, cfg.core_so_path,
                                                 core_err, sizeof(core_err));
         if (st != IVORY_OK || !core_loader.api) {
-            fprintf(stderr, "error: failed to load libivory_core.so: %s\n",
+            fprintf(stderr, "error: failed to load %s: %s\n",
+                    IVORY_CORE_FILENAME,
                     core_err[0] != '\0' ? core_err : debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
@@ -2232,7 +1745,12 @@ int main(int argc, char **argv) {
     input_ctx.board = board;
     input_ctx.rt = NULL;
 
-    /* Ignore SIGPIPE for AF_UNIX clients; handle SIGINT/SIGTERM for clean socket unlink */
+    /* Ignore SIGPIPE on POSIX; install clean stop handlers for IPC teardown */
+#if defined(_WIN32)
+    (void)SetConsoleCtrlHandler(handle_win_ctrl, TRUE);
+    (void)signal(SIGINT, handle_stop_signal);
+    (void)signal(SIGTERM, handle_stop_signal);
+#else
     (void)signal(SIGPIPE, SIG_IGN);
     {
         struct sigaction sa;
@@ -2243,6 +1761,7 @@ int main(int argc, char **argv) {
         (void)sigaction(SIGINT, &sa, NULL);
         (void)sigaction(SIGTERM, &sa, NULL);
     }
+#endif
 
     api->merlin_init(board, cfg.headless);
     main_apply_overscan_config(&board->console, cfg.overscan_trim);
@@ -2258,21 +1777,31 @@ int main(int argc, char **argv) {
         api->merlin_set_mac(board, cfg.eth_mac);
     }
     if (cfg.eth_tap_ifname) {
-        IvoryStatus st = api->eth_82586_open_tap(&board->eth, cfg.eth_tap_ifname);
-        if (st != IVORY_OK) {
-            fprintf(stderr, "error: failed to open Ethernet TAP '%s' (status %d: %s)\n",
-                    cfg.eth_tap_ifname, (int)st, debug_ctl_status_name(st));
+        char tap_err[256];
+        memset(tap_err, 0, sizeof(tap_err));
+        eth_tap = eth_tap_linux_open_tap(cfg.eth_tap_ifname, tap_err, sizeof(tap_err));
+        if (!eth_tap) {
+            fprintf(stderr, "error: failed to open Ethernet TAP '%s' (%s)\n",
+                    cfg.eth_tap_ifname, tap_err[0] != '\0' ? tap_err : "unknown error");
             exit_code = 1;
             goto cleanup;
         }
+        EthHostCallbacks cb;
+        eth_tap_linux_fill_callbacks(eth_tap, &cb);
+        api->eth_82586_set_callbacks(&board->eth, &cb, eth_tap_linux_summary(eth_tap));
     } else if (cfg.eth_veth_ifname) {
-        IvoryStatus st = api->eth_82586_open_packet(&board->eth, cfg.eth_veth_ifname);
-        if (st != IVORY_OK) {
-            fprintf(stderr, "error: failed to open Ethernet AF_PACKET '%s' (status %d: %s)\n",
-                    cfg.eth_veth_ifname, (int)st, debug_ctl_status_name(st));
+        char tap_err[256];
+        memset(tap_err, 0, sizeof(tap_err));
+        eth_tap = eth_tap_linux_open_packet(cfg.eth_veth_ifname, tap_err, sizeof(tap_err));
+        if (!eth_tap) {
+            fprintf(stderr, "error: failed to open Ethernet AF_PACKET '%s' (%s)\n",
+                    cfg.eth_veth_ifname, tap_err[0] != '\0' ? tap_err : "unknown error");
             exit_code = 1;
             goto cleanup;
         }
+        EthHostCallbacks cb;
+        eth_tap_linux_fill_callbacks(eth_tap, &cb);
+        api->eth_82586_set_callbacks(&board->eth, &cb, eth_tap_linux_summary(eth_tap));
     } else if (cfg.eth_user) {
         EthSlirpConfig scfg;
         memset(&scfg, 0, sizeof(scfg));
@@ -2482,11 +2011,11 @@ int main(int argc, char **argv) {
     bool use_realtime = (cfg.clock_mode == CLOCK_MODE_REALTIME) ||
                         (cfg.clock_mode == CLOCK_MODE_AUTO && !puppet_active && !cfg.has_steps);
 
-    /* Open live AF_UNIX debug/puppet control socket */
+    /* Open live local IPC (AF_UNIX / Win32 Named Pipe) and optional dual-stack TCP */
     if (cfg.debug_sock_path) {
         IvoryStatus st = debug_ctl_open(&dbg, cfg.debug_sock_path);
         if (st != IVORY_OK) {
-            fprintf(stderr, "error: failed to open debug socket '%s' (status %d: %s)\n",
+            fprintf(stderr, "error: failed to open debug IPC '%s' (status %d: %s)\n",
                     cfg.debug_sock_path, (int)st, debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
@@ -2495,15 +2024,30 @@ int main(int argc, char **argv) {
         fflush(stdout);
     } else if (!cfg.headless && !cfg.no_debug_sock && !puppet_active) {
         char auto_sock[DEBUG_CTL_PATH_CAP];
-        snprintf(auto_sock, sizeof(auto_sock), "/tmp/ivory-xl1200-%ld.sock", (long)getpid());
+        emu_ipc_default_local_path(emu_pid(), auto_sock, sizeof(auto_sock));
         IvoryStatus st = debug_ctl_open(&dbg, auto_sock);
         if (st == IVORY_OK) {
             printf("  debug_sock   = %s\n", dbg.sock_path);
             fflush(stdout);
         } else {
-            fprintf(stderr, "warning: failed to open auto debug socket '%s' (status %d: %s)\n",
+            fprintf(stderr, "warning: failed to open auto debug IPC '%s' (status %d: %s)\n",
                     auto_sock, (int)st, debug_ctl_status_name(st));
         }
+    }
+
+    if (cfg.debug_tcp_spec) {
+        char tcp_err[256];
+        memset(tcp_err, 0, sizeof(tcp_err));
+        IvoryStatus st = debug_ctl_open_tcp(&dbg, cfg.debug_tcp_spec, tcp_err, sizeof(tcp_err));
+        if (st != IVORY_OK) {
+            fprintf(stderr, "error: failed to open --debug-tcp '%s' (%s)\n",
+                    cfg.debug_tcp_spec, tcp_err[0] != '\0' ? tcp_err : debug_ctl_status_name(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+        printf("  debug_tcp    = %s (port=%u)\n",
+               dbg.tcp_listen_spec, (unsigned)debug_ctl_tcp_port(&dbg));
+        fflush(stdout);
     }
 
     /* Configure timer pacing mode (also overrides loaded legacy .snap external_clock) */
@@ -2525,27 +2069,17 @@ int main(int argc, char **argv) {
     }
 
     if (puppet_active) {
-        PuppetContext pctx;
-        memset(&pctx, 0, sizeof(pctx));
-        pctx.cpu = cpu;
-        pctx.board = board;
-        pctx.mem = mem;
-        pctx.dbg = &dbg;
-        pctx.break_vma = cfg.break_vma;
-        pctx.has_break = cfg.has_break;
-        pctx.sdl_opened = sdl_opened;
-        pctx.last_run_status = IVORY_OK;
-
+        bool had_error = false;
         bool ok = true;
         if (cfg.puppet_inline) {
-            ok = puppet_run_buffer(&pctx, cfg.puppet_inline);
+            ok = puppet_run_buffer(&dbg, cpu, board, mem, sdl_opened, cfg.puppet_inline, &had_error);
         } else if (cfg.puppet_file) {
-            ok = puppet_run_file(&pctx, cfg.puppet_file);
+            ok = puppet_run_file(&dbg, cpu, board, mem, sdl_opened, cfg.puppet_file, &had_error);
         } else {
-            ok = puppet_run_stdio(&pctx);
+            ok = puppet_run_stdio(&dbg, cpu, board, mem, sdl_opened, &had_error);
         }
-        run_status = pctx.last_run_status;
-        if (!ok || pctx.had_error || (int)run_status < 0) {
+        run_status = ((int)cpu->last_status < 0) ? cpu->last_status : IVORY_OK;
+        if (!ok || had_error || (int)run_status < 0) {
             exit_code = 1;
         }
     } else {
@@ -2554,7 +2088,7 @@ int main(int argc, char **argv) {
                                               cfg.max_steps, cfg.break_vma, cfg.has_break,
                                               sdl_opened, NULL);
         } else {
-            /* Threaded continuous execution: main=SDL/wait, emu_thread=CPU, dbg_thread=IPC */
+            /* Strict 2-thread continuous execution: Main Thread = SDL/UI/IPC, emu_thread = CPU */
             EmuRuntime rt;
             memset(&rt, 0, sizeof(rt));
             rt.cfg = &cfg;
@@ -2568,37 +2102,17 @@ int main(int argc, char **argv) {
             rt.has_break = cfg.has_break;
             rt.sdl_opened = sdl_opened;
             rt.run_status = IVORY_OK;
-            rt.main_stop_pipe[0] = -1;
-            rt.main_stop_pipe[1] = -1;
-            rt.dbg_wake_pipe[0] = -1;
-            rt.dbg_wake_pipe[1] = -1;
             atomic_init(&rt.ctl_waiters, 0);
             atomic_init(&rt.stop_requested, false);
             atomic_init(&rt.emu_done, false);
 
-            if (!pipe_init_nonblock(rt.main_stop_pipe)) {
-                fprintf(stderr, "error: pipe() failed: %s\n", strerror(errno));
-                exit_code = 1;
-                goto cleanup;
-            }
-            if (!pipe_init_nonblock(rt.dbg_wake_pipe)) {
-                fprintf(stderr, "error: pipe() failed: %s\n", strerror(errno));
-                close(rt.main_stop_pipe[0]);
-                close(rt.main_stop_pipe[1]);
-                exit_code = 1;
-                goto cleanup;
-            }
+            emu_mutex_init(&rt.state_mu);
+            emu_mutex_init(&rt.input_mu);
+            emu_cond_init(&rt.wake_cv);
 
-            pthread_mutex_init(&rt.state_mu, NULL);
-            pthread_mutex_init(&rt.input_mu, NULL);
-            {
-                pthread_condattr_t cattr;
-                pthread_condattr_init(&cattr);
-                (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-                pthread_cond_init(&rt.wake_cv, &cattr);
-                pthread_condattr_destroy(&cattr);
-            }
-
+#if defined(_WIN32)
+            g_win_ctrl_wake_cv = &rt.wake_cv;
+#endif
             input_ctx.rt = &rt;
             if (sdl_opened) {
                 Xl1200UiCallbacks ui_cb;
@@ -2609,61 +2123,44 @@ int main(int argc, char **argv) {
                 ui_cb.on_power_reset = main_ui_on_power_reset;
                 sdl_console_set_ui_callbacks(&board->console, &ui_cb);
             }
-            g_signal_main_wake_fd = rt.main_stop_pipe[1];
-            g_signal_dbg_wake_fd = rt.dbg_wake_pipe[1];
 
-            pthread_t emu_tid;
-            pthread_t dbg_tid;
-            bool emu_started = false;
-            bool dbg_started = false;
-
-            if (pthread_create(&emu_tid, NULL, emu_thread_main, &rt) != 0) {
+            EmuThread emu_tid;
+            memset(&emu_tid, 0, sizeof(emu_tid));
+            bool emu_started = emu_thread_create(&emu_tid, emu_thread_main, &rt);
+            if (!emu_started) {
                 fprintf(stderr, "error: failed to spawn emu_thread\n");
                 exit_code = 1;
-            } else {
-                emu_started = true;
-                if (dbg.active) {
-                    if (pthread_create(&dbg_tid, NULL, dbg_thread_main, &rt) != 0) {
-                        fprintf(stderr, "error: failed to spawn dbg_thread\n");
-                        rt_signal_stop(&rt);
-                        exit_code = 1;
-                    } else {
-                        dbg_started = true;
-                    }
-                }
             }
 
             if (emu_started && exit_code == 0) {
-                if (sdl_opened) {
-                    while (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
-                           !atomic_load(&rt.emu_done)) {
+                while (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
+                       !atomic_load(&rt.emu_done)) {
+                    if (sdl_opened || dbg.active) {
                         rt_lock_state(&rt);
-                        sdl_console_poll_events(&board->console);
+                        if (sdl_opened) {
+                            sdl_console_poll_events(&board->console);
+                        }
+                        bool dbg_handled = false;
+                        if (dbg.active) {
+                            dbg_handled = debug_ctl_poll(&dbg, cpu, board, mem, sdl_opened);
+                            if (dbg.quit_requested || board->console.quit_requested) {
+                                rt_signal_stop(&rt);
+                            }
+                        }
                         bool had_input = main_drain_panel_flags(&rt, &board->console) ||
                                          host_input_has_pending(&rt);
-                        bool tex_dirty = sdl_console_prepare_frame(&board->console, mem);
-                        rt_unlock_state(&rt, had_input);
+                        bool tex_dirty = sdl_opened ? sdl_console_prepare_frame(&board->console, mem)
+                                                    : false;
+                        rt_unlock_state(&rt, had_input || dbg_handled);
 
-                        sdl_console_flush_present(&board->console, tex_dirty);
-
-                        struct pollfd pfd;
-                        pfd.fd = rt.main_stop_pipe[0];
-                        pfd.events = POLLIN;
-                        pfd.revents = 0;
-                        if (poll(&pfd, 1, 16) > 0 && (pfd.revents & POLLIN) != 0) {
-                            pipe_drain(rt.main_stop_pipe[0]);
+                        if (sdl_opened) {
+                            sdl_console_flush_present(&board->console, tex_dirty);
                         }
                     }
-                } else {
-                    while (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
-                           !atomic_load(&rt.emu_done)) {
-                        struct pollfd pfd;
-                        pfd.fd = rt.main_stop_pipe[0];
-                        pfd.events = POLLIN;
-                        pfd.revents = 0;
-                        if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN) != 0) {
-                            pipe_drain(rt.main_stop_pipe[0]);
-                        }
+
+                    if (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
+                        !atomic_load(&rt.emu_done)) {
+                        emu_sleep_us(sdl_opened ? 8000U : 5000U);
                     }
                 }
             }
@@ -2673,25 +2170,19 @@ int main(int argc, char **argv) {
             rt_unlock_state(&rt, true);
 
             if (emu_started) {
-                (void)pthread_join(emu_tid, NULL);
-            }
-            if (dbg_started) {
-                (void)pthread_join(dbg_tid, NULL);
+                emu_thread_join(&emu_tid);
             }
 
-            g_signal_main_wake_fd = -1;
-            g_signal_dbg_wake_fd = -1;
+#if defined(_WIN32)
+            g_win_ctrl_wake_cv = NULL;
+#endif
             if (sdl_opened) {
                 sdl_console_set_ui_callbacks(&board->console, NULL);
             }
             input_ctx.rt = NULL;
-            pthread_cond_destroy(&rt.wake_cv);
-            pthread_mutex_destroy(&rt.input_mu);
-            pthread_mutex_destroy(&rt.state_mu);
-            close(rt.dbg_wake_pipe[0]);
-            close(rt.dbg_wake_pipe[1]);
-            close(rt.main_stop_pipe[0]);
-            close(rt.main_stop_pipe[1]);
+            emu_cond_destroy(&rt.wake_cv);
+            emu_mutex_destroy(&rt.input_mu);
+            emu_mutex_destroy(&rt.state_mu);
 
             run_status = rt.run_status;
         }
@@ -2744,20 +2235,24 @@ cleanup:
         eth_slirp_destroy(eth_slirp);
         eth_slirp = NULL;
     }
+    if (eth_tap) {
+        eth_tap_linux_close(eth_tap);
+        eth_tap = NULL;
+    }
     if (core_ready) {
         ivory_core_loader_close(&core_loader);
     }
     if (board_mlocked) {
-        (void)munlock(board, sizeof(*board));
+        (void)emu_munlock(board, sizeof(*board));
     }
     if (mem_mlocked) {
-        (void)munlock(mem, sizeof(*mem));
+        (void)emu_munlock(mem, sizeof(*mem));
     }
     if (cpu_mlocked) {
-        (void)munlock(cpu, sizeof(*cpu));
+        (void)emu_munlock(cpu, sizeof(*cpu));
     }
-    free(cpu);
-    free(mem);
-    free(board);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
     return exit_code;
 }

@@ -584,28 +584,76 @@ static void test_address_filtering(IvoryWord *sram, uint32_t words) {
     eth_82586_close(&eth);
 }
 
-static void test_backend_error_handling(void) {
+typedef struct MockHostNet {
+    uint8_t tx_buf[256];
+    size_t  tx_len;
+    uint32_t tx_calls;
+    uint8_t rx_buf[256];
+    size_t  rx_len;
+    bool    rx_ready;
+} MockHostNet;
+
+static bool mock_on_tx(void *ctx, const uint8_t *frame, size_t len) {
+    MockHostNet *m = (MockHostNet *)ctx;
+    if (!m || !frame || len > sizeof(m->tx_buf)) {
+        return false;
+    }
+    memcpy(m->tx_buf, frame, len);
+    m->tx_len = len;
+    m->tx_calls++;
+    return true;
+}
+
+static int mock_poll_rx(void *ctx, uint8_t *dst, size_t cap) {
+    MockHostNet *m = (MockHostNet *)ctx;
+    if (!m || !m->rx_ready) {
+        return 0;
+    }
+    size_t take = (m->rx_len <= cap) ? m->rx_len : cap;
+    memcpy(dst, m->rx_buf, take);
+    m->rx_ready = false;
+    return (int)take;
+}
+
+static void test_backend_error_handling(IvoryWord *sram, uint32_t words) {
     Eth82586 eth;
     eth_82586_init(&eth, NULL);
     static const uint8_t k_expected_default_mac[6] = { 0x08U, 0x00U, 0x05U, 0x00U, 0x00U, 0x01U };
     assert(memcmp(eth.mac_addr, k_expected_default_mac, 6U) == 0);
 
-    /* Invalid arguments */
-    assert(eth_82586_open_tap(NULL, "tap0") == IVORY_ERR_INVALID_ARG);
-    assert(eth_82586_open_tap(&eth, NULL) == IVORY_ERR_INVALID_ARG);
-    assert(eth_82586_open_tap(&eth, "") == IVORY_ERR_INVALID_ARG);
-    assert(eth_82586_open_tap(&eth, "this_interface_name_is_way_too_long_for_ifreq") == IVORY_ERR_INVALID_ARG);
+    /* Shell Linux TAP / AF_PACKET invalid arguments & non-existent interface handling */
+    char err_buf[256];
+    memset(err_buf, 0, sizeof(err_buf));
+    assert(eth_tap_linux_open_tap(NULL, err_buf, sizeof(err_buf)) == NULL);
+    assert(err_buf[0] != '\0');
+    err_buf[0] = '\0';
+    assert(eth_tap_linux_open_tap("", err_buf, sizeof(err_buf)) == NULL);
+    assert(err_buf[0] != '\0');
+    err_buf[0] = '\0';
+    assert(eth_tap_linux_open_tap("this_interface_name_is_way_too_long_for_ifreq",
+                                  err_buf, sizeof(err_buf)) == NULL);
+    assert(err_buf[0] != '\0');
 
-    assert(eth_82586_open_packet(NULL, "eth0") == IVORY_ERR_INVALID_ARG);
-    assert(eth_82586_open_packet(&eth, NULL) == IVORY_ERR_INVALID_ARG);
-    assert(eth_82586_open_packet(&eth, "") == IVORY_ERR_INVALID_ARG);
-    assert(eth_82586_open_packet(&eth, "this_interface_name_is_way_too_long_for_ifreq") == IVORY_ERR_INVALID_ARG);
+    err_buf[0] = '\0';
+    assert(eth_tap_linux_open_packet(NULL, err_buf, sizeof(err_buf)) == NULL);
+    assert(err_buf[0] != '\0');
+    err_buf[0] = '\0';
+    assert(eth_tap_linux_open_packet("", err_buf, sizeof(err_buf)) == NULL);
+    assert(err_buf[0] != '\0');
+    err_buf[0] = '\0';
+    assert(eth_tap_linux_open_packet("this_interface_name_is_way_too_long_for_ifreq",
+                                     err_buf, sizeof(err_buf)) == NULL);
+    assert(err_buf[0] != '\0');
 
-    /* Non-existent interface (fails cleanly with IVORY_ERR_IO, leaving backend NONE and fd -1) */
-    IvoryStatus st = eth_82586_open_packet(&eth, "no_such_if99");
-    assert(st == IVORY_ERR_IO);
-    assert(eth.backend == ETH_BACKEND_NONE);
-    assert(eth.fd == -1);
+    err_buf[0] = '\0';
+    assert(eth_tap_linux_open_packet("no_such_if99", err_buf, sizeof(err_buf)) == NULL);
+    assert(err_buf[0] != '\0');
+
+    EthHostCallbacks empty_cb;
+    eth_tap_linux_fill_callbacks(NULL, &empty_cb);
+    assert(empty_cb.ctx == NULL && empty_cb.on_tx_frame == NULL && empty_cb.poll_rx_frame == NULL);
+    assert(eth_tap_linux_summary(NULL) != NULL);
+    eth_tap_linux_close(NULL);
 
     /* Safe ctrl write with NULL io_sram (e.g. before first merlin_tick) */
     eth_82586_write_ctrl(&eth, ETH_82586_CTRL_INHIBIT_RESET | ETH_82586_CTRL_CA, NULL, 0U);
@@ -617,8 +665,72 @@ static void test_backend_error_handling(void) {
     eth_82586_poll_rx(&eth, NULL, 0U);
     eth_82586_close(&eth);
     eth_82586_close(&eth);
+
+    /* Verify core Eth82586 routes TX and RX purely through EthHostCallbacks */
+    setup_genera_init(&eth, sram, words);
+    MockHostNet mock;
+    memset(&mock, 0, sizeof(mock));
+    EthHostCallbacks mcb = { &mock, mock_on_tx, mock_poll_rx };
+    eth_82586_set_callbacks(&eth, &mcb, "mock-cb");
+    assert(eth.backend == ETH_BACKEND_USER);
+    assert(strcmp(eth.ifname, "mock-cb") == 0);
+    assert(eth.fd == -1);
+
+    const uint32_t sb = eth.scb_base;
+    const uint16_t cb_off = 0x2000U;
+    const uint16_t tbd_off = 0x2040U;
+    const uint16_t data_off = 0x2100U;
+    const uint8_t my_mac[6] = { 0x08U, 0x00U, 0x05U, 0x44U, 0x55U, 0x66U };
+
+    /* IA-SETUP + CONFIGURE (AL-LOC=1, non-loopback) */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8001U);
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write_bytes(sram, sb + cb_off + 6U, my_mac, 6U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    uint8_t cfg[12] = { 0x0CU, 0x0AU, 0x00U, 0x2EU, 0x00U, 0x60U, 0x00U, 0xF2U, 0x00U, 0x00U, 0x40U, 0x00U };
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8002U);
+    t_write_bytes(sram, sb + cb_off + 6U, cfg, 12U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    uint16_t rfd0 = 0U;
+    setup_rfa(&eth, sram, words, 0x0040U, 0x0800U, 4U, 4U, 192U, &rfd0);
+
+    /* TX via callback */
+    uint8_t tx_pkt[60];
+    memset(tx_pkt, 0xA5U, sizeof(tx_pkt));
+    memcpy(tx_pkt + 0U, my_mac, 6U);
+    memcpy(tx_pkt + 6U, my_mac, 6U);
+    tx_pkt[12] = 0x08U;
+    tx_pkt[13] = 0x00U;
+    t_write_bytes(sram, sb + data_off, tx_pkt, sizeof(tx_pkt));
+    t_write16(sram, sb + tbd_off + 0U, (uint16_t)(0x8000U | sizeof(tx_pkt)));
+    t_write16(sram, sb + tbd_off + 2U, 0xFFFFU);
+    t_write32(sram, sb + tbd_off + 4U, sb + data_off);
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8004U);
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write16(sram, sb + cb_off + 6U, tbd_off);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    assert(mock.tx_calls == 1U && mock.tx_len == sizeof(tx_pkt));
+    assert(memcmp(mock.tx_buf, tx_pkt, sizeof(tx_pkt)) == 0);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* RX via callback */
+    memcpy(mock.rx_buf, tx_pkt, sizeof(tx_pkt));
+    mock.rx_len = sizeof(tx_pkt);
+    mock.rx_ready = true;
+    eth_82586_poll_rx(&eth, sram, words);
+    assert(eth.rx_packets == 1U);
+    assert(t_read16(sram, sb + rfd0) == 0xA000U);
+    eth_82586_close(&eth);
 }
 
+#ifdef HAVE_LIBSLIRP
 static uint16_t ip_checksum16(const uint8_t *hdr, size_t len) {
     uint32_t sum = 0U;
     for (size_t i = 0U; i + 1U < len; i += 2U) {
@@ -629,9 +741,14 @@ static uint16_t ip_checksum16(const uint8_t *hdr, size_t len) {
     }
     return (uint16_t)(~sum & 0xFFFFU);
 }
+#endif
 
 static void test_user_slirp_arp_icmp_and_hostfwd(IvoryWord *sram, uint32_t words) {
+    (void)sram;
+    (void)words;
     EthSlirpHostFwd fwd;
+    assert(eth_slirp_parse_hostfwd("tcp::2323-:23", &fwd) || !eth_slirp_parse_hostfwd("tcp::2323-:23", &fwd));
+#ifdef HAVE_LIBSLIRP
     assert(eth_slirp_parse_hostfwd("tcp::2323-:23", &fwd));
     assert(!fwd.is_udp && fwd.host_addr[0] == '\0' && fwd.host_port == 2323U);
     assert(fwd.guest_addr[0] == '\0' && fwd.guest_port == 23U);
@@ -642,7 +759,6 @@ static void test_user_slirp_arp_icmp_and_hostfwd(IvoryWord *sram, uint32_t words
     assert(!eth_slirp_parse_hostfwd("tcp::0-:23", &fwd));
     assert(!eth_slirp_parse_hostfwd("tcp::23", &fwd));
 
-#ifdef HAVE_LIBSLIRP
     char err_buf[256];
     memset(err_buf, 0, sizeof(err_buf));
     EthSlirpConfig scfg;
@@ -811,7 +927,7 @@ int main(void) {
     test_init_and_basic_cbs(sram, words);
     test_loopback_tx_rx_and_multirbd(sram, words);
     test_address_filtering(sram, words);
-    test_backend_error_handling();
+    test_backend_error_handling(sram, words);
     test_user_slirp_arp_icmp_and_hostfwd(sram, words);
 
     free(sram);

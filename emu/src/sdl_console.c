@@ -1,5 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
-
 /*
  * sdl_console.c — SDL3 Resizable Letterbox Display (Overscan Trim / Full),
  *                 Authentic XL1200 Status LED Strip (NMI/RST/PAUSE/OFF + Live
@@ -15,11 +13,11 @@
  *   - genera-original/sys.sct/sys/console.lisp (*symbolics-keyboard-mapping*)
  */
 
+#include "emu_os.h"
 #include "ivory_emu.h"
 #include "ivory_keymap.h"
 
 #include <SDL3/SDL.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,7 +154,8 @@ typedef struct SdlConsoleState {
 } SdlConsoleState;
 
 typedef struct SdlDialogMailbox {
-    pthread_mutex_t mu;
+    EmuMutex        mu;
+    bool            mu_ready;
     uint64_t        active_gen;
     bool            in_flight;
     bool            result_ready;
@@ -192,15 +191,14 @@ static int               g_test_popover_menu = (int)MENU_NONE;
 static int32_t           g_test_popover_hover = -1;
 static int32_t           g_last_right_badge_left_x = 0;
 
-static SdlDialogMailbox g_dialog_mb = {
-    .mu = PTHREAD_MUTEX_INITIALIZER,
-    .active_gen = 0U,
-    .in_flight = false,
-    .result_ready = false,
-    .result_op = XL1200_MEDIA_NONE,
-    .result_target = 0U,
-    .result_path = { 0 }
-};
+static SdlDialogMailbox g_dialog_mb = { 0 };
+
+static void dialog_mb_ensure_init(void) {
+    if (!g_dialog_mb.mu_ready) {
+        emu_mutex_init(&g_dialog_mb.mu);
+        g_dialog_mb.mu_ready = true;
+    }
+}
 
 typedef struct VideoStatusSnap {
     bool           has_board;
@@ -1189,7 +1187,7 @@ static void SDLCALL sdl_dialog_file_cb(void *userdata, const char * const *filel
         return;
     }
 
-    pthread_mutex_lock(&g_dialog_mb.mu);
+    emu_mutex_lock(&g_dialog_mb.mu);
     if (req->gen == g_dialog_mb.active_gen) {
         g_dialog_mb.in_flight = false;
         if (filelist && filelist[0] && filelist[0][0] != '\0') {
@@ -1199,7 +1197,7 @@ static void SDLCALL sdl_dialog_file_cb(void *userdata, const char * const *filel
             snprintf(g_dialog_mb.result_path, sizeof(g_dialog_mb.result_path), "%s", filelist[0]);
         }
     }
-    pthread_mutex_unlock(&g_dialog_mb.mu);
+    emu_mutex_unlock(&g_dialog_mb.mu);
     free(req);
 }
 
@@ -1208,22 +1206,23 @@ static void launch_media_file_dialog(SdlConsoleState *state, Xl1200MediaOp op, u
         return;
     }
 
-    pthread_mutex_lock(&g_dialog_mb.mu);
+    dialog_mb_ensure_init();
+    emu_mutex_lock(&g_dialog_mb.mu);
     if (g_dialog_mb.in_flight) {
-        pthread_mutex_unlock(&g_dialog_mb.mu);
+        emu_mutex_unlock(&g_dialog_mb.mu);
         return;
     }
     uint64_t gen = g_dialog_mb.active_gen;
     g_dialog_mb.in_flight = true;
-    pthread_mutex_unlock(&g_dialog_mb.mu);
+    emu_mutex_unlock(&g_dialog_mb.mu);
 
     SdlDialogRequest *req = (SdlDialogRequest *)malloc(sizeof(SdlDialogRequest));
     if (!req) {
-        pthread_mutex_lock(&g_dialog_mb.mu);
+        emu_mutex_lock(&g_dialog_mb.mu);
         if (g_dialog_mb.active_gen == gen) {
             g_dialog_mb.in_flight = false;
         }
-        pthread_mutex_unlock(&g_dialog_mb.mu);
+        emu_mutex_unlock(&g_dialog_mb.mu);
         return;
     }
     req->gen = gen;
@@ -1251,7 +1250,8 @@ static void drain_pending_dialog_result(SdlConsoleState *state) {
     char path_copy[1024];
     bool ready = false;
 
-    pthread_mutex_lock(&g_dialog_mb.mu);
+    dialog_mb_ensure_init();
+    emu_mutex_lock(&g_dialog_mb.mu);
     if (g_dialog_mb.result_ready) {
         ready = true;
         op = g_dialog_mb.result_op;
@@ -1261,7 +1261,7 @@ static void drain_pending_dialog_result(SdlConsoleState *state) {
         g_dialog_mb.result_op = XL1200_MEDIA_NONE;
         g_dialog_mb.result_path[0] = '\0';
     }
-    pthread_mutex_unlock(&g_dialog_mb.mu);
+    emu_mutex_unlock(&g_dialog_mb.mu);
 
     if (ready && state->ui_cb.on_media_request != NULL) {
         state->ui_cb.on_media_request(state->ui_cb.ctx, op, target_id, path_copy);
@@ -1630,13 +1630,14 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     }
     (void)SDL_SetTextureScaleMode(state->texture, SDL_SCALEMODE_LINEAR);
 
-    pthread_mutex_lock(&g_dialog_mb.mu);
+    dialog_mb_ensure_init();
+    emu_mutex_lock(&g_dialog_mb.mu);
     g_dialog_mb.active_gen++;
     g_dialog_mb.in_flight = false;
     g_dialog_mb.result_ready = false;
     g_dialog_mb.result_op = XL1200_MEDIA_NONE;
     g_dialog_mb.result_path[0] = '\0';
-    pthread_mutex_unlock(&g_dialog_mb.mu);
+    emu_mutex_unlock(&g_dialog_mb.mu);
 
     state->owner = con;
     con->sdl_handle = state;
@@ -1653,11 +1654,12 @@ void sdl_console_close(Xl1200Console *con) {
     }
 
     SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
-    pthread_mutex_lock(&g_dialog_mb.mu);
+    dialog_mb_ensure_init();
+    emu_mutex_lock(&g_dialog_mb.mu);
     g_dialog_mb.active_gen++;
     g_dialog_mb.in_flight = false;
     g_dialog_mb.result_ready = false;
-    pthread_mutex_unlock(&g_dialog_mb.mu);
+    emu_mutex_unlock(&g_dialog_mb.mu);
 
     release_mouse_capture(state, con);
     if (g_sdl_active_state == state) {
@@ -2107,11 +2109,11 @@ typedef struct VideoRecSlot {
 } VideoRecSlot;
 
 typedef struct SdlVideoRecWorker {
-    pthread_t         thread;
+    EmuThread         thread;
     bool              thread_started;
-    pthread_mutex_t   mu;
-    pthread_cond_t    cv_ready;
-    pthread_cond_t    cv_space;
+    EmuMutex          mu;
+    EmuCond           cv_ready;
+    EmuCond           cv_space;
     bool              stop;
     bool              io_error;
     VideoRecSlot      slots[VIDEO_REC_RING_SLOTS];
@@ -2192,17 +2194,17 @@ static void *video_rec_worker_main(void *arg) {
     Xl1200VideoRec *rec = w->rec;
 
     for (;;) {
-        pthread_mutex_lock(&w->mu);
+        emu_mutex_lock(&w->mu);
         while (w->count == 0U && !w->stop) {
-            pthread_cond_wait(&w->cv_ready, &w->mu);
+            emu_cond_wait(&w->cv_ready, &w->mu);
         }
         if (w->count == 0U && w->stop) {
-            pthread_mutex_unlock(&w->mu);
+            emu_mutex_unlock(&w->mu);
             break;
         }
         uint32_t slot_idx = w->head;
         bool had_err = w->io_error;
-        pthread_mutex_unlock(&w->mu);
+        emu_mutex_unlock(&w->mu);
 
         bool write_ok = !had_err;
         if (write_ok) {
@@ -2228,14 +2230,14 @@ static void *video_rec_worker_main(void *arg) {
             }
         }
 
-        pthread_mutex_lock(&w->mu);
+        emu_mutex_lock(&w->mu);
         if (!write_ok) {
             w->io_error = true;
         }
         w->head = (w->head + 1U) % VIDEO_REC_RING_SLOTS;
         w->count--;
-        pthread_cond_signal(&w->cv_space);
-        pthread_mutex_unlock(&w->mu);
+        emu_cond_signal(&w->cv_space);
+        emu_mutex_unlock(&w->mu);
     }
 
     return NULL;
@@ -2249,16 +2251,16 @@ static bool video_rec_enqueue_snapshot(Xl1200VideoRec *rec, const Xl1200Console 
 
     SdlVideoRecWorker *w = (SdlVideoRecWorker *)rec->worker;
 
-    pthread_mutex_lock(&w->mu);
+    emu_mutex_lock(&w->mu);
     while (w->count >= VIDEO_REC_RING_SLOTS && !w->stop && !w->io_error) {
-        pthread_cond_wait(&w->cv_space, &w->mu);
+        emu_cond_wait(&w->cv_space, &w->mu);
     }
     if (w->stop || w->io_error) {
-        pthread_mutex_unlock(&w->mu);
+        emu_mutex_unlock(&w->mu);
         return false;
     }
     uint32_t slot_idx = w->tail;
-    pthread_mutex_unlock(&w->mu);
+    emu_mutex_unlock(&w->mu);
 
     VideoRecSlot *s = &w->slots[slot_idx];
     uint32_t full_w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
@@ -2315,12 +2317,12 @@ static bool video_rec_enqueue_snapshot(Xl1200VideoRec *rec, const Xl1200Console 
     capture_status_snap(mem, &s->status);
     s->repeat_count = repeat_count;
 
-    pthread_mutex_lock(&w->mu);
+    emu_mutex_lock(&w->mu);
     w->tail = (w->tail + 1U) % VIDEO_REC_RING_SLOTS;
     w->count++;
     rec->frames_written += (uint64_t)repeat_count;
-    pthread_cond_signal(&w->cv_ready);
-    pthread_mutex_unlock(&w->mu);
+    emu_cond_signal(&w->cv_ready);
+    emu_mutex_unlock(&w->mu);
     return true;
 }
 
@@ -2423,14 +2425,14 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
     snprintf(rec->path, sizeof(rec->path), "%s", path);
 
     worker->rec = rec;
-    pthread_mutex_init(&worker->mu, NULL);
-    pthread_cond_init(&worker->cv_ready, NULL);
-    pthread_cond_init(&worker->cv_space, NULL);
+    emu_mutex_init(&worker->mu);
+    emu_cond_init(&worker->cv_ready);
+    emu_cond_init(&worker->cv_space);
 
-    if (pthread_create(&worker->thread, NULL, video_rec_worker_main, worker) != 0) {
-        pthread_cond_destroy(&worker->cv_space);
-        pthread_cond_destroy(&worker->cv_ready);
-        pthread_mutex_destroy(&worker->mu);
+    if (!emu_thread_create(&worker->thread, video_rec_worker_main, worker)) {
+        emu_cond_destroy(&worker->cv_space);
+        emu_cond_destroy(&worker->cv_ready);
+        emu_mutex_destroy(&worker->mu);
         for (uint32_t i = 0U; i < VIDEO_REC_RING_SLOTS; i++) {
             free(worker->slots[i].vram_bits);
         }
@@ -2517,17 +2519,17 @@ void video_rec_stop(Xl1200VideoRec *rec, Xl1200Console *con, const IvoryMem *mem
     SdlVideoRecWorker *w = (SdlVideoRecWorker *)rec->worker;
     if (w) {
         if (w->thread_started) {
-            pthread_mutex_lock(&w->mu);
+            emu_mutex_lock(&w->mu);
             w->stop = true;
-            pthread_cond_broadcast(&w->cv_ready);
-            pthread_cond_broadcast(&w->cv_space);
-            pthread_mutex_unlock(&w->mu);
-            (void)pthread_join(w->thread, NULL);
+            emu_cond_broadcast(&w->cv_ready);
+            emu_cond_broadcast(&w->cv_space);
+            emu_mutex_unlock(&w->mu);
+            emu_thread_join(&w->thread);
             w->thread_started = false;
         }
-        pthread_cond_destroy(&w->cv_space);
-        pthread_cond_destroy(&w->cv_ready);
-        pthread_mutex_destroy(&w->mu);
+        emu_cond_destroy(&w->cv_space);
+        emu_cond_destroy(&w->cv_ready);
+        emu_mutex_destroy(&w->mu);
         for (uint32_t i = 0U; i < VIDEO_REC_RING_SLOTS; i++) {
             free(w->slots[i].vram_bits);
         }

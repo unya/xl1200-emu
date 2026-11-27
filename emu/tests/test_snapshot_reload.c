@@ -1,13 +1,13 @@
 /*
  * test_snapshot_reload.c — End-to-End Tests for COW Checkpoints, Input Log Replay,
- *                          Watchpoints, Sparse .snap Files, and dlopen Hot-Reload
+ *                          Watchpoints, Sparse .snap Files, and Core Hot-Reload
  *
- * Strictly exercises libivory_core.so dynamically through IvoryCoreLoader + IvoryCoreApi
+ * Strictly exercises libivory_core (.so / .dll) dynamically through IvoryCoreLoader + IvoryCoreApi
  * (zero direct core symbol links).
  */
 
-#define _POSIX_C_SOURCE 200809L
-
+#include "emu_os.h"
+#include "emu_io.h"
 #include "ivory_core_api.h"
 #include "ivory_snapshot.h"
 
@@ -15,31 +15,34 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 /* ========================================================================== *
  * HELPERS                                                                    *
  * ========================================================================== */
 
 static void *alloc_page_aligned(size_t size) {
-    void *ptr = NULL;
-    assert(posix_memalign(&ptr, 4096U, size) == 0 && ptr != NULL);
+    void *ptr = emu_aligned_alloc(4096U, size);
+    assert(ptr != NULL);
     memset(ptr, 0, size);
     return ptr;
 }
 
 static const char *resolve_core_so_path(void) {
     static const char *const candidates[] = {
-        "emu/build/libivory_core.so",
-        "build/libivory_core.so",
-        "./libivory_core.so"
+        "emu/build/" IVORY_CORE_FILENAME,
+        "emu/build-win/" IVORY_CORE_FILENAME,
+        "build/" IVORY_CORE_FILENAME,
+        "build-win/" IVORY_CORE_FILENAME,
+        "./" IVORY_CORE_FILENAME
     };
     for (size_t i = 0U; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        if (access(candidates[i], R_OK) == 0) {
+        FILE *fp = fopen(candidates[i], "rb");
+        if (fp) {
+            fclose(fp);
             return candidates[i];
         }
     }
-    return NULL; /* let ivory_core_loader_open resolve relative to /proc/self/exe */
+    return NULL; /* let ivory_core_loader_open resolve relative to executable dir */
 }
 
 static void wd_write_reg(const IvoryCoreApi *api, MerlinBoard *board, uint32_t reg, uint8_t val) {
@@ -211,9 +214,9 @@ static void test_cow_dirty_page_sharing(const IvoryCoreApi *api) {
 
     ivory_ckpt_destroy(&store);
     api->ivory_mem_destroy(mem);
-    free(cpu);
-    free(mem);
-    free(board);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
     printf("PASS: test_cow_dirty_page_sharing\n");
 }
 
@@ -286,9 +289,9 @@ static void test_circular_eviction_and_pinning(const IvoryCoreApi *api) {
 
     ivory_ckpt_destroy(&store);
     api->ivory_mem_destroy(mem);
-    free(cpu);
-    free(mem);
-    free(board);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
     printf("PASS: test_circular_eviction_and_pinning\n");
 }
 
@@ -347,9 +350,9 @@ static void test_ttl_age_purge(const IvoryCoreApi *api) {
 
     ivory_ckpt_destroy(&store);
     api->ivory_mem_destroy(mem);
-    free(cpu);
-    free(mem);
-    free(board);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
     printf("PASS: test_ttl_age_purge\n");
 }
 
@@ -358,8 +361,10 @@ static void test_ttl_age_purge(const IvoryCoreApi *api) {
  * ========================================================================== */
 
 static void test_rewind_scsi_overlay_and_host_handles(const IvoryCoreApi *api) {
-    char disk_path[128];
-    snprintf(disk_path, sizeof(disk_path), "/tmp/test_snap_disk_%ld.img", (long)getpid());
+    char tmp_dir[256];
+    emu_temp_dir(tmp_dir, sizeof(tmp_dir));
+    char disk_path[320];
+    snprintf(disk_path, sizeof(disk_path), "%s/test_snap_disk_%u.img", tmp_dir, emu_pid());
     create_temp_base_disk(disk_path, 4U, 1280U);
 
     MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
@@ -474,10 +479,10 @@ static void test_rewind_scsi_overlay_and_host_handles(const IvoryCoreApi *api) {
     api->scsi_wd33c93_detach_all(&board->scsi);
     ivory_ckpt_destroy(&store);
     api->ivory_mem_destroy(mem);
-    free(cpu);
-    free(mem);
-    free(board);
-    (void)unlink(disk_path);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
+    emu_unlink_file(disk_path);
     printf("PASS: test_rewind_scsi_overlay_and_host_handles\n");
 }
 
@@ -601,9 +606,9 @@ static void test_deterministic_input_log_and_replay(const IvoryCoreApi *api) {
 
     ivory_ckpt_destroy(&store);
     api->ivory_mem_destroy(mem);
-    free(cpu);
-    free(mem);
-    free(board);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
     printf("PASS: test_deterministic_input_log_and_replay\n");
 }
 
@@ -675,9 +680,9 @@ static void test_pma_and_vma_watchpoints(const IvoryCoreApi *api) {
     assert(mem->num_watchpoints == 0U);
 
     api->ivory_mem_destroy(mem);
-    free(cpu);
-    free(mem);
-    free(board);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
     printf("PASS: test_pma_and_vma_watchpoints\n");
 }
 
@@ -686,11 +691,13 @@ static void test_pma_and_vma_watchpoints(const IvoryCoreApi *api) {
  * ========================================================================== */
 
 static void test_snap_file_save_load_and_corruption(const IvoryCoreApi *api) {
-    char disk_path[128], snap_path[128], bad_path[128];
-    long pid = (long)getpid();
-    snprintf(disk_path, sizeof(disk_path), "/tmp/test_snap_disk2_%ld.img", pid);
-    snprintf(snap_path, sizeof(snap_path), "/tmp/test_snap_reload_%ld.snap", pid);
-    snprintf(bad_path, sizeof(bad_path), "/tmp/test_snap_reload_bad_%ld.snap", pid);
+    char tmp_dir[256];
+    emu_temp_dir(tmp_dir, sizeof(tmp_dir));
+    uint32_t pid = emu_pid();
+    char disk_path[320], snap_path[320], bad_path[320];
+    snprintf(disk_path, sizeof(disk_path), "%s/test_snap_disk2_%u.img", tmp_dir, pid);
+    snprintf(snap_path, sizeof(snap_path), "%s/test_snap_reload_%u.snap", tmp_dir, pid);
+    snprintf(bad_path, sizeof(bad_path), "%s/test_snap_reload_bad_%u.snap", tmp_dir, pid);
     create_temp_base_disk(disk_path, 4U, 1280U);
 
     MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
@@ -745,10 +752,10 @@ static void test_snap_file_save_load_and_corruption(const IvoryCoreApi *api) {
     FILE *src = fopen(snap_path, "rb");
     FILE *dst = fopen(bad_path, "wb");
     assert(src != NULL && dst != NULL);
-    assert(fseeko(src, 0, SEEK_END) == 0);
-    off_t sz = ftello(src);
+    assert(emu_fseek64(src, 0, SEEK_END) == 0);
+    int64_t sz = emu_ftell64(src);
     assert(sz > 64);
-    assert(fseeko(src, 0, SEEK_SET) == 0);
+    assert(emu_fseek64(src, 0, SEEK_SET) == 0);
     uint8_t *raw = (uint8_t *)malloc((size_t)sz);
     assert(raw != NULL);
     assert(fread(raw, 1U, (size_t)sz, src) == (size_t)sz);
@@ -810,17 +817,17 @@ static void test_snap_file_save_load_and_corruption(const IvoryCoreApi *api) {
     api->scsi_wd33c93_detach_all(&board->scsi);
     ivory_ckpt_destroy(&store);
     api->ivory_mem_destroy(mem);
-    free(cpu);
-    free(mem);
-    free(board);
-    (void)unlink(disk_path);
-    (void)unlink(snap_path);
-    (void)unlink(bad_path);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
+    emu_unlink_file(disk_path);
+    emu_unlink_file(snap_path);
+    emu_unlink_file(bad_path);
     printf("PASS: test_snap_file_save_load_and_corruption\n");
 }
 
 /* ========================================================================== *
- * TEST 8: REAL dlopen HOT-RELOAD OF libivory_core.so                         *
+ * TEST 8: REAL DYNAMIC HOT-RELOAD OF libivory_core (.so / .dll)              *
  * ========================================================================== */
 
 static void test_dlopen_hot_reload(const char *so_path) {
@@ -860,7 +867,7 @@ static void test_dlopen_hot_reload(const char *so_path) {
     assert(loader.api->ivory_cpu_step(cpu) == IVORY_OK);
     assert(cpu->instr_count == 2U);
 
-    /* Hot-reload libivory_core.so in-place while guest state stays live */
+    /* Hot-reload libivory_core in-place while guest state stays live */
     assert(ivory_core_loader_reload(&loader, NULL, err, sizeof(err)) == IVORY_OK);
     assert(loader.reload_count == 1U);
     assert(loader.api != NULL);
@@ -879,9 +886,13 @@ static void test_dlopen_hot_reload(const char *so_path) {
     assert(loader.api->ivory_cpu_read_stack(cpu, (uint32_t)cpu->sp.q.pointer, &tos) == IVORY_OK);
     assert(tos.q.data_type == DTP_FIXNUM && tos.q.pointer == 0x53U);
 
-    /* Reloading a missing/invalid .so must fail gracefully and keep previous working core */
-    assert(ivory_core_loader_reload(&loader, "/tmp/nonexistent_ivory_core_missing.so",
-                                    err, sizeof(err)) != IVORY_OK);
+    /* Reloading a missing/invalid library must fail gracefully and keep previous working core */
+    char missing_path[320];
+    char tmp_dir[256];
+    emu_temp_dir(tmp_dir, sizeof(tmp_dir));
+    snprintf(missing_path, sizeof(missing_path), "%s/nonexistent_ivory_core_missing_%u%s",
+             tmp_dir, emu_pid(), IVORY_CORE_EXT);
+    assert(ivory_core_loader_reload(&loader, missing_path, err, sizeof(err)) != IVORY_OK);
     assert(loader.reload_count == 1U);
     assert(loader.api != NULL);
     got.raw = 0U;
@@ -890,9 +901,9 @@ static void test_dlopen_hot_reload(const char *so_path) {
 
     loader.api->ivory_mem_destroy(mem);
     ivory_core_loader_close(&loader);
-    free(cpu);
-    free(mem);
-    free(board);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
     printf("PASS: test_dlopen_hot_reload\n");
 }
 
@@ -903,13 +914,13 @@ static void test_dlopen_hot_reload(const char *so_path) {
 int main(void) {
     const char *so_path = resolve_core_so_path();
 
-    /* Run tests 1..7 via dynamically loaded libivory_core.so */
+    /* Run tests 1..7 via dynamically loaded libivory_core (.so / .dll) */
     IvoryCoreLoader loader;
     memset(&loader, 0, sizeof(loader));
     char err[256] = {0};
     if (ivory_core_loader_open(&loader, so_path, err, sizeof(err)) != IVORY_OK) {
-        fprintf(stderr, "FATAL: failed to load libivory_core.so (%s): %s\n",
-                so_path ? so_path : "<auto>", err);
+        fprintf(stderr, "FATAL: failed to load %s (%s): %s\n",
+                IVORY_CORE_FILENAME, so_path ? so_path : "<auto>", err);
         return 1;
     }
 

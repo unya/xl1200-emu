@@ -16,12 +16,18 @@
 extern "C" {
 #endif
 
-#define IVORY_CORE_ABI_VERSION 3U
+#define IVORY_CORE_ABI_VERSION 4U
 
-#if defined(__GNUC__) || defined(__clang__)
-#define IVORY_CORE_EXPORT __attribute__((visibility("default")))
+#if defined(_WIN32)
+#  if defined(IVORY_BUILDING_CORE_DLL)
+#    define IVORY_CORE_EXPORT __declspec(dllexport)
+#  else
+#    define IVORY_CORE_EXPORT
+#  endif
+#elif defined(__GNUC__) || defined(__clang__)
+#  define IVORY_CORE_EXPORT __attribute__((visibility("default")))
 #else
-#define IVORY_CORE_EXPORT
+#  define IVORY_CORE_EXPORT
 #endif
 
 typedef struct IvoryCoreApi {
@@ -77,6 +83,7 @@ typedef struct IvoryCoreApi {
     void        (*merlin_reset)(MerlinBoard *board);
     void        (*merlin_warm_reset)(MerlinBoard *board);
     void        (*merlin_set_mac)(MerlinBoard *board, const uint8_t mac[6]);
+    void        (*merlin_set_identity)(MerlinBoard *board, const MerlinIdentityConfig *cfg);
     void        (*merlin_tick)(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us);
     uint64_t    (*merlin_us_until_next_timer_irq)(const MerlinBoard *board);
     void        (*merlin_refresh_irq_cache)(MerlinBoard *board);
@@ -95,6 +102,8 @@ typedef struct IvoryCoreApi {
     bool        (*console_hw_push_ascii)(Xl1200Console *con, int ch);
     bool        (*console_hw_push_named_key)(Xl1200Console *con, const char *name,
                                              bool down, bool up);
+    void        (*console_hw_set_serial_callbacks)(Xl1200Console *con,
+                                                   const Xl1200SerialCallbacks *cb);
     bool        (*console_hw_push_serial_rx)(Xl1200Console *con, uint8_t channel,
                                              uint8_t byte_val);
     bool        (*console_hw_pop_serial_tx)(Xl1200Console *con, uint8_t channel,
@@ -124,8 +133,6 @@ typedef struct IvoryCoreApi {
                                                const ScsiOverlayBlock *blocks, uint32_t count);
 
     /* Intel 82586 Ethernet (eth_82586.c) */
-    IvoryStatus (*eth_82586_open_tap)(Eth82586 *eth, const char *ifname);
-    IvoryStatus (*eth_82586_open_packet)(Eth82586 *eth, const char *ifname);
     void        (*eth_82586_set_callbacks)(Eth82586 *eth, const EthHostCallbacks *cb,
                                            const char *label);
     void        (*eth_82586_close)(Eth82586 *eth);

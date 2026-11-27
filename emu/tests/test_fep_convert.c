@@ -2,6 +2,9 @@
  * test_fep_convert.c — Unit tests for ivory-fep-convert (MacIvory -> XL1200 FEPFS & blank disk)
  */
 
+#include "emu_io.h"
+#include "emu_os.h"
+
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +18,18 @@ extern int fep_create_blank_tape(const char *out_path);
 extern int fep_inspect_image(const char *path);
 
 #define PAGE_BYTES 1280U
+
+static void make_temp_path(char *buf, size_t cap, const char *filename) {
+    char tmp_dir[512];
+    if (!emu_temp_dir(tmp_dir, sizeof(tmp_dir))) {
+        snprintf(tmp_dir, sizeof(tmp_dir), ".");
+    }
+#if defined(_WIN32)
+    snprintf(buf, cap, "%s\\%s", tmp_dir, filename);
+#else
+    snprintf(buf, cap, "%s/%s", tmp_dir, filename);
+#endif
+}
 
 static void write_be32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)((v >> 24) & 0xFFU);
@@ -31,8 +46,10 @@ static uint32_t read_le32(const uint8_t *p) {
 }
 
 static void test_macivory_conversion(void) {
-    const char *in_path = "/tmp/test_fep_convert_in.raw";
-    const char *out_path = "/tmp/test_fep_convert_out.raw";
+    char in_path[640];
+    char out_path[640];
+    make_temp_path(in_path, sizeof(in_path), "test_fep_convert_in.raw");
+    make_temp_path(out_path, sizeof(out_path), "test_fep_convert_out.raw");
     const uint32_t cyl = 10U;
     const uint32_t heads = 1U;
     const uint32_t ppt = 8U;
@@ -87,9 +104,9 @@ static void test_macivory_conversion(void) {
 
     FILE *out = fopen(out_path, "rb");
     assert(out != NULL);
-    assert(fseeko(out, 0, SEEK_END) == 0);
-    off_t out_sz = ftello(out);
-    assert(out_sz == (off_t)((size_t)total_pages * PAGE_BYTES));
+    assert(emu_fseek64(out, 0U, SEEK_END) == 0);
+    int64_t out_sz = emu_ftell64(out);
+    assert(out_sz == (int64_t)((uint64_t)total_pages * (uint64_t)PAGE_BYTES));
     rewind(out);
 
     uint8_t page[PAGE_BYTES];
@@ -109,7 +126,7 @@ static void test_macivory_conversion(void) {
     assert(read_le32(&page[4U]) == 0x12345678U);
 
     /* Verify last page 79 converted "cJIH" -> "HIJc" */
-    assert(fseeko(out, (off_t)((size_t)(total_pages - 1U) * PAGE_BYTES), SEEK_SET) == 0);
+    assert(emu_fseek64(out, (uint64_t)(total_pages - 1U) * (uint64_t)PAGE_BYTES, SEEK_SET) == 0);
     assert(fread(page, 1U, PAGE_BYTES, out) == PAGE_BYTES);
     assert(memcmp(page, "HIJc", 4U) == 0);
 
@@ -120,16 +137,17 @@ static void test_macivory_conversion(void) {
 }
 
 static void test_create_blank_disk(void) {
-    const char *blank_path = "/tmp/test_fep_blank_1mb.raw";
+    char blank_path[640];
+    make_temp_path(blank_path, sizeof(blank_path), "test_fep_blank_1mb.raw");
     assert(fep_create_blank_disk(blank_path, 1U) == 0);
 
     FILE *fp = fopen(blank_path, "rb");
     assert(fp != NULL);
-    assert(fseeko(fp, 0, SEEK_END) == 0);
-    off_t sz = ftello(fp);
+    assert(emu_fseek64(fp, 0U, SEEK_END) == 0);
+    int64_t sz = emu_ftell64(fp);
     /* floor(1048576 / 1280) = 819 pages = 1,048,320 bytes */
-    assert(sz == (off_t)(819U * PAGE_BYTES));
-    assert((sz % PAGE_BYTES) == 0);
+    assert(sz == (int64_t)(UINT64_C(819) * (uint64_t)PAGE_BYTES));
+    assert((sz % (int64_t)PAGE_BYTES) == 0);
 
     rewind(fp);
     uint8_t first[PAGE_BYTES];
@@ -143,16 +161,17 @@ static void test_create_blank_disk(void) {
 }
 
 static void test_create_initial_fepfs(void) {
-    const char *fepfs_path = "/tmp/test_fep_init_4mb.raw";
+    char fepfs_path[640];
+    make_temp_path(fepfs_path, sizeof(fepfs_path), "test_fep_init_4mb.raw");
     assert(fep_create_initial_fepfs(fepfs_path, 4U) == 0);
 
     FILE *fp = fopen(fepfs_path, "rb");
     assert(fp != NULL);
-    assert(fseeko(fp, 0, SEEK_END) == 0);
-    off_t sz = ftello(fp);
+    assert(emu_fseek64(fp, 0U, SEEK_END) == 0);
+    int64_t sz = emu_ftell64(fp);
     /* floor(4 MiB / 1280) = 3276, aligned down to multiple of 16 = 3264 pages */
     const uint32_t expected_pages = 3264U;
-    assert(sz == (off_t)((uint64_t)expected_pages * PAGE_BYTES));
+    assert(sz == (int64_t)((uint64_t)expected_pages * (uint64_t)PAGE_BYTES));
     rewind(fp);
 
     uint8_t blk[PAGE_BYTES];
@@ -203,7 +222,7 @@ static void test_create_initial_fepfs(void) {
 
     /* Verify all 6 FEPF headers */
     for (uint32_t e = 0U; e < 6U; e++) {
-        assert(fseeko(fp, (off_t)((uint64_t)hdr_dpns[e] * PAGE_BYTES), SEEK_SET) == 0);
+        assert(emu_fseek64(fp, (uint64_t)hdr_dpns[e] * (uint64_t)PAGE_BYTES, SEEK_SET) == 0);
         assert(fread(blk, 1U, PAGE_BYTES, fp) == PAGE_BYTES);
         assert(memcmp(blk, "FEPF", 4U) == 0);
         assert(read_le32(blk + 1U * 4U) == 1U); /* header_version = 1 */
@@ -212,14 +231,14 @@ static void test_create_initial_fepfs(void) {
     }
 
     /* Verify FREE-PAGES bitmap has bit 0 allocated and bit 200 free, bit >= expected_pages set */
-    assert(fseeko(fp, (off_t)(129ULL * PAGE_BYTES), SEEK_SET) == 0);
+    assert(emu_fseek64(fp, UINT64_C(129) * (uint64_t)PAGE_BYTES, SEEK_SET) == 0);
     assert(fread(blk, 1U, PAGE_BYTES, fp) == PAGE_BYTES);
     assert((read_le32(blk + 0U) & 1U) == 1U);             /* block 0 allocated */
     assert(((read_le32(blk + (200U / 32U) * 4U) >> (200U % 32U)) & 1U) == 0U); /* block 200 free */
     assert(((read_le32(blk + (expected_pages / 32U) * 4U) >> (expected_pages % 32U)) & 1U) == 1U);
 
     /* Verify SEQUENCE-NUMBER block (block 130) has all 320 words == 8 */
-    assert(fseeko(fp, (off_t)(130ULL * PAGE_BYTES), SEEK_SET) == 0);
+    assert(emu_fseek64(fp, UINT64_C(130) * (uint64_t)PAGE_BYTES, SEEK_SET) == 0);
     assert(fread(blk, 1U, PAGE_BYTES, fp) == PAGE_BYTES);
     for (uint32_t w = 0U; w < 320U; w++) {
         assert(read_le32(blk + (size_t)w * 4U) == 8U);
@@ -231,15 +250,18 @@ static void test_create_initial_fepfs(void) {
 }
 
 static void test_create_blank_tape_and_info(void) {
-    const char *tap_path = "/tmp/test_fep_blank.tap";
-    const char *rec_tap_path = "/tmp/test_fep_records.tap";
-    const char *bad_tap_path = "/tmp/test_fep_bad.tap";
+    char tap_path[640];
+    char rec_tap_path[640];
+    char bad_tap_path[640];
+    make_temp_path(tap_path, sizeof(tap_path), "test_fep_blank.tap");
+    make_temp_path(rec_tap_path, sizeof(rec_tap_path), "test_fep_records.tap");
+    make_temp_path(bad_tap_path, sizeof(bad_tap_path), "test_fep_bad.tap");
 
     assert(fep_create_blank_tape(tap_path) == 0);
     FILE *fp = fopen(tap_path, "rb");
     assert(fp != NULL);
-    assert(fseeko(fp, 0, SEEK_END) == 0);
-    assert(ftello(fp) == 4);
+    assert(emu_fseek64(fp, 0U, SEEK_END) == 0);
+    assert(emu_ftell64(fp) == 4);
     rewind(fp);
     uint8_t eom[4] = {0};
     assert(fread(eom, 1U, 4U, fp) == 4U);
@@ -285,15 +307,16 @@ static void test_create_blank_tape_and_info(void) {
 }
 
 static void test_8gb_sparse_fepfs_and_info(void) {
-    const char *path = "/tmp/test_fep_8192mb.raw";
+    char path[640];
+    make_temp_path(path, sizeof(path), "test_fep_8192mb.raw");
     assert(fep_create_initial_fepfs(path, 8192U) == 0);
 
     FILE *fp = fopen(path, "rb");
     assert(fp != NULL);
-    assert(fseeko(fp, 0, SEEK_END) == 0);
-    off_t sz = ftello(fp);
+    assert(emu_fseek64(fp, 0U, SEEK_END) == 0);
+    int64_t sz = emu_ftell64(fp);
     const uint64_t expected_pages = UINT64_C(6710880);
-    assert(sz == (off_t)(expected_pages * (uint64_t)PAGE_BYTES));
+    assert(sz == (int64_t)(expected_pages * UINT64_C(1280)));
 
     rewind(fp);
     uint8_t blk[PAGE_BYTES];
@@ -312,12 +335,23 @@ static void test_8gb_sparse_fepfs_and_info(void) {
 }
 
 static void test_error_cases(void) {
-    assert(fep_convert_macivory_to_xl1200("/tmp/same.raw", "/tmp/same.raw") != 0);
-    assert(fep_create_blank_disk("/tmp/bad.raw", 0U) != 0);
-    assert(fep_create_initial_fepfs("/tmp/bad.raw", 0U) != 0);
-    assert(fep_convert_macivory_to_xl1200("/tmp/nonexistent_fep_in.raw", "/tmp/bad_out.raw") != 0);
+    char same_path[640];
+    char bad_path[640];
+    char no_in_path[640];
+    char bad_out_path[640];
+    char no_inspect_path[640];
+    make_temp_path(same_path, sizeof(same_path), "same.raw");
+    make_temp_path(bad_path, sizeof(bad_path), "bad.raw");
+    make_temp_path(no_in_path, sizeof(no_in_path), "nonexistent_fep_in.raw");
+    make_temp_path(bad_out_path, sizeof(bad_out_path), "bad_out.raw");
+    make_temp_path(no_inspect_path, sizeof(no_inspect_path), "nonexistent_fep_inspect.raw");
+
+    assert(fep_convert_macivory_to_xl1200(same_path, same_path) != 0);
+    assert(fep_create_blank_disk(bad_path, 0U) != 0);
+    assert(fep_create_initial_fepfs(bad_path, 0U) != 0);
+    assert(fep_convert_macivory_to_xl1200(no_in_path, bad_out_path) != 0);
     assert(fep_create_blank_tape("") != 0);
-    assert(fep_inspect_image("/tmp/nonexistent_fep_inspect.raw") != 0);
+    assert(fep_inspect_image(no_inspect_path) != 0);
     printf("PASS: test_error_cases\n");
 }
 

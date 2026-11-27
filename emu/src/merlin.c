@@ -30,7 +30,9 @@
 #define TIMER_IDX_IRQ        9U
 #define TIMER_IDX_LATCH(c)   (10U + (c))
 
-#define MERLIN_ECO_DEFAULT       UINT32_C(0x0FF4FF11) /* Main=1, Mem0=1, IO0=4 (upgraded XL1200); IO1/IO2=0xF absent */
+#define MERLIN_ECO_DEFAULT         UINT32_C(0x0FF4FF11) /* Main=1, Mem0=1, IO0=4 (upgraded XL1200); IO1/IO2=0xF absent */
+#define MERLIN_ID_FLAG_CUSTOM_MAIN UINT16_C(0x0001)     /* Custom main_serial/main_mfg_days active */
+#define MERLIN_ID_FLAG_CUSTOM_ECO  UINT16_C(0x0002)     /* Custom eco_reg active across resets */
 #define MERLIN_IRQ_HP_MASK       UINT32_C(0x4FF7FF0D) /* High-priority sequence break sources (interrupts.lisp:1236) */
 #define MERLIN_IRQ_LP_MASK       UINT32_C(0x00000002) /* Low-priority sequence break source (timer1&2 bit 1) */
 #define MERLIN_SCSI_MMIO_END       UINT32_C(0x4401B8FF)
@@ -500,6 +502,9 @@ void merlin_init(MerlinBoard *board, bool headless) {
 
     board->proc_control.bits.run_light         = 1U;
     board->proc_control.bits.fast_clock_enable = 1U;
+    board->main_serial                         = 1200U;
+    board->main_mfg_days                       = 3650U;
+    board->main_id_flags                       = 0U;
 
     merlin_init_io0_id_rom(board->io0_id_rom);
     nvram_mk48t02_init(&board->nvram, &board->io0_id_rom[16]);
@@ -529,7 +534,9 @@ void merlin_reset(MerlinBoard *board) {
     memset(board->b_to_c_latch, 0, sizeof(board->b_to_c_latch));
     memset(board->c_to_b_latch, 0, sizeof(board->c_to_b_latch));
 
-    board->vme_timeout = MERLIN_ECO_DEFAULT;
+    if ((board->main_id_flags & MERLIN_ID_FLAG_CUSTOM_ECO) == 0U || board->vme_timeout == 0U) {
+        board->vme_timeout = MERLIN_ECO_DEFAULT;
+    }
     board->vme_int_req_vec = 0U;
     board->vme_ownership = 0U;
     board->bbus_lock = 0U;
@@ -541,7 +548,8 @@ void merlin_reset(MerlinBoard *board) {
     board->irq_active_cached = 0U;
     board->vram_write_count = 0U;
     board->mmio_activity_count = 0U;
-    /* Note: board->io_sram is preserved across merlin_reset & merlin_warm_reset. */
+    /* Note: board->io_sram and board identity (main_serial/mfg_days/id_flags,
+     * io0_id_rom, nvram) are preserved across merlin_reset & merlin_warm_reset. */
 
     scsi_wd33c93_reset(&board->scsi);
     console_hw_reset(&board->console);
@@ -567,6 +575,70 @@ void merlin_set_mac(MerlinBoard *board, const uint8_t mac[6]) {
     memcpy(&board->io0_id_rom[16], mac, 6U);
     merlin_recompute_io0_id_checksum(board->io0_id_rom);
     eth_82586_set_mac(&board->eth, mac);
+    memcpy(board->eth.ia_addr, mac, 6U);
+}
+
+void merlin_set_identity(MerlinBoard *board, const MerlinIdentityConfig *cfg) {
+    if (board == NULL || cfg == NULL) {
+        return;
+    }
+
+    board->main_serial = (cfg->main_serial != 0U) ? cfg->main_serial : 1200U;
+    board->main_mfg_days = (cfg->main_mfg_days != 0U) ? cfg->main_mfg_days : 3650U;
+    board->main_id_flags |= MERLIN_ID_FLAG_CUSTOM_MAIN;
+
+    uint8_t *rom = board->io0_id_rom;
+    rom[0] = 0xAAU; /* :checkwords-1 #o252 */
+    rom[1] = 0x55U; /* :checkwords-1 #o125 */
+    rom[2] = 0x01U; /* :id-type */
+
+    uint32_t part = (cfg->io0_part_number != 0U) ? cfg->io0_part_number : UINT32_C(170082);
+    rom[3] = (uint8_t)(part & 0xFFU);
+    rom[4] = (uint8_t)((part >> 8) & 0xFFU);
+    rom[5] = (uint8_t)((part >> 16) & 0xFFU);
+    rom[6] = (uint8_t)((part >> 24) & 0xFFU);
+
+    uint32_t io_serial = (cfg->io0_serial != 0U) ? cfg->io0_serial : board->main_serial;
+    rom[7]  = (uint8_t)(io_serial & 0xFFU);
+    rom[8]  = (uint8_t)((io_serial >> 8) & 0xFFU);
+    rom[9]  = (uint8_t)((io_serial >> 16) & 0xFFU);
+    rom[10] = (uint8_t)((io_serial >> 24) & 0xFFU);
+
+    rom[11] = (cfg->io0_mfg_rev != 0U) ? cfg->io0_mfg_rev : 1U;
+    rom[12] = (cfg->io0_func_rev != 0U) ? cfg->io0_func_rev : 1U;
+    rom[13] = cfg->io0_minor_rev;
+
+    uint16_t io_days = (cfg->io0_mfg_days != 0U) ? cfg->io0_mfg_days : 3650U;
+    rom[14] = (uint8_t)(io_days & 0xFFU);
+    rom[15] = (uint8_t)((io_days >> 8) & 0xFFU);
+
+    rom[22] = cfg->monitor_type;
+
+    bool has_mac = false;
+    for (uint32_t i = 0U; i < 6U; i++) {
+        if (cfg->mac_addr[i] != 0U) {
+            has_mac = true;
+            break;
+        }
+    }
+    if (has_mac) {
+        merlin_set_mac(board, cfg->mac_addr);
+    } else {
+        merlin_recompute_io0_id_checksum(rom);
+    }
+
+    rom[29] = 28U;   /* #o35 :n-checksummed-locs (0x1C) */
+    rom[30] = 0x00U; /* #o36 :checkwords-2 #o000 */
+    rom[31] = 0xFFU; /* #o37 :checkwords-2 #o377 */
+
+    if (cfg->eco_reg != 0U) {
+        board->vme_timeout = cfg->eco_reg;
+        board->main_id_flags |= MERLIN_ID_FLAG_CUSTOM_ECO;
+    }
+
+    if (cfg->update_rtc_offset) {
+        board->nvram.time_offset_sec = cfg->rtc_offset_sec;
+    }
 }
 
 void merlin_refresh_irq_cache(MerlinBoard *board) {

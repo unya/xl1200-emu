@@ -1,0 +1,530 @@
+/*
+ * emu_os.h — Header-Only Portable OS Shims (POSIX & Win32/MinGW-w64)
+ *
+ * Zero SDL dependency so non-GUI unit tests remain independent of SDL3.dll
+ * and libwinpthread-1.dll. Pure static inline helpers with zero mutable
+ * static storage.
+ */
+
+#ifndef EMU_OS_H
+#define EMU_OS_H
+
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#  if !defined(_POSIX_C_SOURCE) || (_POSIX_C_SOURCE < 200809L)
+#    undef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <winsock2.h>
+#  include <windows.h>
+#  include <malloc.h>
+#  include <process.h>
+#else
+#  include <dlfcn.h>
+#  include <errno.h>
+#  include <pthread.h>
+#  include <sys/mman.h>
+#  include <time.h>
+#  include <unistd.h>
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+#  define IVORY_CORE_FILENAME "libivory_core.dll"
+#  define IVORY_CORE_EXT      ".dll"
+#else
+#  define IVORY_CORE_FILENAME "libivory_core.so"
+#  define IVORY_CORE_EXT      ".so"
+#endif
+
+/* -------------------------------------------------------------------------- *
+ * Synchronization: EmuMutex, EmuCond, EmuThread                              *
+ * -------------------------------------------------------------------------- */
+
+typedef void *(*EmuThreadFn)(void *arg);
+
+#if defined(_WIN32)
+
+typedef struct EmuMutex {
+    SRWLOCK lock;
+} EmuMutex;
+
+typedef struct EmuCond {
+    CONDITION_VARIABLE cv;
+} EmuCond;
+
+typedef struct EmuThread {
+    HANDLE handle;
+    bool   started;
+} EmuThread;
+
+typedef struct EmuWinThreadTrampoline {
+    EmuThreadFn fn;
+    void       *arg;
+} EmuWinThreadTrampoline;
+
+static unsigned __stdcall emu_win_thread_trampoline(void *raw) {
+    EmuWinThreadTrampoline *tramp = (EmuWinThreadTrampoline *)raw;
+    EmuThreadFn fn = tramp->fn;
+    void *arg = tramp->arg;
+    free(tramp);
+    (void)fn(arg);
+    return 0U;
+}
+
+static inline void emu_mutex_init(EmuMutex *mu) {
+    InitializeSRWLock(&mu->lock);
+}
+
+static inline void emu_mutex_destroy(EmuMutex *mu) {
+    (void)mu;
+}
+
+static inline void emu_mutex_lock(EmuMutex *mu) {
+    AcquireSRWLockExclusive(&mu->lock);
+}
+
+static inline void emu_mutex_unlock(EmuMutex *mu) {
+    ReleaseSRWLockExclusive(&mu->lock);
+}
+
+static inline void emu_cond_init(EmuCond *cv) {
+    InitializeConditionVariable(&cv->cv);
+}
+
+static inline void emu_cond_destroy(EmuCond *cv) {
+    (void)cv;
+}
+
+static inline void emu_cond_signal(EmuCond *cv) {
+    WakeConditionVariable(&cv->cv);
+}
+
+static inline void emu_cond_broadcast(EmuCond *cv) {
+    WakeAllConditionVariable(&cv->cv);
+}
+
+static inline void emu_cond_wait(EmuCond *cv, EmuMutex *mu) {
+    (void)SleepConditionVariableSRW(&cv->cv, &mu->lock, INFINITE, 0U);
+}
+
+static inline bool emu_cond_timedwait_us(EmuCond *cv, EmuMutex *mu, uint64_t timeout_us) {
+    uint64_t ms64 = (timeout_us == 0U) ? 0U : ((timeout_us + UINT64_C(999)) / UINT64_C(1000));
+    DWORD ms = (ms64 > UINT64_C(0xFFFFFFFE)) ? (DWORD)0xFFFFFFFEU : (DWORD)ms64;
+    return SleepConditionVariableSRW(&cv->cv, &mu->lock, ms, 0U) != 0;
+}
+
+static inline bool emu_thread_create(EmuThread *t, EmuThreadFn fn, void *arg) {
+    if (!t || !fn) {
+        return false;
+    }
+    t->handle = NULL;
+    t->started = false;
+    EmuWinThreadTrampoline *tramp = (EmuWinThreadTrampoline *)malloc(sizeof(*tramp));
+    if (!tramp) {
+        return false;
+    }
+    tramp->fn = fn;
+    tramp->arg = arg;
+    uintptr_t h = _beginthreadex(NULL, 0U, emu_win_thread_trampoline, tramp, 0U, NULL);
+    if (h == 0U) {
+        free(tramp);
+        return false;
+    }
+    t->handle = (HANDLE)h;
+    t->started = true;
+    return true;
+}
+
+static inline void emu_thread_join(EmuThread *t) {
+    if (!t || !t->started || !t->handle) {
+        return;
+    }
+    (void)WaitForSingleObject(t->handle, INFINITE);
+    (void)CloseHandle(t->handle);
+    t->handle = NULL;
+    t->started = false;
+}
+
+#else /* POSIX */
+
+typedef struct EmuMutex {
+    pthread_mutex_t m;
+} EmuMutex;
+
+typedef struct EmuCond {
+    pthread_cond_t c;
+} EmuCond;
+
+typedef struct EmuThread {
+    pthread_t handle;
+    bool      started;
+} EmuThread;
+
+static inline void emu_mutex_init(EmuMutex *mu) {
+    (void)pthread_mutex_init(&mu->m, NULL);
+}
+
+static inline void emu_mutex_destroy(EmuMutex *mu) {
+    (void)pthread_mutex_destroy(&mu->m);
+}
+
+static inline void emu_mutex_lock(EmuMutex *mu) {
+    (void)pthread_mutex_lock(&mu->m);
+}
+
+static inline void emu_mutex_unlock(EmuMutex *mu) {
+    (void)pthread_mutex_unlock(&mu->m);
+}
+
+static inline void emu_cond_init(EmuCond *cv) {
+    pthread_condattr_t attr;
+    (void)pthread_condattr_init(&attr);
+    (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    (void)pthread_cond_init(&cv->c, &attr);
+    (void)pthread_condattr_destroy(&attr);
+}
+
+static inline void emu_cond_destroy(EmuCond *cv) {
+    (void)pthread_cond_destroy(&cv->c);
+}
+
+static inline void emu_cond_signal(EmuCond *cv) {
+    (void)pthread_cond_signal(&cv->c);
+}
+
+static inline void emu_cond_broadcast(EmuCond *cv) {
+    (void)pthread_cond_broadcast(&cv->c);
+}
+
+static inline void emu_cond_wait(EmuCond *cv, EmuMutex *mu) {
+    (void)pthread_cond_wait(&cv->c, &mu->m);
+}
+
+static inline bool emu_cond_timedwait_us(EmuCond *cv, EmuMutex *mu, uint64_t timeout_us) {
+    struct timespec ts;
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t ns = (uint64_t)ts.tv_nsec + timeout_us * UINT64_C(1000);
+    ts.tv_sec += (time_t)(ns / UINT64_C(1000000000));
+    ts.tv_nsec = (long)(ns % UINT64_C(1000000000));
+    return pthread_cond_timedwait(&cv->c, &mu->m, &ts) == 0;
+}
+
+static inline bool emu_thread_create(EmuThread *t, EmuThreadFn fn, void *arg) {
+    if (!t || !fn) {
+        return false;
+    }
+    t->started = false;
+    if (pthread_create(&t->handle, NULL, fn, arg) != 0) {
+        return false;
+    }
+    t->started = true;
+    return true;
+}
+
+static inline void emu_thread_join(EmuThread *t) {
+    if (!t || !t->started) {
+        return;
+    }
+    (void)pthread_join(t->handle, NULL);
+    t->started = false;
+}
+
+#endif
+
+/* -------------------------------------------------------------------------- *
+ * Aligned Allocation & Memory Locking                                        *
+ * -------------------------------------------------------------------------- */
+
+static inline void *emu_aligned_alloc(size_t align, size_t sz) {
+    if (sz == 0U || align < sizeof(void *)) {
+        return NULL;
+    }
+#if defined(_WIN32)
+    void *p = _aligned_malloc(sz, align);
+    if (p) {
+        memset(p, 0, sz);
+    }
+    return p;
+#else
+    void *p = NULL;
+    if (posix_memalign(&p, align, sz) != 0 || !p) {
+        return NULL;
+    }
+    memset(p, 0, sz);
+    return p;
+#endif
+}
+
+static inline void emu_aligned_free(void *p) {
+    if (!p) {
+        return;
+    }
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
+
+static inline bool emu_mlock(const void *p, size_t sz) {
+    if (!p || sz == 0U) {
+        return false;
+    }
+#if defined(_WIN32)
+    return VirtualLock((LPVOID)(uintptr_t)p, (SIZE_T)sz) != 0;
+#else
+    return mlock(p, sz) == 0;
+#endif
+}
+
+static inline bool emu_munlock(const void *p, size_t sz) {
+    if (!p || sz == 0U) {
+        return false;
+    }
+#if defined(_WIN32)
+    return VirtualUnlock((LPVOID)(uintptr_t)p, (SIZE_T)sz) != 0;
+#else
+    return munlock(p, sz) == 0;
+#endif
+}
+
+/* -------------------------------------------------------------------------- *
+ * Monotonic Clock, Sleep, Process ID & Path Helpers                          *
+ * -------------------------------------------------------------------------- */
+
+static inline uint64_t emu_mono_ns(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER freq;
+    LARGE_INTEGER cnt;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 ||
+        !QueryPerformanceCounter(&cnt)) {
+        return 0U;
+    }
+    uint64_t f = (uint64_t)freq.QuadPart;
+    uint64_t c = (uint64_t)cnt.QuadPart;
+    uint64_t sec = c / f;
+    uint64_t rem = c % f;
+    return sec * UINT64_C(1000000000) + (rem * UINT64_C(1000000000)) / f;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0U;
+    }
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static inline void emu_sleep_us(uint32_t us) {
+#if defined(_WIN32)
+    Sleep((us >= 1000U) ? (DWORD)(us / 1000U) : (DWORD)1U);
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)(us / 1000000U);
+    ts.tv_nsec = (long)((us % 1000000U) * 1000U);
+    (void)nanosleep(&ts, NULL);
+#endif
+}
+
+static inline uint32_t emu_pid(void) {
+#if defined(_WIN32)
+    return (uint32_t)GetCurrentProcessId();
+#else
+    return (uint32_t)getpid();
+#endif
+}
+
+static inline bool emu_exe_dir(char *buf, size_t cap) {
+    if (!buf || cap < 2U) {
+        return false;
+    }
+#if defined(_WIN32)
+    DWORD len = GetModuleFileNameA(NULL, buf, (DWORD)cap);
+    if (len == 0U || (size_t)len >= cap) {
+        buf[0] = '\0';
+        return false;
+    }
+    buf[len] = '\0';
+    char *sep = NULL;
+    for (char *p = buf; *p != '\0'; p++) {
+        if (*p == '\\' || *p == '/') {
+            sep = p;
+        }
+    }
+    if (!sep) {
+        buf[0] = '.';
+        buf[1] = '\0';
+        return true;
+    }
+    if (sep == buf || (sep == buf + 2 && buf[1] == ':')) {
+        sep[1] = '\0';
+    } else {
+        *sep = '\0';
+    }
+    return true;
+#else
+    ssize_t len = readlink("/proc/self/exe", buf, cap - 1U);
+    if (len <= 0 || (size_t)len >= cap) {
+        buf[0] = '\0';
+        return false;
+    }
+    buf[len] = '\0';
+    char *slash = strrchr(buf, '/');
+    if (!slash) {
+        buf[0] = '.';
+        buf[1] = '\0';
+        return true;
+    }
+    if (slash == buf) {
+        slash[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+    return true;
+#endif
+}
+
+static inline bool emu_temp_dir(char *buf, size_t cap) {
+    if (!buf || cap < 2U) {
+        return false;
+    }
+#if defined(_WIN32)
+    DWORD len = GetTempPathA((DWORD)cap, buf);
+    if (len == 0U || (size_t)len >= cap) {
+        buf[0] = '\0';
+        return false;
+    }
+    buf[len] = '\0';
+    while (len > 1U && (buf[len - 1U] == '\\' || buf[len - 1U] == '/')) {
+        if (len == 3U && buf[1] == ':') {
+            break;
+        }
+        buf[--len] = '\0';
+    }
+    return true;
+#else
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || tmp[0] == '\0') {
+        tmp = "/tmp";
+    }
+    size_t len = strlen(tmp);
+    if (len >= cap) {
+        buf[0] = '\0';
+        return false;
+    }
+    memcpy(buf, tmp, len + 1U);
+    while (len > 1U && buf[len - 1U] == '/') {
+        buf[--len] = '\0';
+    }
+    return true;
+#endif
+}
+
+static inline bool emu_unlink_file(const char *path) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+#if defined(_WIN32)
+    return DeleteFileA(path) != 0;
+#else
+    return unlink(path) == 0;
+#endif
+}
+
+/* -------------------------------------------------------------------------- *
+ * Dynamic Library Loader (dlopen / LoadLibraryA)                             *
+ * -------------------------------------------------------------------------- */
+
+static inline void *emu_dlopen(const char *path) {
+    if (!path || path[0] == '\0') {
+        return NULL;
+    }
+#if defined(_WIN32)
+    UINT old_mode = SetErrorMode(SEM_FAILCRITICALERRORS);
+    HMODULE h = LoadLibraryA(path);
+    (void)SetErrorMode(old_mode);
+    return (void *)h;
+#else
+    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+static inline void *emu_dlsym(void *handle, const char *sym) {
+    if (!handle || !sym) {
+        return NULL;
+    }
+#if defined(_WIN32)
+    return (void *)(uintptr_t)GetProcAddress((HMODULE)handle, sym);
+#else
+    return dlsym(handle, sym);
+#endif
+}
+
+static inline void emu_dlclose(void *handle) {
+    if (!handle) {
+        return;
+    }
+#if defined(_WIN32)
+    (void)FreeLibrary((HMODULE)handle);
+#else
+    (void)dlclose(handle);
+#endif
+}
+
+static inline void emu_dlerror_str(char *buf, size_t cap) {
+    if (!buf || cap == 0U) {
+        return;
+    }
+#if defined(_WIN32)
+    DWORD err = GetLastError();
+    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                             NULL, err, 0U, buf, (DWORD)cap, NULL);
+    if (n == 0U) {
+        snprintf(buf, cap, "Win32 error %lu", (unsigned long)err);
+    } else {
+        while (n > 0U && (buf[n - 1U] == '\r' || buf[n - 1U] == '\n')) {
+            buf[--n] = '\0';
+        }
+    }
+#else
+    const char *msg = dlerror();
+    snprintf(buf, cap, "%s", msg ? msg : "unknown dlerror");
+#endif
+}
+
+/* -------------------------------------------------------------------------- *
+ * Idempotent Winsock2 Initialization                                         *
+ * -------------------------------------------------------------------------- */
+
+static inline bool emu_winsock_init(void) {
+#if defined(_WIN32)
+    WSADATA wsa;
+    return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+#else
+    return true;
+#endif
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* EMU_OS_H */

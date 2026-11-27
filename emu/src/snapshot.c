@@ -7,15 +7,13 @@
  * routed exclusively through `const IvoryCoreApi *api`.
  */
 
-#define _POSIX_C_SOURCE 200809L
-
+#include "emu_os.h"
+#include "emu_io.h"
 #include "ivory_snapshot.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/types.h>
-#include <time.h>
 
 #define IVORY_SNAP_FILE_HEADER_SIZE 24U
 #define IVORY_SNAP_MAX_OVERLAY_BLK  UINT32_C(65536)
@@ -25,11 +23,7 @@
  * ========================================================================== */
 
 static uint64_t monotonic_seconds(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-        return (uint64_t)ts.tv_sec;
-    }
-    return 0U;
+    return emu_mono_ns() / UINT64_C(1000000000);
 }
 
 static inline uint32_t page_count_for_words(uint32_t words) {
@@ -333,7 +327,7 @@ static void restore_board_preserving_handles(MerlinBoard *dst, const MerlinBoard
         t->overlay_enabled = saved_targets[i].overlay_enabled;
 
         if (t->attached && t->kind == SCSI_DEV_TAPE && t->fp != NULL) {
-            (void)fseeko(t->fp, (off_t)t->tape_pos, SEEK_SET);
+            (void)emu_fseek64(t->fp, t->tape_pos, SEEK_SET);
         }
     }
 }
@@ -1556,12 +1550,12 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
         return IVORY_ERR_IO;
     }
 
-    if (fseeko(fp, 0, SEEK_END) != 0) {
+    if (emu_fseek64(fp, 0U, SEEK_END) != 0) {
         fclose(fp);
         return IVORY_ERR_IO;
     }
-    off_t file_sz = ftello(fp);
-    if (file_sz < (off_t)IVORY_SNAP_FILE_HEADER_SIZE || fseeko(fp, 0, SEEK_SET) != 0) {
+    int64_t file_sz = emu_ftell64(fp);
+    if (file_sz < (int64_t)IVORY_SNAP_FILE_HEADER_SIZE || emu_fseek64(fp, 0U, SEEK_SET) != 0) {
         fclose(fp);
         return (file_sz < 0) ? IVORY_ERR_IO : IVORY_ERR_BAD_FORMAT;
     }

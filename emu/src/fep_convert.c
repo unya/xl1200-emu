@@ -14,6 +14,8 @@
  *   ivory-fep-convert --info <image_path>
  */
 
+#include "emu_io.h"
+
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -81,7 +83,7 @@ static uint32_t fep_universal_time(void) {
 
 static bool write_block_at(FILE *fp, uint64_t dpn, const uint8_t block[FEP_PAGE_BYTES]) {
     uint64_t off = dpn * (uint64_t)FEP_PAGE_BYTES;
-    if (fseeko(fp, (off_t)off, SEEK_SET) != 0) {
+    if (emu_fseek64(fp, off, SEEK_SET) != 0) {
         return false;
     }
     return fwrite(block, 1U, FEP_PAGE_BYTES, fp) == FEP_PAGE_BYTES;
@@ -161,7 +163,7 @@ int fep_create_blank_disk(const char *out_path, uint64_t size_mb) {
         return 1;
     }
 
-    if (fseeko(out, (off_t)(aligned_bytes - 1U), SEEK_SET) != 0 || fputc(0, out) == EOF) {
+    if (emu_fseek64(out, aligned_bytes - 1U, SEEK_SET) != 0 || fputc(0, out) == EOF) {
         fprintf(stderr, "error: failed to size '%s' to %" PRIu64 " bytes: %s\n",
                 out_path, aligned_bytes, strerror(errno));
         fclose(out);
@@ -231,7 +233,7 @@ int fep_create_initial_fepfs(const char *out_path, uint64_t size_mb) {
     }
 
     /* Size sparse image first */
-    if (fseeko(out, (off_t)(aligned_bytes - 1U), SEEK_SET) != 0 || fputc(0, out) == EOF) {
+    if (emu_fseek64(out, aligned_bytes - 1U, SEEK_SET) != 0 || fputc(0, out) == EOF) {
         fprintf(stderr, "error: failed to size '%s' to %" PRIu64 " bytes: %s\n",
                 out_path, aligned_bytes, strerror(errno));
         fclose(out);
@@ -362,12 +364,12 @@ int fep_convert_macivory_to_xl1200(const char *in_path, const char *out_path) {
         return 1;
     }
 
-    if (fseeko(in, 0, SEEK_END) != 0) {
+    if (emu_fseek64(in, 0U, SEEK_END) != 0) {
         fprintf(stderr, "error: cannot seek input '%s': %s\n", in_path, strerror(errno));
         fclose(in);
         return 1;
     }
-    off_t in_off = ftello(in);
+    int64_t in_off = emu_ftell64(in);
     if (in_off < 0) {
         fprintf(stderr, "error: cannot determine size of '%s'\n", in_path);
         fclose(in);
@@ -396,7 +398,7 @@ int fep_convert_macivory_to_xl1200(const char *in_path, const char *out_path) {
         if (off + FEP_PAGE_BYTES > in_size) {
             continue;
         }
-        if (fseeko(in, (off_t)off, SEEK_SET) != 0) {
+        if (emu_fseek64(in, off, SEEK_SET) != 0) {
             continue;
         }
         if (fread(labl_page, 1U, FEP_PAGE_BYTES, in) != FEP_PAGE_BYTES) {
@@ -476,8 +478,8 @@ int fep_convert_macivory_to_xl1200(const char *in_path, const char *out_path) {
     }
 
     uint64_t src_off = prefix_bytes + (uint64_t)first_valid_page * (uint64_t)FEP_PAGE_BYTES;
-    if (fseeko(in, (off_t)src_off, SEEK_SET) != 0) {
-        fprintf(stderr, "error: fseeko to %" PRIu64 " failed: %s\n", src_off, strerror(errno));
+    if (emu_fseek64(in, src_off, SEEK_SET) != 0) {
+        fprintf(stderr, "error: emu_fseek64 to %" PRIu64 " failed: %s\n", src_off, strerror(errno));
         free(buf);
         fclose(out);
         fclose(in);
@@ -517,7 +519,7 @@ int fep_convert_macivory_to_xl1200(const char *in_path, const char *out_path) {
         fclose(out);
         return 1;
     }
-    off_t out_off = ftello(out);
+    int64_t out_off = emu_ftell64(out);
     if (fclose(out) != 0) {
         fprintf(stderr, "error: fclose failed for '%s': %s\n", out_path, strerror(errno));
         return 1;
@@ -585,7 +587,7 @@ static bool has_tap_extension(const char *path) {
 }
 
 static int inspect_simh_tap(FILE *fp, const char *path, uint64_t file_size) {
-    if (fseeko(fp, 0, SEEK_SET) != 0) {
+    if (emu_fseek64(fp, 0U, SEEK_SET) != 0) {
         fprintf(stderr, "error: cannot rewind '%s': %s\n", path, strerror(errno));
         return 1;
     }
@@ -637,8 +639,8 @@ static int inspect_simh_tap(FILE *fp, const char *path, uint64_t file_size) {
             return 1;
         }
 
-        if (fseeko(fp, (off_t)padded, SEEK_CUR) != 0) {
-            fprintf(stderr, "error: fseeko failed inside SIMH .tap '%s': %s\n",
+        if (emu_fseek64(fp, padded, SEEK_CUR) != 0) {
+            fprintf(stderr, "error: emu_fseek64 failed inside SIMH .tap '%s': %s\n",
                     path, strerror(errno));
             return 1;
         }
@@ -687,12 +689,12 @@ int fep_inspect_image(const char *path) {
         return 1;
     }
 
-    if (fseeko(fp, 0, SEEK_END) != 0) {
+    if (emu_fseek64(fp, 0U, SEEK_END) != 0) {
         fprintf(stderr, "error: cannot seek '%s': %s\n", path, strerror(errno));
         fclose(fp);
         return 1;
     }
-    off_t sz_off = ftello(fp);
+    int64_t sz_off = emu_ftell64(fp);
     if (sz_off < 0) {
         fprintf(stderr, "error: cannot determine size of '%s'\n", path);
         fclose(fp);
@@ -722,7 +724,7 @@ int fep_inspect_image(const char *path) {
         if (off + FEP_PAGE_BYTES > file_size) {
             continue;
         }
-        if (fseeko(fp, (off_t)off, SEEK_SET) != 0) {
+        if (emu_fseek64(fp, off, SEEK_SET) != 0) {
             continue;
         }
         if (fread(labl_page, 1U, FEP_PAGE_BYTES, fp) != FEP_PAGE_BYTES) {
@@ -771,7 +773,7 @@ int fep_inspect_image(const char *path) {
     bool looks_like_tap = has_tap_extension(path);
     if (!looks_like_tap && file_size >= 4U) {
         uint8_t hdr4[4];
-        if (fseeko(fp, 0, SEEK_SET) == 0 && fread(hdr4, 1U, 4U, fp) == 4U) {
+        if (emu_fseek64(fp, 0U, SEEK_SET) == 0 && fread(hdr4, 1U, 4U, fp) == 4U) {
             uint32_t first = read_le32(hdr4);
             if (first == SIMH_TAP_MARK_EOM || first == SIMH_TAP_MARK_ERASE_GAP) {
                 looks_like_tap = true;
@@ -779,7 +781,7 @@ int fep_inspect_image(const char *path) {
                 uint64_t padded = (uint64_t)((first + 1U) & ~1U);
                 if (8U + padded <= file_size) {
                     uint8_t trl4[4];
-                    if (fseeko(fp, (off_t)(4U + padded), SEEK_SET) == 0 &&
+                    if (emu_fseek64(fp, 4U + padded, SEEK_SET) == 0 &&
                         fread(trl4, 1U, 4U, fp) == 4U &&
                         read_le32(trl4) == first) {
                         looks_like_tap = true;

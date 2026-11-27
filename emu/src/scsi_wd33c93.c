@@ -9,14 +9,11 @@
  *   - genera-original/sys.sct/lmtape/scsi-tape.lisp
  */
 
-#define _POSIX_C_SOURCE 200809L
-
+#include "emu_io.h"
 #include "ivory_emu.h"
 
-#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #define WD33C93_BLOCK_SIZE_BYTES 1280U
 #define WD33C93_CDROM_BLOCK_SIZE 2048U
@@ -283,7 +280,7 @@ static bool overlay_write_block(ScsiDiskTarget *t, uint64_t lba, const uint8_t *
     if (t->overlay_fp != NULL) {
         uint8_t lba_le[8];
         put_le64(lba_le, lba);
-        if (fseek(t->overlay_fp, 0L, SEEK_END) != 0 ||
+        if (emu_fseek64(t->overlay_fp, 0U, SEEK_END) != 0 ||
             fwrite(lba_le, 1U, 8U, t->overlay_fp) != 8U ||
             fwrite(blk, 1U, blk_sz, t->overlay_fp) != blk_sz) {
             return false;
@@ -293,57 +290,14 @@ static bool overlay_write_block(ScsiDiskTarget *t, uint64_t lba, const uint8_t *
     return true;
 }
 
-static bool fd_pread_all(int fd, uint8_t *dst, size_t len, uint64_t off) {
-    if (fd < 0) {
-        return false;
-    }
-    size_t done = 0U;
-    while (done < len) {
-        ssize_t n = pread(fd, dst + done, len - done, (off_t)(off + done));
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (n == 0) {
-            return false;
-        }
-        done += (size_t)n;
-    }
-    return true;
-}
-
-static bool fd_pwrite_all(int fd, const uint8_t *src, size_t len, uint64_t off) {
-    if (fd < 0) {
-        return false;
-    }
-    size_t done = 0U;
-    while (done < len) {
-        ssize_t n = pwrite(fd, src + done, len - done, (off_t)(off + done));
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (n == 0) {
-            return false;
-        }
-        done += (size_t)n;
-    }
-    return true;
-}
-
 static bool target_read_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_bytes,
                               uint32_t blk_sz, uint8_t *dst) {
     if (t == NULL || t->fp == NULL) {
         return false;
     }
-    int fd = fileno(t->fp);
     if (!t->overlay_enabled) {
         uint64_t byte_off = lba * (uint64_t)blk_sz;
-        return fd_pread_all(fd, dst, (size_t)total_bytes, byte_off);
+        return emu_pread(t->fp, dst, (size_t)total_bytes, byte_off) == (int64_t)total_bytes;
     }
 
     uint32_t done = 0U;
@@ -358,7 +312,7 @@ static bool target_read_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_by
             memcpy(dst + done, e->data, chunk);
         } else {
             uint64_t byte_off = cur_lba * (uint64_t)blk_sz;
-            if (!fd_pread_all(fd, dst + done, (size_t)chunk, byte_off)) {
+            if (emu_pread(t->fp, dst + done, (size_t)chunk, byte_off) != (int64_t)chunk) {
                 return false;
             }
         }
@@ -375,7 +329,7 @@ static bool target_write_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_b
     }
     if (!t->overlay_enabled) {
         uint64_t byte_off = lba * (uint64_t)blk_sz;
-        return fd_pwrite_all(fileno(t->fp), src, (size_t)total_bytes, byte_off);
+        return emu_pwrite(t->fp, src, (size_t)total_bytes, byte_off) == (int64_t)total_bytes;
     }
 
     uint32_t done = 0U;
@@ -415,13 +369,13 @@ static bool target_write_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_b
 static bool tap_write_u32_at(FILE *fp, uint64_t pos, uint32_t val) {
     uint8_t buf[4];
     put_le32(buf, val);
-    return (fseek(fp, (long)pos, SEEK_SET) == 0) &&
+    return (emu_fseek64(fp, pos, SEEK_SET) == 0) &&
            (fwrite(buf, 1U, 4U, fp) == 4U);
 }
 
 static bool tap_read_u32_at(FILE *fp, uint64_t pos, uint32_t *out) {
     uint8_t buf[4];
-    if (fseek(fp, (long)pos, SEEK_SET) != 0 || fread(buf, 1U, 4U, fp) != 4U) {
+    if (emu_fseek64(fp, pos, SEEK_SET) != 0 || fread(buf, 1U, 4U, fp) != 4U) {
         return false;
     }
     *out = get_le32(buf);
@@ -435,8 +389,7 @@ static bool tap_write_eom_and_truncate(ScsiDiskTarget *t) {
     if (!tap_write_u32_at(t->fp, t->tape_pos, SIMH_TAP_MARK_EOM)) {
         return false;
     }
-    fflush(t->fp);
-    if (ftruncate(fileno(t->fp), (off_t)(t->tape_pos + 4U)) != 0) {
+    if (emu_ftruncate64(t->fp, t->tape_pos + 4U) != 0) {
         return false;
     }
     t->size_bytes = t->tape_pos + 4U;
@@ -449,7 +402,7 @@ static bool tap_write_record(ScsiDiskTarget *t, const uint8_t *data, uint32_t le
     }
     uint8_t hdr[4];
     put_le32(hdr, len);
-    if (fseek(t->fp, (long)t->tape_pos, SEEK_SET) != 0 ||
+    if (emu_fseek64(t->fp, t->tape_pos, SEEK_SET) != 0 ||
         fwrite(hdr, 1U, 4U, t->fp) != 4U ||
         fwrite(data, 1U, len, t->fp) != len) {
         return false;
@@ -792,7 +745,7 @@ static uint8_t wd_execute_tape_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target,
                     if (bytes_done + copy_len > WD33C93_FIFO_SIZE) {
                         copy_len = WD33C93_FIFO_SIZE - bytes_done;
                     }
-                    if (copy_len > 0U && fseek(target->fp, (long)data_pos, SEEK_SET) == 0) {
+                    if (copy_len > 0U && emu_fseek64(target->fp, data_pos, SEEK_SET) == 0) {
                         size_t got = fread(&scsi->fifo[bytes_done], 1U, copy_len, target->fp);
                         bytes_done += (uint32_t)got;
                     }
@@ -808,7 +761,7 @@ static uint8_t wd_execute_tape_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target,
                     scsi_status = SCSI_STATUS_CHECK_CONDITION;
                     break;
                 }
-                if (fseek(target->fp, (long)data_pos, SEEK_SET) != 0 ||
+                if (emu_fseek64(target->fp, data_pos, SEEK_SET) != 0 ||
                     fread(&scsi->fifo[bytes_done], 1U, blk_len, target->fp) != blk_len) {
                     scsi_set_sense(target, SCSI_SK_MEDIUM_ERROR, 0x11U, 0x00U,
                                    true, tlen - b, false, false, false);
@@ -849,7 +802,7 @@ static uint8_t wd_execute_tape_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target,
                 copy_len = WD33C93_FIFO_SIZE;
             }
             if (copy_len > 0U) {
-                if (fseek(target->fp, (long)data_pos, SEEK_SET) != 0 ||
+                if (emu_fseek64(target->fp, data_pos, SEEK_SET) != 0 ||
                     fread(scsi->fifo, 1U, copy_len, target->fp) != copy_len) {
                     scsi_set_sense(target, SCSI_SK_MEDIUM_ERROR, 0x11U, 0x00U,
                                    true, tlen, false, false, false);
@@ -1680,16 +1633,19 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
         return IVORY_ERR_IO;
     }
 
-    if (fseek(fp, 0L, SEEK_END) != 0) {
+    if (emu_fseek64(fp, 0U, SEEK_END) != 0) {
         fclose(fp);
         return IVORY_ERR_IO;
     }
-    long sz = ftell(fp);
-    if (sz < 0L) {
+    int64_t sz = emu_ftell64(fp);
+    if (sz < 0) {
         fclose(fp);
         return IVORY_ERR_IO;
     }
-    rewind(fp);
+    if (emu_fseek64(fp, 0U, SEEK_SET) != 0) {
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
 
     t->fp = fp;
     t->size_bytes = (uint64_t)sz;
@@ -1741,25 +1697,28 @@ IvoryStatus scsi_wd33c93_attach_tape(Wd33c93Scsi *scsi, uint8_t target_id,
         }
     }
 
-    if (fseek(fp, 0L, SEEK_END) != 0) {
+    if (emu_fseek64(fp, 0U, SEEK_END) != 0) {
         fclose(fp);
         return IVORY_ERR_IO;
     }
-    long sz = ftell(fp);
-    if (sz < 0L) {
+    int64_t sz = emu_ftell64(fp);
+    if (sz < 0) {
         fclose(fp);
         return IVORY_ERR_IO;
     }
 
-    if (!read_only && (newly_created || sz == 0L)) {
+    if (!read_only && (newly_created || sz == 0)) {
         if (!tap_write_u32_at(fp, 0U, SIMH_TAP_MARK_EOM)) {
             fclose(fp);
             return IVORY_ERR_IO;
         }
         fflush(fp);
-        sz = 4L;
+        sz = 4;
     }
-    rewind(fp);
+    if (emu_fseek64(fp, 0U, SEEK_SET) != 0) {
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
 
     t->fp = fp;
     t->size_bytes = (uint64_t)sz;
@@ -1805,16 +1764,20 @@ IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_i
         }
         need_header = true;
     } else {
-        if (fseek(ofp, 0L, SEEK_END) != 0) {
+        if (emu_fseek64(ofp, 0U, SEEK_END) != 0) {
             fclose(ofp);
             scsi_detach_target(t);
             return IVORY_ERR_IO;
         }
-        long osz = ftell(ofp);
-        rewind(ofp);
-        if (osz == 0L) {
+        int64_t osz = emu_ftell64(ofp);
+        if (osz < 0 || emu_fseek64(ofp, 0U, SEEK_SET) != 0) {
+            fclose(ofp);
+            scsi_detach_target(t);
+            return IVORY_ERR_IO;
+        }
+        if (osz == 0) {
             need_header = true;
-        } else if (osz < (long)SCSI_OVERLAY_HEADER_SIZE) {
+        } else if (osz < (int64_t)SCSI_OVERLAY_HEADER_SIZE) {
             fclose(ofp);
             scsi_detach_target(t);
             return IVORY_ERR_BAD_FORMAT;
@@ -1846,7 +1809,7 @@ IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_i
                 }
             }
             free(blk_buf);
-            if (fseek(ofp, 0L, SEEK_END) != 0) {
+            if (emu_fseek64(ofp, 0U, SEEK_END) != 0) {
                 fclose(ofp);
                 scsi_detach_target(t);
                 return IVORY_ERR_IO;
@@ -2005,8 +1968,8 @@ IvoryStatus scsi_wd33c93_import_overlay(Wd33c93Scsi *scsi, uint8_t target_id,
         put_le32(&hdr[8], blk_sz);
         put_le32(&hdr[12], 0U);
 
-        rewind(t->overlay_fp);
-        if (ftruncate(fileno(t->overlay_fp), 0) != 0) {
+        if (emu_fseek64(t->overlay_fp, 0U, SEEK_SET) != 0 ||
+            emu_ftruncate64(t->overlay_fp, 0U) != 0) {
             return IVORY_ERR_IO;
         }
         if (fwrite(hdr, 1U, SCSI_OVERLAY_HEADER_SIZE, t->overlay_fp) != SCSI_OVERLAY_HEADER_SIZE) {

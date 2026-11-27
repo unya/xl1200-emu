@@ -405,17 +405,31 @@ void ivory_boot_comm_init_xl1200(IvoryMem *mem) {
     /*
      * Merlin Main Board 16-byte ID ROM at PMA 0x07FE0020..0x07FE002F (#o777400040)
      * and fallback ID ROM at PMA 0x07FE0030..0x07FE003F (#o777400060)
-     * (genera-original/sys.sct/i-sys/configuration.lisp:102-116, 400-414).
-     * Read via BLOCK-READ :FIXNUM-ONLY T; bytes 0..3 hold little-endian serial number (1200).
+     * (genera-original/sys.sct/i-sys/configuration.lisp:102-123, 400-414).
+     * Read via BLOCK-READ :FIXNUM-ONLY T:
+     *   bytes 0..3: little-endian serial number (default 1200 = 0x000004B0)
+     *   bytes 4..5: little-endian manufacture date in days since 1982-01-01 (default 3650 = 0x0E42)
      */
     const IvoryWord zero_fixnum = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
     for (uint32_t i = 0x20U; i < IVORY_BOOT_COMM_AREA_WORDS; i++) {
         mem->boot_comm[i] = zero_fixnum;
     }
-    mem->boot_comm[0x20] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xB0));
-    mem->boot_comm[0x21] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x04));
-    mem->boot_comm[0x22] = zero_fixnum;
-    mem->boot_comm[0x23] = zero_fixnum;
+    const bool custom_id = (mem->board != NULL) && ((mem->board->main_id_flags & 1U) != 0U);
+    const uint32_t serial = custom_id ? mem->board->main_serial : UINT32_C(1200);
+    const uint16_t mfg_days = custom_id ? mem->board->main_mfg_days : (uint16_t)3650U;
+    const uint32_t id_bytes[6] = {
+        (serial >>  0) & 0xFFU,
+        (serial >>  8) & 0xFFU,
+        (serial >> 16) & 0xFFU,
+        (serial >> 24) & 0xFFU,
+        ((uint32_t)mfg_days >> 0) & 0xFFU,
+        ((uint32_t)mfg_days >> 8) & 0xFFU
+    };
+    for (uint32_t i = 0U; i < 6U; i++) {
+        IvoryWord byte_word = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, id_bytes[i]);
+        mem->boot_comm[0x20U + i] = byte_word;
+        mem->boot_comm[0x30U + i] = byte_word;
+    }
 
     /*
      * BOOT-DATA-AREA at %SPY-BLOCK-BASE (0xF8040940 / PMA 0x00040940, sysdf1.lisp:175-190).

@@ -53,6 +53,7 @@ static const IvoryCoreApi k_ivory_core_api = {
     .merlin_reset                  = merlin_reset,
     .merlin_warm_reset             = merlin_warm_reset,
     .merlin_set_mac                = merlin_set_mac,
+    .merlin_set_identity           = merlin_set_identity,
     .merlin_tick                   = merlin_tick,
     .merlin_us_until_next_timer_irq = merlin_us_until_next_timer_irq,
     .merlin_refresh_irq_cache      = merlin_refresh_irq_cache,
@@ -63,14 +64,15 @@ static const IvoryCoreApi k_ivory_core_api = {
     .merlin_io_write               = merlin_io_write,
 
     /* Console & serial hardware (console_hw.c) */
-    .console_hw_init           = console_hw_init,
-    .console_hw_reset          = console_hw_reset,
-    .console_hw_push_key       = console_hw_push_key,
-    .console_hw_push_mouse     = console_hw_push_mouse,
-    .console_hw_push_ascii     = console_hw_push_ascii,
-    .console_hw_push_named_key = console_hw_push_named_key,
-    .console_hw_push_serial_rx = console_hw_push_serial_rx,
-    .console_hw_pop_serial_tx  = console_hw_pop_serial_tx,
+    .console_hw_init                 = console_hw_init,
+    .console_hw_reset                = console_hw_reset,
+    .console_hw_push_key             = console_hw_push_key,
+    .console_hw_push_mouse           = console_hw_push_mouse,
+    .console_hw_push_ascii           = console_hw_push_ascii,
+    .console_hw_push_named_key       = console_hw_push_named_key,
+    .console_hw_set_serial_callbacks = console_hw_set_serial_callbacks,
+    .console_hw_push_serial_rx       = console_hw_push_serial_rx,
+    .console_hw_pop_serial_tx        = console_hw_pop_serial_tx,
 
     /* NVRAM / TOD clock (nvram_mk48t02.c) */
     .nvram_mk48t02_load_file = nvram_mk48t02_load_file,
@@ -88,8 +90,6 @@ static const IvoryCoreApi k_ivory_core_api = {
     .scsi_wd33c93_import_overlay      = scsi_wd33c93_import_overlay,
 
     /* Intel 82586 Ethernet (eth_82586.c) */
-    .eth_82586_open_tap      = eth_82586_open_tap,
-    .eth_82586_open_packet   = eth_82586_open_packet,
     .eth_82586_set_callbacks = eth_82586_set_callbacks,
     .eth_82586_close         = eth_82586_close,
     .eth_82586_poll_rx     = eth_82586_poll_rx,

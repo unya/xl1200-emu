@@ -1,5 +1,3 @@
-#define _GNU_SOURCE
-
 /*
  * eth_82586.c — Clean-room C11 Intel 82586 Ethernet Controller Emulation
  *
@@ -9,29 +7,20 @@
  *   - Intel 82586 LAN Coprocessor Hardware Specification
  *   - emu/include/{ivory_hw.h, ivory_emu.h}
  *
- * Merlin I/O Board 0 shared SRAM view:
- *   - 64 KWords = 256 KiB (0x40000 bytes), 4 bytes per IvoryWord in
- *     little-endian byte order inside DTP_FIXNUM words.
+ * Pure ISO C11 core device (zero OS headers, zero mutable statics):
+ *   - Merlin I/O Board 0 shared SRAM view: 64 KWords = 256 KiB (0x40000 bytes),
+ *     4 bytes per IvoryWord in little-endian byte order inside DTP_FIXNUM words.
  *   - Default SCP byte address: 0x01FFF4 (Merlin alias of 0xFFFFF4 / 0xFFFFF6).
  *   - Control port (MERLIN_IO0_ID_ROM_BASE_PMA = 0x44016000, #o10400260000 bits <7:5>):
  *       bit <7>: INHIBIT-RESET    (0 = reset, 1 = run)
  *       bit <6>: CHANNEL-ATTENTION (1 -> 0 falling edge pulses CA)
  *       bit <5>: INHIBIT-LOOPBACK (0 = external loopback, 1 = normal)
+ *   - All host frame TX/RX is routed exclusively through EthHostCallbacks.
  */
 
 #include "ivory_emu.h"
 
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <linux/if_ether.h>
-#include <linux/if_packet.h>
-#include <linux/if_tun.h>
-#include <net/if.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 /* ========================================================================== *
  * Intel 82586 Architectural Constants                                        *
@@ -567,28 +556,7 @@ static uint16_t eth_exec_cb_transmit(Eth82586 *eth, uint32_t cb_addr,
         if (frame_len >= 14U) {
             eth_deliver_rx_frame(eth, frame, frame_len, io_sram, io_sram_words);
         }
-    } else if (eth->backend == ETH_BACKEND_TAP && eth->fd >= 0) {
-        if (frame_len >= 14U) {
-            ssize_t n = write(eth->fd, frame, frame_len);
-            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                eth->tx_errors++;
-            }
-        }
-    } else if (eth->backend == ETH_BACKEND_PACKET && eth->fd >= 0) {
-        if (frame_len >= 14U) {
-            struct sockaddr_ll sll;
-            memset(&sll, 0, sizeof(sll));
-            sll.sll_family   = AF_PACKET;
-            sll.sll_ifindex  = eth->if_index;
-            sll.sll_halen    = 6U;
-            memcpy(sll.sll_addr, frame, 6U);
-            ssize_t n = sendto(eth->fd, frame, frame_len, 0,
-                               (const struct sockaddr *)&sll, sizeof(sll));
-            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                eth->tx_errors++;
-            }
-        }
-    } else if (eth->backend == ETH_BACKEND_USER && eth->host_cb.on_tx_frame != NULL) {
+    } else if (eth->backend != ETH_BACKEND_NONE && eth->host_cb.on_tx_frame != NULL) {
         if (frame_len >= 14U) {
             if (!eth->host_cb.on_tx_frame(eth->host_cb.ctx, frame, frame_len)) {
                 eth->tx_errors++;
@@ -933,106 +901,11 @@ void eth_82586_close(Eth82586 *eth) {
     if (eth == NULL) {
         return;
     }
-    if (eth->fd >= 0) {
-        close(eth->fd);
-        eth->fd = -1;
-    }
+    eth->fd        = -1;
     eth->backend   = ETH_BACKEND_NONE;
     eth->if_index  = -1;
     eth->ifname[0] = '\0';
     memset(&eth->host_cb, 0, sizeof(eth->host_cb));
-}
-
-IvoryStatus eth_82586_open_tap(Eth82586 *eth, const char *ifname) {
-    if (eth == NULL || ifname == NULL || ifname[0] == '\0') {
-        return IVORY_ERR_INVALID_ARG;
-    }
-    size_t name_len = strlen(ifname);
-    if (name_len >= IFNAMSIZ) {
-        return IVORY_ERR_INVALID_ARG;
-    }
-
-    eth_82586_close(eth);
-
-    int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
-    if (fd < 0) {
-        return IVORY_ERR_IO;
-    }
-
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
-    ifr.ifr_flags = (short)(IFF_TAP | IFF_NO_PI);
-    memcpy(ifr.ifr_name, ifname, name_len + 1U);
-
-    if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
-        close(fd);
-        return IVORY_ERR_IO;
-    }
-
-    eth->fd       = fd;
-    eth->backend  = ETH_BACKEND_TAP;
-    eth->if_index = -1;
-    snprintf(eth->ifname, sizeof(eth->ifname), "%s", ifr.ifr_name);
-    return IVORY_OK;
-}
-
-IvoryStatus eth_82586_open_packet(Eth82586 *eth, const char *ifname) {
-    if (eth == NULL || ifname == NULL || ifname[0] == '\0') {
-        return IVORY_ERR_INVALID_ARG;
-    }
-    size_t name_len = strlen(ifname);
-    if (name_len >= IFNAMSIZ) {
-        return IVORY_ERR_INVALID_ARG;
-    }
-
-    eth_82586_close(eth);
-
-    int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
-    if (fd < 0) {
-        return IVORY_ERR_IO;
-    }
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        close(fd);
-        return IVORY_ERR_IO;
-    }
-
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
-    memcpy(ifr.ifr_name, ifname, name_len + 1U);
-    if (ioctl(fd, SIOCGIFINDEX, &ifr) < 0) {
-        close(fd);
-        return IVORY_ERR_IO;
-    }
-
-    struct sockaddr_ll sll;
-    memset(&sll, 0, sizeof(sll));
-    sll.sll_family   = AF_PACKET;
-    sll.sll_protocol = htons(ETH_P_ALL);
-    sll.sll_ifindex  = ifr.ifr_ifindex;
-    if (bind(fd, (const struct sockaddr *)&sll, sizeof(sll)) < 0) {
-        close(fd);
-        return IVORY_ERR_IO;
-    }
-
-    /* Best-effort promiscuous membership + ignore outgoing echoes */
-    struct packet_mreq mreq;
-    memset(&mreq, 0, sizeof(mreq));
-    mreq.mr_ifindex = ifr.ifr_ifindex;
-    mreq.mr_type    = PACKET_MR_PROMISC;
-    (void)setsockopt(fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
-
-#ifdef PACKET_IGNORE_OUTGOING
-    int ignore_out = 1;
-    (void)setsockopt(fd, SOL_PACKET, PACKET_IGNORE_OUTGOING, &ignore_out, sizeof(ignore_out));
-#endif
-
-    eth->fd       = fd;
-    eth->backend  = ETH_BACKEND_PACKET;
-    eth->if_index = ifr.ifr_ifindex;
-    snprintf(eth->ifname, sizeof(eth->ifname), "%s", ifname);
-    return IVORY_OK;
 }
 
 void eth_82586_set_callbacks(Eth82586 *eth, const EthHostCallbacks *cb, const char *label) {
@@ -1100,14 +973,7 @@ void eth_82586_poll_rx(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_words
     if (eth->in_reset || !eth->initialized) {
         return;
     }
-    if (eth->backend == ETH_BACKEND_NONE) {
-        return;
-    }
-    if (eth->backend == ETH_BACKEND_USER) {
-        if (eth->host_cb.poll_rx_frame == NULL) {
-            return;
-        }
-    } else if (eth->fd < 0) {
+    if (eth->backend == ETH_BACKEND_NONE || eth->host_cb.poll_rx_frame == NULL) {
         return;
     }
     if (eth->ru_state != SCB_RUS_READY) {
@@ -1119,38 +985,18 @@ void eth_82586_poll_rx(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_words
         if (eth->ru_state != SCB_RUS_READY) {
             break;
         }
-        ssize_t n;
-        if (eth->backend == ETH_BACKEND_USER) {
-            int got = eth->host_cb.poll_rx_frame(eth->host_cb.ctx, frame, sizeof(frame));
-            if (got <= 0) {
-                break;
-            }
-            n = (ssize_t)got;
-        } else if (eth->backend == ETH_BACKEND_TAP) {
-            n = read(eth->fd, frame, sizeof(frame));
-        } else {
-            struct sockaddr_ll sll;
-            socklen_t slen = sizeof(sll);
-            memset(&sll, 0, sizeof(sll));
-            n = recvfrom(eth->fd, frame, sizeof(frame), 0, (struct sockaddr *)&sll, &slen);
-            if (n > 0 && sll.sll_pkttype == PACKET_OUTGOING) {
-                continue;
-            }
-        }
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
-            }
-            if (errno == EINTR) {
-                continue;
-            }
+        int got = eth->host_cb.poll_rx_frame(eth->host_cb.ctx, frame, sizeof(frame));
+        if (got < 0) {
             eth->rx_errors++;
             break;
         }
-        if (n < 14) {
+        if (got == 0) {
+            break;
+        }
+        if (got < 14) {
             continue;
         }
-        eth_deliver_rx_frame(eth, frame, (size_t)n, io_sram, io_sram_words);
+        eth_deliver_rx_frame(eth, frame, (size_t)got, io_sram, io_sram_words);
     }
 }
 

@@ -1,23 +1,24 @@
-#define _POSIX_C_SOURCE 200809L
-
 /*
- * test_debug_ctl.c — Unit & protocol tests for simultaneous AF_UNIX debug_ctl server
+ * test_debug_ctl.c — Portable Unit & Protocol Tests for debug_ctl Server
+ *
+ * Exercises local IPC (AF_UNIX on POSIX, \\.\pipe\ on Windows), dual-stack
+ * IPv4/IPv6 TCP listeners, unified DebugCtlSink execution, COW checkpoints,
+ * watchpoints, .snap save/load, and dynamic core hot-reload.
  */
 
+#include "emu_os.h"
+#include "emu_ipc.h"
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
 #include "ivory_snapshot.h"
 
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
+
+#if !defined(_WIN32)
 #include <sys/stat.h>
-#include <sys/un.h>
-#include <unistd.h>
+#endif
 
 #define ASSERT_TRUE(cond, msg)                                                 \
     do {                                                                       \
@@ -27,63 +28,59 @@
         }                                                                      \
     } while (0)
 
-static int connect_unix_client(const char *sock_path) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return -1;
+static bool path_exists(const char *path) {
+#if defined(_WIN32)
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat st;
+    return stat(path, &st) == 0;
+#endif
+}
+
+static const char *resolve_core_lib_path(void) {
+    static const char *const candidates[] = {
+        "build/" IVORY_CORE_FILENAME,
+        "build-win/" IVORY_CORE_FILENAME,
+        "emu/build/" IVORY_CORE_FILENAME,
+        "emu/build-win/" IVORY_CORE_FILENAME,
+        "./" IVORY_CORE_FILENAME
+    };
+    for (size_t i = 0U; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (path_exists(candidates[i])) {
+            return candidates[i];
+        }
     }
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1U);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(fd);
-        return -1;
-    }
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
-    return fd;
+    return NULL;
 }
 
 static bool send_and_recv_cmd(DebugCtlServer *srv, IvoryCpu *cpu,
                               MerlinBoard *board, IvoryMem *mem,
-                              int client_fd, const char *cmd,
+                              EmuEndpoint *ep, const char *cmd,
                               char *out_buf, size_t out_cap) {
     char line[512];
     int n = snprintf(line, sizeof(line), "%s\n", cmd);
     if (n <= 0 || (size_t)n >= sizeof(line)) {
         return false;
     }
-    size_t sent = 0U;
-    while (sent < (size_t)n) {
-        ssize_t w = send(client_fd, line + sent, (size_t)n - sent, 0);
-        if (w > 0) {
-            sent += (size_t)w;
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            return false;
-        }
+    if (!emu_ipc_write_all(ep, line, (size_t)n)) {
+        return false;
     }
 
     size_t got = 0U;
     out_buf[0] = '\0';
-    for (int iter = 0; iter < 128; iter++) {
+    for (int iter = 0; iter < 512; iter++) {
         (void)debug_ctl_poll(srv, cpu, board, mem, false);
+        bool progressed = false;
         for (;;) {
             if (got >= out_cap - 1U) {
                 break;
             }
-            ssize_t r = recv(client_fd, out_buf + got, (out_cap - 1U) - got, 0);
+            int64_t r = emu_ipc_read_nonblock(ep, out_buf + got, (out_cap - 1U) - got);
             if (r > 0) {
                 got += (size_t)r;
                 out_buf[got] = '\0';
+                progressed = true;
                 continue;
-            }
-            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                break;
             }
             break;
         }
@@ -100,27 +97,42 @@ static bool send_and_recv_cmd(DebugCtlServer *srv, IvoryCpu *cpu,
             }
             p = nl + 1;
         }
+        if (!progressed) {
+            emu_sleep_us(500U);
+        }
     }
     return false;
 }
 
-static bool file_exists(const char *path) {
-    struct stat st;
-    return stat(path, &st) == 0;
+typedef struct MemSinkBuf {
+    char   data[4096];
+    size_t len;
+} MemSinkBuf;
+
+static bool mem_sink_write(void *ctx, const char *buf, size_t len) {
+    MemSinkBuf *sb = (MemSinkBuf *)ctx;
+    if (!sb || !buf) {
+        return false;
+    }
+    if (sb->len + len >= sizeof(sb->data)) {
+        len = (sizeof(sb->data) - 1U) - sb->len;
+    }
+    if (len > 0U) {
+        memcpy(sb->data + sb->len, buf, len);
+        sb->len += len;
+        sb->data[sb->len] = '\0';
+    }
+    return true;
 }
 
 int main(void) {
     const char *rom_path = "../ivory-fep-roms/fep330/rom.dump";
-    if (!file_exists(rom_path)) {
+    if (!path_exists(rom_path)) {
         rom_path = "ivory-fep-roms/fep330/rom.dump";
     }
-    ASSERT_TRUE(file_exists(rom_path), "authentic fep330/rom.dump not found");
+    ASSERT_TRUE(path_exists(rom_path), "authentic fep330/rom.dump not found");
 
-    const char *so_path = "build/libivory_core.so";
-    if (!file_exists(so_path)) {
-        so_path = "emu/build/libivory_core.so";
-    }
-    ASSERT_TRUE(file_exists(so_path), "libivory_core.so not found");
+    const char *so_path = resolve_core_lib_path();
 
     IvoryCoreLoader core_loader;
     char core_err[256] = {0};
@@ -129,10 +141,13 @@ int main(void) {
     const IvoryCoreApi *api = core_loader.api;
     ASSERT_TRUE(api != NULL, "core_loader.api is NULL");
 
-    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(*board));
-    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(*mem));
-    IvoryCpu *cpu = (IvoryCpu *)calloc(1U, sizeof(*cpu));
+    MerlinBoard *board = (MerlinBoard *)emu_aligned_alloc(4096U, sizeof(*board));
+    IvoryMem *mem = (IvoryMem *)emu_aligned_alloc(4096U, sizeof(*mem));
+    IvoryCpu *cpu = (IvoryCpu *)emu_aligned_alloc(4096U, sizeof(*cpu));
     ASSERT_TRUE(board && mem && cpu, "allocation failed");
+    memset(board, 0, sizeof(*board));
+    memset(mem, 0, sizeof(*mem));
+    memset(cpu, 0, sizeof(*cpu));
 
     api->merlin_init(board, true);
     ASSERT_TRUE(api->ivory_mem_init(mem, IVORY_EMU_DEFAULT_RAM_WORDS, board) == IVORY_OK,
@@ -152,16 +167,24 @@ int main(void) {
     api->ivory_cpu_init(cpu, mem);
     api->ivory_cpu_reset(cpu, entry_vma);
 
-    char sock_path[128];
-    char pbm_path[128];
-    char ppm_path[128];
-    char tap_path[128];
-    char snap_path[128];
-    snprintf(sock_path, sizeof(sock_path), "/tmp/test_ivory_dbg_%ld.sock", (long)getpid());
-    snprintf(pbm_path, sizeof(pbm_path), "/tmp/test_ivory_dbg_%ld.pbm", (long)getpid());
-    snprintf(ppm_path, sizeof(ppm_path), "/tmp/test_ivory_dbg_%ld.ppm", (long)getpid());
-    snprintf(tap_path, sizeof(tap_path), "/tmp/test_ivory_dbg_%ld.tap", (long)getpid());
-    snprintf(snap_path, sizeof(snap_path), "/tmp/test_ivory_dbg_%ld.snap", (long)getpid());
+    char tmp_dir[256];
+    emu_temp_dir(tmp_dir, sizeof(tmp_dir));
+    uint32_t pid = emu_pid();
+
+    char sock_path[320];
+    char pbm_path[320];
+    char ppm_path[320];
+    char tap_path[320];
+    char snap_path[320];
+#if defined(_WIN32)
+    snprintf(sock_path, sizeof(sock_path), "\\\\.\\pipe\\test_ivory_dbg_%u", pid);
+#else
+    snprintf(sock_path, sizeof(sock_path), "%s/test_ivory_dbg_%u.sock", tmp_dir, pid);
+#endif
+    snprintf(pbm_path, sizeof(pbm_path), "%s/test_ivory_dbg_%u.pbm", tmp_dir, pid);
+    snprintf(ppm_path, sizeof(ppm_path), "%s/test_ivory_dbg_%u.ppm", tmp_dir, pid);
+    snprintf(tap_path, sizeof(tap_path), "%s/test_ivory_dbg_%u.tap", tmp_dir, pid);
+    snprintf(snap_path, sizeof(snap_path), "%s/test_ivory_dbg_%u.snap", tmp_dir, pid);
 
     /* Configure custom MAC & attach a SIMH tape target on ID 5 for hw inspection */
     {
@@ -181,101 +204,114 @@ int main(void) {
     srv.core = &core_loader;
     srv.ckpts = &ckpts;
     ASSERT_TRUE(debug_ctl_open(&srv, sock_path) == IVORY_OK, "debug_ctl_open failed");
-    ASSERT_TRUE(file_exists(sock_path), "AF_UNIX socket file not created");
 
+#if !defined(_WIN32)
+    ASSERT_TRUE(path_exists(sock_path), "AF_UNIX socket file not created");
     /* Verify socket permissions are 0600 */
     struct stat st;
     ASSERT_TRUE(stat(sock_path, &st) == 0, "stat on socket failed");
     ASSERT_TRUE((st.st_mode & 0777) == 0600, "socket mode must be 0600");
+#endif
 
-    /* Connect TWO concurrent clients */
-    int c1 = connect_unix_client(sock_path);
-    int c2 = connect_unix_client(sock_path);
-    ASSERT_TRUE(c1 >= 0 && c2 >= 0, "failed to connect two concurrent AF_UNIX clients");
+    /* Connect TWO concurrent local IPC clients (poll between connects so Win32
+     * Named Pipe pre-allocates its next listening instance before c2 connects). */
+    EmuEndpoint c1;
+    EmuEndpoint c2;
+    char ipc_err[256] = {0};
+    emu_ipc_endpoint_init(&c1);
+    emu_ipc_endpoint_init(&c2);
+    ASSERT_TRUE(emu_ipc_local_connect(sock_path, &c1, ipc_err, sizeof(ipc_err)),
+                "failed to connect local client 1");
+    (void)debug_ctl_poll(&srv, cpu, board, mem, false);
+    ASSERT_TRUE(emu_ipc_local_connect(sock_path, &c2, ipc_err, sizeof(ipc_err)),
+                "failed to connect local client 2");
     (void)debug_ctl_poll(&srv, cpu, board, mem, false);
 
     char resp[8192];
 
     /* 1. help on client 1 */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "help", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "help", resp, sizeof(resp)),
                 "help failed");
     ASSERT_TRUE(strstr(resp, "OK help") != NULL, "missing OK help");
     ASSERT_TRUE(strstr(resp, "sample") != NULL, "help missing sample command");
 
     /* 2. state on client 2 */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "state", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "state", resp, sizeof(resp)),
                 "state failed");
-    ASSERT_TRUE(strstr(resp, "OK state paused=false halted=false instr=0 ") != NULL,
+    ASSERT_TRUE(strstr(resp, "OK state paused=false halted=false instr=0 ") != NULL &&
+                strstr(resp, "vram_nonzero=") != NULL &&
+                strstr(resp, "vram_nonbg=") != NULL &&
+                strstr(resp, "video_ctrl=") != NULL,
                 "unexpected initial state reply");
 
     /* 3. pause -> cpu_paused synced */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "pause", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "pause", resp, sizeof(resp)),
                 "pause failed");
     ASSERT_TRUE(strstr(resp, "OK pause paused=true ") != NULL, "expected paused=true");
     ASSERT_TRUE(srv.paused && board->console.cpu_paused, "console cpu_paused not synced");
 
     /* 4. step 5 executes exactly 5 authentic ROM instructions and stays paused */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "step 5", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "step 5", resp, sizeof(resp)),
                 "step 5 failed");
     ASSERT_TRUE(strstr(resp, "OK step paused=true ") != NULL, "expected step paused=true");
     ASSERT_TRUE(cpu->instr_count == 5U, "expected instr_count == 5 after step 5");
 
     /* 5. break add / list / del / clear */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "break 0xF8007164", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "break 0xF8007164", resp, sizeof(resp)),
                 "break add failed");
     ASSERT_TRUE(strstr(resp, "OK break vma=0xF8007164 count=1") != NULL, "unexpected break add reply");
     ASSERT_TRUE(debug_ctl_has_breakpoint(&srv, UINT32_C(0xF8007164)), "breakpoint missing");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "break list", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "break list", resp, sizeof(resp)),
                 "break list failed");
     ASSERT_TRUE(strstr(resp, "bp[0] = 0xF8007164") != NULL && strstr(resp, "OK break count=1") != NULL,
                 "unexpected break list reply");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "break del 0xF8007164", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "break del 0xF8007164", resp, sizeof(resp)),
                 "break del failed");
     ASSERT_TRUE(strstr(resp, "OK break del=0xF8007164 count=0") != NULL, "unexpected break del reply");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "break 0xF8007162", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "break 0xF8007162", resp, sizeof(resp)),
                 "break re-add failed");
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "break clear", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "break clear", resp, sizeof(resp)),
                 "break clear failed");
     ASSERT_TRUE(strstr(resp, "OK break cleared") != NULL && srv.num_breakpoints == 0U,
                 "break clear failed");
 
     /* 6. trace on / off */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "trace on", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "trace on", resp, sizeof(resp)),
                 "trace on failed");
     ASSERT_TRUE(cpu->trace_enabled && strstr(resp, "OK trace enabled=true") != NULL,
                 "trace on did not enable");
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "trace off", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "trace off", resp, sizeof(resp)),
                 "trace off failed");
     ASSERT_TRUE(!cpu->trace_enabled && strstr(resp, "OK trace enabled=false") != NULL,
                 "trace off did not disable");
 
     /* 7. regs, bt, mem, pma, hw (all side-effect-free) */
     uint64_t instr_before_inspect = cpu->instr_count;
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "regs", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "regs", resp, sizeof(resp)),
                 "regs failed");
     ASSERT_TRUE(strstr(resp, "OK regs") != NULL && strstr(resp, "PC           =") != NULL &&
                 strstr(resp, "CR           =") != NULL,
                 "regs missing expected fields");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "bt 8", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "bt 8", resp, sizeof(resp)),
                 "bt failed");
     ASSERT_TRUE(strstr(resp, "OK bt frames=") != NULL, "bt missing OK bt");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "mem 0xF8007162 4", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "mem 0xF8007162 4", resp, sizeof(resp)),
                 "mem failed");
     ASSERT_TRUE(strstr(resp, "OK mem vma=0xF8007162 count=4") != NULL &&
                 strstr(resp, "0xF8007164") != NULL,
                 "mem peek missing expected ROM addresses");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "pma 0x00000000 2", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "pma 0x00000000 2", resp, sizeof(resp)),
                 "pma failed");
     ASSERT_TRUE(strstr(resp, "OK pma pma=0x00000000 count=2") != NULL,
                 "pma peek missing OK pma");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "hw", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "hw", resp, sizeof(resp)),
                 "hw failed");
     ASSERT_TRUE(strstr(resp, "merlin") != NULL && strstr(resp, "scsi") != NULL &&
                 strstr(resp, "OK hw") != NULL,
@@ -284,42 +320,42 @@ int main(void) {
                 "inspect commands must not advance instr_count");
 
     /* 8. cont + sample 200 */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "cont", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "cont", resp, sizeof(resp)),
                 "cont failed");
     ASSERT_TRUE(!srv.paused && !board->console.cpu_paused &&
                 strstr(resp, "OK cont paused=false") != NULL,
                 "cont did not resume");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "sample 200", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "sample 200", resp, sizeof(resp)),
                 "sample 200 failed");
     ASSERT_TRUE(strstr(resp, "OK sample executed=200") != NULL, "sample 200 unexpected reply");
     ASSERT_TRUE(cpu->instr_count == 205U, "expected instr_count == 205 after sample 200");
 
     /* 9. keydown / keyup / mouse */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "keydown Space", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "keydown Space", resp, sizeof(resp)),
                 "keydown failed");
     ASSERT_TRUE(strstr(resp, "OK keydown name=Space") != NULL, "unexpected keydown reply");
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "keyup Space", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "keyup Space", resp, sizeof(resp)),
                 "keyup failed");
     ASSERT_TRUE(strstr(resp, "OK keyup name=Space") != NULL, "unexpected keyup reply");
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "mouse 3 -2 1", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "mouse 3 -2 1", resp, sizeof(resp)),
                 "mouse failed");
     ASSERT_TRUE(strstr(resp, "OK mouse dx=3 dy=-2 buttons=0x01") != NULL, "unexpected mouse reply");
 
     /* 10. dump & dump-panel (paused badge visible when paused) */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "pause", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "pause", resp, sizeof(resp)),
                 "pause before dump failed");
-    char cmd_buf[256];
+    char cmd_buf[512];
     snprintf(cmd_buf, sizeof(cmd_buf), "dump %s", pbm_path);
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, cmd_buf, resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, cmd_buf, resp, sizeof(resp)),
                 "dump failed");
-    ASSERT_TRUE(strstr(resp, "OK dump path=") != NULL && file_exists(pbm_path),
+    ASSERT_TRUE(strstr(resp, "OK dump path=") != NULL && path_exists(pbm_path),
                 "dump did not create PBM");
 
     snprintf(cmd_buf, sizeof(cmd_buf), "dump-panel %s", ppm_path);
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, cmd_buf, resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, cmd_buf, resp, sizeof(resp)),
                 "dump-panel failed");
-    ASSERT_TRUE(strstr(resp, "OK dump-panel path=") != NULL && file_exists(ppm_path),
+    ASSERT_TRUE(strstr(resp, "OK dump-panel path=") != NULL && path_exists(ppm_path),
                 "dump-panel did not create PPM");
 
     /* 11. Halted CPU post-mortem inspection: inspect/dump succeed, run cmds cleanly error */
@@ -330,20 +366,20 @@ int main(void) {
     board->console.cpu_paused = false;
     uint64_t halted_instr = cpu->instr_count;
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "state", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "state", resp, sizeof(resp)),
                 "halted state failed");
     ASSERT_TRUE(strstr(resp, "OK state paused=false halted=true ") != NULL,
                 "halted state did not report halted=true");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "regs", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "regs", resp, sizeof(resp)),
                 "halted regs failed");
     ASSERT_TRUE(strstr(resp, "OK regs") != NULL, "halted regs missing OK regs");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "bt 8", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "bt 8", resp, sizeof(resp)),
                 "halted bt failed");
     ASSERT_TRUE(strstr(resp, "OK bt frames=") != NULL, "halted bt missing OK bt");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "hw", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "hw", resp, sizeof(resp)),
                 "halted hw failed");
     ASSERT_TRUE(strstr(resp, "OK hw") != NULL && strstr(resp, "dmac0_mode=") != NULL &&
                 strstr(resp, "pit c0=") != NULL &&
@@ -351,34 +387,34 @@ int main(void) {
                 strstr(resp, "target5 : kind=tape ") != NULL,
                 "halted hw missing expected eth/pit/scsi-tape fields");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "mem 0xF8007162 2", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "mem 0xF8007162 2", resp, sizeof(resp)),
                 "halted mem failed");
     ASSERT_TRUE(strstr(resp, "OK mem vma=0xF8007162 count=2") != NULL,
                 "halted mem missing OK mem");
 
     snprintf(cmd_buf, sizeof(cmd_buf), "dump-panel %s", ppm_path);
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, cmd_buf, resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, cmd_buf, resp, sizeof(resp)),
                 "halted dump-panel failed");
-    ASSERT_TRUE(strstr(resp, "OK dump-panel path=") != NULL && file_exists(ppm_path),
+    ASSERT_TRUE(strstr(resp, "OK dump-panel path=") != NULL && path_exists(ppm_path),
                 "halted dump-panel failed to write PPM");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "cont", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "cont", resp, sizeof(resp)),
                 "halted cont recv failed");
     ASSERT_TRUE(strstr(resp, "ERR cont cpu is halted") != NULL, "halted cont must error");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "step 1", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "step 1", resp, sizeof(resp)),
                 "halted step recv failed");
     ASSERT_TRUE(strstr(resp, "ERR step cpu is halted") != NULL, "halted step must error");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "sample 10", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "sample 10", resp, sizeof(resp)),
                 "halted sample recv failed");
     ASSERT_TRUE(strstr(resp, "ERR sample cpu is halted") != NULL, "halted sample must error");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "key Space", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "key Space", resp, sizeof(resp)),
                 "halted key recv failed");
     ASSERT_TRUE(strstr(resp, "ERR key cpu is halted") != NULL, "halted key must error");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "type hi", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "type hi", resp, sizeof(resp)),
                 "halted type recv failed");
     ASSERT_TRUE(strstr(resp, "ERR type cpu is halted") != NULL, "halted type must error");
 
@@ -390,7 +426,7 @@ int main(void) {
     {
         uint32_t reset_vec_pma = IVORY_TRAP_VECTOR_BASE_PMA + (uint32_t)IVORY_TRAP_RESET;
         mem->ram[reset_vec_pma] = ivory_make_word(IVORY_CDR_NORMAL, DTP_EVEN_PC, UINT32_C(0xF8007162));
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "nmi", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "nmi", resp, sizeof(resp)),
                     "nmi failed");
         ASSERT_TRUE(strstr(resp, "OK nmi pc=EVEN:0xF8007162 halted=false") != NULL && !cpu->halted,
                     "nmi did not wake CPU to 0o5101 vector");
@@ -401,7 +437,7 @@ int main(void) {
         const uint32_t marker_idx = UINT32_C(0x00001234);
         const IvoryWord marker_val = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xCAFEBABE));
         mem->ram[marker_idx] = marker_val;
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "reset", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "reset", resp, sizeof(resp)),
                     "reset failed");
         ASSERT_TRUE(strstr(resp, "OK reset pc=EVEN:0xFFFE0040 halted=false") != NULL,
                     "reset unexpected reply");
@@ -410,7 +446,7 @@ int main(void) {
 
         /* 14. power-reset clears Main RAM marker while preserving Boot PROM */
         IvoryWord prom_before = mem->boot_prom[0x40];
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "power-reset", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "power-reset", resp, sizeof(resp)),
                     "power-reset failed");
         ASSERT_TRUE(strstr(resp, "OK power-reset pc=EVEN:0xFFFE0040 halted=false") != NULL,
                     "power-reset unexpected reply");
@@ -425,7 +461,7 @@ int main(void) {
         srv.boot_entry_vma = entry_vma;
         mem->ram[marker_idx] = marker_val;
         mem->ram[free_ram_idx] = marker_val;
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "power-reset", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "power-reset", resp, sizeof(resp)),
                     "power-reset with boot_rom_path failed");
         char expected_pc[64];
         snprintf(expected_pc, sizeof(expected_pc), "OK power-reset pc=EVEN:0x%08X halted=false",
@@ -436,7 +472,7 @@ int main(void) {
                     "power-reset with boot_rom_path must wipe stale RAM outside ROM sections");
         ASSERT_TRUE(mem->ram[marker_idx].raw != marker_val.raw && mem->ram[marker_idx].raw != 0U,
                     "power-reset with boot_rom_path must reload ROM into section[0]");
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "step 100", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "step 100", resp, sizeof(resp)),
                     "step 100 after power-reset ROM reload failed");
         ASSERT_TRUE(strstr(resp, "OK step ") != NULL && !cpu->halted,
                     "CPU halted or errored executing reloaded ROM after power-reset");
@@ -456,43 +492,43 @@ int main(void) {
     board->console.cpu_halted = false;
     board->console.cpu_paused = false;
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "status", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "status", resp, sizeof(resp)),
                 "status failed");
     ASSERT_TRUE(strstr(resp, "OK status paused=") != NULL && strstr(resp, "watch_hit=true") == NULL,
                 "status reply missing expected fields");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "serial-rx 0 41", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "serial-rx 0 41", resp, sizeof(resp)),
                 "serial-rx failed");
     ASSERT_TRUE(strstr(resp, "OK serial-rx ch=0 byte=0x41") != NULL,
                 "serial-rx unexpected reply");
 
     /* 16. COW checkpoints: take, list, config, pin, unpin, rewind, goto, del */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "pause", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "pause", resp, sizeof(resp)),
                 "pause before ckpt failed");
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "step 10", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "step 10", resp, sizeof(resp)),
                 "step 10 before ckpt failed");
     uint64_t ckpt1_instr = cpu->instr_count;
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "ckpt take pre", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "ckpt take pre", resp, sizeof(resp)),
                 "ckpt take pre failed");
     ASSERT_TRUE(strstr(resp, "OK ckpt id=1 ") != NULL, "expected ckpt id=1");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "ckpt config interval 0 max 8 ttl 3600",
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "ckpt config interval 0 max 8 ttl 3600",
                                   resp, sizeof(resp)),
                 "ckpt config failed");
     ASSERT_TRUE(strstr(resp, "OK ckpt config max=8 ttl=3600 interval=0") != NULL,
                 "ckpt config unexpected reply");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "ckpt pin 1", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "ckpt pin 1", resp, sizeof(resp)),
                 "ckpt pin 1 failed");
     ASSERT_TRUE(strstr(resp, "OK ckpt pin id=1 pinned=true") != NULL, "ckpt pin reply mismatch");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "ckpt list", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "ckpt list", resp, sizeof(resp)),
                 "ckpt list failed");
     ASSERT_TRUE(strstr(resp, "OK ckpt count=1") != NULL && strstr(resp, "pre") != NULL,
                 "ckpt list missing checkpoint #1");
 
     /* Advance and mutate RAM, then rewind back to ckpt #1 */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "step 25", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "step 25", resp, sizeof(resp)),
                 "step 25 after ckpt failed");
     ASSERT_TRUE(cpu->instr_count == ckpt1_instr + 25U, "expected +25 instructions");
     const uint32_t ckpt_marker_pma = UINT32_C(0x00010000);
@@ -501,7 +537,7 @@ int main(void) {
     ASSERT_TRUE(core_loader.api->ivory_mem_raw_write_pma(mem, ckpt_marker_pma, ckpt_marker_val) == IVORY_OK,
                 "raw_write_pma marker failed");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "rewind 1", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "rewind 1", resp, sizeof(resp)),
                 "rewind 1 failed");
     ASSERT_TRUE(strstr(resp, "OK rewind id=1 ") != NULL && cpu->instr_count == ckpt1_instr,
                 "rewind 1 did not restore instr_count");
@@ -512,7 +548,7 @@ int main(void) {
     {
         char goto_cmd[64];
         snprintf(goto_cmd, sizeof(goto_cmd), "goto %llu", (unsigned long long)(ckpt1_instr + 15U));
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, goto_cmd, resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, goto_cmd, resp, sizeof(resp)),
                     "goto failed");
         ASSERT_TRUE(strstr(resp, "OK goto ") != NULL &&
                     strstr(resp, "ckpt=1 ") != NULL &&
@@ -521,22 +557,22 @@ int main(void) {
                     "goto did not reach exact target instruction");
     }
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "ckpt unpin 1", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "ckpt unpin 1", resp, sizeof(resp)),
                 "ckpt unpin 1 failed");
     ASSERT_TRUE(strstr(resp, "OK ckpt pin id=1 pinned=false") != NULL, "ckpt unpin reply mismatch");
 
     /* 17. Write watchpoints: add pma/vma, list, trigger hit via raw write, inspect status, clear */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "watch pma 0x00010001", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "watch pma 0x00010001", resp, sizeof(resp)),
                 "watch pma failed");
     ASSERT_TRUE(strstr(resp, "OK watch idx=0 kind=pma addr=0x00010001") != NULL,
                 "watch pma unexpected reply");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "watch vma 0xF8010002", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "watch vma 0xF8010002", resp, sizeof(resp)),
                 "watch vma failed");
     ASSERT_TRUE(strstr(resp, "OK watch idx=1 kind=vma addr=0xF8010002") != NULL,
                 "watch vma unexpected reply");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "watch list", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "watch list", resp, sizeof(resp)),
                 "watch list failed");
     ASSERT_TRUE(strstr(resp, "OK watch count=2") != NULL &&
                 strstr(resp, "0x00010001") != NULL &&
@@ -550,13 +586,13 @@ int main(void) {
     ASSERT_TRUE(mem->watch_hit && mem->watch_hit_pma == UINT32_C(0x00010001),
                 "watchpoint did not latch hit");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "status", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "status", resp, sizeof(resp)),
                 "status on watch_hit failed");
     ASSERT_TRUE(strstr(resp, "watch_hit=true") != NULL &&
                 strstr(resp, "watch_pma=0x00010001") != NULL,
                 "status did not report watch_hit details");
 
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "watch clear", resp, sizeof(resp)),
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "watch clear", resp, sizeof(resp)),
                 "watch clear failed");
     ASSERT_TRUE(strstr(resp, "OK watch cleared") != NULL && !mem->watch_hit,
                 "watch clear did not clear watchpoints/hit");
@@ -566,17 +602,17 @@ int main(void) {
         uint64_t saved_instr = cpu->instr_count;
         uint32_t saved_pc = (uint32_t)cpu->pc.q.pointer;
         snprintf(cmd_buf, sizeof(cmd_buf), "save %s", snap_path);
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, cmd_buf, resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, cmd_buf, resp, sizeof(resp)),
                     "save snap failed");
-        ASSERT_TRUE(strstr(resp, "OK save path=") != NULL && file_exists(snap_path),
+        ASSERT_TRUE(strstr(resp, "OK save path=") != NULL && path_exists(snap_path),
                     "save did not create .snap file");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "step 12", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "step 12", resp, sizeof(resp)),
                     "step 12 after save failed");
         ASSERT_TRUE(cpu->instr_count == saved_instr + 12U, "expected +12 after save");
 
         snprintf(cmd_buf, sizeof(cmd_buf), "load %s", snap_path);
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, cmd_buf, resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, cmd_buf, resp, sizeof(resp)),
                     "load snap failed");
         ASSERT_TRUE(strstr(resp, "OK load path=") != NULL &&
                     cpu->instr_count == saved_instr &&
@@ -584,15 +620,15 @@ int main(void) {
                     "load did not restore saved instr_count & PC");
     }
 
-    /* 19. Live hot-reload of libivory_core.so */
+    /* 19. Live hot-reload of libivory_core (.so / .dll) */
     {
         uint64_t pre_reload_instr = cpu->instr_count;
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "reload", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "reload", resp, sizeof(resp)),
                     "reload failed");
         ASSERT_TRUE(strstr(resp, "OK reload gen=2 reloads=1") != NULL &&
                     core_loader.reload_count == 1U,
                     "reload reply/counter mismatch");
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "step 5", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "step 5", resp, sizeof(resp)),
                     "step 5 after reload failed");
         ASSERT_TRUE(cpu->instr_count == pre_reload_instr + 5U,
                     "stepping after live reload failed");
@@ -600,39 +636,39 @@ int main(void) {
 
     /* 19b. Live clock mode query/switching & hw clock= output */
     {
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "clock", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "clock", resp, sizeof(resp)),
                     "clock query failed");
         ASSERT_TRUE(strstr(resp, "OK clock mode=deterministic") != NULL &&
                     !srv.realtime_clock && !cpu->external_clock,
                     "expected default deterministic clock mode");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "hw", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "hw", resp, sizeof(resp)),
                     "hw (deterministic) failed");
         ASSERT_TRUE(strstr(resp, "clock=deterministic") != NULL,
                     "hw missing clock=deterministic");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "clock realtime", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "clock realtime", resp, sizeof(resp)),
                     "clock realtime failed");
         ASSERT_TRUE(strstr(resp, "OK clock mode=realtime") != NULL &&
                     srv.realtime_clock && cpu->external_clock,
                     "clock realtime did not enable external_clock");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "clock", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "clock", resp, sizeof(resp)),
                     "clock query (realtime) failed");
         ASSERT_TRUE(strstr(resp, "OK clock mode=realtime") != NULL,
                     "clock query did not reflect realtime");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "hw", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "hw", resp, sizeof(resp)),
                     "hw (realtime) failed");
         ASSERT_TRUE(strstr(resp, "clock=realtime") != NULL,
                     "hw missing clock=realtime");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "clock invalid", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "clock invalid", resp, sizeof(resp)),
                     "clock invalid failed");
         ASSERT_TRUE(strstr(resp, "ERR clock") != NULL,
                     "expected ERR for invalid clock mode");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "clock deterministic", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "clock deterministic", resp, sizeof(resp)),
                     "clock deterministic failed");
         ASSERT_TRUE(strstr(resp, "OK clock mode=deterministic") != NULL &&
                     !srv.realtime_clock && !cpu->external_clock,
@@ -641,29 +677,29 @@ int main(void) {
 
     /* 19c. Hardware idle-yield control & Y4M video recording (default 1084x840 overscan trim) */
     {
-        char y4m_path[128];
-        snprintf(y4m_path, sizeof(y4m_path), "/tmp/test_ivory_dbg_%ld.y4m", (long)getpid());
+        char y4m_path[320];
+        snprintf(y4m_path, sizeof(y4m_path), "%s/test_ivory_dbg_%u.y4m", tmp_dir, pid);
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "idle-yield status", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "idle-yield status", resp, sizeof(resp)),
                     "idle-yield status failed");
         ASSERT_TRUE(strstr(resp, "OK idle-yield enabled=on count=0 us=0") != NULL,
                     "unexpected initial idle-yield status reply");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "idle-yield off", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "idle-yield off", resp, sizeof(resp)),
                     "idle-yield off failed");
         ASSERT_TRUE(strstr(resp, "OK idle-yield enabled=off") != NULL && !srv.idle_yield_enabled,
                     "idle-yield off did not disable");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "idle-yield on", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "idle-yield on", resp, sizeof(resp)),
                     "idle-yield on failed");
         ASSERT_TRUE(strstr(resp, "OK idle-yield enabled=on") != NULL && srv.idle_yield_enabled,
                     "idle-yield on did not enable");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "idle-yield bogus", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "idle-yield bogus", resp, sizeof(resp)),
                     "idle-yield bogus failed");
         ASSERT_TRUE(strstr(resp, "ERR idle-yield") != NULL, "expected ERR for invalid idle-yield");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "hw", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "hw", resp, sizeof(resp)),
                     "hw idle-yield check failed");
         ASSERT_TRUE(strstr(resp, "run_light=") != NULL &&
                     strstr(resp, "irq_cached=") != NULL &&
@@ -671,29 +707,29 @@ int main(void) {
                     strstr(resp, "mlock=off") != NULL,
                     "hw missing Wave 11 merlin/idle_yield/mlock fields");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "record status", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "record status", resp, sizeof(resp)),
                     "record status (inactive) failed");
         ASSERT_TRUE(strstr(resp, "OK record active=false") != NULL,
                     "expected record active=false initially");
 
         snprintf(cmd_buf, sizeof(cmd_buf), "record start %s 10", y4m_path);
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, cmd_buf, resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, cmd_buf, resp, sizeof(resp)),
                     "record start failed");
         ASSERT_TRUE(strstr(resp, "OK record start ") != NULL &&
                     strstr(resp, "fps=10 size=1084x840 frames=1") != NULL &&
                     srv.video_rec.active,
                     "record start unexpected reply");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "record status", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "record status", resp, sizeof(resp)),
                     "record status (active) failed");
         ASSERT_TRUE(strstr(resp, "OK record active=true fps=10 frames=1") != NULL,
                     "record status did not report active=true");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "record stop", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "record stop", resp, sizeof(resp)),
                     "record stop failed");
         ASSERT_TRUE(strstr(resp, "OK record stop ") != NULL &&
                     strstr(resp, "frames=2") != NULL &&
-                    !srv.video_rec.active && file_exists(y4m_path),
+                    !srv.video_rec.active && path_exists(y4m_path),
                     "record stop unexpected reply or missing file");
 
         FILE *yfp = fopen(y4m_path, "rb");
@@ -702,15 +738,15 @@ int main(void) {
         memset(yhdr, 0, sizeof(yhdr));
         ASSERT_TRUE(fread(yhdr, 1U, 45U, yfp) == 45U, "short y4m header");
         fclose(yfp);
-        unlink(y4m_path);
+        emu_unlink_file(y4m_path);
         ASSERT_TRUE(strncmp(yhdr, "YUV4MPEG2 W1084 H840 F10:1 Ip A1:1 C420mpeg2\n", 45U) == 0,
                     "unexpected YUV4MPEG2 header from debug_ctl record");
     }
 
-    /* 19b. Live scsi list / attach / detach commands */
+    /* 19d. Live scsi list / attach / detach commands */
     {
-        char scsi_disk_path[128];
-        snprintf(scsi_disk_path, sizeof(scsi_disk_path), "/tmp/test_ctl_disk_%ld.raw", (long)getpid());
+        char scsi_disk_path[320];
+        snprintf(scsi_disk_path, sizeof(scsi_disk_path), "%s/test_ctl_disk_%u.raw", tmp_dir, pid);
         FILE *dfp = fopen(scsi_disk_path, "wb");
         ASSERT_TRUE(dfp != NULL, "failed to create temp scsi disk");
         uint8_t sec[1280];
@@ -718,46 +754,46 @@ int main(void) {
         ASSERT_TRUE(fwrite(sec, 1U, sizeof(sec), dfp) == sizeof(sec), "short temp scsi disk write");
         fclose(dfp);
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "scsi list", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "scsi list", resp, sizeof(resp)),
                     "scsi list (initial) failed");
         ASSERT_TRUE(strstr(resp, "target5 : kind=tape") != NULL &&
                     strstr(resp, "OK scsi targets=1") != NULL,
                     "expected 1 initial scsi target (tape target5)");
 
         snprintf(cmd_buf, sizeof(cmd_buf), "scsi attach 2 disk %s overlay", scsi_disk_path);
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, cmd_buf, resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, cmd_buf, resp, sizeof(resp)),
                     "scsi attach failed");
         ASSERT_TRUE(strstr(resp, "OK scsi attach target=2 kind=disk") != NULL &&
                     board->scsi.targets[2].attached && board->scsi.targets[2].overlay_enabled,
                     "scsi attach target=2 unexpected reply or state");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "scsi list", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "scsi list", resp, sizeof(resp)),
                     "scsi list (after attach) failed");
         ASSERT_TRUE(strstr(resp, "target2 : kind=disk") != NULL &&
                     strstr(resp, "target5 : kind=tape") != NULL &&
                     strstr(resp, "OK scsi targets=2") != NULL,
                     "scsi list did not show target2 and target5");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "scsi detach 2", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "scsi detach 2", resp, sizeof(resp)),
                     "scsi detach failed");
         ASSERT_TRUE(strstr(resp, "OK scsi detach target=2") != NULL &&
                     !board->scsi.targets[2].attached,
                     "scsi detach did not detach target2");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "scsi attach 7 disk /tmp/x ro", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "scsi attach 7 disk invalid.raw ro", resp, sizeof(resp)),
                     "scsi attach invalid target failed");
         ASSERT_TRUE(strstr(resp, "ERR scsi") != NULL, "expected ERR for target 7");
-        unlink(scsi_disk_path);
+        emu_unlink_file(scsi_disk_path);
     }
 
-    /* 19c. Live keymap status / list / set commands */
+    /* 19e. Live keymap status / list / set commands */
     {
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "keymap", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "keymap", resp, sizeof(resp)),
                     "keymap status failed");
         ASSERT_TRUE(strstr(resp, "OK keymap id=xl1200 tag=XL name=") != NULL,
                     "unexpected initial keymap status reply");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "keymap list", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "keymap list", resp, sizeof(resp)),
                     "keymap list failed");
         ASSERT_TRUE(strstr(resp, "xl1200") != NULL &&
                     strstr(resp, "ncd-n101") != NULL &&
@@ -765,43 +801,124 @@ int main(void) {
                     strstr(resp, "OK keymap count=9") != NULL,
                     "unexpected keymap list reply");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "keymap set ncd-n101", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "keymap set ncd-n101", resp, sizeof(resp)),
                     "keymap set ncd-n101 failed");
         ASSERT_TRUE(strstr(resp, "OK keymap id=ncd-n101 tag=NCD") != NULL,
                     "keymap set ncd-n101 unexpected reply");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "keymap set sun4", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "keymap set sun4", resp, sizeof(resp)),
                     "keymap set sun4 alias failed");
         ASSERT_TRUE(strstr(resp, "OK keymap id=sun-type-4 tag=SUN4") != NULL,
                     "keymap set sun4 alias did not resolve to sun-type-4");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "keymap set xl1200", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "keymap set xl1200", resp, sizeof(resp)),
                     "keymap set xl1200 failed");
         ASSERT_TRUE(strstr(resp, "OK keymap id=xl1200 tag=XL") != NULL,
                     "keymap set xl1200 unexpected reply");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c2, "keymap set nope", resp, sizeof(resp)),
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "keymap set nope", resp, sizeof(resp)),
                     "keymap set nope failed");
         ASSERT_TRUE(strstr(resp, "ERR unknown keymap 'nope'") != NULL,
                     "expected ERR for unknown keymap 'nope'");
     }
 
-    /* 20. quit sets quit_requested cleanly */
-    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, c1, "quit", resp, sizeof(resp)),
+    /* 20. Simultaneous IPv4 (127.0.0.1:0) & IPv6 ([::1]:0) TCP listeners alongside local IPC */
+    {
+        char tcp_addr[64];
+        ASSERT_TRUE(debug_ctl_open_tcp(&srv, "127.0.0.1:0", ipc_err, sizeof(ipc_err)) == IVORY_OK,
+                    "debug_ctl_open_tcp 127.0.0.1:0 failed");
+        uint16_t port4 = debug_ctl_tcp_port(&srv);
+        ASSERT_TRUE(port4 > 0U, "ephemeral IPv4 TCP port must be > 0");
+
+        EmuEndpoint tcp4;
+        emu_ipc_endpoint_init(&tcp4);
+        snprintf(tcp_addr, sizeof(tcp_addr), "127.0.0.1:%u", (unsigned)port4);
+        ASSERT_TRUE(emu_ipc_tcp_connect(tcp_addr, &tcp4, ipc_err, sizeof(ipc_err)),
+                    "emu_ipc_tcp_connect 127.0.0.1 failed");
+        (void)debug_ctl_poll(&srv, cpu, board, mem, false);
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &tcp4, "state", resp, sizeof(resp)),
+                    "state over IPv4 TCP failed");
+        ASSERT_TRUE(strstr(resp, "OK state ") != NULL &&
+                    strstr(resp, "vram_nonzero=") != NULL &&
+                    strstr(resp, "video_ctrl=") != NULL,
+                    "unexpected state reply over IPv4 TCP");
+
+        /* Confirm local IPC client still operates simultaneously */
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "regs", resp, sizeof(resp)),
+                    "local client failed while TCP client connected");
+        ASSERT_TRUE(strstr(resp, "OK regs") != NULL, "local client regs missing OK regs");
+        emu_ipc_endpoint_close(&tcp4);
+
+        /* Verify IPv6 loopback [::1]:0 listener if host supports IPv6 */
+        DebugCtlServer srv6;
+        debug_ctl_init(&srv6);
+        srv6.core = &core_loader;
+        srv6.ckpts = &ckpts;
+        if (debug_ctl_open_tcp(&srv6, "[::1]:0", ipc_err, sizeof(ipc_err)) == IVORY_OK) {
+            uint16_t port6 = debug_ctl_tcp_port(&srv6);
+            ASSERT_TRUE(port6 > 0U, "ephemeral IPv6 TCP port must be > 0");
+            EmuEndpoint tcp6;
+            emu_ipc_endpoint_init(&tcp6);
+            snprintf(tcp_addr, sizeof(tcp_addr), "[::1]:%u", (unsigned)port6);
+            ASSERT_TRUE(emu_ipc_tcp_connect(tcp_addr, &tcp6, ipc_err, sizeof(ipc_err)),
+                        "emu_ipc_tcp_connect [::1] failed");
+            (void)debug_ctl_poll(&srv6, cpu, board, mem, false);
+            ASSERT_TRUE(send_and_recv_cmd(&srv6, cpu, board, mem, &tcp6, "state", resp, sizeof(resp)),
+                        "state over IPv6 TCP failed");
+            ASSERT_TRUE(strstr(resp, "OK state ") != NULL,
+                        "unexpected state reply over IPv6 TCP");
+            emu_ipc_endpoint_close(&tcp6);
+            debug_ctl_close(&srv6);
+        }
+    }
+
+    /* 21. Unified DebugCtlSink in-process batch_mode execution + wait-vram */
+    {
+        MemSinkBuf sb;
+        memset(&sb, 0, sizeof(sb));
+        DebugCtlSink sink = { mem_sink_write, &sb };
+
+        srv.paused = false;
+        board->console.cpu_paused = false;
+        uint64_t before_step = cpu->instr_count;
+        ASSERT_TRUE(debug_ctl_exec(&srv, &sink, "step 20", cpu, board, mem, false, true),
+                    "debug_ctl_exec batch step 20 failed");
+        ASSERT_TRUE(strstr(sb.data, "OK step ") != NULL &&
+                    cpu->instr_count == before_step + 20U &&
+                    !srv.paused,
+                    "batch_mode step must advance CPU without pausing");
+
+        sb.len = 0U;
+        sb.data[0] = '\0';
+        ASSERT_TRUE(debug_ctl_exec(&srv, &sink, "wait-vram 100 50", cpu, board, mem, false, true),
+                    "debug_ctl_exec wait-vram failed");
+        ASSERT_TRUE(strstr(sb.data, "OK wait-vram changed=") != NULL &&
+                    strstr(sb.data, "steps=") != NULL &&
+                    strstr(sb.data, "vram_nonzero=") != NULL &&
+                    strstr(sb.data, "vram_nonbg=") != NULL &&
+                    strstr(sb.data, "video_ctrl=") != NULL,
+                    "wait-vram reply missing expected fields");
+    }
+
+    /* 22. quit sets quit_requested cleanly */
+    ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "quit", resp, sizeof(resp)),
                 "quit failed");
     ASSERT_TRUE(strstr(resp, "OK quit") != NULL && srv.quit_requested &&
                 board->console.quit_requested,
                 "quit did not set quit_requested");
 
-    close(c1);
-    close(c2);
+    emu_ipc_endpoint_close(&c1);
+    emu_ipc_endpoint_close(&c2);
     debug_ctl_close(&srv);
-    ASSERT_TRUE(!file_exists(sock_path), "debug_ctl_close did not unlink socket");
+#if !defined(_WIN32)
+    ASSERT_TRUE(!path_exists(sock_path), "debug_ctl_close did not unlink socket");
+#endif
 
-    unlink(pbm_path);
-    unlink(ppm_path);
-    unlink(tap_path);
-    unlink(snap_path);
+    emu_unlink_file(pbm_path);
+    emu_unlink_file(ppm_path);
+    emu_unlink_file(tap_path);
+    emu_unlink_file(snap_path);
 
     ivory_ckpt_destroy(&ckpts);
     api = core_loader.api;
@@ -809,11 +926,11 @@ int main(void) {
     api->scsi_wd33c93_detach_all(&board->scsi);
     api->ivory_mem_destroy(mem);
     ivory_core_loader_close(&core_loader);
-    free(cpu);
-    free(mem);
-    free(board);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
 
-    printf("PASS: test_debug_ctl (concurrent AF_UNIX clients, ckpt/rewind/goto/watch/save/load/reload/serial-rx, clean unlink)\n");
+    printf("PASS: test_debug_ctl (local IPC, IPv4/IPv6 TCP, DebugCtlSink, wait-vram, ckpt/rewind/goto/watch/save/load/reload)\n");
     printf("ALL DEBUG_CTL TESTS PASSED\n");
     return 0;
 }

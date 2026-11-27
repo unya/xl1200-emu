@@ -6,6 +6,7 @@
  * streaming 1,280-byte sector I/O, VIC068/VME routing, and Board 1 bus faults.
  */
 
+#include "emu_os.h"
 #include "ivory_emu.h"
 
 #include <assert.h>
@@ -14,10 +15,11 @@
 #include <string.h>
 
 /*
- * Local console_hw stubs (weak under GCC so full-workspace `make test`
- * linking console_hw.c resolves to the real implementation without symbol clash).
+ * Local console_hw stubs (weak under ELF/GCC so full-workspace builds linking
+ * console_hw.c resolve to the real implementation without symbol clash; strong
+ * on PE/COFF _WIN32 where ld.bfd does not satisfy undefined refs with weak defs).
  */
-#if defined(__GNUC__)
+#if defined(__GNUC__) && !defined(_WIN32)
 #define MERLIN_TEST_WEAK __attribute__((weak))
 #else
 #define MERLIN_TEST_WEAK
@@ -90,6 +92,7 @@ MERLIN_TEST_WEAK void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_s
     g_console_dma_calls++;
 }
 
+#if !defined(_WIN32)
 MERLIN_TEST_WEAK void eth_82586_init(Eth82586 *eth, const uint8_t mac_addr[6]) {
     memset(eth, 0, sizeof(*eth));
     eth->fd = -1;
@@ -102,6 +105,7 @@ MERLIN_TEST_WEAK void eth_82586_reset(Eth82586 *eth) {
     eth->in_reset = true;
     eth->initialized = false;
     eth->irq_pending = false;
+    memset(eth->ia_addr, 0, 6U);
 }
 
 MERLIN_TEST_WEAK void eth_82586_set_mac(Eth82586 *eth, const uint8_t mac_addr[6]) {
@@ -128,12 +132,22 @@ MERLIN_TEST_WEAK void eth_82586_poll_rx(Eth82586 *eth, IvoryWord *io_sram,
 MERLIN_TEST_WEAK bool eth_82586_irq_pending(const Eth82586 *eth) {
     return (eth != NULL) ? eth->irq_pending : false;
 }
+#endif
 
 static uint8_t to_bcd_u8(int v) {
     return (uint8_t)(((v / 10) << 4) | (v % 10));
 }
 
 static const char *resolve_build_artifact(const char *name, char *buf, size_t buf_sz) {
+    char tmp_dir[256];
+    if (emu_temp_dir(tmp_dir, sizeof(tmp_dir))) {
+        size_t len = strlen(tmp_dir);
+        while (len > 1U && (tmp_dir[len - 1U] == '/' || tmp_dir[len - 1U] == '\\')) {
+            tmp_dir[--len] = '\0';
+        }
+        snprintf(buf, buf_sz, "%s/%s", tmp_dir, name);
+        return buf;
+    }
     snprintf(buf, buf_sz, "build/%s", name);
     FILE *probe = fopen(buf, "wb");
     if (probe != NULL) {
@@ -2217,9 +2231,10 @@ static void test_scsi_lun_filtering_multidisk_and_detach(void) {
     memset(io_sram, 0, sizeof(io_sram));
     board.io_sram = io_sram;
 
-    const char *p0 = "/tmp/test_merlin_multi0.raw";
-    const char *p1 = "/tmp/test_merlin_multi1.raw";
-    const char *p2 = "/tmp/test_merlin_multi2.raw";
+    char p0_buf[512], p1_buf[512], p2_buf[512];
+    const char *p0 = resolve_build_artifact("test_merlin_multi0.raw", p0_buf, sizeof(p0_buf));
+    const char *p1 = resolve_build_artifact("test_merlin_multi1.raw", p1_buf, sizeof(p1_buf));
+    const char *p2 = resolve_build_artifact("test_merlin_multi2.raw", p2_buf, sizeof(p2_buf));
 
     uint8_t sec0[1280], sec1[1280], sec2[1280];
     memset(sec0, 0x10, sizeof(sec0));
@@ -2462,9 +2477,10 @@ static void wd_dma_read_10_multichunk(Wd33c93Scsi *scsi, IvoryWord *io_sram,
 }
 
 static void test_scsi_multichunk_dma(void) {
-    const char *cd_path   = "/tmp/test_merlin_cd64k.iso";
-    const char *disk_path = "/tmp/test_merlin_disk96k.img";
-    const char *tap_path  = "/tmp/test_merlin_tape64k.tap";
+    char cd_buf[512], disk_buf[512], tap_buf[512];
+    const char *cd_path   = resolve_build_artifact("test_merlin_cd64k.iso", cd_buf, sizeof(cd_buf));
+    const char *disk_path = resolve_build_artifact("test_merlin_disk96k.img", disk_buf, sizeof(disk_buf));
+    const char *tap_path  = resolve_build_artifact("test_merlin_tape64k.tap", tap_buf, sizeof(tap_buf));
     remove(cd_path);
     remove(disk_path);
     remove(tap_path);
@@ -2711,6 +2727,119 @@ static void test_scsi_multichunk_dma(void) {
     printf("PASS: test_scsi_multichunk_dma\n");
 }
 
+static void test_merlin_identity(void) {
+    MerlinBoard board;
+    merlin_init(&board, true);
+
+    /* Verify initial hardware defaults */
+    assert(board.main_serial == 1200U);
+    assert(board.main_mfg_days == 3650U);
+    assert(board.main_id_flags == 0U);
+    assert(board.vme_timeout == UINT32_C(0x0FF4FF11));
+
+    static const uint8_t custom_mac[6] = { 0x08U, 0x00U, 0x05U, 0x12U, 0x34U, 0x56U };
+    MerlinIdentityConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.main_serial       = 12042U;
+    cfg.main_mfg_days     = 4000U;
+    cfg.io0_serial        = 12043U;
+    cfg.io0_part_number   = 170099U;
+    cfg.io0_mfg_rev       = 2U;
+    cfg.io0_func_rev      = 3U;
+    cfg.io0_minor_rev     = 4U;
+    cfg.io0_mfg_days      = 4001U;
+    cfg.monitor_type      = 1U; /* Sony */
+    memcpy(cfg.mac_addr, custom_mac, 6U);
+    cfg.eco_reg           = UINT32_C(0x0FF4FF22);
+    cfg.rtc_offset_sec    = -1000000;
+    cfg.update_rtc_offset = true;
+
+    merlin_set_identity(&board, &cfg);
+
+    /* Verify Main Board fields */
+    assert(board.main_serial == 12042U);
+    assert(board.main_mfg_days == 4000U);
+    assert((board.main_id_flags & 1U) == 1U);
+
+    /* Verify I/O Board 0 ID ROM layout & rotated-byte checksum via MMIO */
+    assert(board.io0_id_rom[0] == 0xAAU && board.io0_id_rom[1] == 0x55U &&
+           board.io0_id_rom[2] == 0x01U);
+    uint32_t part = (uint32_t)board.io0_id_rom[3] |
+                    ((uint32_t)board.io0_id_rom[4] << 8) |
+                    ((uint32_t)board.io0_id_rom[5] << 16) |
+                    ((uint32_t)board.io0_id_rom[6] << 24);
+    uint32_t io_ser = (uint32_t)board.io0_id_rom[7] |
+                      ((uint32_t)board.io0_id_rom[8] << 8) |
+                      ((uint32_t)board.io0_id_rom[9] << 16) |
+                      ((uint32_t)board.io0_id_rom[10] << 24);
+    uint16_t io_days = (uint16_t)((uint16_t)board.io0_id_rom[14] |
+                                  ((uint16_t)board.io0_id_rom[15] << 8));
+    assert(part == 170099U);
+    assert(io_ser == 12043U);
+    assert(board.io0_id_rom[11] == 2U);
+    assert(board.io0_id_rom[12] == 3U);
+    assert(board.io0_id_rom[13] == 4U);
+    assert(io_days == 4001U);
+    assert(board.io0_id_rom[22] == 1U);
+    assert(board.io0_id_rom[29] == 28U && board.io0_id_rom[30] == 0x00U &&
+           board.io0_id_rom[31] == 0xFFU);
+
+    uint32_t sum = 0U;
+    IvoryWord w = {0};
+    for (uint32_t idx = 0U; idx < 28U; idx++) {
+        assert(merlin_io_read(&board, MERLIN_IO0_ID_ROM_BASE_PMA + idx, &w) == IVORY_OK);
+        uint32_t b = (w.q.pointer >> 8) & 0xFFU;
+        uint32_t rot = idx & 7U;
+        uint32_t r = (rot == 0U) ? b : (((b << rot) | (b >> (8U - rot))) & 0xFFU);
+        sum = (sum + r) & 0xFFU;
+    }
+    assert(merlin_io_read(&board, MERLIN_IO0_ID_ROM_BASE_PMA + 28U, &w) == IVORY_OK);
+    assert(((w.q.pointer >> 8) & 0xFFU) == sum);
+
+    /* Verify MAC sync across ID ROM, MK48T02 NVRAM, and 82586 Ethernet */
+    assert(memcmp(&board.io0_id_rom[16], custom_mac, 6U) == 0);
+    assert(memcmp(&board.nvram.ram[0x20U], custom_mac, 6U) == 0);
+    assert(memcmp(board.eth.mac_addr, custom_mac, 6U) == 0);
+    assert(memcmp(board.eth.ia_addr, custom_mac, 6U) == 0);
+
+    /* Verify ECO register & RTC offset */
+    assert(merlin_io_read(&board, MERLIN_VME_TIMEOUT_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == UINT32_C(0x0FF4FF22));
+    assert(board.nvram.time_offset_sec == -1000000);
+
+    /* Verify merlin_reset() and merlin_warm_reset() preserve full custom identity
+     * (82586 reset preserves burned-in mac_addr while clearing volatile ia_addr) */
+    static const uint8_t zero_mac[6] = { 0U, 0U, 0U, 0U, 0U, 0U };
+    merlin_reset(&board);
+    assert(board.main_serial == 12042U);
+    assert(board.main_mfg_days == 4000U);
+    assert((board.main_id_flags & 1U) == 1U);
+    assert(memcmp(&board.io0_id_rom[16], custom_mac, 6U) == 0);
+    assert(memcmp(&board.nvram.ram[0x20U], custom_mac, 6U) == 0);
+    assert(memcmp(board.eth.mac_addr, custom_mac, 6U) == 0);
+    assert(memcmp(board.eth.ia_addr, zero_mac, 6U) == 0);
+    assert(board.vme_timeout == UINT32_C(0x0FF4FF22));
+    assert(board.nvram.time_offset_sec == -1000000);
+
+    merlin_warm_reset(&board);
+    assert(board.main_serial == 12042U);
+    assert(board.main_mfg_days == 4000U);
+    assert((board.main_id_flags & 1U) == 1U);
+    assert(board.io0_id_rom[22] == 1U);
+    assert(board.vme_timeout == UINT32_C(0x0FF4FF22));
+    assert(board.nvram.time_offset_sec == -1000000);
+
+    /* Verify update_rtc_offset=false & eco_reg=0 preserve prior RTC offset & ECO reg */
+    cfg.eco_reg = 0U;
+    cfg.rtc_offset_sec = 999999;
+    cfg.update_rtc_offset = false;
+    merlin_set_identity(&board, &cfg);
+    assert(board.vme_timeout == UINT32_C(0x0FF4FF22));
+    assert(board.nvram.time_offset_sec == -1000000);
+
+    printf("PASS: test_merlin_identity\n");
+}
+
 int main(void) {
     test_nvram_and_tod();
     test_timers_and_irq_aggregation();
@@ -2723,6 +2852,7 @@ int main(void) {
     test_dma_fastpath_irq_cache_and_idle_helpers();
     test_scsi_lun_filtering_multidisk_and_detach();
     test_scsi_multichunk_dma();
+    test_merlin_identity();
     printf("ALL MERLIN TESTS PASSED\n");
     return 0;
 }
