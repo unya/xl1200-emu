@@ -17,10 +17,12 @@ SOCK=/tmp/ivory-xl1200-<pid>.sock
 ./scripts/xl1200-ctl.sh --sock "$SOCK" bt
 ./scripts/xl1200-ctl.sh --sock "$SOCK" hw
 ./scripts/xl1200-ctl.sh --sock "$SOCK" scsi list
+./scripts/xl1200-ctl.sh --sock "$SOCK" bug-report /tmp/live-bug-report.zip
 ```
 
 - **Memory inspection cap**: `mem <addr> <count>` returns **at most 128 words per call**. Chunk larger sweeps into 128-word reads.
 - **Screen capture**: Capture framebuffer with `dump-panel /tmp/live.ppm`, convert to PNG with `agy-python` + PIL (`Image.open(...).save(...)`), and inspect visually with `read_file`.
+- **One-shot diagnostic bundle & video capture**: `bug-report [path.zip]` atomically packages `README.txt`, full CPU/FPA/board `report.txt`, sanitized `config.scm`, `screen.ppm`, `nvram.bin`, and `state.snap` into a single DEFLATE `.zip`; `record start <path.y4m> [fps]`, `record status`, and `record stop` control async YUV4MPEG2 capture.
 
 ## 2. Decoding Genera Errors, Trap Tables & `.ilod` Worlds
 
@@ -41,7 +43,7 @@ make -C emu clean all test test-e2e
 # Check ELF hygiene (use readelf -WS, NOT size, because size counts .data.rel.ro as data)
 readelf -WS emu/build/obj/core/*.o | rg '\.(data|bss)\b'
 nm -D emu/build/libivory_core.so | rg ' [TD] '   # sole dynamic export: ivory_core_get_api
-ldd emu/build/libivory_core.so                    # zero SDL2 / libslirp links
+ldd emu/build/libivory_core.so                    # zero SDL3 / libslirp links
 
 # Hot-reload live core (after user approval)
 ./scripts/xl1200-ctl.sh --sock "$SOCK" reload

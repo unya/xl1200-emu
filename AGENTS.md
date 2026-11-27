@@ -24,6 +24,7 @@ Whenever an agent completes a work session, milestone, or significant investigat
 
 - **Always pass `--no-pager`**: e.g., `jj status --no-pager`, `jj log --no-pager`, `jj diff --no-pager`.
 - **`jj commit` behavior**: Always pass `-m "..."` (creates a new empty working copy change `@` without opening an interactive editor).
+- **Preserve unrelated local files in `@`**: Always check `jj --no-pager status` before committing; if `@` contains pre-existing local runtime edits (e.g. `emu/xl1200.nvram` or local changes to `emu/xl1200.scm.example`), never revert or blindly commit all of `@` — pass explicit file paths to `jj --no-pager commit -m "..." <files...>`.
 - **No third-party assets in the repo**: Symbolics PDFs, MacIvory sources/PROM images, text extracts, ROM dumps, Genera media, and `linux-vlm/` are git-ignored local files (see `.gitignore`). Fetch public reference material with `scripts/fetch-assets.sh` / `scripts/fetch-linux-vlm.sh` or supply media locally; never `jj file track` them.
 - **Git interoperability**: The repo is backed by Git (`jj git init`); `jj` commits update the Git backend automatically.
 

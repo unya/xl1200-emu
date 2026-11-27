@@ -6,7 +6,7 @@
 - **Strictly forbidden**: Never read, inspect, grep, or cite `linux-vlm/` (GPL-3.0, fetched locally by `scripts/fetch-linux-vlm.sh` for docs work only) or the removed Rust prototype (`xl1200-emu`, `archive/`, `crates/` in old history).
 
 ## 2. `libivory_core.so` Hot-Reload ABI & ELF Hygiene
-- **Frozen state struct sizes**: Maintain `sizeof(IvoryCpu) == 4096U` and `sizeof(MerlinBoard) == 278528U` across live reloads. Never append fields that grow these structs; store new internal device state in bus-isolated unused register slots (for example `WD_REG_INT_ACTIVE_TARGET = 0x1DU` in `WD33C93A` state) so guest MMIO stays isolated and live hot-reload state remains ABI-compatible.
+- **Frozen state struct sizes**: Maintain `sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, and `sizeof(MerlinBoard) == 278528U` across live reloads. Never append fields that grow these structs; store new internal device state in bus-isolated unused register slots (for example `WD_REG_INT_ACTIVE_TARGET = 0x1DU` in `WD33C93A` state) so guest MMIO stays isolated and live hot-reload state remains ABI-compatible.
 - **Dynamic export & linkage boundaries**:
   - `libivory_core.so` exports only `ivory_core_get_api` and has zero SDL/libslirp dependencies.
   - The host shell (`ivory-xl1200`) imports zero direct symbols from `libivory_core.so` outside the versioned API table.
@@ -29,3 +29,13 @@
 ## 4. Live User Emulator Safety
 - Never kill, interrupt, pause, reset, or inject keyboard/console input into a running user `ivory-xl1200` instance (`/tmp/ivory-xl1200-*.sock`) unless explicitly requested.
 - Perform inspection strictly read-only via `./scripts/xl1200-ctl.sh`, and only issue `reload` with explicit user approval after `make -C emu clean all test test-e2e` and ELF hygiene checks pass.
+
+## 5. SDL3 `microui` Workbench & Host-Shell Invariants
+- **Top-level window reopening (`ui_prepare_window_open`)**: Never call `mu_get_container(ctx, title)` from inside an open dropdown or another window (`ctx->id_stack.idx > 0`), as `microui` hashes against `id_stack` and creates a phantom nested container while leaving the real top-level container closed. Set per-window `reopen_*` flags in menu handlers and call top-level `ui_prepare_window_open()` before `mu_begin_window()`.
+- **Deterministic dropdown height & same-frame open**: Update `ui_dropdown_item_count()` whenever adding or removing menu items (avoid `MU_OPT_AUTOSIZE`, which clips on frame 1 after shorter menus), and render `ui_draw_open_dropdown()` before floating windows in `ui_overlay_render()`.
+- **31-byte `microui` `input_text` limit**: Never call `mu_input_text()` directly with unbounded strings (`SDL_EVENT_TEXT_INPUT` or `Ctrl+V` clipboard paste) — `microui.c:418` fatally aborts when `len + size > 32`. Always route text input through `ui_queue_text_input()` / `ui_drain_pending_text()`.
+- **Mouse-capture ↔ UI button-up handshake**: Whenever `sdl_console.c` enters relative mouse capture on `SDL_EVENT_MOUSE_BUTTON_DOWN`, immediately forward a synthetic `SDL_EVENT_MOUSE_BUTTON_UP` to `state->overlay.handle_event` so `microui` does not retain a stuck `MU_MOUSE_LEFT` after Right-Ctrl release.
+- **UI isolation & cross-platform verification**:
+  - Keep `emu/build/obj/sdl_console.o` free of `mu_` / `ui_workbench_` / `emu_script_` imports (`nm -u emu/build/obj/sdl_console.o`) and keep pure hardware captures (`1084x840` / `1152x924`) free of the `28 px` top menubar.
+  - Use bounded precision (`%.*s` / `%.Ns`) in `snprintf` calls formatting 512–1024 B paths so MinGW-w64 `-Werror=format-truncation` stays clean; note `emu_atomic_replace()` returns `0` on success (POSIX `rename` convention, not `bool`).
+  - After host-shell, UI, or portability changes, verify both Linux (`nix develop --command make -C emu -j all test`) and Windows/Wine (`nix develop .#mingw --command make -C emu TARGET_OS=windows -j all dist-win test-win`).
