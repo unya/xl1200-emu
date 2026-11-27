@@ -1,16 +1,16 @@
-# Symbolics XL1200 / Ivory Architecture & System Overview
+# Symbolics XL1200 / Ivory Architecture & Documentation Index
 
 ## Overview
 
-The Symbolics XL1200 is a dedicated Lisp machine workstation built around the **Symbolics Ivory processor** (a 40-bit tagged architecture VLSI CPU). This project implements a cycle-accurate hardware-level emulator capable of running unmodified Symbolics XL1200 machine software, booting directly from physical Front End Processor (FEP) boot PROMs into the canonical **Genera 8.3** operating system.
+The **Symbolics XL1200** is a standalone Lisp workstation built around the **Symbolics Ivory** processor — a 40-bit tagged-architecture VLSI CPU paired with the **Merlin-II** motherboard and I/O subsystem. This repository implements a clean-room C11 hardware-level emulator (`emu/`) capable of running unmodified Symbolics firmware starting from the physical Front End Processor (FEP) Boot PROM (`IFEP promJ`) through full **Genera 8.3** interactive execution.
 
-The emulator faithfully models the true hardware memory bus, FEP boot PROMs, 256-word physical paging via the Page Hash Table (PHT), hardware map cache, on-chip stack cache, and physical device controllers (WD33C93 SCSI, ESDI, serial, and Ethernet).
+The emulator models the Ivory Rev 4/4A CPU and Weitek W3x64 FPA, 256-word physical paging (Page Hash Table + map cache + coherent decoded-page cache), the Merlin-II bus and interrupt controller, WD33C93A SCSI, Intel 82586 Ethernet, SCN68562 DUSCC dual-channel serial + Intel 8237A DMAC, Mostek MK48T02 NVRAM/TOD clock, Intel 82C54 PIT timers, and the 1152×896 monochrome console.
 
 ---
 
-## 40-Bit Tagged Word Architecture
+## 40-Bit Tagged Word & Packed Instruction Format
 
-Every storage word in Ivory memory is 40 bits wide:
+Every memory word and CPU register in Ivory is 40 bits wide:
 
 ```text
 +-------------------+-----------------+----------------------------------------+
@@ -19,67 +19,56 @@ Every storage word in Ivory memory is 40 bits wide:
 +-------------------+-----------------+----------------------------------------+
 ```
 
-### CDR Codes
-Used for CDR-coding optimization in Lisp cons cells and instruction sequencing (`sysdef.lisp`):
-- `0` (`CDR-NEXT`): CDR is in the adjacent memory word.
-- `1` (`CDR-NIL`): End of list / debug trailer fence (illegal instruction fallthrough).
-- `2` (`CDR-NORMAL`): Normal full pointer to CDR follows in memory.
-- `3` (`CDR-JUMP`): Prefetch skip / single Even-only halfword execution / trap return continuation.
-
-### Data Types (DTP)
-The 6-bit tag indicates the runtime Lisp type or system marker (`*DATA-TYPES*` in `sysdef.lisp`):
-- `0o00`: `DTP-NULL`
-- `0o10`: `DTP-FIXNUM` (32-bit signed integer)
-- `0o24`: `DTP-NIL`
-- `0o25`: `DTP-LIST`
-- `0o30`: `DTP-SYMBOL`
-- `0o34`: `DTP-COMPILED-FUNCTION`
-- `0o40`: `DTP-PHYSICAL-ADDRESS`
-- `0o46`: `DTP-EVEN-PC`
-- `0o47`: `DTP-ODD-PC`
-- `0o50..=0o57`: Full-word function calling instructions (`CallCompiledEven`, `CallIndirect`, `CallGeneric`, and prefetch variants)
-- `0o60..=0o77`: Packed half-word instruction streams (`DTP-PACKED-INSTRUCTION-60` .. `77`)
+- **CDR Codes (`<39:38>`)**: `0` = `CDR-NEXT` (adjacent word), `1` = `CDR-NIL` (list end / function trailer fence), `2` = `CDR-NORMAL` (explicit CDR word follows), `3` = `CDR-JUMP` (indirect CDR / single Even-only halfword instruction).
+- **Data Types (`<37:32>`)**: `0o00` `DTP-NULL`, `0o10` `DTP-FIXNUM`, `0o24` `DTP-NIL`, `0o25` `DTP-LIST`, `0o30` `DTP-SYMBOL`, `0o34` `DTP-COMPILED-FUNCTION`, `0o40` `DTP-PHYSICAL-ADDRESS`, `0o46` `DTP-EVEN-PC`, `0o47` `DTP-ODD-PC`, `0o50..=0o57` Fullword Call Starters, `0o60..=0o77` Packed Halfword Pairs.
+- **Packed Halfwords**: Two 18-bit instructions per word — **Even** in `<17:0>`, **Odd** in `{tag<3:0>, data<31:18>}` (10-bit opcode `<17:8>`, 8-bit operand `<7:0>`).
 
 ---
 
-## Packed Instruction Format
+## XL1200 Merlin-II Physical Memory Map & `IFEP promJ` Boot Sequence
 
-Ivory instructions can be packed two per 40-bit word (halfword instructions):
-- **Even instruction** (18 bits): Bits `<17:0>` of the 32-bit data field.
-- **Odd instruction** (18 bits): Formed by combining `<Tag[3:0]>` (4 bits) with bits `<31:18>` (14 bits) of the data field.
-- **Opcode**: High 10 bits of the 18-bit instruction (`<17:8>`).
-- **Operand**: Low 8 bits (`<7:0>`), determining addressing mode (FP, LP, SP, Immediate, Pop) and offset.
+Peripherals are addressed via `DTP-PHYSICAL-ADDRESS`; Zone 31 (`0xF8000000`–`0xFFFFFFFF`) maps unmapped virtual addresses directly to a 27-bit physical window (`VMA & 0x07FFFFFF`).
 
----
-
-## Physical Memory Map & Reset Sequence
-
-| Octal Address Range | Decimal / Size | Description |
+| Physical Address (PMA) | Size / Width | Subsystem |
 |---|---|---|
-| `000000000` - `000777777` | 256K words | FEP code, data, and stacks in Zone 31 |
-| `001000000` - `001007777` | 4K words | Ivory CPU Trap & Exception Vectors |
-| `001011000` - `001011004` | 5 words | FEP Communication Area |
-| `777400000` - `777577777` | 64K words (128 KB) | **Boot ROM (FEP PROM)** |
-| **`777400100`** | **1 word** | **Hardware Reset / Init Vector (PC)** |
+| `0x00000000` – `0x007FFFFF` | 8 MW (default) | Main RAM (Zone 31 VMA `0xF8000000`–`0xF87FFFFF`; expandable via `--ram-mw`) |
+| `0x07FE0000` – `0x07FEFFFF` | 64 KW (`#o777400000`) | Wired Boot Comm Area (`0xFFFE0000`, 64 words; `*BOOT-SPY-PC*` halt at `+0x10..+0x12`) & Boot PROM window |
+| `0x08000000` | 16 words | Intel 82C54 Programmable Interval Timer (Timers 0, 1, 2) |
+| `0x09000000` – `0x090007FF` | 2 KiB | Mostek MK48T02 NVRAM & Time-of-Day clock (`0x090007F8`–`0x090007FF`) |
+| `0x0A000000` – `0x0A00000C` | 4 regs | Merlin-II LEDs (`+0`), Cache Control (`+4`), ECO / VME Timeout (`+8`, `MERLIN_VME_TIMEOUT_PMA`, default `0x0FF4FF11`), Interrupt Status/Control (`+C`) |
+| `0x40000000` – `0x4000FFFF` | 64 KW | IO0 Shared SRAM (Ethernet rings, Serial DMA `+0x4200`, SCSI DMA `+0x5000`) |
+| `0x44014000` – `0x4402D001` | IO0 MMIO | ESDI status, Serial/SCSI Ctrl, IO0 ID ROM / Intel 82586 Ethernet Ctrl `<7:5>` (`0x44016000`), SCN68562 DUSCC, Intel 8237A DMAC, WD33C93A SCSI, DP8466 ESDI, Video VPOS / Video-Audio Ctrl `<4:0>` (`0x4402C000`) & 8158 RAMDAC |
+| `0x48000000` – `0x4807FFFF` | 512 KW | 1bpp Monochrome VRAM (`1152×896`, 64 words/row, LSB = leftmost pixel) |
+| `0x80000000` / `0x88000000` / `0x8FF80000` | VMEbus | VME Control 0/1 & VIC068 VMEbus interface |
 
-### Reset & Init Sequence
-Upon hardware reset / cold power-on:
-1. Ivory CPU initializes internal registers.
-2. Program Counter (PC) is loaded with address **`0o777400100`** (Even phase).
-3. Instruction fetch starts directly from the boot ROM mapping at `0o777400100`.
+### `IFEP promJ` Cold-Boot Sequence
+1. Two 64 KiB physical EPROM dumps (`115988` low ‖ `115989` high = 128 KiB `rom.dump`) form a single `IFEP promJ` sectioned container (30-byte `"IFEP prom"` header, checksummed LE 5-byte word sections `[b0..b3, (cdr<<6)|dtp]`, and footer `{entry_vma, 0xFFFFFFFF}`).
+2. `emu/src/loader.c` unpacks sections directly into Zone 31 RAM (`0xF8001000`–`0xF80071F2` for FEP 3.30) and seeds the Wired Boot Comm Area at `0xFFFE0000` (including Main Board ID ROM bytes at `+0x20`/`+0x30` and `*BOOT-SPY-PC*` halt traps at `+0x10..+0x12`).
+3. Ivory Rev 4/4A begins execution at the footer entry point (`0xF8007162` Even for FEP 3.30), initializes Merlin-II peripherals, mounts FEP0 via WD33C93A SCSI, loads the FEP kernel overlay, and boots Genera.
 
 ---
 
-## Detailed Architectural Specifications
+## Master Documentation Index
 
-For comprehensive subsystem references extracted and analyzed from the official Symbolics technical specifications and canonical Genera 8.3 sources:
-- **[Architecture & Developer Master Guide (`docs/DEVELOPER_GUIDE.md`)](DEVELOPER_GUIDE.md)**: Authoritative developer master guide, instruction stream invariants, hardware quirks, and codebase navigation.
-- [Internal Hardware Registers (`docs/internal-registers.md`)](internal-registers.md): Complete register map, scratchpad registers, external bus registers, BAR0..3, ALU & memory controls, Merlin & Domino platform registers.
-- [Paging & Memory Architecture (`docs/paging-system.md`)](paging-system.md): 4 GW address space, 256-word physical page mapping, Page Hash Table (PHT) structure, hashbox algorithm, MMPT, and Zone 31 VMA=PMA layout.
-- [Macroinstruction Set Lexicon (`docs/instruction-set-lexicon.md`)](instruction-set-lexicon.md): Full categorization of all Ivory instructions, opcodes, addressing modes, and stack semantics.
-- [Traps, Interrupts & Exception Handling (`docs/traps-and-exceptions.md`)](traps-and-exceptions.md): 4 trap modes, 512-entry trap vector layout, Pre/Post trap sequences, Extra Stack, sequence breaks, and software interrupt tasks.
-- [Function Calling, Message Passing & Stack Groups (`docs/function-calling-and-stacks.md`)](function-calling-and-stacks.md): 4-stack model, control frames, argument matchup, shallow binding stack, Flavors message dispatch, and stack groups.
-- [Hardware Revisions & Platforms (`docs/ivory-revisions.md`)](ivory-revisions.md): Ivory silicon revisions 1..4, and motherboard architectures: Merlin (XL400, XL1200, UX), Domino (NXP1000, Minima), MacIvory, and Zora.
-- [FEP Boot ROM Netboot & Driver Analysis (`docs/fep-netboot-analysis.md`)](fep-netboot-analysis.md): Exhaustive audit of FEP 3.30 & 3.20 boot PROMs, Two-Stage FEP architecture, and netboot implementation in `loaders.flod`.
-- [Genera Distribution Media & Disk Architecture (`docs/genera-distribution-media.md`)](genera-distribution-media.md): Catalog of Genera 8.3 distribution tree, world images, MacIvory 9GB virginal disk image, IFEP files, Sun UX support software, and 1280-byte sector disk specifications.
-- [MacIvory FEP vs. XL1200 FEP 3.30 (`docs/macivory-vs-xl1200-fep.md`)](macivory-vs-xl1200-fep.md): Structural comparison of `Device-PROM` and `IFEP-Kernel` vs `FEP 3.30`, driver hierarchy diff, and dual-mode emulator architecture.
+### 1. C11 Emulator Architecture (`docs/emulator/`)
+- **[Emulator Overview (`docs/emulator/README.md`)](emulator/README.md)**: High-level architecture, build/test matrix, and component map for `emu/`.
+- **[CPU Core, ABI v4 & Acceleration (`docs/emulator/core-and-acceleration.md`)](emulator/core-and-acceleration.md)**: `libivory_core` hot-reload ABI v4, `IvoryDcache`, 3-tier `portable` / `avx512_c` / `avx512` (Zen 4 ASM) execution engine, and lockstep benchmarks.
+- **[Merlin-II Peripherals & Host Backends (`docs/emulator/peripherals-and-backends.md`)](emulator/peripherals-and-backends.md)**: WD33C93A SCSI & sparse overlays, `ivory-fep-convert`, Intel 82586 + `libslirp`/TAP, SCN68562 DUSCC + 8237A DMAC + `serial_host`, MK48T02 NVRAM, and monochrome console hardware.
+- **[GUI Workbench, `s7` Scripting & Debug IPC (`docs/emulator/gui-scripting-and-debug.md`)](emulator/gui-scripting-and-debug.md)**: 2-thread SDL3 shell, `microui` top menu bar & floating workbenches, `s7` Scheme `(define-machine ...)` / `(define-action ...)` / `call/cc` scheduler, snapshots/COW checkpoints, and `debug_ctl` IPC.
+
+### 2. Ivory & Merlin-II Hardware Reference (`docs/hardware-reference/`)
+- **[Hardware Reference Index (`docs/hardware-reference/README.md`)](hardware-reference/README.md)**: Complete 6-volume clean-room hardware specification derived from Symbolics manuals and Genera sources.
+- **[Vol. 1: CPU Data Types & Registers](hardware-reference/01-cpu-data-types-and-registers.md)** — 40-bit words, internal registers, Weitek W3x64 FPA, Wired Boot Comm Area, and `IFEP prom` packing.
+- **[Vol. 2: ISA & Execution Semantics](hardware-reference/02-isa-and-execution-semantics.md)** — Halfword/fullword decoding, addressing modes, Rev 4/4A `*TRAP-DISPATCH-TABLE*` microstates, and FPA instructions.
+- **[Vol. 3: Virtual Memory, Paging & GC](hardware-reference/03-virtual-memory-paging-and-gc.md)** — 256-word paging, `ivory_pht_hash()`, Table-13 memory cycles, map cache coherence, and ephemeral GC barriers.
+- **[Vol. 4: Merlin-II Core & VMEbus](hardware-reference/04-merlin-ii-core-and-vmebus.md)** — Motherboard registers, 82C54 PIT, MK48T02 NVRAM/TOD, LEDs/Cache/IRQ, IO0 SRAM, and VIC068 VMEbus.
+- **[Vol. 5: XL1200 Workstation Peripherals](hardware-reference/05-xl1200-workstation-peripherals.md)** — WD33C93A SCSI, Intel 82586 Ethernet, SCN68562 DUSCC + 8237A DMAC, SLB keyboard/mouse, and 1152×896 monochrome video.
+- **[Vol. 6: UX1200S Embedded Life Support](hardware-reference/06-ux1200s-embedded-life-support.md)** — Historical coprocessor shared-memory channel protocol (`embCommunicationArea`).
+- **[`docs/hardware-reference/ivory_hw.h`](hardware-reference/ivory_hw.h)**: Synchronized C11 hardware register, opcode, trap, and microstate header.
+
+### 3. Guides & Topic Deep-Dives
+- **[Developer Master Guide (`docs/DEVELOPER_GUIDE.md`)](DEVELOPER_GUIDE.md)**: Low-level invariants, codebase map, Nix/Linux/Windows+Wine workflow, and anti-cheating verification standards.
+- **[Keyboard & Mouse Reference (`docs/KEYBOARD_REFERENCE.md`)](KEYBOARD_REFERENCE.md)**: Complete 88-key SLB mapping, 9 switchable keymap profiles, and SDL3/workbench controls ([printable HTML](keyboard-reference.html)).
+- **[Genera 8.3 CD-ROM Installation Guide (`docs/genera-8.3-cdrom-install.md`)](genera-8.3-cdrom-install.md)**: Step-by-step FEPFS formatting, kernel installation, and Genera 8.3 world restoration.
+- **[Internal Hardware Registers](internal-registers.md)** · **[Paging System](paging-system.md)** · **[Traps & Exceptions](traps-and-exceptions.md)** · **[Macroinstruction Set Lexicon](instruction-set-lexicon.md)** · **[Function Calling & Stacks](function-calling-and-stacks.md)** · **[Hardware Revisions](ivory-revisions.md)** · **[Memory Maps & I/O Spaces](memory-maps-and-io-spaces.md)**
+- **[FEP Architecture & Boot Lifecycle](fep-architecture-and-boot-lifecycle.md)** · **[FEP Netboot Analysis](fep-netboot-analysis.md)** · **[IFEP File Formats](ifep-file-formats-and-decompilation.md)** · **[Genera Distribution Media](genera-distribution-media.md)** · **[MacIvory vs. XL1200 FEP](macivory-vs-xl1200-fep.md)**

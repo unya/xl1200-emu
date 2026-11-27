@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * ivory_hw.h — Symbolics Ivory Processor & Merlin-II Hardware Reference Header
  *
  * Clean-room C99/C11 architectural definitions for the Symbolics Ivory VLSI
@@ -32,6 +34,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+               "Ivory emulator requires a little-endian host");
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -57,6 +64,14 @@ extern "C" {
 #define IVORY_TAG_SHIFT          32U
 #define IVORY_TAG_MASK           UINT64_C(0xFF)
 #define IVORY_HALFWORD_MASK      UINT32_C(0x0003FFFF)
+
+/*
+ * Authentic XL1200 / Ivory Rev 4 macroinstruction-to-microsecond pacing (~4 MIPS
+ * at 8-10 MHz clock). One microsecond advances every IVORY_INSTRS_PER_US
+ * instructions, so Genera's 2.5 ms periodic timer (*TIMER-PERIOD* = 25000 ticks
+ * at 10 MHz) fires every 10,000 instructions.
+ */
+#define IVORY_INSTRS_PER_US      4U
 
 /*
  * CDR Codes (*CDR-CODES*, sysdef.lisp:496-500)
@@ -324,15 +339,29 @@ typedef union IvoryWord {
         uint64_t _pad            : 24;
     } bignum_header;
 
-    /* Compiled Function Header (DTP_HEADER_I, header_type=0, sysdef.lisp:735-739) */
+    /* Compiled Function Header (DTP_HEADER_I, header_type=0, sysdef.lisp:705-709) */
     struct {
-        uint64_t length          : 18; /* <17:0>  %%COMPILED-FUNCTION-LENGTH     */
-        uint64_t frame_size      : 6;  /* <23:18> %%COMPILED-FUNCTION-FRAME-SIZE */
-        uint64_t _unused         : 8;  /* <31:24> Reserved                       */
+        uint64_t total_size      : 18; /* <17:0>  CCA-TOTAL-SIZE                 */
+        uint64_t suffix_size     : 14; /* <31:18> CCA-SUFFIX-SIZE                */
         uint64_t data_type       : 6;  /* <37:32> DTP_HEADER_I (#o03)            */
         uint64_t header_type     : 2;  /* <39:38> IVORY_HEADER_I_COMPILED_FUNCTION */
         uint64_t _pad            : 24;
     } compiled_fn_header;
+
+    /* Function Entry Instruction Word (#o176/#o177, sysdef.lisp:763-774) */
+    struct {
+        uint64_t min_args        : 8;  /* <7:0>   %%ENTRY-INSTRUCTION-MIN (+2)   */
+        uint64_t _mode_bits      : 2;  /* <9:8>   0b11                           */
+        uint64_t opcode          : 8;  /* <17:10> #o176 or #o177                 */
+        uint64_t max_args        : 8;  /* <25:18> %%ENTRY-INSTRUCTION-MAX (+2)   */
+        uint64_t inhibit_linked  : 1;  /* <26>    %%ENTRY-INSTRUCTION-INHIBIT-LINKED-REFERENCES */
+        uint64_t internal_fn_p   : 1;  /* <27>    %%ENTRY-INSTRUCTION-INTERNAL-FUNCTION-P */
+        uint64_t sw_flags        : 4;  /* <31:28> Software entry flags           */
+        uint64_t odd_top_bits    : 4;  /* <35:32> Low 4 bits of packed tag       */
+        uint64_t top_bits        : 2;  /* <37:36> 0b11 (packed instruction)      */
+        uint64_t seq_code        : 2;  /* <39:38> IvoryInstructionSequenceCode   */
+        uint64_t _pad            : 24;
+    } entry_instr;
 } IvoryWord;
 
 typedef IvoryWord LispWord;
@@ -354,8 +383,32 @@ static inline bool ivory_is_call_starter(IvoryWord w) {
     return (w.q.data_type & 070U) == 050U;
 }
 
+static inline bool ivory_is_fullword_illegal(IvoryWord w) {
+    uint32_t dtp = (uint32_t)w.q.data_type;
+    if (dtp >= 060U) {
+        return true;
+    }
+    switch (dtp) {
+    case DTP_NULL:
+    case DTP_MONITOR_FORWARD:
+    case DTP_HEADER_P:
+    case DTP_HEADER_I:
+    case DTP_ONE_Q_FORWARD:
+    case DTP_HEADER_FORWARD:
+    case DTP_ELEMENT_FORWARD:
+    case DTP_BOUND_LOCATION:
+    case DTP_LOGIC_VARIABLE:
+    case DTP_GC_FORWARD:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static inline bool ivory_is_fullword_constant(IvoryWord w) {
-    return w.q.data_type < 050U;
+    return w.q.data_type < 050U &&
+           !ivory_is_fullword_illegal(w) &&
+           w.q.data_type != DTP_EXTERNAL_VALUE_CELL_POINTER;
 }
 
 /*
@@ -407,13 +460,11 @@ typedef union IvoryHalfwordInstr {
         uint32_t _pad      : 14;
     } immed10_op;
 
-    /* Format 3: Function Entry Instruction (#o260..#o263, sysdef.lisp:729-733) */
+    /* Format 3: Function Entry Instruction Even Halfword (#o176/#o177, sysdef.lisp:763-765) */
     struct {
-        uint32_t min_args  : 4; /* <3:0>   %%ENTRY-INSTRUCTION-MIN-ARGS          */
-        uint32_t max_args  : 4; /* <7:4>   %%ENTRY-INSTRUCTION-MAX-ARGS          */
-        uint32_t apply_p   : 1; /* <8>     1 if &rest / apply entry              */
-        uint32_t kludge_p  : 1; /* <9>     1 if lexpr / kludge entry             */
-        uint32_t opcode    : 8; /* <17:10> #o260..#o263                          */
+        uint32_t min_args  : 8; /* <7:0>   %%ENTRY-INSTRUCTION-MIN (+2)          */
+        uint32_t mode_bits : 2; /* <9:8>   0b11                                  */
+        uint32_t opcode    : 8; /* <17:10> #o176 (rest accepted) or #o177        */
         uint32_t _pad      : 14;
     } entry_op;
 } IvoryHalfwordInstr;
@@ -434,15 +485,13 @@ typedef enum IvoryOpcode {
     OP_RESTORE_BINDING_STACK            = 0006,
     OP_EPHEMERALP                       = 0007,
 
-    /* 010..037: Call, Push, Lexical & Instance Variable Loads */
+    /* 010..037: Call, Tag, Logic, Lexical & Block Write Ops */
     OP_START_CALL                       = 0010,
     OP_JUMP                             = 0011,
-    OP_MORE_STACK_ARGUMENTS             = 0012,
+    OP_TAG                              = 0012,
     OP_DEREFERENCE                      = 0013,
-    OP_UNIFY                            = 0014,
-    OP_PUSH_LOCAL_LOGIC_VARIABLES       = 0015,
-    OP_PUSH_GLOBAL_LOGIC_VARIABLE       = 0016,
-    OP_LOGIC_TAIL_TEST                  = 0017,
+    OP_LOGIC_TAIL_TEST                  = 0014,
+    OP_PROC_BREAKPOINT                  = 0015,
     OP_PUSH_LEXICAL_VAR_0               = 0020,
     OP_PUSH_LEXICAL_VAR_1               = 0021,
     OP_PUSH_LEXICAL_VAR_2               = 0022,
@@ -458,7 +507,7 @@ typedef enum IvoryOpcode {
     OP_ZEROP                            = 0034,
     OP_MINUSP                           = 0035,
     OP_PLUSP                            = 0036,
-    OP_TYPE_MEMBER_0                    = 0040, /* 10-bit immediate 0040..0047 */
+    OP_TYPE_MEMBER_0                    = 0040, /* 12-bit immediate 0040..0043 */
     OP_TYPE_MEMBER_1                    = 0041,
     OP_TYPE_MEMBER_2                    = 0042,
     OP_TYPE_MEMBER_3                    = 0043,
@@ -471,7 +520,7 @@ typedef enum IvoryOpcode {
     OP_GENERIC_DISPATCH                 = 0052,
     OP_MESSAGE_DISPATCH                 = 0053,
     OP_CHECK_PREEMPT_REQUEST            = 0054,
-    OP_PUSH_GLOBAL_LOGIC_VARIABLE_1     = 0055,
+    OP_PUSH_GLOBAL_LOGIC_VARIABLE       = 0055,
     OP_NO_OP                            = 0056,
     OP_HALT                             = 0057,
 
@@ -497,7 +546,7 @@ typedef enum IvoryOpcode {
     OP_PUSH                             = 0100,
     OP_PUSH_N_NILS                      = 0101,
     OP_PUSH_ADDRESS_SP_RELATIVE         = 0102,
-    OP_PUSH_LOCAL_LOGIC_VARIABLES_1     = 0103,
+    OP_PUSH_LOCAL_LOGIC_VARIABLES       = 0103,
     OP_RETURN_MULTIPLE                  = 0104,
     OP_RETURN_KLUDGE                    = 0105,
     OP_TAKE_VALUES                      = 0106,
@@ -527,7 +576,7 @@ typedef enum IvoryOpcode {
     OP_FINISH_CALL_TOS                  = 0136,
     OP_FINISH_CALL_TOS_APPLY            = 0137,
 
-    /* 140..177: List Mutation, Stack Modification, Field & Array Ops */
+    /* 140..177: List Mutation, Stack Modification, Field & Entry Ops */
     OP_SET_TO_CAR                       = 0140,
     OP_SET_TO_CDR                       = 0141,
     OP_SET_TO_CDR_PUSH_CAR              = 0142,
@@ -565,7 +614,7 @@ typedef enum IvoryOpcode {
     OP_FLOOR                            = 0205,
     OP_TRUNCATE                         = 0206,
     OP_ROUND                            = 0207,
-    OP_REMAINDER                        = 0210,
+    OP_REMAINDER                        = 0210, /* Commented in opdef.lisp; Spec p.288 */
     OP_RATIONAL_QUOTIENT                = 0211,
     OP_MIN                              = 0212,
     OP_MAX                              = 0213,
@@ -588,9 +637,9 @@ typedef enum IvoryOpcode {
     OP_MEMORY_WRITE                     = 0234,
     OP_P_STORE_CONTENTS                 = 0235,
     OP_BIND_LOCATIVE_TO_VALUE           = 0236,
-    OP_UNIFY_1                          = 0237,
+    OP_UNIFY                            = 0237,
 
-    /* 240..277: Lexical Pop/Movem, Entry Headers, Catch-Open */
+    /* 240..277: Lexical Pop/Movem, Binary Predicates, EQ/Logtest */
     OP_POP_LEXICAL_VAR_0                = 0240,
     OP_POP_LEXICAL_VAR_1                = 0241,
     OP_POP_LEXICAL_VAR_2                = 0242,
@@ -607,48 +656,46 @@ typedef enum IvoryOpcode {
     OP_MOVEM_LEXICAL_VAR_5              = 0255,
     OP_MOVEM_LEXICAL_VAR_6              = 0256,
     OP_MOVEM_LEXICAL_VAR_7              = 0257,
-    OP_ENTRY_HEADER_0                   = 0260,
-    OP_ENTRY_HEADER_1                   = 0261,
-    OP_ENTRY_HEADER_2                   = 0262,
-    OP_ENTRY_HEADER_3                   = 0263,
-    OP_EQUAL_NUMBER                     = 0270,
-    OP_LESSP                            = 0271,
-    OP_GREATERP                         = 0272,
-    OP_EQL                              = 0273,
-    OP_EQUAL_NUMBER_NO_POP              = 0274,
-    OP_LESSP_NO_POP                     = 0275,
-    OP_GREATERP_NO_POP                  = 0276,
-    OP_EQL_NO_POP                       = 0277,
+    OP_EQUAL_NUMBER                     = 0260,
+    OP_LESSP                            = 0261,
+    OP_GREATERP                         = 0262,
+    OP_EQL                              = 0263,
+    OP_EQUAL_NUMBER_NO_POP              = 0264,
+    OP_LESSP_NO_POP                     = 0265,
+    OP_GREATERP_NO_POP                  = 0266,
+    OP_EQL_NO_POP                       = 0267,
+    OP_EQ                               = 0270,
+    OP_LOGTEST                          = 0273,
+    OP_EQ_NO_POP                        = 0274,
+    OP_LOGTEST_NO_POP                   = 0277,
 
-    /* 300..377: EQ, Arithmetic, Array Access, Pop/Movem, DPB, Subprimitives */
-    OP_EQ                               = 0300,
-    OP_LOGTEST                          = 0303,
-    OP_EQ_NO_POP                        = 0304,
-    OP_LOGTEST_NO_POP                   = 0307,
-    OP_ADD                              = 0310,
-    OP_SUB                              = 0311,
-    OP_32_BIT_PLUS                      = 0312,
-    OP_32_BIT_DIFFERENCE                = 0313,
-    OP_ADD_BIGNUM_STEP                  = 0314,
-    OP_SUB_BIGNUM_STEP                  = 0315,
-    OP_MULTIPLY_BIGNUM_STEP             = 0316,
-    OP_DIVIDE_BIGNUM_STEP               = 0317,
-    OP_ASET_1                           = 0320,
-    OP_ALLOCATE_LIST_BLOCK              = 0321,
-    OP_AREF_1                           = 0322,
-    OP_ALOC_1                           = 0323,
-    OP_STORE_ARRAY_LEADER               = 0324,
-    OP_ALLOCATE_STRUCTURE_BLOCK         = 0325,
-    OP_ARRAY_LEADER                     = 0326,
-    OP_ALOC_LEADER                      = 0327,
-    OP_POP_INSTANCE_VARIABLE            = 0330,
-    OP_MOVEM_INSTANCE_VARIABLE          = 0331,
-    OP_POP_INSTANCE_VARIABLE_ORDERED    = 0332,
-    OP_MOVEM_INSTANCE_VARIABLE_ORDERED  = 0333,
-    OP_INSTANCE_REF                     = 0334,
-    OP_INSTANCE_SET                     = 0335,
-    OP_INSTANCE_LOC                     = 0336,
-    OP_SET_TAG                          = 0337,
+    /* 300..377: Arithmetic, Array, Instance, Pop/Movem, DPB, Subprimitives */
+    OP_ADD                              = 0300,
+    OP_SUB                              = 0301,
+    OP_32_BIT_PLUS                      = 0302,
+    OP_32_BIT_DIFFERENCE                = 0303,
+    OP_ADD_BIGNUM_STEP                  = 0304,
+    OP_SUB_BIGNUM_STEP                  = 0305,
+    OP_MULTIPLY_BIGNUM_STEP             = 0306,
+    OP_DIVIDE_BIGNUM_STEP               = 0307,
+    OP_ASET_1                           = 0310,
+    OP_ALLOCATE_LIST_BLOCK              = 0311,
+    OP_AREF_1                           = 0312,
+    OP_ALOC_1                           = 0313,
+    OP_STORE_ARRAY_LEADER               = 0314,
+    OP_ALLOCATE_STRUCTURE_BLOCK         = 0315,
+    OP_ARRAY_LEADER                     = 0316,
+    OP_ALOC_LEADER                      = 0317,
+    OP_POP_INSTANCE_VARIABLE            = 0320,
+    OP_MOVEM_INSTANCE_VARIABLE          = 0321,
+    OP_POP_INSTANCE_VARIABLE_ORDERED    = 0322,
+    OP_MOVEM_INSTANCE_VARIABLE_ORDERED  = 0323,
+    OP_INSTANCE_REF                     = 0324,
+    OP_INSTANCE_SET                     = 0325,
+    OP_INSTANCE_LOC                     = 0326,
+    OP_SET_TAG                          = 0327,
+    OP_UNSIGNED_LESSP                   = 0331,
+    OP_UNSIGNED_LESSP_NO_POP            = 0335,
     OP_POP                              = 0340,
     OP_MOVEM                            = 0341,
     OP_MERGE_CDR_NO_POP                 = 0342,
@@ -661,7 +708,7 @@ typedef enum IvoryOpcode {
     OP_P_TAG_DPB                        = 0373,
     OP_LOOP_INCREMENT_TOS_LESS_THAN     = 0375,
     OP_CATCH_OPEN                       = 0376,
-    OP_HALT_2                           = 0377
+    OP_HACK                             = 0377  /* %hack (Spec p. 287: %halt)    */
 } IvoryOpcode;
 
 /* ========================================================================== *
@@ -671,15 +718,15 @@ typedef enum IvoryOpcode {
  * ========================================================================== */
 
 /*
- * 12 Hardware Memory Cycle Types (sysdef.lisp:876-889, I-Machine Spec Table 13)
+ * 13 Hardware Memory Cycle Types (sysdef.lisp:1620-1634, I-Machine Spec Table 13)
  */
 typedef enum IvoryMemoryCycleType {
     IVORY_MEM_DATA_READ              = 0,  /* Indirects HFWD/EFWD/1FWD/EVCP, transports */
     IVORY_MEM_DATA_WRITE             = 1,  /* Indirects HFWD/EFWD/1FWD/EVCP, preserves CDR */
-    IVORY_MEM_BIND_READ_NO_MONITOR   = 2,  /* Does not follow EVCP; follows monitor-fwd */
-    IVORY_MEM_BIND_WRITE_NO_MONITOR  = 3,  /* Does not follow EVCP; follows monitor-fwd */
-    IVORY_MEM_BIND_READ              = 4,  /* Does not follow EVCP; traps on monitor    */
-    IVORY_MEM_BIND_WRITE             = 5,  /* Does not follow EVCP; traps on monitor    */
+    IVORY_MEM_BIND_READ              = 2,  /* Does not follow EVCP; traps on monitor    */
+    IVORY_MEM_BIND_WRITE             = 3,  /* Does not follow EVCP; traps on monitor    */
+    IVORY_MEM_BIND_READ_NO_MONITOR   = 4,  /* Does not follow EVCP; follows monitor-fwd */
+    IVORY_MEM_BIND_WRITE_NO_MONITOR  = 5,  /* Does not follow EVCP; follows monitor-fwd */
     IVORY_MEM_HEADER_READ            = 6,  /* Follows HFWD until DTP_HEADER_P/I         */
     IVORY_MEM_STRUCTURE_OFFSET       = 7,  /* Follows HFWD, traps on DTP_GC_FORWARD     */
     IVORY_MEM_SCAVENGE               = 8,  /* Traps on DTP_GC_FORWARD, transports       */
@@ -688,6 +735,105 @@ typedef enum IvoryMemoryCycleType {
     IVORY_MEM_RAW_READ               = 11, /* No indirection, no traps, no transport    */
     IVORY_MEM_RAW_TRANSLATE          = 12  /* Address translation only                  */
 } IvoryMemoryCycleType;
+
+/*
+ * Hardware Trap Vector Offsets (sysdf1.lisp:100-134, Base 8)
+ */
+typedef enum IvoryTrapVector {
+    IVORY_TRAP_ARITH_EXCEPTION_BASE = 00000,
+    IVORY_TRAP_INSTR_EXCEPTION_BASE = 04000, /* + opcode (#o000..#o377) */
+    IVORY_TRAP_INTERPRETER_FN_BASE  = 04400, /* + dtp (#o00..#o77) */
+    IVORY_TRAP_GENERIC_DISPATCH_TBL = 05000,
+    IVORY_TRAP_ERROR                = 05100,
+    IVORY_TRAP_RESET                = 05101,
+    IVORY_TRAP_PULL_APPLY_ARGS      = 05102,
+    IVORY_TRAP_STACK_OVERFLOW       = 05103,
+    IVORY_TRAP_TRACE                = 05104,
+    IVORY_TRAP_PREEMPT_REQUEST      = 05105,
+    IVORY_TRAP_TRANSPORT            = 05106,
+    IVORY_TRAP_FEP_MODE             = 05107,
+    IVORY_TRAP_LOW_PRIO_SEQ_BREAK   = 05110,
+    IVORY_TRAP_HIGH_PRIO_SEQ_BREAK  = 05111,
+    IVORY_TRAP_MONITOR              = 05112,
+    IVORY_TRAP_GENERIC_DISPATCH     = 05114,
+    IVORY_TRAP_MESSAGE_DISPATCH     = 05116,
+    IVORY_TRAP_PAGE_NOT_RESIDENT    = 05120,
+    IVORY_TRAP_PAGE_FAULT_REQUEST   = 05121,
+    IVORY_TRAP_PAGE_WRITE_FAULT     = 05122,
+    IVORY_TRAP_UNCORRECTABLE_MEM    = 05123,
+    IVORY_TRAP_MEMORY_BUS_ERROR     = 05124,
+    IVORY_TRAP_DB_CACHE_MISS        = 05125,
+    IVORY_TRAP_DB_UNWIND_FRAME      = 05126,
+    IVORY_TRAP_DB_UNWIND_CATCH      = 05127
+} IvoryTrapVector;
+
+/*
+ * Ivory Rev 4 (= Rev 4A) Error-Trap Microstate Codes (#o0000..#o3777).
+ * Source: genera-original/sys.sct/debugger/{itrap-dispatch.lisp,itrap-defs.lisp,error-table-compiler.lisp}
+ *         and Genera 8.3 Rev 4 *TRAP-DISPATCH-TABLE* (identical for Rev 4 and Rev 4A,
+ *         since both report %REGISTER-CHIP-REVISION = 4).
+ */
+#define IVORY_REV4_TRAP_ON_EXIT_MICROSTATE                    UINT32_C(0x04C9) /* #o2311 */
+
+/* Misc error conditions (genera-original/sys.sct/debugger/itrap-defs.lisp) */
+#define IVORY_REV4_USTATE_ILLEGAL_FULLWORD_INSTR              UINT32_C(0x0000) /* #o0000 */
+#define IVORY_REV4_USTATE_TOO_FEW_ARGUMENTS                   UINT32_C(0x0034) /* #o0064 */
+#define IVORY_REV4_USTATE_FIXNUM_ARRAY_ASET_TYPE_ERROR        UINT32_C(0x0044) /* #o0104 */
+#define IVORY_REV4_USTATE_CHAR_ARRAY_ASET_TYPE_ERROR          UINT32_C(0x0045) /* #o0105 */
+#define IVORY_REV4_USTATE_MEMORY_DATA_ERROR                   UINT32_C(0x0047) /* #o0107, vma_valid=1 */
+#define IVORY_REV4_USTATE_BYTE_ARRAY_WORD_TYPE_CHECK          UINT32_C(0x0048) /* #o0110, vma_valid=1 */
+#define IVORY_REV4_USTATE_NON_16_BIT_CHARACTER                UINT32_C(0x004D) /* #o0115 */
+#define IVORY_REV4_USTATE_NON_8_BIT_CHARACTER                 UINT32_C(0x004E) /* #o0116 */
+#define IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST               UINT32_C(0x0056) /* #o0126, vma_valid=1 */
+#define IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY              UINT32_C(0x0057) /* #o0127, vma_valid=1 */
+#define IVORY_REV4_USTATE_SHALLOW_BIND_IN_DEEP_MODE           UINT32_C(0x007A) /* #o0172, vma_valid=1 */
+#define IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR              UINT32_C(0x008F) /* #o0217 */
+#define IVORY_REV4_USTATE_ALOC_NON_OBJECT_ARRAY               UINT32_C(0x0098) /* #o0230 */
+#define IVORY_REV4_USTATE_ARRAY_REG_FORMAT_ERROR              UINT32_C(0x00A0) /* #o0240 */
+#define IVORY_REV4_USTATE_FRAME_OVERFLOW                      UINT32_C(0x00B5) /* #o0265 */
+#define IVORY_REV4_USTATE_I_STAGE_ERROR                       UINT32_C(0x011E) /* #o0436 */
+#define IVORY_REV4_USTATE_GENERIC_SEARCH_ENTRY_NOT_PC         UINT32_C(0x040B) /* #o2013, vma_valid=1 */
+#define IVORY_REV4_USTATE_SELF_MAPPING_TABLE_TYPE_ERROR       UINT32_C(0x0520) /* #o2440 */
+#define IVORY_REV4_USTATE_SELF_TYPE_ERROR                     UINT32_C(0x0528) /* #o2450 */
+#define IVORY_REV4_USTATE_DIVIDE_BY_ZERO                      UINT32_C(0x0559) /* #o2531 */
+#define IVORY_REV4_USTATE_TAKE_VALUES_TYPE_ERROR              UINT32_C(0x0586) /* #o2606 */
+#define IVORY_REV4_USTATE_BRANCH_DOT_ERROR                    UINT32_C(0x058F) /* #o2617 */
+#define IVORY_REV4_USTATE_ASSOC_LIST_ELEMENT_NOT_LIST         UINT32_C(0x05BA) /* #o2672, vma_valid=1 */
+#define IVORY_REV4_USTATE_TOO_MANY_ARGUMENTS                  UINT32_C(0x0613) /* #o3023 */
+#define IVORY_REV4_USTATE_INSTANCE_FLAVOR_TABLE_NOT_LOCATIVE  UINT32_C(0x06F6) /* #o3366, vma_valid=1 */
+#define IVORY_REV4_USTATE_FLAVOR_SEARCH_MASK_NOT_FIXNUM       UINT32_C(0x076B) /* #o3553, vma_valid=1 */
+#define IVORY_REV4_USTATE_FLAVOR_SEARCH_TABLE_NOT_LOCATIVE    UINT32_C(0x076F) /* #o3557, vma_valid=1 */
+#define IVORY_REV4_USTATE_INTERPRETER_TABLE_NOT_PC            UINT32_C(0x07BE) /* #o3676, vma_valid=1 */
+#define IVORY_REV4_USTATE_BINDING_STACK_UNDERFLOW             UINT32_C(0x07CD) /* #o3715 */
+#define IVORY_REV4_USTATE_BINDING_STACK_OVERFLOW              UINT32_C(0x07D7) /* #o3727 */
+#define IVORY_REV4_USTATE_DIVIDE_OVERFLOW                     UINT32_C(0x07FB) /* #o3773 */
+
+/* Wrong-Type-Argument (WTA) & combo microstates (error-table-compiler.lisp) */
+#define IVORY_REV4_USTATE_WTA_ARG1_LIST_OR_NIL                UINT32_C(0x0408) /* #o2010 */
+#define IVORY_REV4_USTATE_WTA_ARG1_ARRAY                      UINT32_C(0x040C) /* #o2014 */
+#define IVORY_REV4_USTATE_WTA_ARG1_LOCATIVE                   UINT32_C(0x0414) /* #o2024 */
+#define IVORY_REV4_USTATE_WTA_ARG1_PC                         UINT32_C(0x0424) /* #o2044 */
+#define IVORY_REV4_USTATE_WTA_ARG1_LIST_OR_LOCATIVE           UINT32_C(0x0440) /* #o2100 */
+#define IVORY_REV4_USTATE_WTA_ARG1_NUMBER                     UINT32_C(0x0470) /* #o2160 */
+#define IVORY_REV4_USTATE_WTA_ARG1_CONS_OR_LOCATIVE           UINT32_C(0x04BA) /* #o2272 */
+#define IVORY_REV4_USTATE_WTA_ARG1_LIST_LOCATIVE_OR_NIL       UINT32_C(0x04BE) /* #o2276 */
+#define IVORY_REV4_USTATE_WTA_ARG1_FIXNUM                     UINT32_C(0x0508) /* #o2410 */
+#define IVORY_REV4_USTATE_WTA_ARG1_CHARACTER                  UINT32_C(0x05E4) /* #o2744 */
+#define IVORY_REV4_USTATE_WTA_ARG2_LIST_OR_LOCATIVE           UINT32_C(0x0680) /* #o3200 */
+#define IVORY_REV4_USTATE_WTA_ARG2_FIXNUM                     UINT32_C(0x0724) /* #o3444 */
+#define IVORY_REV4_USTATE_WTA_BIN_NUMBERS                     UINT32_C(0x0608) /* #o3010 */
+#define IVORY_REV4_USTATE_WTA_BIN_FIXNUMS                     UINT32_C(0x0640) /* #o3100 */
+#define IVORY_REV4_USTATE_WTA_BIN_LOCATIVES                   UINT32_C(0x0650) /* #o3120 */
+#define IVORY_REV4_USTATE_WTA_BIN_ARRAY_FIXNUM                UINT32_C(0x0738) /* #o3470 */
+#define IVORY_REV4_USTATE_WTA_BIN_INSTANCE_FIXNUM             UINT32_C(0x0750) /* #o3520 */
+#define IVORY_REV4_USTATE_WTA_BIN_CHAR_FIXNUM                 UINT32_C(0x07E4) /* #o3744 */
+#define IVORY_REV4_USTATE_WTA_TERN_FIXNUMS                    UINT32_C(0x04A2) /* #o2242 */
+#define IVORY_REV4_USTATE_WTA_TERN_ARRAY_FIXNUM               UINT32_C(0x0730) /* #o3460 */
+#define IVORY_REV4_USTATE_WTA_TERN_INSTANCE_FIXNUM            UINT32_C(0x0754) /* #o3524 */
+#define IVORY_REV4_USTATE_ARRAY_ACCESS_BIN                    UINT32_C(0x0728) /* #o3450: OOB|WTA(1,ARR)|WTA(2,FIX) */
+#define IVORY_REV4_USTATE_ARRAY_ACCESS_TERN                   UINT32_C(0x0720) /* #o3440: OOB|WTA(2,ARR)|WTA(3,FIX) */
+#define IVORY_REV4_USTATE_DIVIDE_BIGNUM_STEP                  UINT32_C(0x071C) /* #o3434: DIV0|WTA(2,FIX)|WTA(3,FIX) */
+#define IVORY_REV4_USTATE_ARRAY_REG_OR_INDEX                  UINT32_C(0x009B) /* #o0233: ARR_REG_FMT|WTA(0,FIX) */
 
 /*
  * Control Register (CR) Value Disposition & Trap Modes (sysdef.lisp:902-933)
@@ -732,23 +878,27 @@ typedef union IvoryControlRegister {
 
 /*
  * 32-Bit ALU and Rotate Control Register (`%REGISTER-ALU-AND-ROTATE-CONTROL`, #o13)
- * Source: genera-original/sys.sct/i-sys/sysdef.lisp:773-875
+ * Source: genera-original/sys.sct/i-sys/sysdef.lisp:1731-1743, macro.lisp:170-213
  */
 typedef union IvoryAluControlRegister {
     uint32_t raw;
     struct {
-        uint32_t byte_rotate         : 5; /* <4:0>   %%ALU-BYTE-ROTATE          */
-        uint32_t byte_size           : 5; /* <9:5>   %%ALU-BYTE-SIZE            */
-        uint32_t byte_background     : 2; /* <11:10> %%ALU-BYTE-BACKGROUND      */
-        uint32_t rotate_latch        : 1; /* <12>    %%ALU-ROTATE-LATCH         */
-        uint32_t function            : 5; /* <17:13> %%ALU-FUNCTION             */
-        uint32_t condition           : 5; /* <22:18> %%ALU-CONDITION            */
-        uint32_t condition_sense     : 1; /* <23>    %%ALU-CONDITION-SENSE      */
-        uint32_t output_condition    : 1; /* <24>    %%ALU-OUTPUT-CONDITION     */
-        uint32_t enable_load_cin     : 1; /* <25>    %%ALU-ENABLE-LOAD-CIN      */
-        uint32_t carry_in            : 1; /* <26>    %%ALU-CARRY-IN             */
-        uint32_t _unused             : 5; /* <31:27>                            */
+        uint32_t byte_r                     : 5; /* <4:0>   %%ALU-BYTE-R                     */
+        uint32_t byte_s                     : 5; /* <9:5>   %%ALU-BYTE-S                     */
+        uint32_t function_bits              : 4; /* <13:10> %%ALU-FUNCTION-BITS              */
+        uint32_t function_class             : 2; /* <15:14> %%ALU-FUNCTION-CLASS             */
+        uint32_t condition                  : 5; /* <20:16> %%ALU-CONDITION                  */
+        uint32_t condition_sense            : 1; /* <21>    %%ALU-CONDITION-SENSE            */
+        uint32_t output_condition           : 1; /* <22>    %%ALU-OUTPUT-CONDITION           */
+        uint32_t enable_condition_exception : 1; /* <23>    %%ALU-ENABLE-CONDITION-EXCEPTION */
+        uint32_t enable_load_cin            : 1; /* <24>    %%ALU-ENABLE-LOAD-CIN            */
+        uint32_t _unused                    : 7; /* <31:25>                                  */
     } bits;
+    struct {
+        uint32_t _low                       : 10;
+        uint32_t function                   : 6; /* <15:10> %%ALU-FUNCTION                   */
+        uint32_t _high                      : 16;
+    } fn_view;
 } IvoryAluControlRegister;
 
 /*
@@ -866,30 +1016,36 @@ typedef enum IvoryInternalRegister {
 
 /*
  * Two-Word Page Hash Table (PHT) Entry (8 words = 4 entries per bucket)
- * Source: genera-original/sys.sct/i-sys/sysdef.lisp:1665-1691
+ * Source: genera-original/sys.sct/i-sys/sysdef.lisp:1312-1344
  */
 typedef struct IvoryPhtEntry {
     union {
-        uint32_t raw; /* PHT0 pointer field (data_type is DTP_FIXNUM) */
+        uint64_t raw; /* 40-bit PHT0 LispWord (%%PHT0-CHAIN is bit <38> / #o46) */
         struct {
-            uint32_t collision_count     : 3;  /* <2:0>  %%PHT0-COLLISION-COUNT     */
-            uint32_t end_collision_chain : 1;  /* <3>    %%PHT0-END-COLLISION-CHAIN */
-            uint32_t age                 : 2;  /* <5:4>  %%PHT0-AGE                 */
-            uint32_t fault_request       : 1;  /* <6>    %%PHT0-FAULT-REQUEST       */
-            uint32_t _unused             : 1;  /* <7>    Unused                     */
-            uint32_t vpn                 : 24; /* <31:8> %%PHT0-VIRTUAL-PAGE-NUMBER */
+            uint64_t age                 : 4;  /* <3:0>   %%PHT0-AGE                 */
+            uint64_t _spare              : 2;  /* <5:4>   Spare                      */
+            uint64_t pending             : 1;  /* <6>     %%PHT0-PENDING             */
+            uint64_t fault_request       : 1;  /* <7>     %%PHT0-FAULT-REQUEST       */
+            uint64_t vpn                 : 24; /* <31:8>  %%PHT0-VPN                 */
+            uint64_t data_type           : 6;  /* <37:32> DTP_FIXNUM (#o10)          */
+            uint64_t end_collision_chain : 1;  /* <38>    %%PHT0-CHAIN               */
+            uint64_t _cdr_hi             : 1;  /* <39>    CDR<1>                     */
+            uint64_t _pad                : 24; /* <63:40> Reserved zero              */
         } bits;
     } pht0;
 
     union {
-        uint32_t raw; /* PHT1 pointer field (data_type is DTP_FIXNUM) */
+        uint64_t raw; /* 40-bit PHT1 LispWord */
         struct {
-            uint32_t ppn                 : 22; /* <21:0>  %%PHT1-PHYSICAL-PAGE-NUMBER */
-            uint32_t ephemeral_reference : 5;  /* <26:22> %%PHT1-EPHEMERAL-REFERENCE  */
-            uint32_t modified            : 1;  /* <27>    %%PHT1-MODIFIED             */
-            uint32_t write_protect       : 1;  /* <28>    %%PHT1-WRITE-PROTECT        */
-            uint32_t transport_trap      : 1;  /* <29>    %%PHT1-TRANSPORT-TRAP       */
-            uint32_t _unused             : 2;  /* <31:30> Unused                      */
+            uint64_t ephemeral_reference : 4;  /* <3:0>   %%PHT1-EPHEMERAL-REFERENCE */
+            uint64_t transport_trap      : 1;  /* <4>     %%PHT1-TRANSPORT-TRAP      */
+            uint64_t cache_inhibit       : 1;  /* <5>     %%PHT1-CACHE-INHIBIT       */
+            uint64_t write_protect       : 1;  /* <6>     %%PHT1-WRITE-PROTECT       */
+            uint64_t modified            : 1;  /* <7>     %%PHT1-MODIFIED            */
+            uint64_t ppn                 : 24; /* <31:8>  %%PHT1-PPN                 */
+            uint64_t data_type           : 6;  /* <37:32> DTP_FIXNUM (#o10)          */
+            uint64_t cdr_code            : 2;  /* <39:38> CDR code                   */
+            uint64_t _pad                : 24; /* <63:40> Reserved zero              */
         } bits;
     } pht1;
 } IvoryPhtEntry;
@@ -900,36 +1056,36 @@ typedef struct IvoryPhtEntry {
  * Hardware BAR Hash Box (`%REGISTER-PHT-HASH-0..3`)
  * Source: I_Machine/I-Machine_Architecture_Specification.pdf pp. 86-87
  * Computes the 26-bit PHT offset (already left-shifted by 3 bits so bits <2:0> = 0)
- * from a 32-bit Virtual Memory Address (VMA).
+ * from a 32-bit Virtual Memory Address (VMA) using grouped bit-runs + SWAR bit-reverse.
+ *
+ * Exact bit equations:
+ *   h<7:3>   = rev(vma<12:8>)  ^ vma<31:27>
+ *   h<8>     = vma<13>         ^ vma<20>
+ *   h<10:9>  = vma<15:14>      ^ {vma<21>, vma<22>}
+ *   h<14:11> = vma<19:16>      ^ rev(vma<26:23>)
+ *   h<19:15> = rev(vma<12:8>)  ^ vma<20:16>
+ *   h<22:20> = vma<15:13>      ^ vma<27:25>
+ *   h<25:23> = vma<23:21>      ^ rev(vma<31:29>)
  */
 static inline uint32_t ivory_pht_hash(uint32_t vma) {
-    #define VBIT(n) (((vma) >> (n)) & 1U)
-    uint32_t h = 0;
-    h |= (VBIT(12) ^ VBIT(27)) << 3;
-    h |= (VBIT(11) ^ VBIT(28)) << 4;
-    h |= (VBIT(10) ^ VBIT(29)) << 5;
-    h |= (VBIT(9)  ^ VBIT(30)) << 6;
-    h |= (VBIT(8)  ^ VBIT(31)) << 7;
-    h |= (VBIT(13) ^ VBIT(20)) << 8;
-    h |= (VBIT(14) ^ VBIT(22)) << 9;
-    h |= (VBIT(15) ^ VBIT(21)) << 10;
-    h |= (VBIT(16) ^ VBIT(26)) << 11;
-    h |= (VBIT(17) ^ VBIT(25)) << 12;
-    h |= (VBIT(18) ^ VBIT(24)) << 13;
-    h |= (VBIT(19) ^ VBIT(23)) << 14;
-    h |= (VBIT(12) ^ VBIT(16)) << 15;
-    h |= (VBIT(11) ^ VBIT(17)) << 16;
-    h |= (VBIT(10) ^ VBIT(18)) << 17;
-    h |= (VBIT(9)  ^ VBIT(19)) << 18;
-    h |= (VBIT(8)  ^ VBIT(20)) << 19;
-    h |= (VBIT(13) ^ VBIT(25)) << 20;
-    h |= (VBIT(14) ^ VBIT(26)) << 21;
-    h |= (VBIT(15) ^ VBIT(27)) << 22;
-    h |= (VBIT(21) ^ VBIT(31)) << 23;
-    h |= (VBIT(22) ^ VBIT(30)) << 24;
-    h |= (VBIT(23) ^ VBIT(29)) << 25;
-    #undef VBIT
-    return h;
+    uint32_t rev = ((vma & UINT32_C(0x55555555)) << 1) | ((vma >> 1) & UINT32_C(0x55555555));
+    rev = ((rev & UINT32_C(0x33333333)) << 2) | ((rev >> 2) & UINT32_C(0x33333333));
+    rev = ((rev & UINT32_C(0x0F0F0F0F)) << 4) | ((rev >> 4) & UINT32_C(0x0F0F0F0F));
+    rev = ((rev & UINT32_C(0x00FF00FF)) << 8) | ((rev >> 8) & UINT32_C(0x00FF00FF));
+    rev = (rev << 16) | (rev >> 16);
+
+    uint32_t rev_lo5 = (rev >> 16) & UINT32_C(0x000000F8);
+    return ((vma >> 24) & UINT32_C(0x000000F8)) ^
+           ((vma >>  5) & UINT32_C(0x00707F00)) ^
+           ((vma >>  1) & UINT32_C(0x000F8000)) ^
+           ((vma <<  7) & UINT32_C(0x00700000)) ^
+           ((vma <<  2) & UINT32_C(0x03800000)) ^
+           ((vma >> 12) & UINT32_C(0x00000100)) ^
+           rev_lo5                              ^
+           (rev_lo5 << 12)                      ^
+           (rev         & UINT32_C(0x00000600)) ^
+           ((rev <<  6) & UINT32_C(0x00007800)) ^
+           ((rev << 23) & UINT32_C(0x03800000));
 }
 
 static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
@@ -943,64 +1099,99 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
  *            genera-original/sys.sct/i-sys/{merlin-scsi-hardware.lisp, ...}  *
  * ========================================================================== */
 
-/* Physical Boot ROM & Reset Vector (Zone 31 / 27-bit Physical Bus) */
-#define IVORY_BOOT_PROM_BASE_PMA         UINT32_C(0x07F80000) /* #o777400000 (64 KW) */
-#define IVORY_BOOT_PROM_END_PMA          UINT32_C(0x07F9FFFF) /* #o777577777         */
-#define IVORY_RESET_VECTOR_PMA           UINT32_C(0x07F80040) /* #o777400100 (Even)  */
-#define IVORY_IBUS_IO_BASE_PMA           UINT32_C(0x07FA0000) /* #o777600000 (64 KW) */
-#define IVORY_FEP_COMM_AREA_PMA          UINT32_C(0x00041200) /* #o001011000         */
-#define IVORY_TRAP_VECTOR_BASE_PMA       UINT32_C(0xF8040000) /* #o37001000000       */
+/* Physical Boot ROM, Boot Comm Area & Wired Low Memory (Zone 31 / 27-bit Bus) */
+#define IVORY_BOOT_PROM_BASE_PMA         UINT32_C(0x07FE0000) /* #o777400000 (64 KW) */
+#define IVORY_BOOT_PROM_END_PMA          UINT32_C(0x07FEFFFF) /* #o777577777         */
+#define IVORY_RESET_VECTOR_PMA           UINT32_C(0x07FE0040) /* #o777400100 (Even)  */
+#define IVORY_BOOT_COMM_AREA_PMA         UINT32_C(0x07FE0000) /* #o37777400000 & 27b */
+#define IVORY_BOOT_COMM_AREA_VMA         UINT32_C(0xFFFE0000) /* #o37777400000       */
+#define IVORY_BOOT_COMM_AREA_WORDS       64U                  /* 64-word wired block */
+#define IVORY_BOOT_SPY_HALT_OFFSET       UINT32_C(0x10)       /* 0xFFFE0010..0xFFFE0012 */
+#define IVORY_BOOT_SPY_HALT_WORDS        3U                   /* +0 Shutdown, +2 Fatal  */
+#define IVORY_BOOT_SPY_HALT_VMA          (IVORY_BOOT_COMM_AREA_VMA + IVORY_BOOT_SPY_HALT_OFFSET)
+#define IVORY_TRAP_VECTOR_BASE_PMA       UINT32_C(0x00040000) /* #o001000000         */
+#define IVORY_TRAP_VECTOR_BASE_VMA       UINT32_C(0xF8040000) /* #o37001000000       */
+#define IVORY_FEP_COMM_AREA_PMA          UINT32_C(0x00041000) /* #o001010000         */
+#define IVORY_SYSCOM_AREA_PMA            UINT32_C(0x00041100) /* #o001010400         */
+#define IVORY_NIL_PMA                    UINT32_C(0x00041200) /* #o001011000         */
+#define IVORY_T_PMA                      UINT32_C(0x00041208) /* #o001011010         */
 
-/* Standard XL1200 / UX1200S Main RAM Limit before 0x00880000 Framebuffer */
+/* Standard XL1200 / UX1200S Main RAM Limit */
 #define IVORY_MERLIN_MAX_CONTIG_RAM_WORDS UINT32_C(0x00800000) /* 8 MegaWords        */
 
 /*
- * Merlin-II On-Board Register Physical Addresses (I-Bus / C-Bus)
- * Source: genera-original/sys.sct/i-sys/io-register-definitions.lisp:15-343
+ * Merlin-II Mother-Board & I/O Board 0 Physical Memory Addresses (DTP-PHYSICAL-ADDRESS)
+ * Ground truth: genera-original/sys.sct/i-sys/{io-register-definitions.lisp,
+ *               console.lisp, wired-screen.lisp, merlin-scsi-hardware.lisp,
+ *               vme-defs.lisp, i-clocks.lisp}, serial/channel-defs.lisp
  */
-#define MERLIN_IBUS_PROCESSOR_CONFIG_REG  UINT32_C(0xFFFE0000) /* #o37777400000      */
-#define MERLIN_IBUS_PROCESSOR_CONTROL_REG UINT32_C(0xFFFE0001) /* #o37777400001      */
-#define MERLIN_IBUS_MEMORY_CONTROL_REG    UINT32_C(0xFFFE0002) /* #o37777400002      */
-#define MERLIN_IBUS_CONSOLE_SHAPE_REG     UINT32_C(0xFFFF0120) /* #o37777600440      */
+#define MERLIN_TIMER_BASE_PMA            UINT32_C(0x08000000) /* 16 words            */
+#define MERLIN_NVRAM_BASE_PMA            UINT32_C(0x09000000) /* #o01100000000 (2KB) */
+#define MERLIN_NVRAM_TOD_CONTROL_PMA     UINT32_C(0x090007F8) /* #o01100003770       */
+#define MERLIN_NVRAM_TOD_SECONDS_PMA     UINT32_C(0x090007F9)
+#define MERLIN_NVRAM_TOD_MINUTES_PMA     UINT32_C(0x090007FA)
+#define MERLIN_NVRAM_TOD_HOURS_PMA       UINT32_C(0x090007FB)
+#define MERLIN_NVRAM_TOD_DAY_PMA         UINT32_C(0x090007FC)
+#define MERLIN_NVRAM_TOD_DATE_PMA        UINT32_C(0x090007FD)
+#define MERLIN_NVRAM_TOD_MONTH_PMA       UINT32_C(0x090007FE)
+#define MERLIN_NVRAM_TOD_YEAR_PMA        UINT32_C(0x090007FF)
 
-#define MERLIN_CBUS_BASE_PMA              UINT32_C(0x0A000000)
-#define MERLIN_CBUS_INTERVAL_TIMER_COUNT  UINT32_C(0x0A000001)
-#define MERLIN_CBUS_INTERVAL_TIMER_CTRL   UINT32_C(0x0A000002)
-#define MERLIN_CBUS_AUDIO_REGISTER        UINT32_C(0x0A000003) /* Bit 0: speaker     */
-#define MERLIN_CBUS_BBUS_TO_CBUS_WRITE    UINT32_C(0x0A000004)
-#define MERLIN_CBUS_BBUS_TO_CBUS_READ     UINT32_C(0x0A000005)
-#define MERLIN_CBUS_CBUS_TO_BBUS_WRITE    UINT32_C(0x0A000006)
-#define MERLIN_CBUS_CBUS_TO_BBUS_READ     UINT32_C(0x0A000007)
-#define MERLIN_CBUS_VME_TIMEOUT_REG       UINT32_C(0x0A000008)
-#define MERLIN_CBUS_VME_INT_REQ_AND_VEC   UINT32_C(0x0A000009)
-#define MERLIN_CBUS_VME_OWNERSHIP_REG     UINT32_C(0x0A00000A)
-#define MERLIN_CBUS_BBUS_LOCK_REG         UINT32_C(0x0A00000B)
-#define MERLIN_CBUS_INTERRUPT_CTRL_REG    UINT32_C(0x0A00000C)
-#define MERLIN_CBUS_HOST_ITIMER_RETURN    UINT32_C(0x0A00000D)
-#define MERLIN_CBUS_HOST_CLEAR_INTR       UINT32_C(0x0A00000E)
-#define MERLIN_CBUS_HOST_ASSERT_INTR      UINT32_C(0x0A00000F)
+#define MERLIN_LEDS_PMA                  UINT32_C(0x0A000000) /* #o01200000000       */
+/* Merlin-II On-Board Memory Cache Control Register (sysdef.lisp:2147-2163) */
+#define MERLIN_CACHE_CTRL_PMA            UINT32_C(0x0A000004) /* #o01200000004       */
+#define MERLIN_CACHE_MODE_MASK           UINT32_C(0x03)
+#define MERLIN_CACHE_MODE_RESERVED       0U
+#define MERLIN_CACHE_MODE_INST_ENABLED   1U
+#define MERLIN_CACHE_MODE_ENABLED        2U
+#define MERLIN_CACHE_MODE_DISABLED       3U
+#define MERLIN_CACHE_DIAG_MODE_BIT       UINT32_C(0x04)
+#define MERLIN_CACHE_CLEAR_TAGS_BIT      UINT32_C(0x08)
+
+#define MERLIN_VME_TIMEOUT_PMA           UINT32_C(0x0A000008)
+#define MERLIN_IRQ_REG_PMA               UINT32_C(0x0A00000C) /* %merlin-ii-interrupt*/
+
+/* Merlin I/O Board 0 (64 KW DMA SRAM + SCN68562 DUSCC + 8237 DMAC + WD33C93 + VRAM) */
+#define MERLIN_IO_BOARD0_BASE_PMA        UINT32_C(0x40000000) /* #o10000000000       */
+#define MERLIN_IO_SRAM_WORDS             UINT32_C(0x00010000) /* 64 KWords           */
+#define MERLIN_SERIAL_DMA_BUF_BASE_PMA   UINT32_C(0x40004200) /* + #o41000           */
+#define MERLIN_SERIAL_DMA_BUF_WORDS      UINT32_C(0x00000E00) /* #o7000 words        */
+#define MERLIN_SCSI_IO_BUF_BASE_PMA      UINT32_C(0x40005000) /* + #o50000           */
+#define MERLIN_SCSI_IO_BUF_WORDS         UINT32_C(0x00002000) /* #o20000 words       */
+
+#define MERLIN_ESDI_CABLE_STATUS_PMA     UINT32_C(0x44014000)
+#define MERLIN_SERIAL_CTRL_PMA           UINT32_C(0x44014800) /* #o10400244000       */
+#define MERLIN_SCSI_CTRL_PMA             UINT32_C(0x44015000) /* #o10400250000       */
+#define MERLIN_IO0_ID_ROM_BASE_PMA       UINT32_C(0x44016000) /* Primary I/O 0 IDROM */
+#define MERLIN_IO0_ID_ROM_SIZE           32U                  /* 32-byte ID ROM      */
+#define MERLIN_DUSCC_WRITE_PMA           UINT32_C(0x44017000) /* #o10400270000       */
+#define MERLIN_DUSCC_READ_PMA            UINT32_C(0x44017100) /* #o10400270400       */
+#define MERLIN_DMAC_WRITE_PMA            UINT32_C(0x44017200) /* #o10400271000       */
+#define MERLIN_DMAC_READ_PMA             UINT32_C(0x44017300) /* #o10400271400       */
+#define MERLIN_SCSI_POLL_WRITE_PMA       UINT32_C(0x44017800) /* #o10400274000       */
+#define MERLIN_SCSI_POLL_READ_PMA        UINT32_C(0x44017900) /* #o10400274400       */
+#define MERLIN_SCSI_START_WRAP_PMA       UINT32_C(0x4401A000) /* #o10400320000       */
+#define MERLIN_SCSI_OVERRUN_PMA          UINT32_C(0x4401A800) /* #o10400324000       */
+#define MERLIN_SCSI_TRIGGER_PMA          UINT32_C(0x4401B000) /* #o10400330000       */
+#define MERLIN_SCSI_DMA_COUNTER_PMA      UINT32_C(0x4401B800) /* #o10400334000       */
+#define MERLIN_ESDI_DP8466_BASE_PMA      UINT32_C(0x44020000) /* DP8466 ESDI ctrl    */
+#define MERLIN_ESDI_DP8466_REGS          UINT32_C(0x40)
+#define MERLIN_VIDEO_VPOS_PMA            UINT32_C(0x44024000) /* #o10400440000       */
+#define MERLIN_VIDEO_CTRL_PMA            UINT32_C(0x4402C000) /* #o10400540000       */
+#define ETH_82586_CTRL_INHIBIT_RESET     UINT32_C(0x80)       /* <7>: 0=reset, 1=run */
+#define ETH_82586_CTRL_CA                UINT32_C(0x40)       /* <6>: 1->0 CA pulse  */
+#define ETH_82586_CTRL_INHIBIT_LOOPBACK  UINT32_C(0x20)       /* <5>: 0=ext loopback */
+#define MERLIN_VIDEO_8158_DATA_PMA       UINT32_C(0x4402D000) /* #o10400550000       */
+#define MERLIN_VIDEO_8158_CTRL_PMA       UINT32_C(0x4402D001) /* #o10400550001       */
+#define MERLIN_VRAM_BASE_PMA             UINT32_C(0x48000000) /* 512 KW monochrome   */
+
+/* Merlin I/O Board 1 (unpopulated -> bus fault) & VME / VIC068 */
+#define MERLIN_IO_BOARD1_BASE_PMA        UINT32_C(0x50000000)
+#define MERLIN_VIC068_BASE_PMA           UINT32_C(0x88000000)
+#define MERLIN_VME_CTL0_BASE_PMA         UINT32_C(0x80000000) /* 0x80000000..0x8000000F */
+#define MERLIN_VME_CTL1_BASE_PMA         UINT32_C(0x8FF80000) /* 0x8FF80000..0x8FF8000F */
 
 /*
- * XL1200 On-Board Peripheral Physical Addresses
- */
-#define XL1200_CONSOLE_VRAM_BASE_PMA      UINT32_C(0x00880000) /* #o0042000000       */
-#define XL1200_AIC6250_SCSI_ADDR_PORT     UINT32_C(0x09000000)
-#define XL1200_AIC6250_SCSI_REG_PORT      UINT32_C(0x09000001)
-#define XL1200_WD33C93A_SCSI_ADDR_PORT    UINT32_C(0x0B000000)
-#define XL1200_WD33C93A_SCSI_DATA_PORT    UINT32_C(0x0B000001)
-#define XL1200_MK48T02_NVRAM_BASE_PMA     UINT32_C(0x0E000000) /* 2048 bytes (1 word/b) */
-#define XL1200_MK48T02_TOD_CONTROL_PMA    UINT32_C(0x0E0007F8)
-#define XL1200_MK48T02_TOD_SECONDS_PMA    UINT32_C(0x0E0007F9)
-#define XL1200_MK48T02_TOD_MINUTES_PMA    UINT32_C(0x0E0007FA)
-#define XL1200_MK48T02_TOD_HOURS_PMA      UINT32_C(0x0E0007FB)
-#define XL1200_MK48T02_TOD_DAY_PMA        UINT32_C(0x0E0007FC)
-#define XL1200_MK48T02_TOD_DATE_PMA       UINT32_C(0x0E0007FD)
-#define XL1200_MK48T02_TOD_MONTH_PMA      UINT32_C(0x0E0007FE)
-#define XL1200_MK48T02_TOD_YEAR_PMA       UINT32_C(0x0E0007FF)
-#define XL1200_82586_CHANNEL_ATTENTION    UINT32_C(0x0F000000)
-
-/*
- * Merlin-II Processor Configuration Register (#xFFFE0000)
+ * Merlin-II Processor Configuration Register (software/diagnostic view)
  * Source: io-register-definitions.lisp:18-45
  */
 typedef union MerlinProcessorConfigReg {
@@ -1009,7 +1200,7 @@ typedef union MerlinProcessorConfigReg {
         uint32_t _unused0             : 4;  /* <3:0>                             */
         uint32_t board_eco_jumper     : 4;  /* <7:4>  %%PROCESSOR-CONFIG-ECO     */
         uint32_t board_revision       : 4;  /* <11:8> %%PROCESSOR-CONFIG-REV     */
-        uint32_t clock_Period_code    : 4;  /* <15:12>                           */
+        uint32_t clock_period_code    : 4;  /* <15:12>                           */
         uint32_t console_present_l    : 1;  /* <16>   0 = Monochrome console present */
         uint32_t vme_syscon           : 1;  /* <17>   1 = VME system controller  */
         uint32_t _unused1             : 14; /* <31:18>                           */
@@ -1017,7 +1208,7 @@ typedef union MerlinProcessorConfigReg {
 } MerlinProcessorConfigReg;
 
 /*
- * Merlin-II Processor Control Register (#xFFFE0001)
+ * Merlin-II Processor Control Register
  * Source: io-register-definitions.lisp:47-105
  */
 typedef union MerlinProcessorControlReg {
@@ -1027,7 +1218,7 @@ typedef union MerlinProcessorControlReg {
         uint32_t ivory_reset          : 1;  /* <1>    Assert Ivory reset         */
         uint32_t cbus_reset           : 1;  /* <2>    Reset C-Bus devices        */
         uint32_t vme_sysreset         : 1;  /* <3>    Assert VME SYSRESET*       */
-        uint32_t bus_Lock             : 1;  /* <4>    Lock B-Bus/VME             */
+        uint32_t bus_lock             : 1;  /* <4>    Lock B-Bus/VME             */
         uint32_t step_clock           : 1;  /* <5>    Single-step Ivory clock    */
         uint32_t quad_latch_select    : 2;  /* <7:6>  4-word block word select   */
         uint32_t run_light            : 1;  /* <8>    Front-panel / board LED    */
@@ -1039,40 +1230,33 @@ typedef union MerlinProcessorControlReg {
 } MerlinProcessorControlReg;
 
 /*
- * Merlin-II Interrupt Control & Status Register (#x0A00000C)
- * Source: io-register-definitions.lisp:187-284
+ * Merlin-II Interrupt Status Register (MERLIN_IRQ_REG_PMA = #x0A00000C)
+ * Source: genera-original/sys.sct/i-sys/io-register-definitions.lisp:92-112
  */
 typedef union MerlinInterruptControlReg {
     uint32_t raw;
     struct {
-        uint32_t enable_all           : 1; /* <0>  Master interrupt enable       */
-        uint32_t enable_serial        : 1; /* <1>  Enable serial/console DMA irq */
-        uint32_t enable_scsi          : 1; /* <2>  Enable WD33C93/AIC6250 irq    */
-        uint32_t enable_ethernet      : 1; /* <3>  Enable Intel 82586 irq        */
-        uint32_t enable_vme_1         : 1; /* <4>  Enable VME IRQ1               */
-        uint32_t enable_vme_2         : 1; /* <5>  Enable VME IRQ2               */
-        uint32_t enable_vme_3         : 1; /* <6>  Enable VME IRQ3               */
-        uint32_t enable_vme_4         : 1; /* <7>  Enable VME IRQ4               */
-        uint32_t enable_vme_5         : 1; /* <8>  Enable VME IRQ5               */
-        uint32_t enable_vme_6         : 1; /* <9>  Enable VME IRQ6               */
-        uint32_t enable_vme_7         : 1; /* <10> Enable VME IRQ7               */
-        uint32_t enable_itimer        : 1; /* <11> Enable interval timer irq     */
-        uint32_t enable_host          : 1; /* <12> Enable VME host interrupt     */
-        uint32_t _unused              : 3; /* <15:13>                            */
-        uint32_t pending_any          : 1; /* <16> Any interrupt pending (RO)    */
-        uint32_t pending_serial       : 1; /* <17> Serial/console irq pending    */
-        uint32_t pending_scsi         : 1; /* <18> On-board SCSI irq pending     */
-        uint32_t pending_ethernet     : 1; /* <19> On-board Ethernet irq pending */
-        uint32_t pending_vme_1        : 1; /* <20> VME IRQ1 pending              */
-        uint32_t pending_vme_2        : 1; /* <21> VME IRQ2 pending              */
-        uint32_t pending_vme_3        : 1; /* <22> VME IRQ3 pending              */
-        uint32_t pending_vme_4        : 1; /* <23> VME IRQ4 pending              */
-        uint32_t pending_vme_5        : 1; /* <24> VME IRQ5 pending              */
-        uint32_t pending_vme_6        : 1; /* <25> VME IRQ6 pending              */
-        uint32_t pending_vme_7        : 1; /* <26> VME IRQ7 pending              */
-        uint32_t pending_itimer       : 1; /* <27> Interval timer irq pending    */
-        uint32_t pending_host         : 1; /* <28> Host door-bell irq pending    */
-        uint32_t _unused2             : 3; /* <31:29>                            */
+        uint32_t timer0               : 1;  /* <0>     Timer0 interrupt           */
+        uint32_t timer1_2             : 1;  /* <1>     Timer1&2 interrupt         */
+        uint32_t vme_lp               : 1;  /* <2>     VME low-priority (MII)     */
+        uint32_t vme_hp               : 1;  /* <3>     VME high-priority (MII)    */
+        uint32_t vme_bus              : 1;  /* <4>     VME bus interrupt (MI)     */
+        uint32_t vme_slave_trigger    : 1;  /* <5>     VME slave trigger (MI)     */
+        uint32_t vme_bus_error        : 1;  /* <6>     VME bus error (MI)         */
+        uint32_t _spare0              : 1;  /* <7>     Spare                      */
+        uint32_t scsi_controller      : 1;  /* <8>     SCSI controller            */
+        uint32_t scsi_trigger         : 1;  /* <9>     SCSI trigger               */
+        uint32_t scsi_overrun         : 1;  /* <10>    SCSI overrun               */
+        uint32_t scsi_reset           : 1;  /* <11>    SCSI reset                 */
+        uint32_t esdi_controller      : 1;  /* <12>    ESDI controller            */
+        uint32_t esdi_trigger         : 1;  /* <13>    ESDI trigger               */
+        uint32_t esdi_overrun         : 1;  /* <14>    ESDI overrun               */
+        uint32_t esdi_cable           : 1;  /* <15>    ESDI cable                 */
+        uint32_t serial_scc           : 1;  /* <16>    Serial SCN68562 controller */
+        uint32_t serial_dmac          : 1;  /* <17>    Serial 8237 DMA            */
+        uint32_t net_controller       : 1;  /* <18>    Ethernet controller        */
+        uint32_t _spare1              : 1;  /* <19>    Spare                      */
+        uint32_t board1_irqs          : 12; /* <31:20> Same as <8:19> for IO bd 1 */
     } bits;
 } MerlinInterruptControlReg;
 
@@ -1278,7 +1462,7 @@ typedef struct EmbColdLoadChannel {
 _Static_assert(sizeof(IvoryWord) == 8, "IvoryWord union must be 8 bytes");
 _Static_assert(sizeof(IvoryHalfwordInstr) == 4, "IvoryHalfwordInstr must be 4 bytes");
 _Static_assert(sizeof(IvoryControlRegister) == 4, "IvoryControlRegister must be 4 bytes");
-_Static_assert(sizeof(IvoryPhtEntry) == 8, "IvoryPhtEntry must be 8 bytes (2 words)");
+_Static_assert(sizeof(IvoryPhtEntry) == 16, "IvoryPhtEntry must be 16 bytes (2 LispWords)");
 _Static_assert(sizeof(EmbCommArea) == 51 * 4, "EmbCommArea must be 51 32-bit words");
 _Static_assert(offsetof(EmbCommArea, enable_guest_to_host_signals) == 0x32 * 4,
                "EmbCommArea.enable_guest_to_host_signals must be at word offset 0x32");

@@ -1,6 +1,9 @@
 # XL1200 Emulator Handoff Plan: Portable Host I/O, MinGW-w64 + Wine CI, `s7` Config/Scripting & `microui` Workbench
 
-> **Handoff Status**: Approved technical specification ready for phased implementation (`Phase 1` -> `Phase 2` -> `Phase 3` -> `Phase 4`).  
+> [!NOTE] Status: Implemented
+> All four phases of this specification have been implemented in `emu/` and verified across native Linux, MinGW-w64 cross-builds, Wine 11 CI, and Nix packages. For live user and contributor documentation, see [docs/emulator/README.md](emulator/README.md) and [docs/emulator/gui-scripting-and-debug.md](emulator/gui-scripting-and-debug.md).
+
+> **Historical Specification**: Approved technical specification that guided phased implementation (`Phase 1` -> `Phase 2` -> `Phase 3` -> `Phase 4`).  
 > **Companion Specification**: Coordinates directly with [cpu-acceleration-plan.md](cpu-acceleration-plan.md), [genera-8.3-cdrom-install.md](genera-8.3-cdrom-install.md), [emu/AGENTS.md](../emu/AGENTS.md), and [AGENTS.md](../AGENTS.md).
 
 ---
@@ -104,7 +107,7 @@ To ensure zero merge conflicts regardless of execution order between this plan a
         bool     update_rtc_offset;
     } MerlinIdentityConfig;
     ```
-  - **Reset-Safety Fix in [`mem.c:405-419`](../emu/src/mem.c#L405-L419)**: `ivory_boot_comm_init_xl1200(IvoryMem *mem)` is called during `ivory_mem_reset()` and `debug_ctl_power_reset()`. Update it to read `serial = (mem->board && (mem->board->main_id_flags & 1U)) ? mem->board->main_serial : 1200U` and `mfg = (mem->board && (mem->board->main_id_flags & 1U)) ? mem->board->main_mfg_days : 3650U`, writing bytes `0..5` as `DTP_FIXNUM` byte words into **both** `mem->boot_comm[0x20..0x25]` (`#o777400040`) and fallback `mem->boot_comm[0x30..0x35]` (`#o777400060`) per [`configuration.lisp:107-123, 400-414`](../genera-original/sys.sct/i-sys/configuration.lisp#L107-L123).
+  - **Reset-Safety Fix in [`mem.c:405-419`](../emu/src/mem.c#L405-L419)**: `ivory_boot_comm_init_xl1200(IvoryMem *mem)` is called during `ivory_mem_reset()` and `debug_ctl_power_reset()`. Update it to read `serial = (mem->board && (mem->board->main_id_flags & 1U)) ? mem->board->main_serial : 1200U` and `mfg = (mem->board && (mem->board->main_id_flags & 1U)) ? mem->board->main_mfg_days : 3650U`, writing bytes `0..5` as `DTP_FIXNUM` byte words into **both** `mem->boot_comm[0x20..0x25]` (`#o777400040`) and fallback `mem->boot_comm[0x30..0x35]` (`#o777400060`) per local `genera-original/sys.sct/i-sys/configuration.lisp:107-123, 400-414`.
 - **PE/COFF Export Macro in [`ivory_core_api.h`](../emu/include/ivory_core_api.h)**:
   ```c
   #if defined(_WIN32)

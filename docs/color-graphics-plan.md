@@ -1,8 +1,9 @@
 # Color Graphics Implementation Plan: VMEbus, Univision UDC-3400 & Symbolics FrameThrower
 
-**Status:** Proposed  
+> **Status: Future / Proposed Design Plan** — Not yet implemented. See [`docs/emulator/README.md`](emulator/README.md) and [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the currently implemented C11 XL1200 emulator.
+
 **Target Emulator:** Clean-room C11 XL1200 Emulator (`emu/`)  
-**Clean-Room Sources:** `genera-original/sys.sct/{i-sys,color,ifep}/`, `docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`
+**Clean-Room Sources (local-only developer assets):** `genera-original/sys.sct/{i-sys,color,ifep}/`, [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](hardware-reference/04-merlin-ii-core-and-vmebus.md)
 
 ---
 
@@ -125,11 +126,11 @@ Add clean, opaque VME/color hooks to [`emu/include/ivory_core_api.h`](../emu/inc
 
 ## 5. Phase 3: Univision UDC-3400 VMEbus Color Board
 
-**Primary Sources:**
-- [`genera-original/sys.sct/color/univision.lisp.~249~`](../genera-original/sys.sct/color/univision.lisp.~249~)
-- [`genera-original/sys.sct/color/univision-82786.lisp.~194~`](../genera-original/sys.sct/color/univision-82786.lisp.~194~)
-- [`genera-original/sys.sct/color/vme-color.lisp.~130~`](../genera-original/sys.sct/color/vme-color.lisp.~130~)
-- [`genera-original/sys.sct/i-sys/console.lisp`](../genera-original/sys.sct/i-sys/console.lisp#L449-L558)
+**Primary Sources (local-only Genera 8.3 tree):**
+- `genera-original/sys.sct/color/univision.lisp.~249~`
+- `genera-original/sys.sct/color/univision-82786.lisp.~194~`
+- `genera-original/sys.sct/color/vme-color.lisp.~130~`
+- `genera-original/sys.sct/i-sys/console.lisp` (lines 449–558)
 
 ### 5.1 New Module: `emu/src/vme_univision.c`
 
@@ -178,12 +179,12 @@ Implement a synchronous step/drain interpreter for the Intel 82786 GP opcodes in
 
 ## 6. Phase 4: Symbolics FrameThrower (Photon + AVP)
 
-**Primary Sources:**
-- [`genera-original/sys.sct/i-sys/console.lisp`](../genera-original/sys.sct/i-sys/console.lisp#L564-L720) (`framethrower-ccu-console`)
-- [`genera-original/sys.sct/color/photon.lisp.~119~`](../genera-original/sys.sct/color/photon.lisp.~119~) (`photon-fb-mixin`)
-- [`genera-original/sys.sct/ifep/i328-framethrower.sync.~1~`](../genera-original/sys.sct/ifep/i328-framethrower.sync.~1~)
-- [`genera-original/sys.sct/color/framethrower/sync/*.lisp*`](../genera-original/sys.sct/color/framethrower/sync)
-- Compiled `.ibin` drivers in [`genera-original/sys.sct/color/framethrower/`](../genera-original/sys.sct/color/framethrower) (`probe.ibin`, `hardware-definitions.ibin`, `photon-hardware.ibin`, `photon-operations.ibin`, `avp-hardware.ibin`, `video.ibin`, `command-queue.ibin`, `initialization.ibin`) — to be disassembled cleanly with the workspace's own `ivory-disasm` crate before coding.
+**Primary Sources (local-only Genera 8.3 tree):**
+- `genera-original/sys.sct/i-sys/console.lisp` (lines 564–720, `framethrower-ccu-console`)
+- `genera-original/sys.sct/color/photon.lisp.~119~` (`photon-fb-mixin`)
+- `genera-original/sys.sct/ifep/i328-framethrower.sync.~1~`
+- `genera-original/sys.sct/color/framethrower/sync/*.lisp*`
+- Compiled `.ibin` drivers in `genera-original/sys.sct/color/framethrower/` (`probe.ibin`, `hardware-definitions.ibin`, `photon-hardware.ibin`, `photon-operations.ibin`, `avp-hardware.ibin`, `video.ibin`, `command-queue.ibin`, `initialization.ibin`) — to be disassembled cleanly via Genera's own `disassemble` or native `emu/` inspection tooling before coding.
 
 ### 6.1 Architectural Analysis & Risk Mitigation
 FrameThrower is a multi-board VMEbus graphics system (1–4 **Photon** framebuffer/ALU boards + 1 **AVP** video processor board):
@@ -193,7 +194,7 @@ FrameThrower is a multi-board VMEbus graphics system (1–4 **Photon** framebuff
 Because `microload-74.ibin` is undocumented proprietary microcode for custom Symbolics ASICs, **full low-level emulation (LLE) of the ASQ microengine is high-risk and unnecessary for initial color bring-up**. Instead, implement FrameThrower in **three incremental milestones**:
 
 ### 6.2 Milestone 4a: Static Disassembly & Direct Console Bring-Up (`framethrower-ccu-console`)
-1. **Reverse-engineer register map from Genera `.ibin`s** (one-time research step using `ivory-disasm`):
+1. **Reverse-engineer register map from Genera `.ibin`s** (one-time research step using Genera's disassembler or `emu/` inspection tooling):
    - Extract exact VME base addresses, ID PROM layout, and `PROBE-SYSTEM-SLOTS` signature from `probe.ibin`, `hardware-definitions.ibin`, `photon-hardware.ibin`, and `avp-hardware.ibin`.
    - Document the resulting register map in `docs/hardware-reference/07-vme-color-graphics.md`.
 2. **Implement `emu/src/vme_framethrower.c` (Base Layer)**:

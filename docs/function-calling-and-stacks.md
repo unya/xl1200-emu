@@ -2,10 +2,10 @@
 
 This document provides a comprehensive technical specification of function calling conventions, stack architecture, dynamic variable binding, Flavors message dispatch, and stack group switching on the Symbolics Ivory processor (I-Machine).
 
-It is derived from Chapter 4 of the *I-Machine Architecture Specification*, `I_Machine/Function_Calling_Message_Passing_Stack_Group_Switching.pdf`, and cross-referenced with canonical Genera 8.3 sources:
-- [`genera-original/sys.sct/i-sys/sysdef.lisp`](../genera-original/sys.sct/i-sys/sysdef.lisp) (stack frame descriptors, control register fields, catch blocks, stack groups)
-- [`genera-original/sys.sct/sys/istack.lisp`](../genera-original/sys.sct/sys/istack.lisp) (stack frame manipulation, unwind-protect, multiple-value handling)
-- [`genera-original/sys.sct/i-compiler/i-back-end.lisp`](../genera-original/sys.sct/i-compiler/i-back-end.lisp) (compiler calling sequences, frame layout, and entry protocols)
+It is derived from Chapter 4 of the *I-Machine Architecture Specification*, `I_Machine/Function_Calling_Message_Passing_Stack_Group_Switching.pdf`, and cross-referenced with canonical Genera 8.3 sources (local-only when present):
+- `genera-original/sys.sct/i-sys/sysdef.lisp` (stack frame descriptors, control register fields, catch blocks, stack groups)
+- `genera-original/sys.sct/sys/istack.lisp` (stack frame manipulation, unwind-protect, multiple-value handling)
+- `genera-original/sys.sct/i-compiler/i-back-end.lisp` (compiler calling sequences, frame layout, and entry protocols)
 
 ---
 
@@ -91,8 +91,8 @@ If a function requires more than 119 arguments and locals, the compiler partitio
 ### 3.2 Callee Entry Instructions
 
 Every compiled function begins with an **Entry Instruction**:
-- **`EntryRestNotAccepted` (`0o0173`)**: Function accepts only fixed positional (required + optional) arguments.
-- **`EntryRestAccepted` (`0o0172`)**: Function accepts an arbitrary number of trailing arguments via `&rest`.
+- **`EntryRestNotAccepted` (`0o0177`)**: Function accepts only fixed positional (required + optional) arguments.
+- **`EntryRestAccepted` (`0o0176`)**: Function accepts an arbitrary number of trailing arguments via `&rest`.
 
 The entry instruction specifies:
 - `MinArgs` (bits `<7:0>`): Number of required arguments (biased by +2).
@@ -172,8 +172,8 @@ When a function returns:
 Object-oriented programming in Symbolics Genera is built on **Flavors**. Ivory provides specialized hardware instructions to accelerate message sending:
 
 ### 6.1 Dispatch Instructions
-- **`GenericDispatch` (`0o0229`)**: Dispatches a call to a generic function based on the argument data types.
-- **`MessageDispatch` (`0o0230`)**: Sends a message to an instance object.
+- **`GenericDispatch` (`0o0052`)**: Dispatches a call to a generic function based on the argument data types.
+- **`MessageDispatch` (`0o0053`)**: Sends a message to an instance object.
 
 ### 6.2 Method Lookup Mechanism
 1. **Instance Header**: The first word of an instance points to its **Flavor** descriptor.
@@ -183,7 +183,7 @@ Object-oriented programming in Symbolics Genera is built on **Flavors**. Ivory p
    - If found, the entry points directly to the compiled method function.
    - If not found or if the target is not an instance, the CPU traps to `GenericDispatchTrap` (`0o5114`) or `MessageDispatchTrap` (`0o5116`).
 3. **Instance Variable Mapping**:
-   - Instance variables are accessed via `PushInstanceVar` (`0o0110`), `PopInstanceVar` (`0o0220`), and `MovemInstanceVar` (`0o0221`), indexing directly into the instance's storage vector.
+   - Instance variables are accessed via `PushInstanceVar` (`0o0110`), `PopInstanceVar` (`0o0320`), and `MovemInstanceVar` (`0o0321`), indexing directly into the instance's storage vector.
 
 ---
 

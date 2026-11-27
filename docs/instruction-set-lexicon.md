@@ -1,6 +1,6 @@
 # Symbolics Ivory Macroinstruction Set Lexicon
 
-This document provides a comprehensive technical lexicon of the instruction set architecture for the Symbolics Ivory processor (I-Machine). It is derived from the *I-Machine Architecture Specification* (Chapter 3 and Appendix F), cross-referenced with canonical Genera 8.3 compiler sources ([`genera-original/sys.sct/i-sys/opdef.lisp`](../genera-original/sys.sct/i-sys/opdef.lisp) and [`genera-original/sys.sct/i-compiler/disassemble.lisp`](../genera-original/sys.sct/i-compiler/disassemble.lisp)), the instruction database in [`genera-original/sys.sct/i-compiler/i-instruction-set.lisp`](../genera-original/sys.sct/i-compiler/i-instruction-set.lisp), and native Rust emulator crates (`crates/ivory-core`, `crates/ivory-disasm`, and `crates/xl1200-emu`).
+This document provides a comprehensive technical lexicon of the instruction set architecture for the Symbolics Ivory processor (I-Machine). It is derived from the *I-Machine Architecture Specification* (Chapter 3 and Appendix F), cross-referenced with canonical Genera 8.3 compiler sources (`genera-original/sys.sct/i-sys/opdef.lisp`, `genera-original/sys.sct/i-compiler/disassemble.lisp`, and `genera-original/sys.sct/i-compiler/i-instruction-set.lisp`, local-only when present), and the clean-room C11 emulator ([emu/include/ivory_hw.h](../emu/include/ivory_hw.h) and [Volume 2: ISA & Execution Semantics](hardware-reference/02-isa-and-execution-semantics.md)).
 
 ---
 
@@ -62,8 +62,8 @@ The 2-bit CDR code of an instruction word controls program counter (PC) progress
 
 ### 1.3 Canonical Compiler Definitions (`opdef.lisp` & `disassemble.lisp`)
 
-The ground truth for all Ivory macroinstructions is defined in the Genera 8.3 compiler source tree:
-- **[`genera-original/sys.sct/i-sys/opdef.lisp`](../genera-original/sys.sct/i-sys/opdef.lisp)**:  
+The ground truth for all Ivory macroinstructions is defined in the Genera 8.3 compiler source tree (local-only when present):
+- **`genera-original/sys.sct/i-sys/opdef.lisp`**:  
   Every opcode is declared using the `DEFOPCODE` macro:
   ```lisp
   (DEFOPCODE symbolic-opcode opcode-number (n-args n-returned (legal operands)) . options)
@@ -75,9 +75,9 @@ The ground truth for all Ivory macroinstructions is defined in the Genera 8.3 co
     - `:tos-unchanged`: Top-Of-Stack is untouched.
     - `:needs-lp`: Requires Local-Pointer access.
     - `:function <name>`: Maps instruction to corresponding Lisp runtime subroutine.
-- **[`genera-original/sys.sct/i-compiler/disassemble.lisp`](../genera-original/sys.sct/i-compiler/disassemble.lisp)**:  
+- **`genera-original/sys.sct/i-compiler/disassemble.lisp`**:  
   Canonical disassembler instruction format strings, halfword decoding logic, and operand formatting rules.
-- **[`genera-original/sys.sct/i-compiler/i-instruction-set.lisp`](../genera-original/sys.sct/i-compiler/i-instruction-set.lisp)**:  
+- **`genera-original/sys.sct/i-compiler/i-instruction-set.lisp`**:  
   Compiler instruction database and attribute tables.
 
 ---
@@ -145,7 +145,7 @@ The 10-bit operand encodes:
 ## 3. Categorical Instruction Lexicon
 
 > [!NOTE]
-> All opcode values below are given in standard **Octal** (matching `opdef.lisp` and `crates/ivory-core/src/instruction.rs`).
+> All opcode values below are given in standard **Octal** (matching `opdef.lisp` and [emu/include/ivory_hw.h](../emu/include/ivory_hw.h)).
 > Opcode attributes from the compiler database:
 > - `:needs-tos`: Top of stack must contain valid operand.
 > - `:clobbers-tos`: Overwrites or consumes top of stack operand.

@@ -1,6 +1,6 @@
 # Symbolics XL1200 (Genera 8.3) Keyboard & Mouse Reference
 
-Clean-room SDL3 scancode mapping (`emu/src/sdl_console.c`) against authentic Symbolics 88-key SLB key numbers (`0o000`–`0o127`, `sys/console.lisp`).
+Clean-room SDL3 scancode mapping (`emu/src/keymap.c`, routed by `emu/src/sdl_console.c`) against authentic Symbolics 88-key SLB key numbers (`0o000`–`0o127`, `sys/console.lisp`).
 
 - **Window-Manager Safe**: `Win` (`LGUI` / `RGUI`) and `PrtSc` (`PRINTSCREEN`) are **never required** (if your WM passes `Win` through, `LGUI`/`RGUI` still act as fallback `Left-Super`/`Right-Super`, and `NumLock` is left free for OS use).
 - **Topre Realforce 104UG-HiPro**: **88 / 88** physical Symbolics keys directly reachable.
@@ -10,16 +10,25 @@ Clean-room SDL3 scancode mapping (`emu/src/sdl_console.c`) against authentic Sym
 
 ---
 
-## 1. Mouse Capture & Status Strip Controls
+## 1. Mouse Capture, Top Menu Bar & Passive LED Bezel
+
+The GUI window separates interactive controls into a **22px `microui` top menu bar** (auto-hidden in fullscreen) while keeping the **28px XL1200 hardware LED bezel** strictly passive so `.y4m` recordings and screenshots remain pure hardware captures:
 
 | Control | Action |
 |---|---|
-| **Left-Click inside VRAM display** | Enter relative hardware mouse capture (`CAP` badge lights cyan) |
+| **Left-Click inside VRAM display** *(when powered on, unpaused, and no menu/window hovered)* | Enter relative hardware mouse capture (`CAP` badge lights cyan on the LED bezel) |
 | **Tap `Right-Ctrl` alone** *(press & release with no other key/click)* | Release mouse capture cleanly |
 | **Hold `Right-Ctrl` + key or mouse click** | Sends **`Hyper`** (`Right-Hyper`, `0016`) chord **without** dropping mouse capture |
 | **3-Button Symbolics Mouse** | Host Left = L, Middle = M, Right = R *(emits SLB `%TYPE-MOUSE-SWITCH` / `%TYPE-MOUSE-MOVE`)* |
-| **Status Bar `NMI` / `RST`** *(when uncaptured)* | `NMI` interrupts to FEP / Ivory reset trap (`0o5101`); `RST` opens a reset menu with **`Cold Power Reset (Wipe RAM)`** *(wipes RAM/VRAM/IO-SRAM and cold-boots ROM `0xFFFE0040`, keeping disks/CD/tapes)* and **`Warm Reset (SYSRESET*)`** *(also available headless via `./scripts/xl1200-ctl.sh power-reset` / `reset`)* |
-| **Status Bar `PAUSE` / `OFF`** *(when uncaptured)* | `PAUSE`/`RESUME` freezes CPU cleanly (and releases capture); two-click `OFF` → `SURE?` (3 s disarm) quits |
+| **`F11`** *(when uncaptured and no UI textbox is focused)* | Toggle fullscreen mode (hides the 22px top menu bar; also available under **View → Toggle Fullscreen**) |
+| **Top Menu Bar: `Machine`** | **Configure Machine...** (Machine Setup: Identity & NVRAM, Firmware & Memory w/ split PROM `115988`+`115989` pickers, **Save & Power On**), Open/Save `.scm`, **Power On** / **Pause / Resume**, **Send NMI (Drop to FEP)**, **Warm VME Reset**, **Cold Power Reset**, **Quit** |
+| **Top Menu Bar: `Media`** | **SCSI & Disk Manager...** (SCSI Targets `0..6`, Attach/Detach, 2-click overlay Commit/Reset, FEPFS/blank/tape creation & inspection) plus quick **CD-ROM (ID 4)** and **Tape (ID 5)** Insert/Create/Eject |
+| **Top Menu Bar: `Net & Serial`** | **Network & Serial...** (`libslirp` User NAT / Linux TAP / Off, `hostfwd` rules, and live DUSCC Ch.A / Ch.B serial backend configuration) |
+| **Top Menu Bar: `Actions` / `Debug` / `View`** | Custom `s7` `(define-action ...)` entries & script loader; **Debug & Snapshots** / **`s7` Lisp REPL** / `.snap` / `.y4m` / hot-reload; **Fullscreen**, **Overscan Trim**, **Status LED Bezel**, and **Keyboard Mapping** |
+| **Top Menu Bar Right Controls** | Active `s7` task spinner + **`[Stop Task]`**, **`[Power On]`** / **`[Pause]`** / **`[Resume]`**, **`[KM:<TAG>]`** quick keymap switcher, and capture/power status hint |
+| **Passive 28px Hardware LED Bezel** *(bottom)* | Displays `PANEL PWR`, `MAIN FAULT/RUN/U1/U0`, `I/O +12V/RCV/CD/XMT/SCSI` LEDs and passive status pills (`POWER OFF`, `PAUSED`, `HALT`, `CAP`, `LED:0xX`, `NET:*`, `TAPE`/`TP:-`, `CD`/`CD:-`, `DISK:*`, `KM:<TAG>`) |
+
+> Headless and IPC control equivalents are available via `./scripts/xl1200-ctl.sh` (`keymap`, `keymap list`, `keymap set <name>`, `power-reset`, `reset`, `nmi`, `scsi attach/detach`, etc.).
 
 ---
 
@@ -70,7 +79,7 @@ Clean-room SDL3 scancode mapping (`emu/src/sdl_console.c`) against authentic Sym
 | **`F8`** | **Help** | `0037` | Print contextual help (`Symbol + F8` = Symbol Key Help) |
 | **`F9`** | **Complete** | `0047` | Command / symbol completion |
 | **`F10`** | **End** | `0017` | Alternate `End` key without `Fn` on laptops |
-| **`F11`** | **Clear-Input** | `0125` | Erase current type-in line |
+| **`F11`** | **Clear-Input** *(captured)* / **Fullscreen** *(uncaptured)* | `0125` | Erase current type-in line (captured) or toggle fullscreen (uncaptured) |
 | **`F12`** | **Refresh** | `0121` | Redraw / refresh screen |
 
 ---
@@ -174,7 +183,7 @@ Hold **`Symbol`** (`←` on both keyboards; also `Menu`, `KP 7`, or `KP 8` on Re
 | **`Local-G`** | `F4 + G` | Sound XL1200 console audio bell |
 | **`Scroll` / `m-Scroll`** | `Fn+↓` (`PgDn`) / `LAlt + PgDn` | Scroll forward / backward by screens |
 | **`End` / `Complete`** | `Fn+→` or `F10` / `F9` | Accept input / complete symbol or filename |
-| **`Clear-Input` / `Refresh`** | `F11` / `F12` | Clear input line / repaint entire display |
+| **`Clear-Input` / `Refresh`** | `F11` *(captured)* / `F12` | Clear input line / repaint entire display |
 
 ---
 
@@ -231,11 +240,11 @@ Hold **`Symbol`** (`←` on both keyboards; also `Menu`, `KP 7`, or `KP 8` on Re
 
 ## 8. Switchable Clean-Room Keymap Profiles (`emu/src/keymap.c`)
 
-Nine clean-room keyboard profiles are available via `IvoryKeymapId` (`emu/include/ivory_keymap.h`):
+Nine clean-room keyboard profiles are available via `IvoryKeymapId` (`emu/include/ivory_keymap.h`) — switchable live from the top menu bar (**`[KM:<TAG>]`** or **View → Keyboard Mapping...**), via `--keymap <name>` / `--list-keymaps`, via `:keymap` in `xl1200.scm`, or via `scripts/xl1200-ctl.sh keymap set <name>`:
 
 | ID | CLI Name (`aliases`) | Badge | Profile | Clean-Room Source |
 |---|---|---|---|---|
-| `0` | `xl1200` (`default`, `xl`) | `XL` | XL1200 Unified (Realforce + G14) | `emu/src/sdl_console.c` |
+| `0` | `xl1200` (`default`, `xl`) | `XL` | XL1200 Unified (Realforce + G14) | `emu/src/keymap.c` |
 | `1` | `nxp-default` (`nxp`) | `NXP` | NXP1000 / Genera X11 Default | `x11/screen/keyboards.lisp` (`:default`) |
 | `2` | `ncd-n101` (`ncd`, `ncd-n-101`) | `NCD` | NCD N-101 X Terminal | `x11/screen/keyboards.lisp` (`:ncd-n-101`) |
 | `3` | `nds` | `NDS` | Northwest Digital Systems | `x11/screen/keyboards.lisp` (`:nds`) |

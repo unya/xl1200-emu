@@ -1,24 +1,68 @@
-# Symbolics IFEP Binary File Formats & Decompilation Catalog
+# Symbolics IFEP Binary File Formats & Command Catalog
 
 ## 1. Overview & Architectural Role
 
-The Front End Processor (FEP) on Symbolics Ivory platforms is supported by a modular suite of binary executable images residing on the FEP filesystem partition. These binaries are divided into two fundamental formats:
+The Front End Processor (FEP) on Symbolics Ivory platforms uses three distinct binary image formats across its boot stages:
 
-1. **Kernel & BOL Images (`.fep`)**:
-   - `kernel.fep`: The resident operating system kernel of the FEP.
-   - `bol.fep`: The Boot Overlay Loader / Cold Boot image.
-   - Paged in 1,280-byte sector increments (256 words per page).
+1. **Boot PROM & Loadable PROM Containers (`IFEP prom`)**:
+   - Physical two-chip Boot PROM (`115988` low 64 KiB ‖ `115989` high 64 KiB, e.g. `IFEP promJ` for FEP 3.30), MacIvory/UX device PROMs (`IFEP promE`), and standalone `IFEP-Kernel` (`IFEP promH`).
+   - Checksummed, sectioned container format unpacked directly into Zone 31 RAM by [`emu/src/loader.c`](../emu/src/loader.c).
 2. **Dynamic Overlays (`.flod`)**:
-   - Transient command modules loaded dynamically into the shared overlay window starting at `0xF800_1100` (`0o37000010400`).
+   - Transient command modules loaded dynamically into the shared overlay window starting at `0xF8001100` (`0o37000010400`).
    - Managed by the FEP overlay loader and verified against the running kernel via a 64-bit kernel build UID.
+3. **Kernel & BOL Disk Images (`.fep`)**:
+   - `kernel.fep`: The resident operating system kernel of the FEP stored on `FEP0:` / `FEP7:`.
+   - `bol.fep`: The Boot Overlay Loader / Cold Boot image.
+   - Paged in 1,280-byte sector increments (256 words per page via 20-byte chunk interleaving).
+
+> [!NOTE]
+> All `genera-original/` paths referenced in Section 3 are local-only, git-ignored files from a developer's Genera 8.3 distribution tree and are not distributed in this repository.
 
 ---
 
 ## 2. Binary Format Specifications
 
+### 2.0 `IFEP prom` Sectioned Container Format (`emu/src/loader.c`)
+
+Used by the XL1200 physical Boot PROM pair (`115988` ‖ `115989`), MacIvory `Device-PROM` / `IFEP-Kernel`, and UX `solstice-device.prom`:
+
+```text
++------------------------------------------------------------------------+
+| 30-Byte Header (offsets 0..29):                                        |
+|   Bytes 0..8   : ASCII magic prefix "IFEP prom" (9 bytes)              |
+|   Byte  9      : Revision char ('J' = FEP 3.30, 'B' = FEP 3.20,        |
+|                  'H' = IFEP-Kernel, 'E' = Device-PROM / solstice)      |
+|   Bytes 10..29 : 5 x uint32_t (LE) header words                        |
++------------------------------------------------------------------------+
+| Section Records (repeated until footer sentinel):                      |
+|   u32 (LE)     : vma_base   (Zone 31 load address, e.g. 0xF8001088)    |
+|   u32 (LE)     : word_count (N; if 0xFFFFFFFF, this is the footer)     |
+|   N * 5 bytes  : Packed 40-bit Ivory words:                            |
+|                    [Data<7:0>, Data<15:8>, Data<23:16>, Data<31:24>,   |
+|                     Tag&CDR]  where Tag&CDR = (cdr << 6) | dtp         |
+|   u32 (LE)     : checksum   (unsigned 32-bit sum of the N * 5 bytes)   |
++------------------------------------------------------------------------+
+| Footer Record (8 bytes):                                               |
+|   u32 (LE)     : entry_vma  (Even-phase entry VMA, e.g. 0xF8007162)    |
+|   u32 (LE)     : 0xFFFFFFFF (sentinel)                                 |
++------------------------------------------------------------------------+
+```
+
+Verified container metrics (`emu/tests/test_loader.c`):
+
+| Container | Magic | Sections | Total Words | Entry VMA |
+| :--- | :---: | :---: | :---: | :---: |
+| XL1200 Boot PROM FEP 3.30 (`115988-e` + `115989-e`) | `IFEP promJ` | 2 (`0xF8001088..71F2`, `0xF8001000..1082`) | 25,068 | `0xF8007162` |
+| MacIvory `IFEP-Kernel` | `IFEP promH` | 3 | 49,005 | `0xF8017F9F` |
+| UX `solstice-device.prom` | `IFEP promE` | 2 | 18,452 | `0xF8005816` |
+
+See [Boot PROM Specification](boot-rom.md) for split-chip auto-pairing and swapped-chip handling.
+
+---
+
 ### 2.1 IFEP Overlay (`.flod`) Format
 
-```
+```text
 +------------------------------------------------------------------------+
 | Bytes 0..12   : Magic string "IFEP overlayH" (13 bytes)                |
 | Byte 13       : Format Version (u8 = 1)                                |
@@ -31,25 +75,25 @@ The Front End Processor (FEP) on Symbolics Ivory platforms is supported by a mod
 |     [u8]      : Name ASCII string                                      |
 |     u8        : Docstring Length                                       |
 |     [u8]      : Docstring ASCII string                                 |
-|     u32 (LE)  : Entry Point Physical Address (e.g. 0xF800xxxx)         |
+|     u32 (LE)  : Entry Point Virtual Address (e.g. 0xF800xxxx)          |
 |   Terminated by a single null byte (0x00).                             |
 +------------------------------------------------------------------------+
 | Contiguous Load Section Records:                                       |
 |   For each section:                                                    |
 |     u32 (LE)  : Load Target Address (e.g. 0xF8001100)                  |
 |     u32 (LE)  : Word Count (N)                                         |
-|     N * 5 B   : Ivory 40-bit tagged words (4B Data LE + 1B Tag/CDR)   |
+|     N * 5 B   : Ivory 40-bit tagged words (4B Data LE + 1B Tag/CDR)    |
 |     u32 (LE)  : Section Trailer Checksum                               |
 |   Terminated by Sentinel record: Address = 0xFFFFFFFF, Count = 0xFFFFFFFF|
 +------------------------------------------------------------------------+
 ```
 
-#### 40-Bit Word Structure in FLOD Sections
+#### 40-Bit Word Structure in `IFEP prom` and `.flod` Sections
 Each word is encoded as 5 bytes:
-- Bytes 0..3: Little-endian 32-bit payload (`Data<31:0>`).
-- Byte 4: Tag & CDR byte:
-  - Bits `<5:0>`: Data Type tag (`0o00`..`0o77`).
-  - Bits `<7:6>`: CDR code (`0` = Next, `1` = Nil, `2` = Normal, `3` = Jump).
+- Bytes `0..3`: Little-endian 32-bit payload (`Data<31:0>`).
+- Byte `4`: Tag & CDR byte:
+  - Bits `<5:0>`: Data Type tag (`0o00..0o77`).
+  - Bits `<7:6>`: CDR / sequence code (`0` = Next, `1` = Nil/Fence, `2` = Normal, `3` = Jump).
 
 ---
 
@@ -60,7 +104,7 @@ Files with the `.fep` extension (`i328-kernel.fep`, `i325-bol.fep`) are formatte
 #### 20-Byte Chunk Interleaving
 Each 1,280-byte page is divided into **64 chunks of 20 bytes**. Each 20-byte chunk encodes **4 40-bit Ivory words**:
 
-```
+```text
 +------------------------------------------------------------------------+
 | Bytes 0..3    : 4 Tag/CDR Bytes [Tag0, Tag1, Tag2, Tag3]               |
 |                 (CDR in bits <7:6>, Tag in bits <5:0>)                 |
@@ -77,12 +121,12 @@ $$\frac{1280\text{ bytes}}{20\text{ bytes/chunk}} \times 4\text{ words/chunk} = 
 
 ## 3. Genera 8.3 IFEP Binary Inventory
 
-### 3.1 Kernel & BOL Images
+### 3.1 Kernel & BOL Images (Local-Only `genera-original/sys.sct/ifep/`)
 
-| File Name | Size (Bytes) | 1,280B Pages | Decoded Words | Role / Description |
-|---|---|---|---|---|
-| [`i328-kernel.fep.~44~`](../genera-original/sys.sct/ifep/i328-kernel.fep.~44~) | 247,040 | 193 | 49,408 | Resident FEP Operating System Kernel. Contains full device drivers, cold load stream, SCSI disk drivers, and command evaluator. |
-| [`i325-bol.fep.~11~`](../genera-original/sys.sct/ifep/i325-bol.fep.~11~) | 390,400 | 305 | 78,080 | Boot Overlay Loader (BOL). Used for initial cold-load and hardware setup. |
+| File Path (Local-Only) | Size (Bytes) | 1,280B Pages | Decoded Words | Role / Description |
+| :--- | :---: | :---: | :---: | :--- |
+| `genera-original/sys.sct/ifep/i328-kernel.fep.~44~` | 247,040 | 193 | 49,408 | Resident FEP Operating System Kernel (device drivers, cold load stream, SCSI disk drivers, command evaluator). |
+| `genera-original/sys.sct/ifep/i325-bol.fep.~11~` | 390,400 | 305 | 78,080 | Boot Overlay Loader (BOL) used for initial cold-load and hardware setup. |
 
 ---
 
@@ -90,13 +134,13 @@ $$\frac{1280\text{ bytes}}{20\text{ bytes/chunk}} \times 4\text{ words/chunk} = 
 
 All overlays in the Genera 8.3 distribution share the identical kernel build UID:
 $$\text{Kernel UID} = \texttt{5c3931aef3e75a93}$$
-When loaded by the FEP, overlays dynamically map their main execution payload to base address `0xF800_1100` (`0o37000010400`).
+When loaded by the FEP, overlays dynamically map their main execution payload to base address `0xF8001100` (`0o37000010400`).
 
 #### 1. `i328-loaders.flod.~24~` (28 Commands, 11,034 Words)
 The primary system loader overlay responsible for booting Genera worlds, configuring paging partitions, and performing network booting.
 
 | Command Name | Entry Address | Description |
-|---|---|---|
+| :--- | :--- | :--- |
 | `Add Paging File` | `0o37000035707` (`0xF8003BC7`) | Add a file to the set of active paging files |
 | `Add World File` | `0o37000035164` (`0xF8003A74`) | Add a file to the list of known worlds |
 | `Clear Machine` | `0o37000032663` (`0xF80035B3`) | Clear all machine state information |
@@ -117,12 +161,12 @@ The primary system loader overlay responsible for booting Genera worlds, configu
 | `Netboot` | `0o37000020370` (`0xF80020F8`) | Netboot a world via loading netboot core world into memory |
 | `Set Boot Options` | `0o37000017570` (`0xF8001F78`) | Set default values to use when booting this machine |
 | `Set Network Address` | `0o37000017046` (`0xF8001E26`) | Set the primary network address for this machine |
-| `Set Wired Addresses` | `0o37000016713` (`0xF8001DCB`) | Set %WIRED-VIRTUAL-ADDRESS-HIGH and %WIRED-PHYSICAL-ADDRESS-HIGH |
+| `Set Wired Addresses` | `0o37000016713` (`0xF8001DCB`) | Set `%WIRED-VIRTUAL-ADDRESS-HIGH` and `%WIRED-PHYSICAL-ADDRESS-HIGH` |
 | `Set World To Netboot` | `0o37000016572` (`0xF8001D7A`) | Tell the world just loaded to netboot a particular description |
 | `Show Network Address` | `0o37000016523` (`0xF8001D53`) | Show the network address for this machine |
 | `Show Paging Files` | `0o37000016320` (`0xF8001CD0`) | Show the currently declared and active paging files |
 | `Show Version` | `0o37000016255` (`0xF8001CAD`) | Show the FEP version |
-| `Show Wired Addresses` | `0o37000016210` (`0xF8001C88`) | Show %WIRED-VIRTUAL-ADDRESS-HIGH and %WIRED-PHYSICAL-ADDRESS-HIGH |
+| `Show Wired Addresses` | `0o37000016210` (`0xF8001C88`) | Show `%WIRED-VIRTUAL-ADDRESS-HIGH` and `%WIRED-PHYSICAL-ADDRESS-HIGH` |
 | `Show World Files` | `0o37000016063` (`0xF8001C33`) | Show the currently known world files |
 | `Start` | `0o37000015335` (`0xF8001ADD`) | Start Lisp |
 
@@ -132,7 +176,7 @@ The primary system loader overlay responsible for booting Genera worlds, configu
 Runtime Lisp process execution, condition continuation, and status monitoring.
 
 | Command Name | Entry Address | Description |
-|---|---|---|
+| :--- | :--- | :--- |
 | `Continue` | `0o37000020634` (`0xF800219C`) | Continue running Lisp after a halt |
 | `Initialize Hardware Tables` | `0o37000015706` (`0xF8001BC6`) | Initialize the hardware tables |
 | `Remote Debugger` | `0o37000014341` (`0xF80018E1`) | Return control to the Remote Debugger |
@@ -149,14 +193,14 @@ Runtime Lisp process execution, condition continuation, and status monitoring.
 ---
 
 #### 3. `i328-disk.flod.~24~` (5 Commands, 12,045 Words)
-Disk formatting, low-level tape restore, and FEP filesystem initialization.
+Disk formatting, low-level tape/CD-ROM restore, and FEP filesystem initialization.
 
 | Command Name | Entry Address | Description |
-|---|---|---|
+| :--- | :--- | :--- |
 | `Copy File` | `0o37000037557` (`0xF8003F6F`) | Copy one file to another |
-| `Create Initial FEP File System`| `0o37000036401` (`0xF8003D01`) | Build an Initial FEP File System on a disk |
+| `Create Initial FEP File System` | `0o37000036401` (`0xF8003D01`) | Build an Initial FEP File System on a disk |
 | `Disk Format` | `0o37000033716` (`0xF80037CE`) | Format a disk and build an Initial FEP File System |
-| `Disk Restore` | `0o37000032760` (`0xF80035F0`) | Restore a disk from cartridge tape or another disk |
+| `Disk Restore` | `0o37000032760` (`0xF80035F0`) | Restore a disk from cartridge tape, CD-ROM, or another disk |
 | `Show Version` | `0o37000022507` (`0xF8002547`) | Show the FEP version |
 
 ---
@@ -165,7 +209,7 @@ Disk formatting, low-level tape restore, and FEP filesystem initialization.
 Hardware diagnostics, configuration reporting, time synchronization, and command tree inspection.
 
 | Command Name | Entry Address | Description |
-|---|---|---|
+| :--- | :--- | :--- |
 | `Initialize Hardware Tables` | `0o37000015571` (`0xF8001B79`) | Initialize the hardware tables |
 | `Set Boot Options` | `0o37000013605` (`0xF8001785`) | Set default values to use when booting this machine |
 | `Set FEP Options` | `0o37000012670` (`0xF80015B8`) | Set FEP initialization options |
@@ -183,7 +227,7 @@ Hardware diagnostics, configuration reporting, time synchronization, and command
 Low-level interactive FEP debugger.
 
 | Command Name | Entry Address | Description |
-|---|---|---|
+| :--- | :--- | :--- |
 | `Debug` | `0o37000061410` (`0xF8006308`) | Debug Lisp from the FEP |
 | `Show Version` | `0o37000021143` (`0xF8002263`) | Show the FEP version |
 
@@ -193,7 +237,7 @@ Low-level interactive FEP debugger.
 Hardware diagnostic memory tests.
 
 | Command Name | Entry Address | Description |
-|---|---|---|
+| :--- | :--- | :--- |
 | `Show Version` | `0o37000016066` (`0xF8001C36`) | Show the FEP version |
 | `Test All` | `0o37000016040` (`0xF8001C20`) | Run all available tests with default arguments |
 | `Test Location` | `0o37000011613` (`0xF800138B`) | Test a single location in a memory |

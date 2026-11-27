@@ -2,16 +2,16 @@
 
 This guide documents how to perform a complete, clean installation of **Symbolics Genera 8.3** from the official distribution CD-ROM (**P.N. 995854**) onto a fresh SCSI disk image in the clean-room `ivory-xl1200` emulator.
 
-It covers both the **automated unattended installer** ([`scripts/install-genera-8.3-from-cdrom.sh`](../scripts/install-genera-8.3-from-cdrom.sh)) and the **full manual interactive procedure** derived from the *Genera 8.3 Software Installation Guide for XL Family Machines* ([`xl_install_guide.txt`](reference/extracted/xl_install_guide.txt)), *Site Operations* ([`site_operations.txt`](reference/extracted/site_operations.txt)), and the emulator's native tooling.
+It covers both the **automated unattended installer** ([`scripts/install-genera-8.3-from-cdrom.sh`](../scripts/install-genera-8.3-from-cdrom.sh)) and the **full manual interactive procedure** derived from the *Genera 8.3 Software Installation Guide for XL Family Machines* (local-only `docs/reference/extracted/xl_install_guide.txt`), *Site Operations* (local-only `docs/reference/extracted/site_operations.txt`), and the emulator's native tooling.
 
 ---
 
 ## 1. Prerequisites, Workspace Assets & Disk Sizing
 
-### Required Workspace Assets
-- **IFEP 3.30 Boot PROM**: [`ivory-fep-roms/fep330/rom.dump`](../ivory-fep-roms/fep330/rom.dump) (128 KiB physical EPROM dump)
-- **Genera 8.3 Master Distribution CD-ROM (P.N. 995854)**: [`macivory/macivory_cdrom.iso`](../macivory/macivory_cdrom.iso) (608 MiB ISO 9660 image containing bootable `IFEP Kernel` at LBA `158514`, `/DISTRIBUTION/*.TAPE`, `/WORLDS/`, and `/SYS/`)
-- **Emulator & Disk Utility**: Build [`emu/build/ivory-xl1200`](../emu/build/ivory-xl1200) and [`emu/build/ivory-fep-convert`](../emu/build/ivory-fep-convert):
+### Required Workspace Assets (User-Supplied, Local-Only)
+- **IFEP 3.30 Boot PROM**: `ivory-fep-roms/fep330/rom.dump` (128 KiB combined image, or split 64 KiB EPROMs `115988-e.bin` + `115989-e.bin`; user-supplied, git-ignored)
+- **Genera 8.3 Master Distribution CD-ROM (P.N. 995854)**: `macivory/macivory_cdrom.iso` (608 MiB ISO 9660 image containing bootable `IFEP Kernel` at LBA `158514`, `/DISTRIBUTION/*.TAPE`, `/WORLDS/`, and `/SYS/`; user-supplied, git-ignored)
+- **Emulator & Disk Utility**: Build `emu/build/ivory-xl1200` and `emu/build/ivory-fep-convert`:
   ```bash
   nix develop --command make -C emu all
   ```
@@ -222,7 +222,7 @@ From a logged-in Lisp Listener (`Login Lisp-Machine`), you can perform the exact
 - **Path 2 — Use Symbolics's Prebuilt `Standalone` Site**:
   > **Important path mismatch**: `Disk Restore` writes into `FEP7:>Local.boot.1`:
   > `Set Boot Options :Site Name Standalone :Namespace Descriptor File LOCAL:>sys>standalone-site>XL1200-standalone-namespace.text`
-  > whereas the CD-ROM's `STANDALONE-SITE-FILES` directory ([`genera-original/sys.sct/standalone-site/xl1200/`](../genera-original/sys.sct/standalone-site/xl1200/)) stores those files under **`LOCAL:>sys>standalone-site>XL1200>standalone-namespace.text`**.
+  > whereas the CD-ROM's `STANDALONE-SITE-FILES` directory (local-only `genera-original/sys.sct/standalone-site/xl1200/`) stores those files under **`LOCAL:>sys>standalone-site>XL1200>standalone-namespace.text`**.
 
   Copy `LOCAL|CDROM4:>SYS>STANDALONE_SITE>XL1200>*.*;*` into `LOCAL:>sys>standalone-site>XL1200>` (or restore `STANDALONE-SITE-FILES` in Step 6.2B), and update the `:Namespace Descriptor File` line in `FEP7:>Local.boot` to:
   ```text

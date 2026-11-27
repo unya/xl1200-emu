@@ -1,6 +1,8 @@
 # XL1200 / Ivory Emulator CPU Acceleration Plan (Zen 4 Full-Capabilities + Universal 64-Bit & Windows/Linux Portability)
 
-> **Handoff Status**: Approved design specification ready for phased implementation (`Phase 1` -> `Phase 2` -> `Phase 3` -> `Phase 4`).  
+> [!NOTE]
+> **Status: Implemented (Phases 1–4 Complete).** All three execution tiers (`portable`, `avx512_c`, `avx512`), the 256-page `IvoryDcache`, OS-independent SysV/Win64 hot assembly loop (`emu/src/cpu_zen4_loop.S`), and lockstep verification have landed. See [docs/emulator/core-and-acceleration.md](emulator/core-and-acceleration.md) for the live architecture, runtime knobs (`ISA_MODE`, `IVORY_ACCEL`), and verified benchmark measurements (149.7–151.4 MIPS on 45M-step `fep330` boot, 2.31× vs portable). This document is retained as the historical design record.
+
 > **Companion Note**: Builds on [avx512.md](avx512.md) and audits against the clean-room C11 emulator in [emu/](../emu) and [emu/AGENTS.md](../emu/AGENTS.md).
 
 ---
@@ -71,12 +73,12 @@ flowchart LR
 ## 3. Decoded Page Cache & Architectural Max-RAM Scaling (8 MW -> 4 GW)
 
 ### 3.1 Ivory & Merlin-II Architectural RAM Ceilings Beyond 8 MW
-Per [sysdef.lisp](../genera-original/sys.sct/i-sys/sysdef.lisp), [configuration.lisp](../genera-original/sys.sct/i-sys/configuration.lisp), and [ivory_hw.h](../emu/include/ivory_hw.h), there are three RAM ceilings above the standard **8 MW (`0x00800000`)**:
+Per `genera-original/sys.sct/i-sys/sysdef.lisp`, `genera-original/sys.sct/i-sys/configuration.lisp` (local-only when present), and [ivory_hw.h](../emu/include/ivory_hw.h), there are three RAM ceilings above the standard **8 MW (`0x00800000`)**:
 
 | RAM Ceiling | Physical Address Layout | Pages (`256 W/pg`) | Host `IvoryWord` Footprint | Hardware / Genera Constraints |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Zone-31 Contiguous Max (`127.875 MW`)** | `0x00000000 .. 0x07FDFFFF` (`2,046` quanta) | `523,776` pages | **~1.00 GiB** | Directly addressable via unmapped Zone 31 (`VMA & 0x07FFFFFF`) right up to `IVORY_BOOT_PROM_BASE_PMA` (`0x07FE0000`) and `MERLIN_TIMER_BASE_PMA` (`0x08000000`). |
-| **2. Merlin-II Hardware Max (`895.875 MW`)** | Main (`127.875 MW`) + 3 `merlin-memory-board` slots at `0x10000000`, `0x20000000`, `0x30000000` (`3 × 256 MW`, below `MERLIN_IO_BOARD0` `0x40000000`) | `3,669,504` pages (discontiguous) | **~7.00 GiB** (virtual; sparse on-demand) | Genera `find-merlin-boards` ([configuration.lisp](../genera-original/sys.sct/i-sys/configuration.lisp)) probes all 3 expansion slots when ECO nibbles `<15:4> != 0xF`. Accessed via PHT (Zones `0..30`) and `DTP-PHYSICAL-ADDRESS`. |
+| **2. Merlin-II Hardware Max (`895.875 MW`)** | Main (`127.875 MW`) + 3 `merlin-memory-board` slots at `0x10000000`, `0x20000000`, `0x30000000` (`3 × 256 MW`, below `MERLIN_IO_BOARD0` `0x40000000`) | `3,669,504` pages (discontiguous) | **~7.00 GiB** (virtual; sparse on-demand) | Genera `find-merlin-boards` (`genera-original/sys.sct/i-sys/configuration.lisp`) probes all 3 expansion slots when ECO nibbles `<15:4> != 0xF`. Accessed via PHT (Zones `0..30`) and `DTP-PHYSICAL-ADDRESS`. |
 | **3. Ivory VLSI Architectural Max (`4 GigaWords`, minus MMIO holes)** | `%%PHT1-PPN` is 24 bits (`<31:8>`), `%MMPT-Y-BITS = 16` + `%MMPT-X-BITS = 8`, `%%MAIN-MEMORY-MAP-QUANTUM = (byte 24 0)` | Up to **`16,777,216` PPNs (`2^24`)** | Up to **32 GiB** virtual reservation (sparse on-demand) | Requires 64-bit `(size_t)pma` host indexing (since `pma >= 512 MW` exceeds 32-bit byte offsets) and sparse host reservation (`mmap(MAP_NORESERVE)` / `VirtualAlloc(MEM_RESERVE)`). |
 
 ### 3.2 O(1) 1 KiB 2-Way Set-Associative PPN Tag Directory
