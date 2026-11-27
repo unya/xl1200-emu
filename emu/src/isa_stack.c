@@ -14,6 +14,58 @@
 #include <math.h>
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define ISA_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define ISA_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define ISA_LIKELY(x)   (x)
+#define ISA_UNLIKELY(x) (x)
+#endif
+
+#define ISA_DTP_BIT(t) (UINT64_C(1) << (uint32_t)(t))
+
+static const uint64_t K_POINTER_DTP_MASK =
+    ISA_DTP_BIT(DTP_NULL) |
+    ISA_DTP_BIT(DTP_MONITOR_FORWARD) |
+    ISA_DTP_BIT(DTP_HEADER_P) |
+    ISA_DTP_BIT(DTP_EXTERNAL_VALUE_CELL_POINTER) |
+    ISA_DTP_BIT(DTP_ONE_Q_FORWARD) |
+    ISA_DTP_BIT(DTP_HEADER_FORWARD) |
+    ISA_DTP_BIT(DTP_ELEMENT_FORWARD) |
+    ISA_DTP_BIT(DTP_DOUBLE_FLOAT) |
+    ISA_DTP_BIT(DTP_BIGNUM) |
+    ISA_DTP_BIT(DTP_BIG_RATIO) |
+    ISA_DTP_BIT(DTP_COMPLEX) |
+    ISA_DTP_BIT(DTP_SPARE_NUMBER) |
+    ISA_DTP_BIT(DTP_INSTANCE) |
+    ISA_DTP_BIT(DTP_LIST_INSTANCE) |
+    ISA_DTP_BIT(DTP_ARRAY_INSTANCE) |
+    ISA_DTP_BIT(DTP_STRING_INSTANCE) |
+    ISA_DTP_BIT(DTP_NIL) |
+    ISA_DTP_BIT(DTP_LIST) |
+    ISA_DTP_BIT(DTP_ARRAY) |
+    ISA_DTP_BIT(DTP_STRING) |
+    ISA_DTP_BIT(DTP_SYMBOL) |
+    ISA_DTP_BIT(DTP_LOCATIVE) |
+    ISA_DTP_BIT(DTP_LEXICAL_CLOSURE) |
+    ISA_DTP_BIT(DTP_DYNAMIC_CLOSURE) |
+    ISA_DTP_BIT(DTP_COMPILED_FUNCTION) |
+    ISA_DTP_BIT(DTP_GENERIC_FUNCTION) |
+    ISA_DTP_BIT(DTP_SPARE_POINTER_1) |
+    ISA_DTP_BIT(DTP_SPARE_POINTER_2) |
+    ISA_DTP_BIT(DTP_BOUND_LOCATION) |
+    ISA_DTP_BIT(DTP_LOGIC_VARIABLE) |
+    ISA_DTP_BIT(DTP_EVEN_PC) |
+    ISA_DTP_BIT(DTP_ODD_PC) |
+    ISA_DTP_BIT(DTP_CALL_COMPILED_EVEN) |
+    ISA_DTP_BIT(DTP_CALL_COMPILED_ODD) |
+    ISA_DTP_BIT(DTP_CALL_INDIRECT) |
+    ISA_DTP_BIT(DTP_CALL_GENERIC) |
+    ISA_DTP_BIT(DTP_CALL_COMPILED_EVEN_PREFETCH) |
+    ISA_DTP_BIT(DTP_CALL_COMPILED_ODD_PREFETCH) |
+    ISA_DTP_BIT(DTP_CALL_INDIRECT_PREFETCH) |
+    ISA_DTP_BIT(DTP_CALL_GENERIC_PREFETCH);
+
 static inline IvoryWord make_nil(void) {
     return ivory_make_word(IVORY_CDR_NEXT, DTP_NIL, UINT32_C(0xF8041200));
 }
@@ -27,51 +79,7 @@ static inline bool is_numeric_dtp(uint32_t dtp) {
 }
 
 static inline bool is_pointer_dtp(uint32_t dtp) {
-    switch (dtp) {
-    case DTP_NULL:
-    case DTP_MONITOR_FORWARD:
-    case DTP_HEADER_P:
-    case DTP_EXTERNAL_VALUE_CELL_POINTER:
-    case DTP_ONE_Q_FORWARD:
-    case DTP_HEADER_FORWARD:
-    case DTP_ELEMENT_FORWARD:
-    case DTP_DOUBLE_FLOAT:
-    case DTP_BIGNUM:
-    case DTP_BIG_RATIO:
-    case DTP_COMPLEX:
-    case DTP_SPARE_NUMBER:
-    case DTP_INSTANCE:
-    case DTP_LIST_INSTANCE:
-    case DTP_ARRAY_INSTANCE:
-    case DTP_STRING_INSTANCE:
-    case DTP_NIL:
-    case DTP_LIST:
-    case DTP_ARRAY:
-    case DTP_STRING:
-    case DTP_SYMBOL:
-    case DTP_LOCATIVE:
-    case DTP_LEXICAL_CLOSURE:
-    case DTP_DYNAMIC_CLOSURE:
-    case DTP_COMPILED_FUNCTION:
-    case DTP_GENERIC_FUNCTION:
-    case DTP_SPARE_POINTER_1:
-    case DTP_SPARE_POINTER_2:
-    case DTP_BOUND_LOCATION:
-    case DTP_LOGIC_VARIABLE:
-    case DTP_EVEN_PC:
-    case DTP_ODD_PC:
-    case DTP_CALL_COMPILED_EVEN:
-    case DTP_CALL_COMPILED_ODD:
-    case DTP_CALL_INDIRECT:
-    case DTP_CALL_GENERIC:
-    case DTP_CALL_COMPILED_EVEN_PREFETCH:
-    case DTP_CALL_COMPILED_ODD_PREFETCH:
-    case DTP_CALL_INDIRECT_PREFETCH:
-    case DTP_CALL_GENERIC_PREFETCH:
-        return true;
-    default:
-        return false;
-    }
+    return (dtp < 64U) && (((K_POINTER_DTP_MASK >> dtp) & UINT64_C(1)) != 0U);
 }
 
 static inline int32_t sign_extend_10(uint32_t immed10) {
@@ -171,7 +179,7 @@ static IvoryStatus branch_to_offset(IvoryCpu *cpu, int32_t offset) {
 }
 
 IvoryStatus ivory_cpu_resolve_address(IvoryCpu *cpu, IvoryHalfwordInstr instr, uint32_t *out_vma) {
-    if (cpu == NULL || out_vma == NULL) {
+    if (ISA_UNLIKELY(cpu == NULL || out_vma == NULL)) {
         return IVORY_ERR_INVALID_ARG;
     }
 
@@ -186,7 +194,7 @@ IvoryStatus ivory_cpu_resolve_address(IvoryCpu *cpu, IvoryHalfwordInstr instr, u
         *out_vma = cpu->lp.q.pointer + offset;
         return IVORY_OK;
     case IVORY_ADDR_SP:
-        if (offset == 0U) {
+        if (ISA_UNLIKELY(offset == 0U)) {
             /* SP-pop is illegal as an address-operand */
             return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_I_STAGE_ERROR);
         }
@@ -201,7 +209,7 @@ IvoryStatus ivory_cpu_resolve_address(IvoryCpu *cpu, IvoryHalfwordInstr instr, u
 
 IvoryStatus ivory_cpu_resolve_operand(IvoryCpu *cpu, IvoryHalfwordInstr instr,
                                       bool signed_imm, bool float_imm, IvoryWord *out) {
-    if (cpu == NULL || out == NULL) {
+    if (ISA_UNLIKELY(cpu == NULL || out == NULL)) {
         return IVORY_ERR_INVALID_ARG;
     }
 
@@ -219,7 +227,7 @@ IvoryStatus ivory_cpu_resolve_operand(IvoryCpu *cpu, IvoryHalfwordInstr instr,
         }
         return ivory_cpu_read_stack(cpu, cpu->sp.q.pointer + offset - 255U, out);
     case IVORY_ADDR_IMMEDIATE:
-        if (float_imm) {
+        if (ISA_UNLIKELY(float_imm)) {
             float f = (float)(int8_t)offset;
             uint32_t bits = 0U;
             memcpy(&bits, &f, sizeof(bits));
@@ -238,7 +246,7 @@ IvoryStatus ivory_cpu_resolve_operand(IvoryCpu *cpu, IvoryHalfwordInstr instr,
 
 static inline void sync_tos_cache(IvoryCpu *cpu) {
     uint32_t sp_vma = (uint32_t)cpu->sp.q.pointer;
-    if ((uint32_t)(sp_vma - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE) {
+    if (ISA_LIKELY((uint32_t)(sp_vma - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE)) {
         cpu->scratchpad[0] = cpu->stack_cache[sp_vma & (IVORY_EMU_STACK_CACHE_SIZE - 1U)];
     }
 }
@@ -286,7 +294,7 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
     uint32_t opcode = instr.stack_op.opcode;
     IvoryWord arg2;
     IvoryStatus st = ivory_cpu_resolve_operand(cpu, instr, signed_imm, false, &arg2);
-    if (st != IVORY_OK) {
+    if (ISA_UNLIKELY(st != IVORY_OK)) {
         return st;
     }
 
@@ -295,7 +303,7 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
         arg1 = ivory_cpu_tos(cpu);
     } else {
         st = ivory_cpu_pop(cpu, &arg1);
-        if (st != IVORY_OK) {
+        if (ISA_UNLIKELY(st != IVORY_OK)) {
             return st;
         }
     }
@@ -333,15 +341,15 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
 
     case OP_LOGTEST:
     case OP_LOGTEST_NO_POP:
-        if (!is_numeric_dtp((uint32_t)arg1.q.data_type) ||
-            !is_numeric_dtp((uint32_t)arg2.q.data_type)) {
+        if (ISA_LIKELY(arg1.q.data_type == DTP_FIXNUM && arg2.q.data_type == DTP_FIXNUM)) {
+            result = ((arg1.q.pointer & arg2.q.pointer) != 0U);
+            break;
+        }
+        if (ISA_UNLIKELY(!is_numeric_dtp((uint32_t)arg1.q.data_type) ||
+                         !is_numeric_dtp((uint32_t)arg2.q.data_type))) {
             return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
         }
-        if (arg1.q.data_type != DTP_FIXNUM || arg2.q.data_type != DTP_FIXNUM) {
-            return take_pred_arith_trap2(cpu, opcode, no_pop, arg1, arg2);
-        }
-        result = ((arg1.q.pointer & arg2.q.pointer) != 0U);
-        break;
+        return take_pred_arith_trap2(cpu, opcode, no_pop, arg1, arg2);
 
     case OP_UNSIGNED_LESSP:
     case OP_UNSIGNED_LESSP_NO_POP:
@@ -357,10 +365,7 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
     case OP_GREATERP_NO_POP: {
         uint32_t t1 = (uint32_t)arg1.q.data_type;
         uint32_t t2 = (uint32_t)arg2.q.data_type;
-        if (!is_numeric_dtp(t1) || !is_numeric_dtp(t2)) {
-            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
-        }
-        if (t1 == DTP_FIXNUM && t2 == DTP_FIXNUM) {
+        if (ISA_LIKELY(t1 == DTP_FIXNUM && t2 == DTP_FIXNUM)) {
             int32_t v1 = arg1.fixnum.value;
             int32_t v2 = arg2.fixnum.value;
             if (opcode == OP_EQUAL_NUMBER || opcode == OP_EQUAL_NUMBER_NO_POP) {
@@ -370,11 +375,13 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
             } else {
                 result = (v1 > v2);
             }
+        } else if (ISA_UNLIKELY(!is_numeric_dtp(t1) || !is_numeric_dtp(t2))) {
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
         } else if (t1 == DTP_SINGLE_FLOAT && t2 == DTP_SINGLE_FLOAT &&
                    (cpu->fp_coprocessor_present & 1U) != 0U) {
             float f1 = arg1.single_float.value;
             float f2 = arg2.single_float.value;
-            if (isnan(f1) || isnan(f2)) {
+            if (ISA_UNLIKELY(isnan(f1) || isnan(f2))) {
                 return take_pred_arith_trap2(cpu, opcode, no_pop, arg1, arg2);
             }
             if (opcode == OP_EQUAL_NUMBER || opcode == OP_EQUAL_NUMBER_NO_POP) {
@@ -401,17 +408,13 @@ static IvoryStatus exec_unary_arith_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr
     uint32_t opcode = instr.stack_op.opcode;
     IvoryWord arg;
     IvoryStatus st = ivory_cpu_resolve_operand(cpu, instr, true, false, &arg);
-    if (st != IVORY_OK) {
+    if (ISA_UNLIKELY(st != IVORY_OK)) {
         return st;
     }
 
     uint32_t dtp = (uint32_t)arg.q.data_type;
-    if (!is_numeric_dtp(dtp)) {
-        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
-    }
-
     bool result = false;
-    if (dtp == DTP_FIXNUM) {
+    if (ISA_LIKELY(dtp == DTP_FIXNUM)) {
         int32_t v = arg.fixnum.value;
         if (opcode == OP_ZEROP) {
             result = (v == 0);
@@ -420,9 +423,11 @@ static IvoryStatus exec_unary_arith_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr
         } else {
             result = (v > 0);
         }
+    } else if (ISA_UNLIKELY(!is_numeric_dtp(dtp))) {
+        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
     } else if (dtp == DTP_SINGLE_FLOAT && (cpu->fp_coprocessor_present & 1U) != 0U) {
         float f = arg.single_float.value;
-        if (isnan(f)) {
+        if (ISA_UNLIKELY(isnan(f))) {
             return take_arith_trap1(cpu, opcode, arg);
         }
         if (opcode == OP_ZEROP) {
@@ -440,7 +445,7 @@ static IvoryStatus exec_unary_arith_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr
 }
 
 IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
-    if (cpu == NULL) {
+    if (ISA_UNLIKELY(cpu == NULL)) {
         return IVORY_ERR_INVALID_ARG;
     }
 
@@ -451,7 +456,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
     case OP_PUSH: {
         IvoryWord val;
         st = ivory_cpu_resolve_operand(cpu, instr, false, false, &val);
-        if (st != IVORY_OK) {
+        if (ISA_UNLIKELY(st != IVORY_OK)) {
             return st;
         }
         val.q.cdr_code = IVORY_CDR_NEXT;
@@ -461,12 +466,12 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
     case OP_POP: {
         uint32_t ea = 0U;
         st = ivory_cpu_resolve_address(cpu, instr, &ea);
-        if (st != IVORY_OK) {
+        if (ISA_UNLIKELY(st != IVORY_OK)) {
             return st;
         }
         IvoryWord val;
         st = ivory_cpu_pop(cpu, &val);
-        if (st != IVORY_OK) {
+        if (ISA_UNLIKELY(st != IVORY_OK)) {
             return st;
         }
         return ivory_cpu_write_stack(cpu, ea, val);
@@ -475,7 +480,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
     case OP_MOVEM: {
         uint32_t ea = 0U;
         st = ivory_cpu_resolve_address(cpu, instr, &ea);
-        if (st != IVORY_OK) {
+        if (ISA_UNLIKELY(st != IVORY_OK)) {
             return st;
         }
         IvoryWord tos = ivory_cpu_tos(cpu);
@@ -770,7 +775,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         bool taken = branch_on_true ? is_true : !is_true;
         int32_t offset = sign_extend_10(instr.immed10_op.immed10);
 
-        if (taken && offset == 0) {
+        if (ISA_UNLIKELY(taken && offset == 0)) {
             return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_BRANCH_DOT_ERROR);
         }
 
@@ -778,7 +783,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         for (uint32_t i = 0U; i < pops; i++) {
             IvoryWord discard;
             st = ivory_cpu_pop(cpu, &discard);
-            if (st != IVORY_OK) {
+            if (ISA_UNLIKELY(st != IVORY_OK)) {
                 return st;
             }
         }
@@ -791,55 +796,58 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
 
     case OP_LOOP_DECREMENT_TOS: {
         IvoryWord tos = ivory_cpu_tos(cpu);
-        if (!is_numeric_dtp((uint32_t)tos.q.data_type)) {
+        if (ISA_LIKELY(tos.q.data_type == DTP_FIXNUM)) {
+            if (ISA_UNLIKELY(tos.fixnum.value == INT32_MIN)) {
+                return take_loop_trap1(cpu, OP_LOOP_DECREMENT_TOS);
+            }
+            int32_t next_val = tos.fixnum.value - 1;
+            IvoryWord updated = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)next_val);
+            st = ivory_cpu_write_stack(cpu, cpu->sp.q.pointer, updated);
+            if (ISA_UNLIKELY(st != IVORY_OK)) {
+                return st;
+            }
+            if (next_val > 0) {
+                return branch_to_offset(cpu, sign_extend_10(instr.immed10_op.immed10));
+            }
+            return IVORY_OK;
+        }
+        if (ISA_UNLIKELY(!is_numeric_dtp((uint32_t)tos.q.data_type))) {
             return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
         }
-        if (tos.q.data_type != DTP_FIXNUM || tos.fixnum.value == INT32_MIN) {
-            return take_loop_trap1(cpu, OP_LOOP_DECREMENT_TOS);
-        }
-        int32_t next_val = tos.fixnum.value - 1;
-        IvoryWord updated = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)next_val);
-        st = ivory_cpu_write_stack(cpu, cpu->sp.q.pointer, updated);
-        if (st != IVORY_OK) {
-            return st;
-        }
-        if (next_val > 0) {
-            return branch_to_offset(cpu, sign_extend_10(instr.immed10_op.immed10));
-        }
-        return IVORY_OK;
+        return take_loop_trap1(cpu, OP_LOOP_DECREMENT_TOS);
     }
 
     case OP_LOOP_INCREMENT_TOS_LESS_THAN: {
         IvoryWord tos, nos;
         st = ivory_cpu_read_stack(cpu, cpu->sp.q.pointer, &tos);
-        if (st != IVORY_OK) {
+        if (ISA_UNLIKELY(st != IVORY_OK)) {
             return st;
         }
         st = ivory_cpu_read_stack(cpu, cpu->sp.q.pointer - 1U, &nos);
-        if (st != IVORY_OK) {
+        if (ISA_UNLIKELY(st != IVORY_OK)) {
             return st;
         }
-        if (!is_numeric_dtp((uint32_t)nos.q.data_type) ||
-            !is_numeric_dtp((uint32_t)tos.q.data_type)) {
-            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
-        }
-        if (nos.q.data_type == DTP_FIXNUM && tos.q.data_type == DTP_FIXNUM) {
+        if (ISA_LIKELY(nos.q.data_type == DTP_FIXNUM && tos.q.data_type == DTP_FIXNUM)) {
             int32_t bound = nos.fixnum.value;
             int32_t idx = tos.fixnum.value;
-            if (idx == INT32_MAX) {
+            if (ISA_UNLIKELY(idx == INT32_MAX)) {
                 return take_loop_trap2(cpu, OP_LOOP_INCREMENT_TOS_LESS_THAN);
             }
             bool take = (idx < bound);
             int32_t next_idx = idx + 1;
             IvoryWord updated = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)next_idx);
             st = ivory_cpu_write_stack(cpu, cpu->sp.q.pointer, updated);
-            if (st != IVORY_OK) {
+            if (ISA_UNLIKELY(st != IVORY_OK)) {
                 return st;
             }
             if (take) {
                 return branch_to_offset(cpu, sign_extend_10(instr.immed10_op.immed10));
             }
             return IVORY_OK;
+        }
+        if (ISA_UNLIKELY(!is_numeric_dtp((uint32_t)nos.q.data_type) ||
+                         !is_numeric_dtp((uint32_t)tos.q.data_type))) {
+            return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
         }
         if (nos.q.data_type == DTP_SINGLE_FLOAT && tos.q.data_type == DTP_SINGLE_FLOAT &&
             (cpu->fp_coprocessor_present & 1U) != 0U) {

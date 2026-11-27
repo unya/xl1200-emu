@@ -806,271 +806,289 @@ IvoryStatus ivory_cpu_assert_init(IvoryCpu *cpu) {
     return IVORY_OK;
 }
 
-static IvoryStatus cpu_dispatch_packed_opcode(IvoryCpu *cpu, IvoryHalfwordInstr hw) {
-    uint8_t op = (uint8_t)hw.stack_op.opcode;
+enum {
+    CPU_OP_ROUTE_TRAP  = 0U,
+    CPU_OP_ROUTE_STACK = 1U,
+    CPU_OP_ROUTE_ARITH = 2U,
+    CPU_OP_ROUTE_LISP  = 3U,
+    CPU_OP_ROUTE_CALL  = 4U,
+    CPU_OP_ROUTE_SYS   = 5U
+};
 
-    switch (op) {
-    /* Call, frame, binding & catch instructions -> isa_call.c */
-    case OP_BIND_LOCATIVE:
-    case OP_RESTORE_BINDING_STACK:
-    case OP_START_CALL:
-    case OP_JUMP:
-    case OP_LOCATE_LOCALS:
-    case OP_CATCH_CLOSE:
-    case OP_RETURN_MULTIPLE:
-    case OP_RETURN_KLUDGE:
-    case OP_TAKE_VALUES:
-    case OP_UNBIND_N:
-    case OP_RETURN_SINGLE:
-    case OP_FINISH_CALL_N:
-    case OP_FINISH_CALL_N_APPLY:
-    case OP_FINISH_CALL_TOS:
-    case OP_FINISH_CALL_TOS_APPLY:
-    case OP_ENTRY_REST_ACCEPTED:
-    case OP_ENTRY_REST_NOT_ACCEPTED:
-    case OP_BIND_LOCATIVE_TO_VALUE:
-    case OP_CATCH_OPEN:
-        return ivory_isa_exec_call(cpu, hw);
+static const uint8_t k_opcode_router[256] = {
+    /* Call, frame, binding & catch instructions -> isa_call.c (19 opcodes) */
+    [OP_BIND_LOCATIVE]                                = CPU_OP_ROUTE_CALL,
+    [OP_RESTORE_BINDING_STACK]                        = CPU_OP_ROUTE_CALL,
+    [OP_START_CALL]                                   = CPU_OP_ROUTE_CALL,
+    [OP_JUMP]                                         = CPU_OP_ROUTE_CALL,
+    [OP_LOCATE_LOCALS]                                = CPU_OP_ROUTE_CALL,
+    [OP_CATCH_CLOSE]                                  = CPU_OP_ROUTE_CALL,
+    [OP_RETURN_MULTIPLE]                              = CPU_OP_ROUTE_CALL,
+    [OP_RETURN_KLUDGE]                                = CPU_OP_ROUTE_CALL,
+    [OP_TAKE_VALUES]                                  = CPU_OP_ROUTE_CALL,
+    [OP_UNBIND_N]                                     = CPU_OP_ROUTE_CALL,
+    [OP_RETURN_SINGLE]                                = CPU_OP_ROUTE_CALL,
+    [OP_FINISH_CALL_N]                                = CPU_OP_ROUTE_CALL,
+    [OP_FINISH_CALL_N_APPLY]                          = CPU_OP_ROUTE_CALL,
+    [OP_FINISH_CALL_TOS]                              = CPU_OP_ROUTE_CALL,
+    [OP_FINISH_CALL_TOS_APPLY]                        = CPU_OP_ROUTE_CALL,
+    [OP_ENTRY_REST_ACCEPTED]                          = CPU_OP_ROUTE_CALL,
+    [OP_ENTRY_REST_NOT_ACCEPTED]                      = CPU_OP_ROUTE_CALL,
+    [OP_BIND_LOCATIVE_TO_VALUE]                       = CPU_OP_ROUTE_CALL,
+    [OP_CATCH_OPEN]                                   = CPU_OP_ROUTE_CALL,
 
-    /* System, BAR, internal reg, memory & subprimitive instructions -> isa_sys.c */
-    case OP_EPHEMERALP:
-    case OP_TAG:
-    case OP_PROC_BREAKPOINT:
-    case OP_BLOCK_0_WRITE:
-    case OP_BLOCK_1_WRITE:
-    case OP_BLOCK_2_WRITE:
-    case OP_BLOCK_3_WRITE:
-    case OP_CHECK_PREEMPT_REQUEST:
-    case OP_NO_OP:
-    case OP_HALT:
-    case OP_MEMORY_READ:
-    case OP_MEMORY_READ_ADDRESS:
-    case OP_BLOCK_0_READ:
-    case OP_BLOCK_1_READ:
-    case OP_BLOCK_2_READ:
-    case OP_BLOCK_3_READ:
-    case OP_BLOCK_0_READ_SHIFT:
-    case OP_BLOCK_1_READ_SHIFT:
-    case OP_BLOCK_2_READ_SHIFT:
-    case OP_BLOCK_3_READ_SHIFT:
-    case OP_BLOCK_0_READ_TEST:
-    case OP_BLOCK_1_READ_TEST:
-    case OP_BLOCK_2_READ_TEST:
-    case OP_BLOCK_3_READ_TEST:
-    case OP_POINTER_INCREMENT:
-    case OP_SET_CDR_CODE_1:
-    case OP_SET_CDR_CODE_2:
-    case OP_READ_INTERNAL_REGISTER:
-    case OP_WRITE_INTERNAL_REGISTER:
-    case OP_COPROCESSOR_READ:
-    case OP_COPROCESSOR_WRITE:
-    case OP_BLOCK_0_READ_ALU:
-    case OP_BLOCK_1_READ_ALU:
-    case OP_BLOCK_2_READ_ALU:
-    case OP_BLOCK_3_READ_ALU:
-    case OP_P_LDB:
-    case OP_P_TAG_LDB:
-    case OP_POINTER_PLUS:
-    case OP_POINTER_DIFFERENCE:
-    case OP_STORE_CONDITIONAL:
-    case OP_MEMORY_WRITE:
-    case OP_P_STORE_CONTENTS:
-    case OP_MERGE_CDR_NO_POP:
-    case OP_P_DPB:
-    case OP_P_TAG_DPB:
-    case OP_HACK:
-        return ivory_isa_exec_sys(cpu, hw);
+    /* System, BAR, internal reg, memory & subprimitive instructions -> isa_sys.c (46 opcodes) */
+    [OP_EPHEMERALP]                                   = CPU_OP_ROUTE_SYS,
+    [OP_TAG]                                          = CPU_OP_ROUTE_SYS,
+    [OP_PROC_BREAKPOINT]                              = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_0_WRITE]                                = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_1_WRITE]                                = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_2_WRITE]                                = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_3_WRITE]                                = CPU_OP_ROUTE_SYS,
+    [OP_CHECK_PREEMPT_REQUEST]                        = CPU_OP_ROUTE_SYS,
+    [OP_NO_OP]                                        = CPU_OP_ROUTE_SYS,
+    [OP_HALT]                                         = CPU_OP_ROUTE_SYS,
+    [OP_MEMORY_READ]                                  = CPU_OP_ROUTE_SYS,
+    [OP_MEMORY_READ_ADDRESS]                          = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_0_READ]                                 = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_1_READ]                                 = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_2_READ]                                 = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_3_READ]                                 = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_0_READ_SHIFT]                           = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_1_READ_SHIFT]                           = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_2_READ_SHIFT]                           = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_3_READ_SHIFT]                           = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_0_READ_TEST]                            = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_1_READ_TEST]                            = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_2_READ_TEST]                            = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_3_READ_TEST]                            = CPU_OP_ROUTE_SYS,
+    [OP_POINTER_INCREMENT]                            = CPU_OP_ROUTE_SYS,
+    [OP_SET_CDR_CODE_1]                               = CPU_OP_ROUTE_SYS,
+    [OP_SET_CDR_CODE_2]                               = CPU_OP_ROUTE_SYS,
+    [OP_READ_INTERNAL_REGISTER]                       = CPU_OP_ROUTE_SYS,
+    [OP_WRITE_INTERNAL_REGISTER]                      = CPU_OP_ROUTE_SYS,
+    [OP_COPROCESSOR_READ]                             = CPU_OP_ROUTE_SYS,
+    [OP_COPROCESSOR_WRITE]                            = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_0_READ_ALU]                             = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_1_READ_ALU]                             = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_2_READ_ALU]                             = CPU_OP_ROUTE_SYS,
+    [OP_BLOCK_3_READ_ALU]                             = CPU_OP_ROUTE_SYS,
+    [OP_P_LDB]                                        = CPU_OP_ROUTE_SYS,
+    [OP_P_TAG_LDB]                                    = CPU_OP_ROUTE_SYS,
+    [OP_POINTER_PLUS]                                 = CPU_OP_ROUTE_SYS,
+    [OP_POINTER_DIFFERENCE]                           = CPU_OP_ROUTE_SYS,
+    [OP_STORE_CONDITIONAL]                            = CPU_OP_ROUTE_SYS,
+    [OP_MEMORY_WRITE]                                 = CPU_OP_ROUTE_SYS,
+    [OP_P_STORE_CONTENTS]                             = CPU_OP_ROUTE_SYS,
+    [OP_MERGE_CDR_NO_POP]                             = CPU_OP_ROUTE_SYS,
+    [OP_P_DPB]                                        = CPU_OP_ROUTE_SYS,
+    [OP_P_TAG_DPB]                                    = CPU_OP_ROUTE_SYS,
+    [OP_HACK]                                         = CPU_OP_ROUTE_SYS,
 
-    /* Stack movement, predicates, branches & loops -> isa_stack.c */
-    case OP_ZEROP:
-    case OP_MINUSP:
-    case OP_PLUSP:
-    case OP_TYPE_MEMBER_0:
-    case OP_TYPE_MEMBER_1:
-    case OP_TYPE_MEMBER_2:
-    case OP_TYPE_MEMBER_3:
-    case OP_TYPE_MEMBER_NO_POP_0:
-    case OP_TYPE_MEMBER_NO_POP_1:
-    case OP_TYPE_MEMBER_NO_POP_2:
-    case OP_TYPE_MEMBER_NO_POP_3:
-    case OP_BRANCH_TRUE:
-    case OP_BRANCH_TRUE_ELSE_EXTRA_POP:
-    case OP_BRANCH_TRUE_AND_EXTRA_POP:
-    case OP_BRANCH_TRUE_EXTRA_POP:
-    case OP_BRANCH_TRUE_NO_POP:
-    case OP_BRANCH_TRUE_AND_NO_POP:
-    case OP_BRANCH_TRUE_ELSE_NO_POP:
-    case OP_BRANCH_TRUE_AND_NO_POP_ELSE_NO_POP_EXTRA_POP:
-    case OP_BRANCH_FALSE:
-    case OP_BRANCH_FALSE_ELSE_EXTRA_POP:
-    case OP_BRANCH_FALSE_AND_EXTRA_POP:
-    case OP_BRANCH_FALSE_EXTRA_POP:
-    case OP_BRANCH_FALSE_NO_POP:
-    case OP_BRANCH_FALSE_AND_NO_POP:
-    case OP_BRANCH_FALSE_ELSE_NO_POP:
-    case OP_BRANCH_FALSE_AND_NO_POP_ELSE_NO_POP_EXTRA_POP:
-    case OP_PUSH:
-    case OP_PUSH_N_NILS:
-    case OP_PUSH_ADDRESS_SP_RELATIVE:
-    case OP_PUSH_ADDRESS:
-    case OP_SET_SP_TO_ADDRESS:
-    case OP_SET_SP_TO_ADDRESS_SAVE_TOS:
-    case OP_BRANCH:
-    case OP_LOOP_DECREMENT_TOS:
-    case OP_STACK_BLT:
-    case OP_EQUAL_NUMBER:
-    case OP_LESSP:
-    case OP_GREATERP:
-    case OP_EQL:
-    case OP_EQUAL_NUMBER_NO_POP:
-    case OP_LESSP_NO_POP:
-    case OP_GREATERP_NO_POP:
-    case OP_EQL_NO_POP:
-    case OP_EQ:
-    case OP_LOGTEST:
-    case OP_EQ_NO_POP:
-    case OP_LOGTEST_NO_POP:
-    case OP_UNSIGNED_LESSP:
-    case OP_UNSIGNED_LESSP_NO_POP:
-    case OP_POP:
-    case OP_MOVEM:
-    case OP_STACK_BLT_ADDRESS:
-    case OP_LOOP_INCREMENT_TOS_LESS_THAN:
+    /* Stack movement, predicates, branches & loops -> isa_stack.c (54 opcodes) */
+    [OP_ZEROP]                                        = CPU_OP_ROUTE_STACK,
+    [OP_MINUSP]                                       = CPU_OP_ROUTE_STACK,
+    [OP_PLUSP]                                        = CPU_OP_ROUTE_STACK,
+    [OP_TYPE_MEMBER_0]                                = CPU_OP_ROUTE_STACK,
+    [OP_TYPE_MEMBER_1]                                = CPU_OP_ROUTE_STACK,
+    [OP_TYPE_MEMBER_2]                                = CPU_OP_ROUTE_STACK,
+    [OP_TYPE_MEMBER_3]                                = CPU_OP_ROUTE_STACK,
+    [OP_TYPE_MEMBER_NO_POP_0]                         = CPU_OP_ROUTE_STACK,
+    [OP_TYPE_MEMBER_NO_POP_1]                         = CPU_OP_ROUTE_STACK,
+    [OP_TYPE_MEMBER_NO_POP_2]                         = CPU_OP_ROUTE_STACK,
+    [OP_TYPE_MEMBER_NO_POP_3]                         = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_TRUE]                                  = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_TRUE_ELSE_EXTRA_POP]                   = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_TRUE_AND_EXTRA_POP]                    = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_TRUE_EXTRA_POP]                        = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_TRUE_NO_POP]                           = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_TRUE_AND_NO_POP]                       = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_TRUE_ELSE_NO_POP]                      = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_TRUE_AND_NO_POP_ELSE_NO_POP_EXTRA_POP] = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_FALSE]                                 = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_FALSE_ELSE_EXTRA_POP]                  = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_FALSE_AND_EXTRA_POP]                   = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_FALSE_EXTRA_POP]                       = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_FALSE_NO_POP]                          = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_FALSE_AND_NO_POP]                      = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_FALSE_ELSE_NO_POP]                     = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH_FALSE_AND_NO_POP_ELSE_NO_POP_EXTRA_POP] = CPU_OP_ROUTE_STACK,
+    [OP_PUSH]                                         = CPU_OP_ROUTE_STACK,
+    [OP_PUSH_N_NILS]                                  = CPU_OP_ROUTE_STACK,
+    [OP_PUSH_ADDRESS_SP_RELATIVE]                     = CPU_OP_ROUTE_STACK,
+    [OP_PUSH_ADDRESS]                                 = CPU_OP_ROUTE_STACK,
+    [OP_SET_SP_TO_ADDRESS]                            = CPU_OP_ROUTE_STACK,
+    [OP_SET_SP_TO_ADDRESS_SAVE_TOS]                   = CPU_OP_ROUTE_STACK,
+    [OP_BRANCH]                                       = CPU_OP_ROUTE_STACK,
+    [OP_LOOP_DECREMENT_TOS]                           = CPU_OP_ROUTE_STACK,
+    [OP_STACK_BLT]                                    = CPU_OP_ROUTE_STACK,
+    [OP_EQUAL_NUMBER]                                 = CPU_OP_ROUTE_STACK,
+    [OP_LESSP]                                        = CPU_OP_ROUTE_STACK,
+    [OP_GREATERP]                                     = CPU_OP_ROUTE_STACK,
+    [OP_EQL]                                          = CPU_OP_ROUTE_STACK,
+    [OP_EQUAL_NUMBER_NO_POP]                          = CPU_OP_ROUTE_STACK,
+    [OP_LESSP_NO_POP]                                 = CPU_OP_ROUTE_STACK,
+    [OP_GREATERP_NO_POP]                              = CPU_OP_ROUTE_STACK,
+    [OP_EQL_NO_POP]                                   = CPU_OP_ROUTE_STACK,
+    [OP_EQ]                                           = CPU_OP_ROUTE_STACK,
+    [OP_LOGTEST]                                      = CPU_OP_ROUTE_STACK,
+    [OP_EQ_NO_POP]                                    = CPU_OP_ROUTE_STACK,
+    [OP_LOGTEST_NO_POP]                               = CPU_OP_ROUTE_STACK,
+    [OP_UNSIGNED_LESSP]                               = CPU_OP_ROUTE_STACK,
+    [OP_UNSIGNED_LESSP_NO_POP]                        = CPU_OP_ROUTE_STACK,
+    [OP_POP]                                          = CPU_OP_ROUTE_STACK,
+    [OP_MOVEM]                                        = CPU_OP_ROUTE_STACK,
+    [OP_STACK_BLT_ADDRESS]                            = CPU_OP_ROUTE_STACK,
+    [OP_LOOP_INCREMENT_TOS_LESS_THAN]                 = CPU_OP_ROUTE_STACK,
+
+    /* Arithmetic, ALU, bitwise, shifts & field extraction -> isa_arith.c (34 opcodes) */
+    [OP_UNARY_MINUS]                                  = CPU_OP_ROUTE_ARITH,
+    [OP_INCREMENT]                                    = CPU_OP_ROUTE_ARITH,
+    [OP_DECREMENT]                                    = CPU_OP_ROUTE_ARITH,
+    [OP_LDB]                                          = CPU_OP_ROUTE_ARITH,
+    [OP_CHAR_LDB]                                     = CPU_OP_ROUTE_ARITH,
+    [OP_MULTIPLY]                                     = CPU_OP_ROUTE_ARITH,
+    [OP_QUOTIENT]                                     = CPU_OP_ROUTE_ARITH,
+    [OP_CEILING]                                      = CPU_OP_ROUTE_ARITH,
+    [OP_FLOOR]                                        = CPU_OP_ROUTE_ARITH,
+    [OP_TRUNCATE]                                     = CPU_OP_ROUTE_ARITH,
+    [OP_ROUND]                                        = CPU_OP_ROUTE_ARITH,
+    [OP_REMAINDER]                                    = CPU_OP_ROUTE_ARITH,
+    [OP_RATIONAL_QUOTIENT]                            = CPU_OP_ROUTE_ARITH,
+    [OP_MIN]                                          = CPU_OP_ROUTE_ARITH,
+    [OP_MAX]                                          = CPU_OP_ROUTE_ARITH,
+    [OP_ALU]                                          = CPU_OP_ROUTE_ARITH,
+    [OP_LOGAND]                                       = CPU_OP_ROUTE_ARITH,
+    [OP_LOGXOR]                                       = CPU_OP_ROUTE_ARITH,
+    [OP_LOGIOR]                                       = CPU_OP_ROUTE_ARITH,
+    [OP_ROT]                                          = CPU_OP_ROUTE_ARITH,
+    [OP_LSH]                                          = CPU_OP_ROUTE_ARITH,
+    [OP_MULTIPLY_DOUBLE]                              = CPU_OP_ROUTE_ARITH,
+    [OP_LSHC_BIGNUM_STEP]                             = CPU_OP_ROUTE_ARITH,
+    [OP_ASH]                                          = CPU_OP_ROUTE_ARITH,
+    [OP_ADD]                                          = CPU_OP_ROUTE_ARITH,
+    [OP_SUB]                                          = CPU_OP_ROUTE_ARITH,
+    [OP_32_BIT_PLUS]                                  = CPU_OP_ROUTE_ARITH,
+    [OP_32_BIT_DIFFERENCE]                            = CPU_OP_ROUTE_ARITH,
+    [OP_ADD_BIGNUM_STEP]                              = CPU_OP_ROUTE_ARITH,
+    [OP_SUB_BIGNUM_STEP]                              = CPU_OP_ROUTE_ARITH,
+    [OP_MULTIPLY_BIGNUM_STEP]                         = CPU_OP_ROUTE_ARITH,
+    [OP_DIVIDE_BIGNUM_STEP]                           = CPU_OP_ROUTE_ARITH,
+    [OP_DPB]                                          = CPU_OP_ROUTE_ARITH,
+    [OP_CHAR_DPB]                                     = CPU_OP_ROUTE_ARITH,
+
+    /* Lists, arrays, lexical/instance vars, logic & dispatch -> isa_lisp.c (66 opcodes) */
+    [OP_CAR]                                          = CPU_OP_ROUTE_LISP,
+    [OP_CDR]                                          = CPU_OP_ROUTE_LISP,
+    [OP_ENDP]                                         = CPU_OP_ROUTE_LISP,
+    [OP_SETUP_1D_ARRAY]                               = CPU_OP_ROUTE_LISP,
+    [OP_SETUP_FORCE_1D_ARRAY]                         = CPU_OP_ROUTE_LISP,
+    [OP_DEREFERENCE]                                  = CPU_OP_ROUTE_LISP,
+    [OP_LOGIC_TAIL_TEST]                              = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_LEXICAL_VAR_0]                           = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_LEXICAL_VAR_1]                           = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_LEXICAL_VAR_2]                           = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_LEXICAL_VAR_3]                           = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_LEXICAL_VAR_4]                           = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_LEXICAL_VAR_5]                           = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_LEXICAL_VAR_6]                           = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_LEXICAL_VAR_7]                           = CPU_OP_ROUTE_LISP,
+    [OP_GENERIC_DISPATCH]                             = CPU_OP_ROUTE_LISP,
+    [OP_MESSAGE_DISPATCH]                             = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_GLOBAL_LOGIC_VARIABLE]                   = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_LOCAL_LOGIC_VARIABLES]                   = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_INSTANCE_VARIABLE]                       = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_ADDRESS_INSTANCE_VARIABLE]               = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_INSTANCE_VARIABLE_ORDERED]               = CPU_OP_ROUTE_LISP,
+    [OP_PUSH_ADDRESS_INSTANCE_VARIABLE_ORDERED]       = CPU_OP_ROUTE_LISP,
+    [OP_SET_TO_CAR]                                   = CPU_OP_ROUTE_LISP,
+    [OP_SET_TO_CDR]                                   = CPU_OP_ROUTE_LISP,
+    [OP_SET_TO_CDR_PUSH_CAR]                          = CPU_OP_ROUTE_LISP,
+    [OP_RPLACA]                                       = CPU_OP_ROUTE_LISP,
+    [OP_RPLACD]                                       = CPU_OP_ROUTE_LISP,
+    [OP_RGETF]                                        = CPU_OP_ROUTE_LISP,
+    [OP_MEMBER]                                       = CPU_OP_ROUTE_LISP,
+    [OP_ASSOC]                                        = CPU_OP_ROUTE_LISP,
+    [OP_UNIFY]                                        = CPU_OP_ROUTE_LISP,
+    [OP_POP_LEXICAL_VAR_0]                            = CPU_OP_ROUTE_LISP,
+    [OP_POP_LEXICAL_VAR_1]                            = CPU_OP_ROUTE_LISP,
+    [OP_POP_LEXICAL_VAR_2]                            = CPU_OP_ROUTE_LISP,
+    [OP_POP_LEXICAL_VAR_3]                            = CPU_OP_ROUTE_LISP,
+    [OP_POP_LEXICAL_VAR_4]                            = CPU_OP_ROUTE_LISP,
+    [OP_POP_LEXICAL_VAR_5]                            = CPU_OP_ROUTE_LISP,
+    [OP_POP_LEXICAL_VAR_6]                            = CPU_OP_ROUTE_LISP,
+    [OP_POP_LEXICAL_VAR_7]                            = CPU_OP_ROUTE_LISP,
+    [OP_MOVEM_LEXICAL_VAR_0]                          = CPU_OP_ROUTE_LISP,
+    [OP_MOVEM_LEXICAL_VAR_1]                          = CPU_OP_ROUTE_LISP,
+    [OP_MOVEM_LEXICAL_VAR_2]                          = CPU_OP_ROUTE_LISP,
+    [OP_MOVEM_LEXICAL_VAR_3]                          = CPU_OP_ROUTE_LISP,
+    [OP_MOVEM_LEXICAL_VAR_4]                          = CPU_OP_ROUTE_LISP,
+    [OP_MOVEM_LEXICAL_VAR_5]                          = CPU_OP_ROUTE_LISP,
+    [OP_MOVEM_LEXICAL_VAR_6]                          = CPU_OP_ROUTE_LISP,
+    [OP_MOVEM_LEXICAL_VAR_7]                          = CPU_OP_ROUTE_LISP,
+    [OP_ASET_1]                                       = CPU_OP_ROUTE_LISP,
+    [OP_ALLOCATE_LIST_BLOCK]                          = CPU_OP_ROUTE_LISP,
+    [OP_AREF_1]                                       = CPU_OP_ROUTE_LISP,
+    [OP_ALOC_1]                                       = CPU_OP_ROUTE_LISP,
+    [OP_STORE_ARRAY_LEADER]                           = CPU_OP_ROUTE_LISP,
+    [OP_ALLOCATE_STRUCTURE_BLOCK]                     = CPU_OP_ROUTE_LISP,
+    [OP_ARRAY_LEADER]                                 = CPU_OP_ROUTE_LISP,
+    [OP_ALOC_LEADER]                                  = CPU_OP_ROUTE_LISP,
+    [OP_POP_INSTANCE_VARIABLE]                        = CPU_OP_ROUTE_LISP,
+    [OP_MOVEM_INSTANCE_VARIABLE]                      = CPU_OP_ROUTE_LISP,
+    [OP_POP_INSTANCE_VARIABLE_ORDERED]                = CPU_OP_ROUTE_LISP,
+    [OP_MOVEM_INSTANCE_VARIABLE_ORDERED]              = CPU_OP_ROUTE_LISP,
+    [OP_INSTANCE_REF]                                 = CPU_OP_ROUTE_LISP,
+    [OP_INSTANCE_SET]                                 = CPU_OP_ROUTE_LISP,
+    [OP_INSTANCE_LOC]                                 = CPU_OP_ROUTE_LISP,
+    [OP_SET_TAG]                                      = CPU_OP_ROUTE_LISP,
+    [OP_FAST_AREF_1]                                  = CPU_OP_ROUTE_LISP,
+    [OP_FAST_ASET_1]                                  = CPU_OP_ROUTE_LISP,
+};
+
+static const uint8_t k_always_sets_pc[256] = {
+    [OP_JUMP]                    = 1U,
+    [OP_BRANCH]                  = 1U,
+    [OP_FINISH_CALL_N]           = 1U,
+    [OP_FINISH_CALL_N_APPLY]     = 1U,
+    [OP_FINISH_CALL_TOS]         = 1U,
+    [OP_FINISH_CALL_TOS_APPLY]   = 1U,
+    [OP_ENTRY_REST_ACCEPTED]     = 1U,
+    [OP_ENTRY_REST_NOT_ACCEPTED] = 1U,
+    [OP_RETURN_SINGLE]           = 1U,
+    [OP_RETURN_MULTIPLE]         = 1U,
+    [OP_RETURN_KLUDGE]           = 1U,
+};
+
+static inline IvoryStatus cpu_dispatch_packed_opcode(IvoryCpu *cpu, IvoryHalfwordInstr hw, uint8_t op) {
+    switch (k_opcode_router[op]) {
+    case CPU_OP_ROUTE_STACK:
         return ivory_isa_exec_stack(cpu, hw);
-
-    /* Arithmetic, ALU, bitwise, shifts & field extraction -> isa_arith.c */
-    case OP_UNARY_MINUS:
-    case OP_INCREMENT:
-    case OP_DECREMENT:
-    case OP_LDB:
-    case OP_CHAR_LDB:
-    case OP_MULTIPLY:
-    case OP_QUOTIENT:
-    case OP_CEILING:
-    case OP_FLOOR:
-    case OP_TRUNCATE:
-    case OP_ROUND:
-    case OP_REMAINDER:
-    case OP_RATIONAL_QUOTIENT:
-    case OP_MIN:
-    case OP_MAX:
-    case OP_ALU:
-    case OP_LOGAND:
-    case OP_LOGXOR:
-    case OP_LOGIOR:
-    case OP_ROT:
-    case OP_LSH:
-    case OP_MULTIPLY_DOUBLE:
-    case OP_LSHC_BIGNUM_STEP:
-    case OP_ASH:
-    case OP_ADD:
-    case OP_SUB:
-    case OP_32_BIT_PLUS:
-    case OP_32_BIT_DIFFERENCE:
-    case OP_ADD_BIGNUM_STEP:
-    case OP_SUB_BIGNUM_STEP:
-    case OP_MULTIPLY_BIGNUM_STEP:
-    case OP_DIVIDE_BIGNUM_STEP:
-    case OP_DPB:
-    case OP_CHAR_DPB:
+    case CPU_OP_ROUTE_ARITH:
         return ivory_isa_exec_arith(cpu, hw);
-
-    /* Lists, arrays, lexical/instance vars, logic & dispatch -> isa_lisp.c */
-    case OP_CAR:
-    case OP_CDR:
-    case OP_ENDP:
-    case OP_SETUP_1D_ARRAY:
-    case OP_SETUP_FORCE_1D_ARRAY:
-    case OP_DEREFERENCE:
-    case OP_LOGIC_TAIL_TEST:
-    case OP_PUSH_LEXICAL_VAR_0:
-    case OP_PUSH_LEXICAL_VAR_1:
-    case OP_PUSH_LEXICAL_VAR_2:
-    case OP_PUSH_LEXICAL_VAR_3:
-    case OP_PUSH_LEXICAL_VAR_4:
-    case OP_PUSH_LEXICAL_VAR_5:
-    case OP_PUSH_LEXICAL_VAR_6:
-    case OP_PUSH_LEXICAL_VAR_7:
-    case OP_GENERIC_DISPATCH:
-    case OP_MESSAGE_DISPATCH:
-    case OP_PUSH_GLOBAL_LOGIC_VARIABLE:
-    case OP_PUSH_LOCAL_LOGIC_VARIABLES:
-    case OP_PUSH_INSTANCE_VARIABLE:
-    case OP_PUSH_ADDRESS_INSTANCE_VARIABLE:
-    case OP_PUSH_INSTANCE_VARIABLE_ORDERED:
-    case OP_PUSH_ADDRESS_INSTANCE_VARIABLE_ORDERED:
-    case OP_SET_TO_CAR:
-    case OP_SET_TO_CDR:
-    case OP_SET_TO_CDR_PUSH_CAR:
-    case OP_RPLACA:
-    case OP_RPLACD:
-    case OP_RGETF:
-    case OP_MEMBER:
-    case OP_ASSOC:
-    case OP_UNIFY:
-    case OP_POP_LEXICAL_VAR_0:
-    case OP_POP_LEXICAL_VAR_1:
-    case OP_POP_LEXICAL_VAR_2:
-    case OP_POP_LEXICAL_VAR_3:
-    case OP_POP_LEXICAL_VAR_4:
-    case OP_POP_LEXICAL_VAR_5:
-    case OP_POP_LEXICAL_VAR_6:
-    case OP_POP_LEXICAL_VAR_7:
-    case OP_MOVEM_LEXICAL_VAR_0:
-    case OP_MOVEM_LEXICAL_VAR_1:
-    case OP_MOVEM_LEXICAL_VAR_2:
-    case OP_MOVEM_LEXICAL_VAR_3:
-    case OP_MOVEM_LEXICAL_VAR_4:
-    case OP_MOVEM_LEXICAL_VAR_5:
-    case OP_MOVEM_LEXICAL_VAR_6:
-    case OP_MOVEM_LEXICAL_VAR_7:
-    case OP_ASET_1:
-    case OP_ALLOCATE_LIST_BLOCK:
-    case OP_AREF_1:
-    case OP_ALOC_1:
-    case OP_STORE_ARRAY_LEADER:
-    case OP_ALLOCATE_STRUCTURE_BLOCK:
-    case OP_ARRAY_LEADER:
-    case OP_ALOC_LEADER:
-    case OP_POP_INSTANCE_VARIABLE:
-    case OP_MOVEM_INSTANCE_VARIABLE:
-    case OP_POP_INSTANCE_VARIABLE_ORDERED:
-    case OP_MOVEM_INSTANCE_VARIABLE_ORDERED:
-    case OP_INSTANCE_REF:
-    case OP_INSTANCE_SET:
-    case OP_INSTANCE_LOC:
-    case OP_SET_TAG:
-    case OP_FAST_AREF_1:
-    case OP_FAST_ASET_1:
+    case CPU_OP_ROUTE_LISP:
         return ivory_isa_exec_lisp(cpu, hw);
-
+    case CPU_OP_ROUTE_CALL:
+        return ivory_isa_exec_call(cpu, hw);
+    case CPU_OP_ROUTE_SYS:
+        return ivory_isa_exec_sys(cpu, hw);
     default:
         return ivory_cpu_take_trap(cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + op),
                                    (uint32_t)cpu->pc.q.pointer, op, true);
     }
 }
 
-static bool cpu_opcode_always_sets_pc(uint8_t op) {
-    switch (op) {
-    case OP_JUMP:
-    case OP_BRANCH:
-    case OP_FINISH_CALL_N:
-    case OP_FINISH_CALL_N_APPLY:
-    case OP_FINISH_CALL_TOS:
-    case OP_FINISH_CALL_TOS_APPLY:
-    case OP_ENTRY_REST_ACCEPTED:
-    case OP_ENTRY_REST_NOT_ACCEPTED:
-    case OP_RETURN_SINGLE:
-    case OP_RETURN_MULTIPLE:
-    case OP_RETURN_KLUDGE:
-        return true;
-    default:
-        return false;
-    }
-}
+/* Stack-local 64-entry direct-mapped instruction page cache for ivory_cpu_run() */
+#define CPU_ICACHE_SLOTS 64U
+#define CPU_ICACHE_MASK  (CPU_ICACHE_SLOTS - 1U)
 
-static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
-                                            uint32_t *ic_epoch, const IvoryWord **ic_page) {
+typedef struct CpuIcache64 {
+    uint32_t         vpn[CPU_ICACHE_SLOTS];
+    uint32_t         epoch[CPU_ICACHE_SLOTS];
+    const IvoryWord *page[CPU_ICACHE_SLOTS];
+} CpuIcache64;
+
+static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, CpuIcache64 *ic) {
     if (IVORY_UNLIKELY(!cpu)) {
         return IVORY_ERR_INVALID_ARG;
     }
@@ -1081,7 +1099,8 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
     /* Record instruction-start SP before any pre-fetch or instruction pre-trap */
     cpu->macro_sp = cpu->sp;
 
-    MerlinBoard *board = (cpu->mem != NULL) ? cpu->mem->board : NULL;
+    IvoryMem *mem = cpu->mem;
+    MerlinBoard *board = (mem != NULL) ? mem->board : NULL;
 
     /* Check asynchronous interrupts / preempt / trace pending before fetch
      * Priority per I-Machine Spec § 5.5.6-5.5.7 (pp. 290-292):
@@ -1091,27 +1110,31 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
      *   4. TRACE               (0o5104) when cr.trace_pending
      */
     if (IVORY_LIKELY(!cpu->cr.bits.call_started)) {
-        if (IVORY_UNLIKELY(board != NULL && board->irq_active_cached != 0U)) {
-            if (merlin_high_prio_irq_asserted(board) &&
-                cpu->cr.bits.trap_mode <= IVORY_TRAP_MODE_EXTRA_STACK) {
-                return ivory_cpu_take_trap(cpu, IVORY_TRAP_HIGH_PRIO_SEQ_BREAK,
-                                           (uint32_t)cpu->pc.q.pointer, 0U, false);
+        if (IVORY_UNLIKELY((board != NULL && board->irq_active_cached != 0U) ||
+                           (cpu->preempt_reg & 0x01U) != 0U ||
+                           cpu->cr.bits.trace_pending != 0U)) {
+            if (board != NULL && board->irq_active_cached != 0U) {
+                if (merlin_high_prio_irq_asserted(board) &&
+                    cpu->cr.bits.trap_mode <= IVORY_TRAP_MODE_EXTRA_STACK) {
+                    return ivory_cpu_take_trap(cpu, IVORY_TRAP_HIGH_PRIO_SEQ_BREAK,
+                                               (uint32_t)cpu->pc.q.pointer, 0U, false);
+                }
+                if (merlin_low_prio_irq_asserted(board) &&
+                    cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
+                    return ivory_cpu_take_trap(cpu, IVORY_TRAP_LOW_PRIO_SEQ_BREAK,
+                                               (uint32_t)cpu->pc.q.pointer, 0U, false);
+                }
             }
-            if (merlin_low_prio_irq_asserted(board) &&
+            if ((cpu->preempt_reg & 0x01U) != 0U &&
                 cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
-                return ivory_cpu_take_trap(cpu, IVORY_TRAP_LOW_PRIO_SEQ_BREAK,
+                return ivory_cpu_take_trap(cpu, IVORY_TRAP_PREEMPT_REQUEST,
                                            (uint32_t)cpu->pc.q.pointer, 0U, false);
             }
-        }
-        if (IVORY_UNLIKELY((cpu->preempt_reg & 0x01U) != 0U &&
-                           cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR)) {
-            return ivory_cpu_take_trap(cpu, IVORY_TRAP_PREEMPT_REQUEST,
-                                       (uint32_t)cpu->pc.q.pointer, 0U, false);
-        }
-        if (IVORY_UNLIKELY(cpu->cr.bits.trace_pending != 0U)) {
-            cpu->cr.bits.trace_pending = 0U;
-            return ivory_cpu_take_trap(cpu, IVORY_TRAP_TRACE,
-                                       (uint32_t)cpu->pc.q.pointer, 0U, false);
+            if (cpu->cr.bits.trace_pending != 0U) {
+                cpu->cr.bits.trace_pending = 0U;
+                return ivory_cpu_take_trap(cpu, IVORY_TRAP_TRACE,
+                                           (uint32_t)cpu->pc.q.pointer, 0U, false);
+            }
         }
     }
 
@@ -1127,16 +1150,20 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
     uint32_t fetch_vma = (uint32_t)cpu->pc.q.pointer;
     IvoryWord instr_word;
     IvoryStatus st;
-    if (IVORY_LIKELY(!cpu->trace_enabled && ic_page != NULL && ic_vpn != NULL &&
-                     ic_epoch != NULL && cpu->mem != NULL)) {
+    if (IVORY_LIKELY(!cpu->trace_enabled && ic != NULL && mem != NULL)) {
         uint32_t vpn = fetch_vma >> IVORY_PAGE_OFFSET_BITS;
-        if (IVORY_UNLIKELY(vpn != *ic_vpn || *ic_page == NULL ||
-                           cpu->mem->map_epoch != *ic_epoch)) {
-            *ic_page = ivory_mem_resolve_icache_page(cpu, fetch_vma, ic_epoch);
-            *ic_vpn = (*ic_page != NULL) ? vpn : UINT32_MAX;
+        uint32_t slot = vpn & CPU_ICACHE_MASK;
+        const IvoryWord *page = ic->page[slot];
+        if (IVORY_UNLIKELY(page == NULL || ic->vpn[slot] != vpn ||
+                           ic->epoch[slot] != mem->map_epoch)) {
+            uint32_t resolved_epoch = 0U;
+            page = ivory_mem_resolve_icache_page(cpu, fetch_vma, &resolved_epoch);
+            ic->page[slot] = page;
+            ic->vpn[slot] = (page != NULL) ? vpn : UINT32_MAX;
+            ic->epoch[slot] = resolved_epoch;
         }
-        if (IVORY_LIKELY(*ic_page != NULL)) {
-            instr_word = (*ic_page)[fetch_vma & 0xFFU];
+        if (IVORY_LIKELY(page != NULL)) {
+            instr_word = page[fetch_vma & 0xFFU];
             instr_word.raw &= IVORY_WORD_MASK;
             st = IVORY_OK;
         } else {
@@ -1174,11 +1201,22 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
                               : (uint32_t)instr_word.packed_instr.even_instr;
         IvoryHalfwordInstr hw;
         hw.raw = hw_raw & IVORY_HALFWORD_MASK;
-        st = cpu_dispatch_packed_opcode(cpu, hw);
-        if (st == IVORY_OK &&
-            !cpu_opcode_always_sets_pc((uint8_t)hw.stack_op.opcode) &&
-            cpu->pc.raw == old_pc.raw) {
-            ivory_cpu_advance_pc_sequential(cpu, (IvoryCdrCode)instr_word.q.cdr_code, false);
+        uint8_t op = (uint8_t)hw.stack_op.opcode;
+        st = cpu_dispatch_packed_opcode(cpu, hw, op);
+        if (IVORY_LIKELY(st == IVORY_OK) && !k_always_sets_pc[op] && cpu->pc.raw == old_pc.raw) {
+            IvoryInstructionSequenceCode seq = (IvoryInstructionSequenceCode)instr_word.q.cdr_code;
+            if (IVORY_LIKELY(seq == IVORY_SEQ_PC_PLUS_1)) {
+                if (pc_dtp == DTP_EVEN_PC) {
+                    cpu->pc = ivory_make_word(IVORY_CDR_NEXT, DTP_ODD_PC, fetch_vma);
+                } else {
+                    cpu->pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, fetch_vma + 1U);
+                }
+            } else if (seq == IVORY_SEQ_PC_EVEN_2_ODD_3) {
+                cpu->pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC,
+                                          fetch_vma + ((pc_dtp == DTP_ODD_PC) ? 2U : 1U));
+            } else {
+                ivory_cpu_advance_pc_sequential(cpu, (IvoryCdrCode)seq, false);
+            }
         }
     } else if (pc_dtp == DTP_ODD_PC) {
         /* Fullword instructions/constants cannot begin at Odd PC */
@@ -1191,7 +1229,7 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
         }
     } else if (instr_word.q.data_type == DTP_EXTERNAL_VALUE_CELL_POINTER) {
         IvoryWord val;
-        if (!cpu->mem) {
+        if (!mem) {
             st = IVORY_ERR_BUS_FAULT;
         } else {
             st = ivory_mem_cycle_read(cpu, (uint32_t)instr_word.q.pointer,
@@ -1250,16 +1288,19 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, uint32_t *ic_vpn,
 }
 
 IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
-    return cpu_step_internal(cpu, NULL, NULL, NULL);
+    return cpu_step_internal(cpu, NULL);
 }
 
 IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma, bool has_break) {
     if (IVORY_UNLIKELY(!cpu)) {
         return IVORY_ERR_INVALID_ARG;
     }
-    uint32_t ic_vpn = UINT32_MAX;
-    uint32_t ic_epoch = 0U;
-    const IvoryWord *ic_page = NULL;
+    CpuIcache64 ic;
+    for (uint32_t i = 0U; i < CPU_ICACHE_SLOTS; i++) {
+        ic.vpn[i] = UINT32_MAX;
+        ic.epoch[i] = 0U;
+        ic.page[i] = NULL;
+    }
     uint64_t steps = 0U;
     while (IVORY_LIKELY(!cpu->halted)) {
         if (IVORY_UNLIKELY(max_steps > 0U && steps >= max_steps)) {
@@ -1268,7 +1309,7 @@ IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma,
         if (IVORY_UNLIKELY(has_break && (uint32_t)cpu->pc.q.pointer == break_vma)) {
             return IVORY_OK;
         }
-        IvoryStatus st = cpu_step_internal(cpu, &ic_vpn, &ic_epoch, &ic_page);
+        IvoryStatus st = cpu_step_internal(cpu, &ic);
         steps++;
         if (IVORY_UNLIKELY(st != IVORY_OK && st != IVORY_TRAP_TAKEN)) {
             return st;
