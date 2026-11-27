@@ -1056,6 +1056,163 @@ static void test_fast_paths_epoch_and_icache(void) {
     printf("PASS: test_fast_paths_epoch_and_icache\n");
 }
 
+static uint32_t ref_pht_hash_scalar(uint32_t vma) {
+    #define VBIT(n) (((vma) >> (n)) & 1U)
+    uint32_t h = 0U;
+    h |= (VBIT(12) ^ VBIT(27)) << 3;
+    h |= (VBIT(11) ^ VBIT(28)) << 4;
+    h |= (VBIT(10) ^ VBIT(29)) << 5;
+    h |= (VBIT(9)  ^ VBIT(30)) << 6;
+    h |= (VBIT(8)  ^ VBIT(31)) << 7;
+    h |= (VBIT(13) ^ VBIT(20)) << 8;
+    h |= (VBIT(14) ^ VBIT(22)) << 9;
+    h |= (VBIT(15) ^ VBIT(21)) << 10;
+    h |= (VBIT(16) ^ VBIT(26)) << 11;
+    h |= (VBIT(17) ^ VBIT(25)) << 12;
+    h |= (VBIT(18) ^ VBIT(24)) << 13;
+    h |= (VBIT(19) ^ VBIT(23)) << 14;
+    h |= (VBIT(12) ^ VBIT(16)) << 15;
+    h |= (VBIT(11) ^ VBIT(17)) << 16;
+    h |= (VBIT(10) ^ VBIT(18)) << 17;
+    h |= (VBIT(9)  ^ VBIT(19)) << 18;
+    h |= (VBIT(8)  ^ VBIT(20)) << 19;
+    h |= (VBIT(13) ^ VBIT(25)) << 20;
+    h |= (VBIT(14) ^ VBIT(26)) << 21;
+    h |= (VBIT(15) ^ VBIT(27)) << 22;
+    h |= (VBIT(21) ^ VBIT(31)) << 23;
+    h |= (VBIT(22) ^ VBIT(30)) << 24;
+    h |= (VBIT(23) ^ VBIT(29)) << 25;
+    #undef VBIT
+    return h;
+}
+
+static void test_pht_hash_dcache_coherence_and_fast_data_read(void) {
+    /* 1. Grouped bit-run ivory_pht_hash() vs bit-by-bit reference */
+    assert(ivory_pht_hash(0U) == ref_pht_hash_scalar(0U));
+    for (uint32_t b = 0U; b < 32U; b++) {
+        uint32_t v = UINT32_C(1) << b;
+        assert(ivory_pht_hash(v) == ref_pht_hash_scalar(v));
+    }
+    uint64_t rng = UINT64_C(0x9E3779B97F4A7C15);
+    for (uint32_t i = 0U; i < 100000U; i++) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        uint32_t vma = (uint32_t)((rng * UINT64_C(0x2545F4914F6CDD1D)) >> 32);
+        assert(ivory_pht_hash(vma) == ref_pht_hash_scalar(vma));
+    }
+
+    /* 2. IvoryDcache write coherence (way0 & way1) with zero false positives */
+    IvoryMem mem;
+    MerlinBoard board;
+    IvoryCpu cpu;
+    setup_env(&mem, &board, &cpu);
+    assert(mem.dcache != NULL);
+
+    uint32_t ppn_a = 0x00000005U;
+    uint32_t ppn_b = 0x00000084U; /* (0x84 ^ (0x84>>7)) & 0x7F == (4 ^ 1) == 5 -> same set as ppn_a! */
+    uint32_t ppn_c = 0x00000006U; /* different set */
+    uint32_t set_ab = ivory_dcache_set_idx(ppn_a);
+    uint32_t set_c = ivory_dcache_set_idx(ppn_c);
+    assert(ivory_dcache_set_idx(ppn_b) == set_ab);
+    assert(set_c != set_ab);
+
+    mem.dcache->ppn_pair[set_ab] = ((uint64_t)ppn_b << 32) | (uint64_t)ppn_a;
+    mem.dcache->ppn_pair[set_c]  = (UINT64_C(0xFFFFFFFF) << 32) | (uint64_t)ppn_c;
+
+    /* Writing an unrelated PPN in the same set must NOT invalidate ppn_a or ppn_b */
+    uint32_t ppn_other_same_set = 0x00000107U; /* (0x107 ^ 2) & 0x7F == 5 */
+    assert(ivory_dcache_set_idx(ppn_other_same_set) == set_ab);
+    ivory_mem_note_ram_write_pma(&mem, ppn_other_same_set << IVORY_PAGE_OFFSET_BITS);
+    assert((uint32_t)mem.dcache->ppn_pair[set_ab] == ppn_a);
+    assert((uint32_t)(mem.dcache->ppn_pair[set_ab] >> 32) == ppn_b);
+    assert((uint32_t)mem.dcache->ppn_pair[set_c] == ppn_c);
+
+    /* Writing ppn_a via Zone 31 fast path invalidates way0 ONLY */
+    assert(ivory_mem_cycle_write(&cpu, 0xF8000000U | (ppn_a << 8) | 0x10U, DTP_LOCATIVE,
+                                 IVORY_MEM_RAW_READ,
+                                 ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 42U), NULL) == IVORY_OK);
+    assert((uint32_t)mem.dcache->ppn_pair[set_ab] == IVORY_DCACHE_EMPTY_PPN);
+    assert((uint32_t)(mem.dcache->ppn_pair[set_ab] >> 32) == ppn_b);
+    assert((uint32_t)mem.dcache->ppn_pair[set_c] == ppn_c);
+
+    /* Writing ppn_b via ivory_mem_raw_write_pma invalidates way1 ONLY */
+    assert(ivory_mem_raw_write_pma(&mem, (ppn_b << 8) | 0x20U,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 99U)) == IVORY_OK);
+    assert(mem.dcache->ppn_pair[set_ab] == UINT64_C(0xFFFFFFFFFFFFFFFF));
+    assert((uint32_t)mem.dcache->ppn_pair[set_c] == ppn_c);
+
+    /* ivory_mem_mark_ram_dirty invalidates ppn_c too */
+    ivory_mem_mark_ram_dirty(&mem, ppn_c << 8, 16U);
+    assert((uint32_t)mem.dcache->ppn_pair[set_c] == IVORY_DCACHE_EMPTY_PPN);
+
+    /* 3. ivory_mem_invalidate_map_cache and ivory_mem_reset flush all ppn_pair entries */
+    mem.dcache->ppn_pair[set_ab] = ((uint64_t)ppn_b << 32) | (uint64_t)ppn_a;
+    ivory_mem_invalidate_map_cache(&mem);
+    for (uint32_t s = 0U; s < IVORY_DCACHE_SETS; s++) {
+        assert(mem.dcache->ppn_pair[s] == UINT64_C(0xFFFFFFFFFFFFFFFF));
+    }
+    mem.dcache->ppn_pair[set_c] = (uint64_t)ppn_c;
+    ivory_mem_reset(&mem);
+    for (uint32_t s = 0U; s < IVORY_DCACHE_SETS; s++) {
+        assert(mem.dcache->ppn_pair[s] == UINT64_C(0xFFFFFFFFFFFFFFFF));
+    }
+
+    /* 4. ivory_fast_data_read() parity with ivory_mem_cycle_read(IVORY_MEM_DATA_READ) */
+    IvoryWord z31_val = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0x13579U);
+    assert(ivory_mem_raw_write_pma(&mem, 0x00001000U, z31_val) == IVORY_OK);
+    IvoryWord fast_out = { 0 }, slow_out = { 0 };
+    cpu.memory_data.raw = 0U;
+    assert(ivory_fast_data_read(&cpu, 0xF8001000U, DTP_LOCATIVE, &fast_out) == IVORY_OK);
+    assert(fast_out.raw == z31_val.raw && cpu.memory_data.raw == z31_val.raw);
+    assert(ivory_mem_cycle_read(&cpu, 0xF8001000U, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &slow_out, NULL) == IVORY_OK);
+    assert(fast_out.raw == slow_out.raw);
+
+    /* Forwarding pointer falls back seamlessly */
+    assert(ivory_mem_raw_write_pma(&mem, 0x00001001U,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, 0xF8001000U)) == IVORY_OK);
+    assert(ivory_fast_data_read(&cpu, 0xF8001001U, DTP_LOCATIVE, &fast_out) == IVORY_OK);
+    assert(fast_out.raw == z31_val.raw);
+
+    /* DTP_NULL & DTP_GC_FORWARD trap identically */
+    assert(ivory_mem_raw_write_pma(&mem, 0x00001002U,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, 0U)) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, 0x00001003U,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_GC_FORWARD, 0x10U)) == IVORY_OK);
+    reset_stubs();
+    assert(ivory_fast_data_read(&cpu, 0xF8001002U, DTP_LOCATIVE, &fast_out) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR &&
+           g_last_microstate == IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
+    reset_stubs();
+    assert(ivory_fast_data_read(&cpu, 0xF8001003U, DTP_LOCATIVE, &fast_out) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_ERROR &&
+           g_last_microstate == IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
+
+    /* Mapped RAM read + transport_trap check on oldspace vs newspace pointer */
+    uint32_t m_vma = 0x18002000U;
+    uint32_t m_ppn = 0x0030U;
+    uint32_t m_pma = m_ppn << IVORY_PAGE_OFFSET_BITS;
+    ivory_mem_load_map_entry(&mem, m_vma, make_pht1_raw(m_ppn, true, false, false, true, 0U), false);
+    cpu.zone_oldspace = (1U << 6); /* Zone 6 oldspace */
+
+    IvoryWord new_ptr = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, (4U << 27) | 0x20U);
+    IvoryWord old_ptr = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, (6U << 27) | 0x20U);
+    assert(ivory_mem_raw_write_pma(&mem, m_pma + 0U, new_ptr) == IVORY_OK);
+    assert(ivory_mem_raw_write_pma(&mem, m_pma + 1U, old_ptr) == IVORY_OK);
+
+    reset_stubs();
+    assert(ivory_fast_data_read(&cpu, m_vma + 0U, DTP_LOCATIVE, &fast_out) == IVORY_OK);
+    assert(fast_out.raw == new_ptr.raw && cpu.memory_data.raw == new_ptr.raw && g_trap_calls == 0U);
+
+    reset_stubs();
+    assert(ivory_fast_data_read(&cpu, m_vma + 1U, DTP_LOCATIVE, &fast_out) == IVORY_TRAP_TAKEN);
+    assert(g_trap_calls == 1U && g_last_trap == IVORY_TRAP_TRANSPORT &&
+           cpu.memory_data.raw == old_ptr.raw);
+
+    ivory_mem_destroy(&mem);
+    printf("PASS: test_pht_hash_dcache_coherence_and_fast_data_read\n");
+}
+
 int main(void) {
     test_lifecycle_and_physical_routing();
     test_zone31_dtp_phys_and_stack_cache();
@@ -1064,6 +1221,7 @@ int main(void) {
     test_side_effect_free_peek();
     test_dirty_bitmaps_and_watchpoints();
     test_fast_paths_epoch_and_icache();
+    test_pht_hash_dcache_coherence_and_fast_data_read();
     printf("ALL MEM TESTS PASSED\n");
     return 0;
 }

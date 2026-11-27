@@ -200,16 +200,15 @@ IvoryStatus ifep_install(const IfepImage *img, IvoryMem *mem) {
                 if (!mem->boot_prom || prom_off >= mem->boot_prom_words) {
                     return IVORY_ERR_BUS_FAULT;
                 }
-                mem->boot_prom[prom_off] = sec->words[i];
-            } else if (mem->ram && pma < mem->ram_words) {
-                mem->ram[pma] = sec->words[i];
-                if (mem->ram_dirty_bitmap) {
-                    uint32_t pg = pma / IVORY_SNAP_PAGE_WORDS;
-                    uint32_t widx = pg >> 6;
-                    if (widx < mem->ram_dirty_words) {
-                        mem->ram_dirty_bitmap[widx] |= (UINT64_C(1) << (pg & 63U));
-                    }
+                mem->boot_prom[(size_t)prom_off] = sec->words[i];
+                if (mem->dcache != NULL) {
+                    ivory_dcache_invalidate_ppn(
+                        mem->dcache,
+                        IVORY_DCACHE_PROM_SENTINEL | (prom_off >> IVORY_PAGE_OFFSET_BITS));
                 }
+            } else if (mem->ram && pma < mem->ram_words) {
+                mem->ram[(size_t)pma] = sec->words[i];
+                ivory_mem_note_ram_write_pma(mem, pma);
             } else {
                 return IVORY_ERR_BUS_FAULT;
             }

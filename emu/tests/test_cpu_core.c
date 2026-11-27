@@ -26,6 +26,7 @@ static uint64_t g_stub_merlin_calls = 0U;
 static uint64_t g_stub_dma_service_calls = 0U;
 static uint64_t g_stub_icache_resolve_calls = 0U;
 static bool g_stub_icache_enabled = true;
+static uint64_t g_stub_us_until_timer_irq = UINT64_MAX;
 static uint32_t g_stub_map_cache_invalidations = 0U;
 static IvoryWord g_stub_boot_comm[IVORY_BOOT_COMM_AREA_WORDS];
 static bool g_fault_read_enabled = false;
@@ -64,6 +65,7 @@ static void reset_test_env(IvoryCpu *cpu, IvoryMem *mem, MerlinBoard *board, uin
     g_stub_dma_service_calls = 0U;
     g_stub_icache_resolve_calls = 0U;
     g_stub_icache_enabled = true;
+    g_stub_us_until_timer_irq = UINT64_MAX;
     g_stub_map_cache_invalidations = 0U;
     g_fault_read_enabled = false;
     g_fault_read_vma = 0U;
@@ -126,7 +128,7 @@ void merlin_refresh_irq_cache(MerlinBoard *board) {
 
 uint64_t merlin_us_until_next_timer_irq(const MerlinBoard *board) {
     (void)board;
-    return UINT64_MAX;
+    return g_stub_us_until_timer_irq;
 }
 
 bool merlin_irq_asserted(const MerlinBoard *board) {
@@ -289,14 +291,76 @@ IvoryStatus ivory_cpu_resolve_operand(IvoryCpu *cpu, IvoryHalfwordInstr instr,
 }
 
 IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
-    if (instr.stack_op.opcode == OP_PUSH) {
+    uint32_t op = instr.stack_op.opcode;
+    if (op == OP_PUSH) {
         IvoryWord v;
-        IvoryStatus st = ivory_cpu_resolve_operand(cpu, instr, true, false, &v);
+        IvoryStatus st = ivory_cpu_resolve_operand(cpu, instr, false, false, &v);
         if (st != IVORY_OK) {
             return st;
         }
         v.q.cdr_code = IVORY_CDR_NEXT;
         return ivory_cpu_push(cpu, v);
+    }
+    if (op == OP_POP) {
+        uint32_t ea = 0U;
+        IvoryStatus st = ivory_cpu_resolve_address(cpu, instr, &ea);
+        if (st != IVORY_OK) {
+            return st;
+        }
+        IvoryWord v;
+        st = ivory_cpu_pop(cpu, &v);
+        if (st != IVORY_OK) {
+            return st;
+        }
+        return ivory_cpu_write_stack(cpu, ea, v);
+    }
+    if (op == OP_MOVEM) {
+        uint32_t ea = 0U;
+        IvoryStatus st = ivory_cpu_resolve_address(cpu, instr, &ea);
+        if (st != IVORY_OK) {
+            return st;
+        }
+        return ivory_cpu_write_stack(cpu, ea, ivory_cpu_tos(cpu));
+    }
+    if (op == OP_BRANCH) {
+        int32_t off = (int32_t)(int16_t)((instr.immed10_op.immed10 & 0x3FFU) << 6) >> 6;
+        uint64_t cur_hw = ((uint64_t)cpu->pc.q.pointer << 1) |
+                          ((cpu->pc.q.data_type == DTP_ODD_PC) ? 1ULL : 0ULL);
+        uint64_t tgt_hw = (uint64_t)((int64_t)cur_hw + (int64_t)off);
+        cpu->pc = ivory_make_word(IVORY_CDR_NEXT,
+                                  (tgt_hw & 1ULL) ? DTP_ODD_PC : DTP_EVEN_PC,
+                                  (uint32_t)(tgt_hw >> 1));
+        return IVORY_OK;
+    }
+    if (op >= OP_BRANCH_TRUE && op <= OP_BRANCH_FALSE_AND_NO_POP_ELSE_NO_POP_EXTRA_POP) {
+        bool branch_on_true = ((op & 8U) == 0U);
+        uint32_t no_pop_base = (op >> 2) & 1U;
+        uint32_t taken_pops = 1U + ((op >> 1) & 1U) - no_pop_base;
+        uint32_t else_pops = 1U + (op & 1U) - no_pop_base;
+        bool is_true = (ivory_cpu_tos(cpu).q.data_type != DTP_NIL);
+        bool taken = branch_on_true ? is_true : !is_true;
+        int32_t off = (int32_t)(int16_t)((instr.immed10_op.immed10 & 0x3FFU) << 6) >> 6;
+        if (taken && off == 0) {
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)cpu->pc.q.pointer,
+                                       IVORY_REV4_USTATE_BRANCH_DOT_ERROR, false);
+        }
+        uint32_t pops = taken ? taken_pops : else_pops;
+        for (uint32_t i = 0U; i < pops; i++) {
+            IvoryWord discard;
+            IvoryStatus st = ivory_cpu_pop(cpu, &discard);
+            if (st != IVORY_OK) {
+                return st;
+            }
+        }
+        if (taken) {
+            uint64_t cur_hw = ((uint64_t)cpu->pc.q.pointer << 1) |
+                              ((cpu->pc.q.data_type == DTP_ODD_PC) ? 1ULL : 0ULL);
+            uint64_t tgt_hw = (uint64_t)((int64_t)cur_hw + (int64_t)off);
+            cpu->pc = ivory_make_word(IVORY_CDR_NEXT,
+                                      (tgt_hw & 1ULL) ? DTP_ODD_PC : DTP_EVEN_PC,
+                                      (uint32_t)(tgt_hw >> 1));
+        }
+        return IVORY_OK;
     }
     return IVORY_ERR_UNIMPLEMENTED_OPCODE;
 }
@@ -2354,6 +2418,251 @@ static void test_boot_spy_halt_vector(void) {
     assert(cpu.pc.q.pointer == UINT32_C(0xF8001300));
 }
 
+static void setup_lockstep_program(IvoryCpu *cpu, IvoryMem *mem, MerlinBoard *board,
+                                   IvoryDcache *dcache) {
+    reset_test_env(cpu, mem, board, UINT32_C(0xF80010FC));
+    mem->dcache = dcache;
+    cpu->cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+
+    /*
+     * Program spanning page boundary 0x10 -> 0x11 exercising:
+     *   - Fullword constants & CDR=3 -> CDR=2 -> CDR=3 interleaved sequencing
+     *   - OP_PUSH (IMM, FP, LP, SP), OP_MOVEM, OP_POP, OP_ADD
+     *   - Intra-page OP_BRANCH & OP_BRANCH_TRUE / OP_BRANCH_FALSE
+     *   - Fullword CALL_COMPILED_EVEN + FINISH_CALL_N + ENTRY + RETURN_SINGLE
+     *   - Page exit across 0x10FF -> 0x1100 and OP_HALT
+     */
+    /* 0x10FC (CDR=0): Even PUSH imm 200 (unsigned!), Odd MOVEM LP|0 (will store once pushed) */
+    g_ram[0x10FC] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 200U),
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 10U));
+    /* 0x10FD (CDR=0): Even POP SP|254 (overwrites 200 with 10), Odd PUSH imm 30 */
+    g_ram[0x10FD] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_POP, IVORY_ADDR_SP, 254U),
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 30U));
+    /* 0x10FE (CDR=0): Even ADD SP|0 (10 + 30 = 40), Odd BRANCH_TRUE_NO_POP +3 -> EVEN:0x1100 */
+    g_ram[0x10FE] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_ADD, IVORY_ADDR_SP, 0U),
+                              hw_imm10(OP_BRANCH_TRUE_NO_POP, 3U));
+    /* 0x10FF: skipped by branch (trap if reached) */
+    g_ram[0x10FF] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+
+    /* Page 0x11: 0x1100 (CDR=3): fullword CALL_COMPILED_EVEN -> 0xF8001120 */
+    g_ram[0x1100] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8001120));
+    /* 0x1101 (CDR=0): Even PUSH imm 7 | Odd FINISH_CALL_N (1 arg -> imm8=2, disp=VALUE=1) */
+    g_ram[0x1101] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 7U),
+                              hw_imm10(OP_FINISH_CALL_N, (1U << 8) | 2U));
+    /* 0x1102 (CDR=0): Even ADD SP|0 (40 + callee_ret), Odd BRANCH +2 -> ODD:0x1103 */
+    g_ram[0x1102] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_ADD, IVORY_ADDR_SP, 0U),
+                              hw_imm10(OP_BRANCH, 2U));
+    /* 0x1103 (CDR=2 -> -1!): Even ADD SP|0 (executed after Odd!) | Odd PUSH imm 5 (jumps to EVEN:0x1103!) */
+    /* Wait: CDR=2 on Even advances to ODD:0x1102! Instead test standard CDR=0 -> 3 -> 2 -> 3: */
+    g_ram[0x1102] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_ADD, IVORY_ADDR_SP, 0U),
+                              hw_imm10(OP_BRANCH, 3U)); /* ODD:0x1102 + 3 = EVEN:0x1104 */
+    g_ram[0x1103] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+    /* 0x1104 (CDR=0): Even NO_OP | Odd PUSH imm 5 (falls through to 0x1105) */
+    g_ram[0x1104] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_NO_OP, 0U, 0U),
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 5U));
+    /* 0x1105 (CDR=3): Fullword constant 1000 (stride +2 -> EVEN:0x1106) */
+    g_ram[0x1105] = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 1000U);
+    /* 0x1106 (CDR=0): Even ADD SP|0 (5 + 1000 = 1005) | Odd ADD SP|0 (acc + 1005) */
+    g_ram[0x1106] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_ADD, IVORY_ADDR_SP, 0U),
+                              hw_enc(OP_ADD, IVORY_ADDR_SP, 0U));
+    /* 0x1107 (CDR=3): Even HALT */
+    g_ram[0x1107] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+
+    /* Callee at 0x1120: takes 1 arg (FP|2 = 7), pushes 11, adds -> 18, returns TOS */
+    g_ram[0x1120] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 3U, 3U);
+    g_ram[0x1121] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                              hw_enc(OP_ADD, IVORY_ADDR_IMMEDIATE, 11U));
+    g_ram[0x1122] = pack_pair(IVORY_CDR_JUMP,
+                              hw_imm10(OP_RETURN_SINGLE, IVORY_REG_TOS),
+                              0U);
+}
+
+static void test_dcache_and_threaded_loop(void) {
+    IvoryDcache *dcache = ivory_dcache_init();
+    assert(dcache != NULL);
+    assert(dcache->core_cookie != 0U);
+
+    /* 1. Verify decoded strides, fullword tags, traps & boundary sentinels */
+    IvoryWord raw_page[IVORY_SNAP_PAGE_WORDS];
+    memset(raw_page, 0, sizeof(raw_page));
+    /* Word 0 (CDR=2): Even PUSH imm 1 (stride -1 -> slot -1 = PAGE_EXIT), Odd NO_OP (stride -1 -> slot 0) */
+    raw_page[0] = pack_pair(IVORY_CDR_NORMAL,
+                            hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 1U),
+                            hw_enc(OP_NO_OP, 0U, 0U));
+    /* Word 1 (CDR=1 = FENCE): both Even & Odd -> HANDLER_TRAP_FENCE */
+    raw_page[1] = pack_pair(IVORY_CDR_NIL, hw_enc(OP_NO_OP, 0U, 0U), hw_enc(OP_NO_OP, 0U, 0U));
+    /* Word 2 (CDR=0): fullword Fixnum 0x1234 -> Even HANDLER_FW_PUSH_CONST (+2), Odd HANDLER_TRAP_ODD_FULLWORD */
+    raw_page[2] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x1234));
+    /* Word 3 (CDR=2): fullword EVCP -> Even HANDLER_FW_PUSH_EVCP (-1), Odd HANDLER_TRAP_ODD_FULLWORD */
+    raw_page[3] = ivory_make_word(IVORY_CDR_NORMAL, DTP_EXTERNAL_VALUE_CELL_POINTER, UINT32_C(0xF8002000));
+    /* Word 4 (CDR=3): fullword CALL_COMPILED_ODD -> Even HANDLER_FW_CALL_COMPILED_ODD (+2) */
+    raw_page[4] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_ODD, UINT32_C(0xF8003000));
+    /* Word 5 (CDR=0): illegal fullword DTP_NULL -> Even HANDLER_TRAP_ILLEGAL_FULLWORD */
+    raw_page[5] = ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, 0U);
+    /* Word 6 (CDR=0): Even unimplemented opcode 0374 -> HANDLER_TRAP_UNIMP_OPCODE */
+    raw_page[6] = pack_pair(IVORY_CDR_NEXT, hw_enc(0374U, 0U, 0U), hw_enc(OP_NO_OP, 0U, 0U));
+    /* Word 255 (CDR=3): Even NO_OP (+2 -> slot 512 PAGE_EXIT), Odd NO_OP (+3 -> slot 514 PAGE_EXIT) */
+    raw_page[255] = pack_pair(IVORY_CDR_JUMP, hw_enc(OP_NO_OP, 0U, 0U), hw_enc(OP_NO_OP, 0U, 0U));
+
+    IvoryDecodedPage *dp = ivory_dcache_lookup_or_decode(dcache, 0x10U, raw_page);
+    assert(dp != NULL);
+    IvoryDecodedSlot *slots = DPAGE_SLOTS(dp);
+
+    /* Boundary sentinels: slot -1 and slots 512..514 */
+    assert(slots[-1].handler_id == HANDLER_PAGE_EXIT && slots[-1].stride == 0);
+    assert(slots[512].handler_id == HANDLER_PAGE_EXIT && slots[512].stride == 0);
+    assert(slots[513].handler_id == HANDLER_PAGE_EXIT && slots[513].stride == 0);
+    assert(slots[514].handler_id == HANDLER_PAGE_EXIT && slots[514].stride == 0);
+
+    /* Word 0 (CDR=2) */
+    assert(slots[0].handler_id == OP_PUSH && slots[0].stride == -1);
+    assert(slots[1].handler_id == OP_NO_OP && slots[1].stride == -1);
+    /* Word 1 (CDR=1 FENCE) */
+    assert(slots[2].handler_id == HANDLER_TRAP_FENCE);
+    assert(slots[3].handler_id == HANDLER_TRAP_FENCE);
+    /* Word 2 (Fullword constant) */
+    assert(slots[4].handler_id == HANDLER_FW_PUSH_CONST && slots[4].stride == 2);
+    assert(slots[4].aux == DTP_FIXNUM && slots[4].imm == UINT32_C(0x1234));
+    assert(slots[5].handler_id == HANDLER_TRAP_ODD_FULLWORD);
+    /* Word 3 (Fullword EVCP CDR=2 -> stride -1) */
+    assert(slots[6].handler_id == HANDLER_FW_PUSH_EVCP && slots[6].stride == -1);
+    assert(slots[7].handler_id == HANDLER_TRAP_ODD_FULLWORD);
+    /* Word 4 (Fullword call starter) */
+    assert(slots[8].handler_id == HANDLER_FW_CALL_COMPILED_ODD && slots[8].stride == 2);
+    assert(slots[8].imm == UINT32_C(0xF8003000));
+    /* Word 5 (Illegal fullword) */
+    assert(slots[10].handler_id == HANDLER_TRAP_ILLEGAL_FULLWORD);
+    /* Word 6 (Unimplemented opcode) */
+    assert(slots[12].handler_id == HANDLER_TRAP_UNIMP_OPCODE && slots[12].aux == 0374U);
+    /* Word 255 (CDR=3: Even +2 -> 512, Odd +3 -> 514) */
+    assert(slots[510].handler_id == OP_NO_OP && slots[510].stride == 2);
+    assert(slots[511].handler_id == OP_NO_OP && slots[511].stride == 3);
+    assert(slots[510 + slots[510].stride].handler_id == HANDLER_PAGE_EXIT);
+    assert(slots[511 + slots[511].stride].handler_id == HANDLER_PAGE_EXIT);
+    assert(slots[0 + slots[0].stride].handler_id == HANDLER_PAGE_EXIT);
+
+    /* 2. Verify core_cookie mismatch triggers automatic dcache flush (live reload safety) */
+    uintptr_t valid_cookie = dcache->core_cookie;
+    dcache->core_cookie ^= (uintptr_t)0x1234U;
+    raw_page[6] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_NO_OP, 0U, 0U), hw_enc(OP_NO_OP, 0U, 0U));
+    dp = ivory_dcache_lookup_or_decode(dcache, 0x10U, raw_page);
+    assert(dp != NULL);
+    assert(dcache->core_cookie == valid_cookie);
+    assert(DPAGE_SLOTS(dp)[12].handler_id == OP_NO_OP);
+
+    /* 3. Verify ivory_dcache_invalidate_ppn re-decodes modified page */
+    raw_page[6] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 9U), hw_enc(OP_NO_OP, 0U, 0U));
+    ivory_dcache_invalidate_ppn(dcache, 0x10U);
+    dp = ivory_dcache_lookup_or_decode(dcache, 0x10U, raw_page);
+    assert(dp != NULL);
+    assert(DPAGE_SLOTS(dp)[12].handler_id == OP_PUSH);
+
+    /* 4. Threaded loop: BRANCH_TRUE delta==0 -> BRANCH_DOT_ERROR & Odd fullword -> I_STAGE_ERROR */
+    IvoryCpu cpu;
+    IvoryMem mem;
+    MerlinBoard board;
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001200));
+    mem.dcache = dcache;
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8001280));
+    g_ram[0x1280] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+    g_ram[0x1200] = pack_pair(IVORY_CDR_NEXT,
+                              hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 1U),
+                              hw_imm10(OP_BRANCH_TRUE, 0U)); /* delta == 0! */
+    assert(ivory_cpu_run(&cpu, 10U, 0U, false) == IVORY_HALTED);
+    assert(cpu.last_trap == IVORY_TRAP_ERROR);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_BRANCH_DOT_ERROR);
+
+    /* Odd PC on fullword constant -> I_STAGE_ERROR */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001210));
+    mem.dcache = dcache;
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8001280));
+    g_ram[0x1280] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+    g_ram[0x1210] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 77U);
+    cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_ODD_PC, UINT32_C(0xF8001210));
+    assert(ivory_cpu_run(&cpu, 10U, 0U, false) == IVORY_HALTED);
+    assert(cpu.last_trap == IVORY_TRAP_ERROR);
+    assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_I_STAGE_ERROR);
+
+    /* 5. Verify 256-us timer batching parity in threaded loop */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001300));
+    mem.dcache = dcache;
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    for (uint32_t w = 0U; w < 200U; w++) {
+        g_ram[0x1300U + w] = pack_pair(IVORY_CDR_NEXT,
+                                       hw_enc(OP_NO_OP, 0U, 0U),
+                                       hw_enc(OP_NO_OP, 0U, 0U));
+    }
+    g_stub_us_until_timer_irq = UINT64_MAX;
+    assert(ivory_cpu_run(&cpu, 400U, 0U, false) == IVORY_OK);
+    assert(cpu.instr_count == 400U);
+    assert(g_stub_merlin_ticks == 100U); /* exact 400 / 4 */
+    assert(g_stub_merlin_calls == 1U);   /* batched into 1 single call! */
+
+    /* Shorter PIT horizon (5 us = 20 instrs): 40 instrs -> 10 us across 2 batched calls */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001300));
+    mem.dcache = dcache;
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    for (uint32_t w = 0U; w < 32U; w++) {
+        g_ram[0x1300U + w] = pack_pair(IVORY_CDR_NEXT,
+                                       hw_enc(OP_NO_OP, 0U, 0U),
+                                       hw_enc(OP_NO_OP, 0U, 0U));
+    }
+    g_stub_us_until_timer_irq = 5U;
+    assert(ivory_cpu_run(&cpu, 40U, 0U, false) == IVORY_OK);
+    assert(cpu.instr_count == 40U);
+    assert(g_stub_merlin_ticks == 10U);
+    assert(g_stub_merlin_calls == 2U);
+
+    /* 6. Lockstep parity: cpu_step_internal (ivory_cpu_step) vs threaded ivory_cpu_run() */
+    IvoryCpu cpu_ref, cpu_thr;
+    IvoryMem mem_ref, mem_thr;
+    MerlinBoard board_ref, board_thr;
+
+    setup_lockstep_program(&cpu_ref, &mem_ref, &board_ref, NULL);
+    IvoryStatus st_ref = IVORY_OK;
+    for (uint32_t i = 0U; i < 200U && !cpu_ref.halted; i++) {
+        st_ref = ivory_cpu_step(&cpu_ref);
+        if (st_ref != IVORY_OK && st_ref != IVORY_TRAP_TAKEN) {
+            break;
+        }
+    }
+    uint64_t ref_ticks = g_stub_merlin_ticks;
+    IvoryWord ref_tos = ivory_cpu_tos(&cpu_ref);
+
+    setup_lockstep_program(&cpu_thr, &mem_thr, &board_thr, dcache);
+    IvoryStatus st_thr = ivory_cpu_run(&cpu_thr, 200U, 0U, false);
+    uint64_t thr_ticks = g_stub_merlin_ticks;
+    IvoryWord thr_tos = ivory_cpu_tos(&cpu_thr);
+
+    /* Expected result: ((10 + 30) + (7 + 11)) + (5 + 1000) = 40 + 18 + 1005 = 1063 */
+    assert(st_ref == IVORY_HALTED && st_thr == IVORY_HALTED);
+    assert(ref_tos.q.data_type == DTP_FIXNUM && ref_tos.q.pointer == 1063U);
+    assert(thr_tos.raw == ref_tos.raw);
+    assert(cpu_thr.instr_count == cpu_ref.instr_count);
+    assert(cpu_thr.cycle_count == cpu_ref.cycle_count);
+    assert(cpu_thr.pc.raw == cpu_ref.pc.raw);
+    assert(cpu_thr.sp.raw == cpu_ref.sp.raw);
+    assert(cpu_thr.fp.raw == cpu_ref.fp.raw);
+    assert(cpu_thr.lp.raw == cpu_ref.lp.raw);
+    assert(cpu_thr.cr.raw == cpu_ref.cr.raw);
+    assert(thr_ticks == ref_ticks);
+
+    ivory_dcache_destroy(dcache);
+}
+
 int main(void) {
     test_cold_boot_and_internal_regs();
     test_stack_cache_spill_and_fill();
@@ -2366,6 +2675,7 @@ int main(void) {
     test_trap_on_exit_and_chained_return();
     test_error_trap_microstates();
     test_boot_spy_halt_vector();
+    test_dcache_and_threaded_loop();
     printf("test_cpu_core: ALL TESTS PASSED\n");
     return 0;
 }

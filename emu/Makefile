@@ -1,6 +1,13 @@
 TARGET_OS ?= native
+ISA_MODE ?= runtime
 SHELL_OPT_FLAGS ?= -O2
 PKG_CONFIG ?= pkg-config
+
+ifeq ($(ISA_MODE),portable)
+PORTABLE_CFLAGS := -DIVORY_FORCE_PORTABLE=1
+else
+PORTABLE_CFLAGS :=
+endif
 
 ifeq ($(TARGET_OS),windows)
 CC := x86_64-w64-mingw32-gcc
@@ -21,9 +28,13 @@ CONVERT_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -Iinclude
 PKG_CONFIG_ENV := $(if $(WIN_PKG_CONFIG_PATH),PKG_CONFIG_PATH="$(WIN_PKG_CONFIG_PATH)",)
 else
 CC ?= gcc
+ifeq ($(ISA_MODE),native)
 # Allow -march=native/-mtune=native inside Nix devShells (otherwise cc-wrapper strips them)
 export NIX_ENFORCE_NO_NATIVE := 0
 CORE_OPT_FLAGS ?= -O3 -march=native -mtune=native -funroll-loops
+else
+CORE_OPT_FLAGS ?= -O3 -funroll-loops
+endif
 BUILD_DIR := build
 EXE_EXT :=
 DLL_EXT := .so
@@ -39,7 +50,11 @@ CONVERT_CFLAGS := -std=c11 -D_FILE_OFFSET_BITS=64 -D_POSIX_C_SOURCE=200809L -Wal
 PKG_CONFIG_ENV :=
 endif
 
-CFLAGS := -std=c11 -Wall -Wextra -Werror $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS) -Iinclude
+ifeq ($(ISA_MODE),portable)
+CORE_OPT_FLAGS := -O3 -funroll-loops $(PORTABLE_CFLAGS)
+endif
+
+CFLAGS := -std=c11 -Wall -Wextra -Werror $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS) $(PORTABLE_CFLAGS) -Iinclude
 CORE_CFLAGS := -std=c11 -Wall -Wextra -Werror $(CORE_OPT_FLAGS) -g $(PIC_FLAGS) $(VIS_FLAGS) $(CORE_LTO_FLAGS) $(CORE_EXTRA_CFLAGS) -Iinclude
 
 SDL3_CFLAGS := $(shell $(PKG_CONFIG_ENV) $(PKG_CONFIG) --cflags sdl3 2>/dev/null)
@@ -77,6 +92,7 @@ HEADERS := \
 CORE_SRCS := \
 	$(SRC_DIR)/mem.c \
 	$(SRC_DIR)/cpu.c \
+	$(SRC_DIR)/cpu_decode.c \
 	$(SRC_DIR)/isa_stack.c \
 	$(SRC_DIR)/isa_arith.c \
 	$(SRC_DIR)/isa_lisp.c \
@@ -151,11 +167,11 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(OBJ_DIR)
 $(BUILD_DIR)/test_loader$(EXE_EXT): $(TEST_DIR)/test_loader.c $(TEST_OBJ_DIR)/loader.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_loader.c $(TEST_OBJ_DIR)/loader.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_mem$(EXE_EXT): $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_mem$(EXE_EXT): $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu_decode.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_cpu_core$(EXE_EXT): $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_cpu_core$(EXE_EXT): $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
 
 $(BUILD_DIR)/test_isa_ops$(EXE_EXT): $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)

@@ -131,6 +131,9 @@ void ivory_cpu_reset(IvoryCpu *cpu, uint32_t entry_vma) {
     cpu->mem = mem;
     cpu->trace_enabled = trace;
     cpu->external_clock = ext_clk;
+    if (cpu->mem && cpu->mem->dcache) {
+        ivory_dcache_flush(cpu->mem->dcache);
+    }
 
     IvoryWord nil_word = ivory_make_word(IVORY_CDR_NEXT, DTP_NIL, IVORY_CANONICAL_NIL_VMA);
     IvoryWord t_word = ivory_make_word(IVORY_CDR_NEXT, DTP_SYMBOL, IVORY_CANONICAL_T_VMA);
@@ -1291,10 +1294,1047 @@ IvoryStatus ivory_cpu_step(IvoryCpu *cpu) {
     return cpu_step_internal(cpu, NULL);
 }
 
+#if defined(__GNUC__)
+_Static_assert(IVORY_INSTRS_PER_US == 4U,
+               "Threaded timer batching shift assumes IVORY_INSTRS_PER_US == 4");
+
+static inline uint32_t cpu_derive_ppn_tag(const IvoryMem *mem, const IvoryWord *raw_page,
+                                          uint32_t fetch_vma) {
+    if (mem->ram != NULL && raw_page >= mem->ram &&
+        raw_page < mem->ram + (size_t)mem->ram_words) {
+        return (uint32_t)(((size_t)(raw_page - mem->ram)) >> IVORY_PAGE_OFFSET_BITS);
+    }
+    if (mem->boot_prom != NULL && raw_page >= mem->boot_prom &&
+        raw_page < mem->boot_prom + (size_t)mem->boot_prom_words) {
+        return IVORY_DCACHE_PROM_SENTINEL |
+               (uint32_t)(((size_t)(raw_page - mem->boot_prom)) >> IVORY_PAGE_OFFSET_BITS);
+    }
+    uint32_t pma = (fetch_vma >= IVORY_VMA_EQUALS_PMA_BASE)
+                       ? (fetch_vma & IVORY_VMA_EQUALS_PMA_MASK)
+                       : fetch_vma;
+    return (pma >> IVORY_PAGE_OFFSET_BITS) & UINT32_C(0x00FFFFFF);
+}
+
+static inline uint64_t cpu_compute_horizon_us(const IvoryCpu *cpu, const MerlinBoard *board,
+                                              uint64_t flushed_us) {
+    if (cpu->external_clock) {
+        return UINT64_MAX;
+    }
+    uint64_t h = 256U;
+    if (board != NULL) {
+        uint64_t next_irq = merlin_us_until_next_timer_irq(board);
+        if (next_irq < h) {
+            h = next_irq;
+        }
+    }
+    if (h < 1U) {
+        h = 1U;
+    }
+    return flushed_us + h;
+}
+
+static IvoryStatus cpu_run_threaded(IvoryCpu *cpu, uint64_t max_steps) {
+    static const void * const k_disp[HANDLER_TABLE_SIZE] = {
+        /* Hot inlined stack, branch & no-op handlers */
+        [OP_NO_OP]                                         = &&L_op_noop,
+        [OP_PUSH]                                          = &&L_op_push,
+        [OP_POP]                                           = &&L_op_pop,
+        [OP_MOVEM]                                         = &&L_op_movem,
+        [OP_BRANCH]                                        = &&L_op_branch,
+        [OP_BRANCH_TRUE]                                   = &&L_op_branch_cond,
+        [OP_BRANCH_TRUE_ELSE_EXTRA_POP]                    = &&L_op_branch_cond,
+        [OP_BRANCH_TRUE_AND_EXTRA_POP]                     = &&L_op_branch_cond,
+        [OP_BRANCH_TRUE_EXTRA_POP]                         = &&L_op_branch_cond,
+        [OP_BRANCH_TRUE_NO_POP]                            = &&L_op_branch_cond,
+        [OP_BRANCH_TRUE_AND_NO_POP]                        = &&L_op_branch_cond,
+        [OP_BRANCH_TRUE_ELSE_NO_POP]                       = &&L_op_branch_cond,
+        [OP_BRANCH_TRUE_AND_NO_POP_ELSE_NO_POP_EXTRA_POP]  = &&L_op_branch_cond,
+        [OP_BRANCH_FALSE]                                  = &&L_op_branch_cond,
+        [OP_BRANCH_FALSE_ELSE_EXTRA_POP]                   = &&L_op_branch_cond,
+        [OP_BRANCH_FALSE_AND_EXTRA_POP]                    = &&L_op_branch_cond,
+        [OP_BRANCH_FALSE_EXTRA_POP]                        = &&L_op_branch_cond,
+        [OP_BRANCH_FALSE_NO_POP]                           = &&L_op_branch_cond,
+        [OP_BRANCH_FALSE_AND_NO_POP]                       = &&L_op_branch_cond,
+        [OP_BRANCH_FALSE_ELSE_NO_POP]                      = &&L_op_branch_cond,
+        [OP_BRANCH_FALSE_AND_NO_POP_ELSE_NO_POP_EXTRA_POP] = &&L_op_branch_cond,
+
+        /* Remaining stack, predicate & loop instructions -> isa_stack.c */
+        [OP_ZEROP]                                         = &&L_exec_stack,
+        [OP_MINUSP]                                        = &&L_exec_stack,
+        [OP_PLUSP]                                         = &&L_exec_stack,
+        [OP_TYPE_MEMBER_0]                                 = &&L_exec_stack,
+        [OP_TYPE_MEMBER_1]                                 = &&L_exec_stack,
+        [OP_TYPE_MEMBER_2]                                 = &&L_exec_stack,
+        [OP_TYPE_MEMBER_3]                                 = &&L_exec_stack,
+        [OP_TYPE_MEMBER_NO_POP_0]                          = &&L_exec_stack,
+        [OP_TYPE_MEMBER_NO_POP_1]                          = &&L_exec_stack,
+        [OP_TYPE_MEMBER_NO_POP_2]                          = &&L_exec_stack,
+        [OP_TYPE_MEMBER_NO_POP_3]                          = &&L_exec_stack,
+        [OP_PUSH_N_NILS]                                   = &&L_exec_stack,
+        [OP_PUSH_ADDRESS_SP_RELATIVE]                      = &&L_exec_stack,
+        [OP_PUSH_ADDRESS]                                  = &&L_exec_stack,
+        [OP_SET_SP_TO_ADDRESS]                             = &&L_exec_stack,
+        [OP_SET_SP_TO_ADDRESS_SAVE_TOS]                    = &&L_exec_stack,
+        [OP_LOOP_DECREMENT_TOS]                            = &&L_exec_stack,
+        [OP_STACK_BLT]                                     = &&L_exec_stack,
+        [OP_EQUAL_NUMBER]                                  = &&L_exec_stack,
+        [OP_LESSP]                                         = &&L_exec_stack,
+        [OP_GREATERP]                                      = &&L_exec_stack,
+        [OP_EQL]                                           = &&L_exec_stack,
+        [OP_EQUAL_NUMBER_NO_POP]                           = &&L_exec_stack,
+        [OP_LESSP_NO_POP]                                  = &&L_exec_stack,
+        [OP_GREATERP_NO_POP]                               = &&L_exec_stack,
+        [OP_EQL_NO_POP]                                    = &&L_exec_stack,
+        [OP_EQ]                                            = &&L_exec_stack,
+        [OP_LOGTEST]                                       = &&L_exec_stack,
+        [OP_EQ_NO_POP]                                     = &&L_exec_stack,
+        [OP_LOGTEST_NO_POP]                                = &&L_exec_stack,
+        [OP_UNSIGNED_LESSP]                                = &&L_exec_stack,
+        [OP_UNSIGNED_LESSP_NO_POP]                         = &&L_exec_stack,
+        [OP_STACK_BLT_ADDRESS]                             = &&L_exec_stack,
+        [OP_LOOP_INCREMENT_TOS_LESS_THAN]                  = &&L_exec_stack,
+
+        /* Arithmetic, ALU, bitwise & shift instructions -> isa_arith.c */
+        [OP_UNARY_MINUS]                                   = &&L_exec_arith,
+        [OP_INCREMENT]                                     = &&L_exec_arith,
+        [OP_DECREMENT]                                     = &&L_exec_arith,
+        [OP_LDB]                                           = &&L_exec_arith,
+        [OP_CHAR_LDB]                                      = &&L_exec_arith,
+        [OP_MULTIPLY]                                      = &&L_exec_arith,
+        [OP_QUOTIENT]                                      = &&L_exec_arith,
+        [OP_CEILING]                                       = &&L_exec_arith,
+        [OP_FLOOR]                                         = &&L_exec_arith,
+        [OP_TRUNCATE]                                      = &&L_exec_arith,
+        [OP_ROUND]                                         = &&L_exec_arith,
+        [OP_REMAINDER]                                     = &&L_exec_arith,
+        [OP_RATIONAL_QUOTIENT]                             = &&L_exec_arith,
+        [OP_MIN]                                           = &&L_exec_arith,
+        [OP_MAX]                                           = &&L_exec_arith,
+        [OP_ALU]                                           = &&L_exec_arith,
+        [OP_LOGAND]                                        = &&L_exec_arith,
+        [OP_LOGXOR]                                        = &&L_exec_arith,
+        [OP_LOGIOR]                                        = &&L_exec_arith,
+        [OP_ROT]                                           = &&L_exec_arith,
+        [OP_LSH]                                           = &&L_exec_arith,
+        [OP_MULTIPLY_DOUBLE]                               = &&L_exec_arith,
+        [OP_LSHC_BIGNUM_STEP]                              = &&L_exec_arith,
+        [OP_ASH]                                           = &&L_exec_arith,
+        [OP_ADD]                                           = &&L_exec_arith,
+        [OP_SUB]                                           = &&L_exec_arith,
+        [OP_32_BIT_PLUS]                                   = &&L_exec_arith,
+        [OP_32_BIT_DIFFERENCE]                             = &&L_exec_arith,
+        [OP_ADD_BIGNUM_STEP]                               = &&L_exec_arith,
+        [OP_SUB_BIGNUM_STEP]                               = &&L_exec_arith,
+        [OP_MULTIPLY_BIGNUM_STEP]                          = &&L_exec_arith,
+        [OP_DIVIDE_BIGNUM_STEP]                            = &&L_exec_arith,
+        [OP_DPB]                                           = &&L_exec_arith,
+        [OP_CHAR_DPB]                                      = &&L_exec_arith,
+
+        /* Lists, arrays, lexical/instance vars & dispatch -> isa_lisp.c */
+        [OP_CAR]                                           = &&L_exec_lisp,
+        [OP_CDR]                                           = &&L_exec_lisp,
+        [OP_ENDP]                                          = &&L_exec_lisp,
+        [OP_SETUP_1D_ARRAY]                                = &&L_exec_lisp,
+        [OP_SETUP_FORCE_1D_ARRAY]                          = &&L_exec_lisp,
+        [OP_DEREFERENCE]                                   = &&L_exec_lisp,
+        [OP_LOGIC_TAIL_TEST]                               = &&L_exec_lisp,
+        [OP_PUSH_LEXICAL_VAR_0]                            = &&L_exec_lisp,
+        [OP_PUSH_LEXICAL_VAR_1]                            = &&L_exec_lisp,
+        [OP_PUSH_LEXICAL_VAR_2]                            = &&L_exec_lisp,
+        [OP_PUSH_LEXICAL_VAR_3]                            = &&L_exec_lisp,
+        [OP_PUSH_LEXICAL_VAR_4]                            = &&L_exec_lisp,
+        [OP_PUSH_LEXICAL_VAR_5]                            = &&L_exec_lisp,
+        [OP_PUSH_LEXICAL_VAR_6]                            = &&L_exec_lisp,
+        [OP_PUSH_LEXICAL_VAR_7]                            = &&L_exec_lisp,
+        [OP_GENERIC_DISPATCH]                              = &&L_exec_lisp,
+        [OP_MESSAGE_DISPATCH]                              = &&L_exec_lisp,
+        [OP_PUSH_GLOBAL_LOGIC_VARIABLE]                    = &&L_exec_lisp,
+        [OP_PUSH_LOCAL_LOGIC_VARIABLES]                    = &&L_exec_lisp,
+        [OP_PUSH_INSTANCE_VARIABLE]                        = &&L_exec_lisp,
+        [OP_PUSH_ADDRESS_INSTANCE_VARIABLE]                = &&L_exec_lisp,
+        [OP_PUSH_INSTANCE_VARIABLE_ORDERED]                = &&L_exec_lisp,
+        [OP_PUSH_ADDRESS_INSTANCE_VARIABLE_ORDERED]        = &&L_exec_lisp,
+        [OP_SET_TO_CAR]                                    = &&L_exec_lisp,
+        [OP_SET_TO_CDR]                                    = &&L_exec_lisp,
+        [OP_SET_TO_CDR_PUSH_CAR]                           = &&L_exec_lisp,
+        [OP_RPLACA]                                        = &&L_exec_lisp,
+        [OP_RPLACD]                                        = &&L_exec_lisp,
+        [OP_RGETF]                                         = &&L_exec_lisp,
+        [OP_MEMBER]                                        = &&L_exec_lisp,
+        [OP_ASSOC]                                         = &&L_exec_lisp,
+        [OP_UNIFY]                                         = &&L_exec_lisp,
+        [OP_POP_LEXICAL_VAR_0]                             = &&L_exec_lisp,
+        [OP_POP_LEXICAL_VAR_1]                             = &&L_exec_lisp,
+        [OP_POP_LEXICAL_VAR_2]                             = &&L_exec_lisp,
+        [OP_POP_LEXICAL_VAR_3]                             = &&L_exec_lisp,
+        [OP_POP_LEXICAL_VAR_4]                             = &&L_exec_lisp,
+        [OP_POP_LEXICAL_VAR_5]                             = &&L_exec_lisp,
+        [OP_POP_LEXICAL_VAR_6]                             = &&L_exec_lisp,
+        [OP_POP_LEXICAL_VAR_7]                             = &&L_exec_lisp,
+        [OP_MOVEM_LEXICAL_VAR_0]                           = &&L_exec_lisp,
+        [OP_MOVEM_LEXICAL_VAR_1]                           = &&L_exec_lisp,
+        [OP_MOVEM_LEXICAL_VAR_2]                           = &&L_exec_lisp,
+        [OP_MOVEM_LEXICAL_VAR_3]                           = &&L_exec_lisp,
+        [OP_MOVEM_LEXICAL_VAR_4]                           = &&L_exec_lisp,
+        [OP_MOVEM_LEXICAL_VAR_5]                           = &&L_exec_lisp,
+        [OP_MOVEM_LEXICAL_VAR_6]                           = &&L_exec_lisp,
+        [OP_MOVEM_LEXICAL_VAR_7]                           = &&L_exec_lisp,
+        [OP_ASET_1]                                        = &&L_exec_lisp,
+        [OP_ALLOCATE_LIST_BLOCK]                           = &&L_exec_lisp,
+        [OP_AREF_1]                                        = &&L_exec_lisp,
+        [OP_ALOC_1]                                        = &&L_exec_lisp,
+        [OP_STORE_ARRAY_LEADER]                            = &&L_exec_lisp,
+        [OP_ALLOCATE_STRUCTURE_BLOCK]                      = &&L_exec_lisp,
+        [OP_ARRAY_LEADER]                                  = &&L_exec_lisp,
+        [OP_ALOC_LEADER]                                   = &&L_exec_lisp,
+        [OP_POP_INSTANCE_VARIABLE]                         = &&L_exec_lisp,
+        [OP_MOVEM_INSTANCE_VARIABLE]                       = &&L_exec_lisp,
+        [OP_POP_INSTANCE_VARIABLE_ORDERED]                 = &&L_exec_lisp,
+        [OP_MOVEM_INSTANCE_VARIABLE_ORDERED]               = &&L_exec_lisp,
+        [OP_INSTANCE_REF]                                  = &&L_exec_lisp,
+        [OP_INSTANCE_SET]                                  = &&L_exec_lisp,
+        [OP_INSTANCE_LOC]                                  = &&L_exec_lisp,
+        [OP_SET_TAG]                                       = &&L_exec_lisp,
+        [OP_FAST_AREF_1]                                   = &&L_exec_lisp,
+        [OP_FAST_ASET_1]                                   = &&L_exec_lisp,
+
+        /* Call, frame, binding & catch -> isa_call.c */
+        [OP_BIND_LOCATIVE]                                 = &&L_exec_call,
+        [OP_START_CALL]                                    = &&L_exec_call,
+        [OP_JUMP]                                          = &&L_exec_call,
+        [OP_LOCATE_LOCALS]                                 = &&L_exec_call,
+        [OP_TAKE_VALUES]                                   = &&L_exec_call,
+        [OP_FINISH_CALL_N]                                 = &&L_exec_call,
+        [OP_FINISH_CALL_N_APPLY]                           = &&L_exec_call,
+        [OP_FINISH_CALL_TOS]                               = &&L_exec_call,
+        [OP_FINISH_CALL_TOS_APPLY]                         = &&L_exec_call,
+        [OP_ENTRY_REST_ACCEPTED]                           = &&L_exec_call,
+        [OP_ENTRY_REST_NOT_ACCEPTED]                       = &&L_exec_call,
+        [OP_BIND_LOCATIVE_TO_VALUE]                        = &&L_exec_call,
+        [OP_CATCH_OPEN]                                    = &&L_exec_call,
+        /* Returns & unwinds that may unmask IRQs/preempt -> L_exec_call_sync */
+        [OP_RETURN_SINGLE]                                 = &&L_exec_call_sync,
+        [OP_RETURN_MULTIPLE]                               = &&L_exec_call_sync,
+        [OP_RETURN_KLUDGE]                                 = &&L_exec_call_sync,
+        [OP_UNBIND_N]                                      = &&L_exec_call_sync,
+        [OP_RESTORE_BINDING_STACK]                         = &&L_exec_call_sync,
+        [OP_CATCH_CLOSE]                                   = &&L_exec_call_sync,
+
+        /* Fast register-only sys instructions (no MMIO/clock/preempt) -> isa_sys.c */
+        [OP_EPHEMERALP]                                    = &&L_exec_sys_fast,
+        [OP_TAG]                                           = &&L_exec_sys_fast,
+        [OP_POINTER_INCREMENT]                             = &&L_exec_sys_fast,
+        [OP_SET_CDR_CODE_1]                                = &&L_exec_sys_fast,
+        [OP_SET_CDR_CODE_2]                                = &&L_exec_sys_fast,
+        [OP_P_LDB]                                         = &&L_exec_sys_fast,
+        [OP_P_TAG_LDB]                                     = &&L_exec_sys_fast,
+        [OP_POINTER_PLUS]                                  = &&L_exec_sys_fast,
+        [OP_POINTER_DIFFERENCE]                            = &&L_exec_sys_fast,
+        [OP_MERGE_CDR_NO_POP]                              = &&L_exec_sys_fast,
+        [OP_P_DPB]                                         = &&L_exec_sys_fast,
+        [OP_P_TAG_DPB]                                     = &&L_exec_sys_fast,
+
+        /* Sync sys instructions (internal reg, coproc, MMIO, block ops, halt) -> isa_sys.c */
+        [OP_PROC_BREAKPOINT]                               = &&L_exec_sys_sync,
+        [OP_BLOCK_0_WRITE]                                 = &&L_exec_sys_sync,
+        [OP_BLOCK_1_WRITE]                                 = &&L_exec_sys_sync,
+        [OP_BLOCK_2_WRITE]                                 = &&L_exec_sys_sync,
+        [OP_BLOCK_3_WRITE]                                 = &&L_exec_sys_sync,
+        [OP_CHECK_PREEMPT_REQUEST]                         = &&L_exec_sys_sync,
+        [OP_HALT]                                          = &&L_exec_sys_sync,
+        [OP_MEMORY_READ]                                   = &&L_exec_sys_sync,
+        [OP_MEMORY_READ_ADDRESS]                           = &&L_exec_sys_sync,
+        [OP_BLOCK_0_READ]                                  = &&L_exec_sys_sync,
+        [OP_BLOCK_1_READ]                                  = &&L_exec_sys_sync,
+        [OP_BLOCK_2_READ]                                  = &&L_exec_sys_sync,
+        [OP_BLOCK_3_READ]                                  = &&L_exec_sys_sync,
+        [OP_BLOCK_0_READ_SHIFT]                            = &&L_exec_sys_sync,
+        [OP_BLOCK_1_READ_SHIFT]                            = &&L_exec_sys_sync,
+        [OP_BLOCK_2_READ_SHIFT]                            = &&L_exec_sys_sync,
+        [OP_BLOCK_3_READ_SHIFT]                            = &&L_exec_sys_sync,
+        [OP_BLOCK_0_READ_TEST]                             = &&L_exec_sys_sync,
+        [OP_BLOCK_1_READ_TEST]                             = &&L_exec_sys_sync,
+        [OP_BLOCK_2_READ_TEST]                             = &&L_exec_sys_sync,
+        [OP_BLOCK_3_READ_TEST]                             = &&L_exec_sys_sync,
+        [OP_READ_INTERNAL_REGISTER]                        = &&L_exec_sys_sync,
+        [OP_WRITE_INTERNAL_REGISTER]                       = &&L_exec_sys_sync,
+        [OP_COPROCESSOR_READ]                              = &&L_exec_sys_sync,
+        [OP_COPROCESSOR_WRITE]                             = &&L_exec_sys_sync,
+        [OP_BLOCK_0_READ_ALU]                              = &&L_exec_sys_sync,
+        [OP_BLOCK_1_READ_ALU]                              = &&L_exec_sys_sync,
+        [OP_BLOCK_2_READ_ALU]                              = &&L_exec_sys_sync,
+        [OP_BLOCK_3_READ_ALU]                              = &&L_exec_sys_sync,
+        [OP_STORE_CONDITIONAL]                             = &&L_exec_sys_sync,
+        [OP_MEMORY_WRITE]                                  = &&L_exec_sys_sync,
+        [OP_P_STORE_CONTENTS]                              = &&L_exec_sys_sync,
+        [OP_HACK]                                          = &&L_exec_sys_sync,
+
+        /* Fullword instructions, traps & decoded-page boundary sentinel */
+        [HANDLER_FW_PUSH_CONST]                            = &&L_fw_push_const,
+        [HANDLER_FW_PUSH_EVCP]                             = &&L_fw_push_evcp,
+        [HANDLER_FW_CALL_COMPILED_EVEN]                    = &&L_fw_call,
+        [HANDLER_FW_CALL_COMPILED_ODD]                     = &&L_fw_call,
+        [HANDLER_FW_CALL_INDIRECT]                         = &&L_fw_call,
+        [HANDLER_FW_CALL_GENERIC]                          = &&L_fw_call,
+        [HANDLER_FW_CALL_COMPILED_EVEN_PREFETCH]           = &&L_fw_call,
+        [HANDLER_FW_CALL_COMPILED_ODD_PREFETCH]            = &&L_fw_call,
+        [HANDLER_FW_CALL_INDIRECT_PREFETCH]                = &&L_fw_call,
+        [HANDLER_FW_CALL_GENERIC_PREFETCH]                 = &&L_fw_call,
+        [HANDLER_TRAP_FENCE]                               = &&L_trap_fence,
+        [HANDLER_TRAP_ODD_FULLWORD]                        = &&L_trap_odd_fullword,
+        [HANDLER_TRAP_ILLEGAL_FULLWORD]                    = &&L_trap_illegal_fullword,
+        [HANDLER_TRAP_UNIMP_OPCODE]                        = &&L_trap_unimp,
+        [HANDLER_PAGE_EXIT]                                = &&L_page_exit,
+    };
+
+    IvoryMem *mem = cpu->mem;
+    IvoryDcache *dcache = mem->dcache;
+    MerlinBoard *board = mem->board;
+
+    CpuIcache64 ic_l0;
+    for (uint32_t i = 0U; i < CPU_ICACHE_SLOTS; i++) {
+        ic_l0.vpn[i] = UINT32_MAX;
+        ic_l0.epoch[i] = 0U;
+        ic_l0.page[i] = NULL;
+    }
+
+    uint64_t steps = 0U;
+    uint64_t flushed_us = cpu->cycle_count >> 2;
+    uint64_t horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+
+    IvoryDecodedPage *dp = NULL;
+    const IvoryDecodedSlot *slots = NULL;
+    const IvoryDecodedSlot *ip = NULL;
+    IvoryDecodedSlot cur = {0U, 0, 0U, 0U};
+    uint32_t cur_page_base_vma = 0U;
+    uint32_t cur_ppn_tag = IVORY_DCACHE_EMPTY_PPN;
+    uint32_t cur_set = 0U;
+    uint64_t slice_budget = 0U;
+
+#define FLUSH_TIMERS()                                                           \
+    do {                                                                         \
+        uint64_t now_us_ = cpu->cycle_count >> 2;                                \
+        if (now_us_ > flushed_us) {                                              \
+            uint64_t delta_us_ = now_us_ - flushed_us;                           \
+            flushed_us = now_us_;                                                \
+            if (!cpu->external_clock) {                                          \
+                if (board != NULL) {                                             \
+                    merlin_tick(board, cpu, delta_us_);                          \
+                } else {                                                         \
+                    cpu->microsecond_clock += (uint32_t)delta_us_;               \
+                }                                                                \
+            }                                                                    \
+        }                                                                        \
+    } while (0)
+
+#define CUR_SLOT_IDX() ((int32_t)(ip - slots))
+
+#define MATERIALIZE_PC_AND_INSTR()                                               \
+    do {                                                                         \
+        int32_t sidx_ = CUR_SLOT_IDX();                                          \
+        uint32_t vma_ = cur_page_base_vma + (uint32_t)(sidx_ >> 1);              \
+        IvoryDataType dtp_ = (sidx_ & 1) ? DTP_ODD_PC : DTP_EVEN_PC;             \
+        cpu->pc = ivory_make_word(IVORY_CDR_NEXT, dtp_, vma_);                   \
+        cpu->d_pc = cpu->pc;                                                     \
+        IvoryWord iw_ = dp->raw_page[sidx_ >> 1];                                \
+        iw_.raw &= IVORY_WORD_MASK;                                              \
+        cpu->current_instruction = iw_;                                          \
+    } while (0)
+
+#define MATERIALIZE_PC_FROM_IP()                                                 \
+    do {                                                                         \
+        int64_t next_hw_ = ((int64_t)cur_page_base_vma << 1) +                   \
+                           (int64_t)(ip - slots);                                \
+        uint64_t nhw_ = (uint64_t)next_hw_;                                      \
+        cpu->pc = ivory_make_word(IVORY_CDR_NEXT,                                \
+                                  (nhw_ & 1ULL) ? DTP_ODD_PC : DTP_EVEN_PC,      \
+                                  (uint32_t)(nhw_ >> 1));                        \
+    } while (0)
+
+#define DISPATCH_NEXT_STRIDE()                                                   \
+    do {                                                                         \
+        cpu->instr_count++;                                                      \
+        cpu->cycle_count++;                                                      \
+        steps++;                                                                 \
+        ip += cur.stride;                                                        \
+        if (IVORY_UNLIKELY(--slice_budget == 0U)) {                              \
+            goto L_budget_exhausted;                                             \
+        }                                                                        \
+        cur = *ip;                                                               \
+        goto *k_disp[cur.handler_id];                                            \
+    } while (0)
+
+#define THREADED_FINISH_CALLOUT(st_, op_, old_pc_, force_reload_)                \
+    do {                                                                         \
+        cpu->instr_count++;                                                      \
+        cpu->cycle_count++;                                                      \
+        steps++;                                                                 \
+        if (IVORY_UNLIKELY(cpu->halted)) {                                       \
+            FLUSH_TIMERS();                                                      \
+            cpu->last_status =                                                   \
+                ((st_) == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT       \
+                                                  : IVORY_HALTED;                \
+            return cpu->last_status;                                             \
+        }                                                                        \
+        cpu->last_status = (st_);                                                \
+        if (IVORY_UNLIKELY((st_) != IVORY_OK)) {                                 \
+            if ((st_) != IVORY_TRAP_TAKEN) {                                     \
+                FLUSH_TIMERS();                                                  \
+                return (st_);                                                    \
+            }                                                                    \
+            goto L_outer_reload;                                                 \
+        }                                                                        \
+        if (!k_always_sets_pc[(op_)] && cpu->pc.raw == (old_pc_).raw) {          \
+            ip += cur.stride;                                                    \
+            if ((force_reload_) || IVORY_UNLIKELY(--slice_budget == 0U)) {       \
+                goto L_page_exit;                                                \
+            }                                                                    \
+            cur = *ip;                                                           \
+            goto *k_disp[cur.handler_id];                                        \
+        }                                                                        \
+        goto L_outer_reload;                                                     \
+    } while (0)
+
+L_outer_reload:
+    if (IVORY_UNLIKELY(cpu->halted)) {
+        FLUSH_TIMERS();
+        return (cpu->last_status == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
+    }
+    if (IVORY_UNLIKELY(max_steps > 0U && steps >= max_steps)) {
+        FLUSH_TIMERS();
+        return IVORY_OK;
+    }
+
+    if (IVORY_UNLIKELY(!cpu->external_clock && (cpu->cycle_count >> 2) >= horizon_target_us)) {
+        FLUSH_TIMERS();
+        horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+    }
+
+    if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
+        merlin_service_dma(board, cpu);
+    }
+
+    /* Check asynchronous interrupts / preempt / trace pending before fetch */
+    if (IVORY_LIKELY(!cpu->cr.bits.call_started)) {
+        if (IVORY_UNLIKELY((board != NULL && board->irq_active_cached != 0U) ||
+                           (cpu->preempt_reg & 0x01U) != 0U ||
+                           cpu->cr.bits.trace_pending != 0U)) {
+            IvoryStatus irq_st = IVORY_OK;
+            bool took_irq = false;
+            cpu->macro_sp = cpu->sp;
+            if (board != NULL && board->irq_active_cached != 0U) {
+                if (merlin_high_prio_irq_asserted(board) &&
+                    cpu->cr.bits.trap_mode <= IVORY_TRAP_MODE_EXTRA_STACK) {
+                    irq_st = ivory_cpu_take_trap(cpu, IVORY_TRAP_HIGH_PRIO_SEQ_BREAK,
+                                                 (uint32_t)cpu->pc.q.pointer, 0U, false);
+                    took_irq = true;
+                } else if (merlin_low_prio_irq_asserted(board) &&
+                           cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
+                    irq_st = ivory_cpu_take_trap(cpu, IVORY_TRAP_LOW_PRIO_SEQ_BREAK,
+                                                 (uint32_t)cpu->pc.q.pointer, 0U, false);
+                    took_irq = true;
+                }
+            }
+            if (!took_irq && (cpu->preempt_reg & 0x01U) != 0U &&
+                cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
+                irq_st = ivory_cpu_take_trap(cpu, IVORY_TRAP_PREEMPT_REQUEST,
+                                             (uint32_t)cpu->pc.q.pointer, 0U, false);
+                took_irq = true;
+            }
+            if (!took_irq && cpu->cr.bits.trace_pending != 0U) {
+                cpu->cr.bits.trace_pending = 0U;
+                irq_st = ivory_cpu_take_trap(cpu, IVORY_TRAP_TRACE,
+                                             (uint32_t)cpu->pc.q.pointer, 0U, false);
+                took_irq = true;
+            }
+            if (took_irq) {
+                steps++;
+                if (IVORY_UNLIKELY(irq_st != IVORY_OK && irq_st != IVORY_TRAP_TAKEN)) {
+                    FLUSH_TIMERS();
+                    return irq_st;
+                }
+                goto L_outer_reload;
+            }
+        }
+    }
+
+    /* Fall back to single-step interpreter if trace/watchpoints active */
+    if (IVORY_UNLIKELY(cpu->trace_enabled || mem->num_watchpoints != 0U ||
+                       (cpu->cr.raw & UINT32_C(0x38000000)) != 0U)) {
+        FLUSH_TIMERS();
+        IvoryStatus fb_st = cpu_step_internal(cpu, &ic_l0);
+        flushed_us = cpu->cycle_count >> 2;
+        horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+        steps++;
+        if (IVORY_UNLIKELY(fb_st != IVORY_OK && fb_st != IVORY_TRAP_TAKEN)) {
+            return fb_st;
+        }
+        goto L_outer_reload;
+    }
+
+    IvoryDataType pc_dtp = (IvoryDataType)cpu->pc.q.data_type;
+    if (IVORY_UNLIKELY(pc_dtp != DTP_EVEN_PC && pc_dtp != DTP_ODD_PC)) {
+        cpu->macro_sp = cpu->sp;
+        IvoryStatus trap_st = ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR,
+                                                  (uint32_t)cpu->pc.q.pointer,
+                                                  IVORY_REV4_USTATE_I_STAGE_ERROR, false);
+        steps++;
+        if (IVORY_UNLIKELY(trap_st != IVORY_OK && trap_st != IVORY_TRAP_TAKEN)) {
+            FLUSH_TIMERS();
+            return trap_st;
+        }
+        goto L_outer_reload;
+    }
+
+    uint32_t fetch_vma = (uint32_t)cpu->pc.q.pointer;
+    uint32_t vpn = fetch_vma >> IVORY_PAGE_OFFSET_BITS;
+    uint32_t l0_slot = vpn & CPU_ICACHE_MASK;
+    const IvoryWord *raw_page = ic_l0.page[l0_slot];
+    if (IVORY_UNLIKELY(raw_page == NULL || ic_l0.vpn[l0_slot] != vpn ||
+                       ic_l0.epoch[l0_slot] != mem->map_epoch)) {
+        uint32_t resolved_epoch = 0U;
+        raw_page = ivory_mem_resolve_icache_page(cpu, fetch_vma, &resolved_epoch);
+        ic_l0.page[l0_slot] = raw_page;
+        ic_l0.vpn[l0_slot] = (raw_page != NULL) ? vpn : UINT32_MAX;
+        ic_l0.epoch[l0_slot] = resolved_epoch;
+    }
+    if (IVORY_UNLIKELY(raw_page == NULL)) {
+        /* Map-cache miss, stack-cache overlap, or Boot PROM page 0: step once via slow path */
+        FLUSH_TIMERS();
+        IvoryStatus fb_st = cpu_step_internal(cpu, &ic_l0);
+        flushed_us = cpu->cycle_count >> 2;
+        horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+        steps++;
+        if (IVORY_UNLIKELY(fb_st != IVORY_OK && fb_st != IVORY_TRAP_TAKEN)) {
+            return fb_st;
+        }
+        goto L_outer_reload;
+    }
+
+    cur_ppn_tag = cpu_derive_ppn_tag(mem, raw_page, fetch_vma);
+    dp = ivory_dcache_lookup_or_decode(dcache, cur_ppn_tag, raw_page);
+    if (IVORY_UNLIKELY(dp == NULL)) {
+        FLUSH_TIMERS();
+        IvoryStatus fb_st = cpu_step_internal(cpu, &ic_l0);
+        flushed_us = cpu->cycle_count >> 2;
+        horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+        steps++;
+        if (IVORY_UNLIKELY(fb_st != IVORY_OK && fb_st != IVORY_TRAP_TAKEN)) {
+            return fb_st;
+        }
+        goto L_outer_reload;
+    }
+
+    cur_page_base_vma = vpn << IVORY_PAGE_OFFSET_BITS;
+    cur_set = ivory_dcache_set_idx(cur_ppn_tag);
+    slots = DPAGE_SLOTS(dp);
+    ip = &slots[((fetch_vma & 0xFFU) << 1) | ((pc_dtp == DTP_ODD_PC) ? 1U : 0U)];
+
+    slice_budget = (max_steps > 0U) ? (max_steps - steps) : UINT64_C(4096);
+    if (!cpu->external_clock) {
+        uint64_t target_cycles = horizon_target_us << 2;
+        uint64_t cth = (target_cycles > cpu->cycle_count) ? (target_cycles - cpu->cycle_count) : 1U;
+        if (cth < slice_budget) {
+            slice_budget = cth;
+        }
+    }
+
+    cur = *ip;
+    goto *k_disp[cur.handler_id];
+
+L_budget_exhausted:
+    MATERIALIZE_PC_FROM_IP();
+    FLUSH_TIMERS();
+    horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+    goto L_outer_reload;
+
+L_page_exit:
+    MATERIALIZE_PC_FROM_IP();
+    goto L_outer_reload;
+
+L_op_noop:
+    DISPATCH_NEXT_STRIDE();
+
+L_fw_push_const: {
+    IvoryWord val;
+    val.raw = ((uint64_t)cur.aux << 32) | (uint64_t)cur.imm;
+    uint32_t new_sp = (uint32_t)cpu->sp.q.pointer + 1U;
+    uint32_t active = (uint32_t)(new_sp - cpu->stack_cache_lower_bound);
+    if (IVORY_LIKELY(((new_sp & 0x7CU) != (cpu->stack_cache_overflow_limit & 0x7CU)) &&
+                     active < 112U)) {
+        cpu->sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, new_sp);
+        cpu->stack_cache[new_sp & IVORY_STACK_CACHE_MASK] = val;
+        cpu->scratchpad[0] = val;
+        DISPATCH_NEXT_STRIDE();
+    }
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    IvoryStatus st = ivory_cpu_push(cpu, val);
+    cpu->instr_count++;
+    cpu->cycle_count++;
+    steps++;
+    cpu->last_status = st;
+    if (IVORY_UNLIKELY(st != IVORY_OK)) {
+        if (st != IVORY_TRAP_TAKEN) {
+            FLUSH_TIMERS();
+            return st;
+        }
+        goto L_outer_reload;
+    }
+    ip += cur.stride;
+    if (IVORY_UNLIKELY(--slice_budget == 0U)) {
+        goto L_budget_exhausted;
+    }
+    cur = *ip;
+    goto *k_disp[cur.handler_id];
+}
+
+L_fw_push_evcp: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    IvoryWord old_pc = cpu->pc;
+    IvoryWord val;
+    IvoryStatus st = ivory_mem_cycle_read(cpu, cur.imm, DTP_EXTERNAL_VALUE_CELL_POINTER,
+                                          IVORY_MEM_DATA_READ, &val, NULL);
+    if (IVORY_LIKELY(st == IVORY_OK)) {
+        val.q.cdr_code = IVORY_CDR_NEXT;
+        st = ivory_cpu_push(cpu, val);
+    }
+    cpu->instr_count++;
+    cpu->cycle_count++;
+    steps++;
+    if (IVORY_UNLIKELY(cpu->halted)) {
+        FLUSH_TIMERS();
+        cpu->last_status = (st == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
+        return cpu->last_status;
+    }
+    cpu->last_status = st;
+    if (IVORY_UNLIKELY(st != IVORY_OK)) {
+        if (st != IVORY_TRAP_TAKEN) {
+            FLUSH_TIMERS();
+            return st;
+        }
+        goto L_outer_reload;
+    }
+    if (IVORY_LIKELY(cpu->pc.raw == old_pc.raw)) {
+        ip += cur.stride;
+        if (IVORY_UNLIKELY(--slice_budget == 0U)) {
+            goto L_budget_exhausted;
+        }
+        cur = *ip;
+        goto *k_disp[cur.handler_id];
+    }
+    goto L_outer_reload;
+}
+
+L_fw_call: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    IvoryWord old_pc = cpu->pc;
+    IvoryStatus st = ivory_isa_exec_fullword_call(cpu, cpu->current_instruction);
+    cpu->instr_count++;
+    cpu->cycle_count++;
+    steps++;
+    if (IVORY_UNLIKELY(cpu->halted)) {
+        FLUSH_TIMERS();
+        cpu->last_status = (st == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
+        return cpu->last_status;
+    }
+    cpu->last_status = st;
+    if (IVORY_UNLIKELY(st != IVORY_OK)) {
+        if (st != IVORY_TRAP_TAKEN) {
+            FLUSH_TIMERS();
+            return st;
+        }
+        goto L_outer_reload;
+    }
+    if (IVORY_LIKELY(cpu->pc.raw == old_pc.raw)) {
+        ip += cur.stride;
+        if (IVORY_UNLIKELY(--slice_budget == 0U)) {
+            goto L_budget_exhausted;
+        }
+        cur = *ip;
+        goto *k_disp[cur.handler_id];
+    }
+    goto L_outer_reload;
+}
+
+L_op_push: {
+    uint32_t mode = (cur.imm >> 8) & 3U;
+    uint32_t off = cur.imm & 0xFFU;
+    IvoryWord val;
+    if (mode == IVORY_ADDR_IMMEDIATE) {
+        /* OP_PUSH uses unsigned 8-bit immediate fixnum (isa_stack.c:458) */
+        val = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, off);
+    } else if (mode == IVORY_ADDR_FP) {
+        uint32_t ea = (uint32_t)cpu->fp.q.pointer + off;
+        if (IVORY_UNLIKELY((uint32_t)(ea - cpu->stack_cache_lower_bound) >= IVORY_EMU_STACK_CACHE_SIZE)) {
+            goto L_exec_stack;
+        }
+        val = cpu->stack_cache[ea & IVORY_STACK_CACHE_MASK];
+        val.q.cdr_code = IVORY_CDR_NEXT;
+    } else if (mode == IVORY_ADDR_LP) {
+        uint32_t ea = (uint32_t)cpu->lp.q.pointer + off;
+        if (IVORY_UNLIKELY((uint32_t)(ea - cpu->stack_cache_lower_bound) >= IVORY_EMU_STACK_CACHE_SIZE)) {
+            goto L_exec_stack;
+        }
+        val = cpu->stack_cache[ea & IVORY_STACK_CACHE_MASK];
+        val.q.cdr_code = IVORY_CDR_NEXT;
+    } else {
+        /* IVORY_ADDR_SP */
+        uint32_t cur_sp = (uint32_t)cpu->sp.q.pointer;
+        if (off == 0U) {
+            /* SP-pop then push: net effect clears TOS CDR code */
+            if (IVORY_UNLIKELY((uint32_t)(cur_sp - cpu->stack_cache_lower_bound) >= IVORY_EMU_STACK_CACHE_SIZE)) {
+                goto L_exec_stack;
+            }
+            IvoryWord tos = cpu->stack_cache[cur_sp & IVORY_STACK_CACHE_MASK];
+            tos.q.cdr_code = IVORY_CDR_NEXT;
+            cpu->stack_cache[cur_sp & IVORY_STACK_CACHE_MASK] = tos;
+            cpu->scratchpad[0] = tos;
+            DISPATCH_NEXT_STRIDE();
+        }
+        uint32_t ea = cur_sp + off - 255U;
+        if (IVORY_UNLIKELY((uint32_t)(ea - cpu->stack_cache_lower_bound) >= IVORY_EMU_STACK_CACHE_SIZE)) {
+            goto L_exec_stack;
+        }
+        val = cpu->stack_cache[ea & IVORY_STACK_CACHE_MASK];
+        val.q.cdr_code = IVORY_CDR_NEXT;
+    }
+    uint32_t new_sp = (uint32_t)cpu->sp.q.pointer + 1U;
+    uint32_t active = (uint32_t)(new_sp - cpu->stack_cache_lower_bound);
+    if (IVORY_LIKELY(((new_sp & 0x7CU) != (cpu->stack_cache_overflow_limit & 0x7CU)) &&
+                     active < 112U)) {
+        cpu->sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, new_sp);
+        cpu->stack_cache[new_sp & IVORY_STACK_CACHE_MASK] = val;
+        cpu->scratchpad[0] = val;
+        DISPATCH_NEXT_STRIDE();
+    }
+    goto L_exec_stack;
+}
+
+L_op_pop: {
+    uint32_t mode = (cur.imm >> 8) & 3U;
+    uint32_t off = cur.imm & 0xFFU;
+    uint32_t cur_sp = (uint32_t)cpu->sp.q.pointer;
+    uint32_t ea;
+    if (mode == IVORY_ADDR_FP) {
+        ea = (uint32_t)cpu->fp.q.pointer + off;
+    } else if (mode == IVORY_ADDR_LP) {
+        ea = (uint32_t)cpu->lp.q.pointer + off;
+    } else if (mode == IVORY_ADDR_SP && off != 0U) {
+        ea = cur_sp + off - 255U;
+    } else {
+        goto L_exec_stack;
+    }
+    if (IVORY_LIKELY((uint32_t)(cur_sp - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE &&
+                     cur_sp > cpu->stack_cache_lower_bound &&
+                     (uint32_t)(ea - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE)) {
+        IvoryWord val = cpu->stack_cache[cur_sp & IVORY_STACK_CACHE_MASK];
+        uint32_t next_sp = cur_sp - 1U;
+        cpu->sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, next_sp);
+        cpu->stack_cache[ea & IVORY_STACK_CACHE_MASK] = val;
+        cpu->scratchpad[0] = cpu->stack_cache[next_sp & IVORY_STACK_CACHE_MASK];
+        DISPATCH_NEXT_STRIDE();
+    }
+    goto L_exec_stack;
+}
+
+L_op_movem: {
+    uint32_t mode = (cur.imm >> 8) & 3U;
+    uint32_t off = cur.imm & 0xFFU;
+    uint32_t cur_sp = (uint32_t)cpu->sp.q.pointer;
+    uint32_t ea;
+    if (mode == IVORY_ADDR_FP) {
+        ea = (uint32_t)cpu->fp.q.pointer + off;
+    } else if (mode == IVORY_ADDR_LP) {
+        ea = (uint32_t)cpu->lp.q.pointer + off;
+    } else if (mode == IVORY_ADDR_SP && off != 0U) {
+        ea = cur_sp + off - 255U;
+    } else {
+        goto L_exec_stack;
+    }
+    if (IVORY_LIKELY((uint32_t)(cur_sp - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE &&
+                     (uint32_t)(ea - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE)) {
+        IvoryWord tos = cpu->stack_cache[cur_sp & IVORY_STACK_CACHE_MASK];
+        cpu->stack_cache[ea & IVORY_STACK_CACHE_MASK] = tos;
+        if (ea == cur_sp) {
+            cpu->scratchpad[0] = tos;
+        }
+        DISPATCH_NEXT_STRIDE();
+    }
+    goto L_exec_stack;
+}
+
+L_op_branch: {
+    int32_t delta = (int32_t)(int16_t)((cur.imm & 0x3FFU) << 6) >> 6;
+    int32_t next_slot = CUR_SLOT_IDX() + delta;
+    cpu->instr_count++;
+    cpu->cycle_count++;
+    steps++;
+    if (IVORY_LIKELY(next_slot >= 0 && next_slot < 512)) {
+        ip = &slots[next_slot];
+        if (IVORY_UNLIKELY(--slice_budget == 0U ||
+                           (delta < 0 && !cpu->cr.bits.call_started &&
+                            ((board != NULL && board->irq_active_cached != 0U) ||
+                             (cpu->preempt_reg & 0x01U) != 0U ||
+                             cpu->cr.bits.trace_pending != 0U)))) {
+            goto L_budget_exhausted;
+        }
+        cur = *ip;
+        goto *k_disp[cur.handler_id];
+    }
+    int64_t next_hw = ((int64_t)cur_page_base_vma << 1) + (int64_t)next_slot;
+    uint64_t nhw = (uint64_t)next_hw;
+    cpu->pc = ivory_make_word(IVORY_CDR_NEXT,
+                              (nhw & 1ULL) ? DTP_ODD_PC : DTP_EVEN_PC,
+                              (uint32_t)(nhw >> 1));
+    goto L_outer_reload;
+}
+
+L_op_branch_cond: {
+    uint32_t op = (uint32_t)cur.handler_id;
+    bool branch_on_true = ((op & 8U) == 0U);
+    uint32_t no_pop_base = (op >> 2) & 1U;
+    uint32_t taken_pops = 1U + ((op >> 1) & 1U) - no_pop_base;
+    uint32_t else_pops = 1U + (op & 1U) - no_pop_base;
+    int32_t delta = (int32_t)(int16_t)((cur.imm & 0x3FFU) << 6) >> 6;
+
+    uint32_t cur_sp = (uint32_t)cpu->sp.q.pointer;
+    if (IVORY_UNLIKELY((uint32_t)(cur_sp - cpu->stack_cache_lower_bound) >= IVORY_EMU_STACK_CACHE_SIZE)) {
+        goto L_exec_stack;
+    }
+    IvoryWord tos = cpu->stack_cache[cur_sp & IVORY_STACK_CACHE_MASK];
+    bool is_true = (tos.q.data_type != DTP_NIL);
+    bool taken = branch_on_true ? is_true : !is_true;
+
+    if (IVORY_UNLIKELY(taken && delta == 0)) {
+        cpu->macro_sp = cpu->sp;
+        MATERIALIZE_PC_AND_INSTR();
+        IvoryStatus st = ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR,
+                                             (uint32_t)cpu->pc.q.pointer,
+                                             IVORY_REV4_USTATE_BRANCH_DOT_ERROR, false);
+        cpu->instr_count++;
+        cpu->cycle_count++;
+        steps++;
+        cpu->last_status = st;
+        if (IVORY_UNLIKELY(st != IVORY_OK && st != IVORY_TRAP_TAKEN)) {
+            FLUSH_TIMERS();
+            return st;
+        }
+        goto L_outer_reload;
+    }
+
+    uint32_t pops = taken ? taken_pops : else_pops;
+    if (pops > 0U) {
+        if (IVORY_LIKELY((cur_sp - cpu->stack_cache_lower_bound) >= pops)) {
+            uint32_t next_sp = cur_sp - pops;
+            cpu->sp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, next_sp);
+            cpu->scratchpad[0] = cpu->stack_cache[next_sp & IVORY_STACK_CACHE_MASK];
+        } else {
+            goto L_exec_stack;
+        }
+    }
+
+    if (taken) {
+        int32_t next_slot = CUR_SLOT_IDX() + delta;
+        cpu->instr_count++;
+        cpu->cycle_count++;
+        steps++;
+        if (IVORY_LIKELY(next_slot >= 0 && next_slot < 512)) {
+            ip = &slots[next_slot];
+            if (IVORY_UNLIKELY(--slice_budget == 0U ||
+                               (delta < 0 && !cpu->cr.bits.call_started &&
+                                ((board != NULL && board->irq_active_cached != 0U) ||
+                                 (cpu->preempt_reg & 0x01U) != 0U ||
+                                 cpu->cr.bits.trace_pending != 0U)))) {
+                goto L_budget_exhausted;
+            }
+            cur = *ip;
+            goto *k_disp[cur.handler_id];
+        }
+        int64_t next_hw = ((int64_t)cur_page_base_vma << 1) + (int64_t)next_slot;
+        uint64_t nhw = (uint64_t)next_hw;
+        cpu->pc = ivory_make_word(IVORY_CDR_NEXT,
+                                  (nhw & 1ULL) ? DTP_ODD_PC : DTP_EVEN_PC,
+                                  (uint32_t)(nhw >> 1));
+        goto L_outer_reload;
+    }
+    DISPATCH_NEXT_STRIDE();
+}
+
+L_exec_stack: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    IvoryWord old_pc = cpu->pc;
+    IvoryHalfwordInstr hw;
+    hw.raw = cur.imm;
+    IvoryStatus st = ivory_isa_exec_stack(cpu, hw);
+    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, false);
+}
+
+L_exec_arith: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    IvoryWord old_pc = cpu->pc;
+    IvoryHalfwordInstr hw;
+    hw.raw = cur.imm;
+    IvoryStatus st = ivory_isa_exec_arith(cpu, hw);
+    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, false);
+}
+
+L_exec_lisp: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    IvoryWord old_pc = cpu->pc;
+    IvoryHalfwordInstr hw;
+    hw.raw = cur.imm;
+    IvoryStatus st = ivory_isa_exec_lisp(cpu, hw);
+    uint64_t pair = dcache->ppn_pair[cur_set];
+    bool need_reload = ((uint32_t)pair != cur_ppn_tag && (uint32_t)(pair >> 32) != cur_ppn_tag) ||
+                       (board != NULL && board->dma_service_pending != 0U);
+    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, need_reload);
+}
+
+L_exec_call: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    IvoryWord old_pc = cpu->pc;
+    IvoryHalfwordInstr hw;
+    hw.raw = cur.imm;
+    IvoryStatus st = ivory_isa_exec_call(cpu, hw);
+    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, false);
+}
+
+L_exec_call_sync: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    IvoryWord old_pc = cpu->pc;
+    IvoryHalfwordInstr hw;
+    hw.raw = cur.imm;
+    IvoryStatus st = ivory_isa_exec_call(cpu, hw);
+    /* Returns/unbinds/catch-close may unmask IRQs, preempt_reg, or trace bits */
+    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, true);
+}
+
+L_exec_sys_fast: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    IvoryWord old_pc = cpu->pc;
+    IvoryHalfwordInstr hw;
+    hw.raw = cur.imm;
+    IvoryStatus st = ivory_isa_exec_sys(cpu, hw);
+    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, false);
+}
+
+L_exec_sys_sync: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    FLUSH_TIMERS();
+    IvoryWord old_pc = cpu->pc;
+    IvoryHalfwordInstr hw;
+    hw.raw = cur.imm;
+    IvoryStatus st = ivory_isa_exec_sys(cpu, hw);
+    horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+    if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
+        merlin_service_dma(board, cpu);
+    }
+    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, true);
+}
+
+L_trap_fence:
+L_trap_odd_fullword: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    FLUSH_TIMERS();
+    IvoryStatus st = ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR,
+                                         (uint32_t)cpu->pc.q.pointer,
+                                         IVORY_REV4_USTATE_I_STAGE_ERROR, false);
+    cpu->instr_count++;
+    cpu->cycle_count++;
+    steps++;
+    if (IVORY_UNLIKELY(cpu->halted)) {
+        FLUSH_TIMERS();
+        cpu->last_status = (st == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
+        return cpu->last_status;
+    }
+    cpu->last_status = st;
+    if (IVORY_UNLIKELY(st != IVORY_OK && st != IVORY_TRAP_TAKEN)) {
+        FLUSH_TIMERS();
+        return st;
+    }
+    horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+    goto L_outer_reload;
+}
+
+L_trap_illegal_fullword: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    FLUSH_TIMERS();
+    IvoryStatus st = ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR,
+                                         (uint32_t)cpu->pc.q.pointer,
+                                         IVORY_REV4_USTATE_ILLEGAL_FULLWORD_INSTR, false);
+    cpu->instr_count++;
+    cpu->cycle_count++;
+    steps++;
+    if (IVORY_UNLIKELY(cpu->halted)) {
+        FLUSH_TIMERS();
+        cpu->last_status = (st == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
+        return cpu->last_status;
+    }
+    cpu->last_status = st;
+    if (IVORY_UNLIKELY(st != IVORY_OK && st != IVORY_TRAP_TAKEN)) {
+        FLUSH_TIMERS();
+        return st;
+    }
+    horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+    goto L_outer_reload;
+}
+
+L_trap_unimp: {
+    cpu->macro_sp = cpu->sp;
+    MATERIALIZE_PC_AND_INSTR();
+    FLUSH_TIMERS();
+    uint8_t op = cur.aux;
+    IvoryStatus st = ivory_cpu_take_trap(cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + op),
+                                         (uint32_t)cpu->pc.q.pointer, op, true);
+    cpu->instr_count++;
+    cpu->cycle_count++;
+    steps++;
+    if (IVORY_UNLIKELY(cpu->halted)) {
+        FLUSH_TIMERS();
+        cpu->last_status = (st == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
+        return cpu->last_status;
+    }
+    cpu->last_status = st;
+    if (IVORY_UNLIKELY(st != IVORY_OK && st != IVORY_TRAP_TAKEN)) {
+        FLUSH_TIMERS();
+        return st;
+    }
+    horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+    goto L_outer_reload;
+}
+
+#undef FLUSH_TIMERS
+#undef CUR_SLOT_IDX
+#undef MATERIALIZE_PC_AND_INSTR
+#undef MATERIALIZE_PC_FROM_IP
+#undef DISPATCH_NEXT_STRIDE
+#undef THREADED_FINISH_CALLOUT
+}
+#endif /* __GNUC__ */
+
 IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma, bool has_break) {
     if (IVORY_UNLIKELY(!cpu)) {
         return IVORY_ERR_INVALID_ARG;
     }
+#if defined(__GNUC__)
+    if (IVORY_LIKELY(!has_break && cpu->mem != NULL && cpu->mem->dcache != NULL &&
+                     !cpu->trace_enabled && cpu->mem->num_watchpoints == 0U &&
+                     (cpu->cr.raw & UINT32_C(0x38000000)) == 0U)) {
+        return cpu_run_threaded(cpu, max_steps);
+    }
+#endif
     CpuIcache64 ic;
     for (uint32_t i = 0U; i < CPU_ICACHE_SLOTS; i++) {
         ic.vpn[i] = UINT32_MAX;

@@ -32,6 +32,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+               "Ivory emulator requires a little-endian host");
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -1049,36 +1054,36 @@ typedef struct IvoryPhtEntry {
  * Hardware BAR Hash Box (`%REGISTER-PHT-HASH-0..3`)
  * Source: I_Machine/I-Machine_Architecture_Specification.pdf pp. 86-87
  * Computes the 26-bit PHT offset (already left-shifted by 3 bits so bits <2:0> = 0)
- * from a 32-bit Virtual Memory Address (VMA).
+ * from a 32-bit Virtual Memory Address (VMA) using grouped bit-runs + SWAR bit-reverse.
+ *
+ * Exact bit equations:
+ *   h<7:3>   = rev(vma<12:8>)  ^ vma<31:27>
+ *   h<8>     = vma<13>         ^ vma<20>
+ *   h<10:9>  = vma<15:14>      ^ {vma<21>, vma<22>}
+ *   h<14:11> = vma<19:16>      ^ rev(vma<26:23>)
+ *   h<19:15> = rev(vma<12:8>)  ^ vma<20:16>
+ *   h<22:20> = vma<15:13>      ^ vma<27:25>
+ *   h<25:23> = vma<23:21>      ^ rev(vma<31:29>)
  */
 static inline uint32_t ivory_pht_hash(uint32_t vma) {
-    #define VBIT(n) (((vma) >> (n)) & 1U)
-    uint32_t h = 0;
-    h |= (VBIT(12) ^ VBIT(27)) << 3;
-    h |= (VBIT(11) ^ VBIT(28)) << 4;
-    h |= (VBIT(10) ^ VBIT(29)) << 5;
-    h |= (VBIT(9)  ^ VBIT(30)) << 6;
-    h |= (VBIT(8)  ^ VBIT(31)) << 7;
-    h |= (VBIT(13) ^ VBIT(20)) << 8;
-    h |= (VBIT(14) ^ VBIT(22)) << 9;
-    h |= (VBIT(15) ^ VBIT(21)) << 10;
-    h |= (VBIT(16) ^ VBIT(26)) << 11;
-    h |= (VBIT(17) ^ VBIT(25)) << 12;
-    h |= (VBIT(18) ^ VBIT(24)) << 13;
-    h |= (VBIT(19) ^ VBIT(23)) << 14;
-    h |= (VBIT(12) ^ VBIT(16)) << 15;
-    h |= (VBIT(11) ^ VBIT(17)) << 16;
-    h |= (VBIT(10) ^ VBIT(18)) << 17;
-    h |= (VBIT(9)  ^ VBIT(19)) << 18;
-    h |= (VBIT(8)  ^ VBIT(20)) << 19;
-    h |= (VBIT(13) ^ VBIT(25)) << 20;
-    h |= (VBIT(14) ^ VBIT(26)) << 21;
-    h |= (VBIT(15) ^ VBIT(27)) << 22;
-    h |= (VBIT(21) ^ VBIT(31)) << 23;
-    h |= (VBIT(22) ^ VBIT(30)) << 24;
-    h |= (VBIT(23) ^ VBIT(29)) << 25;
-    #undef VBIT
-    return h;
+    uint32_t rev = ((vma & UINT32_C(0x55555555)) << 1) | ((vma >> 1) & UINT32_C(0x55555555));
+    rev = ((rev & UINT32_C(0x33333333)) << 2) | ((rev >> 2) & UINT32_C(0x33333333));
+    rev = ((rev & UINT32_C(0x0F0F0F0F)) << 4) | ((rev >> 4) & UINT32_C(0x0F0F0F0F));
+    rev = ((rev & UINT32_C(0x00FF00FF)) << 8) | ((rev >> 8) & UINT32_C(0x00FF00FF));
+    rev = (rev << 16) | (rev >> 16);
+
+    uint32_t rev_lo5 = (rev >> 16) & UINT32_C(0x000000F8);
+    return ((vma >> 24) & UINT32_C(0x000000F8)) ^
+           ((vma >>  5) & UINT32_C(0x00707F00)) ^
+           ((vma >>  1) & UINT32_C(0x000F8000)) ^
+           ((vma <<  7) & UINT32_C(0x00700000)) ^
+           ((vma <<  2) & UINT32_C(0x03800000)) ^
+           ((vma >> 12) & UINT32_C(0x00000100)) ^
+           rev_lo5                              ^
+           (rev_lo5 << 12)                      ^
+           (rev         & UINT32_C(0x00000600)) ^
+           ((rev <<  6) & UINT32_C(0x00007800)) ^
+           ((rev << 23) & UINT32_C(0x03800000));
 }
 
 static inline uint32_t ivory_pht_rehash_next(uint32_t state) {

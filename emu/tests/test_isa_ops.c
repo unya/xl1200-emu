@@ -206,6 +206,11 @@ IvoryStatus ivory_mem_cycle_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr
     return IVORY_OK;
 }
 
+IvoryStatus ivory_fast_data_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
+                                 IvoryWord *out) {
+    return ivory_mem_cycle_read(cpu, vma, addr_dtp, IVORY_MEM_DATA_READ, out, NULL);
+}
+
 IvoryStatus ivory_mem_cycle_write(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
                                   IvoryMemCycle cycle, IvoryWord val,
                                   uint32_t *resolved_vma) {

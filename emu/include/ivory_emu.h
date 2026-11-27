@@ -86,6 +86,7 @@ typedef enum IvoryStatus {
 
 /* Forward declarations */
 typedef struct IvoryMem      IvoryMem;
+typedef struct IvoryDcache   IvoryDcache;
 typedef struct IvoryCpu      IvoryCpu;
 typedef struct MerlinBoard   MerlinBoard;
 typedef struct Xl1200Console Xl1200Console;
@@ -653,6 +654,103 @@ typedef struct IvoryMapCacheEntry {
 #define IVORY_MAX_WATCHPOINTS 4U
 #define IVORY_SNAP_PAGE_WORDS 256U
 
+/* ========================================================================== *
+ * 8a. DECODED INSTRUCTION PAGE CACHE (IvoryDcache, cpu_decode.c)             *
+ * ========================================================================== */
+
+#define IVORY_DCACHE_SETS          128U
+#define IVORY_DCACHE_WAYS          2U
+#define IVORY_DCACHE_PAGES         256U
+#define IVORY_DCACHE_PROM_SENTINEL UINT32_C(0x80000000)
+#define IVORY_DCACHE_EMPTY_PPN     UINT32_C(0xFFFFFFFF)
+
+typedef enum IvoryAccelTier {
+    IVORY_ACCEL_PORTABLE64 = 0,
+    IVORY_ACCEL_AVX512_C   = 1,
+    IVORY_ACCEL_AVX512_ASM = 2
+} IvoryAccelTier;
+
+typedef enum IvoryHandlerId {
+    /* 0..255: Packed halfword opcodes (1:1 with IvoryOpcode 000..0377) */
+    HANDLER_OP_BASE                        = 0,
+
+    /* 256..270: Fullword instructions, traps & decoded-page boundary sentinel */
+    HANDLER_FW_PUSH_CONST                  = 256,
+    HANDLER_FW_PUSH_EVCP                   = 257,
+    HANDLER_FW_CALL_COMPILED_EVEN          = 258,
+    HANDLER_FW_CALL_COMPILED_ODD           = 259,
+    HANDLER_FW_CALL_INDIRECT               = 260,
+    HANDLER_FW_CALL_GENERIC                = 261,
+    HANDLER_FW_CALL_COMPILED_EVEN_PREFETCH = 262,
+    HANDLER_FW_CALL_COMPILED_ODD_PREFETCH  = 263,
+    HANDLER_FW_CALL_INDIRECT_PREFETCH      = 264,
+    HANDLER_FW_CALL_GENERIC_PREFETCH       = 265,
+    HANDLER_TRAP_FENCE                     = 266,
+    HANDLER_TRAP_ODD_FULLWORD              = 267,
+    HANDLER_TRAP_ILLEGAL_FULLWORD          = 268,
+    HANDLER_TRAP_UNIMP_OPCODE              = 269,
+    HANDLER_PAGE_EXIT                      = 270,
+
+    HANDLER_TABLE_SIZE                     = 512
+} IvoryHandlerId;
+
+typedef struct IvoryDecodedSlot {
+    uint16_t handler_id; /* 0..511 index into read-only dispatch table (reload-safe)       */
+    int8_t   stride;     /* Sequential delta: -1 (CDR=2), +1, +2 (CDR=3/FW), +3 (Odd CDR=3) */
+    uint8_t  aux;        /* DTP for constants/calls, min_args for ENTRY, or mode/opcode    */
+    uint32_t imm;        /* 32-bit pointer/constant payload, branch delta, or offset       */
+} IvoryDecodedSlot;
+
+_Static_assert(sizeof(IvoryDecodedSlot) == 8U,
+               "IvoryDecodedSlot must be exactly 8 bytes");
+
+typedef struct IvoryDecodedPage {
+    const IvoryWord *raw_page;       /* Underlying 256-word RAM/PROM page for cold paths */
+    uint32_t         ppn_tag;        /* 24-bit RAM PPN or IVORY_DCACHE_PROM_SENTINEL|pg  */
+    uint8_t          lru_bit;        /* 2-way LRU replacement bit (stored on way-0)      */
+    uint8_t          _pad[3];
+    IvoryDecodedSlot raw_slots[516]; /* [0]=slot -1, [1..512]=0..511, [513..515]=512..514 */
+} IvoryDecodedPage;
+
+#define DPAGE_SLOTS(dp) (&(dp)->raw_slots[1])
+
+struct IvoryDcache {
+    uint64_t         ppn_pair[IVORY_DCACHE_SETS]; /* 1 KiB L1d-resident 2-way PPN tags */
+    uint8_t          accel_tier;                  /* Active IvoryAccelTier             */
+    uint8_t          _pad[7];
+    uintptr_t        core_cookie;                 /* (uintptr_t)&ivory_core_get_api    */
+    IvoryDecodedPage pages[IVORY_DCACHE_PAGES];
+};
+
+static inline uint32_t ivory_dcache_set_idx(uint32_t ppn) {
+    return (ppn ^ (ppn >> 7) ^ (ppn >> 14) ^ (ppn >> 21)) & (IVORY_DCACHE_SETS - 1U);
+}
+
+static inline void ivory_dcache_invalidate_ppn(IvoryDcache *dcache, uint32_t ppn) {
+    if (!dcache) {
+        return;
+    }
+    uint32_t set = ivory_dcache_set_idx(ppn);
+    uint64_t pair = dcache->ppn_pair[set];
+    if ((uint32_t)pair == ppn || (uint32_t)(pair >> 32) == ppn) {
+        if ((uint32_t)pair == ppn) {
+            pair |= UINT64_C(0x00000000FFFFFFFF);
+        }
+        if ((uint32_t)(pair >> 32) == ppn) {
+            pair |= UINT64_C(0xFFFFFFFF00000000);
+        }
+        dcache->ppn_pair[set] = pair;
+    }
+}
+
+IvoryDcache      *ivory_dcache_init(void);
+void              ivory_dcache_destroy(IvoryDcache *dcache);
+void              ivory_dcache_flush(IvoryDcache *dcache);
+void              ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
+                                           const IvoryWord *raw_page);
+IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t ppn_tag,
+                                                const IvoryWord *raw_page);
+
 typedef struct IvoryWatchpoint {
     bool     active;
     bool     is_vma;
@@ -685,11 +783,25 @@ struct IvoryMem {
     uint32_t           watch_hit_vma;
     IvoryWord          watch_hit_old;
     IvoryWord          watch_hit_new;
-    uint64_t           _reserved[938];
+    IvoryDcache       *dcache;
+    uint64_t           _reserved[937];
 };
 
 _Static_assert(sizeof(IvoryMem) == 32768U && (sizeof(IvoryMem) % 4096U) == 0U,
                "IvoryMem must be page-aligned multiple of 4096 bytes");
+
+static inline void ivory_mem_note_ram_write_pma(IvoryMem *mem, uint32_t pma) {
+    uint32_t ppn = pma >> IVORY_PAGE_OFFSET_BITS;
+    if (mem->ram_dirty_bitmap != NULL) {
+        uint32_t word_idx = ppn >> 6;
+        if (word_idx < mem->ram_dirty_words) {
+            mem->ram_dirty_bitmap[word_idx] |= (UINT64_C(1) << (ppn & 63U));
+        }
+    }
+    if (mem->dcache != NULL) {
+        ivory_dcache_invalidate_ppn(mem->dcache, ppn);
+    }
+}
 
 IvoryStatus      ivory_mem_init(IvoryMem *mem, uint32_t ram_words, MerlinBoard *board);
 void             ivory_mem_destroy(IvoryMem *mem);
@@ -703,6 +815,8 @@ IvoryStatus      ivory_mem_cycle_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType
 IvoryStatus      ivory_mem_cycle_write(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
                                        IvoryMemCycle cycle, IvoryWord val,
                                        uint32_t *resolved_vma);
+IvoryStatus      ivory_fast_data_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr_dtp,
+                                      IvoryWord *out);
 void             ivory_mem_invalidate_map_cache(IvoryMem *mem);
 void             ivory_mem_invalidate_map_entry(IvoryMem *mem, uint32_t vma);
 void             ivory_mem_load_map_entry(IvoryMem *mem, uint32_t vma, uint32_t pht1_raw,

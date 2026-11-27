@@ -88,8 +88,7 @@ static IvoryStatus compute_car(IvoryCpu *cpu, uint32_t opcode, IvoryWord list_w,
     }
     if (dtp == DTP_LIST || dtp == DTP_LOCATIVE) {
         IvoryWord val;
-        IvoryStatus st = ivory_mem_cycle_read(cpu, list_w.q.pointer, (IvoryDataType)dtp,
-                                              IVORY_MEM_DATA_READ, &val, NULL);
+        IvoryStatus st = ivory_fast_data_read(cpu, list_w.q.pointer, (IvoryDataType)dtp, &val);
         if (st != IVORY_OK) {
             return st;
         }
@@ -112,8 +111,7 @@ static IvoryStatus compute_cdr(IvoryCpu *cpu, uint32_t opcode, IvoryWord list_w,
     }
     if (dtp == DTP_LOCATIVE) {
         IvoryWord val;
-        IvoryStatus st = ivory_mem_cycle_read(cpu, list_w.q.pointer, DTP_LOCATIVE,
-                                              IVORY_MEM_DATA_READ, &val, NULL);
+        IvoryStatus st = ivory_fast_data_read(cpu, list_w.q.pointer, DTP_LOCATIVE, &val);
         if (st != IVORY_OK) {
             return st;
         }
@@ -138,8 +136,7 @@ static IvoryStatus compute_cdr(IvoryCpu *cpu, uint32_t opcode, IvoryWord list_w,
             return IVORY_OK;
         case IVORY_CDR_NORMAL: {
             IvoryWord val;
-            st = ivory_mem_cycle_read(cpu, resolved + 1U, DTP_LIST,
-                                      IVORY_MEM_DATA_READ, &val, NULL);
+            st = ivory_fast_data_read(cpu, resolved + 1U, DTP_LIST, &val);
             if (st != IVORY_OK) {
                 return st;
             }
@@ -171,8 +168,7 @@ static IvoryStatus array_read_element(IvoryCpu *cpu, uint32_t base_vma, IvoryDat
 
     uint32_t word_vma = base_vma + (eff_index >> packing);
     IvoryWord raw;
-    IvoryStatus st = ivory_mem_cycle_read(cpu, word_vma, base_dtp,
-                                          IVORY_MEM_DATA_READ, &raw, NULL);
+    IvoryStatus st = ivory_fast_data_read(cpu, word_vma, base_dtp, &raw);
     if (st != IVORY_OK) {
         return st;
     }
@@ -256,8 +252,7 @@ static IvoryStatus array_write_element(IvoryCpu *cpu, uint32_t base_vma, IvoryDa
     }
 
     IvoryWord word;
-    IvoryStatus st = ivory_mem_cycle_read(cpu, word_vma, base_dtp,
-                                          IVORY_MEM_DATA_READ, &word, NULL);
+    IvoryStatus st = ivory_fast_data_read(cpu, word_vma, base_dtp, &word);
     if (st != IVORY_OK) {
         return st;
     }
@@ -439,8 +434,7 @@ static IvoryStatus resolve_self_slot_mapped(IvoryCpu *cpu, uint32_t opcode,
     }
 
     IvoryWord entry;
-    st = ivory_mem_cycle_read(cpu, mt_hdr_vma + 1U + idx_w.q.pointer, DTP_ARRAY,
-                              IVORY_MEM_DATA_READ, &entry, NULL);
+    st = ivory_fast_data_read(cpu, mt_hdr_vma + 1U + idx_w.q.pointer, DTP_ARRAY, &entry);
     if (st != IVORY_OK) {
         *out_handled = true;
         return st;
@@ -539,8 +533,7 @@ static IvoryStatus resolve_arbitrary_instance_slot(IvoryCpu *cpu, IvoryWord inst
 
     /* Instance header points to %FLAVOR-HASH-MASK; %FLAVOR-INSTANCE-SIZE is at -1 */
     IvoryWord size_w;
-    st = ivory_mem_cycle_read(cpu, inst_hdr.q.pointer - 1U, DTP_LOCATIVE,
-                              IVORY_MEM_DATA_READ, &size_w, NULL);
+    st = ivory_fast_data_read(cpu, inst_hdr.q.pointer - 1U, DTP_LOCATIVE, &size_w);
     if (st != IVORY_OK) {
         return st;
     }
@@ -567,8 +560,7 @@ static IvoryStatus deref_logic_var(IvoryCpu *cpu, IvoryWord w, IvoryWord *out) {
             return IVORY_OK;
         }
         IvoryWord next;
-        IvoryStatus st = ivory_mem_cycle_read(cpu, cur.q.pointer, DTP_LOCATIVE,
-                                              IVORY_MEM_DATA_READ, &next, NULL);
+        IvoryStatus st = ivory_fast_data_read(cpu, cur.q.pointer, DTP_LOCATIVE, &next);
         if (st != IVORY_OK) {
             return st;
         }
@@ -625,8 +617,7 @@ static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_messa
         uint32_t tbl_vma = IVORY_TRAP_VECTOR_BASE_VMA + IVORY_TRAP_GENERIC_DISPATCH_TBL +
                            (uint32_t)instance.q.data_type;
         IvoryWord tbl_entry;
-        st = ivory_mem_cycle_read(cpu, tbl_vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ,
-                                  &tbl_entry, NULL);
+        st = ivory_fast_data_read(cpu, tbl_vma, DTP_LOCATIVE, &tbl_entry);
         if (st != IVORY_OK) {
             return st;
         }
@@ -638,13 +629,11 @@ static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_messa
     }
 
     IvoryWord hash_mask_w, hash_addr_w;
-    st = ivory_mem_cycle_read(cpu, flavor_hash_mask_vma, DTP_LOCATIVE,
-                              IVORY_MEM_DATA_READ, &hash_mask_w, NULL);
+    st = ivory_fast_data_read(cpu, flavor_hash_mask_vma, DTP_LOCATIVE, &hash_mask_w);
     if (st != IVORY_OK) {
         return st;
     }
-    st = ivory_mem_cycle_read(cpu, flavor_hash_mask_vma + 1U, DTP_LOCATIVE,
-                              IVORY_MEM_DATA_READ, &hash_addr_w, NULL);
+    st = ivory_fast_data_read(cpu, flavor_hash_mask_vma + 1U, DTP_LOCATIVE, &hash_addr_w);
     if (st != IVORY_OK) {
         return st;
     }
@@ -654,8 +643,7 @@ static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_messa
     IvoryWord entry_key, entry_method, entry_param;
 
     for (uint32_t iter = 0U; iter < IVORY_MAX_LIST_WALK; iter++) {
-        st = ivory_mem_cycle_read(cpu, entry_vma, DTP_LOCATIVE,
-                                  IVORY_MEM_DATA_READ, &entry_key, NULL);
+        st = ivory_fast_data_read(cpu, entry_vma, DTP_LOCATIVE, &entry_key);
         if (st != IVORY_OK) {
             return st;
         }
@@ -665,13 +653,11 @@ static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_messa
         entry_vma += 3U;
     }
 
-    st = ivory_mem_cycle_read(cpu, entry_vma + 1U, DTP_LOCATIVE,
-                              IVORY_MEM_DATA_READ, &entry_method, NULL);
+    st = ivory_fast_data_read(cpu, entry_vma + 1U, DTP_LOCATIVE, &entry_method);
     if (st != IVORY_OK) {
         return st;
     }
-    st = ivory_mem_cycle_read(cpu, entry_vma + 2U, DTP_LOCATIVE,
-                              IVORY_MEM_DATA_READ, &entry_param, NULL);
+    st = ivory_fast_data_read(cpu, entry_vma + 2U, DTP_LOCATIVE, &entry_param);
     if (st != IVORY_OK) {
         return st;
     }
@@ -1400,9 +1386,8 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_SUBSCRIPT_BOUNDS_ERROR);
         }
         IvoryWord val;
-        st = ivory_mem_cycle_read(cpu, hdr_vma - 1U - index_w.q.pointer,
-                                  (IvoryDataType)array_w.q.data_type,
-                                  IVORY_MEM_DATA_READ, &val, NULL);
+        st = ivory_fast_data_read(cpu, hdr_vma - 1U - index_w.q.pointer,
+                                  (IvoryDataType)array_w.q.data_type, &val);
         if (st != IVORY_OK) {
             return st;
         }
@@ -1490,8 +1475,8 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_LIST_OR_LOCATIVE);
         }
         IvoryWord val;
-        st = ivory_mem_cycle_read(cpu, env_w.q.pointer + slot, (IvoryDataType)env_w.q.data_type,
-                                  IVORY_MEM_DATA_READ, &val, NULL);
+        st = ivory_fast_data_read(cpu, env_w.q.pointer + slot, (IvoryDataType)env_w.q.data_type,
+                                  &val);
         if (st != IVORY_OK) {
             return st;
         }
@@ -1560,7 +1545,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         IvoryWord val;
-        st = ivory_mem_cycle_read(cpu, slot_vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &val, NULL);
+        st = ivory_fast_data_read(cpu, slot_vma, DTP_LOCATIVE, &val);
         if (st != IVORY_OK) {
             return st;
         }
@@ -1633,7 +1618,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         IvoryWord val;
-        st = ivory_mem_cycle_read(cpu, slot_vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &val, NULL);
+        st = ivory_fast_data_read(cpu, slot_vma, DTP_LOCATIVE, &val);
         if (st != IVORY_OK) {
             return st;
         }
@@ -1707,7 +1692,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         IvoryWord val;
-        st = ivory_mem_cycle_read(cpu, slot_vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &val, NULL);
+        st = ivory_fast_data_read(cpu, slot_vma, DTP_LOCATIVE, &val);
         if (st != IVORY_OK) {
             return st;
         }

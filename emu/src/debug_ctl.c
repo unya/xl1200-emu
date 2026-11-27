@@ -67,6 +67,26 @@ static const char *pc_phase_str(IvoryWord pc) {
     return "OTHER";
 }
 
+typedef struct VramMetricsCache {
+    bool             valid;
+    const IvoryWord *vram_ptr;
+    uint32_t         vram_words;
+    uint64_t         vram_write_count;
+    uint32_t         video_ctrl;
+    uint32_t         width;
+    uint32_t         height;
+    uint32_t         stride;
+    size_t           nonzero;
+    size_t           nonbg;
+    uint64_t         hash;
+} VramMetricsCache;
+
+static VramMetricsCache g_vram_metrics_cache;
+
+static void vram_metrics_cache_invalidate(void) {
+    g_vram_metrics_cache.valid = false;
+}
+
 void debug_ctl_compute_vram_metrics(const MerlinBoard *board, const IvoryMem *mem,
                                     size_t *out_nonzero, size_t *out_nonbg, uint64_t *out_hash) {
     size_t nonzero = 0U;
@@ -74,6 +94,40 @@ void debug_ctl_compute_vram_metrics(const MerlinBoard *board, const IvoryMem *me
     uint64_t hash = FNV1A_64_OFFSET;
 
     if (mem && mem->vram) {
+        uint32_t width = (board && board->console.width != 0U)
+                             ? board->console.width
+                             : XL1200_CONSOLE_WIDTH;
+        uint32_t height = (board && board->console.height != 0U)
+                              ? board->console.height
+                              : XL1200_CONSOLE_HEIGHT;
+        uint32_t stride = (board && board->console.words_per_line != 0U)
+                              ? board->console.words_per_line
+                              : XL1200_CONSOLE_WORDS_PER_LINE;
+
+        /* O(1) cache hit when VRAM write counter & display geometry are unchanged.
+         * Skip caching when board == NULL or vram_write_count == 0 so fresh test
+         * boards and direct test writes into mem->vram never observe stale data. */
+        if (board != NULL && board->vram_write_count > 0U &&
+            g_vram_metrics_cache.valid &&
+            g_vram_metrics_cache.vram_ptr == mem->vram &&
+            g_vram_metrics_cache.vram_words == mem->vram_words &&
+            g_vram_metrics_cache.vram_write_count == board->vram_write_count &&
+            g_vram_metrics_cache.video_ctrl == board->console.video_ctrl &&
+            g_vram_metrics_cache.width == width &&
+            g_vram_metrics_cache.height == height &&
+            g_vram_metrics_cache.stride == stride) {
+            if (out_nonzero) {
+                *out_nonzero = g_vram_metrics_cache.nonzero;
+            }
+            if (out_nonbg) {
+                *out_nonbg = g_vram_metrics_cache.nonbg;
+            }
+            if (out_hash) {
+                *out_hash = g_vram_metrics_cache.hash;
+            }
+            return;
+        }
+
         for (uint32_t i = 0U; i < mem->vram_words; i++) {
             uint32_t w = (uint32_t)mem->vram[i].q.pointer;
             if (w != 0U) {
@@ -84,15 +138,6 @@ void debug_ctl_compute_vram_metrics(const MerlinBoard *board, const IvoryMem *me
             }
         }
 
-        uint32_t width = (board && board->console.width != 0U)
-                             ? board->console.width
-                             : XL1200_CONSOLE_WIDTH;
-        uint32_t height = (board && board->console.height != 0U)
-                              ? board->console.height
-                              : XL1200_CONSOLE_HEIGHT;
-        uint32_t stride = (board && board->console.words_per_line != 0U)
-                              ? board->console.words_per_line
-                              : XL1200_CONSOLE_WORDS_PER_LINE;
         uint32_t visible_words = (width + 31U) / 32U;
 
         for (uint32_t y = 0U; y < height; y++) {
@@ -111,6 +156,20 @@ void debug_ctl_compute_vram_metrics(const MerlinBoard *board, const IvoryMem *me
                 hash ^= (uint64_t)((bits >> 24) & 0xFFU);
                 hash *= FNV1A_64_PRIME;
             }
+        }
+
+        if (board != NULL && board->vram_write_count > 0U) {
+            g_vram_metrics_cache.valid = true;
+            g_vram_metrics_cache.vram_ptr = mem->vram;
+            g_vram_metrics_cache.vram_words = mem->vram_words;
+            g_vram_metrics_cache.vram_write_count = board->vram_write_count;
+            g_vram_metrics_cache.video_ctrl = board->console.video_ctrl;
+            g_vram_metrics_cache.width = width;
+            g_vram_metrics_cache.height = height;
+            g_vram_metrics_cache.stride = stride;
+            g_vram_metrics_cache.nonzero = nonzero;
+            g_vram_metrics_cache.nonbg = nonbg;
+            g_vram_metrics_cache.hash = hash;
         }
     }
 
@@ -700,6 +759,7 @@ IvoryStatus debug_ctl_power_reset(DebugCtlServer *srv, IvoryCpu *cpu,
     }
     const IvoryCoreApi *api = srv->core->api;
     IvoryMem *m = cpu->mem;
+    vram_metrics_cache_invalidate();
 
     if (srv->ckpts) {
         ivory_ckpt_record_reset(srv->ckpts, cpu->instr_count);
@@ -2049,6 +2109,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             return send_fmt(sink, "ERR rewind id=%u status=%d (%s)\n",
                             target_id, (int)st, debug_ctl_status_name(st));
         }
+        vram_metrics_cache_invalidate();
         ivory_ckpt_truncate_log_after(srv->ckpts, cpu->instr_count);
         if (api && mem) {
             api->ivory_mem_watch_clear_hit(mem);
@@ -2089,6 +2150,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             return send_fmt(sink, "ERR goto restore ckpt=%u status=%d (%s)\n",
                             ck_id, (int)st, debug_ctl_status_name(st));
         }
+        vram_metrics_cache_invalidate();
         if (mem) {
             api->ivory_mem_watch_clear_hit(mem);
         }
@@ -2169,6 +2231,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             return send_fmt(sink, "ERR load path=%s status=%d (%s)\n",
                             rest, (int)st, debug_ctl_status_name(st));
         }
+        vram_metrics_cache_invalidate();
         if (api && mem) {
             api->ivory_mem_watch_clear_hit(mem);
         }
@@ -2242,6 +2305,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             ivory_ckpt_record_reset(srv->ckpts, cpu->instr_count);
         }
         api->merlin_warm_reset(board);
+        vram_metrics_cache_invalidate();
         (void)api->ivory_cpu_assert_init(cpu);
         srv->break_hit = false;
         cpu->external_clock = srv->realtime_clock;
