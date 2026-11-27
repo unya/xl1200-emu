@@ -171,13 +171,21 @@ static void test_lifecycle_and_physical_routing(void) {
     assert(mem.boot_comm[0x01].q.data_type == DTP_FIXNUM && mem.boot_comm[0x01].q.pointer == 0x209U);
     assert(mem.boot_comm[0x02].q.data_type == DTP_LOCATIVE && mem.boot_comm[0x02].q.pointer == 0xF8000000U);
     assert(mem.boot_comm[0x03].q.data_type == DTP_FIXNUM && mem.boot_comm[0x03].q.pointer == 0x0C00U);
-    assert(mem.boot_comm[0x04].raw == nil_word.raw);
+    assert(mem.boot_comm[0x04].q.data_type == DTP_EVEN_PC &&
+           mem.boot_comm[0x04].q.pointer == IVORY_BOOT_SPY_HALT_VMA);
     assert(mem.boot_comm[0x05].raw == nil_word.raw);
     assert(mem.boot_comm[0x06].raw == nil_word.raw);
     assert(mem.boot_comm[0x07].q.data_type == DTP_LOCATIVE && mem.boot_comm[0x07].q.pointer == 0xF8040940U);
     assert(mem.boot_comm[0x08].raw == nil_word.raw);
     assert(mem.boot_comm[0x09].raw == nil_word.raw);
     assert(mem.boot_comm[0x0A].q.data_type == DTP_FIXNUM && mem.boot_comm[0x0A].q.pointer == 330U);
+    for (uint32_t i = 0U; i < IVORY_BOOT_SPY_HALT_WORDS; i++) {
+        IvoryWord w = mem.boot_comm[IVORY_BOOT_SPY_HALT_OFFSET + i];
+        assert(w.packed_instr.top_bits == 3U);
+        assert(w.packed_instr.even_instr == ((uint32_t)OP_HALT << 10));
+        assert(w.packed_instr.odd_instr == ((uint32_t)OP_HALT << 10));
+        assert(w.packed_instr.seq_code == IVORY_SEQ_PC_EVEN_2_ODD_3);
+    }
     assert(mem.boot_comm[0x1F].raw == nil_word.raw);
 
     /* Verify Merlin Main Board ID ROM (0x07FE0020..0x07FE003F) holds DTP_FIXNUM bytes */
@@ -255,7 +263,10 @@ static void test_lifecycle_and_physical_routing(void) {
     assert(mem.vram[10].raw == 0U);
     assert(mem.scsi_io_buf[3].raw == 0U);
     assert(mem.boot_comm[0].raw == nil_word.raw);
-    assert(mem.boot_comm[4].raw == nil_word.raw);
+    assert(mem.boot_comm[4].q.data_type == DTP_EVEN_PC &&
+           mem.boot_comm[4].q.pointer == IVORY_BOOT_SPY_HALT_VMA);
+    assert(mem.boot_comm[IVORY_BOOT_SPY_HALT_OFFSET].packed_instr.even_instr ==
+           ((uint32_t)OP_HALT << 10));
     assert(mem.boot_comm[1].q.pointer == 0x209U);
     assert(mem.ram[0x00040940U + 0x36U].raw == nil_word.raw);
     assert(ivory_mem_raw_read_pma(&mem, IVORY_RESET_VECTOR_PMA, &out) == IVORY_OK);

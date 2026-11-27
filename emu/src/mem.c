@@ -370,8 +370,9 @@ void ivory_boot_comm_init_xl1200(IvoryMem *mem) {
     /*
      * Stage-0 XL1200 Boot Communication Area (0xFFFE0000..0xFFFE001F, sysdf1.lisp:155-167).
      * Initialize unused standalone slots (including 0xFFFE0000 *BOOT-EMB-COMMUNICATION-AREA*,
-     * 0xFFFE0004..0xFFFE0006, 0xFFFE0008..0xFFFE0009) to canonical DTP_NIL (0xF8041200)
+     * 0xFFFE0005..0xFFFE0006, 0xFFFE0008..0xFFFE0009) to canonical DTP_NIL (0xF8041200)
      * so standalone XL1200 reads NIL instead of trapping on unbound DTP_NULL.
+     * 0xFFFE0004 (*BOOT-SPY-PC*) points to the 3-word Stage-0 halt vector at 0xFFFE0010..0xFFFE0012.
      */
     for (uint32_t i = 0U; i < 0x20U; i++) {
         mem->boot_comm[i] = nil_word;
@@ -379,8 +380,27 @@ void ivory_boot_comm_init_xl1200(IvoryMem *mem) {
     mem->boot_comm[0x01] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x209));
     mem->boot_comm[0x02] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000000));
     mem->boot_comm[0x03] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x0C00));
+    /*
+     * *BOOT-SPY-PC* (0xFFFE0004, sysdf1.lisp:155-167):
+     * Standalone XL1200 has no external spy/FEP debugger host. Point *BOOT-SPY-PC*
+     * to a 3-word Stage-0 Boot ROM halt vector at 0xFFFE0010..0xFFFE0012:
+     *   +0 (0xFFFE0010): called by IFEP Shutdown / Remote Debugger
+     *   +2 (0xFFFE0012): jumped to by IFEP fatal-trap handler
+     */
+    mem->boot_comm[0x04] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, IVORY_BOOT_SPY_HALT_VMA);
     mem->boot_comm[0x07] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8040940));
     mem->boot_comm[0x0A] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 330U);
+
+    IvoryWord spy_halt_word;
+    spy_halt_word.raw = 0U;
+    spy_halt_word.packed_instr.even_instr = ((uint32_t)OP_HALT << 10);
+    spy_halt_word.packed_instr.odd_instr = ((uint32_t)OP_HALT << 10);
+    spy_halt_word.packed_instr.top_bits = 3U;
+    spy_halt_word.packed_instr.seq_code = IVORY_SEQ_PC_EVEN_2_ODD_3;
+    for (uint32_t i = 0U; i < IVORY_BOOT_SPY_HALT_WORDS; i++) {
+        mem->boot_comm[IVORY_BOOT_SPY_HALT_OFFSET + i] = spy_halt_word;
+    }
 
     /*
      * Merlin Main Board 16-byte ID ROM at PMA 0x07FE0020..0x07FE002F (#o777400040)

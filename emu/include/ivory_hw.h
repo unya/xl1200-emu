@@ -1099,6 +1099,9 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define IVORY_BOOT_COMM_AREA_PMA         UINT32_C(0x07FE0000) /* #o37777400000 & 27b */
 #define IVORY_BOOT_COMM_AREA_VMA         UINT32_C(0xFFFE0000) /* #o37777400000       */
 #define IVORY_BOOT_COMM_AREA_WORDS       64U                  /* 64-word wired block */
+#define IVORY_BOOT_SPY_HALT_OFFSET       UINT32_C(0x10)       /* 0xFFFE0010..0xFFFE0012 */
+#define IVORY_BOOT_SPY_HALT_WORDS        3U                   /* +0 Shutdown, +2 Fatal  */
+#define IVORY_BOOT_SPY_HALT_VMA          (IVORY_BOOT_COMM_AREA_VMA + IVORY_BOOT_SPY_HALT_OFFSET)
 #define IVORY_TRAP_VECTOR_BASE_PMA       UINT32_C(0x00040000) /* #o001000000         */
 #define IVORY_TRAP_VECTOR_BASE_VMA       UINT32_C(0xF8040000) /* #o37001000000       */
 #define IVORY_FEP_COMM_AREA_PMA          UINT32_C(0x00041000) /* #o001010000         */

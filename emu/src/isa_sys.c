@@ -361,6 +361,13 @@ IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
 
     case OP_HALT:
     case OP_HACK: {
+        if (op == OP_HALT &&
+            cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_FEP &&
+            (uint32_t)cpu->pc.q.pointer >= IVORY_BOOT_SPY_HALT_VMA &&
+            (uint32_t)cpu->pc.q.pointer < (IVORY_BOOT_SPY_HALT_VMA + IVORY_BOOT_SPY_HALT_WORDS)) {
+            cpu->halted = true;
+            return IVORY_HALTED;
+        }
         uint32_t vec_vma =
             (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_FEP)
                 ? (uint32_t)cpu->scratchpad[IVORY_REG_FEP_MODE_TRAP_VECTOR_ADDRESS - 01000].q.pointer

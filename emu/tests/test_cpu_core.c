@@ -2316,6 +2316,44 @@ static void test_error_trap_microstates(void) {
     assert_error_trap_ustate(&cpu, IVORY_REV4_USTATE_BINDING_STACK_OVERFLOW);
 }
 
+static void test_boot_spy_halt_vector(void) {
+    IvoryCpu cpu;
+    IvoryMem mem;
+    MerlinBoard board;
+
+    /* 1. FEP mode executing OP_HALT inside 0xFFFE0010..0xFFFE0012 halts cleanly */
+    for (uint32_t off = 0U; off < IVORY_BOOT_SPY_HALT_WORDS; off++) {
+        reset_test_env(&cpu, &mem, &board, IVORY_BOOT_SPY_HALT_VMA + off);
+        g_trap_mem[IVORY_TRAP_FEP_MODE] =
+            ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_FEP, DTP_EVEN_PC, UINT32_C(0xF8001200));
+        for (uint32_t i = 0U; i < IVORY_BOOT_SPY_HALT_WORDS; i++) {
+            g_stub_boot_comm[IVORY_BOOT_SPY_HALT_OFFSET + i] =
+                pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), hw_imm10(OP_HALT, 0U));
+        }
+        assert(ivory_cpu_step(&cpu) == IVORY_HALTED);
+        assert(cpu.halted == true);
+    }
+
+    /* 2. FEP mode executing OP_HALT outside the Stage-0 halt vector still traps to FEP vector */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001100));
+    g_trap_mem[IVORY_TRAP_FEP_MODE] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_FEP, DTP_EVEN_PC, UINT32_C(0xF8001200));
+    g_ram[0x1100] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.halted == false);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001200));
+
+    /* 3. Emulator mode executing OP_HALT with valid trap vector 0o4057 still traps */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001100));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_HALT] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_FEP, DTP_EVEN_PC, UINT32_C(0xF8001300));
+    g_ram[0x1100] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(cpu.halted == false);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001300));
+}
+
 int main(void) {
     test_cold_boot_and_internal_regs();
     test_stack_cache_spill_and_fill();
@@ -2327,6 +2365,7 @@ int main(void) {
     test_pre_trap_atomicity();
     test_trap_on_exit_and_chained_return();
     test_error_trap_microstates();
+    test_boot_spy_halt_vector();
     printf("test_cpu_core: ALL TESTS PASSED\n");
     return 0;
 }
