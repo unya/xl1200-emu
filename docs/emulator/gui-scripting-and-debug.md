@@ -89,7 +89,7 @@ The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SD
 ### Top Menu Bar (`ui_draw_top_menubar`, hidden in `F11` Fullscreen)
 - **Menus**:
   - `Machine`: `Configure Machine...`, `Open Config (.scm)...`, `Save Config`, `Save Config As...`, `Power On` / `Pause / Resume`, `Send NMI (Drop to FEP)`, `Warm VME Reset`, `Cold Power Reset`, `Quit`
-  - `Media`: `SCSI & Disk Manager...`, `Insert / Swap CD (ID 4)...`, `Eject CD-ROM (ID 4)`, `Insert Tape RW (ID 5)...`, `Insert Tape RO (ID 5)...`, `Create Blank Tape...`, `Eject Tape (ID 5)`
+  - `Media`: `Configure SCSI Disks...` (opens `Machine Setup` on the `Disks & SCSI` tab), `Disk & Image Tools...`, `Insert / Swap CD (ID 4)...`, `Eject CD-ROM (ID 4)`, `Insert Tape RW (ID 5)...`, `Insert Tape RO (ID 5)...`, `Create Blank Tape...`, `Eject Tape (ID 5)`
   - `Net & Serial`: `Network & Serial...`
   - `Actions`: dynamic buttons for every `(define-action ...)` registered in `s7` (showing `[hotkey]`), `Load Script (.scm)...`, `Cancel Running Actions`
   - `Debug`: `Debug & Snapshots...`, `s7 Lisp REPL...`, `Save Snapshot...`, `Load Snapshot...`, `Save Screenshot...`, `Hot-Reload Core`
@@ -97,10 +97,11 @@ The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SD
 - **Quick Controls**: `| Stop Task` (shown while Scheme coroutines are active), `Power On` / `Pause` / `Resume` button, `KM:<badge>` quick keymap selector, and live status hint (`Setup Machine to Boot`, `Powered off (Power On)`, `Paused (Click Resume)`, `Click screen to capture`, or recent toast).
 
 ### 5 Floating Workbench Windows
-1. **`Machine Setup`** — Two tabs:
+1. **`Machine Setup`** — Three tabs (`Open .scm...`, `Save`, `Save As...`, `Save & Power On`):
    - `[Identity & NVRAM]`: Machine name, Merlin Main/IO serials, IO part number, Main/IO revisions, `Sony Monitor` toggle, Symbolics MAC (`08:00:05:..`) with `Gen Symbolics MAC` button, NVRAM file picker (`Browse...`), `Historical RTC` year override, and `Save NVRAM Now`.
-   - `[Firmware & Memory]`: `Boot PROM low` (`115988` or combined `rom.dump`), `Boot PROM high` (`115989`), `IFEP Kernel`, RAM preset buttons (`8 MW` / `16 MW` / `32 MW` / `64 MW`), `Realtime Microsecond Clock`, `CPU Idle-Yield Power Saving`, and `Overscan Trim (1084x812)`. Includes `Apply & Cold Reset`, `Save Config`, and `Save Config As...`.
-2. **`Disk & Media Manager`** — Targets 0–6 SCSI slots (`:disk`, `:cdrom`, `:tape`), RO/RW/Overlay modes, sparse overlay commit/reset, live CD/tape swap & ejection, and embedded IFEP disk creation (`emu/fep-create` / `ivory-fep-convert`).
+   - `[Firmware & Memory]`: `Boot PROM low` (`115988` or combined `rom.dump`), `Boot PROM high` (`115989`), `IFEP Kernel`, RAM preset buttons (`8 MW` / `16 MW` / `32 MW` / `64 MW`), `Realtime Microsecond Clock`, `CPU Idle-Yield Power Saving`, and `Overscan Trim (1084x812)`.
+   - `[Disks & SCSI]`: Targets 0–6 (FEP Units 7–13) SCSI image assignments (`Empty` / `Disk` / `CD-ROM` / `Tape`, `RW` / `RO` / `Ovl` mode, path textbox + native `Browse...` + `Clear`, optional `.ovl` overlay file path, `Apply Disk Changes Live`, and 2-click `Commit Ovl` / `Reset Ovl` for active overlays).
+2. **`Disk & Image Tools`** — Active attached SCSI summary with shortcut to `Machine Setup -> Disks & SCSI`, 2-click overlay commit/reset for active overlays, and the embedded FEPFS & Disk Image Toolkit (create initialized XL1200 FEPFS disk, create blank disk/tape, convert MacIvory image, inspect image metadata).
 3. **`Network & Serial`** — Network backend mode (`None`, `User NAT (slirp)`, `Linux TAP`), CIDR, host port-forwarding rules, and Serial A/B (`none`, `tcp-listen:<[a]:port>`, `tcp:<[a]:port>`, `pipe:<name_or_path>`, `file:<path>`) for the Signetics SCN68562 DUSCC Ch.A & Ch.B attach/apply controls.
 4. **`Debug & Snapshots`** — Live `PC`/`SP`/`FP`/`LP`/`LED`/`instr_count` readout, `Save .snap...` / `Load .snap...`, `.y4m` video record toggle, `Screenshot...` (`.pbm`/`.ppm`), `Reload Core`, COW checkpoint table (`Take`, `Restore`, `Pin`, `Del`, auto-interval/max/TTL, `Rewind -1`, `Goto instr`), and Breakpoints (`0..7`) + VMA/PMA Write Watchpoints (`0..3`).
 5. **`s7 Lisp REPL`** — Scrollable evaluation transcript, textbox with `SDL_StartTextInput` focus, `Ctrl+V` clipboard paste, `Ctrl+C` copy of current input, and `Up`/`Down` command history recall.

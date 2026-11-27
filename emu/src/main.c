@@ -2173,6 +2173,13 @@ static bool ui_cb_cold_boot_from_cfg(void *ctx, bool unpause, char *err_buf, siz
             if (sc->kind == SCSI_DEV_CDROM || sc->kind == SCSI_DEV_TAPE) {
                 sdl_console_set_media_label(&uctx->board->console, tid, sc->path);
             }
+        } else {
+            if (err_buf && err_cap > 0U) {
+                snprintf(err_buf, err_cap, "SCSI ID %u '%s': %s",
+                         (unsigned)tid, sc->path, debug_ctl_status_name(sst));
+            }
+            ui_cb_unlock_state(uctx);
+            return false;
         }
     }
 

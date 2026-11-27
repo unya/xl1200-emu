@@ -58,6 +58,14 @@ static void push_key(SDL_Scancode sc, bool down) {
     assert(SDL_PushEvent(&ev));
 }
 
+static void push_text_input(const char *text) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_EVENT_TEXT_INPUT;
+    ev.text.text = text;
+    assert(SDL_PushEvent(&ev));
+}
+
 static void ui_click_at(Xl1200Console *con, const IvoryMem *mem, float x, float y) {
     /* Two frames after mousemove: frame 1 updates microui hover_root, frame 2 updates hover id. */
     push_mouse_move(x, y);
@@ -222,9 +230,11 @@ int main(void) {
     assert(!board->console.mouse_captured); /* Still blocked because unconfigured == true! */
     printf("PASS: test_text_input_focus_gate\n");
 
-    /* 5. Close Machine Setup (click close X at top-right of title bar: x=60+560-11=609, y=44+11=55)
+    /* 5. Close Machine Setup (click close X at top-right of title bar: x=60+680-11=729, y=44+11=55)
      *    and mark machine configured. */
-    ui_click_at(&board->console, mem, 609.0f, 55.0f);
+    const float setup_close_x = 729.0f;
+    const float setup_close_y = 55.0f;
+    ui_click_at(&board->console, mem, setup_close_x, setup_close_y);
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.machine_setup_open);
 
@@ -248,10 +258,88 @@ int main(void) {
     ui_click_at(&board->console, mem, power_btn_x, 10.0f);
     assert(power_ctx.cold_boot_calls == 2);
     assert(!dbg.powered_off && !dbg.paused);
-    ui_click_at(&board->console, mem, 609.0f, 55.0f);
+    ui_click_at(&board->console, mem, setup_close_x, setup_close_y);
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.machine_setup_open);
     printf("PASS: test_powered_off_power_on_flow\n");
+
+    /* 5c. Menu -> Configure Machine... cleanly reopens Machine Setup even after closing via X. */
+    ui_click_at(&board->console, mem, 25.0f, 10.0f); /* Open Machine dropdown */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.menubar_open);
+    ui_click_at(&board->console, mem, 40.0f, 35.0f); /* Click "Configure Machine..." */
+    sdl_console_present(&board->console, mem);       /* Verify it stays open on subsequent frames */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.menubar_open);
+    assert(st.machine_setup_open);
+
+    /* Close Machine Setup via X, then reopen directly on Disks & SCSI via Media menu. */
+    ui_click_at(&board->console, mem, setup_close_x, setup_close_y);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.machine_setup_open);
+
+    ui_click_at(&board->console, mem, 92.0f, 10.0f); /* Open Media dropdown */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.menubar_open);
+    ui_click_at(&board->console, mem, 110.0f, 35.0f); /* Click "Configure SCSI Disks..." */
+    sdl_console_present(&board->console, mem);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.menubar_open);
+    assert(st.machine_setup_open);
+    printf("PASS: test_menu_reopen_machine_setup_after_close\n");
+
+    /* 5d. Configure SCSI Target 0 in Machine Setup -> Disks & SCSI tab and save to .scm.
+     *     Target 0 row (y=193..213): Kind button x=184, Mode button x=243, Path textbox x=400. */
+    ui_click_at(&board->console, mem, 184.0f, 203.0f); /* Empty -> Disk */
+    ui_click_at(&board->console, mem, 243.0f, 203.0f); /* RW -> RO */
+    ui_click_at(&board->console, mem, 243.0f, 203.0f); /* RO -> Ovl */
+    ui_click_at(&board->console, mem, 400.0f, 203.0f); /* Focus target 0 path textbox */
+    push_text_input("genera-sys.dsk");
+    sdl_console_poll_events(&board->console);
+    sdl_console_present(&board->console, mem);
+
+    char tmp_dir[256];
+    assert(emu_temp_dir(tmp_dir, sizeof(tmp_dir)));
+    snprintf(active_cfg_path, sizeof(active_cfg_path),
+             "%s/ivory_ui_test_cfg_%u.scm", tmp_dir, (unsigned)emu_pid());
+    ui_click_at(&board->console, mem, 218.0f, 104.0f); /* Click "Save" button */
+    assert(cfg.scsi[0].kind == SCSI_DEV_DISK);
+    assert(strcmp(cfg.scsi[0].path, "genera-sys.dsk") == 0);
+    assert(cfg.scsi[0].overlay_enabled);
+    assert(!cfg.scsi[0].read_only);
+
+    FILE *cfp = fopen(active_cfg_path, "rb");
+    assert(cfp != NULL);
+    char saved_scm[4096];
+    size_t nread = fread(saved_scm, 1U, sizeof(saved_scm) - 1U, cfp);
+    fclose(cfp);
+    saved_scm[nread] = '\0';
+    assert(strstr(saved_scm, "(0 :disk \"genera-sys.dsk\" :mode :overlay)") != NULL);
+    (void)emu_unlink_file(active_cfg_path);
+    active_cfg_path[0] = '\0';
+
+    /* Close Machine Setup via X and verify Disk & Image Tools also reopens cleanly after close. */
+    ui_click_at(&board->console, mem, setup_close_x, setup_close_y);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.machine_setup_open);
+
+    ui_click_at(&board->console, mem, 92.0f, 10.0f);  /* Open Media dropdown */
+    ui_click_at(&board->console, mem, 110.0f, 59.0f); /* Click "Disk & Image Tools..." */
+    sdl_console_present(&board->console, mem);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.media_manager_open);
+    ui_click_at(&board->console, mem, 749.0f, 67.0f); /* Close Disk & Image Tools via X */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.media_manager_open);
+    ui_click_at(&board->console, mem, 92.0f, 10.0f);  /* Reopen via Media dropdown */
+    ui_click_at(&board->console, mem, 110.0f, 59.0f);
+    sdl_console_present(&board->console, mem);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.media_manager_open);
+    ui_click_at(&board->console, mem, 749.0f, 67.0f); /* Close again before capture guard test */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.media_manager_open);
+    printf("PASS: test_machine_setup_scsi_disks_and_tools_reopen\n");
 
     /* 6. Dropdown click-through guard: click "Machine" in top bar (x=25, y=10) -> opens dropdown. */
     ui_click_at(&board->console, mem, 25.0f, 10.0f);

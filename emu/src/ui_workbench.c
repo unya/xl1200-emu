@@ -10,8 +10,8 @@
  *     right-aligned s7 task spinner / Stop Task, Pause/Resume, KM badge, capture hint),
  *     automatically hidden in fullscreen.
  *   - Floating microui workbenches:
- *       1. Machine Setup (Identity & NVRAM, Firmware & Memory, Open/Save/Save & Cold Boot)
- *       2. Disk & Media Manager (SCSI 0..6 table + 2-click Commit/Reset Overlay + FEPFS tools)
+ *       1. Machine Setup (Identity & NVRAM, Firmware & Memory, Disks & SCSI, Save & Power On)
+ *       2. Disk & Image Tools (FEPFS/Blank/Tape creation, MacIvory convert, probe, overlay status)
  *       3. Network & Serial (slirp/tap/off + hostfwd rules + Ch.A/Ch.B live serial config)
  *       4. Actions menu + dynamic hotkey dispatch + Load Script
  *       5. Debug, Snapshots & Time-Travel Checkpoints + s7 Lisp REPL with history & clipboard
@@ -258,6 +258,8 @@ typedef enum UiDialogPurpose {
     DLG_BROWSE_ROM_HI,
     DLG_BROWSE_KERNEL,
     DLG_BROWSE_NVRAM,
+    DLG_SETUP_SCSI_PATH,
+    DLG_SETUP_SCSI_OVERLAY,
     DLG_ATTACH_DISK,
     DLG_ATTACH_CDROM,
     DLG_ATTACH_TAPE_RW,
@@ -316,6 +318,10 @@ static const SDL_DialogFileFilter k_tape_filters[2] = {
     { "SIMH Tape (*.tap, *.tpc)", "tap;tpc" },
     { "All Files", "*" }
 };
+static const SDL_DialogFileFilter k_overlay_filters[2] = {
+    { "Disk Overlay (*.ovl, *.overlay)", "ovl;overlay" },
+    { "All Files", "*" }
+};
 static const SDL_DialogFileFilter k_snap_filters[2] = {
     { "Snapshot (*.snap)", "snap" },
     { "All Files", "*" }
@@ -343,20 +349,25 @@ struct UiWorkbench {
     /* Menu & floating window visibility */
     UiTopMenu       open_menu;
     int             open_menu_x;
+    mu_Rect         dropdown_rect;
     bool            last_click_dismissed_menu;
     bool            win_machine_setup;
     bool            reopen_machine_setup;
     bool            win_media_manager;
+    bool            reopen_media_manager;
     bool            win_net_serial;
+    bool            reopen_net_serial;
     bool            win_debug;
+    bool            reopen_debug;
     bool            win_repl;
+    bool            reopen_repl;
 
     /* Status banner */
     char            status_msg[256];
     uint32_t        frame_counter;
 
     /* Machine Setup staging buffers */
-    int             setup_tab; /* 0 = Identity & NVRAM, 1 = Firmware & Memory */
+    int             setup_tab; /* 0 = Identity & NVRAM, 1 = Firmware & Memory, 2 = Disks & SCSI */
     bool            setup_staged;
     char            buf_machine_name[128];
     char            buf_main_serial[32];
@@ -379,6 +390,7 @@ struct UiWorkbench {
     int             chk_realtime_clock;
     int             chk_idle_yield;
     int             chk_overscan_trim;
+    EmuMachineScsiCfg setup_scsi[EMU_MACHINE_MAX_SCSI];
 
     /* Media Manager staging state */
     int             confirm_commit_tid;
@@ -506,6 +518,40 @@ static bool parse_u32_auto(const char *s, uint32_t *out) {
     return true;
 }
 
+static bool str_ends_with_ci(const char *s, const char *suffix) {
+    if (!s || !suffix) {
+        return false;
+    }
+    size_t slen = strlen(s);
+    size_t suflen = strlen(suffix);
+    if (slen < suflen) {
+        return false;
+    }
+    const char *tail = s + (slen - suflen);
+    for (size_t i = 0U; i < suflen; i++) {
+        if (tolower((unsigned char)tail[i]) != tolower((unsigned char)suffix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static ScsiDeviceKind infer_scsi_kind_for_path(uint8_t tid, const char *path) {
+    if (str_ends_with_ci(path, ".iso")) {
+        return SCSI_DEV_CDROM;
+    }
+    if (str_ends_with_ci(path, ".tap") || str_ends_with_ci(path, ".tpc")) {
+        return SCSI_DEV_TAPE;
+    }
+    if (tid == 4U) {
+        return SCSI_DEV_CDROM;
+    }
+    if (tid == 5U) {
+        return SCSI_DEV_TAPE;
+    }
+    return SCSI_DEV_DISK;
+}
+
 static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     if (!wb || !wb->host.cfg) {
         return;
@@ -539,6 +585,9 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     wb->chk_overscan_trim = c->overscan_trim ? 1 : 0;
     if (wb->buf_rtc_year[0] == '\0') {
         snprintf(wb->buf_rtc_year, sizeof(wb->buf_rtc_year), "1993");
+    }
+    for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
+        wb->setup_scsi[i] = c->scsi[i];
     }
     wb->setup_staged = true;
 }
@@ -589,6 +638,33 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     c->clock_pref = c->realtime_clock ? EMU_CLOCK_REALTIME : EMU_CLOCK_DETERMINISTIC;
     c->idle_yield = (wb->chk_idle_yield != 0);
     c->overscan_trim = (wb->chk_overscan_trim != 0);
+    for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
+        EmuMachineScsiCfg sc = wb->setup_scsi[i];
+        if (sc.path[0] == '\0') {
+            sc.kind = SCSI_DEV_NONE;
+            sc.overlay_enabled = false;
+            sc.overlay_path[0] = '\0';
+            sc.read_only = false;
+        } else if (sc.kind == SCSI_DEV_NONE) {
+            sc.kind = infer_scsi_kind_for_path((uint8_t)i, sc.path);
+            if (sc.kind == SCSI_DEV_CDROM) {
+                sc.read_only = true;
+                sc.overlay_enabled = false;
+            }
+        }
+        if (sc.kind == SCSI_DEV_CDROM) {
+            sc.read_only = true;
+            sc.overlay_enabled = false;
+            sc.overlay_path[0] = '\0';
+        } else if (sc.kind == SCSI_DEV_TAPE) {
+            sc.overlay_enabled = false;
+            sc.overlay_path[0] = '\0';
+        } else if (sc.kind == SCSI_DEV_DISK && sc.overlay_enabled) {
+            sc.read_only = false;
+        }
+        c->scsi[i] = sc;
+        wb->setup_scsi[i] = sc;
+    }
     c->has_machine_def = true;
 }
 
@@ -733,6 +809,8 @@ static void ui_attach_media_target(UiWorkbench *wb, uint8_t tid, ScsiDeviceKind 
                      sizeof(wb->host.cfg->scsi[tid].path), "%s", path);
             wb->host.cfg->scsi[tid].read_only = ro;
             wb->host.cfg->scsi[tid].overlay_enabled = false;
+            wb->host.cfg->scsi[tid].overlay_path[0] = '\0';
+            wb->setup_scsi[tid] = wb->host.cfg->scsi[tid];
         }
         if (wb->host.con && (kind == SCSI_DEV_CDROM || kind == SCSI_DEV_TAPE)) {
             sdl_console_set_media_label(wb->host.con, tid, path);
@@ -767,6 +845,9 @@ static void ui_detach_media_target(UiWorkbench *wb, uint8_t tid) {
         wb->host.cfg->scsi[tid].kind = SCSI_DEV_NONE;
         wb->host.cfg->scsi[tid].path[0] = '\0';
         wb->host.cfg->scsi[tid].overlay_enabled = false;
+        wb->host.cfg->scsi[tid].overlay_path[0] = '\0';
+        wb->host.cfg->scsi[tid].read_only = false;
+        wb->setup_scsi[tid] = wb->host.cfg->scsi[tid];
     }
     if (wb->host.con) {
         sdl_console_set_media_label(wb->host.con, tid, NULL);
@@ -775,6 +856,102 @@ static void ui_detach_media_target(UiWorkbench *wb, uint8_t tid) {
     char msg[128];
     snprintf(msg, sizeof(msg), "Detached SCSI target %u", (unsigned)tid);
     wb_set_status(wb, msg);
+}
+
+static void ui_apply_setup_scsi_live(UiWorkbench *wb) {
+    if (!wb || !wb->host.cfg) {
+        return;
+    }
+    wb_stage_setup_to_cfg(wb);
+    const IvoryCoreApi *api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+    if (!api || !wb->host.board) {
+        wb_set_status(wb, "Staged SCSI config (will apply on Power On)");
+        return;
+    }
+
+    char first_err[256] = "";
+    wb_lock(wb);
+    for (uint8_t tid = 0U; tid < (uint8_t)EMU_MACHINE_MAX_SCSI; tid++) {
+        const EmuMachineScsiCfg *sc = &wb->host.cfg->scsi[tid];
+        const ScsiDiskTarget *live = &wb->host.board->scsi.targets[tid];
+        const char *live_base = wb->host.dbg ? wb->host.dbg->scsi_base_paths[tid] : "";
+        const char *live_ovl = wb->host.dbg ? wb->host.dbg->scsi_overlay_paths[tid] : "";
+
+        if (sc->kind == SCSI_DEV_NONE || sc->path[0] == '\0') {
+            if (live->attached) {
+                api->scsi_wd33c93_detach_target(&wb->host.board->scsi, tid);
+            }
+            if (wb->host.dbg) {
+                wb->host.dbg->scsi_base_paths[tid][0] = '\0';
+                wb->host.dbg->scsi_overlay_paths[tid][0] = '\0';
+            }
+            if (wb->host.con) {
+                sdl_console_set_media_label(wb->host.con, tid, NULL);
+            }
+            continue;
+        }
+
+        bool unchanged = live->attached &&
+                         live->kind == sc->kind &&
+                         live->read_only == sc->read_only &&
+                         live->overlay_enabled == sc->overlay_enabled &&
+                         strcmp(live_base, sc->path) == 0 &&
+                         (!sc->overlay_enabled || strcmp(live_ovl, sc->overlay_path) == 0);
+        if (unchanged) {
+            continue;
+        }
+
+        if (live->attached) {
+            api->scsi_wd33c93_detach_target(&wb->host.board->scsi, tid);
+        }
+        IvoryStatus st = IVORY_ERR_INVALID_ARG;
+        if (sc->kind == SCSI_DEV_DISK) {
+            if (sc->overlay_enabled) {
+                const char *ovl = (sc->overlay_path[0] != '\0') ? sc->overlay_path : NULL;
+                st = api->scsi_wd33c93_attach_disk_overlay(&wb->host.board->scsi, tid, sc->path, ovl);
+            } else {
+                st = api->scsi_wd33c93_attach_disk(&wb->host.board->scsi, tid, sc->path, sc->read_only);
+            }
+        } else if (sc->kind == SCSI_DEV_CDROM) {
+            st = api->scsi_wd33c93_attach_cdrom(&wb->host.board->scsi, tid, sc->path);
+        } else if (sc->kind == SCSI_DEV_TAPE) {
+            st = api->scsi_wd33c93_attach_tape(&wb->host.board->scsi, tid, sc->path, sc->read_only);
+        }
+
+        if (st == IVORY_OK) {
+            if (wb->host.dbg) {
+                snprintf(wb->host.dbg->scsi_base_paths[tid],
+                         sizeof(wb->host.dbg->scsi_base_paths[tid]), "%s", sc->path);
+                if (sc->overlay_enabled && sc->overlay_path[0] != '\0') {
+                    snprintf(wb->host.dbg->scsi_overlay_paths[tid],
+                             sizeof(wb->host.dbg->scsi_overlay_paths[tid]), "%s", sc->overlay_path);
+                } else {
+                    wb->host.dbg->scsi_overlay_paths[tid][0] = '\0';
+                }
+            }
+            if (wb->host.con) {
+                sdl_console_set_media_label(wb->host.con, tid,
+                    (sc->kind == SCSI_DEV_CDROM || sc->kind == SCSI_DEV_TAPE) ? sc->path : NULL);
+            }
+        } else {
+            if (wb->host.dbg) {
+                wb->host.dbg->scsi_base_paths[tid][0] = '\0';
+                wb->host.dbg->scsi_overlay_paths[tid][0] = '\0';
+            }
+            if (wb->host.con) {
+                sdl_console_set_media_label(wb->host.con, tid, NULL);
+            }
+            if (first_err[0] == '\0') {
+                snprintf(first_err, sizeof(first_err), "SCSI ID %u: %s",
+                         (unsigned)tid, debug_ctl_status_name(st));
+            }
+        }
+    }
+    wb_unlock(wb);
+
+    wb->confirm_commit_tid = -1;
+    wb->confirm_reset_tid = -1;
+    wb_set_status(wb, first_err[0] ? first_err : "Applied SCSI disk assignments");
 }
 
 static void ui_drain_dialog_result(UiWorkbench *wb) {
@@ -851,6 +1028,27 @@ static void ui_drain_dialog_result(UiWorkbench *wb) {
     case DLG_BROWSE_NVRAM:
         snprintf(wb->buf_nvram_path, sizeof(wb->buf_nvram_path), "%.511s", path);
         break;
+    case DLG_SETUP_SCSI_PATH:
+        if (tid < EMU_MACHINE_MAX_SCSI) {
+            EmuMachineScsiCfg *sc = &wb->setup_scsi[tid];
+            snprintf(sc->path, sizeof(sc->path), "%.511s", path);
+            if (sc->kind == SCSI_DEV_NONE) {
+                sc->kind = infer_scsi_kind_for_path(tid, sc->path);
+                if (sc->kind == SCSI_DEV_CDROM) {
+                    sc->read_only = true;
+                    sc->overlay_enabled = false;
+                }
+            }
+        }
+        break;
+    case DLG_SETUP_SCSI_OVERLAY:
+        if (tid < EMU_MACHINE_MAX_SCSI) {
+            EmuMachineScsiCfg *sc = &wb->setup_scsi[tid];
+            snprintf(sc->overlay_path, sizeof(sc->overlay_path), "%.511s", path);
+            sc->overlay_enabled = true;
+            sc->read_only = false;
+        }
+        break;
 
     case DLG_ATTACH_DISK:
         ui_attach_media_target(wb, tid, SCSI_DEV_DISK, path, false);
@@ -880,7 +1078,18 @@ static void ui_drain_dialog_result(UiWorkbench *wb) {
         if (fep_tools_create_fepfs(path, (uint64_t)mb, err, sizeof(err)) == IVORY_OK) {
             wb_set_status(wb, "Created FEPFS disk image");
             if (wb->chk_attach_t0) {
-                ui_attach_media_target(wb, 0U, SCSI_DEV_DISK, path, false);
+                EmuMachineScsiCfg *sc0 = &wb->setup_scsi[0];
+                sc0->kind = SCSI_DEV_DISK;
+                snprintf(sc0->path, sizeof(sc0->path), "%.511s", path);
+                sc0->read_only = false;
+                sc0->overlay_enabled = false;
+                sc0->overlay_path[0] = '\0';
+                if (wb->host.cfg) {
+                    wb->host.cfg->scsi[0] = *sc0;
+                }
+                if (wb->host.core_loader && wb->host.core_loader->api && wb->host.board) {
+                    ui_attach_media_target(wb, 0U, SCSI_DEV_DISK, path, false);
+                }
             }
         } else {
             wb_set_status(wb, err[0] ? err : "Failed to create FEPFS disk");
@@ -1104,7 +1313,7 @@ static bool wb_powered_off(const UiWorkbench *wb) {
     return wb && wb->host.dbg && wb->host.dbg->powered_off;
 }
 
-static void ui_open_setup_firmware(UiWorkbench *wb);
+static void ui_open_setup_tab(UiWorkbench *wb, int tab);
 static bool ui_power_on(UiWorkbench *wb);
 
 static void ui_toggle_pause(UiWorkbench *wb) {
@@ -1167,7 +1376,7 @@ static bool ui_power_on(UiWorkbench *wb) {
         char msg[240];
         snprintf(msg, sizeof(msg), "Power On failed: %.200s", err[0] ? err : "no Boot PROM configured");
         wb_set_status(wb, msg);
-        ui_open_setup_firmware(wb);
+        ui_open_setup_tab(wb, (strncmp(err, "SCSI", 4) == 0) ? 2 : 1);
     }
     return ok;
 }
@@ -1299,26 +1508,81 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
     ctx->style->spacing = old_spc;
 }
 
-static void ui_open_window(UiWorkbench *wb, bool *flag, const char *title) {
-    if (!wb || !flag || !title) {
+static void ui_open_window(bool *win_flag, bool *reopen_flag) {
+    if (win_flag) {
+        *win_flag = true;
+    }
+    if (reopen_flag) {
+        *reopen_flag = true;
+    }
+}
+
+/* Must be called at top level (outside any active mu_begin_window) so
+ * mu_get_container hashes the top-level window ID rather than a nested ID. */
+static void ui_prepare_window_open(UiWorkbench *wb, bool *reopen_flag,
+                                   const char *title, mu_Rect default_rect) {
+    if (!wb || !reopen_flag || !*reopen_flag || !title) {
         return;
     }
-    *flag = true;
+    *reopen_flag = false;
     mu_Container *cnt = mu_get_container(&wb->mu, title);
-    if (cnt) {
-        cnt->open = 1;
-        mu_bring_to_front(&wb->mu, cnt);
+    if (!cnt) {
+        return;
+    }
+    cnt->open = 1;
+    if (cnt->rect.w <= 0 || cnt->rect.h <= 0) {
+        cnt->rect = default_rect;
+    }
+    int out_w = (wb->last_out_w > 0) ? wb->last_out_w : 1084;
+    int out_h = (wb->last_out_h > 0) ? wb->last_out_h : 862;
+    int min_y = wb->last_is_fullscreen ? 0 : XL1200_TOP_MENUBAR_HEIGHT;
+    if (cnt->rect.w > out_w - 8) {
+        cnt->rect.w = (out_w > 120) ? (out_w - 8) : default_rect.w;
+    }
+    if (cnt->rect.h > out_h - min_y - 8) {
+        cnt->rect.h = (out_h - min_y > 120) ? (out_h - min_y - 8) : default_rect.h;
+    }
+    if (cnt->rect.x + cnt->rect.w > out_w - 4) {
+        cnt->rect.x = out_w - cnt->rect.w - 4;
+    }
+    if (cnt->rect.x < 4) {
+        cnt->rect.x = 4;
+    }
+    if (cnt->rect.y + cnt->rect.h > out_h - 4) {
+        cnt->rect.y = out_h - cnt->rect.h - 4;
+    }
+    if (cnt->rect.y < min_y + 4) {
+        cnt->rect.y = min_y + 4;
+    }
+    mu_bring_to_front(&wb->mu, cnt);
+}
+
+static int ui_dropdown_item_count(const UiWorkbench *wb) {
+    switch (wb->open_menu) {
+    case TOP_MENU_MACHINE: return 9;
+    case TOP_MENU_MEDIA:   return 8;
+    case TOP_MENU_NET:     return 1;
+    case TOP_MENU_ACTIONS: {
+        EmuScriptCtx *sc = wb->host.script_ctx ? *wb->host.script_ctx : NULL;
+        size_t n_act = sc ? emu_script_action_count(sc) : 0U;
+        return (int)((n_act > 0U ? n_act : 1U) + 2U);
+    }
+    case TOP_MENU_DEBUG:   return 6;
+    case TOP_MENU_VIEW:    return 4;
+    case TOP_MENU_KEYMAP:  return (int)IVORY_KEYMAP_COUNT;
+    default:               return 1;
     }
 }
 
 static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
     if (wb->open_menu == TOP_MENU_NONE) {
+        wb->dropdown_rect = mu_rect(0, 0, 0, 0);
         return;
     }
     mu_Context *ctx = &wb->mu;
     int drop_w = (wb->open_menu == TOP_MENU_KEYMAP) ? 284
                : (wb->open_menu == TOP_MENU_ACTIONS) ? 240
-                                                     : 224;
+                                                     : 232;
     int drop_x = wb->open_menu_x;
     if (drop_x + drop_w > out_w - 4) {
         drop_x = out_w - drop_w - 4;
@@ -1327,24 +1591,29 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
         drop_x = 2;
     }
 
-    int opt = MU_OPT_NOTITLE | MU_OPT_NORESIZE | MU_OPT_NOSCROLL | MU_OPT_NOCLOSE | MU_OPT_AUTOSIZE;
+    int n_items = ui_dropdown_item_count(wb);
+    int drop_h = n_items * 20 + (n_items > 1 ? (n_items - 1) * ctx->style->spacing : 0) +
+                 ctx->style->padding * 2 + 2;
+    mu_Rect drop_rect = mu_rect(drop_x, XL1200_TOP_MENUBAR_HEIGHT, drop_w, drop_h);
+    wb->dropdown_rect = drop_rect;
+
+    int opt = MU_OPT_NOTITLE | MU_OPT_NORESIZE | MU_OPT_NOSCROLL | MU_OPT_NOCLOSE;
     mu_Container *cnt = mu_get_container(ctx, "##dropdown");
     if (cnt) {
-        cnt->rect.x = drop_x;
-        cnt->rect.y = XL1200_TOP_MENUBAR_HEIGHT;
-        cnt->rect.w = drop_w;
+        cnt->rect = drop_rect;
         cnt->open = 1;
         mu_bring_to_front(ctx, cnt);
     }
 
-    if (mu_begin_window_ex(ctx, "##dropdown",
-                           mu_rect(drop_x, XL1200_TOP_MENUBAR_HEIGHT, drop_w, 120), opt)) {
+    if (mu_begin_window_ex(ctx, "##dropdown", drop_rect, opt)) {
         mu_layout_row(ctx, 1, (int[]){ drop_w - 12 }, 20);
 
         if (wb->open_menu == TOP_MENU_MACHINE) {
             if (mu_button_ex(ctx, "Configure Machine...", 0, 0)) {
-                ui_open_window(wb, &wb->win_machine_setup, "Machine Setup");
-                wb_sync_setup_from_cfg(wb);
+                if (!wb->win_machine_setup) {
+                    wb_sync_setup_from_cfg(wb);
+                }
+                ui_open_window(&wb->win_machine_setup, &wb->reopen_machine_setup);
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, "Open Config (.scm)...", 0, 0)) {
@@ -1405,8 +1674,12 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 wb->open_menu = TOP_MENU_NONE;
             }
         } else if (wb->open_menu == TOP_MENU_MEDIA) {
-            if (mu_button_ex(ctx, "SCSI & Disk Manager...", 0, 0)) {
-                ui_open_window(wb, &wb->win_media_manager, "Disk & Media Manager");
+            if (mu_button_ex(ctx, "Configure SCSI Disks...", 0, 0)) {
+                ui_open_setup_tab(wb, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Disk & Image Tools...", 0, 0)) {
+                ui_open_window(&wb->win_media_manager, &wb->reopen_media_manager);
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, "Insert / Swap CD (ID 4)...", 0, 0)) {
@@ -1435,8 +1708,10 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
             }
         } else if (wb->open_menu == TOP_MENU_NET) {
             if (mu_button_ex(ctx, "Network & Serial...", 0, 0)) {
-                ui_open_window(wb, &wb->win_net_serial, "Network & Serial");
-                wb_sync_net_serial_from_cfg(wb);
+                if (!wb->win_net_serial) {
+                    wb_sync_net_serial_from_cfg(wb);
+                }
+                ui_open_window(&wb->win_net_serial, &wb->reopen_net_serial);
                 wb->open_menu = TOP_MENU_NONE;
             }
         } else if (wb->open_menu == TOP_MENU_ACTIONS) {
@@ -1480,11 +1755,11 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
             }
         } else if (wb->open_menu == TOP_MENU_DEBUG) {
             if (mu_button_ex(ctx, "Debug & Snapshots...", 0, 0)) {
-                ui_open_window(wb, &wb->win_debug, "Debug & Snapshots");
+                ui_open_window(&wb->win_debug, &wb->reopen_debug);
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, "s7 Lisp REPL...", 0, 0)) {
-                ui_open_window(wb, &wb->win_repl, "s7 Lisp REPL");
+                ui_open_window(&wb->win_repl, &wb->reopen_repl);
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, "Save Snapshot...", 0, 0)) {
@@ -1575,16 +1850,10 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
         wb_sync_setup_from_cfg(wb);
     }
     mu_Context *ctx = &wb->mu;
-    if (wb->reopen_machine_setup) {
-        mu_Container *cnt = mu_get_container(ctx, "Machine Setup");
-        if (cnt) {
-            cnt->open = 1;
-            mu_bring_to_front(ctx, cnt);
-        }
-        wb->reopen_machine_setup = false;
-    }
+    const mu_Rect def_rect = mu_rect(60, 44, 680, 500);
+    ui_prepare_window_open(wb, &wb->reopen_machine_setup, "Machine Setup", def_rect);
 
-    if (mu_begin_window(ctx, "Machine Setup", mu_rect(60, 44, 560, 470))) {
+    if (mu_begin_window(ctx, "Machine Setup", def_rect)) {
         const char *cfg_p = (wb->host.active_config_path && wb->host.active_config_path[0])
                                 ? wb->host.active_config_path
                                 : "(unsaved)";
@@ -1630,12 +1899,15 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
         }
 
         /* Tabs */
-        mu_layout_row(ctx, 2, (int[]){ 200, 200 }, 22);
+        mu_layout_row(ctx, 3, (int[]){ 210, 210, -1 }, 22);
         if (mu_button(ctx, wb->setup_tab == 0 ? "[Identity & NVRAM]" : "Identity & NVRAM")) {
             wb->setup_tab = 0;
         }
         if (mu_button(ctx, wb->setup_tab == 1 ? "[Firmware & Memory]" : "Firmware & Memory")) {
             wb->setup_tab = 1;
+        }
+        if (mu_button(ctx, wb->setup_tab == 2 ? "[Disks & SCSI]" : "Disks & SCSI")) {
+            wb->setup_tab = 2;
         }
 
         if (wb->setup_tab == 0) {
@@ -1693,7 +1965,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                     }
                 }
             }
-        } else {
+        } else if (wb->setup_tab == 1) {
             mu_layout_row(ctx, 3, (int[]){ 140, -100, -1 }, 20);
             mu_label(ctx, "Boot PROM low:");
             mu_push_id(ctx, "rom_lo", 6);
@@ -1741,88 +2013,138 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             mu_checkbox(ctx, "Realtime Microsecond Clock", &wb->chk_realtime_clock);
             mu_checkbox(ctx, "CPU Idle-Yield Power Saving", &wb->chk_idle_yield);
             mu_checkbox(ctx, "Overscan Trim (1084x812)", &wb->chk_overscan_trim);
-        }
+        } else {
+            mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+            mu_label(ctx, "SCSI Targets 0..6 (FEP Units 7..13). Saved to .scm; apply live or on Power On.");
 
-        mu_end_window(ctx);
-    } else {
-        wb->win_machine_setup = false;
-    }
-}
+            mu_layout_row(ctx, 2, (int[]){ 200, -1 }, 22);
+            if (mu_button(ctx, "Apply Disk Changes Live")) {
+                ui_apply_setup_scsi_live(wb);
+            }
+            if (mu_button(ctx, "Open Disk & Image Tools...")) {
+                ui_open_window(&wb->win_media_manager, &wb->reopen_media_manager);
+            }
 
-static void ui_draw_media_manager(UiWorkbench *wb) {
-    if (!wb->win_media_manager) {
-        return;
-    }
-    mu_Context *ctx = &wb->mu;
-
-    if (mu_begin_window(ctx, "Disk & Media Manager", mu_rect(80, 56, 680, 480))) {
-        if (mu_header_ex(ctx, "SCSI Bus (Targets 0..6 / FEP Units 7..13)", MU_OPT_EXPANDED)) {
-            for (uint8_t tid = 0U; tid < WD33C93_MAX_TARGETS; tid++) {
-                bool attached = false;
-                ScsiDeviceKind kind = SCSI_DEV_NONE;
-                bool ro = false;
-                bool ovl = false;
-                uint32_t ovl_blocks = 0U;
-                uint64_t size_bytes = 0U;
-                char base_p[512] = "";
-
+            for (uint8_t tid = 0U; tid < (uint8_t)EMU_MACHINE_MAX_SCSI; tid++) {
+                EmuMachineScsiCfg *sc = &wb->setup_scsi[tid];
+                bool live_ovl = false;
+                uint32_t live_ovl_blocks = 0U;
                 if (wb->host.board) {
                     wb_lock(wb);
-                    const ScsiDiskTarget *t = &wb->host.board->scsi.targets[tid];
-                    attached = t->attached;
-                    kind = t->kind;
-                    ro = t->read_only;
-                    ovl = t->overlay_enabled;
-                    ovl_blocks = t->overlay_count;
-                    size_bytes = t->size_bytes;
-                    if (wb->host.dbg) {
-                        snprintf(base_p, sizeof(base_p), "%s", wb->host.dbg->scsi_base_paths[tid]);
-                    }
+                    const ScsiDiskTarget *lt = &wb->host.board->scsi.targets[tid];
+                    live_ovl = lt->attached && lt->overlay_enabled;
+                    live_ovl_blocks = lt->overlay_count;
                     wb_unlock(wb);
                 }
 
-                const char *kstr = !attached             ? "Empty"
-                                 : kind == SCSI_DEV_CDROM ? "CD-ROM"
-                                 : kind == SCSI_DEV_TAPE  ? "Tape"
-                                                          : "Disk";
-                char row_lbl[200];
-                if (!attached) {
-                    snprintf(row_lbl, sizeof(row_lbl), "ID %u (FEP %u): Empty",
-                             (unsigned)tid, (unsigned)(7U + tid));
-                } else if (ovl) {
-                    snprintf(row_lbl, sizeof(row_lbl), "ID %u (FEP %u) %-6s %s [OVL:%u blk, %" PRIu64 "MB]",
-                             (unsigned)tid, (unsigned)(7U + tid), kstr,
-                             path_basename(base_p), (unsigned)ovl_blocks,
-                             size_bytes / (UINT64_C(1024) * UINT64_C(1024)));
-                } else {
-                    snprintf(row_lbl, sizeof(row_lbl), "ID %u (FEP %u) %-6s %s [%s, %" PRIu64 "MB]",
-                             (unsigned)tid, (unsigned)(7U + tid), kstr,
-                             path_basename(base_p), ro ? "RO" : "RW",
-                             size_bytes / (UINT64_C(1024) * UINT64_C(1024)));
+                char id_lbl[24];
+                snprintf(id_lbl, sizeof(id_lbl), "ID %u (F%u)", (unsigned)tid, (unsigned)(7U + tid));
+
+                const char *kind_lbl = (sc->kind == SCSI_DEV_DISK)  ? "Disk"
+                                     : (sc->kind == SCSI_DEV_CDROM) ? "CD-ROM"
+                                     : (sc->kind == SCSI_DEV_TAPE)  ? "Tape"
+                                                                    : "Empty";
+                const char *mode_lbl = "--";
+                if (sc->kind == SCSI_DEV_DISK) {
+                    mode_lbl = sc->overlay_enabled ? "Ovl" : (sc->read_only ? "RO" : "RW");
+                } else if (sc->kind == SCSI_DEV_CDROM) {
+                    mode_lbl = "RO";
+                } else if (sc->kind == SCSI_DEV_TAPE) {
+                    mode_lbl = sc->read_only ? "RO" : "RW";
                 }
 
                 mu_push_id(ctx, &tid, (int)sizeof(tid));
-                if (ovl) {
-                    mu_layout_row(ctx, 5, (int[]){ 330, 74, 68, 92, -1 }, 20);
-                } else {
-                    mu_layout_row(ctx, 3, (int[]){ 490, 80, -1 }, 20);
-                }
-                mu_label(ctx, row_lbl);
-                if (mu_button(ctx, "Attach...")) {
-                    if (tid == 4U) {
-                        ui_launch_dialog(wb, DLG_ATTACH_CDROM, tid, false, k_cd_filters, 2);
-                    } else if (tid == 5U) {
-                        ui_launch_dialog(wb, DLG_ATTACH_TAPE_RW, tid, false, k_tape_filters, 2);
+                mu_layout_row(ctx, 6, (int[]){ 84, 62, 48, -140, 76, -1 }, 20);
+                mu_label(ctx, id_lbl);
+
+                if (mu_button(ctx, kind_lbl)) {
+                    if (sc->kind == SCSI_DEV_NONE) {
+                        sc->kind = SCSI_DEV_DISK;
+                        sc->read_only = false;
+                        sc->overlay_enabled = false;
+                    } else if (sc->kind == SCSI_DEV_DISK) {
+                        sc->kind = SCSI_DEV_CDROM;
+                        sc->read_only = true;
+                        sc->overlay_enabled = false;
+                    } else if (sc->kind == SCSI_DEV_CDROM) {
+                        sc->kind = SCSI_DEV_TAPE;
+                        sc->read_only = false;
+                        sc->overlay_enabled = false;
                     } else {
-                        ui_launch_dialog(wb, DLG_ATTACH_DISK, tid, false, k_disk_filters, 2);
+                        sc->kind = SCSI_DEV_NONE;
+                        sc->read_only = false;
+                        sc->overlay_enabled = false;
                     }
                 }
-                if (mu_button(ctx, "Detach") && attached) {
-                    ui_detach_media_target(wb, tid);
-                    wb->confirm_commit_tid = -1;
-                    wb->confirm_reset_tid = -1;
+
+                if (sc->kind == SCSI_DEV_DISK) {
+                    if (mu_button(ctx, mode_lbl)) {
+                        if (!sc->read_only && !sc->overlay_enabled) {
+                            sc->read_only = true;
+                        } else if (sc->read_only) {
+                            sc->read_only = false;
+                            sc->overlay_enabled = true;
+                        } else {
+                            sc->overlay_enabled = false;
+                            sc->read_only = false;
+                        }
+                    }
+                } else if (sc->kind == SCSI_DEV_TAPE) {
+                    if (mu_button(ctx, mode_lbl)) {
+                        sc->read_only = !sc->read_only;
+                    }
+                } else {
+                    mu_label(ctx, mode_lbl);
                 }
-                if (ovl) {
+
+                int tb_res = mu_textbox(ctx, sc->path, (int)sizeof(sc->path));
+                if ((tb_res & MU_RES_CHANGE) != 0 && sc->path[0] != '\0' &&
+                    sc->kind == SCSI_DEV_NONE) {
+                    sc->kind = infer_scsi_kind_for_path(tid, sc->path);
+                    if (sc->kind == SCSI_DEV_CDROM) {
+                        sc->read_only = true;
+                        sc->overlay_enabled = false;
+                    }
+                }
+
+                if (mu_button(ctx, "Browse...")) {
+                    const SDL_DialogFileFilter *flt = k_disk_filters;
+                    if (sc->kind == SCSI_DEV_CDROM || (sc->kind == SCSI_DEV_NONE && tid == 4U)) {
+                        flt = k_cd_filters;
+                    } else if (sc->kind == SCSI_DEV_TAPE || (sc->kind == SCSI_DEV_NONE && tid == 5U)) {
+                        flt = k_tape_filters;
+                    }
+                    ui_launch_dialog(wb, DLG_SETUP_SCSI_PATH, tid, false, flt, 2);
+                }
+                if (mu_button(ctx, "Clear")) {
+                    sc->kind = SCSI_DEV_NONE;
+                    sc->path[0] = '\0';
+                    sc->overlay_path[0] = '\0';
+                    sc->read_only = false;
+                    sc->overlay_enabled = false;
+                }
+
+                if (sc->kind == SCSI_DEV_DISK && sc->overlay_enabled) {
+                    mu_push_id(ctx, "ovl", 3);
+                    mu_layout_row(ctx, 4, (int[]){ 150, -140, 76, -1 }, 18);
+                    mu_label(ctx, "  Overlay (.ovl):");
+                    mu_textbox(ctx, sc->overlay_path, (int)sizeof(sc->overlay_path));
+                    if (mu_button(ctx, "Browse...")) {
+                        ui_launch_dialog(wb, DLG_SETUP_SCSI_OVERLAY, tid, true, k_overlay_filters, 2);
+                    }
+                    if (mu_button(ctx, "Auto")) {
+                        sc->overlay_path[0] = '\0';
+                    }
+                    mu_pop_id(ctx);
+                }
+
+                if (live_ovl) {
+                    char ovl_lbl[96];
+                    snprintf(ovl_lbl, sizeof(ovl_lbl), "  Live overlay active: %u dirty blocks",
+                             (unsigned)live_ovl_blocks);
+                    mu_push_id(ctx, "live_ovl", 8);
+                    mu_layout_row(ctx, 3, (int[]){ -210, 102, -1 }, 18);
+                    mu_label(ctx, ovl_lbl);
                     bool arm_c = (wb->confirm_commit_tid == (int)tid);
                     if (mu_button(ctx, arm_c ? "Sure Commit?" : "Commit Ovl")) {
                         if (!arm_c) {
@@ -1857,8 +2179,126 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
                                                                : (err[0] ? err : "Reset failed"));
                         }
                     }
+                    mu_pop_id(ctx);
                 }
                 mu_pop_id(ctx);
+            }
+        }
+
+        mu_end_window(ctx);
+    } else {
+        wb->win_machine_setup = false;
+    }
+}
+
+static void ui_draw_media_manager(UiWorkbench *wb) {
+    if (!wb->win_media_manager) {
+        return;
+    }
+    mu_Context *ctx = &wb->mu;
+    const mu_Rect def_rect = mu_rect(80, 56, 680, 440);
+    ui_prepare_window_open(wb, &wb->reopen_media_manager, "Disk & Image Tools", def_rect);
+
+    if (mu_begin_window(ctx, "Disk & Image Tools", def_rect)) {
+        mu_layout_row(ctx, 2, (int[]){ -210, -1 }, 22);
+        mu_label(ctx, "Disk image assignments are managed in Machine Setup -> Disks & SCSI.");
+        if (mu_button(ctx, "Configure SCSI Disks...")) {
+            ui_open_setup_tab(wb, 2);
+        }
+
+        if (mu_header_ex(ctx, "Attached SCSI Status", MU_OPT_EXPANDED)) {
+            int attached_count = 0;
+            for (uint8_t tid = 0U; tid < WD33C93_MAX_TARGETS; tid++) {
+                bool attached = false;
+                ScsiDeviceKind kind = SCSI_DEV_NONE;
+                bool ro = false;
+                bool ovl = false;
+                uint32_t ovl_blocks = 0U;
+                uint64_t size_bytes = 0U;
+                char base_p[512] = "";
+
+                if (wb->host.board) {
+                    wb_lock(wb);
+                    const ScsiDiskTarget *t = &wb->host.board->scsi.targets[tid];
+                    attached = t->attached;
+                    kind = t->kind;
+                    ro = t->read_only;
+                    ovl = t->overlay_enabled;
+                    ovl_blocks = t->overlay_count;
+                    size_bytes = t->size_bytes;
+                    if (wb->host.dbg) {
+                        snprintf(base_p, sizeof(base_p), "%s", wb->host.dbg->scsi_base_paths[tid]);
+                    }
+                    wb_unlock(wb);
+                }
+                if (!attached) {
+                    continue;
+                }
+                attached_count++;
+
+                const char *kstr = kind == SCSI_DEV_CDROM ? "CD-ROM"
+                                 : kind == SCSI_DEV_TAPE  ? "Tape"
+                                                          : "Disk";
+                char row_lbl[200];
+                if (ovl) {
+                    snprintf(row_lbl, sizeof(row_lbl), "ID %u (FEP %u) %-6s %s [OVL:%u blk, %" PRIu64 "MB]",
+                             (unsigned)tid, (unsigned)(7U + tid), kstr,
+                             path_basename(base_p), (unsigned)ovl_blocks,
+                             size_bytes / (UINT64_C(1024) * UINT64_C(1024)));
+                } else {
+                    snprintf(row_lbl, sizeof(row_lbl), "ID %u (FEP %u) %-6s %s [%s, %" PRIu64 "MB]",
+                             (unsigned)tid, (unsigned)(7U + tid), kstr,
+                             path_basename(base_p), ro ? "RO" : "RW",
+                             size_bytes / (UINT64_C(1024) * UINT64_C(1024)));
+                }
+
+                mu_push_id(ctx, &tid, (int)sizeof(tid));
+                if (ovl) {
+                    mu_layout_row(ctx, 3, (int[]){ -210, 102, -1 }, 20);
+                    mu_label(ctx, row_lbl);
+                    bool arm_c = (wb->confirm_commit_tid == (int)tid);
+                    if (mu_button(ctx, arm_c ? "Sure Commit?" : "Commit Ovl")) {
+                        if (!arm_c) {
+                            wb->confirm_commit_tid = (int)tid;
+                            wb->confirm_reset_tid = -1;
+                        } else {
+                            char err[256] = "";
+                            wb_lock(wb);
+                            IvoryStatus st = scsi_overlay_commit_to_base(wb->host.dbg,
+                                                                         wb->host.board,
+                                                                         tid, err, sizeof(err));
+                            wb_unlock(wb);
+                            wb->confirm_commit_tid = -1;
+                            wb_set_status(wb, (st == IVORY_OK) ? "Committed overlay to base"
+                                                               : (err[0] ? err : "Commit failed"));
+                        }
+                    }
+                    bool arm_r = (wb->confirm_reset_tid == (int)tid);
+                    if (mu_button(ctx, arm_r ? "Sure Reset?" : "Reset Ovl")) {
+                        if (!arm_r) {
+                            wb->confirm_reset_tid = (int)tid;
+                            wb->confirm_commit_tid = -1;
+                        } else {
+                            char err[256] = "";
+                            wb_lock(wb);
+                            IvoryStatus st = scsi_overlay_reset(wb->host.dbg,
+                                                                wb->host.board,
+                                                                tid, err, sizeof(err));
+                            wb_unlock(wb);
+                            wb->confirm_reset_tid = -1;
+                            wb_set_status(wb, (st == IVORY_OK) ? "Overlay reset"
+                                                               : (err[0] ? err : "Reset failed"));
+                        }
+                    }
+                } else {
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+                    mu_label(ctx, row_lbl);
+                }
+                mu_pop_id(ctx);
+            }
+            if (attached_count == 0) {
+                mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+                mu_label(ctx, "(No SCSI targets currently attached)");
             }
         }
 
@@ -1944,8 +2384,10 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
         wb_sync_net_serial_from_cfg(wb);
     }
     mu_Context *ctx = &wb->mu;
+    const mu_Rect def_rect = mu_rect(100, 68, 560, 440);
+    ui_prepare_window_open(wb, &wb->reopen_net_serial, "Network & Serial", def_rect);
 
-    if (mu_begin_window(ctx, "Network & Serial", mu_rect(100, 68, 560, 440))) {
+    if (mu_begin_window(ctx, "Network & Serial", def_rect)) {
         if (mu_header_ex(ctx, "Ethernet (Intel 82586)", MU_OPT_EXPANDED)) {
             uint64_t tx = 0U, rx = 0U, cd = 0U;
             EthBackendKind cur_be = wb->host.cfg ? wb->host.cfg->net_mode : ETH_BACKEND_NONE;
@@ -2091,8 +2533,10 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
         return;
     }
     mu_Context *ctx = &wb->mu;
+    const mu_Rect def_rect = mu_rect(120, 72, 600, 480);
+    ui_prepare_window_open(wb, &wb->reopen_debug, "Debug & Snapshots", def_rect);
 
-    if (mu_begin_window(ctx, "Debug & Snapshots", mu_rect(120, 72, 600, 480))) {
+    if (mu_begin_window(ctx, "Debug & Snapshots", def_rect)) {
         /* 1. Live CPU Readout */
         if (wb->host.cpu && wb->host.board) {
             uint32_t pc = 0U, sp = 0U, fp = 0U, lp = 0U, leds = 0U;
@@ -2344,8 +2788,10 @@ static void ui_draw_repl_window(UiWorkbench *wb) {
         return;
     }
     mu_Context *ctx = &wb->mu;
+    const mu_Rect def_rect = mu_rect(140, 100, 560, 360);
+    ui_prepare_window_open(wb, &wb->reopen_repl, "s7 Lisp REPL", def_rect);
 
-    if (mu_begin_window(ctx, "s7 Lisp REPL", mu_rect(140, 100, 560, 360))) {
+    if (mu_begin_window(ctx, "s7 Lisp REPL", def_rect)) {
         mu_layout_row(ctx, 1, (int[]){ -1 }, -28);
         mu_begin_panel(ctx, "repl_out");
         mu_layout_row(ctx, 1, (int[]){ -1 }, -1);
@@ -2467,13 +2913,21 @@ static bool ui_overlay_handle_event(void *vctx, const void *sdl_event,
             mb = MU_MOUSE_MIDDLE;
         }
         bool over_bar = (!is_fullscreen && my < XL1200_TOP_MENUBAR_HEIGHT);
-        bool over_ui = over_bar || ui_point_over_container(&wb->mu, mx, my);
+        bool over_drop = (wb->open_menu != TOP_MENU_NONE &&
+                          mx >= wb->dropdown_rect.x &&
+                          mx < (wb->dropdown_rect.x + wb->dropdown_rect.w) &&
+                          my >= wb->dropdown_rect.y &&
+                          my < (wb->dropdown_rect.y + wb->dropdown_rect.h));
+        bool over_ui = over_bar || over_drop || ui_point_over_container(&wb->mu, mx, my);
 
         if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-            if (wb->open_menu != TOP_MENU_NONE && !over_ui) {
+            if (wb->open_menu != TOP_MENU_NONE && !over_bar && !over_drop) {
                 wb->open_menu = TOP_MENU_NONE;
-                wb->last_click_dismissed_menu = true;
-                return true; /* Dismiss dropdown WITHOUT clicking through to mouse capture */
+                wb->dropdown_rect = mu_rect(0, 0, 0, 0);
+                if (!over_ui) {
+                    wb->last_click_dismissed_menu = true;
+                    return true; /* Dismiss dropdown WITHOUT clicking through to mouse capture */
+                }
             }
             if (mb) {
                 mu_input_mousedown(&wb->mu, mx, my, mb);
@@ -2636,15 +3090,13 @@ static void ui_overlay_render(void *vctx, void *sdl_renderer,
     mu_begin(&wb->mu);
     if (!is_fullscreen) {
         ui_draw_top_menubar(wb, out_w);
+        ui_draw_open_dropdown(wb, out_w);
     }
     ui_draw_machine_setup(wb);
     ui_draw_media_manager(wb);
     ui_draw_net_serial(wb);
     ui_draw_debug_window(wb);
     ui_draw_repl_window(wb);
-    if (!is_fullscreen) {
-        ui_draw_open_dropdown(wb, out_w);
-    }
     mu_end(&wb->mu);
 
     if (r) {
@@ -2740,11 +3192,14 @@ void ui_workbench_destroy(UiWorkbench *wb) {
     free(wb);
 }
 
-static void ui_open_setup_firmware(UiWorkbench *wb) {
+static void ui_open_setup_tab(UiWorkbench *wb, int tab) {
+    if (!wb) {
+        return;
+    }
     if (!wb->win_machine_setup) {
         wb_sync_setup_from_cfg(wb);
     }
-    wb->setup_tab = 1;
+    wb->setup_tab = tab;
     wb->win_machine_setup = true;
     wb->reopen_machine_setup = true;
 }
