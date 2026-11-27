@@ -92,9 +92,9 @@ The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SD
   - `Media`: `Configure SCSI Disks...` (opens `Machine Setup` on the `Disks & SCSI` tab), `Disk & Image Tools...`, `Insert / Swap CD (ID 4)...`, `Eject CD-ROM (ID 4)`, `Insert Tape RW (ID 5)...`, `Insert Tape RO (ID 5)...`, `Create Blank Tape...`, `Eject Tape (ID 5)`
   - `Net & Serial`: `Network & Serial...`
   - `Actions`: dynamic buttons for every `(define-action ...)` registered in `s7` (showing `[hotkey]`), `Load Script (.scm)...`, `Cancel Running Actions`
-  - `Debug`: `Debug & Snapshots...`, `s7 Lisp REPL...`, `Save Snapshot...`, `Load Snapshot...`, `Save Screenshot...`, `Hot-Reload Core`
+  - `Debug`: `Debug & Snapshots...`, `s7 Lisp REPL...`, `Save Snapshot...`, `Load Snapshot...`, `Save Screenshot...`, `Save Bug Dump (.zip)...`, `Hot-Reload Core`
   - `View`: `Toggle Fullscreen (F11)`, `Toggle Overscan Trim`, `Toggle Status LED Bezel`, `Large UI Font (18px)` toggle, `Keyboard Mapping...` (opens the 9-profile `TOP_MENU_KEYMAP` picker)
-- **Quick Controls**: `| Stop Task` (shown while Scheme coroutines are active), `Power On` / `Pause` / `Resume` button, `KM:<badge>` quick keymap selector, and live status hint (`Setup Machine to Boot`, `Powered off (Power On)`, `Paused (Click Resume)`, `Click screen to capture`, or recent toast).
+- **Quick Controls**: `| Stop Task` (shown while Scheme coroutines are active), **`Bug Dump`** (one-click single-archive `.zip` bug report saver pre-populated with `ivory-bug-report-YYYYMMDD-HHMMSS.zip`), `Power On` / `Pause` / `Resume` button, `KM:<badge>` quick keymap selector, and live status hint (`Setup Machine to Boot`, `Powered off (Power On)`, `Paused (Click Resume)`, `Click screen to capture`, or recent toast).
 
 ### 5 Floating Workbench Windows
 1. **`Machine Setup`** — Three tabs (`Open .scm...`, `Save`, `Save As...`, `Save & Power On`):
@@ -103,8 +103,17 @@ The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SD
    - `[Disks & SCSI]`: Targets 0–6 (FEP Units 7–13) SCSI image assignments (`Empty` / `Disk` / `CD-ROM` / `Tape`, `RW` / `RO` / `Ovl` mode, path textbox + native `Browse...` + `Clear`, optional `.ovl` overlay file path, `Apply Disk Changes Live`, and 2-click `Commit Ovl` / `Reset Ovl` for active overlays).
 2. **`Disk & Image Tools`** — Active attached SCSI summary with shortcut to `Machine Setup -> Disks & SCSI`, 2-click overlay commit/reset for active overlays, and the embedded FEPFS & Disk Image Toolkit (create initialized XL1200 FEPFS disk, create blank disk/tape, convert MacIvory image, inspect image metadata).
 3. **`Network & Serial`** — Network backend mode (`None`, `User NAT (slirp)`, `Linux TAP`), CIDR, host port-forwarding rules, and Serial A/B (`none`, `tcp-listen:<[a]:port>`, `tcp:<[a]:port>`, `pipe:<name_or_path>`, `file:<path>`) for the Signetics SCN68562 DUSCC Ch.A & Ch.B attach/apply controls.
-4. **`Debug & Snapshots`** — Live `PC`/`SP`/`FP`/`LP`/`LED`/`instr_count` readout, `Save .snap...` / `Load .snap...`, `.y4m` video record toggle, `Screenshot...` (`.pbm`/`.ppm`), `Reload Core`, COW checkpoint table (`Take`, `Restore`, `Pin`, `Del`, auto-interval/max/TTL, `Rewind -1`, `Goto instr`), and Breakpoints (`0..7`) + VMA/PMA Write Watchpoints (`0..3`).
+4. **`Debug & Snapshots`** — Live `PC`/`SP`/`FP`/`LP`/`LED`/`instr_count` readout, `Save Bug Dump (.zip)...`, `Save .snap...` / `Load .snap...`, `.y4m` video record toggle, `Screenshot...` (`.pbm`/`.ppm`), `Reload Core`, COW checkpoint table (`Take`, `Restore`, `Pin`, `Del`, auto-interval/max/TTL, `Rewind -1`, `Goto instr`), and Breakpoints (`0..7`) + VMA/PMA Write Watchpoints (`0..3`).
 5. **`s7 Lisp REPL`** — Scrollable evaluation transcript, textbox with `SDL_StartTextInput` focus, `Ctrl+V` clipboard paste, `Ctrl+C` copy of current input, and `Up`/`Down` command history recall.
+
+### Single-Archive Beta Bug Report (`ivory_bug_report.h`, `bug_report.c`)
+Clicking **`Bug Dump`** in the top menu bar (or `Debug -> Save Bug Dump (.zip)...`, `Debug & Snapshots -> Save Bug Dump (.zip)...`, or running `bug-report [path.zip]` over live debug IPC) writes a single standard DEFLATE-compressed `.zip` archive atomically with zero external CLI or compression library dependencies:
+- `README.txt` — manifest and privacy notice for beta testers
+- `report.txt` — UTC timestamp, host/build/CPU accel tier, full Ivory Rev 4 CPU & W3x64 FPA registers, non-zero scratchpad, instruction window around `PC`, control stack window & 16-frame backtrace, Merlin-II/PIT/SCSI/Ethernet/Console/VRAM/Serial/Checkpoint diagnostics
+- `config.scm` — privacy-sanitized machine configuration (local directory prefixes stripped to basenames)
+- `screen.ppm` — XL1200 VRAM + front-panel LED strip screenshot
+- `nvram.bin` — raw 2 KiB Mostek MK48T02 NVRAM dump
+- `state.snap` — sparse binary machine snapshot (when powered on; load directly via `ivory-xl1200 --load state.snap`)
 
 ### Input & Native File Dialog Safeguards
 - **Native SDL3 File Dialogs**: `SDL_ShowOpenFileDialog` and `SDL_ShowSaveFileDialog` run asynchronously on SDL's worker thread and enqueue results that `ui_drain_dialog_result()` safely consumes on the Main Thread inside `ui_overlay_render()`.

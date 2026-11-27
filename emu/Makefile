@@ -115,6 +115,7 @@ HEADERS := \
 	include/ivory_fep_tools.h \
 	include/ivory_serial_host.h \
 	include/ivory_ui.h \
+	include/ivory_bug_report.h \
 	include/ui_font_atlas.h
 
 CORE_SRCS := \
@@ -146,6 +147,7 @@ SHELL_SRCS := \
 	$(SRC_DIR)/emu_script.c \
 	$(SRC_DIR)/serial_host.c \
 	$(SRC_DIR)/snapshot.c \
+	$(SRC_DIR)/bug_report.c \
 	$(SRC_DIR)/core_loader.c \
 	$(SRC_DIR)/eth_slirp.c \
 	$(SRC_DIR)/eth_tap_linux.c
@@ -174,7 +176,8 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_snapshot_reload$(EXE_EXT) \
 	$(BUILD_DIR)/test_s7_config$(EXE_EXT) \
 	$(BUILD_DIR)/test_serial_host$(EXE_EXT) \
-	$(BUILD_DIR)/test_ui_workbench$(EXE_EXT)
+	$(BUILD_DIR)/test_ui_workbench$(EXE_EXT) \
+	$(BUILD_DIR)/test_bug_report$(EXE_EXT)
 
 .DEFAULT_GOAL := all
 .PHONY: all core tests-build test test-e2e dist-win test-win test-e2e-win clean
@@ -252,20 +255,23 @@ $(BUILD_DIR)/test_keymap$(EXE_EXT): $(TEST_DIR)/test_keymap.c $(TEST_OBJ_DIR)/ke
 $(BUILD_DIR)/test_fep_convert$(EXE_EXT): $(TEST_DIR)/test_fep_convert.c $(SRC_DIR)/fep_convert.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CONVERT_CFLAGS) -DFEP_CONVERT_NO_MAIN -o $@ $(TEST_DIR)/test_fep_convert.c $(SRC_DIR)/fep_convert.c
 
-$(BUILD_DIR)/test_debug_ctl$(EXE_EXT): $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(DL_LIBS) $(LDFLAGS)
+$(BUILD_DIR)/test_debug_ctl$(EXE_EXT): $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(DL_LIBS) $(LDFLAGS)
 
 $(BUILD_DIR)/test_snapshot_reload$(EXE_EXT): $(TEST_DIR)/test_snapshot_reload.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_snapshot_reload.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(DL_LIBS) $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_s7_config$(EXE_EXT): $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(DL_LIBS) $(LDFLAGS)
+$(BUILD_DIR)/test_s7_config$(EXE_EXT): $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(DL_LIBS) $(LDFLAGS)
 
 $(BUILD_DIR)/test_serial_host$(EXE_EXT): $(TEST_DIR)/test_serial_host.c $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/emu_ipc.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_serial_host.c $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/emu_ipc.o $(BASE_LDFLAGS)
 
-$(BUILD_DIR)/test_ui_workbench$(EXE_EXT): $(TEST_DIR)/test_ui_workbench.c $(OBJ_DIR)/ui_workbench.o $(VENDOR_OBJ_DIR)/microui.o $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_ui_workbench.c $(OBJ_DIR)/ui_workbench.o $(VENDOR_OBJ_DIR)/microui.o $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(DL_LIBS) $(LDFLAGS)
+$(BUILD_DIR)/test_ui_workbench$(EXE_EXT): $(TEST_DIR)/test_ui_workbench.c $(OBJ_DIR)/ui_workbench.o $(VENDOR_OBJ_DIR)/microui.o $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_ui_workbench.c $(OBJ_DIR)/ui_workbench.o $(VENDOR_OBJ_DIR)/microui.o $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(DL_LIBS) $(LDFLAGS)
+
+$(BUILD_DIR)/test_bug_report$(EXE_EXT): $(TEST_DIR)/test_bug_report.c $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_bug_report.c $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(DL_LIBS) $(LDFLAGS)
 
 $(BUILD_DIR) $(OBJ_DIR) $(CORE_OBJ_DIR) $(TEST_OBJ_DIR) $(VENDOR_OBJ_DIR):
 	mkdir -p $@

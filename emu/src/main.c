@@ -7,6 +7,7 @@
 #include "emu_os.h"
 #include "emu_io.h"
 #include "emu_ipc.h"
+#include "ivory_bug_report.h"
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
 #include "ivory_keymap.h"
@@ -2346,6 +2347,42 @@ static bool ui_cb_toggle_video_rec(void *ctx, const char *path_or_null, uint32_t
     return ok;
 }
 
+static bool ui_cb_save_bug_report(void *ctx, const char *path, char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !path || path[0] == '\0') {
+        ui_set_err(err_buf, err_cap, "invalid arguments");
+        return false;
+    }
+    ui_cb_lock_state(uctx);
+    if (uctx->board && uctx->cpu && uctx->dbg) {
+        uctx->board->console.cpu_halted = uctx->cpu->halted;
+        uctx->board->console.cpu_paused = uctx->cpu->halted ? false : uctx->dbg->paused;
+    }
+    IvoryBugReportParams brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.cfg = uctx->mcfg;
+    brp.active_cfg_path = (uctx->cli && uctx->cli->config_path) ? uctx->cli->config_path : NULL;
+    brp.dbg = uctx->dbg;
+    brp.serial_host = uctx->serial_host;
+    brp.ckpts = uctx->ckpts;
+    brp.cpu = uctx->cpu;
+    brp.mem = uctx->mem;
+    brp.board = uctx->board;
+    brp.api = uctx->core_loader ? uctx->core_loader->api : NULL;
+    brp.include_snapshot = true;
+    IvoryStatus st = ivory_bug_report_save_zip(path, &brp, err_buf, err_cap);
+    ui_cb_unlock_state(uctx);
+    if (st != IVORY_OK) {
+        if (err_buf && err_cap > 0U && err_buf[0] == '\0') {
+            ui_set_err(err_buf, err_cap, debug_ctl_status_name(st));
+        }
+        return false;
+    }
+    printf("Bug report archive saved: %s\n", path);
+    fflush(stdout);
+    return true;
+}
+
 static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const EmuCliConfig *cli) {
     if (!mcfg || !cli) {
         return;
@@ -3053,6 +3090,7 @@ int main(int argc, char **argv) {
         ui_host.load_snapshot = ui_cb_load_snapshot;
         ui_host.take_screenshot = ui_cb_take_screenshot;
         ui_host.toggle_video_rec = ui_cb_toggle_video_rec;
+        ui_host.save_bug_report = ui_cb_save_bug_report;
 
         ui_wb = ui_workbench_create(&ui_host);
         if (ui_wb) {

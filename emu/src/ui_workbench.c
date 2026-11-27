@@ -26,6 +26,7 @@
 #include "emu_os.h"
 #include "emu_io.h"
 #include "ivory_ui.h"
+#include "ivory_bug_report.h"
 #include "ivory_core_api.h"
 #include "ivory_fep_tools.h"
 #include "ivory_keymap.h"
@@ -139,7 +140,8 @@ typedef enum UiDialogPurpose {
     DLG_SAVE_SNAP,
     DLG_LOAD_SNAP,
     DLG_SAVE_SCREENSHOT,
-    DLG_START_VIDEO_REC
+    DLG_START_VIDEO_REC,
+    DLG_SAVE_BUG_REPORT
 } UiDialogPurpose;
 
 typedef struct UiDialogMailbox {
@@ -197,6 +199,10 @@ static const SDL_DialogFileFilter k_img_filters[2] = {
 };
 static const SDL_DialogFileFilter k_y4m_filters[2] = {
     { "YUV4MPEG2 Video (*.y4m)", "y4m" },
+    { "All Files", "*" }
+};
+static const SDL_DialogFileFilter k_zip_filters[2] = {
+    { "Bug Report Archive (*.zip)", "zip" },
     { "All Files", "*" }
 };
 
@@ -606,8 +612,9 @@ static void SDLCALL ui_sdl_dialog_cb(void *userdata, const char * const *filelis
     free(req);
 }
 
-static void ui_launch_dialog(UiWorkbench *wb, UiDialogPurpose purpose, uint8_t target_id,
-                             bool is_save, const SDL_DialogFileFilter *filters, int nfilters) {
+static void ui_launch_dialog_at(UiWorkbench *wb, UiDialogPurpose purpose, uint8_t target_id,
+                                bool is_save, const SDL_DialogFileFilter *filters, int nfilters,
+                                const char *default_location) {
     if (!wb || !wb->dlg_mb) {
         return;
     }
@@ -637,10 +644,21 @@ static void ui_launch_dialog(UiWorkbench *wb, UiDialogPurpose purpose, uint8_t t
 
     SDL_Window *parent = wb->atlas_renderer ? SDL_GetRenderWindow(wb->atlas_renderer) : NULL;
     if (is_save) {
-        SDL_ShowSaveFileDialog(ui_sdl_dialog_cb, req, parent, filters, nfilters, NULL);
+        SDL_ShowSaveFileDialog(ui_sdl_dialog_cb, req, parent, filters, nfilters, default_location);
     } else {
-        SDL_ShowOpenFileDialog(ui_sdl_dialog_cb, req, parent, filters, nfilters, NULL, false);
+        SDL_ShowOpenFileDialog(ui_sdl_dialog_cb, req, parent, filters, nfilters, default_location, false);
     }
+}
+
+static void ui_launch_dialog(UiWorkbench *wb, UiDialogPurpose purpose, uint8_t target_id,
+                             bool is_save, const SDL_DialogFileFilter *filters, int nfilters) {
+    ui_launch_dialog_at(wb, purpose, target_id, is_save, filters, nfilters, NULL);
+}
+
+static void ui_launch_bug_report_dialog(UiWorkbench *wb) {
+    char def_name[128];
+    ivory_bug_report_default_filename(def_name, sizeof(def_name));
+    ui_launch_dialog_at(wb, DLG_SAVE_BUG_REPORT, 0U, true, k_zip_filters, 2, def_name);
 }
 
 static void ui_attach_media_target(UiWorkbench *wb, uint8_t tid, ScsiDeviceKind kind,
@@ -1069,6 +1087,22 @@ static void ui_drain_dialog_result(UiWorkbench *wb) {
                                                : "Video rec start failed");
         }
         break;
+    case DLG_SAVE_BUG_REPORT: {
+        char zip_path[1040];
+        if (str_ends_with_ci(path, ".zip")) {
+            snprintf(zip_path, sizeof(zip_path), "%s", path);
+        } else {
+            snprintf(zip_path, sizeof(zip_path), "%.1024s.zip", path);
+        }
+        if (ui_workbench_save_bug_report(wb, zip_path, err, sizeof(err))) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Saved bug dump: %.200s", path_basename(zip_path));
+            wb_set_status(wb, msg);
+        } else {
+            wb_set_status(wb, err[0] ? err : "Bug dump failed");
+        }
+        break;
+    }
     default:
         break;
     }
@@ -1338,10 +1372,11 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
 
         int left_w = x_view + w_view + 4;
         int stop_w = (active_tasks > 0U) ? ui_btn_w(ctx, "| Stop Task", 96) : 0;
+        int bug_w = ui_btn_w(ctx, "Bug Dump", 82);
         int pause_w = ui_btn_w(ctx, "Power On", 84);
         int km_w = ui_btn_w(ctx, km_lbl, 68);
         int hint_w = ui_text_width(ctx->style->font, "Click screen to capture", -1) + 12;
-        int right_w = stop_w + (stop_w ? 4 : 0) + pause_w + 4 + km_w + 4 + hint_w + 8;
+        int right_w = stop_w + (stop_w ? 4 : 0) + bug_w + 4 + pause_w + 4 + km_w + 4 + hint_w + 8;
         int spacer_w = out_w - left_w - right_w;
         if (spacer_w < 8) {
             spacer_w = 8;
@@ -1349,13 +1384,13 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
 
         int bar_row_h = XL1200_TOP_MENUBAR_HEIGHT - 6;
         if (active_tasks > 0U) {
-            int widths[11] = { w_mach, w_med, w_net, w_act, w_dbg, w_view,
-                               spacer_w, stop_w, pause_w, km_w, hint_w };
-            mu_layout_row(ctx, 11, widths, bar_row_h);
+            int widths[12] = { w_mach, w_med, w_net, w_act, w_dbg, w_view,
+                               spacer_w, stop_w, bug_w, pause_w, km_w, hint_w };
+            mu_layout_row(ctx, 12, widths, bar_row_h);
         } else {
-            int widths[10] = { w_mach, w_med, w_net, w_act, w_dbg, w_view,
-                               spacer_w, pause_w, km_w, hint_w };
-            mu_layout_row(ctx, 10, widths, bar_row_h);
+            int widths[11] = { w_mach, w_med, w_net, w_act, w_dbg, w_view,
+                               spacer_w, bug_w, pause_w, km_w, hint_w };
+            mu_layout_row(ctx, 11, widths, bar_row_h);
         }
 
         if (mu_button(ctx, "Machine")) {
@@ -1395,6 +1430,11 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
                 emu_script_cancel_all_tasks(sc);
                 wb_set_status(wb, "Cancelled s7 tasks");
             }
+        }
+
+        if (mu_button(ctx, "Bug Dump")) {
+            wb->open_menu = TOP_MENU_NONE;
+            ui_launch_bug_report_dialog(wb);
         }
 
         if (mu_button(ctx, pwr_lbl)) {
@@ -1477,7 +1517,7 @@ static int ui_dropdown_item_count(const UiWorkbench *wb) {
         size_t n_act = sc ? emu_script_action_count(sc) : 0U;
         return (int)((n_act > 0U ? n_act : 1U) + 2U);
     }
-    case TOP_MENU_DEBUG:   return 6;
+    case TOP_MENU_DEBUG:   return 7;
     case TOP_MENU_VIEW:    return 5;
     case TOP_MENU_KEYMAP:  return (int)IVORY_KEYMAP_COUNT;
     default:               return 1;
@@ -1684,6 +1724,10 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
             }
             if (mu_button_ex(ctx, "Save Screenshot...", 0, 0)) {
                 ui_launch_dialog(wb, DLG_SAVE_SCREENSHOT, 0U, true, k_img_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Save Bug Dump (.zip)...", 0, 0)) {
+                ui_launch_bug_report_dialog(wb);
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, "Hot-Reload Core", 0, 0)) {
@@ -2503,14 +2547,18 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
             mu_label(ctx, cnt_line);
         }
 
-        /* 2. Snapshots, Capture & Hot-Reload */
-        mu_layout_row(ctx, 5, (int[]){ 128, 128, 134, 134, -1 }, rh_btn);
+        /* 2. Snapshots, Capture, Bug Dump & Hot-Reload */
+        mu_layout_row(ctx, 3, (int[]){ 220, 220, -1 }, rh_btn);
+        if (mu_button(ctx, "Save Bug Dump (.zip)...")) {
+            ui_launch_bug_report_dialog(wb);
+        }
         if (mu_button(ctx, "Save .snap...")) {
             ui_launch_dialog(wb, DLG_SAVE_SNAP, 0U, true, k_snap_filters, 2);
         }
         if (mu_button(ctx, "Load .snap...")) {
             ui_launch_dialog(wb, DLG_LOAD_SNAP, 0U, false, k_snap_filters, 2);
         }
+        mu_layout_row(ctx, 3, (int[]){ 220, 220, -1 }, rh_btn);
         bool rec_active = (wb->host.dbg) ? wb->host.dbg->video_rec.active : false;
         if (mu_button(ctx, rec_active ? "Stop .y4m Rec" : "Rec .y4m...")) {
             if (rec_active) {
@@ -3153,6 +3201,35 @@ void ui_workbench_open_machine_setup(UiWorkbench *wb) {
     wb_sync_setup_from_cfg(wb);
     wb->win_machine_setup = true;
     wb->reopen_machine_setup = true;
+}
+
+bool ui_workbench_save_bug_report(UiWorkbench *wb, const char *path,
+                                  char *err_buf, size_t err_cap) {
+    if (!wb || !path || path[0] == '\0') {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "invalid arguments");
+        }
+        return false;
+    }
+    if (wb->host.save_bug_report) {
+        return wb->host.save_bug_report(wb->host.host_ctx, path, err_buf, err_cap);
+    }
+    wb_lock(wb);
+    IvoryBugReportParams brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.cfg = wb->host.cfg;
+    brp.active_cfg_path = wb->host.active_config_path;
+    brp.dbg = wb->host.dbg;
+    brp.serial_host = wb->host.serial_host;
+    brp.ckpts = wb->host.ckpts;
+    brp.cpu = wb->host.cpu;
+    brp.mem = wb->host.mem;
+    brp.board = wb->host.board;
+    brp.api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+    brp.include_snapshot = true;
+    IvoryStatus st = ivory_bug_report_save_zip(path, &brp, err_buf, err_cap);
+    wb_unlock(wb);
+    return st == IVORY_OK;
 }
 
 void ui_workbench_fill_overlay(UiWorkbench *wb, Xl1200UiOverlay *out_ov) {

@@ -369,7 +369,21 @@ int main(void) {
     assert(!board->console.mouse_captured);
     printf("PASS: test_mouse_capture_guard_and_rctrl_release\n");
 
-    /* 7. Fullscreen auto-hides top menu bar. */
+    /* 7. UI workbench bug report archive helper works cleanly via fallback path. */
+    char br_zip[384];
+    snprintf(br_zip, sizeof(br_zip), "%s/ivory_ui_test_br_%u.zip", tmp_dir, (unsigned)emu_pid());
+    char br_err[256] = "";
+    assert(ui_workbench_save_bug_report(wb, br_zip, br_err, sizeof(br_err)));
+    FILE *zfp = fopen(br_zip, "rb");
+    assert(zfp != NULL);
+    unsigned char zhdr[4] = {0};
+    assert(fread(zhdr, 1U, 4U, zfp) == 4U);
+    fclose(zfp);
+    assert(zhdr[0] == 'P' && zhdr[1] == 'K' && zhdr[2] == 0x03 && zhdr[3] == 0x04);
+    (void)emu_unlink_file(br_zip);
+    printf("PASS: test_ui_workbench_save_bug_report\n");
+
+    /* 8. Fullscreen auto-hides top menu bar. */
     bool fs_want_text = true;
     ov.render(ov.ctx, NULL, 1084, 840, true, &fs_want_text);
     ui_workbench_get_state_for_test(wb, &st);

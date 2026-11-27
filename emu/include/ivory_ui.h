@@ -98,6 +98,7 @@ typedef struct UiWorkbenchHost {
                             char *err_buf, size_t err_cap);
     bool (*toggle_video_rec)(void *ctx, const char *path_or_null, uint32_t fps,
                              char *err_buf, size_t err_cap);
+    bool (*save_bug_report)(void *ctx, const char *path, char *err_buf, size_t err_cap);
 } UiWorkbenchHost;
 
 typedef struct UiWorkbenchTestState {
@@ -118,6 +119,8 @@ typedef struct UiWorkbenchTestState {
 UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host);
 void         ui_workbench_destroy(UiWorkbench *wb);
 void         ui_workbench_open_machine_setup(UiWorkbench *wb);
+bool         ui_workbench_save_bug_report(UiWorkbench *wb, const char *path,
+                                          char *err_buf, size_t err_cap);
 void         ui_workbench_fill_overlay(UiWorkbench *wb, Xl1200UiOverlay *out_ov);
 void         ui_workbench_get_state_for_test(const UiWorkbench *wb,
                                              UiWorkbenchTestState *out);

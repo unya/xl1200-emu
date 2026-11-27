@@ -12,6 +12,7 @@
 #include "emu_os.h"
 #include "emu_io.h"
 #include "emu_ipc.h"
+#include "ivory_bug_report.h"
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
 #include "ivory_fep_tools.h"
@@ -2125,6 +2126,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             "  type <text> | key <name> | keydown <name> | keyup <name> | mouse <dx> <dy> [btn] | serial-rx <ch> <hex>\n"
             "  record start <path> [fps] | stop | status - record YUV4MPEG2 (.y4m) video\n"
             "  dump <path.pbm> | dump-panel <path.ppm> - dump VRAM or composite LED panel\n"
+            "  bug-report [path.zip]       - save single-archive beta bug report (.zip)\n"
             "  quit                        - cleanly stop emulator and close server\n";
         if (!send_all(sink, help_body, sizeof(help_body) - 1U)) {
             return false;
@@ -2929,6 +2931,34 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         uint64_t vram_hash = 0U;
         debug_ctl_compute_vram_metrics(board, mem, NULL, NULL, &vram_hash);
         return send_fmt(sink, "OK dump-panel path=%s vram_hash=0x%016" PRIX64 "\n", rest, vram_hash);
+    }
+
+    if (strcmp(line, "bug-report") == 0) {
+        char out_path[512];
+        if (*rest != '\0') {
+            snprintf(out_path, sizeof(out_path), "%s", rest);
+        } else {
+            ivory_bug_report_default_filename(out_path, sizeof(out_path));
+        }
+        board->console.cpu_halted = cpu->halted;
+        board->console.cpu_paused = cpu->halted ? false : srv->paused;
+        IvoryBugReportParams brp;
+        memset(&brp, 0, sizeof(brp));
+        brp.dbg = srv;
+        brp.serial_host = (const Xl1200SerialHost *)srv->serial_host;
+        brp.ckpts = srv->ckpts;
+        brp.cpu = cpu;
+        brp.mem = mem;
+        brp.board = board;
+        brp.api = api;
+        brp.include_snapshot = true;
+        char err[256] = "";
+        IvoryStatus st = ivory_bug_report_save_zip(out_path, &brp, err, sizeof(err));
+        if (st != IVORY_OK) {
+            return send_fmt(sink, "ERR bug-report path=%s status=%d (%s)\n",
+                            out_path, (int)st, err[0] ? err : debug_ctl_status_name(st));
+        }
+        return send_fmt(sink, "OK bug-report path=%s\n", out_path);
     }
 
     if (strcmp(line, "scsi") == 0) {
