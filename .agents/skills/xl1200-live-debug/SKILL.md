@@ -1,6 +1,6 @@
 ---
 name: xl1200-live-debug
-description: Inspect a running clean-room XL1200 emulator via /tmp/ivory-xl1200-*.sock, decode Genera traps and SCSI error flags, verify and hot-reload libivory_core.so, and diagnose FEPFS/LMFS disk behaviors. Activate when checking live emulator state, investigating Genera errors or hangs, or hot-reloading emu/.
+description: Inspect or automate a running clean-room XL1200 emulator via /tmp/ivory-xl1200-*.sock, decode Genera traps and SCSI error flags, verify and hot-reload libivory_core.so, and diagnose FEPFS/LMFS/CD-ROM behaviors. Activate when checking live emulator state, automating headless FEP/Genera workflows, investigating Genera errors or hangs, or hot-reloading emu/.
 ---
 
 # XL1200 Live Debugging, Hot-Reload & Genera Diagnostics
@@ -59,3 +59,17 @@ Verify post-reload generation/counter bump via `./scripts/xl1200-ctl.sh --sock "
   - `OP_MULTIPLY` overflows 32-bit signed fixnums (arithmetic trap `#o200`) when total paging size exceeds `2047.99 MiB`. Keep individual paging files <= 2047 MiB.
 - **LMFS `Initialize` sizing on `1.2 GB` (`--size-mb 1200`) disks**:
   - Prompts in **decimal 1,280-byte FEPFS blocks** (`983,040` total on a 1200 MB image) and runs `zero-fep-block-stream` across the whole allocation. Start with `100000`–`250000` blocks and expand live later via `Grow Partition`.
+- **`Disk Restore` `Local.boot` & ISO 9660 `STANDALONE-SITE` quirks**:
+  - `Disk Restore` writes `:Namespace Descriptor File LOCAL:>sys>standalone-site>XL1200-standalone-namespace.text`, whereas CD-ROM `STANDALONE_SITE>XL1200` uses `LOCAL:>sys>standalone-site>XL1200>standalone-namespace.text` and truncates `standalone-namespace-changes.text` to `STANDALONE_NAMESPACE_CHANG.TEXT`.
+
+## 5. Headless Automation & Unattended Genera 8.3 Scripting
+
+Reference implementations: [`docs/genera-8.3-cdrom-install.md`](../../../docs/genera-8.3-cdrom-install.md) and [`scripts/install-genera-8.3-from-cdrom.sh`](../../../scripts/install-genera-8.3-from-cdrom.sh).
+
+- **Genera idle detection (`run_light` vs `vram_hash`)**: `vram_hash` stability works in FEP, **not** in running Genera (who-line clock/idle status updates VRAM continuously). Wait for `scsi_act` stability plus Merlin process run-light `(leds & 0x02) == 0` (`U1`; ignore bit `0x01` `U0` 2 Hz heartbeat).
+- **Unpatched `Genera-8-3.ilod.1` Y2K clock prompt**: Rejects hardware RTC years `>= 2000` (`Unable to get time... Please type the date and time:`); send `MM/DD/YYYY HH:MM:SS` + `Return` before `Login Lisp-Machine`.
+- **`xl1200-ctl.sh type` escaping & visual audit**: `debug_ctl.c` consumes `\` escapes (`\"` types `"`, stripping `\`); use Lisp `format` `~S` / `~%` instead of escaped quotes or `\n`. Always inspect `dump-panel` PNGs after changing Lisp commands—`ctl type` returns `OK` even if the guest entered the Debugger.
+- **Verified non-interactive Genera Lisp/CP calls**:
+  - Copy files: `(zl:copyf src dst :create-directories t :if-exists :new-version)` (`io/open.lisp:479`; `fs:copy-file` is undefined).
+  - Init LMFS: allocate `FEP7:>lmfs.file.1` (`:direction :block`, `:allocate`, zero block 0), then `(lmfs::make-initial-hierarchy (lmfs::init-any-file-part "FEP7:>lmfs.file.1"))` + `:create-directory` (`lmfs/fsmaint.lisp`).
+  - Clean shutdown: `(lmfs:shutwarm)` -> `Logout` -> `Halt Machine :Query No` (`cp/utility-commands.lisp:308`).
