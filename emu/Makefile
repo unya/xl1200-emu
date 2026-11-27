@@ -359,6 +359,7 @@ test-win: dist-win
 			WINEDEBUG=-all \
 			SDL_VIDEODRIVER=dummy \
 			SDL_AUDIODRIVER=dummy \
+			IVORY_FEP_ROM_DIR="$${IVORY_FEP_ROM_DIR:-}" \
 			WINEPATH="$$WINE_DLL_PATH" \
 			"$$@"; \
 	}; \
@@ -371,9 +372,9 @@ test-win: dist-win
 	WINE_DLL_PATH="$$DIST_WIN;$$BUILD_WIN"; \
 	pass=0; skip=0; for t in build-win/test_*.exe; do \
 		echo "=== [Wine] $$t ==="; \
-		run_wine "$$WINE_BASE" "$$t"; rc=$$?; \
+		rc=0; run_wine "$$WINE_BASE" "$$t" || rc=$$?; \
 		if [ $$rc -eq 77 ]; then skip=$$((skip+1)); echo "--- SKIPPED $$t"; \
-		elif [ $$rc -ne 0 ]; then exit 1; \
+		elif [ $$rc -ne 0 ]; then echo "--- FAILED $$t (exit $$rc)"; exit 1; \
 		else pass=$$((pass+1)); fi; \
 	done; echo "=== [Wine] Tests: $$pass passed, $$skip skipped ==="
 
@@ -403,6 +404,7 @@ test-e2e-win: dist-win
 			WINEDEBUG=-all \
 			SDL_VIDEODRIVER=dummy \
 			SDL_AUDIODRIVER=dummy \
+			IVORY_FEP_ROM_DIR="$${IVORY_FEP_ROM_DIR:-}" \
 			WINEPATH="$$WINE_DLL_PATH" \
 			"$$@"; \
 	}; \

@@ -4,7 +4,7 @@ A clean-room, hardware-level emulator for the **Symbolics XL1200** Lisp
 workstation and its **Ivory** 40-bit tagged VLSI Lisp processor, written in
 C11. It runs **unmodified** Symbolics firmware starting from the physical
 Front End Processor (FEP) Boot PROM: the Merlin motherboard, WD33C93 SCSI,
-Intel 82586 Ethernet, Z8530 serial, MK48T02 NVRAM and the 1152×896
+Intel 82586 Ethernet, SCN26562/68562 DUSCC serial, MK48T02 NVRAM and the 1152×896
 monochrome console are emulated at the register level.
 
 > [!IMPORTANT]

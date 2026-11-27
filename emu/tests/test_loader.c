@@ -4,6 +4,7 @@
  * test_loader.c — Tests for authentic IFEP prom sectioned loader
  */
 
+#include "emu_os.h"
 #include "ivory_emu.h"
 #include "test_rom_fixture.h"
 
@@ -223,8 +224,12 @@ static void write_file_bytes(const char *path, const uint8_t *buf, size_t len) {
 static void test_split_rom_loading(void) {
     size_t len = 0U;
     uint8_t *img_bytes = make_spanning_ifep(&len);
-    const char *lo = "build/tmp_split_115988-t.bin";
-    const char *hi = "build/tmp_split_115989-t.bin";
+    char tmp_dir[256];
+    assert(emu_temp_dir(tmp_dir, sizeof(tmp_dir)));
+    char lo[512];
+    char hi[512];
+    snprintf(lo, sizeof(lo), "%s/ivory_tmp_115988-t.bin", tmp_dir);
+    snprintf(hi, sizeof(hi), "%s/ivory_tmp_115989-t.bin", tmp_dir);
     write_file_bytes(lo, img_bytes, IFEP_ROM_CHIP_BYTES);
     write_file_bytes(hi, img_bytes + IFEP_ROM_CHIP_BYTES, len - IFEP_ROM_CHIP_BYTES);
 

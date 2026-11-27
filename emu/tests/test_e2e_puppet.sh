@@ -31,7 +31,7 @@ if [[ -n "${ROM_PATH:-}" ]]; then
         echo "SKIP: authentic Boot PROM not found at ROM_PATH=${ROM_PATH} (supply your own 115988/115989 .bin or rom.dump; see README.md)"
         exit 77
     fi
-    ROM_ARGS=("${ROM_ARGS[@]}")
+    ROM_ARGS=(--rom "${ROM_PATH}")
     if [[ -n "${ROM_HI_PATH:-}" ]]; then
         ROM_ARGS+=(--rom-hi "${ROM_HI_PATH}")
     fi
