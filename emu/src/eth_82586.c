@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * eth_82586.c — Clean-room C11 Intel 82586 Ethernet Controller Emulation
  *
  * Ground-truth sources:

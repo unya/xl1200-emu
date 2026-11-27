@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Historical document.** Planning/test artifact from the removed Rust prototype (`crates/xl1200-emu`). Paths, `cargo` commands and the 1 GB `test_1gb.sh` rule no longer apply; the current emulator is the C11 tree in [`emu/`](../../emu/) (`make -C emu test`, `make -C emu test-e2e`).
+
 # E2E Test Suite Readiness Report: Standalone Symbolics Ivory XL1200 / NXP1000 Hardware Platform Emulation
 
 **Status**: READY  

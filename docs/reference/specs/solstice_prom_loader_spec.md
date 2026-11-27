@@ -1,7 +1,7 @@
 # Comprehensive Survey Report: Solstice Device PROM & Firmware Loader Architecture
 
 **Author**: `teamwork_preview_explorer`  
-**Workspace Path**: `/home/pl/projects/ivory/.agents/survey_ux_prom_loader/prom_loader_report.md`  
+**Workspace Path**: `.agents/survey_ux_prom_loader/prom_loader_report.md`  
 **Target Platform**: Symbolics UX1200 Coprocessor (Sun-3 / Sun-4 Solstice Personality)  
 **Date**: 2026-09-08  
 

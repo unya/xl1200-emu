@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * keymap.c — Clean-Room Multi-Profile SDL3 -> Symbolics SLB Keymap Engine
  *
  * Clean-room sources:

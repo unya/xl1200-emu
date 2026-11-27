@@ -1,10 +1,14 @@
 ;;; e2e_suite.scm — Portable s7 Hardware E2E Suite (Linux & Windows/Wine)
+;;; SPDX-License-Identifier: MIT
 ;;;
-;;; Executes strictly genuine Boot PROM (ivory-fep-roms/fep330/rom.dump) and
-;;; CD-ROM (macivory/macivory_cdrom.iso when present) with zero synthetic code.
+;;; Executes strictly genuine Boot PROM (115988-e.bin + 115989-e.bin or combined
+;;; rom.dump) and optional CD-ROM (macivory/macivory_cdrom.iso) with zero
+;;; synthetic code.
 ;;;
 ;;; Run via:
-;;;   ./emu/build/ivory-xl1200 --headless --no-debug-sock --rom ivory-fep-roms/fep330/rom.dump --script emu/tests/e2e_suite.scm
+;;;   ./emu/build/ivory-xl1200 --headless --no-debug-sock \
+;;;     --rom ivory-fep-roms/fep330/115988-e.bin --rom-hi ivory-fep-roms/fep330/115989-e.bin \
+;;;     --script emu/tests/e2e_suite.scm
 
 (define (e2e/fail check msg st)
   (error 'e2e-fail (format #f "FAIL [~A]: ~A (state=~S)" check msg st)))

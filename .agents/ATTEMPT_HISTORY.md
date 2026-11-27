@@ -6,7 +6,7 @@ This document is the authoritative historical synthesis of all engineering inves
 
 ## 1. Multi-Agent Teamwork Campaign Chronicles
 
-Between September 3 and September 9, 2026, the emulator underwent extensive development driven by multi-agent swarm campaigns (Orchestrators 1 through 6, pairing workers with independent reviewers, adversarial challengers, and forensic auditors). The campaigns operated under the strict integrity rules of [`AGENTS.md § 6`](file:///home/pl/projects/ivory/AGENTS.md) (prohibiting synthetic guest code, fake string emitters, and mock test harnesses).
+Between September 3 and September 9, 2026, the emulator underwent extensive development driven by multi-agent swarm campaigns (Orchestrators 1 through 6, pairing workers with independent reviewers, adversarial challengers, and forensic auditors). The campaigns operated under the strict integrity rules of [`AGENTS.md § 6`](../AGENTS.md) (prohibiting synthetic guest code, fake string emitters, and mock test harnesses).
 
 ### Campaign Matrix Summary
 
@@ -189,31 +189,31 @@ This catalog documents specific architectural dead ends, flawed theories, and co
 The high-value reference files discovered and produced during the teamwork campaigns have been permanently relocated to canonical project documentation paths:
 
 ### 4.1 Extracted Symbolics Manual Texts (`docs/reference/extracted/`)
-- [`internals_genera8.txt`](file:///home/pl/projects/ivory/docs/reference/extracted/internals_genera8.txt) (565 KB): Complete Genera 8 Internals manual text (scheduler, processes, stack frames, error handling).
-- [`internals_storage.txt`](file:///home/pl/projects/ivory/docs/reference/extracted/internals_storage.txt) (78 KB): Genera 7/8 Virtual Memory, PHT, Area Management, and Storage Hierarchy.
-- [`site_operations.txt`](file:///home/pl/projects/ivory/docs/reference/extracted/site_operations.txt) (849 KB): Symbolics Site Operations manual (FEP commands, disk pack initialization, cold boots).
-- [`xl_install_guide.txt`](file:///home/pl/projects/ivory/docs/reference/extracted/xl_install_guide.txt) (137 KB): Hardware installation and architecture guide for XL400 / XL1200.
-- [`xl_users_guide.txt`](file:///home/pl/projects/ivory/docs/reference/extracted/xl_users_guide.txt) (21 KB): User guide for XL family hardware operation and console interface.
-- [`ifep_sab_strings.txt`](file:///home/pl/projects/ivory/docs/reference/extracted/ifep_sab_strings.txt) (110 KB): Extracted string table from `IFEP-Kernel` and Standalone Bootloaders.
+- [`internals_genera8.txt`](../docs/reference/extracted/internals_genera8.txt) (565 KB): Complete Genera 8 Internals manual text (scheduler, processes, stack frames, error handling).
+- [`internals_storage.txt`](../docs/reference/extracted/internals_storage.txt) (78 KB): Genera 7/8 Virtual Memory, PHT, Area Management, and Storage Hierarchy.
+- [`site_operations.txt`](../docs/reference/extracted/site_operations.txt) (849 KB): Symbolics Site Operations manual (FEP commands, disk pack initialization, cold boots).
+- [`xl_install_guide.txt`](../docs/reference/extracted/xl_install_guide.txt) (137 KB): Hardware installation and architecture guide for XL400 / XL1200.
+- [`xl_users_guide.txt`](../docs/reference/extracted/xl_users_guide.txt) (21 KB): User guide for XL family hardware operation and console interface.
+- [`ifep_sab_strings.txt`](../docs/reference/extracted/ifep_sab_strings.txt) (110 KB): Extracted string table from `IFEP-Kernel` and Standalone Bootloaders.
 
 ### 4.2 Architectural Specifications (`docs/reference/specs/`)
-- [`fep_filesystem_spec.md`](file:///home/pl/projects/ivory/docs/reference/specs/fep_filesystem_spec.md): Complete on-disk binary format for `FEP0:`, volume labels (`"LABL"`), partitions (`"FEPP"`), and extents.
-- [`ux1200_life_support_spec.md`](file:///home/pl/projects/ivory/docs/reference/specs/ux1200_life_support_spec.md): SunOS Solstice VME life-support protocol, channel tables, and register mapping.
-- [`solstice_prom_loader_spec.md`](file:///home/pl/projects/ivory/docs/reference/specs/solstice_prom_loader_spec.md): Binary structure of `solstice-device.prom` (18,464 words) and entry vector resolution.
-- [`macivory_world_load_apm_spec.md`](file:///home/pl/projects/ivory/docs/reference/specs/macivory_world_load_apm_spec.md): APM partition layout of `MacIvory_Virginal_9GB.img`, FEP directory at DPN 65, and world load paths.
-- [`ux1200_cycle20_halt_analysis.md`](file:///home/pl/projects/ivory/docs/reference/specs/ux1200_cycle20_halt_analysis.md): Cycle-by-cycle forensic trace of the early halt at `0o777553163`.
-- [`cycle116_halt_diagnosis.md`](file:///home/pl/projects/ivory/docs/reference/specs/cycle116_halt_diagnosis.md): Disassembly trace of Cycle 116 in `Device-PROM`.
-- [`device_prom_method_table_and_kernel_reset.md`](file:///home/pl/projects/ivory/docs/reference/specs/device_prom_method_table_and_kernel_reset.md): Forensic proof that `Device-PROM` contains Flavors method tables.
-- [`coprocessor_signals_spec.md`](file:///home/pl/projects/ivory/docs/reference/specs/coprocessor_signals_spec.md): Shared memory signaling protocol between host and coprocessor.
-- [`pht_testbench_spec.md`](file:///home/pl/projects/ivory/docs/reference/specs/pht_testbench_spec.md): Page Hash Table (PHT) hardware hash function and collision chain algorithm.
-- [`cold_load_architecture_report.md`](file:///home/pl/projects/ivory/docs/reference/specs/cold_load_architecture_report.md): Cold Load Console (Channel 6) text rendering grid architecture.
-- [`cli_streaming_architecture_report.md`](file:///home/pl/projects/ivory/docs/reference/specs/cli_streaming_architecture_report.md): Unix terminal streaming and subprocess control specification.
-- [`ifep_commands_spec.md`](file:///home/pl/projects/ivory/docs/reference/specs/ifep_commands_spec.md): Reference list of authentic FEP commands parsed from firmware binaries.
+- [`fep_filesystem_spec.md`](../docs/reference/specs/fep_filesystem_spec.md): Complete on-disk binary format for `FEP0:`, volume labels (`"LABL"`), partitions (`"FEPP"`), and extents.
+- [`ux1200_life_support_spec.md`](../docs/reference/specs/ux1200_life_support_spec.md): SunOS Solstice VME life-support protocol, channel tables, and register mapping.
+- [`solstice_prom_loader_spec.md`](../docs/reference/specs/solstice_prom_loader_spec.md): Binary structure of `solstice-device.prom` (18,464 words) and entry vector resolution.
+- [`macivory_world_load_apm_spec.md`](../docs/reference/specs/macivory_world_load_apm_spec.md): APM partition layout of `MacIvory_Virginal_9GB.img`, FEP directory at DPN 65, and world load paths.
+- [`ux1200_cycle20_halt_analysis.md`](../docs/reference/specs/ux1200_cycle20_halt_analysis.md): Cycle-by-cycle forensic trace of the early halt at `0o777553163`.
+- [`cycle116_halt_diagnosis.md`](../docs/reference/specs/cycle116_halt_diagnosis.md): Disassembly trace of Cycle 116 in `Device-PROM`.
+- [`device_prom_method_table_and_kernel_reset.md`](../docs/reference/specs/device_prom_method_table_and_kernel_reset.md): Forensic proof that `Device-PROM` contains Flavors method tables.
+- [`coprocessor_signals_spec.md`](../docs/reference/specs/coprocessor_signals_spec.md): Shared memory signaling protocol between host and coprocessor.
+- [`pht_testbench_spec.md`](../docs/reference/specs/pht_testbench_spec.md): Page Hash Table (PHT) hardware hash function and collision chain algorithm.
+- [`cold_load_architecture_report.md`](../docs/reference/specs/cold_load_architecture_report.md): Cold Load Console (Channel 6) text rendering grid architecture.
+- [`cli_streaming_architecture_report.md`](../docs/reference/specs/cli_streaming_architecture_report.md): Unix terminal streaming and subprocess control specification.
+- [`ifep_commands_spec.md`](../docs/reference/specs/ifep_commands_spec.md): Reference list of authentic FEP commands parsed from firmware binaries.
 
 ### 4.3 Reverse-Engineering Tools (`tools/lisp/`)
-- [`decode_fep.lisp`](file:///home/pl/projects/ivory/tools/lisp/decode_fep.lisp): Common Lisp script to parse FEP filesystem directory headers.
-- [`decode_disk_ops.lisp`](file:///home/pl/projects/ivory/tools/lisp/decode_disk_ops.lisp): Common Lisp script to disassemble disk request packets.
-- [`inspect_entry.lisp`](file:///home/pl/projects/ivory/tools/lisp/inspect_entry.lisp): SBCL tool to inspect Ivory compiled function headers and trailers.
+- [`decode_fep.lisp`](../tools/lisp/decode_fep.lisp): Common Lisp script to parse FEP filesystem directory headers.
+- [`decode_disk_ops.lisp`](../tools/lisp/decode_disk_ops.lisp): Common Lisp script to disassemble disk request packets.
+- [`inspect_entry.lisp`](../tools/lisp/inspect_entry.lisp): SBCL tool to inspect Ivory compiled function headers and trailers.
 
 ---
 

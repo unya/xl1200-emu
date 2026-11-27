@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * main.c — Symbolics XL1200 Hardware Emulator CLI, Strict 2-Thread Runtime & Puppet
  */
 
@@ -106,6 +108,7 @@ typedef struct EmuCliConfig {
     bool             has_ram_mw;
     uint32_t         ram_mw;
     const char      *rom_path;
+    const char      *rom_hi_path;
     const char      *kernel_path;
     const char      *disk_path;
     const char      *disk_rw_path;
@@ -160,6 +163,7 @@ typedef struct EmuCliConfig {
     bool          list_keymaps;
     const char   *record_y4m_path;
     uint32_t      record_fps;
+    bool          autostart;
 } EmuCliConfig;
 
 static void print_keymaps_list(void) {
@@ -182,7 +186,10 @@ static void print_usage(const char *prog) {
             "  --eval <expr>           Evaluate s7 Scheme expression after init (repeatable)\n"
             "  --nvram <path>          Persistent MK48T02 NVRAM file (loaded at boot, saved on exit)\n"
             "  --ram-mw <N>            Main RAM size in MegaWords (default: 8)\n"
-            "  --rom <path>            Load IFEP Boot PROM image\n"
+            "  --rom <path>            Boot PROM: combined IFEP image, or the 115988 low-chip dump\n"
+            "                          (its 115989 sibling is paired automatically)\n"
+            "  --rom-hi <path>         Boot PROM high-chip dump (115989), used with --rom <115988>\n"
+            "  --autostart             GUI: power on immediately (default: start powered off)\n"
             "  --kernel <path>         Load IFEP Kernel image\n"
             "  --disk <path>           Attach SCSI disk image read-only (target ID 0)\n"
             "  --disk-rw <path>        Attach SCSI disk image read-write (target ID 0)\n"
@@ -448,6 +455,14 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->rom_path = argv[++i];
+        } else if (strcmp(arg, "--rom-hi") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --rom-hi requires a path\n");
+                return false;
+            }
+            cfg->rom_hi_path = argv[++i];
+        } else if (strcmp(arg, "--autostart") == 0) {
+            cfg->autostart = true;
         } else if (strcmp(arg, "--kernel") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --kernel requires a path\n");
@@ -1464,7 +1479,11 @@ static void *emu_thread_main(void *arg) {
                 rt->pending_hooks |= EMU_HOOK_BOOT;
                 break;
             case HOST_IN_PAUSE_TOGGLE:
-                if (!cpu->halted) {
+                if (dbg->powered_off) {
+                    /* Resume while powered off == press Power On */
+                    perform_cold_power_reset(cpu, board, dbg, rt->mcfg, &halt_announced, &run_status);
+                    rt->pending_hooks |= EMU_HOOK_BOOT;
+                } else if (!cpu->halted) {
                     dbg->paused = !dbg->paused;
                     board->console.cpu_paused = dbg->paused;
                     if (!dbg->paused) {
@@ -1588,7 +1607,7 @@ static void *emu_thread_main(void *arg) {
             continue;
         }
 
-        if (dbg->paused) {
+        if (dbg->paused || dbg->powered_off) {
             board->console.cpu_halted = cpu->halted;
             board->console.cpu_paused = true;
             debug_ctl_clock_reset_anchor(dbg);
@@ -1853,6 +1872,9 @@ static void script_cb_set_paused(void *ctx, bool paused) {
     if (!sctx || !sctx->dbg || !sctx->board) {
         return;
     }
+    if (sctx->dbg->powered_off) {
+        paused = true; /* nothing to run until Power On loads the firmware */
+    }
     sctx->dbg->paused = paused;
     sctx->board->console.cpu_paused = paused;
     if (!paused) {
@@ -1972,12 +1994,22 @@ static void ui_cb_request_quit(void *ctx) {
     }
 }
 
+static bool ui_cb_cold_boot_from_cfg(void *ctx, bool unpause, char *err_buf, size_t err_cap);
+
 static void ui_cb_set_paused(void *ctx, bool paused) {
     MainUiCtx *uctx = (MainUiCtx *)ctx;
     if (!uctx || !uctx->dbg || !uctx->board) {
         return;
     }
+    if (!paused && uctx->dbg->powered_off) {
+        char err[256] = "";
+        (void)ui_cb_cold_boot_from_cfg(ctx, true, err, sizeof(err));
+        return;
+    }
     ui_cb_lock_state(uctx);
+    if (uctx->dbg->powered_off) {
+        paused = true; /* nothing to run until Power On loads the firmware */
+    }
     uctx->dbg->paused = paused;
     uctx->board->console.cpu_paused = paused;
     if (!paused) {
@@ -2096,6 +2128,7 @@ static bool ui_cb_cold_boot_from_cfg(void *ctx, bool unpause, char *err_buf, siz
     }
 
     dbg->boot_rom_path = (mcfg->rom_path[0] != '\0') ? mcfg->rom_path : NULL;
+    dbg->boot_rom_hi_path = (mcfg->rom_hi_path[0] != '\0') ? mcfg->rom_hi_path : NULL;
     dbg->boot_kernel_path = (mcfg->kernel_path[0] != '\0') ? mcfg->kernel_path : NULL;
     dbg->mouse_capture_mode = mcfg->mouse_capture;
     dbg->overscan_trim = mcfg->overscan_trim;
@@ -2312,6 +2345,13 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     }
     if (cli->rom_path) {
         snprintf(mcfg->rom_path, sizeof(mcfg->rom_path), "%s", cli->rom_path);
+        mcfg->rom_hi_path[0] = '\0';
+    }
+    if (cli->rom_hi_path) {
+        snprintf(mcfg->rom_hi_path, sizeof(mcfg->rom_hi_path), "%s", cli->rom_hi_path);
+    }
+    if (cli->autostart) {
+        mcfg->autostart = true;
     }
     if (cli->kernel_path) {
         snprintf(mcfg->kernel_path, sizeof(mcfg->kernel_path), "%s", cli->kernel_path);
@@ -2645,6 +2685,25 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* GUI sessions start powered off: the window, workbench and Machine Setup
+     * come up first and the firmware is only loaded when the user presses
+     * Power On. Headless, puppet, script and --autostart runs boot at once. */
+    {
+        bool puppet_requested = (cfg.puppet_inline != NULL) || (cfg.puppet_file != NULL) ||
+                                cfg.puppet_stdio;
+        bool auto_run = cfg.headless || puppet_requested || cfg.num_scripts > 0U ||
+                        cfg.num_evals > 0U || cfg.has_steps || mcfg.autostart;
+        if (mcfg.snapshot_path[0] != '\0') {
+            /* A restored snapshot is already powered on; keep it paused in the GUI. */
+            if (!auto_run) {
+                dbg.paused = true;
+            }
+        } else if (unconfigured || !auto_run) {
+            dbg.powered_off = true;
+            dbg.paused = true;
+        }
+    }
+
     dbg.mouse_capture_mode = mcfg.mouse_capture;
     dbg.overscan_trim = mcfg.overscan_trim;
     dbg.idle_yield_enabled = mcfg.idle_yield;
@@ -2840,9 +2899,9 @@ int main(int argc, char **argv) {
     uint32_t entry_vma = 0U;
     bool have_entry = false;
 
-    if (mcfg.rom_path[0] != '\0') {
+    if (!dbg.powered_off && mcfg.rom_path[0] != '\0') {
         IfepImage rom_img;
-        IvoryStatus st = ifep_load_file(mcfg.rom_path, &rom_img);
+        IvoryStatus st = ifep_load_rom_files(mcfg.rom_path, mcfg.rom_hi_path, &rom_img);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to load ROM '%s' (status %d: %s)\n",
                     mcfg.rom_path, (int)st, debug_ctl_status_name(st));
@@ -2850,6 +2909,9 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         print_ifep_summary("ROM", mcfg.rom_path, &rom_img);
+        if (mcfg.rom_hi_path[0] != '\0') {
+            printf("ROM high chip: %s\n", mcfg.rom_hi_path);
+        }
         st = ifep_install(&rom_img, mem);
         entry_vma = rom_img.entry_vma;
         have_entry = true;
@@ -2862,7 +2924,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (mcfg.kernel_path[0] != '\0') {
+    if (!dbg.powered_off && mcfg.kernel_path[0] != '\0') {
         IfepImage kernel_img;
         IvoryStatus st = ifep_load_file(mcfg.kernel_path, &kernel_img);
         if (st != IVORY_OK) {
@@ -2887,8 +2949,13 @@ int main(int argc, char **argv) {
     }
 
     dbg.boot_rom_path = (mcfg.rom_path[0] != '\0') ? mcfg.rom_path : NULL;
+    dbg.boot_rom_hi_path = (mcfg.rom_hi_path[0] != '\0') ? mcfg.rom_hi_path : NULL;
     dbg.boot_kernel_path = (mcfg.kernel_path[0] != '\0') ? mcfg.kernel_path : NULL;
     dbg.boot_entry_vma = have_entry ? entry_vma : 0U;
+    if (dbg.powered_off) {
+        printf("Machine is powered off: configure it in Machine Setup, then press Power On.\n");
+        fflush(stdout);
+    }
 
     api->ivory_cpu_init(cpu, mem);
     api->ivory_cpu_reset(cpu, entry_vma);
@@ -2947,6 +3014,7 @@ int main(int argc, char **argv) {
         sctx.sdl_opened = true;
         shost.sdl_opened = true;
         sdl_console_set_keymap(&board->console, mcfg.keymap_id);
+        sdl_console_set_powered_off(&board->console, dbg.powered_off);
 
         UiWorkbenchHost ui_host;
         memset(&ui_host, 0, sizeof(ui_host));
@@ -3185,7 +3253,7 @@ int main(int argc, char **argv) {
             rt.unconfigured = unconfigured;
             rt.run_status = IVORY_OK;
             rt.script_step_ceiling = UINT64_MAX;
-            rt.pending_hooks = unconfigured ? 0U : EMU_HOOK_BOOT;
+            rt.pending_hooks = (unconfigured || dbg.powered_off) ? 0U : EMU_HOOK_BOOT;
             atomic_init(&rt.ctl_waiters, 0);
             atomic_init(&rt.stop_requested, false);
             atomic_init(&rt.emu_done, false);

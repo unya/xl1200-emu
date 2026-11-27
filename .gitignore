@@ -16,7 +16,16 @@ result-*
 *~
 .DS_Store
 
-og2/*
-macivory/*
-genera-sys.sct/*
-genera-original/*
+# Third-party / proprietary assets (fetched by scripts/fetch-assets.sh,
+# scripts/fetch-linux-vlm.sh, or user-supplied). Never commit these.
+/I_Machine/
+/bitsavers/
+/ivory-fep-roms/
+/linux-vlm/
+/docs/reference/macivory/
+/docs/reference/extracted/
+/og2/
+/macivory/
+/genera-sys.sct/
+/genera-original/
+/hostfs/

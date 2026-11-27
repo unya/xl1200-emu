@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * ivory_asm_offsets.h — Shared C / x86-64 Assembly Struct Offsets & Loop Context
  *
  * Included by both cpu.c (with C11 _Static_assert offsetof verification across

@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * test_keymap.c — Standalone unit tests for Ivory multi-profile keymap engine.
  */
 

@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * debug_ctl.c — Simultaneous Live IPC (AF_UNIX / Win32 Named Pipe / Dual-Stack TCP)
  *               Debug & Puppet Control Server + Unified DebugCtlSink Kernel
  *               + Shared Status, VRAM Metrics, and PBM/PPM Dump Helpers
@@ -425,7 +427,7 @@ static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const De
                         " scsi_act=%" PRIu64 " last_trap=0o%04o vram_nonzero=%zu vram_nonbg=%zu"
                         " vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X"
                         " watch_hit=true watch_idx=%u watch_vma=0x%08X watch_pma=0x%08X"
-                        " watch_old=0x%010" PRIX64 " watch_new=0x%010" PRIX64 "\n",
+                        " watch_old=0x%010" PRIX64 " watch_new=0x%010" PRIX64 " powered_off=%s\n",
                         cmd,
                         (srv && srv->paused) ? "true" : "false",
                         cpu->halted ? "true" : "false",
@@ -447,13 +449,14 @@ static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const De
                         mem->watch_hit_vma,
                         mem->watch_hit_pma,
                         mem->watch_hit_old.raw,
-                        mem->watch_hit_new.raw);
+                        mem->watch_hit_new.raw,
+                        (srv && srv->powered_off) ? "true" : "false");
     }
     return send_fmt(sink,
                     "OK %s paused=%s halted=%s instr=%" PRIu64 " cycles=%" PRIu64
                     " pc=%s:0x%08X fp=0x%08X lp=0x%08X sp=0x%08X leds=0x%08X"
                     " scsi_act=%" PRIu64 " last_trap=0o%04o vram_nonzero=%zu vram_nonbg=%zu"
-                    " vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X\n",
+                    " vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X powered_off=%s\n",
                     cmd,
                     (srv && srv->paused) ? "true" : "false",
                     cpu->halted ? "true" : "false",
@@ -470,7 +473,8 @@ static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const De
                     vram_nonzero,
                     vram_nonbg,
                     vram_hash,
-                    board->console.video_ctrl);
+                    board->console.video_ctrl,
+                    (srv && srv->powered_off) ? "true" : "false");
 }
 
 static const IvoryCoreApi *srv_core_api(const DebugCtlServer *srv) {
@@ -628,6 +632,9 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
     uint64_t saved_idle_cnt = srv->idle_yield_count;
     uint64_t saved_idle_us = srv->idle_yield_us;
     const char *saved_rom_path = srv->boot_rom_path;
+    const char *saved_rom_hi_path = srv->boot_rom_hi_path;
+    bool saved_paused = srv->paused;
+    bool saved_powered_off = srv->powered_off;
     const char *saved_kernel_path = srv->boot_kernel_path;
     uint32_t saved_entry_vma = srv->boot_entry_vma;
     Xl1200VideoRec saved_video_rec = srv->video_rec;
@@ -651,6 +658,9 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
     srv->idle_yield_count = saved_idle_cnt;
     srv->idle_yield_us = saved_idle_us;
     srv->boot_rom_path = saved_rom_path;
+    srv->boot_rom_hi_path = saved_rom_hi_path;
+    srv->paused = saved_paused;
+    srv->powered_off = saved_powered_off;
     srv->boot_kernel_path = saved_kernel_path;
     srv->boot_entry_vma = saved_entry_vma;
     srv->video_rec = saved_video_rec;
@@ -713,11 +723,11 @@ void debug_ctl_close(DebugCtlServer *srv) {
     srv->active = false;
 }
 
-static IvoryStatus reload_ifep_path(const char *label, const char *path, IvoryMem *mem,
-                                    uint32_t *out_entry_vma, bool *have_entry,
+static IvoryStatus reload_ifep_path(const char *label, const char *path, const char *hi_path,
+                                    IvoryMem *mem, uint32_t *out_entry_vma, bool *have_entry,
                                     char *err_buf, size_t err_cap) {
     IfepImage img;
-    IvoryStatus st = ifep_load_file(path, &img);
+    IvoryStatus st = ifep_load_rom_files(path, hi_path, &img);
     if (st != IVORY_OK) {
         if (err_buf && err_cap > 0U) {
             snprintf(err_buf, err_cap, "failed to load %s '%s' (%s)",
@@ -789,14 +799,14 @@ IvoryStatus debug_ctl_power_reset(DebugCtlServer *srv, IvoryCpu *cpu,
     uint32_t reset_vma = 0U;
     bool have_entry = false;
     if (srv->boot_rom_path != NULL) {
-        IvoryStatus st = reload_ifep_path("ROM", srv->boot_rom_path, m,
+        IvoryStatus st = reload_ifep_path("ROM", srv->boot_rom_path, srv->boot_rom_hi_path, m,
                                           &reset_vma, &have_entry, err_buf, err_cap);
         if (st != IVORY_OK) {
             return st;
         }
     }
     if (srv->boot_kernel_path != NULL) {
-        IvoryStatus st = reload_ifep_path("kernel", srv->boot_kernel_path, m,
+        IvoryStatus st = reload_ifep_path("kernel", srv->boot_kernel_path, NULL, m,
                                           &reset_vma, &have_entry, err_buf, err_cap);
         if (st != IVORY_OK) {
             return st;
@@ -810,6 +820,8 @@ IvoryStatus debug_ctl_power_reset(DebugCtlServer *srv, IvoryCpu *cpu,
 
     api->ivory_cpu_reset(cpu, reset_vma);
     srv->break_hit = false;
+    srv->powered_off = false;
+    sdl_console_set_powered_off(&board->console, false);
     if (unpause) {
         srv->paused = false;
     }
@@ -2137,6 +2149,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
     }
 
     if (strcmp(line, "cont") == 0 || strcmp(line, "resume") == 0) {
+        if (srv->powered_off) {
+            return send_fmt(sink, "ERR cont machine is powered off (use power-on)\n");
+        }
         if (cpu->halted) {
             return send_fmt(sink, "ERR cont cpu is halted\n");
         }
@@ -2672,18 +2687,21 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
                         pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer);
     }
 
-    if (strcmp(line, "power-reset") == 0) {
+    if (strcmp(line, "power-reset") == 0 || strcmp(line, "power-on") == 0) {
+        /* power-on: power-reset + run (the GUI Power On button over IPC) */
+        bool power_on = (strcmp(line, "power-on") == 0);
         char err_buf[256];
         memset(err_buf, 0, sizeof(err_buf));
-        IvoryStatus pst = debug_ctl_power_reset(srv, cpu, board, false, err_buf, sizeof(err_buf));
+        IvoryStatus pst = debug_ctl_power_reset(srv, cpu, board, power_on, err_buf, sizeof(err_buf));
         if (pst != IVORY_OK) {
-            return send_fmt(sink, "ERR power-reset %s\n",
+            return send_fmt(sink, "ERR %s %s\n", power_on ? "power-on" : "power-reset",
                             err_buf[0] != '\0' ? err_buf : debug_ctl_status_name(pst));
         }
         if (sdl_opened) {
             sdl_console_present(&board->console, mem);
         }
-        return send_fmt(sink, "OK power-reset pc=%s:0x%08X halted=false\n",
+        return send_fmt(sink, "OK %s pc=%s:0x%08X halted=false\n",
+                        power_on ? "power-on" : "power-reset",
                         pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer);
     }
 

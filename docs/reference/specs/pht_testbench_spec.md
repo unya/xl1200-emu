@@ -1,7 +1,7 @@
 # Technical Investigation Report: Zone 2 to Physical RAM PHT Translation Testbench
 
 **Author/Profile**: `teamwork_preview_explorer_pht_testbench`  
-**Working Directory**: `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_pht_testbench/`  
+**Working Directory**: `.agents/teamwork_preview_explorer_pht_testbench/`  
 **Date/Timestamp**: 2026-09-06T10:16:00Z  
 **Target Milestone**: R2 — Zone 2 to Physical RAM PHT Translation Testbench  
 

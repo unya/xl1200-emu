@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * test_fep_convert.c — Unit tests for ivory-fep-convert (MacIvory -> XL1200 FEPFS & blank disk)
  */
 

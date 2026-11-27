@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Automated unattended fresh installation of Symbolics Genera 8.3 from CD-ROM
 # onto a native XL1200 Initial FEPFS SCSI disk image.
 #

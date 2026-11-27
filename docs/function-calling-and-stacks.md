@@ -3,9 +3,9 @@
 This document provides a comprehensive technical specification of function calling conventions, stack architecture, dynamic variable binding, Flavors message dispatch, and stack group switching on the Symbolics Ivory processor (I-Machine).
 
 It is derived from Chapter 4 of the *I-Machine Architecture Specification*, `I_Machine/Function_Calling_Message_Passing_Stack_Group_Switching.pdf`, and cross-referenced with canonical Genera 8.3 sources:
-- [`genera-original/sys.sct/i-sys/sysdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdef.lisp) (stack frame descriptors, control register fields, catch blocks, stack groups)
-- [`genera-original/sys.sct/sys/istack.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/istack.lisp) (stack frame manipulation, unwind-protect, multiple-value handling)
-- [`genera-original/sys.sct/i-compiler/i-back-end.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/i-back-end.lisp) (compiler calling sequences, frame layout, and entry protocols)
+- [`genera-original/sys.sct/i-sys/sysdef.lisp`](../genera-original/sys.sct/i-sys/sysdef.lisp) (stack frame descriptors, control register fields, catch blocks, stack groups)
+- [`genera-original/sys.sct/sys/istack.lisp`](../genera-original/sys.sct/sys/istack.lisp) (stack frame manipulation, unwind-protect, multiple-value handling)
+- [`genera-original/sys.sct/i-compiler/i-back-end.lisp`](../genera-original/sys.sct/i-compiler/i-back-end.lisp) (compiler calling sequences, frame layout, and entry protocols)
 
 ---
 

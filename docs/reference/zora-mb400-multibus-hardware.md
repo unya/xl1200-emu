@@ -15,7 +15,7 @@ Unlike the monolithic standalone motherboard of the **Merlin** family (powering 
 The Genera 8.3 codebase (`genera-original/sys.sct/`) provides definitive ground truth for the Zora / MB400 hardware identity and memory mapping:
 
 ### 2.1 Multibus II Address Space & Error Handling
-In [`debugger/itrap-dispatch.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/debugger/itrap-dispatch.lisp#L465-L477), the low-level interrupt/trap dispatch specifically handles memory bus faults on Zora:
+In [`debugger/itrap-dispatch.lisp`](../../genera-original/sys.sct/debugger/itrap-dispatch.lisp#L465-L477), the low-level interrupt/trap dispatch specifically handles memory bus faults on Zora:
 
 ```lisp
 ;	(zora
@@ -38,7 +38,7 @@ Key technical characteristics revealed:
 - **Physical Address Conversion**: `get-mbii-address-from-physical-address` maps Ivory physical addresses into Multibus II memory space addresses.
 
 ### 2.2 Machine Model Identification
-In [`i-sys/configuration.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/configuration.lisp#L400-L436), `si:machine-model` explicitly equates the `Zora` architecture to `:|MB400|`:
+In [`i-sys/configuration.lisp`](../../genera-original/sys.sct/i-sys/configuration.lisp#L400-L436), `si:machine-model` explicitly equates the `Zora` architecture to `:|MB400|`:
 
 ```lisp
 (defun si:machine-model ()
@@ -61,7 +61,7 @@ In [`i-sys/configuration.lisp`](file:///home/pl/projects/ivory/genera-original/s
 ```
 
 ### 2.3 Board Discovery
-In [`i-sys/configuration.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/configuration.lisp#L386-L394), Zora shares board discovery with the Merlin substrate:
+In [`i-sys/configuration.lisp`](../../genera-original/sys.sct/i-sys/configuration.lisp#L386-L394), Zora shares board discovery with the Merlin substrate:
 ```lisp
 (system-case
   ((Merlin Zora)

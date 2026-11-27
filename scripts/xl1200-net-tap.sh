@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Manage a persistent Linux TAP device + optional IPv4 NAT masquerade for
 # Layer-2 Ethernet / Chaosnet / TCP-IP with ivory-xl1200 --eth-tap.
 

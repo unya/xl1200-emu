@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * test_snapshot_reload.c — End-to-End Tests for COW Checkpoints, Input Log Replay,
  *                          Watchpoints, Sparse .snap Files, and Core Hot-Reload
  *
@@ -10,6 +12,7 @@
 #include "emu_io.h"
 #include "ivory_core_api.h"
 #include "ivory_snapshot.h"
+#include "test_rom_fixture.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -938,31 +941,16 @@ static uint64_t hash_vram_fnv1a(const IvoryMem *mem) {
     return h;
 }
 
-static const char *resolve_fep330_rom_path(void) {
-    static const char *const candidates[] = {
-        "ivory-fep-roms/fep330/rom.dump",
-        "../ivory-fep-roms/fep330/rom.dump",
-        "../../ivory-fep-roms/fep330/rom.dump"
-    };
-    for (size_t i = 0U; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        FILE *fp = fopen(candidates[i], "rb");
-        if (fp) {
-            fclose(fp);
-            return candidates[i];
-        }
-    }
-    return NULL;
-}
-
 static void test_zen4_asm_10m_lockstep_and_reload(const char *so_path) {
-    const char *rom_path = resolve_fep330_rom_path();
-    if (!rom_path) {
-        printf("SKIP: test_zen4_asm_10m_lockstep_and_reload (fep330/rom.dump not found)\n");
+    char rom_lo[512];
+    char rom_hi[512];
+    if (!test_find_fep330_rom(rom_lo, sizeof(rom_lo), rom_hi, sizeof(rom_hi))) {
+        TEST_SKIP_NO_ROM("test_zen4_asm_10m_lockstep_and_reload");
         return;
     }
 
     IfepImage rom_img;
-    assert(ifep_load_file(rom_path, &rom_img) == IVORY_OK);
+    assert(ifep_load_rom_files(rom_lo, rom_hi[0] != '\0' ? rom_hi : NULL, &rom_img) == IVORY_OK);
 
     const char *orig_env = getenv("IVORY_ACCEL");
     char saved_env[64];

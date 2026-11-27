@@ -1,3 +1,4 @@
+;;; SPDX-License-Identifier: MIT
 (in-package :cl-user)
 
 (defun decode-words (filename)

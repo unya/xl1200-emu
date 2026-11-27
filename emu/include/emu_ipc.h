@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * emu_ipc.h — Portable Non-Blocking Local IPC & Dual-Stack TCP Byte Streams
  *
  * Shared by debug_ctl.c and serial_host.c. Uses fixed-width opaque intptr_t

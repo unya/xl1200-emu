@@ -115,7 +115,7 @@ When ASCII text streams (such as console output) or raw network packets are tran
 
 For full register maps, bitfield definitions, and hardware interface diagrams for specific platforms, consult the dedicated reference documents:
 
-- [XL1200 Hardware Memory Map](file:///home/pl/projects/ivory/docs/reference/xl1200-hardware-memory-map.md)
-- [UX1200 Hardware Memory Map](file:///home/pl/projects/ivory/docs/reference/ux1200-hardware-memory-map.md)
-- [NXP1000 (Domino) Hardware Memory Map](file:///home/pl/projects/ivory/docs/reference/nxp1000-domino-hardware-memory-map.md)
-- [MacIvory Hardware Memory Map](file:///home/pl/projects/ivory/docs/reference/macivory-hardware-memory-map.md)
+- [XL1200 Hardware Memory Map](reference/xl1200-hardware-memory-map.md)
+- [UX1200 Hardware Memory Map](reference/ux1200-hardware-memory-map.md)
+- [NXP1000 (Domino) Hardware Memory Map](reference/nxp1000-domino-hardware-memory-map.md)
+- [MacIvory Hardware Memory Map](reference/macivory-hardware-memory-map.md)

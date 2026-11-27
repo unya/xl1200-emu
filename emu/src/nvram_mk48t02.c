@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * nvram_mk48t02.c — Mostek MK48T02 2KB NVRAM & BCD Time-of-Day Clock
  *
  * Clean-room implementation derived from:

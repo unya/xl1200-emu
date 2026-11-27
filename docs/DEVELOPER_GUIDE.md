@@ -3,7 +3,11 @@
 > **Notice for Future AI Agents & Developers**:  
 > Read this document first before inspecting or modifying code. It contains the authoritative low-level architectural invariants, hardware quirks, instruction dispatch rules, memory maps, and life-support protocols discovered across the codebase and official Symbolics documentation. Adhering to this guide prevents rediscovering solved problems or introducing subtle regressions.
 > 
-> Also consult [`.agents/ATTEMPT_HISTORY.md`](file:///home/pl/projects/ivory/.agents/ATTEMPT_HISTORY.md) for the master chronicle of all past multi-agent campaigns, gate verification logs, architectural discoveries, and the catalog of negative results and dead ends to avoid.
+> **Current implementation**: the clean-room C11 emulator in [`emu/`](../emu/) (`ivory-xl1200`). The earlier Rust prototype (`crates/`, `xl1200-emu`, `ivory-disasm`, `ivory-tape`) has been removed; sections that describe it are kept as historical/protocol notes and are marked as such.
+>
+> **Local-only material**: `genera-original/`, `og2/`, `linux-vlm/`, `I_Machine/`, `bitsavers/`, `macivory/`, `ivory-fep-roms/` and `docs/reference/{macivory,extracted}/` are git-ignored and not part of the repository. Fetch the public ones with `scripts/fetch-assets.sh` / `scripts/fetch-linux-vlm.sh`; ROMs and Genera media are user-supplied.
+>
+> Also consult [`.agents/ATTEMPT_HISTORY.md`](../.agents/ATTEMPT_HISTORY.md) for the master chronicle of all past multi-agent campaigns, gate verification logs, architectural discoveries, and the catalog of negative results and dead ends to avoid.
 
 ---
 
@@ -41,12 +45,13 @@ graph TD
 ```
 
 ### The Two Execution Modes
-1. **Physical XL1200 Standalone Hardware Mode (`--model xl1200`)**:
+1. **Physical XL1200 Standalone Hardware Mode** (implemented by `emu/` / `ivory-xl1200`):
    - Models the standalone Symbolics XL1200 workstation.
-   - Loads the physical dual-EPROM FEP 3.30 boot image (`ivory-fep-roms/fep330/rom.dump`, 128 KiB).
+   - Loads the user-supplied dual-EPROM FEP 3.30 Boot PROM: either the two raw chip dumps `115988-e.bin` (low) + `115989-e.bin` (high) via `--rom … --rom-hi …` (or config `:rom '("115988-e.bin" "115989-e.bin")`), or the combined 128 KiB `rom.dump` (the two chips concatenated).
+   - The GUI starts **powered off**; the PROM is loaded on **Power On** (Machine Setup → Save & Power On, `--autostart`, or `:autostart #t`). Headless/puppet/script runs power on immediately.
    - Bootstraps from hardware reset vector `0o777400100`.
    - Relies on physical disk controllers (Western Digital WD33C93 SCSI, Merlin ESDI) and hardware framebuffers (Merlin/Photon).
-2. **Coprocessor Life-Support Mode (`--model macivory` or `--model ux1200`)**:
+2. **Coprocessor Life-Support Mode** (*historical: implemented only in the removed Rust prototype; `emu/` does not model it*):
    - Models embedded Ivory coprocessor cards:
      - **MacIvory** (Model 1/2/3, NuBus card inside an Apple Macintosh): `SystemTypeMacIvory3` (`0o1014`), Mac HFS colon (`:`) path syntax.
      - **UX1200 / Solstice** (VMEbus card inside a Sun-3/Sun-4 running SunOS): `SystemTypeUX1200S` (`0o1012`), Unix POSIX slash (`/`) path syntax.
@@ -92,7 +97,7 @@ Field:       Data<31:24>     Data<23:16>     Tag & CDR      Data<15:8>      Data
 - **Middle Byte (+2)**: Contains CDR in bits `<7:6>` and DTP in bits `<5:0>`.
 - **Payload Bytes (+0, +1, +3, +4)**: Reconstructed as `(b0 << 24) | (b1 << 16) | (b3 << 8) | b4`.
 - **EPROM Pairing**: Chip `115988` (lower 64 KiB) and chip `115989` (upper 64 KiB) concatenate into a single 128 KiB address space (`131072 / 5 = 26,214` words).
-- **Pitfall**: Running standard Unix `strings` on raw EPROM dumps fails because Byte 2 (Tag) interrupts every two ASCII characters. Always use `ivory-disasm --strings <file>` which extracts clean 32-bit payloads.
+- **Pitfall**: Running standard Unix `strings` on raw EPROM dumps fails because Byte 2 (Tag) interrupts every two ASCII characters. Use a word-aware extractor that decodes the 5-byte packing first (the former `ivory-disasm --strings` did this; the ImHex pattern `ivory.hexpat` / GNU Poke `ivory.pk` in the repo root decode words too).
 
 ### 2.3 Instruction Stream Decoding: Packed Halfwords vs Fullwords
 The instruction stream contains two completely different word categories based on the tag:
@@ -116,7 +121,7 @@ Tag < 0o50:       INLINE LITERAL / CONSTANT (pushed directly to stack TOS)
    - **CRITICAL WARNING**: Never attempt to decode words with tag `< 0o60` as halfwords! Doing so interprets constant payloads as garbage opcodes and crashes the CPU.
 
 ### 2.4 Instruction Sequencing & `CdrCode::Jump`
-In Symbolics Ivory instruction streams (see [`genera-original/sys.sct/i-compiler/disassemble.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/disassemble.lisp) and [`genera-original/sys.sct/i-sys/sysdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdef.lisp)):
+In Symbolics Ivory instruction streams (see [`genera-original/sys.sct/i-compiler/disassemble.lisp`](../genera-original/sys.sct/i-compiler/disassemble.lisp) and [`genera-original/sys.sct/i-sys/sysdef.lisp`](../genera-original/sys.sct/i-sys/sysdef.lisp)):
 - When an instruction word has **`CdrCode::Jump` (`3` / `11_2`)**, the word contains **only a single Even halfword**.
 - After executing the Even instruction, sequential execution advances directly to `PC.address + 1` in `Phase::Even`, completely skipping the Odd halfword.
 - The Odd halfword position in `CdrCode::Jump` words is padding or function metadata. Attempting to execute it causes illegal instruction faults.
@@ -145,22 +150,20 @@ In `Device-PROM` and `IFEP-Kernel`:
 - Pointers to Boot ROM routines use high bits `0x00F8` (e.g. `0x00F8754B`) or `0x0500` (e.g. `0x0500B037`).
 - The lower 19 bits (`& 0x7FFFF`) specify the word offset relative to `BOOT_ROM_START` (`0o777400000`).
 - The CPU helper `resolve_target_address` maps these virtual addresses to bus addresses:
-  ```rust
-  let raw = addr.as_u32();
-  if (raw >> 24) == 0x00 && ((raw >> 16) & 0xFF) == 0xF8 {
-      Address::BOOT_ROM_START + (raw & 0x7FFFF)
-  } else if (raw >> 24) == 0x05 && ((raw >> 16) & 0xFF) == 0x00 {
-      Address::BOOT_ROM_START + (raw & 0x7FFFF)
-  } else {
-      addr
-  }
+  ```c
+  uint32_t raw = addr;
+  if ((raw >> 24) == 0x00 && ((raw >> 16) & 0xFF) == 0xF8)
+      return BOOT_ROM_START + (raw & 0x7FFFF);
+  if ((raw >> 24) == 0x05 && ((raw >> 16) & 0xFF) == 0x00)
+      return BOOT_ROM_START + (raw & 0x7FFFF);
+  return addr;
   ```
 
 ---
 
 ## 3. Ivory Hardware Platforms & Motherboard Architecture
 
-Canonical Genera 8.3 sources ([`genera-original/sys.sct/i-sys/configuration.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/configuration.lisp) and [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/io-register-definitions.lisp)) categorize machines into distinct physical hardware families:
+Canonical Genera 8.3 sources ([`genera-original/sys.sct/i-sys/configuration.lisp`](../genera-original/sys.sct/i-sys/configuration.lisp) and [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](../genera-original/sys.sct/i-sys/io-register-definitions.lisp)) categorize machines into distinct physical hardware families:
 
 | Platform Family | Target Models | Architectural Characteristics & Peripherals |
 |---|---|---|
@@ -200,7 +203,7 @@ Upon hardware reset:
 3. Word `0o777400100` stores a `DTP-COMPILED-FUNCTION` pointing to the entry routine (offset `0x2b62` in FEP 3.30).
 
 ### 4.3 Physical RAM Sizing: Active 8MW Configuration & Expansion Roadmap
-`xl1200-emu` implements an active **8 MegaWord (8MW)** physical RAM configuration (`MemoryConfig::Ram8Mw`):
+`emu/` defaults to an **8 MegaWord (8MW)** physical RAM configuration (`--ram-mw 8`, config `:ram-mw 8`):
 - **Active Range**: `0x0000_0000` .. `0x007F_FFFF` (`0o000000000` .. `0o0037777777`, 8,388,608 words = 128 quanta = 32,768 pages).
 - **Host Footprint**: 64 MiB host memory / 40 MiB raw tagged data.
 - **Hardware Boundary**: Accurately models physical XL1200 / Merlin hardware and MacIvory Model 3 (`MacIvoryModel3MaxMemory = 0x00800000L`), terminating contiguous RAM cleanly before the video framebuffer and motherboard I/O registers at `0x0088_0000` (`0o0042000000`).
@@ -209,26 +212,19 @@ Upon hardware reset:
   - **`Ram127Mw` (127 MegaWords)**: Maximum contiguous memory within the 27-bit VMA=PMA window (Zone 31), leaving safe headroom below Boot ROM (`0o777400000`) and high I-Bus registers (`0o777600000`).
   - **`Ram256Mw` (256 MegaWords)**: Full 28-bit physical bus capacity. Addresses $\ge 128\text{ MW}$ are mapped through **Page Hash Table (PHT) demand paging** in Zones 1..30.
 
-#### Chunked Physical Memory Architecture & 1GB Host Test Constraint
-To prevent host out-of-memory errors (`earlyoom`) during multi-threaded test execution, `PhysicalMemory` in `crates/xl1200-emu/src/bus.rs` avoids allocating an eager flat vector for the full address space:
-- **Chunked On-Demand Allocation**: Memory is divided into 64 KWord chunks (65,536 words = 512 KiB per chunk) indexed by a 4,096-entry root pointer directory (32 KiB initial host footprint). Chunks are dynamically allocated only when touched.
-- **Strict 8MW Ceiling**: Allocation is capped at 128 chunks (8,388,608 words = 64 MiB total RAM). Access beyond the 8MW boundary cleanly halts without overflowing host RAM.
-- **Fast Reset / Clear**: `PhysicalMemory::clear()` drops allocated chunks in $O(N)$ active chunks rather than memset-zeroing hundreds of megabytes.
-- **Host Test Memory Limit (1GB)**: Tests must execute strictly within 1GB host address space. Use `./scripts/test_1gb.sh` (or `cargo test-1gb`), which precompiles the test binaries and executes them under `prlimit --as=1GB` with `RUST_TEST_THREADS=4`.
-
 ### 4.4 Hardware Memory Maps & Peripheral Specifications
 For complete hardware register maps, memory spaces, interrupt bitfields, and I/O buffer partitions, consult the dedicated hardware specifications:
-- **Master Architecture & Cross-Platform Comparison**: [`docs/memory-maps-and-io-spaces.md`](file:///home/pl/projects/ivory/docs/memory-maps-and-io-spaces.md)
-- **XL1200 Standalone Workstation**: [`docs/reference/xl1200-hardware-memory-map.md`](file:///home/pl/projects/ivory/docs/reference/xl1200-hardware-memory-map.md)
-- **UX1200 Sun VMEbus Coprocessor**: [`docs/reference/ux1200-hardware-memory-map.md`](file:///home/pl/projects/ivory/docs/reference/ux1200-hardware-memory-map.md)
-- **NXP1000 Domino ("Minima") Server**: [`docs/reference/nxp1000-domino-hardware-memory-map.md`](file:///home/pl/projects/ivory/docs/reference/nxp1000-domino-hardware-memory-map.md)
-- **MacIvory NuBus Coprocessor**: [`docs/reference/macivory-hardware-memory-map.md`](file:///home/pl/projects/ivory/docs/reference/macivory-hardware-memory-map.md)
+- **Master Architecture & Cross-Platform Comparison**: [`docs/memory-maps-and-io-spaces.md`](memory-maps-and-io-spaces.md)
+- **XL1200 Standalone Workstation**: [`docs/reference/xl1200-hardware-memory-map.md`](reference/xl1200-hardware-memory-map.md)
+- **UX1200 Sun VMEbus Coprocessor**: [`docs/reference/ux1200-hardware-memory-map.md`](reference/ux1200-hardware-memory-map.md)
+- **NXP1000 Domino ("Minima") Server**: [`docs/reference/nxp1000-domino-hardware-memory-map.md`](reference/nxp1000-domino-hardware-memory-map.md)
+- **MacIvory NuBus Coprocessor**: [`docs/reference/macivory-hardware-memory-map.md`](reference/macivory-hardware-memory-map.md)
 
 ---
 
 ## 5. Life-Support Subsystem & Personalities
 
-Located in [`crates/xl1200-emu/src/life_support/`](file:///home/pl/projects/ivory/crates/xl1200-emu/src/life_support/).
+*Historical/protocol reference.* This channel model was implemented in the removed Rust prototype; the C11 `emu/` emulates the standalone XL1200 and does not implement coprocessor life support. The protocol description is kept for reference.
 
 ### 5.1 Communication Areas & Personalities
 - **`EmbCommArea`**: Located at `0o001011000` with magic header `'DBME'` (`0x454D4244`).
@@ -252,10 +248,9 @@ All channel communication uses shared circular FIFOs in guest memory:
 - Header contains: `put_index`, `take_index`, `size`, and signal notification flags.
 - Reading/writing uses 32-bit modulo arithmetic wrapping at queue boundaries.
 
-### 5.4 GUI & Display Subsystem
-- **Cold Load Console (SDL3)**: Located in `crates/xl1200-emu/src/gui/`. Renders an 80x24 monospace text grid, custom 8x16 font scaled to 12x24 pixels, and real-time 8-indicator Run Lights (`RUN`, `IDLE`, `TRAP`, `PAGE`, `GC`, `DISK`, `NET`, `FEP`).
-- **Automated Xephyr Server**: Invoked with `--xephyr :N` to spawn an isolated nested X11 server for protocol tunneling without desktop interference.
-- **Headless Mode**: Use `--no-gui` for fast CLI stepping, unit tests, and headless CI runs.
+### 5.4 GUI & Display Subsystem (`emu/`)
+- **SDL3 console + microui workbench** (`emu/src/sdl_console.c`, `emu/src/ui_workbench.c`): 1152×896 monochrome VRAM (trimmed 1084×812 by default), XL1200 LED status strip, menubar with **Power On** / Pause / Resume, Machine Setup dialog (Firmware & Memory tab with Boot PROM low/high fields), s7 actions menu.
+- **Headless Mode**: `--headless` for CI, `--puppet` / `--script` automation, and the debug IPC socket (`scripts/xl1200-ctl.sh`).
 
 ---
 
@@ -263,46 +258,22 @@ All channel communication uses shared circular FIFOs in guest memory:
 
 ```text
 ivory/
-├── crates/
-│   ├── ivory-core/           # Low-level primitives, types, and instruction decoder
-│   │   ├── src/address.rs    # 32-bit physical/virtual Address with octal formatting
-│   │   ├── src/cpu.rs        # CpuState, Pc (address + phase), Phase (Even/Odd)
-│   │   ├── src/instruction.rs# 18-bit HalfwordInstruction, AddressingMode, op::* constants
-│   │   └── src/types.rs      # 40-bit Word, DataType (DTP tags), CdrCode
-│   │
-│   ├── ivory-rom/            # EPROM binary unpacking and Motorola S-record loaders
-│   │   ├── src/image.rs      # RomImage parser handling 5-byte physical packing
-│   │   └── src/srec.rs       # S-Record parser
-│   │
-│   ├── ivory-disasm/         # Ivory macroinstruction disassembler & ROM auditor
-│   │   ├── src/disasm.rs     # 256 instruction mnemonics, operand decoding, string search
-│   │   └── src/main.rs       # CLI: --rom, --search, --strings, --diff-drivers
-│   │
-│   └── xl1200-emu/           # Hardware Ivory & Coprocessor Emulator
-│       ├── src/bus.rs        # SystemBus: wired memory, RAM override, PHT translation
-│       ├── src/cpu.rs        # IvoryCpu: pipeline, ALU, fullword & halfword execution
-│       ├── src/debugger.rs   # Interactive REPL debugger (rustyline)
-│       ├── src/gui/          # SDL3 GUI: font, 80x24 terminal grid, Run Lights
-│       ├── src/life_support/ # Coprocessor life-support channels (ColdLoad, X11, Disk, etc.)
-│       ├── src/pht.rs        # Page Hash Table: 26-bit hashbox and 17x+1 rehash
-│       ├── src/registers.rs  # 80+ internal hardware registers (SP, FP, LP, BARs, Control)
-│       ├── src/snapshot.rs   # JSON state save & restore engine
-│       ├── src/trace.rs      # ExecutionTracer for cycle-by-cycle instruction logs
-│       └── src/main.rs       # CLI entry point: --model, -s, -t, -i, --gui, --xephyr
-│
-├── docs/                     # In-depth architectural specifications
-│   ├── internal-registers.md # Detailed 80+ register table and bitfield specifications
-│   ├── paging-system.md      # PHT algorithms, hashbox bit-shuffle, memory zones
-│   ├── instruction-set-lexicon.md # Exhaustive opcode reference and stack effects
-│   ├── traps-and-exceptions.md    # 512-entry trap vector and pre/post-trap mechanics
-│   ├── function-calling-and-stacks.md # 4-stack model, call frames, shallow binding
-│   ├── fep-netboot-analysis.md    # Two-stage FEP analysis and netboot investigation
-│   ├── genera-distribution-media.md # Genera CD-ROMs, 1280-byte sectors, mirror catalog
-│   └── macivory-vs-xl1200-fep.md  # PROM vs Kernel diffs and driver Flavor hierarchies
-│
-├── I_Machine/                # Authoritative Symbolics Internal Engineering PDFs
-├── genera-original/          # Canonical Genera 8.3 distribution (sys.sct, worlds, ifep, sun-ux-support)
-└── macivory/                 # MacIvory Virginal 9GB disk image (MacIvory_Virginal_9GB.img)
+├── emu/                         # Clean-room C11 XL1200 emulator
+│   ├── src/cpu*.c, isa_*.c      # Ivory core: decode, dispatch, ALU, call/stack, Lisp & system ops (libivory_core.so)
+│   ├── src/mem.c                # Physical memory, Zone 31 / Boot PROM windows
+│   ├── src/loader.c             # IFEP prom image loader (combined image or two chip dumps)
+│   ├── src/merlin.c, console_hw.c, scsi_wd33c93.c, eth_82586.c, nvram_mk48t02.c, serial_host.c
+│   │                            # Merlin board and peripherals
+│   ├── src/main.c               # ivory-xl1200 host shell: CLI, power state, hot-reload of libivory_core.so
+│   ├── src/sdl_console.c, ui_workbench.c, emu_script.c   # SDL3 GUI, microui workbench, s7 config/scripting
+│   ├── src/debug_ctl.c, emu_ipc.c, snapshot.c            # Debug IPC, snapshots/checkpoints
+│   ├── src/fep_convert.c        # ivory-fep-convert: FEPFS / blank disk / tape image tools
+│   ├── include/                 # Public headers, core API table
+│   ├── tests/                   # Unit tests (exit 77 = SKIP without ROM) + puppet E2E suite
+│   └── vendor/                  # microui (MIT), s7 Scheme (0BSD)
+├── docs/                        # In-depth architectural specifications
+├── scripts/                     # fetch-assets.sh, assets.tsv, fetch-linux-vlm.sh, run/ctl/disk helpers
+└── (local-only, git-ignored)    # I_Machine/, bitsavers/, genera-original/, og2/, macivory/, linux-vlm/, ivory-fep-roms/
 ```
 
 ---
@@ -310,10 +281,12 @@ ivory/
 ## 7. Tooling & Development Workflow
 
 ### 7.1 Environment & Nix DevShell
-All Rust tooling must be executed inside the Nix development environment:
+Build and test the emulator inside the Nix development environment:
 ```bash
-nix develop --command cargo build --workspace
-nix develop --command cargo test
+nix develop --command make -C emu -j all
+nix develop --command make -C emu test        # ROM-dependent tests SKIP (exit 77) without a ROM
+nix develop --command make -C emu test-e2e
+nix build .#default
 ```
 
 ### 7.2 Version Control (Jujutsu / `jj`)
@@ -325,38 +298,36 @@ nix develop --command cargo test
 ### 7.3 Emulator CLI Quickstart Reference
 
 ```bash
-# 1. Run all unit tests
-nix develop --command cargo test
+# 1. Build and run unit tests
+nix develop --command make -C emu -j all test
 
-# 2. Batch step MacIvory mode (130 cycles, execution trace, headless)
-nix develop --command cargo run --bin xl1200-emu -- --macivory -s 130 -t --no-gui
+# 2. GUI (starts powered off; Machine Setup -> Save & Power On)
+./emu/build/ivory-xl1200 --config emu/xl1200.scm
 
-# 3. Interactive REPL debugger
-nix develop --command cargo run --bin xl1200-emu -- --macivory -i
+# 3. GUI, power on immediately with the two Boot PROM chips
+./emu/build/ivory-xl1200 --rom ivory-fep-roms/fep330/115988-e.bin --rom-hi ivory-fep-roms/fep330/115989-e.bin --autostart
 
-# 4. SDL3 Graphical Cold Load Console with Run Lights
-nix develop --command cargo run --bin xl1200-emu -- --macivory -s 130 --gui
+# 4. Headless bounded run with trace
+./emu/build/ivory-xl1200 --headless --rom ivory-fep-roms/fep330/rom.dump --steps 200000 --trace
 
-# 5. UX1200 Solstice mode with automated nested Xephyr server on :2
-nix develop --command cargo run --bin xl1200-emu -- --ux1200 --xephyr :2 -s 50 --no-gui
+# 5. Inspect a running instance read-only via debug IPC
+./scripts/xl1200-ctl.sh status
 
-# 6. Disassemble Boot ROM from reset vector
-nix develop --command cargo run --bin ivory-disasm -- --rom ivory-fep-roms/fep330/rom.dump -a 0o777400100 -n 32
+# 6. FEP disk image tools
+./emu/build/ivory-fep-convert --info disks/genera83.raw
 
-# 7. Extract clean strings from Boot ROM (skipping tag bytes)
-nix develop --command cargo run --bin ivory-disasm -- --rom ivory-fep-roms/fep330/rom.dump --strings
+# 7. Fetch / verify reference material
+scripts/fetch-assets.sh --check
 
-# 8. Save state snapshot on exit and resume later
-nix develop --command cargo run --bin xl1200-emu -- --macivory -s 100 --save-on-exit state.json --no-gui
-nix develop --command cargo run --bin xl1200-emu -- --macivory --restore state.json -s 50 -t --no-gui
-
-# 9. Host Common Lisp environment (SBCL 2.6.7) for Lisp code evaluation & macro analysis
+# 8. Host Common Lisp environment (SBCL) for Lisp code evaluation & macro analysis
 sbcl --noinform --eval '(format t "SBCL ~A ready~%" (lisp-implementation-version))' --quit
 ```
 
 ---
 
-## 8. Symbolics Distribution Tape Architecture (`ivory-tape`)
+## 8. Symbolics Distribution Tape Architecture
+
+*Format notes from the removed Rust `ivory-tape` tool (module names below refer to that tool).*
 
 Distribution tapes in Genera (such as distribution tape reels and `.TAPE` archive image files) use the **Embedded Length Stream** protocol designed to package multi-file distributions with full file system attributes, metadata, and optional LZW compression across tape reels.
 
@@ -394,50 +365,36 @@ Compressed files begin with a 30-byte preamble:
   - When next code reaches `1 << nbits`, code size increases by 1 bit. Remaining codes in the current 8-code block are discarded to match the Unix `compress` / Symbolics buffer flush behavior.
   - Genera control characters in `CHARACTER` files are translated: `0x8D` (Return) -> `0x0A` (`\n`), `0x89` (Tab) -> `0x09` (`\t`), `0x8C` (Page) -> `0x0C` (`\f`).
 
-### 8.4 `ivory-tape` CLI Commands
-```bash
-# Display tape archive info and TOC banner
-nix develop --command cargo run --bin ivory-tape -- info <path/to/archive.tape>
-
-# List files with detailed metadata
-nix develop --command cargo run --bin ivory-tape -- list -l --filter "*MAILER*" <path/to/archive.tape>
-
-# Extract files matching Genera SCT directory structure
-nix develop --command cargo run --bin ivory-tape -- extract <path/to/archive.tape> -o ./extracted
-
-# Dump a single file to stdout
-nix develop --command cargo run --bin ivory-tape -- cat <path/to/archive.tape> "SYS:SITE;NOTICE.TEXT"
-```
-
-### 8.5 Canonical Genera 8.3 Release Sources (`genera-original/sys.sct`)
+### 8.4 Canonical Genera 8.3 Release Sources (`genera-original/sys.sct`, local-only)
 The complete, authentic Genera 8.3 system source tree (71 subsystems including `i-compiler`, `i-sys`, `compiler`, `clim`, `clos`, `mailer`, `network`, `debugger`, `storage`, `sys`, `sys2`, `embedding`, `ifep`, etc.) is available directly in the repository at:
-[`genera-original/sys.sct/`](file:///home/pl/projects/ivory/genera-original/sys.sct/)
+[`genera-original/sys.sct/`](../genera-original/sys.sct)
 
 #### Primary Subsystems & Architecture Mapping:
 
 | # | Subsystem Directory | Domain & Key Responsibilities | Key Canonical Files |
 |---|---|---|---|
-| 1 | [`compiler/`](file:///home/pl/projects/ivory/genera-original/sys.sct/compiler/) & [`i-compiler/`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/) | **Compiler & Instruction Decoding**: High-level Lisp compiler frontend (`compiler/`) and dedicated Ivory architecture code generator/disassembler (`i-compiler/`). | [`disassemble.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/disassemble.lisp), [`i-back-end.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/i-back-end.lisp), [`i-instruction-set.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/i-instruction-set.lisp) |
-| 2 | [`i-sys/`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/) | **Hardware & Virtual Ivory Substrate**: Low-level Ivory processor definitions, opcode declarations, registers, interrupts, motherboard drivers, and wired console. | [`opdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/opdef.lisp), [`sysdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdef.lisp), [`sysdf1.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdf1.lisp), [`io-register-definitions.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/io-register-definitions.lisp), [`configuration.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/configuration.lisp), [`interrupts.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/interrupts.lisp) |
-| 3 | [`sys/`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/) & [`sys2/`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/) | **General System Substrate**: Cold-load sequencing, command processor loop, memory allocation, arithmetic primitives (bignums, complex, double floats), and character sets. | [`cold-load.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/cold-load.lisp), [`cold-load-stream.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/cold-load-stream.lisp), [`istack.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/istack.lisp), [`i-allocate.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/i-allocate.lisp), [`bignum.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/bignum.lisp), [`memory-cold.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/memory-cold.lisp) |
-| 4 | [`embedding/`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/) | **Coprocessor Life Support & Host Integration**: Embedded life-support protocol (`embCommunicationArea`), ring queues, buffers, and host-specific drivers for MacIvory and UX1200/Solstice. | [`emb-buffer.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/emb-buffer.lisp), [`emb-queue.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/emb-queue.lisp), [`embedding-support.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/embedding-support.lisp) |
-| 5 | [`network/`](file:///home/pl/projects/ivory/genera-original/sys.sct/network/) | **Networking Substrate & Drivers**: Network protocols (Chaosnet, TCP/IP, DNA/DECnet) and low-level hardware interface drivers (emb network channel, Ethernet controllers). | [`chaos-ncp.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/network/chaos-ncp.lisp), [`chaos-defs.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/network/chaos-defs.lisp), [`distribution.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/network/distribution.lisp) |
-| 6 | [`debugger/`](file:///home/pl/projects/ivory/genera-original/sys.sct/debugger/) | **Genera Debugger**: Interactive debugger UI, condition system, automatic bug reporter, frame analyzer, and call stack backtrace formatting. | `debugger.lisp`, `display-debugger.lisp`, `commands.lisp`, `condition.lisp`, `analyze.lisp` |
-| 7 | [`window/`](file:///home/pl/projects/ivory/genera-original/sys.sct/window/) | **Window System & Graphics Substrate**: Base window classes, stream presentation graphics, bitmap screens, color map management, blinkers, dimmer, and mouse cursor handling. | `baswin.lisp`, `basstr.lisp`, `bitmap-screen.lisp`, `blinkers.lisp`, `colors.lisp`, `dimmer.lisp` |
-| 8 | [`gc/`](file:///home/pl/projects/ivory/genera-original/sys.sct/gc/) | **Garbage Collector Substrate**: Ivory Ephemeral Garbage Collector (IGC), full/in-place garbage collection, cold memory reorganization, and area/region allocation. | `igc.lisp`, `igc-cold.lisp`, `full-gc.lisp`, `gc-defs.lisp`, `reorder-memory.lisp` |
-| 9 | [`storage/`](file:///home/pl/projects/ivory/genera-original/sys.sct/storage/) | **Storage Subsystem (Memory & Disk)**: Virtual memory management (quantum mapping, area descriptions, page tables, page faults, stack wiring) and disk architecture (geometry, disk drivers, partition tables, pack labels). | `storage.lisp`, `i-storage-defs.lisp`, `stack-wiring.lisp`, `disk-definitions.lisp`, `disk-driver.lisp`, `merlin-esdi-disk-driver.lisp` |
-| 10| [`ifep/`](file:///home/pl/projects/ivory/genera-original/sys.sct/ifep/) | **Front End Processor Kernel & Overlays**: Canonical compiled FEP kernel and modular `.flod` subsystem overlays. | `i328-kernel.fep`, `i325-bol.fep`, `i328-debug.flod`, `i328-disk.flod`, `i328-loaders.flod`, `i328-lisp.flod` |
+| 1 | [`compiler/`](../genera-original/sys.sct/compiler) & [`i-compiler/`](../genera-original/sys.sct/i-compiler) | **Compiler & Instruction Decoding**: High-level Lisp compiler frontend (`compiler/`) and dedicated Ivory architecture code generator/disassembler (`i-compiler/`). | [`disassemble.lisp`](../genera-original/sys.sct/i-compiler/disassemble.lisp), [`i-back-end.lisp`](../genera-original/sys.sct/i-compiler/i-back-end.lisp), [`i-instruction-set.lisp`](../genera-original/sys.sct/i-compiler/i-instruction-set.lisp) |
+| 2 | [`i-sys/`](../genera-original/sys.sct/i-sys) | **Hardware & Virtual Ivory Substrate**: Low-level Ivory processor definitions, opcode declarations, registers, interrupts, motherboard drivers, and wired console. | [`opdef.lisp`](../genera-original/sys.sct/i-sys/opdef.lisp), [`sysdef.lisp`](../genera-original/sys.sct/i-sys/sysdef.lisp), [`sysdf1.lisp`](../genera-original/sys.sct/i-sys/sysdf1.lisp), [`io-register-definitions.lisp`](../genera-original/sys.sct/i-sys/io-register-definitions.lisp), [`configuration.lisp`](../genera-original/sys.sct/i-sys/configuration.lisp), [`interrupts.lisp`](../genera-original/sys.sct/i-sys/interrupts.lisp) |
+| 3 | [`sys/`](../genera-original/sys.sct/sys) & [`sys2/`](../genera-original/sys.sct/sys2) | **General System Substrate**: Cold-load sequencing, command processor loop, memory allocation, arithmetic primitives (bignums, complex, double floats), and character sets. | [`cold-load.lisp`](../genera-original/sys.sct/sys/cold-load.lisp), [`cold-load-stream.lisp`](../genera-original/sys.sct/sys/cold-load-stream.lisp), [`istack.lisp`](../genera-original/sys.sct/sys/istack.lisp), [`i-allocate.lisp`](../genera-original/sys.sct/sys/i-allocate.lisp), [`bignum.lisp`](../genera-original/sys.sct/sys2/bignum.lisp), [`memory-cold.lisp`](../genera-original/sys.sct/sys2/memory-cold.lisp) |
+| 4 | [`embedding/`](../genera-original/sys.sct/embedding) | **Coprocessor Life Support & Host Integration**: Embedded life-support protocol (`embCommunicationArea`), ring queues, buffers, and host-specific drivers for MacIvory and UX1200/Solstice. | [`emb-buffer.lisp`](../genera-original/sys.sct/embedding/emb-buffer.lisp), [`emb-queue.lisp`](../genera-original/sys.sct/embedding/emb-queue.lisp), [`embedding-support.lisp`](../genera-original/sys.sct/embedding/embedding-support.lisp) |
+| 5 | [`network/`](../genera-original/sys.sct/network) | **Networking Substrate & Drivers**: Network protocols (Chaosnet, TCP/IP, DNA/DECnet) and low-level hardware interface drivers (emb network channel, Ethernet controllers). | [`chaos-ncp.lisp`](../genera-original/sys.sct/network/chaos-ncp.lisp), [`chaos-defs.lisp`](../genera-original/sys.sct/network/chaos-defs.lisp), [`distribution.lisp`](../genera-original/sys.sct/network/distribution.lisp) |
+| 6 | [`debugger/`](../genera-original/sys.sct/debugger) | **Genera Debugger**: Interactive debugger UI, condition system, automatic bug reporter, frame analyzer, and call stack backtrace formatting. | `debugger.lisp`, `display-debugger.lisp`, `commands.lisp`, `condition.lisp`, `analyze.lisp` |
+| 7 | [`window/`](../genera-original/sys.sct/window) | **Window System & Graphics Substrate**: Base window classes, stream presentation graphics, bitmap screens, color map management, blinkers, dimmer, and mouse cursor handling. | `baswin.lisp`, `basstr.lisp`, `bitmap-screen.lisp`, `blinkers.lisp`, `colors.lisp`, `dimmer.lisp` |
+| 8 | [`gc/`](../genera-original/sys.sct/gc) | **Garbage Collector Substrate**: Ivory Ephemeral Garbage Collector (IGC), full/in-place garbage collection, cold memory reorganization, and area/region allocation. | `igc.lisp`, `igc-cold.lisp`, `full-gc.lisp`, `gc-defs.lisp`, `reorder-memory.lisp` |
+| 9 | [`storage/`](../genera-original/sys.sct/storage) | **Storage Subsystem (Memory & Disk)**: Virtual memory management (quantum mapping, area descriptions, page tables, page faults, stack wiring) and disk architecture (geometry, disk drivers, partition tables, pack labels). | `storage.lisp`, `i-storage-defs.lisp`, `stack-wiring.lisp`, `disk-definitions.lisp`, `disk-driver.lisp`, `merlin-esdi-disk-driver.lisp` |
+| 10| [`ifep/`](../genera-original/sys.sct/ifep) | **Front End Processor Kernel & Overlays**: Canonical compiled FEP kernel and modular `.flod` subsystem overlays. | `i328-kernel.fep`, `i325-bol.fep`, `i328-debug.flod`, `i328-disk.flod`, `i328-loaders.flod`, `i328-lisp.flod` |
 
 ### 8.6 Distribution Media & Platform Integration Assets
-- **Genera 8.3 Worlds**: Located at [`genera-original/worlds/`](file:///home/pl/projects/ivory/genera-original/worlds/) (`genera_8_3.ilod`, `genera_8_3_maci_delivery.ilod`, `genera_8_3_ux_delivery.ilod`, `color_from_genera_8_3.ilod`, `netboot_core_genera_8_3.ilod`).
-- **MacIvory 9GB Virginal Disk Image**: Located at [`macivory/MacIvory_Virginal_9GB.img`](file:///home/pl/projects/ivory/macivory/MacIvory_Virginal_9GB.img) (8.5 GiB raw image with pristine FEP partition and Genera volumes).
-- **Sun UX400/UX1200 Support Software**: Located at [`genera-original/sun/sun-ux-support/`](file:///home/pl/projects/ivory/genera-original/sun/sun-ux-support/) (`src/` with C life support: `embed.c`, `embed.h`, `fepfs.c`, `genera.c`, `map.c`, `ivory_*.c`).
+- **Genera 8.3 Worlds**: Located at [`genera-original/worlds/`](../genera-original/worlds) (`genera_8_3.ilod`, `genera_8_3_maci_delivery.ilod`, `genera_8_3_ux_delivery.ilod`, `color_from_genera_8_3.ilod`, `netboot_core_genera_8_3.ilod`).
+- **MacIvory 9GB Virginal Disk Image**: Located at [`macivory/MacIvory_Virginal_9GB.img`](../macivory/MacIvory_Virginal_9GB.img) (8.5 GiB raw image with pristine FEP partition and Genera volumes).
+- **Sun UX400/UX1200 Support Software**: Located at [`genera-original/sun/sun-ux-support/`](../genera-original/sun/sun-ux-support) (`src/` with C life support: `embed.c`, `embed.h`, `fepfs.c`, `genera.c`, `map.c`, `ivory_*.c`).
 
 ---
 
 ## 9. Status & Next Milestones
 
 ### Implemented & Verified
+*Historical checklist from the Rust prototype; see `.agents/worklog/` for the current `emu/` status.*
 - [x] 40-bit tagged word operations (`Word`, `DataType`, `CdrCode`, `Address`, `Pc`).
 - [x] 5-byte physical EPROM unpacking supporting arbitrary image sizes.
 - [x] 256-entry macroinstruction disassembler with operand resolution and string search.
@@ -478,7 +435,7 @@ Platform verification encompasses:
    Platform tests and emulator runs must load and execute unmodified, genuine binary images:
    - `docs/reference/macivory/fep/Device-PROM` (17,120 words)
    - `docs/reference/macivory/fep/IFEP-Kernel` (49,019 words)
-   - `ivory-fep-roms/fep330/rom.dump` (26,214 words)
+   - `ivory-fep-roms/fep330/115988-e.bin` + `115989-e.bin`, or the combined `rom.dump` (26,214 words) — user-supplied
    - Extracted `.vlmf` or `.ilod` world images.
 2. **No Memory Trampolines or Overwriting**:
    Never overwrite authentic entry points (`0o777400100`, `0o777550473`, `KERNEL_RAM_BASE`) with synthetic code or fallback trampolines. The guest CPU must jump to the genuine entry point and execute actual guest instructions.

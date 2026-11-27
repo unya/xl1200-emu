@@ -93,21 +93,21 @@ While the physical Genera 8.3 CD-ROM is held privately, its direct architectural
 
 ### 3.2 Local Genera 8.3 System Distribution in Workspace
 The complete, canonical release tree for Genera 8.3 is available directly within this repository:
-- **Location**: [`genera-original/sys.sct/`](file:///home/pl/projects/ivory/genera-original/sys.sct/)
+- **Location**: [`genera-original/sys.sct/`](../genera-original/sys.sct)
 - **Contents**: 71 complete system subsystems (e.g. `i-compiler/`, `i-sys/`, `sys/`, `sys2/`, `storage/`, `embedding/`, `network/`, `ifep/`, `clim/`, `clos/`, `debugger/`).
 - **Purpose**: Ground truth for physical Ivory instruction semantics, internal registers, motherboard drivers, compiler backend, and life-support protocols.
 
 ### 3.3 Genera 8.3 World Images (`genera-original/worlds/`)
 The repository includes authentic compiled Genera 8.3 world images:
-- **[`genera-original/worlds/genera_8_3.ilod`](file:///home/pl/projects/ivory/genera-original/worlds/genera_8_3.ilod)** (56,834,560 bytes): Full Genera 8.3 system world image.
-- **[`genera-original/worlds/genera_8_3_maci_delivery.ilod`](file:///home/pl/projects/ivory/genera-original/worlds/genera_8_3_maci_delivery.ilod)** (23,509,760 bytes): MacIvory delivery world image.
-- **[`genera-original/worlds/genera_8_3_ux_delivery.ilod`](file:///home/pl/projects/ivory/genera-original/worlds/genera_8_3_ux_delivery.ilod)** (24,736,000 bytes): Solstice / UX400 / UX1200 delivery world image.
-- **[`genera-original/worlds/color_from_genera_8_3.ilod`](file:///home/pl/projects/ivory/genera-original/worlds/color_from_genera_8_3.ilod)** (20,928,000 bytes): Color graphics system world image.
-- **[`genera-original/worlds/netboot_core_genera_8_3.ilod`](file:///home/pl/projects/ivory/genera-original/worlds/netboot_core_genera_8_3.ilod)** (344,320 bytes): Minimal netboot core world.
+- **[`genera-original/worlds/genera_8_3.ilod`](../genera-original/worlds/genera_8_3.ilod)** (56,834,560 bytes): Full Genera 8.3 system world image.
+- **[`genera-original/worlds/genera_8_3_maci_delivery.ilod`](../genera-original/worlds/genera_8_3_maci_delivery.ilod)** (23,509,760 bytes): MacIvory delivery world image.
+- **[`genera-original/worlds/genera_8_3_ux_delivery.ilod`](../genera-original/worlds/genera_8_3_ux_delivery.ilod)** (24,736,000 bytes): Solstice / UX400 / UX1200 delivery world image.
+- **[`genera-original/worlds/color_from_genera_8_3.ilod`](../genera-original/worlds/color_from_genera_8_3.ilod)** (20,928,000 bytes): Color graphics system world image.
+- **[`genera-original/worlds/netboot_core_genera_8_3.ilod`](../genera-original/worlds/netboot_core_genera_8_3.ilod)** (344,320 bytes): Minimal netboot core world.
 - Accompanying `.load` descriptors: `genera_8_3.load` and `netboot_core_genera_8_3.load`.
 
 ### 3.4 MacIvory Virginal 9GB Disk Image
-- **Location**: [`macivory/MacIvory_Virginal_9GB.img`](file:///home/pl/projects/ivory/macivory/MacIvory_Virginal_9GB.img) (9,105,018,880 bytes / 8.5 GiB).
+- **Location**: [`macivory/MacIvory_Virginal_9GB.img`](../macivory/MacIvory_Virginal_9GB.img) (9,105,018,880 bytes / 8.5 GiB).
 - **Format**: Raw disk image containing clean, uncorrupted FEP partition, Genera 8.3 paging partitions, and file system worlds for MacIvory Model 1/2/3 systems.
 
 ### 3.5 Genera 8.3 IFEP Binaries (`genera-original/sys.sct/ifep/`)
@@ -122,10 +122,10 @@ The repository includes authentic compiled Genera 8.3 world images:
   - `i328-info.flod` (14,289 bytes): Hardware identification and environment display.
 
 ### 3.6 Sun UX400/UX1200 Support Software (`genera-original/sun/sun-ux-support/`)
-- **Unix Life Support Sources**: [`genera-original/sun/sun-ux-support/src/`](file:///home/pl/projects/ivory/genera-original/sun/sun-ux-support/src/)
+- **Unix Life Support Sources**: [`genera-original/sun/sun-ux-support/src/`](../genera-original/sun/sun-ux-support/src)
   - C sources for host life support: `embed.c`, `embed.h`, `fepfs.c`, `fepfs.h`, `genera.c`, `map.c`, `ivory_embed.c`, `ivory_disk.c`, `ivory_network.c`, `if_emb.c`, etc.
 - **Host Binaries**: Sun-3 and Sun-4 utilities for FEP file manipulation (`show-fep-directory`, `create-fep-partition`, `write-fep-file`, `read-fep-file`, `install-fep-kernel`, `ivory-life`).
-- **Font Library**: Full BDF fonts in [`genera-original/sun/sun-ux-support/fonts/`](file:///home/pl/projects/ivory/genera-original/sun/sun-ux-support/fonts/).
+- **Font Library**: Full BDF fonts in [`genera-original/sun/sun-ux-support/fonts/`](../genera-original/sun/sun-ux-support/fonts).
 
 ---
 
@@ -133,7 +133,7 @@ The repository includes authentic compiled Genera 8.3 world images:
 
 From the public Internet Archive disk image `mac-ivory-support-4-2.img` (`https://archive.org/details/mac-ivory-support-4-2.img`), we extracted the original Symbolics C source code written to boot and manage Ivory hardware:
 
-- **Location in Repo**: [`docs/reference/macivory/substrate/`](file:///home/pl/projects/ivory/docs/reference/macivory/substrate/)
+- **Location in Repo**: [`docs/reference/macivory/substrate/`](reference/macivory/substrate)
 - **Core Architecture Files**:
   - `Hardware-Init.c`: NuBus address decoding, hardware register configuration, and power-on diagnostics for Ivory models 1, 2, and 3.
   - `Ivory.c` & `Ivory.h`: Low-level processor control: reset sequencing, run/stop control, interrupt dispatch, and bus fault handling.
@@ -141,7 +141,7 @@ From the public Internet Archive disk image `mac-ivory-support-4-2.img` (`https:
   - `embed.c` & `embed.h`: The standard Symbolics Embedded Life-Support protocol (`embCommunicationArea`), defining host-to-Ivory queues.
   - `MacIvory-SCSI-Channel.c` & `MacIvory-SCSI-Manager.c`: Host-assisted SCSI channel implementation.
   - `net-init.c` & `net-life.c`: Ethernet driver and packet queue implementation.
-- **Recovered Binary FEP Images**: [`docs/reference/macivory/fep/`](file:///home/pl/projects/ivory/docs/reference/macivory/fep/)
+- **Recovered Binary FEP Images**: [`docs/reference/macivory/fep/`](reference/macivory/fep)
   - `Device-PROM` (85,602 bytes): FEP device driver overlay in 5-byte physical packing.
   - `IFEP-Kernel` (245,099 bytes): Full compiled Ivory FEP Kernel (`.flod` format).
 

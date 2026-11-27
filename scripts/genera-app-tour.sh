@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # End-to-end headless cold-boot Genera 8.3 tour with built-in Y4M video recording,
 # MP4 transcoding, PNG screenshot capture, and 1:1 absolute mouse verification.
 

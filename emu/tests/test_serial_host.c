@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * test_serial_host.c — Unit tests for Portable 2-Channel Serial Host Backends
  *                      (IPv4/IPv6 TCP listen & connect, Named Pipe / AF_UNIX,
  *                       file capture, lock-free SPSC rings, and DUSCC modem bits)

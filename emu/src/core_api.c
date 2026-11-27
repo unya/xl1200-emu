@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * core_api.c — Hot-Reloadable libivory_core.so Function-Table Export
  *
  * Exports ivory_core_get_api() returning a read-only IvoryCoreApi vtable

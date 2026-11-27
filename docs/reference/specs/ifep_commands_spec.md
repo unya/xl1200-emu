@@ -4,7 +4,7 @@
 **Author**: Specification Miner  
 **Target Architecture**: Symbolics Ivory (40-bit Tagged Architecture, MacIvory / UX1200 Coprocessor Mode)  
 **Date**: 2026-09-05  
-**Working Directory**: `/home/pl/projects/ivory/.agents/teamwork_preview_spec_miner_ifep_cmds/`
+**Working Directory**: `.agents/teamwork_preview_spec_miner_ifep_cmds/`
 
 ---
 

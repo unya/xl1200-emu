@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Interactive & one-shot live debugger/puppet client for a running ivory-xl1200 instance.
 # Connects to the AF_UNIX debug control socket (/tmp/ivory-xl1200-<pid>.sock).
 

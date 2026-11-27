@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * eth_slirp.c — Shell User-Mode TCP/IP NAT Networking via libslirp
  *
  * Keeps external libslirp/glib dependencies strictly in the emulator shell,

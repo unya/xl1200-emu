@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * emu_ipc.c — Portable Non-Blocking Local IPC & Dual-Stack TCP Byte Streams
  *
  * Clean-room C11 implementation shared by debug_ctl.c and serial_host.c:

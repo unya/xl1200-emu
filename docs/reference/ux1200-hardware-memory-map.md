@@ -3,9 +3,9 @@
 The Symbolics UX1200 (and UX400) is a **Merlin-II coprocessor board** installed into Sun-3 or Sun-4 workstations running SunOS. It couples Ivory high-performance Lisp processing with Sun workstation host resources (disks, network adapters, and X11/SunView graphics) using the **Embedding Life Support Protocol**.
 
 Ground truth sources:
-- Sun host support daemon: [`genera-original/sun/sun-ux-support/`](file:///home/pl/projects/ivory/genera-original/sun/sun-ux-support/)
-- Lisp embedding substrate: [`genera-original/sys.sct/embedding/`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/)
-- Merlin I/O register definitions: [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/io-register-definitions.lisp)
+- Sun host support daemon: [`genera-original/sun/sun-ux-support/`](../../genera-original/sun/sun-ux-support)
+- Lisp embedding substrate: [`genera-original/sys.sct/embedding/`](../../genera-original/sys.sct/embedding)
+- Merlin I/O register definitions: [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](../../genera-original/sys.sct/i-sys/io-register-definitions.lisp)
 
 ---
 

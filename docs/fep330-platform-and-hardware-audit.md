@@ -3,7 +3,7 @@
 ## 1. Executive Summary & Provenance
 
 This document records the automated and manual reverse-engineering audit of the physical Symbolics Ivory Boot EPROM dump:
-- **Source File**: [`ivory-fep-roms/fep330/rom.dump`](file:///home/pl/projects/ivory/ivory-fep-roms/fep330/rom.dump)
+- **Source File**: [`ivory-fep-roms/fep330/rom.dump`](../ivory-fep-roms/fep330/rom.dump)
 - **Total Size**: 131,072 bytes (26,214 40-bit Ivory words)
 - **EPROM Mapping**: Formed by concatenating lower 64 KiB PROM (`115988`) and upper 64 KiB PROM (`115989`)
 - **Memory Window**: Zone 31 VMA=PMA space: `0o0777400000`–`0o0777463225` (`0xF800_0000`..`0xF800_D139`)

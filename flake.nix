@@ -81,6 +81,9 @@
           glib
           xorg-server # provides Xephyr
           poke # GNU Poke for .pk pickle analysis
+          curl # scripts/fetch-assets.sh
+          hfsutils # MacIvory HFS image extraction (fetch-assets.sh --macivory)
+          poppler-utils # pdftotext (fetch-assets.sh --extract-text)
         ];
       in
       {

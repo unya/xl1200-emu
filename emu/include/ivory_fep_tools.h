@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * ivory_fep_tools.h — Embedded FEPFS & SIMH .tap Image Toolkit API
  *
  * Clean-room C11 interface exposing fep_convert.c operations to the emulator

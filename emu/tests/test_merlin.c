@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * test_merlin.c — Unit tests for merlin.c, nvram_mk48t02.c, and scsi_wd33c93.c
  *
  * Clean-room tests verifying MK48T02 NVRAM/TOD BCD latching, Merlin-II IRQ

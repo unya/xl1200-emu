@@ -1,6 +1,6 @@
 # Architectural Analysis: MacIvory Device-PROM & IFEP-Kernel vs. XL1200 FEP 3.30
 
-This document presents a comparative reverse-engineering analysis between the recovered MacIvory FEP binaries ([`docs/reference/macivory/fep/`](file:///home/pl/projects/ivory/docs/reference/macivory/fep/)) and the physical XL1200 boot firmware (`ivory-fep-roms/fep330/rom.dump`), analyzing their driver hierarchies, memory architectures, and applicability to `xl1200-emu`.
+This document presents a comparative reverse-engineering analysis between the recovered MacIvory FEP binaries ([`docs/reference/macivory/fep/`](reference/macivory/fep)) and the physical XL1200 boot firmware (`ivory-fep-roms/fep330/rom.dump`), analyzing their driver hierarchies, memory architectures, and applicability to `xl1200-emu`.
 
 ---
 
@@ -85,7 +85,7 @@ graph TD
 
 ## 3. Host Life-Support Handshake Protocol
 
-Analysis of the recovered C sources ([`docs/reference/macivory/substrate/`](file:///home/pl/projects/ivory/docs/reference/macivory/substrate/)) explains how MacIvory boots without physical EPROMs:
+Analysis of the recovered C sources ([`docs/reference/macivory/substrate/`](reference/macivory/substrate)) explains how MacIvory boots without physical EPROMs:
 
 ```text
 +---------------------------------------------------------------------------------------+

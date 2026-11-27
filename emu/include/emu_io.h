@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * emu_io.h — Header-Only 64-Bit Portable File I/O Shims (POSIX & Win32/LLP64)
  *
  * Safe past 2 GiB on Windows x64 (LLP64 where long is 32-bit). Zero mutable

@@ -3,10 +3,10 @@
 This document specifies the trap architecture, exception handling mechanisms, trap modes, trap vector dispatch table, and software interrupt task scheduling of the Symbolics Ivory processor (I-Machine).
 
 All definitions and constants are derived from canonical Genera 8.3 sources:
-- [`genera-original/sys.sct/i-sys/sysdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdef.lisp) (Control Register `%%CR.TRAP-MODE`, `*TRAP-MODES*`, Preempt register)
-- [`genera-original/sys.sct/i-sys/sysdf1.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdf1.lisp) (FEP trap vector register, internal registers, communication blocks)
-- [`genera-original/sys.sct/i-sys/interrupts.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/interrupts.lisp) (High-priority I/O sequence breaks, interrupt tasks priorities 0..3, enqueue/service routines)
-- [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/io-register-definitions.lisp) (hardware device interrupt sources and service stubs)
+- [`genera-original/sys.sct/i-sys/sysdef.lisp`](../genera-original/sys.sct/i-sys/sysdef.lisp) (Control Register `%%CR.TRAP-MODE`, `*TRAP-MODES*`, Preempt register)
+- [`genera-original/sys.sct/i-sys/sysdf1.lisp`](../genera-original/sys.sct/i-sys/sysdf1.lisp) (FEP trap vector register, internal registers, communication blocks)
+- [`genera-original/sys.sct/i-sys/interrupts.lisp`](../genera-original/sys.sct/i-sys/interrupts.lisp) (High-priority I/O sequence breaks, interrupt tasks priorities 0..3, enqueue/service routines)
+- [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](../genera-original/sys.sct/i-sys/io-register-definitions.lisp) (hardware device interrupt sources and service stubs)
 
 ---
 

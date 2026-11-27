@@ -40,7 +40,7 @@ On physical XL1200 hardware:
 
 ## 2. Motherboard Control & Interrupt Registers
 
-Ground truth definitions from [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/io-register-definitions.lisp).
+Ground truth definitions from [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](../../genera-original/sys.sct/i-sys/io-register-definitions.lisp).
 
 ### A. Merlin ECO Register
 Tracks motherboard hardware revision and daughterboard configuration:
@@ -86,7 +86,7 @@ Bit(s)   Signal / Source
 
 The XL1200 integrates a Western Digital WD33C93 SCSI controller paired with dedicated DMA sequencer logic and an 8 KWord SRAM buffer.
 
-Ground truth definitions from [`genera-original/sys.sct/i-sys/merlin-scsi-hardware.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/merlin-scsi-hardware.lisp):
+Ground truth definitions from [`genera-original/sys.sct/i-sys/merlin-scsi-hardware.lisp`](../../genera-original/sys.sct/i-sys/merlin-scsi-hardware.lisp):
 
 | Constant / Register | Physical Address (Octal) | Purpose |
 |---|---|---|

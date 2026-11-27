@@ -3,11 +3,11 @@
 The **MacIvory** family consists of Apple Macintosh NuBus coprocessor boards (Model 1, Model 2, and Model 3) integrating the Symbolics Ivory Lisp processor into Apple Macintosh II and Quadra systems.
 
 Ground truth sources:
-- [`genera-original/sys.sct/embedding/macivory/`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/macivory/)
-- [`genera-original/sys.sct/embedding/macivory/embed.h`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/macivory/embed.h)
-- [`genera-original/sys.sct/embedding/embCommunicationArea.h`](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/embCommunicationArea.h)
-- MacIvory disk image: [`macivory/MacIvory_Virginal_9GB.img`](file:///home/pl/projects/ivory/macivory/MacIvory_Virginal_9GB.img)
-- Extracted PROMs: [`docs/reference/macivory/fep/Device-PROM`](file:///home/pl/projects/ivory/docs/reference/macivory/fep/Device-PROM) and `IFEP-Kernel`
+- [`genera-original/sys.sct/embedding/macivory/`](../../genera-original/sys.sct/embedding/macivory)
+- [`genera-original/sys.sct/embedding/macivory/embed.h`](../../genera-original/sys.sct/embedding/macivory/embed.h)
+- [`genera-original/sys.sct/embedding/embCommunicationArea.h`](../../genera-original/sys.sct/embedding/embCommunicationArea.h)
+- MacIvory disk image: [`macivory/MacIvory_Virginal_9GB.img`](../../macivory/MacIvory_Virginal_9GB.img)
+- Extracted PROMs: [`docs/reference/macivory/fep/Device-PROM`](macivory/fep/Device-PROM) and `IFEP-Kernel`
 
 ---
 

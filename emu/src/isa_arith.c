@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * isa_arith.c — Ivory ALU, Bitwise, Field Extraction, Arithmetic & Bignum Ops
  *
  * Clean-room C11 implementation derived from:

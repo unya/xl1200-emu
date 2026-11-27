@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * test_s7_config.c — Portable Unit & Integration Tests for s7 Config & Workbench
  *
  * Exercises:
@@ -23,6 +25,7 @@
 #include "ivory_emu.h"
 #include "ivory_script.h"
 #include "ivory_snapshot.h"
+#include "test_rom_fixture.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -66,18 +69,6 @@ static const char *resolve_core_lib_path(void) {
     return NULL;
 }
 
-static const char *resolve_rom_path(void) {
-    static const char *const candidates[] = {
-        "../ivory-fep-roms/fep330/rom.dump",
-        "ivory-fep-roms/fep330/rom.dump"
-    };
-    for (size_t i = 0U; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        if (path_exists(candidates[i])) {
-            return candidates[i];
-        }
-    }
-    return NULL;
-}
 
 typedef struct TestHostCtx {
     IvoryCoreLoader *core;
@@ -144,8 +135,11 @@ static char *read_entire_file(const char *path, size_t *out_len) {
 }
 
 int main(void) {
-    const char *rom_path = resolve_rom_path();
-    ASSERT_TRUE(rom_path != NULL, "authentic fep330/rom.dump not found");
+    char rom_lo[512];
+    char rom_hi[512];
+    bool have_rom = test_find_fep330_rom(rom_lo, sizeof(rom_lo), rom_hi, sizeof(rom_hi));
+    const char *rom_path = rom_lo;
+    const char *rom_hi_path = (rom_hi[0] != '\0') ? rom_hi : NULL;
 
     const char *so_path = resolve_core_lib_path();
     IvoryCoreLoader core_loader;
@@ -193,7 +187,8 @@ int main(void) {
                 "  :nvram      \"ivory_test_s7_%u.nvram\"\n"
                 "  :rtc-offset (emu/rtc-year 1993)\n"
                 "  :ram-mw     8\n"
-                "  :rom        \"%s\"\n"
+                "  :rom        '(\"split-115988.bin\" \"split-115989.bin\")\n"
+                "  :autostart  #t\n"
                 "  :clock      :deterministic\n"
                 "  :idle-yield #f\n"
                 "  :overscan   :full\n"
@@ -210,7 +205,7 @@ int main(void) {
                 "  :ckpt       '(:interval 1000 :max 8 :ttl 60))\n\n"
                 "(define-action test-act (:label \"Test Act\" :menu \"Tools\" :hotkey \"Ctrl+F5\")\n"
                 "  (set! *act-ran* (+ *act-ran* 1)))\n",
-                pid, rom_path);
+                pid);
         fclose(fp);
     }
 
@@ -261,6 +256,15 @@ int main(void) {
     ASSERT_TRUE(strcmp(mcfg.nvram_path, nvram_path) == 0,
                 "nvram_path should resolve relative to .scm dir");
     ASSERT_TRUE(mcfg.ram_mw == 8U, "ram_mw mismatch");
+    {
+        char want_lo[600];
+        char want_hi[600];
+        snprintf(want_lo, sizeof(want_lo), "%s/split-115988.bin", tmp_dir);
+        snprintf(want_hi, sizeof(want_hi), "%s/split-115989.bin", tmp_dir);
+        ASSERT_TRUE(strcmp(mcfg.rom_path, want_lo) == 0 && strcmp(mcfg.rom_hi_path, want_hi) == 0,
+                    ":rom (low high) list should resolve both chips relative to .scm dir");
+        ASSERT_TRUE(mcfg.autostart, ":autostart #t not parsed");
+    }
     ASSERT_TRUE(!mcfg.realtime_clock && mcfg.clock_pref == EMU_CLOCK_DETERMINISTIC, "clock mismatch");
     ASSERT_TRUE(!mcfg.idle_yield, "idle_yield mismatch");
     ASSERT_TRUE(!mcfg.overscan_trim, "overscan_trim mismatch");
@@ -297,6 +301,41 @@ int main(void) {
                 "eval *act-ran* failed");
     ASSERT_TRUE(strcmp(out, "2") == 0, "*act-ran* should equal 2");
 
+    /* 1b. Save Config round-trips the split ROM list form and :autostart */
+    {
+        char rt_path[600];
+        snprintf(rt_path, sizeof(rt_path), "%s/ivory_test_s7_rt_%u.scm", tmp_dir, pid);
+        (void)emu_unlink_file(rt_path);
+        ASSERT_TRUE(emu_script_save_machine_config(&mcfg, rt_path, err, sizeof(err)), err);
+        size_t rt_len = 0U;
+        char *rt_txt = read_entire_file(rt_path, &rt_len);
+        ASSERT_TRUE(rt_txt != NULL && strstr(rt_txt, ":rom          '(\"") != NULL &&
+                    strstr(rt_txt, ":autostart    #t") != NULL,
+                    "saved config must use the :rom '(low high) list form and keep :autostart");
+        free(rt_txt);
+        EmuMachineConfig mrt;
+        emu_machine_config_init_defaults(&mrt);
+        EmuScriptHost host_rt = host;
+        host_rt.cfg = &mrt;
+        EmuScriptCtx *sc_rt = emu_script_create(&host_rt, err, sizeof(err));
+        ASSERT_TRUE(sc_rt != NULL, "emu_script_create (round-trip) failed");
+        ASSERT_TRUE(emu_script_eval_file(sc_rt, rt_path, err, sizeof(err)), err);
+        ASSERT_TRUE(strcmp(mrt.rom_path, mcfg.rom_path) == 0 &&
+                    strcmp(mrt.rom_hi_path, mcfg.rom_hi_path) == 0 && mrt.autostart,
+                    "split ROM / autostart did not round-trip");
+        emu_script_destroy(sc_rt);
+        (void)emu_unlink_file(rt_path);
+        printf("PASS: split ROM config list form + autostart round-trip\n");
+    }
+
+    if (!have_rom) {
+        TEST_SKIP_NO_ROM("test_s7_config ROM boot / power-reset / scheduler sections");
+        emu_script_destroy(sc);
+        (void)emu_unlink_file(scm_path);
+        (void)emu_unlink_file(nvram_path);
+        return TEST_SKIP_EXIT;
+    }
+
     /* 2. Boot genuine rom.dump, apply MerlinIdentityConfig + NVRAM, verify power-reset survival */
     api->merlin_init(board, true);
     api->merlin_set_identity(board, &mcfg.identity);
@@ -306,7 +345,8 @@ int main(void) {
     api->ivory_boot_comm_init_xl1200(mem);
 
     IfepImage rom_img;
-    ASSERT_TRUE(ifep_load_file(rom_path, &rom_img) == IVORY_OK, "ifep_load_file failed");
+    ASSERT_TRUE(ifep_load_rom_files(rom_path, rom_hi_path, &rom_img) == IVORY_OK,
+                "ifep_load_rom_files failed");
     ASSERT_TRUE(ifep_install(&rom_img, mem) == IVORY_OK, "ifep_install failed");
     uint32_t entry_vma = rom_img.entry_vma;
     ifep_free(&rom_img);
@@ -322,6 +362,7 @@ int main(void) {
     dbg.core = &core_loader;
     dbg.ckpts = &ckpts;
     dbg.boot_rom_path = rom_path;
+    dbg.boot_rom_hi_path = rom_hi_path;
     dbg.boot_entry_vma = entry_vma;
 
     host.cpu = cpu;

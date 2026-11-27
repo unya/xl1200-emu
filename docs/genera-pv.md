@@ -19,17 +19,17 @@ Instead of spoofing a UX1200/MacIvory embedded machine via `sys:*emb-communicati
 
 ### Non-Negotiable Invariants for All Swarm Agents
 
-1. **`libivory_core.so` Purity & Hot-Reload ABI ([Makefile](file:///home/pl/projects/ivory/emu/Makefile), [ivory_emu.h](file:///home/pl/projects/ivory/emu/include/ivory_emu.h))**:
+1. **`libivory_core.so` Purity & Hot-Reload ABI ([Makefile](../emu/Makefile), [ivory_emu.h](../emu/include/ivory_emu.h))**:
    - Files in `CORE_SRCS` (`mem.c`, `merlin.c`, `cpu.c`, `core_api.c`, etc.) MUST remain pure ISO C11 with **zero OS/POSIX/pthreads/SDL3/socket/filesystem headers** and **zero mutable `.data` or `.bss` globals** (verified via `readelf -WS build/libivory_core.so`).
    - All host OS operations (condvar sleep, SDL3 window coordinate mapping, host POSIX `open`/`pread`/`pwrite`/`readdir`, RPC worker threads) MUST live in `SHELL_SRCS` (`main.c`, `sdl_console.c`, `debug_ctl.c`, and new `pv_rpc_host.c`), communicating with `libivory_core.so` strictly through `MerlinBoard` state fields and host callback pointers (same pattern as `eth_82586_set_callbacks` and `console_hw_set_serial_callbacks`).
-2. **Exact Page-Aligned Core Struct Sizes ([ivory_emu.h:601-925](file:///home/pl/projects/ivory/emu/include/ivory_emu.h#L601-L925))**:
+2. **Exact Page-Aligned Core Struct Sizes ([ivory_emu.h:601-925](../emu/include/ivory_emu.h#L601-L925))**:
    - `sizeof(MerlinBoard) == 278528U` (`_reserved[1054]` = 8,432 bytes available).
    - `sizeof(IvoryMem) == 32768U` (`_reserved[937]` available).
    - `sizeof(IvoryCpu) == 4096U` (`_clk_pad[7]` + `_reserved[248]` available).
    - Carve `IvoryPvBoard pv` directly out of `MerlinBoard::_reserved` and keep all three `_Static_assert` checks exact!
 3. **29-Bit Positive Fixnum Register Rule**:
    - On Ivory, 32-bit integers with bit 31 (or bit 30 negative sign) allocate heap `DTP-BIGNUM`s if touched with Lisp arithmetic, which is illegal inside `si:defwiredfun`. All `IVPV` magic constants, status words, and packed coordinate fields read by wired Lisp MUST fit in unsigned 29-bit positive fixnums (`0 .. #x1FFFFFFF`).
-4. **Anti-Cheating & Ground-Truth Verification ([AGENTS.md § 6](file:///home/pl/projects/ivory/AGENTS.md))**:
+4. **Anti-Cheating & Ground-Truth Verification ([AGENTS.md § 6](../AGENTS.md))**:
    - Never synthesize guest instruction streams, mock bootloaders, or fake string buffers for integration verification. Unit tests in `emu/tests/` may test MMIO register state machines directly; integration verification MUST boot genuine `ivory-fep-roms/fep330/rom.dump` and authentic Genera 8.3 `.ilod` worlds.
 
 ---
@@ -38,7 +38,7 @@ Instead of spoofing a UX1200/MacIvory embedded machine via `sys:*emb-communicati
 
 ### 2.1 Bus Addressing & Interrupt Plumbing
 
-On Merlin-II (`XL1200`), [vme-bus.lisp:325-343](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/vme-bus.lisp#L325-L343) (`cli:make-bus-address`) encodes direct VME master addresses as `DTP-PHYSICAL-ADDRESS` words:
+On Merlin-II (`XL1200`), [vme-bus.lisp:325-343](../genera-original/sys.sct/i-sys/vme-bus.lisp#L325-L343) (`cli:make-bus-address`) encodes direct VME master addresses as `DTP-PHYSICAL-ADDRESS` words:
 - Bits `<31:30>` = `#b11` (`0xC0000000` direct VME master window).
 - Bit `<29>` = `0` for VME A32 (`1` for A24/A16).
 - Bit `<28>` = `0` for `:shuffle :none` (`1` for `:32-bit` byte-swap).
@@ -54,18 +54,18 @@ We assign `IVPV` to **VME A32 base `#x10000000`** (with optional linear color VR
 | Color Head 2 VRAM | `0x1500_0000 .. 0x157F_FFFF` | `0xC540_0000 .. 0xC55F_FFFF` (2 MW = 8 MiB) | Future Linear Color Framebuffer Head 3 (`screen_id = 3`) |
 | Color Head 3 VRAM | `0x1580_0000 .. 0x15FF_FFFF` | `0xC560_0000 .. 0xC57F_FFFF` (2 MW = 8 MiB) | Future Linear Color Framebuffer Head 4 (`screen_id = 4`) |
 
-> **Routing Note:** [mem.c:119-134](file:///home/pl/projects/ivory/emu/src/mem.c#L119-L134) (`is_merlin_mmio_pma`) already routes all `pma >= 0x60000000U` to `merlin_io_read` / `merlin_io_write`! No change to `is_merlin_mmio_pma` is needed for `0xC4000000` MMIO registers. (When Wave 4 adds Color VRAM, `0xC5000000..0xC57FFFFF` can fast-path directly in `mem.c` like `vram` at `0x00880000`.)
+> **Routing Note:** [mem.c:119-134](../emu/src/mem.c#L119-L134) (`is_merlin_mmio_pma`) already routes all `pma >= 0x60000000U` to `merlin_io_read` / `merlin_io_write`! No change to `is_merlin_mmio_pma` is needed for `0xC4000000` MMIO registers. (When Wave 4 adds Color VRAM, `0xC5000000..0xC57FFFFF` can fast-path directly in `mem.c` like `vram` at `0x00880000`.)
 
 #### Dual Access Support (Direct Master + Polled VME) & VIC068 Interrupts
-In [merlin.c](file:///home/pl/projects/ivory/emu/src/merlin.c), implement `pv_mmio_read(board, offset)` and `pv_mmio_write(board, offset, val)` and wire them to **both**:
+In [merlin.c](../emu/src/merlin.c), implement `pv_mmio_read(board, offset)` and `pv_mmio_write(board, offset, val)` and wire them to **both**:
 1. **Direct VME Master Window**: `pma` in `0xC4000000U .. 0xC40000FFU` (`offset = pma - 0xC4000000U`) and `:shuffle :32-bit` alias `0xD4000000U .. 0xD40000FFU` (`bswap32` on payload). Returns `IVORY_CDR_NEXT` + `DTP_FIXNUM` on reads.
-2. **Polled VME Cycles (`cli:bus-read` / `cli:bus-write`, [vme-bus.lisp:186-318](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/vme-bus.lisp#L186-L318))**:
+2. **Polled VME Cycles (`cli:bus-read` / `cli:bus-write`, [vme-bus.lisp:186-318](../genera-original/sys.sct/i-sys/vme-bus.lisp#L186-L318))**:
    - `#x88000140`: Latch VME Address Modifier + IA bit (`board->vme_am_reg`).
    - `#x88000080`: VME Read/Write Data latch (`board->vme_data_reg`).
    - `#x880000C0`: VME Write Request (`vme_byte_addr` written; if `IA == 1` and `0x10000000 .. 0x100003FC`, call `pv_mmio_write`).
    - `#x88000100`: VME Read / IACK Request:
      - If `(board->vme_am_reg & 1U) == 1U` (normal VME read, `IA=1`) and `vme_byte_addr` in `0x10000000 .. 0x100003FC`, latch `pv_mmio_read` into `board->vme_data_reg`.
-     - If `(board->vme_am_reg & 1U) == 0U` (**VME Interrupt Acknowledge cycle**, `IA=0`, triggered by `merlin-ii-high-priority-vme-interrupt` at [interrupts.lisp:1321-1339](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/interrupts.lisp#L1321-L1339) writing IRQ level `* 2` = `8` for IRQ4 to `#x88000100`), latch `board->pv.irq_vector` (default **`0x60`**, **never `0x5F`** which is reserved for `Solstice` slave trigger at `interrupts.lisp:1332`) into `board->vme_data_reg`.
+     - If `(board->vme_am_reg & 1U) == 0U` (**VME Interrupt Acknowledge cycle**, `IA=0`, triggered by `merlin-ii-high-priority-vme-interrupt` at [interrupts.lisp:1321-1339](../genera-original/sys.sct/i-sys/interrupts.lisp#L1321-L1339) writing IRQ level `* 2` = `8` for IRQ4 to `#x88000100`), latch `board->pv.irq_vector` (default **`0x60`**, **never `0x5F`** which is reserved for `Solstice` slave trigger at `interrupts.lisp:1332`) into `board->vme_data_reg`.
 3. **Interrupt Line**:
    - `pv_irq_pending = (board->pv.irq_status & board->pv.irq_mask) != 0 && (board->pv.ctrl & PV_CTRL_ENABLE) != 0`.
    - Assert/deassert **`MERLIN_IRQ_MII_VME_HIGH` (`1U << 3`)** in `board->irq_raw_status` inside `merlin_refresh_irq_cache()` (when VIC068 high-priority VME IRQ4 is enabled or `pv.ctrl & PV_CTRL_IRQ_ENABLE` is set). Because `MERLIN_IRQ_MII_VME_HIGH` is already in `MERLIN_HIGH_PRIO_IRQ_MASK`, Ivory takes `IVORY_TRAP_HIGH_PRIO_SEQ_BREAK`, runs `merlin-ii-high-priority-vme-interrupt`, performs IACK, reads vector `#x60`, and calls the Lisp handler installed via `(cli:install-bus-interrupt-handler ... #x60)`.
@@ -109,7 +109,7 @@ All values read by wired Lisp fit in unsigned 29-bit positive fixnums (`<= 0x1FF
 
 ## 3. Detailed Subsystem Designs
 
-### 3.1 Core C11 Data Structures ([ivory_hw.h](file:///home/pl/projects/ivory/emu/include/ivory_hw.h), [ivory_emu.h](file:///home/pl/projects/ivory/emu/include/ivory_emu.h))
+### 3.1 Core C11 Data Structures ([ivory_hw.h](../emu/include/ivory_hw.h), [ivory_emu.h](../emu/include/ivory_emu.h))
 
 Add constants in `emu/include/ivory_hw.h` and `IvoryPvBoard` inside `MerlinBoard` in `emu/include/ivory_emu.h` by reducing `MerlinBoard::_reserved[1054]` by the exact multiple of `uint64_t` words (`sizeof(IvoryPvBoard) / 8`):
 
@@ -164,7 +164,7 @@ typedef struct IvoryPvBoard {
 /* Ensure sizeof(IvoryPvBoard) % 8 == 0 and subtract sizeof(IvoryPvBoard)/8 from MerlinBoard::_reserved[1054] */
 ```
 
-Export thin core helpers in `IvoryCoreApi` ([ivory_core_api.h](file:///home/pl/projects/ivory/emu/include/ivory_core_api.h) & [core_api.c](file:///home/pl/projects/ivory/emu/src/core_api.c))—bumping `IVORY_CORE_ABI_VERSION`:
+Export thin core helpers in `IvoryCoreApi` ([ivory_core_api.h](../emu/include/ivory_core_api.h) & [core_api.c](../emu/src/core_api.c))—bumping `IVORY_CORE_ABI_VERSION`:
 - `merlin_pv_set_callbacks(MerlinBoard *board, ...)`
 - `merlin_pv_push_mouse_abs(MerlinBoard *board, uint8_t screen_id, uint16_t x, uint16_t y, bool in_win, uint8_t buttons, int8_t wheel_delta)` (updates `mouse_xy`/`mouse_btn`, sets `PV_IRQ_MOUSE_MOVE` / `PV_IRQ_MOUSE_BTN` in `irq_status`, calls `merlin_refresh_irq_cache(board)`).
 - `merlin_pv_raise_irq(MerlinBoard *board, uint32_t irq_bits)` (used by host RPC thread to raise `PV_IRQ_RPC_RX`).
@@ -173,9 +173,9 @@ Export thin core helpers in `IvoryCoreApi` ([ivory_core_api.h](file:///home/pl/p
 
 ### 3.2 Real Guest Idle Trigger (Host + Genera)
 
-1. **Zero-Overhead Slice Exit in `libivory_core.so` ([cpu.c:1698-1706](file:///home/pl/projects/ivory/emu/src/cpu.c#L1698-L1706) & [cpu.c:2345-2357](file:///home/pl/projects/ivory/emu/src/cpu.c#L2345-L2357))**:
-   - In `cpu_run_threaded`, `OP_MEMORY_WRITE` is already routed to `&&L_exec_sys_sync` ([cpu.c:1568](file:///home/pl/projects/ivory/emu/src/cpu.c#L1568)), which calls `THREADED_FINISH_CALLOUT(..., /*force_reload_=*/true)` $\to$ `L_page_exit` (advancing `ip` and materializing `cpu->pc`) $\to$ `L_outer_reload`.
-   - At `L_outer_reload:` ([cpu.c:1703](file:///home/pl/projects/ivory/emu/src/cpu.c#L1703)) and at the top of the scalar `while (!cpu->halted)` loop ([cpu.c:2346](file:///home/pl/projects/ivory/emu/src/cpu.c#L2346)), add:
+1. **Zero-Overhead Slice Exit in `libivory_core.so` ([cpu.c:1698-1706](../emu/src/cpu.c#L1698-L1706) & [cpu.c:2345-2357](../emu/src/cpu.c#L2345-L2357))**:
+   - In `cpu_run_threaded`, `OP_MEMORY_WRITE` is already routed to `&&L_exec_sys_sync` ([cpu.c:1568](../emu/src/cpu.c#L1568)), which calls `THREADED_FINISH_CALLOUT(..., /*force_reload_=*/true)` $\to$ `L_page_exit` (advancing `ip` and materializing `cpu->pc`) $\to$ `L_outer_reload`.
+   - At `L_outer_reload:` ([cpu.c:1703](../emu/src/cpu.c#L1703)) and at the top of the scalar `while (!cpu->halted)` loop ([cpu.c:2346](../emu/src/cpu.c#L2346)), add:
      ```c
      if (IVORY_UNLIKELY(board != NULL && board->pv.idle_yield_us != 0U)) {
          FLUSH_TIMERS(); /* in cpu_run_threaded */
@@ -183,7 +183,7 @@ Export thin core helpers in `IvoryCoreApi` ([ivory_core_api.h](file:///home/pl/p
      }
      ```
    - **Hot-loop cost:** **0 instructions** added to `DISPATCH_NEXT_STRIDE()`.
-2. **Condvar Sleep in `emu_thread_main` ([main.c:1539-1602](file:///home/pl/projects/ivory/emu/src/main.c#L1539-L1602))**:
+2. **Condvar Sleep in `emu_thread_main` ([main.c:1539-1602](../emu/src/main.c#L1539-L1602))**:
    - Immediately after `debug_ctl_run_budget(...)`, check `uint32_t guest_yield_us = rt->board->pv.idle_yield_us; rt->board->pv.idle_yield_us = 0U;`.
    - If `guest_yield_us > 0U && rt->dbg.idle_yield_enabled && !rt->core.api->merlin_irq_asserted(rt->board)`:
      - Compute `uint64_t next_timer_us = rt->core.api->merlin_us_until_next_timer_irq(rt->board);`
@@ -198,17 +198,17 @@ Export thin core helpers in `IvoryCoreApi` ([ivory_core_api.h](file:///home/pl/p
 
 ### 3.3 Multi-Head Seamless Absolute Mouse (`screen_id = 0..15`)
 
-#### Host Side ([sdl_console.c](file:///home/pl/projects/ivory/emu/src/sdl_console.c))
+#### Host Side ([sdl_console.c](../emu/src/sdl_console.c))
 - When `(board->pv.ctrl & (PV_CTRL_ENABLE | PV_CTRL_ABS_MOUSE_EN)) == (PV_CTRL_ENABLE | PV_CTRL_ABS_MOUSE_EN)`:
   1. Disable `SDL_SetWindowRelativeMouseMode` (never grab/trap the host cursor) and call `SDL_HideCursor()` while inside the active content rect (or keep OS cursor until first motion).
   2. On `SDL_EVENT_MOUSE_MOTION`, `SDL_EVENT_MOUSE_BUTTON_DOWN/UP`, and `SDL_EVENT_MOUSE_WHEEL`:
      - Map `event.windowID` $\to$ `screen_id` (`0` for the primary XL1200 B&W console window; `1..4` for secondary color head windows when Wave 4 is active).
-     - Transform window coordinates `(event.x, event.y)` through the window's letterboxed `win_rect` (accounting for `overscan_trim` margins in [sdl_console.c](file:///home/pl/projects/ivory/emu/src/sdl_console.c) so trimmed margins add the exact X/Y pixel offset of the visible VRAM sub-rect!).
+     - Transform window coordinates `(event.x, event.y)` through the window's letterboxed `win_rect` (accounting for `overscan_trim` margins in [sdl_console.c](../emu/src/sdl_console.c) so trimmed margins add the exact X/Y pixel offset of the visible VRAM sub-rect!).
      - Clamp `(gx, gy)` to `[0..fb_width-1, 0..fb_height-1]` and call `core->api->merlin_pv_push_mouse_abs(board, screen_id, gx, gy, in_rect, buttons, wheel)` + `pthread_cond_signal(&rt->wake_cv)`.
   3. Suppress `console_hw_push_mouse` quadrature packets while `PV_CTRL_ABS_MOUSE_EN` is set, **preserving automatic fallback** to relative quadrature mouse whenever `PV_CTRL_ABS_MOUSE_EN` is `0` (FEP mode or unpatched worlds).
 
 #### Genera 8.3 Guest Side (Two-Half Wired + Preemptive Daemon Design)
-Why two halves are mandatory (verified in [wired-console.lisp:427-686](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/wired-console.lisp#L427-L686) and [mouse.lisp:1211-1242](file:///home/pl/projects/ivory/genera-original/sys.sct/window/mouse.lisp#L1211-L1242)):
+Why two halves are mandatory (verified in [wired-console.lisp:427-686](../genera-original/sys.sct/i-sys/wired-console.lisp#L427-L686) and [mouse.lisp:1211-1242](../genera-original/sys.sct/window/mouse.lisp#L1211-L1242)):
 - **Constraint A (`tv:mouse-set-sheet` cannot run wired)**: Switching `tv:mouse-sheet` between screens acquires window-system locks, updates per-screen blinkers, and sends Flavor messages—illegal inside `si:defwiredfun` high-priority VME interrupt context.
 - **Constraint B (`wired-mouse` 32-bit XOR fast-track width)**: `si::xor-mouse-cursor` uses a `32`-bit wide `ART-1B` mask (`32 px` on 1-bpp monochrome, which would only span `4 px` at 8-bpp or `1 px` at 32-bpp). On color screens (`> 1 bpp`), `tv::update-wired-mouse-cursor` leaves `wired-mouse-cursor-state = %mouse-cursor-open`, delegating drawing to Genera's `MOUSE` process blinker (`tv:wakeup-wired-mouse`) or our `PV_REG_HEAD_CUR_*` hardware sprite!
 
@@ -229,7 +229,7 @@ Therefore, the VME `#x60` interrupt handler (`pv-vme-interrupt-handler`, `si:def
 
 ### 3.4 Bidirectional RPC Channel (`PV-VME-TRANSPORT-AGENT`) & Unified `HOST:` Filesystem
 
-Instead of inventing a custom ad-hoc filesystem protocol, we build directly on Genera 8.3's existing **Embedding RPC framework** ([std-agent.lisp](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/rpc/std-agent.lisp), [emb-agent.lisp](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/rpc/emb-agent.lisp), [emb-queue.lisp](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/emb-queue.lisp), [rpc-services.lisp](file:///home/pl/projects/ivory/genera-original/sys.sct/embedding/ux/rpc-services.lisp)) and its C counterpart in [genera-original/sun/sun-ux-support/src/](file:///home/pl/projects/ivory/genera-original/sun/sun-ux-support/src) (`RPC.h`, `rpc.c`, `stdagent.c`, `rpcspprt.c`, `fepfs.c`).
+Instead of inventing a custom ad-hoc filesystem protocol, we build directly on Genera 8.3's existing **Embedding RPC framework** ([std-agent.lisp](../genera-original/sys.sct/embedding/rpc/std-agent.lisp), [emb-agent.lisp](../genera-original/sys.sct/embedding/rpc/emb-agent.lisp), [emb-queue.lisp](../genera-original/sys.sct/embedding/emb-queue.lisp), [rpc-services.lisp](../genera-original/sys.sct/embedding/ux/rpc-services.lisp)) and its C counterpart in [genera-original/sun/sun-ux-support/src/](../genera-original/sun/sun-ux-support/src) (`RPC.h`, `rpc.c`, `stdagent.c`, `rpcspprt.c`, `fepfs.c`).
 
 #### Why This Fits Cleanly Without `EmbCommArea`
 - **Zero `EmbCommArea` Pollution**: Rather than allocating inside `sys:*emb-communication-area*` (which stays `NIL`), `emulator-pv` allocates one wired block in `:wired-structure-area` (`PV-RPC-CHANNEL-HEADER` + 4 standard `emb:emb-queue` ring buffers + packet buffers) and writes its physical address to `PV_REG_RPC_CHAN_PMA` (`0xC4000020`).
@@ -277,12 +277,12 @@ All words are standard 40-bit Ivory `DTP-FIXNUM`s in wired RAM (host accesses `m
 
 #### Capacity Analysis on Physical XL1200 Architecture
 - Physical XL1200 has a **7-slot VME chassis** (Slot 1 = Merlin-II Ivory CPU, Slot 2 = Merlin I/O, leaving **5 free VME slots**—1 for `IVPV` + up to **4 simultaneous Color Framebuffer Heads**).
-- Genera's window system (`tv:all-the-screens` in [screen.lisp](file:///home/pl/projects/ivory/genera-original/sys.sct/window/screen.lisp), `tv:define-screen` in [screen-init.lisp](file:///home/pl/projects/ivory/genera-original/sys.sct/window/screen-init.lisp)) natively manages **1 onboard B&W console (`screen_id = 0`) + `1..4` simultaneous color screens (`screen_id = 1..4`)** concurrently, each with independent window hierarchies, color maps, and Lisp Listeners, with seamless host cursor traversal across all SDL3 windows via `PV_REG_MOUSE_XY<27:24>`!
+- Genera's window system (`tv:all-the-screens` in [screen.lisp](../genera-original/sys.sct/window/screen.lisp), `tv:define-screen` in [screen-init.lisp](../genera-original/sys.sct/window/screen-init.lisp)) natively manages **1 onboard B&W console (`screen_id = 0`) + `1..4` simultaneous color screens (`screen_id = 1..4`)** concurrently, each with independent window hierarchies, color maps, and Lisp Listeners, with seamless host cursor traversal across all SDL3 windows via `PV_REG_MOUSE_XY<27:24>`!
 
 #### Hardware & Guest Driver Design (Wave 4)
 - **VRAM Backing**: Allocate on-demand per enabled head (`--color-heads N`, default `0`, up to `4`) at `PMA 0xC5000000 + (head - 1) * 0x00200000` (2 MW = 8 MiB per head, enough for `1152x900` or `1280x1024` at both `8-bpp` pseudocolor and `32-bpp` BGRX8888, with dirty-page bitmap tracking identical to `vram_dirty_bitmap`).
 - **Genera Screen Class (`pv-color-screen`)**:
-  - Subclass `tv:hardware-bitmap-screen-mixin` + `tv:color-bitmap-mixin` + `tv:screen` ([bitmap-screen.lisp:55-165](file:///home/pl/projects/ivory/genera-original/sys.sct/window/bitmap-screen.lisp#L55-L165), [colors.lisp](file:///home/pl/projects/ivory/genera-original/sys.sct/window/colors.lisp)).
+  - Subclass `tv:hardware-bitmap-screen-mixin` + `tv:color-bitmap-mixin` + `tv:screen` ([bitmap-screen.lisp:55-165](../genera-original/sys.sct/window/bitmap-screen.lisp#L55-L165), [colors.lisp](../genera-original/sys.sct/window/colors.lisp)).
   - Map the linear VME aperture (`0xC5000000+`) into an `ART-8B` (8-bpp, `:bits-per-pixel 8`, hardware CLUT via `PV_REG_HEAD_CLUT_IDX`/`RGB`) or `ART-32B` (32-bpp) displaced screen array (`tv:screen-buffer`). Because Ivory ALU BitBlt (`bitblt` / `draw-line` / `draw-char`) operates directly on `ART-8B`/`ART-32B` screen arrays, **zero custom graphics acceleration microcode is required** (unlike the TMS34010/bt458 Symbolics Color/FrameThrower boards!).
   - Register each active head in `*pv-screen-table*` at index `1..4` so `pv-screen-switch-daemon` switches `tv:mouse-sheet` automatically the moment the host pointer enters that SDL3 window.
 
@@ -290,7 +290,7 @@ All words are standard 40-bit Ivory `DTP-FIXNUM`s in wired RAM (host accesses `m
 
 ## 4. Genera 8.3 Patching, Wired-Code Rules, Bootstrapping & World Save
 
-### 4.1 Mandatory Genera Wired-Code Compilation Rules ([memory-cold.lisp:114-237](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/memory-cold.lisp#L114-L237), [cold-load.lisp:112](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/cold-load.lisp#L112))
+### 4.1 Mandatory Genera Wired-Code Compilation Rules ([memory-cold.lisp:114-237](../genera-original/sys.sct/sys2/memory-cold.lisp#L114-L237), [cold-load.lisp:112](../genera-original/sys.sct/sys/cold-load.lisp#L112))
 
 Every function reachable from VME `#x60` interrupt context (`pv-vme-interrupt-handler` and helpers) MUST obey these five rules or Genera will crash with a page fault inside high-priority sequence break:
 1. **Storage Category Before Definition**: Declare `(si:declare-storage-category :function-cell 'pv-vme-interrupt-handler :wired)` BEFORE `(si:defwiredfun pv-vme-interrupt-handler ...)` so the symbol's function cell itself resides in wired memory.
@@ -327,9 +327,9 @@ Organize the Genera source files cleanly in a new repo directory `genera-pv/`:
 ### 4.4 Bootstrap Injection & Incremental World Save (`IDS`) Procedure
 
 1. **First-Time Bootstrap into Running Stock Genera 8.3**:
-   - Build a tiny ISO9660 image (`mkisofs`/`xorriso`) containing `genera-pv/*.lisp` and attach it dynamically via the live debug control socket (`scsi attach-cdrom ...`—see [xl1200-live-debug](file:///home/pl/projects/ivory/.agents/skills/xl1200-live-debug/SKILL.md) and [genera-8.3-cdrom-install.md](file:///home/pl/projects/ivory/docs/genera-8.3-cdrom-install.md)), **or** serve via SLIRP host gateway.
+   - Build a tiny ISO9660 image (`mkisofs`/`xorriso`) containing `genera-pv/*.lisp` and attach it dynamically via the live debug control socket (`scsi attach-cdrom ...`—see [xl1200-live-debug](../.agents/skills/xl1200-live-debug/SKILL.md) and [genera-8.3-cdrom-install.md](genera-8.3-cdrom-install.md)), **or** serve via SLIRP host gateway.
    - Copy to `LMFS` (`SYS:SITE;EMULATOR-PV;*.*`), register `SYS:SITE;EMULATOR-PV.SYSTEM`, and run `Compile System :Emulator-Pv`.
-   - Once `emulator-pv` loads, `HOST:` is immediately live! All subsequent iterations edit files directly in `/home/pl/projects/ivory/genera-pv/` on the Linux host and run `(sct:compile-system :emulator-pv)` or invoke `rpc compile-and-load` over the emulator control socket in <1 second!
+   - Once `emulator-pv` loads, `HOST:` is immediately live! All subsequent iterations edit files directly in `genera-pv/` on the Linux host and run `(sct:compile-system :emulator-pv)` or invoke `rpc compile-and-load` over the emulator control socket in <1 second!
 2. **Persisting into an Incremental Bootable World (`.ilod`)**:
    - Do **NOT** run `(si:full-gc)` beforehand (keeps incremental delta small—typically 1–3 MB).
    - Quiesce in-flight RPC calls, leaving the `(:warm :cold)` initialization hook registered.
@@ -417,7 +417,7 @@ flowchart TD
 
 #### Workstream 3C: Live Genera Bootstrap, End-to-End Gate & Incremental `.ilod` Save
 - **Execution & Verification Gate (Strictly Authentic Genera 8.3 World)**:
-  1. Generate bootstrap ISO from `genera-pv/`, boot authentic Genera 8.3 in `xl1200-emu --host-fs-root /home/pl/projects/ivory/genera-pv`, compile `emulator-pv` to `.ibin` via SCT, and load it.
+  1. Generate bootstrap ISO from `genera-pv/`, boot authentic Genera 8.3 in `xl1200-emu --host-fs-root genera-pv`, compile `emulator-pv` to `.ibin` via SCT, and load it.
   2. **Gate 1 (Wired Safety)**: Confirm zero page faults under sustained mouse movement + `PV_IRQ_RPC_RX` bursts while GC (`si:gc-immediately`) runs concurrently.
   3. **Gate 2 (Real Idle Trigger)**: Measure host `xl1200-emu` thread CPU% at idle Genera Lisp Listener (`< 3%` host CPU vs spin baseline, `pv-status` `idle_yield_count` incrementing at ~60 Hz, keystroke response `< 5 ms`).
   4. **Gate 3 (Seamless Mouse)**: Verify pixel-exact `(tv:mouse-x)` / `(tv:mouse-y)` correspondence with `debug_ctl` injected/SDL mouse coordinates across both normal and `overscan_trim` modes, plus clean fallback when `PV_REG_CTRL` is cleared.

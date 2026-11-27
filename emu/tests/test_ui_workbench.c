@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * test_ui_workbench.c — SDL3 Dummy-Driver Tests for microui Top Bar & Workbenches
  *
  * Verifies:
@@ -102,6 +104,28 @@ static void test_pure_capture_sizes(MerlinBoard *board, IvoryMem *mem) {
     printf("PASS: test_pure_capture_sizes (1084x840 trim, 1152x924 full)\n");
 }
 
+typedef struct MockPowerCtx {
+    DebugCtlServer *dbg;
+    Xl1200Console  *con;
+    bool            succeed;
+    int             cold_boot_calls;
+} MockPowerCtx;
+
+static bool mock_cold_boot(void *ctx, bool unpause, char *err_buf, size_t err_cap) {
+    MockPowerCtx *m = (MockPowerCtx *)ctx;
+    m->cold_boot_calls++;
+    if (!m->succeed) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "missing Boot PROM");
+        }
+        return false;
+    }
+    m->dbg->powered_off = false;
+    m->dbg->paused = !unpause;
+    m->con->cpu_paused = !unpause;
+    return true;
+}
+
 int main(void) {
     /* Force SDL3 dummy video driver so tests run identically headlessly on Linux & Wine. */
     (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
@@ -133,16 +157,32 @@ int main(void) {
     Xl1200SerialHost serial_host;
     serial_host_init(&serial_host);
 
+    DebugCtlServer dbg;
+    debug_ctl_init(&dbg);
+    dbg.powered_off = true;
+    dbg.paused = true;
+    board->console.cpu_paused = true;
+
+    MockPowerCtx power_ctx = {
+        .dbg = &dbg,
+        .con = &board->console,
+        .succeed = false,
+        .cold_boot_calls = 0
+    };
+
     UiWorkbenchHost host;
     memset(&host, 0, sizeof(host));
+    host.host_ctx = &power_ctx;
     host.cfg = &cfg;
     host.active_config_path = active_cfg_path;
     host.active_config_path_cap = sizeof(active_cfg_path);
     host.unconfigured = &unconfigured;
+    host.dbg = &dbg;
     host.serial_host = &serial_host;
     host.board = board;
     host.mem = mem;
     host.con = &board->console;
+    host.cold_boot_from_cfg = mock_cold_boot;
 
     UiWorkbench *wb = ui_workbench_create(&host);
     assert(wb != NULL);
@@ -189,6 +229,29 @@ int main(void) {
     assert(!st.machine_setup_open);
 
     unconfigured = false;
+
+    /* 5b. Powered-off state blocks mouse capture even when configured; clicking the
+     *     menubar "Power On" button invokes cold_boot_from_cfg, reopens Machine Setup
+     *     on failure, and transitions to running on success. */
+    sdl_console_present(&board->console, mem);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.allow_mouse_capture);
+    float power_btn_x = (float)st.last_out_w - 296.0f;
+    ui_click_at(&board->console, mem, power_btn_x, 10.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(power_ctx.cold_boot_calls == 1);
+    assert(dbg.powered_off);
+    assert(st.machine_setup_open);
+
+    /* Now let Power On succeed; click Power On again and close Machine Setup. */
+    power_ctx.succeed = true;
+    ui_click_at(&board->console, mem, power_btn_x, 10.0f);
+    assert(power_ctx.cold_boot_calls == 2);
+    assert(!dbg.powered_off && !dbg.paused);
+    ui_click_at(&board->console, mem, 609.0f, 55.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.machine_setup_open);
+    printf("PASS: test_powered_off_power_on_flow\n");
 
     /* 6. Dropdown click-through guard: click "Machine" in top bar (x=25, y=10) -> opens dropdown. */
     ui_click_at(&board->console, mem, 25.0f, 10.0f);

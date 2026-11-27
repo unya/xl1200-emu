@@ -4,7 +4,7 @@
 
 Implement and verify end-to-end execution of the Symbolics Ivory CPU emulator past the reset vector into the Front End Processor (FEP) prompt (`FEP> `) in Coprocessor Mode (MacIvory / UX1200), ensuring bidirectional interaction with the Cold Load Console text grid and keyboard input queue.
 
-Working directory: /home/pl/projects/ivory
+Working directory: .
 Integrity mode: development
 
 ## Requirements
@@ -75,7 +75,7 @@ Architectural Remediation Guidance from Parent / Host for Cycle 116 Halt & Kerne
 
 Implement Ivory CPU Milestone 1 (Extended Macroinstructions), Milestone 2 (Coprocessor Signal Synchronization), and Milestone 2.5 (Bidirectional Communication with loaded IFEP and authentic FEP command execution / test augmentation using Genera 8 documentation).
 
-Working directory: /home/pl/projects/ivory
+Working directory: .
 Integrity mode: development
 
 ## Requirements
@@ -148,7 +148,7 @@ Augment emulator test suites with automated tests based on Genera 8 documentatio
 
 Implement Ivory CPU Milestone 1 (Extended Macroinstructions), Milestone 2 (Coprocessor Signal Synchronization), and Milestone 2.5 (Bidirectional Communication with loaded IFEP and authentic FEP command execution / test augmentation using Genera 8 documentation).
 
-Working directory: /home/pl/projects/ivory
+Working directory: .
 Integrity mode: development
 
 ## Requirements
@@ -221,7 +221,7 @@ Augment emulator test suites with automated tests based on Genera 8 documentatio
 
 Implement standalone XL1200 / NXP1000 hardware platform emulation in `xl1200-emu`, executing authentic FEP 3.30 boot PROMs (`ivory-fep-roms/fep330/rom.dump`), booting from a synthetic or authentic FEP filesystem disk image containing `IFEP-Kernel`, implementing either SCSI or ESDI storage as determined by ROM routine analysis while stubbing the other, and providing dual support for the physical B/W video framebuffer and serial UART console.
 
-Working directory: /home/pl/projects/ivory
+Working directory: .
 Integrity mode: development
 
 ## Requirements
@@ -259,7 +259,7 @@ Run the emulator starting from reset vector `0o777400100` (Even phase) with auth
 This is a single self-contained fix; keep it small and focused.
 Implement full Ivory CPU macroinstruction coverage (73 remaining opcodes across 8 functional groups) and build a board bring-up synthetic diagnostic testbench verifying Page Hash Table (PHT) translation between virtual Zone 2 and unmapped physical RAM (Zone 31).
 
-Working directory: /home/pl/projects/ivory
+Working directory: .
 Integrity mode: development
 
 ## Requirements
@@ -310,7 +310,7 @@ Create a hardware bring-up synthetic diagnostic program (executed on the guest C
 
 Implement authentic Symbolics UX1200 coprocessor boot in the Ivory emulator to achieve working bidirectional interaction with the Front End Processor (FEP). Support firmware loading for the Sun-UX solstice device PROM and FEP kernel, establish the VME life-support communication area, and build a phased FEP testing and interaction suite combining diagnostic probing (modeled on SunOS test.c / test-ivory), automated scripted command execution (modeled on autoboot.c), and interactive terminal streaming.
 
-Working directory: /home/pl/projects/ivory
+Working directory: .
 Integrity mode: development
 
 ## Reference Sources & Evidence Base
@@ -374,7 +374,7 @@ Integrity mode: development
 
 Implement "debugger on halt" behavior in xl1200-emu, and use this diagnostic facility to resolve why attempting to run UX1200 emulation halts early (at cycle 19-20 / 0o777553163), enabling the emulator to progress through FEP initialization all the way to autoboot and attempt loading the Genera world from the attached disk.
 
-Working directory: /home/pl/projects/ivory
+Working directory: .
 Integrity mode: development
 
 ## Requirements
@@ -426,26 +426,26 @@ User Directive: PAUSE EXECUTION IMMEDIATELY at the closest clean opportunity. Th
 
 Advance the Symbolics Ivory emulator (`xl1200-emu`) through Phases 1 and 2 of the roadmap toward a usable Symbolics Lisp Machine running unmodified Genera 8.3: stabilize the UX1200 Solstice (`--ux1200`, primary) and MacIvory (`--macivory`, secondary) boot and storage pipelines, execute authentic FEP `.flod` overlays from the FEP filesystem, and execute `Load World` (`.ilod`) and `Start` to transition from the Front End Processor into Genera.
 
-Working directory: /home/pl/projects/ivory
+Working directory: .
 Integrity mode: development
 
 ## Reference Material & Verification Resources
 
 Before modifying any code, all agents must read and adhere to:
-- [`AGENTS.md`](file:///home/pl/projects/ivory/AGENTS.md): Repository rules, Nix development environment (`nix develop --command ...`), Jujutsu VCS rules (`jj --no-pager`), 1 GB host memory limit (`./scripts/test_1gb.sh`), and **Section 6 (Strict Prohibition of Synthetic Guest Code & Mock Execution)**.
-- [`docs/DEVELOPER_GUIDE.md`](file:///home/pl/projects/ivory/docs/DEVELOPER_GUIDE.md): Master architectural invariants (40-bit words, 5-byte EPROM packing, fullword `:start-call` vs packed halfwords, `CdrCode::Jump` sequencing, PHT paging, and life-support channels).
-- [`.agents/ATTEMPT_HISTORY.md`](file:///home/pl/projects/ivory/.agents/ATTEMPT_HISTORY.md): Master chronicle of past campaigns, gate verification logs, and the catalog of dead ends and anti-patterns to avoid.
-- Forensic specifications in [`docs/reference/specs/`](file:///home/pl/projects/ivory/docs/reference/specs/):
-  - [`ux1200_cycle20_halt_analysis.md`](file:///home/pl/projects/ivory/docs/reference/specs/ux1200_cycle20_halt_analysis.md)
-  - [`macivory_world_load_apm_spec.md`](file:///home/pl/projects/ivory/docs/reference/specs/macivory_world_load_apm_spec.md)
-  - [`fep_filesystem_spec.md`](file:///home/pl/projects/ivory/docs/reference/specs/fep_filesystem_spec.md)
-  - [`ux1200_life_support_spec.md`](file:///home/pl/projects/ivory/docs/reference/specs/ux1200_life_support_spec.md)
-  - [`solstice_prom_loader_spec.md`](file:///home/pl/projects/ivory/docs/reference/specs/solstice_prom_loader_spec.md)
+- [`AGENTS.md`](../AGENTS.md): Repository rules, Nix development environment (`nix develop --command ...`), Jujutsu VCS rules (`jj --no-pager`), 1 GB host memory limit (`./scripts/test_1gb.sh`), and **Section 6 (Strict Prohibition of Synthetic Guest Code & Mock Execution)**.
+- [`docs/DEVELOPER_GUIDE.md`](../docs/DEVELOPER_GUIDE.md): Master architectural invariants (40-bit words, 5-byte EPROM packing, fullword `:start-call` vs packed halfwords, `CdrCode::Jump` sequencing, PHT paging, and life-support channels).
+- [`.agents/ATTEMPT_HISTORY.md`](ATTEMPT_HISTORY.md): Master chronicle of past campaigns, gate verification logs, and the catalog of dead ends and anti-patterns to avoid.
+- Forensic specifications in [`docs/reference/specs/`](../docs/reference/specs):
+  - [`ux1200_cycle20_halt_analysis.md`](../docs/reference/specs/ux1200_cycle20_halt_analysis.md)
+  - [`macivory_world_load_apm_spec.md`](../docs/reference/specs/macivory_world_load_apm_spec.md)
+  - [`fep_filesystem_spec.md`](../docs/reference/specs/fep_filesystem_spec.md)
+  - [`ux1200_life_support_spec.md`](../docs/reference/specs/ux1200_life_support_spec.md)
+  - [`solstice_prom_loader_spec.md`](../docs/reference/specs/solstice_prom_loader_spec.md)
 - Primary ground truth sources:
-  - Alpha VLM implementation: [`linux-vlm/alpha-emulator/`](file:///home/pl/projects/ivory/linux-vlm/alpha-emulator/) and [`linux-vlm/stub/`](file:///home/pl/projects/ivory/linux-vlm/stub/)
-  - Genera 8.3 system sources: [`genera-original/sys.sct/`](file:///home/pl/projects/ivory/genera-original/sys.sct/) (`i-sys/`, `embedding/`, `storage/`, `ifep/`)
-  - Sun UX life-support C sources: [`genera-original/sun/sun-ux-support/src/`](file:///home/pl/projects/ivory/genera-original/sun/sun-ux-support/src/)
-  - Authentic media assets: [`genera-original/sun/sun-ux-support/ifep/solstice-device.prom`](file:///home/pl/projects/ivory/genera-original/sun/sun-ux-support/ifep/solstice-device.prom), [`genera-original/sys.sct/ifep/`](file:///home/pl/projects/ivory/genera-original/sys.sct/ifep/), [`docs/reference/macivory/fep/Device-PROM`](file:///home/pl/projects/ivory/docs/reference/macivory/fep/Device-PROM), [`docs/reference/macivory/fep/IFEP-Kernel`](file:///home/pl/projects/ivory/docs/reference/macivory/fep/IFEP-Kernel), [`macivory/MacIvory_Virginal_9GB.img`](file:///home/pl/projects/ivory/macivory/MacIvory_Virginal_9GB.img), and [`genera-original/worlds/`](file:///home/pl/projects/ivory/genera-original/worlds/).
+  - Alpha VLM implementation: [`linux-vlm/alpha-emulator/`](../linux-vlm/alpha-emulator) and [`linux-vlm/stub/`](../linux-vlm/stub)
+  - Genera 8.3 system sources: [`genera-original/sys.sct/`](../genera-original/sys.sct) (`i-sys/`, `embedding/`, `storage/`, `ifep/`)
+  - Sun UX life-support C sources: [`genera-original/sun/sun-ux-support/src/`](../genera-original/sun/sun-ux-support/src)
+  - Authentic media assets: [`genera-original/sun/sun-ux-support/ifep/solstice-device.prom`](../genera-original/sun/sun-ux-support/ifep/solstice-device.prom), [`genera-original/sys.sct/ifep/`](../genera-original/sys.sct/ifep), [`docs/reference/macivory/fep/Device-PROM`](../docs/reference/macivory/fep/Device-PROM), [`docs/reference/macivory/fep/IFEP-Kernel`](../docs/reference/macivory/fep/IFEP-Kernel), [`macivory/MacIvory_Virginal_9GB.img`](../macivory/MacIvory_Virginal_9GB.img), and [`genera-original/worlds/`](../genera-original/worlds).
 
 ## Requirements
 
@@ -453,13 +453,13 @@ Before modifying any code, all agents must read and adhere to:
 Resolve the UX1200 early sequencer halt at cycle 20 (`0o777553163`) and harmonize coprocessor reset vector and FEP kernel alignment so both `--ux1200` (primary target) and `--macivory` (secondary target) boot cleanly from their respective authentic PROM and FEP kernel binaries into the interactive FEP command loop without synthetic trampolines or PC overrides.
 
 ### R2. Authentic 1280-Byte `DiskChannel` & Partition Mounting
-Fix the embedded life-support disk subsystem (`EmbDiskChannel`, Channel Type 1) to operate on authentic 1280-byte Ivory disk pages (supporting both 5-byte tagged word pages and 4-byte buffered transfers as specified by command flags), support multi-DAP scatter-gather I/O requests, assert `DiskSignal` in `host_to_guest_signals` upon completion, and support mounting FEP filesystems both from raw FEP partition images and directly from the `FEP0` partition (`0x87d4bb00`) of [`macivory/MacIvory_Virginal_9GB.img`](file:///home/pl/projects/ivory/macivory/MacIvory_Virginal_9GB.img) via streaming file I/O (never reading multi-gigabyte disk images into a flat in-memory `Vec<u8>`).
+Fix the embedded life-support disk subsystem (`EmbDiskChannel`, Channel Type 1) to operate on authentic 1280-byte Ivory disk pages (supporting both 5-byte tagged word pages and 4-byte buffered transfers as specified by command flags), support multi-DAP scatter-gather I/O requests, assert `DiskSignal` in `host_to_guest_signals` upon completion, and support mounting FEP filesystems both from raw FEP partition images and directly from the `FEP0` partition (`0x87d4bb00`) of [`macivory/MacIvory_Virginal_9GB.img`](../macivory/MacIvory_Virginal_9GB.img) via streaming file I/O (never reading multi-gigabyte disk images into a flat in-memory `Vec<u8>`).
 
 ### R3. FEP Overlay Loading (`.flod`) & World Loading (`.ilod`) into Genera Entry
 Enable the guest FEP to read the `FEP0:>` directory, dynamically load `.flod` overlays (such as `I328-LOADERS.FLOD`, `I328-DISK.FLOD`, `I328-DEBUG.FLOD`), and execute the boot sequence (`Hello` / `Load World` of the `.ilod` world image followed by `Start`). Resolve any unimplemented or faulty Ivory macroinstructions, sub-sub-primitives, or address resolution edge cases encountered during `.flod` loading, `.ilod` world map population, and the `Start` transition into Genera execution.
 
 ### R4. Strict Architectural Integrity & Resource Containment
-Strictly enforce [`AGENTS.md § 6`](file:///home/pl/projects/ivory/AGENTS.md): never synthesize guest instruction streams, never overwrite authentic ROM/kernel entry addresses with mock trampolines, and never inject hardcoded strings (such as `"FEP>"` or file names) into guest memory or console queues. All builds and tests must run via `nix develop --command ./scripts/test_1gb.sh` within the 1 GB host address space limit, and all repository commits must use `jj --no-pager` with a session worklog in `.agents/worklog/`.
+Strictly enforce [`AGENTS.md § 6`](../AGENTS.md): never synthesize guest instruction streams, never overwrite authentic ROM/kernel entry addresses with mock trampolines, and never inject hardcoded strings (such as `"FEP>"` or file names) into guest memory or console queues. All builds and tests must run via `nix develop --command ./scripts/test_1gb.sh` within the 1 GB host address space limit, and all repository commits must use `jj --no-pager` with a session worklog in `.agents/worklog/`.
 
 ## Acceptance Criteria
 
@@ -469,7 +469,7 @@ Strictly enforce [`AGENTS.md § 6`](file:///home/pl/projects/ivory/AGENTS.md): n
 
 ### Storage & FEP Filesystem Verification
 - [ ] `DiskChannel` accurately calculates 1280-byte page offsets, processes multi-DAP scatter-gather transfers, and asserts `DiskSignal` in `host_to_guest_signals`.
-- [ ] Mounting [`macivory/MacIvory_Virginal_9GB.img`](file:///home/pl/projects/ivory/macivory/MacIvory_Virginal_9GB.img) (or a partition slice) via streaming file I/O locates the `FEP0` partition at `0x87d4bb00` and allows the guest FEP to read the 27-entry root directory (`FEPD` at DPN 65) and file extents without exceeding the 1 GB host memory limit.
+- [ ] Mounting [`macivory/MacIvory_Virginal_9GB.img`](../macivory/MacIvory_Virginal_9GB.img) (or a partition slice) via streaming file I/O locates the `FEP0` partition at `0x87d4bb00` and allows the guest FEP to read the 27-entry root directory (`FEPD` at DPN 65) and file extents without exceeding the 1 GB host memory limit.
 
 ### Overlay (`.flod`) & World Load (`.ilod`) Execution
 - [ ] Driving the interactive FEP console to load `.flod` overlays (`I328-LOADERS.FLOD`) succeeds through genuine guest CPU execution and `DiskChannel` DMA transfers.

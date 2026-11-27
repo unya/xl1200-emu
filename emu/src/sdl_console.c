@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * sdl_console.c — SDL3 Resizable Letterbox Display (Overscan Trim / Full),
  *                 Authentic XL1200 Status LED Strip (NMI/RST/PAUSE/OFF + Live
  *                 Ethernet & SCSI LEDs + Clickable KM/CD/TAPE Popovers +
@@ -218,6 +220,16 @@ uint32_t sdl_console_get_keymap(const Xl1200Console *con) {
         return (uint32_t)state->keymap.profile;
     }
     return g_active_keymap_id;
+}
+
+static bool g_powered_off = false;
+
+void sdl_console_set_powered_off(Xl1200Console *con, bool powered_off) {
+    (void)con;
+    g_powered_off = powered_off;
+    if (con) {
+        __atomic_store_n(&con->vram_dirty, true, __ATOMIC_RELEASE);
+    }
 }
 
 void sdl_console_set_media_label(Xl1200Console *con, uint8_t target_id, const char *path_or_null) {
@@ -586,7 +598,7 @@ static void capture_status_snap(const IvoryMem *mem, VideoStatusSnap *out) {
     out->eth_cd = board->eth.cd_events;
 }
 
-static int32_t render_status_bar_snap(bool cpu_halted, bool cpu_paused,
+static int32_t render_status_bar_snap(bool powered_off, bool cpu_halted, bool cpu_paused,
                                       bool mouse_captured, uint32_t keymap_id,
                                       const VideoStatusSnap *snap,
                                       VideoLedHoldState *holds,
@@ -689,7 +701,10 @@ static int32_t render_status_bar_snap(bool cpu_halted, bool cpu_paused,
                                    "CAP", BADGE_BG_DARK, BADGE_CYAN, BADGE_CYAN);
     }
 
-    if (cpu_halted) {
+    if (powered_off) {
+        right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
+                                   "POWER OFF", BADGE_AMBER, BADGE_AMBER, BADGE_TEXT_DARK);
+    } else if (cpu_halted) {
         right_x = draw_badge_right(dst, w, total_h, right_x, (int32_t)bar_y,
                                    "HALT", BADGE_HALT_RED, BADGE_HALT_RED, ARGB_WHITE);
     } else if (cpu_paused) {
@@ -775,7 +790,7 @@ static void render_status_bar(Xl1200Console *con, const IvoryMem *mem,
     SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
     uint32_t km_id = state ? (uint32_t)state->keymap.profile : g_active_keymap_id;
 
-    int32_t leftmost_x = render_status_bar_snap(con->cpu_halted, con->cpu_paused,
+    int32_t leftmost_x = render_status_bar_snap(g_powered_off, con->cpu_halted, con->cpu_paused,
                                                 con->mouse_captured, km_id,
                                                 &snap, &holds,
                                                 dst, w, total_h, bar_y);
@@ -1631,7 +1646,7 @@ static void *video_rec_worker_main(void *arg) {
                                  s->src_x, s->src_y,
                                  rec->argb_buf, rec->width, s->blit_h);
             if (s->draw_bar && rec->height >= (s->blit_h + XL1200_STATUS_BAR_HEIGHT)) {
-                (void)render_status_bar_snap(s->cpu_halted, s->cpu_paused,
+                (void)render_status_bar_snap(false, s->cpu_halted, s->cpu_paused,
                                              s->mouse_captured, s->keymap_id,
                                              &s->status, &w->holds,
                                              rec->argb_buf, rec->width, rec->height,

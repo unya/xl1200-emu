@@ -3,9 +3,9 @@
 The **NXP1000** was commercialized by Symbolics from the unreleased **"Minima"** project — an embedded, headless, fault-tolerant realtime Lisp machine designed for mission-critical server environments. Internally designated the **Domino** platform, it replaces traditional workstation video hardware with an **Intel 8032 microcontroller**, dual **Intel 82596 Ethernet** ports, a **Dallas DS1286 RTC/Watchdog/NVRAM**, and a high-speed **32 KWord dedicated I/O SRAM buffer**.
 
 Ground truth sources:
-- [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/io-register-definitions.lisp)
-- [`genera-original/sys.sct/i-sys/domino-scsi-hardware.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/domino-scsi-hardware.lisp)
-- [`genera-original/sys.sct/i-sys/8032-driver.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/8032-driver.lisp)
+- [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](../../genera-original/sys.sct/i-sys/io-register-definitions.lisp)
+- [`genera-original/sys.sct/i-sys/domino-scsi-hardware.lisp`](../../genera-original/sys.sct/i-sys/domino-scsi-hardware.lisp)
+- [`genera-original/sys.sct/i-sys/8032-driver.lisp`](../../genera-original/sys.sct/i-sys/8032-driver.lisp)
 
 ---
 
@@ -47,7 +47,7 @@ Physical Address Range        Size       Description
   - Front-panel key switches and status LED displays.
   - Auxiliary serial diagnostic console.
   - Watchdog heartbeat supervision.
-- Handshake protocol in [`8032-driver.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/8032-driver.lisp):
+- Handshake protocol in [`8032-driver.lisp`](../../genera-original/sys.sct/i-sys/8032-driver.lisp):
   - Ivory writes command packets and reads status responses through the mailbox register with hardware attention strobes.
 
 ### B. Flags & Debug Switch Register (`#x41001000`)

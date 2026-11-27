@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Launcher for Symbolics XL1200 emulator using a clean-installed XL1200 FEPFS disk.
 # Creates an empty native XL1200 FEPFS disk on first run (or --recreate) and boots
 # with the Genera 8.3 CD-ROM attached for authentic `Disk Restore` installation;

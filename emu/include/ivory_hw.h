@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * ivory_hw.h — Symbolics Ivory Processor & Merlin-II Hardware Reference Header
  *
  * Clean-room C99/C11 architectural definitions for the Symbolics Ivory VLSI

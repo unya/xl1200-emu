@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * cpu_zen4_loop.S — OS-Independent x86-64 Zen 4 Assembly Hot Loop (SysV + Win64)
  *
  * Clean-room assembly implementation derived strictly from:

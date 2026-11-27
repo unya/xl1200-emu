@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * asm_abi.h — Cross-OS x86-64 Assembly ABI Shim (System V AMD64 & Windows x64)
  *
  * Isolates calling convention, stack frame, unwind directives (.seh_* vs .cfi_*),

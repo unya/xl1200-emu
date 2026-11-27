@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * core_loader.c — Hot-Reloadable libivory_core (.so / .dll) Dynamic Loader
  *
  * Clean-room C11 portable dynamic loader with unique temp-file copy

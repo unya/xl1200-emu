@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * snapshot.c — Dirty-Page COW Checkpoints, Deterministic Input Log,
  *              and Versioned Sparse .snap Save/Load
  *

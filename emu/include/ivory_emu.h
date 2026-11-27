@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * ivory_emu.h — Clean-room C11 Shared Interface Header for XL1200 Emulator
  *
  * Ground-truth sources:
@@ -108,6 +110,9 @@ typedef struct IvoryCheckpointStore IvoryCheckpointStore;
 #define IFEP_HEADER_BYTES 30U
 #define IFEP_MAX_SECTIONS 64U
 #define IFEP_SENTINEL     UINT32_C(0xFFFFFFFF)
+#define IFEP_ROM_CHIP_BYTES 65536U    /* one 27C512 Boot PROM EPROM */
+#define IFEP_ROM_LO_PART    "115988"  /* low-half chip part number  */
+#define IFEP_ROM_HI_PART    "115989"  /* high-half chip part number */
 
 typedef struct IfepSection {
     uint32_t   vma_base;
@@ -128,6 +133,12 @@ struct IfepImage {
 
 IvoryStatus      ifep_load_file(const char *path, IfepImage *out);
 IvoryStatus      ifep_load_buffer(const uint8_t *buf, size_t len, IfepImage *out);
+/* Load a Boot PROM from either one combined IFEP image (hi_path NULL/empty) or
+ * two raw EPROM chip dumps (115988 low + 115989 high) joined in order. A lone
+ * 64 KiB low-chip dump is auto-paired with its 115989 sibling file. */
+IvoryStatus      ifep_load_rom_files(const char *lo_path, const char *hi_path, IfepImage *out);
+/* ".../115988-e.bin" -> ".../115989-e.bin" if that file exists (case variants tried). */
+bool             ifep_guess_rom_hi_path(const char *lo_path, char *out, size_t cap);
 void             ifep_free(IfepImage *img);
 IvoryStatus      ifep_install(const IfepImage *img, IvoryMem *mem);
 const IvoryWord *ifep_lookup_vma(const IfepImage *img, uint32_t vma);
@@ -425,6 +436,8 @@ void        sdl_console_set_ui_callbacks(Xl1200Console *con, const Xl1200UiCallb
 void        sdl_console_set_keymap(Xl1200Console *con, uint32_t keymap_id);
 uint32_t    sdl_console_get_keymap(const Xl1200Console *con);
 void        sdl_console_set_media_label(Xl1200Console *con, uint8_t target_id, const char *path_or_null);
+/* Status bar shows "POWER OFF" until the machine is first powered on (GUI). */
+void        sdl_console_set_powered_off(Xl1200Console *con, bool powered_off);
 
 IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
                             Xl1200Console *con, const IvoryMem *mem, uint32_t cur_clock_us);
@@ -1021,7 +1034,9 @@ typedef struct DebugCtlServer {
     uint64_t              idle_yield_count;
     uint64_t              idle_yield_us;
     const char           *boot_rom_path;
+    const char           *boot_rom_hi_path; /* optional 115989 high chip */
     const char           *boot_kernel_path;
+    bool                  powered_off;      /* GUI: no firmware loaded until Power On */
     uint32_t              boot_entry_vma;
     Xl1200VideoRec        video_rec;
     void                 *serial_host; /* Xl1200SerialHost * (shell-owned) */

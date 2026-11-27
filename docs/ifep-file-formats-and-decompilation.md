@@ -81,8 +81,8 @@ $$\frac{1280\text{ bytes}}{20\text{ bytes/chunk}} \times 4\text{ words/chunk} = 
 
 | File Name | Size (Bytes) | 1,280B Pages | Decoded Words | Role / Description |
 |---|---|---|---|---|
-| [`i328-kernel.fep.~44~`](file:///home/pl/projects/ivory/genera-original/sys.sct/ifep/i328-kernel.fep.~44~) | 247,040 | 193 | 49,408 | Resident FEP Operating System Kernel. Contains full device drivers, cold load stream, SCSI disk drivers, and command evaluator. |
-| [`i325-bol.fep.~11~`](file:///home/pl/projects/ivory/genera-original/sys.sct/ifep/i325-bol.fep.~11~) | 390,400 | 305 | 78,080 | Boot Overlay Loader (BOL). Used for initial cold-load and hardware setup. |
+| [`i328-kernel.fep.~44~`](../genera-original/sys.sct/ifep/i328-kernel.fep.~44~) | 247,040 | 193 | 49,408 | Resident FEP Operating System Kernel. Contains full device drivers, cold load stream, SCSI disk drivers, and command evaluator. |
+| [`i325-bol.fep.~11~`](../genera-original/sys.sct/ifep/i325-bol.fep.~11~) | 390,400 | 305 | 78,080 | Boot Overlay Loader (BOL). Used for initial cold-load and hardware setup. |
 
 ---
 

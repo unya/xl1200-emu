@@ -3,11 +3,11 @@
 This document specifies the silicon revisions of the Symbolics Ivory processor (I-Machine) and details the physical motherboard families (**Merlin**, **Domino**, **MacIvory**, and **Zora**) that integrate it.
 
 All specifications are derived directly from canonical Genera 8.3 sources:
-- [`genera-original/sys.sct/i-sys/configuration.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/configuration.lisp) (`si:machine-model`, `local-boards`, board flavors, ECO registers)
-- [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/io-register-definitions.lisp) (Merlin ECO & interrupt registers; Domino registers and DS1286 NVRAM)
-- [`genera-original/sys.sct/i-sys/sysdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdef.lisp) (`%REGISTER-CHIP-REVISION`, ALU Rev 3 bits, memory controls)
-- [`genera-original/sys.sct/i-sys/sysdf1.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdf1.lisp) (Rev 4 registers: address mask, microsecond clock)
-- [`genera-original/sys.sct/i-sys/opdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/opdef.lisp) & [`i-compiler/i-instruction-set.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-compiler/i-instruction-set.lisp) (canonical opcode tables)
+- [`genera-original/sys.sct/i-sys/configuration.lisp`](../genera-original/sys.sct/i-sys/configuration.lisp) (`si:machine-model`, `local-boards`, board flavors, ECO registers)
+- [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](../genera-original/sys.sct/i-sys/io-register-definitions.lisp) (Merlin ECO & interrupt registers; Domino registers and DS1286 NVRAM)
+- [`genera-original/sys.sct/i-sys/sysdef.lisp`](../genera-original/sys.sct/i-sys/sysdef.lisp) (`%REGISTER-CHIP-REVISION`, ALU Rev 3 bits, memory controls)
+- [`genera-original/sys.sct/i-sys/sysdf1.lisp`](../genera-original/sys.sct/i-sys/sysdf1.lisp) (Rev 4 registers: address mask, microsecond clock)
+- [`genera-original/sys.sct/i-sys/opdef.lisp`](../genera-original/sys.sct/i-sys/opdef.lisp) & [`i-compiler/i-instruction-set.lisp`](../genera-original/sys.sct/i-compiler/i-instruction-set.lisp) (canonical opcode tables)
 
 ---
 
@@ -70,7 +70,7 @@ Multibus / OEM embedded Ivory board variant reporting machine model `:|MB400|`.
 
 ## 3. Instruction Set Architecture Summary
 
-Ivory macroinstructions are decoded from 40-bit tagged words into 18-bit halfwords (Even `<17:0>`, Odd `<35:18>`) or fullword instructions (`0o50`..`0o57`), defined canonically in [`genera-original/sys.sct/i-sys/opdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/opdef.lisp):
+Ivory macroinstructions are decoded from 40-bit tagged words into 18-bit halfwords (Even `<17:0>`, Odd `<35:18>`) or fullword instructions (`0o50`..`0o57`), defined canonically in [`genera-original/sys.sct/i-sys/opdef.lisp`](../genera-original/sys.sct/i-sys/opdef.lisp):
 
 - **Arithmetic & Logic**: `Add` (`0o300`), `Sub` (`0o301`), `Multiply` (`0o202`), `Quotient` (`0o203`), `UnaryMinus` (`0o114`), `Logand` (`0o302`), `Logior` (`0o304`), `Logxor` (`0o305`).
 - **Predicates**: `Eq` (`0o270`), `Eql` (`0o263`), `EqualNumber` (`0o260`), `Greaterp` (`0o262`), `Lessp` (`0o261`), `Zerop` (`0o34`), `Plusp` (`0o36`), `Minusp` (`0o35`), `TypeMember` (`0o40`..`0o47`).

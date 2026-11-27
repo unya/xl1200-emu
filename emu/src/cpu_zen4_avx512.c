@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * cpu_zen4_avx512.c — Stateless Runtime CPUID/XGETBV Dispatch & Zen 4 AVX-512 C Kernels
  *
  * Compiled with -march=znver4 under ISA_MODE=runtime on x86_64 (Linux GCC &

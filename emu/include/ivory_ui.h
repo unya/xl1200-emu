@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * ivory_ui.h — SDL3 Overlay Contract & microui Workbench API
  *
  * Clean-room C11 public interface connecting sdl_console.c (passive hardware

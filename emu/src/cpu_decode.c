@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * cpu_decode.c — Decoded Instruction Page Cache (IvoryDcache) & Scalar Decoder
  *
  * Pure leaf compilation unit (zero dependencies on cpu.c, mem.c, or core_api.c)

@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * fpa_w3x64.c — Weitek W3164/W3364 Floating-Point Coprocessor (FPA)
  *
  * Clean-room C11 implementation derived exclusively from:

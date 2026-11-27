@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * console_hw.c — Symbolics XL1200 Console, Dual-Channel SCN68562 DUSCC (Ch. A/B),
  *                4-Channel Intel 8237A DMAC, Am8158 Video Timing, Video/Audio
  *                Control, and SLB Input Hardware

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # End-to-end hardware puppet regression test suite for XL1200 emulator.
-# Runs unmodified ivory-fep-roms/fep330/rom.dump in --headless mode with zero
+# Runs unmodified FEP 3.30 Boot PROM (115988-e.bin + 115989-e.bin or rom.dump) in --headless mode with zero
 # synthetic guest code.
 
 set -euo pipefail
@@ -11,7 +12,7 @@ REPO_ROOT="$(cd "${EMU_DIR}/.." && pwd)"
 
 EMU_BIN="${EMU_BIN:-${EMU_DIR}/build/ivory-xl1200}"
 CONVERT_BIN="${CONVERT_BIN:-${EMU_DIR}/build/ivory-fep-convert}"
-ROM_PATH="${ROM_PATH:-${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump}"
+ROM_DIR="${IVORY_FEP_ROM_DIR:-${REPO_ROOT}/ivory-fep-roms/fep330}"
 CDROM_PATH="${CDROM_PATH:-${REPO_ROOT}/macivory/macivory_cdrom.iso}"
 
 HEADLESS_ARGS=(--headless)
@@ -24,9 +25,23 @@ if [[ ! -x "${EMU_BIN}" ]]; then
     exit 1
 fi
 
-if [[ ! -f "${ROM_PATH}" ]]; then
-    echo "FAIL: authentic Boot PROM not found: ${ROM_PATH}" >&2
-    exit 1
+ROM_ARGS=()
+if [[ -n "${ROM_PATH:-}" ]]; then
+    if [[ ! -f "${ROM_PATH}" ]]; then
+        echo "SKIP: authentic Boot PROM not found at ROM_PATH=${ROM_PATH} (supply your own 115988/115989 .bin or rom.dump; see README.md)"
+        exit 77
+    fi
+    ROM_ARGS=("${ROM_ARGS[@]}")
+    if [[ -n "${ROM_HI_PATH:-}" ]]; then
+        ROM_ARGS+=(--rom-hi "${ROM_HI_PATH}")
+    fi
+elif [[ -f "${ROM_DIR}/115988-e.bin" && -f "${ROM_DIR}/115989-e.bin" ]]; then
+    ROM_ARGS=(--rom "${ROM_DIR}/115988-e.bin" --rom-hi "${ROM_DIR}/115989-e.bin")
+elif [[ -f "${ROM_DIR}/rom.dump" ]]; then
+    ROM_ARGS=(--rom "${ROM_DIR}/rom.dump")
+else
+    echo "SKIP: authentic FEP 3.30 Boot PROM not found in ${ROM_DIR} (supply 115988-e.bin + 115989-e.bin or rom.dump; see README.md)"
+    exit 77
 fi
 
 extract_field() {
@@ -63,7 +78,7 @@ fail_with_output() {
 # ==============================================================================
 echo "=== E2E Check 1: Unattended boot past ESDI init (45M steps) ==="
 OUT1="$("${EMU_BIN}" \
-    --rom "${ROM_PATH}" \
+    "${ROM_ARGS[@]}" \
     ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
     --puppet "step 45000000; state")"
 
@@ -96,7 +111,7 @@ echo "PASS [Check 1]: instr=${INSTR1} leds=${LEDS1} vram_nonbg=${NONBG1} halted=
 # ==============================================================================
 echo "=== E2E Check 2: Interactive Device PROM menu (SLB + 8237 RX DMA) ==="
 OUT2="$("${EMU_BIN}" \
-    --rom "${ROM_PATH}" \
+    "${ROM_ARGS[@]}" \
     ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
     --puppet 'step 3100000; key Space; wait-vram 1000000 50000; state; type 0\r; wait-vram 20000000 50000; state')"
 
@@ -164,7 +179,7 @@ echo "PASS [Check 2]: vram_nonbg progression ${NONBG2_PRE} -> ${NONBG2_1} -> ${N
 echo "=== E2E Check 3: --puppet-stdio interactive line protocol ==="
 OUT3="$(printf 'state\nstep 100000\nmouse 5 -3 1\nstate\nquit\n' | \
     "${EMU_BIN}" \
-    --rom "${ROM_PATH}" \
+    "${ROM_ARGS[@]}" \
     ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
     --puppet-stdio)"
 
@@ -204,7 +219,7 @@ echo "PASS [Check 3]: --puppet-stdio returned 5/5 OK responses (instr ${INSTR3_0
 if [[ -f "${CDROM_PATH}" ]]; then
     echo "=== E2E Check 4: Live CD-ROM IFEP Kernel boot -> FEP Command: + Help ==="
     OUT4="$("${EMU_BIN}" \
-        --rom "${ROM_PATH}" \
+        "${ROM_ARGS[@]}" \
         --cdrom "${CDROM_PATH}" \
         ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
         --puppet 'step 3100000; key Space; wait-vram 1000000 50000; type 1\r; wait-vram 20000000 50000; type 4\r; wait-vram 2000000 50000; wait-vram 5000000 50000; wait-vram 2000000 50000; type Y\r; step 6000000; type Y\r; step 25000000; state; key Help; step 4000000; state')"
@@ -271,7 +286,7 @@ if [[ -f "${CDROM_PATH}" ]]; then
     SHA5_BEFORE="$(sha256sum "${TMP_FEPFS}" | awk '{print $1}')"
 
     OUT5="$("${EMU_BIN}" \
-        --rom "${ROM_PATH}" \
+        "${ROM_ARGS[@]}" \
         --cdrom "${CDROM_PATH}" \
         --disk-overlay "${TMP_FEPFS}" \
         --overlay-file "${TMP_OVL}" \
@@ -357,7 +372,7 @@ trap cleanup_check6 EXIT
 dd if=/dev/zero of="${TMP_DISK6}" bs=1280 count=16 status=none
 printf '\xff\xff\xff\xff' > "${TMP_TAPE6}"
 
-"${EMU_BIN}" ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} --debug-sock "${DBG_SOCK}" --rom "${ROM_PATH}" \
+"${EMU_BIN}" ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} --debug-sock "${DBG_SOCK}" "${ROM_ARGS[@]}" \
     --eth-mac 08:00:05:34:56:78 \
     --scsi-disk "2:${TMP_DISK6}:ro" \
     --scsi-tape "5:${TMP_TAPE6}:rw" >/tmp/e2e_xl1200_dbg_$$.log 2>&1 &
@@ -454,7 +469,7 @@ fi
 
 # Verify --overscan full produces full 1152x924 composite panel PPM
 TMP_PANEL_FULL="/tmp/e2e_xl1200_panel_full_$$.ppm"
-"${EMU_BIN}" ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} --rom "${ROM_PATH}" \
+"${EMU_BIN}" ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} "${ROM_ARGS[@]}" \
     --overscan full --steps 1 --dump-panel-ppm "${TMP_PANEL_FULL}" >/dev/null 2>&1
 PPM_FULL_HDR="$(head -n 2 "${TMP_PANEL_FULL}" | tr '\n' ' ')"
 rm -f "${TMP_PANEL_FULL}"
@@ -484,7 +499,7 @@ if [[ -e "${DBG_SOCK}" ]]; then
 fi
 
 # Verify SIGINT while paused also wakes immediately and cleanly unlinks socket
-"${EMU_BIN}" ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} --debug-sock "${DBG_SOCK}" --rom "${ROM_PATH}" >/tmp/e2e_xl1200_dbg_$$.log 2>&1 &
+"${EMU_BIN}" ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} --debug-sock "${DBG_SOCK}" "${ROM_ARGS[@]}" >/tmp/e2e_xl1200_dbg_$$.log 2>&1 &
 EMU_PID=$!
 SOCK_READY=0
 for _ in $(seq 1 100); do

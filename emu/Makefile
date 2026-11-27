@@ -269,14 +269,20 @@ $(BUILD_DIR)/test_ui_workbench$(EXE_EXT): $(TEST_DIR)/test_ui_workbench.c $(OBJ_
 $(BUILD_DIR) $(OBJ_DIR) $(CORE_OBJ_DIR) $(TEST_OBJ_DIR) $(VENDOR_OBJ_DIR):
 	mkdir -p $@
 
+# Exit code 77 = test skipped (user-supplied Boot PROM / media not present).
 test: $(TEST_BINS)
-	@for t in $(TEST_BINS); do \
+	@pass=0; skip=0; for t in $(TEST_BINS); do \
 		echo "=== Running $$t ==="; \
-		./$$t || exit 1; \
-	done
+		./$$t; rc=$$?; \
+		if [ $$rc -eq 77 ]; then skip=$$((skip+1)); echo "--- SKIPPED $$t"; \
+		elif [ $$rc -ne 0 ]; then echo "--- FAILED $$t (exit $$rc)"; exit 1; \
+		else pass=$$((pass+1)); fi; \
+	done; echo "=== Tests: $$pass passed, $$skip skipped ==="
 
 test-e2e: all
-	./$(TEST_DIR)/test_e2e_puppet.sh
+	@./$(TEST_DIR)/test_e2e_puppet.sh; rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "--- SKIPPED test-e2e (no Boot PROM)"; exit 0; fi; \
+	exit $$rc
 
 dist-win:
 	$(MAKE) TARGET_OS=windows all
@@ -363,13 +369,25 @@ test-win: dist-win
 	DIST_WIN="$$(run_wine winepath -w "$$(pwd)/build-win/dist")"; \
 	BUILD_WIN="$$(run_wine winepath -w "$$(pwd)/build-win")"; \
 	WINE_DLL_PATH="$$DIST_WIN;$$BUILD_WIN"; \
-	for t in build-win/test_*.exe; do \
+	pass=0; skip=0; for t in build-win/test_*.exe; do \
 		echo "=== [Wine] $$t ==="; \
-		run_wine "$$WINE_BASE" "$$t" || exit 1; \
-	done
+		run_wine "$$WINE_BASE" "$$t"; rc=$$?; \
+		if [ $$rc -eq 77 ]; then skip=$$((skip+1)); echo "--- SKIPPED $$t"; \
+		elif [ $$rc -ne 0 ]; then exit 1; \
+		else pass=$$((pass+1)); fi; \
+	done; echo "=== [Wine] Tests: $$pass passed, $$skip skipped ==="
 
 test-e2e-win: dist-win
 	@set -eu; \
+	ROM_DIR="$${IVORY_FEP_ROM_DIR:-../ivory-fep-roms/fep330}"; \
+	if [ -f "$$ROM_DIR/115988-e.bin" ] && [ -f "$$ROM_DIR/115989-e.bin" ]; then \
+		ROM_ARGS="--rom $$ROM_DIR/115988-e.bin --rom-hi $$ROM_DIR/115989-e.bin"; \
+	elif [ -f "$$ROM_DIR/rom.dump" ]; then \
+		ROM_ARGS="--rom $$ROM_DIR/rom.dump"; \
+	else \
+		echo "SKIP: test-e2e-win (FEP 3.30 Boot PROM not found in $$ROM_DIR; see README.md)"; \
+		exit 0; \
+	fi; \
 	WINE_BIN="$$(command -v wine64 || command -v wine)"; \
 	if [ -z "$$WINE_BIN" ]; then echo "ERROR: neither wine64 nor wine found in PATH" >&2; exit 1; fi; \
 	WINE_DIR="$$(dirname "$$WINE_BIN")"; \
@@ -395,7 +413,7 @@ test-e2e-win: dist-win
 	DIST_WIN="$$(run_wine winepath -w "$$(pwd)/build-win/dist")"; \
 	BUILD_WIN="$$(run_wine winepath -w "$$(pwd)/build-win")"; \
 	WINE_DLL_PATH="$$DIST_WIN;$$BUILD_WIN"; \
-	run_wine "$$WINE_BASE" build-win/ivory-xl1200.exe --headless --no-debug-sock --no-debug-pipe --rom ../ivory-fep-roms/fep330/rom.dump --script tests/e2e_suite.scm
+	run_wine "$$WINE_BASE" build-win/ivory-xl1200.exe --headless --no-debug-sock --no-debug-pipe $$ROM_ARGS --script tests/e2e_suite.scm
 
 clean:
 	rm -rf build build-win

@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * fep_convert.c — Standalone MacIvory FEPFS -> XL1200 Little-Endian SCSI Disk Converter,
  *                 Blank/FEPFS/SIMH-Tape Image Creator, and Image Inspector
  *

@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * emu_script.c — Vendored s7 Scheme Machine Configuration, Hook Dispatch &
  *                Pure-Scheme call/cc Cooperative Workbench
  *
@@ -557,13 +559,25 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
             }
             tmp.ram_mw = (uint32_t)s7_integer(v);
         } else if (kw_eq(sc, k, "rom")) {
+            /* "combined.dump" | '("115988-x.bin" "115989-x.bin") | #f */
             if (s7_is_string(v)) {
                 resolve_cfg_path(ctx->base_dir, s7_string(v), tmp.rom_path, sizeof(tmp.rom_path));
+                tmp.rom_hi_path[0] = '\0';
+            } else if (s7_is_pair(v) && s7_list_length(sc, v) == 2 &&
+                       s7_is_string(s7_car(v)) && s7_is_string(s7_cadr(v))) {
+                resolve_cfg_path(ctx->base_dir, s7_string(s7_car(v)), tmp.rom_path,
+                                 sizeof(tmp.rom_path));
+                resolve_cfg_path(ctx->base_dir, s7_string(s7_cadr(v)), tmp.rom_hi_path,
+                                 sizeof(tmp.rom_hi_path));
             } else if (!s7_boolean(sc, v)) {
                 tmp.rom_path[0] = '\0';
+                tmp.rom_hi_path[0] = '\0';
             } else {
-                return s7_wrong_type_arg_error(sc, "define-machine :rom", 0, v, "string or #f");
+                return s7_wrong_type_arg_error(sc, "define-machine :rom", 0, v,
+                                               "string, list of 2 strings (low high), or #f");
             }
+        } else if (kw_eq(sc, k, "autostart")) {
+            tmp.autostart = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "kernel")) {
             if (s7_is_string(v)) {
                 resolve_cfg_path(ctx->base_dir, s7_string(v), tmp.kernel_path, sizeof(tmp.kernel_path));
@@ -803,7 +817,15 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
     fprintf(fp, "  :rtc-offset   %" PRId64 "\n", cfg->identity.rtc_offset_sec);
     fprintf(fp, "  :ram-mw       %u\n", cfg->ram_mw ? cfg->ram_mw : 8U);
     fputs("  :rom          ", fp);
-    write_opt_scm_str(fp, cfg->rom_path);
+    if (cfg->rom_path[0] != '\0' && cfg->rom_hi_path[0] != '\0') {
+        fputs("'(", fp);
+        append_escaped_scm_str(fp, cfg->rom_path);
+        fputc(' ', fp);
+        append_escaped_scm_str(fp, cfg->rom_hi_path);
+        fputc(')', fp);
+    } else {
+        write_opt_scm_str(fp, cfg->rom_path);
+    }
     fputc('\n', fp);
     fputs("  :kernel       ", fp);
     write_opt_scm_str(fp, cfg->kernel_path);
@@ -813,6 +835,9 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
     fputc('\n', fp);
     fprintf(fp, "  :clock        %s\n", clock_rt ? ":realtime" : ":deterministic");
     fprintf(fp, "  :idle-yield   %s\n", cfg->idle_yield ? "#t" : "#f");
+    if (cfg->autostart) {
+        fputs("  :autostart    #t\n", fp);
+    }
     fprintf(fp, "  :overscan     %s\n", cfg->overscan_trim ? ":trim" : ":full");
     fprintf(fp, "  :keymap       :%s\n", km_name);
     fprintf(fp, "  :mouse-mode   %s\n", cfg->mouse_capture ? ":capture" : ":relative");
@@ -1646,6 +1671,8 @@ static s7_pointer scm_emu_pause(s7_scheme *sc, s7_pointer args) {
     return s7_t(sc);
 }
 
+static void sync_identity_and_nvram_locked(const EmuScriptHost *h);
+
 static s7_pointer scm_emu_resume(s7_scheme *sc, s7_pointer args) {
     (void)args;
     EmuScriptCtx *ctx = ctx_from_s7(sc);
@@ -1654,6 +1681,28 @@ static s7_pointer scm_emu_resume(s7_scheme *sc, s7_pointer args) {
     }
     const IvoryCoreApi *api = host_api(ctx->host);
     host_lock(ctx->host);
+    if (ctx->host->dbg->powered_off) {
+        /* Resuming a powered-off machine == pressing Power On. */
+        char err_buf[256] = {0};
+        IvoryStatus st = debug_ctl_power_reset(ctx->host->dbg, ctx->host->cpu, ctx->host->board,
+                                               true, err_buf, sizeof(err_buf));
+        if (st == IVORY_OK) {
+            sync_identity_and_nvram_locked(ctx->host);
+            if (ctx->host->set_paused) {
+                ctx->host->set_paused(ctx->host->host_ctx, false);
+            }
+        }
+        host_unlock(ctx->host);
+        if (st != IVORY_OK) {
+            return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                            s7_list(sc, 1, s7_make_string(sc, err_buf[0] ? err_buf
+                                                              : "power-on failed")));
+        }
+        if (ctx->host->request_wake) {
+            ctx->host->request_wake(ctx->host->host_ctx);
+        }
+        return s7_t(sc);
+    }
     if (ctx->host->cpu->halted) {
         host_unlock(ctx->host);
         return s7_f(sc);

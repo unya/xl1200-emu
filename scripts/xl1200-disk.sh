@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Disk and tape image management tool for Symbolics XL1200 emulator.
 # Wraps ivory-fep-convert to create, batch-provision, list, and inspect
 # XL1200 Initial FEPFS disks, blank 1280B-sector disks, and SIMH .tap tapes.

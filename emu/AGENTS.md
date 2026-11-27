@@ -1,8 +1,9 @@
 # Clean-Room C11 XL1200 Emulator (`emu/`) Invariants
 
 ## 1. Clean-Room Source Boundaries
-- **Permitted sources only**: Consult only `genera-original/`, `I_Machine/`, and `docs/hardware-reference/` when verifying Ivory, Merlin, IFEP, or Genera behavior.
-- **Strictly forbidden**: Never read, inspect, grep, or cite `linux-vlm/`, `xl1200-emu/`, or `archive/`.
+- **Permitted sources only**: Consult only `genera-original/`, `I_Machine/`, and `docs/hardware-reference/` when verifying Ivory, Merlin, IFEP, or Genera behavior. `genera-original/` and `I_Machine/` are local-only, git-ignored copies (`scripts/fetch-assets.sh --docs` fetches `I_Machine/`); never commit them.
+- **No copied text**: Source comments may cite these as *"behavior cross-checked against …"* provenance notes, but must not reproduce multi-line passages from them.
+- **Strictly forbidden**: Never read, inspect, grep, or cite `linux-vlm/` (GPL-3.0, fetched locally by `scripts/fetch-linux-vlm.sh` for docs work only) or the removed Rust prototype (`xl1200-emu`, `archive/`, `crates/` in old history).
 
 ## 2. `libivory_core.so` Hot-Reload ABI & ELF Hygiene
 - **Frozen state struct sizes**: Maintain `sizeof(IvoryCpu) == 4096U` and `sizeof(MerlinBoard) == 278528U` across live reloads. Never append fields that grow these structs; store new internal device state in bus-isolated unused register slots (for example `WD_REG_INT_ACTIVE_TARGET = 0x1DU` in `WD33C93A` state) so guest MMIO stays isolated and live hot-reload state remains ABI-compatible.
@@ -18,9 +19,11 @@
 - **WD33C93A Multi-Chunk DMA (`> 32 KiB` Merlin SCSI Transfers)**:
   - Merlin's SCSI SRAM ring buffer is `32 KiB`, whereas Genera streams (such as `iso9660-input-stream-mixin`) issue `64 KiB` `READ_10` requests.
   - When chunk DMA finishes with remaining transfer count, pause at `command-phase = 0x45` (`0x19` Data-In / `0x18` Data-Out) and resume cleanly on `scsi-transfer-reconnect`. Because `scsi-transfer-reconnect` clears `DEST_ID<2:0>` to `0`, track the active target in bus-isolated `WD_REG_INT_ACTIVE_TARGET` (`0x1DU`).
+- **Boot PROM files**: `ifep_load_rom_files(lo, hi)` joins the two raw chip dumps (`115988-*.bin` low ‖ `115989-*.bin` high, byte-identical to `rom.dump`) and parses the result as one `IFEP prom` image; `hi == NULL` loads a combined image. `--rom <115988>` alone auto-pairs the sibling via `ifep_guess_rom_hi_path`. Config form: `:rom '("115988-e.bin" "115989-e.bin")` (quoted list) or a string. ROMs are user-supplied; ROM-dependent tests locate them via `emu/tests/test_rom_fixture.h` (`$IVORY_FEP_ROM_DIR`, then `ivory-fep-roms/fep330`) and exit 77 (SKIP) when absent.
+- **GUI power state**: GUI runs start powered off (`DebugCtlServer.powered_off`); no ROM is loaded until **Power On**, which routes through `debug_ctl_power_reset` (also the `power-on` IPC command). Headless/puppet/script runs and `--autostart` / `:autostart #t` power on immediately.
 - **RAM-Resident IFEP ROMs & Cold Power Reset**:
-  - `rom.dump` (`IFEP promJ`) loads into RAM (`0xF8001000..0xF80071F2`, entry `0xF8007162`). Cold `power-reset` zeroes RAM and must reload `--rom`/`--kernel` into RAM using saved `DebugCtlServer` boot fields.
-  - `debug_ctl_open()` calls `debug_ctl_init()` (`memset` on `DebugCtlServer`); save and restore `boot_rom_path`, `boot_kernel_path`, and `boot_entry_vma` across `debug_ctl_open()`.
+  - `rom.dump` (`IFEP promJ`, or the joined chip pair) loads into RAM (`0xF8001000..0xF80071F2`, entry `0xF8007162`). Cold `power-reset` zeroes RAM and must reload `--rom`/`--kernel` into RAM using saved `DebugCtlServer` boot fields.
+  - `debug_ctl_open()` calls `debug_ctl_init()` (`memset` on `DebugCtlServer`); save and restore `boot_rom_path`, `boot_rom_hi_path`, `boot_kernel_path`, and `boot_entry_vma` across `debug_ctl_open()`.
   - In `power-reset` tests, free RAM markers must stay above `0x00007200` (addresses inside `0x00001088..0x000071F2` overlap reloaded `rom.dump` section `[0]`).
 
 ## 4. Live User Emulator Safety

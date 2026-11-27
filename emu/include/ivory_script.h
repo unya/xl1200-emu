@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * ivory_script.h — s7 Scheme Machine Configuration, Hooks & Cooperative Workbench
  *
  * Clean-room C11 public interface between the emulator host shell (main.c,
@@ -54,7 +56,8 @@ typedef struct EmuMachineConfig {
     bool                 has_custom_mac;
     bool                 has_machine_def;
     char                 nvram_path[512];
-    char                 rom_path[512];
+    char                 rom_path[512];     /* combined IFEP image, or 115988 low chip */
+    char                 rom_hi_path[512];  /* optional 115989 high chip dump          */
     char                 kernel_path[512];
     char                 snapshot_path[512];
     uint32_t             ram_mw;
@@ -77,6 +80,7 @@ typedef struct EmuMachineConfig {
     uint64_t             ckpt_interval;
     uint32_t             ckpt_max;
     uint64_t             ckpt_ttl;
+    bool                 autostart;         /* GUI: power on immediately at launch */
 } EmuMachineConfig;
 
 typedef struct EmuScriptAction {

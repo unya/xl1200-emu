@@ -1,7 +1,7 @@
 # Technical Investigation & Forensic Analysis: UX1200 Early Halt Resolution (Cycle 19-20 at 0o777553163)
 
 **Author/Agent**: Explorer 2 (`teamwork_preview_explorer`)  
-**Working Directory**: `/home/pl/projects/ivory/.agents/teamwork_preview_explorer_v6_ux_halt`  
+**Working Directory**: `.agents/teamwork_preview_explorer_v6_ux_halt`  
 **Date**: 2026-09-08  
 **Scope**: Root-cause analysis of CPU sequencer halt in `xl1200-emu --ux1200` at cycle 19-20 (`0o777553163`).
 

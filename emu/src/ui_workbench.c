@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * ui_workbench.c — microui Top Menu Bar & Floating Workbenches for XL1200 SDL3 Shell
  *
  * Clean-room C11 host-shell implementation:
@@ -253,6 +255,7 @@ typedef enum UiDialogPurpose {
     DLG_OPEN_CONFIG,
     DLG_SAVE_CONFIG_AS,
     DLG_BROWSE_ROM,
+    DLG_BROWSE_ROM_HI,
     DLG_BROWSE_KERNEL,
     DLG_BROWSE_NVRAM,
     DLG_ATTACH_DISK,
@@ -294,7 +297,7 @@ static const SDL_DialogFileFilter k_scm_filters[2] = {
     { "All Files", "*" }
 };
 static const SDL_DialogFileFilter k_rom_filters[2] = {
-    { "ROM / Kernel (*.dump, *.fep, *.flod, *.bin)", "dump;fep;flod;bin" },
+    { "ROM / Kernel (*.bin, *.dump, *.prom, *.fep, *.flod)", "bin;BIN;dump;prom;fep;flod" },
     { "All Files", "*" }
 };
 static const SDL_DialogFileFilter k_nvram_filters[2] = {
@@ -370,6 +373,7 @@ struct UiWorkbench {
     int             chk_rtc_historical;
     char            buf_rtc_year[16];
     char            buf_rom_path[512];
+    char            buf_rom_hi_path[512];
     char            buf_kernel_path[512];
     int             setup_ram_mw;
     int             chk_realtime_clock;
@@ -527,6 +531,7 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
              c->identity.mac_addr[3], c->identity.mac_addr[4], c->identity.mac_addr[5]);
     snprintf(wb->buf_nvram_path, sizeof(wb->buf_nvram_path), "%s", c->nvram_path);
     snprintf(wb->buf_rom_path, sizeof(wb->buf_rom_path), "%s", c->rom_path);
+    snprintf(wb->buf_rom_hi_path, sizeof(wb->buf_rom_hi_path), "%s", c->rom_hi_path);
     snprintf(wb->buf_kernel_path, sizeof(wb->buf_kernel_path), "%s", c->kernel_path);
     wb->setup_ram_mw = (c->ram_mw >= 8U) ? (int)c->ram_mw : 8;
     wb->chk_realtime_clock = c->realtime_clock ? 1 : 0;
@@ -577,6 +582,7 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     }
     snprintf(c->nvram_path, sizeof(c->nvram_path), "%s", wb->buf_nvram_path);
     snprintf(c->rom_path, sizeof(c->rom_path), "%s", wb->buf_rom_path);
+    snprintf(c->rom_hi_path, sizeof(c->rom_hi_path), "%s", wb->buf_rom_hi_path);
     snprintf(c->kernel_path, sizeof(c->kernel_path), "%s", wb->buf_kernel_path);
     c->ram_mw = (wb->setup_ram_mw >= 8) ? (uint32_t)wb->setup_ram_mw : 8U;
     c->realtime_clock = (wb->chk_realtime_clock != 0);
@@ -825,8 +831,19 @@ static void ui_drain_dialog_result(UiWorkbench *wb) {
         }
         break;
 
-    case DLG_BROWSE_ROM:
+    case DLG_BROWSE_ROM: {
         snprintf(wb->buf_rom_path, sizeof(wb->buf_rom_path), "%.511s", path);
+        /* Picking the 115988 low chip auto-fills its 115989 sibling. */
+        char hi[512];
+        if (ifep_guess_rom_hi_path(wb->buf_rom_path, hi, sizeof(hi))) {
+            snprintf(wb->buf_rom_hi_path, sizeof(wb->buf_rom_hi_path), "%.511s", hi);
+        } else {
+            wb->buf_rom_hi_path[0] = '\0';
+        }
+        break;
+    }
+    case DLG_BROWSE_ROM_HI:
+        snprintf(wb->buf_rom_hi_path, sizeof(wb->buf_rom_hi_path), "%.511s", path);
         break;
     case DLG_BROWSE_KERNEL:
         snprintf(wb->buf_kernel_path, sizeof(wb->buf_kernel_path), "%.511s", path);
@@ -1083,8 +1100,19 @@ static void ui_flush_mu_commands(UiWorkbench *wb, SDL_Renderer *r) {
  * 5. Top 22px Menu Bar & Dropdown Menus                                      *
  * ========================================================================== */
 
+static bool wb_powered_off(const UiWorkbench *wb) {
+    return wb && wb->host.dbg && wb->host.dbg->powered_off;
+}
+
+static void ui_open_setup_firmware(UiWorkbench *wb);
+static bool ui_power_on(UiWorkbench *wb);
+
 static void ui_toggle_pause(UiWorkbench *wb) {
     if (!wb) {
+        return;
+    }
+    if (wb_powered_off(wb)) {
+        (void)ui_power_on(wb);
         return;
     }
     bool cur_paused = (wb->host.con) ? wb->host.con->cpu_paused : false;
@@ -1114,6 +1142,34 @@ static void ui_do_cold_reset(UiWorkbench *wb, bool unpause) {
         wb_set_status(wb, (st == IVORY_OK) ? "Cold power reset complete"
                                            : (err[0] ? err : "Cold reset failed"));
     }
+}
+
+/* Power On: load the configured Boot PROM / kernel and start the CPU. On
+ * failure the machine stays powered off and Machine Setup opens on the
+ * Firmware tab with the error in the status line. */
+static bool ui_power_on(UiWorkbench *wb) {
+    char err[256] = "";
+    bool ok = false;
+    if (wb->host.cold_boot_from_cfg) {
+        ok = wb->host.cold_boot_from_cfg(wb->host.host_ctx, true, err, sizeof(err));
+    } else if (wb->host.dbg && wb->host.cpu && wb->host.board) {
+        wb_lock(wb);
+        ok = debug_ctl_power_reset(wb->host.dbg, wb->host.cpu, wb->host.board,
+                                   true, err, sizeof(err)) == IVORY_OK;
+        wb_unlock(wb);
+    }
+    if (ok) {
+        if (wb->host.unconfigured) {
+            *wb->host.unconfigured = false;
+        }
+        wb_set_status(wb, "Powered on");
+    } else {
+        char msg[240];
+        snprintf(msg, sizeof(msg), "Power On failed: %.200s", err[0] ? err : "no Boot PROM configured");
+        wb_set_status(wb, msg);
+        ui_open_setup_firmware(wb);
+    }
+    return ok;
 }
 
 static void ui_do_reload_core(UiWorkbench *wb) {
@@ -1161,7 +1217,7 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
         /* Compute flexible spacer width between left menus and right quick-controls */
         int left_w = 66 + 52 + 104 + 66 + 52 + 46 + 12;
         int stop_w = (active_tasks > 0U) ? 88 : 0;
-        int pause_w = 62;
+        int pause_w = 72;
         int km_w = 64;
         int hint_w = 186;
         int right_w = stop_w + pause_w + km_w + hint_w + 16;
@@ -1217,7 +1273,8 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
             }
         }
 
-        if (mu_button(ctx, is_paused ? "Resume" : "Pause")) {
+        bool is_off = wb_powered_off(wb);
+        if (mu_button(ctx, is_off ? "Power On" : is_paused ? "Resume" : "Pause")) {
             ui_toggle_pause(wb);
         }
 
@@ -1230,6 +1287,7 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
         }
 
         const char *hint = is_unconf ? "Setup Machine to Boot"
+                         : is_off    ? "Powered off (Power On)"
                          : is_paused ? "Paused (Click Resume)"
                                      : "Click screen to capture";
         mu_label(ctx, hint);
@@ -1314,7 +1372,7 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 ui_launch_dialog(wb, DLG_SAVE_CONFIG_AS, 0U, true, k_scm_filters, 2);
                 wb->open_menu = TOP_MENU_NONE;
             }
-            if (mu_button_ex(ctx, "Pause / Resume", 0, 0)) {
+            if (mu_button_ex(ctx, wb_powered_off(wb) ? "Power On" : "Pause / Resume", 0, 0)) {
                 ui_toggle_pause(wb);
                 wb->open_menu = TOP_MENU_NONE;
             }
@@ -1526,7 +1584,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
         wb->reopen_machine_setup = false;
     }
 
-    if (mu_begin_window(ctx, "Machine Setup", mu_rect(60, 44, 560, 440))) {
+    if (mu_begin_window(ctx, "Machine Setup", mu_rect(60, 44, 560, 470))) {
         const char *cfg_p = (wb->host.active_config_path && wb->host.active_config_path[0])
                                 ? wb->host.active_config_path
                                 : "(unsaved)";
@@ -1556,7 +1614,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
         if (mu_button(ctx, "Save As...")) {
             ui_launch_dialog(wb, DLG_SAVE_CONFIG_AS, 0U, true, k_scm_filters, 2);
         }
-        if (mu_button(ctx, "Save & Cold Boot")) {
+        if (mu_button(ctx, "Save & Power On")) {
             char err[256] = "";
             wb_stage_setup_to_cfg(wb);
             if (wb->host.active_config_path && wb->host.active_config_path[0] && wb->host.cfg) {
@@ -1566,11 +1624,9 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             if (wb->host.apply_identity_and_nvram) {
                 (void)wb->host.apply_identity_and_nvram(wb->host.host_ctx, err, sizeof(err));
             }
-            ui_do_cold_reset(wb, true);
-            if (wb->host.unconfigured) {
-                *wb->host.unconfigured = false;
+            if (ui_power_on(wb)) {
+                wb->win_machine_setup = false;
             }
-            wb->win_machine_setup = false;
         }
 
         /* Tabs */
@@ -1639,11 +1695,25 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             }
         } else {
             mu_layout_row(ctx, 3, (int[]){ 140, -100, -1 }, 20);
-            mu_label(ctx, "Boot PROM:");
+            mu_label(ctx, "Boot PROM low:");
+            mu_push_id(ctx, "rom_lo", 6);
             mu_textbox(ctx, wb->buf_rom_path, (int)sizeof(wb->buf_rom_path));
             if (mu_button(ctx, "Browse...")) {
                 ui_launch_dialog(wb, DLG_BROWSE_ROM, 0U, false, k_rom_filters, 2);
             }
+            mu_pop_id(ctx);
+
+            mu_layout_row(ctx, 3, (int[]){ 140, -100, -1 }, 20);
+            mu_label(ctx, "Boot PROM high:");
+            mu_push_id(ctx, "rom_hi", 6);
+            mu_textbox(ctx, wb->buf_rom_hi_path, (int)sizeof(wb->buf_rom_hi_path));
+            if (mu_button(ctx, "Browse...")) {
+                ui_launch_dialog(wb, DLG_BROWSE_ROM_HI, 0U, false, k_rom_filters, 2);
+            }
+            mu_pop_id(ctx);
+
+            mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+            mu_label(ctx, "Low = 115988 chip (or combined rom.dump); high = 115989 chip, empty if combined.");
 
             mu_layout_row(ctx, 3, (int[]){ 140, -100, -1 }, 20);
             mu_label(ctx, "IFEP Kernel:");
@@ -2527,7 +2597,7 @@ static bool ui_overlay_allow_mouse_capture(void *vctx) {
     if (!wb) {
         return true;
     }
-    if (wb->host.unconfigured && *wb->host.unconfigured) {
+    if ((wb->host.unconfigured && *wb->host.unconfigured) || wb_powered_off(wb)) {
         return false;
     }
     if (wb->open_menu != TOP_MENU_NONE || wb->last_click_dismissed_menu) {
@@ -2668,6 +2738,15 @@ void ui_workbench_destroy(UiWorkbench *wb) {
         wb->atlas_tex = NULL;
     }
     free(wb);
+}
+
+static void ui_open_setup_firmware(UiWorkbench *wb) {
+    if (!wb->win_machine_setup) {
+        wb_sync_setup_from_cfg(wb);
+    }
+    wb->setup_tab = 1;
+    wb->win_machine_setup = true;
+    wb->reopen_machine_setup = true;
 }
 
 void ui_workbench_open_machine_setup(UiWorkbench *wb) {

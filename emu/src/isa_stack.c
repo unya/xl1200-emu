@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * isa_stack.c — Ivory Addressing Modes, Stack Movement, Predicates & Branches
  *
  * Clean-room C11 implementation derived from:

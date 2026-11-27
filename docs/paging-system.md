@@ -3,11 +3,11 @@
 This document specifies the virtual memory architecture, page translation hardware, Page Hash Table (PHT), Main Memory Page Table (MMPT), and address mapping structures of the Symbolics Ivory processor (I-Machine).
 
 All structures and constants are derived from canonical Genera 8.3 sources:
-- [`genera-original/sys.sct/i-sys/sysdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdef.lisp) (`PHT0`, `PHT1`, `MMPT`, `SMPT`, `*PAGE-FAULT-TYPES*`, memory quanta)
-- [`genera-original/sys.sct/i-sys/sysdf1.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdf1.lisp) (PHT register pointers, BAR hash boxes, VMA=PMA layout)
-- [`genera-original/sys.sct/sys/i-allocate.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys/i-allocate.lisp) (dynamic/ephemeral allocation and area descriptors)
-- [`genera-original/sys.sct/sys2/memory-cold.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/memory-cold.lisp) (cold storage initialization and initial map setup)
-- [`genera-original/sys.sct/sys2/storage-categories.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/sys2/storage-categories.lisp) (storage category definitions)
+- [`genera-original/sys.sct/i-sys/sysdef.lisp`](../genera-original/sys.sct/i-sys/sysdef.lisp) (`PHT0`, `PHT1`, `MMPT`, `SMPT`, `*PAGE-FAULT-TYPES*`, memory quanta)
+- [`genera-original/sys.sct/i-sys/sysdf1.lisp`](../genera-original/sys.sct/i-sys/sysdf1.lisp) (PHT register pointers, BAR hash boxes, VMA=PMA layout)
+- [`genera-original/sys.sct/sys/i-allocate.lisp`](../genera-original/sys.sct/sys/i-allocate.lisp) (dynamic/ephemeral allocation and area descriptors)
+- [`genera-original/sys.sct/sys2/memory-cold.lisp`](../genera-original/sys.sct/sys2/memory-cold.lisp) (cold storage initialization and initial map setup)
+- [`genera-original/sys.sct/sys2/storage-categories.lisp`](../genera-original/sys.sct/sys2/storage-categories.lisp) (storage category definitions)
 
 ---
 

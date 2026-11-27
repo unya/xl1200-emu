@@ -3,10 +3,10 @@
 This document provides a comprehensive technical reference for the internal hardware registers of the Symbolics Ivory processor (I-Machine) and the platform-level hardware registers across the **Merlin** (XL400, XL1200, XL1201, UX400, UX1200) and **Domino** (NXP1000, Minima) architectures.
 
 All definitions and bitfield offsets are derived from canonical Genera 8.3 system sources:
-- [`genera-original/sys.sct/i-sys/sysdef.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdef.lisp) (processor word formats, control registers, ALU, memory, map cache, crash states)
-- [`genera-original/sys.sct/i-sys/sysdf1.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/sysdf1.lisp) (scratchpad and external bus register partitioning, BAR selects, communication areas)
-- [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/io-register-definitions.lisp) (Merlin ECO & interrupt registers; Domino control, reset, interrupt, and DS1286 NVRAM registers)
-- [`genera-original/sys.sct/i-sys/configuration.lisp`](file:///home/pl/projects/ivory/genera-original/sys.sct/i-sys/configuration.lisp) (machine model identification, board flavors, ECO registers)
+- [`genera-original/sys.sct/i-sys/sysdef.lisp`](../genera-original/sys.sct/i-sys/sysdef.lisp) (processor word formats, control registers, ALU, memory, map cache, crash states)
+- [`genera-original/sys.sct/i-sys/sysdf1.lisp`](../genera-original/sys.sct/i-sys/sysdf1.lisp) (scratchpad and external bus register partitioning, BAR selects, communication areas)
+- [`genera-original/sys.sct/i-sys/io-register-definitions.lisp`](../genera-original/sys.sct/i-sys/io-register-definitions.lisp) (Merlin ECO & interrupt registers; Domino control, reset, interrupt, and DS1286 NVRAM registers)
+- [`genera-original/sys.sct/i-sys/configuration.lisp`](../genera-original/sys.sct/i-sys/configuration.lisp) (machine model identification, board flavors, ECO registers)
 
 ---
 

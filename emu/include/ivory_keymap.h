@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+
 #ifndef IVORY_KEYMAP_H
 #define IVORY_KEYMAP_H
 

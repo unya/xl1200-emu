@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * cpu.c — Symbolics Ivory Processor Core, Stack Cache, Sequencer & Trap Dispatch
  *
  * Clean-room C11 implementation derived from:

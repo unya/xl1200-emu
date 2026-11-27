@@ -24,9 +24,11 @@
 
   ;; Memory, Firmware & Display
   :ram-mw       8                        ; Default 8 MW (authentic XL1200 motherboard)
-  :rom          "../ivory-fep-roms/fep330/rom.dump"
+  ;; Two raw EPROM chip dumps (low 115988 + high 115989), or a combined "rom.dump" string.
+  :rom          '("../ivory-fep-roms/fep330/115988-e.bin" "../ivory-fep-roms/fep330/115989-e.bin")
   :kernel       #f                       ; Optional IFEP-Kernel path
   :snapshot     #f                       ; Optional .snap file loaded after init
+  :autostart    #f                       ; GUI: start powered off (set #t to boot immediately)
   :clock        :realtime                ; :realtime | :deterministic
   :idle-yield   #t
   :overscan     :trim                    ; :trim (1084x812) | :full (1152x896)

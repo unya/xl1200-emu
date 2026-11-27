@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * test_debug_ctl.c — Portable Unit & Protocol Tests for debug_ctl Server
  *
  * Exercises local IPC (AF_UNIX on POSIX, \\.\pipe\ on Windows), dual-stack
@@ -11,6 +13,7 @@
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
 #include "ivory_snapshot.h"
+#include "test_rom_fixture.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -126,11 +129,14 @@ static bool mem_sink_write(void *ctx, const char *buf, size_t len) {
 }
 
 int main(void) {
-    const char *rom_path = "../ivory-fep-roms/fep330/rom.dump";
-    if (!path_exists(rom_path)) {
-        rom_path = "ivory-fep-roms/fep330/rom.dump";
+    char rom_lo[512];
+    char rom_hi[512];
+    if (!test_find_fep330_rom(rom_lo, sizeof(rom_lo), rom_hi, sizeof(rom_hi))) {
+        TEST_SKIP_NO_ROM("test_debug_ctl");
+        return TEST_SKIP_EXIT;
     }
-    ASSERT_TRUE(path_exists(rom_path), "authentic fep330/rom.dump not found");
+    const char *rom_path = rom_lo;
+    const char *rom_hi_path = (rom_hi[0] != '\0') ? rom_hi : NULL;
 
     const char *so_path = resolve_core_lib_path();
 
@@ -159,7 +165,7 @@ int main(void) {
                 "ivory_ckpt_init failed");
 
     IfepImage rom_img;
-    ASSERT_TRUE(ifep_load_file(rom_path, &rom_img) == IVORY_OK, "ifep_load_file failed");
+    ASSERT_TRUE(ifep_load_rom_files(rom_path, rom_hi_path, &rom_img) == IVORY_OK, "ifep_load_file failed");
     ASSERT_TRUE(ifep_install(&rom_img, mem) == IVORY_OK, "ifep_install failed");
     uint32_t entry_vma = rom_img.entry_vma;
     ifep_free(&rom_img);
@@ -458,6 +464,7 @@ int main(void) {
         /* 14b. power-reset with boot_rom_path wipes RAM, reloads ROM over section[0], and boots entry_vma */
         const uint32_t free_ram_idx = UINT32_C(0x00020000);
         srv.boot_rom_path = rom_path;
+        srv.boot_rom_hi_path = rom_hi_path;
         srv.boot_entry_vma = entry_vma;
         mem->ram[marker_idx] = marker_val;
         mem->ram[free_ram_idx] = marker_val;
@@ -476,14 +483,38 @@ int main(void) {
                     "step 100 after power-reset ROM reload failed");
         ASSERT_TRUE(strstr(resp, "OK step ") != NULL && !cpu->halted,
                     "CPU halted or errored executing reloaded ROM after power-reset");
+
+        /* 14c. Powered-off machine: cont is refused, status reports it, power-on boots + runs */
+        {
+            bool saved_paused = srv.paused;
+            srv.powered_off = true;
+            srv.paused = true;
+            ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "cont", resp, sizeof(resp)),
+                        "cont while powered off: no reply");
+            ASSERT_TRUE(strstr(resp, "ERR cont machine is powered off") != NULL,
+                        "cont must be refused while powered off");
+            ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "state", resp, sizeof(resp)),
+                        "state while powered off: no reply");
+            ASSERT_TRUE(strstr(resp, "powered_off=true") != NULL, "state must report powered_off=true");
+            ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "power-on", resp, sizeof(resp)),
+                        "power-on: no reply");
+            char expected_on[64];
+            snprintf(expected_on, sizeof(expected_on), "OK power-on pc=EVEN:0x%08X", entry_vma);
+            ASSERT_TRUE(strstr(resp, expected_on) != NULL, "power-on did not boot the Boot PROM entry");
+            ASSERT_TRUE(!srv.powered_off && !srv.paused, "power-on must clear powered_off and run");
+            srv.paused = saved_paused;
+            board->console.cpu_paused = saved_paused;
+            printf("PASS: powered-off cont refusal + power-on\n");
+        }
         srv.boot_rom_path = NULL;
+        srv.boot_rom_hi_path = NULL;
         srv.boot_entry_vma = 0U;
     }
 
     /* 15. status alias + serial-rx (re-install ROM into Main RAM after power-reset cleared RAM) */
     {
         IfepImage rom_img2;
-        ASSERT_TRUE(ifep_load_file(rom_path, &rom_img2) == IVORY_OK, "ifep_load_file reload failed");
+        ASSERT_TRUE(ifep_load_rom_files(rom_path, rom_hi_path, &rom_img2) == IVORY_OK, "ifep_load_file reload failed");
         ASSERT_TRUE(ifep_install(&rom_img2, mem) == IVORY_OK, "ifep_install reload failed");
         ifep_free(&rom_img2);
     }

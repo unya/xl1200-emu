@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * merlin.c — Merlin-II Motherboard Core, 82C54 Timers, Interrupts & MMIO Dispatch
  *
  * Clean-room implementation derived from:

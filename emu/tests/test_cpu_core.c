@@ -1,9 +1,12 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * test_cpu_core.c — Unit tests for cpu.c, isa_call.c, and isa_sys.c
  */
 
 #include "emu_os.h"
 #include "ivory_emu.h"
+#include "test_rom_fixture.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -2764,34 +2767,39 @@ static void test_avx512_decode_and_pht_parity(void) {
     ivory_decode_page_avx512(&dp_avx512, 0x200U, raw_page);
     assert(memcmp(&dp_scalar, &dp_avx512, sizeof(IvoryDecodedPage)) == 0);
 
-    /* 2c. Genuine physical EPROM binary (ivory-fep-roms/fep330/rom.dump) full-image parity */
-    FILE *rom_fp = fopen("ivory-fep-roms/fep330/rom.dump", "rb");
-    if (!rom_fp) {
-        rom_fp = fopen("../ivory-fep-roms/fep330/rom.dump", "rb");
-    }
-    if (rom_fp) {
-        uint8_t page_bytes[IVORY_SNAP_PAGE_WORDS * 5U];
+    /* 2c. Genuine physical EPROM binary (split 115988+115989 or rom.dump) full-image parity */
+    char rom_lo[512];
+    char rom_hi[512];
+    if (test_find_fep330_rom(rom_lo, sizeof(rom_lo), rom_hi, sizeof(rom_hi))) {
+        const char *chips[2] = { rom_lo, rom_hi[0] != '\0' ? rom_hi : NULL };
         uint32_t pg = 0U;
-        for (;;) {
-            size_t got = fread(page_bytes, 1U, sizeof(page_bytes), rom_fp);
-            if (got < 5U) {
-                break;
+        for (int ci = 0; ci < 2 && chips[ci] != NULL; ci++) {
+            FILE *rom_fp = fopen(chips[ci], "rb");
+            assert(rom_fp != NULL);
+            uint8_t page_bytes[IVORY_SNAP_PAGE_WORDS * 5U];
+            for (;;) {
+                size_t got = fread(page_bytes, 1U, sizeof(page_bytes), rom_fp);
+                if (got < 5U) {
+                    break;
+                }
+                uint32_t nwords = (uint32_t)(got / 5U);
+                memset(raw_page, 0, sizeof(raw_page));
+                for (uint32_t w = 0U; w < nwords; w++) {
+                    raw_page[w] = ivory_unpack_prom_5bytes(&page_bytes[w * 5U]);
+                }
+                memset(&dp_scalar, 0x3C, sizeof(dp_scalar));
+                memset(&dp_avx512, 0x3C, sizeof(dp_avx512));
+                uint32_t ppn_tag = IVORY_DCACHE_PROM_SENTINEL | pg;
+                ivory_decode_page_scalar(&dp_scalar, ppn_tag, raw_page);
+                ivory_decode_page_avx512(&dp_avx512, ppn_tag, raw_page);
+                assert(memcmp(&dp_scalar, &dp_avx512, sizeof(IvoryDecodedPage)) == 0);
+                pg++;
             }
-            uint32_t nwords = (uint32_t)(got / 5U);
-            memset(raw_page, 0, sizeof(raw_page));
-            for (uint32_t w = 0U; w < nwords; w++) {
-                raw_page[w] = ivory_unpack_prom_5bytes(&page_bytes[w * 5U]);
-            }
-            memset(&dp_scalar, 0x3C, sizeof(dp_scalar));
-            memset(&dp_avx512, 0x3C, sizeof(dp_avx512));
-            uint32_t ppn_tag = IVORY_DCACHE_PROM_SENTINEL | pg;
-            ivory_decode_page_scalar(&dp_scalar, ppn_tag, raw_page);
-            ivory_decode_page_avx512(&dp_avx512, ppn_tag, raw_page);
-            assert(memcmp(&dp_scalar, &dp_avx512, sizeof(IvoryDecodedPage)) == 0);
-            pg++;
+            fclose(rom_fp);
         }
-        fclose(rom_fp);
         assert(pg >= 100U);
+    } else {
+        TEST_SKIP_NO_ROM("test_zen4_avx512_parity EPROM full-image parity");
     }
 
     /* 3. Exhaustive PHT hash parity: ivory_pht_hash_avx512 vs ivory_pht_hash */

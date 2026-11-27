@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * scsi_wd33c93.c — Western Digital WD33C93A SCSI Controller & Multi-Device Backend
  *                  (1280B Disk, 2048B CD-ROM, Copy-on-Write Overlay, SIMH .tap Tape)
  *

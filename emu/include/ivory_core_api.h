@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * ivory_core_api.h — Hot-Reloadable libivory_core.so Function-Table ABI
  *
  * Clean-room C11 ABI contract between the thin host shell (main.c, sdl_console.c,

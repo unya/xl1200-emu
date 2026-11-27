@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Launcher for Symbolics XL1200 emulator using the converted MacIvory FEPFS disk.
 # Converts macivory/macivory_fep0.raw -> emu/disks/xl1200_macivory_fep0.raw on first run
 # and boots non-destructively via --disk-overlay by default.

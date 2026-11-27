@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * emu_os.h — Header-Only Portable OS Shims (POSIX & Win32/MinGW-w64)
  *
  * Zero SDL dependency so non-GUI unit tests remain independent of SDL3.dll

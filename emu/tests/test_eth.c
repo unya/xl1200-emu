@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * test_eth.c — Unit tests for Intel 82586 Ethernet Controller (eth_82586.c)
  */
 

@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * mem.c — Symbolics Ivory / Merlin-II Physical Memory, PHT, Map Cache & Table-13 Engine
  *
  * Clean-room implementation derived from:

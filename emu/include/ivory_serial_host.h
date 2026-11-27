@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: MIT
+ *
  * ivory_serial_host.h — Portable 2-Channel Serial Host Backend Adapter
  *                       (Console/Diagnostic Ch.A = 0, Bulkhead RS-232 Ch.B = 1)
  *
