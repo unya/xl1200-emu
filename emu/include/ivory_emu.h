@@ -751,6 +751,15 @@ void              ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_ta
 IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t ppn_tag,
                                                 const IvoryWord *raw_page);
 
+/* Phase 2: Runtime CPUID/XGETBV dispatch & AVX-512 C kernels (cpu_zen4_avx512.c) */
+uint8_t           ivory_host_select_tier(void);
+void              ivory_decode_page_avx512(IvoryDecodedPage *dp, uint32_t ppn_tag,
+                                           const IvoryWord *raw_page);
+uint32_t          ivory_pht_hash_avx512(uint32_t vma);
+int               ivory_pht_probe_bucket_avx512(const IvoryWord *bucket, uint32_t vpn,
+                                                uint32_t *out_lane_idx,
+                                                IvoryPhtEntry *out_entry);
+
 typedef struct IvoryWatchpoint {
     bool     active;
     bool     is_vma;

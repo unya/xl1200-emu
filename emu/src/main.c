@@ -8,6 +8,7 @@
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
 #include "ivory_keymap.h"
+#include "ivory_script.h"
 #include "ivory_snapshot.h"
 
 #include <ctype.h>
@@ -90,8 +91,18 @@ typedef struct CliScsiSpec {
 } CliScsiSpec;
 
 #define MAX_CLI_ETH_HOSTFWDS 16U
+#define MAX_CLI_SCRIPTS      16U
+#define MAX_CLI_EVALS        16U
 
 typedef struct EmuCliConfig {
+    const char      *config_path;
+    const char      *script_paths[MAX_CLI_SCRIPTS];
+    size_t           num_scripts;
+    const char      *eval_exprs[MAX_CLI_EVALS];
+    size_t           num_evals;
+    const char      *nvram_path;
+    bool             has_ram_mw;
+    uint32_t         ram_mw;
     const char      *rom_path;
     const char      *kernel_path;
     const char      *disk_path;
@@ -115,8 +126,11 @@ typedef struct EmuCliConfig {
     const char *debug_tcp_spec;
     const char *core_so_path;
     const char *load_snap_path;
+    bool        has_ckpt_interval;
     uint64_t    ckpt_interval;
+    bool        has_ckpt_max;
     uint32_t    ckpt_max;
+    bool        has_ckpt_ttl;
     uint64_t    ckpt_ttl;
     const char *puppet_inline;
     const char *puppet_file;
@@ -130,10 +144,14 @@ typedef struct EmuCliConfig {
     bool        has_break;
     uint32_t    break_vma;
     ClockMode   clock_mode;
+    bool          has_mouse_capture;
     bool          mouse_capture_mode;
+    bool          has_overscan_trim;
     bool          overscan_trim;
+    bool          has_idle_yield;
     bool          idle_yield;
     bool          mlock_state;
+    bool          has_keymap;
     IvoryKeymapId keymap_id;
     bool          list_keymaps;
     const char   *record_y4m_path;
@@ -155,6 +173,11 @@ static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [OPTIONS]\n"
             "Options:\n"
+            "  --config <path.scm>     Load s7 Scheme machine configuration (.scm)\n"
+            "  --script <path.scm>     Evaluate s7 Scheme automation script after init (repeatable)\n"
+            "  --eval <expr>           Evaluate s7 Scheme expression after init (repeatable)\n"
+            "  --nvram <path>          Persistent MK48T02 NVRAM file (loaded at boot, saved on exit)\n"
+            "  --ram-mw <N>            Main RAM size in MegaWords (default: 8)\n"
             "  --rom <path>            Load IFEP Boot PROM image\n"
             "  --kernel <path>         Load IFEP Kernel image\n"
             "  --disk <path>           Attach SCSI disk image read-only (target ID 0)\n"
@@ -369,6 +392,50 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
         } else if (strcmp(arg, "--list-keymaps") == 0) {
             cfg->list_keymaps = true;
             return true;
+        } else if (strcmp(arg, "--config") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --config requires a .scm file path\n");
+                return false;
+            }
+            cfg->config_path = argv[++i];
+        } else if (strcmp(arg, "--script") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --script requires a .scm file path\n");
+                return false;
+            }
+            if (cfg->num_scripts >= MAX_CLI_SCRIPTS) {
+                fprintf(stderr, "error: too many --script options (max %u)\n", MAX_CLI_SCRIPTS);
+                return false;
+            }
+            cfg->script_paths[cfg->num_scripts++] = argv[++i];
+        } else if (strcmp(arg, "--eval") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eval requires a Scheme expression\n");
+                return false;
+            }
+            if (cfg->num_evals >= MAX_CLI_EVALS) {
+                fprintf(stderr, "error: too many --eval options (max %u)\n", MAX_CLI_EVALS);
+                return false;
+            }
+            cfg->eval_exprs[cfg->num_evals++] = argv[++i];
+        } else if (strcmp(arg, "--nvram") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --nvram requires a file path\n");
+                return false;
+            }
+            cfg->nvram_path = argv[++i];
+        } else if (strcmp(arg, "--ram-mw") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --ram-mw requires an integer (1..127)\n");
+                return false;
+            }
+            uint64_t val = 0U;
+            if (!parse_u64(argv[++i], 0, &val) || val == 0U || val > 127U) {
+                fprintf(stderr, "error: invalid --ram-mw value '%s' (expected 1..127)\n", argv[i]);
+                return false;
+            }
+            cfg->has_ram_mw = true;
+            cfg->ram_mw = (uint32_t)val;
         } else if (strcmp(arg, "--rom") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --rom requires a path\n");
@@ -530,6 +597,7 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 fprintf(stderr, "error: invalid --ckpt-interval value '%s'\n", argv[i]);
                 return false;
             }
+            cfg->has_ckpt_interval = true;
             cfg->ckpt_interval = val;
         } else if (strcmp(arg, "--ckpt-max") == 0) {
             if (i + 1 >= argc) {
@@ -541,6 +609,7 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 fprintf(stderr, "error: invalid --ckpt-max value '%s'\n", argv[i]);
                 return false;
             }
+            cfg->has_ckpt_max = true;
             cfg->ckpt_max = (uint32_t)val;
         } else if (strcmp(arg, "--ckpt-ttl") == 0) {
             if (i + 1 >= argc) {
@@ -552,6 +621,7 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 fprintf(stderr, "error: invalid --ckpt-ttl value '%s'\n", argv[i]);
                 return false;
             }
+            cfg->has_ckpt_ttl = true;
             cfg->ckpt_ttl = val;
         } else if (strcmp(arg, "--puppet") == 0) {
             if (i + 1 >= argc) {
@@ -617,8 +687,10 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
             }
             const char *mode = argv[++i];
             if (strcmp(mode, "trim") == 0) {
+                cfg->has_overscan_trim = true;
                 cfg->overscan_trim = true;
             } else if (strcmp(mode, "full") == 0) {
+                cfg->has_overscan_trim = true;
                 cfg->overscan_trim = false;
             } else {
                 fprintf(stderr, "error: invalid --overscan mode '%s' (expected 'trim' or 'full')\n",
@@ -632,8 +704,10 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
             }
             const char *mode = argv[++i];
             if (strcmp(mode, "capture") == 0) {
+                cfg->has_mouse_capture = true;
                 cfg->mouse_capture_mode = true;
             } else if (strcmp(mode, "relative") == 0) {
+                cfg->has_mouse_capture = true;
                 cfg->mouse_capture_mode = false;
             } else {
                 fprintf(stderr, "error: invalid --mouse-mode '%s' (expected 'capture' or 'relative')\n",
@@ -651,9 +725,12 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                         kname);
                 return false;
             }
+            cfg->has_keymap = true;
         } else if (strcmp(arg, "--idle-yield") == 0) {
+            cfg->has_idle_yield = true;
             cfg->idle_yield = true;
         } else if (strcmp(arg, "--no-idle-yield") == 0) {
+            cfg->has_idle_yield = true;
             cfg->idle_yield = false;
         } else if (strcmp(arg, "--mlock-state") == 0) {
             cfg->mlock_state = true;
@@ -710,7 +787,8 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
         fprintf(stderr, "error: --eth-tap, --eth-veth, and --eth-user are mutually exclusive\n");
         return false;
     }
-    if ((cfg->eth_net_cidr != NULL || cfg->num_eth_hostfwds > 0U) && !cfg->eth_user) {
+    if ((cfg->eth_net_cidr != NULL || cfg->num_eth_hostfwds > 0U) &&
+        !cfg->eth_user && cfg->config_path == NULL) {
         fprintf(stderr, "error: --eth-net and --eth-hostfwd require --eth-user\n");
         return false;
     }
@@ -819,6 +897,8 @@ typedef struct HostInputEvent {
 
 typedef struct EmuRuntime {
     EmuCliConfig         *cfg;
+    EmuMachineConfig     *mcfg;
+    EmuScriptCtx         *script_ctx;
     IvoryCpu             *cpu;
     IvoryMem             *mem;
     MerlinBoard          *board;
@@ -828,7 +908,11 @@ typedef struct EmuRuntime {
     uint32_t              break_vma;
     bool                  has_break;
     bool                  sdl_opened;
+    bool                  unconfigured;
     IvoryStatus           run_status;
+
+    uint64_t              script_step_ceiling;
+    uint32_t              pending_hooks;
 
     EmuMutex              state_mu;
     EmuCond               wake_cv;
@@ -1219,8 +1303,51 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
     }
 }
 
+static bool file_exists_readable(const char *path) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        return false;
+    }
+    fclose(fp);
+    return true;
+}
+
+static void main_apply_identity_and_nvram(const IvoryCoreApi *api, MerlinBoard *board,
+                                          const EmuMachineConfig *mcfg) {
+    if (!api || !board || !mcfg) {
+        return;
+    }
+    if (api->merlin_set_identity) {
+        api->merlin_set_identity(board, &mcfg->identity);
+    } else if (mcfg->has_custom_mac && api->merlin_set_mac) {
+        api->merlin_set_mac(board, mcfg->identity.mac_addr);
+    }
+
+    if (mcfg->nvram_path[0] != '\0' && file_exists_readable(mcfg->nvram_path) &&
+        api->nvram_mk48t02_load_file) {
+        IvoryStatus nst = api->nvram_mk48t02_load_file(&board->nvram, mcfg->nvram_path);
+        if (nst != IVORY_OK) {
+            fprintf(stderr, "warning: failed to load NVRAM '%s' (status %d: %s)\n",
+                    mcfg->nvram_path, (int)nst, debug_ctl_status_name(nst));
+        } else {
+            if (mcfg->has_custom_mac && api->merlin_set_mac) {
+                /* Keep NVRAM[0x20..0x25] synchronized with configured MAC */
+                api->merlin_set_mac(board, mcfg->identity.mac_addr);
+            }
+            if (mcfg->identity.update_rtc_offset) {
+                board->nvram.time_offset_sec = mcfg->identity.rtc_offset_sec;
+            }
+        }
+    }
+}
+
 static void perform_cold_power_reset(IvoryCpu *cpu, MerlinBoard *board,
-                                     DebugCtlServer *dbg, bool *halt_announced,
+                                     DebugCtlServer *dbg,
+                                     const EmuMachineConfig *mcfg,
+                                     bool *halt_announced,
                                      IvoryStatus *run_status) {
     char err_buf[256];
     memset(err_buf, 0, sizeof(err_buf));
@@ -1230,6 +1357,12 @@ static void perform_cold_power_reset(IvoryCpu *cpu, MerlinBoard *board,
                 err_buf[0] != '\0' ? err_buf : debug_ctl_status_name(st));
         fflush(stderr);
         return;
+    }
+    if (dbg && dbg->core && dbg->core->api && mcfg) {
+        main_apply_identity_and_nvram(dbg->core->api, board, mcfg);
+        if (cpu && cpu->mem && dbg->core->api->ivory_boot_comm_init_xl1200) {
+            dbg->core->api->ivory_boot_comm_init_xl1200(cpu->mem);
+        }
     }
     if (halt_announced) {
         *halt_announced = false;
@@ -1305,9 +1438,11 @@ static void *emu_thread_main(void *arg) {
             case HOST_IN_RESET:
                 service_panel_reset_requests(cpu, board, dbg, &halt_announced, &run_status,
                                              false, true);
+                rt->pending_hooks |= EMU_HOOK_BOOT;
                 break;
             case HOST_IN_POWER_RESET:
-                perform_cold_power_reset(cpu, board, dbg, &halt_announced, &run_status);
+                perform_cold_power_reset(cpu, board, dbg, rt->mcfg, &halt_announced, &run_status);
+                rt->pending_hooks |= EMU_HOOK_BOOT;
                 break;
             case HOST_IN_PAUSE_TOGGLE:
                 if (!cpu->halted) {
@@ -1425,6 +1560,7 @@ static void *emu_thread_main(void *arg) {
                        dbg->active ? dbg->sock_path : "");
                 fflush(stdout);
                 halt_announced = true;
+                rt->pending_hooks |= EMU_HOOK_HALT;
             }
             board->console.cpu_halted = cpu->halted;
             board->console.cpu_paused = false;
@@ -1440,6 +1576,15 @@ static void *emu_thread_main(void *arg) {
             idle_streak = 0U;
             idle_cooldown = 0U;
             (void)emu_cond_timedwait_us(&rt->wake_cv, &rt->state_mu, 16000U);
+            continue;
+        }
+
+        /* Cycle-exact s7 cooperative step ceiling: pause execution until Main Thread ticks s7 */
+        if (rt->script_step_ceiling != UINT64_MAX &&
+            cpu->instr_count >= rt->script_step_ceiling) {
+            idle_streak = 0U;
+            idle_cooldown = 0U;
+            (void)emu_cond_timedwait_us(&rt->wake_cv, &rt->state_mu, 2000U);
             continue;
         }
 
@@ -1463,8 +1608,15 @@ static void *emu_thread_main(void *arg) {
                 slice = until_ckpt;
             }
         }
+        if (rt->script_step_ceiling != UINT64_MAX &&
+            rt->script_step_ceiling > cpu->instr_count) {
+            uint64_t until_ceil = rt->script_step_ceiling - cpu->instr_count;
+            if (until_ceil < slice) {
+                slice = until_ceil;
+            }
+        }
 
-        bool need_step = (dbg->active && dbg->num_breakpoints > 0U) ||
+        bool need_step = (dbg->num_breakpoints > 0U) ||
                          (mem->num_watchpoints > 0U);
         if (need_step) {
             uint64_t done = 0U;
@@ -1474,24 +1626,24 @@ static void *emu_thread_main(void *arg) {
                 if (rt->has_break && cur_pc == rt->break_vma) {
                     break;
                 }
-                if (dbg->active && dbg->num_breakpoints > 0U &&
+                if (dbg->num_breakpoints > 0U &&
                     debug_ctl_has_breakpoint(dbg, cur_pc)) {
                     if (!dbg->break_hit || dbg->break_hit_vma != cur_pc) {
                         dbg->paused = true;
                         dbg->break_hit = true;
                         dbg->break_hit_vma = cur_pc;
+                        rt->pending_hooks |= EMU_HOOK_BREAK;
                         break;
                     }
-                } else if (dbg->active) {
+                } else {
                     dbg->break_hit = false;
                 }
                 st = api->ivory_cpu_step(cpu);
                 done++;
                 if (mem->watch_hit) {
-                    if (dbg->active) {
-                        dbg->paused = true;
-                        board->console.cpu_paused = true;
-                    }
+                    dbg->paused = true;
+                    board->console.cpu_paused = true;
+                    rt->pending_hooks |= EMU_HOOK_WATCH;
                     break;
                 }
                 if (st != IVORY_OK && st != IVORY_TRAP_TAKEN) {
@@ -1641,6 +1793,236 @@ static bool main_drain_panel_flags(EmuRuntime *rt, Xl1200Console *con) {
     return drained;
 }
 
+typedef struct MainScriptCtx {
+    IvoryCoreLoader *core_loader;
+    IvoryCpu        *cpu;
+    IvoryMem        *mem;
+    MerlinBoard     *board;
+    DebugCtlServer  *dbg;
+    EmuRuntime      *rt;
+    uint32_t         break_vma;
+    bool             has_break;
+    bool             sdl_opened;
+} MainScriptCtx;
+
+static const IvoryCoreApi *script_cb_get_api(void *ctx) {
+    MainScriptCtx *sctx = (MainScriptCtx *)ctx;
+    return (sctx && sctx->core_loader) ? sctx->core_loader->api : NULL;
+}
+
+static void script_cb_lock_state(void *ctx) {
+    MainScriptCtx *sctx = (MainScriptCtx *)ctx;
+    if (sctx && sctx->rt) {
+        rt_lock_state(sctx->rt);
+    }
+}
+
+static void script_cb_unlock_state(void *ctx) {
+    MainScriptCtx *sctx = (MainScriptCtx *)ctx;
+    if (sctx && sctx->rt) {
+        rt_unlock_state(sctx->rt, true);
+    }
+}
+
+static bool script_cb_is_running(void *ctx) {
+    MainScriptCtx *sctx = (MainScriptCtx *)ctx;
+    return sctx && sctx->cpu && sctx->dbg && !sctx->cpu->halted && !sctx->dbg->paused;
+}
+
+static void script_cb_set_paused(void *ctx, bool paused) {
+    MainScriptCtx *sctx = (MainScriptCtx *)ctx;
+    if (!sctx || !sctx->dbg || !sctx->board) {
+        return;
+    }
+    sctx->dbg->paused = paused;
+    sctx->board->console.cpu_paused = paused;
+    if (!paused) {
+        debug_ctl_clock_reset_anchor(sctx->dbg);
+    }
+    if (sctx->rt) {
+        emu_cond_broadcast(&sctx->rt->wake_cv);
+    }
+}
+
+static void script_cb_request_wake(void *ctx) {
+    MainScriptCtx *sctx = (MainScriptCtx *)ctx;
+    if (sctx && sctx->rt) {
+        emu_cond_broadcast(&sctx->rt->wake_cv);
+    }
+}
+
+static void script_cb_request_quit(void *ctx) {
+    MainScriptCtx *sctx = (MainScriptCtx *)ctx;
+    if (!sctx) {
+        return;
+    }
+    if (sctx->dbg) {
+        sctx->dbg->quit_requested = true;
+    }
+    if (sctx->board) {
+        sctx->board->console.quit_requested = true;
+    }
+    if (sctx->rt) {
+        rt_signal_stop(sctx->rt);
+        emu_cond_broadcast(&sctx->rt->wake_cv);
+    }
+}
+
+static IvoryStatus script_cb_run_sync_steps(void *ctx, uint64_t max_steps) {
+    MainScriptCtx *sctx = (MainScriptCtx *)ctx;
+    if (!sctx || !sctx->cpu || !sctx->board || !sctx->mem || !sctx->dbg) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    return debug_ctl_run_budget(sctx->cpu, sctx->board, sctx->mem, sctx->dbg,
+                                max_steps, sctx->break_vma, sctx->has_break,
+                                sctx->sdl_opened, NULL);
+}
+
+static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const EmuCliConfig *cli) {
+    if (!mcfg || !cli) {
+        return;
+    }
+    if (cli->rom_path) {
+        snprintf(mcfg->rom_path, sizeof(mcfg->rom_path), "%s", cli->rom_path);
+    }
+    if (cli->kernel_path) {
+        snprintf(mcfg->kernel_path, sizeof(mcfg->kernel_path), "%s", cli->kernel_path);
+    }
+    if (cli->load_snap_path) {
+        snprintf(mcfg->snapshot_path, sizeof(mcfg->snapshot_path), "%s", cli->load_snap_path);
+    }
+    if (cli->nvram_path) {
+        snprintf(mcfg->nvram_path, sizeof(mcfg->nvram_path), "%s", cli->nvram_path);
+    }
+    if (cli->has_ram_mw) {
+        mcfg->ram_mw = cli->ram_mw;
+    }
+    if (cli->clock_mode == CLOCK_MODE_REALTIME) {
+        mcfg->clock_pref = EMU_CLOCK_REALTIME;
+        mcfg->realtime_clock = true;
+    } else if (cli->clock_mode == CLOCK_MODE_DETERMINISTIC) {
+        mcfg->clock_pref = EMU_CLOCK_DETERMINISTIC;
+        mcfg->realtime_clock = false;
+    }
+    if (cli->has_idle_yield) {
+        mcfg->idle_yield = cli->idle_yield;
+    }
+    if (cli->has_overscan_trim) {
+        mcfg->overscan_trim = cli->overscan_trim;
+    }
+    if (cli->has_mouse_capture) {
+        mcfg->mouse_capture = cli->mouse_capture_mode;
+    }
+    if (cli->has_keymap) {
+        mcfg->keymap_id = (uint32_t)cli->keymap_id;
+    }
+    if (cli->has_eth_mac) {
+        memcpy(mcfg->identity.mac_addr, cli->eth_mac, 6U);
+        mcfg->has_custom_mac = true;
+    }
+
+    if (cli->eth_tap_ifname) {
+        mcfg->net_mode = ETH_BACKEND_TAP;
+        snprintf(mcfg->net_ifname, sizeof(mcfg->net_ifname), "%s", cli->eth_tap_ifname);
+    } else if (cli->eth_veth_ifname) {
+        mcfg->net_mode = ETH_BACKEND_PACKET;
+        snprintf(mcfg->net_ifname, sizeof(mcfg->net_ifname), "%s", cli->eth_veth_ifname);
+    } else if (cli->eth_user) {
+        mcfg->net_mode = ETH_BACKEND_USER;
+    }
+    if (cli->eth_net_cidr) {
+        snprintf(mcfg->net_cidr, sizeof(mcfg->net_cidr), "%s", cli->eth_net_cidr);
+    }
+
+    if (cli->disk_path) {
+        EmuMachineScsiCfg *s = &mcfg->scsi[0];
+        memset(s, 0, sizeof(*s));
+        s->kind = SCSI_DEV_DISK;
+        s->read_only = true;
+        snprintf(s->path, sizeof(s->path), "%s", cli->disk_path);
+    } else if (cli->disk_rw_path) {
+        EmuMachineScsiCfg *s = &mcfg->scsi[0];
+        memset(s, 0, sizeof(*s));
+        s->kind = SCSI_DEV_DISK;
+        s->read_only = false;
+        snprintf(s->path, sizeof(s->path), "%s", cli->disk_rw_path);
+    } else if (cli->disk_overlay_path) {
+        EmuMachineScsiCfg *s = &mcfg->scsi[0];
+        memset(s, 0, sizeof(*s));
+        s->kind = SCSI_DEV_DISK;
+        s->overlay_enabled = true;
+        snprintf(s->path, sizeof(s->path), "%s", cli->disk_overlay_path);
+        if (cli->overlay_file_path) {
+            snprintf(s->overlay_path, sizeof(s->overlay_path), "%s", cli->overlay_file_path);
+        }
+    }
+
+    if (cli->cdrom_path) {
+        EmuMachineScsiCfg *s = &mcfg->scsi[DEFAULT_CDROM_SCSI_ID];
+        memset(s, 0, sizeof(*s));
+        s->kind = SCSI_DEV_CDROM;
+        s->read_only = true;
+        snprintf(s->path, sizeof(s->path), "%s", cli->cdrom_path);
+    }
+
+    for (size_t i = 0U; i < cli->num_scsi_devs; i++) {
+        const CliScsiSpec *sp = &cli->scsi_devs[i];
+        if (sp->target_id >= EMU_MACHINE_MAX_SCSI) {
+            continue;
+        }
+        EmuMachineScsiCfg *s = &mcfg->scsi[sp->target_id];
+        memset(s, 0, sizeof(*s));
+        s->kind = sp->kind;
+        snprintf(s->path, sizeof(s->path), "%s", sp->path);
+        if (sp->kind == SCSI_DEV_DISK) {
+            if (sp->mode == CLI_SCSI_OVERLAY) {
+                s->overlay_enabled = true;
+                snprintf(s->overlay_path, sizeof(s->overlay_path), "%s", sp->overlay_path);
+            } else {
+                s->read_only = (sp->mode == CLI_SCSI_RO);
+            }
+        } else if (sp->kind == SCSI_DEV_TAPE) {
+            s->read_only = (sp->mode == CLI_SCSI_RO);
+        } else {
+            s->read_only = true;
+        }
+    }
+
+    if (cli->no_debug_sock) {
+        mcfg->debug_local = false;
+    }
+    if (cli->debug_tcp_spec) {
+        snprintf(mcfg->debug_tcp, sizeof(mcfg->debug_tcp), "%s", cli->debug_tcp_spec);
+    }
+    if (cli->has_ckpt_interval) {
+        mcfg->ckpt_interval = cli->ckpt_interval;
+    }
+    if (cli->has_ckpt_max) {
+        mcfg->ckpt_max = cli->ckpt_max;
+    }
+    if (cli->has_ckpt_ttl) {
+        mcfg->ckpt_ttl = cli->ckpt_ttl;
+    }
+}
+
+static bool find_default_config_scm(char *out_path, size_t out_cap) {
+    char exe_dir[512];
+    if (emu_exe_dir(exe_dir, sizeof(exe_dir))) {
+        int n = snprintf(out_path, out_cap, "%s/xl1200.scm", exe_dir);
+        if (n > 0 && (size_t)n < out_cap && file_exists_readable(out_path)) {
+            return true;
+        }
+        if (out_cap > 0U) {
+            out_path[0] = '\0';
+        }
+    }
+    if (file_exists_readable("xl1200.scm")) {
+        snprintf(out_path, out_cap, "xl1200.scm");
+        return true;
+    }
+    return false;
+}
+
 int main(int argc, char **argv) {
     EmuCliConfig cfg;
     bool show_help = false;
@@ -1658,11 +2040,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (!cfg.rom_path && !cfg.kernel_path && !cfg.load_snap_path) {
-        fprintf(stderr, "error: specify at least --rom, --kernel, or --load\n");
-        print_usage(argv[0]);
-        return 1;
-    }
+    EmuMachineConfig mcfg;
+    emu_machine_config_init_defaults(&mcfg);
 
     MerlinBoard *board = (MerlinBoard *)emu_aligned_alloc(4096U, sizeof(*board));
     IvoryMem *mem = (IvoryMem *)emu_aligned_alloc(4096U, sizeof(*mem));
@@ -1677,14 +2056,17 @@ int main(int argc, char **argv) {
 
     int exit_code = 0;
     bool core_ready = false;
+    bool board_initialized = false;
     bool mem_ready = false;
     bool ckpts_ready = false;
     bool sdl_opened = false;
+    bool unconfigured = false;
     bool cpu_mlocked = false;
     bool mem_mlocked = false;
     bool board_mlocked = false;
     EthSlirpBackend *eth_slirp = NULL;
     EthTapBackend *eth_tap = NULL;
+    EmuScriptCtx *script_ctx = NULL;
 
     IvoryCoreLoader core_loader;
     memset(&core_loader, 0, sizeof(core_loader));
@@ -1694,9 +2076,6 @@ int main(int argc, char **argv) {
     debug_ctl_init(&dbg);
     dbg.core = &core_loader;
     dbg.ckpts = &ckpts;
-    dbg.mouse_capture_mode = cfg.mouse_capture_mode;
-    dbg.overscan_trim = cfg.overscan_trim;
-    dbg.idle_yield_enabled = cfg.idle_yield;
 
     if (cfg.mlock_state) {
         bool ok_cpu = emu_mlock(cpu, sizeof(*cpu));
@@ -1738,6 +2117,100 @@ int main(int argc, char **argv) {
     }
     const IvoryCoreApi *api = core_loader.api;
 
+    /* Create s7 scripting & configuration engine on Main Thread */
+    uint64_t sync_step_ceiling = UINT64_MAX;
+    uint32_t sync_pending_hooks = 0U;
+    MainScriptCtx sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    sctx.core_loader = &core_loader;
+    sctx.cpu = cpu;
+    sctx.mem = mem;
+    sctx.board = board;
+    sctx.dbg = &dbg;
+    sctx.rt = NULL;
+    sctx.break_vma = cfg.break_vma;
+    sctx.has_break = cfg.has_break;
+    sctx.sdl_opened = false;
+
+    EmuScriptHost shost;
+    memset(&shost, 0, sizeof(shost));
+    shost.cfg = &mcfg;
+    shost.cpu = cpu;
+    shost.board = board;
+    shost.mem = mem;
+    shost.dbg = &dbg;
+    shost.get_api = script_cb_get_api;
+    shost.lock_state = script_cb_lock_state;
+    shost.unlock_state = script_cb_unlock_state;
+    shost.is_running = script_cb_is_running;
+    shost.set_paused = script_cb_set_paused;
+    shost.request_wake = script_cb_request_wake;
+    shost.request_quit = script_cb_request_quit;
+    shost.run_sync_steps = script_cb_run_sync_steps;
+    shost.script_step_ceiling = &sync_step_ceiling;
+    shost.pending_hooks = &sync_pending_hooks;
+    shost.host_ctx = &sctx;
+
+    {
+        char sc_err[512];
+        memset(sc_err, 0, sizeof(sc_err));
+        script_ctx = emu_script_create(&shost, sc_err, sizeof(sc_err));
+        if (!script_ctx) {
+            fprintf(stderr, "error: failed to initialize s7 scripting engine: %s\n",
+                    sc_err[0] != '\0' ? sc_err : "unknown error");
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+
+    /* Startup Precedence: --config <file.scm>, else argc==1 default xl1200.scm discovery */
+    if (cfg.config_path) {
+        char sc_err[512];
+        memset(sc_err, 0, sizeof(sc_err));
+        snprintf(shost.active_config_path, sizeof(shost.active_config_path), "%s", cfg.config_path);
+        if (!emu_script_eval_file(script_ctx, cfg.config_path, sc_err, sizeof(sc_err))) {
+            fprintf(stderr, "error: failed to load config '%s': %s\n",
+                    cfg.config_path, sc_err[0] != '\0' ? sc_err : "unknown error");
+            exit_code = 1;
+            goto cleanup;
+        }
+    } else if (argc == 1) {
+        char default_cfg[512];
+        if (find_default_config_scm(default_cfg, sizeof(default_cfg))) {
+            char sc_err[512];
+            memset(sc_err, 0, sizeof(sc_err));
+            snprintf(shost.active_config_path, sizeof(shost.active_config_path), "%s", default_cfg);
+            if (!emu_script_eval_file(script_ctx, default_cfg, sc_err, sizeof(sc_err))) {
+                fprintf(stderr, "error: failed to load default config '%s': %s\n",
+                        default_cfg, sc_err[0] != '\0' ? sc_err : "unknown error");
+                exit_code = 1;
+                goto cleanup;
+            }
+        } else if (!cfg.headless) {
+            unconfigured = true;
+            dbg.paused = true;
+        }
+    }
+
+    /* Apply explicit CLI overrides on top of (define-machine ...) */
+    apply_cli_overrides_to_machine_cfg(&mcfg, &cfg);
+
+    if (mcfg.rom_path[0] == '\0' && mcfg.kernel_path[0] == '\0' && mcfg.snapshot_path[0] == '\0') {
+        if (!cfg.headless && argc == 1) {
+            unconfigured = true;
+            dbg.paused = true;
+        } else {
+            fprintf(stderr, "error: specify at least --rom, --kernel, --load, or --config\n");
+            print_usage(argv[0]);
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+
+    dbg.mouse_capture_mode = mcfg.mouse_capture;
+    dbg.overscan_trim = mcfg.overscan_trim;
+    dbg.idle_yield_enabled = mcfg.idle_yield;
+
     MainInputCtx input_ctx;
     input_ctx.core = &core_loader;
     input_ctx.ckpts = &ckpts;
@@ -1764,8 +2237,11 @@ int main(int argc, char **argv) {
 #endif
 
     api->merlin_init(board, cfg.headless);
-    main_apply_overscan_config(&board->console, cfg.overscan_trim);
-    sdl_console_set_keymap(&board->console, (uint32_t)cfg.keymap_id);
+    board_initialized = true;
+    main_apply_identity_and_nvram(api, board, &mcfg);
+
+    main_apply_overscan_config(&board->console, mcfg.overscan_trim);
+    sdl_console_set_keymap(&board->console, mcfg.keymap_id);
     board->console.input_sink.ctx = &input_ctx;
     board->console.input_sink.on_key = main_input_on_key;
     board->console.input_sink.on_mouse = main_input_on_mouse;
@@ -1773,41 +2249,52 @@ int main(int argc, char **argv) {
         board->console.status_bar_enabled = false;
     }
 
-    if (cfg.has_eth_mac) {
-        api->merlin_set_mac(board, cfg.eth_mac);
-    }
-    if (cfg.eth_tap_ifname) {
+    if (mcfg.net_mode == ETH_BACKEND_TAP && mcfg.net_ifname[0] != '\0') {
         char tap_err[256];
         memset(tap_err, 0, sizeof(tap_err));
-        eth_tap = eth_tap_linux_open_tap(cfg.eth_tap_ifname, tap_err, sizeof(tap_err));
+        eth_tap = eth_tap_linux_open_tap(mcfg.net_ifname, tap_err, sizeof(tap_err));
         if (!eth_tap) {
             fprintf(stderr, "error: failed to open Ethernet TAP '%s' (%s)\n",
-                    cfg.eth_tap_ifname, tap_err[0] != '\0' ? tap_err : "unknown error");
+                    mcfg.net_ifname, tap_err[0] != '\0' ? tap_err : "unknown error");
             exit_code = 1;
             goto cleanup;
         }
         EthHostCallbacks cb;
         eth_tap_linux_fill_callbacks(eth_tap, &cb);
         api->eth_82586_set_callbacks(&board->eth, &cb, eth_tap_linux_summary(eth_tap));
-    } else if (cfg.eth_veth_ifname) {
+    } else if (mcfg.net_mode == ETH_BACKEND_PACKET && mcfg.net_ifname[0] != '\0') {
         char tap_err[256];
         memset(tap_err, 0, sizeof(tap_err));
-        eth_tap = eth_tap_linux_open_packet(cfg.eth_veth_ifname, tap_err, sizeof(tap_err));
+        eth_tap = eth_tap_linux_open_packet(mcfg.net_ifname, tap_err, sizeof(tap_err));
         if (!eth_tap) {
             fprintf(stderr, "error: failed to open Ethernet AF_PACKET '%s' (%s)\n",
-                    cfg.eth_veth_ifname, tap_err[0] != '\0' ? tap_err : "unknown error");
+                    mcfg.net_ifname, tap_err[0] != '\0' ? tap_err : "unknown error");
             exit_code = 1;
             goto cleanup;
         }
         EthHostCallbacks cb;
         eth_tap_linux_fill_callbacks(eth_tap, &cb);
         api->eth_82586_set_callbacks(&board->eth, &cb, eth_tap_linux_summary(eth_tap));
-    } else if (cfg.eth_user) {
+    } else if (mcfg.net_mode == ETH_BACKEND_USER) {
+        EthSlirpHostFwd merged_fwds[EMU_MACHINE_MAX_HOSTFWDS + MAX_CLI_ETH_HOSTFWDS];
+        size_t num_merged_fwds = 0U;
+        for (size_t i = 0U; i < mcfg.num_hostfwds && i < EMU_MACHINE_MAX_HOSTFWDS; i++) {
+            if (!eth_slirp_parse_hostfwd(mcfg.hostfwds[i], &merged_fwds[num_merged_fwds])) {
+                fprintf(stderr, "error: invalid :hostfwd '%s' in machine config\n", mcfg.hostfwds[i]);
+                exit_code = 1;
+                goto cleanup;
+            }
+            num_merged_fwds++;
+        }
+        for (size_t i = 0U; i < cfg.num_eth_hostfwds && i < MAX_CLI_ETH_HOSTFWDS; i++) {
+            merged_fwds[num_merged_fwds++] = cfg.eth_hostfwds[i];
+        }
+
         EthSlirpConfig scfg;
         memset(&scfg, 0, sizeof(scfg));
-        scfg.net_cidr = cfg.eth_net_cidr;
-        scfg.hostfwds = cfg.eth_hostfwds;
-        scfg.num_hostfwds = cfg.num_eth_hostfwds;
+        scfg.net_cidr = (mcfg.net_cidr[0] != '\0') ? mcfg.net_cidr : NULL;
+        scfg.hostfwds = (num_merged_fwds > 0U) ? merged_fwds : NULL;
+        scfg.num_hostfwds = num_merged_fwds;
 
         char slirp_err[256];
         memset(slirp_err, 0, sizeof(slirp_err));
@@ -1823,76 +2310,40 @@ int main(int argc, char **argv) {
         api->eth_82586_set_callbacks(&board->eth, &cb, eth_slirp_summary(eth_slirp));
     }
 
-    if (cfg.disk_path) {
-        IvoryStatus st = api->scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_path, true);
-        if (st != IVORY_OK) {
-            fprintf(stderr, "error: failed to attach SCSI disk '%s' (status %d: %s)\n",
-                    cfg.disk_path, (int)st, debug_ctl_status_name(st));
-            exit_code = 1;
-            goto cleanup;
+    for (uint8_t tid = 0U; tid < (uint8_t)EMU_MACHINE_MAX_SCSI; tid++) {
+        const EmuMachineScsiCfg *sc = &mcfg.scsi[tid];
+        if (sc->kind == SCSI_DEV_NONE || sc->path[0] == '\0') {
+            continue;
         }
-    } else if (cfg.disk_rw_path) {
-        IvoryStatus st = api->scsi_wd33c93_attach_disk(&board->scsi, 0U, cfg.disk_rw_path, false);
-        if (st != IVORY_OK) {
-            fprintf(stderr, "error: failed to attach RW SCSI disk '%s' (status %d: %s)\n",
-                    cfg.disk_rw_path, (int)st, debug_ctl_status_name(st));
-            exit_code = 1;
-            goto cleanup;
-        }
-    } else if (cfg.disk_overlay_path) {
-        IvoryStatus st = api->scsi_wd33c93_attach_disk_overlay(&board->scsi, 0U,
-                                                               cfg.disk_overlay_path,
-                                                               cfg.overlay_file_path);
-        if (st != IVORY_OK) {
-            fprintf(stderr, "error: failed to attach overlay SCSI disk '%s' (status %d: %s)\n",
-                    cfg.disk_overlay_path, (int)st, debug_ctl_status_name(st));
-            exit_code = 1;
-            goto cleanup;
-        }
-    }
-
-    if (cfg.cdrom_path) {
-        IvoryStatus st = api->scsi_wd33c93_attach_cdrom(&board->scsi, DEFAULT_CDROM_SCSI_ID,
-                                                        cfg.cdrom_path);
-        if (st != IVORY_OK) {
-            fprintf(stderr, "error: failed to attach SCSI CD-ROM '%s' (status %d: %s)\n",
-                    cfg.cdrom_path, (int)st, debug_ctl_status_name(st));
-            exit_code = 1;
-            goto cleanup;
-        }
-        sdl_console_set_media_label(&board->console, DEFAULT_CDROM_SCSI_ID, cfg.cdrom_path);
-    }
-
-    for (size_t i = 0U; i < cfg.num_scsi_devs; i++) {
-        const CliScsiSpec *sp = &cfg.scsi_devs[i];
         IvoryStatus st = IVORY_ERR_INVALID_ARG;
-        if (sp->kind == SCSI_DEV_DISK) {
-            if (sp->mode == CLI_SCSI_OVERLAY) {
-                const char *ovl = (sp->overlay_path[0] != '\0') ? sp->overlay_path : NULL;
-                st = api->scsi_wd33c93_attach_disk_overlay(&board->scsi, sp->target_id, sp->path, ovl);
+        if (sc->kind == SCSI_DEV_DISK) {
+            if (sc->overlay_enabled) {
+                const char *ovl = (sc->overlay_path[0] != '\0') ? sc->overlay_path : NULL;
+                st = api->scsi_wd33c93_attach_disk_overlay(&board->scsi, tid, sc->path, ovl);
             } else {
-                st = api->scsi_wd33c93_attach_disk(&board->scsi, sp->target_id, sp->path,
-                                                   sp->mode == CLI_SCSI_RO);
+                st = api->scsi_wd33c93_attach_disk(&board->scsi, tid, sc->path, sc->read_only);
             }
-        } else if (sp->kind == SCSI_DEV_CDROM) {
-            st = api->scsi_wd33c93_attach_cdrom(&board->scsi, sp->target_id, sp->path);
-        } else if (sp->kind == SCSI_DEV_TAPE) {
-            st = api->scsi_wd33c93_attach_tape(&board->scsi, sp->target_id, sp->path,
-                                               sp->mode == CLI_SCSI_RO);
+        } else if (sc->kind == SCSI_DEV_CDROM) {
+            st = api->scsi_wd33c93_attach_cdrom(&board->scsi, tid, sc->path);
+        } else if (sc->kind == SCSI_DEV_TAPE) {
+            st = api->scsi_wd33c93_attach_tape(&board->scsi, tid, sc->path, sc->read_only);
         }
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to attach SCSI target %u '%s' (status %d: %s)\n",
-                    (unsigned)sp->target_id, sp->path, (int)st, debug_ctl_status_name(st));
+                    (unsigned)tid, sc->path, (int)st, debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
         }
-        if (sp->kind == SCSI_DEV_CDROM || sp->kind == SCSI_DEV_TAPE) {
-            sdl_console_set_media_label(&board->console, sp->target_id, sp->path);
+        if (sc->kind == SCSI_DEV_CDROM || sc->kind == SCSI_DEV_TAPE) {
+            sdl_console_set_media_label(&board->console, tid, sc->path);
         }
     }
 
     {
-        IvoryStatus st = api->ivory_mem_init(mem, IVORY_EMU_DEFAULT_RAM_WORDS, board);
+        uint32_t ram_words = (mcfg.ram_mw > 0U && mcfg.ram_mw <= 127U)
+                                 ? (mcfg.ram_mw * UINT32_C(1048576))
+                                 : IVORY_EMU_DEFAULT_RAM_WORDS;
+        IvoryStatus st = api->ivory_mem_init(mem, ram_words, board);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: ivory_mem_init failed (status %d: %s)\n",
                     (int)st, debug_ctl_status_name(st));
@@ -1910,7 +2361,7 @@ int main(int argc, char **argv) {
             exit_code = 1;
             goto cleanup;
         }
-        ivory_ckpt_configure(&ckpts, cfg.ckpt_max, cfg.ckpt_ttl, cfg.ckpt_interval);
+        ivory_ckpt_configure(&ckpts, mcfg.ckpt_max, mcfg.ckpt_ttl, mcfg.ckpt_interval);
         ckpts_ready = true;
     }
 
@@ -1919,38 +2370,38 @@ int main(int argc, char **argv) {
     uint32_t entry_vma = 0U;
     bool have_entry = false;
 
-    if (cfg.rom_path) {
+    if (mcfg.rom_path[0] != '\0') {
         IfepImage rom_img;
-        IvoryStatus st = ifep_load_file(cfg.rom_path, &rom_img);
+        IvoryStatus st = ifep_load_file(mcfg.rom_path, &rom_img);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to load ROM '%s' (status %d: %s)\n",
-                    cfg.rom_path, (int)st, debug_ctl_status_name(st));
+                    mcfg.rom_path, (int)st, debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
         }
-        print_ifep_summary("ROM", cfg.rom_path, &rom_img);
+        print_ifep_summary("ROM", mcfg.rom_path, &rom_img);
         st = ifep_install(&rom_img, mem);
         entry_vma = rom_img.entry_vma;
         have_entry = true;
         ifep_free(&rom_img);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to install ROM '%s' (status %d: %s)\n",
-                    cfg.rom_path, (int)st, debug_ctl_status_name(st));
+                    mcfg.rom_path, (int)st, debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
         }
     }
 
-    if (cfg.kernel_path) {
+    if (mcfg.kernel_path[0] != '\0') {
         IfepImage kernel_img;
-        IvoryStatus st = ifep_load_file(cfg.kernel_path, &kernel_img);
+        IvoryStatus st = ifep_load_file(mcfg.kernel_path, &kernel_img);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to load kernel '%s' (status %d: %s)\n",
-                    cfg.kernel_path, (int)st, debug_ctl_status_name(st));
+                    mcfg.kernel_path, (int)st, debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
         }
-        print_ifep_summary("Kernel", cfg.kernel_path, &kernel_img);
+        print_ifep_summary("Kernel", mcfg.kernel_path, &kernel_img);
         st = ifep_install(&kernel_img, mem);
         if (!have_entry) {
             entry_vma = kernel_img.entry_vma;
@@ -1959,43 +2410,44 @@ int main(int argc, char **argv) {
         ifep_free(&kernel_img);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to install kernel '%s' (status %d: %s)\n",
-                    cfg.kernel_path, (int)st, debug_ctl_status_name(st));
+                    mcfg.kernel_path, (int)st, debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
         }
     }
 
-    dbg.boot_rom_path = cfg.rom_path;
-    dbg.boot_kernel_path = cfg.kernel_path;
+    dbg.boot_rom_path = (mcfg.rom_path[0] != '\0') ? mcfg.rom_path : NULL;
+    dbg.boot_kernel_path = (mcfg.kernel_path[0] != '\0') ? mcfg.kernel_path : NULL;
     dbg.boot_entry_vma = have_entry ? entry_vma : 0U;
 
     api->ivory_cpu_init(cpu, mem);
     api->ivory_cpu_reset(cpu, entry_vma);
     cpu->trace_enabled = cfg.trace;
 
-    if (cfg.load_snap_path) {
-        IvoryStatus st = ivory_snap_load_file(cfg.load_snap_path, cpu, mem, board, &ckpts, api);
+    if (mcfg.snapshot_path[0] != '\0') {
+        IvoryStatus st = ivory_snap_load_file(mcfg.snapshot_path, cpu, mem, board, &ckpts, api);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to load snapshot '%s' (status %d: %s)\n",
-                    cfg.load_snap_path, (int)st, debug_ctl_status_name(st));
+                    mcfg.snapshot_path, (int)st, debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
         }
         board->console.input_sink.ctx = &input_ctx;
         board->console.input_sink.on_key = main_input_on_key;
         board->console.input_sink.on_mouse = main_input_on_mouse;
-        main_apply_overscan_config(&board->console, cfg.overscan_trim);
+        main_apply_overscan_config(&board->console, mcfg.overscan_trim);
         if (cfg.trace) {
             cpu->trace_enabled = true;
         }
         printf("Snapshot: %s (instr=%" PRIu64 " pc=%s:0x%08X)\n",
-               cfg.load_snap_path, cpu->instr_count,
+               mcfg.snapshot_path, cpu->instr_count,
                pc_phase_name(cpu), (uint32_t)cpu->pc.q.pointer);
         fflush(stdout);
     }
 
     if (!cfg.headless) {
-        IvoryStatus st = sdl_console_open(&board->console, "Symbolics XL1200 — Ivory Rev 4");
+        const char *win_title = (mcfg.name[0] != '\0') ? mcfg.name : "Symbolics XL1200 — Ivory Rev 4";
+        IvoryStatus st = sdl_console_open(&board->console, win_title);
         if (st != IVORY_OK) {
             fprintf(stderr, "error: sdl_console_open failed (status %d: %s)\n",
                     (int)st, debug_ctl_status_name(st));
@@ -2003,13 +2455,23 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         sdl_opened = true;
-        sdl_console_set_keymap(&board->console, (uint32_t)cfg.keymap_id);
+        sctx.sdl_opened = true;
+        shost.sdl_opened = true;
+        sdl_console_set_keymap(&board->console, mcfg.keymap_id);
     }
 
     IvoryStatus run_status = IVORY_OK;
     bool puppet_active = (cfg.puppet_inline != NULL) || (cfg.puppet_file != NULL) || cfg.puppet_stdio;
-    bool use_realtime = (cfg.clock_mode == CLOCK_MODE_REALTIME) ||
-                        (cfg.clock_mode == CLOCK_MODE_AUTO && !puppet_active && !cfg.has_steps);
+    bool script_batch_mode = cfg.headless && (cfg.num_scripts > 0U || cfg.num_evals > 0U) &&
+                             !puppet_active && !cfg.has_steps;
+    bool use_realtime = false;
+    if (mcfg.clock_pref == EMU_CLOCK_REALTIME) {
+        use_realtime = true;
+    } else if (mcfg.clock_pref == EMU_CLOCK_DETERMINISTIC) {
+        use_realtime = false;
+    } else {
+        use_realtime = !puppet_active && !cfg.has_steps && !script_batch_mode;
+    }
 
     /* Open live local IPC (AF_UNIX / Win32 Named Pipe) and optional dual-stack TCP */
     if (cfg.debug_sock_path) {
@@ -2022,7 +2484,7 @@ int main(int argc, char **argv) {
         }
         printf("  debug_sock   = %s\n", dbg.sock_path);
         fflush(stdout);
-    } else if (!cfg.headless && !cfg.no_debug_sock && !puppet_active) {
+    } else if (!cfg.headless && !cfg.no_debug_sock && mcfg.debug_local && !puppet_active) {
         char auto_sock[DEBUG_CTL_PATH_CAP];
         emu_ipc_default_local_path(emu_pid(), auto_sock, sizeof(auto_sock));
         IvoryStatus st = debug_ctl_open(&dbg, auto_sock);
@@ -2035,13 +2497,13 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (cfg.debug_tcp_spec) {
+    if (mcfg.debug_tcp[0] != '\0') {
         char tcp_err[256];
         memset(tcp_err, 0, sizeof(tcp_err));
-        IvoryStatus st = debug_ctl_open_tcp(&dbg, cfg.debug_tcp_spec, tcp_err, sizeof(tcp_err));
+        IvoryStatus st = debug_ctl_open_tcp(&dbg, mcfg.debug_tcp, tcp_err, sizeof(tcp_err));
         if (st != IVORY_OK) {
             fprintf(stderr, "error: failed to open --debug-tcp '%s' (%s)\n",
-                    cfg.debug_tcp_spec, tcp_err[0] != '\0' ? tcp_err : debug_ctl_status_name(st));
+                    mcfg.debug_tcp, tcp_err[0] != '\0' ? tcp_err : debug_ctl_status_name(st));
             exit_code = 1;
             goto cleanup;
         }
@@ -2082,16 +2544,103 @@ int main(int argc, char **argv) {
         if (!ok || had_error || (int)run_status < 0) {
             exit_code = 1;
         }
+    } else if (script_batch_mode) {
+        /* Headless synchronous s7 batch runner (--script / --eval) */
+        if (script_ctx) {
+            emu_script_tick(script_ctx, EMU_HOOK_BOOT);
+            for (size_t i = 0U; i < cfg.num_scripts && exit_code == 0; i++) {
+                char sc_err[512];
+                memset(sc_err, 0, sizeof(sc_err));
+                if (!emu_script_eval_file(script_ctx, cfg.script_paths[i], sc_err, sizeof(sc_err))) {
+                    fprintf(stderr, "error: --script '%s' failed: %s\n",
+                            cfg.script_paths[i], sc_err[0] != '\0' ? sc_err : "unknown error");
+                    exit_code = 1;
+                }
+            }
+            for (size_t i = 0U; i < cfg.num_evals && exit_code == 0; i++) {
+                char sc_err[512];
+                char eval_out[4096];
+                memset(sc_err, 0, sizeof(sc_err));
+                memset(eval_out, 0, sizeof(eval_out));
+                if (!emu_script_eval_string(script_ctx, cfg.eval_exprs[i], NULL,
+                                            eval_out, sizeof(eval_out), sc_err, sizeof(sc_err))) {
+                    fprintf(stderr, "error: --eval failed: %s\n",
+                            sc_err[0] != '\0' ? sc_err : "unknown error");
+                    exit_code = 1;
+                } else if (eval_out[0] != '\0') {
+                    printf("%s\n", eval_out);
+                    fflush(stdout);
+                }
+            }
+            while (exit_code == 0 && emu_script_task_count(script_ctx) > 0U &&
+                   !dbg.quit_requested && !board->console.quit_requested && !g_stop_requested) {
+                if (sync_step_ceiling != UINT64_MAX &&
+                    sync_step_ceiling > cpu->instr_count && !cpu->halted) {
+                    uint64_t step_n = sync_step_ceiling - cpu->instr_count;
+                    run_status = debug_ctl_run_budget(cpu, board, mem, &dbg, step_n,
+                                                      cfg.break_vma, cfg.has_break,
+                                                      sdl_opened, NULL);
+                    if ((int)run_status < 0) {
+                        exit_code = 1;
+                        break;
+                    }
+                }
+                uint32_t hooks = sync_pending_hooks;
+                sync_pending_hooks = 0U;
+                if (cpu->halted) {
+                    hooks |= EMU_HOOK_HALT;
+                }
+                emu_script_tick(script_ctx, hooks);
+                if (cpu->halted) {
+                    break;
+                }
+            }
+        }
+        run_status = ((int)cpu->last_status < 0) ? cpu->last_status : IVORY_OK;
+        if ((int)run_status < 0) {
+            exit_code = 1;
+        }
     } else {
         if (cfg.has_steps) {
+            if (script_ctx) {
+                emu_script_tick(script_ctx, EMU_HOOK_BOOT);
+            }
             run_status = debug_ctl_run_budget(cpu, board, mem, &dbg,
                                               cfg.max_steps, cfg.break_vma, cfg.has_break,
                                               sdl_opened, NULL);
+            if (script_ctx && (int)run_status >= 0) {
+                for (size_t i = 0U; i < cfg.num_scripts && exit_code == 0; i++) {
+                    char sc_err[512];
+                    memset(sc_err, 0, sizeof(sc_err));
+                    if (!emu_script_eval_file(script_ctx, cfg.script_paths[i], sc_err, sizeof(sc_err))) {
+                        fprintf(stderr, "error: --script '%s' failed: %s\n",
+                                cfg.script_paths[i], sc_err[0] != '\0' ? sc_err : "unknown error");
+                        exit_code = 1;
+                    }
+                }
+                for (size_t i = 0U; i < cfg.num_evals && exit_code == 0; i++) {
+                    char sc_err[512];
+                    char eval_out[4096];
+                    memset(sc_err, 0, sizeof(sc_err));
+                    memset(eval_out, 0, sizeof(eval_out));
+                    if (!emu_script_eval_string(script_ctx, cfg.eval_exprs[i], NULL,
+                                                eval_out, sizeof(eval_out), sc_err, sizeof(sc_err))) {
+                        fprintf(stderr, "error: --eval failed: %s\n",
+                                sc_err[0] != '\0' ? sc_err : "unknown error");
+                        exit_code = 1;
+                    } else if (eval_out[0] != '\0') {
+                        printf("%s\n", eval_out);
+                        fflush(stdout);
+                    }
+                }
+            }
         } else {
-            /* Strict 2-thread continuous execution: Main Thread = SDL/UI/IPC, emu_thread = CPU */
+            /* Strict 2-thread continuous execution: Main Thread = SDL/UI/s7/IPC, emu_thread = CPU */
             EmuRuntime rt;
             memset(&rt, 0, sizeof(rt));
             rt.cfg = &cfg;
+            rt.mcfg = &mcfg;
+            rt.script_ctx = script_ctx;
             rt.cpu = cpu;
             rt.mem = mem;
             rt.board = board;
@@ -2101,7 +2650,10 @@ int main(int argc, char **argv) {
             rt.break_vma = cfg.break_vma;
             rt.has_break = cfg.has_break;
             rt.sdl_opened = sdl_opened;
+            rt.unconfigured = unconfigured;
             rt.run_status = IVORY_OK;
+            rt.script_step_ceiling = UINT64_MAX;
+            rt.pending_hooks = unconfigured ? 0U : EMU_HOOK_BOOT;
             atomic_init(&rt.ctl_waiters, 0);
             atomic_init(&rt.stop_requested, false);
             atomic_init(&rt.emu_done, false);
@@ -2114,6 +2666,10 @@ int main(int argc, char **argv) {
             g_win_ctrl_wake_cv = &rt.wake_cv;
 #endif
             input_ctx.rt = &rt;
+            sctx.rt = &rt;
+            shost.script_step_ceiling = &rt.script_step_ceiling;
+            shost.pending_hooks = &rt.pending_hooks;
+
             if (sdl_opened) {
                 Xl1200UiCallbacks ui_cb;
                 memset(&ui_cb, 0, sizeof(ui_cb));
@@ -2132,10 +2688,42 @@ int main(int argc, char **argv) {
                 exit_code = 1;
             }
 
+            /* Evaluate post-init GUI --script / --eval on Main Thread (without holding state_mu) */
+            if (emu_started && exit_code == 0 && script_ctx) {
+                for (size_t i = 0U; i < cfg.num_scripts && exit_code == 0; i++) {
+                    char sc_err[512];
+                    memset(sc_err, 0, sizeof(sc_err));
+                    if (!emu_script_eval_file(script_ctx, cfg.script_paths[i], sc_err, sizeof(sc_err))) {
+                        fprintf(stderr, "error: --script '%s' failed: %s\n",
+                                cfg.script_paths[i], sc_err[0] != '\0' ? sc_err : "unknown error");
+                        exit_code = 1;
+                        rt_signal_stop(&rt);
+                    }
+                }
+                for (size_t i = 0U; i < cfg.num_evals && exit_code == 0; i++) {
+                    char sc_err[512];
+                    char eval_out[4096];
+                    memset(sc_err, 0, sizeof(sc_err));
+                    memset(eval_out, 0, sizeof(eval_out));
+                    if (!emu_script_eval_string(script_ctx, cfg.eval_exprs[i], NULL,
+                                                eval_out, sizeof(eval_out), sc_err, sizeof(sc_err))) {
+                        fprintf(stderr, "error: --eval failed: %s\n",
+                                sc_err[0] != '\0' ? sc_err : "unknown error");
+                        exit_code = 1;
+                        rt_signal_stop(&rt);
+                    } else if (eval_out[0] != '\0') {
+                        printf("%s\n", eval_out);
+                        fflush(stdout);
+                    }
+                }
+            }
+
             if (emu_started && exit_code == 0) {
                 while (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
                        !atomic_load(&rt.emu_done)) {
-                    if (sdl_opened || dbg.active) {
+                    uint32_t hooks = 0U;
+                    bool has_tasks = (script_ctx != NULL && emu_script_task_count(script_ctx) > 0U);
+                    if (sdl_opened || dbg.active || script_ctx != NULL) {
                         rt_lock_state(&rt);
                         if (sdl_opened) {
                             sdl_console_poll_events(&board->console);
@@ -2147,6 +2735,8 @@ int main(int argc, char **argv) {
                                 rt_signal_stop(&rt);
                             }
                         }
+                        hooks = rt.pending_hooks;
+                        rt.pending_hooks = 0U;
                         bool had_input = main_drain_panel_flags(&rt, &board->console) ||
                                          host_input_has_pending(&rt);
                         bool tex_dirty = sdl_opened ? sdl_console_prepare_frame(&board->console, mem)
@@ -2156,11 +2746,22 @@ int main(int argc, char **argv) {
                         if (sdl_opened) {
                             sdl_console_flush_present(&board->console, tex_dirty);
                         }
+                        if (script_ctx && (hooks != 0U || has_tasks)) {
+                            emu_script_tick(script_ctx, hooks);
+                            if (dbg.quit_requested || board->console.quit_requested) {
+                                rt_signal_stop(&rt);
+                            }
+                            has_tasks = (emu_script_task_count(script_ctx) > 0U);
+                        }
                     }
 
                     if (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
                         !atomic_load(&rt.emu_done)) {
-                        emu_sleep_us(sdl_opened ? 8000U : 5000U);
+                        uint64_t sleep_us = sdl_opened ? 8000U : 5000U;
+                        if (has_tasks && rt.script_step_ceiling != UINT64_MAX) {
+                            sleep_us = 1000U;
+                        }
+                        emu_sleep_us(sleep_us);
                     }
                 }
             }
@@ -2179,6 +2780,9 @@ int main(int argc, char **argv) {
             if (sdl_opened) {
                 sdl_console_set_ui_callbacks(&board->console, NULL);
             }
+            sctx.rt = NULL;
+            shost.script_step_ceiling = &sync_step_ceiling;
+            shost.pending_hooks = &sync_pending_hooks;
             input_ctx.rt = NULL;
             emu_cond_destroy(&rt.wake_cv);
             emu_mutex_destroy(&rt.input_mu);
@@ -2214,6 +2818,18 @@ int main(int argc, char **argv) {
     }
 
 cleanup:
+    if (script_ctx) {
+        emu_script_destroy(script_ctx);
+        script_ctx = NULL;
+    }
+    if (mcfg.nvram_path[0] != '\0' && board_initialized && core_ready &&
+        core_loader.api && core_loader.api->nvram_mk48t02_save_file) {
+        IvoryStatus nst = core_loader.api->nvram_mk48t02_save_file(&board->nvram, mcfg.nvram_path);
+        if (nst != IVORY_OK) {
+            fprintf(stderr, "warning: failed to save NVRAM '%s' (status %d: %s)\n",
+                    mcfg.nvram_path, (int)nst, debug_ctl_status_name(nst));
+        }
+    }
     if (dbg.video_rec.active) {
         video_rec_stop(&dbg.video_rec, &board->console, mem);
     }

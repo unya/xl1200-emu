@@ -2,10 +2,12 @@
  * test_cpu_core.c — Unit tests for cpu.c, isa_call.c, and isa_sys.c
  */
 
+#include "emu_os.h"
 #include "ivory_emu.h"
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ========================================================================== *
@@ -2663,6 +2665,187 @@ static void test_dcache_and_threaded_loop(void) {
     ivory_dcache_destroy(dcache);
 }
 
+static void set_test_env_var(const char *name, const char *val) {
+#if defined(_WIN32)
+    _putenv_s(name, val ? val : "");
+#else
+    if (val != NULL) {
+        setenv(name, val, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static void test_avx512_decode_and_pht_parity(void) {
+    /* 1. Verify runtime tier selection & IVORY_ACCEL=portable override */
+    const char *orig_env = getenv("IVORY_ACCEL");
+    char saved_env[64];
+    bool had_env = false;
+    if (orig_env != NULL) {
+        size_t len = strlen(orig_env);
+        if (len >= sizeof(saved_env)) {
+            len = sizeof(saved_env) - 1U;
+        }
+        memcpy(saved_env, orig_env, len);
+        saved_env[len] = '\0';
+        had_env = true;
+    }
+
+    set_test_env_var("IVORY_ACCEL", "portable");
+    assert(ivory_host_select_tier() == (uint8_t)IVORY_ACCEL_PORTABLE64);
+
+    IvoryDcache *dc_port = ivory_dcache_init();
+    assert(dc_port != NULL);
+    assert(dc_port->accel_tier == (uint8_t)IVORY_ACCEL_PORTABLE64);
+    ivory_dcache_destroy(dc_port);
+
+    set_test_env_var("IVORY_ACCEL", "auto");
+    uint8_t auto_tier = ivory_host_select_tier();
+    assert(auto_tier == (uint8_t)IVORY_ACCEL_PORTABLE64 ||
+           auto_tier == (uint8_t)IVORY_ACCEL_AVX512_C);
+
+    set_test_env_var("IVORY_ACCEL", "avx512_c");
+    assert(ivory_host_select_tier() == auto_tier);
+
+    set_test_env_var("IVORY_ACCEL", "avx512");
+    assert(ivory_host_select_tier() == auto_tier);
+
+    set_test_env_var("IVORY_ACCEL", had_env ? saved_env : NULL);
+
+    /* 2. Bit-exact memcmp parity: ivory_decode_page_scalar vs ivory_decode_page_avx512 */
+    IvoryDecodedPage dp_scalar;
+    IvoryDecodedPage dp_avx512;
+    IvoryWord raw_page[IVORY_SNAP_PAGE_WORDS];
+
+    /* 2a. All 256 packed opcodes in Even & Odd lanes across CDR=0/1/2/3 + ENTRY pre-pairing */
+    for (uint32_t cdr = 0U; cdr < 4U; cdr++) {
+        memset(raw_page, 0, sizeof(raw_page));
+        for (uint32_t w = 0U; w < 256U; w++) {
+            uint8_t op_e = (uint8_t)w;
+            uint8_t op_o = (uint8_t)(255U - w);
+            uint32_t hw_e = hw_enc(op_e, (uint8_t)(w & 3U), (uint8_t)((w * 7U + 3U) & 0xFFU));
+            uint32_t hw_o = hw_enc(op_o, (uint8_t)((w >> 2) & 3U), (uint8_t)((w * 13U + 5U) & 0xFFU));
+            raw_page[w] = pack_pair((IvoryCdrCode)cdr, hw_e, hw_o);
+        }
+        /* Explicit ENTRY_REST_ACCEPTED & ENTRY_REST_NOT_ACCEPTED pre-pairing check */
+        raw_page[0] = pack_entry(OP_ENTRY_REST_ACCEPTED, 3U, 7U);
+        raw_page[255] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 4U, 9U);
+        raw_page[0].q.cdr_code = (uint64_t)cdr;
+        raw_page[255].q.cdr_code = (uint64_t)cdr;
+
+        memset(&dp_scalar, 0xA5, sizeof(dp_scalar));
+        memset(&dp_avx512, 0xA5, sizeof(dp_avx512));
+        ivory_decode_page_scalar(&dp_scalar, 0x100U + cdr, raw_page);
+        ivory_decode_page_avx512(&dp_avx512, 0x100U + cdr, raw_page);
+        assert(memcmp(&dp_scalar, &dp_avx512, sizeof(IvoryDecodedPage)) == 0);
+        if (cdr != IVORY_CDR_NIL) {
+            assert(DPAGE_SLOTS(&dp_avx512)[0].handler_id == OP_ENTRY_REST_ACCEPTED);
+            assert(DPAGE_SLOTS(&dp_avx512)[0].aux == 7U);
+            assert(DPAGE_SLOTS(&dp_avx512)[510].handler_id == OP_ENTRY_REST_NOT_ACCEPTED);
+            assert(DPAGE_SLOTS(&dp_avx512)[510].aux == 9U);
+        }
+    }
+
+    /* 2b. All 64 DTP tags (0..0o77) x all 4 CDR codes (0..3) = exact 256 words */
+    memset(raw_page, 0, sizeof(raw_page));
+    for (uint32_t w = 0U; w < 256U; w++) {
+        uint32_t dtp = w & 0x3FU;
+        uint32_t cdr = (w >> 6) & 0x03U;
+        uint32_t payload = UINT32_C(0xA5000000) | (w << 8) | (w ^ 0x5AU);
+        raw_page[w] = ivory_make_word((IvoryCdrCode)cdr, (IvoryDataType)dtp, payload);
+    }
+    memset(&dp_scalar, 0x5A, sizeof(dp_scalar));
+    memset(&dp_avx512, 0x5A, sizeof(dp_avx512));
+    ivory_decode_page_scalar(&dp_scalar, 0x200U, raw_page);
+    ivory_decode_page_avx512(&dp_avx512, 0x200U, raw_page);
+    assert(memcmp(&dp_scalar, &dp_avx512, sizeof(IvoryDecodedPage)) == 0);
+
+    /* 2c. Genuine physical EPROM binary (ivory-fep-roms/fep330/rom.dump) full-image parity */
+    FILE *rom_fp = fopen("ivory-fep-roms/fep330/rom.dump", "rb");
+    if (!rom_fp) {
+        rom_fp = fopen("../ivory-fep-roms/fep330/rom.dump", "rb");
+    }
+    if (rom_fp) {
+        uint8_t page_bytes[IVORY_SNAP_PAGE_WORDS * 5U];
+        uint32_t pg = 0U;
+        for (;;) {
+            size_t got = fread(page_bytes, 1U, sizeof(page_bytes), rom_fp);
+            if (got < 5U) {
+                break;
+            }
+            uint32_t nwords = (uint32_t)(got / 5U);
+            memset(raw_page, 0, sizeof(raw_page));
+            for (uint32_t w = 0U; w < nwords; w++) {
+                raw_page[w] = ivory_unpack_prom_5bytes(&page_bytes[w * 5U]);
+            }
+            memset(&dp_scalar, 0x3C, sizeof(dp_scalar));
+            memset(&dp_avx512, 0x3C, sizeof(dp_avx512));
+            uint32_t ppn_tag = IVORY_DCACHE_PROM_SENTINEL | pg;
+            ivory_decode_page_scalar(&dp_scalar, ppn_tag, raw_page);
+            ivory_decode_page_avx512(&dp_avx512, ppn_tag, raw_page);
+            assert(memcmp(&dp_scalar, &dp_avx512, sizeof(IvoryDecodedPage)) == 0);
+            pg++;
+        }
+        fclose(rom_fp);
+        assert(pg >= 100U);
+    }
+
+    /* 3. Exhaustive PHT hash parity: ivory_pht_hash_avx512 vs ivory_pht_hash */
+    assert(ivory_pht_hash_avx512(0U) == ivory_pht_hash(0U));
+    assert(ivory_pht_hash_avx512(UINT32_C(0xFFFFFFFF)) == ivory_pht_hash(UINT32_C(0xFFFFFFFF)));
+    for (uint32_t bit = 0U; bit < 32U; bit++) {
+        uint32_t v = UINT32_C(1) << bit;
+        assert(ivory_pht_hash_avx512(v) == ivory_pht_hash(v));
+    }
+    uint32_t rng = UINT32_C(0x13579BDF);
+    for (uint32_t i = 0U; i < 200000U; i++) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        assert(ivory_pht_hash_avx512(rng) == ivory_pht_hash(rng));
+    }
+
+    /* 4. PHT 4-way bucket probe parity (lanes 0..3, odd-lane immunity, miss, end_collision_chain) */
+    IvoryWord bucket[8];
+    memset(bucket, 0, sizeof(bucket));
+    for (uint32_t lane = 0U; lane < 4U; lane++) {
+        IvoryPhtEntry e;
+        memset(&e, 0, sizeof(e));
+        e.pht0.bits.vpn = 0x001000U + lane;
+        e.pht0.bits.data_type = DTP_FIXNUM;
+        e.pht0.bits.age = lane + 1U;
+        e.pht0.bits.fault_request = (lane & 1U);
+        e.pht1.bits.ppn = 0x005000U + lane; /* Put distinct PPN in odd lane */
+        e.pht1.bits.data_type = DTP_FIXNUM;
+        e.pht1.bits.modified = 1U;
+        bucket[lane * 2U].raw = e.pht0.raw;
+        bucket[lane * 2U + 1U].raw = e.pht1.raw;
+    }
+
+    for (uint32_t lane = 0U; lane < 4U; lane++) {
+        uint32_t out_lane = 99U;
+        IvoryPhtEntry out_e;
+        memset(&out_e, 0, sizeof(out_e));
+        int rc = ivory_pht_probe_bucket_avx512(bucket, 0x001000U + lane, &out_lane, &out_e);
+        assert(rc == 1);
+        assert(out_lane == lane);
+        assert((uint32_t)out_e.pht0.bits.vpn == 0x001000U + lane);
+        assert((uint32_t)out_e.pht1.bits.ppn == 0x005000U + lane);
+    }
+
+    /* Odd-lane false-hit immunity: searching for a PPN stored only in pht1 (odd lane) MUST miss */
+    assert(ivory_pht_probe_bucket_avx512(bucket, 0x005000U, NULL, NULL) == 0);
+    assert(ivory_pht_probe_bucket_avx512(bucket, 0x005003U, NULL, NULL) == 0);
+
+    /* End-collision-chain flag on entry 3 (bucket[6]) returns 2 on miss */
+    IvoryPhtEntry last_e;
+    last_e.pht0.raw = bucket[6].raw;
+    last_e.pht0.bits.end_collision_chain = 1U;
+    bucket[6].raw = last_e.pht0.raw;
+    assert(ivory_pht_probe_bucket_avx512(bucket, 0x009999U, NULL, NULL) == 2);
+}
+
 int main(void) {
     test_cold_boot_and_internal_regs();
     test_stack_cache_spill_and_fill();
@@ -2676,6 +2859,7 @@ int main(void) {
     test_error_trap_microstates();
     test_boot_spy_halt_vector();
     test_dcache_and_threaded_loop();
+    test_avx512_decode_and_pht_parity();
     printf("test_cpu_core: ALL TESTS PASSED\n");
     return 0;
 }

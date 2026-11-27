@@ -1,0 +1,502 @@
+/*
+ * test_s7_config.c — Portable Unit & Integration Tests for s7 Config & Workbench
+ *
+ * Exercises:
+ *   1. (define-machine ...) hardware identity, relative path resolution, SCSI,
+ *      net, serial, ckpt, and survival across cold (emu/power-reset #t).
+ *   2. Non-destructive byte-span emu_script_save_machine_config() preserving
+ *      comments, nested #|...|# blocks, string literals, user helpers, and
+ *      (define-action ...) forms.
+ *   3. (define-action ...), emu_script_action_{count,get}, run_action, and
+ *      trigger_hotkey.
+ *   4. 40-bit (emu/vma ...), (emu/pma ...), (emu/word ...), (with-paused-cpu),
+ *      (emu/cmd ...), and pure-Scheme call/cc cooperative scheduler with
+ *      cycle-exact script_step_ceiling.
+ *   5. Event hooks (on-boot, on-break, on-watch, on-halt).
+ *
+ * Clean-room C11; runs identically on POSIX/Linux and MinGW-w64/Wine.
+ */
+
+#include "emu_os.h"
+#include "emu_io.h"
+#include "ivory_core_api.h"
+#include "ivory_emu.h"
+#include "ivory_script.h"
+#include "ivory_snapshot.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
+#define ASSERT_TRUE(cond, msg)                                                 \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));  \
+            return 1;                                                          \
+        }                                                                      \
+    } while (0)
+
+static bool path_exists(const char *path) {
+#if defined(_WIN32)
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat st;
+    return stat(path, &st) == 0;
+#endif
+}
+
+static const char *resolve_core_lib_path(void) {
+    static const char *const candidates[] = {
+        "build/" IVORY_CORE_FILENAME,
+        "build-win/" IVORY_CORE_FILENAME,
+        "emu/build/" IVORY_CORE_FILENAME,
+        "emu/build-win/" IVORY_CORE_FILENAME,
+        "./" IVORY_CORE_FILENAME
+    };
+    for (size_t i = 0U; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (path_exists(candidates[i])) {
+            return candidates[i];
+        }
+    }
+    return NULL;
+}
+
+static const char *resolve_rom_path(void) {
+    static const char *const candidates[] = {
+        "../ivory-fep-roms/fep330/rom.dump",
+        "ivory-fep-roms/fep330/rom.dump"
+    };
+    for (size_t i = 0U; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (path_exists(candidates[i])) {
+            return candidates[i];
+        }
+    }
+    return NULL;
+}
+
+typedef struct TestHostCtx {
+    IvoryCoreLoader *core;
+    bool             async_mode;
+    bool             paused_mirror;
+    uint32_t         wake_count;
+} TestHostCtx;
+
+static const IvoryCoreApi *test_get_api(void *ctx) {
+    TestHostCtx *th = (TestHostCtx *)ctx;
+    return (th && th->core) ? th->core->api : NULL;
+}
+
+static bool test_is_running(void *ctx) {
+    TestHostCtx *th = (TestHostCtx *)ctx;
+    return th ? th->async_mode : false;
+}
+
+static void test_set_paused(void *ctx, bool paused) {
+    TestHostCtx *th = (TestHostCtx *)ctx;
+    if (th) {
+        th->paused_mirror = paused;
+    }
+}
+
+static void test_request_wake(void *ctx) {
+    TestHostCtx *th = (TestHostCtx *)ctx;
+    if (th) {
+        th->wake_count++;
+    }
+}
+
+static char *read_entire_file(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        return NULL;
+    }
+    if (emu_fseek64(fp, 0U, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    int64_t sz = emu_ftell64(fp);
+    if (sz < 0 || emu_fseek64(fp, 0U, SEEK_SET) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t len = (size_t)sz;
+    char *buf = (char *)malloc(len + 1U);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    if (len > 0U && fread(buf, 1U, len, fp) != len) {
+        free(buf);
+        fclose(fp);
+        return NULL;
+    }
+    buf[len] = '\0';
+    fclose(fp);
+    if (out_len) {
+        *out_len = len;
+    }
+    return buf;
+}
+
+int main(void) {
+    const char *rom_path = resolve_rom_path();
+    ASSERT_TRUE(rom_path != NULL, "authentic fep330/rom.dump not found");
+
+    const char *so_path = resolve_core_lib_path();
+    IvoryCoreLoader core_loader;
+    char core_err[256] = {0};
+    ASSERT_TRUE(ivory_core_loader_open(&core_loader, so_path, core_err, sizeof(core_err)) == IVORY_OK,
+                "ivory_core_loader_open failed");
+    const IvoryCoreApi *api = core_loader.api;
+    ASSERT_TRUE(api != NULL, "core API is NULL");
+
+    MerlinBoard *board = (MerlinBoard *)emu_aligned_alloc(4096U, sizeof(*board));
+    IvoryMem *mem = (IvoryMem *)emu_aligned_alloc(4096U, sizeof(*mem));
+    IvoryCpu *cpu = (IvoryCpu *)emu_aligned_alloc(4096U, sizeof(*cpu));
+    ASSERT_TRUE(board && mem && cpu, "OOM allocating aligned emulator state");
+
+    char tmp_dir[256];
+    emu_temp_dir(tmp_dir, sizeof(tmp_dir));
+    uint32_t pid = emu_pid();
+
+    char scm_path[512];
+    char nvram_path[512];
+    snprintf(scm_path, sizeof(scm_path), "%s/ivory_test_s7_%u.scm", tmp_dir, pid);
+    snprintf(nvram_path, sizeof(nvram_path), "%s/ivory_test_s7_%u.nvram", tmp_dir, pid);
+    (void)emu_unlink_file(scm_path);
+    (void)emu_unlink_file(nvram_path);
+
+    /* 1. Write test .scm with comments, block comments, string traps, define-machine & define-action */
+    {
+        FILE *fp = fopen(scm_path, "wb");
+        ASSERT_TRUE(fp != NULL, "failed to create temp .scm");
+        fprintf(fp,
+                ";;; Leading user comment (define-machine :serial 1)\n"
+                "#| Block comment (define-machine :serial 2) |#\n"
+                "(define *ignored-str* \"(define-machine :serial 3)\")\n"
+                "(define *act-ran* 0)\n"
+                "(define (user-helper x) (+ x 41))\n\n"
+                "(define-machine\n"
+                "  :name       \"Test XL1200\"\n"
+                "  :serial     12042\n"
+                "  :mfg-days   4123\n"
+                "  :io-serial  54321\n"
+                "  :io-part    170082\n"
+                "  :io-rev     '(2 3 4)\n"
+                "  :monitor    :sony\n"
+                "  :mac        \"08:00:05:12:34:56\"\n"
+                "  :nvram      \"ivory_test_s7_%u.nvram\"\n"
+                "  :rtc-offset (emu/rtc-year 1993)\n"
+                "  :ram-mw     8\n"
+                "  :rom        \"%s\"\n"
+                "  :clock      :deterministic\n"
+                "  :idle-yield #f\n"
+                "  :overscan   :full\n"
+                "  :keymap     :sun-type-4\n"
+                "  :mouse-mode :relative\n"
+                "  :scsi       '((4 :cdrom \"fake_cd.iso\")\n"
+                "                (0 :disk  \"fake_dsk.raw\" :mode :overlay :overlay \"fake_dsk.ovl\"))\n"
+                "  :net        '(:mode :user :cidr \"10.0.9.0/24\"\n"
+                "                :hostfwd (\"tcp:127.0.0.1:2323-:23\"))\n"
+                "  :serial-a   '(:mode :none)\n"
+                "  :serial-b   '(:mode :tcp-listen :addr \"[::1]:4210\")\n"
+                "  :debug-local #f\n"
+                "  :debug-tcp  \"127.0.0.1:0\"\n"
+                "  :ckpt       '(:interval 1000 :max 8 :ttl 60))\n\n"
+                "(define-action test-act (:label \"Test Act\" :menu \"Tools\" :hotkey \"Ctrl+F5\")\n"
+                "  (set! *act-ran* (+ *act-ran* 1)))\n",
+                pid, rom_path);
+        fclose(fp);
+    }
+
+    EmuMachineConfig mcfg;
+    emu_machine_config_init_defaults(&mcfg);
+
+    uint64_t step_ceiling = UINT64_MAX;
+    uint32_t pending_hooks = 0U;
+    TestHostCtx th = {
+        .core = &core_loader,
+        .async_mode = false,
+        .paused_mirror = false,
+        .wake_count = 0U
+    };
+
+    EmuScriptHost host;
+    memset(&host, 0, sizeof(host));
+    host.cfg = &mcfg;
+    host.get_api = test_get_api;
+    host.is_running = test_is_running;
+    host.set_paused = test_set_paused;
+    host.request_wake = test_request_wake;
+    host.script_step_ceiling = &step_ceiling;
+    host.pending_hooks = &pending_hooks;
+    host.host_ctx = &th;
+
+    char err[512] = {0};
+    char out[2048] = {0};
+    EmuScriptCtx *sc = emu_script_create(&host, err, sizeof(err));
+    ASSERT_TRUE(sc != NULL, "emu_script_create failed");
+
+    ASSERT_TRUE(emu_script_eval_file(sc, scm_path, err, sizeof(err)), err);
+    ASSERT_TRUE(mcfg.has_machine_def, "has_machine_def not set");
+    ASSERT_TRUE(strcmp(mcfg.name, "Test XL1200") == 0, "machine name mismatch");
+    ASSERT_TRUE(mcfg.identity.main_serial == 12042U, "main_serial mismatch");
+    ASSERT_TRUE(mcfg.identity.main_mfg_days == 4123U, "main_mfg_days mismatch");
+    ASSERT_TRUE(mcfg.identity.io0_serial == 54321U, "io0_serial mismatch");
+    ASSERT_TRUE(mcfg.identity.io0_part_number == 170082U, "io0_part_number mismatch");
+    ASSERT_TRUE(mcfg.identity.io0_mfg_rev == 2U && mcfg.identity.io0_func_rev == 3U &&
+                mcfg.identity.io0_minor_rev == 4U, "io0_rev mismatch");
+    ASSERT_TRUE(mcfg.identity.monitor_type == 1U, "monitor_type mismatch");
+    ASSERT_TRUE(mcfg.has_custom_mac &&
+                mcfg.identity.mac_addr[0] == 0x08U &&
+                mcfg.identity.mac_addr[3] == 0x12U &&
+                mcfg.identity.mac_addr[5] == 0x56U, "mac_addr mismatch");
+    ASSERT_TRUE(mcfg.identity.update_rtc_offset && mcfg.identity.rtc_offset_sec < 0,
+                "rtc_offset_sec for 1993 should be negative");
+    ASSERT_TRUE(strcmp(mcfg.nvram_path, nvram_path) == 0,
+                "nvram_path should resolve relative to .scm dir");
+    ASSERT_TRUE(mcfg.ram_mw == 8U, "ram_mw mismatch");
+    ASSERT_TRUE(!mcfg.realtime_clock && mcfg.clock_pref == EMU_CLOCK_DETERMINISTIC, "clock mismatch");
+    ASSERT_TRUE(!mcfg.idle_yield, "idle_yield mismatch");
+    ASSERT_TRUE(!mcfg.overscan_trim, "overscan_trim mismatch");
+    ASSERT_TRUE(mcfg.keymap_id == (uint32_t)IVORY_KEYMAP_SUN_TYPE4, "keymap_id mismatch");
+    ASSERT_TRUE(!mcfg.mouse_capture, "mouse_capture mismatch");
+    ASSERT_TRUE(mcfg.scsi[4].kind == SCSI_DEV_CDROM, "scsi[4] kind mismatch");
+    ASSERT_TRUE(mcfg.scsi[0].kind == SCSI_DEV_DISK && mcfg.scsi[0].overlay_enabled &&
+                strstr(mcfg.scsi[0].overlay_path, "fake_dsk.ovl") != NULL,
+                "scsi[0] overlay mismatch");
+    ASSERT_TRUE(mcfg.net_mode == ETH_BACKEND_USER &&
+                strcmp(mcfg.net_cidr, "10.0.9.0/24") == 0 &&
+                mcfg.num_hostfwds == 1U &&
+                strcmp(mcfg.hostfwds[0], "tcp:127.0.0.1:2323-:23") == 0,
+                "net config mismatch");
+    ASSERT_TRUE(strcmp(mcfg.serial_a, "none") == 0 &&
+                strcmp(mcfg.serial_b, "tcp-listen:[::1]:4210") == 0,
+                "serial config mismatch");
+    ASSERT_TRUE(!mcfg.debug_local && strcmp(mcfg.debug_tcp, "127.0.0.1:0") == 0,
+                "debug IPC config mismatch");
+    ASSERT_TRUE(mcfg.ckpt_interval == 1000U && mcfg.ckpt_max == 8U && mcfg.ckpt_ttl == 60U,
+                "ckpt config mismatch");
+
+    /* Check actions & hotkey */
+    ASSERT_TRUE(emu_script_action_count(sc) == 1U, "expected 1 registered action");
+    EmuScriptAction act;
+    ASSERT_TRUE(emu_script_action_get(sc, 0U, &act), "action_get failed");
+    ASSERT_TRUE(strcmp(act.sym, "test-act") == 0 &&
+                strcmp(act.label, "Test Act") == 0 &&
+                strcmp(act.menu, "Tools") == 0 &&
+                strcmp(act.hotkey, "Ctrl+F5") == 0, "action metadata mismatch");
+    ASSERT_TRUE(emu_script_run_action(sc, "test-act", err, sizeof(err)), "run_action failed");
+    ASSERT_TRUE(emu_script_trigger_hotkey(sc, "ctrl+f5", err, sizeof(err)), "trigger_hotkey failed");
+    ASSERT_TRUE(emu_script_eval_string(sc, "*act-ran*", NULL, out, sizeof(out), err, sizeof(err)),
+                "eval *act-ran* failed");
+    ASSERT_TRUE(strcmp(out, "2") == 0, "*act-ran* should equal 2");
+
+    /* 2. Boot genuine rom.dump, apply MerlinIdentityConfig + NVRAM, verify power-reset survival */
+    api->merlin_init(board, true);
+    api->merlin_set_identity(board, &mcfg.identity);
+    api->merlin_set_mac(board, mcfg.identity.mac_addr);
+    ASSERT_TRUE(api->ivory_mem_init(mem, IVORY_EMU_DEFAULT_RAM_WORDS, board) == IVORY_OK,
+                "ivory_mem_init failed");
+    api->ivory_boot_comm_init_xl1200(mem);
+
+    IfepImage rom_img;
+    ASSERT_TRUE(ifep_load_file(rom_path, &rom_img) == IVORY_OK, "ifep_load_file failed");
+    ASSERT_TRUE(ifep_install(&rom_img, mem) == IVORY_OK, "ifep_install failed");
+    uint32_t entry_vma = rom_img.entry_vma;
+    ifep_free(&rom_img);
+
+    api->ivory_cpu_init(cpu, mem);
+    api->ivory_cpu_reset(cpu, entry_vma);
+
+    IvoryCheckpointStore ckpts;
+    ASSERT_TRUE(ivory_ckpt_init(&ckpts, mem->ram_words, mem->vram_words) == IVORY_OK,
+                "ivory_ckpt_init failed");
+    DebugCtlServer dbg;
+    debug_ctl_init(&dbg);
+    dbg.core = &core_loader;
+    dbg.ckpts = &ckpts;
+    dbg.boot_rom_path = rom_path;
+    dbg.boot_entry_vma = entry_vma;
+
+    host.cpu = cpu;
+    host.board = board;
+    host.mem = mem;
+    host.dbg = &dbg;
+
+    ASSERT_TRUE(emu_script_eval_string(sc, "(emu/nvram-save)", NULL, out, sizeof(out), err, sizeof(err)),
+                "emu/nvram-save failed");
+    ASSERT_TRUE(path_exists(nvram_path), "nvram file was not created");
+
+    ASSERT_TRUE(emu_script_eval_string(sc, "(emu/power-reset #t)", NULL, out, sizeof(out), err, sizeof(err)),
+                "emu/power-reset failed");
+    ASSERT_TRUE(board->main_serial == 12042U && board->main_mfg_days == 4123U,
+                "main identity did not survive power-reset");
+    ASSERT_TRUE((uint32_t)mem->boot_comm[0x20].q.pointer == (12042U & 0xFFU) &&
+                (uint32_t)mem->boot_comm[0x21].q.pointer == ((12042U >> 8) & 0xFFU) &&
+                (uint32_t)mem->boot_comm[0x30].q.pointer == (12042U & 0xFFU),
+                "boot_comm serial bytes mismatch after power-reset");
+    ASSERT_TRUE(board->io0_id_rom[7] == (54321U & 0xFFU) &&
+                board->io0_id_rom[8] == ((54321U >> 8) & 0xFFU),
+                "io0_id_rom serial mismatch after power-reset");
+    ASSERT_TRUE(board->nvram.ram[0x20] == 0x08U && board->nvram.ram[0x25] == 0x56U &&
+                board->eth.mac_addr[5] == 0x56U,
+                "MAC mismatch after power-reset");
+    ASSERT_TRUE(board->nvram.time_offset_sec == mcfg.identity.rtc_offset_sec,
+                "RTC offset did not survive power-reset");
+
+    /* 3. Test 40-bit vma/pma/word, with-paused-cpu, and emu/cmd */
+    ASSERT_TRUE(emu_script_eval_string(
+                    sc,
+                    "(let ((w (emu/vma #o37777400040))"
+                    "      (p (emu/pma #o777400040))"
+                    "      (c (emu/word 8 #x1234 0)))"
+                    "  (and (= (cadr (memq :dtp w)) 8)"
+                    "       (= (cadr (memq :ptr w)) (logand 12042 #xff))"
+                    "       (= (cadr (memq :raw p)) (cadr (memq :raw w)))"
+                    "       (= (cadr (memq :raw c)) #x0800001234)))",
+                    NULL, out, sizeof(out), err, sizeof(err)),
+                err);
+    ASSERT_TRUE(strcmp(out, "#t") == 0, "40-bit vma/word check failed");
+
+    ASSERT_TRUE(emu_script_eval_string(
+                    sc,
+                    "(let ((inside #f))"
+                    "  (with-paused-cpu (set! inside (emu/paused?)))"
+                    "  (and inside (not (emu/paused?))))",
+                    NULL, out, sizeof(out), err, sizeof(err)),
+                err);
+    ASSERT_TRUE(strcmp(out, "#t") == 0, "with-paused-cpu failed to pause and restore");
+
+    ASSERT_TRUE(emu_script_eval_string(sc, "(emu/cmd \"state\")", NULL, out, sizeof(out), err, sizeof(err)),
+                err);
+    ASSERT_TRUE(strncmp(out, "\"OK state ", 10U) == 0, "emu/cmd state unexpected reply");
+
+    ASSERT_TRUE(!emu_script_eval_string(sc, "(emu/cmd \"no-such-cmd\")", NULL, out, sizeof(out), err, sizeof(err)),
+                "invalid emu/cmd should have raised error");
+
+    /* 4. Non-destructive byte-span splice Save Config */
+    mcfg.identity.main_serial = 99999U;
+    mcfg.overscan_trim = true;
+    ASSERT_TRUE(emu_script_save_machine_config(&mcfg, scm_path, err, sizeof(err)), err);
+
+    size_t saved_len = 0U;
+    char *saved_txt = read_entire_file(scm_path, &saved_len);
+    ASSERT_TRUE(saved_txt != NULL, "failed to read saved .scm");
+    ASSERT_TRUE(strstr(saved_txt, ";;; Leading user comment (define-machine :serial 1)") != NULL,
+                "leading comment lost on Save Config");
+    ASSERT_TRUE(strstr(saved_txt, "#| Block comment (define-machine :serial 2) |#") != NULL,
+                "block comment lost on Save Config");
+    ASSERT_TRUE(strstr(saved_txt, "(define (user-helper x) (+ x 41))") != NULL,
+                "user helper lost on Save Config");
+    ASSERT_TRUE(strstr(saved_txt, "(define-action test-act") != NULL,
+                "define-action lost on Save Config");
+    free(saved_txt);
+
+    EmuMachineConfig mcfg2;
+    emu_machine_config_init_defaults(&mcfg2);
+    EmuScriptHost host2 = host;
+    host2.cfg = &mcfg2;
+    EmuScriptCtx *sc2 = emu_script_create(&host2, err, sizeof(err));
+    ASSERT_TRUE(sc2 != NULL, "emu_script_create 2 failed");
+    ASSERT_TRUE(emu_script_eval_file(sc2, scm_path, err, sizeof(err)), err);
+    ASSERT_TRUE(mcfg2.identity.main_serial == 99999U && mcfg2.overscan_trim,
+                "saved machine config did not round-trip");
+    ASSERT_TRUE(emu_script_eval_string(sc2, "(user-helper 1)", NULL, out, sizeof(out), err, sizeof(err)),
+                err);
+    ASSERT_TRUE(strcmp(out, "42") == 0, "user-helper evaluation failed after Save Config");
+    emu_script_destroy(sc2);
+
+    /* 5. Async call/cc cooperative scheduler & cycle-exact script_step_ceiling */
+    th.async_mode = true;
+    step_ceiling = UINT64_MAX;
+    uint64_t t0 = cpu->instr_count;
+
+    ASSERT_TRUE(emu_script_eval_string(
+                    sc,
+                    "(define *coop-trace* '())\n"
+                    "(emu/spawn 'coop-test\n"
+                    "  (lambda ()\n"
+                    "    (set! *coop-trace* (cons (emu/instr-count) *coop-trace*))\n"
+                    "    (emu/wait-steps 1234)\n"
+                    "    (set! *coop-trace* (cons (emu/instr-count) *coop-trace*))\n"
+                    "    (emu/wait-steps 766)\n"
+                    "    (set! *coop-trace* (cons (emu/instr-count) *coop-trace*))))",
+                    NULL, out, sizeof(out), err, sizeof(err)),
+                err);
+    ASSERT_TRUE(emu_script_task_count(sc) == 1U, "expected 1 pending spawned task");
+
+    /* Tick 1: starts task, hits wait-steps 1234, sets ceiling = t0 + 1234 */
+    emu_script_tick(sc, 0U);
+    ASSERT_TRUE(step_ceiling == t0 + UINT64_C(1234), "ceiling 1 not cycle-exact");
+    ASSERT_TRUE(emu_script_task_count(sc) == 1U, "expected 1 yielding task");
+
+    while (cpu->instr_count < step_ceiling && !cpu->halted) {
+        uint64_t rem = step_ceiling - cpu->instr_count;
+        uint64_t slice = (rem < UINT64_C(500)) ? rem : UINT64_C(500);
+        ASSERT_TRUE(api->ivory_cpu_run(cpu, slice, 0U, false) == IVORY_OK, "cpu run failed");
+    }
+    ASSERT_TRUE(cpu->instr_count == t0 + UINT64_C(1234), "CPU overshot ceiling 1");
+
+    /* Tick 2: resumes continuation at exact t0 + 1234, hits wait-steps 766 -> t0 + 2000 */
+    emu_script_tick(sc, 0U);
+    ASSERT_TRUE(step_ceiling == t0 + UINT64_C(2000), "ceiling 2 not cycle-exact");
+
+    while (cpu->instr_count < step_ceiling && !cpu->halted) {
+        uint64_t rem = step_ceiling - cpu->instr_count;
+        uint64_t slice = (rem < UINT64_C(500)) ? rem : UINT64_C(500);
+        ASSERT_TRUE(api->ivory_cpu_run(cpu, slice, 0U, false) == IVORY_OK, "cpu run 2 failed");
+    }
+    ASSERT_TRUE(cpu->instr_count == t0 + UINT64_C(2000), "CPU overshot ceiling 2");
+
+    /* Tick 3: finishes task */
+    emu_script_tick(sc, 0U);
+    ASSERT_TRUE(emu_script_task_count(sc) == 0U, "task should have finished");
+    ASSERT_TRUE(step_ceiling == UINT64_MAX, "ceiling should reset to UINT64_MAX");
+
+    char expected_trace[128];
+    snprintf(expected_trace, sizeof(expected_trace), "(%" PRIu64 " %" PRIu64 " %" PRIu64 ")",
+             t0 + UINT64_C(2000), t0 + UINT64_C(1234), t0);
+    ASSERT_TRUE(emu_script_eval_string(sc, "*coop-trace*", NULL, out, sizeof(out), err, sizeof(err)),
+                err);
+    ASSERT_TRUE(strcmp(out, expected_trace) == 0, "cycle-exact call/cc trace mismatch");
+
+    /* 6. Event hooks (on-boot, on-break, on-watch, on-halt) */
+    uint32_t cur_pc = (uint32_t)cpu->pc.q.pointer;
+    char hook_expr[512];
+    snprintf(hook_expr, sizeof(hook_expr),
+             "(define *hooks-fired* '())\n"
+             "(emu/on-boot  (lambda () (set! *hooks-fired* (cons 'boot *hooks-fired*))))\n"
+             "(emu/on-break #x%08X (lambda () (set! *hooks-fired* (cons 'break *hooks-fired*))))\n"
+             "(emu/on-watch :pma #x100 (lambda () (set! *hooks-fired* (cons 'watch *hooks-fired*))))\n"
+             "(emu/on-halt  (lambda () (set! *hooks-fired* (cons 'halt *hooks-fired*))))",
+             cur_pc);
+    ASSERT_TRUE(emu_script_eval_string(sc, hook_expr, NULL, out, sizeof(out), err, sizeof(err)), err);
+    ASSERT_TRUE(debug_ctl_has_breakpoint(&dbg, cur_pc), "breakpoint not registered by emu/on-break");
+    ASSERT_TRUE(mem->num_watchpoints == 1U, "watchpoint not registered by emu/on-watch");
+
+    emu_script_tick(sc, EMU_HOOK_BOOT | EMU_HOOK_BREAK | EMU_HOOK_WATCH | EMU_HOOK_HALT);
+    ASSERT_TRUE(emu_script_eval_string(sc, "*hooks-fired*", NULL, out, sizeof(out), err, sizeof(err)),
+                err);
+    ASSERT_TRUE(strcmp(out, "(halt watch break boot)") == 0, "hook dispatch order mismatch");
+
+    emu_script_destroy(sc);
+    debug_ctl_close(&dbg);
+    ivory_ckpt_destroy(&ckpts);
+    api->scsi_wd33c93_detach_all(&board->scsi);
+    api->ivory_mem_destroy(mem);
+    ivory_core_loader_close(&core_loader);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
+    (void)emu_unlink_file(scm_path);
+    (void)emu_unlink_file(nvram_path);
+
+    printf("test_s7_config: ALL TESTS PASSED\n");
+    return 0;
+}

@@ -1,0 +1,145 @@
+/*
+ * ivory_script.h — s7 Scheme Machine Configuration, Hooks & Cooperative Workbench
+ *
+ * Clean-room C11 public interface between the emulator host shell (main.c,
+ * ui_workbench.c, tests) and the vendored s7 Scheme runtime (emu_script.c).
+ *
+ * Threading invariant:
+ *   All emu_script_* functions MUST be called exclusively from the Main Thread.
+ *   Callers invoke emu_script_tick(), emu_script_eval_*(), and action helpers
+ *   WITHOUT holding state_mu; emu_script.c acquires host->lock_state() /
+ *   host->unlock_state() internally when reading/mutating cpu/mem/board/dbg.
+ */
+
+#ifndef IVORY_SCRIPT_H
+#define IVORY_SCRIPT_H
+
+#include "ivory_emu.h"
+#include "ivory_keymap.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Event hook bitmask (shared between emu_thread pending_hooks and Main Thread) */
+#define EMU_HOOK_BOOT  (1U << 0)
+#define EMU_HOOK_HALT  (1U << 1)
+#define EMU_HOOK_BREAK (1U << 2)
+#define EMU_HOOK_WATCH (1U << 3)
+
+#define EMU_MACHINE_MAX_SCSI     7U
+#define EMU_MACHINE_MAX_HOSTFWDS 16U
+
+typedef enum EmuClockPref {
+    EMU_CLOCK_AUTO          = 0,
+    EMU_CLOCK_REALTIME      = 1,
+    EMU_CLOCK_DETERMINISTIC = 2
+} EmuClockPref;
+
+typedef struct EmuMachineScsiCfg {
+    ScsiDeviceKind kind;
+    char           path[512];
+    char           overlay_path[512];
+    bool           read_only;
+    bool           overlay_enabled;
+} EmuMachineScsiCfg;
+
+typedef struct EmuMachineConfig {
+    char                 name[128];
+    MerlinIdentityConfig identity;
+    bool                 has_custom_mac;
+    bool                 has_machine_def;
+    char                 nvram_path[512];
+    char                 rom_path[512];
+    char                 kernel_path[512];
+    char                 snapshot_path[512];
+    uint32_t             ram_mw;
+    bool                 realtime_clock;
+    EmuClockPref         clock_pref;
+    bool                 idle_yield;
+    bool                 overscan_trim;
+    uint32_t             keymap_id;
+    bool                 mouse_capture;
+    EmuMachineScsiCfg    scsi[EMU_MACHINE_MAX_SCSI];
+    EthBackendKind       net_mode;
+    char                 net_ifname[64];
+    char                 net_cidr[64];
+    char                 hostfwds[EMU_MACHINE_MAX_HOSTFWDS][128];
+    size_t               num_hostfwds;
+    char                 serial_a[256];
+    char                 serial_b[256];
+    bool                 debug_local;
+    char                 debug_tcp[256];
+    uint64_t             ckpt_interval;
+    uint32_t             ckpt_max;
+    uint64_t             ckpt_ttl;
+} EmuMachineConfig;
+
+typedef struct EmuScriptAction {
+    char sym[64];
+    char label[96];
+    char menu[48];
+    char hotkey[32];
+} EmuScriptAction;
+
+typedef struct EmuScriptCtx EmuScriptCtx;
+
+typedef struct EmuScriptHost {
+    EmuMachineConfig   *cfg;
+    char                active_config_path[512];
+    bool                sdl_opened;
+    IvoryCpu           *cpu;
+    MerlinBoard        *board;
+    IvoryMem           *mem;
+    DebugCtlServer     *dbg;
+
+    const IvoryCoreApi *(*get_api)(void *ctx);
+    void                (*lock_state)(void *ctx);
+    void                (*unlock_state)(void *ctx);
+    bool                (*is_running)(void *ctx);
+    void                (*set_paused)(void *ctx, bool paused);
+    void                (*request_wake)(void *ctx);
+    void                (*request_quit)(void *ctx);
+    IvoryStatus         (*run_sync_steps)(void *ctx, uint64_t max_steps);
+    void                (*on_config_changed)(void *ctx);
+
+    uint64_t           *script_step_ceiling;
+    uint32_t           *pending_hooks;
+    void               *host_ctx;
+} EmuScriptHost;
+
+void          emu_machine_config_init_defaults(EmuMachineConfig *cfg);
+
+EmuScriptCtx *emu_script_create(EmuScriptHost *host, char *err_buf, size_t err_cap);
+void          emu_script_destroy(EmuScriptCtx *sc);
+
+bool          emu_script_eval_file(EmuScriptCtx *sc, const char *path,
+                                   char *err_buf, size_t err_cap);
+bool          emu_script_eval_string(EmuScriptCtx *sc, const char *expr,
+                                     const char *base_dir_or_null,
+                                     char *out_buf, size_t out_cap,
+                                     char *err_buf, size_t err_cap);
+
+void          emu_script_tick(EmuScriptCtx *sc, uint32_t fired_hooks);
+size_t        emu_script_task_count(const EmuScriptCtx *sc);
+void          emu_script_cancel_all_tasks(EmuScriptCtx *sc);
+
+size_t        emu_script_action_count(const EmuScriptCtx *sc);
+bool          emu_script_action_get(const EmuScriptCtx *sc, size_t idx, EmuScriptAction *out);
+bool          emu_script_run_action(EmuScriptCtx *sc, const char *sym_name,
+                                    char *err_buf, size_t err_cap);
+bool          emu_script_trigger_hotkey(EmuScriptCtx *sc, const char *hotkey,
+                                        char *err_buf, size_t err_cap);
+
+bool          emu_script_save_machine_config(const EmuMachineConfig *cfg, const char *path,
+                                             char *err_buf, size_t err_cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* IVORY_SCRIPT_H */

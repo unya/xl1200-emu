@@ -2,11 +2,21 @@ TARGET_OS ?= native
 ISA_MODE ?= runtime
 SHELL_OPT_FLAGS ?= -O2
 PKG_CONFIG ?= pkg-config
+HOST_ARCH := $(shell uname -m 2>/dev/null)
 
 ifeq ($(ISA_MODE),portable)
 PORTABLE_CFLAGS := -DIVORY_FORCE_PORTABLE=1
 else
 PORTABLE_CFLAGS :=
+endif
+
+AVX512_TU_FLAGS :=
+ifeq ($(ISA_MODE),runtime)
+ifeq ($(TARGET_OS),windows)
+AVX512_TU_FLAGS := -march=znver4
+else ifneq ($(filter x86_64 amd64,$(HOST_ARCH)),)
+AVX512_TU_FLAGS := -march=znver4
+endif
 endif
 
 ifeq ($(TARGET_OS),windows)
@@ -54,8 +64,9 @@ ifeq ($(ISA_MODE),portable)
 CORE_OPT_FLAGS := -O3 -funroll-loops $(PORTABLE_CFLAGS)
 endif
 
-CFLAGS := -std=c11 -Wall -Wextra -Werror $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS) $(PORTABLE_CFLAGS) -Iinclude
+CFLAGS := -std=c11 -Wall -Wextra -Werror $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS) $(PORTABLE_CFLAGS) -Iinclude -Ivendor/s7
 CORE_CFLAGS := -std=c11 -Wall -Wextra -Werror $(CORE_OPT_FLAGS) -g $(PIC_FLAGS) $(VIS_FLAGS) $(CORE_LTO_FLAGS) $(CORE_EXTRA_CFLAGS) -Iinclude
+S7_CFLAGS := -std=c11 $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS) -DWITH_MAIN=0 -DWITH_C_LOADER=0 -DDISABLE_DEPRECATED=1
 
 SDL3_CFLAGS := $(shell $(PKG_CONFIG_ENV) $(PKG_CONFIG) --cflags sdl3 2>/dev/null)
 SDL3_LIBS := $(shell $(PKG_CONFIG_ENV) $(PKG_CONFIG) --libs sdl3 2>/dev/null)
@@ -78,6 +89,7 @@ TEST_DIR := tests
 OBJ_DIR := $(BUILD_DIR)/obj
 CORE_OBJ_DIR := $(OBJ_DIR)/core
 TEST_OBJ_DIR := $(OBJ_DIR)/test
+VENDOR_OBJ_DIR := $(OBJ_DIR)/vendor
 
 HEADERS := \
 	include/emu_os.h \
@@ -87,12 +99,14 @@ HEADERS := \
 	include/ivory_emu.h \
 	include/ivory_core_api.h \
 	include/ivory_snapshot.h \
-	include/ivory_keymap.h
+	include/ivory_keymap.h \
+	include/ivory_script.h
 
 CORE_SRCS := \
 	$(SRC_DIR)/mem.c \
 	$(SRC_DIR)/cpu.c \
 	$(SRC_DIR)/cpu_decode.c \
+	$(SRC_DIR)/cpu_zen4_avx512.c \
 	$(SRC_DIR)/isa_stack.c \
 	$(SRC_DIR)/isa_arith.c \
 	$(SRC_DIR)/isa_lisp.c \
@@ -113,13 +127,14 @@ SHELL_SRCS := \
 	$(SRC_DIR)/keymap.c \
 	$(SRC_DIR)/debug_ctl.c \
 	$(SRC_DIR)/emu_ipc.c \
+	$(SRC_DIR)/emu_script.c \
 	$(SRC_DIR)/snapshot.c \
 	$(SRC_DIR)/core_loader.c \
 	$(SRC_DIR)/eth_slirp.c \
 	$(SRC_DIR)/eth_tap_linux.c
 
 CORE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CORE_OBJ_DIR)/%.o,$(CORE_SRCS))
-SHELL_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SHELL_SRCS))
+SHELL_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SHELL_SRCS)) $(VENDOR_OBJ_DIR)/s7.o
 
 CORE_SO := $(BUILD_DIR)/libivory_core$(DLL_EXT)
 TARGET := $(BUILD_DIR)/ivory-xl1200$(EXE_EXT)
@@ -136,9 +151,10 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_keymap$(EXE_EXT) \
 	$(BUILD_DIR)/test_fep_convert$(EXE_EXT) \
 	$(BUILD_DIR)/test_debug_ctl$(EXE_EXT) \
-	$(BUILD_DIR)/test_snapshot_reload$(EXE_EXT)
+	$(BUILD_DIR)/test_snapshot_reload$(EXE_EXT) \
+	$(BUILD_DIR)/test_s7_config$(EXE_EXT)
 
-.PHONY: all core tests-build test test-e2e dist-win test-win clean
+.PHONY: all core tests-build test test-e2e dist-win test-win test-e2e-win clean
 
 core: $(CORE_SO)
 
@@ -155,6 +171,16 @@ $(TARGET): $(SHELL_OBJS) | $(BUILD_DIR)
 $(CONVERT_TARGET): $(SRC_DIR)/fep_convert.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CONVERT_CFLAGS) -o $@ $(SRC_DIR)/fep_convert.c
 
+# Per-TU AVX-512 compilation under ISA_MODE=runtime (never leaks -march=znver4 into baseline CORE_OBJS)
+$(CORE_OBJ_DIR)/cpu_zen4_avx512.o: $(SRC_DIR)/cpu_zen4_avx512.c $(HEADERS) | $(CORE_OBJ_DIR)
+	$(CC) $(CORE_CFLAGS) $(AVX512_TU_FLAGS) $(if $(AVX512_TU_FLAGS),-fno-lto,) -c -o $@ $<
+
+$(TEST_OBJ_DIR)/cpu_zen4_avx512.o: $(SRC_DIR)/cpu_zen4_avx512.c $(HEADERS) | $(TEST_OBJ_DIR)
+	$(CC) $(CFLAGS) $(AVX512_TU_FLAGS) -c -o $@ $<
+
+$(VENDOR_OBJ_DIR)/s7.o: vendor/s7/s7.c vendor/s7/s7.h | $(VENDOR_OBJ_DIR)
+	$(CC) $(S7_CFLAGS) -c -o $@ $<
+
 $(CORE_OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(CORE_OBJ_DIR)
 	$(CC) $(CORE_CFLAGS) -c -o $@ $<
 
@@ -167,11 +193,11 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(OBJ_DIR)
 $(BUILD_DIR)/test_loader$(EXE_EXT): $(TEST_DIR)/test_loader.c $(TEST_OBJ_DIR)/loader.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_loader.c $(TEST_OBJ_DIR)/loader.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_mem$(EXE_EXT): $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu_decode.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_mem$(EXE_EXT): $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_zen4_avx512.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_zen4_avx512.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_cpu_core$(EXE_EXT): $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_cpu_core$(EXE_EXT): $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_zen4_avx512.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_zen4_avx512.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
 
 $(BUILD_DIR)/test_isa_ops$(EXE_EXT): $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
@@ -197,7 +223,10 @@ $(BUILD_DIR)/test_debug_ctl$(EXE_EXT): $(TEST_DIR)/test_debug_ctl.c $(OBJ_DIR)/d
 $(BUILD_DIR)/test_snapshot_reload$(EXE_EXT): $(TEST_DIR)/test_snapshot_reload.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_snapshot_reload.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(DL_LIBS) $(TEST_BASE_LIBS)
 
-$(BUILD_DIR) $(OBJ_DIR) $(CORE_OBJ_DIR) $(TEST_OBJ_DIR):
+$(BUILD_DIR)/test_s7_config$(EXE_EXT): $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/emu_script.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/keymap.o $(DL_LIBS) $(LDFLAGS)
+
+$(BUILD_DIR) $(OBJ_DIR) $(CORE_OBJ_DIR) $(TEST_OBJ_DIR) $(VENDOR_OBJ_DIR):
 	mkdir -p $@
 
 test: $(TEST_BINS)
@@ -298,6 +327,35 @@ test-win: dist-win
 		echo "=== [Wine] $$t ==="; \
 		run_wine "$$WINE_BASE" "$$t" || exit 1; \
 	done
+
+test-e2e-win: dist-win
+	@set -eu; \
+	WINE_BIN="$$(command -v wine64 || command -v wine)"; \
+	if [ -z "$$WINE_BIN" ]; then echo "ERROR: neither wine64 nor wine found in PATH" >&2; exit 1; fi; \
+	WINE_DIR="$$(dirname "$$WINE_BIN")"; \
+	WINE_BASE="$$(basename "$$WINE_BIN")"; \
+	WINEPREFIX="$$(mktemp -d /tmp/ivory-wine-e2e-XXXXXX)"; \
+	WINE_DLL_PATH=""; \
+	run_wine() { \
+		env -i \
+			PATH="$$WINE_DIR:/usr/bin:/bin" \
+			HOME="$$HOME" \
+			TMPDIR="$${TMPDIR:-/tmp}" \
+			WINEPREFIX="$$WINEPREFIX" \
+			WINEDEBUG=-all \
+			SDL_VIDEODRIVER=dummy \
+			SDL_AUDIODRIVER=dummy \
+			WINEPATH="$$WINE_DLL_PATH" \
+			"$$@"; \
+	}; \
+	trap 'run_wine wineserver -k 2>/dev/null || true; rm -rf "$$WINEPREFIX"' EXIT; \
+	run_wine wineboot --init >/dev/null 2>&1; \
+	run_wine wineserver -w; \
+	run_wine wineserver -p1; \
+	DIST_WIN="$$(run_wine winepath -w "$$(pwd)/build-win/dist")"; \
+	BUILD_WIN="$$(run_wine winepath -w "$$(pwd)/build-win")"; \
+	WINE_DLL_PATH="$$DIST_WIN;$$BUILD_WIN"; \
+	run_wine "$$WINE_BASE" build-win/ivory-xl1200.exe --headless --no-debug-sock --no-debug-pipe --rom ../ivory-fep-roms/fep330/rom.dump --script tests/e2e_suite.scm
 
 clean:
 	rm -rf build build-win

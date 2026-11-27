@@ -881,6 +881,10 @@ bool ivory_mem_peek_vma(const IvoryCpu *cpu, uint32_t vma, IvoryWord *out,
     return true;
 }
 
+static inline bool mem_use_avx512(const IvoryMem *mem) {
+    return (mem->dcache != NULL) && (mem->dcache->accel_tier >= IVORY_ACCEL_AVX512_C);
+}
+
 typedef enum PhtProbeResult {
     PHT_PROBE_MISS      = 0,
     PHT_PROBE_HIT       = 1,
@@ -890,6 +894,7 @@ typedef enum PhtProbeResult {
 
 static inline PhtProbeResult pht_probe_bucket(IvoryMem *mem, uint32_t base_pma,
                                               uint32_t offset, uint32_t vpn,
+                                              bool use_avx512,
                                               uint32_t *out_entry_pma,
                                               IvoryPhtEntry *out_entry) {
     const IvoryWord *ram = mem->ram;
@@ -900,6 +905,15 @@ static inline PhtProbeResult pht_probe_bucket(IvoryMem *mem, uint32_t base_pma,
     if (MEM_LIKELY(ram != NULL && bucket_pma64 + 8U <= (uint64_t)ram_words)) {
         uint32_t bucket_pma = (uint32_t)bucket_pma64;
         const IvoryWord *bucket = &ram[(size_t)bucket_pma];
+        if (use_avx512) {
+            uint32_t lane_idx = 0U;
+            int rc = ivory_pht_probe_bucket_avx512(bucket, vpn, &lane_idx, out_entry);
+            if (rc == 1) {
+                *out_entry_pma = bucket_pma + (lane_idx * 2U);
+                return PHT_PROBE_HIT;
+            }
+            return (rc == 2) ? PHT_PROBE_END_CHAIN : PHT_PROBE_MISS;
+        }
         for (uint32_t i = 0U; i < 4U; i++) {
             IvoryPhtEntry entry;
             entry.pht0.raw = bucket[i * 2U].raw & IVORY_WORD_MASK;
@@ -963,16 +977,18 @@ static IvoryStatus pht_search(IvoryCpu *cpu, uint32_t vma, uint32_t *out_entry_p
     }
 
     IvoryMem *mem = cpu->mem;
+    bool use_avx512 = mem_use_avx512(mem);
+    uint32_t initial_hash = use_avx512 ? ivory_pht_hash_avx512(vma) : ivory_pht_hash(vma);
     uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
     uint32_t num_buckets = (bucket_mask >> 3) + 1U;
     uint32_t state = vpn;
 
     for (uint32_t probe = 0U; probe < num_buckets; probe++) {
         uint32_t offset = (probe == 0U)
-                              ? (ivory_pht_hash(vma) & bucket_mask)
+                              ? (initial_hash & bucket_mask)
                               : ((state << 3) & bucket_mask);
 
-        PhtProbeResult res = pht_probe_bucket(mem, base_pma, offset, vpn,
+        PhtProbeResult res = pht_probe_bucket(mem, base_pma, offset, vpn, use_avx512,
                                               out_entry_pma, out_entry);
         if (res == PHT_PROBE_HIT) {
             *out_found = true;
@@ -999,6 +1015,8 @@ static void pht_sync_write_attributes(IvoryCpu *cpu, uint32_t vma, uint8_t eph_b
     }
 
     IvoryMem *mem = cpu->mem;
+    bool use_avx512 = mem_use_avx512(mem);
+    uint32_t initial_hash = use_avx512 ? ivory_pht_hash_avx512(vma) : ivory_pht_hash(vma);
     uint32_t entry_pma = 0U;
     IvoryPhtEntry pht;
     uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
@@ -1007,10 +1025,11 @@ static void pht_sync_write_attributes(IvoryCpu *cpu, uint32_t vma, uint8_t eph_b
 
     for (uint32_t probe = 0U; probe < num_buckets; probe++) {
         uint32_t offset = (probe == 0U)
-                              ? (ivory_pht_hash(vma) & bucket_mask)
+                              ? (initial_hash & bucket_mask)
                               : ((state << 3) & bucket_mask);
 
-        PhtProbeResult res = pht_probe_bucket(mem, base_pma, offset, vpn, &entry_pma, &pht);
+        PhtProbeResult res = pht_probe_bucket(mem, base_pma, offset, vpn, use_avx512,
+                                              &entry_pma, &pht);
         if (res == PHT_PROBE_HIT) {
             pht.pht1.bits.modified = 1U;
             pht.pht1.bits.ephemeral_reference |= (eph_bit & 0x0FU);

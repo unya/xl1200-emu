@@ -265,7 +265,6 @@ IvoryDcache *ivory_dcache_init(void) {
     if (!dcache) {
         return NULL;
     }
-    dcache->accel_tier = (uint8_t)IVORY_ACCEL_PORTABLE64;
     ivory_dcache_flush(dcache);
     return dcache;
 }
@@ -279,6 +278,7 @@ void ivory_dcache_flush(IvoryDcache *dcache) {
         return;
     }
     memset(dcache->ppn_pair, 0xFF, sizeof(dcache->ppn_pair));
+    dcache->accel_tier = ivory_host_select_tier();
     dcache->core_cookie = (uintptr_t)&ivory_dcache_flush;
     for (uint32_t i = 0U; i < IVORY_DCACHE_PAGES; i++) {
         dcache->pages[i].raw_page = NULL;
@@ -349,18 +349,24 @@ void ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
             }
 
             uint32_t hw_e = (uint32_t)word.packed_instr.even_instr & IVORY_HALFWORD_MASK;
+            uint32_t hw_o = (uint32_t)word.packed_instr.odd_instr & IVORY_HALFWORD_MASK;
             uint8_t op_e = (uint8_t)((hw_e >> 10) & 0xFFU);
             even_s->stride = even_stride;
             even_s->imm    = hw_e;
             if (DC_LIKELY(k_implemented_opcode[op_e] != 0U)) {
                 even_s->handler_id = (uint16_t)(HANDLER_OP_BASE + op_e);
-                even_s->aux        = (uint8_t)((hw_e >> 8) & 0x03U);
+                if (DC_UNLIKELY(op_e == OP_ENTRY_REST_ACCEPTED ||
+                                op_e == OP_ENTRY_REST_NOT_ACCEPTED)) {
+                    /* Pre-pair ENTRY max_args (bits <25:18> = hw_o & 0xFF) into aux */
+                    even_s->aux = (uint8_t)(hw_o & 0xFFU);
+                } else {
+                    even_s->aux = (uint8_t)((hw_e >> 8) & 0x03U);
+                }
             } else {
                 even_s->handler_id = (uint16_t)HANDLER_TRAP_UNIMP_OPCODE;
                 even_s->aux        = op_e;
             }
 
-            uint32_t hw_o = (uint32_t)word.packed_instr.odd_instr & IVORY_HALFWORD_MASK;
             uint8_t op_o = (uint8_t)((hw_o >> 10) & 0xFFU);
             odd_s->stride = odd_stride;
             odd_s->imm    = hw_o;
@@ -443,7 +449,11 @@ IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t pp
     }
 
     IvoryDecodedPage *dp = (victim_way == 0U) ? way0 : way1;
-    ivory_decode_page_scalar(dp, ppn_tag, raw_page);
+    if (dcache->accel_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) {
+        ivory_decode_page_avx512(dp, ppn_tag, raw_page);
+    } else {
+        ivory_decode_page_scalar(dp, ppn_tag, raw_page);
+    }
 
     if (victim_way == 0U) {
         dcache->ppn_pair[set] = (pair & UINT64_C(0xFFFFFFFF00000000)) | (uint64_t)ppn_tag;
