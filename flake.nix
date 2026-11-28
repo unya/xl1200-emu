@@ -86,6 +86,7 @@
               ./docs
               ./site
               ./scripts/build-site.py
+              ./scripts/assets.tsv
               ./README.md
               ./LICENSE
               ./THIRD_PARTY_NOTICES.md

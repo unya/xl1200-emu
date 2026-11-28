@@ -61,6 +61,191 @@ INLINE_MATH_RE = re.compile(r"(?<!\\)(?<!\$)\$(?!\$|\s)((?:\\\$|[^$\n])+?)(?<!\s
 INLINE_CODE_RE = re.compile(r"(`+)(.+?)\1")
 
 
+BITSAVERS_MIRROR = "https://www.mirrorservice.org/sites/www.bitsavers.org/"
+
+
+@dataclass
+class DatasheetEntry:
+    dest: str
+    filename: str
+    sha256: str
+    size: int
+    url: str
+    mirror_url: str
+    chip: str
+    role: str
+    source: str
+    pattern: re.Pattern[str]
+
+
+# Metadata & chip-matching regexes keyed by filename in scripts/assets.tsv
+DATASHEET_META: Dict[str, Tuple[str, str, str]] = {
+    "intel_82C54_pit.pdf": (
+        "Intel 82C54",
+        "Merlin-II Programmable Interval Timer (PIT)",
+        r"\b82C?54\b",
+    ),
+    "intel_8237A_dmac.pdf": (
+        "Intel 8237A",
+        "Merlin-II Serial DMA Controller (DMAC)",
+        r"\b8237A?\b",
+    ),
+    "st_M48T02_MK48T02_timekeeper.pdf": (
+        "Mostek MK48T02 / ST M48T02",
+        "Merlin-II 2 KiB Timekeeper NVRAM & TOD Clock",
+        r"\bM[K]?48T02\b",
+    ),
+    "wd_WD33C93A_scsi_datasheet.pdf": (
+        "Western Digital WD33C93A",
+        "Merlin-II SCSI-2 Bus Interface Controller (Data Sheet)",
+        r"\bWD33C93A?\b",
+    ),
+    "wd_WD33C93A_datasheet_and_appnotes_1990.pdf": (
+        "Western Digital WD33C93A",
+        "Merlin-II SCSI-2 SBIC Data Sheet & Application Notes (1990)",
+        r"\bWD33C93A?\b",
+    ),
+    "intel_82586_lan_coprocessor.pdf": (
+        "Intel 82586",
+        "Merlin-II IEEE 802.3 Ethernet LAN Coprocessor (Data Sheet)",
+        r"\b82586\b",
+    ),
+    "intel_82586_reference_manual_1983.pdf": (
+        "Intel 82586",
+        "Merlin-II IEEE 802.3 Ethernet LAN Reference Manual (1983)",
+        r"\b82586\b",
+    ),
+    "signetics_1991_IC019_data_comm_SCN68562.pdf": (
+        "Signetics SCN68562 / SCN26562",
+        "Merlin-II Dual Universal Serial Comm Controller (1991 IC019 Databook)",
+        r"\bSCN(?:68|26)562\b|\bDUSCC\b",
+    ),
+    "national_1988_mass_storage_DP8466.pdf": (
+        "National DP8466 / DP8466A",
+        "Merlin-II ESDI Disk Data Controller (1988 Mass Storage Handbook)",
+        r"\bDP8466A?\b",
+    ),
+    "national_DP8466A_AN0500_esdi_1987.pdf": (
+        "National DP8466A (AN-0500)",
+        "Designing an ESDI Disk Controller Subsystem with DP8466A (1987)",
+        r"\bDP8466A?\b",
+    ),
+    "cypress_VIC068A_VAC068A_users_guide.pdf": (
+        "VTC / Cypress VIC068A",
+        "Merlin-II VMEbus Interface Controller User's Guide",
+        r"\bVIC068A?\b",
+    ),
+    "intel_82786_preliminary_datasheet_1986.pdf": (
+        "Intel 82786",
+        "Univision UDC-3400 CHMOS Graphics Coprocessor Preliminary Data Sheet",
+        r"\b82786\b",
+    ),
+    "intel_82786_users_manual.pdf": (
+        "Intel 82786",
+        "Univision UDC-3400 Graphics Coprocessor User's Manual",
+        r"\b82786\b",
+    ),
+    "brooktree_1989_product_databook_Bt458.pdf": (
+        "Brooktree Bt458",
+        "Univision UDC-3400 Triple 8-bit Color RAMDAC (1989 Product Databook)",
+        r"\bBt458\b",
+    ),
+    "weitek_WTL3132_3332_fpdp_1988.pdf": (
+        "Weitek WTL3132/3332 (W3x64 family)",
+        "32-bit FPDP sibling of XL1200 W3164/W3364 FPA (1988)",
+        r"\bW(?:TL)?3[13]64\b|\bW3x64\b|\bWeitek\b",
+    ),
+    "weitek_WTL1164_1165_64bit_ieee_1986.pdf": (
+        "Weitek WTL1164/1165 (W3x64 family)",
+        "64-bit IEEE-754 ALU/Multiplier predecessor to W3164/W3364 (1986)",
+        r"\bW(?:TL)?3[13]64\b|\bW3x64\b|\bWeitek\b",
+    ),
+    "weitek_WTL3167_coprocessor_1988.pdf": (
+        "Weitek WTL3167 (W3x64 core)",
+        "Abacus coprocessor embedding the WTL3164 64-bit FPDP core (1988)",
+        r"\bW(?:TL)?3[13]64\b|\bW3x64\b|\bWeitek\b",
+    ),
+}
+
+
+def format_bytes(size: int) -> str:
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MiB"
+    return f"{max(1, size // 1024)} KiB"
+
+
+def load_datasheets(repo_root: Path) -> List[DatasheetEntry]:
+    manifest = repo_root / "scripts" / "assets.tsv"
+    if not manifest.is_file():
+        return []
+    entries: List[DatasheetEntry] = []
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 5 or parts[4].strip() != "datasheet":
+            continue
+        dest, sha, size_s, url = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        fname = posixpath.basename(dest)
+        chip, role, pat = DATASHEET_META.get(fname, (fname, "Component reference datasheet", r"$^"))
+        mirror = ""
+        source = "Archive"
+        if url.startswith("https://bitsavers.org/"):
+            mirror = BITSAVERS_MIRROR + url[len("https://bitsavers.org/"):]
+            source = "Bitsavers"
+        elif "pdos.csail.mit.edu" in url:
+            source = "MIT PDOS"
+        elif "archive.org" in url:
+            source = "Internet Archive"
+        entries.append(
+            DatasheetEntry(
+                dest=dest,
+                filename=fname,
+                sha256=sha,
+                size=int(size_s),
+                url=url,
+                mirror_url=mirror,
+                chip=chip,
+                role=role,
+                source=source,
+                pattern=re.compile(pat, re.IGNORECASE),
+            )
+        )
+    return entries
+
+
+def render_datasheet_links(ds: DatasheetEntry) -> str:
+    primary = f'<a href="{html.escape(ds.url)}" target="_blank" rel="noopener"><code>{html.escape(ds.filename)}</code></a>'
+    if ds.mirror_url:
+        mirror = f' (<a href="{html.escape(ds.mirror_url)}" target="_blank" rel="noopener">mirror</a>)'
+        return primary + mirror
+    return primary
+
+
+def render_related_datasheets(page: DocPage, datasheets: List[DatasheetEntry]) -> str:
+    if not datasheets or page.rel_md == "hardware-reference/README.md":
+        return ""
+    matched = [ds for ds in datasheets if ds.pattern.search(page.raw_md)]
+    if not matched:
+        return ""
+    all_href = rel_url(page.rel_html, "docs/datasheets.html")
+    lis = []
+    for ds in matched:
+        lis.append(
+            f'<li><strong>{html.escape(ds.chip)}</strong> &mdash; {render_datasheet_links(ds)} '
+            f'<span class="datasheet-meta">({format_bytes(ds.size)}, {html.escape(ds.source)})</span></li>'
+        )
+    return (
+        '\n<section class="datasheet-box" aria-label="Related Chip Datasheets">\n'
+        '  <div class="datasheet-box-bar">\n'
+        f'    <span>Related Chip Datasheets ({len(matched)})</span>\n'
+        f'    <a href="{all_href}">All Component Datasheets &rarr;</a>\n'
+        '  </div>\n'
+        f'  <ul class="datasheet-list">{"".join(lis)}</ul>\n'
+        '</section>\n'
+    )
+
+
 @dataclass
 class DocPage:
     rel_md: str          # e.g. "ROADMAP.md" or "emulator/README.md"
@@ -556,6 +741,7 @@ def render_shell(
     js_href = rel_url(current_html, "assets/genera.js")
     home_href = rel_url(current_html, "index.html")
     docs_href = rel_url(current_html, "docs/index.html")
+    ds_href = rel_url(current_html, "docs/datasheets.html")
     hist_href = rel_url(current_html, "docs/HISTORY.html")
     road_href = rel_url(current_html, "docs/ROADMAP.html")
 
@@ -612,6 +798,7 @@ def render_shell(
         <a href="{home_href}#quickstart">Quickstart</a>
         <a href="{home_href}#screenshots">Screenshots</a>
         <a href="{docs_href}"{nav_cls("docs")}>Docs</a>
+        <a href="{ds_href}"{nav_cls("datasheets")}>Datasheets</a>
         <a href="{hist_href}"{nav_cls("history")}>History</a>
         <a href="{road_href}"{nav_cls("roadmap")}>Roadmap</a>
         {gh_link}
@@ -656,12 +843,16 @@ def render_sidebar(pages: List[DocPage], current_html: str) -> str:
     ]
     index_href = rel_url(current_html, "docs/index.html")
     idx_cls = ' class="current"' if current_html == "docs/index.html" else ""
+    ds_href = rel_url(current_html, "docs/datasheets.html")
+    ds_cls = ' class="current"' if current_html == "docs/datasheets.html" else ""
     chunks.append(
         '<div class="sidebar-section">'
         '<div class="sidebar-section-title">Directory</div>'
         '<ul class="sidebar-list">'
         f'<li data-filter-item data-filter-text="documentation index all pages">'
         f'<a href="{index_href}"{idx_cls}>All Documentation</a></li>'
+        f'<li data-filter-item data-filter-text="component datasheets pdf chips 82c54 8237a mk48t02 wd33c93a 82586 scn68562 dp8466 vic068 82786 bt458 weitek">'
+        f'<a href="{ds_href}"{ds_cls}>Component Datasheets</a></li>'
         "</ul></div>"
     )
 
@@ -685,7 +876,7 @@ def render_sidebar(pages: List[DocPage], current_html: str) -> str:
     return "\n".join(chunks)
 
 
-def build_home_html(pages: List[DocPage], repo_url: str) -> str:
+def build_home_html(pages: List[DocPage], datasheets: List[DatasheetEntry], repo_url: str) -> str:
     by_section: Dict[str, List[DocPage]] = {s: [] for s in SECTION_ORDER}
     for p in pages:
         by_section.setdefault(p.section, []).append(p)
@@ -700,6 +891,8 @@ def build_home_html(pages: List[DocPage], repo_url: str) -> str:
             f'<li><a href="{p.rel_html}">{html.escape(p.title)}</a> {render_status_token(p.status)}</li>'
             for p in items[:limit]
         )
+        if sec == "Hardware Reference" and datasheets:
+            lis += f'<li><a href="docs/datasheets.html">Component Datasheets Archive ({len(datasheets)} PDFs)</a></li>'
         doc_groups_html.append(
             f'<div class="doc-group-box"><h3>{html.escape(sec)}</h3><ul>{lis}</ul></div>'
         )
@@ -735,6 +928,7 @@ def build_home_html(pages: List[DocPage], repo_url: str) -> str:
             <div class="quick-links-row">
               <a href="#quickstart">Quickstart &amp; Build</a>
               <a href="docs/index.html">Read Documentation ({len(pages)} pages)</a>
+              <a href="docs/datasheets.html">Chip Datasheets ({len(datasheets)} PDFs)</a>
               <a href="docs/HISTORY.html">Project History</a>
               <a href="docs/ROADMAP.html">Engineering Roadmap</a>
               {gh_item}
@@ -929,9 +1123,88 @@ def build_docs_index_html(pages: List[DocPage], repo_url: str) -> str:
     )
 
 
+def build_datasheets_html(pages: List[DocPage], datasheets: List[DatasheetEntry], repo_url: str) -> str:
+    sidebar = render_sidebar(pages, "docs/datasheets.html")
+    rows = []
+    for ds in datasheets:
+        ftext = html.escape(f"{ds.chip} {ds.role} {ds.filename} {ds.source}".lower())
+        rows.append(
+            f'<tr data-filter-item data-filter-text="{ftext}">'
+            f'<td><strong>{html.escape(ds.chip)}</strong></td>'
+            f'<td>{html.escape(ds.role)}</td>'
+            f'<td>{render_datasheet_links(ds)}</td>'
+            f'<td>{format_bytes(ds.size)}</td>'
+            f'<td><code>{html.escape(ds.sha256[:12])}</code></td>'
+            f'</tr>'
+        )
+
+    manifest_meta = "scripts/assets.tsv"
+    if repo_url:
+        manifest_meta = f'<a href="{html.escape(repo_url.rstrip("/"))}/blob/main/scripts/assets.tsv" target="_blank" rel="noopener">scripts/assets.tsv</a>'
+
+    body = f"""
+  <div class="docs-shell">
+    {sidebar}
+    <article class="pane">
+      <div class="pane-titlebar">
+        <span>Component Datasheets Archive</span>
+        <span class="pane-titlebar-meta">{len(datasheets)} pinned PDFs &middot; {manifest_meta}</span>
+      </div>
+      <div class="pane-body doc-content">
+        <h1>XL1200, Merlin-II &amp; VME Component Datasheets</h1>
+        <p>
+          Public datasheets and vendor reference manuals for the off-the-shelf ICs on the Symbolics
+          XL1200, Merlin-II motherboard, and VMEbus color boards. Third-party PDFs are not committed
+          to Git; every file below is pinned by SHA-256 in <code>scripts/assets.tsv</code> and can be
+          opened directly from the upstream archive or fetched locally into <code>datasheets/</code>:
+        </p>
+        <pre><code>scripts/fetch-assets.sh --datasheets
+scripts/fetch-assets.sh --datasheets --check</code></pre>
+        <table>
+          <thead>
+            <tr>
+              <th>Chip</th>
+              <th>Role / Document</th>
+              <th>Archived PDF (Upstream / Mirror)</th>
+              <th>Size</th>
+              <th>SHA-256</th>
+            </tr>
+          </thead>
+          <tbody>
+            {''.join(rows)}
+          </tbody>
+        </table>
+        <div class="callout callout-note">
+          <div class="callout-title">Unarchived Vintage Parts</div>
+          <p>
+            Standalone vendor datasheets for the <strong>Weitek WTL3164 / WTL3364</strong> (64-bit
+            FPA) and <strong>AMD Am8158</strong> (monochrome video timing controller) are not
+            publicly archived on Bitsavers or Internet Archive. Closest Weitek FPDP family sheets
+            (<code>WTL3132/3332</code>, <code>WTL1164/1165</code>, and <code>WTL3167</code>) are
+            included above, and register-level behavior for both parts is documented in
+            <a href="hardware-reference/01-cpu-data-types-and-registers.html">Hardware Reference Vol. 1</a>
+            and <a href="hardware-reference/05-xl1200-workstation-peripherals.html">Vol. 5</a>.
+          </p>
+        </div>
+      </div>
+    </article>
+  </div>
+"""
+    return render_shell(
+        page_title="Component Datasheets",
+        current_html="docs/datasheets.html",
+        nav_active="datasheets",
+        body_html=body,
+        repo_url=repo_url,
+        has_mermaid=False,
+        has_math=False,
+    )
+
+
 def build_doc_page_html(
     page: DocPage,
     pages: List[DocPage],
+    datasheets: List[DatasheetEntry],
     prev_page: Optional[DocPage],
     next_page: Optional[DocPage],
     repo_url: str,
@@ -966,6 +1239,8 @@ def build_doc_page_html(
         else f"<span>{html.escape(page.section)}</span>"
     )
 
+    related_ds = render_related_datasheets(page, datasheets)
+
     body = f"""
   <div class="docs-shell">
     {sidebar}
@@ -976,6 +1251,7 @@ def build_doc_page_html(
       </div>
       <div class="pane-body doc-content">
         {page.rendered_html}
+        {related_ds}
         <nav class="doc-pager" aria-label="Document Pagination">
           {prev_link}
           {next_link}
@@ -1058,6 +1334,7 @@ def main() -> None:
         shutil.copy2(html_doc, dst)
 
     pages = collect_docs(docs_dir)
+    datasheets = load_datasheets(repo_root)
     md_to_html = {f"docs/{p.rel_md}": p.rel_html for p in pages}
 
     md_ext = [
@@ -1091,11 +1368,12 @@ def main() -> None:
         rendered = rewrite_links(rendered, p, md_to_html, repo_root, args.repo_url)
         p.rendered_html = rendered
 
-    # Emit landing page & docs index
-    (out_dir / "index.html").write_text(build_home_html(pages, args.repo_url), encoding="utf-8")
+    # Emit landing page, docs index & component datasheets directory
+    (out_dir / "index.html").write_text(build_home_html(pages, datasheets, args.repo_url), encoding="utf-8")
     docs_out = out_dir / "docs"
     docs_out.mkdir(parents=True, exist_ok=True)
     (docs_out / "index.html").write_text(build_docs_index_html(pages, args.repo_url), encoding="utf-8")
+    (docs_out / "datasheets.html").write_text(build_datasheets_html(pages, datasheets, args.repo_url), encoding="utf-8")
 
     # Emit each doc page
     for i, p in enumerate(pages):
@@ -1103,15 +1381,20 @@ def main() -> None:
         next_p = pages[i + 1] if i + 1 < len(pages) else None
         dest = out_dir / p.rel_html
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(build_doc_page_html(p, pages, prev_p, next_p, args.repo_url), encoding="utf-8")
+        dest.write_text(build_doc_page_html(p, pages, datasheets, prev_p, next_p, args.repo_url), encoding="utf-8")
 
     # Disable Jekyll on GitHub Pages
     (out_dir / ".nojekyll").write_text("", encoding="utf-8")
     math_pages = sum(1 for p in pages if p.has_math)
     status_pages = sum(1 for p in pages if p.status)
+    ds_linked_pages = sum(
+        1 for p in pages
+        if p.rel_md != "hardware-reference/README.md" and any(ds.pattern.search(p.raw_md) for ds in datasheets)
+    )
     print(
         f"Built static site into {out_dir} "
-        f"({len(pages)} doc pages + index + docs/index; {math_pages} math pages, {status_pages} status-tagged pages)"
+        f"({len(pages)} doc pages + index + docs/index + docs/datasheets; "
+        f"{math_pages} math pages, {status_pages} status-tagged, {len(datasheets)} datasheets linked across {ds_linked_pages} pages)"
     )
 
 
