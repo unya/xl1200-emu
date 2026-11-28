@@ -441,7 +441,17 @@ int main(void) {
     assert(!st.video_rec_open);
     printf("PASS: test_video_recording_ui (30fps auto-.y4m, live Stop REC bar)\n");
 
-    /* 8. Fullscreen auto-hides top menu bar. */
+    /* 8. Debug & Snapshots 4-tab sweep (powered off / NULL cpu safety) */
+    for (int tab = 0; tab < 4; tab++) {
+        ui_workbench_open_debug_tab(wb, tab);
+        sdl_console_present(&board->console, mem);
+        ui_workbench_get_state_for_test(wb, &st);
+        assert(st.debug_open);
+        assert(st.debug_tab == tab);
+    }
+    printf("PASS: test_debug_tabs_powered_off_safe (tabs 0..3)\n");
+
+    /* 9. Fullscreen auto-hides top menu bar. */
     bool fs_want_text = true;
     ov.render(ov.ctx, NULL, 1084, 840, true, &fs_want_text);
     ui_workbench_get_state_for_test(wb, &st);

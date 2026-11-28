@@ -19,10 +19,12 @@
 #include "emu_io.h"
 #include "emu_os.h"
 #include "ivory_bug_report.h"
+#include "ivory_disasm.h"
 #include "ivory_keymap.h"
 #include "ivory_script.h"
 #include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
+#include "ivory_sym_walk.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -1018,19 +1020,68 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
             }
         }
 
-        /* Instruction window around PC (side-effect-free peek) */
+        /* Trap Context Summary */
+        {
+            IvorySymTrapInfo ti;
+            ivory_sym_resolve_trap(p->api, c, &ti);
+            sb_printf(sb, "  trap_context  : mode=%s(%u) vec=%s(0o%04o) fault=0x%08X handler=0x%08X",
+                      ti.trap_mode_name, (unsigned)ti.trap_mode,
+                      ti.trap_name, (unsigned)ti.last_trap,
+                      ti.fault_vma, ti.handler_vma);
+            if (ti.handler_sym[0] != '\0') {
+                sb_printf(sb, " (%.80s)", ti.handler_sym);
+            }
+            if (ti.has_microstate) {
+                sb_printf(sb, " ustate=0x%04X(%s)", (unsigned)ti.microstate, ti.microstate_name);
+            }
+            sb_append_str(sb, "\n");
+        }
+
+        /* Instruction window around PC (side-effect-free symbolic disassembly) */
         uint32_t pc_vma = (uint32_t)c->pc.q.pointer;
+        bool pc_is_odd = ((IvoryDataType)c->pc.q.data_type == DTP_ODD_PC);
         if (p->mem && p->api && p->api->ivory_mem_peek_vma && pc_vma != 0U) {
-            sb_append_str(sb, "\n[Instruction Window Around PC]\n");
+            IvorySymFuncInfo pc_fn;
+            if (ivory_sym_resolve_pc(p->api, c, pc_vma, &pc_fn) && pc_fn.found) {
+                sb_printf(sb, "\n[Instruction Window Around PC — %.96s+0x%X]\n",
+                          pc_fn.name, pc_fn.word_offset);
+            } else {
+                sb_append_str(sb, "\n[Instruction Window Around PC]\n");
+            }
             uint32_t start = (pc_vma >= 8U) ? (pc_vma - 8U) : 0U;
             for (uint32_t a = start; a <= pc_vma + 8U; a++) {
                 IvoryWord w;
                 uint32_t pma = 0U;
                 if (br_peek_vma(p, a, &w, &pma)) {
-                    sb_printf(sb, "  %s 0x%08X (pma=0x%08X): cdr=%u dtp=0%02o ptr=0x%08X raw=0x%010" PRIX64 "\n",
-                              (a == pc_vma) ? "=>" : "  ", a, pma,
-                              (unsigned)w.q.cdr_code, (unsigned)w.q.data_type,
-                              (uint32_t)w.q.pointer, w.raw);
+                    IvoryDisasmLine lines[2];
+                    size_t nlines = ivory_disasm_word(a, w, lines);
+                    for (size_t li = 0U; li < nlines; li++) {
+                        bool at_pc = (a == pc_vma) &&
+                                     (lines[li].is_fullword ? !pc_is_odd : (lines[li].is_odd == pc_is_odd));
+                        char compact[256];
+                        (void)ivory_disasm_format_compact(&lines[li], compact, sizeof(compact));
+                        char sym_note[128];
+                        sym_note[0] = '\0';
+                        if (lines[li].is_fullword && ivory_is_call_starter(w)) {
+                            IvorySymFuncInfo callee;
+                            if (ivory_sym_resolve_pc(p->api, c, (uint32_t)w.q.pointer, &callee) &&
+                                callee.found) {
+                                (void)snprintf(sym_note, sizeof(sym_note), " -> %.96s", callee.name);
+                            }
+                        }
+                        if (li == 0U) {
+                            sb_printf(sb, "  %s 0x%08X:%c [%u:%02o:%08X] %s%s\n",
+                                      at_pc ? "=>" : "  ", a,
+                                      lines[li].is_fullword ? 'W' : 'E',
+                                      (unsigned)w.q.cdr_code, (unsigned)w.q.data_type,
+                                      (uint32_t)w.q.pointer, compact, sym_note);
+                        } else {
+                            sb_printf(sb, "  %s 0x%08X:O [%u:%02o:%08X] %s\n",
+                                      at_pc ? "=>" : "  ", a,
+                                      (unsigned)w.q.cdr_code, (unsigned)w.q.data_type,
+                                      (uint32_t)w.q.pointer, compact);
+                        }
+                    }
                 } else {
                     sb_printf(sb, "  %s 0x%08X: <unmapped>\n", (a == pc_vma) ? "=>" : "  ", a);
                 }
@@ -1040,7 +1091,7 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
             }
         }
 
-        /* Control stack top & frame backtrace */
+        /* Control stack top & symbolic frame backtrace */
         if (p->mem) {
             sb_append_str(sb, "\n[Control Stack Top (up to 32 words from SP)]\n");
             uint32_t sp = (uint32_t)c->sp.q.pointer;
@@ -1049,40 +1100,36 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
             for (uint32_t a = sp; a >= lo; a--) {
                 IvoryWord w;
                 if (br_peek_vma(p, a, &w, NULL)) {
-                    sb_printf(sb, "  %s%s 0x%08X: cdr=%u dtp=0%02o ptr=0x%08X\n",
+                    char desc[128];
+                    ivory_sym_describe_word(p->api, c, w, desc, sizeof(desc));
+                    sb_printf(sb, "  %s%s 0x%08X: cdr=%u dtp=0%02o ptr=0x%08X  ; %.96s\n",
                               (a == sp) ? "SP" : "  ",
                               (a == fp) ? "FP" : "  ",
                               a, (unsigned)w.q.cdr_code, (unsigned)w.q.data_type,
-                              (uint32_t)w.q.pointer);
+                              (uint32_t)w.q.pointer, desc);
                 }
                 if (a == 0U) {
                     break;
                 }
             }
 
-            sb_append_str(sb, "\n[Control Stack Frame Backtrace (up to 16 frames)]\n");
-            uint32_t cur_fp = fp;
-            uint32_t cur_cr = c->cr.raw;
-            for (int depth = 0; depth < 16 && cur_fp != 0U; depth++) {
-                IvoryWord w0, w1;
-                bool ok0 = br_peek_vma(p, cur_fp, &w0, NULL);
-                bool ok1 = br_peek_vma(p, cur_fp + 1U, &w1, NULL);
-                sb_printf(sb, "  #%02d FP=0x%08X CR=0x%08X", depth, cur_fp, cur_cr);
-                if (ok0) {
-                    sb_printf(sb, " hdr0=[dtp=0%02o 0x%08X]",
-                              (unsigned)w0.q.data_type, (uint32_t)w0.q.pointer);
+            sb_append_str(sb, "\n[Symbolic Control Stack Backtrace (up to 16 frames)]\n");
+            IvorySymFrame frames[16];
+            size_t nframes = ivory_sym_backtrace(p->api, c, frames, 16U);
+            for (size_t i = 0U; i < nframes; i++) {
+                const IvorySymFrame *fr = &frames[i];
+                if (fr->fn.found) {
+                    sb_printf(sb, "  #%02u 0x%08X:%c  %.80s+0x%X  fp=0x%08X args=%u%s cr=0x%08X\n",
+                              fr->index, fr->pc_vma, fr->pc_odd ? 'O' : 'E',
+                              fr->fn.name, fr->fn.word_offset,
+                              fr->fp, (unsigned)fr->arg_size,
+                              fr->extra_arg ? "+ext" : "", fr->cr_raw);
+                } else {
+                    sb_printf(sb, "  #%02u 0x%08X:%c  <unknown>  fp=0x%08X args=%u%s cr=0x%08X\n",
+                              fr->index, fr->pc_vma, fr->pc_odd ? 'O' : 'E',
+                              fr->fp, (unsigned)fr->arg_size,
+                              fr->extra_arg ? "+ext" : "", fr->cr_raw);
                 }
-                if (ok1) {
-                    sb_printf(sb, " cont=[%s:0x%08X]",
-                              pc_phase_label(w1), (uint32_t)w1.q.pointer);
-                }
-                sb_append_str(sb, "\n");
-                uint32_t caller_sz = (cur_cr >> 9) & 0xFFU;
-                if (!ok0 || caller_sz == 0U || caller_sz > cur_fp) {
-                    break;
-                }
-                cur_fp -= caller_sz;
-                cur_cr = (uint32_t)w0.q.pointer;
             }
         }
     } else {

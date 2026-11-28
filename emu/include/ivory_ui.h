@@ -107,6 +107,7 @@ typedef struct UiWorkbenchTestState {
     bool media_manager_open;
     bool net_serial_open;
     bool debug_open;
+    int  debug_tab;
     bool video_rec_open;
     bool repl_open;
     bool want_text_input;
@@ -125,6 +126,7 @@ bool         ui_workbench_save_bug_report(UiWorkbench *wb, const char *path,
 void         ui_workbench_fill_overlay(UiWorkbench *wb, Xl1200UiOverlay *out_ov);
 void         ui_workbench_get_state_for_test(const UiWorkbench *wb,
                                              UiWorkbenchTestState *out);
+void         ui_workbench_open_debug_tab(UiWorkbench *wb, int tab);
 
 #ifdef __cplusplus
 }

@@ -16,14 +16,21 @@ Connect to a running Symbolics XL1200 emulator over its AF_UNIX debug socket
 for simultaneous live inspection, profiling, breakpoints, and console puppeting.
 
 Options:
-  --sock <path>   Explicit AF_UNIX socket path (or set XL1200_SOCK)
-  --list          List active /tmp/ivory-xl1200-*.sock sockets and exit
-  -h, --help      Show this help message
+  --sock <path>      Explicit AF_UNIX socket path (or set XL1200_SOCK)
+  --tcp <host:port>  Connect over TCP (delegates to scripts/xl1200-ctl.py)
+  --list             List active /tmp/ivory-xl1200-*.sock sockets and exit
+  -h, --help         Show this help message
 
 Examples:
   $(basename "$0") --list
   $(basename "$0") state
+  $(basename "$0") disasm [vma] [count]
+  $(basename "$0") disasm --lisp 0xF8007162 16
+  $(basename "$0") bt-sym 16
+  $(basename "$0") inspect 0xF8007162
+  $(basename "$0") trap-info
   $(basename "$0") sample 50000
+  $(basename "$0") sample-sym 200 100 /tmp/profile.folded
   $(basename "$0") regs
   $(basename "$0") bt
   $(basename "$0") hw
@@ -66,6 +73,14 @@ while [[ $# -gt 0 ]]; do
         --list)
             LIST_ONLY=1
             shift
+            ;;
+        --tcp)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --tcp requires host:port" >&2
+                exit 1
+            fi
+            SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+            exec python3 "${SCRIPT_DIR}/xl1200-ctl.py" "$@"
             ;;
         --sock)
             if [[ $# -lt 2 ]]; then

@@ -13,9 +13,11 @@
 #include "emu_io.h"
 #include "emu_os.h"
 #include "ivory_core_api.h"
+#include "ivory_disasm.h"
 #include "ivory_fep_tools.h"
 #include "ivory_script.h"
 #include "ivory_snapshot.h"
+#include "ivory_sym_walk.h"
 
 #include "../vendor/s7/s7.h"
 
@@ -1649,6 +1651,143 @@ static s7_pointer scm_emu_word(s7_scheme *sc, s7_pointer args) {
     return make_word_plist(sc, w);
 }
 
+static s7_pointer scm_emu_disasm(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (!ctx || !ctx->host || !ctx->host->cpu || !ctx->host->dbg) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, "emu/disasm: machine unavailable")));
+    }
+
+    bool has_vma = false;
+    uint32_t vma = 0U;
+    uint32_t count = 16U;
+    bool lisp_mode = false;
+
+    s7_pointer cur = args;
+    int pos = 0;
+    while (s7_is_pair(cur)) {
+        s7_pointer item = s7_car(cur);
+        if (s7_is_keyword(item) && strcmp(s7_symbol_name(s7_keyword_to_symbol(sc, item)), "lisp") == 0) {
+            lisp_mode = true;
+        } else if (pos == 0 && s7_is_integer(item)) {
+            has_vma = true;
+            vma = (uint32_t)(uint64_t)s7_integer(item);
+            pos++;
+        } else if (pos == 1 && s7_is_integer(item)) {
+            s7_int c = s7_integer(item);
+            if (c > 0 && c <= 256) {
+                count = (uint32_t)c;
+            }
+            pos++;
+        } else if (s7_is_boolean(item)) {
+            lisp_mode = s7_boolean(sc, item);
+        }
+        cur = s7_cdr(cur);
+    }
+
+    char cmd[128];
+    if (has_vma) {
+        (void)snprintf(cmd, sizeof(cmd), "disasm %s0x%08X %u",
+                       lisp_mode ? "--lisp " : "", vma, (unsigned)count);
+    } else {
+        (void)snprintf(cmd, sizeof(cmd), "disasm %s", lisp_mode ? "--lisp" : "");
+    }
+    return scm_emu_cmd(sc, s7_list(sc, 1, s7_make_string(sc, cmd)));
+}
+
+static s7_pointer scm_emu_bt_sym(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (!ctx || !ctx->host || !ctx->host->cpu || !ctx->host->get_api) {
+        return s7_nil(sc);
+    }
+    const IvoryCoreApi *api = ctx->host->get_api(ctx->host->host_ctx);
+    if (!api) {
+        return s7_nil(sc);
+    }
+    size_t max_frames = 16U;
+    if (s7_is_pair(args) && s7_is_integer(s7_car(args))) {
+        s7_int m = s7_integer(s7_car(args));
+        if (m > 0 && m <= (s7_int)IVORY_SYM_MAX_BT_FRAMES) {
+            max_frames = (size_t)m;
+        }
+    }
+
+    IvorySymFrame frames[IVORY_SYM_MAX_BT_FRAMES];
+    host_lock(ctx->host);
+    size_t n = ivory_sym_backtrace(api, ctx->host->cpu, frames, max_frames);
+    host_unlock(ctx->host);
+
+    s7_pointer out = s7_nil(sc);
+    for (size_t i = n; i > 0U; i--) {
+        const IvorySymFrame *fr = &frames[i - 1U];
+        s7_pointer item = s7_list(sc, 14,
+                                  s7_make_keyword(sc, "index"),  s7_make_integer(sc, (s7_int)fr->index),
+                                  s7_make_keyword(sc, "fp"),     s7_make_integer(sc, (s7_int)fr->fp),
+                                  s7_make_keyword(sc, "pc"),     s7_make_integer(sc, (s7_int)fr->pc_vma),
+                                  s7_make_keyword(sc, "odd"),    fr->pc_odd ? s7_t(sc) : s7_f(sc),
+                                  s7_make_keyword(sc, "args"),   s7_make_integer(sc, (s7_int)fr->arg_size),
+                                  s7_make_keyword(sc, "fn"),     s7_make_string(sc, fr->fn.found ? fr->fn.name : ""),
+                                  s7_make_keyword(sc, "offset"), s7_make_integer(sc, (s7_int)fr->fn.word_offset));
+        out = s7_cons(sc, item, out);
+    }
+    return out;
+}
+
+static s7_pointer scm_emu_inspect(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (!ctx || !ctx->host || !ctx->host->cpu || !ctx->host->get_api) {
+        return s7_f(sc);
+    }
+    const IvoryCoreApi *api = ctx->host->get_api(ctx->host->host_ctx);
+    if (!api) {
+        return s7_f(sc);
+    }
+    s7_pointer p_vma = s7_car(args);
+    if (!s7_is_integer(p_vma)) {
+        return s7_wrong_type_arg_error(sc, "emu/inspect", 1, p_vma, "integer vma");
+    }
+    uint32_t vma = (uint32_t)(uint64_t)s7_integer(p_vma);
+    IvoryWord w;
+    char desc[160];
+    desc[0] = '\0';
+    host_lock(ctx->host);
+    bool ok = ivory_sym_peek_vma(api, ctx->host->cpu, vma, &w, NULL);
+    if (ok) {
+        ivory_sym_describe_word(api, ctx->host->cpu, w, desc, sizeof(desc));
+    }
+    host_unlock(ctx->host);
+    if (!ok) {
+        return s7_f(sc);
+    }
+    return s7_list(sc, 10,
+                   s7_make_keyword(sc, "vma"),     s7_make_integer(sc, (s7_int)vma),
+                   s7_make_keyword(sc, "cdr"),     s7_make_integer(sc, (s7_int)w.q.cdr_code),
+                   s7_make_keyword(sc, "dtp"),     s7_make_integer(sc, (s7_int)w.q.data_type),
+                   s7_make_keyword(sc, "pointer"), s7_make_integer(sc, (s7_int)(uint32_t)w.q.pointer),
+                   s7_make_keyword(sc, "summary"), s7_make_string(sc, desc));
+}
+
+static s7_pointer scm_emu_trap_info(s7_scheme *sc, s7_pointer args) {
+    (void)args;
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (!ctx || !ctx->host || !ctx->host->cpu) {
+        return s7_f(sc);
+    }
+    const IvoryCoreApi *api = ctx->host->get_api ? ctx->host->get_api(ctx->host->host_ctx) : NULL;
+    IvorySymTrapInfo ti;
+    host_lock(ctx->host);
+    ivory_sym_resolve_trap(api, ctx->host->cpu, &ti);
+    host_unlock(ctx->host);
+    return s7_list(sc, 14,
+                   s7_make_keyword(sc, "trap-mode"),  s7_make_string(sc, ti.trap_mode_name),
+                   s7_make_keyword(sc, "last-trap"),  s7_make_integer(sc, (s7_int)ti.last_trap),
+                   s7_make_keyword(sc, "trap-name"),  s7_make_string(sc, ti.trap_name),
+                   s7_make_keyword(sc, "fault-vma"),  s7_make_integer(sc, (s7_int)ti.fault_vma),
+                   s7_make_keyword(sc, "handler"),    s7_make_integer(sc, (s7_int)ti.handler_vma),
+                   s7_make_keyword(sc, "microstate"), ti.has_microstate ? s7_make_integer(sc, (s7_int)ti.microstate) : s7_f(sc),
+                   s7_make_keyword(sc, "microstate-name"), s7_make_string(sc, ti.microstate_name));
+}
+
 static s7_pointer scm_emu_pause(s7_scheme *sc, s7_pointer args) {
     (void)args;
     EmuScriptCtx *ctx = ctx_from_s7(sc);
@@ -2555,6 +2694,14 @@ EmuScriptCtx *emu_script_create(EmuScriptHost *host, char *err_buf, size_t err_c
                        "(emu/pma addr [count]) peek 40-bit Ivory word(s) at PMA");
     s7_define_function(sc, "emu/word", scm_emu_word, 2, 1, false,
                        "(emu/word dtp ptr [cdr]) construct 40-bit IvoryWord plist");
+    s7_define_function(sc, "emu/disasm", scm_emu_disasm, 0, 0, true,
+                       "(emu/disasm [vma] [count] [:lisp]) disassemble Ivory instructions");
+    s7_define_function(sc, "emu/bt-sym", scm_emu_bt_sym, 0, 1, false,
+                       "(emu/bt-sym [max-frames]) return symbolic Genera control-stack frames");
+    s7_define_function(sc, "emu/inspect", scm_emu_inspect, 1, 0, false,
+                       "(emu/inspect vma) decode 40-bit Ivory word and Genera object summary");
+    s7_define_function(sc, "emu/trap-info", scm_emu_trap_info, 0, 0, false,
+                       "(emu/trap-info) decode active trap mode, vector, handler, and microstate");
     s7_define_function(sc, "emu/pause", scm_emu_pause, 0, 0, false,
                        "(emu/pause) pause CPU execution");
     s7_define_function(sc, "emu/resume", scm_emu_resume, 0, 0, false,

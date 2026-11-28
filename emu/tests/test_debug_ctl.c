@@ -930,6 +930,60 @@ int main(void) {
                     strstr(sb.data, "vram_nonbg=") != NULL &&
                     strstr(sb.data, "video_ctrl=") != NULL,
                     "wait-vram reply missing expected fields");
+
+        /* 21b. Symbolic debugger & lean sampler commands: disasm, disasm --lisp, bt-sym, inspect, trap-info, sample-sym */
+        sb.len = 0U; sb.data[0] = '\0';
+        ASSERT_TRUE(debug_ctl_exec(&srv, &sink, "disasm", cpu, board, mem, false, true),
+                    "disasm failed");
+        ASSERT_TRUE(strstr(sb.data, "OK disasm ") != NULL, "disasm missing OK");
+
+        sb.len = 0U; sb.data[0] = '\0';
+        ASSERT_TRUE(debug_ctl_exec(&srv, &sink, "disasm --lisp 0xF8007162 4", cpu, board, mem, false, true),
+                    "disasm --lisp failed");
+        ASSERT_TRUE(strstr(sb.data, "(module :arch :ivory-rev4") != NULL &&
+                    strstr(sb.data, "OK disasm ") != NULL &&
+                    strstr(sb.data, "mode=lisp") != NULL,
+                    "disasm --lisp output malformed");
+
+        sb.len = 0U; sb.data[0] = '\0';
+        ASSERT_TRUE(debug_ctl_exec(&srv, &sink, "bt-sym 8", cpu, board, mem, false, true),
+                    "bt-sym failed");
+        ASSERT_TRUE(strstr(sb.data, "OK bt-sym frames=") != NULL, "bt-sym missing OK");
+
+        sb.len = 0U; sb.data[0] = '\0';
+        ASSERT_TRUE(debug_ctl_exec(&srv, &sink, "inspect 0xF8007162", cpu, board, mem, false, true),
+                    "inspect failed");
+        ASSERT_TRUE(strstr(sb.data, "summary=") != NULL &&
+                    strstr(sb.data, "OK inspect ") != NULL,
+                    "inspect output malformed");
+
+        sb.len = 0U; sb.data[0] = '\0';
+        ASSERT_TRUE(debug_ctl_exec(&srv, &sink, "trap-info", cpu, board, mem, false, true),
+                    "trap-info failed");
+        ASSERT_TRUE(strstr(sb.data, "trap_mode") != NULL &&
+                    strstr(sb.data, "OK trap-info") != NULL,
+                    "trap-info output malformed");
+
+        char folded_path[512];
+        snprintf(folded_path, sizeof(folded_path), "%s/ivory_test_sym_%u.folded",
+                 tmp_dir, (unsigned)emu_pid());
+        char scmd[600];
+        snprintf(scmd, sizeof(scmd), "sample-sym 20 10 %s", folded_path);
+        sb.len = 0U; sb.data[0] = '\0';
+        ASSERT_TRUE(debug_ctl_exec(&srv, &sink, scmd, cpu, board, mem, false, true),
+                    "sample-sym failed");
+        ASSERT_TRUE(strstr(sb.data, "OK sample-sym samples=") != NULL &&
+                    strstr(sb.data, "folded_lines=") != NULL,
+                    "sample-sym reply missing expected fields");
+        FILE *ffp = fopen(folded_path, "rb");
+        ASSERT_TRUE(ffp != NULL, "sample-sym did not create folded file");
+        char fbuf[512] = "";
+        size_t fn = fread(fbuf, 1U, sizeof(fbuf) - 1U, ffp);
+        fclose(ffp);
+        fbuf[fn] = '\0';
+        ASSERT_TRUE(fn > 0U && strchr(fbuf, ' ') != NULL && strchr(fbuf, '\n') != NULL,
+                    "folded stack file invalid format");
+        (void)emu_unlink_file(folded_path);
     }
 
     /* 22. quit sets quit_requested cleanly */

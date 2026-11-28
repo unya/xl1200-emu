@@ -1,6 +1,6 @@
 # Symbolic Ivory Disassembler, Live Debugger, Lean Sampler & Cross-Agent Troubleshooting Plan
 
-> **Status: Future / Proposed Design Plan (Tier 1, Priority #1)** — Not yet implemented. Highest-priority next milestone to support beta testers and rapid error triage across Unix and Windows builds. See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
+> **Status: Implemented (`[DONE]`)** — All 5 phases implemented in the host shell (`SHELL_SRCS`) with zero `libivory_core` ABI changes and verified on Linux (16/16 unit + 6/6 E2E) and Windows/Wine (16/16 unit). See [`docs/ROADMAP.md`](ROADMAP.md) and [`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
 **Target Emulator:** Clean-room C11 XL1200 Emulator (`emu/`) — Host Shell Only (zero `libivory_core` ABI changes)  
 **Clean-Room Sources (local-only developer assets):** `genera-original/sys.sct/i-compiler/disassemble.lisp`, `genera-original/sys.sct/i-sys/{sysdef.lisp,opdef.lisp}`, [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](instruction-set-lexicon.md)
@@ -96,7 +96,8 @@ To guarantee direct compatibility with the standalone Common Lisp assembler/disa
 
 Decodes authentic Genera 8.3 heap objects strictly via `ivory_mem_peek_vma()`:
 - **String Reader (`ivory_sym_read_string`)**: Reads `DTP-STRING` (`ART-STRING` / `ART-FAT-STRING` / `DTP-ARRAY` with `DTP-HEADER-I` length & 4-char/word 8-bit ASCII packing, forwarding through `DTP-ARRAY-FORWARD` / `DTP-HEADER-FORWARD` up to `MAX_IND_HOPS`).
-- **Symbol Formatter (`ivory_sym_format_symbol`)**: Reads `DTP-SYMBOL` print-name (`sym + 0`) and package cell (`sym + 3` → package name) into `"PKG:NAME"` or `"NAME"`.
+- **Symbol Formatter (`ivory_sym_format_symbol`)**: Reads `DTP-SYMBOL` print-name (`sym + 0`, `DTP-HEADER-P` symbol header) and package cell (`sym + 4` → package instance/string; `+3` is property list) into `"PKG:NAME"` or `"NAME"`.
+- **Stack-Cache-Aware Peek (`ivory_sym_peek_vma`)**: Checks the active 128-word `cpu->stack_cache` ring (`vma & 0x7F`) before delegating to `api->ivory_mem_peek_vma()` so live control-stack frames always unwind accurately without mutating CPU/PHT state.
 - **Compiled-Function Name Resolver (`ivory_sym_resolve_pc`)**:
   - Scans backward from `pc_vma` (up to `4096` words, stopping at page faults or prior function headers) to locate the enclosing `DTP-HEADER-I` / `DTP-EVEN-PC` / `ENTRY` compiled-function header (`DTP-COMPILED-FUNCTION`).
   - Extracts the function's debug-info pointer (`info-word` / `(:method ...)` / `(:internal ...)` / symbol name) and returns `(fn_name, fn_entry_vma, word_offset)`.

@@ -14,11 +14,13 @@
 #include "emu_ipc.h"
 #include "ivory_bug_report.h"
 #include "ivory_core_api.h"
+#include "ivory_disasm.h"
 #include "ivory_emu.h"
 #include "ivory_fep_tools.h"
 #include "ivory_keymap.h"
 #include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
+#include "ivory_sym_walk.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1114,8 +1116,8 @@ static bool handle_cmd_bt(const DebugCtlSink *sink, const IvoryCoreApi *api, con
 
     while (frames < (uint32_t)max_frames) {
         IvoryWord hdr0, hdr1;
-        bool ok0 = api->ivory_mem_peek_vma(cpu, cur_fp, &hdr0, NULL);
-        bool ok1 = api->ivory_mem_peek_vma(cpu, cur_fp + 1U, &hdr1, NULL);
+        bool ok0 = ivory_sym_peek_vma(api, cpu, cur_fp, &hdr0, NULL);
+        bool ok1 = ivory_sym_peek_vma(api, cpu, cur_fp + 1U, &hdr1, NULL);
 
         if (!ok0 || !ok1) {
             if (!send_fmt(sink, "  #%02u fp=0x%08X pc=%s:0x%08X <unmapped frame header>\n",
@@ -1162,6 +1164,486 @@ static bool handle_cmd_bt(const DebugCtlSink *sink, const IvoryCoreApi *api, con
     }
 
     return send_fmt(sink, "OK bt frames=%u\n", frames);
+}
+
+static bool handle_cmd_disasm(const DebugCtlSink *sink, const IvoryCoreApi *api,
+                              const IvoryCpu *cpu, const char *rest) {
+    if (!api) {
+        return send_fmt(sink, "ERR disasm core not loaded\n");
+    }
+
+    bool lisp_mode = false;
+    char tok1[64] = {0};
+    char tok2[64] = {0};
+    char tok3[64] = {0};
+    int ntok = sscanf(rest, "%63s %63s %63s", tok1, tok2, tok3);
+
+    const char *saddr = NULL;
+    const char *scnt = NULL;
+    if (ntok >= 1 && strcmp(tok1, "--lisp") == 0) {
+        lisp_mode = true;
+        if (ntok >= 2) {
+            saddr = tok2;
+        }
+        if (ntok >= 3) {
+            scnt = tok3;
+        }
+    } else {
+        if (ntok >= 1) {
+            saddr = tok1;
+        }
+        if (ntok >= 2) {
+            scnt = tok2;
+        }
+    }
+
+    uint32_t pc_vma = (uint32_t)cpu->pc.q.pointer;
+    bool pc_odd = ((IvoryDataType)cpu->pc.q.data_type == DTP_ODD_PC);
+    uint32_t start_vma = pc_vma;
+    uint64_t count = 16U;
+
+    if (saddr != NULL) {
+        if (!parse_hex_vma(saddr, &start_vma)) {
+            return send_fmt(sink, "ERR disasm invalid vma '%s'\n", saddr);
+        }
+    } else if (!lisp_mode && pc_vma >= 4U) {
+        start_vma = pc_vma - 4U;
+    }
+
+    if (scnt != NULL) {
+        if (!parse_u64_base(scnt, 0, &count) || count == 0U) {
+            return send_fmt(sink, "ERR disasm invalid count '%s'\n", scnt);
+        }
+        if (count > 256U) {
+            count = 256U;
+        }
+    }
+
+    if (lisp_mode) {
+        if (!send_fmt(sink,
+                      "(module :arch :ivory-rev4 :format :raw-words\n"
+                      "  (section :vma #x%08X :name :code\n",
+                      start_vma)) {
+            return false;
+        }
+    }
+
+    uint32_t decoded = 0U;
+    for (uint32_t i = 0U; i < (uint32_t)count; i++) {
+        uint32_t vma = start_vma + i;
+        IvoryWord w;
+        if (!ivory_sym_peek_vma(api, cpu, vma, &w, NULL)) {
+            if (lisp_mode) {
+                if (!send_fmt(sink, "  ;; #x%08X <unmapped>\n", vma)) {
+                    return false;
+                }
+            } else {
+                if (!send_fmt(sink, "  %s 0x%08X: <unmapped>\n",
+                              (vma == pc_vma) ? "=>" : "  ", vma)) {
+                    return false;
+                }
+            }
+            continue;
+        }
+
+        decoded++;
+        if (lisp_mode) {
+            char sym_note[128];
+            sym_note[0] = '\0';
+            IvorySymFuncInfo fi;
+            if (ivory_sym_resolve_pc(api, cpu, vma, &fi) && fi.found) {
+                (void)snprintf(sym_note, sizeof(sym_note), "%.96s+0x%X",
+                               fi.name, fi.word_offset);
+            }
+            char line_buf[384];
+            (void)ivory_disasm_format_lisp_word(vma, w, sym_note, line_buf, sizeof(line_buf));
+            if (!send_fmt(sink, "%s\n", line_buf)) {
+                return false;
+            }
+        } else {
+            IvoryDisasmLine dlines[2];
+            size_t nl = ivory_disasm_word(vma, w, dlines);
+            for (size_t li = 0U; li < nl; li++) {
+                bool at_pc = (vma == pc_vma) &&
+                             (dlines[li].is_fullword ? !pc_odd : (dlines[li].is_odd == pc_odd));
+                char compact[256];
+                (void)ivory_disasm_format_compact(&dlines[li], compact, sizeof(compact));
+                char extra[128];
+                extra[0] = '\0';
+                if (dlines[li].is_fullword && ivory_is_call_starter(w)) {
+                    IvorySymFuncInfo callee;
+                    if (ivory_sym_resolve_pc(api, cpu, (uint32_t)w.q.pointer, &callee) &&
+                        callee.found) {
+                        (void)snprintf(extra, sizeof(extra), " ; -> %.96s", callee.name);
+                    }
+                }
+                if (!send_fmt(sink, "  %s 0x%08X:%c [%u:%02o:%08X] %s%s\n",
+                              at_pc ? "=>" : "  ", vma,
+                              dlines[li].is_fullword ? 'W' : (dlines[li].is_odd ? 'O' : 'E'),
+                              (unsigned)w.q.cdr_code, (unsigned)w.q.data_type,
+                              (uint32_t)w.q.pointer, compact, extra)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (lisp_mode) {
+        if (!send_fmt(sink, "  ))\n")) {
+            return false;
+        }
+    }
+
+    return send_fmt(sink, "OK disasm start=0x%08X words=%u mode=%s\n",
+                    start_vma, decoded, lisp_mode ? "lisp" : "compact");
+}
+
+static bool handle_cmd_bt_sym(const DebugCtlSink *sink, const IvoryCoreApi *api,
+                              const IvoryCpu *cpu, const char *rest) {
+    if (!api) {
+        return send_fmt(sink, "ERR bt-sym core not loaded\n");
+    }
+    uint64_t max_frames = 16U;
+    if (*rest != '\0') {
+        if (!parse_u64_base(rest, 0, &max_frames) || max_frames == 0U) {
+            return send_fmt(sink, "ERR bt-sym invalid max_frames '%s'\n", rest);
+        }
+        if (max_frames > IVORY_SYM_MAX_BT_FRAMES) {
+            max_frames = IVORY_SYM_MAX_BT_FRAMES;
+        }
+    }
+
+    IvorySymFrame frames[IVORY_SYM_MAX_BT_FRAMES];
+    size_t n = ivory_sym_backtrace(api, cpu, frames, (size_t)max_frames);
+    for (size_t i = 0U; i < n; i++) {
+        const IvorySymFrame *fr = &frames[i];
+        if (fr->fn.found) {
+            if (!send_fmt(sink,
+                          "  #%02u 0x%08X:%c  %.80s+0x%X  fp=0x%08X args=%u%s cr=0x%08X\n",
+                          fr->index, fr->pc_vma, fr->pc_odd ? 'O' : 'E',
+                          fr->fn.name, fr->fn.word_offset, fr->fp,
+                          (unsigned)fr->arg_size, fr->extra_arg ? "+ext" : "", fr->cr_raw)) {
+                return false;
+            }
+        } else {
+            if (!send_fmt(sink,
+                          "  #%02u 0x%08X:%c  <unknown>  fp=0x%08X args=%u%s cr=0x%08X\n",
+                          fr->index, fr->pc_vma, fr->pc_odd ? 'O' : 'E', fr->fp,
+                          (unsigned)fr->arg_size, fr->extra_arg ? "+ext" : "", fr->cr_raw)) {
+                return false;
+            }
+        }
+    }
+    return send_fmt(sink, "OK bt-sym frames=%zu\n", n);
+}
+
+static bool handle_cmd_inspect(const DebugCtlSink *sink, const IvoryCoreApi *api,
+                               const IvoryCpu *cpu, const char *rest) {
+    if (!api) {
+        return send_fmt(sink, "ERR inspect core not loaded\n");
+    }
+    uint32_t vma = 0U;
+    if (!parse_hex_vma(rest, &vma)) {
+        return send_fmt(sink, "ERR inspect invalid hex_vma '%s'\n", rest);
+    }
+
+    IvoryWord w;
+    uint32_t pma = 0U;
+    if (!ivory_sym_peek_vma(api, cpu, vma, &w, &pma)) {
+        return send_fmt(sink, "ERR inspect unmapped vma=0x%08X\n", vma);
+    }
+
+    char desc[160];
+    ivory_sym_describe_word(api, cpu, w, desc, sizeof(desc));
+
+    if (!send_fmt(sink, "  vma=0x%08X pma=0x%08X raw=0x%010" PRIX64 " cdr=%u(%s) dtp=0o%02o(%s) ptr=0x%08X\n",
+                  vma, pma, w.raw & IVORY_WORD_MASK,
+                  (unsigned)w.q.cdr_code, ivory_disasm_cdr_name((uint8_t)w.q.cdr_code),
+                  (unsigned)w.q.data_type, ivory_disasm_dtp_name((uint8_t)w.q.data_type),
+                  (uint32_t)w.q.pointer)) {
+        return false;
+    }
+    if (!send_fmt(sink, "  summary=%s\n", desc)) {
+        return false;
+    }
+
+    IvorySymFuncInfo fi;
+    if (ivory_sym_resolve_pc(api, cpu, vma, &fi) && fi.found) {
+        if (!send_fmt(sink, "  enclosing_fn=%s+0x%X (header=0x%08X entry=0x%08X)\n",
+                      fi.name, fi.word_offset, fi.header_vma, fi.entry_vma)) {
+            return false;
+        }
+    }
+
+    return send_fmt(sink, "OK inspect vma=0x%08X\n", vma);
+}
+
+static bool handle_cmd_trap_info(const DebugCtlSink *sink, const IvoryCoreApi *api,
+                                 const IvoryCpu *cpu) {
+    IvorySymTrapInfo ti;
+    ivory_sym_resolve_trap(api, cpu, &ti);
+
+    if (!send_fmt(sink, "  trap_mode   = %u (%s)\n", (unsigned)ti.trap_mode, ti.trap_mode_name)) {
+        return false;
+    }
+    if (!send_fmt(sink, "  last_trap   = 0o%04o (0x%04X) %s\n",
+                  (unsigned)ti.last_trap, (unsigned)ti.last_trap, ti.trap_name)) {
+        return false;
+    }
+    if (!send_fmt(sink, "  fault_vma   = 0x%08X\n", ti.fault_vma)) {
+        return false;
+    }
+    if (!send_fmt(sink, "  handler     = 0x%08X%s%s\n",
+                  ti.handler_vma,
+                  (ti.handler_sym[0] != '\0') ? " " : "",
+                  ti.handler_sym)) {
+        return false;
+    }
+    if (ti.has_microstate) {
+        if (!send_fmt(sink, "  microstate  = 0x%04X (0o%04o) %s\n",
+                      (unsigned)ti.microstate, (unsigned)ti.microstate, ti.microstate_name)) {
+            return false;
+        }
+    }
+    return send_fmt(sink, "OK trap-info\n");
+}
+
+#define SAMPLE_SYM_CACHE_SIZE  512U
+#define SAMPLE_SYM_STACK_TABLE 512U
+#define SAMPLE_SYM_FUNC_TABLE  512U
+
+typedef struct SampleSymCacheEntry {
+    bool     used;
+    uint32_t pc_vma;
+    char     name[96];
+} SampleSymCacheEntry;
+
+typedef struct SampleSymCount {
+    bool     used;
+    uint64_t hash;
+    uint64_t count;
+    char     key[384];
+} SampleSymCount;
+
+static uint64_t fnv1a_str(const char *s) {
+    uint64_t h = FNV1A_64_OFFSET;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        h ^= (uint64_t)*p;
+        h *= FNV1A_64_PRIME;
+    }
+    return h;
+}
+
+static const char *sample_sym_lookup_pc(SampleSymCacheEntry *cache,
+                                        const IvoryCoreApi *api, const IvoryCpu *cpu,
+                                        uint32_t pc_vma) {
+    uint32_t idx = (pc_vma * UINT32_C(2654435761)) & (SAMPLE_SYM_CACHE_SIZE - 1U);
+    for (uint32_t p = 0U; p < 16U; p++) {
+        SampleSymCacheEntry *e = &cache[(idx + p) & (SAMPLE_SYM_CACHE_SIZE - 1U)];
+        if (e->used && e->pc_vma == pc_vma) {
+            return e->name;
+        }
+        if (!e->used) {
+            e->used = true;
+            e->pc_vma = pc_vma;
+            IvorySymFuncInfo fi;
+            if (ivory_sym_resolve_pc(api, cpu, pc_vma, &fi) && fi.found) {
+                (void)snprintf(e->name, sizeof(e->name), "%.95s", fi.name);
+            } else {
+                (void)snprintf(e->name, sizeof(e->name), "0x%08X", pc_vma);
+            }
+            return e->name;
+        }
+    }
+    SampleSymCacheEntry *evict = &cache[idx];
+    evict->used = true;
+    evict->pc_vma = pc_vma;
+    IvorySymFuncInfo fi;
+    if (ivory_sym_resolve_pc(api, cpu, pc_vma, &fi) && fi.found) {
+        (void)snprintf(evict->name, sizeof(evict->name), "%.95s", fi.name);
+    } else {
+        (void)snprintf(evict->name, sizeof(evict->name), "0x%08X", pc_vma);
+    }
+    return evict->name;
+}
+
+static void sample_sym_bump(SampleSymCount *tbl, size_t cap, const char *key) {
+    uint64_t h = fnv1a_str(key);
+    size_t mask = cap - 1U;
+    size_t idx = (size_t)h & mask;
+    for (size_t p = 0U; p < cap; p++) {
+        SampleSymCount *e = &tbl[(idx + p) & mask];
+        if (!e->used) {
+            e->used = true;
+            e->hash = h;
+            e->count = 1U;
+            (void)snprintf(e->key, sizeof(e->key), "%.*s", (int)(sizeof(e->key) - 1U), key);
+            return;
+        }
+        if (e->hash == h && strcmp(e->key, key) == 0) {
+            e->count++;
+            return;
+        }
+    }
+}
+
+static int cmp_sample_sym_desc(const void *a, const void *b) {
+    const SampleSymCount *sa = *(const SampleSymCount *const *)a;
+    const SampleSymCount *sb = *(const SampleSymCount *const *)b;
+    if (sa->count != sb->count) {
+        return (sa->count < sb->count) ? 1 : -1;
+    }
+    return strcmp(sa->key, sb->key);
+}
+
+static bool handle_cmd_sample_sym(const DebugCtlSink *sink, DebugCtlServer *srv,
+                                  IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
+                                  bool sdl_opened, const char *rest) {
+    const IvoryCoreApi *api = srv_core_api(srv);
+    if (!api) {
+        return send_fmt(sink, "ERR sample-sym core not loaded\n");
+    }
+    if (cpu->halted) {
+        return send_fmt(sink, "ERR sample-sym cpu is halted\n");
+    }
+
+    char arg1[64] = {0};
+    char arg2[64] = {0};
+    char out_path[512] = {0};
+    int ntok = sscanf(rest, "%63s %63s %511s", arg1, arg2, out_path);
+
+    uint64_t num_samples = 200U;
+    uint64_t stride = 100U;
+    if (ntok >= 1) {
+        if (!parse_u64_base(arg1, 0, &num_samples) || num_samples == 0U) {
+            return send_fmt(sink, "ERR sample-sym invalid samples '%s'\n", arg1);
+        }
+        if (num_samples > 10000U) {
+            num_samples = 10000U;
+        }
+    }
+    if (ntok >= 2) {
+        if (!parse_u64_base(arg2, 0, &stride) || stride == 0U) {
+            return send_fmt(sink, "ERR sample-sym invalid step_stride '%s'\n", arg2);
+        }
+        if (stride > 50000U) {
+            stride = 50000U;
+        }
+    }
+
+    SampleSymCacheEntry *pc_cache = (SampleSymCacheEntry *)calloc(SAMPLE_SYM_CACHE_SIZE, sizeof(*pc_cache));
+    SampleSymCount *func_tbl = (SampleSymCount *)calloc(SAMPLE_SYM_FUNC_TABLE, sizeof(*func_tbl));
+    SampleSymCount *stack_tbl = (SampleSymCount *)calloc(SAMPLE_SYM_STACK_TABLE, sizeof(*stack_tbl));
+    if (!pc_cache || !func_tbl || !stack_tbl) {
+        free(pc_cache);
+        free(func_tbl);
+        free(stack_tbl);
+        return send_fmt(sink, "ERR sample-sym out of memory\n");
+    }
+
+    uint64_t taken = 0U;
+    uint64_t total_steps = 0U;
+    IvoryStatus st = IVORY_OK;
+
+    for (uint64_t s = 0U; s < num_samples && !cpu->halted; s++) {
+        uint64_t exec = 0U;
+        st = debug_ctl_run_budget(cpu, board, mem, srv, stride, 0U, false, sdl_opened, &exec);
+        total_steps += exec;
+
+        IvorySymFrame frames[8];
+        size_t nf = ivory_sym_backtrace(api, cpu, frames, 8U);
+        const char *leaf = sample_sym_lookup_pc(pc_cache, api, cpu, (uint32_t)cpu->pc.q.pointer);
+        sample_sym_bump(func_tbl, SAMPLE_SYM_FUNC_TABLE, leaf);
+
+        /* Folded stack line: ROOT;...;CALLER;CALLEE */
+        char folded[384];
+        size_t pos = 0U;
+        folded[0] = '\0';
+        if (nf == 0U) {
+            (void)snprintf(folded, sizeof(folded), "%s", leaf);
+        } else {
+            for (size_t idx = nf; idx > 0U; idx--) {
+                const IvorySymFrame *fr = &frames[idx - 1U];
+                const char *nm = (fr->fn.found && fr->fn.name[0] != '\0')
+                                     ? fr->fn.name
+                                     : sample_sym_lookup_pc(pc_cache, api, cpu, fr->pc_vma);
+                int w = snprintf(folded + pos, sizeof(folded) - pos, "%s%s",
+                                 (pos > 0U) ? ";" : "", nm);
+                if (w < 0 || (size_t)w >= sizeof(folded) - pos) {
+                    break;
+                }
+                pos += (size_t)w;
+            }
+        }
+        sample_sym_bump(stack_tbl, SAMPLE_SYM_STACK_TABLE, folded);
+        taken++;
+
+        if (srv->break_hit || (mem && mem->watch_hit) || (int)st < 0) {
+            break;
+        }
+    }
+
+    srv->paused = !cpu->halted;
+    board->console.cpu_halted = cpu->halted;
+    board->console.cpu_paused = !cpu->halted;
+
+    const SampleSymCount *sorted[SAMPLE_SYM_FUNC_TABLE];
+    size_t n_funcs = 0U;
+    for (size_t i = 0U; i < SAMPLE_SYM_FUNC_TABLE; i++) {
+        if (func_tbl[i].used) {
+            sorted[n_funcs++] = &func_tbl[i];
+        }
+    }
+    qsort(sorted, n_funcs, sizeof(sorted[0]), cmp_sample_sym_desc);
+
+    bool ok = true;
+    size_t top = (n_funcs < 20U) ? n_funcs : 20U;
+    for (size_t i = 0U; i < top && ok; i++) {
+        double pct = (taken > 0U) ? (100.0 * (double)sorted[i]->count / (double)taken) : 0.0;
+        ok = send_fmt(sink, "  #%02zu %6.2f%% (%5" PRIu64 ")  %s\n",
+                      i + 1U, pct, sorted[i]->count, sorted[i]->key);
+    }
+
+    size_t stacks_written = 0U;
+    if (ok && out_path[0] != '\0') {
+        const SampleSymCount *st_sorted[SAMPLE_SYM_STACK_TABLE];
+        size_t n_st = 0U;
+        for (size_t i = 0U; i < SAMPLE_SYM_STACK_TABLE; i++) {
+            if (stack_tbl[i].used) {
+                st_sorted[n_st++] = &stack_tbl[i];
+            }
+        }
+        qsort(st_sorted, n_st, sizeof(st_sorted[0]), cmp_sample_sym_desc);
+
+        FILE *fp = fopen(out_path, "wb");
+        if (!fp) {
+            free(pc_cache);
+            free(func_tbl);
+            free(stack_tbl);
+            return send_fmt(sink, "ERR sample-sym cannot write '%s'\n", out_path);
+        }
+        for (size_t i = 0U; i < n_st; i++) {
+            fprintf(fp, "%s %" PRIu64 "\n", st_sorted[i]->key, st_sorted[i]->count);
+            stacks_written++;
+        }
+        fclose(fp);
+    }
+
+    free(pc_cache);
+    free(func_tbl);
+    free(stack_tbl);
+
+    if (!ok) {
+        return false;
+    }
+    if (out_path[0] != '\0') {
+        return send_fmt(sink,
+                        "OK sample-sym samples=%" PRIu64 " steps=%" PRIu64
+                        " unique_fns=%zu folded_lines=%zu path=%s\n",
+                        taken, total_steps, n_funcs, stacks_written, out_path);
+    }
+    return send_fmt(sink, "OK sample-sym samples=%" PRIu64 " steps=%" PRIu64 " unique_fns=%zu\n",
+                    taken, total_steps, n_funcs);
 }
 
 static bool send_word_line(const DebugCtlSink *sink, const char *prefix, uint32_t addr, IvoryWord w,
@@ -2114,7 +2596,12 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             "  keymap [status|list|set <name>] - query, list, or switch host keyboard mapping\n"
             "  regs                        - dump full Ivory CPU register state\n"
             "  bt [max_frames]             - non-destructive stack frame backtrace\n"
+            "  bt-sym [max_frames]         - symbolic Genera control-stack backtrace\n"
+            "  disasm [--lisp] [vma] [N]   - disassemble Ivory instructions (compact or S-expr)\n"
+            "  inspect <hex_vma>           - decode tagged word, symbol/string/function info\n"
+            "  trap-info                   - decode active trap mode, vector, handler, microstate\n"
             "  sample [N]                  - run N steps (default 20000) and show top-16 hot PCs\n"
+            "  sample-sym [S] [K] [file]   - symbolic sampler (S samples x K steps, optional .folded)\n"
             "  mem <hex_vma> [count]       - peek virtual memory (stack cache + Zone31 + PHT)\n"
             "  pma <hex_pma> [count]       - peek physical memory (RAM/PROM/VRAM/IO SRAM)\n"
             "  hw                          - dump Merlin-II LEDs, IRQs, PIT/timers, Ethernet, console, SCSI\n"
@@ -2386,8 +2873,28 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         return handle_cmd_bt(sink, api, cpu, rest);
     }
 
+    if (strcmp(line, "bt-sym") == 0) {
+        return handle_cmd_bt_sym(sink, api, cpu, rest);
+    }
+
+    if (strcmp(line, "disasm") == 0) {
+        return handle_cmd_disasm(sink, api, cpu, rest);
+    }
+
+    if (strcmp(line, "inspect") == 0) {
+        return handle_cmd_inspect(sink, api, cpu, rest);
+    }
+
+    if (strcmp(line, "trap-info") == 0) {
+        return handle_cmd_trap_info(sink, api, cpu);
+    }
+
     if (strcmp(line, "sample") == 0) {
         return handle_cmd_sample(sink, srv, cpu, board, mem, sdl_opened, rest);
+    }
+
+    if (strcmp(line, "sample-sym") == 0) {
+        return handle_cmd_sample_sym(sink, srv, cpu, board, mem, sdl_opened, rest);
     }
 
     if (strcmp(line, "mem") == 0) {

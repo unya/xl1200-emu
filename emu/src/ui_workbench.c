@@ -28,11 +28,13 @@
 #include "ivory_ui.h"
 #include "ivory_bug_report.h"
 #include "ivory_core_api.h"
+#include "ivory_disasm.h"
 #include "ivory_fep_tools.h"
 #include "ivory_keymap.h"
 #include "ivory_script.h"
 #include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
+#include "ivory_sym_walk.h"
 #include "ui_font_atlas.h"
 #include "microui.h"
 
@@ -287,6 +289,13 @@ struct UiWorkbench {
     bool            net_serial_synced;
 
     /* Debug & Checkpoints staging buffers */
+    int             debug_tab; /* 0=Overview, 1=Registers, 2=Disasm & Stack, 3=Memory */
+    int             debug_follow_pc;
+    uint32_t        debug_disasm_addr;
+    uint32_t        debug_mem_addr;
+    int             debug_mem_pma;
+    char            buf_debug_disasm_addr[32];
+    char            buf_debug_mem_addr[32];
     char            buf_ckpt_label[64];
     int             chk_ckpt_pin;
     char            buf_ckpt_interval[32];
@@ -2698,6 +2707,407 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
     }
 }
 
+static bool ui_dbg_has_breakpoint_locked(const DebugCtlServer *dbg, uint32_t vma) {
+    if (!dbg) {
+        return false;
+    }
+    for (size_t i = 0U; i < dbg->num_breakpoints && i < DEBUG_CTL_MAX_BREAKPOINTS; i++) {
+        if (dbg->breakpoints[i] == vma) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ui_dbg_toggle_breakpoint(UiWorkbench *wb, uint32_t vma) {
+    if (!wb || !wb->host.dbg) {
+        return;
+    }
+    wb_lock(wb);
+    DebugCtlServer *dbg = wb->host.dbg;
+    bool removed = false;
+    for (size_t i = 0U; i < dbg->num_breakpoints && i < DEBUG_CTL_MAX_BREAKPOINTS; i++) {
+        if (dbg->breakpoints[i] == vma) {
+            for (size_t j = i + 1U; j < dbg->num_breakpoints; j++) {
+                dbg->breakpoints[j - 1U] = dbg->breakpoints[j];
+            }
+            dbg->num_breakpoints--;
+            removed = true;
+            break;
+        }
+    }
+    if (!removed && dbg->num_breakpoints < DEBUG_CTL_MAX_BREAKPOINTS) {
+        dbg->breakpoints[dbg->num_breakpoints++] = vma;
+    }
+    wb_unlock(wb);
+}
+
+static void ui_dbg_step_n(UiWorkbench *wb, uint64_t n) {
+    if (!wb || !wb->host.dbg || !wb->host.cpu || !wb->host.board || !wb->host.mem) {
+        return;
+    }
+    const IvoryCoreApi *api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+    if (!api) {
+        return;
+    }
+    wb_lock(wb);
+    if (!wb->host.dbg->powered_off && !wb->host.cpu->halted) {
+        uint64_t exec = 0U;
+        (void)debug_ctl_run_budget(wb->host.cpu, wb->host.board, wb->host.mem,
+                                   wb->host.dbg, n, 0U, false, false, &exec);
+        wb->host.dbg->paused = !wb->host.cpu->halted;
+        if (wb->host.con) {
+            wb->host.con->cpu_paused = wb->host.dbg->paused;
+            wb->host.con->cpu_halted = wb->host.cpu->halted;
+        }
+    }
+    wb_unlock(wb);
+}
+
+static void ui_draw_debug_tab_registers(UiWorkbench *wb, mu_Context *ctx, int rh_lbl) {
+    if (!wb->host.cpu || !wb->host.board || (wb->host.dbg && wb->host.dbg->powered_off)) {
+        mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+        mu_label(ctx, "Machine is powered off (Power On to inspect CPU/FPA/Merlin state).");
+        return;
+    }
+
+    IvoryCpu cpu_copy;
+    uint32_t leds = 0U, cache_ctrl = 0U, irq_ctrl = 0U;
+    bool irq_active = false, eth_irq = false, scsi_irq = false;
+    IvorySymTrapInfo ti;
+    const IvoryCoreApi *api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+
+    wb_lock(wb);
+    cpu_copy = *wb->host.cpu;
+    leds = wb->host.board->leds;
+    cache_ctrl = wb->host.board->cache_control;
+    irq_ctrl = wb->host.board->irq_ctrl.raw;
+    irq_active = wb->host.board->irq_active_cached;
+    scsi_irq = wb->host.board->scsi.irq_pending;
+    eth_irq = api && api->eth_82586_irq_pending ? api->eth_82586_irq_pending(&wb->host.board->eth) : false;
+    ivory_sym_resolve_trap(api, wb->host.cpu, &ti);
+    wb_unlock(wb);
+
+    char c1[96], c2[96], c3[96];
+
+    mu_layout_row(ctx, 1, (int[]){ -1 }, 420);
+    mu_begin_panel(ctx, "dbg_regs_panel");
+
+    mu_layout_row(ctx, 3, (int[]){ 215, 215, -1 }, rh_lbl);
+    snprintf(c1, sizeof(c1), "PC: %c:0x%08X",
+             (cpu_copy.pc.q.data_type == DTP_ODD_PC) ? 'O' : 'E', (uint32_t)cpu_copy.pc.q.pointer);
+    snprintf(c2, sizeof(c2), "CONT: %c:0x%08X",
+             (cpu_copy.continuation.q.data_type == DTP_ODD_PC) ? 'O' : 'E',
+             (uint32_t)cpu_copy.continuation.q.pointer);
+    snprintf(c3, sizeof(c3), "D-PC: 0x%08X", (uint32_t)cpu_copy.d_pc.q.pointer);
+    mu_label(ctx, c1); mu_label(ctx, c2); mu_label(ctx, c3);
+
+    mu_layout_row(ctx, 3, (int[]){ 215, 215, -1 }, rh_lbl);
+    snprintf(c1, sizeof(c1), "FP: 0x%08X", (uint32_t)cpu_copy.fp.q.pointer);
+    snprintf(c2, sizeof(c2), "LP: 0x%08X", (uint32_t)cpu_copy.lp.q.pointer);
+    snprintf(c3, sizeof(c3), "SP: 0x%08X", (uint32_t)cpu_copy.sp.q.pointer);
+    mu_label(ctx, c1); mu_label(ctx, c2); mu_label(ctx, c3);
+
+    mu_layout_row(ctx, 3, (int[]){ 215, 215, -1 }, rh_lbl);
+    snprintf(c1, sizeof(c1), "MACRO-SP: 0x%08X", (uint32_t)cpu_copy.macro_sp.q.pointer);
+    snprintf(c2, sizeof(c2), "EA: 0x%08X", (uint32_t)cpu_copy.ea.q.pointer);
+    snprintf(c3, sizeof(c3), "FAULT-VMA: 0x%08X", cpu_copy.last_fault_vma);
+    mu_label(ctx, c1); mu_label(ctx, c2); mu_label(ctx, c3);
+
+    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+    char cr_buf[192];
+    snprintf(cr_buf, sizeof(cr_buf),
+             "CR=0x%08X  tm=%u(%s) call=%u extra=%u arg_sz=%u caller_sz=%u disp=%u toe=%u",
+             cpu_copy.cr.raw,
+             (unsigned)cpu_copy.cr.bits.trap_mode, ti.trap_mode_name,
+             (unsigned)cpu_copy.cr.bits.call_started,
+             (unsigned)cpu_copy.cr.bits.extra_argument,
+             (unsigned)cpu_copy.cr.bits.argument_size,
+             (unsigned)cpu_copy.cr.bits.caller_frame_size,
+             (unsigned)cpu_copy.cr.bits.value_disposition,
+             (unsigned)cpu_copy.cr.bits.trap_on_exit);
+    mu_label(ctx, cr_buf);
+
+    mu_layout_row(ctx, 2, (int[]){ 320, -1 }, rh_lbl);
+    snprintf(c1, sizeof(c1), "BAR0=0x%08X  BAR1=0x%08X",
+             (uint32_t)cpu_copy.bar[0].q.pointer, (uint32_t)cpu_copy.bar[1].q.pointer);
+    snprintf(c2, sizeof(c2), "BAR2=0x%08X  BAR3=0x%08X",
+             (uint32_t)cpu_copy.bar[2].q.pointer, (uint32_t)cpu_copy.bar[3].q.pointer);
+    mu_label(ctx, c1); mu_label(ctx, c2);
+
+    mu_layout_row(ctx, 2, (int[]){ 320, -1 }, rh_lbl);
+    snprintf(c1, sizeof(c1), "US-CLK=0x%08X  PREEMPT=0x%08X",
+             cpu_copy.microsecond_clock, cpu_copy.preempt_reg);
+    snprintf(c2, sizeof(c2), "ZONE-OLD=0x%08X  EPH-OLD=0x%08X",
+             cpu_copy.zone_oldspace, cpu_copy.ephemeral_oldspace);
+    mu_label(ctx, c1); mu_label(ctx, c2);
+
+    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+    char trap_buf[192];
+    snprintf(trap_buf, sizeof(trap_buf), "Trap: %s (0o%04o) handler=0x%08X %s%s",
+             ti.trap_name, (unsigned)ti.last_trap, ti.handler_vma,
+             ti.has_microstate ? "ustate=" : "",
+             ti.has_microstate ? ti.microstate_name : "");
+    mu_label(ctx, trap_buf);
+
+    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+    mu_label(ctx, "--- Weitek W3x64 FPA ---");
+    mu_layout_row(ctx, 2, (int[]){ 320, -1 }, rh_lbl);
+    snprintf(c1, sizeof(c1), "R0=%08X_%08X  R1=%08X_%08X",
+             cpu_copy.fpa.r0_hi, cpu_copy.fpa.r0_lo, cpu_copy.fpa.r1_hi, cpu_copy.fpa.r1_lo);
+    snprintf(c2, sizeof(c2), "R2=%08X_%08X  RES=%08X_%08X",
+             cpu_copy.fpa.r2_hi, cpu_copy.fpa.r2_lo, cpu_copy.fpa.res_hi, cpu_copy.fpa.res_lo);
+    mu_label(ctx, c1); mu_label(ctx, c2);
+
+    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+    snprintf(c1, sizeof(c1), "FPA last_op=0x%04X  cond=0x%02X  fpex=0x%02X",
+             (unsigned)cpu_copy.fpa.last_op, (unsigned)cpu_copy.fpa.last_cond,
+             (unsigned)cpu_copy.fpa.last_fpex);
+    mu_label(ctx, c1);
+
+    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+    mu_label(ctx, "--- Merlin-II Board ---");
+    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+    snprintf(cr_buf, sizeof(cr_buf),
+             "LED=0x%02X  CacheMode=%u  IRQ_CTRL=0x%08X  IRQ=%s  SCSI_IRQ=%s  ETH_IRQ=%s",
+             leds & 0xFFU, cache_ctrl & 3U, irq_ctrl,
+             irq_active ? "Y" : "N", scsi_irq ? "Y" : "N", eth_irq ? "Y" : "N");
+    mu_label(ctx, cr_buf);
+
+    mu_end_panel(ctx);
+}
+
+static void ui_draw_debug_tab_disasm(UiWorkbench *wb, mu_Context *ctx,
+                                     int rh_lbl, int rh_inp, int rh_btn) {
+    if (!wb->host.cpu || !wb->host.mem || (wb->host.dbg && wb->host.dbg->powered_off)) {
+        mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+        mu_label(ctx, "Machine is powered off (Power On to disassemble or walk stack).");
+        return;
+    }
+
+    const IvoryCoreApi *api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+    bool paused = wb->host.dbg ? wb->host.dbg->paused : false;
+
+    /* Controls bar */
+    mu_layout_row(ctx, 6, (int[]){ 100, 128, 46, 78, 86, -1 }, rh_btn);
+    mu_checkbox(ctx, "Follow PC", &wb->debug_follow_pc);
+    mu_textbox(ctx, wb->buf_debug_disasm_addr, (int)sizeof(wb->buf_debug_disasm_addr));
+    if (mu_button(ctx, "Go")) {
+        uint32_t addr = 0U;
+        if (parse_u32_auto(wb->buf_debug_disasm_addr, &addr)) {
+            wb->debug_follow_pc = 0;
+            wb->debug_disasm_addr = addr;
+        }
+    }
+    if (mu_button(ctx, "Step 1")) {
+        ui_dbg_step_n(wb, 1U);
+    }
+    if (mu_button(ctx, "Step 10")) {
+        ui_dbg_step_n(wb, 10U);
+    }
+    if (mu_button(ctx, paused ? "Continue" : "Pause") && wb->host.dbg) {
+        wb_lock(wb);
+        if (!wb->host.cpu->halted) {
+            wb->host.dbg->paused = !wb->host.dbg->paused;
+            if (wb->host.con) {
+                wb->host.con->cpu_paused = wb->host.dbg->paused;
+            }
+        }
+        wb_unlock(wb);
+    }
+
+    /* Snapshot 16 words around target + 16 backtrace frames under lock */
+    uint32_t pc_vma = 0U;
+    bool pc_odd = false;
+    uint32_t base_vma = 0U;
+    bool word_ok[16];
+    IvoryWord words[16];
+    bool has_bp[16];
+    IvorySymFrame frames[16];
+    size_t nframes = 0U;
+
+    wb_lock(wb);
+    pc_vma = (uint32_t)wb->host.cpu->pc.q.pointer;
+    pc_odd = ((IvoryDataType)wb->host.cpu->pc.q.data_type == DTP_ODD_PC);
+    if (wb->debug_follow_pc) {
+        base_vma = (pc_vma >= 4U) ? (pc_vma - 4U) : 0U;
+        wb->debug_disasm_addr = base_vma;
+    } else {
+        base_vma = wb->debug_disasm_addr;
+    }
+    for (uint32_t i = 0U; i < 16U; i++) {
+        uint32_t a = base_vma + i;
+        word_ok[i] = ivory_sym_peek_vma(api, wb->host.cpu, a, &words[i], NULL);
+        has_bp[i] = ui_dbg_has_breakpoint_locked(wb->host.dbg, a);
+    }
+    nframes = ivory_sym_backtrace(api, wb->host.cpu, frames, 16U);
+    wb_unlock(wb);
+
+    /* Scrollable disassembly panel */
+    mu_layout_row(ctx, 1, (int[]){ -1 }, 230);
+    mu_begin_panel(ctx, "dbg_disasm_panel");
+    for (uint32_t i = 0U; i < 16U; i++) {
+        uint32_t a = base_vma + i;
+        if (!word_ok[i]) {
+            mu_layout_row(ctx, 3, (int[]){ 42, 118, -1 }, rh_lbl);
+            mu_label(ctx, "");
+            char abuf[32];
+            snprintf(abuf, sizeof(abuf), "0x%08X", a);
+            mu_label(ctx, abuf);
+            mu_label(ctx, "<unmapped>");
+            continue;
+        }
+        IvoryDisasmLine dlines[2];
+        size_t nl = ivory_disasm_word(a, words[i], dlines);
+        for (size_t li = 0U; li < nl; li++) {
+            bool at_pc = (a == pc_vma) &&
+                         (dlines[li].is_fullword ? !pc_odd : (dlines[li].is_odd == pc_odd));
+            mu_push_id(ctx, &a, (int)sizeof(a));
+            int slot_tag = (int)li;
+            mu_push_id(ctx, &slot_tag, (int)sizeof(slot_tag));
+            mu_layout_row(ctx, 4, (int[]){ 46, 124, 184, -1 }, rh_inp);
+            if (li == 0U) {
+                if (mu_button(ctx, has_bp[i] ? "*BP" : "BP")) {
+                    ui_dbg_toggle_breakpoint(wb, a);
+                }
+            } else {
+                mu_label(ctx, "");
+            }
+            char abuf[36];
+            snprintf(abuf, sizeof(abuf), "%s%08X:%c",
+                     at_pc ? ">" : " ", a,
+                     dlines[li].is_fullword ? 'W' : (dlines[li].is_odd ? 'O' : 'E'));
+            mu_label(ctx, abuf);
+            mu_label(ctx, dlines[li].mnemonic);
+            char opbuf[160];
+            if (dlines[li].annotation[0] != '\0') {
+                snprintf(opbuf, sizeof(opbuf), "%.80s ; %.60s",
+                         dlines[li].operand, dlines[li].annotation);
+            } else {
+                snprintf(opbuf, sizeof(opbuf), "%.120s", dlines[li].operand);
+            }
+            mu_label(ctx, opbuf);
+            mu_pop_id(ctx);
+            mu_pop_id(ctx);
+        }
+    }
+    mu_end_panel(ctx);
+
+    /* Scrollable symbolic backtrace list */
+    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+    mu_label(ctx, "Symbolic Control-Stack Backtrace (click frame to jump):");
+    mu_layout_row(ctx, 1, (int[]){ -1 }, 135);
+    mu_begin_panel(ctx, "dbg_stack_panel");
+    for (size_t i = 0U; i < nframes; i++) {
+        const IvorySymFrame *fr = &frames[i];
+        int fid = (int)i;
+        mu_push_id(ctx, &fid, (int)sizeof(fid));
+        mu_layout_row(ctx, 4, (int[]){ 40, 110, 74, -1 }, rh_inp);
+        char idx_s[16], pc_s[32], arg_s[24], fn_s[128];
+        snprintf(idx_s, sizeof(idx_s), "#%u", fr->index);
+        snprintf(pc_s, sizeof(pc_s), "0x%08X:%c", fr->pc_vma, fr->pc_odd ? 'O' : 'E');
+        snprintf(arg_s, sizeof(arg_s), "args=%u", (unsigned)fr->arg_size);
+        if (fr->fn.found) {
+            snprintf(fn_s, sizeof(fn_s), "%.96s+0x%X", fr->fn.name, fr->fn.word_offset);
+        } else {
+            snprintf(fn_s, sizeof(fn_s), "<unknown> (FP=0x%08X)", fr->fp);
+        }
+        mu_label(ctx, idx_s);
+        if (mu_button(ctx, pc_s)) {
+            wb->debug_follow_pc = 0;
+            wb->debug_disasm_addr = fr->pc_vma;
+            snprintf(wb->buf_debug_disasm_addr, sizeof(wb->buf_debug_disasm_addr),
+                     "0x%08X", fr->pc_vma);
+        }
+        mu_label(ctx, arg_s);
+        mu_label(ctx, fn_s);
+        mu_pop_id(ctx);
+    }
+    mu_end_panel(ctx);
+}
+
+static void ui_draw_debug_tab_memory(UiWorkbench *wb, mu_Context *ctx,
+                                     int rh_lbl, int rh_inp, int rh_btn) {
+    if (!wb->host.cpu || !wb->host.mem || (wb->host.dbg && wb->host.dbg->powered_off)) {
+        mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+        mu_label(ctx, "Machine is powered off (Power On to inspect memory).");
+        return;
+    }
+
+    const IvoryCoreApi *api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+
+    mu_layout_row(ctx, 5, (int[]){ 96, 150, 56, 70, -1 }, rh_btn);
+    if (mu_button(ctx, wb->debug_mem_pma ? "Mode: PMA" : "Mode: VMA")) {
+        wb->debug_mem_pma = !wb->debug_mem_pma;
+    }
+    mu_textbox(ctx, wb->buf_debug_mem_addr, (int)sizeof(wb->buf_debug_mem_addr));
+    if (mu_button(ctx, "Go")) {
+        uint32_t addr = 0U;
+        if (parse_u32_auto(wb->buf_debug_mem_addr, &addr)) {
+            wb->debug_mem_addr = addr;
+        }
+    }
+    if (mu_button(ctx, "-16")) {
+        wb->debug_mem_addr = (wb->debug_mem_addr >= 16U) ? (wb->debug_mem_addr - 16U) : 0U;
+        snprintf(wb->buf_debug_mem_addr, sizeof(wb->buf_debug_mem_addr), "0x%08X", wb->debug_mem_addr);
+    }
+    if (mu_button(ctx, "+16")) {
+        wb->debug_mem_addr += 16U;
+        snprintf(wb->buf_debug_mem_addr, sizeof(wb->buf_debug_mem_addr), "0x%08X", wb->debug_mem_addr);
+    }
+
+    bool ok[16];
+    IvoryWord words[16];
+    char descs[16][128];
+    uint32_t base = wb->debug_mem_addr;
+
+    wb_lock(wb);
+    for (uint32_t i = 0U; i < 16U; i++) {
+        uint32_t a = base + i;
+        descs[i][0] = '\0';
+        if (wb->debug_mem_pma) {
+            ok[i] = (api && api->ivory_mem_peek_pma)
+                        ? api->ivory_mem_peek_pma(wb->host.mem, a, &words[i])
+                        : false;
+        } else {
+            ok[i] = ivory_sym_peek_vma(api, wb->host.cpu, a, &words[i], NULL);
+        }
+        if (ok[i]) {
+            ivory_sym_describe_word(api, wb->host.cpu, words[i], descs[i], sizeof(descs[i]));
+        }
+    }
+    wb_unlock(wb);
+
+    mu_layout_row(ctx, 1, (int[]){ -1 }, 390);
+    mu_begin_panel(ctx, "dbg_mem_panel");
+    mu_layout_row(ctx, 4, (int[]){ 102, 118, 128, -1 }, rh_lbl);
+    mu_label(ctx, wb->debug_mem_pma ? "PMA" : "VMA");
+    mu_label(ctx, "Raw 40-bit");
+    mu_label(ctx, "CDR / DTP");
+    mu_label(ctx, "Decoded");
+
+    for (uint32_t i = 0U; i < 16U; i++) {
+        uint32_t a = base + i;
+        char abuf[24], rbuf[32], tbuf[48];
+        snprintf(abuf, sizeof(abuf), "0x%08X", a);
+        mu_layout_row(ctx, 4, (int[]){ 102, 118, 128, -1 }, rh_inp);
+        mu_label(ctx, abuf);
+        if (!ok[i]) {
+            mu_label(ctx, "<unmapped>");
+            mu_label(ctx, "");
+            mu_label(ctx, "");
+            continue;
+        }
+        snprintf(rbuf, sizeof(rbuf), "0x%010" PRIX64, words[i].raw & IVORY_WORD_MASK);
+        snprintf(tbuf, sizeof(tbuf), "c=%u 0o%02o",
+                 (unsigned)words[i].q.cdr_code, (unsigned)words[i].q.data_type);
+        mu_label(ctx, rbuf);
+        mu_label(ctx, tbuf);
+        mu_label(ctx, descs[i]);
+    }
+    mu_end_panel(ctx);
+}
+
 static void ui_draw_debug_window(UiWorkbench *wb) {
     if (!wb->win_debug) {
         return;
@@ -2706,10 +3116,42 @@ static void ui_draw_debug_window(UiWorkbench *wb) {
     const int rh_lbl = wb->large_font ? 25 : 22;
     const int rh_inp = wb->large_font ? 28 : 25;
     const int rh_btn = wb->large_font ? 31 : 27;
-    const mu_Rect def_rect = mu_rect(108, 68, 700, 540);
+    const mu_Rect def_rect = mu_rect(108, 68, 720, 560);
     ui_prepare_window_open(wb, &wb->reopen_debug, "Debug & Snapshots", def_rect);
 
     if (mu_begin_window(ctx, "Debug & Snapshots", def_rect)) {
+        /* Tab strip matching Machine Setup convention */
+        mu_layout_row(ctx, 4, (int[]){ 175, 165, 185, -1 }, rh_btn);
+        if (mu_button(ctx, (wb->debug_tab == 0) ? "[Overview & Controls]" : "Overview & Controls")) {
+            wb->debug_tab = 0;
+        }
+        if (mu_button(ctx, (wb->debug_tab == 1) ? "[Registers & State]" : "Registers & State")) {
+            wb->debug_tab = 1;
+        }
+        if (mu_button(ctx, (wb->debug_tab == 2) ? "[Disassembly & Stack]" : "Disassembly & Stack")) {
+            wb->debug_tab = 2;
+        }
+        if (mu_button(ctx, (wb->debug_tab == 3) ? "[Memory]" : "Memory")) {
+            wb->debug_tab = 3;
+        }
+
+        if (wb->debug_tab == 1) {
+            ui_draw_debug_tab_registers(wb, ctx, rh_lbl);
+            mu_end_window(ctx);
+            return;
+        }
+        if (wb->debug_tab == 2) {
+            ui_draw_debug_tab_disasm(wb, ctx, rh_lbl, rh_inp, rh_btn);
+            mu_end_window(ctx);
+            return;
+        }
+        if (wb->debug_tab == 3) {
+            ui_draw_debug_tab_memory(wb, ctx, rh_lbl, rh_inp, rh_btn);
+            mu_end_window(ctx);
+            return;
+        }
+
+        /* Tab 0: Overview & Controls (existing layout) */
         /* 1. Live CPU Readout */
         if (wb->host.cpu && wb->host.board) {
             uint32_t pc = 0U, sp = 0U, fp = 0U, lp = 0U, leds = 0U;
@@ -3564,6 +4006,10 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
     wb->video_fps = 15;
     snprintf(wb->buf_video_fps, sizeof(wb->buf_video_fps), "15");
     wb->chk_attach_t0 = 1;
+    wb->debug_follow_pc = 1;
+    wb->debug_mem_addr = UINT32_C(0xF8007162);
+    snprintf(wb->buf_debug_disasm_addr, sizeof(wb->buf_debug_disasm_addr), "0xF8007162");
+    snprintf(wb->buf_debug_mem_addr, sizeof(wb->buf_debug_mem_addr), "0xF8007162");
 
     mu_init(&wb->mu);
     wb->mu.text_width = ui_text_width;
@@ -3679,6 +4125,7 @@ void ui_workbench_get_state_for_test(const UiWorkbench *wb,
     out->media_manager_open = wb->win_media_manager;
     out->net_serial_open = wb->win_net_serial;
     out->debug_open = wb->win_debug;
+    out->debug_tab = wb->debug_tab;
     out->video_rec_open = wb->win_video_rec;
     out->repl_open = wb->win_repl;
     out->want_text_input = wb->last_want_text_input;
@@ -3687,4 +4134,16 @@ void ui_workbench_get_state_for_test(const UiWorkbench *wb,
     out->last_out_w = wb->last_out_w;
     out->last_out_h = wb->last_out_h;
     out->last_is_fullscreen = wb->last_is_fullscreen;
+}
+
+void ui_workbench_open_debug_tab(UiWorkbench *wb, int tab) {
+    if (!wb) {
+        return;
+    }
+    if (tab < 0 || tab > 3) {
+        tab = 0;
+    }
+    wb->debug_tab = tab;
+    wb->win_debug = true;
+    wb->reopen_debug = true;
 }
