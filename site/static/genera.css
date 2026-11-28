@@ -12,6 +12,7 @@
  */
 
 :root {
+  color-scheme: light dark;
   --bg: #f6f6f0;
   --surface: #ffffff;
   --surface-alt: #efefe7;
@@ -31,13 +32,30 @@
   --callout-imp-bg: #f7f2fb;
   --callout-warn-bg: #fbf7eb;
   --callout-caut-bg: #fbf0f0;
+  --status-done-bg: #e4f3e8;
+  --status-done-ink: #0c4d1e;
+  --status-done-border: #1e6e34;
+  --status-partial-bg: #fbf3d9;
+  --status-partial-ink: #6a4200;
+  --status-partial-border: #9a6500;
+  --status-wip-bg: #e5effc;
+  --status-wip-ink: #0b3c7a;
+  --status-wip-border: #1d5ca8;
+  --status-todo-bg: #efefe7;
+  --status-todo-ink: #4b4b45;
+  --status-todo-border: #78786e;
   --font-serif: "Charter", "Bitstream Charter", "Iowan Old Style", "Georgia", "Times New Roman", serif;
   --font-mono: "Berkeley Mono", "IBM Plex Mono", "JetBrains Mono", "DejaVu Sans Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
   --wholine-h: 28px;
 }
 
+html[data-theme="bow"] {
+  color-scheme: light;
+}
+
 html[data-theme="wob"] {
+  color-scheme: dark;
   --bg: #0d0f12;
   --surface: #14171c;
   --surface-alt: #1b2028;
@@ -57,6 +75,55 @@ html[data-theme="wob"] {
   --callout-imp-bg: #1f1728;
   --callout-warn-bg: #262012;
   --callout-caut-bg: #281517;
+  --status-done-bg: #12291a;
+  --status-done-ink: #8ce09d;
+  --status-done-border: #4ea864;
+  --status-partial-bg: #2b2210;
+  --status-partial-ink: #f3c96b;
+  --status-partial-border: #c5952f;
+  --status-wip-bg: #142338;
+  --status-wip-ink: #8cc2ff;
+  --status-wip-border: #4d8fd6;
+  --status-todo-bg: #1d2129;
+  --status-todo-ink: #b2b7c0;
+  --status-todo-border: #68707d;
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="bow"]) {
+    color-scheme: dark;
+    --bg: #0d0f12;
+    --surface: #14171c;
+    --surface-alt: #1b2028;
+    --ink: #e8e8e0;
+    --ink-muted: #a2a6ae;
+    --border: #d6d6cc;
+    --border-soft: #484e58;
+    --shadow: #000000;
+    --link: #70a8ff;
+    --link-visited: #c89eff;
+    --link-hover-bg: rgba(112, 168, 255, 0.14);
+    --code-bg: #0f1217;
+    --code-border: #68707d;
+    --inv-bg: #e8e8e0;
+    --inv-ink: #0d0f12;
+    --callout-note-bg: #141c28;
+    --callout-imp-bg: #1f1728;
+    --callout-warn-bg: #262012;
+    --callout-caut-bg: #281517;
+    --status-done-bg: #12291a;
+    --status-done-ink: #8ce09d;
+    --status-done-border: #4ea864;
+    --status-partial-bg: #2b2210;
+    --status-partial-ink: #f3c96b;
+    --status-partial-border: #c5952f;
+    --status-wip-bg: #142338;
+    --status-wip-ink: #8cc2ff;
+    --status-wip-border: #4d8fd6;
+    --status-todo-bg: #1d2129;
+    --status-todo-ink: #b2b7c0;
+    --status-todo-border: #68707d;
+  }
 }
 
 *, *::before, *::after {
@@ -441,13 +508,19 @@ a:focus-visible {
 }
 
 .sidebar-list li {
-  margin: 0.22rem 0;
+  margin: 0.26rem 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.35rem;
 }
 
 .sidebar-list a {
   display: inline-block;
   padding: 0.08rem 0.25rem;
   line-height: 1.38;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .sidebar-list a.current {
@@ -457,8 +530,104 @@ a:focus-visible {
 }
 
 /* ========================================================================== *
- * Prose Typography, Code, Tables & Genera Callout Boxes                      *
+ * Roadmap & Sidebar Status Tokens ([DONE], [PARTIAL], [WIP], [TODO])         *
  * ========================================================================== */
+
+.status-token {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.67rem;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 0.08rem 0.32rem;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
+.status-done {
+  background: var(--status-done-bg);
+  color: var(--status-done-ink);
+  border-color: var(--status-done-border);
+}
+
+.status-partial {
+  background: var(--status-partial-bg);
+  color: var(--status-partial-ink);
+  border-color: var(--status-partial-border);
+}
+
+.status-wip {
+  background: var(--status-wip-bg);
+  color: var(--status-wip-ink);
+  border-color: var(--status-wip-border);
+}
+
+.status-todo {
+  background: var(--status-todo-bg);
+  color: var(--status-todo-ink);
+  border-color: var(--status-todo-border);
+}
+
+.pane-titlebar-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+/* ========================================================================== *
+ * Prose Typography, Lists, Math, Code, Tables & Genera Callout Boxes         *
+ * ========================================================================== */
+
+.doc-content ul,
+.doc-content ol {
+  margin: 0.55rem 0 0.95rem 0;
+  padding-left: 1.55rem;
+}
+
+.doc-content li {
+  margin: 0.28rem 0;
+}
+
+.doc-content li > ul,
+.doc-content li > ol {
+  margin-top: 0.28rem;
+  margin-bottom: 0.35rem;
+}
+
+.doc-content li > p {
+  margin: 0.3rem 0;
+}
+
+.doc-content li > p:first-child {
+  margin-top: 0;
+}
+
+.doc-content li > p:last-child {
+  margin-bottom: 0;
+}
+
+/* LaTeX / KaTeX math blocks & inline spans */
+.math-block {
+  margin: 1rem 0 1.15rem 0;
+  padding: 0.7rem 1rem;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-soft);
+  overflow-x: auto;
+  text-align: center;
+}
+
+.math-block .katex-display {
+  margin: 0;
+}
+
+.math-inline .katex {
+  font-size: 1.02em;
+}
 
 .doc-content h1,
 .doc-content h2,
@@ -530,7 +699,7 @@ a:focus-visible {
   width: 100%;
   border-collapse: collapse;
   margin: 1rem 0 1.25rem 0;
-  font-size: 0.9rem;
+  font-size: 0.86rem;
   display: block;
   overflow-x: auto;
 }
@@ -538,7 +707,7 @@ a:focus-visible {
 .doc-content th,
 .doc-content td {
   border: 1px solid var(--border);
-  padding: 0.42rem 0.6rem;
+  padding: 0.36rem 0.5rem;
   text-align: left;
   vertical-align: top;
 }
@@ -546,7 +715,7 @@ a:focus-visible {
 .doc-content th {
   background: var(--surface-alt);
   font-family: var(--font-mono);
-  font-size: 0.8rem;
+  font-size: 0.74rem;
   text-transform: uppercase;
   letter-spacing: 0.03em;
 }
@@ -624,6 +793,26 @@ html[data-theme="wob"] .codehilite .mh { color: #8cd896; }
 html[data-theme="wob"] .codehilite .nf,
 html[data-theme="wob"] .codehilite .nc { color: #d5a6ff; }
 html[data-theme="wob"] .codehilite .cp { color: #e8c77a; }
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="bow"]) .codehilite .c,
+  html:not([data-theme="bow"]) .codehilite .c1,
+  html:not([data-theme="bow"]) .codehilite .cm,
+  html:not([data-theme="bow"]) .codehilite .ch { color: #8c96a4; }
+  html:not([data-theme="bow"]) .codehilite .k,
+  html:not([data-theme="bow"]) .codehilite .kd,
+  html:not([data-theme="bow"]) .codehilite .kn,
+  html:not([data-theme="bow"]) .codehilite .kt { color: #82b4ff; }
+  html:not([data-theme="bow"]) .codehilite .s,
+  html:not([data-theme="bow"]) .codehilite .s1,
+  html:not([data-theme="bow"]) .codehilite .s2 { color: #f0b07a; }
+  html:not([data-theme="bow"]) .codehilite .m,
+  html:not([data-theme="bow"]) .codehilite .mi,
+  html:not([data-theme="bow"]) .codehilite .mh { color: #8cd896; }
+  html:not([data-theme="bow"]) .codehilite .nf,
+  html:not([data-theme="bow"]) .codehilite .nc { color: #d5a6ff; }
+  html:not([data-theme="bow"]) .codehilite .cp { color: #e8c77a; }
+}
 
 /* Mermaid diagrams */
 pre.mermaid {

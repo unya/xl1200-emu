@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT
  *
  * genera.js — Minimal interactive behavior for the Genera-styled static site:
- *   1. BOW (Black-on-White) / WOB (White-on-Black) polarity toggle persisted in localStorage.
+ *   1. BOW (Black-on-White) / WOB (White-on-Black) polarity toggle, defaulting
+ *      to OS prefers-color-scheme until explicitly overridden in localStorage.
  *   2. Live Genera Who-Line mouse documentation text on link/button hover.
  *   3. Instant client-side sidebar & docs-index filter.
  *   4. Screenshot click-to-zoom lightbox.
@@ -9,36 +10,60 @@
 (function () {
   "use strict";
 
+  var STORAGE_KEY = "ivory-xl1200-polarity";
   var html = document.documentElement;
   var toggleBtn = document.getElementById("polarity-toggle");
   var polarityTag = document.getElementById("wholine-polarity");
   var mouseDoc = document.getElementById("wholine-mouse");
   var defaultMouseDoc = mouseDoc ? mouseDoc.textContent : "";
+  var darkQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+  function getSavedTheme() {
+    try {
+      var saved = localStorage.getItem(STORAGE_KEY);
+      if (saved === "wob" || saved === "bow") return saved;
+    } catch (_) {}
+    return null;
+  }
+
+  function resolveEffectiveTheme() {
+    var saved = getSavedTheme();
+    if (saved) return saved;
+    if (darkQuery && darkQuery.matches) return "wob";
+    return "bow";
+  }
 
   function applyTheme(theme) {
+    html.setAttribute("data-theme", theme);
     if (theme === "wob") {
-      html.setAttribute("data-theme", "wob");
       if (toggleBtn) toggleBtn.textContent = "Polarity: WOB";
       if (polarityTag) polarityTag.textContent = "WOB";
     } else {
-      html.removeAttribute("data-theme");
       if (toggleBtn) toggleBtn.textContent = "Polarity: BOW";
       if (polarityTag) polarityTag.textContent = "BOW";
     }
   }
 
-  try {
-    var saved = localStorage.getItem("ivory-xl1200-polarity");
-    if (saved === "wob" || saved === "bow") {
-      applyTheme(saved);
+  applyTheme(resolveEffectiveTheme());
+
+  if (darkQuery) {
+    var onSystemChange = function (ev) {
+      if (!getSavedTheme()) {
+        applyTheme(ev.matches ? "wob" : "bow");
+      }
+    };
+    if (typeof darkQuery.addEventListener === "function") {
+      darkQuery.addEventListener("change", onSystemChange);
+    } else if (typeof darkQuery.addListener === "function") {
+      darkQuery.addListener(onSystemChange);
     }
-  } catch (_) {}
+  }
 
   if (toggleBtn) {
     toggleBtn.addEventListener("click", function () {
       var next = html.getAttribute("data-theme") === "wob" ? "bow" : "wob";
       applyTheme(next);
-      try { localStorage.setItem("ivory-xl1200-polarity", next); } catch (_) {}
+      try { localStorage.setItem(STORAGE_KEY, next); } catch (_) {}
     });
   }
 

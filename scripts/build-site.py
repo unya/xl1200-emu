@@ -3,26 +3,32 @@
 """
 build-site.py — Static documentation & project website generator for Ivory XL1200.
 
-Reads docs/**/*.md directly (without requiring frontmatter edits), rewrites
-relative Markdown links to relative HTML paths, renders GitHub alerts into
-Genera-framed callout boxes, highlights code via Pygments, preserves Mermaid
-blocks, copies shared screenshots from docs/assets/screenshots/, and emits a
-self-contained static site suitable for GitHub Pages or local HTTP preview.
+Reads docs/**/*.md directly (without requiring frontmatter edits), normalizes
+CommonMark-style lists (blank lines & 2-space nesting) for Python-Markdown,
+renders LaTeX math via KaTeX, highlights code via Pygments, preserves Mermaid
+blocks, annotates roadmap & plan documents with status tokens ([DONE], [PARTIAL],
+[WIP], [TODO]), rewrites relative links to relative HTML paths, copies shared
+screenshots, and emits a self-contained static site suitable for GitHub Pages
+or local HTTP preview.
 """
 
 from __future__ import annotations
 
 import argparse
 import html
-import os
 import posixpath
 import re
 import shutil
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import markdown
+from pygments import highlight as pygments_highlight
+from pygments.formatters import HtmlFormatter
+from pygments.lexers import get_lexer_by_name
+from pygments.util import ClassNotFound
 
 
 EXCLUDED_DOC_DIRS = {
@@ -35,18 +41,24 @@ ALERT_RE = re.compile(
     re.DOTALL,
 )
 
-MERMAID_CODE_RE = re.compile(
-    r'<pre><code class="language-mermaid">(.*?)</code></pre>',
-    re.DOTALL,
-)
-
-MERMAID_HILITE_RE = re.compile(
-    r'<div class="codehilite"><pre><span></span><code>(.*?)</code></pre></div>',
-    re.DOTALL,
-)
-
 HREF_RE = re.compile(r'(<a\b[^>]*\bhref=")([^"]+)(")', re.IGNORECASE)
 IMG_SRC_RE = re.compile(r'(<img\b[^>]*\bsrc=")([^"]+)(")', re.IGNORECASE)
+
+FENCE_OPEN_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+BQ_PREFIX_RE = re.compile(r"^((?:[ \t]*>[ \t]?)+)(.*)$")
+LIST_ITEM_RE = re.compile(r"^([ \t]*)(?:[-*+]|\d+\.)[ \t]+")
+HR_RE = re.compile(r"^[ \t]*(?:[-*_][ \t]*){3,}$")
+
+STATUS_INLINE_RE = re.compile(
+    r"(?:<code>)?\[(DONE|PARTIAL|WIP|TODO)\](?:</code>)?",
+)
+
+# Display math: $$ ... $$ (single-line or multi-line)
+DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
+# Inline math: $...$ (single line, no leading/trailing space inside delimiters)
+INLINE_MATH_RE = re.compile(r"(?<!\\)(?<!\$)\$(?!\$|\s)((?:\\\$|[^$\n])+?)(?<!\s)\$(?!\$)")
+# Inline code spans (`...` or ``...``)
+INLINE_CODE_RE = re.compile(r"(`+)(.+?)\1")
 
 
 @dataclass
@@ -57,8 +69,10 @@ class DocPage:
     section: str
     order: int
     raw_md: str
+    status: str = ""     # "", "done", "partial", "wip", "todo"
     rendered_html: str = ""
     has_mermaid: bool = False
+    has_math: bool = False
 
 
 START_HERE_ORDER = {
@@ -68,6 +82,45 @@ START_HERE_ORDER = {
     "KEYBOARD_REFERENCE.md": 40,
     "genera-8.3-cdrom-install.md": 50,
     "architecture.md": 60,
+}
+
+# Ordered to match docs/ROADMAP.md (completed first, then Tier 1 -> Tier 3)
+PLAN_ORDER = {
+    "cpu-acceleration-plan.md": 10,
+    "gui-scripting-windows-plan.md": 20,
+    "debugger-profiler-plan.md": 30,
+    "audio-plan.md": 40,
+    "networking-chaosnet-plan.md": 50,
+    "memory-expansion-plan.md": 60,
+    "vme-bus-plan.md": 70,
+    "genera-pv.md": 80,
+    "color-graphics-plan.md": 90,
+    "platforms-and-ci-plan.md": 100,
+    "genera-autoinstall-plan.md": 110,
+}
+
+# Explicit status overrides for plans where baseline capabilities already exist
+# (or matches docs/ROADMAP.md dashboard tokens)
+DOC_STATUS_OVERRIDES = {
+    "cpu-acceleration-plan.md": "done",
+    "gui-scripting-windows-plan.md": "done",
+    "avx512.md": "done",
+    "networking-chaosnet-plan.md": "partial",
+    "platforms-and-ci-plan.md": "partial",
+    "genera-autoinstall-plan.md": "partial",
+    "debugger-profiler-plan.md": "todo",
+    "audio-plan.md": "todo",
+    "memory-expansion-plan.md": "todo",
+    "vme-bus-plan.md": "todo",
+    "genera-pv.md": "todo",
+    "color-graphics-plan.md": "todo",
+}
+
+STATUS_META = {
+    "done": ("DONE", "Implemented and verified"),
+    "partial": ("PARTIAL", "Baseline implemented; planned extensions remain"),
+    "wip": ("WIP", "Implementation in progress"),
+    "todo": ("TODO", "Proposed design plan; not yet implemented"),
 }
 
 SECTION_ORDER = [
@@ -91,9 +144,35 @@ def classify_doc(rel_md: str) -> Tuple[str, int]:
         return ("Hardware Reference", order)
     if rel_md.startswith("history/"):
         return ("Archive & Legacy Notes", 10)
-    if rel_md.endswith("-plan.md") or rel_md == "genera-pv.md":
-        return ("Plans & Roadmap Specs", 10)
+    if rel_md in PLAN_ORDER or rel_md.endswith("-plan.md") or rel_md == "genera-pv.md":
+        return ("Plans & Roadmap Specs", PLAN_ORDER.get(rel_md, 200))
     return ("Architecture & Guides", 10)
+
+
+def detect_doc_status(rel_md: str, raw_md: str) -> str:
+    if rel_md in DOC_STATUS_OVERRIDES:
+        return DOC_STATUS_OVERRIDES[rel_md]
+    head = "\n".join(raw_md.splitlines()[:12])
+    m = re.search(r"Status\s*:\s*([^\n]+)", head, re.IGNORECASE)
+    if not m:
+        return ""
+    val = m.group(1).lower()
+    if any(k in val for k in ("implemented", "completed", "complete", "done")):
+        return "done"
+    if any(k in val for k in ("partial", "extends the working")):
+        return "partial"
+    if any(k in val for k in ("in progress", "wip", "active")):
+        return "wip"
+    if any(k in val for k in ("future", "proposed", "planned", "not yet", "optional")):
+        return "todo"
+    return ""
+
+
+def render_status_token(status: str) -> str:
+    if status not in STATUS_META:
+        return ""
+    label, hint = STATUS_META[status]
+    return f'<span class="status-token status-{status}" title="{html.escape(hint)}">{label}</span>'
 
 
 def extract_title(raw_md: str, fallback: str) -> str:
@@ -101,7 +180,6 @@ def extract_title(raw_md: str, fallback: str) -> str:
         s = line.strip()
         if s.startswith("# "):
             title = s[2:].strip()
-            # Strip inline markdown backticks for clean nav titles
             title = re.sub(r"`([^`]+)`", r"\1", title)
             return title
     return fallback
@@ -109,21 +187,245 @@ def extract_title(raw_md: str, fallback: str) -> str:
 
 def rel_url(from_html: str, to_path: str) -> str:
     from_dir = posixpath.dirname(from_html) or "."
-    rel = posixpath.relpath(to_path, from_dir)
-    return rel
+    return posixpath.relpath(to_path, from_dir)
 
 
-def preprocess_markdown(raw_md: str) -> Tuple[str, List[str]]:
-    """Extract ```mermaid blocks before Pygments touches them."""
+def _split_blockquote(line: str) -> Tuple[str, str]:
+    m = BQ_PREFIX_RE.match(line)
+    if m:
+        return m.group(1), m.group(2)
+    return "", line
+
+
+def normalize_markdown_lists(raw_md: str) -> str:
+    """
+    Bridge CommonMark/GFM list conventions to Python-Markdown:
+      1. Ensure a blank line precedes the start of a list when immediately
+         following a paragraph or non-list line (including inside blockquotes).
+      2. Re-indent 2-space / 3-space nested list items (and their continuation
+         lines) to 4-space multiples so Python-Markdown builds proper nested
+         <ul>/<ol> elements instead of merging items inline.
+    Fenced code blocks are tracked and left unmodified (except list-relative
+    indentation when a fence lives inside a normalized list item).
+    """
+    lines = raw_md.splitlines()
+    out: List[str] = []
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_indent_delta = 0
+
+    # Active list indent stack per blockquote depth: list of (orig_indent, norm_indent)
+    indent_stack: List[Tuple[int, int]] = []
+    active_bq = ""
+    prev_was_list_context = False
+
+    for line in lines:
+        bq, body = _split_blockquote(line)
+        bq_key = ">" * bq.count(">")
+
+        if in_fence:
+            fm = FENCE_OPEN_RE.match(body)
+            if fm and fm.group(2)[0] == fence_char and len(fm.group(2)) >= fence_len and fm.group(3).strip() == "":
+                in_fence = False
+                if fence_indent_delta > 0 and body.strip():
+                    body = (" " * fence_indent_delta) + body
+                fence_indent_delta = 0
+                out.append(bq + body)
+                continue
+            if fence_indent_delta > 0 and body:
+                body = (" " * fence_indent_delta) + body
+            out.append(bq + body)
+            continue
+
+        # Check for fenced code block start
+        fm = FENCE_OPEN_RE.match(body)
+        if fm:
+            in_fence = True
+            fence_char = fm.group(2)[0]
+            fence_len = len(fm.group(2))
+            fence_indent_delta = 0
+            raw_ind = len(fm.group(1).expandtabs(4))
+            if indent_stack and bq_key == active_bq and raw_ind > 0:
+                orig_top, norm_top = indent_stack[-1]
+                target_ind = norm_top + 4
+                if raw_ind < target_ind:
+                    fence_indent_delta = target_ind - raw_ind
+                    body = (" " * fence_indent_delta) + body
+            else:
+                indent_stack.clear()
+                prev_was_list_context = False
+            out.append(bq + body)
+            continue
+
+        # Switching blockquote depth resets list context
+        if bq_key != active_bq:
+            indent_stack.clear()
+            prev_was_list_context = False
+            active_bq = bq_key
+
+        stripped = body.strip()
+        if not stripped:
+            out.append(line)
+            continue
+
+        lm = LIST_ITEM_RE.match(body)
+        if lm and not HR_RE.match(body):
+            raw_ind = len(lm.group(1).expandtabs(4))
+            content_after_indent = body[len(lm.group(1)):]
+
+            # If starting a list (top-level or nested) or next item directly after a non-blank non-list line, insert blank separator
+            if out:
+                prev_bq, prev_body = _split_blockquote(out[-1])
+                prev_bq_key = ">" * prev_bq.count(">")
+                prev_s = prev_body.strip()
+                if (
+                    prev_bq_key == bq_key
+                    and prev_s
+                    and not LIST_ITEM_RE.match(prev_body)
+                    and not prev_s.startswith("#")
+                    and not prev_s.startswith("|")
+                    and not HR_RE.match(prev_body)
+                ):
+                    out.append(bq.rstrip() if bq else "")
+
+            # Compute normalized 4-space nesting level
+            dedented = False
+            while indent_stack and raw_ind < indent_stack[-1][0]:
+                indent_stack.pop()
+                dedented = True
+            if not indent_stack:
+                norm_ind = 0
+                indent_stack.append((raw_ind, norm_ind))
+            elif raw_ind == indent_stack[-1][0]:
+                norm_ind = indent_stack[-1][1]
+            else:
+                # Deeper than top of stack -> nest one level (+4 spaces)
+                norm_ind = indent_stack[-1][1] + 4
+                indent_stack.append((raw_ind, norm_ind))
+
+            if dedented and out and out[-1].strip():
+                out.append(bq.rstrip() if bq else "")
+
+            out.append(bq + (" " * norm_ind) + content_after_indent)
+            prev_was_list_context = True
+            continue
+
+        # Non-list, non-blank line
+        raw_ind = len(body) - len(body.lstrip(" \t"))
+        raw_ind_exp = len(body[:raw_ind].expandtabs(4))
+
+        if indent_stack and prev_was_list_context and raw_ind_exp > indent_stack[0][0]:
+            # Indented continuation line inside current list item
+            while len(indent_stack) > 1 and raw_ind_exp <= indent_stack[-1][0]:
+                indent_stack.pop()
+            orig_top, norm_top = indent_stack[-1]
+            extra = max(0, raw_ind_exp - (orig_top + 2))
+            norm_cont = norm_top + 4 + extra
+            out.append(bq + (" " * norm_cont) + body.lstrip(" \t"))
+        else:
+            indent_stack.clear()
+            prev_was_list_context = False
+            out.append(line)
+
+    return "\n".join(out) + ("\n" if raw_md.endswith("\n") else "")
+
+
+def render_fenced_code_html(lang: str, raw_code: str) -> str:
+    """Highlight an indented fenced code block via Pygments (matching codehilite)."""
+    code = textwrap.dedent(raw_code).strip("\n") + "\n"
+    lang_clean = lang.strip().lower()
+    if lang_clean and lang_clean not in ("text", "plain", "txt", "none"):
+        try:
+            lexer = get_lexer_by_name(lang_clean, stripall=False)
+            formatter = HtmlFormatter(cssclass="codehilite")
+            return pygments_highlight(code, lexer, formatter).strip()
+        except ClassNotFound:
+            pass
+    return f'<div class="codehilite"><pre><span></span><code>{html.escape(code)}</code></pre></div>'
+
+
+def preprocess_markdown(raw_md: str) -> Tuple[str, List[str], List[str], List[str], List[str]]:
+    """
+    1. Normalize CommonMark lists for Python-Markdown.
+    2. Extract ```mermaid blocks before Pygments touches them.
+    3. Pre-render indented fenced code blocks (inside list items, which
+       Python-Markdown's built-in fenced_code extension does not parse) and
+       temporarily mask top-level fenced code blocks & inline code spans.
+    4. Extract LaTeX display ($$...$$) and inline ($...$) math, then restore
+       masked top-level code.
+    """
+    text = normalize_markdown_lists(raw_md)
+
     mermaids: List[str] = []
+    indented_fences: List[str] = []
+    fences: List[str] = []
+    inline_codes: List[str] = []
+    block_maths: List[str] = []
+    inline_maths: List[str] = []
 
-    def _stash(match: re.Match[str]) -> str:
-        idx = len(mermaids)
-        mermaids.append(match.group(1).strip())
-        return f"\n\nIVORY_MERMAID_PLACEHOLDER_{idx}\n\n"
+    def _stash_fence(m: re.Match[str]) -> str:
+        indent = m.group(1)
+        lang = (m.group(2) or "").strip()
+        body = m.group(3)
+        if lang.lower() == "mermaid":
+            idx = len(mermaids)
+            mermaids.append(textwrap.dedent(body).strip())
+            return f"\n\n{indent}IVORY_MERMAID_PLACEHOLDER_{idx}\n\n"
+        if len(indent) > 0:
+            idx = len(indented_fences)
+            indented_fences.append(render_fenced_code_html(lang, body))
+            return f"\n\n{indent}IVORY_HTML_FENCE_{idx}\n\n"
+        idx = len(fences)
+        fences.append(m.group(0))
+        return f"IVORY_CODE_FENCE_MASK_{idx}"
 
-    cleaned = re.sub(r"```mermaid\s*\n(.*?)```", _stash, raw_md, flags=re.DOTALL)
-    return cleaned, mermaids
+    text = re.sub(
+        r"^([ \t]*)```([^\n]*)\n(.*?)^[ \t]*```[ \t]*$",
+        _stash_fence,
+        text,
+        flags=re.DOTALL | re.MULTILINE,
+    )
+
+    # Temporarily mask inline code spans (`...`) so $ inside code is never treated as math
+    def _mask_inline_code(m: re.Match[str]) -> str:
+        idx = len(inline_codes)
+        inline_codes.append(m.group(0))
+        return f"IVORY_INLINE_CODE_MASK_{idx}"
+
+    text = INLINE_CODE_RE.sub(_mask_inline_code, text)
+
+    # Extract display math $$...$$
+    def _stash_display_math(m: re.Match[str]) -> str:
+        idx = len(block_maths)
+        block_maths.append(m.group(1).strip())
+        return f"\n\nIVORY_MATH_BLOCK_{idx}\n\n"
+
+    text = DISPLAY_MATH_RE.sub(_stash_display_math, text)
+
+    # Extract inline math $...$
+    def _stash_inline_math(m: re.Match[str]) -> str:
+        idx = len(inline_maths)
+        inline_maths.append(m.group(1).strip())
+        return f"IVORY_MATH_INLINE_{idx}"
+
+    text = INLINE_MATH_RE.sub(_stash_inline_math, text)
+
+    # Restore masked inline code & top-level fenced code blocks
+    for idx in range(len(inline_codes) - 1, -1, -1):
+        text = text.replace(f"IVORY_INLINE_CODE_MASK_{idx}", inline_codes[idx])
+    for idx in range(len(fences) - 1, -1, -1):
+        text = text.replace(f"IVORY_CODE_FENCE_MASK_{idx}", fences[idx])
+
+    return text, mermaids, indented_fences, block_maths, inline_maths
+
+
+def restore_indented_fences(rendered: str, indented_fences: List[str]) -> str:
+    for idx, block in enumerate(indented_fences):
+        rendered = rendered.replace(f"<p>IVORY_HTML_FENCE_{idx}</p>", block)
+        rendered = rendered.replace(f"IVORY_HTML_FENCE_{idx}", block)
+    return rendered
 
 
 def restore_mermaids(rendered: str, mermaids: List[str]) -> str:
@@ -132,6 +434,26 @@ def restore_mermaids(rendered: str, mermaids: List[str]) -> str:
         rendered = rendered.replace(f"<p>IVORY_MERMAID_PLACEHOLDER_{idx}</p>", block)
         rendered = rendered.replace(f"IVORY_MERMAID_PLACEHOLDER_{idx}", block)
     return rendered
+
+
+def restore_math(rendered: str, block_maths: List[str], inline_maths: List[str]) -> str:
+    for idx, tex in enumerate(block_maths):
+        esc = html.escape(tex, quote=True)
+        block = f'<div class="math-block" data-tex="{esc}">$${html.escape(tex)}$$</div>'
+        rendered = rendered.replace(f"<p>IVORY_MATH_BLOCK_{idx}</p>", block)
+        rendered = rendered.replace(f"IVORY_MATH_BLOCK_{idx}", block)
+    for idx, tex in enumerate(inline_maths):
+        esc = html.escape(tex, quote=True)
+        span = f'<span class="math-inline" data-tex="{esc}">\\({html.escape(tex)}\\)</span>'
+        rendered = rendered.replace(f"IVORY_MATH_INLINE_{idx}", span)
+    return rendered
+
+
+def convert_status_tokens(rendered: str) -> str:
+    """Convert inline [DONE], [PARTIAL], [WIP], [TODO] markers into styled status tokens."""
+    def _sub(m: re.Match[str]) -> str:
+        return render_status_token(m.group(1).lower())
+    return STATUS_INLINE_RE.sub(_sub, rendered)
 
 
 def convert_github_alerts(rendered: str) -> str:
@@ -173,7 +495,6 @@ def rewrite_links(
 
         resolved_repo = posixpath.normpath(posixpath.join(src_md_dir, path_part))
 
-        # Directory link like "./" or "../" -> docs index or README.md inside it
         if path_part.endswith("/") or (repo_root / resolved_repo).is_dir():
             cand_readme = posixpath.join(resolved_repo, "README.md")
             if cand_readme in md_to_html:
@@ -181,16 +502,13 @@ def rewrite_links(
             if resolved_repo == "docs":
                 return f"{prefix}{rel_url(page.rel_html, 'docs/index.html')}{anchor}{suffix}"
 
-        # Direct Markdown doc link
         if resolved_repo in md_to_html:
             return f"{prefix}{rel_url(page.rel_html, md_to_html[resolved_repo])}{anchor}{suffix}"
 
-        # Local HTML asset under docs/ (e.g. docs/keyboard-reference.html)
         if resolved_repo.startswith("docs/") and resolved_repo.endswith(".html"):
             if (repo_root / resolved_repo).is_file():
                 return f"{prefix}{rel_url(page.rel_html, resolved_repo)}{anchor}{suffix}"
 
-        # Repo source file link (emu/, scripts/, AGENTS.md, LICENSE, etc.)
         if repo_url:
             clean_repo = resolved_repo.lstrip("./")
             base = repo_url.rstrip("/")
@@ -213,6 +531,17 @@ def rewrite_links(
     return rendered
 
 
+THEME_INIT_SCRIPT = (
+    "<script>"
+    "(function(){try{"
+    "var s=localStorage.getItem('ivory-xl1200-polarity');"
+    "var t=(s==='wob'||s==='bow')?s:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'wob':'bow');"
+    "document.documentElement.setAttribute('data-theme',t);"
+    "}catch(_){}})();"
+    "</script>"
+)
+
+
 def render_shell(
     *,
     page_title: str,
@@ -221,6 +550,7 @@ def render_shell(
     body_html: str,
     repo_url: str,
     has_mermaid: bool = False,
+    has_math: bool = False,
 ) -> str:
     css_href = rel_url(current_html, "assets/genera.css")
     js_href = rel_url(current_html, "assets/genera.js")
@@ -236,11 +566,28 @@ def render_shell(
     if repo_url:
         gh_link = f'<a href="{html.escape(repo_url)}" target="_blank" rel="noopener">GitHub</a>'
 
+    katex_css = ""
+    katex_js = ""
+    if has_math:
+        katex_css = (
+            '\n  <link rel="stylesheet" '
+            'href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">'
+        )
+        katex_js = (
+            '\n  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>'
+            "\n  <script>(function(){if(!window.katex)return;"
+            "document.querySelectorAll('.math-block[data-tex]').forEach(function(el){"
+            "katex.render(el.getAttribute('data-tex'),el,{displayMode:true,throwOnError:false});});"
+            "document.querySelectorAll('.math-inline[data-tex]').forEach(function(el){"
+            "katex.render(el.getAttribute('data-tex'),el,{displayMode:false,throwOnError:false});});"
+            "})();</script>"
+        )
+
     mermaid_tag = ""
     if has_mermaid:
         mermaid_tag = (
-            '<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>\n'
-            "<script>if(window.mermaid){mermaid.initialize({startOnLoad:true,"
+            '\n  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>'
+            "\n  <script>if(window.mermaid){mermaid.initialize({startOnLoad:true,"
             "theme:document.documentElement.getAttribute('data-theme')==='wob'?'dark':'neutral'});}</script>"
         )
 
@@ -250,7 +597,8 @@ def render_shell(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(page_title)} — Ivory XL1200 Emulator</title>
-  <link rel="stylesheet" href="{css_href}">
+  {THEME_INIT_SCRIPT}
+  <link rel="stylesheet" href="{css_href}">{katex_css}
 </head>
 <body>
   <header class="genera-topbar">
@@ -267,7 +615,7 @@ def render_shell(
         <a href="{hist_href}"{nav_cls("history")}>History</a>
         <a href="{road_href}"{nav_cls("roadmap")}>Roadmap</a>
         {gh_link}
-        <button id="polarity-toggle" class="genera-btn" type="button" data-hint="Toggle Black-on-White / White-on-Black display polarity">Polarity: BOW</button>
+        <button id="polarity-toggle" class="genera-btn" type="button" data-hint="Toggle Black-on-White / White-on-Black display polarity (defaults to system preference)">Polarity: BOW</button>
       </nav>
     </div>
   </header>
@@ -291,8 +639,7 @@ def render_shell(
     </div>
   </div>
 
-  <script src="{js_href}"></script>
-  {mermaid_tag}
+  <script src="{js_href}"></script>{katex_js}{mermaid_tag}
 </body>
 </html>
 """
@@ -305,7 +652,7 @@ def render_sidebar(pages: List[DocPage], current_html: str) -> str:
 
     chunks = [
         '<aside class="docs-sidebar" aria-label="Documentation Navigation">',
-        '<input id="doc-filter" class="sidebar-filter" type="search" placeholder="Filter docs..." aria-label="Filter documentation">',
+        '<input id="doc-filter" class="sidebar-filter" type="search" placeholder="Filter docs or status..." aria-label="Filter documentation">',
     ]
     index_href = rel_url(current_html, "docs/index.html")
     idx_cls = ' class="current"' if current_html == "docs/index.html" else ""
@@ -326,9 +673,12 @@ def render_sidebar(pages: List[DocPage], current_html: str) -> str:
         for p in sec_pages:
             href = rel_url(current_html, p.rel_html)
             cls = ' class="current"' if p.rel_html == current_html else ""
+            badge = render_status_token(p.status)
+            status_word = STATUS_META[p.status][0] if p.status in STATUS_META else ""
+            filter_text = html.escape(f"{p.title} {p.rel_md} {status_word}".strip())
             chunks.append(
-                f'<li data-filter-item data-filter-text="{html.escape(p.title + " " + p.rel_md)}">'
-                f'<a href="{href}"{cls}>{html.escape(p.title)}</a></li>'
+                f'<li data-filter-item data-filter-text="{filter_text}">'
+                f'<a href="{href}"{cls}>{html.escape(p.title)}</a>{badge}</li>'
             )
         chunks.append("</ul></div>")
     chunks.append("</aside>")
@@ -345,9 +695,10 @@ def build_home_html(pages: List[DocPage], repo_url: str) -> str:
         items = by_section.get(sec, [])
         if not items:
             continue
+        limit = 12 if sec == "Plans & Roadmap Specs" else 8
         lis = "".join(
-            f'<li><a href="{p.rel_html}">{html.escape(p.title)}</a></li>'
-            for p in items[:8]
+            f'<li><a href="{p.rel_html}">{html.escape(p.title)}</a> {render_status_token(p.status)}</li>'
+            for p in items[:limit]
         )
         doc_groups_html.append(
             f'<div class="doc-group-box"><h3>{html.escape(sec)}</h3><ul>{lis}</ul></div>'
@@ -511,6 +862,7 @@ def build_home_html(pages: List[DocPage], repo_url: str) -> str:
         body_html=body,
         repo_url=repo_url,
         has_mermaid=False,
+        has_math=False,
     )
 
 
@@ -524,18 +876,24 @@ def build_docs_index_html(pages: List[DocPage], repo_url: str) -> str:
         sec_pages = by_section.get(sec, [])
         if not sec_pages:
             continue
+        has_any_status = any(p.status for p in sec_pages)
         rows = []
         for p in sec_pages:
             href = rel_url("docs/index.html", p.rel_html)
+            badge = render_status_token(p.status)
+            status_word = STATUS_META[p.status][0] if p.status in STATUS_META else ""
+            status_td = f"<td>{badge}</td>" if has_any_status else ""
             rows.append(
-                f'<tr data-filter-item data-filter-text="{html.escape(p.title + " " + p.rel_md + " " + sec)}">'
+                f'<tr data-filter-item data-filter-text="{html.escape(p.title + " " + p.rel_md + " " + sec + " " + status_word)}">'
                 f'<td><a href="{href}">{html.escape(p.title)}</a></td>'
+                f"{status_td}"
                 f'<td><code>docs/{html.escape(p.rel_md)}</code></td>'
                 f"</tr>"
             )
+        status_th = "<th>Status</th>" if has_any_status else ""
         sections_html.append(
             f"<h2>{html.escape(sec)}</h2>"
-            "<table><thead><tr><th>Document</th><th>Source File</th></tr></thead>"
+            f"<table><thead><tr><th>Document</th>{status_th}<th>Source File</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table>"
         )
 
@@ -553,7 +911,7 @@ def build_docs_index_html(pages: List[DocPage], repo_url: str) -> str:
         <p>
           Every Markdown file under <code>docs/</code> is rendered directly into this static site by
           <code>scripts/build-site.py</code>. Use the filter box in the left sidebar to narrow by
-          title or file path.
+          title, file path, or status token (<code>DONE</code>, <code>PARTIAL</code>, <code>TODO</code>).
         </p>
         {''.join(sections_html)}
       </div>
@@ -567,6 +925,7 @@ def build_docs_index_html(pages: List[DocPage], repo_url: str) -> str:
         body_html=body,
         repo_url=repo_url,
         has_mermaid=False,
+        has_math=False,
     )
 
 
@@ -600,12 +959,19 @@ def build_doc_page_html(
         src_url = f"{repo_url.rstrip('/')}/blob/main/docs/{page.rel_md}"
         src_meta = f'<a href="{html.escape(src_url)}" target="_blank" rel="noopener">docs/{html.escape(page.rel_md)}</a>'
 
+    titlebar_badge = render_status_token(page.status)
+    titlebar_left = (
+        f'<span class="pane-titlebar-left"><span>{html.escape(page.section)}</span>{titlebar_badge}</span>'
+        if titlebar_badge
+        else f"<span>{html.escape(page.section)}</span>"
+    )
+
     body = f"""
   <div class="docs-shell">
     {sidebar}
     <article class="pane">
       <div class="pane-titlebar">
-        <span>{html.escape(page.section)}</span>
+        {titlebar_left}
         <span class="pane-titlebar-meta">{src_meta}</span>
       </div>
       <div class="pane-body doc-content">
@@ -625,6 +991,7 @@ def build_doc_page_html(
         body_html=body,
         repo_url=repo_url,
         has_mermaid=page.has_mermaid,
+        has_math=page.has_math,
     )
 
 
@@ -639,7 +1006,18 @@ def collect_docs(docs_dir: Path) -> List[DocPage]:
         raw_md = md_path.read_text(encoding="utf-8")
         section, order = classify_doc(rel_md)
         title = extract_title(raw_md, md_path.stem)
-        pages.append(DocPage(rel_md=rel_md, rel_html=rel_html, title=title, section=section, order=order, raw_md=raw_md))
+        status = detect_doc_status(rel_md, raw_md)
+        pages.append(
+            DocPage(
+                rel_md=rel_md,
+                rel_html=rel_html,
+                title=title,
+                section=section,
+                order=order,
+                raw_md=raw_md,
+                status=status,
+            )
+        )
 
     sec_rank = {name: i for i, name in enumerate(SECTION_ORDER)}
     pages.sort(key=lambda p: (sec_rank.get(p.section, 99), p.order, p.rel_md.lower()))
@@ -700,12 +1078,16 @@ def main() -> None:
     }
 
     for p in pages:
-        cleaned, mermaids = preprocess_markdown(p.raw_md)
+        cleaned, mermaids, indented_fences, block_maths, inline_maths = preprocess_markdown(p.raw_md)
         p.has_mermaid = len(mermaids) > 0
+        p.has_math = (len(block_maths) + len(inline_maths)) > 0
         md = markdown.Markdown(extensions=md_ext, extension_configs=md_ext_cfg)
         rendered = md.convert(cleaned)
         rendered = restore_mermaids(rendered, mermaids)
+        rendered = restore_indented_fences(rendered, indented_fences)
+        rendered = restore_math(rendered, block_maths, inline_maths)
         rendered = convert_github_alerts(rendered)
+        rendered = convert_status_tokens(rendered)
         rendered = rewrite_links(rendered, p, md_to_html, repo_root, args.repo_url)
         p.rendered_html = rendered
 
@@ -725,7 +1107,12 @@ def main() -> None:
 
     # Disable Jekyll on GitHub Pages
     (out_dir / ".nojekyll").write_text("", encoding="utf-8")
-    print(f"Built static site into {out_dir} ({len(pages)} doc pages + index + docs/index)")
+    math_pages = sum(1 for p in pages if p.has_math)
+    status_pages = sum(1 for p in pages if p.status)
+    print(
+        f"Built static site into {out_dir} "
+        f"({len(pages)} doc pages + index + docs/index; {math_pages} math pages, {status_pages} status-tagged pages)"
+    )
 
 
 if __name__ == "__main__":
