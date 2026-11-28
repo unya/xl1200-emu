@@ -1,0 +1,29 @@
+---
+trigger: model_decision
+description: "Use when modifying the Hugo static website (site/), public documentation (README.md, docs/HISTORY.md, docs/ROADMAP.md), component datasheets archive (scripts/assets.tsv, scripts/fetch-assets.sh), GitHub Pages CI, or Nix release packaging (flake.nix, scripts/build.sh)."
+---
+
+# Documentation, Pure Hugo Static Site & Nix Packaging Invariants
+
+## 1. Pure Hugo Architecture (`site/`)
+- **Zero page data or inline HTML in scripts**: Do not write custom static-site generators or embed HTML/copy in Python/shell scripts. Keep prose in `site/content/`, structured metadata in `site/data/*.toml`, and templates/Goldmark render hooks in `site/layouts/`.
+- **Frontmatter-free `docs/`**: Never add YAML/TOML frontmatter to `docs/**/*.md`; Hugo mounts `../docs`, `../docs/assets/screenshots`, `../docs/keyboard-reference.html`, and `../scripts/assets.tsv` directly via `site/hugo.toml` `[[module.mounts]]`.
+- **Hugo `0.165.0+` gotchas**:
+  - **Portable relative URLs on Project Pages**: Never combine a subpath `baseURL` (e.g., `/xl1200-emu/`) with `relativeURLs = true` (Hugo emits broken `../../xl1200-emu/...` paths). Keep `baseURL = "/"` with `relativeURLs = true` and store the canonical URL in `params.siteUrl`.
+  - **Clean working copy**: Always invoke Hugo with `--noBuildLock` (and `--renderToMemory` for `hugo server`), and keep `/site/public/`, `/site/resources/`, and `/site/.hugo_build.lock` in `.gitignore`.
+  - **Zero-warning modern Hugo config**: Use `locale`, `hugo.Data`, and `module.mounts.files` (not deprecated `languageCode`, `.Site.Data`, or `excludeFiles`). Keep `markup.goldmark.renderer.unsafe = true` so inline `<br>` tags inside Markdown tables render cleanly.
+  - **Template pitfalls**: Never write `*/` (such as `docs/**/*.md`) inside Go template `/* ... */` comments. In `baseof.html`, force Goldmark evaluation (`{{- $noop := .WordCount -}}`) before `<head>` checks `.Store.Get "hasMath"` / `.Store.Get "hasMermaid"` so conditional KaTeX CSS loads cleanly.
+
+## 2. Public Docs Style, Roadmap Tokens & Site UX
+- **Deslopify public prose**: Keep `README.md`, `docs/HISTORY.md`, and `site/content/` direct, concrete, and technical — avoid AI filler/buzzwords (`delve`, `tapestry`, `testament`, `seamless`, `cutting-edge`, `game-changer`, `robust`, `leverage`, etc.).
+- **Roadmap status tokens**: Mark plan documents with `[DONE]`, `[PARTIAL]`, `[WIP]`, or `[TODO]` in `docs/ROADMAP.md` and `site/data/docs_catalog.toml` so sidebar badges, plan titlebars, and roadmap tables stay synchronized.
+- **Genera visual defaults**: Default polarity to OS `prefers-color-scheme` (`BOW` light / `WOB` dark) via synchronous `<head>` init + CSS `@media (prefers-color-scheme: dark)` fallback until toggled; keep classic blue underlined links (`#0000ee`) with 1px Genera presentation hover outlines and live bottom Who-Line updates.
+
+## 3. Third-Party Reference & Component Datasheet Archive
+- **Never commit vendor PDFs**: Symbolics manuals (`I_Machine/`, `bitsavers/`) and off-the-shelf IC datasheets (`datasheets/`) are git-ignored local archives pinned by SHA-256 in `scripts/assets.tsv` and fetched via `scripts/fetch-assets.sh` (`--docs`, `--datasheets`, `--macivory`, `--extract-text`).
+- **Single source of truth**: Because Hugo mounts `../scripts/assets.tsv` directly, adding a new `datasheet` row in `scripts/assets.tsv` plus its chip/role/regex entry in `site/data/datasheets_meta.toml` automatically exposes it on `/docs/datasheets/` and in per-page `Related Chip Datasheets` panels.
+
+## 4. Nix Packaging & Flake Gotchas (`flake.nix`, `scripts/build.sh`)
+- **Never run `nix build path:.#...` in this repo**: `path:.` copies gigabytes of git-ignored local disk images, Genera media, and `datasheets/` into `/nix/store` before `lib.fileset` evaluates. Use `./scripts/build.sh <target>` locally while dirty, and verify `nix build .#<pkg>` against tracked commits.
+- **Nix multiline string escaping**: Inside Nix `'' ... ''` strings, escape shell parameter expansions as `''${VAR:-default}` (never `\${...}`).
+- **Cross-repo `siteSrc` fileset**: Any file mounted by `site/hugo.toml` outside `site/` (such as `./scripts/assets.tsv`) must also be listed in `siteSrc` in `flake.nix` so pure `nix build .#site` (and GitHub Actions Pages CI) sees it.

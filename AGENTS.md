@@ -18,6 +18,7 @@ Keep always-on files small and place new rules, invariants, or `/learn` updates 
 | Ivory CPU/ISA, 40-bit words, traps, FPA, `libivory_core` ABI/ELF | `.agents/rules/ivory-cpu-isa.md` | Conditional (`model_decision`) |
 | Merlin-II physical map, Zone 31/PHT, Boot PROM, cold reset, SCSI DMA | `.agents/rules/xl1200-merlin-hw.md` | Conditional (`model_decision`) |
 | SDL3 console, `microui` UI, host shell, GUI power state, MinGW/Wine | `.agents/rules/xl1200-ui-shell.md` | Conditional (`model_decision`) |
+| Hugo static site (`site/`), public docs (`deslopify`), datasheets archive, Nix packaging | `.agents/rules/docs-site-packaging.md` | Conditional (`model_decision`) |
 | Live IPC (`xl1200-ctl.sh`), Genera/FEPFS/LMFS debugging, hot-reload runbooks | `.agents/skills/xl1200-live-debug/SKILL.md` | Skill (on-demand) |
 
 ---
@@ -36,7 +37,7 @@ Whenever an agent completes a work session, milestone, or significant investigat
 - **Always pass `--no-pager`**: e.g., `jj --no-pager status`, `jj --no-pager log`, `jj --no-pager diff`.
 - **`jj commit` behavior**: Always pass `-m "..."` (creates a new empty working copy change `@` without opening an interactive editor).
 - **Preserve unrelated local files in `@`**: Always check `jj --no-pager status` before committing; if `@` contains pre-existing local runtime edits (e.g. `emu/xl1200.nvram` or local changes to `emu/xl1200.scm.example`), never revert or blindly commit all of `@` — pass explicit file paths to `jj --no-pager commit -m "..." <files...>`.
-- **No third-party assets in the repo**: Symbolics PDFs, MacIvory sources/PROM images, text extracts, ROM dumps, Genera media, and `linux-vlm/` are git-ignored local files (see `.gitignore`). Fetch public reference material with `scripts/fetch-assets.sh` / `scripts/fetch-linux-vlm.sh` or supply media locally; never `jj file track` them.
+- **No third-party assets in the repo**: Symbolics PDFs, component datasheets (`datasheets/`), MacIvory sources/PROM images, text extracts, ROM dumps, Genera media, and `linux-vlm/` are git-ignored local files (see `.gitignore`). Fetch public reference material with `scripts/fetch-assets.sh` (`--docs`, `--datasheets`) / `scripts/fetch-linux-vlm.sh` or supply media locally; never `jj file track` them.
 - **Git interoperability**: The repo is backed by Git (`jj git init`); `jj` commits update the Git backend automatically.
 
 ---
@@ -50,6 +51,9 @@ Whenever an agent completes a work session, milestone, or significant investigat
   nix develop --command make -C emu test-e2e            # puppet E2E suite (skips without ROM)
   nix build .#default                                   # packaged Linux build (fileset limited to emu/)
   nix build .#windows                                   # MinGW-w64 Windows x86_64 distribution bundle
+  nix build .#linux-bundle                              # self-contained Linux .tar.gz + .run (zero FUSE)
+  nix build .#site                                      # pure Hugo static website (also used by Pages CI)
+  ./scripts/build.sh linux|windows|linux-bundle|site    # selectable Nix build & packaging helper
   nix develop .#mingw --command make -C emu TARGET_OS=windows -j all dist-win test-win  # Wine CI
   ```
 - **Common Lisp (SBCL)**: `sbcl` is available on the host for evaluating Common Lisp snippets, macro expansions, and Zetalisp/CL analysis.
