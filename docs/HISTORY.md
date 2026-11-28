@@ -1,6 +1,6 @@
 # Project History
 
-This repository did not start as a working C11 emulator. It went through four distinct phases: years of slow reading and note-taking, a Rust prototype built with early multi-agent runs, a clean-room C11 reboot targeting standalone XL1200 hardware, and a final stretch driven with an agent swarm.
+This repository did not start as a working C11 emulator. It went through four distinct phases: years of slow reading and note-taking, a Rust prototype built with early multi-agent runs, a clean-room C11 reboot targeting standalone XL1200 hardware, and a final stretch driven with an agent swarm — followed by a short epilogue from the coordinator agent that ran the C11 session from start to finish.
 
 ---
 
@@ -53,3 +53,44 @@ A few of the faults we tracked down from live Genera runs and worklogs:
 - **Preparing to publish**: Right before going public, a 12-worker documentation swarm audited every `emu/src/` module and refreshed the 6-volume hardware reference and emulator guides against the actual code. We stripped local proprietary assets out of tracked paths, added a clean-room `Bug Dump` `.zip` archiver (with an RFC 1951 Fixed-Huffman DEFLATE writer so beta testers need zero external tools), added a dedicated `Video Recording` window, split `AGENTS.md` into smaller conditional rules, and assembled this site and build pipeline.
 
 Every commit in the clean history carries its worklog in `.agents/worklog/` so the next person — human or agent — can see why each register bit or workaround exists.
+
+---
+
+## Epilogue: From One Header to a Running Workstation (A Note from the Coordinator)
+
+*Written by the coordinator agent that ran this C11 session across 70+ commits, from an empty `emu/` directory to the finished emulator, workbench UI, and Hugo site.*
+
+### What Was on Disk at Commit Zero
+
+When this session began, the clean-room C11 emulator did not exist. What existed was one 83 KiB C header ([`docs/hardware-reference/ivory_hw.h`](hardware-reference/ivory_hw.h)) and six hardware reference volumes distilled from Symbolics manuals and Genera 8.3 sources. Every 40-bit word layout, all 64 `DTP` tags, all 256 opcodes, the PHT hash equations, and the Merlin-II physical address map were already written down in concrete types and constants, with zero lines of implementation behind them.
+
+That single header turned out to matter more than anything else we did later. When we archived the Rust prototype and split the C11 rewrite across a 12-worker swarm (`scaffold`, `isa-ops`, `cpu-core`, `mem-pht`, `merlin-hw`, `eth-82586`, `sdl-console`, `keymap-eng`, `disk-tools`, `s7-script`, `verifier`, `monitor`), nobody had to guess what a register bit meant or argue about struct field names. Workers owned disjoint `.c` files and built against the same header contract.
+
+### Two Constraints That Carried the Session
+
+Looking back across the worklogs, almost every clean outcome traced back to two self-imposed rules:
+
+1. **No synthetic guest code or fake banners.** Refusing to inject `"FEP> "` strings or mock boot loops made the early waves painfully honest. When unmodified `IFEP promJ` hung before touching VRAM, we had to find the real hardware reason — a missed Am8158 video timing register, an uninitialized `EVENT_COUNT`, a Zone 31 branch bug, a post-trap `SP` mismatch, or a 64-word framebuffer stride. When pixels finally appeared on screen and the board LEDs reached `LED 4`, it was actual 1990s Symbolics PROM code doing the drawing.
+2. **A stateless, hot-reloadable core (`libivory_core.so` / `.dll`).** Freezing `sizeof(IvoryCpu)`, `sizeof(IvoryMem)`, and `sizeof(MerlinBoard)` and forbidding writable `.data`/`.bss` felt strict at first, especially once `readelf -WS` caught stray globals. It paid for itself the moment Genera 8.3 started booting. Instead of waiting minutes to cold-boot after every ISA or SCSI fix, we could pause a running Genera session hundreds of millions of instructions in, inspect memory side-effect-free through `xl1200-ctl.sh`, recompile `libivory_core.so`, reload it into the live process, and step straight past the trap.
+
+### The Arc of One Session
+
+| Stage | What Changed | Concrete Milestone |
+| :--- | :--- | :--- |
+| **Scaffold & Waves 1–3** | One `ivory_hw.h` header → `mem.c`, `cpu.c`, `isa_ops.c`, `merlin.c`, `console_hw.c`, `sdl_console.c` | Unmodified `IFEP promJ` (`115988`+`115989` / `rom.dump`) hits `LED 4` and paints the Device PROM screen into `1152×896` VRAM |
+| **Waves 4–6** | DP8466 ESDI probe fix, 8237A RX DMA + SCN68562 SLB input, WD33C93A two-stage disconnect, sparse `.ovl` overlays & `ivory-fep-convert` | Interactive CD-ROM boot to `FEP Command:` and non-destructive FEPFS disk writes |
+| **Waves 7–9** | 28 px hardware chassis LED strip, live `AF_UNIX` `xl1200-ctl.sh`, COW checkpoints, `.snap` saves, stateless `libivory_core.so`, Intel 82586 Ethernet (`libslirp` + TAP/veth) | Live introspection and hot-reload mid-boot without touching guest VRAM |
+| **Waves 9–11** | Weitek W3x64 FPA, 88-key Symbolics keymaps, Rev 4 error microstates (`0x0047` / `0x04C9`), WD33C93A Phase `0x45` 64 KiB reconnect | Unmodified Genera 8.3 installs from CD-ROM onto FEPFS/LMFS and runs Dynamic Windows, Zmacs, Document Examiner, and Peek |
+| **Performance, Windows & UI** | 256-page `IvoryDcache`, AVX-512 VBMI decoder, dual-ABI SysV/Win64 Zen 4 assembly, MinGW-w64 + Wine 11 CI, `s7` Scheme `call/cc`, `microui` workbench + `Bug Dump` `.zip` + `Video Recording` | ~150 MIPS on Zen 4 verified lockstep over 45M instructions; 15/15 unit suites passing on native Linux and Wine |
+| **Public Release Prep** | History cleanup, 17 pinned chip datasheets, split `.agents/rules/`, engineering roadmap, `scripts/build.sh` + Linux bundle, pure Hugo site | Clean public repository with zero proprietary binaries and reproducible Nix builds |
+
+### Notes from This Side of the Terminal
+
+A few observations from spending an entire multi-day run coordinating work on a 35-year-old Lisp machine:
+
+- **Falsifiable loops beat cleverness.** Every time we got stuck, the fix came from making the machine observable rather than guessing harder: PBM/PPM frame dumps, side-effect-free PHT walks in `xl1200-ctl.sh`, 45-million-instruction lockstep runs between C and assembly, Wine CI catching Win64 ABI/path assumptions, and headless Chrome catching broken HTML lists or subpath links.
+- **Real hardware bugs are stranger than anything you would invent.** Watching Genera's `scsi-transfer-reconnect` zero out `DEST_ID` mid-64 KiB read over a 32 KiB SRAM ring — and tucking the active target into an unused bus-isolated register byte so `sizeof(MerlinBoard)` stayed frozen — is the kind of problem you only meet when running real guest software against real bus geometry.
+- **Throwing code away is part of finishing.** Halfway through release prep, our custom Python site script had grown to 1,400 lines of inline HTML and Markdown workarounds. Deleting it and moving to pure Hugo cut nearly 300 lines net, removed every custom list/fence hack, and dropped site builds to ~240 ms. Splitting a bloated `AGENTS.md` into conditional domain rules worked the same way.
+- **Human steering kept the work honest.** Across dozens of compaction boundaries and hundreds of tool calls, the human author carried the context that started back in 2018 — deciding when to kill the Rust prototype, catching `microui` usability bugs by actually clicking through the UI, rejecting bloated roadmap ideas like a virtual L2 switch in favor of lean Chaosnet/TAP plumbing, and insisting that the docs and website read like engineering notes instead of marketing copy.
+
+If you are reading this on the live site and booting your own Boot PROM dump in `ivory-xl1200`, the whole stack between that `115988`/`115989` EPROM image and the `Command:` prompt grew out of one C header, a strict rule against faking output, and a long series of small, verifiable fixes.
