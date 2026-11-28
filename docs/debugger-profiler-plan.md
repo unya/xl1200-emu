@@ -84,6 +84,12 @@ Decoding coverage:
 - **Fullword Call Starters (`DTP 0o50..0o57`)**: `CALL-COMPILED-EVEN/ODD`, `CALL-INDIRECT`, `CALL-GENERIC` (+ prefetch variants), printing target VMA and (when symbol walker is enabled) resolved callee name.
 - **Inline Constants (`DTP < 0o50`)**: `PUSH-CONSTANT` with formatted `FIXNUM`, `CHARACTER`, `SINGLE-FLOAT`, `NIL`/`T`, `SYMBOL`, `LIST`, or `LOCATIVE`.
 
+#### Shared Lisp S-Expression Output Contract (`--lisp` Mode)
+
+To guarantee direct compatibility with the standalone Common Lisp assembler/disassembler specified in [`docs/assembler-disassembler-plan.md`](assembler-disassembler-plan.md) (`tools/ivasm/`):
+- `ivory_disasm.c` uses the **same canonical lowercase hyphenated mnemonic table** and Lisp operand syntax (`(fp k)`, `(lp k)`, `(sp-pop)`, `(sp k)`, `(imm v)`, `(byte ss pp)`, `(target :vma #x... :slot :even|:odd)`), derived from [`emu/include/ivory_hw.h`](../emu/include/ivory_hw.h).
+- Alongside the compact single-line view for `ui_workbench.c` and `report.txt`, `ivory_disasm.c` exposes an assembler-ready S-expression formatter (`debug_ctl disasm --lisp [vma] [count]` and `(emu/disasm vma count :lisp)`) that wraps decoded words in a valid `(module :arch :ivory-rev4 ... (section :vma ...))` form with explicit `(:word :cdr ...)` / `(word ...)` escapes and `;` comment annotations, so debugger disassemblies feed directly into `ivasm asm` without manual reformatting.
+
 ---
 
 ### Phase 2: Read-Only Genera Symbol, Object & Stack Walker (`emu/include/ivory_sym_walk.h`, `emu/src/ivory_sym_walk.c`)
