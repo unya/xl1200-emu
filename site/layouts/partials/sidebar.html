@@ -1,0 +1,44 @@
+{{- $page := .page -}}
+{{- $docs := .docs -}}
+{{- $catalog := hugo.Data.docs_catalog -}}
+{{- $docsIndex := site.GetPage "/docs" -}}
+{{- $dsPage := site.GetPage "/datasheets" -}}
+
+<aside class="docs-sidebar" aria-label="Documentation Navigation">
+  <input id="doc-filter" class="sidebar-filter" type="search" placeholder="Filter docs or status..." aria-label="Filter documentation">
+
+  <div class="sidebar-section">
+    <div class="sidebar-section-title">Directory</div>
+    <ul class="sidebar-list">
+      {{- with $docsIndex }}
+      <li data-filter-item data-filter-text="documentation index all pages">
+        <a href="{{ .RelPermalink }}"{{ if eq $page.RelPermalink .RelPermalink }} class="current"{{ end }}>All Documentation</a>
+      </li>
+      {{- end }}
+      {{- with $dsPage }}
+      <li data-filter-item data-filter-text="component datasheets pdf chips 82c54 8237a mk48t02 wd33c93a 82586 scn68562 dp8466 vic068 82786 bt458 weitek">
+        <a href="{{ .RelPermalink }}"{{ if eq $page.RelPermalink .RelPermalink }} class="current"{{ end }}>Component Datasheets</a>
+      </li>
+      {{- end }}
+    </ul>
+  </div>
+
+  {{- range $sec := $catalog.sections }}
+    {{- $items := where $docs "section" $sec -}}
+    {{- if $items }}
+  <div class="sidebar-section">
+    <div class="sidebar-section-title">{{ $sec }}</div>
+    <ul class="sidebar-list">
+      {{- range $items }}
+      {{- $stLabel := "" -}}
+      {{- with index $catalog.statusMeta .status }}{{ $stLabel = .label }}{{ end -}}
+      <li data-filter-item data-filter-text="{{ printf "%s %s %s" .title .rel_md $stLabel | lower }}">
+        <a href="{{ .page.RelPermalink }}"{{ if eq $page.RelPermalink .page.RelPermalink }} class="current"{{ end }}>{{ .title }}</a>
+        {{- partial "status_token.html" .status -}}
+      </li>
+      {{- end }}
+    </ul>
+  </div>
+    {{- end }}
+  {{- end }}
+</aside>

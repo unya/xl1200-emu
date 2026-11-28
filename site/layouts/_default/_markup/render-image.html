@@ -1,0 +1,16 @@
+{{- $src := .Destination -}}
+{{- $alt := .Text -}}
+{{- $title := .Title -}}
+{{- if not (or (strings.HasPrefix $src "http://") (strings.HasPrefix $src "https://") (strings.HasPrefix $src "data:")) -}}
+  {{- $baseDir := "" -}}
+  {{- with .Page.File -}}
+    {{- $baseDir = replace .Dir "\\" "/" -}}
+  {{- end -}}
+  {{- $resolved := path.Clean (printf "%s%s" $baseDir $src) -}}
+  {{- if strings.HasPrefix $resolved "docs/assets/" -}}
+    {{- $src = (strings.TrimPrefix "docs/" $resolved) | relURL -}}
+  {{- else if strings.HasPrefix $src "/" -}}
+    {{- $src = (strings.TrimPrefix "/" $src) | relURL -}}
+  {{- end -}}
+{{- end -}}
+<img src="{{ $src | safeURL }}" alt="{{ $alt }}"{{ with $title }} title="{{ . }}"{{ end }} data-zoom="1">

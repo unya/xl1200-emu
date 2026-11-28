@@ -1,0 +1,56 @@
+{{ define "main" }}
+{{- $docs := partialCached "docs_ordered.html" . -}}
+{{- $datasheets := partialCached "datasheets_load.html" . -}}
+{{- $unarchived := hugo.Data.datasheets_meta.unarchivedNote -}}
+<div class="docs-shell">
+  {{ partial "sidebar.html" (dict "page" . "docs" $docs) }}
+  <article class="pane">
+    <div class="pane-titlebar">
+      <span>Component Datasheets Archive</span>
+      <span class="pane-titlebar-meta">
+        {{ len $datasheets }} pinned PDFs &middot;
+        {{- if site.Params.repoUrl -}}
+        <a href="{{ strings.TrimRight "/" site.Params.repoUrl }}/blob/main/scripts/assets.tsv" target="_blank" rel="noopener">scripts/assets.tsv</a>
+        {{- else -}}
+        scripts/assets.tsv
+        {{- end -}}
+      </span>
+    </div>
+    <div class="pane-body doc-content">
+      <h1>XL1200, Merlin-II &amp; VME Component Datasheets</h1>
+      {{ .Content }}
+      <table>
+        <thead>
+          <tr>
+            <th>Chip</th>
+            <th>Role / Document</th>
+            <th>Archived PDF (Upstream / Mirror)</th>
+            <th>Size</th>
+            <th>SHA-256</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{- range $datasheets }}
+          <tr data-filter-item data-filter-text="{{ printf "%s %s %s %s" .chip .role .filename .source | lower }}">
+            <td><strong>{{ .chip }}</strong></td>
+            <td>{{ .role }}</td>
+            <td>
+              <a href="{{ .url }}" target="_blank" rel="noopener"><code>{{ .filename }}</code></a>
+              {{- if .mirror_url }} (<a href="{{ .mirror_url }}" target="_blank" rel="noopener">mirror</a>){{ end }}
+            </td>
+            <td>{{ .size_human }}</td>
+            <td><code>{{ substr .sha256 0 12 }}</code></td>
+          </tr>
+          {{- end }}
+        </tbody>
+      </table>
+      {{- with $unarchived }}
+      <div class="callout callout-note">
+        <div class="callout-title">{{ .title }}</div>
+        <p>{{ .body | $.RenderString }}</p>
+      </div>
+      {{- end }}
+    </div>
+  </article>
+</div>
+{{ end }}

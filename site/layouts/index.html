@@ -1,0 +1,119 @@
+{{ define "main" }}
+{{- $docs := partialCached "docs_ordered.html" . -}}
+{{- $datasheets := partialCached "datasheets_load.html" . -}}
+{{- $home := hugo.Data.home -}}
+{{- $catalog := hugo.Data.docs_catalog -}}
+{{- $docsIndex := site.GetPage "/docs" -}}
+{{- $dsPage := site.GetPage "/datasheets" -}}
+{{- $histPage := site.GetPage "/docs/HISTORY.md" -}}
+{{- $roadPage := site.GetPage "/docs/ROADMAP.md" -}}
+
+<div class="home-wrap">
+  <section class="pane">
+    <div class="pane-titlebar">
+      <span>{{ .Params.paneTitle }}</span>
+      <span class="pane-titlebar-meta">{{ .Params.paneMeta }}</span>
+    </div>
+    <div class="pane-body">
+      <div class="hero-grid">
+        <div>
+          <h1 class="hero-title">{{ .Params.heroTitle }}</h1>
+          <div class="hero-lead doc-content">
+            {{ .Content }}
+          </div>
+          <div class="quick-links-row">
+            <a href="#quickstart">Quickstart &amp; Build</a>
+            {{- with $docsIndex }}<a href="{{ .RelPermalink }}">Read Documentation ({{ len $docs }} pages)</a>{{ end }}
+            {{- with $dsPage }}<a href="{{ .RelPermalink }}">Chip Datasheets ({{ len $datasheets }} PDFs)</a>{{ end }}
+            {{- with $histPage }}<a href="{{ .RelPermalink }}">Project History</a>{{ end }}
+            {{- with $roadPage }}<a href="{{ .RelPermalink }}">Engineering Roadmap</a>{{ end }}
+            {{- with site.Params.repoUrl }}<a href="{{ . }}" target="_blank" rel="noopener">Source Repository (GitHub)</a>{{ end }}
+          </div>
+        </div>
+        <figure class="hero-figure">
+          <img src="{{ .Params.heroImage | relURL }}" alt="{{ .Params.heroImageAlt }}" data-zoom="1">
+          <figcaption>{{ .Params.heroCaption }}</figcaption>
+        </figure>
+      </div>
+
+      <div class="spec-strip" aria-label="Architecture Summary">
+        {{- range $home.specs }}
+        <div class="spec-cell"><strong>{{ .title }}</strong><span>{{ .detail }}</span></div>
+        {{- end }}
+      </div>
+    </div>
+  </section>
+
+  <section class="pane" id="quickstart">
+    <div class="pane-titlebar">
+      <span>Quickstart &amp; Easy Build</span>
+      <span class="pane-titlebar-meta">Nix Flake &middot; Linux x86_64 &middot; Windows x86_64</span>
+    </div>
+    <div class="pane-body doc-content">
+      <div class="two-col">
+        <div>
+          <h3>{{ $home.quickstart.buildHeading | $.RenderString }}</h3>
+          <pre><code>{{ $home.quickstart.buildCommands }}</code></pre>
+        </div>
+        <div>
+          <h3>{{ $home.quickstart.bootHeading | $.RenderString }}</h3>
+          <pre><code>{{ $home.quickstart.bootCommands }}</code></pre>
+          <p>{{ $home.quickstart.nonNixNote | $.RenderString }}</p>
+        </div>
+      </div>
+
+      <h3>Emulated Hardware &amp; Workbench</h3>
+      <ul>
+        {{- range $home.hardwareBullets }}
+        <li><strong>{{ .label }}</strong>: {{ .body | $.RenderString }}</li>
+        {{- end }}
+      </ul>
+    </div>
+  </section>
+
+  <section class="pane" id="screenshots">
+    <div class="pane-titlebar">
+      <span>Screenshots</span>
+      <span class="pane-titlebar-meta">Click any image to inspect full resolution</span>
+    </div>
+    <div class="pane-body">
+      <div class="gallery-grid">
+        {{- range $home.screenshots }}
+        <figure class="gallery-card">
+          <img src="{{ .src | relURL }}" alt="{{ .alt }}" data-zoom="1">
+          <figcaption><strong>{{ .title }}</strong> — {{ .caption }}</figcaption>
+        </figure>
+        {{- end }}
+      </div>
+    </div>
+  </section>
+
+  <section class="pane">
+    <div class="pane-titlebar">
+      <span>Documentation Directory</span>
+      <span class="pane-titlebar-meta">{{ with $docsIndex }}<a href="{{ .RelPermalink }}">Browse all {{ len $docs }} pages &rarr;</a>{{ end }}</span>
+    </div>
+    <div class="pane-body">
+      <div class="doc-group-grid">
+        {{- range $sec := $catalog.homeSections }}
+          {{- $items := where $docs "section" $sec -}}
+          {{- if $items }}
+          {{- $limit := cond (eq $sec "Plans & Roadmap Specs") 12 8 -}}
+          <div class="doc-group-box">
+            <h3>{{ $sec }}</h3>
+            <ul>
+              {{- range first $limit $items }}
+              <li><a href="{{ .page.RelPermalink }}">{{ .title }}</a> {{ partial "status_token.html" .status }}</li>
+              {{- end }}
+              {{- if and (eq $sec "Hardware Reference") $dsPage (gt (len $datasheets) 0) }}
+              <li><a href="{{ $dsPage.RelPermalink }}">Component Datasheets Archive ({{ len $datasheets }} PDFs)</a></li>
+              {{- end }}
+            </ul>
+          </div>
+          {{- end }}
+        {{- end }}
+      </div>
+    </div>
+  </section>
+</div>
+{{ end }}

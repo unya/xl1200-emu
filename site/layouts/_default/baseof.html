@@ -1,0 +1,52 @@
+{{- /* Trigger Markdown rendering before <head> so Goldmark render hooks populate .Store flags */ -}}
+{{- $noop := .WordCount -}}
+{{- $hasMath := .Store.Get "hasMath" -}}
+{{- $hasMermaid := .Store.Get "hasMermaid" -}}
+{{- $meta := dict -}}
+{{- if and (eq .Section "docs") .IsPage -}}
+  {{- $meta = partial "doc_meta.html" . -}}
+{{- end -}}
+{{- $pageTitle := cond (ne (index $meta "title" | default "") "") (index $meta "title") (.Title | default site.Title) -}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ $pageTitle }} — {{ site.Title }}</title>
+  <link rel="icon" type="image/svg+xml" href="{{ "assets/favicon.svg" | relURL }}">
+  <script>(function(){try{var s=localStorage.getItem('ivory-xl1200-polarity');var t=(s==='wob'||s==='bow')?s:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'wob':'bow');document.documentElement.setAttribute('data-theme',t);}catch(_){}})();</script>
+  <link rel="stylesheet" href="{{ "assets/genera.css" | relURL }}">
+  {{- if $hasMath }}
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+  {{- end }}
+</head>
+<body>
+  {{ partial "topbar.html" (dict "page" . "meta" $meta) }}
+
+  <main>
+    {{- block "main" . }}{{ end -}}
+  </main>
+
+  {{ partial "wholine.html" . }}
+
+  <div id="lightbox" class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Screenshot Preview">
+    <div class="lightbox-frame">
+      <div class="lightbox-bar">
+        <span id="lightbox-cap">Screenshot</span>
+        <button id="lightbox-close" class="genera-btn" type="button" data-hint="Close preview (Esc)">Close [Esc]</button>
+      </div>
+      <img id="lightbox-img" alt="">
+    </div>
+  </div>
+
+  <script src="{{ "assets/genera.js" | relURL }}"></script>
+  {{- if $hasMath }}
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+  <script>(function(){if(!window.katex)return;document.querySelectorAll('.math-block[data-tex]').forEach(function(el){katex.render(el.getAttribute('data-tex'),el,{displayMode:true,throwOnError:false});});document.querySelectorAll('.math-inline[data-tex]').forEach(function(el){katex.render(el.getAttribute('data-tex'),el,{displayMode:false,throwOnError:false});});})();</script>
+  {{- end }}
+  {{- if $hasMermaid }}
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <script>if(window.mermaid){mermaid.initialize({startOnLoad:true,theme:document.documentElement.getAttribute('data-theme')==='wob'?'dark':'neutral'});}</script>
+  {{- end }}
+</body>
+</html>

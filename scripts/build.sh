@@ -182,17 +182,21 @@ build_linux_bundle() {
 }
 
 build_site() {
-    echo "==> Building static website into ${SITE_DIR}..."
-    local extra_args=()
+    local env_args=()
     if [[ -n "${REPO_URL}" ]]; then
-        extra_args+=(--repo-url "${REPO_URL}")
+        env_args+=(HUGO_PARAMS_REPOURL="${REPO_URL}")
     fi
-    (cd "${REPO_ROOT}" && nix develop --command python3 scripts/build-site.py --root "${REPO_ROOT}" --out "${SITE_DIR}" "${extra_args[@]}")
-    echo "==> Static website built: ${SITE_DIR}/index.html"
+
     if [[ "${SERVE_SITE}" -eq 1 ]]; then
-        echo "==> Serving ${SITE_DIR} at http://127.0.0.1:${SERVE_PORT}/ (Ctrl+C to stop)"
-        (cd "${REPO_ROOT}" && nix develop --command python3 -m http.server --bind 127.0.0.1 --directory "${SITE_DIR}" "${SERVE_PORT}")
+        echo "==> Starting Hugo live-reload server at http://127.0.0.1:${SERVE_PORT}/ (Ctrl+C to stop)"
+        (cd "${REPO_ROOT}" && env "${env_args[@]}" nix develop --command hugo server --noBuildLock --renderToMemory --source "${REPO_ROOT}/site" --bind 127.0.0.1 --port "${SERVE_PORT}")
+        return 0
     fi
+
+    echo "==> Building static website with Hugo into ${SITE_DIR}..."
+    rm -rf "${SITE_DIR}"
+    (cd "${REPO_ROOT}" && env "${env_args[@]}" nix develop --command hugo --noBuildLock --source "${REPO_ROOT}/site" --destination "${SITE_DIR}" --minify)
+    echo "==> Static website built: ${SITE_DIR}/index.html"
 }
 
 for target in "${TARGETS[@]}"; do

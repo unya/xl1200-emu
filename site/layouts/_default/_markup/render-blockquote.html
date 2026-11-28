@@ -1,0 +1,13 @@
+{{- if eq .Type "alert" -}}
+  {{- $kind := upper .AlertType -}}
+  {{- $cls := "callout callout-note" -}}
+  {{- if eq $kind "IMPORTANT" }}{{ $cls = "callout callout-important" }}{{ end -}}
+  {{- if eq $kind "WARNING" }}{{ $cls = "callout callout-warning" }}{{ end -}}
+  {{- if eq $kind "CAUTION" }}{{ $cls = "callout callout-caution" }}{{ end -}}
+  <div class="{{ $cls }}">
+    <div class="callout-title">{{ with .AlertTitle }}{{ . }}{{ else }}{{ $kind }}{{ end }}</div>
+    {{ .Text }}
+  </div>
+{{- else -}}
+  <blockquote>{{ .Text }}</blockquote>
+{{- end -}}

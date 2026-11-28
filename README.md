@@ -158,8 +158,8 @@ All documentation below is also rendered into the static GitHub Pages site (`./s
 │   ├── emulator/            # C11 emulator architecture, acceleration, backends, GUI & scripting
 │   ├── hardware-reference/  # Ivory & Merlin-II hardware specs (Volumes 1–6 + ivory_hw.h)
 │   └── *.md                 # HISTORY, ROADMAP, developer guide, keyboard reference, topic plans
-├── site/                    # Static assets (genera.css, genera.js) for the GitHub Pages site
-├── scripts/                 # build.sh, build-site.py, fetch-assets.sh, xl1200-ctl.sh, disk/install helpers
+├── site/                    # Hugo static site (hugo.toml, content/, data/, layouts/, static/)
+├── scripts/                 # build.sh, build-site.sh, fetch-assets.sh, xl1200-ctl.sh, disk/install helpers
 ├── .github/workflows/       # GitHub Pages static site deployment workflow
 ├── flake.nix                # Nix packages (.#default, .#windows, .#linux-bundle, .#site) + dev shells
 ├── ivory.hexpat, ivory.pk   # ImHex / GNU Poke patterns for 40-bit Ivory words

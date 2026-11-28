@@ -1,0 +1,44 @@
+{{ define "main" }}
+{{- $docs := partialCached "docs_ordered.html" . -}}
+{{- $catalog := hugo.Data.docs_catalog -}}
+<div class="docs-shell">
+  {{ partial "sidebar.html" (dict "page" . "docs" $docs) }}
+  <article class="pane">
+    <div class="pane-titlebar">
+      <span>Documentation Index</span>
+      <span class="pane-titlebar-meta">{{ len $docs }} Markdown documents mounted from docs/</span>
+    </div>
+    <div class="pane-body doc-content">
+      <h1>Ivory XL1200 Documentation</h1>
+      {{ .Content }}
+      {{- range $sec := $catalog.sections }}
+        {{- $items := where $docs "section" $sec -}}
+        {{- if $items }}
+        {{- $hasStatus := gt (len (where $items "status" "ne" "")) 0 -}}
+        <h2>{{ $sec }}</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Document</th>
+              {{- if $hasStatus }}<th>Status</th>{{ end }}
+              <th>Source File</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{- range $items }}
+            {{- $stLabel := "" -}}
+            {{- with index $catalog.statusMeta .status }}{{ $stLabel = .label }}{{ end -}}
+            <tr data-filter-item data-filter-text="{{ printf "%s %s %s %s" .title .rel_md $sec $stLabel | lower }}">
+              <td><a href="{{ .page.RelPermalink }}">{{ .title }}</a></td>
+              {{- if $hasStatus }}<td>{{ partial "status_token.html" .status }}</td>{{ end }}
+              <td><code>docs/{{ .rel_md }}</code></td>
+            </tr>
+            {{- end }}
+          </tbody>
+        </table>
+        {{- end }}
+      {{- end }}
+    </div>
+  </article>
+</div>
+{{ end }}

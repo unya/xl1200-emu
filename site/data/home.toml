@@ -1,0 +1,95 @@
+[[specs]]
+title = "40-bit Ivory Rev 4"
+detail = "64 DTP tags, PHT MMU, W3x64 FPA"
+
+[[specs]]
+title = "~150 MIPS (Zen 4)"
+detail = "Portable C11 + AVX-512 / ASM tiers"
+
+[[specs]]
+title = "Hot-Reload ABI v4"
+detail = "Stateless libivory_core.so / .dll"
+
+[[specs]]
+title = "Linux & Windows"
+detail = "SDL3, microui, s7 Scheme, Wine CI"
+
+[quickstart]
+buildHeading = "1. Build with `scripts/build.sh` (Nix)"
+buildCommands = """
+# Interactive target selector:
+./scripts/build.sh
+
+# Local Linux binaries (+ 15 unit test suites):
+./scripts/build.sh linux --test
+
+# Windows x86_64 cross-build + .zip archive:
+./scripts/build.sh windows --test
+
+# Self-contained Linux .tar.gz + .run (zero FUSE):
+./scripts/build.sh linux-bundle
+
+# Live-reloading local website preview (hugo server):
+./scripts/build.sh site --serve"""
+
+bootHeading = "2. Boot Your Own Boot PROM"
+bootCommands = """
+# Launch GUI (starts powered off; configure ROMs & SCSI in Machine Setup):
+./emu/build/ivory-xl1200 --config emu/xl1200.scm.example
+
+# Or boot directly from split 64 KiB EPROM dumps:
+./emu/build/ivory-xl1200 \\
+  --rom 115988-e.bin --rom-hi 115989-e.bin --autostart
+
+# Or a combined 128 KiB IFEP prom image:
+./emu/build/ivory-xl1200 --rom rom.dump --autostart"""
+
+nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0`, then run `make -C emu -j all test`."
+
+[[hardwareBullets]]
+label = "Motherboard & I/O"
+body = "Merlin-II C-Bus/B-Bus, 82C54 PIT timers, Mostek MK48T02 2 KiB NVRAM/TOD clock, WD33C93A SCSI-2 (1,280-byte disks, ISO-9660 CD-ROM, SIMH `.tap` tape, sparse `.ovl` overlays), Intel 82586 Ethernet (`libslirp` NAT and Linux TAP/veth), Signetics SCN68562 DUSCC dual serial + Intel 8237A DMAC, and 1152×896 monochrome VRAM."
+
+[[hardwareBullets]]
+label = "Workbench UI"
+body = "28 px top menu bar, embedded 15 px / 18 px antialiased Inter font, 6 floating windows (`Machine Setup`, `Disk & Image Tools`, `Network & Serial`, `Debug & Snapshots`, `Video Recording`, `s7 Lisp REPL`), single-button `Bug Dump` (`.zip` diagnostic bundle), and 9 switchable host keyboard maps."
+
+[[hardwareBullets]]
+label = "Scripting & Time-Travel"
+body = "Embedded `s7` Scheme `(define-machine ...)` profiles, cooperative `call/cc` automation, COW checkpoints, sparse `.snap` saves, and live `AF_UNIX` / Win32 Named Pipe / TCP control."
+
+[[screenshots]]
+src = "assets/screenshots/workbench-setup.png"
+alt = "Clean-room SDL3 and microui Machine Setup workbench (Disks and SCSI tab)"
+title = "Machine Setup (Disks & SCSI)"
+caption = "15 px antialiased workbench over passive LED bezel."
+
+[[screenshots]]
+src = "assets/screenshots/workbench-video-rec.png"
+alt = "Video Recording floating workbench window for YUV4MPEG2 capture"
+title = "Video Recording"
+caption = "Configurable FPS, capture geometry, and live Stop REC indicator."
+
+[[screenshots]]
+src = "assets/screenshots/fep-prompt.png"
+alt = "XL1200 FEP 3.30 boot banner and FEP prompt"
+title = "FEP 3.30 Cold Boot"
+caption = "Authentic IFEP promJ executing from physical Boot PROM dumps."
+
+[[screenshots]]
+src = "assets/screenshots/genera-zmacs.png"
+alt = "Zmacs text editor running under Genera 8.3"
+title = "Genera 8.3 Zmacs"
+caption = "Interactive Lisp editor running natively on the C11 core."
+
+[[screenshots]]
+src = "assets/screenshots/genera-doc-examiner.png"
+alt = "Symbolics Document Examiner running under Genera 8.3"
+title = "Document Examiner"
+caption = "Symbolics online documentation browser via CD-ROM / LMFS."
+
+[[screenshots]]
+src = "assets/screenshots/genera-peek.png"
+alt = "Genera 8.3 Peek process monitor"
+title = "Genera Peek"
+caption = "Live process table and scheduler running on emulated PIT timers."

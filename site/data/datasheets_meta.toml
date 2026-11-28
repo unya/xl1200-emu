@@ -1,0 +1,88 @@
+[chips."intel_82C54_pit.pdf"]
+chip = "Intel 82C54"
+role = "Merlin-II Programmable Interval Timer (PIT)"
+pattern = '(?i)\b82C?54\b'
+
+[chips."intel_8237A_dmac.pdf"]
+chip = "Intel 8237A"
+role = "Merlin-II Serial DMA Controller (DMAC)"
+pattern = '(?i)\b8237A?\b'
+
+[chips."st_M48T02_MK48T02_timekeeper.pdf"]
+chip = "Mostek MK48T02 / ST M48T02"
+role = "Merlin-II 2 KiB Timekeeper NVRAM & TOD Clock"
+pattern = '(?i)\bMK?48T02\b'
+
+[chips."wd_WD33C93A_scsi_datasheet.pdf"]
+chip = "Western Digital WD33C93A"
+role = "Merlin-II SCSI-2 Bus Interface Controller (Data Sheet)"
+pattern = '(?i)\bWD33C93A?\b'
+
+[chips."wd_WD33C93A_datasheet_and_appnotes_1990.pdf"]
+chip = "Western Digital WD33C93A"
+role = "Merlin-II SCSI-2 SBIC Data Sheet & Application Notes (1990)"
+pattern = '(?i)\bWD33C93A?\b'
+
+[chips."intel_82586_lan_coprocessor.pdf"]
+chip = "Intel 82586"
+role = "Merlin-II IEEE 802.3 Ethernet LAN Coprocessor (Data Sheet)"
+pattern = '(?i)\b82586\b'
+
+[chips."intel_82586_reference_manual_1983.pdf"]
+chip = "Intel 82586"
+role = "Merlin-II IEEE 802.3 Ethernet LAN Reference Manual (1983)"
+pattern = '(?i)\b82586\b'
+
+[chips."signetics_1991_IC019_data_comm_SCN68562.pdf"]
+chip = "Signetics SCN68562 / SCN26562"
+role = "Merlin-II Dual Universal Serial Comm Controller (1991 IC019 Databook)"
+pattern = '(?i)\bSCN(?:68|26)562\b|\bDUSCC\b'
+
+[chips."national_1988_mass_storage_DP8466.pdf"]
+chip = "National DP8466 / DP8466A"
+role = "Merlin-II ESDI Disk Data Controller (1988 Mass Storage Handbook)"
+pattern = '(?i)\bDP8466A?\b'
+
+[chips."national_DP8466A_AN0500_esdi_1987.pdf"]
+chip = "National DP8466A (AN-0500)"
+role = "Designing an ESDI Disk Controller Subsystem with DP8466A (1987)"
+pattern = '(?i)\bDP8466A?\b'
+
+[chips."cypress_VIC068A_VAC068A_users_guide.pdf"]
+chip = "VTC / Cypress VIC068A"
+role = "Merlin-II VMEbus Interface Controller User's Guide"
+pattern = '(?i)\bVIC068A?\b'
+
+[chips."intel_82786_preliminary_datasheet_1986.pdf"]
+chip = "Intel 82786"
+role = "Univision UDC-3400 CHMOS Graphics Coprocessor Preliminary Data Sheet"
+pattern = '(?i)\b82786\b'
+
+[chips."intel_82786_users_manual.pdf"]
+chip = "Intel 82786"
+role = "Univision UDC-3400 Graphics Coprocessor User's Manual"
+pattern = '(?i)\b82786\b'
+
+[chips."brooktree_1989_product_databook_Bt458.pdf"]
+chip = "Brooktree Bt458"
+role = "Univision UDC-3400 Triple 8-bit Color RAMDAC (1989 Product Databook)"
+pattern = '(?i)\bBt458\b'
+
+[chips."weitek_WTL3132_3332_fpdp_1988.pdf"]
+chip = "Weitek WTL3132/3332 (W3x64 family)"
+role = "32-bit FPDP sibling of XL1200 W3164/W3364 FPA (1988)"
+pattern = '(?i)\bW(?:TL)?3[13]64\b|\bW3x64\b|\bWeitek\b'
+
+[chips."weitek_WTL1164_1165_64bit_ieee_1986.pdf"]
+chip = "Weitek WTL1164/1165 (W3x64 family)"
+role = "64-bit IEEE-754 ALU/Multiplier predecessor to W3164/W3364 (1986)"
+pattern = '(?i)\bW(?:TL)?3[13]64\b|\bW3x64\b|\bWeitek\b'
+
+[chips."weitek_WTL3167_coprocessor_1988.pdf"]
+chip = "Weitek WTL3167 (W3x64 core)"
+role = "Abacus coprocessor embedding the WTL3164 64-bit FPDP core (1988)"
+pattern = '(?i)\bW(?:TL)?3[13]64\b|\bW3x64\b|\bWeitek\b'
+
+[unarchivedNote]
+title = "Unarchived Vintage Parts"
+body = """Standalone vendor datasheets for the **Weitek WTL3164 / WTL3364** (64-bit FPA) and **AMD Am8158** (monochrome video timing controller) are not publicly archived on Bitsavers or Internet Archive. Closest Weitek FPDP family sheets (`WTL3132/3332`, `WTL1164/1165`, and `WTL3167`) are included above, and register-level behavior for both parts is documented in [Hardware Reference Vol. 1](/docs/hardware-reference/01-cpu-data-types-and-registers/) and [Vol. 5](/docs/hardware-reference/05-xl1200-workstation-peripherals/)."""

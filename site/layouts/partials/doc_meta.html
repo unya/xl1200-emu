@@ -1,0 +1,74 @@
+{{- /* Extract metadata (title, section, order, status, rel_md) for frontmatter-free docs */ -}}
+{{- $p := . -}}
+{{- $catalog := hugo.Data.docs_catalog -}}
+{{- $filePath := replace $p.File.Path "\\" "/" -}}
+{{- $relMd := strings.TrimPrefix "docs/" $filePath -}}
+
+{{- /* Title from first H1 heading, stripping inline backticks */ -}}
+{{- $title := $p.File.ContentBaseName -}}
+{{- $h1 := findRESubmatch `(?m)^#\s+(.+)$` $p.RawContent 1 -}}
+{{- if $h1 -}}
+  {{- $rawTitle := strings.TrimSpace (index (index $h1 0) 1) -}}
+  {{- $title = replaceRE "`([^`]+)`" "$1" $rawTitle -}}
+{{- end -}}
+
+{{- /* Section & intra-section sort order */ -}}
+{{- $section := "Architecture & Guides" -}}
+{{- $order := 10 -}}
+{{- if isset $catalog.startHereOrder $relMd -}}
+  {{- $section = "Start Here" -}}
+  {{- $order = int (index $catalog.startHereOrder $relMd) -}}
+{{- else if strings.HasPrefix $relMd "emulator/" -}}
+  {{- $section = "C11 Emulator" -}}
+  {{- $order = cond (eq $relMd "emulator/README.md") 0 10 -}}
+{{- else if strings.HasPrefix $relMd "hardware-reference/" -}}
+  {{- $section = "Hardware Reference" -}}
+  {{- $order = cond (eq $relMd "hardware-reference/README.md") 0 10 -}}
+{{- else if strings.HasPrefix $relMd "history/" -}}
+  {{- $section = "Archive & Legacy Notes" -}}
+  {{- $order = 10 -}}
+{{- else if or (isset $catalog.planOrder $relMd) (strings.HasSuffix $relMd "-plan.md") (eq $relMd "genera-pv.md") -}}
+  {{- $section = "Plans & Roadmap Specs" -}}
+  {{- $order = int (index $catalog.planOrder $relMd | default 200) -}}
+{{- end -}}
+
+{{- /* Section rank from catalog.sections */ -}}
+{{- $secRank := 99 -}}
+{{- range $i, $s := $catalog.sections -}}
+  {{- if eq $s $section }}{{ $secRank = $i }}{{ end -}}
+{{- end -}}
+
+{{- /* Status token from statusOverrides or Status: header line */ -}}
+{{- $status := "" -}}
+{{- if isset $catalog.statusOverrides $relMd -}}
+  {{- $status = index $catalog.statusOverrides $relMd -}}
+{{- else -}}
+  {{- $lines := first 12 (split $p.RawContent "\n") -}}
+  {{- $head := delimit $lines "\n" -}}
+  {{- $sm := findRESubmatch `(?i)Status\s*:\s*([^\n]+)` $head 1 -}}
+  {{- if $sm -}}
+    {{- $val := lower (index (index $sm 0) 1) -}}
+    {{- if or (in $val "implemented") (in $val "completed") (in $val "complete") (in $val "done") -}}
+      {{- $status = "done" -}}
+    {{- else if or (in $val "partial") (in $val "extends the working") -}}
+      {{- $status = "partial" -}}
+    {{- else if or (in $val "in progress") (in $val "wip") (in $val "active") -}}
+      {{- $status = "wip" -}}
+    {{- else if or (in $val "future") (in $val "proposed") (in $val "planned") (in $val "not yet") (in $val "optional") -}}
+      {{- $status = "todo" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+
+{{- $sortKey := printf "%02d-%04d-%s" $secRank $order (lower $relMd) -}}
+
+{{- return (dict
+  "page" $p
+  "rel_md" $relMd
+  "title" $title
+  "section" $section
+  "sec_rank" $secRank
+  "order" $order
+  "status" $status
+  "sort_key" $sortKey
+) -}}

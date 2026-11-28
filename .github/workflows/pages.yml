@@ -21,17 +21,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python and Markdown/Pygments
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3 python3-markdown python3-pygments
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Build static site from docs/
-        run: |
-          python3 scripts/build-site.py \
-            --root "$PWD" \
-            --out "$PWD/_site" \
-            --repo-url "https://github.com/${{ github.repository }}"
+      - name: Enable Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build static site via Nix (.#site)
+        run: nix build .#site -o _site
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3

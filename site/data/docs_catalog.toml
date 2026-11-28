@@ -1,0 +1,66 @@
+sections = [
+  "Start Here",
+  "C11 Emulator",
+  "Hardware Reference",
+  "Architecture & Guides",
+  "Plans & Roadmap Specs",
+  "Archive & Legacy Notes",
+]
+
+homeSections = [
+  "Start Here",
+  "C11 Emulator",
+  "Hardware Reference",
+  "Plans & Roadmap Specs",
+]
+
+[startHereOrder]
+"HISTORY.md" = 10
+"ROADMAP.md" = 20
+"DEVELOPER_GUIDE.md" = 30
+"KEYBOARD_REFERENCE.md" = 40
+"genera-8.3-cdrom-install.md" = 50
+"architecture.md" = 60
+
+[planOrder]
+"cpu-acceleration-plan.md" = 10
+"gui-scripting-windows-plan.md" = 20
+"debugger-profiler-plan.md" = 30
+"audio-plan.md" = 40
+"networking-chaosnet-plan.md" = 50
+"memory-expansion-plan.md" = 60
+"vme-bus-plan.md" = 70
+"genera-pv.md" = 80
+"color-graphics-plan.md" = 90
+"platforms-and-ci-plan.md" = 100
+"genera-autoinstall-plan.md" = 110
+
+[statusOverrides]
+"cpu-acceleration-plan.md" = "done"
+"gui-scripting-windows-plan.md" = "done"
+"avx512.md" = "done"
+"networking-chaosnet-plan.md" = "partial"
+"platforms-and-ci-plan.md" = "partial"
+"genera-autoinstall-plan.md" = "partial"
+"debugger-profiler-plan.md" = "todo"
+"audio-plan.md" = "todo"
+"memory-expansion-plan.md" = "todo"
+"vme-bus-plan.md" = "todo"
+"genera-pv.md" = "todo"
+"color-graphics-plan.md" = "todo"
+
+[statusMeta.done]
+label = "DONE"
+hint = "Implemented and verified"
+
+[statusMeta.partial]
+label = "PARTIAL"
+hint = "Baseline implemented; planned extensions remain"
+
+[statusMeta.wip]
+label = "WIP"
+hint = "Implementation in progress"
+
+[statusMeta.todo]
+label = "TODO"
+hint = "Proposed design plan; not yet implemented"

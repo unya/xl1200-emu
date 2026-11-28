@@ -1,0 +1,4 @@
+{{- $status := . -}}
+{{- with index hugo.Data.docs_catalog.statusMeta $status -}}
+<span class="status-token status-{{ $status }}" title="{{ .hint }}">{{ .label }}</span>
+{{- end -}}

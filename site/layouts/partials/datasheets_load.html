@@ -1,0 +1,58 @@
+{{- /* Parse mounted ../scripts/assets.tsv (kind == "datasheet") and join site/data/datasheets_meta.toml */ -}}
+{{- $entries := slice -}}
+{{- $res := resources.Get "data/assets.tsv" -}}
+{{- $metaMap := hugo.Data.datasheets_meta.chips -}}
+{{- $mirrorBase := site.Params.bitsaversMirror | default "https://www.mirrorservice.org/sites/www.bitsavers.org/" -}}
+
+{{- with $res -}}
+  {{- range split .Content "\n" -}}
+    {{- $line := strings.TrimSpace . -}}
+    {{- if and $line (not (strings.HasPrefix $line "#")) -}}
+      {{- $cols := split $line "\t" -}}
+      {{- if and (ge (len $cols) 5) (eq (strings.TrimSpace (index $cols 4)) "datasheet") -}}
+        {{- $dest := strings.TrimSpace (index $cols 0) -}}
+        {{- $sha := strings.TrimSpace (index $cols 1) -}}
+        {{- $size := int (strings.TrimSpace (index $cols 2)) -}}
+        {{- $url := strings.TrimSpace (index $cols 3) -}}
+        {{- $fname := path.Base $dest -}}
+        {{- $info := index $metaMap $fname | default (dict "chip" $fname "role" "Component reference datasheet" "pattern" "$^") -}}
+
+        {{- $mirror := "" -}}
+        {{- $source := "Archive" -}}
+        {{- if strings.HasPrefix $url "https://bitsavers.org/" -}}
+          {{- $mirror = printf "%s%s" $mirrorBase (strings.TrimPrefix "https://bitsavers.org/" $url) -}}
+          {{- $source = "Bitsavers" -}}
+        {{- else if in $url "pdos.csail.mit.edu" -}}
+          {{- $source = "MIT PDOS" -}}
+        {{- else if in $url "archive.org" -}}
+          {{- $source = "Internet Archive" -}}
+        {{- end -}}
+
+        {{- $sizeHuman := "" -}}
+        {{- if ge $size 1048576 -}}
+          {{- $sizeHuman = printf "%.1f MiB" (div (float $size) 1048576.0) -}}
+        {{- else -}}
+          {{- $kb := div $size 1024 -}}
+          {{- if lt $kb 1 }}{{ $kb = 1 }}{{ end -}}
+          {{- $sizeHuman = printf "%d KiB" $kb -}}
+        {{- end -}}
+
+        {{- $entries = $entries | append (dict
+          "dest" $dest
+          "filename" $fname
+          "sha256" $sha
+          "size" $size
+          "size_human" $sizeHuman
+          "url" $url
+          "mirror_url" $mirror
+          "source" $source
+          "chip" (index $info "chip")
+          "role" (index $info "role")
+          "pattern" (index $info "pattern")
+        ) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+
+{{- return $entries -}}

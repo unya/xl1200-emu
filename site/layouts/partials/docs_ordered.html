@@ -1,0 +1,8 @@
+{{- /* Return all mounted docs pages sorted by (section_rank, order, lower(rel_md)) */ -}}
+{{- $docs := slice -}}
+{{- range where site.RegularPages "Section" "docs" -}}
+  {{- if .File -}}
+    {{- $docs = $docs | append (partial "doc_meta.html" .) -}}
+  {{- end -}}
+{{- end -}}
+{{- return (sort $docs "sort_key") -}}

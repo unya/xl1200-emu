@@ -1,0 +1,30 @@
+{{- $page := .page -}}
+{{- $meta := .meta -}}
+{{- $datasheets := .datasheets -}}
+{{- if and (gt (len $datasheets) 0) (ne $meta.rel_md "hardware-reference/README.md") -}}
+  {{- $matched := slice -}}
+  {{- range $datasheets -}}
+    {{- if and .pattern (findRE .pattern $page.RawContent 1) -}}
+      {{- $matched = $matched | append . -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if gt (len $matched) 0 -}}
+    {{- $dsPage := site.GetPage "/datasheets" -}}
+<section class="datasheet-box" aria-label="Related Chip Datasheets">
+  <div class="datasheet-box-bar">
+    <span>Related Chip Datasheets ({{ len $matched }})</span>
+    {{- with $dsPage }}<a href="{{ .RelPermalink }}">All Component Datasheets &rarr;</a>{{ end }}
+  </div>
+  <ul class="datasheet-list">
+    {{- range $matched }}
+    <li>
+      <strong>{{ .chip }}</strong> &mdash;
+      <a href="{{ .url }}" target="_blank" rel="noopener"><code>{{ .filename }}</code></a>
+      {{- if .mirror_url }} (<a href="{{ .mirror_url }}" target="_blank" rel="noopener">mirror</a>){{ end }}
+      <span class="datasheet-meta">({{ .size_human }}, {{ .source }})</span>
+    </li>
+    {{- end }}
+  </ul>
+</section>
+  {{- end -}}
+{{- end -}}

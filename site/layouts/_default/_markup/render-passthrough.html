@@ -1,0 +1,7 @@
+{{- .Page.Store.Set "hasMath" true -}}
+{{- $tex := strings.TrimSpace .Inner -}}
+{{- if eq .Type "block" -}}
+<div class="math-block" data-tex="{{ $tex }}">$${{ $tex }}$$</div>
+{{- else -}}
+<span class="math-inline" data-tex="{{ $tex }}">\({{ $tex }}\)</span>
+{{- end -}}

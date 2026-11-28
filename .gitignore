@@ -4,6 +4,9 @@ emu/build-*/
 emu/disks/
 /dist/
 /_site/
+/site/public/
+/site/resources/
+/site/.hugo_build.lock
 
 # Nix & direnv
 .direnv/

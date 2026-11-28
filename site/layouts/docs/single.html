@@ -1,0 +1,59 @@
+{{ define "main" }}
+{{- $docs := partialCached "docs_ordered.html" . -}}
+{{- $meta := partial "doc_meta.html" . -}}
+{{- $datasheets := partialCached "datasheets_load.html" . -}}
+
+{{- /* Compute ordered prev/next matching sidebar order */ -}}
+{{- $prev := false -}}
+{{- $next := false -}}
+{{- range $idx, $item := $docs -}}
+  {{- if eq $item.rel_md $meta.rel_md -}}
+    {{- if gt $idx 0 }}{{ $prev = index $docs (sub $idx 1) }}{{ end -}}
+    {{- if lt (add $idx 1) (len $docs) }}{{ $next = index $docs (add $idx 1) }}{{ end -}}
+  {{- end -}}
+{{- end -}}
+
+{{- /* Render inline [DONE], [PARTIAL], [WIP], [TODO] status tokens in page content */ -}}
+{{- $content := .Content -}}
+{{- range $key, $info := hugo.Data.docs_catalog.statusMeta -}}
+  {{- $badge := partial "status_token.html" $key -}}
+  {{- $pat := printf `(?:<code>)?\[%s\](?:</code>)?` $info.label -}}
+  {{- $content = replaceRE $pat $badge $content -}}
+{{- end -}}
+
+<div class="docs-shell">
+  {{ partial "sidebar.html" (dict "page" . "docs" $docs) }}
+  <article class="pane">
+    <div class="pane-titlebar">
+      {{- if $meta.status }}
+      <span class="pane-titlebar-left"><span>{{ $meta.section }}</span>{{ partial "status_token.html" $meta.status }}</span>
+      {{- else }}
+      <span>{{ $meta.section }}</span>
+      {{- end }}
+      <span class="pane-titlebar-meta">
+        {{- if site.Params.repoUrl -}}
+        <a href="{{ strings.TrimRight "/" site.Params.repoUrl }}/blob/main/docs/{{ $meta.rel_md }}" target="_blank" rel="noopener">docs/{{ $meta.rel_md }}</a>
+        {{- else -}}
+        docs/{{ $meta.rel_md }}
+        {{- end -}}
+      </span>
+    </div>
+    <div class="pane-body doc-content">
+      {{ $content | safeHTML }}
+      {{ partial "related_datasheets.html" (dict "page" . "meta" $meta "datasheets" $datasheets) }}
+      <nav class="doc-pager" aria-label="Document Pagination">
+        {{- if $prev }}
+        <a href="{{ $prev.page.RelPermalink }}">&larr; {{ $prev.title }}</a>
+        {{- else }}
+        <span></span>
+        {{- end }}
+        {{- if $next }}
+        <a href="{{ $next.page.RelPermalink }}">{{ $next.title }} &rarr;</a>
+        {{- else }}
+        <span></span>
+        {{- end }}
+      </nav>
+    </div>
+  </article>
+</div>
+{{ end }}

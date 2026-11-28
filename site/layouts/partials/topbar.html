@@ -1,0 +1,41 @@
+{{- $page := .page -}}
+{{- $meta := .meta -}}
+{{- $relMd := index $meta "rel_md" | default "" -}}
+{{- $navActive := "" -}}
+{{- if $page.IsHome -}}
+  {{- $navActive = "home" -}}
+{{- else if eq $page.Section "datasheets" -}}
+  {{- $navActive = "datasheets" -}}
+{{- else if eq $relMd "HISTORY.md" -}}
+  {{- $navActive = "history" -}}
+{{- else if eq $relMd "ROADMAP.md" -}}
+  {{- $navActive = "roadmap" -}}
+{{- else if eq $page.Section "docs" -}}
+  {{- $navActive = "docs" -}}
+{{- end -}}
+
+{{- $homeUrl := "" | relURL -}}
+{{- $docsPage := site.GetPage "/docs" -}}
+{{- $dsPage := site.GetPage "/datasheets" -}}
+{{- $histPage := site.GetPage "/docs/HISTORY.md" -}}
+{{- $roadPage := site.GetPage "/docs/ROADMAP.md" -}}
+
+<header class="genera-topbar">
+  <div class="genera-topbar-inner">
+    <a class="genera-brand" href="{{ $homeUrl }}" data-hint="Ivory XL1200 Home">
+      <span class="genera-brand-badge">{{ site.Params.brandBadge }}</span>
+      <span>{{ site.Params.brandTitle }}</span>
+    </a>
+    <nav class="genera-nav" aria-label="Primary">
+      <a href="{{ $homeUrl }}"{{ if eq $navActive "home" }} class="active"{{ end }}>Overview</a>
+      <a href="{{ $homeUrl }}#quickstart">Quickstart</a>
+      <a href="{{ $homeUrl }}#screenshots">Screenshots</a>
+      {{- with $docsPage }}<a href="{{ .RelPermalink }}"{{ if eq $navActive "docs" }} class="active"{{ end }}>Docs</a>{{ end }}
+      {{- with $dsPage }}<a href="{{ .RelPermalink }}"{{ if eq $navActive "datasheets" }} class="active"{{ end }}>Datasheets</a>{{ end }}
+      {{- with $histPage }}<a href="{{ .RelPermalink }}"{{ if eq $navActive "history" }} class="active"{{ end }}>History</a>{{ end }}
+      {{- with $roadPage }}<a href="{{ .RelPermalink }}"{{ if eq $navActive "roadmap" }} class="active"{{ end }}>Roadmap</a>{{ end }}
+      {{- with site.Params.repoUrl }}<a href="{{ . }}" target="_blank" rel="noopener">GitHub</a>{{ end }}
+      <button id="polarity-toggle" class="genera-btn" type="button" data-hint="Toggle Black-on-White / White-on-Black display polarity (defaults to system preference)">Polarity: BOW</button>
+    </nav>
+  </div>
+</header>

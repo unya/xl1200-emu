@@ -1,0 +1,54 @@
+{{- $dest := .Destination -}}
+{{- $text := .Text -}}
+{{- $title := .Title -}}
+{{- if or (strings.HasPrefix $dest "http://") (strings.HasPrefix $dest "https://") (strings.HasPrefix $dest "mailto:") -}}
+<a href="{{ $dest | safeURL }}"{{ with $title }} title="{{ . }}"{{ end }} target="_blank" rel="noopener">{{ $text | safeHTML }}</a>
+{{- else if strings.HasPrefix $dest "#" -}}
+<a href="{{ $dest | safeURL }}"{{ with $title }} title="{{ . }}"{{ end }}>{{ $text | safeHTML }}</a>
+{{- else -}}
+  {{- $parts := split $dest "#" -}}
+  {{- $pathPart := index $parts 0 -}}
+  {{- $anchor := "" -}}
+  {{- if gt (len $parts) 1 }}{{ $anchor = printf "#%s" (index $parts 1) }}{{ end -}}
+
+  {{- /* Root-relative Hugo URL (e.g. /docs/hardware-reference/...) */ -}}
+  {{- if strings.HasPrefix $pathPart "/" -}}
+<a href="{{ (strings.TrimPrefix "/" $pathPart) | relURL }}{{ $anchor }}"{{ with $title }} title="{{ . }}"{{ end }}>{{ $text | safeHTML }}</a>
+  {{- else -}}
+    {{- $baseDir := "" -}}
+    {{- with .Page.File -}}
+      {{- $baseDir = replace .Dir "\\" "/" -}}
+    {{- end -}}
+    {{- $resolved := path.Clean (printf "%s%s" $baseDir $pathPart) -}}
+    {{- $resolved = strings.TrimPrefix "./" $resolved -}}
+    {{- $target := false -}}
+
+    {{- /* 1. Exact Hugo page match (e.g. docs/ROADMAP.md, docs/emulator/README.md) */ -}}
+    {{- with site.GetPage (printf "/%s" $resolved) -}}
+      {{- $target = . -}}
+    {{- end -}}
+
+    {{- /* 2. Directory link (e.g. ./ or emulator/ -> README.md or /docs/) */ -}}
+    {{- if not $target -}}
+      {{- with site.GetPage (printf "/%s/README.md" (strings.TrimRight "/" $resolved)) -}}
+        {{- $target = . -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (not $target) (eq (strings.TrimRight "/" $resolved) "docs") -}}
+      {{- with site.GetPage "/docs" -}}
+        {{- $target = . -}}
+      {{- end -}}
+    {{- end -}}
+
+    {{- if $target -}}
+<a href="{{ $target.RelPermalink }}{{ $anchor }}"{{ with $title }} title="{{ . }}"{{ end }}>{{ $text | safeHTML }}</a>
+    {{- else if and (strings.HasPrefix $resolved "docs/") (strings.HasSuffix $resolved ".html") -}}
+<a href="{{ $resolved | relURL }}{{ $anchor }}"{{ with $title }} title="{{ . }}"{{ end }}>{{ $text | safeHTML }}</a>
+    {{- else if site.Params.repoUrl -}}
+      {{- $cleanRepo := strings.TrimLeft "./" $resolved -}}
+<a href="{{ strings.TrimRight "/" site.Params.repoUrl }}/blob/main/{{ $cleanRepo }}{{ $anchor }}"{{ with $title }} title="{{ . }}"{{ end }} target="_blank" rel="noopener">{{ $text | safeHTML }}</a>
+    {{- else -}}
+<a href="{{ "docs/" | relURL }}"{{ with $title }} title="{{ . }}"{{ end }}>{{ $text | safeHTML }}</a>
+    {{- end -}}
+  {{- end -}}
+{{- end -}}

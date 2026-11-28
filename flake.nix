@@ -74,18 +74,12 @@
           ] ++ lib.optional (mingwPkgs.windows ? mcfgthreads) mingwPkgs.windows.mcfgthreads)
         );
 
-        sitePython = pkgs.python3.withPackages (ps: [
-          ps.markdown
-          ps.pygments
-        ]);
-
         siteSrc = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.difference
             (lib.fileset.unions [
               ./docs
               ./site
-              ./scripts/build-site.py
               ./scripts/assets.tsv
               ./README.md
               ./LICENSE
@@ -105,7 +99,7 @@
           zip
           patchelf
           makeself
-          sitePython
+          hugo
           xorg-server # provides Xephyr
           poke # GNU Poke for .pk pickle analysis
           curl # scripts/fetch-assets.sh
@@ -296,11 +290,11 @@
             version = "0.1.0";
             src = siteSrc;
 
-            nativeBuildInputs = [ sitePython ];
+            nativeBuildInputs = [ pkgs.hugo ];
 
             buildPhase = ''
               runHook preBuild
-              python3 scripts/build-site.py --root "$PWD" --out "$PWD/_site"
+              hugo --noBuildLock --source site --destination "$PWD/_site" --minify
               runHook postBuild
             '';
 
