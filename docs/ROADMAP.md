@@ -25,6 +25,7 @@
 | **Tier 2** | **8** | [`docs/color-graphics-plan.md`](color-graphics-plan.md) | Authentic VMEbus color hardware: Univision UDC-3400 (3× Bt458 RAMDACs + Intel 82786 GP) → Symbolics FrameThrower (Photon + AVP), dual-head SDL3 + `microui` | Uses `vme-bus-plan.md` | `vme-bus-plan.md` |
 | **Tier 3** | **9** | [`docs/platforms-and-ci-plan.md`](platforms-and-ci-plan.md) | Generic x86-64 fast assembly loop + Linux/Windows Release CI (Primary) → **ARM64 (`aarch64`) Linux & NEON/ASM** (Second Tier) → **macOS portability notes** (Lowest Priority) | **None** (runtime tier table) | — |
 | **Tier 3** | **10** | [`docs/genera-pv.md`](genera-pv.md) *(Separate `IVFB` Card)* | Optional separate VME Linear Color Framebuffer card (`IVFB` at `0x1400_0000`, `screen_id = 1..4`) decoupled from `IVPV` | Uses `vme-bus-plan.md` | `vme-bus-plan.md`, `genera-pv.md` |
+| **Tier 3** | **11** | [`docs/genera-autoinstall-plan.md`](genera-autoinstall-plan.md) | Optional unattended Genera 8.3 layered-products installer (extending `install-genera-8.3-from-cdrom.sh` for C/Fortran/Pascal/Color/CLIM/Statice/Joshua + incremental world save) | **None** (Automation scripts only) | — |
 
 ---
 

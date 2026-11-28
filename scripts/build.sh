@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Easy-build helper for the clean-room Symbolics XL1200 emulator.
+# Uses Nix to prepare reproducible toolchains and build selectable targets.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+OUT_DIR="${REPO_ROOT}/dist"
+SITE_DIR="${REPO_ROOT}/_site"
+RUN_TESTS=0
+SERVE_SITE=0
+SERVE_PORT="8080"
+REPO_URL=""
+TARGETS=()
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [TARGET...] [OPTIONS]
+
+Targets:
+  linux          Build local Linux binaries (ivory-xl1200, libivory_core.so, ivory-fep-convert)
+  windows        Cross-compile Windows x86_64 binaries + DLLs and package a .zip archive
+  win32          Alias for 'windows'
+  linux-bundle   Build self-contained Linux x86_64 .tar.gz and single-file .run bundle (zero FUSE)
+  site           Build the static documentation website into _site/
+  all            Build linux, windows, linux-bundle, and site
+
+Options:
+  --test               Run unit tests for selected build targets (Linux tests / Wine test-win)
+  --out-dir <dir>      Output directory for staged binaries and archives (default: dist/)
+  --site-dir <dir>     Output directory for static site build (default: _site/)
+  --repo-url <url>     GitHub repository URL for source links on the website
+  --serve              Serve the built static site locally after building 'site'
+  --port <port>        Local HTTP preview port for --serve (default: 8080)
+  -h, --help           Show this help message
+
+Examples:
+  ./scripts/build.sh linux --test
+  ./scripts/build.sh windows --test
+  ./scripts/build.sh linux-bundle
+  ./scripts/build.sh site --serve
+  ./scripts/build.sh all --test
+EOF
+}
+
+need_nix() {
+    if ! command -v nix >/dev/null 2>&1; then
+        echo "error: 'nix' is required for scripts/build.sh (or build directly with 'make -C emu all')." >&2
+        exit 1
+    fi
+}
+
+interactive_select() {
+    echo "Ivory XL1200 — Select build target:"
+    echo "  1) linux          (local Linux x86_64 binaries)"
+    echo "  2) windows        (MinGW-w64 Windows x86_64 + .zip archive)"
+    echo "  3) linux-bundle   (self-contained Linux .tar.gz + .run via Nix)"
+    echo "  4) site           (static website + docs -> _site/)"
+    echo "  5) all            (all targets)"
+    printf "Choice [1-5]: "
+    read -r choice
+    case "${choice}" in
+        1) TARGETS=("linux") ;;
+        2) TARGETS=("windows") ;;
+        3) TARGETS=("linux-bundle") ;;
+        4) TARGETS=("site") ;;
+        5) TARGETS=("all") ;;
+        *) echo "Cancelled." >&2; exit 1 ;;
+    esac
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        linux|windows|win32|linux-bundle|site|all)
+            TARGETS+=("$1")
+            shift
+            ;;
+        --test)
+            RUN_TESTS=1
+            shift
+            ;;
+        --out-dir)
+            [[ $# -ge 2 ]] || { echo "error: --out-dir requires a path" >&2; exit 1; }
+            OUT_DIR="$2"
+            shift 2
+            ;;
+        --site-dir)
+            [[ $# -ge 2 ]] || { echo "error: --site-dir requires a path" >&2; exit 1; }
+            SITE_DIR="$2"
+            shift 2
+            ;;
+        --repo-url)
+            [[ $# -ge 2 ]] || { echo "error: --repo-url requires a URL" >&2; exit 1; }
+            REPO_URL="$2"
+            shift 2
+            ;;
+        --serve)
+            SERVE_SITE=1
+            shift
+            ;;
+        --port)
+            [[ $# -ge 2 ]] || { echo "error: --port requires a number" >&2; exit 1; }
+            SERVE_PORT="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument '$1'" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ ${#TARGETS[@]} -eq 0 ]]; then
+    if [[ -t 0 ]]; then
+        interactive_select
+    else
+        usage
+        exit 0
+    fi
+fi
+
+need_nix
+mkdir -p "${OUT_DIR}"
+
+build_linux() {
+    echo "==> Building local Linux binaries via Nix devShell..."
+    local make_targets="all"
+    if [[ "${RUN_TESTS}" -eq 1 ]]; then
+        make_targets="all test"
+    fi
+    (cd "${REPO_ROOT}" && nix develop --command make -C emu -j"$(nproc)" ${make_targets})
+
+    local stage="${OUT_DIR}/linux-x86_64"
+    mkdir -p "${stage}"
+    cp -f "${REPO_ROOT}/emu/build/ivory-xl1200" "${stage}/"
+    cp -f "${REPO_ROOT}/emu/build/libivory_core.so" "${stage}/"
+    cp -f "${REPO_ROOT}/emu/build/ivory-fep-convert" "${stage}/"
+    cp -f "${REPO_ROOT}/emu/xl1200.scm.example" "${stage}/"
+    echo "==> Linux binaries staged in ${stage}/"
+}
+
+build_windows() {
+    echo "==> Cross-compiling Windows x86_64 distribution via Nix .#mingw..."
+    local make_targets="all dist-win"
+    if [[ "${RUN_TESTS}" -eq 1 ]]; then
+        make_targets="all dist-win test-win"
+    fi
+    (cd "${REPO_ROOT}" && nix develop .#mingw --command make -C emu TARGET_OS=windows -j"$(nproc)" ${make_targets})
+
+    local zip_path="${OUT_DIR}/ivory-xl1200-windows-x86_64.zip"
+    rm -f "${zip_path}"
+    local tmp_stage
+    tmp_stage="$(mktemp -d)"
+    trap 'rm -rf "${tmp_stage}"' RETURN
+    mkdir -p "${tmp_stage}/ivory-xl1200-windows-x86_64"
+    cp -r "${REPO_ROOT}/emu/build-win/dist/"* "${tmp_stage}/ivory-xl1200-windows-x86_64/"
+    cp -f "${REPO_ROOT}/LICENSE" "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${tmp_stage}/ivory-xl1200-windows-x86_64/"
+
+    (cd "${tmp_stage}" && nix develop "${REPO_ROOT}" --command zip -rq "${zip_path}" ivory-xl1200-windows-x86_64)
+    echo "==> Windows x86_64 archive created: ${zip_path}"
+}
+
+build_linux_bundle() {
+    echo "==> Building self-contained Linux x86_64 bundle via Nix (.#linux-bundle)..."
+    local out_link="${OUT_DIR}/.result-linux-bundle"
+    (cd "${REPO_ROOT}" && nix build .#linux-bundle -o "${out_link}")
+    cp -f "${out_link}/ivory-xl1200-linux-x86_64.tar.gz" "${OUT_DIR}/"
+    cp -f "${out_link}/ivory-xl1200-linux-x86_64.run" "${OUT_DIR}/"
+    chmod +x "${OUT_DIR}/ivory-xl1200-linux-x86_64.run"
+    rm -f "${out_link}"
+    echo "==> Self-contained Linux bundles written:"
+    echo "    ${OUT_DIR}/ivory-xl1200-linux-x86_64.tar.gz"
+    echo "    ${OUT_DIR}/ivory-xl1200-linux-x86_64.run"
+}
+
+build_site() {
+    echo "==> Building static website into ${SITE_DIR}..."
+    local extra_args=()
+    if [[ -n "${REPO_URL}" ]]; then
+        extra_args+=(--repo-url "${REPO_URL}")
+    fi
+    (cd "${REPO_ROOT}" && nix develop --command python3 scripts/build-site.py --root "${REPO_ROOT}" --out "${SITE_DIR}" "${extra_args[@]}")
+    echo "==> Static website built: ${SITE_DIR}/index.html"
+    if [[ "${SERVE_SITE}" -eq 1 ]]; then
+        echo "==> Serving ${SITE_DIR} at http://127.0.0.1:${SERVE_PORT}/ (Ctrl+C to stop)"
+        (cd "${REPO_ROOT}" && nix develop --command python3 -m http.server --bind 127.0.0.1 --directory "${SITE_DIR}" "${SERVE_PORT}")
+    fi
+}
+
+for target in "${TARGETS[@]}"; do
+    case "${target}" in
+        linux)
+            build_linux
+            ;;
+        windows|win32)
+            build_windows
+            ;;
+        linux-bundle)
+            build_linux_bundle
+            ;;
+        site)
+            build_site
+            ;;
+        all)
+            build_linux
+            build_windows
+            build_linux_bundle
+            build_site
+            ;;
+    esac
+done

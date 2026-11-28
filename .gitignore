@@ -2,6 +2,8 @@
 emu/build/
 emu/build-*/
 emu/disks/
+/dist/
+/_site/
 
 # Nix & direnv
 .direnv/
