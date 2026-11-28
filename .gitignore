@@ -22,6 +22,7 @@ result-*
 # scripts/fetch-linux-vlm.sh, or user-supplied). Never commit these.
 /I_Machine/
 /bitsavers/
+/datasheets/
 /ivory-fep-roms/
 /linux-vlm/
 /docs/reference/macivory/

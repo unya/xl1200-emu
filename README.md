@@ -121,8 +121,9 @@ None of the following files are distributed with or linked from this repository:
 Developer docs in `docs/` cite public scans of Symbolics manuals and the MacIvory Support 4.2 disk image. Fetch them into git-ignored local paths with pinned SHA-256 verification ([`scripts/assets.tsv`](scripts/assets.tsv)):
 
 ```bash
-scripts/fetch-assets.sh --docs       # bitsavers PDFs -> I_Machine/, bitsavers/
-scripts/fetch-assets.sh --check      # verify sha256 of local copies (offline)
+scripts/fetch-assets.sh --docs        # bitsavers Symbolics PDFs -> I_Machine/, bitsavers/
+scripts/fetch-assets.sh --datasheets  # XL1200 / Merlin-II / VME chip datasheets -> datasheets/
+scripts/fetch-assets.sh --check       # verify sha256 of local copies (offline)
 ```
 
 ---

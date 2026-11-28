@@ -71,3 +71,29 @@ For the C11 emulator implementation of these peripherals and host backends, see 
 7. **CDR Code Preservation on `data-write` and `bind-write`**: Memory cycle types `data-write` (`1`, used by `rplaca`, `rplacd`, `%p-store-contents`, `aset-1`) and `bind-write` (`5` / `3`) overwrite only bits `<37:0>` (`DTP` + `POINTER`), preserving the target memory word's existing 2-bit `CDR` code (`<39:38>`). Raw writes (`%memory-write` `#o234`, `%block-k-write` `#o030..#o033`) overwrite all 40 bits.
 8. **Fake Access Bits in `VMA=PMA` (Zone 31) and `DTP-PHYSICAL-ADDRESS`**: Unmapped accesses synthesize `write_protect = 0`, `transport_trap = 0`, `modified = 1`, and `ephemeral_reference = 0x1F` so they never trigger PHT-update traps or GC transport traps.
 9. **64-Bit Host (`LP64`) Struct Alignment for `EmbCommArea`**: Always use `int32_t` / `uint32_t` (never 64-bit `long`) for `EmbWord`, `EmbPtr`, and `EmbSignalMask` so every field in `EmbCommArea` and `EmbChannel` matches the 1-word (4-byte VME Data) hardware stride.
+
+---
+
+## 4. Component Datasheets Archive (`datasheets/`)
+
+Public datasheets and vendor reference manuals for the off-the-shelf ICs on the XL1200, Merlin-II motherboard, and planned VMEbus / Univision UDC-3400 color boards are pinned by SHA-256 in [`scripts/assets.tsv`](../../scripts/assets.tsv) and fetched into the git-ignored local `datasheets/` directory with:
+
+```bash
+scripts/fetch-assets.sh --datasheets
+scripts/fetch-assets.sh --datasheets --check
+```
+
+| Chip | Role on XL1200 / Merlin-II / VME | Archived PDF(s) (`datasheets/`) | Source |
+| :--- | :--- | :--- | :--- |
+| **Intel 82C54** | Merlin-II Programmable Interval Timer (`0x08000000`) | `intel_82C54_pit.pdf` | MIT PDOS |
+| **Intel 8237A** | Merlin-II Serial DMA Controller (`0x44014xxx`) | `intel_8237A_dmac.pdf` | MIT PDOS |
+| **Mostek MK48T02 / ST M48T02** | Merlin-II 2 KiB Timekeeper NVRAM & TOD Clock (`0x09000000`) | `st_M48T02_MK48T02_timekeeper.pdf` | Internet Archive |
+| **Western Digital WD33C93A** | Merlin-II SCSI-2 Bus Interface Controller (`0x44015000`) | `wd_WD33C93A_scsi_datasheet.pdf`, `wd_WD33C93A_datasheet_and_appnotes_1990.pdf` | Bitsavers |
+| **Intel 82586** | Merlin-II IEEE 802.3 Ethernet LAN Coprocessor (`0x44016000`) | `intel_82586_lan_coprocessor.pdf`, `intel_82586_reference_manual_1983.pdf` | Bitsavers |
+| **Signetics / Philips SCN68562 (SCN26562)** | Merlin-II Dual Universal Serial Comm Controller (DUSCC) | `signetics_1991_IC019_data_comm_SCN68562.pdf` *(1991 IC019 Databook)* | Bitsavers |
+| **National Semiconductor DP8466 / DP8466A** | Merlin-II ESDI Disk Data Controller | `national_1988_mass_storage_DP8466.pdf`, `national_DP8466A_AN0500_esdi_1987.pdf` | Bitsavers |
+| **VTC / Cypress VIC068A** | Merlin-II VMEbus Interface Controller | `cypress_VIC068A_VAC068A_users_guide.pdf` | Bitsavers |
+| **Intel 82786** | Univision UDC-3400 CHMOS Graphics Coprocessor (VME) | `intel_82786_preliminary_datasheet_1986.pdf`, `intel_82786_users_manual.pdf` | Bitsavers |
+| **Brooktree Bt458** | Univision UDC-3400 Triple 8-bit Color RAMDAC (VME) | `brooktree_1989_product_databook_Bt458.pdf` *(1989 Product Databook)* | Bitsavers |
+| **Weitek WTL3164 / WTL3364** | XL1200 64-bit IEEE-754 FPA *(standalone datasheet not publicly archived)* | Closest Weitek FPDP family sheets: `weitek_WTL3132_3332_fpdp_1988.pdf`, `weitek_WTL1164_1165_64bit_ieee_1986.pdf`, `weitek_WTL3167_coprocessor_1988.pdf` | Bitsavers |
+| **AMD Am8158** | XL1200 Monochrome Video Timing Controller | *Not archived on Bitsavers or Internet Archive; register semantics documented in Volume 5.* | — |

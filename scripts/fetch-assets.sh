@@ -6,10 +6,11 @@
 # the MacIvory Support 4.2 disk image on archive.org, and text extracts
 # derived from them). Every file is pinned by sha256 in scripts/assets.tsv.
 #
-# Usage: scripts/fetch-assets.sh [--docs] [--macivory] [--extract-text]
-#                                [--check] [--dry-run] [-h|--help]
+# Usage: scripts/fetch-assets.sh [--docs] [--datasheets] [--macivory]
+#                                [--extract-text] [--check] [--dry-run] [-h|--help]
 #
-#   --docs          download bitsavers PDFs into I_Machine/ and bitsavers/
+#   --docs          download bitsavers Symbolics PDFs into I_Machine/ and bitsavers/
+#   --datasheets    download XL1200/Merlin-II/VME chip datasheets into datasheets/
 #   --macivory      download the MacIvory Support 4.2 HFS image from archive.org
 #                   and extract docs/reference/macivory/{substrate,fep}/
 #                   (needs hfsutils: hmount/hcopy/humount)
@@ -49,11 +50,12 @@ MACIVORY_IMG_URL='https://archive.org/download/mac-ivory-support-4-2.img/MacIvor
 MACIVORY_IMG_SHA256='214b5dbb1fffbd544c009456a869b4d01157d480e26d9f490fa98aa3831cb0f0'
 CACHE="${IVORY_ASSET_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ivory-assets}"
 
-do_docs=0 do_mac=0 do_text=0 check=0 dry=0
+do_docs=0 do_ds=0 do_mac=0 do_text=0 check=0 dry=0
 usage() { sed -n '3,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; }
 while (($#)); do
   case "$1" in
     --docs) do_docs=1 ;;
+    --datasheets) do_ds=1 ;;
     --macivory) do_mac=1 ;;
     --extract-text) do_text=1 ;;
     --check) check=1 ;;
@@ -63,7 +65,7 @@ while (($#)); do
   esac
   shift
 done
-if ((do_docs + do_mac + do_text == 0)); then do_docs=1 do_mac=1 do_text=1; fi
+if ((do_docs + do_ds + do_mac + do_text == 0)); then do_docs=1 do_ds=1 do_mac=1 do_text=1; fi
 
 cd "$ROOT"
 need() { command -v "$1" >/dev/null 2>&1 || { echo "fetch-assets: '$1' not found (try: nix develop)" >&2; exit 3; }; }
@@ -86,6 +88,7 @@ while IFS=$'\t' read -r dest sha size url kind; do
   row="$dest"$'\t'"$sha"$'\t'"$size"$'\t'"$url"
   case "$kind" in
     download) ((do_docs)) && ROWS_DL+=("$row") ;;
+    datasheet) ((do_ds)) && ROWS_DL+=("$row") ;;
     hfs-extract) ((do_mac)) && ROWS_HFS+=("$row") ;;
     derived) ((do_text)) && ROWS_DER+=("$row") ;;
     *) echo "fetch-assets: unknown kind '$kind' for $dest" >&2; exit 4 ;;
