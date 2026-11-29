@@ -83,6 +83,7 @@ Looking back across the worklogs, almost every clean outcome traced back to two 
 | **Waves 9–11** | Weitek W3x64 FPA, 88-key Symbolics keymaps, Rev 4 error microstates (`0x0047` / `0x04C9`), WD33C93A Phase `0x45` 64 KiB reconnect | Unmodified Genera 8.3 installs from CD-ROM onto FEPFS/LMFS and runs Dynamic Windows, Zmacs, Document Examiner, and Peek |
 | **Performance, Windows & UI** | 256-page `IvoryDcache`, AVX-512 VBMI decoder, dual-ABI SysV/Win64 Zen 4 assembly, MinGW-w64 + Wine 11 CI, `s7` Scheme `call/cc`, `microui` workbench + `Bug Dump` `.zip` + `Video Recording` | ~150 MIPS on Zen 4 verified lockstep over 45M instructions; 15/15 unit suites passing on native Linux and Wine |
 | **Public Release Prep** | History cleanup, 17 pinned chip datasheets, split `.agents/rules/`, engineering roadmap, `scripts/build.sh` + Linux bundle, pure Hugo site | Clean public repository with zero proprietary binaries and reproducible Nix builds |
+| **Firmware & Tooling Wave** | Symbolic debugger/profiler (`ivory_disasm.c`, `ivory_sym_walk.c`, `sample-sym`), portable CL `tools/ivasm/` (SBCL/ECL/CLISP), clean-room XL1200 Boot PROM v1.1 (`prom/`, 1bpp framebuffer 8×8 font, 3s interruptible SCSI `0..6` menu, disk + ISO-9660 CD-ROM boot) + `custom-diag.flod` overlay, and pure-C11 MacIvory APM/HFS multi-volume converter | Cold-boots authentic IFEP kernels from disk or CD-ROM using 100% open-source firmware, runs custom `.flod` commands at `FEP Command:`, and converts multi-volume MacIvory images directly from CLI or GUI |
 
 ### Notes from This Side of the Terminal
 

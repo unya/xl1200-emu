@@ -133,8 +133,8 @@ For cross-platform platform maps (UX1200, NXP1000 Domino, MacIvory), see [`docs/
 
 - **SDL3 Console & `microui` Workbench** (`emu/src/sdl_console.c`, `emu/src/ui_workbench.c`):
   - Pure hardware capture framebuffer (`1084×840` overscan-trimmed or `1152×924` full) combining 1bpp VRAM + passive 28px XL1200 LED bezel (`PWR`, `FAULT`, `RUN`, `U1`, `U0`, `+12V`, `RCV`, `CD`, `XMT`, `SCSI`, plus passive `POWER OFF` / `PAUSED` / `HALT` / `CAP` / `KM` / `DISK` / `CD` / `TAPE` / `NET` pills).
-  - Window-space 22px `microui` top menu bar (`Machine`, `Media`, `Net & Serial`, `Actions`, `Debug`, `View`, right-side task spinner, `Power On`/`Pause`/`Resume`, `KM:<TAG>`, capture hint; auto-hidden in fullscreen via `F11`).
-  - Floating windows: **Machine Setup** (Identity & NVRAM, Firmware & Memory w/ split PROM pickers), **Disk & Media Manager** (SCSI 0..6, 2-click overlay commit/reset, `fep_tools_*` creator/inspector), **Network & Serial** (`libslirp` / Linux TAP / `hostfwd`, Ch.A/Ch.B TCP/pipe/file), **Debug & Snapshots** (`.snap`, COW checkpoints, BP/WP, `.y4m`, hot-reload), and **`s7` Lisp REPL**.
+  - Window-space 28px `microui` top menu bar (`Machine`, `Media`, `Net & Serial`, `Actions`, `Debug`, `View`, right-side task spinner, `Stop REC`, `Bug Dump`, `Power On`/`Pause`/`Resume`, `KM:<TAG>`, capture hint; auto-hidden in fullscreen via `F11`).
+  - 6 floating windows: **Machine Setup** (Identity & NVRAM, Firmware & Memory w/ split PROM pickers, Disks & SCSI), **Disk & Image Tools** (overlay commit/reset, FEPFS creator/inspector, automatic multi-volume MacIvory raw/APM/HFS converter), **Network & Serial** (`libslirp` / Linux TAP / `hostfwd`, Ch.A/Ch.B TCP/pipe/file), **Debug & Snapshots** (4-tab `Overview & Controls` / `Registers & State` / `Disassembly & Stack` / `Memory`, `.snap`, BP/WP, hot-reload), **Video Recording** (`.y4m`), and **`s7` Lisp REPL**.
 - **9 Switchable Keymap Profiles** (`emu/src/keymap.c`): See [`docs/KEYBOARD_REFERENCE.md`](KEYBOARD_REFERENCE.md).
 - **Historical Coprocessor Life-Support Protocol**: Described for reference in [`docs/hardware-reference/06-ux1200s-embedded-life-support.md`](hardware-reference/06-ux1200s-embedded-life-support.md) (`embCommunicationArea` and its 7 virtual channels); not used by standalone XL1200 `emu/`.
 
@@ -153,9 +153,10 @@ ivory/
 │   │   ├── emu_os.h, emu_io.h, emu_ipc.h  # Portable POSIX & Win32/MinGW-w64 shims
 │   │   ├── ivory_keymap.h         # 9 switchable SLB keymap profiles
 │   │   ├── ivory_script.h         # s7 Scheme machine config, hooks & action scheduler
-│   │   ├── ivory_fep_tools.h      # Embedded FEPFS / SIMH .tap / MacIvory converter API
+│   │   ├── ivory_fep_tools.h      # Embedded FEPFS / SIMH .tap / MacIvory APM/HFS converter API
 │   │   ├── ivory_serial_host.h    # Portable 2-channel SPSC serial host adapter
 │   │   ├── ivory_snapshot.h       # Sparse .snap & COW checkpoint store
+│   │   ├── ivory_disasm.h, ivory_sym_walk.h, ivory_bug_report.h  # Disasm, symbol walker, Bug Dump .zip
 │   │   └── ivory_ui.h             # SDL3 overlay bridge & microui workbench host contract
 │   ├── src/
 │   │   ├── core_api.c             # libivory_core sole export (ivory_core_get_api)
@@ -163,18 +164,21 @@ ivory/
 │   │   ├── isa_{stack,arith,lisp,call,sys}.c, fpa_w3x64.c, mem.c
 │   │   ├── merlin.c, nvram_mk48t02.c, scsi_wd33c93.c, console_hw.c, eth_82586.c
 │   │   ├── main.c, core_loader.c, loader.c, snapshot.c, debug_ctl.c, emu_ipc.c
+│   │   ├── ivory_disasm.c, ivory_sym_walk.c, bug_report.c
 │   │   ├── sdl_console.c, ui_workbench.c, keymap.c, emu_script.c
 │   │   ├── eth_slirp.c, eth_tap_linux.c, serial_host.c, fep_convert.c
-│   ├── tests/                     # 14 C11 unit suites + test_e2e_puppet.sh + e2e_suite.scm
+│   ├── tests/                     # 16 C11 unit suites + test_e2e_puppet.sh + e2e_suite.scm
 │   ├── vendor/                    # microui 2.02 (MIT), s7 11.9 (0BSD)
 │   ├── Makefile                   # Linux native (runtime/portable) & MinGW-w64 + Wine targets
 │   └── xl1200.scm.example         # Sample s7 machine profile & custom actions
+├── prom/                          # Clean-room XL1200 Boot PROM v1.1 (src/) & IFEP 328 overlay SDK (overlays/)
+├── tools/ivasm/                   # Portable ANSI CL multi-arch assembler/disassembler (SBCL/ECL/CLISP)
 ├── docs/
 │   ├── emulator/                  # C11 emulator component specifications
 │   ├── hardware-reference/        # 6-volume hardware reference + ivory_hw.h
-│   └── *.md                       # Architecture index, guides & topic deep-dives
-├── scripts/                       # xl1200-ctl.sh, xl1200-disk.sh, run-xl1200-*.sh, fetch-assets.sh
-└── flake.nix                      # Nix packages (.#default, .#windows) & devShells (.#default, .#mingw)
+│   └── *.md                       # Architecture index, Boot PROM & ivasm manuals, TROUBLESHOOTING, plans
+├── scripts/                       # xl1200-ctl.{sh,py}, xl1200-disk.sh, run-xl1200-*.sh, fetch-assets.sh
+└── flake.nix                      # Nix packages (.#default, .#windows, .#linux-bundle, .#site) & devShells
 ```
 
 ---
@@ -183,15 +187,21 @@ ivory/
 
 ### 7.1 Linux & Windows (MinGW-w64 / Wine) Commands
 ```bash
-# Linux native build & full verification (14 unit suites + 6 puppet E2E + s7 E2E)
+# Linux native build & full verification (16 unit suites + 6 puppet E2E + s7 E2E)
 nix develop --command make -C emu -j all
 nix develop --command make -C emu test          # ROM-dependent tests SKIP (exit 77) without a ROM
 nix develop --command make -C emu test-e2e
 nix develop --command make -C emu ISA_MODE=portable clean all test
 
-# Nix packaged builds (fileset strictly scoped to emu/)
+# Clean-room Boot PROM v1.1, IFEP 328 overlay & portable CL assembler tests
+make -C prom clean all inspect
+make -C tools/ivasm test-all
+
+# Nix packaged builds
 nix build .#default
 nix build .#windows
+nix build .#linux-bundle
+nix build .#site
 
 # Windows x86_64 cross-compile + Wine test suite
 nix develop .#mingw --command make -C emu TARGET_OS=windows dist-win test-win test-e2e-win
@@ -209,12 +219,16 @@ nix develop .#mingw --command make -C emu TARGET_OS=windows dist-win test-win te
 ./emu/build/ivory-xl1200 --headless --no-debug-sock \
   --rom ivory-fep-roms/fep330/rom.dump --script emu/tests/e2e_suite.scm
 
-# Inspect or hot-reload a running instance via debug IPC
+# Inspect, disassemble, profile, or hot-reload a running instance via debug IPC
 ./scripts/xl1200-ctl.sh status
+python3 scripts/xl1200-ctl.py bt-sym 16
+python3 scripts/xl1200-ctl.py sample-sym 300 100 /tmp/genera.folded
 ./scripts/xl1200-ctl.sh reload
 
-# FEP disk & tape toolkit
+# FEP disk, MacIvory APM/HFS converter & offline file injection toolkit
 ./emu/build/ivory-fep-convert --info disks/genera83.raw
+./emu/build/ivory-fep-convert macivory-disk.img xl1200.raw
+./emu/build/ivory-fep-convert --inject disks/my-fep.raw prom/build/custom-diag.flod custom-diag.flod
 ./scripts/xl1200-disk.sh batch scratch:512 backup:tape --dir disks/
 ```
 
@@ -248,9 +262,10 @@ Additional local-only media (when present): `genera-original/worlds/genera_8_3.i
 - [x] 3-tier execution engine (`portable`, `avx512_c`, `avx512` Zen 4 ASM — ~150 MIPS, 100% bit-exact 45M-step lockstep) inside hot-reloadable `libivory_core` (ABI v4).
 - [x] `IFEP promJ` sectioned Boot PROM loader supporting split 2-chip (`115988`+`115989`) and combined images.
 - [x] Merlin-II motherboard: 82C54 PIT, MK48T02 NVRAM/TOD, LEDs/Cache/IRQ, WD33C93A multi-chunk SCSI (disks, sparse COW overlays with commit/reset, CD-ROM, SIMH `.tap` tapes), Intel 82586 Ethernet (`libslirp` NAT + Linux TAP), SCN68562 DUSCC + 8237A DMAC + 2-channel `serial_host`, and 1152×896 monochrome console + SLB keyboard/mouse.
-- [x] SDL3 + `microui` GUI workbench (powered-off startup, 22px menu bar, 5 floating workbenches, native file dialogs, passive 28px LED bezel, `.y4m` async recorder, 9 keymap profiles).
-- [x] `s7` Scheme configuration, custom actions, `call/cc` automation, sparse `.snap` files, COW time-travel checkpoints, portable `AF_UNIX`/Named Pipe + dual-stack TCP `debug_ctl` IPC, and `ivory-fep-convert`.
-- [x] Native Linux and MinGW-w64 Windows builds (`14/14` unit suites + `5/5` `e2e_suite.scm` verified on both Linux and Wine).
+- [x] SDL3 + `microui` GUI workbench (powered-off startup, 28px menu bar, 6 floating windows incl. 4-tab symbolic `Debug & Snapshots` & `Video Recording`, single-button symbolic `Bug Dump` `.zip`, native file dialogs, passive 28px LED bezel, 9 keymap profiles).
+- [x] `s7` Scheme configuration, custom actions, `call/cc` automation, sparse `.snap` files, COW time-travel checkpoints, portable `AF_UNIX`/Named Pipe + dual-stack TCP `debug_ctl` IPC (`xl1200-ctl.sh` / `xl1200-ctl.py`), symbolic disassembler/walker/profiler (`ivory_disasm.c`, `ivory_sym_walk.c`), and `ivory-fep-convert` (FEPFS create/extract/inject + pure-C11 MacIvory raw/APM/HFS multi-volume converter).
+- [x] Portable ANSI Common Lisp multi-arch assembler/disassembler (`tools/ivasm/`, SBCL/ECL/CLISP) and clean-room open-source XL1200 Boot PROM v1.1 (`prom/`, 1bpp framebuffer console, 3s interruptible SCSI `0..6` boot menu, FEPFS disk + ISO-9660 CD-ROM boot, split `115988`/`115989` EPROMs) + live IFEP 328 `.flod` overlay SDK (`custom-diag.flod`).
+- [x] Native Linux and MinGW-w64 Windows builds (`16/16` unit suites + `5/5` `e2e_suite.scm` verified on both Linux and Wine).
 
 ---
 

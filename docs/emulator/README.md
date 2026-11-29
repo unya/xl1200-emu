@@ -18,9 +18,9 @@ flowchart TD
     subgraph Host["Host Shell Binary (ivory-xl1200 / ivory-xl1200.exe)"]
         MAIN["main.c (CLI, 2-Thread EmuRuntime, Lifecycle)"]
         SDL["sdl_console.c + keymap.c (SDL3 Console, LED Bezel, Y4M Rec)"]
-        UI["ui_workbench.c + vendor/microui (Top Menu Bar, 5 Floating Windows)"]
+        UI["ui_workbench.c + vendor/microui (Top Menu Bar, 6 Floating Windows)"]
         S7["emu_script.c + vendor/s7 (define-machine, Actions, call/cc Scheduler)"]
-        DBG["debug_ctl.c + emu_ipc.c (AF_UNIX / Named Pipe / Dual-Stack TCP)"]
+        DBG["debug_ctl.c + emu_ipc.c + ivory_disasm.c + ivory_sym_walk.c (IPC & Symbolic Debug)"]
         SNAP["snapshot.c (COW Checkpoints, Input Replay, Sparse .snap)"]
         NETSER["eth_slirp.c / eth_tap_linux.c + serial_host.c (Host Backends)"]
         LOAD["loader.c + fep_convert.c + core_loader.c (PROM/IFEP Load, ABI Loader)"]
@@ -65,7 +65,10 @@ flowchart TD
 - **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 console & LED strip, `microui` workbench windows & file dialogs, `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC, COW checkpoints, time-travel rewind/replay, and sparse `.snap` persistence.
 
 ### Related Repository References
-- **[Engineering Roadmap](../ROADMAP.md)** — Master priority-ordered index of completed and proposed next-phase plans (`debugger-profiler-plan.md`, `audio-plan.md`, `networking-chaosnet-plan.md`, `memory-expansion-plan.md`, `vme-bus-plan.md`, `genera-pv.md`, `color-graphics-plan.md`, `platforms-and-ci-plan.md`).
+- **[Engineering Roadmap](../ROADMAP.md)** — Completed milestones and remaining priority-ordered next-phase plans (`audio-plan.md`, `networking-chaosnet-plan.md`, `memory-expansion-plan.md`, `vme-bus-plan.md`, `genera-pv.md`, `color-graphics-plan.md`, `platforms-and-ci-plan.md`).
+- **[Clean-Room XL1200 Boot PROM & Overlays](../custom-boot-prom.md)** — Open-source `IFEP promJ` firmware (`prom/`, 3s interruptible SCSI `0..6` boot menu, framebuffer console) and `custom-diag.flod`.
+- **[Ivory Assembler & Disassembler](../ivory-assembler.md)** — Portable ANSI CL `tools/ivasm/` (`SBCL`/`ECL`/`CLISP`), canonical S-expression syntax shared with `ivory_disasm.c`, and container formats.
+- **[Troubleshooting & Live Debug Guide](../TROUBLESHOOTING.md)** — Beta-tester `Bug Dump` workflow, `scripts/xl1200-ctl.py`, `sample-sym` flamegraphs, and triage playbook.
 - **[Developer Guide](../DEVELOPER_GUIDE.md)** — Master hardware/Genera bringup reference and reverse-engineering invariants.
 - **[Hardware Reference](../hardware-reference/README.md)** — Clean-room hardware specification (`01` through `06` + `ivory_hw.h`).
 - **[Keyboard Reference](../KEYBOARD_REFERENCE.md)** — Symbolics SLB scancodes and host keymap profiles.
@@ -103,13 +106,15 @@ flowchart TD
 | [main.c](../../emu/src/main.c) | CLI parser (`EmuCliConfig`), 2-thread `EmuRuntime` coordinator, headless/step/puppet/GUI startup |
 | [core_loader.c](../../emu/src/core_loader.c) | Dynamic shared-library loader (`dlopen` / `LoadLibraryA`) & ABI v4 validation for `libivory_core` |
 | [loader.c](../../emu/src/loader.c) | 5-byte EPROM split/combined loader (`115988` + `115989` or `rom.dump`), IFEP `.fep`/`.flod` installer |
-| [fep_convert.c](../../emu/src/fep_convert.c) | Dual-use IFEP/EPROM toolkit (`fep_convert_lib.o` + standalone `ivory-fep-convert` CLI): unpack, inspect, create |
+| [fep_convert.c](../../emu/src/fep_convert.c) | Dual-use IFEP/EPROM toolkit (`fep_convert_lib.o` + standalone `ivory-fep-convert` CLI): unpack, inspect, create, `--extract`/`--inject`, MacIvory raw/APM/HFS multi-volume conversion |
 | [sdl_console.c](../../emu/src/sdl_console.c) | SDL3 window/renderer, VRAM overscan crop (`:trim` / `:full`), passive LED bezel, mouse capture, async `.y4m` recorder |
 | [keymap.c](../../emu/src/keymap.c) | Multi-profile host-to-Symbolics SLB translator (`9` built-in keyboard profiles, oneshot ASCII modifiers) |
-| [ui_workbench.c](../../emu/src/ui_workbench.c) | `microui` top menu bar (`28 px`), 6 floating workbench windows (incl. `Video Recording`), SDL3 native file dialogs, focus/capture arbitration |
-| [bug_report.c](../../emu/src/bug_report.c) | Clean-room PKZIP + RFC 1951 DEFLATE single-button beta-tester diagnostic archiver (`Bug Dump`) |
+| [ui_workbench.c](../../emu/src/ui_workbench.c) | `microui` top menu bar (`28 px`), 6 floating workbench windows (incl. 4-tab symbolic `Debug & Snapshots` & `Video Recording`), SDL3 native file dialogs, focus/capture arbitration |
+| [ivory_disasm.c](../../emu/src/ivory_disasm.c) | Clean-room 40-bit Ivory Rev 4/4A disassembler (`human` and canonical Lisp S-expression output shared with `tools/ivasm/`) |
+| [ivory_sym_walk.c](../../emu/src/ivory_sym_walk.c) | Read-only Genera symbol, function-header, stack-backtrace, object-summary, and trap-context walker |
+| [bug_report.c](../../emu/src/bug_report.c) | Clean-room PKZIP + RFC 1951 DEFLATE single-button beta-tester diagnostic archiver (`Bug Dump`) with symbolic PC disasm & backtraces |
 | [emu_script.c](../../emu/src/emu_script.c) | Embedded `s7` Scheme runtime: `(define-machine ...)` parser, surgical config saver, `(define-action ...)`, `call/cc` scheduler |
-| [debug_ctl.c](../../emu/src/debug_ctl.c) | Line-oriented debug/puppet protocol (`AF_UNIX` / Named Pipe / TCP / `--puppet`), breakpoints, profiler, screenshot dump |
+| [debug_ctl.c](../../emu/src/debug_ctl.c) | Line-oriented debug/puppet protocol (`AF_UNIX` / Named Pipe / TCP / `--puppet`), breakpoints, `disasm`/`bt-sym`/`inspect`/`trap-info`/`sample-sym`, screenshot dump |
 | [emu_ipc.c](../../emu/src/emu_ipc.c) | Portable non-blocking local socket / Win32 Named Pipe (`CreateNamedPipeA`) / dual-stack TCP server |
 | [snapshot.c](../../emu/src/snapshot.c) | COW 256-word dirty-page checkpoints (`IvoryCheckpointStore`), deterministic input log/replay, sparse `.snap` I/O |
 | [serial_host.c](../../emu/src/serial_host.c) | Non-blocking host serial backends (`none`, `tcp-listen:<[a]:port>`, `tcp:<[a]:port>`, `pipe:<name_or_path>`, `file:<path>`) |
@@ -128,6 +133,8 @@ flowchart TD
 | [ivory_serial_host.h](../../emu/include/ivory_serial_host.h) | `Xl1200SerialHost` backend configuration and polling API |
 | [ivory_script.h](../../emu/include/ivory_script.h) | `EmuMachineConfig`, `EmuScriptAction`, `EmuScriptHost`, and `emu_script_*` lifecycle/API |
 | [ivory_ui.h](../../emu/include/ivory_ui.h) | `XL1200_TOP_MENUBAR_HEIGHT` (`28`), `Xl1200UiOverlay` hook struct, `UiWorkbenchHost`, `UiWorkbenchTestState` |
+| [ivory_disasm.h](../../emu/include/ivory_disasm.h) | 40-bit Ivory Rev 4/4A disassembler API (`IVORY_DISASM_HUMAN`, `IVORY_DISASM_LISP`) |
+| [ivory_sym_walk.h](../../emu/include/ivory_sym_walk.h) | Read-only Genera symbol/function/backtrace/object/trap inspection API |
 | [ivory_bug_report.h](../../emu/include/ivory_bug_report.h) | `IvoryBugReportParams`, `ivory_bug_report_default_filename()`, `ivory_bug_report_save_zip()` |
 | [ivory_snapshot.h](../../emu/include/ivory_snapshot.h) | `IVORY_SNAP_MAGIC` (`"IVRY"`), `IvoryInputEvent`, `IvoryCheckpoint`, `IvoryCheckpointStore` |
 | [emu_os.h](../../emu/include/emu_os.h) | Cross-platform mutex, condvar, thread, monotonic ns timer, aligned alloc, mlock, `dlopen`/`LoadLibraryA` helpers |

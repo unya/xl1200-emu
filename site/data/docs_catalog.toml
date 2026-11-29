@@ -18,8 +18,11 @@ homeSections = [
 "HISTORY.md" = 10
 "ROADMAP.md" = 20
 "DEVELOPER_GUIDE.md" = 30
+"TROUBLESHOOTING.md" = 35
 "KEYBOARD_REFERENCE.md" = 40
 "genera-8.3-cdrom-install.md" = 50
+"custom-boot-prom.md" = 55
+"ivory-assembler.md" = 58
 "architecture.md" = 60
 
 [planOrder]
@@ -40,15 +43,15 @@ homeSections = [
 [statusOverrides]
 "cpu-acceleration-plan.md" = "done"
 "gui-scripting-windows-plan.md" = "done"
+"debugger-profiler-plan.md" = "done"
+"assembler-disassembler-plan.md" = "done"
+"custom-boot-prom-plan.md" = "done"
 "avx512.md" = "done"
 "networking-chaosnet-plan.md" = "partial"
 "platforms-and-ci-plan.md" = "partial"
 "genera-autoinstall-plan.md" = "partial"
-"debugger-profiler-plan.md" = "todo"
-"assembler-disassembler-plan.md" = "todo"
 "audio-plan.md" = "todo"
 "memory-expansion-plan.md" = "todo"
-"custom-boot-prom-plan.md" = "todo"
 "vme-bus-plan.md" = "todo"
 "genera-pv.md" = "todo"
 "color-graphics-plan.md" = "todo"

@@ -101,16 +101,20 @@ The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SD
    - `[Identity & NVRAM]`: Machine name, Merlin Main/IO serials, IO part number, Main/IO revisions, `Sony Monitor` toggle, Symbolics MAC (`08:00:05:..`) with `Gen Symbolics MAC` button, NVRAM file picker (`Browse...`), `Historical RTC` year override, and `Save NVRAM Now`.
    - `[Firmware & Memory]`: `Boot PROM low` (`115988` or combined `rom.dump`), `Boot PROM high` (`115989`), `IFEP Kernel`, RAM preset buttons (`8 MW` / `16 MW` / `32 MW` / `64 MW`), `Realtime Microsecond Clock`, `CPU Idle-Yield Power Saving`, and `Overscan Trim (1084x812)`.
    - `[Disks & SCSI]`: Targets 0–6 (FEP Units 7–13) SCSI image assignments (`Empty` / `Disk` / `CD-ROM` / `Tape`, `RW` / `RO` / `Ovl` mode, path textbox + native `Browse...` + `Clear`, optional `.ovl` overlay file path, `Apply Disk Changes Live`, and 2-click `Commit Ovl` / `Reset Ovl` for active overlays).
-2. **`Disk & Image Tools`** — Active attached SCSI summary with shortcut to `Machine Setup -> Disks & SCSI`, 2-click overlay commit/reset for active overlays, and the embedded FEPFS & Disk Image Toolkit (create initialized XL1200 FEPFS disk, create blank disk/tape, convert MacIvory image, inspect image metadata).
+2. **`Disk & Image Tools`** — Active attached SCSI summary with shortcut to `Machine Setup -> Disks & SCSI`, 2-click overlay commit/reset for active overlays, and the embedded FEPFS & Disk Image Toolkit (create initialized XL1200 FEPFS disk, create blank disk/tape, inspect image metadata including APM/HFS hidden volume inventories, and **Convert MacIvory...**, which automatically discovers and saves all MacIvory FEPFS volumes inside raw, Apple Partition Map, or Classic HFS images as `<base>_<vol><ext>`).
 3. **`Network & Serial`** — Network backend mode (`None`, `User NAT (slirp)`, `Linux TAP`), CIDR, host port-forwarding rules, and Serial A/B (`none`, `tcp-listen:<[a]:port>`, `tcp:<[a]:port>`, `pipe:<name_or_path>`, `file:<path>`) for the Signetics SCN68562 DUSCC Ch.A & Ch.B attach/apply controls.
-4. **`Debug & Snapshots`** — Live `PC`/`SP`/`FP`/`LP`/`LED`/`instr_count` readout, `Save Bug Dump (.zip)...`, `Save .snap...` / `Load .snap...`, `Video Recording...` / `Stop .y4m Rec`, `Screenshot...` (`.pbm`/`.ppm`), `Reload Core`, COW checkpoint table (`Take`, `Restore`, `Pin`, `Del`, auto-interval/max/TTL, `Rewind -1`, `Goto instr`), and Breakpoints (`0..7`) + VMA/PMA Write Watchpoints (`0..3`).
+4. **`Debug & Snapshots`** — 4-tab live symbolic debugger and checkpoint workbench:
+   - `[Overview & Controls]`: Live `PC`/`SP`/`FP`/`LP`/`LED`/`instr_count` readout, `Save Bug Dump (.zip)...`, `Save .snap...` / `Load .snap...`, `Video Recording...` / `Stop .y4m Rec`, `Screenshot...` (`.pbm`/`.ppm`), `Reload Core`, COW checkpoint table (`Take`, `Restore`, `Pin`, `Del`, auto-interval/max/TTL, `Rewind -1`, `Goto instr`), and Breakpoints (`0..7`) + VMA/PMA Write Watchpoints (`0..3`).
+   - `[Registers & State]`: Full Ivory Rev 4 CPU registers, BAR0–3, `US-CLK`/`PREEMPT`, `ZONE-OLD`/`EPH-OLD`, W3x64 FPA status, and decoded active trap context (`trap_mode`, vector, handler, Rev 4 microstate).
+   - `[Disassembly & Stack]`: Live 40-bit disassembly around `PC` (or custom VMA) in human or canonical Lisp S-expression mode (`ivory_disasm.c`) alongside a symbolic control-stack backtrace (`ivory_sym_walk.c`) with resolved Genera function names.
+   - `[Memory]`: Side-effect-free VMA/PMA memory and Genera tagged object inspector.
 5. **`Video Recording`** — Dedicated YUV4MPEG2 (`.y4m`) capture controls: live resolution/FPS/frame-count/duration telemetry, output path textbox + `Browse...` (pre-filled with `ivory-video-YYYYMMDD-HHMMSS.y4m`, auto-appending `.y4m`), FPS preset buttons (`10`, `15`, `24`, `30`, `60`) + custom `1..60` FPS input, live capture geometry checkboxes (`Trim Overscan Border`, `Include Status LED Bezel`), `Start Recording` / `Stop Recording` + `Save As & Start...`, and an `ffmpeg` MP4 conversion hint.
 6. **`s7 Lisp REPL`** — Scrollable evaluation transcript, textbox with `SDL_StartTextInput` focus, `Ctrl+V` clipboard paste, `Ctrl+C` copy of current input, and `Up`/`Down` command history recall.
 
 ### Single-Archive Beta Bug Report (`ivory_bug_report.h`, `bug_report.c`)
 Clicking **`Bug Dump`** in the top menu bar (or `Debug -> Save Bug Dump (.zip)...`, `Debug & Snapshots -> Save Bug Dump (.zip)...`, or running `bug-report [path.zip]` over live debug IPC) writes a single standard DEFLATE-compressed `.zip` archive atomically with zero external CLI or compression library dependencies:
 - `README.txt` — manifest and privacy notice for beta testers
-- `report.txt` — UTC timestamp, host/build/CPU accel tier, full Ivory Rev 4 CPU & W3x64 FPA registers, non-zero scratchpad, instruction window around `PC`, control stack window & 16-frame backtrace, Merlin-II/PIT/SCSI/Ethernet/Console/VRAM/Serial/Checkpoint diagnostics
+- `report.txt` — UTC timestamp, host/build/CPU accel tier, full Ivory Rev 4 CPU & W3x64 FPA registers, decoded active trap context (mode, vector, handler, Rev 4 microstate), non-zero scratchpad, **symbolic disassembly window around `PC`**, control stack window with Genera object summaries & **16-frame symbolic backtrace**, Merlin-II/PIT/SCSI/Ethernet/Console/VRAM/Serial/Checkpoint diagnostics
 - `config.scm` — privacy-sanitized machine configuration (local directory prefixes stripped to basenames)
 - `screen.ppm` — XL1200 VRAM + front-panel LED strip screenshot
 - `nvram.bin` — raw 2 KiB Mostek MK48T02 NVRAM dump
@@ -179,7 +183,7 @@ Non-blocking automation uses pure Scheme first-class continuations (`call/cc`) i
 - In continuous GUI/runtime execution, `emu_thread` runs uninterrupted up to that ceiling (`rt.script_step_ceiling`), then `main` ticks ready tasks via `emu_script_tick()`, resuming each continuation seamlessly without blocking SDL events or UI frames.
 - In `--steps` / synchronous runs (`*emu-yield-esc*` is `#f`), `emu/yield-until` falls back to `emu/%run-sync-until!` using `emu/%sync-step!`.
 - Exposed primitives include:
-  - State & registers: `emu/state`, `emu/pc`, `emu/instr-count`, `emu/halted?`, `emu/paused?`, `emu/reg`, `emu/vma`, `emu/pma`, `emu/word`
+  - State, registers & symbolic inspection: `emu/state`, `emu/pc`, `emu/instr-count`, `emu/halted?`, `emu/paused?`, `emu/reg`, `emu/vma`, `emu/pma`, `emu/word`, `emu/disasm`, `emu/bt-sym`, `emu/inspect`, `emu/trap-info`
   - Execution & resets: `emu/pause`, `emu/resume`, `with-paused-cpu`, `emu/nmi`, `emu/warm-reset`, `emu/power-reset`, `emu/nvram-save`
   - Waits & automation: `emu/wait-steps`, `emu/wait-until`, `emu/wait-pc`, `emu/wait-leds`, `emu/wait-vram-change`, `emu/wait-vram-stable`, `emu/wait-genera-idle`, `emu/cancel-task!`
   - Input & media: `emu/key`, `emu/type-line`, `emu/send-keys`, `emu/mouse`, `emu/serial-set`, `emu/overlay-commit`, `emu/overlay-reset`, `emu/fep-info`, `emu/fep-create`, `emu/rtc-year`
@@ -198,14 +202,14 @@ Every command handler writes into a unified `DebugCtlSink` spanning four fronten
 3. **Puppet mode** (`--puppet "<cmds>"`, `--puppet-file`, `--puppet-stdio`): semicolon/newline script execution against the exact same parser.
 4. **`s7` bridge** (`emu/cmd "..."`): direct in-process invocation without socket overhead.
 
-Client convenience helper: `./scripts/xl1200-ctl.sh [--list | --sock PATH] [COMMAND...]`.
+Client convenience helpers: `./scripts/xl1200-ctl.sh [--list | --sock PATH] [COMMAND...]` (POSIX shell) and `python3 scripts/xl1200-ctl.py [--list | --sock PATH | --pipe NAME | --tcp HOST:PORT] [COMMAND...]` (cross-platform Linux/macOS/Windows; see [`docs/TROUBLESHOOTING.md`](../TROUBLESHOOTING.md)).
 
 ### Live Debug Command Reference (`debug_ctl.c` `help`)
 | Group | Commands |
 | :--- | :--- |
 | **Execution & State** | `state` / `status`, `pause`, `cont` / `resume`, `step [N]`, `wait-vram <max> [chunk]`, `nmi`, `reset`, `power-reset`, `power-on`, `quit` |
 | **Breakpoints & Watchpoints** | `break <hex>` / `del <hex>` / `clear` / `list` (up to `8` VMA breakpoints); `watch pma\|vma <hex>` / `list` / `clear [idx]` (up to `4` write watchpoints) |
-| **Inspection & Profiling** | `regs`, `bt [max_frames]`, `mem <hex_vma> [count]`, `pma <hex_pma> [count]`, `hw`, `sample [N]` (top-16 hot PCs), `trace on\|off` |
+| **Symbolic Debug & Profiling** | `regs`, `disasm [--lisp] [vma] [count]`, `bt [max_frames]`, `bt-sym [max_frames]`, `inspect <hex_vma>`, `trap-info`, `mem <hex_vma> [count]`, `pma <hex_pma> [count]`, `hw`, `sample [N]` (top-16 hot PCs), `sample-sym [samples] [step_k] [out.folded]` (top-20 hot functions + flamegraph export), `bug-report [path.zip]`, `trace on\|off` |
 | **Hardware & Settings** | `clock [realtime\|deterministic]`, `idle-yield [on\|off\|status]`, `keymap [status\|list\|set <name>]`, `scsi ...`, `disk ...`, `serial ...`, `reload [path]` |
 | **Input & Media Capture** | `type <text>`, `key <name>`, `keydown <name>`, `keyup <name>`, `mouse <dx> <dy> [btn]`, `serial-rx <ch> <hex>`, `record start <path> [fps] \| stop \| status`, `dump <path.pbm>`, `dump-panel <path.ppm>` |
 | **Checkpoints & `.snap`** | `ckpt [take [lbl]\|list\|config\|purge\|pin\|unpin\|del\|clear]`, `rewind [id\|-N]`, `goto <instr>`, `save <path>`, `load <path>` |
