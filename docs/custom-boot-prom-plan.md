@@ -1,4 +1,4 @@
-# Clean-Room XL1200 SCSI/CD-ROM Boot PROM & IFEP Overlay Deep-Dive Plan (`prom/`)
+# XL1200 SCSI/CD-ROM Boot PROM & IFEP Overlay Plan (`prom/`)
 
 > **Status: `[DONE]` (Tier 1.5, Priority #6)** — Implemented and verified end-to-end across Gates 1A, 1B (`FEP7:` SCSI disk + split 64 KiB `115988`/`115989` EPROMs), 1C (`CART11:` ISO-9660 CD-ROM), 2A ([`docs/fep-internals-and-overlays.md`](fep-internals-and-overlays.md)), and 2B (live `custom-diag.flod` overlay command `"Show Emulator Info"` at `FEP Command:`). **Depends on:** [`docs/assembler-disassembler-plan.md`](assembler-disassembler-plan.md) (`tools/ivasm/`). Zero `libivory_core` ABI changes. See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
 

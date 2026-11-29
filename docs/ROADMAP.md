@@ -1,4 +1,4 @@
-# Symbolics XL1200 Clean-Room Emulator (`emu/`) — Engineering Roadmap
+# Engineering Roadmap
 
 > **Purpose**: Master index of completed and proposed architectural plans under [`docs/`](./), ordered by priority and dependency tier, together with the shared **Core ABI v5 & `_reserved` Slot Allocation Registry** so independent workstreams never collide on frozen struct sizes or VMEbus address windows.
 

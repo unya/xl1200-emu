@@ -1,4 +1,4 @@
-# XL1200 Emulator Handoff Plan: Portable Host I/O, MinGW-w64 + Wine CI, `s7` Config/Scripting & `microui` Workbench
+# Portable Host I/O, MinGW-w64 & Wine CI, `s7` Scripting & `microui` Workbench Plan
 
 > [!NOTE] Status: Implemented
 > All four phases of this specification have been implemented in `emu/` and verified across native Linux, MinGW-w64 cross-builds, Wine 11 CI, and Nix packages. For live user and contributor documentation, see [docs/emulator/README.md](emulator/README.md) and [docs/emulator/gui-scripting-and-debug.md](emulator/gui-scripting-and-debug.md).

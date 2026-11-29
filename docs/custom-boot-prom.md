@@ -1,4 +1,4 @@
-# Clean-Room XL1200 Boot PROM (`prom/`) & Custom IFEP Overlays
+# XL1200 Boot PROM (`prom/`) & Custom IFEP Overlays
 
 `prom/` implements a clean-room, open-source **Symbolics XL1200 Boot PROM (v1.1)** and a sample dynamic IFEP 328 overlay (`custom-diag.flod`) written entirely in 40-bit Ivory Rev 4/4A assembly and assembled with [`tools/ivasm/`](ivory-assembler.md).
 

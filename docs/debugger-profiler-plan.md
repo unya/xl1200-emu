@@ -1,4 +1,4 @@
-# Symbolic Ivory Disassembler, Live Debugger, Lean Sampler & Cross-Agent Troubleshooting Plan
+# Symbolic Ivory Disassembler, Live Debugger & Profiler Plan
 
 > **Status: Implemented (`[DONE]`)** — All 5 phases implemented in the host shell (`SHELL_SRCS`) with zero `libivory_core` ABI changes and verified on Linux (16/16 unit + 6/6 E2E) and Windows/Wine (16/16 unit). See [`docs/ROADMAP.md`](ROADMAP.md) and [`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 

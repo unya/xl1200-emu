@@ -15,12 +15,12 @@ title = "Linux & Windows"
 detail = "SDL3, microui, s7 Scheme, Wine CI"
 
 [quickstart]
-buildHeading = "1. Build Emulator & Clean-Room Boot PROM"
+buildHeading = "1. Build Emulator & Boot PROM"
 buildCommands = """
 # Build local Linux binaries (+ 16 unit test suites):
 ./scripts/build.sh linux --test
 
-# Assemble clean-room open-source Boot PROM (prom/build/custom-rom.dump):
+# Assemble the open-source Boot PROM (prom/build/custom-rom.dump):
 nix develop --command make -C prom
 
 # Windows x86_64 cross-build + .zip archive:
@@ -32,7 +32,7 @@ nix develop --command make -C prom
 # Live-reloading local website preview (hugo server):
 ./scripts/build.sh site --serve"""
 
-bootHeading = "2. Boot with Clean-Room PROM (or Optional Original ROMs)"
+bootHeading = "2. Boot with Included PROM (or Optional Original ROMs)"
 bootCommands = """
 # Launch GUI (starts powered off; select prom/build/custom-rom.dump in Machine Setup):
 ./emu/build/ivory-xl1200 --config emu/xl1200.scm.example
@@ -45,7 +45,7 @@ bootCommands = """
 ./emu/build/ivory-xl1200 --rom 115988-e.bin --rom-hi 115989-e.bin --autostart
 ./emu/build/ivory-xl1200 --rom rom.dump --autostart"""
 
-nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0` (`make -C emu -j all test`), plus `sbcl`, `ecl`, or `clisp` to assemble the clean-room Boot PROM (`make -C prom`)."
+nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0` (`make -C emu -j all test`), plus `sbcl`, `ecl`, or `clisp` to assemble the Boot PROM (`make -C prom`)."
 
 [[hardwareBullets]]
 label = "Motherboard & I/O"

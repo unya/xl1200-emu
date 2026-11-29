@@ -1,4 +1,4 @@
-# Symbolics XL1200 Emulator — Beta-Tester & Cross-Agent Troubleshooting Guide
+# Troubleshooting & Live Debug Guide
 
 This guide is designed for both **human beta testers** and **AI coding assistants** (Antigravity, Claude Code, Codex CLI, Cursor, etc.) running `ivory-xl1200` on **Linux/POSIX** or **Windows**.
 

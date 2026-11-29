@@ -1,4 +1,4 @@
-# Clean-Room Symbolics XL1200 Emulator (`emu/`)
+# Symbolics XL1200 Emulator (`emu/`)
 
 The `emu/` subsystem is a clean-room C11 (plus optional x86-64 Zen 4 AVX-512 assembly) implementation of the Symbolics XL1200 Lisp Machine workstation: 40-bit tagged Ivory Rev 4 CPU, W3x64 floating-point accelerator, Merlin-II VMEbus/memory controller, monochrome console framebuffer, WD33C93 SCSI-2 host adapter, Intel 82586 Ethernet, MK48T02 NVRAM/RTC, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC), and an SDL3 + `microui` + `s7` Scheme workstation shell.
 
