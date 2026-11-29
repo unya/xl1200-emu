@@ -133,8 +133,9 @@
   (equal-number (sp-pop))
   (branch-false ftb-fail)
 
-  ;; 4. Extract fep_dpn (LABL word 53 -> VMA-RAW-PAGE-BUF + 53 = #xF8008435)
+  ;; 4. Extract fep_dpn (LABL word 53 -> VMA-RAW-PAGE-BUF + 53 = #xF8008435; mask <26:0> DPN)
   (gvar-get #xF8008435)
+  (ldb (byte 27 0))
   (pop (lp 0)) ; fep_dpn
   (push (lp 0))
   (zerop (sp-pop))

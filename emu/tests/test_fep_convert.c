@@ -533,6 +533,302 @@ static void test_inject_and_extract_roundtrip(void) {
     printf("PASS: test_inject_and_extract_roundtrip\n");
 }
 
+static void put_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)((v >> 8) & 0xFFU);
+    p[1] = (uint8_t)(v & 0xFFU);
+}
+
+static void put_be32_local(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFFU);
+    p[1] = (uint8_t)((v >> 16) & 0xFFU);
+    p[2] = (uint8_t)((v >> 8) & 0xFFU);
+    p[3] = (uint8_t)(v & 0xFFU);
+}
+
+/* Build a minimal 80-page (102,400B) big-endian MacIvory FEPFS disk image in memory */
+static void build_synthetic_macivory_fepfs(uint8_t *buf, uint32_t total_pages,
+                                           uint32_t fep_dpn, uint32_t seed) {
+    memset(buf, 0, (size_t)total_pages * 1280U);
+    /* Pages 13..63 hold big-endian 'LBAL'; pages 0..12 stay zeroed (like real MacIvory FEP0) */
+    uint8_t labl[1280];
+    memset(labl, 0, sizeof(labl));
+    labl[0] = 'L'; labl[1] = 'B'; labl[2] = 'A'; labl[3] = 'L';
+    put_be32_local(labl + 5U * 4U, total_pages / 8U); /* cyl */
+    put_be32_local(labl + 6U * 4U, 1U);               /* heads */
+    put_be32_local(labl + 7U * 4U, 8U);               /* ppt */
+    put_be32_local(labl + 48U * 4U, 65U);             /* root_dir */
+    put_be32_local(labl + 53U * 4U, fep_dpn);         /* fep_dpn */
+    for (uint32_t pg = 13U; pg < 64U; pg++) {
+        memcpy(buf + (size_t)pg * 1280U, labl, 1280U);
+    }
+    /* Deterministic payload on pages 64..total_pages-1 */
+    for (uint32_t pg = 64U; pg < total_pages; pg++) {
+        uint8_t *p = buf + (size_t)pg * 1280U;
+        for (uint32_t w = 0U; w < 320U; w++) {
+            uint32_t val = (seed << 24) | (pg << 12) | w;
+            put_be32_local(p + (size_t)w * 4U, val);
+        }
+    }
+}
+
+/* Write a Classic HFS partition holding one hidden 'IVRY'/'IVRY' MacIvory file.
+ * When split_4_extents is true, splits the file across 4 non-contiguous extents
+ * (3 inline in Catalog + 1 in the Extents Overflow B-tree) to test overflow parsing. */
+static void build_synthetic_hfs_partition(uint8_t *part, size_t part_bytes,
+                                          const char *vol_name, const char *file_name,
+                                          const uint8_t *file_data, size_t file_len,
+                                          bool split_4_extents) {
+    memset(part, 0, part_bytes);
+    const uint32_t alblk_size = 4096U; /* 8 x 512B sectors per allocation block */
+    const uint16_t first_alblk = 8U;   /* Byte offset 4096 inside partition */
+    uint8_t *albase = part + (size_t)first_alblk * 512U;
+    uint16_t total_alblks = (uint16_t)((part_bytes - (size_t)first_alblk * 512U) / alblk_size);
+
+    /* MDB at partition offset 1024 */
+    uint8_t *mdb = part + 1024U;
+    mdb[0] = 'B'; mdb[1] = 'D';
+    put_be16(mdb + 18U, total_alblks);
+    put_be32_local(mdb + 20U, alblk_size);
+    put_be16(mdb + 28U, first_alblk);
+    size_t vlen = strlen(vol_name);
+    mdb[36U] = (uint8_t)vlen;
+    memcpy(mdb + 37U, vol_name, vlen);
+
+    /* Extents Overflow B-tree in allocation block 0 (4096B = 8 x 512B nodes) */
+    put_be32_local(mdb + 130U, alblk_size);
+    put_be16(mdb + 134U, 0U); /* start_ab = 0 */
+    put_be16(mdb + 136U, 1U); /* count_ab = 1 */
+
+    /* Catalog B-tree in allocation block 1 (4096B = 8 x 512B nodes) */
+    put_be32_local(mdb + 146U, alblk_size);
+    put_be16(mdb + 150U, 1U); /* start_ab = 1 */
+    put_be16(mdb + 152U, 1U); /* count_ab = 1 */
+
+    uint32_t need_ab = (uint32_t)((file_len + alblk_size - 1U) / alblk_size);
+    const uint32_t file_id = 21U;
+
+    /* Catalog B-tree header node (node 0) & leaf node (node 1) */
+    uint8_t *ct = albase + 1U * alblk_size;
+    ct[8U] = 0x01U; /* header node */
+    put_be16(ct + 10U, 1U);
+    put_be16(ct + 14U, 1U);     /* depth */
+    put_be32_local(ct + 16U, 1U); /* root */
+    put_be32_local(ct + 20U, 1U); /* leaf recs */
+    put_be32_local(ct + 24U, 1U); /* first_leaf */
+    put_be32_local(ct + 28U, 1U); /* last_leaf */
+    put_be16(ct + 32U, 512U);   /* node_size */
+    put_be32_local(ct + 36U, 8U); /* total_nodes */
+
+    uint8_t *ct_leaf = ct + 512U;
+    put_be32_local(ct_leaf + 0U, 0U);  /* flink */
+    put_be32_local(ct_leaf + 4U, 0U);  /* blink */
+    ct_leaf[8U] = 0xFFU;               /* leaf */
+    ct_leaf[9U] = 1U;
+    put_be16(ct_leaf + 10U, 1U);       /* nrecs = 1 */
+
+    uint16_t rec0 = 14U;
+    put_be16(ct_leaf + 512U - 2U, rec0);
+    size_t flen = strlen(file_name);
+    uint8_t klen = (uint8_t)(6U + flen);
+    ct_leaf[rec0 + 0U] = klen;
+    ct_leaf[rec0 + 1U] = 0U;
+    put_be32_local(ct_leaf + rec0 + 2U, 2U); /* par_id = root (2) */
+    ct_leaf[rec0 + 6U] = (uint8_t)flen;
+    memcpy(ct_leaf + rec0 + 7U, file_name, flen);
+
+    size_t data_off = (size_t)rec0 + 1U + (size_t)klen;
+    if (data_off & 1U) {
+        data_off++;
+    }
+    ct_leaf[data_off + 0U] = 2U; /* cdrFilRec */
+    memcpy(ct_leaf + data_off + 4U, "IVRY", 4U);
+    memcpy(ct_leaf + data_off + 8U, "IVRY", 4U);
+    put_be16(ct_leaf + data_off + 12U, 0x4000U); /* fInvisible (hidden) */
+    put_be32_local(ct_leaf + data_off + 20U, file_id);
+    put_be32_local(ct_leaf + data_off + 26U, (uint32_t)file_len);
+    put_be32_local(ct_leaf + data_off + 30U, need_ab * alblk_size);
+
+    if (!split_4_extents) {
+        /* Single contiguous extent starting at allocation block 4 */
+        put_be16(ct_leaf + data_off + 74U, 4U);
+        put_be16(ct_leaf + data_off + 76U, (uint16_t)need_ab);
+        memcpy(albase + 4U * alblk_size, file_data, file_len);
+    } else {
+        /* 4 non-contiguous extents:
+         *   ext0: ab 4  (6 blks = 24 KiB)
+         *   ext1: ab 12 (6 blks = 24 KiB)
+         *   ext2: ab 20 (6 blks = 24 KiB)
+         *   ext3 (overflow B-tree, fabn=18): ab 28 (need_ab - 18 blks) */
+        const uint16_t s[4] = { 4U, 12U, 20U, 28U };
+        const uint16_t c[4] = { 6U, 6U, 6U, (uint16_t)(need_ab - 18U) };
+        for (int e = 0; e < 3; e++) {
+            put_be16(ct_leaf + data_off + 74U + (size_t)e * 4U, s[e]);
+            put_be16(ct_leaf + data_off + 74U + (size_t)e * 4U + 2U, c[e]);
+        }
+        size_t pos = 0U;
+        for (int e = 0; e < 4; e++) {
+            size_t take = (size_t)c[e] * alblk_size;
+            if (pos + take > file_len) {
+                take = file_len - pos;
+            }
+            memcpy(albase + (size_t)s[e] * alblk_size, file_data + pos, take);
+            pos += take;
+        }
+
+        /* Populate Extents Overflow B-tree at allocation block 0 */
+        uint8_t *xt = albase + 0U * alblk_size;
+        xt[8U] = 0x01U;
+        put_be16(xt + 10U, 1U);
+        put_be16(xt + 14U, 1U);
+        put_be32_local(xt + 16U, 1U);
+        put_be32_local(xt + 20U, 1U);
+        put_be32_local(xt + 24U, 1U); /* first_leaf = node 1 */
+        put_be32_local(xt + 28U, 1U);
+        put_be16(xt + 32U, 512U);
+        put_be32_local(xt + 36U, 8U);
+
+        uint8_t *xt_leaf = xt + 512U;
+        xt_leaf[8U] = 0xFFU;
+        xt_leaf[9U] = 1U;
+        put_be16(xt_leaf + 10U, 1U);
+        uint16_t xr = 14U;
+        put_be16(xt_leaf + 512U - 2U, xr);
+        xt_leaf[xr + 0U] = 7U;    /* klen */
+        xt_leaf[xr + 1U] = 0x00U; /* data fork */
+        put_be32_local(xt_leaf + xr + 2U, file_id);
+        put_be16(xt_leaf + xr + 6U, 18U); /* start FABN */
+        put_be16(xt_leaf + xr + 8U, s[3]);
+        put_be16(xt_leaf + xr + 10U, c[3]);
+    }
+}
+
+static void test_apm_and_hfs_hidden_volumes(void) {
+    char apm_path[640], out_auto[640], out_fep0[640], all_prefix[640];
+    char all_fep0[700], all_fep1[700];
+    make_temp_path(apm_path, sizeof(apm_path), "macivory_apm.img");
+    make_temp_path(out_auto, sizeof(out_auto), "macivory_apm_auto.raw");
+    make_temp_path(out_fep0, sizeof(out_fep0), "macivory_apm_fep0.raw");
+    make_temp_path(all_prefix, sizeof(all_prefix), "macivory_apm_all");
+    (void)snprintf(all_fep0, sizeof(all_fep0), "%s_fep0.raw", all_prefix);
+    (void)snprintf(all_fep1, sizeof(all_fep1), "%s_fep1.raw", all_prefix);
+
+    const uint32_t pages = 80U;
+    const size_t fep_bytes = (size_t)pages * 1280U; /* 102,400 bytes */
+    uint8_t *fep0_src = (uint8_t *)malloc(fep_bytes);
+    uint8_t *fep1_src = (uint8_t *)malloc(fep_bytes);
+    assert(fep0_src != NULL && fep1_src != NULL);
+    build_synthetic_macivory_fepfs(fep0_src, pages, 0U, 0xA1U);
+    build_synthetic_macivory_fepfs(fep1_src, pages, UINT32_C(0x180001C5), 0xB2U);
+
+    /* Total APM image: 64 sectors header + 512 sectors part2 (256 KiB) + 512 sectors part3 (256 KiB) */
+    const uint32_t p2_start = 64U, p2_cnt = 512U;
+    const uint32_t p3_start = 576U, p3_cnt = 512U;
+    const size_t img_bytes = (size_t)(p3_start + p3_cnt) * 512U;
+    uint8_t *img = (uint8_t *)calloc(1U, img_bytes);
+    assert(img != NULL);
+
+    /* Block 0: DDM "ER" */
+    img[0] = 'E'; img[1] = 'R';
+    put_be16(img + 2U, 512U);
+    put_be32_local(img + 4U, p3_start + p3_cnt);
+
+    /* Block 1..3: APM partition entries */
+    uint8_t *pe1 = img + 512U * 1U;
+    pe1[0] = 'P'; pe1[1] = 'M';
+    put_be32_local(pe1 + 4U, 3U);
+    put_be32_local(pe1 + 8U, 1U);
+    put_be32_local(pe1 + 12U, 63U);
+    memcpy(pe1 + 16U, "Apple", 5U);
+    memcpy(pe1 + 48U, "Apple_partition_map", 19U);
+
+    uint8_t *pe2 = img + 512U * 2U;
+    pe2[0] = 'P'; pe2[1] = 'M';
+    put_be32_local(pe2 + 4U, 3U);
+    put_be32_local(pe2 + 8U, p2_start);
+    put_be32_local(pe2 + 12U, p2_cnt);
+    memcpy(pe2 + 16U, "MacFEP0", 7U);
+    memcpy(pe2 + 48U, "Apple_HFS", 9U);
+
+    uint8_t *pe3 = img + 512U * 3U;
+    pe3[0] = 'P'; pe3[1] = 'M';
+    put_be32_local(pe3 + 4U, 3U);
+    put_be32_local(pe3 + 8U, p3_start);
+    put_be32_local(pe3 + 12U, p3_cnt);
+    memcpy(pe3 + 16U, "MacFEP1", 7U);
+    memcpy(pe3 + 48U, "Apple_HFS", 9U);
+
+    build_synthetic_hfs_partition(img + (size_t)p2_start * 512U, (size_t)p2_cnt * 512U,
+                                  "FEP0", "MacIvory FEP0", fep0_src, fep_bytes, true);
+    build_synthetic_hfs_partition(img + (size_t)p3_start * 512U, (size_t)p3_cnt * 512U,
+                                  "FEP1", "MacIvory FEP1", fep1_src, fep_bytes, false);
+
+    FILE *fp = fopen(apm_path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(img, 1U, img_bytes, fp) == img_bytes);
+    assert(fclose(fp) == 0);
+    free(img);
+
+    char err[256] = "";
+    FepImageInfo info;
+    assert(fep_tools_probe(apm_path, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_MACIVORY_APM);
+    assert(info.fep_dpn == UINT32_C(0x180001C5)); /* Auto-selected bootable FEP1 */
+
+    MacIvoryVolumeInfo vols[8];
+    size_t nvols = 0U;
+    assert(fep_tools_list_macivory_volumes(apm_path, vols, 8U, &nvols, err, sizeof(err)) == IVORY_OK);
+    assert(nvols == 2U);
+    assert(strcmp(vols[0].hfs_vol_name, "FEP0") == 0);
+    assert(strcmp(vols[0].file_name, "MacIvory FEP0") == 0);
+    assert(vols[0].is_hidden == true);
+    assert(vols[0].extent_count == 4U); /* 3 inline + 1 Extents Overflow B-tree */
+    assert(strcmp(vols[1].hfs_vol_name, "FEP1") == 0);
+    assert(vols[1].fep_dpn == UINT32_C(0x180001C5));
+
+    /* Auto-convert selects bootable FEP1 */
+    assert(fep_tools_convert_macivory(apm_path, out_auto, err, sizeof(err)) == IVORY_OK);
+    assert(fep_tools_probe(out_auto, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_XL1200_FEPFS);
+    assert(info.fep_dpn == UINT32_C(0x180001C5));
+
+    /* Explicit --volume FEP0 converts the 4-extent fragmented hidden file */
+    assert(fep_tools_convert_macivory_volume(apm_path, "FEP0", out_fep0, err, sizeof(err)) == IVORY_OK);
+    uint8_t *got = (uint8_t *)malloc(fep_bytes);
+    assert(got != NULL);
+    fp = fopen(out_fep0, "rb");
+    assert(fp != NULL);
+    assert(fread(got, 1U, fep_bytes, fp) == fep_bytes);
+    assert(fclose(fp) == 0);
+    assert(memcmp(got, "LABL", 4U) == 0); /* Page 0 restored */
+    /* Verify last page (page 79, inside overflow extent 3!) was byte-swapped intact */
+    for (uint32_t w = 0U; w < 320U; w++) {
+        uint8_t *wp = got + 79U * 1280U + (size_t)w * 4U;
+        uint32_t le = (uint32_t)wp[0] | ((uint32_t)wp[1] << 8) |
+                      ((uint32_t)wp[2] << 16) | ((uint32_t)wp[3] << 24);
+        assert(le == ((0xA1U << 24) | (79U << 12) | w));
+    }
+    free(got);
+
+    /* Convert all volumes */
+    size_t conv_n = 0U;
+    assert(fep_tools_convert_macivory_all(apm_path, all_prefix, &conv_n, err, sizeof(err)) == IVORY_OK);
+    assert(conv_n == 2U);
+    assert(fep_tools_probe(all_fep0, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_XL1200_FEPFS);
+    assert(fep_tools_probe(all_fep1, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_XL1200_FEPFS);
+    assert(info.fep_dpn == UINT32_C(0x180001C5));
+
+    free(fep0_src);
+    free(fep1_src);
+    (void)remove(apm_path);
+    (void)remove(out_auto);
+    (void)remove(out_fep0);
+    (void)remove(all_fep0);
+    (void)remove(all_fep1);
+    printf("PASS: test_apm_and_hfs_hidden_volumes\n");
+}
+
 int main(void) {
     test_macivory_conversion();
     test_create_blank_disk();
@@ -541,6 +837,7 @@ int main(void) {
     test_8gb_sparse_fepfs_and_info();
     test_fep_tools_api();
     test_inject_and_extract_roundtrip();
+    test_apm_and_hfs_hidden_volumes();
     test_error_cases();
     printf("ALL FEP CONVERT TESTS PASSED\n");
     return 0;

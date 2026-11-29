@@ -13,6 +13,7 @@
 
 #include "ivory_emu.h"
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -25,8 +26,30 @@ typedef enum FepImageFormat {
     FEP_IMG_XL1200_FEPFS   = 1, /* 'LABL' little-endian 1280B/block */
     FEP_IMG_MACIVORY_FEPFS = 2, /* 'LBAL' big-endian (+ optional 0x400 prefix) */
     FEP_IMG_SIMH_TAP       = 3, /* SIMH .tap sequential tape */
-    FEP_IMG_BLANK_1280B    = 4  /* Unformatted 1280B-aligned raw disk */
+    FEP_IMG_BLANK_1280B    = 4, /* Unformatted 1280B-aligned raw disk */
+    FEP_IMG_MACIVORY_APM   = 5, /* Apple Partition Map disk with HFS/raw MacIvory FEP volume(s) */
+    FEP_IMG_MACIVORY_HFS   = 6  /* Standalone Classic HFS volume with hidden/visible MacIvory FEP file(s) */
 } FepImageFormat;
+
+typedef struct MacIvoryVolumeInfo {
+    uint32_t part_index;        /* 1-based APM partition index (0 for standalone HFS) */
+    char     part_name[36];     /* APM partition name */
+    char     part_type[36];     /* APM partition type (e.g. "Apple_HFS") */
+    char     hfs_vol_name[32];  /* HFS volume name (e.g. "FEP0"), empty for raw partition */
+    char     file_name[36];     /* HFS file name (e.g. "MacIvory FEP0"), empty for raw partition */
+    char     finder_type[5];    /* 4-char HFS Finder type (e.g. "IVRY") */
+    char     finder_creator[5]; /* 4-char HFS Finder creator (e.g. "IVRY") */
+    bool     is_hidden;         /* HFS fInvisible (0x4000) or non-automount hidden partition */
+    bool     is_big_endian;     /* true = MacIvory BE 'LBAL', false = already LE 'LABL' */
+    uint32_t extent_count;      /* Number of physical extents backing this volume */
+    uint64_t logical_bytes;     /* Logical byte length of HFS data fork or raw partition */
+    uint64_t total_pages;       /* Total 1280B FEPFS pages from LABL geometry */
+    uint32_t cylinders;
+    uint32_t heads;
+    uint32_t pages_per_track;
+    uint32_t root_dir_dpn;
+    uint32_t fep_dpn;
+} MacIvoryVolumeInfo;
 
 typedef struct FepDirEntryInfo {
     char     name[36];
@@ -56,6 +79,16 @@ IvoryStatus fep_tools_create_blank(const char *path, uint64_t size_mb, char *err
 IvoryStatus fep_tools_create_tape(const char *path, char *err, size_t err_cap);
 IvoryStatus fep_tools_convert_macivory(const char *src_path, const char *dst_path,
                                        char *err, size_t err_cap);
+IvoryStatus fep_tools_list_macivory_volumes(const char *src_path,
+                                            MacIvoryVolumeInfo *out_vols, size_t max_vols,
+                                            size_t *out_count,
+                                            char *err, size_t err_cap);
+IvoryStatus fep_tools_convert_macivory_volume(const char *src_path, const char *volume_selector,
+                                              const char *dst_path,
+                                              char *err, size_t err_cap);
+IvoryStatus fep_tools_convert_macivory_all(const char *src_path, const char *out_prefix,
+                                           size_t *out_converted,
+                                           char *err, size_t err_cap);
 IvoryStatus fep_tools_inject_file(const char *disk_path, const char *host_file_path,
                                   const char *fep_name, const char *fep_type, uint32_t version,
                                   char *err, size_t err_cap);

@@ -1261,6 +1261,8 @@ static const char *fep_format_kw_name(FepImageFormat fmt) {
     case FEP_IMG_MACIVORY_FEPFS: return "macivory-fepfs";
     case FEP_IMG_SIMH_TAP:       return "simh-tap";
     case FEP_IMG_BLANK_1280B:    return "blank-1280b";
+    case FEP_IMG_MACIVORY_APM:   return "macivory-apm";
+    case FEP_IMG_MACIVORY_HFS:   return "macivory-hfs";
     case FEP_IMG_UNKNOWN:
     default:                     return "unknown";
     }

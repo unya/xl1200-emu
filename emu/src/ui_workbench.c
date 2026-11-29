@@ -2516,6 +2516,8 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
                 const FepImageInfo *pi = &wb->probe_info;
                 const char *fmt = (pi->format == FEP_IMG_XL1200_FEPFS)   ? "XL1200 FEPFS (LABL)"
                                 : (pi->format == FEP_IMG_MACIVORY_FEPFS) ? "MacIvory FEPFS (LBAL)"
+                                : (pi->format == FEP_IMG_MACIVORY_APM)   ? "MacIvory APM/HFS Disk"
+                                : (pi->format == FEP_IMG_MACIVORY_HFS)   ? "MacIvory HFS Volume"
                                 : (pi->format == FEP_IMG_SIMH_TAP)       ? "SIMH .tap"
                                 : (pi->format == FEP_IMG_BLANK_1280B)    ? "Blank 1280B"
                                                                          : "Unknown";
