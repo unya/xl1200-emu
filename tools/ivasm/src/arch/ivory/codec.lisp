@@ -1,0 +1,497 @@
+;;;; SPDX-License-Identifier: MIT
+;;;; arch/ivory/codec.lisp — Ivory Rev 4/4A encoder, decoder, halfword/CDR-JUMP packer & CLOS backend.
+
+(in-package #:ivasm.ivory)
+
+(defclass ivory-rev4-architecture (target-architecture) ())
+
+(defmethod arch-name ((arch ivory-rev4-architecture)) :ivory-rev4)
+
+(defmethod arch-word-spec ((arch ivory-rev4-architecture))
+  '(:word-bits 40 :halfword-bits 18 :slots (:even :odd) :endian :little))
+
+(define-constant +call-starters+
+  '((#o50 . "call-compiled-even")
+    (#o51 . "call-compiled-odd")
+    (#o52 . "call-indirect")
+    (#o53 . "call-generic")
+    (#o54 . "call-compiled-even-prefetch")
+    (#o55 . "call-compiled-odd-prefetch")
+    (#o56 . "call-indirect-prefetch")
+    (#o57 . "call-generic-prefetch")))
+
+(defvar *call-starter-by-name*
+  (let ((ht (make-hash-table :test #'equal)))
+    (dolist (p +call-starters+ ht)
+      (setf (gethash (string-upcase (cdr p)) ht) (car p)))))
+
+(defun sym-upcase (s)
+  (cond ((symbolp s) (string-upcase (symbol-name s)))
+        ((stringp s) (string-upcase s))
+        (t "")))
+
+(defun sign-extend-10 (v)
+  (let ((u (logand v #x3FF)))
+    (if (logbitp 9 u) (- u #x400) u)))
+
+(defun sign-extend-8 (v)
+  (let ((u (logand v #xFF)))
+    (if (logbitp 7 u) (- u #x100) u)))
+
+(defun compute-branch-target (vma odd-p delta)
+  (let* ((cur (+ (ash vma 1) (if odd-p 1 0)))
+         (tgt (+ cur delta)))
+    (values (logand (ash tgt -1) #xFFFFFFFF)
+            (logbitp 0 tgt))))
+
+;;; =========================================================================
+;;; Canonical S-expression formatting (matches emu/src/ivory_disasm.c --lisp)
+;;; =========================================================================
+
+(defun format-addr-operand (imm10 signed-p)
+  (let ((mode (ldb (byte 2 8) imm10))
+        (off (ldb (byte 8 0) imm10)))
+    (case mode
+      (0 (format nil "(fp ~D)" off))
+      (1 (format nil "(lp ~D)" off))
+      (2 (if (= off 0)
+             "(sp-pop)"
+             (format nil "(sp ~D)" (- off 255))))
+      (3 (if signed-p
+             (format nil "(imm ~D)" (sign-extend-8 off))
+             (format nil "(imm ~D)" off))))))
+
+(defun format-halfword-canonical (vma odd-p hw18)
+  (let* ((op (ldb (byte 8 10) hw18))
+         (imm10 (ldb (byte 10 0) hw18))
+         (desc (lookup-opcode-by-code op))
+         (mnem (opcode-entry-name desc))
+         (fmt (opcode-entry-format desc)))
+    (case fmt
+      (:addr-signed
+       (format nil "(~A ~A)" mnem (format-addr-operand imm10 t)))
+      ((:addr-unsigned :addr-only)
+       (format nil "(~A ~A)" mnem (format-addr-operand imm10 nil)))
+      (:branch
+       (multiple-value-bind (tvma todd)
+           (compute-branch-target vma odd-p (sign-extend-10 imm10))
+         (format nil "(~A (target :vma #x~8,'0X :slot ~A))"
+                 mnem tvma (if todd ":odd" ":even"))))
+      (:byte-ldb
+       (let ((size (1+ (ldb (byte 5 5) imm10)))
+             (pos (logand (- 32 (ldb (byte 5 0) imm10)) 31)))
+         (format nil "(~A (byte ~D ~D))" mnem size pos)))
+      (:byte-dpb
+       (let ((size (1+ (ldb (byte 5 5) imm10)))
+             (pos (ldb (byte 5 0) imm10)))
+         (format nil "(~A (byte ~D ~D))" mnem size pos)))
+      (:entry
+       (let ((min-args (ldb (byte 8 0) imm10))
+             (flags (ldb (byte 2 8) imm10)))
+         (if (= flags 0)
+             (format nil "(~A ~D)" mnem min-args)
+             (format nil "(~A ~D :flags ~D)" mnem min-args flags))))
+      (:no-operand
+       (if (= imm10 0)
+           (format nil "(~A)" mnem)
+           (format nil "(~A (imm #x~3,'0X))" mnem imm10)))
+      (otherwise
+       (format nil "(~A (imm #x~3,'0X))" mnem imm10)))))
+
+(defun format-word-canonical (vma word &key comment)
+  (let* ((w (logand word #xFFFFFFFFFF))
+         (cdr (ivory-word-cdr w))
+         (dtp (ivory-word-dtp w))
+         (ptr (ivory-word-data w))
+         (cdr-kw (string-downcase (symbol-name (cdr-keyword cdr))))
+         (form
+           (cond
+             ((ivory-word-packed-p w)
+              (let ((ev (format-halfword-canonical vma nil (ivory-word-even-hw w)))
+                    (od (format-halfword-canonical vma t (ivory-word-odd-hw w))))
+                (format nil "(:word :cdr :~A :even ~A :odd ~A)" cdr-kw ev od)))
+             ((ivory-word-call-starter-p w)
+              (let ((mnem (cdr (assoc dtp +call-starters+))))
+                (if (= cdr +cdr-next+)
+                    (format nil "(~A #x~8,'0X)" mnem ptr)
+                    (format nil "(~A #x~8,'0X :cdr :~A)" mnem ptr cdr-kw))))
+             (t
+              (let ((dtp-kw (string-downcase (symbol-name (dtp-keyword dtp)))))
+                (format nil "(word :cdr :~A :dtp :~A :data #x~8,'0X)"
+                        cdr-kw dtp-kw ptr))))))
+    (if (and comment (> (length comment) 0))
+        (format nil "  ~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X] ~A"
+                form vma cdr dtp ptr comment)
+        (format nil "  ~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X]"
+                form vma cdr dtp ptr))))
+
+(defmethod arch-format-word ((arch ivory-rev4-architecture) word vma &key comment)
+  (format-word-canonical vma word :comment comment))
+
+(defmethod arch-decode-region ((arch ivory-rev4-architecture) words base-vma &key meta)
+  (declare (ignore meta))
+  (let ((n (length words))
+        (out nil))
+    (dotimes (i n (nreverse out))
+      (push (format-word-canonical (+ base-vma i) (aref words i)) out))))
+
+;;; =========================================================================
+;;; Halfword & Fullword Encoder + Multi-Pass Packer
+;;; =========================================================================
+
+(defun encode-addr-operand (opnd signed-p)
+  (unless (and (consp opnd) (symbolp (car opnd)))
+    (error "Expected address operand (fp|lp|sp|sp-pop|imm ...), got ~S" opnd))
+  (let ((kind (sym-upcase (car opnd)))
+        (arg (second opnd)))
+    (cond
+      ((string= kind "FP")
+       (unless (and (integerp arg) (<= 0 arg 255))
+         (error "FP offset out of range 0..255: ~S" opnd))
+       (logior (ash 0 8) arg))
+      ((string= kind "LP")
+       (unless (and (integerp arg) (<= 0 arg 255))
+         (error "LP offset out of range 0..255: ~S" opnd))
+       (logior (ash 1 8) arg))
+      ((string= kind "SP-POP")
+       (logior (ash 2 8) 0))
+      ((string= kind "SP")
+       (unless (and (integerp arg) (<= -254 arg 0))
+         (error "SP relative offset out of range -254..0: ~S" opnd))
+       (logior (ash 2 8) (+ arg 255)))
+      ((string= kind "IMM")
+       (unless (integerp arg)
+         (error "Immediate operand must be integer: ~S" opnd))
+       (if signed-p
+           (progn
+             (unless (<= -128 arg 255)
+               (error "Immediate out of range -128..255: ~S" opnd))
+             (logior (ash 3 8) (logand arg #xFF)))
+           (progn
+             (unless (<= 0 arg 255)
+               (error "Unsigned immediate out of range 0..255: ~S" opnd))
+             (logior (ash 3 8) (logand arg #xFF)))))
+      (t (error "Unknown addressing mode ~S" opnd)))))
+
+(defun parse-disp-keyword (kw)
+  (cond
+    ((integerp kw) (logand kw 3))
+    ((symbolp kw)
+     (let ((s (sym-upcase kw)))
+       (cond ((string= s "EFFECT") 0)
+             ((string= s "VALUE") 1)
+             ((string= s "RETURN") 2)
+             ((string= s "MULTIPLE") 3)
+             (t (error "Unknown value disposition: ~S" kw)))))
+    (t (error "Invalid value disposition: ~S" kw))))
+
+(defun encode-halfword (form vma odd-p)
+  "Encode a single 18-bit halfword form. Returns (values hw18 fixup-or-nil)."
+  (unless (and (consp form) (symbolp (car form)))
+    (error "Expected instruction form, got ~S" form))
+  (let* ((head (car form))
+         (args (cdr form))
+         (desc (lookup-opcode-by-name head)))
+    (unless desc
+      (error "Unknown Ivory opcode: ~S" head))
+    (let* ((op (opcode-entry-code desc))
+           (fmt (opcode-entry-format desc)))
+      (case fmt
+        ((:addr-signed :addr-unsigned :addr-only)
+         (unless (= (length args) 1)
+           (error "Opcode ~A expects 1 operand, got ~S" (opcode-entry-name desc) form))
+         (let ((imm10 (encode-addr-operand (first args) (eq fmt :addr-signed))))
+           (values (logior (ash op 10) imm10) nil)))
+
+        (:branch
+         (unless (= (length args) 1)
+           (error "Branch opcode ~A expects 1 target, got ~S" (opcode-entry-name desc) form))
+         (let ((tgt (first args)))
+           (cond
+             ;; Explicit numeric target (target :vma #x... :slot :even|:odd)
+             ((and (consp tgt) (symbolp (car tgt)) (string= (sym-upcase (car tgt)) "TARGET"))
+              (let* ((plist (cdr tgt))
+                     (tvma (getf plist :vma))
+                     (tslot (getf plist :slot :even))
+                     (todd (eq tslot :odd))
+                     (cur-hw (+ (ash vma 1) (if odd-p 1 0)))
+                     (tgt-hw (+ (ash tvma 1) (if todd 1 0)))
+                     (delta (- tgt-hw cur-hw)))
+                ;; Handle 32-bit wrap-around seamlessly if needed
+                (when (> delta #x10000000) (decf delta #x200000000))
+                (when (< delta (- #x10000000)) (incf delta #x200000000))
+                (unless (<= -512 delta 511)
+                  (error "Branch delta ~D out of 10-bit signed range [-512, 511] in ~S" delta form))
+                (values (logior (ash op 10) (logand delta #x3FF)) nil)))
+             ;; Relative halfword offset (rel N)
+             ((and (consp tgt) (symbolp (car tgt)) (string= (sym-upcase (car tgt)) "REL"))
+              (let ((delta (second tgt)))
+                (unless (and (integerp delta) (<= -512 delta 511))
+                  (error "Branch (rel ~S) out of [-512, 511]" delta))
+                (values (logior (ash op 10) (logand delta #x3FF)) nil)))
+             ;; Symbolic label — emit placeholder and record fixup
+             ((symbolp tgt)
+              (values (ash op 10)
+                      (make-ir-fixup :slot (if odd-p :odd :even)
+                                     :kind :branch
+                                     :target tgt
+                                     :vma vma
+                                     :extra op)))
+             (t (error "Invalid branch target ~S in ~S" tgt form)))))
+
+        ((:byte-ldb :byte-dpb)
+         (let ((arg (first args)))
+           (cond
+             ((and (consp arg) (symbolp (car arg)) (string= (sym-upcase (car arg)) "BYTE"))
+              (let ((sz (second arg))
+                    (pos (third arg)))
+                (unless (and (integerp sz) (<= 1 sz 32) (integerp pos) (<= 0 pos 31))
+                  (error "Invalid byte specifier ~S in ~S" arg form))
+                (let ((lo (if (eq fmt :byte-ldb) (logand (- 32 pos) 31) (logand pos 31))))
+                  (values (logior (ash op 10) (ash (1- sz) 5) lo) nil))))
+             ((and (consp arg) (symbolp (car arg)) (string= (sym-upcase (car arg)) "IMM"))
+              (values (logior (ash op 10) (logand (second arg) #x3FF)) nil))
+             (t (error "Expected (byte size pos) in ~S" form)))))
+
+        (:entry
+         (let* ((min-args (first args))
+                (flags (if (and (>= (length args) 3) (eq (second args) :flags))
+                           (third args)
+                           0)))
+           (unless (and (integerp min-args) (<= 0 min-args 255))
+             (error "Invalid entry min-args ~S" form))
+           (values (logior (ash op 10) (ash (logand flags 3) 8) (logand min-args #xFF)) nil)))
+
+        (:no-operand
+         (if (null args)
+             (values (ash op 10) nil)
+             (let ((a (first args)))
+               (if (and (consp a) (symbolp (car a)) (string= (sym-upcase (car a)) "IMM"))
+                   (values (logior (ash op 10) (logand (second a) #x3FF)) nil)
+                   (error "Unexpected operand in ~S" form)))))
+
+        (:finish-call
+         (cond
+           ((and (= (length args) 1) (consp (first args))
+                 (string= (sym-upcase (caar args)) "IMM"))
+            (values (logior (ash op 10) (logand (second (first args)) #x3FF)) nil))
+           ((>= (length args) 1)
+            ;; Friendly syntax: (finish-call-n :value 2) -> disp in <9:8>, (nargs+1) in <7:0>
+            (let ((disp (parse-disp-keyword (first args)))
+                  (nargs (if (>= (length args) 2) (second args) 0)))
+              (let ((raw-cnt (if (or (= op #o134) (= op #o135))
+                                 (1+ nargs)
+                                 nargs)))
+                (values (logior (ash op 10) (ash disp 8) (logand raw-cnt #xFF)) nil))))
+           (t (error "Invalid finish-call form: ~S" form))))
+
+        (:internal-reg
+         (let ((arg (first args)))
+           (cond
+             ((and (consp arg) (symbolp (car arg)) (string= (sym-upcase (car arg)) "IMM"))
+              (values (logior (ash op 10) (logand (second arg) #x3FF)) nil))
+             ((or (keywordp arg) (integerp arg))
+              (let ((reg (lookup-internal-reg arg)))
+                (values (logior (ash op 10) (logand reg #x3FF)) nil)))
+             (t (error "Invalid internal register operand in ~S" form)))))
+
+        (otherwise ; :mem-read, :catch-open, :imm10, :spare
+         (let ((arg (first args)))
+           (cond
+             ((and (consp arg) (symbolp (car arg)) (string= (sym-upcase (car arg)) "IMM"))
+              (values (logior (ash op 10) (logand (second arg) #x3FF)) nil))
+             ((integerp arg)
+              (values (logior (ash op 10) (logand arg #x3FF)) nil))
+             (t (error "Expected (imm N) or integer in ~S" form)))))))))
+
+(defun call-starter-dtp (head)
+  (gethash (sym-upcase head) *call-starter-by-name*))
+
+(defun encode-fullword (form vma)
+  "Encode a fullword form: (word ...), (call-compiled-even ...), etc.
+Returns (values word40 fixup-or-nil)."
+  (let* ((head (sym-upcase (car form)))
+         (args (cdr form))
+         (call-dtp (call-starter-dtp head)))
+    (cond
+      (call-dtp
+       (let* ((tgt (first args))
+              (cdr-val (if (and (>= (length args) 3) (eq (second args) :cdr))
+                           (keyword-to-cdr (third args))
+                           +cdr-next+)))
+         (cond
+           ((integerp tgt)
+            (values (make-ivory-word cdr-val call-dtp tgt) nil))
+           ((symbolp tgt)
+            (values (make-ivory-word cdr-val call-dtp 0)
+                    (make-ir-fixup :slot :fullword :kind :call-target
+                                   :target tgt :vma vma)))
+           (t (error "Invalid fullword call target: ~S" form)))))
+
+      ((string= head "WORD")
+       (let ((cdr-val (keyword-to-cdr (getf args :cdr :next)))
+             (dtp-val (keyword-to-dtp (getf args :dtp :fixnum)))
+             (data (getf args :data 0)))
+         (cond
+           ((integerp data)
+            (values (make-ivory-word cdr-val dtp-val data) nil))
+           ((symbolp data)
+            (values (make-ivory-word cdr-val dtp-val 0)
+                    (make-ir-fixup :slot :data32 :kind :vma-ref
+                                   :target data :vma vma)))
+           (t (error "Invalid :data in ~S" form)))))
+
+      (t (error "Not a fullword form: ~S" form)))))
+
+(defun full-word-entry-directive-p (form)
+  "True for free-form 2-arg (entry-rest-accepted min max) or (entry-rest-not-accepted min max)."
+  (and (consp form)
+       (symbolp (car form))
+       (member (sym-upcase (car form)) '("ENTRY-REST-ACCEPTED" "ENTRY-REST-NOT-ACCEPTED") :test #'string=)
+       (= (length form) 3)
+       (integerp (second form))
+       (integerp (third form))))
+
+(defmethod arch-pack-section-items ((arch ivory-rev4-architecture) forms base-vma symtab)
+  (let ((words (make-array 64 :adjustable t :fill-pointer 0))
+        (fixups nil)
+        (cur-vma base-vma)
+        (pending-even nil)       ; When non-nil, holds (even-hw . fixup-or-nil) waiting for odd slot
+        (pending-vma 0))
+    (labels ((flush-pending (&key (cdr +cdr-jump+))
+               (when pending-even
+                 (let ((widx (fill-pointer words))
+                       (ev-hw (car pending-even))
+                       (ev-fx (cdr pending-even))
+                       (noop-hw (ash #o056 10)))
+                   (when ev-fx
+                     (setf (ir-fixup-word-index ev-fx) widx)
+                     (push ev-fx fixups))
+                   (vector-push-extend (make-packed-word cdr ev-hw noop-hw) words)
+                   (setf pending-even nil)
+                   (incf cur-vma))))
+             (define-label (sym)
+               (let ((key (sym-upcase sym)))
+                 (when (gethash key symtab)
+                   (error "Duplicate label definition: ~S" sym))
+                 (if pending-even
+                     (setf (gethash key symtab) (cons pending-vma :odd))
+                     (setf (gethash key symtab) (cons cur-vma :even))))))
+      (dolist (form forms)
+        (unless (consp form)
+          (error "Unexpected atom inside section: ~S" form))
+        (let ((head (sym-upcase (car form))))
+          (cond
+            ;; (:label sym)
+            ((or (string= head "LABEL") (eq (car form) :label))
+             (define-label (second form)))
+
+            ;; (:align-word)
+            ((or (string= head "ALIGN-WORD") (eq (car form) :align-word))
+             (flush-pending :cdr +cdr-jump+))
+
+            ;; (:org vma) — pad with CDR-NIL zero words up to target VMA
+            ((or (string= head "ORG") (eq (car form) :org))
+             (flush-pending :cdr +cdr-jump+)
+             (let ((target-vma (second form)))
+               (when (< target-vma cur-vma)
+                 (error "(:org #x~X) moves backward past current VMA #x~X" target-vma cur-vma))
+               (loop while (< cur-vma target-vma)
+                     do (vector-push-extend (make-ivory-word +cdr-nil+ 0 0) words)
+                        (incf cur-vma))))
+
+            ;; Explicit packed word (:word :cdr ... :even (...) :odd (...))
+            ((eq (car form) :word)
+             (flush-pending :cdr +cdr-jump+)
+             (let* ((plist (cdr form))
+                    (cdr-val (keyword-to-cdr (getf plist :cdr :next)))
+                    (ev-form (getf plist :even))
+                    (od-form (getf plist :odd))
+                    (widx (fill-pointer words)))
+               (multiple-value-bind (ev-hw ev-fx) (encode-halfword ev-form cur-vma nil)
+                 (multiple-value-bind (od-hw od-fx) (encode-halfword od-form cur-vma t)
+                   (when ev-fx
+                     (setf (ir-fixup-word-index ev-fx) widx)
+                     (push ev-fx fixups))
+                   (when od-fx
+                     (setf (ir-fixup-word-index od-fx) widx)
+                     (push od-fx fixups))
+                   (vector-push-extend (make-packed-word cdr-val ev-hw od-hw) words)
+                   (incf cur-vma)))))
+
+            ;; Free-form 2-arg (entry-rest-accepted min max) / (entry-rest-not-accepted min max)
+            ((full-word-entry-directive-p form)
+             (flush-pending :cdr +cdr-jump+)
+             (let* ((op (if (string= head "ENTRY-REST-ACCEPTED") #o176 #o177))
+                    (min-a (logand (second form) #xFF))
+                    (max-a (logand (third form) #xFF))
+                    (ev-hw (logior (ash op 10) min-a))
+                    (od-hw max-a))
+               (vector-push-extend (make-packed-word +cdr-next+ ev-hw od-hw) words)
+               (incf cur-vma)))
+
+            ;; Fullwords: (word ...) or call starters
+            ((or (string= head "WORD") (call-starter-dtp head))
+             (flush-pending :cdr +cdr-jump+)
+             (let ((widx (fill-pointer words)))
+               (multiple-value-bind (w40 fx) (encode-fullword form cur-vma)
+                 (when fx
+                   (setf (ir-fixup-word-index fx) widx)
+                   (push fx fixups))
+                 (vector-push-extend w40 words)
+                 (incf cur-vma))))
+
+            ;; Packed halfword instruction
+            (t
+             (if (null pending-even)
+                 (multiple-value-bind (ev-hw ev-fx) (encode-halfword form cur-vma nil)
+                   (setf pending-even (cons ev-hw ev-fx))
+                   (setf pending-vma cur-vma))
+                 (let ((widx (fill-pointer words))
+                       (ev-hw (car pending-even))
+                       (ev-fx (cdr pending-even)))
+                   (multiple-value-bind (od-hw od-fx) (encode-halfword form pending-vma t)
+                     (when ev-fx
+                       (setf (ir-fixup-word-index ev-fx) widx)
+                       (push ev-fx fixups))
+                     (when od-fx
+                       (setf (ir-fixup-word-index od-fx) widx)
+                       (push od-fx fixups))
+                     (vector-push-extend (make-packed-word +cdr-next+ ev-hw od-hw) words)
+                     (setf pending-even nil)
+                     (incf cur-vma))))))))
+      (flush-pending :cdr +cdr-jump+))
+    (values words (nreverse fixups))))
+
+(defmethod arch-resolve-fixup ((arch ivory-rev4-architecture) fixup words symtab)
+  (let* ((key (sym-upcase (ir-fixup-target fixup)))
+         (loc (gethash key symtab)))
+    (unless loc
+      (error "Undefined label ~S referenced at VMA #x~8,'0X"
+             (ir-fixup-target fixup) (ir-fixup-vma fixup)))
+    (let* ((tgt-vma (car loc))
+           (tgt-odd (eq (cdr loc) :odd))
+           (widx (ir-fixup-word-index fixup))
+           (old-w (aref words widx)))
+      (case (ir-fixup-kind fixup)
+        (:branch
+         (let* ((src-odd (eq (ir-fixup-slot fixup) :odd))
+                (cur-hw (+ (ash (ir-fixup-vma fixup) 1) (if src-odd 1 0)))
+                (tgt-hw (+ (ash tgt-vma 1) (if tgt-odd 1 0)))
+                (delta (- tgt-hw cur-hw)))
+           (unless (<= -512 delta 511)
+             (error "Branch from #x~8,'0X:~A to ~S (#x~8,'0X:~A) out of range: delta=~D"
+                    (ir-fixup-vma fixup) (if src-odd "O" "E")
+                    (ir-fixup-target fixup) tgt-vma (if tgt-odd "O" "E") delta))
+           (let* ((op (ir-fixup-extra fixup))
+                  (hw (logior (ash op 10) (logand delta #x3FF))))
+             (setf (aref words widx)
+                   (if src-odd
+                       (dpb hw (byte 18 18) old-w)
+                       (dpb hw (byte 18 0) old-w))))))
+        ((:call-target :vma-ref)
+         (setf (aref words widx) (dpb (logand tgt-vma #xFFFFFFFF) (byte 32 0) old-w)))
+        (otherwise
+         (error "Unknown fixup kind ~S" (ir-fixup-kind fixup)))))))
+
+(register-architecture (make-instance 'ivory-rev4-architecture))

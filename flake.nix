@@ -102,6 +102,9 @@
           hugo
           xorg-server # provides Xephyr
           poke # GNU Poke for .pk pickle analysis
+          sbcl # Primary ANSI Common Lisp runtime for tools/ivasm/
+          ecl # ANSI CL portability gate for tools/ivasm/
+          clisp # Strict ANSI CL portability gate for tools/ivasm/
           curl # scripts/fetch-assets.sh
           hfsutils # MacIvory HFS image extraction (fetch-assets.sh --macivory)
           poppler-utils # pdftotext (fetch-assets.sh --extract-text)

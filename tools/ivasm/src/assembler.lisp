@@ -1,0 +1,61 @@
+;;;; SPDX-License-Identifier: MIT
+;;;; assembler.lisp — Multi-pass assembler (macro expansion, layout, fixup resolution).
+
+(in-package #:ivasm.core)
+
+(defun normalize-label-key (sym)
+  (cond
+    ((symbolp sym) (string-upcase (symbol-name sym)))
+    ((stringp sym) (string-upcase sym))
+    (t (error "Invalid label designator: ~S" sym))))
+
+(defun expand-forms-recursive (arch forms env)
+  (let ((out nil))
+    (dolist (f forms (nreverse out))
+      (multiple-value-bind (expanded changed-p)
+          (arch-expand-macro arch f env)
+        (if changed-p
+            (dolist (ef (expand-forms-recursive arch expanded env))
+              (push ef out))
+            (push f out))))))
+
+(defun assemble-module (module &key format-override)
+  "Assemble IR-MODULE across all sections, resolving cross-section labels and fixups.
+Returns (values assembled-module octets)."
+  (let* ((arch (find-architecture (ir-module-arch module)))
+         (fmt (find-format (or format-override (ir-module-format module))))
+         (symtab (make-hash-table :test #'equal))
+         (env (make-hash-table :test #'equal))
+         (section-fixups nil))
+    ;; Pass 1: Macro expansion + layout & encoding per section (collects all labels)
+    (dolist (sec (ir-module-sections module))
+      (let* ((expanded (expand-forms-recursive arch (ir-section-forms sec) env)))
+        (multiple-value-bind (words fixups)
+            (arch-pack-section-items arch expanded (ir-section-vma sec) symtab)
+          (setf (ir-section-words sec) words)
+          (push (cons sec fixups) section-fixups))))
+    ;; Pass 2: Resolve all fixups using complete global symtab
+    (dolist (pair (nreverse section-fixups))
+      (let ((sec (car pair))
+            (fixups (cdr pair)))
+        (dolist (fx fixups)
+          (arch-resolve-fixup arch fx (ir-section-words sec) symtab))))
+    ;; Resolve module entry label if symbolic
+    (let ((entry (ir-module-entry module)))
+      (when (and entry (not (integerp entry)))
+        (let ((loc (gethash (normalize-label-key entry) symtab)))
+          (unless loc
+            (error "Undefined module :entry label ~S" entry))
+          (setf (ir-module-entry module) (car loc)))))
+    (values module (write-container fmt module))))
+
+(defun assemble-string (text &key format-override)
+  (with-input-from-string (in text)
+    (let ((forms (read-all-forms-from-stream in)))
+      (unless (= (length forms) 1)
+        (error "Expected single (module ...) form, got ~D" (length forms)))
+      (assemble-module (parse-module-form (first forms))
+                       :format-override format-override))))
+
+(defun assemble-file (pathname &key format-override)
+  (assemble-module (read-module-file pathname) :format-override format-override))

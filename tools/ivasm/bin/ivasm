@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Portable CLI launcher for tools/ivasm/ (supports IVASM_LISP=sbcl|ecl|clisp).
+
+set -euo pipefail
+
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+LISP_IMPL="${IVASM_LISP:-sbcl}"
+
+case "${LISP_IMPL}" in
+    sbcl)
+        exec sbcl --noinform --non-interactive \
+            --load "${HERE}/src/load.lisp" \
+            --eval '(ivasm.cli:main)' \
+            -- "$@"
+        ;;
+    ecl)
+        exec ecl --norc \
+            -load "${HERE}/src/load.lisp" \
+            -eval '(ivasm.cli:main)' \
+            -- "$@"
+        ;;
+    clisp)
+        exec clisp -norc -q \
+            -i "${HERE}/src/load.lisp" \
+            -x '(ivasm.cli:main)' \
+            -- "$@"
+        ;;
+    *)
+        echo "error: unsupported IVASM_LISP='${LISP_IMPL}' (expected sbcl, ecl, or clisp)" >&2
+        exit 2
+        ;;
+esac
