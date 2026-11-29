@@ -16,6 +16,11 @@ disableKinds = ["taxonomy", "term", "RSS", "sitemap"]
   bitsaversMirror = "https://www.mirrorservice.org/sites/www.bitsavers.org/"
 
 [markup]
+  [markup.tableOfContents]
+    startLevel = 2
+    endLevel = 3
+    ordered = false
+
   [markup.highlight]
     codeFences = true
     guessSyntax = false

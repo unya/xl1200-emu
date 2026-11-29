@@ -1,0 +1,7 @@
+{{- $toc := .TableOfContents -}}
+{{- if in $toc "<li" }}
+<aside class="docs-toc" aria-label="On This Page">
+  <div class="sidebar-section-title">On This Page</div>
+  {{ $toc }}
+</aside>
+{{- end }}

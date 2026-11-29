@@ -21,7 +21,8 @@
   {{- $content = replaceRE $pat $badge $content -}}
 {{- end -}}
 
-<div class="docs-shell">
+{{- $hasToc := in .TableOfContents "<li" -}}
+<div class="docs-shell{{ if $hasToc }} docs-shell-with-toc{{ end }}">
   {{ partial "sidebar.html" (dict "page" . "docs" $docs) }}
   <article class="pane">
     <div class="pane-titlebar">
@@ -55,5 +56,8 @@
       </nav>
     </div>
   </article>
+  {{- if $hasToc }}
+  {{ partial "toc.html" . }}
+  {{- end }}
 </div>
 {{ end }}

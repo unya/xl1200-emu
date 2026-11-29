@@ -462,6 +462,53 @@ a:focus-visible {
   align-items: start;
 }
 
+.docs-shell.docs-shell-with-toc {
+  max-width: 1520px;
+  grid-template-columns: 265px minmax(0, 1fr) 240px;
+}
+
+.docs-toc {
+  position: sticky;
+  top: 52px;
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 3px 3px 0 var(--shadow);
+  padding: 0.75rem 0.85rem;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+}
+
+.docs-toc #TableOfContents ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.docs-toc #TableOfContents ul ul {
+  margin: 0.18rem 0 0.25rem 0.25rem;
+  padding-left: 0.7rem;
+  border-left: 1px solid var(--border-soft);
+}
+
+.docs-toc #TableOfContents li {
+  margin: 0.22rem 0;
+}
+
+.docs-toc #TableOfContents a {
+  display: block;
+  padding: 0.08rem 0.25rem;
+  line-height: 1.36;
+  overflow-wrap: anywhere;
+}
+
+.docs-toc #TableOfContents a.current {
+  background: var(--inv-bg);
+  color: var(--inv-ink);
+  font-weight: 700;
+}
+
 .docs-sidebar {
   position: sticky;
   top: 52px;
@@ -637,6 +684,7 @@ a:focus-visible {
   line-height: 1.25;
   margin-top: 1.6rem;
   margin-bottom: 0.65rem;
+  scroll-margin-top: 64px;
 }
 
 .doc-content h1 {
@@ -975,6 +1023,27 @@ pre.mermaid {
   object-fit: contain;
 }
 
+@media (max-width: 1180px) {
+  .docs-shell.docs-shell-with-toc {
+    max-width: 1320px;
+    grid-template-columns: 265px minmax(0, 1fr);
+  }
+  .docs-shell.docs-shell-with-toc > .docs-sidebar {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+  }
+  .docs-shell.docs-shell-with-toc > .docs-toc {
+    grid-column: 2;
+    grid-row: 1;
+    position: static;
+    max-height: none;
+  }
+  .docs-shell.docs-shell-with-toc > .pane {
+    grid-column: 2;
+    grid-row: 2;
+  }
+}
+
 @media (max-width: 960px) {
   .hero-grid,
   .two-col,
@@ -984,10 +1053,18 @@ pre.mermaid {
   .gallery-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .docs-shell {
+  .docs-shell,
+  .docs-shell.docs-shell-with-toc {
     grid-template-columns: 1fr;
   }
-  .docs-sidebar {
+  .docs-shell.docs-shell-with-toc > .docs-sidebar,
+  .docs-shell.docs-shell-with-toc > .docs-toc,
+  .docs-shell.docs-shell-with-toc > .pane {
+    grid-column: auto;
+    grid-row: auto;
+  }
+  .docs-sidebar,
+  .docs-toc {
     position: static;
     max-height: none;
   }
