@@ -1116,6 +1116,57 @@ static void test_passive_led_strip_and_overlay_hooks(void) {
            left_case1, left_case2);
 }
 
+static void test_slb_nmi_chord_detection(void) {
+    Xl1200Console con;
+    console_hw_init(&con, true);
+    assert(!con.kbd_nmi_pending);
+    assert(con.kbd_mod_mask == 0U);
+
+    /* Control + Function without Hyper must NOT latch NMI */
+    assert(console_hw_push_named_key(&con, "left-control", true, false));
+    assert(console_hw_push_named_key(&con, "function", true, true));
+    assert(!con.kbd_nmi_pending);
+    assert(console_hw_push_named_key(&con, "left-control", false, true));
+
+    /* c-h-Function (Control + Right-Hyper + Function) MUST latch hardware NMI */
+    assert(console_hw_push_named_key(&con, "left-control", true, false));
+    assert(console_hw_push_named_key(&con, "right-hyper", true, false));
+    assert(!con.kbd_nmi_pending);
+    assert(console_hw_push_named_key(&con, "function", true, false));
+    assert(con.kbd_nmi_pending);
+    con.kbd_nmi_pending = false;
+    assert(console_hw_push_named_key(&con, "function", false, true));
+    assert(!con.kbd_nmi_pending);
+    assert(console_hw_push_named_key(&con, "right-hyper", false, true));
+    assert(console_hw_push_named_key(&con, "left-control", false, true));
+    assert(con.kbd_mod_mask == 0U);
+
+    /* c-m-h-Function (Control + Meta + Hyper + Function) MUST also latch NMI */
+    assert(console_hw_push_named_key(&con, "right-control", true, false));
+    assert(console_hw_push_named_key(&con, "left-meta", true, false));
+    assert(console_hw_push_named_key(&con, "left-hyper", true, false));
+    assert(console_hw_push_named_key(&con, "function", true, true));
+    assert(con.kbd_nmi_pending);
+    con.kbd_nmi_pending = false;
+
+    /* ALL-KEYS-UP clears tracked modifiers so subsequent Function does not latch NMI */
+    console_hw_push_key(&con, 0xA000U);
+    assert(con.kbd_mod_mask == 0U);
+    assert(console_hw_push_named_key(&con, "function", true, true));
+    assert(!con.kbd_nmi_pending);
+
+    /* Clearing active-low %%merlin-serial-ctl-nmi-disable bit <2> suppresses NMI */
+    console_hw_write(&con, MERLIN_SERIAL_CTRL_PMA, con.serial_ctrl & ~UINT32_C(0x0004));
+    assert(console_hw_push_named_key(&con, "left-control", true, false));
+    assert(console_hw_push_named_key(&con, "left-hyper", true, false));
+    assert(console_hw_push_named_key(&con, "function", true, true));
+    assert(!con.kbd_nmi_pending);
+    assert(console_hw_push_named_key(&con, "left-hyper", false, true));
+    assert(console_hw_push_named_key(&con, "left-control", false, true));
+
+    printf("PASS: test_slb_nmi_chord_detection\n");
+}
+
 int main(void) {
     test_duscc_polled_rw_and_channels();
     test_dmac_8237_latching();
@@ -1128,6 +1179,7 @@ int main(void) {
     test_video_rec_y4m();
     test_sdl_keyboard_completeness();
     test_passive_led_strip_and_overlay_hooks();
+    test_slb_nmi_chord_detection();
     printf("ALL CONSOLE TESTS PASSED\n");
     return 0;
 }

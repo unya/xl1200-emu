@@ -1272,31 +1272,37 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
     }
 
     if (do_nmi) {
-        if (dbg && dbg->ckpts) {
-            ivory_ckpt_record_nmi(dbg->ckpts, cpu->instr_count);
-        }
-        IvoryStatus nst = api->ivory_cpu_assert_reset_pin(cpu);
-        board->console.cpu_halted = cpu->halted;
-        if (!cpu->halted) {
-            if (halt_announced) {
-                *halt_announced = false;
+        if (ivory_host_cpu_in_fep_shell(api, cpu)) {
+            printf("\n[PANEL] NMI ignored: CPU is already in FEP mode (pc=%s:0x%08X)\n",
+                   pc_phase_name(cpu), (uint32_t)cpu->pc.q.pointer);
+            fflush(stdout);
+        } else {
+            if (dbg && dbg->ckpts) {
+                ivory_ckpt_record_nmi(dbg->ckpts, cpu->instr_count);
             }
-            if (run_status) {
-                *run_status = IVORY_OK;
-            }
-            if (dbg) {
-                if (dbg->active) {
-                    dbg->break_hit = false;
-                    board->console.cpu_paused = dbg->paused;
+            IvoryStatus nst = ivory_host_assert_nmi(api, cpu, board, false);
+            board->console.cpu_halted = cpu->halted;
+            if (!cpu->halted) {
+                if (halt_announced) {
+                    *halt_announced = false;
                 }
-                debug_ctl_clock_reset_anchor(dbg);
+                if (run_status) {
+                    *run_status = IVORY_OK;
+                }
+                if (dbg) {
+                    if (dbg->active) {
+                        dbg->break_hit = false;
+                        board->console.cpu_paused = dbg->paused;
+                    }
+                    debug_ctl_clock_reset_anchor(dbg);
+                }
             }
+            printf("\n[PANEL] NMI asserted (RESET trap 0o5101) -> status=%d (%s) pc=%s:0x%08X halted=%s\n",
+                   (int)nst, debug_ctl_status_name(nst),
+                   pc_phase_name(cpu), (uint32_t)cpu->pc.q.pointer,
+                   cpu->halted ? "true" : "false");
+            fflush(stdout);
         }
-        printf("\n[PANEL] NMI asserted (RESET trap 0o5101) -> status=%d (%s) pc=%s:0x%08X halted=%s\n",
-               (int)nst, debug_ctl_status_name(nst),
-               pc_phase_name(cpu), (uint32_t)cpu->pc.q.pointer,
-               cpu->halted ? "true" : "false");
-        fflush(stdout);
     }
 
     if (do_reset) {

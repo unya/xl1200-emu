@@ -164,6 +164,77 @@ IvoryStatus ivory_core_loader_reload(IvoryCoreLoader *loader, const char *so_pat
                                      char *err_buf, size_t err_cap);
 void        ivory_core_loader_close(IvoryCoreLoader *loader);
 
+/*
+ * Returns true when a running (non-halted) CPU is already interactively in
+ * Boot PROM / FEP (not running Lisp): either no 0o5101 reset-trap handler
+ * is installed yet, or CR.trap_mode == FEP while running on the FEP stack
+ * (0xF8000000..0xF8000FFF) rather than a transient Lisp 0o5107 callout.
+ */
+static inline bool ivory_host_cpu_in_fep_shell(const IvoryCoreApi *api,
+                                               const IvoryCpu *cpu) {
+    if (!api || !cpu || cpu->halted) {
+        return false;
+    }
+    if (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_FEP &&
+        cpu->fp.q.pointer >= IVORY_VMA_EQUALS_PMA_BASE &&
+        cpu->fp.q.pointer < (IVORY_VMA_EQUALS_PMA_BASE + UINT32_C(0x1000))) {
+        return true;
+    }
+    if (cpu->mem && api->ivory_mem_peek_vma) {
+        IvoryWord vec = ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, 0U);
+        uint32_t vec_vma = IVORY_TRAP_VECTOR_BASE_VMA + (uint32_t)IVORY_TRAP_RESET;
+        if (!api->ivory_mem_peek_vma(cpu, vec_vma, &vec, NULL)) {
+            return true;
+        }
+        IvoryDataType dtp = (IvoryDataType)vec.q.data_type;
+        if (dtp != DTP_EVEN_PC && dtp != DTP_ODD_PC && dtp != DTP_COMPILED_FUNCTION) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Assert XL1200 NMI (Drop to FEP) from host UI / IPC / Scheme.
+ *
+ * On XL1200/Merlin-II hardware, IFEP's 0o5101 reset-trap handler drains the
+ * SLB console queue looking for #\c-h-Function (graceful halt, escalating to
+ * forced halt on a second assertion while *REQUESTING-LISP-TO-STOP* is set)
+ * or #\c-m-h-Function (immediate forced halt). Without that SLB chord in the
+ * queue, IFEP treats the NMI as spurious and returns immediately to Genera.
+ */
+static inline IvoryStatus ivory_host_assert_nmi(const IvoryCoreApi *api,
+                                                IvoryCpu *cpu,
+                                                MerlinBoard *board,
+                                                bool allow_fep_reentry) {
+    if (!api || !cpu) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    bool in_fep_shell = ivory_host_cpu_in_fep_shell(api, cpu);
+    if (in_fep_shell && !allow_fep_reentry) {
+        return IVORY_OK;
+    }
+    if (!cpu->halted && !in_fep_shell &&
+        board != NULL && api->console_hw_push_key != NULL) {
+        /* Authentic SLB packets for c-h-Function: LCTRL(013), LHYPER(002), FUNCTION(060) */
+        static const uint16_t k_slb_ch_function[6] = {
+            0xC00BU, /* KEY_DOWN LEFT_CONTROL (0013) */
+            0xC002U, /* KEY_DOWN LEFT_HYPER   (0002) */
+            0xC030U, /* KEY_DOWN FUNCTION     (0060) */
+            0xD030U, /* KEY_UP   FUNCTION     (0060) */
+            0xD002U, /* KEY_UP   LEFT_HYPER   (0002) */
+            0xD00BU  /* KEY_UP   LEFT_CONTROL (0013) */
+        };
+        for (size_t i = 0U; i < 6U; i++) {
+            api->console_hw_push_key(&board->console, k_slb_ch_function[i]);
+        }
+        /* Clear the hardware chord latch since we assert the RESET pin right below */
+        board->console.kbd_nmi_pending = false;
+        board->dma_service_pending |= 0x01U;
+    }
+    return api->ivory_cpu_assert_reset_pin(cpu);
+}
+
 #ifdef __cplusplus
 }
 #endif

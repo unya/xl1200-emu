@@ -1903,7 +1903,7 @@ static s7_pointer scm_emu_nmi(s7_scheme *sc, s7_pointer args) {
     if (ctx->host->dbg && ctx->host->dbg->ckpts) {
         ivory_ckpt_record_nmi(ctx->host->dbg->ckpts, ctx->host->cpu->instr_count);
     }
-    (void)api->ivory_cpu_assert_reset_pin(ctx->host->cpu);
+    (void)ivory_host_assert_nmi(api, ctx->host->cpu, ctx->host->board, false);
     ctx->host->board->console.cpu_halted = ctx->host->cpu->halted;
     if (ctx->host->dbg) {
         if (!ctx->host->cpu->halted) {

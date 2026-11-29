@@ -3156,7 +3156,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         if (srv->ckpts) {
             ivory_ckpt_record_nmi(srv->ckpts, cpu->instr_count);
         }
-        IvoryStatus st = api->ivory_cpu_assert_reset_pin(cpu);
+        IvoryStatus st = ivory_host_assert_nmi(api, cpu, board, false);
         board->console.cpu_halted = cpu->halted;
         if (!cpu->halted) {
             srv->break_hit = false;

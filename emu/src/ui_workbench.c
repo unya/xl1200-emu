@@ -1818,10 +1818,17 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, "Send NMI (Drop to FEP)", 0, 0)) {
-                if (wb->host.con) {
+                if (wb_powered_off(wb)) {
+                    wb_set_status(wb, "Machine is powered off");
+                } else if (wb->host.con) {
                     wb_lock(wb);
-                    wb->host.con->nmi_requested = true;
+                    const IvoryCoreApi *api = (wb->host.core_loader) ? wb->host.core_loader->api : NULL;
+                    bool already_fep = ivory_host_cpu_in_fep_shell(api, wb->host.cpu);
+                    if (!already_fep) {
+                        wb->host.con->nmi_requested = true;
+                    }
                     wb_unlock(wb);
+                    wb_set_status(wb, already_fep ? "Already in FEP mode" : "NMI sent (Drop to FEP)");
                 }
                 wb->open_menu = TOP_MENU_NONE;
             }

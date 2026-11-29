@@ -32,6 +32,7 @@
 #define SERIAL_CTRL_RESET_L       UINT32_C(0x0080) /* <7> active-low reset    */
 #define SERIAL_CTRL_DMAC_IRQ_CLR  UINT32_C(0x0040) /* <6> active-low IRQ clr  */
 #define SERIAL_CTRL_DMAC_BANK_L   UINT32_C(0x0020) /* <5> DMAC bank addr bit  */
+#define SERIAL_CTRL_NMI_DISABLE_L UINT32_C(0x0004) /* <2> active-low NMI dis  */
 #define SERIAL_CTRL_DEFAULT       UINT32_C(0x00CC) /* reset=1,irq=1,dtr=1,nmi=1 */
 
 /* SCN68562 DUSCC register indices (bits <5:0>, bit <5> = channel A/B) */
@@ -172,6 +173,16 @@
 
 #define SLB_PKT_KEY_DOWN(k)       ((uint16_t)(0xC000U | ((uint16_t)(k) & 0x7FU)))
 #define SLB_PKT_KEY_UP(k)         ((uint16_t)(0xD000U | ((uint16_t)(k) & 0x7FU)))
+
+/* Held SLB modifier bits for hardware c-[m-]h-Function NMI detection */
+#define SLB_MOD_LCTRL             0x01U
+#define SLB_MOD_RCTRL             0x02U
+#define SLB_MOD_LHYPER            0x04U
+#define SLB_MOD_RHYPER            0x08U
+#define SLB_MOD_LMETA             0x10U
+#define SLB_MOD_RMETA             0x20U
+#define SLB_MOD_CTRL_MASK         (SLB_MOD_LCTRL | SLB_MOD_RCTRL)
+#define SLB_MOD_HYPER_MASK        (SLB_MOD_LHYPER | SLB_MOD_RHYPER)
 
 /* ========================================================================== *
  * Internal FIFO & Serial Helpers                                             *
@@ -1051,6 +1062,8 @@ void console_hw_reset(Xl1200Console *con) {
     con->cpu_paused = false;
     con->last_scsi_activity = 0U;
     con->scsi_led_hold = 0U;
+    con->kbd_mod_mask = 0U;
+    con->kbd_nmi_pending = false;
     con->last_eth_tx = 0U;
     con->last_eth_rx = 0U;
     con->last_eth_cd = 0U;
@@ -1197,6 +1210,40 @@ void console_hw_push_key(Xl1200Console *con, uint16_t key_packet) {
     }
     kbd_queue_push(con, key_packet);
     slb_enqueue_wire_bytes(con, key_packet);
+
+    /*
+     * Track held SLB Control/Hyper/Meta modifiers and latch hardware NMI
+     * when c-h-Function or c-m-h-Function is pressed (unless disabled via
+     * active-low %%merlin-serial-ctl-nmi-disable bit <2>).
+     */
+    uint16_t pkt_type = (uint16_t)((key_packet >> 12) & 0x07U);
+    uint8_t key_num = (uint8_t)(key_packet & 0x7FU);
+    if (pkt_type == SLB_TYPE_ALL_KEYS_UP) {
+        con->kbd_mod_mask = 0U;
+    } else if (pkt_type == SLB_TYPE_KEY_DOWN || pkt_type == SLB_TYPE_KEY_UP) {
+        uint8_t mod_bit = 0U;
+        switch (key_num) {
+        case SLB_KEY_LEFT_CONTROL:  mod_bit = SLB_MOD_LCTRL;  break;
+        case SLB_KEY_RIGHT_CONTROL: mod_bit = SLB_MOD_RCTRL;  break;
+        case SLB_KEY_LEFT_HYPER:    mod_bit = SLB_MOD_LHYPER; break;
+        case SLB_KEY_RIGHT_HYPER:   mod_bit = SLB_MOD_RHYPER; break;
+        case SLB_KEY_LEFT_META:     mod_bit = SLB_MOD_LMETA;  break;
+        case SLB_KEY_RIGHT_META:    mod_bit = SLB_MOD_RMETA;  break;
+        default: break;
+        }
+        if (pkt_type == SLB_TYPE_KEY_DOWN) {
+            con->kbd_mod_mask |= mod_bit;
+            if (key_num == SLB_KEY_FUNCTION &&
+                (con->kbd_mod_mask & SLB_MOD_CTRL_MASK) != 0U &&
+                (con->kbd_mod_mask & SLB_MOD_HYPER_MASK) != 0U &&
+                (con->serial_ctrl & SERIAL_CTRL_NMI_DISABLE_L) != 0U) {
+                con->kbd_nmi_pending = true;
+            }
+        } else {
+            con->kbd_mod_mask &= (uint8_t)~mod_bit;
+        }
+    }
+
     con->dmac_irq_pending = true;
     duscc_update_irqs(con);
 }

@@ -355,6 +355,8 @@ struct Xl1200Console {
     bool     cpu_paused;
     uint64_t last_scsi_activity;
     uint8_t  scsi_led_hold;
+    uint8_t  kbd_mod_mask;         /* Held SLB Ctrl/Hyper/Meta modifier state (alignment pad) */
+    bool     kbd_nmi_pending;      /* Hardware SLB c-[m-]h-Function break latch (alignment pad) */
     uint64_t last_eth_tx;
     uint64_t last_eth_rx;
     uint64_t last_eth_cd;

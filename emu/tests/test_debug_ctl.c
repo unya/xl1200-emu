@@ -436,6 +436,33 @@ int main(void) {
                     "nmi failed");
         ASSERT_TRUE(strstr(resp, "OK nmi pc=EVEN:0xF8007162 halted=false") != NULL && !cpu->halted,
                     "nmi did not wake CPU to 0o5101 vector");
+
+        /* 12b. nmi while running Lisp (non-FEP stack, valid 0o5101) injects SLB c-h-Function and traps */
+        cpu->halted = false;
+        cpu->cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+        cpu->fp.q.pointer = UINT32_C(0xF600503A);
+        cpu->pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, UINT32_C(0x80810E4E));
+        uint16_t kbd_before = board->console.kbd_head;
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "nmi", resp, sizeof(resp)),
+                    "nmi in Lisp mode failed");
+        ASSERT_TRUE(strstr(resp, "OK nmi pc=EVEN:0xF8007162 halted=false status=2 (TRAP_TAKEN)") != NULL,
+                    "nmi in Lisp mode did not vector to 0o5101");
+        uint16_t kbd_added = (uint16_t)((board->console.kbd_head + XL1200_KBD_QUEUE_CAP - kbd_before) %
+                                        XL1200_KBD_QUEUE_CAP);
+        ASSERT_TRUE(kbd_added == 6U && !board->console.kbd_nmi_pending,
+                    "nmi in Lisp mode did not enqueue 6-packet SLB c-h-Function chord");
+
+        /* 12c. nmi while already running on FEP stack is a safe no-op (never halts or clobbers state) */
+        cpu->halted = false;
+        cpu->cr.bits.trap_mode = IVORY_TRAP_MODE_FEP;
+        cpu->fp.q.pointer = UINT32_C(0xF8000100);
+        cpu->pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, UINT32_C(0xF800E2E0));
+        mem->ram[reset_vec_pma] = ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, 0U);
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "nmi", resp, sizeof(resp)),
+                    "nmi in FEP shell failed");
+        ASSERT_TRUE(strstr(resp, "OK nmi pc=EVEN:0xF800E2E0 halted=false status=0 (OK)") != NULL &&
+                    !cpu->halted,
+                    "nmi while already in FEP shell must not halt CPU");
     }
 
     /* 13. reset (warm VMEbus INIT) preserves Main RAM marker while resetting PC to 0xFFFE0040 */

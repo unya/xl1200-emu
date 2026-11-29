@@ -1096,6 +1096,32 @@ typedef struct CpuIcache64 {
     const IvoryWord *page[CPU_ICACHE_SLOTS];
 } CpuIcache64;
 
+static void cpu_service_kbd_nmi(IvoryCpu *cpu, MerlinBoard *board) {
+    if (board == NULL || !board->console.kbd_nmi_pending) {
+        return;
+    }
+    board->console.kbd_nmi_pending = false;
+    if (cpu == NULL || cpu->mem == NULL) {
+        return;
+    }
+    /*
+     * Assert Ivory RESET pin (0o5101) when IFEP has installed a valid
+     * reset-trap handler at 0xF8040A41; ignore cleanly during Boot PROM or
+     * initial FEP prompt before Boot so a chord cannot halt the CPU.
+     */
+    IvoryWord vec = ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, 0U);
+    uint32_t vec_vma = IVORY_TRAP_VECTOR_BASE_VMA + (uint32_t)IVORY_TRAP_RESET;
+    if (!ivory_mem_peek_vma(cpu, vec_vma, &vec, NULL)) {
+        return;
+    }
+    IvoryDataType dtp = (IvoryDataType)vec.q.data_type;
+    if (dtp != DTP_EVEN_PC && dtp != DTP_ODD_PC && dtp != DTP_COMPILED_FUNCTION) {
+        return;
+    }
+    (void)ivory_cpu_assert_reset_pin(cpu);
+    board->console.cpu_halted = cpu->halted;
+}
+
 static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, CpuIcache64 *ic) {
     if (IVORY_UNLIKELY(!cpu)) {
         return IVORY_ERR_INVALID_ARG;
@@ -1109,6 +1135,13 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, CpuIcache64 *ic) {
 
     IvoryMem *mem = cpu->mem;
     MerlinBoard *board = (mem != NULL) ? mem->board : NULL;
+
+    if (IVORY_UNLIKELY(board != NULL && board->console.kbd_nmi_pending)) {
+        cpu_service_kbd_nmi(cpu, board);
+        if (cpu->last_trap == IVORY_TRAP_RESET && !cpu->halted) {
+            return IVORY_TRAP_TAKEN;
+        }
+    }
 
     /* Check asynchronous interrupts / preempt / trace pending before fetch
      * Priority per I-Machine Spec § 5.5.6-5.5.7 (pp. 290-292):
@@ -1715,6 +1748,10 @@ L_outer_reload:
         horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
     }
 
+    if (IVORY_UNLIKELY(board != NULL && board->console.kbd_nmi_pending)) {
+        cpu_service_kbd_nmi(cpu, board);
+    }
+
     if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
         merlin_service_dma(board, cpu);
     }
@@ -2241,6 +2278,10 @@ L_exec_sys_sync: {
     hw.raw = cur.imm;
     IvoryStatus st = ivory_isa_exec_sys(cpu, hw);
     horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+    if (IVORY_UNLIKELY(board != NULL && board->console.kbd_nmi_pending)) {
+        cpu_service_kbd_nmi(cpu, board);
+    }
+
     if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
         merlin_service_dma(board, cpu);
     }
@@ -2691,6 +2732,10 @@ static IVORY_NOINLINE IvoryStatus cpu_run_zen4_asm_driver(IvoryCpu *cpu, uint64_
         if (IVORY_UNLIKELY(!cpu->external_clock && (cpu->cycle_count >> 2) >= ctx.horizon_target_us)) {
             asm_ctx_flush_timers(&ctx, cpu, board);
             ctx.horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx.flushed_us);
+        }
+
+        if (IVORY_UNLIKELY(board != NULL && board->console.kbd_nmi_pending)) {
+            cpu_service_kbd_nmi(cpu, board);
         }
 
         if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
