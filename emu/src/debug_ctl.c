@@ -2125,6 +2125,7 @@ IvoryStatus scsi_overlay_commit_to_base(DebugCtlServer *srv, MerlinBoard *board,
 
     ScsiOverlayBlock *blocks = NULL;
     uint32_t count = 0U;
+    uint32_t backing_stride = (uint32_t)board->scsi.targets[target_id].backing_stride;
     IvoryStatus st = api->scsi_wd33c93_export_overlay(&board->scsi, target_id, &blocks, &count);
     if (st != IVORY_OK) {
         if (err_buf && err_cap > 0U) {
@@ -2146,7 +2147,10 @@ IvoryStatus scsi_overlay_commit_to_base(DebugCtlServer *srv, MerlinBoard *board,
             }
         } else {
             for (uint32_t i = 0U; i < count; i++) {
-                uint64_t off = (uint64_t)blocks[i].lba * (uint64_t)blocks[i].block_size;
+                uint64_t stride = (backing_stride >= blocks[i].block_size)
+                                      ? (uint64_t)backing_stride
+                                      : (uint64_t)blocks[i].block_size;
+                uint64_t off = (uint64_t)blocks[i].lba * stride;
                 if (blocks[i].block_size > 0U && blocks[i].data != NULL) {
                     if (!emu_pwrite(fp, blocks[i].data, (size_t)blocks[i].block_size, off)) {
                         write_st = IVORY_ERR_IO;
@@ -2375,6 +2379,7 @@ static const char *fep_img_format_name(FepImageFormat fmt) {
     case FEP_IMG_BLANK_1280B:    return "blank-1280b";
     case FEP_IMG_MACIVORY_APM:   return "macivory-apm";
     case FEP_IMG_MACIVORY_HFS:   return "macivory-hfs";
+    case FEP_IMG_MISTER_VHD:     return "mister-vhd";
     default:                     return "unknown";
     }
 }

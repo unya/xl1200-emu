@@ -28,7 +28,8 @@ typedef enum FepImageFormat {
     FEP_IMG_SIMH_TAP       = 3, /* SIMH .tap sequential tape */
     FEP_IMG_BLANK_1280B    = 4, /* Unformatted 1280B-aligned raw disk */
     FEP_IMG_MACIVORY_APM   = 5, /* Apple Partition Map disk with HFS/raw MacIvory FEP volume(s) */
-    FEP_IMG_MACIVORY_HFS   = 6  /* Standalone Classic HFS volume with hidden/visible MacIvory FEP file(s) */
+    FEP_IMG_MACIVORY_HFS   = 6, /* Standalone Classic HFS volume with hidden/visible MacIvory FEP file(s) */
+    FEP_IMG_MISTER_VHD     = 7  /* MiSTer FPGA .vhd: XL1200 'LABL' LE with 1536B (1280B+256B) stride */
 } FepImageFormat;
 
 typedef struct MacIvoryVolumeInfo {
@@ -99,6 +100,8 @@ IvoryStatus fep_tools_convert_macivory_volume(const char *src_path, const char *
 IvoryStatus fep_tools_convert_macivory_all(const char *src_path, const char *out_prefix,
                                            size_t *out_converted,
                                            char *err, size_t err_cap);
+IvoryStatus fep_tools_to_mister_vhd(const char *src_raw_path, const char *dst_vhd_path,
+                                    char *err, size_t err_cap);
 IvoryStatus fep_tools_inject_file(const char *disk_path, const char *host_file_path,
                                   const char *fep_name, const char *fep_type, uint32_t version,
                                   char *err, size_t err_cap);

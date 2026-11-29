@@ -842,6 +842,60 @@ static void test_apm_and_hfs_hidden_volumes(void) {
     printf("PASS: test_apm_and_hfs_hidden_volumes\n");
 }
 
+static void test_mister_vhd_roundtrip(void) {
+    char raw_src[640], vhd_path[640], raw_dst[640];
+    make_temp_path(raw_src, sizeof(raw_src), "mister_src.raw");
+    make_temp_path(vhd_path, sizeof(vhd_path), "mister_out.vhd");
+    make_temp_path(raw_dst, sizeof(raw_dst), "mister_roundtrip.raw");
+
+    char err[256] = "";
+    assert(fep_tools_create_fepfs(raw_src, 2U, err, sizeof(err)) == IVORY_OK);
+
+    FepImageInfo raw_info;
+    assert(fep_tools_probe(raw_src, &raw_info, err, sizeof(err)) == IVORY_OK);
+    assert(raw_info.format == FEP_IMG_XL1200_FEPFS);
+    assert(raw_info.num_entries > 0U);
+
+    /* Export XL1200 .raw -> MiSTer 1536B padded .vhd */
+    assert(fep_tools_to_mister_vhd(raw_src, vhd_path, err, sizeof(err)) == IVORY_OK);
+    assert(fep_tools_to_mister_vhd(vhd_path, raw_dst, err, sizeof(err)) == IVORY_ERR_BAD_FORMAT);
+
+    /* Probe MiSTer .vhd: must detect FEP_IMG_MISTER_VHD and parse directory at 1536B stride */
+    FepImageInfo vhd_info;
+    assert(fep_tools_probe(vhd_path, &vhd_info, err, sizeof(err)) == IVORY_OK);
+    assert(vhd_info.format == FEP_IMG_MISTER_VHD);
+    assert(vhd_info.total_pages == raw_info.total_pages);
+    assert(vhd_info.file_bytes == raw_info.total_pages * UINT64_C(1536));
+    assert(vhd_info.root_dir_dpn == raw_info.root_dir_dpn);
+    assert(vhd_info.num_entries == raw_info.num_entries);
+    assert(strcmp(vhd_info.entries[0].name, raw_info.entries[0].name) == 0);
+
+    /* Convert MiSTer .vhd -> XL1200 .raw and assert byte-for-byte identity with raw_src */
+    FepConvertResult cres;
+    assert(fep_tools_convert_macivory_ex(vhd_path, raw_dst, NULL, &cres, err, sizeof(err)) == IVORY_OK);
+    assert(cres.count == 1U);
+    assert(cres.vols[0].total_pages == raw_info.total_pages);
+
+    FILE *f1 = fopen(raw_src, "rb");
+    FILE *f2 = fopen(raw_dst, "rb");
+    assert(f1 != NULL && f2 != NULL);
+    uint8_t b1[1280], b2[1280];
+    for (uint64_t pg = 0U; pg < raw_info.total_pages; pg++) {
+        assert(fread(b1, 1U, sizeof(b1), f1) == sizeof(b1));
+        assert(fread(b2, 1U, sizeof(b2), f2) == sizeof(b2));
+        assert(memcmp(b1, b2, sizeof(b1)) == 0);
+    }
+    assert(fgetc(f1) == EOF);
+    assert(fgetc(f2) == EOF);
+    assert(fclose(f1) == 0);
+    assert(fclose(f2) == 0);
+
+    (void)remove(raw_src);
+    (void)remove(vhd_path);
+    (void)remove(raw_dst);
+    printf("PASS: test_mister_vhd_roundtrip\n");
+}
+
 int main(void) {
     test_macivory_conversion();
     test_create_blank_disk();
@@ -851,6 +905,7 @@ int main(void) {
     test_fep_tools_api();
     test_inject_and_extract_roundtrip();
     test_apm_and_hfs_hidden_volumes();
+    test_mister_vhd_roundtrip();
     test_error_cases();
     printf("ALL FEP CONVERT TESTS PASSED\n");
     return 0;

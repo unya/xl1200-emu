@@ -17,8 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define WD33C93_BLOCK_SIZE_BYTES 1280U
-#define WD33C93_CDROM_BLOCK_SIZE 2048U
+#define WD33C93_BLOCK_SIZE_BYTES  1280U
+#define WD33C93_MISTER_VHD_STRIDE 1536U /* MiSTer FPGA .vhd: 1280B FEP page + 256B pad (3x512B) */
+#define WD33C93_CDROM_BLOCK_SIZE  2048U
 #define SCSI_OVERLAY_HEADER_SIZE 16U
 #define SCSI_OVERLAY_INIT_CAP    256U
 
@@ -292,12 +293,43 @@ static bool overlay_write_block(ScsiDiskTarget *t, uint64_t lba, const uint8_t *
     return true;
 }
 
+static uint32_t target_backing_stride(const ScsiDiskTarget *t, uint32_t blk_sz) {
+    if (t != NULL && (uint32_t)t->backing_stride >= blk_sz) {
+        return (uint32_t)t->backing_stride;
+    }
+    return blk_sz;
+}
+
+/*
+ * Detect MiSTer FPGA XL1200 padded .vhd images: each 1280-byte FEPFS page is
+ * stored in a 1536-byte slot (3 x 512B SD sectors, 256 trailing filler bytes),
+ * placing consecutive LABL label copies at offsets 0x0000 and 0x0600 rather
+ * than 0x0000 and 0x0500.
+ */
+static uint16_t detect_mister_vhd_stride(FILE *fp, uint64_t file_size) {
+    if (fp == NULL || file_size < (uint64_t)WD33C93_MISTER_VHD_STRIDE * 2U ||
+        (file_size % (uint64_t)WD33C93_MISTER_VHD_STRIDE) != 0U) {
+        return (uint16_t)WD33C93_BLOCK_SIZE_BYTES;
+    }
+    uint8_t m0[4], m_raw[4], m_vhd[4];
+    if (emu_pread(fp, m0, 4U, 0U) == 4 &&
+        emu_pread(fp, m_raw, 4U, WD33C93_BLOCK_SIZE_BYTES) == 4 &&
+        emu_pread(fp, m_vhd, 4U, WD33C93_MISTER_VHD_STRIDE) == 4 &&
+        memcmp(m0, "LABL", 4U) == 0 &&
+        memcmp(m_vhd, "LABL", 4U) == 0 &&
+        memcmp(m_raw, "LABL", 4U) != 0) {
+        return (uint16_t)WD33C93_MISTER_VHD_STRIDE;
+    }
+    return (uint16_t)WD33C93_BLOCK_SIZE_BYTES;
+}
+
 static bool target_read_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_bytes,
                               uint32_t blk_sz, uint8_t *dst) {
     if (t == NULL || t->fp == NULL) {
         return false;
     }
-    if (!t->overlay_enabled) {
+    uint32_t stride = target_backing_stride(t, blk_sz);
+    if (!t->overlay_enabled && stride == blk_sz) {
         uint64_t byte_off = lba * (uint64_t)blk_sz;
         return emu_pread(t->fp, dst, (size_t)total_bytes, byte_off) == (int64_t)total_bytes;
     }
@@ -309,11 +341,11 @@ static bool target_read_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_by
         if (chunk > blk_sz) {
             chunk = blk_sz;
         }
-        ScsiOverlayEntry *e = overlay_find(t, cur_lba);
+        ScsiOverlayEntry *e = t->overlay_enabled ? overlay_find(t, cur_lba) : NULL;
         if (e != NULL) {
             memcpy(dst + done, e->data, chunk);
         } else {
-            uint64_t byte_off = cur_lba * (uint64_t)blk_sz;
+            uint64_t byte_off = cur_lba * (uint64_t)stride;
             if (emu_pread(t->fp, dst + done, (size_t)chunk, byte_off) != (int64_t)chunk) {
                 return false;
             }
@@ -329,9 +361,27 @@ static bool target_write_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_b
     if (t == NULL || t->fp == NULL) {
         return false;
     }
+    uint32_t stride = target_backing_stride(t, blk_sz);
     if (!t->overlay_enabled) {
-        uint64_t byte_off = lba * (uint64_t)blk_sz;
-        return emu_pwrite(t->fp, src, (size_t)total_bytes, byte_off) == (int64_t)total_bytes;
+        if (stride == blk_sz) {
+            uint64_t byte_off = lba * (uint64_t)blk_sz;
+            return emu_pwrite(t->fp, src, (size_t)total_bytes, byte_off) == (int64_t)total_bytes;
+        }
+        uint32_t done = 0U;
+        uint64_t cur_lba = lba;
+        while (done < total_bytes) {
+            uint32_t chunk = total_bytes - done;
+            if (chunk > blk_sz) {
+                chunk = blk_sz;
+            }
+            uint64_t byte_off = cur_lba * (uint64_t)stride;
+            if (emu_pwrite(t->fp, src + done, (size_t)chunk, byte_off) != (int64_t)chunk) {
+                return false;
+            }
+            done += chunk;
+            cur_lba++;
+        }
+        return true;
     }
 
     uint32_t done = 0U;
@@ -1649,9 +1699,15 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
         return IVORY_ERR_IO;
     }
 
+    uint16_t stride = detect_mister_vhd_stride(fp, (uint64_t)sz);
+
     t->fp = fp;
-    t->size_bytes = (uint64_t)sz;
     t->block_size = WD33C93_BLOCK_SIZE_BYTES;
+    t->backing_stride = stride;
+    t->size_bytes = (stride == WD33C93_MISTER_VHD_STRIDE)
+                        ? (((uint64_t)sz / (uint64_t)WD33C93_MISTER_VHD_STRIDE) *
+                           (uint64_t)WD33C93_BLOCK_SIZE_BYTES)
+                        : (uint64_t)sz;
     t->kind = SCSI_DEV_DISK;
     t->attached = true;
     t->read_only = read_only;
@@ -1667,6 +1723,7 @@ IvoryStatus scsi_wd33c93_attach_cdrom(Wd33c93Scsi *scsi, uint8_t target_id,
         return st;
     }
     scsi->targets[target_id].block_size = WD33C93_CDROM_BLOCK_SIZE;
+    scsi->targets[target_id].backing_stride = (uint16_t)WD33C93_CDROM_BLOCK_SIZE;
     scsi->targets[target_id].kind = SCSI_DEV_CDROM;
     scsi->targets[target_id].is_cdrom = true;
     return IVORY_OK;

@@ -60,6 +60,8 @@ static void copy_fep_str(char *dst, size_t dst_cap, const uint8_t *src, size_t s
 }
 
 #define FEP_PAGE_BYTES          1280U
+#define MISTER_VHD_STRIDE       1536U /* MiSTer FPGA .vhd: 1280B FEP page + 256B trailing pad (3x512B) */
+#define MISTER_VHD_PAD_BYTE     0x44U /* 'D' filler byte observed in MiSTer XL1200 .vhd images */
 #define FEP_PAGE_WORDS          320U
 #define FEP_LABEL_COPIES        64U
 #define FEP_DIAG_PAGES          64U
@@ -1372,6 +1374,201 @@ static void split_output_base_ext(const char *out_path, const char *first_slug,
     }
 }
 
+static bool is_mister_vhd_fp(FILE *fp, uint64_t file_size) {
+    if (!fp || file_size < (uint64_t)MISTER_VHD_STRIDE * 2U ||
+        (file_size % (uint64_t)MISTER_VHD_STRIDE) != 0U) {
+        return false;
+    }
+    uint8_t m0[4], m_raw[4], m_vhd[4];
+    if (emu_pread(fp, m0, 4U, 0U) == 4 &&
+        emu_pread(fp, m_raw, 4U, FEP_PAGE_BYTES) == 4 &&
+        emu_pread(fp, m_vhd, 4U, MISTER_VHD_STRIDE) == 4 &&
+        memcmp(m0, "LABL", 4U) == 0 &&
+        memcmp(m_vhd, "LABL", 4U) == 0 &&
+        memcmp(m_raw, "LABL", 4U) != 0) {
+        return true;
+    }
+    return false;
+}
+
+static IvoryStatus convert_mister_vhd_to_raw_fp(FILE *in, uint64_t in_size,
+                                                const char *out_path,
+                                                uint64_t *out_pages,
+                                                uint32_t *out_cyl, uint32_t *out_heads,
+                                                uint32_t *out_ppt, uint32_t *out_root_dir,
+                                                uint32_t *out_fep_dpn,
+                                                char *err, size_t err_cap) {
+    uint8_t labl[FEP_PAGE_BYTES];
+    if (emu_pread(in, labl, FEP_PAGE_BYTES, 0U) != (int64_t)FEP_PAGE_BYTES ||
+        memcmp(labl, "LABL", 4U) != 0) {
+        set_err(err, err_cap, "failed reading LABL header from MiSTer .vhd");
+        return IVORY_ERR_BAD_FORMAT;
+    }
+    uint32_t ncyl = read_le32(&labl[5U * 4U]);
+    uint32_t nheads = read_le32(&labl[6U * 4U]);
+    uint32_t nppt = read_le32(&labl[7U * 4U]);
+    uint64_t file_pages = in_size / (uint64_t)MISTER_VHD_STRIDE;
+    uint64_t geom_pages = (uint64_t)ncyl * (uint64_t)nheads * (uint64_t)nppt;
+    uint64_t pages = (geom_pages > 0U && geom_pages <= file_pages) ? geom_pages : file_pages;
+
+    FILE *out = fopen(out_path, "wb");
+    if (!out) {
+        set_err(err, err_cap, "cannot create output '%s': %s", out_path, strerror(errno));
+        return IVORY_ERR_IO;
+    }
+
+    enum { BATCH = 64 };
+    uint8_t *in_buf = (uint8_t *)malloc((size_t)BATCH * MISTER_VHD_STRIDE);
+    uint8_t *out_buf = (uint8_t *)malloc((size_t)BATCH * FEP_PAGE_BYTES);
+    if (!in_buf || !out_buf) {
+        free(in_buf);
+        free(out_buf);
+        fclose(out);
+        set_err(err, err_cap, "out of memory allocating MiSTer .vhd conversion buffers");
+        return IVORY_ERR_OOM;
+    }
+
+    if (emu_fseek64(in, 0U, SEEK_SET) != 0) {
+        free(in_buf);
+        free(out_buf);
+        fclose(out);
+        set_err(err, err_cap, "cannot rewind MiSTer .vhd input");
+        return IVORY_ERR_IO;
+    }
+
+    uint64_t rem = pages;
+    IvoryStatus st = IVORY_OK;
+    while (rem > 0U) {
+        size_t chunk = (rem > (uint64_t)BATCH) ? (size_t)BATCH : (size_t)rem;
+        size_t want_in = chunk * (size_t)MISTER_VHD_STRIDE;
+        if (fread(in_buf, 1U, want_in, in) != want_in) {
+            set_err(err, err_cap, "read error converting MiSTer .vhd");
+            st = IVORY_ERR_IO;
+            break;
+        }
+        for (size_t i = 0U; i < chunk; i++) {
+            memcpy(out_buf + i * FEP_PAGE_BYTES,
+                   in_buf + i * MISTER_VHD_STRIDE,
+                   FEP_PAGE_BYTES);
+        }
+        size_t want_out = chunk * (size_t)FEP_PAGE_BYTES;
+        if (fwrite(out_buf, 1U, want_out, out) != want_out) {
+            set_err(err, err_cap, "write error writing '%s': %s", out_path, strerror(errno));
+            st = IVORY_ERR_IO;
+            break;
+        }
+        rem -= (uint64_t)chunk;
+    }
+
+    free(in_buf);
+    free(out_buf);
+    if (fclose(out) != 0 && st == IVORY_OK) {
+        set_err(err, err_cap, "close error writing '%s': %s", out_path, strerror(errno));
+        return IVORY_ERR_IO;
+    }
+    if (st == IVORY_OK) {
+        if (out_pages)    *out_pages = pages;
+        if (out_cyl)      *out_cyl = ncyl;
+        if (out_heads)    *out_heads = nheads;
+        if (out_ppt)      *out_ppt = nppt;
+        if (out_root_dir) *out_root_dir = read_le32(&labl[48U * 4U]);
+        if (out_fep_dpn)  *out_fep_dpn = read_le32(&labl[53U * 4U]);
+    }
+    return st;
+}
+
+IvoryStatus fep_tools_to_mister_vhd(const char *src_raw_path, const char *dst_vhd_path,
+                                    char *err, size_t err_cap) {
+    clear_err(err, err_cap);
+    if (!src_raw_path || !dst_vhd_path || src_raw_path[0] == '\0' || dst_vhd_path[0] == '\0') {
+        set_err(err, err_cap, "source and destination paths are required");
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (strcmp(src_raw_path, dst_vhd_path) == 0) {
+        set_err(err, err_cap, "input and output paths must differ");
+        return IVORY_ERR_INVALID_ARG;
+    }
+    FILE *in = fopen(src_raw_path, "rb");
+    if (!in) {
+        set_err(err, err_cap, "cannot open input '%s': %s", src_raw_path, strerror(errno));
+        return IVORY_ERR_IO;
+    }
+    if (emu_fseek64(in, 0U, SEEK_END) != 0) {
+        fclose(in);
+        set_err(err, err_cap, "cannot seek '%s'", src_raw_path);
+        return IVORY_ERR_IO;
+    }
+    int64_t sz = emu_ftell64(in);
+    if (sz <= 0 || ((uint64_t)sz % (uint64_t)FEP_PAGE_BYTES) != 0U) {
+        fclose(in);
+        set_err(err, err_cap, "'%s' is not a 1280-byte-aligned XL1200 .raw disk image", src_raw_path);
+        return IVORY_ERR_BAD_FORMAT;
+    }
+    if (is_mister_vhd_fp(in, (uint64_t)sz)) {
+        fclose(in);
+        set_err(err, err_cap, "'%s' is already a MiSTer 1536B padded .vhd image", src_raw_path);
+        return IVORY_ERR_BAD_FORMAT;
+    }
+    if (emu_fseek64(in, 0U, SEEK_SET) != 0) {
+        fclose(in);
+        set_err(err, err_cap, "cannot rewind '%s'", src_raw_path);
+        return IVORY_ERR_IO;
+    }
+
+    FILE *out = fopen(dst_vhd_path, "wb");
+    if (!out) {
+        fclose(in);
+        set_err(err, err_cap, "cannot create '%s': %s", dst_vhd_path, strerror(errno));
+        return IVORY_ERR_IO;
+    }
+
+    enum { BATCH = 64 };
+    uint8_t *in_buf = (uint8_t *)malloc((size_t)BATCH * FEP_PAGE_BYTES);
+    uint8_t *out_buf = (uint8_t *)malloc((size_t)BATCH * MISTER_VHD_STRIDE);
+    if (!in_buf || !out_buf) {
+        free(in_buf);
+        free(out_buf);
+        fclose(in);
+        fclose(out);
+        set_err(err, err_cap, "out of memory allocating MiSTer .vhd export buffers");
+        return IVORY_ERR_OOM;
+    }
+
+    uint64_t rem = (uint64_t)sz / (uint64_t)FEP_PAGE_BYTES;
+    IvoryStatus st = IVORY_OK;
+    while (rem > 0U) {
+        size_t chunk = (rem > (uint64_t)BATCH) ? (size_t)BATCH : (size_t)rem;
+        size_t want_in = chunk * (size_t)FEP_PAGE_BYTES;
+        if (fread(in_buf, 1U, want_in, in) != want_in) {
+            set_err(err, err_cap, "read error reading '%s'", src_raw_path);
+            st = IVORY_ERR_IO;
+            break;
+        }
+        for (size_t i = 0U; i < chunk; i++) {
+            uint8_t *slot = out_buf + i * MISTER_VHD_STRIDE;
+            memcpy(slot, in_buf + i * FEP_PAGE_BYTES, FEP_PAGE_BYTES);
+            memset(slot + FEP_PAGE_BYTES, (int)MISTER_VHD_PAD_BYTE,
+                   MISTER_VHD_STRIDE - FEP_PAGE_BYTES);
+        }
+        size_t want_out = chunk * (size_t)MISTER_VHD_STRIDE;
+        if (fwrite(out_buf, 1U, want_out, out) != want_out) {
+            set_err(err, err_cap, "write error writing '%s': %s", dst_vhd_path, strerror(errno));
+            st = IVORY_ERR_IO;
+            break;
+        }
+        rem -= (uint64_t)chunk;
+    }
+
+    free(in_buf);
+    free(out_buf);
+    fclose(in);
+    if (fclose(out) != 0 && st == IVORY_OK) {
+        set_err(err, err_cap, "close error writing '%s': %s", dst_vhd_path, strerror(errno));
+        return IVORY_ERR_IO;
+    }
+    return st;
+}
+
 static IvoryStatus convert_macivory_impl(const char *in_path, const char *volume_selector,
                                          const char *out_path,
                                          MacIvoryConvertSummary *sum,
@@ -1411,6 +1608,42 @@ static IvoryStatus convert_macivory_impl(const char *in_path, const char *volume
         return IVORY_ERR_IO;
     }
     uint64_t in_size = (uint64_t)in_off;
+
+    /* 0. Try MiSTer FPGA 1536B-padded XL1200 .vhd (strips 256B tail per page -> 1280B .raw) */
+    if ((!volume_selector || volume_selector[0] == '\0') && is_mister_vhd_fp(in, in_size)) {
+        uint64_t total_pages = 0U;
+        uint32_t cyl = 0U, heads = 0U, ppt = 0U, root_dir = 0U, fep_dpn = 0U;
+        IvoryStatus st = convert_mister_vhd_to_raw_fp(
+            in, in_size, out_path, &total_pages, &cyl, &heads, &ppt, &root_dir, &fep_dpn,
+            err, err_cap);
+        fclose(in);
+        if (st == IVORY_OK) {
+            if (sum) {
+                sum->ncylinders = cyl;
+                sum->nheads = heads;
+                sum->nppt = ppt;
+                sum->total_pages = total_pages;
+                sum->expected_out = total_pages * (uint64_t)FEP_PAGE_BYTES;
+                sum->total_vols_found = 1U;
+            }
+            if (out_res) {
+                out_res->count = 1U;
+                (void)snprintf(out_res->paths[0], sizeof(out_res->paths[0]), "%.511s", out_path);
+                (void)snprintf(out_res->vols[0].file_name, sizeof(out_res->vols[0].file_name),
+                               "MiSTer VHD (1536B->1280B)");
+                out_res->vols[0].is_big_endian = false;
+                out_res->vols[0].extent_count = 1U;
+                out_res->vols[0].logical_bytes = total_pages * (uint64_t)FEP_PAGE_BYTES;
+                out_res->vols[0].total_pages = total_pages;
+                out_res->vols[0].cylinders = cyl;
+                out_res->vols[0].heads = heads;
+                out_res->vols[0].pages_per_track = ppt;
+                out_res->vols[0].root_dir_dpn = root_dir;
+                out_res->vols[0].fep_dpn = fep_dpn;
+            }
+        }
+        return st;
+    }
 
     /* 1. Try direct raw MacIvory 'LBAL' file (when no --volume selector is requested) */
     if (!volume_selector || volume_selector[0] == '\0') {
@@ -1866,8 +2099,9 @@ static IvoryStatus inspect_simh_tap_impl(FILE *fp, const char *path, uint64_t fi
 }
 
 static bool read_fep_block(FILE *fp, uint64_t prefix_bytes, uint64_t file_size,
-                           uint32_t dpn, bool is_be, uint8_t out[FEP_PAGE_BYTES]) {
-    uint64_t off = prefix_bytes + (uint64_t)dpn * (uint64_t)FEP_PAGE_BYTES;
+                           uint32_t dpn, uint32_t page_stride, bool is_be,
+                           uint8_t out[FEP_PAGE_BYTES]) {
+    uint64_t off = prefix_bytes + (uint64_t)dpn * (uint64_t)page_stride;
     if (off + FEP_PAGE_BYTES > file_size) {
         return false;
     }
@@ -1882,7 +2116,7 @@ static bool read_fep_block(FILE *fp, uint64_t prefix_bytes, uint64_t file_size,
 }
 
 static void parse_fepd_block(FILE *fp, uint64_t prefix_bytes, uint64_t file_size,
-                             uint64_t total_pages, bool is_be,
+                             uint64_t total_pages, uint32_t page_stride, bool is_be,
                              const uint8_t fepd_blk[FEP_PAGE_BYTES], FepImageInfo *out) {
     uint32_t nent = read_le32(fepd_blk + 13U * 4U);
     uint32_t max_in_page = (FEP_PAGE_BYTES - 56U) / 44U;
@@ -1900,7 +2134,7 @@ static void parse_fepd_block(FILE *fp, uint64_t prefix_bytes, uint64_t file_size
         uint32_t hdr_dpn = read_le32(raw + 40U);
 
         if (hdr_dpn > 0U && (uint64_t)hdr_dpn < total_pages &&
-            read_fep_block(fp, prefix_bytes, file_size, hdr_dpn, is_be, fhdr_blk) &&
+            read_fep_block(fp, prefix_bytes, file_size, hdr_dpn, page_stride, is_be, fhdr_blk) &&
             memcmp(fhdr_blk, "FEPF", 4U) == 0) {
             dst->byte_length = read_le32(fhdr_blk + 48U * 4U);
             uint32_t fnent = read_le32(fhdr_blk + 50U * 4U);
@@ -1922,16 +2156,16 @@ static void parse_fepd_block(FILE *fp, uint64_t prefix_bytes, uint64_t file_size
 }
 
 static void populate_fepfs_entries(FILE *fp, uint64_t prefix_bytes, uint64_t file_size,
-                                   bool is_be, FepImageInfo *out) {
+                                   uint32_t page_stride, bool is_be, FepImageInfo *out) {
     if (out->root_dir_dpn == 0U || (uint64_t)out->root_dir_dpn >= out->total_pages) {
         return;
     }
     uint8_t dir_blk[FEP_PAGE_BYTES];
-    if (!read_fep_block(fp, prefix_bytes, file_size, out->root_dir_dpn, is_be, dir_blk)) {
+    if (!read_fep_block(fp, prefix_bytes, file_size, out->root_dir_dpn, page_stride, is_be, dir_blk)) {
         return;
     }
     if (memcmp(dir_blk, "FEPD", 4U) == 0) {
-        parse_fepd_block(fp, prefix_bytes, file_size, out->total_pages, is_be, dir_blk, out);
+        parse_fepd_block(fp, prefix_bytes, file_size, out->total_pages, page_stride, is_be, dir_blk, out);
         return;
     }
     if (memcmp(dir_blk, "FEPF", 4U) != 0) {
@@ -1957,9 +2191,9 @@ static void populate_fepfs_entries(FILE *fp, uint64_t prefix_bytes, uint64_t fil
             if (pg_dpn >= out->total_pages) {
                 break;
             }
-            if (read_fep_block(fp, prefix_bytes, file_size, (uint32_t)pg_dpn, is_be, fepd_blk) &&
+            if (read_fep_block(fp, prefix_bytes, file_size, (uint32_t)pg_dpn, page_stride, is_be, fepd_blk) &&
                 memcmp(fepd_blk, "FEPD", 4U) == 0) {
-                parse_fepd_block(fp, prefix_bytes, file_size, out->total_pages, is_be, fepd_blk, out);
+                parse_fepd_block(fp, prefix_bytes, file_size, out->total_pages, page_stride, is_be, fepd_blk, out);
             }
         }
     }
@@ -2052,7 +2286,11 @@ static IvoryStatus probe_image_impl(const char *path, FepImageInfo *out, ProbeEx
             continue;
         }
 
-        out->format = is_be ? FEP_IMG_MACIVORY_FEPFS : FEP_IMG_XL1200_FEPFS;
+        bool is_mister = (p == 0U && is_le && is_mister_vhd_fp(fp, file_size));
+        uint32_t page_stride = is_mister ? MISTER_VHD_STRIDE : FEP_PAGE_BYTES;
+
+        out->format = is_be ? FEP_IMG_MACIVORY_FEPFS
+                            : (is_mister ? FEP_IMG_MISTER_VHD : FEP_IMG_XL1200_FEPFS);
         out->total_pages = total_pages;
         out->cylinders = ncylinders;
         out->heads = nheads;
@@ -2065,7 +2303,7 @@ static IvoryStatus probe_image_impl(const char *path, FepImageInfo *out, ProbeEx
             extra->diag_dpn = r32(&labl_page[52U * 4U]);
         }
 
-        populate_fepfs_entries(fp, probes[p].prefix, file_size, is_be, out);
+        populate_fepfs_entries(fp, probes[p].prefix, file_size, page_stride, is_be, out);
         fclose(fp);
         return IVORY_OK;
     }
@@ -2162,25 +2400,35 @@ int fep_inspect_image(const char *path) {
         return 1;
     }
 
-    if (info.format == FEP_IMG_XL1200_FEPFS || info.format == FEP_IMG_MACIVORY_FEPFS) {
+    if (info.format == FEP_IMG_XL1200_FEPFS || info.format == FEP_IMG_MACIVORY_FEPFS ||
+        info.format == FEP_IMG_MISTER_VHD) {
         bool is_be = (info.format == FEP_IMG_MACIVORY_FEPFS);
+        bool is_mister = (info.format == FEP_IMG_MISTER_VHD);
         uint64_t disk_bytes = info.total_pages * (uint64_t)FEP_PAGE_BYTES;
         double mib = (double)disk_bytes / (1024.0 * 1024.0);
         printf("Image: %s\n", path);
         printf("  format     : %s (%s)\n",
-               is_be ? "MacIvory FEPFS" : "XL1200 FEPFS",
-               is_be ? "LBAL big-endian" : "LABL little-endian");
+               is_be ? "MacIvory FEPFS"
+                     : (is_mister ? "MiSTer FPGA XL1200 VHD" : "XL1200 FEPFS"),
+               is_be ? "LBAL big-endian"
+                     : (is_mister ? "LABL little-endian, 1536B padded stride" : "LABL little-endian"));
         printf("  magic      : %s (offset=0x%" PRIX64 ", first_label_page=%u)\n",
                is_be ? "LBAL" : "LABL", extra.labl_off, extra.first_label_page);
         printf("  geometry   : %u cyl x %u heads x %u ppt\n",
                info.cylinders, info.heads, info.pages_per_track);
         printf("  total_pages: %" PRIu64 " (%" PRIu64 " bytes, %.2f MiB; file %" PRIu64 " bytes)\n",
                info.total_pages, disk_bytes, mib, info.file_bytes);
-        printf("  root_dir   : dpn %u\n", info.root_dir_dpn);
+        printf("  root_dir   : dpn %u (%zu directory entr%s)\n",
+               info.root_dir_dpn, info.num_entries, (info.num_entries == 1U) ? "y" : "ies");
         printf("  diagnostic : dpn %u\n", extra.diag_dpn);
         printf("  fep_dpn    : %u (0x%08X) [%s]\n",
                info.fep_dpn, info.fep_dpn,
                (info.fep_dpn != 0U) ? "kernel installed" : "no kernel");
+        for (size_t i = 0U; i < info.num_entries; i++) {
+            const FepDirEntryInfo *de = &info.entries[i];
+            printf("    - %s.%s.%u  (dpn=%u, %u pages, %u B)\n",
+                   de->name, de->type, de->version, de->first_dpn, de->page_count, de->byte_length);
+        }
         return 0;
     }
 
@@ -2775,15 +3023,16 @@ IvoryStatus fep_tools_inject_file(const char *disk_path, const char *host_file_p
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage:\n"
-            "  %s <input_macivory_raw_or_apm_hfs> <output_xl1200.raw> [--volume <idx|name>]\n"
+            "  %s <input_macivory_or_mister_vhd> <output_xl1200.raw> [--volume <idx|name>]\n"
             "  %s --convert-all <input_macivory_apm_or_hfs.img> <output_prefix>\n"
+            "  %s --to-mister-vhd <input_xl1200.raw> <output_mister.vhd>\n"
             "  %s --create-blank <output_blank.raw> --size-mb <N>\n"
             "  %s --create-fepfs <output_fepfs.raw> --size-mb <N>\n"
             "  %s --create-tape <output.tap>\n"
             "  %s --info <image_path>\n"
             "  %s --inject <disk.raw> <host_file> <fep_name> <fep_type> [version]\n"
             "  %s --extract <disk.raw> <fep_name> <out_host_file> [fep_type] [version]\n",
-            prog, prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 static bool parse_u64_strict(const char *s, uint64_t *out) {
@@ -2857,6 +3106,15 @@ int main(int argc, char **argv) {
             return 1;
         }
         return fep_create_initial_fepfs(argv[2], size_mb);
+    }
+    if (argc == 4 && strcmp(argv[1], "--to-mister-vhd") == 0) {
+        char err[512];
+        if (fep_tools_to_mister_vhd(argv[2], argv[3], err, sizeof(err)) != IVORY_OK) {
+            fprintf(stderr, "error: %s\n", err);
+            return 1;
+        }
+        printf("Exported XL1200 .raw '%s' -> MiSTer 1536B .vhd '%s'\n", argv[2], argv[3]);
+        return 0;
     }
     if (argc == 4 && strcmp(argv[1], "--convert-all") == 0) {
         char err[512];

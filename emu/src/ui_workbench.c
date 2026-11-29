@@ -178,7 +178,7 @@ static const SDL_DialogFileFilter k_nvram_filters[2] = {
     { "All Files", "*" }
 };
 static const SDL_DialogFileFilter k_disk_filters[2] = {
-    { "Disk / CD / Tape (*.raw, *.img, *.dsk, *.hda, *.iso, *.tap)", "raw;img;dsk;hda;iso;tap;tpc" },
+    { "Disk / CD / Tape (*.raw, *.vhd, *.img, *.dsk, *.hda, *.iso, *.tap)", "raw;vhd;img;dsk;hda;iso;tap;tpc" },
     { "All Files", "*" }
 };
 static const SDL_DialogFileFilter k_cd_filters[2] = {
@@ -2531,7 +2531,7 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
             if (mu_button(ctx, "Create Blank Tape...")) {
                 ui_launch_dialog(wb, DLG_CREATE_TAPE, 5U, true, k_tape_filters, 2);
             }
-            if (mu_button(ctx, "Convert MacIvory...")) {
+            if (mu_button(ctx, "Convert Mac/VHD...")) {
                 ui_launch_dialog(wb, DLG_CONVERT_SRC, 0U, false, k_disk_filters, 2);
             }
             if (mu_button(ctx, "Inspect Image...")) {
@@ -2568,6 +2568,7 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
             if (wb->has_probe_info) {
                 const FepImageInfo *pi = &wb->probe_info;
                 const char *fmt = (pi->format == FEP_IMG_XL1200_FEPFS)   ? "XL1200 FEPFS (LABL)"
+                                : (pi->format == FEP_IMG_MISTER_VHD)     ? "MiSTer XL1200 VHD (1536B)"
                                 : (pi->format == FEP_IMG_MACIVORY_FEPFS) ? "MacIvory FEPFS (LBAL)"
                                 : (pi->format == FEP_IMG_MACIVORY_APM)   ? "MacIvory APM/HFS Disk"
                                 : (pi->format == FEP_IMG_MACIVORY_HFS)   ? "MacIvory HFS Volume"

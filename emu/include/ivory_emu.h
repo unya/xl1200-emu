@@ -199,6 +199,7 @@ typedef struct ScsiDiskTarget {
     bool              attached;
     bool              read_only;
     bool              is_cdrom;
+    uint16_t          backing_stride; /* 0 or block_size for raw; 1536 for MiSTer padded .vhd */
     ScsiOverlayEntry *overlay_table;
     uint32_t          overlay_cap;
     uint32_t          overlay_count;

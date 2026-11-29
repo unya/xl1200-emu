@@ -144,7 +144,7 @@ None of the following Symbolics assets are distributed with or linked from this 
 | Asset | Expected file name(s) | Format |
 | :--- | :--- | :--- |
 | **Distribution CD-ROM** *(for fresh install)* | `*.iso` | Genera 8.3 ISO 9660 distribution image (2,048-byte sectors, not OpenGenera) |
-| **FEP / LMFS disk images** *(optional)* | any | Raw XL1200 SCSI disk (1,280-byte sectors), or MacIvory raw/APM/HFS image convertible via `ivory-fep-convert` |
+| **FEP / LMFS disk images** *(optional)* | `*.raw`, `*.vhd`, `*.img` | Raw XL1200 SCSI disk (1,280-byte sectors), MiSTer FPGA 1,536-byte padded `.vhd` (mounted directly or convertible via `ivory-fep-convert`), or MacIvory raw/APM/HFS image convertible via `ivory-fep-convert` |
 | **Genera world** *(optional)* | `*.ilod`, `*.vlod` | Ivory world load file |
 | **IFEP kernel / overlay** *(optional)* | `*.fep`, `*.flod` | Disk/CD-resident IFEP kernel & dynamic overlays (included on Genera 8.3 media) |
 | **Original Boot PROM** *(optional — `prom/` included)* | `115988-<rev>.bin` + `115989-<rev>.bin`, *or* `rom.dump` | Two 64 KiB EPROM dumps or combined 128 KiB `IFEP prom` image (only needed if you specifically want the stock Symbolics Device PROM) |
