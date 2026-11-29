@@ -3,7 +3,7 @@
  *
  * mem.c — Symbolics Ivory / Merlin-II Physical Memory, PHT, Map Cache & Table-13 Engine
  *
- * Clean-room implementation derived from:
+ * From-scratch implementation documented from:
  *   - emu/include/{ivory_hw.h, ivory_emu.h}
  *   - genera-original/sys.sct/i-sys/{sysdef.lisp, sysdf1.lisp}
  *   - genera-original/sys.sct/storage/storage.lisp

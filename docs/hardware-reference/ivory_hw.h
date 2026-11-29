@@ -3,7 +3,7 @@
  *
  * ivory_hw.h — Symbolics Ivory Processor & Merlin-II Hardware Reference Header
  *
- * Clean-room C99/C11 architectural definitions for the Symbolics Ivory VLSI
+ * C99/C11 architectural definitions for the Symbolics Ivory VLSI
  * processor (Revisions 1–4) and the Merlin-II hardware platform in its two
  * VMEbus configurations:
  *   - Symbolics XL1200 / XL1201 Standalone VMEbus Workstation

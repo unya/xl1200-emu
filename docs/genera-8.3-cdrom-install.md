@@ -1,6 +1,6 @@
 # Fresh Installation of Symbolics Genera 8.3 from CD-ROM (`ivory-xl1200`)
 
-This guide documents how to perform a complete, clean installation of **Symbolics Genera 8.3** from the official distribution CD-ROM (**P.N. 995854**) onto a fresh SCSI disk image in the clean-room `ivory-xl1200` emulator.
+This guide documents how to perform a complete, clean installation of **Symbolics Genera 8.3** from the official distribution CD-ROM (**P.N. 995854**) onto a fresh SCSI disk image in the from-scratch `ivory-xl1200` emulator.
 
 It covers both the **automated unattended installer** ([`scripts/install-genera-8.3-from-cdrom.sh`](../scripts/install-genera-8.3-from-cdrom.sh)) and the **full manual interactive procedure** derived from the *Genera 8.3 Software Installation Guide for XL Family Machines* (local-only `docs/reference/extracted/xl_install_guide.txt`), *Site Operations* (local-only `docs/reference/extracted/site_operations.txt`), and the emulator's native tooling.
 

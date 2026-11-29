@@ -1,7 +1,7 @@
 ;;;; SPDX-License-Identifier: MIT
 ;;;; formats/ibin-fasl.lisp — Genera .ibin FASL parser, compiled-function extractor & emitter.
 ;;;;
-;;;; Clean-room implementation derived from genera-original/sys.sct/l-bin/{defs.lisp,load.lisp}:
+;;;; From-scratch implementation documented from genera-original/sys.sct/l-bin/{defs.lisp,load.lisp}:
 ;;;;   - Stream of 16-bit LE command words:
 ;;;;       high 4 bits (0..#o12): immediate ops (NUMBER, TABLE-FETCH, STRING, LIST, LIST*,
 ;;;;         ARRAY, DEFCONST, DEFVAR, MAKE-INSTANCE, EMBEDDED-CONSTANT, INITIALIZE-LIST)

@@ -13,7 +13,7 @@
 
 ## 1. Executive Summary & Architectural Guardrails
 
-This plan specifies a synthetic **Merlin-II VMEbus A32/D32 Paravirtual Board (`"IVPV"`)** and its companion **Genera 8.3 loadable system (`emulator-pv`)** for the clean-room Symbolics XL1200 emulator (`emu/`).
+This plan specifies a synthetic **Merlin-II VMEbus A32/D32 Paravirtual Board (`"IVPV"`)** and its companion **Genera 8.3 loadable system (`emulator-pv`)** for the from-scratch Symbolics XL1200 emulator (`emu/`).
 
 Instead of spoofing a UX1200/MacIvory embedded machine via `sys:*emb-communication-area*`—which would flip `(system-case (Embedded ...))` across Genera and break standalone Merlin-II SCSI, console, and Ethernet assumptions—the machine remains a **100% authentic standalone XL1200** with an optional expansion card plugged into a free VME slot:
 

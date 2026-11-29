@@ -3,7 +3,7 @@
  *
  * cpu.c — Symbolics Ivory Processor Core, Stack Cache, Sequencer & Trap Dispatch
  *
- * Clean-room C11 implementation derived from:
+ * From-scratch C11 implementation documented from:
  *   - emu/include/{ivory_hw.h,ivory_emu.h}
  *   - docs/hardware-reference/{01,02}
  *   - I_Machine/I-Machine_Architecture_Specification.pdf

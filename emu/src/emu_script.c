@@ -4,7 +4,7 @@
  * emu_script.c — Vendored s7 Scheme Machine Configuration, Hook Dispatch &
  *                Pure-Scheme call/cc Cooperative Workbench
  *
- * Clean-room C11 implementation. Strictly Main-Thread-owned: emu_thread never
+ * From-scratch C11 implementation. Strictly Main-Thread-owned: emu_thread never
  * calls any s7_* function. Callers invoke emu_script_* without holding
  * state_mu; C primitives acquire host->lock_state() / host->unlock_state()
  * briefly around emulator state access.

@@ -1,6 +1,6 @@
 # Symbolics XL1200 (Genera 8.3) Keyboard & Mouse Reference
 
-Clean-room SDL3 scancode mapping (`emu/src/keymap.c`, routed by `emu/src/sdl_console.c`) against authentic Symbolics 88-key SLB key numbers (`0o000`–`0o127`, `sys/console.lisp`).
+From-scratch SDL3 scancode mapping (`emu/src/keymap.c`, routed by `emu/src/sdl_console.c`) against authentic Symbolics 88-key SLB key numbers (`0o000`–`0o127`, `sys/console.lisp`).
 
 - **Window-Manager Safe**: `Win` (`LGUI` / `RGUI`) and `PrtSc` (`PRINTSCREEN`) are **never required** (if your WM passes `Win` through, `LGUI`/`RGUI` still act as fallback `Left-Super`/`Right-Super`, and `NumLock` is left free for OS use).
 - **Topre Realforce 104UG-HiPro**: **88 / 88** physical Symbolics keys directly reachable.
@@ -238,11 +238,11 @@ Hold **`Symbol`** (`←` on both keyboards; also `Menu`, `KP 7`, or `KP 8` on Re
 
 ---
 
-## 8. Switchable Clean-Room Keymap Profiles (`emu/src/keymap.c`)
+## 8. Switchable Keymap Profiles (`emu/src/keymap.c`)
 
-Nine clean-room keyboard profiles are available via `IvoryKeymapId` (`emu/include/ivory_keymap.h`) — switchable live from the top menu bar (**`[KM:<TAG>]`** or **View → Keyboard Mapping...**), via `--keymap <name>` / `--list-keymaps`, via `:keymap` in `xl1200.scm`, or via `scripts/xl1200-ctl.sh keymap set <name>`:
+Nine keyboard profiles are available via `IvoryKeymapId` (`emu/include/ivory_keymap.h`) — switchable live from the top menu bar (**`[KM:<TAG>]`** or **View → Keyboard Mapping...**), via `--keymap <name>` / `--list-keymaps`, via `:keymap` in `xl1200.scm`, or via `scripts/xl1200-ctl.sh keymap set <name>`:
 
-| ID | CLI Name (`aliases`) | Badge | Profile | Clean-Room Source |
+| ID | CLI Name (`aliases`) | Badge | Profile | Reference Source |
 |---|---|---|---|---|
 | `0` | `xl1200` (`default`, `xl`) | `XL` | XL1200 Unified (Realforce + G14) | `emu/src/keymap.c` |
 | `1` | `nxp-default` (`nxp`) | `NXP` | NXP1000 / Genera X11 Default | `x11/screen/keyboards.lisp` (`:default`) |

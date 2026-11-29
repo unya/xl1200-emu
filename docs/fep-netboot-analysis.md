@@ -157,7 +157,7 @@ On coprocessor platforms, a host OS provides life-support queues rather than boo
 
 ## 6. XL1200 Emulator Implementation (`emu/`)
 
-The clean-room C11 XL1200 emulator (`emu/`) implements the full native Merlin-II hardware path:
+The from-scratch C11 XL1200 emulator (`emu/`) implements the full native Merlin-II hardware path:
 
 - **Stage 1 & 2 Storage**: Emulates the WD33C93A SCSI controller ([`emu/src/scsi_wd33c93.c`](../emu/src/scsi_wd33c93.c)) with 1,280-byte/sector disks, non-destructive COW `.ovl` overlays, 2,048-byte/sector ISO 9660 CD-ROMs, and SIMH `.tap` sequential tapes.
 - **Networking**: Emulates the Intel 82586 Ethernet controller ([`emu/src/eth_82586.c`](../emu/src/eth_82586.c)) backed by unprivileged `libslirp` user-mode NAT (`--eth-user` + `--eth-hostfwd`), Linux TAP (`--eth-tap`), or `AF_PACKET` veth (`--eth-veth`), enabling TCP/IP and Chaosnet connectivity once the FEP kernel / Genera starts.

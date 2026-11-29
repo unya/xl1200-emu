@@ -3,7 +3,7 @@
  *
  * ivory_script.h — s7 Scheme Machine Configuration, Hooks & Cooperative Workbench
  *
- * Clean-room C11 public interface between the emulator host shell (main.c,
+ * From-scratch C11 public interface between the emulator host shell (main.c,
  * ui_workbench.c, tests) and the vendored s7 Scheme runtime (emu_script.c).
  *
  * Threading invariant:

@@ -3,7 +3,7 @@
  *
  * isa_stack.c — Ivory Addressing Modes, Stack Movement, Predicates & Branches
  *
- * Clean-room C11 implementation derived from:
+ * From-scratch C11 implementation documented from:
  *   - emu/include/{ivory_hw.h,ivory_emu.h}
  *   - genera-original/sys.sct/i-sys/{opdef.lisp,sysdef.lisp,sysdf1.lisp}
  *   - genera-original/sys.sct/i-compiler/disassemble.lisp

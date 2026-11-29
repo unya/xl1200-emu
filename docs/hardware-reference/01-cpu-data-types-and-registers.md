@@ -1,8 +1,8 @@
 # Volume 1: Ivory Processor Data Types, Storage Formats & Architectural Registers
 
-This volume defines the clean-room architectural foundation of the Symbolics **Ivory VLSI Processor** (Silicon Revisions 1–4 / 4A), including the 40-bit tagged word format, physical PROM and disk packing formats, the 64-entry data type taxonomy, internal and scratchpad registers, the Weitek W3164/W3364 Floating-Point Accelerator (FPA) coprocessor registers, and the on-chip stack cache.
+This volume defines the architectural foundation of the Symbolics **Ivory VLSI Processor** (Silicon Revisions 1–4 / 4A), including the 40-bit tagged word format, physical PROM and disk packing formats, the 64-entry data type taxonomy, internal and scratchpad registers, the Weitek W3164/W3364 Floating-Point Accelerator (FPA) coprocessor registers, and the on-chip stack cache.
 
-All constants and struct layouts match [ivory_hw.h](ivory_hw.h) (synced 1:1 with `emu/include/ivory_hw.h`) and the clean-room C11 implementation in `emu/src/{cpu.c,fpa_w3x64.c,mem.c}`.
+All constants and struct layouts match [ivory_hw.h](ivory_hw.h) (synced 1:1 with `emu/include/ivory_hw.h`) and the from-scratch C11 implementation in `emu/src/{cpu.c,fpa_w3x64.c,mem.c}`.
 
 **Primary Reference Sources (local-only when present):**
 - `genera-original/sys.sct/i-sys/sysdef.lisp` — 40-bit word fields, `*DATA-TYPES*`, `*CDR-CODES*`, headers, Control & ALU registers.

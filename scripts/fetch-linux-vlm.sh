@@ -7,7 +7,7 @@
 #
 # linux-vlm is NOT part of this repository, is not vendored and is never
 # linked into the emulator; it is only used as a local reading reference.
-# The clean-room emulator (emu/) must not consult it (see emu/AGENTS.md).
+# The C11 emulator (emu/) must not consult it (see emu/AGENTS.md).
 #
 # Usage: scripts/fetch-linux-vlm.sh [DEST]   (default: ./linux-vlm)
 set -euo pipefail

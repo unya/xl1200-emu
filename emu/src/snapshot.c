@@ -4,7 +4,7 @@
  * snapshot.c — Dirty-Page COW Checkpoints, Deterministic Input Log,
  *              and Versioned Sparse .snap Save/Load
  *
- * Clean-room C11 implementation for the XL1200/Ivory host shell.
+ * From-scratch C11 implementation for the XL1200/Ivory host shell.
  * Strictly decoupled from libivory_core.so: ALL core subsystem calls are
  * routed exclusively through `const IvoryCoreApi *api`.
  */

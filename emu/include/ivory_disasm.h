@@ -1,13 +1,13 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * ivory_disasm.h — Clean-Room 40-Bit Ivory Rev 4/4A Instruction Disassembler
+ * ivory_disasm.h — From-Scratch 40-Bit Ivory Rev 4/4A Instruction Disassembler
  *
  * Pure, stateless host-shell module (zero libivory_core ABI impact).
  * Produces both compact debugger strings (for ui_workbench.c / report.txt)
  * and canonical Lisp S-expression output compatible with tools/ivasm/.
  *
- * Clean-room sources:
+ * Reference sources:
  *   - emu/include/ivory_hw.h
  *   - emu/src/cpu_decode.c
  *   - docs/hardware-reference/{01-cpu-data-types-and-registers.md,02-isa-and-execution-semantics.md}

@@ -3,7 +3,7 @@
  *
  * isa_arith.c — Ivory ALU, Bitwise, Field Extraction, Arithmetic & Bignum Ops
  *
- * Clean-room C11 implementation derived from:
+ * From-scratch C11 implementation documented from:
  *   - emu/include/{ivory_hw.h,ivory_emu.h}
  *   - genera-original/sys.sct/i-sys/{opdef.lisp,sysdef.lisp,float.lisp}
  *   - genera-original/sys.sct/sys2/macro.lisp

@@ -3,7 +3,7 @@
  *
  * core_loader.c — Hot-Reloadable libivory_core (.so / .dll) Dynamic Loader
  *
- * Clean-room C11 portable dynamic loader with unique temp-file copy
+ * From-scratch C11 portable dynamic loader with unique temp-file copy
  * (<temp_dir>/ivory-core-<pid>-<gen>.<ext>) so rebuilds of libivory_core
  * are always freshly mapped and ABI-validated before swapping out the
  * previously active emulator core. Always unloads the previous handle

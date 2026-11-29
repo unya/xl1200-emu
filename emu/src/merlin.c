@@ -3,7 +3,7 @@
  *
  * merlin.c — Merlin-II Motherboard Core, 82C54 Timers, Interrupts & MMIO Dispatch
  *
- * Clean-room implementation derived from:
+ * From-scratch implementation documented from:
  *   - emu/include/ivory_hw.h, emu/include/ivory_emu.h
  *   - docs/hardware-reference/04-merlin-ii-core-and-vmebus.md
  *   - genera-original/sys.sct/i-sys/{io-register-definitions.lisp,

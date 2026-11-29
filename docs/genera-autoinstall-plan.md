@@ -2,7 +2,7 @@
 
 > **Status: Optional / Future Automation Plan (Tier 3)** — Extends the working base installer [`scripts/install-genera-8.3-from-cdrom.sh`](../scripts/install-genera-8.3-from-cdrom.sh). See [`docs/ROADMAP.md`](ROADMAP.md) and [`docs/genera-8.3-cdrom-install.md`](genera-8.3-cdrom-install.md).
 
-**Target Emulator:** Clean-room C11 XL1200 Emulator (`emu/`)  
+**Target Emulator:** C11 XL1200 Emulator (`emu/`)  
 **Media Policy:** Requires **user-supplied** Symbolics Boot PROMs, Genera 8.3 distribution CD-ROM (`P.N. 995854`), and optional layered-product distribution tapes (`.tap`). Zero Symbolics binaries or media are distributed with this repository.
 
 ---

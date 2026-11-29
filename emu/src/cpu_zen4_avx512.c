@@ -11,7 +11,7 @@
  *
  * Pure leaf compilation unit with ZERO mutable static globals (.data == 0, .bss == 0).
  *
- * Clean-room C11 implementation derived from:
+ * From-scratch C11 implementation documented from:
  *   - emu/include/{ivory_hw.h,ivory_emu.h}
  *   - docs/cpu-acceleration-plan.md
  *   - I_Machine/I-Machine_Architecture_Specification.pdf

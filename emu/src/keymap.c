@@ -1,9 +1,9 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * keymap.c — Clean-Room Multi-Profile SDL3 -> Symbolics SLB Keymap Engine
+ * keymap.c — From-Scratch Multi-Profile SDL3 -> Symbolics SLB Keymap Engine
  *
- * Clean-room sources:
+ * Reference sources:
  *   - genera-original/sys.sct/sys/console.lisp (*symbolics-keyboard-mapping*)
  *   - genera-original/sys.sct/x11/screen/keyboards.lisp
  *   - genera-original/sys.sct/embedding/keyboards/pc-keyboards.lisp

@@ -2,8 +2,8 @@
 
 > **Status: Future / Proposed Design Plan (Tier 2)** — Not yet implemented. Depends on the shared Merlin-II VMEbus & VIC068 bridge in [`docs/vme-bus-plan.md`](vme-bus-plan.md). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/README.md`](emulator/README.md) / [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the currently implemented C11 XL1200 emulator.
 
-**Target Emulator:** Clean-room C11 XL1200 Emulator (`emu/`)  
-**Clean-Room Sources (local-only developer assets):** `genera-original/sys.sct/{i-sys,color,ifep}/`, [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](hardware-reference/04-merlin-ii-core-and-vmebus.md)
+**Target Emulator:** C11 XL1200 Emulator (`emu/`)  
+**Reference Sources (local-only developer assets):** `genera-original/sys.sct/{i-sys,color,ifep}/`, [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](hardware-reference/04-merlin-ii-core-and-vmebus.md)
 
 ---
 
@@ -33,7 +33,7 @@ All changes must preserve the invariants in [`emu/AGENTS.md`](../emu/AGENTS.md) 
   - Both Univision (`0x9000_0000`) and FrameThrower attach as `VmeDeviceOps` cards on the shared `VmeBus *vme` pointer defined in [`docs/vme-bus-plan.md`](vme-bus-plan.md) — requiring **zero additional `_reserved` slots** in `MerlinBoard`.
 - **Zero writable `.data`/`.bss`** in `emu/build/obj/core/*.o` (verified via `readelf -WS`).
 - **Zero SDL dependencies in `libivory_core.so`**: The core renders active color scanout into a caller-provided RGBA8888 buffer through `IvoryCoreApi` v5 (`vme_get_display_info` / `vme_render_rgba`).
-- **Strict clean-room provenance**: Derive all register addresses, bitfields, and semantics exclusively from `genera-original/sys.sct/`, `I_Machine/`, and `docs/hardware-reference/`.
+- **Strict reference provenance**: Derive all register addresses, bitfields, and semantics exclusively from `genera-original/sys.sct/`, `I_Machine/`, and `docs/hardware-reference/`.
 
 ---
 
@@ -211,4 +211,4 @@ readelf -WS emu/build/obj/core/*.o | awk '$2==".data" || $2==".bss" { if ($6 != 
 | `emu/src/sdl_console.c`, `ui_workbench.c`, `main.c` | Edit | Secondary SDL3 color display window, `microui` UI toggles, `--color` CLI flags |
 | `emu/src/debug_ctl.c`, `bug_report.c`, `snapshot.c` | Edit | `color-status`, `dump-color-ppm`, `color-screen.ppm` in bug dumps, and `SNAP_CHUNK_VME_COLOR` |
 | `emu/tests/test_vme_color.c` | New | Unit tests for VMEbus, Univision, and FrameThrower |
-| `docs/hardware-reference/07-vme-color-graphics.md` | New | Clean-room register reference for VMEbus, UDC-3400, and disassembled FrameThrower `.ibin`s |
+| `docs/hardware-reference/07-vme-color-graphics.md` | New | Register reference for VMEbus, UDC-3400, and disassembled FrameThrower `.ibin`s |

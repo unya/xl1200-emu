@@ -2,7 +2,7 @@
 
 > **Status: Future / Proposed Design Plan (Tier 3)** — Not yet implemented. Builds on the completed 3-tier Zen 4 AVX-512 & portable engine ([`docs/cpu-acceleration-plan.md`](cpu-acceleration-plan.md), [`docs/emulator/core-and-acceleration.md`](emulator/core-and-acceleration.md)). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
 
-**Target Emulator:** Clean-room C11 XL1200 Emulator (`emu/`)  
+**Target Emulator:** C11 XL1200 Emulator (`emu/`)  
 **Priority Ordering Inside This Plan:**
 1. **Primary (Phase 1)**: Generic x86-64 fast assembly tier (for non-AVX-512 Intel/AMD CPUs) + automated Linux & Windows Release CI.
 2. **Second Tier (Phase 2)**: ARM64 (`aarch64` Linux) native builds, CI, and optional NEON/ARM64 assembly fast loop.

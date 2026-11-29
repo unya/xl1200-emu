@@ -2,8 +2,8 @@
 
 > **Status: Implemented (`[DONE]`)** — All 5 phases implemented in the host shell (`SHELL_SRCS`) with zero `libivory_core` ABI changes and verified on Linux (16/16 unit + 6/6 E2E) and Windows/Wine (16/16 unit). See [`docs/ROADMAP.md`](ROADMAP.md) and [`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
-**Target Emulator:** Clean-room C11 XL1200 Emulator (`emu/`) — Host Shell Only (zero `libivory_core` ABI changes)  
-**Clean-Room Sources (local-only developer assets):** `genera-original/sys.sct/i-compiler/disassemble.lisp`, `genera-original/sys.sct/i-sys/{sysdef.lisp,opdef.lisp}`, [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](instruction-set-lexicon.md)
+**Target Emulator:** C11 XL1200 Emulator (`emu/`) — Host Shell Only (zero `libivory_core` ABI changes)  
+**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-compiler/disassemble.lisp`, `genera-original/sys.sct/i-sys/{sysdef.lisp,opdef.lisp}`, [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](instruction-set-lexicon.md)
 
 ---
 
@@ -16,7 +16,7 @@ As `ivory-xl1200` opens up to external beta testers on Linux and Windows, raw he
 - [`.agents/skills/xl1200-live-debug/SKILL.md`](../.agents/skills/xl1200-live-debug/SKILL.md) is tailored to local POSIX `/tmp/ivory-xl1200-*.sock` workflows rather than external beta testers, Windows Named Pipes/TCP, or other AI coding agents.
 
 This plan delivers five tightly scoped capabilities with **zero changes to `libivory_core` ABI** and **0% steady-state execution overhead**:
-1. **Clean-Room 40-Bit Ivory Instruction Disassembler (`emu/src/ivory_disasm.c`)**.
+1. **40-Bit Ivory Instruction Disassembler (`emu/src/ivory_disasm.c`)**.
 2. **Side-Effect-Free Genera Symbol, Function & Stack Walker (`emu/src/ivory_sym_walk.c`)** feeding `debug_ctl`, **`bug_report.c` `.zip` archives**, and `s7` REPL.
 3. **Interactive Disassembly / Register / Stack / Memory Tabs in `Debug & Snapshots` (`ui_workbench.c`)**.
 4. **Low-Cost On-Demand Symbolic Sampler (`sample-sym`, ~120–150 LOC)** extending existing `debug_ctl.c` `sample [N]` to export standard `.folded` stacks for `flamegraph.pl` / `speedscope.app` (explicitly excluding costly background sampling or in-GUI flamegraph rendering).
@@ -47,13 +47,13 @@ flowchart TD
 - **100% Host-Shell (`SHELL_SRCS`)**: `ivory_disasm.c` and `ivory_sym_walk.c` compile solely into `ivory-xl1200` (and unit tests), adding **0 bytes** to `libivory_core.so`/`.dll` and requiring **no `IVORY_CORE_ABI_VERSION` bump**.
 - **Strictly Side-Effect-Free Inspection**: Every guest read goes exclusively through `api->ivory_mem_peek_vma()` / `api->ivory_mem_peek_pma()` — never triggering PHT fault traps, GC transport barriers, `modified` bit updates, or watchpoints.
 - **Cycle-Safe & Bounded Memory Walks**: All pointer chases (`DTP-ONE-Q-FORWARD`, `DTP-EXTERNAL-VALUE-CELL-POINTER`, package/symbol chains, frame links) enforce strict hop caps (`MAX_IND_HOPS = 8`, `MAX_STR_LEN = 128`, `MAX_BT_FRAMES = 64`) so corrupted or mid-GC guest memory can never hang or crash the debugger or `Bug Dump`.
-- **Clean-Room Provenance**: Opcode tables, addressing-mode syntax, and Genera object layouts derive exclusively from `emu/include/ivory_hw.h`, [`docs/hardware-reference/`](hardware-reference/README.md), and `genera-original/sys.sct/`.
+- **Reference Provenance**: Opcode tables, addressing-mode syntax, and Genera object layouts derive exclusively from `emu/include/ivory_hw.h`, [`docs/hardware-reference/`](hardware-reference/README.md), and `genera-original/sys.sct/`.
 
 ---
 
 ## 3. Phase-by-Phase Technical Design
 
-### Phase 1: Clean-Room 40-Bit Ivory Disassembler (`emu/include/ivory_disasm.h`, `emu/src/ivory_disasm.c`)
+### Phase 1: From-Scratch 40-Bit Ivory Disassembler (`emu/include/ivory_disasm.h`, `emu/src/ivory_disasm.c`)
 
 Provides a pure, stateless C11 disassembler decoding any `(vma, is_odd, IvoryWord)` (plus optional next word for 2-word `ENTRY` / fullword targets):
 
@@ -175,7 +175,7 @@ Because beta testers and contributors will run on **both Unix (Linux/BSD) and Wi
 
 | File | Action | Purpose |
 | :--- | :---: | :--- |
-| `emu/include/ivory_disasm.h`, `emu/src/ivory_disasm.c` | New | Clean-room 40-bit Ivory instruction disassembler (host shell only) |
+| `emu/include/ivory_disasm.h`, `emu/src/ivory_disasm.c` | New | From-scratch 40-bit Ivory instruction disassembler (host shell only) |
 | `emu/include/ivory_sym_walk.h`, `emu/src/ivory_sym_walk.c` | New | Read-only, cycle-safe Genera symbol/function/stack/trap walker |
 | `emu/src/bug_report.c` | Edit | Include symbolic disassembly & symbolic stack backtrace in `report.txt` |
 | `emu/src/debug_ctl.c`, `emu/src/emu_script.c` | Edit | Add `disasm`, `bt-sym`, `inspect`, `trap-info`, and lean `sample-sym` |

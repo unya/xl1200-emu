@@ -268,5 +268,5 @@ For FEP 3.30 (`fep330/rom.dump`), the loader unpacks sections into wired Zone 31
 ## 10. Related Documentation
 
 - [Volume 4 — Merlin-II Motherboard Core, Timers, Interrupts & VMEbus Architecture](./04-merlin-ii-core-and-vmebus.md) — Core physical memory map, 82C54 PIT, cache control, ECO, and 32-bit `%merlin-ii-interrupt`.
-- [C11 Emulator Peripherals & Host Backends](../emulator/peripherals-and-backends.md) — Clean-room C11 implementation details for every peripheral in this volume (`merlin.c`, `nvram_mk48t02.c`, `scsi_wd33c93.c`, `eth_82586.c`, `console_hw.c`, `serial_host.c`, `loader.c`, `fep_convert.c`).
+- [C11 Emulator Peripherals & Host Backends](../emulator/peripherals-and-backends.md) — From-scratch C11 implementation details for every peripheral in this volume (`merlin.c`, `nvram_mk48t02.c`, `scsi_wd33c93.c`, `eth_82586.c`, `console_hw.c`, `serial_host.c`, `loader.c`, `fep_convert.c`).
 - [Memory Maps & I/O Spaces](../memory-maps-and-io-spaces.md) — Cross-platform comparison (XL1200, UX1200S, NXP1000 Domino, MacIvory).

@@ -7,7 +7,7 @@
  *                 Native SDL3 File Dialogs), Multi-Profile Keymap Engine,
  *                 Hardware Mouse Capture, and Async YUV4MPEG2 (.y4m) Recorder
  *
- * Clean-room implementation derived from:
+ * From-scratch implementation documented from:
  *   - emu/include/{ivory_hw.h, ivory_emu.h, ivory_keymap.h}
  *   - docs/hardware-reference/05-xl1200-workstation-peripherals.md
  *   - bitsavers/software/genera_8/XL_User_s_Guide.pdf (Figs. 98-100 LEDs)

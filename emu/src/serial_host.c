@@ -4,7 +4,7 @@
  * serial_host.c — Portable 2-Channel Serial Host Backend Adapter
  *                 (Console/Diagnostic Ch.A = 0, Bulkhead RS-232 Ch.B = 1)
  *
- * Clean-room C11 implementation bridging console_hw.c's Xl1200SerialCallbacks
+ * From-scratch C11 implementation bridging console_hw.c's Xl1200SerialCallbacks
  * to non-blocking host TCP, Named Pipe / AF_UNIX, and file capture transports
  * via lock-free 4096-byte SPSC rings.
  */

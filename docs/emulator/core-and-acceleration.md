@@ -1,6 +1,6 @@
 # Emulator Core Architecture, Hot-Reload ABI & 3-Tier Acceleration
 
-This document is the engineering reference for the clean-room C11 Ivory CPU core, memory subsystem, Weitek W3x64 FPA, hot-reloadable `libivory_core` shared-library boundary, and three-tier execution engine (`portable`, `avx512_c`, `avx512`) under `emu/`.
+This document is the engineering reference for the from-scratch C11 Ivory CPU core, memory subsystem, Weitek W3x64 FPA, hot-reloadable `libivory_core` shared-library boundary, and three-tier execution engine (`portable`, `avx512_c`, `avx512`) under `emu/`.
 
 For peripheral hardware models (Merlin-II motherboard, WD33C93A SCSI, SCN68562 DUSCC, MK48T02 NVRAM, Intel 82586 Ethernet) see [Peripherals & Backends](peripherals-and-backends.md); for the SDL console, s7 scripting, and debug IPC see [GUI, Scripting & Debug](gui-scripting-and-debug.md).
 
@@ -8,7 +8,7 @@ For peripheral hardware models (Merlin-II motherboard, WD33C93A SCSI, SCN68562 D
 
 ## 1. Core Module Map (`emu/`)
 
-Every file in `libivory_core` is clean-room C11 (or OS-independent x86-64 GAS assembly) compiled with `-std=c11 -Wall -Wextra -Werror`:
+Every file in `libivory_core` is portable C11 (or OS-independent x86-64 GAS assembly) compiled with `-std=c11 -Wall -Wextra -Werror`:
 
 | File | Responsibility |
 | :--- | :--- |

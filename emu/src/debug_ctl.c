@@ -5,7 +5,7 @@
  *               Debug & Puppet Control Server + Unified DebugCtlSink Kernel
  *               + Shared Status, VRAM Metrics, and PBM/PPM Dump Helpers
  *
- * Clean-room C11 implementation providing non-blocking multi-client control
+ * From-scratch C11 implementation providing non-blocking multi-client control
  * alongside interactive SDL3 GUI or headless execution on POSIX and Windows.
  */
 

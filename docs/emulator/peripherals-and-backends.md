@@ -1,6 +1,6 @@
 # C11 Emulator Peripherals & Host Backends
 
-This document describes the clean-room ISO C11 implementation of the Symbolics XL1200 / Merlin-II motherboard peripherals, host I/O backends, firmware loaders, and disk/tape tooling in `emu/`.
+This document describes the from-scratch ISO C11 implementation of the Symbolics XL1200 / Merlin-II motherboard peripherals, host I/O backends, firmware loaders, and disk/tape tooling in `emu/`.
 
 - **Architectural Context**: See [`docs/emulator/README.md`](./README.md) for overall emulator layout, [`docs/emulator/core-and-acceleration.md`](./core-and-acceleration.md) for the CPU/MMU/direct-threaded & ASM core, and [`docs/emulator/gui-scripting-and-debug.md`](./gui-scripting-and-debug.md) for the SDL3 GUI, s7 scripting, and debug IPC.
 - **Hardware Specifications**: See [Hardware Reference Volume 4](../hardware-reference/04-merlin-ii-core-and-vmebus.md) (Merlin-II core, PIT, interrupts, VMEbus) and [Volume 5](../hardware-reference/05-xl1200-workstation-peripherals.md) (XL1200 peripherals).

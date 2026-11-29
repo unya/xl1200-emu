@@ -1,6 +1,6 @@
 # Symbolics XL1200 IFEP 328/325 Internals & Dynamic Overlay (`.flod`) Guide
 
-> Clean-room architectural reference for the Symbolics XL1200 (Merlin-II / Ivory Rev 4/4A) Boot PROM handoff contract, `.fep` kernel container format, and `.flod` dynamic overlay ABI. Every register, address, bitfield, and protocol below was verified directly against authentic hardware execution on `ivory-xl1200` and our portable Common Lisp assembler (`tools/ivasm/`).
+> Architectural reference for the Symbolics XL1200 (Merlin-II / Ivory Rev 4/4A) Boot PROM handoff contract, `.fep` kernel container format, and `.flod` dynamic overlay ABI. Every register, address, bitfield, and protocol below was verified directly against authentic hardware execution on `ivory-xl1200` and our portable Common Lisp assembler (`tools/ivasm/`).
 
 ---
 

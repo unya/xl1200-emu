@@ -3,7 +3,7 @@
  *
  * ivory_fep_tools.h — Embedded FEPFS & SIMH .tap Image Toolkit API
  *
- * Clean-room C11 interface exposing fep_convert.c operations to the emulator
+ * From-scratch C11 interface exposing fep_convert.c operations to the emulator
  * host shell (microui workbench, s7 Scheme scripting, debug_ctl) without
  * requiring subprocess execution.
  */

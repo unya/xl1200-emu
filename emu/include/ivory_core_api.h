@@ -3,7 +3,7 @@
  *
  * ivory_core_api.h — Hot-Reloadable libivory_core.so Function-Table ABI
  *
- * Clean-room C11 ABI contract between the thin host shell (main.c, sdl_console.c,
+ * From-scratch C11 ABI contract between the thin host shell (main.c, sdl_console.c,
  * debug_ctl.c, snapshot.c, loader.c) and the dynamically reloadable emulator core
  * (libivory_core.so: mem.c, cpu.c, isa_*.c, merlin.c, nvram_mk48t02.c,
  * scsi_wd33c93.c, console_hw.c, eth_82586.c, core_export.c).

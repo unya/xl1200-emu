@@ -3,7 +3,7 @@
  *
  * emu_ipc.c — Portable Non-Blocking Local IPC & Dual-Stack TCP Byte Streams
  *
- * Clean-room C11 implementation shared by debug_ctl.c and serial_host.c:
+ * From-scratch C11 implementation shared by debug_ctl.c and serial_host.c:
  *   - POSIX  : AF_UNIX SOCK_STREAM (O_NONBLOCK | FD_CLOEXEC) + POSIX TCP
  *   - _WIN32 : Win32 PIPE_NOWAIT Named Pipes (\\.\pipe\...) + Winsock2 TCP
  */

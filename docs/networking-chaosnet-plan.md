@@ -2,8 +2,8 @@
 
 > **Status: Future / Proposed Design Plan (Tier 1, Priority #3)** — Not yet implemented. See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the current Intel 82586, `libslirp`, and Linux TAP/AF_PACKET implementation.
 
-**Target Emulator:** Clean-room C11 XL1200 Emulator (`emu/`) — Host Shell Only (zero changes to `eth_82586.c` or `libivory_core` ABI)  
-**Clean-Room Sources:** [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](hardware-reference/05-xl1200-workstation-peripherals.md), `genera-original/sys.sct/network/`, [`emu/src/eth_82586.c`](../emu/src/eth_82586.c), [`emu/src/eth_slirp.c`](../emu/src/eth_slirp.c), [`emu/src/eth_tap_linux.c`](../emu/src/eth_tap_linux.c)
+**Target Emulator:** C11 XL1200 Emulator (`emu/`) — Host Shell Only (zero changes to `eth_82586.c` or `libivory_core` ABI)  
+**Reference Sources:** [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](hardware-reference/05-xl1200-workstation-peripherals.md), `genera-original/sys.sct/network/`, [`emu/src/eth_82586.c`](../emu/src/eth_82586.c), [`emu/src/eth_slirp.c`](../emu/src/eth_slirp.c), [`emu/src/eth_tap_linux.c`](../emu/src/eth_tap_linux.c)
 
 ---
 

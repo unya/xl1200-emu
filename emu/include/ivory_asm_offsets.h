@@ -6,7 +6,7 @@
  * Included by both cpu.c (with C11 _Static_assert offsetof verification across
  * Linux LP64 and Windows LLP64) and cpu_zen4_loop.S (under __ASSEMBLER__).
  *
- * Clean-room header derived strictly from emu/include/{ivory_hw.h,ivory_emu.h}.
+ * From-scratch header derived from emu/include/{ivory_hw.h,ivory_emu.h}.
  */
 
 #ifndef IVORY_ASM_OFFSETS_H

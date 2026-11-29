@@ -1,6 +1,6 @@
 ---
 name: xl1200-live-debug
-description: Inspect or automate a running clean-room XL1200 emulator via Unix AF_UNIX sockets, Windows Named Pipes, or dual-stack TCP (--debug-tcp), disassemble 40-bit Ivory code, resolve Genera symbols/backtraces/traps, profile hot functions with sample-sym, verify and hot-reload libivory_core, and diagnose FEPFS/LMFS/CD-ROM behaviors.
+description: Inspect or automate a running C11 XL1200 emulator via Unix AF_UNIX sockets, Windows Named Pipes, or dual-stack TCP (--debug-tcp), disassemble 40-bit Ivory code, resolve Genera symbols/backtraces/traps, profile hot functions with sample-sym, verify and hot-reload libivory_core, and diagnose FEPFS/LMFS/CD-ROM behaviors.
 ---
 
 # XL1200 Live Debugging, Symbolic Inspection & Genera Diagnostics

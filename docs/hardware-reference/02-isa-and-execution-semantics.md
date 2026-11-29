@@ -2,7 +2,7 @@
 
 This volume specifies Ivory's instruction stream encoding, packed halfword and fullword formats, the complete 8-bit opcode table (`#o000..#o377`), function call/entry/return conventions, arithmetic and Weitek W3x64 FPA execution rules, and hardware trap dispatch semantics.
 
-All encodings and microstate constants match [ivory_hw.h](ivory_hw.h) and the clean-room C11 execution units in `emu/src/{cpu.c,cpu_decode.c,isa_call.c,isa_stack.c,isa_arith.c,isa_lisp.c,isa_sys.c,fpa_w3x64.c}`.
+All encodings and microstate constants match [ivory_hw.h](ivory_hw.h) and the from-scratch C11 execution units in `emu/src/{cpu.c,cpu_decode.c,isa_call.c,isa_stack.c,isa_arith.c,isa_lisp.c,isa_sys.c,fpa_w3x64.c}`.
 
 **Primary Reference Sources (local-only when present):**
 - `genera-original/sys.sct/i-sys/opdef.lisp` — Canonical 8-bit opcode assignments (`DEFOPCODE`).

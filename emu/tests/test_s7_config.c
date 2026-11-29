@@ -16,7 +16,7 @@
  *      cycle-exact script_step_ceiling.
  *   5. Event hooks (on-boot, on-break, on-watch, on-halt).
  *
- * Clean-room C11; runs identically on POSIX/Linux and MinGW-w64/Wine.
+ * Portable C11; runs identically on POSIX/Linux and MinGW-w64/Wine.
  */
 
 #include "emu_os.h"

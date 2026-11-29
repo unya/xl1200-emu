@@ -3,7 +3,7 @@
  *
  * ivory_sym_walk.c — Read-Only, Stack-Cache-Aware Genera Symbol, Stack & Trap Walker
  *
- * Clean-room C11 implementation derived from:
+ * From-scratch C11 implementation documented from:
  *   - emu/include/{ivory_hw.h,ivory_emu.h}
  *   - genera-original/sys.sct/i-sys/sysdef.lisp (DTP-SYMBOL, DTP-STRING, DTP-HEADER-I, frames)
  *   - genera-original/sys.sct/sys/lcode.lisp & sys2/macro.lisp (CCA-EXTRA-INFO)

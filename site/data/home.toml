@@ -61,7 +61,7 @@ body = "Embedded `s7` Scheme `(define-machine ...)` profiles, cooperative `call/
 
 [[screenshots]]
 src = "assets/screenshots/workbench-setup.png"
-alt = "Clean-room SDL3 and microui Machine Setup workbench (Disks and SCSI tab)"
+alt = "SDL3 and microui Machine Setup workbench (Disks and SCSI tab)"
 title = "Machine Setup (Disks & SCSI)"
 caption = "15 px antialiased workbench over passive LED bezel."
 

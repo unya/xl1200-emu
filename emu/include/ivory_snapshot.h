@@ -4,7 +4,7 @@
  * ivory_snapshot.h — Dirty-Page COW Checkpoints, Deterministic Input Log,
  *                    and Versioned Sparse .snap Save/Load
  *
- * Clean-room C11 state capture & time-travel debugging API for XL1200 emulator.
+ * From-scratch C11 state capture & time-travel debugging API for XL1200 emulator.
  */
 
 #ifndef IVORY_SNAPSHOT_H

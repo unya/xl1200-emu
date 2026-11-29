@@ -15,7 +15,7 @@ description: "Use when modifying the Hugo static website (site/), public documen
   - **Template pitfalls**: Never write `*/` (such as `docs/**/*.md`) inside Go template `/* ... */` comments. In `baseof.html`, force Goldmark evaluation (`{{- $noop := .WordCount -}}`) before `<head>` checks `.Store.Get "hasMath"` / `.Store.Get "hasMermaid"` so conditional KaTeX CSS loads cleanly.
 
 ## 2. Public Docs Style, Roadmap Tokens & Site UX
-- **Deslopify public prose**: Keep `README.md`, `docs/HISTORY.md`, and `site/content/` direct, concrete, and technical — avoid AI filler/buzzwords (`delve`, `tapestry`, `testament`, `seamless`, `cutting-edge`, `game-changer`, `robust`, `leverage`, etc.).
+- **Deslopify public prose**: Keep `README.md`, `docs/HISTORY.md`, and `site/content/` direct, concrete, and technical — avoid AI filler/buzzwords (`delve`, `tapestry`, `testament`, `seamless`, `cutting-edge`, `game-changer`, `robust`, `leverage`, etc.) and avoid overusing `"clean-room"` for `emu/` (say *developed from scratch* using available program sources and PDFs/manuals as documentation).
 - **Roadmap status tokens**: Mark plan documents with `[DONE]`, `[PARTIAL]`, `[WIP]`, or `[TODO]` in `docs/ROADMAP.md` and `site/data/docs_catalog.toml` so sidebar badges, plan titlebars, and roadmap tables stay synchronized.
 - **Genera visual defaults**: Default polarity to OS `prefers-color-scheme` (`BOW` light / `WOB` dark) via synchronous `<head>` init + CSS `@media (prefers-color-scheme: dark)` fallback until toggled; keep classic blue underlined links (`#0000ee`) with 1px Genera presentation hover outlines and live bottom Who-Line updates.
 

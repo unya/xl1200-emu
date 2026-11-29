@@ -10,7 +10,7 @@
 
 ## 1. Executive Summary & Settled Architectural Decisions
 
-This specification extends the clean-room C11 Symbolics XL1200 hardware emulator ([`emu/`](../emu)) with four cohesive, minimal-dependency capabilities while preserving a 100% OS-agnostic ISO C11 core (`libivory_core.so` / `libivory_core.dll`):
+This specification extends the from-scratch C11 Symbolics XL1200 hardware emulator ([`emu/`](../emu)) with four cohesive, minimal-dependency capabilities while preserving a 100% OS-agnostic ISO C11 core (`libivory_core.so` / `libivory_core.dll`):
 
 1. **Portable Host I/O, MinGW-w64 Windows Build & Headless Wine CI (`Phase 1`)**:
    - Purifies `libivory_core` by extracting Linux-only TAP/`AF_PACKET` networking out of [`eth_82586.c`](../emu/src/eth_82586.c) into a host-shell unit (`eth_tap_linux.c`) and replacing POSIX-only file/thread/loader calls with ~145 LOC of header-only shims (`emu_os.h`, `emu_io.h`).
@@ -60,11 +60,11 @@ flowchart TB
 
 ---
 
-## 2. Clean-Room, Frozen-ABI & Companion-Plan Coordination Invariants
+## 2. Source-Provenance, Frozen-ABI & Companion-Plan Coordination Invariants
 
 > [!IMPORTANT]
 > **Mandatory Invariants ([emu/AGENTS.md](../emu/AGENTS.md) & [AGENTS.md §6](../AGENTS.md))**:
-> 1. **Clean-Room Sources Only**: Consult only `emu/`, `docs/`, `genera-original/`, and `I_Machine/`. Never read, inspect, grep, or cite `linux-vlm/`, `xl1200-emu/`, or `archive/`.
+> 1. **Reference Sources Only**: Consult only `emu/`, `docs/`, `genera-original/`, and `I_Machine/`. Never read, inspect, grep, or cite `linux-vlm/`, `xl1200-emu/`, or `archive/`.
 > 2. **No Synthetic Guest Code**: All tests (`e2e_suite.scm`, `test_s7_config.c`, Wine CI) must execute genuine ROM/kernel binaries (`ivory-fep-roms/fep330/rom.dump`, `macivory/macivory_cdrom.iso`) or isolated single-instruction unit checks.
 > 3. **Frozen Struct Sizes Across Linux (`LP64`) and Windows x64 (`LLP64`)**:
 >    - `sizeof(IvoryCpu) == 4096U`

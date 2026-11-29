@@ -3,7 +3,7 @@
  *
  * bug_report.c — Single-Archive Beta-Tester Bug Report & Debug Dump (.zip)
  *
- * Clean-room C11 implementation:
+ * From-scratch C11 implementation:
  *   - Pure C11 PKZIP writer with IEEE 802.3 CRC-32 and RFC 1951 Fixed-Huffman
  *     LZ77 DEFLATE compression (method 8, automatic Store method 0 fallback),
  *     requiring zero external CLI tools or compression libraries on Linux & Windows.
@@ -177,7 +177,7 @@ void ivory_bug_report_default_filename(char *out, size_t cap) {
 }
 
 /* ========================================================================== *
- * 2. IEEE 802.3 CRC-32 & Clean-Room RFC 1951 Fixed-Huffman DEFLATE           *
+ * 2. IEEE 802.3 CRC-32 & RFC 1951 Fixed-Huffman DEFLATE           *
  * ========================================================================== */
 
 static uint32_t br_crc32(const uint8_t *data, size_t len) {
@@ -435,7 +435,7 @@ static bool br_deflate_raw(const uint8_t *src, size_t src_len,
 }
 
 /* ========================================================================== *
- * 3. Clean-Room Standard PKZIP Archive Writer                                *
+ * 3. Standard PKZIP Archive Writer                                *
  * ========================================================================== */
 
 typedef struct ZipEntryMeta {

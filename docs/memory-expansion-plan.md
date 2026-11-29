@@ -2,8 +2,8 @@
 
 > **Status: Future / Proposed Design Plan (Tier 1, Priority #4)** — Not yet implemented. See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing, [`docs/emulator/core-and-acceleration.md`](emulator/core-and-acceleration.md) for the already 4-GW-ready `IvoryDcache`, and [`docs/hardware-reference/03-virtual-memory-paging-and-gc.md`](hardware-reference/03-virtual-memory-paging-and-gc.md) for PHT/Zone 31 rules.
 
-**Target Emulator:** Clean-room C11 XL1200 Emulator (`emu/`)  
-**Clean-Room Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{configuration.lisp,io-register-definitions.lisp,sysdef.lisp,sysdf1.lisp}`, [`emu/src/mem.c`](../emu/src/mem.c), [`emu/src/merlin.c`](../emu/src/merlin.c), [`emu/src/snapshot.c`](../emu/src/snapshot.c)
+**Target Emulator:** C11 XL1200 Emulator (`emu/`)  
+**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{configuration.lisp,io-register-definitions.lisp,sysdef.lisp,sysdf1.lisp}`, [`emu/src/mem.c`](../emu/src/mem.c), [`emu/src/merlin.c`](../emu/src/merlin.c), [`emu/src/snapshot.c`](../emu/src/snapshot.c)
 
 ---
 

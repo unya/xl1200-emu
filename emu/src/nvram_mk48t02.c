@@ -3,7 +3,7 @@
  *
  * nvram_mk48t02.c — Mostek MK48T02 2KB NVRAM & BCD Time-of-Day Clock
  *
- * Clean-room implementation derived from:
+ * From-scratch implementation documented from:
  *   - emu/include/ivory_hw.h, emu/include/ivory_emu.h
  *   - genera-original/sys.sct/i-sys/i-clocks.lisp
  *   - genera-original/sys.sct/i-sys/io-register-definitions.lisp

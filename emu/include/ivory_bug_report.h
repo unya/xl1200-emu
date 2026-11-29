@@ -3,7 +3,7 @@
  *
  * ivory_bug_report.h — Single-Archive Beta-Tester Bug Report & Debug Dump (.zip)
  *
- * Clean-room C11 host-shell module that captures a complete diagnostic bundle
+ * From-scratch C11 host-shell module that captures a complete diagnostic bundle
  * (report.txt, sanitized config.scm, screen.ppm, nvram.bin, sparse state.snap,
  * and README.txt) and packages it into a single standard DEFLATE-compressed
  * .zip archive with zero external CLI or compression library dependencies.

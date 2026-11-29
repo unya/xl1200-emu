@@ -2,14 +2,14 @@
 
 > **Status: Future / Proposed Design Plan (Tier 1, Priority #2)** — Not yet implemented. See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the current console hardware implementation.
 
-**Target Emulator:** Clean-room C11 XL1200 Emulator (`emu/`)  
-**Clean-Room Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{audio.lisp,console.lisp,io-register-definitions.lisp}`, [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](hardware-reference/05-xl1200-workstation-peripherals.md), [`emu/src/console_hw.c`](../emu/src/console_hw.c)
+**Target Emulator:** C11 XL1200 Emulator (`emu/`)  
+**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{audio.lisp,console.lisp,io-register-definitions.lisp}`, [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](hardware-reference/05-xl1200-workstation-peripherals.md), [`emu/src/console_hw.c`](../emu/src/console_hw.c)
 
 ---
 
 ## 1. Executive Summary & Authentic Hardware Audit
 
-The Symbolics XL1200 workstation does **not** have a PCM sound card; its console audio is an authentic hardware tone beeper driven through two clean-room-verified paths in Genera 8.3:
+The Symbolics XL1200 workstation does **not** have a PCM sound card; its console audio is an authentic hardware tone beeper driven through two verified paths in Genera 8.3:
 
 1. **Merlin-II `VIDEO_CTRL` Register (`PMA 0x4402C000`, `genera-original/sys.sct/i-sys/audio.lisp:43-53`, `console.lisp:120-121`)**:
    - Bit `<3>` (`%merlin-audio-enable` / `VIDEO_CTRL_AUDIO_ENABLE = 0x08`): `sys:%beep` writes `1`, sleeps `duration` microseconds (`cl:sleep`), then writes `0` inside `unwind-protect`.

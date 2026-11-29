@@ -1,10 +1,10 @@
 # Symbolics Ivory & Merlin-II Hardware Reference Manual (`XL1200` & `UX1200S`)
 
-This directory contains a standalone, clean-room, bit-exact architectural reference for the **Symbolics Ivory VLSI microprocessor (Revisions 1–4/4A)** and its **Merlin-II VMEbus platform** in its two production configurations:
+This directory contains a standalone, standalone, bit-exact architectural reference for the **Symbolics Ivory VLSI microprocessor (Revisions 1–4/4A)** and its **Merlin-II VMEbus platform** in its two production configurations:
 1. **Symbolics XL1200 / XL1201**: Standalone 6U VMEbus Lisp workstation with on-board monochrome framebuffer (`1152×896` at `0x48000000`), Signetics SCN26562/68562 DUSCC + Intel 8237A serial/keyboard/mouse DMA, WD33C93A SCSI, DP8466 ESDI, Intel 82586 Ethernet, Intel 82C54 PIT, and Mostek MK48T02 NVRAM/TOD clock.
 2. **Symbolics UX1200S**: Embedded 6U VMEbus coprocessor board for Sun-3 (`68020`/`68030`) and Sun-4 (`SPARC`) hosts, utilizing shared-memory **Embedded Life Support (`EMB`)** over the VMEbus dual Data/Tag slave windows.
 
-> **Clean-Room Provenance ("System 0" Reference):**  
+> **Reference Provenance ("System 0" Reference):**  
 > Every constant, bitfield, opcode contract, hash equation, and register address in this manual and its companion C header ([`emu/include/ivory_hw.h`](../../emu/include/ivory_hw.h)) is derived **exclusively** from the primary Symbolics hardware specifications and Genera 8.3 system sources (local developer assets, not committed to this repository):
 > - `I_Machine/I-Machine_Architecture_Specification.pdf` & `I_Machine/Ivory_Processor_Technical_Summary.pdf`
 > - `genera-original/sys.sct/i-sys/` (`sysdef.lisp`, `sysdf1.lisp`, `opdef.lisp`, `io-register-definitions.lisp`, `vme-defs.lisp`, `vme-bus.lisp`, `i-clocks.lisp`, `interrupts.lisp`, `wired-screen.lisp`, `merlin-scsi-hardware.lisp`, `configuration.lisp`)
@@ -60,7 +60,7 @@ For the C11 emulator implementation of these peripherals and host backends, see 
 
 ---
 
-## 3. Critical Hardware Invariants for Clean-Room Implementation
+## 3. Critical Hardware Invariants for From-Scratch Implementation
 
 1. **Packed Instruction Tag Overlap (`#o60..#o77`)**: When `word.q.data_type` is in `#o60..#o77` (`<37:36> == 11_2`), bits `<35:32>` are the top 4 bits of the **Odd** instruction's opcode (`<35:18>`), not a separate data type.
 2. **`CDR-JUMP` (`#o03`) Single-Instruction Words**: When an instruction word has `cdr_code == 3`, executing its Even halfword (`<17:0>`) or fullword instruction advances `PC` directly to `(PC.vma + 1, DTP-EVEN-PC)`, skipping the Odd halfword.

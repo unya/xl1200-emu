@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * ivory_emu.h — Clean-room C11 Shared Interface Header for XL1200 Emulator
+ * ivory_emu.h — From-scratch C11 Shared Interface Header for XL1200 Emulator
  *
  * Ground-truth sources:
  *   - docs/hardware-reference/ivory_hw.h

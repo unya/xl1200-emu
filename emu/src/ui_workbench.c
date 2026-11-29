@@ -3,7 +3,7 @@
  *
  * ui_workbench.c — microui Top Menu Bar & Floating Workbenches for XL1200 SDL3 Shell
  *
- * Clean-room C11 host-shell implementation:
+ * From-scratch C11 host-shell implementation:
  *   - Embedded crisp 8x14 ASCII monospace bitmap font + UI icons rendered via a
  *     single SDL_Texture (SDL_SCALEMODE_NEAREST) in window coordinates.
  *   - 22px Top Menu Bar (Machine, Media, Net & Serial, Actions, Debug, View +

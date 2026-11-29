@@ -5,14 +5,14 @@
 >
 > - **Emulator Component Docs**: [`docs/emulator/README.md`](emulator/README.md) (`core-and-acceleration.md`, `peripherals-and-backends.md`, `gui-scripting-and-debug.md`)
 > - **Hardware Reference (Volumes 1–6)**: [`docs/hardware-reference/README.md`](hardware-reference/README.md) + [`ivory_hw.h`](hardware-reference/ivory_hw.h)
-> - **Clean-Room Rules**: [`emu/AGENTS.md`](../emu/AGENTS.md)
+> - **Source-Provenance Rules**: [`emu/AGENTS.md`](../emu/AGENTS.md)
 > - **Campaign Chronicle & Anti-Patterns**: [`.agents/ATTEMPT_HISTORY.md`](../.agents/ATTEMPT_HISTORY.md)
 >
 > **Local-only material**: `genera-original/`, `og2/`, `linux-vlm/`, `I_Machine/`, `bitsavers/`, `macivory/`, `ivory-fep-roms/`, and `docs/reference/{macivory,extracted}/` are git-ignored and not part of the repository. Fetch public references with `scripts/fetch-assets.sh` / `scripts/fetch-linux-vlm.sh`; Boot PROMs and Genera media are user-supplied.
 
 ---
 
-## 1. System Architecture (`emu/` — Clean-Room C11 XL1200 Emulator)
+## 1. System Architecture (`emu/` — C11 XL1200 Emulator)
 
 `emu/` implements a standalone, hardware-level **Symbolics XL1200** emulator split cleanly into a **2-thread host shell** (`ivory-xl1200`) and a **stateless, hot-reloadable core library** (`libivory_core.so` / `libivory_core.dll`, ABI v4):
 

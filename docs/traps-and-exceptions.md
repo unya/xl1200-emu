@@ -1,6 +1,6 @@
 # Ivory Processor Traps, Interrupts & Exception Handling
 
-This document specifies the hardware trap mechanism, trap mode escalation, vector dispatch table, Ivory Rev 4 / Rev 4A error microstate codes, and pre/post-trap stack frame semantics implemented by the clean-room C11 emulator (`emu/src/cpu.c`, `emu/src/isa_stack.c`, `emu/src/isa_arith.c`, `emu/include/ivory_hw.h`).
+This document specifies the hardware trap mechanism, trap mode escalation, vector dispatch table, Ivory Rev 4 / Rev 4A error microstate codes, and pre/post-trap stack frame semantics implemented by the from-scratch C11 emulator (`emu/src/cpu.c`, `emu/src/isa_stack.c`, `emu/src/isa_arith.c`, `emu/include/ivory_hw.h`).
 
 For complete ISA instruction semantics see [Volume 2: ISA & Execution Semantics](hardware-reference/02-isa-and-execution-semantics.md); for the emulator's hot-path and slow-path trap dispatch architecture see [Emulator Core & Acceleration](emulator/core-and-acceleration.md).
 

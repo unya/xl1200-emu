@@ -1,6 +1,6 @@
 # Symbolics Ivory Macroinstruction Set Lexicon
 
-This document provides a comprehensive technical lexicon of the instruction set architecture for the Symbolics Ivory processor (I-Machine). It is derived from the *I-Machine Architecture Specification* (Chapter 3 and Appendix F), cross-referenced with canonical Genera 8.3 compiler sources (`genera-original/sys.sct/i-sys/opdef.lisp`, `genera-original/sys.sct/i-compiler/disassemble.lisp`, and `genera-original/sys.sct/i-compiler/i-instruction-set.lisp`, local-only when present), and the clean-room C11 emulator ([emu/include/ivory_hw.h](../emu/include/ivory_hw.h) and [Volume 2: ISA & Execution Semantics](hardware-reference/02-isa-and-execution-semantics.md)).
+This document provides a comprehensive technical lexicon of the instruction set architecture for the Symbolics Ivory processor (I-Machine). It is derived from the *I-Machine Architecture Specification* (Chapter 3 and Appendix F), cross-referenced with canonical Genera 8.3 compiler sources (`genera-original/sys.sct/i-sys/opdef.lisp`, `genera-original/sys.sct/i-compiler/disassemble.lisp`, and `genera-original/sys.sct/i-compiler/i-instruction-set.lisp`, local-only when present), and the from-scratch C11 emulator ([emu/include/ivory_hw.h](../emu/include/ivory_hw.h) and [Volume 2: ISA & Execution Semantics](hardware-reference/02-isa-and-execution-semantics.md)).
 
 ---
 

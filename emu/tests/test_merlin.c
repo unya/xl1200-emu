@@ -3,7 +3,7 @@
  *
  * test_merlin.c — Unit tests for merlin.c, nvram_mk48t02.c, and scsi_wd33c93.c
  *
- * Clean-room tests verifying MK48T02 NVRAM/TOD BCD latching, Merlin-II IRQ
+ * Unit tests verifying MK48T02 NVRAM/TOD BCD latching, Merlin-II IRQ
  * enable/pending aggregation, 82C54 timer ticks, WD33C93A SCSI registers and
  * streaming 1,280-byte sector I/O, VIC068/VME routing, and Board 1 bus faults.
  */

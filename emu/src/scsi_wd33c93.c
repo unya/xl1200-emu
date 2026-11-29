@@ -4,7 +4,7 @@
  * scsi_wd33c93.c — Western Digital WD33C93A SCSI Controller & Multi-Device Backend
  *                  (1280B Disk, 2048B CD-ROM, Copy-on-Write Overlay, SIMH .tap Tape)
  *
- * Clean-room implementation derived from:
+ * From-scratch implementation documented from:
  *   - emu/include/ivory_hw.h, emu/include/ivory_emu.h
  *   - genera-original/sys.sct/i-sys/merlin-scsi-hardware.lisp
  *   - genera-original/sys.sct/sys/scsi-tools.lisp

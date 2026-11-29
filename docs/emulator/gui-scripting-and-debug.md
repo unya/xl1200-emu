@@ -1,6 +1,6 @@
 # Host Runtime, GUI Workbench, `s7` Scripting, Live Debug IPC & Snapshots
 
-This document covers the clean-room Host Shell subsystem of `emu/`: OS portability (`emu_os.h`, `emu_io.h`, `emu_ipc.h`/`emu_ipc.c`), the 2-thread coordinator (`main.c`), SDL3 console & LED strip (`sdl_console.c`, `keymap.c`), `microui` workbench (`ui_workbench.c`), `s7` Scheme machine configuration and `call/cc` automation (`emu_script.c`), live debug/puppet IPC (`debug_ctl.c`, `scripts/xl1200-ctl.sh`), and COW checkpointing / time-travel / sparse `.snap` persistence (`snapshot.c`).
+This document covers the Host Shell subsystem of `emu/`: OS portability (`emu_os.h`, `emu_io.h`, `emu_ipc.h`/`emu_ipc.c`), the 2-thread coordinator (`main.c`), SDL3 console & LED strip (`sdl_console.c`, `keymap.c`), `microui` workbench (`ui_workbench.c`), `s7` Scheme machine configuration and `call/cc` automation (`emu_script.c`), live debug/puppet IPC (`debug_ctl.c`, `scripts/xl1200-ctl.sh`), and COW checkpointing / time-travel / sparse `.snap` persistence (`snapshot.c`).
 
 ---
 

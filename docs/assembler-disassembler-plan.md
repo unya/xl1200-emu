@@ -3,7 +3,7 @@
 > **Status: Implemented (`[DONE]` — Phases 1–3; Phase 4 standalone ECL packaging deferred)** — Implemented as zero-dependency portable ANSI Common Lisp (`tools/ivasm/`, ASDF system `ivasm` + pure-CL `src/load.lisp`) verified on **SBCL**, **ECL**, and **CLISP**, with 100% C ↔ CL S-expression parity against `emu/src/ivory_disasm.c` and 0-byte-diff round-trips on authentic `IFEP promJ`, `.fep`, and `.flod` binaries. See [`docs/ROADMAP.md`](ROADMAP.md).
 
 **Target Toolchain:** Standalone portable ANSI Common Lisp (`tools/ivasm/`, ASDF system `ivasm`) — zero `libivory_core` ABI impact  
-**Clean-Room Sources:** [`emu/include/ivory_hw.h`](../emu/include/ivory_hw.h), [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](instruction-set-lexicon.md), [`docs/boot-rom.md`](boot-rom.md), [`docs/ifep-file-formats-and-decompilation.md`](ifep-file-formats-and-decompilation.md), and local-only `genera-original/sys.sct/i-compiler/`
+**Reference Sources:** [`emu/include/ivory_hw.h`](../emu/include/ivory_hw.h), [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](instruction-set-lexicon.md), [`docs/boot-rom.md`](boot-rom.md), [`docs/ifep-file-formats-and-decompilation.md`](ifep-file-formats-and-decompilation.md), and local-only `genera-original/sys.sct/i-compiler/`
 
 ---
 
@@ -228,7 +228,7 @@ Each target CPU or microcode engine subclasses `target-architecture` and impleme
 
 ---
 
-## 6. Verification & Clean-Room Testing Strategy
+## 6. Verification & Testing Strategy
 
 1. **Multi-CL Portability Gate**: Every commit passes `make -C tools/ivasm test-all`, executing the identical test suite under `sbcl`, `ecl`, and `clisp`.
 2. **ISA Coverage Gate**: Unit tests encode and decode all 256 Ivory opcodes across all addressing modes, branch offset extremes (`-512`, `0`, `+511`), byte specifiers, fullwords, and `CDR-JUMP` / `CDR-NIL` packing edge cases.

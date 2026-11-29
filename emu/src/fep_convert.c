@@ -4,7 +4,7 @@
  * fep_convert.c — Standalone MacIvory FEPFS -> XL1200 Little-Endian SCSI Disk Converter,
  *                 Blank/FEPFS/SIMH-Tape Image Creator, and Image Inspector
  *
- * Clean-room C11 tool derived from:
+ * From-scratch C11 tool documented from:
  *   - genera-original/sun/sun-ux-support/src/fepfs.c (1280B page = 320 x 32-bit words,
  *     64 redundant LABL pages at blocks 0..63, big-endian host byte order on MacIvory/UX)
  *

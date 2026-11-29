@@ -2,7 +2,7 @@
 
 ## Overview
 
-The **Symbolics XL1200** is a standalone Lisp workstation built around the **Symbolics Ivory** processor — a 40-bit tagged-architecture VLSI CPU paired with the **Merlin-II** motherboard and I/O subsystem. This repository implements a clean-room C11 hardware-level emulator (`emu/`) capable of running unmodified Symbolics firmware starting from the physical Front End Processor (FEP) Boot PROM (`IFEP promJ`) through full **Genera 8.3** interactive execution.
+The **Symbolics XL1200** is a standalone Lisp workstation built around the **Symbolics Ivory** processor — a 40-bit tagged-architecture VLSI CPU paired with the **Merlin-II** motherboard and I/O subsystem. This repository implements a from-scratch C11 hardware-level emulator (`emu/`) capable of running unmodified Symbolics firmware starting from the physical Front End Processor (FEP) Boot PROM (`IFEP promJ`) through full **Genera 8.3** interactive execution.
 
 The emulator models the Ivory Rev 4/4A CPU and Weitek W3x64 FPA, 256-word physical paging (Page Hash Table + map cache + coherent decoded-page cache), the Merlin-II bus and interrupt controller, WD33C93A SCSI, Intel 82586 Ethernet, SCN68562 DUSCC dual-channel serial + Intel 8237A DMAC, Mostek MK48T02 NVRAM/TOD clock, Intel 82C54 PIT timers, and the 1152×896 monochrome console.
 
@@ -57,7 +57,7 @@ Peripherals are addressed via `DTP-PHYSICAL-ADDRESS`; Zone 31 (`0xF8000000`–`0
 - **[GUI Workbench, `s7` Scripting & Debug IPC (`docs/emulator/gui-scripting-and-debug.md`)](emulator/gui-scripting-and-debug.md)**: 2-thread SDL3 shell, `microui` top menu bar & floating workbenches, `s7` Scheme `(define-machine ...)` / `(define-action ...)` / `call/cc` scheduler, snapshots/COW checkpoints, and `debug_ctl` IPC.
 
 ### 2. Ivory & Merlin-II Hardware Reference (`docs/hardware-reference/`)
-- **[Hardware Reference Index (`docs/hardware-reference/README.md`)](hardware-reference/README.md)**: Complete 6-volume clean-room hardware specification derived from Symbolics manuals and Genera sources.
+- **[Hardware Reference Index (`docs/hardware-reference/README.md`)](hardware-reference/README.md)**: Complete 6-volume hardware specification derived from Symbolics manuals and Genera sources.
 - **[Vol. 1: CPU Data Types & Registers](hardware-reference/01-cpu-data-types-and-registers.md)** — 40-bit words, internal registers, Weitek W3x64 FPA, Wired Boot Comm Area, and `IFEP prom` packing.
 - **[Vol. 2: ISA & Execution Semantics](hardware-reference/02-isa-and-execution-semantics.md)** — Halfword/fullword decoding, addressing modes, Rev 4/4A `*TRAP-DISPATCH-TABLE*` microstates, and FPA instructions.
 - **[Vol. 3: Virtual Memory, Paging & GC](hardware-reference/03-virtual-memory-paging-and-gc.md)** — 256-word paging, `ivory_pht_hash()`, Table-13 memory cycles, map cache coherence, and ephemeral GC barriers.

@@ -1,6 +1,6 @@
 # Symbolics Genera Distribution Media, CD-ROMs & Disk Image Architecture
 
-This document catalogs Symbolics Genera distribution media, world load formats, 1,280-byte/sector FEPFS disk geometry, SIMH `.tap` tape images, and the disk/media tools provided by the clean-room C11 XL1200 emulator (`emu/`).
+This document catalogs Symbolics Genera distribution media, world load formats, 1,280-byte/sector FEPFS disk geometry, SIMH `.tap` tape images, and the disk/media tools provided by the from-scratch C11 XL1200 emulator (`emu/`).
 
 > [!NOTE]
 > **Local-Only Media Policy**: All Symbolics distribution trees, world images, ROM dumps, and disk/CD-ROM images (`genera-original/`, `macivory/`, `ivory-fep-roms/`, `docs/reference/macivory/`) are git-ignored local-only files. Fetch publicly archived reference assets with `scripts/fetch-assets.sh` or supply your own media locally; never commit third-party media into the repository.
@@ -57,7 +57,7 @@ As documented in the *Genera 8.3 Software Installation Guide for XL Family Machi
 
 Developers working with local Symbolics assets typically organize them under the following git-ignored paths:
 
-- **Genera 8.3 System Source Tree** (`genera-original/sys.sct/`): 71 subsystems (`i-compiler/`, `i-sys/`, `sys/`, `sys2/`, `storage/`, `embedding/`, `network/`, `ifep/`, `clim/`, `clos/`, `debugger/`, etc.) serving as clean-room architectural ground truth.
+- **Genera 8.3 System Source Tree** (`genera-original/sys.sct/`): 71 subsystems (`i-compiler/`, `i-sys/`, `sys/`, `sys2/`, `storage/`, `embedding/`, `network/`, `ifep/`, `clim/`, `clos/`, `debugger/`, etc.) serving as architectural ground truth.
 - **Genera 8.3 World Images** (`genera-original/worlds/`):
   - `genera_8_3.ilod` (56,834,560 bytes) — Full Genera 8.3 world
   - `genera_8_3_maci_delivery.ilod` (23,509,760 bytes) — MacIvory delivery world

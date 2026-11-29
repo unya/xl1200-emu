@@ -5,7 +5,7 @@
  *                4-Channel Intel 8237A DMAC, Am8158 Video Timing, Video/Audio
  *                Control, and SLB Input Hardware
  *
- * Clean-room implementation derived from:
+ * From-scratch implementation documented from:
  *   - emu/include/{ivory_hw.h, ivory_emu.h}
  *   - docs/hardware-reference/05-xl1200-workstation-peripherals.md
  *   - genera-original/sys.sct/i-sys/{console.lisp, wired-console.lisp}

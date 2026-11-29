@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Easy-build helper for the clean-room Symbolics XL1200 emulator.
+# Easy-build helper for the Symbolics XL1200 emulator.
 # Uses Nix to prepare reproducible toolchains and build selectable targets.
 
 set -euo pipefail

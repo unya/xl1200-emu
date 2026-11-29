@@ -3,13 +3,13 @@
 > [!NOTE]
 > **Status: Implemented (Phases 1–4 Complete).** All three execution tiers (`portable`, `avx512_c`, `avx512`), the 256-page `IvoryDcache`, OS-independent SysV/Win64 hot assembly loop (`emu/src/cpu_zen4_loop.S`), and lockstep verification have landed. See [docs/emulator/core-and-acceleration.md](emulator/core-and-acceleration.md) for the live architecture, runtime knobs (`ISA_MODE`, `IVORY_ACCEL`), and verified benchmark measurements (149.7–151.4 MIPS on 45M-step `fep330` boot, 2.31× vs portable). This document is retained as the historical design record.
 
-> **Companion Note**: Builds on [avx512.md](avx512.md) and audits against the clean-room C11 emulator in [emu/](../emu) and [emu/AGENTS.md](../emu/AGENTS.md).
+> **Companion Note**: Builds on [avx512.md](avx512.md) and audits against the from-scratch C11 emulator in [emu/](../emu) and [emu/AGENTS.md](../emu/AGENTS.md).
 
 ---
 
 ## 1. Executive Summary & Settled Design Decisions
 
-This plan accelerates the clean-room C11 Ivory/XL1200 emulator on **AMD Ryzen 9 7940HS (Zen 4)** (`AVX-512F/DQ/BW/VL/CD`, `VBMI`, `VBMI2`, `BITALG`, `VPOPCNTDQ`, `BMI1/2`, `LZCNT/TZCNT`, zero AVX-512 clock downthrottling) while keeping the baseline portable to **any 64-bit little-endian CPU & OS** (Linux, Windows x64, macOS/BSD across `x86_64`, `aarch64`, `riscv64`, `ppc64le`, `loongarch64`) and making the hot x86-64 assembly **OS-independent across Linux/SysV and Windows x64**.
+This plan accelerates the from-scratch C11 Ivory/XL1200 emulator on **AMD Ryzen 9 7940HS (Zen 4)** (`AVX-512F/DQ/BW/VL/CD`, `VBMI`, `VBMI2`, `BITALG`, `VPOPCNTDQ`, `BMI1/2`, `LZCNT/TZCNT`, zero AVX-512 clock downthrottling) while keeping the baseline portable to **any 64-bit little-endian CPU & OS** (Linux, Windows x64, macOS/BSD across `x86_64`, `aarch64`, `riscv64`, `ppc64le`, `loongarch64`) and making the hot x86-64 assembly **OS-independent across Linux/SysV and Windows x64**.
 
 ### Settled Architectural Choices
 1. **Default Build Mode (`ISA_MODE=runtime`)**: `make -C emu` defaults to `ISA_MODE=runtime`, building portable `-O3` baseline C11 code plus `x86_64` accelerated units selected at startup via stateless `CPUID` + `XGETBV`. `ISA_MODE=portable` and `ISA_MODE=native` remain optional compile-time modes; `IVORY_ACCEL=auto|portable|avx512_c|avx512` overrides tier selection at runtime for lockstep A/B verification and benchmarking.
@@ -29,8 +29,8 @@ This plan accelerates the clean-room C11 Ivory/XL1200 emulator on **AMD Ryzen 9 
 | **4. OS-Independent x86-64 Assembly Fast-Loop (~28 Hot Opcodes)** | **Phase 3** (`zen4_avx512` `.S` — SysV + Win64 ABI shim) | **Additional ~1.4–1.7× (~150–250+ MIPS total)** — pins hot state in universal non-volatile GPRs (`rbx`, `rbp`, `r12..r15`) with relocation-free `.rodata` per-handler dispatch. |
 
 > [!IMPORTANT]
-> **Non-Negotiable ABI, Hot-Reload & Clean-Room Invariants ([emu/AGENTS.md](../emu/AGENTS.md))**:
-> - **Clean-room sources only**: Consult only `genera-original/`, `I_Machine/`, `docs/hardware-reference/`, and `emu/`. Never read, inspect, grep, or cite `linux-vlm/`, `xl1200-emu/`, or `archive/`.
+> **Non-Negotiable ABI, Hot-Reload & Source-Provenance Invariants ([emu/AGENTS.md](../emu/AGENTS.md))**:
+> - **Reference sources only**: Consult only `genera-original/`, `I_Machine/`, `docs/hardware-reference/`, and `emu/`. Never read, inspect, grep, or cite `linux-vlm/`, `xl1200-emu/`, or `archive/`.
 > - **Frozen state struct sizes**: `sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, and `sizeof(MerlinBoard) == 278528U` across LP64 (Linux) and LLP64 (Windows x64).
 > - **ELF zero-`.data`/`.bss` hygiene**: Every `emu/build/obj/core/*.o` must retain **0 bytes** in writable `.data` and `.bss` verified via `readelf -WS` (read-only `.rodata` and `.data.rel.ro[.local]` are permitted).
 > - **Export & hot-reload safety**: `libivory_core` exports only `ivory_core_get_api` and must survive live `dlclose`/`dlopen` reloads and `.snap`/COW checkpoint rollbacks with zero dangling code pointers.

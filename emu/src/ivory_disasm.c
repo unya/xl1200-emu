@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * ivory_disasm.c — Clean-Room 40-Bit Ivory Rev 4/4A Instruction Disassembler
+ * ivory_disasm.c — From-Scratch 40-Bit Ivory Rev 4/4A Instruction Disassembler
  *
  * Host-shell only (SHELL_SRCS). Shares the exact lowercase hyphenated mnemonic
  * table and canonical S-expression surface syntax with tools/ivasm/.

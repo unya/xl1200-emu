@@ -86,7 +86,7 @@ On MacIvory (documented in local-only `docs/reference/macivory/substrate/`):
 
 ## 4. Using MacIvory Disks on the Standalone XL1200 Emulator (`emu/`)
 
-Rather than emulating MacIvory NuBus coprocessor queues, the clean-room C11 emulator (`emu/`) emulates **native standalone XL1200 Merlin-II hardware** (`IFEP promJ`, WD33C93A SCSI, Intel 82586 Ethernet, SCN68562 DUSCC + 8237A DMA, monochrome VRAM).
+Rather than emulating MacIvory NuBus coprocessor queues, the from-scratch C11 emulator (`emu/`) emulates **native standalone XL1200 Merlin-II hardware** (`IFEP promJ`, WD33C93A SCSI, Intel 82586 Ethernet, SCN68562 DUSCC + 8237A DMA, monochrome VRAM).
 
 MacIvory FEPFS disk images store every 32-bit word in **Motorola 68k big-endian byte order** (magic `"LBAL"` instead of `"LABL"`), often preceded by a `0x400`-byte Macintosh header and 13 zeroed label pages (`pages 0..12`, with the first valid `"LBAL"` at offset `0x400 + 13 * 1280 = 0x4500`).
 

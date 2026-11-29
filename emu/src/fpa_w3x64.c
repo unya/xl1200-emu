@@ -3,7 +3,7 @@
  *
  * fpa_w3x64.c — Weitek W3164/W3364 Floating-Point Coprocessor (FPA)
  *
- * Clean-room C11 implementation derived exclusively from:
+ * From-scratch C11 implementation documented from:
  *   - emu/include/{ivory_hw.h,ivory_emu.h}
  *   - genera-original/sys.sct/i-sys/float.lisp
  *   - genera-original/sys.sct/i-sys/sysdef.lisp

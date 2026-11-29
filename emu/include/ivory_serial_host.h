@@ -4,7 +4,7 @@
  * ivory_serial_host.h — Portable 2-Channel Serial Host Backend Adapter
  *                       (Console/Diagnostic Ch.A = 0, Bulkhead RS-232 Ch.B = 1)
  *
- * Clean-room C11 shell adapter bridging console_hw.c's Xl1200SerialCallbacks
+ * From-scratch C11 shell adapter bridging console_hw.c's Xl1200SerialCallbacks
  * (invoked from emu_thread) to Main-Thread non-blocking host I/O transports
  * via lock-free 4096-byte SPSC rings and emu_ipc.h:
  *   - "none"                  : disconnected (default)

@@ -3,7 +3,7 @@
  *
  * cpu_zen4_loop.S — OS-Independent x86-64 Zen 4 Assembly Hot Loop (SysV + Win64)
  *
- * Clean-room assembly implementation derived strictly from:
+ * From-scratch assembly implementation documented from:
  *   - emu/include/{ivory_hw.h,ivory_emu.h,ivory_asm_offsets.h}
  *   - emu/src/asm_abi.h
  *   - docs/cpu-acceleration-plan.md

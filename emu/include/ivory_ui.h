@@ -3,7 +3,7 @@
  *
  * ivory_ui.h — SDL3 Overlay Contract & microui Workbench API
  *
- * Clean-room C11 public interface connecting sdl_console.c (passive hardware
+ * From-scratch C11 public interface connecting sdl_console.c (passive hardware
  * VRAM + 28px LED strip + SDL3 window) with ui_workbench.c (22px top menu bar
  * and floating microui workbenches).
  *

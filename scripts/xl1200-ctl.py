@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Cross-platform live IPC control client for the clean-room XL1200 emulator.
+Cross-platform live IPC control client for the C11 XL1200 emulator.
 
 Supports:
   - POSIX AF_UNIX sockets (/tmp/ivory-xl1200-<pid>.sock)

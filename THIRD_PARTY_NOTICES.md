@@ -93,4 +93,4 @@ only to describe the hardware being emulated.
 - Only *referenced* by documentation as a reading aid. It is cloned locally
   by [scripts/fetch-linux-vlm.sh](scripts/fetch-linux-vlm.sh) and is **not
   vendored, not compiled and not linked** into anything in this repository.
-  The clean-room emulator in `emu/` does not use it.
+  The C11 emulator in `emu/` (developed from scratch using available Symbolics manuals and program sources as documentation) does not use it.
