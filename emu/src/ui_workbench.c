@@ -178,7 +178,7 @@ static const SDL_DialogFileFilter k_nvram_filters[2] = {
     { "All Files", "*" }
 };
 static const SDL_DialogFileFilter k_disk_filters[2] = {
-    { "Disk / CD / Tape (*.raw, *.img, *.iso, *.tap)", "raw;img;iso;tap;tpc" },
+    { "Disk / CD / Tape (*.raw, *.img, *.dsk, *.hda, *.iso, *.tap)", "raw;img;dsk;hda;iso;tap;tpc" },
     { "All Files", "*" }
 };
 static const SDL_DialogFileFilter k_cd_filters[2] = {
@@ -276,9 +276,12 @@ struct UiWorkbench {
     char            buf_create_mb[32];
     int             chk_attach_t0;
     char            buf_convert_src[512];
+    FepConvertResult convert_res;
     bool            has_probe_info;
     char            probe_path[512];
     FepImageInfo    probe_info;
+    size_t          probe_mac_vol_count;
+    MacIvoryVolumeInfo probe_mac_vols[32];
 
     /* Network & Serial staging buffers */
     char            buf_net_cidr[64];
@@ -1149,18 +1152,41 @@ static void ui_drain_dialog_result(UiWorkbench *wb) {
         snprintf(wb->buf_convert_src, sizeof(wb->buf_convert_src), "%.511s", path);
         ui_launch_dialog(wb, DLG_CONVERT_DST, 0U, true, k_disk_filters, 2);
         break;
-    case DLG_CONVERT_DST:
-        if (fep_tools_convert_macivory(wb->buf_convert_src, path, err, sizeof(err)) == IVORY_OK) {
-            wb_set_status(wb, "Converted MacIvory image to XL1200");
+    case DLG_CONVERT_DST: {
+        memset(&wb->convert_res, 0, sizeof(wb->convert_res));
+        if (fep_tools_convert_macivory_ex(wb->buf_convert_src, path, NULL,
+                                          &wb->convert_res, err, sizeof(err)) == IVORY_OK) {
+            if (wb->convert_res.count > 1U) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Converted %zu MacIvory FEP volumes (%s, ...)",
+                         wb->convert_res.count,
+                         path_basename(wb->convert_res.paths[0]));
+                wb_set_status(wb, msg);
+            } else {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "Converted MacIvory image -> %.180s",
+                         path_basename(wb->convert_res.count ? wb->convert_res.paths[0] : path));
+                wb_set_status(wb, msg);
+            }
         } else {
             wb_set_status(wb, err[0] ? err : "MacIvory conversion failed");
         }
         break;
+    }
     case DLG_INSPECT_IMG:
         memset(&wb->probe_info, 0, sizeof(wb->probe_info));
+        wb->probe_mac_vol_count = 0U;
         if (fep_tools_probe(path, &wb->probe_info, err, sizeof(err)) == IVORY_OK) {
             wb->has_probe_info = true;
             snprintf(wb->probe_path, sizeof(wb->probe_path), "%.511s", path);
+            if (wb->probe_info.format == FEP_IMG_MACIVORY_APM ||
+                wb->probe_info.format == FEP_IMG_MACIVORY_HFS) {
+                char verr[128] = "";
+                (void)fep_tools_list_macivory_volumes(path, wb->probe_mac_vols, 32U,
+                                                      &wb->probe_mac_vol_count,
+                                                      verr, sizeof(verr));
+            }
             wb_set_status(wb, "Inspected image");
         } else {
             wb->has_probe_info = false;
@@ -2512,6 +2538,33 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
                 ui_launch_dialog(wb, DLG_INSPECT_IMG, 0U, false, k_disk_filters, 2);
             }
 
+            if (wb->convert_res.count > 0U) {
+                char hdr[160];
+                snprintf(hdr, sizeof(hdr),
+                         "Converted %zu MacIvory FEP volume%s:",
+                         wb->convert_res.count, (wb->convert_res.count == 1U) ? "" : "s");
+                mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                mu_label(ctx, hdr);
+                int panel_h = (wb->convert_res.count > 3U) ? 104 : (int)(wb->convert_res.count * (size_t)rh_lbl + 16U);
+                mu_layout_row(ctx, 1, (int[]){ -1 }, panel_h);
+                mu_begin_panel(ctx, "convert_results");
+                mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                for (size_t i = 0U; i < wb->convert_res.count; i++) {
+                    const MacIvoryVolumeInfo *vi = &wb->convert_res.vols[i];
+                    double mib = (double)(vi->total_pages * UINT64_C(1280)) / (1024.0 * 1024.0);
+                    char line[256];
+                    snprintf(line, sizeof(line), "[%zu] %.24s (%.1f MiB%s) -> %.140s",
+                             i,
+                             vi->hfs_vol_name[0] ? vi->hfs_vol_name
+                                                 : (vi->file_name[0] ? vi->file_name : "FEP"),
+                             mib,
+                             (vi->fep_dpn != 0U) ? ", boot" : "",
+                             path_basename(wb->convert_res.paths[i]));
+                    mu_label(ctx, line);
+                }
+                mu_end_panel(ctx);
+            }
+
             if (wb->has_probe_info) {
                 const FepImageInfo *pi = &wb->probe_info;
                 const char *fmt = (pi->format == FEP_IMG_XL1200_FEPFS)   ? "XL1200 FEPFS (LABL)"
@@ -2522,16 +2575,42 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
                                 : (pi->format == FEP_IMG_BLANK_1280B)    ? "Blank 1280B"
                                                                          : "Unknown";
                 char summary[256];
-                snprintf(summary, sizeof(summary),
-                         "%.100s: %s | %" PRIu64 " pages (%ux%ux%u) | fep_dpn=%u | %zu files",
-                         path_basename(wb->probe_path), fmt, pi->total_pages,
-                         (unsigned)pi->cylinders, (unsigned)pi->heads,
-                         (unsigned)pi->pages_per_track, (unsigned)pi->fep_dpn,
-                         pi->num_entries);
+                if (wb->probe_mac_vol_count > 0U) {
+                    snprintf(summary, sizeof(summary),
+                             "%.100s: %s | %zu MacIvory FEP volume%s found",
+                             path_basename(wb->probe_path), fmt, wb->probe_mac_vol_count,
+                             (wb->probe_mac_vol_count == 1U) ? "" : "s");
+                } else {
+                    snprintf(summary, sizeof(summary),
+                             "%.100s: %s | %" PRIu64 " pages (%ux%ux%u) | fep_dpn=%u | %zu files",
+                             path_basename(wb->probe_path), fmt, pi->total_pages,
+                             (unsigned)pi->cylinders, (unsigned)pi->heads,
+                             (unsigned)pi->pages_per_track, (unsigned)pi->fep_dpn,
+                             pi->num_entries);
+                }
                 mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
                 mu_label(ctx, summary);
 
-                if (pi->num_entries > 0U) {
+                if (wb->probe_mac_vol_count > 0U) {
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, 110);
+                    mu_begin_panel(ctx, "probe_mac_vols");
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                    for (size_t i = 0U; i < wb->probe_mac_vol_count; i++) {
+                        const MacIvoryVolumeInfo *vi = &wb->probe_mac_vols[i];
+                        double mib = (double)(vi->total_pages * UINT64_C(1280)) / (1024.0 * 1024.0);
+                        char line[192];
+                        snprintf(line, sizeof(line),
+                                 "[%zu] part=%u %.16s / %.24s%s | %.1f MiB (%u ext)%s",
+                                 i, (unsigned)vi->part_index,
+                                 vi->hfs_vol_name[0] ? vi->hfs_vol_name : "raw",
+                                 vi->file_name[0] ? vi->file_name : "-",
+                                 vi->is_hidden ? " [hidden]" : "",
+                                 mib, (unsigned)vi->extent_count,
+                                 (vi->fep_dpn != 0U) ? " [boot]" : "");
+                        mu_label(ctx, line);
+                    }
+                    mu_end_panel(ctx);
+                } else if (pi->num_entries > 0U) {
                     mu_layout_row(ctx, 1, (int[]){ -1 }, 120);
                     mu_begin_panel(ctx, "probe_entries");
                     mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);

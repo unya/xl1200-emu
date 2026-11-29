@@ -785,13 +785,18 @@ static void test_apm_and_hfs_hidden_volumes(void) {
     assert(strcmp(vols[1].hfs_vol_name, "FEP1") == 0);
     assert(vols[1].fep_dpn == UINT32_C(0x180001C5));
 
-    /* Auto-convert selects bootable FEP1 */
-    assert(fep_tools_convert_macivory(apm_path, out_auto, err, sizeof(err)) == IVORY_OK);
-    assert(fep_tools_probe(out_auto, &info, err, sizeof(err)) == IVORY_OK);
+    /* Default convert (GUI & 2-arg CLI) automatically converts & saves ALL discovered FEP volumes! */
+    FepConvertResult cres;
+    assert(fep_tools_convert_macivory_ex(apm_path, out_auto, NULL, &cres, err, sizeof(err)) == IVORY_OK);
+    assert(cres.count == 2U);
+    assert(fep_tools_probe(cres.paths[0], &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_XL1200_FEPFS);
+    assert(info.fep_dpn == 0U);
+    assert(fep_tools_probe(cres.paths[1], &info, err, sizeof(err)) == IVORY_OK);
     assert(info.format == FEP_IMG_XL1200_FEPFS);
     assert(info.fep_dpn == UINT32_C(0x180001C5));
 
-    /* Explicit --volume FEP0 converts the 4-extent fragmented hidden file */
+    /* Explicit --volume FEP0 converts only the 4-extent fragmented hidden file to exact out_fep0 */
     assert(fep_tools_convert_macivory_volume(apm_path, "FEP0", out_fep0, err, sizeof(err)) == IVORY_OK);
     uint8_t *got = (uint8_t *)malloc(fep_bytes);
     assert(got != NULL);
@@ -809,7 +814,7 @@ static void test_apm_and_hfs_hidden_volumes(void) {
     }
     free(got);
 
-    /* Convert all volumes */
+    /* Convert all volumes via prefix */
     size_t conv_n = 0U;
     assert(fep_tools_convert_macivory_all(apm_path, all_prefix, &conv_n, err, sizeof(err)) == IVORY_OK);
     assert(conv_n == 2U);
@@ -819,10 +824,18 @@ static void test_apm_and_hfs_hidden_volumes(void) {
     assert(info.format == FEP_IMG_XL1200_FEPFS);
     assert(info.fep_dpn == UINT32_C(0x180001C5));
 
+    /* Deduplicating suffix: saving to "<base>_fep0.raw" produces *_fep0.raw and *_fep1.raw (not *_fep0_fep0.raw) */
+    FepConvertResult cres2;
+    assert(fep_tools_convert_macivory_ex(apm_path, all_fep0, NULL, &cres2, err, sizeof(err)) == IVORY_OK);
+    assert(cres2.count == 2U);
+    assert(strcmp(cres2.paths[0], all_fep0) == 0);
+    assert(strcmp(cres2.paths[1], all_fep1) == 0);
+
     free(fep0_src);
     free(fep1_src);
     (void)remove(apm_path);
-    (void)remove(out_auto);
+    (void)remove(cres.paths[0]);
+    (void)remove(cres.paths[1]);
     (void)remove(out_fep0);
     (void)remove(all_fep0);
     (void)remove(all_fep1);

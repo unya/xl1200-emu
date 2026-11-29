@@ -1307,13 +1307,82 @@ static bool select_macivory_volume(const MacIvoryVolList *list, const char *sele
     return false;
 }
 
+static void sanitize_vol_slug(const MacIvoryVolumeInfo *vi, size_t idx,
+                              char *dst, size_t dst_cap) {
+    const char *src = (vi->hfs_vol_name[0] != '\0') ? vi->hfs_vol_name
+                    : (vi->file_name[0] != '\0')    ? vi->file_name
+                    : (vi->part_name[0] != '\0')    ? vi->part_name
+                                                    : NULL;
+    if (!src || src[0] == '\0') {
+        (void)snprintf(dst, dst_cap, "vol%zu", idx);
+        return;
+    }
+    size_t pos = 0U;
+    for (size_t i = 0U; src[i] != '\0' && pos + 1U < dst_cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (isalnum(c)) {
+            dst[pos++] = (char)tolower(c);
+        } else if (pos > 0U && dst[pos - 1U] != '_') {
+            dst[pos++] = '_';
+        }
+    }
+    while (pos > 0U && dst[pos - 1U] == '_') {
+        pos--;
+    }
+    dst[pos] = '\0';
+    if (pos == 0U) {
+        (void)snprintf(dst, dst_cap, "vol%zu", idx);
+    }
+}
+
+/* Split an output path into base (without extension) and extension (default ".raw").
+ * If base already ends with "_<first_slug>" (e.g. user picked "xl1200_fep0.raw"),
+ * strip that trailing suffix so sibling files become xl1200_fep0.raw, xl1200_fep1.raw, ... */
+static void split_output_base_ext(const char *out_path, const char *first_slug,
+                                  char *base_out, size_t base_cap,
+                                  char *ext_out, size_t ext_cap) {
+    const char *slash1 = strrchr(out_path, '/');
+    const char *slash2 = strrchr(out_path, '\\');
+    const char *last_sep = (slash1 && slash2) ? ((slash1 > slash2) ? slash1 : slash2)
+                         : (slash1 ? slash1 : slash2);
+    const char *fname = last_sep ? (last_sep + 1) : out_path;
+    const char *dot = strrchr(fname, '.');
+
+    size_t base_len;
+    if (dot && dot != fname) {
+        base_len = (size_t)(dot - out_path);
+        (void)snprintf(ext_out, ext_cap, "%s", dot);
+    } else {
+        base_len = strlen(out_path);
+        (void)snprintf(ext_out, ext_cap, ".raw");
+    }
+    if (base_len >= base_cap) {
+        base_len = base_cap - 1U;
+    }
+    memcpy(base_out, out_path, base_len);
+    base_out[base_len] = '\0';
+
+    if (first_slug && first_slug[0] != '\0') {
+        size_t slen = strlen(first_slug);
+        if (base_len > slen + 1U &&
+            (base_out[base_len - slen - 1U] == '_' || base_out[base_len - slen - 1U] == '-') &&
+            ascii_strcasecmp_local(base_out + base_len - slen, first_slug) == 0) {
+            base_out[base_len - slen - 1U] = '\0';
+        }
+    }
+}
+
 static IvoryStatus convert_macivory_impl(const char *in_path, const char *volume_selector,
                                          const char *out_path,
                                          MacIvoryConvertSummary *sum,
+                                         FepConvertResult *out_res,
                                          char *err, size_t err_cap) {
     clear_err(err, err_cap);
     if (sum) {
         memset(sum, 0, sizeof(*sum));
+    }
+    if (out_res) {
+        memset(out_res, 0, sizeof(*out_res));
     }
     if (!in_path || !out_path || in_path[0] == '\0' || out_path[0] == '\0') {
         set_err(err, err_cap, "empty input or output path");
@@ -1358,14 +1427,30 @@ static IvoryStatus convert_macivory_impl(const char *in_path, const char *volume
             IvoryStatus st = convert_extent_stream_to_xl1200(
                 in, in_size, &whole, 1U, pfx, first_pg, true, total_pages, out_path, err, err_cap);
             fclose(in);
-            if (st == IVORY_OK && sum) {
-                sum->prefix_bytes = pfx;
-                sum->first_valid_page = first_pg;
-                sum->ncylinders = cyl;
-                sum->nheads = heads;
-                sum->nppt = ppt;
-                sum->total_pages = total_pages;
-                sum->expected_out = total_pages * (uint64_t)FEP_PAGE_BYTES;
+            if (st == IVORY_OK) {
+                if (sum) {
+                    sum->prefix_bytes = pfx;
+                    sum->first_valid_page = first_pg;
+                    sum->ncylinders = cyl;
+                    sum->nheads = heads;
+                    sum->nppt = ppt;
+                    sum->total_pages = total_pages;
+                    sum->expected_out = total_pages * (uint64_t)FEP_PAGE_BYTES;
+                    sum->total_vols_found = 1U;
+                }
+                if (out_res) {
+                    out_res->count = 1U;
+                    (void)snprintf(out_res->paths[0], sizeof(out_res->paths[0]), "%.511s", out_path);
+                    out_res->vols[0].is_big_endian = true;
+                    out_res->vols[0].extent_count = 1U;
+                    out_res->vols[0].logical_bytes = in_size;
+                    out_res->vols[0].total_pages = total_pages;
+                    out_res->vols[0].cylinders = cyl;
+                    out_res->vols[0].heads = heads;
+                    out_res->vols[0].pages_per_track = ppt;
+                    out_res->vols[0].root_dir_dpn = root_dir;
+                    out_res->vols[0].fep_dpn = fep_dpn;
+                }
             }
             return st;
         }
@@ -1382,37 +1467,117 @@ static IvoryStatus convert_macivory_impl(const char *in_path, const char *volume
             fclose(in);
             return IVORY_ERR_BAD_FORMAT;
         }
-        size_t sel = 0U;
-        if (!select_macivory_volume(&vols, volume_selector, &sel)) {
-            set_err(err, err_cap,
-                    "MacIvory volume '%s' not found in '%s' (%zu volume(s) available; run --info)",
-                    volume_selector, in_path, vols.num_vols);
+
+        /* Explicit single-volume selection OR single-volume container: write directly to out_path */
+        if ((volume_selector && volume_selector[0] != '\0') || vols.num_vols == 1U) {
+            size_t sel = 0U;
+            if (!select_macivory_volume(&vols, volume_selector, &sel)) {
+                set_err(err, err_cap,
+                        "MacIvory volume '%s' not found in '%s' (%zu volume(s) available; run --info)",
+                        volume_selector, in_path, vols.num_vols);
+                macivory_vol_list_free(&vols);
+                fclose(in);
+                return IVORY_ERR_INVALID_ARG;
+            }
+            const MacIvoryDiscoveredVol *v = &vols.vols[sel];
+            IvoryStatus st = convert_extent_stream_to_xl1200(
+                in, in_size, v->extents, v->num_extents,
+                v->prefix_bytes, v->first_valid_page, v->info.is_big_endian,
+                v->info.total_pages, out_path, err, err_cap);
+            if (st == IVORY_OK) {
+                if (sum) {
+                    sum->prefix_bytes = v->prefix_bytes;
+                    sum->first_valid_page = v->first_valid_page;
+                    sum->ncylinders = v->info.cylinders;
+                    sum->nheads = v->info.heads;
+                    sum->nppt = v->info.pages_per_track;
+                    sum->total_pages = v->info.total_pages;
+                    sum->expected_out = v->info.total_pages * (uint64_t)FEP_PAGE_BYTES;
+                    sum->from_container = true;
+                    sum->container_format = vols.container_format;
+                    sum->selected_vol_index = sel;
+                    sum->total_vols_found = vols.num_vols;
+                    sum->selected_vol = v->info;
+                }
+                if (out_res) {
+                    out_res->count = 1U;
+                    (void)snprintf(out_res->paths[0], sizeof(out_res->paths[0]), "%.511s", out_path);
+                    out_res->vols[0] = v->info;
+                }
+            }
             macivory_vol_list_free(&vols);
             fclose(in);
-            return IVORY_ERR_INVALID_ARG;
+            return st;
         }
-        const MacIvoryDiscoveredVol *v = &vols.vols[sel];
-        IvoryStatus st = convert_extent_stream_to_xl1200(
-            in, in_size, v->extents, v->num_extents,
-            v->prefix_bytes, v->first_valid_page, v->info.is_big_endian,
-            v->info.total_pages, out_path, err, err_cap);
-        if (st == IVORY_OK && sum) {
-            sum->prefix_bytes = v->prefix_bytes;
-            sum->first_valid_page = v->first_valid_page;
-            sum->ncylinders = v->info.cylinders;
-            sum->nheads = v->info.heads;
-            sum->nppt = v->info.pages_per_track;
-            sum->total_pages = v->info.total_pages;
-            sum->expected_out = v->info.total_pages * (uint64_t)FEP_PAGE_BYTES;
+
+        /* Multi-volume container with no --volume filter: convert & save ALL discovered FEP volumes! */
+        char slugs[MACIVORY_MAX_VOLUMES][48];
+        for (size_t i = 0U; i < vols.num_vols; i++) {
+            sanitize_vol_slug(&vols.vols[i].info, i, slugs[i], sizeof(slugs[i]));
+        }
+        char base[512];
+        char ext[32];
+        split_output_base_ext(out_path, slugs[0], base, sizeof(base), ext, sizeof(ext));
+
+        for (size_t i = 0U; i < vols.num_vols; i++) {
+            const MacIvoryDiscoveredVol *v = &vols.vols[i];
+            bool dup = false;
+            for (size_t j = 0U; j < i; j++) {
+                if (strcmp(slugs[j], slugs[i]) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            char vol_out[512];
+            if (dup) {
+                (void)snprintf(vol_out, sizeof(vol_out), "%.420s_%.40s_%zu%.24s",
+                               base, slugs[i], i + 1U, ext);
+            } else {
+                (void)snprintf(vol_out, sizeof(vol_out), "%.430s_%.40s%.24s",
+                               base, slugs[i], ext);
+            }
+            if (strcmp(vol_out, in_path) == 0) {
+                set_err(err, err_cap, "output path '%s' collides with input", vol_out);
+                macivory_vol_list_free(&vols);
+                fclose(in);
+                return IVORY_ERR_INVALID_ARG;
+            }
+            IvoryStatus st = convert_extent_stream_to_xl1200(
+                in, in_size, v->extents, v->num_extents,
+                v->prefix_bytes, v->first_valid_page, v->info.is_big_endian,
+                v->info.total_pages, vol_out, err, err_cap);
+            if (st != IVORY_OK) {
+                macivory_vol_list_free(&vols);
+                fclose(in);
+                return st;
+            }
+            if (out_res && i < 32U) {
+                (void)snprintf(out_res->paths[i], sizeof(out_res->paths[i]), "%.511s", vol_out);
+                out_res->vols[i] = v->info;
+                out_res->count = i + 1U;
+            }
+        }
+
+        if (sum) {
+            size_t primary = 0U;
+            (void)select_macivory_volume(&vols, NULL, &primary);
+            const MacIvoryDiscoveredVol *pv = &vols.vols[primary];
+            sum->prefix_bytes = pv->prefix_bytes;
+            sum->first_valid_page = pv->first_valid_page;
+            sum->ncylinders = pv->info.cylinders;
+            sum->nheads = pv->info.heads;
+            sum->nppt = pv->info.pages_per_track;
+            sum->total_pages = pv->info.total_pages;
+            sum->expected_out = pv->info.total_pages * (uint64_t)FEP_PAGE_BYTES;
             sum->from_container = true;
             sum->container_format = vols.container_format;
-            sum->selected_vol_index = sel;
+            sum->selected_vol_index = primary;
             sum->total_vols_found = vols.num_vols;
-            sum->selected_vol = v->info;
+            sum->selected_vol = pv->info;
         }
         macivory_vol_list_free(&vols);
         fclose(in);
-        return st;
+        return IVORY_OK;
     }
 
     set_err(err, err_cap,
@@ -1470,112 +1635,48 @@ IvoryStatus fep_tools_list_macivory_volumes(const char *src_path,
     return IVORY_OK;
 }
 
+IvoryStatus fep_tools_convert_macivory_ex(const char *src_path, const char *dst_path,
+                                          const char *volume_selector_or_null,
+                                          FepConvertResult *out_res,
+                                          char *err, size_t err_cap) {
+    return convert_macivory_impl(src_path, volume_selector_or_null, dst_path,
+                                 NULL, out_res, err, err_cap);
+}
+
 IvoryStatus fep_tools_convert_macivory_volume(const char *src_path, const char *volume_selector,
                                               const char *dst_path,
                                               char *err, size_t err_cap) {
-    return convert_macivory_impl(src_path, volume_selector, dst_path, NULL, err, err_cap);
+    return convert_macivory_impl(src_path, volume_selector, dst_path, NULL, NULL, err, err_cap);
 }
 
 IvoryStatus fep_tools_convert_macivory(const char *src_path, const char *dst_path,
                                        char *err, size_t err_cap) {
-    return convert_macivory_impl(src_path, NULL, dst_path, NULL, err, err_cap);
-}
-
-static void sanitize_vol_slug(const MacIvoryVolumeInfo *vi, size_t idx,
-                              char *dst, size_t dst_cap) {
-    const char *src = (vi->hfs_vol_name[0] != '\0') ? vi->hfs_vol_name
-                    : (vi->file_name[0] != '\0')    ? vi->file_name
-                    : (vi->part_name[0] != '\0')    ? vi->part_name
-                                                    : NULL;
-    if (!src || src[0] == '\0') {
-        (void)snprintf(dst, dst_cap, "vol%zu", idx);
-        return;
-    }
-    size_t pos = 0U;
-    for (size_t i = 0U; src[i] != '\0' && pos + 1U < dst_cap; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if (isalnum(c)) {
-            dst[pos++] = (char)tolower(c);
-        } else if (pos > 0U && dst[pos - 1U] != '_') {
-            dst[pos++] = '_';
-        }
-    }
-    while (pos > 0U && dst[pos - 1U] == '_') {
-        pos--;
-    }
-    dst[pos] = '\0';
-    if (pos == 0U) {
-        (void)snprintf(dst, dst_cap, "vol%zu", idx);
-    }
+    return convert_macivory_impl(src_path, NULL, dst_path, NULL, NULL, err, err_cap);
 }
 
 IvoryStatus fep_tools_convert_macivory_all(const char *src_path, const char *out_prefix,
                                            size_t *out_converted,
                                            char *err, size_t err_cap) {
-    clear_err(err, err_cap);
+    FepConvertResult res;
     if (out_converted) {
         *out_converted = 0U;
     }
-    if (!src_path || !out_prefix || src_path[0] == '\0' || out_prefix[0] == '\0') {
-        set_err(err, err_cap, "empty input path or output prefix");
-        return IVORY_ERR_INVALID_ARG;
+    IvoryStatus st = convert_macivory_impl(src_path, NULL, out_prefix, NULL, &res, err, err_cap);
+    if (st != IVORY_OK) {
+        return st;
     }
-    FILE *in = fopen(src_path, "rb");
-    if (!in) {
-        set_err(err, err_cap, "cannot open input '%s': %s", src_path, strerror(errno));
-        return IVORY_ERR_IO;
-    }
-    if (emu_fseek64(in, 0U, SEEK_END) != 0) {
-        set_err(err, err_cap, "cannot seek '%s': %s", src_path, strerror(errno));
-        fclose(in);
-        return IVORY_ERR_IO;
-    }
-    int64_t sz = emu_ftell64(in);
-    if (sz < 0) {
-        set_err(err, err_cap, "cannot determine size of '%s'", src_path);
-        fclose(in);
-        return IVORY_ERR_IO;
-    }
-    uint64_t in_size = (uint64_t)sz;
-
-    MacIvoryVolList vols;
-    if (!scan_macivory_container(in, in_size, &vols) || vols.num_vols == 0U) {
-        set_err(err, err_cap,
-                "no MacIvory FEPFS volumes found in APM/HFS container '%s'", src_path);
-        macivory_vol_list_free(&vols);
-        fclose(in);
-        return IVORY_ERR_BAD_FORMAT;
-    }
-
-    size_t converted = 0U;
-    for (size_t i = 0U; i < vols.num_vols; i++) {
-        const MacIvoryDiscoveredVol *v = &vols.vols[i];
-        char slug[48];
-        sanitize_vol_slug(&v->info, i, slug, sizeof(slug));
-        char out_path[1024];
-        (void)snprintf(out_path, sizeof(out_path), "%s_%s.raw", out_prefix, slug);
-        IvoryStatus st = convert_extent_stream_to_xl1200(
-            in, in_size, v->extents, v->num_extents,
-            v->prefix_bytes, v->first_valid_page, v->info.is_big_endian,
-            v->info.total_pages, out_path, err, err_cap);
-        if (st != IVORY_OK) {
-            macivory_vol_list_free(&vols);
-            fclose(in);
-            return st;
-        }
+    for (size_t i = 0U; i < res.count; i++) {
+        const MacIvoryVolumeInfo *vi = &res.vols[i];
         printf("  [%zu] part=%u hfs='%s' file='%s'%s -> %s (%" PRIu64 " pages, %.2f MiB%s)\n",
-               i, v->info.part_index, v->info.hfs_vol_name, v->info.file_name,
-               v->info.is_hidden ? " hidden" : "",
-               out_path, v->info.total_pages,
-               (double)(v->info.total_pages * (uint64_t)FEP_PAGE_BYTES) / (1024.0 * 1024.0),
-               (v->info.fep_dpn != 0U) ? ", bootable" : "");
-        converted++;
+               i, vi->part_index, vi->hfs_vol_name, vi->file_name,
+               vi->is_hidden ? " hidden" : "",
+               res.paths[i], vi->total_pages,
+               (double)(vi->total_pages * (uint64_t)FEP_PAGE_BYTES) / (1024.0 * 1024.0),
+               (vi->fep_dpn != 0U) ? ", bootable" : "");
     }
     if (out_converted) {
-        *out_converted = converted;
+        *out_converted = res.count;
     }
-    macivory_vol_list_free(&vols);
-    fclose(in);
     return IVORY_OK;
 }
 
@@ -1583,10 +1684,27 @@ static int fep_convert_macivory_volume_cli(const char *in_path, const char *volu
                                            const char *out_path) {
     char err[512];
     MacIvoryConvertSummary sum;
-    if (convert_macivory_impl(in_path, volume_selector, out_path, &sum, err, sizeof(err)) != IVORY_OK) {
+    FepConvertResult res;
+    if (convert_macivory_impl(in_path, volume_selector, out_path, &sum, &res, err, sizeof(err)) != IVORY_OK) {
         fprintf(stderr, "error: %s\n", err);
         return 1;
     }
+    if (res.count > 1U) {
+        printf("Converted all %zu MacIvory FEPFS volumes from '%s' [%s]:\n",
+               res.count, in_path,
+               (sum.container_format == FEP_IMG_MACIVORY_APM) ? "APM" : "HFS");
+        for (size_t i = 0U; i < res.count; i++) {
+            const MacIvoryVolumeInfo *vi = &res.vols[i];
+            printf("  [%zu] part=%u hfs='%s' file='%s'%s (extents=%u) -> %s (%" PRIu64 " pages, %.2f MiB%s)\n",
+                   i, vi->part_index, vi->hfs_vol_name, vi->file_name,
+                   vi->is_hidden ? " hidden" : "",
+                   vi->extent_count, res.paths[i], vi->total_pages,
+                   (double)(vi->total_pages * (uint64_t)FEP_PAGE_BYTES) / (1024.0 * 1024.0),
+                   (vi->fep_dpn != 0U) ? ", bootable" : "");
+        }
+        return 0;
+    }
+
     printf("Converted MacIvory FEPFS -> XL1200 native SCSI image:\n");
     if (sum.from_container) {
         const MacIvoryVolumeInfo *vi = &sum.selected_vol;
@@ -1601,13 +1719,9 @@ static int fep_convert_macivory_volume_cli(const char *in_path, const char *volu
     printf("  input        = %s (prefix=0x%" PRIX64 ", restored_labl_pages=0..%u)\n",
            in_path, sum.prefix_bytes,
            (sum.first_valid_page > 0U) ? (sum.first_valid_page - 1U) : 0U);
-    printf("  output       = %s\n", out_path);
+    printf("  output       = %s\n", res.count ? res.paths[0] : out_path);
     printf("  geometry     = %u cyl x %u heads x %u ppt = %" PRIu64 " pages (%" PRIu64 " bytes)\n",
            sum.ncylinders, sum.nheads, sum.nppt, sum.total_pages, sum.expected_out);
-    if (sum.from_container && sum.total_vols_found > 1U) {
-        printf("  note         = %zu MacIvory volumes present; use --volume <idx|name> or --convert-all\n",
-               sum.total_vols_found);
-    }
     return 0;
 }
 

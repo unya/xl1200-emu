@@ -73,12 +73,22 @@ typedef struct FepImageInfo {
     FepDirEntryInfo entries[64];
 } FepImageInfo;
 
+typedef struct FepConvertResult {
+    size_t             count;         /* Number of converted volumes (1..32) */
+    char               paths[32][512];/* Saved XL1200 output path per volume */
+    MacIvoryVolumeInfo vols[32];      /* Source volume metadata per volume */
+} FepConvertResult;
+
 IvoryStatus fep_tools_probe(const char *path, FepImageInfo *out, char *err, size_t err_cap);
 IvoryStatus fep_tools_create_fepfs(const char *path, uint64_t size_mb, char *err, size_t err_cap);
 IvoryStatus fep_tools_create_blank(const char *path, uint64_t size_mb, char *err, size_t err_cap);
 IvoryStatus fep_tools_create_tape(const char *path, char *err, size_t err_cap);
 IvoryStatus fep_tools_convert_macivory(const char *src_path, const char *dst_path,
                                        char *err, size_t err_cap);
+IvoryStatus fep_tools_convert_macivory_ex(const char *src_path, const char *dst_path,
+                                          const char *volume_selector_or_null,
+                                          FepConvertResult *out_res,
+                                          char *err, size_t err_cap);
 IvoryStatus fep_tools_list_macivory_volumes(const char *src_path,
                                             MacIvoryVolumeInfo *out_vols, size_t max_vols,
                                             size_t *out_count,
