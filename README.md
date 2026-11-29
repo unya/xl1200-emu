@@ -1,5 +1,10 @@
 # Ivory — Symbolics XL1200 Hardware Emulator
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ai-stamp-dark.svg">
+  <img align="right" width="228" src="docs/assets/ai-stamp.svg" alt="Yes, it's coded by AI — Runaway Experiment — Started as a weekend test, got out of hand">
+</picture>
+
 **[Live Documentation & Hardware Reference](https://unya.github.io/xl1200-emu/)** · **[Engineering Roadmap](docs/ROADMAP.md)** · **[Project History](docs/HISTORY.md)**
 
 A clean-room, register-level emulator for the **Symbolics XL1200** Lisp Machine and its **Ivory Rev 4/4A** 40-bit tagged VLSI processor, written in C11. It boots unmodified Symbolics firmware starting from either the included clean-room open-source Boot PROM (`prom/`) or optional physical Front End Processor (FEP) Boot PROM dumps (`115988` + `115989` or combined `rom.dump`) through Genera 8.3.

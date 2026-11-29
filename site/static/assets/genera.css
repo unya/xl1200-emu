@@ -52,6 +52,7 @@
   --status-todo-bg: #efefe7;
   --status-todo-ink: #4b4b45;
   --status-todo-border: #78786e;
+  --stamp-ink: #a61c1c;
   --font-display: "Michroma", "Eurostile", "Microgramma", var(--font-sans);
   --font-serif: "Charter", "Bitstream Charter", "Iowan Old Style", "Georgia", "Times New Roman", serif;
   --font-mono: "Berkeley Mono", "IBM Plex Mono", "JetBrains Mono", "DejaVu Sans Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -96,6 +97,7 @@ html[data-theme="wob"] {
   --status-todo-bg: #1d2129;
   --status-todo-ink: #b2b7c0;
   --status-todo-border: #68707d;
+  --stamp-ink: #e06c6c;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -132,6 +134,7 @@ html[data-theme="wob"] {
     --status-todo-bg: #1d2129;
     --status-todo-ink: #b2b7c0;
     --status-todo-border: #68707d;
+    --stamp-ink: #e06c6c;
   }
 }
 
@@ -306,9 +309,45 @@ a:focus-visible {
  * ========================================================================== */
 
 .home-wrap {
+  position: relative;
   max-width: 1120px;
   margin: 1.5rem auto 2rem auto;
   padding: 0 1rem;
+}
+
+.ai-stamp {
+  float: right;
+  width: 196px;
+  margin: -0.15rem 0 0.5rem 0.9rem;
+  color: var(--stamp-ink);
+  user-select: none;
+  cursor: help;
+}
+
+.ai-stamp svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+@media (min-width: 1620px) {
+  .ai-stamp {
+    position: absolute;
+    top: 1.5rem;
+    left: calc(100% + 1rem);
+    float: none;
+    width: 220px;
+    margin: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .ai-stamp {
+    float: none;
+    display: block;
+    width: 205px;
+    margin: 0 auto 0.75rem auto;
+  }
 }
 
 .hero-grid {

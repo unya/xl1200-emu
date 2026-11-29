@@ -16,7 +16,8 @@
     </div>
     <div class="pane-body">
       <div class="hero-grid">
-        <div>
+        <div class="hero-copy">
+          {{- partial "ai_stamp.html" . }}
           <h1 class="hero-title">{{ .Params.heroTitle }}</h1>
           <div class="hero-lead doc-content">
             {{ .Content }}

@@ -70,9 +70,11 @@
   /* Live Genera Mouse Documentation Line */
   if (mouseDoc) {
     document.addEventListener("mouseover", function (ev) {
-      var el = ev.target && ev.target.closest ? ev.target.closest("a, button, img[data-zoom]") : null;
+      var el = ev.target && ev.target.closest ? ev.target.closest("a, button, img[data-zoom], [data-wholine]") : null;
       if (!el) return;
-      if (el.tagName === "A") {
+      if (el.hasAttribute("data-wholine")) {
+        mouseDoc.textContent = el.getAttribute("data-wholine");
+      } else if (el.tagName === "A") {
         var label = (el.getAttribute("data-hint") || el.textContent || "").trim().replace(/\s+/g, " ");
         var href = el.getAttribute("href") || "";
         if (label.length > 64) label = label.slice(0, 61) + "...";
@@ -84,7 +86,7 @@
       }
     });
     document.addEventListener("mouseout", function (ev) {
-      var el = ev.target && ev.target.closest ? ev.target.closest("a, button, img[data-zoom]") : null;
+      var el = ev.target && ev.target.closest ? ev.target.closest("a, button, img[data-zoom], [data-wholine]") : null;
       if (el) mouseDoc.textContent = defaultMouseDoc;
     });
   }

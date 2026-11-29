@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 264 128" width="264" height="128" role="img" aria-label="Yes, it's coded by AI — Runaway Experiment — Started as a weekend test, got out of hand">
+  <g transform="rotate(-6 132 64)" fill="#a61c1c" stroke="#a61c1c" opacity="0.93">
+    <rect x="13" y="17" width="238" height="94" rx="3" fill="none" stroke-width="2.4"/>
+    <rect x="17.5" y="21.5" width="229" height="85" rx="1.5" fill="none" stroke-width="1"/>
+    <line x1="17.5" y1="45" x2="246.5" y2="45" stroke-width="1"/>
+    <line x1="17.5" y1="83" x2="246.5" y2="83" stroke-width="1"/>
+    <text x="132" y="37" stroke="none" text-anchor="middle" font-family="'IBM Plex Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="700" letter-spacing="1.4">YES, IT'S CODED BY AI</text>
+    <text x="132" y="70.5" stroke="none" text-anchor="middle" font-family="'IBM Plex Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" font-weight="800" letter-spacing="1.1">RUNAWAY EXPERIMENT</text>
+    <text x="132" y="98.5" stroke="none" text-anchor="middle" font-family="'IBM Plex Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.1" font-weight="700" letter-spacing="0.35">STARTED AS A WEEKEND TEST · GOT OUT OF HAND</text>
+  </g>
+</svg>
