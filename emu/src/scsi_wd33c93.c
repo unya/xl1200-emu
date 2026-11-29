@@ -20,6 +20,8 @@
 #define WD33C93_BLOCK_SIZE_BYTES  1280U
 #define WD33C93_MISTER_VHD_STRIDE 1536U /* MiSTer FPGA .vhd: 1280B FEP page + 256B pad (3x512B) */
 #define WD33C93_CDROM_BLOCK_SIZE  2048U
+#define WD33C93_CDROM_RAW_2352    2352U
+#define WD33C93_CDROM_RAW_2336    2336U
 #define SCSI_OVERLAY_HEADER_SIZE 16U
 #define SCSI_OVERLAY_INIT_CAP    256U
 
@@ -329,7 +331,9 @@ static bool target_read_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_by
         return false;
     }
     uint32_t stride = target_backing_stride(t, blk_sz);
-    if (!t->overlay_enabled && stride == blk_sz) {
+    uint32_t data_off = (uint32_t)t->backing_data_offset;
+    uint64_t start_lba = (uint64_t)t->backing_start_lba;
+    if (!t->overlay_enabled && stride == blk_sz && data_off == 0U && start_lba == 0U) {
         uint64_t byte_off = lba * (uint64_t)blk_sz;
         return emu_pread(t->fp, dst, (size_t)total_bytes, byte_off) == (int64_t)total_bytes;
     }
@@ -345,7 +349,7 @@ static bool target_read_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_by
         if (e != NULL) {
             memcpy(dst + done, e->data, chunk);
         } else {
-            uint64_t byte_off = cur_lba * (uint64_t)stride;
+            uint64_t byte_off = (start_lba + cur_lba) * (uint64_t)stride + (uint64_t)data_off;
             if (emu_pread(t->fp, dst + done, (size_t)chunk, byte_off) != (int64_t)chunk) {
                 return false;
             }
@@ -1704,6 +1708,8 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
     t->fp = fp;
     t->block_size = WD33C93_BLOCK_SIZE_BYTES;
     t->backing_stride = stride;
+    t->backing_data_offset = 0U;
+    t->backing_start_lba = 0U;
     t->size_bytes = (stride == WD33C93_MISTER_VHD_STRIDE)
                         ? (((uint64_t)sz / (uint64_t)WD33C93_MISTER_VHD_STRIDE) *
                            (uint64_t)WD33C93_BLOCK_SIZE_BYTES)
@@ -1716,16 +1722,408 @@ IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
     return IVORY_OK;
 }
 
+/* -------------------------------------------------------------------------- *
+ * CD-ROM .CUE / .BIN Parser & Raw 2352-Byte Sector Auto-Detection            *
+ * -------------------------------------------------------------------------- */
+
+static int cd_ascii_tolower(int c) {
+    return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+static bool cd_ascii_isspace(int c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+static bool cd_ascii_ieq(const char *a, const char *b) {
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (cd_ascii_tolower((unsigned char)*a) != cd_ascii_tolower((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool cd_ends_with_ci(const char *s, const char *suffix) {
+    if (s == NULL || suffix == NULL) {
+        return false;
+    }
+    size_t slen = strlen(s);
+    size_t suflen = strlen(suffix);
+    if (slen < suflen) {
+        return false;
+    }
+    return cd_ascii_ieq(s + (slen - suflen), suffix);
+}
+
+static const char *cd_skip_ws(const char *p) {
+    while (*p != '\0' && cd_ascii_isspace((unsigned char)*p)) {
+        p++;
+    }
+    return p;
+}
+
+static const char *cd_next_token(const char *p, char *out, size_t out_cap) {
+    p = cd_skip_ws(p);
+    if (*p == '\0') {
+        if (out_cap > 0U) {
+            out[0] = '\0';
+        }
+        return p;
+    }
+    size_t n = 0U;
+    if (*p == '"') {
+        p++;
+        while (*p != '\0' && *p != '"') {
+            if (n + 1U < out_cap) {
+                out[n++] = *p;
+            }
+            p++;
+        }
+        if (*p == '"') {
+            p++;
+        }
+    } else {
+        while (*p != '\0' && !cd_ascii_isspace((unsigned char)*p)) {
+            if (n + 1U < out_cap) {
+                out[n++] = *p;
+            }
+            p++;
+        }
+    }
+    if (out_cap > 0U) {
+        out[n] = '\0';
+    }
+    return p;
+}
+
+static bool cd_parse_msf(const char *s, uint32_t *out_lba) {
+    if (s == NULL || out_lba == NULL) {
+        return false;
+    }
+    uint32_t parts[3] = { 0U, 0U, 0U };
+    const char *p = s;
+    for (uint32_t idx = 0U; idx < 3U; idx++) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        uint32_t val = 0U;
+        while (*p >= '0' && *p <= '9') {
+            if (val > 10000U) {
+                return false;
+            }
+            val = val * 10U + (uint32_t)(*p - '0');
+            p++;
+        }
+        parts[idx] = val;
+        if (idx < 2U) {
+            if (*p != ':') {
+                return false;
+            }
+            p++;
+        }
+    }
+    if (*p != '\0' || parts[1] >= 60U || parts[2] >= 75U) {
+        return false;
+    }
+    *out_lba = ((parts[0] * 60U) + parts[1]) * 75U + parts[2];
+    return true;
+}
+
+static bool cd_parse_track_mode(const char *mode, uint16_t *out_stride, uint16_t *out_data_off) {
+    if (cd_ascii_ieq(mode, "MODE1/2352")) {
+        *out_stride = WD33C93_CDROM_RAW_2352;
+        *out_data_off = 16U;
+        return true;
+    }
+    if (cd_ascii_ieq(mode, "MODE1/2048")) {
+        *out_stride = WD33C93_CDROM_BLOCK_SIZE;
+        *out_data_off = 0U;
+        return true;
+    }
+    if (cd_ascii_ieq(mode, "MODE1/2336")) {
+        *out_stride = WD33C93_CDROM_RAW_2336;
+        *out_data_off = 0U;
+        return true;
+    }
+    if (cd_ascii_ieq(mode, "MODE2/2352")) {
+        *out_stride = WD33C93_CDROM_RAW_2352;
+        *out_data_off = 24U;
+        return true;
+    }
+    if (cd_ascii_ieq(mode, "MODE2/2336")) {
+        *out_stride = WD33C93_CDROM_RAW_2336;
+        *out_data_off = 8U;
+        return true;
+    }
+    return false;
+}
+
+typedef struct CdCueTrackInfo {
+    char     bin_name[1024];
+    uint16_t stride;
+    uint16_t data_offset;
+    uint32_t start_lba;
+    uint32_t end_lba;
+    bool     has_end_lba;
+} CdCueTrackInfo;
+
+static bool parse_cue_first_data_track(const char *cue_path, CdCueTrackInfo *out) {
+    memset(out, 0, sizeof(*out));
+    FILE *fp = fopen(cue_path, "rb");
+    if (fp == NULL) {
+        return false;
+    }
+
+    char line[1024];
+    char cur_file[1024];
+    cur_file[0] = '\0';
+    bool found_data = false;
+    bool in_data_track = false;
+    bool awaiting_next_idx = false;
+    bool first_line = true;
+
+    while (fgets(line, (int)sizeof(line), fp) != NULL) {
+        const char *p = line;
+        if (first_line) {
+            first_line = false;
+            if ((unsigned char)p[0] == 0xEFU &&
+                (unsigned char)p[1] == 0xBBU &&
+                (unsigned char)p[2] == 0xBFU) {
+                p += 3;
+            }
+        }
+        char kw[64];
+        p = cd_next_token(p, kw, sizeof(kw));
+        if (kw[0] == '\0' || cd_ascii_ieq(kw, "REM")) {
+            continue;
+        }
+
+        if (cd_ascii_ieq(kw, "FILE")) {
+            if (found_data) {
+                break;
+            }
+            (void)cd_next_token(p, cur_file, sizeof(cur_file));
+            in_data_track = false;
+        } else if (cd_ascii_ieq(kw, "TRACK")) {
+            char tnum[32];
+            char tmode[64];
+            p = cd_next_token(p, tnum, sizeof(tnum));
+            (void)cd_next_token(p, tmode, sizeof(tmode));
+            if (!found_data) {
+                uint16_t stride = 0U;
+                uint16_t data_off = 0U;
+                if (cur_file[0] != '\0' && cd_parse_track_mode(tmode, &stride, &data_off)) {
+                    size_t flen = strlen(cur_file);
+                    if (flen >= sizeof(out->bin_name)) {
+                        flen = sizeof(out->bin_name) - 1U;
+                    }
+                    memcpy(out->bin_name, cur_file, flen);
+                    out->bin_name[flen] = '\0';
+                    out->stride = stride;
+                    out->data_offset = data_off;
+                    out->start_lba = 0U;
+                    found_data = true;
+                    in_data_track = true;
+                }
+            } else {
+                in_data_track = false;
+                awaiting_next_idx = true;
+            }
+        } else if (cd_ascii_ieq(kw, "INDEX")) {
+            char idx_str[32];
+            char msf_str[32];
+            p = cd_next_token(p, idx_str, sizeof(idx_str));
+            (void)cd_next_token(p, msf_str, sizeof(msf_str));
+            uint32_t lba = 0U;
+            if (!cd_parse_msf(msf_str, &lba)) {
+                continue;
+            }
+            if (in_data_track && (strcmp(idx_str, "01") == 0 || strcmp(idx_str, "1") == 0)) {
+                out->start_lba = lba;
+            } else if (awaiting_next_idx) {
+                if (strcmp(idx_str, "00") == 0 || strcmp(idx_str, "0") == 0) {
+                    out->end_lba = lba;
+                    out->has_end_lba = true;
+                    break;
+                } else if (strcmp(idx_str, "01") == 0 || strcmp(idx_str, "1") == 0) {
+                    out->end_lba = lba;
+                    out->has_end_lba = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fclose(fp);
+    return found_data && out->bin_name[0] != '\0' && out->stride >= WD33C93_CDROM_BLOCK_SIZE;
+}
+
+static bool cd_path_is_abs(const char *p) {
+    if (p == NULL || p[0] == '\0') {
+        return false;
+    }
+    if (p[0] == '/' || p[0] == '\\') {
+        return true;
+    }
+    int c0 = cd_ascii_tolower((unsigned char)p[0]);
+    return (c0 >= 'a' && c0 <= 'z' && p[1] == ':');
+}
+
+static bool cd_join_dir_and_name(const char *base_file, const char *rel_name,
+                                 char *out, size_t out_cap) {
+    size_t rlen = strlen(rel_name);
+    if (cd_path_is_abs(rel_name)) {
+        if (rlen + 1U > out_cap) {
+            return false;
+        }
+        memcpy(out, rel_name, rlen + 1U);
+        return true;
+    }
+    const char *last_sep = NULL;
+    for (const char *q = base_file; *q != '\0'; q++) {
+        if (*q == '/' || *q == '\\') {
+            last_sep = q;
+        }
+    }
+    size_t dlen = (last_sep != NULL) ? (size_t)(last_sep - base_file + 1) : 0U;
+    if (dlen + rlen + 1U > out_cap) {
+        return false;
+    }
+    if (dlen > 0U) {
+        memcpy(out, base_file, dlen);
+    }
+    memcpy(out + dlen, rel_name, rlen + 1U);
+    return true;
+}
+
+static FILE *cd_open_cue_bin(const char *cue_path, const char *bin_name) {
+    char resolved[2048];
+    if (cd_join_dir_and_name(cue_path, bin_name, resolved, sizeof(resolved))) {
+        FILE *fp = fopen(resolved, "rb");
+        if (fp != NULL) {
+            return fp;
+        }
+    }
+    /* Fallback: if the CUE embeds a foreign directory (e.g. C:\foo\disc.bin), try sibling basename */
+    const char *base = bin_name;
+    for (const char *q = bin_name; *q != '\0'; q++) {
+        if (*q == '/' || *q == '\\') {
+            base = q + 1;
+        }
+    }
+    if (base != bin_name && *base != '\0' &&
+        cd_join_dir_and_name(cue_path, base, resolved, sizeof(resolved))) {
+        return fopen(resolved, "rb");
+    }
+    return NULL;
+}
+
+static bool detect_raw_cdrom_2352(FILE *fp, uint64_t file_size, uint16_t *out_data_off) {
+    static const uint8_t sync[12] = {
+        0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+        0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x00U
+    };
+    if (fp == NULL || file_size < (uint64_t)WD33C93_CDROM_RAW_2352 * 17U ||
+        (file_size % (uint64_t)WD33C93_CDROM_RAW_2352) != 0U) {
+        return false;
+    }
+    uint8_t h0[16];
+    uint8_t h16[16];
+    if (emu_pread(fp, h0, sizeof(h0), 0U) != (int64_t)sizeof(h0) ||
+        emu_pread(fp, h16, sizeof(h16), (uint64_t)WD33C93_CDROM_RAW_2352 * 16U) != (int64_t)sizeof(h16)) {
+        return false;
+    }
+    if (memcmp(h0, sync, sizeof(sync)) != 0 || memcmp(h16, sync, sizeof(sync)) != 0) {
+        return false;
+    }
+    if (h0[15] == 1U && h16[15] == 1U) {
+        *out_data_off = 16U;
+        return true;
+    }
+    if (h0[15] == 2U && h16[15] == 2U) {
+        *out_data_off = 24U;
+        return true;
+    }
+    return false;
+}
+
 IvoryStatus scsi_wd33c93_attach_cdrom(Wd33c93Scsi *scsi, uint8_t target_id,
                                       const char *image_path) {
+    if (scsi == NULL || target_id >= WD33C93_MAX_TARGETS || image_path == NULL) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    if (cd_ends_with_ci(image_path, ".cue")) {
+        CdCueTrackInfo info;
+        if (!parse_cue_first_data_track(image_path, &info)) {
+            return IVORY_ERR_IO;
+        }
+        FILE *fp = cd_open_cue_bin(image_path, info.bin_name);
+        if (fp == NULL) {
+            return IVORY_ERR_IO;
+        }
+        if (emu_fseek64(fp, 0U, SEEK_END) != 0) {
+            fclose(fp);
+            return IVORY_ERR_IO;
+        }
+        int64_t sz = emu_ftell64(fp);
+        if (sz <= 0 || emu_fseek64(fp, 0U, SEEK_SET) != 0) {
+            fclose(fp);
+            return IVORY_ERR_IO;
+        }
+        uint64_t total_raw_sectors = (uint64_t)sz / (uint64_t)info.stride;
+        if (total_raw_sectors == 0U || (uint64_t)info.start_lba >= total_raw_sectors) {
+            fclose(fp);
+            return IVORY_ERR_IO;
+        }
+        uint64_t end_lba = total_raw_sectors;
+        if (info.has_end_lba && (uint64_t)info.end_lba > (uint64_t)info.start_lba &&
+            (uint64_t)info.end_lba < end_lba) {
+            end_lba = (uint64_t)info.end_lba;
+        }
+        uint64_t track_sectors = end_lba - (uint64_t)info.start_lba;
+
+        ScsiDiskTarget *t = &scsi->targets[target_id];
+        scsi_detach_target(t);
+        t->fp = fp;
+        t->block_size = WD33C93_CDROM_BLOCK_SIZE;
+        t->backing_stride = info.stride;
+        t->backing_data_offset = info.data_offset;
+        t->backing_start_lba = info.start_lba;
+        t->size_bytes = track_sectors * (uint64_t)WD33C93_CDROM_BLOCK_SIZE;
+        t->kind = SCSI_DEV_CDROM;
+        t->attached = true;
+        t->read_only = true;
+        t->is_cdrom = true;
+        scsi_clear_sense(t);
+        return IVORY_OK;
+    }
+
     IvoryStatus st = scsi_wd33c93_attach_disk(scsi, target_id, image_path, true);
     if (st != IVORY_OK) {
         return st;
     }
-    scsi->targets[target_id].block_size = WD33C93_CDROM_BLOCK_SIZE;
-    scsi->targets[target_id].backing_stride = (uint16_t)WD33C93_CDROM_BLOCK_SIZE;
-    scsi->targets[target_id].kind = SCSI_DEV_CDROM;
-    scsi->targets[target_id].is_cdrom = true;
+    ScsiDiskTarget *t = &scsi->targets[target_id];
+    uint16_t raw_data_off = 0U;
+    if (detect_raw_cdrom_2352(t->fp, t->size_bytes, &raw_data_off)) {
+        t->backing_stride = WD33C93_CDROM_RAW_2352;
+        t->backing_data_offset = raw_data_off;
+        t->backing_start_lba = 0U;
+        t->size_bytes = (t->size_bytes / (uint64_t)WD33C93_CDROM_RAW_2352) *
+                        (uint64_t)WD33C93_CDROM_BLOCK_SIZE;
+    } else {
+        t->backing_stride = (uint16_t)WD33C93_CDROM_BLOCK_SIZE;
+        t->backing_data_offset = 0U;
+        t->backing_start_lba = 0U;
+    }
+    t->block_size = WD33C93_CDROM_BLOCK_SIZE;
+    t->kind = SCSI_DEV_CDROM;
+    t->is_cdrom = true;
     return IVORY_OK;
 }
 

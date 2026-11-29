@@ -196,7 +196,7 @@ static void print_usage(const char *prog) {
             "  --disk-rw <path>        Attach SCSI disk image read-write (target ID 0)\n"
             "  --disk-overlay <path>   Attach SCSI disk image with non-destructive write overlay (target ID 0)\n"
             "  --overlay-file <path>   Optional persistent sparse delta file paired with --disk-overlay\n"
-            "  --cdrom <path>          Attach SCSI CD-ROM ISO image (target ID %u)\n"
+            "  --cdrom <path>          Attach SCSI CD-ROM ISO/CUE/BIN image (target ID %u)\n"
             "  --scsi-disk <id>:<path>[:ro|:rw|:overlay[=<ovl>]]\n"
             "                          Attach SCSI disk on target ID 0..6 (repeatable; default :ro)\n"
             "  --scsi-cdrom <id>:<path> Attach SCSI CD-ROM on target ID 0..6 (repeatable)\n"

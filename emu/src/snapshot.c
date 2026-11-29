@@ -214,6 +214,9 @@ static void sanitize_board_copy(const MerlinBoard *src, MerlinBoard *dst) {
         t->block_size = 0U;
         t->read_only = false;
         t->is_cdrom = false;
+        t->backing_stride = 0U;
+        t->backing_data_offset = 0U;
+        t->backing_start_lba = 0U;
         t->overlay_enabled = false;
     }
 }
@@ -230,6 +233,9 @@ typedef struct SavedTargetHostState {
     bool              attached;
     bool              read_only;
     bool              is_cdrom;
+    uint16_t          backing_stride;
+    uint16_t          backing_data_offset;
+    uint32_t          backing_start_lba;
     bool              overlay_enabled;
 } SavedTargetHostState;
 
@@ -272,6 +278,9 @@ static void restore_board_preserving_handles(MerlinBoard *dst, const MerlinBoard
         saved_targets[i].attached = t->attached;
         saved_targets[i].read_only = t->read_only;
         saved_targets[i].is_cdrom = t->is_cdrom;
+        saved_targets[i].backing_stride = t->backing_stride;
+        saved_targets[i].backing_data_offset = t->backing_data_offset;
+        saved_targets[i].backing_start_lba = t->backing_start_lba;
         saved_targets[i].overlay_enabled = t->overlay_enabled;
     }
 
@@ -315,6 +324,9 @@ static void restore_board_preserving_handles(MerlinBoard *dst, const MerlinBoard
         t->attached = saved_targets[i].attached;
         t->read_only = saved_targets[i].read_only;
         t->is_cdrom = saved_targets[i].is_cdrom;
+        t->backing_stride = saved_targets[i].backing_stride;
+        t->backing_data_offset = saved_targets[i].backing_data_offset;
+        t->backing_start_lba = saved_targets[i].backing_start_lba;
         t->overlay_enabled = saved_targets[i].overlay_enabled;
 
         if (t->attached && t->kind == SCSI_DEV_TAPE && t->fp != NULL) {

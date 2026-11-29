@@ -199,7 +199,8 @@ typedef struct ScsiDiskTarget {
     bool              attached;
     bool              read_only;
     bool              is_cdrom;
-    uint16_t          backing_stride; /* 0 or block_size for raw; 1536 for MiSTer padded .vhd */
+    uint16_t          backing_stride;      /* 0 or block_size for raw; 1536 MiSTer .vhd; 2352/2336 CD-ROM */
+    uint16_t          backing_data_offset; /* byte offset to user data in each sector (0 raw/ISO; 16 MODE1/2352; 24 MODE2/2352) */
     ScsiOverlayEntry *overlay_table;
     uint32_t          overlay_cap;
     uint32_t          overlay_count;
@@ -214,6 +215,7 @@ typedef struct ScsiDiskTarget {
     bool              sense_eom;
     bool              sense_ili;
     bool              sense_valid;
+    uint32_t          backing_start_lba;   /* first raw sector of data track (CUE INDEX 01) */
     /* Sequential-access tape (SIMH .tap) state */
     uint64_t          tape_pos;
     uint32_t          tape_block_len;

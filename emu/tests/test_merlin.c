@@ -2842,6 +2842,201 @@ static void test_merlin_identity(void) {
     printf("PASS: test_merlin_identity\n");
 }
 
+static void test_scsi_cdrom_cue_bin(void) {
+    char bin_buf[256];
+    char cue_buf[256];
+    char cue2_buf[256];
+    char bad_cue_buf[256];
+    const char *bin_path = resolve_build_artifact("test_cdrom_raw.bin", bin_buf, sizeof(bin_buf));
+    const char *cue_path = resolve_build_artifact("test_cdrom_raw.cue", cue_buf, sizeof(cue_buf));
+    const char *cue2_path = resolve_build_artifact("test_cdrom_pregap.cue", cue2_buf, sizeof(cue2_buf));
+    const char *bad_cue_path = resolve_build_artifact("test_cdrom_bad.cue", bad_cue_buf, sizeof(bad_cue_buf));
+
+    /* Write a 20-sector MODE1/2352 raw .bin with valid sync+header and unique 2048B user data */
+    static const uint8_t sync[12] = {
+        0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+        0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x00U
+    };
+    {
+        FILE *f = fopen(bin_path, "wb");
+        assert(f != NULL);
+        uint8_t raw[2352];
+        for (uint32_t s = 0U; s < 20U; s++) {
+            memset(raw, 0xEE, sizeof(raw));
+            memcpy(raw, sync, sizeof(sync));
+            raw[12] = 0x00U;
+            raw[13] = 0x02U;
+            raw[14] = (uint8_t)s;
+            raw[15] = 0x01U; /* MODE 1 */
+            for (uint32_t i = 0U; i < 2048U; i++) {
+                raw[16U + i] = (uint8_t)((s * 37U + i) & 0xFFU);
+            }
+            assert(fwrite(raw, 1U, sizeof(raw), f) == sizeof(raw));
+        }
+        fclose(f);
+    }
+
+    /* 1. Standard MODE1/2352 .cue matching Symbolics CD-ROM dump layout */
+    {
+        FILE *f = fopen(cue_path, "wb");
+        assert(f != NULL);
+        fprintf(f, "FILE \"test_cdrom_raw.bin\" BINARY\r\n");
+        fprintf(f, "  TRACK 01 MODE1/2352\r\n");
+        fprintf(f, "    INDEX 01 00:00:00\r\n");
+        fclose(f);
+    }
+
+    MerlinBoard board;
+    merlin_init(&board, true);
+    IvoryWord *io_sram = (IvoryWord *)calloc(MERLIN_IO_SRAM_WORDS, sizeof(IvoryWord));
+    assert(io_sram != NULL);
+    board.io_sram = io_sram;
+    assert(scsi_wd33c93_attach_cdrom(&board.scsi, 4U, cue_path) == IVORY_OK);
+    assert(board.scsi.targets[4].kind == SCSI_DEV_CDROM);
+    assert(board.scsi.targets[4].block_size == 2048U);
+    assert(board.scsi.targets[4].backing_stride == 2352U);
+    assert(board.scsi.targets[4].backing_data_offset == 16U);
+    assert(board.scsi.targets[4].backing_start_lba == 0U);
+    assert(board.scsi.targets[4].size_bytes == 20U * 2048U);
+
+    /* READ_CAPACITY -> last_lba=19, blk_sz=2048 */
+    wd_write_reg(&board, 0x15U, 0x44U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, 8U);
+    wd_write_reg(&board, 0x03U, 0x25U);
+    for (uint8_t r = 0x04U; r <= 0x0CU; r++) {
+        wd_write_reg(&board, r, 0U);
+    }
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    uint8_t cap[8];
+    for (int i = 0; i < 8; i++) {
+        cap[i] = wd_read_reg(&board, 0x19U);
+    }
+    uint32_t last_lba = ((uint32_t)cap[0] << 24) | ((uint32_t)cap[1] << 16) |
+                        ((uint32_t)cap[2] << 8) | (uint32_t)cap[3];
+    uint32_t blk_sz = ((uint32_t)cap[4] << 24) | ((uint32_t)cap[5] << 16) |
+                      ((uint32_t)cap[6] << 8) | (uint32_t)cap[7];
+    assert(last_lba == 19U);
+    assert(blk_sz == 2048U);
+
+    /* READ_10 DMA: 2 sectors starting at LBA 16 -> verify exact 2048B user data */
+    assert(merlin_io_write(&board, MERLIN_SCSI_START_WRAP_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x3CU)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_DMA_COUNTER_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x200U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x37U)) == IVORY_OK);
+    wd_write_reg(&board, 0x15U, 0x44U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, (4096U >> 8) & 0xFFU);
+    wd_write_reg(&board, 0x14U, 4096U & 0xFFU);
+    wd_write_reg(&board, 0x03U, 0x28U); /* READ_10 */
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 0U);
+    wd_write_reg(&board, 0x08U, 16U);   /* LBA 16 */
+    wd_write_reg(&board, 0x09U, 0U);
+    wd_write_reg(&board, 0x0AU, 0U);
+    wd_write_reg(&board, 0x0BU, 2U);    /* 2 sectors = 4096B */
+    wd_write_reg(&board, 0x0CU, 0U);
+    wd_write_reg(&board, 0x18U, 0x09U);
+    assert(board.scsi.dma_pending == true);
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    for (uint32_t sec = 0U; sec < 2U; sec++) {
+        for (uint32_t widx = 0U; widx < (2048U / 4U); widx++) {
+            uint32_t word = io_sram[0x4200U + sec * 512U + widx].q.pointer;
+            uint32_t base = widx * 4U;
+            uint32_t s = 16U + sec;
+            uint32_t exp = ((uint32_t)((s * 37U + base + 0U) & 0xFFU)) |
+                           ((uint32_t)((s * 37U + base + 1U) & 0xFFU) << 8) |
+                           ((uint32_t)((s * 37U + base + 2U) & 0xFFU) << 16) |
+                           ((uint32_t)((s * 37U + base + 3U) & 0xFFU) << 24);
+            assert(word == exp);
+        }
+    }
+
+    /* 2. CUE with non-zero INDEX 01 pregap (LBA 2) and Track 02 AUDIO boundary (LBA 12) */
+    {
+        FILE *f = fopen(cue2_path, "wb");
+        assert(f != NULL);
+        fprintf(f, "FILE \"test_cdrom_raw.bin\" BINARY\n");
+        fprintf(f, "  TRACK 01 MODE1/2352\n");
+        fprintf(f, "    INDEX 00 00:00:00\n");
+        fprintf(f, "    INDEX 01 00:00:02\n");
+        fprintf(f, "  TRACK 02 AUDIO\n");
+        fprintf(f, "    INDEX 00 00:00:12\n");
+        fclose(f);
+    }
+    assert(scsi_wd33c93_attach_cdrom(&board.scsi, 4U, cue2_path) == IVORY_OK);
+    assert(board.scsi.targets[4].backing_start_lba == 2U);
+    assert(board.scsi.targets[4].size_bytes == 10U * 2048U);
+
+    /* READ_10 logical LBA 0 -> must return raw sector 2 user data */
+    assert(merlin_io_write(&board, MERLIN_SCSI_START_WRAP_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x3CU)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_DMA_COUNTER_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x200U)) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_SCSI_CTRL_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x37U)) == IVORY_OK);
+    wd_write_reg(&board, 0x15U, 0x44U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, (2048U >> 8) & 0xFFU);
+    wd_write_reg(&board, 0x14U, 2048U & 0xFFU);
+    wd_write_reg(&board, 0x03U, 0x28U);
+    for (uint8_t r = 0x04U; r <= 0x0CU; r++) {
+        wd_write_reg(&board, r, 0U);
+    }
+    wd_write_reg(&board, 0x0BU, 1U);
+    wd_write_reg(&board, 0x18U, 0x09U);
+    assert(board.scsi.dma_pending == true);
+    scsi_wd33c93_service_dma(&board.scsi, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    {
+        uint32_t word0 = io_sram[0x4200U].q.pointer;
+        uint32_t exp0 = ((uint32_t)((2U * 37U + 0U) & 0xFFU)) |
+                        ((uint32_t)((2U * 37U + 1U) & 0xFFU) << 8) |
+                        ((uint32_t)((2U * 37U + 2U) & 0xFFU) << 16) |
+                        ((uint32_t)((2U * 37U + 3U) & 0xFFU) << 24);
+        assert(word0 == exp0);
+    }
+
+    /* 3. Direct raw 2352-byte .bin auto-detection without .cue */
+    assert(scsi_wd33c93_attach_cdrom(&board.scsi, 4U, bin_path) == IVORY_OK);
+    assert(board.scsi.targets[4].backing_stride == 2352U);
+    assert(board.scsi.targets[4].backing_data_offset == 16U);
+    assert(board.scsi.targets[4].backing_start_lba == 0U);
+    assert(board.scsi.targets[4].size_bytes == 20U * 2048U);
+
+    /* 4. Error handling: missing .bin and audio-only .cue */
+    {
+        FILE *f = fopen(bad_cue_path, "wb");
+        assert(f != NULL);
+        fprintf(f, "FILE \"nonexistent_disc.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n");
+        fclose(f);
+    }
+    assert(scsi_wd33c93_attach_cdrom(&board.scsi, 4U, bad_cue_path) == IVORY_ERR_IO);
+
+    {
+        FILE *f = fopen(bad_cue_path, "wb");
+        assert(f != NULL);
+        fprintf(f, "FILE \"test_cdrom_raw.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n");
+        fclose(f);
+    }
+    assert(scsi_wd33c93_attach_cdrom(&board.scsi, 4U, bad_cue_path) == IVORY_ERR_IO);
+
+    scsi_wd33c93_detach_all(&board.scsi);
+    free(io_sram);
+    remove(bin_path);
+    remove(cue_path);
+    remove(cue2_path);
+    remove(bad_cue_path);
+    printf("PASS: test_scsi_cdrom_cue_bin\n");
+}
+
 int main(void) {
     test_nvram_and_tod();
     test_timers_and_irq_aggregation();
@@ -2855,6 +3050,7 @@ int main(void) {
     test_scsi_lun_filtering_multidisk_and_detach();
     test_scsi_multichunk_dma();
     test_merlin_identity();
+    test_scsi_cdrom_cue_bin();
     printf("ALL MERLIN TESTS PASSED\n");
     return 0;
 }

@@ -178,11 +178,11 @@ static const SDL_DialogFileFilter k_nvram_filters[2] = {
     { "All Files", "*" }
 };
 static const SDL_DialogFileFilter k_disk_filters[2] = {
-    { "Disk / CD / Tape (*.raw, *.vhd, *.img, *.dsk, *.hda, *.iso, *.tap)", "raw;vhd;img;dsk;hda;iso;tap;tpc" },
+    { "Disk / CD / Tape (*.raw, *.vhd, *.img, *.dsk, *.hda, *.iso, *.cue, *.tap)", "raw;vhd;img;dsk;hda;iso;cue;tap;tpc" },
     { "All Files", "*" }
 };
 static const SDL_DialogFileFilter k_cd_filters[2] = {
-    { "CD-ROM Image (*.iso, *.img)", "iso;img" },
+    { "CD-ROM Image (*.iso, *.cue, *.bin, *.img)", "iso;cue;bin;img" },
     { "All Files", "*" }
 };
 static const SDL_DialogFileFilter k_tape_filters[2] = {
@@ -433,7 +433,7 @@ static bool str_ends_with_ci(const char *s, const char *suffix) {
 }
 
 static ScsiDeviceKind infer_scsi_kind_for_path(uint8_t tid, const char *path) {
-    if (str_ends_with_ci(path, ".iso")) {
+    if (str_ends_with_ci(path, ".iso") || str_ends_with_ci(path, ".cue")) {
         return SCSI_DEV_CDROM;
     }
     if (str_ends_with_ci(path, ".tap") || str_ends_with_ci(path, ".tpc")) {
