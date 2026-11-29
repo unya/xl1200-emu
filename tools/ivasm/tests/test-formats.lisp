@@ -62,7 +62,7 @@
                 (section :vma #xF8001100 :name :overlay-0
                   (entry-rest-not-accepted 2 2)
                   (no-op)
-                  (return-single (imm 0))))"))
+                  (ret-fixnum 0)))"))
     (multiple-value-bind (mod octets) (assemble-string src)
       (declare (ignore mod))
       (assert-equal "IFEP overlayH" (octets-to-ascii octets 0 13) "FLOD magic")
@@ -78,7 +78,7 @@
                 (section :vma 0 :name :test-fn
                   (entry-rest-not-accepted 2 2)
                   (push (imm 7))
-                  (return-single (sp-pop))))"))
+                  (return-single :tos)))"))
     (multiple-value-bind (mod octets) (assemble-string src)
       (assert-equal #xF013 (u16-le-ref octets 0) "IBIN header")
       (assert-equal 5 (u16-le-ref octets 2) "IBIN version 5")

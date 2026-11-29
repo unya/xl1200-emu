@@ -1,7 +1,8 @@
-# C emulator build artifacts
+# C emulator & PROM build artifacts
 emu/build/
 emu/build-*/
 emu/disks/
+prom/build/
 /dist/
 /_site/
 /site/public/

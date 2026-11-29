@@ -56,6 +56,12 @@ IvoryStatus fep_tools_create_blank(const char *path, uint64_t size_mb, char *err
 IvoryStatus fep_tools_create_tape(const char *path, char *err, size_t err_cap);
 IvoryStatus fep_tools_convert_macivory(const char *src_path, const char *dst_path,
                                        char *err, size_t err_cap);
+IvoryStatus fep_tools_inject_file(const char *disk_path, const char *host_file_path,
+                                  const char *fep_name, const char *fep_type, uint32_t version,
+                                  char *err, size_t err_cap);
+IvoryStatus fep_tools_extract_file(const char *disk_path, const char *fep_name,
+                                   const char *fep_type_or_null, uint32_t version_or_zero,
+                                   const char *out_host_path, char *err, size_t err_cap);
 
 #ifdef __cplusplus
 }

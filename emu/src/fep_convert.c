@@ -1130,6 +1130,535 @@ int fep_inspect_image(const char *path) {
     return 1;
 }
 
+static int ascii_strcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = toupper((unsigned char)*a);
+        int cb = toupper((unsigned char)*b);
+        if (ca != cb) {
+            return ca - cb;
+        }
+        a++;
+        b++;
+    }
+    return toupper((unsigned char)*a) - toupper((unsigned char)*b);
+}
+
+static void uppercase_copy(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0U) {
+        return;
+    }
+    size_t i = 0U;
+    if (src) {
+        for (; src[i] != '\0' && i + 1U < cap; i++) {
+            dst[i] = (char)toupper((unsigned char)src[i]);
+        }
+    }
+    dst[i] = '\0';
+}
+
+static bool fep_read_block_le(FILE *fp, uint32_t dpn, uint8_t blk[FEP_PAGE_BYTES]) {
+    uint64_t off = (uint64_t)dpn * (uint64_t)FEP_PAGE_BYTES;
+    if (emu_fseek64(fp, off, SEEK_SET) != 0) {
+        return false;
+    }
+    return fread(blk, 1U, FEP_PAGE_BYTES, fp) == FEP_PAGE_BYTES;
+}
+
+/* Locate a named file's FEPF header DPN inside XL1200 FEPFS ROOT-DIRECTORY. */
+static bool fep_find_file_hdr_dpn(FILE *fp, uint32_t total_pages, uint32_t root_hdr_dpn,
+                                  const char *want_name, const char *want_type,
+                                  uint32_t want_ver, uint32_t *out_hdr_dpn) {
+    uint8_t root_blk[FEP_PAGE_BYTES];
+    if (!fep_read_block_le(fp, root_hdr_dpn, root_blk) || memcmp(root_blk, "FEPF", 4U) != 0) {
+        return false;
+    }
+
+    uint32_t dir_exts = read_le32(root_blk + 50U * 4U);
+    uint32_t max_fepp = (FEP_PAGE_WORDS - 51U) / 2U;
+    if (dir_exts > max_fepp) {
+        dir_exts = max_fepp;
+    }
+
+    bool found = false;
+    uint32_t best_ver = 0U;
+    uint32_t best_dpn = 0U;
+    uint8_t fepd_blk[FEP_PAGE_BYTES];
+
+    for (uint32_t k = 0U; k < dir_exts; k++) {
+        uint32_t w0 = read_le32(root_blk + (51U + k * 2U) * 4U);
+        bool indirect = ((w0 >> 24) & 1U) != 0U;
+        uint32_t np = w0 & UINT32_C(0x00FFFFFF);
+        uint32_t dpn0 = read_le32(root_blk + (52U + k * 2U) * 4U) & UINT32_C(0x0FFFFFFF);
+        if (indirect || np == 0U) {
+            continue;
+        }
+        for (uint32_t p = 0U; p < np; p++) {
+            uint32_t pg = dpn0 + p;
+            if (pg >= total_pages || !fep_read_block_le(fp, pg, fepd_blk) ||
+                memcmp(fepd_blk, "FEPD", 4U) != 0) {
+                continue;
+            }
+            uint32_t nent = read_le32(fepd_blk + 13U * 4U);
+            uint32_t max_e = (FEP_PAGE_BYTES - 56U) / 44U;
+            if (nent > max_e) {
+                nent = max_e;
+            }
+            for (uint32_t e = 0U; e < nent; e++) {
+                const uint8_t *raw = fepd_blk + 56U + (size_t)e * 44U;
+                char ename[36], etype[8];
+                copy_fep_str(ename, sizeof(ename), raw, 32U);
+                copy_fep_str(etype, sizeof(etype), raw + 32U, 4U);
+                uint32_t ever = read_le32(raw + 36U);
+                uint32_t edpn = read_le32(raw + 40U);
+                if (ascii_strcasecmp(ename, want_name) != 0) {
+                    continue;
+                }
+                if (want_type && want_type[0] != '\0' && ascii_strcasecmp(etype, want_type) != 0) {
+                    continue;
+                }
+                if (want_ver != 0U && ever != want_ver) {
+                    continue;
+                }
+                if (!found || ever >= best_ver) {
+                    found = true;
+                    best_ver = ever;
+                    best_dpn = edpn;
+                }
+            }
+        }
+    }
+
+    if (found && out_hdr_dpn) {
+        *out_hdr_dpn = best_dpn;
+    }
+    return found;
+}
+
+static bool fep_copy_extent_bytes(FILE *disk_fp, uint32_t total_pages,
+                                  uint32_t ext_w0, uint32_t ext_dpn,
+                                  FILE *out_fp, uint32_t *rem_bytes) {
+    bool indirect = ((ext_w0 >> 24) & 1U) != 0U;
+    uint32_t np = ext_w0 & UINT32_C(0x00FFFFFF);
+    uint8_t blk[FEP_PAGE_BYTES];
+
+    if (indirect) {
+        if (ext_dpn >= total_pages || !fep_read_block_le(disk_fp, ext_dpn, blk)) {
+            return false;
+        }
+        uint32_t sub_entries = read_le32(blk + 5U * 4U);
+        uint32_t max_sub = (FEP_PAGE_WORDS - 6U) / 2U;
+        if (sub_entries > max_sub) {
+            sub_entries = max_sub;
+        }
+        for (uint32_t i = 0U; i < sub_entries && *rem_bytes > 0U; i++) {
+            uint32_t sw0 = read_le32(blk + (6U + i * 2U) * 4U);
+            uint32_t sdpn = read_le32(blk + (7U + i * 2U) * 4U) & UINT32_C(0x0FFFFFFF);
+            if (!fep_copy_extent_bytes(disk_fp, total_pages, sw0, sdpn, out_fp, rem_bytes)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    for (uint32_t p = 0U; p < np && *rem_bytes > 0U; p++) {
+        uint32_t pg = ext_dpn + p;
+        if (pg >= total_pages || !fep_read_block_le(disk_fp, pg, blk)) {
+            return false;
+        }
+        uint32_t chunk = (*rem_bytes < FEP_PAGE_BYTES) ? *rem_bytes : FEP_PAGE_BYTES;
+        if (fwrite(blk, 1U, chunk, out_fp) != chunk) {
+            return false;
+        }
+        *rem_bytes -= chunk;
+    }
+    return true;
+}
+
+IvoryStatus fep_tools_extract_file(const char *disk_path, const char *fep_name,
+                                   const char *fep_type_or_null, uint32_t version_or_zero,
+                                   const char *out_host_path, char *err, size_t err_cap) {
+    clear_err(err, err_cap);
+    if (!disk_path || !fep_name || !out_host_path ||
+        disk_path[0] == '\0' || fep_name[0] == '\0' || out_host_path[0] == '\0') {
+        set_err(err, err_cap, "invalid --extract arguments");
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    FILE *fp = fopen(disk_path, "rb");
+    if (!fp) {
+        set_err(err, err_cap, "cannot open disk '%s': %s", disk_path, strerror(errno));
+        return IVORY_ERR_IO;
+    }
+
+    uint8_t labl[FEP_PAGE_BYTES];
+    if (!fep_read_block_le(fp, 0U, labl) || memcmp(labl, "LABL", 4U) != 0) {
+        set_err(err, err_cap, "'%s' is not an XL1200 little-endian FEPFS image", disk_path);
+        fclose(fp);
+        return IVORY_ERR_BAD_FORMAT;
+    }
+
+    uint32_t ncyl = read_le32(labl + 5U * 4U);
+    uint32_t nhd = read_le32(labl + 6U * 4U);
+    uint32_t nppt = read_le32(labl + 7U * 4U);
+    uint64_t total_pages64 = (uint64_t)ncyl * (uint64_t)nhd * (uint64_t)nppt;
+    uint32_t total_pages = (total_pages64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)total_pages64;
+    uint32_t root_hdr_dpn = read_le32(labl + 48U * 4U);
+
+    uint32_t hdr_dpn = 0U;
+    if (!fep_find_file_hdr_dpn(fp, total_pages, root_hdr_dpn, fep_name,
+                               fep_type_or_null, version_or_zero, &hdr_dpn)) {
+        set_err(err, err_cap, "file '%s' not found in FEPFS root directory of '%s'", fep_name, disk_path);
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
+
+    uint8_t fhdr[FEP_PAGE_BYTES];
+    if (!fep_read_block_le(fp, hdr_dpn, fhdr) || memcmp(fhdr, "FEPF", 4U) != 0) {
+        set_err(err, err_cap, "invalid FEPF header at dpn %u", hdr_dpn);
+        fclose(fp);
+        return IVORY_ERR_BAD_FORMAT;
+    }
+
+    uint32_t byte_len = read_le32(fhdr + 48U * 4U);
+    uint32_t nent = read_le32(fhdr + 50U * 4U);
+    uint32_t max_fepp = (FEP_PAGE_WORDS - 51U) / 2U;
+    if (nent > max_fepp) {
+        nent = max_fepp;
+    }
+
+    FILE *out = fopen(out_host_path, "wb");
+    if (!out) {
+        set_err(err, err_cap, "cannot create output '%s': %s", out_host_path, strerror(errno));
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
+
+    uint32_t rem = byte_len;
+    for (uint32_t i = 0U; i < nent && rem > 0U; i++) {
+        uint32_t w0 = read_le32(fhdr + (51U + i * 2U) * 4U);
+        uint32_t dpn = read_le32(fhdr + (52U + i * 2U) * 4U) & UINT32_C(0x0FFFFFFF);
+        if (!fep_copy_extent_bytes(fp, total_pages, w0, dpn, out, &rem)) {
+            set_err(err, err_cap, "failed extracting extent %u of '%s'", i, fep_name);
+            fclose(out);
+            fclose(fp);
+            return IVORY_ERR_IO;
+        }
+    }
+
+    fclose(out);
+    fclose(fp);
+    return IVORY_OK;
+}
+
+static bool fep_alloc_contiguous_pages(FILE *fp, uint32_t total_pages,
+                                       const uint8_t free_hdr[FEP_PAGE_BYTES],
+                                       uint32_t need_pages, uint32_t *out_start_dpn) {
+    uint32_t nent = read_le32(free_hdr + 50U * 4U);
+    if (nent == 0U || need_pages == 0U) {
+        return false;
+    }
+    uint32_t fp_npages = read_le32(free_hdr + 51U * 4U) & UINT32_C(0x00FFFFFF);
+    uint32_t fp_dpn = read_le32(free_hdr + 52U * 4U) & UINT32_C(0x0FFFFFFF);
+
+    /* Scan FREE-PAGES bitmap for a contiguous run of `need_pages` zero bits */
+    uint32_t run_start = 0U;
+    uint32_t run_len = 0U;
+    uint8_t blk[FEP_PAGE_BYTES];
+
+    for (uint32_t b = 0U; b < fp_npages; b++) {
+        if (!fep_read_block_le(fp, fp_dpn + b, blk)) {
+            return false;
+        }
+        uint32_t blk_base = b * FEP_BITS_PER_BLOCK;
+        for (uint32_t w = 0U; w < FEP_PAGE_WORDS; w++) {
+            uint32_t mask = read_le32(blk + (size_t)w * 4U);
+            if (mask == UINT32_MAX) {
+                run_len = 0U;
+                continue;
+            }
+            for (uint32_t bit = 0U; bit < 32U; bit++) {
+                uint32_t dpn = blk_base + w * 32U + bit;
+                if (dpn >= total_pages) {
+                    return false;
+                }
+                if ((mask & (UINT32_C(1) << bit)) == 0U) {
+                    if (run_len == 0U) {
+                        run_start = dpn;
+                    }
+                    run_len++;
+                    if (run_len == need_pages) {
+                        /* Mark [run_start, run_start + need_pages) allocated (=1) */
+                        uint32_t cur = run_start;
+                        uint32_t left = need_pages;
+                        while (left > 0U) {
+                            uint32_t tb = cur / FEP_BITS_PER_BLOCK;
+                            uint32_t boff = cur % FEP_BITS_PER_BLOCK;
+                            uint8_t wblk[FEP_PAGE_BYTES];
+                            if (!fep_read_block_le(fp, fp_dpn + tb, wblk)) {
+                                return false;
+                            }
+                            while (left > 0U && boff < FEP_BITS_PER_BLOCK) {
+                                uint32_t wi = boff / 32U;
+                                uint32_t bi = boff % 32U;
+                                uint32_t val = read_le32(wblk + (size_t)wi * 4U);
+                                val |= (UINT32_C(1) << bi);
+                                write_le32(wblk + (size_t)wi * 4U, val);
+                                boff++;
+                                cur++;
+                                left--;
+                            }
+                            if (!write_block_at(fp, fp_dpn + tb, wblk)) {
+                                return false;
+                            }
+                        }
+                        *out_start_dpn = run_start;
+                        return true;
+                    }
+                } else {
+                    run_len = 0U;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+IvoryStatus fep_tools_inject_file(const char *disk_path, const char *host_file_path,
+                                  const char *fep_name, const char *fep_type, uint32_t version,
+                                  char *err, size_t err_cap) {
+    clear_err(err, err_cap);
+    if (!disk_path || !host_file_path || !fep_name || !fep_type ||
+        disk_path[0] == '\0' || host_file_path[0] == '\0' ||
+        fep_name[0] == '\0' || fep_type[0] == '\0') {
+        set_err(err, err_cap, "invalid --inject arguments");
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    char up_name[36], up_type[8];
+    uppercase_copy(up_name, sizeof(up_name), fep_name);
+    uppercase_copy(up_type, sizeof(up_type), fep_type);
+    if (version == 0U) {
+        version = 1U;
+    }
+
+    /* Read host payload */
+    FILE *in = fopen(host_file_path, "rb");
+    if (!in) {
+        set_err(err, err_cap, "cannot open host file '%s': %s", host_file_path, strerror(errno));
+        return IVORY_ERR_IO;
+    }
+    if (emu_fseek64(in, 0U, SEEK_END) != 0) {
+        set_err(err, err_cap, "cannot seek '%s'", host_file_path);
+        fclose(in);
+        return IVORY_ERR_IO;
+    }
+    int64_t hsz = emu_ftell64(in);
+    if (hsz < 0 || (uint64_t)hsz > UINT32_C(0x10000000)) {
+        set_err(err, err_cap, "host file '%s' has unsupported size", host_file_path);
+        fclose(in);
+        return IVORY_ERR_INVALID_ARG;
+    }
+    uint32_t byte_len = (uint32_t)hsz;
+    uint32_t data_pages = (byte_len == 0U) ? 1U : ((byte_len + FEP_PAGE_BYTES - 1U) / FEP_PAGE_BYTES);
+    uint8_t *payload = (uint8_t *)calloc((size_t)data_pages, FEP_PAGE_BYTES);
+    if (!payload) {
+        set_err(err, err_cap, "out of memory allocating %u bytes", data_pages * FEP_PAGE_BYTES);
+        fclose(in);
+        return IVORY_ERR_OOM;
+    }
+    if (byte_len > 0U) {
+        if (emu_fseek64(in, 0U, SEEK_SET) != 0 || fread(payload, 1U, byte_len, in) != byte_len) {
+            set_err(err, err_cap, "failed reading host file '%s'", host_file_path);
+            free(payload);
+            fclose(in);
+            return IVORY_ERR_IO;
+        }
+    }
+    fclose(in);
+
+    FILE *fp = fopen(disk_path, "r+b");
+    if (!fp) {
+        set_err(err, err_cap, "cannot open disk '%s' read/write: %s", disk_path, strerror(errno));
+        free(payload);
+        return IVORY_ERR_IO;
+    }
+
+    uint8_t labl[FEP_PAGE_BYTES];
+    if (!fep_read_block_le(fp, 0U, labl) || memcmp(labl, "LABL", 4U) != 0) {
+        set_err(err, err_cap, "'%s' is not an XL1200 little-endian FEPFS image", disk_path);
+        fclose(fp);
+        free(payload);
+        return IVORY_ERR_BAD_FORMAT;
+    }
+
+    uint32_t ncyl = read_le32(labl + 5U * 4U);
+    uint32_t nhd = read_le32(labl + 6U * 4U);
+    uint32_t nppt = read_le32(labl + 7U * 4U);
+    uint64_t total_pages64 = (uint64_t)ncyl * (uint64_t)nhd * (uint64_t)nppt;
+    uint32_t total_pages = (total_pages64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)total_pages64;
+    uint32_t root_hdr_dpn = read_le32(labl + 48U * 4U);
+
+    uint32_t free_hdr_dpn = 0U;
+    if (!fep_find_file_hdr_dpn(fp, total_pages, root_hdr_dpn, "FREE-PAGES", "FEP", 0U, &free_hdr_dpn)) {
+        set_err(err, err_cap, "FREE-PAGES.FEP not found in '%s'", disk_path);
+        fclose(fp);
+        free(payload);
+        return IVORY_ERR_BAD_FORMAT;
+    }
+
+    uint8_t free_hdr[FEP_PAGE_BYTES];
+    if (!fep_read_block_le(fp, free_hdr_dpn, free_hdr) || memcmp(free_hdr, "FEPF", 4U) != 0) {
+        set_err(err, err_cap, "invalid FREE-PAGES header in '%s'", disk_path);
+        fclose(fp);
+        free(payload);
+        return IVORY_ERR_BAD_FORMAT;
+    }
+
+    /* Allocate 1 FEPF header page + data_pages contiguous payload pages */
+    uint32_t alloc_dpn = 0U;
+    if (!fep_alloc_contiguous_pages(fp, total_pages, free_hdr, 1U + data_pages, &alloc_dpn)) {
+        set_err(err, err_cap, "not enough contiguous free space (%u pages) in '%s'",
+                1U + data_pages, disk_path);
+        fclose(fp);
+        free(payload);
+        return IVORY_ERR_IO;
+    }
+    uint32_t file_hdr_dpn = alloc_dpn;
+    uint32_t file_data_dpn = alloc_dpn + 1U;
+
+    /* Write payload data pages */
+    for (uint32_t p = 0U; p < data_pages; p++) {
+        if (!write_block_at(fp, file_data_dpn + p, payload + (size_t)p * FEP_PAGE_BYTES)) {
+            set_err(err, err_cap, "failed writing data page %u to '%s'", file_data_dpn + p, disk_path);
+            fclose(fp);
+            free(payload);
+            return IVORY_ERR_IO;
+        }
+    }
+    free(payload);
+
+    /* Write FEPF file header */
+    uint32_t now_ut = fep_universal_time();
+    uint8_t fhdr[FEP_PAGE_BYTES];
+    build_fepf_header(fhdr, up_name, up_type, "Injected by ivory-fep-convert",
+                      100U, now_ut, true, file_data_dpn, data_pages, false);
+    write_le32(fhdr + 5U * 4U, root_hdr_dpn); /* owning_directory */
+    write_le32(fhdr + 6U * 4U, version);      /* version */
+    write_le32(fhdr + 48U * 4U, byte_len);    /* exact byte_length */
+    write_le32(fhdr + 49U * 4U, 0U);          /* normal writable file */
+    if (!write_block_at(fp, file_hdr_dpn, fhdr)) {
+        set_err(err, err_cap, "failed writing FEPF header at dpn %u", file_hdr_dpn);
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
+
+    /* Insert entry into ROOT-DIRECTORY (update existing matching entry or append to free FEPD slot) */
+    uint8_t root_blk[FEP_PAGE_BYTES];
+    if (!fep_read_block_le(fp, root_hdr_dpn, root_blk) || memcmp(root_blk, "FEPF", 4U) != 0) {
+        set_err(err, err_cap, "invalid ROOT-DIRECTORY header in '%s'", disk_path);
+        fclose(fp);
+        return IVORY_ERR_BAD_FORMAT;
+    }
+
+    uint32_t dir_exts = read_le32(root_blk + 50U * 4U);
+    uint32_t max_fepp = (FEP_PAGE_WORDS - 51U) / 2U;
+    if (dir_exts > max_fepp) {
+        dir_exts = max_fepp;
+    }
+    uint32_t max_e = (FEP_PAGE_BYTES - 56U) / 44U;
+    bool inserted = false;
+    uint32_t fepd_page_count = 0U;
+
+    for (uint32_t k = 0U; k < dir_exts && !inserted; k++) {
+        uint32_t w0 = read_le32(root_blk + (51U + k * 2U) * 4U);
+        bool indirect = ((w0 >> 24) & 1U) != 0U;
+        uint32_t np = w0 & UINT32_C(0x00FFFFFF);
+        uint32_t dpn0 = read_le32(root_blk + (52U + k * 2U) * 4U) & UINT32_C(0x0FFFFFFF);
+        if (indirect || np == 0U) {
+            continue;
+        }
+        for (uint32_t p = 0U; p < np && !inserted; p++) {
+            uint32_t pg = dpn0 + p;
+            uint8_t fepd[FEP_PAGE_BYTES];
+            if (pg >= total_pages || !fep_read_block_le(fp, pg, fepd) ||
+                memcmp(fepd, "FEPD", 4U) != 0) {
+                continue;
+            }
+            fepd_page_count++;
+            uint32_t nent = read_le32(fepd + 13U * 4U);
+            /* Replace if exact (name, type, version) already exists */
+            for (uint32_t e = 0U; e < nent && e < max_e; e++) {
+                uint8_t *raw = fepd + 56U + (size_t)e * 44U;
+                char ename[36], etype[8];
+                copy_fep_str(ename, sizeof(ename), raw, 32U);
+                copy_fep_str(etype, sizeof(etype), raw + 32U, 4U);
+                uint32_t ever = read_le32(raw + 36U);
+                if (ascii_strcasecmp(ename, up_name) == 0 &&
+                    ascii_strcasecmp(etype, up_type) == 0 &&
+                    ever == version) {
+                    write_fepd_entry(fepd, e, up_name, up_type, version, file_hdr_dpn);
+                    write_le32(fepd + 3U * 4U, now_ut);
+                    if (!write_block_at(fp, pg, fepd)) {
+                        set_err(err, err_cap, "failed updating FEPD block %u", pg);
+                        fclose(fp);
+                        return IVORY_ERR_IO;
+                    }
+                    inserted = true;
+                    break;
+                }
+            }
+            if (!inserted && nent < max_e) {
+                write_fepd_entry(fepd, nent, up_name, up_type, version, file_hdr_dpn);
+                write_le32(fepd + 13U * 4U, nent + 1U);
+                write_le32(fepd + 3U * 4U, now_ut);
+                if (!write_block_at(fp, pg, fepd)) {
+                    set_err(err, err_cap, "failed writing FEPD block %u", pg);
+                    fclose(fp);
+                    return IVORY_ERR_IO;
+                }
+                inserted = true;
+            }
+        }
+    }
+
+    if (!inserted) {
+        /* Allocate a new FEPD block and append an extent to ROOT-DIRECTORY */
+        uint32_t new_fepd_dpn = 0U;
+        if (dir_exts >= max_fepp ||
+            !fep_alloc_contiguous_pages(fp, total_pages, free_hdr, 1U, &new_fepd_dpn)) {
+            set_err(err, err_cap, "ROOT-DIRECTORY full and cannot allocate new FEPD page");
+            fclose(fp);
+            return IVORY_ERR_IO;
+        }
+        uint8_t fepd[FEP_PAGE_BYTES];
+        memset(fepd, 0, sizeof(fepd));
+        memcpy(fepd + 0U * 4U, "FEPD", 4U);
+        write_le32(fepd + 1U * 4U, 1U);
+        write_le32(fepd + 2U * 4U, 1U);
+        write_le32(fepd + 3U * 4U, now_ut);
+        write_le32(fepd + 5U * 4U, fepd_page_count);
+        write_le32(fepd + 13U * 4U, 1U);
+        write_fepd_entry(fepd, 0U, up_name, up_type, version, file_hdr_dpn);
+        if (!write_block_at(fp, new_fepd_dpn, fepd)) {
+            set_err(err, err_cap, "failed writing new FEPD block %u", new_fepd_dpn);
+            fclose(fp);
+            return IVORY_ERR_IO;
+        }
+        write_le32(root_blk + (51U + dir_exts * 2U) * 4U, 1U);
+        write_le32(root_blk + (52U + dir_exts * 2U) * 4U, new_fepd_dpn);
+        write_le32(root_blk + 50U * 4U, dir_exts + 1U);
+        write_le32(root_blk + 48U * 4U, read_le32(root_blk + 48U * 4U) + FEP_PAGE_BYTES);
+        if (!write_block_at(fp, root_hdr_dpn, root_blk)) {
+            set_err(err, err_cap, "failed updating ROOT-DIRECTORY header %u", root_hdr_dpn);
+            fclose(fp);
+            return IVORY_ERR_IO;
+        }
+    }
+
+    fclose(fp);
+    return IVORY_OK;
+}
+
 #ifndef FEP_CONVERT_NO_MAIN
 static void print_usage(const char *prog) {
     fprintf(stderr,
@@ -1138,8 +1667,10 @@ static void print_usage(const char *prog) {
             "  %s --create-blank <output_blank.raw> --size-mb <N>\n"
             "  %s --create-fepfs <output_fepfs.raw> --size-mb <N>\n"
             "  %s --create-tape <output.tap>\n"
-            "  %s --info <image_path>\n",
-            prog, prog, prog, prog, prog);
+            "  %s --info <image_path>\n"
+            "  %s --inject <disk.raw> <host_file> <fep_name> <fep_type> [version]\n"
+            "  %s --extract <disk.raw> <fep_name> <out_host_file> [fep_type] [version]\n",
+            prog, prog, prog, prog, prog, prog, prog);
 }
 
 static bool parse_u64_strict(const char *s, uint64_t *out) {
@@ -1166,6 +1697,37 @@ int main(int argc, char **argv) {
     }
     if (argc == 3 && strcmp(argv[1], "--info") == 0) {
         return fep_inspect_image(argv[2]);
+    }
+    if ((argc == 6 || argc == 7) && strcmp(argv[1], "--inject") == 0) {
+        uint64_t ver = 1U;
+        if (argc == 7 && !parse_u64_strict(argv[6], &ver)) {
+            fprintf(stderr, "error: invalid version '%s'\n", argv[6]);
+            return 1;
+        }
+        char err[512];
+        if (fep_tools_inject_file(argv[2], argv[3], argv[4], argv[5], (uint32_t)ver,
+                                  err, sizeof(err)) != IVORY_OK) {
+            fprintf(stderr, "error: %s\n", err);
+            return 1;
+        }
+        printf("Injected '%s' -> %s:%s.%s.%u\n", argv[3], argv[2], argv[4], argv[5], (unsigned)ver);
+        return 0;
+    }
+    if ((argc >= 5 && argc <= 7) && strcmp(argv[1], "--extract") == 0) {
+        const char *ftype = (argc >= 6) ? argv[5] : NULL;
+        uint64_t ver = 0U;
+        if (argc == 7 && !parse_u64_strict(argv[6], &ver)) {
+            fprintf(stderr, "error: invalid version '%s'\n", argv[6]);
+            return 1;
+        }
+        char err[512];
+        if (fep_tools_extract_file(argv[2], argv[3], ftype, (uint32_t)ver, argv[4],
+                                   err, sizeof(err)) != IVORY_OK) {
+            fprintf(stderr, "error: %s\n", err);
+            return 1;
+        }
+        printf("Extracted %s:%s -> '%s'\n", argv[2], argv[3], argv[4]);
+        return 0;
     }
     if (argc == 5 && strcmp(argv[1], "--create-blank") == 0 && strcmp(argv[3], "--size-mb") == 0) {
         uint64_t size_mb = 0U;

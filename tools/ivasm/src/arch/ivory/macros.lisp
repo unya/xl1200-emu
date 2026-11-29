@@ -11,10 +11,23 @@
 
 (defmethod arch-expand-macro ((arch ivory-rev4-architecture) form env)
   (if (and (consp form) (symbolp (car form)))
-      (let ((fn (gethash (sym-upcase (car form)) *ivory-macros*)))
-        (if fn
-            (values (funcall fn (cdr form) env) t)
-            (values (list form) nil)))
+      (let* ((head (sym-upcase (car form)))
+             (fn (gethash head *ivory-macros*)))
+        (cond
+          (fn (values (funcall fn (cdr form) env) t))
+          ((string= head "WORD")
+           (let ((data (getf (cdr form) :data)))
+             (if (and (symbolp data) (gethash (sym-upcase data) env))
+                 (let ((copy (copy-list (cdr form))))
+                   (setf (getf copy :data) (gethash (sym-upcase data) env))
+                   (values (list (cons (car form) copy)) t))
+                 (values (list form) nil))))
+          ((call-starter-dtp head)
+           (let ((tgt (second form)))
+             (if (and (symbolp tgt) (gethash (sym-upcase tgt) env))
+                 (values (list (list* (car form) (gethash (sym-upcase tgt) env) (cddr form))) t)
+                 (values (list form) nil))))
+          (t (values (list form) nil))))
       (values (list form) nil)))
 
 ;;; (defconst name value) — bind compile-time integer constant in macro env
@@ -83,11 +96,7 @@
         (push-fixnum ,val)
         (memory-write (sp-pop))))))
 
-;;; (pma-write-tos addr) — pops TOS value into PMA (expects value on stack; saves/reorders via lp/stack)
-;;; Actually Ivory MEMORY-WRITE pops address from TOS and takes data from operand!
-;;; Wait: verify isa_sys.c OP_MEMORY_WRITE operand order before using in Boot PROM!
-;;; In Ivory: MEMORY-WRITE <opnd>: pops ADDRESS from TOS, writes <opnd> (so with (sp-pop),
-;;; first pop is data or address? We'll verify isa_sys.c exact order in Track C!).
+;;; (merlin-led code) — write hex LED diagnostic code to Merlin-II LED register (#x0A000000)
 (register-ivory-macro "MERLIN-LED"
   (lambda (args env)
     (let ((code (resolve-const (first args) env)))
@@ -112,3 +121,71 @@
       `((call-compiled-even ,target)
         ,@arg-forms
         (finish-call-n :value ,(length arg-forms))))))
+
+;;; (defstring label "ascii") — emits aligned NUL-terminated packed LE 4-char/word fixnum table
+(register-ivory-macro "DEFSTRING"
+  (lambda (args env)
+    (declare (ignore env))
+    (destructuring-bind (label text) args
+      (let* ((bytes (concatenate 'list (loop for c across text collect (logand (char-code c) #xFF)) '(0)))
+             (out (list (list :label label) '(:align-word))))
+        (loop for tail on bytes by #'cddddr
+              do (let ((b0 (or (first tail) 0))
+                       (b1 (or (second tail) 0))
+                       (b2 (or (third tail) 0))
+                       (b3 (or (fourth tail) 0)))
+                   (push `(word :cdr :next :dtp :fixnum
+                                :data ,(logior b0 (ash b1 8) (ash b2 16) (ash b3 24)))
+                         out)))
+        (nreverse out)))))
+
+;;; (def-ivory-string label "ascii") — emits authentic Ivory 8-bit DTP-STRING object:
+;;;   word 0: DTP-HEADER-I short 8-bit character array header (#x50000000 | len)
+;;;   word 1..N: packed LE 4-char/word DTP-FIXNUM payload words
+(register-ivory-macro "DEF-IVORY-STRING"
+  (lambda (args env)
+    (declare (ignore env))
+    (destructuring-bind (label text) args
+      (let* ((len (length text))
+             (bytes (loop for c across text collect (logand (char-code c) #xFF)))
+             (out (list `(word :cdr :nil :dtp :header-i :data ,(logior #x50000000 (logand len #x7FFF)))
+                        (list :label label)
+                        '(:align-word))))
+        (loop for tail on bytes by #'cddddr
+              do (let ((b0 (or (first tail) 0))
+                       (b1 (or (second tail) 0))
+                       (b2 (or (third tail) 0))
+                       (b3 (or (fourth tail) 0)))
+                   (push `(word :cdr :nil :dtp :fixnum
+                                :data ,(logior b0 (ash b1 8) (ash b2 16) (ash b3 24)))
+                         out)))
+        (nreverse out)))))
+
+;;; (ret-tos) / (ret-fixnum n) — return TOS or fixnum constant via OP_RETURN_SINGLE :tos (#o1000)
+(register-ivory-macro "RET-TOS"
+  (lambda (args env)
+    (declare (ignore args env))
+    '((return-single :tos))))
+
+(register-ivory-macro "RET-FIXNUM"
+  (lambda (args env)
+    (let ((val (resolve-const (first args) env)))
+      `((push-fixnum ,val)
+        (return-single :tos)))))
+
+;;; (gvar-get addr) — raw-read global Zone 31 variable at constant ADDR onto TOS
+(register-ivory-macro "GVAR-GET"
+  (lambda (args env)
+    (let ((addr (resolve-const (first args) env)))
+      `((push-locative ,addr)
+        (memory-read (imm #x2C0))))))
+
+;;; (gvar-set addr) — pop TOS and raw-write into global Zone 31 variable at constant ADDR
+;;; Uses local scratch slot (or pushes addr below TOS via explicit value form)
+(register-ivory-macro "GVAR-STORE"
+  (lambda (args env)
+    (destructuring-bind (addr &rest val-forms) args
+      (let ((a (resolve-const addr env)))
+        `((push-locative ,a)
+          ,@val-forms
+          (memory-write (sp-pop)))))))

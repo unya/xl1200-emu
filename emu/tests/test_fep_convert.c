@@ -478,6 +478,61 @@ static void test_error_cases(void) {
     printf("PASS: test_error_cases\n");
 }
 
+static void test_inject_and_extract_roundtrip(void) {
+    char disk_path[640];
+    char in_file[640];
+    char out_file[640];
+    make_temp_path(disk_path, sizeof(disk_path), "inject_disk.raw");
+    make_temp_path(in_file, sizeof(in_file), "inject_in.flod");
+    make_temp_path(out_file, sizeof(out_file), "inject_out.flod");
+
+    char err[256] = "";
+    assert(fep_tools_create_fepfs(disk_path, 4U, err, sizeof(err)) == IVORY_OK);
+
+    /* Multi-page payload (3000 bytes -> spans 3 x 1280B pages) */
+    uint8_t payload[3000];
+    for (size_t i = 0U; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)((i * 37U + 13U) & 0xFFU);
+    }
+    FILE *fp = fopen(in_file, "wb");
+    assert(fp != NULL);
+    assert(fwrite(payload, 1U, sizeof(payload), fp) == sizeof(payload));
+    assert(fclose(fp) == 0);
+
+    assert(fep_tools_inject_file(disk_path, in_file, "CUSTOM-DIAG", "FLOD", 1U,
+                                 err, sizeof(err)) == IVORY_OK);
+
+    FepImageInfo info;
+    assert(fep_tools_probe(disk_path, &info, err, sizeof(err)) == IVORY_OK);
+    bool found = false;
+    for (size_t i = 0U; i < info.num_entries; i++) {
+        if (strcmp(info.entries[i].name, "CUSTOM-DIAG") == 0 &&
+            strcmp(info.entries[i].type, "FLOD") == 0) {
+            assert(info.entries[i].version == 1U);
+            assert(info.entries[i].byte_length == sizeof(payload));
+            assert(info.entries[i].page_count == 3U);
+            found = true;
+        }
+    }
+    assert(found);
+
+    assert(fep_tools_extract_file(disk_path, "custom-diag", "flod", 1U, out_file,
+                                  err, sizeof(err)) == IVORY_OK);
+
+    uint8_t got[3000];
+    fp = fopen(out_file, "rb");
+    assert(fp != NULL);
+    assert(fread(got, 1U, sizeof(got), fp) == sizeof(got));
+    assert(fgetc(fp) == EOF);
+    assert(fclose(fp) == 0);
+    assert(memcmp(payload, got, sizeof(payload)) == 0);
+
+    (void)remove(disk_path);
+    (void)remove(in_file);
+    (void)remove(out_file);
+    printf("PASS: test_inject_and_extract_roundtrip\n");
+}
+
 int main(void) {
     test_macivory_conversion();
     test_create_blank_disk();
@@ -485,6 +540,7 @@ int main(void) {
     test_create_blank_tape_and_info();
     test_8gb_sparse_fepfs_and_info();
     test_fep_tools_api();
+    test_inject_and_extract_roundtrip();
     test_error_cases();
     printf("ALL FEP CONVERT TESTS PASSED\n");
     return 0;

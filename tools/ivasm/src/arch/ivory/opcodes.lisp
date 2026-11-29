@@ -88,7 +88,7 @@
     (#o112 "push-instance-variable-ordered"                :addr-unsigned)
     (#o113 "push-address-instance-variable-ordered"        :addr-unsigned)
     (#o114 "unary-minus"                                   :addr-signed)
-    (#o115 "return-single"                                 :addr-signed)
+    (#o115 "return-single"                                 :internal-reg)
     (#o116 "memory-read"                                   :mem-read)
     (#o117 "memory-read-address"                           :mem-read)
     (#o120 "block-0-read"                                  :mem-read)

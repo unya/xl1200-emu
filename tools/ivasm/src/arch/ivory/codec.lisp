@@ -357,8 +357,13 @@ Returns (values word40 fixup-or-nil)."
         (fixups nil)
         (cur-vma base-vma)
         (pending-even nil)       ; When non-nil, holds (even-hw . fixup-or-nil) waiting for odd slot
-        (pending-vma 0))
-    (labels ((flush-pending (&key (cdr +cdr-jump+))
+        (pending-vma 0)
+        (pending-labels nil))    ; Labels placed after pending-even; bound to :odd or next :even on flush
+    (labels ((bind-pending-labels (vma slot)
+               (dolist (sym (nreverse pending-labels))
+                 (setf (gethash (sym-upcase sym) symtab) (cons vma slot)))
+               (setf pending-labels nil))
+             (flush-pending (&key (cdr +cdr-jump+))
                (when pending-even
                  (let ((widx (fill-pointer words))
                        (ev-hw (car pending-even))
@@ -369,13 +374,16 @@ Returns (values word40 fixup-or-nil)."
                      (push ev-fx fixups))
                    (vector-push-extend (make-packed-word cdr ev-hw noop-hw) words)
                    (setf pending-even nil)
-                   (incf cur-vma))))
+                   (incf cur-vma)))
+               (when pending-labels
+                 (bind-pending-labels cur-vma :even)))
              (define-label (sym)
                (let ((key (sym-upcase sym)))
-                 (when (gethash key symtab)
+                 (when (or (gethash key symtab)
+                           (find key pending-labels :key #'sym-upcase :test #'string=))
                    (error "Duplicate label definition: ~S" sym))
                  (if pending-even
-                     (setf (gethash key symtab) (cons pending-vma :odd))
+                     (push sym pending-labels)
                      (setf (gethash key symtab) (cons cur-vma :even))))))
       (dolist (form forms)
         (unless (consp form)
@@ -450,6 +458,8 @@ Returns (values word40 fixup-or-nil)."
                  (let ((widx (fill-pointer words))
                        (ev-hw (car pending-even))
                        (ev-fx (cdr pending-even)))
+                   (when pending-labels
+                     (bind-pending-labels pending-vma :odd))
                    (multiple-value-bind (od-hw od-fx) (encode-halfword form pending-vma t)
                      (when ev-fx
                        (setf (ir-fixup-word-index ev-fx) widx)

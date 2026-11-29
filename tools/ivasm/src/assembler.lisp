@@ -47,6 +47,25 @@ Returns (values assembled-module octets)."
           (unless loc
             (error "Undefined module :entry label ~S" entry))
           (setf (ir-module-entry module) (car loc)))))
+    ;; Resolve symbolic :entry labels in :meta (:commands ...) for .flod overlays
+    (let* ((meta (ir-module-meta module))
+           (cmds (and (listp meta) (getf meta :commands))))
+      (when cmds
+        (let ((resolved-cmds
+                (mapcar (lambda (cmd)
+                          (let ((centry (getf cmd :entry)))
+                            (if (and centry (not (integerp centry)))
+                                (let ((loc (gethash (normalize-label-key centry) symtab)))
+                                  (unless loc
+                                    (error "Undefined :commands :entry label ~S" centry))
+                                  (let ((copy (copy-list cmd)))
+                                    (setf (getf copy :entry) (car loc))
+                                    copy))
+                                cmd)))
+                        cmds)))
+          (let ((new-meta (copy-list meta)))
+            (setf (getf new-meta :commands) resolved-cmds)
+            (setf (ir-module-meta module) new-meta)))))
     (values module (write-container fmt module))))
 
 (defun assemble-string (text &key format-override)
