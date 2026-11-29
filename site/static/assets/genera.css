@@ -322,8 +322,8 @@ a:focus-visible {
   font-family: var(--font-display);
   font-size: 1.72rem;
   font-weight: 400;
-  font-style: oblique 12deg;
-  font-synthesis-style: auto;
+  font-style: italic;
+  font-synthesis: style;
   line-height: 1.26;
   margin: 0 0 0.85rem 0;
   letter-spacing: 0.02em;
