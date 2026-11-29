@@ -10,9 +10,9 @@ disableKinds = ["taxonomy", "term", "RSS", "sitemap"]
 [params]
   siteUrl = "https://unya.github.io/xl1200-emu/"
   repoUrl = "https://github.com/unya/xl1200-emu"
-  brandBadge = "XL1200"
-  brandTitle = "Ivory Clean-Room Emulator"
-  wholineStatus = "IVORY-XL1200  |  ABI v4  |  C11  |  MIT"
+  brandBadge = "XL1200-EMU"
+  brandTitle = "Symbolics XL1200 Emulator"
+  wholineStatus = "Symbolics Ivory XL1200  |  C11  |  MIT"
   bitsaversMirror = "https://www.mirrorservice.org/sites/www.bitsavers.org/"
 
 [markup]

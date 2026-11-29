@@ -7,7 +7,7 @@ title = "~150 MIPS (Zen 4)"
 detail = "Portable C11 + AVX-512 / ASM tiers"
 
 [[specs]]
-title = "Hot-Reload ABI v4"
+title = "Hot-Reload (current ABI v4)"
 detail = "Stateless libivory_core.so / .dll"
 
 [[specs]]
