@@ -1,6 +1,8 @@
 # Ivory — Symbolics XL1200 Hardware Emulator
 
-A clean-room, register-level emulator for the **Symbolics XL1200** Lisp Machine and its **Ivory Rev 4/4A** 40-bit tagged VLSI processor, written in C11. It boots unmodified Symbolics firmware starting from either physical Front End Processor (FEP) Boot PROM dumps (`115988` + `115989` or combined `rom.dump`) or the included clean-room open-source Boot PROM (`prom/`) through Genera 8.3.
+**[Live Documentation & Hardware Reference](https://unya.github.io/xl1200-emu/)** · **[Engineering Roadmap](docs/ROADMAP.md)** · **[Project History](docs/HISTORY.md)**
+
+A clean-room, register-level emulator for the **Symbolics XL1200** Lisp Machine and its **Ivory Rev 4/4A** 40-bit tagged VLSI processor, written in C11. It boots unmodified Symbolics firmware starting from either the included clean-room open-source Boot PROM (`prom/`) or optional physical Front End Processor (FEP) Boot PROM dumps (`115988` + `115989` or combined `rom.dump`) through Genera 8.3.
 
 The emulated platform covers the Merlin-II motherboard, Weitek W3x64 floating-point accelerator, WD33C93A SCSI-2 controller (disk, CD-ROM, SIMH tape, sparse overlays), Intel 82586 Ethernet (`libslirp` NAT and Linux TAP/veth), Signetics SCN68562 DUSCC dual serial + Intel 8237A DMAC, Mostek MK48T02 NVRAM/TOD clock, and the 1152×896 monochrome console.
 
@@ -16,11 +18,11 @@ The emulated platform covers the Merlin-II motherboard, Weitek W3x64 floating-po
 
 - **Hot-reloadable hardware core (`libivory_core.so` / `.dll`, ABI v4)**: Stateless core shared library with frozen page-aligned state structs (`sizeof(IvoryCpu) == 4096`, `sizeof(IvoryMem) == 32768`, `sizeof(MerlinBoard) == 278528`), zero writable `.data`/`.bss`, and live reload without rebooting Genera.
 - **3-tier CPU acceleration**: Portable GNU C direct-threaded loop (~65–73 MIPS), AVX-512 C page decode & PHT kernels, and an OS-independent SysV AMD64 / Windows x64 assembly fast loop (~150 MIPS on Zen 4, bit-exact lockstep).
-- **SDL3 + `microui` workbench**: Passive 28 px XL1200 front-panel LED bezel, 28 px auto-hiding top menu bar, embedded 15 px / 18 px antialiased Inter font, 6 floating windows (`Machine Setup`, `Disk & Image Tools`, `Network & Serial`, 4-tab symbolic `Debug & Snapshots`, `Video Recording`, `s7 Lisp REPL`), single-button symbolic `Bug Dump` (`.zip` diagnostic archiver), and 9 switchable keyboard profiles.
+- **SDL3 + `microui` workbench**: Passive 28 px XL1200 front-panel LED bezel, 28 px auto-hiding top menu bar, embedded 15 px / 18 px antialiased Inter font, 6 floating windows (`Machine Setup`, `Disk & Image Tools`, `Network & Serial`, 4-tab symbolic `Debug & Snapshots`, `Video Recording`, `s7 Lisp REPL`), single-button symbolic `Bug Dump` (`.zip` diagnostic archiver), authentic `c-h-Function` / `c-m-h-Function` and `Send NMI (Drop to FEP)` breaks, and 9 switchable keyboard profiles.
 - **Symbolic debugger, profiler & cross-platform IPC**: Clean-room 40-bit Ivory disassembler (`disasm`), read-only Genera symbol/stack/trap walker (`bt-sym`, `inspect`, `trap-info`), on-demand flamegraph profiler (`sample-sym`), and live `AF_UNIX` / Win32 Named Pipe / dual-stack TCP control ([`scripts/xl1200-ctl.sh`](scripts/xl1200-ctl.sh), [`scripts/xl1200-ctl.py`](scripts/xl1200-ctl.py)).
 - **Clean-room Boot PROM (`prom/`) & portable CL assembler (`tools/ivasm/`)**: Open-source `IFEP promJ` Boot PROM v1.1 (`1,808` words) with 1bpp framebuffer console, 3-second interruptible countdown, interactive SCSI `0..6` boot menu (FEPFS disks + ISO-9660 CD-ROMs), and custom `.flod` overlays assembled with the standalone SBCL/ECL/CLISP `ivasm` toolchain.
 - **`s7` Scheme configuration & automation**: Declarative `(define-machine ...)` files, custom menu/hotkey `(define-action ...)` entries, and cooperative `call/cc` wait tasks.
-- **Storage, snapshots & disk tooling**: Sparse `.snap` saves, copy-on-write time-travel checkpoints, non-destructive `.ovl` SCSI disk overlays, and embedded/CLI `ivory-fep-convert` (FEPFS creation, offline `--extract`/`--inject`, SIMH `.tap`, and pure-C11 MacIvory raw/APM/Classic HFS hidden-volume multi-volume conversion).
+- **Storage, snapshots & disk tooling**: Sparse `.snap` saves, copy-on-write time-travel checkpoints, non-destructive `.ovl` SCSI disk overlays, direct MiSTer FPGA 1,536-byte padded `.vhd` mounting, and embedded/CLI `ivory-fep-convert` (FEPFS creation, offline `--extract`/`--inject`, SIMH `.tap`, MiSTer `.vhd` ↔ `.raw`, and pure-C11 MacIvory raw/APM/Classic HFS hidden-volume multi-volume conversion).
 - **Cross-platform**: Native Linux x86_64 and MinGW-w64 Windows x86_64 (all 16 unit test suites verified natively on Linux and under Wine).
 
 ---
@@ -163,7 +165,7 @@ scripts/fetch-assets.sh --check       # verify sha256 of local copies (offline)
 
 ## Documentation, History & Roadmap
 
-All documentation below is also rendered into the static GitHub Pages site (`./scripts/build.sh site --serve`):
+All documentation below is also published on the **[GitHub Pages documentation site](https://unya.github.io/xl1200-emu/)** (or preview locally via `./scripts/build.sh site --serve`):
 
 - **[Project History](docs/HISTORY.md)** — From 2018 manual research through the Rust prototype, the clean-room C11 reboot, and notes from the agent swarm.
 - **[Engineering Roadmap](docs/ROADMAP.md)** — Completed milestones (acceleration, GUI/`s7`/Windows, symbolic debugger/profiler, `ivasm` assembler, clean-room Boot PROM) and remaining next-phase plans (audio, Chaosnet/PCAP/Npcap networking, memory expansion, shared VMEbus, paravirtual `IVPV`, VME color graphics, portability/CI).

@@ -46,7 +46,7 @@
 <a href="{{ $resolved | relURL }}{{ $anchor }}"{{ with $title }} title="{{ . }}"{{ end }}>{{ $text | safeHTML }}</a>
     {{- else if site.Params.repoUrl -}}
       {{- $cleanRepo := strings.TrimLeft "./" $resolved -}}
-<a href="{{ strings.TrimRight "/" site.Params.repoUrl }}/blob/main/{{ $cleanRepo }}{{ $anchor }}"{{ with $title }} title="{{ . }}"{{ end }} target="_blank" rel="noopener">{{ $text | safeHTML }}</a>
+<a href="{{ strings.TrimRight "/" site.Params.repoUrl }}/blob/master/{{ $cleanRepo }}{{ $anchor }}"{{ with $title }} title="{{ . }}"{{ end }} target="_blank" rel="noopener">{{ $text | safeHTML }}</a>
     {{- else -}}
 <a href="{{ "docs/" | relURL }}"{{ with $title }} title="{{ . }}"{{ end }}>{{ $text | safeHTML }}</a>
     {{- end -}}

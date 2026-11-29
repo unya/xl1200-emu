@@ -33,7 +33,7 @@
       {{- end }}
       <span class="pane-titlebar-meta">
         {{- if site.Params.repoUrl -}}
-        <a href="{{ strings.TrimRight "/" site.Params.repoUrl }}/blob/main/docs/{{ $meta.rel_md }}" target="_blank" rel="noopener">docs/{{ $meta.rel_md }}</a>
+        <a href="{{ strings.TrimRight "/" site.Params.repoUrl }}/blob/master/docs/{{ $meta.rel_md }}" target="_blank" rel="noopener">docs/{{ $meta.rel_md }}</a>
         {{- else -}}
         docs/{{ $meta.rel_md }}
         {{- end -}}

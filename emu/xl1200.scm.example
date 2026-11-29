@@ -24,8 +24,12 @@
 
   ;; Memory, Firmware & Display
   :ram-mw       8                        ; Default 8 MW (authentic XL1200 motherboard)
-  ;; Two raw EPROM chip dumps (low 115988 + high 115989), or a combined "rom.dump" string.
-  :rom          '("../ivory-fep-roms/fep330/115988-e.bin" "../ivory-fep-roms/fep330/115989-e.bin")
+  ;; Clean-room open-source Boot PROM built via `make -C prom`:
+  ;;   combined: "../prom/build/custom-rom.dump"
+  ;;   or split: '("../prom/build/115988-custom.bin" "../prom/build/115989-custom.bin")
+  ;; Optional physical Symbolics EPROM dumps also work:
+  ;;   '("../ivory-fep-roms/fep330/115988-e.bin" "../ivory-fep-roms/fep330/115989-e.bin")
+  :rom          "../prom/build/custom-rom.dump"
   :kernel       #f                       ; Optional IFEP-Kernel path
   :snapshot     #f                       ; Optional .snap file loaded after init
   :autostart    #f                       ; GUI: start powered off (set #t to boot immediately)
@@ -35,7 +39,7 @@
   :keymap       :xl1200                  ; xl1200 | ncd-n101 | sun-type-4 | ...
   :mouse-mode   :capture                 ; :capture | :relative
 
-  ;; SCSI Targets 0..6 (FEP unit = 7 + target_id)
+  ;; SCSI Targets 0..6 (FEP unit = 7 + target_id); .raw and MiSTer 1536B .vhd mount directly
   :scsi         '((0 :disk  "disks/genera83.raw" :mode :overlay :overlay "disks/genera83.ovl")
                   (4 :cdrom "../macivory/macivory_cdrom.iso"))
 

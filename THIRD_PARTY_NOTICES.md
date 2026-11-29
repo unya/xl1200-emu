@@ -55,6 +55,14 @@ OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 ```
 
+### Inter — `emu/include/ui_font_atlas.h`
+
+- Upstream: <https://rsms.me/inter/> (<https://github.com/rsms/inter>)
+- Copyright: Copyright 2020 The Inter Project Authors
+- License: SIL Open Font License 1.1 (OFL-1.1)
+- Usage: Pre-rasterized 15 px and 18 px antialiased ASCII glyph coverage bitmaps
+  for the SDL3/`microui` workbench UI.
+
 ### Michroma — `site/static/assets/fonts/michroma-latin-400-normal.woff2`
 
 - Designer: Vernon Adams (via Google Fonts / `@fontsource/michroma`)
