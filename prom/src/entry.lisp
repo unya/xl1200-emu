@@ -11,10 +11,14 @@
 (pma-write PMA-CACHE-CTRL #x02)
 (merlin-led #x02)
 
-;; 3. Enable 1bpp monochrome video output (BOW) & SCN68562 DUSCC Ch.B TX/RX
+;; 3. Enable 1bpp monochrome video output (BOW) & SCN68562 DUSCC Ch.A RX (keyboard) + Ch.B TX/RX
 (pma-write PMA-VIDEO-CTRL #x02)
+(pma-write PMA-DUSCC-CHA-CCR #x42) ; Ch.A RX enable (XL1200 SLB keyboard)
 (pma-write PMA-DUSCC-CHB-CCR #x02) ; Ch.B TX enable
 (pma-write PMA-DUSCC-CHB-CCR #x42) ; Ch.B RX enable
+(gvar-store VMA-G-FB-COL (push-fixnum 0))
+(gvar-store VMA-G-FB-ROW (push-fixnum 0))
+(gvar-store VMA-G-SLB-STATE (push-fixnum 0))
 
 ;; 4. Initialize BOOT-DATA-AREA (0xF804096E..0xF8040978) to clean NIL/0 defaults
 (gvar-store VMA-BOOT-SPY-CMD    (push-fixnum 0))

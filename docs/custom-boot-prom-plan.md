@@ -49,7 +49,7 @@ flowchart TD
    - Lesson confirmed by `Symbolics-XL1200_MiSTer/tools/bootprom.py`: IFEP itself does not enable the Merlin-II main-board memory cache; if the Boot PROM leaves it disabled, Genera boots with a hardware warning complaining that the cache is disabled/defective. Early PROM init must program mode 2 into `0x0A000004`.
 2. **Merlin-II Board Control & Diagnostics**:
    - Drive the 8-bit Merlin-II status LEDs (`0x0A000000`) with documented milestone codes at each bring-up stage (POST, cache init, SCSI reset, target probe, kernel read, handoff, error halt).
-   - Initialize the **Signetics SCN68562 DUSCC** Serial Ch.B (`CCR 0x4401702F`, `TXFIFO 0x44017030`, `RXFIFO 0x44017134`, `GSR 0x4401711B`) and 1bpp framebuffer progress bar (`PMA 0x48000000`, `VIDEO_CTRL 0x4402C000 = 2`) for concise single-line boot status and error diagnostics (`PROM: probing FEP7:...`, `PROM: loading IFEP kernel from CART11:...`).
+   - Initialize the **Signetics SCN68562 DUSCC** Serial Ch.A RX (`CCR 0x4401700F`, `RXFIFO 0x44017114` for the XL1200 SLB console keyboard) + Ch.B TX/RX (`CCR 0x4401702F`, `TXFIFO 0x44017030`, `RXFIFO 0x44017134`, `GSR 0x4401711B`) and 1bpp monochrome framebuffer text console (`PMA 0x48000000`, `VIDEO_CTRL 0x4402C000 = 2`, clean-room 5×7-in-8×8 bitmap font rendered via `OP_P_DPB`) for dual-output boot status, countdown, and interactive SCSI boot device selection.
 3. **Wired Boot Comm Area (`0xFFFE0000..0xFFFE003F`) & Boot Spy Block (`0xF8040940+`)**:
    - Initialize `*BOOT-SPY-PC*` (`0xFFFE0004` → `0xFFFE0010`), `*BOOT-SPY-BLOCK-ADDRESS*` (`0xFFFE0007` → `DTP-LOCATIVE 0xF8040940`), `CRASH-ACTION` (`0xF8040970` = `DTP-FIXNUM 2`), and **`BOOT-FEP-KERNEL-DPN` (`0xF8040975` = `DTP-FIXNUM ((unit << 27) | dpn)`)** where `unit = 7` (`FEP7:` Target 0) or `unit = 11` (`CART11:` Target 4) so `i328-kernel.fep` and `i325-bol.fep` inherit an authentic machine state indistinguishable from stock `IFEP promJ`.
 4. **WD33C93A SCSI-Only Driver**:
@@ -73,11 +73,12 @@ flowchart TD
   - Streams the file's extent using `READ(10)` in 2,048-byte sectors through a word-aligned reblocker (`512` u32 words → `320` u32 words = `1,280`-byte FEP pages), sharing the exact same `.fep` Page 0 parser, unpacker, and ones-complement checksum verifier as `FEP7:`.
 - Populates `BOOT-FEP-KERNEL-DPN` (`0x58000000 | lba`, unit `11 = 7 + 4`) so IFEP mounts `CART11:` automatically (`[Default FEP11:>*.*.newest]`) and permits running `Disk Restore`, `Load World`, or `Copy` directly from CD-ROM without an existing FEPFS disk.
 
-### 2.5 Boot Device Selection & Fallback
+### 2.5 Boot Device Selection, 3-Second Interruptible Prompt & Multi-SCSI Menu
 
-1. Default order: probe `FEP7:` (Target 0). If a valid `LABL` with a non-zero `fep_dpn` is present, boot from `FEP7:`.
-2. Otherwise (blank disk, fresh install, or missing Target 0), probe `CART11:` (Target 4) and boot the IFEP kernel from ISO-9660 CD-ROM.
-3. Interactive override: a short non-blocking polling window on SCN68562 Serial Ch.B RX (`C`/`c` for CD-ROM or `D`/`d` for Disk) lets a user force CD-ROM boot even when a bootable hard disk is attached.
+1. **3-Second Interruptible Prompt**: On cold reset (v1.1), the Boot PROM displays `Press any key within 3s to select SCSI boot device... 3 2 1` simultaneously on the 1bpp monochrome framebuffer and SCN68562 Serial Ch.B, timed via the Ivory Rev 4 microsecond clock (`IVORY_REG_MICROSECOND_CLOCK`, `#o47`). Any keypress on either the XL1200 SLB Console Keyboard (DUSCC Ch.A) or Serial Ch.B interrupts auto-boot.
+2. **Full SCSI Bus Discovery (`IDs 0..6`)**: Scans all seven SCSI targets (`0..6`), probing each for a valid FEPFS hard disk (`INQUIRY` type `0x00`, `LABL` magic, `fep_dpn`, and `FEPF` header -> `FEP<7+tid>:`) or bootable ISO-9660 CD-ROM (`INQUIRY` type `0x05`, LBA 17 Boot Record or LBA 16 PVD `SYS/IFEP` kernel -> `CART<7+tid>:`).
+3. **Auto-Boot Priority (on 3s timeout)**: Automatically boots the preferred default device: Target 0 (`FEP7:`) if bootable, else the first bootable FEPFS disk (`0..6`), else Target 4 (`CART11:`) if bootable, else the first bootable ISO-9660 CD-ROM (`0..6`).
+4. **Interactive Boot Device Menu (on keypress)**: Lists every detected eligible SCSI device with its SCSI Target ID, Genera unit name (`FEP<7+tid>:` / `CART<7+tid>:`), kernel `dpn`/`lba`, and `[default]` tag, then prompts `Select SCSI target ID [0-6] (Enter = default ID <N>):` (rejecting non-bootable IDs and booting the selected target with the matching `BOOT-FEP-KERNEL-DPN` unit bits `((7 + tid) << 27) | loc`).
 
 ### 2.6 Implemented Directory Layout (`prom/`)
 
@@ -86,14 +87,15 @@ prom/
 ├── Makefile                    # Invokes tools/ivasm to build custom-rom.dump, 115988/115989, custom-diag.flod
 ├── src/
 │   ├── boot-prom.lisp          # Top-level IFEP promJ module including all PROM modules
-│   ├── hw-defs.lisp            # Merlin-II PMA map, SCN68562 DUSCC, WD33C93A regs, Boot Spy/Comm offsets
-│   ├── entry.lisp              # Reset vector (0xF8007162), LEDs, cache mode 2, video/DUSCC, Boot Comm/Spy init
-│   ├── console.lisp            # SCN68562 DUSCC Ch.B serial I/O & 1bpp VRAM progress bar
+│   ├── hw-defs.lisp            # Merlin-II PMA map, SCN68562 DUSCC Ch.A/B, WD33C93A regs, Boot Spy/Comm & scan table
+│   ├── entry.lisp              # Reset vector (0xF8007162), LEDs, cache mode 2, video/DUSCC Ch.A+B, Boot Comm/Spy init
+│   ├── console.lisp            # Dual 1bpp VRAM (8x8 font via OP_P_DPB) + Serial Ch.B output & SLB/Serial input + us-clock
+│   ├── font8x8.lisp            # Clean-room 5x7-in-8x8 LSB-first ASCII bitmap font (0x20..0x7E, 190 words)
 │   ├── scsi-wd33c93a.lisp      # WD33C93A register + 32 KiB SRAM DMA ring driver (multi-chunk Phase 0x45)
 │   ├── fep-loader.lisp         # Shared .fep Page 0 parser, 20B tag-first chunk unpacker, ones-comp checksum
-│   ├── fepfs-boot.lisp         # LABL parser, FEPF/FEPP extent walker, FEP7: stream driver
-│   ├── iso9660-boot.lisp       # ISO-9660 LBA 17 Boot Record + LBA 16 PVD walker + 2048B->1280B reblocker
-│   └── boot-main.lisp          # Interactive C/D override, device fallback, FEP-STARTUP handoff
+│   ├── fepfs-boot.lisp         # Multi-target LABL/FEPF probe & FEP<7+tid>: disk stream booter
+│   ├── iso9660-boot.lisp       # Multi-target ISO-9660 LBA 17/16 probe & CART<7+tid>: 2048B->1280B reblocker booter
+│   └── boot-main.lisp          # 3s countdown prompt, SCSI 0..6 scan, interactive device menu & FEP-STARTUP handoff
 └── overlays/                   # (Phase 2) IFEP 328 SDK & sample custom .flod overlay
     ├── ifep328-sdk.lisp        # Kernel UID, resident service indirect cells, hardware PMA constants
     └── hello-overlay.lisp      # Sample clean-room .flod overlay registering "Show Emulator Info"

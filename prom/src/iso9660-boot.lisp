@@ -77,9 +77,15 @@
   (dpb (byte 8 24))
   (ret-tos))
 
-;;; (cd-read-sector lba) — read one 2,048-byte sector from Target 4 into VMA-CD-SECTOR-BUF
+;;; (cd-read-sector lba) — read one 2,048-byte sector from active VMA-G-TARGET into VMA-CD-SECTOR-BUF
 (defproc cd-read-sector (1 1)
-  (call-val scsi-read10 (push-fixnum 4) (push (fp 2)) (push-fixnum 1) (push-fixnum 2048) (push-fixnum VMA-CD-SECTOR-BUF))
+  (call-compiled-even scsi-read10)
+  (gvar-get VMA-G-TARGET)
+  (push (fp 2))
+  (push-fixnum 1)
+  (push-fixnum 2048)
+  (push-fixnum VMA-CD-SECTOR-BUF)
+  (finish-call-n :value 5)
   (ret-tos))
 
 ;;; (iso9660-stream-next-page dst-vma) — 2,048B -> 1,280B reblocking stream!
@@ -292,108 +298,124 @@
 (:label ifid-none)
   (ret-fixnum 0))
 
-;;; (iso9660-try-boot-target4) — probe Target 4 (CART11: CD-ROM), locate IFEP kernel via LBA 17
-;;; Boot Record or LBA 16 PVD directory walk, unpack & verify, set BOOT-FEP-KERNEL-DPN.
+;;; (iso9660-probe-target tid) — probe SCSI target TID (0..6) for a bootable ISO-9660 CD-ROM
+;;; Locates IFEP kernel via LBA 17 Boot Record or LBA 16 PVD directory walk.
+;;; Returns kernel starting LBA (>0) or 0 if not bootable ISO-9660 CD-ROM.
 ;;; Locals: lp0=kernel-lba, lp1=dir-lba
-(defproc iso9660-try-boot-target4 (0 0)
+(defproc iso9660-probe-target (1 1)
   (push-n-nils (imm 2))
+  (gvar-store VMA-G-TARGET (push (fp 2)))
 
-  ;; 1. INQUIRY Target 4 — confirm peripheral type 0x05 (CD-ROM)
-  (call-val scsi-inquiry (push-fixnum 4) (push-fixnum VMA-RAW-PAGE-BUF))
+  ;; 1. INQUIRY Target TID — confirm peripheral type 0x05 (CD-ROM)
+  (call-val scsi-inquiry (push (fp 2)) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
-  (branch-true itb-fail)
+  (branch-true ipt-fail)
   (gvar-get VMA-RAW-PAGE-BUF)
   (ldb (byte 5 0))
   (equal-number (imm #x05))
-  (branch-false itb-fail)
+  (branch-false ipt-fail)
 
-  ;; 2. READ CAPACITY Target 4 (confirm media present)
-  (call-val scsi-read-capacity (push-fixnum 4) (push-fixnum VMA-RAW-PAGE-BUF))
+  ;; 2. READ CAPACITY Target TID (confirm media present)
+  (call-val scsi-read-capacity (push (fp 2)) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
-  (branch-true itb-fail)
+  (branch-true ipt-fail)
 
   ;; 3. Fast path: ISO-9660 Boot Record Volume Descriptor at LBA 17
-  ;;    bytes[0..6] = 0x00 "CD001" 0x01; bytes[72..75] LE = kernel LBA (SYS/IFEP/I325_BOL.FEP;11)
   (push-fixnum 0)
   (pop (lp 0))
   (call-val cd-read-sector (push-fixnum 17))
   (zerop (sp-pop))
-  (branch-true itb-try-pvd)
+  (branch-true ipt-try-pvd)
   (call-val cd-buf-byte (push-fixnum 0))
   (zerop (sp-pop)) ; type == 0 (Boot Record)
-  (branch-false itb-try-pvd)
+  (branch-false ipt-try-pvd)
   (call-val cd-buf-u32le (push-fixnum 1))
   (push-fixnum #x30304443) ; "CD00" LE
   (equal-number (sp-pop))
-  (branch-false itb-try-pvd)
+  (branch-false ipt-try-pvd)
   (call-val cd-buf-u32le (push-fixnum 72))
   (pop (lp 0))
   (push (lp 0))
   (zerop (sp-pop))
-  (branch-false itb-boot-lba)
+  (branch-false ipt-found)
 
-(:label itb-try-pvd)
-  ;; 4. Fallback: Primary Volume Descriptor at LBA 16 -> Root Dir (off 156+2=158) -> SYS -> IFEP
+(:label ipt-try-pvd)
+  ;; 4. Fallback: Primary Volume Descriptor at LBA 16 -> Root Dir (off 158) -> SYS -> IFEP
   (call-val cd-read-sector (push-fixnum 16))
   (zerop (sp-pop))
-  (branch-true itb-fail)
+  (branch-true ipt-fail)
   (call-val cd-buf-byte (push-fixnum 0))
   (equal-number (imm 1)) ; type == 1 (PVD)
-  (branch-false itb-fail)
+  (branch-false ipt-fail)
   (call-val cd-buf-u32le (push-fixnum 1))
   (push-fixnum #x30304443) ; "CD00" LE
   (equal-number (sp-pop))
-  (branch-false itb-fail)
+  (branch-false ipt-fail)
 
-  ;; Root directory LBA at PVD offset 156 + 2 = 158
   (call-val cd-buf-u32le (push-fixnum 158))
   (pop (lp 1))
-  ;; Try /SYS/IFEP/I325_BOL.FEP first, then /SYS/IFEP/I328_KERNEL.FEP
   (call-val iso9660-find-in-dir (push (lp 1)) (push-locative str-iso-sys))
   (pop (lp 1))
   (push (lp 1))
   (zerop (sp-pop))
-  (branch-true itb-fail)
+  (branch-true ipt-fail)
   (call-val iso9660-find-in-dir (push (lp 1)) (push-locative str-iso-ifep))
   (pop (lp 1))
   (push (lp 1))
   (zerop (sp-pop))
-  (branch-true itb-fail)
+  (branch-true ipt-fail)
 
   (call-val iso9660-find-in-dir (push (lp 1)) (push-locative str-iso-bol))
   (pop (lp 0))
   (push (lp 0))
   (zerop (sp-pop))
-  (branch-false itb-boot-lba)
+  (branch-false ipt-found)
   (call-val iso9660-find-in-dir (push (lp 1)) (push-locative str-iso-kern))
   (pop (lp 0))
   (push (lp 0))
   (zerop (sp-pop))
-  (branch-true itb-fail)
+  (branch-true ipt-fail)
 
-(:label itb-boot-lba)
-  ;; 5. Stream & reblock 2,048B CD-ROM sectors into 1,280B .fep pages
-  (call-void console-putln (push-locative str-load-cd))
+(:label ipt-found)
+  (push (lp 0))
+  (ret-tos)
+
+(:label ipt-fail)
+  (ret-fixnum 0))
+
+;;; (iso9660-boot-target tid kern-lba) — stream, reblock, verify & set BOOT-FEP-KERNEL-DPN for CD-ROM TID
+;;; Args: fp2=tid (0..6), fp3=kern-lba
+(defproc iso9660-boot-target (2 2)
+  (push-n-nils (imm 1))
+  (gvar-store VMA-G-TARGET (push (fp 2)))
+
+  (call-void console-puts (push-locative str-load-cart-pfx))
+  (call-compiled-even console-put-uint)
+  (push (fp 2))
+  (add (imm 7))
+  (finish-call-n :effect 1)
+  (call-void console-putln (push-locative str-load-cd-sfx))
   (call-void fb-draw-progress (push-fixnum 5))
   (merlin-led #x05)
 
   (gvar-store VMA-G-IS-CDROM (push-fixnum 1))
-  (gvar-store VMA-G-CD-LBA (push (lp 0)))
+  (gvar-store VMA-G-CD-LBA (push (fp 3)))
   (gvar-store VMA-G-CD-POS (push-fixnum 0))
   (gvar-store VMA-G-CD-VALID (push-fixnum 0))
 
   (call-val fep-load-and-verify-stream)
   (zerop (sp-pop))
-  (branch-true itb-fail)
+  (branch-true ibt-fail)
 
-  ;; 6. Set BOOT-FEP-KERNEL-DPN = (11 << 27) | lba (0x58000000 | lba) for CART11:
-  (push (lp 0))
-  (ldb (byte 27 0))
-  (push-fixnum #x58000000)
-  (logior (sp-pop))
-  (pop (lp 1))
-  (gvar-store VMA-BOOT-FEP-KERNEL-DPN (push (lp 1)))
+  ;; Set BOOT-FEP-KERNEL-DPN = ((7 + tid) << 27) | (lba & 0x07FFFFFF) (e.g. 0x58000000 | lba for CART11:)
+  (push (fp 2))
+  (add (imm 7)) ; new_byte = unit (7..13)
+  (push (fp 3))
+  (ldb (byte 27 0)) ; target = lba<26:0>
+  (dpb (byte 5 27))
+  (pop (lp 0))
+  (gvar-store VMA-BOOT-FEP-KERNEL-DPN (push (lp 0)))
   (ret-fixnum 1)
 
-(:label itb-fail)
+(:label ibt-fail)
   (ret-fixnum 0))

@@ -85,12 +85,18 @@
   (branch fsnp-check)
 
 (:label fsnp-read)
-  ;; Read 1 block (1,280 bytes) at lba = ext-dpn + off from Target 0
+  ;; Read 1 block (1,280 bytes) at lba = ext-dpn + off from active VMA-G-TARGET
   (push (lp 2))
   (push (lp 1))
   (add (sp-pop))
   (pop (lp 2))
-  (call-val scsi-read10 (push-fixnum 0) (push (lp 2)) (push-fixnum 1) (push-fixnum 1280) (push (fp 2)))
+  (call-compiled-even scsi-read10)
+  (gvar-get VMA-G-TARGET)
+  (push (lp 2))
+  (push-fixnum 1)
+  (push-fixnum 1280)
+  (push (fp 2))
+  (finish-call-n :value 5)
   (zerop (sp-pop))
   (branch-true fsnp-fail)
 
@@ -102,57 +108,78 @@
 (:label fsnp-fail)
   (ret-fixnum 0))
 
-;;; (fepfs-try-boot-target0) — probe Target 0 (FEP7:) and load IFEP kernel if valid LABL + fep_dpn
-;;; Locals: lp0=fep-dpn, lp1=nent, lp2=i, lp3=w0, lp4=dpn, lp5=sub-n, lp6=j
-;;; Returns 1 on success, 0 if no bootable FEPFS disk.
-(defproc fepfs-try-boot-target0 (0 0)
-  (push-n-nils (imm 7))
-
-  ;; 1. INQUIRY Target 0
-  (call-val scsi-inquiry (push-fixnum 0) (push-fixnum VMA-RAW-PAGE-BUF))
+;;; (fepfs-probe-target tid) — probe SCSI target TID (0..6) for a bootable FEPFS disk
+;;; Returns fep_dpn (>0) if valid direct-access disk with LABL + FEPF kernel header, else 0.
+(defproc fepfs-probe-target (1 1)
+  (push-n-nils (imm 1))
+  ;; 1. INQUIRY Target TID
+  (call-val scsi-inquiry (push (fp 2)) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
-  (branch-true ftb-fail)
+  (branch-true fpt-no)
   ;; Peripheral device type must be 0x00 (direct-access disk)
   (gvar-get VMA-RAW-PAGE-BUF)
   (ldb (byte 5 0))
   (zerop (sp-pop))
-  (branch-false ftb-fail)
+  (branch-false fpt-no)
 
-  ;; 2. READ CAPACITY Target 0
-  (call-val scsi-read-capacity (push-fixnum 0) (push-fixnum VMA-RAW-PAGE-BUF))
+  ;; 2. READ CAPACITY Target TID
+  (call-val scsi-read-capacity (push (fp 2)) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
-  (branch-true ftb-fail)
+  (branch-true fpt-no)
 
   ;; 3. Read sector 0 (1,280 bytes) -> check "LABL" (0x4C42414C LE)
-  (call-val scsi-read10 (push-fixnum 0) (push-fixnum 0) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-RAW-PAGE-BUF))
+  (call-val scsi-read10 (push (fp 2)) (push-fixnum 0) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
-  (branch-true ftb-fail)
+  (branch-true fpt-no)
 
   (gvar-get VMA-RAW-PAGE-BUF)
   (push-fixnum #x4C42414C) ; "LABL" LE
   (equal-number (sp-pop))
-  (branch-false ftb-fail)
+  (branch-false fpt-no)
 
-  ;; 4. Extract fep_dpn (LABL word 53 -> VMA-RAW-PAGE-BUF + 53 = #xF8008435; mask <26:0> DPN)
+  ;; 4. Extract fep_dpn (LABL word 53 -> #xF8008435; mask <26:0>)
   (gvar-get #xF8008435)
   (ldb (byte 27 0))
-  (pop (lp 0)) ; fep_dpn
+  (pop (lp 0))
   (push (lp 0))
   (zerop (sp-pop))
-  (branch-true ftb-fail)
+  (branch-true fpt-no)
 
-  ;; 5. Read FEPF file header at fep_dpn into VMA-CD-SECTOR-BUF (keep RAW-PAGE-BUF free for indirect FEPP!)
-  (call-val scsi-read10 (push-fixnum 0) (push (lp 0)) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-CD-SECTOR-BUF))
+  ;; 5. Verify FEPF header at fep_dpn
+  (call-val scsi-read10 (push (fp 2)) (push (lp 0)) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-CD-SECTOR-BUF))
+  (zerop (sp-pop))
+  (branch-true fpt-no)
+  (gvar-get VMA-CD-SECTOR-BUF)
+  (push-fixnum #x46504546) ; "FEPF" LE
+  (equal-number (sp-pop))
+  (branch-false fpt-no)
+
+  (push (lp 0))
+  (ret-tos)
+
+(:label fpt-no)
+  (ret-fixnum 0))
+
+;;; (fepfs-boot-target tid fep-dpn) — load & verify IFEP kernel from FEPFS disk at SCSI TID (0..6)
+;;; Args: fp2=tid (0..6), fp3=fep-dpn
+;;; Locals: lp0=fep-dpn, lp1=nent, lp2=i, lp3=w0, lp4=dpn, lp5=sub-n, lp6=j
+;;; Returns 1 on success, 0 on error.
+(defproc fepfs-boot-target (2 2)
+  (push-n-nils (imm 7))
+  (gvar-store VMA-G-TARGET (push (fp 2)))
+  (push (fp 3))
+  (pop (lp 0))
+
+  ;; Re-read FEPF file header at fep_dpn into VMA-CD-SECTOR-BUF
+  (call-val scsi-read10 (push (fp 2)) (push (lp 0)) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-CD-SECTOR-BUF))
   (zerop (sp-pop))
   (branch-true ftb-fail)
-
-  ;; Verify "FEPF" magic (0x46504546 LE)
   (gvar-get VMA-CD-SECTOR-BUF)
   (push-fixnum #x46504546)
   (equal-number (sp-pop))
   (branch-false ftb-fail)
 
-  ;; 6. Flatten FEPF extent list (words 50=nentries, 51..=pairs) into VMA-EXTENT-TBL
+  ;; Flatten FEPF extent list (words 50=nentries, 51..=pairs) into VMA-EXTENT-TBL
   (gvar-store VMA-G-EXT-COUNT (push-fixnum 0))
   (gvar-store VMA-G-EXT-IDX (push-fixnum 0))
   (gvar-store VMA-G-EXT-OFF (push-fixnum 0))
@@ -202,7 +229,7 @@
 
 (:label ftb-indirect)
   ;; Indirect FEPP block at lp4 -> read into VMA-RAW-PAGE-BUF; word 5 = sub_entries, 6.. = pairs
-  (call-val scsi-read10 (push-fixnum 0) (push (lp 4)) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-RAW-PAGE-BUF))
+  (call-val scsi-read10 (push (fp 2)) (push (lp 4)) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
   (branch-true ftb-fail)
   (gvar-get #xF8008405) ; word 5 = sub_entries
@@ -241,8 +268,13 @@
   (branch ftb-ext-loop)
 
 (:label ftb-load)
-  ;; 7. Load & verify .fep kernel stream from flattened disk extents
-  (call-void console-putln (push-locative str-load-disk))
+  ;; Load & verify .fep kernel stream from flattened disk extents
+  (call-void console-puts (push-locative str-load-fep-pfx))
+  (call-compiled-even console-put-uint)
+  (push (fp 2))
+  (add (imm 7))
+  (finish-call-n :effect 1)
+  (call-void console-putln (push-locative str-load-disk-sfx))
   (call-void fb-draw-progress (push-fixnum 4))
   (merlin-led #x04)
   (gvar-store VMA-G-IS-CDROM (push-fixnum 0))
@@ -250,11 +282,12 @@
   (zerop (sp-pop))
   (branch-true ftb-fail)
 
-  ;; 8. Write BOOT-FEP-KERNEL-DPN = (7 << 27) | fep_dpn (0x38000000 | fep_dpn) to 0xF8040975
+  ;; Write BOOT-FEP-KERNEL-DPN = ((7 + tid) << 27) | (fep_dpn & 0x07FFFFFF) to 0xF8040975
+  (push (fp 2))
+  (add (imm 7)) ; new_byte = unit (7..13)
   (push (lp 0))
-  (ldb (byte 27 0))
-  (push-fixnum #x38000000)
-  (logior (sp-pop))
+  (ldb (byte 27 0)) ; target = dpn<26:0>
+  (dpb (byte 5 27))
   (pop (lp 3))
   (gvar-store VMA-BOOT-FEP-KERNEL-DPN (push (lp 3)))
   (ret-fixnum 1)

@@ -13,10 +13,12 @@
 (defconst PMA-SERIAL-CTRL          #x44014800) ; %merlin-serial-control-register
 (defconst PMA-DUSCC-WR-BASE        #x44017000) ; Write reg = base + (reg & 0x3F)
 (defconst PMA-DUSCC-RD-BASE        #x44017100) ; Read reg  = base + (reg & 0x3F)
+(defconst PMA-DUSCC-CHA-CCR        #x4401700F) ; Ch.A Command Register (0x42=RX en for SLB keyboard)
+(defconst PMA-DUSCC-CHA-RXFIFO     #x44017114) ; Ch.A RXFIFO (XL1200 SLB keyboard wire packets)
 (defconst PMA-DUSCC-CHB-CCR        #x4401702F) ; Ch.B Command Register (0x02=TX en, 0x42=RX en)
 (defconst PMA-DUSCC-CHB-TXFIFO     #x44017030) ; Ch.B TXFIFO (raw ASCII RS-232)
 (defconst PMA-DUSCC-CHB-RXFIFO     #x44017134) ; Ch.B RXFIFO
-(defconst PMA-DUSCC-GSR            #x4401711B) ; General Status Reg (<4>=RXRDY_B, <5>=TXRDY_B)
+(defconst PMA-DUSCC-GSR            #x4401711B) ; General Status Reg (<0>=RXRDY_A, <4>=RXRDY_B)
 
 ;;; 1bpp Monochrome Framebuffer (1152x896, stride 64 words/row, LSB = leftmost px)
 (defconst PMA-VRAM-BASE            #x48000000)
@@ -70,6 +72,12 @@
 (defconst VMA-G-FORCE-BOOT         #xF800800C) ; 0=auto, 1=disk, 2=cdrom
 (defconst VMA-G-SCRATCH0           #xF800800D) ; General scratch
 (defconst VMA-G-SCRATCH1           #xF800800E) ; General scratch
+(defconst VMA-G-FB-COL             #xF8008010) ; 1bpp framebuffer text cursor column (0..119)
+(defconst VMA-G-FB-ROW             #xF8008011) ; 1bpp framebuffer text cursor row (0..55)
+(defconst VMA-G-SLB-STATE          #xF8008012) ; DUSCC Ch.A SLB packet parser state (1 = await keycode)
+(defconst VMA-G-DEFAULT-TID        #xF8008013) ; Preferred default boot SCSI target (0..6 or -1)
+(defconst VMA-G-ELIGIBLE-CNT       #xF8008014) ; Number of eligible SCSI boot devices discovered
+(defconst VMA-SCSI-SCAN-TBL        #xF8008040) ; 7 targets x 4 words (kind, boot_loc, blksize, flags)
 
 ;;; Scratch Buffers in Zone 31 RAM
 (defconst VMA-CD-SECTOR-BUF        #xF8008100) ; 512 words = 2,048 bytes (CD-ROM sector)

@@ -19,4 +19,5 @@
     (:include "fep-loader.lisp")
     (:include "fepfs-boot.lisp")
     (:include "iso9660-boot.lisp")
-    (:include "boot-main.lisp")))
+    (:include "boot-main.lisp")
+    (:include "font8x8.lisp")))
