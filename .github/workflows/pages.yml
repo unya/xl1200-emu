@@ -3,6 +3,16 @@ name: Deploy Static Site to GitHub Pages
 on:
   push:
     branches: ["master"]
+    paths:
+      - "site/**"
+      - "docs/**"
+      - "docs/reference/**"
+      - "docs/assets/**"
+      - "docs/assets/screenshots/**"
+      - "scripts/assets.tsv"
+      - "flake.nix"
+      - "flake.lock"
+      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
