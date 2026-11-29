@@ -8,7 +8,7 @@ The emulated platform covers the Merlin-II motherboard, Weitek W3x64 floating-po
 
 > [!IMPORTANT]
 > **No Symbolics binaries, ROMs, disk images, CD-ROM images, or manuals are included in this repository.**
-> You must supply your own Boot PROM dumps and Genera media. See [Files you must supply](#files-you-must-supply).
+> An original Boot PROM dump is **not** required: you can build the included clean-room open-source Boot PROM (`make -C prom`) and boot directly from a user-supplied Genera 8.3 distribution CD-ROM (not OpenGenera) or FEPFS disk. See [Building the Clean-Room Boot PROM](#building-the-clean-room-boot-prom) and [Files You Must Supply](#files-you-must-supply).
 
 ---
 
@@ -69,38 +69,68 @@ make -C tools/ivasm test-all  # run SBCL/ECL/CLISP, C<->CL golden & round-trip a
 
 Without Nix, you need a C11 compiler (`gcc` or `clang`), GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0`.
 
+### Building the Clean-Room Boot PROM
+
+This repository includes an open-source clean-room XL1200 Boot PROM (`prom/`) assembled with the portable Common Lisp toolchain in [`tools/ivasm/`](docs/ivory-assembler.md) (no proprietary Boot PROM dump required). It requires **SBCL** (default), **ECL**, or **CLISP** (all included in `nix develop`):
+
+```bash
+# Assemble the clean-room Boot PROM (plus split 64 KiB EPROM images and sample .flod overlay)
+nix develop --command make -C prom        # or plain `make -C prom` if sbcl is on PATH
+
+# Alternate Common Lisp runtime (ecl or clisp):
+IVASM_LISP=ecl make -C prom clean all
+
+# Inspect assembled sections, entry VMA, and overlay metadata:
+make -C prom inspect
+```
+
+Build outputs in `prom/build/`:
+- `custom-rom.dump` (`9,090 B`) — combined `IFEP promJ` image with 1bpp framebuffer console, 3-second interruptible countdown, and interactive SCSI `0..6` boot menu (FEPFS hard disks + ISO-9660 CD-ROMs).
+- `115988-custom.bin` + `115989-custom.bin` (`64 KiB` each) — split EPROM images matching physical 27C512 layout.
+- `custom-diag.flod` (`494 B`) — sample IFEP 328 dynamic overlay (`Show Emulator Info`).
+
+See [`docs/custom-boot-prom.md`](docs/custom-boot-prom.md) for the full architecture, LED codes, memory map, and `.flod` overlay guide.
+
 ---
 
 ## Quickstart
 
-1. Launch the GUI:
+1. Build the emulator and clean-room Boot PROM:
+   ```bash
+   nix develop --command make -C emu -j all
+   nix develop --command make -C prom
+   ```
+2. Launch the GUI:
    ```bash
    ./emu/build/ivory-xl1200                      # or: --config xl1200.scm
    ```
    Interactive GUI runs start **powered off** (`POWER OFF` on the front-panel LED strip).
-2. Open **Machine → Configure Machine...**:
-   - Under **Firmware & Memory**, browse to your Boot PROM low chip `115988-<rev>.bin` (the `115989-<rev>.bin` high chip is filled in automatically if it sits beside it; leave the high field empty for a combined 128 KiB `rom.dump`).
-   - Under **Disks & SCSI**, attach your FEPFS disk image (Target 0 / `FEP7:`) and optional Genera CD-ROM (Target 4 / `CART11:`).
-3. Click **Save & Power On** (or **Power On** in the top menu bar).
+3. Open **Machine → Configure Machine...**:
+   - Under **Firmware & Memory**, select `prom/build/custom-rom.dump` (leave **Boot PROM high** empty). *If you prefer to use original Symbolics Boot PROM dumps instead, select your low chip `115988-<rev>.bin` (its `115989-<rev>.bin` sibling is filled in automatically) or a combined 128 KiB `rom.dump`.*
+   - Under **Disks & SCSI**, attach your FEPFS disk image (Target 0 / `FEP7:`) and/or Genera 8.3 distribution CD-ROM (Target 4 / `CART11:`).
+4. Click **Save & Power On** (or **Power On** in the top menu bar). Press any key during the 3-second countdown to open the interactive SCSI `0..6` boot device menu, or let it auto-boot.
 
 From the command line:
 
 ```bash
-# Split Boot PROM chips (a lone --rom 115988-*.bin auto-pairs its 115989 sibling)
-./emu/build/ivory-xl1200 --rom 115988-e.bin --rom-hi 115989-e.bin --autostart
+# Boot directly with the clean-room Boot PROM (FEPFS disk and/or Genera 8.3 CD-ROM)
+./emu/build/ivory-xl1200 --rom prom/build/custom-rom.dump \
+  --disk-overlay disks/genera83.raw --cdrom genera-8-3.iso --autostart
 
-# Combined 128 KiB Boot PROM image
+# Optional: using original Symbolics Boot PROM dumps (split 115988/115989 or combined rom.dump)
+# A lone --rom 115988-*.bin auto-pairs its 115989 sibling.
+./emu/build/ivory-xl1200 --rom 115988-e.bin --rom-hi 115989-e.bin --autostart
 ./emu/build/ivory-xl1200 --rom rom.dump --autostart
 
 # Headless execution (--headless, --puppet, and --script always power on immediately)
-./emu/build/ivory-xl1200 --headless --rom 115988-e.bin --steps 1000000
+./emu/build/ivory-xl1200 --headless --rom prom/build/custom-rom.dump --steps 1000000
 ```
 
 Copy [`emu/xl1200.scm.example`](emu/xl1200.scm.example) to `xl1200.scm` to persist your machine identity, ROMs, SCSI targets, networking, serial ports, and custom `s7` actions:
 
 ```scheme
 (define-machine
-  :rom       '("115988-e.bin" "115989-e.bin")   ; or a single string: "rom.dump"
+  :rom       "prom/build/custom-rom.dump"       ; or original split '("115988-e.bin" "115989-e.bin")
   :autostart #f                                 ; GUI starts powered off by default
   ...)
 ```
@@ -109,16 +139,15 @@ Copy [`emu/xl1200.scm.example`](emu/xl1200.scm.example) to `xl1200.scm` to persi
 
 ## Files You Must Supply
 
-None of the following files are distributed with or linked from this repository:
+None of the following Symbolics assets are distributed with or linked from this repository. With the included clean-room Boot PROM (`prom/`), you only need a user-supplied Genera 8.3 CD-ROM (not OpenGenera) or an existing XL1200/MacIvory disk image:
 
 | Asset | Expected file name(s) | Format |
 | :--- | :--- | :--- |
-| **Boot PROM** *(required unless using `prom/`)* | `115988-<rev>.bin` (low) + `115989-<rev>.bin` (high) | Two raw 64 KiB EPROM dumps, *or* build `prom/build/custom-rom.dump` via `make -C prom` |
-| | *or* one combined image (e.g. `rom.dump`) | 128 KiB `IFEP prom` image (low chip followed by high chip) |
-| **IFEP kernel / overlay** *(optional)* | any | `IFEP prom` sectioned format |
+| **Distribution CD-ROM** *(for fresh install)* | `*.iso` | Genera 8.3 ISO 9660 distribution image (2,048-byte sectors, not OpenGenera) |
+| **FEP / LMFS disk images** *(optional)* | any | Raw XL1200 SCSI disk (1,280-byte sectors), or MacIvory raw/APM/HFS image convertible via `ivory-fep-convert` |
 | **Genera world** *(optional)* | `*.ilod`, `*.vlod` | Ivory world load file |
-| **FEP / LMFS disk images** *(optional)* | any | Raw SCSI disk image, 1,280-byte sectors |
-| **Distribution CD-ROM** *(optional)* | `*.iso` | ISO 9660 image (2,048-byte sectors) |
+| **IFEP kernel / overlay** *(optional)* | `*.fep`, `*.flod` | Disk/CD-resident IFEP kernel & dynamic overlays (included on Genera 8.3 media) |
+| **Original Boot PROM** *(optional — `prom/` included)* | `115988-<rev>.bin` + `115989-<rev>.bin`, *or* `rom.dump` | Two 64 KiB EPROM dumps or combined 128 KiB `IFEP prom` image (only needed if you specifically want the stock Symbolics Device PROM) |
 
 ### Optional public reference material
 

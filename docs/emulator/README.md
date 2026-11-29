@@ -195,27 +195,31 @@ nix develop .#mingw --command make -C emu test-e2e-win TARGET_OS=windows
 ### Unit & End-to-End Test Matrix (ROM-Optional)
 | Command | Scope | ROM Behavior |
 | :--- | :--- | :--- |
-| `make -C emu test` | Runs all 15 C unit/integration test binaries (`test_loader`, `test_mem`, `test_cpu_core`, `test_isa_ops`, `test_merlin`, `test_eth`, `test_console`, `test_keymap`, `test_fep_convert`, `test_debug_ctl`, `test_bug_report`, `test_snapshot_reload`, `test_s7_config`, `test_serial_host`, `test_ui_workbench`) | Exit code `77` is counted as `SKIP` ([test_rom_fixture.h](../../emu/tests/test_rom_fixture.h)) |
+| `make -C emu test` | Runs all 16 C unit/integration test binaries (`test_loader`, `test_mem`, `test_cpu_core`, `test_isa_ops`, `test_disasm`, `test_merlin`, `test_eth`, `test_console`, `test_keymap`, `test_fep_convert`, `test_debug_ctl`, `test_bug_report`, `test_snapshot_reload`, `test_s7_config`, `test_serial_host`, `test_ui_workbench`) | Exit code `77` is counted as `SKIP` ([test_rom_fixture.h](../../emu/tests/test_rom_fixture.h)) |
 | `make -C emu test-e2e` | Runs `tests/test_e2e_puppet.sh` and portable `tests/e2e_suite.scm` (headless + GUI `--eval`/`--script`, live `AF_UNIX` + TCP IPC, `.snap`, FEP tools) | Reports `[SKIP]` and exits `0` when ROM dumps are absent |
-| `make -C emu test-win TARGET_OS=windows` | Runs all 15 `.exe` unit tests under Wine (`WINEDEBUG=-all`) | Exit code `77` counted as `SKIP` |
+| `make -C emu test-win TARGET_OS=windows` | Runs all 16 `.exe` unit tests under Wine (`WINEDEBUG=-all`) | Exit code `77` counted as `SKIP` |
 | `make -C emu test-e2e-win TARGET_OS=windows` | Runs `tests/e2e_suite.scm` under Wine against `build-win/ivory-xl1200.exe` | Reports `SKIP` and exits `0` when ROMs are absent |
 
-ROM discovery for tests checks `IVORY_FEP_ROM_DIR`, then `../ivory-fep-roms/fep330` and `ivory-fep-roms/fep330`, preferring the authentic chip pair `115988-e.bin` + `115989-e.bin` and falling back to combined `rom.dump` (never bundled in the repository).
+ROM discovery for stock-PROM regression tests checks `IVORY_FEP_ROM_DIR`, then `../ivory-fep-roms/fep330` and `ivory-fep-roms/fep330`, preferring the authentic chip pair `115988-e.bin` + `115989-e.bin` and falling back to combined `rom.dump` (never bundled in the repository). For interactive booting without proprietary ROM dumps, build the included clean-room Boot PROM via `make -C prom` ([`docs/custom-boot-prom.md`](../custom-boot-prom.md)).
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Build emulator, core shared library, and IFEP tool
+# 1. Build emulator, core shared library, IFEP tool, and clean-room Boot PROM
 nix develop --command make -C emu -j all
+nix develop --command make -C prom
 
-# 2. Run GUI (starts powered off: configure split PROMs 115988/115989 in Machine Setup, then click Power On)
+# 2. Run GUI (starts powered off: select prom/build/custom-rom.dump in Machine Setup, then click Power On)
 ./emu/build/ivory-xl1200 --config emu/xl1200.scm.example
 
-# 3. Boot immediately in GUI (--autostart) or headless with split FEP 3.30 ROMs
-./emu/build/ivory-xl1200 --config emu/xl1200.scm.example --autostart
+# 3. Boot directly with the clean-room Boot PROM (FEPFS disk or Genera 8.3 CD-ROM)
+./emu/build/ivory-xl1200 --rom prom/build/custom-rom.dump --cdrom genera-8-3.iso --autostart
+
+# 4. Optional: boot original Symbolics split FEP 3.30 ROMs if you have them
 ./emu/build/ivory-xl1200 --headless --rom path/to/115988-e.bin --rom-hi path/to/115989-e.bin
+```
 
 # 4. Attach interactively to a running emulator's live debug socket
 ./scripts/xl1200-ctl.sh --list

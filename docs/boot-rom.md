@@ -3,7 +3,7 @@
 This document specifies the Symbolics XL1200 / Merlin-II Front End Processor (FEP) Boot PROM binary container format (`IFEP prom`), two-chip physical EPROM storage (`115988` + `115989`), emulator loading rules, and Stage-0 Boot Communication Area (`*BOOT-SPY-PC*`).
 
 > [!NOTE]
-> **User-Supplied Firmware Policy**: Physical Symbolics Boot PROM dumps and Genera media are third-party proprietary assets and are **not** distributed in this repository (all paths under `ivory-fep-roms/`, `genera-original/`, `macivory/`, and `docs/reference/macivory/` are git-ignored local-only files). Supply your own EPROM dumps locally to run full hardware boot.
+> **Original Boot PROMs Are Optional**: Physical Symbolics Boot PROM dumps and Genera media are third-party proprietary assets and are **not** distributed in this repository (all paths under `ivory-fep-roms/`, `genera-original/`, `macivory/`, and `docs/reference/macivory/` are git-ignored local-only files). You do **not** need original EPROM dumps to boot `ivory-xl1200` — build the included clean-room open-source Boot PROM (`make -C prom` → `prom/build/custom-rom.dump`; see [`docs/custom-boot-prom.md`](custom-boot-prom.md)). This specification documents the `IFEP prom` container format used by both `prom/` and optional physical `115988`/`115989` EPROM dumps.
 
 ---
 

@@ -15,13 +15,13 @@ title = "Linux & Windows"
 detail = "SDL3, microui, s7 Scheme, Wine CI"
 
 [quickstart]
-buildHeading = "1. Build with `scripts/build.sh` (Nix)"
+buildHeading = "1. Build Emulator & Clean-Room Boot PROM"
 buildCommands = """
-# Interactive target selector:
-./scripts/build.sh
-
-# Local Linux binaries (+ 15 unit test suites):
+# Build local Linux binaries (+ 16 unit test suites):
 ./scripts/build.sh linux --test
+
+# Assemble clean-room open-source Boot PROM (prom/build/custom-rom.dump):
+nix develop --command make -C prom
 
 # Windows x86_64 cross-build + .zip archive:
 ./scripts/build.sh windows --test
@@ -32,19 +32,20 @@ buildCommands = """
 # Live-reloading local website preview (hugo server):
 ./scripts/build.sh site --serve"""
 
-bootHeading = "2. Boot Your Own Boot PROM"
+bootHeading = "2. Boot with Clean-Room PROM (or Optional Original ROMs)"
 bootCommands = """
-# Launch GUI (starts powered off; configure ROMs & SCSI in Machine Setup):
+# Launch GUI (starts powered off; select prom/build/custom-rom.dump in Machine Setup):
 ./emu/build/ivory-xl1200 --config emu/xl1200.scm.example
 
-# Or boot directly from split 64 KiB EPROM dumps:
-./emu/build/ivory-xl1200 \\
-  --rom 115988-e.bin --rom-hi 115989-e.bin --autostart
+# Boot directly from a Genera 8.3 CD-ROM or FEPFS disk (press any key in 3s for SCSI menu):
+./emu/build/ivory-xl1200 --rom prom/build/custom-rom.dump \\
+  --disk-overlay disks/genera83.raw --cdrom genera-8-3.iso --autostart
 
-# Or a combined 128 KiB IFEP prom image:
+# Optional — boot original Symbolics Boot PROM dumps if you have them:
+./emu/build/ivory-xl1200 --rom 115988-e.bin --rom-hi 115989-e.bin --autostart
 ./emu/build/ivory-xl1200 --rom rom.dump --autostart"""
 
-nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0`, then run `make -C emu -j all test`."
+nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0` (`make -C emu -j all test`), plus `sbcl`, `ecl`, or `clisp` to assemble the clean-room Boot PROM (`make -C prom`)."
 
 [[hardwareBullets]]
 label = "Motherboard & I/O"

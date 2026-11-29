@@ -8,8 +8,12 @@ It covers both the **automated unattended installer** ([`scripts/install-genera-
 
 ## 1. Prerequisites, Workspace Assets & Disk Sizing
 
-### Required Workspace Assets (User-Supplied, Local-Only)
-- **IFEP 3.30 Boot PROM**: `ivory-fep-roms/fep330/rom.dump` (128 KiB combined image, or split 64 KiB EPROMs `115988-e.bin` + `115989-e.bin`; user-supplied, git-ignored)
+### Workspace Assets & Build Prerequisites
+- **Boot PROM**: Build the included clean-room open-source Boot PROM (`prom/build/custom-rom.dump`, no proprietary ROM dump needed):
+  ```bash
+  nix develop --command make -C prom
+  ```
+  *(Optional: if you prefer to run the stock Symbolics Device PROM instead, you can supply your own IFEP 3.30 dump at `ivory-fep-roms/fep330/rom.dump` or split `115988-e.bin` + `115989-e.bin`.)*
 - **Genera 8.3 Master Distribution CD-ROM (P.N. 995854)**: `macivory/macivory_cdrom.iso` (608 MiB ISO 9660 image containing bootable `IFEP Kernel` at LBA `158514`, `/DISTRIBUTION/*.TAPE`, `/WORLDS/`, and `/SYS/`; user-supplied, git-ignored)
 - **Emulator & Disk Utility**: Build `emu/build/ivory-xl1200` and `emu/build/ivory-fep-convert`:
   ```bash
@@ -87,27 +91,29 @@ This creates `emu/disks/xl1200_clean_fep0.raw` and boots `ivory-xl1200` with `--
 ```bash
 ./emu/build/ivory-fep-convert --create-fepfs emu/disks/xl1200_clean_fep0.raw --size-mb 512
 ./emu/build/ivory-xl1200 \
-  --rom ivory-fep-roms/fep330/rom.dump \
+  --rom prom/build/custom-rom.dump \
   --disk-rw emu/disks/xl1200_clean_fep0.raw \
-  --cdrom macivory/macivory_cdrom.iso
+  --cdrom macivory/macivory_cdrom.iso --autostart
+# (Or pass --rom ivory-fep-roms/fep330/rom.dump if using an original Symbolics Boot PROM)
 ```
 
 ---
 
-### Phase 2 — Boot `IFEP Kernel` from CD-ROM via Device PROM
+### Phase 2 — Boot `IFEP Kernel` from CD-ROM
 
-1. During the ~7-second Device PROM auto-boot countdown, press **`Space`** to enter the boot menu:
-   ```text
-   0: Load kernel from disk
-   1: Load kernel from tape or CD-ROM
-   Enter a choice, or abort to return to automatic mode:
-   ```
-2. Answer each prompt followed by **`Return`**:
-   - **`1`** — Load kernel from tape or CD-ROM
-   - **`4`** — SCSI target ID of the CD-ROM drive
-   - **`Y`** — Confirm loading from the detected CD-ROM
-   - **`Y`** — Confirm booting `IFEP Kernel`
-3. The Device PROM loads `IFEP Kernel` from ISO 9660 LBA `158514` and stops at:
+- **With the Clean-Room Boot PROM (`prom/build/custom-rom.dump`)**:
+  1. On a freshly formatted empty disk (which has no `FEPF` kernel yet), simply let the 3-second countdown finish — the PROM automatically selects `CART11:` (SCSI ID 4, ISO-9660 LBA `158514`) and loads `I325_BOL.FEP`.
+  2. If a bootable disk is already present and you want to force CD-ROM boot, press **any key** during `Press any key within 3s to select SCSI boot device... 3 2 1`, then type **`4`** to select `CART11:`.
+- **Optional — With an Original Symbolics IFEP 3.30 Device PROM (`rom.dump` / `115988`+`115989`)**:
+  1. During the ~7-second Device PROM auto-boot countdown, press **`Space`** to enter the boot menu:
+     ```text
+     0: Load kernel from disk
+     1: Load kernel from tape or CD-ROM
+     Enter a choice, or abort to return to automatic mode:
+     ```
+  2. Answer each prompt followed by **`Return`**: **`1`** (tape/CD-ROM) → **`4`** (SCSI ID 4) → **`Y`** (confirm CD-ROM) → **`Y`** (boot `IFEP Kernel`).
+
+Either Boot PROM loads `IFEP Kernel` from ISO 9660 LBA `158514` and stops at:
    ```text
    FEP Command:
    ```
