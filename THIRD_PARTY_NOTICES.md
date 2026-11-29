@@ -55,6 +55,12 @@ OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 ```
 
+### Michroma — `site/static/assets/fonts/michroma-latin-400-normal.woff2`
+
+- Designer: Vernon Adams (via Google Fonts / `@fontsource/michroma`)
+- Upstream: <https://github.com/googlefonts/michroma>
+- License: SIL Open Font License 1.1 (OFL-1.1)
+
 ## Referenced, not distributed
 
 ### Symbolics material
