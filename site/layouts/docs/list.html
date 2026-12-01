@@ -10,7 +10,7 @@
     </div>
     <div class="pane-body doc-content">
       <h1>Ivory XL1200 Documentation</h1>
-      {{ .Content }}
+      {{ partial "render_prose.html" (dict "page" . "content" .Content) }}
       {{- range $sec := $catalog.sections }}
         {{- $items := where $docs "section" $sec -}}
         {{- if $items }}

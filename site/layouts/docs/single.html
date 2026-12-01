@@ -40,7 +40,7 @@
       </span>
     </div>
     <div class="pane-body doc-content">
-      {{ $content | safeHTML }}
+      {{ partial "render_prose.html" (dict "page" . "content" $content) }}
       {{ partial "related_datasheets.html" (dict "page" . "meta" $meta "datasheets" $datasheets) }}
       <nav class="doc-pager" aria-label="Document Pagination">
         {{- if $prev }}

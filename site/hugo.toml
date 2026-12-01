@@ -14,6 +14,7 @@ disableKinds = ["taxonomy", "term", "RSS", "sitemap"]
   brandTitle = "Symbolics XL1200 Emulator"
   wholineStatus = "Symbolics Ivory XL1200  |  C11  |  MIT"
   bitsaversMirror = "https://www.mirrorservice.org/sites/www.bitsavers.org/"
+  humanAuthor = "human"
 
 [markup]
   [markup.tableOfContents]

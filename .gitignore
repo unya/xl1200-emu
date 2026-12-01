@@ -37,6 +37,7 @@ result-*
 /genera-original/
 /hostfs/
 
-# Local agent teamwork & todo directories
+# Local agent teamwork, todo & worktree directories
 /.agents/teamwork/
 /.agents/todos/
+/.worktrees/

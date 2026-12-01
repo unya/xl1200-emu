@@ -1,0 +1,50 @@
+{{- /* Transform inline HUMAN:START ... HUMAN:END comment fences into
+       Genera-styled human-prose frames and validate marker balance.
+       Expects dict: page (Page), content (optional HTML string). */ -}}
+{{- $page := .page -}}
+{{- $html := printf "%s" (.content | default $page.Content) -}}
+{{- $pagePath := "page" -}}
+{{- with $page.File }}{{ $pagePath = .Path }}{{ end -}}
+
+{{- $tokens := findRESubmatch `(?i)<!--\s*HUMAN:(START(?:\s+.*?)?|END)\s*-->` $html -}}
+{{- if $tokens -}}
+  {{- $depth := 0 -}}
+  {{- range $tokens -}}
+    {{- $full := index . 0 -}}
+    {{- $directive := upper (index . 1) -}}
+    {{- if strings.HasPrefix $directive "START" -}}
+      {{- if gt $depth 0 -}}
+        {{- errorf "Nested HUMAN:START marker in %s" $pagePath -}}
+      {{- end -}}
+      {{- $depth = add $depth 1 -}}
+      {{- $author := "" -}}
+      {{- $title := "" -}}
+      {{- $date := "" -}}
+      {{- with findRESubmatch `(?i)\bauthor="([^"]*)"` $full 1 -}}
+        {{- $author = strings.TrimSpace (index (index . 0) 1) -}}
+      {{- end -}}
+      {{- with findRESubmatch `(?i)\btitle="([^"]*)"` $full 1 -}}
+        {{- $title = strings.TrimSpace (index (index . 0) 1) -}}
+      {{- end -}}
+      {{- with findRESubmatch `(?i)\bdate="([^"]*)"` $full 1 -}}
+        {{- $date = strings.TrimSpace (index (index . 0) 1) -}}
+      {{- end -}}
+      {{- $openHtml := partial "human_prose_open.html" (dict "author" $author "title" $title "date" $date) -}}
+      {{- $html = replace $html $full $openHtml 1 -}}
+    {{- else -}}
+      {{- if eq $depth 0 -}}
+        {{- errorf "Unmatched HUMAN:END marker in %s" $pagePath -}}
+      {{- end -}}
+      {{- $depth = sub $depth 1 -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if ne $depth 0 -}}
+    {{- errorf "Unclosed HUMAN:START marker in %s" $pagePath -}}
+  {{- end -}}
+
+  {{- /* Deduplicate optional GitHub-visible horizontal rule and HUMAN label line inside fences */ -}}
+  {{- $html = replaceRE `(<div class="human-prose-body">)\s*<hr\s*/?>\s*` "$1\n" $html -}}
+  {{- $html = replaceRE `(?i)(<div class="human-prose-body">)\s*<p>\s*<strong>(?:<code>)?\s*HUMAN(?:-WRITTEN)?\s*(?:</code>)?</strong>(?:\s*(?:—|--|&mdash;|·|&middot;|\|)?\s*<em>[^<]*</em>)?\s*</p>\s*` "$1\n" $html -}}
+  {{- $html = replaceRE `(?i)\s*(?:<hr\s*/?>\s*)?<!--\s*HUMAN:END\s*-->` "\n</div>\n</section>" $html -}}
+{{- end -}}
+{{- $html | safeHTML -}}

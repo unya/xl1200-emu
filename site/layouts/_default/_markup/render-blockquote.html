@@ -1,4 +1,9 @@
-{{- if eq .Type "alert" -}}
+{{- if and (eq .Type "alert") (eq (upper .AlertType) "HUMAN") -}}
+  {{- partial "human_prose_open.html" (dict "title" .AlertTitle) -}}
+  {{ .Text }}
+  </div>
+</section>
+{{- else if eq .Type "alert" -}}
   {{- $kind := upper .AlertType -}}
   {{- $cls := "callout callout-note" -}}
   {{- if eq $kind "IMPORTANT" }}{{ $cls = "callout callout-important" }}{{ end -}}
@@ -9,5 +14,21 @@
     {{ .Text }}
   </div>
 {{- else -}}
+  {{- /* Fallback in case a custom [!HUMAN] blockquote alert is parsed as a plain blockquote */ -}}
+  {{- $humanMatch := findRESubmatch `(?is)^\s*<p>\[!HUMAN(?:[ \t]+([^<\n]+?))?\](?:<br\s*/?>|\s*</p>|\s+)` .Text 1 -}}
+  {{- if $humanMatch -}}
+    {{- $title := strings.TrimSpace (index (index $humanMatch 0) 1) -}}
+    {{- $body := .Text -}}
+    {{- if findRE `(?is)^\s*<p>\[!HUMAN(?:[ \t]+[^<\n]+?)?\]\s*</p>` $body -}}
+      {{- $body = replaceRE `(?is)^\s*<p>\[!HUMAN(?:[ \t]+[^<\n]+?)?\]\s*</p>\s*` "" $body -}}
+    {{- else -}}
+      {{- $body = replaceRE `(?is)^\s*<p>\[!HUMAN(?:[ \t]+[^<\n]+?)?\](?:<br\s*/?>|\s+)` "<p>" $body -}}
+    {{- end -}}
+    {{- partial "human_prose_open.html" (dict "title" $title) -}}
+    {{ $body | safeHTML }}
+    </div>
+</section>
+  {{- else -}}
   <blockquote>{{ .Text }}</blockquote>
+  {{- end -}}
 {{- end -}}

@@ -69,6 +69,7 @@ Whenever an agent completes a work session, milestone, or significant investigat
 3. **No Fake String Emitters or Mock Assertions**: Never inject hardcoded strings (`"FEP> "`, etc.) into guest memory or console buffers. Verify real CPU progression (`instr_count`/`cycle_count`, authentic PC/SP/FP/LP trajectories, real VRAM bitmaps, genuine hardware register/DMA transactions).
 4. **Permitted Scope for Hand-Assembled Code**: Narrow, isolated micro-unit tests in `emu/tests/test_{isa_ops,cpu_core,mem}.c` verifying single instruction/memory contracts only. Strictly forbidden in E2E/integration suites.
 5. **Honest Error Propagation**: `ivory-xl1200` (`emu/src/main.c`) must never suppress halts, swallow unhandled opcodes, or fake exit code 0 on guest faults.
+6. **Immutable Human-Written Prose**: NEVER modify, reword, reformat, spellcheck, or delete human-attributed prose marked with either `> [!HUMAN]` blockquotes or `<!-- HUMAN:START ... -->` … `<!-- HUMAN:END -->` fences, and NEVER author text inside those markers pretending to be human. Even during documentation refreshes, link repairs, or "deslopify" sweeps, leave human blocks untouched and report any broken links or typos to the user instead. After editing documentation, run `scripts/check-human-prose.sh --against master` (or `@-`) to verify zero drift.
 
 ---
 

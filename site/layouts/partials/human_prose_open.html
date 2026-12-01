@@ -1,0 +1,24 @@
+{{- /* Render the opening chrome for a human-written prose frame.
+       Expects dict: author (optional), title (optional), date (optional). */ -}}
+{{- $author := .author | default (site.Params.humanAuthor | default "human") -}}
+{{- $title := .title | default "" -}}
+{{- $date := .date | default "" -}}
+{{- $wholine := printf "Written by %s — protected from LLM edits" $author -}}
+<section class="human-prose" aria-label="Human-written prose" data-wholine="{{ $wholine }}">
+  <div class="human-prose-bar">
+    <span class="human-prose-bar-left">
+      <span class="human-prose-badge">
+        <svg class="human-prose-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+          <path d="M11.5 2.5L13.5 4.5L5.5 12.5L2.5 13.5L3.5 10.5Z"/>
+          <path d="M9.5 4.5L11.5 6.5"/>
+        </svg>
+        <span>Written by {{ $author }}</span>
+      </span>
+      {{- with $title }}<span class="human-prose-title">{{ . }}</span>{{ end }}
+    </span>
+    <span class="human-prose-bar-right">
+      {{- with $date }}<span class="human-prose-date">{{ . }}</span>{{ end }}
+      <span class="human-prose-lock">Unedited by AI</span>
+    </span>
+  </div>
+  <div class="human-prose-body">

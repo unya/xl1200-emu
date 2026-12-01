@@ -20,7 +20,7 @@
           {{- partial "ai_stamp.html" . }}
           <h1 class="hero-title">{{ .Params.heroTitle }}</h1>
           <div class="hero-lead doc-content">
-            {{ .Content }}
+            {{ partial "render_prose.html" (dict "page" . "content" .Content) }}
           </div>
           <div class="quick-links-row">
             <a href="#quickstart">Quickstart &amp; Build</a>

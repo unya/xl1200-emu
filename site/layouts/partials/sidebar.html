@@ -5,6 +5,7 @@
 {{- $dsPage := site.GetPage "/datasheets" -}}
 
 <aside class="docs-sidebar" aria-label="Documentation Navigation">
+  {{- partial "ai_stamp.html" (dict "class" "ai-stamp-sidebar") }}
   <input id="doc-filter" class="sidebar-filter" type="search" placeholder="Filter docs or status..." aria-label="Filter documentation">
 
   <div class="sidebar-section">

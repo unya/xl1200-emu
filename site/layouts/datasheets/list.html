@@ -18,7 +18,7 @@
     </div>
     <div class="pane-body doc-content">
       <h1>XL1200, Merlin-II &amp; VME Component Datasheets</h1>
-      {{ .Content }}
+      {{ partial "render_prose.html" (dict "page" . "content" .Content) }}
       <table>
         <thead>
           <tr>
