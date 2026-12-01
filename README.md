@@ -50,7 +50,22 @@ The emulated platform covers the Merlin-II motherboard, Weitek W3x64 floating-po
 
 ## Easy Build & Packaging
 
-With Nix installed, [`scripts/build.sh`](scripts/build.sh) sets up the toolchain and builds selectable targets:
+The top-level [`Makefile`](Makefile) exposes all local builds, cross-platform distribution bundles, test suites, and the Hugo live-reload dev server (automatically wrapping commands in `nix develop` when Nix is installed and you are outside a dev shell; override with `USE_NIX=0`):
+
+```bash
+make                     # list all targets and tunable variables (HUGO_PORT, JOBS, USE_NIX, ...)
+make all                 # build local emulator (emu/), clean-room Boot PROM (prom/), and Hugo site (_site/)
+make emu                 # build C11 emulator (ivory-xl1200, libivory_core.so, ivory-fep-convert)
+make prom                # assemble clean-room Boot PROM (custom-rom.dump + 115988/115989) & custom-diag.flod
+make site-serve          # start Hugo live-reload dev server at http://127.0.0.1:1313/ (aliases: make serve, make dev)
+make test                # run emulator unit tests, ivasm SBCL suite, and human-prose lint
+make windows             # Win64 cross-build + .zip archive (dist/ivory-xl1200-windows-x86_64.zip)
+make linux-bundle        # self-contained Linux .tar.gz + .run (bundled ld-linux, no FUSE)
+make dist-all            # build all distribution artifacts (linux, windows, linux-bundle, site, prom)
+make clean               # remove emu/, prom/, _site/, and dist/ build outputs
+```
+
+You can also invoke [`scripts/build.sh`](scripts/build.sh) directly for an interactive menu or `--test` staging flags:
 
 ```bash
 ./scripts/build.sh                   # interactive target menu
@@ -61,20 +76,20 @@ With Nix installed, [`scripts/build.sh`](scripts/build.sh) sets up the toolchain
 ./scripts/build.sh all --test        # build all targets
 ```
 
-Direct Nix and `make` commands also work:
+Direct Nix and sub-directory `make` commands also work:
 
 ```bash
 nix build                 # result/bin/{ivory-xl1200,libivory_core.so,ivory-fep-convert}
 nix build .#windows       # Windows x86_64 distribution bundle
 nix build .#linux-bundle  # self-contained Linux x86_64 .tar.gz and .run
 nix build .#site          # static website + documentation
-nix develop               # dev shell with SDL3, libslirp, glib, zip, patchelf, makeself, python3
+nix develop               # dev shell with SDL3, libslirp, glib, zip, patchelf, makeself, hugo, sbcl
 make -C emu -j all test   # build into emu/build/ and run 16 unit tests (exit 77 = SKIP without ROM)
 make -C prom              # assemble clean-room Boot PROM (custom-rom.dump + 115988/115989) & custom-diag.flod
 make -C tools/ivasm test-all  # run SBCL/ECL/CLISP, C<->CL golden & round-trip assembler suites
 ```
 
-Without Nix, you need a C11 compiler (`gcc` or `clang`), GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0`.
+Without Nix, install a C11 compiler (`gcc` or `clang`), GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0` (plus `sbcl`, `ecl`, or `clisp` for `prom/`, and `hugo` for `site/`), then run the same top-level `make` targets directly.
 
 ### Building the Clean-Room Boot PROM
 
@@ -104,8 +119,7 @@ See [`docs/custom-boot-prom.md`](docs/custom-boot-prom.md) for the full architec
 
 1. Build the emulator and clean-room Boot PROM:
    ```bash
-   nix develop --command make -C emu -j all
-   nix develop --command make -C prom
+   make emu prom          # or `make all` to also build the static site into _site/
    ```
 2. Launch the GUI:
    ```bash
@@ -170,7 +184,7 @@ scripts/fetch-assets.sh --check       # verify sha256 of local copies (offline)
 
 ## Documentation, History & Roadmap
 
-All documentation below is also published on the **[GitHub Pages documentation site](https://unya.github.io/xl1200-emu/)** (or preview locally via `./scripts/build.sh site --serve`):
+All documentation below is also published on the **[GitHub Pages documentation site](https://unya.github.io/xl1200-emu/)** (or preview locally via `make site-serve`):
 
 - **[Project History](docs/HISTORY.md)** — From 2018 manual research through the Rust prototype, the from-scratch C11 reboot, and notes from the agent swarm.
 - **[Engineering Roadmap](docs/ROADMAP.md)** — Completed milestones (acceleration, GUI/`s7`/Windows, symbolic debugger/profiler, `ivasm` assembler, clean-room Boot PROM) and remaining next-phase plans (audio, Chaosnet/PCAP/Npcap networking, memory expansion, shared VMEbus, paravirtual `IVPV`, VME color graphics, portability/CI).
@@ -207,6 +221,7 @@ All documentation below is also published on the **[GitHub Pages documentation s
 ├── site/                    # Hugo static site (hugo.toml, content/, data/, layouts/, static/)
 ├── scripts/                 # build.sh, build-site.sh, fetch-assets.sh, xl1200-ctl.{sh,py}, disk/install helpers
 ├── .github/workflows/       # GitHub Pages static site deployment workflow
+├── Makefile                 # Top-level build, test, packaging, and Hugo dev-server targets (`make help`)
 ├── flake.nix                # Nix packages (.#default, .#windows, .#linux-bundle, .#site) + dev shells
 ├── LICENSE                  # MIT
 └── THIRD_PARTY_NOTICES.md

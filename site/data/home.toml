@@ -15,22 +15,24 @@ title = "Linux & Windows"
 detail = "SDL3, microui, s7 Scheme, Wine CI"
 
 [quickstart]
-buildHeading = "1. Build Emulator & Boot PROM"
+buildHeading = "1. Build Everything or Preview the Site (`Makefile`)"
 buildCommands = """
-# Build local Linux binaries (+ 16 unit test suites):
-./scripts/build.sh linux --test
+# Show all top-level targets & variables (auto-enters nix develop when outside a shell):
+make
 
-# Assemble the open-source Boot PROM (prom/build/custom-rom.dump):
-nix develop --command make -C prom
+# Build local emulator, open-source Boot PROM, and static site:
+make all                 # or individually: make emu / make prom / make site
 
-# Windows x86_64 cross-build + .zip archive:
-./scripts/build.sh windows --test
+# Run unit tests (C11 emulator, ivasm SBCL suite, human-prose lint):
+make test
 
-# Self-contained Linux .tar.gz + .run (zero FUSE):
-./scripts/build.sh linux-bundle
+# Start live-reloading Hugo dev server at http://127.0.0.1:1313/:
+make site-serve          # aliases: make serve, make dev (HUGO_PORT=8080 optional)
 
-# Live-reloading local website preview (hugo server):
-./scripts/build.sh site --serve"""
+# Cross-platform & release bundles (Linux, Windows .zip, self-contained .run):
+make windows             # MinGW-w64 Windows x86_64 + .zip
+make linux-bundle        # self-contained Linux .tar.gz + .run (zero FUSE)
+make dist-all            # build all distribution artifacts + Boot PROM"""
 
 bootHeading = "2. Boot with Included PROM (or Optional Original ROMs)"
 bootCommands = """
@@ -45,7 +47,7 @@ bootCommands = """
 ./emu/build/ivory-xl1200 --rom 115988-e.bin --rom-hi 115989-e.bin --autostart
 ./emu/build/ivory-xl1200 --rom rom.dump --autostart"""
 
-nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0` (`make -C emu -j all test`), plus `sbcl`, `ecl`, or `clisp` to assemble the Boot PROM (`make -C prom`)."
+nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0`, plus `sbcl`/`ecl`/`clisp` for `prom/` and `hugo` for `site/` — then run the same top-level `make` targets directly (`USE_NIX=0`)."
 
 [[hardwareBullets]]
 label = "Motherboard & I/O"

@@ -177,7 +177,8 @@ ivory/
 │   ├── emulator/                  # C11 emulator component specifications
 │   ├── hardware-reference/        # 6-volume hardware reference + ivory_hw.h
 │   └── *.md                       # Architecture index, Boot PROM & ivasm manuals, TROUBLESHOOTING, plans
-├── scripts/                       # xl1200-ctl.{sh,py}, xl1200-disk.sh, run-xl1200-*.sh, fetch-assets.sh
+├── scripts/                       # xl1200-ctl.{sh,py}, xl1200-disk.sh, run-xl1200-*.sh, fetch-assets.sh, check-human-prose.sh
+├── Makefile                       # Top-level entry point for all builds, tests, and Hugo dev server (`make help`)
 └── flake.nix                      # Nix packages (.#default, .#windows, .#linux-bundle, .#site) & devShells
 ```
 
@@ -185,7 +186,25 @@ ivory/
 
 ## 7. Build, Test & Development Workflow
 
-### 7.1 Linux & Windows (MinGW-w64 / Wine) Commands
+### 7.1 Top-Level `Makefile` Entry Point
+Run `make` (or `make help`) from the repository root to list every target. Outside a Nix shell, targets automatically wrap commands in `nix develop --command` when Nix is available (override with `USE_NIX=0` or `USE_NIX=1`):
+
+```bash
+make all                 # build emu/ (C11 emulator), prom/ (Boot PROM), and site/ (_site/)
+make emu                 # build ivory-xl1200, libivory_core.so, ivory-fep-convert
+make prom                # assemble Boot PROM v1.1 (custom-rom.dump + 115988/115989) & custom-diag.flod
+make site                # build minified Hugo static website into _site/
+make site-serve          # live-reloading Hugo dev server at http://127.0.0.1:1313/ (aliases: serve, dev)
+make dist-all            # build all distribution bundles (linux, windows, linux-bundle, site, prom)
+make test                # run emulator unit tests, ivasm SBCL suite, and human-prose lint
+make test-e2e            # run puppet E2E suite (skips without ROM)
+make test-win            # cross-compile Windows target and run Wine unit test suite
+make test-ivasm          # run SBCL/ECL/CLISP, C<->CL golden & round-trip assembler suites
+make check-human-prose   # verify balanced human-prose markers (set AGAINST=master for diff check)
+make clean               # clean emu/, prom/, _site/, and dist/
+```
+
+### 7.2 Direct Component & Nix Commands
 ```bash
 # Linux native build & full verification (16 unit suites + 6 puppet E2E + s7 E2E)
 nix develop --command make -C emu -j all
@@ -207,7 +226,7 @@ nix build .#site
 nix develop .#mingw --command make -C emu TARGET_OS=windows dist-win test-win test-e2e-win
 ```
 
-### 7.2 CLI Quickstart
+### 7.3 CLI Quickstart
 ```bash
 # GUI (starts powered off; open Machine Setup -> Save & Power On)
 ./emu/build/ivory-xl1200 --config emu/xl1200.scm
@@ -232,7 +251,7 @@ python3 scripts/xl1200-ctl.py sample-sym 300 100 /tmp/genera.folded
 ./scripts/xl1200-disk.sh batch scratch:512 backup:tape --dir disks/
 ```
 
-### 7.3 Version Control & Worklogs
+### 7.4 Version Control & Worklogs
 - Always pass `--no-pager` to Jujutsu (`jj status --no-pager`, `jj diff --no-pager`, `jj log --no-pager`).
 - Record completed milestones in `.agents/worklog/<YYYY-MM-DDTHH-MM-SS.md>` and commit with `jj commit -m "..." --no-pager`.
 
