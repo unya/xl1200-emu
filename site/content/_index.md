@@ -9,8 +9,8 @@ heroCaption: "Unmodified Genera 8.3 running on emulated XL1200 Merlin-II hardwar
 ---
 
 A register-level emulator for the Symbolics XL1200 workstation and its
-40-bit tagged Ivory Rev 4/4A VLSI processor, written in C11. It boots unmodified
-Symbolics IFEP kernels and Genera 8.3 using either the included open-source
+40-bit tagged Ivory Rev 4A VLSI processor, written in C11. It boots unmodified
+Symbolics firmware and Genera 8.3 using either the included open-source
 Boot PROM (`prom/`) or optional physical Boot PROM dumps
 (`115988` + `115989` or combined `rom.dump`).
 

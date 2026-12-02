@@ -2,6 +2,7 @@
 {{- $docs := .docs -}}
 {{- $catalog := hugo.Data.docs_catalog -}}
 {{- $docsIndex := site.GetPage "/docs" -}}
+{{- $newsPage := site.GetPage "/news" -}}
 {{- $dsPage := site.GetPage "/datasheets" -}}
 
 <aside class="docs-sidebar" aria-label="Documentation Navigation">
@@ -11,6 +12,11 @@
   <div class="sidebar-section">
     <div class="sidebar-section-title">Directory</div>
     <ul class="sidebar-list">
+      {{- with $newsPage }}
+      <li data-filter-item data-filter-text="news blog updates changelog announcements">
+        <a href="{{ .RelPermalink }}"{{ if eq $page.Section "news" }} class="current"{{ end }}>News &amp; Updates</a>
+      </li>
+      {{- end }}
       {{- with $docsIndex }}
       <li data-filter-item data-filter-text="documentation index all pages">
         <a href="{{ .RelPermalink }}"{{ if eq $page.RelPermalink .RelPermalink }} class="current"{{ end }}>All Documentation</a>

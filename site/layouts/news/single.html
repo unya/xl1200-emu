@@ -1,0 +1,60 @@
+{{ define "main" }}
+{{- $docs := partialCached "docs_ordered.html" . -}}
+{{- $newsIndex := site.GetPage "/news" -}}
+{{- $posts := slice -}}
+{{- with $newsIndex }}{{ $posts = .RegularPages.ByDate.Reverse }}{{ end -}}
+{{- $newer := false -}}
+{{- $older := false -}}
+{{- range $idx, $item := $posts -}}
+  {{- if eq $item.RelPermalink $.RelPermalink -}}
+    {{- if gt $idx 0 }}{{ $newer = index $posts (sub $idx 1) }}{{ end -}}
+    {{- if lt (add $idx 1) (len $posts) }}{{ $older = index $posts (add $idx 1) }}{{ end -}}
+  {{- end -}}
+{{- end -}}
+{{- $dateStr := "" -}}
+{{- if not .Date.IsZero }}{{ $dateStr = .Date.Format "2006-01-02" }}{{ end -}}
+{{- $hasToc := in .TableOfContents "<li" -}}
+<div class="docs-shell{{ if $hasToc }} docs-shell-with-toc{{ end }}">
+  {{ partial "sidebar.html" (dict "page" . "docs" $docs) }}
+  <article class="pane">
+    <div class="pane-titlebar">
+      <span class="pane-titlebar-left">
+        <span>News</span>
+        {{- with $dateStr }}<span class="news-titlebar-date">{{ . }}</span>{{ end }}
+      </span>
+      <span class="pane-titlebar-meta">
+        {{- if and site.Params.repoUrl .File -}}
+        <a href="{{ strings.TrimRight "/" site.Params.repoUrl }}/blob/master/site/content/{{ replace .File.Path "\\" "/" }}" target="_blank" rel="noopener">site/content/{{ replace .File.Path "\\" "/" }}</a>
+        {{- else if .File -}}
+        site/content/{{ replace .File.Path "\\" "/" }}
+        {{- end -}}
+      </span>
+    </div>
+    <div class="pane-body doc-content">
+      <h1>{{ .Title }}</h1>
+      <div class="news-meta-bar">
+        {{- with $dateStr }}<time class="news-date" datetime="{{ . }}">{{ . }}</time>{{ end }}
+        {{- with .Params.author }}<span class="news-author">by {{ . }}</span>{{ end }}
+        <span class="news-readtime">{{ .ReadingTime }} min read</span>
+        {{- with $newsIndex }}<a class="news-back-link" href="{{ .RelPermalink }}">&larr; All News</a>{{ end }}
+      </div>
+      {{ partial "render_prose.html" (dict "page" . "content" .Content) }}
+      <nav class="doc-pager" aria-label="News Pagination">
+        {{- if $newer }}
+        <a href="{{ $newer.RelPermalink }}">&larr; Newer: {{ $newer.Title }}</a>
+        {{- else }}
+        <span></span>
+        {{- end }}
+        {{- if $older }}
+        <a href="{{ $older.RelPermalink }}">Older: {{ $older.Title }} &rarr;</a>
+        {{- else }}
+        <span></span>
+        {{- end }}
+      </nav>
+    </div>
+  </article>
+  {{- if $hasToc }}
+  {{ partial "toc.html" . }}
+  {{- end }}
+</div>
+{{ end }}

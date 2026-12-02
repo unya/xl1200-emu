@@ -4,6 +4,8 @@
 {{- $navActive := "" -}}
 {{- if $page.IsHome -}}
   {{- $navActive = "home" -}}
+{{- else if eq $page.Section "news" -}}
+  {{- $navActive = "news" -}}
 {{- else if eq $page.Section "datasheets" -}}
   {{- $navActive = "datasheets" -}}
 {{- else if eq $relMd "HISTORY.md" -}}
@@ -15,6 +17,7 @@
 {{- end -}}
 
 {{- $homeUrl := "" | relURL -}}
+{{- $newsPage := site.GetPage "/news" -}}
 {{- $docsPage := site.GetPage "/docs" -}}
 {{- $dsPage := site.GetPage "/datasheets" -}}
 {{- $histPage := site.GetPage "/docs/HISTORY.md" -}}
@@ -28,6 +31,7 @@
     </a>
     <nav class="genera-nav" aria-label="Primary">
       <a href="{{ $homeUrl }}"{{ if eq $navActive "home" }} class="active"{{ end }}>Overview</a>
+      {{- with $newsPage }}<a href="{{ .RelPermalink }}"{{ if eq $navActive "news" }} class="active"{{ end }}>News</a>{{ end }}
       <a href="{{ $homeUrl }}#quickstart">Quickstart</a>
       <a href="{{ $homeUrl }}#screenshots">Screenshots</a>
       {{- with $docsPage }}<a href="{{ .RelPermalink }}"{{ if eq $navActive "docs" }} class="active"{{ end }}>Docs</a>{{ end }}

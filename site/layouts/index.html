@@ -4,6 +4,9 @@
 {{- $home := hugo.Data.home -}}
 {{- $catalog := hugo.Data.docs_catalog -}}
 {{- $docsIndex := site.GetPage "/docs" -}}
+{{- $newsPage := site.GetPage "/news" -}}
+{{- $newsPosts := slice -}}
+{{- with $newsPage }}{{ $newsPosts = .RegularPages.ByDate.Reverse }}{{ end -}}
 {{- $dsPage := site.GetPage "/datasheets" -}}
 {{- $histPage := site.GetPage "/docs/HISTORY.md" -}}
 {{- $roadPage := site.GetPage "/docs/ROADMAP.md" -}}
@@ -23,6 +26,7 @@
             {{ partial "render_prose.html" (dict "page" . "content" .Content) }}
           </div>
           <div class="quick-links-row">
+            <a href="#news">News{{ if gt (len $newsPosts) 0 }} ({{ len $newsPosts }}){{ end }}</a>
             <a href="#quickstart">Quickstart &amp; Build</a>
             {{- with $docsIndex }}<a href="{{ .RelPermalink }}">Read Documentation ({{ len $docs }} pages)</a>{{ end }}
             {{- with $dsPage }}<a href="{{ .RelPermalink }}">Chip Datasheets ({{ len $datasheets }} PDFs)</a>{{ end }}
@@ -42,6 +46,45 @@
         <div class="spec-cell"><strong>{{ .title }}</strong><span>{{ .detail }}</span></div>
         {{- end }}
       </div>
+    </div>
+  </section>
+
+  <section class="pane" id="news">
+    <div class="pane-titlebar">
+      <span>News</span>
+      <span class="pane-titlebar-meta">
+        {{- with $newsPage -}}
+        <a href="{{ .RelPermalink }}">{{ if gt (len $newsPosts) 0 }}All {{ len $newsPosts }} {{ cond (eq (len $newsPosts) 1) "entry" "entries" }} &rarr;{{ else }}News archive &rarr;{{ end }}</a>
+        {{- end -}}
+      </span>
+    </div>
+    <div class="pane-body">
+      {{- if $newsPosts }}
+      <ul class="news-list">
+        {{- range first 5 $newsPosts }}
+        {{- $summary := .Params.summary | default (.Summary | plainify | truncate 180) -}}
+        {{- $dateStr := "" -}}
+        {{- if not .Date.IsZero }}{{ $dateStr = .Date.Format "2006-01-02" }}{{ end -}}
+        <li class="news-entry">
+          <div class="news-entry-head">
+            {{- with $dateStr }}<time class="news-date" datetime="{{ . }}">{{ . }}</time>{{ end }}
+            <a class="news-title" href="{{ .RelPermalink }}">{{ .Title }}</a>
+            {{- with .Params.author }}<span class="news-author">by {{ . }}</span>{{ end }}
+          </div>
+          {{- with $summary }}
+          <p class="news-summary">{{ . }}</p>
+          {{- end }}
+        </li>
+        {{- end }}
+      </ul>
+      {{- if and $newsPage (gt (len $newsPosts) 5) }}
+      <div class="news-more">
+        <a href="{{ $newsPage.RelPermalink }}">Browse all {{ len $newsPosts }} news entries &rarr;</a>
+      </div>
+      {{- end }}
+      {{- else }}
+      <p class="news-empty">No news entries yet. Add Markdown posts under <code>site/content/news/</code>.</p>
+      {{- end }}
     </div>
   </section>
 

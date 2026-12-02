@@ -1,0 +1,51 @@
+{{ define "main" }}
+{{- $docs := partialCached "docs_ordered.html" . -}}
+{{- $posts := .RegularPages.ByDate.Reverse -}}
+<div class="docs-shell">
+  {{ partial "sidebar.html" (dict "page" . "docs" $docs) }}
+  <article class="pane">
+    <div class="pane-titlebar">
+      <span>News</span>
+      <span class="pane-titlebar-meta">
+        {{ len $posts }} {{ cond (eq (len $posts) 1) "entry" "entries" }} &middot;
+        {{- if site.Params.repoUrl -}}
+        <a href="{{ strings.TrimRight "/" site.Params.repoUrl }}/tree/master/site/content/news" target="_blank" rel="noopener">site/content/news/</a>
+        {{- else -}}
+        site/content/news/
+        {{- end -}}
+      </span>
+    </div>
+    <div class="pane-body doc-content">
+      <h1>Project News &amp; Updates</h1>
+      {{- if .Content }}
+      {{ partial "render_prose.html" (dict "page" . "content" .Content) }}
+      {{- end }}
+
+      {{- if $posts }}
+      <div class="news-archive">
+        {{- range $posts }}
+        {{- $summary := .Params.summary | default (.Summary | plainify | truncate 240) -}}
+        {{- $dateStr := "" -}}
+        {{- if not .Date.IsZero }}{{ $dateStr = .Date.Format "2006-01-02" }}{{ end -}}
+        <article class="news-archive-item" data-filter-item data-filter-text="{{ printf "%s %s %s %s" .Title $dateStr (.Params.author | default "") $summary | lower }}">
+          <div class="news-archive-head">
+            {{- with $dateStr }}<time class="news-date" datetime="{{ . }}">{{ . }}</time>{{ end }}
+            <h2 class="news-archive-title"><a href="{{ .RelPermalink }}">{{ .Title }}</a></h2>
+            {{- with .Params.author }}<span class="news-author">by {{ . }}</span>{{ end }}
+          </div>
+          {{- with $summary }}
+          <p class="news-summary">{{ . }}</p>
+          {{- end }}
+          <div class="news-archive-foot">
+            <a href="{{ .RelPermalink }}">Read entry &rarr;</a>
+          </div>
+        </article>
+        {{- end }}
+      </div>
+      {{- else }}
+      <p class="news-empty">No news entries yet. Add Markdown files under <code>site/content/news/</code> to publish updates.</p>
+      {{- end }}
+    </div>
+  </article>
+</div>
+{{ end }}

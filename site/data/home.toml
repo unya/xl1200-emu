@@ -1,18 +1,18 @@
 [[specs]]
-title = "40-bit Ivory Rev 4"
-detail = "64 DTP tags, PHT MMU, W3x64 FPA"
+title = "Ivory Rev 4A emulated"
+detail = "Including floating point accelerator"
 
 [[specs]]
 title = "~150 MIPS (Zen 4)"
 detail = "Portable C11 + AVX-512 / ASM tiers"
 
 [[specs]]
-title = "Hot-Reload (current ABI v4)"
-detail = "Stateless libivory_core.so / .dll"
+title = "Hot-Reload"
+detail = "Stateless emulator core supporting hot-patching"
 
 [[specs]]
 title = "Linux & Windows"
-detail = "SDL3, microui, s7 Scheme, Wine CI"
+detail = "SDL3 with GUI, tested on Linux and with Wine for Windows"
 
 [quickstart]
 buildHeading = "1. Build Everything or Preview the Site (`Makefile`)"
@@ -65,7 +65,7 @@ body = "Embedded `s7` Scheme `(define-machine ...)` profiles, cooperative `call/
 src = "assets/screenshots/workbench-setup.png"
 alt = "SDL3 and microui Machine Setup workbench (Disks and SCSI tab)"
 title = "Machine Setup (Disks & SCSI)"
-caption = "15 px antialiased workbench over passive LED bezel."
+caption = "Configuration GUI for easy setup"
 
 [[screenshots]]
 src = "assets/screenshots/workbench-video-rec.png"
