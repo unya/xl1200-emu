@@ -31,6 +31,7 @@
 | **Tier 3** | **5** | `[PARTIAL]` | [`docs/platforms-and-ci-plan.md`](platforms-and-ci-plan.md) | Generic x86-64 fast assembly loop + Linux/Windows Release CI (Primary) → **ARM64 (`aarch64`) Linux & NEON/ASM** (Second Tier) → **macOS portability notes** (Lowest Priority). *(Linux/Win64 Nix & Wine builds already work.)* | **None** (runtime tier table) | — |
 | **Tier 3** | **6** | `[TODO]` | [`docs/genera-pv.md`](genera-pv.md) *(Separate `IVFB` Card)* | Optional separate VME Linear Color Framebuffer card (`IVFB` at `0x1400_0000`, `screen_id = 1..4`) decoupled from `IVPV` | **None** (uses ABI v5 `vme_bus.c`) | `vme-bus-plan.md` `[DONE]`, `genera-pv.md` |
 | **Tier 3** | **7** | `[PARTIAL]` | [`docs/genera-autoinstall-plan.md`](genera-autoinstall-plan.md) | Optional unattended Genera 8.3 layered-products installer (extending working base `install-genera-8.3-from-cdrom.sh` for C/Fortran/Pascal/Color/CLIM/Statice/Joshua + incremental world save) | **None** (Automation scripts only) | — |
+| **Tier 3** | **8** | `[TODO]` | [`docs/multithreaded-io-plan.md`](multithreaded-io-plan.md) | **Optional / Hypothetical**: Multithreaded host-shell I/O (SPSC network/serial thread, async SCSI disk worker, quiescence barriers, deterministic fallback, profile-gated VME GPU offload) | **None** (Host-shell threads & SPSC rings) | — |
 
 ---
 

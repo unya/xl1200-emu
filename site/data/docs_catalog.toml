@@ -39,6 +39,7 @@ homeSections = [
 "color-graphics-plan.md" = 90
 "platforms-and-ci-plan.md" = 100
 "genera-autoinstall-plan.md" = 110
+"multithreaded-io-plan.md" = 120
 
 [statusOverrides]
 "cpu-acceleration-plan.md" = "done"
@@ -55,6 +56,7 @@ homeSections = [
 "vme-bus-plan.md" = "done"
 "genera-pv.md" = "partial"
 "color-graphics-plan.md" = "partial"
+"multithreaded-io-plan.md" = "todo"
 
 [statusMeta.done]
 label = "DONE"
