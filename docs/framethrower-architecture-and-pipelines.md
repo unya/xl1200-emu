@@ -1,0 +1,153 @@
+# Symbolics FrameThrower (Photon + AVP) Execution Pipelines, Command Queues & Microcode
+
+This guide summarizes the execution architecture, host-to-board command-queue protocol, microcode delivery format, and emulation strategy for the **Symbolics FrameThrower (Photon + AVP)** VMEbus color graphics and video subsystem.
+
+Everything below derives from disassembling all 16 Genera 8.3 `.ibin` drivers in `genera-original/sys.sct/color/framethrower/` plus `ifep/i328-framethrower.sync.~1~` and `microload-74.ibin` using [`tools/ivasm/`](ivory-assembler.md). For complete register bitfields, ID PROM layouts, AVP register tables, and per-opcode packet schemas, see **[Volume 7 — VMEbus Color Graphics](hardware-reference/07-vme-color-graphics.md)**; for the C11 emulator roadmap, see [`docs/color-graphics-plan.md`](color-graphics-plan.md).
+
+---
+
+## 1. Hardware Execution Pipelines (Three Cooperating Engines per Photon Board)
+
+A FrameThrower system connects **1–4 Photon boards** (`8 MB` VRAM each: 1 board = 8-bit unfolded or 32-bit `:FOLDED`; 4 boards = 32-bit R/G/B/A synchronized over the frontplane / baby backplane interboard bus) plus optional **AVP** video boards (`NTSC/PAL-AVP`, `601-AVP`, `UNIVERSAL-AVP`).
+
+```mermaid
+flowchart LR
+    HOST["XL1200 Host (Merlin-II VMEbus A32D32, AM=0x09)"]
+
+    subgraph PHOTON["Photon Board (8 MB VRAM, 1-4 boards)"]
+        direction TB
+        DP["1. Direct VME -> 8x Drawing Processors (DPs)<br/>DISPLAY-MEMORY-MODE-0..7, MODE-0 ALU/Masks<br/>Fill Windows (+0x80000 / +0x100000 / +0x180000)"]
+        ASQ["2. Address Sequencer (ASQ)<br/>56-bit Microcode (Bank 0/1, 32 KW+)<br/>32 GP Regs + Diff Engine + Addr Gen + Opt FPU"]
+        SPAD["Scratchpad SRAM (+0x00800000 / Broadcast +0x00700000)<br/>*MAIN-QUEUE* (0x2000..0x401B)<br/>*VERTICAL-QUEUE* (0x1800..0x1FFF)<br/>*BIT-QUEUE* (0x1000..0x17FF)"]
+        VRAM["8 MB VRAM<br/>(Plane / Pixel / Component / Folded)"]
+        VDP["3. Video Display Processor (VDP)<br/>10-word BIT VIDEO-BLOCK Scanout<br/>4x 8-bit Parallel RAMDACs (+0x00840360..363)"]
+    end
+
+    HOST -->|"VRAM / MODE-0 Fill"| DP --> VRAM
+    HOST -->|"BAR2 Block Write + Atomic Opcode"| SPAD
+    SPAD <-->|"Ring Consumer / Sync"| ASQ
+    ASQ <-->|"2D / 3D / Compositing"| VRAM
+    SPAD -->|"BIT Descriptors"| VDP
+    VRAM --> VDP --> OUT["RGB / Sync Output (or DVC -> AVP)"]
+```
+
+Each Photon board runs **three distinct hardware pipelines**:
+
+### 1.1 Direct VMEbus → Drawing Processor (DP) Pixel Pipeline (`MODE-0..7` + 8× DPs)
+- Each Photon carries **8 Drawing Processors** (`DP-CONFIGURATION.DPS-PER-BOARD = 8-DPS`), one per bitplane (`component * 8 + 0..7`).
+- Eight VME address-translation segments (`DISPLAY-MEMORY-MODE-0..7` at `+0x00840200..207`, `#o41001000`) map host accesses into VRAM as `PLANE` (1-bit, `0x10B`), `2-BIT`, `4-BIT`, `8-BIT`, `16-BIT`, `PIXEL` (32-bit RGBA, `0x00B`), `COMPONENT` (`0x20B`), or `MODE-0` DP/Fill space (`FILL/DP-ACCESS = 1`).
+- Four independent **DP process contexts (`0..3`)** hold:
+  - `PLANE-MASK-0..3`
+  - `DP-ALU-0..3` (8-bit 3-argument boolean truth table: `<3:0>` for mask=1, `<7:4>` for mask=0, plus bit `<13>` `FOLDED`)
+  - `FILL-DATA-A-0..3` (foreground) and `FILL-DATA-B-0..3` (background)
+  - `SOURCE-SHIFT-CONTROL` and `MASK-SHIFT-CONTROL` barrel shifters
+- Writing 1-bit masks to the `MODE-0` hardware Fill windows (`FILL-EXPAND` `+0x80000`, `FILL-MASK` `+0x100000`, `FILL-INVERSE` `+0x180000`) expands 32 pixels per VME word directly through `DP-ALU` and `PLANE-MASK` — even when `remote-drawing-enabled = nil`.
+
+### 1.2 Address Sequencer (ASQ) Microcoded Execution Pipeline
+- The **ASQ** is a proprietary horizontal microengine executing **56-bit microinstructions** from a 32 KW+ dual-bank store:
+  - `MICROCODE-BANK-0` (`+0x00880000`): bits `<31:0>`
+  - `MICROCODE-BANK-1` (`+0x008C0000`): bits `<55:32>` (stored in `<23:0>`)
+- Controlled via `MAIN-CONTROL` (`+0x00840300`): `RUN <18>`, `ASQ-RESET <8>` (active-low; reset starts at PC `0`), `SINGLE-STEP <9>`, and `ASQ-COMMUNICATION` (`+0x0084020C`, 4-bit ASQ/Bus status nibbles).
+- **Internal Microarchitecture** (confirmed from diagnostic register opcodes `91..211` in `command-queue.ibin`):
+  - 32 general-purpose registers (`R0..R31`) + 4 banked/prime registers (`R28P..R31P`), context-saved in Scratchpad `*REGISTER-SAVE-RESTORE*` (`0x401C..0x403B`).
+  - Dedicated hardware functional units: **Difference Engine**, **Address Generator**, **DP Address Generator**, **Pixel Multiplier**, **Framegrabber counters**, and **Sync/Blank Timing**, plus status/control registers (`SSR`, `TIM`, `IEA`, `IFA`, `PSR`, `ADR`, `AM`, `AL`).
+  - Optional **FPU daughterboard** (`FPU-CONTROL` `+0x008403C0`, scratch area `*FPU-SCRATCH*` `0x0000..0x0FFF`) for 3D transforms (`opcodes 263..288`).
+- **Undocumented (`TBD`)**: Neither `I_Machine/` nor `genera-original/` documents the **56-bit ASQ microinstruction bit-field ISA** or pipeline/delay-slot semantics. Two hardware revisions exist (`SERIAL-NUMBER < 400` = Rev 1, `>= 400` = Rev 2), shipping with separate `Photon-Main-Microcode` builds.
+
+### 1.3 Video Display Processor (VDP) + Block Index Table (BIT) Scanout Pipeline
+- Rather than a fixed single framebuffer origin, ASQ sync microcode walks a **circular linked list of 10-word `VIDEO-BLOCK` descriptors** in Scratchpad `*BIT-QUEUE*` (`0x1000..0x17FF`), headed by `*BIT-FRAME-POINTER*` (`0x403F`).
+- Each `VIDEO-BLOCK` reloads the VDP per horizontal screen band: `VIDEO-ADDRESS` (mode `<31:28>` + VRAM start), `VIDEO-ADDRESS-INCREMENT` (stride), `LINE-LENGTH`, `LINE-START`, `PAN`, `X-ZOOM`, `Y-ZOOM`, `MAP-MODE` (`VDP-CONTROL-2/3` — 8-bit / 24-bit folded / replacement & transparent overlays / stencil), `NUMBER-OF-LINES`, and `NEXT-BLOCK-ADDRESS`.
+- Double-buffering (`WRITE-NEW-BIT`) allocates new blocks in the unused half of `*BIT-QUEUE*`, checks `*BIT-FRAME-POINTER*` for non-overlap, and atomically patches the old tail's `NEXT-BLOCK-ADDRESS` to switch tear-free at VSYNC.
+- Output passes through **4 parallel 8-bit indirect RAMDACs** (`RAMDAC-CONTROL-0..3` at `+0x00840360..363` / `#o41001540..1543`, 1024-entry primary palette in 4×256 segments + 256-entry alternate + 32-entry overlay + `CR0..CR2` and read/blink masks).
+
+---
+
+## 2. Command Execution Protocol (`*MAIN-QUEUE*` & `*VERTICAL-QUEUE*`)
+
+All host-to-ASQ commands flow through lock-free single-producer/single-consumer ring buffers in **Scratchpad Memory** (`+0x00800000` local, or `+0x00700000` **Global Broadcast** when `MAIN-CONTROL.GLOBAL-ACCESS-ENA = 1`, feeding all 1–4 Photon boards simultaneously):
+
+| Scratchpad Region | Word Range | Purpose |
+| :--- | :--- | :--- |
+| `*FPU-SCRATCH*` | `0x0000..0x0FFF` | Optional FPU daughterboard working area (`4,096` words) |
+| `*BIT-QUEUE*` | `0x1000..0x17FF` | Double-buffered 10-word VDP `VIDEO-BLOCK` descriptors (`2,048` words) |
+| `*VERTICAL-QUEUE*` | `0x1800..0x1FFF` | VSYNC-synchronized command ring (`2,048` words); consumer `*VERTICAL-FRAME-POINTER*` (`0x403E`) |
+| `*MAIN-QUEUE*` | `0x2000..0x401B` | Asynchronous command ring (`8,220` words); consumer `*FRAME-POINTER*` (`0x403D`) |
+| `*REGISTER-SAVE-RESTORE*` | `0x401C..0x403B` | ASQ context-save register block (`32` words) |
+| Queue Control / Faults | `0x403C..0x405B` | `*RETURN-VALUE-POINTER*` (`0x403C`), `*FRAME-POINTER*` (`0x403D`), `*VERTICAL-FRAME-POINTER*` (`0x403E`), `*BIT-FRAME-POINTER*` (`0x403F`), `*ERROR-FLAG*` (`0x405A`: `1`=PC error, `2`=stack error), `*ERROR-PC*` (`0x405B`) |
+
+### Lock-Free Handshake (`ALLOCATE-FRAME` → `PUSH-FRAME-SELF` → `ACTIVATE-FRAME`)
+
+```mermaid
+sequenceDiagram
+    participant Host as XL1200 Host (Genera)
+    participant Ring as Scratchpad *MAIN-QUEUE*
+    participant ASQ as Photon ASQ Consumer (*FRAME-POINTER*)
+
+    Note over Ring,ASQ: Idle: *FRAME-POINTER* == QFP, Ring[QFP] == *EXECUTE-WAIT (1)
+    Host->>Ring: 1. Write args at [QFP+1 .. QFP+N-1] (Ivory BAR2 %BLOCK-WRITE)
+    Host->>Ring: 2. Write trailing *EXECUTE-WAIT (1) at [QFP+N]
+    Host->>Ring: 3. Atomically overwrite [QFP+0] with 32-bit opcode (SYS:WITHOUT-ABORTS)
+    ASQ->>Ring: 4. Sees opcode != 1, dispatches entry table[opcode]
+    ASQ->>Ring: 5. Advances *FRAME-POINTER* to QFP+N, parks on [QFP+N] == 1
+```
+
+1. **Idle state**: `*FRAME-POINTER* == QFP`, and `scratchpad[QFP]` holds **`*EXECUTE-WAIT` (`1`)** — the ASQ polls `[QFP]` without advancing.
+2. **Ring wrap at `0x401B`**: Host writes `1` at `0x2000`, writes `0x2000` at `[QFP+1]`, and overwrites `[QFP+0]` with **`*EXECUTE-INDIRECT` (`2`)**, causing the ASQ to jump `*FRAME-POINTER*` back to `0x2000`.
+3. **Command dispatch**: Host writes `N-1` argument words at `[QFP+1..QFP+N-1]` (via Ivory `BAR2` `%BLOCK-WRITE`), writes a new trailing **`*EXECUTE-WAIT` (`1`)** at **`[QFP+N]`**, and atomically (inside `SYS:WITHOUT-ABORTS`) overwrites **`[QFP+0]`** with the **32-bit opcode**.
+4. **Inline data & return values**: Inline arrays (`PUSH-DATA-ARRAY`) are copied into the ring ahead of the sentinel; commands returning values reserve output slots at the end of the frame and spin until `*FRAME-POINTER* == QFP`.
+
+---
+
+## 3. Command Opcodes & Microcode Structure
+
+### 3.1 Entry-Point Jump Table (`DEF-UCODE-EXTERNALS` in `command-queue.ibin`)
+Microcode addresses **`0..511`** (`*max-ucode-entry-point* = 0x200`) form the **ASQ entry-point dispatch table**. A command opcode in `*MAIN-QUEUE*` is literally its microcode entry-point index (`0 = *RESET`, `1 = *EXECUTE-WAIT`, `2 = *EXECUTE-INDIRECT`, `3 = *SYNC-INTR-INIT`, ...).
+
+Genera defines **289 entry points (`0..288`)** in `*UCODE-EXTERNALS*`:
+
+| Opcode Range | Subsystem & Representative Operations |
+| :--- | :--- |
+| `0..8` | Executive, interboard bus tests (`4..6`), and VSYNC sync/wait (`3 = *SYNC-INTR-INIT`, `7 = LOAD-VIDEO-MEMORY`, `8 = COPY-BIT-FRAME`). |
+| `9..20` | Core 2D Genera window ops (`DRAW-LINE-{UNFOLDED,FOLDED}`, `DRAW-RECTANGLE`, `DRAW-TRIANGLE`, `BITBLT`, `INTERBOARD-MOVE`, `BITBLT-CHAR*`, `BITBLT-STIPPLE*`, `DRAW-STRING*`). |
+| `21..83` | Color LUTs, unpacking BITBLTs (`32↔8`), IHS↔RGB conversion, image filters (`DIFFUSE`/`EDGE-FINDER`/`EXPAND`/`SHRINK`), 2D transforms/rotate/scale, and S-Paint soft-matte compositing & dithering. |
+| `84..90` | 3D geometry (`RECOMPUTE-NORMALS`, `DRAW-EDGES`, `DRAW-FACES`, `BACKFACE-SLOTS`) and framegrab abort/stop. |
+| `91..218` | Internal ASQ engine register read/write and hardware diagnostics. |
+| `219..288` | Shading, Z-buffered 3D objects, framegrab start, circles (`245..248`), additive drawing ops (`249..261`), FPU transforms (`263..288`), and RLD/RLE compression. |
+
+> [!IMPORTANT]
+> **Critical Boot Handshake Gotcha**: `START-SYNC` enqueues 2-word `*SYNC-INTR-INIT` (opcode `3`) with the sync program's `:MICROCODE-ADDRESS` (`0x8000xxxx` logical / `0x7C00..0x7FFF` physical), and `ENSURE-SYNC-VIDEO-CLOCKS` immediately spins polling **`VIDEO-CONFIGURATION` (`+0x00840380`) bit 14 (`SOFT-SPARE`, mask `0x4000`) until the sync microcode clears it to `0`**.
+
+### 3.2 Microcode Delivery (`microload-74.ibin` & `i328-framethrower.sync.~1~`)
+Both files are standard **Genera Ivory FASL v5 data containers** containing zero compiled Lisp functions (`tools/ivasm/bin/ivasm inspect` auto-detects both by `#xF013` magic):
+
+- **`microload-74.ibin`** (`1.87 MB`, `344` records):
+  - `62` Photon sync programs
+  - `8` NTSC/PAL-AVP sync programs
+  - `4` Universal-AVP sync programs
+  - `2` `Photon-Main-Microcode` builds (Rev 1 & Rev 2, v85)
+  - `20` `Photon-FPU-Microcode` builds
+  - `248` hardware diagnostics
+  - Loaded by `INTERPRET-MICROLOAD-RECORDS` (`xl-io.ibin`) using **8 loader bytecodes (`0..7`)**:
+    - `0`: Block VME write (e.g., to `0x8xxxx` Bank 0 and `0xCxxxx` Bank 1)
+    - `1` / `2`: Read-modify-write OR / AND
+    - `3`: Incrementing fill
+    - `4`: Serial bit-bang
+    - `5`: IFEP metadata
+    - `6` / `7`: Symbol / address table tags (binding `:MICROCODE-ADDRESS` properties such as `0x7C00` / logical `0x80007C00`)
+- **`i328-framethrower.sync.~1~`** (`4,990 B`, IFEP cold-boot sync profile for Sony `1280×1024` CADBuffer):
+  - Loads dual-bank sync microcode at `0x0000` (`358` words) and `0x7F84` (`60` words).
+  - Writes `#x800000CE` at `*MAIN-QUEUE*` (`0x2000`).
+  - Writes a 10-word `VIDEO-BLOCK` descriptor at `*BIT-QUEUE*` (`0x1000`).
+  - Programs the HSYNC PLL (`63.657 kHz`, `/1`, EEPOTs `27`/`20`).
+
+---
+
+## 4. Practical Implications for C11 Emulation
+
+Because the **56-bit ASQ ISA is undocumented** while the **ring-buffer protocol, BIT scanout, and all 289 command opcodes + packet layouts are 100% recoverable** via `tools/ivasm/bin/ivasm unbin --forms` / `--disasm-only`, FrameThrower emulation maps cleanly onto three incremental milestones (tracked in [`docs/color-graphics-plan.md`](color-graphics-plan.md#6-phase-4-symbolics-framethrower-photon--avp)):
+
+| Milestone | Target Mode | Required Hardware / Queue Emulation |
+| :--- | :--- | :--- |
+| **4a — Cold-Load Console** | `framethrower-ccu-console` (1-bit IFEP & Genera primary console) | **Zero ASQ/queue logic** (~150 LOC C): `ID-PROM` (`PN 0x00029B69`), `DISPLAY-MEMORY-MODE-0` (`0x10B`), `RAMDAC-CONTROL-0..3`, Segment-0 bitplane-0 VRAM, and dual-bank microcode/scratchpad RAM backing. |
+| **4b — Direct Color System** | `:SINGLE-BOARD` with `remote-drawing-enabled = nil` (8-bit unfolded & 32-bit folded) | **5-opcode ASQ handshake stub** (~50 LOC C: `1` WAIT, `2` INDIRECT, `3` `SYNC-INTR-INIT` clearing `VIDEO-CONFIGURATION.SOFT-SPARE`, `7` `LOAD-VIDEO-MEMORY`, `8` `COPY-BIT-FRAME`) + 10-word BIT `VIDEO-BLOCK` scanout + `MODE-0` DP/Fill windows. |
+| **4c — Accelerated Drawing** | `remote-drawing-enabled = t` | **Command-Queue HLE**: intercept ~12–15 hot `*MAIN-QUEUE*` opcodes (`9..20`, `26`/`29`, `245..261`) directly in C on Photon VRAM and advance `*FRAME-POINTER*`, avoiding 56-bit ASQ microcode LLE altogether. |

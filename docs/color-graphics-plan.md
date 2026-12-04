@@ -176,6 +176,7 @@ Implemented in `emu/src/vme_univision.c` (verified by `12/12` unit tests in `emu
 
 **Primary Sources (local-only Genera 8.3 tree & completed hardware reference):**
 - **[`docs/hardware-reference/07-vme-color-graphics.md`](hardware-reference/07-vme-color-graphics.md)** (`[DONE]`) — complete register and protocol specification extracted by disassembling all 16 Genera 8.3 FrameThrower `.ibin` drivers + `ifep/i328-framethrower.sync.~1~` via `tools/ivasm/` `unbin` (`17/17` lossless round-trip verified).
+- **[`docs/framethrower-architecture-and-pipelines.md`](framethrower-architecture-and-pipelines.md)** — concise architectural synthesis of the three Photon execution pipelines (DP, ASQ, VDP/BIT), lock-free `*MAIN-QUEUE*`/`*VERTICAL-QUEUE*` ring-buffer handshake, `*UCODE-EXTERNALS*` jump table, `microload-74.ibin` loader bytecodes, and HLE emulation milestones.
 - `genera-original/sys.sct/i-sys/console.lisp` (lines 564–720, `framethrower-ccu-console`)
 - `genera-original/sys.sct/color/photon.lisp.~119~` (`photon-fb-mixin`)
 - `genera-original/sys.sct/ifep/i328-framethrower.sync.~1~` and `genera-original/sys.sct/color/framethrower/sync/*.lisp*`

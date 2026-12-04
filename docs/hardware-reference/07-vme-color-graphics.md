@@ -25,15 +25,18 @@ On Merlin-II (XL1200/XL1201), VMEbus graphics boards live in the A32/A24 VMEbus 
 
 ### 1.2 Univision UDC-3400 (Intel 82786 GP) Summary
 
-The **Univision UDC-3400** is a third-party single-slot VMEbus 8-bit color display board supported by Genera 8.3 (`genera-original/sys.sct/color/univision.lisp`, `i-sys/console.lisp`). It pairs an **Intel 82786 Graphics Coprocessor** with a **Brooktree Bt458** 256×24-bit RAMDAC and 2 MB of dual-ported VRAM (`1280×1024×8` or `1024×768×8`).
+The **Univision UDC-3400** is a third-party single-slot VMEbus 8-bit/24-bit/32-bit color display board supported by Genera 8.3 (`genera-original/sys.sct/color/univision.lisp`, `univision-82786.lisp`, `i-sys/console.lisp`). It pairs an **Intel 82786 Graphics Coprocessor** with three **Brooktree Bt458** 256×24-bit RAMDACs, two 1-bit overlay planes, 512 KiB Display List SRAM, and an 8 MiB dual-ported VRAM framebuffer (`2048×1024×32` backing, `1280×1024` active visible area).
 
-| VME Offset (relative to board base) | Resource | Summary |
+| VME Offset (relative to `0x90000000`) | Resource | Summary |
 | :--- | :--- | :--- |
-| `+0x000000..+0x1FFFFF` | 2 MB VRAM | Linear 8-bit pixel framebuffer (`1024` or `1280` visible width, `2048`-byte stride in standard configurations). |
-| `+0x200000..+0x20FFFF` | Intel 82786 Internal Registers | Display Processor (DP) registers (`CRTMODE`, `HORIZ`, `VERT`, `DESCR`, `WSTATUS`) and Graphics Processor (GP) command interface. |
-| `+0x210000` (approx. board I/O) | Bt458 RAMDAC & Control | 256-entry RGB palette + 4-entry overlay palette, board control/status and VSYNC latch. |
+| `+0x000000..+0x00000F` | Board Control / Status / Vector / Plane Mask | Board ID `0xC000`, `VBLANK`/`INT`, VME IRQ vector, 32-bit plane mask. |
+| `+0x000100..+0x00012F` | 3× Brooktree Bt458 RAMDACs | Red (`+0x100`), Green (`+0x110`), Blue (`+0x120`); floating-high upper lanes (`0xF01` probe). |
+| `+0x000200..+0x00027F` | Intel 82786 Internal Registers | BIU (`+0x200..+0x21F`), GP (`+0x220..+0x23F`), and DP (`+0x240..+0x27F`) 16-bit BE registers. |
+| `+0x100000..+0x17FFFF` | Overlay 0 & Overlay 1 | Two 256 KiB 1-bpp overlay planes (`:bit` shuffle). |
+| `+0x180000..+0x1FFFFF` | 82786 Display List SRAM | 512 KiB GP command-list SRAM (`logxor index 1` halfword permutation). |
+| `+0x800000..+0xFFFFFF` | 8 MiB Main Framebuffer | `2048×1024` pixels (`:byte` 8 bpp or `:none` 24/32 bpp). |
 
-> **Cross-Reference**: See [`docs/color-graphics-plan.md`](../color-graphics-plan.md) (§3–§5) for the complete Univision UDC-3400 register map, Genera probing sequence, and C11 emulator architecture (`vme_udc3400.c`). The remainder of this volume focuses on the native **Symbolics FrameThrower (Photon + AVP)** architecture.
+> **Cross-Reference**: See [`docs/color-graphics-plan.md`](../color-graphics-plan.md) (§3–§5) for the complete Univision UDC-3400 register map and C11 emulator implementation (`emu/src/vme_univision.c`), and [`docs/framethrower-architecture-and-pipelines.md`](../framethrower-architecture-and-pipelines.md) for a concise architectural overview of FrameThrower's three execution pipelines, lock-free command queues, and HLE emulation strategy. The remainder of this volume provides the complete register-level specification for the native **Symbolics FrameThrower (Photon + AVP)** hardware.
 
 ---
 
