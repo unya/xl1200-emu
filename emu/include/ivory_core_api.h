@@ -155,6 +155,15 @@ typedef struct IvoryCoreApi {
     bool        (*vme_bus_render_rgba)(const VmeBus *bus, uint32_t slot_index, uint32_t head_idx,
                                        uint32_t *rgba_out, uint32_t max_pixels);
     void        (*vme_bus_rebind_ops)(VmeBus *bus);
+
+    /* Built-in VMEbus expansion cards (vme_univision.c, vme_ivpv.c) */
+    IvoryStatus (*vme_univision_attach)(MerlinBoard *board, uint32_t vme_base,
+                                        uint32_t width, uint32_t height,
+                                        uint8_t default_bpp, uint32_t *out_slot);
+    uint32_t    (*vme_univision_set_sync_size)(MerlinBoard *board, uint32_t width,
+                                               uint32_t height);
+    IvoryStatus (*vme_ivpv_attach)(MerlinBoard *board, uint32_t vme_base,
+                                   uint32_t *out_slot);
 } IvoryCoreApi;
 
 typedef const IvoryCoreApi *(*IvoryCoreGetApiFn)(void);

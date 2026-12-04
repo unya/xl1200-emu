@@ -106,7 +106,12 @@ static const IvoryCoreApi k_ivory_core_api = {
     .vme_bus_get_slot_info    = vme_bus_get_slot_info,
     .vme_bus_get_display_info = vme_bus_get_display_info,
     .vme_bus_render_rgba      = vme_bus_render_rgba,
-    .vme_bus_rebind_ops       = vme_bus_rebind_ops
+    .vme_bus_rebind_ops       = vme_bus_rebind_ops,
+
+    /* Built-in VMEbus expansion cards (vme_univision.c, vme_ivpv.c) */
+    .vme_univision_attach        = vme_univision_attach,
+    .vme_univision_set_sync_size = vme_univision_set_sync_size,
+    .vme_ivpv_attach             = vme_ivpv_attach
 };
 
 IVORY_CORE_EXPORT const IvoryCoreApi *ivory_core_get_api(void) {

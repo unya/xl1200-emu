@@ -468,6 +468,31 @@ static void format_mem_banks_compact(const IvoryMem *mem, char *out, size_t cap)
     }
 }
 
+static const IvoryCoreApi *srv_core_api(const DebugCtlServer *srv) {
+    return (srv && srv->core) ? srv->core->api : NULL;
+}
+
+static bool find_vme_color_display(const IvoryCoreApi *api, const VmeBus *vme,
+                                   uint32_t *out_slot, VmeDisplayInfo *out_info) {
+    if (!api || !vme || !api->vme_bus_get_display_info) {
+        return false;
+    }
+    for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
+        VmeDisplayInfo info;
+        memset(&info, 0, sizeof(info));
+        if (api->vme_bus_get_display_info(vme, s, 0U, &info)) {
+            if (out_slot) {
+                *out_slot = s;
+            }
+            if (out_info) {
+                *out_info = info;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const DebugCtlServer *srv,
                              const IvoryCpu *cpu, const MerlinBoard *board,
                              const IvoryMem *mem) {
@@ -479,6 +504,10 @@ static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const De
     char banks_buf[160];
     format_mw_compact(ivory_mem_total_words(mem), ram_mw_buf, sizeof(ram_mw_buf));
     format_mem_banks_compact(mem, banks_buf, sizeof(banks_buf));
+    VmeDisplayInfo cdinfo;
+    memset(&cdinfo, 0, sizeof(cdinfo));
+    bool has_color = find_vme_color_display(srv_core_api(srv), board->vme, NULL, &cdinfo);
+    uint64_t idle_cnt = srv ? srv->idle_yield_count : UINT64_C(0);
     if (mem && mem->watch_hit) {
         return send_fmt(sink,
                         "OK %s paused=%s halted=%s instr=%" PRIu64 " cycles=%" PRIu64
@@ -487,7 +516,9 @@ static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const De
                         " vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X"
                         " watch_hit=true watch_idx=%u watch_vma=0x%08X watch_pma=0x%08X"
                         " watch_old=0x%010" PRIX64 " watch_new=0x%010" PRIX64 " powered_off=%s"
-                        " ram_mw=%s ram_banks=%s\n",
+                        " ram_mw=%s ram_banks=%s"
+                        " pv_idle_yield_us=%u idle_yield_count=%" PRIu64
+                        " color_active=%s color_size=%ux%u color_bpp=%u\n",
                         cmd,
                         (srv && srv->paused) ? "true" : "false",
                         cpu->halted ? "true" : "false",
@@ -512,14 +543,22 @@ static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const De
                         mem->watch_hit_new.raw,
                         (srv && srv->powered_off) ? "true" : "false",
                         ram_mw_buf,
-                        banks_buf[0] ? banks_buf : "none");
+                        banks_buf[0] ? banks_buf : "none",
+                        board->pv_idle_yield_us,
+                        idle_cnt,
+                        (has_color && cdinfo.active) ? "true" : "false",
+                        has_color ? cdinfo.width : 0U,
+                        has_color ? cdinfo.height : 0U,
+                        has_color ? cdinfo.bpp : 0U);
     }
     return send_fmt(sink,
                     "OK %s paused=%s halted=%s instr=%" PRIu64 " cycles=%" PRIu64
                     " pc=%s:0x%08X fp=0x%08X lp=0x%08X sp=0x%08X leds=0x%08X"
                     " scsi_act=%" PRIu64 " last_trap=0o%04o vram_nonzero=%zu vram_nonbg=%zu"
                     " vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X powered_off=%s"
-                    " ram_mw=%s ram_banks=%s\n",
+                    " ram_mw=%s ram_banks=%s"
+                    " pv_idle_yield_us=%u idle_yield_count=%" PRIu64
+                    " color_active=%s color_size=%ux%u color_bpp=%u\n",
                     cmd,
                     (srv && srv->paused) ? "true" : "false",
                     cpu->halted ? "true" : "false",
@@ -539,11 +578,13 @@ static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const De
                     board->console.video_ctrl,
                     (srv && srv->powered_off) ? "true" : "false",
                     ram_mw_buf,
-                    banks_buf[0] ? banks_buf : "none");
-}
-
-static const IvoryCoreApi *srv_core_api(const DebugCtlServer *srv) {
-    return (srv && srv->core) ? srv->core->api : NULL;
+                    banks_buf[0] ? banks_buf : "none",
+                    board->pv_idle_yield_us,
+                    idle_cnt,
+                    (has_color && cdinfo.active) ? "true" : "false",
+                    has_color ? cdinfo.width : 0U,
+                    has_color ? cdinfo.height : 0U,
+                    has_color ? cdinfo.bpp : 0U);
 }
 
 static void record_new_kbd_packets(DebugCtlServer *srv, uint64_t instr_count,
@@ -573,6 +614,12 @@ static IvoryStatus run_key_edge_steps(const IvoryCoreApi *api, IvoryCpu *cpu,
         uint64_t slice = (remaining < step_cap) ? remaining : step_cap;
         uint64_t before = cpu->instr_count;
         st = api->ivory_cpu_run(cpu, slice, 0U, false);
+        if (board->pv_idle_yield_us > 0U) {
+            board->pv_idle_yield_us = 0U;
+            if (srv) {
+                srv->idle_yield_count++;
+            }
+        }
         uint64_t delta = cpu->instr_count - before;
         remaining = (delta >= remaining) ? 0U : (remaining - delta);
         if (srv && srv->ckpts) {
@@ -1923,7 +1970,7 @@ static bool handle_cmd_hw(const DebugCtlSink *sink, const DebugCtlServer *srv, c
     uint16_t rx_q = (uint16_t)((con->rx_tail - con->rx_head) & (XL1200_RX_FIFO_CAP - 1U));
 
     if (!send_fmt(sink,
-                  "  merlin  : leds=0x%08X run_light=%d run_seen=%d irq_ctrl=0x%08X irq_cached=0x%08X proc_ctrl=0x%08X hi_irq=%u lo_irq=%u idle_yield=%s count=%" PRIu64 " us=%" PRIu64 " mlock=%s\n",
+                  "  merlin  : leds=0x%08X run_light=%d run_seen=%d irq_ctrl=0x%08X irq_cached=0x%08X proc_ctrl=0x%08X hi_irq=%u lo_irq=%u idle_yield=%s idle_yield_count=%" PRIu64 " count=%" PRIu64 " us=%" PRIu64 " pv_idle_yield_us=%u mlock=%s\n",
                   board->leds,
                   ((board->leds & UINT32_C(0x02)) != 0U) ? 1 : 0,
                   board->run_light_seen_active ? 1 : 0,
@@ -1934,7 +1981,9 @@ static bool handle_cmd_hw(const DebugCtlSink *sink, const DebugCtlServer *srv, c
                   api->merlin_low_prio_irq_asserted(board) ? 1U : 0U,
                   (srv && srv->idle_yield_enabled) ? "on" : "off",
                   srv ? srv->idle_yield_count : UINT64_C(0),
+                  srv ? srv->idle_yield_count : UINT64_C(0),
                   srv ? srv->idle_yield_us : UINT64_C(0),
+                  board->pv_idle_yield_us,
                   (srv && srv->state_mlocked) ? "on" : "off")) {
         return false;
     }
@@ -2054,8 +2103,103 @@ static bool handle_cmd_hw(const DebugCtlSink *sink, const DebugCtlServer *srv, c
                       ((board->irq_active_cached & UINT32_C(0x04)) != 0U) ? 1U : 0U)) {
             return false;
         }
+        uint32_t cslot = 0U;
+        VmeDisplayInfo cdinfo;
+        memset(&cdinfo, 0, sizeof(cdinfo));
+        if (find_vme_color_display(api, board->vme, &cslot, &cdinfo)) {
+            if (!send_fmt(sink,
+                          "  color   : slot=%u active=%s size=%ux%u bpp=%u dirty_seq=%u label=%.31s\n",
+                          cslot,
+                          cdinfo.active ? "true" : "false",
+                          cdinfo.width,
+                          cdinfo.height,
+                          cdinfo.bpp,
+                          cdinfo.dirty_seq,
+                          cdinfo.label[0] ? cdinfo.label : "Color")) {
+                return false;
+            }
+        } else {
+            if (!send_fmt(sink, "  color   : active=false size=0x0 bpp=0\n")) {
+                return false;
+            }
+        }
     }
     return send_fmt(sink, "OK hw\n");
+}
+
+static bool handle_cmd_color_dump(const DebugCtlSink *sink, const IvoryCoreApi *api,
+                                  const MerlinBoard *board, const char *rest) {
+    if (!api) {
+        return send_fmt(sink, "ERR color-dump core not loaded\n");
+    }
+    if (!rest || rest[0] == '\0') {
+        return send_fmt(sink, "ERR color-dump requires a path\n");
+    }
+    if (!board || !board->vme || !api->vme_bus_render_rgba) {
+        return send_fmt(sink, "ERR color-dump no VME bus\n");
+    }
+
+    uint32_t cslot = 0U;
+    VmeDisplayInfo dinfo;
+    memset(&dinfo, 0, sizeof(dinfo));
+    if (!find_vme_color_display(api, board->vme, &cslot, &dinfo) ||
+        dinfo.width == 0U || dinfo.height == 0U ||
+        dinfo.width > 4096U || dinfo.height > 4096U) {
+        return send_fmt(sink, "ERR color-dump no color display attached\n");
+    }
+
+    uint32_t pixel_count = dinfo.width * dinfo.height;
+    uint32_t *argb = (uint32_t *)malloc((size_t)pixel_count * sizeof(uint32_t));
+    if (!argb) {
+        return send_fmt(sink, "ERR color-dump out of memory\n");
+    }
+
+    if (!api->vme_bus_render_rgba(board->vme, cslot, 0U, argb, pixel_count)) {
+        free(argb);
+        return send_fmt(sink, "ERR color-dump render failed\n");
+    }
+
+    size_t row_rgb_len = (size_t)dinfo.width * 3U;
+    uint8_t *row_rgb = (uint8_t *)malloc(row_rgb_len);
+    if (!row_rgb) {
+        free(argb);
+        return send_fmt(sink, "ERR color-dump out of memory\n");
+    }
+
+    FILE *fp = fopen(rest, "wb");
+    if (!fp) {
+        free(row_rgb);
+        free(argb);
+        return send_fmt(sink, "ERR color-dump path=%s status=%d (%s)\n",
+                        rest, (int)IVORY_ERR_IO, debug_ctl_status_name(IVORY_ERR_IO));
+    }
+
+    bool io_ok = (fprintf(fp, "P6\n%u %u\n255\n", dinfo.width, dinfo.height) > 0);
+    for (uint32_t y = 0U; y < dinfo.height && io_ok; y++) {
+        const uint32_t *src = argb + (size_t)y * (size_t)dinfo.width;
+        for (uint32_t x = 0U; x < dinfo.width; x++) {
+            uint32_t px = src[x];
+            row_rgb[(size_t)x * 3U + 0U] = (uint8_t)((px >> 16) & 0xFFU);
+            row_rgb[(size_t)x * 3U + 1U] = (uint8_t)((px >> 8) & 0xFFU);
+            row_rgb[(size_t)x * 3U + 2U] = (uint8_t)(px & 0xFFU);
+        }
+        if (fwrite(row_rgb, 1U, row_rgb_len, fp) != row_rgb_len) {
+            io_ok = false;
+        }
+    }
+
+    free(row_rgb);
+    free(argb);
+    if (fclose(fp) != 0) {
+        io_ok = false;
+    }
+    if (!io_ok) {
+        return send_fmt(sink, "ERR color-dump path=%s status=%d (%s)\n",
+                        rest, (int)IVORY_ERR_IO, debug_ctl_status_name(IVORY_ERR_IO));
+    }
+    return send_fmt(sink, "OK color-dump path=%s width=%u height=%u bpp=%u active=%s\n",
+                    rest, dinfo.width, dinfo.height, dinfo.bpp,
+                    dinfo.active ? "true" : "false");
 }
 
 static bool handle_cmd_ckpt(const DebugCtlSink *sink, DebugCtlServer *srv, IvoryCpu *cpu,
@@ -2806,6 +2950,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             "  type <text> | key <name> | keydown <name> | keyup <name> | mouse <dx> <dy> [btn] | serial-rx <ch> <hex>\n"
             "  record start <path> [fps] | stop | status - record YUV4MPEG2 (.y4m) video\n"
             "  dump <path.pbm> | dump-panel <path.ppm> - dump VRAM or composite LED panel\n"
+            "  color-dump <path.ppm>       - dump VME color display framebuffer to P6 PPM\n"
             "  bug-report [path.zip]       - save single-archive beta bug report (.zip)\n"
             "  quit                        - cleanly stop emulator and close server\n";
         if (!send_all(sink, help_body, sizeof(help_body) - 1U)) {
@@ -2896,6 +3041,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
                 }
                 uint64_t before = cpu->instr_count;
                 st = api->ivory_cpu_run(cpu, slice, 0U, false);
+                if (board->pv_idle_yield_us > 0U) {
+                    board->pv_idle_yield_us = 0U;
+                    srv->idle_yield_count++;
+                }
                 uint64_t delta = cpu->instr_count - before;
                 executed += delta;
                 remaining = (delta >= remaining) ? 0U : (remaining - delta);
@@ -3640,6 +3789,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         return send_fmt(sink, "OK dump-panel path=%s vram_hash=0x%016" PRIX64 "\n", rest, vram_hash);
     }
 
+    if (strcmp(line, "color-dump") == 0) {
+        return handle_cmd_color_dump(sink, api, board, rest);
+    }
+
     if (strcmp(line, "bug-report") == 0) {
         char out_path[512];
         if (*rest != '\0') {
@@ -3839,7 +3992,27 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
      * nor video recording are active */
     if (!sdl_opened && !dbg_active && !has_watch && !has_auto_ckpt && !realtime &&
         !has_video_rec) {
-        st = api->ivory_cpu_run(cpu, steps, break_vma, has_break);
+        uint64_t rem = steps;
+        for (;;) {
+            uint64_t before = cpu->instr_count;
+            st = api->ivory_cpu_run(cpu, rem, break_vma, has_break);
+            uint64_t delta = cpu->instr_count - before;
+            if (bounded) {
+                rem = (delta >= rem) ? 0U : (rem - delta);
+            }
+            if (board && board->pv_idle_yield_us > 0U) {
+                /* Deterministic non-realtime batch mode: clear yield without sleeping */
+                board->pv_idle_yield_us = 0U;
+                if (dbg) {
+                    dbg->idle_yield_count++;
+                }
+                if (st == IVORY_OK && !cpu->halted && (!bounded || rem > 0U) &&
+                    !(has_break && (uint32_t)cpu->pc.q.pointer == break_vma)) {
+                    continue;
+                }
+            }
+            break;
+        }
         if (out_executed) {
             *out_executed = cpu->instr_count - start_instr;
         }
@@ -3954,6 +4127,39 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
 
         if (realtime && !cpu->halted && !(dbg_active && dbg->paused)) {
             debug_ctl_pump_realtime_clock(dbg, cpu, board, api);
+        }
+
+        if (board && board->pv_idle_yield_us > 0U) {
+            uint32_t req_us = board->pv_idle_yield_us;
+            board->pv_idle_yield_us = 0U;
+            if (realtime && dbg && dbg->idle_yield_enabled &&
+                !cpu->halted && !(dbg_active && dbg->paused)) {
+                uint64_t wait_us = (uint64_t)req_us;
+                if (api->merlin_us_until_next_timer_irq) {
+                    uint64_t next_irq_us = api->merlin_us_until_next_timer_irq(board);
+                    if (next_irq_us < wait_us) {
+                        wait_us = next_irq_us;
+                    }
+                }
+                if (wait_us > UINT64_C(10000)) {
+                    wait_us = UINT64_C(10000);
+                }
+                if (wait_us > 0U) {
+                    uint64_t t0_ns = debug_ctl_now_mono_ns();
+                    emu_sleep_us(wait_us);
+                    uint64_t t1_ns = debug_ctl_now_mono_ns();
+                    uint64_t slept_us = (t1_ns > t0_ns)
+                                            ? ((t1_ns - t0_ns) / UINT64_C(1000))
+                                            : 0U;
+                    dbg->idle_yield_count++;
+                    dbg->idle_yield_us += slept_us;
+                    debug_ctl_pump_realtime_clock(dbg, cpu, board, api);
+                } else {
+                    dbg->idle_yield_count++;
+                }
+            } else if (dbg) {
+                dbg->idle_yield_count++;
+            }
         }
 
         board->console.cpu_halted = cpu->halted;

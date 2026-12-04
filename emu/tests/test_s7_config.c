@@ -189,6 +189,9 @@ int main(void) {
                 "  :ram-mw     8\n"
                 "  :rom        '(\"split-115988.bin\" \"split-115989.bin\")\n"
                 "  :autostart  #t\n"
+                "  :vme-univision #t\n"
+                "  :univision-size '(1152 880)\n"
+                "  :vme-ivpv   #t\n"
                 "  :clock      :deterministic\n"
                 "  :idle-yield #f\n"
                 "  :overscan   :full\n"
@@ -264,6 +267,9 @@ int main(void) {
         ASSERT_TRUE(strcmp(mcfg.rom_path, want_lo) == 0 && strcmp(mcfg.rom_hi_path, want_hi) == 0,
                     ":rom (low high) list should resolve both chips relative to .scm dir");
         ASSERT_TRUE(mcfg.autostart, ":autostart #t not parsed");
+        ASSERT_TRUE(mcfg.vme_univision && mcfg.univision_width == 1152U &&
+                    mcfg.univision_height == 880U && mcfg.vme_ivpv,
+                    ":vme-univision / :univision-size / :vme-ivpv not parsed");
     }
     ASSERT_TRUE(!mcfg.realtime_clock && mcfg.clock_pref == EMU_CLOCK_DETERMINISTIC, "clock mismatch");
     ASSERT_TRUE(!mcfg.idle_yield, "idle_yield mismatch");
@@ -310,8 +316,11 @@ int main(void) {
         size_t rt_len = 0U;
         char *rt_txt = read_entire_file(rt_path, &rt_len);
         ASSERT_TRUE(rt_txt != NULL && strstr(rt_txt, ":rom          '(\"") != NULL &&
-                    strstr(rt_txt, ":autostart    #t") != NULL,
-                    "saved config must use the :rom '(low high) list form and keep :autostart");
+                    strstr(rt_txt, ":autostart    #t") != NULL &&
+                    strstr(rt_txt, ":vme-univision #t") != NULL &&
+                    strstr(rt_txt, ":univision-size '(1152 880)") != NULL &&
+                    strstr(rt_txt, ":vme-ivpv     #t") != NULL,
+                    "saved config must serialize :rom list, :autostart, :vme-univision, :univision-size, :vme-ivpv");
         free(rt_txt);
         EmuMachineConfig mrt;
         emu_machine_config_init_defaults(&mrt);
@@ -321,8 +330,10 @@ int main(void) {
         ASSERT_TRUE(sc_rt != NULL, "emu_script_create (round-trip) failed");
         ASSERT_TRUE(emu_script_eval_file(sc_rt, rt_path, err, sizeof(err)), err);
         ASSERT_TRUE(strcmp(mrt.rom_path, mcfg.rom_path) == 0 &&
-                    strcmp(mrt.rom_hi_path, mcfg.rom_hi_path) == 0 && mrt.autostart,
-                    "split ROM / autostart did not round-trip");
+                    strcmp(mrt.rom_hi_path, mcfg.rom_hi_path) == 0 && mrt.autostart &&
+                    mrt.vme_univision && mrt.univision_width == 1152U &&
+                    mrt.univision_height == 880U && mrt.vme_ivpv,
+                    "split ROM / autostart / VME cards did not round-trip");
         emu_script_destroy(sc_rt);
         (void)emu_unlink_file(rt_path);
         printf("PASS: split ROM config list form + autostart round-trip\n");

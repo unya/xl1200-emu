@@ -166,6 +166,11 @@ typedef struct EmuCliConfig {
     uint32_t      record_fps;
     bool          autostart;
     bool          rtc_y2k_shift;
+    bool          vme_univision;
+    bool          has_univision_size;
+    uint32_t      univision_width;
+    uint32_t      univision_height;
+    bool          vme_ivpv;
 } EmuCliConfig;
 
 static void print_keymaps_list(void) {
@@ -215,6 +220,9 @@ static void print_usage(const char *prog) {
             "                          (FEP expects Symbolics OUI 08:00:05:xx:xx:xx; default 08:00:05:00:00:01)\n"
             "  --serial-a <spec>       Attach Serial Ch.A (none|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
             "  --serial-b <spec>       Attach Serial Ch.B (none|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
+            "  --vme-univision         Attach Univision UDC-3400 VME color board at 0x90000000\n"
+            "  --univision-size <WxH>  Univision raster size (e.g. 1280x1024 or 1152x880; default 1280x1024)\n"
+            "  --vme-ivpv              Attach IVPV paravirtual idle-yield VME card at 0x10000000\n"
             "  --dump-pbm <path>       Dump 1152x880 monochrome VRAM to P4 PBM on exit\n"
             "  --dump-panel-ppm <path> Dump composite VRAM + LED status bar to P6 PPM on exit\n"
             "  --no-status-bar         Disable bottom 28px XL1200 hardware LED status strip\n"
@@ -273,6 +281,38 @@ static bool parse_u64(const char *s, int base, uint64_t *out) {
         return false;
     }
     *out = (uint64_t)val;
+    return true;
+}
+
+static bool parse_size_wxh(const char *s, uint32_t *out_w, uint32_t *out_h) {
+    if (!s || !out_w || !out_h) {
+        return false;
+    }
+    const char *sep = strchr(s, 'x');
+    if (!sep) {
+        sep = strchr(s, 'X');
+    }
+    if (!sep || sep == s || sep[1] == '\0') {
+        return false;
+    }
+    char wbuf[16];
+    size_t wlen = (size_t)(sep - s);
+    if (wlen >= sizeof(wbuf)) {
+        return false;
+    }
+    memcpy(wbuf, s, wlen);
+    wbuf[wlen] = '\0';
+    uint64_t w = 0U;
+    uint64_t h = 0U;
+    if (!parse_u64(wbuf, 10, &w) || !parse_u64(sep + 1, 10, &h)) {
+        return false;
+    }
+    if (w < 64U || w > (uint64_t)UNIVISION_FB_STRIDE_PIXELS ||
+        h < 64U || h > (uint64_t)UNIVISION_FB_MAX_HEIGHT) {
+        return false;
+    }
+    *out_w = (uint32_t)w;
+    *out_h = (uint32_t)h;
     return true;
 }
 
@@ -588,6 +628,23 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->serial_b = argv[++i];
+        } else if (strcmp(arg, "--vme-univision") == 0) {
+            cfg->vme_univision = true;
+        } else if (strcmp(arg, "--univision-size") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --univision-size requires <WxH> (e.g. 1280x1024)\n");
+                return false;
+            }
+            const char *sz = argv[++i];
+            if (!parse_size_wxh(sz, &cfg->univision_width, &cfg->univision_height)) {
+                fprintf(stderr,
+                        "error: invalid --univision-size '%s' (expected WxH, W=64..%u H=64..%u)\n",
+                        sz, (unsigned)UNIVISION_FB_STRIDE_PIXELS, (unsigned)UNIVISION_FB_MAX_HEIGHT);
+                return false;
+            }
+            cfg->has_univision_size = true;
+        } else if (strcmp(arg, "--vme-ivpv") == 0) {
+            cfg->vme_ivpv = true;
         } else if (strcmp(arg, "--dump-pbm") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --dump-pbm requires a path\n");
@@ -1406,6 +1463,80 @@ static void print_ram_bank_split(const IvoryMem *mem, const MerlinBoard *board) 
     }
 }
 
+static bool main_find_vme_display(const IvoryCoreApi *api, const VmeBus *vme,
+                                  uint32_t *out_slot, VmeDisplayInfo *out_info) {
+    if (!api || !vme || !api->vme_bus_get_display_info) {
+        return false;
+    }
+    for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
+        VmeDisplayInfo info;
+        memset(&info, 0, sizeof(info));
+        if (api->vme_bus_get_display_info(vme, s, 0U, &info)) {
+            if (out_slot) {
+                *out_slot = s;
+            }
+            if (out_info) {
+                *out_info = info;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
+                                const EmuMachineConfig *mcfg,
+                                char *err_buf, size_t err_cap) {
+    if (!api || !board || !mcfg) {
+        return true;
+    }
+    if (board->vme && api->vme_bus_get_slot_info && api->vme_bus_unregister) {
+        for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
+            VmeSlotInfo info;
+            if (api->vme_bus_get_slot_info(board->vme, s, &info) && info.occupied &&
+                (info.kind == VME_CARD_UNIVISION || info.kind == VME_CARD_IVPV)) {
+                (void)api->vme_bus_unregister(board->vme, s);
+            }
+        }
+    }
+    board->pv_idle_yield_us = 0U;
+
+    if (mcfg->vme_univision && api->vme_univision_attach) {
+        uint32_t w = (mcfg->univision_width >= 64U &&
+                      mcfg->univision_width <= UNIVISION_FB_STRIDE_PIXELS)
+                         ? mcfg->univision_width
+                         : UNIVISION_DEFAULT_WIDTH;
+        uint32_t h = (mcfg->univision_height >= 64U &&
+                      mcfg->univision_height <= UNIVISION_FB_MAX_HEIGHT)
+                         ? mcfg->univision_height
+                         : UNIVISION_DEFAULT_HEIGHT;
+        uint32_t slot = 0U;
+        IvoryStatus st = api->vme_univision_attach(board, VME_UNIVISION_DEFAULT_BASE,
+                                                   w, h, 32U, &slot);
+        if (st != IVORY_OK) {
+            if (err_buf && err_cap > 0U) {
+                snprintf(err_buf, err_cap, "Univision UDC-3400 attach failed: %s",
+                         debug_ctl_status_name(st));
+            }
+            sdl_console_set_color_enabled(&board->console, false);
+            return false;
+        }
+    }
+    if (mcfg->vme_ivpv && api->vme_ivpv_attach) {
+        uint32_t slot = 0U;
+        IvoryStatus st = api->vme_ivpv_attach(board, VME_IVPV_DEFAULT_BASE, &slot);
+        if (st != IVORY_OK) {
+            if (err_buf && err_cap > 0U) {
+                snprintf(err_buf, err_cap, "IVPV attach failed: %s",
+                         debug_ctl_status_name(st));
+            }
+            return false;
+        }
+    }
+    sdl_console_set_color_enabled(&board->console, mcfg->vme_univision);
+    return true;
+}
+
 static void main_apply_identity_and_nvram(const IvoryCoreApi *api, MerlinBoard *board,
                                           const EmuMachineConfig *mcfg) {
     if (!api || !board || !mcfg) {
@@ -1782,6 +1913,48 @@ static void *emu_thread_main(void *arg) {
         }
         if (rt->has_break && (uint32_t)cpu->pc.q.pointer == rt->break_vma) {
             break;
+        }
+
+        /* Explicit IVPV paravirtual idle yield (Wave 1B): sleep up to 10 ms or next timer IRQ */
+        if (board->pv_idle_yield_us > 0U) {
+            uint32_t req_us = board->pv_idle_yield_us;
+            board->pv_idle_yield_us = 0U;
+            if (dbg->realtime_clock && dbg->idle_yield_enabled &&
+                !cpu->halted && !dbg->paused &&
+                !host_input_has_pending(rt) &&
+                (atomic_load(&rt->ctl_waiters) == 0)) {
+                uint64_t wait_us = (uint64_t)req_us;
+                if (api->merlin_us_until_next_timer_irq) {
+                    uint64_t next_irq_us = api->merlin_us_until_next_timer_irq(board);
+                    if (next_irq_us < wait_us) {
+                        wait_us = next_irq_us;
+                    }
+                }
+                if (wait_us > UINT64_C(10000)) {
+                    wait_us = UINT64_C(10000);
+                }
+                if (wait_us > 0U) {
+                    uint64_t t0_ns = emu_mono_ns();
+                    (void)emu_cond_timedwait_us(&rt->wake_cv, &rt->state_mu, wait_us);
+                    uint64_t t1_ns = emu_mono_ns();
+                    uint64_t slept_us = (t1_ns > t0_ns)
+                                            ? ((t1_ns - t0_ns) / UINT64_C(1000))
+                                            : 0U;
+                    dbg->idle_yield_count++;
+                    dbg->idle_yield_us += slept_us;
+                    api = rt->core_loader->api;
+                    if (api && dbg->realtime_clock && !cpu->halted && !dbg->paused) {
+                        debug_ctl_pump_realtime_clock(dbg, cpu, board, api);
+                    }
+                } else {
+                    dbg->idle_yield_count++;
+                }
+            } else {
+                dbg->idle_yield_count++;
+            }
+            idle_streak = 0U;
+            idle_cooldown = 0U;
+            continue;
         }
 
         uint32_t cur_fp = (uint32_t)cpu->fp.q.pointer;
@@ -2282,6 +2455,11 @@ static bool ui_cb_cold_boot_from_cfg(void *ctx, bool unpause, char *err_buf, siz
         }
     }
 
+    if (!main_sync_vme_cards(api, uctx->board, mcfg, err_buf, err_cap)) {
+        ui_cb_unlock_state(uctx);
+        return false;
+    }
+
     IvoryStatus pst = debug_ctl_power_reset(dbg, uctx->cpu, uctx->board, unpause, err_buf, err_cap);
     if (pst == IVORY_OK) {
         main_apply_identity_and_nvram(api, uctx->board, mcfg);
@@ -2624,6 +2802,16 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     if (cli->has_ckpt_ttl) {
         mcfg->ckpt_ttl = cli->ckpt_ttl;
     }
+    if (cli->vme_univision) {
+        mcfg->vme_univision = true;
+    }
+    if (cli->has_univision_size) {
+        mcfg->univision_width = cli->univision_width;
+        mcfg->univision_height = cli->univision_height;
+    }
+    if (cli->vme_ivpv) {
+        mcfg->vme_ivpv = true;
+    }
 }
 
 static bool find_default_config_scm(char *out_path, size_t out_cap) {
@@ -2689,6 +2877,8 @@ int main(int argc, char **argv) {
     EthTapBackend *eth_tap = NULL;
     EmuScriptCtx *script_ctx = NULL;
     UiWorkbench *ui_wb = NULL;
+    uint32_t *color_rgba = NULL;
+    size_t color_rgba_cap = 0U;
 
     IvoryCoreLoader core_loader;
     memset(&core_loader, 0, sizeof(core_loader));
@@ -2884,6 +3074,25 @@ int main(int argc, char **argv) {
     board_initialized = true;
     board->console.cpu_paused = dbg.paused;
     main_apply_identity_and_nvram(api, board, &mcfg);
+
+    {
+        char vme_err[256];
+        memset(vme_err, 0, sizeof(vme_err));
+        if (!main_sync_vme_cards(api, board, &mcfg, vme_err, sizeof(vme_err))) {
+            fprintf(stderr, "error: %s\n", vme_err[0] ? vme_err : "failed to attach VME cards");
+            exit_code = 1;
+            goto cleanup;
+        }
+        if (mcfg.vme_univision) {
+            uint32_t uw = mcfg.univision_width ? mcfg.univision_width : UNIVISION_DEFAULT_WIDTH;
+            uint32_t uh = mcfg.univision_height ? mcfg.univision_height : UNIVISION_DEFAULT_HEIGHT;
+            printf("VME: Univision UDC-3400 at 0x%08X (%ux%u, 32-bit default)\n",
+                   VME_UNIVISION_DEFAULT_BASE, (unsigned)uw, (unsigned)uh);
+        }
+        if (mcfg.vme_ivpv) {
+            printf("VME: IVPV Idle Yield at 0x%08X\n", VME_IVPV_DEFAULT_BASE);
+        }
+    }
 
     if (mcfg.serial_a[0] != '\0') {
         char serr[256] = {0};
@@ -3163,6 +3372,7 @@ int main(int argc, char **argv) {
         shost.sdl_opened = true;
         sdl_console_set_keymap(&board->console, mcfg.keymap_id);
         sdl_console_set_powered_off(&board->console, dbg.powered_off);
+        sdl_console_set_color_enabled(&board->console, mcfg.vme_univision);
 
         UiWorkbenchHost ui_host;
         memset(&ui_host, 0, sizeof(ui_host));
@@ -3356,6 +3566,31 @@ int main(int argc, char **argv) {
             run_status = debug_ctl_run_budget(cpu, board, mem, &dbg,
                                               cfg.max_steps, cfg.break_vma, cfg.has_break,
                                               sdl_opened, NULL);
+            if (sdl_opened && board->vme != NULL && core_loader.api != NULL) {
+                uint32_t cslot = 0U;
+                VmeDisplayInfo cdinfo;
+                memset(&cdinfo, 0, sizeof(cdinfo));
+                if (main_find_vme_display(core_loader.api, board->vme, &cslot, &cdinfo) &&
+                    cdinfo.width > 0U && cdinfo.height > 0U &&
+                    cdinfo.width <= 4096U && cdinfo.height <= 4096U) {
+                    size_t need_px = (size_t)cdinfo.width * (size_t)cdinfo.height;
+                    if (need_px > color_rgba_cap) {
+                        uint32_t *nb = (uint32_t *)realloc(color_rgba, need_px * sizeof(uint32_t));
+                        if (nb) {
+                            color_rgba = nb;
+                            color_rgba_cap = need_px;
+                        }
+                    }
+                    if (color_rgba && color_rgba_cap >= need_px &&
+                        core_loader.api->vme_bus_render_rgba &&
+                        core_loader.api->vme_bus_render_rgba(board->vme, cslot, 0U,
+                                                             color_rgba, (uint32_t)need_px)) {
+                        sdl_console_present_color(&board->console, color_rgba,
+                                                  cdinfo.width, cdinfo.height,
+                                                  cdinfo.active, cdinfo.label);
+                    }
+                }
+            }
             if (script_ctx && (int)run_status >= 0) {
                 for (size_t i = 0U; i < cfg.num_scripts && exit_code == 0; i++) {
                     char sc_err[512];
@@ -3469,11 +3704,19 @@ int main(int argc, char **argv) {
             }
 
             if (emu_started && exit_code == 0) {
+                uint32_t last_color_dirty_seq = 0U;
+                bool last_color_active = false;
+                bool last_color_visible = false;
+                bool has_presented_color = false;
                 while (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
                        !atomic_load(&rt.emu_done)) {
                     uint32_t hooks = 0U;
                     bool has_tasks = (script_ctx != NULL && emu_script_task_count(script_ctx) > 0U);
                     if (sdl_opened || dbg.active || script_ctx != NULL) {
+                        bool color_present_now = false;
+                        VmeDisplayInfo color_dinfo;
+                        memset(&color_dinfo, 0, sizeof(color_dinfo));
+
                         rt_lock_state(&rt);
                         ui_ctx.lock_depth = 1;
                         if (sdl_opened) {
@@ -3492,11 +3735,55 @@ int main(int argc, char **argv) {
                                          host_input_has_pending(&rt);
                         bool tex_dirty = sdl_opened ? sdl_console_prepare_frame(&board->console, mem)
                                                     : false;
+                        if (sdl_opened && board->vme != NULL && core_loader.api != NULL) {
+                            uint32_t cslot = 0U;
+                            if (main_find_vme_display(core_loader.api, board->vme,
+                                                      &cslot, &color_dinfo)) {
+                                bool cur_vis = sdl_console_is_color_visible(&board->console);
+                                bool need_color = !has_presented_color ||
+                                                  (color_dinfo.dirty_seq != last_color_dirty_seq) ||
+                                                  (color_dinfo.active != last_color_active) ||
+                                                  (cur_vis != last_color_visible);
+                                if (need_color && color_dinfo.width > 0U &&
+                                    color_dinfo.height > 0U &&
+                                    color_dinfo.width <= 4096U &&
+                                    color_dinfo.height <= 4096U) {
+                                    size_t need_px = (size_t)color_dinfo.width *
+                                                     (size_t)color_dinfo.height;
+                                    if (need_px > color_rgba_cap) {
+                                        uint32_t *nb = (uint32_t *)realloc(
+                                            color_rgba, need_px * sizeof(uint32_t));
+                                        if (nb) {
+                                            color_rgba = nb;
+                                            color_rgba_cap = need_px;
+                                        }
+                                    }
+                                    if (color_rgba && color_rgba_cap >= need_px &&
+                                        core_loader.api->vme_bus_render_rgba &&
+                                        core_loader.api->vme_bus_render_rgba(
+                                            board->vme, cslot, 0U,
+                                            color_rgba, (uint32_t)need_px)) {
+                                        last_color_dirty_seq = color_dinfo.dirty_seq;
+                                        last_color_active = color_dinfo.active;
+                                        last_color_visible = cur_vis;
+                                        has_presented_color = true;
+                                        color_present_now = true;
+                                    }
+                                }
+                            } else {
+                                has_presented_color = false;
+                            }
+                        }
                         ui_ctx.lock_depth = 0;
                         rt_unlock_state(&rt, had_input || dbg_handled);
 
                         if (sdl_opened) {
                             sdl_console_flush_present(&board->console, tex_dirty);
+                            if (color_present_now) {
+                                sdl_console_present_color(&board->console, color_rgba,
+                                                          color_dinfo.width, color_dinfo.height,
+                                                          color_dinfo.active, color_dinfo.label);
+                            }
                         }
                         serial_host_poll(&serial_host);
                         if (script_ctx && (hooks != 0U || has_tasks)) {
@@ -3600,6 +3887,9 @@ cleanup:
     if (sdl_opened) {
         sdl_console_close(&board->console);
     }
+    free(color_rgba);
+    color_rgba = NULL;
+    color_rgba_cap = 0U;
     if (ckpts_ready) {
         ivory_ckpt_destroy(&ckpts);
     }

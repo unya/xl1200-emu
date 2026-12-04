@@ -269,6 +269,8 @@ struct UiWorkbench {
     int             chk_realtime_clock;
     int             chk_idle_yield;
     int             chk_overscan_trim;
+    int             chk_vme_univision;
+    int             chk_vme_ivpv;
     EmuMachineScsiCfg setup_scsi[EMU_MACHINE_MAX_SCSI];
 
     /* Media Manager staging state */
@@ -482,6 +484,8 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     wb->chk_realtime_clock = c->realtime_clock ? 1 : 0;
     wb->chk_idle_yield = c->idle_yield ? 1 : 0;
     wb->chk_overscan_trim = c->overscan_trim ? 1 : 0;
+    wb->chk_vme_univision = c->vme_univision ? 1 : 0;
+    wb->chk_vme_ivpv = c->vme_ivpv ? 1 : 0;
     wb->chk_rtc_y2k_shift = (c->identity.rtc_offset_sec == XL1200_RTC_Y2K_SHIFT_SEC) ? 1 : 0;
     if (wb->chk_rtc_y2k_shift) {
         wb->chk_rtc_historical = 0;
@@ -563,6 +567,14 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     c->clock_pref = c->realtime_clock ? EMU_CLOCK_REALTIME : EMU_CLOCK_DETERMINISTIC;
     c->idle_yield = (wb->chk_idle_yield != 0);
     c->overscan_trim = (wb->chk_overscan_trim != 0);
+    c->vme_univision = (wb->chk_vme_univision != 0);
+    if (c->univision_width == 0U) {
+        c->univision_width = UNIVISION_DEFAULT_WIDTH;
+    }
+    if (c->univision_height == 0U) {
+        c->univision_height = UNIVISION_DEFAULT_HEIGHT;
+    }
+    c->vme_ivpv = (wb->chk_vme_ivpv != 0);
     for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
         EmuMachineScsiCfg sc = wb->setup_scsi[i];
         if (sc.path[0] == '\0') {
@@ -1767,7 +1779,7 @@ static int ui_dropdown_item_count(const UiWorkbench *wb) {
         return (int)((n_act > 0U ? n_act : 1U) + 2U);
     }
     case TOP_MENU_DEBUG:   return 8;
-    case TOP_MENU_VIEW:    return 6;
+    case TOP_MENU_VIEW:    return 7;
     case TOP_MENU_KEYMAP:  return (int)IVORY_KEYMAP_COUNT;
     default:               return 1;
     }
@@ -2037,6 +2049,36 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
             }
             if (mu_button_ex(ctx, "Keyboard Mapping...", 0, 0)) {
                 wb->open_menu = TOP_MENU_KEYMAP;
+            }
+            {
+                bool color_vis = wb->host.con ? sdl_console_is_color_visible(wb->host.con) : false;
+                if (mu_button_ex(ctx, color_vis ? "* Color Display" : "  Color Display", 0, 0)) {
+                    bool color_en = (wb->host.cfg && wb->host.cfg->vme_univision);
+                    if (!color_en && wb->host.board && wb->host.board->vme &&
+                        wb->host.core_loader && wb->host.core_loader->api &&
+                        wb->host.core_loader->api->vme_bus_get_display_info) {
+                        wb_lock(wb);
+                        for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
+                            VmeDisplayInfo di;
+                            memset(&di, 0, sizeof(di));
+                            if (wb->host.core_loader->api->vme_bus_get_display_info(
+                                    wb->host.board->vme, s, 0U, &di)) {
+                                color_en = true;
+                                break;
+                            }
+                        }
+                        wb_unlock(wb);
+                    }
+                    if (wb->host.con && color_en) {
+                        bool next_vis = !color_vis;
+                        sdl_console_set_color_visible(wb->host.con, next_vis);
+                        wb_set_status(wb, next_vis ? "Color Display: Visible"
+                                                   : "Color Display: Hidden");
+                    } else {
+                        wb_set_status(wb, "Color Display unavailable (enable Univision in Machine Setup)");
+                    }
+                    wb->open_menu = TOP_MENU_NONE;
+                }
             }
         } else if (wb->open_menu == TOP_MENU_KEYMAP) {
             uint32_t cur_km = wb->host.con ? sdl_console_get_keymap(wb->host.con) : 0U;
@@ -2336,9 +2378,10 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 }
             }
 
-            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);
+            mu_layout_row(ctx, 2, (int[]){ 340, -1 }, rh_inp);
             mu_checkbox(ctx, "Realtime Microsecond Clock", &wb->chk_realtime_clock);
             mu_checkbox(ctx, "CPU Idle-Yield Power Saving", &wb->chk_idle_yield);
+            mu_layout_row(ctx, 2, (int[]){ 340, -1 }, rh_inp);
             mu_checkbox(ctx, "Overscan Trim (1084x812)", &wb->chk_overscan_trim);
             {
                 int chk_typematic = (wb->host.con && wb->host.con->console_typematic) ? 1 : 0;
@@ -2352,6 +2395,12 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                                           : "Keyboard: Authentic SLB (repeat suppressed)");
                 }
             }
+
+            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+            mu_label(ctx, "VMEbus Expansion Cards (applied on Cold Reset / Power On):");
+            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);
+            mu_checkbox(ctx, "Univision UDC-3400 Color Board (VME 0x90000000)", &wb->chk_vme_univision);
+            mu_checkbox(ctx, "IVPV Idle Yield (VME 0x10000000)", &wb->chk_vme_ivpv);
         } else {
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
             mu_label(ctx, "SCSI Targets 0..6 (FEP Units 7..13). Saved to .scm; apply live or on Power On.");

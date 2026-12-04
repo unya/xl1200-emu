@@ -288,8 +288,13 @@ int main(void) {
     assert(st.machine_setup_open);
     printf("PASS: test_menu_reopen_machine_setup_after_close\n");
 
-    /* 5d. Configure SCSI Target 0 in Machine Setup -> Disks & SCSI tab and save to .scm.
-     *     Target 0 row (y=233..258): Kind button x=194, Mode button x=265, Path textbox x=420. */
+    /* 5d. Configure VMEbus Expansion toggles in Firmware & Memory tab, then SCSI Target 0 in Disks & SCSI tab. */
+    ui_click_at(&board->console, mem, 420.0f, 152.0f); /* Click "Firmware & Memory" tab */
+    ui_click_at(&board->console, mem, 120.0f, 518.0f); /* Check "Univision UDC-3400 Color Board" */
+    ui_click_at(&board->console, mem, 120.0f, 549.0f); /* Check "IVPV Idle Yield" */
+    ui_click_at(&board->console, mem, 680.0f, 152.0f); /* Switch back to "Disks & SCSI" tab */
+
+    /* Target 0 row (y=233..258): Kind button x=194, Mode button x=265, Path textbox x=420. */
     ui_click_at(&board->console, mem, 194.0f, 245.0f); /* Empty -> Disk */
     ui_click_at(&board->console, mem, 265.0f, 245.0f); /* RW -> RO */
     ui_click_at(&board->console, mem, 265.0f, 245.0f); /* RO -> Ovl */
@@ -303,6 +308,8 @@ int main(void) {
     snprintf(active_cfg_path, sizeof(active_cfg_path),
              "%s/ivory_ui_test_cfg_%u.scm", tmp_dir, (unsigned)emu_pid());
     ui_click_at(&board->console, mem, 242.0f, 119.0f); /* Click "Save" button */
+    assert(cfg.vme_univision);
+    assert(cfg.vme_ivpv);
     assert(cfg.scsi[0].kind == SCSI_DEV_DISK);
     assert(strcmp(cfg.scsi[0].path, "genera-sys.dsk") == 0);
     assert(cfg.scsi[0].overlay_enabled);
@@ -314,6 +321,8 @@ int main(void) {
     size_t nread = fread(saved_scm, 1U, sizeof(saved_scm) - 1U, cfp);
     fclose(cfp);
     saved_scm[nread] = '\0';
+    assert(strstr(saved_scm, ":vme-univision #t") != NULL);
+    assert(strstr(saved_scm, ":vme-ivpv     #t") != NULL);
     assert(strstr(saved_scm, "(0 :disk \"genera-sys.dsk\" :mode :overlay)") != NULL);
     (void)emu_unlink_file(active_cfg_path);
     active_cfg_path[0] = '\0';
@@ -440,6 +449,24 @@ int main(void) {
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.video_rec_open);
     printf("PASS: test_video_recording_ui (30fps auto-.y4m, live Stop REC bar)\n");
+
+    /* 7c. View dropdown item 7 ("Color Display") toggles sdl_console_is_color_visible
+     *     (also verifies ui_dropdown_item_count() == 7 covers item 7 at y=228..254). */
+    sdl_console_set_color_enabled(&board->console, true);
+    assert(sdl_console_is_color_visible(&board->console));
+    ui_click_at(&board->console, mem, 435.0f, 14.0f);  /* Open View dropdown */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.menubar_open);
+    ui_click_at(&board->console, mem, 450.0f, 241.0f); /* Click 7th item: "Color Display" */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.menubar_open);
+    assert(!sdl_console_is_color_visible(&board->console));
+
+    ui_click_at(&board->console, mem, 435.0f, 14.0f);  /* Reopen View dropdown */
+    ui_click_at(&board->console, mem, 450.0f, 241.0f); /* Toggle Color Display back on */
+    assert(sdl_console_is_color_visible(&board->console));
+    sdl_console_set_color_enabled(&board->console, false);
+    printf("PASS: test_view_color_display_toggle_and_dropdown_height\n");
 
     /* 8. Debug & Snapshots 4-tab sweep (powered off / NULL cpu safety) */
     for (int tab = 0; tab < 4; tab++) {

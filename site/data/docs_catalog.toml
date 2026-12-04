@@ -53,8 +53,8 @@ homeSections = [
 "genera-autoinstall-plan.md" = "partial"
 "audio-plan.md" = "todo"
 "vme-bus-plan.md" = "done"
-"genera-pv.md" = "todo"
-"color-graphics-plan.md" = "todo"
+"genera-pv.md" = "partial"
+"color-graphics-plan.md" = "partial"
 
 [statusMeta.done]
 label = "DONE"

@@ -1254,6 +1254,111 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define VME_ASPACE_ANY                   UINT8_C(0x07)
 
 /*
+ * Univision UDC-3400 VMEbus Color Graphics Board (16 MiB A32 window)
+ * Ground truth: genera-original/sys.sct/color/{univision.lisp,univision-82786.lisp,
+ *               imach-common-color.lisp,vme-color.lisp}
+ */
+#define VME_UNIVISION_DEFAULT_BASE       UINT32_C(0x90000000)
+#define VME_UNIVISION_WINDOW_SIZE        UINT32_C(0x01000000) /* 16 MiB (4 MW)          */
+#define UNIVISION_BOARD_ID               UINT32_C(0xC000)     /* Status<31:16> = 0xC000 */
+#define UNIVISION_FB_STRIDE_PIXELS       2048U
+#define UNIVISION_FB_MAX_HEIGHT          1024U
+#define UNIVISION_DEFAULT_WIDTH          1280U
+#define UNIVISION_DEFAULT_HEIGHT         1024U
+#define UNIVISION_DEFAULT_IRQ_LEVEL      4U
+#define UNIVISION_DEFAULT_IRQ_VECTOR     UINT8_C(0x90)        /* Never 0x5F             */
+
+/* UDC-3400 VME byte offsets within the 16 MiB window */
+#define UNIVISION_REG_STATUS             UINT32_C(0x000000)
+#define UNIVISION_REG_INT_VECTOR         UINT32_C(0x000004)
+#define UNIVISION_REG_CONTROL            UINT32_C(0x000008)
+#define UNIVISION_REG_PLANE_MASK         UINT32_C(0x00000C)
+#define UNIVISION_REG_RED_LUT            UINT32_C(0x000100)
+#define UNIVISION_REG_GREEN_LUT          UINT32_C(0x000110)
+#define UNIVISION_REG_BLUE_LUT           UINT32_C(0x000120)
+#define UNIVISION_RAMDAC_ADDR_OFF        UINT32_C(0x00)
+#define UNIVISION_RAMDAC_DATA_OFF        UINT32_C(0x04)
+#define UNIVISION_RAMDAC_CTRL_OFF        UINT32_C(0x08)
+#define UNIVISION_RAMDAC_OVL_OFF         UINT32_C(0x0C)
+#define UNIVISION_BT458_CR_READ_MASK     0x04U
+#define UNIVISION_BT458_CR_BLINK_MASK    0x05U
+#define UNIVISION_BT458_CR_COMMAND       0x06U
+#define UNIVISION_BT458_CR_TEST          0x07U
+#define UNIVISION_BT458_CMD_RAM_ENABLE   UINT8_C(0x40)        /* CR6<6>: palette RAM en */
+#define UNIVISION_BT458_CMD_OVL_MASK     UINT8_C(0x03)        /* CR6<1:0>: ovl planes   */
+#define UNIVISION_REG_82786_BASE         UINT32_C(0x000200)
+#define UNIVISION_REG_82786_SIZE         UINT32_C(0x000040)
+#define UNIVISION_82786_BIU_CTRL         UINT32_C(0x000204)
+#define UNIVISION_82786_REFRESH_CTRL     UINT32_C(0x000206)
+#define UNIVISION_82786_VRAM_CTRL        UINT32_C(0x000208)
+#define UNIVISION_82786_DISP_PRIO        UINT32_C(0x00020A)
+#define UNIVISION_82786_GP_PRIO          UINT32_C(0x00020C)
+#define UNIVISION_82786_EXT_PRIO         UINT32_C(0x00020E)
+#define UNIVISION_82786_OPCODE           UINT32_C(0x000220)
+#define UNIVISION_82786_LINK_L           UINT32_C(0x000222)
+#define UNIVISION_82786_LINK_H           UINT32_C(0x000224)
+#define UNIVISION_82786_STATUS           UINT32_C(0x000226)
+#define UNIVISION_82786_PC_L             UINT32_C(0x000228)
+#define UNIVISION_82786_PC_H             UINT32_C(0x00022A)
+#define UNIVISION_82786_STAT_POLL        UINT16_C(0x0080)     /* #o200: GP halted/idle  */
+#define UNIVISION_OVERLAY_0_OFFSET       UINT32_C(0x100000)   /* 256 KiB, 1bpp (:bit)   */
+#define UNIVISION_OVERLAY_1_OFFSET       UINT32_C(0x140000)   /* 256 KiB, 1bpp (:bit)   */
+#define UNIVISION_OVERLAY_SIZE           UINT32_C(0x040000)
+#define UNIVISION_DLIST_OFFSET           UINT32_C(0x180000)   /* 512 KiB 82786 DL SRAM  */
+#define UNIVISION_DLIST_SIZE             UINT32_C(0x080000)
+#define UNIVISION_FB_OFFSET              UINT32_C(0x800000)   /* 8 MiB Main Framebuffer */
+#define UNIVISION_FB_SIZE                UINT32_C(0x800000)
+
+/* UDC-3400 Status Register (+0x000000) bitfields */
+#define UNIVISION_STATUS_INT_ENB         (UINT32_C(1) << 1)
+#define UNIVISION_STATUS_INT             (UINT32_C(1) << 2)
+#define UNIVISION_STATUS_VIDEO_ENB       (UINT32_C(1) << 5)
+#define UNIVISION_STATUS_786_RESET       (UINT32_C(1) << 8)
+#define UNIVISION_STATUS_VBLANK          (UINT32_C(1) << 9)   /* Sticky; write-1-clear  */
+#define UNIVISION_STATUS_ID_SHIFT        16U
+#define UNIVISION_STATUS_ID_MASK         UINT32_C(0xFFFF0000)
+
+/* UDC-3400 Control Register (+0x000008) bitfields */
+#define UNIVISION_CTRL_VSB_ENB           (UINT32_C(1) << 1)
+#define UNIVISION_CTRL_BURST             (UINT32_C(1) << 3)
+#define UNIVISION_CTRL_ZOOM_SHIFT        4U
+#define UNIVISION_CTRL_ZOOM_MASK         UINT32_C(0x000000F0)
+#define UNIVISION_CTRL_XMODE             (UINT32_C(1) << 10)  /* 1=8bpp idx, 0=24/32bpp */
+#define UNIVISION_CTRL_BUFSEL_SHIFT      12U
+#define UNIVISION_CTRL_BUFSEL_MASK       UINT32_C(0x0000F000)
+
+/*
+ * IVPV Paravirtual VMEbus Board — Wave 1B Idle Yield (1 KiB A32 window)
+ * Reference: docs/genera-pv.md (Section 2.2)
+ * Register offsets are VME byte offsets (= Ivory word_offset * 4).
+ */
+#define VME_IVPV_DEFAULT_BASE            UINT32_C(0x10000000)
+#define VME_IVPV_WINDOW_SIZE             UINT32_C(0x00000400) /* 1 KiB (256 words)      */
+#define IVPV_MAGIC                       UINT32_C(0x49565056) /* 'IVPV' (pos fixnum)    */
+#define IVPV_VERSION                     UINT32_C(0x00010000) /* Major 1, Minor 0       */
+#define IVPV_DEFAULT_IRQ_VECTOR          UINT8_C(0x60)        /* Never 0x5F             */
+#define IVPV_IDLE_MIN_US                 UINT32_C(1)
+#define IVPV_IDLE_MAX_US                 UINT32_C(100000)
+
+/* IVPV feature & control bits */
+#define PV_FEAT_IDLE_YIELD               (UINT32_C(1) << 0)
+#define PV_CTRL_ENABLE                   (UINT32_C(1) << 0)
+#define PV_CTRL_IDLE_EN                  (UINT32_C(1) << 2)
+
+/* IVPV VME byte register offsets (word_offset * 4) */
+#define PV_REG_MAGIC                     UINT32_C(0x0000)     /* word 0x00 (RO)         */
+#define PV_REG_VERSION                   UINT32_C(0x0004)     /* word 0x01 (RO)         */
+#define PV_REG_FEATURES                  UINT32_C(0x0008)     /* word 0x02 (RO)         */
+#define PV_REG_CTRL                      UINT32_C(0x000C)     /* word 0x03 (RW)         */
+#define PV_REG_IRQ_STATUS                UINT32_C(0x0010)     /* word 0x04 (RW1C)       */
+#define PV_REG_IRQ_MASK                  UINT32_C(0x0014)     /* word 0x05 (RW)         */
+#define PV_REG_IRQ_VECTOR                UINT32_C(0x0018)     /* word 0x06 (RW)         */
+#define PV_REG_HOST_MONO_LO              UINT32_C(0x001C)     /* word 0x07 (RO)         */
+#define PV_REG_HOST_MONO_HI              UINT32_C(0x0020)     /* word 0x08 (RO)         */
+#define PV_REG_IDLE_YIELD                UINT32_C(0x0040)     /* word 0x10 (WO)         */
+#define PV_REG_IDLE_COUNT                UINT32_C(0x0044)     /* word 0x11 (RO)         */
+
+/*
  * Merlin-II Processor Configuration Register (emulator diagnostic view;
  * preserved for ABI v4 struct layout stability)
  */

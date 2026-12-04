@@ -158,13 +158,27 @@ static const VmeSlot *vme_find_slot_const(const VmeBus *bus, uint32_t vme_addr,
 static const VmeDeviceOps *vme_lookup_builtin_ops(VmeCardKind kind) {
     switch (kind) {
     case VME_CARD_IVPV:
+        return vme_ivpv_get_ops();
     case VME_CARD_UNIVISION:
+        return vme_univision_get_ops();
     case VME_CARD_FRAMETHROWER:
     case VME_CARD_IVFB:
     case VME_CARD_NONE:
     default:
         return NULL;
     }
+}
+
+void *vme_bus_find_card_ctx_internal(VmeBus *bus, VmeCardKind kind) {
+    if (bus == NULL) {
+        return NULL;
+    }
+    for (uint32_t i = 0U; i < VME_MAX_DEVICES; i++) {
+        if (bus->slots[i].occupied && bus->slots[i].kind == kind) {
+            return bus->slots[i].ctx;
+        }
+    }
+    return NULL;
 }
 
 static void vme_copy_slot_name(char dst[32], const char *src, VmeCardKind kind) {

@@ -435,6 +435,12 @@ void        sdl_console_close(Xl1200Console *con);
 bool        sdl_console_prepare_frame(Xl1200Console *con, const IvoryMem *mem);
 void        sdl_console_flush_present(Xl1200Console *con, bool texture_dirty);
 void        sdl_console_present(Xl1200Console *con, const IvoryMem *mem);
+void        sdl_console_set_color_enabled(Xl1200Console *con, bool enabled);
+bool        sdl_console_is_color_visible(const Xl1200Console *con);
+void        sdl_console_set_color_visible(Xl1200Console *con, bool visible);
+void        sdl_console_present_color(Xl1200Console *con, const uint32_t *rgba,
+                                      uint32_t width, uint32_t height,
+                                      bool video_on, const char *label);
 void        sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
                                       uint32_t *dst_argb, uint32_t width,
                                       uint32_t total_height);
@@ -685,6 +691,17 @@ uint32_t    vme_bus_pending_merlin_irqs(const VmeBus *bus);
 void        vme_bus_refresh_irqs(MerlinBoard *board);
 void        vme_bus_rebind_ops(VmeBus *bus);
 uint32_t    vme_bus_shuffle32(uint32_t val, uint32_t mode);
+
+/* Built-in VMEbus expansion cards (vme_univision.c, vme_ivpv.c) */
+IvoryStatus         vme_univision_attach(MerlinBoard *board, uint32_t vme_base,
+                                         uint32_t width, uint32_t height,
+                                         uint8_t default_bpp, uint32_t *out_slot);
+uint32_t            vme_univision_set_sync_size(MerlinBoard *board, uint32_t width,
+                                                uint32_t height);
+const VmeDeviceOps *vme_univision_get_ops(void);
+IvoryStatus         vme_ivpv_attach(MerlinBoard *board, uint32_t vme_base,
+                                    uint32_t *out_slot);
+const VmeDeviceOps *vme_ivpv_get_ops(void);
 
 struct MerlinBoard {
     MerlinProcessorConfigReg  proc_config;

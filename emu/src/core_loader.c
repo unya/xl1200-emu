@@ -179,7 +179,9 @@ static bool validate_core_api(const IvoryCoreApi *api, char *err_buf, size_t err
         !api->eth_82586_close || !api->vme_bus_reset || !api->vme_bus_register ||
         !api->vme_bus_unregister || !api->vme_bus_slot_count ||
         !api->vme_bus_get_slot_info || !api->vme_bus_get_display_info ||
-        !api->vme_bus_render_rgba || !api->vme_bus_rebind_ops) {
+        !api->vme_bus_render_rgba || !api->vme_bus_rebind_ops ||
+        !api->vme_univision_attach || !api->vme_univision_set_sync_size ||
+        !api->vme_ivpv_attach) {
         set_err(err_buf, err_cap, "IvoryCoreApi missing required function pointers");
         return false;
     }

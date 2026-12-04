@@ -122,8 +122,8 @@ static uint8_t ctl_dummy_vme_irq_mask(const void *ctx) {
 }
 
 static const VmeDeviceOps k_ctl_dummy_vme_ops = {
-    .kind             = VME_CARD_IVPV,
-    .name             = "TestIVPV",
+    .kind             = VME_CARD_NONE,
+    .name             = "TestDummyVME",
     .read             = NULL,
     .write            = NULL,
     .tick             = NULL,
@@ -904,45 +904,122 @@ int main(void) {
                     "expected ERR for unknown keymap 'nope'");
     }
 
-    /* 19f. Live vme-list IPC command & hw VME summary + reload preservation */
+    /* 19f. Live vme-list, color-dump, hw/status color+IVPV fields & reload preservation */
     {
+        char color_ppm_path[320];
+        snprintf(color_ppm_path, sizeof(color_ppm_path), "%s/test_ivory_color_%u.ppm", tmp_dir, pid);
+        (void)emu_unlink_file(color_ppm_path);
+
         ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "vme-list", resp, sizeof(resp)),
                     "vme-list (empty) failed");
         ASSERT_TRUE(strstr(resp, "OK vme-list count=0") != NULL,
                     "expected OK vme-list count=0 initially");
 
+        /* color-dump errors cleanly when no color display is attached */
+        snprintf(cmd_buf, sizeof(cmd_buf), "color-dump %s", color_ppm_path);
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, cmd_buf, resp, sizeof(resp)),
+                    "color-dump (unattached) failed");
+        ASSERT_TRUE(strstr(resp, "ERR color-dump no color display attached") != NULL,
+                    "expected ERR color-dump when no color board attached");
+
         CtlDummyVmeCard ctl_vme;
         ctl_vme.irq_mask = (uint8_t)(1U << 3); /* IRQ4 */
         uint32_t vme_slot = 99U;
-        ASSERT_TRUE(core_loader.api->vme_bus_register(board->vme, UINT32_C(0x10000000), 0x400U,
-                                                      VME_ASPACE_A32, 0x60U, &ctl_vme,
+        ASSERT_TRUE(core_loader.api->vme_bus_register(board->vme, UINT32_C(0x20000000), 0x400U,
+                                                      VME_ASPACE_A32, 0x61U, &ctl_vme,
                                                       &k_ctl_dummy_vme_ops, &vme_slot) == IVORY_OK,
                     "vme_bus_register for vme-list test failed");
 
+        uint32_t uni_slot = 99U;
+        uint32_t pv_slot = 99U;
+        ASSERT_TRUE(core_loader.api->vme_univision_attach(board, VME_UNIVISION_DEFAULT_BASE,
+                                                          1280U, 1024U, 32U, &uni_slot) == IVORY_OK,
+                    "vme_univision_attach failed");
+        ASSERT_TRUE(core_loader.api->vme_ivpv_attach(board, VME_IVPV_DEFAULT_BASE, &pv_slot) == IVORY_OK,
+                    "vme_ivpv_attach failed");
+
         ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "vme-list", resp, sizeof(resp)),
                     "vme-list (populated) failed");
-        ASSERT_TRUE(strstr(resp, "slot0 : kind=ivpv name=TestIVPV base=0x10000000..0x100003FF") != NULL &&
-                    strstr(resp, "irq_mask=0x08 vec=0x60") != NULL &&
-                    strstr(resp, "OK vme-list count=1") != NULL,
+        ASSERT_TRUE(strstr(resp, "slot0 : kind=none name=TestDummyVME base=0x20000000..0x200003FF") != NULL &&
+                    strstr(resp, "irq_mask=0x08 vec=0x61") != NULL &&
+                    strstr(resp, "kind=univision") != NULL &&
+                    strstr(resp, "kind=ivpv") != NULL &&
+                    strstr(resp, "OK vme-list count=3") != NULL,
                     "vme-list populated reply mismatch");
 
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "hw", resp, sizeof(resp)),
-                    "hw (with vme) failed");
-        ASSERT_TRUE(strstr(resp, "vme     : bus=active slots=1 irq_mask=0x08") != NULL,
-                    "hw missing expected vme summary line");
+        /* Enable Univision video via direct VME write + set a pending pv_idle_yield_us to test status/hw */
+        ASSERT_TRUE(core_loader.api->merlin_io_write(
+                        board, MERLIN_VME_DIRECT_AM_PMA,
+                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 2U)) == IVORY_OK,
+                    "direct_am write failed");
+        ASSERT_TRUE(core_loader.api->ivory_mem_raw_write_pma(
+                        mem, MERLIN_VME_DIRECT_BASE_PMA | ((VME_UNIVISION_DEFAULT_BASE & UINT32_C(0x3FFFFFFF)) >> 2),
+                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UNIVISION_STATUS_VIDEO_ENB)) == IVORY_OK,
+                    "univision VIDEO_ENB write failed");
+        board->pv_idle_yield_us = 2500U;
 
-        /* Reload while VME card is attached -> vme_bus_rebind_ops preserves slot */
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "status", resp, sizeof(resp)),
+                    "status (with color+ivpv) failed");
+        ASSERT_TRUE(strstr(resp, "pv_idle_yield_us=2500") != NULL &&
+                    strstr(resp, "idle_yield_count=") != NULL &&
+                    strstr(resp, "color_active=true") != NULL &&
+                    strstr(resp, "color_size=1280x1024") != NULL &&
+                    strstr(resp, "color_bpp=32") != NULL,
+                    "status missing pv_idle_yield_us or color display fields");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "hw", resp, sizeof(resp)),
+                    "hw (with vme+color) failed");
+        ASSERT_TRUE(strstr(resp, "vme     : bus=active slots=3 irq_mask=0x08") != NULL &&
+                    strstr(resp, "color   : slot=1 active=true size=1280x1024 bpp=32") != NULL,
+                    "hw missing expected vme/color summary lines");
+        board->pv_idle_yield_us = 0U;
+
+        /* color-dump writes a valid binary P6 PPM (1280x1024) */
+        snprintf(cmd_buf, sizeof(cmd_buf), "color-dump %s", color_ppm_path);
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, cmd_buf, resp, sizeof(resp)),
+                    "color-dump failed");
+        ASSERT_TRUE(strstr(resp, "OK color-dump path=") != NULL &&
+                    strstr(resp, "width=1280 height=1024 bpp=32 active=true") != NULL &&
+                    path_exists(color_ppm_path),
+                    "color-dump reply mismatch or missing PPM");
+        {
+            FILE *cfp = fopen(color_ppm_path, "rb");
+            ASSERT_TRUE(cfp != NULL, "failed to open color-dump PPM");
+            char chdr[32];
+            memset(chdr, 0, sizeof(chdr));
+            ASSERT_TRUE(fread(chdr, 1U, 17U, cfp) == 17U, "short color-dump PPM header");
+            fclose(cfp);
+            ASSERT_TRUE(strncmp(chdr, "P6\n1280 1024\n255\n", 17U) == 0,
+                        "unexpected P6 PPM header from color-dump");
+        }
+        (void)emu_unlink_file(color_ppm_path);
+
+        /* Reload while real Univision + IVPV + custom VME cards are attached -> vme_bus_rebind_ops preserves all */
         ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "reload", resp, sizeof(resp)),
-                    "reload with vme card failed");
-        ASSERT_TRUE(strstr(resp, "OK reload ") != NULL, "reload with vme card did not return OK");
+                    "reload with vme cards failed");
+        ASSERT_TRUE(strstr(resp, "OK reload ") != NULL, "reload with vme cards did not return OK");
         ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "vme-list", resp, sizeof(resp)),
                     "vme-list after reload failed");
-        ASSERT_TRUE(strstr(resp, "OK vme-list count=1") != NULL &&
-                    strstr(resp, "TestIVPV") != NULL,
-                    "vme-list lost slot across reload");
+        ASSERT_TRUE(strstr(resp, "OK vme-list count=3") != NULL &&
+                    strstr(resp, "TestDummyVME") != NULL &&
+                    strstr(resp, "kind=univision") != NULL &&
+                    strstr(resp, "kind=ivpv") != NULL,
+                    "vme-list lost slots across reload");
 
+        /* color-dump still works after hot-reload (proves rebind of VME_CARD_UNIVISION ops) */
+        snprintf(cmd_buf, sizeof(cmd_buf), "color-dump %s", color_ppm_path);
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, cmd_buf, resp, sizeof(resp)),
+                    "color-dump after reload failed");
+        ASSERT_TRUE(strstr(resp, "OK color-dump path=") != NULL && path_exists(color_ppm_path),
+                    "color-dump after reload failed to write PPM");
+        (void)emu_unlink_file(color_ppm_path);
+
+        ASSERT_TRUE(core_loader.api->vme_bus_unregister(board->vme, pv_slot) == IVORY_OK,
+                    "vme_bus_unregister ivpv failed");
+        ASSERT_TRUE(core_loader.api->vme_bus_unregister(board->vme, uni_slot) == IVORY_OK,
+                    "vme_bus_unregister univision failed");
         ASSERT_TRUE(core_loader.api->vme_bus_unregister(board->vme, vme_slot) == IVORY_OK,
-                    "vme_bus_unregister failed");
+                    "vme_bus_unregister dummy failed");
     }
 
     /* 20. Simultaneous IPv4 (127.0.0.1:0) & IPv6 ([::1]:0) TCP listeners alongside local IPC */

@@ -1904,6 +1904,10 @@ L_outer_reload:
         FLUSH_TIMERS();
         return IVORY_OK;
     }
+    if (IVORY_UNLIKELY(board != NULL && board->pv_idle_yield_us != 0U)) {
+        FLUSH_TIMERS();
+        return IVORY_OK;
+    }
 
     if (IVORY_UNLIKELY(!cpu->external_clock && (cpu->cycle_count >> 2) >= horizon_target_us)) {
         FLUSH_TIMERS();
@@ -2392,7 +2396,8 @@ L_exec_lisp: {
     IvoryStatus st = ivory_isa_exec_lisp(cpu, hw);
     uint64_t pair = dcache->ppn_pair[cur_set];
     bool need_reload = ((uint32_t)pair != cur_ppn_tag && (uint32_t)(pair >> 32) != cur_ppn_tag) ||
-                       (board != NULL && board->dma_service_pending != 0U);
+                       (board != NULL && (board->dma_service_pending != 0U ||
+                                          board->pv_idle_yield_us != 0U));
     THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, need_reload);
 }
 
@@ -2656,7 +2661,8 @@ IVORY_NOINLINE int ivory_cpu_slow_trampoline(IvoryAsmLoopCtx *ctx, uint32_t slot
                     force_exit = true;
                 }
             }
-            if (board != NULL && board->dma_service_pending != 0U) {
+            if (board != NULL && (board->dma_service_pending != 0U ||
+                                  board->pv_idle_yield_us != 0U)) {
                 force_exit = true;
             }
             break;
@@ -2889,6 +2895,10 @@ static IVORY_NOINLINE IvoryStatus cpu_run_zen4_asm_driver(IvoryCpu *cpu, uint64_
             asm_ctx_flush_timers(&ctx, cpu, board);
             return IVORY_OK;
         }
+        if (IVORY_UNLIKELY(board != NULL && board->pv_idle_yield_us != 0U)) {
+            asm_ctx_flush_timers(&ctx, cpu, board);
+            return IVORY_OK;
+        }
 
         if (IVORY_UNLIKELY(!cpu->external_clock && (cpu->cycle_count >> 2) >= ctx.horizon_target_us)) {
             asm_ctx_flush_timers(&ctx, cpu, board);
@@ -3113,6 +3123,9 @@ IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma,
     uint64_t steps = 0U;
     while (IVORY_LIKELY(!cpu->halted)) {
         if (IVORY_UNLIKELY(max_steps > 0U && steps >= max_steps)) {
+            return IVORY_OK;
+        }
+        if (IVORY_UNLIKELY(board != NULL && board->pv_idle_yield_us != 0U)) {
             return IVORY_OK;
         }
         if (IVORY_UNLIKELY(has_break && (uint32_t)cpu->pc.q.pointer == break_vma)) {

@@ -288,6 +288,10 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     cfg->ckpt_interval = 0U;
     cfg->ckpt_max = 16U;
     cfg->ckpt_ttl = 0U;
+    cfg->vme_univision = false;
+    cfg->univision_width = UNIVISION_DEFAULT_WIDTH;
+    cfg->univision_height = UNIVISION_DEFAULT_HEIGHT;
+    cfg->vme_ivpv = false;
 }
 
 static bool parse_scsi_entry(s7_scheme *sc, EmuScriptCtx *ctx, EmuMachineConfig *cfg,
@@ -582,6 +586,25 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
             }
         } else if (kw_eq(sc, k, "autostart")) {
             tmp.autostart = s7_boolean(sc, v);
+        } else if (kw_eq(sc, k, "vme-univision")) {
+            tmp.vme_univision = s7_boolean(sc, v);
+        } else if (kw_eq(sc, k, "univision-size")) {
+            if (s7_list_length(sc, v) != 2) {
+                return s7_wrong_type_arg_error(sc, "define-machine :univision-size", 0, v,
+                                               "2-element list (width height)");
+            }
+            s7_pointer pw = s7_car(v);
+            s7_pointer ph = s7_cadr(v);
+            if (!s7_is_integer(pw) || !s7_is_integer(ph) ||
+                s7_integer(pw) < 64 || s7_integer(pw) > (s7_int)UNIVISION_FB_STRIDE_PIXELS ||
+                s7_integer(ph) < 64 || s7_integer(ph) > (s7_int)UNIVISION_FB_MAX_HEIGHT) {
+                return s7_wrong_type_arg_error(sc, "define-machine :univision-size", 0, v,
+                                               "(width 64..2048 height 64..1024)");
+            }
+            tmp.univision_width = (uint32_t)s7_integer(pw);
+            tmp.univision_height = (uint32_t)s7_integer(ph);
+        } else if (kw_eq(sc, k, "vme-ivpv")) {
+            tmp.vme_ivpv = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "kernel")) {
             if (s7_is_string(v)) {
                 resolve_cfg_path(ctx->base_dir, s7_string(v), tmp.kernel_path, sizeof(tmp.kernel_path));
@@ -842,6 +865,15 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
     if (cfg->autostart) {
         fputs("  :autostart    #t\n", fp);
     }
+    fprintf(fp, "  :vme-univision %s\n", cfg->vme_univision ? "#t" : "#f");
+    if (cfg->vme_univision ||
+        (cfg->univision_width != 0U && cfg->univision_width != UNIVISION_DEFAULT_WIDTH) ||
+        (cfg->univision_height != 0U && cfg->univision_height != UNIVISION_DEFAULT_HEIGHT)) {
+        uint32_t uw = cfg->univision_width ? cfg->univision_width : UNIVISION_DEFAULT_WIDTH;
+        uint32_t uh = cfg->univision_height ? cfg->univision_height : UNIVISION_DEFAULT_HEIGHT;
+        fprintf(fp, "  :univision-size '(%u %u)\n", (unsigned)uw, (unsigned)uh);
+    }
+    fprintf(fp, "  :vme-ivpv     %s\n", cfg->vme_ivpv ? "#t" : "#f");
     fprintf(fp, "  :overscan     %s\n", cfg->overscan_trim ? ":trim" : ":full");
     fprintf(fp, "  :keymap       :%s\n", km_name);
     fprintf(fp, "  :mouse-mode   %s\n", cfg->mouse_capture ? ":capture" : ":relative");

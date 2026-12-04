@@ -81,6 +81,10 @@ typedef struct EmuMachineConfig {
     uint32_t             ckpt_max;
     uint64_t             ckpt_ttl;
     bool                 autostart;         /* GUI: power on immediately at launch */
+    bool                 vme_univision;     /* Attach Univision UDC-3400 VME color card */
+    uint32_t             univision_width;   /* Univision raster width (default 1280)    */
+    uint32_t             univision_height;  /* Univision raster height (default 1024)   */
+    bool                 vme_ivpv;          /* Attach IVPV paravirtual idle-yield card  */
 } EmuMachineConfig;
 
 typedef struct EmuScriptAction {

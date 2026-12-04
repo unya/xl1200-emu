@@ -7,7 +7,7 @@
 ## 1. Status & Priority Dashboard
 
 > [!NOTE]
-> **Roadmap Evolution**: Completing the **Symbolic Debugger & Profiler** (`debugger-profiler-plan.md`), the **Portable CL Assembler/Disassembler** (`assembler-disassembler-plan.md`), the **Clean-Room Boot PROM v1.1 + IFEP Overlays** (`custom-boot-prom-plan.md`), **Memory Expansion** (`memory-expansion-plan.md`), and the **Shared Merlin-II VMEbus & VIC068 Bridge (`ABI v5`)** (`vme-bus-plan.md`) established the core bus, hot-reload ABI, and expansion foundations. With `vme-bus-plan.md` promoted to **Completed Architectural Milestones**, 8 open items remain: **Audio** and **Chaosnet/PCAP Networking** lead Tier 1, while **`IVPV` Idle Yield** (`genera-pv.md` Wave 1B) and **Color Graphics** (`color-graphics-plan.md`) are now unblocked on the shared VMEbus bridge.
+> **Roadmap Evolution**: Completing the **Symbolic Debugger & Profiler** (`debugger-profiler-plan.md`), the **Portable CL Assembler/Disassembler** (`assembler-disassembler-plan.md`), the **Clean-Room Boot PROM v1.1 + IFEP Overlays** (`custom-boot-prom-plan.md`), **Memory Expansion** (`memory-expansion-plan.md`), the **Shared Merlin-II VMEbus & VIC068 Bridge (`ABI v5`)** (`vme-bus-plan.md`), **`IVPV` Idle Yield (Wave 1B)** (`genera-pv.md`), and **Univision UDC-3400 Milestone 3a + Dual-Head SDL3** (`color-graphics-plan.md`) delivered the bus, expansion RAM, paravirtual idle, and first authentic VME color board on Core ABI v5. Remaining work centers on **Audio**, **Chaosnet/PCAP Networking**, full `IVPV` mouse/RPC/`HOST:` (Waves 2–3), and **Intel 82786 GP + FrameThrower CCU** color graphics.
 
 ### Completed Architectural Milestones
 | Plan | Status | Summary & Live Documentation |
@@ -25,9 +25,9 @@
 | :---: | :---: | :---: | :--- | :--- | :---: | :--- |
 | **Tier 1** | **1** | `[TODO]` | [`docs/audio-plan.md`](audio-plan.md) | Authentic XL1200 console beeper (`VIDEO_CTRL` `0x4402C000` `<3:4>` + SLB beep/volume) via SDL3 audio streams, UI mute/volume, optional `.wav` sidecar for `.y4m` | **None** (`Xl1200Console` event ring) | — |
 | **Tier 1** | **2** | `[PARTIAL]` | [`docs/networking-chaosnet-plan.md`](networking-chaosnet-plan.md) | Lean real-world networking: `cbridge`/`CHUDP` Chaosnet (`0x0804`) + `libslirp` EtherType mux, Linux persistent/pre-existing TAP & PCAP/`AF_PACKET` (`veth`), Windows Npcap / TAP-Windows, macOS notes (lowest priority). *(Base 82586 + `libslirp` + Linux TAP already work.)* | **None** (`EthHostCallbacks` only) | — |
-| **Tier 1.5** | **3** | `[TODO]` | [`docs/genera-pv.md`](genera-pv.md) *(Wave 1B)* | **Standalone `IVPV` Idle Yield Device** — 1-register VME idle hint (`PV_REG_IDLE_YIELD`), condvar sleep in `main.c`, ~20-line Genera scheduler hook for ~0% idle host CPU | **None** (uses ABI v5 `vme_bus.c` + `pv_idle_yield_us`) | `vme-bus-plan.md` `[DONE]` |
-| **Tier 2** | **4** | `[TODO]` | [`docs/genera-pv.md`](genera-pv.md) *(Waves 2–3)* | Full Host–Guest Paravirtualization: uncaptured mouse, bidirectional Solstice/UX-style RPC + **External RPC Sidecar Proxy**, zero-copy `HOST:` DMA filesystem, host clipboard | **None** (uses ABI v5 `vme_bus.c`) | `vme-bus-plan.md` `[DONE]` |
-| **Tier 2** | **5** | `[TODO]` | [`docs/color-graphics-plan.md`](color-graphics-plan.md) | Authentic VMEbus color hardware: Univision UDC-3400 (3× Bt458 RAMDACs + Intel 82786 GP) → Symbolics FrameThrower (Photon + AVP + CCU `--color-primary`), dual-head SDL3 + `microui` | **None** (uses ABI v5 `vme_bus.c`) | `vme-bus-plan.md` `[DONE]` |
+| **Tier 1.5** | **3** | `[DONE]` | [`docs/genera-pv.md`](genera-pv.md) *(Wave 1B)* | **Standalone `IVPV` Idle Yield Device** — VME A32 `0x10000000` (`emu/src/vme_ivpv.c`, `PV_REG_IDLE_YIELD`), zero-inner-loop-cost `cpu.c` slice exit, bounded condvar sleep in `main.c`, `--vme-ivpv` / `:vme-ivpv` & Machine Setup toggle *(host + core done; Genera scheduler hook in Waves 2–3)* | **None** (uses ABI v5 `vme_bus.c` + `pv_idle_yield_us`) | `vme-bus-plan.md` `[DONE]` |
+| **Tier 2** | **4** | `[TODO]` | [`docs/genera-pv.md`](genera-pv.md) *(Waves 2–3)* | Full Host–Guest Paravirtualization: uncaptured mouse, bidirectional Solstice/UX-style RPC + **External RPC Sidecar Proxy**, zero-copy `HOST:` DMA filesystem, host clipboard, Genera `emulator-pv` system | **None** (uses ABI v5 `vme_bus.c`) | `vme-bus-plan.md` `[DONE]`, Wave 1B `[DONE]` |
+| **Tier 2** | **5** | `[PARTIAL]` | [`docs/color-graphics-plan.md`](color-graphics-plan.md) | Authentic VMEbus color hardware: **Univision UDC-3400 Milestone 3a** (`emu/src/vme_univision.c`, 3× Bt458 RAMDACs, 8/24/32-bit + overlays, 82786 `POLL=1`, 60 Hz VBLANK/IRQ/IACK) + **dual-head SDL3** mouse/keyboard + `color-dump` + UI toggles `[DONE]`; Intel 82786 GP engine (Milestone 3b) & **Symbolics FrameThrower (Photon + AVP + CCU `--color-primary`)** pending | **None** (uses ABI v5 `vme_bus.c`) | `vme-bus-plan.md` `[DONE]` |
 | **Tier 3** | **6** | `[PARTIAL]` | [`docs/platforms-and-ci-plan.md`](platforms-and-ci-plan.md) | Generic x86-64 fast assembly loop + Linux/Windows Release CI (Primary) → **ARM64 (`aarch64`) Linux & NEON/ASM** (Second Tier) → **macOS portability notes** (Lowest Priority). *(Linux/Win64 Nix & Wine builds already work.)* | **None** (runtime tier table) | — |
 | **Tier 3** | **7** | `[TODO]` | [`docs/genera-pv.md`](genera-pv.md) *(Separate `IVFB` Card)* | Optional separate VME Linear Color Framebuffer card (`IVFB` at `0x1400_0000`, `screen_id = 1..4`) decoupled from `IVPV` | **None** (uses ABI v5 `vme_bus.c`) | `vme-bus-plan.md` `[DONE]`, `genera-pv.md` |
 | **Tier 3** | **8** | `[PARTIAL]` | [`docs/genera-autoinstall-plan.md`](genera-autoinstall-plan.md) | Optional unattended Genera 8.3 layered-products installer (extending working base `install-genera-8.3-from-cdrom.sh` for C/Fortran/Pascal/Color/CLIM/Statice/Joshua + incremental world save) | **None** (Automation scripts only) | — |
@@ -51,13 +51,13 @@ flowchart TD
         NET["2. networking-chaosnet-plan.md\ncbridge/CHUDP + SLIRP Mux,\nTAP/PCAP (veth), Win Npcap"]
     end
 
-    subgraph T15["Tier 1.5 — Early Paravirtual Idle Yield"]
-        IDLE["3. IVPV Idle Yield Device\n(genera-pv.md Wave 1B)\n~0% Idle Host CPU"]
+    subgraph T15["Tier 1.5 — Early Paravirtual Idle Yield [DONE]"]
+        IDLE["3. IVPV Idle Yield Device [DONE]\n(genera-pv.md Wave 1B)\nvme_ivpv.c + cpu.c exit + host sleep"]
     end
 
     subgraph T2["Tier 2 — Full Host-Guest PV & Authentic Color Hardware"]
         PV["4. genera-pv.md (Waves 2-3)\nUncaptured Mouse, HOST: FS, Clipboard,\nExternal RPC Sidecar Proxy"]
-        CLR["5. color-graphics-plan.md\nUnivision UDC-3400 & FrameThrower\n(SDL3 Dual-Head + microui + CCU)"]
+        CLR["5. color-graphics-plan.md [PARTIAL]\nUnivision 3a + Dual-Head SDL3 [DONE]\n82786 GP & FrameThrower CCU [TODO]"]
     end
 
     subgraph T3["Tier 3 — Portability, CI & Stretch Cards"]
