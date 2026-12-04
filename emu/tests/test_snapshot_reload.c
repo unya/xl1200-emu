@@ -127,6 +127,59 @@ static void create_temp_base_disk(const char *path, uint32_t num_sectors, uint32
     assert(fclose(fp) == 0);
 }
 
+typedef struct SnapDummyVmeCard {
+    uint32_t base_addr;
+    uint32_t reg0;
+    uint32_t reads;
+    uint32_t writes;
+    uint8_t  irq_mask;
+} SnapDummyVmeCard;
+
+static bool snap_dummy_vme_read(void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amod,
+                                uint32_t *out) {
+    (void)size;
+    (void)amod;
+    SnapDummyVmeCard *card = (SnapDummyVmeCard *)ctx;
+    if (!card || !out || vme_addr != card->base_addr) {
+        return false;
+    }
+    card->reads++;
+    *out = card->reg0;
+    return true;
+}
+
+static bool snap_dummy_vme_write(void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amod,
+                                 uint32_t val) {
+    (void)size;
+    (void)amod;
+    SnapDummyVmeCard *card = (SnapDummyVmeCard *)ctx;
+    if (!card || vme_addr != card->base_addr) {
+        return false;
+    }
+    card->writes++;
+    card->reg0 = val;
+    return true;
+}
+
+static uint8_t snap_dummy_vme_irq_mask(const void *ctx) {
+    const SnapDummyVmeCard *card = (const SnapDummyVmeCard *)ctx;
+    return card ? card->irq_mask : 0U;
+}
+
+static const VmeDeviceOps k_snap_dummy_vme_ops = {
+    .kind             = VME_CARD_NONE,
+    .name             = "SnapDummyVME",
+    .read             = snap_dummy_vme_read,
+    .write            = snap_dummy_vme_write,
+    .tick             = NULL,
+    .reset            = NULL,
+    .destroy          = NULL,
+    .pending_irq_mask = snap_dummy_vme_irq_mask,
+    .ack_irq          = NULL,
+    .get_display_info = NULL,
+    .render_rgba      = NULL
+};
+
 /* ========================================================================== *
  * TEST 1: COW DIRTY-PAGE SHARING                                             *
  * ========================================================================== */
@@ -395,8 +448,17 @@ static void test_rewind_scsi_overlay_and_host_handles(const IvoryCoreApi *api) {
 
     IvoryWord *orig_ram = mem->ram;
     IvoryWord *orig_io_sram = board->io_sram;
+    VmeBus *orig_vme = board->vme;
     FILE *orig_fp = board->scsi.targets[0].fp;
-    assert(orig_ram != NULL && orig_io_sram == mem->io_sram && orig_fp != NULL);
+    assert(orig_ram != NULL && orig_io_sram == mem->io_sram && orig_vme != NULL && orig_fp != NULL);
+
+    SnapDummyVmeCard vme_card;
+    memset(&vme_card, 0, sizeof(vme_card));
+    vme_card.base_addr = UINT32_C(0x10000000);
+    vme_card.reg0 = UINT32_C(0xA5A55A5A);
+    assert(api->vme_bus_register(board->vme, vme_card.base_addr, 256U, VME_ASPACE_A32, 0x60U,
+                                 &vme_card, &k_snap_dummy_vme_ops, NULL) == IVORY_OK);
+    assert(api->vme_bus_slot_count(board->vme) == 1U);
 
     uint8_t sec_a[1280], sec_b[1280], sec_c[1280], sec_rd[1280];
     for (uint32_t i = 0U; i < blk_sz; i++) {
@@ -460,10 +522,18 @@ static void test_rewind_scsi_overlay_and_host_handles(const IvoryCoreApi *api) {
         assert(sec_rd[i] == (uint8_t)((2U * 31U + i) & 0xFFU));
     }
 
-    /* Verify host handles remained completely intact */
+    /* Verify host handles remained completely intact (including board->vme!) */
     assert(mem->ram == orig_ram);
     assert(cpu->mem == mem);
     assert(board->io_sram == orig_io_sram);
+    assert(board->vme == orig_vme);
+    assert(api->vme_bus_slot_count(board->vme) == 1U);
+    {
+        IvoryWord vme_got = {0};
+        uint32_t direct_pma = MERLIN_VME_DIRECT_BASE_PMA | (vme_card.base_addr >> 2);
+        assert(api->ivory_mem_raw_read_pma(mem, direct_pma, &vme_got) == IVORY_OK);
+        assert(vme_got.q.pointer == UINT32_C(0xA5A55A5A));
+    }
     assert(board->scsi.targets[0].fp == orig_fp);
     assert(board->scsi.targets[0].attached == true);
     assert(board->scsi.targets[0].overlay_enabled == true);
@@ -482,6 +552,7 @@ static void test_rewind_scsi_overlay_and_host_handles(const IvoryCoreApi *api) {
     api->scsi_wd33c93_detach_all(&board->scsi);
     ivory_ckpt_destroy(&store);
     api->ivory_mem_destroy(mem);
+    api->merlin_destroy(board);
     emu_aligned_free(cpu);
     emu_aligned_free(mem);
     emu_aligned_free(board);
@@ -787,14 +858,31 @@ static void test_snap_file_save_load_and_corruption(const IvoryCoreApi *api) {
     assert(ivory_snap_load_file(bad_path, cpu, mem, board, &store, api) == IVORY_ERR_BAD_FORMAT);
     assert(cpu->instr_count == 99999U);
 
-    /* Restore valid snapshot */
+    /* Restore valid snapshot (must preserve live board->vme pointer & registered slot) */
     FILE *saved_fp = board->scsi.targets[0].fp;
+    VmeBus *saved_vme = board->vme;
+    assert(saved_vme != NULL);
+    SnapDummyVmeCard snap_vme_card;
+    memset(&snap_vme_card, 0, sizeof(snap_vme_card));
+    snap_vme_card.base_addr = UINT32_C(0x10000000);
+    snap_vme_card.reg0 = UINT32_C(0xCAFE1234);
+    assert(api->vme_bus_register(board->vme, snap_vme_card.base_addr, 256U, VME_ASPACE_A32, 0x62U,
+                                 &snap_vme_card, &k_snap_dummy_vme_ops, NULL) == IVORY_OK);
+
     assert(ivory_snap_load_file(snap_path, cpu, mem, board, &store, api) == IVORY_OK);
 
     assert(cpu->instr_count == 7777U);
     assert(cpu->mem == mem);
     assert(cpu->scratchpad[3].raw == ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x42424242U).raw);
     assert(board->io_sram == mem->io_sram);
+    assert(board->vme == saved_vme);
+    assert(api->vme_bus_slot_count(board->vme) == 1U);
+    {
+        IvoryWord vme_got = {0};
+        uint32_t direct_pma = MERLIN_VME_DIRECT_BASE_PMA | (snap_vme_card.base_addr >> 2);
+        assert(api->ivory_mem_raw_read_pma(mem, direct_pma, &vme_got) == IVORY_OK);
+        assert(vme_got.q.pointer == UINT32_C(0xCAFE1234));
+    }
     assert(board->scsi.targets[0].fp == saved_fp);
 
     IvoryWord got = {0};
@@ -820,6 +908,7 @@ static void test_snap_file_save_load_and_corruption(const IvoryCoreApi *api) {
     api->scsi_wd33c93_detach_all(&board->scsi);
     ivory_ckpt_destroy(&store);
     api->ivory_mem_destroy(mem);
+    api->merlin_destroy(board);
     emu_aligned_free(cpu);
     emu_aligned_free(mem);
     emu_aligned_free(board);
@@ -1017,8 +1106,29 @@ static void test_multibank_cow_and_snap_v2_and_v1_compat(const IvoryCoreApi *api
         fclose(fp);
 
         const size_t ebnk_empty_bytes = 44U; /* EBNK(4) + count(4) + 3*(base+words+0pages)(36) */
-        assert(memcmp(buf + (size_t)fsz - ebnk_empty_bytes, "EBNK", 4U) == 0);
-        size_t v1_payload_len = (size_t)fsz - 24U - ebnk_empty_bytes;
+        const size_t vme0_empty_bytes = 8U;  /* VME0(4) + len(4) */
+        assert(memcmp(buf + (size_t)fsz - vme0_empty_bytes, "VME0", 4U) == 0);
+        assert(memcmp(buf + (size_t)fsz - ebnk_empty_bytes - vme0_empty_bytes, "EBNK", 4U) == 0);
+
+        /* Also verify a v2 .snap WITHOUT trailing VME0 chunk loads cleanly (pre-ABI-v5 compat) */
+        {
+            char snap_v2_novme_path[320];
+            snprintf(snap_v2_novme_path, sizeof(snap_v2_novme_path), "%s/test_snap_mb_v2_novme_%u.snap",
+                     tmp_dir, pid);
+            size_t novme_payload_len = (size_t)fsz - 24U - vme0_empty_bytes;
+            snap_test_put_le32(&buf[4], IVORY_SNAP_VERSION);
+            snap_test_put_le64(&buf[8], (uint64_t)novme_payload_len);
+            snap_test_put_le64(&buf[16], snap_test_fnv1a_64(&buf[24], novme_payload_len));
+            FILE *nfp = fopen(snap_v2_novme_path, "wb");
+            assert(nfp != NULL);
+            assert(fwrite(buf, 1U, 24U + novme_payload_len, nfp) == 24U + novme_payload_len);
+            fclose(nfp);
+            assert(ivory_snap_load_file(snap_v2_novme_path, cpu, mem, board, &store, api) == IVORY_OK);
+            assert(cpu->instr_count == 4321U);
+            emu_unlink_file(snap_v2_novme_path);
+        }
+
+        size_t v1_payload_len = (size_t)fsz - 24U - ebnk_empty_bytes - vme0_empty_bytes;
         snap_test_put_le32(&buf[4], IVORY_SNAP_VERSION_V1);
         snap_test_put_le64(&buf[8], (uint64_t)v1_payload_len);
         snap_test_put_le64(&buf[16], snap_test_fnv1a_64(&buf[24], v1_payload_len));
@@ -1030,6 +1140,7 @@ static void test_multibank_cow_and_snap_v2_and_v1_compat(const IvoryCoreApi *api
         free(buf);
 
         api->ivory_mem_destroy(m8);
+        api->merlin_destroy(b8);
         emu_aligned_free(c8);
         emu_aligned_free(m8);
         emu_aligned_free(b8);
@@ -1081,8 +1192,26 @@ static void test_dlopen_hot_reload(const char *so_path) {
     assert(board != NULL && mem != NULL && cpu != NULL);
 
     loader.api->merlin_init(board, true);
+    assert(board->vme != NULL);
     assert(loader.api->ivory_mem_init(mem, 16384U, board) == IVORY_OK);
     loader.api->ivory_cpu_init(cpu, mem);
+
+    /* Attach a dummy VME card to verify VmeBus survival & vme_bus_rebind_ops across hot-reload */
+    SnapDummyVmeCard reload_vme_card;
+    memset(&reload_vme_card, 0, sizeof(reload_vme_card));
+    reload_vme_card.base_addr = UINT32_C(0x10000000);
+    reload_vme_card.reg0 = UINT32_C(0x11223344);
+    reload_vme_card.irq_mask = (uint8_t)(1U << 3); /* IRQ4 */
+    assert(loader.api->vme_bus_register(board->vme, reload_vme_card.base_addr, 256U,
+                                        VME_ASPACE_A32, 0x64U, &reload_vme_card,
+                                        &k_snap_dummy_vme_ops, NULL) == IVORY_OK);
+    VmeBus *orig_vme = board->vme;
+    const uint32_t vme_direct_pma = MERLIN_VME_DIRECT_BASE_PMA | (reload_vme_card.base_addr >> 2);
+    {
+        IvoryWord vme_pre = {0};
+        assert(loader.api->ivory_mem_raw_read_pma(mem, vme_direct_pma, &vme_pre) == IVORY_OK);
+        assert(vme_pre.q.pointer == UINT32_C(0x11223344));
+    }
 
     /* Place 4 fullword fixnum constant pushes at 0xF8001000..0xF8001003 */
     for (uint32_t i = 0U; i < 4U; i++) {
@@ -1103,6 +1232,21 @@ static void test_dlopen_hot_reload(const char *so_path) {
     assert(loader.reload_count == 1U);
     assert(loader.api != NULL);
     assert(loader.api->abi_version == IVORY_CORE_ABI_VERSION);
+    assert(board->vme == orig_vme);
+    loader.api->vme_bus_rebind_ops(board->vme);
+    assert(loader.api->vme_bus_slot_count(board->vme) == 1U);
+    {
+        VmeSlotInfo sinfo;
+        assert(loader.api->vme_bus_get_slot_info(board->vme, 0U, &sinfo));
+        assert(sinfo.occupied && sinfo.base_addr == reload_vme_card.base_addr &&
+               sinfo.irq_vector == 0x64U && sinfo.pending_irq_mask == (1U << 3));
+        assert(loader.api->ivory_mem_raw_write_pma(
+                   mem, vme_direct_pma,
+                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x55667788))) == IVORY_OK);
+        IvoryWord vme_post = {0};
+        assert(loader.api->ivory_mem_raw_read_pma(mem, vme_direct_pma, &vme_post) == IVORY_OK);
+        assert(vme_post.q.pointer == UINT32_C(0x55667788));
+    }
 
     /* Continue executing and reading live RAM with reloaded core */
     IvoryWord got = {0};
@@ -1131,6 +1275,7 @@ static void test_dlopen_hot_reload(const char *so_path) {
     assert(got.raw == sentinel.raw);
 
     loader.api->ivory_mem_destroy(mem);
+    loader.api->merlin_destroy(board);
     ivory_core_loader_close(&loader);
     emu_aligned_free(cpu);
     emu_aligned_free(mem);

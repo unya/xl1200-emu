@@ -1361,19 +1361,18 @@ static void test_bus_routing_and_faults(void) {
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x09U)) == IVORY_OK);
     assert(merlin_io_write(&board, MERLIN_VIC068_BASE_PMA + 0x215U,
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x5FU)) == IVORY_OK);
-    assert(merlin_io_write(&board, MERLIN_VME_CTL0_BASE_PMA + 0x03U,
-                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x12U)) == IVORY_OK);
-    assert(merlin_io_write(&board, MERLIN_VME_CTL1_BASE_PMA + 0x07U,
-                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x34U)) == IVORY_OK);
-
     assert(merlin_io_read(&board, MERLIN_VIC068_BASE_PMA + 0x40U, &w) == IVORY_OK);
     assert(w.q.pointer == 0x09U);
     assert(merlin_io_read(&board, MERLIN_VIC068_BASE_PMA + 0x215U, &w) == IVORY_OK);
     assert(w.q.pointer == 0x5FU);
-    assert(merlin_io_read(&board, MERLIN_VME_CTL0_BASE_PMA + 0x03U, &w) == IVORY_OK);
-    assert(w.q.pointer == 0x12U);
-    assert(merlin_io_read(&board, MERLIN_VME_CTL1_BASE_PMA + 0x07U, &w) == IVORY_OK);
-    assert(w.q.pointer == 0x34U);
+
+    /* Absent Merlin-II VME Slave Buffer (0x80000000) & Merlin-I-only reg (0x8FF80000) fault */
+    assert(merlin_io_write(&board, MERLIN_VME_CTL0_BASE_PMA + 0x03U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x12U)) == IVORY_ERR_BUS_FAULT);
+    assert(merlin_io_read(&board, MERLIN_VME_CTL0_BASE_PMA + 0x03U, &w) == IVORY_ERR_BUS_FAULT);
+    assert(merlin_io_write(&board, MERLIN_VME_CTL1_BASE_PMA + 0x07U,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x34U)) == IVORY_ERR_BUS_FAULT);
+    assert(merlin_io_read(&board, MERLIN_VME_CTL1_BASE_PMA + 0x07U, &w) == IVORY_ERR_BUS_FAULT);
 
     /* Shuffled VME polled-data windows 0x98000080 / 0xA8000080 / 0xB8000080 decode without bus fault */
     static const uint32_t vme_poll_addrs[3] = {

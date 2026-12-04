@@ -52,6 +52,7 @@ static const IvoryCoreApi k_ivory_core_api = {
 
     /* Merlin-II motherboard & timers (merlin.c) */
     .merlin_init                   = merlin_init,
+    .merlin_destroy                = merlin_destroy,
     .merlin_reset                  = merlin_reset,
     .merlin_warm_reset             = merlin_warm_reset,
     .merlin_set_mac                = merlin_set_mac,
@@ -95,7 +96,17 @@ static const IvoryCoreApi k_ivory_core_api = {
     .eth_82586_set_callbacks = eth_82586_set_callbacks,
     .eth_82586_close         = eth_82586_close,
     .eth_82586_poll_rx     = eth_82586_poll_rx,
-    .eth_82586_irq_pending = eth_82586_irq_pending
+    .eth_82586_irq_pending = eth_82586_irq_pending,
+
+    /* Merlin-II VMEbus & VIC068 bridge (vme_bus.c) */
+    .vme_bus_reset            = vme_bus_reset,
+    .vme_bus_register         = vme_bus_register,
+    .vme_bus_unregister       = vme_bus_unregister,
+    .vme_bus_slot_count       = vme_bus_slot_count,
+    .vme_bus_get_slot_info    = vme_bus_get_slot_info,
+    .vme_bus_get_display_info = vme_bus_get_display_info,
+    .vme_bus_render_rgba      = vme_bus_render_rgba,
+    .vme_bus_rebind_ops       = vme_bus_rebind_ops
 };
 
 IVORY_CORE_EXPORT const IvoryCoreApi *ivory_core_get_api(void) {

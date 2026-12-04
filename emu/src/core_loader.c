@@ -13,6 +13,8 @@
 #include "emu_os.h"
 #include "ivory_core_api.h"
 
+_Static_assert(IVORY_CORE_ABI_VERSION == 5U, "core_loader expects Ivory Core ABI v5");
+
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -169,12 +171,15 @@ static bool validate_core_api(const IvoryCoreApi *api, char *err_buf, size_t err
     if (!api->ivory_mem_init || !api->ivory_mem_destroy || !api->ivory_mem_peek_pma ||
         !api->ivory_mem_peek_vma || !api->ivory_cpu_init || !api->ivory_cpu_reset ||
         !api->ivory_cpu_step || !api->ivory_cpu_run || !api->merlin_init ||
-        !api->merlin_set_identity || !api->merlin_tick ||
+        !api->merlin_destroy || !api->merlin_set_identity || !api->merlin_tick ||
         !api->merlin_us_until_next_timer_irq || !api->merlin_refresh_irq_cache ||
         !api->console_hw_push_key || !api->console_hw_push_mouse ||
         !api->console_hw_set_serial_callbacks || !api->scsi_wd33c93_export_overlay ||
         !api->scsi_wd33c93_import_overlay || !api->eth_82586_set_callbacks ||
-        !api->eth_82586_close) {
+        !api->eth_82586_close || !api->vme_bus_reset || !api->vme_bus_register ||
+        !api->vme_bus_unregister || !api->vme_bus_slot_count ||
+        !api->vme_bus_get_slot_info || !api->vme_bus_get_display_info ||
+        !api->vme_bus_render_rgba || !api->vme_bus_rebind_ops) {
         set_err(err_buf, err_cap, "IvoryCoreApi missing required function pointers");
         return false;
     }

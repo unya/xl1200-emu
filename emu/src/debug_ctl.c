@@ -1860,6 +1860,53 @@ static const char *scsi_kind_name(const ScsiDiskTarget *t) {
     return "disk";
 }
 
+static const char *vme_card_kind_name(VmeCardKind kind) {
+    switch (kind) {
+    case VME_CARD_IVPV:         return "ivpv";
+    case VME_CARD_UNIVISION:    return "univision";
+    case VME_CARD_FRAMETHROWER: return "framethrower";
+    case VME_CARD_IVFB:         return "ivfb";
+    case VME_CARD_NONE:
+    default:                    return "none";
+    }
+}
+
+static bool handle_cmd_vme_list(const DebugCtlSink *sink, const IvoryCoreApi *api,
+                                const MerlinBoard *board) {
+    if (!api) {
+        return send_fmt(sink, "ERR vme-list core not loaded\n");
+    }
+    uint32_t count = (board && board->vme && api->vme_bus_slot_count)
+                         ? api->vme_bus_slot_count(board->vme)
+                         : 0U;
+    if (board && board->vme && api->vme_bus_get_slot_info) {
+        for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
+            VmeSlotInfo info;
+            if (!api->vme_bus_get_slot_info(board->vme, s, &info) || !info.occupied) {
+                continue;
+            }
+            uint32_t end_addr = (info.size_bytes > 0U)
+                                    ? (info.base_addr + (info.size_bytes - 1U))
+                                    : info.base_addr;
+            const char *name = (info.name[0] != '\0') ? info.name : vme_card_kind_name(info.kind);
+            if (!send_fmt(sink,
+                          "  slot%u : kind=%s name=%.31s base=0x%08X..0x%08X size=0x%X am=0x%02X irq_mask=0x%02X vec=0x%02X\n",
+                          info.slot_index,
+                          vme_card_kind_name(info.kind),
+                          name,
+                          info.base_addr,
+                          end_addr,
+                          info.size_bytes,
+                          (unsigned)info.addr_space_mask,
+                          (unsigned)info.pending_irq_mask,
+                          (unsigned)info.irq_vector)) {
+                return false;
+            }
+        }
+    }
+    return send_fmt(sink, "OK vme-list count=%u\n", count);
+}
+
 static bool handle_cmd_hw(const DebugCtlSink *sink, const DebugCtlServer *srv, const IvoryCoreApi *api,
                           const IvoryCpu *cpu, const MerlinBoard *board, const IvoryMem *mem) {
     if (!api) {
@@ -1983,6 +2030,29 @@ static bool handle_cmd_hw(const DebugCtlSink *sink, const DebugCtlServer *srv, c
                     return false;
                 }
             }
+        }
+    }
+    {
+        uint32_t vme_slots = (board->vme && api->vme_bus_slot_count)
+                                 ? api->vme_bus_slot_count(board->vme)
+                                 : 0U;
+        uint8_t vme_irq_mask = 0U;
+        if (board->vme && api->vme_bus_get_slot_info) {
+            for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
+                VmeSlotInfo info;
+                if (api->vme_bus_get_slot_info(board->vme, s, &info) && info.occupied) {
+                    vme_irq_mask |= info.pending_irq_mask;
+                }
+            }
+        }
+        if (!send_fmt(sink,
+                      "  vme     : bus=%s slots=%u irq_mask=0x%02X vme_hp=%u vme_lp=%u\n",
+                      board->vme ? "active" : "none",
+                      vme_slots,
+                      (unsigned)vme_irq_mask,
+                      ((board->irq_active_cached & UINT32_C(0x08)) != 0U) ? 1U : 0U,
+                      ((board->irq_active_cached & UINT32_C(0x04)) != 0U) ? 1U : 0U)) {
+            return false;
         }
     }
     return send_fmt(sink, "OK hw\n");
@@ -2726,7 +2796,8 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             "  sample-sym [S] [K] [file]   - symbolic sampler (S samples x K steps, optional .folded)\n"
             "  mem <hex_vma> [count]       - peek virtual memory (stack cache + Zone31 + PHT)\n"
             "  pma <hex_pma> [count]       - peek physical memory (RAM/PROM/VRAM/IO SRAM)\n"
-            "  hw                          - dump Merlin-II LEDs, IRQs, PIT/timers, Ethernet, console, SCSI\n"
+            "  hw                          - dump Merlin-II LEDs, IRQs, PIT/timers, Ethernet, console, SCSI, VME\n"
+            "  vme-list                    - list registered Merlin-II VMEbus slots and active IRQ masks\n"
             "  nmi | reset | power-reset   - assert Ivory NMI (0o5101), VMEbus warm reset, or cold power reset\n"
             "  ckpt [take [lbl]|list|config|purge|pin|unpin|del|clear] - dirty-page COW checkpoints\n"
             "  rewind [id|-N] | goto <instr> - time-travel restore / deterministic input replay\n"
@@ -3066,6 +3137,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         return handle_cmd_hw(sink, srv, api, cpu, board, mem);
     }
 
+    if (strcmp(line, "vme-list") == 0) {
+        return handle_cmd_vme_list(sink, api, board);
+    }
+
     if (strcmp(line, "watch") == 0) {
         return handle_cmd_watch(sink, api, mem, rest);
     }
@@ -3253,6 +3328,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         if (st != IVORY_OK) {
             return send_fmt(sink, "ERR reload %s\n",
                             err_buf[0] != '\0' ? err_buf : debug_ctl_status_name(st));
+        }
+        if (srv->core->api && srv->core->api->vme_bus_rebind_ops && board && board->vme) {
+            srv->core->api->vme_bus_rebind_ops(board->vme);
         }
         const char *bid = (srv->core->api && srv->core->api->build_id)
                               ? srv->core->api->build_id

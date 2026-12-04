@@ -396,6 +396,9 @@ static uint32_t merlin_pending_irqs(const MerlinBoard *board) {
     if ((board->vme_int_req_vec & UINT32_C(0x80000000)) != 0U) {
         pending.bits.vme_hp = 1U;
     }
+    if (board->vme != NULL) {
+        pending.raw |= vme_bus_pending_merlin_irqs(board->vme);
+    }
 
     /* I/O Board 0 SCSI, Serial (SCC <16> / DMAC <17>), and Intel 82586 Ethernet (<18>) */
     if (board->scsi.irq_pending) {
@@ -450,35 +453,14 @@ static bool merlin_is_scsi_pma(uint32_t pma) {
            !(pma >= MERLIN_DUSCC_WRITE_PMA && pma <= (MERLIN_DMAC_READ_PMA + 0xFFU));
 }
 
-static uint32_t *merlin_vic068_slot(MerlinBoard *board, uint32_t pma) {
-    /*
-     * Merlin-II VME control registers (0x88000000..0x880001FF) and shuffled
-     * polled-data aliases ((pma & 0xCFFFF000) == 0x88000000: 0x88/0x98/0xA8/0xB8_000080)
-     * map to vic068[0xA0..0xDF] so 0x88000000..0x8800007F never aliases the
-     * VIC068 chip registers at 0x88000200..0x8800027F (vme-defs.lisp:77-332,489-550).
-     */
-    if ((pma & UINT32_C(0xCFFFF000)) == MERLIN_VIC068_BASE_PMA) {
-        uint32_t off = pma & UINT32_C(0x00000FFF);
-        if (off <= 0x1FFU &&
-            ((pma & UINT32_C(0x30000000)) == 0U || off == 0x80U)) {
-            uint32_t idx = 0xA0U + (off >> 3);
-            return &board->vic068[idx];
-        }
-    }
-    if (pma >= (MERLIN_VIC068_BASE_PMA + 0x200U) && pma <= (MERLIN_VIC068_BASE_PMA + 0x27FU)) {
-        return &board->vic068[pma - (MERLIN_VIC068_BASE_PMA + 0x200U)];
-    }
-    if (pma >= (MERLIN_VIC068_BASE_PMA + 0x280U) && pma <= (MERLIN_VIC068_BASE_PMA + 0x2FFU)) {
-        uint32_t idx = 0x80U + ((pma - (MERLIN_VIC068_BASE_PMA + 0x280U)) & 0x1FU);
-        return &board->vic068[idx];
-    }
-    if (pma >= MERLIN_VME_CTL0_BASE_PMA && pma <= (MERLIN_VME_CTL0_BASE_PMA + 0x0FU)) {
-        return &board->vic068[0xE0U + (pma - MERLIN_VME_CTL0_BASE_PMA)];
-    }
-    if (pma >= MERLIN_VME_CTL1_BASE_PMA && pma <= (MERLIN_VME_CTL1_BASE_PMA + 0x0FU)) {
-        return &board->vic068[0xF0U + (pma - MERLIN_VME_CTL1_BASE_PMA)];
-    }
-    return NULL;
+static bool merlin_is_vme_slave_buf_pma(uint32_t pma) {
+    uint32_t unshuffled = pma & UINT32_C(0xCFFFFFFF);
+    return unshuffled >= MERLIN_VME_SLAVE_BUF_BASE_PMA &&
+           unshuffled < (MERLIN_VME_SLAVE_BUF_BASE_PMA + MERLIN_VME_SLAVE_BUF_WORDS);
+}
+
+static bool merlin_is_vme_polled_pma(uint32_t pma) {
+    return (pma & UINT32_C(0xCFFFF000)) == MERLIN_VIC068_BASE_PMA;
 }
 
 /* -------------------------------------------------------------------------- *
@@ -556,8 +538,18 @@ void merlin_init(MerlinBoard *board, bool headless) {
     scsi_wd33c93_init(&board->scsi);
     console_hw_init(&board->console, headless);
     eth_82586_init(&board->eth, &board->io0_id_rom[16]);
+    board->vme = vme_bus_create();
 
     merlin_reset(board);
+}
+
+void merlin_destroy(MerlinBoard *board) {
+    if (board == NULL) {
+        return;
+    }
+    vme_bus_destroy(board->vme);
+    board->vme = NULL;
+    board->pv_idle_yield_us = 0U;
 }
 
 void merlin_reset(MerlinBoard *board) {
@@ -594,12 +586,15 @@ void merlin_reset(MerlinBoard *board) {
     board->irq_active_cached = 0U;
     board->vram_write_count = 0U;
     board->mmio_activity_count = 0U;
-    /* Note: board->io_sram and board identity (main_serial/mfg_days/id_flags,
-     * io0_id_rom, nvram) are preserved across merlin_reset & merlin_warm_reset. */
+    board->pv_idle_yield_us = 0U;
+    /* Note: board->io_sram, board->vme (plugged VME cards), and board identity
+     * (main_serial/mfg_days/id_flags, io0_id_rom, nvram) are preserved across
+     * merlin_reset & merlin_warm_reset. */
 
     scsi_wd33c93_reset(&board->scsi);
     console_hw_reset(&board->console);
     eth_82586_reset(&board->eth);
+    vme_bus_reset(board->vme);
     merlin_refresh_irq_cache(board);
 }
 
@@ -691,6 +686,7 @@ void merlin_refresh_irq_cache(MerlinBoard *board) {
     if (board == NULL) {
         return;
     }
+    vme_bus_refresh_irqs(board);
     board->irq_active_cached = merlin_pending_irqs(board) & board->irq_ctrl.raw;
 }
 
@@ -854,6 +850,7 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
     }
 
     pit_sync_mirror(board);
+    vme_bus_tick(board->vme, delta_us);
     merlin_refresh_irq_cache(board);
 }
 
@@ -1069,14 +1066,16 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
         return IVORY_OK;
     }
 
-    /* VIC068 & VMEbus registers */
-    {
-        uint32_t *slot = merlin_vic068_slot(board, pma);
-        if (slot != NULL) {
-            *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, *slot);
-            merlin_refresh_irq_cache(board);
-            return IVORY_OK;
-        }
+    /* Merlin-II VME Slave Buffer (0x80000000..0x8003FFFF + shuffle aliases): BERR when absent */
+    if (merlin_is_vme_slave_buf_pma(pma)) {
+        return IVORY_ERR_BUS_FAULT;
+    }
+
+    /* Merlin-II Polled VMEbus & VIC068 (0x88000000..0x880002FF + 0x98/A8/B8_000080) */
+    if (merlin_is_vme_polled_pma(pma)) {
+        IvoryStatus st = vme_bus_polled_read(board->vme, pma, out);
+        merlin_refresh_irq_cache(board);
+        return st;
     }
 
     /* Populated I/O Board 0 undecoded space (e.g., CRT alignment guard 0x47FFFF7F..0x47FFFFFF) */
@@ -1275,14 +1274,16 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
         return IVORY_OK;
     }
 
-    /* VIC068 & VMEbus registers */
-    {
-        uint32_t *slot = merlin_vic068_slot(board, pma);
-        if (slot != NULL) {
-            *slot = data;
-            merlin_refresh_irq_cache(board);
-            return IVORY_OK;
-        }
+    /* Merlin-II VME Slave Buffer (0x80000000..0x8003FFFF + shuffle aliases): BERR when absent */
+    if (merlin_is_vme_slave_buf_pma(pma)) {
+        return IVORY_ERR_BUS_FAULT;
+    }
+
+    /* Merlin-II Polled VMEbus & VIC068 (0x88000000..0x880002FF + 0x98/A8/B8_000080) */
+    if (merlin_is_vme_polled_pma(pma)) {
+        IvoryStatus st = vme_bus_polled_write(board->vme, pma, val);
+        merlin_refresh_irq_cache(board);
+        return st;
     }
 
     /* Populated I/O Board 0 undecoded space ACKs cleanly (writes ignored) */

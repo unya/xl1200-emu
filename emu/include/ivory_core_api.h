@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define IVORY_CORE_ABI_VERSION 4U
+#define IVORY_CORE_ABI_VERSION 5U
 
 #if defined(_WIN32)
 #  if defined(IVORY_BUILDING_CORE_DLL)
@@ -82,6 +82,7 @@ typedef struct IvoryCoreApi {
 
     /* Merlin-II motherboard & timers (merlin.c) */
     void        (*merlin_init)(MerlinBoard *board, bool headless);
+    void        (*merlin_destroy)(MerlinBoard *board);
     void        (*merlin_reset)(MerlinBoard *board);
     void        (*merlin_warm_reset)(MerlinBoard *board);
     void        (*merlin_set_mac)(MerlinBoard *board, const uint8_t mac[6]);
@@ -140,6 +141,20 @@ typedef struct IvoryCoreApi {
     void        (*eth_82586_close)(Eth82586 *eth);
     void        (*eth_82586_poll_rx)(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_words);
     bool        (*eth_82586_irq_pending)(const Eth82586 *eth);
+
+    /* Merlin-II VMEbus & VIC068 bridge (vme_bus.c) */
+    void        (*vme_bus_reset)(VmeBus *bus);
+    IvoryStatus (*vme_bus_register)(VmeBus *bus, uint32_t base_addr, uint32_t size_bytes,
+                                    uint8_t addr_space_mask, uint8_t irq_vector,
+                                    void *ctx, const VmeDeviceOps *ops, uint32_t *out_slot);
+    IvoryStatus (*vme_bus_unregister)(VmeBus *bus, uint32_t slot_index);
+    uint32_t    (*vme_bus_slot_count)(const VmeBus *bus);
+    bool        (*vme_bus_get_slot_info)(const VmeBus *bus, uint32_t slot_index, VmeSlotInfo *out);
+    bool        (*vme_bus_get_display_info)(const VmeBus *bus, uint32_t slot_index,
+                                            uint32_t head_idx, VmeDisplayInfo *out);
+    bool        (*vme_bus_render_rgba)(const VmeBus *bus, uint32_t slot_index, uint32_t head_idx,
+                                       uint32_t *rgba_out, uint32_t max_pixels);
+    void        (*vme_bus_rebind_ops)(VmeBus *bus);
 } IvoryCoreApi;
 
 typedef const IvoryCoreApi *(*IvoryCoreGetApiFn)(void);

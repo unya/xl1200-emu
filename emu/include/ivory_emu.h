@@ -101,6 +101,7 @@ typedef struct Wd33c93Scsi   Wd33c93Scsi;
 typedef struct Mk48t02Nvram  Mk48t02Nvram;
 typedef struct Eth82586             Eth82586;
 typedef struct Pit8254              Pit8254;
+typedef struct VmeBus               VmeBus;
 typedef struct IfepImage            IfepImage;
 typedef struct IvoryCoreApi         IvoryCoreApi;
 typedef struct IvoryCoreLoader      IvoryCoreLoader;
@@ -596,6 +597,95 @@ struct Pit8254 {
     bool           irq_pending;
 };
 
+/* ========================================================================== *
+ * 7b. MERLIN-II VMEBUS & VIC068 BRIDGE (vme_bus.c)                           *
+ * ========================================================================== */
+
+#define VME_MAX_DEVICES 8U
+
+typedef enum VmeCardKind {
+    VME_CARD_NONE         = 0,
+    VME_CARD_IVPV         = 1, /* Paravirtual idle / mouse / RPC (docs/genera-pv.md) */
+    VME_CARD_UNIVISION    = 2, /* Univision UDC-3400 (docs/color-graphics-plan.md) */
+    VME_CARD_FRAMETHROWER = 3, /* Symbolics FrameThrower (docs/color-graphics-plan.md) */
+    VME_CARD_IVFB         = 4  /* Optional separate linear color card */
+} VmeCardKind;
+
+typedef struct VmeDisplayInfo {
+    bool     active;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bpp;
+    uint32_t dirty_seq;
+    char     label[32];
+} VmeDisplayInfo;
+
+typedef struct VmeDeviceOps {
+    VmeCardKind kind;
+    const char *name;
+    bool (*read)(void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amod, uint32_t *out);
+    bool (*write)(void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amod, uint32_t val);
+    void (*tick)(void *ctx, uint64_t delta_us);
+    void (*reset)(void *ctx);
+    void (*destroy)(void *ctx);
+    /* Optional interrupt interface (VME IRQ levels 1..7) */
+    uint8_t (*pending_irq_mask)(const void *ctx); /* bit (level-1) for IRQ1..7 */
+    bool    (*ack_irq)(void *ctx, uint8_t level, uint8_t *out_vector);
+    /* Optional display scanout for color cards */
+    bool (*get_display_info)(const void *ctx, uint32_t head_idx, VmeDisplayInfo *out);
+    bool (*render_rgba)(const void *ctx, uint32_t head_idx, uint32_t *rgba_out, uint32_t max_pixels);
+} VmeDeviceOps;
+
+typedef struct VmeSlot {
+    bool                occupied;
+    VmeCardKind         kind;
+    uint32_t            base_addr;
+    uint32_t            size_bytes;
+    uint8_t             addr_space_mask;
+    uint8_t             irq_vector; /* Configured vector (0 = dynamic via ack_irq; 0x5F forbidden) */
+    uint8_t             _pad[2];
+    void               *ctx;
+    const VmeDeviceOps *ops;
+    char                name[32];
+} VmeSlot;
+
+typedef struct VmeSlotInfo {
+    uint32_t    slot_index;
+    bool        occupied;
+    VmeCardKind kind;
+    uint32_t    base_addr;
+    uint32_t    size_bytes;
+    uint8_t     addr_space_mask;
+    uint8_t     pending_irq_mask;
+    uint8_t     irq_vector;
+    uint8_t     _pad;
+    char        name[32];
+} VmeSlotInfo;
+
+VmeBus     *vme_bus_create(void);
+void        vme_bus_destroy(VmeBus *bus);
+void        vme_bus_reset(VmeBus *bus);
+IvoryStatus vme_bus_register(VmeBus *bus, uint32_t base_addr, uint32_t size_bytes,
+                             uint8_t addr_space_mask, uint8_t irq_vector,
+                             void *ctx, const VmeDeviceOps *ops, uint32_t *out_slot);
+IvoryStatus vme_bus_unregister(VmeBus *bus, uint32_t slot_index);
+uint32_t    vme_bus_slot_count(const VmeBus *bus);
+bool        vme_bus_get_slot_info(const VmeBus *bus, uint32_t slot_index, VmeSlotInfo *out);
+bool        vme_bus_get_display_info(const VmeBus *bus, uint32_t slot_index,
+                                     uint32_t head_idx, VmeDisplayInfo *out);
+bool        vme_bus_render_rgba(const VmeBus *bus, uint32_t slot_index, uint32_t head_idx,
+                                uint32_t *rgba_out, uint32_t max_pixels);
+void        vme_bus_tick(VmeBus *bus, uint64_t delta_us);
+IvoryStatus vme_bus_direct_read(VmeBus *bus, uint32_t pma, IvoryWord *out);
+IvoryStatus vme_bus_direct_write(VmeBus *bus, uint32_t pma, IvoryWord val);
+bool        vme_bus_direct_peek(const VmeBus *bus, uint32_t pma, IvoryWord *out);
+IvoryStatus vme_bus_polled_read(VmeBus *bus, uint32_t pma, IvoryWord *out);
+IvoryStatus vme_bus_polled_write(VmeBus *bus, uint32_t pma, IvoryWord val);
+uint32_t    vme_bus_pending_merlin_irqs(const VmeBus *bus);
+void        vme_bus_refresh_irqs(MerlinBoard *board);
+void        vme_bus_rebind_ops(VmeBus *bus);
+uint32_t    vme_bus_shuffle32(uint32_t val, uint32_t mode);
+
 struct MerlinBoard {
     MerlinProcessorConfigReg  proc_config;
     MerlinProcessorControlReg proc_control;
@@ -639,7 +729,10 @@ struct MerlinBoard {
     uint16_t                  main_id_flags;  /* Bit 0: custom main_serial/mfg_days active   */
     uint32_t                  io0_polled_latch; /* Shared 8-bit polled read latch (bit 8=valid, 7:0=byte) */
     uint32_t                  _ext_pad0;        /* Pad to 8-byte slot */
-    uint64_t                  _reserved[1053];
+    struct VmeBus            *vme;              /* Heap-allocated Merlin-II VMEbus & VIC068 bridge */
+    uint32_t                  pv_idle_yield_us; /* Inline hot-path IVPV idle yield hint */
+    uint32_t                  _vme_pad;
+    uint64_t                  _reserved[1051];
 };
 
 _Static_assert(sizeof(MerlinBoard) == 278528U && (sizeof(MerlinBoard) % 4096U) == 0U,
@@ -668,6 +761,7 @@ typedef struct MerlinIdentityConfig {
 #define MERLIN_ID_FLAG_EXP_MEM2    UINT16_C(0x0010) /* Expansion Memory Board #2 populated */
 
 void        merlin_init(MerlinBoard *board, bool headless);
+void        merlin_destroy(MerlinBoard *board);
 void        merlin_reset(MerlinBoard *board);
 void        merlin_warm_reset(MerlinBoard *board);
 void        merlin_set_mac(MerlinBoard *board, const uint8_t mac[6]);

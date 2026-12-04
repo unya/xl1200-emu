@@ -1211,12 +1211,47 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 
 /* Merlin I/O Board 1 (unpopulated -> bus fault) & VME / VIC068 */
 #define MERLIN_IO_BOARD1_BASE_PMA        UINT32_C(0x50000000)
+#define MERLIN_VME_SLAVE_BUF_BASE_PMA    UINT32_C(0x80000000) /* 256 KW Merlin-II Slave Buffer  */
+#define MERLIN_VME_SLAVE_BUF_WORDS       UINT32_C(0x00040000) /* 0x80000000..0x8003FFFF         */
 #define MERLIN_VIC068_BASE_PMA           UINT32_C(0x88000000)
 #define MERLIN_VME_SLAVE_TRIGGER_PMA     UINT32_C(0x88000000) /* Merlin-II VME slave trigger    */
+#define MERLIN_VME_DIRECT_AM_PMA         UINT32_C(0x88000040) /* Direct AM: A31:30, ASIZ, FC    */
+#define MERLIN_VME_POLLED_DATA_PMA       UINT32_C(0x88000080) /* Shuffled: 0x88/98/A8/B8_000080 */
+#define MERLIN_VME_POLLED_WRITE_PMA      UINT32_C(0x880000C0) /* Polled VME write request addr  */
+#define MERLIN_VME_POLLED_READ_PMA       UINT32_C(0x88000100) /* Polled VME read / IACK request */
+#define MERLIN_VME_POLLED_AM_PMA         UINT32_C(0x88000140) /* <15:14>SIZ, <13>IA, <12>MWB    */
+#define MERLIN_VME_VIC_BASE_PMA          UINT32_C(0x88000200) /* VIC068 regs: 0x88000200..0x2FF */
+#define MERLIN_VME_VIC_ICR1_PMA          UINT32_C(0x88000201) /* VIC068 VME IRQ1 ICR            */
+#define MERLIN_VME_VIC_ICR2_PMA          UINT32_C(0x88000202) /* VIC068 VME IRQ2 ICR            */
+#define MERLIN_VME_VIC_ICR3_PMA          UINT32_C(0x88000203) /* VIC068 VME IRQ3 ICR            */
+#define MERLIN_VME_VIC_ICR4_PMA          UINT32_C(0x88000204) /* VIC068 VME IRQ4 ICR            */
+#define MERLIN_VME_VIC_ICR5_PMA          UINT32_C(0x88000205) /* VIC068 VME IRQ5 ICR            */
+#define MERLIN_VME_VIC_ICR6_PMA          UINT32_C(0x88000206) /* VIC068 VME IRQ6 ICR            */
+#define MERLIN_VME_VIC_ICR7_PMA          UINT32_C(0x88000207) /* VIC068 VME IRQ7 ICR            */
+#define MERLIN_VME_VIC_LIVBR_PMA         UINT32_C(0x88000215) /* VIC068 Local IRQ Vector Base   */
 #define MERLIN_VME_VIC_AMOD_PMA          UINT32_C(0x8800022D) /* VIC068 Address Modifier reg    */
 #define MERLIN_VME_VIC_BESR_PMA          UINT32_C(0x8800022E) /* VIC068 Bus Error Status reg    */
-#define MERLIN_VME_CTL0_BASE_PMA         UINT32_C(0x80000000) /* 0x80000000..0x8000000F         */
+#define MERLIN_VME_CTL0_BASE_PMA         UINT32_C(0x80000000) /* Legacy alias for Slave Buf     */
 #define MERLIN_VME_CTL1_BASE_PMA         UINT32_C(0x8FF80000) /* Merlin-I (XL400) VME control   */
+#define MERLIN_VME_DIRECT_BASE_PMA       UINT32_C(0xC0000000) /* 0xC0000000..0xFFFFFFFF direct  */
+
+/* Merlin-II VMEbus Shuffle Modes (<29:28> of Direct / Polled-Data PMA, vme-defs.lisp:423-426) */
+#define VME_SHUFFLE_NONE                 0U
+#define VME_SHUFFLE_BYTES                1U
+#define VME_SHUFFLE_NIBBLES              2U
+#define VME_SHUFFLE_BITS                 3U
+
+/* VIC068 Bus Error Status Register (0x8800022E) & Reserved Vectors */
+#define VIC_BESR_VME_TIMEOUT             UINT32_C(0x10)       /* <4> VMEbus timeout             */
+#define VIC_BESR_VME_BERR                UINT32_C(0x20)       /* <5> VMEbus BERR* signalled     */
+#define VIC_BESR_MASK_GENERA             UINT32_C(0x6F)       /* vme-bus.lisp:553 error mask    */
+#define VME_RESERVED_SLAVE_VECTOR        UINT32_C(0x5F)       /* interrupts.lisp:1332           */
+
+/* VME Address Space Masks (for VmeDeviceOps slot registration) */
+#define VME_ASPACE_A32                   UINT8_C(0x01)
+#define VME_ASPACE_A24                   UINT8_C(0x02)
+#define VME_ASPACE_A16                   UINT8_C(0x04)
+#define VME_ASPACE_ANY                   UINT8_C(0x07)
 
 /*
  * Merlin-II Processor Configuration Register (emulator diagnostic view;

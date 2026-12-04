@@ -610,6 +610,17 @@ IvoryStatus ivory_mem_raw_read_pma(IvoryMem *mem, uint32_t pma, IvoryWord *out) 
         return IVORY_ERR_BUS_FAULT;
     }
 
+    if (pma >= MERLIN_VME_DIRECT_BASE_PMA) {
+        if (mem->board && mem->board->vme) {
+            IvoryStatus st = vme_bus_direct_read(mem->board->vme, pma, out);
+            if (st == IVORY_OK) {
+                *out = mask_ivory_word(*out);
+            }
+            return st;
+        }
+        return IVORY_ERR_BUS_FAULT;
+    }
+
     if (is_merlin_mmio_pma(pma) && mem->board) {
         IvoryStatus st = merlin_io_read(mem->board, pma, out);
         if (st == IVORY_OK) {
@@ -688,6 +699,14 @@ IvoryStatus ivory_mem_raw_write_pma(IvoryMem *mem, uint32_t pma, IvoryWord val) 
     }
 
     if (is_board1_pma(pma)) {
+        return IVORY_ERR_BUS_FAULT;
+    }
+
+    if (pma >= MERLIN_VME_DIRECT_BASE_PMA) {
+        check_pma_watchpoint(mem, pma, (IvoryWord){ .raw = 0U }, masked);
+        if (mem->board && mem->board->vme) {
+            return vme_bus_direct_write(mem->board->vme, pma, masked);
+        }
         return IVORY_ERR_BUS_FAULT;
     }
 
@@ -903,6 +922,17 @@ bool ivory_mem_peek_pma(const IvoryMem *mem, uint32_t pma, IvoryWord *out) {
         }
         *out = mask_ivory_word(mem->vram[pma - MERLIN_VRAM_BASE_PMA]);
         return true;
+    }
+
+    if (pma >= MERLIN_VME_DIRECT_BASE_PMA) {
+        if (mem->board && mem->board->vme) {
+            IvoryWord w = { 0 };
+            if (vme_bus_direct_peek(mem->board->vme, pma, &w)) {
+                *out = mask_ivory_word(w);
+                return true;
+            }
+        }
+        return false;
     }
 
     /* MMIO, Board 1, and out-of-range PMAs are never read during peek */

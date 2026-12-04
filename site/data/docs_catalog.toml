@@ -52,7 +52,7 @@ homeSections = [
 "platforms-and-ci-plan.md" = "partial"
 "genera-autoinstall-plan.md" = "partial"
 "audio-plan.md" = "todo"
-"vme-bus-plan.md" = "todo"
+"vme-bus-plan.md" = "done"
 "genera-pv.md" = "todo"
 "color-graphics-plan.md" = "todo"
 

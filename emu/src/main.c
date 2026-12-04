@@ -2310,6 +2310,10 @@ static bool ui_cb_reload_core(void *ctx, char *err_buf, size_t err_cap) {
     ui_cb_lock_state(uctx);
     IvoryStatus st = ivory_core_loader_reload(uctx->core_loader, NULL, err_buf, err_cap);
     if (st == IVORY_OK) {
+        if (uctx->core_loader->api && uctx->core_loader->api->vme_bus_rebind_ops &&
+            uctx->board && uctx->board->vme) {
+            uctx->core_loader->api->vme_bus_rebind_ops(uctx->board->vme);
+        }
         uctx->cpu->external_clock = uctx->dbg->realtime_clock;
         debug_ctl_clock_reset_anchor(uctx->dbg);
     }
@@ -3602,6 +3606,9 @@ cleanup:
     if (core_ready && core_loader.api) {
         core_loader.api->eth_82586_close(&board->eth);
         core_loader.api->scsi_wd33c93_detach_all(&board->scsi);
+        if (board_initialized && core_loader.api->merlin_destroy) {
+            core_loader.api->merlin_destroy(board);
+        }
         if (mem_ready) {
             core_loader.api->ivory_mem_destroy(mem);
         }

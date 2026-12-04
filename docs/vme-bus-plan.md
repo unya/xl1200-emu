@@ -1,6 +1,6 @@
 # Merlin-II VMEbus & VIC068 Bridge Plan (`vme_bus.c`)
 
-> **Status: Future / Proposed Design Plan (Tier 1.5 Foundation)** — Not yet implemented. Shared hardware-bus prerequisite for [`docs/genera-pv.md`](genera-pv.md) (starting with the standalone `IVPV` Idle Yield Device) and [`docs/color-graphics-plan.md`](color-graphics-plan.md) (Univision UDC-3400 & Symbolics FrameThrower). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
+> **Status: `[DONE]` — Implemented and verified (Core ABI v5, `emu/src/vme_bus.c`, `emu/tests/test_vme_bus.c`)** — Shared hardware-bus foundation for [`docs/genera-pv.md`](genera-pv.md) (starting with the standalone `IVPV` Idle Yield Device) and [`docs/color-graphics-plan.md`](color-graphics-plan.md) (Univision UDC-3400 & Symbolics FrameThrower). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
 **Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{vme-defs.lisp,vme-bus.lisp,interrupts.lisp,io-register-definitions.lisp}`, [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](hardware-reference/04-merlin-ii-core-and-vmebus.md)

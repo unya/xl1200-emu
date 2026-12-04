@@ -1,0 +1,848 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * test_vme_bus.c — Unit tests for Merlin-II VMEbus & Cypress VIC068 Bridge
+ *
+ * Verifies:
+ *   - Direct VME master window (0xC0000000..0xFFFFFFFF) with 0x88000040 A31:30
+ *     upper bits, ASIZ/FC AMOD encoding, and all 4 shuffle modes (:none, :byte,
+ *     :nibble, :bit) on both reads and writes (+ side-effect-free peek).
+ *   - Polled VMEbus R/W (0x88000080, 0x98/0xA8/0xB8_000080, 0x880000C0,
+ *     0x88000100, 0x88000140, 0x8800022D AMOD) for 1-, 2-, 3-, and 4-byte
+ *     transfers across byte offsets 0..3 verifying big-endian VME lane placement
+ *     (lane 0 = D31:24) and non-aliasing of 0x88000000 vs 0x88000200.
+ *   - Unmapped slot probes (polled & direct) latching VIC_BESR_VME_BERR (0x20)
+ *     in 0x8800022E (visible under Genera's #x6F mask, cleared on write 0), plus
+ *     0x80000000 Slave Buffer returning IVORY_ERR_BUS_FAULT.
+ *   - Overlap rejection (IVORY_ERR_INVALID_ARG), capacity bounds, and reserved
+ *     vector #x5F rejection.
+ *   - VME IRQ1..7 aggregation respecting VIC068 active-low ICR1..7 bit 7
+ *     (0 = enabled, 1 = disabled) -> Merlin-II vme_hp / vme_lp, and Merlin-II
+ *     IACK (IA=0, val=8) returning the highest-priority pending card's 8-bit
+ *     vector in polled_data.
+ */
+
+#include "ivory_emu.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ========================================================================== *
+ * Independent Reference Shuffle Helpers                                      *
+ * ========================================================================== */
+
+static uint32_t ref_shuffle_bytes(uint32_t v) {
+    return ((v & 0x000000FFU) << 24) |
+           ((v & 0x0000FF00U) << 8)  |
+           ((v & 0x00FF0000U) >> 8)  |
+           ((v & 0xFF000000U) >> 24);
+}
+
+static uint32_t ref_shuffle_nibbles(uint32_t v) {
+    uint32_t out = 0U;
+    for (uint32_t i = 0U; i < 8U; i++) {
+        uint32_t nib = (v >> (i * 4U)) & 0xFU;
+        out |= nib << ((7U - i) * 4U);
+    }
+    return out;
+}
+
+static uint32_t ref_shuffle_bits(uint32_t v) {
+    uint32_t out = 0U;
+    for (uint32_t i = 0U; i < 32U; i++) {
+        if ((v & (1U << i)) != 0U) {
+            out |= 1U << (31U - i);
+        }
+    }
+    return out;
+}
+
+/* ========================================================================== *
+ * Dummy Test VME Card                                                        *
+ * ========================================================================== */
+
+#define DUMMY_CARD_MEM_SIZE 256U
+
+typedef struct DummyVmeCard {
+    uint32_t base_addr;
+    uint8_t  mem[DUMMY_CARD_MEM_SIZE]; /* Big-endian byte array */
+    uint32_t last_addr;
+    uint8_t  last_size;
+    uint8_t  last_amod;
+    uint32_t last_val;
+    uint32_t read_count;
+    uint32_t write_count;
+    uint32_t reset_count;
+    uint32_t tick_count;
+    uint64_t tick_us;
+    uint32_t destroy_count;
+    uint8_t  irq_mask;
+    uint8_t  irq_vector;
+    bool     auto_clear_irq_on_ack;
+    uint32_t ack_count;
+    uint8_t  last_ack_level;
+} DummyVmeCard;
+
+static bool dummy_read(void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amod, uint32_t *out) {
+    DummyVmeCard *card = (DummyVmeCard *)ctx;
+    if (!card || !out || size == 0U || size > 4U) {
+        return false;
+    }
+    if (vme_addr < card->base_addr) {
+        return false;
+    }
+    uint32_t off = vme_addr - card->base_addr;
+    if (off + (uint32_t)size > DUMMY_CARD_MEM_SIZE) {
+        return false;
+    }
+    uint32_t val = 0U;
+    for (uint8_t i = 0U; i < size; i++) {
+        val = (val << 8) | (uint32_t)card->mem[off + i];
+    }
+    card->last_addr = vme_addr;
+    card->last_size = size;
+    card->last_amod = amod;
+    card->last_val  = val;
+    card->read_count++;
+    *out = val;
+    return true;
+}
+
+static bool dummy_write(void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amod, uint32_t val) {
+    DummyVmeCard *card = (DummyVmeCard *)ctx;
+    if (!card || size == 0U || size > 4U) {
+        return false;
+    }
+    if (vme_addr < card->base_addr) {
+        return false;
+    }
+    uint32_t off = vme_addr - card->base_addr;
+    if (off + (uint32_t)size > DUMMY_CARD_MEM_SIZE) {
+        return false;
+    }
+    for (uint8_t i = 0U; i < size; i++) {
+        uint32_t shift = 8U * (uint32_t)(size - 1U - i);
+        card->mem[off + i] = (uint8_t)((val >> shift) & 0xFFU);
+    }
+    card->last_addr = vme_addr;
+    card->last_size = size;
+    card->last_amod = amod;
+    card->last_val  = val;
+    card->write_count++;
+    return true;
+}
+
+static void dummy_tick(void *ctx, uint64_t delta_us) {
+    DummyVmeCard *card = (DummyVmeCard *)ctx;
+    if (card) {
+        card->tick_count++;
+        card->tick_us += delta_us;
+    }
+}
+
+static void dummy_reset(void *ctx) {
+    DummyVmeCard *card = (DummyVmeCard *)ctx;
+    if (card) {
+        card->reset_count++;
+        card->irq_mask = 0U;
+    }
+}
+
+static void dummy_destroy(void *ctx) {
+    DummyVmeCard *card = (DummyVmeCard *)ctx;
+    if (card) {
+        card->destroy_count++;
+    }
+}
+
+static uint8_t dummy_pending_irq_mask(const void *ctx) {
+    const DummyVmeCard *card = (const DummyVmeCard *)ctx;
+    return card ? card->irq_mask : 0U;
+}
+
+static bool dummy_ack_irq(void *ctx, uint8_t level, uint8_t *out_vector) {
+    DummyVmeCard *card = (DummyVmeCard *)ctx;
+    if (!card || !out_vector || level < 1U || level > 7U) {
+        return false;
+    }
+    uint8_t bit = (uint8_t)(1U << (level - 1U));
+    if ((card->irq_mask & bit) == 0U) {
+        return false;
+    }
+    card->ack_count++;
+    card->last_ack_level = level;
+    *out_vector = card->irq_vector;
+    if (card->auto_clear_irq_on_ack) {
+        card->irq_mask &= (uint8_t)~bit;
+    }
+    return true;
+}
+
+static bool dummy_get_display_info(const void *ctx, uint32_t head_idx, VmeDisplayInfo *out) {
+    (void)ctx;
+    if (!out || head_idx != 0U) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->active = true;
+    out->width  = 640U;
+    out->height = 480U;
+    out->bpp    = 8U;
+    out->dirty_seq = 7U;
+    snprintf(out->label, sizeof(out->label), "DummyColor");
+    return true;
+}
+
+static bool dummy_render_rgba(const void *ctx, uint32_t head_idx, uint32_t *rgba_out,
+                              uint32_t max_pixels) {
+    (void)ctx;
+    if (!rgba_out || head_idx != 0U || max_pixels < 4U) {
+        return false;
+    }
+    rgba_out[0] = UINT32_C(0xFF112233);
+    rgba_out[1] = UINT32_C(0xFF445566);
+    rgba_out[2] = UINT32_C(0xFF778899);
+    rgba_out[3] = UINT32_C(0xFFAABBCC);
+    return true;
+}
+
+static const VmeDeviceOps k_dummy_ops = {
+    .kind             = VME_CARD_NONE,
+    .name             = "DummyVME",
+    .read             = dummy_read,
+    .write            = dummy_write,
+    .tick             = dummy_tick,
+    .reset            = dummy_reset,
+    .destroy          = dummy_destroy,
+    .pending_irq_mask = dummy_pending_irq_mask,
+    .ack_irq          = dummy_ack_irq,
+    .get_display_info = dummy_get_display_info,
+    .render_rgba      = dummy_render_rgba
+};
+
+static const VmeDeviceOps k_dummy_static_vec_ops = {
+    .kind             = VME_CARD_IVPV,
+    .name             = "StaticVecCard",
+    .read             = dummy_read,
+    .write            = dummy_write,
+    .tick             = NULL,
+    .reset            = dummy_reset,
+    .destroy          = dummy_destroy,
+    .pending_irq_mask = dummy_pending_irq_mask,
+    .ack_irq          = NULL, /* uses static slot->irq_vector */
+    .get_display_info = NULL,
+    .render_rgba      = NULL
+};
+
+/* ========================================================================== *
+ * Test Helpers                                                               *
+ * ========================================================================== */
+
+static uint32_t io_read32(MerlinBoard *board, uint32_t pma) {
+    IvoryWord w = {0};
+    assert(merlin_io_read(board, pma, &w) == IVORY_OK);
+    assert(w.q.data_type == DTP_FIXNUM);
+    return w.q.pointer;
+}
+
+static void io_write32(MerlinBoard *board, uint32_t pma, uint32_t val) {
+    assert(merlin_io_write(board, pma, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, val)) == IVORY_OK);
+}
+
+static uint32_t make_polled_am(uint8_t size, bool ia_data, bool mwb) {
+    uint32_t siz = (size == 4U) ? 0U : ((uint32_t)size & 3U);
+    return (siz << 14) | (ia_data ? (1U << 13) : 0U) | (mwb ? (1U << 12) : 0U);
+}
+
+/* ========================================================================== *
+ * 1. Direct VME Master Window & All 4 Shuffle Modes                          *
+ * ========================================================================== */
+
+static void test_direct_window_and_shuffle_modes(void) {
+    /* Verify standalone shuffle32 against independent reference implementations */
+    static const uint32_t k_samples[] = {
+        UINT32_C(0x00000000),
+        UINT32_C(0xFFFFFFFF),
+        UINT32_C(0x12345678),
+        UINT32_C(0xA1B2C3D4),
+        UINT32_C(0x80000001),
+        UINT32_C(0x0F1E2D3C)
+    };
+    for (size_t i = 0U; i < sizeof(k_samples) / sizeof(k_samples[0]); i++) {
+        uint32_t x = k_samples[i];
+        assert(vme_bus_shuffle32(x, VME_SHUFFLE_NONE)    == x);
+        assert(vme_bus_shuffle32(x, VME_SHUFFLE_BYTES)   == ref_shuffle_bytes(x));
+        assert(vme_bus_shuffle32(x, VME_SHUFFLE_NIBBLES) == ref_shuffle_nibbles(x));
+        assert(vme_bus_shuffle32(x, VME_SHUFFLE_BITS)    == ref_shuffle_bits(x));
+        /* Every shuffle mode is an involution */
+        for (uint32_t m = 0U; m < 4U; m++) {
+            assert(vme_bus_shuffle32(vme_bus_shuffle32(x, m), m) == x);
+        }
+    }
+
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    assert(board != NULL && mem != NULL);
+
+    merlin_init(board, true);
+    assert(board->vme != NULL);
+    assert(ivory_mem_init(mem, 4096U, board) == IVORY_OK);
+
+    /* Card A in window 0 (A31:30 = 0): VME A32 0x1000_0000..0x1000_00FF */
+    DummyVmeCard card_a;
+    memset(&card_a, 0, sizeof(card_a));
+    card_a.base_addr = UINT32_C(0x10000000);
+    uint32_t slot_a = 99U;
+    assert(vme_bus_register(board->vme, card_a.base_addr, DUMMY_CARD_MEM_SIZE,
+                            VME_ASPACE_A32, 0x60U, &card_a, &k_dummy_ops, &slot_a) == IVORY_OK);
+    assert(slot_a == 0U);
+
+    /* Card B in window 2 (A31:30 = 2): VME A32 0x9000_0000..0x9000_00FF */
+    DummyVmeCard card_b;
+    memset(&card_b, 0, sizeof(card_b));
+    card_b.base_addr = UINT32_C(0x90000000);
+    uint32_t slot_b = 99U;
+    assert(vme_bus_register(board->vme, card_b.base_addr, DUMMY_CARD_MEM_SIZE,
+                            VME_ASPACE_A32, 0x61U, &card_b, &k_dummy_ops, &slot_b) == IVORY_OK);
+    assert(slot_b == 1U);
+
+    /* Select window 0 (A31:30 = 0, ASIZ=1 -> A32, FC=0 -> AMOD 0x09) via 0x88000040 */
+    io_write32(board, MERLIN_VME_DIRECT_AM_PMA, 0x04U);
+    assert(io_read32(board, MERLIN_VME_DIRECT_AM_PMA) == 0x04U);
+
+    /* Direct PMA for VME byte addr 0x10000010 is 0xC0000000 | (0x10000010 >> 2) = 0xC4000004 */
+    const uint32_t word_off_a = (UINT32_C(0x10000010) & UINT32_C(0x3FFFFFFF)) >> 2;
+    const uint32_t raw_val    = UINT32_C(0x12345678);
+
+    /* Test all 4 shuffle modes on direct WRITE -> verify raw card backing memory -> direct READ */
+    for (uint32_t mode = 0U; mode < 4U; mode++) {
+        uint32_t pma_direct = MERLIN_VME_DIRECT_BASE_PMA | (mode << 28) | word_off_a;
+        uint32_t expected_on_bus = vme_bus_shuffle32(raw_val, mode);
+
+        assert(ivory_mem_raw_write_pma(mem, pma_direct,
+                                       ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, raw_val)) == IVORY_OK);
+        assert(card_a.last_addr == UINT32_C(0x10000010));
+        assert(card_a.last_size == 4U);
+        assert(card_a.last_amod == 0x09U);
+        assert(card_a.last_val  == expected_on_bus);
+
+        /* Verify raw big-endian bytes landed in card_a.mem[0x10..0x13] */
+        uint32_t stored = ((uint32_t)card_a.mem[0x10] << 24) |
+                          ((uint32_t)card_a.mem[0x11] << 16) |
+                          ((uint32_t)card_a.mem[0x12] << 8)  |
+                          (uint32_t)card_a.mem[0x13];
+        assert(stored == expected_on_bus);
+
+        /* Reading back with the SAME shuffle mode recovers raw_val */
+        IvoryWord got = {0};
+        assert(ivory_mem_raw_read_pma(mem, pma_direct, &got) == IVORY_OK);
+        assert(got.q.data_type == DTP_FIXNUM && got.q.pointer == raw_val);
+
+        /* Reading back with :none returns the shuffled bus value directly */
+        uint32_t pma_none = MERLIN_VME_DIRECT_BASE_PMA | word_off_a;
+        assert(ivory_mem_raw_read_pma(mem, pma_none, &got) == IVORY_OK);
+        assert(got.q.pointer == expected_on_bus);
+
+        /* Side-effect-free peek matches direct read */
+        IvoryWord peeked = {0};
+        assert(ivory_mem_peek_pma(mem, pma_direct, &peeked));
+        assert(peeked.q.data_type == DTP_FIXNUM && peeked.q.pointer == raw_val);
+    }
+
+    /* Switch direct window upper bits A31:30 = 2 (0x80000000..0xBFFFFFFF), ASIZ=1, FC=2 (AMOD 0x0D) */
+    io_write32(board, MERLIN_VME_DIRECT_AM_PMA, 0x26U);
+    assert(io_read32(board, MERLIN_VME_DIRECT_AM_PMA) == 0x26U);
+
+    const uint32_t word_off_b = (UINT32_C(0x90000024) & UINT32_C(0x3FFFFFFF)) >> 2;
+    const uint32_t pma_b_byte = MERLIN_VME_DIRECT_BASE_PMA | (VME_SHUFFLE_BYTES << 28) | word_off_b;
+    const uint32_t val_b      = UINT32_C(0xCAFEBABE);
+    assert(ivory_mem_raw_write_pma(mem, pma_b_byte,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, val_b)) == IVORY_OK);
+    assert(card_b.last_addr == UINT32_C(0x90000024));
+    assert(card_b.last_amod == 0x0DU);
+    assert(card_b.last_val  == ref_shuffle_bytes(val_b));
+
+    IvoryWord out_b = {0};
+    assert(ivory_mem_raw_read_pma(mem, pma_b_byte, &out_b) == IVORY_OK);
+    assert(out_b.q.pointer == val_b);
+
+    /* Ensure BESR stayed clean throughout valid direct transfers */
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == 0U);
+
+    ivory_mem_destroy(mem);
+    merlin_destroy(board);
+    assert(card_a.destroy_count == 1U && card_b.destroy_count == 1U);
+    free(mem);
+    free(board);
+    printf("PASS: test_direct_window_and_shuffle_modes\n");
+}
+
+/* ========================================================================== *
+ * 2. Polled VMEbus R/W, Big-Endian Lanes, Shuffled Data, AMOD & Non-Aliasing *
+ * ========================================================================== */
+
+static void test_polled_rw_lanes_shuffle_and_amod(void) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    assert(board != NULL);
+    merlin_init(board, true);
+
+    /* Non-aliasing check: 0x88000000 (slave trigger <11:0>) vs 0x88000200 (VIC reg 0) */
+    io_write32(board, MERLIN_VME_SLAVE_TRIGGER_PMA, 0xABCU);
+    io_write32(board, MERLIN_VME_VIC_BASE_PMA, 0x55U);
+    assert(io_read32(board, MERLIN_VME_SLAVE_TRIGGER_PMA) == 0xABCU);
+    assert(io_read32(board, MERLIN_VME_VIC_BASE_PMA) == 0x55U);
+    /* Slave trigger masks to <11:0> */
+    io_write32(board, MERLIN_VME_SLAVE_TRIGGER_PMA, 0xFFFFFFFFU);
+    assert(io_read32(board, MERLIN_VME_SLAVE_TRIGGER_PMA) == 0xFFFU);
+
+    /* Register an A32 card at 0x1000_0000 and an A24 card at 0x0012_0000 */
+    DummyVmeCard card_a32;
+    memset(&card_a32, 0, sizeof(card_a32));
+    card_a32.base_addr = UINT32_C(0x10000000);
+    assert(vme_bus_register(board->vme, card_a32.base_addr, DUMMY_CARD_MEM_SIZE,
+                            VME_ASPACE_A32, 0x62U, &card_a32, &k_dummy_ops, NULL) == IVORY_OK);
+
+    DummyVmeCard card_a24;
+    memset(&card_a24, 0, sizeof(card_a24));
+    card_a24.base_addr = UINT32_C(0x00120000);
+    assert(vme_bus_register(board->vme, card_a24.base_addr, DUMMY_CARD_MEM_SIZE,
+                            VME_ASPACE_A24, 0x63U, &card_a24, &k_dummy_ops, NULL) == IVORY_OK);
+
+    /* Set AMOD = 0x09 (A32 non-privileged data) */
+    io_write32(board, MERLIN_VME_VIC_AMOD_PMA, 0x09U);
+    assert(io_read32(board, MERLIN_VME_VIC_AMOD_PMA) == 0x09U);
+
+    /*
+     * Exhaustively test 1-, 2-, 3-, and 4-byte polled writes & reads across all
+     * valid byte offsets 0..3 (offset + size <= 4) verifying exact big-endian
+     * VME lane placement: lane 0 = D31:24, lane 3 = D7:0, shift = 8*(4-size-offset).
+     */
+    static const struct {
+        uint8_t  size;
+        uint8_t  offset;
+        uint32_t value;
+    } k_cases[] = {
+        { 4U, 0U, UINT32_C(0x11223344) },
+        { 3U, 0U, UINT32_C(0x00AABBCC) },
+        { 3U, 1U, UINT32_C(0x00DDEEFF) },
+        { 2U, 0U, UINT32_C(0x0000CAFE) },
+        { 2U, 1U, UINT32_C(0x0000BABE) },
+        { 2U, 2U, UINT32_C(0x0000BEEF) },
+        { 1U, 0U, UINT32_C(0x000000A1) },
+        { 1U, 1U, UINT32_C(0x000000B2) },
+        { 1U, 2U, UINT32_C(0x000000C3) },
+        { 1U, 3U, UINT32_C(0x000000D4) }
+    };
+
+    for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+        uint8_t  sz   = k_cases[i].size;
+        uint8_t  off  = k_cases[i].offset;
+        uint32_t val  = k_cases[i].value;
+        uint32_t word_base = (uint32_t)(i * 8U);
+        uint32_t vme_addr  = card_a32.base_addr + word_base + (uint32_t)off;
+        uint32_t shift     = 8U * (4U - (uint32_t)sz - (uint32_t)off);
+        uint32_t shifted   = val << shift;
+
+        /* Clear backing word first */
+        memset(&card_a32.mem[word_base], 0xEE, 4U);
+
+        /* Polled write: SIZ, IA=1, pre-shifted data -> polled_data, addr -> polled_write */
+        io_write32(board, MERLIN_VME_POLLED_AM_PMA, make_polled_am(sz, true, false));
+        io_write32(board, MERLIN_VME_POLLED_DATA_PMA, shifted);
+        io_write32(board, MERLIN_VME_POLLED_WRITE_PMA, vme_addr);
+
+        assert(card_a32.last_addr == vme_addr);
+        assert(card_a32.last_size == sz);
+        assert(card_a32.last_amod == 0x09U);
+        assert(card_a32.last_val  == val);
+
+        /* Verify exact big-endian bytes written without touching neighbor bytes */
+        for (uint8_t b = 0U; b < 4U; b++) {
+            if (b >= off && b < off + sz) {
+                uint8_t exp_b = (uint8_t)((val >> (8U * (sz - 1U - (b - off)))) & 0xFFU);
+                assert(card_a32.mem[word_base + b] == exp_b);
+            } else {
+                assert(card_a32.mem[word_base + b] == 0xEEU);
+            }
+        }
+
+        /* Clobber polled_data before reading back */
+        io_write32(board, MERLIN_VME_POLLED_DATA_PMA, UINT32_C(0x55555555));
+
+        /* Polled read: addr -> polled_read, then read polled_data */
+        io_write32(board, MERLIN_VME_POLLED_READ_PMA, vme_addr);
+        uint32_t got_raw = io_read32(board, MERLIN_VME_POLLED_DATA_PMA);
+        assert(got_raw == shifted);
+
+        /* Also verify shuffled polled_data aliases (0x98/0xA8/0xB8_000080) on read */
+        assert(io_read32(board, UINT32_C(0x98000080)) == ref_shuffle_bytes(shifted));
+        assert(io_read32(board, UINT32_C(0xA8000080)) == ref_shuffle_nibbles(shifted));
+        assert(io_read32(board, UINT32_C(0xB8000080)) == ref_shuffle_bits(shifted));
+    }
+
+    /* Verify shuffled polled_data aliases on WRITE (0x98/0xA8/0xB8_000080) */
+    static const uint32_t k_poll_aliases[4] = {
+        UINT32_C(0x88000080),
+        UINT32_C(0x98000080),
+        UINT32_C(0xA8000080),
+        UINT32_C(0xB8000080)
+    };
+    io_write32(board, MERLIN_VME_POLLED_AM_PMA, make_polled_am(4U, true, false));
+    for (uint32_t m = 0U; m < 4U; m++) {
+        uint32_t guest_w = UINT32_C(0x13579BDF);
+        uint32_t addr = card_a32.base_addr + 0x80U + m * 4U;
+        io_write32(board, k_poll_aliases[m], guest_w);
+        io_write32(board, MERLIN_VME_POLLED_WRITE_PMA, addr);
+        assert(card_a32.last_val == vme_bus_shuffle32(guest_w, m));
+
+        io_write32(board, MERLIN_VME_POLLED_DATA_PMA, 0U);
+        io_write32(board, MERLIN_VME_POLLED_READ_PMA, addr);
+        assert(io_read32(board, k_poll_aliases[m]) == guest_w);
+    }
+
+    /* Verify AMOD 0x39 (A24) routes to card_a24 (ignoring top 8 bits of 32-bit addr) */
+    io_write32(board, MERLIN_VME_VIC_AMOD_PMA, 0x39U);
+    io_write32(board, MERLIN_VME_POLLED_AM_PMA, make_polled_am(2U, true, false));
+    io_write32(board, MERLIN_VME_POLLED_DATA_PMA, UINT32_C(0xABCD0000));
+    io_write32(board, MERLIN_VME_POLLED_WRITE_PMA, UINT32_C(0xFF120004));
+    assert(card_a24.last_addr == UINT32_C(0x00120004));
+    assert(card_a24.last_size == 2U);
+    assert(card_a24.last_amod == 0x39U);
+    assert(card_a24.last_val  == 0xABCDU);
+
+    io_write32(board, MERLIN_VME_POLLED_DATA_PMA, 0U);
+    io_write32(board, MERLIN_VME_POLLED_READ_PMA, UINT32_C(0xAA120004));
+    assert(io_read32(board, MERLIN_VME_POLLED_DATA_PMA) == UINT32_C(0xABCD0000));
+
+    /* Verify AMOD 0x0D (A32 supervisory) reaches A32 card with exact amod=0x0D */
+    io_write32(board, MERLIN_VME_VIC_AMOD_PMA, 0x0DU);
+    io_write32(board, MERLIN_VME_POLLED_AM_PMA, make_polled_am(4U, true, false));
+    io_write32(board, MERLIN_VME_POLLED_DATA_PMA, UINT32_C(0xDEADBEEF));
+    io_write32(board, MERLIN_VME_POLLED_WRITE_PMA, card_a32.base_addr + 0xC0U);
+    assert(card_a32.last_amod == 0x0DU && card_a32.last_val == UINT32_C(0xDEADBEEF));
+
+    /* No bus error latched on any valid transfer */
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == 0U);
+
+    merlin_destroy(board);
+    free(board);
+    printf("PASS: test_polled_rw_lanes_shuffle_and_amod\n");
+}
+
+/* ========================================================================== *
+ * 3. Unmapped Slot Probes (VME_BERR) & 0x80000000 Slave Buffer Bus Fault     *
+ * ========================================================================== */
+
+static void test_unmapped_berr_and_slave_buffer_fault(void) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    assert(board != NULL && mem != NULL);
+
+    merlin_init(board, true);
+    assert(ivory_mem_init(mem, 4096U, board) == IVORY_OK);
+
+    /* Initially BESR is 0 */
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == 0U);
+
+    /* 1. Unmapped POLLED read latches VIC_BESR_VME_BERR (0x20), visible under #x6F */
+    io_write32(board, MERLIN_VME_VIC_AMOD_PMA, 0x09U);
+    io_write32(board, MERLIN_VME_POLLED_AM_PMA, make_polled_am(4U, true, false));
+    io_write32(board, MERLIN_VME_POLLED_READ_PMA, UINT32_C(0x90000000));
+    uint32_t besr = io_read32(board, MERLIN_VME_VIC_BESR_PMA);
+    assert((besr & VIC_BESR_VME_BERR) == VIC_BESR_VME_BERR);
+    assert((besr & VIC_BESR_MASK_GENERA) == VIC_BESR_VME_BERR);
+    assert(io_read32(board, MERLIN_VME_POLLED_DATA_PMA) == 0U);
+
+    /* VIC068A write-0-to-clear: writing 0x20 leaves 0x20 set; writing 0 clears it */
+    io_write32(board, MERLIN_VME_VIC_BESR_PMA, VIC_BESR_VME_BERR);
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_VME_BERR) == VIC_BESR_VME_BERR);
+    /* Genera clear pattern: (logand #x10 error-status) clears bit 5 (0x20) */
+    io_write32(board, MERLIN_VME_VIC_BESR_PMA, besr & VIC_BESR_VME_TIMEOUT);
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == 0U);
+
+    /* 2. Unmapped POLLED write latches VIC_BESR_VME_BERR (0x20) */
+    io_write32(board, MERLIN_VME_POLLED_DATA_PMA, UINT32_C(0x12345678));
+    io_write32(board, MERLIN_VME_POLLED_WRITE_PMA, UINT32_C(0x90000004));
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == VIC_BESR_VME_BERR);
+    io_write32(board, MERLIN_VME_VIC_BESR_PMA, 0U);
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == 0U);
+
+    /* 3. Unmapped DIRECT read & write return IVORY_ERR_BUS_FAULT and latch VME_BERR */
+    IvoryWord w = {0};
+    assert(ivory_mem_raw_read_pma(mem, MERLIN_VME_DIRECT_BASE_PMA + 0x100U, &w) == IVORY_ERR_BUS_FAULT);
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == VIC_BESR_VME_BERR);
+    io_write32(board, MERLIN_VME_VIC_BESR_PMA, 0U);
+
+    assert(ivory_mem_raw_write_pma(mem, MERLIN_VME_DIRECT_BASE_PMA + 0x200U,
+                                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xAAU)) == IVORY_ERR_BUS_FAULT);
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == VIC_BESR_VME_BERR);
+    io_write32(board, MERLIN_VME_VIC_BESR_PMA, 0U);
+
+    /* Side-effect-free peek on unmapped direct PMA must NOT latch VME_BERR */
+    assert(!ivory_mem_peek_pma(mem, MERLIN_VME_DIRECT_BASE_PMA + 0x100U, &w));
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == 0U);
+
+    /* 4. Merlin-II Slave Buffer (0x80000000..0x8003FFFF) returns IVORY_ERR_BUS_FAULT */
+    static const uint32_t k_slave_addrs[] = {
+        MERLIN_VME_SLAVE_BUF_BASE_PMA,
+        MERLIN_VME_SLAVE_BUF_BASE_PMA + 0x0003U,
+        MERLIN_VME_SLAVE_BUF_BASE_PMA + MERLIN_VME_SLAVE_BUF_WORDS - 1U
+    };
+    for (size_t i = 0U; i < sizeof(k_slave_addrs) / sizeof(k_slave_addrs[0]); i++) {
+        assert(merlin_io_read(board, k_slave_addrs[i], &w) == IVORY_ERR_BUS_FAULT);
+        assert(merlin_io_write(board, k_slave_addrs[i],
+                               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U)) == IVORY_ERR_BUS_FAULT);
+        assert(ivory_mem_raw_read_pma(mem, k_slave_addrs[i], &w) == IVORY_ERR_BUS_FAULT);
+        assert(ivory_mem_raw_write_pma(mem, k_slave_addrs[i],
+                                       ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U)) == IVORY_ERR_BUS_FAULT);
+    }
+
+    ivory_mem_destroy(mem);
+    merlin_destroy(board);
+    free(mem);
+    free(board);
+    printf("PASS: test_unmapped_berr_and_slave_buffer_fault\n");
+}
+
+/* ========================================================================== *
+ * 4. Overlap Rejection, Reserved Vector #x5F, Capacity, Lifecycle & Scanout  *
+ * ========================================================================== */
+
+static void test_registry_overlaps_reserved_vector_and_lifecycle(void) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    assert(board != NULL);
+    merlin_init(board, true);
+
+    DummyVmeCard cards[VME_MAX_DEVICES + 1U];
+    memset(cards, 0, sizeof(cards));
+
+    /* Basic invalid args */
+    assert(vme_bus_register(NULL, 0x10000000U, 256U, VME_ASPACE_A32, 0x60U,
+                            &cards[0], &k_dummy_ops, NULL) == IVORY_ERR_INVALID_ARG);
+    assert(vme_bus_register(board->vme, 0x10000000U, 256U, VME_ASPACE_A32, 0x60U,
+                            &cards[0], NULL, NULL) == IVORY_ERR_INVALID_ARG);
+    assert(vme_bus_register(board->vme, 0x10000000U, 0U, VME_ASPACE_A32, 0x60U,
+                            &cards[0], &k_dummy_ops, NULL) == IVORY_ERR_INVALID_ARG);
+    /* Wrap past 4 GiB rejected */
+    assert(vme_bus_register(board->vme, UINT32_C(0xFFFFFF00), 512U, VME_ASPACE_A32, 0x60U,
+                            &cards[0], &k_dummy_ops, NULL) == IVORY_ERR_INVALID_ARG);
+
+    /* Reserved Solstice slave trigger vector 0x5F MUST be rejected */
+    assert(vme_bus_register(board->vme, UINT32_C(0x10000000), 0x1000U, VME_ASPACE_A32,
+                            (uint8_t)VME_RESERVED_SLAVE_VECTOR,
+                            &cards[0], &k_dummy_ops, NULL) == IVORY_ERR_INVALID_ARG);
+    assert(vme_bus_slot_count(board->vme) == 0U);
+
+    /* Register slot 0 at [0x2000_1000 .. 0x2000_2000) */
+    uint32_t s0 = 99U;
+    assert(vme_bus_register(board->vme, UINT32_C(0x20001000), 0x1000U, VME_ASPACE_A32, 0x60U,
+                            &cards[0], &k_dummy_ops, &s0) == IVORY_OK);
+    assert(s0 == 0U && vme_bus_slot_count(board->vme) == 1U);
+
+    /* Overlap rejection: exact, partial-low, partial-high, enclosed, enclosing */
+    assert(vme_bus_register(board->vme, UINT32_C(0x20001000), 0x1000U, VME_ASPACE_A32, 0x61U,
+                            &cards[1], &k_dummy_ops, NULL) == IVORY_ERR_INVALID_ARG);
+    assert(vme_bus_register(board->vme, UINT32_C(0x20000800), 0x1000U, VME_ASPACE_A32, 0x61U,
+                            &cards[1], &k_dummy_ops, NULL) == IVORY_ERR_INVALID_ARG);
+    assert(vme_bus_register(board->vme, UINT32_C(0x20001FFF), 0x0100U, VME_ASPACE_A32, 0x61U,
+                            &cards[1], &k_dummy_ops, NULL) == IVORY_ERR_INVALID_ARG);
+    assert(vme_bus_register(board->vme, UINT32_C(0x20001200), 0x0200U, VME_ASPACE_A32, 0x61U,
+                            &cards[1], &k_dummy_ops, NULL) == IVORY_ERR_INVALID_ARG);
+    assert(vme_bus_register(board->vme, UINT32_C(0x20000000), 0x4000U, VME_ASPACE_A32, 0x61U,
+                            &cards[1], &k_dummy_ops, NULL) == IVORY_ERR_INVALID_ARG);
+
+    /* Adjacent non-overlapping ranges succeed */
+    uint32_t s1 = 99U, s2 = 99U;
+    assert(vme_bus_register(board->vme, UINT32_C(0x20000000), 0x1000U, VME_ASPACE_A32, 0x61U,
+                            &cards[1], &k_dummy_ops, &s1) == IVORY_OK);
+    assert(vme_bus_register(board->vme, UINT32_C(0x20002000), 0x1000U, VME_ASPACE_A32, 0x62U,
+                            &cards[2], &k_dummy_ops, &s2) == IVORY_OK);
+
+    /* Fill remaining slots up to VME_MAX_DEVICES (8) */
+    for (uint32_t i = 3U; i < VME_MAX_DEVICES; i++) {
+        uint32_t si = 99U;
+        assert(vme_bus_register(board->vme, UINT32_C(0x30000000) + i * 0x1000U, 0x1000U,
+                                VME_ASPACE_A32, (uint8_t)(0x70U + i),
+                                &cards[i], &k_dummy_ops, &si) == IVORY_OK);
+        assert(si == i);
+    }
+    assert(vme_bus_slot_count(board->vme) == VME_MAX_DEVICES);
+
+    /* 9th registration fails */
+    assert(vme_bus_register(board->vme, UINT32_C(0x40000000), 0x1000U, VME_ASPACE_A32, 0x7FU,
+                            &cards[VME_MAX_DEVICES], &k_dummy_ops, NULL) == IVORY_ERR_INVALID_ARG);
+
+    /* Slot info, display info, render_rgba, tick, reset */
+    VmeSlotInfo info;
+    assert(vme_bus_get_slot_info(board->vme, 0U, &info));
+    assert(info.occupied && info.slot_index == 0U && info.base_addr == UINT32_C(0x20001000) &&
+           info.size_bytes == 0x1000U && info.irq_vector == 0x60U &&
+           strcmp(info.name, "DummyVME") == 0);
+
+    VmeDisplayInfo dinfo;
+    assert(vme_bus_get_display_info(board->vme, 0U, 0U, &dinfo));
+    assert(dinfo.active && dinfo.width == 640U && dinfo.height == 480U && dinfo.bpp == 8U &&
+           strcmp(dinfo.label, "DummyColor") == 0);
+    assert(!vme_bus_get_display_info(board->vme, 0U, 1U, &dinfo));
+
+    uint32_t pixels[4] = {0};
+    assert(vme_bus_render_rgba(board->vme, 0U, 0U, pixels, 4U));
+    assert(pixels[0] == UINT32_C(0xFF112233) && pixels[3] == UINT32_C(0xFFAABBCC));
+
+    merlin_tick(board, NULL, 250U);
+    assert(cards[0].tick_count == 1U && cards[0].tick_us == 250U);
+
+    merlin_warm_reset(board);
+    assert(cards[0].reset_count == 1U && vme_bus_slot_count(board->vme) == VME_MAX_DEVICES);
+
+    /* Unregister slot 1 -> calls destroy and frees slot for reuse */
+    assert(vme_bus_unregister(board->vme, s1) == IVORY_OK);
+    assert(cards[1].destroy_count == 1U);
+    assert(vme_bus_slot_count(board->vme) == VME_MAX_DEVICES - 1U);
+    assert(!vme_bus_get_slot_info(board->vme, s1, &info));
+    assert(vme_bus_unregister(board->vme, s1) == IVORY_ERR_INVALID_ARG);
+
+    uint32_t reused = 99U;
+    assert(vme_bus_register(board->vme, UINT32_C(0x40000000), 0x1000U, VME_ASPACE_A32, 0x7FU,
+                            &cards[VME_MAX_DEVICES], &k_dummy_ops, &reused) == IVORY_OK);
+    assert(reused == s1);
+
+    merlin_destroy(board);
+    assert(board->vme == NULL);
+    assert(cards[0].destroy_count == 1U && cards[VME_MAX_DEVICES].destroy_count == 1U);
+    free(board);
+    printf("PASS: test_registry_overlaps_reserved_vector_and_lifecycle\n");
+}
+
+/* ========================================================================== *
+ * 5. VME IRQ1..7 Active-Low VIC ICRs, Merlin vme_hp/vme_lp & IACK (val=8)    *
+ * ========================================================================== */
+
+static void test_vme_irq_aggregation_and_iack(void) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    assert(board != NULL);
+    merlin_init(board, true);
+
+    /* Power-on defaults: VIC068 ICR1..7 have bit 7 = 1 (active-low disabled/masked) */
+    for (uint32_t lvl = 1U; lvl <= 7U; lvl++) {
+        assert((io_read32(board, MERLIN_VME_VIC_BASE_PMA + lvl) & 0x80U) == 0x80U);
+    }
+
+    DummyVmeCard card_lo, card_hi, card_badvec;
+    memset(&card_lo, 0, sizeof(card_lo));
+    memset(&card_hi, 0, sizeof(card_hi));
+    memset(&card_badvec, 0, sizeof(card_badvec));
+    card_lo.base_addr = UINT32_C(0x10000000);
+    card_lo.irq_vector = 0x63U;
+    card_lo.auto_clear_irq_on_ack = true;
+
+    card_hi.base_addr = UINT32_C(0x10010000);
+    card_hi.irq_vector = 0x66U;
+    card_hi.auto_clear_irq_on_ack = true;
+
+    card_badvec.base_addr = UINT32_C(0x10020000);
+    card_badvec.irq_vector = (uint8_t)VME_RESERVED_SLAVE_VECTOR; /* attempts dynamic #x5F */
+    card_badvec.auto_clear_irq_on_ack = true;
+
+    assert(vme_bus_register(board->vme, card_lo.base_addr, DUMMY_CARD_MEM_SIZE,
+                            VME_ASPACE_A32, 0U, &card_lo, &k_dummy_ops, NULL) == IVORY_OK);
+    assert(vme_bus_register(board->vme, card_hi.base_addr, DUMMY_CARD_MEM_SIZE,
+                            VME_ASPACE_A32, 0U, &card_hi, &k_dummy_ops, NULL) == IVORY_OK);
+    assert(vme_bus_register(board->vme, card_badvec.base_addr, DUMMY_CARD_MEM_SIZE,
+                            VME_ASPACE_A32, 0U, &card_badvec, &k_dummy_ops, NULL) == IVORY_OK);
+
+    /* Enable Merlin-II vme_lp (<2>) and vme_hp (<3>) in 0x0A00000C */
+    io_write32(board, MERLIN_IRQ_REG_PMA, UINT32_C(0x0C));
+
+    /* Card Lo asserts IRQ3 (bit 2), Card Hi asserts IRQ6 (bit 5) */
+    card_lo.irq_mask = (uint8_t)(1U << (3U - 1U));
+    card_hi.irq_mask = (uint8_t)(1U << (6U - 1U));
+    merlin_refresh_irq_cache(board);
+
+    /* Both ICR3 & ICR6 still have bit 7 = 1 (masked) -> neither vme_lp nor vme_hp asserted */
+    assert((io_read32(board, MERLIN_IRQ_REG_PMA) & UINT32_C(0x0C)) == 0U);
+    assert(!merlin_irq_asserted(board));
+
+    /* Enable IRQ3 with local IPL 2 (bit 7 = 0 -> 0x02) -> routes to Merlin-II vme_lp (<2>) */
+    io_write32(board, MERLIN_VME_VIC_ICR3_PMA, 0x02U);
+    assert((io_read32(board, MERLIN_IRQ_REG_PMA) & UINT32_C(0x0C)) == UINT32_C(0x04));
+    assert(merlin_irq_asserted(board));
+    assert(merlin_high_prio_irq_asserted(board));
+
+    /* Enable IRQ6 with local IPL 4 (bit 7 = 0 -> 0x04) -> routes to Merlin-II vme_hp (<3>) too */
+    io_write32(board, MERLIN_VME_VIC_ICR6_PMA, 0x04U);
+    assert((io_read32(board, MERLIN_IRQ_REG_PMA) & UINT32_C(0x0C)) == UINT32_C(0x0C));
+
+    /* Mask IRQ6 again (bit 7 = 1 -> 0x84) -> vme_hp drops, vme_lp stays up */
+    io_write32(board, MERLIN_VME_VIC_ICR6_PMA, 0x84U);
+    assert((io_read32(board, MERLIN_IRQ_REG_PMA) & UINT32_C(0x0C)) == UINT32_C(0x04));
+
+    /* Re-enable both IRQ3 & IRQ6 at local IPL 4 (Genera standard Merlin-II VME IPL 4) */
+    io_write32(board, MERLIN_VME_VIC_ICR3_PMA, 0x04U);
+    io_write32(board, MERLIN_VME_VIC_ICR6_PMA, 0x04U);
+    assert((io_read32(board, MERLIN_IRQ_REG_PMA) & UINT32_C(0x0C)) == UINT32_C(0x08));
+
+    /* Merlin-II IACK cycle: polled_am IA=0 (bit 13 = 0), write val=8 to 0x88000100 */
+    io_write32(board, MERLIN_VME_POLLED_AM_PMA, make_polled_am(1U, false, false));
+
+    /* 1st IACK: highest-priority pending enabled IRQ is level 6 -> Card Hi (vector 0x66) */
+    io_write32(board, MERLIN_VME_POLLED_READ_PMA, 8U);
+    assert(io_read32(board, MERLIN_VME_POLLED_DATA_PMA) == 0x66U);
+    assert(card_hi.ack_count == 1U && card_hi.last_ack_level == 6U);
+    assert(card_hi.irq_mask == 0U);
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == 0U);
+    /* IRQ3 is still pending */
+    assert((io_read32(board, MERLIN_IRQ_REG_PMA) & UINT32_C(0x08)) == UINT32_C(0x08));
+
+    /* 2nd IACK: next highest pending enabled IRQ is level 3 -> Card Lo (vector 0x63) */
+    io_write32(board, MERLIN_VME_POLLED_READ_PMA, 8U);
+    assert(io_read32(board, MERLIN_VME_POLLED_DATA_PMA) == 0x63U);
+    assert(card_lo.ack_count == 1U && card_lo.last_ack_level == 3U);
+    assert(card_lo.irq_mask == 0U);
+    assert((io_read32(board, MERLIN_IRQ_REG_PMA) & UINT32_C(0x0C)) == 0U);
+    assert(!merlin_irq_asserted(board));
+
+    /* Dynamic #x5F vector returned by ack_irq MUST be rejected (latches VME_BERR) */
+    card_badvec.irq_mask = (uint8_t)(1U << (5U - 1U));
+    io_write32(board, MERLIN_VME_VIC_ICR5_PMA, 0x04U);
+    io_write32(board, MERLIN_VME_POLLED_READ_PMA, 8U);
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_VME_BERR) == VIC_BESR_VME_BERR);
+    assert(io_read32(board, MERLIN_VME_POLLED_DATA_PMA) == 0U);
+    io_write32(board, MERLIN_VME_VIC_BESR_PMA, 0U);
+    card_badvec.irq_mask = 0U;
+
+    /* Static irq_vector fallback (ack_irq == NULL) */
+    DummyVmeCard card_static;
+    memset(&card_static, 0, sizeof(card_static));
+    card_static.base_addr = UINT32_C(0x10030000);
+    card_static.irq_mask  = (uint8_t)(1U << (4U - 1U));
+    assert(vme_bus_register(board->vme, card_static.base_addr, DUMMY_CARD_MEM_SIZE,
+                            VME_ASPACE_A32, 0x64U, &card_static, &k_dummy_static_vec_ops,
+                            NULL) == IVORY_OK);
+    io_write32(board, MERLIN_VME_VIC_ICR4_PMA, 0x04U);
+    io_write32(board, MERLIN_VME_POLLED_READ_PMA, 8U);
+    assert(io_read32(board, MERLIN_VME_POLLED_DATA_PMA) == 0x64U);
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == 0U);
+
+    /* Unclaimed IACK (all pending cleared) latches VME_BERR */
+    card_static.irq_mask = 0U;
+    io_write32(board, MERLIN_VME_POLLED_READ_PMA, 8U);
+    assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_VME_BERR) == VIC_BESR_VME_BERR);
+    assert(io_read32(board, MERLIN_VME_POLLED_DATA_PMA) == 0U);
+
+    merlin_destroy(board);
+    free(board);
+    printf("PASS: test_vme_irq_aggregation_and_iack\n");
+}
+
+int main(void) {
+    test_direct_window_and_shuffle_modes();
+    test_polled_rw_lanes_shuffle_and_amod();
+    test_unmapped_berr_and_slave_buffer_fault();
+    test_registry_overlaps_reserved_vector_and_lifecycle();
+    test_vme_irq_aggregation_and_iack();
+    printf("ALL VME BUS TESTS PASSED\n");
+    return 0;
+}

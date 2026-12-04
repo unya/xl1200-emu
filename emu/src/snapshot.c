@@ -20,6 +20,7 @@
 #define IVORY_SNAP_FILE_HEADER_SIZE 24U
 #define IVORY_SNAP_MAX_OVERLAY_BLK  UINT32_C(65536)
 #define IVORY_SNAP_EBNK_MAGIC       UINT32_C(0x4B4E4245) /* "EBNK" little-endian */
+#define SNAP_CHUNK_VME_MAGIC        UINT32_C(0x30454D56) /* "VME0" little-endian */
 #define IVORY_SNAP_EXP_BANKS        (IVORY_MERLIN_NUM_MEM_BANKS - 1U)
 
 typedef struct IvorySnapExpSlot {
@@ -372,6 +373,7 @@ static void restore_cpu_preserving_handles(IvoryCpu *dst, const IvoryCpu *src) {
 static void sanitize_board_copy(const MerlinBoard *src, MerlinBoard *dst) {
     *dst = *src;
     dst->io_sram = NULL;
+    dst->vme = NULL;
 
     dst->console.sdl_handle = NULL;
     memset(&dst->console.serial_cb, 0, sizeof(dst->console.serial_cb));
@@ -430,6 +432,7 @@ typedef struct SavedTargetHostState {
 
 static void restore_board_preserving_handles(MerlinBoard *dst, const MerlinBoard *src) {
     IvoryWord *saved_io_sram = dst->io_sram;
+    struct VmeBus *saved_vme = dst->vme;
 
     void                 *saved_sdl_handle = dst->console.sdl_handle;
     Xl1200SerialCallbacks saved_serial_cb = dst->console.serial_cb;
@@ -476,6 +479,7 @@ static void restore_board_preserving_handles(MerlinBoard *dst, const MerlinBoard
     *dst = *src;
 
     dst->io_sram = saved_io_sram;
+    dst->vme = saved_vme;
 
     dst->console.sdl_handle = saved_sdl_handle;
     dst->console.serial_cb = saved_serial_cb;
@@ -2058,6 +2062,14 @@ IvoryStatus ivory_snap_save_file(const char *path, const IvoryCpu *cpu,
         return IVORY_ERR_OOM;
     }
 
+    /* Forward-compatible optional tagged VME chunk ("VME0" + payload byte length) */
+    ok = snap_buf_write_u32(&sb, SNAP_CHUNK_VME_MAGIC) &&
+         snap_buf_write_u32(&sb, 0U);
+    if (!ok) {
+        free(sb.data);
+        return IVORY_ERR_OOM;
+    }
+
     /* Build file header and flush atomically */
     uint8_t hdr[IVORY_SNAP_FILE_HEADER_SIZE];
     put_le32(&hdr[0], IVORY_SNAP_MAGIC);
@@ -2259,6 +2271,19 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
                 base_pma != k_exp_base_pma[i] ||
                 b_words > live_words ||
                 !snap_validate_sparse_region(&sr, b_words)) {
+                free(payload);
+                return IVORY_ERR_BAD_FORMAT;
+            }
+        }
+
+        /* Forward-compatible optional trailing tagged chunks (e.g. "VME0") */
+        while (sr.pos < sr.len) {
+            uint32_t chunk_tag = 0U;
+            uint32_t chunk_len = 0U;
+            if (!snap_read_u32(&sr, &chunk_tag) ||
+                !snap_read_u32(&sr, &chunk_len) ||
+                chunk_tag != SNAP_CHUNK_VME_MAGIC ||
+                !snap_read_bytes(&sr, NULL, (size_t)chunk_len)) {
                 free(payload);
                 return IVORY_ERR_BAD_FORMAT;
             }

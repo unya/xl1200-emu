@@ -112,6 +112,29 @@ typedef struct MemSinkBuf {
     size_t len;
 } MemSinkBuf;
 
+typedef struct CtlDummyVmeCard {
+    uint8_t irq_mask;
+} CtlDummyVmeCard;
+
+static uint8_t ctl_dummy_vme_irq_mask(const void *ctx) {
+    const CtlDummyVmeCard *card = (const CtlDummyVmeCard *)ctx;
+    return card ? card->irq_mask : 0U;
+}
+
+static const VmeDeviceOps k_ctl_dummy_vme_ops = {
+    .kind             = VME_CARD_IVPV,
+    .name             = "TestIVPV",
+    .read             = NULL,
+    .write            = NULL,
+    .tick             = NULL,
+    .reset            = NULL,
+    .destroy          = NULL,
+    .pending_irq_mask = ctl_dummy_vme_irq_mask,
+    .ack_irq          = NULL,
+    .get_display_info = NULL,
+    .render_rgba      = NULL
+};
+
 static bool mem_sink_write(void *ctx, const char *buf, size_t len) {
     MemSinkBuf *sb = (MemSinkBuf *)ctx;
     if (!sb || !buf) {
@@ -881,6 +904,47 @@ int main(void) {
                     "expected ERR for unknown keymap 'nope'");
     }
 
+    /* 19f. Live vme-list IPC command & hw VME summary + reload preservation */
+    {
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "vme-list", resp, sizeof(resp)),
+                    "vme-list (empty) failed");
+        ASSERT_TRUE(strstr(resp, "OK vme-list count=0") != NULL,
+                    "expected OK vme-list count=0 initially");
+
+        CtlDummyVmeCard ctl_vme;
+        ctl_vme.irq_mask = (uint8_t)(1U << 3); /* IRQ4 */
+        uint32_t vme_slot = 99U;
+        ASSERT_TRUE(core_loader.api->vme_bus_register(board->vme, UINT32_C(0x10000000), 0x400U,
+                                                      VME_ASPACE_A32, 0x60U, &ctl_vme,
+                                                      &k_ctl_dummy_vme_ops, &vme_slot) == IVORY_OK,
+                    "vme_bus_register for vme-list test failed");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "vme-list", resp, sizeof(resp)),
+                    "vme-list (populated) failed");
+        ASSERT_TRUE(strstr(resp, "slot0 : kind=ivpv name=TestIVPV base=0x10000000..0x100003FF") != NULL &&
+                    strstr(resp, "irq_mask=0x08 vec=0x60") != NULL &&
+                    strstr(resp, "OK vme-list count=1") != NULL,
+                    "vme-list populated reply mismatch");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "hw", resp, sizeof(resp)),
+                    "hw (with vme) failed");
+        ASSERT_TRUE(strstr(resp, "vme     : bus=active slots=1 irq_mask=0x08") != NULL,
+                    "hw missing expected vme summary line");
+
+        /* Reload while VME card is attached -> vme_bus_rebind_ops preserves slot */
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "reload", resp, sizeof(resp)),
+                    "reload with vme card failed");
+        ASSERT_TRUE(strstr(resp, "OK reload ") != NULL, "reload with vme card did not return OK");
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "vme-list", resp, sizeof(resp)),
+                    "vme-list after reload failed");
+        ASSERT_TRUE(strstr(resp, "OK vme-list count=1") != NULL &&
+                    strstr(resp, "TestIVPV") != NULL,
+                    "vme-list lost slot across reload");
+
+        ASSERT_TRUE(core_loader.api->vme_bus_unregister(board->vme, vme_slot) == IVORY_OK,
+                    "vme_bus_unregister failed");
+    }
+
     /* 20. Simultaneous IPv4 (127.0.0.1:0) & IPv6 ([::1]:0) TCP listeners alongside local IPC */
     {
         char tcp_addr[64];
@@ -1038,6 +1102,7 @@ int main(void) {
     api->eth_82586_close(&board->eth);
     api->scsi_wd33c93_detach_all(&board->scsi);
     api->ivory_mem_destroy(mem);
+    api->merlin_destroy(board);
     ivory_core_loader_close(&core_loader);
     emu_aligned_free(cpu);
     emu_aligned_free(mem);
