@@ -896,6 +896,495 @@ static void test_mister_vhd_roundtrip(void) {
     printf("PASS: test_mister_vhd_roundtrip\n");
 }
 
+static uint8_t *read_entire_file(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    assert(emu_fseek64(fp, 0U, SEEK_END) == 0);
+    int64_t sz = emu_ftell64(fp);
+    assert(sz >= 0);
+    rewind(fp);
+    size_t len = (size_t)sz;
+    uint8_t *buf = (uint8_t *)malloc(len > 0U ? len : 1U);
+    assert(buf != NULL);
+    if (len > 0U) {
+        assert(fread(buf, 1U, len, fp) == len);
+    }
+    assert(fclose(fp) == 0);
+    *out_len = len;
+    return buf;
+}
+
+static void test_inject_extract_lispm_text(void) {
+    /* 1. Exhaustive 256-byte check of si:*unix-translation-table* involution */
+    uint8_t all_bytes[256];
+    uint8_t expected[256];
+    for (uint32_t i = 0U; i < 256U; i++) {
+        all_bytes[i] = (uint8_t)i;
+        expected[i] = (uint8_t)i;
+    }
+    expected[0x0AU] = 0x8DU; expected[0x8DU] = 0x0AU; /* LF  <-> Return */
+    expected[0x09U] = 0x89U; expected[0x89U] = 0x09U; /* TAB <-> Tab */
+    expected[0x08U] = 0x88U; expected[0x88U] = 0x08U; /* BS  <-> Backspace */
+    expected[0x0CU] = 0x8CU; expected[0x8CU] = 0x0CU; /* FF  <-> Page */
+    expected[0x0DU] = 0x8AU; expected[0x8AU] = 0x0DU; /* CR  <-> Line */
+    expected[0x7FU] = 0x87U; expected[0x87U] = 0x7FU; /* DEL <-> Rubout */
+
+    fep_tools_translate_lispm_text(all_bytes, sizeof(all_bytes));
+    assert(memcmp(all_bytes, expected, sizeof(all_bytes)) == 0);
+    /* Explicitly assert Symbolics LispM math/special bytes pass through untouched */
+    assert(all_bytes[0x1CU] == 0x1CU);
+    assert(all_bytes[0x1DU] == 0x1DU);
+    assert(all_bytes[0x18U] == 0x18U);
+    assert(all_bytes[0x19U] == 0x19U);
+    /* Applying a second time restores original 0..255 identically */
+    fep_tools_translate_lispm_text(all_bytes, sizeof(all_bytes));
+    for (uint32_t i = 0U; i < 256U; i++) {
+        assert(all_bytes[i] == (uint8_t)i);
+    }
+
+    /* 2. Multi-page FEPFS --inject --text -> raw verify -> --extract --text roundtrip */
+    char disk_path[640], host_in[640], raw_out[640], text_out[640];
+    make_temp_path(disk_path, sizeof(disk_path), "test_lispm_text_disk.raw");
+    make_temp_path(host_in, sizeof(host_in), "test_lispm_text_in.lisp");
+    make_temp_path(raw_out, sizeof(raw_out), "test_lispm_text_raw.bin");
+    make_temp_path(text_out, sizeof(text_out), "test_lispm_text_out.lisp");
+
+    char err[256] = "";
+    assert(fep_tools_create_fepfs(disk_path, 4U, err, sizeof(err)) == IVORY_OK);
+
+    const char *snippet =
+        ";;; -*- Mode: LISP; Package: USER; Base: 10 -*-\n"
+        "(defun check-sym (a b)\n"
+        "\t;; Embedded LispM bytes: \x1c \x1d \x18 \x19 and controls:\x08\x0c\x0d\x7f\n"
+        "  (and (\x1c a b) (\x1d b a)))\n";
+    size_t snip_len = strlen(snippet);
+    size_t total_len = snip_len * 20U; /* > 2560 bytes -> spans 3 FEPFS 1280B pages */
+    uint8_t *orig = (uint8_t *)malloc(total_len);
+    assert(orig != NULL);
+    for (size_t i = 0U; i < 20U; i++) {
+        memcpy(orig + i * snip_len, snippet, snip_len);
+    }
+
+    FILE *fp = fopen(host_in, "wb");
+    assert(fp != NULL);
+    assert(fwrite(orig, 1U, total_len, fp) == total_len);
+    assert(fclose(fp) == 0);
+
+    assert(fep_tools_inject_file_ex(disk_path, host_in, "LISPM-TEXT", "LISP", 1U,
+                                    true, err, sizeof(err)) == IVORY_OK);
+
+    /* Extract raw (untranslated): must contain LispM control bytes & intact 0x1C/0x1D/0x18/0x19 */
+    assert(fep_tools_extract_file_ex(disk_path, "LISPM-TEXT", "LISP", 1U, raw_out,
+                                     false, err, sizeof(err)) == IVORY_OK);
+    size_t raw_len = 0U;
+    uint8_t *raw_got = read_entire_file(raw_out, &raw_len);
+    assert(raw_len == total_len);
+
+    uint8_t *expected_raw = (uint8_t *)malloc(total_len);
+    assert(expected_raw != NULL);
+    memcpy(expected_raw, orig, total_len);
+    fep_tools_translate_lispm_text(expected_raw, total_len);
+    assert(memcmp(raw_got, expected_raw, total_len) == 0);
+    /* Verify LF became 0x8D, TAB became 0x89, and raw 0x1C/0x1D/0x18/0x19 survived */
+    assert(memchr(raw_got, 0x0A, raw_len) == NULL);
+    assert(memchr(raw_got, 0x8D, raw_len) != NULL);
+    assert(memchr(raw_got, 0x89, raw_len) != NULL);
+    assert(memchr(raw_got, 0x88, raw_len) != NULL);
+    assert(memchr(raw_got, 0x8C, raw_len) != NULL);
+    assert(memchr(raw_got, 0x8A, raw_len) != NULL);
+    assert(memchr(raw_got, 0x87, raw_len) != NULL);
+    assert(memchr(raw_got, 0x1C, raw_len) != NULL);
+    assert(memchr(raw_got, 0x1D, raw_len) != NULL);
+    assert(memchr(raw_got, 0x18, raw_len) != NULL);
+    assert(memchr(raw_got, 0x19, raw_len) != NULL);
+
+    /* Extract with translate_lispm_text = true: must match original Unix bytes identically */
+    assert(fep_tools_extract_file_ex(disk_path, "LISPM-TEXT", "LISP", 1U, text_out,
+                                     true, err, sizeof(err)) == IVORY_OK);
+    size_t text_len = 0U;
+    uint8_t *text_got = read_entire_file(text_out, &text_len);
+    assert(text_len == total_len);
+    assert(memcmp(text_got, orig, total_len) == 0);
+
+    free(orig);
+    free(expected_raw);
+    free(raw_got);
+    free(text_got);
+    (void)remove(disk_path);
+    (void)remove(host_in);
+    (void)remove(raw_out);
+    (void)remove(text_out);
+    printf("PASS: test_inject_extract_lispm_text\n");
+}
+
+typedef struct ParsedElFile {
+    char     header[256];
+    uint8_t *data;
+    size_t   len;
+    size_t   blok_count;
+    size_t   first_blok_len;
+} ParsedElFile;
+
+static void parse_el_file(const uint8_t *tape, size_t tape_len, size_t *pos,
+                          ParsedElFile *out) {
+    memset(out, 0, sizeof(*out));
+    assert(*pos + 5U <= tape_len);
+    assert(memcmp(tape + *pos, "FILE ", 5U) == 0);
+    *pos += 5U;
+
+    size_t hstart = *pos;
+    while (*pos < tape_len && tape[*pos] != 0x8DU) {
+        (*pos)++;
+    }
+    assert(*pos < tape_len && tape[*pos] == 0x8DU);
+    size_t hlen = *pos - hstart;
+    assert(hlen < sizeof(out->header));
+    memcpy(out->header, tape + hstart, hlen);
+    out->header[hlen] = '\0';
+    (*pos)++; /* consume 0x8D */
+
+    size_t cap = 0U;
+    for (;;) {
+        assert(*pos + 4U <= tape_len);
+        if (memcmp(tape + *pos, "EOF ", 4U) == 0) {
+            *pos += 4U;
+            break;
+        }
+        assert(*pos + 16U <= tape_len);
+        assert(memcmp(tape + *pos, "BLOK", 4U) == 0);
+        size_t chunk_len = 0U;
+        for (size_t d = 0U; d < 12U; d++) {
+            uint8_t c = tape[*pos + 4U + d];
+            assert(c >= '0' && c <= '9');
+            chunk_len = chunk_len * 10U + (size_t)(c - '0');
+        }
+        assert(chunk_len > 0U && chunk_len <= 4096U);
+        *pos += 16U;
+        assert(*pos + chunk_len <= tape_len);
+
+        if (out->blok_count == 0U) {
+            out->first_blok_len = chunk_len;
+        }
+        out->blok_count++;
+
+        if (out->len + chunk_len > cap) {
+            size_t ncap = (cap == 0U) ? 4096U : cap;
+            while (ncap < out->len + chunk_len) {
+                ncap *= 2U;
+            }
+            uint8_t *nd = (uint8_t *)realloc(out->data, ncap);
+            assert(nd != NULL);
+            out->data = nd;
+            cap = ncap;
+        }
+        memcpy(out->data + out->len, tape + *pos, chunk_len);
+        out->len += chunk_len;
+        *pos += chunk_len;
+    }
+}
+
+static void test_create_dist_tape(void) {
+    char manifest_path[640], bad_manifest_path[640], empty_manifest_path[640];
+    char text_path[640], bin8_path[640], bin16_path[640], odd_bin16_path[640];
+    char tape_path[640];
+
+    make_temp_path(manifest_path, sizeof(manifest_path), "test_dist_manifest.tsv");
+    make_temp_path(bad_manifest_path, sizeof(bad_manifest_path), "test_dist_bad.tsv");
+    make_temp_path(empty_manifest_path, sizeof(empty_manifest_path), "test_dist_empty.tsv");
+    make_temp_path(text_path, sizeof(text_path), "test_dist_text.lisp");
+    make_temp_path(bin8_path, sizeof(bin8_path), "test_dist_bin8.dat");
+    make_temp_path(bin16_path, sizeof(bin16_path), "test_dist_bin16.ibin");
+    make_temp_path(odd_bin16_path, sizeof(odd_bin16_path), "test_dist_odd.ibin");
+    make_temp_path(tape_path, sizeof(tape_path), "test_dist_out.tape");
+
+    /* 1. Create >4096B text payload with Unix controls + raw 0x1C/0x1D/0x18/0x19 */
+    const char *line_pat =
+        ";;; Test LispM line\twith tab\x08\x0c\x0d\x7f and raw \x1c \x1d \x18 \x19 bytes\n";
+    size_t pat_len = strlen(line_pat);
+    size_t text_reps = (5000U / pat_len) + 1U;
+    size_t text_bytes = pat_len * text_reps;
+    assert(text_bytes > 4096U);
+    uint8_t *text_src = (uint8_t *)malloc(text_bytes);
+    assert(text_src != NULL);
+    for (size_t i = 0U; i < text_reps; i++) {
+        memcpy(text_src + i * pat_len, line_pat, pat_len);
+    }
+    FILE *fp = fopen(text_path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(text_src, 1U, text_bytes, fp) == text_bytes);
+    assert(fclose(fp) == 0);
+
+    /* 2. Create 513B bin8 payload containing all 256 byte values (no translation allowed) */
+    uint8_t bin8_src[513];
+    for (size_t i = 0U; i < sizeof(bin8_src); i++) {
+        bin8_src[i] = (uint8_t)(i & 0xFFU);
+    }
+    fp = fopen(bin8_path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(bin8_src, 1U, sizeof(bin8_src), fp) == sizeof(bin8_src));
+    assert(fclose(fp) == 0);
+
+    /* 3. Create 4200B (>4096B, even) bin16 payload with authentic LE Ivory IBIN header bytes */
+    uint8_t bin16_src[4200];
+    bin16_src[0] = 0x13U; bin16_src[1] = 0xF0U;
+    bin16_src[2] = 0x05U; bin16_src[3] = 0x00U;
+    bin16_src[4] = 0x12U; bin16_src[5] = 0xF0U;
+    for (size_t i = 6U; i < sizeof(bin16_src); i++) {
+        bin16_src[i] = (uint8_t)((i * 73U + 19U) & 0xFFU);
+    }
+    fp = fopen(bin16_path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(bin16_src, 1U, sizeof(bin16_src), fp) == sizeof(bin16_src));
+    assert(fclose(fp) == 0);
+
+    /* 4. Write manifest with comments, blank lines, CRLF, and 2 distinct systems */
+    fp = fopen(manifest_path, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "# Comment line should be skipped\r\n");
+    fprintf(fp, "   \r\n");
+    fprintf(fp, "SYS:XL1200-EMU;IVPV.LISP\t%s\ttext\txl1200-emu\r\n", text_path);
+    fprintf(fp, "SYS:XL1200-PATCHES;RAW.BIN\t%s\tbin8\tXL1200-PATCHES\n", bin8_path);
+    fprintf(fp, "SYS:XL1200-PATCHES;FEPFS-PATCH.IBIN\t%s\tbin16\t:XL1200-PATCHES\n", bin16_path);
+    assert(fclose(fp) == 0);
+
+    char err[256] = "";
+    assert(fep_tools_create_dist_tape(manifest_path, tape_path, "XL1200 Unit Test Tape",
+                                      err, sizeof(err)) == IVORY_OK);
+
+    size_t tape_len = 0U;
+    uint8_t *tape = read_entire_file(tape_path, &tape_len);
+
+    /* Verify exact EMBEDDED-LENGTH-STREAM VERSION 1 sentinel */
+    static const uint8_t sentinel[] =
+        "EMBEDDED-LENGTH-STREAM VERSION 1\x8d" "END\x8d";
+    const size_t sent_len = sizeof(sentinel) - 1U;
+    assert(tape_len > sent_len);
+    assert(memcmp(tape, sentinel, sent_len) == 0);
+    size_t pos = sent_len;
+
+    /* Verify FILE Files on this tape 3-element s-expression */
+    ParsedElFile dir_file;
+    parse_el_file(tape, tape_len, &pos, &dir_file);
+    assert(strcmp(dir_file.header, "Files on this tape") == 0);
+    assert(memchr(dir_file.data, 0x8D, dir_file.len) != NULL);
+    assert(memchr(dir_file.data, 0x0A, dir_file.len) == NULL);
+    fep_tools_translate_lispm_text(dir_file.data, dir_file.len);
+    char *dir_str = (char *)malloc(dir_file.len + 1U);
+    assert(dir_str != NULL);
+    memcpy(dir_str, dir_file.data, dir_file.len);
+    dir_str[dir_file.len] = '\0';
+    assert(strstr(dir_str, "\"SYS:XL1200-EMU;IVPV.LISP\"") != NULL);
+    assert(strstr(dir_str, "\"SYS:XL1200-PATCHES;RAW.BIN\"") != NULL);
+    assert(strstr(dir_str, "\"SYS:XL1200-PATCHES;FEPFS-PATCH.IBIN\"") != NULL);
+    assert(strstr(dir_str, "(XL1200-EMU NIL NIL)") != NULL);
+    assert(strstr(dir_str, "(XL1200-PATCHES NIL NIL)") != NULL);
+    assert(strstr(dir_str, "(\"SYS:XL1200-EMU;IVPV.LISP\" :XL1200-EMU)") != NULL);
+    assert(strstr(dir_str, "(\"SYS:XL1200-PATCHES;RAW.BIN\" :XL1200-PATCHES)") != NULL);
+    assert(strstr(dir_str, "(\"SYS:XL1200-PATCHES;FEPFS-PATCH.IBIN\" :XL1200-PATCHES)") != NULL);
+    free(dir_str);
+    free(dir_file.data);
+
+    /* File 1: text (>4096 B) */
+    ParsedElFile attr1, data1;
+    parse_el_file(tape, tape_len, &pos, &attr1);
+    assert(strcmp(attr1.header, "ATTRIBUTES-File SYS:XL1200-EMU;IVPV.LISP") == 0);
+    fep_tools_translate_lispm_text(attr1.data, attr1.len);
+    char *a1 = (char *)malloc(attr1.len + 1U);
+    assert(a1 != NULL);
+    memcpy(a1, attr1.data, attr1.len);
+    a1[attr1.len] = '\0';
+    assert(strstr(a1, "#S(DIS:FILE-ATTRIBUTE-INFO-V-1") != NULL);
+    assert(strstr(a1, ":REEL-TITLE \"XL1200 Unit Test Tape\"") != NULL);
+    assert(strstr(a1, ":ORIGINAL-PATHNAME #P\"SYS:XL1200-EMU;IVPV.LISP\"") != NULL);
+    assert(strstr(a1, ":ELEMENT-TYPE CHARACTER") != NULL);
+    assert(strstr(a1, ":COMPRESSION") == NULL);
+    char expect_len1[64];
+    snprintf(expect_len1, sizeof(expect_len1), ":LENGTH-IN-BYTES %zu)", text_bytes);
+    assert(strstr(a1, expect_len1) != NULL);
+    free(a1);
+    free(attr1.data);
+
+    parse_el_file(tape, tape_len, &pos, &data1);
+    assert(strcmp(data1.header, "File SYS:XL1200-EMU;IVPV.LISP") == 0);
+    assert(data1.len == text_bytes);
+    assert(data1.blok_count >= 2U);
+    assert(data1.first_blok_len == 4096U);
+    assert(memchr(data1.data, 0x0A, data1.len) == NULL);
+    assert(memchr(data1.data, 0x8D, data1.len) != NULL);
+    assert(memchr(data1.data, 0x1C, data1.len) != NULL);
+    assert(memchr(data1.data, 0x1D, data1.len) != NULL);
+    assert(memchr(data1.data, 0x18, data1.len) != NULL);
+    assert(memchr(data1.data, 0x19, data1.len) != NULL);
+    fep_tools_translate_lispm_text(data1.data, data1.len);
+    assert(memcmp(data1.data, text_src, text_bytes) == 0);
+    free(data1.data);
+
+    /* File 2: bin8 (513 B) */
+    ParsedElFile attr2, data2;
+    parse_el_file(tape, tape_len, &pos, &attr2);
+    assert(strcmp(attr2.header, "ATTRIBUTES-File SYS:XL1200-PATCHES;RAW.BIN") == 0);
+    fep_tools_translate_lispm_text(attr2.data, attr2.len);
+    char *a2 = (char *)malloc(attr2.len + 1U);
+    assert(a2 != NULL);
+    memcpy(a2, attr2.data, attr2.len);
+    a2[attr2.len] = '\0';
+    assert(strstr(a2, "#S(DIS:FILE-ATTRIBUTE-INFO-V-1") != NULL);
+    assert(strstr(a2, ":ELEMENT-TYPE (LISP:UNSIGNED-BYTE 8)") != NULL);
+    assert(strstr(a2, ":LENGTH-IN-BYTES 513)") != NULL);
+    assert(strstr(a2, ":COMPRESSION") == NULL);
+    free(a2);
+    free(attr2.data);
+
+    parse_el_file(tape, tape_len, &pos, &data2);
+    assert(strcmp(data2.header, "File SYS:XL1200-PATCHES;RAW.BIN") == 0);
+    assert(data2.len == sizeof(bin8_src));
+    assert(data2.blok_count == 1U);
+    assert(memcmp(data2.data, bin8_src, sizeof(bin8_src)) == 0);
+    free(data2.data);
+
+    /* File 3: bin16 (4200 B -> :LENGTH-IN-BYTES 2100 halfwords, >4096B -> 2 BLOKs, verbatim LE) */
+    ParsedElFile attr3, data3;
+    parse_el_file(tape, tape_len, &pos, &attr3);
+    assert(strcmp(attr3.header, "ATTRIBUTES-File SYS:XL1200-PATCHES;FEPFS-PATCH.IBIN") == 0);
+    fep_tools_translate_lispm_text(attr3.data, attr3.len);
+    char *a3 = (char *)malloc(attr3.len + 1U);
+    assert(a3 != NULL);
+    memcpy(a3, attr3.data, attr3.len);
+    a3[attr3.len] = '\0';
+    assert(strstr(a3, "#S(DIS:FILE-ATTRIBUTE-INFO-V-1") != NULL);
+    assert(strstr(a3, ":ELEMENT-TYPE (LISP:UNSIGNED-BYTE 16)") != NULL);
+    assert(strstr(a3, ":LENGTH-IN-BYTES 2100)") != NULL);
+    assert(strstr(a3, ":COMPRESSION") == NULL);
+    free(a3);
+    free(attr3.data);
+
+    parse_el_file(tape, tape_len, &pos, &data3);
+    assert(strcmp(data3.header, "File SYS:XL1200-PATCHES;FEPFS-PATCH.IBIN") == 0);
+    assert(data3.len == sizeof(bin16_src));
+    assert(data3.blok_count == 2U);
+    assert(data3.first_blok_len == 4096U);
+    assert(memcmp(data3.data, bin16_src, sizeof(bin16_src)) == 0);
+    free(data3.data);
+
+    /* Exact EOV trailer immediately following final EOF */
+    assert(pos + 4U == tape_len);
+    assert(memcmp(tape + pos, "EOV ", 4U) == 0);
+    free(tape);
+
+    /* Error cases: odd-length bin16 rejected; empty manifest rejected */
+    fp = fopen(odd_bin16_path, "wb");
+    assert(fp != NULL);
+    assert(fwrite("12345", 1U, 5U, fp) == 5U);
+    assert(fclose(fp) == 0);
+    fp = fopen(bad_manifest_path, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "SYS:TEST;ODD.IBIN\t%s\tbin16\tTEST\n", odd_bin16_path);
+    assert(fclose(fp) == 0);
+    assert(fep_tools_create_dist_tape(bad_manifest_path, tape_path, NULL, err, sizeof(err))
+           == IVORY_ERR_BAD_FORMAT);
+    assert(err[0] != '\0');
+
+    fp = fopen(empty_manifest_path, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "# only comments\n\n");
+    assert(fclose(fp) == 0);
+    assert(fep_tools_create_dist_tape(empty_manifest_path, tape_path, NULL, err, sizeof(err))
+           == IVORY_ERR_INVALID_ARG);
+    assert(err[0] != '\0');
+
+    free(text_src);
+    (void)remove(manifest_path);
+    (void)remove(bad_manifest_path);
+    (void)remove(empty_manifest_path);
+    (void)remove(text_path);
+    (void)remove(bin8_path);
+    (void)remove(bin16_path);
+    (void)remove(odd_bin16_path);
+    (void)remove(tape_path);
+    printf("PASS: test_create_dist_tape\n");
+}
+
+static void test_wrap_simh_tap(void) {
+    char raw_path[640], tap_path[640], tap512_path[640];
+    make_temp_path(raw_path, sizeof(raw_path), "test_wrap_in.tape");
+    make_temp_path(tap_path, sizeof(tap_path), "test_wrap_8192.tap");
+    make_temp_path(tap512_path, sizeof(tap512_path), "test_wrap_512.tap");
+
+    /* 2 full 8192-byte records + 1 odd 5-byte record = 16389 bytes */
+    const size_t raw_len = 8192U * 2U + 5U;
+    uint8_t *raw = (uint8_t *)malloc(raw_len);
+    assert(raw != NULL);
+    for (size_t i = 0U; i < raw_len; i++) {
+        raw[i] = (uint8_t)((i * 29U + 7U) & 0xFFU);
+    }
+    FILE *fp = fopen(raw_path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(raw, 1U, raw_len, fp) == raw_len);
+    assert(fclose(fp) == 0);
+
+    char err[256] = "";
+    /* Default record_bytes == 0 -> 8192 */
+    assert(fep_tools_wrap_simh_tap(raw_path, tap_path, 0U, err, sizeof(err)) == IVORY_OK);
+
+    FepImageInfo info;
+    assert(fep_tools_probe(tap_path, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_SIMH_TAP);
+    assert(fep_inspect_image(tap_path) == 0);
+
+    size_t tap_len = 0U;
+    uint8_t *tap = read_entire_file(tap_path, &tap_len);
+    /* Expected size: 2*(4+8192+4) + (4+5+1+4) + 4(EOF) + 4(EOM) = 16422 */
+    assert(tap_len == 2U * (8U + 8192U) + (8U + 6U) + 8U);
+
+    size_t off = 0U;
+    uint8_t *unwrapped = (uint8_t *)malloc(raw_len);
+    assert(unwrapped != NULL);
+    size_t out_pos = 0U;
+
+    const uint32_t expect_lens[3] = { 8192U, 8192U, 5U };
+    for (int r = 0; r < 3; r++) {
+        uint32_t hdr = read_le32(tap + off);
+        assert(hdr == expect_lens[r]);
+        off += 4U;
+        memcpy(unwrapped + out_pos, tap + off, hdr);
+        out_pos += hdr;
+        off += hdr;
+        if ((hdr & 1U) != 0U) {
+            /* Odd-length record must have 1 zero padding byte */
+            assert(tap[off] == 0x00U);
+            off += 1U;
+        }
+        uint32_t trl = read_le32(tap + off);
+        assert(trl == hdr);
+        off += 4U;
+    }
+    assert(out_pos == raw_len);
+    assert(memcmp(unwrapped, raw, raw_len) == 0);
+
+    /* EOF filemark (0x00000000) followed by EOM (0xFFFFFFFF) */
+    assert(read_le32(tap + off) == 0x00000000U);
+    off += 4U;
+    assert(read_le32(tap + off) == 0xFFFFFFFFU);
+    off += 4U;
+    assert(off == tap_len);
+
+    /* Custom 512-byte record size + invalid bounds checks */
+    assert(fep_tools_wrap_simh_tap(raw_path, tap512_path, 512U, err, sizeof(err)) == IVORY_OK);
+    assert(fep_inspect_image(tap512_path) == 0);
+    assert(fep_tools_wrap_simh_tap(raw_path, tap512_path, 256U, err, sizeof(err))
+           == IVORY_ERR_INVALID_ARG);
+    assert(fep_tools_wrap_simh_tap(raw_path, tap512_path, 65537U, err, sizeof(err))
+           == IVORY_ERR_INVALID_ARG);
+
+    free(raw);
+    free(tap);
+    free(unwrapped);
+    (void)remove(raw_path);
+    (void)remove(tap_path);
+    (void)remove(tap512_path);
+    printf("PASS: test_wrap_simh_tap\n");
+}
+
 int main(void) {
     test_macivory_conversion();
     test_create_blank_disk();
@@ -904,6 +1393,9 @@ int main(void) {
     test_8gb_sparse_fepfs_and_info();
     test_fep_tools_api();
     test_inject_and_extract_roundtrip();
+    test_inject_extract_lispm_text();
+    test_create_dist_tape();
+    test_wrap_simh_tap();
     test_apm_and_hfs_hidden_volumes();
     test_mister_vhd_roundtrip();
     test_error_cases();

@@ -1,0 +1,7 @@
+;;; -*- Mode: LISP; Syntax: Common-lisp; Package: USER; Base: 10 -*-
+;;;
+;;; SPDX-License-Identifier: MIT
+;;;
+;;; System declaration locator for XL1200-Emu ("XL1200 Emulator Support").
+
+(sct:set-system-source-file "XL1200-Emu" "SYS:XL1200-EMU;SYSDCL.LISP")

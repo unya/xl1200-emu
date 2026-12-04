@@ -110,12 +110,110 @@ The C11 XL1200 emulator provides both a standalone CLI (`ivory-fep-convert` from
 | **Create Blank SIMH `.tap` Tape** | `ivory-fep-convert --create-tape out.tap` | `xl1200-disk.sh create backup --type tape` |
 | **Convert MacIvory `LBAL` -> XL1200 `LABL`** | `ivory-fep-convert macivory_fep0.raw xl1200_fep0.raw` | Automatic via `scripts/run-xl1200-macivory.sh` |
 | **Inspect FEPFS / `.tap` / Blank Image** | `ivory-fep-convert --info image.raw` | `xl1200-disk.sh info image.raw` |
+| **Inject / Extract FEPFS File (Binary or LispM Text)** | `ivory-fep-convert --inject [--text] disk.raw host.file NAME TYPE [ver]`<br>`ivory-fep-convert --extract [--text] disk.raw NAME out.file [TYPE] [ver]` | — |
+| **Build Genera Distribution `.TAPE`** | `ivory-fep-convert --create-dist-tape manifest.tsv PATCHES.TAPE [--title "..."]` | `scripts/build-xl1200-patch-tape.sh` |
+| **Wrap `.TAPE` into SIMH `.tap`** | `ivory-fep-convert --wrap-simh-tap PATCHES.TAPE patches.tap [--record-bytes 8192]` | `scripts/build-xl1200-patch-tape.sh --simh-tap` |
 | **Batch / Multi-Disk Provisioning** | — | `xl1200-disk.sh batch scratch:512 data:2048 backup:tape` |
+
+`--text` on `--inject` / `--extract` applies Genera's exact 6-byte `si:*unix-translation-table*` mapping (`0x0A <-> 0x8D`, `0x09 <-> 0x89`, `0x08 <-> 0x88`, `0x0C <-> 0x8C`, `0x0D <-> 0x8A`, `0x7F <-> 0x87`) while preserving all embedded LispM bytes (such as `0x1C` `<=` and `0x1D` `>=`) verbatim. `--create-dist-tape` consumes a 4-column TSV manifest (`<logical_path>\t<host_path>\t<mode>\t<system_name>`, where `<mode>` is `text`, `bin`/`bin8`, or `bin16`) and emits an uncompressed Genera Release 7/8 `EMBEDDED-LENGTH-STREAM VERSION 1` distribution volume compatible with `Restore Distribution`.
 
 ### Supported Boot & Storage Workflows
 1. **Clean Native XL1200 Install from CD-ROM**: Provision an Initial FEPFS disk (up to 16,384 MiB sparse), boot `IFEP promJ` with `--cdrom macivory_cdrom.iso` on SCSI target 4 (`CART11:`), and run `Disk Restore` (`scripts/run-xl1200-clean.sh --install`). See [Genera 8.3 CD-ROM Install Guide](genera-8.3-cdrom-install.md).
 2. **Converted MacIvory Disk Boot**: Convert a big-endian MacIvory `LBAL` disk with `ivory-fep-convert` and boot directly on target 0 (`FEP7:`) using non-destructive COW RAM or persistent `.ovl` sparse overlays (`scripts/run-xl1200-macivory.sh`).
 3. **Multi-Drive & Tape Setups**: Attach up to 7 SCSI targets (`0..6`) simultaneously with per-drive `:ro`, `:rw`, or `:overlay[=<ovl>]` modes, plus live hot-attach, detach, and overlay commit-to-base (`scsi commit`).
+
+---
+
+## 6. Genera 8.3 `XL1200-EMU` & Curated Patch Distribution Workflow
+
+The repeatable builder [`scripts/build-xl1200-patch-tape.sh`](../scripts/build-xl1200-patch-tape.sh) packages the MIT-licensed [`lisp/xl1200-emu/`](../lisp/xl1200-emu/) emulator support system together with curated community Genera 8.3 patches (cloned at pinned commits into git-ignored `patches/external/`) into an authentic 4-system Genera Distribution `.TAPE`, an optional 8,192-byte SIMH `.tap` image, and an optional standalone or injected FEPFS disk image.
+
+### 6.1 Included SCT Systems
+
+| System | Contents | Installed by Default |
+| :--- | :--- | :---: |
+| **`XL1200-EMU`** | MIT-licensed `IVPV` paravirtualized idle-yield driver (`#x10000000`), Univision probe, warm-boot init, and `Show Emulator Status` / `Set Emulator Idle Yield` commands (`SYS:XL1200-EMU;`). | Yes (also standalone via `--emu-only`) |
+| **`XL1200-PATCHES`** | `LOADER.LISP`, Tier 1 fixes (`y2k-fix`, `comm-chip-hung-fix`, `fepfs-patch`, `copy-world-patch`, `newer-ftp-patch`, `pw-disable-patch`), safe Tier 2 patches (`show-file-with-line-numbers`, `tape-simulation`, `tape-spec-patch`, SCT-wrapped `y2k-parser`), and reference examples under `SYS:XL1200-PATCHES;EXAMPLES;`. | Yes |
+| **`XL1200-XLIB-PATCHES`** | Optional X11/CLX patches (`xlib-patch`, `set-x-kb-map`). | Opt-in (`:xlib t`) |
+| **`XL1200-BIG-LMFS-PATCH`** | Optional large-LMFS patch (`big-lmfs-file-patch`). | Opt-in (`:big-lmfs t`) |
+
+### 6.2 Building the Distribution Media
+
+```bash
+# Build ivory-fep-convert first (if not already built)
+nix develop --command make -C emu build/ivory-fep-convert
+
+# 1. Full 4-system tape + standalone 4 MiB FEP8: sidecar disk + SIMH .tap
+./scripts/build-xl1200-patch-tape.sh \
+  --create-fep-disk patches/build/patches-fep.raw \
+  --simh-tap patches/build/patches.tap
+
+# 2. Offline rebuild when patches/external/ is already cloned
+./scripts/build-xl1200-patch-tape.sh --no-fetch \
+  --inject-disk emu/disks/xl1200-sys.raw
+
+# 3. Standalone MIT-only tape (XL1200-EMU only; no external repositories required)
+./scripts/build-xl1200-patch-tape.sh --emu-only \
+  --create-fep-disk patches/build/emu-fep.raw
+```
+
+`--out-dir` defaults to `patches/build/` and writes `PATCHES.TAPE` and `INSTPTCH.LISP` (plus `LOADER.LISP` for full builds). Passing `--create-fep-disk` (with optional `--fep-size-mb <N>`, default `4`) or `--inject-disk` injects `PATCHES.TAPE.1` (binary) and `INSTPTCH.LISP.1` (`--text`) directly onto the target FEPFS filesystem.
+
+### 6.3 Installing Inside Genera 8.3
+
+#### Option A: Zero-Prompt One-Liner (FEPFS Disk)
+Boot Genera with the patches injected into `FEP7:` (or attach `patches-fep.raw` on SCSI target 1 as `FEP8:`), then evaluate in a Lisp Listener:
+
+```lisp
+;; If injected into boot disk FEP7:
+(load "FEP7:>INSTPTCH.LISP")
+
+;; Or if attached as a sidecar FEPFS disk on SCSI target 1 (FEP8:):
+(load "FEP8:>INSTPTCH.LISP")
+```
+
+`INSTPTCH.LISP` automatically detects its `FEPn:` host, opens `PATCHES.TAPE` via `dis::open-input-distribution-tape-access-path` without prompting, restores all files into `SYS:SITE;`, `SYS:XL1200-EMU;`, and `SYS:XL1200-PATCHES;` (creating missing directories and skipping already-present versions), compiles and loads `XL1200-Emu` first (immediately enabling `IVPV` idle yield), and loads Tier 1 + safe Tier 2 patches in dependency order.
+
+To enable optional systems afterward or persist the patched world:
+
+```lisp
+(xl1200-patches:install :emu nil :patches nil :xlib t)
+(xl1200-patches:install :emu nil :patches nil :big-lmfs t)
+```
+
+Then in the Genera Command Processor:
+
+```text
+Show Emulator Status
+Save World Incremental FEP7:>Inc-Patched.ilod
+```
+
+#### Option B: Native `Restore Distribution` (Disk or SIMH `.tap`)
+Because `PATCHES.TAPE` and `patches.tap` use Genera's native Release 7/8 `EMBEDDED-LENGTH-STREAM` format, you can also restore them interactively from the Command Processor:
+
+```text
+;; From a FEPFS file (enter FEP7:>PATCHES.TAPE or FEP8:>PATCHES.TAPE when prompted):
+Restore Distribution :Use Disk Yes :Menu Yes
+
+;; Or from a SIMH .tap attached via --scsi-tape 5:patches/build/patches.tap:
+Restore Distribution :Use Disk No :Menu Yes
+```
+
+Once restored, run `(load "SYS:XL1200-PATCHES;LOADER.LISP")` followed by `(xl1200-patches:install)`.
+
+### 6.4 Binary Re-Export with `Distribute Systems`
+After compiling all systems inside Genera, you can generate a Genera-authored binary+source distribution volume containing fresh `.IBIN` binaries:
+
+```lisp
+;; Writes a disk-backed distribution tape (or pass :use-disk nil for SCSI tape):
+(xl1200-patches:export-binary-distribution)
+```
+
+Or run the standard Command Processor command directly:
+
+```text
+Distribute Systems XL1200-Emu, XL1200-Patches, XL1200-Xlib-Patches, XL1200-Big-LMFS-Patch :Use Disk Yes :File Types Both
+```
 
 ---
 

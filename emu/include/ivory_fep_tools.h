@@ -105,9 +105,35 @@ IvoryStatus fep_tools_to_mister_vhd(const char *src_raw_path, const char *dst_vh
 IvoryStatus fep_tools_inject_file(const char *disk_path, const char *host_file_path,
                                   const char *fep_name, const char *fep_type, uint32_t version,
                                   char *err, size_t err_cap);
+IvoryStatus fep_tools_inject_file_ex(const char *disk_path, const char *host_file_path,
+                                     const char *fep_name, const char *fep_type, uint32_t version,
+                                     bool translate_lispm_text,
+                                     char *err, size_t err_cap);
 IvoryStatus fep_tools_extract_file(const char *disk_path, const char *fep_name,
                                    const char *fep_type_or_null, uint32_t version_or_zero,
                                    const char *out_host_path, char *err, size_t err_cap);
+IvoryStatus fep_tools_extract_file_ex(const char *disk_path, const char *fep_name,
+                                      const char *fep_type_or_null, uint32_t version_or_zero,
+                                      const char *out_host_path, bool translate_lispm_text,
+                                      char *err, size_t err_cap);
+
+/* Exact 6-byte Symbolics LispM <-> Unix text translation (si:*unix-translation-table*).
+ * Symmetric involution: 0x0A<->0x8D, 0x09<->0x89, 0x08<->0x88, 0x0C<->0x8C,
+ * 0x0D<->0x8A, 0x7F<->0x87. All other bytes pass through untouched. */
+void fep_tools_translate_lispm_text(uint8_t *buf, size_t len);
+
+/* Build an uncompressed Genera Release 7/8 Distribution .TAPE (EMBEDDED-LENGTH-STREAM VERSION 1)
+ * from a tab-separated manifest: <logical_path>\t<host_path>\t<mode>\t<system_name>
+ * where <mode> is text, bin, bin8, or bin16. */
+IvoryStatus fep_tools_create_dist_tape(const char *manifest_path, const char *out_tape_path,
+                                       const char *title_or_null,
+                                       char *err, size_t err_cap);
+
+/* Wrap a raw byte stream (such as a Genera Distribution .TAPE) into a SIMH .tap container.
+ * record_bytes == 0 defaults to 8192; valid range is 512..65536. */
+IvoryStatus fep_tools_wrap_simh_tap(const char *in_tape_path, const char *out_tap_path,
+                                    uint32_t record_bytes,
+                                    char *err, size_t err_cap);
 
 #ifdef __cplusplus
 }

@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 static void set_err(char *err, size_t err_cap, const char *fmt, ...) {
@@ -127,10 +128,28 @@ static void write_fep_str(uint8_t *dst, size_t max_bytes, const char *src) {
     memcpy(dst, src, len);
 }
 
-static uint32_t fep_universal_time(void) {
+static uint64_t fep_universal_time64(void) {
     time_t now = time(NULL);
-    uint64_t u = (now > 0) ? ((uint64_t)now + FEP_UNIVERSAL_EPOCH) : FEP_UNIVERSAL_EPOCH;
-    return (uint32_t)(u & UINT64_C(0xFFFFFFFF));
+    return (now > 0) ? ((uint64_t)now + FEP_UNIVERSAL_EPOCH) : FEP_UNIVERSAL_EPOCH;
+}
+
+static uint32_t fep_universal_time(void) {
+    return (uint32_t)(fep_universal_time64() & UINT64_C(0xFFFFFFFF));
+}
+
+static uint64_t fep_file_universal_mtime(const char *path, uint64_t fallback_ut) {
+#if defined(_WIN32)
+    struct _stat64 st;
+    if (path && _stat64(path, &st) == 0 && st.st_mtime > 0) {
+        return (uint64_t)st.st_mtime + FEP_UNIVERSAL_EPOCH;
+    }
+#else
+    struct stat st;
+    if (path && stat(path, &st) == 0 && st.st_mtime > 0) {
+        return (uint64_t)st.st_mtime + FEP_UNIVERSAL_EPOCH;
+    }
+#endif
+    return fallback_ut;
 }
 
 static bool write_block_at(FILE *fp, uint64_t dpn, const uint8_t block[FEP_PAGE_BYTES]) {
@@ -2594,9 +2613,38 @@ static bool fep_find_file_hdr_dpn(FILE *fp, uint32_t total_pages, uint32_t root_
     return found;
 }
 
+/*
+ * Exact 6-byte Symbolics LispM <-> Unix text translation (si:*unix-translation-table*,
+ * cross-checked against genera-original/sys.sct/nfs/nfs-common.lisp).
+ * Symmetric involution; every other byte (including 0x1C/0x1D/0x18/0x19/0x06) passes verbatim.
+ */
+void fep_tools_translate_lispm_text(uint8_t *buf, size_t len) {
+    if (!buf || len == 0U) {
+        return;
+    }
+    for (size_t i = 0U; i < len; i++) {
+        switch (buf[i]) {
+            case 0x0AU: buf[i] = 0x8DU; break; /* LF  <-> Return (#\Return) */
+            case 0x8DU: buf[i] = 0x0AU; break;
+            case 0x09U: buf[i] = 0x89U; break; /* TAB <-> Tab    (#\Tab) */
+            case 0x89U: buf[i] = 0x09U; break;
+            case 0x08U: buf[i] = 0x88U; break; /* BS  <-> Backspace (#\Backspace) */
+            case 0x88U: buf[i] = 0x08U; break;
+            case 0x0CU: buf[i] = 0x8CU; break; /* FF  <-> Page   (#\Page) */
+            case 0x8CU: buf[i] = 0x0CU; break;
+            case 0x0DU: buf[i] = 0x8AU; break; /* CR  <-> Line   (#\Line) */
+            case 0x8AU: buf[i] = 0x0DU; break;
+            case 0x7FU: buf[i] = 0x87U; break; /* DEL <-> Rubout (#\Rubout) */
+            case 0x87U: buf[i] = 0x7FU; break;
+            default: break;
+        }
+    }
+}
+
 static bool fep_copy_extent_bytes(FILE *disk_fp, uint32_t total_pages,
                                   uint32_t ext_w0, uint32_t ext_dpn,
-                                  FILE *out_fp, uint32_t *rem_bytes) {
+                                  FILE *out_fp, uint32_t *rem_bytes,
+                                  bool translate_lispm_text) {
     bool indirect = ((ext_w0 >> 24) & 1U) != 0U;
     uint32_t np = ext_w0 & UINT32_C(0x00FFFFFF);
     uint8_t blk[FEP_PAGE_BYTES];
@@ -2613,7 +2661,8 @@ static bool fep_copy_extent_bytes(FILE *disk_fp, uint32_t total_pages,
         for (uint32_t i = 0U; i < sub_entries && *rem_bytes > 0U; i++) {
             uint32_t sw0 = read_le32(blk + (6U + i * 2U) * 4U);
             uint32_t sdpn = read_le32(blk + (7U + i * 2U) * 4U) & UINT32_C(0x0FFFFFFF);
-            if (!fep_copy_extent_bytes(disk_fp, total_pages, sw0, sdpn, out_fp, rem_bytes)) {
+            if (!fep_copy_extent_bytes(disk_fp, total_pages, sw0, sdpn, out_fp, rem_bytes,
+                                       translate_lispm_text)) {
                 return false;
             }
         }
@@ -2626,6 +2675,9 @@ static bool fep_copy_extent_bytes(FILE *disk_fp, uint32_t total_pages,
             return false;
         }
         uint32_t chunk = (*rem_bytes < FEP_PAGE_BYTES) ? *rem_bytes : FEP_PAGE_BYTES;
+        if (translate_lispm_text) {
+            fep_tools_translate_lispm_text(blk, chunk);
+        }
         if (fwrite(blk, 1U, chunk, out_fp) != chunk) {
             return false;
         }
@@ -2634,9 +2686,10 @@ static bool fep_copy_extent_bytes(FILE *disk_fp, uint32_t total_pages,
     return true;
 }
 
-IvoryStatus fep_tools_extract_file(const char *disk_path, const char *fep_name,
-                                   const char *fep_type_or_null, uint32_t version_or_zero,
-                                   const char *out_host_path, char *err, size_t err_cap) {
+IvoryStatus fep_tools_extract_file_ex(const char *disk_path, const char *fep_name,
+                                      const char *fep_type_or_null, uint32_t version_or_zero,
+                                      const char *out_host_path, bool translate_lispm_text,
+                                      char *err, size_t err_cap) {
     clear_err(err, err_cap);
     if (!disk_path || !fep_name || !out_host_path ||
         disk_path[0] == '\0' || fep_name[0] == '\0' || out_host_path[0] == '\0') {
@@ -2697,7 +2750,7 @@ IvoryStatus fep_tools_extract_file(const char *disk_path, const char *fep_name,
     for (uint32_t i = 0U; i < nent && rem > 0U; i++) {
         uint32_t w0 = read_le32(fhdr + (51U + i * 2U) * 4U);
         uint32_t dpn = read_le32(fhdr + (52U + i * 2U) * 4U) & UINT32_C(0x0FFFFFFF);
-        if (!fep_copy_extent_bytes(fp, total_pages, w0, dpn, out, &rem)) {
+        if (!fep_copy_extent_bytes(fp, total_pages, w0, dpn, out, &rem, translate_lispm_text)) {
             set_err(err, err_cap, "failed extracting extent %u of '%s'", i, fep_name);
             fclose(out);
             fclose(fp);
@@ -2708,6 +2761,13 @@ IvoryStatus fep_tools_extract_file(const char *disk_path, const char *fep_name,
     fclose(out);
     fclose(fp);
     return IVORY_OK;
+}
+
+IvoryStatus fep_tools_extract_file(const char *disk_path, const char *fep_name,
+                                   const char *fep_type_or_null, uint32_t version_or_zero,
+                                   const char *out_host_path, char *err, size_t err_cap) {
+    return fep_tools_extract_file_ex(disk_path, fep_name, fep_type_or_null, version_or_zero,
+                                     out_host_path, false, err, err_cap);
 }
 
 static bool fep_alloc_contiguous_pages(FILE *fp, uint32_t total_pages,
@@ -2783,9 +2843,10 @@ static bool fep_alloc_contiguous_pages(FILE *fp, uint32_t total_pages,
     return false;
 }
 
-IvoryStatus fep_tools_inject_file(const char *disk_path, const char *host_file_path,
-                                  const char *fep_name, const char *fep_type, uint32_t version,
-                                  char *err, size_t err_cap) {
+IvoryStatus fep_tools_inject_file_ex(const char *disk_path, const char *host_file_path,
+                                     const char *fep_name, const char *fep_type, uint32_t version,
+                                     bool translate_lispm_text,
+                                     char *err, size_t err_cap) {
     clear_err(err, err_cap);
     if (!disk_path || !host_file_path || !fep_name || !fep_type ||
         disk_path[0] == '\0' || host_file_path[0] == '\0' ||
@@ -2832,6 +2893,9 @@ IvoryStatus fep_tools_inject_file(const char *disk_path, const char *host_file_p
             free(payload);
             fclose(in);
             return IVORY_ERR_IO;
+        }
+        if (translate_lispm_text) {
+            fep_tools_translate_lispm_text(payload, byte_len);
         }
     }
     fclose(in);
@@ -3019,6 +3083,856 @@ IvoryStatus fep_tools_inject_file(const char *disk_path, const char *host_file_p
     return IVORY_OK;
 }
 
+IvoryStatus fep_tools_inject_file(const char *disk_path, const char *host_file_path,
+                                  const char *fep_name, const char *fep_type, uint32_t version,
+                                  char *err, size_t err_cap) {
+    return fep_tools_inject_file_ex(disk_path, host_file_path, fep_name, fep_type, version,
+                                    false, err, err_cap);
+}
+
+/* =========================================================================
+ * Genera Release 7/8 Distribution .TAPE Builder & SIMH .tap Wrapper
+ *
+ * Format cross-checked against:
+ *   - genera-original/sys.sct/distribution/embedded-length-stream.lisp
+ *   - genera-original/sys.sct/distribution/tape-interface.lisp
+ *   - genera-original/sys.sct/distribution/distribution.lisp
+ *   - genera-original/sys.sct/distribution/restore-specifiers.lisp
+ *   - genera-original/sys.sct/io/file-user-util.lisp (stream-copy-8-to-16/16-to-8)
+ * ========================================================================= */
+
+#define EL_MAX_BLOK_BYTES      4096U
+#define SIMH_WRAP_DEFAULT_REC  8192U
+#define SIMH_WRAP_MIN_REC      512U
+#define SIMH_WRAP_MAX_REC      65536U
+
+typedef enum DistFileMode {
+    DIST_MODE_TEXT  = 0,
+    DIST_MODE_BIN8  = 1,
+    DIST_MODE_BIN16 = 2
+} DistFileMode;
+
+typedef struct DistManifestEntry {
+    char        *logical_path;
+    char        *host_path;
+    char        *system_name; /* Normalized uppercase SCT system symbol name (no leading ':') */
+    DistFileMode mode;
+    uint64_t     file_bytes;
+    uint64_t     mtime_ut;
+} DistManifestEntry;
+
+typedef struct DistByteBuf {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+} DistByteBuf;
+
+static void dist_buf_free(DistByteBuf *b) {
+    if (b) {
+        free(b->data);
+        b->data = NULL;
+        b->len = 0U;
+        b->cap = 0U;
+    }
+}
+
+static bool dist_buf_reserve(DistByteBuf *b, size_t extra) {
+    if (extra > SIZE_MAX - b->len) {
+        return false;
+    }
+    size_t need = b->len + extra;
+    if (need <= b->cap) {
+        return true;
+    }
+    size_t ncap = (b->cap == 0U) ? 256U : b->cap;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2U) {
+            ncap = need;
+            break;
+        }
+        ncap *= 2U;
+    }
+    uint8_t *nd = (uint8_t *)realloc(b->data, ncap);
+    if (!nd) {
+        return false;
+    }
+    b->data = nd;
+    b->cap = ncap;
+    return true;
+}
+
+static bool dist_buf_append(DistByteBuf *b, const void *src, size_t n) {
+    if (n == 0U) {
+        return true;
+    }
+    if (!dist_buf_reserve(b, n)) {
+        return false;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return true;
+}
+
+static bool dist_buf_append_cstr(DistByteBuf *b, const char *s) {
+    return s ? dist_buf_append(b, s, strlen(s)) : true;
+}
+
+static bool dist_buf_append_char(DistByteBuf *b, char c) {
+    return dist_buf_append(b, &c, 1U);
+}
+
+static bool dist_buf_append_fmt(DistByteBuf *b, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0U, fmt, ap);
+    va_end(ap);
+    if (need < 0) {
+        va_end(ap2);
+        return false;
+    }
+    size_t ulen = (size_t)need;
+    if (!dist_buf_reserve(b, ulen + 1U)) {
+        va_end(ap2);
+        return false;
+    }
+    (void)vsnprintf((char *)(b->data + b->len), ulen + 1U, fmt, ap2);
+    va_end(ap2);
+    b->len += ulen;
+    return true;
+}
+
+static bool dist_buf_append_lisp_string(DistByteBuf *b, const char *s) {
+    if (!dist_buf_append_char(b, '"')) {
+        return false;
+    }
+    if (s) {
+        for (const char *p = s; *p != '\0'; p++) {
+            if (*p == '"' || *p == '\\') {
+                if (!dist_buf_append_char(b, '\\')) {
+                    return false;
+                }
+            }
+            if (!dist_buf_append_char(b, *p)) {
+                return false;
+            }
+        }
+    }
+    return dist_buf_append_char(b, '"');
+}
+
+static bool dist_symbol_needs_bars(const char *sym) {
+    if (!sym || sym[0] == '\0') {
+        return true;
+    }
+    bool has_non_num = false;
+    for (const char *p = sym; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        bool is_upper = (c >= 'A' && c <= 'Z');
+        bool is_digit = (c >= '0' && c <= '9');
+        bool is_punct = (c == '-' || c == '_' || c == '+' || c == '*' || c == '/' ||
+                         c == '$' || c == '%' || c == '&' || c == '<' || c == '=' ||
+                         c == '>' || c == '?' || c == '!' || c == '~');
+        if (!is_upper && !is_digit && !is_punct) {
+            return true;
+        }
+        if (!is_digit && c != '+' && c != '-') {
+            has_non_num = true;
+        }
+    }
+    return !has_non_num;
+}
+
+static bool dist_buf_append_lisp_symbol(DistByteBuf *b, const char *sym) {
+    if (!dist_symbol_needs_bars(sym)) {
+        return dist_buf_append_cstr(b, sym);
+    }
+    if (!dist_buf_append_char(b, '|')) {
+        return false;
+    }
+    if (sym) {
+        for (const char *p = sym; *p != '\0'; p++) {
+            if (*p == '|' || *p == '\\') {
+                if (!dist_buf_append_char(b, '\\')) {
+                    return false;
+                }
+            }
+            if (!dist_buf_append_char(b, *p)) {
+                return false;
+            }
+        }
+    }
+    return dist_buf_append_char(b, '|');
+}
+
+static char *dist_strdup_trim(const char *s, size_t len, bool trim_spaces) {
+    size_t start = 0U;
+    size_t end = len;
+    if (trim_spaces) {
+        while (start < end && (s[start] == ' ' || s[start] == '\t')) {
+            start++;
+        }
+        while (end > start && (s[end - 1U] == ' ' || s[end - 1U] == '\t')) {
+            end--;
+        }
+    }
+    size_t out_len = end - start;
+    char *copy = (char *)malloc(out_len + 1U);
+    if (!copy) {
+        return NULL;
+    }
+    if (out_len > 0U) {
+        memcpy(copy, s + start, out_len);
+    }
+    copy[out_len] = '\0';
+    return copy;
+}
+
+static char *dist_normalize_system_name(const char *s, size_t len) {
+    char *raw = dist_strdup_trim(s, len, true);
+    if (!raw) {
+        return NULL;
+    }
+    const char *src = raw;
+    if (*src == ':') {
+        src++;
+    }
+    size_t n = strlen(src);
+    char *norm = (char *)malloc(n + 1U);
+    if (!norm) {
+        free(raw);
+        return NULL;
+    }
+    for (size_t i = 0U; i < n; i++) {
+        unsigned char c = (unsigned char)src[i];
+        norm[i] = (c == ' ') ? '-' : (char)toupper(c);
+    }
+    norm[n] = '\0';
+    free(raw);
+    return norm;
+}
+
+static void dist_manifest_free(DistManifestEntry *entries, size_t count) {
+    if (!entries) {
+        return;
+    }
+    for (size_t i = 0U; i < count; i++) {
+        free(entries[i].logical_path);
+        free(entries[i].host_path);
+        free(entries[i].system_name);
+    }
+    free(entries);
+}
+
+static bool dist_read_line(FILE *fp, DistByteBuf *line, bool *out_eof) {
+    line->len = 0U;
+    *out_eof = false;
+    int ch = 0;
+    while ((ch = fgetc(fp)) != EOF) {
+        if (ch == '\n') {
+            break;
+        }
+        if (!dist_buf_append_char(line, (char)ch)) {
+            return false;
+        }
+    }
+    if (ch == EOF && line->len == 0U) {
+        *out_eof = true;
+        return !ferror(fp);
+    }
+    if (line->len > 0U && line->data[line->len - 1U] == '\r') {
+        line->len--;
+    }
+    return dist_buf_append_char(line, '\0');
+}
+
+static IvoryStatus parse_dist_manifest(const char *manifest_path, uint64_t fallback_ut,
+                                       DistManifestEntry **out_entries, size_t *out_count,
+                                       char *err, size_t err_cap) {
+    *out_entries = NULL;
+    *out_count = 0U;
+
+    FILE *fp = fopen(manifest_path, "rb");
+    if (!fp) {
+        set_err(err, err_cap, "cannot open manifest '%s': %s", manifest_path, strerror(errno));
+        return IVORY_ERR_IO;
+    }
+
+    DistManifestEntry *entries = NULL;
+    size_t count = 0U;
+    size_t cap = 0U;
+    DistByteBuf line;
+    memset(&line, 0, sizeof(line));
+    uint64_t line_no = 0U;
+    IvoryStatus st = IVORY_OK;
+
+    for (;;) {
+        bool at_eof = false;
+        if (!dist_read_line(fp, &line, &at_eof)) {
+            set_err(err, err_cap, "failed reading manifest '%s'", manifest_path);
+            st = IVORY_ERR_IO;
+            break;
+        }
+        if (at_eof) {
+            break;
+        }
+        line_no++;
+        const char *s = (const char *)line.data;
+        const char *p = s;
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0' || *p == '#') {
+            continue;
+        }
+
+        const char *t1 = strchr(s, '\t');
+        const char *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+        const char *t3 = t2 ? strchr(t2 + 1, '\t') : NULL;
+        if (!t1 || !t2 || !t3 || strchr(t3 + 1, '\t') != NULL) {
+            set_err(err, err_cap,
+                    "manifest '%s':%" PRIu64 ": expected 4 tab-separated columns "
+                    "(<logical_path>\\t<host_path>\\t<mode>\\t<system_name>)",
+                    manifest_path, line_no);
+            st = IVORY_ERR_INVALID_ARG;
+            break;
+        }
+
+        char *logical_path = dist_strdup_trim(s, (size_t)(t1 - s), true);
+        char *host_path = dist_strdup_trim(t1 + 1, (size_t)(t2 - (t1 + 1)), false);
+        char *mode_str = dist_strdup_trim(t2 + 1, (size_t)(t3 - (t2 + 1)), true);
+        char *system_name = dist_normalize_system_name(t3 + 1, strlen(t3 + 1));
+
+        if (!logical_path || !host_path || !mode_str || !system_name) {
+            free(logical_path);
+            free(host_path);
+            free(mode_str);
+            free(system_name);
+            set_err(err, err_cap, "out of memory parsing manifest '%s'", manifest_path);
+            st = IVORY_ERR_OOM;
+            break;
+        }
+
+        DistFileMode mode = DIST_MODE_TEXT;
+        bool mode_ok = true;
+        if (ascii_strcasecmp(mode_str, "text") == 0) {
+            mode = DIST_MODE_TEXT;
+        } else if (ascii_strcasecmp(mode_str, "bin") == 0 ||
+                   ascii_strcasecmp(mode_str, "bin8") == 0) {
+            mode = DIST_MODE_BIN8;
+        } else if (ascii_strcasecmp(mode_str, "bin16") == 0) {
+            mode = DIST_MODE_BIN16;
+        } else {
+            mode_ok = false;
+        }
+        free(mode_str);
+
+        if (logical_path[0] == '\0' || host_path[0] == '\0' || system_name[0] == '\0' || !mode_ok) {
+            set_err(err, err_cap,
+                    "manifest '%s':%" PRIu64 ": invalid column value (mode must be text|bin|bin8|bin16)",
+                    manifest_path, line_no);
+            free(logical_path);
+            free(host_path);
+            free(system_name);
+            st = IVORY_ERR_INVALID_ARG;
+            break;
+        }
+
+        /* Probe host file upfront for exact size & mtime */
+        FILE *hfp = fopen(host_path, "rb");
+        if (!hfp) {
+            set_err(err, err_cap, "manifest '%s':%" PRIu64 ": cannot open host file '%s': %s",
+                    manifest_path, line_no, host_path, strerror(errno));
+            free(logical_path);
+            free(host_path);
+            free(system_name);
+            st = IVORY_ERR_IO;
+            break;
+        }
+        if (emu_fseek64(hfp, 0U, SEEK_END) != 0) {
+            set_err(err, err_cap, "manifest '%s':%" PRIu64 ": cannot seek host file '%s'",
+                    manifest_path, line_no, host_path);
+            fclose(hfp);
+            free(logical_path);
+            free(host_path);
+            free(system_name);
+            st = IVORY_ERR_IO;
+            break;
+        }
+        int64_t hsz = emu_ftell64(hfp);
+        fclose(hfp);
+        if (hsz < 0) {
+            set_err(err, err_cap, "manifest '%s':%" PRIu64 ": cannot determine size of '%s'",
+                    manifest_path, line_no, host_path);
+            free(logical_path);
+            free(host_path);
+            free(system_name);
+            st = IVORY_ERR_IO;
+            break;
+        }
+        uint64_t file_bytes = (uint64_t)hsz;
+        if (mode == DIST_MODE_BIN16 && (file_bytes % 2U) != 0U) {
+            set_err(err, err_cap,
+                    "manifest '%s':%" PRIu64 ": bin16 file '%s' has odd byte size (%" PRIu64 ")",
+                    manifest_path, line_no, host_path, file_bytes);
+            free(logical_path);
+            free(host_path);
+            free(system_name);
+            st = IVORY_ERR_BAD_FORMAT;
+            break;
+        }
+
+        if (count >= cap) {
+            size_t ncap = (cap == 0U) ? 32U : (cap * 2U);
+            DistManifestEntry *ne =
+                (DistManifestEntry *)realloc(entries, ncap * sizeof(DistManifestEntry));
+            if (!ne) {
+                free(logical_path);
+                free(host_path);
+                free(system_name);
+                set_err(err, err_cap, "out of memory growing manifest table");
+                st = IVORY_ERR_OOM;
+                break;
+            }
+            entries = ne;
+            cap = ncap;
+        }
+        entries[count].logical_path = logical_path;
+        entries[count].host_path = host_path;
+        entries[count].system_name = system_name;
+        entries[count].mode = mode;
+        entries[count].file_bytes = file_bytes;
+        entries[count].mtime_ut = fep_file_universal_mtime(host_path, fallback_ut);
+        count++;
+    }
+
+    dist_buf_free(&line);
+    fclose(fp);
+
+    if (st != IVORY_OK) {
+        dist_manifest_free(entries, count);
+        return st;
+    }
+    if (count == 0U) {
+        dist_manifest_free(entries, count);
+        set_err(err, err_cap, "manifest '%s' contains no file entries", manifest_path);
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    *out_entries = entries;
+    *out_count = count;
+    return IVORY_OK;
+}
+
+static bool el_write_file_header(FILE *out, const char *prefix, const char *name) {
+    const uint8_t cr = 0x8DU;
+    if (fwrite("FILE ", 1U, 5U, out) != 5U) {
+        return false;
+    }
+    if (prefix && prefix[0] != '\0') {
+        size_t plen = strlen(prefix);
+        if (fwrite(prefix, 1U, plen, out) != plen) {
+            return false;
+        }
+    }
+    if (name && name[0] != '\0') {
+        size_t nlen = strlen(name);
+        if (fwrite(name, 1U, nlen, out) != nlen) {
+            return false;
+        }
+    }
+    return fwrite(&cr, 1U, 1U, out) == 1U;
+}
+
+static bool el_write_blok(FILE *out, const uint8_t *data, size_t len) {
+    size_t off = 0U;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > EL_MAX_BLOK_BYTES) {
+            chunk = EL_MAX_BLOK_BYTES;
+        }
+        char hdr[17];
+        int n = snprintf(hdr, sizeof(hdr), "BLOK%012" PRIu32, (uint32_t)chunk);
+        if (n != 16) {
+            return false;
+        }
+        if (fwrite(hdr, 1U, 16U, out) != 16U ||
+            fwrite(data + off, 1U, chunk, out) != chunk) {
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+static bool el_write_eof(FILE *out) {
+    return fwrite("EOF ", 1U, 4U, out) == 4U;
+}
+
+static bool el_write_eov(FILE *out) {
+    return fwrite("EOV ", 1U, 4U, out) == 4U;
+}
+
+IvoryStatus fep_tools_create_dist_tape(const char *manifest_path, const char *out_tape_path,
+                                       const char *title_or_null,
+                                       char *err, size_t err_cap) {
+    clear_err(err, err_cap);
+    if (!manifest_path || manifest_path[0] == '\0' ||
+        !out_tape_path || out_tape_path[0] == '\0') {
+        set_err(err, err_cap, "invalid --create-dist-tape arguments");
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    uint64_t dump_ut = fep_universal_time64();
+    DistManifestEntry *entries = NULL;
+    size_t count = 0U;
+    IvoryStatus st = parse_dist_manifest(manifest_path, dump_ut, &entries, &count, err, err_cap);
+    if (st != IVORY_OK) {
+        return st;
+    }
+
+    const char *title = (title_or_null && title_or_null[0] != '\0')
+                            ? title_or_null
+                            : "Distribution tape";
+
+    /* Collect unique systems in manifest appearance order */
+    const char **unique_sys = (const char **)malloc(count * sizeof(const char *));
+    if (!unique_sys) {
+        dist_manifest_free(entries, count);
+        set_err(err, err_cap, "out of memory allocating system list");
+        return IVORY_ERR_OOM;
+    }
+    size_t num_sys = 0U;
+    for (size_t i = 0U; i < count; i++) {
+        bool seen = false;
+        for (size_t j = 0U; j < num_sys; j++) {
+            if (strcmp(unique_sys[j], entries[i].system_name) == 0) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            unique_sys[num_sys++] = entries[i].system_name;
+        }
+    }
+
+    /* Build 3-element directory s-expression matching make-directory-string-for-tape
+     * (distribution.lisp:573-610) and restore-specifiers.lisp:51-76,130-199. */
+    DistByteBuf dir_buf;
+    memset(&dir_buf, 0, sizeof(dir_buf));
+    bool dir_ok =
+        dist_buf_append_cstr(&dir_buf,
+            ";;; -*- Mode: LISP; Base: 10; Syntax: Zetalisp -*-\n\n"
+            ";;; Distribution tape generated by ivory-fep-convert\n"
+            "(\n"
+            " ;;; Files on this tape:\n\n"
+            " (");
+    for (size_t i = 0U; dir_ok && i < count; i++) {
+        if (i > 0U) {
+            dir_ok = dist_buf_append_cstr(&dir_buf, "\n  ");
+        }
+        if (dir_ok) {
+            dir_ok = dist_buf_append_lisp_string(&dir_buf, entries[i].logical_path);
+        }
+    }
+    if (dir_ok) {
+        dir_ok = dist_buf_append_cstr(&dir_buf,
+            ")\n\n"
+            " ;;; Systems and their journal-directories on this tape:\n\n"
+            " (");
+    }
+    for (size_t i = 0U; dir_ok && i < num_sys; i++) {
+        if (i > 0U) {
+            dir_ok = dist_buf_append_cstr(&dir_buf, "\n  ");
+        }
+        if (dir_ok) {
+            dir_ok = dist_buf_append_char(&dir_buf, '(') &&
+                     dist_buf_append_lisp_symbol(&dir_buf, unique_sys[i]) &&
+                     dist_buf_append_cstr(&dir_buf, " NIL NIL)");
+        }
+    }
+    if (dir_ok) {
+        dir_ok = dist_buf_append_cstr(&dir_buf,
+            ")\n\n"
+            " ;;; Files on this tape, with parent system for each:\n\n"
+            " (");
+    }
+    for (size_t i = 0U; dir_ok && i < count; i++) {
+        if (i > 0U) {
+            dir_ok = dist_buf_append_cstr(&dir_buf, "\n  ");
+        }
+        if (dir_ok) {
+            dir_ok = dist_buf_append_char(&dir_buf, '(') &&
+                     dist_buf_append_lisp_string(&dir_buf, entries[i].logical_path) &&
+                     dist_buf_append_cstr(&dir_buf, " :") &&
+                     dist_buf_append_lisp_symbol(&dir_buf, entries[i].system_name) &&
+                     dist_buf_append_char(&dir_buf, ')');
+        }
+    }
+    if (dir_ok) {
+        dir_ok = dist_buf_append_cstr(&dir_buf, "))");
+    }
+    free(unique_sys);
+    if (!dir_ok) {
+        dist_buf_free(&dir_buf);
+        dist_manifest_free(entries, count);
+        set_err(err, err_cap, "out of memory building tape directory");
+        return IVORY_ERR_OOM;
+    }
+
+    FILE *out = fopen(out_tape_path, "wb");
+    if (!out) {
+        set_err(err, err_cap, "cannot create tape '%s': %s", out_tape_path, strerror(errno));
+        dist_buf_free(&dir_buf);
+        dist_manifest_free(entries, count);
+        return IVORY_ERR_IO;
+    }
+
+    /* 1. Embedded-length stream v1 sentinel */
+    static const uint8_t sentinel[] =
+        "EMBEDDED-LENGTH-STREAM VERSION 1\x8d" "END\x8d";
+    if (fwrite(sentinel, 1U, sizeof(sentinel) - 1U, out) != sizeof(sentinel) - 1U) {
+        set_err(err, err_cap, "failed writing sentinel to '%s': %s", out_tape_path, strerror(errno));
+        goto fail_io;
+    }
+
+    /* 2. Directory file: FILE Files on this tape\x8d */
+    fep_tools_translate_lispm_text(dir_buf.data, dir_buf.len);
+    if (!el_write_file_header(out, NULL, "Files on this tape") ||
+        !el_write_blok(out, dir_buf.data, dir_buf.len) ||
+        !el_write_eof(out)) {
+        set_err(err, err_cap, "failed writing directory to '%s': %s", out_tape_path, strerror(errno));
+        goto fail_io;
+    }
+    dist_buf_free(&dir_buf);
+
+    /* 3. Per-file ATTRIBUTES-File + File pairs */
+    DistByteBuf attr_buf;
+    memset(&attr_buf, 0, sizeof(attr_buf));
+    uint8_t chunk_buf[EL_MAX_BLOK_BYTES];
+
+    for (size_t i = 0U; i < count; i++) {
+        const DistManifestEntry *e = &entries[i];
+        const char *elem_type = "CHARACTER";
+        uint64_t len_in_bytes = e->file_bytes;
+        if (e->mode == DIST_MODE_BIN8) {
+            elem_type = "(LISP:UNSIGNED-BYTE 8)";
+            len_in_bytes = e->file_bytes;
+        } else if (e->mode == DIST_MODE_BIN16) {
+            elem_type = "(LISP:UNSIGNED-BYTE 16)";
+            len_in_bytes = e->file_bytes / 2U;
+        }
+
+        attr_buf.len = 0U;
+        bool aok =
+            dist_buf_append_fmt(&attr_buf,
+                "\n#S(DIS:FILE-ATTRIBUTE-INFO-V-1 "
+                ":OVERHEAD-ATTRIBUTES (:USER-ID \"ivory-fep-convert\" :DUMP-TIME %" PRIu64 ") "
+                ":FILE-WRITER-ATTRIBUTES (:REEL-TITLE ",
+                dump_ut) &&
+            dist_buf_append_lisp_string(&attr_buf, title) &&
+            dist_buf_append_cstr(&attr_buf, " :ORIGINAL-PATHNAME #P") &&
+            dist_buf_append_lisp_string(&attr_buf, e->logical_path) &&
+            dist_buf_append_fmt(&attr_buf,
+                ") :FILE-SYSTEM-ATTRIBUTES (:ELEMENT-TYPE %s "
+                ":CREATION-DATE %" PRIu64 " :AUTHOR \"ivory-fep-convert\" "
+                ":LENGTH-IN-BYTES %" PRIu64 ")) ",
+                elem_type, e->mtime_ut, len_in_bytes);
+        if (!aok) {
+            dist_buf_free(&attr_buf);
+            set_err(err, err_cap, "out of memory building attributes for '%s'", e->logical_path);
+            fclose(out);
+            dist_manifest_free(entries, count);
+            return IVORY_ERR_OOM;
+        }
+
+        fep_tools_translate_lispm_text(attr_buf.data, attr_buf.len);
+        if (!el_write_file_header(out, "ATTRIBUTES-File ", e->logical_path) ||
+            !el_write_blok(out, attr_buf.data, attr_buf.len) ||
+            !el_write_eof(out)) {
+            dist_buf_free(&attr_buf);
+            set_err(err, err_cap, "failed writing attributes for '%s': %s",
+                    e->logical_path, strerror(errno));
+            goto fail_io;
+        }
+
+        if (!el_write_file_header(out, "File ", e->logical_path)) {
+            dist_buf_free(&attr_buf);
+            set_err(err, err_cap, "failed writing file header for '%s': %s",
+                    e->logical_path, strerror(errno));
+            goto fail_io;
+        }
+
+        FILE *in = fopen(e->host_path, "rb");
+        if (!in) {
+            dist_buf_free(&attr_buf);
+            set_err(err, err_cap, "cannot open host file '%s': %s", e->host_path, strerror(errno));
+            goto fail_io;
+        }
+        uint64_t copied = 0U;
+        for (;;) {
+            size_t got = fread(chunk_buf, 1U, sizeof(chunk_buf), in);
+            if (got == 0U) {
+                if (ferror(in)) {
+                    fclose(in);
+                    dist_buf_free(&attr_buf);
+                    set_err(err, err_cap, "failed reading host file '%s'", e->host_path);
+                    goto fail_io;
+                }
+                break;
+            }
+            if (e->mode == DIST_MODE_TEXT) {
+                fep_tools_translate_lispm_text(chunk_buf, got);
+            }
+            if (!el_write_blok(out, chunk_buf, got)) {
+                fclose(in);
+                dist_buf_free(&attr_buf);
+                set_err(err, err_cap, "failed writing payload for '%s': %s",
+                        e->logical_path, strerror(errno));
+                goto fail_io;
+            }
+            copied += (uint64_t)got;
+        }
+        fclose(in);
+        if (copied != e->file_bytes) {
+            dist_buf_free(&attr_buf);
+            set_err(err, err_cap,
+                    "host file '%s' changed size during tape creation (expected %" PRIu64 ", read %" PRIu64 ")",
+                    e->host_path, e->file_bytes, copied);
+            goto fail_io;
+        }
+        if (!el_write_eof(out)) {
+            dist_buf_free(&attr_buf);
+            set_err(err, err_cap, "failed writing EOF for '%s': %s",
+                    e->logical_path, strerror(errno));
+            goto fail_io;
+        }
+    }
+    dist_buf_free(&attr_buf);
+
+    /* 4. End of volume (directly after final EOF -> "EOF EOV ") */
+    if (!el_write_eov(out)) {
+        set_err(err, err_cap, "failed writing EOV to '%s': %s", out_tape_path, strerror(errno));
+        goto fail_io;
+    }
+
+    if (fclose(out) != 0) {
+        set_err(err, err_cap, "fclose failed for '%s': %s", out_tape_path, strerror(errno));
+        dist_manifest_free(entries, count);
+        return IVORY_ERR_IO;
+    }
+
+    dist_manifest_free(entries, count);
+    return IVORY_OK;
+
+fail_io:
+    dist_buf_free(&dir_buf);
+    fclose(out);
+    dist_manifest_free(entries, count);
+    return IVORY_ERR_IO;
+}
+
+IvoryStatus fep_tools_wrap_simh_tap(const char *in_tape_path, const char *out_tap_path,
+                                    uint32_t record_bytes,
+                                    char *err, size_t err_cap) {
+    clear_err(err, err_cap);
+    if (!in_tape_path || in_tape_path[0] == '\0' ||
+        !out_tap_path || out_tap_path[0] == '\0') {
+        set_err(err, err_cap, "invalid --wrap-simh-tap arguments");
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (record_bytes == 0U) {
+        record_bytes = SIMH_WRAP_DEFAULT_REC;
+    }
+    if (record_bytes < SIMH_WRAP_MIN_REC || record_bytes > SIMH_WRAP_MAX_REC) {
+        set_err(err, err_cap,
+                "invalid SIMH record size %" PRIu32 " (expected %u..%u)",
+                record_bytes, SIMH_WRAP_MIN_REC, SIMH_WRAP_MAX_REC);
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    FILE *in = fopen(in_tape_path, "rb");
+    if (!in) {
+        set_err(err, err_cap, "cannot open input tape '%s': %s", in_tape_path, strerror(errno));
+        return IVORY_ERR_IO;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(record_bytes);
+    if (!buf) {
+        fclose(in);
+        set_err(err, err_cap, "out of memory allocating %" PRIu32 " byte SIMH record buffer",
+                record_bytes);
+        return IVORY_ERR_OOM;
+    }
+
+    FILE *out = fopen(out_tap_path, "wb");
+    if (!out) {
+        free(buf);
+        fclose(in);
+        set_err(err, err_cap, "cannot create SIMH .tap '%s': %s", out_tap_path, strerror(errno));
+        return IVORY_ERR_IO;
+    }
+
+    uint8_t len4[4];
+    const uint8_t zero_pad = 0U;
+    for (;;) {
+        size_t got = fread(buf, 1U, record_bytes, in);
+        if (got == 0U) {
+            if (ferror(in)) {
+                set_err(err, err_cap, "failed reading input tape '%s'", in_tape_path);
+                goto fail_wrap;
+            }
+            break;
+        }
+        write_le32(len4, (uint32_t)got);
+        if (fwrite(len4, 1U, 4U, out) != 4U ||
+            fwrite(buf, 1U, got, out) != got) {
+            set_err(err, err_cap, "failed writing SIMH record to '%s': %s",
+                    out_tap_path, strerror(errno));
+            goto fail_wrap;
+        }
+        if ((got & 1U) != 0U) {
+            if (fwrite(&zero_pad, 1U, 1U, out) != 1U) {
+                set_err(err, err_cap, "failed writing SIMH odd-record pad to '%s': %s",
+                        out_tap_path, strerror(errno));
+                goto fail_wrap;
+            }
+        }
+        if (fwrite(len4, 1U, 4U, out) != 4U) {
+            set_err(err, err_cap, "failed writing SIMH record trailer to '%s': %s",
+                    out_tap_path, strerror(errno));
+            goto fail_wrap;
+        }
+    }
+
+    write_le32(len4, SIMH_TAP_MARK_EOF);
+    if (fwrite(len4, 1U, 4U, out) != 4U) {
+        set_err(err, err_cap, "failed writing SIMH EOF mark to '%s': %s",
+                out_tap_path, strerror(errno));
+        goto fail_wrap;
+    }
+    write_le32(len4, SIMH_TAP_MARK_EOM);
+    if (fwrite(len4, 1U, 4U, out) != 4U) {
+        set_err(err, err_cap, "failed writing SIMH EOM mark to '%s': %s",
+                out_tap_path, strerror(errno));
+        goto fail_wrap;
+    }
+
+    free(buf);
+    fclose(in);
+    if (fclose(out) != 0) {
+        set_err(err, err_cap, "fclose failed for '%s': %s", out_tap_path, strerror(errno));
+        return IVORY_ERR_IO;
+    }
+    return IVORY_OK;
+
+fail_wrap:
+    free(buf);
+    fclose(in);
+    fclose(out);
+    return IVORY_ERR_IO;
+}
+
 #ifndef FEP_CONVERT_NO_MAIN
 static void print_usage(const char *prog) {
     fprintf(stderr,
@@ -3029,10 +3943,12 @@ static void print_usage(const char *prog) {
             "  %s --create-blank <output_blank.raw> --size-mb <N>\n"
             "  %s --create-fepfs <output_fepfs.raw> --size-mb <N>\n"
             "  %s --create-tape <output.tap>\n"
+            "  %s --create-dist-tape <manifest.tsv> <output.tape> [--title <title>]\n"
+            "  %s --wrap-simh-tap <input.tape> <output.tap> [--record-bytes <N>]\n"
             "  %s --info <image_path>\n"
-            "  %s --inject <disk.raw> <host_file> <fep_name> <fep_type> [version]\n"
-            "  %s --extract <disk.raw> <fep_name> <out_host_file> [fep_type] [version]\n",
-            prog, prog, prog, prog, prog, prog, prog, prog, prog);
+            "  %s --inject [--text] <disk.raw> <host_file> <fep_name> <fep_type> [version]\n"
+            "  %s --extract [--text] <disk.raw> <fep_name> <out_host_file> [fep_type] [version]\n",
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 static bool parse_u64_strict(const char *s, uint64_t *out) {
@@ -3060,35 +3976,138 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--info") == 0) {
         return fep_inspect_image(argv[2]);
     }
-    if ((argc == 6 || argc == 7) && strcmp(argv[1], "--inject") == 0) {
-        uint64_t ver = 1U;
-        if (argc == 7 && !parse_u64_strict(argv[6], &ver)) {
-            fprintf(stderr, "error: invalid version '%s'\n", argv[6]);
+    if (argc >= 4 && strcmp(argv[1], "--create-dist-tape") == 0) {
+        const char *pos[2] = { NULL, NULL };
+        int npos = 0;
+        const char *title = NULL;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--title") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "error: --title requires an argument\n");
+                    return 1;
+                }
+                title = argv[++i];
+            } else if (npos < 2) {
+                pos[npos++] = argv[i];
+            } else {
+                print_usage(argv[0]);
+                return 1;
+            }
+        }
+        if (npos != 2) {
+            print_usage(argv[0]);
             return 1;
         }
         char err[512];
-        if (fep_tools_inject_file(argv[2], argv[3], argv[4], argv[5], (uint32_t)ver,
-                                  err, sizeof(err)) != IVORY_OK) {
+        if (fep_tools_create_dist_tape(pos[0], pos[1], title, err, sizeof(err)) != IVORY_OK) {
             fprintf(stderr, "error: %s\n", err);
             return 1;
         }
-        printf("Injected '%s' -> %s:%s.%s.%u\n", argv[3], argv[2], argv[4], argv[5], (unsigned)ver);
+        printf("Created Genera Distribution .TAPE: %s (manifest='%s')\n", pos[1], pos[0]);
         return 0;
     }
-    if ((argc >= 5 && argc <= 7) && strcmp(argv[1], "--extract") == 0) {
-        const char *ftype = (argc >= 6) ? argv[5] : NULL;
-        uint64_t ver = 0U;
-        if (argc == 7 && !parse_u64_strict(argv[6], &ver)) {
-            fprintf(stderr, "error: invalid version '%s'\n", argv[6]);
+    if (argc >= 4 && strcmp(argv[1], "--wrap-simh-tap") == 0) {
+        const char *pos[2] = { NULL, NULL };
+        int npos = 0;
+        uint32_t rec_bytes = SIMH_WRAP_DEFAULT_REC;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--record-bytes") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "error: --record-bytes requires an argument\n");
+                    return 1;
+                }
+                uint64_t v = 0U;
+                if (!parse_u64_strict(argv[++i], &v) || v > UINT32_MAX) {
+                    fprintf(stderr, "error: invalid --record-bytes value '%s'\n", argv[i]);
+                    return 1;
+                }
+                rec_bytes = (uint32_t)v;
+            } else if (npos < 2) {
+                pos[npos++] = argv[i];
+            } else {
+                print_usage(argv[0]);
+                return 1;
+            }
+        }
+        if (npos != 2) {
+            print_usage(argv[0]);
             return 1;
         }
         char err[512];
-        if (fep_tools_extract_file(argv[2], argv[3], ftype, (uint32_t)ver, argv[4],
-                                   err, sizeof(err)) != IVORY_OK) {
+        if (fep_tools_wrap_simh_tap(pos[0], pos[1], rec_bytes, err, sizeof(err)) != IVORY_OK) {
             fprintf(stderr, "error: %s\n", err);
             return 1;
         }
-        printf("Extracted %s:%s -> '%s'\n", argv[2], argv[3], argv[4]);
+        printf("Wrapped '%s' -> SIMH .tap '%s' (record_bytes=%" PRIu32 ")\n",
+               pos[0], pos[1], rec_bytes);
+        return 0;
+    }
+    if (argc >= 6 && strcmp(argv[1], "--inject") == 0) {
+        bool translate_text = false;
+        const char *pos[5] = { NULL, NULL, NULL, NULL, NULL };
+        int npos = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--text") == 0) {
+                translate_text = true;
+            } else if (npos < 5) {
+                pos[npos++] = argv[i];
+            } else {
+                print_usage(argv[0]);
+                return 1;
+            }
+        }
+        if (npos < 4 || npos > 5) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        uint64_t ver = 1U;
+        if (npos == 5 && !parse_u64_strict(pos[4], &ver)) {
+            fprintf(stderr, "error: invalid version '%s'\n", pos[4]);
+            return 1;
+        }
+        char err[512];
+        if (fep_tools_inject_file_ex(pos[0], pos[1], pos[2], pos[3], (uint32_t)ver,
+                                     translate_text, err, sizeof(err)) != IVORY_OK) {
+            fprintf(stderr, "error: %s\n", err);
+            return 1;
+        }
+        printf("Injected '%s' -> %s:%s.%s.%u%s\n",
+               pos[1], pos[0], pos[2], pos[3], (unsigned)ver,
+               translate_text ? " [LispM text]" : "");
+        return 0;
+    }
+    if (argc >= 5 && strcmp(argv[1], "--extract") == 0) {
+        bool translate_text = false;
+        const char *pos[5] = { NULL, NULL, NULL, NULL, NULL };
+        int npos = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--text") == 0) {
+                translate_text = true;
+            } else if (npos < 5) {
+                pos[npos++] = argv[i];
+            } else {
+                print_usage(argv[0]);
+                return 1;
+            }
+        }
+        if (npos < 3 || npos > 5) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        const char *ftype = (npos >= 4) ? pos[3] : NULL;
+        uint64_t ver = 0U;
+        if (npos == 5 && !parse_u64_strict(pos[4], &ver)) {
+            fprintf(stderr, "error: invalid version '%s'\n", pos[4]);
+            return 1;
+        }
+        char err[512];
+        if (fep_tools_extract_file_ex(pos[0], pos[1], ftype, (uint32_t)ver, pos[2],
+                                      translate_text, err, sizeof(err)) != IVORY_OK) {
+            fprintf(stderr, "error: %s\n", err);
+            return 1;
+        }
+        printf("Extracted %s:%s -> '%s'%s\n",
+               pos[0], pos[1], pos[2], translate_text ? " [Unix text]" : "");
         return 0;
     }
     if (argc == 5 && strcmp(argv[1], "--create-blank") == 0 && strcmp(argv[3], "--size-mb") == 0) {
