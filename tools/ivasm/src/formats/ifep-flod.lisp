@@ -159,20 +159,32 @@
     (push-u32-le #xFFFFFFFF out)
     out))
 
-(defmethod inspect-container ((fmt ifep-flod-format) octets stream)
+(defmethod inspect-container ((fmt ifep-flod-format) &optional octets (stream *standard-output*))
   (let* ((mod (read-container fmt octets))
-         (meta (ir-module-meta mod)))
-    (format stream "Format     : :ifep-flod (IFEP overlayH v~D)~%" (getf meta :version))
-    (format stream "Total bytes: ~D~%" (length octets))
-    (format stream "Kernel UID : ~A~%" (getf meta :kernel-uid))
-    (format stream "Commands (~D):~%" (length (getf meta :commands)))
-    (dolist (cmd (getf meta :commands))
-      (format stream "  ~S -> #x~8,'0X  doc=~S~%"
-              (getf cmd :name) (getf cmd :entry) (getf cmd :doc)))
-    (format stream "Sections (~D):~%" (length (ir-module-sections mod)))
-    (dolist (sec (ir-module-sections mod))
-      (let ((n (length (ir-section-words sec))))
-        (format stream "  ~A: VMA #x~8,'0X .. #x~8,'0X (~D words)~%"
-                (ir-section-name sec) (ir-section-vma sec) (+ (ir-section-vma sec) n) n)))))
+         (meta (ir-module-meta mod))
+         (commands (getf meta :commands))
+         (sections (ir-module-sections mod))
+         (report-meta (list :format :ifep-flod
+                            :version (getf meta :version)
+                            :bytes (length octets)
+                            :kernel-uid (getf meta :kernel-uid)
+                            :commands (length commands)
+                            :sections (length sections))))
+    (flet ((emit (out)
+             (format out "Format     : :ifep-flod (IFEP overlayH v~D)~%" (getf meta :version))
+             (format out "Total bytes: ~D~%" (length octets))
+             (format out "Kernel UID : ~A~%" (getf meta :kernel-uid))
+             (format out "Commands (~D):~%" (length commands))
+             (dolist (cmd commands)
+               (format out "  ~S -> #x~8,'0X  doc=~S~%"
+                       (getf cmd :name) (getf cmd :entry) (getf cmd :doc)))
+             (format out "Sections (~D):~%" (length sections))
+             (dolist (sec sections)
+               (let ((n (length (ir-section-words sec))))
+                 (format out "  ~A: VMA #x~8,'0X .. #x~8,'0X (~D words)~%"
+                         (ir-section-name sec) (ir-section-vma sec) (+ (ir-section-vma sec) n) n)))))
+      (if stream
+          (progn (emit stream) report-meta)
+          (values (with-output-to-string (s) (emit s)) report-meta)))))
 
 (register-format (make-instance 'ifep-flod-format))

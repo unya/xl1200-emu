@@ -218,27 +218,41 @@
               (vector-push-extend (aref body-octets i) out))
             out))))))
 
-(defmethod inspect-container ((fmt ifep-fep-format) octets stream)
+(defmethod inspect-container ((fmt ifep-fep-format) &optional octets (stream *standard-output*))
   (let* ((mod (read-container fmt octets))
-         (meta (ir-module-meta mod)))
-    (format stream "Format      : :ifep-fep (1,280B tag-first 20B-chunk pages)~%")
-    (format stream "Total bytes : ~D (~D pages)~%" (length octets) (getf meta :total-pages))
-    (format stream "Build ID    : #x~8,'0X  Digest: #x~8,'0X~%"
-            (getf meta :build-id) (getf meta :digest))
-    (when (ir-module-entry mod)
-      (format stream "Entry VMA   : #x~8,'0X ((FUNCTION FEP-STARTUP) at #xF8041002)~%"
-              (ir-module-entry mod)))
-    (format stream "Extents (~D):~%" (length (ir-module-sections mod)))
-    (dolist (sec (ir-module-sections mod))
-      (let ((n (length (ir-section-words sec))))
-        (format stream "  ~A: VMA #x~8,'0X .. #x~8,'0X (~D words, ~D pages, file-page ~D)~%"
-                (ir-section-name sec)
-                (ir-section-vma sec) (+ (ir-section-vma sec) n)
-                n (floor n +fep-page-words+)
-                (getf (ir-section-meta sec) :start-page))))
-    (format stream "Inline FCA Patches (~D):~%" (length (getf meta :patches)))
-    (dolist (pt (getf meta :patches))
-      (format stream "  #x~8,'0X <- [cdr=~D dtp=0o~2,'0O data=#x~8,'0X]~%"
-              (getf pt :vma) (getf pt :cdr) (getf pt :dtp) (getf pt :data)))))
+         (meta (ir-module-meta mod))
+         (sections (ir-module-sections mod))
+         (patches (getf meta :patches))
+         (report-meta (list :format :ifep-fep
+                            :bytes (length octets)
+                            :total-pages (getf meta :total-pages)
+                            :build-id (getf meta :build-id)
+                            :digest (getf meta :digest)
+                            :entry (ir-module-entry mod)
+                            :extents (length sections)
+                            :patches (length patches))))
+    (flet ((emit (out)
+             (format out "Format      : :ifep-fep (1,280B tag-first 20B-chunk pages)~%")
+             (format out "Total bytes : ~D (~D pages)~%" (length octets) (getf meta :total-pages))
+             (format out "Build ID    : #x~8,'0X  Digest: #x~8,'0X~%"
+                     (getf meta :build-id) (getf meta :digest))
+             (when (ir-module-entry mod)
+               (format out "Entry VMA   : #x~8,'0X ((FUNCTION FEP-STARTUP) at #xF8041002)~%"
+                       (ir-module-entry mod)))
+             (format out "Extents (~D):~%" (length sections))
+             (dolist (sec sections)
+               (let ((n (length (ir-section-words sec))))
+                 (format out "  ~A: VMA #x~8,'0X .. #x~8,'0X (~D words, ~D pages, file-page ~D)~%"
+                         (ir-section-name sec)
+                         (ir-section-vma sec) (+ (ir-section-vma sec) n)
+                         n (floor n +fep-page-words+)
+                         (getf (ir-section-meta sec) :start-page))))
+             (format out "Inline FCA Patches (~D):~%" (length patches))
+             (dolist (pt patches)
+               (format out "  #x~8,'0X <- [cdr=~D dtp=0o~2,'0O data=#x~8,'0X]~%"
+                       (getf pt :vma) (getf pt :cdr) (getf pt :dtp) (getf pt :data)))))
+      (if stream
+          (progn (emit stream) report-meta)
+          (values (with-output-to-string (s) (emit s)) report-meta)))))
 
 (register-format (make-instance 'ifep-fep-format))

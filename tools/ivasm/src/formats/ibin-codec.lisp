@@ -125,6 +125,7 @@
   (version 0)
   (attributes nil)
   (commands nil)        ; list of wire AST nodes (including :version, :attrs, ..., :eof)
+  (top-level-values nil) ; parallel list of decoded semantic values for each top-level command
   (trailing-bytes nil)  ; optional bytes after BIN-OP-EOF
   (table nil)           ; vector of resolved semantic values
   (functions nil))      ; ordered list of ibin-compiled-fn
@@ -213,6 +214,36 @@
            (string= (ibin-sym-name val) "NIL")
            (not (equal (ibin-sym-pkg val) ""))
            (not (eq (ibin-sym-pkg val) :uninterned)))))
+
+(defun ibin-sym-name-equal-p (val expected)
+  "True if VAL is an IBIN-SYM or CL symbol whose name equals EXPECTED (case-insensitive)."
+  (cond
+    ((ibin-sym-p val) (string-equal (ibin-sym-name val) expected))
+    ((symbolp val) (string-equal (symbol-name val) expected))
+    (t nil)))
+
+(defun ibin-format-display-string-literal (str)
+  "Format display string STR as a readable quoted string without doubling \\xHH escapes."
+  (with-output-to-string (out)
+    (write-char #\" out)
+    (let ((len (length str)))
+      (dotimes (i len)
+        (let ((ch (char str i)))
+          (cond
+            ((char= ch #\")
+             (write-string "\\\"" out))
+            ((and (char= ch #\\)
+                  (<= (+ i 4) len)
+                  (char= (char str (1+ i)) #\x)
+                  (digit-char-p (char str (+ i 2)) 16)
+                  (digit-char-p (char str (+ i 3)) 16))
+             ;; Preserve existing \xHH Zetalisp non-ASCII escape cleanly without doubling backslash
+             (write-char #\\ out))
+            ((char= ch #\\)
+             (write-string "\\\\" out))
+            (t
+             (write-char ch out))))))
+    (write-char #\" out)))
 
 (defun car-if-consp (x)
   (if (consp x) (car x) x))
@@ -489,6 +520,7 @@ Returns (values ast-elements-list sem-list first-slot)."
                                        :relative rel
                                        :extra-bits ebits
                                        :expr expr-ast
+                                       :sem-val expr-val
                                        :note (ibin-format-sem-val expr-val)))))))
               (pop (ibin-stream-reader-fn-stack r)))
             (values (list :compiled-fn sec-name) fn-rec)))))))
@@ -982,12 +1014,14 @@ Returns (values wire-ast semantic-value)."
       (unless (= hdr +bin-op-format-version+)
         (error "Invalid .ibin header #x~4,'0X (expected #xF013 BIN-OP-FORMAT-VERSION)" hdr)))
     (let ((r (make-ibin-stream-reader :octets octets :pos 0 :len len))
-          (commands nil))
+          (commands nil)
+          (top-vals nil))
       (loop
         (when (ibin-r-eof-p r)
           (error "Unexpected EOF in .ibin stream before BIN-OP-EOF (#xF011)"))
         (multiple-value-bind (ast val) (ibin-r-next r)
           (push ast commands)
+          (push val top-vals)
           (when (eq val :eof)
             (return))))
       (let ((trailing (when (< (ibin-stream-reader-pos r) len)
@@ -997,6 +1031,7 @@ Returns (values wire-ast semantic-value)."
          :version (ibin-stream-reader-version r)
          :attributes (ibin-stream-reader-attributes r)
          :commands (nreverse commands)
+         :top-level-values (nreverse top-vals)
          :trailing-bytes trailing
          :table (ibin-stream-reader-table r)
          :functions (nreverse (ibin-stream-reader-functions r)))))))

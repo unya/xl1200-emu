@@ -42,6 +42,7 @@
            #:read-container
            #:write-container
            #:inspect-container
+           #:detect-format-from-octets
            ;; IR structures
            #:ir-module
            #:make-ir-module
@@ -75,7 +76,25 @@
            #:assemble-file
            #:disassemble-container
            #:disassemble-to-string
-           #:disassemble-file-to-string))
+           #:disassemble-file-to-string
+           #:disasm-context
+           #:make-disasm-context
+           #:disasm-context-p
+           #:disasm-context-base-vma
+           #:disasm-context-n-instructions
+           #:disasm-context-fn-name
+           #:disasm-context-arglist
+           #:disasm-context-constants
+           #:disasm-context-open-coded-constants
+           #:disasm-context-locals
+           #:disasm-context-ivars
+           #:disasm-context-lexvars
+           #:disasm-context-labels
+           #:disasm-context-annotator
+           #:disasm-context-annotate-p
+           #:disasm-context-indent
+           #:disassemble-words
+           #:format-disassembly))
 
 (defpackage #:ivasm.ivory
   (:use #:cl #:ivasm.compat #:ivasm.core)
@@ -106,7 +125,13 @@
            #:format-word-canonical
            #:encode-fullword
            #:ivory-rev4-architecture
-           #:register-ivory-macro))
+           #:register-ivory-macro
+           #:memory-cycle-name
+           #:decode-entry-word
+           #:decode-byte-spec
+           #:decode-branch-target
+           #:decode-finish-call
+           #:annotate-ivory-word))
 
 (defpackage #:ivasm.framethrower
   (:use #:cl #:ivasm.compat #:ivasm.core)
@@ -115,7 +140,9 @@
 
 (defpackage #:ivasm.formats
   (:use #:cl #:ivasm.compat #:ivasm.core #:ivasm.ivory)
-  (:export #:split-ifep-prom-octets
+  (:export #:inspect-container
+           #:detect-format-from-octets
+           #:split-ifep-prom-octets
            #:join-ifep-prom-octets
            #:compute-ifep-prom-checksum
            #:compute-ifep-fep-checksum
@@ -131,6 +158,7 @@
            #:ibin-parsed-commands
            #:ibin-parsed-table
            #:ibin-parsed-functions
+           #:ibin-parsed-top-level-values
            #:ibin-compiled-fn-sec-name
            #:ibin-compiled-fn-total-size
            #:ibin-compiled-fn-suffix-size
@@ -139,8 +167,39 @@
            #:ibin-compiled-fn-word-attrs
            #:ibin-format-sem-val
            #:ibin-format-ieee-f32
-           #:ibin-format-ieee-f64))
+           #:ibin-format-ieee-f64
+           #:ibin-fn-match-p
+           #:ibin-extract-fn-extra-info
+           #:ibin-build-disasm-context
+           #:ibin-format-lisp-form))
 
 (defpackage #:ivasm.cli
   (:use #:cl #:ivasm.compat #:ivasm.core #:ivasm.ivory #:ivasm.formats)
-  (:export #:main))
+  (:export #:main
+           #:inspect-container
+           #:detect-format-from-octets))
+
+(defpackage #:ivasm
+  (:use #:cl #:ivasm.compat #:ivasm.core #:ivasm.ivory #:ivasm.formats #:ivasm.cli)
+  (:export #:find-architecture
+           #:find-format
+           #:detect-format-from-octets
+           #:read-container
+           #:write-container
+           #:inspect-container
+           #:assemble-module
+           #:assemble-string
+           #:assemble-file
+           #:disassemble-container
+           #:disassemble-to-string
+           #:disassemble-file-to-string
+           #:disasm-context
+           #:make-disasm-context
+           #:disassemble-words
+           #:format-disassembly
+           #:unbin-container
+           #:parse-ibin-fasl
+           #:emit-ibin-fasl
+           #:split-ifep-prom-octets
+           #:join-ifep-prom-octets
+           #:main))

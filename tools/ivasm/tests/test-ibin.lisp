@@ -241,3 +241,255 @@
                    (new-total (ibin-compiled-fn-total-size (first (ibin-parsed-functions p2)))))
               (assert-equal (1+ orig-total) new-total
                             "patched compiled function total-size auto-incremented by 1"))))))))
+
+;;; =========================================================================
+;;; FASL View Modes (:forms, :disasm-only, :summary), Header Normalization,
+;;; --fn Filtering, --no-annotate, and Zetalisp Non-ASCII Symbol Handling
+;;; =========================================================================
+
+(defun split-lines-simple (str)
+  "Portable ANSI CL string line splitter."
+  (let ((len (length str))
+        (start 0)
+        (lines nil))
+    (loop
+      (let ((nl (position #\Newline str :start start)))
+        (push (subseq str start (or nl len)) lines)
+        (if nl
+            (setf start (1+ nl))
+            (return (nreverse lines)))))))
+
+(defun build-rich-synthetic-ibin ()
+  "Construct a synthetic v5 .IBIN with:
+  - File attributes, DEFVAR, DEFCONST, SETQ, EVAL-FORM (with vector, list, string, ratio,
+    and Zetalisp non-ASCII symbol bytes),
+  - Top-level BIN-OP-FDEFINE function USER:COMPUTE-PIXEL with full EXTRA-INFO
+    (ARGLIST, :VARIABLE-CREATION-ALIST, :INSTANCE-VARIABLE-INSTRUCTIONS,
+     :CONSTANTS-OPEN-CODED, LT:INLINE-FORM) + branch + LDB + FP/LP + internal reg + FDEF call,
+  - Deeply nested BIN-OP-FORM flavor method (:METHOD MY-BOARD :DRAW-RECT) at AST depth >= 3."
+  (let* ((w-entry (make-packed-word +cdr-jump+ (logior (ash #o177 10) 4) 4)) ; min=2 max=2
+         (w-body0 (make-packed-word +cdr-next+
+                                    (encode-halfword '(push (fp 2)) 1 nil)
+                                    (encode-halfword '(ldb (byte 4 5)) 1 t)))
+         (w-body1 (make-packed-word +cdr-next+
+                                    (encode-halfword '(branch-false (rel 4)) 2 nil)
+                                    (encode-halfword '(push-instance-variable (imm 3)) 2 t)))
+         (w-body2 (make-packed-word +cdr-next+
+                                    (encode-halfword '(push (imm 42)) 3 nil)
+                                    (encode-halfword '(read-internal-register :bar-0) 3 t)))
+         (w-call  (make-ivory-word +cdr-jump+ #o50 0)) ; call-compiled-even -> :fasl FDEF
+         (w-ret   (make-packed-word +cdr-next+
+                                    (encode-halfword '(finish-call-n :value 1) 5 nil)
+                                    (encode-halfword '(return-single :tos) 5 t)))
+         (w-extra (make-ivory-word +cdr-nil+ #o25 0))
+         (fn0-words (vector w-entry w-body0 w-body1 w-body2 w-call w-ret w-extra))
+         (fn0-attrs (make-hash-table :test #'eql))
+         ;; Nested flavor method words
+         (m-entry (make-packed-word +cdr-jump+ (logior (ash #o176 10) 3) 4)) ; min=1 max=2 &rest
+         (m-body  (make-packed-word +cdr-next+
+                                    (encode-halfword '(push (fp 2)) 1 nil)
+                                    (encode-halfword '(return-single :tos) 1 t)))
+         (m-extra (make-ivory-word +cdr-nil+ #o25 0))
+         (fn1-words (vector m-entry m-body m-extra))
+         (fn1-attrs (make-hash-table :test #'eql)))
+    ;; Word 4: FDEF call to LISP:+
+    (setf (gethash 4 fn0-attrs)
+          (list :kind :fasl :type-from-tag t :relative nil :extra-bits 0
+                :expr '(:fdef (:psym (:str "LISP") (:str "+")))))
+    ;; Word 6 (suffix EXTRA-INFO) for USER:COMPUTE-PIXEL
+    (setf (gethash 6 fn0-attrs)
+          (list :kind :fasl :type-from-tag nil :relative nil :extra-bits 0
+                :expr '(:list
+                        (:psym (:str "USER") (:str "COMPUTE-PIXEL"))
+                        (:list* (:sym (:str "ARGLIST"))
+                                (:list (:sym (:str "X")) (:sym (:str "Y"))))
+                        (:list* (:psym (:str "") (:str "VARIABLE-CREATION-ALIST"))
+                                (:list (:list (:imm 0) (:sym (:str "X")) (:sym (:str "Y")))))
+                        (:list* (:psym (:str "") (:str "INSTANCE-VARIABLE-INSTRUCTIONS"))
+                                (:list (:list (:sym (:str "FB-BASE")) (:imm 5))))
+                        (:list* (:psym (:str "") (:str "CONSTANTS-OPEN-CODED"))
+                                (:list (:list (:list* (:sym (:str "+PIXEL-TAG+")) (:imm 42)))))
+                        (:list* (:psym (:str "LT") (:str "INLINE-FORM"))
+                                (:list (:list (:sym (:str "+")) (:sym (:str "X")) (:sym (:str "Y"))))))))
+    ;; Word 2 (suffix EXTRA-INFO) for (:METHOD MY-BOARD :DRAW-RECT)
+    (setf (gethash 2 fn1-attrs)
+          (list :kind :fasl :type-from-tag nil :relative nil :extra-bits 0
+                :expr '(:list
+                        (:list (:psym (:str "") (:str "METHOD"))
+                               (:sym (:str "MY-BOARD"))
+                               (:psym (:str "") (:str "DRAW-RECT")))
+                        (:list* (:sym (:str "ARGLIST"))
+                                (:list (:sym (:str "RECT"))
+                                       (:sym (:str "&REST"))
+                                       (:sym (:str "OPTS")))))))
+    (let* ((sec0 (make-ir-section :name :fn-0 :vma 0 :words fn0-words :word-attrs fn0-attrs
+                                  :meta (list :total-size 9 :suffix-size 1
+                                              :total-size-ast '(:imm 9)
+                                              :suffix-size-ast '(:imm 1)
+                                              :name-storage-ast '(:list (:psym (:str "USER") (:str "COMPUTE-PIXEL"))))))
+           (sec1 (make-ir-section :name :fn-1 :vma 0 :words fn1-words :word-attrs fn1-attrs
+                                  :meta (list :total-size 5 :suffix-size 1
+                                              :total-size-ast '(:imm 5)
+                                              :suffix-size-ast '(:imm 1)
+                                              :name-storage-ast '(:list (:list (:psym (:str "") (:str "METHOD"))
+                                                                               (:sym (:str "MY-BOARD"))
+                                                                               (:psym (:str "") (:str "DRAW-RECT")))))))
+           (cmds '((:version (:imm 5))
+                   (:attrs (:list (:psym (:str "") (:str "PACKAGE"))
+                                  (:psym (:str "") (:str "USER"))))
+                   (:defvar (:sym (:str "*BOARD-WIDTH*")) (:imm 1280) (:str "width"))
+                   (:defconst (:sym (:str "+BOARD-HEIGHT+")) (:imm 1024))
+                   (:setq (:sym (:str "*BOARD-MODE*")) (:imm 7))
+                   ;; EVAL-FORM containing list, vector, string, ratio, and Zetalisp non-ASCII symbol
+                   (:form (:list (:sym (:str "REGISTER-TABLE"))
+                                 (:init-ret-array (:array (:imm 3)) (:imm 3)
+                                                  (:imm 10) (:imm 20) (:imm 30))
+                                 (:str "hello-world")
+                                 (:ratio (:imm 3) (:imm 4))
+                                 (:sym (:str (:bytes 65 #xC3 66)))))
+                   ;; Top-level BIN-OP-FDEFINE
+                   (:fdefine (:psym (:str "USER") (:str "COMPUTE-PIXEL"))
+                             (:compiled-fn :fn-0))
+                   ;; Nested BIN-OP-FORM containing a flavor method compiled function
+                   (:form (:list (:psym (:str "SI") (:str "DEFUN-METHOD"))
+                                 (:list (:psym (:str "") (:str "METHOD"))
+                                        (:sym (:str "MY-BOARD"))
+                                        (:psym (:str "") (:str "DRAW-RECT")))
+                                 (:list (:compiled-fn :fn-1))))
+                   (:eof))))
+      (emit-ibin-ast cmds (list sec0 sec1)))))
+
+(deftest test-ibin-normalized-headers-and-roundtrip
+  (let ((octets (build-rich-synthetic-ibin)))
+    ;; 1. Lossless disasm -> asm round-trip still 0-diff
+    (let* ((dis-mod (disassemble-container octets :format :ibin-fasl))
+           (dis-src (disassemble-to-string dis-mod)))
+      (multiple-value-bind (mod2 rebuilt) (assemble-string dis-src :format-override :ibin-fasl)
+        (declare (ignore mod2))
+        (assert-true (octets-equal-p octets rebuilt) "rich synthetic .ibin 0-diff round-trip")))
+    ;; 2. Normalized `; --- Disassembly of ...` header at column 0 in :raw, :forms, and :disasm-only
+    (dolist (mode '(:raw :forms :disasm-only))
+      (let* ((out (with-output-to-string (s)
+                    (unbin-container octets s :pathname "synthetic.ibin" :mode mode)))
+             (lines (split-lines-simple out))
+             (hdrs (remove-if-not (lambda (ln) (search "; --- Disassembly of " ln)) lines)))
+        (assert-equal 2 (length hdrs)
+                      (format nil "mode ~S must emit 2 disassembly headers (top-level + nested)" mode))
+        (dolist (h hdrs)
+          (assert-true (and (>= (length h) 21)
+                            (string= "; --- Disassembly of " (subseq h 0 21)))
+                       (format nil "mode ~S header must start at column 0, got ~S" mode h)))))))
+
+(deftest test-ibin-forms-view-mode
+  (let* ((octets (build-rich-synthetic-ibin))
+         (out (with-output-to-string (s)
+                (unbin-container octets s :pathname "synthetic.ibin" :mode :forms))))
+    ;; Compact Lisp forms reconstructed
+    (assert-true (search "(defvar *BOARD-WIDTH*" out) "--forms reconstructs defvar")
+    (assert-true (search "1280" out) "--forms defvar value")
+    (assert-true (search "(defconst +BOARD-HEIGHT+" out) "--forms reconstructs defconst")
+    (assert-true (search "1024" out) "--forms defconst value")
+    (assert-true (search "(setq *BOARD-MODE*" out) "--forms reconstructs setq")
+    (assert-true (search "(REGISTER-TABLE" out) "--forms reconstructs eval-form list")
+    (assert-true (search "#(10 20 30)" out) "--forms reconstructs compact vector")
+    (assert-true (search "\"hello-world\"" out) "--forms reconstructs string")
+    (assert-true (search "3/4" out) "--forms reconstructs ratio")
+    (assert-true (search "A\\xC3B" out) "--forms renders Zetalisp non-ASCII symbol cleanly")
+    (assert-true (search "(fdefine USER:COMPUTE-PIXEL" out) "--forms reconstructs fdefine")
+    (assert-true (search "SI:DEFUN-METHOD" out) "--forms reconstructs nested eval-form")
+    ;; No raw BIN-OP-* spam
+    (assert-true (null (search "BIN-OP-INITIALIZE-LIST" out)) "--forms omits BIN-OP-INITIALIZE-LIST")
+    (assert-true (null (search "BIN-OP-SYMBOL" out)) "--forms omits BIN-OP-SYMBOL")
+    (assert-true (null (search "BIN-OP-STRING-IMMEDIATE" out)) "--forms omits BIN-OP-STRING-IMMEDIATE")
+    ;; Annotated disassembly present by default
+    (assert-true (search "fp|2=X" out) "--forms annotates FP locals")
+    (assert-true (search "(byte 4 5) <8:5>" out) "--forms annotates LDB byte-spec")
+    ;; --no-annotate cleanly suppresses inline annotations in --forms
+    (let ((no-ann (with-output-to-string (s)
+                    (unbin-container octets s :pathname "synthetic.ibin" :mode :forms :annotate nil))))
+      (assert-true (search "(fdefine USER:COMPUTE-PIXEL" no-ann) "--forms --no-annotate keeps forms")
+      (assert-true (null (search "fp|2=X" no-ann)) "--forms --no-annotate omits local notes")
+      (assert-true (null (search "(byte 4 5) <8:5>" no-ann)) "--forms --no-annotate omits byte-spec notes"))))
+
+(deftest test-ibin-disasm-only-and-no-annotate
+  (let* ((octets (build-rich-synthetic-ibin))
+         (out (with-output-to-string (s)
+                (unbin-container octets s :pathname "synthetic.ibin" :mode :disasm-only)))
+         (no-ann (with-output-to-string (s)
+                   (unbin-container octets s :pathname "synthetic.ibin" :mode :disasm-only :annotate nil))))
+    ;; Emits ONLY compiled functions/methods (no raw BIN-OPs, no top-level defvar/setq)
+    (assert-true (null (search "BIN-OP-" out)) "--disasm-only omits raw BIN-OP-*")
+    (assert-true (null (search "REGISTER-TABLE" out)) "--disasm-only omits top-level eval-forms")
+    (assert-true (null (search "*BOARD-WIDTH*" out)) "--disasm-only omits defvar")
+    ;; Normalized headers + rich metadata + annotations
+    (assert-true (search "; --- Disassembly of USER:COMPUTE-PIXEL" out) "top-level fn header")
+    (assert-true (search "; --- Disassembly of (:METHOD MY-BOARD :DRAW-RECT)" out) "flavor method header")
+    (assert-true (search ";   entry     : min=2 max=2" out) "decoded entry header")
+    (assert-true (search ";   entry     : min=1 max=2 &rest" out) "decoded &rest entry header")
+    (assert-true (search ";   arglist   : (X Y)" out) "fn0 arglist")
+    (assert-true (search ";   arglist   : (RECT &REST OPTS)" out) "method arglist")
+    (assert-true (search ";   ivars     : FB-BASE" out) "ivars metadata")
+    (assert-true (search ";   constants : +PIXEL-TAG+=42" out) "open-coded constants metadata")
+    (assert-true (search ";   inline    : (+ X Y)" out) "inline form metadata")
+    ;; Inline instruction annotations
+    (assert-true (search "fp|2=X" out) "inline FP local annotation")
+    (assert-true (search "(byte 4 5) <8:5>" out) "inline LDB byte-spec annotation")
+    (assert-true (search "-> @+0x04:E" out) "inline branch target annotation")
+    (assert-true (search "ivar=FB-BASE" out) "inline ivar annotation")
+    (assert-true (search "const=+PIXEL-TAG+" out) "inline open-coded constant annotation")
+    (assert-true (search "reg=BAR-0" out) "inline internal register annotation")
+    (assert-true (search "CALL LISP:+" out) "inline FDEF call target annotation")
+    (assert-true (search "call(:value, 1 arg)" out) "inline finish-call annotation")
+    ;; --no-annotate omits all inline annotations cleanly
+    (assert-true (search "; --- Disassembly of USER:COMPUTE-PIXEL" no-ann) "--no-annotate keeps headers")
+    (assert-true (null (search "fp|2=X" no-ann)) "--no-annotate omits FP local")
+    (assert-true (null (search "(byte 4 5) <8:5>" no-ann)) "--no-annotate omits byte-spec")
+    (assert-true (null (search "-> @+0x04:E" no-ann)) "--no-annotate omits branch target")
+    (assert-true (null (search "ivar=FB-BASE" no-ann)) "--no-annotate omits ivar")
+    (assert-true (null (search "const=+PIXEL-TAG+" no-ann)) "--no-annotate omits open-coded const")
+    (assert-true (null (search "reg=BAR-0" no-ann)) "--no-annotate omits internal reg")))
+
+(deftest test-ibin-summary-and-fn-filtering
+  ;; 1. Direct ibin-fn-match-p unit tests (case-insensitive substring, * wildcard, repeatable list)
+  (assert-true (ibin-fn-match-p nil "ANYTHING") "nil filter matches all")
+  (assert-true (ibin-fn-match-p "pixel" "USER:COMPUTE-PIXEL") "case-insensitive substring")
+  (assert-true (not (ibin-fn-match-p "missing" "USER:COMPUTE-PIXEL")) "substring miss")
+  (assert-true (ibin-fn-match-p "*draw*rect*" "(:METHOD MY-BOARD :DRAW-RECT)") "multi-* wildcard")
+  (assert-true (ibin-fn-match-p "user:*pixel" "USER:COMPUTE-PIXEL") "prefix+suffix wildcard")
+  (assert-true (not (ibin-fn-match-p "foo*bar" "USER:COMPUTE-PIXEL")) "wildcard miss")
+  (assert-true (ibin-fn-match-p '("nonexistent" "*draw*") "(:METHOD MY-BOARD :DRAW-RECT)")
+               "repeatable pattern list match")
+  (assert-true (not (ibin-fn-match-p '("alpha" "beta*") "USER:COMPUTE-PIXEL"))
+               "repeatable pattern list miss")
+
+  ;; 2. --summary counts and --fn filtering across --summary, --disasm-only, and --forms
+  (let* ((octets (build-rich-synthetic-ibin))
+         (sum-all (with-output-to-string (s)
+                    (unbin-container octets s :pathname "synthetic.ibin" :mode :summary)))
+         (sum-one (with-output-to-string (s)
+                    (unbin-container octets s :pathname "synthetic.ibin" :mode :summary :fn-filter "*draw*")))
+         (dis-one (with-output-to-string (s)
+                    (unbin-container octets s :pathname "synthetic.ibin" :mode :disasm-only :fn-filter "compute")))
+         (dis-both (with-output-to-string (s)
+                     (unbin-container octets s :pathname "synthetic.ibin" :mode :disasm-only
+                                               :fn-filter '("compute" "*draw*"))))
+         (forms-one (with-output-to-string (s)
+                      (unbin-container octets s :pathname "synthetic.ibin" :mode :forms :fn-filter "*draw*"))))
+    ;; Accurate summary counts (2 functions, 6 + 2 = 8 instructions)
+    (assert-true (search "Genera Ivory FASL v5" sum-all) "summary reports FASL v5")
+    (assert-true (search "Compiled functions : 2" sum-all) "summary reports exact 2 functions")
+    (assert-true (search "Total instructions : 8 (+ 2 suffix words)" sum-all)
+                 "summary reports exact 8 instructions + 2 suffix words")
+    (assert-true (search "USER:COMPUTE-PIXEL" sum-all) "summary lists top-level fn")
+    (assert-true (search "(:METHOD MY-BOARD :DRAW-RECT)" sum-all) "summary lists nested method")
+    ;; --fn filtering in --summary
+    (assert-true (search "DRAW-RECT" sum-one) "summary --fn includes matched method")
+    (assert-true (null (search "COMPUTE-PIXEL" sum-one)) "summary --fn excludes non-matching fn")
+    ;; --fn filtering in --disasm-only (single + repeatable)
+    (assert-true (search "COMPUTE-PIXEL" dis-one) "disasm-only --fn includes matched fn")
+    (assert-true (null (search "DRAW-RECT" dis-one)) "disasm-only --fn excludes non-matching method")
+    (assert-true (and (search "COMPUTE-PIXEL" dis-both) (search "DRAW-RECT" dis-both))
+                 "disasm-only repeatable --fn includes both")
+    ;; --fn filtering in --forms
+    (assert-true (search "DRAW-RECT" forms-one) "forms --fn includes matched method")
+    (assert-true (null (search "COMPUTE-PIXEL" forms-one)) "forms --fn excludes non-matching fn")))

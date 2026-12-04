@@ -258,3 +258,24 @@
 
 (defun internal-reg-name (num)
   (gethash num *internal-reg-by-num*))
+
+(define-constant +memory-cycle-names+
+  #(:data-read
+    :data-write
+    :bind-read
+    :bind-write
+    :bind-read-no-monitor
+    :bind-write-no-monitor
+    :header-read
+    :structure-offset
+    :scavenge
+    :cdr-read
+    :gc-copy
+    :raw-read
+    :raw-translate))
+
+(defun memory-cycle-name (cycle)
+  "Return keyword name for 4-bit Ivory memory cycle number (0..12), or NIL."
+  (let ((c (logand cycle #xF)))
+    (when (< c (length +memory-cycle-names+))
+      (svref +memory-cycle-names+ c))))

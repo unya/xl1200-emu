@@ -110,3 +110,108 @@
         (assert-equal 1 (getf (ir-section-meta got-sec) :suffix-size) "IBIN auto suffix-size=1")
         (dotimes (i (length orig-words))
           (assert-equal (aref orig-words i) (aref got-words i) "IBIN instruction word match"))))))
+
+(deftest test-inspect-container-packages-and-all-formats
+  ;; 1. Verify identical symbol re-exports across ivasm.core, ivasm.formats, ivasm.cli, and ivasm
+  (assert-true (eq 'ivasm.core:inspect-container 'ivasm.formats:inspect-container)
+               "ivasm.formats:inspect-container identical to ivasm.core")
+  (assert-true (eq 'ivasm.core:inspect-container 'ivasm.cli:inspect-container)
+               "ivasm.cli:inspect-container alias identical to ivasm.core")
+  (assert-true (eq 'ivasm.core:inspect-container 'ivasm:inspect-container)
+               "ivasm:inspect-container identical to ivasm.core")
+  (assert-true (eq 'ivasm.core:detect-format-from-octets 'ivasm.formats:detect-format-from-octets)
+               "ivasm.formats:detect-format-from-octets exported")
+  (assert-true (eq 'ivasm.core:detect-format-from-octets 'ivasm.cli:detect-format-from-octets)
+               "ivasm.cli:detect-format-from-octets exported")
+
+  ;; 2. Build synthetic containers for all 5 formats (.prom, .fep, .flod, .ibin/.sync, :raw-words)
+  (let* ((prom-octets
+           (nth-value 1 (assemble-string
+                         "(module :arch :ivory-rev4 :format :ifep-prom :entry b
+                            :meta (:prom-version 330)
+                            (section :vma #xF8007162 :name :code (:label b) (halt)))")))
+         (fep-octets
+           (nth-value 1 (assemble-string
+                         "(module :arch :ivory-rev4 :format :ifep-fep
+                            :meta (:magic-data #x00410040 :build-id #x12345678 :digest #x9ABCDEF0)
+                            (section :vma #xF800C100 :name :extent-0 :meta (:start-page 1)
+                              (entry-rest-not-accepted 2 2) (halt)))")))
+         (flod-octets
+           (nth-value 1 (assemble-string
+                         "(module :arch :ivory-rev4 :format :ifep-flod
+                            :meta (:version 1 :kernel-uid \"deadbeef01234567\"
+                                   :commands ((:name \"Diag\" :doc \"Test\" :entry #xF8001100)))
+                            (section :vma #xF8001100 :name :overlay-0 (halt)))")))
+         (ibin-octets
+           (nth-value 1 (assemble-string
+                         "(module :arch :ivory-rev4 :format :ibin-fasl
+                            (section :vma 0 :name :f0 :meta (:fdefine (:sym \"USER\" \"INSPECT-ME\"))
+                              (entry-rest-not-accepted 2 2) (push (imm 1)) (return-single :tos)))")))
+         (raw-octets
+           (nth-value 1 (assemble-string
+                         "(module :arch :ivory-rev4 :format :raw-words
+                            (section :vma #xF8000000 :name :code (no-op) (halt)))"))))
+    ;; Auto-detection from octets
+    (assert-equal :ifep-prom (ivasm.formats:detect-format-from-octets prom-octets) "detect .prom")
+    (assert-equal :ifep-fep  (ivasm.formats:detect-format-from-octets fep-octets)  "detect .fep")
+    (assert-equal :ifep-flod (ivasm.formats:detect-format-from-octets flod-octets) "detect .flod")
+    (assert-equal :ibin-fasl (ivasm.formats:detect-format-from-octets ibin-octets) "detect .ibin")
+    (assert-equal :raw-words (ivasm.formats:detect-format-from-octets raw-octets)  "detect :raw-words")
+
+    ;; inspect-container on octet vectors with stream=NIL -> (values report meta-plist)
+    (multiple-value-bind (rep meta) (ivasm.formats:inspect-container prom-octets nil)
+      (assert-true (search "ifep-prom" (string-downcase rep)) "prom report text")
+      (assert-equal :ifep-prom (getf meta :format) "prom meta :format"))
+    (multiple-value-bind (rep meta) (ivasm.formats:inspect-container fep-octets nil)
+      (assert-true (search "ifep-fep" (string-downcase rep)) "fep report text")
+      (assert-equal :ifep-fep (getf meta :format) "fep meta :format"))
+    (multiple-value-bind (rep meta) (ivasm.formats:inspect-container flod-octets nil)
+      (assert-true (search "ifep-flod" (string-downcase rep)) "flod report text")
+      (assert-equal :ifep-flod (getf meta :format) "flod meta :format"))
+    (multiple-value-bind (rep meta) (ivasm.formats:inspect-container ibin-octets nil)
+      (assert-true (search "INSPECT-ME" rep) "ibin report includes function name")
+      (assert-true (search "Total instructions" rep) "ibin report includes instruction total")
+      (assert-equal :ibin-fasl (getf meta :format) "ibin meta :format")
+      (assert-equal 5 (getf meta :version) "ibin meta :version")
+      (assert-equal 1 (getf meta :functions) "ibin meta :functions")
+      (assert-equal 2 (getf meta :instructions) "ibin meta :instructions"))
+    (multiple-value-bind (rep meta) (ivasm.formats:inspect-container raw-octets nil)
+      (assert-true (search "raw-words" (string-downcase rep)) "raw-words report text")
+      (assert-equal :raw-words (getf meta :format) "raw-words meta :format"))
+
+    ;; Legacy 3-arg call compatibility & format-keyword dispatch & ivasm.cli alias
+    (let ((legacy (with-output-to-string (s)
+                    (ivasm.formats:inspect-container (find-format :ibin-fasl) ibin-octets s))))
+      (assert-true (search "INSPECT-ME" legacy) "legacy 3-arg inspect-container works"))
+    (multiple-value-bind (rep-kw meta-kw) (ivasm.cli:inspect-container :ibin-fasl ibin-octets nil)
+      (assert-true (search "INSPECT-ME" rep-kw) "ivasm.cli:inspect-container keyword dispatch")
+      (assert-equal 1 (getf meta-kw :functions) "ivasm.cli meta :functions"))
+
+    ;; Pathname/string dispatch on temporary .ibin and .sync.~1~ files (magic detection ignores suffix!)
+    (let ((tmp-ibin "/tmp/ivasm_test_inspect.ibin")
+          (tmp-sync "/tmp/ivasm_test_inspect.sync.~1~")
+          (tmp-prom "/tmp/ivasm_test_inspect.prom")
+          (tmp-fep  "/tmp/ivasm_test_inspect.fep")
+          (tmp-flod "/tmp/ivasm_test_inspect.flod"))
+      (unwind-protect
+           (progn
+             (write-file-octets tmp-ibin ibin-octets)
+             (write-file-octets tmp-sync ibin-octets)
+             (write-file-octets tmp-prom prom-octets)
+             (write-file-octets tmp-fep  fep-octets)
+             (write-file-octets tmp-flod flod-octets)
+             (dolist (pair (list (cons tmp-ibin :ibin-fasl)
+                                 (cons tmp-sync :ibin-fasl)
+                                 (cons tmp-prom :ifep-prom)
+                                 (cons tmp-fep  :ifep-fep)
+                                 (cons tmp-flod :ifep-flod)))
+               (multiple-value-bind (rep meta) (ivasm.formats:inspect-container (car pair) nil)
+                 (assert-true (> (length rep) 10) (format nil "non-empty report for ~A" (car pair)))
+                 (assert-equal (cdr pair) (getf meta :format)
+                               (format nil "file inspect format for ~A" (car pair)))))
+             ;; Also verify pathname object (not just string) via ivasm.cli alias
+             (multiple-value-bind (rep meta) (ivasm.cli:inspect-container (pathname tmp-sync) nil)
+               (assert-true (search "INSPECT-ME" rep) "pathname .sync.~1~ inspect")
+               (assert-equal :ibin-fasl (getf meta :format) "pathname .sync.~1~ format")))
+        (dolist (p (list tmp-ibin tmp-sync tmp-prom tmp-fep tmp-flod))
+          (when (probe-file p) (ignore-errors (delete-file p))))))))

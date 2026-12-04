@@ -157,22 +157,34 @@
              do (vector-push-extend 0 out))))
     out))
 
-(defmethod inspect-container ((fmt ifep-prom-format) octets stream)
+(defmethod inspect-container ((fmt ifep-prom-format) &optional octets (stream *standard-output*))
   (let* ((mod (read-container fmt octets))
          (meta (ir-module-meta mod))
-         (ver (getf meta :prom-version)))
-    (format stream "Format       : :ifep-prom (IFEP prom v~D)~%" ver)
-    (format stream "Total bytes  : ~D~%" (length octets))
-    (format stream "Entry VMA    : #x~8,'0X~%" (ir-module-entry mod))
-    (format stream "Header tail  : ~{#x~2,'0X~^ ~}~%"
-            (getf meta :header-tail))
-    (format stream "Sections (~D):~%" (length (ir-module-sections mod)))
-    (dolist (sec (ir-module-sections mod))
-      (let ((n (length (ir-section-words sec))))
-        (format stream "  ~A: VMA #x~8,'0X .. #x~8,'0X (~D words, ~D bytes)~%"
-                (ir-section-name sec)
-                (ir-section-vma sec)
-                (+ (ir-section-vma sec) n)
-                n (* n 5))))))
+         (ver (getf meta :prom-version))
+         (sections (ir-module-sections mod))
+         (total-words (loop for sec in sections sum (length (ir-section-words sec))))
+         (report-meta (list :format :ifep-prom
+                            :version ver
+                            :bytes (length octets)
+                            :entry (ir-module-entry mod)
+                            :sections (length sections)
+                            :words total-words)))
+    (flet ((emit (out)
+             (format out "Format       : :ifep-prom (IFEP prom v~D)~%" ver)
+             (format out "Total bytes  : ~D~%" (length octets))
+             (format out "Entry VMA    : #x~8,'0X~%" (ir-module-entry mod))
+             (format out "Header tail  : ~{#x~2,'0X~^ ~}~%"
+                     (getf meta :header-tail))
+             (format out "Sections (~D):~%" (length sections))
+             (dolist (sec sections)
+               (let ((n (length (ir-section-words sec))))
+                 (format out "  ~A: VMA #x~8,'0X .. #x~8,'0X (~D words, ~D bytes)~%"
+                         (ir-section-name sec)
+                         (ir-section-vma sec)
+                         (+ (ir-section-vma sec) n)
+                         n (* n 5))))))
+      (if stream
+          (progn (emit stream) report-meta)
+          (values (with-output-to-string (s) (emit s)) report-meta)))))
 
 (register-format (make-instance 'ifep-prom-format))

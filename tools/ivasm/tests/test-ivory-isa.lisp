@@ -126,3 +126,172 @@
     (assert-equal :framethrower-asq (arch-name asq))
     (assert-equal "  (avp-word #xDEADBEEF) ; #x0004"
                   (arch-format-word avp #xDEADBEEF 4))))
+
+(deftest test-disasm-branch-target-annotations
+  ;; Test decode-branch-target and inline branch annotations for conditional,
+  ;; unconditional, and loop branches across both even/odd slots and zero/non-zero base-vma.
+  (let* ((br-false-hw (encode-halfword '(branch-false (rel 6)) 2 nil))
+         (br-uncond-hw (encode-halfword '(branch (rel -4)) 2 t))
+         (loop-hw (encode-halfword '(loop-decrement-tos (rel -3)) 5 nil))
+         (br-true-hw (encode-halfword '(branch-true (rel 5)) 5 t))
+         (w-zero (make-packed-word +cdr-next+ br-false-hw br-uncond-hw))
+         (w-loop (make-packed-word +cdr-next+ loop-hw br-true-hw)))
+    ;; decode-branch-target exact values
+    (multiple-value-bind (tvma todd delta tgt-hw rel-word)
+        (decode-branch-target 2 nil (ldb (byte 10 0) br-false-hw) 0)
+      (assert-equal 5 tvma "branch-false target VMA")
+      (assert-equal nil todd "branch-false target even")
+      (assert-equal 6 delta "branch-false delta")
+      (assert-equal 10 tgt-hw "branch-false target hw")
+      (assert-equal 5 rel-word "branch-false rel-word"))
+    (multiple-value-bind (tvma todd delta tgt-hw rel-word)
+        (decode-branch-target 5 nil (ldb (byte 10 0) loop-hw) 0)
+      (assert-equal 3 tvma "loop-decrement-tos backward target VMA")
+      (assert-equal t todd "loop-decrement-tos target odd")
+      (assert-equal -3 delta "loop-decrement-tos delta")
+      (assert-equal 7 tgt-hw "loop-decrement-tos target hw")
+      (assert-equal 3 rel-word "loop-decrement-tos rel-word"))
+    ;; Default format-word-canonical (no :annotate) emits NO branch arrow comment (golden-C compat)
+    (let ((plain (format-word-canonical 2 w-zero)))
+      (assert-true (null (search "->" plain)) "default format-word-canonical omits branch comment"))
+    ;; Annotated with base-vma = 0 emits -> @+0x..:E/:O and hw offset
+    (let ((ann0 (format-word-canonical 2 w-zero :annotate t :index 2 :base-vma 0))
+          (ann-loop (format-word-canonical 5 w-loop :annotate t :index 5 :base-vma 0)))
+      (assert-true (search "E: -> @+0x05:E (hw 0x0A, +6hw)" ann0)
+                   "even branch-false zero-base annotation")
+      (assert-true (search "O: -> @+0x00:O (hw 0x01, -4hw)" ann0)
+                   "odd unconditional branch zero-base annotation")
+      (assert-true (search "E: -> @+0x03:O (hw 0x07, -3hw)" ann-loop)
+                   "even loop-decrement-tos zero-base annotation")
+      (assert-true (search "O: -> @+0x08:E (hw 0x10, +5hw)" ann-loop)
+                   "odd branch-true zero-base annotation"))
+    ;; Annotated with non-zero base-vma + label context
+    (let* ((base #xF8007160)
+           (vma (+ base 2))
+           (br-hi (encode-halfword '(branch-false (rel 4)) vma nil))
+           (noop-hw (encode-halfword '(no-op) vma t))
+           (w-hi (make-packed-word +cdr-next+ br-hi noop-hw))
+           (ctx (make-disasm-context :base-vma base
+                                     :labels (list (cons (cons (+ base 4) :even) "DONE")))))
+      (let ((ann-hi (format-word-canonical vma w-hi :context ctx :index 2 :base-vma base)))
+        (assert-true (search "-> PC #xF8007164:E (@+0x04:E, +4hw) DONE" ann-hi)
+                     "non-zero base-vma branch target + label annotation")))))
+
+(deftest test-disasm-byte-spec-and-special-regs
+  ;; Verify LDB/DPB/P-LDB/P-DPB byte-spec decoding + internal-reg + finish-call + memory-read
+  (let* ((ldb-hw (encode-halfword '(ldb (byte 4 5)) 0 nil))
+         (dpb-hw (encode-halfword '(dpb (byte 8 16)) 0 t))
+         (pldb-hw (encode-halfword '(p-ldb (byte 1 31)) 1 nil))
+         (pdpb-hw (encode-halfword '(p-dpb (byte 16 0)) 1 t))
+         (w-byte1 (make-packed-word +cdr-next+ ldb-hw dpb-hw))
+         (w-byte2 (make-packed-word +cdr-next+ pldb-hw pdpb-hw))
+         (rd-reg-hw (encode-halfword '(read-internal-register :bar-0) 2 nil))
+         (wr-reg-hw (encode-halfword '(write-internal-register :control-register) 2 t))
+         (w-reg (make-packed-word +cdr-next+ rd-reg-hw wr-reg-hw))
+         (ret-hw (encode-halfword '(return-single :tos) 3 nil))
+         (fc-hw (encode-halfword '(finish-call-n :value 3) 3 t))
+         (w-ret-fc (make-packed-word +cdr-next+ ret-hw fc-hw))
+         (mread-hw (encode-halfword '(memory-read (imm #x2C0)) 4 nil)) ; cycle 11 = RAW-READ
+         (noop-hw (encode-halfword '(no-op) 4 t))
+         (w-mem (make-packed-word +cdr-next+ mread-hw noop-hw)))
+    ;; Direct decoder checks
+    (multiple-value-bind (sz pos) (decode-byte-spec #o170 (ldb (byte 10 0) ldb-hw))
+      (assert-equal 4 sz "decode-byte-spec ldb size")
+      (assert-equal 5 pos "decode-byte-spec ldb pos"))
+    (multiple-value-bind (sz pos) (decode-byte-spec #o370 (ldb (byte 10 0) dpb-hw))
+      (assert-equal 8 sz "decode-byte-spec dpb size")
+      (assert-equal 16 pos "decode-byte-spec dpb pos"))
+    (multiple-value-bind (disp nargs raw-count apply-p tos-p)
+        (decode-finish-call #o134 (ldb (byte 10 0) fc-hw))
+      (assert-equal :value disp "decode-finish-call disp")
+      (assert-equal 3 nargs "decode-finish-call nargs")
+      (assert-equal 4 raw-count "decode-finish-call raw-count")
+      (assert-equal nil apply-p "decode-finish-call apply-p")
+      (assert-equal nil tos-p "decode-finish-call tos-p"))
+    (assert-equal :data-read (memory-cycle-name 0) "memory-cycle-name 0")
+    (assert-equal :bind-read (memory-cycle-name 2) "memory-cycle-name 2")
+    (assert-equal :raw-read (memory-cycle-name 11) "memory-cycle-name 11")
+    ;; Inline annotations
+    (let ((s1 (format-word-canonical 0 w-byte1 :annotate t))
+          (s2 (format-word-canonical 1 w-byte2 :annotate t))
+          (sr (format-word-canonical 2 w-reg :annotate t))
+          (sf (format-word-canonical 3 w-ret-fc :annotate t))
+          (sm (format-word-canonical 4 w-mem :annotate t)))
+      (assert-true (search "(byte 4 5) <8:5>" s1) "ldb byte-spec comment")
+      (assert-true (search "(byte 8 16) <23:16>" s1) "dpb byte-spec comment")
+      (assert-true (search "(byte 1 31) <31:31>" s2) "p-ldb byte-spec comment")
+      (assert-true (search "(byte 16 0) <15:0>" s2) "p-dpb byte-spec comment")
+      (assert-true (search "reg=BAR-0" sr) "read-internal-register BAR-0 comment")
+      (assert-true (search "reg=CONTROL-REGISTER" sr) "write-internal-register CONTROL-REGISTER comment")
+      (assert-true (search "reg=TOS" sf) "return-single TOS comment")
+      (assert-true (search "call(:value, 3 args)" sf) "finish-call-n comment")
+      (assert-true (search "mem=RAW-READ" sm) "memory-read cycle comment"))))
+
+(deftest test-disasm-context-hooks-and-entry-word
+  ;; Verify entry-word decoding, disasm-context (constants, open-coded, locals FP/LP,
+  ;; ivars, lexvars, custom annotator), disassemble-words, format-disassembly,
+  ;; :annotate nil override, custom :indent, and annotated round-trip re-assembly.
+  (let* ((w-entry-rest (make-packed-word +cdr-jump+
+                                         (logior (ash #o176 10) 3) ; min-frame=3 (1 arg), rest accepted
+                                         5))                       ; max-frame=5 (3 args)
+         (einfo (decode-entry-word w-entry-rest))
+         (w-push-fp-lp (make-packed-word +cdr-next+
+                                         (encode-halfword '(push (fp 2)) 1 nil)
+                                         (encode-halfword '(push (lp 1)) 1 t)))
+         (w-ivar-imm (make-packed-word +cdr-next+
+                                       (encode-halfword '(push-instance-variable (imm 4)) 2 nil)
+                                       (encode-halfword '(push (imm 42)) 2 t)))
+         (w-const (make-ivory-word +cdr-jump+ #o10 #x00001234))
+         (words (vector w-entry-rest w-push-fp-lp w-ivar-imm w-const))
+         (ctx (make-disasm-context
+               :base-vma 0
+               :n-instructions 4
+               :fn-name "SAMPLE-FN"
+               :arglist "(X &OPTIONAL Y Z &REST MORE)"
+               :locals '(((:fp . 2) . "X") ((:lp . 1) . "TMP"))
+               :ivars '((4 . "BOARD-BASE"))
+               :open-coded-constants '((42 . "+MAGIC-42+"))
+               :constants '((3 . "const=+ADDR-1234+ (4660)"))
+               :annotator (lambda (word vma idx &key slot halfword attr context)
+                            (declare (ignore word vma halfword attr context))
+                            (when (and (= idx 3) (eq slot :fullword))
+                              "custom-hook-hit"))
+               :annotate-p t
+               :indent "  ")))
+    ;; Verify decode-entry-word plist
+    (assert-true (consp einfo) "decode-entry-word returned plist")
+    (assert-equal t (getf einfo :rest-p) "entry &rest accepted")
+    (assert-equal 1 (getf einfo :min-args) "entry min-args = 3 - 2")
+    (assert-equal 3 (getf einfo :max-args) "entry max-args = 5 - 2")
+    ;; Verify format-disassembly with header & context
+    (let ((text (format-disassembly words nil :context ctx :header "; --- Disassembly of SAMPLE-FN ---")))
+      (assert-true (search "; --- Disassembly of SAMPLE-FN ---" text) "header emitted")
+      (assert-true (search "entry min=1 max=3 &rest; arglist=(X &OPTIONAL Y Z &REST MORE)" text)
+                   "entry-word + arglist annotation")
+      (assert-true (search "fp|2=X" text) "FP local variable annotation")
+      (assert-true (search "lp|1=TMP" text) "LP local variable annotation")
+      (assert-true (search "ivar=BOARD-BASE" text) "instance variable annotation")
+      (assert-true (search "const=+MAGIC-42+" text) "open-coded constant annotation")
+      (assert-true (search "const=+ADDR-1234+ (4660); custom-hook-hit" text)
+                   "constant pool + custom annotator hook"))
+    ;; Verify :annotate nil suppresses annotations even with :context supplied
+    (let ((raw-lines (disassemble-words words :context ctx :annotate nil :indent "")))
+      (assert-equal 4 (length raw-lines) "4 lines decoded")
+      (assert-true (char= (char (first raw-lines) 0) #\() "indent=\"\" starts at col 0")
+      (dolist (ln raw-lines)
+        (assert-true (null (search "entry min=" ln)) ":annotate nil omits entry note")
+        (assert-true (null (search "fp|2=X" ln)) ":annotate nil omits local note")
+        (assert-true (null (search "ivar=BOARD-BASE" ln)) ":annotate nil omits ivar note")
+        (assert-true (null (search "custom-hook-hit" ln)) ":annotate nil omits custom hook")))
+    ;; Verify annotated disassemble-to-string still re-assembles bit-identically!
+    (let* ((mod (make-ir-module :arch :ivory-rev4 :format :raw-words
+                                :sections (list (make-ir-section :name :code :vma #xF8007160 :words words))))
+           (annotated-src (disassemble-to-string mod :context ctx :annotate t)))
+      (assert-true (search "fp|2=X" annotated-src) "disassemble-to-string includes annotations")
+      (multiple-value-bind (mod2 octets) (assemble-string annotated-src)
+        (declare (ignore octets))
+        (let ((rebuilt (ir-section-words (first (ir-module-sections mod2)))))
+          (assert-equal (length words) (length rebuilt) "re-assembled word count")
+          (dotimes (i (length words))
+            (assert-equal (aref words i) (aref rebuilt i)
+                          (format nil "annotated round-trip word ~D" i))))))))

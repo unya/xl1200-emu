@@ -44,6 +44,298 @@
     (values (logand (ash tgt -1) #xFFFFFFFF)
             (logbitp 0 tgt))))
 
+(defun decode-branch-target (vma odd-p imm10 &optional (base-vma 0))
+  "Decode 10-bit signed halfword PC-relative Ivory branch/loop target.
+Returns (values target-vma target-odd-p delta target-hw-pc rel-word-offset)."
+  (let* ((delta (sign-extend-10 imm10))
+         (cur-hw (+ (ash vma 1) (if odd-p 1 0)))
+         (tgt-hw (+ cur-hw delta))
+         (tvma (logand (ash tgt-hw -1) #xFFFFFFFF))
+         (todd (logbitp 0 tgt-hw))
+         (rel-word (- tvma base-vma)))
+    (values tvma todd delta tgt-hw rel-word)))
+
+(defun decode-byte-spec (op imm10)
+  "For Ivory LDB/DPB byte-field opcodes, return (values size pos). Otherwise NIL."
+  (let* ((desc (lookup-opcode-by-code op))
+         (fmt (opcode-entry-format desc)))
+    (case fmt
+      (:byte-ldb
+       (values (1+ (ldb (byte 5 5) imm10))
+               (logand (- 32 (ldb (byte 5 0) imm10)) 31)))
+      (:byte-dpb
+       (values (1+ (ldb (byte 5 5) imm10))
+               (ldb (byte 5 0) imm10)))
+      (otherwise nil))))
+
+(defun decode-finish-call (op imm10)
+  "Decode Ivory finish-call-* (#o134..#o137) immediate.
+Returns (values disposition nargs raw-count apply-p tos-p) or NIL."
+  (when (<= #o134 op #o137)
+    (let* ((disp-code (ldb (byte 2 8) imm10))
+           (disp (svref #(:effect :value :return :multiple) disp-code))
+           (raw-cnt (ldb (byte 8 0) imm10))
+           (tos-p (or (= op #o136) (= op #o137)))
+           (apply-p (or (= op #o135) (= op #o137)))
+           (nargs (if tos-p raw-cnt (max 0 (1- raw-cnt)))))
+      (values disp nargs raw-cnt apply-p tos-p))))
+
+(defun decode-entry-word (word)
+  "If WORD is a packed Ivory entry instruction (#o176 or #o177 in even slot),
+return a plist describing its fields; otherwise return NIL."
+  (let ((w (logand word #xFFFFFFFFFF)))
+    (when (ivory-word-packed-p w)
+      (let* ((ev (ivory-word-even-hw w))
+             (op (ldb (byte 8 10) ev)))
+        (when (or (= op #o176) (= op #o177))
+          (let* ((min-raw (ldb (byte 8 0) ev))
+                 (mode-bits (ldb (byte 2 8) ev))
+                 (max-raw (ldb (byte 8 18) w))
+                 (inhibit-linked (logbitp 26 w))
+                 (internal-fn-p (logbitp 27 w))
+                 (sw-flags (ldb (byte 4 28) w))
+                 (odd-top-bits (ldb (byte 4 32) w)))
+            (list :rest-p (= op #o176)
+                  :min-args-raw min-raw
+                  :max-args-raw max-raw
+                  :min-args (max 0 (- min-raw 2))
+                  :max-args (max 0 (- max-raw 2))
+                  :mode-bits mode-bits
+                  :inhibit-linked inhibit-linked
+                  :internal-fn-p internal-fn-p
+                  :sw-flags sw-flags
+                  :odd-top-bits odd-top-bits)))))))
+
+;;; =========================================================================
+;;; Disassembly Annotation Helpers
+;;; =========================================================================
+
+(defun prin1-fasl-expr (expr)
+  (let ((*print-case* :downcase)
+        (*print-pretty* nil)
+        (*print-base* 10)
+        (*print-radix* nil)
+        (*print-circle* nil)
+        (*print-length* nil)
+        (*print-level* nil))
+    (prin1-to-string expr)))
+
+(defun disasm-table-lookup (tbl key)
+  "Look up KEY in a hash-table or alist TBL (supports both (k . v) and (k v))."
+  (cond
+    ((null tbl) nil)
+    ((hash-table-p tbl) (gethash key tbl))
+    ((listp tbl)
+     (let ((pair (assoc key tbl :test #'equal)))
+       (when pair
+         (if (and (consp (cdr pair)) (null (cddr pair)))
+             (cadr pair)
+             (cdr pair)))))
+    (t nil)))
+
+(defun join-non-empty (sep items)
+  "Join non-empty strings from ITEMS with SEP, or return NIL if none."
+  (let ((clean (remove-if-not (lambda (s) (and (stringp s) (> (length s) 0))) items)))
+    (when clean
+      (with-output-to-string (out)
+        (loop for s in clean
+              for first = t then nil
+              do (unless first (write-string sep out))
+                 (write-string s out))))))
+
+(defun normalize-annotator-result (res)
+  (cond
+    ((null res) nil)
+    ((stringp res) (if (> (length res) 0) (list res) nil))
+    ((listp res)
+     (loop for x in res
+           when (and (stringp x) (> (length x) 0))
+           collect x))
+    (t (list (princ-to-string res)))))
+
+(defun combine-comment-parts (base extra)
+  (let ((has-base (and (stringp base) (> (length base) 0)))
+        (has-extra (and (stringp extra) (> (length extra) 0))))
+    (cond
+      ((and has-base has-extra)
+       (if (string= base extra)
+           base
+           (format nil "~A | ~A" base extra)))
+      (has-base base)
+      (has-extra extra)
+      (t nil))))
+
+(defun ivar-opcode-p (op)
+  (or (<= #o110 op #o113)
+      (<= #o320 op #o323)))
+
+(defun lexvar-opcode-p (op)
+  (or (<= #o020 op #o027)
+      (<= #o240 op #o257)))
+
+(defun format-branch-annotation (vma odd-p imm10 base-vma context)
+  (multiple-value-bind (tvma todd delta tgt-hw rel-word)
+      (decode-branch-target vma odd-p imm10 base-vma)
+    (let* ((slot-ch (if todd "O" "E"))
+           (lbls (and context (disasm-context-labels context)))
+           (lbl (when lbls
+                  (or (disasm-table-lookup lbls (cons tvma (if todd :odd :even)))
+                      (unless todd (disasm-table-lookup lbls tvma))))))
+      (if (= base-vma 0)
+          (if (>= rel-word 0)
+              (format nil "-> @+0x~2,'0X:~A (hw 0x~2,'0X, ~@Dhw)~@[ ~A~]"
+                      rel-word slot-ch tgt-hw delta lbl)
+              (format nil "-> @-0x~2,'0X:~A (PC #x~8,'0X:~A, ~@Dhw)~@[ ~A~]"
+                      (- rel-word) slot-ch tvma slot-ch delta lbl))
+          (format nil "-> PC #x~8,'0X:~A (@~A0x~2,'0X:~A, ~@Dhw)~@[ ~A~]"
+                  tvma slot-ch (if (>= rel-word 0) "+" "-") (abs rel-word) slot-ch delta lbl)))))
+
+(defun annotate-ivory-halfword (word vma odd-p hw18 index base-vma attr context annotator)
+  (let* ((op (ldb (byte 8 10) hw18))
+         (imm10 (ldb (byte 10 0) hw18))
+         (desc (lookup-opcode-by-code op))
+         (fmt (opcode-entry-format desc))
+         (hw-pc (+ (* index 2) (if odd-p 1 0)))
+         (notes nil))
+    ;; 1. Built-in ISA decoding annotations
+    (case fmt
+      (:branch
+       (push (format-branch-annotation vma odd-p imm10 base-vma context) notes))
+      ((:byte-ldb :byte-dpb)
+       (multiple-value-bind (sz pos) (decode-byte-spec op imm10)
+         (when sz
+           (push (format nil "(byte ~D ~D) <~D:~D>" sz pos (+ pos sz -1) pos) notes))))
+      (:internal-reg
+       (let ((rname (internal-reg-name imm10)))
+         (when rname
+           (push (format nil "reg=~A" (symbol-name rname)) notes))))
+      (:finish-call
+       (multiple-value-bind (disp nargs raw-cnt apply-p tos-p)
+           (decode-finish-call op imm10)
+         (declare (ignore raw-cnt))
+         (when disp
+           (let ((dname (string-downcase (symbol-name disp))))
+             (if tos-p
+                 (push (format nil "call(:~A, tos~A)" dname (if apply-p ", apply" "")) notes)
+                 (push (format nil "call(:~A, ~D ~A~A)"
+                               dname nargs (if (= nargs 1) "arg" "args")
+                               (if apply-p ", apply" ""))
+                       notes))))))
+      (:mem-read
+       (let ((cname (memory-cycle-name (ldb (byte 4 6) imm10))))
+         (when cname
+           (push (format nil "mem=~A" (symbol-name cname)) notes)))))
+    ;; 2. Context-driven symbol/variable/constant annotations
+    (when context
+      (when (ivar-opcode-p op)
+        (let* ((ivars (disasm-context-ivars context))
+               (mode (ldb (byte 2 8) imm10))
+               (off (ldb (byte 8 0) imm10))
+               (iv (when ivars
+                     (or (disasm-table-lookup ivars hw-pc)
+                         (when (= mode 3)
+                           (disasm-table-lookup ivars (cons :ivar off)))))))
+          (when iv
+            (push (format nil "ivar=~A" iv) notes))))
+      (when (lexvar-opcode-p op)
+        (let* ((lexvars (disasm-context-lexvars context))
+               (depth (logand op 7))
+               (off (ldb (byte 8 0) imm10))
+               (lv (when lexvars
+                     (or (disasm-table-lookup lexvars hw-pc)
+                         (disasm-table-lookup lexvars (cons depth off))))))
+          (when lv
+            (push (format nil "lexvar=~A" lv) notes))))
+      (when (member fmt '(:addr-signed :addr-unsigned :addr-only) :test #'eq)
+        (let ((mode (ldb (byte 2 8) imm10))
+              (off (ldb (byte 8 0) imm10)))
+          (case mode
+            (0 ; FP
+             (let* ((locals (disasm-context-locals context))
+                    (vname (when locals
+                             (or (disasm-table-lookup locals (cons :fp off))
+                                 (disasm-table-lookup locals off)))))
+               (when vname
+                 (push (format nil "fp|~D=~A" off vname) notes))))
+            (1 ; LP
+             (let* ((locals (disasm-context-locals context))
+                    (vname (when locals
+                             (disasm-table-lookup locals (cons :lp off)))))
+               (when vname
+                 (push (format nil "lp|~D=~A" off vname) notes))))
+            (3 ; IMM
+             (when (and (not (eq fmt :addr-only))
+                        (disasm-context-open-coded-constants context))
+               (let* ((val (if (eq fmt :addr-signed) (sign-extend-8 off) off))
+                      (cname (disasm-table-lookup (disasm-context-open-coded-constants context) val)))
+                 (when cname
+                   (push (format nil "const=~A" cname) notes)))))))))
+    ;; 3. Custom annotator callback
+    (when annotator
+      (dolist (s (normalize-annotator-result
+                  (funcall annotator word vma index
+                           :slot (if odd-p :odd :even)
+                           :halfword hw18
+                           :attr attr
+                           :context context)))
+        (push s notes)))
+    (join-non-empty "; " (nreverse notes))))
+
+(defun annotate-ivory-word (word vma &key (index 0) (base-vma 0) attr context annotator)
+  "Compute human-readable comment annotation for 40-bit Ivory WORD at VMA (or NIL)."
+  (let* ((w (logand word #xFFFFFFFFFF))
+         (eff-annotator (or annotator (and context (disasm-context-annotator context))))
+         (entry (decode-entry-word w)))
+    (cond
+      (entry
+       (let ((parts (list (format nil "entry min=~D max=~D~A~A~A"
+                                  (getf entry :min-args)
+                                  (getf entry :max-args)
+                                  (if (getf entry :rest-p) " &rest" "")
+                                  (if (getf entry :internal-fn-p) " [internal]" "")
+                                  (if (getf entry :inhibit-linked) " [inhibit-linked]" "")))))
+         (when (and context (disasm-context-arglist context))
+           (let ((al (disasm-context-arglist context)))
+             (push (format nil "arglist=~A" (if (stringp al) al (prin1-fasl-expr al))) parts)))
+         (when eff-annotator
+           (dolist (s (normalize-annotator-result
+                       (funcall eff-annotator w vma index
+                                :slot :entry
+                                :halfword (ivory-word-even-hw w)
+                                :attr attr
+                                :context context)))
+             (push s parts)))
+         (join-non-empty "; " (nreverse parts))))
+      ((ivory-word-packed-p w)
+       (let ((ev-note (annotate-ivory-halfword w vma nil (ivory-word-even-hw w)
+                                               index base-vma attr context eff-annotator))
+             (od-note (annotate-ivory-halfword w vma t (ivory-word-odd-hw w)
+                                               index base-vma attr context eff-annotator)))
+         (cond
+           ((and ev-note od-note) (format nil "E: ~A | O: ~A" ev-note od-note))
+           (ev-note (format nil "E: ~A" ev-note))
+           (od-note (format nil "O: ~A" od-note))
+           (t nil))))
+      (t
+       (let ((parts nil)
+             (attr-note (and (listp attr) (getf attr :note))))
+         (when (and context (disasm-context-constants context))
+           (let* ((consts (disasm-context-constants context))
+                  (cval (or (disasm-table-lookup consts index)
+                            (when (/= index vma) (disasm-table-lookup consts vma)))))
+             (when (and (stringp cval) (> (length cval) 0)
+                        (not (and (stringp attr-note) (string= cval attr-note))))
+               (push cval parts))))
+         (when eff-annotator
+           (dolist (s (normalize-annotator-result
+                       (funcall eff-annotator w vma index
+                                :slot :fullword
+                                :halfword nil
+                                :attr attr
+                                :context context)))
+             (push s parts)))
+         (join-non-empty "; " (nreverse parts)))))))
+
 ;;; =========================================================================
 ;;; Canonical S-expression formatting (matches emu/src/ivory_disasm.c --lisp)
 ;;; =========================================================================
@@ -98,12 +390,26 @@
       (otherwise
        (format nil "(~A (imm #x~3,'0X))" mnem imm10)))))
 
-(defun format-word-canonical (vma word &key comment)
+(defun format-word-canonical (vma word &key comment (indent "  ")
+                                       (annotate nil annotate-p)
+                                       context annotator
+                                       (index 0) (base-vma 0))
   (let* ((w (logand word #xFFFFFFFFFF))
          (cdr (ivory-word-cdr w))
          (dtp (ivory-word-dtp w))
          (ptr (ivory-word-data w))
          (cdr-kw (string-downcase (symbol-name (cdr-keyword cdr))))
+         (eff-indent (or indent "  "))
+         (annotate-active (if annotate-p
+                              annotate
+                              (or annotator (and context (disasm-context-annotate-p context)))))
+         (auto-note (when annotate-active
+                      (annotate-ivory-word w vma
+                                           :index index
+                                           :base-vma base-vma
+                                           :context context
+                                           :annotator annotator)))
+         (final-comment (combine-comment-parts comment auto-note))
          (form
            (cond
              ((ivory-word-packed-p w)
@@ -119,37 +425,48 @@
               (let ((dtp-kw (string-downcase (symbol-name (dtp-keyword dtp)))))
                 (format nil "(word :cdr :~A :dtp :~A :data #x~8,'0X)"
                         cdr-kw dtp-kw ptr))))))
-    (if (and comment (> (length comment) 0))
-        (format nil "  ~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X] ~A"
-                form vma cdr dtp ptr comment)
-        (format nil "  ~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X]"
-                form vma cdr dtp ptr))))
+    (if (and final-comment (> (length final-comment) 0))
+        (format nil "~A~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X] ~A"
+                eff-indent form vma cdr dtp ptr final-comment)
+        (format nil "~A~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X]"
+                eff-indent form vma cdr dtp ptr))))
 
-(defun prin1-fasl-expr (expr)
-  (let ((*print-case* :downcase)
-        (*print-pretty* nil)
-        (*print-base* 10)
-        (*print-radix* nil)
-        (*print-circle* nil)
-        (*print-length* nil)
-        (*print-level* nil))
-    (prin1-to-string expr)))
-
-(defun format-word-with-attr (vma word attr)
+(defun format-word-with-attr (vma word attr &key (indent "  ")
+                                            (annotate nil annotate-p)
+                                            context annotator
+                                            (index 0) (base-vma 0))
   (if (null attr)
-      (format-word-canonical vma word)
+      (if annotate-p
+          (format-word-canonical vma word :indent indent :annotate annotate
+                                          :context context :annotator annotator
+                                          :index index :base-vma base-vma)
+          (format-word-canonical vma word :indent indent
+                                          :context context :annotator annotator
+                                          :index index :base-vma base-vma))
       (let* ((w (logand word #xFFFFFFFFFF))
              (cdr (ivory-word-cdr w))
              (dtp (ivory-word-dtp w))
              (ptr (ivory-word-data w))
              (cdr-kw (string-downcase (symbol-name (cdr-keyword cdr))))
              (dtp-kw (string-downcase (symbol-name (dtp-keyword dtp))))
+             (eff-indent (or indent "  "))
              (kind (getf attr :kind))
              (tft (getf attr :type-from-tag t))
              (rel (getf attr :relative nil))
              (ebits (or (getf attr :extra-bits) 0))
              (expr (getf attr :expr))
              (note (getf attr :note))
+             (annotate-active (if annotate-p
+                                  annotate
+                                  (or annotator (and context (disasm-context-annotate-p context)))))
+             (auto-note (when annotate-active
+                          (annotate-ivory-word w vma
+                                               :index index
+                                               :base-vma base-vma
+                                               :attr attr
+                                               :context context
+                                               :annotator annotator)))
+             (final-note (combine-comment-parts note auto-note))
              (form
                (case kind
                  (:relative
@@ -180,24 +497,53 @@
                           (if (= ebits 0) "" (format nil " :extra-bits #x~X" ebits))))
                  (otherwise
                   (format nil "(word :cdr :~A :dtp :~A :data #x~8,'0X)" cdr-kw dtp-kw ptr)))))
-        (if (and note (> (length note) 0))
-            (format nil "  ~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X] ~A"
-                    form vma cdr dtp ptr note)
-            (format nil "  ~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X]"
-                    form vma cdr dtp ptr)))))
+        (if (and final-note (> (length final-note) 0))
+            (format nil "~A~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X] ~A"
+                    eff-indent form vma cdr dtp ptr final-note)
+            (format nil "~A~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X]"
+                    eff-indent form vma cdr dtp ptr)))))
 
 (defmethod arch-format-word ((arch ivory-rev4-architecture) word vma &key comment)
   (format-word-canonical vma word :comment comment))
 
-(defmethod arch-decode-region ((arch ivory-rev4-architecture) words base-vma &key meta word-attrs)
-  (let ((n (length words))
-        (n-instr (and (listp meta) (getf meta :n-instructions)))
-        (out nil))
+(defmethod arch-decode-region ((arch ivory-rev4-architecture) words base-vma
+                               &key meta word-attrs context annotator
+                               (annotate nil annotate-p)
+                               (indent nil indent-p))
+  (let* ((n (length words))
+         (eff-ctx (or context (and (listp meta) (getf meta :context))))
+         (eff-ann (or annotator (and (listp meta) (getf meta :annotator))))
+         (n-instr (or (and (listp meta) (getf meta :n-instructions))
+                      (and eff-ctx (disasm-context-n-instructions eff-ctx))))
+         (eff-indent (cond
+                       (indent-p (or indent ""))
+                       ((and (listp meta) (member :indent meta))
+                        (or (getf meta :indent) ""))
+                       (eff-ctx (or (disasm-context-indent eff-ctx) "  "))
+                       (t "  ")))
+         (eff-annotate (cond
+                         (annotate-p annotate)
+                         ((and (listp meta) (member :annotate meta))
+                          (getf meta :annotate))
+                         (eff-ann t)
+                         (eff-ctx (disasm-context-annotate-p eff-ctx))
+                         (t nil)))
+         (out nil))
     (dotimes (i n (nreverse out))
       (when (and (integerp n-instr) (= i n-instr))
-        (push "  ; --- SUFFIX (extra-info / embedded constants) ---" out))
-      (let ((attr (when word-attrs (gethash i word-attrs))))
-        (push (format-word-with-attr (+ base-vma i) (aref words i) attr) out)))))
+        (push (concatenate 'string eff-indent "; --- SUFFIX (extra-info / embedded constants) ---") out))
+      (let* ((w (aref words i))
+             (attr (when word-attrs (gethash i word-attrs)))
+             (skip-packed (and (integerp n-instr) (>= i n-instr) (ivory-word-packed-p w)))
+             (word-annotate (and eff-annotate (not skip-packed))))
+        (push (format-word-with-attr (+ base-vma i) w attr
+                                     :indent eff-indent
+                                     :annotate word-annotate
+                                     :context (when word-annotate eff-ctx)
+                                     :annotator (when word-annotate eff-ann)
+                                     :index i
+                                     :base-vma base-vma)
+              out)))))
 
 ;;; =========================================================================
 ;;; Halfword & Fullword Encoder + Multi-Pass Packer

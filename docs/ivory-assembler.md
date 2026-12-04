@@ -24,9 +24,16 @@ Invoke the CLI launcher at [`tools/ivasm/bin/ivasm`](../tools/ivasm/bin/ivasm). 
 # Disassemble any supported binary (format auto-detected by header/magic)
 ./tools/ivasm/bin/ivasm disasm prom/build/custom-rom.dump -o /tmp/custom-rom.lisp
 
-# Inspect container headers, sections, checksums, and .flod command tables
+# Inspect container headers, sections, checksums, .flod command tables, or .ibin/.sync FASLs
 ./tools/ivasm/bin/ivasm inspect prom/build/custom-rom.dump
 ./tools/ivasm/bin/ivasm inspect prom/build/custom-diag.flod
+./tools/ivasm/bin/ivasm inspect genera-original/sys.sct/ifep/i328-framethrower.sync.~1~
+
+# Reverse-engineer Genera .ibin / .sync FASL v5 files
+./tools/ivasm/bin/ivasm unbin probe.ibin.~17~ --summary
+./tools/ivasm/bin/ivasm unbin photon-hardware.ibin --forms -o /tmp/photon-hardware.forms.lisp
+./tools/ivasm/bin/ivasm unbin command-queue.ibin --disasm-only --fn '*QUEUE*' --fn 'START-SYNC'
+./tools/ivasm/bin/ivasm unbin xl-io.ibin --disasm-only --no-annotate
 
 # Verify byte-for-byte 0-diff disassemble -> reassemble round-trip
 ./tools/ivasm/bin/ivasm verify-roundtrip prom/build/custom-rom.dump
@@ -45,12 +52,40 @@ IVASM_LISP=clisp ./tools/ivasm/bin/ivasm inspect prom/build/custom-rom.dump
 | :--- | :--- | :--- |
 | `asm` | `<in.lisp> -o <out.bin> [--format <fmt>] [--split-lo <115988> --split-hi <115989>]` | Multi-pass assembly (macro expansion, halfword packing, label/fixup resolution, container serialization). `--format` overrides the module's `:format`. |
 | `disasm` | `<in.bin> [-o <out.lisp>] [--format <fmt>]` | Disassembles container into canonical `(module ...)` S-expressions (stdout if `-o` omitted). |
-| `inspect` | `<in.bin> [--format <fmt>]` | Prints container format, byte size, entry VMA, header metadata, section ranges, and `.flod` command tables. |
+| `inspect` | `<in.bin> [--format <fmt>]` | Prints container format, byte size, entry VMA, header metadata, section ranges, `.flod` command tables, or `.ibin`/`.sync` FASL summaries (slots, top-level ops, compiled functions, total instructions). |
+| `unbin` | `<in.ibin\|.sync> [-o <out>] [--forms \| --disasm-only \| --summary] [--fn <pat> ...] [--no-annotate]` | Dumps Genera Ivory FASL v5 containers: lossless `SI:UNBIN-FILE` wire tree (default), compact reconstructed Lisp forms (`--forms`), compiled functions/methods only (`--disasm-only`), or fast index (`--summary`). |
 | `verify-roundtrip` | `<in.bin> [--format <fmt>]` | Disassembles `<in.bin>`, reassembles the output in memory, and checks byte-for-byte equality (`0 diffs`). |
 | `split-prom` | `<in.dump> <out-lo-115988> <out-hi-115989>` | Splits an `IFEP prom` image into two zero-padded 64 KiB EPROM files. |
 | `join-prom` | `<in-lo-115988> <in-hi-115989> -o <out.dump>` | Concatenates low + high 64 KiB EPROM dumps into a combined `rom.dump`. |
 
-Accepted `--format` values: `raw-words` (`raw`), `ifep-prom` (`prom`), `ifep-fep` (`fep`), `ifep-flod` (`flod`), `ibin-fasl` (`ibin`). When omitted, `detect-format-from-octets` identifies `"IFEP overlayH"` (`:ifep-flod`), `"IFEP prom"` (`:ifep-prom`), `#xF013` (`:ibin-fasl`), 1,280-byte-aligned Page 0 header `0x48` (`:ifep-fep`), or falls back to `:raw-words`.
+Accepted `--format` values: `raw-words` (`raw`), `ifep-prom` (`prom`), `ifep-fep` (`fep`), `ifep-flod` (`flod`), `ibin-fasl` (`ibin`, `fasl`, `sync`). When omitted, `detect-format-from-octets` identifies `"IFEP overlayH"` (`:ifep-flod`), `"IFEP prom"` (`:ifep-prom`), `#xF013` (`:ibin-fasl` — independent of `.ibin`, `.sync`, or Genera `.~N~` version suffixes), 1,280-byte-aligned Page 0 header `0x48` (`:ifep-fep`), or falls back to `:raw-words`.
+
+### Reverse-Engineering Views (`ivasm unbin`) & Inline Disassembler Annotations
+
+- **Default (lossless authoring mode)**: Emits the full `SI:UNBIN-FILE`-style wire AST plus normalized column-0 `; --- Disassembly of <name> ---` blocks for every compiled function (top-level `BIN-OP-FDEFINE` and nested `BIN-OP-FORM` flavor methods/closures alike).
+- **`--forms`**: Folds data-building `BIN-OP-*` streams into compact Lisp S-expressions (`defvar`, `defconst`, `setq`, `fdefine`, `#(...)` vectors, strings, characters, Zetalisp `\xHH` escapes, and summarized large tables) alongside annotated function disassemblies.
+- **`--disasm-only`**: Emits only compiled functions, flavor methods, and named closures with decoded `entry` (`min`/`max`/`&rest`), `arglist`, `locals`, `ivars`, `lexvars`, `constants`, `inline` (`LT:INLINE-FORM`), and annotated Ivory disassembly.
+- **`--summary`**: Fast table of contents (FASL version, byte size, slot/record/function/instruction counts, file attributes, and function/arglist index; runs in `<1s` even on 1.87 MB `microload-74.ibin`).
+- **`--fn <pattern>`** (repeatable, accepts `--fn=<pattern>`): Case-insensitive substring or `*` glob wildcard filter applied across `--disasm-only`, `--forms`, `--summary`, and default mode.
+- **`--no-annotate`**: Suppresses inline disassembly annotations when raw canonical instruction text is preferred. Passing more than one of `--forms`, `--disasm-only`, or `--summary` exits with status `2`.
+- **Inline Ivory Annotations (`disasm-context` / `format-disassembly`)**: Annotates relative branch/loop target PCs (`-> @+0x0D:E (hw 0x1A, +23hw)`), `LDB`/`DPB` byte specs (`(byte sz pos) <hi:lo>`), internal register names (`reg=BAR-0`, `reg=TOS`), `finish-call-n` disposition/arg counts (`call(:value, 5 args)`), `memory-read` cycles (`mem=RAW-READ`), entry words, local variable slots (`FP|n`/`LP|n`), instance/lexical variables, open-coded constants, and `CALL` targets without breaking canonical `cl:read` syntax.
+
+### Programmatic Lisp API (`inspect-container` & Top-Level `ivasm` Package)
+
+`inspect-container` and `detect-format-from-octets` are defined in `ivasm.core` (`format-protocol.lisp`) and re-exported with identical symbol identity from `ivasm.formats`, `ivasm.cli`, and the top-level `ivasm` convenience package:
+
+```lisp
+;; Inspect any container file by path (auto-detects .prom/.fep/.flod/.ibin/.sync.~N~)
+(ivasm.formats:inspect-container "genera-original/sys.sct/ifep/i328-framethrower.sync.~1~")
+
+;; Capture formatted report + structured metadata plist programmatically (stream = NIL)
+(multiple-value-bind (report meta)
+    (ivasm:inspect-container #P"probe.ibin.~17~" nil)
+  (values report meta))
+
+;; Backwards-compatible 3-argument protocol call
+(ivasm.formats:inspect-container (ivasm.core:find-format :ibin-fasl) octets *standard-output*)
+```
 
 ---
 
@@ -60,25 +95,25 @@ Accepted `--format` values: `raw-words` (`raw`), `ifep-prom` (`prom`), `ifep-fep
 
 ```text
 tools/ivasm/
-├── Makefile                    # test-sbcl, test-ecl, test-clisp, test-golden-c, test-real-media, test-all
+├── Makefile                    # test, test-sbcl, test-ecl, test-clisp, test-cli, test-golden-c, test-real-media, test-ibin-corpus
 ├── ivasm.asd                   # Optional ASDF system definition (zero external dependencies)
 ├── bin/ivasm                   # Portable POSIX launcher (IVASM_LISP=sbcl|ecl|clisp)
 ├── src/
-│   ├── package.lisp            # Packages: ivasm.core, ivasm.ivory, ivasm.framethrower, ivasm.formats, ivasm.cli
+│   ├── package.lisp            # Packages: ivasm, ivasm.compat, ivasm.core, ivasm.ivory, ivasm.framethrower, ivasm.formats, ivasm.cli
 │   ├── compat.lisp             # Portable CLI args, exit, binary octet I/O, define-constant (SBCL/ECL/CLISP)
 │   ├── ir.lisp                 # IR structs (ir-module, ir-section, ir-fixup) & recursive (:include ...) reader
 │   ├── arch-protocol.lisp      # CLOS generics: arch-word-spec, arch-expand-macro, arch-pack-section-items, arch-resolve-fixup, arch-decode-region
-│   ├── format-protocol.lisp    # CLOS generics: read-container, write-container, inspect-container
+│   ├── format-protocol.lisp    # CLOS generics: read-container, write-container, inspect-container + detect-format-from-octets
 │   ├── assembler.lisp          # Two-pass global assembler (macro expansion -> layout -> cross-section fixups)
-│   ├── disassembler.lisp       # Container disassembly to canonical S-expression string
-│   ├── cli.lisp                # CLI parser & subcommand dispatch
+│   ├── disassembler.lisp       # Generic disassembler, disasm-context hook, disassemble-words, format-disassembly
+│   ├── cli.lisp                # CLI parser & subcommand dispatch (asm, disasm, inspect, unbin, verify-roundtrip, split/join-prom)
 │   ├── load.lisp               # Plain CL loader (used by bin/ivasm & Makefile without requiring ASDF)
 │   ├── arch/
 │   │   ├── ivory/
-│   │   │   ├── word.lisp       # 40-bit word helpers, 4 CDR codes, 64 DTP tags, internal register names
+│   │   │   ├── word.lisp       # 40-bit word helpers, 4 CDR codes, 64 DTP tags, internal register & memory-cycle names
 │   │   │   ├── opcodes.lisp    # Complete 256-entry Ivory Rev 4/4A opcode table & operand formats
-│   │   │   ├── codec.lisp      # Halfword/fullword encoder & decoder, 10-bit branch & call fixups
-│   │   │   └── macros.lisp     # Built-in Ivory assembly macro kit (defproc, pma-read/write, defstring, ...)
+│   │   │   ├── codec.lisp      # Halfword/fullword encoder & decoder, branch/byte-spec/entry/call annotations
+│   │   │   └── macros.lisp     # Built-in Ivory assembly macro kit (defproc, pma-read/write, defstring, def-ibin-fn, ...)
 │   │   └── framethrower/
 │   │       └── backend.lisp    # Skeleton backends: :framethrower-avp (64-bit) and :framethrower-asq (32-bit)
 │   └── formats/
@@ -86,11 +121,17 @@ tools/ivasm/
 │       ├── ifep-prom.lisp      # :ifep-prom (IFEP promJ/H/E, section checksums, 64 KiB split/join)
 │       ├── ifep-fep.lisp       # :ifep-fep (1,280B pages, 20B tag-first chunks, Page 0 descriptors, ones-comp checksum)
 │       ├── ifep-flod.lisp      # :ifep-flod (IFEP overlayH v1, 64-bit Kernel UID, command table)
-│       └── ibin-fasl.lisp      # :ibin-fasl (#xF013 QFASL/IBIN decoder + round-trip serializer)
+│       ├── ibin-codec.lisp     # 42-opcode Genera Ivory .IBIN/.SYNC FASL wire codec & v5 dumper
+│       └── ibin-fasl.lisp      # :ibin-fasl container backend, inspect, lossless unbin & --forms/--disasm-only/--summary views
 └── tests/
-    ├── suite.lisp              # Portable unit tests (run on SBCL, ECL, and CLISP)
+    ├── suite.lisp              # Portable unit test harness (SBCL, ECL, and CLISP)
+    ├── test-ivory-isa.lisp     # 256 opcodes, packing, branch/byte-spec/reg/context annotations
+    ├── test-formats.lisp       # Synthetic container round-trips & inspect-container multi-package checks
+    ├── test-ibin.lisp          # .IBIN authoring, round-trip, normalized headers, --forms/--disasm-only/--summary/--fn
+    ├── test-cli.sh             # End-to-end bin/ivasm CLI flag, error-handling, and real-media smoke tests
     ├── test-golden-c.lisp      # 304-case C (emu/build/test_disasm) <-> CL syntax/encoding cross-check
-    └── test-real-media.lisp    # 0-diff round-trip verification on authentic local PROM/.fep/.flod/.ibin files
+    ├── test-real-media.lisp    # 0-diff round-trip & perf checks on local PROM/.fep/.flod/.ibin/.sync files
+    └── test-ibin-corpus.lisp   # Full local Genera .ibin/.sync corpus 0-diff round-trip gate
 ```
 
 ### Registered Architectures
@@ -191,7 +232,7 @@ Macros expand recursively in Pass 1 before instruction packing and fixup resolut
 | `:ifep-prom` | `IFEP prom<ver>` (`J`/`H`/`E`) | 30-byte header (`"IFEP prom" + ver + 5×u32`), checksummed `(vma, nwords, 5B words, u32 byte-sum)` sections, `(entry_vma, 0xFFFFFFFF)` footer, plus 64 KiB `115988`/`115989` split/join |
 | `:ifep-fep` | Disk-resident `.fep` kernel | 1,280-byte pages (64 × 20-byte tag-first chunks: 4 tag bytes + 4 u32 LE payload words), Page 0 3-word descriptors (`target_vma, spec, source`), inline patches, and 32-bit ones-complement end-around-carry checksum (`w[5]`) |
 | `:ifep-flod` | `IFEP overlayH` v1 dynamic overlay | `"IFEP overlayH"` header, 64-bit Kernel Build UID (`5c3931aef3e75a93` for IFEP 328), command directory (`name`, `doc`, resolved `:entry` VMA), and checksummed overlay sections (typically `0xF8001100+`) |
-| `:ibin-fasl` | `#xF013` QFASL / IBIN compiled Lisp | Opcode-level QFASL/IBIN parser, `inspect` summary, and 0-diff round-trip serializer |
+| `:ibin-fasl` | `#xF013` QFASL / IBIN / SYNC FASL v5 | Complete 42-opcode wire codec, high-level authoring emitter, `inspect-container` metadata, lossless `unbin` + `--forms`/`--disasm-only`/`--summary`/`--fn` views, and 0-diff round-trip serializer |
 
 ---
 
@@ -200,22 +241,29 @@ Macros expand recursively in Pass 1 before instruction packing and fixup resolut
 Run the full multi-CL and cross-implementation test matrix from [`tools/ivasm/Makefile`](../tools/ivasm/Makefile):
 
 ```bash
-# Run individual CL runtime suites (9/9 unit tests each)
+# Default suite: SBCL unit tests (24/24) + CLI suite (34/34) + Golden C<->CL (304/304)
+make -C tools/ivasm test
+
+# Run individual CL runtime suites (24/24 unit tests each)
 make -C tools/ivasm test-sbcl
 make -C tools/ivasm test-ecl
 make -C tools/ivasm test-clisp
+
+# CLI flag, mutual-exclusion, inspect, and unbin view tests (34/34)
+make -C tools/ivasm test-cli
 
 # 304-case C (emu/src/ivory_disasm.c) <-> CL syntax & encoding cross-check
 make -C emu tests-build
 make -C tools/ivasm test-golden-c
 
-# Byte-exact 0-diff round-trip checks against local user-supplied PROM/.fep/.flod/.ibin media
+# Byte-exact 0-diff round-trip checks against local PROM/.fep/.flod/.ibin/.sync media (34/34)
 make -C tools/ivasm test-real-media
 
-# Run all 5 gates in sequence
-make -C tools/ivasm test-all
+# Full local Genera .ibin/.sync corpus round-trip gate (1,354/1,354, 0 diffs)
+make -C tools/ivasm test-ibin-corpus
 ```
 
-- **`test-sbcl` / `test-ecl` / `test-clisp`**: verifies 40-bit word encoding, halfword packing, CDR-Jump, fullword calls, branch fixups, macro expansion, `:ifep-prom` / `:ifep-fep` / `:ifep-flod` / `:ibin-fasl` containers, and FrameThrower skeleton backends with zero SBCL warnings.
+- **`test-sbcl` / `test-ecl` / `test-clisp`**: verifies 40-bit word encoding, halfword packing, CDR-Jump, fullword calls, branch fixups, macro expansion, disassembler annotation hooks, `:ifep-prom` / `:ifep-fep` / `:ifep-flod` / `:ibin-fasl` containers, `inspect-container` package ergonomics, `unbin` views/filters, and FrameThrower skeleton backends with zero SBCL warnings.
+- **`test-cli`**: runs `tests/test-cli.sh` against `bin/ivasm`, testing `--help`, mutually exclusive view flag errors (exit `2`), `inspect` on `.ibin`/`.sync.~1~`, and `unbin --forms` / `--disasm-only` / `--summary` / `--fn` / `--no-annotate`.
 - **`test-golden-c`**: executes `emu/build/test_disasm --emit-golden` to export 304 representative Ivory instructions in canonical Lisp S-expression form and confirms `tools/ivasm/` reassembles every single one back to the exact original 40-bit word.
-- **`test-real-media`**: automatically skips absent git-ignored media and verifies 0-byte-diff round-trips on any locally present Boot PROM dumps, `.fep` kernels, `.flod` overlays, and `.ibin` files.
+- **`test-real-media` & `test-ibin-corpus`**: automatically skip absent git-ignored media and verify 0-byte-diff round-trips on locally present Boot PROM dumps, `.fep` kernels, `.flod` overlays, FrameThrower `.ibin` + `.sync.~1~` files (plus `<1s` `microload-74.ibin --summary` performance), and the full Genera `.ibin`/`.sync` corpus.

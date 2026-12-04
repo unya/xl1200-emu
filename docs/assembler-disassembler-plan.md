@@ -1,6 +1,6 @@
 # Multi-Architecture Common Lisp Assembler & Disassembler Plan (`tools/ivasm/`)
 
-> **Status: Implemented (`[DONE]` — Phases 1–3; Phase 4 standalone ECL packaging deferred)** — Implemented as zero-dependency portable ANSI Common Lisp (`tools/ivasm/`, ASDF system `ivasm` + pure-CL `src/load.lisp`) verified on **SBCL**, **ECL**, and **CLISP**, with 100% C ↔ CL S-expression parity against `emu/src/ivory_disasm.c` and 0-byte-diff round-trips on authentic `IFEP promJ`, `.fep`, and `.flod` binaries. See [`docs/ROADMAP.md`](ROADMAP.md).
+> **Status: Implemented (`[DONE]` — Phases 1–3; Phase 4 standalone ECL packaging deferred)** — Implemented as zero-dependency portable ANSI Common Lisp (`tools/ivasm/`, ASDF system `ivasm` + pure-CL `src/load.lisp`) verified on **SBCL**, **ECL**, and **CLISP**, with 100% C ↔ CL S-expression parity (`304/304`) against `emu/src/ivory_disasm.c`, full 42-opcode `.ibin`/`.sync` FASL v5 authoring + `unbin` reverse-engineering views (`--forms`, `--disasm-only`, `--summary`, `--fn`, `--no-annotate`, inline annotations), and 0-byte-diff round-trips on authentic `IFEP promJ`, `.fep`, `.flod`, and `1,354/1,354` Genera `.ibin`/`.sync` binaries. See [`docs/ROADMAP.md`](ROADMAP.md) and [`docs/ivory-assembler.md`](ivory-assembler.md).
 
 **Target Toolchain:** Standalone portable ANSI Common Lisp (`tools/ivasm/`, ASDF system `ivasm`) — zero `libivory_core` ABI impact  
 **Reference Sources:** [`emu/include/ivory_hw.h`](../emu/include/ivory_hw.h), [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](instruction-set-lexicon.md), [`docs/boot-rom.md`](boot-rom.md), [`docs/ifep-file-formats-and-decompilation.md`](ifep-file-formats-and-decompilation.md), and local-only `genera-original/sys.sct/i-compiler/`
@@ -149,13 +149,18 @@ tools/ivasm/
 │   │   ├── ifep-prom.lisp         # IFEP prom container (rom.dump + split 115988/115989)
 │   │   ├── ifep-fep.lisp          # .fep kernel/BOL (1,280B 20-byte-chunk interleaved pages)
 │   │   ├── ifep-flod.lisp         # .flod overlay ("IFEP overlayH", UID, command directory)
-│   │   └── ibin-fasl.lisp         # .ibin FASL parser/disassembler (+ Phase 3 emitter)
-│   └── cli.lisp                   # Subcommands: asm, disasm, inspect, verify-roundtrip
+│   │   ├── ibin-codec.lisp        # 42-opcode .ibin/.sync FASL wire codec & v5 dumper
+│   │   └── ibin-fasl.lisp         # .ibin/.sync FASL container backend, inspect & unbin views
+│   └── cli.lisp                   # Subcommands: asm, disasm, inspect, unbin, verify-roundtrip, split/join-prom
 └── tests/
     ├── suite.lisp                 # Portable test runner (no external test framework needed)
-    ├── test-ivory-isa.lisp        # All 256 opcodes, Formats 1-4, CDR-JUMP, branch bounds
-    ├── test-formats.lisp          # Synthetic IFEP prom, .fep, .flod, .ibin round-trips
-    └── test-real-media.lisp       # Optional bit-exact round-trip on local ROM/IFEP (SKIP if absent)
+    ├── test-ivory-isa.lisp        # All 256 opcodes, Formats 1-4, CDR-JUMP, branch/byte-spec/context annotations
+    ├── test-formats.lisp          # Synthetic IFEP prom, .fep, .flod, .ibin round-trips & inspect-container
+    ├── test-ibin.lisp             # .ibin authoring, round-trip, normalized headers, --forms/--disasm-only/--summary/--fn
+    ├── test-cli.sh                # CLI flag, mutual-exclusion, inspect, and unbin smoke tests
+    ├── test-golden-c.lisp         # 304-case C <-> CL cross-check
+    ├── test-real-media.lisp       # Optional bit-exact round-trip on local ROM/IFEP/FrameThrower media
+    └── test-ibin-corpus.lisp      # Full local Genera .ibin/.sync corpus round-trip gate
 ```
 
 ### 3.2 Multi-CL Portability Policy (SBCL, ECL, CLISP)

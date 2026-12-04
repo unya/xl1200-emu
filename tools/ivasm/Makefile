@@ -5,7 +5,9 @@ SBCL ?= sbcl
 ECL ?= ecl
 CLISP ?= clisp
 
-.PHONY: test-sbcl test-ecl test-clisp test-all test-golden-c test-real-media test-ibin-corpus
+.PHONY: test test-sbcl test-ecl test-clisp test-cli test-all test-golden-c test-real-media test-ibin-corpus
+
+test: test-sbcl test-cli test-golden-c
 
 test-sbcl:
 	@echo "=== [SBCL] Running ivasm test suite ==="
@@ -20,6 +22,9 @@ test-ecl:
 test-clisp:
 	@echo "=== [CLISP] Running ivasm test suite ==="
 	$(CLISP) -norc -q -i src/load.lisp tests/suite.lisp
+
+test-cli:
+	@bash tests/test-cli.sh
 
 test-golden-c:
 	@echo "=== [C <-> CL Golden Cross-Check] ==="
@@ -42,4 +47,4 @@ test-ibin-corpus:
 	$(SBCL) --noinform --non-interactive \
 		--load src/load.lisp --load tests/test-ibin-corpus.lisp
 
-test-all: test-sbcl test-ecl test-clisp test-golden-c test-real-media test-ibin-corpus
+test-all: test-sbcl test-ecl test-clisp test-cli test-golden-c test-real-media test-ibin-corpus

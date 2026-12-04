@@ -4,17 +4,21 @@
 
 (in-package #:cl-user)
 
-(let ((files (directory "../../genera-original/**/*.ibin.*")))
+(let* ((ver-files (directory "../../genera-original/**/*.ibin.*"))
+       (unver-files (directory "../../genera-original/**/*.ibin"))
+       (sync-files (directory "../../genera-original/sys.sct/ifep/i328-framethrower.sync.*"))
+       (files (remove-duplicates (append ver-files unver-files sync-files)
+                                 :test #'equal)))
   (if (null files)
       (progn
-        (format t "  SKIP ibin corpus (../../genera-original/**/*.ibin.* absent)~%")
+        (format t "  SKIP ibin corpus (../../genera-original/**/*.ibin* absent)~%")
         (ivasm.compat:exit-process 0))
       (let ((passed 0)
             (failed 0)
             (total-bytes 0)
             (total-fns 0)
             (total-slots 0))
-        (format t "Testing ~D authentic Genera .IBIN files (parse -> disasm -> asm -> 0-diff)...~%"
+        (format t "Testing ~D authentic Genera .IBIN/.SYNC files (parse -> disasm -> asm -> 0-diff)...~%"
                 (length files))
         (dolist (p files)
           (handler-case

@@ -43,9 +43,17 @@
                   (vector-push-extend 0 out)
                   (vector-push-extend 0 out)))))))))
 
-(defmethod inspect-container ((fmt raw-words-format) octets stream)
-  (let ((len (length octets)))
-    (format stream "Format : :raw-words~%")
-    (format stream "Bytes  : ~D (~D x 5-byte words)~%" len (floor len 5))))
+(defmethod inspect-container ((fmt raw-words-format) &optional octets (stream *standard-output*))
+  (let* ((len (length octets))
+         (stride (if (= (mod len 5) 0) 5
+                     (if (= (mod len 8) 0) 8 5)))
+         (nwords (floor len stride))
+         (meta (list :format :raw-words :bytes len :stride stride :words nwords)))
+    (flet ((emit (out)
+             (format out "Format : :raw-words~%")
+             (format out "Bytes  : ~D (~D x ~D-byte words)~%" len nwords stride)))
+      (if stream
+          (progn (emit stream) meta)
+          (values (with-output-to-string (s) (emit s)) meta)))))
 
 (register-format (make-instance 'raw-words-format))
