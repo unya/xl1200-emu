@@ -144,16 +144,25 @@ Matches `IvoryOpcode` in [ivory_hw.h](ivory_hw.h) and `k_implemented_opcode[256]
 
 ## 5. Arithmetic, `-NO-POP` Predicates & Weitek W3x64 FPA Execution
 
-- **Fixnum & Single-Float Fast Paths (`isa_arith.c`)**:
-  - Same-tag `DTP_FIXNUM` arithmetic executes natively in 32-bit signed arithmetic; 32-bit signed overflow or mixed/non-fixnum operands post-trap to `IVORY_TRAP_ARITH_EXCEPTION_BASE + ((op & #o37) << 6) | ((dtp1 & 7) << 3) | (dtp2 & 7)`.
-  - `DTP_SINGLE_FLOAT` fast paths in `isa_arith.c` route through `ivory_fpa_exec_single_op()` (`emu/src/fpa_w3x64.c`) so rounding modes (`SR0<2:1>`) and exception traps (`SR2`) match the W3x64 hardware coprocessor exactly.
+- **Fixnum & Single-Float Fast Paths (`isa_arith.c`, `isa_stack.c`)**:
+  - Same-tag `DTP_FIXNUM` arithmetic executes natively in 32-bit signed arithmetic; when the Weitek W3x64 FPA is enabled, Rev 4/4A also executes fixnum `MULTIPLY` (`#o202`) on the FPA (`#o374`) so 32-bit overflow latches `SR3.IOVF` and `SR11.FPEX_TAKEN` for `sys2/bignum.lisp`.
+  - When `fp_coprocessor_present` is set, single-float `+ - * /`, `UNARY-MINUS` (`#o114`), comparisons (`#o260..#o266`), and `ZEROP`/`MINUSP`/`PLUSP` (`#o034..#o036`) execute on the W3x64 FPA so `SINGLE-FLOAT-TRAP-BODY` inspects authentic FPA registers and status on arithmetic exceptions; non-FPA single-float instructions (`MIN`/`MAX`/`INCREMENT`/`DECREMENT`) trap to Lisp.
 - **`-NO-POP` Binary Predicate Trap Contract (`iarithdefs.lisp:221-252`, `isa_stack.c`)**:
   - `EQUAL-NUMBER-NO-POP` (`#o264`), `LESSP-NO-POP` (`#o265`), `GREATERP-NO-POP` (`#o266`), `EQL-NO-POP` (`#o267`), `LOGTEST-NO-POP` (`#o277`), and `UNSIGNED-LESSP-NO-POP` (`#o335`) normally keep `arg1` on the stack and push the boolean result above it.
   - When an operand type forces an **arithmetic post-trap**, Genera's software handler returns `(VALUES arg1 result)` (2 values). Hardware therefore **pops `arg1` before pushing the trap frame** (`take_pred_arith_trap2`) so returning 2 values overwrites `arg1` and pushes `result` without shifting `SP` by `+1`.
 - **Weitek W3x64 Coprocessor Execution Sequence (`fpa_w3x64.c`)**:
-  1. Software stages `R0_HI` (`#o0000`) / `R0_LO` (`#o0002`) and `R1_LO` (`#o0003`) via `COPROCESSOR-WRITE` (`#o157`).
-  2. Writing `R1_HI` to an operation trigger port (`opcode + 1`) executes the IEEE-754 single/double operation (add, sub, mul, div, sqrt, neg, abs, compare, fix/float conversions) under the active `SR0` rounding mode, latches `SR3`/`SR6`/`SR11`, and sets `last_fpex` if any unmasked `SR2` exception fires.
-  3. Software reads results from `#o0002` (`RES_HI`: tagged `DTP_SINGLE_FLOAT` if `!last_fpex`, else `DTP_FIXNUM` signaling software trap recovery), `#o0003` (`RES_LO`), or `#o0400`; for comparisons, reading `opcode + 2` returns `T`, `NIL`, or `DTP_FIXNUM 0` on `last_fpex`.
+  1. Software stages `R0_HI` (`#o0000`) / `R0_LO` (`#o0002`) and `R1_LO` (`#o0003`) via `COPROCESSOR-WRITE` (`#o157`); 32-bit integers occupy `R0<52:21>` / `R1<52:21>`.
+  2. Writing `R1_HI` to an operation trigger port (`opcode + 1`) executes the IEEE-754 single/double/integer operation under `SR0` rounding, clears `R0_LO = 0` on single-precision outputs, advances the `SR4..SR10` status queue (leaving it untouched on compares), and sets `SR11<7>` (`FPEX_TAKEN`) on enabled exceptions or any underflow.
+  3. Every FPA read returns `DTP_FIXNUM` while `SR11<7>` (`FPEX_TAKEN`) is set, `DTP_NULL` while busy, and `DTP_SINGLE_FLOAT` otherwise (`#o0002` `R0_HI`, `#o0003` `R0_LO`, `#o0400` integer `R0<52:21>`, `opcode + 2` predicate bit `<0>`).
+
+---
+
+## 5.1 Instance-Variable, Bus-Array & Logic-Variable Contracts
+
+- **Instance-Variable Instructions (`#o110..#o113`, `#o320..#o323`)**: All 8 opcodes take the raw 8-bit `operand<7:0>` as the slot index **ignoring addressing-mode bits `<9:8>`** (CLOS encodes non-3 mode bits). A non-fixnum mapping-table entry (e.g., CLOS reader/writer function) raises an **instruction exception** (`#o4000 + opcode`), and `MOVEM-INSTANCE-VARIABLE` (`#o321`) **pops `VAL` before pushing the trap frame** because `debugger/itrap.lisp:1340-1342` returns `(VALUES VAL)`.
+- **Physical Bus Arrays (`fast-aref-1` / `fast-aset-1`)**: Array register bases may carry `DTP-PHYSICAL-ADDRESS` (created by `sys:make-bus-array` for VMEbus color framebuffers); element loads/stores must preserve the base's tag rather than coercing to `DTP-LOCATIVE`. Stale (event-count mismatch) short-prefix array registers are rebuilt in hardware; packed byte-array backing words must carry `DTP-FIXNUM` (`IVORY_REV4_USTATE_BYTE_ARRAY_WORD_TYPE_CHECK = 0x0048`).
+- **Logic-Variable Instructions (Joshua / Jericho)**: `DEREFERENCE` (`#o013`) follows forwarding/EVCP chains via `DATA_READ` and converts `DTP-LOGIC-VARIABLE` to `DTP-EXTERNAL-VALUE-CELL-POINTER`; `LOGIC-TAIL-TEST` (`#o014`) maps `LIST`/`LIST-INSTANCE` → `NIL`, `EVCP` → `T`, else instruction exception; `PUSH-GLOBAL-LOGIC-VARIABLE` (`#o055`) allocates via **`BAR-2`** (writing self-pointing `DTP-LOGIC-VARIABLE` via `DATA_WRITE`, pushing `EVCP`, incrementing `BAR-2`); `PUSH-LOCAL-LOGIC-VARIABLES` (`#o103`) pushes `N` self-pointing `DTP-LOGIC-VARIABLE` cells; `UNIFY` (`#o237`) raises an instruction exception.
+- **Instruction-Fetch Transport Trap**: Fetching an instruction word (such as a fullword constant in compiled code) from a page whose `PHT1.transport_trap == 1` must raise `IVORY_TRAP_TRANSPORT` (`#o5106`, `fault_vma = pc_vma`) whenever the fetched word is a pointer into condemned oldspace.
 
 ---
 

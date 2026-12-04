@@ -66,10 +66,12 @@ extern "C" {
 #define IVORY_HALFWORD_MASK      UINT32_C(0x0003FFFF)
 
 /*
- * Authentic XL1200 / Ivory Rev 4 macroinstruction-to-microsecond pacing (~4 MIPS
- * at 8-10 MHz clock). One microsecond advances every IVORY_INSTRS_PER_US
- * instructions, so Genera's 2.5 ms periodic timer (*TIMER-PERIOD* = 25000 ticks
- * at 10 MHz) fires every 10,000 instructions.
+ * Emulator macroinstruction-to-microsecond pacing constant.
+ * Authentic Merlin-II XL1200 hardware uses a 61.5 MHz Valpey-Fisher VF155
+ * oscillator (~30.75 MHz /2 processor clock, ~7.4 MIPS on (fib 30)) plus a
+ * 1 MHz timer reference. One virtual microsecond advances every
+ * IVORY_INSTRS_PER_US instructions, so Genera's 2.5 ms periodic timer
+ * (*TIMER-PERIOD* = 25000 ticks at 10 MHz) fires every 10,000 instructions.
  */
 #define IVORY_INSTRS_PER_US      4U
 
@@ -1157,6 +1159,7 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define MERLIN_SERIAL_DMA_BUF_WORDS      UINT32_C(0x00000E00) /* #o7000 words        */
 #define MERLIN_SCSI_IO_BUF_BASE_PMA      UINT32_C(0x40005000) /* + #o50000           */
 #define MERLIN_SCSI_IO_BUF_WORDS         UINT32_C(0x00002000) /* #o20000 words       */
+#define MERLIN_IO0_MAC_MIRROR_PMA        UINT32_C(0x41008000) /* 6-byte MAC mirror   */
 
 #define MERLIN_ESDI_CABLE_STATUS_PMA     UINT32_C(0x44014000)
 #define MERLIN_SERIAL_CTRL_PMA           UINT32_C(0x44014800) /* #o10400244000       */
@@ -1180,19 +1183,25 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define ETH_82586_CTRL_INHIBIT_RESET     UINT32_C(0x80)       /* <7>: 0=reset, 1=run */
 #define ETH_82586_CTRL_CA                UINT32_C(0x40)       /* <6>: 1->0 CA pulse  */
 #define ETH_82586_CTRL_INHIBIT_LOOPBACK  UINT32_C(0x20)       /* <5>: 0=ext loopback */
-#define MERLIN_VIDEO_8158_DATA_PMA       UINT32_C(0x4402D000) /* #o10400550000       */
-#define MERLIN_VIDEO_8158_CTRL_PMA       UINT32_C(0x4402D001) /* #o10400550001       */
-#define MERLIN_VRAM_BASE_PMA             UINT32_C(0x48000000) /* 512 KW monochrome   */
+#define MERLIN_VIDEO_SCN2674_DATA_PMA    UINT32_C(0x4402D000) /* #o10400550000 SCN2674 IR port  */
+#define MERLIN_VIDEO_SCN2674_CTRL_PMA    UINT32_C(0x4402D001) /* #o10400550001 SCN2674 cmd port */
+/* Legacy aliases preserved for source compatibility (real IC is Signetics SCN2674 AVDC) */
+#define MERLIN_VIDEO_8158_DATA_PMA       MERLIN_VIDEO_SCN2674_DATA_PMA
+#define MERLIN_VIDEO_8158_CTRL_PMA       MERLIN_VIDEO_SCN2674_CTRL_PMA
+#define MERLIN_VRAM_BASE_PMA             UINT32_C(0x48000000) /* 64 KW real / 512 KW backing */
 
 /* Merlin I/O Board 1 (unpopulated -> bus fault) & VME / VIC068 */
 #define MERLIN_IO_BOARD1_BASE_PMA        UINT32_C(0x50000000)
 #define MERLIN_VIC068_BASE_PMA           UINT32_C(0x88000000)
-#define MERLIN_VME_CTL0_BASE_PMA         UINT32_C(0x80000000) /* 0x80000000..0x8000000F */
-#define MERLIN_VME_CTL1_BASE_PMA         UINT32_C(0x8FF80000) /* 0x8FF80000..0x8FF8000F */
+#define MERLIN_VME_SLAVE_TRIGGER_PMA     UINT32_C(0x88000000) /* Merlin-II VME slave trigger    */
+#define MERLIN_VME_VIC_AMOD_PMA          UINT32_C(0x8800022D) /* VIC068 Address Modifier reg    */
+#define MERLIN_VME_VIC_BESR_PMA          UINT32_C(0x8800022E) /* VIC068 Bus Error Status reg    */
+#define MERLIN_VME_CTL0_BASE_PMA         UINT32_C(0x80000000) /* 0x80000000..0x8000000F         */
+#define MERLIN_VME_CTL1_BASE_PMA         UINT32_C(0x8FF80000) /* Merlin-I (XL400) VME control   */
 
 /*
- * Merlin-II Processor Configuration Register (software/diagnostic view)
- * Source: io-register-definitions.lisp:18-45
+ * Merlin-II Processor Configuration Register (emulator diagnostic view;
+ * preserved for ABI v4 struct layout stability)
  */
 typedef union MerlinProcessorConfigReg {
     uint32_t raw;
@@ -1208,8 +1217,8 @@ typedef union MerlinProcessorConfigReg {
 } MerlinProcessorConfigReg;
 
 /*
- * Merlin-II Processor Control Register
- * Source: io-register-definitions.lisp:47-105
+ * Merlin-II Processor Control Register (emulator diagnostic view;
+ * preserved for ABI v4 struct layout stability)
  */
 typedef union MerlinProcessorControlReg {
     uint32_t raw;

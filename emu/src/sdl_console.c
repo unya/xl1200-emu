@@ -257,7 +257,7 @@ void sdl_console_set_media_label(Xl1200Console *con, uint8_t target_id, const ch
 }
 
 /* ========================================================================== *
- * Viewport Resolution (Overscan Trim vs Full 1152x896)                       *
+ * Viewport Resolution (Overscan Trim vs Full 1152x880)                       *
  * ========================================================================== */
 
 static void resolve_viewport(const Xl1200Console *con,
@@ -1281,6 +1281,24 @@ bool sdl_console_prepare_frame(Xl1200Console *con, const IvoryMem *mem) {
     }
     state->mouse_captured_local = con->mouse_captured;
 
+    /* Adapt backing pixel buffer if SCN2674 raster, overscan trim, or status bar changed. */
+    uint32_t want_vw = XL1200_CONSOLE_WIDTH;
+    uint32_t want_vh = XL1200_CONSOLE_HEIGHT;
+    resolve_viewport(con, NULL, NULL, &want_vw, &want_vh);
+    uint32_t want_total_h = con->status_bar_enabled ? (want_vh + XL1200_STATUS_BAR_HEIGHT) : want_vh;
+    if (want_vw > 0U && want_total_h > 0U &&
+        (want_vw != state->width || want_total_h != state->height || want_vh != state->vram_h)) {
+        uint32_t *new_px = (uint32_t *)calloc((size_t)want_vw * (size_t)want_total_h, sizeof(uint32_t));
+        if (new_px) {
+            free(state->pixels);
+            state->pixels = new_px;
+            state->width = want_vw;
+            state->height = want_total_h;
+            state->vram_h = want_vh;
+            state->has_presented = false;
+        }
+    }
+
     bool vram_was_dirty = __atomic_exchange_n(&con->vram_dirty, false, __ATOMIC_ACQ_REL);
     uint64_t panel_sig = compute_panel_sig(con, mem);
     bool hold_active = (con->scsi_led_hold > 0U || con->eth_rx_hold > 0U ||
@@ -1303,6 +1321,22 @@ void sdl_console_flush_present(Xl1200Console *con, bool texture_dirty) {
     SdlConsoleState *state = g_sdl_active_state;
     if (!state || state->owner != con || !state->renderer || !state->texture) {
         return;
+    }
+
+    float tex_w = 0.0f;
+    float tex_h = 0.0f;
+    if (SDL_GetTextureSize(state->texture, &tex_w, &tex_h) &&
+        ((uint32_t)tex_w != state->width || (uint32_t)tex_h != state->height)) {
+        SDL_Texture *new_tex = SDL_CreateTexture(state->renderer,
+                                                 SDL_PIXELFORMAT_ARGB8888,
+                                                 SDL_TEXTUREACCESS_STREAMING,
+                                                 (int)state->width, (int)state->height);
+        if (new_tex) {
+            (void)SDL_SetTextureScaleMode(new_tex, SDL_SCALEMODE_LINEAR);
+            SDL_DestroyTexture(state->texture);
+            state->texture = new_tex;
+            texture_dirty = true;
+        }
     }
 
     if (texture_dirty) {
@@ -1358,6 +1392,25 @@ void sdl_console_present(Xl1200Console *con, const IvoryMem *mem) {
     }
     bool dirty = sdl_console_prepare_frame(con, mem);
     sdl_console_flush_present(con, dirty);
+}
+
+static void sdl_dispatch_key_event(SdlConsoleState *state, Xl1200Console *con,
+                                   uint32_t scancode, bool is_down, bool is_repeat) {
+    if (is_down && is_repeat && con->console_typematic) {
+        if (scancode < 512U &&
+            scancode != (uint32_t)SDL_SCANCODE_LSHIFT &&
+            scancode != (uint32_t)SDL_SCANCODE_RSHIFT &&
+            scancode != (uint32_t)SDL_SCANCODE_LCTRL &&
+            scancode != (uint32_t)SDL_SCANCODE_RCTRL &&
+            state->keymap.pressed_slb[scancode] >= 0) {
+            uint16_t pkt = (uint16_t)(0xC000U |
+                                      ((uint16_t)state->keymap.pressed_slb[scancode] & 0x7FU));
+            keymap_emit_to_console(con, pkt);
+        }
+        return;
+    }
+    ivory_keymap_handle_key(&state->keymap, scancode, is_down, is_repeat,
+                            keymap_emit_to_console, con);
 }
 
 void sdl_console_poll_events(Xl1200Console *con) {
@@ -1421,9 +1474,8 @@ void sdl_console_poll_events(Xl1200Console *con) {
                     }
                 }
 
-                ivory_keymap_handle_key(&state->keymap, (uint32_t)ev.key.scancode,
-                                        is_down, ev.key.repeat,
-                                        keymap_emit_to_console, con);
+                sdl_dispatch_key_event(state, con, (uint32_t)ev.key.scancode,
+                                       is_down, ev.key.repeat);
 
                 if (!is_down && ev.key.scancode == SDL_SCANCODE_RCTRL) {
                     bool solo = state->rctrl_down && !state->rctrl_chorded;
@@ -1482,9 +1534,8 @@ void sdl_console_poll_events(Xl1200Console *con) {
         /* 3. Uncaptured keyboard input (not consumed by UI focus/hotkeys) -> Symbolics */
         if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP) {
             bool is_down = (ev.type == SDL_EVENT_KEY_DOWN);
-            ivory_keymap_handle_key(&state->keymap, (uint32_t)ev.key.scancode,
-                                    is_down, ev.key.repeat,
-                                    keymap_emit_to_console, con);
+            sdl_dispatch_key_event(state, con, (uint32_t)ev.key.scancode,
+                                   is_down, ev.key.repeat);
             continue;
         }
 

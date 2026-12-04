@@ -260,6 +260,7 @@ struct UiWorkbench {
     char            buf_mac[32];
     char            buf_nvram_path[512];
     int             chk_rtc_historical;
+    int             chk_rtc_y2k_shift;
     char            buf_rtc_year[16];
     char            buf_rom_path[512];
     char            buf_rom_hi_path[512];
@@ -479,6 +480,10 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     wb->chk_realtime_clock = c->realtime_clock ? 1 : 0;
     wb->chk_idle_yield = c->idle_yield ? 1 : 0;
     wb->chk_overscan_trim = c->overscan_trim ? 1 : 0;
+    wb->chk_rtc_y2k_shift = (c->identity.rtc_offset_sec == XL1200_RTC_Y2K_SHIFT_SEC) ? 1 : 0;
+    if (wb->chk_rtc_y2k_shift) {
+        wb->chk_rtc_historical = 0;
+    }
     if (wb->buf_rtc_year[0] == '\0') {
         snprintf(wb->buf_rtc_year, sizeof(wb->buf_rtc_year), "1993");
     }
@@ -526,6 +531,26 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
         c->has_custom_mac = true;
     }
     snprintf(c->nvram_path, sizeof(c->nvram_path), "%s", wb->buf_nvram_path);
+    if (wb->chk_rtc_y2k_shift) {
+        c->identity.rtc_offset_sec = XL1200_RTC_Y2K_SHIFT_SEC;
+        c->identity.update_rtc_offset = true;
+    } else if (wb->chk_rtc_historical) {
+        uint32_t yr = 1993U;
+        if (parse_u32_auto(wb->buf_rtc_year, &yr) && yr >= 1980U && yr <= 2099U) {
+            int64_t yy = (int64_t)yr;
+            int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
+            int64_t yoe = yy - era * 400;
+            int64_t doy = (153 * (6 - 3) + 2) / 5 + 15 - 1;
+            int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            int64_t days = era * 146097 + doe - 719468;
+            int64_t target_utc = days * 86400 + 12 * 3600;
+            c->identity.rtc_offset_sec = target_utc - (int64_t)time(NULL);
+            c->identity.update_rtc_offset = true;
+        }
+    } else if (c->identity.rtc_offset_sec == XL1200_RTC_Y2K_SHIFT_SEC) {
+        c->identity.rtc_offset_sec = 0;
+        c->identity.update_rtc_offset = true;
+    }
     snprintf(c->rom_path, sizeof(c->rom_path), "%s", wb->buf_rom_path);
     snprintf(c->rom_hi_path, sizeof(c->rom_hi_path), "%s", wb->buf_rom_hi_path);
     snprintf(c->kernel_path, sizeof(c->kernel_path), "%s", wb->buf_kernel_path);
@@ -2152,7 +2177,10 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             }
 
             mu_layout_row(ctx, 3, (int[]){ 168, 180, -1 }, rh_btn);
-            mu_checkbox(ctx, "Historical RTC", &wb->chk_rtc_historical);
+            if (mu_checkbox(ctx, "Historical RTC", &wb->chk_rtc_historical) &&
+                wb->chk_rtc_historical) {
+                wb->chk_rtc_y2k_shift = 0;
+            }
             mu_textbox(ctx, wb->buf_rtc_year, (int)sizeof(wb->buf_rtc_year));
             if (mu_button(ctx, "Save NVRAM Now")) {
                 char err[256] = "";
@@ -2164,6 +2192,23 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                         wb_set_status(wb, err[0] ? err : "NVRAM save failed");
                     }
                 }
+            }
+
+            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);
+            if (mu_checkbox(ctx, "-28y Y2K shift (Genera 8.3)", &wb->chk_rtc_y2k_shift)) {
+                if (wb->chk_rtc_y2k_shift) {
+                    wb->chk_rtc_historical = 0;
+                }
+                wb_stage_setup_to_cfg(wb);
+                if (wb->host.board) {
+                    wb_lock(wb);
+                    wb->host.board->nvram.time_offset_sec =
+                        wb->host.cfg ? wb->host.cfg->identity.rtc_offset_sec : 0;
+                    wb_unlock(wb);
+                }
+                wb_set_status(wb, wb->chk_rtc_y2k_shift
+                                      ? "RTC offset: -28y Y2K shift (-883612800 s)"
+                                      : "RTC offset: Host UTC (0 s)");
             }
         } else if (wb->setup_tab == 1) {
             mu_layout_row(ctx, 3, (int[]){ 156, -110, -1 }, rh_inp);
@@ -2213,6 +2258,18 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             mu_checkbox(ctx, "Realtime Microsecond Clock", &wb->chk_realtime_clock);
             mu_checkbox(ctx, "CPU Idle-Yield Power Saving", &wb->chk_idle_yield);
             mu_checkbox(ctx, "Overscan Trim (1084x812)", &wb->chk_overscan_trim);
+            {
+                int chk_typematic = (wb->host.con && wb->host.con->console_typematic) ? 1 : 0;
+                if (mu_checkbox(ctx, "Host Key Repeat (Typematic)", &chk_typematic) &&
+                    wb->host.con) {
+                    wb_lock(wb);
+                    wb->host.con->console_typematic = (chk_typematic != 0);
+                    wb_unlock(wb);
+                    wb_set_status(wb, chk_typematic
+                                          ? "Keyboard: Host typematic repeat enabled"
+                                          : "Keyboard: Authentic SLB (repeat suppressed)");
+                }
+            }
         } else {
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
             mu_label(ctx, "SCSI Targets 0..6 (FEP Units 7..13). Saved to .scm; apply live or on Power On.");
@@ -3481,8 +3538,9 @@ static void ui_draw_video_rec_window(UiWorkbench *wb) {
         }
         wb_unlock(wb);
 
-        uint32_t cap_w = trim ? 1084U : 1152U;
-        uint32_t cap_h = (trim ? 812U : 896U) + (bezel ? (uint32_t)XL1200_STATUS_BAR_HEIGHT : 0U);
+        uint32_t cap_w = trim ? XL1200_OVERSCAN_TRIM_W : XL1200_CONSOLE_WIDTH;
+        uint32_t cap_h = (trim ? XL1200_OVERSCAN_TRIM_H : XL1200_CONSOLE_HEIGHT) +
+                         (bezel ? (uint32_t)XL1200_STATUS_BAR_HEIGHT : 0U);
         cap_w &= ~1U;
         cap_h &= ~1U;
 
@@ -3537,7 +3595,7 @@ static void ui_draw_video_rec_window(UiWorkbench *wb) {
             snprintf(lock_line, sizeof(lock_line),
                      "Geometry locked while recording (%ux%u, %s, %s)",
                      (unsigned)rec_w, (unsigned)rec_h,
-                     trim ? "overscan trimmed" : "full 1152x896",
+                     trim ? "overscan trimmed" : "full 1152x880",
                      bezel ? "LED bezel included" : "VRAM only");
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);
             mu_label(ctx, lock_line);

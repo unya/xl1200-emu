@@ -112,7 +112,7 @@
                 (format nil "(:word :cdr :~A :even ~A :odd ~A)" cdr-kw ev od)))
              ((ivory-word-call-starter-p w)
               (let ((mnem (cdr (assoc dtp +call-starters+))))
-                (if (= cdr +cdr-next+)
+                (if (= cdr +cdr-jump+)
                     (format nil "(~A #x~8,'0X)" mnem ptr)
                     (format nil "(~A #x~8,'0X :cdr :~A)" mnem ptr cdr-kw))))
              (t
@@ -318,7 +318,7 @@ Returns (values word40 fixup-or-nil)."
        (let* ((tgt (first args))
               (cdr-val (if (and (>= (length args) 3) (eq (second args) :cdr))
                            (keyword-to-cdr (third args))
-                           +cdr-next+)))
+                           +cdr-jump+)))
          (cond
            ((integerp tgt)
             (values (make-ivory-word cdr-val call-dtp tgt) nil))
@@ -435,7 +435,7 @@ Returns (values word40 fixup-or-nil)."
                     (max-a (logand (third form) #xFF))
                     (ev-hw (logior (ash op 10) min-a))
                     (od-hw max-a))
-               (vector-push-extend (make-packed-word +cdr-next+ ev-hw od-hw) words)
+               (vector-push-extend (make-packed-word +cdr-jump+ ev-hw od-hw) words)
                (incf cur-vma)))
 
             ;; Fullwords: (word ...) or call starters

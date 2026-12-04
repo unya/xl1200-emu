@@ -20,7 +20,79 @@
 #define IVORY_STACK_CACHE_MASK (IVORY_EMU_STACK_CACHE_SIZE - 1U)
 #define IVORY_CANONICAL_NIL_VMA UINT32_C(0xF8041200)
 #define IVORY_CANONICAL_T_VMA   UINT32_C(0xF8041208)
-#define IVORY_DEFAULT_FP_VMA    UINT32_C(0xF8000000)
+#define IVORY_DEFAULT_FP_VMA    UINT32_C(0xF8000100)
+
+#define K_CPU_POINTER_DTP_MASK (                            \
+    (UINT64_C(1) << DTP_NULL)                         |     \
+    (UINT64_C(1) << DTP_MONITOR_FORWARD)              |     \
+    (UINT64_C(1) << DTP_HEADER_P)                     |     \
+    (UINT64_C(1) << DTP_EXTERNAL_VALUE_CELL_POINTER)  |     \
+    (UINT64_C(1) << DTP_ONE_Q_FORWARD)                |     \
+    (UINT64_C(1) << DTP_HEADER_FORWARD)               |     \
+    (UINT64_C(1) << DTP_ELEMENT_FORWARD)              |     \
+    (UINT64_C(1) << DTP_DOUBLE_FLOAT)                 |     \
+    (UINT64_C(1) << DTP_BIGNUM)                       |     \
+    (UINT64_C(1) << DTP_BIG_RATIO)                    |     \
+    (UINT64_C(1) << DTP_COMPLEX)                      |     \
+    (UINT64_C(1) << DTP_SPARE_NUMBER)                 |     \
+    (UINT64_C(1) << DTP_INSTANCE)                     |     \
+    (UINT64_C(1) << DTP_LIST_INSTANCE)                |     \
+    (UINT64_C(1) << DTP_ARRAY_INSTANCE)               |     \
+    (UINT64_C(1) << DTP_STRING_INSTANCE)              |     \
+    (UINT64_C(1) << DTP_NIL)                          |     \
+    (UINT64_C(1) << DTP_LIST)                         |     \
+    (UINT64_C(1) << DTP_ARRAY)                        |     \
+    (UINT64_C(1) << DTP_STRING)                       |     \
+    (UINT64_C(1) << DTP_SYMBOL)                       |     \
+    (UINT64_C(1) << DTP_LOCATIVE)                     |     \
+    (UINT64_C(1) << DTP_LEXICAL_CLOSURE)              |     \
+    (UINT64_C(1) << DTP_DYNAMIC_CLOSURE)              |     \
+    (UINT64_C(1) << DTP_COMPILED_FUNCTION)            |     \
+    (UINT64_C(1) << DTP_GENERIC_FUNCTION)             |     \
+    (UINT64_C(1) << DTP_SPARE_POINTER_1)              |     \
+    (UINT64_C(1) << DTP_SPARE_POINTER_2)              |     \
+    (UINT64_C(1) << DTP_BOUND_LOCATION)               |     \
+    (UINT64_C(1) << DTP_LOGIC_VARIABLE)               |     \
+    (UINT64_C(1) << DTP_EVEN_PC)                      |     \
+    (UINT64_C(1) << DTP_ODD_PC)                       |     \
+    (UINT64_C(1) << DTP_CALL_COMPILED_EVEN)           |     \
+    (UINT64_C(1) << DTP_CALL_COMPILED_ODD)            |     \
+    (UINT64_C(1) << DTP_CALL_INDIRECT)                |     \
+    (UINT64_C(1) << DTP_CALL_GENERIC)                 |     \
+    (UINT64_C(1) << DTP_CALL_COMPILED_EVEN_PREFETCH)  |     \
+    (UINT64_C(1) << DTP_CALL_COMPILED_ODD_PREFETCH)   |     \
+    (UINT64_C(1) << DTP_CALL_INDIRECT_PREFETCH)       |     \
+    (UINT64_C(1) << DTP_CALL_GENERIC_PREFETCH)              \
+)
+
+static inline bool cpu_is_pointer_dtp(IvoryDataType dtp) {
+    uint32_t t = (uint32_t)dtp;
+    return (t < 64U) && (((K_CPU_POINTER_DTP_MASK >> t) & UINT64_C(1)) != 0U);
+}
+
+static inline bool cpu_is_oldspace_vma(const IvoryCpu *cpu, uint32_t ptr) {
+    uint32_t zone = (ptr >> 27) & 0x1FU;
+    if (zone == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+        return false;
+    }
+    if (zone == IVORY_EPHEMERAL_ZONE) {
+        if ((cpu->zone_oldspace & 1U) != 0U) {
+            return true;
+        }
+        uint32_t level = (ptr >> 21) & 0x1FU;
+        uint32_t half = (ptr >> 26) & 1U;
+        return ((cpu->ephemeral_oldspace >> level) & 1U) == half;
+    }
+    return ((cpu->zone_oldspace >> zone) & 1U) != 0U;
+}
+
+static inline bool cpu_is_stack_cache_shadowed(const IvoryCpu *cpu, uint32_t vma) {
+    uint32_t lo = cpu->stack_cache_lower_bound;
+    if (lo == 0U && cpu->sp.q.pointer == 0U) {
+        return false;
+    }
+    return (uint32_t)(vma - lo) < IVORY_EMU_STACK_CACHE_SIZE;
+}
 
 #if defined(__GNUC__) || defined(__clang__)
 #define IVORY_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -33,18 +105,18 @@
 #endif
 
 static bool cpu_is_in_stack_cache(const IvoryCpu *cpu, uint32_t vma) {
-    if ((uint32_t)(vma - cpu->stack_cache_lower_bound) < IVORY_EMU_STACK_CACHE_SIZE) {
-        return true;
+    /*
+     * Ivory stack-operand references (FP/LP/SP-relative, push, pop, frame header)
+     * resolve via the 128-word stack cache indexed by VMA<6:0>, except for spilled
+     * words immediately below stack_cache_lower_bound ([lb - 128, lb)). This
+     * matches hardware during INVOKE-ON-FEP-STACK and stack switches
+     * (istack.lisp:1546-1555) where FP/SP are relocated before lower_bound updates.
+     */
+    uint32_t lb = cpu->stack_cache_lower_bound;
+    if ((uint32_t)(lb - vma - 1U) < IVORY_EMU_STACK_CACHE_SIZE) {
+        return false;
     }
-    /* During stack switches (istack.lisp:1534-1555), software temporarily moves
-     * stack_cache_lower_bound before updating SP/FP; hardware stack cache RAM
-     * is still directly indexed by VMA<6:0> for the active stack window. */
-    uint32_t sp_vma = (uint32_t)cpu->sp.q.pointer;
-    if ((uint32_t)(sp_vma - cpu->stack_cache_lower_bound) >= IVORY_EMU_STACK_CACHE_SIZE &&
-        (uint32_t)(sp_vma - vma) < IVORY_EMU_STACK_CACHE_SIZE) {
-        return true;
-    }
-    return false;
+    return true;
 }
 
 static IvoryStatus cpu_mem_raw_read_vma(IvoryCpu *cpu, uint32_t vma, IvoryWord *out) {
@@ -162,6 +234,8 @@ void ivory_cpu_reset(IvoryCpu *cpu, uint32_t entry_vma) {
     }
 
     cpu->chip_revision = 4U;
+    cpu->icache_ctrl = 1U;
+    cpu->prefetcher_ctrl = UINT32_C(0xFD);
     cpu->address_mask = UINT32_C(0xFFFFFFFF);
     ivory_fpa_reset(&cpu->fpa);
     cpu->ucode_rom_addr = 0U;
@@ -176,15 +250,16 @@ void ivory_cpu_reset(IvoryCpu *cpu, uint32_t entry_vma) {
     IvoryWord zero_fixnum = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
     cpu->scratchpad[IVORY_REG_TOS - 01000] = nil_word;
     cpu->scratchpad[IVORY_REG_EVENT_COUNT - 01000] = zero_fixnum;
+    /* Boot stack spans 0xF8000100..0xF8000EFF (cleanly below Boot Data Area 0xF8000F00) */
     cpu->scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000] =
-        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_DEFAULT_FP_VMA + 0x0C00U);
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000B00));
     cpu->scratchpad[IVORY_REG_CATCH_BLOCK_LIST - 01000] = nil_word;
     cpu->scratchpad[IVORY_REG_CONTROL_STACK_LIMIT - 01000] =
-        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_DEFAULT_FP_VMA + 0x0A00U);
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000900));
     cpu->scratchpad[IVORY_REG_CONTROL_STACK_EXTRA_LIMIT - 01000] =
-        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_DEFAULT_FP_VMA + 0x0C00U);
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000B00));
     cpu->scratchpad[IVORY_REG_BINDING_STACK_LIMIT - 01000] =
-        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_DEFAULT_FP_VMA + 0x1000U);
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000EFF));
     cpu->scratchpad[IVORY_REG_PHT_MASK - 01000] = zero_fixnum;
     cpu->scratchpad[IVORY_REG_COUNT_MAP_RELOADS - 01000] = zero_fixnum;
     cpu->scratchpad[IVORY_REG_LIST_CACHE_LENGTH - 01000] = zero_fixnum;
@@ -470,6 +545,9 @@ IvoryStatus ivory_cpu_write_internal_reg(IvoryCpu *cpu, uint16_t reg_no, IvoryWo
         if (idx == 0U) {
             return ivory_cpu_write_stack(cpu, (uint32_t)cpu->sp.q.pointer, val);
         }
+        if ((reg_no == IVORY_REG_PHT_BASE || reg_no == IVORY_REG_PHT_MASK) && cpu->mem != NULL) {
+            ivory_mem_invalidate_map_cache(cpu->mem);
+        }
         return IVORY_OK;
     }
 
@@ -515,7 +593,13 @@ IvoryStatus ivory_cpu_write_internal_reg(IvoryCpu *cpu, uint16_t reg_no, IvoryWo
     case 0017U: cpu->zone_oldspace = (uint32_t)val.q.pointer; break;
     case 0021U: cpu->fp_coprocessor_present = (uint32_t)val.q.pointer & 1U; break;
     case 0023U: cpu->preempt_reg = (uint32_t)val.q.pointer & 0x03U; break;
-    case 0024U: cpu->icache_ctrl = (uint32_t)val.q.pointer; break;
+    case 0024U:
+        cpu->icache_ctrl = (uint32_t)val.q.pointer;
+        if (cpu->mem && (cpu->icache_ctrl & 1U) == 0U) {
+            ivory_dcache_flush(cpu->mem->dcache);
+            cpu->mem->map_epoch++;
+        }
+        break;
     case 0025U: cpu->prefetcher_ctrl = (uint32_t)val.q.pointer; break;
     case 0026U:
         cpu->map_cache_ctrl = (uint32_t)val.q.pointer;
@@ -609,7 +693,7 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
     cpu->last_fault_vma = fault_vma;
 
     uint32_t vec_vma;
-    if (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_FEP && trap != IVORY_TRAP_RESET) {
+    if (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_FEP) {
         vec_vma = (uint32_t)cpu->scratchpad[IVORY_REG_FEP_MODE_TRAP_VECTOR_ADDRESS - 01000].q.pointer;
     } else {
         vec_vma = IVORY_TRAP_VECTOR_BASE_VMA + (uint32_t)trap;
@@ -772,6 +856,25 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
 
     cpu->trap_depth--;
     cpu->last_status = IVORY_TRAP_TAKEN;
+
+    /* Per I-Machine Spec §5.1-5.2, trap entry performs a finish-call and checks
+     * control-stack overflow against the active trap mode's stack limit. */
+    uint32_t post_sp = (uint32_t)cpu->sp.q.pointer;
+    if (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EMULATOR) {
+        uint32_t limit = (uint32_t)cpu->scratchpad[IVORY_REG_CONTROL_STACK_LIMIT - 01000].q.pointer;
+        if (limit > 0U && post_sp > limit) {
+            cpu->macro_sp = cpu->sp;
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_STACK_OVERFLOW, post_sp, 0U, false);
+        }
+    } else if (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EXTRA_STACK) {
+        uint32_t extra_limit =
+            (uint32_t)cpu->scratchpad[IVORY_REG_CONTROL_STACK_EXTRA_LIMIT - 01000].q.pointer;
+        if (extra_limit > 0U && post_sp > extra_limit) {
+            cpu->macro_sp = cpu->sp;
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_STACK_OVERFLOW, post_sp, 0U, false);
+        }
+    }
+
     return IVORY_TRAP_TAKEN;
 }
 
@@ -784,7 +887,9 @@ IvoryStatus ivory_cpu_assert_reset_pin(IvoryCpu *cpu) {
     if (!cpu) {
         return IVORY_ERR_INVALID_ARG;
     }
-    uint32_t vec_vma = IVORY_TRAP_VECTOR_BASE_VMA + (uint32_t)IVORY_TRAP_RESET;
+    uint32_t vec_vma = (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_FEP)
+                           ? (uint32_t)cpu->scratchpad[IVORY_REG_FEP_MODE_TRAP_VECTOR_ADDRESS - 01000].q.pointer
+                           : (IVORY_TRAP_VECTOR_BASE_VMA + (uint32_t)IVORY_TRAP_RESET);
     IvoryWord entry = ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, 0U);
     if (!cpu->mem || !ivory_mem_peek_vma(cpu, vec_vma, &entry, NULL)) {
         cpu->halted = true;
@@ -796,6 +901,9 @@ IvoryStatus ivory_cpu_assert_reset_pin(IvoryCpu *cpu) {
         cpu->halted = true;
         cpu->last_status = IVORY_HALTED;
         return IVORY_HALTED;
+    }
+    if (cpu->mem->board != NULL) {
+        merlin_service_dma(cpu->mem->board, cpu);
     }
     cpu->halted = false;
     cpu->macro_sp = cpu->sp;
@@ -1105,12 +1213,19 @@ static void cpu_service_kbd_nmi(IvoryCpu *cpu, MerlinBoard *board) {
         return;
     }
     /*
-     * Assert Ivory RESET pin (0o5101) when IFEP has installed a valid
-     * reset-trap handler at 0xF8040A41; ignore cleanly during Boot PROM or
-     * initial FEP prompt before Boot so a chord cannot halt the CPU.
+     * Drain pending console SLB RX DMA into io_sram BEFORE taking the reset
+     * trap so PROCESS-RESET-TRAP sees the Function/modifier chord bytes.
      */
+    merlin_service_dma(board, cpu);
+    /*
+     * Assert Ivory RESET pin (0o5101) when a valid reset-trap vector is installed
+     * (via fep_mode_trap_vector_address in TM_FEP, or 0xF8040A41 otherwise);
+     * ignore cleanly during early Boot PROM before any handler is installed.
+     */
+    uint32_t vec_vma = (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_FEP)
+                           ? (uint32_t)cpu->scratchpad[IVORY_REG_FEP_MODE_TRAP_VECTOR_ADDRESS - 01000].q.pointer
+                           : (IVORY_TRAP_VECTOR_BASE_VMA + (uint32_t)IVORY_TRAP_RESET);
     IvoryWord vec = ivory_make_word(IVORY_CDR_NEXT, DTP_NULL, 0U);
-    uint32_t vec_vma = IVORY_TRAP_VECTOR_BASE_VMA + (uint32_t)IVORY_TRAP_RESET;
     if (!ivory_mem_peek_vma(cpu, vec_vma, &vec, NULL)) {
         return;
     }
@@ -1126,22 +1241,24 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, CpuIcache64 *ic) {
     if (IVORY_UNLIKELY(!cpu)) {
         return IVORY_ERR_INVALID_ARG;
     }
-    if (IVORY_UNLIKELY(cpu->halted)) {
-        return IVORY_HALTED;
-    }
-
-    /* Record instruction-start SP before any pre-fetch or instruction pre-trap */
-    cpu->macro_sp = cpu->sp;
 
     IvoryMem *mem = cpu->mem;
     MerlinBoard *board = (mem != NULL) ? mem->board : NULL;
 
+    /* Per I-Machine Spec §5.5, RESET pin / h-c-FUNCTION wakes a halted CPU. */
     if (IVORY_UNLIKELY(board != NULL && board->console.kbd_nmi_pending)) {
         cpu_service_kbd_nmi(cpu, board);
         if (cpu->last_trap == IVORY_TRAP_RESET && !cpu->halted) {
             return IVORY_TRAP_TAKEN;
         }
     }
+
+    if (IVORY_UNLIKELY(cpu->halted)) {
+        return IVORY_HALTED;
+    }
+
+    /* Record instruction-start SP before any pre-fetch or instruction pre-trap */
+    cpu->macro_sp = cpu->sp;
 
     /* Check asynchronous interrupts / preempt / trace pending before fetch
      * Priority per I-Machine Spec § 5.5.6-5.5.7 (pp. 290-292):
@@ -1191,6 +1308,7 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, CpuIcache64 *ic) {
     uint32_t fetch_vma = (uint32_t)cpu->pc.q.pointer;
     IvoryWord instr_word;
     IvoryStatus st;
+    bool slow_fetch = true;
     if (IVORY_LIKELY(!cpu->trace_enabled && ic != NULL && mem != NULL)) {
         uint32_t vpn = fetch_vma >> IVORY_PAGE_OFFSET_BITS;
         uint32_t slot = vpn & CPU_ICACHE_MASK;
@@ -1207,6 +1325,7 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, CpuIcache64 *ic) {
             instr_word = page[fetch_vma & 0xFFU];
             instr_word.raw &= IVORY_WORD_MASK;
             st = IVORY_OK;
+            slow_fetch = false;
         } else {
             st = cpu_mem_raw_read_vma(cpu, fetch_vma, &instr_word);
         }
@@ -1219,6 +1338,26 @@ static inline IvoryStatus cpu_step_internal(IvoryCpu *cpu, CpuIcache64 *ic) {
         }
         cpu->last_status = st;
         return st;
+    }
+
+    /* Instruction-fetch transport trap: if fetched from a non-Zone-31 page with
+     * PHT1.transport_trap=1 and the instruction word is a non-NULL oldspace
+     * pointer, take IVORY_TRAP_TRANSPORT (0o5106) with fault_vma = fetch_vma. */
+    if (IVORY_UNLIKELY(slow_fetch && mem != NULL &&
+                       ((fetch_vma >> 27) & 0x1FU) != IVORY_WIRED_VMA_EQUALS_PMA_ZONE &&
+                       !cpu_is_stack_cache_shadowed(cpu, fetch_vma))) {
+        uint32_t vpn = fetch_vma >> IVORY_PAGE_OFFSET_BITS;
+        const IvoryMapCacheEntry *mc = &mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+        if (IVORY_UNLIKELY(mc->valid && mc->vpn == vpn && mc->transport_trap)) {
+            IvoryDataType idtp = (IvoryDataType)instr_word.q.data_type;
+            if (idtp != DTP_NULL && cpu_is_pointer_dtp(idtp) &&
+                cpu_is_oldspace_vma(cpu, (uint32_t)instr_word.q.pointer)) {
+                cpu->memory_data = instr_word;
+                st = ivory_cpu_take_trap(cpu, IVORY_TRAP_TRANSPORT, fetch_vma, 0U, false);
+                cpu->last_status = st;
+                return st;
+            }
+        }
     }
 
     cpu->current_instruction = instr_word;
@@ -1734,6 +1873,9 @@ static IVORY_NOINLINE IvoryStatus cpu_run_threaded(IvoryCpu *cpu, uint64_t max_s
     } while (0)
 
 L_outer_reload:
+    if (IVORY_UNLIKELY(board != NULL && board->console.kbd_nmi_pending)) {
+        cpu_service_kbd_nmi(cpu, board);
+    }
     if (IVORY_UNLIKELY(cpu->halted)) {
         FLUSH_TIMERS();
         return (cpu->last_status == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
@@ -1746,10 +1888,6 @@ L_outer_reload:
     if (IVORY_UNLIKELY(!cpu->external_clock && (cpu->cycle_count >> 2) >= horizon_target_us)) {
         FLUSH_TIMERS();
         horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
-    }
-
-    if (IVORY_UNLIKELY(board != NULL && board->console.kbd_nmi_pending)) {
-        cpu_service_kbd_nmi(cpu, board);
     }
 
     if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
@@ -2720,6 +2858,9 @@ static IVORY_NOINLINE IvoryStatus cpu_run_zen4_asm_driver(IvoryCpu *cpu, uint64_
     ctx.horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx.flushed_us);
 
     for (;;) {
+        if (IVORY_UNLIKELY(board != NULL && board->console.kbd_nmi_pending)) {
+            cpu_service_kbd_nmi(cpu, board);
+        }
         if (IVORY_UNLIKELY(cpu->halted)) {
             asm_ctx_flush_timers(&ctx, cpu, board);
             return (cpu->last_status == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
@@ -2732,10 +2873,6 @@ static IVORY_NOINLINE IvoryStatus cpu_run_zen4_asm_driver(IvoryCpu *cpu, uint64_
         if (IVORY_UNLIKELY(!cpu->external_clock && (cpu->cycle_count >> 2) >= ctx.horizon_target_us)) {
             asm_ctx_flush_timers(&ctx, cpu, board);
             ctx.horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx.flushed_us);
-        }
-
-        if (IVORY_UNLIKELY(board != NULL && board->console.kbd_nmi_pending)) {
-            cpu_service_kbd_nmi(cpu, board);
         }
 
         if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
@@ -2948,6 +3085,10 @@ IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma,
         ic.vpn[i] = UINT32_MAX;
         ic.epoch[i] = 0U;
         ic.page[i] = NULL;
+    }
+    MerlinBoard *board = (cpu->mem != NULL) ? cpu->mem->board : NULL;
+    if (IVORY_UNLIKELY(cpu->halted && board != NULL && board->console.kbd_nmi_pending)) {
+        cpu_service_kbd_nmi(cpu, board);
     }
     uint64_t steps = 0U;
     while (IVORY_LIKELY(!cpu->halted)) {

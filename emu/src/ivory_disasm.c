@@ -958,7 +958,7 @@ size_t ivory_disasm_format_lisp_word(uint32_t vma, IvoryWord word,
                        ivory_disasm_cdr_keyword(cdr), ev, od);
     } else if (ivory_is_call_starter(word)) {
         uint32_t idx = (uint32_t)(dtp - (uint8_t)DTP_CALL_COMPILED_EVEN) & 7U;
-        if (cdr == IVORY_CDR_NEXT) {
+        if (cdr == IVORY_CDR_JUMP) {
             (void)snprintf(form, sizeof(form), "(%s #x%08X)", k_call_mnemonics[idx], ptr);
         } else {
             (void)snprintf(form, sizeof(form), "(%s #x%08X :cdr %s)",

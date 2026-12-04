@@ -454,9 +454,16 @@ static IvoryStatus exec_catch_close(IvoryCpu *cpu, bool from_return) {
     uint32_t cb_vma = (uint32_t)cb_ptr.q.pointer;
     IvoryWord cb_pc, cb_bsp, cb_prev;
 
-    if (ivory_cpu_read_stack(cpu, cb_vma, &cb_pc) != IVORY_OK ||
-        ivory_cpu_read_stack(cpu, cb_vma + 1U, &cb_bsp) != IVORY_OK ||
-        ivory_cpu_read_stack(cpu, cb_vma + 2U, &cb_prev) != IVORY_OK) {
+    IvoryStatus r0 = (cpu->mem && cb_vma < cpu->stack_cache_lower_bound)
+                         ? call_mem_read(cpu, cb_vma, DTP_LOCATIVE, IVORY_MEM_RAW_READ, &cb_pc)
+                         : ivory_cpu_read_stack(cpu, cb_vma, &cb_pc);
+    IvoryStatus r1 = (cpu->mem && (cb_vma + 1U) < cpu->stack_cache_lower_bound)
+                         ? call_mem_read(cpu, cb_vma + 1U, DTP_LOCATIVE, IVORY_MEM_RAW_READ, &cb_bsp)
+                         : ivory_cpu_read_stack(cpu, cb_vma + 1U, &cb_bsp);
+    IvoryStatus r2 = (cpu->mem && (cb_vma + 2U) < cpu->stack_cache_lower_bound)
+                         ? call_mem_read(cpu, cb_vma + 2U, DTP_LOCATIVE, IVORY_MEM_RAW_READ, &cb_prev)
+                         : ivory_cpu_read_stack(cpu, cb_vma + 2U, &cb_prev);
+    if (r0 != IVORY_OK || r1 != IVORY_OK || r2 != IVORY_OK) {
         return IVORY_ERR_STACK_UNDERFLOW;
     }
 

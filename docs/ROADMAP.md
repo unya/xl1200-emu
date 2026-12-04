@@ -23,7 +23,7 @@
 | :---: | :---: | :---: | :--- | :--- | :---: | :--- |
 | **Tier 1** | **1** | `[TODO]` | [`docs/audio-plan.md`](audio-plan.md) | Authentic XL1200 console beeper (`VIDEO_CTRL` `0x4402C000` `<3:4>` + SLB beep/volume) via SDL3 audio streams, UI mute/volume, optional `.wav` sidecar for `.y4m` | **None** (`Xl1200Console` event ring) | — |
 | **Tier 1** | **2** | `[PARTIAL]` | [`docs/networking-chaosnet-plan.md`](networking-chaosnet-plan.md) | Lean real-world networking: `cbridge`/`CHUDP` Chaosnet (`0x0804`) + `libslirp` EtherType mux, Linux persistent/pre-existing TAP & PCAP/`AF_PACKET` (`veth`), Windows Npcap / TAP-Windows, macOS notes (lowest priority). *(Base 82586 + `libslirp` + Linux TAP already work.)* | **None** (`EthHostCallbacks` only) | — |
-| **Tier 1** | **3** | `[TODO]` | [`docs/memory-expansion-plan.md`](memory-expansion-plan.md) | Sparse host RAM backing (`mmap`/`VirtualAlloc`), safe Zone-31 ceiling (`<= 127.875 MW`), Merlin-II expansion boards 0–2 (`0x10000000`..`0x30000000`, up to `895.875 MW`), multi-region `.snap`/COW scaling | **1 ptr slot** in `IvoryMem::_reserved` | — |
+| **Tier 1** | **3** | `[TODO]` | [`docs/memory-expansion-plan.md`](memory-expansion-plan.md) | Sparse host RAM backing (`mmap`/`VirtualAlloc`), authentic `8 MW` genuine-IFEP Bank 0 ceiling (4 × 2 MW probes), Merlin-II expansion boards 0–2 (`0x10000000`..`0x30000000`, 4 MW steps, up to `20 MW` stock / `776 MW` full slots) with RO ECO nibbles `<15:4>`, multi-region `.snap`/COW scaling | **1 ptr slot** in `IvoryMem::_reserved` | — |
 | **Tier 1.5** | **4** | `[TODO]` | [`docs/vme-bus-plan.md`](vme-bus-plan.md) | Shared Merlin-II VMEbus & VIC068 bridge (`vme_bus.c`, `VmeDeviceOps`, direct `0xC0000000+` & polled `0x88000040..0x88000140`, 4 shuffle modes, BERR/IRQ/IACK, disjoint A32 slot registry) | **ABI v5** (`1 ptr slot` in `MerlinBoard::_reserved`) | — |
 | **Tier 1.5** | **5** | `[TODO]` | [`docs/genera-pv.md`](genera-pv.md) *(Wave 1B)* | **Standalone `IVPV` Idle Yield Device** — 1-register VME idle hint (`PV_REG_IDLE_YIELD`), condvar sleep in `main.c`, ~20-line Genera scheduler hook for ~0% idle host CPU | Uses `vme-bus-plan.md` | `vme-bus-plan.md` |
 | **Tier 2** | **6** | `[TODO]` | [`docs/genera-pv.md`](genera-pv.md) *(Waves 2–3)* | Full Host–Guest Paravirtualization: seamless uncaptured mouse, bidirectional Solstice/UX-style RPC + **External RPC Sidecar Proxy**, zero-copy `HOST:` DMA filesystem, host clipboard | Uses `vme-bus-plan.md` | `vme-bus-plan.md` |
@@ -47,7 +47,7 @@ flowchart TD
     subgraph T1["Tier 1 — Zero Core ABI Break (Audio, Networking & Sparse RAM)"]
         AUD["1. audio-plan.md\nVIDEO_CTRL + SLB Beep via SDL3"]
         NET["2. networking-chaosnet-plan.md\ncbridge/CHUDP + SLIRP Mux,\nTAP/PCAP (veth), Win Npcap"]
-        MEM["3. memory-expansion-plan.md\nSparse RAM + Merlin Boards 0..2\n(127.875 MW / 895.875 MW)"]
+        MEM["3. memory-expansion-plan.md\nSparse RAM + Merlin Boards 0..2\n(8 MW Main + 0x10/20/30_000000)"]
     end
 
     subgraph T15["Tier 1.5 — VMEbus Foundation & Early Idle"]
@@ -84,7 +84,7 @@ All future plans MUST obey the frozen hot-reload struct sizes enforced by C11 `_
 | :--- | :---: | :--- | :--- | :---: |
 | **`IvoryCpu`** | `4096U` | `_reserved[248]` (`1,984 B`) | None required by Tier 1–3 plans | `248` slots (`1,984 B`) |
 | **`IvoryMem`** | `32768U` | `_reserved[937]` (`7,496 B`) | `memory-expansion-plan.md`: `IvoryMemBanks *banks` (**1** `uint64_t` slot) | `936` slots (`7,488 B`) |
-| **`MerlinBoard`** | `278528U` | `_reserved[1054]` (`8,432 B`) | `vme-bus-plan.md`: `VmeBus *vme` (**1** `uint64_t` slot) + `uint32_t idle_yield_us` & `uint32_t _vme_pad` (**1** `uint64_t` slot) | `1052` slots (`8,416 B`) |
+| **`MerlinBoard`** | `278528U` | `_reserved[1053]` (`8,424 B`, 1 slot used by `io0_polled_latch`) | `vme-bus-plan.md`: `VmeBus *vme` (**1** `uint64_t` slot) + `uint32_t idle_yield_us` & `uint32_t _vme_pad` (**1** `uint64_t` slot) | `1051` slots (`8,408 B`) |
 
 > [!IMPORTANT]
 > **Heap-Pointer Indirection Rule for VME Boards**: Rather than embedding large board state (such as `IvoryPvBoard`'s 4 KiB CLUTs, Univision's 8 MiB VRAM, or FrameThrower's microcode banks) directly inside `MerlinBoard`, **all** VME boards attach via `VmeBus *vme` (1 pointer slot in `MerlinBoard::_reserved`) using `VmeDeviceOps` defined in [`docs/vme-bus-plan.md`](vme-bus-plan.md). Only the single hot-loop `idle_yield_us` word (checked at `L_outer_reload` in `cpu.c`) sits inline on `MerlinBoard` for zero-pointer-chase slice exit.

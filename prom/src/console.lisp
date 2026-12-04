@@ -351,29 +351,161 @@
 (:label csk-ignore)
   (ret-fixnum 0))
 
-;;; (console-poll-key) — non-blocking poll of BOTH Serial Ch.B RX and XL1200 SLB Keyboard (Ch.A RX)
-;;; Returns ASCII code (>0) or 0 if no key available.
+;;; (console-init) — initialize 1bpp monochrome video (Signetics SCN2674 80 MHz 1152x880 +
+;;; 64 KW VRAM clear), DUSCC Ch.A + AM9517 Ch.0 1 KiB SLB keyboard DMA ring at 0x40004000,
+;;; and DUSCC Ch.B TX/RX for headless serial console mirror.
+;;; Locals: lp0=word pointer, lp1=words remaining
+(defproc console-init (0 0)
+  (push-n-nils (imm 2))
+  (pma-write PMA-VIDEO-CTRL 0)
+  (push-pma PMA-VRAM-BASE)
+  (pop (lp 0))
+  (push-fixnum VRAM-WORDS)
+  (pop (lp 1))
+(:label cin-clear)
+  (push (lp 0))
+  (push-fixnum 0)
+  (memory-write (sp-pop))
+  (pointer-increment (lp 0))
+  (decrement (lp 1))
+  (push (lp 1))
+  (zerop (sp-pop))
+  (branch-false cin-clear)
+  ;; Signetics SCN2674 AVDC: double master reset, load 80 MHz 1152x880 sync program, display on
+  (pma-write PMA-VIDEO-SYNC-CMD 0)
+  (pma-write PMA-VIDEO-SYNC-CMD 0)
+  (pma-write PMA-VIDEO-SYNC-IR 56)   ; IR0: 8 scan lines per character row
+  (pma-write PMA-VIDEO-SYNC-IR 14)   ; IR1: equalizing constant
+  (pma-write PMA-VIDEO-SYNC-IR 9)    ; IR2: horizontal sync and back porch
+  (pma-write PMA-VIDEO-SYNC-IR 2)    ; IR3: vertical porches
+  (pma-write PMA-VIDEO-SYNC-IR 109)  ; IR4: 110 rows (110 * 8 = 880 visible lines)
+  (pma-write PMA-VIDEO-SYNC-IR 35)   ; IR5: 36 characters (36 * 32 = 1152 visible pixels)
+  (pma-write PMA-VIDEO-SYNC-IR 0)    ; IR6
+  (pma-write PMA-VIDEO-SYNC-IR 192)  ; IR7: vertical sync
+  (pma-write PMA-VIDEO-SYNC-CMD #x29)
+  (pma-write PMA-VIDEO-CTRL #x02)
+
+  ;; Serial control: keep NMI bit 2 = 0 during PROM (no FEP reset trap handler installed yet)
+  (pma-write PMA-SERIAL-CTRL #x00)
+  (pma-write PMA-SERIAL-CTRL #x80)
+  ;; SCN68562 DUSCC Ch.A: SLB console link feeding AM9517 DMAC Ch.0
+  (pma-write PMA-DUSCC-CHA-CCR #x00)  ; reset transmitter
+  (pma-write PMA-DUSCC-CHA-CCR #x40)  ; reset receiver
+  (pma-write PMA-DUSCC-CHA-CMR1 #x87)
+  (pma-write PMA-DUSCC-CHA-CMR2 #x10)
+  (pma-write PMA-DUSCC-CHA-S1R #x00)
+  (pma-write PMA-DUSCC-CHA-PCR #xF8)
+  (pma-write PMA-DUSCC-CHA-TPR #x73)
+  (pma-write PMA-DUSCC-CHA-TTR #xAD)
+  (pma-write PMA-DUSCC-CHA-RPR #x0B)
+  (pma-write PMA-DUSCC-CHA-RTR #xDF)
+  (pma-write PMA-DUSCC-CHA-OMR #x10)
+  (pma-write PMA-DUSCC-CHA-IER #x00)
+  (pma-write PMA-DUSCC-CHA-CCR #x42)  ; Ch.A enable receiver
+  (pma-write PMA-DUSCC-CHA-CCR #x02)  ; Ch.A enable transmitter
+  ;; SCN68562 DUSCC Ch.B: RS-232 mirror TX + RX for headless serial console
+  (pma-write PMA-DUSCC-CHB-CCR #x02)  ; Ch.B enable transmitter
+  (pma-write PMA-DUSCC-CHB-CCR #x42)  ; Ch.B enable receiver
+  ;; AM9517 DMAC Ch.0: 1 KiB auto-initialized ring at buffer word 0x40004000 (bank 1, addr 0)
+  (pma-write PMA-DMAC-MODE #x54)      ; Ch.0 single write to memory, auto-init
+  (pma-write PMA-DMAC-MASTER-CLEAR 0)
+  (pma-write PMA-SERIAL-CTRL #xA0)    ; DMA bank 1 (byte 0x10000 = word 0x4000), NMI bit 2 = 0
+  (pma-write PMA-DMAC-CLEAR-FF 0)
+  (pma-write PMA-DMAC-CH0-ADDR 0)
+  (pma-write PMA-DMAC-CH0-ADDR 0)
+  (pma-write PMA-DMAC-CLEAR-FF 0)
+  (pma-write PMA-DMAC-CH0-COUNT #xFF)
+  (pma-write PMA-DMAC-CH0-COUNT #x03) ; CONSOLE-RING-BYTES - 1 (1023)
+  (pma-write PMA-DMAC-MASK 0)         ; unmask Ch.0
+  (pma-write PMA-DMAC-COMMAND #x40)
+  (gvar-store VMA-G-KBD-RDPTR (push-fixnum 0))
+  (gvar-store VMA-G-FB-COL (push-fixnum 0))
+  (gvar-store VMA-G-FB-ROW (push-fixnum 0))
+  (gvar-store VMA-G-SLB-STATE (push-fixnum 0))
+  (ret-fixnum 0))
+
+;;; (console-next-byte) — return next SLB byte from AM9517 Ch.0 DMA ring, or -1 if ring is empty.
+;;; Locals: lp0=DMAC current address, lp1=read pointer, lp2=ring word
+(defproc console-next-byte (0 0)
+  (push-n-nils (imm 3))
+  (pma-write PMA-DMAC-CLEAR-FF 0)
+  (call-val io-read (push-pma PMA-DMAC-CH0-ADDR-RD))
+  (pop (lp 0))
+  (call-val io-read (push-pma PMA-DMAC-CH0-ADDR-RD))
+  (push-fixnum 256)
+  (multiply (sp-pop))
+  (add (lp 0))
+  (pop (lp 0))
+  (gvar-get VMA-G-KBD-RDPTR)
+  (pop (lp 1))
+  (push (lp 1))
+  (equal-number (lp 0))
+  (branch-false cnb-have)
+  (ret-fixnum -1)
+(:label cnb-have)
+  (push-pma PMA-CONSOLE-RING)
+  (push (lp 1))
+  (ldb (byte 30 2))
+  (pointer-plus (sp-pop))
+  (memory-read (imm #x2C0))
+  (pop (lp 2))
+  ;; Advance read pointer modulo CONSOLE-RING-BYTES (1024)
+  (push-locative VMA-G-KBD-RDPTR)
+  (push (lp 1))
+  (add (imm 1))
+  (push-fixnum #x3FF)
+  (logand (sp-pop))
+  (memory-write (sp-pop))
+  ;; Extract byte lane (rdptr & 3)
+  (push (lp 1))
+  (ldb (byte 2 0))
+  (pop (lp 1))
+  (push (lp 1))
+  (zerop (sp-pop))
+  (branch-true cnb-l0)
+  (push (lp 1))
+  (equal-number (imm 1))
+  (branch-true cnb-l1)
+  (push (lp 1))
+  (equal-number (imm 2))
+  (branch-true cnb-l2)
+  (push (lp 2))
+  (ldb (byte 8 24))
+  (ret-tos)
+(:label cnb-l0)
+  (push (lp 2))
+  (ldb (byte 8 0))
+  (ret-tos)
+(:label cnb-l1)
+  (push (lp 2))
+  (ldb (byte 8 8))
+  (ret-tos)
+(:label cnb-l2)
+  (push (lp 2))
+  (ldb (byte 8 16))
+  (ret-tos))
+
+;;; (console-poll-key) — non-blocking poll of BOTH Serial Ch.B RX and XL1200 SLB Keyboard
+;;; (via AM9517 Ch.0 DMA ring fed by DUSCC Ch.A). Returns ASCII (>0) or 0 if no key available.
 ;;; Locals: lp0=byte, lp1=decoded
 (defproc console-poll-key (0 0)
   (push-n-nils (imm 2))
-  ;; 1. Check SCN68562 Ch.B RXFIFO (GSR bit 4 = RXRDY_B)
-  (pma-read PMA-DUSCC-GSR)
+  ;; 1. Check SCN68562 Ch.B RXFIFO (GSR bit 4 = RXRDY_B) via two-step io-read
+  (call-val io-read (push-pma PMA-DUSCC-GSR))
   (ldb (byte 1 4))
   (zerop (sp-pop))
-  (branch-true cpk-check-cha)
-  (pma-read PMA-DUSCC-CHB-RXFIFO)
+  (branch-true cpk-next)
+  (call-val io-read (push-pma PMA-DUSCC-CHB-RXFIFO))
   (ldb (byte 8 0))
   (ret-tos)
 
-(:label cpk-check-cha)
-  ;; 2. Drain SCN68562 Ch.A RXFIFO (GSR bit 0 = RXRDY_A) for SLB KEY_DOWN wire packets
-  (pma-read PMA-DUSCC-GSR)
-  (ldb (byte 1 0))
-  (zerop (sp-pop))
-  (branch-true cpk-none)
-  (pma-read PMA-DUSCC-CHA-RXFIFO)
-  (ldb (byte 8 0))
+(:label cpk-next)
+  ;; 2. Drain SLB keyboard bytes from AM9517 Ch.0 DMA ring for KEY_DOWN wire packets (0xC0 + key)
+  (call-val console-next-byte)
   (pop (lp 0))
+  (push (lp 0))
+  (minusp (sp-pop))
+  (branch-true cpk-none)
   ;; Command byte has bit 7 == 1
   (push (lp 0))
   (ldb (byte 1 7))
@@ -385,21 +517,21 @@
   (equal-number (imm #x0C))
   (branch-true cpk-slb-kd)
   (gvar-store VMA-G-SLB-STATE (push-fixnum 0))
-  (branch cpk-check-cha)
+  (branch cpk-next)
 (:label cpk-slb-kd)
   (gvar-store VMA-G-SLB-STATE (push-fixnum 1))
-  (branch cpk-check-cha)
+  (branch cpk-next)
 
 (:label cpk-slb-data)
   (gvar-get VMA-G-SLB-STATE)
   (zerop (sp-pop))
-  (branch-true cpk-check-cha)
+  (branch-true cpk-next)
   (gvar-store VMA-G-SLB-STATE (push-fixnum 0))
   (call-val console-decode-slb-key (push (lp 0)))
   (pop (lp 1))
   (push (lp 1))
   (zerop (sp-pop))
-  (branch-true cpk-check-cha)
+  (branch-true cpk-next)
   (push (lp 1))
   (ret-tos)
 

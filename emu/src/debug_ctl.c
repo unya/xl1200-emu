@@ -202,6 +202,12 @@ IvoryStatus debug_ctl_dump_vram_pbm(const char *path, const MerlinBoard *board,
     uint32_t stride = (board->console.words_per_line != 0U)
                           ? board->console.words_per_line
                           : XL1200_CONSOLE_WORDS_PER_LINE;
+    if (w > 2048U) {
+        w = 2048U;
+    }
+    if (h > 1024U) {
+        h = 1024U;
+    }
     bool bow_mode = (board->console.video_ctrl & UINT32_C(1)) == 0U;
 
     FILE *fp = fopen(path, "wb");
@@ -260,6 +266,12 @@ IvoryStatus debug_ctl_dump_panel_ppm(const char *path, Xl1200Console *con,
 
     uint32_t full_w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
     uint32_t full_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
+    if (full_w > 2048U) {
+        full_w = 2048U;
+    }
+    if (full_h > 1024U) {
+        full_h = 1024U;
+    }
     uint32_t w = full_w;
     uint32_t h = full_h;
     if (con->overscan_trim) {
@@ -1821,14 +1833,17 @@ static bool handle_cmd_hw(const DebugCtlSink *sink, const DebugCtlServer *srv, c
         return false;
     }
     if (!send_fmt(sink,
-                  "  console : video_ctrl=0x%08X vpos=%u serial_ctrl=0x%08X scc_irq=%u dmac_irq=%u kbd_q=%u rx_fifo=%u dmac0_addr=0x%04X dmac0_cnt=0x%04X dmac0_mode=0x%02X mask=0x%02X dmac_stat=0x%02X\n",
+                  "  console : video_ctrl=0x%08X vpos=%u serial_ctrl=0x%08X scc_irq=%u dmac_irq=%u kbd_q=%u rx_fifo=%u dmac0_addr=0x%04X dmac0_cnt=0x%04X dmac0_mode=0x%02X mask=0x%02X dmac_stat=0x%02X raster=%ux%u sw=0x%02X\n",
                   con->video_ctrl, con->video_vpos, con->serial_ctrl,
                   con->scc_irq_pending ? 1U : 0U,
                   con->dmac_irq_pending ? 1U : 0U,
                   (unsigned)kbd_q, (unsigned)rx_q,
                   (unsigned)con->dmac_ch_addr[0], (unsigned)con->dmac_ch_count[0],
                   (unsigned)con->dmac_ch_mode[0],
-                  (unsigned)con->dmac_mask, (unsigned)con->dmac_status)) {
+                  (unsigned)con->dmac_mask, (unsigned)con->dmac_status,
+                  (unsigned)(con->width != 0U ? con->width : XL1200_CONSOLE_WIDTH),
+                  (unsigned)(con->height != 0U ? con->height : XL1200_CONSOLE_HEIGHT),
+                  (unsigned)con->slb_switchpack)) {
         return false;
     }
     if (!send_fmt(sink,

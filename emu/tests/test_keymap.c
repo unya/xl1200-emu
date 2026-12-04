@@ -114,7 +114,7 @@ static void test_nxp_profiles_and_shift_dual_legend(void) {
     assert(ivory_keymap_scancode_to_slb(IVORY_KEYMAP_SUN_TYPE4,   SDL_SCANCODE_STOP, false) == 0027);
     assert(ivory_keymap_scancode_to_slb(IVORY_KEYMAP_SGI_IRIS,    SDL_SCANCODE_SCROLLLOCK, false) == 0007);
 
-    /* Case 1: Shift held -> F1 down (plus repeat) -> F1 up -> Shift up. */
+    /* Case 1: Shift held -> F1 down (plus suppressed host OS repeat) -> F1 up -> Shift up. */
     IvoryKeymapState km;
     PacketLog log = {0};
     ivory_keymap_init(&km, IVORY_KEYMAP_NXP_DEFAULT);
@@ -125,14 +125,13 @@ static void test_nxp_profiles_and_shift_dual_legend(void) {
     ivory_keymap_handle_key(&km, SDL_SCANCODE_F1,     false, false, record_pkt, &log);
     ivory_keymap_handle_key(&km, SDL_SCANCODE_LSHIFT, false, false, record_pkt, &log);
 
-    assert(log.count == 7U);
+    assert(log.count == 6U);
     assert(log.pkts[0] == down_pkt(0030)); /* LShift down */
     assert(log.pkts[1] == up_pkt(0030));   /* LShift suppressed */
-    assert(log.pkts[2] == down_pkt(0122)); /* Square down */
-    assert(log.pkts[3] == down_pkt(0122)); /* Square repeat */
-    assert(log.pkts[4] == up_pkt(0122));   /* Square up */
-    assert(log.pkts[5] == down_pkt(0030)); /* LShift restored */
-    assert(log.pkts[6] == up_pkt(0030));   /* LShift released */
+    assert(log.pkts[2] == down_pkt(0122)); /* Square down (repeat suppressed) */
+    assert(log.pkts[3] == up_pkt(0122));   /* Square up */
+    assert(log.pkts[4] == down_pkt(0030)); /* LShift restored */
+    assert(log.pkts[5] == up_pkt(0030));   /* LShift released */
 
     /* Case 2: Shift held -> F1 down -> Shift released FIRST -> F1 up. */
     memset(&log, 0, sizeof(log));
@@ -314,6 +313,22 @@ static void test_profile_switch_releases_held_keys(void) {
     assert(km.pressed_slb[SDL_SCANCODE_A] == -1);
 }
 
+static void test_typematic_repeat_suppression(void) {
+    IvoryKeymapState km;
+    PacketLog log = {0};
+    ivory_keymap_init(&km, IVORY_KEYMAP_XL1200);
+
+    /* Authentic SLB: OS key-repeat events (is_repeat=true) must NOT emit duplicate KEY-DOWN. */
+    ivory_keymap_handle_key(&km, SDL_SCANCODE_A, true,  false, record_pkt, &log);
+    ivory_keymap_handle_key(&km, SDL_SCANCODE_A, true,  true,  record_pkt, &log);
+    ivory_keymap_handle_key(&km, SDL_SCANCODE_A, true,  true,  record_pkt, &log);
+    ivory_keymap_handle_key(&km, SDL_SCANCODE_A, false, false, record_pkt, &log);
+
+    assert(log.count == 2U);
+    assert(log.pkts[0] == down_pkt(0051));
+    assert(log.pkts[1] == up_pkt(0051));
+}
+
 int main(void) {
     test_metadata_and_parse();
     test_xl1200_all_88_slb_keys_reachable();
@@ -321,6 +336,7 @@ int main(void) {
     test_pc_101_and_mac_ext();
     test_nxp_ascii_prefix_and_oneshot();
     test_profile_switch_releases_held_keys();
+    test_typematic_repeat_suppression();
     printf("test_keymap: all tests passed!\n");
     return 0;
 }

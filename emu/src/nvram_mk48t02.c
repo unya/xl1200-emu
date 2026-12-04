@@ -25,13 +25,14 @@
 #define TOD_REG_MONTH   6U
 #define TOD_REG_YEAR    7U
 
-/* Control / status bits per i-clocks.lisp:93-97 */
+/* Control / status bits per i-clocks.lisp:93-97 & MK48T02 datasheet */
 #define TOD_CTRL_READ_BIT  UINT8_C(0x40) /* Reg 0 bit 6: freeze external regs for read */
 #define TOD_CTRL_WRITE_BIT UINT8_C(0x80) /* Reg 0 bit 7: halt updates for write */
 #define TOD_SEC_STOP_BIT   UINT8_C(0x80) /* Reg 1 bit 7: stop oscillator */
 #define TOD_HOUR_START_BIT UINT8_C(0x80) /* Reg 3 bit 7: kick-start oscillator */
+#define TOD_DAY_FT_BIT     UINT8_C(0x40) /* Reg 4 bit 6: frequency test (0x7FC) */
 
-/* Merlin NVRAM cookie offsets (+1..+4) and MAC offset */
+/* Merlin NVRAM Bank 0 FEP options (0..3, sysdef.lisp:2169-2199) and MAC offset */
 #define MERLIN_NVRAM_MAC_OFFSET 0x20U
 
 static uint8_t to_bcd(int val) {
@@ -107,8 +108,10 @@ static void capture_live_tod(const Mk48t02Nvram *nvram, uint8_t regs[8]) {
     regs[TOD_REG_HOURS]   = (uint8_t)(to_bcd(utc->tm_hour) |
                                       (nvram->ram[MK48T02_TOD_OFFSET + TOD_REG_HOURS] &
                                        TOD_HOUR_START_BIT));
-    /* MK48T02 Day register is 1..7; i-clocks.lisp uses (1+ day-of-week) */
-    regs[TOD_REG_DAY]     = to_bcd(utc->tm_wday + 1);
+    /* MK48T02 Day register is 1..7 in <2:0>, preserving FT bit 6 (0x7FC) */
+    regs[TOD_REG_DAY]     = (uint8_t)(to_bcd(utc->tm_wday + 1) |
+                                      (nvram->ram[MK48T02_TOD_OFFSET + TOD_REG_DAY] &
+                                       TOD_DAY_FT_BIT));
     regs[TOD_REG_DATE]    = to_bcd(utc->tm_mday);
     regs[TOD_REG_MONTH]   = to_bcd(utc->tm_mon + 1);
     regs[TOD_REG_YEAR]    = to_bcd(utc->tm_year % 100);
@@ -166,13 +169,18 @@ void nvram_mk48t02_init(Mk48t02Nvram *nvram, const uint8_t mac_addr[6]) {
     memset(nvram, 0, sizeof(*nvram));
 
     /*
-     * Pre-populate authentic Merlin NVRAM header cookies at +1..+4
-     * (0x55, 0xAA, version=1, size=16) read by FEP Device-PROM at 0xF8004B5B.
+     * Pre-populate authentic Merlin Bank 0 FEP options header at offsets 0..3
+     * per genera-original/sys.sct/i-sys/sysdef.lisp:2169-2199:
+     *   0: %MERLIN-NVRAM-FEP-MAGIC-COOKIE-0 (#o125 = 0x55)
+     *   1: %MERLIN-NVRAM-FEP-MAGIC-COOKIE-1 (#o252 = 0xAA)
+     *   2: %MERLIN-NVRAM-FEP-OPTIONS-VERSION (1)
+     *   3: MERLIN-NVRAM-FEP-SIZE (16)
+     *   4: MERLIN-NVRAM-FEP-CHECKSUM (0 when bytes 5..15 are 0)
      */
-    nvram->ram[1] = UINT8_C(0x55);
-    nvram->ram[2] = UINT8_C(0xAA);
-    nvram->ram[3] = UINT8_C(1);
-    nvram->ram[4] = UINT8_C(16);
+    nvram->ram[0] = UINT8_C(0x55);
+    nvram->ram[1] = UINT8_C(0xAA);
+    nvram->ram[2] = UINT8_C(1);
+    nvram->ram[3] = UINT8_C(16);
 
     /* Store valid 6-byte Ethernet MAC address */
     if (mac_addr != NULL) {
@@ -184,6 +192,13 @@ void nvram_mk48t02_init(Mk48t02Nvram *nvram, const uint8_t mac_addr[6]) {
         };
         memcpy(&nvram->ram[MERLIN_NVRAM_MAC_OFFSET], default_mac, 6U);
     }
+}
+
+void nvram_mk48t02_set_y2k_shift(Mk48t02Nvram *nvram, bool enabled) {
+    if (nvram == NULL) {
+        return;
+    }
+    nvram->time_offset_sec = enabled ? XL1200_RTC_Y2K_SHIFT_SEC : 0;
 }
 
 IvoryStatus nvram_mk48t02_load_file(Mk48t02Nvram *nvram, const char *path) {

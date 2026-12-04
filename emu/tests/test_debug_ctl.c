@@ -428,10 +428,11 @@ int main(void) {
                 cpu->instr_count == halted_instr,
                 "halted inspection mutated halt/pause state or instr_count");
 
-    /* 12. nmi from halted state with valid 0o5101 trap vector wakes CPU */
+    /* 12. nmi from halted state with valid 0o5101 trap vector (EMULATOR mode) wakes CPU */
     {
         uint32_t reset_vec_pma = IVORY_TRAP_VECTOR_BASE_PMA + (uint32_t)IVORY_TRAP_RESET;
         mem->ram[reset_vec_pma] = ivory_make_word(IVORY_CDR_NORMAL, DTP_EVEN_PC, UINT32_C(0xF8007162));
+        cpu->cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
         ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "nmi", resp, sizeof(resp)),
                     "nmi failed");
         ASSERT_TRUE(strstr(resp, "OK nmi pc=EVEN:0xF8007162 halted=false") != NULL && !cpu->halted,
@@ -449,8 +450,8 @@ int main(void) {
                     "nmi in Lisp mode did not vector to 0o5101");
         uint16_t kbd_added = (uint16_t)((board->console.kbd_head + XL1200_KBD_QUEUE_CAP - kbd_before) %
                                         XL1200_KBD_QUEUE_CAP);
-        ASSERT_TRUE(kbd_added == 6U && !board->console.kbd_nmi_pending,
-                    "nmi in Lisp mode did not enqueue 6-packet SLB c-h-Function chord");
+        ASSERT_TRUE(kbd_added == 7U && !board->console.kbd_nmi_pending,
+                    "nmi in Lisp mode did not enqueue 6-packet SLB c-h-Function chord + ALL-KEYS-UP");
 
         /* 12c. nmi while already running on FEP stack is a safe no-op (never halts or clobbers state) */
         cpu->halted = false;

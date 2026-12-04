@@ -34,6 +34,7 @@ static bool test_fep330_rom_dump(void) {
     IvoryStatus st = ifep_load_rom_files(lo, hi[0] != '\0' ? hi : NULL, &img);
     assert(st == IVORY_OK);
     assert(strcmp(img.magic, "IFEP promJ") == 0);
+    assert(img.prom_version == 330U);
     assert(img.checksums_verified);
     assert(img.num_sections == 2U);
     assert(img.total_words == 25068U);
@@ -67,6 +68,12 @@ static bool test_fep330_rom_dump(void) {
     assert(st == IVORY_OK);
     assert(mem.ram[0x00007164U].q.data_type == DTP_EXTERNAL_VALUE_CELL_POINTER);
     assert(mem.ram[0x00007164U].q.pointer == UINT32_C(0xFFFE0001));
+    /* BOOT-DEVICE-PROM-VERSION (+0x36 from *BOOT-SPY-BLOCK-ADDRESS* = 0xF8000F00) */
+    mem.boot_comm[7] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000F00));
+    st = ifep_install(&img, &mem);
+    assert(st == IVORY_OK);
+    assert(mem.ram[0x00000F36U].q.data_type == DTP_FIXNUM);
+    assert(mem.ram[0x00000F36U].q.pointer == 330U);
 
     free(mem.ram);
     ifep_free(&img);
@@ -146,10 +153,11 @@ static void test_error_handling(void) {
     memcpy(bad_magic, "NOT_IFEP_0", 10U);
     assert(ifep_load_buffer(bad_magic, sizeof(bad_magic), &img) == IVORY_ERR_BAD_FORMAT);
 
-    /* Minimal valid 1-word IFEP image, then corrupt checksum */
+    /* Minimal valid 1-word IFEP image with 9-byte "IFEP prom" + LE u32@9 = 330 (0x014A) */
     uint8_t buf[30U + 8U + 5U + 4U + 8U];
     memset(buf, 0, sizeof(buf));
-    memcpy(buf, "IFEP promJ", 10U);
+    memcpy(buf, "IFEP prom", 9U);
+    buf[9] = 0x4AU; buf[10] = 0x01U; buf[11] = 0x00U; buf[12] = 0x00U;
     /* Section: vma=0xF8001000, count=1 */
     buf[30] = 0x00; buf[31] = 0x10; buf[32] = 0x00; buf[33] = 0xF8;
     buf[34] = 0x01; buf[35] = 0x00; buf[36] = 0x00; buf[37] = 0x00;
@@ -162,10 +170,18 @@ static void test_error_handling(void) {
     buf[51] = 0xFF; buf[52] = 0xFF; buf[53] = 0xFF; buf[54] = 0xFF;
 
     assert(ifep_load_buffer(buf, sizeof(buf), &img) == IVORY_OK);
+    assert(img.prom_version == 330U);
     assert(img.entry_vma == UINT32_C(0xF8001000));
     assert(img.sections[0].words[0].q.pointer == UINT32_C(0x01020304));
     assert(img.sections[0].words[0].q.data_type == DTP_FIXNUM);
     ifep_free(&img);
+
+    /* Alternate numeric u32@9 version (331 = 0x014B) parses cleanly */
+    buf[9] = 0x4BU; buf[10] = 0x01U;
+    assert(ifep_load_buffer(buf, sizeof(buf), &img) == IVORY_OK);
+    assert(img.prom_version == 331U);
+    ifep_free(&img);
+    buf[9] = 0x4AU;
 
     /* Corrupt checksum */
     buf[43] = 0x13;

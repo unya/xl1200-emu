@@ -113,15 +113,17 @@ static void test_video_ctrl_and_raster_vpos(void) {
     Xl1200Console con;
     console_hw_init(&con, true);
 
-    /* XL1200 monochrome geometry: 1152x896 visible, 64-word (2048-px) HW stride. */
+    /* XL1200 monochrome geometry: 1152x880 visible, 64-word (2048-px) HW stride. */
     assert(con.width == XL1200_CONSOLE_WIDTH);
     assert(con.height == XL1200_CONSOLE_HEIGHT);
+    assert(con.height == 880U);
     assert(con.words_per_line == 64U);
 
-    assert(console_hw_read(&con, MERLIN_VIDEO_CTRL_PMA) == 0x02U); /* enable=1, bow=0 (BOW) */
+    /* Initial vpos=0 (vertical retrace) sets VIDEO_CTRL<31> on read and flips vpos to 1. */
+    assert(console_hw_read(&con, MERLIN_VIDEO_CTRL_PMA) == UINT32_C(0x80000002));
     assert(!con.speaker_bit);
 
-    /* Set WOB (<0>=1), enable (<1>=1), black (<2>=1), audio (<3>=1). */
+    /* Set WOB (<0>=1), enable (<1>=1), black (<2>=1), audio (<3>=1). vpos=1 -> <31>=0. */
     console_hw_write(&con, MERLIN_VIDEO_CTRL_PMA, 0x0FU);
     assert(console_hw_read(&con, MERLIN_VIDEO_CTRL_PMA) == 0x0FU);
     assert(con.speaker_bit);
@@ -139,39 +141,49 @@ static void test_video_ctrl_and_raster_vpos(void) {
     assert(v1 != 0U);
     assert(v2 == 0U);
 
-    /* Am8158 Video Timing Controller (0x4402D000 data, 0x4402D001 ctrl). */
+    /* Signetics SCN2674 AVDC (0x4402D000 IR data, 0x4402D001 cmd): :80MHZ & :MONITERM -> 1152x880. */
     static const uint8_t fep_sync[10] = {
         0x38U, 0x0EU, 0x09U, 0x04U, 0x6DU, 0x23U, 0x00U, 0xC0U, 0x00U, 0x00U
     };
-    console_hw_write(&con, MERLIN_VIDEO_8158_CTRL_PMA, 0x00U);
-    assert(console_hw_read(&con, MERLIN_VIDEO_8158_CTRL_PMA) == 0x00U);
+    console_hw_write(&con, MERLIN_VIDEO_SCN2674_CTRL_PMA, 0x00U);
+    console_hw_write(&con, MERLIN_VIDEO_SCN2674_CTRL_PMA, 0x00U);
+    assert(console_hw_read(&con, MERLIN_VIDEO_SCN2674_CTRL_PMA) == 0x00U);
     assert(con.video_8158_idx == 0U);
 
     for (size_t i = 0U; i < sizeof(fep_sync); i++) {
-        console_hw_write(&con, MERLIN_VIDEO_8158_DATA_PMA, fep_sync[i]);
+        console_hw_write(&con, MERLIN_VIDEO_SCN2674_DATA_PMA, fep_sync[i]);
     }
     assert(con.video_8158_idx == 10U);
     for (size_t i = 0U; i < sizeof(fep_sync); i++) {
         assert(con.video_8158_regs[i] == fep_sync[i]);
     }
+    assert(con.width == 1152U && con.height == 880U);
 
-    /* Reset index via ctrl write and verify sequential data read-back. */
-    console_hw_write(&con, MERLIN_VIDEO_8158_CTRL_PMA, 0x29U);
-    assert(console_hw_read(&con, MERLIN_VIDEO_8158_CTRL_PMA) == 0x29U);
+    /* Display On (0x29) applies IR0..IR7 and resets IR pointer for read-back. */
+    console_hw_write(&con, MERLIN_VIDEO_SCN2674_CTRL_PMA, 0x29U);
+    assert(console_hw_read(&con, MERLIN_VIDEO_SCN2674_CTRL_PMA) == 0x29U);
     assert(con.video_8158_idx == 0U);
     for (size_t i = 0U; i < sizeof(fep_sync); i++) {
-        assert(console_hw_read(&con, MERLIN_VIDEO_8158_DATA_PMA) == fep_sync[i]);
+        assert(console_hw_read(&con, MERLIN_VIDEO_SCN2674_DATA_PMA) == fep_sync[i]);
     }
+    assert(con.width == 1152U && con.height == 880U);
 
-    /* Verify wrap-around mod 16 and reset clearing. */
-    for (size_t i = 0U; i < 6U; i++) {
-        console_hw_write(&con, MERLIN_VIDEO_8158_DATA_PMA, (uint32_t)(0xA0U + i));
-    }
-    assert(con.video_8158_idx == 0U);
+    /* SCN2674 0x10|n Load IR Pointer + dynamic raster decode: IR0=0x78(16), IR4=59(60), IR5=39(40) -> 1280x960. */
+    console_hw_write(&con, MERLIN_VIDEO_SCN2674_CTRL_PMA, 0x10U); /* IR0 */
+    console_hw_write(&con, MERLIN_VIDEO_SCN2674_DATA_PMA, 0x78U);
+    console_hw_write(&con, MERLIN_VIDEO_SCN2674_CTRL_PMA, 0x14U); /* IR4 */
+    assert(con.video_8158_idx == 4U);
+    console_hw_write(&con, MERLIN_VIDEO_SCN2674_DATA_PMA, 59U);   /* IR4 -> active_rows=60 */
+    console_hw_write(&con, MERLIN_VIDEO_SCN2674_DATA_PMA, 39U);   /* IR5 -> active_chars=40 */
+    console_hw_write(&con, MERLIN_VIDEO_SCN2674_CTRL_PMA, 0x29U);
+    assert(con.width == 1280U && con.height == 960U);
+
+    /* Reset restores authentic 1152x880 default and clears SCN2674 regs. */
     console_hw_reset(&con);
     assert(con.video_8158_ctrl == 0U);
     assert(con.video_8158_idx == 0U);
     assert(con.video_8158_regs[0] == 0U);
+    assert(con.width == 1152U && con.height == 880U);
 
     printf("PASS: test_video_ctrl_and_raster_vpos\n");
 }
@@ -181,10 +193,9 @@ static void test_slb_packets_and_irq(void) {
     console_hw_init(&con, true);
     assert(!con.irq_pending);
 
-    /* Key down, key up, all-keys-up 16-bit SLB packets. */
+    /* Key down + key up automatically emits ALL-KEYS-UP (0xA000 -> 0xA0 0x00) on last release. */
     console_hw_push_key(&con, 0xC029U); /* %TYPE-KEY-DOWN (4), key 0o51 ('a') */
-    console_hw_push_key(&con, 0xD029U); /* %TYPE-KEY-UP (5), key 0o51 ('a') */
-    console_hw_push_key(&con, 0xA000U); /* %TYPE-ALL-KEYS-UP (2), shifts=0 */
+    console_hw_push_key(&con, 0xD029U); /* %TYPE-KEY-UP (5), key 0o51 ('a') -> auto 0xA000 */
     assert(con.irq_pending);
     assert(con.kbd_head == 3U);
     assert(con.kbd_tail == 0U);
@@ -235,46 +246,53 @@ static void test_slb_ascii_named_keys_and_dma(void) {
     Xl1200Console con;
     console_hw_init(&con, true);
 
-    /* Unshifted lowercase 'a' -> 0o51 (0x29): KEY_DOWN + KEY_UP. */
+    /* Unshifted lowercase 'a' -> 0o51 (0x29): KEY_DOWN + KEY_UP + auto ALL-KEYS-UP. */
     assert(console_hw_push_ascii(&con, 'a'));
-    assert(con.kbd_head == 2U);
+    assert(con.kbd_head == 3U);
     assert(con.kbd_queue[0] == 0xC029U);
     assert(con.kbd_queue[1] == 0xD029U);
+    assert(con.kbd_queue[2] == 0xA000U);
 
-    /* Shifted uppercase 'A' -> Left-Shift (0o30 = 0x18) wrap around 0o51. */
+    /* Shifted uppercase 'A' -> Left-Shift (0o30 = 0x18) wrap around 0o51 + auto ALL-KEYS-UP. */
     assert(console_hw_push_ascii(&con, 'A'));
-    assert(con.kbd_head == 6U);
-    assert(con.kbd_queue[2] == 0xC018U);
-    assert(con.kbd_queue[3] == 0xC029U);
-    assert(con.kbd_queue[4] == 0xD029U);
-    assert(con.kbd_queue[5] == 0xD018U);
+    assert(con.kbd_head == 8U);
+    assert(con.kbd_queue[3] == 0xC018U);
+    assert(con.kbd_queue[4] == 0xC029U);
+    assert(con.kbd_queue[5] == 0xD029U);
+    assert(con.kbd_queue[6] == 0xD018U);
+    assert(con.kbd_queue[7] == 0xA000U);
 
     /* Symbolics unshifted '(' (0o76 = 0x3E) and shifted '[' (0o76 with Shift). */
     assert(console_hw_push_ascii(&con, '('));
-    assert(con.kbd_head == 8U);
-    assert(con.kbd_queue[6] == 0xC03EU);
-    assert(con.kbd_queue[7] == 0xD03EU);
+    assert(con.kbd_head == 11U);
+    assert(con.kbd_queue[8] == 0xC03EU);
+    assert(con.kbd_queue[9] == 0xD03EU);
+    assert(con.kbd_queue[10] == 0xA000U);
 
     assert(console_hw_push_ascii(&con, '['));
-    assert(con.kbd_head == 12U);
-    assert(con.kbd_queue[8] == 0xC018U);
-    assert(con.kbd_queue[9] == 0xC03EU);
-    assert(con.kbd_queue[10] == 0xD03EU);
-    assert(con.kbd_queue[11] == 0xD018U);
+    assert(con.kbd_head == 16U);
+    assert(con.kbd_queue[11] == 0xC018U);
+    assert(con.kbd_queue[12] == 0xC03EU);
+    assert(con.kbd_queue[13] == 0xD03EU);
+    assert(con.kbd_queue[14] == 0xD018U);
+    assert(con.kbd_queue[15] == 0xA000U);
 
-    /* Named keys: Return (0o46 = 0x26), Help (0o37 = 0x1F), Abort (0o27 = 0x17). */
+    /* Named keys: Return (0o46 = 0x26), Help (0o37 = 0x1F), Clear-Input (0o125 = 0x55). */
     assert(console_hw_push_named_key(&con, "Return", true, true));
-    assert(con.kbd_queue[12] == 0xC026U);
-    assert(con.kbd_queue[13] == 0xD026U);
+    assert(con.kbd_queue[16] == 0xC026U);
+    assert(con.kbd_queue[17] == 0xD026U);
+    assert(con.kbd_queue[18] == 0xA000U);
 
     assert(console_hw_push_named_key(&con, "HELP", true, false));
     assert(console_hw_push_named_key(&con, "help", false, true));
-    assert(con.kbd_queue[14] == 0xC01FU);
-    assert(con.kbd_queue[15] == 0xD01FU);
+    assert(con.kbd_queue[19] == 0xC01FU);
+    assert(con.kbd_queue[20] == 0xD01FU);
+    assert(con.kbd_queue[21] == 0xA000U);
 
     assert(console_hw_push_named_key(&con, "Clear-Input", true, true));
-    assert(con.kbd_queue[16] == 0xC055U);
-    assert(con.kbd_queue[17] == 0xD055U);
+    assert(con.kbd_queue[22] == 0xC055U);
+    assert(con.kbd_queue[23] == 0xD055U);
+    assert(con.kbd_queue[24] == 0xA000U);
 
     assert(!console_hw_push_named_key(&con, "NoSuchKey", true, true));
     assert(!console_hw_push_ascii(&con, 0x01));
@@ -286,26 +304,26 @@ static void test_slb_ascii_named_keys_and_dma(void) {
 
     /* Set serial_ctrl bit <5> = 1 (byte base 0x10000 -> word 0x4000), reset/irq inactive. */
     console_hw_write(&con, MERLIN_SERIAL_CTRL_PMA, 0x00ECU);
-    /* Program 8237 Ch.0: auto-init write mode (0x54), base addr = 0x0000, count = 0x0003 (4 bytes). */
+    /* Program 8237 Ch.0: auto-init write mode (0x54), base addr = 0x0000, count = 0x0005 (6 bytes). */
     polled_dmac_write(&con, 0x0BU, 0x54U);
     assert(con.dmac_ch_mode[0] == 0x54U);
     polled_dmac_write(&con, 0x0CU, 0x00U);
     polled_dmac_write(&con, 0x00U, 0x00U);
     polled_dmac_write(&con, 0x00U, 0x00U);
     polled_dmac_write(&con, 0x0CU, 0x00U);
-    polled_dmac_write(&con, 0x01U, 0x03U);
+    polled_dmac_write(&con, 0x01U, 0x05U);
     polled_dmac_write(&con, 0x01U, 0x00U);
     assert(con.dmac_ch_base_addr[0] == 0x0000U);
-    assert(con.dmac_ch_base_count[0] == 0x0003U);
+    assert(con.dmac_ch_base_count[0] == 0x0005U);
     polled_dmac_write(&con, 0x0AU, 0x00U); /* Unmask Ch.0 */
     assert((con.dmac_mask & 0x01U) == 0U);
     polled_dmac_write(&con, 0x08U, 0x40U); /* DMAC enabled (bit 2 = 0) */
 
     /*
-     * Push Space (0o14 = 0x0C): 4 wire bytes [0xC0, 0x0C, 0xD0, 0x0C].
+     * Push Space (0o14 = 0x0C): 6 wire bytes [0xC0, 0x0C, 0xD0, 0x0C, 0xA0, 0x00].
      * Standard little-endian lane shift = (idx & 3) * 8 (channels.lisp:426-430):
-     *   idx 0 (0xC0) -> <7:0>, idx 1 (0x0C) -> <15:8>,
-     *   idx 2 (0xD0) -> <23:16>, idx 3 (0x0C) -> <31:24>  =>  0x0CD00CC0!
+     *   word 0 (bytes 0..3): [0xC0, 0x0C, 0xD0, 0x0C] => 0x0CD00CC0
+     *   word 1 (bytes 4..5): [0xA0, 0x00]             => 0x000000A0
      */
     assert(console_hw_push_named_key(&con, "Space", true, true));
     console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
@@ -313,9 +331,10 @@ static void test_slb_ascii_named_keys_and_dma(void) {
     assert(io_sram[0x4000U].q.data_type == DTP_FIXNUM);
     assert(io_sram[0x4000U].q.cdr_code == IVORY_CDR_NEXT);
     assert(io_sram[0x4000U].q.pointer == UINT32_C(0x0CD00CC0));
-    /* Auto-init reloads base addr (0x0000) and base count (0x0003) on TC! */
+    assert(io_sram[0x4001U].q.pointer == UINT32_C(0x000000A0));
+    /* Auto-init reloads base addr (0x0000) and base count (0x0005) on TC! */
     assert(con.dmac_ch_addr[0] == 0x0000U);
-    assert(con.dmac_ch_count[0] == 0x0003U);
+    assert(con.dmac_ch_count[0] == 0x0005U);
     assert((con.dmac_mask & 0x01U) == 0U);
     assert(con.irq_pending);
     /* Auto-init TC also latches DMAC status bit 0; reading clears TC bits <3:0>. */
@@ -330,7 +349,7 @@ static void test_slb_ascii_named_keys_and_dma(void) {
     console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
     assert(io_sram[0x4000U].q.pointer == UINT32_C(0x0CD00C94));
     assert(con.dmac_ch_addr[0] == 0x0001U);
-    assert(con.dmac_ch_count[0] == 0x0002U);
+    assert(con.dmac_ch_count[0] == 0x0004U);
     assert(polled_dmac_read(&con, 0x08U) == 0x00U);
 
     /*
@@ -340,6 +359,7 @@ static void test_slb_ascii_named_keys_and_dma(void) {
      */
     io_sram[0x4000U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
     io_sram[0x4001U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    io_sram[0x4002U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
     polled_dmac_write(&con, 0x0BU, 0x44U); /* single-shot write mode (auto-init bit 4 = 0) */
     polled_dmac_write(&con, 0x0CU, 0x00U);
     polled_dmac_write(&con, 0x00U, 0x00U);
@@ -349,7 +369,7 @@ static void test_slb_ascii_named_keys_and_dma(void) {
     polled_dmac_write(&con, 0x01U, 0x00U);
     polled_dmac_write(&con, 0x0AU, 0x00U); /* Unmask Ch.0 */
 
-    /* Queue 8 bytes (shifted 'H': [0xC0, 0x18, 0xC0, 0x23] + [0xD0, 0x23, 0xD0, 0x18]). */
+    /* Queue 10 bytes (shifted 'H': [0xC0, 0x18, 0xC0, 0x23] + [0xD0, 0x23, 0xD0, 0x18] + [0xA0, 0x00]). */
     assert(console_hw_push_ascii(&con, 'H'));
     console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
 
@@ -360,42 +380,46 @@ static void test_slb_ascii_named_keys_and_dma(void) {
     assert(polled_dmac_read(&con, 0x08U) == 0x01U); /* TC bit 0 set once */
     assert(polled_dmac_read(&con, 0x08U) == 0x00U); /* Cleared on read */
 
-    /* Re-arm single-shot Ch.0 at byte offset 4, count 3 -> drains remaining 4 bytes. */
+    /* Re-arm single-shot Ch.0 at byte offset 4, count 5 (6 bytes) -> drains remaining 6 bytes. */
     polled_dmac_write(&con, 0x0CU, 0x00U);
     polled_dmac_write(&con, 0x00U, 0x04U);
     polled_dmac_write(&con, 0x00U, 0x00U);
     polled_dmac_write(&con, 0x0CU, 0x00U);
-    polled_dmac_write(&con, 0x01U, 0x03U);
+    polled_dmac_write(&con, 0x01U, 0x05U);
     polled_dmac_write(&con, 0x01U, 0x00U);
     polled_dmac_write(&con, 0x0AU, 0x00U);
     console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
 
     assert(io_sram[0x4001U].q.pointer == UINT32_C(0x18D023D0));
+    assert(io_sram[0x4002U].q.pointer == UINT32_C(0x000000A0));
     assert(polled_dmac_read(&con, 0x08U) == 0x01U);
     assert(polled_dmac_read(&con, 0x08U) == 0x00U);
 
     /*
-     * Shifted ASCII 'H' (Shift=0o30=0x18, H=0o43=0x23) over 8-byte auto-init ring:
+     * Shifted ASCII 'H' (Shift=0o30=0x18, H=0o43=0x23) over 10-byte auto-init ring:
      * Wire stream must land in exact LE order without byte-pair swapping:
      *   word 0 (bytes 0..3): [0xC0, 0x18, 0xC0, 0x23] => 0x23C018C0
      *   word 1 (bytes 4..7): [0xD0, 0x23, 0xD0, 0x18] => 0x18D023D0
+     *   word 2 (bytes 8..9): [0xA0, 0x00]             => 0x000000A0
      */
     io_sram[0x4000U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
     io_sram[0x4001U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    io_sram[0x4002U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
     polled_dmac_write(&con, 0x0BU, 0x54U); /* Restore auto-init write mode */
     polled_dmac_write(&con, 0x0CU, 0x00U);
     polled_dmac_write(&con, 0x00U, 0x00U);
     polled_dmac_write(&con, 0x00U, 0x00U);
     polled_dmac_write(&con, 0x0CU, 0x00U);
-    polled_dmac_write(&con, 0x01U, 0x07U);
+    polled_dmac_write(&con, 0x01U, 0x09U);
     polled_dmac_write(&con, 0x01U, 0x00U);
     polled_dmac_write(&con, 0x0AU, 0x00U); /* Unmask Ch.0 */
     assert(console_hw_push_ascii(&con, 'H'));
     console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
     assert(io_sram[0x4000U].q.pointer == UINT32_C(0x23C018C0));
     assert(io_sram[0x4001U].q.pointer == UINT32_C(0x18D023D0));
+    assert(io_sram[0x4002U].q.pointer == UINT32_C(0x000000A0));
     assert(con.dmac_ch_addr[0] == 0x0000U);
-    assert(con.dmac_ch_count[0] == 0x0007U);
+    assert(con.dmac_ch_count[0] == 0x0009U);
     assert(polled_dmac_read(&con, 0x08U) == 0x01U);
 
     /*
@@ -419,27 +443,28 @@ static void test_slb_ascii_named_keys_and_dma(void) {
     assert(con.dmac_status == 0x00U);
     assert(!con.dmac_flipflop);
 
-    /* Program 4-byte ring (base=0, count=3), unmask Ch.0, enable DMAC. */
+    /* Program 6-byte ring (base=0, count=5), unmask Ch.0, enable DMAC. */
     polled_dmac_write(&con, 0x0CU, 0x00U);
     polled_dmac_write(&con, 0x00U, 0x00U);
     polled_dmac_write(&con, 0x00U, 0x00U);
     polled_dmac_write(&con, 0x0CU, 0x00U);
-    polled_dmac_write(&con, 0x01U, 0x03U);
+    polled_dmac_write(&con, 0x01U, 0x05U);
     polled_dmac_write(&con, 0x01U, 0x00U);
     polled_dmac_write(&con, 0x0AU, 0x00U);
     polled_dmac_write(&con, 0x08U, 0x40U);
 
-    /* Stream 12 bytes (3 full wraps: Space + 'a' + Return) and confirm continuous auto-init! */
+    /* Stream 18 bytes (3 full wraps: Space + 'a' + Return, 6 B each) and confirm continuous auto-init! */
     assert(console_hw_push_named_key(&con, "Space", true, true));
     assert(console_hw_push_ascii(&con, 'a'));
     assert(console_hw_push_named_key(&con, "Return", true, true));
     console_hw_service_dma(&con, io_sram, MERLIN_IO_SRAM_WORDS);
 
-    /* Last 4 bytes (Return = 0o46 = 0x26 -> [0xC0, 0x26, 0xD0, 0x26]) land in io_sram[0x4000]. */
+    /* Last 6 bytes (Return = 0o46 = 0x26 -> [0xC0, 0x26, 0xD0, 0x26, 0xA0, 0x00]) land in io_sram[0x4000..4001]. */
     assert(io_sram[0x4000U].q.pointer == UINT32_C(0x26D026C0));
+    assert((io_sram[0x4001U].q.pointer & 0xFFFFU) == UINT32_C(0x00A0));
     assert((con.dmac_mask & 0x01U) == 0U);
     assert(con.dmac_ch_addr[0] == 0x0000U);
-    assert(con.dmac_ch_count[0] == 0x0003U);
+    assert(con.dmac_ch_count[0] == 0x0005U);
     assert(con.rx_head == con.rx_tail);
     assert(polled_dmac_read(&con, 0x08U) == 0x01U);
 
@@ -514,7 +539,7 @@ static void test_status_led_strip_composition(void) {
     assert(board.console.last_scsi_activity == 0U);
     assert(board.console.scsi_led_hold == 0U);
 
-    /* Test full 1152x924 composition first with overscan_trim=false */
+    /* Test full 1152x908 composition first with overscan_trim=false */
     board.console.overscan_trim = false;
 
     IvoryMem mem;
@@ -527,19 +552,19 @@ static void test_status_led_strip_composition(void) {
     /* Populate distinctive pattern in VRAM and snapshot it to verify immutability. */
     mem.vram[0] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xA5A55A5A));
     mem.vram[64] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x00000001));
-    mem.vram[895U * 64U + 35U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x80000000));
+    mem.vram[879U * 64U + 35U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x80000000));
 
     uint32_t *fb_no_bar = (uint32_t *)calloc((size_t)w * (size_t)h_vram, sizeof(uint32_t));
     uint32_t *fb_with_bar = (uint32_t *)calloc((size_t)w * (size_t)h_total, sizeof(uint32_t));
     assert(fb_no_bar != NULL && fb_with_bar != NULL);
 
-    /* 1. Top 1152x896 VRAM region must be identical at height 896 and 924, and VRAM untouched. */
+    /* 1. Top 1152x880 VRAM region must be identical at height 880 and 908, and VRAM untouched. */
     sdl_console_compose_frame(&board.console, &mem, fb_no_bar, w, h_vram);
     sdl_console_compose_frame(&board.console, &mem, fb_with_bar, w, h_total);
     assert(memcmp(fb_no_bar, fb_with_bar, (size_t)w * (size_t)h_vram * sizeof(uint32_t)) == 0);
     assert(mem.vram[0].q.pointer == UINT32_C(0xA5A55A5A));
     assert(mem.vram[64].q.pointer == UINT32_C(0x00000001));
-    assert(mem.vram[895U * 64U + 35U].q.pointer == UINT32_C(0x80000000));
+    assert(mem.vram[879U * 64U + 35U].q.pointer == UINT32_C(0x80000000));
 
     /* Panel PWR (x=58) and I/O +12V (x=438) are always lit green (passive hardware bezel). */
     assert(fb_with_bar[(size_t)cy * (size_t)w + 58U] == UINT32_C(0xFF2EE86C));
@@ -919,9 +944,9 @@ static void test_video_rec_y4m(void) {
     verify_y4m_recording(&board, &mem, true, 1084U, 840U,
                          "YUV4MPEG2 W1084 H840 F10:1 Ip A1:1 C420mpeg2\n");
 
-    /* Full overscan_trim=false -> 1152x924 */
-    verify_y4m_recording(&board, &mem, false, 1152U, 924U,
-                         "YUV4MPEG2 W1152 H924 F10:1 Ip A1:1 C420mpeg2\n");
+    /* Full overscan_trim=false -> 1152x908 */
+    verify_y4m_recording(&board, &mem, false, 1152U, 908U,
+                         "YUV4MPEG2 W1152 H908 F10:1 Ip A1:1 C420mpeg2\n");
 
     free(mem.vram);
     printf("PASS: test_video_rec_y4m\n");
@@ -1167,6 +1192,60 @@ static void test_slb_nmi_chord_detection(void) {
     printf("PASS: test_slb_nmi_chord_detection\n");
 }
 
+static void test_slb_command_responder_and_modem_status(void) {
+    Xl1200Console con;
+    console_hw_init(&con, true);
+
+    /* 1. SLB 0x80 (%CONSOLE-INITIALIZE-CONSOLE) -> subtype 2 status reply (0xB4, 0x06) */
+    assert(con.slb_switchpack == 0x06U);
+    polled_duscc_write(&con, 0x10U, 0x80U); /* Ch.A TXFIFO */
+    assert((polled_duscc_read(&con, 0x1BU) & 0x01U) == 0x01U);
+    assert(polled_duscc_read(&con, 0x14U) == 0xB4U);
+    assert(polled_duscc_read(&con, 0x14U) == 0x06U);
+    assert((polled_duscc_read(&con, 0x1BU) & 0x01U) == 0x00U);
+
+    /* 2. SLB 0x90/0x91 brightness -> subtype 0 reply */
+    polled_duscc_write(&con, 0x10U, 0x90U);
+    polled_duscc_write(&con, 0x10U, 0x55U);
+    assert(con.slb_brightness == 0x55U);
+    assert(polled_duscc_read(&con, 0x14U) == 0xB0U);
+    assert(polled_duscc_read(&con, 0x14U) == 0x55U);
+
+    polled_duscc_write(&con, 0x10U, 0x91U);
+    polled_duscc_write(&con, 0x10U, 0x2AU);
+    assert(con.slb_brightness == 0xAAU);
+    assert(polled_duscc_read(&con, 0x14U) == 0xB1U);
+    assert(polled_duscc_read(&con, 0x14U) == 0x2AU);
+
+    /* 3. SLB 0x92 volume -> masked to 6 bits (val & 0x3F), subtype 1 reply */
+    polled_duscc_write(&con, 0x10U, 0x92U);
+    polled_duscc_write(&con, 0x10U, 0x75U);
+    assert(con.slb_volume == 0x35U);
+    assert(polled_duscc_read(&con, 0x14U) == 0xB2U);
+    assert(polled_duscc_read(&con, 0x14U) == 0x35U);
+
+    /* 4. SERIAL_CTRL<9:8> RO active-low DSR/RI from serial_cb.modem_status */
+    assert((console_hw_read(&con, MERLIN_SERIAL_CTRL_PMA) & 0x0300U) == 0x0300U); /* both deasserted */
+    TestSerialMock mock;
+    memset(&mock, 0, sizeof(mock));
+    Xl1200SerialCallbacks cb = {
+        .ctx = &mock,
+        .on_tx_byte = mock_on_tx,
+        .poll_rx_byte = mock_poll_rx,
+        .modem_status = mock_modem_status
+    };
+    console_hw_set_serial_callbacks(&con, &cb);
+    mock.modem[1] = 0x02U; /* DSR asserted -> bit <9> = 0, bit <8> = 1 */
+    assert((console_hw_read(&con, MERLIN_SERIAL_CTRL_PMA) & 0x0300U) == 0x0100U);
+    mock.modem[1] = 0x01U; /* RI asserted -> bit <9> = 1, bit <8> = 0 */
+    assert((console_hw_read(&con, MERLIN_SERIAL_CTRL_PMA) & 0x0300U) == 0x0200U);
+    mock.modem[1] = 0x03U; /* Both asserted -> bits <9:8> = 0 */
+    assert((console_hw_read(&con, MERLIN_SERIAL_CTRL_PMA) & 0x0300U) == 0x0000U);
+    console_hw_set_serial_callbacks(&con, NULL);
+
+    printf("PASS: test_slb_command_responder_and_modem_status\n");
+}
+
 int main(void) {
     test_duscc_polled_rw_and_channels();
     test_dmac_8237_latching();
@@ -1180,6 +1259,7 @@ int main(void) {
     test_sdl_keyboard_completeness();
     test_passive_led_strip_and_overlay_hooks();
     test_slb_nmi_chord_detection();
+    test_slb_command_responder_and_modem_status();
     printf("ALL CONSOLE TESTS PASSED\n");
     return 0;
 }

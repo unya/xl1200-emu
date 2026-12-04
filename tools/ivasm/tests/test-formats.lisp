@@ -7,7 +7,9 @@
   (let ((src "(module :arch :ivory-rev4
                       :format :ifep-prom
                       :entry boot
-                      :meta (:prom-version \"J\" :header-words (1 2 3 4 5))
+                      :meta (:prom-version 330
+                             :header-tail (#x00 #x10 #x04 #xF8 #x01 #x00 #x00 #x00
+                                           #x4A #x01 #x00 #x00 #x08 #x53 #x00 #x00 #x00))
                 (section :vma #xF8007162 :name :code
                   (:label boot)
                   (entry-rest-not-accepted 2 2)
@@ -16,7 +18,9 @@
                   (halt)))"))
     (multiple-value-bind (mod octets) (assemble-string src)
       (declare (ignore mod))
-      (assert-equal "IFEP promJ" (octets-to-ascii octets 0 10) "PROM magic")
+      ;; 9-byte "IFEP prom" + LE u32@9 = 330 (0x0000014A -> byte 9 is 'J' = 0x4A)
+      (assert-equal "IFEP promJ" (octets-to-ascii octets 0 10) "PROM magic + LSB 'J'")
+      (assert-equal 330 (u32-le-ref octets 9) "PROM u32@9 version 330")
       ;; Split into 64 KiB Low (115988) + High (115989) and re-join
       (multiple-value-bind (lo hi) (split-ifep-prom-octets octets)
         (assert-equal 65536 (length lo) "lo chip size")
@@ -24,10 +28,25 @@
         (let* ((joined (join-ifep-prom-octets lo hi))
                (parsed (disassemble-container joined :format :ifep-prom))
                (dis-src (disassemble-to-string parsed)))
+          (assert-equal 330 (getf (ir-module-meta parsed) :prom-version) "parsed version 330")
           (assert-equal #xF8007162 (ir-module-entry parsed) "parsed entry")
           (multiple-value-bind (mod2 rebuilt) (assemble-string dis-src)
             (declare (ignore mod2))
-            (assert-true (octets-equal-p joined rebuilt) "split->join->disasm->asm exact")))))))
+            (assert-true (octets-equal-p joined rebuilt) "split->join->disasm->asm exact"))))))
+  ;; Also test non-330 numeric version (e.g. 331 = 0x0000014B)
+  (let ((src331 "(module :arch :ivory-rev4
+                         :format :ifep-prom
+                         :entry boot
+                         :meta (:prom-version 331)
+                   (section :vma #xF8007162 :name :code
+                     (:label boot)
+                     (halt)))"))
+    (multiple-value-bind (mod octets) (assemble-string src331)
+      (declare (ignore mod))
+      (assert-equal "IFEP prom" (octets-to-ascii octets 0 9) "PROM 9-byte magic")
+      (assert-equal 331 (u32-le-ref octets 9) "PROM u32@9 version 331")
+      (let ((parsed (disassemble-container octets :format :ifep-prom)))
+        (assert-equal 331 (getf (ir-module-meta parsed) :prom-version) "parsed version 331")))))
 
 (deftest test-ifep-fep-roundtrip
   ;; Build a 2-page synthetic .fep (Page 0 header + 1 code page) with FCA entry patch

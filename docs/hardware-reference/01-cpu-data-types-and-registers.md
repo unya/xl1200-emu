@@ -34,7 +34,7 @@ Ivory is a **word-addressed**, 40-bit tagged architecture. Every memory address 
 
 ### 1.1 Host Representation & Clock Pacing (`ivory_hw.h`)
 - On 64-bit little-endian hosts (`x86_64`, `aarch64`, etc.), `IvoryWord` is an 8-byte `union` (`uint64_t raw`) holding the 40-bit word in bits `<39:0>` with bits `<63:40>` guaranteed zero (`IVORY_WORD_MASK = 0x000000FFFFFFFFFF`).
-- Authentic XL1200 Rev 4 deterministic execution pacing is **`IVORY_INSTRS_PER_US = 4`** macroinstructions per microsecond (~4 MIPS at 8–10 MHz), so Genera's 2.5 ms periodic timer (`*TIMER-PERIOD* = 25000` ticks at 10 MHz) fires every 10,000 instructions.
+- Authentic XL1200 / Merlin-II boards carry a **61.5 MHz Valpey-Fisher VF155 oscillator** (with clock PAL `BC-LCLK-G_N`, `115958-A`; ~30.75 MHz inferred ÷2, yielding ~7.4 MIPS on compiled `(fib 30)` at 4.097 s) plus a **1 MHz oscillator**; in deterministic headless emulation, `IVORY_INSTRS_PER_US = 4` provides a stable software timebase (1 µs per 4 instructions).
 
 ---
 
@@ -42,15 +42,17 @@ Ivory is a **word-addressed**, 40-bit tagged architecture. Every memory address 
 
 Because Ivory words are 40 bits (5 bytes) wide, byte-oriented media (EPROMs, FEPFS disks, and VMEbus hosts) pack 40-bit words using three distinct formats that must never be conflated:
 
-### 2.1 `IFEP promJ` Sectioned Boot PROM Container (XL1200 FEP 3.30)
-Physical XL1200 FEP 3.30 Boot PROMs consist of **two 64 KiB EPROM chips** joined in order: **`115988` (low 64 KiB) ‖ `115989` (high 64 KiB)** = 128 KiB total (`rom.dump`). This 128 KiB image carries a structured **`IFEP promJ` sectioned container** parsed by `emu/src/loader.c`:
-1. **30-byte header**: Begins with ASCII `"IFEP promJ"` followed by five little-endian `uint32_t` header words.
-2. **Repeated load sections**:
-   - `uint32_t vma_base` (little-endian destination VMA in Zone 31; FEP 3.30 loads **25,068 words** across `0xF8001088..0xF80071F2` and `0xF8001000..0xF8001082`)
-   - `uint32_t word_count`
-   - `word_count × 5` bytes in **little-endian word order**: `[b0: Data<7:0>, b1: Data<15:8>, b2: Data<23:16>, b3: Data<31:24>, b4: Tag<7:0>]`
-   - `uint32_t checksum`
-3. **Footer**: `[entry_vma, 0xFFFFFFFF]` (cold-boot entry for FEP 3.30 is **`0xF8007162`**, Even phase).
+### 2.1 `"IFEP prom"` Sectioned Device PROM Container (XL1200 FEP 3.30)
+Physical XL1200 workstations use a **two-stage boot PROM**:
+1. **Stage-1 Boot ROM** (Cypress `CY7C291` PROMs mapped at `PMA 0x07FE0000`, reset entry `0x07FE0040`): owns the read-only `BOOT-COMMUNICATION-AREA`, copies Stage-2 Device PROM sections into wired Zone 31 RAM, saves the Device PROM version into `BOOT-DEVICE-PROM-VERSION`, initializes the boot stack, and jumps to the Device PROM entry point.
+2. **Stage-2 Device PROM** (**two 64 KiB EPROM chips**: **`115988` (low 64 KiB) ‖ `115989` (high 64 KiB)** = 128 KiB `rom.dump`): carries a structured **`"IFEP prom"` sectioned container** parsed by `emu/src/loader.c` and verified against `cp/fep-file-commands.lisp:1937-1945`:
+   - **30-byte header**: 9-byte ASCII magic `"IFEP prom"` followed at byte offset `9` by a little-endian `uint32_t` version (`0x0000014A` = `330` for FEP 3.30, whose low byte `0x4A` is ASCII `'J'`), followed by four aligned metadata `uint32_t` words and 1 pad byte.
+   - **Repeated load sections**:
+     - `uint32_t vma_base` (little-endian destination VMA in Zone 31; FEP 3.30 loads **25,068 words** across `0xF8001088..0xF80071F2` and `0xF8001000..0xF8001082`)
+     - `uint32_t word_count`
+     - `word_count × 5` bytes in **little-endian word order**: `[b0: Data<7:0>, b1: Data<15:8>, b2: Data<23:16>, b3: Data<31:24>, b4: Tag<7:0>]`
+     - `uint32_t checksum`
+   - **Footer**: `[entry_vma, 0xFFFFFFFF]` (cold-boot entry for FEP 3.30 is **`0xF8007162`**, Even phase).
 
 *(Note: `ivory_unpack_prom_5bytes()` in `ivory_hw.h` retains a legacy mid-byte tag helper `[Data<31:24>, Data<23:16>, Tag, Data<15:8>, Data<7:0>]` for compatibility with older raw-stream tests, but genuine XL1200 `115988`+`115989` EPROMs exclusively use the little-endian `IFEP promJ` format above. See [Boot ROM Format](../boot-rom.md) and [FEP ROM Structure](../fep-rom-structure.md).)*
 
@@ -215,26 +217,30 @@ Unit status nibbles in `SR6` and `SR11` follow the Weitek W3x64 encoding:
 | — | — | `14` | `UNF_64_TO_32` |
 | — | — | `15` | `INT_OVF` |
 
-When an IEEE underflow trap is enabled (`SR2.UNF`), the W3x64 produces a **wrapped exponent result** (exponent biased up by `+192` for single precision or `+1536` for double precision) so Genera's `SINGLE-FLOAT-UNWRAP` / `DOUBLE-FLOAT-UNWRAP` trap handler can recover exact subnormal precision without losing significand bits.
+When an underflow occurs, the W3x64 **always** produces a wrapped-exponent **UNRM** result (exponent biased up by `+192` for single precision or `+1536` for double precision) and asserts `FPEX`: `SR2.UNF` selects rounded (`1`, Genera default) vs. truncated (`0`) UNRM significand, and `SINGLE-FLOAT-UNWRAP` / `DOUBLE-FLOAT-UNWRAP` recovers exact subnormal precision. Integer operands and results share `R0`/`R1` bits `<52:21>` (`r0_hi = v >> 11`, `r0_lo = v << 21`) so `WITH-FLOATING-POINT-STATUS-SAVED` preserves in-flight fixnum products across interrupts, and single-precision writes clear `R0_LO = 0`. Non-compare operations advance the internal status queue (`SR6 → SR10`, `SR5 → SR9`, `SR4 → SR8`).
 
 ---
 
-## 6. On-Chip Stack Cache & Cold-Boot Reset State
+## 6. Block Address Registers (BARs), Stack Cache & Cold-Boot Reset State
 
-Ivory integrates a **128-word circular control stack cache** (`stack_cache[128]`) mapped as a sliding window starting at `%REGISTER-STACK-CACHE-LOWER-BOUND` (`#o05`) up to `SP`:
-- Pushing past `stack_cache_overflow_limit` spills `STACK-CACHE-DUMP-QUANTUM` (`#o1031`) words from the bottom of the cache to backing RAM.
-- Popping or returning below `stack_cache_lower_bound` refills from backing RAM automatically.
-- Direct memory reads/writes targeting a VMA inside `[stack_cache_lower_bound, SP]` are intercepted transparently so pointers to stack-allocated slots remain coherent.
+### 6.1 BAR 33-Bit Hardware Invariant (`%REGISTER-BAR-0..3`)
+Block Address Registers `BAR0..BAR3` store **33 bits only**: the 32-bit address plus 1 physical-address flag. Reading a BAR always returns either `DTP-PHYSICAL-ADDRESS` (if physical) or `DTP-LOCATIVE` (otherwise), stripping whatever tag (such as `DTP-COMPILED-FUNCTION` in Genera's `DO-COMPILED-FUNCTION-INSTRUCTIONS` during `compile-file`) was originally written.
 
-### Rev 4 Cold-Boot State (`ivory_cpu_reset`)
+### 6.2 On-Chip Stack Cache
+Ivory integrates a **128-word circular control stack cache** (`stack_cache[128]`) mapped by address bits `<6:0>` over the window `[lower_bound, lower_bound + 127]`:
+- Pushing when `SP<6:2> == stack_cache_overflow_limit<6:2>` spills `STACK-CACHE-DUMP-QUANTUM` (`#o1031`) words from `lower_bound` to backing RAM and advances both `lower_bound` and `overflow_limit`.
+- Return instructions place return values on the caller's stack **first** and then refill `[new_FP, old_lower_bound - 1]` in decreasing address order so caller slots cannot overwrite callee return values.
+- Memory cycles (`%memory-read`/`write`, block ops) inside `[lower_bound, lower_bound + 127]` hit the stack cache directly (bypassing MMU translation, with writes writing through to backing RAM). Stack references (`FP`/`LP`/`SP`-relative, push, pop, frame header) address `stack_cache[vma & 127]` directly — a property relied upon by IFEP's `INVOKE-ON-FEP-STACK` (`Halt Machine`), which relocates `FP` and `SP` by a multiple of 256 words before updating `lower_bound`.
+
+### 6.3 Rev 4 Cold-Boot Reset State
 | Register | Cold-Reset Value |
 | :--- | :--- |
-| `PC` | `(DTP_EVEN_PC, entry_vma)` (`0xF8007162` for FEP 3.30 `IFEP promJ`) |
+| `PC` | `(DTP_EVEN_PC, 0xFFFE0040)` (Stage-1 Boot ROM), or `0xF8007162` after Device PROM install |
 | `CR` | `trap_mode = 3` (`FEP`), `argument_size = 2` |
-| `FP`, `stack_cache_lower_bound` | `0xF8008000` (`DTP_LOCATIVE`) |
-| `LP` | `FP + 2` (`0xF8008002`) |
-| `SP` | `LP - 1` (`0xF8008001`) |
-| `chip_revision` | `4` |
-| `fp_coprocessor_present` | `1` (Weitek W3x64 enabled) |
+| `%INIT-SP` (`sysdf1.lisp:140`) | `0xF8001000` (`#o10000` in Zone 31); Stage-1 boot stack `0xF8000100..0xF8000EFF` (`*BOOT-STACK-BASE*` / `SIZE = 0xE00`) |
+| `chip_revision` | `4` (shared by Rev 4 and Rev 4A) |
+| `fp_coprocessor_present` | `0` at cold reset (enabled by Genera `INITIALIZE-W3X64` after `W3X64-EXISTS-P` probe) |
+| `%REGISTER-ICACHE-CONTROL` (`#o024`) | `1` (enabled; writing bit 0 = `0` flushes instruction cache) |
+| `%REGISTER-PREFETCHER-CONTROL` (`#o025`) | `0xFD` (enabled, high mark `7`, low mark field `14`) |
 | `scratchpad[#o40]` (`CONSTANT_NIL`) | `(DTP_NIL, 0xF8041200)` |
 | `scratchpad[#o41]` (`CONSTANT_T`) | `(DTP_SYMBOL, 0xF8041208)` |

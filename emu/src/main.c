@@ -165,6 +165,7 @@ typedef struct EmuCliConfig {
     const char   *record_y4m_path;
     uint32_t      record_fps;
     bool          autostart;
+    bool          rtc_y2k_shift;
 } EmuCliConfig;
 
 static void print_keymaps_list(void) {
@@ -186,6 +187,7 @@ static void print_usage(const char *prog) {
             "  --script <path.scm>     Evaluate s7 Scheme automation script after init (repeatable)\n"
             "  --eval <expr>           Evaluate s7 Scheme expression after init (repeatable)\n"
             "  --nvram <path>          Persistent MK48T02 NVRAM file (loaded at boot, saved on exit)\n"
+            "  --rtc-y2k-shift         Shift MK48T02 RTC by -28 years (-883612800 s) for unpatched Genera 8.3\n"
             "  --ram-mw <N>            Main RAM size in MegaWords (default: 8)\n"
             "  --rom <path>            Boot PROM: combined IFEP image, or the 115988 low-chip dump\n"
             "                          (its 115989 sibling is paired automatically)\n"
@@ -213,7 +215,7 @@ static void print_usage(const char *prog) {
             "                          (FEP expects Symbolics OUI 08:00:05:xx:xx:xx; default 08:00:05:00:00:01)\n"
             "  --serial-a <spec>       Attach Serial Ch.A (none|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
             "  --serial-b <spec>       Attach Serial Ch.B (none|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
-            "  --dump-pbm <path>       Dump 1152x896 monochrome VRAM to P4 PBM on exit\n"
+            "  --dump-pbm <path>       Dump 1152x880 monochrome VRAM to P4 PBM on exit\n"
             "  --dump-panel-ppm <path> Dump composite VRAM + LED status bar to P6 PPM on exit\n"
             "  --no-status-bar         Disable bottom 28px XL1200 hardware LED status strip\n"
             "  --debug-sock <path>     Listen for live AF_UNIX / Win32 Named Pipe debug control\n"
@@ -236,7 +238,7 @@ static void print_usage(const char *prog) {
             "  --clock <realtime|deterministic>\n"
             "                          Timer pacing mode (default: realtime for continuous runs,\n"
             "                          deterministic for --steps / --puppet)\n"
-            "  --overscan <trim|full>  Display/capture viewport (default: trim 1084x812; full 1152x896)\n"
+            "  --overscan <trim|full>  Display/capture viewport (default: trim 1084x812; full 1152x880)\n"
             "  --mouse-mode <capture|relative>\n"
             "                          Host pointer mode (default: capture on click; relative uncaptured)\n"
             "  --keymap <name>         Select host keyboard mapping profile (default: xl1200)\n"
@@ -438,6 +440,8 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->nvram_path = argv[++i];
+        } else if (strcmp(arg, "--rtc-y2k-shift") == 0) {
+            cfg->rtc_y2k_shift = true;
         } else if (strcmp(arg, "--ram-mw") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --ram-mw requires an integer (1..127)\n");
@@ -853,9 +857,15 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
 
 static void print_ifep_summary(const char *label, const char *path, const IfepImage *img) {
     printf("%s: %s\n", label, path);
-    printf("  magic=%s sections=%zu total_words=%zu entry=0x%08X checksum=%s\n",
-           img->magic, img->num_sections, img->total_words, img->entry_vma,
-           img->checksums_verified ? "OK" : "UNVERIFIED");
+    if (img->prom_version != 0U) {
+        printf("  magic=%s prom_version=%u sections=%zu total_words=%zu entry=0x%08X checksum=%s\n",
+               img->magic, (unsigned)img->prom_version, img->num_sections, img->total_words,
+               img->entry_vma, img->checksums_verified ? "OK" : "UNVERIFIED");
+    } else {
+        printf("  magic=%s sections=%zu total_words=%zu entry=0x%08X checksum=%s\n",
+               img->magic, img->num_sections, img->total_words, img->entry_vma,
+               img->checksums_verified ? "OK" : "UNVERIFIED");
+    }
     for (size_t i = 0; i < img->num_sections; i++) {
         const IfepSection *sec = &img->sections[i];
         printf("  section[%zu]: 0x%08X..0x%08X (%u words)\n",
@@ -2421,6 +2431,10 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     }
     if (cli->nvram_path) {
         snprintf(mcfg->nvram_path, sizeof(mcfg->nvram_path), "%s", cli->nvram_path);
+    }
+    if (cli->rtc_y2k_shift) {
+        mcfg->identity.rtc_offset_sec = XL1200_RTC_Y2K_SHIFT_SEC;
+        mcfg->identity.update_rtc_offset = true;
     }
     if (cli->has_ram_mw) {
         mcfg->ram_mw = cli->ram_mw;

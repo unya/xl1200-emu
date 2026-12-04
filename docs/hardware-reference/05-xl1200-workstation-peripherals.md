@@ -11,42 +11,47 @@ Merlin I/O Board 0 occupies three disjoint regions in the Merlin-II physical wor
 | Physical Word Range (Hex) | Octal | Size | Function |
 | :--- | :--- | :--- | :--- |
 | `0x40000000..0x4000FFFF` | `#o10000000000` | 64 KW (256 KiB) | **Shared I/O DMA SRAM** (4 bytes/word LE inside `DTP-FIXNUM` words): Serial 8237A DMA (`0x40004200`), SCSI 32 KiB ring (`0x40005000`), Intel 82586 Ethernet (`SCP` at byte offset `0x01FFF4`). |
+| `0x41008000..0x41008005` | `#o10100100000` | 6 words | **Ethernet MAC Mirror** (`MERLIN_IO0_MAC_MIRROR_PMA`, ID ROM bytes `16..21` in `<15:8>`). |
 | `0x44014000` | `#o10400240000` | 1 word | `MERLIN_ESDI_CABLE_STATUS_PMA` — ESDI cable / status register. |
-| `0x44014800` | `#o10400244000` | 1 word | `MERLIN_SERIAL_CTRL_PMA` — Serial reset, DMAC IRQ clear, DMAC 64 KiB bank select, DSR/RI status. |
-| `0x44015000` | `#o10400250000` | 1 word | `MERLIN_SCSI_CTRL_PMA` — WD33C93A reset, SCSI bus reset, DMA direction & disable control. |
+| `0x44014800` | `#o10400244000` | 1 word | `MERLIN_SERIAL_CTRL_PMA` — Serial reset, DMAC IRQ clear, active-HIGH DMAC 64 KiB bank select, NMI enable, DTR, DSR/RI status. |
+| `0x44015000` | `#o10400250000` | 1 word | `MERLIN_SCSI_CTRL_PMA` — WD33C93/A reset, SCSI bus reset, DMA direction & disable control. |
 | `0x44016000..0x4401601F` | `#o10400260000` | 32 words | **I/O Board 0 ID ROM** in `<15:8>` **shared at `0x44016000` bits `<7:5>` with Intel 82586 Ethernet Control**. |
-| `0x44017000..0x440170FF` | `#o10400270000` | 256 words | **Signetics SCN26562 / 68562 DUSCC** Polled Write Window (`MERLIN_DUSCC_WRITE_PMA`). |
-| `0x44017100..0x440171FF` | `#o10400270400` | 256 words | **Signetics SCN26562 / 68562 DUSCC** Polled Read Window (`MERLIN_DUSCC_READ_PMA`). |
+| `0x44017000..0x440170FF` | `#o10400270000` | 256 words | **Signetics SCN26562 / 68562 DUSCC** Polled Write Window (`MERLIN_DUSCC_WRITE_PMA`) & shared 8-bit poll readback (`0x44017000`). |
+| `0x44017100..0x440171FF` | `#o10400270400` | 256 words | **Signetics SCN26562 / 68562 DUSCC** Polled Read Trigger (`MERLIN_DUSCC_READ_PMA`). |
 | `0x44017200..0x440172FF` | `#o10400271000` | 256 words | **Intel 8237A 4-Channel DMAC** Polled Write Window (`MERLIN_DMAC_WRITE_PMA`). |
-| `0x44017300..0x440173FF` | `#o10400271400` | 256 words | **Intel 8237A 4-Channel DMAC** Polled Read Window (`MERLIN_DMAC_READ_PMA`). |
-| `0x44017800..0x440178FF` | `#o10400274000` | 256 words | **WD33C93A SCSI Controller** Polled Write Window (`MERLIN_SCSI_POLL_WRITE_PMA`). |
-| `0x44017900..0x440179FF` | `#o10400274400` | 256 words | **WD33C93A SCSI Controller** Polled Read Window (`MERLIN_SCSI_POLL_READ_PMA`). |
+| `0x44017300..0x440173FF` | `#o10400271400` | 256 words | **Intel 8237A 4-Channel DMAC** Polled Read Trigger (`MERLIN_DMAC_READ_PMA`). |
+| `0x44017800..0x440178FF` | `#o10400274000` | 256 words | **WD33C93 / WD33C93A SCSI Controller** Polled Write Window (`MERLIN_SCSI_POLL_WRITE_PMA`). |
+| `0x44017900..0x440179FF` | `#o10400274400` | 256 words | **WD33C93 / WD33C93A SCSI Controller** Polled Read Trigger (`MERLIN_SCSI_POLL_READ_PMA`). |
 | `0x4401A000..0x4401B800` | `#o10400320000`..`334000` | 4 regs | **SCSI DMA Ring Registers**: `START_WRAP` (`0x4401A000`), `OVERRUN` (`0x4401A800`), `TRIGGER` (`0x4401B000`), `DMA_COUNTER` (`0x4401B800`). |
 | `0x44020000..0x4402003F` | `#o10400400000` | 64 words | **National DP8466 ESDI Disk Controller** register window (`MERLIN_ESDI_DP8466_BASE_PMA`). |
 | `0x44024000` | `#o10400440000` | 1 word | `MERLIN_VIDEO_VPOS_PMA` — Vertical raster scanline counter (`<9:0>`). |
-| `0x4402C000` | `#o10400540000` | 1 word | `MERLIN_VIDEO_CTRL_PMA` — Polarity (BOW/WOB), video enable, forced black, speaker/audio bits. |
-| `0x4402D000..0x4402D001` | `#o10400550000` | 2 words | **AMD Am8158 Video Timing Controller** Data (`MERLIN_VIDEO_8158_DATA_PMA`) and Control (`MERLIN_VIDEO_8158_CTRL_PMA`) registers. |
-| `0x48000000..0x4807FFFF` | `#o11000000000` | 512 KW (2 MiB) | **Monochrome Console Framebuffer VRAM** (`MERLIN_VRAM_BASE_PMA`). |
+| `0x4402C000` | `#o10400540000` | 1 word | `MERLIN_VIDEO_CTRL_PMA` — Polarity (BOW/WOB), video enable, forced black, speaker/audio bits (`<4:0>`), vertical retrace (`<31>`). |
+| `0x4402D000..0x4402D001` | `#o10400550000` | 2 words | **Signetics SCN2674 AVDC** Initialization Register Port (`MERLIN_VIDEO_SCN2674_DATA_PMA`) and Command Register (`MERLIN_VIDEO_SCN2674_CTRL_PMA`). |
+| `0x48000000..0x4800FFFF` | `#o11000000000` | 64 KW (256 KiB) | **Monochrome Console Framebuffer VRAM** (`MERLIN_VRAM_BASE_PMA`, `2048×1024×1bpp`, `1152×880` visible). |
 
 ---
 
 ## 2. Monochrome Console Video, Timing & Speaker
 
-### 2.1 Framebuffer Geometry (`0x48000000..0x4807FFFF`)
+### 2.1 Framebuffer Geometry (`0x48000000..0x4800FFFF`)
 
-- **Size**: 512 KWords (`0x80000` words, 32 payload bits per word; tags are ignored on video scanout).
+- **Size**: **64 KWords** (`0x10000` words = `2048 × 1024 × 1 bpp / 32`; `l-sys/console.lisp:608` clears `(* 64 1024)` words; tags are ignored on video scanout).
 - **Hardware Stride**: **64 words per scanline** (`2,048` pixels per scanline row: `row_base = row * 64`).
 - **Bit Ordering**: **LSB-leftmost** — pixel `x` on row `y` is bit `(x & 31)` of word `VRAM[y * 64 + (x >> 5)]`.
-- **Visible Raster**: **`1152 × 896`** monochrome pixels (1 bpp). Genera renders its desktop inside a centered overscan-safe viewport (`1084 × 812` starting at `(34, 34)`).
+- **Visible Raster**: **`1152 × 880`** monochrome pixels (1 bpp, programmed via SCN2674: `36` 32-pixel characters × `110` 8-line rows). The FEP draws its console in a `1024 × 846` window at `(61, 18)`.
 
-### 2.2 Video Control, Raster Position & Am8158 Timing
+### 2.2 Video Control, Raster Position & Signetics SCN2674 AVDC
 
 | PMA | Register | Bit Layout |
 | :--- | :--- | :--- |
-| `0x44024000` | `MERLIN_VIDEO_VPOS_PMA` (RO) | `<9:0>`: Current vertical scanline position (ticks synchronously with raster frame rate for vertical-blank polling). |
-| `0x4402C000` | `MERLIN_VIDEO_CTRL_PMA` (R/W) | `<0>`: Polarity (`0` = Black-on-White / BOW, `1` = White-on-Black / WOB)<br>`<1>`: Video display enable (`1` = enabled)<br>`<2>`: Forced black (`1` = blank screen)<br>`<3>`: Speaker / console audio bit (`1` = speaker active / beep pulse)<br>`<4>`: Audio frequency / tone select |
-| `0x4402D000` | `MERLIN_VIDEO_8158_DATA_PMA` (R/W) | AMD Am8158 Video Timing Controller data register (horizontal/vertical sync, blanking, active timing counts). |
-| `0x4402D001` | `MERLIN_VIDEO_8158_CTRL_PMA` (R/W) | AMD Am8158 register-index / control port. |
+| `0x44024000` | `MERLIN_VIDEO_VPOS_PMA` (RO) | `<9:0>`: Current vertical scanline position (polled by `console-wait-for-vertical-sync`). |
+| `0x4402C000` | `MERLIN_VIDEO_CTRL_PMA` (R/W) | `<0>`: Polarity (`0` = Black-on-White / BOW, `1` = White-on-Black / WOB)<br>`<1>`: Video display enable (`1` = enabled)<br>`<2>`: Forced black (`1` = blank screen)<br>`<3>`: Speaker / console audio bit (`1` = speaker active / beep pulse)<br>`<4>`: Audio frequency / tone select<br>`<31>` (RO): Vertical retrace flag |
+| `0x4402D000` | `MERLIN_VIDEO_SCN2674_DATA_PMA` (W) | **Signetics SCN2674** initialization register port (auto-increments `IR0..IR14`). |
+| `0x4402D001` | `MERLIN_VIDEO_SCN2674_CTRL_PMA` (W) | **Signetics SCN2674** command port (`0x00` ×2 = master reset, `0x10|n` = load IR pointer, `0x29` = display on). |
+
+IFEP `PRECALCULATED-SCN2674-SYNC-PROGRAM` writes `IR0..IR7`:
+- **`:80MHZ`** (standard XL1200 80 MHz B&W console): `(56 14 9 2 109 35 0 192)` → `8` lines/row × `110` rows = **`880`** lines, `36` × `32` = **`1152`** pixels; `1472` total pixels/line (`54.35 kHz` H), `899` total lines/frame (`60.45 Hz` V).
+- **`:MONITERM`**: `(56 14 9 4 109 35 0 192)` (`1152 × 880`).
 
 ---
 
@@ -56,28 +61,37 @@ Both the Symbolics console keyboard/mouse link (Channel A) and the auxiliary RS-
 
 ### 3.1 Serial Control Register (`0x44014800`)
 
-`MERLIN_SERIAL_CTRL_PMA` (`#o10400244000`, reset default `0xCC`):
+`MERLIN_SERIAL_CTRL_PMA` (`#o10400244000`, `serial/channel-defs.lisp:231-238`):
 
 | Bits | Field | Access | Meaning |
 | :--- | :--- | :---: | :--- |
-| `<5>` | `DMAC_BANK_L` | R/W | Active-low bank select for Intel 8237A 16-bit byte addresses in I/O Board 0 SRAM (`+0x10000` byte offset when selected). |
+| `<2>` | `NMI_DISABLE_L` | R/W | Active-low NMI disable (`1` = allow `h-c-FUNCTION` CPU reset pin NMI, `0` = mask NMI during Boot PROM). |
+| `<3>` | `DTR_L` | R/W | Active-low RS-232 DTR output (`merlin-interface.lisp:257`). |
+| `<4>` | `XMIT_CLOCK` | R/W | Active-high transmit clock select. |
+| `<5>` | `DMAC_BANK` | R/W | **Active-HIGH** address bit 16 for Intel 8237A 16-bit byte addresses in I/O Board 0 SRAM (`1` → `+0x10000` byte offset, matching `0x40004200` = byte `0x10800`; FEP writes `0xA4`). |
 | `<6>` | `DMAC_IRQ_CLR_L` | R/W | Active-low clear for the latched `serial_dmac` interrupt (`0x0A00000C` bit `<17>`). |
 | `<7>` | `SERIAL_RESET_L` | R/W | Active-low hardware reset to DUSCC and 8237A (`1` = running, `0` = reset). |
-| `<9:8>` | `DSR` / `RI` | RO | Live RS-232 modem status inputs (`DSR` / `RI`). |
+| `<8>` | `RI_L` | RO | Live RS-232 Ring Indicator input (active-low). |
+| `<9>` | `DSR_L` | RO | Live RS-232 Data Set Ready input (active-low). |
 
-### 3.2 Signetics SCN26562 / 68562 DUSCC (`0x44017000` / `0x44017100`)
+### 3.2 Two-Step 8-Bit Peripheral Polled Bus (`0x44017000..0x44017FFF`)
 
-- **Polled Windows**: Writes go to `0x44017000 + reg`, reads come from `0x44017100 + reg` (register index `0x00..0x3F`, payload in `<7:0>`).
+All 8-bit peripheral chips on I/O Board 0 (DUSCC `0x44017100+r`, 8237A DMAC `0x44017300+r`, and WD33C93 `0x44017900+r`) share a **two-step polled read bus**:
+1. Writing any value to the chip's read-trigger address (`0x44017100+r`, `0x44017300+r`, or `0x44017900+r`) executes the 8-bit peripheral read **once** and latches the byte into the board's shared polled read latch.
+2. Reading back from the poll register (`0x44017000` for DUSCC/DMAC per `i-sys/console.lisp:188-197`, or `0x44017900+r` for WD33C93 per `i-sys/merlin-scsi-hardware.lisp:474-482`) returns the latched byte as `DTP-FIXNUM` once ready (real hardware returns `DTP-SINGLE-FLOAT` while the 8-bit cycle is in flight) without re-triggering side effects.
+
+### 3.3 Signetics SCN26562 / 68562 DUSCC (`0x44017000` / `0x44017100`)
+
 - **Channel Select**: Address bit `<5>` (`0x20`) selects **Channel A** (`0` = Symbolics SLB keyboard/mouse console) vs. **Channel B** (`1` = auxiliary RS-232 serial port).
 - **Key Per-Channel Registers (`local = reg & 0x1F`)**:
   - `CMR1` (`0x00`), `CMR2` (`0x01`): Channel Mode Registers (async/sync, DMA mode enable).
   - `CTPRH`/`CTPRL` (`0x08`/`0x09`), `CTH`/`CTL` (`0x0C`/`0x0D`): Counter/Timer preset & current value.
   - `CCR` (`0x0F`): Channel Command Register (enable/disable/reset TX and RX).
   - `TXFIFO` (`0x10..0x13`) / `RXFIFO` (`0x14..0x17`): 4-byte transmit/receive FIFOs.
-  - `RSR` (`0x18`), `TRSR` (`0x19`): Receiver and Transmitter/Receiver Status (`TX_EMPTY` always reflected when TX FIFO drained).
+  - `RSR` (`0x18`), `TRSR` (`0x19`): Receiver and Transmitter/Receiver Status (write-1-to-clear).
   - `ICTSR` (`0x1A`): Input & Counter/Timer Status (`<3:0>` live modem status lines: DCD, CTS, DSR).
   - `IER` (`0x1C`): Channel Interrupt Enable Register.
-- **Shared Global Registers**: `GSR` (`0x1B`, Global Status), `IVR` (`0x1D`, Interrupt Vector), `ICR` (`0x1E`, Interrupt Control), `IVRM` (`0x3F`, Read-Only Modified Interrupt Vector). Active unmasked DUSCC interrupts assert `serial_scc` (`0x0A00000C` bit `<16>`).
+- **Shared Global Registers (`serial/channel-defs.lisp:294-296`)**: `GSR` (`0x1B`, Global Status), **`IVR` (`0x1E`, Interrupt Vector)**, **`ICR` (`0x1F`, Interrupt Control)**, **`IVRM` (`0x3E`, Read-Only Modified Interrupt Vector)**. Active unmasked DUSCC interrupts assert `serial_scc` (`0x0A00000C` bit `<16>`).
 
 ### 3.3 Intel 8237A 4-Channel DMAC (`0x44017200` / `0x44017300`)
 
@@ -132,21 +146,22 @@ Per `genera-original/sys.sct/i-sys/merlin-scsi-hardware.lisp`, Merlin I/O Board 
 Key registers accessed via the polled windows:
 - `0x00` `OWN_ID` (initiator ID, typically `7`, and clock divisor), `0x01` `CONTROL` (`DMA` bit `<7>`), `0x02` `TIMEOUT`, `0x03..0x0E` 12-byte CDB (`CDB_1..CDB_12`).
 - `0x0F` `TARGET_LUN`, `0x10` `CMD_PHASE` (tracks Selection/Command/Data/Status/Complete progress), `0x11` `SYNC_XFER`, `0x12..0x14` 24-bit `XFER_COUNT` (MSB/Mid/LSB).
-- `0x15` `DEST_ID` (`<2:0>` target SCSI ID `0..7`, `<6>` `DPD` data phase direction), `0x16` `SRC_ID`, `0x17` `SCSI_STATUS` (reading clears `AUX_STATUS<7>` INT bit and `scsi_controller` IRQ bit `<8>`), `0x18` `COMMAND`, `0x19` `DATA` (programmed I/O byte port), `0x1F` `AUX_STATUS` (`<7>` INT, `<5>` CIP, `<4>` BSY, `<0>` DBR).
+- `0x15` `DEST_ID` (`<2:0>` target SCSI ID `0..7`, `<6>` `DPD` data phase direction), `0x16` `SRC_ID`, `0x17` `SCSI_STATUS` (reading clears `AUX_STATUS<7>` INT bit and `scsi_controller` IRQ bit `<8>`, advancing any queued status such as `0x85` Disconnect behind `0x16` when `CONTROL<3>` `EDI == 0`), `0x18` `COMMAND`, `0x19` `DATA` (programmed I/O byte port), `0x1F` `AUX_STATUS` (`<7>` INT, `<6>` LCI, **`<5>` BSY**, **`<4>` CIP**, `<0>` DBR).
+- **WD33C93 vs. WD33C93A Revision Probing**: Writing `OWN_ID = 0x0F` and issuing Reset (`0x00`) returns status `0x00` on an original WD33C93 (as on XL1201 boards) or `0x01` on a WD33C93A (`Show Machine Configuration` appends `"SCSI part WD33C93A"` and enables CDB-size + bug-P1 handling).
 
 ### 4.3 Multi-Chunk DMA Transfers (>32 KiB) & the `scsi-transfer-reconnect` Quirk
 
 Genera's SCSI driver (`merlin-scsi-hardware.lisp`) caps each DMA ring cycle to the 32-KiB (`0x2000`-word) SRAM ring buffer:
-1. When a single SCSI `READ`/`WRITE` CDB requests more than 32 KiB (common during FEP world loads and LMFS paging), the initial WD33C93A DMA transfer pauses at the 32-KiB boundary with **`CMD_PHASE = 0x45`** and raises a service interrupt with **`SCSI_STATUS = 0x19`** (Data-In phase active) or **`0x18`** (Data-Out phase active).
-2. Genera copies the completed 32 KiB chunk between SRAM and main memory, resets the ring pointers, reloads `XFER_COUNT` with the next chunk size, and issues `Select-and-Transfer` to resume.
-3. **Hardware/Driver Quirk**: Genera's `scsi-transfer-reconnect` routine writes `0` to `DEST_ID<2:0>` on reconnect even when talking to target IDs `1..6` (e.g., CD-ROM on ID 4 or tape on ID 5). Because the SCSI bus never actually disconnected, the active target ID must be preserved in an internal bus-isolated latch (not overwritten by `DEST_ID`) and the `CMD_PHASE == 0x45` continuation check must run **before** `DEST_ID` target lookup.
+1. When a single SCSI `READ`/`WRITE` CDB requests more than 32 KiB (such as `ISO9660-ACCESS-PATH`'s 64 KiB `READ(6)` streams), the WD33C93 transfer count reaches `0` while the target still requests data: per WD33C93A Datasheet §7.6.1, `CMD_PHASE` advances to **`0x46`** and the chip raises an unexpected-information-phase interrupt with **`SCSI_STATUS = 0x49`** (Data-In) or **`0x48`** (Data-Out) while keeping the target connected.
+2. Genera copies the completed 32 KiB chunk between SRAM and main memory, resets the ring pointers, reloads `XFER_COUNT`, writes **`CMD_PHASE = 0x45`**, and issues `Select-and-Transfer` (`scsi-transfer-reconnect`) to resume.
+3. **Hardware/Driver Quirk**: Genera's `scsi-transfer-reconnect` writes `0` to `DEST_ID<2:0>` on reconnect even when talking to target IDs `1..6`. Because the SCSI bus never disconnected, the active target ID must be preserved in an internal bus-isolated latch (not overwritten by `DEST_ID`).
 
 ### 4.4 Supported SCSI Media Formats (IDs 0–6)
 
 | Device Class | Sector / Record Format | Typical SCSI IDs | Supported Commands |
 | :--- | :--- | :---: | :--- |
 | **FEPFS / LMFS Hard Disk** | **1,280-byte sectors** (256 × 40-bit Ivory words = 1 virtual page, little-endian 32-bit words on XL1200) | `0..3` | `TEST_UNIT_READY`, `REQUEST_SENSE`, `INQUIRY`, `MODE_SENSE`, `MODE_SELECT`, `START_STOP_UNIT`, `READ_CAPACITY`, `READ_6`, `WRITE_6`, `READ_10`, `WRITE_10`, `VERIFY`, `REZERO_UNIT`, `FORMAT_UNIT`. |
-| **ISO-9660 CD-ROM** | **2,048-byte sectors** (read-only) | `4` | Same block read/inquiry/capacity set; writes return Check Condition / Data Protect (`0x07`). |
+| **ISO-9660 CD-ROM** | **2,048-byte sectors** (read-only) | `2` / `4` | Same block read/inquiry/capacity set; reports `UNIT ATTENTION` (`0x06/0x29` on bus reset, `0x06/0x28` on disc swap) so `ISO9660-ACCESS-PATH` invalidates cached volume state, `NOT READY` (`0x02/0x3A`) when empty, and `DATA PROTECT` (`0x07/0x27`) on writes. |
 | **Streaming Tape (SIMH `.tap`)** | Variable-length records with 32-bit LE length headers/trailers (`0x00000000` = EOF filemark, `0xFFFFFFFF` = EOM, `0xFFFFFFFE` = erase gap) | `5..6` | Sequential-access SCSI commands: `REWIND`, `READ_BLOCK_LIMITS`, `READ_6`, `WRITE_6`, `WRITE_FILEMARKS`, `SPACE`, `ERASE`, `LOAD_UNLOAD`, `MODE_SENSE`, `INQUIRY`, `REQUEST_SENSE`. |
 
 ---
@@ -215,7 +230,8 @@ Each word at `0x44016000 + i` (`i = 0..31`) exposes ID ROM byte `i` in bits **`<
 ### 7.2 Main Board ID ROM Shadow & ECO
 
 - **Main Board ID ROM**: Bytes `0..5` (4-byte LE serial + 2-byte LE manufacturing days) are shadowed in the Wired Boot Communication Area at `0x07FE0020..0x07FE0025` (`#o777400040`) and fallback `0x07FE0030..0x07FE0035` (`#o777400060`).
-- **ECO Register (`0x0A000008`)**: `0x0FF4FF11` (Main=1, Mem0=1, IO0=4 upgraded XL1200, IO1/IO2 absent).
+- **Ethernet MAC Mirror**: Bytes `16..21` of the I/O Board 0 ID ROM are mirrored at `0x41008000..0x41008005` in bits `<15:8>`.
+- **ECO Register (`0x0A000008`, RO)**: `0xFFF5FFF1` for mainboard-only RAM (Main=1, Mem0..2 absent, IO0=5, IO1/IO2 absent), or `0xFFF51111` with three 4 MW expansion memory boards populated.
 
 ---
 
@@ -225,10 +241,12 @@ Per `genera-original/sys.sct/i-sys/i-clocks.lisp`, the battery-backed **Mostek M
 
 ### 8.1 Non-Volatile RAM (`0x09000000..0x090007F7`, 2,040 bytes)
 
-- **Merlin NVRAM Header Cookies (`+1..+4`)**: `0x55, 0xAA, 1, 16` (magic, version=1, size=16; verified by FEP `Device-PROM` during boot).
+- **Merlin NVRAM FEP Options (`+0..+15`, `sysdef.lisp:2169-2199`)**: `0x55` (`+0`), `0xAA` (`+1`), version `1` (`+2`), size `16` (`+3`), checksum (`+4`), and 11 option bytes (`+5..+15`).
 - **Ethernet MAC Copy (`+0x20..+0x25`)**: 6-byte Symbolics MAC address (`08:00:05:xx:xx:xx`), kept synchronized with the I/O Board 0 ID ROM.
 
 ### 8.2 BCD Time-of-Day Clock (`0x090007F8..0x090007FF`)
+
+Genera reads the MK48T02 TOD clock as **GMT/UTC** (`i-clocks.lisp:67`, `io1/time.lisp:554`) and applies its site time zone. Unpatched Genera 8.3 rejects two-digit years outside `85..99` (`io1/time.lisp:553`); shifting by `-28 years` (`-883,612,800 s` = exactly `1,461` weeks) preserves exact day-of-week and leap-year alignment for unpatched worlds.
 
 | Offset | PMA | Register | Encoding & Control Bits |
 | :---: | :--- | :--- | :--- |
@@ -236,24 +254,26 @@ Per `genera-original/sys.sct/i-sys/i-clocks.lisp`, the battery-backed **Mostek M
 | `0x7F9` | `0x090007F9` | **Seconds** | BCD `00..59`; bit `<7>` (`0x80`) = **`STOP`** (1 = halt 32.768 kHz oscillator). |
 | `0x7FA` | `0x090007FA` | **Minutes** | BCD `00..59`. |
 | `0x7FB` | `0x090007FB` | **Hours** | BCD `00..23`; bit `<7>` (`0x80`) = **`START`** (oscillator kick-start). |
-| `0x7FC` | `0x090007FC` | **Day of Week** | BCD `01..07` (`1` = Sunday; matches `i-clocks.lisp` `(1+ day-of-week)`). |
+| `0x7FC` | `0x090007FC` | **Day of Week** | BCD `01..07` (`1` = Sunday); bit `<6>` (`0x40`) = **`FT`** (Frequency Test). |
 | `0x7FD` | `0x090007FD` | **Date** | BCD `01..31`. |
 | `0x7FE` | `0x090007FE` | **Month** | BCD `01..12`. |
 | `0x7FF` | `0x090007FF` | **Year** | BCD `00..99` (two-digit year). |
 
 ---
 
-## 9. Physical FEP Cold Boot (`IFEP promJ` Split EPROMs)
+## 9. Two-Stage Cold Boot (Boot ROM + `"IFEP prom"` Device PROM Split EPROMs)
 
-An XL1200 workstation boots from a pair of 64-KiB EPROM chips concatenated in order into a 128-KiB image:
-- **Low Chip**: `115988` (bytes `0x00000..0x0FFFF`, e.g., `115988-e.bin`)
-- **High Chip**: `115989` (bytes `0x10000..0x1FFFF`, e.g., `115989-e.bin`)
-- **Combined Image**: `rom.dump` (131,072 bytes = 26,214 5-byte words + 2 trailing bytes)
+An XL1200 workstation boots in two stages:
+1. **Stage-1 Boot ROM** (Cypress `CY7C291` PROMs at `0x07FE0000`, entry `0x07FE0040`): owns the read-only `BOOT-COMMUNICATION-AREA`, unpacks Stage-2 sections into Zone 31 RAM, writes the Device PROM's version to `BOOT-DEVICE-PROM-VERSION` (`*BOOT-SPY-BLOCK-ADDRESS* + 0x36`), initializes the boot stack, and enters the Device PROM.
+2. **Stage-2 Device PROM**: a pair of 64-KiB EPROM chips concatenated into a 128-KiB image:
+   - **Low Chip**: `115988` (bytes `0x00000..0x0FFFF`, e.g., `115988-e.bin`)
+   - **High Chip**: `115989` (bytes `0x10000..0x1FFFF`, e.g., `115989-e.bin`)
+   - **Combined Image**: `rom.dump` (131,072 bytes)
 
-### 9.1 `IFEP promJ` Sectioned Container Format
+### 9.1 `"IFEP prom"` Sectioned Container Format
 
-The XL1200 FEP 3.30 Boot PROM (`IFEP promJ`) is a self-describing sectioned loader image:
-1. **30-byte ASCII/Binary Header**: Signature `"IFEP prom<ver>"` (10 bytes, e.g. `"IFEP promJ"`) followed by 5 little-endian `uint32_t` header metadata words.
+Verified against `cp/fep-file-commands.lisp:1937-1945` and `fep330/rom.dump`:
+1. **30-byte Header**: **9-byte** ASCII signature `"IFEP prom"` followed at byte offset **`9`** by a little-endian `uint32_t` version (`330` = `0x0000014A` for FEP 3.30, whose LSB `0x4A` is ASCII `'J'`), followed by 4 aligned little-endian `uint32_t` metadata words and 1 pad byte.
 2. **Section Records**: Repeated until the footer sentinel:
    - `vma_base` (4-byte LE word address in Zone 31, e.g., `0xF8001000`)
    - `word_count` (4-byte LE count of 40-bit Ivory words)
@@ -261,7 +281,7 @@ The XL1200 FEP 3.30 Boot PROM (`IFEP promJ`) is a self-describing sectioned load
    - 4-byte LE section checksum
 3. **Footer Record**: `(entry_vma, 0xFFFFFFFF)` sentinel.
 
-For FEP 3.30 (`fep330/rom.dump`), the loader unpacks sections into wired Zone 31 RAM across **`0xF8001000..0xF80071F2`** and transfers control to cold-boot entry **`0xF8007162`** (Even PC), which initializes the PHT, probes Merlin boards via `0x0A000008` and I/O Board 0 ID ROM (`0x44016000`), initializes the monochrome console and WD33C93A SCSI controller, mounts the FEPFS disk on SCSI ID 0, and enters the `FEP>` command loop (`Hello` / `Load World` / `Start`) to boot Genera 8.3.
+For FEP 3.30 (`fep330/rom.dump`), the loader unpacks sections into wired Zone 31 RAM across **`0xF8001000..0xF80071F2`** and transfers control to cold-boot entry **`0xF8007162`** (Even PC), which initializes the PHT, probes Merlin boards via `0x0A000008` and I/O Board 0 ID ROM (`0x44016000`), initializes the SCN2674 monochrome console and WD33C93/A SCSI controller, mounts the FEPFS disk on SCSI ID 0, and enters the `FEP>` command loop (`Hello` / `Load World` / `Start`) to boot Genera 8.3.
 
 ---
 

@@ -921,6 +921,149 @@ static void test_user_slirp_arp_icmp_and_hostfwd(IvoryWord *sram, uint32_t words
 #endif
 }
 
+/*
+ * Test 90-frame RX ring wrap across 60 RFDs + 60 RBDs with next_rfd.C==1 and RUC=RESUME.
+ * Verifies the i82586 tracks its internal ru_cur_rbd_off / ru_first_frame rather than
+ * reloading stale rfd+6 past frame 60 (61st-frame RBD wrap hazard).
+ */
+static void test_rx_90_frame_wrap_and_resume(IvoryWord *sram, uint32_t words) {
+    Eth82586 eth;
+    setup_genera_init(&eth, sram, words);
+
+    const uint32_t sb = eth.scb_base;
+    const uint16_t cb_off = 0x0100U;
+    const uint8_t ia[6] = { 0x00U, 0x00U, 0x2BU, 0x44U, 0x55U, 0x66U };
+
+    /* IA-SETUP */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8001U);
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write_bytes(sram, sb + cb_off + 6U, ia, 6U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* CONFIGURE: internal loopback, AL-LOC=0 (header in RFD, payload in RBD) */
+    uint8_t cfg[12] = {
+        0x0CU, 0x0AU, 0x00U, 0x66U, /* ADDR=6 | AL-LOC=0 | PREAM=2 | INT-LPBCK=1 */
+        0x00U, 0x60U, 0x00U, 0xF2U,
+        0x00U, 0x00U, 0x40U, 0x00U  /* MIN-FRM-LEN=64 */
+    };
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8002U);
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write_bytes(sram, sb + cb_off + 6U, cfg, 12U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* 60 RFDs + 60 RBDs (128-byte payload buffers) */
+    const uint32_t n_ring = 60U;
+    const uint16_t buf_size = 128U;
+    const uint16_t rbd_stride = (uint16_t)(12U + buf_size);
+    const uint16_t rfd_stride = 24U;
+    const uint16_t rbd_base = 0x0400U;
+    const uint16_t rfd_base = 0x2800U;
+    uint16_t first_rfd = 0U;
+    setup_rfa(&eth, sram, words, rbd_base, rfd_base, n_ring, n_ring, buf_size, &first_rfd);
+
+    const uint16_t tx_cb  = 0x0200U;
+    const uint16_t tx_tbd = 0x0240U;
+    const uint32_t tx_buf = sb + 0x0280U;
+    const uint32_t scb_addr = sb + eth.scb_offset;
+
+    /* Walk circularly starting from RFD[n_ring-1] -> RFD[n_ring-2] -> ... -> RFD[0] -> RFD[n_ring-1] */
+    uint32_t cur_idx = n_ring - 1U;
+    uint32_t tail_idx = 0U; /* RFD[0] and RBD[0] initially carry EL=1 */
+
+    for (uint32_t f = 0U; f < 90U; f++) {
+        uint16_t rfd_off = (uint16_t)(rfd_base + cur_idx * rfd_stride);
+        uint16_t rbd_off = (uint16_t)(rbd_base + cur_idx * rbd_stride);
+        uint32_t next_idx = (cur_idx == 0U) ? (n_ring - 1U) : (cur_idx - 1U);
+        uint16_t next_rfd_off = (uint16_t)(rfd_base + next_idx * rfd_stride);
+
+        /*
+         * Deliberately poison next_rfd with C=1 on frame 60 (past first wrap) and on
+         * frame 25, forcing RU to halt/suspend or stop after completing this frame,
+         * then clear next_rfd.C and issue RUC=RESUME (NOT START!) before the next frame!
+         */
+        bool force_resume = (f == 25U || f == 60U);
+        if (force_resume) {
+            /* Set S=1 on current RFD so RU suspends after receiving this frame,
+             * AND leave next_rfd.C=1 temporarily to verify RUC=RESUME works cleanly. */
+            t_write16(sram, sb + rfd_off + 2U, t_read16(sram, sb + rfd_off + 2U) | 0x4000U);
+            t_write16(sram, sb + next_rfd_off + 0U, 0x8000U); /* next_rfd.C = 1 */
+        }
+
+        /* Build 64-byte payload tagged with frame number f */
+        uint8_t payload[64];
+        for (uint32_t i = 0U; i < sizeof(payload); i++) {
+            payload[i] = (uint8_t)((f * 13U + i) & 0xFFU);
+        }
+        payload[0] = (uint8_t)(f & 0xFFU);
+        payload[1] = (uint8_t)((f ^ 0xA5U) & 0xFFU);
+
+        t_write_bytes(sram, tx_buf, payload, sizeof(payload));
+        t_write16(sram, sb + tx_tbd + 0U, (uint16_t)(sizeof(payload) | 0x8000U));
+        t_write16(sram, sb + tx_tbd + 2U, 0xFFFFU);
+        t_write32(sram, sb + tx_tbd + 4U, tx_buf);
+
+        t_write16(sram, sb + tx_cb + 0U, 0U);
+        t_write16(sram, sb + tx_cb + 2U, 0x8004U); /* EL | TRANSMIT */
+        t_write16(sram, sb + tx_cb + 4U, 0xFFFFU);
+        t_write16(sram, sb + tx_cb + 6U, tx_tbd);
+        t_write_bytes(sram, sb + tx_cb + 8U, ia, 6U);
+        t_write16(sram, sb + tx_cb + 14U, 0x3412U);
+
+        assert(run_single_cb(&eth, sram, words, tx_cb, false) == 0xA000U);
+        ack_scb_irqs(&eth, sram, words, false);
+
+        /* Verify RFD completed with C|OK and recorded the exact expected RBD offset at +6 */
+        assert((t_read16(sram, sb + rfd_off + 0U) & 0xA000U) == 0xA000U);
+        uint16_t got_rbd_off = t_read16(sram, sb + rfd_off + 6U);
+        assert(got_rbd_off == rbd_off);
+
+        /* Verify RBD received exact payload with EOF|F and exact count */
+        uint16_t rbd_cnt = t_read16(sram, sb + rbd_off + 0U);
+        assert((rbd_cnt & 0xC000U) == 0xC000U);
+        assert((rbd_cnt & 0x3FFFU) == sizeof(payload));
+        uint8_t got_payload[64];
+        t_read_bytes(sram, sb + rbd_off + 12U, got_payload, sizeof(got_payload));
+        assert(memcmp(got_payload, payload, sizeof(payload)) == 0);
+
+        /*
+         * Recycle the completed RFD & RBD the way Genera does:
+         *  - Clear RFD status & move EL=1 to this recycled RFD (clearing EL on old tail)
+         *  - Clear RBD status & move EL=1 to this recycled RBD (clearing EL on old tail)
+         *  - Deliberately leave RFD+6 pointing to a bogus stale RBD offset (rbd_base) so
+         *    any regression that re-reads rfd+6 on wrap immediately fails!
+         */
+        uint16_t old_tail_rfd = (uint16_t)(rfd_base + tail_idx * rfd_stride);
+        uint16_t old_tail_rbd = (uint16_t)(rbd_base + tail_idx * rbd_stride);
+
+        t_write16(sram, sb + rfd_off + 0U, 0U);
+        t_write16(sram, sb + rfd_off + 2U, 0x8000U); /* EL=1 on new tail */
+        t_write16(sram, sb + rfd_off + 6U, rbd_base); /* stale decoy RBD offset */
+        t_write16(sram, sb + old_tail_rfd + 2U, 0U);  /* clear EL on old tail */
+
+        t_write16(sram, sb + rbd_off + 0U, 0U);
+        t_write16(sram, sb + rbd_off + 8U, (uint16_t)(buf_size | 0x8000U)); /* EL=1 */
+        t_write16(sram, sb + old_tail_rbd + 8U, buf_size); /* clear EL on old tail */
+        tail_idx = cur_idx;
+
+        if (force_resume) {
+            /* Clear next_rfd.C and issue RUC=RESUME (0x0020) without RUC=START */
+            t_write16(sram, sb + next_rfd_off + 0U, 0U);
+            t_write16(sram, scb_addr + 2U, 0x0020U); /* RUC = RESUME */
+            pulse_ca(&eth, sram, words, false);
+            assert(((t_read16(sram, scb_addr) >> 4) & 0x7U) == 4U); /* RUS = READY */
+        }
+
+        cur_idx = next_idx;
+    }
+
+    assert(eth.rx_packets == 90U);
+    printf("PASS: test_rx_90_frame_wrap_and_resume (90 frames across 60-entry ring)\n");
+}
+
 int main(void) {
     const uint32_t words = MERLIN_IO_SRAM_WORDS; /* 64 KW */
     IvoryWord *sram = (IvoryWord *)calloc(words, sizeof(IvoryWord));
@@ -931,6 +1074,7 @@ int main(void) {
     test_address_filtering(sram, words);
     test_backend_error_handling(sram, words);
     test_user_slirp_arp_icmp_and_hostfwd(sram, words);
+    test_rx_90_frame_wrap_and_resume(sram, words);
 
     free(sram);
     printf("test_eth: ALL PASSED\n");

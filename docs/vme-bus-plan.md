@@ -9,21 +9,21 @@
 
 ## 1. Executive Summary & Goals
 
-Currently, [`emu/src/merlin.c`](../emu/src/merlin.c) backs VIC068 and VMEbus control registers (`0x80000000`, `0x88000000`, `0x8FF80000`) with a passive `uint32_t vic068[0x100]` array and routes no VMEbus transactions. Every expansion card on the XL1200 — whether authentic hardware (Univision UDC-3400, Symbolics FrameThrower) or paravirtual (`IVPV` idle/mouse/RPC, optional separate `IVFB` linear color card) — relies on the **exact same** Merlin-II VMEbus master/interrupt plumbing.
+Currently, [`emu/src/merlin.c`](../emu/src/merlin.c) backs VIC068 and VMEbus control registers (`0x88000000..0x880002FF`) with a passive `uint32_t vic068[0x100]` array and routes no VMEbus transactions. Every expansion card on the XL1200 — whether authentic hardware (Univision UDC-3400, Symbolics FrameThrower) or paravirtual (`IVPV` idle/mouse/RPC, optional separate `IVFB` linear color card) — relies on the **exact same** Merlin-II VMEbus master/interrupt plumbing.
 
 Extracting the VMEbus bridge into its own module (`emu/src/vme_bus.c`) and plan delivers:
 1. **One canonical `VmeDeviceOps` device registry** supporting up to `VME_MAX_DEVICES = 8` plugged cards simultaneously with non-overlapping A32/A24 byte-address apertures.
 2. **Both Merlin-II VMEbus access paths**:
-   - **Polled VMEbus** (`0x88000040..0x88000140`): used by `sys:bus-read` / `sys:bus-write`, `tv:vme-read-32`, board probing (`find-univision-controllers`, `ft::probe-system-slots`, `pv-probe-board-p`), and VME Interrupt Acknowledge (`IACK`, `IA = 0`).
+   - **Polled VMEbus & VIC068** (`0x88000000..0x880002FF`, plus shuffled polled-data aliases `0x98/0xA8/0xB8_000080`): used by `sys:bus-read` / `sys:bus-write`, `tv:vme-read-32`, board probing (`find-univision-controllers`, `ft::probe-system-slots`, `pv-probe-board-p`), and VME Interrupt Acknowledge (`IACK`, `IA = 0`). Note that `0x80000000..0x8003FFFF` is the **Merlin-II VME Slave Buffer** (raises BERR when unpopulated), while `0x8FF80000` is **Merlin-I (XL400) only** and does not exist on Merlin-II.
    - **Direct VMEbus Master Window** (`PMA 0xC0000000..0xFFFFFFFF`): used by `sys:make-bus-address` / `sys:make-bus-array` for low-latency MMIO and bulk framebuffer transfers with all 4 Merlin-II shuffle modes (`:none`, `:byte`, `:nibble`, `:bit`).
-3. **Authentic VIC068 VME-BERR & IRQ1–7 routing**: Unpopulated slot probes latch `vic-bus-error-status.VME-BERR` (`#x20`) instead of returning silent zeros, and VME IRQ lines route cleanly to Merlin-II `vme_hp` (`<3>`) / `vme_lp` (`<2>`) with authentic IACK vector readback.
+3. **Authentic VIC068 VME-BERR & IRQ1–7 routing**: Unpopulated slot probes latch `vic-bus-error-status.VME-BERR` (`0x20` at `0x8800022E`, tested against `#x6F`) instead of returning silent zeros, and VME IRQ lines (masked via active-low bit 7 in VIC068 ICRs `0x88000201..0x88000207`) route cleanly to Merlin-II `vme_hp` (`<3>`) / `vme_lp` (`<2>`) with authentic IACK vector readback.
 4. **Unified `IVORY_CORE_ABI_VERSION = 5U`** and strict preservation of all frozen hot-reload struct sizes.
 
 ```mermaid
 flowchart LR
     subgraph Core["libivory_core.so / .dll (Pure ISO C11)"]
         MEM["mem.c<br/>PMA 0xC0000000..0xFFFFFFFF<br/>(Direct VME Window)"]
-        MERLIN["merlin.c<br/>PMA 0x80000000..0x8FF800FF<br/>(Polled VME &amp; VIC068)"]
+        MERLIN["merlin.c<br/>PMA 0x80000000 (Slave BERR)<br/>0x88000000..0x880002FF &amp; 0x98/A8/B8_000080"]
         VME["vme_bus.c<br/>VmeBus Registry (up to 8 cards)<br/>Shuffle Engine, BERR, IRQ1..7, IACK"]
         C_PV["vme_ivpv.c<br/>IVPV (0x1000_0000)"]
         C_UNI["vme_univision.c<br/>UDC-3400 (0x9000_0000)"]
@@ -104,21 +104,26 @@ typedef struct VmeDeviceOps {
 - `vme_bus_register()` rejects overlapping byte ranges with `IVORY_ERR_INVALID_ARG`.
 - Unmapped reads/writes return `false` → `vme_bus` latches `VME_BERR` (`0x20`) in VIC068 `BESR`!
 
-### 3.2 Polled VMEbus Access (`genera-original/sys.sct/i-sys/vme-bus.lisp:521-577`)
+### 3.2 Polled VMEbus, Slave Window & VIC068 Registers (`vme-defs.lisp`, `vme-bus.lisp:521-577, 662-688`, `interrupts.lisp:546, 1321-1339`)
 
 | Merlin-II PMA | Register | Behavior |
 | :--- | :--- | :--- |
+| `0x80000000..0x8003FFFF` | **Merlin-II VME Slave Buffer** | 256 KW slave RAM window (shuffle in `<29:28>`); raises **BERR** (`IVORY_ERR_BUS_FAULT`) when no slave buffer is present. *(Do not confuse with `0x8FF80000`, which is Merlin-I / XL400 only and absent on Merlin-II.)* |
+| `0x88000000` | `merlin-ii-vme-slave-buffer-trigger-register` | `<11:0>` slave trigger register (cleared by writing `-1` in `interrupts.lisp:546`). Must NOT alias onto VIC068 `0x88000200`. |
 | `0x88000040` | `merlin-ii-vme-direct-am-register` | `<1:0>` = Direct window A32 `<31:30>`, `<3:2>` = `ASIZ`, `<5:4>` = `FC` |
-| `0x88000080` (+ shuffle `<29:28>`) | `merlin-ii-vme-polled-data-register` | Latches 32-bit VME data with shuffle mode (`0`=none, `1`=byte-swap, `2`=nibble-swap, `3`=bit-reverse) |
-| `0x880000C0` | `merlin-ii-vme-polled-write-request-register` | Initiates VME write to byte address `val` using latched data, `SIZ`, and VIC `AMOD` |
-| `0x88000100` | `merlin-ii-vme-polled-read-request-register` | If `IA = 1`: initiates VME read at `val` and latches result into `polled_data`. If `IA = 0`: executes **VME IACK cycle** for IRQ level `(val >> 1) & 7` and latches 8-bit vector into `polled_data` |
+| `0x88/0x98/0xA8/0xB8_000080` | `merlin-ii-vme-polled-data-register` | Matched by **`(pma & 0xCFFFF000) == 0x88000000`** with offset `0x80` (`vme-bus.lisp:544-549, 678-681`): `<29:28>` selects shuffle (`0`=none, `1`=byte-swap, `2`=nibble-swap, `3`=bit-reverse). Latches 32-bit VME data. |
+| `0x880000C0` | `merlin-ii-vme-polled-write-request-register` | Initiates VME write to byte address `val` using latched data, `SIZ`, and VIC `AMOD` (`0x8800022D`) |
+| `0x88000100` | `merlin-ii-vme-polled-read-request-register` | If `IA = 1`: initiates VME read at byte address `val` and latches result into `polled_data`. If `IA = 0`: executes **Merlin-II VME IACK cycle** — Genera writes constant **`val == 8`** (`interrupts.lisp:1327`) and VIC068 acknowledges the **highest-priority pending enabled VME IRQ** (or local slave trigger `#x5F`), latching its 8-bit vector into `polled_data<7:0>` |
 | `0x88000140` | `merlin-ii-vme-polled-am-register` | `<15:14>` = `SIZ` (`0`=4B, `1`=1B, `2`=2B, `3`=3B), `<13>` = `IA` (`1`=data, `0`=IACK), `<12>` = `MWB` |
-| VIC `AMOD` | `vic-amod-source` | 6-bit VME Address Modifier (`0x09` = A32 non-privileged data, `0x0D` = A32 supervisory, `0x39` = A24) |
-| VIC `BESR` | `vic-bus-error-status-register` | Bit `<5>` (`0x20`) = `VME_BERR` latched on unmapped probe; cleared when guest writes `0` |
+| `0x88000201..0x88000207` | `vic-vme-icr` (`IRQ1..IRQ7`) | VIC068 VMEbus Interrupt Control Registers (`0x88000200 + (vic_byte >> 2)` per `vme-defs.lisp:489-515`): `<2:0>` = local IPL, **bit `<7>` = active-low enable (`0` = enabled, `1` = masked)** |
+| `0x8800022D` (VIC `#xB7`) | `vic-amod-source` (`AMOD`) | 6-bit VME Address Modifier (`0x09` = A32 non-privileged data, `0x0D` = A32 supervisory, `0x39` = A24) |
+| `0x8800022E` (VIC `#xBB`) | `vic-bus-error-status` (`BESR`) | Genera tests **`#x6F`** (`vme-bus.lisp:553`: bits `<6,5,3,2,1,0>`, where bit `<5>` `0x20` = `VME_BERR`, bit `<4>` `0x10` = `VME-timeout`); cleared when guest writes `0` (or `logand #x10 error-status`) |
+
+- **Big-Endian VME Sub-Word Lane Placement (`vme-bus.lisp:561-575, 684`)**: Polled transfers of `size` ∈ `{1, 2, 3}` bytes at byte lane `offset = vme_addr & 3` place data in **big-endian VME byte lanes where lane 0 = `D31:24`**, lane 1 = `D23:16`, lane 2 = `D15:8`, and lane 3 = `D7:0`. On polled writes, Genera pre-shifts the value left by `8 * (4 - size - offset)` into the target VME lanes before writing `polled_data`; on polled reads, `vme_bus.c` must deposit the returned bytes into those exact VME lanes (before applying the shuffle selected by `polled_data` PMA `<29:28>`) so Genera's post-read shift recovers the right byte/halfword.
 
 > [!IMPORTANT]
 > **Critical Probing & Vector Contracts**:
-> - `find-univision-controllers`, `ft::probe-system-slots`, and `pv-probe-board-p` probe VME slots inside `condition-case`. Unpopulated addresses **must** latch `BESR.VME_BERR` (`0x20`) so Genera signals `vme-bus-error` rather than misdetecting empty slots as hardware.
+> - `find-univision-controllers`, `ft::probe-system-slots`, and `pv-probe-board-p` probe VME slots inside `condition-case`. Unpopulated addresses **must** latch `BESR.VME_BERR` (`0x20` at `0x8800022E`) so Genera's `#x6F` check signals `vme-bus-error` rather than misdetecting empty slots as hardware.
 > - Vector **`0x5F`** is reserved by Genera (`interrupts.lisp:1332`) for the Solstice slave trigger; `vme_bus` rejects card registration or vector writes selecting `0x5F`.
 
 ### 3.3 Direct VMEbus Master Window (`PMA 0xC0000000 .. 0xFFFFFFFF`)
@@ -129,8 +134,8 @@ typedef struct VmeDeviceOps {
 - Route `PMA >= 0xC0000000` in [`emu/src/mem.c`](../emu/src/mem.c) directly to `vme_bus_direct_read/write()` so future framebuffer bulk copies bypass generic MMIO switch overhead.
 
 ### 3.4 VME Interrupt Aggregation & IACK
-- `vme_bus_refresh_irqs(MerlinBoard *board)` ORs `ops->pending_irq_mask(ctx)` across all registered devices, masks against VIC068 enable registers (`enable-vic-vme-interrupt` / `disable-vic-vme-interrupt`, `vme-defs.lisp:463-470`), and updates Merlin-II `MERLIN_IRQ_MII_VME_HIGH` (`bit 3`) and `MERLIN_IRQ_MII_VME_LOW` (`bit 2`) inside `merlin_refresh_irq_cache()`.
-- During `IACK` (`IA = 0`), `vme_bus` queries registered cards claiming the requested IRQ level (`1..7`) in slot order and latches the winning card's 8-bit vector into `polled_data`.
+- `vme_bus_refresh_irqs(MerlinBoard *board)` ORs `ops->pending_irq_mask(ctx)` across all registered devices, checks each IRQ level `1..7` against VIC068 ICR enable bit `<7>` at `0x88000201..0x88000207` (**active-low**: enabled when `(icr & 0x80) == 0`, per `vme-defs.lisp:511-515`), and updates Merlin-II `MERLIN_IRQ_MII_VME_HIGH` (`bit 3`) and `MERLIN_IRQ_MII_VME_LOW` (`bit 2`) inside `merlin_refresh_irq_cache()`.
+- During `IACK` (`0x88000100` write with `IA = 0` and `val == 8`), `vme_bus` scans pending enabled VME IRQ levels from **7 down to 1** (or returns local slave trigger `#x5F` when active), queries registered cards claiming the highest pending level in slot order, and latches the winning card's 8-bit status/vector ID into `polled_data<7:0>`.
 
 ---
 
@@ -149,7 +154,7 @@ typedef struct VmeDeviceOps {
 
 | Phase | Deliverables | Verification & Gate Criteria |
 | :--- | :--- | :--- |
-| **Phase 1: Core Bus & Shuffle Engine** | New `emu/src/vme_bus.c` + declarations in `ivory_hw.h` / `ivory_emu.h`; carve `VmeBus *vme` + `pv_idle_yield_us` from `MerlinBoard::_reserved`; route polled & direct VME in `merlin.c` and `mem.c`. | New `emu/tests/test_vme_bus.c`: tests all 4 shuffle modes (`:none`/`:byte`/`:nibble`/`:bit`), sub-word 1/2/3/4-byte polled reads/writes, `VME_BERR` latching on unmapped probes, overlap rejection, IRQ1–7 → `vme_hp`/`vme_lp` + IACK vector readback, `#x5F` rejection. |
+| **Phase 1: Core Bus & Shuffle Engine** | New `emu/src/vme_bus.c` + declarations in `ivory_hw.h` / `ivory_emu.h`; carve `VmeBus *vme` + `pv_idle_yield_us` from `MerlinBoard::_reserved`; route polled (`0x88000000..0x880002FF`, shuffled `0x98/0xA8/0xB8_000080`), Slave Buffer BERR (`0x80000000`), and direct VME (`0xC0000000+`) in `merlin.c` and `mem.c`. | New `emu/tests/test_vme_bus.c`: tests all 4 shuffle modes (`:none`/`:byte`/`:nibble`/`:bit`) on both direct and shuffled polled-data PMAs, big-endian lane placement (`lane 0 = D31:24`) for 1/2/3/4-byte polled reads/writes, `VME_BERR` (`0x20` in `#x6F`) at `0x8800022E` on unmapped probes, non-aliasing of `0x88000000` vs `0x88000200`, overlap rejection, active-low VIC ICR bit 7 + `val == 8` highest-priority IACK vector readback, `#x5F` rejection. |
 | **Phase 2: Core ABI v5 & Snapshot/Reload Hooks** | Bump `IVORY_CORE_ABI_VERSION` to `5U` in `ivory_core_api.h` + `core_loader.c`; add `vme_bus_rebind_ops()` reload hook + optional tagged `SNAP_CHUNK_VME` extensibility in `snapshot.c`; add `vme-list` command to `debug_ctl.c`. | `make -C emu clean all test test-e2e` (Linux) + `TARGET_OS=windows all dist-win test-win` (Wine); `readelf -WS emu/build/obj/core/*.o` confirms `0` `.data`/`.bss`; `test_snapshot_reload` verifies hot-reload parity with an attached dummy VME card. |
 
 ---

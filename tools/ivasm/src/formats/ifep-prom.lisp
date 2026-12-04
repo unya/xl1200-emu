@@ -50,9 +50,9 @@
     (let ((magic (octets-to-ascii octets 0 9)))
       (unless (string= magic "IFEP prom")
         (error "Invalid IFEP prom magic ~S (expected \"IFEP prom\")" magic)))
-    (let* ((ver (string (code-char (aref octets 9))))
-           (hdr-words (loop for i from 0 below 5
-                            collect (u32-le-ref octets (+ 10 (* i 4)))))
+    (let* ((ver (u32-le-ref octets 9))
+           (hdr-tail (loop for i from 13 below 30
+                           collect (aref octets i)))
            (pos 30)
            (sections nil)
            (entry-vma nil)
@@ -94,25 +94,46 @@
          :format :ifep-prom
          :entry entry-vma
          :meta (list :prom-version ver
-                     :header-words hdr-words
+                     :header-tail hdr-tail
                      :pad-to (when (> len pos) len)
                      :tail-non-zero (unless all-zero-tail tail-bytes))
          :sections (nreverse sections))))))
 
 (defmethod write-container ((fmt ifep-prom-format) module)
   (let* ((meta (ir-module-meta module))
-         (ver (or (getf meta :prom-version) "J"))
-         (hdr-words (or (getf meta :header-words) '(0 0 0 0 0)))
+         (ver (or (getf meta :prom-version) 330))
+         (hdr-tail (getf meta :header-tail))
+         (hdr-words (getf meta :header-words))
          (pad-to (getf meta :pad-to))
          (tail-nz (getf meta :tail-non-zero))
          (entry (or (ir-module-entry module) 0))
          (out (make-octet-vector 1024 :adjustable t :fill-pointer 0)))
-    ;; 30-byte header: "IFEP prom" + version char + 5 u32 LE header words
+    ;; 30-byte header: 9-byte "IFEP prom" + LE u32 version at offset 9 (330 = 0x0000014A -> 'J')
+    ;; + 17-byte header tail (offsets 13..29). Also accepts legacy string :prom-version + :header-words.
     (let ((magic (ascii-to-octets "IFEP prom")))
       (dotimes (i 9) (vector-push-extend (aref magic i) out)))
-    (vector-push-extend (logand (char-code (char ver 0)) #xFF) out)
-    (dotimes (i 5)
-      (push-u32-le (or (nth i hdr-words) 0) out))
+    (cond
+      ((integerp ver)
+       (push-u32-le ver out)
+       (cond
+         (hdr-tail
+          (dotimes (i 17)
+            (vector-push-extend (logand (or (nth i hdr-tail) 0) #xFF) out)))
+         (hdr-words
+          ;; Legacy 5 u32 words covered offsets 10..29; offsets 10..12 came from ver, so emit byte 13 + words 1..4
+          (vector-push-extend (ldb (byte 8 24) (or (nth 0 hdr-words) 0)) out)
+          (loop for i from 1 below 5
+                do (push-u32-le (or (nth i hdr-words) 0) out)))
+         (t
+          (dotimes (i 17)
+            (vector-push-extend 0 out)))))
+      ((stringp ver)
+       (vector-push-extend (logand (char-code (char ver 0)) #xFF) out)
+       (let ((words (or hdr-words '(0 0 0 0 0))))
+         (dotimes (i 5)
+           (push-u32-le (or (nth i words) 0) out))))
+      (t
+       (error "Invalid :prom-version ~S (expected integer or string)" ver)))
     ;; Section records
     (dolist (sec (ir-module-sections module))
       (let* ((words (ir-section-words sec))
@@ -137,13 +158,14 @@
     out))
 
 (defmethod inspect-container ((fmt ifep-prom-format) octets stream)
-  (let ((mod (read-container fmt octets)))
-    (format stream "Format       : :ifep-prom (IFEP prom~A)~%"
-            (getf (ir-module-meta mod) :prom-version))
+  (let* ((mod (read-container fmt octets))
+         (meta (ir-module-meta mod))
+         (ver (getf meta :prom-version)))
+    (format stream "Format       : :ifep-prom (IFEP prom v~D)~%" ver)
     (format stream "Total bytes  : ~D~%" (length octets))
     (format stream "Entry VMA    : #x~8,'0X~%" (ir-module-entry mod))
-    (format stream "Header words : ~{#x~8,'0X~^ ~}~%"
-            (getf (ir-module-meta mod) :header-words))
+    (format stream "Header tail  : ~{#x~2,'0X~^ ~}~%"
+            (getf meta :header-tail))
     (format stream "Sections (~D):~%" (length (ir-module-sections mod)))
     (dolist (sec (ir-module-sections mod))
       (let ((n (length (ir-section-words sec))))

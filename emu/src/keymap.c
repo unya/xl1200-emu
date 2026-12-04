@@ -626,11 +626,6 @@ static int nxp_ascii_prefix_translate(SDL_Scancode sc, bool shift_down, bool *ou
     }
 }
 
-static bool is_shift_or_ctrl_scancode(SDL_Scancode sc) {
-    return sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT ||
-           sc == SDL_SCANCODE_LCTRL  || sc == SDL_SCANCODE_RCTRL;
-}
-
 static void suppress_held_shifts(IvoryKeymapState *km, IvoryKeymapEmitFn emit, void *ctx) {
     if (!km->shift_suppressed && (km->shift_l_down || km->shift_r_down)) {
         if (km->shift_l_down) {
@@ -859,12 +854,11 @@ void ivory_keymap_handle_key(IvoryKeymapState *km, uint32_t sdl_scancode,
 
     /* Key down */
     if (is_repeat) {
-        if (is_shift_or_ctrl_scancode(sc)) {
-            return;
-        }
-        if (km->pressed_slb[sc] >= 0) {
-            emit_down(emit, ctx, km->pressed_slb[sc]);
-        }
+        /*
+         * Authentic Symbolics SLB keyboards emit KEY-DOWN once per key press;
+         * key repeating uses the dedicated REPEAT key or Genera's kbd-repeat patch.
+         * Suppress host OS typematic repeats by default.
+         */
         return;
     }
 

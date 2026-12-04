@@ -602,9 +602,13 @@ static void test_predicates_canonical_t_nil_and_order(void) {
         CHECK_WORD_EQ(mem_get(old_sp + 1U), TEST_T);
     }
 
-    /* GREATERP-NO-POP with single-float NaN (FPA enabled) + FP operand also pops arg1 */
+    /* GREATERP-NO-POP with single-float NaN (FPA enabled, SR2.INV=1) + FP operand also pops arg1 */
     cpu_init_test(&cpu);
     trap_reset();
+    ivory_fpa_write(&cpu, 0624U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0600U, TEST_FIX((int32_t)(0x40U << 24)));
+    ivory_fpa_write(&cpu, 0602U, TEST_FIX((int32_t)(0x7DU << 24))); /* INV enabled */
+    ivory_fpa_write(&cpu, 0613U, TEST_FIX(0));
     mem_put(cpu.fp.q.pointer + 5U, sf_075);
     ivory_cpu_push(&cpu, sf_nan);
     {
@@ -1457,9 +1461,69 @@ static void test_lisp_lexical_instance_logic_and_dispatch(void) {
     mem_put(cpu.fp.q.pointer + 2U, ivory_make_word(IVORY_CDR_NEXT, DTP_ARRAY, 0x7300U));
     mem_put(cpu.fp.q.pointer + 3U, ivory_make_word(IVORY_CDR_NEXT, DTP_INSTANCE, 0x7000U));
 
-    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_PUSH_INSTANCE_VARIABLE,
-                                                     IVORY_ADDR_IMMEDIATE, 1)) == IVORY_OK);
-    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(808));
+    /* CLOS instance-variable opcodes ignore mode bits <9:8> (raw 8-bit immediate even for modes 0,1,2) */
+    for (uint8_t mode = 0U; mode <= 3U; mode++) {
+        uint32_t sp0 = cpu.sp.q.pointer;
+        CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_PUSH_INSTANCE_VARIABLE,
+                                                         mode, 1)) == IVORY_OK);
+        CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(808));
+        CHECK(cpu.sp.q.pointer == sp0 + 1U);
+
+        ivory_cpu_push(&cpu, TEST_FIX(810 + (int32_t)mode));
+        CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_MOVEM_INSTANCE_VARIABLE,
+                                                         mode, 1)) == IVORY_OK);
+        /* Fast-path MOVEM keeps value on TOS */
+        CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(810 + (int32_t)mode));
+        CHECK_WORD_EQ(mem_get(0x7002U), TEST_FIX(810 + (int32_t)mode));
+
+        CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_POP_INSTANCE_VARIABLE,
+                                                         mode, 1)) == IVORY_OK);
+        CHECK_WORD_EQ(mem_get(0x7002U), TEST_FIX(810 + (int32_t)mode));
+        CHECK(cpu.sp.q.pointer == sp0 + 1U);
+
+        CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_PUSH_ADDRESS_INSTANCE_VARIABLE,
+                                                         mode, 1)) == IVORY_OK);
+        CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0x7002U));
+
+        /* Ordered variants also ignore mode bits <9:8> (index directly into instance slots) */
+        CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_PUSH_INSTANCE_VARIABLE_ORDERED,
+                                                         mode, 2)) == IVORY_OK);
+        CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(810 + (int32_t)mode));
+
+        ivory_cpu_push(&cpu, TEST_FIX(808));
+        CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_MOVEM_INSTANCE_VARIABLE_ORDERED,
+                                                         mode, 2)) == IVORY_OK);
+        CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(808));
+        CHECK_WORD_EQ(mem_get(0x7002U), TEST_FIX(808));
+
+        CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_POP_INSTANCE_VARIABLE_ORDERED,
+                                                         mode, 2)) == IVORY_OK);
+        CHECK_WORD_EQ(mem_get(0x7002U), TEST_FIX(808));
+
+        CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_PUSH_ADDRESS_INSTANCE_VARIABLE_ORDERED,
+                                                         mode, 2)) == IVORY_OK);
+        CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0x7002U));
+
+        /* Restore sp */
+        cpu.sp.q.pointer = sp0;
+    }
+
+    /* OP_MOVEM_INSTANCE_VARIABLE non-fixnum mapping entry pops VAL BEFORE trap (no +1 stack leak!) */
+    mem_put(0x7303U, ivory_make_word(IVORY_CDR_NEXT, DTP_SYMBOL, 0xF8041208U)); /* non-fixnum map entry */
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(777));
+    {
+        uint32_t sp_before_movem = cpu.sp.q.pointer;
+        CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_MOVEM_INSTANCE_VARIABLE,
+                                                         IVORY_ADDR_FP, 2)) == TEST_TRAP_STATUS);
+        CHECK(g_trap_fired && g_last_post_trap);
+        CHECK(g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_MOVEM_INSTANCE_VARIABLE));
+        CHECK(g_last_num_extra_args == 2U);
+        CHECK_WORD_EQ(g_last_extra_args[0], TEST_FIX(777));
+        CHECK_WORD_EQ(g_last_extra_args[1], TEST_FIX(2));
+        /* VAL was popped before taking trap, so handler returning (VALUES VAL) leaves sp == sp_before_movem */
+        CHECK(cpu.sp.q.pointer == sp_before_movem - 1U);
+    }
 
     ivory_cpu_push(&cpu, TEST_FIX(909));
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_POP_INSTANCE_VARIABLE,
@@ -1480,29 +1544,43 @@ static void test_lisp_lexical_instance_logic_and_dispatch(void) {
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_INSTANCE_LOC, IVORY_ADDR_IMMEDIATE, 2)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0x7002U));
 
-    /* SET-TAG & LOGIC-TAIL-TEST & DEREFERENCE */
+    /* SET-TAG & Joshua Logic-Variable Suite (LOGIC-TAIL-TEST, DEREFERENCE, PUSH-{LOCAL,GLOBAL}-LOGIC-VARIABLE, UNIFY) */
     cpu_init_test(&cpu);
     ivory_cpu_push(&cpu, TEST_FIX(0x1234));
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TAG,
                                                      IVORY_ADDR_IMMEDIATE, DTP_CHARACTER)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NEXT, DTP_CHARACTER, 0x1234U));
 
-    mem_put(0x100U, ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, 0x100U));
-    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, 0x100U));
+    /* LOGIC-TAIL-TEST: EVCP -> T; LIST / LIST_INSTANCE -> NIL; other (e.g. FIXNUM/LOGIC_VAR) -> instr trap */
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_EXTERNAL_VALUE_CELL_POINTER, 0x100U));
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_LOGIC_TAIL_TEST, IVORY_ADDR_SP, 0)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
-
-    mem_put(0x101U, ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, 0x102U));
-    mem_put(0x102U, TEST_FIX(42));
-    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_DEREFERENCE, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK); /* fixnum passthrough */
-    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0));
-    mem_put(cpu.fp.q.pointer + 1U, ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, 0x101U));
-    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_DEREFERENCE, IVORY_ADDR_FP, 1)) == IVORY_OK);
-    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(42));
 
     ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x2000U));
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_LOGIC_TAIL_TEST, IVORY_ADDR_SP, 0)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
+
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST_INSTANCE, 0x2004U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_LOGIC_TAIL_TEST, IVORY_ADDR_SP, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
+
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(123));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_LOGIC_TAIL_TEST, IVORY_ADDR_SP, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_LOGIC_TAIL_TEST));
+
+    /* DEREFERENCE: EVCP/1FWD/EFWD/HFWD dereferenced via DATA_READ; DTP_LOGIC_VARIABLE -> EVCP; others unchanged */
+    mem_put(0x101U, TEST_FIX(42));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_DEREFERENCE, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0));
+
+    mem_put(cpu.fp.q.pointer + 1U, ivory_make_word(IVORY_CDR_NEXT, DTP_EXTERNAL_VALUE_CELL_POINTER, 0x101U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_DEREFERENCE, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(42));
+
+    mem_put(cpu.fp.q.pointer + 1U, ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, 0x100U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_DEREFERENCE, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NEXT, DTP_EXTERNAL_VALUE_CELL_POINTER, 0x100U));
 
     /* PUSH-LOCAL-LOGIC-VARIABLES */
     uint32_t sp_before_lvars = cpu.sp.q.pointer;
@@ -1511,21 +1589,29 @@ static void test_lisp_lexical_instance_logic_and_dispatch(void) {
     CHECK(cpu.sp.q.pointer == sp_before_lvars + 2U);
     CHECK_WORD_EQ(mem_get(sp_before_lvars + 1U),
                   ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, sp_before_lvars + 1U));
+    CHECK_WORD_EQ(mem_get(sp_before_lvars + 2U),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, sp_before_lvars + 2U));
 
-    /* PUSH-GLOBAL-LOGIC-VARIABLE uses BAR3 */
+    /* PUSH-GLOBAL-LOGIC-VARIABLE uses BAR-2, writes DTP_LOGIC_VARIABLE(addr), pushes EVCP(addr) */
     cpu_init_test(&cpu);
-    cpu.bar[3] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0x9000U);
+    cpu.bar[2] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0x9000U);
+    cpu.bar[3] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0xA000U);
     CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_PUSH_GLOBAL_LOGIC_VARIABLE,
                                                      IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
-    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, 0x9000U));
-    CHECK(cpu.bar[3].q.pointer == 0x9001U);
-    CHECK_WORD_EQ(mem_get(0x9000U), ivory_make_word(IVORY_CDR_NORMAL, DTP_LOGIC_VARIABLE, 0x9000U));
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_EXTERNAL_VALUE_CELL_POINTER, 0x9000U));
+    CHECK(cpu.bar[2].q.pointer == 0x9001U);
+    CHECK(cpu.bar[3].q.pointer == 0xA000U); /* BAR-3 untouched */
+    CHECK_WORD_EQ(mem_get(0x9000U), ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, 0x9000U));
 
-    /* UNIFY binds unbound DTP_LOGIC_VARIABLE */
-    mem_put(0x104U, ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, 0x104U));
-    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, 0x104U));
-    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_UNIFY, IVORY_ADDR_IMMEDIATE, 77)) == IVORY_OK);
-    CHECK_WORD_EQ(mem_get(0x104U), TEST_FIX(77));
+    /* UNIFY always takes instruction exception (2 args) per Ivory hardware */
+    trap_reset();
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_EXTERNAL_VALUE_CELL_POINTER, 0x104U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_UNIFY, IVORY_ADDR_IMMEDIATE, 77)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_UNIFY));
+    CHECK(g_last_num_extra_args == 2U);
+    CHECK_WORD_EQ(g_last_extra_args[0], ivory_make_word(IVORY_CDR_NEXT, DTP_EXTERNAL_VALUE_CELL_POINTER, 0x104U));
+    CHECK_WORD_EQ(g_last_extra_args[1], TEST_FIX(77));
 
     /* GENERIC-DISPATCH & MESSAGE-DISPATCH */
     cpu_init_test(&cpu);
@@ -1671,18 +1757,18 @@ static void test_fpa_w3x64(void) {
     CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0002U),
                   ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(4.5f)));
 
-    /* Single compares: LT, EQ, GT, ZEROP, MINUSP, PLUSP */
+    /* Single compares: LT, EQ, GT, ZEROP, MINUSP, PLUSP -> (DTP_SINGLE_FLOAT, cond & 1) when !FPEX */
     ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(2.0f)));
     ivory_fpa_write(&cpu, 0105U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(5.0f)));
-    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0106U), TEST_T);
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0106U), ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 1U));
     ivory_fpa_write(&cpu, 0111U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(5.0f)));
-    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0112U), TEST_NIL);
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0112U), ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0U));
     ivory_fpa_write(&cpu, 0161U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(-0.0f)));
-    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0162U), TEST_T);
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0162U), ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 1U));
     ivory_fpa_write(&cpu, 0165U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(-1.0f)));
-    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0166U), TEST_T);
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0166U), ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 1U));
     ivory_fpa_write(&cpu, 0171U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(1.0f)));
-    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0172U), TEST_T);
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0172U), ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 1U));
 
     /* Rounding modes in SR0<2:1>: 0=nearest, 1=zero, 2=+inf, 3=-inf on 1.0f / 3.0f */
     ivory_fpa_write(&cpu, 0600U, TEST_FIX((int32_t)((0x40U | (2U << 1)) << 24))); /* UPWARD */
@@ -1728,7 +1814,7 @@ static void test_fpa_w3x64(void) {
     ivory_fpa_write(&cpu, 0002U, TEST_FIX((int32_t)alo));
     ivory_fpa_write(&cpu, 0003U, TEST_FIX((int32_t)blo));
     ivory_fpa_write(&cpu, 0305U, TEST_FIX((int32_t)bhi)); /* DOUBLE-LESSP */
-    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0306U), TEST_T);
+    CHECK_WORD_EQ(ivory_fpa_read(&cpu, 0306U), ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 1U));
 
     /* 4. Conversions: FIXNUM<->SINGLE/DOUBLE, SINGLE<->DOUBLE, round vs trunc */
     ivory_fpa_write(&cpu, 0435U, TEST_FIX(-42)); /* FIXNUM->SINGLE */
@@ -1808,8 +1894,10 @@ static void test_fpa_w3x64(void) {
     CHECK((cpu.fpa.status_regs[3] & 0x20U) != 0U);  /* DVZ */
     CHECK((cpu.fpa.status_regs[11] & 0x80U) != 0U); /* FPEX-TAKEN */
 
-    /* 8. OP_UNARY_MINUS traps cleanly on NaN/subnormal, negates normal single-float */
+    /* 8. OP_UNARY_MINUS routes through WTL3164 NEG (pure sign-bit op: flips NaN sign without trapping) */
     trap_reset();
+    ivory_fpa_write(&cpu, 0603U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0613U, TEST_FIX(0)); /* Clear sticky FPEX from #7 */
     ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(3.5f)));
     CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_UNARY_MINUS, IVORY_ADDR_SP, 0)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
@@ -1817,10 +1905,49 @@ static void test_fpa_w3x64(void) {
 
     trap_reset();
     ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0x7FC00000U)); /* qNaN */
-    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_UNARY_MINUS, IVORY_ADDR_SP, 0)) == TEST_TRAP_STATUS);
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_UNARY_MINUS, IVORY_ADDR_SP, 0)) == IVORY_OK);
+    CHECK(!g_trap_fired);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu),
+                  ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0xFFC00000U));
+
+    /* 9. Fixnum OP_MULTIPLY routes through FPA 0374 -> overflow sets SR3.IOVF & SR11.FPEX_TAKEN */
+    trap_reset();
+    ivory_fpa_write(&cpu, 0603U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0613U, TEST_FIX(0));
+    ivory_cpu_push(&cpu, TEST_FIX(100000));
+    ivory_cpu_push(&cpu, TEST_FIX(100000));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_MULTIPLY, IVORY_ADDR_SP, 0)) == TEST_TRAP_STATUS);
     CHECK(g_trap_fired && g_last_post_trap);
-    CHECK(g_last_trap == (IVORY_TRAP_ARITH_EXCEPTION_BASE | ((OP_UNARY_MINUS & 0x1FU) << 6) |
-                          ((DTP_SINGLE_FLOAT & 7U) << 3)));
+    CHECK((cpu.fpa.status_regs[3] & 0x01U) != 0U);  /* SR3.IOVF */
+    CHECK((cpu.fpa.status_regs[11] & 0x80U) != 0U); /* SR11.FPEX_TAKEN */
+
+    /* 10. Single-float MIN/MAX/INCREMENT/DECREMENT route through arithmetic exception traps */
+    ivory_fpa_write(&cpu, 0603U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0613U, TEST_FIX(0));
+    trap_reset();
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(1.5f)));
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(2.5f)));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_MIN, IVORY_ADDR_SP, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_post_trap);
+
+    trap_reset();
+    mem_put(cpu.fp.q.pointer + 2U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(1.5f)));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_INCREMENT, IVORY_ADDR_FP, 2)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_post_trap);
+
+    /* 11. Single-float ZEROP/MINUSP/PLUSP route through FPA */
+    ivory_fpa_write(&cpu, 0603U, TEST_FIX(0));
+    ivory_fpa_write(&cpu, 0613U, TEST_FIX(0));
+    trap_reset();
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, f32_bits(-2.0f)));
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_MINUSP, IVORY_ADDR_SP, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
+    /* NaN on MINUSP with SR2.INV=1 traps via FPA with F_NAN|F_INV */
+    trap_reset();
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, 0x7FC00000U));
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_MINUSP, IVORY_ADDR_SP, 0)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_post_trap);
+    CHECK((cpu.fpa.status_regs[3] & 0xC0U) == 0xC0U); /* NAN | INV */
 }
 
 static void test_error_trap_microstates(void) {

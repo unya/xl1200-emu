@@ -29,7 +29,8 @@ typedef enum MemCycleAction {
     MEM_ACT_OK = 0,
     MEM_ACT_IND,
     MEM_ACT_TRAP,
-    MEM_ACT_MTRP
+    MEM_ACT_MTRP,
+    MEM_ACT_XFRM
 } MemCycleAction;
 
 static inline IvoryWord mask_ivory_word(IvoryWord w) {
@@ -95,6 +96,9 @@ static inline bool is_oldspace_pointer(const IvoryCpu *cpu, IvoryWord word) {
         return false;
     }
     if (zone == IVORY_EPHEMERAL_ZONE) {
+        if ((cpu->zone_oldspace & 1U) != 0U) {
+            return true;
+        }
         uint32_t level = (ptr >> 21) & 0x1FU;
         uint32_t half = (ptr >> 26) & 1U;
         return ((cpu->ephemeral_oldspace >> level) & 1U) == half;
@@ -140,14 +144,10 @@ static inline bool is_stack_cache_shadowed(const IvoryCpu *cpu, uint32_t vma, Iv
         return false;
     }
     uint32_t lo = cpu->stack_cache_lower_bound;
-    uint32_t sp_vma = (uint32_t)cpu->sp.q.pointer;
-    if (MEM_LIKELY(vma < lo || vma > sp_vma)) {
+    if (MEM_UNLIKELY(lo == 0U && cpu->sp.q.pointer == 0U)) {
         return false;
     }
-    if (MEM_UNLIKELY(lo == 0U && sp_vma == 0U)) {
-        return false;
-    }
-    return (vma - lo) < IVORY_EMU_STACK_CACHE_SIZE;
+    return (uint32_t)(vma - lo) < IVORY_EMU_STACK_CACHE_SIZE;
 }
 
 static inline void mark_bitmap_page(uint64_t *bitmap, uint32_t bitmap_words, uint32_t page) {
@@ -384,8 +384,8 @@ void ivory_boot_comm_init_xl1200(IvoryMem *mem) {
         mem->boot_comm[i] = nil_word;
     }
     mem->boot_comm[0x01] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x209));
-    mem->boot_comm[0x02] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000000));
-    mem->boot_comm[0x03] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x0C00));
+    mem->boot_comm[0x02] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000100));
+    mem->boot_comm[0x03] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x0E00));
     /*
      * *BOOT-SPY-PC* (0xFFFE0004, sysdf1.lisp:155-167):
      * Standalone XL1200 has no external spy/FEP debugger host. Point *BOOT-SPY-PC*
@@ -395,8 +395,15 @@ void ivory_boot_comm_init_xl1200(IvoryMem *mem) {
      */
     mem->boot_comm[0x04] =
         ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, IVORY_BOOT_SPY_HALT_VMA);
-    mem->boot_comm[0x07] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8040940));
-    mem->boot_comm[0x0A] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 330U);
+    /*
+     * *BOOT-SPY-BLOCK-ADDRESS* (0xFFFE0007): placed at 0xF8000F00 (cleanly above
+     * boot stack 0xF8000100..0xF8000EFF and below overlays 0xF8001000.. so
+     * GENERA_8_3.ILOD loadmap entry 0 at 0xF8040000..0xF8050BFF never clobbers it).
+     * *BOOT-PROM-VERSION* (0xFFFE000A): Stage-1 Boot ROM version (316, matching
+     * XL1201; distinct from Stage-2 Device PROM version 330 at +0x36).
+     */
+    mem->boot_comm[0x07] = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000F00));
+    mem->boot_comm[0x0A] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 316U);
 
     IvoryWord spy_halt_word;
     spy_halt_word.raw = 0U;
@@ -438,13 +445,13 @@ void ivory_boot_comm_init_xl1200(IvoryMem *mem) {
     }
 
     /*
-     * BOOT-DATA-AREA at %SPY-BLOCK-BASE (0xF8040940 / PMA 0x00040940, sysdf1.lisp:175-190).
-     * :REFERENCE-OFFSET 56 (octal #o56 = 0x2E) precedes 11 fields (+0x2E..+0x38):
+     * BOOT-DATA-AREA at *BOOT-SPY-BLOCK-ADDRESS* (0xF8000F00 / PMA 0x00000F00,
+     * sysdf1.lisp:175-190). :REFERENCE-OFFSET #o56 (0x2E) precedes 11 fields (+0x2E..+0x38):
      *   +0x2E BOOT-SPY-COMMAND = %SPY-COMMAND-RUN (0)
      *   +0x2F BOOT-SPY-STATUS  = %SPY-STATUS-RUNNING (0)
      *   +0x30..+0x38 CRASH-ACTION..BOOT-SELECTED-CONSOLE-TYPE = NIL
      */
-    const uint32_t spy_block_pma = UINT32_C(0x00040940);
+    const uint32_t spy_block_pma = UINT32_C(0x00000F00);
     if (mem->ram && mem->ram_words > spy_block_pma + UINT32_C(0x38)) {
         mem->ram[(size_t)spy_block_pma + (size_t)0x2E] =
             ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
@@ -528,9 +535,8 @@ IvoryStatus ivory_mem_raw_write_pma(IvoryMem *mem, uint32_t pma, IvoryWord val) 
 
     if (pma >= IVORY_BOOT_COMM_AREA_PMA &&
         pma < IVORY_BOOT_COMM_AREA_PMA + IVORY_BOOT_COMM_AREA_WORDS) {
-        uint32_t idx = pma - IVORY_BOOT_COMM_AREA_PMA;
-        check_pma_watchpoint(mem, pma, mem->boot_comm[idx], masked);
-        mem->boot_comm[idx] = masked;
+        /* Boot Communication Area (0x07FE0000..0x07FE003F) is read-only Boot ROM
+         * (sysdf1.lisp:153-154); ignore guest writes silently without mutating ROM. */
         return IVORY_OK;
     }
 
@@ -645,19 +651,20 @@ const IvoryWord *ivory_mem_resolve_icache_page(IvoryCpu *cpu, uint32_t vma, uint
         return NULL;
     }
 
-    /* Do not cache a page that overlaps the live control stack cache window */
-    uint32_t sp_vma = (uint32_t)cpu->sp.q.pointer;
-    if ((cpu->stack_cache_lower_bound != 0U || sp_vma != 0U) &&
-        cpu->stack_cache_lower_bound <= sp_vma) {
-        uint32_t sc_lo = cpu->stack_cache_lower_bound;
-        uint32_t sc_hi = sp_vma;
-        if (sc_hi - sc_lo >= IVORY_EMU_STACK_CACHE_SIZE) {
-            sc_hi = sc_lo + IVORY_EMU_STACK_CACHE_SIZE - 1U;
-        }
+    /* Do not cache a page that overlaps the live control stack cache window [lb, lb+127] */
+    uint32_t sc_lo = cpu->stack_cache_lower_bound;
+    if (sc_lo != 0U || cpu->sp.q.pointer != 0U) {
+        uint32_t sc_hi = sc_lo + IVORY_EMU_STACK_CACHE_SIZE - 1U;
         uint32_t page_start = vma & ~UINT32_C(0xFF);
         uint32_t page_end = page_start | UINT32_C(0xFF);
-        if (page_end >= sc_lo && page_start <= sc_hi) {
-            return NULL;
+        if (sc_lo <= sc_hi) {
+            if (page_end >= sc_lo && page_start <= sc_hi) {
+                return NULL;
+            }
+        } else {
+            if (page_end >= sc_lo || page_start <= sc_hi) {
+                return NULL;
+            }
         }
     }
 
@@ -694,7 +701,7 @@ const IvoryWord *ivory_mem_resolve_icache_page(IvoryCpu *cpu, uint32_t vma, uint
 
     uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
     const IvoryMapCacheEntry *mc = &mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
-    if (mc->valid && mc->vpn == vpn && mc->host_page != NULL) {
+    if (mc->valid && mc->vpn == vpn && mc->host_page != NULL && !mc->transport_trap) {
         if (out_epoch) {
             *out_epoch = mem->map_epoch;
         }
@@ -1148,6 +1155,15 @@ static IvoryStatus read_word_with_translation(IvoryCpu *cpu, uint32_t vma, Ivory
         }
     }
 
+    if (is_stack_cache_shadowed(cpu, vma, addr_dtp)) {
+        if (out_pma) {
+            *out_pma = 0U;
+        }
+        *out_transport_trap = false;
+        *out_word = mask_ivory_word(cpu->stack_cache[vma & (IVORY_EMU_STACK_CACHE_SIZE - 1U)]);
+        return IVORY_OK;
+    }
+
     uint32_t pma = 0U;
     bool transport_trap = false;
     IvoryStatus st = translate_vma(cpu, vma, addr_dtp, false, (IvoryWord){ .raw = 0U },
@@ -1160,11 +1176,6 @@ static IvoryStatus read_word_with_translation(IvoryCpu *cpu, uint32_t vma, Ivory
         *out_pma = pma;
     }
     *out_transport_trap = transport_trap;
-
-    if (is_stack_cache_shadowed(cpu, vma, addr_dtp)) {
-        *out_word = mask_ivory_word(cpu->stack_cache[vma & (IVORY_EMU_STACK_CACHE_SIZE - 1U)]);
-        return IVORY_OK;
-    }
 
     st = ivory_mem_raw_read_pma(mem, pma, out_word);
     if (MEM_UNLIKELY(st != IVORY_OK)) {
@@ -1264,6 +1275,7 @@ static const uint8_t k_cycle_action[16][64] = {
         [DTP_ONE_Q_FORWARD]               = MEM_ACT_IND,
         [DTP_HEADER_FORWARD]              = MEM_ACT_IND,
         [DTP_ELEMENT_FORWARD]             = MEM_ACT_IND,
+        [DTP_LOGIC_VARIABLE]              = MEM_ACT_XFRM,
         [DTP_GC_FORWARD]                  = MEM_ACT_TRAP,
     },
     [IVORY_MEM_DATA_WRITE] = {
@@ -1355,7 +1367,10 @@ static const uint8_t k_cycle_action[16][64] = {
     [IVORY_MEM_GC_COPY] = {
         [DTP_GC_FORWARD]                  = MEM_ACT_TRAP,
     },
-    /* IVORY_MEM_RAW_READ (11), IVORY_MEM_RAW_TRANSLATE (12), and 13..15 default to MEM_ACT_OK */
+    [IVORY_MEM_RAW_TRANSLATE] = {
+        [DTP_LOGIC_VARIABLE]              = MEM_ACT_XFRM,
+    },
+    /* IVORY_MEM_RAW_READ (11) and 13..15 default to MEM_ACT_OK */
 };
 
 static inline MemCycleAction classify_cycle_action(IvoryMemCycle cycle, IvoryDataType dtp,
@@ -1432,11 +1447,16 @@ IvoryStatus ivory_mem_cycle_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr
         MemCycleAction act = classify_cycle_action(cycle, (IvoryDataType)word.q.data_type,
                                                    &cycle_transports);
 
-        if (MEM_LIKELY(act == MEM_ACT_OK)) {
+        if (MEM_LIKELY(act == MEM_ACT_OK || act == MEM_ACT_XFRM)) {
             if (MEM_UNLIKELY(cycle_transports && page_transport_trap &&
                              is_oldspace_pointer(cpu, word))) {
                 return ivory_cpu_take_trap(cpu, IVORY_TRAP_TRANSPORT, cur_vma,
                                            (uint32_t)cycle, false);
+            }
+            if (MEM_UNLIKELY(act == MEM_ACT_XFRM)) {
+                /* Table 13 A_XFRM: DTP_LOGIC_VARIABLE -> EVCP preserving CDR code */
+                word.q.data_type = DTP_EXTERNAL_VALUE_CELL_POINTER;
+                cpu->memory_data = word;
             }
 
             *out = word;
@@ -1558,7 +1578,7 @@ IvoryStatus ivory_fast_data_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr
             if (MEM_LIKELY(mem->ram != NULL && pma < mem->ram_words)) {
                 IvoryWord word = mask_ivory_word(mem->ram[(size_t)pma]);
                 uint32_t dtp = (uint32_t)word.q.data_type;
-                if (MEM_LIKELY(dtp >= 8U && dtp != DTP_GC_FORWARD)) {
+                if (MEM_LIKELY(dtp >= 8U && dtp != DTP_GC_FORWARD && dtp != DTP_LOGIC_VARIABLE)) {
                     cpu->memory_data = word;
                     *out = word;
                     return IVORY_OK;
@@ -1570,7 +1590,7 @@ IvoryStatus ivory_fast_data_read(IvoryCpu *cpu, uint32_t vma, IvoryDataType addr
             if (MEM_LIKELY(mc->valid && mc->vpn == vpn && mc->host_page != NULL)) {
                 IvoryWord word = mask_ivory_word(mc->host_page[vma & 0xFFU]);
                 uint32_t dtp = (uint32_t)word.q.data_type;
-                if (MEM_LIKELY(dtp >= 8U && dtp != DTP_GC_FORWARD)) {
+                if (MEM_LIKELY(dtp >= 8U && dtp != DTP_GC_FORWARD && dtp != DTP_LOGIC_VARIABLE)) {
                     cpu->memory_data = word;
                     if (MEM_UNLIKELY(mc->transport_trap && is_oldspace_pointer(cpu, word))) {
                         return ivory_cpu_take_trap(cpu, IVORY_TRAP_TRANSPORT, vma,

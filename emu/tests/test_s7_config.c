@@ -330,7 +330,11 @@ int main(void) {
 
     if (!have_rom) {
         TEST_SKIP_NO_ROM("test_s7_config ROM boot / power-reset / scheduler sections");
-        emu_script_destroy(sc);
+        ASSERT_TRUE(emu_script_eval_string(sc, "(emu/rtc-shift-28y)", NULL, out, sizeof(out), err, sizeof(err)),
+                err);
+    ASSERT_TRUE(strcmp(out, "-883612800") == 0, "(emu/rtc-shift-28y) must return -883612800");
+
+    emu_script_destroy(sc);
         (void)emu_unlink_file(scm_path);
         (void)emu_unlink_file(nvram_path);
         return TEST_SKIP_EXIT;
@@ -551,6 +555,10 @@ int main(void) {
                                         NULL, out, sizeof(out), err, sizeof(err)),
                 "emu/fep-info should raise error on missing file");
     (void)emu_unlink_file(fep_path);
+
+    ASSERT_TRUE(emu_script_eval_string(sc, "(emu/rtc-shift-28y)", NULL, out, sizeof(out), err, sizeof(err)),
+                err);
+    ASSERT_TRUE(strcmp(out, "-883612800") == 0, "(emu/rtc-shift-28y) must return -883612800");
 
     emu_script_destroy(sc);
     debug_ctl_close(&dbg);

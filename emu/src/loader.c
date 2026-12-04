@@ -55,12 +55,13 @@ IvoryStatus ifep_load_buffer(const uint8_t *buf, size_t len, IfepImage *out) {
     if (len < IFEP_HEADER_BYTES + 8U) {
         return IVORY_ERR_BAD_FORMAT;
     }
-    if (memcmp(buf, "IFEP prom", 9U) != 0) {
+    if (memcmp(buf, "IFEP prom", IFEP_MAGIC_PREFIX_LEN) != 0) {
         return IVORY_ERR_BAD_FORMAT;
     }
 
     memcpy(out->magic, buf, IFEP_MAGIC_LEN);
     out->magic[IFEP_MAGIC_LEN] = '\0';
+    out->prom_version = read_le32(buf + IFEP_MAGIC_PREFIX_LEN);
 
     for (size_t i = 0; i < IFEP_HEADER_WORDS; i++) {
         out->header_words[i] = read_le32(buf + IFEP_MAGIC_LEN + i * 4U);
@@ -370,6 +371,25 @@ IvoryStatus ifep_install(const IfepImage *img, IvoryMem *mem) {
             } else {
                 return IVORY_ERR_BUS_FAULT;
             }
+        }
+    }
+
+    /*
+     * Populate BOOT-DEVICE-PROM-VERSION (*BOOT-SPY-BLOCK-ADDRESS* + 0x36,
+     * sysdf1.lisp:187) with the parsed LE u32@9 Device PROM version so Genera's
+     * (sct:system-version-info) reports the authentic version (e.g. 330).
+     */
+    if (img->prom_version != 0U && mem->ram != NULL) {
+        uint32_t spy_vma = UINT32_C(0xF8000F00);
+        if (mem->boot_comm[0x07].q.data_type == DTP_LOCATIVE &&
+            ((mem->boot_comm[0x07].q.pointer >> 27) == IVORY_WIRED_VMA_EQUALS_PMA_ZONE)) {
+            spy_vma = (uint32_t)mem->boot_comm[0x07].q.pointer;
+        }
+        uint32_t ver_pma = (spy_vma & IVORY_VMA_EQUALS_PMA_MASK) + UINT32_C(0x36);
+        if (ver_pma < mem->ram_words) {
+            mem->ram[(size_t)ver_pma] =
+                ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, img->prom_version);
+            ivory_mem_note_ram_write_pma(mem, ver_pma);
         }
     }
 

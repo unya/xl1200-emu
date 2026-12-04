@@ -49,7 +49,7 @@ extern "C" {
 #define IVORY_EMU_MAX_INDIRECTIONS    64U
 
 #define XL1200_CONSOLE_WIDTH          1152U
-#define XL1200_CONSOLE_HEIGHT         896U
+#define XL1200_CONSOLE_HEIGHT         880U /* Authentic SCN2674 80 MHz raster (110x8 lines) */
 #define XL1200_CONSOLE_WORDS_PER_LINE 64U /* 2048-px hardware stride (36 visible words) */
 #define XL1200_STATUS_BAR_HEIGHT      28U
 
@@ -105,6 +105,7 @@ typedef struct IvoryCheckpointStore IvoryCheckpointStore;
  * 3. IFEP PROM LOADER STRUCTURES & API (loader.c)                            *
  * ========================================================================== */
 
+#define IFEP_MAGIC_PREFIX_LEN 9U /* "IFEP prom" followed by LE u32 version at byte 9 */
 #define IFEP_MAGIC_LEN    10U
 #define IFEP_HEADER_WORDS 5U
 #define IFEP_HEADER_BYTES 30U
@@ -123,6 +124,7 @@ typedef struct IfepSection {
 
 struct IfepImage {
     char        magic[IFEP_MAGIC_LEN + 1U];
+    uint32_t    prom_version; /* LE u32 at byte offset 9 (e.g. 330 for fep330/rom.dump) */
     uint32_t    header_words[IFEP_HEADER_WORDS];
     IfepSection sections[IFEP_MAX_SECTIONS];
     size_t      num_sections;
@@ -147,8 +149,10 @@ const IvoryWord *ifep_lookup_vma(const IfepImage *img, uint32_t vma);
  * 4. MOSTEK MK48T02 NVRAM & TOD CLOCK (nvram_mk48t02.c)                      *
  * ========================================================================== */
 
-#define MK48T02_SIZE_BYTES 2048U
-#define MK48T02_TOD_OFFSET 0x7F8U
+#define MK48T02_SIZE_BYTES       2048U
+#define MK48T02_TOD_OFFSET       0x7F8U
+/* -28 years = -10,227 days = -1,461 exact weeks (preserves weekday & leap years) */
+#define XL1200_RTC_Y2K_SHIFT_SEC (-INT64_C(883612800))
 
 struct Mk48t02Nvram {
     uint8_t ram[MK48T02_SIZE_BYTES];
@@ -160,6 +164,7 @@ struct Mk48t02Nvram {
 };
 
 void        nvram_mk48t02_init(Mk48t02Nvram *nvram, const uint8_t mac_addr[6]);
+void        nvram_mk48t02_set_y2k_shift(Mk48t02Nvram *nvram, bool enabled);
 IvoryStatus nvram_mk48t02_load_file(Mk48t02Nvram *nvram, const char *path);
 IvoryStatus nvram_mk48t02_save_file(const Mk48t02Nvram *nvram, const char *path);
 uint32_t    nvram_mk48t02_read(Mk48t02Nvram *nvram, uint32_t offset);
@@ -224,6 +229,9 @@ typedef struct ScsiDiskTarget {
     bool              tape_bot;
     bool              tape_eom;
     bool              tape_loaded;
+    bool              unit_attention;      /* Unit Attention pending (trailing alignment pad) */
+    uint8_t           ua_asc;              /* Unit Attention ASC (0x29 reset / 0x28 swap) */
+    bool              tray_empty;          /* CD-ROM empty tray -> NOT READY 0x3A (alignment pad) */
 } ScsiDiskTarget;
 
 struct Wd33c93Scsi {
@@ -248,6 +256,7 @@ struct Wd33c93Scsi {
 
 void        scsi_wd33c93_init(Wd33c93Scsi *scsi);
 void        scsi_wd33c93_reset(Wd33c93Scsi *scsi);
+void        scsi_wd33c93_notify_bus_reset(Wd33c93Scsi *scsi);
 IvoryStatus scsi_wd33c93_attach_disk(Wd33c93Scsi *scsi, uint8_t target_id,
                                      const char *image_path, bool read_only);
 IvoryStatus scsi_wd33c93_attach_cdrom(Wd33c93Scsi *scsi, uint8_t target_id,
@@ -359,6 +368,11 @@ struct Xl1200Console {
     uint8_t  scsi_led_hold;
     uint8_t  kbd_mod_mask;         /* Held SLB Ctrl/Hyper/Meta modifier state (alignment pad) */
     bool     kbd_nmi_pending;      /* Hardware SLB c-[m-]h-Function break latch (alignment pad) */
+    uint8_t  slb_cmd_state;        /* SLB Ch.A TX command parser state (alignment pad) */
+    uint8_t  slb_brightness;       /* SLB console brightness (alignment pad) */
+    uint8_t  slb_volume;           /* SLB console volume (alignment pad) */
+    uint8_t  slb_switchpack;       /* SLB console switchpack, default 0x06 (alignment pad) */
+    bool     console_typematic;    /* 0=authentic suppress OS repeat, 1=allow host repeat */
     uint64_t last_eth_tx;
     uint64_t last_eth_rx;
     uint64_t last_eth_cd;
@@ -499,6 +513,8 @@ struct Eth82586 {
     uint8_t        ru_state;
     uint32_t       cu_next_cb_off;
     uint32_t       ru_cur_rfd_off;
+    uint16_t       ru_cur_rbd_off; /* i82586 internal active RBD offset (alignment pad) */
+    bool           ru_first_frame; /* i82586 true=first frame after RUC=START (alignment pad) */
     uint64_t       tx_packets;
     uint64_t       rx_packets;
     uint64_t       tx_errors;
@@ -616,7 +632,9 @@ struct MerlinBoard {
     uint32_t                  main_serial;    /* Default 1200 (0x000004B0) LE at #o777400040 */
     uint16_t                  main_mfg_days;  /* Days since 1982-01-01 LE at #o777400044     */
     uint16_t                  main_id_flags;  /* Bit 0: custom main_serial/mfg_days active   */
-    uint64_t                  _reserved[1054];
+    uint32_t                  io0_polled_latch; /* Shared 8-bit polled read latch (bit 8=valid, 7:0=byte) */
+    uint32_t                  _ext_pad0;        /* Pad to 8-byte slot */
+    uint64_t                  _reserved[1053];
 };
 
 _Static_assert(sizeof(MerlinBoard) == 278528U && (sizeof(MerlinBoard) % 4096U) == 0U,

@@ -97,11 +97,11 @@ h<25:23> = vma<23:21>      ^ rev(vma<31:29>)
 
 - **Scalar implementation (`ivory_hw.h`)**: Computes 32-bit SWAR bit-reversal once and combines the 7 grouped bit-runs with masks/shifts and XORs.
 - **AVX-512 implementation (`cpu_zen4_avx512.c`)**: Computes the identical 26-bit hash in **4 instructions** via `vpshufbitqmb` (AVX-512 BITALG), and `ivory_pht_probe_bucket_avx512()` matches all 4 `PHT0` entries of a 64-byte bucket in a single `ZMM` register.
-- **Collision rehash**: `ivory_pht_rehash_next(state) = (state * 17U) + 1U`. If a lookup misses and `end_collision_chain == 1`, hardware raises `IVORY_TRAP_PAGE_NOT_RESIDENT` (`#o5120`).
+- **Collision rehash**: `ivory_pht_rehash_next(state) = (state * 17U) + 1U`; bucket offset is `((state & 0x01FFFFFFU) << 3) & (pht_mask & 0x0FFFFFF8U)` (the top 4 bits `<31:28>` of `%REGISTER-PHT-MASK`, e.g. Genera's `0xF000FFF8`, are don't-cares per `storage/i-storage-defs.lisp:348-352`). If a lookup misses and `end_collision_chain == 1`, hardware raises `IVORY_TRAP_PAGE_NOT_RESIDENT` (`#o5120`).
 
 ### 3.3 Map Cache & Emulator `IvoryDcache` Coherence
-Software manages the hardware Map Cache via `LOAD-MAP-0..3` (`#o033..#o633`), `LOAD-MATCHING-MAP-0..3` (`#o052..#o652`), `INVALIDATE-MAP-0..3` (`#o032..#o632`), and `MAP-CACHE-CONTROL` (`#o026`).
-- Any Map Cache mutation bumps `mem->map_epoch`, invalidating the CPU's 64-entry L0 I-cache immediately.
+Software manages the hardware Map Cache via `LOAD-MAP-0..3` (`#o033..#o633`), `LOAD-MATCHING-MAP-0..3` (`#o052..#o652`), `INVALIDATE-MAP-0..3` (`#o032..#o632`), `MAP-CACHE-CONTROL` (`#o026`), and PHT configuration (`PHT-BASE` `#o1007`, `PHT-MASK` `#o1010`).
+- Writing `PHT-BASE`, `PHT-MASK`, or `MAP-CACHE-CONTROL` invalidates the entire Map Cache and bumps `mem->map_epoch`, invalidating the CPU's L0 I-cache immediately.
 - Every RAM write calls `ivory_mem_note_ram_write_pma()`, marking the 256-word page dirty and invalidating its physical PPN in the 256-page `IvoryDcache` (`ivory_dcache_invalidate_ppn`) in O(1) time. See [Paging System](../paging-system.md) and [Emulator Core & Acceleration](../emulator/core-and-acceleration.md) for details.
 
 ---
@@ -110,23 +110,25 @@ Software manages the hardware Map Cache via `LOAD-MAP-0..3` (`#o033..#o633`), `L
 
 Ivory encodes memory-forwarding, trap, and GC transport rules directly in hardware across **13 distinct cycle types** (`IvoryMemoryCycleType` in [ivory_hw.h](ivory_hw.h), `sysdef.lisp:1620-1634`):
 
-| Code | Cycle Name | Follows `HFWD` | Follows `EFWD`/`1FWD` | Follows `EVCP` | `MFWD` Action | `GC_FWD` Action | `DTP_NULL` Action | GC Transport |
-| :---: | :--- | :---: | :---: | :---: | :--- | :--- | :--- | :---: |
-| `0` | `DATA_READ` | Yes | Yes | Yes | Monitor trap (`#o5112`) | Transport (`#o5106`) | `MEMORY_DATA_ERROR` (`0x0047`) | **Yes** |
-| `1` | `DATA_WRITE` | Yes | Yes | Yes | Monitor trap (`#o5112`) | Transport (`#o5106`) | Overwrites (preserves CDR) | Write barrier |
-| `2` | `BIND_READ` | Yes | Yes | No | Monitor trap (`#o5112`) | Transport (`#o5106`) | Allowed | **Yes** |
-| `3` | `BIND_WRITE` | Yes | Yes | No | Monitor trap (`#o5112`) | Transport (`#o5106`) | Overwrites (preserves CDR) | Write barrier |
-| `4` | `BIND_READ_NO_MONITOR` | Yes | Yes | No | Follows | Transport (`#o5106`) | Allowed | **Yes** |
-| `5` | `BIND_WRITE_NO_MONITOR` | Yes | Yes | No | Follows | Transport (`#o5106`) | Overwrites (preserves CDR) | Write barrier |
-| `6` | `HEADER_READ` | Yes | No | No | Traps | Transport (`#o5106`) | Traps | No |
-| `7` | `STRUCTURE_OFFSET` | Yes | No | No | Traps | Transport (`#o5106`) | Allowed | No |
-| `8` | `SCAVENGE` | No | No | No | No | Transport (`#o5106`) | Allowed | **Yes** |
-| `9` | `CDR_READ` | Yes | `EFWD` only | No | No | Transport (`#o5106`) | Allowed (returns CDR) | No |
-| `10` | `GC_COPY` | No | No | No | No | Transport (`#o5106`) | Allowed | No |
-| `11` | `RAW_READ` | No | No | No | No | No | Allowed | No |
-| `12` | `RAW_TRANSLATE` | — | — | — | — | — | Address translation only | No |
+| Code | Cycle Name | Follows `HFWD` | Follows `EFWD`/`1FWD` | Follows `EVCP` | `MFWD` Action | `GC_FWD` Action | `DTP_LOGIC_VAR` Action | `DTP_NULL` Action | GC Transport |
+| :---: | :--- | :---: | :---: | :---: | :--- | :--- | :--- | :--- | :---: |
+| `0` | `DATA_READ` | Yes | Yes | Yes | Monitor trap (`#o5112`) | Transport (`#o5106`) | **Transform → `EVCP`** (keep CDR) | `MEMORY_DATA_ERROR` (`0x0047`) | **Yes** |
+| `1` | `DATA_WRITE` | Yes | Yes | Yes | Monitor trap (`#o5112`) | Transport (`#o5106`) | Overwrites (preserves CDR) | Overwrites (preserves CDR) | Write barrier |
+| `2` | `BIND_READ` | Yes | Yes | No | Monitor trap (`#o5112`) | Transport (`#o5106`) | Data (no xfrm) | Allowed | **Yes** |
+| `3` | `BIND_WRITE` | Yes | Yes | No | Monitor trap (`#o5112`) | Transport (`#o5106`) | Overwrites (preserves CDR) | Overwrites (preserves CDR) | Write barrier |
+| `4` | `BIND_READ_NO_MONITOR` | Yes | Yes | No | Follows | Transport (`#o5106`) | Data (no xfrm) | Allowed | **Yes** |
+| `5` | `BIND_WRITE_NO_MONITOR` | Yes | Yes | No | Follows | Transport (`#o5106`) | Overwrites (preserves CDR) | Overwrites (preserves CDR) | Write barrier |
+| `6` | `HEADER_READ` | Yes | No | No | Traps | Transport (`#o5106`) | Traps | Traps | No |
+| `7` | `STRUCTURE_OFFSET` | Yes | No | No | Traps | Transport (`#o5106`) | Data | Allowed | No |
+| `8` | `SCAVENGE` | No | No | No | No | Transport (`#o5106`) | Data | Allowed | **Yes** |
+| `9` | `CDR_READ` | Yes | `EFWD` only | No | No | Transport (`#o5106`) | Data (returns CDR) | Allowed (returns CDR) | No |
+| `10` | `GC_COPY` | No | No | No | No | Transport (`#o5106`) | Data | Allowed | No |
+| `11` | `RAW_READ` | No | No | No | No | No | Data | Allowed | No |
+| `12` | `RAW_TRANSLATE` | — | — | — | — | — | **Transform → `EVCP`** (keep CDR) | Raw read / translate | No |
 
-> **CLOS / Unbound Variable Note**: Reading `DTP_NULL` (`#o00`) on a `DATA_READ` cycle triggers `IVORY_TRAP_ERROR` (`#o5100`) with Rev 4 microstate `IVORY_REV4_USTATE_MEMORY_DATA_ERROR` (`0x0047`, `vma_valid = 1`), which Genera's trap handler translates into `SYS:UNBOUND-VARIABLE` or `CLOS:SLOT-UNBOUND`.
+> **CLOS / Unbound Variable & Joshua Notes**:
+> - Reading `DTP_NULL` (`#o00`) on a `DATA_READ` cycle triggers `IVORY_TRAP_ERROR` (`#o5100`) with Rev 4 microstate `IVORY_REV4_USTATE_MEMORY_DATA_ERROR` (`0x0047`, `vma_valid = 1`), which Genera's trap handler translates into `SYS:UNBOUND-VARIABLE` or `CLOS:SLOT-UNBOUND`.
+> - Transforming `DTP_LOGIC_VARIABLE` (`#o43`) into `DTP_EXTERNAL_VALUE_CELL_POINTER` (`#o02`) on `DATA_READ` and `RAW_TRANSLATE` ensures any reference loaded out of an unbound logic-variable cell is an EVCP that subsequent reads follow once bound (required by Joshua/Jericho).
 
 ---
 
@@ -134,8 +136,8 @@ Ivory encodes memory-forwarding, trap, and GC transport rules directly in hardwa
 
 Ivory accelerates Genera's generational (Ephemeral) and Dynamic copying garbage collectors with two zero-overhead hardware barriers:
 
-1. **Read Barrier (Oldspace Transport Trap, `#o5106`)**:
-   - On `DATA_READ`, `BIND_READ*`, and `SCAVENGE` cycles, if the loaded word is a pointer type (`K_POINTER_DTP_MASK`) whose target VMA falls in either:
+1. **Read & Instruction-Fetch Barrier (Oldspace Transport Trap, `#o5106`)**:
+   - On `DATA_READ`, `BIND_READ*`, and `SCAVENGE` cycles — **and on instruction fetch from any page with `PHT1.transport_trap == 1`** (covering fullword pointer constants embedded in compiled code after an ephemeral flip) — if the loaded word is a pointer type (`K_POINTER_DTP_MASK`, excluding `DTP_NULL`) whose target VMA falls in either:
      - **Zone 0** with its ephemeral half-level bit (`(vma >> 21) & 31`) set in `%REGISTER-EPHEMERAL-OLDSPACE` (`#o16`), **or**
      - **Zones 1..30** with its zone bit (`vma >> 27`) set in `%REGISTER-ZONE-OLDSPACE` (`#o17`),
      hardware immediately raises `IVORY_TRAP_TRANSPORT` (`#o5106`) so the collector evacuates the object to newspace, leaves a `DTP_GC_FORWARD` (`#o45`) heart, and snaps the pointer before restarting the instruction.

@@ -8,8 +8,9 @@
 (module :arch :ivory-rev4
         :format :ifep-prom
         :entry boot-entry
-        :meta (:prom-version "J"
-               :header-words (#x00000001 #x01F80410 #x4A000000 #x08000001 #x00000053))
+        :meta (:prom-version 330
+               :header-tail (#x00 #x10 #x04 #xF8 #x01 #x00 #x00 #x00
+                             #x4A #x01 #x00 #x00 #x08 #x53 #x00 #x00 #x00))
 
   (section :vma #xF8007162 :name :code
     (:include "hw-defs.lisp")

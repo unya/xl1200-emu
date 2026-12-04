@@ -1,21 +1,43 @@
 ;;;; SPDX-License-Identifier: MIT
 ;;;; scsi-wd33c93a.lisp — WD33C93A SCSI-Only Driver & 32 KiB IO0 SRAM DMA Ring
 ;;;;
-;;;; Verified register map (emu/src/scsi_wd33c93.c):
-;;;;   0x44015000         : Merlin SCSI Control (0xB6=reset, 0xB7=idle, 0x37=DMA read)
-;;;;   0x44017800..19     : WD33C93A write registers (01=CTRL, 03..0E=CDB, 10=PHASE, 12..14=XFER, 15=DEST, 18=CMD)
-;;;;   0x44017900..1F     : WD33C93A read registers  (0F=SCSI_STAT, 17=INT_STAT, 1F=AUX_STAT)
+;;;; Register map:
+;;;;   0x44015000         : Merlin SCSI Control (<0>=INHIBIT_RESET active low, <3>=BUS_RST, 0xB7=idle, 0x37=DMA read)
+;;;;   0x44017800..19     : WD33C93A write registers (00=OWN_ID, 01=CTRL, 02=TIMEOUT, 03..0E=CDB, 10=PHASE, 12..14=XFER, 15=DEST, 16=SRC, 18=CMD)
+;;;;   0x44017900..1F     : WD33C93A read registers  (0F=SCSI_STAT, 17=INT_STAT, 1F=AUX_STAT, accessed via two-step io-read)
 ;;;;   0x4401A000         : START_WRAP = (7<<3)|5 = 0x3D -> 32 KiB ring at 0x40005000..0x40006FFF
 ;;;;   0x4401B800         : DMA_COUNTER = 0
 
+;;; (io-read pma) — two-step polled read of an 8-bit I/O board register (WD33C93, DUSCC, AM9517).
+;;; Writing the register's read PMA starts the polled cycle; reading back yields DTP-FIXNUM
+;;; once the byte is latched (per Genera's READ-WD33C93-REGISTER in merlin-scsi-hardware.lisp).
+;;; Args: fp2=pma (DTP-PHYSICAL-ADDRESS)
+;;; Locals: lp0=word read
+(defproc io-read (1 1)
+  (push-n-nils (imm 1))
+  (push (fp 2))
+  (push-fixnum 0)
+  (memory-write (sp-pop))
+(:label ior-wait)
+  (push (fp 2))
+  (memory-read (imm #x2C0))
+  (pop (lp 0))
+  (tag (lp 0))
+  (ldb (byte 6 0))
+  (equal-number (imm 8)) ; DTP-FIXNUM
+  (branch-false ior-wait)
+  (push (lp 0))
+  (ldb (byte 8 0))
+  (ret-tos))
+
 ;;; (scsi-wait-int) — poll AUX_STATUS (0x4401791F) bit 7 until INT set, then return STATUS (0x44017917).
-;;; Returns -1 on timeout.
+;;; Returns -1 on timeout (2,000,000 polls for slow physical disks/CD-ROMs).
 (defproc scsi-wait-int (0 0)
   (push-n-nils (imm 1))
-  (push-fixnum 200000)
+  (push-fixnum 2000000)
   (pop (lp 0))
 (:label swi-loop)
-  (pma-read PMA-WD-AUX-STATUS)
+  (call-val io-read (push-pma PMA-WD-AUX-STATUS))
   (ldb (byte 1 7)) ; bit 7 = WD_AUX_INT (0x80)
   (zerop (sp-pop))
   (branch-false swi-got)
@@ -25,7 +47,7 @@
   (branch-false swi-loop)
   (ret-fixnum -1)
 (:label swi-got)
-  (pma-read PMA-WD-STATUS)
+  (call-val io-read (push-pma PMA-WD-STATUS))
   (ldb (byte 8 0))
   (ret-tos))
 
@@ -35,7 +57,7 @@
   (push-fixnum 512)
   (pop (lp 0))
 (:label sdd-loop)
-  (pma-read PMA-WD-AUX-STATUS)
+  (call-val io-read (push-pma PMA-WD-AUX-STATUS))
   (ldb (byte 1 7))
   (zerop (sp-pop))
   (branch-false sdd-clear)
@@ -45,17 +67,25 @@
   (branch-false sdd-loop)
   (ret-fixnum 0)
 (:label sdd-clear)
-  (pma-read PMA-WD-STATUS)
+  (call-val io-read (push-pma PMA-WD-STATUS))
   (pop (lp 0))
   (ret-fixnum 0))
 
-;;; (scsi-reset) — pulse WD33C93A reset via 0x44015000 (0xB6 -> 0xB7) and configure DMA mode
+;;; (scsi-reset) — reset WD33C93 and SCSI bus per IFEP RESET-WD33C93-CONTROLLER-INTERNAL:
+;;; pulse SCSI_CTRL (0x8F -> 0x86 -> 0xB7), drain stale status, set OWN_ID=0x87 (ID 7 + clk div),
+;;; issue WD_CMD_RESET=0x00, wait INT, then configure TIMEOUT=0x40, SOURCE_ID=0x00, CONTROL=0x80.
 (defproc scsi-reset (0 0)
-  (pma-write PMA-SCSI-CTRL #xB6) ; assert WD reset
-  (pma-write PMA-SCSI-CTRL #xB7) ; release WD reset, DMA disabled
+  (pma-write PMA-SCSI-CTRL #x8F)
+  (pma-write PMA-SCSI-CTRL #x86)
+  (pma-write PMA-SCSI-CTRL #xB7)
+  (call-void io-read (push-pma PMA-WD-AUX-STATUS))
+  (call-void io-read (push-pma PMA-WD-STATUS))
+  (pma-write PMA-WD-OWN-ID #x87)
+  (pma-write PMA-WD-COMMAND #x00) ; WD_CMD_RESET
   (call-void scsi-wait-int)
+  (pma-write PMA-WD-TIMEOUT #x40)
+  (pma-write PMA-WD-SOURCE-ID #x00)
   (pma-write PMA-WD-CONTROL #x80) ; DMA mode enabled
-  (pma-write PMA-WD-TIMEOUT #x80)
   (pma-write PMA-SCSI-START-WRAP #x3D) ; seg 5..7 = 32 KiB at 0x40005000
   (ret-fixnum 0))
 
@@ -146,17 +176,21 @@
   (call-val scsi-wait-int)
   (pop (lp 3)) ; status
 
-  ;; Check for 0x19 (WD_STAT_PAUSED_DATA_IN: >32 KiB multi-chunk continuation at Phase 0x45)
+  ;; Check for 0x49 (authentic WD33C93 paused Data-In at CMD_PHASE=0x46) or legacy 0x19
+  (push (lp 3))
+  (equal-number (imm #x49))
+  (branch-true sedr-cont-chunk)
   (push (lp 3))
   (equal-number (imm #x19))
   (branch-false sedr-check-done)
+(:label sedr-cont-chunk)
   ;; Copy chunk words from 0x40005000 into cur-dst
   (push (lp 2))
   (add (imm 3))
   (ldb (byte 30 2)) ; words = (chunk + 3) >> 2
   (pop (lp 3))
   (call-void scsi-copy-sram-words (push (lp 1)) (push (lp 3)))
-  ;; Advance cur-dst and decrement rem-bytes
+  ;; Advance cur-dst, decrement rem-bytes, and set CMD_PHASE=0x45 to resume Data-In
   (push (lp 1))
   (push (lp 3))
   (32-bit-plus (sp-pop))
@@ -165,6 +199,7 @@
   (push (lp 2))
   (sub (sp-pop))
   (pop (lp 0))
+  (pma-write PMA-WD-CMD-PHASE #x45)
   (branch sedr-chunk)
 
 (:label sedr-check-done)
@@ -188,7 +223,7 @@
   ;; Drain follow-up disconnect 0x85 IRQ
   (call-void scsi-drain-disconnect)
   ;; Check SCSI target status byte (0x4401790F == 0 GOOD)
-  (pma-read PMA-WD-TARGET-LUN-RD)
+  (call-val io-read (push-pma PMA-WD-TARGET-LUN-RD))
   (ldb (byte 8 0))
   (zerop (sp-pop))
   (branch-false sedr-fail)
@@ -238,9 +273,19 @@
   (ret-tos))
 
 ;;; (scsi-read-capacity target dst-vma) -> 1 on success (8 bytes: last_lba BE, blksize BE)
+;;; A drive answers its first command after reset or disc swap with CHECK CONDITION
+;;; (Unit Attention): clear it with REQUEST SENSE and retry READ CAPACITY(10) once.
 (defproc scsi-read-capacity (2 2)
   (call-void scsi-clear-cdb)
   (pma-write #x44017803 #x25) ; READ CAPACITY(10)
+  (call-val scsi-exec-dma-read (push (fp 2)) (push-fixnum 8) (push (fp 3)))
+  (zerop (sp-pop))
+  (branch-true src-again)
+  (ret-fixnum 1)
+(:label src-again)
+  (call-void scsi-request-sense (push (fp 2)) (push (fp 3)))
+  (call-void scsi-clear-cdb)
+  (pma-write #x44017803 #x25)
   (call-val scsi-exec-dma-read (push (fp 2)) (push-fixnum 8) (push (fp 3)))
   (ret-tos))
 

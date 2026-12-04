@@ -32,7 +32,7 @@
     ;; entry+2: FP+2 = command message selector; LP+0 = valid &rest args list (NIL or DTP-LIST).
     ;; Dispatch :EXECUTE (#xF900018C) locally; delegate metadata/parse messages to kernel.
     (push (fp 2))
-    (word :cdr :next :dtp :symbol :data IFEP328-SYM-EXECUTE)
+    (word :cdr :jump :dtp :symbol :data IFEP328-SYM-EXECUTE)
     (eq (sp-pop))
     (branch-false cmd-default-dispatch)
 
@@ -41,23 +41,29 @@
     ;;   arg1: uncompressed Ivory DTP-STRING format control string
     ;;   arg2: IFEP kernel version (from 0xF8041000)
     ;;   arg3: Merlin-II Cache Control register (from PMA 0x0A000004)
-    ;;   arg4: Boot device unit (bits 31..27 of BOOT-FEP-KERNEL-DPN at 0xF8040975)
-    ;;   arg5: Boot DPN / LBA   (bits 26..0  of BOOT-FEP-KERNEL-DPN at 0xF8040975)
+    ;;   arg4: Boot device unit (bits 31..27 of BOOT-FEP-KERNEL-DPN at *BOOT-SPY-BLOCK-ADDRESS* + 0x35)
+    ;;   arg5: Boot DPN / LBA   (bits 26..0  of BOOT-FEP-KERNEL-DPN at *BOOT-SPY-BLOCK-ADDRESS* + 0x35)
     (call-indirect IFEP328-FN-FORMAT)
     (zerop (imm 0)) ; pushes T
-    (word :cdr :next :dtp :string :data str-emu-info)
+    (word :cdr :jump :dtp :string :data str-emu-info)
     (gvar-get IFEP328-VAR-KERNEL-VERSION)
     (pma-read PMA-MERLIN-CACHE-CTRL)
-    (gvar-get IFEP328-VAR-BOOT-DPN)
+    (gvar-get IFEP328-BOOT-SPY-BLOCK-PTR)
+    (push-fixnum IFEP328-BOOT-DPN-OFFSET)
+    (pointer-plus (sp-pop))
+    (memory-read (imm #x2C0))
     (ldb (byte 5 27))
-    (gvar-get IFEP328-VAR-BOOT-DPN)
+    (gvar-get IFEP328-BOOT-SPY-BLOCK-PTR)
+    (push-fixnum IFEP328-BOOT-DPN-OFFSET)
+    (pointer-plus (sp-pop))
+    (memory-read (imm #x2C0))
     (ldb (byte 27 0))
     (finish-call-n :effect 6)
 
     ;; Print second line with Merlin-II Video Control and clean-room PROM attribution
     (call-indirect IFEP328-FN-FORMAT)
     (zerop (imm 0)) ; pushes T
-    (word :cdr :next :dtp :string :data str-emu-detail)
+    (word :cdr :jump :dtp :string :data str-emu-detail)
     (pma-read PMA-MERLIN-VIDEO-CTRL)
     (pma-read PMA-MERLIN-LED)
     (finish-call-n :effect 4)

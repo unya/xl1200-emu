@@ -7,20 +7,19 @@
  *   - emu/include/{ivory_hw.h,ivory_emu.h}
  *   - genera-original/sys.sct/i-sys/float.lisp
  *   - genera-original/sys.sct/i-sys/sysdef.lisp
+ *   - genera-original/sys.sct/sys2/bignum.lisp
+ *   - genera-original/sys.sct/sys/istack.lisp
+ *   - datasheets/weitek_WTL1164_1165_64bit_ieee_1986.pdf
  *
+ * Pure integer IEEE-754 + WTL3164 soft-float arithmetic for bit-exact,
+ * host-independent behavior across Linux x86-64, Windows MinGW/MSVC, and ARM64.
  * Zero mutable static/global state: all FPA registers live in cpu->fpa.
  */
 
 #include "ivory_emu.h"
 
-#include <fenv.h>
-#include <float.h>
 #include <limits.h>
-#include <math.h>
 #include <string.h>
-
-#define FPA_CANONICAL_NIL_VMA UINT32_C(0xF8041200)
-#define FPA_CANONICAL_T_VMA   UINT32_C(0xF8041208)
 
 /* SR2 (Trap Enables) and SR3 (Sticky Flags) bit masks (sysdef.lisp:2092-2100) */
 #define FPA_FLAG_NAN  UINT8_C(0x80)
@@ -32,10 +31,16 @@
 #define FPA_FLAG_INX  UINT8_C(0x02)
 #define FPA_FLAG_IOVF UINT8_C(0x01)
 
-/* SR0 (Modes 0) bit masks (sysdef.lisp:2072-2078) */
+/* SR0 (Modes 0) bit masks (float.lisp:271-275) */
 #define FPA_SR0_FPEX_STICKY UINT8_C(0x40)
 
-/* SR11 (FPEX / Divide Status) bit masks (sysdef.lisp:2123-2128) */
+/* SR0<2:1> rounding modes (sysdef.lisp:444-448) */
+#define FPA_RM_NEAREST UINT32_C(0)
+#define FPA_RM_ZERO    UINT32_C(1)
+#define FPA_RM_PLUS    UINT32_C(2)
+#define FPA_RM_MINUS   UINT32_C(3)
+
+/* SR11 (FPEX / Divide Status) bit masks (float.lisp:306-311) */
 #define FPA_SR11_FPEX_TAKEN      UINT8_C(0x80)
 #define FPA_SR11_DSR_IN_PROGRESS UINT8_C(0x40)
 #define FPA_SR11_FPCN            UINT8_C(0x20)
@@ -55,36 +60,112 @@
 #define FPA_STAT_UNF_64_TO_32     UINT8_C(14)
 #define FPA_STAT_INT_OVF          UINT8_C(15)
 
+/* Weitek W3164 default NaN bit patterns (all-ones fraction, sign=0) */
+#define FPA_DEFAULT_NAN_32    UINT32_C(0x7FFFFFFF)
+#define FPA_DEFAULT_NAN_64    UINT64_C(0x7FFFFFFFFFFFFFFF)
+
 typedef enum FpaUnit {
     FPA_UNIT_ADD = 0,
     FPA_UNIT_MUL = 1,
     FPA_UNIT_DIV = 2,
 } FpaUnit;
 
-static float u32_to_f32(uint32_t u) {
-    float f;
-    memcpy(&f, &u, sizeof(f));
-    return f;
+/* -------------------------------------------------------------------------- *
+ * Bit & Integer Helpers (Portable C11)                                       *
+ * -------------------------------------------------------------------------- */
+
+static int fpa_clz32(uint32_t x) {
+    if (x == 0U) {
+        return 32;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_clz(x);
+#else
+    int n = 0;
+    if ((x & UINT32_C(0xFFFF0000)) == 0U) { n += 16; x <<= 16; }
+    if ((x & UINT32_C(0xFF000000)) == 0U) { n += 8;  x <<= 8;  }
+    if ((x & UINT32_C(0xF0000000)) == 0U) { n += 4;  x <<= 4;  }
+    if ((x & UINT32_C(0xC0000000)) == 0U) { n += 2;  x <<= 2;  }
+    if ((x & UINT32_C(0x80000000)) == 0U) { n += 1; }
+    return n;
+#endif
 }
 
-static uint32_t f32_to_u32(float f) {
-    uint32_t u;
-    memcpy(&u, &f, sizeof(u));
-    return u;
+static int fpa_clz64(uint64_t x) {
+    if (x == 0ULL) {
+        return 64;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_clzll(x);
+#else
+    uint32_t hi = (uint32_t)(x >> 32);
+    if (hi != 0U) {
+        return fpa_clz32(hi);
+    }
+    return 32 + fpa_clz32((uint32_t)x);
+#endif
 }
 
-static double u64_to_f64(uint32_t hi, uint32_t lo) {
-    uint64_t u = ((uint64_t)hi << 32) | (uint64_t)lo;
-    double d;
-    memcpy(&d, &u, sizeof(d));
-    return d;
+static void fpa_mul64x64(uint64_t a, uint64_t b, uint64_t *hi_out, uint64_t *lo_out) {
+    uint64_t a_lo = (uint32_t)a;
+    uint64_t a_hi = a >> 32;
+    uint64_t b_lo = (uint32_t)b;
+    uint64_t b_hi = b >> 32;
+
+    uint64_t p0 = a_lo * b_lo;
+    uint64_t p1 = a_lo * b_hi;
+    uint64_t p2 = a_hi * b_lo;
+    uint64_t p3 = a_hi * b_hi;
+
+    uint64_t mid1 = p1 + (p0 >> 32);
+    uint64_t mid2 = mid1 + p2;
+    uint64_t carry = (mid2 < mid1) ? (UINT64_C(1) << 32) : 0ULL;
+
+    *lo_out = (p0 & UINT64_C(0xFFFFFFFF)) | (mid2 << 32);
+    *hi_out = p3 + (mid2 >> 32) + carry;
 }
 
-static void f64_to_u64(double d, uint32_t *hi, uint32_t *lo) {
-    uint64_t u;
-    memcpy(&u, &d, sizeof(u));
-    *hi = (uint32_t)(u >> 32);
-    *lo = (uint32_t)u;
+static uint32_t fpa_unpack_int(uint32_t hi, uint32_t lo) {
+    return (hi << 11) | (lo >> 21);
+}
+
+static void fpa_pack_r0_int(IvoryFpaState *fpa, uint32_t v) {
+    fpa->r0_hi = v >> 11;
+    fpa->r0_lo = v << 21;
+    fpa->res_hi = fpa->r0_hi;
+    fpa->res_lo = fpa->r0_lo;
+}
+
+static void fpa_pack_r0_f32(IvoryFpaState *fpa, uint32_t u) {
+    fpa->r0_hi = u;
+    fpa->r0_lo = 0U;
+    fpa->res_hi = u;
+    fpa->res_lo = 0U;
+}
+
+static void fpa_pack_r0_f64(IvoryFpaState *fpa, uint64_t u) {
+    uint32_t hi = (uint32_t)(u >> 32);
+    uint32_t lo = (uint32_t)u;
+    fpa->r0_hi = hi;
+    fpa->r0_lo = lo;
+    fpa->res_hi = hi;
+    fpa->res_lo = lo;
+}
+
+static uint64_t fpa_r0_u64(const IvoryFpaState *fpa) {
+    return ((uint64_t)fpa->r0_hi << 32) | (uint64_t)fpa->r0_lo;
+}
+
+static uint64_t fpa_r1_u64(const IvoryFpaState *fpa) {
+    return ((uint64_t)fpa->r1_hi << 32) | (uint64_t)fpa->r1_lo;
+}
+
+/* -------------------------------------------------------------------------- *
+ * IEEE-754 Classification Helpers                                            *
+ * -------------------------------------------------------------------------- */
+
+static bool is_f32_zero(uint32_t u) {
+    return (u & UINT32_C(0x7FFFFFFF)) == 0U;
 }
 
 static bool is_f32_subnormal(uint32_t u) {
@@ -100,107 +181,796 @@ static bool is_f32_inf(uint32_t u) {
     return (u & UINT32_C(0x7FFFFFFF)) == UINT32_C(0x7F800000);
 }
 
-static bool is_f64_subnormal(uint32_t hi, uint32_t lo) {
-    return ((hi & UINT32_C(0x7FF00000)) == 0U) &&
-           (((hi & UINT32_C(0x000FFFFF)) != 0U) || (lo != 0U));
+static bool is_f64_zero(uint64_t u) {
+    return (u & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0ULL;
 }
 
-static bool is_f64_nan(uint32_t hi, uint32_t lo) {
-    return ((hi & UINT32_C(0x7FF00000)) == UINT32_C(0x7FF00000)) &&
-           (((hi & UINT32_C(0x000FFFFF)) != 0U) || (lo != 0U));
+static bool is_f64_subnormal(uint64_t u) {
+    return ((u & UINT64_C(0x7FF0000000000000)) == 0ULL) &&
+           ((u & UINT64_C(0x000FFFFFFFFFFFFF)) != 0ULL);
 }
 
-static bool is_f64_inf(uint32_t hi, uint32_t lo) {
-    return ((hi & UINT32_C(0x7FFFFFFF)) == UINT32_C(0x7FF00000)) && (lo == 0U);
+static bool is_f64_nan(uint64_t u) {
+    return ((u & UINT64_C(0x7FF0000000000000)) == UINT64_C(0x7FF0000000000000)) &&
+           ((u & UINT64_C(0x000FFFFFFFFFFFFF)) != 0ULL);
 }
 
-static int sr0_to_fenv_round(uint8_t sr0) {
-    switch ((sr0 >> 1) & 0x03U) {
-    case 0U: return FE_TONEAREST;
-    case 1U: return FE_TOWARDZERO;
-    case 2U: return FE_UPWARD;
-    case 3U: return FE_DOWNWARD;
-    default: return FE_TONEAREST;
-    }
-}
-
-static uint8_t fenv_to_fpa_flags(int fe) {
-    uint8_t fl = 0U;
-    if ((fe & FE_INVALID) != 0)   fl |= FPA_FLAG_INV;
-    if ((fe & FE_DIVBYZERO) != 0) fl |= FPA_FLAG_DVZ;
-    if ((fe & FE_OVERFLOW) != 0)  fl |= FPA_FLAG_OVF;
-    if ((fe & FE_UNDERFLOW) != 0) fl |= FPA_FLAG_UNF;
-    if ((fe & FE_INEXACT) != 0)   fl |= FPA_FLAG_INX;
-    return fl;
+static bool is_f64_inf(uint64_t u) {
+    return (u & UINT64_C(0x7FFFFFFFFFFFFFFF)) == UINT64_C(0x7FF0000000000000);
 }
 
 /*
- * Encode a finite non-zero underflowing double value into W3164 wrapped
- * single-float format (8-bit two's-complement biased exponent in <30:23>,
- * normalized fraction in <22:0>) expected by SINGLE-FLOAT-UNWRAP (float.lisp:1403).
+ * Flush denormal operand to signed zero and flag FPA_FLAG_DNRM.
+ * WTL3164 has no denormal input normalizer: subnormal inputs are treated as
+ * signed zero while latching SR3.DNRM (trapping via FPEX when SR2.DNRM == 1).
  */
-static uint32_t wrap_f32_from_double(double d, bool *inexact_out) {
-    uint32_t sign = signbit(d) ? UINT32_C(0x80000000) : 0U;
-    double ad = fabs(d);
-    int exp2 = 0;
-    double m = frexp(ad, &exp2); /* 0.5 <= m < 1.0, ad = m * 2^exp2 = (2*m) * 2^(exp2-1) */
-    int biased = exp2 + 126;     /* <= 0 for subnormal/underflow */
-    /* Scale (2*m) into [1.0, 2.0) and round to 24-bit significand using active rounding mode */
-    double scaled = ldexp(m, 1); /* 1.0 <= scaled < 2.0 */
-    feclearexcept(FE_INEXACT);
-    volatile float norm_f = (float)scaled;
-    bool inx = (fetestexcept(FE_INEXACT) != 0);
-    uint32_t norm_u = f32_to_u32(norm_f);
-    int norm_exp_adj = (int)((norm_u >> 23) & 0xFFU) - 127; /* 0 or +1 if rounded to 2.0 */
-    biased += norm_exp_adj;
-    uint32_t frac = norm_u & UINT32_C(0x007FFFFF);
-    if (biased < -128) {
-        biased = -128;
-        frac = 0U;
-        inx = true;
+static uint32_t fpa_flush_dnrm_f32(uint32_t u, uint8_t *op_flags) {
+    if (is_f32_subnormal(u)) {
+        *op_flags |= FPA_FLAG_DNRM;
+        return u & UINT32_C(0x80000000);
     }
-    if (inexact_out) {
-        *inexact_out = inx;
-    }
-    return sign | (((uint32_t)biased & 0xFFU) << 23) | frac;
+    return u;
 }
 
-#if LDBL_MAX_EXP > DBL_MAX_EXP
-/*
- * Encode a finite non-zero underflowing long double value into W3164 wrapped
- * double-float format (11-bit two's-complement biased exponent in hi<30:20>,
- * normalized 52-bit fraction) expected by DOUBLE-FLOAT-UNWRAP (float.lisp:2291).
- */
-static void wrap_f64_from_ldouble(long double ld, uint32_t *hi_out, uint32_t *lo_out,
-                                  bool *inexact_out) {
-    uint32_t sign = signbit(ld) ? UINT32_C(0x80000000) : 0U;
-    long double ald = fabsl(ld);
-    int exp2 = 0;
-    long double m = frexpl(ald, &exp2);
-    int biased = exp2 + 1022;
-    long double scaled = ldexpl(m, 1); /* 1.0 <= scaled < 2.0 */
-    feclearexcept(FE_INEXACT);
-    volatile double norm_d = (double)scaled;
-    bool inx = (fetestexcept(FE_INEXACT) != 0);
-    uint32_t nhi = 0U, nlo = 0U;
-    f64_to_u64(norm_d, &nhi, &nlo);
-    int norm_exp_adj = (int)((nhi >> 20) & 0x7FFU) - 1023;
-    biased += norm_exp_adj;
-    uint32_t frac_hi = nhi & UINT32_C(0x000FFFFF);
-    uint32_t frac_lo = nlo;
-    if (biased < -1024) {
-        biased = -1024;
-        frac_hi = 0U;
-        frac_lo = 0U;
-        inx = true;
+static uint64_t fpa_flush_dnrm_f64(uint64_t u, uint8_t *op_flags) {
+    if (is_f64_subnormal(u)) {
+        *op_flags |= FPA_FLAG_DNRM;
+        return u & UINT64_C(0x8000000000000000);
     }
-    if (inexact_out) {
-        *inexact_out = inx;
-    }
-    *hi_out = sign | (((uint32_t)biased & 0x7FFU) << 20) | frac_hi;
-    *lo_out = frac_lo;
+    return u;
 }
-#endif
+
+/* -------------------------------------------------------------------------- *
+ * Portable Soft-Float Rounding, Packing & WTL3164 UNRM Finalization          *
+ * -------------------------------------------------------------------------- */
+
+static bool fpa_should_round_up(uint32_t sign, uint32_t rm, uint32_t lsb,
+                                uint32_t guard, uint32_t sticky) {
+    if (guard == 0U && sticky == 0U) {
+        return false;
+    }
+    switch (rm) {
+    case FPA_RM_NEAREST:
+        return (guard != 0U) && ((sticky != 0U) || (lsb != 0U));
+    case FPA_RM_ZERO:
+        return false;
+    case FPA_RM_PLUS:
+        return (sign == 0U);
+    case FPA_RM_MINUS:
+        return (sign != 0U);
+    default:
+        return false;
+    }
+}
+
+static uint32_t fpa_overflow_f32(uint32_t sign, uint32_t rm) {
+    bool to_inf = (rm == FPA_RM_NEAREST) ||
+                  (rm == FPA_RM_PLUS && sign == 0U) ||
+                  (rm == FPA_RM_MINUS && sign != 0U);
+    return (sign << 31) | (to_inf ? UINT32_C(0x7F800000) : UINT32_C(0x7F7FFFFF));
+}
+
+static uint64_t fpa_overflow_f64(uint32_t sign, uint32_t rm) {
+    bool to_inf = (rm == FPA_RM_NEAREST) ||
+                  (rm == FPA_RM_PLUS && sign == 0U) ||
+                  (rm == FPA_RM_MINUS && sign != 0U);
+    return ((uint64_t)sign << 63) |
+           (to_inf ? UINT64_C(0x7FF0000000000000) : UINT64_C(0x7FEFFFFFFFFFFFFF));
+}
+
+/*
+ * Pack a normalized single-precision significand (bit 26 = N, <25:3> = frac,
+ * <2:0> = G,R,S) into IEEE-754 single or WTL3164 wrapped-exponent UNRM format.
+ *
+ * When biased_exp <= 0 (underflow):
+ *   - SR2.UNF == 1 selects rounded UNRM significand (per SR0 rounding mode).
+ *   - SR2.UNF == 0 selects truncated UNRM significand (so SINGLE-FLOAT-UNWRAP
+ *     performs single-step gradual underflow rounding without double-rounding).
+ *   - Underflow ALWAYS produces UNRM, sets FPA_FLAG_UNF, and raises FPEX.
+ *   - For 0440 (double->single), writes FPA_STAT_UNF_64_TO_32 (14).
+ */
+static uint32_t fpa_pack_f32(uint32_t sign, int32_t biased_exp, uint32_t sig,
+                             uint32_t rm, bool unf_trap_en, bool is_64_to_32,
+                             uint8_t *op_flags, uint8_t *unit_stat) {
+    uint32_t lsb = (sig >> 3) & 1U;
+    uint32_t guard = (sig >> 2) & 1U;
+    uint32_t sticky = ((sig & 3U) != 0U) ? 1U : 0U;
+    bool inexact = (guard != 0U) || (sticky != 0U);
+    uint32_t frac24 = sig >> 3;
+
+    if (biased_exp <= 0) {
+        if (unf_trap_en && fpa_should_round_up(sign, rm, lsb, guard, sticky)) {
+            frac24 += 1U;
+            if ((frac24 & (UINT32_C(1) << 24)) != 0U) {
+                frac24 >>= 1;
+                biased_exp += 1;
+            }
+        }
+        if (biased_exp <= 0) {
+            *op_flags |= FPA_FLAG_UNF;
+            if (biased_exp < -128) {
+                biased_exp = -128;
+                frac24 = UINT32_C(1) << 23;
+                inexact = true;
+            }
+            if (inexact) {
+                *op_flags |= FPA_FLAG_INX;
+            }
+            if (is_64_to_32) {
+                *unit_stat = FPA_STAT_UNF_64_TO_32;
+            } else {
+                *unit_stat = inexact ? FPA_STAT_UNORM_INEXACT_32 : FPA_STAT_UNORM_EXACT_32;
+            }
+            return (sign << 31) |
+                   (((uint32_t)biased_exp & 0xFFU) << 23) |
+                   (frac24 & UINT32_C(0x007FFFFF));
+        }
+        /* Rounded up to minimum normal (biased_exp == 1) */
+        if (inexact) {
+            *op_flags |= FPA_FLAG_INX;
+        }
+        *unit_stat = inexact ? FPA_STAT_NORM_INEXACT_32 : FPA_STAT_NORM_EXACT_32;
+        return (sign << 31) | ((uint32_t)biased_exp << 23) | (frac24 & UINT32_C(0x007FFFFF));
+    }
+
+    if (fpa_should_round_up(sign, rm, lsb, guard, sticky)) {
+        frac24 += 1U;
+        if ((frac24 & (UINT32_C(1) << 24)) != 0U) {
+            frac24 >>= 1;
+            biased_exp += 1;
+        }
+    }
+
+    if (biased_exp >= 255) {
+        *op_flags |= (uint8_t)(FPA_FLAG_OVF | FPA_FLAG_INX);
+        *unit_stat = is_64_to_32 ? FPA_STAT_OVF_64_TO_32 : FPA_STAT_OVF_32;
+        return fpa_overflow_f32(sign, rm);
+    }
+
+    if (inexact) {
+        *op_flags |= FPA_FLAG_INX;
+    }
+    *unit_stat = inexact ? FPA_STAT_NORM_INEXACT_32 : FPA_STAT_NORM_EXACT_32;
+    return (sign << 31) | ((uint32_t)biased_exp << 23) | (frac24 & UINT32_C(0x007FFFFF));
+}
+
+/*
+ * Pack a normalized double-precision significand (bit 55 = N, <54:3> = frac,
+ * <2:0> = G,R,S) into IEEE-754 double or WTL3164 wrapped-exponent UNRM format.
+ */
+static uint64_t fpa_pack_f64(uint32_t sign, int32_t biased_exp, uint64_t sig,
+                             uint32_t rm, bool unf_trap_en,
+                             uint8_t *op_flags, uint8_t *unit_stat) {
+    uint32_t lsb = (uint32_t)((sig >> 3) & 1ULL);
+    uint32_t guard = (uint32_t)((sig >> 2) & 1ULL);
+    uint32_t sticky = ((sig & 3ULL) != 0ULL) ? 1U : 0U;
+    bool inexact = (guard != 0U) || (sticky != 0U);
+    uint64_t frac53 = sig >> 3;
+
+    if (biased_exp <= 0) {
+        if (unf_trap_en && fpa_should_round_up(sign, rm, lsb, guard, sticky)) {
+            frac53 += 1ULL;
+            if ((frac53 & (UINT64_C(1) << 53)) != 0ULL) {
+                frac53 >>= 1;
+                biased_exp += 1;
+            }
+        }
+        if (biased_exp <= 0) {
+            *op_flags |= FPA_FLAG_UNF;
+            if (biased_exp < -1024) {
+                biased_exp = -1024;
+                frac53 = UINT64_C(1) << 52;
+                inexact = true;
+            }
+            if (inexact) {
+                *op_flags |= FPA_FLAG_INX;
+            }
+            *unit_stat = inexact ? FPA_STAT_UNORM_INEXACT_64 : FPA_STAT_UNORM_EXACT_64;
+            return ((uint64_t)sign << 63) |
+                   (((uint64_t)((uint32_t)biased_exp & 0x7FFU)) << 52) |
+                   (frac53 & UINT64_C(0x000FFFFFFFFFFFFF));
+        }
+        if (inexact) {
+            *op_flags |= FPA_FLAG_INX;
+        }
+        *unit_stat = inexact ? FPA_STAT_NORM_INEXACT_64 : FPA_STAT_NORM_EXACT_64;
+        return ((uint64_t)sign << 63) |
+               ((uint64_t)(uint32_t)biased_exp << 52) |
+               (frac53 & UINT64_C(0x000FFFFFFFFFFFFF));
+    }
+
+    if (fpa_should_round_up(sign, rm, lsb, guard, sticky)) {
+        frac53 += 1ULL;
+        if ((frac53 & (UINT64_C(1) << 53)) != 0ULL) {
+            frac53 >>= 1;
+            biased_exp += 1;
+        }
+    }
+
+    if (biased_exp >= 2047) {
+        *op_flags |= (uint8_t)(FPA_FLAG_OVF | FPA_FLAG_INX);
+        *unit_stat = FPA_STAT_OVF_64;
+        return fpa_overflow_f64(sign, rm);
+    }
+
+    if (inexact) {
+        *op_flags |= FPA_FLAG_INX;
+    }
+    *unit_stat = inexact ? FPA_STAT_NORM_INEXACT_64 : FPA_STAT_NORM_EXACT_64;
+    return ((uint64_t)sign << 63) |
+           ((uint64_t)(uint32_t)biased_exp << 52) |
+           (frac53 & UINT64_C(0x000FFFFFFFFFFFFF));
+}
+
+/* -------------------------------------------------------------------------- *
+ * Soft-Float Single-Precision Operations                                     *
+ * -------------------------------------------------------------------------- */
+
+static uint32_t fpa_f32_add_sub(uint32_t a, uint32_t b, bool is_sub,
+                                uint32_t rm, bool unf_trap_en,
+                                uint8_t *op_flags, uint8_t *unit_stat) {
+    a = fpa_flush_dnrm_f32(a, op_flags);
+    b = fpa_flush_dnrm_f32(b, op_flags);
+    if (is_f32_nan(a) || is_f32_nan(b)) {
+        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return FPA_DEFAULT_NAN_32;
+    }
+    if (is_sub) {
+        b ^= UINT32_C(0x80000000);
+    }
+
+    uint32_t sa = a >> 31;
+    uint32_t sb = b >> 31;
+
+    if (is_f32_inf(a) || is_f32_inf(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        if (is_f32_inf(a) && is_f32_inf(b) && sa != sb) {
+            *op_flags |= FPA_FLAG_INV;
+            return FPA_DEFAULT_NAN_32;
+        }
+        return is_f32_inf(a) ? a : b;
+    }
+
+    if (is_f32_zero(a) && is_f32_zero(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        uint32_t sz = (rm == FPA_RM_MINUS) ? (sa | sb) : (sa & sb);
+        return sz << 31;
+    }
+    if (is_f32_zero(a)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return b;
+    }
+    if (is_f32_zero(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return a;
+    }
+
+    int32_t ea = (int32_t)((a >> 23) & 0xFFU);
+    int32_t eb = (int32_t)((b >> 23) & 0xFFU);
+    uint32_t siga = ((UINT32_C(1) << 23) | (a & UINT32_C(0x007FFFFF))) << 3;
+    uint32_t sigb = ((UINT32_C(1) << 23) | (b & UINT32_C(0x007FFFFF))) << 3;
+
+    if (ea < eb || (ea == eb && siga < sigb)) {
+        int32_t te = ea; ea = eb; eb = te;
+        uint32_t ts = siga; siga = sigb; sigb = ts;
+        uint32_t tsg = sa; sa = sb; sb = tsg;
+    }
+
+    uint32_t diff = (uint32_t)(ea - eb);
+    if (diff >= 31U) {
+        sigb = 1U;
+    } else if (diff > 0U) {
+        uint32_t lost = sigb & ((UINT32_C(1) << diff) - 1U);
+        sigb = (sigb >> diff) | ((lost != 0U) ? 1U : 0U);
+    }
+
+    uint32_t sig = 0U;
+    int32_t exp = ea;
+    if (sa == sb) {
+        sig = siga + sigb;
+        if ((sig & (UINT32_C(1) << 27)) != 0U) {
+            sig = (sig >> 1) | (sig & 1U);
+            exp += 1;
+        }
+    } else {
+        sig = siga - sigb;
+        if (sig == 0U) {
+            *unit_stat = FPA_STAT_NORM_EXACT_32;
+            return (rm == FPA_RM_MINUS) ? UINT32_C(0x80000000) : 0U;
+        }
+        int lead = fpa_clz32(sig);
+        if (lead > 5) {
+            int shift = lead - 5;
+            sig <<= (unsigned)shift;
+            exp -= shift;
+        }
+    }
+
+    return fpa_pack_f32(sa, exp, sig, rm, unf_trap_en, false, op_flags, unit_stat);
+}
+
+static uint32_t fpa_f32_mul(uint32_t a, uint32_t b, uint32_t rm, bool unf_trap_en,
+                            uint8_t *op_flags, uint8_t *unit_stat) {
+    a = fpa_flush_dnrm_f32(a, op_flags);
+    b = fpa_flush_dnrm_f32(b, op_flags);
+    if (is_f32_nan(a) || is_f32_nan(b)) {
+        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return FPA_DEFAULT_NAN_32;
+    }
+
+    uint32_t sign = (a ^ b) >> 31;
+    if ((is_f32_inf(a) && is_f32_zero(b)) || (is_f32_zero(a) && is_f32_inf(b))) {
+        *op_flags |= FPA_FLAG_INV;
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return FPA_DEFAULT_NAN_32;
+    }
+    if (is_f32_inf(a) || is_f32_inf(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return (sign << 31) | UINT32_C(0x7F800000);
+    }
+    if (is_f32_zero(a) || is_f32_zero(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return sign << 31;
+    }
+
+    int32_t ea = (int32_t)((a >> 23) & 0xFFU);
+    int32_t eb = (int32_t)((b >> 23) & 0xFFU);
+    uint64_t ma = (UINT64_C(1) << 23) | (uint64_t)(a & UINT32_C(0x007FFFFF));
+    uint64_t mb = (UINT64_C(1) << 23) | (uint64_t)(b & UINT32_C(0x007FFFFF));
+    uint64_t p = ma * mb;
+    int32_t exp = ea + eb - 127;
+
+    uint32_t sig = 0U;
+    if ((p & (UINT64_C(1) << 47)) != 0ULL) {
+        exp += 1;
+        uint64_t lost = p & ((UINT64_C(1) << 21) - 1ULL);
+        sig = (uint32_t)((p >> 21) | ((lost != 0ULL) ? 1ULL : 0ULL));
+    } else {
+        uint64_t lost = p & ((UINT64_C(1) << 20) - 1ULL);
+        sig = (uint32_t)((p >> 20) | ((lost != 0ULL) ? 1ULL : 0ULL));
+    }
+
+    return fpa_pack_f32(sign, exp, sig, rm, unf_trap_en, false, op_flags, unit_stat);
+}
+
+static uint32_t fpa_f32_div(uint32_t a, uint32_t b, uint32_t rm, bool unf_trap_en,
+                            uint8_t *op_flags, uint8_t *unit_stat) {
+    a = fpa_flush_dnrm_f32(a, op_flags);
+    b = fpa_flush_dnrm_f32(b, op_flags);
+    if (is_f32_nan(a) || is_f32_nan(b)) {
+        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return FPA_DEFAULT_NAN_32;
+    }
+
+    uint32_t sign = (a ^ b) >> 31;
+    if ((is_f32_inf(a) && is_f32_inf(b)) || (is_f32_zero(a) && is_f32_zero(b))) {
+        *op_flags |= FPA_FLAG_INV;
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return FPA_DEFAULT_NAN_32;
+    }
+    if (is_f32_inf(a)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return (sign << 31) | UINT32_C(0x7F800000);
+    }
+    if (is_f32_inf(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return sign << 31;
+    }
+    if (is_f32_zero(b)) {
+        *op_flags |= FPA_FLAG_DVZ;
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return (sign << 31) | UINT32_C(0x7F800000);
+    }
+    if (is_f32_zero(a)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return sign << 31;
+    }
+
+    int32_t ea = (int32_t)((a >> 23) & 0xFFU);
+    int32_t eb = (int32_t)((b >> 23) & 0xFFU);
+    uint64_t ma = (UINT64_C(1) << 23) | (uint64_t)(a & UINT32_C(0x007FFFFF));
+    uint64_t mb = (UINT64_C(1) << 23) | (uint64_t)(b & UINT32_C(0x007FFFFF));
+    int32_t exp = ea - eb + 127;
+
+    if (ma < mb) {
+        ma <<= 1;
+        exp -= 1;
+    }
+
+    uint64_t num = ma << 26;
+    uint64_t q = num / mb;
+    uint64_t rem = num % mb;
+    uint32_t sig = (uint32_t)(q | ((rem != 0ULL) ? 1ULL : 0ULL));
+
+    return fpa_pack_f32(sign, exp, sig, rm, unf_trap_en, false, op_flags, unit_stat);
+}
+
+static uint32_t fpa_f32_sqrt(uint32_t b, uint32_t rm, uint8_t *op_flags, uint8_t *unit_stat) {
+    b = fpa_flush_dnrm_f32(b, op_flags);
+    if (is_f32_nan(b)) {
+        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return FPA_DEFAULT_NAN_32;
+    }
+    if (is_f32_zero(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return b;
+    }
+    if ((b & UINT32_C(0x80000000)) != 0U) {
+        *op_flags |= FPA_FLAG_INV;
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return FPA_DEFAULT_NAN_32;
+    }
+    if (is_f32_inf(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_32;
+        return b;
+    }
+
+    int32_t e = (int32_t)((b >> 23) & 0xFFU) - 127;
+    uint32_t odd = (uint32_t)(e & 1);
+    int32_t out_e = (e >= 0) ? (e / 2) : ((e - 1) / 2);
+    int32_t out_biased = out_e + 127;
+
+    uint64_t m = (UINT64_C(1) << 23) | (uint64_t)(b & UINT32_C(0x007FFFFF));
+    uint64_t rad_hi = (m << odd) << 1; /* MSB in bits <25:24> */
+
+    uint64_t q = 0ULL;
+    uint64_t rem = 0ULL;
+    for (int k = 24; k >= 0; k--) {
+        uint64_t two_bits = (k >= 12) ? ((rad_hi >> (unsigned)(2 * (k - 12))) & 3ULL) : 0ULL;
+        rem = (rem << 2) | two_bits;
+        uint64_t trial = (q << 2) | 1ULL;
+        if (rem >= trial) {
+            rem -= trial;
+            q = (q << 1) | 1ULL;
+        } else {
+            q <<= 1;
+        }
+    }
+
+    uint32_t sig = (uint32_t)((q << 2) | ((rem != 0ULL) ? 1ULL : 0ULL));
+    return fpa_pack_f32(0U, out_biased, sig, rm, false, false, op_flags, unit_stat);
+}
+
+static int fpa_f32_cmp(uint32_t a, uint32_t b) {
+    if (is_f32_zero(a) && is_f32_zero(b)) {
+        return 0;
+    }
+    uint32_t sa = a >> 31;
+    uint32_t sb = b >> 31;
+    if (sa != sb) {
+        return (sa != 0U) ? -1 : 1;
+    }
+    if (a == b) {
+        return 0;
+    }
+    uint32_t ma = a & UINT32_C(0x7FFFFFFF);
+    uint32_t mb = b & UINT32_C(0x7FFFFFFF);
+    if (sa == 0U) {
+        return (ma < mb) ? -1 : 1;
+    }
+    return (ma < mb) ? 1 : -1;
+}
+
+/* -------------------------------------------------------------------------- *
+ * Soft-Float Double-Precision Operations                                     *
+ * -------------------------------------------------------------------------- */
+
+static uint64_t fpa_f64_add_sub(uint64_t a, uint64_t b, bool is_sub,
+                                uint32_t rm, bool unf_trap_en,
+                                uint8_t *op_flags, uint8_t *unit_stat) {
+    a = fpa_flush_dnrm_f64(a, op_flags);
+    b = fpa_flush_dnrm_f64(b, op_flags);
+    if (is_f64_nan(a) || is_f64_nan(b)) {
+        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return FPA_DEFAULT_NAN_64;
+    }
+    if (is_sub) {
+        b ^= UINT64_C(0x8000000000000000);
+    }
+
+    uint32_t sa = (uint32_t)(a >> 63);
+    uint32_t sb = (uint32_t)(b >> 63);
+
+    if (is_f64_inf(a) || is_f64_inf(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        if (is_f64_inf(a) && is_f64_inf(b) && sa != sb) {
+            *op_flags |= FPA_FLAG_INV;
+            return FPA_DEFAULT_NAN_64;
+        }
+        return is_f64_inf(a) ? a : b;
+    }
+
+    if (is_f64_zero(a) && is_f64_zero(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        uint32_t sz = (rm == FPA_RM_MINUS) ? (sa | sb) : (sa & sb);
+        return (uint64_t)sz << 63;
+    }
+    if (is_f64_zero(a)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return b;
+    }
+    if (is_f64_zero(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return a;
+    }
+
+    int32_t ea = (int32_t)((a >> 52) & 0x7FFULL);
+    int32_t eb = (int32_t)((b >> 52) & 0x7FFULL);
+    uint64_t siga = ((UINT64_C(1) << 52) | (a & UINT64_C(0x000FFFFFFFFFFFFF))) << 3;
+    uint64_t sigb = ((UINT64_C(1) << 52) | (b & UINT64_C(0x000FFFFFFFFFFFFF))) << 3;
+
+    if (ea < eb || (ea == eb && siga < sigb)) {
+        int32_t te = ea; ea = eb; eb = te;
+        uint64_t ts = siga; siga = sigb; sigb = ts;
+        uint32_t tsg = sa; sa = sb; sb = tsg;
+    }
+
+    uint32_t diff = (uint32_t)(ea - eb);
+    if (diff >= 63U) {
+        sigb = 1ULL;
+    } else if (diff > 0U) {
+        uint64_t lost = sigb & ((UINT64_C(1) << diff) - 1ULL);
+        sigb = (sigb >> diff) | ((lost != 0ULL) ? 1ULL : 0ULL);
+    }
+
+    uint64_t sig = 0ULL;
+    int32_t exp = ea;
+    if (sa == sb) {
+        sig = siga + sigb;
+        if ((sig & (UINT64_C(1) << 56)) != 0ULL) {
+            sig = (sig >> 1) | (sig & 1ULL);
+            exp += 1;
+        }
+    } else {
+        sig = siga - sigb;
+        if (sig == 0ULL) {
+            *unit_stat = FPA_STAT_NORM_EXACT_64;
+            return (rm == FPA_RM_MINUS) ? UINT64_C(0x8000000000000000) : 0ULL;
+        }
+        int lead = fpa_clz64(sig);
+        if (lead > 8) {
+            int shift = lead - 8;
+            sig <<= (unsigned)shift;
+            exp -= shift;
+        }
+    }
+
+    return fpa_pack_f64(sa, exp, sig, rm, unf_trap_en, op_flags, unit_stat);
+}
+
+static uint64_t fpa_f64_mul(uint64_t a, uint64_t b, uint32_t rm, bool unf_trap_en,
+                            uint8_t *op_flags, uint8_t *unit_stat) {
+    a = fpa_flush_dnrm_f64(a, op_flags);
+    b = fpa_flush_dnrm_f64(b, op_flags);
+    if (is_f64_nan(a) || is_f64_nan(b)) {
+        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return FPA_DEFAULT_NAN_64;
+    }
+
+    uint32_t sign = (uint32_t)((a ^ b) >> 63);
+    if ((is_f64_inf(a) && is_f64_zero(b)) || (is_f64_zero(a) && is_f64_inf(b))) {
+        *op_flags |= FPA_FLAG_INV;
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return FPA_DEFAULT_NAN_64;
+    }
+    if (is_f64_inf(a) || is_f64_inf(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return ((uint64_t)sign << 63) | UINT64_C(0x7FF0000000000000);
+    }
+    if (is_f64_zero(a) || is_f64_zero(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return (uint64_t)sign << 63;
+    }
+
+    int32_t ea = (int32_t)((a >> 52) & 0x7FFULL);
+    int32_t eb = (int32_t)((b >> 52) & 0x7FFULL);
+    uint64_t ma = (UINT64_C(1) << 52) | (a & UINT64_C(0x000FFFFFFFFFFFFF));
+    uint64_t mb = (UINT64_C(1) << 52) | (b & UINT64_C(0x000FFFFFFFFFFFFF));
+    uint64_t p_hi = 0ULL, p_lo = 0ULL;
+    fpa_mul64x64(ma, mb, &p_hi, &p_lo);
+    int32_t exp = ea + eb - 1023;
+
+    uint64_t sig = 0ULL;
+    if ((p_hi & (UINT64_C(1) << 41)) != 0ULL) {
+        exp += 1;
+        uint64_t lost = p_lo & ((UINT64_C(1) << 50) - 1ULL);
+        sig = (p_hi << 14) | (p_lo >> 50) | ((lost != 0ULL) ? 1ULL : 0ULL);
+    } else {
+        uint64_t lost = p_lo & ((UINT64_C(1) << 49) - 1ULL);
+        sig = (p_hi << 15) | (p_lo >> 49) | ((lost != 0ULL) ? 1ULL : 0ULL);
+    }
+
+    return fpa_pack_f64(sign, exp, sig, rm, unf_trap_en, op_flags, unit_stat);
+}
+
+static uint64_t fpa_f64_div(uint64_t a, uint64_t b, uint32_t rm, bool unf_trap_en,
+                            uint8_t *op_flags, uint8_t *unit_stat) {
+    a = fpa_flush_dnrm_f64(a, op_flags);
+    b = fpa_flush_dnrm_f64(b, op_flags);
+    if (is_f64_nan(a) || is_f64_nan(b)) {
+        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return FPA_DEFAULT_NAN_64;
+    }
+
+    uint32_t sign = (uint32_t)((a ^ b) >> 63);
+    if ((is_f64_inf(a) && is_f64_inf(b)) || (is_f64_zero(a) && is_f64_zero(b))) {
+        *op_flags |= FPA_FLAG_INV;
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return FPA_DEFAULT_NAN_64;
+    }
+    if (is_f64_inf(a)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return ((uint64_t)sign << 63) | UINT64_C(0x7FF0000000000000);
+    }
+    if (is_f64_inf(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return (uint64_t)sign << 63;
+    }
+    if (is_f64_zero(b)) {
+        *op_flags |= FPA_FLAG_DVZ;
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return ((uint64_t)sign << 63) | UINT64_C(0x7FF0000000000000);
+    }
+    if (is_f64_zero(a)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return (uint64_t)sign << 63;
+    }
+
+    int32_t ea = (int32_t)((a >> 52) & 0x7FFULL);
+    int32_t eb = (int32_t)((b >> 52) & 0x7FFULL);
+    uint64_t ma = (UINT64_C(1) << 52) | (a & UINT64_C(0x000FFFFFFFFFFFFF));
+    uint64_t mb = (UINT64_C(1) << 52) | (b & UINT64_C(0x000FFFFFFFFFFFFF));
+    int32_t exp = ea - eb + 1023;
+
+    if (ma < mb) {
+        ma <<= 1;
+        exp -= 1;
+    }
+
+    uint64_t q = 0ULL;
+    uint64_t rem = ma;
+    for (int i = 55; i >= 0; i--) {
+        if (rem >= mb) {
+            rem -= mb;
+            q |= (UINT64_C(1) << (unsigned)i);
+        }
+        if (i > 0) {
+            rem <<= 1;
+        }
+    }
+    uint64_t sig = q | ((rem != 0ULL) ? 1ULL : 0ULL);
+
+    return fpa_pack_f64(sign, exp, sig, rm, unf_trap_en, op_flags, unit_stat);
+}
+
+static uint64_t fpa_f64_sqrt(uint64_t b, uint32_t rm, uint8_t *op_flags, uint8_t *unit_stat) {
+    b = fpa_flush_dnrm_f64(b, op_flags);
+    if (is_f64_nan(b)) {
+        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return FPA_DEFAULT_NAN_64;
+    }
+    if (is_f64_zero(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return b;
+    }
+    if ((b & UINT64_C(0x8000000000000000)) != 0ULL) {
+        *op_flags |= FPA_FLAG_INV;
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return FPA_DEFAULT_NAN_64;
+    }
+    if (is_f64_inf(b)) {
+        *unit_stat = FPA_STAT_NORM_EXACT_64;
+        return b;
+    }
+
+    int32_t e = (int32_t)((b >> 52) & 0x7FFULL) - 1023;
+    uint32_t odd = (uint32_t)(e & 1);
+    int32_t out_e = (e >= 0) ? (e / 2) : ((e - 1) / 2);
+    int32_t out_biased = out_e + 1023;
+
+    uint64_t m_odd = ((UINT64_C(1) << 52) | (b & UINT64_C(0x000FFFFFFFFFFFFF))) << odd;
+
+    uint64_t q = 0ULL;
+    uint64_t rem = 0ULL;
+    for (int k = 53; k >= 0; k--) {
+        uint64_t two_bits = (k >= 27) ? ((m_odd >> (unsigned)(2 * (k - 27))) & 3ULL) : 0ULL;
+        rem = (rem << 2) | two_bits;
+        uint64_t trial = (q << 2) | 1ULL;
+        if (rem >= trial) {
+            rem -= trial;
+            q = (q << 1) | 1ULL;
+        } else {
+            q <<= 1;
+        }
+    }
+
+    uint64_t sig = (q << 2) | ((rem != 0ULL) ? 1ULL : 0ULL);
+    return fpa_pack_f64(0U, out_biased, sig, rm, false, op_flags, unit_stat);
+}
+
+static int fpa_f64_cmp(uint64_t a, uint64_t b) {
+    if (is_f64_zero(a) && is_f64_zero(b)) {
+        return 0;
+    }
+    uint32_t sa = (uint32_t)(a >> 63);
+    uint32_t sb = (uint32_t)(b >> 63);
+    if (sa != sb) {
+        return (sa != 0U) ? -1 : 1;
+    }
+    if (a == b) {
+        return 0;
+    }
+    uint64_t ma = a & UINT64_C(0x7FFFFFFFFFFFFFFF);
+    uint64_t mb = b & UINT64_C(0x7FFFFFFFFFFFFFFF);
+    if (sa == 0U) {
+        return (ma < mb) ? -1 : 1;
+    }
+    return (ma < mb) ? 1 : -1;
+}
+
+/* -------------------------------------------------------------------------- *
+ * Soft-Float Conversions                                                     *
+ * -------------------------------------------------------------------------- */
+
+static uint32_t fpa_float_to_i32(uint32_t sign, int32_t e, uint64_t m, int frac_bits,
+                                 uint32_t eff_rm, uint8_t *op_flags, uint8_t *unit_stat) {
+    if (e >= 32) {
+        *op_flags |= FPA_FLAG_IOVF;
+        *unit_stat = FPA_STAT_INT_OVF;
+        return sign ? UINT32_C(0x80000000) : UINT32_C(0x7FFFFFFF);
+    }
+
+    uint64_t imag = 0ULL;
+    uint32_t guard = 0U;
+    uint32_t sticky = 0U;
+
+    if (e >= frac_bits) {
+        imag = m << (unsigned)(e - frac_bits);
+    } else if (e >= 0) {
+        unsigned shift = (unsigned)(frac_bits - e);
+        imag = m >> shift;
+        guard = (uint32_t)((m >> (shift - 1U)) & 1ULL);
+        sticky = ((m & ((UINT64_C(1) << (shift - 1U)) - 1ULL)) != 0ULL) ? 1U : 0U;
+    } else if (e == -1) {
+        imag = 0ULL;
+        guard = 1U;
+        sticky = ((m & ((UINT64_C(1) << (unsigned)frac_bits) - 1ULL)) != 0ULL) ? 1U : 0U;
+    } else {
+        imag = 0ULL;
+        guard = 0U;
+        sticky = 1U;
+    }
+
+    bool inexact = (guard != 0U) || (sticky != 0U);
+    if (fpa_should_round_up(sign, eff_rm, (uint32_t)(imag & 1ULL), guard, sticky)) {
+        imag += 1ULL;
+    }
+
+    if ((sign == 0U && imag > UINT64_C(0x7FFFFFFF)) ||
+        (sign != 0U && imag > UINT64_C(0x80000000))) {
+        *op_flags |= FPA_FLAG_IOVF;
+        *unit_stat = FPA_STAT_INT_OVF;
+        return sign ? UINT32_C(0x80000000) : UINT32_C(0x7FFFFFFF);
+    }
+
+    if (inexact) {
+        *op_flags |= FPA_FLAG_INX;
+    }
+    *unit_stat = inexact ? FPA_STAT_NORM_INEXACT_32 : FPA_STAT_NORM_EXACT_32;
+    return sign ? (uint32_t)(0ULL - imag) : (uint32_t)imag;
+}
+
+/* -------------------------------------------------------------------------- *
+ * Opcode Tables & Execution                                                  *
+ * -------------------------------------------------------------------------- */
 
 static bool fpa_is_valid_opcode(uint32_t opcode) {
     switch (opcode) {
@@ -217,6 +987,10 @@ static bool fpa_is_valid_opcode(uint32_t opcode) {
     default:
         return false;
     }
+}
+
+static bool fpa_is_int_input_opcode(uint32_t opcode) {
+    return (opcode == 0374U) || (opcode == 0430U) || (opcode == 0434U);
 }
 
 static bool fpa_is_compare_read_reg(uint32_t reg) {
@@ -236,9 +1010,8 @@ static bool fpa_is_compare_read_reg(uint32_t reg) {
 }
 
 static void fpa_exec_op(IvoryFpaState *fpa, uint32_t opcode) {
-    int saved_round = fegetround();
-    (void)fesetround(sr0_to_fenv_round(fpa->status_regs[0]));
-    feclearexcept(FE_ALL_EXCEPT);
+    uint32_t rm = ((uint32_t)fpa->status_regs[0] >> 1) & 0x03U;
+    bool unf_trap_en = (fpa->status_regs[2] & FPA_FLAG_UNF) != 0U;
 
     uint8_t op_flags = 0U;
     uint8_t unit_stat = FPA_STAT_NORM_EXACT_32;
@@ -252,170 +1025,89 @@ static void fpa_exec_op(IvoryFpaState *fpa, uint32_t opcode) {
     case 0010U: /* SINGLE-MULTIPLY */
     case 0014U: /* SINGLE-QUOTIENT */
     case 0044U: /* SINGLE-RATIONAL-QUOTIENT */ {
-        if (opcode == 0010U) {
-            unit = FPA_UNIT_MUL;
-        } else if (opcode == 0014U || opcode == 0044U) {
-            unit = FPA_UNIT_DIV;
-        } else {
+        uint32_t a = fpa->r0_hi;
+        uint32_t b = fpa->r1_hi;
+        uint32_t ru = 0U;
+        if (opcode == 0000U) {
             unit = FPA_UNIT_ADD;
-        }
-        uint32_t au = fpa->r0_hi;
-        uint32_t bu = fpa->r1_hi;
-        if (is_f32_nan(au) || is_f32_nan(bu)) {
-            op_flags |= FPA_FLAG_NAN;
-        }
-        if (is_f32_subnormal(au) || is_f32_subnormal(bu)) {
-            op_flags |= FPA_FLAG_DNRM;
-        }
-        volatile float va = u32_to_f32(au);
-        volatile float vb = u32_to_f32(bu);
-        volatile float vr = 0.0f;
-        switch (opcode) {
-        case 0000U: vr = va + vb; break;
-        case 0004U: vr = va - vb; break;
-        case 0010U: vr = va * vb; break;
-        case 0014U:
-        case 0044U: vr = va / vb; break;
-        default:    break;
-        }
-        op_flags |= fenv_to_fpa_flags(fetestexcept(FE_ALL_EXCEPT));
-        uint32_t ru = f32_to_u32(vr);
-        if (is_f32_subnormal(ru)) {
-            op_flags |= FPA_FLAG_UNF;
-        }
-        if ((op_flags & FPA_FLAG_OVF) != 0U) {
-            unit_stat = FPA_STAT_OVF_32;
-        } else if ((op_flags & FPA_FLAG_UNF) != 0U &&
-                   (fpa->status_regs[2] & FPA_FLAG_UNF) != 0U &&
-                   (op_flags & FPA_FLAG_DNRM) == 0U) {
-            double da = (double)va;
-            double db = (double)vb;
-            double dr = 0.0;
-            switch (opcode) {
-            case 0000U: dr = da + db; break;
-            case 0004U: dr = da - db; break;
-            case 0010U: dr = da * db; break;
-            case 0014U:
-            case 0044U: dr = da / db; break;
-            default:    break;
-            }
-            if (dr != 0.0 && isfinite(dr)) {
-                bool inx_wrap = false;
-                ru = wrap_f32_from_double(dr, &inx_wrap);
-                unit_stat = (((op_flags & FPA_FLAG_INX) != 0U) || inx_wrap)
-                                ? FPA_STAT_UNORM_INEXACT_32
-                                : FPA_STAT_UNORM_EXACT_32;
-            } else {
-                unit_stat = ((op_flags & FPA_FLAG_INX) != 0U)
-                                ? FPA_STAT_NORM_INEXACT_32
-                                : FPA_STAT_NORM_EXACT_32;
-            }
+            ru = fpa_f32_add_sub(a, b, false, rm, unf_trap_en, &op_flags, &unit_stat);
+        } else if (opcode == 0004U) {
+            unit = FPA_UNIT_ADD;
+            ru = fpa_f32_add_sub(a, b, true, rm, unf_trap_en, &op_flags, &unit_stat);
+        } else if (opcode == 0010U) {
+            unit = FPA_UNIT_MUL;
+            ru = fpa_f32_mul(a, b, rm, unf_trap_en, &op_flags, &unit_stat);
         } else {
-            unit_stat = ((op_flags & FPA_FLAG_INX) != 0U)
-                            ? FPA_STAT_NORM_INEXACT_32
-                            : FPA_STAT_NORM_EXACT_32;
+            unit = FPA_UNIT_DIV;
+            ru = fpa_f32_div(a, b, rm, unf_trap_en, &op_flags, &unit_stat);
         }
-        fpa->res_hi = ru;
-        fpa->r0_hi = ru;
+        fpa_pack_r0_f32(fpa, ru);
         break;
     }
 
-    /* Single-precision unary arithmetic (arg in r1_hi) */
+    /* Single-precision sign-bit ops (pure logical: no exceptions, NaN preserved) */
     case 0060U: /* SINGLE-UNARY-MINUS */
     case 0554U: /* SINGLE-ABS */ {
         unit = (opcode == 0060U) ? FPA_UNIT_ADD : FPA_UNIT_MUL;
         uint32_t bu = fpa->r1_hi;
-        if (is_f32_nan(bu)) {
-            op_flags |= FPA_FLAG_NAN;
-        }
-        if (is_f32_subnormal(bu)) {
-            op_flags |= FPA_FLAG_DNRM;
-        }
         uint32_t ru = (opcode == 0060U)
                           ? (bu ^ UINT32_C(0x80000000))
                           : (bu & UINT32_C(0x7FFFFFFF));
         unit_stat = FPA_STAT_NORM_EXACT_32;
-        fpa->res_hi = ru;
-        fpa->r0_hi = ru;
+        fpa_pack_r0_f32(fpa, ru);
         break;
     }
 
     case 0510U: /* SINGLE-SQRT */ {
         unit = FPA_UNIT_DIV;
-        uint32_t bu = fpa->r1_hi;
-        if (is_f32_nan(bu)) {
-            op_flags |= FPA_FLAG_NAN;
-        }
-        if (is_f32_subnormal(bu)) {
-            op_flags |= FPA_FLAG_DNRM;
-        }
-        volatile float vb = u32_to_f32(bu);
-        volatile float vr = sqrtf(vb);
-        op_flags |= fenv_to_fpa_flags(fetestexcept(FE_ALL_EXCEPT));
-        if (!isnan(vb) && vb < 0.0f) {
-            op_flags |= FPA_FLAG_INV;
-        }
-        uint32_t ru = f32_to_u32(vr);
-        unit_stat = ((op_flags & FPA_FLAG_INX) != 0U)
-                        ? FPA_STAT_NORM_INEXACT_32
-                        : FPA_STAT_NORM_EXACT_32;
-        fpa->res_hi = ru;
-        fpa->r0_hi = ru;
+        uint32_t ru = fpa_f32_sqrt(fpa->r1_hi, rm, &op_flags, &unit_stat);
+        fpa_pack_r0_f32(fpa, ru);
         break;
     }
 
-    /* Single-precision comparisons */
+    /* Single-precision binary comparisons */
     case 0100U: case 0120U: /* SINGLE-EQUAL-NUMBER */
     case 0104U: case 0124U: /* SINGLE-LESSP */
     case 0110U: case 0130U: /* SINGLE-GREATERP */ {
         unit = FPA_UNIT_MUL;
         is_compare = true;
-        uint32_t au = fpa->r0_hi;
-        uint32_t bu = fpa->r1_hi;
-        bool has_nan = is_f32_nan(au) || is_f32_nan(bu);
-        if (has_nan) {
-            op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        uint32_t au = fpa_flush_dnrm_f32(fpa->r0_hi, &op_flags);
+        uint32_t bu = fpa_flush_dnrm_f32(fpa->r1_hi, &op_flags);
+        bool is_eq = (opcode == 0100U || opcode == 0120U);
+        if (is_f32_nan(au) || is_f32_nan(bu)) {
+            op_flags |= is_eq ? FPA_FLAG_NAN : (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
             fpa->last_cond = 0U;
         } else {
-            if (is_f32_subnormal(au) || is_f32_subnormal(bu)) {
-                op_flags |= FPA_FLAG_DNRM;
-            }
-            float fa = u32_to_f32(au);
-            float fb = u32_to_f32(bu);
-            bool c = false;
-            if (opcode == 0100U || opcode == 0120U) {
-                c = (fa == fb);
-            } else if (opcode == 0104U || opcode == 0124U) {
-                c = (fa < fb);
-            } else {
-                c = (fa > fb);
-            }
+            int cmp = fpa_f32_cmp(au, bu);
+            bool c = is_eq ? (cmp == 0)
+                   : (opcode == 0104U || opcode == 0124U) ? (cmp < 0)
+                                                          : (cmp > 0);
             fpa->last_cond = c ? 1U : 0U;
         }
-        unit_stat = FPA_STAT_NORM_EXACT_32;
         break;
     }
 
+    /* Single-precision unary comparisons */
     case 0160U: /* SINGLE-ZEROP */
     case 0164U: /* SINGLE-MINUSP */
     case 0170U: /* SINGLE-PLUSP */ {
         unit = FPA_UNIT_MUL;
         is_compare = true;
-        uint32_t bu = fpa->r1_hi;
+        uint32_t bu = fpa_flush_dnrm_f32(fpa->r1_hi, &op_flags);
         if (is_f32_nan(bu)) {
-            op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+            op_flags |= (opcode == 0160U) ? FPA_FLAG_NAN : (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
             fpa->last_cond = 0U;
         } else {
-            if (is_f32_subnormal(bu)) {
-                op_flags |= FPA_FLAG_DNRM;
+            bool c = false;
+            if (opcode == 0160U) {
+                c = is_f32_zero(bu);
+            } else if (opcode == 0164U) {
+                c = !is_f32_zero(bu) && ((bu & UINT32_C(0x80000000)) != 0U);
+            } else {
+                c = !is_f32_zero(bu) && ((bu & UINT32_C(0x80000000)) == 0U);
             }
-            float fb = u32_to_f32(bu);
-            bool c = (opcode == 0160U) ? (fb == 0.0f)
-                   : (opcode == 0164U) ? (fb < 0.0f)
-                                       : (fb > 0.0f);
             fpa->last_cond = c ? 1U : 0U;
         }
-        unit_stat = FPA_STAT_NORM_EXACT_32;
         break;
     }
 
@@ -425,187 +1117,98 @@ static void fpa_exec_op(IvoryFpaState *fpa, uint32_t opcode) {
     case 0210U: /* DOUBLE-MULTIPLY */
     case 0214U: /* DOUBLE-QUOTIENT */
     case 0244U: /* DOUBLE-RATIONAL-QUOTIENT */ {
-        if (opcode == 0210U) {
-            unit = FPA_UNIT_MUL;
-        } else if (opcode == 0214U || opcode == 0244U) {
-            unit = FPA_UNIT_DIV;
-        } else {
+        uint64_t a = fpa_r0_u64(fpa);
+        uint64_t b = fpa_r1_u64(fpa);
+        uint64_t ru = 0ULL;
+        if (opcode == 0200U) {
             unit = FPA_UNIT_ADD;
-        }
-        if (is_f64_nan(fpa->r0_hi, fpa->r0_lo) || is_f64_nan(fpa->r1_hi, fpa->r1_lo)) {
-            op_flags |= FPA_FLAG_NAN;
-        }
-        if (is_f64_subnormal(fpa->r0_hi, fpa->r0_lo) || is_f64_subnormal(fpa->r1_hi, fpa->r1_lo)) {
-            op_flags |= FPA_FLAG_DNRM;
-        }
-        volatile double va = u64_to_f64(fpa->r0_hi, fpa->r0_lo);
-        volatile double vb = u64_to_f64(fpa->r1_hi, fpa->r1_lo);
-        volatile double vr = 0.0;
-        switch (opcode) {
-        case 0200U: vr = va + vb; break;
-        case 0204U: vr = va - vb; break;
-        case 0210U: vr = va * vb; break;
-        case 0214U:
-        case 0244U: vr = va / vb; break;
-        default:    break;
-        }
-        op_flags |= fenv_to_fpa_flags(fetestexcept(FE_ALL_EXCEPT));
-        uint32_t rhi = 0U, rlo = 0U;
-        f64_to_u64(vr, &rhi, &rlo);
-        if (is_f64_subnormal(rhi, rlo)) {
-            op_flags |= FPA_FLAG_UNF;
-        }
-        if ((op_flags & FPA_FLAG_OVF) != 0U) {
-            unit_stat = FPA_STAT_OVF_64;
-        } else if ((op_flags & FPA_FLAG_UNF) != 0U &&
-                   (fpa->status_regs[2] & FPA_FLAG_UNF) != 0U &&
-                   (op_flags & FPA_FLAG_DNRM) == 0U) {
-#if LDBL_MAX_EXP > DBL_MAX_EXP
-            long double lda = (long double)va;
-            long double ldb = (long double)vb;
-            long double ldr = 0.0L;
-            switch (opcode) {
-            case 0200U: ldr = lda + ldb; break;
-            case 0204U: ldr = lda - ldb; break;
-            case 0210U: ldr = lda * ldb; break;
-            case 0214U:
-            case 0244U: ldr = lda / ldb; break;
-            default:    break;
-            }
-            if (ldr != 0.0L && isfinite(ldr)) {
-                bool inx_wrap = false;
-                wrap_f64_from_ldouble(ldr, &rhi, &rlo, &inx_wrap);
-                unit_stat = (((op_flags & FPA_FLAG_INX) != 0U) || inx_wrap)
-                                ? FPA_STAT_UNORM_INEXACT_64
-                                : FPA_STAT_UNORM_EXACT_64;
-            } else {
-                unit_stat = ((op_flags & FPA_FLAG_INX) != 0U)
-                                ? FPA_STAT_NORM_INEXACT_64
-                                : FPA_STAT_NORM_EXACT_64;
-            }
-#else
-            op_flags |= FPA_FLAG_DNRM;
-            unit_stat = ((op_flags & FPA_FLAG_INX) != 0U)
-                            ? FPA_STAT_NORM_INEXACT_64
-                            : FPA_STAT_NORM_EXACT_64;
-#endif
+            ru = fpa_f64_add_sub(a, b, false, rm, unf_trap_en, &op_flags, &unit_stat);
+        } else if (opcode == 0204U) {
+            unit = FPA_UNIT_ADD;
+            ru = fpa_f64_add_sub(a, b, true, rm, unf_trap_en, &op_flags, &unit_stat);
+        } else if (opcode == 0210U) {
+            unit = FPA_UNIT_MUL;
+            ru = fpa_f64_mul(a, b, rm, unf_trap_en, &op_flags, &unit_stat);
         } else {
-            unit_stat = ((op_flags & FPA_FLAG_INX) != 0U)
-                            ? FPA_STAT_NORM_INEXACT_64
-                            : FPA_STAT_NORM_EXACT_64;
+            unit = FPA_UNIT_DIV;
+            ru = fpa_f64_div(a, b, rm, unf_trap_en, &op_flags, &unit_stat);
         }
-        fpa->res_hi = rhi;
-        fpa->res_lo = rlo;
-        fpa->r0_hi = rhi;
-        fpa->r0_lo = rlo;
+        fpa_pack_r0_f64(fpa, ru);
         break;
     }
 
-    /* Double-precision unary arithmetic (arg in r1_hi, r1_lo) */
+    /* Double-precision sign-bit ops (pure logical: no exceptions, NaN preserved) */
     case 0260U: /* DOUBLE-UNARY-MINUS */
     case 0544U: /* DOUBLE-ABS */ {
         unit = FPA_UNIT_MUL;
-        if (is_f64_nan(fpa->r1_hi, fpa->r1_lo)) {
-            op_flags |= FPA_FLAG_NAN;
-        }
-        if (is_f64_subnormal(fpa->r1_hi, fpa->r1_lo)) {
-            op_flags |= FPA_FLAG_DNRM;
-        }
-        uint32_t rhi = (opcode == 0260U)
-                           ? (fpa->r1_hi ^ UINT32_C(0x80000000))
-                           : (fpa->r1_hi & UINT32_C(0x7FFFFFFF));
-        uint32_t rlo = fpa->r1_lo;
+        uint64_t bu = fpa_r1_u64(fpa);
+        uint64_t ru = (opcode == 0260U)
+                          ? (bu ^ UINT64_C(0x8000000000000000))
+                          : (bu & UINT64_C(0x7FFFFFFFFFFFFFFF));
         unit_stat = FPA_STAT_NORM_EXACT_64;
-        fpa->res_hi = rhi;
-        fpa->res_lo = rlo;
-        fpa->r0_hi = rhi;
-        fpa->r0_lo = rlo;
+        fpa_pack_r0_f64(fpa, ru);
         break;
     }
 
     case 0500U: /* DOUBLE-SQRT */ {
         unit = FPA_UNIT_DIV;
-        if (is_f64_nan(fpa->r1_hi, fpa->r1_lo)) {
-            op_flags |= FPA_FLAG_NAN;
-        }
-        if (is_f64_subnormal(fpa->r1_hi, fpa->r1_lo)) {
-            op_flags |= FPA_FLAG_DNRM;
-        }
-        volatile double vb = u64_to_f64(fpa->r1_hi, fpa->r1_lo);
-        volatile double vr = sqrt(vb);
-        op_flags |= fenv_to_fpa_flags(fetestexcept(FE_ALL_EXCEPT));
-        if (!isnan(vb) && vb < 0.0) {
-            op_flags |= FPA_FLAG_INV;
-        }
-        uint32_t rhi = 0U, rlo = 0U;
-        f64_to_u64(vr, &rhi, &rlo);
-        unit_stat = ((op_flags & FPA_FLAG_INX) != 0U)
-                        ? FPA_STAT_NORM_INEXACT_64
-                        : FPA_STAT_NORM_EXACT_64;
-        fpa->res_hi = rhi;
-        fpa->res_lo = rlo;
-        fpa->r0_hi = rhi;
-        fpa->r0_lo = rlo;
+        uint64_t ru = fpa_f64_sqrt(fpa_r1_u64(fpa), rm, &op_flags, &unit_stat);
+        fpa_pack_r0_f64(fpa, ru);
         break;
     }
 
-    /* Double-precision comparisons */
+    /* Double-precision binary comparisons */
     case 0300U: case 0320U: /* DOUBLE-EQUAL-NUMBER */
     case 0304U: case 0324U: /* DOUBLE-LESSP */
     case 0310U: case 0330U: /* DOUBLE-GREATERP */ {
         unit = FPA_UNIT_MUL;
         is_compare = true;
-        bool has_nan = is_f64_nan(fpa->r0_hi, fpa->r0_lo) || is_f64_nan(fpa->r1_hi, fpa->r1_lo);
-        if (has_nan) {
-            op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        uint64_t au = fpa_flush_dnrm_f64(fpa_r0_u64(fpa), &op_flags);
+        uint64_t bu = fpa_flush_dnrm_f64(fpa_r1_u64(fpa), &op_flags);
+        bool is_eq = (opcode == 0300U || opcode == 0320U);
+        if (is_f64_nan(au) || is_f64_nan(bu)) {
+            op_flags |= is_eq ? FPA_FLAG_NAN : (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
             fpa->last_cond = 0U;
         } else {
-            if (is_f64_subnormal(fpa->r0_hi, fpa->r0_lo) ||
-                is_f64_subnormal(fpa->r1_hi, fpa->r1_lo)) {
-                op_flags |= FPA_FLAG_DNRM;
-            }
-            double da = u64_to_f64(fpa->r0_hi, fpa->r0_lo);
-            double db = u64_to_f64(fpa->r1_hi, fpa->r1_lo);
-            bool c = false;
-            if (opcode == 0300U || opcode == 0320U) {
-                c = (da == db);
-            } else if (opcode == 0304U || opcode == 0324U) {
-                c = (da < db);
-            } else {
-                c = (da > db);
-            }
+            int cmp = fpa_f64_cmp(au, bu);
+            bool c = is_eq ? (cmp == 0)
+                   : (opcode == 0304U || opcode == 0324U) ? (cmp < 0)
+                                                          : (cmp > 0);
             fpa->last_cond = c ? 1U : 0U;
         }
-        unit_stat = FPA_STAT_NORM_EXACT_64;
         break;
     }
 
+    /* Double-precision unary comparisons */
     case 0360U: /* DOUBLE-ZEROP */
     case 0364U: /* DOUBLE-MINUSP */
     case 0370U: /* DOUBLE-PLUSP */ {
         unit = FPA_UNIT_MUL;
         is_compare = true;
-        if (is_f64_nan(fpa->r1_hi, fpa->r1_lo)) {
-            op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        uint64_t bu = fpa_flush_dnrm_f64(fpa_r1_u64(fpa), &op_flags);
+        if (is_f64_nan(bu)) {
+            op_flags |= (opcode == 0360U) ? FPA_FLAG_NAN : (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
             fpa->last_cond = 0U;
         } else {
-            if (is_f64_subnormal(fpa->r1_hi, fpa->r1_lo)) {
-                op_flags |= FPA_FLAG_DNRM;
+            bool c = false;
+            if (opcode == 0360U) {
+                c = is_f64_zero(bu);
+            } else if (opcode == 0364U) {
+                c = !is_f64_zero(bu) && ((bu & UINT64_C(0x8000000000000000)) != 0ULL);
+            } else {
+                c = !is_f64_zero(bu) && ((bu & UINT64_C(0x8000000000000000)) == 0ULL);
             }
-            double db = u64_to_f64(fpa->r1_hi, fpa->r1_lo);
-            bool c = (opcode == 0360U) ? (db == 0.0)
-                   : (opcode == 0364U) ? (db < 0.0)
-                                       : (db > 0.0);
             fpa->last_cond = c ? 1U : 0U;
         }
-        unit_stat = FPA_STAT_NORM_EXACT_64;
         break;
     }
 
-    /* Integer multiply */
+    /* Integer multiply (32-bit integers packed in R0<52:21> and R1<52:21>) */
     case 0374U: /* FIXNUM-MULTIPLY */ {
         unit = FPA_UNIT_MUL;
-        int64_t p = (int64_t)(int32_t)fpa->r0_hi * (int64_t)(int32_t)fpa->r1_hi;
+        int32_t a = (int32_t)fpa_unpack_int(fpa->r0_hi, fpa->r0_lo);
+        int32_t b = (int32_t)fpa_unpack_int(fpa->r1_hi, fpa->r1_lo);
+        int64_t p = (int64_t)a * (int64_t)b;
         uint32_t ru = (uint32_t)(uint64_t)p;
         if (p < (int64_t)INT32_MIN || p > (int64_t)INT32_MAX) {
             op_flags |= FPA_FLAG_IOVF;
@@ -613,12 +1216,11 @@ static void fpa_exec_op(IvoryFpaState *fpa, uint32_t opcode) {
         } else {
             unit_stat = FPA_STAT_NORM_EXACT_32;
         }
-        fpa->res_hi = ru;
-        fpa->r0_hi = ru;
+        fpa_pack_r0_int(fpa, ru);
         break;
     }
 
-    /* Conversions: Float -> Fixnum */
+    /* Conversions: Float -> Fixnum (result packed in R0<52:21>) */
     case 0400U: /* CONVERT-DOUBLE-TO-FIXNUM-ROUNDING */
     case 0404U: /* CONVERT-DOUBLE-TO-FIXNUM-TRUNCATING */
     case 0410U: /* CONVERT-SINGLE-TO-FIXNUM-ROUNDING */
@@ -626,132 +1228,148 @@ static void fpa_exec_op(IvoryFpaState *fpa, uint32_t opcode) {
         unit = FPA_UNIT_ADD;
         bool is_dbl = (opcode == 0400U || opcode == 0404U);
         bool is_trunc = (opcode == 0404U || opcode == 0414U);
-        bool in_nan = is_dbl ? is_f64_nan(fpa->r1_hi, fpa->r1_lo) : is_f32_nan(fpa->r1_hi);
-        bool in_inf = is_dbl ? is_f64_inf(fpa->r1_hi, fpa->r1_lo) : is_f32_inf(fpa->r1_hi);
-        bool in_dnrm = is_dbl ? is_f64_subnormal(fpa->r1_hi, fpa->r1_lo)
-                              : is_f32_subnormal(fpa->r1_hi);
+        uint32_t eff_rm = is_trunc ? FPA_RM_ZERO : rm;
         uint32_t ru = 0U;
-        if (in_nan) {
-            op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
-            unit_stat = FPA_STAT_INT_OVF;
-        } else if (in_inf) {
-            op_flags |= FPA_FLAG_IOVF;
-            unit_stat = FPA_STAT_INT_OVF;
-            ru = ((fpa->r1_hi & UINT32_C(0x80000000)) != 0U)
-                     ? UINT32_C(0x80000000)
-                     : UINT32_C(0x7FFFFFFF);
-        } else {
-            if (in_dnrm) {
-                op_flags |= FPA_FLAG_DNRM;
-            }
-            double val = is_dbl ? u64_to_f64(fpa->r1_hi, fpa->r1_lo)
-                                : (double)u32_to_f32(fpa->r1_hi);
-            volatile double rounded = is_trunc ? trunc(val) : rint(val);
-            if (rounded != val) {
-                op_flags |= FPA_FLAG_INX;
-            }
-            if (rounded < -2147483648.0 || rounded > 2147483647.0) {
+
+        if (is_dbl) {
+            uint64_t bu = fpa_flush_dnrm_f64(fpa_r1_u64(fpa), &op_flags);
+            uint32_t sign = (uint32_t)(bu >> 63);
+            if (is_f64_nan(bu)) {
+                op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_IOVF);
+                unit_stat = FPA_STAT_INT_OVF;
+                ru = sign ? UINT32_C(0x80000000) : UINT32_C(0x7FFFFFFF);
+            } else if (is_f64_inf(bu)) {
                 op_flags |= FPA_FLAG_IOVF;
                 unit_stat = FPA_STAT_INT_OVF;
-                ru = (rounded < 0.0) ? UINT32_C(0x80000000) : UINT32_C(0x7FFFFFFF);
+                ru = sign ? UINT32_C(0x80000000) : UINT32_C(0x7FFFFFFF);
+            } else if (is_f64_zero(bu)) {
+                unit_stat = FPA_STAT_NORM_EXACT_32;
+                ru = 0U;
             } else {
-                int32_t iv = (int32_t)(int64_t)rounded;
-                ru = (uint32_t)iv;
-                unit_stat = ((op_flags & FPA_FLAG_INX) != 0U)
-                                ? FPA_STAT_NORM_INEXACT_32
-                                : FPA_STAT_NORM_EXACT_32;
+                int32_t e = (int32_t)((bu >> 52) & 0x7FFULL) - 1023;
+                uint64_t m = (UINT64_C(1) << 52) | (bu & UINT64_C(0x000FFFFFFFFFFFFF));
+                ru = fpa_float_to_i32(sign, e, m, 52, eff_rm, &op_flags, &unit_stat);
+            }
+        } else {
+            uint32_t bu = fpa_flush_dnrm_f32(fpa->r1_hi, &op_flags);
+            uint32_t sign = bu >> 31;
+            if (is_f32_nan(bu)) {
+                op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_IOVF);
+                unit_stat = FPA_STAT_INT_OVF;
+                ru = sign ? UINT32_C(0x80000000) : UINT32_C(0x7FFFFFFF);
+            } else if (is_f32_inf(bu)) {
+                op_flags |= FPA_FLAG_IOVF;
+                unit_stat = FPA_STAT_INT_OVF;
+                ru = sign ? UINT32_C(0x80000000) : UINT32_C(0x7FFFFFFF);
+            } else if (is_f32_zero(bu)) {
+                unit_stat = FPA_STAT_NORM_EXACT_32;
+                ru = 0U;
+            } else {
+                int32_t e = (int32_t)((bu >> 23) & 0xFFU) - 127;
+                uint64_t m = (UINT64_C(1) << 23) | (uint64_t)(bu & UINT32_C(0x007FFFFF));
+                ru = fpa_float_to_i32(sign, e, m, 23, eff_rm, &op_flags, &unit_stat);
             }
         }
-        fpa->res_hi = ru;
-        fpa->r0_hi = ru;
+        fpa_pack_r0_int(fpa, ru);
         break;
     }
 
-    /* Conversions: Fixnum -> Float */
+    /* Conversions: Fixnum -> Float (input unpacked from R1<52:21>) */
     case 0430U: /* CONVERT-FIXNUM-TO-DOUBLE-ROUNDING */ {
         unit = FPA_UNIT_ADD;
-        volatile double vd = (double)(int32_t)fpa->r1_hi;
-        uint32_t rhi = 0U, rlo = 0U;
-        f64_to_u64(vd, &rhi, &rlo);
+        int32_t iv = (int32_t)fpa_unpack_int(fpa->r1_hi, fpa->r1_lo);
+        uint64_t ru = 0ULL;
+        if (iv != 0) {
+            uint32_t sign = (iv < 0) ? 1U : 0U;
+            uint32_t mag = (iv < 0) ? (uint32_t)(0U - (uint32_t)iv) : (uint32_t)iv;
+            int msb = 31 - fpa_clz32(mag);
+            uint64_t shifted = ((uint64_t)mag) << (unsigned)(52 - msb);
+            ru = ((uint64_t)sign << 63) |
+                 ((uint64_t)(uint32_t)(1023 + msb) << 52) |
+                 (shifted & UINT64_C(0x000FFFFFFFFFFFFF));
+        }
         unit_stat = FPA_STAT_NORM_EXACT_64;
-        fpa->res_hi = rhi;
-        fpa->res_lo = rlo;
-        fpa->r0_hi = rhi;
-        fpa->r0_lo = rlo;
+        fpa_pack_r0_f64(fpa, ru);
         break;
     }
 
     case 0434U: /* CONVERT-FIXNUM-TO-SINGLE-TRUNCATING */ {
         unit = FPA_UNIT_ADD;
-        (void)fesetround(FE_TOWARDZERO);
-        feclearexcept(FE_ALL_EXCEPT);
-        volatile int32_t iv = (int32_t)fpa->r1_hi;
-        volatile float vr = (float)iv;
-        op_flags |= fenv_to_fpa_flags(fetestexcept(FE_ALL_EXCEPT));
-        uint32_t ru = f32_to_u32(vr);
-        unit_stat = ((op_flags & FPA_FLAG_INX) != 0U)
-                        ? FPA_STAT_NORM_INEXACT_32
-                        : FPA_STAT_NORM_EXACT_32;
-        fpa->res_hi = ru;
-        fpa->r0_hi = ru;
+        int32_t iv = (int32_t)fpa_unpack_int(fpa->r1_hi, fpa->r1_lo);
+        uint32_t ru = 0U;
+        if (iv == 0) {
+            unit_stat = FPA_STAT_NORM_EXACT_32;
+        } else {
+            uint32_t sign = (iv < 0) ? 1U : 0U;
+            uint32_t mag = (iv < 0) ? (uint32_t)(0U - (uint32_t)iv) : (uint32_t)iv;
+            int msb = 31 - fpa_clz32(mag);
+            int32_t biased = 127 + msb;
+            uint32_t sig = 0U;
+            if (msb <= 26) {
+                sig = mag << (unsigned)(26 - msb);
+            } else {
+                unsigned sh = (unsigned)(msb - 26);
+                uint32_t lost = mag & ((UINT32_C(1) << sh) - 1U);
+                sig = (mag >> sh) | ((lost != 0U) ? 1U : 0U);
+            }
+            ru = fpa_pack_f32(sign, biased, sig, FPA_RM_ZERO, false, false,
+                              &op_flags, &unit_stat);
+        }
+        fpa_pack_r0_f32(fpa, ru);
         break;
     }
 
     /* Conversions: Double <-> Single */
     case 0440U: /* CONVERT-DOUBLE-TO-SINGLE-ROUNDING */ {
         unit = FPA_UNIT_ADD;
-        if (is_f64_nan(fpa->r1_hi, fpa->r1_lo)) {
-            op_flags |= FPA_FLAG_NAN;
-        }
-        if (is_f64_subnormal(fpa->r1_hi, fpa->r1_lo)) {
-            op_flags |= FPA_FLAG_DNRM;
-        }
-        volatile double vd = u64_to_f64(fpa->r1_hi, fpa->r1_lo);
-        volatile float vr = (float)vd;
-        op_flags |= fenv_to_fpa_flags(fetestexcept(FE_ALL_EXCEPT));
-        uint32_t ru = f32_to_u32(vr);
-        if (is_f32_subnormal(ru)) {
-            op_flags |= FPA_FLAG_UNF;
-        }
-        if ((op_flags & FPA_FLAG_OVF) != 0U) {
-            unit_stat = FPA_STAT_OVF_64_TO_32;
-        } else if ((op_flags & FPA_FLAG_UNF) != 0U &&
-                   (fpa->status_regs[2] & FPA_FLAG_UNF) != 0U &&
-                   (op_flags & FPA_FLAG_DNRM) == 0U &&
-                   vd != 0.0 && isfinite(vd)) {
-            bool inx_wrap = false;
-            ru = wrap_f32_from_double(vd, &inx_wrap);
-            unit_stat = (((op_flags & FPA_FLAG_INX) != 0U) || inx_wrap)
-                            ? FPA_STAT_UNORM_INEXACT_32
-                            : FPA_STAT_UNORM_EXACT_32;
+        uint64_t bu = fpa_flush_dnrm_f64(fpa_r1_u64(fpa), &op_flags);
+        uint32_t sign = (uint32_t)(bu >> 63);
+        uint32_t ru = 0U;
+        if (is_f64_nan(bu)) {
+            op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+            unit_stat = FPA_STAT_NORM_EXACT_32;
+            ru = FPA_DEFAULT_NAN_32;
+        } else if (is_f64_inf(bu)) {
+            unit_stat = FPA_STAT_NORM_EXACT_32;
+            ru = (sign << 31) | UINT32_C(0x7F800000);
+        } else if (is_f64_zero(bu)) {
+            unit_stat = FPA_STAT_NORM_EXACT_32;
+            ru = sign << 31;
         } else {
-            unit_stat = ((op_flags & FPA_FLAG_INX) != 0U)
-                            ? FPA_STAT_NORM_INEXACT_32
-                            : FPA_STAT_NORM_EXACT_32;
+            int32_t d_exp = (int32_t)((bu >> 52) & 0x7FFULL);
+            int32_t s_biased = d_exp - 1023 + 127;
+            uint64_t m = (UINT64_C(1) << 52) | (bu & UINT64_C(0x000FFFFFFFFFFFFF));
+            uint64_t lost = m & ((UINT64_C(1) << 26) - 1ULL);
+            uint32_t sig = (uint32_t)((m >> 26) | ((lost != 0ULL) ? 1ULL : 0ULL));
+            ru = fpa_pack_f32(sign, s_biased, sig, rm, unf_trap_en, true,
+                              &op_flags, &unit_stat);
         }
-        fpa->res_hi = ru;
-        fpa->r0_hi = ru;
+        fpa_pack_r0_f32(fpa, ru);
         break;
     }
 
     case 0450U: /* CONVERT-SINGLE-TO-DOUBLE-ROUNDING */ {
         unit = FPA_UNIT_ADD;
-        if (is_f32_nan(fpa->r1_hi)) {
-            op_flags |= FPA_FLAG_NAN;
+        uint32_t bu = fpa_flush_dnrm_f32(fpa->r1_hi, &op_flags);
+        uint32_t sign = bu >> 31;
+        uint64_t ru = 0ULL;
+        if (is_f32_nan(bu)) {
+            op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+            ru = FPA_DEFAULT_NAN_64;
+        } else if (is_f32_inf(bu)) {
+            ru = ((uint64_t)sign << 63) | UINT64_C(0x7FF0000000000000);
+        } else if (is_f32_zero(bu)) {
+            ru = (uint64_t)sign << 63;
+        } else {
+            uint32_t s_exp = (bu >> 23) & 0xFFU;
+            uint32_t s_frac = bu & UINT32_C(0x007FFFFF);
+            uint32_t d_exp = s_exp + (1023U - 127U);
+            ru = ((uint64_t)sign << 63) |
+                 ((uint64_t)d_exp << 52) |
+                 ((uint64_t)s_frac << 29);
         }
-        if (is_f32_subnormal(fpa->r1_hi)) {
-            op_flags |= FPA_FLAG_DNRM;
-        }
-        volatile float vf = u32_to_f32(fpa->r1_hi);
-        volatile double vd = (double)vf;
-        op_flags |= fenv_to_fpa_flags(fetestexcept(FE_ALL_EXCEPT));
-        uint32_t rhi = 0U, rlo = 0U;
-        f64_to_u64(vd, &rhi, &rlo);
         unit_stat = FPA_STAT_NORM_EXACT_64;
-        fpa->res_hi = rhi;
-        fpa->res_lo = rlo;
-        fpa->r0_hi = rhi;
-        fpa->r0_lo = rlo;
+        fpa_pack_r0_f64(fpa, ru);
         break;
     }
 
@@ -759,23 +1377,34 @@ static void fpa_exec_op(IvoryFpaState *fpa, uint32_t opcode) {
         break;
     }
 
-    (void)fesetround(saved_round);
-
     /* Accumulate sticky flags into SR3 */
     fpa->status_regs[3] |= op_flags;
 
-    /* Update unit status nibble (SR6<7:4> adder, SR6<3:0> mul, SR11<3:0> div) */
-    if (unit == FPA_UNIT_ADD) {
-        fpa->status_regs[6] = (uint8_t)((fpa->status_regs[6] & 0x0FU) | ((unit_stat & 0x0FU) << 4));
-    } else if (unit == FPA_UNIT_MUL) {
-        fpa->status_regs[6] = (uint8_t)((fpa->status_regs[6] & 0xF0U) | (unit_stat & 0x0FU));
-    } else {
-        fpa->status_regs[11] = (uint8_t)((fpa->status_regs[11] & 0xF0U) | (unit_stat & 0x0FU));
-    }
+    /*
+     * Advance internal status queue on every non-compare op (SR6 -> SR10,
+     * SR5 -> SR9, SR4 -> SR8, clearing SR4/SR5/SR7) and write active unit
+     * status nibble. Compares leave SR4..SR10 and SR6 untouched, updating
+     * only SR11<5> (FPCN).
+     */
+    if (!is_compare) {
+        fpa->status_regs[10] = fpa->status_regs[6];
+        fpa->status_regs[9]  = fpa->status_regs[5];
+        fpa->status_regs[8]  = fpa->status_regs[4];
+        fpa->status_regs[4]  = 0U;
+        fpa->status_regs[5]  = 0U;
+        fpa->status_regs[7]  = 0U;
 
-    /* Synchronous completion: DSR-IN-PROGRESS is always 0 */
-    fpa->status_regs[11] &= (uint8_t)~FPA_SR11_DSR_IN_PROGRESS;
-    if (is_compare) {
+        if (unit == FPA_UNIT_ADD) {
+            fpa->status_regs[6] =
+                (uint8_t)((fpa->status_regs[6] & 0x0FU) | ((unit_stat & 0x0FU) << 4));
+        } else if (unit == FPA_UNIT_MUL) {
+            fpa->status_regs[6] =
+                (uint8_t)((fpa->status_regs[6] & 0xF0U) | (unit_stat & 0x0FU));
+        } else {
+            fpa->status_regs[11] =
+                (uint8_t)((fpa->status_regs[11] & 0xF0U) | (unit_stat & 0x0FU));
+        }
+    } else {
         if (fpa->last_cond != 0U) {
             fpa->status_regs[11] |= FPA_SR11_FPCN;
         } else {
@@ -783,13 +1412,23 @@ static void fpa_exec_op(IvoryFpaState *fpa, uint32_t opcode) {
         }
     }
 
-    bool trapped = (op_flags & fpa->status_regs[2]) != 0U;
-    fpa->last_fpex = trapped ? 1U : 0U;
+    /* Synchronous completion: DSR-IN-PROGRESS is always 0 */
+    fpa->status_regs[11] &= (uint8_t)~FPA_SR11_DSR_IN_PROGRESS;
+
+    /*
+     * Underflow ALWAYS raises FPEX (even when SR2.UNF == 0) so software can
+     * unwrap WTL3164 UNRM results into IEEE subnormals. Other exceptions raise
+     * FPEX only when enabled in SR2. Sticky FPEX stays set in SR11<7> until
+     * software clears SR11 when SR0.FPEX_STICKY is set.
+     */
+    bool trapped = ((op_flags & fpa->status_regs[2]) != 0U) ||
+                   ((op_flags & FPA_FLAG_UNF) != 0U);
     if (trapped) {
         fpa->status_regs[11] |= FPA_SR11_FPEX_TAKEN;
     } else if ((fpa->status_regs[0] & FPA_SR0_FPEX_STICKY) == 0U) {
         fpa->status_regs[11] &= (uint8_t)~FPA_SR11_FPEX_TAKEN;
     }
+    fpa->last_fpex = ((fpa->status_regs[11] & FPA_SR11_FPEX_TAKEN) != 0U) ? 1U : 0U;
 }
 
 void ivory_fpa_reset(IvoryFpaState *fpa) {
@@ -805,30 +1444,36 @@ IvoryWord ivory_fpa_read(IvoryCpu *cpu, uint32_t reg) {
     }
     const IvoryFpaState *fpa = &cpu->fpa;
 
+    /*
+     * Every FPA coprocessor read drives its Ivory data-type tag directly from
+     * SR11<7> (FPEX_TAKEN): DTP_FIXNUM when FPEX is asserted, else DTP_SINGLE_FLOAT.
+     */
+    IvoryDataType dtp = ((fpa->status_regs[11] & FPA_SR11_FPEX_TAKEN) != 0U)
+                            ? DTP_FIXNUM
+                            : DTP_SINGLE_FLOAT;
+
     if (reg == 0001U) {
-        return ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, fpa->r1_lo);
+        return ivory_make_word(IVORY_CDR_NEXT, dtp, fpa->r1_lo);
     }
-    if (reg == 0002U || reg == 0400U) {
-        IvoryDataType dtp = (fpa->last_fpex == 0U) ? DTP_SINGLE_FLOAT : DTP_FIXNUM;
-        return ivory_make_word(IVORY_CDR_NEXT, dtp, fpa->res_hi);
+    if (reg == 0002U) {
+        return ivory_make_word(IVORY_CDR_NEXT, dtp, fpa->r0_hi);
     }
     if (reg == 0003U) {
-        return ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, fpa->res_lo);
+        return ivory_make_word(IVORY_CDR_NEXT, dtp, fpa->r0_lo);
+    }
+    if (reg == 0400U) {
+        return ivory_make_word(IVORY_CDR_NEXT, dtp, fpa_unpack_int(fpa->r0_hi, fpa->r0_lo));
     }
     if (reg >= 0600U && reg <= 0613U) {
         uint32_t idx = reg - 0600U;
-        return ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+        return ivory_make_word(IVORY_CDR_NEXT, dtp,
                                (uint32_t)fpa->status_regs[idx] << 24);
     }
     if (fpa_is_compare_read_reg(reg)) {
-        if (fpa->last_fpex != 0U) {
-            return ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
-        }
-        return (fpa->last_cond != 0U)
-                   ? ivory_make_word(IVORY_CDR_NEXT, DTP_SYMBOL, FPA_CANONICAL_T_VMA)
-                   : ivory_make_word(IVORY_CDR_NEXT, DTP_NIL, FPA_CANONICAL_NIL_VMA);
+        uint32_t cond_bit = ((fpa->status_regs[11] & FPA_SR11_FPCN) != 0U) ? 1U : 0U;
+        return ivory_make_word(IVORY_CDR_NEXT, dtp, cond_bit);
     }
-    return ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+    return ivory_make_word(IVORY_CDR_NEXT, dtp, 0U);
 }
 
 void ivory_fpa_write(IvoryCpu *cpu, uint32_t reg, IvoryWord val) {
@@ -856,9 +1501,8 @@ void ivory_fpa_write(IvoryCpu *cpu, uint32_t reg, IvoryWord val) {
     case 0202U: /* %FPA-SET-R2-LOW-ADDRESS */
         fpa->r2_lo = raw;
         return;
-    case 0374U: /* FIXNUM-MULTIPLY first arg */
-        fpa->r0_hi = raw;
-        fpa->res_hi = raw;
+    case 0374U: /* FIXNUM-MULTIPLY first arg packed in R0<52:21> */
+        fpa_pack_r0_int(fpa, raw);
         return;
     case 0624U: /* %FPA-RESET-ADDRESS */
         ivory_fpa_reset(fpa);
@@ -874,6 +1518,8 @@ void ivory_fpa_write(IvoryCpu *cpu, uint32_t reg, IvoryWord val) {
             fpa->status_regs[11] &= (uint8_t)~FPA_SR11_DSR_IN_PROGRESS;
             fpa->last_fpex =
                 ((fpa->status_regs[11] & FPA_SR11_FPEX_TAKEN) != 0U) ? 1U : 0U;
+            fpa->last_cond =
+                ((fpa->status_regs[11] & FPA_SR11_FPCN) != 0U) ? 1U : 0U;
         }
         return;
     }
@@ -881,7 +1527,12 @@ void ivory_fpa_write(IvoryCpu *cpu, uint32_t reg, IvoryWord val) {
     if ((reg & 3U) == 1U && reg <= 0555U) {
         uint32_t opcode = reg - 1U;
         if (fpa_is_valid_opcode(opcode)) {
-            fpa->r1_hi = raw;
+            if (fpa_is_int_input_opcode(opcode)) {
+                fpa->r1_hi = raw >> 11;
+                fpa->r1_lo = raw << 21;
+            } else {
+                fpa->r1_hi = raw;
+            }
             fpa->last_op = (uint16_t)opcode;
             fpa_exec_op(fpa, opcode);
         }
@@ -893,17 +1544,15 @@ bool ivory_fpa_exec_single_op(IvoryCpu *cpu, uint32_t fpa_opcode,
     if (!cpu) {
         return false;
     }
-    IvoryFpaState *fpa = &cpu->fpa;
-    fpa->r0_hi = (uint32_t)a.q.pointer;
-    fpa->r1_hi = (uint32_t)b.q.pointer;
-    fpa->last_op = (uint16_t)fpa_opcode;
-    fpa_exec_op(fpa, fpa_opcode);
+    ivory_fpa_write(cpu, 0000U, a);
+    ivory_fpa_write(cpu, fpa_opcode + 1U, b);
 
-    if (fpa->last_fpex != 0U) {
+    IvoryWord res = ivory_fpa_read(cpu, 0002U);
+    if (res.q.data_type != DTP_SINGLE_FLOAT) {
         return false;
     }
     if (out) {
-        *out = ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, fpa->res_hi);
+        *out = res;
     }
     return true;
 }

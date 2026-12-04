@@ -179,6 +179,13 @@ const IvoryWord *ivory_mem_resolve_icache_page(IvoryCpu *cpu, uint32_t vma, uint
     if (!g_stub_icache_enabled || !cpu || !cpu->mem) {
         return NULL;
     }
+    if (((vma >> 27) & 0x1FU) != IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+        uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+        const IvoryMapCacheEntry *mc = &cpu->mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+        if (mc->valid && mc->vpn == vpn && mc->transport_trap) {
+            return NULL;
+        }
+    }
     uint32_t pma = (vma >= IVORY_VMA_EQUALS_PMA_BASE) ? (vma & IVORY_VMA_EQUALS_PMA_MASK) : vma;
     uint32_t base_pma = pma & ~UINT32_C(0xFF);
     if (base_pma < TEST_RAM_WORDS && (TEST_RAM_WORDS - base_pma) >= 256U) {
@@ -407,14 +414,16 @@ static void test_cold_boot_and_internal_regs(void) {
     assert(cpu.pc.q.pointer == UINT32_C(0xF8007162));
     assert(cpu.cr.bits.trap_mode == IVORY_TRAP_MODE_FEP);
     assert(cpu.cr.bits.argument_size == 2U);
-    assert(cpu.fp.q.pointer == UINT32_C(0xF8000000));
-    assert(cpu.lp.q.pointer == UINT32_C(0xF8000002));
-    assert(cpu.sp.q.pointer == UINT32_C(0xF8000001));
-    assert(cpu.stack_cache_lower_bound == UINT32_C(0xF8000000));
-    assert(cpu.scratchpad[IVORY_REG_CONTROL_STACK_LIMIT - 01000].q.pointer == UINT32_C(0xF8000A00));
-    assert(cpu.scratchpad[IVORY_REG_CONTROL_STACK_EXTRA_LIMIT - 01000].q.pointer == UINT32_C(0xF8000C00));
-    assert(cpu.scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000].q.pointer == UINT32_C(0xF8000C00));
-    assert(cpu.scratchpad[IVORY_REG_BINDING_STACK_LIMIT - 01000].q.pointer == UINT32_C(0xF8001000));
+    assert(cpu.fp.q.pointer == UINT32_C(0xF8000100));
+    assert(cpu.lp.q.pointer == UINT32_C(0xF8000102));
+    assert(cpu.sp.q.pointer == UINT32_C(0xF8000101));
+    assert(cpu.stack_cache_lower_bound == UINT32_C(0xF8000100));
+    assert(cpu.scratchpad[IVORY_REG_CONTROL_STACK_LIMIT - 01000].q.pointer == UINT32_C(0xF8000900));
+    assert(cpu.scratchpad[IVORY_REG_CONTROL_STACK_EXTRA_LIMIT - 01000].q.pointer == UINT32_C(0xF8000B00));
+    assert(cpu.scratchpad[IVORY_REG_BINDING_STACK_POINTER - 01000].q.pointer == UINT32_C(0xF8000B00));
+    assert(cpu.scratchpad[IVORY_REG_BINDING_STACK_LIMIT - 01000].q.pointer == UINT32_C(0xF8000EFF));
+    assert(cpu.icache_ctrl == 1U);
+    assert(cpu.prefetcher_ctrl == 0xFDU);
     assert(cpu.chip_revision == 4U);
 
     IvoryWord w;
@@ -488,11 +497,11 @@ static void test_stack_cache_spill_and_fill(void) {
     for (uint32_t i = 0U; i < 160U; i++) {
         assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, i)) == IVORY_OK);
     }
-    assert(cpu.stack_cache_lower_bound > UINT32_C(0xF8000000));
+    assert(cpu.stack_cache_lower_bound > UINT32_C(0xF8000100));
 
     /* Read an older word below lower_bound via ivory_cpu_read_stack */
     IvoryWord old_w;
-    assert(ivory_cpu_read_stack(&cpu, UINT32_C(0xF8000002), &old_w) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, UINT32_C(0xF8000102), &old_w) == IVORY_OK);
     assert(old_w.q.data_type == DTP_FIXNUM && old_w.q.pointer == 0U);
 
     /* Pop all 160 fixnums back (forcing refill from memory) */
@@ -585,7 +594,7 @@ static void test_sequencer_evcp_calls_and_closures(void) {
     assert(cpu.halted);
     IvoryWord tos = ivory_cpu_tos(&cpu);
     assert(tos.q.data_type == DTP_FIXNUM && tos.q.pointer == 92U);
-    assert(cpu.fp.q.pointer == UINT32_C(0xF8000000));
+    assert(cpu.fp.q.pointer == UINT32_C(0xF8000100));
     assert(g_stub_merlin_calls == (cpu.instr_count / IVORY_INSTRS_PER_US));
     assert(g_stub_merlin_ticks == (cpu.instr_count / IVORY_INSTRS_PER_US));
     assert(cpu.microsecond_clock == 0U); /* merlin_tick owns clock when board is attached */
@@ -1450,8 +1459,10 @@ static void test_verifier_regressions(void) {
     assert(ivory_cpu_assert_reset_pin(&cpu) == IVORY_HALTED);
     assert(cpu.halted);
 
-    /* ivory_cpu_assert_reset_pin wakes halted CPU & vectors directly to 0o5101 even from FEP mode */
+    /* ivory_cpu_assert_reset_pin wakes halted CPU: TM_FEP routes via fep_mode_trap_vector_address; TM_EMULATOR via 0o5101 */
     cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_FEP;
+    cpu.scratchpad[IVORY_REG_FEP_MODE_TRAP_VECTOR_ADDRESS - 01000] =
+        ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, IVORY_TRAP_VECTOR_BASE_VMA + (uint32_t)IVORY_TRAP_FEP_MODE);
     g_trap_mem[IVORY_TRAP_FEP_MODE] =
         ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_FEP, DTP_EVEN_PC, UINT32_C(0xF8001E90));
     g_trap_mem[IVORY_TRAP_RESET] =
@@ -1460,8 +1471,17 @@ static void test_verifier_regressions(void) {
     assert(ivory_cpu_assert_reset_pin(&cpu) == IVORY_TRAP_TAKEN);
     assert(!cpu.halted);
     assert(cpu.last_trap == IVORY_TRAP_RESET);
-    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8001E40));
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8001E90));
     assert(cpu.continuation.q.pointer == pre_nmi_pc);
+
+    /* From TM_EMULATOR, ivory_cpu_assert_reset_pin wakes halted CPU directly to 0o5101 */
+    cpu.halted = true;
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, UINT32_C(0xF8001E00));
+    assert(ivory_cpu_assert_reset_pin(&cpu) == IVORY_TRAP_TAKEN);
+    assert(!cpu.halted);
+    assert(cpu.last_trap == IVORY_TRAP_RESET);
+    assert(cpu.pc.q.data_type == DTP_EVEN_PC && cpu.pc.q.pointer == UINT32_C(0xF8001E40));
 
     /* ivory_cpu_assert_init resets PC to EVEN:0xFFFE0040, trap_mode=3, clears halted, preserves RAM */
     g_ram[0x3777] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xDEADBEEF));
@@ -3027,6 +3047,343 @@ static void test_zen4_asm_lockstep(void) {
     set_test_env_var("IVORY_ACCEL", had_env ? saved_env : NULL);
 }
 
+static void test_ifetch_transport_stack_reloc_and_nmi_wake(void) {
+    IvoryCpu cpu;
+    IvoryMem mem;
+    MerlinBoard board;
+
+    /* 1. Instruction-fetch transport trap across step, threaded dcache, and AVX-512 tiers */
+    static const char *const accel_modes[3] = { "portable", "avx512_c", "avx512" };
+    const char *orig_accel = getenv("IVORY_ACCEL");
+    char saved_accel[64] = {0};
+    bool had_accel = (orig_accel != NULL);
+    if (had_accel) {
+        snprintf(saved_accel, sizeof(saved_accel), "%s", orig_accel);
+    }
+
+    for (size_t m = 0U; m < 3U; m++) {
+        set_test_env_var("IVORY_ACCEL", accel_modes[m]);
+        IvoryDcache *dc = ivory_dcache_init();
+        assert(dc != NULL);
+
+        /* Non-Zone-31 code VMA = 0x00002400 (Zone 0, vpn = 0x24) */
+        const uint32_t code_vma = UINT32_C(0x00002400);
+        const uint32_t code_vpn = code_vma >> IVORY_PAGE_OFFSET_BITS;
+        reset_test_env(&cpu, &mem, &board, code_vma);
+        mem.dcache = dc;
+        cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+        cpu.zone_oldspace = (1U << 5); /* Zone 5 condemned as oldspace */
+
+        /* Install TV_TRANSPORT (0o5106) handler at 0xF8002500 -> HALT */
+        g_trap_mem[IVORY_TRAP_TRANSPORT] =
+            ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_FEP, DTP_EVEN_PC, UINT32_C(0xF8002500));
+        g_ram[0x2500] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+
+        /* Place oldspace pointer constant (DTP_LIST -> Zone 5) at code_vma */
+        g_ram[0x2400] = ivory_make_word(IVORY_CDR_JUMP, DTP_LIST, (5U << 27) | 0x44U);
+
+        /* Mark page 0x24 with PHT1.transport_trap = 1 in map_cache */
+        IvoryMapCacheEntry *mc = &mem.map_cache[code_vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+        mc->valid = true;
+        mc->vpn = code_vpn;
+        mc->ppn = code_vpn;
+        mc->transport_trap = true;
+
+        /* 1a. ivory_cpu_step() fires IVORY_TRAP_TRANSPORT */
+        assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+        assert(cpu.last_trap == IVORY_TRAP_TRANSPORT);
+        assert(cpu.last_fault_vma == code_vma);
+        assert(cpu.pc.q.pointer == UINT32_C(0xF8002500));
+
+        /* 1b. ivory_cpu_run() (threaded / AVX-512 C / AVX-512 ASM) also fires IVORY_TRAP_TRANSPORT */
+        reset_test_env(&cpu, &mem, &board, code_vma);
+        mem.dcache = dc;
+        cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+        cpu.zone_oldspace = (1U << 5);
+        g_trap_mem[IVORY_TRAP_TRANSPORT] =
+            ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_FEP, DTP_EVEN_PC, UINT32_C(0xF8002500));
+        g_ram[0x2500] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+        g_ram[0x2400] = ivory_make_word(IVORY_CDR_JUMP, DTP_LIST, (5U << 27) | 0x44U);
+        mc = &mem.map_cache[code_vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+        mc->valid = true;
+        mc->vpn = code_vpn;
+        mc->ppn = code_vpn;
+        mc->transport_trap = true;
+
+        assert(ivory_cpu_run(&cpu, 10U, 0U, false) == IVORY_HALTED);
+        assert(cpu.last_trap == IVORY_TRAP_TRANSPORT);
+        assert(cpu.last_fault_vma == code_vma);
+
+        /* 1c. With transport_trap = 0, same oldspace constant executes cleanly (pushes onto stack) */
+        reset_test_env(&cpu, &mem, &board, code_vma);
+        mem.dcache = dc;
+        cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+        cpu.zone_oldspace = (1U << 5);
+        g_ram[0x2400] = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, (5U << 27) | 0x44U);
+        g_ram[0x2401] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+        mc = &mem.map_cache[code_vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+        mc->valid = true;
+        mc->vpn = code_vpn;
+        mc->ppn = code_vpn;
+        mc->transport_trap = false;
+
+        assert(ivory_cpu_run(&cpu, 10U, 0U, false) == IVORY_HALTED);
+        assert(cpu.last_trap != IVORY_TRAP_TRANSPORT);
+        IvoryWord top = {0};
+        assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.sp.q.pointer, &top) == IVORY_OK);
+        assert(top.q.data_type == DTP_LIST && top.q.pointer == ((5U << 27) | 0x44U));
+
+        ivory_dcache_destroy(dc);
+    }
+    set_test_env_var("IVORY_ACCEL", had_accel ? saved_accel : NULL);
+
+    /* 2. INVOKE-ON-FEP-STACK stack-cache relocation (FP moved by +256 before lower_bound updates) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001000));
+    cpu.stack_cache_lower_bound = UINT32_C(0xF8000100);
+    cpu.fp = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8000200)); /* +256 above lb */
+    g_ram[0x0205] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xBAD0U);
+    IvoryWord reloc_val = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xCAFE1234U);
+    assert(ivory_cpu_write_stack(&cpu, UINT32_C(0xF8000205), reloc_val) == IVORY_OK);
+    /* Must resolve via stack_cache[vma & 127], NOT backing RAM! */
+    assert(cpu.stack_cache[0x0205U & 0x7FU].raw == reloc_val.raw);
+    assert(g_ram[0x0205].q.pointer == 0xBAD0U);
+    IvoryWord got_reloc = {0};
+    assert(ivory_cpu_read_stack(&cpu, UINT32_C(0xF8000205), &got_reloc) == IVORY_OK);
+    assert(got_reloc.raw == reloc_val.raw);
+    /* Spilled memory under [lb - 128, lb) still accesses backing RAM */
+    g_ram[0x00F0] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x55AA55AAU);
+    assert(ivory_cpu_read_stack(&cpu, UINT32_C(0xF80000F0), &got_reloc) == IVORY_OK);
+    assert(got_reloc.q.pointer == 0x55AA55AAU);
+
+    /* 3. h-c-FUNCTION (kbd_nmi_pending) wakes a halted CPU and drains DMA first */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001000));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_RESET] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_FEP, DTP_EVEN_PC, UINT32_C(0xF8002600));
+    g_ram[0x2600] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 99U),
+                              hw_imm10(OP_HALT, 0U));
+    cpu.halted = true;
+    board.console.kbd_nmi_pending = true;
+    uint64_t dma_before = g_stub_dma_service_calls;
+    assert(ivory_cpu_step(&cpu) == IVORY_TRAP_TAKEN);
+    assert(!cpu.halted);
+    assert(cpu.last_trap == IVORY_TRAP_RESET);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8002600));
+    assert(g_stub_dma_service_calls > dma_before);
+
+    /* Also verify ivory_cpu_run() wakes a halted CPU on kbd_nmi_pending */
+    cpu.halted = true;
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    board.console.kbd_nmi_pending = true;
+    assert(ivory_cpu_run(&cpu, 10U, 0U, false) == IVORY_HALTED);
+    assert(cpu.last_trap == IVORY_TRAP_RESET);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8002600));
+    IvoryWord woke_tos = {0};
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.sp.q.pointer, &woke_tos) == IVORY_OK);
+    assert(woke_tos.q.data_type == DTP_FIXNUM && woke_tos.q.pointer == 99U);
+
+    /* 4. Internal reg flushes: PHT_BASE/PHT_MASK flush map cache; ICACHE_CONTROL<0>=0 bumps map_epoch */
+    uint32_t inv_before = g_stub_map_cache_invalidations;
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_PHT_BASE,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_PHYSICAL_ADDRESS, 0x50000U)) == IVORY_OK);
+    assert(g_stub_map_cache_invalidations == inv_before + 1U);
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_PHT_MASK,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x7FF8U)) == IVORY_OK);
+    assert(g_stub_map_cache_invalidations == inv_before + 2U);
+    uint32_t epoch_before = mem.map_epoch;
+    assert(ivory_cpu_write_internal_reg(&cpu, IVORY_REG_ICACHE_CONTROL,
+                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    assert(mem.map_epoch > epoch_before);
+
+    printf("PASS: test_ifetch_transport_stack_reloc_and_nmi_wake\n");
+}
+
+static void test_wtl3164_fpa_hardware_fidelity(void) {
+    IvoryCpu cpu;
+    IvoryMem mem;
+    MerlinBoard board;
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001000));
+    cpu.fp_coprocessor_present = 1U;
+
+    /* Reset & configure WTL3164 (SR0: FPEX_STICKY=1, NEAREST; SR2: INV|DVZ|DNRM|OVF|UNF|IOVF = 0x7D) */
+    ivory_fpa_write(&cpu, 0624U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0600U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x40U << 24));
+    ivory_fpa_write(&cpu, 0602U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x7DU << 24));
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+
+    /* 1. R0<52:21>/R1<52:21> integer packing + WITH-FLOATING-POINT-STATUS-SAVED save/restore round-trip */
+    int32_t a_int = -12345;
+    int32_t b_int = 6789;
+    int32_t prod = a_int * b_int; /* -83810205 */
+    ivory_fpa_write(&cpu, 0374U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)a_int));
+    ivory_fpa_write(&cpu, 0375U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)b_int));
+    /* Check exact <52:21> bit packing in r0_hi / r0_lo */
+    assert(cpu.fpa.r0_hi == ((uint32_t)prod >> 11));
+    assert(cpu.fpa.r0_lo == ((uint32_t)prod << 21));
+    /* Save raw R0_HI / R0_LO via 0002 / 0003 (as interrupt handler does) */
+    IvoryWord saved_hi = ivory_fpa_read(&cpu, 0002U);
+    IvoryWord saved_lo = ivory_fpa_read(&cpu, 0003U);
+    assert(saved_hi.q.data_type == DTP_SINGLE_FLOAT && saved_lo.q.data_type == DTP_SINGLE_FLOAT);
+    assert(saved_hi.q.pointer == cpu.fpa.r0_hi && saved_lo.q.pointer == cpu.fpa.r0_lo);
+    /* Clobber R0 with an unrelated single-precision op */
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x3F800000)));
+    ivory_fpa_write(&cpu, 0001U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x40000000)));
+    /* Verify r0_lo == 0 after single-precision op! */
+    assert(cpu.fpa.r0_lo == 0U);
+    /* Restore raw R0_HI / R0_LO and read integer back via #o400 */
+    ivory_fpa_write(&cpu, 0000U, saved_hi);
+    ivory_fpa_write(&cpu, 0002U, saved_lo);
+    IvoryWord restored_int = ivory_fpa_read(&cpu, 0400U);
+    assert(restored_int.q.data_type == DTP_SINGLE_FLOAT);
+    assert(restored_int.fixnum.value == prod);
+
+    /* 2. SR4..SR10 status queue shifting on non-compare ops & preservation on compares */
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    /* Trigger integer overflow (MSTAT=15 in SR6) */
+    ivory_fpa_write(&cpu, 0374U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 100000U));
+    ivory_fpa_write(&cpu, 0375U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 100000U));
+    assert((cpu.fpa.status_regs[6] & 0x0FU) == 15U);
+    assert((cpu.fpa.status_regs[11] & 0x80U) != 0U); /* FPEX_TAKEN */
+    /* Every FPA read (including 0600..0613 & 0001..0003) returns DTP_FIXNUM while FPEX_TAKEN=1 */
+    assert(ivory_fpa_read(&cpu, 0606U).q.data_type == DTP_FIXNUM);
+    assert(ivory_fpa_read(&cpu, 0002U).q.data_type == DTP_FIXNUM);
+    /* Clear FPEX, execute a single compare: SR6/SR10 must NOT shift! */
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    uint8_t sr6_before_cmp = cpu.fpa.status_regs[6];
+    uint8_t sr10_before_cmp = cpu.fpa.status_regs[10];
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x3F800000)));
+    ivory_fpa_write(&cpu, 0105U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x40000000))); /* 1.0 < 2.0 */
+    assert(cpu.fpa.status_regs[6] == sr6_before_cmp);
+    assert(cpu.fpa.status_regs[10] == sr10_before_cmp);
+    assert((cpu.fpa.status_regs[11] & 0x20U) != 0U); /* FPCN=1 */
+    /* Now execute a non-compare op (ADD): SR6 -> SR10 shift! */
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x3F800000)));
+    ivory_fpa_write(&cpu, 0001U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x40000000)));
+    assert((cpu.fpa.status_regs[10] & 0x0FU) == 15U); /* Shifted from SR6 -> SR10! */
+
+    /* 3. UNRM underflow: ALWAYS produces UNRM + FPEX regardless of SR2.UNF; SR2.UNF selects rounded vs truncated */
+    /* Single-precision: 2^-100 * (1.5 * 2^-100) -> exact exp=-200 < -126, with non-zero discarded bits! */
+    uint32_t s_small1 = UINT32_C(0x0DC00001); /* exp=27 (-100), mant=1.5 + 2^-23 */
+    uint32_t s_small2 = UINT32_C(0x0DC00001);
+    /* Case A: SR2.UNF = 1 (0x04) -> rounded UNRM + FPEX */
+    ivory_fpa_write(&cpu, 0602U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x04U << 24));
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, s_small1));
+    ivory_fpa_write(&cpu, 0011U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, s_small2));
+    IvoryWord unrm_rnd = ivory_fpa_read(&cpu, 0002U);
+    assert(unrm_rnd.q.data_type == DTP_FIXNUM); /* FPEX asserted */
+    assert((cpu.fpa.status_regs[11] & 0x80U) != 0U);
+    assert((cpu.fpa.status_regs[3] & 0x04U) != 0U); /* UNF */
+    /* Case B: SR2.UNF = 0 (masked) -> STILL produces UNRM + FPEX, with truncated significand */
+    ivory_fpa_write(&cpu, 0602U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x00U));
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, s_small1));
+    ivory_fpa_write(&cpu, 0011U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, s_small2));
+    IvoryWord unrm_trunc = ivory_fpa_read(&cpu, 0002U);
+    assert(unrm_trunc.q.data_type == DTP_FIXNUM); /* FPEX STILL asserted even with SR2.UNF=0! */
+    assert((cpu.fpa.status_regs[11] & 0x80U) != 0U);
+    assert(unrm_rnd.q.pointer != 0U && unrm_trunc.q.pointer != 0U);
+    /* Pick a case where guard=1 & sticky=1 (0x800801^2) so round-to-nearest rounds UP (rounded == truncated + 1) */
+    uint32_t s_up1 = UINT32_C(0x0D800801);
+    uint32_t s_up2 = UINT32_C(0x0D800801);
+    ivory_fpa_write(&cpu, 0602U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x04U << 24));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, s_up1));
+    ivory_fpa_write(&cpu, 0011U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, s_up2));
+    uint32_t up_rnd = ivory_fpa_read(&cpu, 0002U).q.pointer;
+    ivory_fpa_write(&cpu, 0602U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x00U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, s_up1));
+    ivory_fpa_write(&cpu, 0011U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, s_up2));
+    uint32_t up_trunc = ivory_fpa_read(&cpu, 0002U).q.pointer;
+    assert(up_rnd == up_trunc + 1U);
+
+    /* Double-precision UNRM underflow (portable 128-bit soft-float: 2^-600 * 2^-600 -> exp=-1200 < -1022) */
+    uint32_t d_hi = UINT32_C(0x1A700000); /* biased exp = 423 (-600) */
+    uint32_t d_lo = UINT32_C(0x00000000);
+    ivory_fpa_write(&cpu, 0602U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x7DU << 24));
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, d_hi));
+    ivory_fpa_write(&cpu, 0002U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, d_lo));
+    ivory_fpa_write(&cpu, 0003U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, d_lo));
+    ivory_fpa_write(&cpu, 0211U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, d_hi));
+    IvoryWord dunrm_hi = ivory_fpa_read(&cpu, 0002U);
+    assert(dunrm_hi.q.data_type == DTP_FIXNUM); /* FPEX asserted */
+    assert((cpu.fpa.status_regs[3] & 0x04U) != 0U); /* UNF */
+    /* WTL3164 wraps 11-bit biased exponent mod 2048: (-1200 + 1023) & 0x7FF = (-177) & 0x7FF = 1871 */
+    assert(((dunrm_hi.q.pointer >> 20) & 0x7FFU) == 1871U);
+
+    /* 0440 (double->single, ALU unit) underflow sets FPA_STAT_UNF_64_TO_32 (14) in SR6<7:4> (ASTAT) */
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0003U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0441U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x36000000))); /* ~2^-159 */
+    assert((cpu.fpa.status_regs[11] & 0x80U) != 0U);
+    assert(((cpu.fpa.status_regs[6] >> 4) & 0x0FU) == 14U); /* FPA_STAT_UNF_64_TO_32 in ASTAT (SR6<7:4>) */
+
+    /* 4. SR2.DNRM denormal flushing to signed zero + FPA_FLAG_DNRM */
+    ivory_fpa_write(&cpu, 0602U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x10U << 24)); /* DNRM=1 */
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x80000001))); /* -denorm */
+    ivory_fpa_write(&cpu, 0001U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x80000000))); /* -0.0 */
+    IvoryWord flushed = ivory_fpa_read(&cpu, 0002U);
+    assert(flushed.q.data_type == DTP_FIXNUM); /* FPEX raised */
+    assert(flushed.q.pointer == UINT32_C(0x80000000)); /* flushed -denorm + -0.0 = -0.0 */
+    assert((cpu.fpa.status_regs[3] & 0x10U) != 0U); /* FPA_FLAG_DNRM */
+
+    /* 5. NEG (0061/0261) and ABS (0545/0555): pure logical sign-bit ops, NaN preserved, no exceptions */
+    ivory_fpa_write(&cpu, 0602U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x7DU << 24));
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0061U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x7FC12345)));
+    IvoryWord neg_nan = ivory_fpa_read(&cpu, 0002U);
+    assert(neg_nan.q.data_type == DTP_SINGLE_FLOAT && neg_nan.q.pointer == UINT32_C(0xFFC12345));
+    assert(cpu.fpa.status_regs[3] == 0U && (cpu.fpa.status_regs[11] & 0x80U) == 0U);
+
+    ivory_fpa_write(&cpu, 0555U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0xFFC12345)));
+    IvoryWord abs_nan = ivory_fpa_read(&cpu, 0002U);
+    assert(abs_nan.q.data_type == DTP_SINGLE_FLOAT && abs_nan.q.pointer == UINT32_C(0x7FC12345));
+    assert(cpu.fpa.status_regs[3] == 0U && (cpu.fpa.status_regs[11] & 0x80U) == 0U);
+
+    /* 6. NaN flag rules: arith -> NAN|INV + W3164 default NaN; EQ/ZEROP -> NAN only; LT -> NAN|INV; S2I -> NAN|IOVF */
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x7FC00001)));
+    ivory_fpa_write(&cpu, 0001U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x3F800000)));
+    IvoryWord nan_add = ivory_fpa_read(&cpu, 0002U);
+    assert(nan_add.q.data_type == DTP_FIXNUM);
+    assert(nan_add.q.pointer == UINT32_C(0x7FFFFFFF)); /* W3164 default single NaN */
+    assert((cpu.fpa.status_regs[3] & 0xC0U) == 0xC0U); /* NAN | INV */
+
+    /* EQ / ZEROP on NaN: F_NAN only (NOT F_INV!) */
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0161U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x7FC00001)));
+    assert((cpu.fpa.status_regs[3] & 0xC0U) == 0x80U); /* NAN=1, INV=0 */
+    assert((ivory_fpa_read(&cpu, 0162U).q.pointer & 1U) == 0U);
+
+    /* LT on NaN: F_NAN | F_INV */
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0000U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x7FC00001)));
+    ivory_fpa_write(&cpu, 0105U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x3F800000)));
+    assert((cpu.fpa.status_regs[3] & 0xC0U) == 0xC0U); /* NAN | INV */
+
+    /* S2I on NaN: F_NAN | F_IOVF */
+    ivory_fpa_write(&cpu, 0603U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0613U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U));
+    ivory_fpa_write(&cpu, 0411U, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, UINT32_C(0x7FC00001)));
+    assert((cpu.fpa.status_regs[3] & 0x81U) == 0x81U); /* NAN | IOVF */
+
+    printf("PASS: test_wtl3164_fpa_hardware_fidelity\n");
+}
+
 int main(void) {
     test_cold_boot_and_internal_regs();
     test_stack_cache_spill_and_fill();
@@ -3042,6 +3399,8 @@ int main(void) {
     test_dcache_and_threaded_loop();
     test_avx512_decode_and_pht_parity();
     test_zen4_asm_lockstep();
+    test_ifetch_transport_stack_reloc_and_nmi_wake();
+    test_wtl3164_fpa_hardware_fidelity();
     printf("test_cpu_core: ALL TESTS PASSED\n");
     return 0;
 }

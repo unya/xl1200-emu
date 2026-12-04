@@ -13,7 +13,6 @@
 
 #include "ivory_emu.h"
 
-#include <math.h>
 #include <string.h>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -381,18 +380,23 @@ static IvoryStatus exec_binary_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr,
             return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
         } else if (t1 == DTP_SINGLE_FLOAT && t2 == DTP_SINGLE_FLOAT &&
                    (cpu->fp_coprocessor_present & 1U) != 0U) {
-            float f1 = arg1.single_float.value;
-            float f2 = arg2.single_float.value;
-            if (ISA_UNLIKELY(isnan(f1) || isnan(f2))) {
+            uint32_t fpa_op = 0100U;
+            switch (opcode) {
+            case OP_EQUAL_NUMBER:        fpa_op = 0100U; break;
+            case OP_LESSP:               fpa_op = 0104U; break;
+            case OP_GREATERP:            fpa_op = 0110U; break;
+            case OP_EQUAL_NUMBER_NO_POP: fpa_op = 0120U; break;
+            case OP_LESSP_NO_POP:        fpa_op = 0124U; break;
+            case OP_GREATERP_NO_POP:     fpa_op = 0130U; break;
+            default: break;
+            }
+            ivory_fpa_write(cpu, 0000U, arg1);
+            ivory_fpa_write(cpu, fpa_op + 1U, arg2);
+            IvoryWord res = ivory_fpa_read(cpu, fpa_op + 2U);
+            if (ISA_UNLIKELY(res.q.data_type != DTP_SINGLE_FLOAT)) {
                 return take_pred_arith_trap2(cpu, opcode, no_pop, arg1, arg2);
             }
-            if (opcode == OP_EQUAL_NUMBER || opcode == OP_EQUAL_NUMBER_NO_POP) {
-                result = (f1 == f2);
-            } else if (opcode == OP_LESSP || opcode == OP_LESSP_NO_POP) {
-                result = (f1 < f2);
-            } else {
-                result = (f1 > f2);
-            }
+            result = ((res.q.pointer & 1U) != 0U);
         } else {
             return take_pred_arith_trap2(cpu, opcode, no_pop, arg1, arg2);
         }
@@ -428,17 +432,15 @@ static IvoryStatus exec_unary_arith_pred(IvoryCpu *cpu, IvoryHalfwordInstr instr
     } else if (ISA_UNLIKELY(!is_numeric_dtp(dtp))) {
         return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
     } else if (dtp == DTP_SINGLE_FLOAT && (cpu->fp_coprocessor_present & 1U) != 0U) {
-        float f = arg.single_float.value;
-        if (ISA_UNLIKELY(isnan(f))) {
+        uint32_t fpa_op = (opcode == OP_ZEROP)  ? 0160U
+                        : (opcode == OP_MINUSP) ? 0164U
+                                                : 0170U;
+        ivory_fpa_write(cpu, fpa_op + 1U, arg);
+        IvoryWord res = ivory_fpa_read(cpu, fpa_op + 2U);
+        if (ISA_UNLIKELY(res.q.data_type != DTP_SINGLE_FLOAT)) {
             return take_arith_trap1(cpu, opcode, arg);
         }
-        if (opcode == OP_ZEROP) {
-            result = (f == 0.0f);
-        } else if (opcode == OP_MINUSP) {
-            result = (f < 0.0f);
-        } else {
-            result = (f > 0.0f);
-        }
+        result = ((res.q.pointer & 1U) != 0U);
     } else {
         return take_arith_trap1(cpu, opcode, arg);
     }
@@ -850,27 +852,6 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (ISA_UNLIKELY(!is_numeric_dtp((uint32_t)nos.q.data_type) ||
                          !is_numeric_dtp((uint32_t)tos.q.data_type))) {
             return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_BIN_NUMBERS);
-        }
-        if (nos.q.data_type == DTP_SINGLE_FLOAT && tos.q.data_type == DTP_SINGLE_FLOAT &&
-            (cpu->fp_coprocessor_present & 1U) != 0U) {
-            float bound = nos.single_float.value;
-            float idx = tos.single_float.value;
-            if (isnan(bound) || isnan(idx)) {
-                return take_loop_trap2(cpu, OP_LOOP_INCREMENT_TOS_LESS_THAN);
-            }
-            bool take = (idx < bound);
-            float next_idx = idx + 1.0f;
-            uint32_t bits = 0U;
-            memcpy(&bits, &next_idx, sizeof(bits));
-            IvoryWord updated = ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, bits);
-            st = ivory_cpu_write_stack(cpu, cpu->sp.q.pointer, updated);
-            if (st != IVORY_OK) {
-                return st;
-            }
-            if (take) {
-                return branch_to_offset(cpu, sign_extend_10(instr.immed10_op.immed10));
-            }
-            return IVORY_OK;
         }
         return take_loop_trap2(cpu, OP_LOOP_INCREMENT_TOS_LESS_THAN);
     }

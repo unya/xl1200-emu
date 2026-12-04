@@ -199,7 +199,7 @@ static void eth_apply_default_config(Eth82586 *eth) {
     eth->int_loopback      = false;
     eth->promiscuous       = false;
     eth->broadcast_disable = false;
-    eth->crc_in_mem        = false;
+    eth->crc_in_mem        = false; /* NCRC-INS (No CRC Insertion on TX, cfg_bytes[8]<4>) */
     eth->min_frame_len     = 64U;
     eth->ext_loopback      = ((eth->ctrl_bits & ETH_82586_CTRL_INHIBIT_LOOPBACK) == 0U);
 }
@@ -211,6 +211,7 @@ static void eth_decode_config(Eth82586 *eth) {
                              ((eth->cfg_bytes[3] & 0x80U) != 0U);
     eth->promiscuous       = (eth->cfg_bytes[8] & 0x01U) != 0U;
     eth->broadcast_disable = (eth->cfg_bytes[8] & 0x02U) != 0U;
+    /* cfg_bytes[8] bit 4 is 82586-CONFIGURE-CB-NCRC-INS (No CRC Insertion on TX) */
     eth->crc_in_mem        = (eth->cfg_bytes[8] & 0x10U) != 0U;
     eth->min_frame_len     = eth->cfg_bytes[10];
 }
@@ -320,7 +321,16 @@ static void eth_deliver_rx_frame(Eth82586 *eth, const uint8_t *frame, size_t fra
 
     uint16_t rfd_cmd  = sram_read16(io_sram, io_sram_words, rfd_addr + 2U);
     uint16_t rfd_link = sram_read16(io_sram, io_sram_words, rfd_addr + 4U);
-    uint16_t rbd_off  = sram_read16(io_sram, io_sram_words, rfd_addr + 6U);
+    /*
+     * Per Intel 82586 RU hardware specification: read the initial RBD offset from
+     * RFD+6 ONLY on the first frame after RUC=START. All subsequent frames (even
+     * after RFD ring wrap when next_rfd.C==1 or across RUC=RESUME) consume the
+     * RU's internal active RBD pointer (ru_cur_rbd_off) and write that first_rbd
+     * into the completed RFD's +6 field.
+     */
+    uint16_t rbd_off  = eth->ru_first_frame
+                            ? sram_read16(io_sram, io_sram_words, rfd_addr + 6U)
+                            : eth->ru_cur_rbd_off;
     bool     rfd_s    = (rfd_cmd & RFD_CMD_S) != 0U;
     bool     rfd_el   = (rfd_cmd & RFD_CMD_EL) != 0U;
 
@@ -335,6 +345,9 @@ static void eth_deliver_rx_frame(Eth82586 *eth, const uint8_t *frame, size_t fra
     }
 
     if (rbd_off == ETH_82586_NULL_OFFSET) {
+        sram_write16(io_sram, io_sram_words, rfd_addr + 6U, ETH_82586_NULL_OFFSET);
+        eth->ru_cur_rbd_off = ETH_82586_NULL_OFFSET;
+        eth->ru_first_frame = false;
         if (rbd_len == 0U && !eth->al_loc) {
             /* Zero-payload frame in AL-LOC=0 mode without RBDs */
             sram_write16(io_sram, io_sram_words, rfd_addr, (uint16_t)(RFD_STAT_C | RFD_STAT_OK));
@@ -367,6 +380,7 @@ static void eth_deliver_rx_frame(Eth82586 *eth, const uint8_t *frame, size_t fra
 
     /* Record first RBD offset into current RFD */
     sram_write16(io_sram, io_sram_words, rfd_addr + 6U, rbd_off);
+    eth->ru_first_frame = false;
 
     size_t   copied       = 0U;
     uint16_t cur_rbd_off  = rbd_off;
@@ -422,6 +436,7 @@ static void eth_deliver_rx_frame(Eth82586 *eth, const uint8_t *frame, size_t fra
     }
 
     if (out_of_rbds) {
+        eth->ru_cur_rbd_off = ETH_82586_NULL_OFFSET;
         sram_write16(io_sram, io_sram_words, rfd_addr,
                      (uint16_t)(RFD_STAT_C | RFD_STAT_RESOURCES_ERR));
         eth->ru_state = SCB_RUS_NO_RESOURCES;
@@ -431,6 +446,9 @@ static void eth_deliver_rx_frame(Eth82586 *eth, const uint8_t *frame, size_t fra
         eth_sync_scb_status(eth, io_sram, io_sram_words);
         return;
     }
+
+    /* Advance internal RU free RBD pointer to the next RBD after this frame */
+    eth->ru_cur_rbd_off = last_rbd_el ? ETH_82586_NULL_OFFSET : next_rbd_off;
 
     /* Frame received cleanly */
     sram_write16(io_sram, io_sram_words, rfd_addr, (uint16_t)(RFD_STAT_C | RFD_STAT_OK));
@@ -447,21 +465,9 @@ static void eth_deliver_rx_frame(Eth82586 *eth, const uint8_t *frame, size_t fra
         if (last_rbd_el) {
             eth->ru_state = SCB_RUS_NO_RESOURCES;
             eth->scb_status |= SCB_STAT_RNR;
-        } else {
-            /* Propagate next free RBD offset to the next free RFD (82586 RFA chaining) */
-            if (next_rbd_off != ETH_82586_NULL_OFFSET) {
-                uint32_t next_rfd_addr = eth->scb_base + rfd_link;
-                if (next_rfd_addr + 8U <= sram_bytes) {
-                    uint16_t next_rfd_stat = sram_read16(io_sram, io_sram_words, next_rfd_addr);
-                    if ((next_rfd_stat & RFD_STAT_C) == 0U) {
-                        sram_write16(io_sram, io_sram_words, next_rfd_addr + 6U, next_rbd_off);
-                    }
-                }
-            }
-            if (rfd_s) {
-                eth->ru_state = SCB_RUS_SUSPENDED;
-                eth->scb_status |= SCB_STAT_RNR;
-            }
+        } else if (rfd_s) {
+            eth->ru_state = SCB_RUS_SUSPENDED;
+            eth->scb_status |= SCB_STAT_RNR;
         }
     }
 
@@ -600,6 +606,10 @@ static uint16_t eth_exec_cb_dump(const Eth82586 *eth, uint32_t cb_addr,
     /* Bytes 44..45: Last TDR Result (Word 11 <15:0>) */
     dump[44] = (uint8_t)(eth->last_tdr & 0xFFU);
     dump[45] = (uint8_t)((eth->last_tdr >> 8) & 0xFFU);
+
+    /* Bytes 76..77: Current RBD address (Word 19 <15:0>) */
+    dump[76] = (uint8_t)(eth->ru_cur_rbd_off & 0xFFU);
+    dump[77] = (uint8_t)((eth->ru_cur_rbd_off >> 8) & 0xFFU);
 
     /* Bytes 80..83: Next/Current RFD address (Word 20) */
     dump[80] = (uint8_t)(eth->ru_cur_rfd_off & 0xFFU);
@@ -784,6 +794,8 @@ static void eth_handle_ca(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_wo
     case SCB_OP_START:
         if (eth->ru_state != SCB_RUS_READY) {
             uint16_t rfa_off = sram_read16(io_sram, io_sram_words, scb_addr + 6U);
+            eth->ru_cur_rbd_off = ETH_82586_NULL_OFFSET;
+            eth->ru_first_frame = true;
             if (rfa_off != ETH_82586_NULL_OFFSET) {
                 eth->ru_cur_rfd_off = rfa_off;
                 eth->ru_state       = SCB_RUS_READY;
@@ -888,6 +900,8 @@ void eth_82586_reset(Eth82586 *eth) {
     eth->ru_state       = SCB_RUS_IDLE;
     eth->cu_next_cb_off = ETH_82586_NULL_OFFSET;
     eth->ru_cur_rfd_off = ETH_82586_NULL_OFFSET;
+    eth->ru_cur_rbd_off = ETH_82586_NULL_OFFSET;
+    eth->ru_first_frame = true;
     eth->num_mc_addrs   = 0U;
     eth->last_tdr       = 0U;
     memset(eth->ia_addr, 0, sizeof(eth->ia_addr));

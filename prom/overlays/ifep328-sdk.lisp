@@ -11,7 +11,8 @@
 (defconst IFEP328-OVERLAY-BASE       #xF8001100) ; Standard dynamic overlay load window
 (defconst IFEP328-VAR-STRING-POOL    #xF800C099) ; Overlay compressed-string table pointer
 (defconst IFEP328-VAR-TERMINAL-IO    #xF800C088) ; *terminal-io* stream object
-(defconst IFEP328-VAR-BOOT-DPN       #xF8040975) ; BOOT-FEP-KERNEL-DPN ((unit << 27) | dpn)
+(defconst IFEP328-BOOT-SPY-BLOCK-PTR #xFFFE0007) ; *BOOT-SPY-BLOCK-ADDRESS* in Wired Boot Comm Area
+(defconst IFEP328-BOOT-DPN-OFFSET    #x35)       ; BOOT-FEP-KERNEL-DPN offset within Boot Spy Block
 (defconst IFEP328-VAR-KERNEL-VERSION #xF8041000) ; FEP-COMMUNICATION-AREA kernel version (328)
 (defconst IFEP328-VAR-FEP-STARTUP    #xF8041002) ; (FUNCTION FEP-STARTUP) entry cell
 (defconst IFEP328-NIL-ADDR           #xF8041200) ; Canonical Zone 31 NIL symbol address

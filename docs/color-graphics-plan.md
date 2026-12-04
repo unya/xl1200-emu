@@ -39,7 +39,7 @@ All changes must preserve the invariants in [`emu/AGENTS.md`](../emu/AGENTS.md) 
 
 ## 3. Phase 1: Merlin-II VMEbus & VIC068 Bridge (Shared Foundation)
 
-> **Extracted Specification**: The shared Merlin-II VMEbus & VIC068 bridge (`emu/src/vme_bus.c`, `VmeDeviceOps` registry, polled `0x88000040..0x88000140` access, direct `PMA >= 0xC0000000` window with all 4 shuffle modes, VIC068 `BESR.VME-BERR` `#x20` latching on unmapped probes, and VME IRQ1–7 / IACK routing) is specified in [`docs/vme-bus-plan.md`](vme-bus-plan.md). Univision (`0x9000_0000`) and FrameThrower register directly onto that shared bus alongside `IVPV` (`0x1000_0000`).
+> **Extracted Specification**: The shared Merlin-II VMEbus & VIC068 bridge (`emu/src/vme_bus.c`, `VmeDeviceOps` registry, polled `0x88000000..0x880002FF` + shuffled `0x98/0xA8/0xB8_000080` access with big-endian VME lane placement, direct `PMA >= 0xC0000000` window with all 4 shuffle modes, VIC068 `BESR.VME-BERR` `#x20` at `0x8800022E`, and VME IRQ1–7 / `val == 8` IACK routing) is specified in [`docs/vme-bus-plan.md`](vme-bus-plan.md). Univision (`0x9000_0000`) and FrameThrower register directly onto that shared bus alongside `IVPV` (`0x1000_0000`).
 
 ---
 
@@ -47,8 +47,9 @@ All changes must preserve the invariants in [`emu/AGENTS.md`](../emu/AGENTS.md) 
 
 ### 4.1 Display Architecture (`emu/src/sdl_console.c`, `emu/src/ui_workbench.c`, `emu/src/main.c`)
 - **Dual-head by default** when a color board is attached:
-  - Window 1: Existing XL1200 monochrome B&W console (`1152×896` full or `1084×812` trimmed + `28 px` LED bezel + `28 px` `microui` top menu bar).
+  - Window 1: Existing XL1200 monochrome B&W console (`1152×880` full or `1084×812` trimmed + `28 px` LED bezel + `28 px` `microui` top menu bar).
   - Window 2: **Color Monitor window** (dynamically resized from `VmeDisplayInfo`, e.g. `1280×1024` for Univision / FrameThrower Sony CADBuffer, `640×480` / `768×576` for NTSC/PAL), rendered via an `SDL_PIXELFORMAT_ARGB8888` streaming texture updated at 60 Hz when `dirty_seq` changes.
+  - **Multi-Screen Mouse Switching (`Function-X`)**: Per `genera-original/sys.sct/color/genex/zoom.lisp:1565` (`(tv:add-function-key #/X 'exchange-mouse-screen "Mouse to the next screen")`), Genera moves the single SLB mouse cursor between the monochrome console and attached color screen(s) when the user presses **`Function-X`**. Both SDL3 windows must forward SLB keyboard/mouse events cleanly so `Function-X` switches the active Genera screen regardless of which host window currently holds focus.
 - **Single-head primary-console mode** (for FrameThrower CCU boot without B&W monitor): Optional flag `--color-primary` suppresses the B&W window and routes keyboard/mouse events from the Color window to the XL1200 SLB console.
 - **Workbench UI & Config Integration (`ui_workbench.c`, `emu_script.c`)**:
   - `Machine Setup` → `Firmware & Memory` (or `View` menu): Color board selector (`None` / `Univision UDC-3400` / `FrameThrower`) persisted in `(define-machine :color ...)`, plus `View -> Show Color Monitor` window toggle.
@@ -80,40 +81,44 @@ Add clean, opaque VME/color hooks to [`emu/include/ivory_core_api.h`](../emu/inc
 - `genera-original/sys.sct/color/univision.lisp.~249~`
 - `genera-original/sys.sct/color/univision-82786.lisp.~194~`
 - `genera-original/sys.sct/color/vme-color.lisp.~130~`
+- `genera-original/sys.sct/color/imach-common-color.lisp.~32~`
+- `genera-original/sys.sct/color/genex/zoom.lisp.~166~`
 - `genera-original/sys.sct/i-sys/console.lisp` (lines 449–558)
 
 ### 5.1 New Module: `emu/src/vme_univision.c`
 
-#### A. Memory Map (16 MB VME A32 Window, Default Base `0x90000000`)
+#### A. Memory Map & Per-Buffer Shuffle Modes (16 MB VME A32 Window, Default Base `0x90000000`)
 
-| Byte Offset | Size | Hardware Block |
-|---|---|---|
-| `+0x000000` | 4 B | **Status Register**: `<31:16>` Board ID = `0xC000`, `<9>` `VBLANK` (set during vertical retrace; write `1` to clear), `<8>` `786_RESET`, `<5>` `VIDEO_ENB`, `<2>` `INT`, `<1>` `INT_ENB` |
-| `+0x000004` | 4 B | **Interrupt Vector Register** |
-| `+0x000008` | 4 B | **Control Register**: `<15:12>` `BUFFER_SELECT`, `<10>` `XMODE` (1 = 8-bit indexed / plane-selected, 0 = 24/32-bit truecolor), `<7:4>` `ZOOM`, `<3>` `BURST`, `<1>` `VSB_ENB` |
-| `+0x00000C` | 4 B | **Plane Mask Register** (32-bit write-enable mask applied to CPU writes into main framebuffer) |
-| `+0x000100` | 16 B | **Red Brooktree Bt458 RAMDAC** (`+0` Addr, `+4` Color Palette, `+8` Control Regs `0x04..0x07`, `+12` Overlay Palette) |
-| `+0x000110` | 16 B | **Green Brooktree Bt458 RAMDAC** (same 4-register layout; also acts as `:single` RAMDAC in 8-bit mode) |
-| `+0x000120` | 16 B | **Blue Brooktree Bt458 RAMDAC** (same 4-register layout) |
-| `+0x000200` | 64 B | **Intel 82786 Registers** (`+0x04` BIU Control, `+0x06` Refresh, `+0x08` VRAM Control, `+0x0A..0x0E` Priorities, `+0x20` GP Opcode, `+0x22/24` Link L/H, `+0x26` Status, `+0x28/2A` PC L/H) |
-| `+0x100000` | 256 KiB | **Overlay 0 Framebuffer** (1 bpp, `2048 × 1024` bit-addressed) |
-| `+0x140000` | 256 KiB | **Overlay 1 Framebuffer** (1 bpp, `2048 × 1024` bit-addressed) |
-| `+0x180000` | 512 KiB | **82786 Display List SRAM** (accessed by Genera with `logxor index 1` halfword permutation) |
-| `+0x800000` | 8 MiB | **Main Framebuffer** (`2048 × 1024` pixels × 32 bpp; active visible area `1280 × 1024`; supports 8-bit, 24-bit, and 32-bit modes) |
+| Byte Offset | Size | VME Shuffle (`univision.lisp:601-625`) | Hardware Block |
+| :--- | :--- | :---: | :--- |
+| `+0x000000` | 4 B | `:none` | **Status Register**: `<31:16>` Board ID = `0xC000`, `<9>` `VBLANK` (set during vertical retrace; write `1` to clear), `<8>` `786_RESET`, `<5>` `VIDEO_ENB`, `<2>` `INT`, `<1>` `INT_ENB` |
+| `+0x000004` | 4 B | `:none` | **Interrupt Vector Register** |
+| `+0x000008` | 4 B | `:none` | **Control Register**: `<15:12>` `BUFFER_SELECT`, `<10>` `XMODE` (1 = 8-bit indexed / plane-selected, 0 = 24/32-bit truecolor), `<7:4>` `ZOOM`, `<3>` `BURST`, `<1>` `VSB_ENB` |
+| `+0x00000C` | 4 B | `:none` | **Plane Mask Register** (32-bit write-enable mask applied to CPU writes into main framebuffer) |
+| `+0x000100` | 16 B | `:none` | **Red Brooktree Bt458 RAMDAC** (`+0` Addr, `+4` Color Palette, `+8` Control Regs `0x04..0x07`, `+12` Overlay Palette; upper byte lanes `<31:8>` float high `0xFFFFFFxx`) |
+| `+0x000110` | 16 B | `:none` | **Green Brooktree Bt458 RAMDAC** (same 4-register layout; owns full `:rgb` 8-bit palette when probed as `:triple`) |
+| `+0x000120` | 16 B | `:none` | **Blue Brooktree Bt458 RAMDAC** (same 4-register layout) |
+| `+0x000200` | 64 B | `:none` | **Intel 82786 Registers** (`+0x04` BIU Control, `+0x06` Refresh, `+0x08` VRAM Control, `+0x0A..0x0E` Priorities, `+0x20` GP Opcode, `+0x22/24` Link L/H, `+0x26` Status / `POLL` bit `#o200`, `+0x28/2A` PC L/H) |
+| `+0x100000` | 256 KiB | **`:bit`** | **Overlay 0 Framebuffer** (1 bpp, `2048 × 1024` bit-addressed) |
+| `+0x140000` | 256 KiB | **`:bit`** | **Overlay 1 Framebuffer** (1 bpp, `2048 × 1024` bit-addressed) |
+| `+0x180000` | 512 KiB | `:none` | **82786 Display List SRAM** (accessed by Genera with `logxor index 1` halfword permutation) |
+| `+0x800000` | 8 MiB | **`:byte`** (8 bpp) / **`:none`** (24/32 bpp) | **Main Framebuffer** (`2048 × 1024` pixels × 32 bpp; active visible area `1280 × 1024`; supports 8-bit, 24-bit, and 32-bit modes) |
 
-#### B. Milestone 3a: Direct Framebuffer, Bt458 RAMDACs & Compositor
-1. **Board Detection & Setup**:
+#### B. Milestone 3a: Zero-GP Direct Framebuffer, Bt458 RAMDACs & Compositor
+1. **Board Detection, Zero-GP Bring-Up & VSYNC**:
    - Return `0xC0000000 | status_low` at `+0x000000` so `find-univision-controllers` detects the board at `0x90000000`.
+   - **Zero-GP Shortcut (`+0x226` `POLL = 1` + `remote-drawing-enabled = nil`)**: Before implementing the full Intel 82786 GP command-list interpreter (Milestone 3b), return `POLL = 1` (`0x0080` / `#o200`) in Intel 82786 Status (`+0x226`) so GP idle/halt probes never stall, and operate with `remote-drawing-enabled = nil` (`univision-82786.lisp:592, 826, 922`). Genera then draws every primitive directly into the VME main and overlay framebuffers using Ivory CPU instructions — delivering a complete 8-bit/24-bit/32-bit color display and overlays immediately in Milestone 3a.
    - Implement `plane-mask` (`+0x00000C`) gating on main framebuffer writes, and ensure the `0x59595959` `valid-byte-mask` probe (`univision.lisp:390-401`) reports all 4 bytes valid (`useful-bits-per-pixel = 32`, configurable to 24 or 8 if desired).
    - Advance a 60 Hz (`16,667 µs`) vertical retrace timer in `tick()`: latch `status-vblank` (`<9>`) so `:get-vertical-sync-with-timeout` succeeds immediately without spinning to timeout.
-2. **Three Brooktree Bt458 RAMDACs**:
-   - Each Bt458 maintains: 8-bit auto-incrementing address register, 256×8 main LUT, 4×8 overlay LUT, and control registers (`0x04` Read Mask, `0x05` Blink Mask, `0x06` Command Register — overlay enable bits `<1:0>` and RAM enable, `0x07` Test).
-   - Auto-increment semantics: writing/reading palette or overlay registers cycles R→G→B or single-channel per Bt458 datasheet and `univision.lisp:705-765`.
+2. **Three Brooktree Bt458 RAMDACs (`imach-common-color.lisp:351-391`, `univision.lisp:698-762`)**:
+   - **Floating-High Upper Byte Lanes (`0xF01` `ramdac-type` Probe)**: On UDC-3400 hardware, RAMDAC registers occupy only the low 8 bits (`<7:0>`) while upper lanes `<31:8>` float high (`0xFFFFFF00 | byte`). In `ramdac-type` (`imach-common-color.lisp:351-372`), Genera writes `0` to the address register, reads the data register 4 times, and inspects bits `<11:0>` of the address register: a triple-channel Bt458 auto-increments once every 3 RGB accesses (reaching `addr = 1` after 4 reads), so reading `0xFFFFFF01` yields **`0xF01` (`#o7401`) → `:triple`** (whereas a single-channel Bt457 returns `0xF03`/`0xF04` `#o7403`/`#o7404` → `:single`, and `0x000`/`0xFFF` → `:nonexistant`). Returning `0x00000001` without floating upper bits causes `ramdac-type` to fail with `:unknown`.
+   - **Per-DAC State**: Each Bt458 maintains an 8-bit auto-incrementing address register, 2-bit RGB sub-cycle counter (0→1→2→0, incrementing address on wrap), 256×3×8 main LUT (R/G/B triplets), 4×3×8 overlay LUT, and control registers (`0x04` Read Mask `rmask`, `0x05` Blink Mask, `0x06` Command Register `cmd` — `<6>` color palette RAM enable, `<1:0>` overlay plane enables — `0x07` Test).
+   - **`:triple` Green-Bt458 8-Bit Palette Ownership (`univision.lisp:703-741`)**: In `:independent` (24/32-bit truecolor) mode — or if `green-ramdac` is `:single` — Genera writes R, G, B channels independently across `red-ramdac`, `green-ramdac`, and `blue-ramdac`. In **8-bit indexed (`XMODE = 1`, non-`:independent`) mode** when `green-ramdac` is `:triple` (Bt458), Genera writes `:zero` to `red-ramdac` and `blue-ramdac` and programs the **entire 256×RGB main palette and 4×RGB overlay palette into `green-ramdac`** (`:rgb`).
 3. **Scanout Compositor (`render_rgba`)**:
    - Reads visible `1280 × 1024` (with `x-pan`, `y-pan`, `x-zoom`, `y-zoom`, `y-wrap` from 82786/control state) from the `2048 × 1024` framebuffer:
-     - **Truecolor (`XMODE = 0`)**: Extract R, G, B bytes from 32-bit pixel word, map through Red/Green/Blue Bt458 main LUTs.
-     - **8-bit Indexed (`XMODE = 1`)**: Extract byte selected by `BUFFER_SELECT`, map through RAMDAC LUTs (handling both 3-RAMDAC and `:single` green-RAMDAC RGB modes).
-     - **Overlays**: Combine 1-bit pixel from Overlay 0 (`bit 0`) and Overlay 1 (`bit 1`) into 2-bit overlay index `ov`; if overlay is enabled in Bt458 Command Reg `0x06` and `ov != 0`, substitute the Bt458 overlay palette RGB entry.
+     - **Truecolor (`XMODE = 0`)**: Extract R, G, B bytes from 32-bit pixel word, mask each byte with its RAMDAC's Read Mask `CR4` (`rmask`), and map through Red/Green/Blue Bt458 main LUTs.
+     - **8-bit Indexed (`XMODE = 1`)**: Extract byte selected by `BUFFER_SELECT`, mask with `green-ramdac`'s `rmask`, and look up the full RGB triplet from `green-ramdac`'s 256×3 LUT when `green-ramdac` is `:triple` (or R/G/B across the three DACs in `:single` mode).
+     - **Overlays & Opaque-Overlay Rule (`rmask` + `cmd[6] == 0 → ovl[0]`, `univision.lisp:743-762`)**: Combine 1-bit pixels from Overlay 0 (`bit 0`) and Overlay 1 (`bit 1`) and mask with Bt458 Command Register `CR6<1:0>` (`ov = raw_ov & (cmd & 3)`). If `ov != 0`, output overlay LUT entry `ovl[ov]`. If `ov == 0` **and `cmd[6] == 0`** (`CR6` bit 6 = Color Palette RAM Enable cleared, used by Genera's `:opaque` independent-overlay mode where `base-bit = #o0` instead of `#o100`), suppress the main framebuffer and output **`ovl[0]`** (opaque overlay background); otherwise output the main framebuffer pixel.
 
 #### C. Milestone 3b: Intel 82786 Graphics Processor (GP) Engine
 Genera's `82786-mixin` (`univision-82786.lisp`) builds command lists in `+0x180000` (mapped at 82786 internal address `0x280000`, with main FB at `0x000000`, overlay 0 at `0x200000`, overlay 1 at `0x240000`) and kicks execution by writing `GOTO` (`%82786-opcode = 0x02`) + `LINK_L/H`.
@@ -173,7 +178,7 @@ Because `microload-74.ibin` is undocumented proprietary microcode for custom Sym
 
 ### 7.1 Automated Unit Tests (`emu/tests/test_vme_color.c`)
 - **VMEbus**: Direct window `0xC0000000..0xFFFFFFFF` address calculation, all 4 shuffle modes, polled 8/16/32-bit reads & writes, unmapped address VME-BERR latching in `vic-bus-error-status`.
-- **Univision**: Board ID `#xC000` probe, `0x59595959` byte-mask test, plane-mask write gating, Bt458 auto-increment LUT & overlay compositing, 82786 GP command-list execution (`DEFINE_BITMAP`, `DRAW_RECTANGLE`, `DRAW_LINE`, `BITBLT_WITHIN_BITMAP`, `BITBLT_BETWEEN_BITMAPS`, custom halt opcodes `#xFF`/`#xFE`).
+- **Univision**: Board ID `#xC000` probe, `0x59595959` byte-mask test, plane-mask write gating, Bt458 floating-high `0xF01` (`#o7401`) `ramdac-type` probe, `:triple` green-Bt458 8-bit RGB LUT ownership, `rmask` + `cmd[6] == 0 → ovl[0]` opaque overlay compositing, `+0x226` `POLL = 1` zero-GP Milestone 3a path, per-buffer shuffles (`:byte` 8 bpp / `:none` 32 bpp / `:bit` overlays), and Milestone 3b 82786 GP command-list execution (`DEFINE_BITMAP`, `DRAW_RECTANGLE`, `DRAW_LINE`, `BITBLT_WITHIN_BITMAP`, `BITBLT_BETWEEN_BITMAPS`, custom halt opcodes `#xFF`/`#xFE`).
 - **FrameThrower**: ID-PROM probe, RAMDAC indirect palette writes (`#o41001540`), plane-mode register (`#o41001000`), loading `i328-framethrower.sync.~1~` into dual microcode banks, 1-bit & 32-bit RGBA scanout verification.
 
 ### 7.2 End-to-End Genera 8.3 Verification

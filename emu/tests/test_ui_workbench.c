@@ -4,7 +4,7 @@
  * test_ui_workbench.c — SDL3 Dummy-Driver Tests for microui Top Bar & Workbenches
  *
  * Verifies:
- *   1. Pure hardware capture sizes (1084x840 trim / 1152x924 full) are unaffected
+ *   1. Pure hardware capture sizes (1084x840 trim / 1152x908 full) are unaffected
  *      by the 22px microui top menu bar.
  *   2. Windowed viewport reserves top 22px menu bar with zero overlap against vram_rect.
  *   3. Fullscreen auto-hides the top menu bar (top_h == 0).
@@ -104,12 +104,12 @@ static void test_pure_capture_sizes(MerlinBoard *board, IvoryMem *mem) {
 
     board->console.overscan_trim = false;
     assert(video_rec_start(&rec, y4m_full, 10U, &board->console, mem, 1000U) == IVORY_OK);
-    assert(rec.width == 1152U && rec.height == 924U);
+    assert(rec.width == 1152U && rec.height == 908U);
     video_rec_stop(&rec, &board->console, mem);
     (void)emu_unlink_file(y4m_full);
 
     board->console.overscan_trim = true;
-    printf("PASS: test_pure_capture_sizes (1084x840 trim, 1152x924 full)\n");
+    printf("PASS: test_pure_capture_sizes (1084x840 trim, 1152x908 full)\n");
 }
 
 typedef struct MockPowerCtx {

@@ -27,6 +27,35 @@
   (memory-write (sp-pop))
   (ret-fixnum 0))
 
+;;; (scan-target tid) — probe one SCSI target (0..6) and record its bootable media in
+;;; VMA-SCSI-SCAN-TBL: 1 = FEPFS disk (dpn), 2 = ISO-9660 CD-ROM (lba), 0 = none. Returns kind.
+;;; Locals: lp0=boot location (dpn or lba)
+(defproc scan-target (1 1)
+  (push-n-nils (imm 1))
+  (call-void scan-tbl-set (push (fp 2)) (push-fixnum 0) (push-fixnum 0))
+  (call-void scan-tbl-set (push (fp 2)) (push-fixnum 1) (push-fixnum 0))
+  ;; 1. Try FEPFS hard disk probe
+  (call-val fepfs-probe-target (push (fp 2)))
+  (pop (lp 0))
+  (push (lp 0))
+  (zerop (sp-pop))
+  (branch-true stg-try-cd)
+  (call-void scan-tbl-set (push (fp 2)) (push-fixnum 0) (push-fixnum 1))
+  (call-void scan-tbl-set (push (fp 2)) (push-fixnum 1) (push (lp 0)))
+  (ret-fixnum 1)
+(:label stg-try-cd)
+  ;; 2. Try ISO-9660 CD-ROM probe
+  (call-val iso9660-probe-target (push (fp 2)))
+  (pop (lp 0))
+  (push (lp 0))
+  (zerop (sp-pop))
+  (branch-true stg-none)
+  (call-void scan-tbl-set (push (fp 2)) (push-fixnum 0) (push-fixnum 2))
+  (call-void scan-tbl-set (push (fp 2)) (push-fixnum 1) (push (lp 0)))
+  (ret-fixnum 2)
+(:label stg-none)
+  (ret-fixnum 0))
+
 ;;; (scsi-scan-all) — probe SCSI targets 0..6 for bootable FEPFS disks and ISO-9660 CD-ROMs
 ;;; Populates VMA-SCSI-SCAN-TBL (kind: 0=none, 1=FEPFS disk, 2=ISO-9660 CD-ROM; word 1=dpn/lba),
 ;;; sets VMA-G-ELIGIBLE-CNT and VMA-G-DEFAULT-TID (255 if none), returns eligible count.
@@ -45,29 +74,9 @@
   (lessp (imm 7))
   (branch-false ssa-pick-def)
 
-  (call-void scan-tbl-set (push (lp 0)) (push-fixnum 0) (push-fixnum 0))
-  (call-void scan-tbl-set (push (lp 0)) (push-fixnum 1) (push-fixnum 0))
-
-  ;; 1. Try FEPFS hard disk probe
-  (call-val fepfs-probe-target (push (lp 0)))
-  (pop (lp 1))
-  (push (lp 1))
-  (zerop (sp-pop))
-  (branch-true ssa-try-cd)
-  (call-void scan-tbl-set (push (lp 0)) (push-fixnum 0) (push-fixnum 1))
-  (call-void scan-tbl-set (push (lp 0)) (push-fixnum 1) (push (lp 1)))
-  (increment (lp 2))
-  (branch ssa-next)
-
-(:label ssa-try-cd)
-  ;; 2. Try ISO-9660 CD-ROM probe
-  (call-val iso9660-probe-target (push (lp 0)))
-  (pop (lp 1))
-  (push (lp 1))
+  (call-val scan-target (push (lp 0)))
   (zerop (sp-pop))
   (branch-true ssa-next)
-  (call-void scan-tbl-set (push (lp 0)) (push-fixnum 0) (push-fixnum 2))
-  (call-void scan-tbl-set (push (lp 0)) (push-fixnum 1) (push (lp 1)))
   (increment (lp 2))
 
 (:label ssa-next)
@@ -311,8 +320,12 @@
   (call-void console-putc (push-fixnum 13))
   (call-void console-putc (push-fixnum 10))
 
-  ;; Verify chosen target is eligible (kind != 0)
+  ;; Verify chosen target is eligible (kind != 0); if empty during initial scan, re-probe
+  ;; in case a CD-ROM was inserted or a disk spun up since power-on.
   (call-val scan-tbl-get (push (lp 1)) (push-fixnum 0))
+  (zerop (sp-pop))
+  (branch-false sbt-ok)
+  (call-val scan-target (push (lp 1)))
   (zerop (sp-pop))
   (branch-false sbt-ok)
 
@@ -414,7 +427,7 @@
 ;;; =========================================================================
 ;;; Diagnostic & Boot Menu String Constants (NUL-terminated packed LE 4-char/word)
 ;;; =========================================================================
-(defstring str-banner        "XL1200 Clean-Room SCSI/CD-ROM Boot PROM v1.1")
+(defstring str-banner        "XL1200 Clean-Room SCSI/CD-ROM Boot PROM v1.2")
 (defstring str-prompt-3s     "Press any key within 3s to select SCSI boot device... ")
 (defstring str-cnt-3         "3 ")
 (defstring str-cnt-2         "2 ")

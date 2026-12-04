@@ -13,7 +13,6 @@
 
 #include "ivory_emu.h"
 
-#include <math.h>
 #include <string.h>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -78,12 +77,6 @@ static inline IvoryWord make_t(void) {
 
 static inline IvoryWord make_fixnum(int32_t v) {
     return ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)v);
-}
-
-static inline IvoryWord make_single_float(float f) {
-    uint32_t bits = 0U;
-    memcpy(&bits, &f, sizeof(bits));
-    return ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT, bits);
 }
 
 static inline bool is_numeric_dtp(uint32_t dtp) {
@@ -390,6 +383,15 @@ static IvoryStatus exec_binary_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr, bo
             return ivory_cpu_push(cpu, make_fixnum((int32_t)d));
         }
         case OP_MULTIPLY: {
+            if ((cpu->fp_coprocessor_present & 1U) != 0U) {
+                ivory_fpa_write(cpu, 0374U, arg1);
+                ivory_fpa_write(cpu, 0375U, arg2);
+                IvoryWord res = ivory_fpa_read(cpu, 0400U);
+                if (ISA_UNLIKELY(res.q.data_type != DTP_SINGLE_FLOAT)) {
+                    return take_arith_trap2(cpu, opcode, arg1, arg2);
+                }
+                return ivory_cpu_push(cpu, make_fixnum(res.fixnum.value));
+            }
             int64_t p = (int64_t)a * (int64_t)b;
             if (ISA_UNLIKELY(p < INT32_MIN || p > INT32_MAX)) {
                 return take_arith_trap2(cpu, opcode, arg1, arg2);
@@ -532,25 +534,9 @@ static IvoryStatus exec_binary_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr, bo
             }
             return take_arith_trap2(cpu, opcode, arg1, arg2);
         }
-        float fa = arg1.single_float.value;
-        float fb = arg2.single_float.value;
-        switch (opcode) {
-        case OP_MIN:
-            if (isnan(fa) || isnan(fb)) {
-                return take_arith_trap2(cpu, opcode, arg1, arg2);
-            }
-            return ivory_cpu_push(cpu, make_single_float((fa < fb) ? fa : fb));
-        case OP_MAX:
-            if (isnan(fa) || isnan(fb)) {
-                return take_arith_trap2(cpu, opcode, arg1, arg2);
-            }
-            return ivory_cpu_push(cpu, make_single_float((fa > fb) ? fa : fb));
-        default:
-            break;
-        }
     }
 
-    /* Mixed types, extended numbers (bignum, ratio, double-float, complex), or FPA absent */
+    /* Mixed types, non-FPA single-float ops (MIN/MAX), extended numbers, or FPA absent */
     return take_arith_trap2(cpu, opcode, arg1, arg2);
 }
 
@@ -735,15 +721,12 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
         }
         if (dtp == DTP_SINGLE_FLOAT && (cpu->fp_coprocessor_present & 1U) != 0U) {
-            uint32_t u = (uint32_t)arg.q.pointer;
-            uint32_t exp = (u >> 23) & 0xFFU;
-            uint32_t frac = u & UINT32_C(0x007FFFFF);
-            if (ISA_UNLIKELY(exp == 0xFFU || (exp == 0U && frac != 0U))) {
+            ivory_fpa_write(cpu, 0061U, arg);
+            IvoryWord res = ivory_fpa_read(cpu, 0002U);
+            if (ISA_UNLIKELY(res.q.data_type != DTP_SINGLE_FLOAT)) {
                 return take_arith_trap1(cpu, opcode, arg);
             }
-            return ivory_cpu_push(
-                cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SINGLE_FLOAT,
-                                     u ^ UINT32_C(0x80000000)));
+            return ivory_cpu_push(cpu, res);
         }
         return take_arith_trap1(cpu, opcode, arg);
     }
@@ -779,11 +762,6 @@ IvoryStatus ivory_isa_exec_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         }
         if (ISA_UNLIKELY(!is_numeric_dtp(dtp))) {
             return trap_error(cpu, ea, IVORY_REV4_USTATE_WTA_ARG1_NUMBER);
-        }
-        if (dtp == DTP_SINGLE_FLOAT && (cpu->fp_coprocessor_present & 1U) != 0U) {
-            float fv = w.single_float.value;
-            w.single_float.value = (opcode == OP_INCREMENT) ? (fv + 1.0f) : (fv - 1.0f);
-            return ivory_cpu_write_stack(cpu, ea, w);
         }
         return take_instr_trap1(cpu, opcode, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea));
     }

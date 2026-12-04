@@ -2075,6 +2075,11 @@ static s7_pointer scm_emu_rtc_year(s7_scheme *sc, s7_pointer args) {
     return s7_make_integer(sc, (s7_int)(target_utc - now_utc));
 }
 
+static s7_pointer scm_emu_rtc_shift_28y(s7_scheme *sc, s7_pointer args) {
+    (void)args;
+    return s7_make_integer(sc, (s7_int)XL1200_RTC_Y2K_SHIFT_SEC);
+}
+
 static s7_pointer scm_emu_push_named_key(s7_scheme *sc, s7_pointer args) {
     EmuScriptCtx *ctx = ctx_from_s7(sc);
     const IvoryCoreApi *api = ctx ? host_api(ctx->host) : NULL;
@@ -2723,6 +2728,8 @@ EmuScriptCtx *emu_script_create(EmuScriptHost *host, char *err_buf, size_t err_c
                        "(emu/nvram-save [path]) persist MK48T02 NVRAM to file");
     s7_define_function(sc, "emu/rtc-year", scm_emu_rtc_year, 1, 5, false,
                        "(emu/rtc-year year [month day hour min sec]) compute :rtc-offset");
+    s7_define_function(sc, "emu/rtc-shift-28y", scm_emu_rtc_shift_28y, 0, 0, false,
+                       "(emu/rtc-shift-28y) return -28-year Y2K :rtc-offset (-883612800 s)");
     s7_define_function(sc, "emu/mouse", scm_emu_mouse, 2, 1, false,
                        "(emu/mouse dx dy [buttons]) inject relative mouse packet");
     s7_define_function(sc, "emu/%push-named-key", scm_emu_push_named_key, 3, 0, false,

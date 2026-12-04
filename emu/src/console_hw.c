@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: MIT
  *
  * console_hw.c — Symbolics XL1200 Console, Dual-Channel SCN68562 DUSCC (Ch. A/B),
- *                4-Channel Intel 8237A DMAC, Am8158 Video Timing, Video/Audio
- *                Control, and SLB Input Hardware
+ *                4-Channel Intel 8237A DMAC, Signetics SCN2674 AVDC Video Timing,
+ *                Video/Audio Control, and SLB Input Hardware
  *
  * From-scratch implementation documented from:
  *   - emu/include/{ivory_hw.h, ivory_emu.h}
@@ -111,14 +111,24 @@
 #define DMAC_REG_WRITE_ALL_MASK   0x0FU
 
 /* Video / Audio control bits (console.lisp:117-121) */
-#define XL1200_VRAM_STRIDE_WORDS  UINT32_C(64)   /* 2048-px power-of-two HW stride */
-#define VIDEO_CTRL_BOW_MODE       UINT32_C(0x01) /* <0>: 0=BOW, 1=WOB         */
-#define VIDEO_CTRL_ENABLE         UINT32_C(0x02) /* <1>: 1=enabled            */
-#define VIDEO_CTRL_BLACK_MODE     UINT32_C(0x04) /* <2>: 1=forced black       */
-#define VIDEO_CTRL_AUDIO_ENABLE   UINT32_C(0x08) /* <3>: audio enable         */
-#define VIDEO_CTRL_AUDIO_FREQ     UINT32_C(0x10) /* <4>: audio frequency      */
+#define XL1200_VRAM_STRIDE_WORDS  UINT32_C(64)         /* 2048-px power-of-two HW stride */
+#define VIDEO_CTRL_BOW_MODE       UINT32_C(0x01)       /* <0>: 0=BOW, 1=WOB         */
+#define VIDEO_CTRL_ENABLE         UINT32_C(0x02)       /* <1>: 1=enabled            */
+#define VIDEO_CTRL_BLACK_MODE     UINT32_C(0x04)       /* <2>: 1=forced black       */
+#define VIDEO_CTRL_AUDIO_ENABLE   UINT32_C(0x08)       /* <3>: audio enable         */
+#define VIDEO_CTRL_AUDIO_FREQ     UINT32_C(0x10)       /* <4>: audio frequency      */
+#define VIDEO_CTRL_VRETRACE       UINT32_C(0x80000000) /* <31> (RO): vertical retrace */
 #define VIDEO_CTRL_MASK           UINT32_C(0x1F)
 #define VIDEO_CTRL_RENDER_MASK    (VIDEO_CTRL_BOW_MODE | VIDEO_CTRL_ENABLE | VIDEO_CTRL_BLACK_MODE)
+
+/* SLB host->console TX command state & defaults (packed in con->slb_cmd_state) */
+#define SLB_CMD_STATE_MASK        0x03U /* bits <1:0>: Ch.A TX parser state  */
+#define SLB_CMD_IDLE              0x00U
+#define SLB_CMD_BRIGHTNESS_LO     0x01U /* 0x90 waiting for 7-bit data byte  */
+#define SLB_CMD_BRIGHTNESS_HI     0x02U /* 0x91 waiting for 7-bit data byte  */
+#define SLB_CMD_VOLUME            0x03U /* 0x92 waiting for 6-bit data byte  */
+#define SLB_SWITCHPACK_DEFAULT    0x06U /* 80 MHz B&W monitor switchpack     */
+#define SLB_PKT_ALL_KEYS_UP       UINT16_C(0xA000)
 
 /* SLB 16-bit console input packet types (wired-console.lisp:275-283) */
 #define SLB_TYPE_MOUSE_SWITCH     0U
@@ -373,6 +383,100 @@ static uint8_t duscc_compute_gsr(const Xl1200Console *con) {
     return (uint8_t)(gsr | con->duscc_regs[DUSCC_REG_GSR]);
 }
 
+static uint8_t slb_get_cmd_state(const Xl1200Console *con) {
+    return (uint8_t)(con->slb_cmd_state & SLB_CMD_STATE_MASK);
+}
+
+static void slb_set_cmd_state(Xl1200Console *con, uint8_t st) {
+    con->slb_cmd_state = (uint8_t)((con->slb_cmd_state & (uint8_t)~SLB_CMD_STATE_MASK) |
+                                   (st & SLB_CMD_STATE_MASK));
+}
+
+static uint8_t slb_get_held_keys(const Xl1200Console *con) {
+    return (uint8_t)((con->slb_cmd_state >> 2) & 0x3FU);
+}
+
+static void slb_set_held_keys(Xl1200Console *con, uint8_t count) {
+    if (count > 63U) {
+        count = 63U;
+    }
+    con->slb_cmd_state = (uint8_t)((con->slb_cmd_state & SLB_CMD_STATE_MASK) |
+                                   (uint8_t)(count << 2));
+}
+
+/*
+ * SLB Console Command Responder (Ch. A TX -> Ch. A RX status packets).
+ * Verified against genera-original/sys.sct/i-sys/console.lisp:237-244,350-364
+ * and genera-original/sys.sct/l-sys/wired-console.lisp:311-326:
+ *   - 0x80 (%CONSOLE-INITIALIZE-CONSOLE): queue 2-byte STATUS subtype 2
+ *       (0xB4 | (switchpack >> 7), switchpack & 0x7F; default 0x06 = 80 MHz B&W)
+ *   - 0x90/0x91 + val (%CONSOLE-SET-BRIGHTNESS): store brightness, reply subtype 0
+ *   - 0x92 + val (%CONSOLE-SET-VOLUME): store volume (val & 0x3F), reply subtype 1
+ */
+static void slb_handle_tx_byte(Xl1200Console *con, uint8_t val) {
+    if ((val & 0x80U) != 0U) {
+        slb_set_cmd_state(con, SLB_CMD_IDLE);
+        if (val == 0x80U) {
+            uint8_t sp = con->slb_switchpack;
+            (void)rx_ch_push(con, 0U, (uint8_t)(0xB4U | ((sp >> 7) & 1U)));
+            (void)rx_ch_push(con, 0U, (uint8_t)(sp & 0x7FU));
+        } else if (val == 0x90U) {
+            slb_set_cmd_state(con, SLB_CMD_BRIGHTNESS_LO);
+        } else if (val == 0x91U) {
+            slb_set_cmd_state(con, SLB_CMD_BRIGHTNESS_HI);
+        } else if (val == 0x92U) {
+            slb_set_cmd_state(con, SLB_CMD_VOLUME);
+        }
+        return;
+    }
+
+    uint8_t st = slb_get_cmd_state(con);
+    slb_set_cmd_state(con, SLB_CMD_IDLE);
+    if (st == SLB_CMD_BRIGHTNESS_LO || st == SLB_CMD_BRIGHTNESS_HI) {
+        uint8_t b = (uint8_t)(((st == SLB_CMD_BRIGHTNESS_HI) ? 0x80U : 0x00U) | (val & 0x7FU));
+        con->slb_brightness = b;
+        (void)rx_ch_push(con, 0U, (uint8_t)(0xB0U | ((b >> 7) & 1U)));
+        (void)rx_ch_push(con, 0U, (uint8_t)(b & 0x7FU));
+    } else if (st == SLB_CMD_VOLUME) {
+        uint8_t v = (uint8_t)(val & 0x3FU);
+        con->slb_volume = v;
+        (void)rx_ch_push(con, 0U, 0xB2U);
+        (void)rx_ch_push(con, 0U, v);
+    }
+}
+
+/*
+ * Decode Signetics SCN2674 AVDC raster geometry from IR0..IR7
+ * (docs/hardware-reference/05-xl1200-workstation-peripherals.md §2.2):
+ *   width  = (IR5 + 1) * 32
+ *   height = (IR4 + 1) * ((IR0 >> 3) + 1)
+ * e.g. :80MHZ (56 14 9 2 109 35 0 192) & :MONITERM (56 14 9 4 109 35 0 192) -> 1152x880.
+ */
+static void scn2674_update_raster(Xl1200Console *con) {
+    uint8_t ir0 = con->video_8158_regs[0];
+    uint8_t ir4 = con->video_8158_regs[4];
+    uint8_t ir5 = con->video_8158_regs[5];
+    if (ir0 == 0U || ir4 == 0U || ir5 == 0U) {
+        return;
+    }
+    uint32_t lines_per_row = (((uint32_t)ir0 >> 3) & 0x0FU) + 1U;
+    uint32_t active_rows = ((uint32_t)ir4 & 0x7FU) + 1U;
+    uint32_t active_chars = (uint32_t)ir5 + 1U;
+    uint32_t w = active_chars * 32U;
+    uint32_t h = active_rows * lines_per_row;
+    if (w >= 64U && w <= 2048U && h >= 64U && h <= 1024U) {
+        con->width = w;
+        con->height = h;
+        if (!con->overscan_trim) {
+            con->view_x = 0U;
+            con->view_y = 0U;
+            con->view_w = w;
+            con->view_h = h;
+        }
+        con->vram_dirty = true;
+    }
+}
+
 static void duscc_tx_byte(Xl1200Console *con, uint8_t ch, uint8_t val) {
     uint8_t idx = ch & 1U;
     uint32_t ch_base = (idx == 0U) ? 0U : DUSCC_CHAN_BIT;
@@ -390,10 +494,13 @@ static void duscc_tx_byte(Xl1200Console *con, uint8_t ch, uint8_t val) {
      * CMR2<7:6> (:channel-conn, channel-defs.lisp:311):
      *   0 = :normal, 1 = :auto-echo, 2 = :local loopback.
      * In local loopback mode, transmitted bytes loop straight back into RX FIFO.
+     * Otherwise on Ch. A, feed the SLB host->console command responder.
      */
     uint8_t conn_mode = (uint8_t)((con->duscc_regs[ch_base | DUSCC_REG_CMR2] >> 6) & 3U);
     if (conn_mode == 2U) {
         (void)rx_ch_push(con, idx, val);
+    } else if (idx == 0U) {
+        slb_handle_tx_byte(con, val);
     }
 
     duscc_update_irqs(con);
@@ -435,6 +542,7 @@ static void console_reset_serial_chips(Xl1200Console *con) {
 
     con->scc_irq_pending = false;
     con->dmac_irq_pending = false;
+    slb_set_cmd_state(con, SLB_CMD_IDLE);
     sync_legacy_irq(con);
 }
 
@@ -1002,6 +1110,10 @@ void console_hw_init(Xl1200Console *con, bool headless) {
     con->view_y = XL1200_OVERSCAN_TRIM_Y;
     con->view_w = XL1200_OVERSCAN_TRIM_W;
     con->view_h = XL1200_OVERSCAN_TRIM_H;
+    con->slb_brightness = 70U;
+    con->slb_volume = 32U;
+    con->slb_switchpack = SLB_SWITCHPACK_DEFAULT;
+    con->console_typematic = false;
     console_hw_reset(con);
 }
 
@@ -1009,14 +1121,16 @@ void console_hw_reset(Xl1200Console *con) {
     if (!con) {
         return;
     }
-    if (con->width == 0U) {
-        con->width = XL1200_CONSOLE_WIDTH;
-    }
-    if (con->height == 0U) {
-        con->height = XL1200_CONSOLE_HEIGHT;
-    }
+    bool was_zero_init = (con->width == 0U && con->height == 0U);
+    con->width = XL1200_CONSOLE_WIDTH;
+    con->height = XL1200_CONSOLE_HEIGHT;
     if (con->words_per_line == 0U) {
         con->words_per_line = XL1200_VRAM_STRIDE_WORDS;
+    }
+    if (was_zero_init && con->slb_switchpack == 0U) {
+        con->slb_switchpack = SLB_SWITCHPACK_DEFAULT;
+        con->slb_brightness = 70U;
+        con->slb_volume = 32U;
     }
     if (con->view_w == 0U || con->view_h == 0U) {
         if (con->overscan_trim) {
@@ -1064,6 +1178,7 @@ void console_hw_reset(Xl1200Console *con) {
     con->scsi_led_hold = 0U;
     con->kbd_mod_mask = 0U;
     con->kbd_nmi_pending = false;
+    con->slb_cmd_state = 0U;
     con->last_eth_tx = 0U;
     con->last_eth_rx = 0U;
     con->last_eth_cd = 0U;
@@ -1078,7 +1193,22 @@ uint32_t console_hw_read(Xl1200Console *con, uint32_t pma) {
     }
 
     if (pma == MERLIN_SERIAL_CTRL_PMA) {
-        return con->serial_ctrl & (SERIAL_CTRL_RO_MASK | SERIAL_CTRL_RW_MASK);
+        /*
+         * Bits <9> DSR and <8> RI are read-only active-low RS-232 bulkhead (Ch. B)
+         * modem status inputs (channel-defs.lisp:231-232, merlin-interface.lisp:240-248):
+         *   0 = asserted (true), 1 = deasserted (false).
+         */
+        uint32_t ro_bits = SERIAL_CTRL_RO_MASK;
+        if (con->serial_cb.modem_status != NULL) {
+            uint8_t mstat = con->serial_cb.modem_status(con->serial_cb.ctx, 1U);
+            if ((mstat & 0x02U) != 0U) {
+                ro_bits &= ~UINT32_C(0x0200); /* <9> DSR asserted (active-low) */
+            }
+            if ((mstat & 0x01U) != 0U) {
+                ro_bits &= ~UINT32_C(0x0100); /* <8> RI asserted (active-low) */
+            }
+        }
+        return (con->serial_ctrl & SERIAL_CTRL_RW_MASK) | ro_bits;
     }
 
     /*
@@ -1109,17 +1239,25 @@ uint32_t console_hw_read(Xl1200Console *con, uint32_t pma) {
     }
 
     if (pma == MERLIN_VIDEO_CTRL_PMA) {
-        return con->video_ctrl & VIDEO_CTRL_MASK;
+        uint32_t ret = con->video_ctrl & VIDEO_CTRL_MASK;
+        uint32_t vpos = con->video_vpos & 0x3FFU;
+        if (vpos == 0U || (con->height != 0U && vpos >= con->height)) {
+            ret |= VIDEO_CTRL_VRETRACE;
+            con->video_vpos = 1U;
+        } else {
+            con->video_vpos = 0U;
+        }
+        return ret;
     }
 
-    if (pma == MERLIN_VIDEO_8158_DATA_PMA) {
+    if (pma == MERLIN_VIDEO_SCN2674_DATA_PMA) {
         uint8_t idx = (uint8_t)(con->video_8158_idx & 0x0FU);
         uint8_t val = con->video_8158_regs[idx];
         con->video_8158_idx = (uint8_t)((idx + 1U) & 0x0FU);
         return (uint32_t)val;
     }
 
-    if (pma == MERLIN_VIDEO_8158_CTRL_PMA) {
+    if (pma == MERLIN_VIDEO_SCN2674_CTRL_PMA) {
         return (uint32_t)con->video_8158_ctrl;
     }
 
@@ -1190,16 +1328,32 @@ void console_hw_write(Xl1200Console *con, uint32_t pma, uint32_t value) {
         return;
     }
 
-    if (pma == MERLIN_VIDEO_8158_DATA_PMA) {
+    if (pma == MERLIN_VIDEO_SCN2674_DATA_PMA) {
         uint8_t idx = (uint8_t)(con->video_8158_idx & 0x0FU);
         con->video_8158_regs[idx] = (uint8_t)(value & 0xFFU);
         con->video_8158_idx = (uint8_t)((idx + 1U) & 0x0FU);
+        if (idx == 0U || idx == 4U || idx == 5U) {
+            scn2674_update_raster(con);
+        }
         return;
     }
 
-    if (pma == MERLIN_VIDEO_8158_CTRL_PMA) {
-        con->video_8158_ctrl = (uint8_t)(value & 0xFFU);
-        con->video_8158_idx = 0U;
+    if (pma == MERLIN_VIDEO_SCN2674_CTRL_PMA) {
+        uint8_t cmd = (uint8_t)(value & 0xFFU);
+        con->video_8158_ctrl = cmd;
+        if ((cmd & 0xF0U) == 0x10U) {
+            /* SCN2674 Load Initialization Register Pointer (0x10 | n) */
+            con->video_8158_idx = (uint8_t)(cmd & 0x0FU);
+        } else if (cmd == 0x00U) {
+            /* SCN2674 Master Reset (written twice by IFEP/PROM) */
+            con->video_8158_idx = 0U;
+        } else if (cmd == 0x29U) {
+            /* SCN2674 Display On: apply programmed IR0..IR7 raster geometry */
+            scn2674_update_raster(con);
+            con->video_8158_idx = 0U;
+        } else {
+            con->video_8158_idx = 0U;
+        }
         return;
     }
 }
@@ -1220,6 +1374,7 @@ void console_hw_push_key(Xl1200Console *con, uint16_t key_packet) {
     uint8_t key_num = (uint8_t)(key_packet & 0x7FU);
     if (pkt_type == SLB_TYPE_ALL_KEYS_UP) {
         con->kbd_mod_mask = 0U;
+        slb_set_held_keys(con, 0U);
     } else if (pkt_type == SLB_TYPE_KEY_DOWN || pkt_type == SLB_TYPE_KEY_UP) {
         uint8_t mod_bit = 0U;
         switch (key_num) {
@@ -1233,6 +1388,10 @@ void console_hw_push_key(Xl1200Console *con, uint16_t key_packet) {
         }
         if (pkt_type == SLB_TYPE_KEY_DOWN) {
             con->kbd_mod_mask |= mod_bit;
+            uint8_t held = slb_get_held_keys(con);
+            if (held < 63U) {
+                slb_set_held_keys(con, (uint8_t)(held + 1U));
+            }
             if (key_num == SLB_KEY_FUNCTION &&
                 (con->kbd_mod_mask & SLB_MOD_CTRL_MASK) != 0U &&
                 (con->kbd_mod_mask & SLB_MOD_HYPER_MASK) != 0U &&
@@ -1241,6 +1400,17 @@ void console_hw_push_key(Xl1200Console *con, uint16_t key_packet) {
             }
         } else {
             con->kbd_mod_mask &= (uint8_t)~mod_bit;
+            uint8_t held = slb_get_held_keys(con);
+            if (held > 0U) {
+                held--;
+                slb_set_held_keys(con, held);
+                if (held == 0U) {
+                    /* Authentic SLB keyboards emit ALL-KEYS-UP (0xA0 0x00) when idle. */
+                    con->kbd_mod_mask = 0U;
+                    kbd_queue_push(con, SLB_PKT_ALL_KEYS_UP);
+                    slb_enqueue_wire_bytes(con, SLB_PKT_ALL_KEYS_UP);
+                }
+            }
         }
     }
 

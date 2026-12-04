@@ -181,6 +181,10 @@ static IvoryStatus array_read_element(IvoryCpu *cpu, uint32_t base_vma, IvoryDat
         return IVORY_OK;
     }
 
+    if (packing > 0U && raw.q.data_type != DTP_FIXNUM) {
+        return trap_error(cpu, word_vma, IVORY_REV4_USTATE_BYTE_ARRAY_WORD_TYPE_CHECK);
+    }
+
     uint32_t bits_per_elt = 32U >> packing;
     uint32_t sub_idx = eff_index & ((1U << packing) - 1U);
     uint32_t shift = sub_idx * bits_per_elt;
@@ -344,8 +348,13 @@ static IvoryStatus refresh_short_array_register(IvoryCpu *cpu, uint32_t ea, uint
     }
 
     uint32_t dtp = (uint32_t)array_w.q.data_type;
-    if (dtp != DTP_ARRAY && dtp != DTP_STRING) {
+    if (dtp == DTP_ARRAY_INSTANCE || dtp == DTP_STRING_INSTANCE ||
+        dtp == DTP_SPARE_POINTER_1 || dtp == DTP_SPARE_POINTER_2) {
+        /* Instruction exception handled by caller (long/instance/spare arrays) */
         return IVORY_OK;
+    }
+    if (dtp != DTP_ARRAY && dtp != DTP_STRING) {
+        return trap_error(cpu, ea, IVORY_REV4_USTATE_ARRAY_REG_FORMAT_ERROR);
     }
 
     uint32_t hdr_vma = array_w.q.pointer;
@@ -357,8 +366,10 @@ static IvoryStatus refresh_short_array_register(IvoryCpu *cpu, uint32_t ea, uint
     }
 
     if (hdr.q.data_type != DTP_HEADER_I ||
-        hdr.array_header.header_type != IVORY_HEADER_I_ARRAY ||
-        hdr.array_header.long_prefix_bit != 0U) {
+        hdr.array_header.header_type != IVORY_HEADER_I_ARRAY) {
+        return trap_error(cpu, hdr_vma, IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
+    }
+    if (hdr.array_header.long_prefix_bit != 0U) {
         return IVORY_OK;
     }
 
@@ -444,6 +455,17 @@ static IvoryStatus resolve_self_slot_mapped(IvoryCpu *cpu, uint32_t opcode,
     if (entry.q.data_type != DTP_FIXNUM) {
         *out_handled = true;
         if (has_val) {
+            /* Per debugger/itrap.lisp:1340-1342, MOVEM-INSTANCE-VARIABLE pops VAL
+             * before taking the instruction exception so (VALUES VAL) restores it
+             * without leaking a stack word. */
+            if (opcode == OP_MOVEM_INSTANCE_VARIABLE) {
+                IvoryWord popped_val;
+                st = ivory_cpu_pop(cpu, &popped_val);
+                if (st != IVORY_OK) {
+                    return st;
+                }
+                val = popped_val;
+            }
             return take_instr_trap2(cpu, opcode, val, idx_w);
         }
         return take_instr_trap1(cpu, opcode, idx_w);
@@ -551,29 +573,8 @@ static IvoryStatus resolve_arbitrary_instance_slot(IvoryCpu *cpu, IvoryWord inst
 }
 
 /* ========================================================================== *
- * Logic Variable & Unification Helpers                                       *
+ * Generic Function & Message Dispatch Helpers                                *
  * ========================================================================== */
-
-static IvoryStatus deref_logic_var(IvoryCpu *cpu, IvoryWord w, IvoryWord *out) {
-    IvoryWord cur = w;
-    for (uint32_t hop = 0U; hop < IVORY_EMU_MAX_INDIRECTIONS; hop++) {
-        if (cur.q.data_type != DTP_LOGIC_VARIABLE) {
-            *out = cur;
-            return IVORY_OK;
-        }
-        IvoryWord next;
-        IvoryStatus st = ivory_fast_data_read(cpu, cur.q.pointer, DTP_LOCATIVE, &next);
-        if (st != IVORY_OK) {
-            return st;
-        }
-        if (next.q.data_type == DTP_LOGIC_VARIABLE && next.q.pointer == cur.q.pointer) {
-            *out = cur;
-            return IVORY_OK;
-        }
-        cur = next;
-    }
-    return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_MEMORY_DATA_ERROR);
-}
 
 static IvoryStatus exec_generic_or_message_dispatch(IvoryCpu *cpu, bool is_message) {
     if (cpu->cr.bits.argument_size < 4U) {
@@ -1533,13 +1534,9 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                                      IVORY_MEM_DATA_WRITE, tos, NULL);
     }
 
-    /* Instance Variables (Mapped Self) */
+    /* Instance Variables (Mapped Self): raw 8-bit immediate in <7:0>, ignoring mode <9:8> */
     case OP_PUSH_INSTANCE_VARIABLE: {
-        IvoryWord idx_w;
-        st = ivory_cpu_resolve_operand(cpu, instr, false, false, &idx_w);
-        if (st != IVORY_OK) {
-            return st;
-        }
+        IvoryWord idx_w = make_fixnum((int32_t)(uint32_t)instr.stack_op.offset);
         uint32_t slot_vma = 0U;
         bool handled = false;
         st = resolve_self_slot_mapped(cpu, opcode, idx_w, false, make_nil(), &slot_vma, &handled);
@@ -1556,11 +1553,8 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
     }
 
     case OP_POP_INSTANCE_VARIABLE: {
-        IvoryWord idx_w, val_w;
-        st = ivory_cpu_resolve_operand(cpu, instr, false, false, &idx_w);
-        if (st != IVORY_OK) {
-            return st;
-        }
+        IvoryWord idx_w = make_fixnum((int32_t)(uint32_t)instr.stack_op.offset);
+        IvoryWord val_w;
         st = ivory_cpu_pop(cpu, &val_w);
         if (st != IVORY_OK) {
             return st;
@@ -1576,11 +1570,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
     }
 
     case OP_MOVEM_INSTANCE_VARIABLE: {
-        IvoryWord idx_w;
-        st = ivory_cpu_resolve_operand(cpu, instr, false, false, &idx_w);
-        if (st != IVORY_OK) {
-            return st;
-        }
+        IvoryWord idx_w = make_fixnum((int32_t)(uint32_t)instr.stack_op.offset);
         IvoryWord tos = ivory_cpu_tos(cpu);
         uint32_t slot_vma = 0U;
         bool handled = false;
@@ -1593,11 +1583,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
     }
 
     case OP_PUSH_ADDRESS_INSTANCE_VARIABLE: {
-        IvoryWord idx_w;
-        st = ivory_cpu_resolve_operand(cpu, instr, false, false, &idx_w);
-        if (st != IVORY_OK) {
-            return st;
-        }
+        IvoryWord idx_w = make_fixnum((int32_t)(uint32_t)instr.stack_op.offset);
         uint32_t slot_vma = 0U;
         bool handled = false;
         st = resolve_self_slot_mapped(cpu, opcode, idx_w, false, make_nil(), &slot_vma, &handled);
@@ -1607,13 +1593,9 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         return ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, slot_vma));
     }
 
-    /* Instance Variables (Ordered Self) */
+    /* Instance Variables (Ordered Self): raw 8-bit immediate in <7:0>, ignoring mode <9:8> */
     case OP_PUSH_INSTANCE_VARIABLE_ORDERED: {
-        IvoryWord off_w;
-        st = ivory_cpu_resolve_operand(cpu, instr, false, false, &off_w);
-        if (st != IVORY_OK) {
-            return st;
-        }
+        IvoryWord off_w = make_fixnum((int32_t)(uint32_t)instr.stack_op.offset);
         uint32_t slot_vma = 0U;
         st = resolve_self_slot_ordered(cpu, off_w, false, &slot_vma);
         if (st != IVORY_OK) {
@@ -1629,11 +1611,8 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
     }
 
     case OP_POP_INSTANCE_VARIABLE_ORDERED: {
-        IvoryWord off_w, val_w;
-        st = ivory_cpu_resolve_operand(cpu, instr, false, false, &off_w);
-        if (st != IVORY_OK) {
-            return st;
-        }
+        IvoryWord off_w = make_fixnum((int32_t)(uint32_t)instr.stack_op.offset);
+        IvoryWord val_w;
         st = ivory_cpu_pop(cpu, &val_w);
         if (st != IVORY_OK) {
             return st;
@@ -1648,11 +1627,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
     }
 
     case OP_MOVEM_INSTANCE_VARIABLE_ORDERED: {
-        IvoryWord off_w;
-        st = ivory_cpu_resolve_operand(cpu, instr, false, false, &off_w);
-        if (st != IVORY_OK) {
-            return st;
-        }
+        IvoryWord off_w = make_fixnum((int32_t)(uint32_t)instr.stack_op.offset);
         uint32_t slot_vma = 0U;
         st = resolve_self_slot_ordered(cpu, off_w, true, &slot_vma);
         if (st != IVORY_OK) {
@@ -1664,11 +1639,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
     }
 
     case OP_PUSH_ADDRESS_INSTANCE_VARIABLE_ORDERED: {
-        IvoryWord off_w;
-        st = ivory_cpu_resolve_operand(cpu, instr, false, false, &off_w);
-        if (st != IVORY_OK) {
-            return st;
-        }
+        IvoryWord off_w = make_fixnum((int32_t)(uint32_t)instr.stack_op.offset);
         uint32_t slot_vma = 0U;
         st = resolve_self_slot_ordered(cpu, off_w, false, &slot_vma);
         if (st != IVORY_OK) {
@@ -1760,53 +1731,60 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         return ivory_cpu_push(cpu, word_w);
     }
 
-    /* Logic / Prolog Operations */
+    /* Logic / Joshua / Prolog Operations */
     case OP_DEREFERENCE: {
         IvoryWord arg, res;
         st = ivory_cpu_resolve_operand(cpu, instr, true, false, &arg);
         if (st != IVORY_OK) {
             return st;
         }
-        st = deref_logic_var(cpu, arg, &res);
-        if (st != IVORY_OK) {
-            return st;
+        uint32_t dtp = (uint32_t)arg.q.data_type;
+        if (dtp == DTP_EXTERNAL_VALUE_CELL_POINTER ||
+            dtp == DTP_ONE_Q_FORWARD ||
+            dtp == DTP_ELEMENT_FORWARD ||
+            dtp == DTP_HEADER_FORWARD) {
+            st = ivory_mem_cycle_read(cpu, (uint32_t)arg.q.pointer, (IvoryDataType)dtp,
+                                      IVORY_MEM_DATA_READ, &res, NULL);
+            if (st != IVORY_OK) {
+                return st;
+            }
+        } else if (dtp == DTP_LOGIC_VARIABLE) {
+            res = arg;
+            res.q.data_type = DTP_EXTERNAL_VALUE_CELL_POINTER;
+        } else {
+            res = arg;
         }
         res.q.cdr_code = IVORY_CDR_NEXT;
         return ivory_cpu_push(cpu, res);
     }
 
     case OP_LOGIC_TAIL_TEST: {
-        IvoryWord arg, deref;
+        IvoryWord arg;
         st = ivory_cpu_resolve_operand(cpu, instr, true, false, &arg);
         if (st != IVORY_OK) {
             return st;
         }
-        st = deref_logic_var(cpu, arg, &deref);
-        if (st != IVORY_OK) {
-            return st;
-        }
-        if (deref.q.data_type == DTP_LIST) {
+        uint32_t dtp = (uint32_t)arg.q.data_type;
+        if (dtp == DTP_LIST || dtp == DTP_LIST_INSTANCE) {
             return ivory_cpu_push(cpu, make_nil());
         }
-        if (deref.q.data_type == DTP_NIL) {
-            return ivory_cpu_push(cpu, make_nil());
-        }
-        if (deref.q.data_type == DTP_LOGIC_VARIABLE) {
+        if (dtp == DTP_EXTERNAL_VALUE_CELL_POINTER) {
             return ivory_cpu_push(cpu, make_t());
         }
-        return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_LIST_OR_NIL);
+        return take_instr_trap1(cpu, opcode, arg);
     }
 
     case OP_PUSH_GLOBAL_LOGIC_VARIABLE: {
-        uint32_t addr = cpu->bar[3].q.pointer;
-        IvoryWord var_cell = ivory_make_word(IVORY_CDR_NORMAL, DTP_LOGIC_VARIABLE, addr);
-        /* Full 40-bit write to structure stack slot */
-        st = ivory_mem_cycle_write(cpu, addr, DTP_LOCATIVE, IVORY_MEM_RAW_READ, var_cell, NULL);
+        uint32_t addr = (uint32_t)cpu->bar[2].q.pointer;
+        IvoryDataType bar_dtp = (IvoryDataType)cpu->bar[2].q.data_type;
+        IvoryWord var_cell = ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, addr);
+        st = ivory_mem_cycle_write(cpu, addr, bar_dtp, IVORY_MEM_DATA_WRITE, var_cell, NULL);
         if (st != IVORY_OK) {
             return st;
         }
-        cpu->bar[3].q.pointer = addr + 1U;
-        return ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, addr));
+        cpu->bar[2].q.pointer = addr + 1U;
+        return ivory_cpu_push(
+            cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_EXTERNAL_VALUE_CELL_POINTER, addr));
     }
 
     case OP_PUSH_LOCAL_LOGIC_VARIABLES: {
@@ -1839,30 +1817,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (st != IVORY_OK) {
             return st;
         }
-        IvoryWord v1, v2;
-        st = deref_logic_var(cpu, arg1, &v1);
-        if (st != IVORY_OK) {
-            return st;
-        }
-        st = deref_logic_var(cpu, arg2, &v2);
-        if (st != IVORY_OK) {
-            return st;
-        }
-        if (words_eq(v1, v2)) {
-            return IVORY_OK;
-        }
-        if (v1.q.data_type == DTP_LOGIC_VARIABLE) {
-            return ivory_mem_cycle_write(cpu, v1.q.pointer, DTP_LOCATIVE,
-                                         IVORY_MEM_DATA_WRITE, v2, NULL);
-        }
-        if (v2.q.data_type == DTP_LOGIC_VARIABLE) {
-            return ivory_mem_cycle_write(cpu, v2.q.pointer, DTP_LOCATIVE,
-                                         IVORY_MEM_DATA_WRITE, v1, NULL);
-        }
-        if (v1.q.data_type == DTP_LIST && v2.q.data_type == DTP_LIST) {
-            return take_instr_trap2(cpu, opcode, v1, v2);
-        }
-        return take_instr_trap2(cpu, opcode, v1, v2);
+        return take_instr_trap2(cpu, opcode, arg1, arg2);
     }
 
     case OP_GENERIC_DISPATCH:

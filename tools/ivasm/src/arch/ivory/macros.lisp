@@ -60,25 +60,26 @@
           (,entry-op ,(+ 2 min-args) ,(+ 2 max-args))
           ,@body)))))
 
-;;; (push-fixnum n) — pushes 32-bit fixnum (uses compact imm if -128..127, else fullword constant)
+;;; (push-fixnum n) — pushes 32-bit fixnum (uses compact imm if 0..255, else fullword constant;
+;;; PUSH's immediate is unsigned on the Ivory, so negative numbers take the full word)
 (register-ivory-macro "PUSH-FIXNUM"
   (lambda (args env)
     (let ((val (resolve-const (first args) env)))
-      (if (and (integerp val) (<= -128 val 127))
+      (if (and (integerp val) (<= 0 val 255))
           `((push (imm ,val)))
-          `((word :cdr :next :dtp :fixnum :data ,(logand val #xFFFFFFFF)))))))
+          `((word :cdr :jump :dtp :fixnum :data ,(logand val #xFFFFFFFF)))))))
 
 ;;; (push-pma addr) — pushes a DTP-PHYSICAL-ADDRESS inline constant
 (register-ivory-macro "PUSH-PMA"
   (lambda (args env)
     (let ((addr (resolve-const (first args) env)))
-      `((word :cdr :next :dtp :physical-address :data ,(if (integerp addr) (logand addr #xFFFFFFFF) addr))))))
+      `((word :cdr :jump :dtp :physical-address :data ,(if (integerp addr) (logand addr #xFFFFFFFF) addr))))))
 
 ;;; (push-locative addr) — pushes a DTP-LOCATIVE inline constant (supports symbolic label)
 (register-ivory-macro "PUSH-LOCATIVE"
   (lambda (args env)
     (let ((addr (resolve-const (first args) env)))
-      `((word :cdr :next :dtp :locative :data ,(if (integerp addr) (logand addr #xFFFFFFFF) addr))))))
+      `((word :cdr :jump :dtp :locative :data ,(if (integerp addr) (logand addr #xFFFFFFFF) addr))))))
 
 ;;; (pma-read addr) — pushes PMA and performs raw memory-read (cycle=11 RAW_READ = #x2C0)
 (register-ivory-macro "PMA-READ"
