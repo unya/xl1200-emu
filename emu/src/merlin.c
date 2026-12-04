@@ -32,9 +32,6 @@
 #define TIMER_IDX_IRQ        9U
 #define TIMER_IDX_LATCH(c)   (10U + (c))
 
-#define MERLIN_ECO_DEFAULT         UINT32_C(0xFFF5FFF1) /* Main=1, Mem0..2=0xFFF absent, IO0=5, IO1..2=0xFF absent */
-#define MERLIN_ID_FLAG_CUSTOM_MAIN UINT16_C(0x0001)     /* Custom main_serial/main_mfg_days active */
-#define MERLIN_ID_FLAG_CUSTOM_ECO  UINT16_C(0x0002)     /* Custom eco_reg active across resets */
 #define MERLIN_IRQ_HP_MASK       UINT32_C(0x4FF7FF0D) /* High-priority sequence break sources (interrupts.lisp:1236) */
 #define MERLIN_IRQ_LP_MASK       UINT32_C(0x00000002) /* Low-priority sequence break source (timer1&2 bit 1) */
 #define MERLIN_SCSI_MMIO_END       UINT32_C(0x4401B8FF)
@@ -584,7 +581,7 @@ void merlin_reset(MerlinBoard *board) {
     memset(board->c_to_b_latch, 0, sizeof(board->c_to_b_latch));
 
     if ((board->main_id_flags & MERLIN_ID_FLAG_CUSTOM_ECO) == 0U || board->vme_timeout == 0U) {
-        board->vme_timeout = MERLIN_ECO_DEFAULT;
+        board->vme_timeout = merlin_compute_eco_from_flags(board->main_id_flags);
     }
     board->vme_int_req_vec = 0U;
     board->vme_ownership = 0U;
@@ -890,6 +887,11 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
         return IVORY_ERR_INVALID_ARG;
     }
 
+    /* Expansion Memory Boards #0-#2 (0x10000000..0x3FFFFFFF) are RAM, never MMIO */
+    if (pma >= MERLIN_MEM_BOARD0_BASE_PMA && pma <= MERLIN_MEM_EXP_END_PMA) {
+        return IVORY_ERR_BUS_FAULT;
+    }
+
     /* Unpopulated I/O Board 1 */
     if (pma >= MERLIN_IO_BOARD1_BASE_PMA && pma <= MERLIN_BOARD1_END) {
         return IVORY_ERR_BUS_FAULT;
@@ -1092,6 +1094,11 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
     }
 
     uint32_t data = val.q.pointer;
+
+    /* Expansion Memory Boards #0-#2 (0x10000000..0x3FFFFFFF) are RAM, never MMIO */
+    if (pma >= MERLIN_MEM_BOARD0_BASE_PMA && pma <= MERLIN_MEM_EXP_END_PMA) {
+        return IVORY_ERR_BUS_FAULT;
+    }
 
     /* Unpopulated I/O Board 1 */
     if (pma >= MERLIN_IO_BOARD1_BASE_PMA && pma <= MERLIN_BOARD1_END) {

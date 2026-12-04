@@ -1139,9 +1139,24 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
     /* 3. Memory & Watchpoints */
     sb_append_str(sb, "\n[Memory & Watchpoints]\n");
     if (p->mem) {
-        sb_printf(sb, "  ram_words=%u (%.1f MW)  vram_words=%u  map_epoch=%u  watchpoints=%u\n",
+        uint64_t total_words = ivory_mem_total_words(p->mem);
+        sb_printf(sb, "  total_ram_words=%" PRIu64 " (%.1f MW)  ram_words=%u (%.1f MW)"
+                      "  vram_words=%u  map_epoch=%u  watchpoints=%u\n",
+                  total_words, (double)total_words / 1048576.0,
                   p->mem->ram_words, (double)p->mem->ram_words / 1048576.0,
                   p->mem->vram_words, p->mem->map_epoch, p->mem->num_watchpoints);
+        static const char *const k_bank_names[IVORY_MERLIN_NUM_MEM_BANKS] = {
+            "Main", "Mem0", "Mem1", "Mem2"
+        };
+        for (uint32_t bi = 0U; bi < IVORY_MERLIN_NUM_MEM_BANKS; bi++) {
+            uint32_t base_pma = 0U;
+            uint32_t words = 0U;
+            if (ivory_mem_bank_info(p->mem, bi, &base_pma, &words)) {
+                sb_printf(sb, "  bank[%u] %-4s : base_pma=0x%08X  words=%u (%.1f MW)\n",
+                          bi, k_bank_names[bi], base_pma, words,
+                          (double)words / 1048576.0);
+            }
+        }
         if (p->mem->watch_hit) {
             sb_printf(sb, "  watch_hit=true idx=%u vma=0x%08X pma=0x%08X old=0x%010" PRIX64
                           " new=0x%010" PRIX64 "\n",

@@ -17,8 +17,10 @@
 extern "C" {
 #endif
 
-#define IVORY_SNAP_MAGIC   UINT32_C(0x59525649) /* "IVRY" little-endian */
-#define IVORY_SNAP_VERSION 1U
+#define IVORY_SNAP_MAGIC      UINT32_C(0x59525649) /* "IVRY" little-endian */
+#define IVORY_SNAP_VERSION_V1 1U                   /* Legacy Bank 0 only */
+#define IVORY_SNAP_VERSION_V2 2U                   /* Multi-bank (Bank 0 + Expansion Boards #0-#2) */
+#define IVORY_SNAP_VERSION    IVORY_SNAP_VERSION_V2
 
 typedef enum IvoryInputEventKind {
     IVORY_INPUT_KEY_PKT    = 1,
@@ -41,6 +43,8 @@ typedef struct IvorySnapPage {
     uint32_t  refcount;
     IvoryWord words[IVORY_SNAP_PAGE_WORDS];
 } IvorySnapPage;
+
+typedef struct IvorySnapExpMap IvorySnapExpMap;
 
 typedef struct IvorySnapTargetOverlay {
     uint32_t          count;
@@ -65,6 +69,7 @@ typedef struct IvoryCheckpoint {
     IvorySnapPage        **ram_pages;
     uint32_t               vram_page_count;
     IvorySnapPage        **vram_pages;
+    IvorySnapExpMap       *exp_pages;
 
     IvorySnapTargetOverlay overlays[WD33C93_MAX_TARGETS];
     size_t                 input_log_len;
@@ -85,6 +90,7 @@ struct IvoryCheckpointStore {
     IvorySnapPage   **head_ram_pages;
     uint32_t          vram_page_count;
     IvorySnapPage   **head_vram_pages;
+    IvorySnapExpMap  *head_exp_pages;
 
     IvoryInputEvent  *input_log;
     size_t            input_count;

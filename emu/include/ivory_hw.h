@@ -1118,8 +1118,27 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define IVORY_NIL_PMA                    UINT32_C(0x00041200) /* #o001011000         */
 #define IVORY_T_PMA                      UINT32_C(0x00041208) /* #o001011010         */
 
-/* Standard XL1200 / UX1200S Main RAM Limit */
-#define IVORY_MERLIN_MAX_CONTIG_RAM_WORDS UINT32_C(0x00800000) /* 8 MegaWords        */
+/* Standard XL1200 / UX1200S Main RAM Limit & Expansion Memory Boards #0-#2 */
+#define IVORY_MERLIN_MAX_CONTIG_RAM_WORDS UINT32_C(0x00800000) /* 8 MegaWords (4 x 2 MW IFEP probes) */
+#define IVORY_MERLIN_MAX_MAIN_RAM_WORDS   IVORY_MERLIN_MAX_CONTIG_RAM_WORDS
+#define IVORY_MERLIN_EXP_BANK_STEP_WORDS  UINT32_C(0x00400000) /* 4 MegaWords IFEP expansion step    */
+#define IVORY_MERLIN_MAX_EXP_BANK_WORDS   UINT32_C(0x10000000) /* 256 MegaWords per expansion slot   */
+#define IVORY_MERLIN_MAX_TOTAL_RAM_MW     776U                 /* 8 MW Main + 3 x 256 MW Expansion   */
+#define IVORY_MERLIN_NUM_MEM_BANKS        4U                   /* 0=Main, 1=Mem0, 2=Mem1, 3=Mem2     */
+
+/* Merlin-II Expansion Memory Boards #0-#2 (configuration.lisp:195-232) */
+#define MERLIN_MEM_BOARD0_BASE_PMA        UINT32_C(0x10000000) /* 256 MW aperture (Memory Board #0)  */
+#define MERLIN_MEM_BOARD1_BASE_PMA        UINT32_C(0x20000000) /* 256 MW aperture (Memory Board #1)  */
+#define MERLIN_MEM_BOARD2_BASE_PMA        UINT32_C(0x30000000) /* 256 MW aperture (Memory Board #2)  */
+#define MERLIN_MEM_EXP_END_PMA            UINT32_C(0x3FFFFFFF)
+
+/* Merlin-II Read-Only ECO Register (0x0A000008, io-register-definitions.lisp:45-53) */
+#define MERLIN_ECO_DEFAULT                UINT32_C(0xFFF5FFF1) /* Main=1, Mem0..2=0xFFF, IO0=5       */
+#define MERLIN_ECO_MEM0_SHIFT             4U
+#define MERLIN_ECO_MEM1_SHIFT             8U
+#define MERLIN_ECO_MEM2_SHIFT             12U
+#define MERLIN_ECO_NIBBLE_PRESENT         UINT32_C(0x1)
+#define MERLIN_ECO_NIBBLE_ABSENT          UINT32_C(0xF)
 
 /*
  * Merlin-II Mother-Board & I/O Board 0 Physical Memory Addresses (DTP-PHYSICAL-ADDRESS)

@@ -556,8 +556,10 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
             tmp.identity.rtc_offset_sec = (int64_t)s7_integer(v);
             tmp.identity.update_rtc_offset = true;
         } else if (kw_eq(sc, k, "ram-mw")) {
-            if (!s7_is_integer(v) || s7_integer(v) <= 0 || s7_integer(v) > 256) {
-                return s7_wrong_type_arg_error(sc, "define-machine :ram-mw", 0, v, "positive integer");
+            if (!s7_is_integer(v) || s7_integer(v) <= 0 ||
+                s7_integer(v) > (s7_int)IVORY_MERLIN_MAX_TOTAL_RAM_MW) {
+                return s7_wrong_type_arg_error(sc, "define-machine :ram-mw", 0, v,
+                                               "integer 1..776");
             }
             tmp.ram_mw = (uint32_t)s7_integer(v);
         } else if (kw_eq(sc, k, "rom")) {

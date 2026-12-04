@@ -12,6 +12,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ========================================================================== *
@@ -1498,6 +1499,287 @@ static void test_logic_variable_xfrm_and_stack_cache_and_icache_transport(void) 
     printf("PASS: test_logic_variable_xfrm_and_stack_cache_and_icache_transport\n");
 }
 
+#if defined(__linux__)
+static size_t read_linux_rss_kb(void) {
+    FILE *fp = fopen("/proc/self/statm", "r");
+    if (!fp) {
+        return 0U;
+    }
+    unsigned long size_pg = 0UL;
+    unsigned long res_pg = 0UL;
+    int rc = fscanf(fp, "%lu %lu", &size_pg, &res_pg);
+    fclose(fp);
+    if (rc != 2) {
+        return 0U;
+    }
+    long pg_sz = 4096L;
+    return (size_t)((res_pg * (unsigned long)pg_sz) / 1024UL);
+}
+#endif
+
+static void test_expansion_banks_and_sparse_backing(void) {
+    const uint32_t MW = UINT32_C(1048576);
+
+    /* 1. Verify bank split math across 4, 8, 12, 16, 20, 32, 64, 776 MW */
+    uint32_t sp[IVORY_MERLIN_NUM_MEM_BANKS];
+    ivory_mem_compute_bank_split(8U * MW, sp);
+    assert(sp[0] == 8U * MW && sp[1] == 0U && sp[2] == 0U && sp[3] == 0U);
+    ivory_mem_compute_bank_split(12U * MW, sp);
+    assert(sp[0] == 8U * MW && sp[1] == 4U * MW && sp[2] == 0U && sp[3] == 0U);
+    ivory_mem_compute_bank_split(16U * MW, sp);
+    assert(sp[0] == 8U * MW && sp[1] == 4U * MW && sp[2] == 4U * MW && sp[3] == 0U);
+    ivory_mem_compute_bank_split(20U * MW, sp);
+    assert(sp[0] == 8U * MW && sp[1] == 4U * MW && sp[2] == 4U * MW && sp[3] == 4U * MW);
+    ivory_mem_compute_bank_split(64U * MW, sp);
+    assert(sp[0] == 8U * MW && sp[1] == 20U * MW && sp[2] == 20U * MW && sp[3] == 16U * MW);
+    ivory_mem_compute_bank_split(IVORY_MERLIN_MAX_TOTAL_RAM_MW * MW, sp);
+    assert(sp[0] == 8U * MW && sp[1] == 256U * MW && sp[2] == 256U * MW && sp[3] == 256U * MW);
+
+    /* 2. 8 MW populates Bank 0 only; 0x10/0x20/0x30_000000 bus-fault cleanly */
+    {
+        IvoryMem mem;
+        MerlinBoard board;
+        memset(&board, 0, sizeof(board));
+        reset_stubs();
+        assert(ivory_mem_init(&mem, 8U * MW, &board) == IVORY_OK);
+        assert(mem.ram_words == 8U * MW);
+        assert(ivory_mem_total_words(&mem) == (uint64_t)(8U * MW));
+
+        uint32_t base = 0U, words = 0U;
+        assert(ivory_mem_bank_info(&mem, 0U, &base, &words) && base == 0U && words == 8U * MW);
+        assert(!ivory_mem_bank_info(&mem, 1U, &base, &words) && base == MERLIN_MEM_BOARD0_BASE_PMA && words == 0U);
+        assert(!ivory_mem_bank_info(&mem, 2U, &base, &words) && base == MERLIN_MEM_BOARD1_BASE_PMA && words == 0U);
+        assert(!ivory_mem_bank_info(&mem, 3U, &base, &words) && base == MERLIN_MEM_BOARD2_BASE_PMA && words == 0U);
+
+        IvoryWord out = { 0 };
+        IvoryWord w = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x1234U);
+        const uint32_t exp_bases[3] = {
+            MERLIN_MEM_BOARD0_BASE_PMA,
+            MERLIN_MEM_BOARD1_BASE_PMA,
+            MERLIN_MEM_BOARD2_BASE_PMA
+        };
+        for (uint32_t i = 0U; i < 3U; i++) {
+            assert(ivory_mem_raw_read_pma(&mem, exp_bases[i], &out) == IVORY_ERR_BUS_FAULT);
+            assert(ivory_mem_raw_write_pma(&mem, exp_bases[i], w) == IVORY_ERR_BUS_FAULT);
+            assert(!ivory_mem_peek_pma(&mem, exp_bases[i], &out));
+        }
+        assert(g_mmio_read_calls == 0U && g_mmio_write_calls == 0U);
+        ivory_mem_destroy(&mem);
+    }
+
+    /* 3. 16 MW: Bank 0=8 MW, Mem0=4 MW, Mem1=4 MW, Mem2=unpopulated */
+    {
+        IvoryMem mem;
+        MerlinBoard board;
+        memset(&board, 0, sizeof(board));
+        reset_stubs();
+        assert(ivory_mem_init(&mem, 16U * MW, &board) == IVORY_OK);
+        assert(mem.ram_words == 8U * MW);
+        assert(ivory_mem_total_words(&mem) == (uint64_t)(16U * MW));
+        uint32_t base = 0U, words = 0U;
+        assert(ivory_mem_bank_info(&mem, 1U, &base, &words) && base == MERLIN_MEM_BOARD0_BASE_PMA && words == 4U * MW);
+        assert(ivory_mem_bank_info(&mem, 2U, &base, &words) && base == MERLIN_MEM_BOARD1_BASE_PMA && words == 4U * MW);
+        assert(!ivory_mem_bank_info(&mem, 3U, &base, &words) && words == 0U);
+
+        IvoryWord out = { 0 };
+        IvoryWord w = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xCAFE16U);
+        assert(ivory_mem_raw_write_pma(&mem, MERLIN_MEM_BOARD0_BASE_PMA + 0x3FFFFFU, w) == IVORY_OK);
+        assert(ivory_mem_raw_read_pma(&mem, MERLIN_MEM_BOARD0_BASE_PMA + 0x3FFFFFU, &out) == IVORY_OK && out.raw == w.raw);
+        assert(ivory_mem_raw_read_pma(&mem, MERLIN_MEM_BOARD0_BASE_PMA + 0x400000U, &out) == IVORY_ERR_BUS_FAULT);
+        assert(ivory_mem_raw_write_pma(&mem, MERLIN_MEM_BOARD1_BASE_PMA + 0x3FFFFFU, w) == IVORY_OK);
+        assert(ivory_mem_raw_read_pma(&mem, MERLIN_MEM_BOARD1_BASE_PMA + 0x400000U, &out) == IVORY_ERR_BUS_FAULT);
+        assert(ivory_mem_raw_read_pma(&mem, MERLIN_MEM_BOARD2_BASE_PMA, &out) == IVORY_ERR_BUS_FAULT);
+        ivory_mem_destroy(&mem);
+    }
+
+    /* 4. 20 MW & 64 MW: full R/W, Zone-31 gap/Boot PROM/PIT intact, PHT, Map-Cache, watchpoints, dcache, sparse reset */
+    const uint32_t configs_mw[2] = { 20U, 64U };
+    for (size_t ci = 0U; ci < 2U; ci++) {
+        uint32_t req_mw = configs_mw[ci];
+        IvoryMem mem;
+        MerlinBoard board;
+        IvoryCpu cpu;
+        memset(&board, 0, sizeof(board));
+        memset(&cpu, 0, sizeof(cpu));
+        reset_stubs();
+
+#if defined(__linux__)
+        size_t rss_before_kb = read_linux_rss_kb();
+#endif
+        assert(ivory_mem_init(&mem, req_mw * MW, &board) == IVORY_OK);
+        cpu.mem = &mem;
+
+#if defined(__linux__)
+        size_t rss_after_init_kb = read_linux_rss_kb();
+        /* 64 MW = 512 MiB virtual; sparse allocation must not commit anywhere near 512 MiB */
+        if (rss_before_kb > 0U && rss_after_init_kb > rss_before_kb) {
+            assert((rss_after_init_kb - rss_before_kb) < 65536U); /* < 64 MiB delta */
+        }
+#endif
+
+        /* Bank 0 capped at 8 MW; 0x00800000..0x07FDFFFF bus-faults; Boot PROM & PIT intact */
+        assert(mem.ram_words == IVORY_MERLIN_MAX_MAIN_RAM_WORDS);
+        assert(ivory_mem_total_words(&mem) == (uint64_t)req_mw * MW);
+
+        IvoryWord out = { 0 };
+        IvoryWord w_probe = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x777U);
+        assert(ivory_mem_raw_read_pma(&mem, 0x00800000U, &out) == IVORY_ERR_BUS_FAULT);
+        assert(ivory_mem_raw_write_pma(&mem, 0x00800000U, w_probe) == IVORY_ERR_BUS_FAULT);
+        assert(ivory_mem_raw_read_pma(&mem, 0x07FDFFFFU, &out) == IVORY_ERR_BUS_FAULT);
+
+        /* Boot Comm / Boot PROM intact */
+        mem.boot_prom[0x40] = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0xF8007162U);
+        assert(ivory_mem_raw_read_pma(&mem, IVORY_BOOT_COMM_AREA_PMA + 1U, &out) == IVORY_OK &&
+               out.q.pointer == 0x209U);
+        assert(ivory_mem_raw_read_pma(&mem, IVORY_RESET_VECTOR_PMA, &out) == IVORY_OK &&
+               out.q.pointer == 0xF8007162U);
+
+        /* PIT (0x08000000) still routes to Merlin MMIO */
+        assert(ivory_mem_raw_read_pma(&mem, MERLIN_TIMER_BASE_PMA, &out) == IVORY_OK);
+        assert(g_mmio_read_calls == 1U && g_last_mmio_pma == MERLIN_TIMER_BASE_PMA);
+
+        /* Initialize PHT in Bank 0 and map 3 virtual pages to Expansion Boards #0, #1, #2 */
+        uint32_t pht_pma = 0x00050000U;
+        uint32_t num_buckets = 16U;
+        init_test_pht(&cpu, pht_pma, num_buckets);
+        uint32_t bucket_mask = (num_buckets - 1U) << 3;
+
+        const uint32_t exp_vmas[3] = { 0x10004000U, 0x14008000U, 0x1800C000U };
+        const uint32_t exp_ppns[3] = {
+            (MERLIN_MEM_BOARD0_BASE_PMA >> 8) + 0x0005U,
+            (MERLIN_MEM_BOARD1_BASE_PMA >> 8) + 0x0012U,
+            (MERLIN_MEM_BOARD2_BASE_PMA >> 8) + 0x0034U
+        };
+
+        for (uint32_t b = 0U; b < 3U; b++) {
+            uint32_t bank_idx = 1U + b;
+            uint32_t b_base = 0U, b_words = 0U;
+            assert(ivory_mem_bank_info(&mem, bank_idx, &b_base, &b_words));
+            assert(b_words > 0U && (b_words % IVORY_MERLIN_EXP_BANK_STEP_WORDS) == 0U);
+
+            /* Bounds check last word & first OOB word */
+            IvoryWord edge_w = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0xE0000000U | (req_mw << 8) | b);
+            assert(ivory_mem_raw_write_pma(&mem, b_base + b_words - 1U, edge_w) == IVORY_OK);
+            assert(ivory_mem_raw_read_pma(&mem, b_base + b_words - 1U, &out) == IVORY_OK && out.raw == edge_w.raw);
+            assert(ivory_mem_peek_pma(&mem, b_base + b_words - 1U, &out) && out.raw == edge_w.raw);
+            assert(ivory_mem_raw_read_pma(&mem, b_base + b_words, &out) == IVORY_ERR_BUS_FAULT);
+            assert(ivory_mem_raw_write_pma(&mem, b_base + b_words, edge_w) == IVORY_ERR_BUS_FAULT);
+
+            /* DTP_PHYSICAL_ADDRESS cycle read/write on expansion bank */
+            uint32_t phys_pma = b_base + 0x123U;
+            IvoryWord phys_w = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x51000U + b);
+            assert(ivory_mem_cycle_write(&cpu, phys_pma, DTP_PHYSICAL_ADDRESS,
+                                         IVORY_MEM_RAW_READ, phys_w, NULL) == IVORY_OK);
+            assert(ivory_mem_cycle_read(&cpu, phys_pma, DTP_PHYSICAL_ADDRESS,
+                                        IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+            assert(out.raw == phys_w.raw);
+
+            /* PHT translation + Map-Cache host_page + icache resolution on expansion bank */
+            uint32_t vma = exp_vmas[b] + 0x2AU;
+            uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+            uint32_t ppn = exp_ppns[b];
+            uint32_t target_pma = (ppn << IVORY_PAGE_OFFSET_BITS) | 0x2AU;
+            uint32_t bkt = ivory_pht_hash(vma) & bucket_mask;
+            write_pht_slot(&mem, pht_pma, bkt, 0U, vpn, 3U, false, true, ppn, false, false, false, 0U);
+
+            IvoryWord exp_val = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 0xAB0000U + (b << 8) + req_mw);
+            assert(ivory_mem_raw_write_pma(&mem, target_pma, exp_val) == IVORY_OK);
+
+            /* Side-effect-free peek_vma through PHT into expansion bank */
+            uint32_t peeked_pma = 0U;
+            assert(ivory_mem_peek_vma(&cpu, vma, &out, &peeked_pma));
+            assert(out.raw == exp_val.raw && peeked_pma == target_pma);
+
+            /* DATA_READ populates Map-Cache host_page directly into mem.banks->bank[bank_idx].words */
+            assert(ivory_mem_cycle_read(&cpu, vma, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+            assert(out.raw == exp_val.raw);
+            uint32_t mc_idx = vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U);
+            assert(mem.map_cache[mc_idx].valid);
+            assert(mem.map_cache[mc_idx].ppn == ppn);
+            uint32_t page_off_words = (ppn << IVORY_PAGE_OFFSET_BITS) & UINT32_C(0x0FFFFFFF);
+            assert(mem.map_cache[mc_idx].host_page == &mem.banks->bank[bank_idx].words[page_off_words]);
+            assert(ivory_mem_resolve_pma_page(&mem, ppn) == &mem.banks->bank[bank_idx].words[page_off_words]);
+
+            /* ivory_fast_data_read & ivory_mem_resolve_icache_page work natively on expansion bank */
+            IvoryWord fast_out = { 0 };
+            assert(ivory_fast_data_read(&cpu, vma, DTP_LOCATIVE, &fast_out) == IVORY_OK);
+            assert(fast_out.raw == exp_val.raw);
+            uint32_t ic_ep = 0U;
+            assert(ivory_mem_resolve_icache_page(&cpu, vma, &ic_ep) ==
+                   &mem.banks->bank[bank_idx].words[page_off_words]);
+
+            /* IvoryDcache 24-bit PPN invalidation & expansion bank dirty bitmap on write */
+            ivory_mem_clear_dirty_bitmaps(&mem);
+            uint32_t page_in_bank = page_off_words >> IVORY_PAGE_OFFSET_BITS;
+            assert(!bitmap_is_set(mem.banks->bank[bank_idx].dirty_bitmap,
+                                  mem.banks->bank[bank_idx].dirty_bm_words, page_in_bank));
+            uint32_t dset = ivory_dcache_set_idx(ppn);
+            mem.dcache->ppn_pair[dset] = (UINT64_C(0xFFFFFFFF) << 32) | (uint64_t)ppn;
+
+            IvoryWord new_w = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xCD0000U + b);
+            assert(ivory_mem_cycle_write(&cpu, vma, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE, new_w, NULL) == IVORY_OK);
+            assert(bitmap_is_set(mem.banks->bank[bank_idx].dirty_bitmap,
+                                 mem.banks->bank[bank_idx].dirty_bm_words, page_in_bank));
+            assert((uint32_t)mem.dcache->ppn_pair[dset] == IVORY_DCACHE_EMPTY_PPN);
+            /* CDR_NORMAL preserved on DATA_WRITE */
+            assert(ivory_mem_raw_read_pma(&mem, target_pma, &out) == IVORY_OK);
+            assert(out.q.pointer == (0xCD0000U + b) && out.q.cdr_code == IVORY_CDR_NORMAL);
+
+            /* ivory_mem_mark_ram_dirty marks expansion pages & invalidates dcache */
+            ivory_mem_clear_dirty_bitmaps(&mem);
+            uint32_t dirty_pma = b_base + (0x10U << IVORY_PAGE_OFFSET_BITS);
+            uint32_t dirty_ppn = dirty_pma >> IVORY_PAGE_OFFSET_BITS;
+            uint32_t dirty_set = ivory_dcache_set_idx(dirty_ppn);
+            mem.dcache->ppn_pair[dirty_set] = ((uint64_t)dirty_ppn << 32) | UINT64_C(0xFFFFFFFF);
+            ivory_mem_mark_ram_dirty(&mem, dirty_pma, 512U); /* 2 pages: 0x10 and 0x11 */
+            assert(bitmap_is_set(mem.banks->bank[bank_idx].dirty_bitmap,
+                                 mem.banks->bank[bank_idx].dirty_bm_words, 0x10U));
+            assert(bitmap_is_set(mem.banks->bank[bank_idx].dirty_bitmap,
+                                 mem.banks->bank[bank_idx].dirty_bm_words, 0x11U));
+            assert((uint32_t)(mem.dcache->ppn_pair[dirty_set] >> 32) == IVORY_DCACHE_EMPTY_PPN);
+
+            /* PMA & VMA watchpoints on expansion bank */
+            uint32_t wp_pma_idx = 99U, wp_vma_idx = 99U;
+            assert(ivory_mem_watch_add(&mem, false, phys_pma, &wp_pma_idx));
+            assert(ivory_mem_watch_add(&mem, true, vma, &wp_vma_idx));
+
+            IvoryWord wp_pma_new = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x9990U + b);
+            assert(ivory_mem_raw_write_pma(&mem, phys_pma, wp_pma_new) == IVORY_OK);
+            assert(mem.watch_hit && mem.watch_hit_idx == wp_pma_idx &&
+                   mem.watch_hit_pma == phys_pma && mem.watch_hit_old.raw == phys_w.raw &&
+                   mem.watch_hit_new.raw == wp_pma_new.raw);
+            ivory_mem_watch_clear_hit(&mem);
+
+            IvoryWord wp_vma_new = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x8880U + b);
+            assert(ivory_mem_cycle_write(&cpu, vma, DTP_LOCATIVE, IVORY_MEM_DATA_WRITE, wp_vma_new, NULL) == IVORY_OK);
+            assert(mem.watch_hit && mem.watch_hit_idx == wp_vma_idx &&
+                   mem.watch_hit_vma == vma && mem.watch_hit_pma == target_pma &&
+                   mem.watch_hit_new.q.pointer == (0x8880U + b));
+            assert(ivory_mem_watch_clear(&mem, -1));
+        }
+
+        /* Sparse reset zeroes Bank 0 & all Expansion Banks cleanly without losing bank topology */
+        assert(ivory_mem_raw_write_pma(&mem, 0x00001234U, w_probe) == IVORY_OK);
+        ivory_mem_reset(&mem);
+        assert(mem.ram_words == IVORY_MERLIN_MAX_MAIN_RAM_WORDS);
+        assert(ivory_mem_total_words(&mem) == (uint64_t)req_mw * MW);
+        assert(ivory_mem_raw_read_pma(&mem, 0x00001234U, &out) == IVORY_OK && out.raw == 0U);
+        for (uint32_t b = 0U; b < 3U; b++) {
+            uint32_t bank_idx = 1U + b;
+            uint32_t b_base = mem.banks->bank[bank_idx].base_pma;
+            uint32_t b_words = mem.banks->bank[bank_idx].word_count;
+            assert(ivory_mem_raw_read_pma(&mem, b_base + 0x123U, &out) == IVORY_OK && out.raw == 0U);
+            assert(ivory_mem_raw_read_pma(&mem, b_base + b_words - 1U, &out) == IVORY_OK && out.raw == 0U);
+            assert(!bitmap_is_set(mem.banks->bank[bank_idx].dirty_bitmap,
+                                  mem.banks->bank[bank_idx].dirty_bm_words, 0x10U));
+        }
+
+        ivory_mem_destroy(&mem);
+    }
+
+    printf("PASS: test_expansion_banks_and_sparse_backing\n");
+}
+
 int main(void) {
     test_lifecycle_and_physical_routing();
     test_zone31_dtp_phys_and_stack_cache();
@@ -1509,6 +1791,7 @@ int main(void) {
     test_pht_hash_dcache_coherence_and_fast_data_read();
     test_avx512_pht_hash_and_bucket_probe_parity();
     test_logic_variable_xfrm_and_stack_cache_and_icache_transport();
+    test_expansion_banks_and_sparse_backing();
     printf("ALL MEM TESTS PASSED\n");
     return 0;
 }

@@ -188,7 +188,7 @@ static void print_usage(const char *prog) {
             "  --eval <expr>           Evaluate s7 Scheme expression after init (repeatable)\n"
             "  --nvram <path>          Persistent MK48T02 NVRAM file (loaded at boot, saved on exit)\n"
             "  --rtc-y2k-shift         Shift MK48T02 RTC by -28 years (-883612800 s) for unpatched Genera 8.3\n"
-            "  --ram-mw <N>            Main RAM size in MegaWords (default: 8)\n"
+            "  --ram-mw <N>            Total RAM size in MegaWords, 1..%u (default: 8; >8 MW uses Mem0..2)\n"
             "  --rom <path>            Boot PROM: combined IFEP image, or the 115988 low-chip dump\n"
             "                          (its 115989 sibling is paired automatically)\n"
             "  --rom-hi <path>         Boot PROM high-chip dump (115989), used with --rom <115988>\n"
@@ -249,7 +249,7 @@ static void print_usage(const char *prog) {
             "  --record-y4m <path>     Record YUV4MPEG2 (.y4m) video to <path>\n"
             "  --record-fps <N>        Video recording frame rate 1..60 (default: 15)\n"
             "  -h, --help              Show this help message\n",
-            prog, (unsigned)DEFAULT_CDROM_SCSI_ID);
+            prog, (unsigned)IVORY_MERLIN_MAX_TOTAL_RAM_MW, (unsigned)DEFAULT_CDROM_SCSI_ID);
 }
 
 static const char *pc_phase_name(const IvoryCpu *cpu) {
@@ -444,12 +444,15 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
             cfg->rtc_y2k_shift = true;
         } else if (strcmp(arg, "--ram-mw") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "error: --ram-mw requires an integer (1..127)\n");
+                fprintf(stderr, "error: --ram-mw requires an integer (1..%u)\n",
+                        (unsigned)IVORY_MERLIN_MAX_TOTAL_RAM_MW);
                 return false;
             }
             uint64_t val = 0U;
-            if (!parse_u64(argv[++i], 0, &val) || val == 0U || val > 127U) {
-                fprintf(stderr, "error: invalid --ram-mw value '%s' (expected 1..127)\n", argv[i]);
+            if (!parse_u64(argv[++i], 0, &val) || val == 0U ||
+                val > (uint64_t)IVORY_MERLIN_MAX_TOTAL_RAM_MW) {
+                fprintf(stderr, "error: invalid --ram-mw value '%s' (expected 1..%u)\n",
+                        argv[i], (unsigned)IVORY_MERLIN_MAX_TOTAL_RAM_MW);
                 return false;
             }
             cfg->has_ram_mw = true;
@@ -1366,6 +1369,43 @@ static bool file_exists_readable(const char *path) {
     return true;
 }
 
+static void print_ram_bank_split(const IvoryMem *mem, const MerlinBoard *board) {
+    if (!mem) {
+        return;
+    }
+    static const char *const k_names[IVORY_MERLIN_NUM_MEM_BANKS] = {
+        "Main", "Mem0", "Mem1", "Mem2"
+    };
+    uint64_t total_words = ivory_mem_total_words(mem);
+    if ((total_words % UINT64_C(1048576)) == 0U) {
+        printf("RAM: %" PRIu64 " MW (", total_words / UINT64_C(1048576));
+    } else {
+        printf("RAM: %.2f MW (", (double)total_words / 1048576.0);
+    }
+    bool first = true;
+    for (uint32_t bi = 0U; bi < IVORY_MERLIN_NUM_MEM_BANKS; bi++) {
+        uint32_t base_pma = 0U;
+        uint32_t words = 0U;
+        if (!ivory_mem_bank_info(mem, bi, &base_pma, &words)) {
+            continue;
+        }
+        if (!first) {
+            printf(" + ");
+        }
+        first = false;
+        if ((words % UINT32_C(1048576)) == 0U) {
+            printf("%s %u MW", k_names[bi], (unsigned)(words / UINT32_C(1048576)));
+        } else {
+            printf("%s %.2f MW", k_names[bi], (double)words / 1048576.0);
+        }
+    }
+    if (board) {
+        printf(") [ECO 0x%08X]\n", board->vme_timeout);
+    } else {
+        printf(")\n");
+    }
+}
+
 static void main_apply_identity_and_nvram(const IvoryCoreApi *api, MerlinBoard *board,
                                           const EmuMachineConfig *mcfg) {
     if (!api || !board || !mcfg) {
@@ -1411,6 +1451,7 @@ static void perform_cold_power_reset(IvoryCpu *cpu, MerlinBoard *board,
     }
     if (dbg && dbg->core && dbg->core->api && mcfg) {
         main_apply_identity_and_nvram(dbg->core->api, board, mcfg);
+        merlin_sync_eco_from_mem(board, cpu ? cpu->mem : NULL);
         if (cpu && cpu->mem && dbg->core->api->ivory_boot_comm_init_xl1200) {
             dbg->core->api->ivory_boot_comm_init_xl1200(cpu->mem);
         }
@@ -2044,6 +2085,7 @@ static bool ui_cb_apply_identity_and_nvram(void *ctx, char *err_buf, size_t err_
     ui_cb_lock_state(uctx);
     const IvoryCoreApi *api = uctx->core_loader->api;
     main_apply_identity_and_nvram(api, uctx->board, uctx->mcfg);
+    merlin_sync_eco_from_mem(uctx->board, uctx->mem);
     if (uctx->mem && api->ivory_boot_comm_init_xl1200) {
         api->ivory_boot_comm_init_xl1200(uctx->mem);
     }
@@ -2214,9 +2256,36 @@ static bool ui_cb_cold_boot_from_cfg(void *ctx, bool unpause, char *err_buf, siz
                   (mcfg->clock_pref == EMU_CLOCK_AUTO);
     debug_ctl_set_realtime_clock(dbg, uctx->cpu, use_rt);
 
+    {
+        uint32_t desired_ram_words =
+            (mcfg->ram_mw > 0U && mcfg->ram_mw <= IVORY_MERLIN_MAX_TOTAL_RAM_MW)
+                ? (mcfg->ram_mw * UINT32_C(1048576))
+                : IVORY_EMU_DEFAULT_RAM_WORDS;
+        if (ivory_mem_total_words(uctx->mem) != (uint64_t)desired_ram_words) {
+            api->ivory_mem_destroy(uctx->mem);
+            IvoryStatus mst = api->ivory_mem_init(uctx->mem, desired_ram_words, uctx->board);
+            if (mst != IVORY_OK) {
+                ui_set_err(err_buf, err_cap, "memory re-init failed");
+                ui_cb_unlock_state(uctx);
+                return false;
+            }
+            if (uctx->ckpts) {
+                ivory_ckpt_destroy(uctx->ckpts);
+                IvoryStatus cst = ivory_ckpt_init(uctx->ckpts, uctx->mem->ram_words,
+                                                  uctx->mem->vram_words);
+                if (cst == IVORY_OK) {
+                    ivory_ckpt_configure(uctx->ckpts, mcfg->ckpt_max, mcfg->ckpt_ttl,
+                                         mcfg->ckpt_interval);
+                }
+            }
+            print_ram_bank_split(uctx->mem, uctx->board);
+        }
+    }
+
     IvoryStatus pst = debug_ctl_power_reset(dbg, uctx->cpu, uctx->board, unpause, err_buf, err_cap);
     if (pst == IVORY_OK) {
         main_apply_identity_and_nvram(api, uctx->board, mcfg);
+        merlin_sync_eco_from_mem(uctx->board, uctx->mem);
         if (api->ivory_boot_comm_init_xl1200) {
             api->ivory_boot_comm_init_xl1200(uctx->mem);
         }
@@ -2943,7 +3012,7 @@ int main(int argc, char **argv) {
     }
 
     {
-        uint32_t ram_words = (mcfg.ram_mw > 0U && mcfg.ram_mw <= 127U)
+        uint32_t ram_words = (mcfg.ram_mw > 0U && mcfg.ram_mw <= IVORY_MERLIN_MAX_TOTAL_RAM_MW)
                                  ? (mcfg.ram_mw * UINT32_C(1048576))
                                  : IVORY_EMU_DEFAULT_RAM_WORDS;
         IvoryStatus st = api->ivory_mem_init(mem, ram_words, board);
@@ -2954,6 +3023,7 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         mem_ready = true;
+        print_ram_bank_split(mem, board);
     }
 
     {

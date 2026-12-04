@@ -476,7 +476,9 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     snprintf(wb->buf_rom_path, sizeof(wb->buf_rom_path), "%s", c->rom_path);
     snprintf(wb->buf_rom_hi_path, sizeof(wb->buf_rom_hi_path), "%s", c->rom_hi_path);
     snprintf(wb->buf_kernel_path, sizeof(wb->buf_kernel_path), "%s", c->kernel_path);
-    wb->setup_ram_mw = (c->ram_mw >= 8U) ? (int)c->ram_mw : 8;
+    wb->setup_ram_mw = (c->ram_mw >= 1U && c->ram_mw <= IVORY_MERLIN_MAX_TOTAL_RAM_MW)
+                           ? (int)c->ram_mw
+                           : 8;
     wb->chk_realtime_clock = c->realtime_clock ? 1 : 0;
     wb->chk_idle_yield = c->idle_yield ? 1 : 0;
     wb->chk_overscan_trim = c->overscan_trim ? 1 : 0;
@@ -554,7 +556,9 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     snprintf(c->rom_path, sizeof(c->rom_path), "%s", wb->buf_rom_path);
     snprintf(c->rom_hi_path, sizeof(c->rom_hi_path), "%s", wb->buf_rom_hi_path);
     snprintf(c->kernel_path, sizeof(c->kernel_path), "%s", wb->buf_kernel_path);
-    c->ram_mw = (wb->setup_ram_mw >= 8) ? (uint32_t)wb->setup_ram_mw : 8U;
+    c->ram_mw = (wb->setup_ram_mw >= 1 && wb->setup_ram_mw <= (int)IVORY_MERLIN_MAX_TOTAL_RAM_MW)
+                    ? (uint32_t)wb->setup_ram_mw
+                    : 8U;
     c->realtime_clock = (wb->chk_realtime_clock != 0);
     c->clock_pref = c->realtime_clock ? EMU_CLOCK_REALTIME : EMU_CLOCK_DETERMINISTIC;
     c->idle_yield = (wb->chk_idle_yield != 0);
@@ -2064,6 +2068,41 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
  * 6. Floating Workbench Windows (§6.3)                                       *
  * ========================================================================== */
 
+static void wb_format_bank_words(const uint32_t bw[IVORY_MERLIN_NUM_MEM_BANKS],
+                                 char *out, size_t cap) {
+    if (!out || cap == 0U) {
+        return;
+    }
+    uint32_t main_mw = bw[0] / UINT32_C(1048576);
+    uint64_t exp_words = (uint64_t)bw[1] + (uint64_t)bw[2] + (uint64_t)bw[3];
+    if (exp_words == 0U) {
+        if ((bw[0] % UINT32_C(1048576)) == 0U) {
+            snprintf(out, cap, "Main %u MW (Mainboard only)", (unsigned)main_mw);
+        } else {
+            snprintf(out, cap, "Main %.2f MW (Mainboard only)", (double)bw[0] / 1048576.0);
+        }
+        return;
+    }
+    uint32_t exp_mw = (uint32_t)(exp_words / UINT64_C(1048576));
+    char exp_list[96];
+    exp_list[0] = '\0';
+    size_t pos = 0U;
+    for (uint32_t i = 1U; i < IVORY_MERLIN_NUM_MEM_BANKS; i++) {
+        if (bw[i] == 0U) {
+            continue;
+        }
+        int n = snprintf(exp_list + pos, sizeof(exp_list) - pos, "%sMem%u %u",
+                         (pos > 0U) ? ", " : "",
+                         (unsigned)(i - 1U),
+                         (unsigned)(bw[i] / UINT32_C(1048576)));
+        if (n > 0 && (size_t)n < sizeof(exp_list) - pos) {
+            pos += (size_t)n;
+        }
+    }
+    snprintf(out, cap, "Main %u MW + Exp %u MW (%.80s)",
+             (unsigned)main_mw, (unsigned)exp_mw, exp_list);
+}
+
 static void ui_draw_machine_setup(UiWorkbench *wb) {
     if (!wb->win_machine_setup) {
         return;
@@ -2239,19 +2278,62 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 ui_launch_dialog(wb, DLG_BROWSE_KERNEL, 0U, false, k_rom_filters, 2);
             }
 
+            static const int k_ram_presets[8] = { 8, 12, 16, 20, 32, 64, 128, 256 };
             mu_layout_row(ctx, 5, (int[]){ 156, 86, 86, 86, 86 }, rh_btn);
             mu_label(ctx, "RAM Size:");
-            if (mu_button(ctx, wb->setup_ram_mw == 8 ? "[8 MW]" : "8 MW")) {
-                wb->setup_ram_mw = 8;
+            for (int ri = 0; ri < 4; ri++) {
+                char blbl[20];
+                snprintf(blbl, sizeof(blbl),
+                         (wb->setup_ram_mw == k_ram_presets[ri]) ? "[%d MW]" : "%d MW",
+                         k_ram_presets[ri]);
+                if (mu_button(ctx, blbl)) {
+                    wb->setup_ram_mw = k_ram_presets[ri];
+                }
             }
-            if (mu_button(ctx, wb->setup_ram_mw == 16 ? "[16 MW]" : "16 MW")) {
-                wb->setup_ram_mw = 16;
+            mu_layout_row(ctx, 5, (int[]){ 156, 86, 86, 86, 86 }, rh_btn);
+            mu_label(ctx, "");
+            for (int ri = 4; ri < 8; ri++) {
+                char blbl[20];
+                snprintf(blbl, sizeof(blbl),
+                         (wb->setup_ram_mw == k_ram_presets[ri]) ? "[%d MW]" : "%d MW",
+                         k_ram_presets[ri]);
+                if (mu_button(ctx, blbl)) {
+                    wb->setup_ram_mw = k_ram_presets[ri];
+                }
             }
-            if (mu_button(ctx, wb->setup_ram_mw == 32 ? "[32 MW]" : "32 MW")) {
-                wb->setup_ram_mw = 32;
-            }
-            if (mu_button(ctx, wb->setup_ram_mw == 64 ? "[64 MW]" : "64 MW")) {
-                wb->setup_ram_mw = 64;
+            {
+                uint32_t sel_mw = (wb->setup_ram_mw >= 1 &&
+                                   wb->setup_ram_mw <= (int)IVORY_MERLIN_MAX_TOTAL_RAM_MW)
+                                      ? (uint32_t)wb->setup_ram_mw
+                                      : 8U;
+                uint32_t sel_bw[IVORY_MERLIN_NUM_MEM_BANKS];
+                ivory_mem_compute_bank_split(sel_mw * UINT32_C(1048576), sel_bw);
+                char split_buf[160];
+                wb_format_bank_words(sel_bw, split_buf, sizeof(split_buf));
+                mu_layout_row(ctx, 2, (int[]){ 156, -1 }, rh_lbl);
+                mu_label(ctx, "Memory Banks:");
+                mu_label(ctx, split_buf);
+
+                if (wb->host.mem && wb->host.dbg && !wb->host.dbg->powered_off) {
+                    uint32_t live_bw[IVORY_MERLIN_NUM_MEM_BANKS] = { 0U, 0U, 0U, 0U };
+                    wb_lock(wb);
+                    uint64_t live_total = ivory_mem_total_words(wb->host.mem);
+                    for (uint32_t bi = 0U; bi < IVORY_MERLIN_NUM_MEM_BANKS; bi++) {
+                        uint32_t dummy_pma = 0U;
+                        (void)ivory_mem_bank_info(wb->host.mem, bi, &dummy_pma, &live_bw[bi]);
+                    }
+                    wb_unlock(wb);
+                    if (live_total != (uint64_t)sel_mw * UINT64_C(1048576)) {
+                        char live_split[160];
+                        char live_lbl[200];
+                        wb_format_bank_words(live_bw, live_split, sizeof(live_split));
+                        snprintf(live_lbl, sizeof(live_lbl), "%.150s (pending Cold Reset)",
+                                 live_split);
+                        mu_layout_row(ctx, 2, (int[]){ 156, -1 }, rh_lbl);
+                        mu_label(ctx, "Live Banks:");
+                        mu_label(ctx, live_lbl);
+                    }
+                }
             }
 
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);

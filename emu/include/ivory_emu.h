@@ -19,6 +19,9 @@
 #define IVORY_EMU_H
 
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#  ifndef _DEFAULT_SOURCE
+#    define _DEFAULT_SOURCE
+#  endif
 #  if !defined(_POSIX_C_SOURCE) || (_POSIX_C_SOURCE < 200809L)
 #    undef _POSIX_C_SOURCE
 #    define _POSIX_C_SOURCE 200809L
@@ -88,6 +91,8 @@ typedef enum IvoryStatus {
 
 /* Forward declarations */
 typedef struct IvoryMem      IvoryMem;
+typedef struct IvoryMemBank  IvoryMemBank;
+typedef struct IvoryMemBanks IvoryMemBanks;
 typedef struct IvoryDcache   IvoryDcache;
 typedef struct IvoryCpu      IvoryCpu;
 typedef struct MerlinBoard   MerlinBoard;
@@ -656,6 +661,12 @@ typedef struct MerlinIdentityConfig {
     bool     update_rtc_offset;
 } MerlinIdentityConfig;
 
+#define MERLIN_ID_FLAG_CUSTOM_MAIN UINT16_C(0x0001) /* Custom main_serial/main_mfg_days active */
+#define MERLIN_ID_FLAG_CUSTOM_ECO  UINT16_C(0x0002) /* Custom eco_reg active across resets */
+#define MERLIN_ID_FLAG_EXP_MEM0    UINT16_C(0x0004) /* Expansion Memory Board #0 populated */
+#define MERLIN_ID_FLAG_EXP_MEM1    UINT16_C(0x0008) /* Expansion Memory Board #1 populated */
+#define MERLIN_ID_FLAG_EXP_MEM2    UINT16_C(0x0010) /* Expansion Memory Board #2 populated */
+
 void        merlin_init(MerlinBoard *board, bool headless);
 void        merlin_reset(MerlinBoard *board);
 void        merlin_warm_reset(MerlinBoard *board);
@@ -802,6 +813,19 @@ typedef struct IvoryWatchpoint {
     uint32_t addr;
 } IvoryWatchpoint;
 
+struct IvoryMemBank {
+    uint32_t   base_pma;       /* 0x00000000, 0x10000000, 0x20000000, 0x30000000 */
+    uint32_t   word_count;     /* 0 if unpopulated; <= 8 MW (b0) or <= 256 MW (b1..3) */
+    IvoryWord *words;          /* Sparse host backing (emu_sparse_alloc) */
+    uint64_t  *dirty_bitmap;   /* 1 bit per 256-word page (for COW & .snap) */
+    uint32_t   dirty_bm_words; /* Number of uint64_t words in dirty_bitmap */
+};
+
+struct IvoryMemBanks {
+    IvoryMemBank bank[IVORY_MERLIN_NUM_MEM_BANKS]; /* 0=Main, 1=Mem0, 2=Mem1, 3=Mem2 */
+    uint64_t     total_words;
+};
+
 struct IvoryMem {
     IvoryWord         *ram;
     uint32_t           ram_words;
@@ -829,18 +853,189 @@ struct IvoryMem {
     IvoryWord          watch_hit_old;
     IvoryWord          watch_hit_new;
     IvoryDcache       *dcache;
-    uint64_t           _reserved[937];
+    IvoryMemBanks     *banks;
+    uint64_t           _reserved[936];
 };
 
 _Static_assert(sizeof(IvoryMem) == 32768U && (sizeof(IvoryMem) % 4096U) == 0U,
                "IvoryMem must be page-aligned multiple of 4096 bytes");
 
+static inline void ivory_mem_compute_bank_split(
+    uint32_t requested_words,
+    uint32_t out_bank_words[IVORY_MERLIN_NUM_MEM_BANKS]) {
+    out_bank_words[0] = 0U;
+    out_bank_words[1] = 0U;
+    out_bank_words[2] = 0U;
+    out_bank_words[3] = 0U;
+
+    if (requested_words == 0U) {
+        requested_words = IVORY_EMU_DEFAULT_RAM_WORDS;
+    }
+    if (requested_words <= IVORY_MERLIN_MAX_MAIN_RAM_WORDS) {
+        out_bank_words[0] = requested_words;
+        return;
+    }
+
+    out_bank_words[0] = IVORY_MERLIN_MAX_MAIN_RAM_WORDS;
+    uint32_t rem = requested_words - IVORY_MERLIN_MAX_MAIN_RAM_WORDS;
+    const uint32_t max_exp_total = 3U * IVORY_MERLIN_MAX_EXP_BANK_WORDS;
+    if (rem > max_exp_total) {
+        rem = max_exp_total;
+    }
+
+    const uint32_t step = IVORY_MERLIN_EXP_BANK_STEP_WORDS; /* 4 MW */
+    uint32_t full_steps = rem / step;
+    uint32_t tail = rem % step;
+    uint32_t base_steps = full_steps / 3U;
+    uint32_t extra_steps = full_steps % 3U;
+
+    for (uint32_t s = 0U; s < 3U; s++) {
+        uint32_t steps_s = base_steps + ((s < extra_steps) ? 1U : 0U);
+        uint32_t words_s = steps_s * step;
+        if (words_s > IVORY_MERLIN_MAX_EXP_BANK_WORDS) {
+            words_s = IVORY_MERLIN_MAX_EXP_BANK_WORDS;
+        }
+        out_bank_words[1U + s] = words_s;
+    }
+
+    if (tail > 0U) {
+        for (uint32_t i = 0U; i < 3U && tail > 0U; i++) {
+            uint32_t slot = 1U + ((extra_steps + i) % 3U);
+            uint32_t room = IVORY_MERLIN_MAX_EXP_BANK_WORDS - out_bank_words[slot];
+            uint32_t add = (tail < room) ? tail : room;
+            out_bank_words[slot] += add;
+            tail -= add;
+        }
+    }
+}
+
+static inline uint64_t ivory_mem_total_words(const IvoryMem *mem) {
+    if (mem == NULL) {
+        return 0U;
+    }
+    if (mem->banks != NULL) {
+        return mem->banks->total_words;
+    }
+    return (uint64_t)mem->ram_words;
+}
+
+static inline bool ivory_mem_bank_info(const IvoryMem *mem, uint32_t bank_idx,
+                                       uint32_t *out_base_pma, uint32_t *out_words) {
+    if (out_base_pma != NULL) {
+        *out_base_pma = 0U;
+    }
+    if (out_words != NULL) {
+        *out_words = 0U;
+    }
+    if (mem == NULL || bank_idx >= IVORY_MERLIN_NUM_MEM_BANKS) {
+        return false;
+    }
+    if (mem->banks != NULL) {
+        const IvoryMemBank *b = &mem->banks->bank[bank_idx];
+        if (out_base_pma != NULL) {
+            *out_base_pma = b->base_pma;
+        }
+        if (out_words != NULL) {
+            *out_words = b->word_count;
+        }
+        return b->word_count > 0U;
+    }
+    if (bank_idx == 0U && mem->ram_words > 0U) {
+        if (out_words != NULL) {
+            *out_words = mem->ram_words;
+        }
+        return true;
+    }
+    return false;
+}
+
+static inline IvoryWord *ivory_mem_resolve_pma_page(const IvoryMem *mem, uint32_t ppn) {
+    if (mem == NULL) {
+        return NULL;
+    }
+    uint32_t page_base_pma = ppn << IVORY_PAGE_OFFSET_BITS;
+    if (mem->ram != NULL &&
+        page_base_pma < mem->ram_words &&
+        (mem->ram_words - page_base_pma) >= IVORY_SNAP_PAGE_WORDS) {
+        return &mem->ram[(size_t)page_base_pma];
+    }
+    if (mem->banks != NULL &&
+        page_base_pma >= MERLIN_MEM_BOARD0_BASE_PMA &&
+        page_base_pma <= MERLIN_MEM_EXP_END_PMA) {
+        uint32_t idx = page_base_pma >> 28;
+        const IvoryMemBank *b = &mem->banks->bank[idx];
+        uint32_t off = page_base_pma & UINT32_C(0x0FFFFFFF);
+        if (b->words != NULL &&
+            off < b->word_count &&
+            (b->word_count - off) >= IVORY_SNAP_PAGE_WORDS) {
+            return &b->words[(size_t)off];
+        }
+    }
+    return NULL;
+}
+
+static inline uint32_t merlin_compute_eco_from_flags(uint16_t id_flags) {
+    uint32_t eco = MERLIN_ECO_DEFAULT;
+    if ((id_flags & MERLIN_ID_FLAG_EXP_MEM0) != 0U) {
+        eco = (eco & ~(UINT32_C(0xF) << MERLIN_ECO_MEM0_SHIFT)) |
+              (MERLIN_ECO_NIBBLE_PRESENT << MERLIN_ECO_MEM0_SHIFT);
+    }
+    if ((id_flags & MERLIN_ID_FLAG_EXP_MEM1) != 0U) {
+        eco = (eco & ~(UINT32_C(0xF) << MERLIN_ECO_MEM1_SHIFT)) |
+              (MERLIN_ECO_NIBBLE_PRESENT << MERLIN_ECO_MEM1_SHIFT);
+    }
+    if ((id_flags & MERLIN_ID_FLAG_EXP_MEM2) != 0U) {
+        eco = (eco & ~(UINT32_C(0xF) << MERLIN_ECO_MEM2_SHIFT)) |
+              (MERLIN_ECO_NIBBLE_PRESENT << MERLIN_ECO_MEM2_SHIFT);
+    }
+    return eco;
+}
+
+static inline void merlin_sync_eco_from_mem(MerlinBoard *board, const IvoryMem *mem) {
+    if (board == NULL) {
+        return;
+    }
+    uint16_t exp_mask = (uint16_t)(MERLIN_ID_FLAG_EXP_MEM0 |
+                                   MERLIN_ID_FLAG_EXP_MEM1 |
+                                   MERLIN_ID_FLAG_EXP_MEM2);
+    board->main_id_flags = (uint16_t)(board->main_id_flags & (uint16_t)~exp_mask);
+    if (mem != NULL && mem->banks != NULL) {
+        if (mem->banks->bank[1].word_count > 0U) {
+            board->main_id_flags |= MERLIN_ID_FLAG_EXP_MEM0;
+        }
+        if (mem->banks->bank[2].word_count > 0U) {
+            board->main_id_flags |= MERLIN_ID_FLAG_EXP_MEM1;
+        }
+        if (mem->banks->bank[3].word_count > 0U) {
+            board->main_id_flags |= MERLIN_ID_FLAG_EXP_MEM2;
+        }
+    }
+    if ((board->main_id_flags & MERLIN_ID_FLAG_CUSTOM_ECO) == 0U) {
+        board->vme_timeout = merlin_compute_eco_from_flags(board->main_id_flags);
+    }
+}
+
 static inline void ivory_mem_note_ram_write_pma(IvoryMem *mem, uint32_t pma) {
     uint32_t ppn = pma >> IVORY_PAGE_OFFSET_BITS;
-    if (mem->ram_dirty_bitmap != NULL) {
-        uint32_t word_idx = ppn >> 6;
-        if (word_idx < mem->ram_dirty_words) {
-            mem->ram_dirty_bitmap[word_idx] |= (UINT64_C(1) << (ppn & 63U));
+    if (pma < mem->ram_words) {
+        if (mem->ram_dirty_bitmap != NULL) {
+            uint32_t word_idx = ppn >> 6;
+            if (word_idx < mem->ram_dirty_words) {
+                mem->ram_dirty_bitmap[word_idx] |= (UINT64_C(1) << (ppn & 63U));
+            }
+        }
+    } else if (mem->banks != NULL &&
+               pma >= MERLIN_MEM_BOARD0_BASE_PMA &&
+               pma <= MERLIN_MEM_EXP_END_PMA) {
+        uint32_t idx = pma >> 28;
+        const IvoryMemBank *b = &mem->banks->bank[idx];
+        uint32_t off = pma & UINT32_C(0x0FFFFFFF);
+        if (off < b->word_count && b->dirty_bitmap != NULL) {
+            uint32_t page = off >> IVORY_PAGE_OFFSET_BITS;
+            uint32_t word_idx = page >> 6;
+            if (word_idx < b->dirty_bm_words) {
+                b->dirty_bitmap[word_idx] |= (UINT64_C(1) << (page & 63U));
+            }
         }
     }
     if (mem->dcache != NULL) {

@@ -12,6 +12,9 @@
 #define EMU_OS_H
 
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#  ifndef _DEFAULT_SOURCE
+#    define _DEFAULT_SOURCE
+#  endif
 #  if !defined(_POSIX_C_SOURCE) || (_POSIX_C_SOURCE < 200809L)
 #    undef _POSIX_C_SOURCE
 #    define _POSIX_C_SOURCE 200809L
@@ -306,6 +309,71 @@ static inline bool emu_munlock(const void *p, size_t sz) {
     return VirtualUnlock((LPVOID)(uintptr_t)p, (SIZE_T)sz) != 0;
 #else
     return munlock(p, sz) == 0;
+#endif
+}
+
+/* -------------------------------------------------------------------------- *
+ * Sparse Demand-Zero Virtual Memory Backing (mmap / VirtualAlloc)            *
+ * -------------------------------------------------------------------------- */
+
+#if !defined(_WIN32)
+#  if defined(MAP_ANONYMOUS)
+#    define EMU_SPARSE_MAP_ANON MAP_ANONYMOUS
+#  elif defined(MAP_ANON)
+#    define EMU_SPARSE_MAP_ANON MAP_ANON
+#  endif
+#endif
+
+static inline void *emu_sparse_alloc(size_t bytes) {
+    if (bytes == 0U) {
+        return NULL;
+    }
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, (SIZE_T)bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#elif defined(EMU_SPARSE_MAP_ANON)
+    int flags = MAP_PRIVATE | EMU_SPARSE_MAP_ANON;
+#  if defined(MAP_NORESERVE)
+    flags |= MAP_NORESERVE;
+#  endif
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+#else
+    return calloc(1U, bytes);
+#endif
+}
+
+static inline void emu_sparse_free(void *ptr, size_t bytes) {
+    if (!ptr || bytes == 0U) {
+        return;
+    }
+#if defined(_WIN32)
+    (void)bytes;
+    (void)VirtualFree(ptr, 0U, MEM_RELEASE);
+#elif defined(EMU_SPARSE_MAP_ANON)
+    (void)munmap(ptr, bytes);
+#else
+    (void)bytes;
+    free(ptr);
+#endif
+}
+
+static inline void emu_sparse_zero(void *ptr, size_t bytes) {
+    if (!ptr || bytes == 0U) {
+        return;
+    }
+#if defined(_WIN32)
+    if (VirtualFree(ptr, (SIZE_T)bytes, MEM_DECOMMIT) != 0) {
+        if (VirtualAlloc(ptr, (SIZE_T)bytes, MEM_COMMIT, PAGE_READWRITE) != NULL) {
+            return;
+        }
+    }
+    memset(ptr, 0, bytes);
+#elif defined(EMU_SPARSE_MAP_ANON) && defined(__linux__) && defined(MADV_DONTNEED)
+    if (madvise(ptr, bytes, MADV_DONTNEED) != 0) {
+        memset(ptr, 0, bytes);
+    }
+#else
+    memset(ptr, 0, bytes);
 #endif
 }
 

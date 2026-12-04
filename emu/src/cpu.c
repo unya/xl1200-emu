@@ -1477,14 +1477,34 @@ _Static_assert(IVORY_INSTRS_PER_US == 4U,
 
 static inline uint32_t cpu_derive_ppn_tag(const IvoryMem *mem, const IvoryWord *raw_page,
                                           uint32_t fetch_vma) {
-    if (mem->ram != NULL && raw_page >= mem->ram &&
-        raw_page < mem->ram + (size_t)mem->ram_words) {
-        return (uint32_t)(((size_t)(raw_page - mem->ram)) >> IVORY_PAGE_OFFSET_BITS);
+    uintptr_t rp = (uintptr_t)raw_page;
+    if (mem->ram != NULL) {
+        uintptr_t lo = (uintptr_t)mem->ram;
+        uintptr_t hi = lo + (size_t)mem->ram_words * sizeof(IvoryWord);
+        if (rp >= lo && rp < hi) {
+            return (uint32_t)(((size_t)(rp - lo) / sizeof(IvoryWord)) >> IVORY_PAGE_OFFSET_BITS);
+        }
     }
-    if (mem->boot_prom != NULL && raw_page >= mem->boot_prom &&
-        raw_page < mem->boot_prom + (size_t)mem->boot_prom_words) {
-        return IVORY_DCACHE_PROM_SENTINEL |
-               (uint32_t)(((size_t)(raw_page - mem->boot_prom)) >> IVORY_PAGE_OFFSET_BITS);
+    if (mem->banks != NULL) {
+        for (uint32_t b = 1U; b < IVORY_MERLIN_NUM_MEM_BANKS; b++) {
+            const IvoryMemBank *bank = &mem->banks->bank[b];
+            if (bank->words != NULL && bank->word_count > 0U) {
+                uintptr_t lo = (uintptr_t)bank->words;
+                uintptr_t hi = lo + (size_t)bank->word_count * sizeof(IvoryWord);
+                if (rp >= lo && rp < hi) {
+                    uint32_t off = (uint32_t)((size_t)(rp - lo) / sizeof(IvoryWord));
+                    return (bank->base_pma + off) >> IVORY_PAGE_OFFSET_BITS;
+                }
+            }
+        }
+    }
+    if (mem->boot_prom != NULL) {
+        uintptr_t lo = (uintptr_t)mem->boot_prom;
+        uintptr_t hi = lo + (size_t)mem->boot_prom_words * sizeof(IvoryWord);
+        if (rp >= lo && rp < hi) {
+            return IVORY_DCACHE_PROM_SENTINEL |
+                   (uint32_t)(((size_t)(rp - lo) / sizeof(IvoryWord)) >> IVORY_PAGE_OFFSET_BITS);
+        }
     }
     uint32_t pma = (fetch_vma >= IVORY_VMA_EQUALS_PMA_BASE)
                        ? (fetch_vma & IVORY_VMA_EQUALS_PMA_MASK)

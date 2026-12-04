@@ -19,6 +19,19 @@
 
 #define IVORY_SNAP_FILE_HEADER_SIZE 24U
 #define IVORY_SNAP_MAX_OVERLAY_BLK  UINT32_C(65536)
+#define IVORY_SNAP_EBNK_MAGIC       UINT32_C(0x4B4E4245) /* "EBNK" little-endian */
+#define IVORY_SNAP_EXP_BANKS        (IVORY_MERLIN_NUM_MEM_BANKS - 1U)
+
+typedef struct IvorySnapExpSlot {
+    uint32_t       key;  /* 0 = empty; else (bank_idx << 24) | page_idx (bank_idx in 1..3) */
+    IvorySnapPage *page; /* non-NULL refcounted page */
+} IvorySnapExpSlot;
+
+struct IvorySnapExpMap {
+    IvorySnapExpSlot *slots;
+    size_t            cap;
+    size_t            count;
+};
 
 /* ========================================================================== *
  * 1. INTERNAL HELPERS (MONOTONIC CLOCK, BITMAPS, REFCOUNTED COW PAGES)       *
@@ -98,6 +111,181 @@ static void snap_page_array_release(IvorySnapPage **pages, uint32_t count) {
     free(pages);
 }
 
+static inline uint32_t exp_map_make_key(uint32_t bank_idx, uint32_t page_idx) {
+    return (bank_idx << 24) | (page_idx & UINT32_C(0x00FFFFFF));
+}
+
+static inline uint32_t exp_map_key_bank(uint32_t key) {
+    return key >> 24;
+}
+
+static inline uint32_t exp_map_key_page(uint32_t key) {
+    return key & UINT32_C(0x00FFFFFF);
+}
+
+static inline size_t exp_map_hash(uint32_t key) {
+    uint32_t h = key;
+    h ^= h >> 16;
+    h *= UINT32_C(0x7FEB352D);
+    h ^= h >> 15;
+    h *= UINT32_C(0x846CA68B);
+    h ^= h >> 16;
+    return (size_t)h;
+}
+
+static IvorySnapExpMap *exp_map_create(void) {
+    return (IvorySnapExpMap *)calloc(1U, sizeof(IvorySnapExpMap));
+}
+
+static void exp_map_destroy(IvorySnapExpMap *m) {
+    if (m == NULL) {
+        return;
+    }
+    if (m->slots != NULL) {
+        for (size_t i = 0U; i < m->cap; i++) {
+            if (m->slots[i].key != 0U) {
+                snap_page_release(m->slots[i].page);
+            }
+        }
+        free(m->slots);
+    }
+    free(m);
+}
+
+static IvorySnapPage *exp_map_get(const IvorySnapExpMap *m, uint32_t key) {
+    if (m == NULL || m->cap == 0U || key == 0U) {
+        return NULL;
+    }
+    size_t mask = m->cap - 1U;
+    size_t idx = exp_map_hash(key) & mask;
+    while (m->slots[idx].key != 0U) {
+        if (m->slots[idx].key == key) {
+            return m->slots[idx].page;
+        }
+        idx = (idx + 1U) & mask;
+    }
+    return NULL;
+}
+
+static bool exp_map_grow(IvorySnapExpMap *m, size_t new_cap) {
+    IvorySnapExpSlot *new_slots =
+        (IvorySnapExpSlot *)calloc(new_cap, sizeof(IvorySnapExpSlot));
+    if (new_slots == NULL) {
+        return false;
+    }
+    size_t mask = new_cap - 1U;
+    for (size_t i = 0U; i < m->cap; i++) {
+        uint32_t key = m->slots[i].key;
+        if (key == 0U) {
+            continue;
+        }
+        size_t idx = exp_map_hash(key) & mask;
+        while (new_slots[idx].key != 0U) {
+            idx = (idx + 1U) & mask;
+        }
+        new_slots[idx] = m->slots[i];
+    }
+    free(m->slots);
+    m->slots = new_slots;
+    m->cap = new_cap;
+    return true;
+}
+
+static void exp_map_delete(IvorySnapExpMap *m, uint32_t key) {
+    if (m == NULL || m->cap == 0U || key == 0U) {
+        return;
+    }
+    size_t mask = m->cap - 1U;
+    size_t pos = exp_map_hash(key) & mask;
+    while (m->slots[pos].key != 0U) {
+        if (m->slots[pos].key == key) {
+            snap_page_release(m->slots[pos].page);
+            m->slots[pos].key = 0U;
+            m->slots[pos].page = NULL;
+            m->count--;
+
+            /* Backward-shift deletion preserves probe chains without tombstones */
+            size_t hole = pos;
+            size_t cur = (hole + 1U) & mask;
+            while (m->slots[cur].key != 0U) {
+                size_t ideal = exp_map_hash(m->slots[cur].key) & mask;
+                size_t dist_cur = (cur - ideal) & mask;
+                size_t dist_hole = (hole - ideal) & mask;
+                if (dist_hole < dist_cur) {
+                    m->slots[hole] = m->slots[cur];
+                    m->slots[cur].key = 0U;
+                    m->slots[cur].page = NULL;
+                    hole = cur;
+                }
+                cur = (cur + 1U) & mask;
+            }
+            return;
+        }
+        pos = (pos + 1U) & mask;
+    }
+}
+
+static bool exp_map_put(IvorySnapExpMap *m, uint32_t key, IvorySnapPage *page) {
+    if (m == NULL || key == 0U) {
+        return false;
+    }
+    if (page == NULL) {
+        exp_map_delete(m, key);
+        return true;
+    }
+    if (m->cap == 0U) {
+        if (!exp_map_grow(m, 64U)) {
+            return false;
+        }
+    } else if ((m->count + 1U) * 10U >= m->cap * 7U) {
+        if (!exp_map_grow(m, m->cap * 2U)) {
+            return false;
+        }
+    }
+    size_t mask = m->cap - 1U;
+    size_t idx = exp_map_hash(key) & mask;
+    while (m->slots[idx].key != 0U) {
+        if (m->slots[idx].key == key) {
+            if (m->slots[idx].page != page) {
+                snap_page_retain(page);
+                snap_page_release(m->slots[idx].page);
+                m->slots[idx].page = page;
+            }
+            return true;
+        }
+        idx = (idx + 1U) & mask;
+    }
+    snap_page_retain(page);
+    m->slots[idx].key = key;
+    m->slots[idx].page = page;
+    m->count++;
+    return true;
+}
+
+static IvorySnapExpMap *exp_map_clone(const IvorySnapExpMap *src) {
+    if (src == NULL || src->count == 0U) {
+        return NULL;
+    }
+    IvorySnapExpMap *dst = exp_map_create();
+    if (dst == NULL) {
+        return NULL;
+    }
+    dst->slots = (IvorySnapExpSlot *)malloc(src->cap * sizeof(IvorySnapExpSlot));
+    if (dst->slots == NULL) {
+        free(dst);
+        return NULL;
+    }
+    memcpy(dst->slots, src->slots, src->cap * sizeof(IvorySnapExpSlot));
+    dst->cap = src->cap;
+    dst->count = src->count;
+    for (size_t i = 0U; i < dst->cap; i++) {
+        if (dst->slots[i].key != 0U) {
+            snap_page_retain(dst->slots[i].page);
+        }
+    }
+    return dst;
+}
+
 static void snap_free_local_overlay(ScsiOverlayBlock *blocks, uint32_t count) {
     if (blocks == NULL) {
         return;
@@ -152,6 +340,7 @@ static void checkpoint_free(IvoryCheckpoint *cp) {
     free(cp->scsi_io_buf);
     snap_page_array_release(cp->ram_pages, cp->ram_page_count);
     snap_page_array_release(cp->vram_pages, cp->vram_page_count);
+    exp_map_destroy(cp->exp_pages);
     for (uint32_t i = 0U; i < WD33C93_MAX_TARGETS; i++) {
         snap_free_local_overlay(cp->overlays[i].blocks, cp->overlays[i].count);
     }
@@ -377,10 +566,10 @@ static inline uint32_t snap_ctz64(uint64_t v) {
 static IvoryStatus capture_dirty_page(const IvoryWord *mem_buf, uint32_t total_words,
                                       IvorySnapPage **head_pages, IvorySnapPage **cp_pages,
                                       uint32_t p) {
-    uint32_t base = p * IVORY_SNAP_PAGE_WORDS;
-    uint32_t n = (base + IVORY_SNAP_PAGE_WORDS <= total_words)
+    size_t base = (size_t)p * IVORY_SNAP_PAGE_WORDS;
+    uint32_t n = (base + IVORY_SNAP_PAGE_WORDS <= (size_t)total_words)
                      ? IVORY_SNAP_PAGE_WORDS
-                     : (total_words - base);
+                     : (uint32_t)((size_t)total_words - base);
     const IvoryWord *src = (mem_buf != NULL) ? &mem_buf[base] : NULL;
 
     if (src == NULL || page_is_all_zero(src, n)) {
@@ -475,10 +664,10 @@ static inline void restore_single_page(IvoryWord *mem_buf, uint32_t total_words,
                                        IvorySnapPage **head_pages, uint32_t head_count,
                                        IvorySnapPage *const *cp_pages, uint32_t cp_count,
                                        uint32_t p) {
-    uint32_t base = p * IVORY_SNAP_PAGE_WORDS;
-    uint32_t n = (base + IVORY_SNAP_PAGE_WORDS <= total_words)
+    size_t base = (size_t)p * IVORY_SNAP_PAGE_WORDS;
+    uint32_t n = (base + IVORY_SNAP_PAGE_WORDS <= (size_t)total_words)
                      ? IVORY_SNAP_PAGE_WORDS
-                     : (total_words - base);
+                     : (uint32_t)((size_t)total_words - base);
     IvorySnapPage *want = (cp_pages != NULL && p < cp_count) ? cp_pages[p] : NULL;
     IvorySnapPage *cur_head = (head_pages != NULL && p < head_count) ? head_pages[p] : NULL;
 
@@ -546,6 +735,214 @@ static void restore_region_pages(IvoryWord *mem_buf, uint32_t total_words,
                                 cp_pages, cp_count, p);
         }
     }
+}
+
+static IvoryStatus capture_exp_dirty_page(IvoryCheckpointStore *store,
+                                          const IvoryMemBank *bank,
+                                          uint32_t bank_idx, uint32_t p) {
+    size_t base = (size_t)p * IVORY_SNAP_PAGE_WORDS;
+    uint32_t n = (base + IVORY_SNAP_PAGE_WORDS <= (size_t)bank->word_count)
+                     ? IVORY_SNAP_PAGE_WORDS
+                     : (uint32_t)((size_t)bank->word_count - base);
+    const IvoryWord *src = &bank->words[base];
+    uint32_t key = exp_map_make_key(bank_idx, p);
+
+    if (page_is_all_zero(src, n)) {
+        if (store->head_exp_pages != NULL) {
+            exp_map_delete(store->head_exp_pages, key);
+        }
+        return IVORY_OK;
+    }
+
+    IvorySnapPage *cur = exp_map_get(store->head_exp_pages, key);
+    if (cur != NULL && memcmp(cur->words, src, (size_t)n * sizeof(IvoryWord)) == 0) {
+        return IVORY_OK;
+    }
+
+    IvorySnapPage *np = snap_page_alloc(src, n);
+    if (np == NULL) {
+        return IVORY_ERR_OOM;
+    }
+    if (store->head_exp_pages == NULL) {
+        store->head_exp_pages = exp_map_create();
+        if (store->head_exp_pages == NULL) {
+            snap_page_release(np);
+            return IVORY_ERR_OOM;
+        }
+    }
+    bool ok = exp_map_put(store->head_exp_pages, key, np);
+    snap_page_release(np);
+    return ok ? IVORY_OK : IVORY_ERR_OOM;
+}
+
+static IvoryStatus capture_exp_banks(IvoryCheckpointStore *store,
+                                     const IvoryMem *mem,
+                                     IvorySnapExpMap **out_cp_map) {
+    *out_cp_map = NULL;
+    if (mem->banks == NULL) {
+        return IVORY_OK;
+    }
+
+    for (uint32_t b = 1U; b < IVORY_MERLIN_NUM_MEM_BANKS; b++) {
+        const IvoryMemBank *bank = &mem->banks->bank[b];
+        if (bank->word_count == 0U || bank->words == NULL) {
+            continue;
+        }
+        uint32_t page_count = page_count_for_words(bank->word_count);
+        if (bank->dirty_bitmap != NULL) {
+            uint32_t bm_needed_words = (page_count + 63U) >> 6;
+            uint32_t scan_words =
+                (bank->dirty_bm_words < bm_needed_words) ? bank->dirty_bm_words : bm_needed_words;
+            for (uint32_t w = 0U; w < scan_words; w++) {
+                uint64_t word = bank->dirty_bitmap[w];
+                if (word == 0U) {
+                    continue;
+                }
+                while (word != 0U) {
+                    uint32_t bit = snap_ctz64(word);
+                    word &= (word - UINT64_C(1));
+                    uint32_t p = (w << 6) + bit;
+                    if (p >= page_count) {
+                        break;
+                    }
+                    IvoryStatus st = capture_exp_dirty_page(store, bank, b, p);
+                    if (st != IVORY_OK) {
+                        return st;
+                    }
+                }
+            }
+            uint32_t covered_pages = scan_words << 6;
+            for (uint32_t p = covered_pages; p < page_count; p++) {
+                IvoryStatus st = capture_exp_dirty_page(store, bank, b, p);
+                if (st != IVORY_OK) {
+                    return st;
+                }
+            }
+        } else {
+            for (uint32_t p = 0U; p < page_count; p++) {
+                IvoryStatus st = capture_exp_dirty_page(store, bank, b, p);
+                if (st != IVORY_OK) {
+                    return st;
+                }
+            }
+        }
+    }
+
+    if (store->head_exp_pages != NULL && store->head_exp_pages->count > 0U) {
+        *out_cp_map = exp_map_clone(store->head_exp_pages);
+        if (*out_cp_map == NULL) {
+            return IVORY_ERR_OOM;
+        }
+    }
+    return IVORY_OK;
+}
+
+static void restore_exp_write_page(IvoryMem *mem, uint32_t bank_idx, uint32_t page_idx,
+                                   const IvorySnapPage *want) {
+    if (mem->banks == NULL || bank_idx < 1U || bank_idx >= IVORY_MERLIN_NUM_MEM_BANKS) {
+        return;
+    }
+    IvoryMemBank *bank = &mem->banks->bank[bank_idx];
+    size_t base = (size_t)page_idx * IVORY_SNAP_PAGE_WORDS;
+    if (bank->words == NULL || base >= (size_t)bank->word_count) {
+        return;
+    }
+    uint32_t n = (base + IVORY_SNAP_PAGE_WORDS <= (size_t)bank->word_count)
+                     ? IVORY_SNAP_PAGE_WORDS
+                     : (uint32_t)((size_t)bank->word_count - base);
+    if (want == NULL) {
+        memset(&bank->words[base], 0, (size_t)n * sizeof(IvoryWord));
+    } else {
+        memcpy(&bank->words[base], want->words, (size_t)n * sizeof(IvoryWord));
+    }
+}
+
+static IvoryStatus restore_exp_banks(IvoryCheckpointStore *store, IvoryMem *mem,
+                                     const IvoryCheckpoint *cp) {
+    if (mem->banks == NULL) {
+        return IVORY_OK;
+    }
+
+    /* Pre-clone target head map before mutating guest memory */
+    IvorySnapExpMap *new_head = NULL;
+    if (cp->exp_pages != NULL && cp->exp_pages->count > 0U) {
+        new_head = exp_map_clone(cp->exp_pages);
+        if (new_head == NULL) {
+            return IVORY_ERR_OOM;
+        }
+    }
+
+    /* Pass 1: restore any expansion page dirtied since last checkpoint */
+    for (uint32_t b = 1U; b < IVORY_MERLIN_NUM_MEM_BANKS; b++) {
+        const IvoryMemBank *bank = &mem->banks->bank[b];
+        if (bank->word_count == 0U || bank->words == NULL) {
+            continue;
+        }
+        uint32_t page_count = page_count_for_words(bank->word_count);
+        if (bank->dirty_bitmap != NULL) {
+            uint32_t bm_needed_words = (page_count + 63U) >> 6;
+            uint32_t scan_words =
+                (bank->dirty_bm_words < bm_needed_words) ? bank->dirty_bm_words : bm_needed_words;
+            for (uint32_t w = 0U; w < scan_words; w++) {
+                uint64_t word = bank->dirty_bitmap[w];
+                if (word == 0U) {
+                    continue;
+                }
+                while (word != 0U) {
+                    uint32_t bit = snap_ctz64(word);
+                    word &= (word - UINT64_C(1));
+                    uint32_t p = (w << 6) + bit;
+                    if (p >= page_count) {
+                        break;
+                    }
+                    const IvorySnapPage *want =
+                        exp_map_get(cp->exp_pages, exp_map_make_key(b, p));
+                    restore_exp_write_page(mem, b, p, want);
+                }
+            }
+            uint32_t covered_pages = scan_words << 6;
+            for (uint32_t p = covered_pages; p < page_count; p++) {
+                const IvorySnapPage *want =
+                    exp_map_get(cp->exp_pages, exp_map_make_key(b, p));
+                restore_exp_write_page(mem, b, p, want);
+            }
+        } else {
+            emu_sparse_zero(bank->words, (size_t)bank->word_count * sizeof(IvoryWord));
+        }
+    }
+
+    /* Pass 2: restore clean pages that were non-zero in head_exp_pages and differ in cp */
+    if (store->head_exp_pages != NULL) {
+        for (size_t i = 0U; i < store->head_exp_pages->cap; i++) {
+            uint32_t key = store->head_exp_pages->slots[i].key;
+            if (key == 0U) {
+                continue;
+            }
+            const IvorySnapPage *cur_head = store->head_exp_pages->slots[i].page;
+            const IvorySnapPage *want = exp_map_get(cp->exp_pages, key);
+            if (want != cur_head) {
+                restore_exp_write_page(mem, exp_map_key_bank(key), exp_map_key_page(key), want);
+            }
+        }
+    }
+
+    /* Pass 3: restore pages present in cp that were zero (absent) in head_exp_pages */
+    if (cp->exp_pages != NULL) {
+        for (size_t i = 0U; i < cp->exp_pages->cap; i++) {
+            uint32_t key = cp->exp_pages->slots[i].key;
+            if (key == 0U) {
+                continue;
+            }
+            if (exp_map_get(store->head_exp_pages, key) == NULL) {
+                restore_exp_write_page(mem, exp_map_key_bank(key), exp_map_key_page(key),
+                                       cp->exp_pages->slots[i].page);
+            }
+        }
+    }
+
+    exp_map_destroy(store->head_exp_pages);
+    store->head_exp_pages = new_head;
+    return IVORY_OK;
 }
 
 /* ========================================================================== *
@@ -617,6 +1014,7 @@ void ivory_ckpt_destroy(IvoryCheckpointStore *store) {
     free(store->items);
     snap_page_array_release(store->head_ram_pages, store->ram_page_count);
     snap_page_array_release(store->head_vram_pages, store->vram_page_count);
+    exp_map_destroy(store->head_exp_pages);
     free(store->input_log);
     memset(store, 0, sizeof(*store));
 }
@@ -759,6 +1157,12 @@ IvoryStatus ivory_ckpt_take(IvoryCheckpointStore *store, const IvoryCpu *cpu,
         return st;
     }
 
+    st = capture_exp_banks(store, mem, &cp->exp_pages);
+    if (st != IVORY_OK) {
+        checkpoint_free(cp);
+        return st;
+    }
+
     if (api != NULL && api->ivory_mem_clear_dirty_bitmaps != NULL) {
         api->ivory_mem_clear_dirty_bitmaps(mem);
     }
@@ -781,6 +1185,11 @@ IvoryStatus ivory_ckpt_restore(IvoryCheckpointStore *store, uint32_t id,
     const IvoryCheckpoint *cp = ivory_ckpt_find_by_id(store, id);
     if (cp == NULL) {
         return IVORY_ERR_INVALID_ARG;
+    }
+
+    IvoryStatus exp_st = restore_exp_banks(store, mem, cp);
+    if (exp_st != IVORY_OK) {
+        return exp_st;
     }
 
     restore_region_pages(mem->ram, mem->ram_words,
@@ -1058,6 +1467,15 @@ uint64_t ivory_ckpt_unique_pages(const IvoryCheckpointStore *store) {
                 return (uint64_t)set.count;
             }
         }
+        if (cp->exp_pages != NULL) {
+            for (size_t s = 0U; s < cp->exp_pages->cap; s++) {
+                if (cp->exp_pages->slots[s].key != 0U &&
+                    !ptr_set_insert(&set, cp->exp_pages->slots[s].page)) {
+                    free(set.slots);
+                    return (uint64_t)set.count;
+                }
+            }
+        }
     }
 
     uint64_t total = (uint64_t)set.count;
@@ -1076,6 +1494,10 @@ uint64_t ivory_ckpt_memory_bytes(const IvoryCheckpointStore *store) {
         bytes += (uint64_t)sizeof(IvoryCheckpoint);
         bytes += (uint64_t)cp->ram_page_count * (uint64_t)sizeof(IvorySnapPage *);
         bytes += (uint64_t)cp->vram_page_count * (uint64_t)sizeof(IvorySnapPage *);
+        if (cp->exp_pages != NULL) {
+            bytes += (uint64_t)sizeof(IvorySnapExpMap);
+            bytes += (uint64_t)cp->exp_pages->cap * (uint64_t)sizeof(IvorySnapExpSlot);
+        }
         if (cp->io_sram != NULL) {
             bytes += (uint64_t)MERLIN_IO_SRAM_WORDS * (uint64_t)sizeof(IvoryWord);
         }
@@ -1343,33 +1765,22 @@ static bool snap_buf_write_u64(SnapBuf *sb, uint64_t v) {
 
 static bool snap_buf_write_sparse_region(SnapBuf *sb, const IvoryWord *buf, uint32_t total_words) {
     uint32_t page_count = page_count_for_words(total_words);
+    size_t count_offset = sb->len;
     uint32_t nonzero_count = 0U;
 
-    if (buf != NULL) {
-        for (uint32_t p = 0U; p < page_count; p++) {
-            uint32_t base = p * IVORY_SNAP_PAGE_WORDS;
-            uint32_t n = (base + IVORY_SNAP_PAGE_WORDS <= total_words)
-                             ? IVORY_SNAP_PAGE_WORDS
-                             : (total_words - base);
-            if (!page_is_all_zero(&buf[base], n)) {
-                nonzero_count++;
-            }
-        }
-    }
-
-    if (!snap_buf_write_u32(sb, nonzero_count)) {
+    if (!snap_buf_write_u32(sb, 0U)) {
         return false;
     }
-    if (nonzero_count == 0U || buf == NULL) {
+    if (buf == NULL || page_count == 0U) {
         return true;
     }
 
     IvoryWord padded[IVORY_SNAP_PAGE_WORDS];
     for (uint32_t p = 0U; p < page_count; p++) {
-        uint32_t base = p * IVORY_SNAP_PAGE_WORDS;
-        uint32_t n = (base + IVORY_SNAP_PAGE_WORDS <= total_words)
+        size_t base = (size_t)p * IVORY_SNAP_PAGE_WORDS;
+        uint32_t n = (base + IVORY_SNAP_PAGE_WORDS <= (size_t)total_words)
                          ? IVORY_SNAP_PAGE_WORDS
-                         : (total_words - base);
+                         : (uint32_t)((size_t)total_words - base);
         if (page_is_all_zero(&buf[base], n)) {
             continue;
         }
@@ -1388,7 +1799,9 @@ static bool snap_buf_write_sparse_region(SnapBuf *sb, const IvoryWord *buf, uint
                 return false;
             }
         }
+        nonzero_count++;
     }
+    put_le32(sb->data + count_offset, nonzero_count);
     return true;
 }
 
@@ -1449,11 +1862,17 @@ static bool snap_validate_sparse_region(SnapReader *sr, uint32_t region_words) {
     return true;
 }
 
-static void snap_apply_sparse_region(SnapReader *sr, IvoryWord *dst, uint32_t dst_words) {
+static void snap_apply_sparse_region(SnapReader *sr, IvoryWord *dst, uint32_t dst_words,
+                                     bool use_sparse_zero, uint64_t *dirty_bm,
+                                     uint32_t dirty_bm_words) {
     uint32_t nonzero_count = 0U;
     (void)snap_read_u32(sr, &nonzero_count);
     if (dst != NULL && dst_words > 0U) {
-        memset(dst, 0, (size_t)dst_words * sizeof(IvoryWord));
+        if (use_sparse_zero) {
+            emu_sparse_zero(dst, (size_t)dst_words * sizeof(IvoryWord));
+        } else {
+            memset(dst, 0, (size_t)dst_words * sizeof(IvoryWord));
+        }
     }
     size_t page_bytes = (size_t)IVORY_SNAP_PAGE_WORDS * sizeof(IvoryWord);
     for (uint32_t i = 0U; i < nonzero_count; i++) {
@@ -1462,12 +1881,18 @@ static void snap_apply_sparse_region(SnapReader *sr, IvoryWord *dst, uint32_t ds
         const IvoryWord *page_words = (const IvoryWord *)(sr->data + sr->pos);
         sr->pos += page_bytes;
         if (dst != NULL) {
-            uint32_t base = page_idx * IVORY_SNAP_PAGE_WORDS;
-            if (base < dst_words) {
-                uint32_t n = (base + IVORY_SNAP_PAGE_WORDS <= dst_words)
+            size_t base = (size_t)page_idx * IVORY_SNAP_PAGE_WORDS;
+            if (base < (size_t)dst_words) {
+                uint32_t n = (base + IVORY_SNAP_PAGE_WORDS <= (size_t)dst_words)
                                  ? IVORY_SNAP_PAGE_WORDS
-                                 : (dst_words - base);
+                                 : (uint32_t)((size_t)dst_words - base);
                 memcpy(&dst[base], page_words, (size_t)n * sizeof(IvoryWord));
+                if (dirty_bm != NULL) {
+                    uint32_t w = page_idx >> 6;
+                    if (w < dirty_bm_words) {
+                        dirty_bm[w] |= (UINT64_C(1) << (page_idx & 63U));
+                    }
+                }
             }
         }
     }
@@ -1612,6 +2037,27 @@ IvoryStatus ivory_snap_save_file(const char *path, const IvoryCpu *cpu,
         return IVORY_ERR_OOM;
     }
 
+    /* v2 Tagged Expansion Memory Boards (#0-#2, 0x10/0x20/0x30_000000) */
+    static const uint32_t k_exp_base_pma[IVORY_SNAP_EXP_BANKS] = {
+        MERLIN_MEM_BOARD0_BASE_PMA,
+        MERLIN_MEM_BOARD1_BASE_PMA,
+        MERLIN_MEM_BOARD2_BASE_PMA
+    };
+    ok = snap_buf_write_u32(&sb, IVORY_SNAP_EBNK_MAGIC) &&
+         snap_buf_write_u32(&sb, IVORY_SNAP_EXP_BANKS);
+    for (uint32_t i = 0U; ok && i < IVORY_SNAP_EXP_BANKS; i++) {
+        uint32_t b = 1U + i;
+        uint32_t b_words = (mem->banks != NULL) ? mem->banks->bank[b].word_count : 0U;
+        const IvoryWord *b_buf = (mem->banks != NULL) ? mem->banks->bank[b].words : NULL;
+        ok = snap_buf_write_u32(&sb, k_exp_base_pma[i]) &&
+             snap_buf_write_u32(&sb, b_words) &&
+             snap_buf_write_sparse_region(&sb, b_buf, b_words);
+    }
+    if (!ok) {
+        free(sb.data);
+        return IVORY_ERR_OOM;
+    }
+
     /* Build file header and flush atomically */
     uint8_t hdr[IVORY_SNAP_FILE_HEADER_SIZE];
     put_le32(&hdr[0], IVORY_SNAP_MAGIC);
@@ -1670,7 +2116,8 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
     uint64_t payload_size = get_le64(&hdr[8]);
     uint64_t expected_hash = get_le64(&hdr[16]);
 
-    if (magic != IVORY_SNAP_MAGIC || version != IVORY_SNAP_VERSION) {
+    if (magic != IVORY_SNAP_MAGIC ||
+        (version != IVORY_SNAP_VERSION_V1 && version != IVORY_SNAP_VERSION_V2)) {
         fclose(fp);
         return IVORY_ERR_BAD_FORMAT;
     }
@@ -1786,6 +2233,38 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
         return IVORY_ERR_BAD_FORMAT;
     }
     sr.pos += (size_t)input_count * ev_disk_bytes;
+
+    size_t exp_section_offset = sr.pos;
+    uint32_t snap_exp_bank_count = 0U;
+    if (version == IVORY_SNAP_VERSION_V2) {
+        static const uint32_t k_exp_base_pma[IVORY_SNAP_EXP_BANKS] = {
+            MERLIN_MEM_BOARD0_BASE_PMA,
+            MERLIN_MEM_BOARD1_BASE_PMA,
+            MERLIN_MEM_BOARD2_BASE_PMA
+        };
+        uint32_t sec_magic = 0U;
+        if (!snap_read_u32(&sr, &sec_magic) ||
+            !snap_read_u32(&sr, &snap_exp_bank_count) ||
+            sec_magic != IVORY_SNAP_EBNK_MAGIC ||
+            snap_exp_bank_count > IVORY_SNAP_EXP_BANKS) {
+            free(payload);
+            return IVORY_ERR_BAD_FORMAT;
+        }
+        for (uint32_t i = 0U; i < snap_exp_bank_count; i++) {
+            uint32_t base_pma = 0U;
+            uint32_t b_words = 0U;
+            uint32_t live_words = (mem->banks != NULL) ? mem->banks->bank[1U + i].word_count : 0U;
+            if (!snap_read_u32(&sr, &base_pma) ||
+                !snap_read_u32(&sr, &b_words) ||
+                base_pma != k_exp_base_pma[i] ||
+                b_words > live_words ||
+                !snap_validate_sparse_region(&sr, b_words)) {
+                free(payload);
+                return IVORY_ERR_BAD_FORMAT;
+            }
+        }
+    }
+
     if (sr.pos != sr.len) {
         free(payload);
         return IVORY_ERR_BAD_FORMAT;
@@ -1843,9 +2322,36 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
         sr.pos += (size_t)MERLIN_SCSI_IO_BUF_WORDS * sizeof(IvoryWord);
     }
 
-    snap_apply_sparse_region(&sr, mem->boot_prom, mem->boot_prom_words);
-    snap_apply_sparse_region(&sr, mem->ram, mem->ram_words);
-    snap_apply_sparse_region(&sr, mem->vram, mem->vram_words);
+    snap_apply_sparse_region(&sr, mem->boot_prom, mem->boot_prom_words, false, NULL, 0U);
+    snap_apply_sparse_region(&sr, mem->ram, mem->ram_words, true, NULL, 0U);
+    snap_apply_sparse_region(&sr, mem->vram, mem->vram_words, false, NULL, 0U);
+
+    /* Sparse-zero all live expansion banks & clear their dirty bitmaps, then apply v2 pages */
+    if (mem->banks != NULL) {
+        for (uint32_t b = 1U; b < IVORY_MERLIN_NUM_MEM_BANKS; b++) {
+            IvoryMemBank *bank = &mem->banks->bank[b];
+            if (bank->dirty_bitmap != NULL && bank->dirty_bm_words > 0U) {
+                memset(bank->dirty_bitmap, 0, (size_t)bank->dirty_bm_words * sizeof(uint64_t));
+            }
+            if ((version == IVORY_SNAP_VERSION_V1 || (b - 1U) >= snap_exp_bank_count) &&
+                bank->words != NULL && bank->word_count > 0U) {
+                emu_sparse_zero(bank->words, (size_t)bank->word_count * sizeof(IvoryWord));
+            }
+        }
+    }
+    if (version == IVORY_SNAP_VERSION_V2 && snap_exp_bank_count > 0U) {
+        sr.pos = exp_section_offset + 8U; /* skip EBNK magic + bank count */
+        for (uint32_t i = 0U; i < snap_exp_bank_count; i++) {
+            (void)snap_read_bytes(&sr, NULL, 8U); /* base_pma + word_count validated in Pass 1 */
+            IvoryMemBank *bank = (mem->banks != NULL) ? &mem->banks->bank[1U + i] : NULL;
+            if (bank != NULL && bank->words != NULL && bank->word_count > 0U) {
+                snap_apply_sparse_region(&sr, bank->words, bank->word_count, true,
+                                         bank->dirty_bitmap, bank->dirty_bm_words);
+            } else {
+                snap_apply_sparse_region(&sr, NULL, 0U, false, NULL, 0U);
+            }
+        }
+    }
 
     restore_cpu_preserving_handles(cpu, cpu_tmp);
     restore_board_preserving_handles(board, board_tmp);
@@ -1927,6 +2433,8 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
             snap_page_release(store->head_vram_pages[p]);
             store->head_vram_pages[p] = NULL;
         }
+        exp_map_destroy(store->head_exp_pages);
+        store->head_exp_pages = NULL;
 
         free(store->input_log);
         store->input_log = new_log;

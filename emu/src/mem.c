@@ -12,6 +12,7 @@
  *   - docs/hardware-reference/{01, 03}
  */
 
+#include "emu_os.h"
 #include "ivory_emu.h"
 
 #include <stdlib.h>
@@ -122,11 +123,15 @@ static inline bool is_board1_pma(uint32_t pma) {
     return pma >= MERLIN_IO_BOARD1_BASE_PMA && pma <= UINT32_C(0x5FFFFFFF);
 }
 
+static inline bool is_exp_mem_pma(uint32_t pma) {
+    return pma >= MERLIN_MEM_BOARD0_BASE_PMA && pma <= MERLIN_MEM_EXP_END_PMA;
+}
+
 static inline bool is_merlin_mmio_pma(uint32_t pma) {
-    if (is_board1_pma(pma)) {
+    if (is_board1_pma(pma) || is_exp_mem_pma(pma)) {
         return false;
     }
-    if (pma >= MERLIN_TIMER_BASE_PMA && pma < MERLIN_IO_BOARD0_BASE_PMA) {
+    if (pma >= MERLIN_TIMER_BASE_PMA && pma < MERLIN_MEM_BOARD0_BASE_PMA) {
         return true;
     }
     if (pma >= (MERLIN_IO_BOARD0_BASE_PMA + MERLIN_IO_SRAM_WORDS) &&
@@ -189,20 +194,51 @@ IvoryStatus ivory_mem_init(IvoryMem *mem, uint32_t ram_words, MerlinBoard *board
     }
     memset(mem, 0, sizeof(*mem));
 
-    if (ram_words == 0U) {
-        ram_words = IVORY_EMU_DEFAULT_RAM_WORDS;
+    static const uint32_t k_bank_base_pma[IVORY_MERLIN_NUM_MEM_BANKS] = {
+        UINT32_C(0x00000000),
+        MERLIN_MEM_BOARD0_BASE_PMA,
+        MERLIN_MEM_BOARD1_BASE_PMA,
+        MERLIN_MEM_BOARD2_BASE_PMA
+    };
+    uint32_t bank_words[IVORY_MERLIN_NUM_MEM_BANKS];
+    ivory_mem_compute_bank_split(ram_words, bank_words);
+
+    IvoryMemBanks *banks = (IvoryMemBanks *)calloc(1U, sizeof(IvoryMemBanks));
+    if (!banks) {
+        return IVORY_ERR_OOM;
+    }
+    mem->banks = banks;
+
+    for (uint32_t b = 0U; b < IVORY_MERLIN_NUM_MEM_BANKS; b++) {
+        banks->bank[b].base_pma = k_bank_base_pma[b];
+        banks->bank[b].word_count = bank_words[b];
+        if (bank_words[b] > 0U) {
+            size_t bank_bytes = (size_t)bank_words[b] * sizeof(IvoryWord);
+            uint32_t pages = (bank_words[b] + IVORY_SNAP_PAGE_WORDS - 1U) / IVORY_SNAP_PAGE_WORDS;
+            uint32_t bm_words = (pages + 63U) / 64U;
+            banks->bank[b].words = (IvoryWord *)emu_sparse_alloc(bank_bytes);
+            banks->bank[b].dirty_bitmap = (uint64_t *)calloc((size_t)bm_words, sizeof(uint64_t));
+            banks->bank[b].dirty_bm_words = bm_words;
+            if (!banks->bank[b].words || !banks->bank[b].dirty_bitmap) {
+                ivory_mem_destroy(mem);
+                return IVORY_ERR_OOM;
+            }
+            banks->total_words += (uint64_t)bank_words[b];
+        }
     }
 
-    uint32_t ram_pages = (ram_words + IVORY_SNAP_PAGE_WORDS - 1U) / IVORY_SNAP_PAGE_WORDS;
-    uint32_t ram_dirty_words = (ram_pages + 63U) / 64U;
+    /* Alias Bank 0 into top-level fields for zero-overhead fast path */
+    mem->ram = banks->bank[0].words;
+    mem->ram_words = banks->bank[0].word_count;
+    mem->ram_dirty_bitmap = banks->bank[0].dirty_bitmap;
+    mem->ram_dirty_words = banks->bank[0].dirty_bm_words;
+
     uint32_t vram_pages = (IVORY_EMU_VRAM_WORDS + IVORY_SNAP_PAGE_WORDS - 1U) / IVORY_SNAP_PAGE_WORDS;
     uint32_t vram_dirty_words = (vram_pages + 63U) / 64U;
 
-    mem->ram = (IvoryWord *)calloc((size_t)ram_words, sizeof(IvoryWord));
     mem->vram = (IvoryWord *)calloc((size_t)IVORY_EMU_VRAM_WORDS, sizeof(IvoryWord));
     mem->boot_prom = (IvoryWord *)calloc((size_t)IVORY_EMU_BOOT_PROM_WORDS, sizeof(IvoryWord));
     mem->io_sram = (IvoryWord *)calloc((size_t)MERLIN_IO_SRAM_WORDS, sizeof(IvoryWord));
-    mem->ram_dirty_bitmap = (uint64_t *)calloc((size_t)ram_dirty_words, sizeof(uint64_t));
     mem->vram_dirty_bitmap = (uint64_t *)calloc((size_t)vram_dirty_words, sizeof(uint64_t));
     mem->dcache = ivory_dcache_init();
 
@@ -212,15 +248,14 @@ IvoryStatus ivory_mem_init(IvoryMem *mem, uint32_t ram_words, MerlinBoard *board
         return IVORY_ERR_OOM;
     }
 
-    mem->ram_words = ram_words;
     mem->vram_words = IVORY_EMU_VRAM_WORDS;
     mem->boot_prom_words = IVORY_EMU_BOOT_PROM_WORDS;
-    mem->ram_dirty_words = ram_dirty_words;
     mem->vram_dirty_words = vram_dirty_words;
     mem->scsi_io_buf = mem->io_sram + (MERLIN_SCSI_IO_BUF_BASE_PMA - MERLIN_IO_BOARD0_BASE_PMA);
     mem->board = board;
     if (board != NULL) {
         board->io_sram = mem->io_sram;
+        merlin_sync_eco_from_mem(board, mem);
     }
 
     ivory_boot_comm_init_xl1200(mem);
@@ -237,11 +272,27 @@ void ivory_mem_destroy(IvoryMem *mem) {
     }
     ivory_dcache_destroy(mem->dcache);
     mem->dcache = NULL;
-    free(mem->ram);
+    if (mem->banks != NULL) {
+        for (uint32_t b = 0U; b < IVORY_MERLIN_NUM_MEM_BANKS; b++) {
+            IvoryMemBank *bank = &mem->banks->bank[b];
+            if (bank->words != NULL && bank->word_count > 0U) {
+                emu_sparse_free(bank->words, (size_t)bank->word_count * sizeof(IvoryWord));
+            }
+            free(bank->dirty_bitmap);
+        }
+        free(mem->banks);
+        mem->banks = NULL;
+        mem->ram = NULL;
+        mem->ram_dirty_bitmap = NULL;
+    } else {
+        if (mem->ram != NULL && mem->ram_words > 0U) {
+            emu_sparse_free(mem->ram, (size_t)mem->ram_words * sizeof(IvoryWord));
+        }
+        free(mem->ram_dirty_bitmap);
+    }
     free(mem->vram);
     free(mem->boot_prom);
     free(mem->io_sram);
-    free(mem->ram_dirty_bitmap);
     free(mem->vram_dirty_bitmap);
     memset(mem, 0, sizeof(*mem));
 }
@@ -250,8 +301,15 @@ void ivory_mem_reset(IvoryMem *mem) {
     if (!mem) {
         return;
     }
-    if (mem->ram && mem->ram_words > 0U) {
-        memset(mem->ram, 0, (size_t)mem->ram_words * sizeof(IvoryWord));
+    if (mem->banks != NULL) {
+        for (uint32_t b = 0U; b < IVORY_MERLIN_NUM_MEM_BANKS; b++) {
+            IvoryMemBank *bank = &mem->banks->bank[b];
+            if (bank->words != NULL && bank->word_count > 0U) {
+                emu_sparse_zero(bank->words, (size_t)bank->word_count * sizeof(IvoryWord));
+            }
+        }
+    } else if (mem->ram && mem->ram_words > 0U) {
+        emu_sparse_zero(mem->ram, (size_t)mem->ram_words * sizeof(IvoryWord));
     }
     if (mem->vram && mem->vram_words > 0U) {
         memset(mem->vram, 0, (size_t)mem->vram_words * sizeof(IvoryWord));
@@ -264,20 +322,43 @@ void ivory_mem_reset(IvoryMem *mem) {
     ivory_boot_comm_init_xl1200(mem);
     ivory_mem_clear_dirty_bitmaps(mem);
     ivory_mem_watch_clear_hit(mem);
+    if (mem->board != NULL) {
+        merlin_sync_eco_from_mem(mem->board, mem);
+    }
 }
 
 void ivory_mem_mark_ram_dirty(IvoryMem *mem, uint32_t pma_start, uint32_t word_count) {
-    if (!mem || word_count == 0U || pma_start >= mem->ram_words) {
+    if (!mem || word_count == 0U) {
         return;
     }
-    uint64_t end64 = (uint64_t)pma_start + (uint64_t)word_count - 1U;
-    if (end64 >= (uint64_t)mem->ram_words) {
-        end64 = (uint64_t)mem->ram_words - 1U;
+    if (pma_start < mem->ram_words) {
+        uint64_t end64 = (uint64_t)pma_start + (uint64_t)word_count - 1U;
+        if (end64 >= (uint64_t)mem->ram_words) {
+            end64 = (uint64_t)mem->ram_words - 1U;
+        }
+        uint32_t first_page = pma_start / IVORY_SNAP_PAGE_WORDS;
+        uint32_t last_page = (uint32_t)(end64 / IVORY_SNAP_PAGE_WORDS);
+        for (uint32_t p = first_page; p <= last_page; p++) {
+            ivory_mem_note_ram_write_pma(mem, p << IVORY_PAGE_OFFSET_BITS);
+        }
+        return;
     }
-    uint32_t first_page = pma_start / IVORY_SNAP_PAGE_WORDS;
-    uint32_t last_page = (uint32_t)(end64 / IVORY_SNAP_PAGE_WORDS);
-    for (uint32_t p = first_page; p <= last_page; p++) {
-        ivory_mem_note_ram_write_pma(mem, p << IVORY_PAGE_OFFSET_BITS);
+    if (mem->banks != NULL && is_exp_mem_pma(pma_start)) {
+        uint32_t idx = pma_start >> 28;
+        const IvoryMemBank *bank = &mem->banks->bank[idx];
+        uint32_t off = pma_start & UINT32_C(0x0FFFFFFF);
+        if (off >= bank->word_count) {
+            return;
+        }
+        uint64_t end64 = (uint64_t)off + (uint64_t)word_count - 1U;
+        if (end64 >= (uint64_t)bank->word_count) {
+            end64 = (uint64_t)bank->word_count - 1U;
+        }
+        uint32_t first_page = off / IVORY_SNAP_PAGE_WORDS;
+        uint32_t last_page = (uint32_t)(end64 / IVORY_SNAP_PAGE_WORDS);
+        for (uint32_t p = first_page; p <= last_page; p++) {
+            ivory_mem_note_ram_write_pma(mem, bank->base_pma + (p << IVORY_PAGE_OFFSET_BITS));
+        }
     }
 }
 
@@ -285,7 +366,14 @@ void ivory_mem_clear_dirty_bitmaps(IvoryMem *mem) {
     if (!mem) {
         return;
     }
-    if (mem->ram_dirty_bitmap && mem->ram_dirty_words > 0U) {
+    if (mem->banks != NULL) {
+        for (uint32_t b = 0U; b < IVORY_MERLIN_NUM_MEM_BANKS; b++) {
+            IvoryMemBank *bank = &mem->banks->bank[b];
+            if (bank->dirty_bitmap != NULL && bank->dirty_bm_words > 0U) {
+                memset(bank->dirty_bitmap, 0, (size_t)bank->dirty_bm_words * sizeof(uint64_t));
+            }
+        }
+    } else if (mem->ram_dirty_bitmap && mem->ram_dirty_words > 0U) {
         memset(mem->ram_dirty_bitmap, 0, (size_t)mem->ram_dirty_words * sizeof(uint64_t));
     }
     if (mem->vram_dirty_bitmap && mem->vram_dirty_words > 0U) {
@@ -473,6 +561,19 @@ IvoryStatus ivory_mem_raw_read_pma(IvoryMem *mem, uint32_t pma, IvoryWord *out) 
         return IVORY_OK;
     }
 
+    if (is_exp_mem_pma(pma)) {
+        if (mem->banks != NULL) {
+            uint32_t idx = pma >> 28;
+            const IvoryMemBank *bank = &mem->banks->bank[idx];
+            uint32_t off = pma & UINT32_C(0x0FFFFFFF);
+            if (bank->words != NULL && off < bank->word_count) {
+                *out = mask_ivory_word(bank->words[(size_t)off]);
+                return IVORY_OK;
+            }
+        }
+        return IVORY_ERR_BUS_FAULT;
+    }
+
     if (pma >= IVORY_BOOT_COMM_AREA_PMA &&
         pma < IVORY_BOOT_COMM_AREA_PMA + IVORY_BOOT_COMM_AREA_WORDS) {
         *out = mask_ivory_word(mem->boot_comm[pma - IVORY_BOOT_COMM_AREA_PMA]);
@@ -531,6 +632,21 @@ IvoryStatus ivory_mem_raw_write_pma(IvoryMem *mem, uint32_t pma, IvoryWord val) 
         mem->ram[(size_t)pma] = masked;
         ivory_mem_note_ram_write_pma(mem, pma);
         return IVORY_OK;
+    }
+
+    if (is_exp_mem_pma(pma)) {
+        if (mem->banks != NULL) {
+            uint32_t idx = pma >> 28;
+            IvoryMemBank *bank = &mem->banks->bank[idx];
+            uint32_t off = pma & UINT32_C(0x0FFFFFFF);
+            if (bank->words != NULL && off < bank->word_count) {
+                check_pma_watchpoint(mem, pma, bank->words[(size_t)off], masked);
+                bank->words[(size_t)off] = masked;
+                ivory_mem_note_ram_write_pma(mem, pma);
+                return IVORY_OK;
+            }
+        }
+        return IVORY_ERR_BUS_FAULT;
     }
 
     if (pma >= IVORY_BOOT_COMM_AREA_PMA &&
@@ -632,12 +748,8 @@ void ivory_mem_load_map_entry(IvoryMem *mem, uint32_t vma, uint32_t pht1_raw,
     entry->ephemeral_ref  = (uint8_t)(pht1_raw & 0x0FU);
     entry->valid          = true;
 
-    size_t page_base = (size_t)entry->ppn << IVORY_PAGE_OFFSET_BITS;
-    entry->host_page = (!entry->cache_inhibit &&
-                        mem->ram != NULL &&
-                        page_base < (size_t)mem->ram_words &&
-                        ((size_t)mem->ram_words - page_base) >= (size_t)IVORY_SNAP_PAGE_WORDS)
-                           ? &mem->ram[page_base]
+    entry->host_page = !entry->cache_inhibit
+                           ? ivory_mem_resolve_pma_page(mem, entry->ppn)
                            : NULL;
     mem->map_epoch++;
 }
@@ -746,6 +858,19 @@ bool ivory_mem_peek_pma(const IvoryMem *mem, uint32_t pma, IvoryWord *out) {
     if (mem->ram && pma < mem->ram_words) {
         *out = mask_ivory_word(mem->ram[(size_t)pma]);
         return true;
+    }
+
+    if (is_exp_mem_pma(pma)) {
+        if (mem->banks != NULL) {
+            uint32_t idx = pma >> 28;
+            const IvoryMemBank *bank = &mem->banks->bank[idx];
+            uint32_t off = pma & UINT32_C(0x0FFFFFFF);
+            if (bank->words != NULL && off < bank->word_count) {
+                *out = mask_ivory_word(bank->words[(size_t)off]);
+                return true;
+            }
+        }
+        return false;
     }
 
     if (pma >= IVORY_BOOT_COMM_AREA_PMA &&

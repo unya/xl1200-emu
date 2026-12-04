@@ -428,6 +428,46 @@ static bool parse_hex_vma(const char *s, uint32_t *out) {
     return true;
 }
 
+static void format_mw_compact(uint64_t words, char *out, size_t cap) {
+    if (!out || cap == 0U) {
+        return;
+    }
+    if ((words % UINT64_C(1048576)) == 0U) {
+        snprintf(out, cap, "%" PRIu64, words / UINT64_C(1048576));
+    } else {
+        snprintf(out, cap, "%.1f", (double)words / 1048576.0);
+    }
+}
+
+static void format_mem_banks_compact(const IvoryMem *mem, char *out, size_t cap) {
+    if (!out || cap == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    if (!mem) {
+        return;
+    }
+    static const char *const k_names[IVORY_MERLIN_NUM_MEM_BANKS] = {
+        "Main", "Mem0", "Mem1", "Mem2"
+    };
+    size_t pos = 0U;
+    for (uint32_t bi = 0U; bi < IVORY_MERLIN_NUM_MEM_BANKS; bi++) {
+        uint32_t base_pma = 0U;
+        uint32_t words = 0U;
+        if (!ivory_mem_bank_info(mem, bi, &base_pma, &words)) {
+            continue;
+        }
+        char mw_buf[24];
+        format_mw_compact((uint64_t)words, mw_buf, sizeof(mw_buf));
+        int n = snprintf(out + pos, cap - pos, "%s%s@0x%08X:%.20sMW",
+                         (pos > 0U) ? "," : "", k_names[bi], base_pma, mw_buf);
+        if (n <= 0 || (size_t)n >= cap - pos) {
+            break;
+        }
+        pos += (size_t)n;
+    }
+}
+
 static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const DebugCtlServer *srv,
                              const IvoryCpu *cpu, const MerlinBoard *board,
                              const IvoryMem *mem) {
@@ -435,6 +475,10 @@ static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const De
     size_t vram_nonbg = 0U;
     uint64_t vram_hash = 0U;
     debug_ctl_compute_vram_metrics(board, mem, &vram_nonzero, &vram_nonbg, &vram_hash);
+    char ram_mw_buf[24];
+    char banks_buf[160];
+    format_mw_compact(ivory_mem_total_words(mem), ram_mw_buf, sizeof(ram_mw_buf));
+    format_mem_banks_compact(mem, banks_buf, sizeof(banks_buf));
     if (mem && mem->watch_hit) {
         return send_fmt(sink,
                         "OK %s paused=%s halted=%s instr=%" PRIu64 " cycles=%" PRIu64
@@ -442,7 +486,8 @@ static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const De
                         " scsi_act=%" PRIu64 " last_trap=0o%04o vram_nonzero=%zu vram_nonbg=%zu"
                         " vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X"
                         " watch_hit=true watch_idx=%u watch_vma=0x%08X watch_pma=0x%08X"
-                        " watch_old=0x%010" PRIX64 " watch_new=0x%010" PRIX64 " powered_off=%s\n",
+                        " watch_old=0x%010" PRIX64 " watch_new=0x%010" PRIX64 " powered_off=%s"
+                        " ram_mw=%s ram_banks=%s\n",
                         cmd,
                         (srv && srv->paused) ? "true" : "false",
                         cpu->halted ? "true" : "false",
@@ -465,13 +510,16 @@ static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const De
                         mem->watch_hit_pma,
                         mem->watch_hit_old.raw,
                         mem->watch_hit_new.raw,
-                        (srv && srv->powered_off) ? "true" : "false");
+                        (srv && srv->powered_off) ? "true" : "false",
+                        ram_mw_buf,
+                        banks_buf[0] ? banks_buf : "none");
     }
     return send_fmt(sink,
                     "OK %s paused=%s halted=%s instr=%" PRIu64 " cycles=%" PRIu64
                     " pc=%s:0x%08X fp=0x%08X lp=0x%08X sp=0x%08X leds=0x%08X"
                     " scsi_act=%" PRIu64 " last_trap=0o%04o vram_nonzero=%zu vram_nonbg=%zu"
-                    " vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X powered_off=%s\n",
+                    " vram_hash=0x%016" PRIX64 " video_ctrl=0x%08X powered_off=%s"
+                    " ram_mw=%s ram_banks=%s\n",
                     cmd,
                     (srv && srv->paused) ? "true" : "false",
                     cpu->halted ? "true" : "false",
@@ -489,7 +537,9 @@ static bool send_state_reply(const DebugCtlSink *sink, const char *cmd, const De
                     vram_nonbg,
                     vram_hash,
                     board->console.video_ctrl,
-                    (srv && srv->powered_off) ? "true" : "false");
+                    (srv && srv->powered_off) ? "true" : "false",
+                    ram_mw_buf,
+                    banks_buf[0] ? banks_buf : "none");
 }
 
 static const IvoryCoreApi *srv_core_api(const DebugCtlServer *srv) {
@@ -792,18 +842,52 @@ IvoryStatus debug_ctl_power_reset(DebugCtlServer *srv, IvoryCpu *cpu,
     if (srv->ckpts) {
         ivory_ckpt_record_reset(srv->ckpts, cpu->instr_count);
     }
-    if (m->ram && m->ram_words > 0U) {
-        memset(m->ram, 0, (size_t)m->ram_words * sizeof(IvoryWord));
-        api->ivory_mem_mark_ram_dirty(m, 0U, m->ram_words);
+    if (api->ivory_mem_reset) {
+        api->ivory_mem_reset(m);
+    } else {
+        if (m->ram && m->ram_words > 0U) {
+            memset(m->ram, 0, (size_t)m->ram_words * sizeof(IvoryWord));
+        }
+        if (m->vram && m->vram_words > 0U) {
+            memset(m->vram, 0, (size_t)m->vram_words * sizeof(IvoryWord));
+        }
+        if (m->io_sram) {
+            memset(m->io_sram, 0, (size_t)MERLIN_IO_SRAM_WORDS * sizeof(IvoryWord));
+        }
+        api->ivory_mem_invalidate_map_cache(m);
     }
-    if (m->vram && m->vram_words > 0U) {
-        memset(m->vram, 0, (size_t)m->vram_words * sizeof(IvoryWord));
+    if (srv->ckpts && srv->ckpts->count > 0U) {
+        if (m->banks != NULL) {
+            for (uint32_t bi = 0U; bi < IVORY_MERLIN_NUM_MEM_BANKS; bi++) {
+                const IvoryMemBank *b = &m->banks->bank[bi];
+                if (b->word_count > 0U && b->dirty_bitmap != NULL && b->dirty_bm_words > 0U) {
+                    uint32_t pages = (b->word_count + IVORY_SNAP_PAGE_WORDS - 1U) /
+                                     IVORY_SNAP_PAGE_WORDS;
+                    uint32_t full_words = pages >> 6;
+                    uint32_t rem_bits = pages & 63U;
+                    if (full_words > b->dirty_bm_words) {
+                        full_words = b->dirty_bm_words;
+                        rem_bits = 0U;
+                    }
+                    if (full_words > 0U) {
+                        memset(b->dirty_bitmap, 0xFF, (size_t)full_words * sizeof(uint64_t));
+                    }
+                    if (rem_bits > 0U && full_words < b->dirty_bm_words) {
+                        b->dirty_bitmap[full_words] |= ((UINT64_C(1) << rem_bits) - UINT64_C(1));
+                    }
+                }
+            }
+            if (m->ram_dirty_bitmap != NULL &&
+                m->ram_dirty_bitmap != m->banks->bank[0].dirty_bitmap &&
+                m->ram_words > 0U) {
+                api->ivory_mem_mark_ram_dirty(m, 0U, m->ram_words);
+            }
+        } else if (m->ram_words > 0U) {
+            api->ivory_mem_mark_ram_dirty(m, 0U, m->ram_words);
+        }
     }
-    if (m->io_sram) {
-        memset(m->io_sram, 0, (size_t)MERLIN_IO_SRAM_WORDS * sizeof(IvoryWord));
-    }
-    api->ivory_mem_invalidate_map_cache(m);
     api->merlin_reset(board);
+    merlin_sync_eco_from_mem(board, m);
     if (srv->serial_host != NULL && api->console_hw_set_serial_callbacks != NULL) {
         Xl1200SerialCallbacks scb;
         serial_host_fill_callbacks((Xl1200SerialHost *)srv->serial_host, &scb);
@@ -1777,9 +1861,12 @@ static const char *scsi_kind_name(const ScsiDiskTarget *t) {
 }
 
 static bool handle_cmd_hw(const DebugCtlSink *sink, const DebugCtlServer *srv, const IvoryCoreApi *api,
-                          const IvoryCpu *cpu, const MerlinBoard *board) {
+                          const IvoryCpu *cpu, const MerlinBoard *board, const IvoryMem *mem) {
     if (!api) {
         return send_fmt(sink, "ERR hw core not loaded\n");
+    }
+    if (!mem && cpu) {
+        mem = cpu->mem;
     }
     const Xl1200Console *con = &board->console;
     const Wd33c93Scsi *scsi = &board->scsi;
@@ -1803,6 +1890,19 @@ static bool handle_cmd_hw(const DebugCtlSink *sink, const DebugCtlServer *srv, c
                   srv ? srv->idle_yield_us : UINT64_C(0),
                   (srv && srv->state_mlocked) ? "on" : "off")) {
         return false;
+    }
+    if (mem) {
+        uint64_t total_words = ivory_mem_total_words(mem);
+        char total_mw_buf[24];
+        char banks_buf[160];
+        format_mw_compact(total_words, total_mw_buf, sizeof(total_mw_buf));
+        format_mem_banks_compact(mem, banks_buf, sizeof(banks_buf));
+        if (!send_fmt(sink,
+                      "  memory  : total_mw=%s total_words=%" PRIu64 " eco=0x%08X banks=%s\n",
+                      total_mw_buf, total_words, board->vme_timeout,
+                      banks_buf[0] ? banks_buf : "none")) {
+            return false;
+        }
     }
     if (!send_fmt(sink,
                   "  timers  : clock=%s pit c0=%u(a=%u) c1=%u(a=%u) c2=%u(a=%u) irq=0x%02X us_clock=0x%08X interval_cnt=0x%08X interval_ctrl=0x%08X\n",
@@ -2963,7 +3063,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
     }
 
     if (strcmp(line, "hw") == 0) {
-        return handle_cmd_hw(sink, srv, api, cpu, board);
+        return handle_cmd_hw(sink, srv, api, cpu, board, mem);
     }
 
     if (strcmp(line, "watch") == 0) {

@@ -830,6 +830,234 @@ static void test_snap_file_save_load_and_corruption(const IvoryCoreApi *api) {
 }
 
 /* ========================================================================== *
+ * TEST 7B: MULTI-BANK COW CHECKPOINTS, SPARSE .snap v2 & v1 COMPATIBILITY    *
+ * ========================================================================== */
+
+static uint64_t snap_test_fnv1a_64(const uint8_t *data, size_t len) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0U; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static void snap_test_put_le32(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFU);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFU);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFU);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void snap_test_put_le64(uint8_t *dst, uint64_t v) {
+    for (uint32_t i = 0U; i < 8U; i++) {
+        dst[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
+    }
+}
+
+static void test_multibank_cow_and_snap_v2_and_v1_compat(const IvoryCoreApi *api) {
+    const uint32_t MW = UINT32_C(1048576);
+    char tmp_dir[256];
+    emu_temp_dir(tmp_dir, sizeof(tmp_dir));
+    uint32_t pid = emu_pid();
+    char snap_v2_path[320], snap_v1_path[320];
+    snprintf(snap_v2_path, sizeof(snap_v2_path), "%s/test_snap_mb_v2_%u.snap", tmp_dir, pid);
+    snprintf(snap_v1_path, sizeof(snap_v1_path), "%s/test_snap_mb_v1_%u.snap", tmp_dir, pid);
+
+    /* Part A: 20 MW machine (Main 8 MW + Mem0 4 MW + Mem1 4 MW + Mem2 4 MW) */
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu *cpu = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
+    IvoryCheckpointStore store;
+    assert(board != NULL && mem != NULL && cpu != NULL);
+
+    api->merlin_init(board, true);
+    assert(api->ivory_mem_init(mem, 20U * MW, board) == IVORY_OK);
+    api->ivory_cpu_init(cpu, mem);
+    assert(ivory_ckpt_init(&store, mem->ram_words, mem->vram_words) == IVORY_OK);
+
+    /* Confirm synthesized ECO register reports all 3 expansion memory boards */
+    IvoryWord eco_w = { 0 };
+    assert(api->merlin_io_read(board, MERLIN_VME_TIMEOUT_PMA, &eco_w) == IVORY_OK);
+    assert(eco_w.q.pointer == UINT32_C(0xFFF51111));
+
+    const uint32_t pma_b0 = 0x00001005U;
+    const uint32_t pma_b1 = MERLIN_MEM_BOARD0_BASE_PMA + 0x00000203U;
+    const uint32_t pma_b2 = MERLIN_MEM_BOARD1_BASE_PMA + 0x00001407U;
+    const uint32_t pma_b3 = MERLIN_MEM_BOARD2_BASE_PMA + 0x00002809U;
+    const uint32_t pma_b1_new = MERLIN_MEM_BOARD0_BASE_PMA + 0x00100011U;
+    const uint32_t pma_b3_zero = MERLIN_MEM_BOARD2_BASE_PMA + 0x00200022U;
+
+    const IvoryWord v0_b0 = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB0000001U);
+    const IvoryWord v0_b1 = ivory_make_word(IVORY_CDR_NIL,  DTP_FIXNUM, 0xB1000001U);
+    const IvoryWord v0_b2 = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 0xB2000001U);
+    const IvoryWord v0_b3 = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 0xB3000001U);
+    const IvoryWord v0_b3z = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB37E0001U);
+
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b0, v0_b0) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b1, v0_b1) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b2, v0_b2) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b3, v0_b3) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b3_zero, v0_b3z) == IVORY_OK);
+    cpu->instr_count = 1000U;
+
+    uint32_t cp0 = 0U, cp1 = 0U;
+    assert(ivory_ckpt_take(&store, cpu, mem, board, api, "mb-cp0", false, &cp0) == IVORY_OK);
+
+    /* Mutate all 4 banks, add a new page in Mem0, and zero out pma_b3_zero in Mem2 */
+    const IvoryWord v1_b0 = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB0000002U);
+    const IvoryWord v1_b1 = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB1000002U);
+    const IvoryWord v1_b2 = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB2000002U);
+    const IvoryWord v1_b3 = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xB3000002U);
+    const IvoryWord v1_b1_new = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0xB1999999U);
+    const IvoryWord zero_w = { 0 };
+
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b0, v1_b0) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b1, v1_b1) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b2, v1_b2) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b3, v1_b3) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b1_new, v1_b1_new) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b3_zero, zero_w) == IVORY_OK);
+    cpu->instr_count = 2000U;
+
+    assert(ivory_ckpt_take(&store, cpu, mem, board, api, "mb-cp1", false, &cp1) == IVORY_OK);
+    /* Sparse COW: 20 MW = 81,920 total pages, but unique stored pages must stay tiny */
+    uint64_t uniq = ivory_ckpt_unique_pages(&store);
+    assert(uniq > 0U && uniq < 64U);
+
+    /* Mutate live memory after cp1 before rewinding */
+    const IvoryWord v_trash = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0xDEAD0000U);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b0, v_trash) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b1, v_trash) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b2, v_trash) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b3, v_trash) == IVORY_OK);
+
+    /* Rewind to cp0 -> all 4 banks revert, pma_b1_new reverts to 0, pma_b3_zero restored */
+    assert(ivory_ckpt_restore(&store, cp0, cpu, mem, board, api) == IVORY_OK);
+    assert(cpu->instr_count == 1000U);
+    IvoryWord got = { 0 };
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b0, &got) == IVORY_OK && got.raw == v0_b0.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b1, &got) == IVORY_OK && got.raw == v0_b1.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b2, &got) == IVORY_OK && got.raw == v0_b2.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b3, &got) == IVORY_OK && got.raw == v0_b3.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b1_new, &got) == IVORY_OK && got.raw == 0U);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b3_zero, &got) == IVORY_OK && got.raw == v0_b3z.raw);
+
+    /* Forward restore to cp1 -> all 4 banks & sparse deletion match cp1 */
+    assert(ivory_ckpt_restore(&store, cp1, cpu, mem, board, api) == IVORY_OK);
+    assert(cpu->instr_count == 2000U);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b0, &got) == IVORY_OK && got.raw == v1_b0.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b1, &got) == IVORY_OK && got.raw == v1_b1.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b2, &got) == IVORY_OK && got.raw == v1_b2.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b3, &got) == IVORY_OK && got.raw == v1_b3.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b1_new, &got) == IVORY_OK && got.raw == v1_b1_new.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b3_zero, &got) == IVORY_OK && got.raw == 0U);
+
+    /* Part B: Sparse .snap v2 save/load across Bank 0 + Expansion Banks 1..3 */
+    assert(ivory_snap_save_file(snap_v2_path, cpu, mem, board, &store, api) == IVORY_OK);
+    {
+        FILE *sf = fopen(snap_v2_path, "rb");
+        assert(sf != NULL);
+        assert(emu_fseek64(sf, 0, SEEK_END) == 0);
+        int64_t snap_sz = emu_ftell64(sf);
+        fclose(sf);
+        /* 20 MW = 160 MiB virtual RAM, yet sparse .snap must stay compact (< 2 MiB) */
+        assert(snap_sz > 64 && snap_sz < (2 * 1024 * 1024));
+    }
+
+    /* Clobber all 4 banks + extra expansion page, then load v2 .snap */
+    const uint32_t pma_b2_extra = MERLIN_MEM_BOARD1_BASE_PMA + 0x00180004U;
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b0, v_trash) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b1, v_trash) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b2, v_trash) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b3, v_trash) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b2_extra, v_trash) == IVORY_OK);
+    cpu->instr_count = 9999U;
+
+    assert(ivory_snap_load_file(snap_v2_path, cpu, mem, board, &store, api) == IVORY_OK);
+    assert(cpu->instr_count == 2000U);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b0, &got) == IVORY_OK && got.raw == v1_b0.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b1, &got) == IVORY_OK && got.raw == v1_b1.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b2, &got) == IVORY_OK && got.raw == v1_b2.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b3, &got) == IVORY_OK && got.raw == v1_b3.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b1_new, &got) == IVORY_OK && got.raw == v1_b1_new.raw);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b2_extra, &got) == IVORY_OK && got.raw == 0U);
+
+    /* Taking a COW checkpoint right after snap_load must capture loaded expansion banks too */
+    uint32_t cp_post_load = 0U;
+    assert(ivory_ckpt_take(&store, cpu, mem, board, api, "post-load", false, &cp_post_load) == IVORY_OK);
+    assert(api->ivory_mem_raw_write_pma(mem, pma_b2, v_trash) == IVORY_OK);
+    assert(ivory_ckpt_restore(&store, cp_post_load, cpu, mem, board, api) == IVORY_OK);
+    assert(api->ivory_mem_raw_read_pma(mem, pma_b2, &got) == IVORY_OK && got.raw == v1_b2.raw);
+
+    /* Part C: Legacy .snap v1 backward compatibility (Bank 0 restored, Expansion Banks zeroed) */
+    {
+        MerlinBoard *b8 = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+        IvoryMem *m8 = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+        IvoryCpu *c8 = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
+        api->merlin_init(b8, true);
+        assert(api->ivory_mem_init(m8, 8U * MW, b8) == IVORY_OK);
+        api->ivory_cpu_init(c8, m8);
+
+        const IvoryWord v1_legacy_w = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 0x01010101U);
+        assert(api->ivory_mem_raw_write_pma(m8, pma_b0, v1_legacy_w) == IVORY_OK);
+        c8->instr_count = 4321U;
+        assert(ivory_snap_save_file(snap_v1_path, c8, m8, b8, NULL, api) == IVORY_OK);
+
+        /* Convert saved 8 MW v2 .snap to genuine v1 .snap by stripping trailing 44-byte EBNK section */
+        FILE *fp = fopen(snap_v1_path, "rb");
+        assert(fp != NULL);
+        assert(emu_fseek64(fp, 0, SEEK_END) == 0);
+        int64_t fsz = emu_ftell64(fp);
+        assert(fsz > 68);
+        assert(emu_fseek64(fp, 0, SEEK_SET) == 0);
+        uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+        assert(buf != NULL);
+        assert(fread(buf, 1U, (size_t)fsz, fp) == (size_t)fsz);
+        fclose(fp);
+
+        const size_t ebnk_empty_bytes = 44U; /* EBNK(4) + count(4) + 3*(base+words+0pages)(36) */
+        assert(memcmp(buf + (size_t)fsz - ebnk_empty_bytes, "EBNK", 4U) == 0);
+        size_t v1_payload_len = (size_t)fsz - 24U - ebnk_empty_bytes;
+        snap_test_put_le32(&buf[4], IVORY_SNAP_VERSION_V1);
+        snap_test_put_le64(&buf[8], (uint64_t)v1_payload_len);
+        snap_test_put_le64(&buf[16], snap_test_fnv1a_64(&buf[24], v1_payload_len));
+
+        fp = fopen(snap_v1_path, "wb");
+        assert(fp != NULL);
+        assert(fwrite(buf, 1U, 24U + v1_payload_len, fp) == 24U + v1_payload_len);
+        fclose(fp);
+        free(buf);
+
+        api->ivory_mem_destroy(m8);
+        emu_aligned_free(c8);
+        emu_aligned_free(m8);
+        emu_aligned_free(b8);
+
+        /* Load v1 .snap onto the live 20 MW machine (with dirty expansion banks) */
+        assert(api->ivory_mem_raw_write_pma(mem, pma_b1, v_trash) == IVORY_OK);
+        assert(api->ivory_mem_raw_write_pma(mem, pma_b2, v_trash) == IVORY_OK);
+        assert(api->ivory_mem_raw_write_pma(mem, pma_b3, v_trash) == IVORY_OK);
+
+        assert(ivory_snap_load_file(snap_v1_path, cpu, mem, board, &store, api) == IVORY_OK);
+        assert(cpu->instr_count == 4321U);
+        assert(api->ivory_mem_raw_read_pma(mem, pma_b0, &got) == IVORY_OK && got.raw == v1_legacy_w.raw);
+        assert(api->ivory_mem_raw_read_pma(mem, pma_b1, &got) == IVORY_OK && got.raw == 0U);
+        assert(api->ivory_mem_raw_read_pma(mem, pma_b2, &got) == IVORY_OK && got.raw == 0U);
+        assert(api->ivory_mem_raw_read_pma(mem, pma_b3, &got) == IVORY_OK && got.raw == 0U);
+    }
+
+    ivory_ckpt_destroy(&store);
+    api->ivory_mem_destroy(mem);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
+    emu_unlink_file(snap_v2_path);
+    emu_unlink_file(snap_v1_path);
+    printf("PASS: test_multibank_cow_and_snap_v2_and_v1_compat\n");
+}
+
+/* ========================================================================== *
  * TEST 8: REAL DYNAMIC HOT-RELOAD OF libivory_core (.so / .dll)              *
  * ========================================================================== */
 
@@ -1093,6 +1321,7 @@ int main(void) {
     test_deterministic_input_log_and_replay(loader.api);
     test_pma_and_vma_watchpoints(loader.api);
     test_snap_file_save_load_and_corruption(loader.api);
+    test_multibank_cow_and_snap_v2_and_v1_compat(loader.api);
 
     ivory_core_loader_close(&loader);
 

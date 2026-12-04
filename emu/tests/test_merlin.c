@@ -3257,6 +3257,99 @@ static void test_polled_latch_and_scsi_ua_and_empty_tray(void) {
     printf("PASS: test_polled_latch_and_scsi_ua_and_empty_tray\n");
 }
 
+static void setup_mock_mem_for_mw(IvoryMem *mem, IvoryMemBanks *banks, uint32_t mw) {
+    memset(mem, 0, sizeof(*mem));
+    memset(banks, 0, sizeof(*banks));
+    uint32_t split[IVORY_MERLIN_NUM_MEM_BANKS];
+    ivory_mem_compute_bank_split(mw * UINT32_C(1048576), split);
+    static const uint32_t k_bases[IVORY_MERLIN_NUM_MEM_BANKS] = {
+        UINT32_C(0x00000000),
+        MERLIN_MEM_BOARD0_BASE_PMA,
+        MERLIN_MEM_BOARD1_BASE_PMA,
+        MERLIN_MEM_BOARD2_BASE_PMA
+    };
+    for (uint32_t b = 0U; b < IVORY_MERLIN_NUM_MEM_BANKS; b++) {
+        banks->bank[b].base_pma = k_bases[b];
+        banks->bank[b].word_count = split[b];
+        banks->total_words += (uint64_t)split[b];
+    }
+    mem->ram_words = split[0];
+    mem->banks = banks;
+}
+
+static void test_merlin_eco_expansion_synthesis(void) {
+    MerlinBoard board;
+    merlin_init(&board, true);
+
+    IvoryMem mock_mem;
+    IvoryMemBanks mock_banks;
+    IvoryWord w = {0};
+
+    /* 1. Automatic RO ECO nibble synthesis: 8 -> 12 -> 16 -> 20 -> 64 -> back to 8 MW */
+    const struct {
+        uint32_t mw;
+        uint32_t expected_eco;
+    } cases[] = {
+        {  8U, UINT32_C(0xFFF5FFF1) },
+        { 12U, UINT32_C(0xFFF5FF11) },
+        { 16U, UINT32_C(0xFFF5F111) },
+        { 20U, UINT32_C(0xFFF51111) },
+        { 64U, UINT32_C(0xFFF51111) },
+        {  8U, UINT32_C(0xFFF5FFF1) }
+    };
+
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        setup_mock_mem_for_mw(&mock_mem, &mock_banks, cases[i].mw);
+        merlin_sync_eco_from_mem(&board, &mock_mem);
+        assert(merlin_io_read(&board, MERLIN_VME_TIMEOUT_PMA, &w) == IVORY_OK);
+        assert(w.q.data_type == DTP_FIXNUM && w.q.pointer == cases[i].expected_eco);
+
+        /* RO register: guest writes to MERLIN_VME_TIMEOUT_PMA must NOT mutate ECO */
+        assert(merlin_io_write(&board, MERLIN_VME_TIMEOUT_PMA,
+                               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x12345678))) == IVORY_OK);
+        assert(merlin_io_read(&board, MERLIN_VME_TIMEOUT_PMA, &w) == IVORY_OK);
+        assert(w.q.pointer == cases[i].expected_eco);
+
+        /* Cold and warm resets preserve synthesized expansion ECO nibbles */
+        merlin_reset(&board);
+        assert(merlin_io_read(&board, MERLIN_VME_TIMEOUT_PMA, &w) == IVORY_OK);
+        assert(w.q.pointer == cases[i].expected_eco);
+        merlin_warm_reset(&board);
+        assert(merlin_io_read(&board, MERLIN_VME_TIMEOUT_PMA, &w) == IVORY_OK);
+        assert(w.q.pointer == cases[i].expected_eco);
+    }
+
+    /* 2. Explicit :eco override via merlin_set_identity is respected across sync & resets */
+    MerlinIdentityConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.eco_reg = UINT32_C(0xFFF52341);
+    merlin_set_identity(&board, &cfg);
+    assert((board.main_id_flags & MERLIN_ID_FLAG_CUSTOM_ECO) != 0U);
+    assert(merlin_io_read(&board, MERLIN_VME_TIMEOUT_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == UINT32_C(0xFFF52341));
+
+    setup_mock_mem_for_mw(&mock_mem, &mock_banks, 20U);
+    merlin_sync_eco_from_mem(&board, &mock_mem);
+    assert((board.main_id_flags & MERLIN_ID_FLAG_EXP_MEM0) != 0U);
+    assert((board.main_id_flags & MERLIN_ID_FLAG_EXP_MEM1) != 0U);
+    assert((board.main_id_flags & MERLIN_ID_FLAG_EXP_MEM2) != 0U);
+    assert(merlin_io_read(&board, MERLIN_VME_TIMEOUT_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == UINT32_C(0xFFF52341));
+
+    merlin_reset(&board);
+    assert(merlin_io_read(&board, MERLIN_VME_TIMEOUT_PMA, &w) == IVORY_OK);
+    assert(w.q.pointer == UINT32_C(0xFFF52341));
+
+    /* 3. Expansion memory board PMA ranges are never intercepted as Merlin MMIO */
+    assert(merlin_io_read(&board, MERLIN_MEM_BOARD0_BASE_PMA, &w) == IVORY_ERR_BUS_FAULT);
+    assert(merlin_io_read(&board, MERLIN_MEM_BOARD1_BASE_PMA, &w) == IVORY_ERR_BUS_FAULT);
+    assert(merlin_io_read(&board, MERLIN_MEM_BOARD2_BASE_PMA, &w) == IVORY_ERR_BUS_FAULT);
+    assert(merlin_io_write(&board, MERLIN_MEM_BOARD0_BASE_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U)) == IVORY_ERR_BUS_FAULT);
+
+    printf("PASS: test_merlin_eco_expansion_synthesis\n");
+}
+
 int main(void) {
     test_nvram_and_tod();
     test_timers_and_irq_aggregation();
@@ -3272,6 +3365,7 @@ int main(void) {
     test_merlin_identity();
     test_scsi_cdrom_cue_bin();
     test_polled_latch_and_scsi_ua_and_empty_tray();
+    test_merlin_eco_expansion_synthesis();
     printf("ALL MERLIN TESTS PASSED\n");
     return 0;
 }
