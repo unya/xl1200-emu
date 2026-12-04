@@ -23,14 +23,14 @@
 (defgeneric arch-resolve-fixup (arch fixup words symtab)
   (:documentation "Patch one relocation/fixup entry into WORDS once symbol addresses stabilize."))
 
-(defgeneric arch-decode-region (arch words base-vma &key meta)
+(defgeneric arch-decode-region (arch words base-vma &key meta word-attrs)
   (:documentation "Decode a vector of target words at BASE-VMA into canonical S-expression strings."))
 
 (defgeneric arch-format-word (arch word vma &key comment)
   (:documentation "Format a single target word as a canonical S-expression string."))
 
 (defgeneric arch-pack-section-items (arch forms base-vma symtab)
-  (:documentation "Assemble section forms into (values words fixups new-symtab)."))
+  (:documentation "Assemble section forms into (values words fixups word-attrs)."))
 
 (defmethod arch-expand-macro ((arch target-architecture) form env)
   (declare (ignore env))

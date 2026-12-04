@@ -55,6 +55,7 @@
            #:ir-section-name
            #:ir-section-vma
            #:ir-section-words
+           #:ir-section-word-attrs
            #:ir-section-meta
            #:ir-section-forms
            #:ir-fixup
@@ -65,6 +66,7 @@
            #:ir-fixup-target
            #:ir-fixup-vma
            #:ir-fixup-extra
+           #:ir-fixup-section
            ;; Assembler / disassembler entry points
            #:parse-module-form
            #:read-module-file
@@ -120,7 +122,24 @@
            #:unpack-fep-page
            #:pack-fep-page
            #:parse-ibin-fasl
-           #:emit-ibin-fasl))
+           #:parse-ibin-stream
+           #:emit-ibin-ast
+           #:emit-ibin-fasl
+           #:unbin-container
+           #:ibin-parsed-version
+           #:ibin-parsed-attributes
+           #:ibin-parsed-commands
+           #:ibin-parsed-table
+           #:ibin-parsed-functions
+           #:ibin-compiled-fn-sec-name
+           #:ibin-compiled-fn-total-size
+           #:ibin-compiled-fn-suffix-size
+           #:ibin-compiled-fn-name-storage
+           #:ibin-compiled-fn-words
+           #:ibin-compiled-fn-word-attrs
+           #:ibin-format-sem-val
+           #:ibin-format-ieee-f32
+           #:ibin-format-ieee-f64))
 
 (defpackage #:ivasm.cli
   (:use #:cl #:ivasm.compat #:ivasm.core #:ivasm.ivory #:ivasm.formats)

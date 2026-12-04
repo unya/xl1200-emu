@@ -20,6 +20,7 @@
                 "formats/ifep-prom.lisp"
                 "formats/ifep-fep.lisp"
                 "formats/ifep-flod.lisp"
+                "formats/ibin-codec.lisp"
                 "formats/ibin-fasl.lisp"
                 "cli.lisp")))
   (dolist (rel files)

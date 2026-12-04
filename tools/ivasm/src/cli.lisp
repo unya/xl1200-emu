@@ -1,5 +1,5 @@
 ;;;; SPDX-License-Identifier: MIT
-;;;; cli.lisp — Command-line interface for tools/ivasm/ (asm, disasm, inspect, verify-roundtrip, split-prom, join-prom).
+;;;; cli.lisp — Command-line interface for tools/ivasm/ (asm, disasm, inspect, unbin, verify-roundtrip, split-prom, join-prom).
 
 (in-package #:ivasm.cli)
 
@@ -28,6 +28,7 @@
   (format t "  asm <in.lisp> -o <out.bin> [--format <fmt>] [--split-lo <115988> --split-hi <115989>]~%")
   (format t "  disasm <in.bin> [-o <out.lisp>] [--format <fmt>]~%")
   (format t "  inspect <in.bin> [--format <fmt>]~%")
+  (format t "  unbin <in.ibin> [-o <out.unbin>]~%")
   (format t "  verify-roundtrip <in.bin> [--format <fmt>]~%")
   (format t "  split-prom <in.dump> <out-lo-115988> <out-hi-115989>~%")
   (format t "  join-prom <in-lo-115988> <in-hi-115989> -o <out.dump>~%"))
@@ -82,6 +83,20 @@
          (fmt (if fmt-str (parse-format-arg fmt-str) (detect-format-from-octets octets))))
     (inspect-container (find-format fmt) octets *standard-output*)))
 
+(defun cmd-unbin (args)
+  (let* ((in-path (first args))
+         (out-path (get-opt args "-o")))
+    (unless in-path
+      (error "Usage: ivasm unbin <in.ibin> [-o <out.unbin>]"))
+    (let ((octets (read-file-octets in-path)))
+      (if out-path
+          (progn
+            (ensure-directories-exist out-path)
+            (with-open-file (out out-path :direction :output :if-exists :supersede :if-does-not-exist :create)
+              (unbin-container octets out :pathname in-path))
+            (format t "Unbinned ~A -> ~A~%" in-path out-path))
+          (unbin-container octets *standard-output* :pathname in-path)))))
+
 (defun cmd-verify-roundtrip (args)
   (let* ((in-path (first args))
          (fmt-str (get-opt args "--format"))
@@ -131,6 +146,7 @@
           ((string= cmd "asm") (cmd-asm rest) (exit-process 0))
           ((string= cmd "disasm") (cmd-disasm rest) (exit-process 0))
           ((string= cmd "inspect") (cmd-inspect rest) (exit-process 0))
+          ((string= cmd "unbin") (cmd-unbin rest) (exit-process 0))
           ((string= cmd "verify-roundtrip") (cmd-verify-roundtrip rest) (exit-process 0))
           ((string= cmd "split-prom") (cmd-split-prom rest) (exit-process 0))
           ((string= cmd "join-prom") (cmd-join-prom rest) (exit-process 0))

@@ -10,7 +10,12 @@
 
 (defun write-meta-plist (meta stream)
   (let ((*print-case* :downcase)
-        (*print-pretty* nil))
+        (*print-pretty* nil)
+        (*print-base* 10)
+        (*print-radix* nil)
+        (*print-circle* nil)
+        (*print-length* nil)
+        (*print-level* nil))
     (write-char #\( stream)
     (loop for (k v) on meta by #'cddr
           for first = t then nil
@@ -19,7 +24,7 @@
              (write-char #\Space stream)
              (cond
                ((integerp v) (format stream "#x~X" v))
-               ((and (listp v) (every #'integerp v))
+               ((and (consp v) (every #'integerp v))
                 (write-char #\( stream)
                 (loop for x in v for f2 = t then nil
                       do (unless f2 (write-char #\Space stream))
@@ -33,7 +38,12 @@
   (let ((arch (find-architecture (ir-module-arch module))))
     (with-output-to-string (out)
       (let ((*print-case* :downcase)
-            (*print-pretty* nil))
+            (*print-pretty* nil)
+            (*print-base* 10)
+            (*print-radix* nil)
+            (*print-circle* nil)
+            (*print-length* nil)
+            (*print-level* nil))
         (format out "(module :arch ~S :format ~S"
                 (ir-module-arch module) (ir-module-format module))
         (when (ir-module-entry module)
@@ -52,7 +62,8 @@
             (write-meta-plist (ir-section-meta sec) out))
           (terpri out)
           (dolist (line (arch-decode-region arch (ir-section-words sec) (ir-section-vma sec)
-                                            :meta (ir-section-meta sec)))
+                                            :meta (ir-section-meta sec)
+                                            :word-attrs (ir-section-word-attrs sec)))
             (write-string line out)
             (terpri out))
           (format out "  )~%"))

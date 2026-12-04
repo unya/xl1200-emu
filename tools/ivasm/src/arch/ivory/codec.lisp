@@ -125,15 +125,79 @@
         (format nil "  ~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X]"
                 form vma cdr dtp ptr))))
 
+(defun prin1-fasl-expr (expr)
+  (let ((*print-case* :downcase)
+        (*print-pretty* nil)
+        (*print-base* 10)
+        (*print-radix* nil)
+        (*print-circle* nil)
+        (*print-length* nil)
+        (*print-level* nil))
+    (prin1-to-string expr)))
+
+(defun format-word-with-attr (vma word attr)
+  (if (null attr)
+      (format-word-canonical vma word)
+      (let* ((w (logand word #xFFFFFFFFFF))
+             (cdr (ivory-word-cdr w))
+             (dtp (ivory-word-dtp w))
+             (ptr (ivory-word-data w))
+             (cdr-kw (string-downcase (symbol-name (cdr-keyword cdr))))
+             (dtp-kw (string-downcase (symbol-name (dtp-keyword dtp))))
+             (kind (getf attr :kind))
+             (tft (getf attr :type-from-tag t))
+             (rel (getf attr :relative nil))
+             (ebits (or (getf attr :extra-bits) 0))
+             (expr (getf attr :expr))
+             (note (getf attr :note))
+             (form
+               (case kind
+                 (:relative
+                  (if (and (ivory-word-call-starter-p w) tft (= ebits 0))
+                      (let ((mnem (cdr (assoc dtp +call-starters+))))
+                        (if (= cdr +cdr-jump+)
+                            (format nil "(~A (:rel #x~8,'0X))" mnem ptr)
+                            (format nil "(~A (:rel #x~8,'0X) :cdr :~A)" mnem ptr cdr-kw)))
+                      (format nil "(word :cdr :~A :dtp :~A :rel #x~8,'0X~A~A)"
+                              cdr-kw dtp-kw ptr
+                              (if tft "" " :type-from-tag nil")
+                              (if (= ebits 0) "" (format nil " :extra-bits #x~X" ebits)))))
+                 (:fasl
+                  (let ((expr-str (prin1-fasl-expr expr)))
+                    (if (and (ivory-word-call-starter-p w) tft (not rel) (= ebits 0))
+                        (let ((mnem (cdr (assoc dtp +call-starters+))))
+                          (if (= cdr +cdr-jump+)
+                              (format nil "(~A (:fasl ~A))" mnem expr-str)
+                              (format nil "(~A (:fasl ~A) :cdr :~A)" mnem expr-str cdr-kw)))
+                        (format nil "(fasl-word :cdr :~A :dtp :~A :type-from-tag ~A~A~A :expr ~A)"
+                                cdr-kw dtp-kw (if tft "t" "nil")
+                                (if rel " :relative t" "")
+                                (if (= ebits 0) "" (format nil " :extra-bits #x~X" ebits))
+                                expr-str))))
+                 (:immediate
+                  (format nil "(word :cdr :~A :dtp :~A :data #x~8,'0X :type-from-tag ~A~A)"
+                          cdr-kw dtp-kw ptr (if tft "t" "nil")
+                          (if (= ebits 0) "" (format nil " :extra-bits #x~X" ebits))))
+                 (otherwise
+                  (format nil "(word :cdr :~A :dtp :~A :data #x~8,'0X)" cdr-kw dtp-kw ptr)))))
+        (if (and note (> (length note) 0))
+            (format nil "  ~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X] ~A"
+                    form vma cdr dtp ptr note)
+            (format nil "  ~64A ; #x~8,'0X [~D:~2,'0O:~8,'0X]"
+                    form vma cdr dtp ptr)))))
+
 (defmethod arch-format-word ((arch ivory-rev4-architecture) word vma &key comment)
   (format-word-canonical vma word :comment comment))
 
-(defmethod arch-decode-region ((arch ivory-rev4-architecture) words base-vma &key meta)
-  (declare (ignore meta))
+(defmethod arch-decode-region ((arch ivory-rev4-architecture) words base-vma &key meta word-attrs)
   (let ((n (length words))
+        (n-instr (and (listp meta) (getf meta :n-instructions)))
         (out nil))
     (dotimes (i n (nreverse out))
-      (push (format-word-canonical (+ base-vma i) (aref words i)) out))))
+      (when (and (integerp n-instr) (= i n-instr))
+        (push "  ; --- SUFFIX (extra-info / embedded constants) ---" out))
+      (let ((attr (when word-attrs (gethash i word-attrs))))
+        (push (format-word-with-attr (+ base-vma i) (aref words i) attr) out)))))
 
 ;;; =========================================================================
 ;;; Halfword & Fullword Encoder + Multi-Pass Packer
@@ -308,8 +372,8 @@
   (gethash (sym-upcase head) *call-starter-by-name*))
 
 (defun encode-fullword (form vma)
-  "Encode a fullword form: (word ...), (call-compiled-even ...), etc.
-Returns (values word40 fixup-or-nil)."
+  "Encode a fullword form: (word ...), (fasl-word ...), (call-compiled-even ...), etc.
+Returns (values word40 fixup-or-nil word-attr-or-nil)."
   (let* ((head (sym-upcase (car form)))
          (args (cdr form))
          (call-dtp (call-starter-dtp head)))
@@ -321,25 +385,89 @@ Returns (values word40 fixup-or-nil)."
                            +cdr-jump+)))
          (cond
            ((integerp tgt)
-            (values (make-ivory-word cdr-val call-dtp tgt) nil))
+            (values (make-ivory-word cdr-val call-dtp tgt) nil nil))
            ((symbolp tgt)
             (values (make-ivory-word cdr-val call-dtp 0)
                     (make-ir-fixup :slot :fullword :kind :call-target
-                                   :target tgt :vma vma)))
+                                   :target tgt :vma vma)
+                    nil))
+           ((and (consp tgt) (eq (car tgt) :rel))
+            (let ((rel-tgt (second tgt))
+                  (attr (list :kind :relative :type-from-tag t :extra-bits 0)))
+              (cond
+                ((integerp rel-tgt)
+                 (values (make-ivory-word cdr-val call-dtp rel-tgt) nil attr))
+                ((symbolp rel-tgt)
+                 (values (make-ivory-word cdr-val call-dtp 0)
+                         (make-ir-fixup :slot :fullword :kind :rel-word
+                                        :target rel-tgt :vma vma)
+                         attr))
+                (t (error "Invalid :rel call target: ~S" form)))))
+           ((and (consp tgt) (eq (car tgt) :fasl))
+            (values (make-ivory-word cdr-val call-dtp 0)
+                    nil
+                    (list :kind :fasl :type-from-tag t :relative nil :extra-bits 0
+                          :expr (second tgt))))
            (t (error "Invalid fullword call target: ~S" form)))))
 
+      ((string= head "FASL-WORD")
+       (let* ((cdr-val (keyword-to-cdr (getf args :cdr :next)))
+              (dtp-val (keyword-to-dtp (getf args :dtp :null)))
+              (tft-present (member :type-from-tag args))
+              (tft (if tft-present (getf args :type-from-tag) nil))
+              (rel (not (null (getf args :relative nil))))
+              (ebits (or (getf args :extra-bits) 0))
+              (expr (getf args :expr)))
+         (values (make-ivory-word cdr-val dtp-val 0)
+                 nil
+                 (list :kind :fasl :type-from-tag (not (null tft))
+                       :relative rel :extra-bits ebits :expr expr))))
+
       ((string= head "WORD")
-       (let ((cdr-val (keyword-to-cdr (getf args :cdr :next)))
-             (dtp-val (keyword-to-dtp (getf args :dtp :fixnum)))
-             (data (getf args :data 0)))
+       (let* ((cdr-val (keyword-to-cdr (getf args :cdr :next)))
+              (dtp-val (keyword-to-dtp (getf args :dtp :fixnum)))
+              (has-rel (member :rel args))
+              (has-fasl (member :fasl args))
+              (tft-present (member :type-from-tag args))
+              (ebits (or (getf args :extra-bits) 0)))
          (cond
-           ((integerp data)
-            (values (make-ivory-word cdr-val dtp-val data) nil))
-           ((symbolp data)
-            (values (make-ivory-word cdr-val dtp-val 0)
-                    (make-ir-fixup :slot :data32 :kind :vma-ref
-                                   :target data :vma vma)))
-           (t (error "Invalid :data in ~S" form)))))
+           (has-rel
+            (let* ((rel-tgt (getf args :rel))
+                   (tft (if tft-present (not (null (getf args :type-from-tag))) t))
+                   (attr (list :kind :relative :type-from-tag tft :extra-bits ebits)))
+              (cond
+                ((integerp rel-tgt)
+                 (values (make-ivory-word cdr-val dtp-val rel-tgt) nil attr))
+                ((symbolp rel-tgt)
+                 (values (make-ivory-word cdr-val dtp-val 0)
+                         (make-ir-fixup :slot :data32 :kind :rel-word
+                                        :target rel-tgt :vma vma)
+                         attr))
+                (t (error "Invalid :rel in ~S" form)))))
+           (has-fasl
+            (let* ((expr (getf args :fasl))
+                   (default-tft (or (= (logand dtp-val #o70) #o50)
+                                    (= dtp-val #o04)))
+                   (tft (if tft-present (not (null (getf args :type-from-tag))) default-tft))
+                   (rel (not (null (getf args :relative nil)))))
+              (values (make-ivory-word cdr-val dtp-val 0)
+                      nil
+                      (list :kind :fasl :type-from-tag tft :relative rel
+                            :extra-bits ebits :expr expr))))
+           (t
+            (let* ((data (getf args :data 0))
+                   (tft (if tft-present (not (null (getf args :type-from-tag))) t))
+                   (attr (when (or (not tft) (/= ebits 0))
+                           (list :kind :immediate :type-from-tag tft :extra-bits ebits))))
+              (cond
+                ((integerp data)
+                 (values (make-ivory-word cdr-val dtp-val data) nil attr))
+                ((symbolp data)
+                 (values (make-ivory-word cdr-val dtp-val 0)
+                         (make-ir-fixup :slot :data32 :kind :vma-ref
+                                        :target data :vma vma)
+                         attr))
+                (t (error "Invalid :data in ~S" form))))))))
 
       (t (error "Not a fullword form: ~S" form)))))
 
@@ -355,11 +483,17 @@ Returns (values word40 fixup-or-nil)."
 (defmethod arch-pack-section-items ((arch ivory-rev4-architecture) forms base-vma symtab)
   (let ((words (make-array 64 :adjustable t :fill-pointer 0))
         (fixups nil)
+        (word-attrs nil)
         (cur-vma base-vma)
         (pending-even nil)       ; When non-nil, holds (even-hw . fixup-or-nil) waiting for odd slot
         (pending-vma 0)
         (pending-labels nil))    ; Labels placed after pending-even; bound to :odd or next :even on flush
-    (labels ((bind-pending-labels (vma slot)
+    (labels ((set-word-attr (idx attr)
+               (when attr
+                 (unless word-attrs
+                   (setf word-attrs (make-hash-table :test #'eql)))
+                 (setf (gethash idx word-attrs) attr)))
+             (bind-pending-labels (vma slot)
                (dolist (sym (nreverse pending-labels))
                  (setf (gethash (sym-upcase sym) symtab) (cons vma slot)))
                (setf pending-labels nil))
@@ -438,14 +572,15 @@ Returns (values word40 fixup-or-nil)."
                (vector-push-extend (make-packed-word +cdr-jump+ ev-hw od-hw) words)
                (incf cur-vma)))
 
-            ;; Fullwords: (word ...) or call starters
-            ((or (string= head "WORD") (call-starter-dtp head))
+            ;; Fullwords: (word ...), (fasl-word ...), or call starters
+            ((or (string= head "WORD") (string= head "FASL-WORD") (call-starter-dtp head))
              (flush-pending :cdr +cdr-jump+)
              (let ((widx (fill-pointer words)))
-               (multiple-value-bind (w40 fx) (encode-fullword form cur-vma)
+               (multiple-value-bind (w40 fx wattr) (encode-fullword form cur-vma)
                  (when fx
                    (setf (ir-fixup-word-index fx) widx)
                    (push fx fixups))
+                 (set-word-attr widx wattr)
                  (vector-push-extend w40 words)
                  (incf cur-vma))))
 
@@ -471,7 +606,7 @@ Returns (values word40 fixup-or-nil)."
                      (setf pending-even nil)
                      (incf cur-vma))))))))
       (flush-pending :cdr +cdr-jump+))
-    (values words (nreverse fixups))))
+    (values words (nreverse fixups) word-attrs)))
 
 (defmethod arch-resolve-fixup ((arch ivory-rev4-architecture) fixup words symtab)
   (let* ((key (sym-upcase (ir-fixup-target fixup)))
@@ -501,6 +636,12 @@ Returns (values word40 fixup-or-nil)."
                        (dpb hw (byte 18 0) old-w))))))
         ((:call-target :vma-ref)
          (setf (aref words widx) (dpb (logand tgt-vma #xFFFFFFFF) (byte 32 0) old-w)))
+        (:rel-word
+         (let ((off (- tgt-vma (or (ir-fixup-section fixup) 0))))
+           (when (or (< off 0) (>= off (length words)))
+             (error "Relative word target ~S offset ~D out of range [0, ~D)"
+                    (ir-fixup-target fixup) off (length words)))
+           (setf (aref words widx) (dpb (logand off #xFFFFFFFF) (byte 32 0) old-w))))
         (otherwise
          (error "Unknown fixup kind ~S" (ir-fixup-kind fixup)))))))
 

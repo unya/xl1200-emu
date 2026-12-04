@@ -190,3 +190,60 @@
         `((push-locative ,a)
           ,@val-forms
           (memory-write (sp-pop)))))))
+
+;;; =========================================================================
+;;; Genera .IBIN FASL Authoring Macros
+;;; =========================================================================
+
+;;; (push-fasl expr) — emit an inline FASL Lisp constant push word (CDR-JUMP, TYPE-FROM-TAG=nil)
+(register-ivory-macro "PUSH-FASL"
+  (lambda (args env)
+    (declare (ignore env))
+    `((fasl-word :cdr :jump :dtp :symbol :type-from-tag nil :expr ,(first args)))))
+
+;;; (push-vcell sym) — push DTP-EXTERNAL-VALUE-CELL-POINTER to special variable SYM's value cell
+(register-ivory-macro "PUSH-VCELL"
+  (lambda (args env)
+    (declare (ignore env))
+    `((fasl-word :cdr :jump :dtp :external-value-cell-pointer :type-from-tag t
+                 :expr (:vcell ,(first args))))))
+
+;;; (push-fdef fspec) — push DTP-LOCATIVE to FSPEC's function cell
+(register-ivory-macro "PUSH-FDEF"
+  (lambda (args env)
+    (declare (ignore env))
+    `((fasl-word :cdr :jump :dtp :locative :type-from-tag t
+                 :expr (:fdef ,(first args))))))
+
+;;; (call-fdef fspec &rest arg-forms) — call external Genera function via DTP-CALL-INDIRECT (:value)
+(register-ivory-macro "CALL-FDEF"
+  (lambda (args env)
+    (declare (ignore env))
+    (let ((fspec (first args))
+          (arg-forms (cdr args)))
+      `((call-indirect (:fasl (:fdef ,fspec)))
+        ,@arg-forms
+        (finish-call-n :value ,(length arg-forms))))))
+
+;;; (call-fdef-void fspec &rest arg-forms) — call external Genera function via DTP-CALL-INDIRECT (:effect)
+(register-ivory-macro "CALL-FDEF-VOID"
+  (lambda (args env)
+    (declare (ignore env))
+    (let ((fspec (first args))
+          (arg-forms (cdr args)))
+      `((call-indirect (:fasl (:fdef ,fspec)))
+        ,@arg-forms
+        (finish-call-n :effect ,(length arg-forms))))))
+
+;;; (def-ibin-fn (min max &key rest) &body body) — entry header for an .IBIN compiled function
+(register-ivory-macro "DEF-IBIN-FN"
+  (lambda (args env)
+    (declare (ignore env))
+    (destructuring-bind (lambda-spec &rest body) args
+      (let* ((min-args (or (first lambda-spec) 0))
+             (max-args (or (second lambda-spec) min-args))
+             (rest-p (getf (cddr lambda-spec) :rest nil))
+             (entry-op (if rest-p 'entry-rest-accepted 'entry-rest-not-accepted)))
+        `((:align-word)
+          (,entry-op ,(+ 2 min-args) ,(+ 2 max-args))
+          ,@body)))))

@@ -20,26 +20,33 @@
             (push f out))))))
 
 (defun assemble-module (module &key format-override)
-  "Assemble IR-MODULE across all sections, resolving cross-section labels and fixups.
+  "Assemble IR-MODULE across all sections, resolving labels and fixups.
 Returns (values assembled-module octets)."
   (let* ((arch (find-architecture (ir-module-arch module)))
-         (fmt (find-format (or format-override (ir-module-format module))))
+         (fmt-key (or format-override (ir-module-format module)))
+         (fmt (find-format fmt-key))
+         (isolated-sections-p (eq fmt-key :ibin-fasl))
          (symtab (make-hash-table :test #'equal))
          (env (make-hash-table :test #'equal))
          (section-fixups nil))
-    ;; Pass 1: Macro expansion + layout & encoding per section (collects all labels)
+    ;; Pass 1: Macro expansion + layout & encoding per section (collects labels)
     (dolist (sec (ir-module-sections module))
-      (let* ((expanded (expand-forms-recursive arch (ir-section-forms sec) env)))
-        (multiple-value-bind (words fixups)
-            (arch-pack-section-items arch expanded (ir-section-vma sec) symtab)
+      (let* ((sec-symtab (if isolated-sections-p
+                             (make-hash-table :test #'equal)
+                             symtab))
+             (expanded (expand-forms-recursive arch (ir-section-forms sec) env)))
+        (multiple-value-bind (words fixups word-attrs)
+            (arch-pack-section-items arch expanded (ir-section-vma sec) sec-symtab)
           (setf (ir-section-words sec) words)
-          (push (cons sec fixups) section-fixups))))
-    ;; Pass 2: Resolve all fixups using complete global symtab
-    (dolist (pair (nreverse section-fixups))
-      (let ((sec (car pair))
-            (fixups (cdr pair)))
+          (setf (ir-section-word-attrs sec) word-attrs)
+          (dolist (fx fixups)
+            (setf (ir-fixup-section fx) (ir-section-vma sec)))
+          (push (list sec fixups sec-symtab) section-fixups))))
+    ;; Pass 2: Resolve all fixups
+    (dolist (triple (nreverse section-fixups))
+      (destructuring-bind (sec fixups sec-symtab) triple
         (dolist (fx fixups)
-          (arch-resolve-fixup arch fx (ir-section-words sec) symtab))))
+          (arch-resolve-fixup arch fx (ir-section-words sec) sec-symtab))))
     ;; Resolve module entry label if symbolic
     (let ((entry (ir-module-entry module)))
       (when (and entry (not (integerp entry)))

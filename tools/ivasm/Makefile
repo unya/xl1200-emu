@@ -5,7 +5,7 @@ SBCL ?= sbcl
 ECL ?= ecl
 CLISP ?= clisp
 
-.PHONY: test-sbcl test-ecl test-clisp test-all test-golden-c test-real-media
+.PHONY: test-sbcl test-ecl test-clisp test-all test-golden-c test-real-media test-ibin-corpus
 
 test-sbcl:
 	@echo "=== [SBCL] Running ivasm test suite ==="
@@ -37,4 +37,9 @@ test-real-media:
 	$(SBCL) --noinform --non-interactive \
 		--load src/load.lisp --load tests/test-real-media.lisp
 
-test-all: test-sbcl test-ecl test-clisp test-golden-c test-real-media
+test-ibin-corpus:
+	@echo "=== [Full Authentic .IBIN Corpus 0-Diff Round-Trip Gate] ==="
+	$(SBCL) --noinform --non-interactive \
+		--load src/load.lisp --load tests/test-ibin-corpus.lisp
+
+test-all: test-sbcl test-ecl test-clisp test-golden-c test-real-media test-ibin-corpus

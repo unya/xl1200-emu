@@ -35,5 +35,6 @@
      (:file "ifep-prom")
      (:file "ifep-fep")
      (:file "ifep-flod")
+     (:file "ibin-codec")
      (:file "ibin-fasl")))
    (:file "cli")))

@@ -26,13 +26,13 @@
       (format nil "  (asq-word #x~8,'0X) ; #x~4,'0X ~A" (logand word #xFFFFFFFF) vma comment)
       (format nil "  (asq-word #x~8,'0X) ; #x~4,'0X" (logand word #xFFFFFFFF) vma)))
 
-(defmethod arch-decode-region ((arch framethrower-avp-architecture) words base-vma &key meta)
-  (declare (ignore meta))
+(defmethod arch-decode-region ((arch framethrower-avp-architecture) words base-vma &key meta word-attrs)
+  (declare (ignore meta word-attrs))
   (loop for i from 0 below (length words)
         collect (arch-format-word arch (aref words i) (+ base-vma i))))
 
-(defmethod arch-decode-region ((arch framethrower-asq-architecture) words base-vma &key meta)
-  (declare (ignore meta))
+(defmethod arch-decode-region ((arch framethrower-asq-architecture) words base-vma &key meta word-attrs)
+  (declare (ignore meta word-attrs))
   (loop for i from 0 below (length words)
         collect (arch-format-word arch (aref words i) (+ base-vma i))))
 

@@ -46,14 +46,22 @@
 ;; 3. Authentic IFEP 328 .flod overlay
 (test-exact-roundtrip "i328-info.flod"  "../../genera-original/sys.sct/ifep/i328-info.flod.~24~"  :ifep-flod)
 
-;; 4. Authentic Genera .ibin FASL parse & disassembly check
-(let ((ibin-p "../../genera-original/fft/code/complex_fft.ibin.6"))
-  (if (probe-file ibin-p)
-      (let* ((octets (ivasm.compat:read-file-octets ibin-p))
-             (mod (ivasm.core:disassemble-container octets :format :ibin-fasl)))
-        (format t "  PASS complex_fft.ibin.6 parsed (~D compiled functions extracted)~%"
-                (length (ivasm.core:ir-module-sections mod))))
-      (format t "  SKIP complex_fft.ibin.6 (absent)~%")))
+;; 4. Authentic Genera .ibin FASL bit-exact 0-diff round-trip checks
+(test-exact-roundtrip "complex_fft.ibin.6"
+                      "../../genera-original/fft/code/complex_fft.ibin.6"
+                      :ibin-fasl)
+(test-exact-roundtrip "abekas/cp_commands.ibin.7"
+                      "../../genera-original/abekas_exabyte_support/code/cp_commands.ibin.7"
+                      :ibin-fasl)
+(test-exact-roundtrip "compositor/flavors.ibin.7"
+                      "../../genera-original/compositor/code/flavors.ibin.7"
+                      :ibin-fasl)
+(test-exact-roundtrip "colorize_tables/math.ibin.6"
+                      "../../genera-original/colorize_tables/code/math.ibin.6"
+                      :ibin-fasl)
+(test-exact-roundtrip "record/commands.ibin.15"
+                      "../../genera-original/record/code/commands.ibin.15"
+                      :ibin-fasl)
 
 (format t "=== Real media gate complete ===~%")
 (ivasm.compat:exit-process 0)

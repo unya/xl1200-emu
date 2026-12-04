@@ -6,16 +6,18 @@
 (defstruct ir-fixup
   (word-index 0 :type integer)
   (slot :even)         ; :even, :odd, :fullword, :data32
-  (kind :branch)       ; :branch, :call-target, :vma-ref, :lo16, :hi16
+  (kind :branch)       ; :branch, :call-target, :vma-ref, :rel-word, :lo16, :hi16
   (target nil)
   (vma 0 :type integer)
-  (extra nil))
+  (extra nil)
+  (section nil))       ; Owning section base-vma or identifier for intra-section :rel-word fixups
 
 (defstruct ir-section
   (name :code)
   (vma 0 :type integer)
   (forms nil)          ; Parsed source forms (for assembly)
   (words nil)          ; Vector of encoded 40-bit integers
+  (word-attrs nil)     ; Optional hash-table (word-idx -> plist) for .ibin reloc/FASL attrs
   (meta nil))          ; Format-specific metadata plist
 
 (defstruct ir-module
