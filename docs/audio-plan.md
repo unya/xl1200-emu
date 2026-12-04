@@ -1,9 +1,9 @@
 # XL1200 Console Audio & Beeper Implementation Plan (`sdl_audio.c`)
 
-> **Status: Future / Proposed Design Plan (Tier 1, Priority #2)** — Not yet implemented. See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the current console hardware implementation.
+> **Status: `[DONE]` — Implemented and Verified (Tier 1)** — Core ABI v5 (`IVORY_CORE_ABI_VERSION == 5U`, zero ABI bump). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the console hardware implementation.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
-**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{audio.lisp,console.lisp,io-register-definitions.lisp}`, [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](hardware-reference/05-xl1200-workstation-peripherals.md), [`emu/src/console_hw.c`](../emu/src/console_hw.c)
+**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{audio.lisp,console.lisp,io-register-definitions.lisp}`, `genera-original/sys.sct/sys/console.lisp:145-151`, [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](hardware-reference/05-xl1200-workstation-peripherals.md), [`emu/src/console_hw.c`](../emu/src/console_hw.c), [`emu/src/sdl_audio.c`](../emu/src/sdl_audio.c)
 
 ---
 
@@ -14,22 +14,21 @@ The Symbolics XL1200 workstation does **not** have a PCM sound card; its console
 1. **Merlin-II `VIDEO_CTRL` Register (`PMA 0x4402C000`, `genera-original/sys.sct/i-sys/audio.lisp:43-53`, `console.lisp:120-121`)**:
    - Bit `<3>` (`%merlin-audio-enable` / `VIDEO_CTRL_AUDIO_ENABLE = 0x08`): `sys:%beep` writes `1`, sleeps `duration` microseconds (`cl:sleep`), then writes `0` inside `unwind-protect`.
    - Bit `<4>` (`%merlin-audio-frequency` / `VIDEO_CTRL_AUDIO_FREQ = 0x10`): Selects the hardware oscillator frequency (standard ~880–1000 Hz vs alternate pitch).
-   - [`emu/src/console_hw.c`](../emu/src/console_hw.c#L1170-L1176) already latches `con->speaker_bit = ((next_ctrl & VIDEO_CTRL_AUDIO_ENABLE) != 0U)`, but the host SDL3 shell currently ignores it.
-2. **SLB Console Commands (`genera-original/sys.sct/i-sys/console.lisp:357-377`)**:
-   - `(setf console-real-volume)` transmits `%console-set-volume` with a 6-bit volume value (`0..63`, mapped via `cvt-to-funny-volume`) over DUSCC Channel A TX to the Symbolics Console / SLB.
-   - `(console-beep shared-imach-console)` invokes `local-console-beep` (which toggles `VIDEO_CTRL` or issues an SLB beep command depending on console flavor).
+   - [`emu/src/console_hw.c`](../emu/src/console_hw.c) latches `con->speaker_bit = ((next_ctrl & VIDEO_CTRL_AUDIO_ENABLE) != 0U)` and `VIDEO_CTRL<4>` (`AUDIO_FREQ`), emitting timestamped transitions to the host `sdl_audio.c` synthesizer via `Xl1200AudioCallback`.
+2. **SLB Console Commands (`genera-original/sys.sct/i-sys/console.lisp:357-377`, `sys/console.lisp:145-151`)**:
+   - `(setf console-real-volume)` transmits `%console-set-volume` (`0x92`) with an inverted 6-bit attenuation value (`0..63`, mapped via `cvt-to-funny-volume`: `(- 63 (round (* 62 volume)))`, where `0`/`1` = loudest and `63` = mute — verified on live FEP 3.30 boot sending `0x92 0x00`) over DUSCC Channel A TX to the Symbolics Console / SLB.
+   - `(console-beep shared-imach-console)` invokes `local-console-beep` → `sys:%beep` → `VIDEO_CTRL<3>` (there is no separate SLB beep command).
    - *(Note: `console-audio-exists-p` returns `NIL` on `shared-imach-console`, confirming no DMA PCM playback exists on standard XL1200s.)*
 
-This plan wires authentic, click-free SDL3 audio playback to these hardware paths while keeping `libivory_core` 100% SDL-free, preserving all frozen ABI sizes, and adding clean GUI mute/volume controls plus optional `.wav` sidecar capture for `.y4m` video recordings.
+This implementation wires authentic, click-free SDL3 audio playback to these hardware paths while keeping `libivory_core` 100% SDL-free, preserving all frozen ABI sizes (`IVORY_CORE_ABI_VERSION == 5U` with zero bump), and providing GUI mute/volume controls plus an optional virtual-clock `.wav` sidecar for `.y4m` video recordings.
 
 ---
 
 ## 2. Core vs. Shell Boundary & ABI Invariants
 
-- **Zero Core ABI Changes**: `sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, `sizeof(MerlinBoard) == 278528U` remain unchanged (`IVORY_CORE_ABI_VERSION == 4U`).
-- **Zero SDL Dependencies in `libivory_core`**: `console_hw.c` records audio transitions in a compact lock-free state/event ring inside `Xl1200Console` (reusing existing `speaker_bit` + adding atomic `audio_ctrl_bits`, `audio_volume_6b`, and a tiny `16`-slot event timestamp ring if room exists inside `Xl1200Console` without growing `MerlinBoard`, or passing an optional `Xl1200AudioCallback` pointer in `console_hw.c` following the exact `Xl1200SerialCallbacks` pattern!).
-  - **Recommended approach**: Use an optional `Xl1200AudioCallback` (`void (*on_audio_change)(void *ctx, uint64_t guest_us, bool enabled, bool freq_hi, uint8_t slb_vol)`) registered from the host shell — **zero bytes added to `MerlinBoard`** if stored in a host-side struct or reusing an existing padding slot, and zero hot-path overhead because `VIDEO_CTRL` writes are rare.
-- **`SDL_DECOUPLED` Preserved**: `sdl_audio.c` (or audio hooks in `sdl_console.c`) depends only on SDL3 and `ivory_emu.h`, with zero `microui` / `ui_workbench` dependencies.
+- **Zero Core ABI Bump**: `IVORY_CORE_ABI_VERSION == 5U` is preserved with zero bump; `sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, `sizeof(MerlinBoard) == 278528U`, and all `ivory_asm_offsets.h` offsets (`BOARD_OFF_DMA_PENDING`, `BOARD_OFF_IRQ_CACHED`) remain unchanged.
+- **Zero SDL Dependencies in `libivory_core`**: `console_hw.c` stores an optional host-registered `Xl1200AudioCallback` (`32 B` in `MerlinBoard::_reserved`, leaving `_reserved[1047]`, guarded by `board_cookie` across snapshots) together with `Xl1200Console` pad fields (`audio_flags`, `audio_event_seq`, `audio_guest_us`) and inline `merlin_set_audio_callback()`. `console_hw.c` emits timestamped transitions on `VIDEO_CTRL<3:4>` and SLB `0x92` changes and silences on `console_hw_reset` while preserving the callback binding, with zero hot-path overhead and zero `.data`/`.bss`.
+- **`SDL_DECOUPLED` Preserved**: `sdl_audio.c` depends only on SDL3, `ivory_audio.h`, and `ivory_emu.h`, with zero `microui` / `ui_workbench` / `s7` / `emu_script` imports.
 
 ```mermaid
 flowchart LR
@@ -48,23 +47,30 @@ flowchart LR
 - **Oscillator**: Band-limited or soft-clipped square/triangle wave (classic Lisp Machine console chime character, without harsh aliasing):
   - `freq_hi == 0`: `880 Hz` (default XL1200 beep tone).
   - `freq_hi == 1`: `1320 Hz` (alternate `VIDEO_CTRL<4>` pitch).
-- **2 ms Raised-Cosine Attack/Release Envelope**: Smoothly ramps gain `0.0 → target_gain` on enable and `target_gain → 0.0` on disable, eliminating speaker pops on short `tv:beep` pulses.
-- **Volume Scaling**: `effective_gain = muted ? 0.0f : (host_volume_0_100 / 100.0f) * (slb_vol_6b / 63.0f) * 0.25f` (capped at `-12 dBFS` peak so beeps are pleasant and never clip).
+- **2 ms Raised-Cosine Attack/Release Envelope**: Smoothly ramps gain `0.0 → target_gain` on enable and `target_gain → 0.0` on disable (`96` samples at 48 kHz), fed by lock-free atomics and a 64-slot SPSC transition ring, eliminating speaker pops on short `tv:beep` pulses.
+- **Volume Scaling (Authentic Inverted SLB 6-Bit Attenuation)**:
+  - In Genera 8.3 (`genera-original/sys.sct/sys/console.lisp:145-151`, `cvt-to-funny-volume`), SLB command `0x92` (`%console-set-volume`) transmits an inverted 6-bit attenuation computed as `(- 63 (round (* 62 volume)))`, where `0` and `1` are loudest (`1.0` gain) and `63` is mute (`0.0` gain) — confirmed on live FEP 3.30 boot, which sends `0x92 0x00`.
+  - `slb_gain = clamp((63.0f - (float)slb_vol_6b) / 62.0f, 0.0f, 1.0f)`
+  - `effective_gain = muted ? 0.0f : (host_volume_0_100 / 100.0f) * slb_gain * 0.25f` (capped at `-12 dBFS` peak so beeps are pleasant and never clip).
 - **Pause / Power-Off / Underrun Safety**:
-  - Whenever `con->cpu_paused || dbg->powered_off || cpu->halted`, the audio callback ramps immediately to `0.0` so pausing mid-beep never latches a stuck continuous tone!
-  - If no audio device exists (e.g., headless CI, Wine without sound, or `SDL_AUDIODRIVER=dummy`), `sdl_audio_init()` logs a non-fatal notice and silently disables playback without affecting emulator startup.
+  - `sdl_audio_set_silenced()` gates playback whenever `con->cpu_paused || dbg->powered_off || cpu->halted`, ramping immediately to `0.0` so pausing mid-beep never latches a stuck continuous tone.
+  - Pure-C `sdl_audio_render_samples()` powers both live playback and deterministic unit tests; `sdl_audio_test_beep()` drives the UI/IPC test tone.
+  - If no audio device exists (e.g., headless CI, Wine without sound, or `SDL_AUDIODRIVER=dummy`), `sdl_audio_init()` logs a non-fatal notice and silently disables host playback while keeping `.wav` virtual-clock sidecar capture and IPC status active.
 
 ### 3.2 Controls, Configuration & CLI
 - **CLI**:
-  - `--no-audio` — disables SDL3 audio initialization.
+  - `--no-audio` — disables SDL3 audio playback.
   - `--audio-volume <0..100>` — sets initial host speaker volume (default `60`).
-- **Scheme Config (`(define-machine ...)`)**:
-  - `:audio #t | #f` (default `#t`), `:audio-volume 60`.
+- **Scheme Config (`(define-machine ...)`) & Primitives**:
+  - `:audio #t | #f` (default `#t`), `:audio-volume 60` (round-tripped by Save Config).
+  - Primitives: `emu/audio-muted?`, `emu/audio-mute!`, `emu/audio-volume`, `emu/audio-volume!`, `emu/audio-beep`.
 - **Workbench UI (`emu/src/ui_workbench.c`)**:
   - `View` menu: `Mute Console Audio` toggle (with `*` checkmark).
-  - `Machine Setup` → `Firmware & Memory` (or `View`): Host Volume slider/presets (`Mute` / `25%` / `60%` / `100%`) + `Test Beep` button.
+  - `Machine Setup` → `Firmware & Memory`: `Console Audio:` presets (`Mute` / `25%` / `60%` / `100%`) + `Test Beep` button.
+  - `Video Recording`: `Record Audio Sidecar (.wav)` checkbox.
 - **Debug IPC (`emu/src/debug_ctl.c`)**:
-  - `audio [on|off|mute|unmute|volume <0..100>|status]`
+  - `audio [on|off|mute|unmute|volume <0..100>|test [ms]|status]`
+  - `record start <path> [fps] [audio|no-audio]` (reporting `wav=<path|->` in `record status/stop`)
 
 ### 3.3 Optional Video Recording Audio Sidecar (`.wav`)
 - When `.y4m` recording is active (`Xl1200VideoRec`), optionally write a companion `<base>.wav` (`48 kHz` 16-bit PCM) driven by the **guest virtual microsecond clock** (`cur_clock_us`) so audio stays frame-exact with the `.y4m` virtual FPS even if the host pauses or runs faster/slower than real time!
@@ -76,9 +82,9 @@ flowchart LR
 
 | Phase | Deliverables | Verification & Gate Criteria |
 | :--- | :--- | :--- |
-| **Phase 1: Core Event Hook & SDL3 Beep Synth** | Add SPSC audio transition ring / callback in `console_hw.c`; implement `emu/src/sdl_audio.c` (`SDL_OpenAudioDeviceStream`, 880/1320 Hz oscillator, 2 ms ramp, pause/halt silence); wire `--no-audio` & `--audio-volume` in `main.c`. | `emu/tests/test_console.c`: verify `VIDEO_CTRL` `<3:4>` transitions push accurate timestamps, pause/halt forces zero amplitude, and `SDL_AUDIODRIVER=dummy` succeeds cleanly on Linux & Wine. |
-| **Phase 2: SLB Volume, Config & Workbench UI** | Decode SLB `%console-set-volume` in `console_hw.c`; add `:audio` / `:audio-volume` in `emu_script.c`; add `View -> Mute Console Audio`, volume control, and `debug_ctl` `audio` command. | `test_s7_config` round-trip, `test_ui_workbench` mute toggle, and live Genera `(sys:%beep 1000 150000)` + `(tv:beep)` audio playback test. |
-| **Phase 3 (Optional): `.y4m` Synchronized `.wav` Sidecar** | Virtual-clock PCM sample generator synced to `video_rec_start`/`maybe_capture`/`stop` + checkbox in `Video Recording` window. | Unit test verifying `.wav` RIFF/WAVE header & exact sample count matching `frames_written / fps * 48000`. |
+| **Phase 1: Core Event Hook & SDL3 Beep Synth `[DONE]`** | Added `Xl1200AudioCallback` in `console_hw.c` (preserving `IVORY_CORE_ABI_VERSION == 5U`); implemented `emu/src/sdl_audio.c` (`SDL_OpenAudioDeviceStream`, 880/1320 Hz oscillator, 2 ms cosine ramp, 64-slot SPSC ring, pause/halt silence); wired `--no-audio` & `--audio-volume` in `main.c`. | `emu/tests/test_audio.c` & `emu/tests/test_console.c`: verified 880/1320 Hz pitch, 2 ms envelope, inverted SLB attenuation (`0`/`1` = full scale, `63` = mute), `-12 dBFS` cap, pause/halt silence, and `SDL_AUDIODRIVER=dummy` on Linux & Wine. |
+| **Phase 2: SLB Volume, Config & Workbench UI `[DONE]`** | Decoded SLB `0x92` (`%console-set-volume`) in `console_hw.c`; added `:audio` / `:audio-volume` + `emu/audio-*` primitives in `emu_script.c`; added `View -> Mute Console Audio`, `Machine Setup` volume presets + `Test Beep`, and `debug_ctl` `audio` IPC command. | `test_s7_config`, `test_debug_ctl`, `test_ui_workbench`, and live `fep330` ROM boot verified (`0x92 0x00` SLB volume transition). |
+| **Phase 3: `.y4m` Synchronized `.wav` Sidecar `[DONE]`** | Virtual-clock RIFF/WAVE 48 kHz S16 mono writer (`sdl_audio_wav_{start,advance,stop}`, `sdl_audio_derive_wav_path`) synced to `video_rec_start`/`maybe_capture`/`stop` + checkbox in `Video Recording` window + `record start ... audio` IPC option. | `test_audio.c`, `test_console.c`, and `test_debug_ctl.c`: verified valid RIFF/WAVE header and exact sample count across pause/resume matching `frames_written / fps * 48000`. |
 
 ---
 
@@ -86,8 +92,8 @@ flowchart LR
 
 | File | Action | Purpose |
 | :--- | :---: | :--- |
-| `emu/include/ivory_emu.h`, `emu/src/console_hw.c` | Edit | Timestamped `VIDEO_CTRL<3:4>` + SLB volume audio transition hook (zero `MerlinBoard` growth) |
-| `emu/include/ivory_audio.h`, `emu/src/sdl_audio.c` | New | SDL3 audio stream synthesizer, envelope, pause/mute gating, optional `.wav` writer |
-| `emu/src/main.c`, `emu/src/emu_script.c`, `emu/src/debug_ctl.c` | Edit | `--no-audio` / `--audio-volume`, `:audio` config persistence, `audio` IPC command |
-| `emu/src/ui_workbench.c` | Edit | `View -> Mute Console Audio`, volume presets, optional `.wav` sidecar toggle |
-| `emu/tests/test_console.c`, `test_s7_config.c`, `emu/Makefile` | Edit | Audio ring/synth unit tests & build wiring (`SHELL_SRCS`) |
+| `emu/include/ivory_emu.h`, `emu/src/console_hw.c` | Done | Timestamped `VIDEO_CTRL<3:4>` + SLB `0x92` audio callback hook (`IVORY_CORE_ABI_VERSION == 5U`, zero `MerlinBoard` growth) |
+| `emu/include/ivory_audio.h`, `emu/src/sdl_audio.c` | Done | SDL3 audio stream synthesizer, 2 ms cosine envelope, inverted SLB attenuation, silence gating, virtual-clock `.wav` sidecar writer |
+| `emu/src/main.c`, `emu/src/sdl_console.c`, `emu/src/emu_script.c`, `emu/src/debug_ctl.c` | Done | `--no-audio` / `--audio-volume`, `:audio` config & Scheme primitives, `audio` & `record ... audio` IPC, `.y4m`+`.wav` capture wiring |
+| `emu/include/ivory_ui.h`, `emu/src/ui_workbench.c` | Done | `View -> Mute Console Audio`, `Machine Setup` volume presets + `Test Beep`, `Video Recording` `.wav` sidecar checkbox |
+| `emu/tests/test_audio.c`, `test_console.c`, `test_s7_config.c`, `test_debug_ctl.c`, `test_ui_workbench.c`, `emu/Makefile` | Done | Audio synth, SLB attenuation, `.wav` sidecar, config/IPC/UI tests & Linux/MinGW build wiring (`SHELL_SRCS`) |

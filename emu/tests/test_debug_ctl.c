@@ -10,6 +10,7 @@
 
 #include "emu_os.h"
 #include "emu_ipc.h"
+#include "ivory_audio.h"
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
 #include "ivory_snapshot.h"
@@ -263,6 +264,7 @@ int main(void) {
                 "help failed");
     ASSERT_TRUE(strstr(resp, "OK help") != NULL, "missing OK help");
     ASSERT_TRUE(strstr(resp, "sample") != NULL, "help missing sample command");
+    ASSERT_TRUE(strstr(resp, "audio") != NULL, "help missing audio command");
 
     /* 2. state on client 2 */
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "state", resp, sizeof(resp)),
@@ -1020,6 +1022,121 @@ int main(void) {
                     "vme_bus_unregister univision failed");
         ASSERT_TRUE(core_loader.api->vme_bus_unregister(board->vme, vme_slot) == IVORY_OK,
                     "vme_bus_unregister dummy failed");
+    }
+
+    /* 19g. Live audio IPC command (uninitialized + active) & .y4m + .wav sidecar recording */
+    {
+        /* Without audio_host: status succeeds cleanly, mutators return ERR */
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "audio status", resp, sizeof(resp)),
+                    "audio status (no host) failed");
+        ASSERT_TRUE(strstr(resp, "OK audio enabled=false device_open=false") != NULL,
+                    "unexpected audio status without host");
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "audio mute", resp, sizeof(resp)),
+                    "audio mute (no host) recv failed");
+        ASSERT_TRUE(strstr(resp, "ERR audio host audio not initialized") != NULL,
+                    "expected ERR audio when audio_host is NULL");
+
+        Xl1200AudioConfig acfg = {
+            .enabled = false,
+            .headless = true,
+            .muted = false,
+            .host_volume = 60U
+        };
+        Xl1200Audio *audio = sdl_audio_create(&acfg);
+        ASSERT_TRUE(audio != NULL, "sdl_audio_create failed");
+        sdl_audio_set_clock_source(audio, &cpu->microsecond_clock);
+        Xl1200AudioCallback acb;
+        sdl_audio_fill_callback(audio, &acb);
+        merlin_set_audio_callback(board, &acb);
+        srv.audio_host = audio;
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "audio status", resp, sizeof(resp)),
+                    "audio status failed");
+        ASSERT_TRUE(strstr(resp, "OK audio enabled=false") != NULL &&
+                    strstr(resp, "muted=false") != NULL &&
+                    strstr(resp, "volume=60") != NULL,
+                    "unexpected initial audio status");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "audio on", resp, sizeof(resp)),
+                    "audio on failed");
+        ASSERT_TRUE(strstr(resp, "OK audio enabled=true") != NULL && sdl_audio_is_enabled(audio),
+                    "audio on did not enable");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "audio mute", resp, sizeof(resp)),
+                    "audio mute failed");
+        ASSERT_TRUE(strstr(resp, "OK audio ") != NULL && strstr(resp, "muted=true") != NULL &&
+                    sdl_audio_is_muted(audio),
+                    "audio mute did not mute");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "audio unmute", resp, sizeof(resp)),
+                    "audio unmute failed");
+        ASSERT_TRUE(strstr(resp, "OK audio ") != NULL && strstr(resp, "muted=false") != NULL &&
+                    !sdl_audio_is_muted(audio),
+                    "audio unmute did not unmute");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "audio volume 35", resp, sizeof(resp)),
+                    "audio volume 35 failed");
+        ASSERT_TRUE(strstr(resp, "OK audio ") != NULL && strstr(resp, "volume=35") != NULL &&
+                    sdl_audio_get_volume(audio) == 35U,
+                    "audio volume 35 did not update");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "audio volume 101", resp, sizeof(resp)),
+                    "audio volume 101 recv failed");
+        ASSERT_TRUE(strstr(resp, "ERR audio volume") != NULL, "expected ERR for volume > 100");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "audio test 40", resp, sizeof(resp)),
+                    "audio test 40 failed");
+        ASSERT_TRUE(strstr(resp, "OK audio test duration_ms=40") != NULL,
+                    "unexpected audio test 40 reply");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "audio off", resp, sizeof(resp)),
+                    "audio off failed");
+        ASSERT_TRUE(strstr(resp, "OK audio enabled=false") != NULL && !sdl_audio_is_enabled(audio),
+                    "audio off did not disable");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "audio bogus", resp, sizeof(resp)),
+                    "audio bogus recv failed");
+        ASSERT_TRUE(strstr(resp, "ERR audio") != NULL, "expected ERR for bogus audio subcommand");
+
+        /* record start <y4m> 10 audio creates synchronized .wav sidecar */
+        char ay4m_path[320];
+        char awav_path[320];
+        snprintf(ay4m_path, sizeof(ay4m_path), "%s/test_ivory_audrec_%u.y4m", tmp_dir, pid);
+        snprintf(awav_path, sizeof(awav_path), "%s/test_ivory_audrec_%u.wav", tmp_dir, pid);
+        (void)emu_unlink_file(ay4m_path);
+        (void)emu_unlink_file(awav_path);
+
+        snprintf(cmd_buf, sizeof(cmd_buf), "record start %s 10 audio", ay4m_path);
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, cmd_buf, resp, sizeof(resp)),
+                    "record start audio failed");
+        ASSERT_TRUE(strstr(resp, "OK record start ") != NULL &&
+                    strstr(resp, "wav=") != NULL &&
+                    strstr(resp, ".wav") != NULL &&
+                    sdl_audio_wav_is_active(audio),
+                    "record start audio did not start wav sidecar");
+
+        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, "record stop", resp, sizeof(resp)),
+                    "record stop audio failed");
+        ASSERT_TRUE(strstr(resp, "OK record stop ") != NULL &&
+                    !sdl_audio_wav_is_active(audio) &&
+                    path_exists(ay4m_path) && path_exists(awav_path),
+                    "record stop audio did not finalize y4m+wav files");
+
+        FILE *wfp = fopen(awav_path, "rb");
+        ASSERT_TRUE(wfp != NULL, "failed to open sidecar wav");
+        char whdr[12] = {0};
+        ASSERT_TRUE(fread(whdr, 1U, 12U, wfp) == 12U, "short sidecar wav header");
+        fclose(wfp);
+        ASSERT_TRUE(memcmp(whdr, "RIFF", 4U) == 0 && memcmp(whdr + 8, "WAVE", 4U) == 0,
+                    "invalid RIFF/WAVE header in sidecar wav");
+        (void)emu_unlink_file(ay4m_path);
+        (void)emu_unlink_file(awav_path);
+
+        srv.video_rec.record_audio = false;
+        srv.video_rec.audio_host = NULL;
+        srv.audio_host = NULL;
+        merlin_set_audio_callback(board, NULL);
+        sdl_audio_destroy(audio);
     }
 
     /* 20. Simultaneous IPv4 (127.0.0.1:0) & IPv6 ([::1]:0) TCP listeners alongside local IPC */

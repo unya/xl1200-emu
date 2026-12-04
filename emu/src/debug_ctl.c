@@ -12,6 +12,7 @@
 #include "emu_os.h"
 #include "emu_io.h"
 #include "emu_ipc.h"
+#include "ivory_audio.h"
 #include "ivory_bug_report.h"
 #include "ivory_core_api.h"
 #include "ivory_disasm.h"
@@ -736,6 +737,8 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
 
     IvoryCoreLoader *saved_core = srv->core;
     IvoryCheckpointStore *saved_ckpts = srv->ckpts;
+    void *saved_serial_host = srv->serial_host;
+    void *saved_audio_host = srv->audio_host;
     bool saved_rt = srv->realtime_clock;
     bool saved_mouse_cap = srv->mouse_capture_mode;
     bool saved_overscan = srv->overscan_trim;
@@ -762,6 +765,8 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
 
     srv->core = saved_core;
     srv->ckpts = saved_ckpts;
+    srv->serial_host = saved_serial_host;
+    srv->audio_host = saved_audio_host;
     srv->realtime_clock = saved_rt;
     srv->mouse_capture_mode = saved_mouse_cap;
     srv->overscan_trim = saved_overscan;
@@ -833,6 +838,23 @@ void debug_ctl_close(DebugCtlServer *srv) {
     srv->sock_path[0] = '\0';
     srv->tcp_listen_spec[0] = '\0';
     srv->active = false;
+}
+
+static void debug_ctl_rebind_audio(DebugCtlServer *srv, MerlinBoard *board, const IvoryCpu *cpu) {
+    if (!srv || !srv->audio_host) {
+        return;
+    }
+    Xl1200Audio *audio = (Xl1200Audio *)srv->audio_host;
+    if (cpu) {
+        sdl_audio_set_clock_source(audio, &cpu->microsecond_clock);
+    }
+    if (board) {
+        Xl1200AudioCallback acb;
+        sdl_audio_fill_callback(audio, &acb);
+        merlin_set_audio_callback(board, &acb);
+    }
+    sdl_audio_set_silenced(audio, srv->paused || srv->powered_off ||
+                                  (cpu != NULL && cpu->halted));
 }
 
 static IvoryStatus reload_ifep_path(const char *label, const char *path, const char *hi_path,
@@ -978,6 +1000,7 @@ IvoryStatus debug_ctl_power_reset(DebugCtlServer *srv, IvoryCpu *cpu,
     }
     board->console.cpu_halted = false;
     board->console.cpu_paused = srv->paused;
+    debug_ctl_rebind_audio(srv, board, cpu);
     __atomic_store_n(&board->console.vram_dirty, true, __ATOMIC_RELEASE);
     return IVORY_OK;
 }
@@ -2889,6 +2912,100 @@ static bool handle_cmd_keymap(const DebugCtlSink *sink, MerlinBoard *board, cons
     return send_fmt(sink, "ERR keymap expected status|list|set <name>\n");
 }
 
+static bool send_audio_status_reply(const DebugCtlSink *sink, Xl1200Audio *audio,
+                                    const MerlinBoard *board) {
+    if (!audio) {
+        uint8_t slb_vol = board ? board->console.slb_volume : XL1200_SLB_VOLUME_DEFAULT;
+        bool spk = board ? board->console.speaker_bit : false;
+        return send_fmt(sink,
+                        "OK audio enabled=false device_open=false muted=false silenced=true"
+                        " volume=0 slb_vol=%u hw_en=%u freq_hi=0 transitions=0"
+                        " wav=false wav_samples=0 driver=none\n",
+                        (unsigned)slb_vol, spk ? 1U : 0U);
+    }
+    Xl1200AudioStatus st;
+    sdl_audio_get_status(audio, &st);
+    return send_fmt(sink,
+                    "OK audio enabled=%s device_open=%s muted=%s silenced=%s"
+                    " volume=%u slb_vol=%u hw_en=%u freq_hi=%u transitions=%" PRIu64
+                    " wav=%s wav_samples=%" PRIu64 " driver=%.63s\n",
+                    st.enabled ? "true" : "false",
+                    st.device_open ? "true" : "false",
+                    st.muted ? "true" : "false",
+                    st.silenced ? "true" : "false",
+                    (unsigned)st.host_volume,
+                    (unsigned)st.slb_volume,
+                    st.hw_enabled ? 1U : 0U,
+                    st.hw_freq_hi ? 1U : 0U,
+                    st.transition_count,
+                    st.wav_active ? "true" : "false",
+                    st.wav_samples,
+                    st.driver_name[0] ? st.driver_name : "none");
+}
+
+static bool handle_cmd_audio(const DebugCtlSink *sink, DebugCtlServer *srv,
+                             const MerlinBoard *board, const char *rest) {
+    char sub[32] = {0};
+    const char *p = rest;
+    size_t slen = 0U;
+    while (*p != '\0' && !isspace((unsigned char)*p) && slen + 1U < sizeof(sub)) {
+        sub[slen++] = *p++;
+    }
+    while (*p != '\0' && isspace((unsigned char)*p)) {
+        p++;
+    }
+
+    Xl1200Audio *audio = (srv && srv->audio_host) ? (Xl1200Audio *)srv->audio_host : NULL;
+    if (sub[0] == '\0' || strcmp(sub, "status") == 0) {
+        return send_audio_status_reply(sink, audio, board);
+    }
+    if (!audio) {
+        return send_fmt(sink, "ERR audio host audio not initialized\n");
+    }
+
+    if (strcmp(sub, "on") == 0) {
+        sdl_audio_set_enabled(audio, true);
+        return send_audio_status_reply(sink, audio, board);
+    }
+    if (strcmp(sub, "off") == 0) {
+        sdl_audio_set_enabled(audio, false);
+        return send_audio_status_reply(sink, audio, board);
+    }
+    if (strcmp(sub, "mute") == 0) {
+        sdl_audio_set_muted(audio, true);
+        return send_audio_status_reply(sink, audio, board);
+    }
+    if (strcmp(sub, "unmute") == 0) {
+        sdl_audio_set_muted(audio, false);
+        return send_audio_status_reply(sink, audio, board);
+    }
+    if (strcmp(sub, "volume") == 0) {
+        char sval[32] = {0};
+        uint64_t vol = 0U;
+        if (sscanf(p, "%31s", sval) != 1 || !parse_u64_base(sval, 10, &vol) || vol > 100U) {
+            return send_fmt(sink, "ERR audio volume expected integer 0..100\n");
+        }
+        sdl_audio_set_volume(audio, (uint8_t)vol);
+        return send_audio_status_reply(sink, audio, board);
+    }
+    if (strcmp(sub, "test") == 0) {
+        uint32_t dur_ms = XL1200_AUDIO_TEST_BEEP_MS;
+        if (*p != '\0') {
+            char sm[32] = {0};
+            uint64_t parsed = 0U;
+            if (sscanf(p, "%31s", sm) != 1 || !parse_u64_base(sm, 10, &parsed) ||
+                parsed == 0U || parsed > 5000U) {
+                return send_fmt(sink, "ERR audio test expected duration 1..5000 ms\n");
+            }
+            dur_ms = (uint32_t)parsed;
+        }
+        sdl_audio_test_beep(audio, dur_ms);
+        return send_fmt(sink, "OK audio test duration_ms=%u\n", (unsigned)dur_ms);
+    }
+
+    return send_fmt(sink, "ERR audio expected on|off|mute|unmute|volume <0..100>|test [ms]|status\n");
+}
+
 /* ========================================================================== *
  * Command Dispatcher                                                         *
  * ========================================================================== */
@@ -2930,6 +3047,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             "  clock [realtime|deterministic] - query or switch timer pacing mode\n"
             "  idle-yield [on|off|status]  - query or toggle hardware-only idle yield\n"
             "  keymap [status|list|set <name>] - query, list, or switch host keyboard mapping\n"
+            "  audio [on|off|mute|unmute|volume <0..100>|test [ms]|status] - console beeper audio\n"
             "  regs                        - dump full Ivory CPU register state\n"
             "  bt [max_frames]             - non-destructive stack frame backtrace\n"
             "  bt-sym [max_frames]         - symbolic Genera control-stack backtrace\n"
@@ -2972,6 +3090,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             board->console.cpu_halted = true;
             board->console.cpu_paused = false;
         }
+        if (srv->audio_host) {
+            sdl_audio_set_silenced((Xl1200Audio *)srv->audio_host,
+                                   srv->paused || srv->powered_off || cpu->halted);
+        }
         return send_state_reply(sink, "pause", srv, cpu, board, mem);
     }
 
@@ -2990,6 +3112,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         board->console.cpu_paused = false;
         cpu->external_clock = srv->realtime_clock;
         debug_ctl_clock_reset_anchor(srv);
+        if (srv->audio_host) {
+            sdl_audio_set_silenced((Xl1200Audio *)srv->audio_host, false);
+        }
         return send_state_reply(sink, "cont", srv, cpu, board, mem);
     }
 
@@ -3338,6 +3463,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         }
         board->console.cpu_halted = cpu->halted;
         board->console.cpu_paused = srv->paused;
+        debug_ctl_rebind_audio(srv, board, cpu);
         if (sdl_opened) {
             sdl_console_present(&board->console, mem);
         }
@@ -3411,6 +3537,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         }
         board->console.cpu_halted = cpu->halted;
         board->console.cpu_paused = srv->paused;
+        debug_ctl_rebind_audio(srv, board, cpu);
         if (sdl_opened) {
             sdl_console_present(&board->console, mem);
         }
@@ -3459,6 +3586,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         }
         board->console.cpu_halted = cpu->halted;
         board->console.cpu_paused = srv->paused;
+        debug_ctl_rebind_audio(srv, board, cpu);
         if (sdl_opened) {
             sdl_console_present(&board->console, mem);
         }
@@ -3538,6 +3666,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         }
         board->console.cpu_halted = false;
         board->console.cpu_paused = srv->paused;
+        debug_ctl_rebind_audio(srv, board, cpu);
         if (sdl_opened) {
             sdl_console_present(&board->console, mem);
         }
@@ -3692,23 +3821,39 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         char sub[32] = {0};
         char arg1[512] = {0};
         char arg2[32] = {0};
-        int ntok = sscanf(rest, "%31s %511s %31s", sub, arg1, arg2);
+        char arg3[32] = {0};
+        int ntok = sscanf(rest, "%31s %511s %31s %31s", sub, arg1, arg2, arg3);
         if (ntok < 1 || strcmp(sub, "status") == 0) {
-            return send_fmt(sink, "OK record active=%s fps=%u frames=%" PRIu64 " path=%s\n",
+            return send_fmt(sink, "OK record active=%s fps=%u frames=%" PRIu64 " path=%s wav=%s\n",
                             srv->video_rec.active ? "true" : "false",
                             srv->video_rec.fps,
                             srv->video_rec.frames_written,
-                            (srv->video_rec.path[0] != '\0') ? srv->video_rec.path : "-");
+                            (srv->video_rec.path[0] != '\0') ? srv->video_rec.path : "-",
+                            (srv->video_rec.wav_path[0] != '\0') ? srv->video_rec.wav_path : "-");
         }
         if (strcmp(sub, "start") == 0) {
             if (ntok < 2 || arg1[0] == '\0') {
-                return send_fmt(sink, "ERR record start requires <path> [fps]\n");
+                return send_fmt(sink, "ERR record start requires <path> [fps] [audio|no-audio]\n");
             }
             uint64_t fps = 15U;
             if (ntok >= 3) {
-                if (!parse_u64_base(arg2, 0, &fps) || fps == 0U || fps > 60U) {
+                if (strcmp(arg2, "audio") == 0) {
+                    srv->video_rec.record_audio = true;
+                } else if (strcmp(arg2, "no-audio") == 0) {
+                    srv->video_rec.record_audio = false;
+                } else if (!parse_u64_base(arg2, 0, &fps) || fps == 0U || fps > 60U) {
                     return send_fmt(sink, "ERR record start invalid fps '%s' (expected 1..60)\n", arg2);
                 }
+            }
+            if (ntok >= 4) {
+                if (strcmp(arg3, "audio") == 0) {
+                    srv->video_rec.record_audio = true;
+                } else if (strcmp(arg3, "no-audio") == 0) {
+                    srv->video_rec.record_audio = false;
+                }
+            }
+            if (srv->audio_host != NULL && srv->video_rec.audio_host == NULL) {
+                srv->video_rec.audio_host = srv->audio_host;
             }
             board->console.cpu_halted = cpu->halted;
             board->console.cpu_paused = cpu->halted ? false : srv->paused;
@@ -3718,10 +3863,11 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
                 return send_fmt(sink, "ERR record start path=%s status=%d (%s)\n",
                                 arg1, (int)st, debug_ctl_status_name(st));
             }
-            return send_fmt(sink, "OK record start path=%s fps=%u size=%ux%u frames=%" PRIu64 "\n",
+            return send_fmt(sink, "OK record start path=%s fps=%u size=%ux%u frames=%" PRIu64 " wav=%s\n",
                             srv->video_rec.path, srv->video_rec.fps,
                             srv->video_rec.width, srv->video_rec.height,
-                            srv->video_rec.frames_written);
+                            srv->video_rec.frames_written,
+                            (srv->video_rec.wav_path[0] != '\0') ? srv->video_rec.wav_path : "-");
         }
         if (strcmp(sub, "stop") == 0) {
             if (!srv->video_rec.active) {
@@ -3731,9 +3877,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             board->console.cpu_halted = cpu->halted;
             board->console.cpu_paused = cpu->halted ? false : srv->paused;
             video_rec_stop(&srv->video_rec, &board->console, mem);
-            return send_fmt(sink, "OK record stop path=%s frames=%" PRIu64 "\n",
+            return send_fmt(sink, "OK record stop path=%s frames=%" PRIu64 " wav=%s\n",
                             (srv->video_rec.path[0] != '\0') ? srv->video_rec.path : "-",
-                            srv->video_rec.frames_written);
+                            srv->video_rec.frames_written,
+                            (srv->video_rec.wav_path[0] != '\0') ? srv->video_rec.wav_path : "-");
         }
         return send_fmt(sink, "ERR record expected start|stop|status\n");
     }
@@ -3835,6 +3982,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
 
     if (strcmp(line, "keymap") == 0) {
         return handle_cmd_keymap(sink, board, rest);
+    }
+
+    if (strcmp(line, "audio") == 0) {
+        return handle_cmd_audio(sink, srv, board, rest);
     }
 
     if (strcmp(line, "quit") == 0) {
@@ -4040,6 +4191,9 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
             debug_ctl_clock_reset_anchor(dbg);
             board->console.cpu_halted = cpu->halted;
             board->console.cpu_paused = true;
+            if (dbg->audio_host) {
+                sdl_audio_set_silenced((Xl1200Audio *)dbg->audio_host, true);
+            }
             if (sdl_opened) {
                 sdl_console_poll_events(&board->console);
                 sdl_console_present(&board->console, mem);
@@ -4164,6 +4318,11 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
 
         board->console.cpu_halted = cpu->halted;
         board->console.cpu_paused = dbg_active ? dbg->paused : false;
+        if (dbg && dbg->audio_host) {
+            sdl_audio_set_silenced((Xl1200Audio *)dbg->audio_host,
+                                   cpu->halted || dbg->powered_off ||
+                                   (dbg_active && dbg->paused));
+        }
         if (dbg && dbg->video_rec.active) {
             video_rec_maybe_capture(&dbg->video_rec, &board->console, mem, cpu->microsecond_clock);
         }

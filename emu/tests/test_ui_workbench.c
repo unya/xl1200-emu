@@ -17,6 +17,7 @@
  */
 
 #include "emu_os.h"
+#include "ivory_audio.h"
 #include "ivory_emu.h"
 #include "ivory_script.h"
 #include "ivory_serial_host.h"
@@ -165,8 +166,19 @@ int main(void) {
     Xl1200SerialHost serial_host;
     serial_host_init(&serial_host);
 
+    Xl1200AudioConfig acfg = {
+        .enabled = false,
+        .headless = true,
+        .muted = false,
+        .host_volume = XL1200_AUDIO_DEFAULT_VOLUME
+    };
+    Xl1200Audio *audio = sdl_audio_create(&acfg);
+    assert(audio != NULL);
+
     DebugCtlServer dbg;
     debug_ctl_init(&dbg);
+    dbg.audio_host = audio;
+    dbg.video_rec.audio_host = audio;
     dbg.powered_off = true;
     dbg.paused = true;
     board->console.cpu_paused = true;
@@ -187,6 +199,7 @@ int main(void) {
     host.unconfigured = &unconfigured;
     host.dbg = &dbg;
     host.serial_host = &serial_host;
+    host.audio = audio;
     host.board = board;
     host.mem = mem;
     host.con = &board->console;
@@ -468,6 +481,46 @@ int main(void) {
     sdl_console_set_color_enabled(&board->console, false);
     printf("PASS: test_view_color_display_toggle_and_dropdown_height\n");
 
+    /* 7d. View dropdown item 8 ("Mute Console Audio") toggles audio mute state cleanly. */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.audio_muted && !sdl_audio_is_muted(audio));
+    assert(st.audio_volume == XL1200_AUDIO_DEFAULT_VOLUME);
+
+    ui_click_at(&board->console, mem, 435.0f, 14.0f);  /* Open View dropdown */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.menubar_open);
+    ui_click_at(&board->console, mem, 450.0f, 269.0f); /* Click 8th item: "Mute Console Audio" */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.menubar_open);
+    assert(st.audio_muted && sdl_audio_is_muted(audio));
+
+    ui_click_at(&board->console, mem, 435.0f, 14.0f);  /* Reopen View dropdown */
+    ui_click_at(&board->console, mem, 450.0f, 269.0f); /* Unmute Console Audio */
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.audio_muted && !sdl_audio_is_muted(audio));
+    printf("PASS: test_view_mute_console_audio_toggle\n");
+
+    /* 7e. Video Recording audio sidecar (.wav) checkbox toggles video_rec_audio cleanly. */
+    ui_click_at(&board->console, mem, 435.0f, 14.0f);  /* Open View dropdown */
+    ui_click_at(&board->console, mem, 450.0f, 177.0f); /* Click "Video Recording..." */
+    sdl_console_present(&board->console, mem);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.video_rec_open && !st.video_rec_audio);
+
+    /* Checkbox sits directly below Start Recording row (y=256) -> ~y=286, x=200 */
+    ui_click_at(&board->console, mem, 200.0f, 286.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(st.video_rec_audio && dbg.video_rec.record_audio);
+
+    /* Uncheck and close Video Recording window */
+    ui_click_at(&board->console, mem, 200.0f, 286.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.video_rec_audio && !dbg.video_rec.record_audio);
+    ui_click_at(&board->console, mem, 730.0f, 98.0f);
+    ui_workbench_get_state_for_test(wb, &st);
+    assert(!st.video_rec_open);
+    printf("PASS: test_video_recording_audio_sidecar_checkbox\n");
+
     /* 8. Debug & Snapshots 4-tab sweep (powered off / NULL cpu safety) */
     for (int tab = 0; tab < 4; tab++) {
         ui_workbench_open_debug_tab(wb, tab);
@@ -489,6 +542,7 @@ int main(void) {
 
     sdl_console_set_overlay(&board->console, NULL);
     ui_workbench_destroy(wb);
+    sdl_audio_destroy(audio);
     sdl_console_close(&board->console);
     serial_host_destroy(&serial_host);
     free(mem->vram);

@@ -16,6 +16,7 @@
  */
 
 #include "emu_os.h"
+#include "ivory_audio.h"
 #include "ivory_emu.h"
 #include "ivory_keymap.h"
 #include "ivory_ui.h"
@@ -2329,7 +2330,12 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
         return IVORY_ERR_IO;
     }
 
+    void *saved_audio_host = rec->audio_host;
+    bool saved_record_audio = rec->record_audio;
     memset(rec, 0, sizeof(*rec));
+    rec->audio_host = saved_audio_host;
+    rec->record_audio = saved_record_audio;
+    rec->wav_path[0] = '\0';
     rec->fp = fp;
     rec->active = true;
     rec->fps = clamped_fps;
@@ -2381,6 +2387,22 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
         video_rec_stop(rec, NULL, NULL);
         return IVORY_ERR_IO;
     }
+
+    if (rec->record_audio && rec->audio_host != NULL) {
+        Xl1200Audio *audio = (Xl1200Audio *)rec->audio_host;
+        char wav_path[512];
+        if (sdl_audio_derive_wav_path(path, wav_path, sizeof(wav_path))) {
+            uint64_t start_us = sdl_audio_get_guest_us(audio);
+            if (start_us == 0U && cur_clock_us != 0U) {
+                start_us = (uint64_t)cur_clock_us;
+            }
+            if (sdl_audio_wav_start(audio, wav_path, start_us) == IVORY_OK) {
+                snprintf(rec->wav_path, sizeof(rec->wav_path), "%s", wav_path);
+            } else {
+                rec->wav_path[0] = '\0';
+            }
+        }
+    }
     return IVORY_OK;
 }
 
@@ -2413,6 +2435,16 @@ void video_rec_maybe_capture(Xl1200VideoRec *rec, Xl1200Console *con,
     }
 
     rec->virtual_us += (uint64_t)delta_us;
+    if (rec->audio_host != NULL) {
+        Xl1200Audio *audio = (Xl1200Audio *)rec->audio_host;
+        if (sdl_audio_wav_is_active(audio)) {
+            uint64_t now_us = sdl_audio_get_guest_us(audio);
+            if (now_us == 0U && cur_clock_us != 0U) {
+                now_us = (uint64_t)cur_clock_us;
+            }
+            sdl_audio_wav_advance(audio, now_us);
+        }
+    }
     if (rec->virtual_us < rec->next_capture_us) {
         return;
     }
@@ -2461,6 +2493,16 @@ void video_rec_stop(Xl1200VideoRec *rec, Xl1200Console *con, const IvoryMem *mem
         rec->worker = NULL;
     }
 
+    if (rec->audio_host != NULL) {
+        Xl1200Audio *audio = (Xl1200Audio *)rec->audio_host;
+        if (sdl_audio_wav_is_active(audio)) {
+            uint64_t now_us = sdl_audio_get_guest_us(audio);
+            if (now_us > 0U) {
+                sdl_audio_wav_advance(audio, now_us);
+            }
+            sdl_audio_wav_stop(audio);
+        }
+    }
     if (rec->fp) {
         fflush(rec->fp);
         fclose(rec->fp);

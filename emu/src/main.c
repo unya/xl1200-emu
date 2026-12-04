@@ -7,6 +7,7 @@
 #include "emu_os.h"
 #include "emu_io.h"
 #include "emu_ipc.h"
+#include "ivory_audio.h"
 #include "ivory_bug_report.h"
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
@@ -171,6 +172,10 @@ typedef struct EmuCliConfig {
     uint32_t      univision_width;
     uint32_t      univision_height;
     bool          vme_ivpv;
+    bool          has_audio;
+    bool          audio_enabled;
+    bool          has_audio_volume;
+    uint32_t      audio_volume;
 } EmuCliConfig;
 
 static void print_keymaps_list(void) {
@@ -240,6 +245,8 @@ static void print_usage(const char *prog) {
             "  --puppet-file <path>    Run puppet command script from file\n"
             "  --puppet-stdio          Run interactive line-by-line puppet on stdin/stdout\n"
             "  --headless              Disable SDL3 console window\n"
+            "  --no-audio              Disable SDL3 console beeper audio playback\n"
+            "  --audio-volume <0..100> Initial console beeper volume (default: 60)\n"
             "  --trace                 Enable instruction execution trace\n"
             "  --steps <count>         Stop after <count> instructions\n"
             "  --break <hex_vma>       Break at VMA (hex, e.g. 0xF8007162)\n"
@@ -438,6 +445,8 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
     cfg->overscan_trim = true;
     cfg->idle_yield = true;
     cfg->keymap_id = IVORY_KEYMAP_XL1200;
+    cfg->audio_enabled = true;
+    cfg->audio_volume = XL1200_AUDIO_DEFAULT_VOLUME;
     *show_help = false;
 
     for (int i = 1; i < argc; i++) {
@@ -737,6 +746,22 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
             cfg->puppet_stdio = true;
         } else if (strcmp(arg, "--headless") == 0) {
             cfg->headless = true;
+        } else if (strcmp(arg, "--no-audio") == 0) {
+            cfg->has_audio = true;
+            cfg->audio_enabled = false;
+        } else if (strcmp(arg, "--audio-volume") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --audio-volume requires an integer 0..100\n");
+                return false;
+            }
+            uint64_t val = 0U;
+            if (!parse_u64(argv[++i], 10, &val) || val > 100U) {
+                fprintf(stderr, "error: invalid --audio-volume value '%s' (expected 0..100)\n",
+                        argv[i]);
+                return false;
+            }
+            cfg->has_audio_volume = true;
+            cfg->audio_volume = (uint32_t)val;
         } else if (strcmp(arg, "--trace") == 0) {
             cfg->trace = true;
         } else if (strcmp(arg, "--steps") == 0) {
@@ -1408,6 +1433,14 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
         }
         board->console.cpu_halted = false;
         board->console.cpu_paused = false;
+        if (dbg && dbg->audio_host) {
+            Xl1200Audio *audio = (Xl1200Audio *)dbg->audio_host;
+            sdl_audio_set_clock_source(audio, &cpu->microsecond_clock);
+            Xl1200AudioCallback acb;
+            sdl_audio_fill_callback(audio, &acb);
+            merlin_set_audio_callback(board, &acb);
+            sdl_audio_set_silenced(audio, false);
+        }
         printf("\n[PANEL] VMEbus RESET asserted (SYSRESET* / INIT -> 0x%08X)\n",
                (uint32_t)cpu->pc.q.pointer);
         fflush(stdout);
@@ -1678,6 +1711,10 @@ static void *emu_thread_main(void *arg) {
                     if (!dbg->paused) {
                         debug_ctl_clock_reset_anchor(dbg);
                     }
+                    if (dbg->audio_host) {
+                        sdl_audio_set_silenced((Xl1200Audio *)dbg->audio_host,
+                                               dbg->paused || dbg->powered_off || cpu->halted);
+                    }
                 }
                 break;
             case HOST_IN_QUIT:
@@ -1791,6 +1828,9 @@ static void *emu_thread_main(void *arg) {
             }
             board->console.cpu_halted = cpu->halted;
             board->console.cpu_paused = false;
+            if (dbg->audio_host) {
+                sdl_audio_set_silenced((Xl1200Audio *)dbg->audio_host, true);
+            }
             debug_ctl_clock_reset_anchor(dbg);
             (void)emu_cond_timedwait_us(&rt->wake_cv, &rt->state_mu, 16000U);
             continue;
@@ -1799,6 +1839,9 @@ static void *emu_thread_main(void *arg) {
         if (dbg->paused || dbg->powered_off) {
             board->console.cpu_halted = cpu->halted;
             board->console.cpu_paused = true;
+            if (dbg->audio_host) {
+                sdl_audio_set_silenced((Xl1200Audio *)dbg->audio_host, true);
+            }
             debug_ctl_clock_reset_anchor(dbg);
             idle_streak = 0U;
             idle_cooldown = 0U;
@@ -1902,6 +1945,10 @@ static void *emu_thread_main(void *arg) {
 
         board->console.cpu_halted = cpu->halted;
         board->console.cpu_paused = dbg->paused;
+        if (dbg->audio_host) {
+            sdl_audio_set_silenced((Xl1200Audio *)dbg->audio_host,
+                                   board->console.cpu_paused || dbg->powered_off || cpu->halted);
+        }
 
         if ((int)run_status < 0 || run_status == IVORY_HALTED || cpu->halted) {
             idle_streak = 0U;
@@ -2108,6 +2155,11 @@ static void script_cb_set_paused(void *ctx, bool paused) {
     }
     sctx->dbg->paused = paused;
     sctx->board->console.cpu_paused = paused;
+    if (sctx->dbg->audio_host) {
+        sdl_audio_set_silenced((Xl1200Audio *)sctx->dbg->audio_host,
+                               paused || sctx->dbg->powered_off ||
+                               (sctx->cpu != NULL && sctx->cpu->halted));
+    }
     if (!paused) {
         debug_ctl_clock_reset_anchor(sctx->dbg);
     }
@@ -2243,6 +2295,11 @@ static void ui_cb_set_paused(void *ctx, bool paused) {
     }
     uctx->dbg->paused = paused;
     uctx->board->console.cpu_paused = paused;
+    if (uctx->dbg->audio_host) {
+        sdl_audio_set_silenced((Xl1200Audio *)uctx->dbg->audio_host,
+                               paused || uctx->dbg->powered_off ||
+                               (uctx->cpu != NULL && uctx->cpu->halted));
+    }
     if (!paused) {
         debug_ctl_clock_reset_anchor(uctx->dbg);
     }
@@ -2367,6 +2424,13 @@ static bool ui_cb_cold_boot_from_cfg(void *ctx, bool unpause, char *err_buf, siz
     dbg->idle_yield_enabled = mcfg->idle_yield;
     main_apply_overscan_config(&uctx->board->console, mcfg->overscan_trim);
     sdl_console_set_keymap(&uctx->board->console, mcfg->keymap_id);
+    if (dbg->audio_host) {
+        Xl1200Audio *audio = (Xl1200Audio *)dbg->audio_host;
+        sdl_audio_set_enabled(audio, mcfg->audio_enabled);
+        sdl_audio_set_volume(audio, (uint8_t)(mcfg->audio_volume <= 100U
+                                                  ? mcfg->audio_volume
+                                                  : XL1200_AUDIO_DEFAULT_VOLUME));
+    }
     if (uctx->ckpts) {
         ivory_ckpt_configure(uctx->ckpts, mcfg->ckpt_max, mcfg->ckpt_ttl, mcfg->ckpt_interval);
     }
@@ -2555,6 +2619,15 @@ static bool ui_cb_load_snapshot(void *ctx, const char *path, char *err_buf, size
         if (uctx->dbg) {
             uctx->cpu->external_clock = uctx->dbg->realtime_clock;
             debug_ctl_clock_reset_anchor(uctx->dbg);
+            if (uctx->dbg->audio_host) {
+                Xl1200Audio *audio = (Xl1200Audio *)uctx->dbg->audio_host;
+                sdl_audio_set_clock_source(audio, &uctx->cpu->microsecond_clock);
+                Xl1200AudioCallback acb;
+                sdl_audio_fill_callback(audio, &acb);
+                merlin_set_audio_callback(uctx->board, &acb);
+                sdl_audio_set_silenced(audio, uctx->dbg->paused || uctx->dbg->powered_off ||
+                                              uctx->cpu->halted);
+            }
         }
     }
     ui_cb_unlock_state(uctx);
@@ -2606,17 +2679,29 @@ static bool ui_cb_toggle_video_rec(void *ctx, const char *path_or_null, uint32_t
         } else {
             uint32_t use_fps = (fps >= 1U && fps <= 60U) ? fps : 15U;
             uint32_t clk_us = uctx->cpu ? uctx->cpu->microsecond_clock : 0U;
+            if (uctx->dbg->audio_host != NULL) {
+                uctx->dbg->video_rec.audio_host = uctx->dbg->audio_host;
+            }
             IvoryStatus st = video_rec_start(&uctx->dbg->video_rec, path_or_null, use_fps,
                                              &uctx->board->console, uctx->mem, clk_us);
             if (st != IVORY_OK) {
                 ui_set_err(err_buf, err_cap, debug_ctl_status_name(st));
                 ok = false;
             } else {
-                fprintf(stderr, "Video recording started: %s (%ux%u @ %u fps)\n",
-                        path_or_null,
-                        (unsigned)uctx->dbg->video_rec.width,
-                        (unsigned)uctx->dbg->video_rec.height,
-                        (unsigned)uctx->dbg->video_rec.fps);
+                if (uctx->dbg->video_rec.wav_path[0] != '\0') {
+                    fprintf(stderr, "Video recording started: %s (%ux%u @ %u fps, audio=%s)\n",
+                            path_or_null,
+                            (unsigned)uctx->dbg->video_rec.width,
+                            (unsigned)uctx->dbg->video_rec.height,
+                            (unsigned)uctx->dbg->video_rec.fps,
+                            uctx->dbg->video_rec.wav_path);
+                } else {
+                    fprintf(stderr, "Video recording started: %s (%ux%u @ %u fps)\n",
+                            path_or_null,
+                            (unsigned)uctx->dbg->video_rec.width,
+                            (unsigned)uctx->dbg->video_rec.height,
+                            (unsigned)uctx->dbg->video_rec.fps);
+                }
             }
         }
     }
@@ -2812,6 +2897,12 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     if (cli->vme_ivpv) {
         mcfg->vme_ivpv = true;
     }
+    if (cli->has_audio) {
+        mcfg->audio_enabled = cli->audio_enabled;
+    }
+    if (cli->has_audio_volume) {
+        mcfg->audio_volume = cli->audio_volume;
+    }
 }
 
 static bool find_default_config_scm(char *out_path, size_t out_cap) {
@@ -2877,6 +2968,7 @@ int main(int argc, char **argv) {
     EthTapBackend *eth_tap = NULL;
     EmuScriptCtx *script_ctx = NULL;
     UiWorkbench *ui_wb = NULL;
+    Xl1200Audio *audio = NULL;
     uint32_t *color_rgba = NULL;
     size_t color_rgba_cap = 0U;
 
@@ -3373,7 +3465,29 @@ int main(int argc, char **argv) {
         sdl_console_set_keymap(&board->console, mcfg.keymap_id);
         sdl_console_set_powered_off(&board->console, dbg.powered_off);
         sdl_console_set_color_enabled(&board->console, mcfg.vme_univision);
+    }
 
+    {
+        Xl1200AudioConfig acfg;
+        memset(&acfg, 0, sizeof(acfg));
+        acfg.enabled = mcfg.audio_enabled;
+        acfg.headless = cfg.headless;
+        acfg.muted = false;
+        acfg.host_volume = (uint8_t)(mcfg.audio_volume <= 100U ? mcfg.audio_volume
+                                                               : XL1200_AUDIO_DEFAULT_VOLUME);
+        audio = sdl_audio_create(&acfg);
+        if (audio) {
+            sdl_audio_set_clock_source(audio, &cpu->microsecond_clock);
+            Xl1200AudioCallback acb;
+            sdl_audio_fill_callback(audio, &acb);
+            merlin_set_audio_callback(board, &acb);
+            sdl_audio_set_silenced(audio, dbg.paused || dbg.powered_off || cpu->halted);
+            dbg.audio_host = audio;
+            dbg.video_rec.audio_host = audio;
+        }
+    }
+
+    if (sdl_opened) {
         UiWorkbenchHost ui_host;
         memset(&ui_host, 0, sizeof(ui_host));
         ui_host.host_ctx = &ui_ctx;
@@ -3384,6 +3498,7 @@ int main(int argc, char **argv) {
         ui_host.script_ctx = &script_ctx;
         ui_host.dbg = &dbg;
         ui_host.serial_host = &serial_host;
+        ui_host.audio = audio;
         ui_host.core_loader = &core_loader;
         ui_host.ckpts = &ckpts;
         ui_host.cpu = cpu;
@@ -3883,6 +3998,15 @@ cleanup:
         }
         ui_workbench_destroy(ui_wb);
         ui_wb = NULL;
+    }
+    if (audio) {
+        if (board_initialized) {
+            merlin_set_audio_callback(board, NULL);
+        }
+        dbg.audio_host = NULL;
+        dbg.video_rec.audio_host = NULL;
+        sdl_audio_destroy(audio);
+        audio = NULL;
     }
     if (sdl_opened) {
         sdl_console_close(&board->console);

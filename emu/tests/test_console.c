@@ -4,6 +4,7 @@
  * test_console.c — Unit Tests for XL1200 Console HW, DUSCC, DMAC, Video & Headless SDL3
  */
 
+#include "ivory_audio.h"
 #include "ivory_emu.h"
 #include "ivory_keymap.h"
 #include "ivory_ui.h"
@@ -948,6 +949,51 @@ static void test_video_rec_y4m(void) {
     verify_y4m_recording(&board, &mem, false, 1152U, 908U,
                          "YUV4MPEG2 W1152 H908 F10:1 Ip A1:1 C420mpeg2\n");
 
+    /* Y4M + synchronized .wav virtual-clock audio sidecar */
+    {
+        char y4m_path[128];
+        char wav_path[128];
+        snprintf(y4m_path, sizeof(y4m_path), "/tmp/test_console_rec_wav_%ld.y4m", (long)getpid());
+        snprintf(wav_path, sizeof(wav_path), "/tmp/test_console_rec_wav_%ld.wav", (long)getpid());
+        unlink(y4m_path);
+        unlink(wav_path);
+
+        Xl1200AudioConfig acfg = {
+            .enabled = false,
+            .headless = true,
+            .muted = false,
+            .host_volume = 100U
+        };
+        Xl1200Audio *audio = sdl_audio_create(&acfg);
+        assert(audio != NULL);
+
+        board.console.overscan_trim = true;
+        Xl1200VideoRec rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.audio_host = audio;
+        rec.record_audio = true;
+
+        assert(video_rec_start(&rec, y4m_path, 10U, &board.console, &mem, UINT32_C(1000000)) == IVORY_OK);
+        assert(rec.active && sdl_audio_wav_is_active(audio));
+        assert(strcmp(rec.wav_path, wav_path) == 0);
+
+        /* Advance virtual clock by 200 ms -> 9600 PCM samples at 48 kHz */
+        video_rec_maybe_capture(&rec, &board.console, &mem, UINT32_C(1200000));
+        assert(sdl_audio_wav_samples_written(audio) == 9600U);
+
+        video_rec_stop(&rec, &board.console, &mem);
+        assert(!rec.active && !sdl_audio_wav_is_active(audio));
+
+        FILE *wfp = fopen(wav_path, "rb");
+        assert(wfp != NULL);
+        assert(fseek(wfp, 0, SEEK_END) == 0);
+        assert(ftell(wfp) == (long)(44U + 9600U * 2U));
+        fclose(wfp);
+        unlink(y4m_path);
+        unlink(wav_path);
+        sdl_audio_destroy(audio);
+    }
+
     free(mem.vram);
     printf("PASS: test_video_rec_y4m\n");
 }
@@ -1246,6 +1292,115 @@ static void test_slb_command_responder_and_modem_status(void) {
     printf("PASS: test_slb_command_responder_and_modem_status\n");
 }
 
+typedef struct MockAudioEvent {
+    uint64_t guest_us;
+    bool     enabled;
+    bool     freq_hi;
+    uint8_t  slb_vol;
+} MockAudioEvent;
+
+typedef struct MockAudioSink {
+    uint64_t       now_us;
+    bool           use_clock_cb;
+    MockAudioEvent events[16];
+    size_t         count;
+} MockAudioSink;
+
+static void mock_audio_change(void *ctx, uint64_t guest_us,
+                              bool enabled, bool freq_hi, uint8_t slb_vol) {
+    MockAudioSink *s = (MockAudioSink *)ctx;
+    if (s && s->count < 16U) {
+        s->events[s->count].guest_us = guest_us;
+        s->events[s->count].enabled = enabled;
+        s->events[s->count].freq_hi = freq_hi;
+        s->events[s->count].slb_vol = slb_vol;
+        s->count++;
+    }
+}
+
+static uint64_t mock_audio_get_guest_us(void *ctx) {
+    MockAudioSink *s = (MockAudioSink *)ctx;
+    return s ? s->now_us : 0U;
+}
+
+static void test_console_audio_callback_and_reset(void) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    assert(board != NULL);
+    console_hw_init(&board->console, true);
+
+    assert(board->console.slb_volume == XL1200_SLB_VOLUME_DEFAULT);
+    assert(!board->console.speaker_bit);
+    assert((board->console.audio_flags & XL1200_CONSOLE_AUDIO_FLAG_FREQ_HI) == 0U);
+
+    MockAudioSink sink;
+    memset(&sink, 0, sizeof(sink));
+    sink.now_us = UINT64_C(123456);
+
+    Xl1200AudioCallback cb = {
+        .ctx = &sink,
+        .on_audio_change = mock_audio_change,
+        .get_guest_us = mock_audio_get_guest_us,
+        .board_cookie = 0U
+    };
+    merlin_set_audio_callback(board, &cb);
+
+    /* 1. VIDEO_CTRL <3>=1, <4>=0 (880 Hz enable) */
+    console_hw_write(&board->console, MERLIN_VIDEO_CTRL_PMA, 0x0AU);
+    assert(board->console.speaker_bit);
+    assert((board->console.audio_flags & XL1200_CONSOLE_AUDIO_FLAG_FREQ_HI) == 0U);
+    assert(sink.count == 1U);
+    assert(sink.events[0].guest_us == UINT64_C(123456));
+    assert(sink.events[0].enabled == true);
+    assert(sink.events[0].freq_hi == false);
+    assert(sink.events[0].slb_vol == XL1200_SLB_VOLUME_DEFAULT);
+
+    /* 2. Switch pitch VIDEO_CTRL <4>=1 (1320 Hz) while enabled */
+    sink.now_us = UINT64_C(200000);
+    console_hw_write(&board->console, MERLIN_VIDEO_CTRL_PMA, 0x1AU);
+    assert(board->console.speaker_bit);
+    assert((board->console.audio_flags & XL1200_CONSOLE_AUDIO_FLAG_FREQ_HI) != 0U);
+    assert(sink.count == 2U);
+    assert(sink.events[1].guest_us == UINT64_C(200000));
+    assert(sink.events[1].enabled == true);
+    assert(sink.events[1].freq_hi == true);
+
+    /* 3. SLB 0x92 (%console-set-volume) updates slb_volume (masked to 6 bits) and fires callback */
+    sink.now_us = UINT64_C(250000);
+    polled_duscc_write(&board->console, 0x10U, 0x92U);
+    polled_duscc_write(&board->console, 0x10U, 0x6AU); /* 0x6A & 0x3F = 0x2A (42) */
+    assert(board->console.slb_volume == 0x2AU);
+    assert(sink.count == 3U);
+    assert(sink.events[2].guest_us == UINT64_C(250000));
+    assert(sink.events[2].enabled == true);
+    assert(sink.events[2].freq_hi == true);
+    assert(sink.events[2].slb_vol == 0x2AU);
+
+    /* 4. Reset silences active tone, clears freq_hi, preserves SLB monitor volume, and notifies callback */
+    sink.now_us = UINT64_C(300000);
+    console_hw_reset(&board->console);
+    assert(!board->console.speaker_bit);
+    assert((board->console.audio_flags & XL1200_CONSOLE_AUDIO_FLAG_FREQ_HI) == 0U);
+    assert(board->console.slb_volume == 0x2AU);
+    assert(sink.count == 4U);
+    assert(sink.events[3].guest_us == UINT64_C(300000));
+    assert(sink.events[3].enabled == false);
+    assert(sink.events[3].freq_hi == false);
+    assert(sink.events[3].slb_vol == 0x2AU);
+
+    /* 5. Fallback guest_us via console_hw_set_audio_guest_us when get_guest_us is NULL */
+    cb.get_guest_us = NULL;
+    merlin_set_audio_callback(board, &cb);
+    console_hw_set_audio_guest_us(&board->console, UINT32_C(777777));
+    console_hw_write(&board->console, MERLIN_VIDEO_CTRL_PMA, 0x0AU);
+    assert(sink.count == 5U);
+    assert(sink.events[4].guest_us == UINT64_C(777777));
+    assert(sink.events[4].enabled == true);
+
+    merlin_set_audio_callback(board, NULL);
+    free(board);
+    printf("PASS: test_console_audio_callback_and_reset\n");
+}
+
 int main(void) {
     test_duscc_polled_rw_and_channels();
     test_dmac_8237_latching();
@@ -1260,6 +1415,7 @@ int main(void) {
     test_passive_led_strip_and_overlay_hooks();
     test_slb_nmi_chord_detection();
     test_slb_command_responder_and_modem_status();
+    test_console_audio_callback_and_reset();
     printf("ALL CONSOLE TESTS PASSED\n");
     return 0;
 }

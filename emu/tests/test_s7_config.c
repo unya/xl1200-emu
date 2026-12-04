@@ -21,6 +21,7 @@
 
 #include "emu_os.h"
 #include "emu_io.h"
+#include "ivory_audio.h"
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
 #include "ivory_script.h"
@@ -192,6 +193,8 @@ int main(void) {
                 "  :vme-univision #t\n"
                 "  :univision-size '(1152 880)\n"
                 "  :vme-ivpv   #t\n"
+                "  :audio      #f\n"
+                "  :audio-volume 42\n"
                 "  :clock      :deterministic\n"
                 "  :idle-yield #f\n"
                 "  :overscan   :full\n"
@@ -270,6 +273,8 @@ int main(void) {
         ASSERT_TRUE(mcfg.vme_univision && mcfg.univision_width == 1152U &&
                     mcfg.univision_height == 880U && mcfg.vme_ivpv,
                     ":vme-univision / :univision-size / :vme-ivpv not parsed");
+        ASSERT_TRUE(!mcfg.audio_enabled && mcfg.audio_volume == 42U,
+                    ":audio / :audio-volume not parsed");
     }
     ASSERT_TRUE(!mcfg.realtime_clock && mcfg.clock_pref == EMU_CLOCK_DETERMINISTIC, "clock mismatch");
     ASSERT_TRUE(!mcfg.idle_yield, "idle_yield mismatch");
@@ -319,8 +324,10 @@ int main(void) {
                     strstr(rt_txt, ":autostart    #t") != NULL &&
                     strstr(rt_txt, ":vme-univision #t") != NULL &&
                     strstr(rt_txt, ":univision-size '(1152 880)") != NULL &&
-                    strstr(rt_txt, ":vme-ivpv     #t") != NULL,
-                    "saved config must serialize :rom list, :autostart, :vme-univision, :univision-size, :vme-ivpv");
+                    strstr(rt_txt, ":vme-ivpv     #t") != NULL &&
+                    strstr(rt_txt, ":audio        #f") != NULL &&
+                    strstr(rt_txt, ":audio-volume 42") != NULL,
+                    "saved config must serialize :rom list, :autostart, :vme-univision, :univision-size, :vme-ivpv, :audio, :audio-volume");
         free(rt_txt);
         EmuMachineConfig mrt;
         emu_machine_config_init_defaults(&mrt);
@@ -332,8 +339,9 @@ int main(void) {
         ASSERT_TRUE(strcmp(mrt.rom_path, mcfg.rom_path) == 0 &&
                     strcmp(mrt.rom_hi_path, mcfg.rom_hi_path) == 0 && mrt.autostart &&
                     mrt.vme_univision && mrt.univision_width == 1152U &&
-                    mrt.univision_height == 880U && mrt.vme_ivpv,
-                    "split ROM / autostart / VME cards did not round-trip");
+                    mrt.univision_height == 880U && mrt.vme_ivpv &&
+                    !mrt.audio_enabled && mrt.audio_volume == 42U,
+                    "split ROM / autostart / VME cards / audio did not round-trip");
         emu_script_destroy(sc_rt);
         (void)emu_unlink_file(rt_path);
         printf("PASS: split ROM config list form + autostart round-trip\n");
@@ -343,9 +351,9 @@ int main(void) {
         TEST_SKIP_NO_ROM("test_s7_config ROM boot / power-reset / scheduler sections");
         ASSERT_TRUE(emu_script_eval_string(sc, "(emu/rtc-shift-28y)", NULL, out, sizeof(out), err, sizeof(err)),
                 err);
-    ASSERT_TRUE(strcmp(out, "-883612800") == 0, "(emu/rtc-shift-28y) must return -883612800");
+        ASSERT_TRUE(strcmp(out, "-883612800") == 0, "(emu/rtc-shift-28y) must return -883612800");
 
-    emu_script_destroy(sc);
+        emu_script_destroy(sc);
         (void)emu_unlink_file(scm_path);
         (void)emu_unlink_file(nvram_path);
         return TEST_SKIP_EXIT;
@@ -570,6 +578,35 @@ int main(void) {
     ASSERT_TRUE(emu_script_eval_string(sc, "(emu/rtc-shift-28y)", NULL, out, sizeof(out), err, sizeof(err)),
                 err);
     ASSERT_TRUE(strcmp(out, "-883612800") == 0, "(emu/rtc-shift-28y) must return -883612800");
+
+    /* 8. Scheme audio primitives (emu/audio-muted?, emu/audio-mute!, emu/audio-volume, emu/audio-volume!, emu/audio-beep) */
+    {
+        Xl1200AudioConfig acfg = {
+            .enabled = false,
+            .headless = true,
+            .muted = false,
+            .host_volume = 60U
+        };
+        Xl1200Audio *audio = sdl_audio_create(&acfg);
+        ASSERT_TRUE(audio != NULL, "sdl_audio_create failed");
+        dbg.audio_host = audio;
+
+        ASSERT_TRUE(emu_script_eval_string(
+                        sc,
+                        "(and (not (emu/audio-muted?))"
+                        "     (= (emu/audio-volume) 60)"
+                        "     (begin (emu/audio-mute! #t) (emu/audio-muted?))"
+                        "     (begin (emu/audio-mute! #f) (not (emu/audio-muted?)))"
+                        "     (begin (emu/audio-volume! 75) (= (emu/audio-volume) 75))"
+                        "     (begin (emu/audio-beep 20) #t))",
+                        NULL, out, sizeof(out), err, sizeof(err)),
+                    err);
+        ASSERT_TRUE(strcmp(out, "#t") == 0, "Scheme audio primitives check failed");
+        ASSERT_TRUE(!sdl_audio_is_muted(audio) && sdl_audio_get_volume(audio) == 75U,
+                    "Scheme audio state did not propagate to Xl1200Audio");
+        dbg.audio_host = NULL;
+        sdl_audio_destroy(audio);
+    }
 
     emu_script_destroy(sc);
     debug_ctl_close(&dbg);

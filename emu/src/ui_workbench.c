@@ -25,6 +25,7 @@
 
 #include "emu_os.h"
 #include "emu_io.h"
+#include "ivory_audio.h"
 #include "ivory_ui.h"
 #include "ivory_bug_report.h"
 #include "ivory_core_api.h"
@@ -271,6 +272,9 @@ struct UiWorkbench {
     int             chk_overscan_trim;
     int             chk_vme_univision;
     int             chk_vme_ivpv;
+    int             chk_audio_enabled;
+    int             setup_audio_volume;
+    bool            audio_muted_fallback;
     EmuMachineScsiCfg setup_scsi[EMU_MACHINE_MAX_SCSI];
 
     /* Media Manager staging state */
@@ -312,6 +316,7 @@ struct UiWorkbench {
     char            buf_video_path[512];
     char            buf_video_fps[16];
     int             video_fps;
+    int             chk_video_rec_audio;
 
     /* Overflow queue for long clipboard pastes / IME text (>31B microui input_text limit) */
     char            pending_text[512];
@@ -360,6 +365,66 @@ static void wb_set_status(UiWorkbench *wb, const char *msg) {
         return;
     }
     snprintf(wb->status_msg, sizeof(wb->status_msg), "%s", msg ? msg : "");
+}
+
+static Xl1200Audio *wb_audio(const UiWorkbench *wb) {
+    if (!wb) {
+        return NULL;
+    }
+    if (wb->host.audio != NULL) {
+        return wb->host.audio;
+    }
+    if (wb->host.dbg != NULL && wb->host.dbg->audio_host != NULL) {
+        return (Xl1200Audio *)wb->host.dbg->audio_host;
+    }
+    return NULL;
+}
+
+static bool wb_is_audio_muted(const UiWorkbench *wb) {
+    Xl1200Audio *audio = wb_audio(wb);
+    if (audio != NULL) {
+        return sdl_audio_is_muted(audio);
+    }
+    return wb ? wb->audio_muted_fallback : false;
+}
+
+static uint8_t wb_get_audio_volume(const UiWorkbench *wb) {
+    Xl1200Audio *audio = wb_audio(wb);
+    if (audio != NULL) {
+        return sdl_audio_get_volume(audio);
+    }
+    if (wb && wb->setup_audio_volume >= 0 && wb->setup_audio_volume <= 100) {
+        return (uint8_t)wb->setup_audio_volume;
+    }
+    return XL1200_AUDIO_DEFAULT_VOLUME;
+}
+
+static void wb_set_audio_muted(UiWorkbench *wb, bool muted) {
+    if (!wb) {
+        return;
+    }
+    wb->audio_muted_fallback = muted;
+    Xl1200Audio *audio = wb_audio(wb);
+    if (audio != NULL) {
+        sdl_audio_set_muted(audio, muted);
+    }
+}
+
+static void wb_set_audio_volume(UiWorkbench *wb, uint8_t vol) {
+    if (!wb) {
+        return;
+    }
+    if (vol > 100U) {
+        vol = 100U;
+    }
+    wb->setup_audio_volume = (int)vol;
+    if (wb->host.cfg != NULL) {
+        wb->host.cfg->audio_volume = (uint32_t)vol;
+    }
+    Xl1200Audio *audio = wb_audio(wb);
+    if (audio != NULL) {
+        sdl_audio_set_volume(audio, vol);
+    }
 }
 
 static const char *path_basename(const char *path) {
@@ -486,6 +551,10 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     wb->chk_overscan_trim = c->overscan_trim ? 1 : 0;
     wb->chk_vme_univision = c->vme_univision ? 1 : 0;
     wb->chk_vme_ivpv = c->vme_ivpv ? 1 : 0;
+    wb->chk_audio_enabled = c->audio_enabled ? 1 : 0;
+    wb->setup_audio_volume = (c->audio_volume <= 100U)
+                                 ? (int)c->audio_volume
+                                 : (int)XL1200_AUDIO_DEFAULT_VOLUME;
     wb->chk_rtc_y2k_shift = (c->identity.rtc_offset_sec == XL1200_RTC_Y2K_SHIFT_SEC) ? 1 : 0;
     if (wb->chk_rtc_y2k_shift) {
         wb->chk_rtc_historical = 0;
@@ -575,6 +644,10 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
         c->univision_height = UNIVISION_DEFAULT_HEIGHT;
     }
     c->vme_ivpv = (wb->chk_vme_ivpv != 0);
+    c->audio_enabled = (wb->chk_audio_enabled != 0);
+    c->audio_volume = (wb->setup_audio_volume >= 0 && wb->setup_audio_volume <= 100)
+                          ? (uint32_t)wb->setup_audio_volume
+                          : XL1200_AUDIO_DEFAULT_VOLUME;
     for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
         EmuMachineScsiCfg sc = wb->setup_scsi[i];
         if (sc.path[0] == '\0') {
@@ -831,6 +904,14 @@ static void ui_video_start_recording(UiWorkbench *wb, const char *raw_path) {
 
     char err[256] = "";
     bool ok = false;
+    if (wb->host.dbg) {
+        wb_lock(wb);
+        wb->host.dbg->video_rec.record_audio = (wb->chk_video_rec_audio != 0);
+        if (wb_audio(wb) != NULL) {
+            wb->host.dbg->video_rec.audio_host = wb_audio(wb);
+        }
+        wb_unlock(wb);
+    }
     if (wb->host.toggle_video_rec) {
         ok = wb->host.toggle_video_rec(wb->host.host_ctx, y4m_path, fps, err, sizeof(err));
     } else if (wb->host.dbg && wb->host.con && wb->host.mem) {
@@ -1779,7 +1860,7 @@ static int ui_dropdown_item_count(const UiWorkbench *wb) {
         return (int)((n_act > 0U ? n_act : 1U) + 2U);
     }
     case TOP_MENU_DEBUG:   return 8;
-    case TOP_MENU_VIEW:    return 7;
+    case TOP_MENU_VIEW:    return 8;
     case TOP_MENU_KEYMAP:  return (int)IVORY_KEYMAP_COUNT;
     default:               return 1;
     }
@@ -2080,6 +2161,15 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     wb->open_menu = TOP_MENU_NONE;
                 }
             }
+            {
+                bool muted = wb_is_audio_muted(wb);
+                if (mu_button_ex(ctx, muted ? "* Mute Console Audio" : "  Mute Console Audio", 0, 0)) {
+                    bool next_muted = !muted;
+                    wb_set_audio_muted(wb, next_muted);
+                    wb_set_status(wb, next_muted ? "Console Audio: Muted" : "Console Audio: Unmuted");
+                    wb->open_menu = TOP_MENU_NONE;
+                }
+            }
         } else if (wb->open_menu == TOP_MENU_KEYMAP) {
             uint32_t cur_km = wb->host.con ? sdl_console_get_keymap(wb->host.con) : 0U;
             for (uint32_t i = 0U; i < (uint32_t)IVORY_KEYMAP_COUNT; i++) {
@@ -2156,7 +2246,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
     const int rh_lbl = wb->large_font ? 25 : 22;
     const int rh_inp = wb->large_font ? 28 : 25;
     const int rh_btn = wb->large_font ? 31 : 27;
-    const mu_Rect def_rect = mu_rect(52, 42, 760, 560);
+    const mu_Rect def_rect = mu_rect(52, 42, 760, 596);
     ui_prepare_window_open(wb, &wb->reopen_machine_setup, "Machine Setup", def_rect);
 
     if (mu_begin_window(ctx, "Machine Setup", def_rect)) {
@@ -2401,6 +2491,43 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);
             mu_checkbox(ctx, "Univision UDC-3400 Color Board (VME 0x90000000)", &wb->chk_vme_univision);
             mu_checkbox(ctx, "IVPV Idle Yield (VME 0x10000000)", &wb->chk_vme_ivpv);
+
+            {
+                bool muted = wb_is_audio_muted(wb);
+                uint8_t cur_vol = wb_get_audio_volume(wb);
+                mu_push_id(ctx, "audio_vol", 9);
+                mu_layout_row(ctx, 6, (int[]){ 156, 72, 68, 68, 76, -1 }, rh_btn);
+                mu_label(ctx, "Console Audio:");
+                if (mu_button(ctx, muted ? "[Mute]" : "Mute")) {
+                    wb_set_audio_muted(wb, !muted);
+                    wb_set_status(wb, !muted ? "Console Audio: Muted" : "Console Audio: Unmuted");
+                }
+                static const uint8_t k_vol_presets[3] = { 25U, 60U, 100U };
+                for (int vi = 0; vi < 3; vi++) {
+                    char vlbl[16];
+                    bool sel = (!muted && cur_vol == k_vol_presets[vi]);
+                    snprintf(vlbl, sizeof(vlbl), sel ? "[%u%%]" : "%u%%",
+                             (unsigned)k_vol_presets[vi]);
+                    if (mu_button(ctx, vlbl)) {
+                        wb_set_audio_muted(wb, false);
+                        wb_set_audio_volume(wb, k_vol_presets[vi]);
+                        char sm[64];
+                        snprintf(sm, sizeof(sm), "Console Audio: Volume %u%%",
+                                 (unsigned)k_vol_presets[vi]);
+                        wb_set_status(wb, sm);
+                    }
+                }
+                if (mu_button(ctx, "Test Beep")) {
+                    Xl1200Audio *audio = wb_audio(wb);
+                    if (audio != NULL) {
+                        sdl_audio_test_beep(audio, XL1200_AUDIO_TEST_BEEP_MS);
+                        wb_set_status(wb, "Console Audio: Test beep");
+                    } else {
+                        wb_set_status(wb, "Console Audio unavailable");
+                    }
+                }
+                mu_pop_id(ctx);
+            }
         } else {
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
             mu_label(ctx, "SCSI Targets 0..6 (FEP Units 7..13). Saved to .scm; apply live or on Power On.");
@@ -3642,7 +3769,7 @@ static void ui_draw_video_rec_window(UiWorkbench *wb) {
     const int rh_lbl = wb->large_font ? 25 : 22;
     const int rh_inp = wb->large_font ? 28 : 25;
     const int rh_btn = wb->large_font ? 34 : 30;
-    const mu_Rect def_rect = mu_rect(124, 84, 620, 352);
+    const mu_Rect def_rect = mu_rect(124, 84, 620, 386);
     ui_prepare_window_open(wb, &wb->reopen_video_rec, "Video Recording", def_rect);
 
     if (mu_begin_window(ctx, "Video Recording", def_rect)) {
@@ -3651,6 +3778,7 @@ static void ui_draw_video_rec_window(UiWorkbench *wb) {
         uint32_t rec_w = 0U, rec_h = 0U;
         uint64_t rec_frames = 0U;
         char rec_path[512] = "";
+        char rec_wav_path[512] = "";
         bool trim = wb->host.con ? wb->host.con->overscan_trim : true;
         bool bezel = wb->host.con ? wb->host.con->status_bar_enabled : true;
 
@@ -3666,6 +3794,7 @@ static void ui_draw_video_rec_window(UiWorkbench *wb) {
             rec_h = wb->host.dbg->video_rec.height;
             rec_frames = wb->host.dbg->video_rec.frames_written;
             snprintf(rec_path, sizeof(rec_path), "%s", wb->host.dbg->video_rec.path);
+            snprintf(rec_wav_path, sizeof(rec_wav_path), "%s", wb->host.dbg->video_rec.wav_path);
         }
         wb_unlock(wb);
 
@@ -3720,14 +3849,15 @@ static void ui_draw_video_rec_window(UiWorkbench *wb) {
         }
         mu_textbox(ctx, wb->buf_video_fps, (int)sizeof(wb->buf_video_fps));
 
-        /* Row 4: Capture Geometry Options */
+        /* Row 4: Capture Geometry & Audio Sidecar Options */
         if (rec_active) {
-            char lock_line[160];
+            char lock_line[224];
             snprintf(lock_line, sizeof(lock_line),
-                     "Geometry locked while recording (%ux%u, %s, %s)",
+                     "Geometry locked (%ux%u, %s, %s%s)",
                      (unsigned)rec_w, (unsigned)rec_h,
                      trim ? "overscan trimmed" : "full 1152x880",
-                     bezel ? "LED bezel included" : "VRAM only");
+                     bezel ? "LED bezel" : "VRAM only",
+                     rec_wav_path[0] ? ", + .wav audio" : "");
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);
             mu_label(ctx, lock_line);
         } else {
@@ -3790,10 +3920,36 @@ static void ui_draw_video_rec_window(UiWorkbench *wb) {
             }
         }
 
-        /* Row 6-7: FFmpeg Conversion Hint */
+        /* Row 6: Optional Audio Sidecar (.wav) Toggle */
+        mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);
+        if (rec_active) {
+            char wav_line[224];
+            if (rec_wav_path[0] != '\0') {
+                snprintf(wav_line, sizeof(wav_line),
+                         "Audio sidecar active: %.160s (48 kHz S16 mono)",
+                         path_basename(rec_wav_path));
+            } else {
+                snprintf(wav_line, sizeof(wav_line), "Audio sidecar: disabled for this recording");
+            }
+            mu_label(ctx, wav_line);
+        } else {
+            if (mu_checkbox(ctx, "Record Audio Sidecar (.wav)", &wb->chk_video_rec_audio) &&
+                wb->host.dbg) {
+                wb_lock(wb);
+                wb->host.dbg->video_rec.record_audio = (wb->chk_video_rec_audio != 0);
+                wb_unlock(wb);
+            }
+        }
+
+        /* Row 7-8: FFmpeg Conversion Hint */
         mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
-        mu_label(ctx, "Tip: Convert YUV4MPEG2 (.y4m) to MP4 with ffmpeg:");
-        mu_label(ctx, "  ffmpeg -i <file>.y4m -c:v libx264 -pix_fmt yuv420p out.mp4");
+        if (wb->chk_video_rec_audio || rec_wav_path[0] != '\0') {
+            mu_label(ctx, "Tip: Mux YUV4MPEG2 (.y4m) + PCM (.wav) to MP4 with ffmpeg:");
+            mu_label(ctx, "  ffmpeg -i out.y4m -i out.wav -c:v libx264 -c:a aac out.mp4");
+        } else {
+            mu_label(ctx, "Tip: Convert YUV4MPEG2 (.y4m) to MP4 with ffmpeg:");
+            mu_label(ctx, "  ffmpeg -i <file>.y4m -c:v libx264 -pix_fmt yuv420p out.mp4");
+        }
 
         mu_end_window(ctx);
     } else {
@@ -4279,6 +4435,9 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
     wb->confirm_commit_tid = -1;
     wb->confirm_reset_tid = -1;
     wb->setup_ram_mw = 8;
+    wb->chk_audio_enabled = 1;
+    wb->setup_audio_volume = (int)XL1200_AUDIO_DEFAULT_VOLUME;
+    wb->chk_video_rec_audio = (wb->host.dbg && wb->host.dbg->video_rec.record_audio) ? 1 : 0;
     snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "256");
     snprintf(wb->buf_ckpt_interval, sizeof(wb->buf_ckpt_interval), "0");
     wb->video_fps = 15;
@@ -4412,6 +4571,9 @@ void ui_workbench_get_state_for_test(const UiWorkbench *wb,
     out->last_out_w = wb->last_out_w;
     out->last_out_h = wb->last_out_h;
     out->last_is_fullscreen = wb->last_is_fullscreen;
+    out->audio_muted = wb_is_audio_muted(wb);
+    out->audio_volume = wb_get_audio_volume(wb);
+    out->video_rec_audio = (wb->chk_video_rec_audio != 0);
 }
 
 void ui_workbench_open_debug_tab(UiWorkbench *wb, int tab) {

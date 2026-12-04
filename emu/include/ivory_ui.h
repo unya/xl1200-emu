@@ -32,6 +32,7 @@ extern "C" {
 struct EmuMachineConfig;
 struct EmuScriptCtx;
 struct Xl1200SerialHost;
+struct Xl1200Audio;
 
 /* ========================================================================== *
  * 1. SDL3 Console Overlay Hook (implemented in sdl_console.c)                *
@@ -71,6 +72,7 @@ typedef struct UiWorkbenchHost {
     struct EmuScriptCtx    **script_ctx;
     DebugCtlServer          *dbg;
     struct Xl1200SerialHost *serial_host;
+    struct Xl1200Audio      *audio;
     IvoryCoreLoader         *core_loader;
     IvoryCheckpointStore    *ckpts;
     IvoryCpu                *cpu;
@@ -116,6 +118,9 @@ typedef struct UiWorkbenchTestState {
     int  last_out_w;
     int  last_out_h;
     bool last_is_fullscreen;
+    bool audio_muted;
+    uint8_t audio_volume;
+    bool video_rec_audio;
 } UiWorkbenchTestState;
 
 UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host);

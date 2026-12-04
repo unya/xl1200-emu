@@ -404,6 +404,32 @@ static void slb_set_held_keys(Xl1200Console *con, uint8_t count) {
                                    (uint8_t)(count << 2));
 }
 
+static void console_notify_audio_change(Xl1200Console *con) {
+    bool enabled = con->speaker_bit;
+    bool freq_hi = ((con->video_ctrl & VIDEO_CTRL_AUDIO_FREQ) != 0U);
+    uint8_t slb_vol = (uint8_t)(con->slb_volume & 0x3FU);
+
+    if (freq_hi) {
+        con->audio_flags |= XL1200_CONSOLE_AUDIO_FLAG_FREQ_HI;
+    } else {
+        con->audio_flags &= (uint8_t)~XL1200_CONSOLE_AUDIO_FLAG_FREQ_HI;
+    }
+    con->audio_event_seq++;
+
+    if ((con->audio_flags & XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB) != 0U) {
+        MerlinBoard *board = (MerlinBoard *)((uint8_t *)con - offsetof(MerlinBoard, console));
+        const Xl1200AudioCallback *cb = &board->audio_cb;
+        if (cb->on_audio_change != NULL &&
+            cb->board_cookie == ((uintptr_t)board ^ (uintptr_t)cb->on_audio_change)) {
+            uint64_t guest_us = (cb->get_guest_us != NULL)
+                                    ? cb->get_guest_us(cb->ctx)
+                                    : (uint64_t)con->audio_guest_us;
+            con->audio_guest_us = (uint32_t)guest_us;
+            cb->on_audio_change(cb->ctx, guest_us, enabled, freq_hi, slb_vol);
+        }
+    }
+}
+
 /*
  * SLB Console Command Responder (Ch. A TX -> Ch. A RX status packets).
  * Verified against genera-original/sys.sct/i-sys/console.lisp:237-244,350-364
@@ -442,6 +468,7 @@ static void slb_handle_tx_byte(Xl1200Console *con, uint8_t val) {
         con->slb_volume = v;
         (void)rx_ch_push(con, 0U, 0xB2U);
         (void)rx_ch_push(con, 0U, v);
+        console_notify_audio_change(con);
     }
 }
 
@@ -1111,7 +1138,7 @@ void console_hw_init(Xl1200Console *con, bool headless) {
     con->view_w = XL1200_OVERSCAN_TRIM_W;
     con->view_h = XL1200_OVERSCAN_TRIM_H;
     con->slb_brightness = 70U;
-    con->slb_volume = 32U;
+    con->slb_volume = XL1200_SLB_VOLUME_DEFAULT;
     con->slb_switchpack = SLB_SWITCHPACK_DEFAULT;
     con->console_typematic = false;
     console_hw_reset(con);
@@ -1130,7 +1157,7 @@ void console_hw_reset(Xl1200Console *con) {
     if (was_zero_init && con->slb_switchpack == 0U) {
         con->slb_switchpack = SLB_SWITCHPACK_DEFAULT;
         con->slb_brightness = 70U;
-        con->slb_volume = 32U;
+        con->slb_volume = XL1200_SLB_VOLUME_DEFAULT;
     }
     if (con->view_w == 0U || con->view_h == 0U) {
         if (con->overscan_trim) {
@@ -1170,6 +1197,7 @@ void console_hw_reset(Xl1200Console *con) {
     con->mouse_buttons = 0U;
 
     con->speaker_bit = false;
+    con->audio_flags &= (uint8_t)~XL1200_CONSOLE_AUDIO_FLAG_FREQ_HI;
     con->reset_requested = false;
     con->nmi_requested = false;
     con->cpu_halted = false;
@@ -1185,6 +1213,11 @@ void console_hw_reset(Xl1200Console *con) {
     con->eth_tx_hold = 0U;
     con->eth_rx_hold = 0U;
     con->eth_cd_hold = 0U;
+
+    /* Notify host audio callback on reset so any active tone is silenced cleanly. */
+    if ((con->audio_flags & XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB) != 0U) {
+        console_notify_audio_change(con);
+    }
 }
 
 uint32_t console_hw_read(Xl1200Console *con, uint32_t pma) {
@@ -1319,12 +1352,16 @@ void console_hw_write(Xl1200Console *con, uint32_t pma, uint32_t value) {
     }
 
     if (pma == MERLIN_VIDEO_CTRL_PMA) {
+        uint32_t prev_ctrl = con->video_ctrl;
         uint32_t next_ctrl = value & VIDEO_CTRL_MASK;
-        if (((con->video_ctrl ^ next_ctrl) & VIDEO_CTRL_RENDER_MASK) != 0U) {
+        if (((prev_ctrl ^ next_ctrl) & VIDEO_CTRL_RENDER_MASK) != 0U) {
             con->vram_dirty = true;
         }
         con->video_ctrl = next_ctrl;
         con->speaker_bit = ((next_ctrl & VIDEO_CTRL_AUDIO_ENABLE) != 0U);
+        if (((prev_ctrl ^ next_ctrl) & (VIDEO_CTRL_AUDIO_ENABLE | VIDEO_CTRL_AUDIO_FREQ)) != 0U) {
+            console_notify_audio_change(con);
+        }
         return;
     }
 

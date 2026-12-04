@@ -12,6 +12,7 @@
 
 #include "emu_io.h"
 #include "emu_os.h"
+#include "ivory_audio.h"
 #include "ivory_core_api.h"
 #include "ivory_disasm.h"
 #include "ivory_fep_tools.h"
@@ -292,6 +293,8 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     cfg->univision_width = UNIVISION_DEFAULT_WIDTH;
     cfg->univision_height = UNIVISION_DEFAULT_HEIGHT;
     cfg->vme_ivpv = false;
+    cfg->audio_enabled = true;
+    cfg->audio_volume = XL1200_AUDIO_DEFAULT_VOLUME;
 }
 
 static bool parse_scsi_entry(s7_scheme *sc, EmuScriptCtx *ctx, EmuMachineConfig *cfg,
@@ -605,6 +608,14 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
             tmp.univision_height = (uint32_t)s7_integer(ph);
         } else if (kw_eq(sc, k, "vme-ivpv")) {
             tmp.vme_ivpv = s7_boolean(sc, v);
+        } else if (kw_eq(sc, k, "audio")) {
+            tmp.audio_enabled = s7_boolean(sc, v);
+        } else if (kw_eq(sc, k, "audio-volume")) {
+            if (!s7_is_integer(v) || s7_integer(v) < 0 || s7_integer(v) > 100) {
+                return s7_wrong_type_arg_error(sc, "define-machine :audio-volume", 0, v,
+                                               "integer 0..100");
+            }
+            tmp.audio_volume = (uint32_t)s7_integer(v);
         } else if (kw_eq(sc, k, "kernel")) {
             if (s7_is_string(v)) {
                 resolve_cfg_path(ctx->base_dir, s7_string(v), tmp.kernel_path, sizeof(tmp.kernel_path));
@@ -874,6 +885,10 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
         fprintf(fp, "  :univision-size '(%u %u)\n", (unsigned)uw, (unsigned)uh);
     }
     fprintf(fp, "  :vme-ivpv     %s\n", cfg->vme_ivpv ? "#t" : "#f");
+    fprintf(fp, "  :audio        %s\n", cfg->audio_enabled ? "#t" : "#f");
+    fprintf(fp, "  :audio-volume %u\n",
+            (unsigned)(cfg->audio_volume <= 100U ? cfg->audio_volume
+                                                 : XL1200_AUDIO_DEFAULT_VOLUME));
     fprintf(fp, "  :overscan     %s\n", cfg->overscan_trim ? ":trim" : ":full");
     fprintf(fp, "  :keymap       :%s\n", km_name);
     fprintf(fp, "  :mouse-mode   %s\n", cfg->mouse_capture ? ":capture" : ":relative");
@@ -2385,6 +2400,82 @@ static s7_pointer scm_emu_record_task_err(s7_scheme *sc, s7_pointer args) {
     return s7_unspecified(sc);
 }
 
+static Xl1200Audio *host_audio(const EmuScriptHost *h) {
+    return (h && h->dbg && h->dbg->audio_host) ? (Xl1200Audio *)h->dbg->audio_host : NULL;
+}
+
+static s7_pointer scm_emu_audio_muted_p(s7_scheme *sc, s7_pointer args) {
+    (void)args;
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    Xl1200Audio *audio = ctx ? host_audio(ctx->host) : NULL;
+    if (audio) {
+        return s7_make_boolean(sc, sdl_audio_is_muted(audio));
+    }
+    if (ctx && ctx->host && ctx->host->cfg) {
+        return s7_make_boolean(sc, !ctx->host->cfg->audio_enabled);
+    }
+    return s7_f(sc);
+}
+
+static s7_pointer scm_emu_audio_mute_set(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    bool muted = s7_boolean(sc, s7_car(args));
+    Xl1200Audio *audio = ctx ? host_audio(ctx->host) : NULL;
+    if (audio) {
+        sdl_audio_set_muted(audio, muted);
+    }
+    return s7_make_boolean(sc, muted);
+}
+
+static s7_pointer scm_emu_audio_volume(s7_scheme *sc, s7_pointer args) {
+    (void)args;
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    Xl1200Audio *audio = ctx ? host_audio(ctx->host) : NULL;
+    if (audio) {
+        return s7_make_integer(sc, (s7_int)sdl_audio_get_volume(audio));
+    }
+    if (ctx && ctx->host && ctx->host->cfg) {
+        uint32_t v = ctx->host->cfg->audio_volume;
+        return s7_make_integer(sc, (s7_int)(v <= 100U ? v : XL1200_AUDIO_DEFAULT_VOLUME));
+    }
+    return s7_make_integer(sc, (s7_int)XL1200_AUDIO_DEFAULT_VOLUME);
+}
+
+static s7_pointer scm_emu_audio_volume_set(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    s7_pointer p_vol = s7_car(args);
+    if (!s7_is_integer(p_vol) || s7_integer(p_vol) < 0 || s7_integer(p_vol) > 100) {
+        return s7_wrong_type_arg_error(sc, "emu/audio-volume!", 1, p_vol, "integer 0..100");
+    }
+    uint8_t vol = (uint8_t)s7_integer(p_vol);
+    if (ctx && ctx->host && ctx->host->cfg) {
+        ctx->host->cfg->audio_volume = (uint32_t)vol;
+    }
+    Xl1200Audio *audio = ctx ? host_audio(ctx->host) : NULL;
+    if (audio) {
+        sdl_audio_set_volume(audio, vol);
+    }
+    return s7_make_integer(sc, (s7_int)vol);
+}
+
+static s7_pointer scm_emu_audio_beep(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    uint32_t dur_ms = XL1200_AUDIO_TEST_BEEP_MS;
+    if (s7_is_pair(args)) {
+        s7_pointer p_ms = s7_car(args);
+        if (!s7_is_integer(p_ms) || s7_integer(p_ms) <= 0 || s7_integer(p_ms) > 5000) {
+            return s7_wrong_type_arg_error(sc, "emu/audio-beep", 1, p_ms, "integer 1..5000 ms");
+        }
+        dur_ms = (uint32_t)s7_integer(p_ms);
+    }
+    Xl1200Audio *audio = ctx ? host_audio(ctx->host) : NULL;
+    if (!audio) {
+        return s7_f(sc);
+    }
+    sdl_audio_test_beep(audio, dur_ms);
+    return s7_t(sc);
+}
+
 /* ========================================================================== *
  * Pure-Scheme Prelude (call/cc *emu-tasks*, Macros, Waits, Hooks, Actions)   *
  * ========================================================================== */
@@ -2766,6 +2857,16 @@ EmuScriptCtx *emu_script_create(EmuScriptHost *host, char *err_buf, size_t err_c
                        "(emu/rtc-shift-28y) return -28-year Y2K :rtc-offset (-883612800 s)");
     s7_define_function(sc, "emu/mouse", scm_emu_mouse, 2, 1, false,
                        "(emu/mouse dx dy [buttons]) inject relative mouse packet");
+    s7_define_function(sc, "emu/audio-muted?", scm_emu_audio_muted_p, 0, 0, false,
+                       "(emu/audio-muted?) return #t if console audio is muted");
+    s7_define_function(sc, "emu/audio-mute!", scm_emu_audio_mute_set, 1, 0, false,
+                       "(emu/audio-mute! bool) mute or unmute console audio");
+    s7_define_function(sc, "emu/audio-volume", scm_emu_audio_volume, 0, 0, false,
+                       "(emu/audio-volume) return host console audio volume (0..100)");
+    s7_define_function(sc, "emu/audio-volume!", scm_emu_audio_volume_set, 1, 0, false,
+                       "(emu/audio-volume! vol) set host console audio volume (0..100)");
+    s7_define_function(sc, "emu/audio-beep", scm_emu_audio_beep, 0, 1, false,
+                       "(emu/audio-beep [ms]) trigger a test console beep");
     s7_define_function(sc, "emu/%push-named-key", scm_emu_push_named_key, 3, 0, false,
                        "internal named key injector");
     s7_define_function(sc, "emu/%push-ascii", scm_emu_push_ascii, 1, 0, false,

@@ -85,6 +85,8 @@ typedef struct EmuMachineConfig {
     uint32_t             univision_width;   /* Univision raster width (default 1280)    */
     uint32_t             univision_height;  /* Univision raster height (default 1024)   */
     bool                 vme_ivpv;          /* Attach IVPV paravirtual idle-yield card  */
+    bool                 audio_enabled;     /* Console beeper audio enabled (default #t) */
+    uint32_t             audio_volume;      /* Host console audio volume 0..100 (def 60) */
 } EmuMachineConfig;
 
 typedef struct EmuScriptAction {

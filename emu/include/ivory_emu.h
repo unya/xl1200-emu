@@ -295,6 +295,10 @@ void        scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint
 #define XL1200_KBD_QUEUE_CAP 256U
 #define XL1200_RX_FIFO_CAP   512U
 
+#define XL1200_SLB_VOLUME_DEFAULT          15U   /* SLB 6-bit inverted attenuation (0/1=max, 63=mute) */
+#define XL1200_CONSOLE_AUDIO_FLAG_FREQ_HI  0x01U /* VIDEO_CTRL<4> high pitch (1320 Hz) */
+#define XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB 0x80U /* MerlinBoard.audio_cb is bound      */
+
 typedef struct Xl1200SerialCallbacks {
     void *ctx;
     void (*on_tx_byte)(void *ctx, uint8_t channel, uint8_t byte_val);
@@ -307,6 +311,17 @@ typedef struct Xl1200InputSink {
     void (*on_key)(void *ctx, Xl1200Console *con, uint16_t key_packet);
     void (*on_mouse)(void *ctx, Xl1200Console *con, int32_t dx, int32_t dy, uint8_t buttons);
 } Xl1200InputSink;
+
+typedef struct Xl1200AudioCallback {
+    void     *ctx;
+    void    (*on_audio_change)(void *ctx, uint64_t guest_us,
+                               bool enabled, bool freq_hi, uint8_t slb_vol);
+    uint64_t (*get_guest_us)(void *ctx);
+    uintptr_t board_cookie; /* Internal: guards against stale snapshot pointers */
+} Xl1200AudioCallback;
+
+_Static_assert(sizeof(Xl1200AudioCallback) == 32U,
+               "Xl1200AudioCallback must be exactly 32 bytes (4 uint64_t slots)");
 
 struct Xl1200Console {
     uint32_t width;
@@ -370,6 +385,9 @@ struct Xl1200Console {
     bool     status_bar_enabled;
     bool     cpu_halted;
     bool     cpu_paused;
+    uint8_t  audio_flags;          /* XL1200_CONSOLE_AUDIO_FLAG_* (alignment pad) */
+    uint8_t  audio_event_seq;      /* Wraps mod 256 on each audio transition (alignment pad) */
+    uint32_t audio_guest_us;       /* Fallback/last guest_us timestamp (alignment pad) */
     uint64_t last_scsi_activity;
     uint8_t  scsi_led_hold;
     uint8_t  kbd_mod_mask;         /* Held SLB Ctrl/Hyper/Meta modifier state (alignment pad) */
@@ -428,6 +446,9 @@ typedef struct Xl1200VideoRec {
     uint8_t  *v_buf;
     void     *worker;
     char      path[512];
+    void     *audio_host;          /* Optional Xl1200Audio * for synchronized .wav sidecar */
+    bool      record_audio;        /* True when .wav sidecar recording is enabled */
+    char      wav_path[512];       /* Companion .wav path derived from path */
 } Xl1200VideoRec;
 
 IvoryStatus sdl_console_open(Xl1200Console *con, const char *title);
@@ -749,11 +770,37 @@ struct MerlinBoard {
     struct VmeBus            *vme;              /* Heap-allocated Merlin-II VMEbus & VIC068 bridge */
     uint32_t                  pv_idle_yield_us; /* Inline hot-path IVPV idle yield hint */
     uint32_t                  _vme_pad;
-    uint64_t                  _reserved[1051];
+    Xl1200AudioCallback       audio_cb;         /* Host console audio transition hook (4 slots) */
+    uint64_t                  _reserved[1047];
 };
 
 _Static_assert(sizeof(MerlinBoard) == 278528U && (sizeof(MerlinBoard) % 4096U) == 0U,
                "MerlinBoard must be page-aligned multiple of 4096 bytes");
+
+/* Register or clear the host audio transition callback without bumping Core ABI v5. */
+static inline void merlin_set_audio_callback(MerlinBoard *board,
+                                             const Xl1200AudioCallback *cb) {
+    if (board == NULL) {
+        return;
+    }
+    if (cb != NULL && cb->on_audio_change != NULL) {
+        board->audio_cb = *cb;
+        board->audio_cb.board_cookie = (uintptr_t)board ^ (uintptr_t)cb->on_audio_change;
+        board->console.audio_flags |= XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB;
+    } else {
+        board->audio_cb.ctx = NULL;
+        board->audio_cb.on_audio_change = NULL;
+        board->audio_cb.get_guest_us = NULL;
+        board->audio_cb.board_cookie = 0U;
+        board->console.audio_flags &= (uint8_t)~XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB;
+    }
+}
+
+static inline void console_hw_set_audio_guest_us(Xl1200Console *con, uint32_t guest_us) {
+    if (con != NULL) {
+        con->audio_guest_us = guest_us;
+    }
+}
 
 typedef struct MerlinIdentityConfig {
     uint32_t main_serial;        /* #o777400040 & #o777400060 bytes 0..3 LE (si:machine-model) */
@@ -1369,6 +1416,7 @@ typedef struct DebugCtlServer {
     uint32_t              boot_entry_vma;
     Xl1200VideoRec        video_rec;
     void                 *serial_host; /* Xl1200SerialHost * (shell-owned) */
+    void                 *audio_host;  /* Xl1200Audio * (shell-owned) */
     char                  scsi_base_paths[WD33C93_MAX_TARGETS][512];
     char                  scsi_overlay_paths[WD33C93_MAX_TARGETS][512];
 } DebugCtlServer;
