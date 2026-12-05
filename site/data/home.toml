@@ -43,6 +43,10 @@ bootCommands = """
 ./emu/build/ivory-xl1200 --rom prom/build/custom-rom.dump \\
   --disk-overlay disks/genera83.raw --cdrom genera-8-3.iso --autostart
 
+# Boot with FrameThrower color console as primary head + IVPV paravirtualization:
+./emu/build/ivory-xl1200 --rom prom/build/custom-rom.dump --disk-overlay disks/genera83.raw \\
+  --color framethrower --color-primary --vme-ivpv --pv-host-dir ./host-share --autostart
+
 # Optional — boot original Symbolics Boot PROM dumps if you have them:
 ./emu/build/ivory-xl1200 --rom 115988-e.bin --rom-hi 115989-e.bin --autostart
 ./emu/build/ivory-xl1200 --rom rom.dump --autostart"""
@@ -51,15 +55,19 @@ nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SD
 
 [[hardwareBullets]]
 label = "Motherboard & I/O"
-body = "Merlin-II C-Bus/B-Bus, 82C54 PIT timers, Mostek MK48T02 2 KiB NVRAM/TOD clock, WD33C93A SCSI-2 (1,280-byte disks, ISO-9660 CD-ROM, SIMH `.tap` tape, sparse `.ovl` overlays), Intel 82586 Ethernet (`libslirp` NAT and Linux TAP/veth), Signetics SCN68562 DUSCC dual serial + Intel 8237A DMAC, and 1152×896 monochrome VRAM."
+body = "Merlin-II C-Bus/B-Bus, sparse expansion RAM up to 776 MW, Cypress VIC068 VMEbus bridge, 82C54 PIT timers, Mostek MK48T02 2 KiB NVRAM/TOD clock, WD33C93A SCSI-2 (1,280-byte disks, ISO-9660 & `.CUE`/`.BIN` CD-ROM, SIMH `.tap` tape, sparse `.ovl` overlays), Intel 82586 Ethernet (`libslirp` NAT and Linux TAP/L2 bridge verified with IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`), Signetics SCN68562 DUSCC dual serial + Intel 8237A DMAC, and 1152×896 monochrome VRAM + authentic XL1200 console beeper."
+
+[[hardwareBullets]]
+label = "VME Color & Paravirtualization"
+body = "**Univision UDC-3400** (3× Bt458 RAMDACs + Intel 82786 GP/DP), **Symbolics FrameThrower** (Photon Rev 2 512 MiB segments, `--color-primary` 1bpp CCU console, 8 MiB VRAM + BIT 8/16/32bpp scanout, 5-opcode ASQ sync, `*MAIN-QUEUE*` HLE), and **`IVPV` + `IVFB`** paravirtualization (idle yield, uncaptured multi-head mouse + IRQ4, bidirectional VMA-page RPC + `--pv-rpc-socket` sidecar proxy, path-jailed `HOST:` DMA filesystem, clipboard/time, and 1–4 head linear color) paired with `lisp/xl1200-emu/`."
 
 [[hardwareBullets]]
 label = "Workbench UI"
-body = "28 px top menu bar, embedded 15 px / 18 px antialiased Inter font, 6 floating windows (`Machine Setup`, `Disk & Image Tools`, `Network & Serial`, `Debug & Snapshots`, `Video Recording`, `s7 Lisp REPL`), single-button `Bug Dump` (`.zip` diagnostic bundle), and 9 switchable host keyboard maps."
+body = "28 px top menu bar, embedded 15 px / 18 px antialiased Inter font, 6 floating windows (`Machine Setup`, `Disk & Image Tools`, `Network & Serial`, `Debug & Snapshots`, `Video Recording`, `s7 Lisp REPL`), multi-head SDL3 & `--color-primary` CCU support, single-button `Bug Dump` (`.zip` diagnostic bundle incl. `color-screen.ppm`), and 9 switchable host keyboard maps."
 
 [[hardwareBullets]]
-label = "Scripting & Time-Travel"
-body = "Embedded `s7` Scheme `(define-machine ...)` profiles, cooperative `call/cc` automation, COW checkpoints, sparse `.snap` saves, and live `AF_UNIX` / Win32 Named Pipe / TCP control."
+label = "Scripting, Auto-Install & Tooling"
+body = "Embedded `s7` Scheme `(define-machine ...)` profiles, cooperative `call/cc` automation, 1.2G complete patched + all-layered-products Genera 8.3 image builder (`scripts/build-complete-genera-image.sh`), COW checkpoints, sparse `.snap` v2 saves, live `AF_UNIX` / Win32 Named Pipe / TCP control, and `tools/ivasm/` (Ivory assembler/disassembler + 56-bit FrameThrower Weitek `XL-8136`/`XL-8137` ASQ disassembler `disasm-asq`)."
 
 [[screenshots]]
 src = "assets/screenshots/workbench-setup.png"

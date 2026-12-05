@@ -4,7 +4,7 @@
 
 The **Symbolics XL1200** is a standalone Lisp workstation built around the **Symbolics Ivory** processor — a 40-bit tagged-architecture VLSI CPU paired with the **Merlin-II** motherboard and I/O subsystem. This repository implements a from-scratch C11 hardware-level emulator (`emu/`) capable of running unmodified Symbolics firmware starting from the physical Front End Processor (FEP) Boot PROM (`IFEP promJ`) through full **Genera 8.3** interactive execution.
 
-The emulator models the Ivory Rev 4/4A CPU and Weitek W3x64 FPA, 256-word physical paging (Page Hash Table + map cache + coherent decoded-page cache), the Merlin-II bus and interrupt controller, WD33C93A SCSI, Intel 82586 Ethernet, SCN68562 DUSCC dual-channel serial + Intel 8237A DMAC, Mostek MK48T02 NVRAM/TOD clock, Intel 82C54 PIT timers, and the 1152×896 monochrome console.
+The emulator models the Ivory Rev 4/4A CPU and Weitek W3x64 FPA, 256-word physical paging (Page Hash Table + map cache + coherent decoded-page cache), sparse Merlin-II expansion RAM (up to 776 MW), the Merlin-II bus, Cypress VIC068 VMEbus bridge, and interrupt controller, WD33C93A SCSI, Intel 82586 Ethernet, SCN68562 DUSCC dual-channel serial + Intel 8237A DMAC, Mostek MK48T02 NVRAM/TOD clock, Intel 82C54 PIT timers, the 1152×896 monochrome console + authentic console beeper, VME color graphics (**Univision UDC-3400** and **Symbolics FrameThrower** Photon + `--color-primary` CCU console), and optional Genera paravirtualization (**`IVPV`** + **`IVFB`**).
 
 ---
 
@@ -64,7 +64,7 @@ Peripherals are addressed via `DTP-PHYSICAL-ADDRESS`; Zone 31 (`0xF8000000`–`0
 - **[Vol. 4: Merlin-II Core & VMEbus](hardware-reference/04-merlin-ii-core-and-vmebus.md)** — Motherboard registers, 82C54 PIT, MK48T02 NVRAM/TOD, LEDs/Cache/IRQ, IO0 SRAM, and VIC068 VMEbus.
 - **[Vol. 5: XL1200 Workstation Peripherals](hardware-reference/05-xl1200-workstation-peripherals.md)** — WD33C93A SCSI, Intel 82586 Ethernet, SCN68562 DUSCC + 8237A DMAC, SLB keyboard/mouse, and 1152×896 monochrome video.
 - **[Vol. 6: UX1200S Embedded Life Support](hardware-reference/06-ux1200s-embedded-life-support.md)** — Historical coprocessor shared-memory channel protocol (`embCommunicationArea`).
-- **[Vol. 7: VME Color Graphics & FrameThrower](hardware-reference/07-vme-color-graphics.md)** — Univision UDC-3400 (Bt458 RAMDACs + Intel 82786 GP/DP) and Symbolics FrameThrower (Photon + AVP/ASQ) hardware specification.
+- **[Vol. 7: VME Color Graphics & FrameThrower](hardware-reference/07-vme-color-graphics.md)** — Univision UDC-3400 (Bt458 RAMDACs + Intel 82786 GP/DP) and Symbolics FrameThrower (Photon `PCBA 170857` Weitek `XL-8136`/`XL-8137` BOM + decoded 56-bit ASQ ISA) hardware specification.
 - **[`docs/hardware-reference/ivory_hw.h`](hardware-reference/ivory_hw.h)**: Synchronized C11 hardware register, opcode, trap, and microstate header.
 
 ### 3. Guides & Topic Deep-Dives
