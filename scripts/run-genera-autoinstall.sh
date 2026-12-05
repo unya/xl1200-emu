@@ -47,6 +47,8 @@ TIMEZONE="UTC"
 WORLD_NAME=""
 FORCE_CREATE=0
 USE_SERIAL=1
+RECORD_Y4M=""
+RECORD_FPS="10"
 
 usage() {
     cat <<EOF
@@ -92,6 +94,9 @@ Node & Network Identity:
   --peer-dna <area.node> Optional peer DECnet Phase IV address (e.g. 1.11)
   --tz <name>            Local timezone (default: ${TIMEZONE})
   --world-name <file>    Override saved incremental world filename on FEP7:
+  --record-y4m <path>    Record YUV4MPEG2 (.y4m) video during installation
+                         (for --phase all, writes <base>-base.y4m & <base>-personalize.y4m)
+  --record-fps <N>       Video recording FPS 1..60 (default: ${RECORD_FPS})
   --no-serial            Disable DUSCC Ch.B script serial telemetry
   -h, --help             Show this help message
 
@@ -143,6 +148,8 @@ while [[ $# -gt 0 ]]; do
         --peer-dna)     need_arg "$@"; PEER_DNA="$2"; shift 2 ;;
         --tz)           need_arg "$@"; TIMEZONE="$2"; shift 2 ;;
         --world-name)   need_arg "$@"; WORLD_NAME="$2"; shift 2 ;;
+        --record-y4m)   need_arg "$@"; RECORD_Y4M="$2"; shift 2 ;;
+        --record-fps)   need_arg "$@"; RECORD_FPS="$2"; shift 2 ;;
         --force)        FORCE_CREATE=1; shift ;;
         --no-serial)    USE_SERIAL=0; shift ;;
         -h|--help)      usage; exit 0 ;;
@@ -202,6 +209,7 @@ esac
 run_phase() {
     local subphase="$1"
     local y2k_shift="$2"
+    local y4m_path="${3:-}"
     local emu_args=(
         --headless
         --no-audio
@@ -217,6 +225,10 @@ run_phase() {
     fi
     if (( y2k_shift == 1 )); then
         emu_args+=(--rtc-y2k-shift)
+    fi
+    if [[ -n "${y4m_path}" ]]; then
+        mkdir -p "$(dirname "${y4m_path}")"
+        emu_args+=(--record-y4m "${y4m_path}" --record-fps "${RECORD_FPS}")
     fi
 
     XL_PHASE="${subphase}" \
@@ -249,15 +261,22 @@ run_phase() {
 
 case "${PHASE}" in
     restore|lmfs-patches|base)
-        run_phase "${PHASE}" 1
+        run_phase "${PHASE}" 1 "${RECORD_Y4M}"
         ;;
     personalize|verify)
-        run_phase "${PHASE}" 0
+        run_phase "${PHASE}" 0 "${RECORD_Y4M}"
         ;;
     all)
-        run_phase "base" 1
+        base_y4m=""
+        pers_y4m=""
+        if [[ -n "${RECORD_Y4M}" ]]; then
+            stem="${RECORD_Y4M%.y4m}"
+            base_y4m="${stem}-base.y4m"
+            pers_y4m="${stem}-personalize.y4m"
+        fi
+        run_phase "base" 1 "${base_y4m}"
         FORCE_CREATE=0
-        run_phase "personalize" 0
+        run_phase "personalize" 0 "${pers_y4m}"
         ;;
     *)
         echo "error: unknown --phase '${PHASE}' (expected: all|restore|lmfs-patches|base|personalize|verify)" >&2
