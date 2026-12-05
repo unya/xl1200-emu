@@ -305,7 +305,12 @@ static uint32_t fpa_pack_f32(uint32_t sign, int32_t biased_exp, uint32_t sig,
                    (((uint32_t)biased_exp & 0xFFU) << 23) |
                    (frac24 & UINT32_C(0x007FFFFF));
         }
-        /* Rounded up to minimum normal (biased_exp == 1) */
+        /*
+         * Rounded up to minimum normal (biased_exp == 1): per Weitek after-rounding
+         * tininess (WTL3167 p. 43) and Genera SINGLE-FLOAT-UNWRAP (which expects
+         * signed-wrapped exponent <= 0 on UNRM), this is a normalized inexact
+         * result (FPA_FLAG_INX only, no FPA_FLAG_UNF).
+         */
         if (inexact) {
             *op_flags |= FPA_FLAG_INX;
         }
@@ -412,7 +417,12 @@ static uint32_t fpa_f32_add_sub(uint32_t a, uint32_t b, bool is_sub,
     a = fpa_flush_dnrm_f32(a, op_flags);
     b = fpa_flush_dnrm_f32(b, op_flags);
     if (is_f32_nan(a) || is_f32_nan(b)) {
-        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        /*
+         * WTL3164 separates SR3.NAN (bit 7) from SR3.INV (bit 6): NaN operands
+         * propagate quietly with FPA_FLAG_NAN only (no FPA_FLAG_INV) when
+         * SR2.NAN == 0, matching Genera float.lisp:1711-1736 & 2488-2504.
+         */
+        *op_flags |= FPA_FLAG_NAN;
         *unit_stat = FPA_STAT_NORM_EXACT_32;
         return FPA_DEFAULT_NAN_32;
     }
@@ -495,7 +505,12 @@ static uint32_t fpa_f32_mul(uint32_t a, uint32_t b, uint32_t rm, bool unf_trap_e
     a = fpa_flush_dnrm_f32(a, op_flags);
     b = fpa_flush_dnrm_f32(b, op_flags);
     if (is_f32_nan(a) || is_f32_nan(b)) {
-        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        /*
+         * WTL3164 separates SR3.NAN (bit 7) from SR3.INV (bit 6): NaN operands
+         * propagate quietly with FPA_FLAG_NAN only (no FPA_FLAG_INV) when
+         * SR2.NAN == 0, matching Genera float.lisp:1711-1736 & 2488-2504.
+         */
+        *op_flags |= FPA_FLAG_NAN;
         *unit_stat = FPA_STAT_NORM_EXACT_32;
         return FPA_DEFAULT_NAN_32;
     }
@@ -540,7 +555,12 @@ static uint32_t fpa_f32_div(uint32_t a, uint32_t b, uint32_t rm, bool unf_trap_e
     a = fpa_flush_dnrm_f32(a, op_flags);
     b = fpa_flush_dnrm_f32(b, op_flags);
     if (is_f32_nan(a) || is_f32_nan(b)) {
-        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        /*
+         * WTL3164 separates SR3.NAN (bit 7) from SR3.INV (bit 6): NaN operands
+         * propagate quietly with FPA_FLAG_NAN only (no FPA_FLAG_INV) when
+         * SR2.NAN == 0, matching Genera float.lisp:1711-1736 & 2488-2504.
+         */
+        *op_flags |= FPA_FLAG_NAN;
         *unit_stat = FPA_STAT_NORM_EXACT_32;
         return FPA_DEFAULT_NAN_32;
     }
@@ -591,7 +611,7 @@ static uint32_t fpa_f32_div(uint32_t a, uint32_t b, uint32_t rm, bool unf_trap_e
 static uint32_t fpa_f32_sqrt(uint32_t b, uint32_t rm, uint8_t *op_flags, uint8_t *unit_stat) {
     b = fpa_flush_dnrm_f32(b, op_flags);
     if (is_f32_nan(b)) {
-        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *op_flags |= FPA_FLAG_NAN;
         *unit_stat = FPA_STAT_NORM_EXACT_32;
         return FPA_DEFAULT_NAN_32;
     }
@@ -665,7 +685,7 @@ static uint64_t fpa_f64_add_sub(uint64_t a, uint64_t b, bool is_sub,
     a = fpa_flush_dnrm_f64(a, op_flags);
     b = fpa_flush_dnrm_f64(b, op_flags);
     if (is_f64_nan(a) || is_f64_nan(b)) {
-        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *op_flags |= FPA_FLAG_NAN;
         *unit_stat = FPA_STAT_NORM_EXACT_64;
         return FPA_DEFAULT_NAN_64;
     }
@@ -748,7 +768,7 @@ static uint64_t fpa_f64_mul(uint64_t a, uint64_t b, uint32_t rm, bool unf_trap_e
     a = fpa_flush_dnrm_f64(a, op_flags);
     b = fpa_flush_dnrm_f64(b, op_flags);
     if (is_f64_nan(a) || is_f64_nan(b)) {
-        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *op_flags |= FPA_FLAG_NAN;
         *unit_stat = FPA_STAT_NORM_EXACT_64;
         return FPA_DEFAULT_NAN_64;
     }
@@ -794,7 +814,7 @@ static uint64_t fpa_f64_div(uint64_t a, uint64_t b, uint32_t rm, bool unf_trap_e
     a = fpa_flush_dnrm_f64(a, op_flags);
     b = fpa_flush_dnrm_f64(b, op_flags);
     if (is_f64_nan(a) || is_f64_nan(b)) {
-        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *op_flags |= FPA_FLAG_NAN;
         *unit_stat = FPA_STAT_NORM_EXACT_64;
         return FPA_DEFAULT_NAN_64;
     }
@@ -853,7 +873,7 @@ static uint64_t fpa_f64_div(uint64_t a, uint64_t b, uint32_t rm, bool unf_trap_e
 static uint64_t fpa_f64_sqrt(uint64_t b, uint32_t rm, uint8_t *op_flags, uint8_t *unit_stat) {
     b = fpa_flush_dnrm_f64(b, op_flags);
     if (is_f64_nan(b)) {
-        *op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+        *op_flags |= FPA_FLAG_NAN;
         *unit_stat = FPA_STAT_NORM_EXACT_64;
         return FPA_DEFAULT_NAN_64;
     }
@@ -1326,7 +1346,7 @@ static void fpa_exec_op(IvoryFpaState *fpa, uint32_t opcode) {
         uint32_t sign = (uint32_t)(bu >> 63);
         uint32_t ru = 0U;
         if (is_f64_nan(bu)) {
-            op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+            op_flags |= FPA_FLAG_NAN;
             unit_stat = FPA_STAT_NORM_EXACT_32;
             ru = FPA_DEFAULT_NAN_32;
         } else if (is_f64_inf(bu)) {
@@ -1354,7 +1374,7 @@ static void fpa_exec_op(IvoryFpaState *fpa, uint32_t opcode) {
         uint32_t sign = bu >> 31;
         uint64_t ru = 0ULL;
         if (is_f32_nan(bu)) {
-            op_flags |= (uint8_t)(FPA_FLAG_NAN | FPA_FLAG_INV);
+            op_flags |= FPA_FLAG_NAN;
             ru = FPA_DEFAULT_NAN_64;
         } else if (is_f32_inf(bu)) {
             ru = ((uint64_t)sign << 63) | UINT64_C(0x7FF0000000000000);

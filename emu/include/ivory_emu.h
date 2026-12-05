@@ -1364,6 +1364,23 @@ IvoryStatus ivory_isa_exec_call(IvoryCpu *cpu, IvoryHalfwordInstr instr);
 IvoryStatus ivory_isa_exec_fullword_call(IvoryCpu *cpu, IvoryWord call_word);
 IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr);
 
+/* Internal core ALU engine (defined in isa_arith.c, shared with isa_sys.c) */
+typedef struct IvoryAluResult {
+    uint32_t res;
+    uint32_t new_extension_reg;
+    bool     signed_overflow;
+    bool     carry_out;
+    bool     op2_invert;
+    bool     is_adder;
+    bool     update_extension_reg;
+} IvoryAluResult;
+
+void ivory_alu_eval_op(const IvoryCpu *cpu, IvoryWord op1, IvoryWord op2,
+                       IvoryAluResult *out);
+bool ivory_alu_eval_condition(const IvoryCpu *cpu, IvoryWord op1, IvoryWord op2,
+                              const IvoryAluResult *ar);
+void ivory_alu_commit_side_effects(IvoryCpu *cpu, const IvoryAluResult *ar);
+
 /* ========================================================================== *
  * 10. LIVE DEBUG & PUPPET CONTROL SERVER (debug_ctl.c)                       *
  * ========================================================================== */

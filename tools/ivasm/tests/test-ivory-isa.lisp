@@ -295,3 +295,33 @@
           (dotimes (i (length words))
             (assert-equal (aref words i) (aref rebuilt i)
                           (format nil "annotated round-trip word ~D" i))))))))
+
+(deftest test-immediate-signedness-sync
+  ;; Verify all 10 synced opcodes match Ivory hardware bit-6 immediate signedness:
+  ;; 7 unsigned (0..255) and 3 signed (-128..127).
+  (dolist (pair '((push . #o100)
+                  (push-address-sp-relative . #o102)
+                  (unary-minus . #o114)
+                  (add . #o300)
+                  (sub . #o301)
+                  (32-bit-plus . #o302)
+                  (32-bit-difference . #o303)))
+    (let* ((sym (car pair))
+           (op  (cdr pair))
+           (hw  (encode-halfword (list sym '(imm 200)) #xF8001000 nil))
+           (exp (logior (ash op 10) #x300 200))
+           (txt (format-halfword-canonical #xF8001000 nil hw)))
+      (assert-equal exp hw (format nil "~A (imm 200) encoding" sym))
+      (assert-equal (format nil "(~(~A~) (imm 200))" sym) txt
+                    (format nil "~A (imm 200) format" sym))))
+  (dolist (pair '((rot . #o220)
+                  (lsh . #o221)
+                  (lshc-bignum-step . #o223)))
+    (let* ((sym (car pair))
+           (op  (cdr pair))
+           (hw  (encode-halfword (list sym '(imm -1)) #xF8001000 nil))
+           (exp (logior (ash op 10) #x300 #xFF))
+           (txt (format-halfword-canonical #xF8001000 nil hw)))
+      (assert-equal exp hw (format nil "~A (imm -1) encoding" sym))
+      (assert-equal (format nil "(~(~A~) (imm -1))" sym) txt
+                    (format nil "~A (imm -1) format" sym)))))

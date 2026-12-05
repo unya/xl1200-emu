@@ -179,6 +179,28 @@ static IvoryStatus branch_to_offset(IvoryCpu *cpu, int32_t offset) {
     return IVORY_OK;
 }
 
+static void advance_pc_sequential(IvoryCpu *cpu) {
+    uint32_t vma = (uint32_t)cpu->pc.q.pointer;
+    bool is_odd = (cpu->pc.q.data_type == DTP_ODD_PC);
+    uint64_t hw_pc = ((uint64_t)vma << 1) | (is_odd ? 1ULL : 0ULL);
+    uint64_t next_hw_pc;
+    switch ((IvoryInstructionSequenceCode)cpu->current_instruction.q.cdr_code) {
+    case IVORY_SEQ_PC_MINUS_1:
+        next_hw_pc = hw_pc - 1ULL;
+        break;
+    case IVORY_SEQ_PC_EVEN_2_ODD_3:
+        next_hw_pc = hw_pc + (is_odd ? 3ULL : 2ULL);
+        break;
+    case IVORY_SEQ_PC_PLUS_1:
+    default:
+        next_hw_pc = hw_pc + 1ULL;
+        break;
+    }
+    cpu->pc = ivory_make_word(IVORY_CDR_NEXT,
+                              (next_hw_pc & 1ULL) ? DTP_ODD_PC : DTP_EVEN_PC,
+                              (uint32_t)(next_hw_pc >> 1));
+}
+
 IvoryStatus ivory_cpu_resolve_address(IvoryCpu *cpu, IvoryHalfwordInstr instr, uint32_t *out_vma) {
     if (ISA_UNLIKELY(cpu == NULL || out_vma == NULL)) {
         return IVORY_ERR_INVALID_ARG;
@@ -641,8 +663,8 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (st != IVORY_OK) {
             return st;
         }
-        int32_t diff = (int32_t)p1.q.pointer - (int32_t)p2.q.pointer;
-        return ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, (uint32_t)diff));
+        uint32_t diff = (uint32_t)p1.q.pointer - (uint32_t)p2.q.pointer;
+        return ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, diff));
     }
 
     case OP_POINTER_INCREMENT: {
@@ -813,6 +835,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             if (next_val > 0) {
                 return branch_to_offset(cpu, sign_extend_10(instr.immed10_op.immed10));
             }
+            advance_pc_sequential(cpu);
             return IVORY_OK;
         }
         if (ISA_UNLIKELY(!is_numeric_dtp((uint32_t)tos.q.data_type))) {
@@ -847,6 +870,7 @@ IvoryStatus ivory_isa_exec_stack(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             if (take) {
                 return branch_to_offset(cpu, sign_extend_10(instr.immed10_op.immed10));
             }
+            advance_pc_sequential(cpu);
             return IVORY_OK;
         }
         if (ISA_UNLIKELY(!is_numeric_dtp((uint32_t)nos.q.data_type) ||

@@ -843,9 +843,31 @@ IvoryStatus ivory_cpu_take_trap_args(IvoryCpu *cpu, IvoryTrapVector trap,
 
     /* Set return address for return-kludge and transfer PC to trap handler */
     if (post_trap) {
-        bool is_fw = !ivory_is_packed_instruction(cpu->current_instruction);
-        ivory_cpu_advance_pc_sequential(cpu, (IvoryCdrCode)cpu->current_instruction.q.cdr_code, is_fw);
-        cpu->continuation = cpu->pc;
+        if (trap == (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_LOOP_DECREMENT_TOS) ||
+            trap == (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_LOOP_INCREMENT_TOS_LESS_THAN)) {
+            /*
+             * Per I-Machine Spec pp. 167-168 and genera-original/sys.sct/i-sys/float.lisp:3184-3207,
+             * loop instruction exception traps set CONTINUATION to the loop branch target
+             * (PC + sign_extend_10(immed10)), not the sequential successor PC.
+             */
+            uint32_t hw_raw = (fault_pc.q.data_type == DTP_ODD_PC)
+                                  ? (uint32_t)cpu->current_instruction.packed_instr.odd_instr
+                                  : (uint32_t)cpu->current_instruction.packed_instr.even_instr;
+            uint32_t imm10 = hw_raw & UINT32_C(0x3FF);
+            int32_t offset = (imm10 & UINT32_C(0x200))
+                                 ? (int32_t)(imm10 | UINT32_C(0xFFFFFC00))
+                                 : (int32_t)imm10;
+            uint64_t cur_hw = ((uint64_t)fault_pc.q.pointer << 1) |
+                              ((fault_pc.q.data_type == DTP_ODD_PC) ? 1ULL : 0ULL);
+            uint64_t tgt_hw = (uint64_t)((int64_t)cur_hw + (int64_t)offset);
+            cpu->continuation = ivory_make_word(IVORY_CDR_NEXT,
+                                                (tgt_hw & 1ULL) ? DTP_ODD_PC : DTP_EVEN_PC,
+                                                (uint32_t)(tgt_hw >> 1));
+        } else {
+            bool is_fw = !ivory_is_packed_instruction(cpu->current_instruction);
+            ivory_cpu_advance_pc_sequential(cpu, (IvoryCdrCode)cpu->current_instruction.q.cdr_code, is_fw);
+            cpu->continuation = cpu->pc;
+        }
     } else {
         cpu->continuation = fault_pc;
     }
@@ -1163,17 +1185,19 @@ static const uint8_t k_opcode_router[256] = {
 };
 
 static const uint8_t k_always_sets_pc[256] = {
-    [OP_JUMP]                    = 1U,
-    [OP_BRANCH]                  = 1U,
-    [OP_FINISH_CALL_N]           = 1U,
-    [OP_FINISH_CALL_N_APPLY]     = 1U,
-    [OP_FINISH_CALL_TOS]         = 1U,
-    [OP_FINISH_CALL_TOS_APPLY]   = 1U,
-    [OP_ENTRY_REST_ACCEPTED]     = 1U,
-    [OP_ENTRY_REST_NOT_ACCEPTED] = 1U,
-    [OP_RETURN_SINGLE]           = 1U,
-    [OP_RETURN_MULTIPLE]         = 1U,
-    [OP_RETURN_KLUDGE]           = 1U,
+    [OP_JUMP]                         = 1U,
+    [OP_BRANCH]                       = 1U,
+    [OP_LOOP_DECREMENT_TOS]           = 1U,
+    [OP_LOOP_INCREMENT_TOS_LESS_THAN] = 1U,
+    [OP_FINISH_CALL_N]                = 1U,
+    [OP_FINISH_CALL_N_APPLY]          = 1U,
+    [OP_FINISH_CALL_TOS]              = 1U,
+    [OP_FINISH_CALL_TOS_APPLY]        = 1U,
+    [OP_ENTRY_REST_ACCEPTED]          = 1U,
+    [OP_ENTRY_REST_NOT_ACCEPTED]      = 1U,
+    [OP_RETURN_SINGLE]                = 1U,
+    [OP_RETURN_MULTIPLE]              = 1U,
+    [OP_RETURN_KLUDGE]                = 1U,
 };
 
 static inline IvoryStatus cpu_dispatch_packed_opcode(IvoryCpu *cpu, IvoryHalfwordInstr hw, uint8_t op) {

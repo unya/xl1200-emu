@@ -741,14 +741,27 @@ static void test_branches_and_loops(void) {
     CHECK(cpu.sp.q.pointer == sp0);
 
     cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0x00010000U);
+    cpu.current_instruction.raw = 0U;
     CHECK(ivory_isa_exec_stack(&cpu, make_immed10_instr(OP_LOOP_DECREMENT_TOS, -4)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0));
-    CHECK(cpu.pc.q.pointer == 0x00010000U && cpu.pc.q.data_type == DTP_EVEN_PC);
+    CHECK(cpu.pc.q.pointer == 0x00010000U && cpu.pc.q.data_type == DTP_ODD_PC);
     CHECK(cpu.sp.q.pointer == sp0); /* NOT popped */
+
+    /* LOOP-DECREMENT-TOS offset 0 self-loop: stays at old_pc while > 0, then advances */
+    cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0x00010000U);
+    cpu.current_instruction.raw = 0U;
+    ivory_cpu_push(&cpu, TEST_FIX(2));
+    CHECK(ivory_isa_exec_stack(&cpu, make_immed10_instr(OP_LOOP_DECREMENT_TOS, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(1));
+    CHECK(cpu.pc.q.pointer == 0x00010000U && cpu.pc.q.data_type == DTP_EVEN_PC);
+    CHECK(ivory_isa_exec_stack(&cpu, make_immed10_instr(OP_LOOP_DECREMENT_TOS, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0));
+    CHECK(cpu.pc.q.pointer == 0x00010000U && cpu.pc.q.data_type == DTP_ODD_PC);
 
     /* LOOP-INCREMENT-TOS-LESS-THAN: limit NOS, counter TOS; NEVER pops on exit */
     cpu_init_test(&cpu);
     cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0x00010000U);
+    cpu.current_instruction.raw = 0U;
     ivory_cpu_push(&cpu, TEST_FIX(2)); /* limit */
     ivory_cpu_push(&cpu, TEST_FIX(1)); /* counter */
     sp0 = cpu.sp.q.pointer;
@@ -761,7 +774,21 @@ static void test_branches_and_loops(void) {
     CHECK(ivory_isa_exec_stack(&cpu,
                                make_immed10_instr(OP_LOOP_INCREMENT_TOS_LESS_THAN, -2)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(3));
-    CHECK(cpu.pc.q.pointer == 0x00010000U && cpu.sp.q.pointer == sp0); /* NOT popped */
+    CHECK(cpu.pc.q.pointer == 0x00010000U && cpu.pc.q.data_type == DTP_ODD_PC);
+    CHECK(cpu.sp.q.pointer == sp0); /* NOT popped */
+
+    /* LOOP-INCREMENT-TOS-LESS-THAN offset 0 self-loop */
+    cpu.pc = ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, 0x00010000U);
+    ivory_cpu_push(&cpu, TEST_FIX(2));
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    CHECK(ivory_isa_exec_stack(&cpu,
+                               make_immed10_instr(OP_LOOP_INCREMENT_TOS_LESS_THAN, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(2));
+    CHECK(cpu.pc.q.pointer == 0x00010000U && cpu.pc.q.data_type == DTP_EVEN_PC);
+    CHECK(ivory_isa_exec_stack(&cpu,
+                               make_immed10_instr(OP_LOOP_INCREMENT_TOS_LESS_THAN, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(3));
+    CHECK(cpu.pc.q.pointer == 0x00010000U && cpu.pc.q.data_type == DTP_ODD_PC);
 
     /* Zone 31 (bit 31 set) branch & loop regression: 0xF8003F36 + 12 halfwords -> 0xF8003F3C */
     cpu_init_test(&cpu);
@@ -1040,7 +1067,7 @@ static void test_arith_alu_byte_and_bignum(void) {
     cpu_init_test(&cpu);
     cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 5 /* BOOLE-1 */, 0, 026 /* OP1-OLDSPACEP */, 0, 1 /* out_cond */, 0, 0);
     cpu.ephemeral_oldspace = 0U;
-    cpu.zone_oldspace = UINT32_MAX;
+    cpu.zone_oldspace = UINT32_MAX & ~1U; /* zone 0 bit cleared so ephemeral_oldspace controls zone 0 */
 
     /* Non-pointer in zone 0 -> NIL */
     ivory_cpu_push(&cpu, TEST_FIX(0));
@@ -1072,6 +1099,15 @@ static void test_arith_alu_byte_and_bignum(void) {
     CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
 
+    /* zone_oldspace<0> == 1 condemns ALL of zone 0 regardless of ephemeral_oldspace (mem.c:99-106) */
+    cpu.zone_oldspace = 1U;
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, eph_l3_h0));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, eph_l3_h1));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
+
     /* OP1-EPHEMERALP (011): non-pointer DTP_SMALL_RATIO & DTP_GC_FORWARD -> NIL; DTP_LIST in zone 0 -> T */
     cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 5, 0, 011 /* OP1-EPHEMERALP */, 0, 1, 0, 0);
     ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_SMALL_RATIO, 0x00000100U));
@@ -1090,22 +1126,189 @@ static void test_arith_alu_byte_and_bignum(void) {
     CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
 
-    /* ALU Byte DPB loads cpu->extension_reg rotate latch; ALU Byte LDB reads it back */
+    /* ALU Byte DPB loads cpu->extension_reg rotate latch; ALU Byte LDB reads it back.
+     * Wrapping (BYTE (+ s 1) r) mask: r=4, s=3 -> mask = rotl(0xF, 4) = 0xF0 (<7:4>). */
     cpu_init_test(&cpu);
     cpu.alu_ctrl.raw = make_alu_ctl(4, 3, 4 /* DPB + set_latch, bg=op1 */,
                                     1 /* BYTE */, 0, 0, 0, 0, 0);
     ivory_cpu_push(&cpu, TEST_FIX(0x12345678)); /* op1 (background) */
     CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0x0F)) == IVORY_OK);
-    /* rotl(0x0F, 4) = 0xF0; top 4 bits of op1 replaced by top 4 bits of 0xF0 (0) => 0x02345678 */
-    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0x02345678));
+    /* rotl(0x0F, 4) = 0xF0; bits <7:4> of op1 replaced by 0xF => 0x123456F8 */
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0x123456F8));
     CHECK(cpu.extension_reg == 0xF0U);
     CHECK(cpu.scratchpad[63].raw == 0U);
+
+    /* Non-wrapping BYTE DPB: S=5, R=3 -> mask <8:3> = 0x000001F8 */
+    cpu.alu_ctrl.raw = make_alu_ctl(3, 5, 0 /* DPB, bg=op1 */, 1 /* BYTE */, 0, 0, 0, 0, 0);
+    ivory_cpu_push(&cpu, TEST_FIX((int32_t)0xFFFFFFFFU));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX((int32_t)0xFFFFFE07U));
+
+    /* Wrapping BYTE DPB (Internals.pdf p. 1095): S=10, R=28 -> mask <31:28>|<6:0> = 0xF000007F */
+    cpu.alu_ctrl.raw = make_alu_ctl(28, 10, 0 /* DPB, bg=op1 */, 1 /* BYTE */, 0, 0, 0, 0, 0);
+    mem_put(cpu.fp.q.pointer + 1U, TEST_FIX(0x000005A5));
+    ivory_cpu_push(&cpu, TEST_FIX(0x12345678));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    /* rotl(0x5A5, 28) = 0x5000005A -> (0x5000005A & 0xF000007F) | (0x12345678 & 0x0FFFFF80) = 0x5234565A */
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0x5234565A));
 
     /* Now LDB (fn=8 | bg_sel=1 -> 9) takes low 4 bits of rotl(0x0A, 0)=0x0A + upper bits of latch(0xF0) */
     cpu.alu_ctrl.raw = make_alu_ctl(0, 3, 9 /* LDB, bg=rotate_latch */,
                                     1 /* BYTE */, 0, 0, 0, 0, 0);
     CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0x0A)) == IVORY_OK);
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0xFA));
+
+    /* Deferred latch commit: BYTE DPB + set_latch trapping on condition exception must NOT mutate extension_reg */
+    trap_reset();
+    cpu.extension_reg = 0xCAFEBABEU;
+    cpu.alu_ctrl.raw = make_alu_ctl(4, 3, 4 /* DPB + set_latch */, 1 /* BYTE */,
+                                    016 /* FALSE */, 1 /* sense=1 -> always true */, 0, 1 /* exc=1 */, 0);
+    ivory_cpu_push(&cpu, TEST_FIX(0x12345678));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0x0F)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_ALU));
+    CHECK(cpu.extension_reg == 0xCAFEBABEU);
+
+    /* %ALU-CONDITION-EQ (010): (res == 0) && (op1.dtp == op2.dtp) (%BLOCK-SEARCH-DATA-TYPE pattern) */
+    cpu_init_test(&cpu);
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 0 /* BOOLE-CLR -> res=0 */, 0 /* BOOL */,
+                                    010 /* EQ */, 0, 1 /* out_cond */, 0, 0);
+    ivory_cpu_push(&cpu, TEST_FIX(0x1111));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0x22)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T); /* res==0 and both DTP_FIXNUM despite different pointers */
+
+    mem_put(cpu.fp.q.pointer + 1U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x1111U));
+    ivory_cpu_push(&cpu, TEST_FIX(0x1111));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL); /* different DTP -> NIL */
+
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 15 /* BOOLE-SET -> res!=0 */, 0 /* BOOL */,
+                                    010 /* EQ */, 0, 1 /* out_cond */, 0, 0);
+    ivory_cpu_push(&cpu, TEST_FIX(42));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 42)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL); /* res!=0 -> NIL even when op1==op2 */
+
+    /* ALU condition codes 000/001/004/005 on BOTH SUB and ADD */
+    cpu_init_test(&cpu);
+    /* SUB (op2_invert=1, cin=1 -> fn_bits=5) */
+    static const struct {
+        uint8_t cond;
+        uint32_t op1;
+        uint32_t op2;
+        bool expect;
+    } sub_cond_cases[] = {
+        { 000, (uint32_t)-5, (uint32_t)-5, true  },
+        { 000, (uint32_t)-5, 3U,           true  },
+        { 000, 3U,           (uint32_t)-5, false },
+        { 000, 0x80000000U,  0x7FFFFFFFU,  true  }, /* INT32_MIN <= INT32_MAX (signed ovf) */
+        { 000, 0x7FFFFFFFU,  0x80000000U,  false }, /* INT32_MAX <= INT32_MIN (signed ovf) */
+        { 001, (uint32_t)-5, (uint32_t)-5, false },
+        { 001, (uint32_t)-5, 3U,           true  },
+        { 001, 0x80000000U,  0x7FFFFFFFU,  true  },
+        { 001, 0x7FFFFFFFU,  0x80000000U,  false },
+        { 004, 5U,           5U,           true  },
+        { 004, 5U,           10U,          true  },
+        { 004, 10U,          5U,           false },
+        { 004, 0x7FFFFFFFU,  0x80000000U,  true  },
+        { 004, 0x80000000U,  0x7FFFFFFFU,  false },
+        { 005, 5U,           5U,           false },
+        { 005, 5U,           10U,          true  },
+        { 005, 10U,          5U,           false },
+        { 005, 0x7FFFFFFFU,  0x80000000U,  true  },
+        { 005, 0x80000000U,  0x7FFFFFFFU,  false },
+    };
+    for (size_t i = 0; i < sizeof(sub_cond_cases) / sizeof(sub_cond_cases[0]); i++) {
+        cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 5 /* SUB: op2_invert=1, cin=1 */, 2 /* ADDER */,
+                                        sub_cond_cases[i].cond, 0, 1 /* out_cond */, 0, 0);
+        mem_put(cpu.fp.q.pointer + 1U, TEST_FIX((int32_t)sub_cond_cases[i].op2));
+        ivory_cpu_push(&cpu, TEST_FIX((int32_t)sub_cond_cases[i].op1));
+        CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+        CHECK_WORD_EQ(ivory_cpu_tos(&cpu), sub_cond_cases[i].expect ? TEST_T : TEST_NIL);
+    }
+    /* ADD (op2_invert=0, cin=0 -> fn_bits=0) */
+    static const struct {
+        uint8_t cond;
+        uint32_t op1;
+        uint32_t op2;
+        bool expect;
+    } add_cond_cases[] = {
+        { 000, 0U,          0U,          true  }, /* Zero -> true */
+        { 000, 0x40000000U, 0x40000000U, false }, /* ovf=1, sign=1 -> xsign=0, res!=0 -> false */
+        { 000, 0x80000000U, 0x80000000U, true  }, /* res=0, ovf=1, sign=0 -> xsign=1 -> true */
+        { 001, 0U,          0U,          false },
+        { 001, (uint32_t)-5, 2U,         true  }, /* ovf=0, sign=1 -> xsign=1 */
+        { 001, 0x40000000U, 0x40000000U, false }, /* ovf=1, sign=1 -> xsign=0 */
+        { 001, 0x80000000U, 0x80000000U, true  }, /* ovf=1, sign=0 -> xsign=1 */
+        { 004, 1U,          2U,          false }, /* res=3, cout=0 -> false */
+        { 004, 0U,          0U,          true  }, /* res=0 -> true */
+        { 004, 0xFFFFFFFFU, 2U,          true  }, /* cout=1 -> true */
+        { 005, 1U,          2U,          false }, /* cout=0 -> false */
+        { 005, 0U,          0U,          false }, /* cout=0 -> false */
+        { 005, 0xFFFFFFFFU, 2U,          true  }, /* cout=1 -> true */
+    };
+    for (size_t i = 0; i < sizeof(add_cond_cases) / sizeof(add_cond_cases[0]); i++) {
+        cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 0 /* ADD: op2_invert=0, cin=0 */, 2 /* ADDER */,
+                                        add_cond_cases[i].cond, 0, 1 /* out_cond */, 0, 0);
+        mem_put(cpu.fp.q.pointer + 1U, TEST_FIX((int32_t)add_cond_cases[i].op2));
+        ivory_cpu_push(&cpu, TEST_FIX((int32_t)add_cond_cases[i].op1));
+        CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+        CHECK_WORD_EQ(ivory_cpu_tos(&cpu), add_cond_cases[i].expect ? TEST_T : TEST_NIL);
+    }
+
+    /* Unified conditions 014, 015, 023 (modes 0/1/2/3), 025, 030 */
+    cpu_init_test(&cpu);
+    /* 014 RESULT-TYPE-NIL */
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 5, 0, 014, 0, 1, 0, 0);
+    ivory_cpu_push(&cpu, TEST_NIL);
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
+
+    /* 015 OP2-FIXNUM */
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 5, 0, 015, 0, 1, 0, 0);
+    mem_put(cpu.fp.q.pointer + 1U, TEST_FIX(7));
+    ivory_cpu_push(&cpu, TEST_NIL);
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
+    mem_put(cpu.fp.q.pointer + 1U, TEST_NIL);
+    ivory_cpu_push(&cpu, TEST_FIX(7));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
+
+    /* 023 EXTRA-STACK-MODE: false in mode 0, true in modes 1, 2, 3 */
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 5, 0, 023, 0, 1, 0, 0);
+    for (uint32_t tm = 0U; tm <= 3U; tm++) {
+        cpu.cr.bits.trap_mode = tm;
+        ivory_cpu_push(&cpu, TEST_FIX(0));
+        CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+        CHECK_WORD_EQ(ivory_cpu_tos(&cpu), (tm != 0U) ? TEST_T : TEST_NIL);
+    }
+
+    /* 025 FP-COPROCESSOR-PRESENT */
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 5, 0, 025, 0, 1, 0, 0);
+    cpu.fp_coprocessor_present = 0U;
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
+    cpu.fp_coprocessor_present = 1U;
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
+
+    /* 030 OR-LOGIC-VARIABLE */
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 5, 0, 030, 0, 1, 0, 0);
+    mem_put(cpu.fp.q.pointer + 1U, TEST_FIX(1));
+    ivory_cpu_push(&cpu, TEST_FIX(2));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, 0x100U));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
+    mem_put(cpu.fp.q.pointer + 1U, ivory_make_word(IVORY_CDR_NEXT, DTP_LOGIC_VARIABLE, 0x200U));
+    ivory_cpu_push(&cpu, TEST_FIX(2));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_T);
 
     /* Bignum steps */
     cpu_init_test(&cpu);
@@ -1143,6 +1346,53 @@ static void test_arith_alu_byte_and_bignum(void) {
                                                       IVORY_ADDR_IMMEDIATE, 2)) == IVORY_OK);
     CHECK_WORD_EQ(mem_get(cpu.sp.q.pointer - 1U), TEST_FIX((int32_t)0x80000000U)); /* quotient */
     CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0));                               /* remainder */
+
+    /* OP_DIVIDE_BIGNUM_STEP: max valid quotient (arg2 = arg3 - 1) succeeds */
+    cpu_init_test(&cpu);
+    ivory_cpu_push(&cpu, TEST_FIX((int32_t)0xFFFFFFFFU));
+    ivory_cpu_push(&cpu, TEST_FIX(1));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_DIVIDE_BIGNUM_STEP,
+                                                      IVORY_ADDR_IMMEDIATE, 2)) == IVORY_OK);
+    CHECK_WORD_EQ(mem_get(cpu.sp.q.pointer - 1U), TEST_FIX((int32_t)0xFFFFFFFFU));
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(1));
+
+    /* OP_DIVIDE_BIGNUM_STEP: quotient overflow (arg2 >= arg3) traps IVORY_REV4_USTATE_DIVIDE_OVERFLOW (0x07FB) */
+    cpu_init_test(&cpu);
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    ivory_cpu_push(&cpu, TEST_FIX(2));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_DIVIDE_BIGNUM_STEP,
+                                                      IVORY_ADDR_IMMEDIATE, 2)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_DIVIDE_OVERFLOW);
+
+    cpu_init_test(&cpu);
+    trap_reset();
+    ivory_cpu_push(&cpu, TEST_FIX(0x1234));
+    ivory_cpu_push(&cpu, TEST_FIX(5));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_DIVIDE_BIGNUM_STEP,
+                                                      IVORY_ADDR_IMMEDIATE, 3)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_DIVIDE_OVERFLOW);
+
+    /* OP_ASH portable negative arithmetic right shift */
+    cpu_init_test(&cpu);
+    ivory_cpu_push(&cpu, TEST_FIX(-16));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ASH, IVORY_ADDR_IMMEDIATE, (uint8_t)-2)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(-4));
+    ivory_cpu_push(&cpu, TEST_FIX(-1));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ASH, IVORY_ADDR_IMMEDIATE, (uint8_t)-1)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(-1));
+    ivory_cpu_push(&cpu, TEST_FIX(INT32_MIN));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ASH, IVORY_ADDR_IMMEDIATE, (uint8_t)-31)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(-1));
+
+    /* OP_POINTER_DIFFERENCE: 0x80000000 - 0x00000001 -> 0x7FFFFFFF cleanly without signed UB */
+    cpu_init_test(&cpu);
+    mem_put(cpu.fp.q.pointer + 1U, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0x00000001U));
+    ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, 0x80000000U));
+    CHECK(ivory_isa_exec_stack(&cpu, make_stack_instr(OP_POINTER_DIFFERENCE, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(0x7FFFFFFF));
 
     cpu_init_test(&cpu);
     ivory_cpu_push(&cpu, TEST_FIX((int32_t)0x9ABCDEF0U));  /* arg1 = low */

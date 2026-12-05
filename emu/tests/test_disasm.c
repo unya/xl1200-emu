@@ -77,8 +77,32 @@ static void test_all_opcodes_and_formats(void) {
                                    hw_addr(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0xFEU),
                                    hw_addr(OP_PUSH_N_NILS, IVORY_ADDR_IMMEDIATE, 0xFEU));
         assert(ivory_disasm_word(0xF8001001U, w2, lines) == 2U);
-        assert(strcmp(lines[0].operand, "(imm -2)") == 0);
+        assert(strcmp(lines[0].operand, "(imm 254)") == 0);
         assert(strcmp(lines[1].operand, "(imm 254)") == 0);
+
+        /* Verify Ivory opcode bit-6 immediate signedness across all 10 synced opcodes */
+        static const uint8_t unsigned_ops[7] = {
+            OP_PUSH, OP_PUSH_ADDRESS_SP_RELATIVE, OP_UNARY_MINUS,
+            OP_ADD, OP_SUB, OP_32_BIT_PLUS, OP_32_BIT_DIFFERENCE
+        };
+        for (size_t i = 0; i < 7U; i++) {
+            IvoryWord wu = make_packed(IVORY_CDR_NEXT,
+                                       hw_addr(unsigned_ops[i], IVORY_ADDR_IMMEDIATE, 200U),
+                                       hw_op(OP_NO_OP, 0U));
+            assert(ivory_disasm_word(0xF8001002U, wu, lines) == 2U);
+            assert(strcmp(lines[0].operand, "(imm 200)") == 0);
+        }
+        static const uint8_t signed_ops[3] = {
+            OP_ROT, OP_LSH, OP_LSHC_BIGNUM_STEP
+        };
+        for (size_t i = 0; i < 3U; i++) {
+            IvoryWord ws = make_packed(IVORY_CDR_NEXT,
+                                       hw_addr(signed_ops[i], IVORY_ADDR_IMMEDIATE, 0xFFU),
+                                       hw_addr(signed_ops[i], IVORY_ADDR_IMMEDIATE, 0xFEU));
+            assert(ivory_disasm_word(0xF8001003U, ws, lines) == 2U);
+            assert(strcmp(lines[0].operand, "(imm -1)") == 0);
+            assert(strcmp(lines[1].operand, "(imm -2)") == 0);
+        }
     }
 
     /* Format 2 branches: -512, 0 (trap-if), +511 */

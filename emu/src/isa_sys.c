@@ -148,150 +148,6 @@ static bool sys_is_pointer_type(IvoryDataType dtp) {
     }
 }
 
-static bool sys_is_oldspace(const IvoryCpu *cpu, IvoryWord w) {
-    if (!sys_is_pointer_type((IvoryDataType)w.q.data_type)) {
-        return false;
-    }
-    uint32_t vma = (uint32_t)w.q.pointer;
-    uint32_t zone = (vma >> 27) & 0x1FU;
-    if (zone == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
-        return false;
-    }
-    if (zone == IVORY_EPHEMERAL_ZONE) {
-        uint32_t level = (vma >> 21) & 0x1FU;
-        uint32_t half = (vma >> 26) & 1U;
-        return ((cpu->ephemeral_oldspace >> level) & 1U) == half;
-    }
-    return ((cpu->zone_oldspace >> zone) & 1U) != 0U;
-}
-
-static uint32_t sys_eval_alu_op(IvoryCpu *cpu, uint32_t op1, uint32_t op2,
-                                bool *overflow_out, bool *carry_out) {
-    uint32_t fn_class = cpu->alu_ctrl.bits.function_class;
-    uint32_t fn_bits = cpu->alu_ctrl.bits.function_bits;
-    uint32_t res = 0U;
-    bool ovf = false;
-    bool cout = false;
-
-    if (fn_class == 0U) {
-        /* 16 Genera CL:BOOLE-* Boolean operations (clcp/functions.lisp:815-830) */
-        switch (fn_bits & 0x0FU) {
-        case 0U:  res = 0U; break;              /* BOOLE-CLR   */
-        case 1U:  res = op1 & op2; break;       /* BOOLE-AND   */
-        case 2U:  res = (~op1) & op2; break;    /* BOOLE-ANDC1 */
-        case 3U:  res = op2; break;             /* BOOLE-2     */
-        case 4U:  res = op1 & (~op2); break;    /* BOOLE-ANDC2 */
-        case 5U:  res = op1; break;             /* BOOLE-1     */
-        case 6U:  res = op1 ^ op2; break;       /* BOOLE-XOR   */
-        case 7U:  res = op1 | op2; break;       /* BOOLE-IOR   */
-        case 8U:  res = ~(op1 | op2); break;    /* BOOLE-NOR   */
-        case 9U:  res = ~(op1 ^ op2); break;    /* BOOLE-EQV   */
-        case 10U: res = ~op1; break;            /* BOOLE-C1    */
-        case 11U: res = (~op1) | op2; break;    /* BOOLE-ORC1  */
-        case 12U: res = ~op2; break;            /* BOOLE-C2    */
-        case 13U: res = op1 | (~op2); break;    /* BOOLE-ORC2  */
-        case 14U: res = ~(op1 & op2); break;    /* BOOLE-NAND  */
-        case 15U: res = UINT32_MAX; break;      /* BOOLE-SET   */
-        default:  res = 0U; break;
-        }
-    } else if (fn_class == 1U) {
-        /* Byte DPB/LDB with rotate latch (sys2/macro.lisp:124-137) */
-        uint32_t r = cpu->alu_ctrl.bits.byte_r;
-        uint32_t s = cpu->alu_ctrl.bits.byte_s;
-        uint32_t rot = (r == 0U) ? op2 : ((op2 << r) | (op2 >> (32U - r)));
-        uint32_t bg = ((fn_bits & 3U) == 0U) ? op1 : (((fn_bits & 3U) == 1U) ? cpu->extension_reg : 0U);
-        if ((fn_bits & 0x08U) != 0U) {
-            /* LDB: low (s + 1) bits from rot, upper bits from background */
-            uint32_t mask = UINT32_MAX >> (31U - s);
-            res = (rot & mask) | (bg & ~mask);
-        } else {
-            /* DPB: upper (s + 1) bits from rot, lower bits from background */
-            uint32_t mask = UINT32_MAX << (31U - s);
-            res = (rot & mask) | (bg & ~mask);
-        }
-        if ((fn_bits & 0x04U) != 0U) {
-            cpu->extension_reg = rot;
-        }
-    } else if (fn_class == 2U) {
-        /* Adder */
-        uint32_t b2 = (fn_bits & 4U) ? ~op2 : op2;
-        if (fn_bits & 2U) {
-            b2 = (fn_bits & 4U) ? UINT32_MAX : 0U;
-        }
-        uint64_t cin = (uint64_t)(fn_bits & 1U);
-        uint64_t sum = (uint64_t)op1 + (uint64_t)b2 + cin;
-        res = (uint32_t)sum;
-        cout = (sum >> 32) != 0U;
-        int32_t s1 = (int32_t)op1;
-        int32_t s2 = (int32_t)b2;
-        int32_t sr = (int32_t)res;
-        ovf = ((s1 >= 0 && s2 >= 0 && sr < 0) || (s1 < 0 && s2 < 0 && sr >= 0));
-    } else {
-        res = op1 ^ op2;
-    }
-
-    if (overflow_out) {
-        *overflow_out = ovf;
-    }
-    if (carry_out) {
-        *carry_out = cout;
-    }
-    return res;
-}
-
-static inline void sys_alu_maybe_load_cin(IvoryCpu *cpu, bool carry_out) {
-    /*
-     * Rev 3+ %%ALU-ENABLE-LOAD-CIN (bit 24): on non-trapping adder-class ALU ops,
-     * write raw 32-bit adder carry-out directly into bit 10 (function_bits<0>) of
-     * %REGISTER-ALU-AND-ROTATE-CONTROL (#o13). Behavior cross-checked against
-     * sysdef.lisp:1729-1743, ip-tcp/ip-global.lisp:536-544, and Internals.pdf p. 1096.
-     */
-    if (cpu->alu_ctrl.bits.function_class == 2U &&
-        cpu->alu_ctrl.bits.enable_load_cin != 0U) {
-        cpu->alu_ctrl.bits.function_bits =
-            ((uint32_t)cpu->alu_ctrl.bits.function_bits & 0xEU) | (carry_out ? 1U : 0U);
-    }
-}
-
-static bool sys_eval_alu_condition(const IvoryCpu *cpu, IvoryWord w1, IvoryWord w2,
-                                   uint32_t res, bool ovf) {
-    bool cond = false;
-    int32_t s1 = (int32_t)w1.q.pointer;
-    int32_t s2 = (int32_t)w2.q.pointer;
-
-    switch (cpu->alu_ctrl.bits.condition) {
-    case 000U: cond = (s1 <= s2); break; /* SIGNED-LESS-THAN-OR-EQUAL */
-    case 001U: cond = (s1 < s2); break;  /* SIGNED-LESS-THAN */
-    case 002U: cond = ((int32_t)res < 0); break; /* NEGATIVE */
-    case 003U: cond = ovf; break;        /* SIGNED-OVERFLOW */
-    case 004U: cond = ((uint32_t)w1.q.pointer <= (uint32_t)w2.q.pointer); break;
-    case 005U: cond = ((uint32_t)w1.q.pointer < (uint32_t)w2.q.pointer); break;
-    case 006U: cond = (res == 0U); break; /* ZERO */
-    case 007U: cond = ((res >> 7) == 0U); break; /* HIGH-25-ZERO */
-    case 010U:
-        cond = (w1.q.data_type == w2.q.data_type && w1.q.pointer == w2.q.pointer); /* EQ */
-        break;
-    case 011U:
-        cond = sys_is_pointer_type((IvoryDataType)w1.q.data_type) &&
-               (((uint32_t)w1.q.pointer >> 27) == 0U); /* OP1-EPHEMERALP */
-        break;
-    case 016U: cond = false; break;      /* FALSE */
-    case 017U: cond = ((w1.q.cdr_code & 1U) != 0U); break;
-    case 020U: cond = ((cpu->cr.raw & (7U << 24)) != 0U); break;
-    case 023U: cond = (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_EXTRA_STACK); break;
-    case 024U: cond = (cpu->cr.bits.trap_mode == IVORY_TRAP_MODE_FEP); break;
-    case 025U: cond = (cpu->fp_coprocessor_present != 0U); break;
-    case 026U: cond = sys_is_oldspace(cpu, w1); break; /* OP1-OLDSPACEP */
-    case 030U: cond = (w1.q.data_type == DTP_LOGIC_VARIABLE || w2.q.data_type == DTP_LOGIC_VARIABLE); break;
-    default: cond = false; break;
-    }
-
-    if (cpu->alu_ctrl.bits.condition_sense) {
-        cond = !cond;
-    }
-    return cond;
-}
-
 static IvoryStatus exec_block_read_common(IvoryCpu *cpu, uint32_t bar_idx, uint32_t imm,
                                           bool shift, bool test) {
     IvoryMemCycle cycle = (IvoryMemCycle)((imm >> 6) & 0x0FU);
@@ -315,13 +171,19 @@ static IvoryStatus exec_block_read_common(IvoryCpu *cpu, uint32_t bar_idx, uint3
     }
 
     if (test) {
+        /*
+         * Apply :set-cdr-next before ALU condition evaluation so
+         * %ALU-CONDITION-RESULT-CDR-LOW (017) sees the masked CDR code
+         * (Internals.pdf p. 1098, gc/igc.lisp:559).
+         */
+        if (set_cdr_next) {
+            word.q.cdr_code = IVORY_CDR_NEXT;
+        }
         /* Stack holds: [SP-1] = target_pc, [SP] = operand2 */
         IvoryWord op2 = ivory_cpu_tos(cpu);
-        bool ovf = false;
-        bool cout = false;
-        uint32_t res = sys_eval_alu_op(cpu, (uint32_t)word.q.pointer, (uint32_t)op2.q.pointer,
-                                       &ovf, &cout);
-        bool passed = sys_eval_alu_condition(cpu, word, op2, res, ovf);
+        IvoryAluResult ar;
+        ivory_alu_eval_op(cpu, word, op2, &ar);
+        bool passed = ivory_alu_eval_condition(cpu, word, op2, &ar);
         if (passed) {
             IvoryWord target_pc;
             st = ivory_cpu_read_stack(cpu, (uint32_t)cpu->sp.q.pointer - 1U, &target_pc);
@@ -332,13 +194,13 @@ static IvoryStatus exec_block_read_common(IvoryCpu *cpu, uint32_t bar_idx, uint3
                 return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)cpu->pc.q.pointer,
                                            IVORY_REV4_USTATE_WTA_ARG1_PC, false);
             }
-            sys_alu_maybe_load_cin(cpu, cout);
+            ivory_alu_commit_side_effects(cpu, &ar);
             cpu->bar[bar_idx].q.pointer = resolved_vma;
             target_pc.q.cdr_code = IVORY_CDR_NEXT;
             cpu->pc = target_pc;
             return IVORY_OK;
         }
-        sys_alu_maybe_load_cin(cpu, cout);
+        ivory_alu_commit_side_effects(cpu, &ar);
         cpu->bar[bar_idx].q.pointer = resolved_vma + (no_increment ? 0U : 1U);
         return IVORY_OK;
     }
@@ -505,33 +367,50 @@ IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (st != IVORY_OK) {
             return st;
         }
+        /*
+         * OP1 = memory word at BAR, OP2 = stack word at ea_vma
+         * (Internals.pdf p. 1091, block-functions.lisp:309-347 %BLOCK-INCREMENT).
+         */
         IvoryWord op1, op2;
-        st = ivory_cpu_read_stack(cpu, ea_vma, &op1);
+        st = ivory_cpu_read_stack(cpu, ea_vma, &op2);
         if (st != IVORY_OK) {
             return st;
         }
         uint32_t bar_vma = (uint32_t)cpu->bar[bar_idx].q.pointer;
         IvoryDataType bar_dtp = (IvoryDataType)cpu->bar[bar_idx].q.data_type;
         uint32_t resolved_vma = bar_vma;
-        st = sys_mem_read(cpu, bar_vma, bar_dtp, IVORY_MEM_DATA_READ, &op2, &resolved_vma);
+        st = sys_mem_read(cpu, bar_vma, bar_dtp, IVORY_MEM_DATA_READ, &op1, &resolved_vma);
         if (st != IVORY_OK) {
             return st;
         }
-        bool ovf = false;
-        bool cout = false;
-        uint32_t res = sys_eval_alu_op(cpu, (uint32_t)op1.q.pointer, (uint32_t)op2.q.pointer,
-                                       &ovf, &cout);
-        if (cpu->alu_ctrl.bits.enable_condition_exception &&
-            sys_eval_alu_condition(cpu, op1, op2, res, ovf)) {
-            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ARITH_EXCEPTION_BASE,
-                                       (uint32_t)cpu->pc.q.pointer, 0U, true);
+        if (op1.q.data_type != DTP_FIXNUM) {
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, resolved_vma,
+                                       IVORY_REV4_USTATE_MEMORY_DATA_ERROR, false);
         }
-        IvoryWord out = ivory_make_word((IvoryCdrCode)op2.q.cdr_code, DTP_FIXNUM, res);
+        if (op2.q.data_type != DTP_FIXNUM) {
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, ea_vma,
+                                       IVORY_REV4_USTATE_WTA_ARG1_FIXNUM, false);
+        }
+
+        IvoryAluResult ar;
+        ivory_alu_eval_op(cpu, op1, op2, &ar);
+        bool cond_met = ivory_alu_eval_condition(cpu, op1, op2, &ar);
+        if (cpu->alu_ctrl.bits.enable_condition_exception != 0U && cond_met) {
+            IvoryWord loc = ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea_vma);
+            return ivory_cpu_take_trap_args(
+                cpu, (IvoryTrapVector)(IVORY_TRAP_INSTR_EXCEPTION_BASE + op),
+                (uint32_t)cpu->pc.q.pointer, 0U, true, &loc, 1U);
+        }
+
+        IvoryWord out = (cpu->alu_ctrl.bits.output_condition != 0U)
+                            ? (cond_met ? make_t() : make_nil())
+                            : ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, ar.res);
+        out.q.cdr_code = op2.q.cdr_code;
         st = ivory_cpu_write_stack(cpu, ea_vma, out);
         if (st != IVORY_OK) {
             return st;
         }
-        sys_alu_maybe_load_cin(cpu, cout);
+        ivory_alu_commit_side_effects(cpu, &ar);
         cpu->bar[bar_idx].q.pointer = resolved_vma + 1U;
         return IVORY_OK;
     }
@@ -628,6 +507,10 @@ IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         st = ivory_cpu_pop(cpu, &new_byte);
         if (st != IVORY_OK) {
             return st;
+        }
+        if (new_byte.q.data_type != DTP_FIXNUM) {
+            return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)cpu->pc.q.pointer,
+                                       IVORY_REV4_USTATE_WTA_ARG1_FIXNUM, false);
         }
         IvoryWord word;
         st = sys_mem_read(cpu, (uint32_t)ptr.q.pointer, (IvoryDataType)ptr.q.data_type,
