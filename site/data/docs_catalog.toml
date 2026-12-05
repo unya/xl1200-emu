@@ -51,11 +51,11 @@ homeSections = [
 "avx512.md" = "done"
 "networking-chaosnet-plan.md" = "partial"
 "platforms-and-ci-plan.md" = "partial"
-"genera-autoinstall-plan.md" = "partial"
+"genera-autoinstall-plan.md" = "done"
 "audio-plan.md" = "done"
 "vme-bus-plan.md" = "done"
-"genera-pv.md" = "partial"
-"color-graphics-plan.md" = "partial"
+"genera-pv.md" = "done"
+"color-graphics-plan.md" = "done"
 "multithreaded-io-plan.md" = "todo"
 
 [statusMeta.done]

@@ -81,60 +81,26 @@
 #define COLOR_DEFAULT_HEIGHT    1024U
 #define COLOR_MAX_DIM           4096U
 
-typedef struct SdlConsoleState {
-    Xl1200Console    *owner;
-    SDL_Window       *window;
-    SDL_Renderer     *renderer;
-    SDL_Texture      *texture;
-    uint32_t         *pixels;
-    uint32_t          width;
-    uint32_t          height;
-    uint32_t          vram_h;
-    bool              has_presented;
-    uint64_t          prev_panel_sig;
-    uint8_t           captured_buttons;
-    uint8_t           swallow_buttons;
-    bool              rctrl_down;
-    bool              rctrl_chorded;
-    bool              mouse_captured_local;
-    bool              text_input_active;
-    SDL_FRect         last_dst_rect;
-    SDL_FRect         last_vram_rect;
-    IvoryKeymapState  keymap;
-    Xl1200UiCallbacks ui_cb;
-    Xl1200UiOverlay   overlay;
-    uint8_t           tape_target_id;
-    char              cdrom_label[128];
-    char              tape_label[128];
-    /* Dual-head VME Color Display Window (zero Xl1200Console ABI impact) */
-    SDL_WindowID      main_win_id;
-    SDL_WindowID      color_win_id;
-    SDL_WindowID      captured_win_id;
-    SDL_Window       *color_win;
-    SDL_Renderer     *color_ren;
-    SDL_Texture      *color_tex;
-    uint32_t         *color_argb;
-    uint32_t          color_w;
-    uint32_t          color_h;
-    bool              color_enabled;
-    bool              color_visible;
-    bool              color_video_on;
-    bool              color_has_frame;
-    char              color_label[64];
-    char              last_color_title[256];
-} SdlConsoleState;
-
-/* Shell-only active state & headless-safe fallbacks */
-static SdlConsoleState  *g_sdl_active_state = NULL;
-static uint32_t          g_active_keymap_id = (uint32_t)IVORY_KEYMAP_XL1200;
-static Xl1200UiCallbacks g_ui_callbacks = { NULL, NULL, NULL, NULL };
-static Xl1200UiOverlay   g_ui_overlay = { NULL, NULL, NULL, NULL };
-static char              g_cdrom_label[128] = "";
-static char              g_tape_label[128] = "";
-static uint8_t           g_tape_target_id = 5U;
-static int32_t           g_last_right_badge_left_x = 0;
-static bool              g_color_enabled = false;
-static bool              g_color_visible = true;
+typedef struct SdlColorHead {
+    SDL_WindowID  win_id;
+    SDL_Window   *win;
+    SDL_Renderer *ren;
+    SDL_Texture  *tex;
+    uint32_t     *argb;
+    uint32_t      fb_w;
+    uint32_t      fb_h;
+    uint32_t      total_h;
+    bool          enabled;
+    bool          visible;
+    bool          video_on;
+    bool          has_frame;
+    SDL_FRect     last_dst_rect;
+    SDL_FRect     last_fb_rect;
+    uint16_t      last_abs_x;
+    uint16_t      last_abs_y;
+    char          label[64];
+    char          last_title[256];
+} SdlColorHead;
 
 typedef struct VideoStatusSnap {
     bool           has_board;
@@ -166,6 +132,61 @@ typedef struct VideoLedHoldState {
     uint8_t  eth_rx_hold;
     uint8_t  eth_cd_hold;
 } VideoLedHoldState;
+
+typedef struct SdlConsoleState {
+    Xl1200Console     *owner;
+    SDL_Window        *window;
+    SDL_Renderer      *renderer;
+    SDL_Texture       *texture;
+    uint32_t          *pixels;
+    uint32_t           width;
+    uint32_t           height;
+    uint32_t           vram_h;
+    bool               has_presented;
+    uint64_t           prev_panel_sig;
+    uint8_t            captured_buttons;
+    uint8_t            swallow_buttons;
+    bool               rctrl_down;
+    bool               rctrl_chorded;
+    bool               mouse_captured_local;
+    bool               text_input_active;
+    SDL_WindowID       text_input_win_id;
+    SDL_FRect          last_dst_rect;
+    SDL_FRect          last_vram_rect;
+    uint16_t           last_bw_abs_x;
+    uint16_t           last_bw_abs_y;
+    IvoryKeymapState   keymap;
+    Xl1200UiCallbacks  ui_cb;
+    Xl1200UiOverlay    overlay;
+    Xl1200PvMouseSink  pv_mouse;
+    uint8_t            tape_target_id;
+    char               cdrom_label[128];
+    char               tape_label[128];
+    /* Multi-head VME Color Display Windows + FrameThrower --color-primary */
+    SDL_WindowID       main_win_id;
+    SDL_WindowID       captured_win_id;
+    bool               color_primary;
+    bool               bw_visible;
+    bool               has_status_snap;
+    VideoStatusSnap    last_status_snap;
+    VideoLedHoldState  color_led_holds;
+    SdlColorHead       heads[SDL_CONSOLE_MAX_COLOR_HEADS];
+} SdlConsoleState;
+
+/* Shell-only active state & headless-safe fallbacks */
+static SdlConsoleState   *g_sdl_active_state = NULL;
+static uint32_t           g_active_keymap_id = (uint32_t)IVORY_KEYMAP_XL1200;
+static Xl1200UiCallbacks  g_ui_callbacks = { NULL, NULL, NULL, NULL };
+static Xl1200UiOverlay    g_ui_overlay = { NULL, NULL, NULL, NULL };
+static Xl1200PvMouseSink  g_pv_mouse_sink = { NULL, NULL, NULL, NULL };
+static char               g_cdrom_label[128] = "";
+static char               g_tape_label[128] = "";
+static uint8_t            g_tape_target_id = 5U;
+static int32_t            g_last_right_badge_left_x = 0;
+static bool               g_color_enabled[SDL_CONSOLE_MAX_COLOR_HEADS] = { false, false, false, false };
+static bool               g_color_visible[SDL_CONSOLE_MAX_COLOR_HEADS] = { true, true, true, true };
+static bool               g_color_primary = false;
+static bool               g_bw_visible = true;
 
 /* ========================================================================== *
  * Test-Only Introspection Hooks (shell-only, zero ABI impact)                *
@@ -213,6 +234,66 @@ void sdl_console_set_overlay(Xl1200Console *con, const Xl1200UiOverlay *ov) {
         SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
         state->overlay = g_ui_overlay;
     }
+}
+
+void sdl_console_set_pv_mouse_sink(Xl1200Console *con, const Xl1200PvMouseSink *sink) {
+    if (sink) {
+        g_pv_mouse_sink = *sink;
+    } else {
+        memset(&g_pv_mouse_sink, 0, sizeof(g_pv_mouse_sink));
+    }
+    if (con && con->sdl_handle) {
+        SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+        state->pv_mouse = g_pv_mouse_sink;
+    }
+}
+
+bool sdl_console_clipboard_get(char *dst, size_t cap, size_t *out_len) {
+    if (out_len) {
+        *out_len = 0U;
+    }
+    if (!dst || cap == 0U) {
+        return false;
+    }
+    dst[0] = '\0';
+    if ((SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) == 0U) {
+        return false;
+    }
+    char *text = SDL_GetClipboardText();
+    if (!text) {
+        return false;
+    }
+    size_t len = strlen(text);
+    if (len >= cap) {
+        len = cap - 1U;
+    }
+    if (len > 0U) {
+        memcpy(dst, text, len);
+    }
+    dst[len] = '\0';
+    SDL_free(text);
+    if (out_len) {
+        *out_len = len;
+    }
+    return true;
+}
+
+bool sdl_console_clipboard_set(const char *text, size_t len) {
+    if ((SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) == 0U) {
+        return false;
+    }
+    if (!text || len == 0U) {
+        return SDL_SetClipboardText("");
+    }
+    char *tmp = (char *)malloc(len + 1U);
+    if (!tmp) {
+        return false;
+    }
+    memcpy(tmp, text, len);
+    tmp[len] = '\0';
+    bool ok = SDL_SetClipboardText(tmp);
+    free(tmp);
+    return ok;
 }
 
 void sdl_console_set_ui_callbacks(Xl1200Console *con, const Xl1200UiCallbacks *cb) {
@@ -1070,7 +1151,7 @@ bool sdl_console_get_vram_rect(const Xl1200Console *con,
         return false;
     }
     const SdlConsoleState *state = (const SdlConsoleState *)con->sdl_handle;
-    SDL_FRect vr = state->last_vram_rect;
+    SDL_FRect vr = state->color_primary ? state->heads[0].last_fb_rect : state->last_vram_rect;
     if (vr.w <= 0.0f || vr.h <= 0.0f) {
         int win_w = (int)state->width;
         int win_h = (int)state->height + XL1200_TOP_MENUBAR_HEIGHT;
@@ -1148,18 +1229,97 @@ static uint64_t compute_panel_sig(const Xl1200Console *con, const IvoryMem *mem)
     return h;
 }
 
-static void update_color_window_title(SdlConsoleState *state, const Xl1200Console *con) {
-    if (!state || !state->color_win) {
+static SDL_Window *find_window_by_id(const SdlConsoleState *state, SDL_WindowID wid) {
+    if (!state || wid == 0U) {
+        return NULL;
+    }
+    if (state->main_win_id != 0U && wid == state->main_win_id) {
+        return state->window;
+    }
+    for (uint32_t h = 0U; h < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+        if (state->heads[h].win_id != 0U && wid == state->heads[h].win_id) {
+            return state->heads[h].win;
+        }
+    }
+    return NULL;
+}
+
+static void stop_active_text_input(SdlConsoleState *state) {
+    if (!state || !state->text_input_active) {
         return;
     }
-    const char *board_lbl = (state->color_label[0] != '\0')
-                                ? state->color_label
-                                : "Univision UDC-3400 Color";
+    SDL_Window *tw = find_window_by_id(state, state->text_input_win_id);
+    if (!tw) {
+        tw = state->window;
+    }
+    if (tw) {
+        (void)SDL_StopTextInput(tw);
+    }
+    state->text_input_active = false;
+    state->text_input_win_id = 0U;
+}
+
+static void sync_text_input_for_window(SdlConsoleState *state, SDL_Window *win,
+                                       SDL_WindowID wid, bool want_text) {
+    if (!state) {
+        return;
+    }
+    bool should_text = want_text && !state->mouse_captured_local && win != NULL;
+    if (should_text) {
+        if (state->text_input_active && state->text_input_win_id != wid) {
+            stop_active_text_input(state);
+        }
+        if (!state->text_input_active) {
+            (void)SDL_StartTextInput(win);
+            state->text_input_active = true;
+            state->text_input_win_id = wid;
+        }
+    } else if (state->text_input_active &&
+               (state->text_input_win_id == wid || state->text_input_win_id == 0U)) {
+        stop_active_text_input(state);
+    }
+}
+
+static void update_color_head_title(SdlConsoleState *state, uint32_t h,
+                                    const Xl1200Console *con) {
+    if (!state || h >= SDL_CONSOLE_MAX_COLOR_HEADS) {
+        return;
+    }
+    SdlColorHead *hd = &state->heads[h];
+    if (!hd->win) {
+        return;
+    }
+    const char *board_lbl = (hd->label[0] != '\0')
+                                ? hd->label
+                                : ((h == 0U && state->color_primary) ? "FrameThrower CCU"
+                                                                     : "Color Monitor");
+    bool is_primary = (h == 0U && state->color_primary);
+    bool pv_abs = (state->pv_mouse.is_abs_active != NULL &&
+                   state->pv_mouse.is_abs_active(state->pv_mouse.ctx));
     bool captured_here = (con && con->mouse_captured &&
                           state->captured_win_id != 0U &&
-                          state->captured_win_id == state->color_win_id);
+                          state->captured_win_id == hd->win_id);
     char title[256];
-    if (!state->color_video_on) {
+    if (is_primary) {
+        if (pv_abs) {
+            snprintf(title, sizeof(title),
+                     "Symbolics XL1200 — %.48s [Primary Console%s | IVPV Seamless Mouse]",
+                     board_lbl, hd->video_on ? "" : " — Standby");
+        } else if (captured_here) {
+            snprintf(title, sizeof(title),
+                     "Symbolics XL1200 — %.48s [Primary Console%s | MOUSE CAPTURED — Right-Ctrl release]",
+                     board_lbl, hd->video_on ? "" : " — Standby");
+        } else {
+            snprintf(title, sizeof(title),
+                     "Symbolics XL1200 — %.48s [Primary Console%s | Click to capture mouse]",
+                     board_lbl, hd->video_on ? "" : " — Standby");
+        }
+    } else if (pv_abs) {
+        snprintf(title, sizeof(title),
+                 "Symbolics XL1200 — %.48s (Head %u)%s [IVPV Seamless Mouse]",
+                 board_lbl, (unsigned)(h + 1U),
+                 hd->video_on ? "" : " [Standby — Video Off]");
+    } else if (!hd->video_on) {
         if (captured_here) {
             snprintf(title, sizeof(title),
                      "Symbolics XL1200 — %.48s [Standby — Video Off] "
@@ -1182,9 +1342,20 @@ static void update_color_window_title(SdlConsoleState *state, const Xl1200Consol
                  "[Click to capture mouse | Right-Ctrl release | Function-X switch screen]",
                  board_lbl);
     }
-    if (strcmp(state->last_color_title, title) != 0) {
-        memcpy(state->last_color_title, title, sizeof(state->last_color_title));
-        (void)SDL_SetWindowTitle(state->color_win, title);
+    if (strcmp(hd->last_title, title) != 0) {
+        memcpy(hd->last_title, title, sizeof(hd->last_title));
+        (void)SDL_SetWindowTitle(hd->win, title);
+    }
+}
+
+static void update_all_color_titles(SdlConsoleState *state, const Xl1200Console *con) {
+    if (!state) {
+        return;
+    }
+    for (uint32_t h = 0U; h < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+        if (state->heads[h].win) {
+            update_color_head_title(state, h, con);
+        }
     }
 }
 
@@ -1200,223 +1371,306 @@ static void release_mouse_capture(SdlConsoleState *state, Xl1200Console *con) {
     if (!con || !con->mouse_captured) {
         if (state) {
             state->captured_win_id = 0U;
-            update_color_window_title(state, con);
+            update_all_color_titles(state, con);
         }
         return;
     }
     if (state) {
-        SDL_Window *cap_win = NULL;
-        if (state->captured_win_id != 0U && state->captured_win_id == state->color_win_id) {
-            cap_win = state->color_win;
-        } else if (state->captured_win_id != 0U && state->captured_win_id == state->main_win_id) {
-            cap_win = state->window;
-        }
+        SDL_Window *cap_win = find_window_by_id(state, state->captured_win_id);
         if (cap_win) {
             (void)SDL_SetWindowRelativeMouseMode(cap_win, false);
         } else {
             if (state->window) {
                 (void)SDL_SetWindowRelativeMouseMode(state->window, false);
             }
-            if (state->color_win) {
-                (void)SDL_SetWindowRelativeMouseMode(state->color_win, false);
+            for (uint32_t h = 0U; h < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+                if (state->heads[h].win) {
+                    (void)SDL_SetWindowRelativeMouseMode(state->heads[h].win, false);
+                }
             }
         }
         state->captured_win_id = 0U;
     }
     con->mouse_captured = false;
     if (state) {
-        update_color_window_title(state, con);
+        update_all_color_titles(state, con);
     }
 }
 
-static void color_window_destroy(SdlConsoleState *state, Xl1200Console *con) {
-    if (!state) {
+static void compute_color_head_rects(const SdlConsoleState *state, uint32_t h,
+                                     int out_w, int out_h, bool is_fullscreen,
+                                     SDL_FRect *out_dst, SDL_FRect *out_fb) {
+    const SdlColorHead *hd = &state->heads[h];
+    bool is_primary = (h == 0U && state->color_primary);
+    bool has_overlay = is_primary && (state->overlay.render != NULL);
+    int top_h = (is_fullscreen || !has_overlay) ? 0 : XL1200_TOP_MENUBAR_HEIGHT;
+    int avail_h = (out_h > top_h) ? (out_h - top_h) : 1;
+    uint32_t th = (hd->total_h > 0U) ? hd->total_h : hd->fb_h;
+    SDL_FRect dst;
+    compute_letterbox_rect_offset(0.0f, (float)top_h, (float)out_w, (float)avail_h,
+                                  hd->fb_w, th, &dst);
+    if (out_dst) {
+        *out_dst = dst;
+    }
+    if (out_fb) {
+        out_fb->x = dst.x;
+        out_fb->y = dst.y;
+        out_fb->w = dst.w;
+        out_fb->h = (th > 0U && hd->fb_h > 0U)
+                        ? (dst.h * ((float)hd->fb_h / (float)th))
+                        : dst.h;
+    }
+}
+
+static void color_head_destroy(SdlConsoleState *state, uint32_t h, Xl1200Console *con) {
+    if (!state || h >= SDL_CONSOLE_MAX_COLOR_HEADS) {
         return;
     }
-    if (state->captured_win_id != 0U && state->captured_win_id == state->color_win_id) {
+    SdlColorHead *hd = &state->heads[h];
+    if (state->captured_win_id != 0U && state->captured_win_id == hd->win_id) {
         release_mouse_capture(state, con);
     }
-    if (state->color_tex) {
-        SDL_DestroyTexture(state->color_tex);
-        state->color_tex = NULL;
+    if (state->text_input_active && state->text_input_win_id == hd->win_id && hd->win_id != 0U) {
+        stop_active_text_input(state);
     }
-    if (state->color_ren) {
-        SDL_DestroyRenderer(state->color_ren);
-        state->color_ren = NULL;
+    if (hd->tex) {
+        SDL_DestroyTexture(hd->tex);
+        hd->tex = NULL;
     }
-    if (state->color_win) {
-        SDL_DestroyWindow(state->color_win);
-        state->color_win = NULL;
+    if (hd->ren) {
+        SDL_DestroyRenderer(hd->ren);
+        hd->ren = NULL;
     }
-    free(state->color_argb);
-    state->color_argb = NULL;
-    state->color_win_id = 0U;
-    state->color_w = 0U;
-    state->color_h = 0U;
-    state->color_has_frame = false;
-    state->last_color_title[0] = '\0';
+    if (hd->win) {
+        SDL_DestroyWindow(hd->win);
+        hd->win = NULL;
+    }
+    free(hd->argb);
+    hd->argb = NULL;
+    hd->win_id = 0U;
+    hd->fb_w = 0U;
+    hd->fb_h = 0U;
+    hd->total_h = 0U;
+    hd->has_frame = false;
+    hd->last_title[0] = '\0';
 }
 
-static bool color_window_ensure(SdlConsoleState *state, const Xl1200Console *con,
-                                uint32_t w, uint32_t h) {
-    if (!state || w == 0U || h == 0U || w > COLOR_MAX_DIM || h > COLOR_MAX_DIM) {
+static bool color_head_ensure(SdlConsoleState *state, uint32_t h, const Xl1200Console *con,
+                              uint32_t w, uint32_t total_h) {
+    if (!state || h >= SDL_CONSOLE_MAX_COLOR_HEADS ||
+        w == 0U || total_h == 0U || w > COLOR_MAX_DIM || total_h > (COLOR_MAX_DIM + XL1200_STATUS_BAR_HEIGHT)) {
         return false;
     }
-    if (!state->color_win) {
-        const char *board_lbl = (state->color_label[0] != '\0')
-                                    ? state->color_label
-                                    : "Univision UDC-3400 Color";
+    SdlColorHead *hd = &state->heads[h];
+    bool is_primary = (h == 0U && state->color_primary);
+    if (!hd->win) {
+        const char *board_lbl = (hd->label[0] != '\0')
+                                    ? hd->label
+                                    : (is_primary ? "FrameThrower CCU" : "Color Monitor");
         char init_title[160];
+        int init_h = (int)total_h + (is_primary ? XL1200_TOP_MENUBAR_HEIGHT : 0);
         snprintf(init_title, sizeof(init_title),
-                 "Symbolics XL1200 — %.48s (Function-X switches mouse)", board_lbl);
-        state->color_win = SDL_CreateWindow(init_title, (int)w, (int)h, SDL_WINDOW_RESIZABLE);
-        if (!state->color_win) {
+                 "Symbolics XL1200 — %.48s", board_lbl);
+        hd->win = SDL_CreateWindow(init_title, (int)w, init_h, SDL_WINDOW_RESIZABLE);
+        if (!hd->win) {
             return false;
         }
-        state->color_win_id = SDL_GetWindowID(state->color_win);
-        state->color_ren = SDL_CreateRenderer(state->color_win, NULL);
-        if (!state->color_ren) {
-            SDL_DestroyWindow(state->color_win);
-            state->color_win = NULL;
-            state->color_win_id = 0U;
+        hd->win_id = SDL_GetWindowID(hd->win);
+        hd->ren = SDL_CreateRenderer(hd->win, NULL);
+        if (!hd->ren) {
+            SDL_DestroyWindow(hd->win);
+            hd->win = NULL;
+            hd->win_id = 0U;
             return false;
         }
-        state->last_color_title[0] = '\0';
-        update_color_window_title(state, con);
+        hd->last_title[0] = '\0';
+        update_color_head_title(state, h, con);
     }
 
-    bool need_tex = (state->color_tex == NULL);
+    bool need_tex = (hd->tex == NULL);
     if (!need_tex) {
         float tex_w = 0.0f;
         float tex_h = 0.0f;
-        if (!SDL_GetTextureSize(state->color_tex, &tex_w, &tex_h) ||
-            (uint32_t)tex_w != w || (uint32_t)tex_h != h) {
+        if (!SDL_GetTextureSize(hd->tex, &tex_w, &tex_h) ||
+            (uint32_t)tex_w != w || (uint32_t)tex_h != total_h) {
             need_tex = true;
         }
     }
     if (need_tex) {
-        SDL_Texture *new_tex = SDL_CreateTexture(state->color_ren,
+        SDL_Texture *new_tex = SDL_CreateTexture(hd->ren,
                                                  SDL_PIXELFORMAT_ARGB8888,
                                                  SDL_TEXTUREACCESS_STREAMING,
-                                                 (int)w, (int)h);
+                                                 (int)w, (int)total_h);
         if (!new_tex) {
             return false;
         }
         (void)SDL_SetTextureScaleMode(new_tex, SDL_SCALEMODE_LINEAR);
-        if (state->color_tex) {
-            SDL_DestroyTexture(state->color_tex);
+        if (hd->tex) {
+            SDL_DestroyTexture(hd->tex);
         }
-        state->color_tex = new_tex;
+        hd->tex = new_tex;
     }
     return true;
 }
 
-static void color_window_render_present(SdlConsoleState *state) {
-    if (!state || !state->color_ren || state->color_w == 0U || state->color_h == 0U) {
+static void color_head_draw_primary_bezel(SdlConsoleState *state, const Xl1200Console *con) {
+    SdlColorHead *hd = &state->heads[0];
+    if (!state || !con || !state->color_primary || !hd->argb ||
+        hd->fb_w == 0U || hd->total_h < (hd->fb_h + XL1200_STATUS_BAR_HEIGHT)) {
         return;
     }
-    int out_w = (int)state->color_w;
-    int out_h = (int)state->color_h;
-    if (!SDL_GetCurrentRenderOutputSize(state->color_ren, &out_w, &out_h) ||
-        out_w <= 0 || out_h <= 0) {
-        out_w = (int)state->color_w;
-        out_h = (int)state->color_h;
-    }
-    SDL_FRect dst_rect;
-    compute_letterbox_rect_offset(0.0f, 0.0f, (float)out_w, (float)out_h,
-                                  state->color_w, state->color_h, &dst_rect);
-    SDL_SetRenderDrawColor(state->color_ren, 0x18, 0x1B, 0x20, 255);
-    SDL_RenderClear(state->color_ren);
-    if (state->color_tex) {
-        SDL_RenderTexture(state->color_ren, state->color_tex, NULL, &dst_rect);
-    }
-    SDL_RenderPresent(state->color_ren);
+    uint32_t km_id = (uint32_t)state->keymap.profile;
+    (void)render_status_bar_snap(g_powered_off, con->cpu_halted, con->cpu_paused,
+                                 con->mouse_captured, km_id,
+                                 state->has_status_snap ? &state->last_status_snap : NULL,
+                                 &state->color_led_holds,
+                                 hd->argb, hd->fb_w, hd->total_h, hd->fb_h);
 }
 
-void sdl_console_set_color_enabled(Xl1200Console *con, bool enabled) {
-    bool prev_g = g_color_enabled;
-    g_color_enabled = enabled;
+static void color_head_render_present(SdlConsoleState *state, uint32_t h) {
+    if (!state || h >= SDL_CONSOLE_MAX_COLOR_HEADS) {
+        return;
+    }
+    SdlColorHead *hd = &state->heads[h];
+    if (!hd->ren || hd->fb_w == 0U || hd->fb_h == 0U) {
+        return;
+    }
+    bool is_primary = (h == 0U && state->color_primary);
+    uint32_t th = (hd->total_h > 0U) ? hd->total_h : hd->fb_h;
+    int out_w = (int)hd->fb_w;
+    int out_h = (int)th + (is_primary ? XL1200_TOP_MENUBAR_HEIGHT : 0);
+    if (!SDL_GetCurrentRenderOutputSize(hd->ren, &out_w, &out_h) ||
+        out_w <= 0 || out_h <= 0) {
+        out_w = (int)hd->fb_w;
+        out_h = (int)th + (is_primary ? XL1200_TOP_MENUBAR_HEIGHT : 0);
+    }
+    bool is_fs = hd->win && ((SDL_GetWindowFlags(hd->win) & SDL_WINDOW_FULLSCREEN) != 0U);
+    SDL_FRect dst_rect;
+    SDL_FRect fb_rect;
+    compute_color_head_rects(state, h, out_w, out_h, is_fs, &dst_rect, &fb_rect);
+    hd->last_dst_rect = dst_rect;
+    hd->last_fb_rect = fb_rect;
+
+    if (is_primary) {
+        SDL_SetRenderDrawColor(hd->ren, 0, 0, 0, 255);
+    } else {
+        SDL_SetRenderDrawColor(hd->ren, 0x18, 0x1B, 0x20, 255);
+    }
+    SDL_RenderClear(hd->ren);
+    if (hd->tex) {
+        SDL_RenderTexture(hd->ren, hd->tex, NULL, &dst_rect);
+    }
+    bool want_text_input = false;
+    if (is_primary && state->overlay.render != NULL) {
+        state->overlay.render(state->overlay.ctx, hd->ren,
+                              out_w, out_h, is_fs, &want_text_input);
+    }
+    SDL_RenderPresent(hd->ren);
+    if (is_primary) {
+        sync_text_input_for_window(state, hd->win, hd->win_id, want_text_input);
+    }
+}
+
+void sdl_console_set_color_head_enabled(Xl1200Console *con, uint32_t head_idx, bool enabled) {
+    if (head_idx >= SDL_CONSOLE_MAX_COLOR_HEADS) {
+        return;
+    }
+    bool prev_g = g_color_enabled[head_idx];
+    g_color_enabled[head_idx] = enabled;
     if (!prev_g && enabled) {
-        g_color_visible = true;
+        g_color_visible[head_idx] = true;
     }
     if (con && con->sdl_handle) {
         SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
-        bool was_enabled = state->color_enabled;
-        state->color_enabled = enabled;
+        SdlColorHead *hd = &state->heads[head_idx];
+        bool was_enabled = hd->enabled;
+        hd->enabled = enabled;
         if (!enabled) {
-            color_window_destroy(state, con);
+            color_head_destroy(state, head_idx, con);
         } else if (!was_enabled) {
-            state->color_visible = true;
+            hd->visible = g_color_visible[head_idx];
         }
     }
 }
 
-bool sdl_console_is_color_visible(const Xl1200Console *con) {
+bool sdl_console_is_color_head_visible(const Xl1200Console *con, uint32_t head_idx) {
+    if (head_idx >= SDL_CONSOLE_MAX_COLOR_HEADS) {
+        return false;
+    }
     if (con && con->sdl_handle) {
         const SdlConsoleState *state = (const SdlConsoleState *)con->sdl_handle;
-        return state->color_enabled && state->color_visible;
+        return state->heads[head_idx].enabled && state->heads[head_idx].visible;
     }
-    return g_color_enabled && g_color_visible;
+    return g_color_enabled[head_idx] && g_color_visible[head_idx];
 }
 
-void sdl_console_set_color_visible(Xl1200Console *con, bool visible) {
-    g_color_visible = visible;
+void sdl_console_set_color_head_visible(Xl1200Console *con, uint32_t head_idx, bool visible) {
+    if (head_idx >= SDL_CONSOLE_MAX_COLOR_HEADS) {
+        return;
+    }
+    g_color_visible[head_idx] = visible;
     if (!con || !con->sdl_handle) {
         return;
     }
     SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
-    state->color_visible = visible;
+    SdlColorHead *hd = &state->heads[head_idx];
+    hd->visible = visible;
     if (!visible) {
-        if (state->color_win) {
-            if (state->captured_win_id != 0U && state->captured_win_id == state->color_win_id) {
+        if (hd->win) {
+            if (state->captured_win_id != 0U && state->captured_win_id == hd->win_id) {
                 release_mouse_capture(state, con);
             }
-            (void)SDL_HideWindow(state->color_win);
+            (void)SDL_HideWindow(hd->win);
         }
         return;
     }
-    if (!state->color_enabled) {
+    if (!hd->enabled) {
         return;
     }
-    if (state->color_win) {
-        (void)SDL_ShowWindow(state->color_win);
-        (void)SDL_RaiseWindow(state->color_win);
-        if (state->color_has_frame && state->color_argb &&
-            state->color_w > 0U && state->color_h > 0U &&
-            color_window_ensure(state, con, state->color_w, state->color_h)) {
-            SDL_UpdateTexture(state->color_tex, NULL, state->color_argb,
-                              (int)(state->color_w * sizeof(uint32_t)));
+    if (hd->win) {
+        (void)SDL_ShowWindow(hd->win);
+        (void)SDL_RaiseWindow(hd->win);
+        if (hd->has_frame && hd->argb && hd->fb_w > 0U && hd->total_h > 0U &&
+            color_head_ensure(state, head_idx, con, hd->fb_w, hd->total_h)) {
+            if (head_idx == 0U && state->color_primary) {
+                color_head_draw_primary_bezel(state, con);
+            }
+            SDL_UpdateTexture(hd->tex, NULL, hd->argb, (int)(hd->fb_w * sizeof(uint32_t)));
         }
-        update_color_window_title(state, con);
-        color_window_render_present(state);
-    } else if (state->color_has_frame && state->color_argb &&
-               state->color_w > 0U && state->color_h > 0U) {
-        if (color_window_ensure(state, con, state->color_w, state->color_h)) {
-            SDL_UpdateTexture(state->color_tex, NULL, state->color_argb,
-                              (int)(state->color_w * sizeof(uint32_t)));
-            update_color_window_title(state, con);
-            color_window_render_present(state);
+        update_color_head_title(state, head_idx, con);
+        color_head_render_present(state, head_idx);
+    } else if (hd->has_frame && hd->argb && hd->fb_w > 0U && hd->total_h > 0U) {
+        if (color_head_ensure(state, head_idx, con, hd->fb_w, hd->total_h)) {
+            if (head_idx == 0U && state->color_primary) {
+                color_head_draw_primary_bezel(state, con);
+            }
+            SDL_UpdateTexture(hd->tex, NULL, hd->argb, (int)(hd->fb_w * sizeof(uint32_t)));
+            update_color_head_title(state, head_idx, con);
+            color_head_render_present(state, head_idx);
         }
     } else {
-        sdl_console_present_color(con, NULL, COLOR_DEFAULT_WIDTH, COLOR_DEFAULT_HEIGHT,
-                                  false, state->color_label);
+        sdl_console_present_color_head(con, head_idx, NULL,
+                                       COLOR_DEFAULT_WIDTH, COLOR_DEFAULT_HEIGHT,
+                                       false, hd->label);
     }
 }
 
-void sdl_console_present_color(Xl1200Console *con, const uint32_t *rgba,
-                               uint32_t width, uint32_t height,
-                               bool video_on, const char *label) {
-    if (!con || con->headless || !con->sdl_handle) {
+void sdl_console_present_color_head(Xl1200Console *con, uint32_t head_idx,
+                                    const uint32_t *rgba,
+                                    uint32_t width, uint32_t height,
+                                    bool video_on, const char *label) {
+    if (!con || con->headless || !con->sdl_handle || head_idx >= SDL_CONSOLE_MAX_COLOR_HEADS) {
         return;
     }
     SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
-    if (!state->color_enabled) {
+    SdlColorHead *hd = &state->heads[head_idx];
+    if (!hd->enabled) {
         return;
     }
 
-    state->color_video_on = video_on;
+    hd->video_on = video_on;
     if (label && label[0] != '\0') {
-        snprintf(state->color_label, sizeof(state->color_label), "%.63s", label);
+        snprintf(hd->label, sizeof(hd->label), "%.63s", label);
     }
 
     uint32_t w = (width > 0U) ? width : COLOR_DEFAULT_WIDTH;
@@ -1425,42 +1679,142 @@ void sdl_console_present_color(Xl1200Console *con, const uint32_t *rgba,
         return;
     }
 
-    size_t count = (size_t)w * (size_t)h;
-    if (!state->color_argb || state->color_w != w || state->color_h != h) {
-        uint32_t *new_buf = (uint32_t *)malloc(count * sizeof(uint32_t));
+    bool is_primary = (head_idx == 0U && state->color_primary);
+    uint32_t want_total_h = (is_primary && con->status_bar_enabled)
+                                ? (h + XL1200_STATUS_BAR_HEIGHT)
+                                : h;
+    size_t fb_count = (size_t)w * (size_t)h;
+    size_t total_count = (size_t)w * (size_t)want_total_h;
+    if (!hd->argb || hd->fb_w != w || hd->fb_h != h || hd->total_h != want_total_h) {
+        uint32_t *new_buf = (uint32_t *)calloc(total_count, sizeof(uint32_t));
         if (!new_buf) {
             return;
         }
-        free(state->color_argb);
-        state->color_argb = new_buf;
-        state->color_w = w;
-        state->color_h = h;
+        free(hd->argb);
+        hd->argb = new_buf;
+        hd->fb_w = w;
+        hd->fb_h = h;
+        hd->total_h = want_total_h;
     }
 
     if (video_on && rgba != NULL) {
-        memcpy(state->color_argb, rgba, count * sizeof(uint32_t));
+        memcpy(hd->argb, rgba, fb_count * sizeof(uint32_t));
     } else {
-        for (size_t i = 0U; i < count; i++) {
-            state->color_argb[i] = COLOR_STANDBY_BG;
+        for (size_t i = 0U; i < fb_count; i++) {
+            hd->argb[i] = COLOR_STANDBY_BG;
         }
     }
-    state->color_has_frame = true;
+    if (is_primary) {
+        color_head_draw_primary_bezel(state, con);
+    }
+    hd->has_frame = true;
 
-    if (!state->color_visible) {
-        if (state->color_win) {
-            update_color_window_title(state, con);
+    if (!hd->visible && !is_primary) {
+        if (hd->win) {
+            update_color_head_title(state, head_idx, con);
         }
         return;
     }
+    if (is_primary && !hd->visible) {
+        hd->visible = true;
+    }
 
-    if (!color_window_ensure(state, con, w, h)) {
+    if (!color_head_ensure(state, head_idx, con, w, want_total_h)) {
         return;
     }
 
-    SDL_UpdateTexture(state->color_tex, NULL, state->color_argb,
-                      (int)(w * sizeof(uint32_t)));
-    update_color_window_title(state, con);
-    color_window_render_present(state);
+    SDL_UpdateTexture(hd->tex, NULL, hd->argb, (int)(w * sizeof(uint32_t)));
+    update_color_head_title(state, head_idx, con);
+    color_head_render_present(state, head_idx);
+}
+
+void sdl_console_set_color_enabled(Xl1200Console *con, bool enabled) {
+    sdl_console_set_color_head_enabled(con, 0U, enabled);
+}
+
+bool sdl_console_is_color_visible(const Xl1200Console *con) {
+    return sdl_console_is_color_head_visible(con, 0U);
+}
+
+void sdl_console_set_color_visible(Xl1200Console *con, bool visible) {
+    sdl_console_set_color_head_visible(con, 0U, visible);
+}
+
+void sdl_console_present_color(Xl1200Console *con, const uint32_t *rgba,
+                               uint32_t width, uint32_t height,
+                               bool video_on, const char *label) {
+    sdl_console_present_color_head(con, 0U, rgba, width, height, video_on, label);
+}
+
+void sdl_console_set_color_primary(Xl1200Console *con, bool color_primary) {
+    g_color_primary = color_primary;
+    g_bw_visible = !color_primary;
+    if (color_primary) {
+        g_color_enabled[0] = true;
+        g_color_visible[0] = true;
+    }
+    if (!con || !con->sdl_handle) {
+        return;
+    }
+    SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+    if (state->color_primary == color_primary) {
+        return;
+    }
+    stop_active_text_input(state);
+    state->color_primary = color_primary;
+    state->bw_visible = !color_primary;
+    if (state->window) {
+        if (state->bw_visible) {
+            (void)SDL_ShowWindow(state->window);
+        } else {
+            if (state->captured_win_id == state->main_win_id) {
+                release_mouse_capture(state, con);
+            }
+            (void)SDL_HideWindow(state->window);
+        }
+    }
+    if (color_primary) {
+        state->heads[0].enabled = true;
+        state->heads[0].visible = true;
+    }
+    update_all_color_titles(state, con);
+}
+
+bool sdl_console_is_color_primary(const Xl1200Console *con) {
+    if (con && con->sdl_handle) {
+        const SdlConsoleState *state = (const SdlConsoleState *)con->sdl_handle;
+        return state->color_primary;
+    }
+    return g_color_primary;
+}
+
+void sdl_console_set_bw_visible(Xl1200Console *con, bool visible) {
+    g_bw_visible = visible;
+    if (!con || !con->sdl_handle) {
+        return;
+    }
+    SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+    state->bw_visible = visible;
+    if (state->window) {
+        if (visible) {
+            (void)SDL_ShowWindow(state->window);
+            (void)SDL_RaiseWindow(state->window);
+            __atomic_store_n(&con->vram_dirty, true, __ATOMIC_RELEASE);
+        } else {
+            if (state->captured_win_id == state->main_win_id) {
+                release_mouse_capture(state, con);
+            }
+            (void)SDL_HideWindow(state->window);
+        }
+    }
+}
+
+bool sdl_console_is_bw_visible(const Xl1200Console *con) {
+    if (con && con->sdl_handle) {
+        const SdlConsoleState *state = (const SdlConsoleState *)con->sdl_handle;
+        return state->bw_visible;
+    }
+    return g_bw_visible;
 }
 
 /* ========================================================================== *
@@ -1500,6 +1854,9 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     state->tape_target_id = g_tape_target_id;
     state->ui_cb = g_ui_callbacks;
     state->overlay = g_ui_overlay;
+    state->pv_mouse = g_pv_mouse_sink;
+    state->color_primary = g_color_primary;
+    state->bw_visible = g_color_primary ? false : g_bw_visible;
     snprintf(state->cdrom_label, sizeof(state->cdrom_label), "%s", g_cdrom_label);
     snprintf(state->tape_label, sizeof(state->tape_label), "%s", g_tape_label);
     ivory_keymap_init(&state->keymap, (IvoryKeymapId)g_active_keymap_id);
@@ -1513,8 +1870,12 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     }
 
     int init_win_h = (int)total_h + XL1200_TOP_MENUBAR_HEIGHT;
+    SDL_WindowFlags bw_flags = SDL_WINDOW_RESIZABLE;
+    if (!state->bw_visible) {
+        bw_flags |= SDL_WINDOW_HIDDEN;
+    }
     state->window = SDL_CreateWindow(title ? title : "Symbolics XL1200 Console",
-                                     (int)vw, init_win_h, SDL_WINDOW_RESIZABLE);
+                                     (int)vw, init_win_h, bw_flags);
     if (!state->window) {
         free(state->pixels);
         free(state);
@@ -1550,16 +1911,22 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
 
     state->owner = con;
     state->main_win_id = SDL_GetWindowID(state->window);
-    state->color_win_id = 0U;
     state->captured_win_id = 0U;
-    state->color_enabled = g_color_enabled;
-    state->color_visible = g_color_visible;
+    for (uint32_t h = 0U; h < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+        state->heads[h].enabled = g_color_enabled[h];
+        state->heads[h].visible = g_color_visible[h];
+    }
+    if (state->color_primary) {
+        state->heads[0].enabled = true;
+        state->heads[0].visible = true;
+    }
     con->sdl_handle = state;
     g_sdl_active_state = state;
     con->mouse_captured = false;
     con->shutdown_armed = false;
     state->mouse_captured_local = false;
     state->text_input_active = false;
+    state->text_input_win_id = 0U;
     compute_console_rects(state, (int)vw, init_win_h, false,
                           &state->last_dst_rect, &state->last_vram_rect);
     __atomic_store_n(&con->vram_dirty, true, __ATOMIC_RELEASE);
@@ -1572,12 +1939,11 @@ void sdl_console_close(Xl1200Console *con) {
     }
 
     SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
-    if (state->text_input_active && state->window) {
-        (void)SDL_StopTextInput(state->window);
-        state->text_input_active = false;
-    }
+    stop_active_text_input(state);
     release_mouse_capture(state, con);
-    color_window_destroy(state, con);
+    for (uint32_t h = 0U; h < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+        color_head_destroy(state, h, con);
+    }
     if (g_sdl_active_state == state) {
         g_sdl_active_state = NULL;
     }
@@ -1609,6 +1975,8 @@ bool sdl_console_prepare_frame(Xl1200Console *con, const IvoryMem *mem) {
         release_mouse_capture(state, con);
     }
     state->mouse_captured_local = con->mouse_captured;
+    capture_status_snap(mem, &state->last_status_snap);
+    state->has_status_snap = true;
 
     /* Adapt backing pixel buffer if SCN2674 raster, overscan trim, or status bar changed. */
     uint32_t want_vw = XL1200_CONSOLE_WIDTH;
@@ -1652,66 +2020,90 @@ void sdl_console_flush_present(Xl1200Console *con, bool texture_dirty) {
         return;
     }
 
-    float tex_w = 0.0f;
-    float tex_h = 0.0f;
-    if (SDL_GetTextureSize(state->texture, &tex_w, &tex_h) &&
-        ((uint32_t)tex_w != state->width || (uint32_t)tex_h != state->height)) {
-        SDL_Texture *new_tex = SDL_CreateTexture(state->renderer,
-                                                 SDL_PIXELFORMAT_ARGB8888,
-                                                 SDL_TEXTUREACCESS_STREAMING,
-                                                 (int)state->width, (int)state->height);
-        if (new_tex) {
-            (void)SDL_SetTextureScaleMode(new_tex, SDL_SCALEMODE_LINEAR);
-            SDL_DestroyTexture(state->texture);
-            state->texture = new_tex;
-            texture_dirty = true;
+    if (state->bw_visible) {
+        float tex_w = 0.0f;
+        float tex_h = 0.0f;
+        if (SDL_GetTextureSize(state->texture, &tex_w, &tex_h) &&
+            ((uint32_t)tex_w != state->width || (uint32_t)tex_h != state->height)) {
+            SDL_Texture *new_tex = SDL_CreateTexture(state->renderer,
+                                                     SDL_PIXELFORMAT_ARGB8888,
+                                                     SDL_TEXTUREACCESS_STREAMING,
+                                                     (int)state->width, (int)state->height);
+            if (new_tex) {
+                (void)SDL_SetTextureScaleMode(new_tex, SDL_SCALEMODE_LINEAR);
+                SDL_DestroyTexture(state->texture);
+                state->texture = new_tex;
+                texture_dirty = true;
+            }
+        }
+
+        if (texture_dirty) {
+            SDL_UpdateTexture(state->texture, NULL, state->pixels,
+                              (int)(state->width * sizeof(uint32_t)));
+        }
+
+        int out_w = (int)state->width;
+        int out_h = (int)state->height + (state->color_primary ? 0 : XL1200_TOP_MENUBAR_HEIGHT);
+        if (!SDL_GetCurrentRenderOutputSize(state->renderer, &out_w, &out_h) ||
+            out_w <= 0 || out_h <= 0) {
+            out_w = (int)state->width;
+            out_h = (int)state->height + (state->color_primary ? 0 : XL1200_TOP_MENUBAR_HEIGHT);
+        }
+
+        bool is_fullscreen = state->window &&
+                             ((SDL_GetWindowFlags(state->window) & SDL_WINDOW_FULLSCREEN) != 0U);
+        SDL_FRect dst_rect;
+        SDL_FRect vram_rect;
+        if (state->color_primary) {
+            /* B&W debug view: no microui top menu bar on secondary B&W window */
+            compute_letterbox_rect_offset(0.0f, 0.0f, (float)out_w, (float)out_h,
+                                          state->width, state->height, &dst_rect);
+            vram_rect = dst_rect;
+            if (state->height > 0U) {
+                vram_rect.h = dst_rect.h * ((float)state->vram_h / (float)state->height);
+            }
+        } else {
+            compute_console_rects(state, out_w, out_h, is_fullscreen, &dst_rect, &vram_rect);
+        }
+        state->last_dst_rect = dst_rect;
+        state->last_vram_rect = vram_rect;
+
+        SDL_SetRenderDrawColor(state->renderer, 0, 0, 0, 255);
+        SDL_RenderClear(state->renderer);
+        SDL_RenderTexture(state->renderer, state->texture, NULL, &dst_rect);
+
+        if (!state->color_primary) {
+            bool want_text_input = false;
+            if (state->overlay.render != NULL) {
+                state->overlay.render(state->overlay.ctx, state->renderer,
+                                      out_w, out_h, is_fullscreen, &want_text_input);
+            }
+            SDL_RenderPresent(state->renderer);
+            sync_text_input_for_window(state, state->window, state->main_win_id, want_text_input);
+        } else {
+            SDL_RenderPresent(state->renderer);
         }
     }
 
-    if (texture_dirty) {
-        SDL_UpdateTexture(state->texture, NULL, state->pixels,
-                          (int)(state->width * sizeof(uint32_t)));
-    }
-
-    int out_w = (int)state->width;
-    int out_h = (int)state->height + XL1200_TOP_MENUBAR_HEIGHT;
-    if (!SDL_GetCurrentRenderOutputSize(state->renderer, &out_w, &out_h) ||
-        out_w <= 0 || out_h <= 0) {
-        out_w = (int)state->width;
-        out_h = (int)state->height + XL1200_TOP_MENUBAR_HEIGHT;
-    }
-
-    bool is_fullscreen = state->window &&
-                         ((SDL_GetWindowFlags(state->window) & SDL_WINDOW_FULLSCREEN) != 0U);
-    SDL_FRect dst_rect;
-    SDL_FRect vram_rect;
-    compute_console_rects(state, out_w, out_h, is_fullscreen, &dst_rect, &vram_rect);
-    state->last_dst_rect = dst_rect;
-    state->last_vram_rect = vram_rect;
-
-    SDL_SetRenderDrawColor(state->renderer, 0, 0, 0, 255);
-    SDL_RenderClear(state->renderer);
-    SDL_RenderTexture(state->renderer, state->texture, NULL, &dst_rect);
-
-    bool want_text_input = false;
-    if (state->overlay.render != NULL) {
-        state->overlay.render(state->overlay.ctx, state->renderer,
-                              out_w, out_h, is_fullscreen, &want_text_input);
-    }
-
-    SDL_RenderPresent(state->renderer);
-
-    bool should_text = want_text_input && !state->mouse_captured_local;
-    if (should_text && !state->text_input_active) {
-        if (state->window) {
-            (void)SDL_StartTextInput(state->window);
+    /* When FrameThrower --color-primary is active, refresh primary Color window overlay + bezel every frame */
+    if (state->color_primary) {
+        SdlColorHead *hd0 = &state->heads[0];
+        if (!hd0->has_frame || !hd0->win) {
+            sdl_console_present_color_head(con, 0U, NULL,
+                                           COLOR_DEFAULT_WIDTH, COLOR_DEFAULT_HEIGHT,
+                                           false,
+                                           hd0->label[0] ? hd0->label : "FrameThrower CCU");
+        } else {
+            if (con->status_bar_enabled && hd0->argb &&
+                hd0->total_h >= (hd0->fb_h + XL1200_STATUS_BAR_HEIGHT)) {
+                color_head_draw_primary_bezel(state, con);
+                if (hd0->tex) {
+                    SDL_UpdateTexture(hd0->tex, NULL, hd0->argb, (int)(hd0->fb_w * sizeof(uint32_t)));
+                }
+            }
+            update_color_head_title(state, 0U, con);
+            color_head_render_present(state, 0U);
         }
-        state->text_input_active = true;
-    } else if (!should_text && state->text_input_active) {
-        if (state->window) {
-            (void)SDL_StopTextInput(state->window);
-        }
-        state->text_input_active = false;
     }
 }
 
@@ -1791,34 +2183,144 @@ static uint8_t sdl_button_to_bit(uint8_t sdl_button) {
     return 0U;
 }
 
+static int find_color_head_by_win_id(const SdlConsoleState *state, SDL_WindowID wid) {
+    if (!state || wid == 0U) {
+        return -1;
+    }
+    for (uint32_t h = 0U; h < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+        if (state->heads[h].win_id != 0U && state->heads[h].win_id == wid) {
+            return (int)h;
+        }
+    }
+    return -1;
+}
+
+static bool map_window_point_to_guest(const SdlConsoleState *state, const Xl1200Console *con,
+                                      SDL_WindowID wid, float mx, float my,
+                                      uint8_t *out_screen_id, uint16_t *out_x, uint16_t *out_y) {
+    if (!state || !con) {
+        return false;
+    }
+    if (wid == 0U) {
+        wid = state->color_primary ? state->heads[0].win_id : state->main_win_id;
+    }
+    if (wid == 0U) {
+        return false;
+    }
+    if (wid == state->main_win_id) {
+        SDL_FRect vr = state->last_vram_rect;
+        if (vr.w <= 0.0f || vr.h <= 0.0f ||
+            mx < vr.x || mx >= (vr.x + vr.w) || my < vr.y || my >= (vr.y + vr.h)) {
+            return false;
+        }
+        uint32_t vx = 0U, vy = 0U, vw = XL1200_CONSOLE_WIDTH, vh = XL1200_CONSOLE_HEIGHT;
+        resolve_viewport(con, &vx, &vy, &vw, &vh);
+        bool use_trim = (con->overscan_trim && state->width < ((con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH));
+        uint32_t base_x = use_trim ? vx : 0U;
+        uint32_t base_y = use_trim ? vy : 0U;
+        uint32_t span_w = use_trim ? vw : ((con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH);
+        uint32_t span_h = use_trim ? vh : ((con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT);
+        float nx = (mx - vr.x) / vr.w;
+        float ny = (my - vr.y) / vr.h;
+        if (nx < 0.0f) nx = 0.0f;
+        if (nx > 1.0f) nx = 1.0f;
+        if (ny < 0.0f) ny = 0.0f;
+        if (ny > 1.0f) ny = 1.0f;
+        uint32_t gx = base_x + (uint32_t)(nx * (float)(span_w > 0U ? span_w - 1U : 0U));
+        uint32_t gy = base_y + (uint32_t)(ny * (float)(span_h > 0U ? span_h - 1U : 0U));
+        if (gx > 4095U) gx = 4095U;
+        if (gy > 4095U) gy = 4095U;
+        *out_screen_id = 0U;
+        *out_x = (uint16_t)gx;
+        *out_y = (uint16_t)gy;
+        return true;
+    }
+    int hi = find_color_head_by_win_id(state, wid);
+    if (hi < 0) {
+        return false;
+    }
+    const SdlColorHead *hd = &state->heads[(uint32_t)hi];
+    SDL_FRect fr = hd->last_fb_rect;
+    if (fr.w <= 0.0f || fr.h <= 0.0f || hd->fb_w == 0U || hd->fb_h == 0U ||
+        mx < fr.x || mx >= (fr.x + fr.w) || my < fr.y || my >= (fr.y + fr.h)) {
+        return false;
+    }
+    float nx = (mx - fr.x) / fr.w;
+    float ny = (my - fr.y) / fr.h;
+    if (nx < 0.0f) nx = 0.0f;
+    if (nx > 1.0f) nx = 1.0f;
+    if (ny < 0.0f) ny = 0.0f;
+    if (ny > 1.0f) ny = 1.0f;
+    uint32_t gx = (uint32_t)(nx * (float)(hd->fb_w - 1U));
+    uint32_t gy = (uint32_t)(ny * (float)(hd->fb_h - 1U));
+    if (gx > 4095U) gx = 4095U;
+    if (gy > 4095U) gy = 4095U;
+    *out_screen_id = (uint8_t)(hi + 1);
+    *out_x = (uint16_t)gx;
+    *out_y = (uint16_t)gy;
+    return true;
+}
+
 void sdl_console_poll_events(Xl1200Console *con) {
     if (!con || con->headless || !con->sdl_handle) {
         return;
     }
 
     SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
-    if (con->cpu_paused && con->mouse_captured) {
+    bool pv_abs = (state->pv_mouse.is_abs_active != NULL &&
+                   state->pv_mouse.is_abs_active(state->pv_mouse.ctx));
+    if ((con->cpu_paused || pv_abs) && con->mouse_captured) {
         release_mouse_capture(state, con);
     }
     state->mouse_captured_local = con->mouse_captured;
 
-    int win_w = (int)state->width;
-    int win_h = (int)state->height + XL1200_TOP_MENUBAR_HEIGHT;
-    bool is_fullscreen = false;
+    /* Update B&W rects */
+    int bw_w = (int)state->width;
+    int bw_h = (int)state->height + (state->color_primary ? 0 : XL1200_TOP_MENUBAR_HEIGHT);
+    bool bw_fs = false;
     if (state->window) {
-        int gw = 0;
-        int gh = 0;
+        int gw = 0, gh = 0;
         if (SDL_GetWindowSize(state->window, &gw, &gh) && gw > 0 && gh > 0) {
-            win_w = gw;
-            win_h = gh;
+            bw_w = gw;
+            bw_h = gh;
         }
-        is_fullscreen = (SDL_GetWindowFlags(state->window) & SDL_WINDOW_FULLSCREEN) != 0U;
+        bw_fs = (SDL_GetWindowFlags(state->window) & SDL_WINDOW_FULLSCREEN) != 0U;
     }
     SDL_FRect dst_rect;
     SDL_FRect vram_rect;
-    compute_console_rects(state, win_w, win_h, is_fullscreen, &dst_rect, &vram_rect);
+    if (state->color_primary) {
+        compute_letterbox_rect_offset(0.0f, 0.0f, (float)bw_w, (float)bw_h,
+                                      state->width, state->height, &dst_rect);
+        vram_rect = dst_rect;
+        if (state->height > 0U) {
+            vram_rect.h = dst_rect.h * ((float)state->vram_h / (float)state->height);
+        }
+    } else {
+        compute_console_rects(state, bw_w, bw_h, bw_fs, &dst_rect, &vram_rect);
+    }
     state->last_dst_rect = dst_rect;
     state->last_vram_rect = vram_rect;
+
+    /* Update primary window dims for microui overlay */
+    SDL_WindowID primary_win_id = state->main_win_id;
+    int prim_w = bw_w;
+    int prim_h = bw_h;
+    bool prim_fs = bw_fs;
+    if (state->color_primary && state->heads[0].win) {
+        primary_win_id = state->heads[0].win_id;
+        int gw = 0, gh = 0;
+        if (SDL_GetWindowSize(state->heads[0].win, &gw, &gh) && gw > 0 && gh > 0) {
+            prim_w = gw;
+            prim_h = gh;
+        } else {
+            prim_w = (int)(state->heads[0].fb_w ? state->heads[0].fb_w : COLOR_DEFAULT_WIDTH);
+            prim_h = (int)(state->heads[0].total_h ? state->heads[0].total_h : COLOR_DEFAULT_HEIGHT) +
+                     XL1200_TOP_MENUBAR_HEIGHT;
+        }
+        prim_fs = (SDL_GetWindowFlags(state->heads[0].win) & SDL_WINDOW_FULLSCREEN) != 0U;
+        compute_color_head_rects(state, 0U, prim_w, prim_h, prim_fs,
+                                 &state->heads[0].last_dst_rect, &state->heads[0].last_fb_rect);
+    }
 
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
@@ -1826,27 +2328,72 @@ void sdl_console_poll_events(Xl1200Console *con) {
             con->quit_requested = true;
             continue;
         }
-        if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
-            if (state->color_win_id != 0U && ev.window.windowID == state->color_win_id) {
-                if (state->captured_win_id == state->color_win_id) {
-                    release_mouse_capture(state, con);
-                }
-                state->color_visible = false;
-                g_color_visible = false;
-                if (state->color_win) {
-                    (void)SDL_HideWindow(state->color_win);
-                }
-            } else if (state->main_win_id == 0U || ev.window.windowID == state->main_win_id) {
-                con->quit_requested = true;
+        if (ev.type == SDL_EVENT_CLIPBOARD_UPDATE) {
+            if (state->pv_mouse.on_clipboard_update != NULL) {
+                state->pv_mouse.on_clipboard_update(state->pv_mouse.ctx);
             }
             continue;
         }
-        if ((ev.type == SDL_EVENT_WINDOW_EXPOSED ||
-             ev.type == SDL_EVENT_WINDOW_RESIZED ||
-             ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) &&
-            state->color_win_id != 0U && ev.window.windowID == state->color_win_id) {
-            if (state->color_visible && state->color_ren) {
-                color_window_render_present(state);
+        if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            int hi = find_color_head_by_win_id(state, ev.window.windowID);
+            if (hi >= 0) {
+                if (hi == 0 && state->color_primary) {
+                    con->quit_requested = true;
+                } else {
+                    SdlColorHead *hd = &state->heads[(uint32_t)hi];
+                    if (state->captured_win_id == hd->win_id) {
+                        release_mouse_capture(state, con);
+                    }
+                    hd->visible = false;
+                    g_color_visible[(uint32_t)hi] = false;
+                    if (hd->win) {
+                        (void)SDL_HideWindow(hd->win);
+                    }
+                }
+            } else if (state->main_win_id == 0U || ev.window.windowID == state->main_win_id) {
+                if (state->color_primary) {
+                    if (state->captured_win_id == state->main_win_id) {
+                        release_mouse_capture(state, con);
+                    }
+                    state->bw_visible = false;
+                    g_bw_visible = false;
+                    if (state->window) {
+                        (void)SDL_HideWindow(state->window);
+                    }
+                } else {
+                    con->quit_requested = true;
+                }
+            }
+            continue;
+        }
+        if (ev.type == SDL_EVENT_WINDOW_EXPOSED ||
+            ev.type == SDL_EVENT_WINDOW_RESIZED ||
+            ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            int hi = find_color_head_by_win_id(state, ev.window.windowID);
+            if (hi >= 0) {
+                SdlColorHead *hd = &state->heads[(uint32_t)hi];
+                if ((hd->visible || (hi == 0 && state->color_primary)) && hd->ren) {
+                    color_head_render_present(state, (uint32_t)hi);
+                }
+                continue;
+            }
+        }
+        if (ev.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
+            if (pv_abs && state->pv_mouse.on_abs_mouse != NULL) {
+                uint8_t cur_btns = sdl_mouse_mask_to_buttons(SDL_GetMouseState(NULL, NULL));
+                if (ev.window.windowID == state->main_win_id) {
+                    state->pv_mouse.on_abs_mouse(state->pv_mouse.ctx, 0U,
+                                                 state->last_bw_abs_x, state->last_bw_abs_y,
+                                                 false, cur_btns, 0);
+                } else {
+                    int hi = find_color_head_by_win_id(state, ev.window.windowID);
+                    if (hi >= 0) {
+                        SdlColorHead *hd = &state->heads[(uint32_t)hi];
+                        state->pv_mouse.on_abs_mouse(state->pv_mouse.ctx, (uint8_t)(hi + 1),
+                                                     hd->last_abs_x, hd->last_abs_y,
+                                                     false, cur_btns, 0);
+                    }
+                }
             }
             continue;
         }
@@ -1857,21 +2404,16 @@ void sdl_console_poll_events(Xl1200Console *con) {
                 state->rctrl_chorded = false;
                 release_mouse_capture(state, con);
             }
-            if (state->main_win_id == 0U || ev.window.windowID == state->main_win_id) {
-                state->rctrl_down = false;
-                state->rctrl_chorded = false;
-                if (state->text_input_active && state->window) {
-                    (void)SDL_StopTextInput(state->window);
-                    state->text_input_active = false;
-                }
-            } else if (state->color_win_id != 0U && ev.window.windowID == state->color_win_id) {
-                state->rctrl_down = false;
-                state->rctrl_chorded = false;
+            state->rctrl_down = false;
+            state->rctrl_chorded = false;
+            if (state->text_input_active &&
+                (state->text_input_win_id == 0U || ev.window.windowID == state->text_input_win_id)) {
+                stop_active_text_input(state);
             }
             continue;
         }
 
-        /* 1. Captured mode (EITHER main or color window): exclusive SLB keyboard + relative mouse */
+        /* 1. Captured mode (any window): exclusive SLB keyboard + relative mouse */
         if (con->mouse_captured) {
             if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP) {
                 bool is_down = (ev.type == SDL_EVENT_KEY_DOWN);
@@ -1934,17 +2476,18 @@ void sdl_console_poll_events(Xl1200Console *con) {
         }
 
         SDL_WindowID ev_win = sdl_event_window_id(&ev);
-        bool is_color_win = (state->color_win_id != 0U && ev_win == state->color_win_id);
+        bool is_primary_win = (ev_win == 0U) ||
+                              (primary_win_id != 0U && ev_win == primary_win_id);
 
-        /* 2. Uncaptured mode: offer main-window events only to microui overlay */
-        if (!is_color_win && state->overlay.handle_event != NULL) {
+        /* 2. Uncaptured mode: offer primary-window events first to microui overlay */
+        if (is_primary_win && state->overlay.handle_event != NULL) {
             if (state->overlay.handle_event(state->overlay.ctx, &ev,
-                                            win_w, win_h, is_fullscreen)) {
+                                            prim_w, prim_h, prim_fs)) {
                 continue;
             }
         }
 
-        /* 3. Uncaptured keyboard input (BOTH main & color windows) -> Symbolics SLB */
+        /* 3. Uncaptured keyboard input (ALL windows) -> Symbolics SLB */
         if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP) {
             bool is_down = (ev.type == SDL_EVENT_KEY_DOWN);
             sdl_dispatch_key_event(state, con, (uint32_t)ev.key.scancode,
@@ -1952,24 +2495,112 @@ void sdl_console_poll_events(Xl1200Console *con) {
             continue;
         }
 
-        /* 4. Click-to-capture on EITHER window (uncaptured hover never pushes raw coords) */
+        /* 4. IVPV Uncaptured Multi-Head Absolute Host Pointer Routing (screens 0..4) */
+        if (pv_abs && state->pv_mouse.on_abs_mouse != NULL) {
+            if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+                uint8_t sid = 0U;
+                uint16_t gx = 0U, gy = 0U;
+                if (map_window_point_to_guest(state, con, ev_win, ev.motion.x, ev.motion.y,
+                                              &sid, &gx, &gy)) {
+                    if (sid == 0U) {
+                        state->last_bw_abs_x = gx;
+                        state->last_bw_abs_y = gy;
+                    } else if (sid <= SDL_CONSOLE_MAX_COLOR_HEADS) {
+                        state->heads[sid - 1U].last_abs_x = gx;
+                        state->heads[sid - 1U].last_abs_y = gy;
+                    }
+                    uint8_t btns = sdl_mouse_mask_to_buttons(ev.motion.state);
+                    state->pv_mouse.on_abs_mouse(state->pv_mouse.ctx, sid, gx, gy, true, btns, 0);
+                }
+                continue;
+            }
+            if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                uint8_t sid = 0U;
+                uint16_t gx = 0U, gy = 0U;
+                if (map_window_point_to_guest(state, con, ev_win, ev.button.x, ev.button.y,
+                                              &sid, &gx, &gy)) {
+                    if (sid == 0U) {
+                        state->last_bw_abs_x = gx;
+                        state->last_bw_abs_y = gy;
+                    } else if (sid <= SDL_CONSOLE_MAX_COLOR_HEADS) {
+                        state->heads[sid - 1U].last_abs_x = gx;
+                        state->heads[sid - 1U].last_abs_y = gy;
+                    }
+                    uint8_t btns = sdl_mouse_mask_to_buttons(SDL_GetMouseState(NULL, NULL));
+                    uint8_t bit = sdl_button_to_bit(ev.button.button);
+                    if (bit != 0U) {
+                        btns = ev.button.down ? (uint8_t)(btns | bit) : (uint8_t)(btns & (uint8_t)~bit);
+                    }
+                    state->pv_mouse.on_abs_mouse(state->pv_mouse.ctx, sid, gx, gy, true, btns, 0);
+                }
+                continue;
+            }
+            if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
+                uint8_t sid = 0U;
+                uint16_t gx = 0U, gy = 0U;
+                bool ok = false;
+                if (ev_win == state->main_win_id) {
+                    sid = 0U;
+                    gx = state->last_bw_abs_x;
+                    gy = state->last_bw_abs_y;
+                    ok = true;
+                } else {
+                    int hi = find_color_head_by_win_id(state, ev_win);
+                    if (hi >= 0) {
+                        sid = (uint8_t)(hi + 1);
+                        gx = state->heads[(uint32_t)hi].last_abs_x;
+                        gy = state->heads[(uint32_t)hi].last_abs_y;
+                        ok = true;
+                    }
+                }
+                if (ok) {
+                    int32_t wy = (int32_t)ev.wheel.y;
+                    if (wy == 0 && ev.wheel.y > 0.0f) wy = 1;
+                    if (wy == 0 && ev.wheel.y < 0.0f) wy = -1;
+                    if (wy > 127) wy = 127;
+                    if (wy < -127) wy = -127;
+                    uint8_t btns = sdl_mouse_mask_to_buttons(SDL_GetMouseState(NULL, NULL));
+                    state->pv_mouse.on_abs_mouse(state->pv_mouse.ctx, sid, gx, gy, true, btns, (int8_t)wy);
+                }
+                continue;
+            }
+        }
+
+        /* 5. Relative Click-to-capture on ANY window (when IVPV abs mouse is inactive) */
         if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-            if (is_color_win) {
-                if (!con->cpu_paused && state->color_win &&
-                    SDL_SetWindowRelativeMouseMode(state->color_win, true)) {
+            int hi = find_color_head_by_win_id(state, ev_win);
+            if (hi >= 0) {
+                SdlColorHead *hd = &state->heads[(uint32_t)hi];
+                bool ok_cap = !con->cpu_paused && hd->win != NULL;
+                if (ok_cap && hi == 0 && state->color_primary) {
+                    float mx = ev.button.x;
+                    float my = ev.button.y;
+                    SDL_FRect fr = hd->last_fb_rect;
+                    bool inside_fb = (ev.button.button == SDL_BUTTON_LEFT &&
+                                      mx >= fr.x && mx < (fr.x + fr.w) &&
+                                      my >= fr.y && my < (fr.y + fr.h));
+                    bool ov_allows = (state->overlay.allow_mouse_capture == NULL) ||
+                                     state->overlay.allow_mouse_capture(state->overlay.ctx);
+                    ok_cap = inside_fb && ov_allows;
+                }
+                if (ok_cap && SDL_SetWindowRelativeMouseMode(hd->win, true)) {
                     uint8_t bit = sdl_button_to_bit(ev.button.button);
                     state->captured_buttons = (uint8_t)(con->mouse_buttons & 0x07U);
                     state->swallow_buttons = bit;
                     con->mouse_captured = true;
                     state->mouse_captured_local = true;
-                    state->captured_win_id = state->color_win_id;
+                    state->captured_win_id = hd->win_id;
                     state->rctrl_down = false;
                     state->rctrl_chorded = false;
-                    if (state->text_input_active && state->window) {
-                        (void)SDL_StopTextInput(state->window);
-                        state->text_input_active = false;
+                    if (hi == 0 && state->color_primary && state->overlay.handle_event != NULL) {
+                        SDL_Event up_ev = ev;
+                        up_ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
+                        up_ev.button.down = false;
+                        (void)state->overlay.handle_event(state->overlay.ctx, &up_ev,
+                                                          prim_w, prim_h, prim_fs);
                     }
-                    update_color_window_title(state, con);
+                    stop_active_text_input(state);
+                    update_all_color_titles(state, con);
                 }
             } else if (ev.button.button == SDL_BUTTON_LEFT) {
                 float mx = ev.button.x;
@@ -1977,7 +2608,8 @@ void sdl_console_poll_events(Xl1200Console *con) {
                 bool inside_vram = (mx >= vram_rect.x && mx < (vram_rect.x + vram_rect.w) &&
                                     my >= vram_rect.y && my < (vram_rect.y + vram_rect.h));
                 if (inside_vram && !con->cpu_paused) {
-                    bool ov_allows = (state->overlay.allow_mouse_capture == NULL) ||
+                    bool ov_allows = state->color_primary ||
+                                     (state->overlay.allow_mouse_capture == NULL) ||
                                      state->overlay.allow_mouse_capture(state->overlay.ctx);
                     if (ov_allows && state->window &&
                         SDL_SetWindowRelativeMouseMode(state->window, true)) {
@@ -1988,18 +2620,15 @@ void sdl_console_poll_events(Xl1200Console *con) {
                         state->captured_win_id = state->main_win_id;
                         state->rctrl_down = false;
                         state->rctrl_chorded = false;
-                        if (state->overlay.handle_event != NULL) {
+                        if (!state->color_primary && state->overlay.handle_event != NULL) {
                             SDL_Event up_ev = ev;
                             up_ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
                             up_ev.button.down = false;
                             (void)state->overlay.handle_event(state->overlay.ctx, &up_ev,
-                                                              win_w, win_h, is_fullscreen);
+                                                              prim_w, prim_h, prim_fs);
                         }
-                        if (state->text_input_active) {
-                            (void)SDL_StopTextInput(state->window);
-                            state->text_input_active = false;
-                        }
-                        update_color_window_title(state, con);
+                        stop_active_text_input(state);
+                        update_all_color_titles(state, con);
                     }
                 }
             }
@@ -2014,6 +2643,9 @@ void sdl_console_poll_events(Xl1200Console *con) {
 #define VIDEO_REC_RING_SLOTS 2U
 
 typedef struct VideoRecSlot {
+    bool            is_color;
+    uint32_t       *color_argb;
+    uint32_t        color_cap;
     uint32_t       *vram_bits;
     uint32_t        vram_cap;
     uint32_t        vram_words;
@@ -2135,16 +2767,23 @@ static void *video_rec_worker_main(void *arg) {
         bool write_ok = !had_err;
         if (write_ok) {
             const VideoRecSlot *s = &w->slots[slot_idx];
-            blit_vram_region_u32(s->vram_bits, s->vram_words, s->video_ctrl,
-                                 s->full_w, s->full_h, s->words_per_line,
-                                 s->src_x, s->src_y,
-                                 rec->argb_buf, rec->width, s->blit_h);
-            if (s->draw_bar && rec->height >= (s->blit_h + XL1200_STATUS_BAR_HEIGHT)) {
-                (void)render_status_bar_snap(false, s->cpu_halted, s->cpu_paused,
-                                             s->mouse_captured, s->keymap_id,
-                                             &s->status, &w->holds,
-                                             rec->argb_buf, rec->width, rec->height,
-                                             rec->height - XL1200_STATUS_BAR_HEIGHT);
+            if (s->is_color && s->color_argb) {
+                size_t npx = (size_t)rec->width * (size_t)rec->height;
+                if (npx <= (size_t)s->color_cap) {
+                    memcpy(rec->argb_buf, s->color_argb, npx * sizeof(uint32_t));
+                }
+            } else {
+                blit_vram_region_u32(s->vram_bits, s->vram_words, s->video_ctrl,
+                                     s->full_w, s->full_h, s->words_per_line,
+                                     s->src_x, s->src_y,
+                                     rec->argb_buf, rec->width, s->blit_h);
+                if (s->draw_bar && rec->height >= (s->blit_h + XL1200_STATUS_BAR_HEIGHT)) {
+                    (void)render_status_bar_snap(false, s->cpu_halted, s->cpu_paused,
+                                                 s->mouse_captured, s->keymap_id,
+                                                 &s->status, &w->holds,
+                                                 rec->argb_buf, rec->width, rec->height,
+                                                 rec->height - XL1200_STATUS_BAR_HEIGHT);
+                }
             }
             video_rec_encode_argb_to_bt601(rec);
             for (uint32_t r = 0U; r < s->repeat_count; r++) {
@@ -2188,6 +2827,48 @@ static bool video_rec_enqueue_snapshot(Xl1200VideoRec *rec, const Xl1200Console 
     emu_mutex_unlock(&w->mu);
 
     VideoRecSlot *s = &w->slots[slot_idx];
+    if (rec->target_head > 0U && rec->color_render_cb != NULL && s->color_argb != NULL) {
+        uint32_t cw = 0U, ch = 0U;
+        size_t need_px = (size_t)rec->width * (size_t)rec->height;
+        bool ok = rec->color_render_cb(rec->color_render_ctx, rec->target_head - 1U,
+                                       s->color_argb, &cw, &ch, s->color_cap);
+        if (!ok) {
+            for (size_t i = 0U; i < need_px; i++) {
+                s->color_argb[i] = COLOR_STANDBY_BG;
+            }
+        } else if (cw != rec->width || ch != rec->height) {
+            /* Repack if source color dims differ slightly from even Y4M dimensions */
+            if (cw > 0U && ch > 0U && cw != rec->width) {
+                uint32_t copy_w = (cw < rec->width) ? cw : rec->width;
+                uint32_t copy_h = (ch < rec->height) ? ch : rec->height;
+                uint32_t *tmp = (uint32_t *)malloc(need_px * sizeof(uint32_t));
+                if (tmp) {
+                    for (size_t i = 0U; i < need_px; i++) {
+                        tmp[i] = COLOR_STANDBY_BG;
+                    }
+                    for (uint32_t y = 0U; y < copy_h; y++) {
+                        memcpy(tmp + (size_t)y * (size_t)rec->width,
+                               s->color_argb + (size_t)y * (size_t)cw,
+                               (size_t)copy_w * sizeof(uint32_t));
+                    }
+                    memcpy(s->color_argb, tmp, need_px * sizeof(uint32_t));
+                    free(tmp);
+                }
+            }
+        }
+        s->is_color = true;
+        s->repeat_count = repeat_count;
+
+        emu_mutex_lock(&w->mu);
+        w->tail = (w->tail + 1U) % VIDEO_REC_RING_SLOTS;
+        w->count++;
+        rec->frames_written += (uint64_t)repeat_count;
+        emu_cond_signal(&w->cv_ready);
+        emu_mutex_unlock(&w->mu);
+        return true;
+    }
+
+    s->is_color = false;
     uint32_t full_w = (con->width != 0U) ? con->width : XL1200_CONSOLE_WIDTH;
     uint32_t full_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
     uint32_t words_per_line = (con->words_per_line != 0U)
@@ -2267,10 +2948,23 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
 
     uint32_t vw = XL1200_CONSOLE_WIDTH;
     uint32_t vh = XL1200_CONSOLE_HEIGHT;
-    resolve_viewport(con, NULL, NULL, &vw, &vh);
-    uint32_t total_h = con->status_bar_enabled ? (vh + XL1200_STATUS_BAR_HEIGHT) : vh;
-    vw &= ~UINT32_C(1);
-    total_h &= ~UINT32_C(1);
+    uint32_t total_h = 0U;
+    bool color_mode = (rec->target_head > 0U && rec->color_render_cb != NULL);
+    if (color_mode) {
+        uint32_t cw = 0U, ch = 0U;
+        if (!rec->color_render_cb(rec->color_render_ctx, rec->target_head - 1U,
+                                  NULL, &cw, &ch, 0U) ||
+            cw < 2U || ch < 2U || cw > COLOR_MAX_DIM || ch > COLOR_MAX_DIM) {
+            return IVORY_ERR_INVALID_ARG;
+        }
+        vw = cw & ~UINT32_C(1);
+        total_h = ch & ~UINT32_C(1);
+    } else {
+        resolve_viewport(con, NULL, NULL, &vw, &vh);
+        total_h = con->status_bar_enabled ? (vh + XL1200_STATUS_BAR_HEIGHT) : vh;
+        vw &= ~UINT32_C(1);
+        total_h &= ~UINT32_C(1);
+    }
     if (vw == 0U || total_h == 0U) {
         return IVORY_ERR_INVALID_ARG;
     }
@@ -2291,20 +2985,30 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
     uint32_t full_h = (con->height != 0U) ? con->height : XL1200_CONSOLE_HEIGHT;
     uint32_t stride = (con->words_per_line != 0U) ? con->words_per_line : XL1200_VRAM_STRIDE_WORDS;
     uint32_t slot_cap = full_h * stride;
+    uint32_t color_slot_cap = (uint32_t)y_bytes;
 
     bool alloc_ok = (argb_buf && y_buf && u_buf && v_buf && worker);
     if (alloc_ok) {
         for (uint32_t i = 0U; i < VIDEO_REC_RING_SLOTS; i++) {
-            worker->slots[i].vram_bits = (uint32_t *)malloc((size_t)slot_cap * sizeof(uint32_t));
-            worker->slots[i].vram_cap = slot_cap;
-            if (!worker->slots[i].vram_bits) {
-                alloc_ok = false;
+            if (color_mode) {
+                worker->slots[i].color_argb = (uint32_t *)malloc((size_t)color_slot_cap * sizeof(uint32_t));
+                worker->slots[i].color_cap = color_slot_cap;
+                if (!worker->slots[i].color_argb) {
+                    alloc_ok = false;
+                }
+            } else {
+                worker->slots[i].vram_bits = (uint32_t *)malloc((size_t)slot_cap * sizeof(uint32_t));
+                worker->slots[i].vram_cap = slot_cap;
+                if (!worker->slots[i].vram_bits) {
+                    alloc_ok = false;
+                }
             }
         }
     }
     if (!alloc_ok) {
         if (worker) {
             for (uint32_t i = 0U; i < VIDEO_REC_RING_SLOTS; i++) {
+                free(worker->slots[i].color_argb);
                 free(worker->slots[i].vram_bits);
             }
             free(worker);
@@ -2319,6 +3023,7 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
 
     if (fprintf(fp, "YUV4MPEG2 W%u H%u F%u:1 Ip A1:1 C420mpeg2\n", vw, total_h, clamped_fps) < 0) {
         for (uint32_t i = 0U; i < VIDEO_REC_RING_SLOTS; i++) {
+            free(worker->slots[i].color_argb);
             free(worker->slots[i].vram_bits);
         }
         free(worker);
@@ -2332,9 +3037,16 @@ IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
 
     void *saved_audio_host = rec->audio_host;
     bool saved_record_audio = rec->record_audio;
+    uint32_t saved_target_head = rec->target_head;
+    bool (*saved_color_cb)(void *, uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t) =
+        rec->color_render_cb;
+    void *saved_color_ctx = rec->color_render_ctx;
     memset(rec, 0, sizeof(*rec));
     rec->audio_host = saved_audio_host;
     rec->record_audio = saved_record_audio;
+    rec->target_head = saved_target_head;
+    rec->color_render_cb = saved_color_cb;
+    rec->color_render_ctx = saved_color_ctx;
     rec->wav_path[0] = '\0';
     rec->fp = fp;
     rec->active = true;
@@ -2487,6 +3199,7 @@ void video_rec_stop(Xl1200VideoRec *rec, Xl1200Console *con, const IvoryMem *mem
         emu_cond_destroy(&w->cv_ready);
         emu_mutex_destroy(&w->mu);
         for (uint32_t i = 0U; i < VIDEO_REC_RING_SLOTS; i++) {
+            free(w->slots[i].color_argb);
             free(w->slots[i].vram_bits);
         }
         free(w);

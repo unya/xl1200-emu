@@ -2062,9 +2062,48 @@ IvoryStatus ivory_snap_save_file(const char *path, const IvoryCpu *cpu,
         return IVORY_ERR_OOM;
     }
 
-    /* Forward-compatible optional tagged VME chunk ("VME0" + payload byte length) */
-    ok = snap_buf_write_u32(&sb, SNAP_CHUNK_VME_MAGIC) &&
-         snap_buf_write_u32(&sb, 0U);
+    /* Forward-compatible optional tagged VME chunks ("VME0" + len + [card_kind + payload]) */
+    {
+        uint32_t vme_chunks_written = 0U;
+        if (board->vme != NULL && api != NULL) {
+            typedef size_t (*VmeSaveFn)(const MerlinBoard *, uint8_t *, size_t);
+            const struct {
+                VmeCardKind kind;
+                VmeSaveFn   fn;
+            } vme_savers[3] = {
+                { VME_CARD_FRAMETHROWER, api->vme_framethrower_serialize },
+                { VME_CARD_IVPV,         api->vme_ivpv_save_state },
+                { VME_CARD_IVFB,         api->vme_ivfb_save_state }
+            };
+            for (size_t vi = 0U; vi < 3U && ok; vi++) {
+                if (vme_savers[vi].fn == NULL) {
+                    continue;
+                }
+                size_t need = vme_savers[vi].fn(board, NULL, 0U);
+                if (need == 0U || need > (size_t)(UINT32_MAX - 4U)) {
+                    continue;
+                }
+                uint8_t *vbuf = (uint8_t *)malloc(need);
+                if (!vbuf) {
+                    ok = false;
+                    break;
+                }
+                size_t wrote = vme_savers[vi].fn(board, vbuf, need);
+                if (wrote > 0U && wrote <= need) {
+                    ok = snap_buf_write_u32(&sb, SNAP_CHUNK_VME_MAGIC) &&
+                         snap_buf_write_u32(&sb, (uint32_t)(4U + wrote)) &&
+                         snap_buf_write_u32(&sb, (uint32_t)vme_savers[vi].kind) &&
+                         snap_buf_write_bytes(&sb, vbuf, wrote);
+                    vme_chunks_written++;
+                }
+                free(vbuf);
+            }
+        }
+        if (ok && vme_chunks_written == 0U) {
+            ok = snap_buf_write_u32(&sb, SNAP_CHUNK_VME_MAGIC) &&
+                 snap_buf_write_u32(&sb, 0U);
+        }
+    }
     if (!ok) {
         free(sb.data);
         return IVORY_ERR_OOM;
@@ -2247,6 +2286,7 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
     sr.pos += (size_t)input_count * ev_disk_bytes;
 
     size_t exp_section_offset = sr.pos;
+    size_t vme_chunks_offset = 0U;
     uint32_t snap_exp_bank_count = 0U;
     if (version == IVORY_SNAP_VERSION_V2) {
         static const uint32_t k_exp_base_pma[IVORY_SNAP_EXP_BANKS] = {
@@ -2277,6 +2317,7 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
         }
 
         /* Forward-compatible optional trailing tagged chunks (e.g. "VME0") */
+        vme_chunks_offset = sr.pos;
         while (sr.pos < sr.len) {
             uint32_t chunk_tag = 0U;
             uint32_t chunk_len = 0U;
@@ -2420,6 +2461,43 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
             }
         }
         free(blocks);
+    }
+
+    /* Restore optional VME0 expansion card state chunks */
+    if (vme_chunks_offset > 0U && api != NULL) {
+        SnapReader vsr = { payload, (size_t)payload_size, vme_chunks_offset };
+        while (vsr.pos < vsr.len) {
+            uint32_t chunk_tag = 0U;
+            uint32_t chunk_len = 0U;
+            if (!snap_read_u32(&vsr, &chunk_tag) ||
+                !snap_read_u32(&vsr, &chunk_len) ||
+                chunk_tag != SNAP_CHUNK_VME_MAGIC ||
+                (size_t)chunk_len > (vsr.len - vsr.pos)) {
+                break;
+            }
+            if (chunk_len >= 4U) {
+                const uint8_t *cdata = vsr.data + vsr.pos;
+                uint32_t tag_kind = get_le32(cdata);
+                IvoryStatus vst = IVORY_OK;
+                if (tag_kind == (uint32_t)VME_CARD_FRAMETHROWER &&
+                    api->vme_framethrower_deserialize != NULL) {
+                    vst = api->vme_framethrower_deserialize(board, cdata + 4U,
+                                                            (size_t)chunk_len - 4U);
+                } else if (tag_kind == (uint32_t)VME_CARD_IVPV &&
+                           api->vme_ivpv_load_state != NULL) {
+                    vst = api->vme_ivpv_load_state(board, cdata + 4U,
+                                                   (size_t)chunk_len - 4U);
+                } else if (tag_kind == (uint32_t)VME_CARD_IVFB &&
+                           api->vme_ivfb_load_state != NULL) {
+                    vst = api->vme_ivfb_load_state(board, cdata + 4U,
+                                                   (size_t)chunk_len - 4U);
+                }
+                if (vst != IVORY_OK && overlay_status == IVORY_OK) {
+                    overlay_status = vst;
+                }
+            }
+            vsr.pos += (size_t)chunk_len;
+        }
     }
 
     if (api != NULL && api->ivory_mem_invalidate_map_cache != NULL) {

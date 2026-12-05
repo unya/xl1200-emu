@@ -32,6 +32,11 @@ extern "C" {
 #  define IVORY_CORE_EXPORT
 #endif
 
+/* Forward declarations for VME extension structs (defined in ivory_pv_host.h / ivory_framethrower.h) */
+struct IvpvHostCallbacks;
+struct IvpvStatusSnapshot;
+struct FrameThrowerStatus;
+
 typedef struct IvoryCoreApi {
     uint32_t    abi_version;
     uint32_t    struct_size;
@@ -156,7 +161,7 @@ typedef struct IvoryCoreApi {
                                        uint32_t *rgba_out, uint32_t max_pixels);
     void        (*vme_bus_rebind_ops)(VmeBus *bus);
 
-    /* Built-in VMEbus expansion cards (vme_univision.c, vme_ivpv.c) */
+    /* Built-in VMEbus expansion cards (vme_univision.c, vme_ivpv.c, vme_ivfb.c, vme_framethrower.c) */
     IvoryStatus (*vme_univision_attach)(MerlinBoard *board, uint32_t vme_base,
                                         uint32_t width, uint32_t height,
                                         uint8_t default_bpp, uint32_t *out_slot);
@@ -164,6 +169,37 @@ typedef struct IvoryCoreApi {
                                                uint32_t height);
     IvoryStatus (*vme_ivpv_attach)(MerlinBoard *board, uint32_t vme_base,
                                    uint32_t *out_slot);
+    void        (*vme_ivpv_set_callbacks)(MerlinBoard *board,
+                                          const struct IvpvHostCallbacks *cb);
+    void        (*vme_ivpv_push_mouse_abs)(MerlinBoard *board, uint8_t screen_id,
+                                           uint16_t x, uint16_t y, bool in_window,
+                                           uint8_t buttons, int8_t wheel_delta);
+    void        (*vme_ivpv_raise_irq)(MerlinBoard *board, uint32_t irq_bits);
+    void        (*vme_ivpv_set_rpc_status)(MerlinBoard *board, uint32_t status_bits);
+    void        (*vme_ivpv_complete_clip_op)(MerlinBoard *board, uint32_t actual_len,
+                                             bool ok, bool bump_seq);
+    void        (*vme_ivpv_notify_clip_changed)(MerlinBoard *board);
+    uint32_t    (*vme_ivpv_get_ctrl)(const MerlinBoard *board);
+    bool        (*vme_ivpv_get_status)(const MerlinBoard *board,
+                                       struct IvpvStatusSnapshot *out);
+    size_t      (*vme_ivpv_save_state)(const MerlinBoard *board, uint8_t *buf, size_t cap);
+    IvoryStatus (*vme_ivpv_load_state)(MerlinBoard *board, const uint8_t *buf, size_t len);
+    IvoryStatus (*vme_ivfb_attach)(MerlinBoard *board, uint32_t vme_base,
+                                   uint32_t num_heads, uint32_t *out_slot);
+    uint32_t    (*vme_ivfb_head_count)(const MerlinBoard *board);
+    size_t      (*vme_ivfb_save_state)(const MerlinBoard *board, uint8_t *buf, size_t cap);
+    IvoryStatus (*vme_ivfb_load_state)(MerlinBoard *board, const uint8_t *buf, size_t len);
+    IvoryStatus (*vme_framethrower_attach)(MerlinBoard *board, uint32_t vme_base,
+                                           uint32_t width, uint32_t height,
+                                           bool ccu_primary, uint32_t *out_slot);
+    uint32_t    (*vme_framethrower_set_sync_size)(MerlinBoard *board,
+                                                  uint32_t width, uint32_t height);
+    size_t      (*vme_framethrower_serialize)(const MerlinBoard *board,
+                                              uint8_t *dst, size_t dst_cap);
+    IvoryStatus (*vme_framethrower_deserialize)(MerlinBoard *board,
+                                                const uint8_t *src, size_t src_len);
+    bool        (*vme_framethrower_get_status)(const MerlinBoard *board,
+                                               struct FrameThrowerStatus *out);
 } IvoryCoreApi;
 
 typedef const IvoryCoreApi *(*IvoryCoreGetApiFn)(void);

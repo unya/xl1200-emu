@@ -11,7 +11,9 @@
 #include "ivory_bug_report.h"
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
+#include "ivory_framethrower.h"
 #include "ivory_keymap.h"
+#include "ivory_pv_host.h"
 #include "ivory_script.h"
 #include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
@@ -168,10 +170,22 @@ typedef struct EmuCliConfig {
     bool          autostart;
     bool          rtc_y2k_shift;
     bool          vme_univision;
+    bool          has_color;
+    bool          vme_framethrower;
+    uint32_t      color_base_addr;
+    bool          has_color_primary;
+    bool          color_primary;
+    bool          has_color_headless;
+    bool          color_headless;
     bool          has_univision_size;
     uint32_t      univision_width;
     uint32_t      univision_height;
     bool          vme_ivpv;
+    bool          vme_ivfb;
+    bool          has_ivfb_heads;
+    uint32_t      ivfb_heads;
+    const char   *pv_host_dir;
+    const char   *pv_rpc_socket;
     bool          has_audio;
     bool          audio_enabled;
     bool          has_audio_volume;
@@ -225,9 +239,17 @@ static void print_usage(const char *prog) {
             "                          (FEP expects Symbolics OUI 08:00:05:xx:xx:xx; default 08:00:05:00:00:01)\n"
             "  --serial-a <spec>       Attach Serial Ch.A (none|script|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
             "  --serial-b <spec>       Attach Serial Ch.B (none|script|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
+            "  --color <none|univision[:<hex>]|framethrower[:<hex>]>\n"
+            "                          Attach VMEbus color board (optional hex A32 base address)\n"
+            "  --color-primary         FrameThrower CCU primary console (base 0, B&W hidden by default)\n"
+            "  --color-headless        Attach color board without opening SDL3 color window automatically\n"
             "  --vme-univision         Attach Univision UDC-3400 VME color board at 0x90000000\n"
             "  --univision-size <WxH>  Univision raster size (e.g. 1280x1024 or 1152x880; default 1280x1024)\n"
-            "  --vme-ivpv              Attach IVPV paravirtual idle-yield VME card at 0x10000000\n"
+            "  --vme-ivpv              Attach IVPV paravirtual VME card at 0x10000000 (idle/mouse/RPC/clip/time)\n"
+            "  --vme-ivfb[:1..4]       Attach optional decoupled IVFB multi-head linear color card (0x14000000)\n"
+            "  --ivfb-heads <1..4>     Number of IVFB heads (default: 1)\n"
+            "  --pv-host-dir <dir>     Sandboxed host root directory for IVPV HOST: filesystem (enables IVPV)\n"
+            "  --pv-rpc-socket <spec>  External IVPV RPC sidecar proxy socket (unix/pipe/tcp:host:port)\n"
             "  --dump-pbm <path>       Dump 1152x880 monochrome VRAM to P4 PBM on exit\n"
             "  --dump-panel-ppm <path> Dump composite VRAM + LED status bar to P6 PPM on exit\n"
             "  --no-status-bar         Disable bottom 28px XL1200 hardware LED status strip\n"
@@ -320,6 +342,51 @@ static bool parse_size_wxh(const char *s, uint32_t *out_w, uint32_t *out_h) {
     }
     *out_w = (uint32_t)w;
     *out_h = (uint32_t)h;
+    return true;
+}
+
+static bool parse_color_cli_spec(const char *s, bool *out_uni, bool *out_ft, uint32_t *out_base) {
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    const char *colon = strchr(s, ':');
+    size_t klen = colon ? (size_t)(colon - s) : strlen(s);
+    if (klen == 0U || klen >= 32U) {
+        return false;
+    }
+    char kind[32];
+    for (size_t i = 0U; i < klen; i++) {
+        kind[i] = (char)tolower((unsigned char)s[i]);
+    }
+    kind[klen] = '\0';
+    if (strcmp(kind, "none") == 0 || strcmp(kind, "off") == 0) {
+        if (colon) {
+            return false;
+        }
+        *out_uni = false;
+        *out_ft = false;
+        *out_base = UINT32_C(0xFFFFFFFF);
+        return true;
+    }
+    bool uni = false, ft = false;
+    if (strcmp(kind, "univision") == 0 || strcmp(kind, "udc3400") == 0 || strcmp(kind, "udc-3400") == 0) {
+        uni = true;
+    } else if (strcmp(kind, "framethrower") == 0 || strcmp(kind, "ft") == 0 || strcmp(kind, "photon") == 0) {
+        ft = true;
+    } else {
+        return false;
+    }
+    uint32_t base = UINT32_C(0xFFFFFFFF);
+    if (colon) {
+        uint64_t val = 0U;
+        if (!parse_u64(colon + 1, 16, &val) || val > UINT32_MAX) {
+            return false;
+        }
+        base = (uint32_t)val;
+    }
+    *out_uni = uni;
+    *out_ft = ft;
+    *out_base = base;
     return true;
 }
 
@@ -447,6 +514,8 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
     cfg->keymap_id = IVORY_KEYMAP_XL1200;
     cfg->audio_enabled = true;
     cfg->audio_volume = XL1200_AUDIO_DEFAULT_VOLUME;
+    cfg->color_base_addr = UINT32_C(0xFFFFFFFF);
+    cfg->ivfb_heads = 1U;
     *show_help = false;
 
     for (int i = 1; i < argc; i++) {
@@ -637,8 +706,30 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->serial_b = argv[++i];
+        } else if (strcmp(arg, "--color") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --color requires none|univision[:<hex>]|framethrower[:<hex>]\n");
+                return false;
+            }
+            const char *cs = argv[++i];
+            if (!parse_color_cli_spec(cs, &cfg->vme_univision, &cfg->vme_framethrower,
+                                      &cfg->color_base_addr)) {
+                fprintf(stderr, "error: invalid --color spec '%s' (expected none|univision[:hex]|framethrower[:hex])\n",
+                        cs);
+                return false;
+            }
+            cfg->has_color = true;
+        } else if (strcmp(arg, "--color-primary") == 0) {
+            cfg->has_color_primary = true;
+            cfg->color_primary = true;
+        } else if (strcmp(arg, "--color-headless") == 0) {
+            cfg->has_color_headless = true;
+            cfg->color_headless = true;
         } else if (strcmp(arg, "--vme-univision") == 0) {
+            cfg->has_color = true;
             cfg->vme_univision = true;
+            cfg->vme_framethrower = false;
+            cfg->color_base_addr = UINT32_C(0xFFFFFFFF);
         } else if (strcmp(arg, "--univision-size") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --univision-size requires <WxH> (e.g. 1280x1024)\n");
@@ -653,6 +744,44 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
             }
             cfg->has_univision_size = true;
         } else if (strcmp(arg, "--vme-ivpv") == 0) {
+            cfg->vme_ivpv = true;
+        } else if (strcmp(arg, "--vme-ivfb") == 0) {
+            cfg->vme_ivfb = true;
+        } else if (strncmp(arg, "--vme-ivfb:", 11U) == 0) {
+            uint64_t nh = 0U;
+            if (!parse_u64(arg + 11, 10, &nh) || nh < 1U || nh > 4U) {
+                fprintf(stderr, "error: invalid '%s' (expected --vme-ivfb:1..4)\n", arg);
+                return false;
+            }
+            cfg->vme_ivfb = true;
+            cfg->has_ivfb_heads = true;
+            cfg->ivfb_heads = (uint32_t)nh;
+        } else if (strcmp(arg, "--ivfb-heads") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --ivfb-heads requires an integer 1..4\n");
+                return false;
+            }
+            uint64_t nh = 0U;
+            if (!parse_u64(argv[++i], 10, &nh) || nh < 1U || nh > 4U) {
+                fprintf(stderr, "error: invalid --ivfb-heads '%s' (expected 1..4)\n", argv[i]);
+                return false;
+            }
+            cfg->vme_ivfb = true;
+            cfg->has_ivfb_heads = true;
+            cfg->ivfb_heads = (uint32_t)nh;
+        } else if (strcmp(arg, "--pv-host-dir") == 0 || strcmp(arg, "--host-fs-root") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: %s requires a directory path\n", arg);
+                return false;
+            }
+            cfg->pv_host_dir = argv[++i];
+            cfg->vme_ivpv = true;
+        } else if (strcmp(arg, "--pv-rpc-socket") == 0 || strcmp(arg, "--pv-rpc-listen") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: %s requires an IPC socket/pipe/tcp spec\n", arg);
+                return false;
+            }
+            cfg->pv_rpc_socket = argv[++i];
             cfg->vme_ivpv = true;
         } else if (strcmp(arg, "--dump-pbm") == 0) {
             if (i + 1 >= argc) {
@@ -1009,7 +1138,8 @@ typedef enum HostInputKind {
     HOST_IN_MEDIA_ATTACH = 7,
     HOST_IN_MEDIA_DETACH = 8,
     HOST_IN_KEYMAP_SET   = 9,
-    HOST_IN_POWER_RESET  = 10
+    HOST_IN_POWER_RESET  = 10,
+    HOST_IN_PV_MOUSE_ABS = 11
 } HostInputKind;
 
 typedef struct HostInputEvent {
@@ -1021,6 +1151,11 @@ typedef struct HostInputEvent {
     uint8_t       target_id;
     Xl1200MediaOp media_op;
     uint32_t      keymap_id;
+    uint8_t       pv_screen_id;
+    uint16_t      pv_x;
+    uint16_t      pv_y;
+    bool          pv_in_window;
+    int8_t        pv_wheel;
     char          media_path[512];
 } HostInputEvent;
 
@@ -1406,6 +1541,14 @@ static void service_panel_reset_requests(IvoryCpu *cpu, MerlinBoard *board,
             ivory_ckpt_record_reset(dbg->ckpts, cpu->instr_count);
         }
         api->merlin_warm_reset(board);
+        if (dbg && dbg->pv_rpc_host != NULL) {
+            pv_rpc_host_reset((PvRpcHost *)dbg->pv_rpc_host);
+            if (api->vme_ivpv_set_callbacks != NULL) {
+                IvpvHostCallbacks pvcb;
+                pv_rpc_host_fill_ivpv_callbacks((PvRpcHost *)dbg->pv_rpc_host, &pvcb);
+                api->vme_ivpv_set_callbacks(board, &pvcb);
+            }
+        }
         IvoryMem *m = cpu->mem;
         if (m && m->boot_prom && m->boot_prom_words > 0x40U && m->boot_prom[0x40].raw != 0U) {
             (void)api->ivory_cpu_assert_init(cpu);
@@ -1497,25 +1640,234 @@ static void print_ram_bank_split(const IvoryMem *mem, const MerlinBoard *board) 
     }
 }
 
-static bool main_find_vme_display(const IvoryCoreApi *api, const VmeBus *vme,
-                                  uint32_t *out_slot, VmeDisplayInfo *out_info) {
+typedef struct MainVmeHeadDesc {
+    uint32_t       slot;
+    uint32_t       sub_head;
+    VmeDisplayInfo info;
+} MainVmeHeadDesc;
+
+static uint32_t main_enum_vme_displays(const IvoryCoreApi *api, const VmeBus *vme,
+                                       MainVmeHeadDesc out[SDL_CONSOLE_MAX_COLOR_HEADS]) {
     if (!api || !vme || !api->vme_bus_get_display_info) {
-        return false;
+        return 0U;
     }
-    for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
-        VmeDisplayInfo info;
-        memset(&info, 0, sizeof(info));
-        if (api->vme_bus_get_display_info(vme, s, 0U, &info)) {
-            if (out_slot) {
-                *out_slot = s;
+    uint32_t count = 0U;
+    for (uint32_t s = 0U; s < VME_MAX_DEVICES && count < SDL_CONSOLE_MAX_COLOR_HEADS; s++) {
+        for (uint32_t h = 0U; h < 4U && count < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+            VmeDisplayInfo info;
+            memset(&info, 0, sizeof(info));
+            if (!api->vme_bus_get_display_info(vme, s, h, &info)) {
+                break;
             }
-            if (out_info) {
-                *out_info = info;
-            }
-            return true;
+            out[count].slot = s;
+            out[count].sub_head = h;
+            out[count].info = info;
+            count++;
         }
     }
-    return false;
+    return count;
+}
+
+typedef struct MainPvHostCtx {
+    IvoryCoreLoader *core;
+    IvoryCpu        *cpu;
+    IvoryMem        *mem;
+    MerlinBoard     *board;
+    EmuRuntime      *rt;
+    bool             sdl_opened;
+} MainPvHostCtx;
+
+static bool main_pv_resolve_vma(void *ctx, uint32_t vma, uint32_t *out_pma) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (!p || !p->core || !p->core->api || !p->core->api->ivory_mem_peek_vma || !p->cpu || !out_pma) {
+        return false;
+    }
+    IvoryWord dummy;
+    uint32_t pma = UINT32_C(0xFFFFFFFF);
+    if (!p->core->api->ivory_mem_peek_vma(p->cpu, vma, &dummy, &pma)) {
+        return false;
+    }
+    if (pma == UINT32_C(0xFFFFFFFF)) {
+        return false;
+    }
+    *out_pma = pma;
+    return true;
+}
+
+static bool main_pv_raw_read_pma(void *ctx, uint32_t pma, IvoryWord *out) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (!p || !p->core || !p->core->api || !p->core->api->ivory_mem_raw_read_pma || !p->mem) {
+        return false;
+    }
+    return p->core->api->ivory_mem_raw_read_pma(p->mem, pma, out) == IVORY_OK;
+}
+
+static bool main_pv_raw_write_pma(void *ctx, uint32_t pma, IvoryWord val) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (!p || !p->core || !p->core->api || !p->core->api->ivory_mem_raw_write_pma || !p->mem) {
+        return false;
+    }
+    return p->core->api->ivory_mem_raw_write_pma(p->mem, pma, val) == IVORY_OK;
+}
+
+static void main_pv_mark_ram_dirty(void *ctx, uint32_t pma_start, uint32_t word_count) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (p && p->core && p->core->api && p->core->api->ivory_mem_mark_ram_dirty && p->mem) {
+        p->core->api->ivory_mem_mark_ram_dirty(p->mem, pma_start, word_count);
+    }
+}
+
+static void main_pv_raise_irq(void *ctx, uint32_t irq_bits) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (p && p->core && p->core->api && p->core->api->vme_ivpv_raise_irq && p->board) {
+        p->core->api->vme_ivpv_raise_irq(p->board, irq_bits);
+    }
+}
+
+static void main_pv_set_rpc_status(void *ctx, uint32_t status_bits) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (p && p->core && p->core->api && p->core->api->vme_ivpv_set_rpc_status && p->board) {
+        p->core->api->vme_ivpv_set_rpc_status(p->board, status_bits);
+    }
+}
+
+static void main_pv_complete_clip_op(void *ctx, uint32_t actual_len, bool ok, bool bump_seq) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (p && p->core && p->core->api && p->core->api->vme_ivpv_complete_clip_op && p->board) {
+        p->core->api->vme_ivpv_complete_clip_op(p->board, actual_len, ok, bump_seq);
+    }
+}
+
+static void main_pv_wake_emu(void *ctx) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (p && p->rt) {
+        emu_cond_broadcast(&p->rt->wake_cv);
+    }
+}
+
+static bool main_pv_get_clipboard(void *ctx, char *buf, size_t cap, size_t *out_len) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (!p || !p->sdl_opened) {
+        return false;
+    }
+    return sdl_console_clipboard_get(buf, cap, out_len);
+}
+
+static bool main_pv_set_clipboard(void *ctx, const char *utf8, size_t len) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (!p || !p->sdl_opened) {
+        return false;
+    }
+    return sdl_console_clipboard_set(utf8, len);
+}
+
+static bool main_pv_is_abs_mouse_active(void *ctx) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (!p || !p->core || !p->core->api || !p->core->api->vme_ivpv_get_ctrl || !p->board) {
+        return false;
+    }
+    uint32_t ctrl = p->core->api->vme_ivpv_get_ctrl(p->board);
+    return (ctrl & (PV_CTRL_ENABLE | PV_CTRL_ABS_MOUSE_EN)) ==
+           (PV_CTRL_ENABLE | PV_CTRL_ABS_MOUSE_EN);
+}
+
+static void main_pv_on_abs_mouse(void *ctx, uint8_t screen_id,
+                                 uint16_t x, uint16_t y, bool in_window,
+                                 uint8_t buttons, int8_t wheel_delta) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (!p) {
+        return;
+    }
+    if (p->rt != NULL) {
+        HostInputEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = HOST_IN_PV_MOUSE_ABS;
+        ev.pv_screen_id = screen_id;
+        ev.pv_x = x;
+        ev.pv_y = y;
+        ev.pv_in_window = in_window;
+        ev.buttons = buttons;
+        ev.pv_wheel = wheel_delta;
+        host_input_push(p->rt, &ev);
+        return;
+    }
+    if (p->core && p->core->api && p->core->api->vme_ivpv_push_mouse_abs && p->board) {
+        p->core->api->vme_ivpv_push_mouse_abs(p->board, screen_id, x, y,
+                                              in_window, buttons, wheel_delta);
+    }
+}
+
+static void main_pv_on_clipboard_update(void *ctx) {
+    MainPvHostCtx *p = (MainPvHostCtx *)ctx;
+    if (p && p->core && p->core->api && p->core->api->vme_ivpv_notify_clip_changed && p->board) {
+        p->core->api->vme_ivpv_notify_clip_changed(p->board);
+    }
+}
+
+static bool main_sync_pv_rpc_host(const IvoryCoreApi *api, MerlinBoard *board,
+                                  IvoryMem *mem, DebugCtlServer *dbg,
+                                  const EmuMachineConfig *mcfg,
+                                  PvRpcHost **pv_host_ptr,
+                                  MainPvHostCtx *pv_ctx,
+                                  bool sdl_opened,
+                                  char *err_buf, size_t err_cap) {
+    if (!pv_host_ptr || !pv_ctx) {
+        return true;
+    }
+    if (*pv_host_ptr != NULL) {
+        if (api && api->vme_ivpv_set_callbacks && board) {
+            api->vme_ivpv_set_callbacks(board, NULL);
+        }
+        pv_rpc_host_destroy(*pv_host_ptr);
+        *pv_host_ptr = NULL;
+        if (dbg) {
+            dbg->pv_rpc_host = NULL;
+        }
+    }
+
+    if (!api || !board || !mcfg || !mcfg->vme_ivpv) {
+        return true;
+    }
+    /* Verify IVPV is actually attached on VMEbus (may be skipped on base-0 FrameThrower CCU overlap) */
+    IvpvStatusSnapshot pv_st;
+    memset(&pv_st, 0, sizeof(pv_st));
+    if (!api->vme_ivpv_get_status || !api->vme_ivpv_get_status(board, &pv_st) || !pv_st.present) {
+        return true;
+    }
+
+    pv_ctx->sdl_opened = sdl_opened;
+    PvRpcHostConfig hcfg;
+    memset(&hcfg, 0, sizeof(hcfg));
+    hcfg.mem = mem;
+    hcfg.host_fs_root = (mcfg->pv_host_dir[0] != '\0') ? mcfg->pv_host_dir : NULL;
+    hcfg.sidecar_listen = (mcfg->pv_rpc_socket[0] != '\0') ? mcfg->pv_rpc_socket : NULL;
+    hcfg.clipboard_main_thread_only = sdl_opened;
+    hcfg.cb.ctx = pv_ctx;
+    hcfg.cb.resolve_vma = main_pv_resolve_vma;
+    hcfg.cb.raw_read_pma = main_pv_raw_read_pma;
+    hcfg.cb.raw_write_pma = main_pv_raw_write_pma;
+    hcfg.cb.mark_ram_dirty = main_pv_mark_ram_dirty;
+    hcfg.cb.raise_pv_irq = main_pv_raise_irq;
+    hcfg.cb.set_rpc_status = main_pv_set_rpc_status;
+    hcfg.cb.complete_clip_op = main_pv_complete_clip_op;
+    hcfg.cb.wake_emu = main_pv_wake_emu;
+    hcfg.cb.get_clipboard = sdl_opened ? main_pv_get_clipboard : NULL;
+    hcfg.cb.set_clipboard = sdl_opened ? main_pv_set_clipboard : NULL;
+
+    PvRpcHost *h = pv_rpc_host_create(&hcfg, err_buf, err_cap);
+    if (!h) {
+        return false;
+    }
+    *pv_host_ptr = h;
+    if (dbg) {
+        dbg->pv_rpc_host = h;
+    }
+    if (api->vme_ivpv_set_callbacks) {
+        IvpvHostCallbacks ivpv_cb;
+        pv_rpc_host_fill_ivpv_callbacks(h, &ivpv_cb);
+        api->vme_ivpv_set_callbacks(board, &ivpv_cb);
+    }
+    return true;
 }
 
 static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
@@ -1528,14 +1880,40 @@ static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
         for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
             VmeSlotInfo info;
             if (api->vme_bus_get_slot_info(board->vme, s, &info) && info.occupied &&
-                (info.kind == VME_CARD_UNIVISION || info.kind == VME_CARD_IVPV)) {
+                (info.kind == VME_CARD_UNIVISION || info.kind == VME_CARD_FRAMETHROWER ||
+                 info.kind == VME_CARD_IVPV || info.kind == VME_CARD_IVFB)) {
                 (void)api->vme_bus_unregister(board->vme, s);
             }
         }
     }
     board->pv_idle_yield_us = 0U;
 
-    if (mcfg->vme_univision && api->vme_univision_attach) {
+    bool ft_at_zero = false;
+    if (mcfg->vme_framethrower && api->vme_framethrower_attach) {
+        uint32_t ft_base = mcfg->color_base_addr;
+        uint32_t slot = 0U;
+        IvoryStatus st = api->vme_framethrower_attach(board, ft_base,
+                                                      0U, 0U,
+                                                      mcfg->color_primary, &slot);
+        if (st != IVORY_OK) {
+            if (err_buf && err_cap > 0U) {
+                snprintf(err_buf, err_cap, "FrameThrower attach failed: %s",
+                         debug_ctl_status_name(st));
+            }
+            for (uint32_t h = 0U; h < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+                sdl_console_set_color_head_enabled(&board->console, h, false);
+            }
+            sdl_console_set_color_primary(&board->console, false);
+            return false;
+        }
+        uint32_t eff_base = (ft_base == VME_FRAMETHROWER_BASE_DEFAULT)
+                                ? (mcfg->color_primary ? VME_FRAMETHROWER_CCU_BASE
+                                                       : VME_FRAMETHROWER_DEFAULT_BASE)
+                                : ft_base;
+        if (eff_base == VME_FRAMETHROWER_CCU_BASE) {
+            ft_at_zero = true;
+        }
+    } else if (mcfg->vme_univision && api->vme_univision_attach) {
         uint32_t w = (mcfg->univision_width >= 64U &&
                       mcfg->univision_width <= UNIVISION_FB_STRIDE_PIXELS)
                          ? mcfg->univision_width
@@ -1544,30 +1922,72 @@ static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
                       mcfg->univision_height <= UNIVISION_FB_MAX_HEIGHT)
                          ? mcfg->univision_height
                          : UNIVISION_DEFAULT_HEIGHT;
+        uint32_t uni_base = (mcfg->color_base_addr != UINT32_C(0xFFFFFFFF))
+                                ? mcfg->color_base_addr
+                                : VME_UNIVISION_DEFAULT_BASE;
         uint32_t slot = 0U;
-        IvoryStatus st = api->vme_univision_attach(board, VME_UNIVISION_DEFAULT_BASE,
-                                                   w, h, 32U, &slot);
+        IvoryStatus st = api->vme_univision_attach(board, uni_base, w, h, 32U, &slot);
         if (st != IVORY_OK) {
             if (err_buf && err_cap > 0U) {
                 snprintf(err_buf, err_cap, "Univision UDC-3400 attach failed: %s",
                          debug_ctl_status_name(st));
             }
-            sdl_console_set_color_enabled(&board->console, false);
-            return false;
-        }
-    }
-    if (mcfg->vme_ivpv && api->vme_ivpv_attach) {
-        uint32_t slot = 0U;
-        IvoryStatus st = api->vme_ivpv_attach(board, VME_IVPV_DEFAULT_BASE, &slot);
-        if (st != IVORY_OK) {
-            if (err_buf && err_cap > 0U) {
-                snprintf(err_buf, err_cap, "IVPV attach failed: %s",
-                         debug_ctl_status_name(st));
+            for (uint32_t hi = 0U; hi < SDL_CONSOLE_MAX_COLOR_HEADS; hi++) {
+                sdl_console_set_color_head_enabled(&board->console, hi, false);
             }
+            sdl_console_set_color_primary(&board->console, false);
             return false;
         }
     }
-    sdl_console_set_color_enabled(&board->console, mcfg->vme_univision);
+
+    if (mcfg->vme_ivpv && api->vme_ivpv_attach) {
+        if (ft_at_zero) {
+            fprintf(stderr,
+                    "warning: FrameThrower CCU at VME 0x00000000..0x1FFFFFFF overlaps IVPV (0x10000000); skipping IVPV\n");
+        } else {
+            uint32_t slot = 0U;
+            IvoryStatus st = api->vme_ivpv_attach(board, VME_IVPV_DEFAULT_BASE, &slot);
+            if (st != IVORY_OK) {
+                if (err_buf && err_cap > 0U) {
+                    snprintf(err_buf, err_cap, "IVPV attach failed: %s",
+                             debug_ctl_status_name(st));
+                }
+                return false;
+            }
+        }
+    }
+
+    if (mcfg->vme_ivfb && api->vme_ivfb_attach) {
+        if (ft_at_zero) {
+            fprintf(stderr,
+                    "warning: FrameThrower CCU at VME 0x00000000..0x1FFFFFFF overlaps IVFB (0x14000000); skipping IVFB\n");
+        } else {
+            uint32_t nh = (mcfg->ivfb_heads >= 1U && mcfg->ivfb_heads <= VME_IVFB_MAX_HEADS)
+                              ? mcfg->ivfb_heads
+                              : 1U;
+            uint32_t slot = 0U;
+            IvoryStatus st = api->vme_ivfb_attach(board, VME_IVFB_DEFAULT_BASE, nh, &slot);
+            if (st != IVORY_OK) {
+                if (err_buf && err_cap > 0U) {
+                    snprintf(err_buf, err_cap, "IVFB attach failed: %s",
+                             debug_ctl_status_name(st));
+                }
+                return false;
+            }
+        }
+    }
+
+    MainVmeHeadDesc heads[SDL_CONSOLE_MAX_COLOR_HEADS];
+    uint32_t nheads = main_enum_vme_displays(api, board->vme, heads);
+    bool is_primary = mcfg->vme_framethrower && mcfg->color_primary;
+    sdl_console_set_color_primary(&board->console, is_primary);
+    for (uint32_t h = 0U; h < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+        bool en = (h < nheads);
+        sdl_console_set_color_head_enabled(&board->console, h, en);
+        if (en && mcfg->color_headless && !(is_primary && h == 0U)) {
+            sdl_console_set_color_head_visible(&board->console, h, false);
+        }
+    }
     return true;
 }
 
@@ -1788,7 +2208,18 @@ static void *emu_thread_main(void *arg) {
                         kinfo ? kinfo->display_name : "unknown");
                 break;
             }
+            case HOST_IN_PV_MOUSE_ABS:
+                if (api->vme_ivpv_push_mouse_abs) {
+                    api->vme_ivpv_push_mouse_abs(board, ev.pv_screen_id,
+                                                 ev.pv_x, ev.pv_y, ev.pv_in_window,
+                                                 ev.buttons, ev.pv_wheel);
+                }
+                break;
             }
+        }
+
+        if (dbg->pv_rpc_host != NULL) {
+            (void)pv_rpc_host_poll((PvRpcHost *)dbg->pv_rpc_host);
         }
 
         if (atomic_load(&rt->stop_requested) || g_stop_requested ||
@@ -2240,10 +2671,40 @@ typedef struct MainUiCtx {
     MainInputCtx         *input_ctx;
     EthSlirpBackend     **eth_slirp;
     EthTapBackend       **eth_tap;
+    PvRpcHost           **pv_rpc_host;
+    MainPvHostCtx        *pv_host_ctx;
+    bool                 *sdl_opened_ptr;
     bool                 *unconfigured;
     EmuRuntime           *rt;
     int                   lock_depth;
 } MainUiCtx;
+
+static bool main_video_rec_color_render(void *ctx, uint32_t head_idx,
+                                        uint32_t *dst_argb, uint32_t *out_w, uint32_t *out_h,
+                                        uint32_t max_pixels) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->core_loader || !uctx->core_loader->api ||
+        !uctx->board || !uctx->board->vme) {
+        return false;
+    }
+    const IvoryCoreApi *api = uctx->core_loader->api;
+    MainVmeHeadDesc heads[SDL_CONSOLE_MAX_COLOR_HEADS];
+    uint32_t nheads = main_enum_vme_displays(api, uctx->board->vme, heads);
+    if (head_idx >= nheads) {
+        return false;
+    }
+    const MainVmeHeadDesc *hd = &heads[head_idx];
+    if (out_w) *out_w = hd->info.width;
+    if (out_h) *out_h = hd->info.height;
+    if (dst_argb == NULL) {
+        return (hd->info.width > 0U && hd->info.height > 0U);
+    }
+    if (!api->vme_bus_render_rgba) {
+        return false;
+    }
+    return api->vme_bus_render_rgba(uctx->board->vme, hd->slot, hd->sub_head,
+                                    dst_argb, max_pixels);
+}
 
 static void ui_set_err(char *err_buf, size_t err_cap, const char *msg) {
     if (err_buf && err_cap > 0U && msg) {
@@ -2543,6 +3004,15 @@ static bool ui_cb_cold_boot_from_cfg(void *ctx, bool unpause, char *err_buf, siz
         ui_cb_unlock_state(uctx);
         return false;
     }
+    if (uctx->pv_rpc_host && uctx->pv_host_ctx) {
+        bool sdl_on = (uctx->sdl_opened_ptr != NULL && *uctx->sdl_opened_ptr);
+        if (!main_sync_pv_rpc_host(api, uctx->board, uctx->mem, dbg, mcfg,
+                                   uctx->pv_rpc_host, uctx->pv_host_ctx,
+                                   sdl_on, err_buf, err_cap)) {
+            ui_cb_unlock_state(uctx);
+            return false;
+        }
+    }
 
     IvoryStatus pst = debug_ctl_power_reset(dbg, uctx->cpu, uctx->board, unpause, err_buf, err_cap);
     if (pst == IVORY_OK) {
@@ -2575,6 +3045,13 @@ static bool ui_cb_reload_core(void *ctx, char *err_buf, size_t err_cap) {
         if (uctx->core_loader->api && uctx->core_loader->api->vme_bus_rebind_ops &&
             uctx->board && uctx->board->vme) {
             uctx->core_loader->api->vme_bus_rebind_ops(uctx->board->vme);
+        }
+        if (uctx->pv_rpc_host && *uctx->pv_rpc_host &&
+            uctx->core_loader->api && uctx->core_loader->api->vme_ivpv_set_callbacks &&
+            uctx->board) {
+            IvpvHostCallbacks pvcb;
+            pv_rpc_host_fill_ivpv_callbacks(*uctx->pv_rpc_host, &pvcb);
+            uctx->core_loader->api->vme_ivpv_set_callbacks(uctx->board, &pvcb);
         }
         uctx->cpu->external_clock = uctx->dbg->realtime_clock;
         debug_ctl_clock_reset_anchor(uctx->dbg);
@@ -2907,8 +3384,19 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     if (cli->has_ckpt_ttl) {
         mcfg->ckpt_ttl = cli->ckpt_ttl;
     }
-    if (cli->vme_univision) {
+    if (cli->has_color) {
+        mcfg->vme_univision = cli->vme_univision;
+        mcfg->vme_framethrower = cli->vme_framethrower;
+        mcfg->color_base_addr = cli->color_base_addr;
+    } else if (cli->vme_univision) {
         mcfg->vme_univision = true;
+        mcfg->vme_framethrower = false;
+    }
+    if (cli->has_color_primary) {
+        mcfg->color_primary = cli->color_primary;
+    }
+    if (cli->has_color_headless) {
+        mcfg->color_headless = cli->color_headless;
     }
     if (cli->has_univision_size) {
         mcfg->univision_width = cli->univision_width;
@@ -2916,6 +3404,18 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     }
     if (cli->vme_ivpv) {
         mcfg->vme_ivpv = true;
+    }
+    if (cli->vme_ivfb) {
+        mcfg->vme_ivfb = true;
+    }
+    if (cli->has_ivfb_heads) {
+        mcfg->ivfb_heads = cli->ivfb_heads;
+    }
+    if (cli->pv_host_dir) {
+        snprintf(mcfg->pv_host_dir, sizeof(mcfg->pv_host_dir), "%s", cli->pv_host_dir);
+    }
+    if (cli->pv_rpc_socket) {
+        snprintf(mcfg->pv_rpc_socket, sizeof(mcfg->pv_rpc_socket), "%s", cli->pv_rpc_socket);
     }
     if (cli->has_audio) {
         mcfg->audio_enabled = cli->audio_enabled;
@@ -2986,11 +3486,14 @@ int main(int argc, char **argv) {
     bool board_mlocked = false;
     EthSlirpBackend *eth_slirp = NULL;
     EthTapBackend *eth_tap = NULL;
+    PvRpcHost *pv_rpc_host = NULL;
     EmuScriptCtx *script_ctx = NULL;
     UiWorkbench *ui_wb = NULL;
     Xl1200Audio *audio = NULL;
-    uint32_t *color_rgba = NULL;
-    size_t color_rgba_cap = 0U;
+    uint32_t *color_rgba[SDL_CONSOLE_MAX_COLOR_HEADS];
+    size_t color_rgba_cap[SDL_CONSOLE_MAX_COLOR_HEADS];
+    memset(color_rgba, 0, sizeof(color_rgba));
+    memset(color_rgba_cap, 0, sizeof(color_rgba_cap));
 
     IvoryCoreLoader core_loader;
     memset(&core_loader, 0, sizeof(core_loader));
@@ -3122,6 +3625,14 @@ int main(int argc, char **argv) {
     /* Apply explicit CLI overrides on top of (define-machine ...) */
     apply_cli_overrides_to_machine_cfg(&mcfg, &cfg);
 
+    if (mcfg.color_primary && !mcfg.vme_framethrower) {
+        fprintf(stderr,
+                "error: --color-primary requires --color framethrower "
+                "(primary CCU console is supported on FrameThrower only)\n");
+        exit_code = 1;
+        goto cleanup;
+    }
+
     if (mcfg.rom_path[0] == '\0' && mcfg.kernel_path[0] == '\0' && mcfg.snapshot_path[0] == '\0') {
         if (!cfg.headless && argc == 1) {
             unconfigured = true;
@@ -3195,14 +3706,35 @@ int main(int argc, char **argv) {
             exit_code = 1;
             goto cleanup;
         }
-        if (mcfg.vme_univision) {
+        if (mcfg.vme_framethrower) {
+            uint32_t fbase = (mcfg.color_base_addr == VME_FRAMETHROWER_BASE_DEFAULT)
+                                 ? (mcfg.color_primary ? VME_FRAMETHROWER_CCU_BASE
+                                                       : VME_FRAMETHROWER_DEFAULT_BASE)
+                                 : mcfg.color_base_addr;
+            printf("VME: Symbolics FrameThrower at 0x%08X (%s)\n",
+                   fbase, mcfg.color_primary ? "CCU primary console" : "secondary color monitor");
+        } else if (mcfg.vme_univision) {
             uint32_t uw = mcfg.univision_width ? mcfg.univision_width : UNIVISION_DEFAULT_WIDTH;
             uint32_t uh = mcfg.univision_height ? mcfg.univision_height : UNIVISION_DEFAULT_HEIGHT;
+            uint32_t ubase = (mcfg.color_base_addr != UINT32_C(0xFFFFFFFF))
+                                 ? mcfg.color_base_addr
+                                 : VME_UNIVISION_DEFAULT_BASE;
             printf("VME: Univision UDC-3400 at 0x%08X (%ux%u, 32-bit default)\n",
-                   VME_UNIVISION_DEFAULT_BASE, (unsigned)uw, (unsigned)uh);
+                   ubase, (unsigned)uw, (unsigned)uh);
         }
         if (mcfg.vme_ivpv) {
-            printf("VME: IVPV Idle Yield at 0x%08X\n", VME_IVPV_DEFAULT_BASE);
+            printf("VME: IVPV Paravirtual at 0x%08X%s%s%s\n",
+                   VME_IVPV_DEFAULT_BASE,
+                   mcfg.pv_host_dir[0] ? " HOST:=" : "",
+                   mcfg.pv_host_dir[0] ? mcfg.pv_host_dir : "",
+                   mcfg.pv_rpc_socket[0] ? " (RPC sidecar enabled)" : "");
+        }
+        if (mcfg.vme_ivfb) {
+            uint32_t nh = (mcfg.ivfb_heads >= 1U && mcfg.ivfb_heads <= VME_IVFB_MAX_HEADS)
+                              ? mcfg.ivfb_heads
+                              : 1U;
+            printf("VME: IVFB Linear Color at 0x%08X (%u head%s)\n",
+                   VME_IVFB_DEFAULT_BASE, nh, (nh == 1U) ? "" : "s");
         }
     }
 
@@ -3451,6 +3983,15 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
 
+    MainPvHostCtx pv_host_ctx;
+    memset(&pv_host_ctx, 0, sizeof(pv_host_ctx));
+    pv_host_ctx.core = &core_loader;
+    pv_host_ctx.cpu = cpu;
+    pv_host_ctx.mem = mem;
+    pv_host_ctx.board = board;
+    pv_host_ctx.rt = NULL;
+    pv_host_ctx.sdl_opened = false;
+
     MainUiCtx ui_ctx;
     memset(&ui_ctx, 0, sizeof(ui_ctx));
     ui_ctx.mcfg = &mcfg;
@@ -3466,9 +4007,15 @@ int main(int argc, char **argv) {
     ui_ctx.input_ctx = &input_ctx;
     ui_ctx.eth_slirp = &eth_slirp;
     ui_ctx.eth_tap = &eth_tap;
+    ui_ctx.pv_rpc_host = &pv_rpc_host;
+    ui_ctx.pv_host_ctx = &pv_host_ctx;
+    ui_ctx.sdl_opened_ptr = &sdl_opened;
     ui_ctx.unconfigured = &unconfigured;
     ui_ctx.rt = NULL;
     ui_ctx.lock_depth = 0;
+
+    dbg.video_rec.color_render_cb = main_video_rec_color_render;
+    dbg.video_rec.color_render_ctx = &ui_ctx;
 
     if (!cfg.headless) {
         const char *win_title = (mcfg.name[0] != '\0') ? mcfg.name : "Symbolics XL1200 — Ivory Rev 4";
@@ -3482,9 +4029,31 @@ int main(int argc, char **argv) {
         sdl_opened = true;
         sctx.sdl_opened = true;
         shost.sdl_opened = true;
+        pv_host_ctx.sdl_opened = true;
         sdl_console_set_keymap(&board->console, mcfg.keymap_id);
         sdl_console_set_powered_off(&board->console, dbg.powered_off);
-        sdl_console_set_color_enabled(&board->console, mcfg.vme_univision);
+        {
+            Xl1200PvMouseSink pv_ms;
+            memset(&pv_ms, 0, sizeof(pv_ms));
+            pv_ms.ctx = &pv_host_ctx;
+            pv_ms.is_abs_active = main_pv_is_abs_mouse_active;
+            pv_ms.on_abs_mouse = main_pv_on_abs_mouse;
+            pv_ms.on_clipboard_update = main_pv_on_clipboard_update;
+            sdl_console_set_pv_mouse_sink(&board->console, &pv_ms);
+        }
+    }
+
+    {
+        char pv_err[256];
+        memset(pv_err, 0, sizeof(pv_err));
+        if (!main_sync_pv_rpc_host(api, board, mem, &dbg, &mcfg,
+                                   &pv_rpc_host, &pv_host_ctx,
+                                   sdl_opened, pv_err, sizeof(pv_err))) {
+            fprintf(stderr, "error: IVPV host RPC init failed: %s\n",
+                    pv_err[0] ? pv_err : "unknown error");
+            exit_code = 1;
+            goto cleanup;
+        }
     }
 
     {
@@ -3702,27 +4271,29 @@ int main(int argc, char **argv) {
                                               cfg.max_steps, cfg.break_vma, cfg.has_break,
                                               sdl_opened, NULL);
             if (sdl_opened && board->vme != NULL && core_loader.api != NULL) {
-                uint32_t cslot = 0U;
-                VmeDisplayInfo cdinfo;
-                memset(&cdinfo, 0, sizeof(cdinfo));
-                if (main_find_vme_display(core_loader.api, board->vme, &cslot, &cdinfo) &&
-                    cdinfo.width > 0U && cdinfo.height > 0U &&
-                    cdinfo.width <= 4096U && cdinfo.height <= 4096U) {
-                    size_t need_px = (size_t)cdinfo.width * (size_t)cdinfo.height;
-                    if (need_px > color_rgba_cap) {
-                        uint32_t *nb = (uint32_t *)realloc(color_rgba, need_px * sizeof(uint32_t));
-                        if (nb) {
-                            color_rgba = nb;
-                            color_rgba_cap = need_px;
+                MainVmeHeadDesc heads[SDL_CONSOLE_MAX_COLOR_HEADS];
+                uint32_t nheads = main_enum_vme_displays(core_loader.api, board->vme, heads);
+                for (uint32_t hi = 0U; hi < nheads; hi++) {
+                    const VmeDisplayInfo *cdinfo = &heads[hi].info;
+                    if (cdinfo->width > 0U && cdinfo->height > 0U &&
+                        cdinfo->width <= 4096U && cdinfo->height <= 4096U) {
+                        size_t need_px = (size_t)cdinfo->width * (size_t)cdinfo->height;
+                        if (need_px > color_rgba_cap[hi]) {
+                            uint32_t *nb = (uint32_t *)realloc(color_rgba[hi], need_px * sizeof(uint32_t));
+                            if (nb) {
+                                color_rgba[hi] = nb;
+                                color_rgba_cap[hi] = need_px;
+                            }
                         }
-                    }
-                    if (color_rgba && color_rgba_cap >= need_px &&
-                        core_loader.api->vme_bus_render_rgba &&
-                        core_loader.api->vme_bus_render_rgba(board->vme, cslot, 0U,
-                                                             color_rgba, (uint32_t)need_px)) {
-                        sdl_console_present_color(&board->console, color_rgba,
-                                                  cdinfo.width, cdinfo.height,
-                                                  cdinfo.active, cdinfo.label);
+                        if (color_rgba[hi] && color_rgba_cap[hi] >= need_px &&
+                            core_loader.api->vme_bus_render_rgba &&
+                            core_loader.api->vme_bus_render_rgba(board->vme, heads[hi].slot,
+                                                                 heads[hi].sub_head,
+                                                                 color_rgba[hi], (uint32_t)need_px)) {
+                            sdl_console_present_color_head(&board->console, hi, color_rgba[hi],
+                                                           cdinfo->width, cdinfo->height,
+                                                           cdinfo->active, cdinfo->label);
+                        }
                     }
                 }
             }
@@ -3788,6 +4359,7 @@ int main(int argc, char **argv) {
             input_ctx.rt = &rt;
             sctx.rt = &rt;
             ui_ctx.rt = &rt;
+            pv_host_ctx.rt = &rt;
             shost.script_step_ceiling = &rt.script_step_ceiling;
             shost.pending_hooks = &rt.pending_hooks;
 
@@ -3840,23 +4412,34 @@ int main(int argc, char **argv) {
             }
 
             if (emu_started && exit_code == 0) {
-                uint32_t last_color_dirty_seq = 0U;
-                bool last_color_active = false;
-                bool last_color_visible = false;
-                bool has_presented_color = false;
+                uint32_t last_color_dirty_seq[SDL_CONSOLE_MAX_COLOR_HEADS];
+                bool last_color_active[SDL_CONSOLE_MAX_COLOR_HEADS];
+                bool last_color_visible[SDL_CONSOLE_MAX_COLOR_HEADS];
+                bool has_presented_color[SDL_CONSOLE_MAX_COLOR_HEADS];
+                memset(last_color_dirty_seq, 0, sizeof(last_color_dirty_seq));
+                memset(last_color_active, 0, sizeof(last_color_active));
+                memset(last_color_visible, 0, sizeof(last_color_visible));
+                memset(has_presented_color, 0, sizeof(has_presented_color));
                 while (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
                        !atomic_load(&rt.emu_done)) {
                     uint32_t hooks = 0U;
                     bool has_tasks = (script_ctx != NULL && emu_script_task_count(script_ctx) > 0U);
-                    if (sdl_opened || dbg.active || script_ctx != NULL) {
-                        bool color_present_now = false;
-                        VmeDisplayInfo color_dinfo;
-                        memset(&color_dinfo, 0, sizeof(color_dinfo));
+                    if (sdl_opened || dbg.active || script_ctx != NULL || pv_rpc_host != NULL) {
+                        bool color_present_now[SDL_CONSOLE_MAX_COLOR_HEADS];
+                        VmeDisplayInfo color_dinfo[SDL_CONSOLE_MAX_COLOR_HEADS];
+                        memset(color_present_now, 0, sizeof(color_present_now));
+                        memset(color_dinfo, 0, sizeof(color_dinfo));
 
                         rt_lock_state(&rt);
                         ui_ctx.lock_depth = 1;
                         if (sdl_opened) {
                             sdl_console_poll_events(&board->console);
+                        }
+                        if (pv_rpc_host != NULL) {
+                            (void)pv_rpc_host_poll_main_thread(pv_rpc_host);
+                            if (dbg.paused || dbg.powered_off || cpu->halted) {
+                                (void)pv_rpc_host_poll(pv_rpc_host);
+                            }
                         }
                         bool dbg_handled = false;
                         if (dbg.active) {
@@ -3872,42 +4455,44 @@ int main(int argc, char **argv) {
                         bool tex_dirty = sdl_opened ? sdl_console_prepare_frame(&board->console, mem)
                                                     : false;
                         if (sdl_opened && board->vme != NULL && core_loader.api != NULL) {
-                            uint32_t cslot = 0U;
-                            if (main_find_vme_display(core_loader.api, board->vme,
-                                                      &cslot, &color_dinfo)) {
-                                bool cur_vis = sdl_console_is_color_visible(&board->console);
-                                bool need_color = !has_presented_color ||
-                                                  (color_dinfo.dirty_seq != last_color_dirty_seq) ||
-                                                  (color_dinfo.active != last_color_active) ||
-                                                  (cur_vis != last_color_visible);
-                                if (need_color && color_dinfo.width > 0U &&
-                                    color_dinfo.height > 0U &&
-                                    color_dinfo.width <= 4096U &&
-                                    color_dinfo.height <= 4096U) {
-                                    size_t need_px = (size_t)color_dinfo.width *
-                                                     (size_t)color_dinfo.height;
-                                    if (need_px > color_rgba_cap) {
+                            MainVmeHeadDesc heads[SDL_CONSOLE_MAX_COLOR_HEADS];
+                            uint32_t nheads = main_enum_vme_displays(core_loader.api, board->vme, heads);
+                            for (uint32_t hi = 0U; hi < nheads; hi++) {
+                                color_dinfo[hi] = heads[hi].info;
+                                bool cur_vis = sdl_console_is_color_head_visible(&board->console, hi);
+                                bool need_color = !has_presented_color[hi] ||
+                                                  (color_dinfo[hi].dirty_seq != last_color_dirty_seq[hi]) ||
+                                                  (color_dinfo[hi].active != last_color_active[hi]) ||
+                                                  (cur_vis != last_color_visible[hi]);
+                                if (need_color && color_dinfo[hi].width > 0U &&
+                                    color_dinfo[hi].height > 0U &&
+                                    color_dinfo[hi].width <= 4096U &&
+                                    color_dinfo[hi].height <= 4096U) {
+                                    size_t need_px = (size_t)color_dinfo[hi].width *
+                                                     (size_t)color_dinfo[hi].height;
+                                    if (need_px > color_rgba_cap[hi]) {
                                         uint32_t *nb = (uint32_t *)realloc(
-                                            color_rgba, need_px * sizeof(uint32_t));
+                                            color_rgba[hi], need_px * sizeof(uint32_t));
                                         if (nb) {
-                                            color_rgba = nb;
-                                            color_rgba_cap = need_px;
+                                            color_rgba[hi] = nb;
+                                            color_rgba_cap[hi] = need_px;
                                         }
                                     }
-                                    if (color_rgba && color_rgba_cap >= need_px &&
+                                    if (color_rgba[hi] && color_rgba_cap[hi] >= need_px &&
                                         core_loader.api->vme_bus_render_rgba &&
                                         core_loader.api->vme_bus_render_rgba(
-                                            board->vme, cslot, 0U,
-                                            color_rgba, (uint32_t)need_px)) {
-                                        last_color_dirty_seq = color_dinfo.dirty_seq;
-                                        last_color_active = color_dinfo.active;
-                                        last_color_visible = cur_vis;
-                                        has_presented_color = true;
-                                        color_present_now = true;
+                                            board->vme, heads[hi].slot, heads[hi].sub_head,
+                                            color_rgba[hi], (uint32_t)need_px)) {
+                                        last_color_dirty_seq[hi] = color_dinfo[hi].dirty_seq;
+                                        last_color_active[hi] = color_dinfo[hi].active;
+                                        last_color_visible[hi] = cur_vis;
+                                        has_presented_color[hi] = true;
+                                        color_present_now[hi] = true;
                                     }
                                 }
-                            } else {
-                                has_presented_color = false;
+                            }
+                            for (uint32_t hi = nheads; hi < SDL_CONSOLE_MAX_COLOR_HEADS; hi++) {
+                                has_presented_color[hi] = false;
                             }
                         }
                         ui_ctx.lock_depth = 0;
@@ -3915,10 +4500,14 @@ int main(int argc, char **argv) {
 
                         if (sdl_opened) {
                             sdl_console_flush_present(&board->console, tex_dirty);
-                            if (color_present_now) {
-                                sdl_console_present_color(&board->console, color_rgba,
-                                                          color_dinfo.width, color_dinfo.height,
-                                                          color_dinfo.active, color_dinfo.label);
+                            for (uint32_t hi = 0U; hi < SDL_CONSOLE_MAX_COLOR_HEADS; hi++) {
+                                if (color_present_now[hi]) {
+                                    sdl_console_present_color_head(&board->console, hi, color_rgba[hi],
+                                                                   color_dinfo[hi].width,
+                                                                   color_dinfo[hi].height,
+                                                                   color_dinfo[hi].active,
+                                                                   color_dinfo[hi].label);
+                                }
                             }
                         }
                         serial_host_poll(&serial_host);
@@ -4032,12 +4621,24 @@ cleanup:
         sdl_audio_destroy(audio);
         audio = NULL;
     }
+    if (pv_rpc_host) {
+        if (board_initialized && core_ready && core_loader.api &&
+            core_loader.api->vme_ivpv_set_callbacks) {
+            core_loader.api->vme_ivpv_set_callbacks(board, NULL);
+        }
+        dbg.pv_rpc_host = NULL;
+        pv_rpc_host_destroy(pv_rpc_host);
+        pv_rpc_host = NULL;
+    }
     if (sdl_opened) {
+        sdl_console_set_pv_mouse_sink(&board->console, NULL);
         sdl_console_close(&board->console);
     }
-    free(color_rgba);
-    color_rgba = NULL;
-    color_rgba_cap = 0U;
+    for (uint32_t hi = 0U; hi < SDL_CONSOLE_MAX_COLOR_HEADS; hi++) {
+        free(color_rgba[hi]);
+        color_rgba[hi] = NULL;
+        color_rgba_cap[hi] = 0U;
+    }
     if (ckpts_ready) {
         ivory_ckpt_destroy(&ckpts);
     }

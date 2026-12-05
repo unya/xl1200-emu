@@ -27,7 +27,7 @@
 #   -h, --help              show this help message
 #
 # Systems included on PATCHES.TAPE:
-#   1. XL1200-EMU            MIT-licensed IVPV idle-yield & status commands (always)
+#   1. XL1200-EMU            MIT-licensed IVPV (idle/mouse/RPC/HOST:/clip/time) & IVFB support (always)
 #   2. XL1200-PATCHES        Tier 1 + safe Tier 2 Genera 8.3 patches + examples
 #   3. XL1200-XLIB-PATCHES   Optional X11/CLX patches (opt-in via :xlib t)
 #   4. XL1200-BIG-LMFS-PATCH Optional Big LMFS patch (opt-in via :big-lmfs t)
@@ -189,11 +189,16 @@ add_manifest() {
 # ---------------------------------------------------------------------------
 # 1. Always include MIT-licensed XL1200-EMU ("XL1200 Emulator Support")
 # ---------------------------------------------------------------------------
-add_manifest "SYS:SITE;XL1200-EMU.SYSTEM.1"  "$EMU_LISP_DIR/xl1200-emu.system" "text" "XL1200-EMU"
-add_manifest "SYS:XL1200-EMU;SYSDCL.LISP.1"  "$EMU_LISP_DIR/sysdcl.lisp"       "text" "XL1200-EMU"
-add_manifest "SYS:XL1200-EMU;PKGDCL.LISP.1"  "$EMU_LISP_DIR/pkgdcl.lisp"       "text" "XL1200-EMU"
-add_manifest "SYS:XL1200-EMU;IVPV.LISP.1"    "$EMU_LISP_DIR/ivpv.lisp"         "text" "XL1200-EMU"
-add_manifest "SYS:XL1200-EMU;COMMANDS.LISP.1" "$EMU_LISP_DIR/commands.lisp"    "text" "XL1200-EMU"
+add_manifest "SYS:SITE;XL1200-EMU.SYSTEM.1"    "$EMU_LISP_DIR/xl1200-emu.system" "text" "XL1200-EMU"
+add_manifest "SYS:XL1200-EMU;SYSDCL.LISP.1"    "$EMU_LISP_DIR/sysdcl.lisp"       "text" "XL1200-EMU"
+add_manifest "SYS:XL1200-EMU;PKGDCL.LISP.1"    "$EMU_LISP_DIR/pkgdcl.lisp"       "text" "XL1200-EMU"
+add_manifest "SYS:XL1200-EMU;PV-DEFS.LISP.1"   "$EMU_LISP_DIR/pv-defs.lisp"      "text" "XL1200-EMU"
+add_manifest "SYS:XL1200-EMU;PV-WIRED.LISP.1"  "$EMU_LISP_DIR/pv-wired.lisp"     "text" "XL1200-EMU"
+add_manifest "SYS:XL1200-EMU;IVPV.LISP.1"      "$EMU_LISP_DIR/ivpv.lisp"         "text" "XL1200-EMU"
+add_manifest "SYS:XL1200-EMU;PV-RPC.LISP.1"    "$EMU_LISP_DIR/pv-rpc.lisp"       "text" "XL1200-EMU"
+add_manifest "SYS:XL1200-EMU;PV-HOST-FS.LISP.1" "$EMU_LISP_DIR/pv-host-fs.lisp"  "text" "XL1200-EMU"
+add_manifest "SYS:XL1200-EMU;IVFB.LISP.1"      "$EMU_LISP_DIR/ivfb.lisp"         "text" "XL1200-EMU"
+add_manifest "SYS:XL1200-EMU;COMMANDS.LISP.1"  "$EMU_LISP_DIR/commands.lisp"     "text" "XL1200-EMU"
 
 # ---------------------------------------------------------------------------
 # 2. Full 4-system patch bundle (when not --emu-only)
@@ -394,9 +399,11 @@ EOF
   "Compile and/or load XL1200-Emu and curated Genera 8.3 patches in dependency order."
   (let ((sys:inhibit-fdefine-warnings :just-warn))
     (when emu
-      (format t "~&;;; === Step 1: XL1200-Emu (IVPV Idle Yield & Status) ===~%")
+      (format t "~&;;; === Step 1: XL1200-Emu (IVPV Waves 1B-3 & IVFB Support) ===~%")
       (register-system-pointer "SYS:SITE;XL1200-EMU.SYSTEM")
-      (if (or compile (null (probe-file "SYS:XL1200-EMU;IVPV.IBIN")))
+      (if (or compile
+              (null (probe-file "SYS:XL1200-EMU;IVPV.IBIN"))
+              (null (probe-file "SYS:XL1200-EMU;COMMANDS.IBIN")))
           (sct:compile-system "XL1200-Emu"
                               :recompile (eq compile :force)
                               :reload t
@@ -664,7 +671,7 @@ EOF
                         :query :no-confirm
                         :no-warn :just-warn
                         :load-patches nil)
-    (format t "~&~%;;; XL1200-Emu compiled and loaded (IVPV idle yield active).~%")
+    (format t "~&~%;;; XL1200-Emu compiled and loaded (IVPV Waves 1B-3 & IVFB support active).~%")
     (format t ";;; Recommended next steps:~%")
     (format t ";;;   1. Show Emulator Status~%")
     (format t ";;;   2. Save World Incremental FEP7:>Inc-XL1200-Emu.ilod~%")

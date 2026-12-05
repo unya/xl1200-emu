@@ -7,7 +7,7 @@
 ## 1. Status & Priority Dashboard
 
 > [!NOTE]
-> **Roadmap Evolution**: Completing the **Symbolic Debugger & Profiler** (`debugger-profiler-plan.md`), the **Portable CL Assembler/Disassembler** (`assembler-disassembler-plan.md`), the **Clean-Room Boot PROM v1.1 + IFEP Overlays** (`custom-boot-prom-plan.md`), **Memory Expansion** (`memory-expansion-plan.md`), the **Shared Merlin-II VMEbus & VIC068 Bridge (`ABI v5`)** (`vme-bus-plan.md`), **`IVPV` Idle Yield (Wave 1B)** (`genera-pv.md`), **XL1200 Console Audio & Beeper** (`audio-plan.md`), **Univision UDC-3400 Milestones 3a & 3b (Full Intel 82786 GP + DP)** (`color-graphics-plan.md`), and **FrameThrower Static Disassembly** ([`docs/hardware-reference/07-vme-color-graphics.md`](hardware-reference/07-vme-color-graphics.md)) delivered the bus, expansion RAM, paravirtual idle, authentic audio, complete Univision 82786 color acceleration, and unblocked FrameThrower C11 milestones 4a/4b/4c on Core ABI v5. Remaining work centers on **Chaosnet/PCAP Networking**, full `IVPV` mouse/RPC/`HOST:` (Waves 2–3), and **FrameThrower C11 Emulation (Milestones 4a–4c)**.
+> **Roadmap Evolution**: Completing the **Symbolic Debugger & Profiler** (`debugger-profiler-plan.md`), the **Portable CL Assembler/Disassembler** (`assembler-disassembler-plan.md`), the **Clean-Room Boot PROM v1.1 + IFEP Overlays** (`custom-boot-prom-plan.md`), **Memory Expansion** (`memory-expansion-plan.md`), the **Shared Merlin-II VMEbus & VIC068 Bridge (`ABI v5`)** (`vme-bus-plan.md`), **XL1200 Console Audio & Beeper** (`audio-plan.md`), **Genera Paravirtualization (`IVPV` Waves 1B–3 + External RPC Sidecar Proxy + `HOST:` DMA + decoupled `IVFB`)** (`genera-pv.md`), **VME Color Graphics (Univision UDC-3400 3a/3b + Symbolics FrameThrower 4a–4c + `--color-primary` CCU Console)** (`color-graphics-plan.md`), and the **1.2G Complete Patched + All-Layered-Products Genera 8.3 Auto-Installer** (`genera-autoinstall-plan.md`) delivered the complete VME expansion, color console, host paravirtualization, and unattended layered-products installation stack on Core ABI v5. Remaining work centers on **Chaosnet/PCAP Networking** (`networking-chaosnet-plan.md`), **Generic x86-64/ARM64 Portability & Release CI** (`platforms-and-ci-plan.md`), and optional **Multithreaded Host-Shell I/O** (`multithreaded-io-plan.md`).
 
 ### Completed Architectural Milestones
 | Plan | Status | Summary & Live Documentation |
@@ -20,18 +20,16 @@
 | [`docs/memory-expansion-plan.md`](memory-expansion-plan.md) | `[DONE]` | Portable sparse demand-zero RAM backing (POSIX `mmap(MAP_NORESERVE)` + `madvise(MADV_DONTNEED)` / Win32 `VirtualAlloc`), authentic `8 MW` genuine-IFEP Bank 0 ceiling (`0x00000000..0x007FFFFF`), Merlin-II Expansion Memory Boards `#0`–`#2` (`0x10/0x20/0x30_000000`, 4 MW steps, up to `776 MW`), automatic read-only ECO nibble synthesis (`0xFFF5FFF1` → `0xFFF51111`), expansion-bank 24-bit PPN `IvoryDcache` coherence, O(touched) multi-bank COW checkpoints, sparse `.snap` v2 (`EBNK`) with v1 compatibility, and `Machine Setup` RAM presets & live bank split telemetry. |
 | [`docs/vme-bus-plan.md`](vme-bus-plan.md) | `[DONE]` | Shared Merlin-II VMEbus & Cypress VIC068 bridge (`emu/src/vme_bus.c`, Core ABI v5): 8-slot `VmeDeviceOps` registry with A32/A24/A16 overlap & reserved vector `#x5F` rejection, direct master window (`0xC0000000..0xFFFFFFFF` + `0x88000040` `A31:30`/ASIZ/FC) and polled VME (`0x88000000..0x880002FF` + shuffled `0x88/98/A8/B8_000080`) with all 4 shuffle modes and big-endian lane placement (`lane 0 = D31:24`), authentic `VIC_BESR_VME_BERR` (`0x20` under `#x6F`) & Slave Buffer (`0x80000000`) faults, active-low VIC ICR1..7 IRQ aggregation + `IA=0` `val=8` IACK, hot-reload `vme_bus_rebind_ops()`, `vme-list` IPC command, and forward-compatible `VME0` `.snap` chunk. |
 | [`docs/audio-plan.md`](audio-plan.md) | `[DONE]` | Authentic XL1200 console beeper (`VIDEO_CTRL` `0x4402C000<3:4>` + SLB `0x92` inverted 6-bit attenuation) via SDL3 48 kHz audio streams (`emu/src/sdl_audio.c`, 880/1320 Hz soft-clipped oscillator, 2 ms raised-cosine envelope, `-12 dBFS` cap, pause/halt silence), CLI/Scheme/IPC/`microui` controls, and virtual-clock `.wav` sidecar for `.y4m` recordings — zero Core ABI bump (`IVORY_CORE_ABI_VERSION == 5U`). |
+| [`docs/genera-pv.md`](genera-pv.md) | `[DONE]` | Complete `IVPV` paravirtualization (Waves 1B–3: `emu/src/vme_ivpv.c`, `emu/src/pv_rpc_host.c`, `emu/include/ivory_pv_host.h`) + decoupled `IVFB` multi-head linear color card (`emu/src/vme_ivfb.c`, heads `1..4`, 8/32 bpp + ARGB32 cursor) + Genera `XL1200-EMU` system (`lisp/xl1200-emu/`): zero-overhead idle yield, uncaptured multi-head host mouse with VME ROAK IRQ4, bidirectional VMA-page RPC with External RPC Sidecar Proxy (`--pv-rpc-socket`), path-jailed zero-copy `HOST:` DMA filesystem (`--pv-host-dir`), host clipboard/time, `debug_ctl` `pv-status`/`rpc-ping`/`rpc-eval`, and `test_vme_ivpv`. |
+| [`docs/color-graphics-plan.md`](color-graphics-plan.md) | `[DONE]` | Authentic VMEbus color hardware on Core ABI v5: **Univision UDC-3400** (`emu/src/vme_univision.c`: 3× Bt458 RAMDACs, 8/24/32-bit + overlays, Intel 82786 GP + DP, dual-head SDL3) + **Symbolics FrameThrower** (`emu/src/vme_framethrower.c`, `emu/include/ivory_framethrower.h`, Milestones 4a–4c: 512 MiB Photon mode segments, unfolded 1bpp CCU primary console `--color framethrower --color-primary` with Merlin I/O 0 SLB, BIT 8/16/32bpp scanout + 5-opcode ASQ sync handshake, `*MAIN-QUEUE*` Command-Queue HLE, `microui` color selector, `color-screen.ppm` Bug Dump, `test_vme_framethrower`). |
+| [`docs/genera-autoinstall-plan.md`](genera-autoinstall-plan.md) | `[DONE]` | Unattended `s7` Scheme Genera 8.3 installer (`scripts/genera-autoinstall.scm`, `scripts/run-genera-autoinstall.sh`, `scripts/build-complete-genera-image.sh`) building standalone 1.2G (`1200 MiB`) FEPFS images with local LMFS, `XL1200-EMU` + `XL1200-PATCHES` (`scripts/build-xl1200-patch-tape.sh`), all 4 layered-product CD-ROMs (Color/FrameThrower, C/Fortran/Pascal, Concordia/DNA/Joshua/KEE, Statice, CLIM 2.1 — 34 systems verified on standalone cold boot), and structured DUSCC Ch.B serial telemetry. |
 
 ### Remaining Next-Phase Plans (Ordered by Priority)
 | Tier | Priority | Status | Plan | Scope | Core ABI Impact | Depends On |
 | :---: | :---: | :---: | :--- | :--- | :---: | :--- |
 | **Tier 1** | **1** | `[PARTIAL]` | [`docs/networking-chaosnet-plan.md`](networking-chaosnet-plan.md) | Lean real-world networking: `cbridge`/`CHUDP` Chaosnet (`0x0804`) + `libslirp` EtherType mux, Linux persistent/pre-existing TAP & PCAP/`AF_PACKET` (`veth`), Windows Npcap / TAP-Windows, macOS notes (lowest priority). *(Base 82586 + `libslirp` + Linux TAP already work.)* | **None** (`EthHostCallbacks` only) | — |
-| **Tier 1.5** | **2** | `[DONE]` | [`docs/genera-pv.md`](genera-pv.md) *(Wave 1B)* | **Standalone `IVPV` Idle Yield Device** — VME A32 `0x10000000` (`emu/src/vme_ivpv.c`, `PV_REG_IDLE_YIELD`), zero-inner-loop-cost `cpu.c` slice exit, bounded condvar sleep in `main.c`, `--vme-ivpv` / `:vme-ivpv` & Machine Setup toggle *(host + core done; Genera scheduler hook in Waves 2–3)* | **None** (uses ABI v5 `vme_bus.c` + `pv_idle_yield_us`) | `vme-bus-plan.md` `[DONE]` |
-| **Tier 2** | **3** | `[TODO]` | [`docs/genera-pv.md`](genera-pv.md) *(Waves 2–3)* | Full Host–Guest Paravirtualization: uncaptured mouse, bidirectional Solstice/UX-style RPC + **External RPC Sidecar Proxy**, zero-copy `HOST:` DMA filesystem, host clipboard, Genera `emulator-pv` system | **None** (uses ABI v5 `vme_bus.c`) | `vme-bus-plan.md` `[DONE]`, Wave 1B `[DONE]` |
-| **Tier 2** | **4** | `[PARTIAL]` | [`docs/color-graphics-plan.md`](color-graphics-plan.md) | Authentic VMEbus color hardware: **Univision UDC-3400 Milestones 3a & 3b** (`emu/src/vme_univision.c`: 3× Bt458 RAMDACs, 8/24/32-bit + overlays, full Intel 82786 GP command-list interpreter & DP pan/zoom/wraparound, 60 Hz VBLANK/IRQ/IACK) + **dual-head SDL3** `[DONE]`; **FrameThrower static disassembly** ([`docs/hardware-reference/07-vme-color-graphics.md`](hardware-reference/07-vme-color-graphics.md)) `[DONE]` (Milestones 4a/4b/4c unblocked); **Symbolics FrameThrower C11 emulation (4a CCU / 4b BIT+ASQ stub / 4c Command-Queue HLE)** `[TODO]` | **None** (uses ABI v5 `vme_bus.c`) | `vme-bus-plan.md` `[DONE]` |
-| **Tier 3** | **5** | `[PARTIAL]` | [`docs/platforms-and-ci-plan.md`](platforms-and-ci-plan.md) | Generic x86-64 fast assembly loop + Linux/Windows Release CI (Primary) → **ARM64 (`aarch64`) Linux & NEON/ASM** (Second Tier) → **macOS portability notes** (Lowest Priority). *(Linux/Win64 Nix & Wine builds already work.)* | **None** (runtime tier table) | — |
-| **Tier 3** | **6** | `[TODO]` | [`docs/genera-pv.md`](genera-pv.md) *(Separate `IVFB` Card)* | Optional separate VME Linear Color Framebuffer card (`IVFB` at `0x1400_0000`, `screen_id = 1..4`) decoupled from `IVPV` | **None** (uses ABI v5 `vme_bus.c`) | `vme-bus-plan.md` `[DONE]`, `genera-pv.md` |
-| **Tier 3** | **7** | `[PARTIAL]` | [`docs/genera-autoinstall-plan.md`](genera-autoinstall-plan.md) | Optional unattended Genera 8.3 layered-products installer (extending working base `install-genera-8.3-from-cdrom.sh` for C/Fortran/Pascal/Color/CLIM/Statice/Joshua + incremental world save) | **None** (Automation scripts only) | — |
-| **Tier 3** | **8** | `[TODO]` | [`docs/multithreaded-io-plan.md`](multithreaded-io-plan.md) | **Optional / Hypothetical**: Multithreaded host-shell I/O (SPSC network/serial thread, async SCSI disk worker, quiescence barriers, deterministic fallback, profile-gated VME GPU offload) | **None** (Host-shell threads & SPSC rings) | — |
+| **Tier 2** | **2** | `[PARTIAL]` | [`docs/platforms-and-ci-plan.md`](platforms-and-ci-plan.md) | Generic x86-64 fast assembly loop + Linux/Windows Release CI (Primary) → **ARM64 (`aarch64`) Linux & NEON/ASM** (Second Tier) → **macOS portability notes** (Lowest Priority). *(Linux/Win64 Nix & Wine builds already work.)* | **None** (runtime tier table) | — |
+| **Tier 3** | **3** | `[TODO]` | [`docs/multithreaded-io-plan.md`](multithreaded-io-plan.md) | **Optional / Hypothetical**: Multithreaded host-shell I/O (SPSC network/serial thread, async SCSI disk worker, quiescence barriers, deterministic fallback, profile-gated VME GPU offload) | **None** (Host-shell threads & SPSC rings) | — |
 
 ---
 
@@ -39,40 +37,31 @@
 
 ```mermaid
 flowchart TD
-    subgraph DONE["Completed Foundations [DONE]"]
+    subgraph DONE["Completed Foundations & Expansion Stack [DONE]"]
         DBG["debugger-profiler-plan.md\nDisasm, Symbol Walker, Bug Dump,\nsample-sym, Cross-Agent Skill"]
         ASM["assembler-disassembler-plan.md\nCL Multi-Arch Asm/Disasm (tools/ivasm/)\nLisp S-Expr, PROM/FEP/FLOD/IBIN"]
         PROM["custom-boot-prom-plan.md\nClean-Room Boot PROM v1.1 (3s Menu)\n+ IFEP 328 Overlays (.flod)"]
         MEM["memory-expansion-plan.md\nSparse RAM + Merlin Boards 0..2\n(8 MW Main + 0x10/20/30_000000)"]
         VME["vme-bus-plan.md\nvme_bus.c, VIC068 BERR/IRQ/IACK,\nDirect/Polled VME, ABI v5"]
         AUD["audio-plan.md\nVIDEO_CTRL + SLB Beep via SDL3\n+ Virtual-Clock .wav Sidecar"]
+        PV["genera-pv.md [DONE]\nIVPV Idle, Uncaptured Mouse, HOST: DMA,\nRPC + Sidecar Proxy, IVFB Heads 1..4"]
+        CLR["color-graphics-plan.md [DONE]\nUnivision 3a/3b (82786 GP+DP)\nFrameThrower 4a-4c + CCU Primary"]
+        AUTO["genera-autoinstall-plan.md [DONE]\n1.2G Complete Patched + All Layered\nProducts Genera 8.3 Image Builder"]
     end
 
-    subgraph T1["Tier 1 — Zero Core ABI Break (Networking)"]
-        NET["1. networking-chaosnet-plan.md\ncbridge/CHUDP + SLIRP Mux,\nTAP/PCAP (veth), Win Npcap"]
-    end
-
-    subgraph T15["Tier 1.5 — Early Paravirtual Idle Yield [DONE]"]
-        IDLE["2. IVPV Idle Yield Device [DONE]\n(genera-pv.md Wave 1B)\nvme_ivpv.c + cpu.c exit + host sleep"]
-    end
-
-    subgraph T2["Tier 2 — Full Host-Guest PV & Authentic Color Hardware"]
-        PV["3. genera-pv.md (Waves 2-3)\nUncaptured Mouse, HOST: FS, Clipboard,\nExternal RPC Sidecar Proxy"]
-        CLR["4. color-graphics-plan.md [PARTIAL]\nUnivision 3a/3b (82786 GP+DP) [DONE]\nFT Disasm 07-vme [DONE] -> FT 4a-4c [TODO]"]
-    end
-
-    subgraph T3["Tier 3 — Portability, CI & Stretch Cards"]
-        PLAT["5. platforms-and-ci-plan.md\nGeneric x86-64 ASM + CI -> ARM64 -> macOS"]
-        IVFB["6. Separate VME Linear Color Card (IVFB)\n(Low Priority, Decoupled from IVPV)"]
+    subgraph NEXT["Remaining Next-Phase Plans"]
+        NET["1. networking-chaosnet-plan.md [PARTIAL]\ncbridge/CHUDP + SLIRP Mux,\nTAP/PCAP (veth), Win Npcap"]
+        PLAT["2. platforms-and-ci-plan.md [PARTIAL]\nGeneric x86-64 ASM + CI -> ARM64 -> macOS"]
+        MTIO["3. multithreaded-io-plan.md [TODO]\nOptional Multithreaded Host-Shell I/O"]
     end
 
     DBG <-->|"Shared Lisp S-Expr"| ASM
     ASM --> PROM
     ASM -.->|"IBIN & Microcode Analysis"| CLR
-    VME --> IDLE
-    IDLE --> PV
+    VME --> PV
     VME --> CLR
-    PV --> IVFB
+    PV --> AUTO
+    CLR --> AUTO
 ```
 
 ---
@@ -94,9 +83,9 @@ All future plans MUST obey the frozen hot-reload struct sizes enforced by C11 `_
 | VME A32 Byte Range | Direct Ivory PMA (`:shuffle :none`) | Owner Card | Plan |
 | :--- | :--- | :--- | :--- |
 | `0x1000_0000 .. 0x1000_03FF` (`1 KiB`) | `0xC400_0000 .. 0xC400_00FF` | `IVPV` Paravirtual Control / Idle / Mouse / RPC | [`docs/genera-pv.md`](genera-pv.md) |
-| `0x1400_0000 .. 0x15FF_FFFF` (`32 MiB`) | `0xC500_0000 .. 0xC57F_FFFF` | Optional separate `IVFB` Linear Color Card (Heads 1–4) | [`docs/genera-pv.md`](genera-pv.md) (Low Priority) |
+| `0x1400_0000 .. 0x1600_FFFF` (`32 MiB` VRAM + `64 KiB` ctrl/cursor) | `0xC500_0000 .. 0xC580_3FFF` | Decoupled `IVFB` Linear Color Card (Heads 1–4) | [`docs/genera-pv.md`](genera-pv.md) |
 | `0x9000_0000 .. 0x90FF_FFFF` (`16 MiB`) | Direct window (`direct_am.addr = 2`) | Univision UDC-3400 Color Board | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
-| Probed slot (per `probe.ibin`) | Direct window | Symbolics FrameThrower (Photon + AVP) | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
+| `0x2000_0000 .. 0x3FFF_FFFF` (dual-head, sys 8) or `0x0000_0000 .. 0x1FFF_FFFF` (`--color-primary` CCU, sys 0; `512 MiB` = 8 × 64 MiB mode segments) | Direct window (`direct_am.addr = 0`) | Symbolics FrameThrower (Photon + AVP) | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
 
 ---
 

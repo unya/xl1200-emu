@@ -181,7 +181,16 @@ static bool validate_core_api(const IvoryCoreApi *api, char *err_buf, size_t err
         !api->vme_bus_get_slot_info || !api->vme_bus_get_display_info ||
         !api->vme_bus_render_rgba || !api->vme_bus_rebind_ops ||
         !api->vme_univision_attach || !api->vme_univision_set_sync_size ||
-        !api->vme_ivpv_attach) {
+        !api->vme_ivpv_attach || !api->vme_ivpv_set_callbacks ||
+        !api->vme_ivpv_push_mouse_abs || !api->vme_ivpv_raise_irq ||
+        !api->vme_ivpv_set_rpc_status || !api->vme_ivpv_complete_clip_op ||
+        !api->vme_ivpv_notify_clip_changed || !api->vme_ivpv_get_ctrl ||
+        !api->vme_ivpv_get_status || !api->vme_ivpv_save_state ||
+        !api->vme_ivpv_load_state || !api->vme_ivfb_attach ||
+        !api->vme_ivfb_head_count || !api->vme_ivfb_save_state ||
+        !api->vme_ivfb_load_state || !api->vme_framethrower_attach ||
+        !api->vme_framethrower_set_sync_size || !api->vme_framethrower_serialize ||
+        !api->vme_framethrower_deserialize || !api->vme_framethrower_get_status) {
         set_err(err_buf, err_cap, "IvoryCoreApi missing required function pointers");
         return false;
     }

@@ -449,7 +449,14 @@ typedef struct Xl1200VideoRec {
     void     *audio_host;          /* Optional Xl1200Audio * for synchronized .wav sidecar */
     bool      record_audio;        /* True when .wav sidecar recording is enabled */
     char      wav_path[512];       /* Companion .wav path derived from path */
+    uint32_t  target_head;         /* 0 = B&W console, 1..4 = VME color head */
+    bool    (*color_render_cb)(void *ctx, uint32_t head_idx,
+                               uint32_t *dst_argb, uint32_t *out_w, uint32_t *out_h,
+                               uint32_t max_pixels);
+    void     *color_render_ctx;
 } Xl1200VideoRec;
+
+#define SDL_CONSOLE_MAX_COLOR_HEADS 4U
 
 IvoryStatus sdl_console_open(Xl1200Console *con, const char *title);
 void        sdl_console_close(Xl1200Console *con);
@@ -462,6 +469,17 @@ void        sdl_console_set_color_visible(Xl1200Console *con, bool visible);
 void        sdl_console_present_color(Xl1200Console *con, const uint32_t *rgba,
                                       uint32_t width, uint32_t height,
                                       bool video_on, const char *label);
+void        sdl_console_set_color_head_enabled(Xl1200Console *con, uint32_t head_idx, bool enabled);
+bool        sdl_console_is_color_head_visible(const Xl1200Console *con, uint32_t head_idx);
+void        sdl_console_set_color_head_visible(Xl1200Console *con, uint32_t head_idx, bool visible);
+void        sdl_console_present_color_head(Xl1200Console *con, uint32_t head_idx,
+                                           const uint32_t *rgba,
+                                           uint32_t width, uint32_t height,
+                                           bool video_on, const char *label);
+void        sdl_console_set_color_primary(Xl1200Console *con, bool color_primary);
+bool        sdl_console_is_color_primary(const Xl1200Console *con);
+void        sdl_console_set_bw_visible(Xl1200Console *con, bool visible);
+bool        sdl_console_is_bw_visible(const Xl1200Console *con);
 void        sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
                                       uint32_t *dst_argb, uint32_t width,
                                       uint32_t total_height);
@@ -1435,6 +1453,7 @@ typedef struct DebugCtlServer {
     Xl1200VideoRec        video_rec;
     void                 *serial_host; /* Xl1200SerialHost * (shell-owned) */
     void                 *audio_host;  /* Xl1200Audio * (shell-owned) */
+    void                 *pv_rpc_host; /* PvRpcHost * (shell-owned) */
     char                  scsi_base_paths[WD33C93_MAX_TARGETS][512];
     char                  scsi_overlay_paths[WD33C93_MAX_TARGETS][512];
 } DebugCtlServer;

@@ -8,6 +8,8 @@
  */
 
 #include "ivory_core_api.h"
+#include "ivory_framethrower.h"
+#include "ivory_pv_host.h"
 
 static const IvoryCoreApi k_ivory_core_api = {
     .abi_version = IVORY_CORE_ABI_VERSION,
@@ -108,10 +110,29 @@ static const IvoryCoreApi k_ivory_core_api = {
     .vme_bus_render_rgba      = vme_bus_render_rgba,
     .vme_bus_rebind_ops       = vme_bus_rebind_ops,
 
-    /* Built-in VMEbus expansion cards (vme_univision.c, vme_ivpv.c) */
-    .vme_univision_attach        = vme_univision_attach,
-    .vme_univision_set_sync_size = vme_univision_set_sync_size,
-    .vme_ivpv_attach             = vme_ivpv_attach
+    /* Built-in VMEbus expansion cards (vme_univision.c, vme_ivpv.c, vme_ivfb.c, vme_framethrower.c) */
+    .vme_univision_attach           = vme_univision_attach,
+    .vme_univision_set_sync_size    = vme_univision_set_sync_size,
+    .vme_ivpv_attach                = vme_ivpv_attach,
+    .vme_ivpv_set_callbacks         = vme_ivpv_set_callbacks,
+    .vme_ivpv_push_mouse_abs        = vme_ivpv_push_mouse_abs,
+    .vme_ivpv_raise_irq             = vme_ivpv_raise_irq,
+    .vme_ivpv_set_rpc_status        = vme_ivpv_set_rpc_status,
+    .vme_ivpv_complete_clip_op      = vme_ivpv_complete_clip_op,
+    .vme_ivpv_notify_clip_changed   = vme_ivpv_notify_clip_changed,
+    .vme_ivpv_get_ctrl              = vme_ivpv_get_ctrl,
+    .vme_ivpv_get_status            = vme_ivpv_get_status,
+    .vme_ivpv_save_state            = vme_ivpv_save_state,
+    .vme_ivpv_load_state            = vme_ivpv_load_state,
+    .vme_ivfb_attach                = vme_ivfb_attach,
+    .vme_ivfb_head_count            = vme_ivfb_head_count,
+    .vme_ivfb_save_state            = vme_ivfb_save_state,
+    .vme_ivfb_load_state            = vme_ivfb_load_state,
+    .vme_framethrower_attach        = vme_framethrower_attach,
+    .vme_framethrower_set_sync_size = vme_framethrower_set_sync_size,
+    .vme_framethrower_serialize     = vme_framethrower_serialize,
+    .vme_framethrower_deserialize   = vme_framethrower_deserialize,
+    .vme_framethrower_get_status    = vme_framethrower_get_status
 };
 
 IVORY_CORE_EXPORT const IvoryCoreApi *ivory_core_get_api(void) {

@@ -1,11 +1,11 @@
 # XL1200 VME Paravirtual Board (`IVPV`) & Genera 8.3 Integration Plan
 
-> **Status: Future / Proposed Design Plan (Tier 1.5 Idle Yield → Tier 2 Full PV)** — Not yet implemented. Built on the shared Merlin-II VMEbus & VIC068 bridge in [`docs/vme-bus-plan.md`](vme-bus-plan.md) (coexisting cleanly with [`docs/color-graphics-plan.md`](color-graphics-plan.md)). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/README.md`](emulator/README.md) for the currently implemented C11 XL1200 emulator.
+> **Status: `[DONE]` (Waves 1B–3 + Decoupled `IVFB`)** — Implemented on the shared Merlin-II VMEbus & VIC068 bridge in [`docs/vme-bus-plan.md`](vme-bus-plan.md) (`IVORY_CORE_ABI_VERSION = 5U`, coexisting cleanly with [`docs/color-graphics-plan.md`](color-graphics-plan.md)). Live implementation: [`emu/include/ivory_pv_host.h`](../emu/include/ivory_pv_host.h), [`emu/src/vme_ivpv.c`](../emu/src/vme_ivpv.c), [`emu/src/vme_ivfb.c`](../emu/src/vme_ivfb.c), [`emu/src/pv_rpc_host.c`](../emu/src/pv_rpc_host.c), [`emu/tests/test_vme_ivpv.c`](../emu/tests/test_vme_ivpv.c), and the Genera 8.3 `XL1200-EMU` system under [`lisp/xl1200-emu/`](../lisp/xl1200-emu/). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/README.md`](emulator/README.md) for the C11 XL1200 emulator reference.
 >
-> **Staged Delivery & Scope Alignment**:
-> - **Tier 1.5 (Early Standalone Milestone — Wave 1B)**: Implement the **1-register `IVPV` Idle Yield Device (`PV_REG_IDLE_YIELD`)** immediately on top of `vme_bus.c` for ~0% idle host CPU *before* full mouse/RPC/`HOST:` work begins.
-> - **Tier 2 (Full `IVPV`)**: Seamless uncaptured mouse, bidirectional Solstice/UX-style RPC + **External RPC Sidecar Proxy** (Section 3.4b below, allowing external host programs to attach custom RPC modules or invoke guest RPCs), zero-copy `HOST:` filesystem, and clipboard.
-> - **Tier 3 (Lowest Priority — Decoupled Card `IVFB`)**: Linear VME Color Framebuffers (`0x1400_0000`, `screen_id = 1..4`) are decoupled into a **separate optional VME card (`IVFB`)** registered independently on `vme_bus.c` rather than bundled into `IVPV`.
+> **Delivered Scope**:
+> - **Wave 1B (`[DONE]`)**: `IVPV` Idle Yield (`PV_REG_IDLE_YIELD` at VME A32 `0x1000_0000`) with zero-inner-loop-cost `cpu.c` slice exit and bounded condvar host sleep in `main.c`.
+> - **Waves 2–3 (`[DONE]`)**: Uncaptured multi-head host mouse with VME ROAK IRQ4, bidirectional VMA-page RPC + **External RPC Sidecar Proxy** (`--pv-rpc-socket` / `:pv-rpc-socket`), path-jailed zero-copy `HOST:` DMA filesystem (`--pv-host-dir` / `:pv-host-dir`), host clipboard/wall-clock time, `debug_ctl` commands (`pv-status`, `rpc-ping`, `rpc-eval`), and Genera `XL1200-EMU` drivers (`lisp/xl1200-emu/`).
+> - **Decoupled Card `IVFB` (`[DONE]`)**: Optional separate VME Linear Color Framebuffer card (`emu/src/vme_ivfb.c`, `0x1400_0000..0x1600_FFFF`, `screen_id = 1..4`, 8-bpp CLUT / 32-bpp BGRX + ARGB32 hardware cursor, `--vme-ivfb` / `:vme-ivfb`, multi-head SDL3 windows).
 
 **Scope:** C11 `ivory-xl1200` (`emu/`) + Genera 8.3 SCT System (`emulator-pv`)
 

@@ -271,10 +271,17 @@ struct UiWorkbench {
     int             chk_idle_yield;
     int             chk_overscan_trim;
     int             chk_vme_univision;
+    int             chk_vme_framethrower;
+    int             chk_color_primary;
     int             chk_vme_ivpv;
+    int             chk_vme_ivfb;
+    int             setup_ivfb_heads;
+    char            buf_pv_host_dir[512];
+    char            buf_pv_rpc_socket[256];
     int             chk_audio_enabled;
     int             setup_audio_volume;
     bool            audio_muted_fallback;
+    int             video_target_head; /* 0 = B&W console, 1 = Color head 1 */
     EmuMachineScsiCfg setup_scsi[EMU_MACHINE_MAX_SCSI];
 
     /* Media Manager staging state */
@@ -550,7 +557,13 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     wb->chk_idle_yield = c->idle_yield ? 1 : 0;
     wb->chk_overscan_trim = c->overscan_trim ? 1 : 0;
     wb->chk_vme_univision = c->vme_univision ? 1 : 0;
+    wb->chk_vme_framethrower = c->vme_framethrower ? 1 : 0;
+    wb->chk_color_primary = (c->vme_framethrower && c->color_primary) ? 1 : 0;
     wb->chk_vme_ivpv = c->vme_ivpv ? 1 : 0;
+    wb->chk_vme_ivfb = c->vme_ivfb ? 1 : 0;
+    wb->setup_ivfb_heads = (c->ivfb_heads >= 1U && c->ivfb_heads <= 4U) ? (int)c->ivfb_heads : 1;
+    snprintf(wb->buf_pv_host_dir, sizeof(wb->buf_pv_host_dir), "%s", c->pv_host_dir);
+    snprintf(wb->buf_pv_rpc_socket, sizeof(wb->buf_pv_rpc_socket), "%s", c->pv_rpc_socket);
     wb->chk_audio_enabled = c->audio_enabled ? 1 : 0;
     wb->setup_audio_volume = (c->audio_volume <= 100U)
                                  ? (int)c->audio_volume
@@ -637,6 +650,8 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     c->idle_yield = (wb->chk_idle_yield != 0);
     c->overscan_trim = (wb->chk_overscan_trim != 0);
     c->vme_univision = (wb->chk_vme_univision != 0);
+    c->vme_framethrower = (!c->vme_univision && wb->chk_vme_framethrower != 0);
+    c->color_primary = (c->vme_framethrower && wb->chk_color_primary != 0);
     if (c->univision_width == 0U) {
         c->univision_width = UNIVISION_DEFAULT_WIDTH;
     }
@@ -644,6 +659,12 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
         c->univision_height = UNIVISION_DEFAULT_HEIGHT;
     }
     c->vme_ivpv = (wb->chk_vme_ivpv != 0);
+    c->vme_ivfb = (wb->chk_vme_ivfb != 0);
+    c->ivfb_heads = (wb->setup_ivfb_heads >= 1 && wb->setup_ivfb_heads <= 4)
+                        ? (uint32_t)wb->setup_ivfb_heads
+                        : 1U;
+    snprintf(c->pv_host_dir, sizeof(c->pv_host_dir), "%s", wb->buf_pv_host_dir);
+    snprintf(c->pv_rpc_socket, sizeof(c->pv_rpc_socket), "%s", wb->buf_pv_rpc_socket);
     c->audio_enabled = (wb->chk_audio_enabled != 0);
     c->audio_volume = (wb->setup_audio_volume >= 0 && wb->setup_audio_volume <= 100)
                           ? (uint32_t)wb->setup_audio_volume
@@ -907,6 +928,7 @@ static void ui_video_start_recording(UiWorkbench *wb, const char *raw_path) {
     if (wb->host.dbg) {
         wb_lock(wb);
         wb->host.dbg->video_rec.record_audio = (wb->chk_video_rec_audio != 0);
+        wb->host.dbg->video_rec.target_head = (uint32_t)(wb->video_target_head > 0 ? wb->video_target_head : 0);
         if (wb_audio(wb) != NULL) {
             wb->host.dbg->video_rec.audio_host = wb_audio(wb);
         }
@@ -1860,7 +1882,7 @@ static int ui_dropdown_item_count(const UiWorkbench *wb) {
         return (int)((n_act > 0U ? n_act : 1U) + 2U);
     }
     case TOP_MENU_DEBUG:   return 8;
-    case TOP_MENU_VIEW:    return 8;
+    case TOP_MENU_VIEW:    return (wb->host.con && sdl_console_is_color_primary(wb->host.con)) ? 9 : 8;
     case TOP_MENU_KEYMAP:  return (int)IVORY_KEYMAP_COUNT;
     default:               return 1;
     }
@@ -2133,8 +2155,11 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
             }
             {
                 bool color_vis = wb->host.con ? sdl_console_is_color_visible(wb->host.con) : false;
-                if (mu_button_ex(ctx, color_vis ? "* Color Display" : "  Color Display", 0, 0)) {
-                    bool color_en = (wb->host.cfg && wb->host.cfg->vme_univision);
+                if (mu_button_ex(ctx, color_vis ? "* Show Color Monitor" : "  Show Color Monitor", 0, 0)) {
+                    bool color_en = (wb->host.cfg &&
+                                     (wb->host.cfg->vme_univision ||
+                                      wb->host.cfg->vme_framethrower ||
+                                      wb->host.cfg->vme_ivfb));
                     if (!color_en && wb->host.board && wb->host.board->vme &&
                         wb->host.core_loader && wb->host.core_loader->api &&
                         wb->host.core_loader->api->vme_bus_get_display_info) {
@@ -2152,12 +2177,32 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     }
                     if (wb->host.con && color_en) {
                         bool next_vis = !color_vis;
+                        if (sdl_console_is_color_primary(wb->host.con)) {
+                            next_vis = true; /* Primary CCU monitor remains visible */
+                        }
                         sdl_console_set_color_visible(wb->host.con, next_vis);
-                        wb_set_status(wb, next_vis ? "Color Display: Visible"
-                                                   : "Color Display: Hidden");
+                        if (wb->host.cfg && wb->host.cfg->vme_ivfb) {
+                            uint32_t nh = (wb->host.cfg->ivfb_heads >= 1U && wb->host.cfg->ivfb_heads <= 4U)
+                                              ? wb->host.cfg->ivfb_heads
+                                              : 1U;
+                            for (uint32_t hi = 1U; hi < nh; hi++) {
+                                sdl_console_set_color_head_visible(wb->host.con, hi, next_vis);
+                            }
+                        }
+                        wb_set_status(wb, next_vis ? "Color Monitor: Visible"
+                                                   : "Color Monitor: Hidden");
                     } else {
-                        wb_set_status(wb, "Color Display unavailable (enable Univision in Machine Setup)");
+                        wb_set_status(wb, "Color Monitor unavailable (enable Univision/FrameThrower/IVFB in Machine Setup)");
                     }
+                    wb->open_menu = TOP_MENU_NONE;
+                }
+            }
+            if (wb->host.con && sdl_console_is_color_primary(wb->host.con)) {
+                bool bw_vis = sdl_console_is_bw_visible(wb->host.con);
+                if (mu_button_ex(ctx, bw_vis ? "* B&W Console (Debug)" : "  B&W Console (Debug)", 0, 0)) {
+                    sdl_console_set_bw_visible(wb->host.con, !bw_vis);
+                    wb_set_status(wb, !bw_vis ? "B&W Debug Console: Visible"
+                                              : "B&W Debug Console: Hidden");
                     wb->open_menu = TOP_MENU_NONE;
                 }
             }
@@ -2488,9 +2533,45 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
 
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
             mu_label(ctx, "VMEbus Expansion Cards (applied on Cold Reset / Power On):");
-            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);
-            mu_checkbox(ctx, "Univision UDC-3400 Color Board (VME 0x90000000)", &wb->chk_vme_univision);
-            mu_checkbox(ctx, "IVPV Idle Yield (VME 0x10000000)", &wb->chk_vme_ivpv);
+            /* Keep Univision at left col row 1 (y=518) and IVPV at left col row 2 (y=549) */
+            mu_layout_row(ctx, 2, (int[]){ 360, -1 }, rh_inp);
+            if (mu_checkbox(ctx, "Univision UDC-3400 Color (0x90000000)", &wb->chk_vme_univision) &&
+                wb->chk_vme_univision) {
+                wb->chk_vme_framethrower = 0;
+                wb->chk_color_primary = 0;
+            }
+            if (mu_checkbox(ctx, "FrameThrower Color Board", &wb->chk_vme_framethrower)) {
+                if (wb->chk_vme_framethrower) {
+                    wb->chk_vme_univision = 0;
+                } else {
+                    wb->chk_color_primary = 0;
+                }
+            }
+            mu_layout_row(ctx, 2, (int[]){ 360, -1 }, rh_inp);
+            mu_checkbox(ctx, "IVPV Paravirtual (VME 0x10000000)", &wb->chk_vme_ivpv);
+            if (mu_checkbox(ctx, "Color Primary Console (CCU)", &wb->chk_color_primary) &&
+                wb->chk_color_primary) {
+                wb->chk_vme_framethrower = 1;
+                wb->chk_vme_univision = 0;
+            }
+            mu_layout_row(ctx, 2, (int[]){ 360, -1 }, rh_inp);
+            mu_checkbox(ctx, "IVFB Linear Color (VME 0x14000000)", &wb->chk_vme_ivfb);
+            {
+                char hlbl[40];
+                int nh = (wb->setup_ivfb_heads >= 1 && wb->setup_ivfb_heads <= 4)
+                             ? wb->setup_ivfb_heads
+                             : 1;
+                snprintf(hlbl, sizeof(hlbl), "IVFB Heads: %d (cycle)", nh);
+                if (mu_button(ctx, hlbl)) {
+                    wb->setup_ivfb_heads = (nh % 4) + 1;
+                }
+            }
+            mu_layout_row(ctx, 2, (int[]){ 156, -1 }, rh_inp);
+            mu_label(ctx, "PV HOST: Root Dir:");
+            mu_textbox(ctx, wb->buf_pv_host_dir, (int)sizeof(wb->buf_pv_host_dir));
+            mu_layout_row(ctx, 2, (int[]){ 156, -1 }, rh_inp);
+            mu_label(ctx, "PV RPC Sidecar:");
+            mu_textbox(ctx, wb->buf_pv_rpc_socket, (int)sizeof(wb->buf_pv_rpc_socket));
 
             {
                 bool muted = wb_is_audio_muted(wb);
@@ -3769,7 +3850,7 @@ static void ui_draw_video_rec_window(UiWorkbench *wb) {
     const int rh_lbl = wb->large_font ? 25 : 22;
     const int rh_inp = wb->large_font ? 28 : 25;
     const int rh_btn = wb->large_font ? 34 : 30;
-    const mu_Rect def_rect = mu_rect(124, 84, 620, 386);
+    const mu_Rect def_rect = mu_rect(124, 84, 620, 418);
     ui_prepare_window_open(wb, &wb->reopen_video_rec, "Video Recording", def_rect);
 
     if (mu_begin_window(ctx, "Video Recording", def_rect)) {
@@ -3849,14 +3930,16 @@ static void ui_draw_video_rec_window(UiWorkbench *wb) {
         }
         mu_textbox(ctx, wb->buf_video_fps, (int)sizeof(wb->buf_video_fps));
 
-        /* Row 4: Capture Geometry & Audio Sidecar Options */
+        /* Row 4: Capture Geometry Options */
         if (rec_active) {
             char lock_line[224];
+            uint32_t act_head = wb->host.dbg ? wb->host.dbg->video_rec.target_head : 0U;
             snprintf(lock_line, sizeof(lock_line),
-                     "Geometry locked (%ux%u, %s, %s%s)",
+                     "Geometry locked (%ux%u, %s%s%s)",
                      (unsigned)rec_w, (unsigned)rec_h,
-                     trim ? "overscan trimmed" : "full 1152x880",
-                     bezel ? "LED bezel" : "VRAM only",
+                     (act_head > 0U) ? "VME Color Head"
+                                     : (trim ? "B&W trimmed" : "B&W 1152x880"),
+                     (act_head == 0U && bezel) ? ", LED bezel" : "",
                      rec_wav_path[0] ? ", + .wav audio" : "");
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_inp);
             mu_label(ctx, lock_line);
@@ -3938,6 +4021,26 @@ static void ui_draw_video_rec_window(UiWorkbench *wb) {
                 wb_lock(wb);
                 wb->host.dbg->video_rec.record_audio = (wb->chk_video_rec_audio != 0);
                 wb_unlock(wb);
+            }
+        }
+
+        /* Row 6b: Optional Color Head Selector (placed below Row 6 so Start/Stop & Audio coords stay fixed) */
+        if (!rec_active) {
+            bool has_color = (wb->host.cfg &&
+                              (wb->host.cfg->vme_univision ||
+                               wb->host.cfg->vme_framethrower ||
+                               wb->host.cfg->vme_ivfb));
+            if (has_color) {
+                mu_layout_row(ctx, 3, (int[]){ 118, 170, -1 }, rh_inp);
+                mu_label(ctx, "Capture Head:");
+                if (mu_button(ctx, wb->video_target_head == 0 ? "[B&W Console]" : "B&W Console")) {
+                    wb->video_target_head = 0;
+                }
+                if (mu_button(ctx, wb->video_target_head == 1 ? "[Color Head 1]" : "Color Head 1")) {
+                    wb->video_target_head = 1;
+                }
+            } else {
+                wb->video_target_head = 0;
             }
         }
 
@@ -4435,6 +4538,7 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
     wb->confirm_commit_tid = -1;
     wb->confirm_reset_tid = -1;
     wb->setup_ram_mw = 8;
+    wb->setup_ivfb_heads = 1;
     wb->chk_audio_enabled = 1;
     wb->setup_audio_volume = (int)XL1200_AUDIO_DEFAULT_VOLUME;
     wb->chk_video_rec_audio = (wb->host.dbg && wb->host.dbg->video_rec.record_audio) ? 1 : 0;

@@ -18,7 +18,9 @@
 #include "ivory_disasm.h"
 #include "ivory_emu.h"
 #include "ivory_fep_tools.h"
+#include "ivory_framethrower.h"
 #include "ivory_keymap.h"
+#include "ivory_pv_host.h"
 #include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
 #include "ivory_sym_walk.h"
@@ -739,6 +741,11 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
     IvoryCheckpointStore *saved_ckpts = srv->ckpts;
     void *saved_serial_host = srv->serial_host;
     void *saved_audio_host = srv->audio_host;
+    void *saved_pv_rpc_host = srv->pv_rpc_host;
+    char saved_scsi_base[WD33C93_MAX_TARGETS][512];
+    char saved_scsi_ovl[WD33C93_MAX_TARGETS][512];
+    memcpy(saved_scsi_base, srv->scsi_base_paths, sizeof(saved_scsi_base));
+    memcpy(saved_scsi_ovl, srv->scsi_overlay_paths, sizeof(saved_scsi_ovl));
     bool saved_rt = srv->realtime_clock;
     bool saved_mouse_cap = srv->mouse_capture_mode;
     bool saved_overscan = srv->overscan_trim;
@@ -767,6 +774,9 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
     srv->ckpts = saved_ckpts;
     srv->serial_host = saved_serial_host;
     srv->audio_host = saved_audio_host;
+    srv->pv_rpc_host = saved_pv_rpc_host;
+    memcpy(srv->scsi_base_paths, saved_scsi_base, sizeof(srv->scsi_base_paths));
+    memcpy(srv->scsi_overlay_paths, saved_scsi_ovl, sizeof(srv->scsi_overlay_paths));
     srv->realtime_clock = saved_rt;
     srv->mouse_capture_mode = saved_mouse_cap;
     srv->overscan_trim = saved_overscan;
@@ -1972,6 +1982,22 @@ static bool handle_cmd_vme_list(const DebugCtlSink *sink, const IvoryCoreApi *ap
                           (unsigned)info.irq_vector)) {
                 return false;
             }
+            if (api->vme_bus_get_display_info) {
+                for (uint32_t h = 0U; h < 4U; h++) {
+                    VmeDisplayInfo di;
+                    memset(&di, 0, sizeof(di));
+                    if (!api->vme_bus_get_display_info(board->vme, s, h, &di)) {
+                        break;
+                    }
+                    if (!send_fmt(sink,
+                                  "    head%u : active=%s size=%ux%u bpp=%u dirty_seq=%u label=%.31s\n",
+                                  h, di.active ? "true" : "false",
+                                  di.width, di.height, di.bpp, di.dirty_seq,
+                                  di.label[0] ? di.label : "-")) {
+                        return false;
+                    }
+                }
+            }
         }
     }
     return send_fmt(sink, "OK vme-list count=%u\n", count);
@@ -2146,8 +2172,63 @@ static bool handle_cmd_hw(const DebugCtlSink *sink, const DebugCtlServer *srv, c
                 return false;
             }
         }
+        if (board->vme && api->vme_framethrower_get_status) {
+            FrameThrowerStatus ft;
+            memset(&ft, 0, sizeof(ft));
+            if (api->vme_framethrower_get_status(board, &ft) && ft.attached) {
+                if (!send_fmt(sink,
+                              "  ft      : ccu=%s base=0x%08X %ux%u@%ubpp asq=%s folded=%s fp=0x%08X hle=%" PRIu64 " vbl=%" PRIu64 "\n",
+                              ft.ccu_primary ? "true" : "false", ft.base_addr,
+                              ft.width, ft.height, ft.bpp,
+                              ft.asq_running ? "run" : "stop",
+                              ft.folded_mode ? "true" : "false",
+                              ft.frame_pointer, ft.hle_cmds_executed, ft.vblank_count)) {
+                    return false;
+                }
+            }
+        }
+        if (board->vme && api->vme_ivpv_get_status) {
+            IvpvStatusSnapshot pv;
+            memset(&pv, 0, sizeof(pv));
+            if (api->vme_ivpv_get_status(board, &pv) && pv.present) {
+                if (!send_fmt(sink,
+                              "  ivpv    : base=0x%08X ctrl=0x%X feat=0x%X irq_st=0x%X mask=0x%X vec=0x%02X idle=%u rpc_st=0x%08X\n",
+                              pv.base_addr, pv.ctrl, pv.features,
+                              pv.irq_status, pv.irq_mask, (unsigned)pv.irq_vector,
+                              pv.idle_count, pv.rpc_status)) {
+                    return false;
+                }
+            }
+        }
     }
     return send_fmt(sink, "OK hw\n");
+}
+
+static bool find_vme_color_display_head(const IvoryCoreApi *api, const VmeBus *vme,
+                                        uint32_t want_flat_head,
+                                        uint32_t *out_slot, uint32_t *out_head,
+                                        VmeDisplayInfo *out_info) {
+    if (!api || !vme || !api->vme_bus_get_display_info) {
+        return false;
+    }
+    uint32_t seen = 0U;
+    for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
+        for (uint32_t h = 0U; h < 4U; h++) {
+            VmeDisplayInfo di;
+            memset(&di, 0, sizeof(di));
+            if (!api->vme_bus_get_display_info(vme, s, h, &di)) {
+                break;
+            }
+            if (seen == want_flat_head) {
+                if (out_slot) *out_slot = s;
+                if (out_head) *out_head = h;
+                if (out_info) *out_info = di;
+                return true;
+            }
+            seen++;
+        }
+    }
+    return false;
 }
 
 static bool handle_cmd_color_dump(const DebugCtlSink *sink, const IvoryCoreApi *api,
@@ -2156,19 +2237,33 @@ static bool handle_cmd_color_dump(const DebugCtlSink *sink, const IvoryCoreApi *
         return send_fmt(sink, "ERR color-dump core not loaded\n");
     }
     if (!rest || rest[0] == '\0') {
-        return send_fmt(sink, "ERR color-dump requires a path\n");
+        return send_fmt(sink, "ERR color-dump requires [head_idx] <path>\n");
     }
     if (!board || !board->vme || !api->vme_bus_render_rgba) {
         return send_fmt(sink, "ERR color-dump no VME bus\n");
     }
 
+    uint32_t want_head = 0U;
+    const char *path = rest;
+    char tok1[512] = {0};
+    char tok2[512] = {0};
+    int ntok = sscanf(rest, "%511s %511s", tok1, tok2);
+    if (ntok == 2) {
+        uint64_t hidx = 0U;
+        if (parse_u64_base(tok1, 10, &hidx) && hidx < 4U) {
+            want_head = (uint32_t)hidx;
+            path = tok2;
+        }
+    }
+
     uint32_t cslot = 0U;
+    uint32_t chead = 0U;
     VmeDisplayInfo dinfo;
     memset(&dinfo, 0, sizeof(dinfo));
-    if (!find_vme_color_display(api, board->vme, &cslot, &dinfo) ||
+    if (!find_vme_color_display_head(api, board->vme, want_head, &cslot, &chead, &dinfo) ||
         dinfo.width == 0U || dinfo.height == 0U ||
         dinfo.width > 4096U || dinfo.height > 4096U) {
-        return send_fmt(sink, "ERR color-dump no color display attached\n");
+        return send_fmt(sink, "ERR color-dump no color display attached (head=%u)\n", want_head);
     }
 
     uint32_t pixel_count = dinfo.width * dinfo.height;
@@ -2177,7 +2272,7 @@ static bool handle_cmd_color_dump(const DebugCtlSink *sink, const IvoryCoreApi *
         return send_fmt(sink, "ERR color-dump out of memory\n");
     }
 
-    if (!api->vme_bus_render_rgba(board->vme, cslot, 0U, argb, pixel_count)) {
+    if (!api->vme_bus_render_rgba(board->vme, cslot, chead, argb, pixel_count)) {
         free(argb);
         return send_fmt(sink, "ERR color-dump render failed\n");
     }
@@ -2189,12 +2284,12 @@ static bool handle_cmd_color_dump(const DebugCtlSink *sink, const IvoryCoreApi *
         return send_fmt(sink, "ERR color-dump out of memory\n");
     }
 
-    FILE *fp = fopen(rest, "wb");
+    FILE *fp = fopen(path, "wb");
     if (!fp) {
         free(row_rgb);
         free(argb);
         return send_fmt(sink, "ERR color-dump path=%s status=%d (%s)\n",
-                        rest, (int)IVORY_ERR_IO, debug_ctl_status_name(IVORY_ERR_IO));
+                        path, (int)IVORY_ERR_IO, debug_ctl_status_name(IVORY_ERR_IO));
     }
 
     bool io_ok = (fprintf(fp, "P6\n%u %u\n255\n", dinfo.width, dinfo.height) > 0);
@@ -2218,11 +2313,132 @@ static bool handle_cmd_color_dump(const DebugCtlSink *sink, const IvoryCoreApi *
     }
     if (!io_ok) {
         return send_fmt(sink, "ERR color-dump path=%s status=%d (%s)\n",
-                        rest, (int)IVORY_ERR_IO, debug_ctl_status_name(IVORY_ERR_IO));
+                        path, (int)IVORY_ERR_IO, debug_ctl_status_name(IVORY_ERR_IO));
     }
-    return send_fmt(sink, "OK color-dump path=%s width=%u height=%u bpp=%u active=%s\n",
-                    rest, dinfo.width, dinfo.height, dinfo.bpp,
+    return send_fmt(sink, "OK color-dump path=%s head=%u width=%u height=%u bpp=%u active=%s\n",
+                    path, want_head, dinfo.width, dinfo.height, dinfo.bpp,
                     dinfo.active ? "true" : "false");
+}
+
+typedef struct DebugCtlLastRpcReply {
+    bool     valid;
+    uint32_t call_id;
+    uint32_t status;
+    uint32_t payload_len;
+    char     summary[512];
+} DebugCtlLastRpcReply;
+
+static DebugCtlLastRpcReply g_last_rpc_reply;
+
+static void debug_ctl_on_rpc_reply(void *user_ctx, uint32_t call_id, uint32_t status,
+                                   const uint8_t *payload, uint32_t payload_len) {
+    (void)user_ctx;
+    g_last_rpc_reply.valid = true;
+    g_last_rpc_reply.call_id = call_id;
+    g_last_rpc_reply.status = status;
+    g_last_rpc_reply.payload_len = payload_len;
+    g_last_rpc_reply.summary[0] = '\0';
+    if (payload && payload_len >= 4U) {
+        size_t pos = 0U;
+        size_t out = 0U;
+        uint32_t first_u32 = (uint32_t)payload[0] | ((uint32_t)payload[1] << 8) |
+                             ((uint32_t)payload[2] << 16) | ((uint32_t)payload[3] << 24);
+        /* Extract printable ASCII segments for quick inspection */
+        int n = snprintf(g_last_rpc_reply.summary, sizeof(g_last_rpc_reply.summary),
+                         "u32[0]=%u len=%u text=\"", first_u32, payload_len);
+        if (n > 0 && (size_t)n < sizeof(g_last_rpc_reply.summary)) {
+            out = (size_t)n;
+        }
+        while (pos < (size_t)payload_len && out + 3U < sizeof(g_last_rpc_reply.summary)) {
+            unsigned char c = payload[pos++];
+            if (c >= 0x20U && c < 0x7FU && c != '"') {
+                g_last_rpc_reply.summary[out++] = (char)c;
+            } else if (c == '\n' || c == '\t') {
+                g_last_rpc_reply.summary[out++] = ' ';
+            }
+        }
+        if (out + 2U < sizeof(g_last_rpc_reply.summary)) {
+            g_last_rpc_reply.summary[out++] = '"';
+            g_last_rpc_reply.summary[out] = '\0';
+        }
+    }
+}
+
+static size_t pv_rpc_append_wire_str(uint8_t *dst, size_t cap, size_t off, const char *s) {
+    size_t slen = s ? strlen(s) : 0U;
+    size_t padded = (slen + 3U) & ~3U;
+    if (off + 4U + padded > cap) {
+        return 0U;
+    }
+    dst[off + 0U] = (uint8_t)(slen & 0xFFU);
+    dst[off + 1U] = (uint8_t)((slen >> 8) & 0xFFU);
+    dst[off + 2U] = (uint8_t)((slen >> 16) & 0xFFU);
+    dst[off + 3U] = (uint8_t)((slen >> 24) & 0xFFU);
+    if (slen > 0U) {
+        memcpy(dst + off + 4U, s, slen);
+    }
+    if (padded > slen) {
+        memset(dst + off + 4U + slen, 0, padded - slen);
+    }
+    return off + 4U + padded;
+}
+
+static bool handle_cmd_pv_status(const DebugCtlSink *sink, const DebugCtlServer *srv,
+                                 const IvoryCoreApi *api, const MerlinBoard *board) {
+    if (!api || !board) {
+        return send_fmt(sink, "ERR pv-status core not loaded\n");
+    }
+    IvpvStatusSnapshot pv;
+    memset(&pv, 0, sizeof(pv));
+    if (api->vme_ivpv_get_status && api->vme_ivpv_get_status(board, &pv) && pv.present) {
+        if (!send_fmt(sink,
+                      "  ivpv    : base=0x%08X feat=0x%X ctrl=0x%X abs_mouse=%u rpc_en=%u vma_mode=%u irq_st=0x%X mask=0x%X vec=0x%02X idle=%u\n",
+                      pv.base_addr, pv.features, pv.ctrl,
+                      ((pv.ctrl & PV_CTRL_ABS_MOUSE_EN) != 0U) ? 1U : 0U,
+                      ((pv.ctrl & PV_CTRL_RPC_EN) != 0U) ? 1U : 0U,
+                      ((pv.ctrl & PV_CTRL_RPC_VMA_MODE) != 0U) ? 1U : 0U,
+                      pv.irq_status, pv.irq_mask, (unsigned)pv.irq_vector, pv.idle_count)) {
+            return false;
+        }
+        if (!send_fmt(sink,
+                      "  regs    : mouse_xy=0x%08X mouse_btn=0x%08X rpc_chan=0x%08X rpc_st=0x%08X clip_st=0x%08X clip_len=%u\n",
+                      pv.mouse_xy, pv.mouse_btn, pv.rpc_chan_pma,
+                      pv.rpc_status, pv.clip_status, pv.clip_len)) {
+            return false;
+        }
+    } else {
+        if (!send_fmt(sink, "  ivpv    : not attached\n")) {
+            return false;
+        }
+    }
+    if (api->vme_ivfb_head_count) {
+        uint32_t nh = api->vme_ivfb_head_count(board);
+        if (nh > 0U && !send_fmt(sink, "  ivfb    : heads=%u\n", nh)) {
+            return false;
+        }
+    }
+    if (srv && srv->pv_rpc_host) {
+        PvRpcHostStats ps;
+        memset(&ps, 0, sizeof(ps));
+        pv_rpc_host_get_stats((const PvRpcHost *)srv->pv_rpc_host, &ps);
+        if (!send_fmt(sink,
+                      "  rpc     : chan_valid=%s vma_mode=%s fs=%s sidecar=%s(port=%u clients=%u mods=%u) open_files=%u\n",
+                      ps.chan_valid ? "true" : "false",
+                      ps.vma_mode ? "true" : "false",
+                      ps.host_fs_enabled ? "true" : "false",
+                      ps.sidecar_listening ? "true" : "false",
+                      (unsigned)ps.sidecar_tcp_port, ps.sidecar_clients, ps.sidecar_modules,
+                      ps.open_files)) {
+            return false;
+        }
+        if (!send_fmt(sink,
+                      "  counts  : g2h=%" PRIu64 " h2g=%" PRIu64 " dma_r=%" PRIu64 " dma_w=%" PRIu64 " sandbox_rej=%" PRIu64 "\n",
+                      ps.g2h_calls_total, ps.h2g_calls_total,
+                      ps.dma_bytes_read, ps.dma_bytes_written, ps.sandbox_rejections)) {
+            return false;
+        }
+    }
+    return send_fmt(sink, "OK pv-status present=%s\n", pv.present ? "true" : "false");
 }
 
 static bool handle_cmd_ckpt(const DebugCtlSink *sink, DebugCtlServer *srv, IvoryCpu *cpu,
@@ -3059,16 +3275,18 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             "  mem <hex_vma> [count]       - peek virtual memory (stack cache + Zone31 + PHT)\n"
             "  pma <hex_pma> [count]       - peek physical memory (RAM/PROM/VRAM/IO SRAM)\n"
             "  hw                          - dump Merlin-II LEDs, IRQs, PIT/timers, Ethernet, console, SCSI, VME\n"
-            "  vme-list                    - list registered Merlin-II VMEbus slots and active IRQ masks\n"
+            "  vme-list                    - list registered Merlin-II VMEbus slots, heads, and IRQ masks\n"
+            "  pv-status | pv-mouse <sid> <x> <y> [btn] [whl] - inspect IVPV/IVFB/RPC or inject abs mouse\n"
+            "  rpc-ping | rpc-eval <pkg> <form> | rpc-compile-load <path> | rpc-last - Host->Guest PV RPC\n"
             "  nmi | reset | power-reset   - assert Ivory NMI (0o5101), VMEbus warm reset, or cold power reset\n"
             "  ckpt [take [lbl]|list|config|purge|pin|unpin|del|clear] - dirty-page COW checkpoints\n"
             "  rewind [id|-N] | goto <instr> - time-travel restore / deterministic input replay\n"
             "  save <path> | load <path>   - persistent versioned sparse .snap save/load\n"
             "  reload [path]               - hot-reload libivory_core live\n"
             "  type <text> | key <name> | keydown <name> | keyup <name> | mouse <dx> <dy> [btn] | serial-rx <ch> <hex>\n"
-            "  record start <path> [fps] | stop | status - record YUV4MPEG2 (.y4m) video\n"
+            "  record start <path> [fps] [audio|no-audio|color|bw] | stop | status - record YUV4MPEG2 (.y4m) video\n"
             "  dump <path.pbm> | dump-panel <path.ppm> - dump VRAM or composite LED panel\n"
-            "  color-dump <path.ppm>       - dump VME color display framebuffer to P6 PPM\n"
+            "  color-dump [head] <path.ppm> - dump VME color display framebuffer head (0..3) to P6 PPM\n"
             "  bug-report [path.zip]       - save single-archive beta bug report (.zip)\n"
             "  quit                        - cleanly stop emulator and close server\n";
         if (!send_all(sink, help_body, sizeof(help_body) - 1U)) {
@@ -3609,6 +3827,11 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         if (srv->core->api && srv->core->api->vme_bus_rebind_ops && board && board->vme) {
             srv->core->api->vme_bus_rebind_ops(board->vme);
         }
+        if (srv->pv_rpc_host != NULL && srv->core->api && srv->core->api->vme_ivpv_set_callbacks && board) {
+            IvpvHostCallbacks pvcb;
+            pv_rpc_host_fill_ivpv_callbacks((PvRpcHost *)srv->pv_rpc_host, &pvcb);
+            srv->core->api->vme_ivpv_set_callbacks(board, &pvcb);
+        }
         const char *bid = (srv->core->api && srv->core->api->build_id)
                               ? srv->core->api->build_id
                               : "unknown";
@@ -3651,6 +3874,14 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             ivory_ckpt_record_reset(srv->ckpts, cpu->instr_count);
         }
         api->merlin_warm_reset(board);
+        if (srv->pv_rpc_host != NULL) {
+            pv_rpc_host_reset((PvRpcHost *)srv->pv_rpc_host);
+            if (api->vme_ivpv_set_callbacks != NULL) {
+                IvpvHostCallbacks pvcb;
+                pv_rpc_host_fill_ivpv_callbacks((PvRpcHost *)srv->pv_rpc_host, &pvcb);
+                api->vme_ivpv_set_callbacks(board, &pvcb);
+            }
+        }
         if (srv->serial_host != NULL && api->console_hw_set_serial_callbacks != NULL) {
             Xl1200SerialCallbacks scb;
             serial_host_fill_callbacks((Xl1200SerialHost *)srv->serial_host, &scb);
@@ -3841,6 +4072,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
                     srv->video_rec.record_audio = true;
                 } else if (strcmp(arg2, "no-audio") == 0) {
                     srv->video_rec.record_audio = false;
+                } else if (strcmp(arg2, "color") == 0) {
+                    srv->video_rec.target_head = 1U;
+                } else if (strcmp(arg2, "bw") == 0) {
+                    srv->video_rec.target_head = 0U;
                 } else if (!parse_u64_base(arg2, 0, &fps) || fps == 0U || fps > 60U) {
                     return send_fmt(sink, "ERR record start invalid fps '%s' (expected 1..60)\n", arg2);
                 }
@@ -3850,6 +4085,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
                     srv->video_rec.record_audio = true;
                 } else if (strcmp(arg3, "no-audio") == 0) {
                     srv->video_rec.record_audio = false;
+                } else if (strcmp(arg3, "color") == 0) {
+                    srv->video_rec.target_head = 1U;
+                } else if (strcmp(arg3, "bw") == 0) {
+                    srv->video_rec.target_head = 0U;
                 }
             }
             if (srv->audio_host != NULL && srv->video_rec.audio_host == NULL) {
@@ -3938,6 +4177,116 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
 
     if (strcmp(line, "color-dump") == 0) {
         return handle_cmd_color_dump(sink, api, board, rest);
+    }
+
+    if (strcmp(line, "pv-status") == 0) {
+        return handle_cmd_pv_status(sink, srv, api, board);
+    }
+
+    if (strcmp(line, "pv-mouse") == 0) {
+        if (!api || !api->vme_ivpv_push_mouse_abs) {
+            return send_fmt(sink, "ERR pv-mouse core API unavailable\n");
+        }
+        char s_sid[16] = {0}, s_x[16] = {0}, s_y[16] = {0}, s_btn[16] = {0}, s_whl[16] = {0};
+        int n = sscanf(rest, "%15s %15s %15s %15s %15s", s_sid, s_x, s_y, s_btn, s_whl);
+        uint64_t sid = 0U, x = 0U, y = 0U, btn = 0U;
+        int64_t whl = 0;
+        if (n < 3 || !parse_u64_base(s_sid, 0, &sid) || sid > 4U ||
+            !parse_u64_base(s_x, 0, &x) || x > 4095U ||
+            !parse_u64_base(s_y, 0, &y) || y > 4095U ||
+            (n >= 4 && (!parse_u64_base(s_btn, 0, &btn) || btn > 7U)) ||
+            (n >= 5 && (!parse_i64_base(s_whl, 0, &whl) || whl < -127 || whl > 127))) {
+            return send_fmt(sink, "ERR pv-mouse usage: pv-mouse <screen 0..4> <x> <y> [btn 0..7] [wheel]\n");
+        }
+        api->vme_ivpv_push_mouse_abs(board, (uint8_t)sid, (uint16_t)x, (uint16_t)y,
+                                     true, (uint8_t)btn, (int8_t)whl);
+        return send_fmt(sink, "OK pv-mouse screen=%u x=%u y=%u btn=%u wheel=%d\n",
+                        (unsigned)sid, (unsigned)x, (unsigned)y, (unsigned)btn, (int)whl);
+    }
+
+    if (strcmp(line, "rpc-last") == 0) {
+        if (!g_last_rpc_reply.valid) {
+            return send_fmt(sink, "OK rpc-last valid=false\n");
+        }
+        return send_fmt(sink, "OK rpc-last call_id=%u status=%u len=%u %s\n",
+                        g_last_rpc_reply.call_id, g_last_rpc_reply.status,
+                        g_last_rpc_reply.payload_len, g_last_rpc_reply.summary);
+    }
+
+    if (strcmp(line, "rpc-ping") == 0) {
+        if (!srv->pv_rpc_host) {
+            return send_fmt(sink, "ERR rpc-ping IVPV host RPC engine not active\n");
+        }
+        uint32_t cid = pv_rpc_host_call_guest((PvRpcHost *)srv->pv_rpc_host,
+                                              PV_RPC_MOD_GUEST_CONTROL, PV_GPROC_PING,
+                                              NULL, 0U, debug_ctl_on_rpc_reply, NULL);
+        if (cid == 0U) {
+            return send_fmt(sink, "ERR rpc-ping guest RPC channel not ready or ring full\n");
+        }
+        return send_fmt(sink, "OK rpc-ping queued call_id=%u\n", cid);
+    }
+
+    if (strcmp(line, "rpc-eval") == 0) {
+        if (!srv->pv_rpc_host) {
+            return send_fmt(sink, "ERR rpc-eval IVPV host RPC engine not active\n");
+        }
+        char pkg[128] = "CL-USER";
+        const char *form = rest;
+        if (*rest == '\0') {
+            return send_fmt(sink, "ERR rpc-eval usage: rpc-eval <pkg> <form>\n");
+        }
+        const char *sp2 = rest;
+        while (*sp2 != '\0' && !isspace((unsigned char)*sp2)) {
+            sp2++;
+        }
+        if (*sp2 != '\0' && rest[0] != '(') {
+            size_t plen = (size_t)(sp2 - rest);
+            if (plen >= sizeof(pkg)) {
+                plen = sizeof(pkg) - 1U;
+            }
+            memcpy(pkg, rest, plen);
+            pkg[plen] = '\0';
+            while (*sp2 == ' ' || *sp2 == '\t') {
+                sp2++;
+            }
+            form = sp2;
+        }
+        uint8_t wbuf[4096];
+        size_t off = pv_rpc_append_wire_str(wbuf, sizeof(wbuf), 0U, pkg);
+        if (off > 0U) {
+            off = pv_rpc_append_wire_str(wbuf, sizeof(wbuf), off, form);
+        }
+        if (off == 0U) {
+            return send_fmt(sink, "ERR rpc-eval payload too large\n");
+        }
+        uint32_t cid = pv_rpc_host_call_guest((PvRpcHost *)srv->pv_rpc_host,
+                                              PV_RPC_MOD_GUEST_CONTROL, PV_GPROC_EVAL_STRING,
+                                              wbuf, (uint32_t)off, debug_ctl_on_rpc_reply, NULL);
+        if (cid == 0U) {
+            return send_fmt(sink, "ERR rpc-eval guest RPC channel not ready or ring full\n");
+        }
+        return send_fmt(sink, "OK rpc-eval queued call_id=%u pkg=%s\n", cid, pkg);
+    }
+
+    if (strcmp(line, "rpc-compile-load") == 0) {
+        if (!srv->pv_rpc_host) {
+            return send_fmt(sink, "ERR rpc-compile-load IVPV host RPC engine not active\n");
+        }
+        if (*rest == '\0') {
+            return send_fmt(sink, "ERR rpc-compile-load requires <host_path>\n");
+        }
+        uint8_t wbuf[1024];
+        size_t off = pv_rpc_append_wire_str(wbuf, sizeof(wbuf), 0U, rest);
+        if (off == 0U) {
+            return send_fmt(sink, "ERR rpc-compile-load path too long\n");
+        }
+        uint32_t cid = pv_rpc_host_call_guest((PvRpcHost *)srv->pv_rpc_host,
+                                              PV_RPC_MOD_GUEST_CONTROL, PV_GPROC_COMPILE_LOAD_HOST,
+                                              wbuf, (uint32_t)off, debug_ctl_on_rpc_reply, NULL);
+        if (cid == 0U) {
+            return send_fmt(sink, "ERR rpc-compile-load guest RPC channel not ready or ring full\n");
+        }
+        return send_fmt(sink, "OK rpc-compile-load queued call_id=%u path=%s\n", cid, rest);
     }
 
     if (strcmp(line, "bug-report") == 0) {
@@ -4137,12 +4486,13 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
     bool has_auto_ckpt = (dbg != NULL && dbg->ckpts != NULL && dbg->ckpts->auto_interval > 0U);
     bool has_watch = (mem != NULL && mem->num_watchpoints > 0U);
     bool has_video_rec = (dbg != NULL && dbg->video_rec.active);
+    bool has_pv_rpc = (dbg != NULL && dbg->pv_rpc_host != NULL);
     bool bounded = (steps > 0U);
 
     /* Pure fast path when neither SDL, debug server, watchpoints, auto-checkpoints, realtime clock,
-     * nor video recording are active */
+     * video recording, nor IVPV host RPC are active */
     if (!sdl_opened && !dbg_active && !has_watch && !has_auto_ckpt && !realtime &&
-        !has_video_rec) {
+        !has_video_rec && !has_pv_rpc) {
         uint64_t rem = steps;
         for (;;) {
             uint64_t before = cpu->instr_count;
@@ -4173,6 +4523,9 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
     uint64_t last_present_ns = sdl_opened ? debug_ctl_now_mono_ns() : 0U;
     uint64_t remaining = steps;
     while (!board->console.quit_requested && !(dbg_active && dbg->quit_requested)) {
+        if (dbg && dbg->pv_rpc_host != NULL) {
+            (void)pv_rpc_host_poll((PvRpcHost *)dbg->pv_rpc_host);
+        }
         if (dbg_active) {
             (void)debug_ctl_poll(dbg, cpu, board, mem, sdl_opened);
             /* Reload may have swapped core_loader->api; live 'clock' cmd may toggle realtime */

@@ -20,7 +20,9 @@
 #include "emu_os.h"
 #include "ivory_bug_report.h"
 #include "ivory_disasm.h"
+#include "ivory_framethrower.h"
 #include "ivory_keymap.h"
+#include "ivory_pv_host.h"
 #include "ivory_script.h"
 #include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
@@ -795,6 +797,31 @@ static void build_sanitized_config_scm(StrBuf *sb, const EmuMachineConfig *cfg) 
     if (cfg->autostart) {
         sb_append_str(sb, "  :autostart    #t\n");
     }
+    if (cfg->vme_framethrower) {
+        sb_append_str(sb, "  :color        :framethrower\n");
+    } else if (cfg->vme_univision) {
+        sb_append_str(sb, "  :color        :univision\n");
+    }
+    if (cfg->color_primary) {
+        sb_append_str(sb, "  :color-primary #t\n");
+    }
+    if (cfg->vme_ivpv) {
+        sb_append_str(sb, "  :vme-ivpv     #t\n");
+    }
+    if (cfg->vme_ivfb) {
+        sb_printf(sb, "  :vme-ivfb     %u\n",
+                  (unsigned)(cfg->ivfb_heads >= 1U && cfg->ivfb_heads <= 4U ? cfg->ivfb_heads : 1U));
+    }
+    if (cfg->pv_host_dir[0] != '\0') {
+        sb_append_str(sb, "  :pv-host-dir  ");
+        sb_append_opt_base_str(sb, cfg->pv_host_dir);
+        sb_append_str(sb, "\n");
+    }
+    if (cfg->pv_rpc_socket[0] != '\0') {
+        sb_append_str(sb, "  :pv-rpc-socket ");
+        sb_append_opt_base_str(sb, cfg->pv_rpc_socket);
+        sb_append_str(sb, "\n");
+    }
     sb_printf(sb, "  :overscan     %s\n", cfg->overscan_trim ? ":trim" : ":full");
     sb_printf(sb, "  :keymap       :%s\n", km_name);
     sb_printf(sb, "  :mouse-mode   %s\n", cfg->mouse_capture ? ":capture" : ":relative");
@@ -1242,6 +1269,65 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
                   b->console.status_bar_enabled ? "true" : "false");
         sb_printf(sb, "  vram_nonzero=%zu vram_nonbg=%zu vram_hash=0x%016" PRIX64 "\n",
                   vram_nz, vram_nbg, vram_hash);
+
+        /* VMEbus, Color Graphics (Univision / FrameThrower / IVFB) & IVPV */
+        if (b->vme && p->api && p->api->vme_bus_get_slot_info) {
+            sb_append_str(sb, "\n[VMEbus Expansion & Color Graphics]\n");
+            for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
+                VmeSlotInfo si;
+                memset(&si, 0, sizeof(si));
+                if (!p->api->vme_bus_get_slot_info(b->vme, s, &si) || !si.occupied) {
+                    continue;
+                }
+                sb_printf(sb, "  slot[%u]: %-20s kind=%u base=0x%08X size=0x%08X irq_vec=0x%02X irq_mask=0x%02X\n",
+                          s, si.name[0] ? si.name : "-", (unsigned)si.kind,
+                          si.base_addr, si.size_bytes,
+                          (unsigned)si.irq_vector, (unsigned)si.pending_irq_mask);
+            }
+            if (p->api->vme_framethrower_get_status) {
+                FrameThrowerStatus ft;
+                memset(&ft, 0, sizeof(ft));
+                if (p->api->vme_framethrower_get_status(b, &ft) && ft.attached) {
+                    sb_printf(sb, "  FrameThrower: ccu_primary=%s base=0x%08X %ux%u@%ubpp asq_run=%s folded=%s\n",
+                              ft.ccu_primary ? "true" : "false", ft.base_addr,
+                              ft.width, ft.height, ft.bpp,
+                              ft.asq_running ? "true" : "false",
+                              ft.folded_mode ? "true" : "false");
+                    sb_printf(sb, "    fp=0x%08X bit_fp=0x%08X mc=0x%08X vc=0x%08X mode0=0x%08X\n",
+                              ft.frame_pointer, ft.bit_frame_pointer,
+                              ft.main_control, ft.video_config, ft.mode0);
+                    sb_printf(sb, "    vram_writes=%" PRIu64 " hle_cmds=%" PRIu64 " vblanks=%" PRIu64 " dirty_seq=%u\n",
+                              ft.vram_writes, ft.hle_cmds_executed, ft.vblank_count, ft.dirty_seq);
+                }
+            }
+            if (p->api->vme_ivpv_get_status) {
+                IvpvStatusSnapshot pv;
+                memset(&pv, 0, sizeof(pv));
+                if (p->api->vme_ivpv_get_status(b, &pv) && pv.present) {
+                    sb_printf(sb, "  IVPV: base=0x%08X feat=0x%X ctrl=0x%X irq_st=0x%X irq_mask=0x%X vec=0x%02X idle=%u\n",
+                              pv.base_addr, pv.features, pv.ctrl,
+                              pv.irq_status, pv.irq_mask, (unsigned)pv.irq_vector, pv.idle_count);
+                    sb_printf(sb, "    rpc_chan=0x%08X rpc_st=0x%08X clip_st=0x%08X mouse_xy=0x%08X\n",
+                              pv.rpc_chan_pma, pv.rpc_status, pv.clip_status, pv.mouse_xy);
+                }
+            }
+            if (p->dbg && p->dbg->pv_rpc_host) {
+                PvRpcHostStats ps;
+                memset(&ps, 0, sizeof(ps));
+                pv_rpc_host_get_stats((const PvRpcHost *)p->dbg->pv_rpc_host, &ps);
+                sb_printf(sb, "  IVPV Host RPC: chan_valid=%s vma_mode=%s fs=%s sidecar=%s(clients=%u mods=%u)\n",
+                          ps.chan_valid ? "true" : "false",
+                          ps.vma_mode ? "true" : "false",
+                          ps.host_fs_enabled ? "true" : "false",
+                          ps.sidecar_listening ? "true" : "false",
+                          ps.sidecar_clients, ps.sidecar_modules);
+                sb_printf(sb, "    g2h=%" PRIu64 " h2g=%" PRIu64 " dma_r=%" PRIu64 " dma_w=%" PRIu64 " sandbox_rej=%" PRIu64 " root=%s\n",
+                          ps.g2h_calls_total, ps.h2g_calls_total,
+                          ps.dma_bytes_read, ps.dma_bytes_written,
+                          ps.sandbox_rejections,
+                          ps.host_fs_root[0] ? br_basename(ps.host_fs_root) : "(none)");
+            }
+        }
     }
 
     /* 5. Serial Host */
@@ -1306,6 +1392,7 @@ IvoryStatus ivory_bug_report_save_zip(const char *zip_path,
     }
 
     bool wrote_ppm = false;
+    bool wrote_color_ppm = false;
     bool wrote_nvram = false;
     bool wrote_snap = false;
     bool wrote_cfg = false;
@@ -1323,6 +1410,63 @@ IvoryStatus ivory_bug_report_save_zip(const char *zip_path,
             }
         }
         (void)emu_unlink_file(tmp_ppm);
+    }
+
+    /* 1b. Optional VME Color Display Screenshot(s) (only when a color display card is attached) */
+    if (params->board && params->board->vme && params->api &&
+        params->api->vme_bus_get_display_info && params->api->vme_bus_render_rgba) {
+        uint32_t head_written = 0U;
+        for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
+            for (uint32_t h = 0U; h < 4U; h++) {
+                VmeDisplayInfo di;
+                memset(&di, 0, sizeof(di));
+                if (!params->api->vme_bus_get_display_info(params->board->vme, s, h, &di)) {
+                    break;
+                }
+                if (di.width == 0U || di.height == 0U || di.width > 4096U || di.height > 4096U) {
+                    continue;
+                }
+                if (head_written > 0U && !di.active) {
+                    continue;
+                }
+                uint32_t npx = di.width * di.height;
+                uint32_t *argb = (uint32_t *)malloc((size_t)npx * sizeof(uint32_t));
+                if (!argb) {
+                    continue;
+                }
+                if (params->api->vme_bus_render_rgba(params->board->vme, s, h, argb, npx)) {
+                    char hdr_line[64];
+                    int hlen = snprintf(hdr_line, sizeof(hdr_line), "P6\n%u %u\n255\n",
+                                        di.width, di.height);
+                    if (hlen > 0) {
+                        size_t ppm_len = (size_t)hlen + (size_t)npx * 3U;
+                        uint8_t *ppm_buf = (uint8_t *)malloc(ppm_len);
+                        if (ppm_buf) {
+                            memcpy(ppm_buf, hdr_line, (size_t)hlen);
+                            uint8_t *dst = ppm_buf + (size_t)hlen;
+                            for (uint32_t px_i = 0U; px_i < npx; px_i++) {
+                                uint32_t px = argb[px_i];
+                                dst[(size_t)px_i * 3U + 0U] = (uint8_t)((px >> 16) & 0xFFU);
+                                dst[(size_t)px_i * 3U + 1U] = (uint8_t)((px >> 8) & 0xFFU);
+                                dst[(size_t)px_i * 3U + 2U] = (uint8_t)(px & 0xFFU);
+                            }
+                            if (head_written == 0U) {
+                                snprintf(entry_path, sizeof(entry_path), "%s/color-screen.ppm", root_dir);
+                            } else {
+                                snprintf(entry_path, sizeof(entry_path), "%s/color-screen-head%u.ppm",
+                                         root_dir, (unsigned)(head_written + 1U));
+                            }
+                            if (zw_add_buffer(&zw, entry_path, ppm_buf, ppm_len)) {
+                                wrote_color_ppm = true;
+                                head_written++;
+                            }
+                            free(ppm_buf);
+                        }
+                    }
+                }
+                free(argb);
+            }
+        }
     }
 
     /* 2. Raw 2 KiB MK48T02 NVRAM dump (nvram.bin) */
@@ -1397,6 +1541,10 @@ IvoryStatus ivory_bug_report_save_zip(const char *zip_path,
     if (wrote_ppm) {
         sb_append_str(&rd_sb,
             "  - screen.ppm : XL1200 console screen + front-panel LED strip capture.\n");
+    }
+    if (wrote_color_ppm) {
+        sb_append_str(&rd_sb,
+            "  - color-screen.ppm : VMEbus color monitor framebuffer capture.\n");
     }
     if (wrote_nvram) {
         sb_append_str(&rd_sb,

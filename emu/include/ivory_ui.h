@@ -55,6 +55,20 @@ void sdl_console_set_overlay(Xl1200Console *con, const Xl1200UiOverlay *ov);
 bool sdl_console_get_vram_rect(const Xl1200Console *con,
                                float *x, float *y, float *w, float *h);
 
+/* Uncaptured multi-head host pointer + clipboard bridge for IVPV (shell-only) */
+typedef struct Xl1200PvMouseSink {
+    void *ctx;
+    bool (*is_abs_active)(void *ctx);
+    void (*on_abs_mouse)(void *ctx, uint8_t screen_id,
+                         uint16_t x, uint16_t y, bool in_window,
+                         uint8_t buttons, int8_t wheel_delta);
+    void (*on_clipboard_update)(void *ctx);
+} Xl1200PvMouseSink;
+
+void sdl_console_set_pv_mouse_sink(Xl1200Console *con, const Xl1200PvMouseSink *sink);
+bool sdl_console_clipboard_get(char *dst, size_t cap, size_t *out_len);
+bool sdl_console_clipboard_set(const char *text, size_t len);
+
 /* ========================================================================== *
  * 2. microui Workbench Host Contract (implemented in ui_workbench.c)         *
  * ========================================================================== */

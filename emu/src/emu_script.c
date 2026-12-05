@@ -296,6 +296,62 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     cfg->vme_ivpv = false;
     cfg->audio_enabled = true;
     cfg->audio_volume = XL1200_AUDIO_DEFAULT_VOLUME;
+    cfg->vme_framethrower = false;
+    cfg->color_base_addr = UINT32_C(0xFFFFFFFF);
+    cfg->color_primary = false;
+    cfg->color_headless = false;
+    cfg->vme_ivfb = false;
+    cfg->ivfb_heads = 1U;
+    cfg->pv_host_dir[0] = '\0';
+    cfg->pv_rpc_socket[0] = '\0';
+}
+
+static bool parse_color_spec_str(const char *s, bool *out_uni, bool *out_ft, uint32_t *out_base) {
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    const char *colon = strchr(s, ':');
+    size_t klen = colon ? (size_t)(colon - s) : strlen(s);
+    bool is_none = (klen == 4U && ascii_ieq(s, "none")) ||
+                   (klen == 3U && (s[0] == 'o' || s[0] == 'O') && ascii_ieq(s, "off"));
+    if (is_none && !colon) {
+        *out_uni = false;
+        *out_ft = false;
+        *out_base = UINT32_C(0xFFFFFFFF);
+        return true;
+    }
+    char kind[32];
+    if (klen == 0U || klen >= sizeof(kind)) {
+        return false;
+    }
+    memcpy(kind, s, klen);
+    kind[klen] = '\0';
+    bool uni = false;
+    bool ft = false;
+    if (ascii_ieq(kind, "univision") || ascii_ieq(kind, "udc3400") || ascii_ieq(kind, "udc-3400")) {
+        uni = true;
+    } else if (ascii_ieq(kind, "framethrower") || ascii_ieq(kind, "ft") || ascii_ieq(kind, "photon")) {
+        ft = true;
+    } else {
+        return false;
+    }
+    uint32_t base = UINT32_C(0xFFFFFFFF);
+    if (colon) {
+        const char *bstr = colon + 1;
+        if (bstr[0] == '\0') {
+            return false;
+        }
+        char *endp = NULL;
+        unsigned long long parsed = strtoull(bstr, &endp, 16);
+        if (!endp || *endp != '\0' || parsed > UINT32_MAX) {
+            return false;
+        }
+        base = (uint32_t)parsed;
+    }
+    *out_uni = uni;
+    *out_ft = ft;
+    *out_base = base;
+    return true;
 }
 
 static bool parse_scsi_entry(s7_scheme *sc, EmuScriptCtx *ctx, EmuMachineConfig *cfg,
@@ -593,7 +649,56 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
         } else if (kw_eq(sc, k, "autostart")) {
             tmp.autostart = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "vme-univision")) {
-            tmp.vme_univision = s7_boolean(sc, v);
+            bool en = s7_boolean(sc, v);
+            tmp.vme_univision = en;
+            if (en) {
+                tmp.vme_framethrower = false;
+            }
+        } else if (kw_eq(sc, k, "vme-framethrower")) {
+            bool en = s7_boolean(sc, v);
+            tmp.vme_framethrower = en;
+            if (en) {
+                tmp.vme_univision = false;
+            }
+        } else if (kw_eq(sc, k, "color")) {
+            if (s7_is_boolean(v) && !s7_boolean(sc, v)) {
+                tmp.vme_univision = false;
+                tmp.vme_framethrower = false;
+                tmp.color_base_addr = UINT32_C(0xFFFFFFFF);
+            } else if (s7_is_pair(v) && s7_list_length(sc, v) >= 1 && s7_list_length(sc, v) <= 2) {
+                const char *cname = sym_or_kw_name(sc, s7_car(v));
+                bool uni = false, ft = false;
+                uint32_t base = UINT32_C(0xFFFFFFFF);
+                if (!cname || !parse_color_spec_str(cname, &uni, &ft, &base)) {
+                    return s7_wrong_type_arg_error(sc, "define-machine :color", 0, v,
+                                                   ":none|:univision|:framethrower or '(board base)");
+                }
+                if (s7_list_length(sc, v) == 2) {
+                    s7_pointer pb = s7_cadr(v);
+                    if (!s7_is_integer(pb) || s7_integer(pb) < 0 || s7_integer(pb) > (s7_int)UINT32_MAX) {
+                        return s7_wrong_type_arg_error(sc, "define-machine :color base", 0, pb, "uint32");
+                    }
+                    base = (uint32_t)s7_integer(pb);
+                }
+                tmp.vme_univision = uni;
+                tmp.vme_framethrower = ft;
+                tmp.color_base_addr = base;
+            } else {
+                const char *cname = sym_or_kw_name(sc, v);
+                bool uni = false, ft = false;
+                uint32_t base = UINT32_C(0xFFFFFFFF);
+                if (!cname || !parse_color_spec_str(cname, &uni, &ft, &base)) {
+                    return s7_wrong_type_arg_error(sc, "define-machine :color", 0, v,
+                                                   ":none|:univision|:framethrower or \"board[:hex_base]\"");
+                }
+                tmp.vme_univision = uni;
+                tmp.vme_framethrower = ft;
+                tmp.color_base_addr = base;
+            }
+        } else if (kw_eq(sc, k, "color-primary")) {
+            tmp.color_primary = s7_boolean(sc, v);
+        } else if (kw_eq(sc, k, "color-headless")) {
+            tmp.color_headless = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "univision-size")) {
             if (s7_list_length(sc, v) != 2) {
                 return s7_wrong_type_arg_error(sc, "define-machine :univision-size", 0, v,
@@ -611,6 +716,42 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
             tmp.univision_height = (uint32_t)s7_integer(ph);
         } else if (kw_eq(sc, k, "vme-ivpv")) {
             tmp.vme_ivpv = s7_boolean(sc, v);
+        } else if (kw_eq(sc, k, "vme-ivfb")) {
+            if (s7_is_integer(v)) {
+                s7_int nh = s7_integer(v);
+                if (nh < 0 || nh > 4) {
+                    return s7_wrong_type_arg_error(sc, "define-machine :vme-ivfb", 0, v,
+                                                   "boolean or integer 0..4");
+                }
+                tmp.vme_ivfb = (nh > 0);
+                tmp.ivfb_heads = (nh > 0) ? (uint32_t)nh : 1U;
+            } else {
+                tmp.vme_ivfb = s7_boolean(sc, v);
+                if (tmp.vme_ivfb && (tmp.ivfb_heads == 0U || tmp.ivfb_heads > 4U)) {
+                    tmp.ivfb_heads = 1U;
+                }
+            }
+        } else if (kw_eq(sc, k, "ivfb-heads")) {
+            if (!s7_is_integer(v) || s7_integer(v) < 1 || s7_integer(v) > 4) {
+                return s7_wrong_type_arg_error(sc, "define-machine :ivfb-heads", 0, v, "integer 1..4");
+            }
+            tmp.ivfb_heads = (uint32_t)s7_integer(v);
+        } else if (kw_eq(sc, k, "pv-host-dir")) {
+            if (s7_is_string(v)) {
+                resolve_cfg_path(ctx->base_dir, s7_string(v), tmp.pv_host_dir, sizeof(tmp.pv_host_dir));
+            } else if (!s7_boolean(sc, v)) {
+                tmp.pv_host_dir[0] = '\0';
+            } else {
+                return s7_wrong_type_arg_error(sc, "define-machine :pv-host-dir", 0, v, "string or #f");
+            }
+        } else if (kw_eq(sc, k, "pv-rpc-socket")) {
+            if (s7_is_string(v)) {
+                safe_copy(tmp.pv_rpc_socket, sizeof(tmp.pv_rpc_socket), s7_string(v));
+            } else if (!s7_boolean(sc, v)) {
+                tmp.pv_rpc_socket[0] = '\0';
+            } else {
+                return s7_wrong_type_arg_error(sc, "define-machine :pv-rpc-socket", 0, v, "string or #f");
+            }
         } else if (kw_eq(sc, k, "audio")) {
             tmp.audio_enabled = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "audio-volume")) {
@@ -879,6 +1020,27 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
     if (cfg->autostart) {
         fputs("  :autostart    #t\n", fp);
     }
+    if (cfg->vme_framethrower) {
+        if (cfg->color_base_addr != UINT32_C(0xFFFFFFFF)) {
+            fprintf(fp, "  :color        '(:framethrower #x%08X)\n", cfg->color_base_addr);
+        } else {
+            fputs("  :color        :framethrower\n", fp);
+        }
+    } else if (cfg->vme_univision) {
+        if (cfg->color_base_addr != UINT32_C(0xFFFFFFFF)) {
+            fprintf(fp, "  :color        '(:univision #x%08X)\n", cfg->color_base_addr);
+        } else {
+            fputs("  :color        :univision\n", fp);
+        }
+    } else {
+        fputs("  :color        :none\n", fp);
+    }
+    if (cfg->color_primary) {
+        fputs("  :color-primary #t\n", fp);
+    }
+    if (cfg->color_headless) {
+        fputs("  :color-headless #t\n", fp);
+    }
     fprintf(fp, "  :vme-univision %s\n", cfg->vme_univision ? "#t" : "#f");
     if (cfg->vme_univision ||
         (cfg->univision_width != 0U && cfg->univision_width != UNIVISION_DEFAULT_WIDTH) ||
@@ -888,6 +1050,22 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
         fprintf(fp, "  :univision-size '(%u %u)\n", (unsigned)uw, (unsigned)uh);
     }
     fprintf(fp, "  :vme-ivpv     %s\n", cfg->vme_ivpv ? "#t" : "#f");
+    if (cfg->vme_ivfb || cfg->ivfb_heads > 1U) {
+        fprintf(fp, "  :vme-ivfb     %s\n", cfg->vme_ivfb ? "#t" : "#f");
+        if (cfg->ivfb_heads >= 1U && cfg->ivfb_heads <= 4U && cfg->ivfb_heads != 1U) {
+            fprintf(fp, "  :ivfb-heads   %u\n", (unsigned)cfg->ivfb_heads);
+        }
+    }
+    if (cfg->pv_host_dir[0] != '\0') {
+        fputs("  :pv-host-dir  ", fp);
+        append_escaped_scm_str(fp, cfg->pv_host_dir);
+        fputc('\n', fp);
+    }
+    if (cfg->pv_rpc_socket[0] != '\0') {
+        fputs("  :pv-rpc-socket ", fp);
+        append_escaped_scm_str(fp, cfg->pv_rpc_socket);
+        fputc('\n', fp);
+    }
     fprintf(fp, "  :audio        %s\n", cfg->audio_enabled ? "#t" : "#f");
     fprintf(fp, "  :audio-volume %u\n",
             (unsigned)(cfg->audio_volume <= 100U ? cfg->audio_volume

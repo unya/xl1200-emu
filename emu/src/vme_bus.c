@@ -14,6 +14,8 @@
  */
 
 #include "ivory_emu.h"
+#include "ivory_framethrower.h"
+#include "ivory_pv_host.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -162,7 +164,9 @@ static const VmeDeviceOps *vme_lookup_builtin_ops(VmeCardKind kind) {
     case VME_CARD_UNIVISION:
         return vme_univision_get_ops();
     case VME_CARD_FRAMETHROWER:
+        return vme_framethrower_get_ops();
     case VME_CARD_IVFB:
+        return vme_ivfb_get_ops();
     case VME_CARD_NONE:
     default:
         return NULL;

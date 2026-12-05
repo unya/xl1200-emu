@@ -2,14 +2,17 @@
 ;;; SPDX-License-Identifier: MIT
 ;;;
 ;;; Drives unmodified Symbolics IFEP Boot PROM (rom.dump / 115988+115989),
-;;; Genera 8.3 distribution CD-ROM (macivory_cdrom.iso), our 4-system patch
-;;; FEP disk (XL1200-EMU + XL1200-PATCHES), and optional DECnet (DNA) layered
-;;; product CD-ROM exclusively via authentic hardware keyboard, SCSI, DUSCC
-;;; serial, and reset interfaces (zero synthetic guest code).
+;;; Genera 8.3 distribution CD-ROM (995854), our XL1200 patch FEP disk
+;;; (XL1200-EMU + XL1200-PATCHES), and optional layered product CD-ROMs
+;;; (995863 Layered Products, 995865 Statice, 995884 CLIM 2.1) exclusively
+;;; via authentic hardware keyboard, SCSI, DUSCC serial, and reset interfaces
+;;; (zero synthetic guest code).
 ;;;
 ;;; Environment Variables:
-;;;   XL_PHASE             all | restore | lmfs-patches | base | personalize | verify
-;;;                        (default: all)
+;;;   XL_PHASE             all | restore | lmfs-patches | base | layered |
+;;;                        personalize | verify | complete (default: all)
+;;;   XL_PRESET            Optional sizing/product preset: "complete-1.2g"
+;;;                        (1200 MiB disk, 450000 LMFS blocks, 160000 paging, all layered)
 ;;;   XL_DISK              Target FEPFS SCSI disk path
 ;;;                        (default: /tmp/xl1200-netlab/genera83.raw)
 ;;;   XL_DISK_SIZE_MB      Size in MiB when creating blank FEPFS disk (default: 512)
@@ -38,6 +41,19 @@
 ;;;   XL_FORCE_CREATE      "1" to recreate XL_DISK even if it already exists (default: 0)
 ;;;   XL_EXPECT_Y2K_PROMPT "1" if unpatched boot will prompt for date/time (default: 0)
 ;;;   XL_USE_SERIAL        "1" to enable DUSCC Ch.B serial telemetry when supported (default: 1)
+
+;;;   XL_PAGING_BLOCKS     Optional Disk Restore :Paging Space <blocks> (160000 for >=1024 MiB)
+;;;   XL_LAYERED_ISO       Layered Products CD-ROM 995863 (.iso/.cue; Concordia/DNA/Joshua/KEE)
+;;;   XL_STATICE_ISO       Statice CD-ROM 995865 (.iso/.cue)
+;;;   XL_CLIM_ISO          CLIM 2.1 CD-ROM 995884 (.iso/.cue)
+;;;   XL_LAYERED_PRODUCTS  Comma-separated list or "all"/"none"
+;;;                        (color,fpc,c,fortran,pascal,concordia,dna,joshua,kee,statice,clim,hacks,conversion-tools,base-sources)
+;;;   XL_LOAD_LAYERED      "1" to sct:load-system layered products into saved world (default: 1)
+;;;   XL_WITH_BASE_SOURCES "1" to also restore 8_3_SOURCE_DIST_{1,2}.TAPE to LMFS (default: 0)
+;;;   XL_SKIP_3600_BIN     "1" to skip 3600 .BIN when sibling .IBIN exists on tape (default: 1)
+;;;   XL_INSTALL_XLIB_PATCHES    "1" to install optional XL1200-XLIB-PATCHES (default: 0)
+;;;   XL_INSTALL_BIG_LMFS_PATCH  "1" to install optional XL1200-BIG-LMFS-PATCH (default: 0)
+;;;   XL_LAYERED_WORLD_NAME      Saved world filename after Phase 2B (default: Inc-Complete.ilod)
 
 ;;; ============================================================================
 ;;; Configuration & String Utilities
@@ -128,37 +144,126 @@
       (close-output-port out)
       res)))
 
+(define (auto/string-trim str)
+  (let* ((n (string-length str))
+         (start (let loop ((i 0))
+                  (if (and (< i n) (char-whitespace? (string-ref str i)))
+                      (loop (+ i 1))
+                      i)))
+         (end (let loop ((j n))
+                (if (and (> j start) (char-whitespace? (string-ref str (- j 1))))
+                    (loop (- j 1))
+                    j))))
+    (substring str start end)))
+
+(define (auto/string-downcase str)
+  (let* ((n (string-length str))
+         (out (make-string n)))
+    (let loop ((i 0))
+      (if (< i n)
+          (begin
+            (string-set! out i (char-downcase (string-ref str i)))
+            (loop (+ i 1)))))
+    out))
+
+(define (auto/split-csv str)
+  (if (or (not (string? str)) (= (string-length str) 0))
+      '()
+      (let ((n (string-length str)))
+        (let loop ((i 0) (start 0) (acc '()))
+          (cond
+            ((>= i n)
+             (let ((tok (auto/string-downcase (auto/string-trim (substring str start n)))))
+               (reverse (if (> (string-length tok) 0) (cons tok acc) acc))))
+            ((char=? (string-ref str i) #\,)
+             (let ((tok (auto/string-downcase (auto/string-trim (substring str start i)))))
+               (loop (+ i 1) (+ i 1)
+                     (if (> (string-length tok) 0) (cons tok acc) acc))))
+            (else (loop (+ i 1) start acc)))))))
+
+(define (auto/member-ci? target lst)
+  (let loop ((xs lst))
+    (cond ((null? xs) #f)
+          ((string-ci=? (car xs) target) #t)
+          (else (loop (cdr xs))))))
+
+(define (auto/expand-layered-products spec with-base-sources)
+  (let* ((raw (auto/split-csv (or spec "")))
+         (expanded '())
+         (add! (lambda (tok)
+                 (if (not (auto/member-ci? tok expanded))
+                     (set! expanded (append expanded (list tok)))))))
+    (if with-base-sources
+        (add! "base-sources"))
+    (for-each
+      (lambda (tok)
+        (cond
+          ((or (string-ci=? tok "none") (string-ci=? tok "off")) #f)
+          ((string-ci=? tok "all")
+           (for-each add! '("color" "fpc" "concordia" "dna" "joshua" "kee"
+                            "statice" "clim" "hacks" "conversion-tools")))
+          ((string-ci=? tok "decnet") (add! "dna"))
+          ((or (string-ci=? tok "clim21") (string-ci=? tok "clim2") (string-ci=? tok "clim-2.1"))
+           (add! "clim"))
+          ((or (string-ci=? tok "framethrower") (string-ci=? tok "color-distribution"))
+           (add! "color"))
+          ((string-ci=? tok "sources") (add! "base-sources"))
+          (else (add! tok))))
+      raw)
+    expanded))
+
 (define (auto/cfg)
-  (let* ((phase      (auto/env "XL_PHASE" "all"))
-         (disk       (auto/env "XL_DISK" "/tmp/xl1200-netlab/genera83.raw"))
-         (size-mb    (auto/env-int "XL_DISK_SIZE_MB" 512))
-         (lmfs-blks  (auto/env-int "XL_LMFS_BLOCKS" 64000))
-         (cdrom      (auto/env "XL_CDROM" "macivory/macivory_cdrom.iso"))
-         (patches    (auto/env "XL_PATCHES_DISK" "/tmp/xl1200-netlab/patches-fep.raw"))
-         (out-dir    (auto/env "XL_OUT_DIR" "/tmp/xl1200-netlab/out"))
-         (host       (auto/env "XL_HOST_NAME" "XL-A"))
-         (site       (auto/env "XL_SITE_NAME" "XL-LAB"))
-         (ip         (auto/env "XL_IP_ADDR" "10.12.0.10"))
-         (mask       (auto/env "XL_SUBNET_MASK" "255.255.255.0"))
-         (gw         (auto/env "XL_GATEWAY_IP" "10.12.0.1"))
-         (chaos      (auto/env "XL_CHAOS_ADDR" "0401"))
-         (mac        (auto/env "XL_MAC_ADDR" "08:00:05:00:00:10"))
-         (peer-name  (auto/env "XL_PEER_NAME" #f))
-         (peer-ip    (auto/env "XL_PEER_IP" #f))
-         (peer-chaos (auto/env "XL_PEER_CHAOS" #f))
-         (peer-mac   (auto/env "XL_PEER_MAC" #f))
-         (decnet-iso (auto/env "XL_DECNET_ISO" #f))
-         (dna-addr   (auto/env "XL_DNA_ADDR" #f))
-         (peer-dna   (auto/env "XL_PEER_DNA_ADDR" #f))
-         (tz         (auto/env "XL_TIMEZONE" "UTC"))
-         (world-name (auto/env "XL_WORLD_NAME" #f))
-         (force-new  (auto/env-bool "XL_FORCE_CREATE" #f))
-         (y2k-prompt (auto/env-bool "XL_EXPECT_Y2K_PROMPT" #f))
-         (use-serial (auto/env-bool "XL_USE_SERIAL" #t)))
-    (list :phase phase
+  (let* ((preset           (auto/env "XL_PRESET" #f))
+         (complete-preset? (and preset (string-ci=? preset "complete-1.2g")))
+         (phase            (auto/env "XL_PHASE" (if complete-preset? "complete" "all")))
+         (disk             (auto/env "XL_DISK" "/tmp/xl1200-netlab/genera83.raw"))
+         (size-mb          (auto/env-int "XL_DISK_SIZE_MB" (if complete-preset? 1200 512)))
+         (default-lmfs     (if (>= size-mb 1024) 450000 64000))
+         (lmfs-blks        (auto/env-int "XL_LMFS_BLOCKS" default-lmfs))
+         (default-paging   (if (>= size-mb 1024) 160000 #f))
+         (paging-blks      (auto/env-int "XL_PAGING_BLOCKS" default-paging))
+         (cdrom            (auto/env "XL_CDROM" "macivory/macivory_cdrom.iso"))
+         (patches          (auto/env "XL_PATCHES_DISK" "/tmp/xl1200-netlab/patches-fep.raw"))
+         (out-dir          (auto/env "XL_OUT_DIR" "/tmp/xl1200-netlab/out"))
+         (host             (auto/env "XL_HOST_NAME" "XL-A"))
+         (site             (auto/env "XL_SITE_NAME" "XL-LAB"))
+         (ip               (auto/env "XL_IP_ADDR" "10.12.0.10"))
+         (mask             (auto/env "XL_SUBNET_MASK" "255.255.255.0"))
+         (gw               (auto/env "XL_GATEWAY_IP" "10.12.0.1"))
+         (chaos            (auto/env "XL_CHAOS_ADDR" "0401"))
+         (mac              (auto/env "XL_MAC_ADDR" "08:00:05:00:00:10"))
+         (peer-name        (auto/env "XL_PEER_NAME" #f))
+         (peer-ip          (auto/env "XL_PEER_IP" #f))
+         (peer-chaos       (auto/env "XL_PEER_CHAOS" #f))
+         (peer-mac         (auto/env "XL_PEER_MAC" #f))
+         (decnet-iso       (auto/env "XL_DECNET_ISO" #f))
+         (layered-iso      (auto/env "XL_LAYERED_ISO" decnet-iso))
+         (statice-iso      (auto/env "XL_STATICE_ISO" #f))
+         (clim-iso         (auto/env "XL_CLIM_ISO" #f))
+         (with-base-src    (auto/env-bool "XL_WITH_BASE_SOURCES" #f))
+         (layered-spec     (auto/env "XL_LAYERED_PRODUCTS"
+                                     (if (or complete-preset? (string=? phase "complete"))
+                                         "all"
+                                         #f)))
+         (layered-prods    (auto/expand-layered-products layered-spec with-base-src))
+         (load-layered     (auto/env-bool "XL_LOAD_LAYERED" #t))
+         (skip-3600-bin    (auto/env-bool "XL_SKIP_3600_BIN" #t))
+         (xlib-patches     (auto/env-bool "XL_INSTALL_XLIB_PATCHES" #f))
+         (big-lmfs-patch   (auto/env-bool "XL_INSTALL_BIG_LMFS_PATCH" #f))
+         (layered-world    (auto/env "XL_LAYERED_WORLD_NAME" "Inc-Complete.ilod"))
+         (dna-addr         (auto/env "XL_DNA_ADDR" #f))
+         (peer-dna         (auto/env "XL_PEER_DNA_ADDR" #f))
+         (tz               (auto/env "XL_TIMEZONE" "UTC"))
+         (world-name       (auto/env "XL_WORLD_NAME" #f))
+         (force-new        (auto/env-bool "XL_FORCE_CREATE" #f))
+         (y2k-prompt       (auto/env-bool "XL_EXPECT_Y2K_PROMPT" #f))
+         (use-serial       (auto/env-bool "XL_USE_SERIAL" #t)))
+    (list :preset preset
+          :phase phase
           :disk disk
           :size-mb size-mb
           :lmfs-blocks lmfs-blks
+          :paging-blocks paging-blks
           :cdrom cdrom
           :patches-disk patches
           :out-dir out-dir
@@ -174,6 +279,16 @@
           :peer-chaos peer-chaos
           :peer-mac peer-mac
           :decnet-iso decnet-iso
+          :layered-iso layered-iso
+          :statice-iso statice-iso
+          :clim-iso clim-iso
+          :with-base-sources with-base-src
+          :layered-products layered-prods
+          :load-layered load-layered
+          :skip-3600-bin skip-3600-bin
+          :xlib-patches xlib-patches
+          :big-lmfs-patch big-lmfs-patch
+          :layered-world layered-world
           :dna-addr dna-addr
           :peer-dna peer-dna
           :tz tz
@@ -542,20 +657,27 @@
 (define* (auto/boot-fep-into-genera stage (world-arg #f))
   ;; On cold boot of FEP7:, Device PROM counts down (~45M steps), loads I328-KERNEL.FEP,
   ;; then I328-KERNEL clears VRAM (~nonbg drops from ~3000 to ~1800) and displays FEP Command:.
+  ;; Pass world-arg = 'boot to execute FEP7:>Boot.boot (Hello + Boot), string for explicit
+  ;; "Load World <file>" + Start, or #f for bare "Load World" + Start (stock Genera-8-3.ilod).
   (emu/wait-steps 75000000)
   (auto/wait-fep-prompt (string-append stage "-fep") 150 15000000 400000000)
   (let ((pre-hello (emu/reg 'scsi-act)))
     (auto/send-line (string-append stage "-hello") "Hello")
     (auto/wait-fep-prompt (string-append stage "-post-hello") (+ pre-hello 10) 15000000 400000000))
-  (let ((pre-load (emu/reg 'scsi-act)))
-    (if world-arg
-        (auto/send-line (string-append stage "-load")
-                        (string-append "Load World " world-arg))
-        (auto/send-line (string-append stage "-load") "Load World"))
-    (auto/wait-fep-prompt (string-append stage "-post-load") (+ pre-load 20) 15000000 800000000)
-    (auto/dump-panel stage (string-append stage "_post_load")))
-  (auto/send-line (string-append stage "-start") "Start")
-  (auto/wait-genera-boot (string-append stage "-boot") 6000000000 2000000))
+  (if (eq? world-arg 'boot)
+      (begin
+        (auto/send-line (string-append stage "-boot") "Boot")
+        (auto/wait-genera-boot (string-append stage "-boot") 6000000000 2000000))
+      (begin
+        (let ((pre-load (emu/reg 'scsi-act)))
+          (if (string? world-arg)
+              (auto/send-line (string-append stage "-load")
+                              (string-append "Load World " world-arg))
+              (auto/send-line (string-append stage "-load") "Load World"))
+          (auto/wait-fep-prompt (string-append stage "-post-load") (+ pre-load 20) 15000000 800000000)
+          (auto/dump-panel stage (string-append stage "_post_load")))
+        (auto/send-line (string-append stage "-start") "Start")
+        (auto/wait-genera-boot (string-append stage "-boot") 6000000000 2000000))))
 
 (define (auto/clean-shutdown-genera stage)
   (auto/send-line (string-append stage "-shutwarm") "(lmfs:shutwarm)")
@@ -619,6 +741,34 @@
                         (loop (cdr es))))))))
       extra-required)
     (auto/log stage "FEPFS verified: fep-dpn=~D, ~D entries" fep-dpn (length names))))
+
+(define (auto/log-fepfs-summary stage disk-path)
+  (let* ((info (emu/fep-info disk-path))
+         (total-pages (auto/plist-get info :total-pages 0))
+         (file-bytes (auto/plist-get info :file-bytes 0))
+         (entries (auto/plist-get info :entries '()))
+         (used-pages 0))
+    (auto/log stage "=== FEPFS Disk Usage Summary: ~A (~D MiB, ~D total blocks @ 1280B) ==="
+              disk-path (quotient file-bytes 1048576) total-pages)
+    (for-each
+      (lambda (e)
+        (let* ((nm (auto/plist-get e :name ""))
+               (ty (auto/plist-get e :type ""))
+               (ver (auto/plist-get e :version 0))
+               (pg (auto/plist-get e :page-count 0))
+               (blen (auto/plist-get e :byte-length 0)))
+          (set! used-pages (+ used-pages pg))
+          (if (or (>= pg 1000)
+                  (string-ci=? ty "ILOD")
+                  (string-ci=? ty "FILE")
+                  (string-ci=? ty "PAGE"))
+              (auto/log stage "  FEP7:>~A.~A.~D : ~D blocks (~D MiB, ~D bytes)"
+                        nm ty ver pg (quotient (* pg 1280) 1048576) blen))))
+      entries)
+    (let ((free-pages (max 0 (- total-pages used-pages))))
+      (auto/log stage "  FEPFS total=~D blocks, allocated=~D blocks (~D MiB), free=~D blocks (~D MiB)"
+                total-pages used-pages (quotient (* used-pages 1280) 1048576)
+                free-pages (quotient (* free-pages 1280) 1048576)))))
 
 ;;; ============================================================================
 ;;; Genera Site / Namespace / Local.boot Text Generators
@@ -759,6 +909,103 @@
        (loop (cdr rem) (cons (car rem) batch) (+ blen (string-length (car rem)) 4) idx))))
   (auto/eval-genera-lisp stage (string-append stage "-CLOSE") "(close *xl-f*)" 500000000 0))
 
+(define (auto/build-sys-translations-lines full-local? copy-tv-fonts?)
+  (let ((header (list
+                  ";;; -*- Mode: LISP; Syntax: Common-lisp; Package: USER -*-"
+                  "(fs:set-logical-pathname-host \"SYS\""
+                  "  :physical-host \"LOCAL\""
+                  "  :rules '((:iso9660 (\"SYS: **; *.*.*\" :iso9660-heuristicate)))"
+                  "  :translations '(")))
+    (if full-local?
+        (append header
+                (list "    (\"sys:**;*.*.*\" \"LOCAL:>sys>**>*.*.*\")))"))
+        (let ((dirs '("site" "xl1200-emu" "xl1200-patches" "standalone-site"
+                      "patch" "dna" "color" "image-substrate"
+                      "c" "cfg" "cts" "fortran" "lexer" "pascal" "syntax-editor"
+                      "bitmap-editor" "concordia" "graphic-editor" "postscript"
+                      "metering" "kee" "statice" "clim"))
+              (doc-subdirs '("clim" "cloe" "sgd" "zmacs" "installed-437"))
+              (rules '()))
+          (for-each
+            (lambda (d)
+              (set! rules
+                (append rules
+                        (list (format #f "    (\"sys:~A;*.*.*\" \"LOCAL:>sys>~A>*.*.*\")" d d)
+                              (format #f "    (\"sys:~A;**;*.*.*\" \"LOCAL:>sys>~A>**>*.*.*\")" d d)))))
+            dirs)
+          (for-each
+            (lambda (sd)
+              (set! rules
+                (append rules
+                        (list (format #f "    (\"sys:doc;~A;*.*.*\" \"LOCAL:>sys>doc>~A>*.*.*\")" sd sd)
+                              (format #f "    (\"sys:doc;~A;**;*.*.*\" \"LOCAL:>sys>doc>~A>**>*.*.*\")" sd sd)))))
+            doc-subdirs)
+          (set! rules
+            (append rules
+                    (list "    (\"sys:fonts;lgp1;*.*.*\" \"LOCAL:>sys>fonts>lgp1>*.*.*\")"
+                          "    (\"sys:fonts;lgp1;**;*.*.*\" \"LOCAL:>sys>fonts>lgp1>**>*.*.*\")")))
+          (if copy-tv-fonts?
+              (set! rules
+                (append rules
+                        (list "    (\"sys:fonts;tv;*.*.*\" \"LOCAL:>sys>fonts>tv>*.*.*\")"
+                              "    (\"sys:fonts;tv;**;*.*.*\" \"LOCAL:>sys>fonts>tv>**>*.*.*\")"))))
+          (append header
+                  rules
+                  (list "    (\"sys:**;*.*.*\" \"LOCAL|CDROM4:>SYS>**>*.*;*\")))"))))))
+
+(define (auto/install-translations stage full-local? copy-tv-fonts?)
+  (auto/eval-genera-lisp
+    stage (string-append stage "-DIRS")
+    "(progn (dolist (d '(\"LOCAL:>sys>\" \"LOCAL:>sys>site>\" \"LOCAL:>sys>xl1200-emu>\" \"LOCAL:>sys>xl1200-patches>\" \"LOCAL:>sys>xl1200-patches>examples>\" \"LOCAL:>sys>standalone-site>\" \"LOCAL:>sys>standalone-site>XL1200>\" \"LOCAL:>sys>dna>\" \"LOCAL:>sys>dna>patch>\" \"LOCAL:>sys>patch>\" \"LOCAL:>sys>doc>\" \"LOCAL:>sys>fonts>\" \"LOCAL:>sys>fonts>tv>\" \"LOCAL:>sys>fonts>lgp1>\" \"LOCAL:>graphics>\" \"LOCAL:>images>\" \"LOCAL:>joshua>\")) (scl:ignore-errors (fs:create-directories-recursively (fs:parse-pathname (concatenate 'string d \"dummy.text\"))))))"
+    2000000000 0)
+  ;; Copy CD-ROM site templates & standalone-site templates (normalizing ISO9660 '_' -> '-' in SYS:SITE;)
+  (auto/eval-genera-lisp
+    stage (string-append stage "-COPY-SITE")
+    "(progn (dolist (pair '((\"LOCAL|CDROM4:>SYS>SITE>*.*;*\" \"LOCAL:>sys>site>\" t) (\"LOCAL|CDROM4:>SYS>STANDALONE_SITE>XL1200>*.*;*\" \"LOCAL:>sys>standalone-site>XL1200>\" nil))) (dolist (e (cdr (fs:directory-list (first pair)))) (when (and (first e) (not (getf (cdr e) :directory))) (let* ((src (first e)) (raw-name (send src :name)) (dst-name (if (and (third pair) (stringp raw-name)) (substitute #\\- #\\_ raw-name) raw-name)) (dst (fs:merge-pathnames (fs:parse-pathname (second pair)) (make-pathname :name dst-name :type (send src :type) :version :newest)))) (unless (scl:ignore-errors (probe-file dst)) (zl:copyf src dst :create-directories t :if-exists :new-version)))))))"
+    4000000000 5)
+  ;; If SYS:FONTS;TV; is mapped locally without full base-sources restore, copy base TV fonts so they are not shadowed
+  (if (and copy-tv-fonts? (not full-local?))
+      (auto/eval-genera-lisp
+        stage (string-append stage "-COPY-FONTS")
+        "(progn (dolist (e (cdr (fs:directory-list \"LOCAL|CDROM4:>SYS>FONTS>TV>*.*;*\"))) (when (and (first e) (not (getf (cdr e) :directory))) (let* ((src (first e)) (raw-name (send src :name)) (dst-name (if (stringp raw-name) (substitute #\\- #\\_ raw-name) raw-name)) (dst (fs:merge-pathnames (fs:parse-pathname \"LOCAL:>sys>fonts>tv>\") (make-pathname :name dst-name :type (send src :type) :version :newest)))) (unless (scl:ignore-errors (probe-file dst)) (zl:copyf src dst :create-directories t :if-exists :new-version))))))"
+        6000000000 10))
+  (auto/write-lines-to-genera-file
+    (string-append stage "-sys-trans")
+    "LOCAL:>sys>site>sys.translations"
+    (auto/build-sys-translations-lines full-local? copy-tv-fonts?))
+  (auto/write-lines-to-genera-file
+    (string-append stage "-gfx-trans")
+    "LOCAL:>sys>site>graphics.translations"
+    '(";;; -*- Mode: LISP; Syntax: Common-lisp; Package: USER -*-"
+      "(fs:set-logical-pathname-host \"GRAPHICS\""
+      "  :physical-host \"LOCAL\""
+      "  :translations '((\"GRAPHICS:**;*.*.*\" \"LOCAL:>graphics>**>*.*.*\")))"))
+  (auto/write-lines-to-genera-file
+    (string-append stage "-img-trans")
+    "LOCAL:>sys>site>images.translations"
+    '(";;; -*- Mode: LISP; Syntax: Common-lisp; Package: USER -*-"
+      "(fs:set-logical-pathname-host \"IMAGES\""
+      "  :physical-host \"LOCAL\""
+      "  :translations '((\"IMAGES:**;*.*.*\" \"LOCAL:>images>**>*.*.*\")))"))
+  (auto/write-lines-to-genera-file
+    (string-append stage "-josh-trans")
+    "LOCAL:>sys>site>joshua.translations"
+    '(";;; -*- Mode: LISP; Syntax: Common-lisp; Package: USER -*-"
+      "(fs:set-logical-pathname-host \"JOSHUA\""
+      "  :physical-host \"LOCAL\""
+      "  :translations '((\"JOSHUA:**;*.*.*\" \"LOCAL:>joshua>**>*.*.*\")))"))
+  (auto/write-lines-to-genera-file
+    (string-append stage "-kee-trans")
+    "LOCAL:>sys>site>kee.translations"
+    '(";;; -*- Mode: LISP; Syntax: Common-lisp; Package: USER -*-"
+      "(fs:set-logical-pathname-host \"KEE\""
+      "  :physical-host \"LOCAL\""
+      "  :translations '((\"KEE:**;*.*.*\" \"LOCAL:>sys>kee>**>*.*.*\")))"))
+  (auto/eval-genera-lisp
+    stage (string-append stage "-LOAD-TRANS")
+    "(progn (dolist (f '(\"LOCAL:>sys>site>sys.translations\" \"LOCAL:>sys>site>graphics.translations\" \"LOCAL:>sys>site>images.translations\" \"LOCAL:>sys>site>joshua.translations\" \"LOCAL:>sys>site>kee.translations\")) (when (scl:ignore-errors (probe-file f)) (load f :verbose nil))) (when *xl-ser* (format *xl-ser* \"~%SYS_CHECK=~A~%\" (send (fs:parse-pathname \"SYS:SITE;XL1200-EMU.SYSTEM.1\") :translated-pathname)) (force-output *xl-ser*)))"
+    1000000000 0))
+
 ;;; ============================================================================
 ;;; Phase 1: Disk Restore (Blank FEPFS -> Bootable FEP7: + Genera-8-3.ilod.1)
 ;;; ============================================================================
@@ -766,11 +1013,12 @@
 (define (auto/phase-restore)
   (let* ((disk (auto/plist-get *cfg* :disk #f))
          (size-mb (auto/plist-get *cfg* :size-mb 512))
+         (paging-blks (auto/plist-get *cfg* :paging-blocks #f))
          (cdrom (auto/plist-get *cfg* :cdrom #f))
          (chaos (auto/strip-leading-zeros (auto/plist-get *cfg* :chaos "0401")))
          (force-new (auto/plist-get *cfg* :force-create #f)))
-    (auto/log "phase1" "=== Phase 1: Disk Restore -> ~A (~D MiB, CHAOS|~A) ==="
-              disk size-mb chaos)
+    (auto/log "phase1" "=== Phase 1: Disk Restore -> ~A (~D MiB, paging=~A, CHAOS|~A) ==="
+              disk size-mb (or paging-blks "default(100000)") chaos)
     (if (or force-new (not (file-exists? disk)))
         (begin
           (auto/log "phase1" "creating blank XL1200 Initial FEPFS disk (~D MiB)..." size-mb)
@@ -799,11 +1047,26 @@
     (auto/wait-fep-prompt "phase1-cdrom-fep" 20 10000000 300000000 500000 #f)
     (auto/dump-panel "phase1" "01_cdrom_fep_prompt")
 
-    ;; Run Disk Restore with :Standalone Site No so base world starts cleanly in Distribution
+    ;; Run Disk Restore with :Standalone Site No so base world starts cleanly in Distribution.
+    ;; Pace the command across short chunks because IFEP pauses to execute SCSI label reads
+    ;; on unit 7 when parsing ":Paging Space ", which can otherwise overflow the FEP SLB RX ring.
     (let* ((pre-scsi (emu/reg 'scsi-act))
-           (cmd (format #f "Disk Restore 7 \"CHAOS|~A\" :Source CART11: :Query No :Standalone Site No"
-                        chaos)))
-      (auto/send-line "phase1-restore" cmd)
+           (part1 (format #f "Disk Restore 7 \"CHAOS|~A\" :Source CART11:" chaos)))
+      (auto/check-alive "phase1-restore")
+      (auto/log "phase1-restore" "typing Disk Restore command (paging=~A)..."
+                (or paging-blks "default"))
+      (emu/type-line part1 :gap 120000)
+      (emu/wait-steps 5000000)
+      (if (and paging-blks (> paging-blks 0))
+          (begin
+            (emu/type-line " :Paging Space " :gap 120000)
+            (emu/wait-steps 8000000)
+            (emu/type-line (format #f "~D" paging-blks) :gap 120000)
+            (emu/wait-steps 3000000)))
+      (emu/type-line " :Query No :Standalone Site No" :gap 120000)
+      (emu/wait-steps 2000000)
+      (emu/key 'Return :gap 120000)
+      (auto/check-alive "phase1-restore")
       (auto/wait-scsi-vram-settle "phase1-restore" pre-scsi 500 15000000 20000000000 5000000))
 
     (auto/send-line "phase1-dir" "Show Directory FEP7:")
@@ -817,32 +1080,41 @@
     (auto/log "phase1" "Phase 1 (Disk Restore) PASSED.")))
 
 ;;; ============================================================================
-;;; Phase 2: LMFS + SYS: + 4-System Patch Tape + Optional DECnet + Base World
+;;; Phase 2: LMFS + SYS: + XL1200 Patch Tape + Optional Legacy DNA + Base World
 ;;; ============================================================================
 
 (define (auto/phase-lmfs-patches)
-  (let* ((disk (auto/plist-get *cfg* :disk #f))
+  (let* ((phase (auto/plist-get *cfg* :phase "all"))
+         (disk (auto/plist-get *cfg* :disk #f))
          (cdrom (auto/plist-get *cfg* :cdrom #f))
          (patches-disk (auto/plist-get *cfg* :patches-disk #f))
          (decnet-iso (auto/plist-get *cfg* :decnet-iso #f))
+         (layered-prods (auto/plist-get *cfg* :layered-products '()))
+         (legacy-dna? (and decnet-iso (null? layered-prods)))
+         (full-local? (or (auto/plist-get *cfg* :with-base-sources #f)
+                          (auto/member-ci? "base-sources" layered-prods)))
+         (copy-tv-fonts? (auto/member-ci? "concordia" layered-prods))
+         (xlib-patches (auto/plist-get *cfg* :xlib-patches #f))
+         (big-lmfs-patch (auto/plist-get *cfg* :big-lmfs-patch #f))
          (lmfs-blocks (auto/plist-get *cfg* :lmfs-blocks 64000))
          (y2k-prompt (auto/plist-get *cfg* :y2k-prompt #f))
-         (base-world (or (auto/plist-get *cfg* :world-name #f)
+         (base-world (if (or (string=? phase "lmfs-patches") (string=? phase "base"))
+                         (or (auto/plist-get *cfg* :world-name #f) "Inc-Base-Patched.ilod")
                          "Inc-Base-Patched.ilod")))
-    (auto/log "phase2" "=== Phase 2: LMFS (~D blocks) + Patch Tape + DNA(~A) -> ~A ==="
-              lmfs-blocks (if decnet-iso "enabled" "off") base-world)
+    (auto/log "phase2" "=== Phase 2: LMFS (~D blocks) + Patch Tape + LegacyDNA(~A) -> ~A ==="
+              lmfs-blocks (if legacy-dna? "enabled" "off") base-world)
     (if (not (file-exists? disk))
         (auto/fail "phase2" (format #f "target disk not found: ~A" disk)))
     (if (not (file-exists? patches-disk))
         (auto/fail "phase2" (format #f "patches FEP disk not found: ~A" patches-disk)))
-    (if (and decnet-iso (not (file-exists? decnet-iso)))
+    (if (and legacy-dna? (not (file-exists? decnet-iso)))
         (auto/fail "phase2" (format #f "DECnet ISO not found: ~A" decnet-iso)))
 
     (auto/setup-serial-backend "phase2")
     (emu/cmd (string-append "scsi attach 0 disk " disk " rw"))
     (emu/cmd (string-append "scsi attach 1 disk " patches-disk " ro"))
     (emu/cmd (string-append "scsi attach 4 cdrom " cdrom))
-    (if decnet-iso
+    (if legacy-dna?
         (emu/cmd (string-append "scsi attach 5 cdrom " decnet-iso)))
     (emu/power-reset #t)
 
@@ -866,23 +1138,26 @@
     (let ((lmfs-form (format #f
                              "(progn (with-open-file (f \"FEP7:>lmfs.file.1\" :direction :block) (send f :allocate ~D) (si:using-resource (a si:disk-array) (send f :block-out 0 1 a))) (lmfs::make-initial-hierarchy (lmfs::init-any-file-part \"FEP7:>lmfs.file.1\")) (send (fs:make-pathname :host net:*local-host* :directory :root) :create-directory))"
                              lmfs-blocks)))
-      (auto/eval-genera-lisp "phase2-lmfs" "LMFS" lmfs-form 5000000000 50))
+      (auto/eval-genera-lisp "phase2-lmfs" "LMFS" lmfs-form 10000000000 50))
     (auto/dump-panel "phase2" "04_post_lmfs")
 
-    ;; Create local SYS: directories, copy CD-ROM site templates, install writable SYS: translations
-    ;; Note: clear Distribution :site-directory rule (which otherwise redirects SYS:SITE; to DIS-SYS-HOST)
-    ;; while preserving :iso9660-heuristicate for CD-ROM fallback reads.
-    (let ((sys-form
-            "(progn (dolist (d '(\"LOCAL:>sys>\" \"LOCAL:>sys>site>\" \"LOCAL:>sys>xl1200-emu>\" \"LOCAL:>sys>xl1200-patches>\" \"LOCAL:>sys>xl1200-patches>examples>\" \"LOCAL:>sys>standalone-site>\" \"LOCAL:>sys>standalone-site>XL1200>\" \"LOCAL:>sys>dna>\" \"LOCAL:>sys>dna>patch>\" \"LOCAL:>sys>patch>\")) (ignore-errors (fs:create-directory d))) (dolist (pair '((\"LOCAL|CDROM4:>SYS>SITE>*.*;*\" \"LOCAL:>sys>site>\") (\"LOCAL|CDROM4:>SYS>STANDALONE_SITE>XL1200>*.*;*\" \"LOCAL:>sys>standalone-site>XL1200>\"))) (dolist (e (cdr (fs:directory-list (first pair)))) (when (and (first e) (not (getf (cdr e) :directory))) (let* ((src (first e)) (dst (fs:merge-pathnames (fs:parse-pathname (second pair)) (make-pathname :name (send src :name) :type (send src :type) :version :newest)))) (zl:copyf src dst :create-directories t :if-exists :new-version))))) (with-open-file (s \"LOCAL:>sys>site>sys.translations\" :direction :output :if-exists :new-version) (format s \";;; -*- Mode: LISP; Syntax: Common-lisp; Package: USER -*-~%(fs:set-logical-pathname-host ~S :physical-host ~S :rules '~S :translations '~S)~%\" \"SYS\" \"LOCAL\" '((:iso9660 (\"SYS: **; *.*.*\" :iso9660-heuristicate))) '((\"sys:site;*.*.*\" \"LOCAL:>sys>site>*.*.*\") (\"sys:site;**;*.*.*\" \"LOCAL:>sys>site>**>*.*.*\") (\"sys:xl1200-emu;*.*.*\" \"LOCAL:>sys>xl1200-emu>*.*.*\") (\"sys:xl1200-emu;**;*.*.*\" \"LOCAL:>sys>xl1200-emu>**>*.*.*\") (\"sys:xl1200-patches;*.*.*\" \"LOCAL:>sys>xl1200-patches>*.*.*\") (\"sys:xl1200-patches;**;*.*.*\" \"LOCAL:>sys>xl1200-patches>**>*.*.*\") (\"sys:standalone-site;**;*.*.*\" \"LOCAL:>sys>standalone-site>**>*.*.*\") (\"sys:dna;*.*.*\" \"LOCAL:>sys>dna>*.*.*\") (\"sys:dna;**;*.*.*\" \"LOCAL:>sys>dna>**>*.*.*\") (\"sys:patch;**;*.*.*\" \"LOCAL:>sys>patch>**>*.*.*\") (\"sys:**;*.*.*\" \"LOCAL|CDROM4:>SYS>**>*.*;*\")))) (load \"LOCAL:>sys>site>sys.translations\") (when *xl-ser* (format *xl-ser* \"~%SYS_CHECK=~A~%\" (send (fs:parse-pathname \"SYS:SITE;XL1200-EMU.SYSTEM.1\") :translated-pathname)) (force-output *xl-ser*)))"))
-      (auto/eval-genera-lisp "phase2-sys" "SYS" sys-form 4000000000 10))
+    ;; Configure writable SYS:/GRAPHICS:/IMAGES:/JOSHUA:/KEE: logical hosts & site templates
+    (auto/install-translations "phase2-sys" full-local? copy-tv-fonts?)
     (auto/dump-panel "phase2" "05_post_sys_translations")
 
-    ;; Restore & install 4-system patch tape (XL1200-EMU + XL1200-PATCHES) from FEP8:
-    (auto/eval-genera-lisp "phase2-patches" "PATCHES" "(load \"FEP8:>INSTPTCH.LISP\")" 2500000000 50)
+    ;; Restore & install XL1200 patch tape (XL1200-EMU + XL1200-PATCHES) from FEP8:
+    (auto/eval-genera-lisp "phase2-patches" "PATCHES" "(load \"FEP8:>INSTPTCH.LISP\")" 10000000000 50)
+    (if (or xlib-patches big-lmfs-patch)
+        (auto/eval-genera-lisp
+          "phase2-opt-patches" "OPTPATCHES"
+          (format #f "(xl1200-patches:install :emu nil :patches nil :xlib ~A :big-lmfs ~A)"
+                  (if xlib-patches "t" "nil")
+                  (if big-lmfs-patch "t" "nil"))
+          3000000000 5))
     (auto/dump-panel "phase2" "06_post_patches")
 
-    ;; Optional: Restore & load DECnet (DNA 434.0) from CDROM5:>DISTRIBUTION>8_3_DNA_DIST.TAPE
-    (if decnet-iso
+    ;; Legacy mode: if XL_DECNET_ISO is set and XL_LAYERED_PRODUCTS is empty, install DNA inline
+    (if legacy-dna?
         (begin
           (auto/log "phase2-dna" "restoring and loading DECnet (DNA) from CDROM5:...")
           (auto/eval-genera-lisp
@@ -911,7 +1186,7 @@
     (let ((pre (emu/reg 'scsi-act)))
       (auto/send-line "phase2-save-world"
                       (format #f "(si:disk-save \"FEP7:>~A\" t :query nil)" base-world))
-      (auto/wait-genera-cmd "phase2-save-world" pre 500 30000000 8000000000 2000000 #t))
+      (auto/wait-genera-cmd "phase2-save-world" pre 500 30000000 12000000000 2000000 #t))
     (auto/dump-panel "phase2" "07_post_base_world_save")
 
     ;; Clean LMFS flush & shutdown
@@ -919,6 +1194,336 @@
     (emu/cmd "scsi detach 0")
     (auto/verify-fepfs "phase2-verify" disk #t (string-upcase base-world))
     (auto/log "phase2" "Phase 2 (LMFS + Patch Tape + Base World) PASSED.")))
+
+;;; ============================================================================
+;;; Phase 2B: Multi-CD-ROM Layered Products Restore, Load System & Save World
+;;; ============================================================================
+
+(define (auto/install-layered-lisp-helpers stage)
+  ;; Write layered-product automation helpers cleanly via chunked file write and load them,
+  ;; avoiding huge single-line keyboard bursts.
+  (auto/write-lines-to-genera-file
+    (string-append stage "-file")
+    "LOCAL:>sys>xl1200-patches>xl-layered-helpers.lisp"
+    '(";;; -*- Mode: LISP; Syntax: Common-lisp; Package: USER; Base: 10 -*-"
+      "(defun xl1200-reset-cdrom (unit)"
+      "  (let ((h (scl:ignore-errors (fs:get-pathname-host (format nil \"LOCAL|CDROM~D\" unit) t))))"
+      "    (when h"
+      "      (dolist (ap (scl:ignore-errors (send h :access-paths)))"
+      "        (scl:ignore-errors (send ap :reset))))"
+      "    t))"
+      ""
+      "(defun xl1200-restore-tape (tape-path &optional (skip-3600-bin t))"
+      "  (let ((dis::*another-tape-needed-action* :prompt)"
+      "        (ap nil) (restored 0) (skipped 0) (skipbin 0)"
+      "        (ibins (make-hash-table :test #'equal)))"
+      "    (flet ((path-key (p)"
+      "             (string-upcase (format nil \"~A|~A|~A\" (send p :host) (send p :directory) (send p :name)))))"
+      "      (unwind-protect"
+      "          (progn"
+      "            (setq ap (dis::open-input-distribution-tape-access-path :disk (fs:parse-pathname tape-path)))"
+      "            (multiple-value-bind (dir sj skd) (dis::restore-directory-from-tape ap)"
+      "              (unless (listp dir) (error \"Invalid dist tape ~A\" tape-path))"
+      "              (let ((entries (if (and skd (listp (first skd)))"
+      "                                 (loop for (f s) in skd for pos from 1 collect (list f pos s))"
+      "                                 (loop for f in dir for pos from 1 collect (list f pos nil)))))"
+      "                (when skip-3600-bin"
+      "                  (dolist (e entries)"
+      "                    (let* ((p (scl:ignore-errors (fs:parse-pathname (first e))))"
+      "                           (ty (and p (send p :type))))"
+      "                      (when (and (stringp ty) (string-equal ty \"IBIN\"))"
+      "                        (setf (gethash (path-key p) ibins) t)))))"
+      "                (dis::establish-system-patch-file-pathnames sj)"
+      "                (loop with fn = 1 for (file pos sys) in entries do"
+      "                  (let* ((unk (and sys (null (sct:find-system-named sys nil t))))"
+      "                         (je (and sys (find sys sj :test #'string-equal :key #'first)))"
+      "                         (bs (if (and unk (first je))"
+      "                                 (list (sct:canonicalize-system-name (first je))"
+      "                                       (third je)"
+      "                                       (and (second je) (fs:parse-pathname (second je))))"
+      "                                 fs:*bootstrapping-system-definition*)))"
+      "                    (let ((fs:*bootstrapping-system-definition* bs))"
+      "                      (let* ((p (fs:parse-pathname file))"
+      "                             (ty (send p :type))"
+      "                             (is-dup-bin (and skip-3600-bin (stringp ty) (string-equal ty \"BIN\")"
+      "                                              (gethash (path-key p) ibins)))"
+      "                             (exists-p (and (not is-dup-bin)"
+      "                                            (not (null (cdr (first (fs:multiple-file-plists (list file))))))))"
+      "                             (rpath (if (or is-dup-bin exists-p) :nowhere p)))"
+      "                        (unless (= fn pos)"
+      "                          (loop repeat (- pos fn) do (dis::restore-file-from-tape ap :nowhere))"
+      "                          (setq fn pos))"
+      "                        (cond (is-dup-bin (incf skipbin))"
+      "                              (exists-p (incf skipped))"
+      "                              (t (incf restored)"
+      "                                 (scl:condition-case () (fs:create-directories-recursively rpath) (error nil))))"
+      "                        (dis::restore-file-from-tape ap rpath)"
+      "                        (incf fn))))))))"
+      "        (when ap (dis::tape-access-path-close ap))))"
+      "    (when (and (boundp '*xl-ser*) *xl-ser*)"
+      "      (format *xl-ser* \"~%TAPE_DONE=~A RESTORED=~D SKIPPED=~D SKIPBIN=~D~%\" tape-path restored skipped skipbin)"
+      "      (force-output *xl-ser*))"
+      "    (values restored skipped skipbin)))"
+      ""
+      "(defun xl1200-load-sys (name &key site-file (load-patches t))"
+      "  (let ((sys:inhibit-fdefine-warnings :just-warn))"
+      "    (when (and site-file (scl:ignore-errors (probe-file site-file)))"
+      "      (load site-file :verbose nil))"
+      "    (sct:load-system name :query :no-confirm :no-warn :just-warn :load-patches load-patches)"
+      "    (multiple-value-bind (maj min) (sct:get-system-version name)"
+      "      (when (and (boundp '*xl-ser*) *xl-ser*)"
+      "        (format *xl-ser* \"~%SYS_LOADED=~A VERSION=~A.~A~%\" name (or maj 0) (or min 0))"
+      "        (force-output *xl-ser*))"
+      "      (values maj min))))"))
+  (auto/eval-genera-lisp
+    stage "HELP-LOAD"
+    "(load \"LOCAL:>sys>xl1200-patches>xl-layered-helpers.lisp\" :verbose nil)"
+    1000000000 0))
+
+(define (auto/swap-cdrom5 stage iso-path)
+  (if (or (not iso-path) (not (file-exists? iso-path)))
+      (auto/fail stage (format #f "required CD-ROM image not found: ~A" iso-path)))
+  (auto/log stage "attaching SCSI ID 5 (CDROM5:) -> ~A" iso-path)
+  ;; Attach directly over ID 5 (triggering SCSI Unit Attention ASC=0x28 if previously mounted)
+  ;; and also explicitly reset Genera's ISO9660 volume descriptor cache on LOCAL|CDROM5:.
+  (emu/cmd (string-append "scsi attach 5 cdrom " iso-path))
+  (auto/eval-genera-lisp stage "SWAP-CD5" "(xl1200-reset-cdrom 5)" 500000000 0))
+
+(define (auto/restore-tape stage tag tape-path skip-3600-bin max-steps)
+  (auto/log stage "restoring distribution tape ~A (skip-3600-bin=~A)..." tape-path skip-3600-bin)
+  (auto/eval-genera-lisp
+    stage tag
+    (format #f "(xl1200-restore-tape \"~A\" ~A)"
+            (auto/lisp-escape tape-path)
+            (if skip-3600-bin "t" "nil"))
+    max-steps 5))
+
+(define* (auto/load-layered-sys stage tag sys-name (site-file #f) (load-patches #t) (max-steps 15000000000))
+  (auto/log stage "loading Genera system ~A (site-file=~A, load-patches=~A)..."
+            sys-name (or site-file "auto") load-patches)
+  (auto/eval-genera-lisp
+    stage tag
+    (format #f "(xl1200-load-sys \"~A\" :site-file ~A :load-patches ~A)"
+            (auto/lisp-escape sys-name)
+            (if site-file (format #f "\"~A\"" (auto/lisp-escape site-file)) "nil")
+            (if load-patches "t" "nil"))
+    max-steps 0))
+
+(define (auto/phase-layered)
+  (let* ((disk          (auto/plist-get *cfg* :disk #f))
+         (cdrom         (auto/plist-get *cfg* :cdrom #f))
+         (layered-iso   (auto/plist-get *cfg* :layered-iso #f))
+         (statice-iso   (auto/plist-get *cfg* :statice-iso #f))
+         (clim-iso      (auto/plist-get *cfg* :clim-iso #f))
+         (products      (auto/plist-get *cfg* :layered-products '()))
+         (load-layered? (auto/plist-get *cfg* :load-layered #t))
+         (skip-bin?     (auto/plist-get *cfg* :skip-3600-bin #t))
+         (full-local?   (or (auto/plist-get *cfg* :with-base-sources #f)
+                            (auto/member-ci? "base-sources" products)))
+         (copy-fonts?   (auto/member-ci? "concordia" products))
+         (out-world     (auto/plist-get *cfg* :layered-world "Inc-Complete.ilod"))
+         (want?         (lambda (name) (auto/member-ci? name products)))
+         (want-fpc?     (or (want? "fpc") (want? "c") (want? "fortran") (want? "pascal")))
+         (want-995863?  (or (want? "concordia") (want? "dna") (want? "joshua") (want? "kee"))))
+    (auto/log "phase2b" "=== Phase 2B: Layered Products (~S, load=~A) -> ~A ==="
+              products load-layered? out-world)
+    (if (null? products)
+        (begin
+          (auto/log "phase2b" "no layered products requested; skipping Phase 2B.")
+          #t)
+        (begin
+          (if (not (file-exists? disk))
+              (auto/fail "phase2b" (format #f "target disk not found: ~A" disk)))
+          (if (not (file-exists? cdrom))
+              (auto/fail "phase2b" (format #f "Genera 8.3 master CD-ROM not found: ~A" cdrom)))
+          (if (and want-995863? (or (not layered-iso) (not (file-exists? layered-iso))))
+              (auto/fail "phase2b" (format #f "Layered Products CD-ROM (995863) required for concordia/dna/joshua/kee (set XL_LAYERED_ISO; got ~A)" layered-iso)))
+          (if (and (want? "statice") (or (not statice-iso) (not (file-exists? statice-iso))))
+              (auto/fail "phase2b" (format #f "Statice CD-ROM (995865) required for statice (set XL_STATICE_ISO; got ~A)" statice-iso)))
+          (if (and (want? "clim") (or (not clim-iso) (not (file-exists? clim-iso))))
+              (auto/fail "phase2b" (format #f "CLIM 2.1 CD-ROM (995884) required for clim (set XL_CLIM_ISO; got ~A)" clim-iso)))
+
+          (auto/setup-serial-backend "phase2b")
+          (catch #t (lambda () (emu/cmd "scsi detach 1")) (lambda _ #f))
+          (catch #t (lambda () (emu/cmd "scsi detach 5")) (lambda _ #f))
+          (emu/cmd (string-append "scsi attach 0 disk " disk " rw"))
+          (emu/cmd (string-append "scsi attach 4 cdrom " cdrom))
+          (emu/power-reset #t)
+
+          ;; Boot existing patched base world via FEP7:>Boot.boot (y2k-fix active -> real-year RTC, zero prompt!)
+          (auto/boot-fep-into-genera "phase2b" 'boot)
+          (auto/send-line "phase2b-login" "Login Lisp-Machine")
+          (auto/wait-genera-cmd "phase2b-login" (emu/reg 'scsi-act) 0 8000000 500000000 2000000 #t)
+          (auto/init-genera-serial "phase2b-serial")
+
+          ;; Ensure all logical host translations (SYS, GRAPHICS, IMAGES, JOSHUA, KEE) are installed & loaded
+          (auto/install-translations "phase2b-trans" full-local? copy-fonts?)
+          (auto/install-layered-lisp-helpers "phase2b-helpers")
+
+          ;; ------------------------------------------------------------------
+          ;; CD-ROM 1 (995854 on SCSI ID 4 -> LOCAL|CDROM4:)
+          ;; ------------------------------------------------------------------
+          (if (want? "base-sources")
+              (begin
+                (auto/restore-tape "phase2b-src1" "RESTORE-SRC1"
+                                   "LOCAL|CDROM4:>DISTRIBUTION>8_3_SOURCE_DIST_1.TAPE"
+                                   skip-bin? 60000000000)
+                (auto/restore-tape "phase2b-src2" "RESTORE-SRC2"
+                                   "LOCAL|CDROM4:>DISTRIBUTION>8_3_SOURCE_DIST_2.TAPE"
+                                   skip-bin? 60000000000)
+                (auto/dump-panel "phase2b" "07a_post_base_sources")))
+
+          (if (want? "color")
+              (begin
+                (auto/restore-tape "phase2b-color-rest" "RESTORE-COLOR"
+                                   "LOCAL|CDROM4:>DISTRIBUTION>8_3_COLOR_DIST.TAPE"
+                                   skip-bin? 30000000000)
+                (if load-layered?
+                    (begin
+                      (auto/load-layered-sys "phase2b-imgsub" "LOAD-IMGSUB" "Image-Substrate" "SYS:SITE;IMAGE-SUBSTRATE.SYSTEM" #t)
+                      (auto/load-layered-sys "phase2b-color"  "LOAD-COLOR"  "Color" "SYS:SITE;COLOR.SYSTEM" #t)
+                      (auto/load-layered-sys "phase2b-ft"     "LOAD-FT"     "Framethrower" "SYS:SITE;FRAMETHROWER.SYSTEM" #t)
+                      (auto/load-layered-sys "phase2b-coled"  "LOAD-COLED"  "Color-Editor" "SYS:SITE;COLOR-EDITOR.SYSTEM" #t)
+                      (auto/load-layered-sys "phase2b-imgs"   "LOAD-IMAGES" "Images" "SYS:SITE;IMAGES.SYSTEM" #t)
+                      (auto/load-layered-sys "phase2b-cdemo"  "LOAD-CDEMO"  "Color-Demo" "SYS:SITE;COLOR-DEMO.SYSTEM" #t)))
+                (auto/dump-panel "phase2b" "07b_post_color")))
+
+          (if want-fpc?
+              (begin
+                (auto/restore-tape "phase2b-fpc-rest" "RESTORE-FPC"
+                                   "LOCAL|CDROM4:>DISTRIBUTION>8_3_FPC_DIST.TAPE"
+                                   skip-bin? 25000000000)
+                (if load-layered?
+                    (begin
+                      (if (or (want? "fpc") (want? "c"))
+                          (auto/load-layered-sys "phase2b-c" "LOAD-C" "C" "SYS:SITE;C.SYSTEM" #t))
+                      (if (or (want? "fpc") (want? "fortran"))
+                          (auto/load-layered-sys "phase2b-fortran" "LOAD-FORTRAN" "Fortran" "SYS:SITE;FORTRAN.SYSTEM" #t))
+                      (if (or (want? "fpc") (want? "pascal"))
+                          (auto/load-layered-sys "phase2b-pascal" "LOAD-PASCAL" "Pascal" "SYS:SITE;PASCAL.SYSTEM" #t))))
+                (auto/dump-panel "phase2b" "07c_post_fpc")))
+
+          ;; ------------------------------------------------------------------
+          ;; CD-ROM 2 (995863 Layered Products on SCSI ID 5 -> LOCAL|CDROM5:)
+          ;; ------------------------------------------------------------------
+          (if want-995863?
+              (begin
+                (auto/swap-cdrom5 "phase2b-cd-995863" layered-iso)
+
+                (if (want? "concordia")
+                    (begin
+                      (auto/restore-tape "phase2b-conc-rest" "RESTORE-CONCORDIA"
+                                         "LOCAL|CDROM5:>DISTRIBUTION>8_3_CONCORDIA_DIST.TAPE"
+                                         skip-bin? 20000000000)
+                      (if load-layered?
+                          (begin
+                            (auto/load-layered-sys "phase2b-gred" "LOAD-GRED" "Graphic-Editor" "SYS:SITE;GRAPHIC-EDITOR.SYSTEM" #t)
+                            (auto/load-layered-sys "phase2b-bmed" "LOAD-BMED" "Bitmap-Editor" "SYS:SITE;BITMAP-EDITOR.SYSTEM" #t)
+                            (auto/load-layered-sys "phase2b-ps"   "LOAD-PS"   "Postscript" "SYS:SITE;POSTSCRIPT.SYSTEM" #t)
+                            (auto/load-layered-sys "phase2b-conc" "LOAD-CONC" "Concordia" "SYS:SITE;CONCORDIA.SYSTEM" #t)))
+                      (auto/dump-panel "phase2b" "07d_post_concordia")))
+
+                (if (want? "dna")
+                    (begin
+                      (auto/restore-tape "phase2b-dna-rest" "RESTORE-DNA"
+                                         "LOCAL|CDROM5:>DISTRIBUTION>8_3_DNA_DIST.TAPE"
+                                         skip-bin? 10000000000)
+                      (if load-layered?
+                          (auto/load-layered-sys "phase2b-dna" "LOAD-DNA" "DNA" "SYS:SITE;DNA.SYSTEM" #t))
+                      (auto/dump-panel "phase2b" "07e_post_dna")))
+
+                (if (want? "joshua")
+                    (begin
+                      (auto/restore-tape "phase2b-josh-rest" "RESTORE-JOSHUA"
+                                         "LOCAL|CDROM5:>DISTRIBUTION>8_3_JOSHUA_DIST.TAPE"
+                                         skip-bin? 20000000000)
+                      (if load-layered?
+                          (begin
+                            (auto/load-layered-sys "phase2b-meter"  "LOAD-METERING" "Metering" "SYS:SITE;METERING.SYSTEM" #t)
+                            (auto/load-layered-sys "phase2b-joshua" "LOAD-JOSHUA"   "Joshua" "SYS:SITE;JOSHUA.SYSTEM" #t)
+                            (auto/load-layered-sys "phase2b-jerich" "LOAD-JERICHO"  "Jericho" "SYS:SITE;JERICHO.SYSTEM" #t)
+                            (auto/load-layered-sys "phase2b-jmeter" "LOAD-JMETER"   "Joshua-Metering" "SYS:SITE;JOSHUA-METERING.SYSTEM" #t)))
+                      (auto/dump-panel "phase2b" "07f_post_joshua")))
+
+                (if (want? "kee")
+                    (begin
+                      (auto/restore-tape "phase2b-kee-rest" "RESTORE-KEE"
+                                         "LOCAL|CDROM5:>DISTRIBUTION>8_3_KEE_DIST.TAPE"
+                                         skip-bin? 25000000000)
+                      (if load-layered?
+                          (begin
+                            (auto/load-layered-sys "phase2b-kee"   "LOAD-KEE"    "KEE" "SYS:SITE;KEE.SYSTEM" #t)
+                            (auto/load-layered-sys "phase2b-keerc" "LOAD-KEERC"  "KEE-Rule-Compiler" "SYS:SITE;KEE-RULE-COMPILER.SYSTEM" #t)))
+                      (auto/dump-panel "phase2b" "07g_post_kee")))))
+
+          ;; ------------------------------------------------------------------
+          ;; CD-ROM 3 (995865 Statice on SCSI ID 5 -> LOCAL|CDROM5:)
+          ;; ------------------------------------------------------------------
+          (if (want? "statice")
+              (begin
+                (auto/swap-cdrom5 "phase2b-cd-995865" statice-iso)
+                (auto/restore-tape "phase2b-stat-rest" "RESTORE-STATICE"
+                                   "LOCAL|CDROM5:>DISTRIBUTION>8_3_STATICE_DIST.TAPE"
+                                   skip-bin? 20000000000)
+                (if load-layered?
+                    (begin
+                      ;; CLOS-based Statice (standard for Genera 8.3); Flavors-Statice* stays on LMFS only
+                      (auto/load-layered-sys "phase2b-statrt" "LOAD-STATICE-RT" "Statice-Runtime" "SYS:SITE;STATICE-RUNTIME.SYSTEM" #t)
+                      (auto/load-layered-sys "phase2b-stat"   "LOAD-STATICE"    "Statice" "SYS:SITE;STATICE.SYSTEM" #t)
+                      (auto/load-layered-sys "phase2b-statbr" "LOAD-STATICE-BR" "Statice-Browser" "SYS:SITE;STATICE-BROWSER.SYSTEM" #t)
+                      (auto/load-layered-sys "phase2b-dbfs"   "LOAD-DBFS"       "DBFS-Utilities" "SYS:SITE;DBFS-UTILITIES.SYSTEM" #t)))
+                (auto/dump-panel "phase2b" "07h_post_statice")))
+
+          ;; ------------------------------------------------------------------
+          ;; CD-ROM 4 (995884 CLIM 2.1 on SCSI ID 5 -> LOCAL|CDROM5:)
+          ;; ------------------------------------------------------------------
+          (if (want? "clim")
+              (begin
+                (auto/swap-cdrom5 "phase2b-cd-995884" clim-iso)
+                (auto/restore-tape "phase2b-clim-rest" "RESTORE-CLIM21"
+                                   "LOCAL|CDROM5:>DISTRIBUTION>CLIM_2_1_IVORY_DIST.TAPE"
+                                   skip-bin? 20000000000)
+                (if load-layered?
+                    (begin
+                      ;; SYS:SITE;CLIM.SYSTEM registers :clim, :genera-clim, :clx-clim, :postscript-clim, :clim-demo (REL-2)
+                      (auto/load-layered-sys "phase2b-clim"     "LOAD-CLIM"      "CLIM" "SYS:SITE;CLIM.SYSTEM" #t)
+                      (auto/load-layered-sys "phase2b-gclim"    "LOAD-GCLIM"     "Genera-CLIM" #f #t)
+                      (auto/load-layered-sys "phase2b-clxclim"  "LOAD-CLXCLIM"   "CLX-CLIM" #f #t)
+                      (auto/load-layered-sys "phase2b-psclim"   "LOAD-PSCLIM"    "PostScript-CLIM" #f #t)
+                      (auto/load-layered-sys "phase2b-cdemo21"  "LOAD-CLIMDEMO"  "CLIM-Demo" #f #t)
+                      (auto/load-layered-sys "phase2b-climdoc"  "LOAD-CLIMDOC"   "CLIM-Doc" "SYS:SITE;CLIM-DOC.SYSTEM" #t)))
+                (auto/dump-panel "phase2b" "07i_post_clim21")))
+
+          ;; ------------------------------------------------------------------
+          ;; Optional Genera 8.3 Non-Loaded Utilities (Hacks, Conversion-Tools)
+          ;; ------------------------------------------------------------------
+          (if (and load-layered? (want? "hacks"))
+              (auto/load-layered-sys "phase2b-hacks" "LOAD-HACKS" "Hacks" "SYS:SITE;HACKS.SYSTEM" #f))
+          (if (and load-layered? (want? "conversion-tools"))
+              (auto/load-layered-sys "phase2b-conv" "LOAD-CONV" "Conversion-Tools" "SYS:SITE;CONVERSION-TOOLS.SYSTEM" #f))
+
+          ;; Detach CD-ROMs before saving world so world is clean & standalone
+          (catch #t (lambda () (emu/cmd "scsi detach 5")) (lambda _ #f))
+          (catch #t (lambda () (emu/cmd "scsi detach 4")) (lambda _ #f))
+
+          ;; Update Boot.boot to boot the complete layered world by default
+          (auto/write-lines-to-genera-file "phase2b-boot-script" "FEP7:>Boot.boot"
+                                           (list (string-append "Load World FEP7:>" out-world)
+                                                 "Start"))
+          (auto/close-genera-serial "phase2b-pre-save")
+
+          ;; Save incremental world with all layered products loaded
+          (let ((pre (emu/reg 'scsi-act)))
+            (auto/send-line "phase2b-save-world"
+                            (format #f "(si:disk-save \"FEP7:>~A\" t :query nil)" out-world))
+            (auto/wait-genera-cmd "phase2b-save-world" pre 500 30000000 25000000000 2000000 #t))
+          (auto/dump-panel "phase2b" "07j_post_complete_world_save")
+
+          (auto/clean-shutdown-genera "phase2b")
+          (emu/cmd "scsi detach 0")
+          (auto/verify-fepfs "phase2b-verify" disk #t (string-upcase out-world))
+          (auto/log-fepfs-summary "phase2b-summary" disk)
+          (auto/log "phase2b" "Phase 2B (Layered Products -> ~A) PASSED." out-world)))))
 
 ;;; ============================================================================
 ;;; Phase 3: Standalone Site Personalization + Host/Peer IP/Chaos/DNA + Save
@@ -945,8 +1550,8 @@
     (emu/cmd (string-append "scsi attach 0 disk " disk " rw"))
     (emu/power-reset #t)
 
-    ;; Boot existing patched base world (y2k-fix already active -> zero date prompt!)
-    (auto/boot-fep-into-genera "phase3-prep" #f)
+    ;; Boot existing patched/complete world via FEP7:>Boot.boot (y2k-fix already active -> zero date prompt!)
+    (auto/boot-fep-into-genera "phase3-prep" 'boot)
     (auto/send-line "phase3-login" "Login Lisp-Machine")
     (auto/wait-genera-cmd "phase3-login" (emu/reg 'scsi-act) 0 8000000 500000000 2000000 #t)
     (auto/init-genera-serial "phase3-serial")
@@ -994,17 +1599,17 @@
     ;; Cold reboot INTO the configured Standalone site!
     (auto/log "phase3" "cold-booting into Standalone site as ~A..." host)
     (emu/power-reset #t)
-    (auto/boot-fep-into-genera "phase3-site" #f)
+    (auto/boot-fep-into-genera "phase3-site" 'boot)
     (auto/dump-panel "phase3" (string-append "08_site_boot_" host))
 
     (auto/send-line "phase3-site-login" "Login Lisp-Machine")
     (auto/wait-genera-cmd "phase3-site-login" (emu/reg 'scsi-act) 0 8000000 500000000 2000000 #t)
     (auto/init-genera-serial "phase3-site-serial")
 
-    ;; Reload sys.translations & stream live host/site/protocol summary to Ch.B
+    ;; Reload logical host translations & stream live host/site/protocol summary to Ch.B
     (auto/eval-genera-lisp
       "phase3-net-check" "NETCHECK"
-      "(progn (load \"LOCAL:>sys>site>sys.translations\" :verbose nil) (let ((h (send net:*local-host* :name)) (s (send net:*local-site* :name))) (format t \"~&HOST=~A SITE=~A~%\" h s) (when *xl-ser* (format *xl-ser* \"~%HOST=~A SITE=~A~%\" h s) (let ((*standard-output* *xl-ser*)) (when neti:*interfaces* (send (first neti:*interfaces*) :describe-protocols))) (force-output *xl-ser*))))"
+      "(progn (dolist (f '(\"LOCAL:>sys>site>sys.translations\" \"LOCAL:>sys>site>graphics.translations\" \"LOCAL:>sys>site>images.translations\" \"LOCAL:>sys>site>joshua.translations\" \"LOCAL:>sys>site>kee.translations\")) (when (scl:ignore-errors (probe-file f)) (load f :verbose nil))) (let ((h (send net:*local-host* :name)) (s (send net:*local-site* :name))) (format t \"~&HOST=~A SITE=~A~%\" h s) (when *xl-ser* (format *xl-ser* \"~%HOST=~A SITE=~A~%\" h s) (let ((*standard-output* *xl-ser*)) (when neti:*interfaces* (send (first neti:*interfaces*) :describe-protocols))) (force-output *xl-ser*))))"
       1000000000 0)
     (auto/dump-panel "phase3" (string-append "08b_net_protocols_" host))
 
@@ -1017,7 +1622,7 @@
     (let ((pre (emu/reg 'scsi-act)))
       (auto/send-line "phase3-save-node-world"
                       (format #f "(si:disk-save \"FEP7:>~A\" t :query nil)" node-world))
-      (auto/wait-genera-cmd "phase3-save-node-world" pre 500 30000000 8000000000 2000000 #t))
+      (auto/wait-genera-cmd "phase3-save-node-world" pre 500 30000000 25000000000 2000000 #t))
 
     (auto/clean-shutdown-genera "phase3-site")
     (emu/cmd "scsi detach 0")
@@ -1055,8 +1660,8 @@
     (auto/init-genera-serial "phase4-serial")
     (auto/eval-genera-lisp
       "phase4-check" "VERIFY"
-      "(progn (let ((h (send net:*local-host* :name)) (s (send net:*local-site* :name))) (format t \"~&VERIFIED HOST=~A SITE=~A~%\" h s) (when *xl-ser* (format *xl-ser* \"~%VERIFIED HOST=~A SITE=~A~%\" h s) (let ((*standard-output* *xl-ser*)) (when neti:*interfaces* (send (first neti:*interfaces*) :describe-protocols))) (force-output *xl-ser*))))"
-      1000000000 0)
+      "(progn (let ((h (send net:*local-host* :name)) (s (send net:*local-site* :name)) (lmfs-stat (or (scl:ignore-errors (lmfs::free-record-status-string)) \"unknown\"))) (format t \"~&VERIFIED HOST=~A SITE=~A LMFS=~A~%\" h s lmfs-stat) (when *xl-ser* (format *xl-ser* \"~%VERIFIED HOST=~A SITE=~A~%XL_LMFS_STATUS=~A~%\" h s lmfs-stat) (let ((*standard-output* *xl-ser*)) (when neti:*interfaces* (send (first neti:*interfaces*) :describe-protocols))) (format *xl-ser* \"~%XL_SYSTEMS_BEGIN~%\") (dolist (sn '(\"System\" \"XL1200-Emu\" \"XL1200-Patches\" \"Image-Substrate\" \"Color\" \"Framethrower\" \"Color-Editor\" \"Images\" \"Color-Demo\" \"C\" \"Fortran\" \"Pascal\" \"Concordia\" \"Graphic-Editor\" \"Bitmap-Editor\" \"Postscript\" \"DNA\" \"Metering\" \"Joshua\" \"Jericho\" \"Joshua-Metering\" \"KEE\" \"KEE-Rule-Compiler\" \"Statice-Runtime\" \"Statice\" \"Statice-Browser\" \"DBFS-Utilities\" \"CLIM\" \"Genera-CLIM\" \"CLX-CLIM\" \"PostScript-CLIM\" \"CLIM-Demo\" \"CLIM-Doc\" \"Hacks\" \"Conversion-Tools\")) (multiple-value-bind (maj min) (scl:ignore-errors (sct:get-system-version sn)) (when maj (format *xl-ser* \"XL_SYS:~A:~A.~A~%\" sn maj (or min 0))))) (format *xl-ser* \"XL_SYSTEMS_END~%\") (force-output *xl-ser*))))"
+      1500000000 0)
     (auto/send-line "phase4-emu-status" "Show Emulator Status")
     (auto/wait-genera-cmd "phase4-emu-status" (emu/reg 'scsi-act) 0 10000000 500000000 2000000 #t)
     (auto/dump-panel "phase4" (string-append "09b_verify_status_" host))
@@ -1064,6 +1669,7 @@
     (auto/close-genera-serial "phase4-close")
     (auto/clean-shutdown-genera "phase4")
     (emu/cmd "scsi detach 0")
+    (auto/log-fepfs-summary "phase4-summary" disk)
     (auto/log "phase4" "Phase 4 (Standalone Cold-Boot Verify ~A) PASSED." host)))
 
 ;;; ============================================================================
@@ -1071,9 +1677,14 @@
 ;;; ============================================================================
 
 (define (auto/run)
-  (let ((phase (auto/plist-get *cfg* :phase "all")))
-    (auto/log "main" "starting genera-autoinstall (phase=~A, disk=~A, host=~A)"
-              phase (auto/plist-get *cfg* :disk "") (auto/plist-get *cfg* :host ""))
+  (let ((phase (auto/plist-get *cfg* :phase "all"))
+        (layered-prods (auto/plist-get *cfg* :layered-products '())))
+    (auto/log "main" "starting genera-autoinstall (phase=~A, disk=~A, size=~DMiB, lmfs=~D, host=~A, layered=~S)"
+              phase (auto/plist-get *cfg* :disk "")
+              (auto/plist-get *cfg* :size-mb 512)
+              (auto/plist-get *cfg* :lmfs-blocks 64000)
+              (auto/plist-get *cfg* :host "")
+              layered-prods)
     (cond
       ((string=? phase "restore")
        (auto/phase-restore))
@@ -1082,14 +1693,24 @@
       ((string=? phase "base")
        (auto/phase-restore)
        (auto/phase-lmfs-patches))
+      ((string=? phase "layered")
+       (auto/phase-layered))
       ((string=? phase "personalize")
        (auto/phase-personalize)
        (auto/phase-verify))
       ((string=? phase "verify")
        (auto/phase-verify))
+      ((string=? phase "complete")
+       (auto/phase-restore)
+       (auto/phase-lmfs-patches)
+       (auto/phase-layered)
+       (auto/phase-personalize)
+       (auto/phase-verify))
       ((string=? phase "all")
        (auto/phase-restore)
        (auto/phase-lmfs-patches)
+       (if (pair? layered-prods)
+           (auto/phase-layered))
        (auto/phase-personalize)
        (auto/phase-verify))
       (else

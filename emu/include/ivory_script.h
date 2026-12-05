@@ -84,9 +84,17 @@ typedef struct EmuMachineConfig {
     bool                 vme_univision;     /* Attach Univision UDC-3400 VME color card */
     uint32_t             univision_width;   /* Univision raster width (default 1280)    */
     uint32_t             univision_height;  /* Univision raster height (default 1024)   */
-    bool                 vme_ivpv;          /* Attach IVPV paravirtual idle-yield card  */
+    bool                 vme_ivpv;          /* Attach IVPV paravirtual card             */
     bool                 audio_enabled;     /* Console beeper audio enabled (default #t) */
     uint32_t             audio_volume;      /* Host console audio volume 0..100 (def 60) */
+    bool                 vme_framethrower;  /* Attach Symbolics FrameThrower color card */
+    uint32_t             color_base_addr;   /* 0xFFFFFFFFU = board default, else VME A32 */
+    bool                 color_primary;     /* FrameThrower CCU primary console mode    */
+    bool                 color_headless;    /* Attach color board without auto SDL win  */
+    bool                 vme_ivfb;          /* Attach decoupled IVFB linear color card  */
+    uint32_t             ivfb_heads;        /* IVFB head count 1..4 (default 1)         */
+    char                 pv_host_dir[512];  /* IVPV HOST: virtual filesystem root dir   */
+    char                 pv_rpc_socket[256]; /* IVPV External RPC Sidecar proxy socket  */
 } EmuMachineConfig;
 
 typedef struct EmuScriptAction {

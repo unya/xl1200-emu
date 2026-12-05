@@ -13,5 +13,10 @@
      :distribute-binaries t)
   (:serial
     "pkgdcl"
+    "pv-defs"
+    "pv-wired"
     "ivpv"
+    "pv-rpc"
+    "pv-host-fs"
+    "ivfb"
     "commands"))
