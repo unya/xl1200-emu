@@ -52,18 +52,19 @@ Peripherals are addressed via `DTP-PHYSICAL-ADDRESS`; Zone 31 (`0xF8000000`–`0
 
 ### 1. C11 Emulator Architecture (`docs/emulator/`)
 - **[Emulator Overview (`docs/emulator/README.md`)](emulator/README.md)**: High-level architecture, build/test matrix, and component map for `emu/`.
-- **[CPU Core, ABI v4 & Acceleration (`docs/emulator/core-and-acceleration.md`)](emulator/core-and-acceleration.md)**: `libivory_core` hot-reload ABI v4, `IvoryDcache`, 3-tier `portable` / `avx512_c` / `avx512` (Zen 4 ASM) execution engine, and lockstep benchmarks.
+- **[CPU Core, ABI v5 & Acceleration (`docs/emulator/core-and-acceleration.md`)](emulator/core-and-acceleration.md)**: `libivory_core` hot-reload ABI v5, `IvoryDcache`, 3-tier `portable` / `avx512_c` / `avx512` (Zen 4 ASM) execution engine, and lockstep benchmarks.
 - **[Merlin-II Peripherals & Host Backends (`docs/emulator/peripherals-and-backends.md`)](emulator/peripherals-and-backends.md)**: WD33C93A SCSI & sparse overlays, `ivory-fep-convert`, Intel 82586 + `libslirp`/TAP, SCN68562 DUSCC + 8237A DMAC + `serial_host`, MK48T02 NVRAM, and monochrome console hardware.
 - **[GUI Workbench, `s7` Scripting & Debug IPC (`docs/emulator/gui-scripting-and-debug.md`)](emulator/gui-scripting-and-debug.md)**: 2-thread SDL3 shell, `microui` top menu bar & floating workbenches, `s7` Scheme `(define-machine ...)` / `(define-action ...)` / `call/cc` scheduler, snapshots/COW checkpoints, and `debug_ctl` IPC.
 
 ### 2. Ivory & Merlin-II Hardware Reference (`docs/hardware-reference/`)
-- **[Hardware Reference Index (`docs/hardware-reference/README.md`)](hardware-reference/README.md)**: Complete 6-volume hardware specification derived from Symbolics manuals and Genera sources.
+- **[Hardware Reference Index (`docs/hardware-reference/README.md`)](hardware-reference/README.md)**: Complete 7-volume hardware specification derived from Symbolics manuals and Genera sources.
 - **[Vol. 1: CPU Data Types & Registers](hardware-reference/01-cpu-data-types-and-registers.md)** — 40-bit words, internal registers, Weitek W3x64 FPA, Wired Boot Comm Area, and `IFEP prom` packing.
 - **[Vol. 2: ISA & Execution Semantics](hardware-reference/02-isa-and-execution-semantics.md)** — Halfword/fullword decoding, addressing modes, Rev 4/4A `*TRAP-DISPATCH-TABLE*` microstates, and FPA instructions.
 - **[Vol. 3: Virtual Memory, Paging & GC](hardware-reference/03-virtual-memory-paging-and-gc.md)** — 256-word paging, `ivory_pht_hash()`, Table-13 memory cycles, map cache coherence, and ephemeral GC barriers.
 - **[Vol. 4: Merlin-II Core & VMEbus](hardware-reference/04-merlin-ii-core-and-vmebus.md)** — Motherboard registers, 82C54 PIT, MK48T02 NVRAM/TOD, LEDs/Cache/IRQ, IO0 SRAM, and VIC068 VMEbus.
 - **[Vol. 5: XL1200 Workstation Peripherals](hardware-reference/05-xl1200-workstation-peripherals.md)** — WD33C93A SCSI, Intel 82586 Ethernet, SCN68562 DUSCC + 8237A DMAC, SLB keyboard/mouse, and 1152×896 monochrome video.
 - **[Vol. 6: UX1200S Embedded Life Support](hardware-reference/06-ux1200s-embedded-life-support.md)** — Historical coprocessor shared-memory channel protocol (`embCommunicationArea`).
+- **[Vol. 7: VME Color Graphics & FrameThrower](hardware-reference/07-vme-color-graphics.md)** — Univision UDC-3400 (Bt458 RAMDACs + Intel 82786 GP/DP) and Symbolics FrameThrower (Photon + AVP/ASQ) hardware specification.
 - **[`docs/hardware-reference/ivory_hw.h`](hardware-reference/ivory_hw.h)**: Synchronized C11 hardware register, opcode, trap, and microstate header.
 
 ### 3. Guides & Topic Deep-Dives

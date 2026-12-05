@@ -114,7 +114,7 @@
         packages = {
           default = pkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200";
-            version = "0.1.0";
+            version = "0.2.0";
             src = emuSrc;
 
             nativeBuildInputs = [ pkgs.pkg-config ];
@@ -141,7 +141,7 @@
 
           windows = mingwPkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-windows";
-            version = "0.1.0";
+            version = "0.2.0";
             src = emuSrc;
 
             nativeBuildInputs = [
@@ -174,7 +174,7 @@
 
           linux-bundle = pkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-linux-bundle";
-            version = "0.1.0";
+            version = "0.2.0";
             dontUnpack = true;
             dontStrip = true;
             dontPatchELF = true;
@@ -290,7 +290,7 @@
 
           site = pkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-site";
-            version = "0.1.0";
+            version = "0.2.0";
             src = siteSrc;
 
             nativeBuildInputs = [ pkgs.hugo ];

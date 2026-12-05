@@ -26,7 +26,7 @@ flowchart TD
         LOAD["loader.c + fep_convert.c + core_loader.c (PROM/IFEP Load, ABI Loader)"]
     end
 
-    ABI["Versioned ABI v4 Boundary (ivory_core_get_api -> IvoryCoreApi)"]
+    ABI["Versioned ABI v5 Boundary (ivory_core_get_api -> IvoryCoreApi)"]
 
     subgraph Core["Hot-Reloadable Hardware Core (libivory_core.so / libivory_core.dll)"]
         CPU["cpu.c + cpu_decode.c (Ivory Rev 4 Loop, Stack Cache, Trap Engine)"]
@@ -70,7 +70,7 @@ flowchart TD
 - **[Ivory Assembler & Disassembler](../ivory-assembler.md)** — Portable ANSI CL `tools/ivasm/` (`SBCL`/`ECL`/`CLISP`), canonical S-expression syntax shared with `ivory_disasm.c`, and container formats.
 - **[Troubleshooting & Live Debug Guide](../TROUBLESHOOTING.md)** — Beta-tester `Bug Dump` workflow, `scripts/xl1200-ctl.py`, `sample-sym` flamegraphs, and triage playbook.
 - **[Developer Guide](../DEVELOPER_GUIDE.md)** — Master hardware/Genera bringup reference and reverse-engineering invariants.
-- **[Hardware Reference](../hardware-reference/README.md)** — Hardware specification (`01` through `06` + `ivory_hw.h`).
+- **[Hardware Reference](../hardware-reference/README.md)** — Hardware specification (`01` through `07` + `ivory_hw.h`).
 - **[Keyboard Reference](../KEYBOARD_REFERENCE.md)** — Symbolics SLB scancodes and host keymap profiles.
 - **[GUI, Scripting & Windows Plan](../gui-scripting-windows-plan.md)** — Completed implementation specification (Phase 1–4).
 
@@ -98,13 +98,13 @@ flowchart TD
 | [scsi_wd33c93.c](../../emu/src/scsi_wd33c93.c) | WD33C93 SBIC SCSI-2 controller, target backing (disk, ISO/raw CD-ROM, QIC/DAT tape), sparse COW write overlay |
 | [eth_82586.c](../../emu/src/eth_82586.c) | Intel 82586 LAN coprocessor DMA ring (`SCP`/`ISCP`/`SCB`/`CB`/`RFA`), TX/RX callbacks |
 | [console_hw.c](../../emu/src/console_hw.c) | XL1200 `1152x896` 1-bit VRAM, mouse/cursor registers, SLB keyboard FIFO, dual serial UART TX/RX rings |
-| [core_api.c](../../emu/src/core_api.c) | `ivory_core_get_api()` table export (`IVORY_CORE_ABI_VERSION = 4`), zero static globals in core objects |
+| [core_api.c](../../emu/src/core_api.c) | `ivory_core_get_api()` table export (`IVORY_CORE_ABI_VERSION = 5`), zero static globals in core objects |
 
 ### Host Shell & Utilities (`emu/src/` -> `SHELL_SRCS` & CLI tools)
 | File | Role |
 | :--- | :--- |
 | [main.c](../../emu/src/main.c) | CLI parser (`EmuCliConfig`), 2-thread `EmuRuntime` coordinator, headless/step/puppet/GUI startup |
-| [core_loader.c](../../emu/src/core_loader.c) | Dynamic shared-library loader (`dlopen` / `LoadLibraryA`) & ABI v4 validation for `libivory_core` |
+| [core_loader.c](../../emu/src/core_loader.c) | Dynamic shared-library loader (`dlopen` / `LoadLibraryA`) & ABI v5 validation for `libivory_core` |
 | [loader.c](../../emu/src/loader.c) | 5-byte EPROM split/combined loader (`115988` + `115989` or `rom.dump`), IFEP `.fep`/`.flod` installer |
 | [fep_convert.c](../../emu/src/fep_convert.c) | Dual-use IFEP/EPROM toolkit (`fep_convert_lib.o` + standalone `ivory-fep-convert` CLI): unpack, inspect, create, `--extract`/`--inject`, MacIvory raw/APM/HFS multi-volume conversion |
 | [sdl_console.c](../../emu/src/sdl_console.c) | SDL3 window/renderer, VRAM overscan crop (`:trim` / `:full`), passive LED bezel, mouse capture, async `.y4m` recorder |

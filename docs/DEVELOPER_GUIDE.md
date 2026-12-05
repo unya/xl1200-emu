@@ -4,7 +4,7 @@
 > Read this guide before modifying `emu/` or writing hardware documentation. It captures the verified low-level architectural invariants, `IFEP promJ` loading format, Merlin-II XL1200 physical memory map, Ivory Rev 4/4A trap semantics, and build/test workflows.
 >
 > - **Emulator Component Docs**: [`docs/emulator/README.md`](emulator/README.md) (`core-and-acceleration.md`, `peripherals-and-backends.md`, `gui-scripting-and-debug.md`)
-> - **Hardware Reference (Volumes 1–6)**: [`docs/hardware-reference/README.md`](hardware-reference/README.md) + [`ivory_hw.h`](hardware-reference/ivory_hw.h)
+> - **Hardware Reference (Volumes 1–7)**: [`docs/hardware-reference/README.md`](hardware-reference/README.md) + [`ivory_hw.h`](hardware-reference/ivory_hw.h)
 > - **Source-Provenance Rules**: [`emu/AGENTS.md`](../emu/AGENTS.md)
 > - **Campaign Chronicle & Anti-Patterns**: [`.agents/ATTEMPT_HISTORY.md`](../.agents/ATTEMPT_HISTORY.md)
 >
@@ -14,7 +14,7 @@
 
 ## 1. System Architecture (`emu/` — C11 XL1200 Emulator)
 
-`emu/` implements a standalone, hardware-level **Symbolics XL1200** emulator split cleanly into a **2-thread host shell** (`ivory-xl1200`) and a **stateless, hot-reloadable core library** (`libivory_core.so` / `libivory_core.dll`, ABI v4):
+`emu/` implements a standalone, hardware-level **Symbolics XL1200** emulator split cleanly into a **2-thread host shell** (`ivory-xl1200`) and a **stateless, hot-reloadable core library** (`libivory_core.so` / `libivory_core.dll`, ABI v5):
 
 ```mermaid
 graph TD
@@ -24,7 +24,7 @@ graph TD
         MAIN <-->|"state_mu + lock-free SPSC rings"| EMU
     end
 
-    subgraph "Hot-Reloadable Core (libivory_core.so / .dll — ABI v4)"
+    subgraph "Hot-Reloadable Core (libivory_core.so / .dll — ABI v5)"
         API["ivory_core_get_api() — sole dynamic export<br/>0 bytes writable .data / .bss"]
         CPU["Ivory Rev 4/4A CPU + Weitek W3x64 FPA<br/>Tier 0 Threaded / Tier 1 AVX-512 C / Tier 2 Zen 4 ASM"]
         MEM["IvoryMem: 8+ MW RAM, PHT + 256-page IvoryDcache<br/>Zone 31 VMA=PMA + Boot Comm Area (0xFFFE0000)"]
@@ -38,7 +38,7 @@ graph TD
 ```
 
 ### Key Architectural Invariants
-- **Strict ABI v4 Separation**: `sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, `sizeof(MerlinBoard) == 278528U`, `sizeof(IvoryDecodedSlot) == 8U`, zero writable `.data`/`.bss` in `core/*.o`, sole dynamic export `ivory_core_get_api`, and non-executable `GNU_STACK RW`. Core objects never link SDL3 or `libslirp`.
+- **Strict ABI v5 Separation**: `sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, `sizeof(MerlinBoard) == 278528U`, `sizeof(IvoryDecodedSlot) == 8U`, zero writable `.data`/`.bss` in `core/*.o`, sole dynamic export `ivory_core_get_api`, and non-executable `GNU_STACK RW`. Core objects never link SDL3 or `libslirp`.
 - **Powered-Off GUI Startup**: Launching `ivory-xl1200` in GUI mode starts **powered off** (`POWER OFF` on the passive LED bezel). Configure the Boot PROM in **Machine → Configure Machine...** (**Firmware & Memory** tab) and click **Save & Power On** (or pass `--autostart` / `:autostart #t`). Headless, `--puppet`, and `--script` invocations power on immediately.
 - **3-Tier Runtime Acceleration (`ISA_MODE=runtime|portable`)**: Selectable via `IVORY_ACCEL=auto|portable|avx512_c|avx512`; achieves ~65–73 MIPS (`portable`) to ~150 MIPS (`avx512` Zen 4 ASM) with 100% bit-exact lockstep across 45M-instruction authentic Boot PROM boots (see [`docs/emulator/core-and-acceleration.md`](emulator/core-and-acceleration.md)).
 
@@ -148,7 +148,7 @@ ivory/
 │   ├── include/
 │   │   ├── ivory_hw.h             # Architectural registers, opcodes, Rev 4/4A microstates, Merlin-II PMAs
 │   │   ├── ivory_emu.h            # Core state structs (4096/32768/278528 B) & shell APIs
-│   │   ├── ivory_core_api.h       # Hot-reload ABI v4 function table (IvoryCoreApi)
+│   │   ├── ivory_core_api.h       # Hot-reload ABI v5 function table (IvoryCoreApi)
 │   │   ├── ivory_asm_offsets.h    # C11 _Static_assert verified ASM struct offsets
 │   │   ├── emu_os.h, emu_io.h, emu_ipc.h  # Portable POSIX & Win32/MinGW-w64 shims
 │   │   ├── ivory_keymap.h         # 9 switchable SLB keymap profiles
@@ -162,20 +162,21 @@ ivory/
 │   │   ├── core_api.c             # libivory_core sole export (ivory_core_get_api)
 │   │   ├── cpu.c, cpu_decode.c, cpu_zen4_avx512.c, cpu_zen4_loop.S, asm_abi.h
 │   │   ├── isa_{stack,arith,lisp,call,sys}.c, fpa_w3x64.c, mem.c
-│   │   ├── merlin.c, nvram_mk48t02.c, scsi_wd33c93.c, console_hw.c, eth_82586.c
+│   │   ├── merlin.c, vme_bus.c, vme_ivpv.c, vme_univision.c, nvram_mk48t02.c, scsi_wd33c93.c, console_hw.c, eth_82586.c
 │   │   ├── main.c, core_loader.c, loader.c, snapshot.c, debug_ctl.c, emu_ipc.c
 │   │   ├── ivory_disasm.c, ivory_sym_walk.c, bug_report.c
-│   │   ├── sdl_console.c, ui_workbench.c, keymap.c, emu_script.c
+│   │   ├── sdl_console.c, sdl_audio.c, ui_workbench.c, keymap.c, emu_script.c
 │   │   ├── eth_slirp.c, eth_tap_linux.c, serial_host.c, fep_convert.c
-│   ├── tests/                     # 16 C11 unit suites + test_e2e_puppet.sh + e2e_suite.scm
+│   ├── tests/                     # 19 C11 unit suites + test_e2e_puppet.sh + e2e_suite.scm
 │   ├── vendor/                    # microui 2.02 (MIT), s7 11.9 (0BSD)
 │   ├── Makefile                   # Linux native (runtime/portable) & MinGW-w64 + Wine targets
 │   └── xl1200.scm.example         # Sample s7 machine profile & custom actions
+├── lisp/xl1200-emu/               # MIT-licensed Genera 8.3 XL1200-EMU system (IVPV idle yield)
 ├── prom/                          # Clean-room XL1200 Boot PROM v1.1 (src/) & IFEP 328 overlay SDK (overlays/)
 ├── tools/ivasm/                   # Portable ANSI CL multi-arch assembler/disassembler (SBCL/ECL/CLISP)
 ├── docs/
 │   ├── emulator/                  # C11 emulator component specifications
-│   ├── hardware-reference/        # 6-volume hardware reference + ivory_hw.h
+│   ├── hardware-reference/        # 7-volume hardware reference + ivory_hw.h
 │   └── *.md                       # Architecture index, Boot PROM & ivasm manuals, TROUBLESHOOTING, plans
 ├── scripts/                       # xl1200-ctl.{sh,py}, xl1200-disk.sh, run-xl1200-*.sh, fetch-assets.sh, check-human-prose.sh
 ├── Makefile                       # Top-level entry point for all builds, tests, and Hugo dev server (`make help`)
@@ -206,7 +207,7 @@ make clean               # clean emu/, prom/, _site/, and dist/
 
 ### 7.2 Direct Component & Nix Commands
 ```bash
-# Linux native build & full verification (16 unit suites + 6 puppet E2E + s7 E2E)
+# Linux native build & full verification (19 unit suites + 6 puppet E2E + s7 E2E)
 nix develop --command make -C emu -j all
 nix develop --command make -C emu test          # ROM-dependent tests SKIP (exit 77) without a ROM
 nix develop --command make -C emu test-e2e
@@ -278,13 +279,13 @@ Additional local-only media (when present): `genera-original/worlds/genera_8_3.i
 ## 9. Implemented Status (`emu/`)
 
 - [x] Full Ivory Rev 4/4A 40-bit tagged CPU, 256-entry macroinstruction ISA, fullword calls, `CDR-JUMP`, Rev 4/4A 2048-entry error-trap microstates, and Weitek W3x64 FPA.
-- [x] 3-tier execution engine (`portable`, `avx512_c`, `avx512` Zen 4 ASM — ~150 MIPS, 100% bit-exact 45M-step lockstep) inside hot-reloadable `libivory_core` (ABI v4).
+- [x] 3-tier execution engine (`portable`, `avx512_c`, `avx512` Zen 4 ASM — ~150 MIPS, 100% bit-exact 45M-step lockstep) inside hot-reloadable `libivory_core` (ABI v5).
 - [x] `IFEP promJ` sectioned Boot PROM loader supporting split 2-chip (`115988`+`115989`) and combined images.
-- [x] Merlin-II motherboard: 82C54 PIT, MK48T02 NVRAM/TOD, LEDs/Cache/IRQ, WD33C93A multi-chunk SCSI (disks, sparse COW overlays with commit/reset, CD-ROM, SIMH `.tap` tapes), Intel 82586 Ethernet (`libslirp` NAT + Linux TAP), SCN68562 DUSCC + 8237A DMAC + 2-channel `serial_host`, and 1152×896 monochrome console + SLB keyboard/mouse.
+- [x] Merlin-II motherboard: sparse RAM expansion (8 MW Bank 0 + Expansion Boards `#0`–`#2` up to 776 MW), shared VMEbus + Cypress VIC068 bridge (`vme_bus.c`), Univision UDC-3400 color board (full Intel 82786 GP/DP + dual-head SDL3), `IVPV` paravirtual idle yield (`vme_ivpv.c` + `lisp/xl1200-emu/`), authentic console beeper (`sdl_audio.c` + `.wav` sidecar), 82C54 PIT, MK48T02 NVRAM/TOD, LEDs/Cache/IRQ, WD33C93A multi-chunk SCSI (disks, sparse COW overlays, ISO-9660 & `.CUE`/`.BIN` CD-ROMs, SIMH `.tap` tapes), Intel 82586 Ethernet (`libslirp` NAT + Linux TAP/L2 bridge verified with IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`), SCN68562 DUSCC + 8237A DMAC + 2-channel `serial_host` (incl. `script` expect mode), and 1152×896 monochrome console + SLB keyboard/mouse.
 - [x] SDL3 + `microui` GUI workbench (powered-off startup, 28px menu bar, 6 floating windows incl. 4-tab symbolic `Debug & Snapshots` & `Video Recording`, single-button symbolic `Bug Dump` `.zip`, native file dialogs, passive 28px LED bezel, 9 keymap profiles).
-- [x] `s7` Scheme configuration, custom actions, `call/cc` automation, sparse `.snap` files, COW time-travel checkpoints, portable `AF_UNIX`/Named Pipe + dual-stack TCP `debug_ctl` IPC (`xl1200-ctl.sh` / `xl1200-ctl.py`), symbolic disassembler/walker/profiler (`ivory_disasm.c`, `ivory_sym_walk.c`), and `ivory-fep-convert` (FEPFS create/extract/inject + pure-C11 MacIvory raw/APM/HFS multi-volume converter).
-- [x] Portable ANSI Common Lisp multi-arch assembler/disassembler (`tools/ivasm/`, SBCL/ECL/CLISP) and clean-room open-source XL1200 Boot PROM v1.1 (`prom/`, 1bpp framebuffer console, 3s interruptible SCSI `0..6` boot menu, FEPFS disk + ISO-9660 CD-ROM boot, split `115988`/`115989` EPROMs) + live IFEP 328 `.flod` overlay SDK (`custom-diag.flod`).
-- [x] Native Linux and MinGW-w64 Windows builds (`16/16` unit suites + `5/5` `e2e_suite.scm` verified on both Linux and Wine).
+- [x] `s7` Scheme configuration, custom actions, `call/cc` automation, unattended Genera 8.3 auto-installer (`scripts/genera-autoinstall.scm`, `scripts/run-genera-autoinstall.sh`), sparse `.snap` v2 files, COW time-travel checkpoints, portable `AF_UNIX`/Named Pipe + dual-stack TCP `debug_ctl` IPC (`xl1200-ctl.sh` / `xl1200-ctl.py`), symbolic disassembler/walker/profiler (`ivory_disasm.c`, `ivory_sym_walk.c`), and `ivory-fep-convert` (FEPFS create/extract/inject with `--text`, `--create-dist-tape`, `--wrap-simh-tap`, and pure-C11 MacIvory raw/APM/HFS multi-volume converter).
+- [x] Portable ANSI Common Lisp multi-arch assembler/disassembler (`tools/ivasm/`, SBCL/ECL/CLISP, `.IBIN` FASL codec & `unbin` CLI) and clean-room open-source XL1200 Boot PROM v1.1 (`prom/`, 1bpp framebuffer console, 3s interruptible SCSI `0..6` boot menu, FEPFS disk + ISO-9660 CD-ROM boot, split `115988`/`115989` EPROMs) + live IFEP 328 `.flod` overlay SDK (`custom-diag.flod`).
+- [x] Native Linux and MinGW-w64 Windows builds (`19/19` unit suites + `5/5` `e2e_suite.scm` verified on both Linux and Wine) plus macOS Clang portability fixes.
 
 ---
 
