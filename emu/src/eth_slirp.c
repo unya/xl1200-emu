@@ -24,9 +24,15 @@
 
 #ifndef _WIN32
 #  include <arpa/inet.h>
+#  include <netinet/in.h>
 #  include <poll.h>
 #endif
 #include <slirp/libslirp.h>
+
+/* Strict -std=c11 + _POSIX_C_SOURCE can hide BSD INADDR_LOOPBACK (e.g. macOS) */
+#ifndef INADDR_LOOPBACK
+#  define INADDR_LOOPBACK UINT32_C(0x7F000001)
+#endif
 
 #ifdef _WIN32
 typedef WSAPOLLFD SlirpPollFd;
@@ -549,7 +555,7 @@ EthSlirpBackend *eth_slirp_create(const EthSlirpConfig *cfg, char *err_buf, size
     (void)cfg;
     if (err_buf && err_cap > 0U) {
         snprintf(err_buf, err_cap,
-                 "built without libslirp support (enter nix develop with libslirp)");
+                 "built without libslirp support (install libslirp for pkg-config or enter nix develop)");
     }
     return NULL;
 }

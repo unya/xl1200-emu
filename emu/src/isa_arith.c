@@ -341,10 +341,25 @@ static IvoryStatus exec_alu(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         return take_instr_trap2(cpu, OP_ALU, op1, op2);
     }
 
-    if (cpu->alu_ctrl.bits.output_condition != 0U) {
-        return ivory_cpu_push(cpu, cond_met ? make_t() : make_nil());
+    IvoryWord out = (cpu->alu_ctrl.bits.output_condition != 0U)
+                        ? (cond_met ? make_t() : make_nil())
+                        : make_fixnum((int32_t)res);
+    st = ivory_cpu_push(cpu, out);
+    if (ISA_UNLIKELY(st != IVORY_OK)) {
+        return st;
     }
-    return ivory_cpu_push(cpu, make_fixnum((int32_t)res));
+
+    /*
+     * Rev 3+ %%ALU-ENABLE-LOAD-CIN (bit 24): on non-trapping adder-class ALU ops,
+     * latch raw 32-bit adder carry-out directly into bit 10 (function_bits<0>) of
+     * %REGISTER-ALU-AND-ROTATE-CONTROL (#o13). Behavior cross-checked against
+     * sysdef.lisp:1729-1743, ip-tcp/ip-global.lisp:536-544, and Internals.pdf p. 1096.
+     */
+    if (is_adder && cpu->alu_ctrl.bits.enable_load_cin != 0U) {
+        cpu->alu_ctrl.bits.function_bits =
+            ((uint32_t)cpu->alu_ctrl.bits.function_bits & 0xEU) | (carry_out ? 1U : 0U);
+    }
+    return IVORY_OK;
 }
 
 static IvoryStatus exec_binary_arith(IvoryCpu *cpu, IvoryHalfwordInstr instr, bool signed_imm) {

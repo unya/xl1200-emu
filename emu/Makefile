@@ -1,8 +1,14 @@
 TARGET_OS ?= native
+HOST_OS := $(shell uname -s 2>/dev/null)
+HOST_ARCH := $(shell uname -m 2>/dev/null)
+ifeq ($(HOST_OS),Darwin)
+ifneq ($(filter x86_64 amd64,$(HOST_ARCH)),)
+ISA_MODE ?= portable
+endif
+endif
 ISA_MODE ?= runtime
 SHELL_OPT_FLAGS ?= -O2
 PKG_CONFIG ?= pkg-config
-HOST_ARCH := $(shell uname -m 2>/dev/null)
 
 ifeq ($(ISA_MODE),portable)
 PORTABLE_CFLAGS := -DIVORY_FORCE_PORTABLE=1
@@ -40,6 +46,7 @@ VIS_FLAGS :=
 CORE_LTO_FLAGS :=
 CORE_LINK_LTO_FLAGS :=
 CORE_EXTRA_CFLAGS := -DIVORY_BUILDING_CORE_DLL=1
+OS_EXTRA_CFLAGS :=
 DL_LIBS :=
 BASE_LDFLAGS := -lm -lws2_32 -liphlpapi
 TEST_BASE_LIBS := -lm
@@ -47,9 +54,15 @@ CONVERT_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -Iinclude
 PKG_CONFIG_ENV := $(if $(WIN_PKG_CONFIG_PATH),PKG_CONFIG_PATH="$(WIN_PKG_CONFIG_PATH)",)
 else
 CC ?= gcc
+CC_IS_CLANG := $(if $(findstring __clang__,$(shell $(CC) -dM -E -x c /dev/null 2>/dev/null)),1,)
 ifeq ($(ISA_MODE),native)
 # Allow -march=native/-mtune=native inside Nix devShells (otherwise cc-wrapper strips them)
 export NIX_ENFORCE_NO_NATIVE := 0
+ifeq ($(HOST_OS),Darwin)
+ifneq ($(filter arm64 aarch64,$(HOST_ARCH)),)
+CORE_OPT_FLAGS ?= -O3 -mcpu=native -funroll-loops
+endif
+endif
 CORE_OPT_FLAGS ?= -O3 -march=native -mtune=native -funroll-loops
 else
 CORE_OPT_FLAGS ?= -O3 -funroll-loops
@@ -59,13 +72,24 @@ EXE_EXT :=
 DLL_EXT := .so
 PIC_FLAGS := -fPIC
 VIS_FLAGS := -fvisibility=hidden
-CORE_LTO_FLAGS := -flto=auto -ffat-lto-objects
-CORE_LINK_LTO_FLAGS := -flto=auto
+ifneq ($(CC_IS_CLANG),)
+CORE_LTO_FLAGS ?= -flto
+CORE_LINK_LTO_FLAGS ?= -flto
+else
+CORE_LTO_FLAGS ?= -flto=auto -ffat-lto-objects
+CORE_LINK_LTO_FLAGS ?= -flto=auto
+endif
 CORE_EXTRA_CFLAGS :=
+ifeq ($(HOST_OS),Darwin)
+OS_EXTRA_CFLAGS := -D_DARWIN_C_SOURCE
+DL_LIBS :=
+else
+OS_EXTRA_CFLAGS :=
 DL_LIBS := -ldl
+endif
 BASE_LDFLAGS := -lm -pthread
 TEST_BASE_LIBS := -lm -pthread
-CONVERT_CFLAGS := -std=c11 -D_FILE_OFFSET_BITS=64 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O2 -g -Iinclude
+CONVERT_CFLAGS := -std=c11 -D_FILE_OFFSET_BITS=64 -D_POSIX_C_SOURCE=200809L $(OS_EXTRA_CFLAGS) -Wall -Wextra -Werror -O2 -g -Iinclude
 PKG_CONFIG_ENV :=
 endif
 
@@ -73,8 +97,8 @@ ifeq ($(ISA_MODE),portable)
 CORE_OPT_FLAGS := -O3 -funroll-loops $(PORTABLE_CFLAGS)
 endif
 
-CFLAGS := -std=c11 -Wall -Wextra -Werror $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS) $(PORTABLE_CFLAGS) -Iinclude -Ivendor/s7 -Ivendor/microui
-CORE_CFLAGS := -std=c11 -Wall -Wextra -Werror $(CORE_OPT_FLAGS) -g $(PIC_FLAGS) $(VIS_FLAGS) $(CORE_LTO_FLAGS) $(CORE_EXTRA_CFLAGS) -Iinclude
+CFLAGS := -std=c11 -Wall -Wextra -Werror $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS) $(PORTABLE_CFLAGS) $(OS_EXTRA_CFLAGS) -Iinclude -Ivendor/s7 -Ivendor/microui
+CORE_CFLAGS := -std=c11 -Wall -Wextra -Werror $(CORE_OPT_FLAGS) -g $(PIC_FLAGS) $(VIS_FLAGS) $(CORE_LTO_FLAGS) $(CORE_EXTRA_CFLAGS) $(OS_EXTRA_CFLAGS) -Iinclude
 S7_CFLAGS := -std=c11 $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS) -DWITH_MAIN=0 -DWITH_C_LOADER=0 -DDISABLE_DEPRECATED=1
 MICROUI_CFLAGS := -std=c11 $(SHELL_OPT_FLAGS) -g $(PIC_FLAGS)
 
@@ -83,14 +107,21 @@ SDL3_LIBS := $(shell $(PKG_CONFIG_ENV) $(PKG_CONFIG) --libs sdl3 2>/dev/null)
 ifeq ($(TARGET_OS),windows)
 SDL3_LIBS := $(filter-out -mwindows,$(SDL3_LIBS))
 endif
-SLIRP_CFLAGS := $(shell $(PKG_CONFIG_ENV) $(PKG_CONFIG) --cflags slirp 2>/dev/null)
-SLIRP_LIBS := $(shell $(PKG_CONFIG_ENV) $(PKG_CONFIG) --libs slirp 2>/dev/null)
 
 CFLAGS += $(SDL3_CFLAGS)
 LDFLAGS := $(SDL3_LIBS)
-ifneq ($(strip $(SLIRP_LIBS)),)
+HAVE_SLIRP := $(shell $(PKG_CONFIG_ENV) $(PKG_CONFIG) --exists slirp 2>/dev/null && echo 1)
+ifeq ($(HAVE_SLIRP),1)
+SLIRP_CFLAGS := $(shell $(PKG_CONFIG_ENV) $(PKG_CONFIG) --cflags slirp)
+SLIRP_LIBS := $(shell $(PKG_CONFIG_ENV) $(PKG_CONFIG) --libs slirp)
 CFLAGS += -DHAVE_LIBSLIRP=1 $(SLIRP_CFLAGS)
 LDFLAGS += $(SLIRP_LIBS)
+else
+SLIRP_CFLAGS :=
+SLIRP_LIBS :=
+ifneq ($(MAKECMDGOALS),clean)
+$(info [NOTE] libslirp not found; building stub (--eth-user disabled))
+endif
 endif
 LDFLAGS += $(BASE_LDFLAGS)
 

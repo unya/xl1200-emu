@@ -160,13 +160,15 @@ The 64-word wired block at VMA `0xFFFE0000..0xFFFE003F` (`IVORY_BOOT_COMM_AREA_V
 | :--- | :--- | :--- |
 | `<4:0>` | `byte_r` | 5-bit rotate count (`0..31`) |
 | `<9:5>` | `byte_s` | 5-bit byte width (`0..31`) |
-| `<13:10>` | `function_bits` | 4-bit ALU op within class (boolean truth table, add/sub/carry, byte insert/extract) |
+| `<13:10>` | `function_bits` | 4-bit ALU op within class (`<10>` = adder `CIN`, `<11>` = `op2_zero`, `<12>` = `op2_invert` when `function_class = 2`) |
 | `<15:14>` | `function_class` | `0`=Boolean, `1`=Byte, `2`=Adder, `3`=Multiply/Divide step |
 | `<20:16>` | `condition` | 5-bit condition code selector (Rev 3+ extended conditions) |
 | `<21>` | `condition_sense` | Invert condition polarity |
 | `<22>` | `output_condition` | Return boolean `T`/`NIL` instead of numeric result |
 | `<23>` | `enable_condition_exception` | Trap if selected ALU condition is true |
-| `<24>` | `enable_load_cin` | Load carry-in from ALU state |
+| `<24>` | `enable_load_cin` | Latch raw adder carry-out into bit `<10>` (`CIN`) on non-trapping adder-class ALU ops (Rev 3+) |
+
+**`%%ALU-ENABLE-LOAD-CIN` Hardware Semantics (Rev 3+):** When `enable_load_cin` (bit `<24>`) is `1` and an adder-class (`function_class = 2`) ALU instruction (`%ALU`, `%BLOCK-0..3-READ-ALU`, `%BLOCK-0..3-READ-TEST`) completes without trapping, Ivory writes the raw 32-bit adder carry-out (`(sum64 >> 32) & 1`, uninverted even when `op2_invert = 1` for subtraction, where `1` = no borrow and `0` = borrow) directly back into bit `<10>` (`function_bits<0>`) of `%REGISTER-ALU-AND-ROTATE-CONTROL` (`#o13`). There is no separate hidden carry latch: writing `#o13` initializes `CIN` from bit `<10>`, reading `#o13` reflects the latched carry, and trap/stack-group context switches (`debugger/itrap-dispatch.lisp`, `sys/istack.lisp`) preserve in-flight carry state by saving `#o13` alone. When `enable_load_cin = 0` or `function_class != 2`, bit `<10>` is left untouched. On Rev 4, Genera 8.3 `TCP::BLOCK-CHECKSUM` (`ip-tcp/ip-global.lisp:492-545`) writes control word `#x01038000` (`function_class = 2`, `enable_load_cin = 1`, `CIN = 0`) and chains `%BLOCK-1-READ-ALU` into a final `%ALU sum 0` to accumulate 32-bit one's-complement IPv4/TCP checksums with end-around carry *(sources: `i-sys/sysdef.lisp:1729-1743`, `sys2/macro.lisp:208-213`, `I_Machine/Internals.pdf` p. 1096, `I_Machine/I-Machine_Architecture_Specification.pdf` p. 75)*.
 
 ### 4.3 Ivory Silicon Revisions (Rev 1–4 / 4A)
 - **Rev 1–2**: Initial XL400 / MacIvory Model 1 silicon.

@@ -11,7 +11,11 @@
 #ifndef EMU_OS_H
 #define EMU_OS_H
 
-#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#if defined(__APPLE__)
+#  ifndef _DARWIN_C_SOURCE
+#    define _DARWIN_C_SOURCE 1
+#  endif
+#elif !defined(_WIN32) && !defined(_GNU_SOURCE)
 #  ifndef _DEFAULT_SOURCE
 #    define _DEFAULT_SOURCE
 #  endif
@@ -42,6 +46,9 @@
 #else
 #  include <dlfcn.h>
 #  include <errno.h>
+#  if defined(__APPLE__)
+#    include <mach-o/dyld.h>
+#  endif
 #  include <pthread.h>
 #  include <sys/mman.h>
 #  include <time.h>
@@ -201,11 +208,15 @@ static inline void emu_mutex_unlock(EmuMutex *mu) {
 }
 
 static inline void emu_cond_init(EmuCond *cv) {
+#if defined(__APPLE__)
+    (void)pthread_cond_init(&cv->c, NULL);
+#else
     pthread_condattr_t attr;
     (void)pthread_condattr_init(&attr);
     (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
     (void)pthread_cond_init(&cv->c, &attr);
     (void)pthread_condattr_destroy(&attr);
+#endif
 }
 
 static inline void emu_cond_destroy(EmuCond *cv) {
@@ -225,12 +236,19 @@ static inline void emu_cond_wait(EmuCond *cv, EmuMutex *mu) {
 }
 
 static inline bool emu_cond_timedwait_us(EmuCond *cv, EmuMutex *mu, uint64_t timeout_us) {
+#if defined(__APPLE__)
+    struct timespec rel_ts;
+    rel_ts.tv_sec = (time_t)(timeout_us / UINT64_C(1000000));
+    rel_ts.tv_nsec = (long)((timeout_us % UINT64_C(1000000)) * UINT64_C(1000));
+    return pthread_cond_timedwait_relative_np(&cv->c, &mu->m, &rel_ts) == 0;
+#else
     struct timespec ts;
     (void)clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t ns = (uint64_t)ts.tv_nsec + timeout_us * UINT64_C(1000);
     ts.tv_sec += (time_t)(ns / UINT64_C(1000000000));
     ts.tv_nsec = (long)(ns % UINT64_C(1000000000));
     return pthread_cond_timedwait(&cv->c, &mu->m, &ts) == 0;
+#endif
 }
 
 static inline bool emu_thread_create(EmuThread *t, EmuThreadFn fn, void *arg) {
@@ -448,6 +466,25 @@ static inline bool emu_exe_dir(char *buf, size_t cap) {
         sep[1] = '\0';
     } else {
         *sep = '\0';
+    }
+    return true;
+#elif defined(__APPLE__)
+    uint32_t sz = (cap > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)cap;
+    if (_NSGetExecutablePath(buf, &sz) != 0) {
+        buf[0] = '\0';
+        return false;
+    }
+    buf[cap - 1U] = '\0';
+    char *slash = strrchr(buf, '/');
+    if (!slash) {
+        buf[0] = '.';
+        buf[1] = '\0';
+        return true;
+    }
+    if (slash == buf) {
+        slash[1] = '\0';
+    } else {
+        *slash = '\0';
     }
     return true;
 #else

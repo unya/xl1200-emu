@@ -239,6 +239,20 @@ static uint32_t sys_eval_alu_op(IvoryCpu *cpu, uint32_t op1, uint32_t op2,
     return res;
 }
 
+static inline void sys_alu_maybe_load_cin(IvoryCpu *cpu, bool carry_out) {
+    /*
+     * Rev 3+ %%ALU-ENABLE-LOAD-CIN (bit 24): on non-trapping adder-class ALU ops,
+     * write raw 32-bit adder carry-out directly into bit 10 (function_bits<0>) of
+     * %REGISTER-ALU-AND-ROTATE-CONTROL (#o13). Behavior cross-checked against
+     * sysdef.lisp:1729-1743, ip-tcp/ip-global.lisp:536-544, and Internals.pdf p. 1096.
+     */
+    if (cpu->alu_ctrl.bits.function_class == 2U &&
+        cpu->alu_ctrl.bits.enable_load_cin != 0U) {
+        cpu->alu_ctrl.bits.function_bits =
+            ((uint32_t)cpu->alu_ctrl.bits.function_bits & 0xEU) | (carry_out ? 1U : 0U);
+    }
+}
+
 static bool sys_eval_alu_condition(const IvoryCpu *cpu, IvoryWord w1, IvoryWord w2,
                                    uint32_t res, bool ovf) {
     bool cond = false;
@@ -304,11 +318,11 @@ static IvoryStatus exec_block_read_common(IvoryCpu *cpu, uint32_t bar_idx, uint3
         /* Stack holds: [SP-1] = target_pc, [SP] = operand2 */
         IvoryWord op2 = ivory_cpu_tos(cpu);
         bool ovf = false;
+        bool cout = false;
         uint32_t res = sys_eval_alu_op(cpu, (uint32_t)word.q.pointer, (uint32_t)op2.q.pointer,
-                                       &ovf, NULL);
+                                       &ovf, &cout);
         bool passed = sys_eval_alu_condition(cpu, word, op2, res, ovf);
         if (passed) {
-            cpu->bar[bar_idx].q.pointer = resolved_vma;
             IvoryWord target_pc;
             st = ivory_cpu_read_stack(cpu, (uint32_t)cpu->sp.q.pointer - 1U, &target_pc);
             if (st != IVORY_OK) {
@@ -318,10 +332,13 @@ static IvoryStatus exec_block_read_common(IvoryCpu *cpu, uint32_t bar_idx, uint3
                 return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, (uint32_t)cpu->pc.q.pointer,
                                            IVORY_REV4_USTATE_WTA_ARG1_PC, false);
             }
+            sys_alu_maybe_load_cin(cpu, cout);
+            cpu->bar[bar_idx].q.pointer = resolved_vma;
             target_pc.q.cdr_code = IVORY_CDR_NEXT;
             cpu->pc = target_pc;
             return IVORY_OK;
         }
+        sys_alu_maybe_load_cin(cpu, cout);
         cpu->bar[bar_idx].q.pointer = resolved_vma + (no_increment ? 0U : 1U);
         return IVORY_OK;
     }
@@ -501,8 +518,9 @@ IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return st;
         }
         bool ovf = false;
+        bool cout = false;
         uint32_t res = sys_eval_alu_op(cpu, (uint32_t)op1.q.pointer, (uint32_t)op2.q.pointer,
-                                       &ovf, NULL);
+                                       &ovf, &cout);
         if (cpu->alu_ctrl.bits.enable_condition_exception &&
             sys_eval_alu_condition(cpu, op1, op2, res, ovf)) {
             return ivory_cpu_take_trap(cpu, IVORY_TRAP_ARITH_EXCEPTION_BASE,
@@ -513,6 +531,7 @@ IvoryStatus ivory_isa_exec_sys(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         if (st != IVORY_OK) {
             return st;
         }
+        sys_alu_maybe_load_cin(cpu, cout);
         cpu->bar[bar_idx].q.pointer = resolved_vma + 1U;
         return IVORY_OK;
     }

@@ -3384,6 +3384,332 @@ static void test_wtl3164_fpa_hardware_fidelity(void) {
     printf("PASS: test_wtl3164_fpa_hardware_fidelity\n");
 }
 
+static uint16_t core_rfc1071_fold16(uint32_t sum32) {
+    uint32_t s = (sum32 & 0xFFFFU) + (sum32 >> 16);
+    s = (s & 0xFFFFU) + (s >> 16);
+    return (uint16_t)(s & 0xFFFFU);
+}
+
+static void setup_block_checksum_program(IvoryCpu *cpu, IvoryMem *mem, MerlinBoard *board,
+                                         IvoryDcache *dcache, const uint32_t *words,
+                                         size_t word_count) {
+    reset_test_env(cpu, mem, board, UINT32_C(0xF8002000));
+    mem->dcache = dcache;
+    cpu->cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+
+    /* Load packet words at 0xF8003800.. followed by a trailing 0 word to fold final CIN */
+    for (size_t i = 0; i < word_count; i++) {
+        g_ram[0x3800U + i] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, words[i]);
+    }
+    g_ram[0x3800U + word_count] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
+
+    /*
+     * Compiled Ivory program at 0xF8002000:
+     *   0x2000: fullword constant #x01038000 (enable_load_cin=1, cond=3, adder, CIN=0)
+     *   0x2001: WRITE_INTERNAL_REGISTER #o0013 (ALU-AND-ROTATE-CONTROL) | NO_OP
+     *   0x2002: fullword locative 0xF8003800
+     *   0x2003: WRITE_INTERNAL_REGISTER BAR1 | PUSH imm 0 (accumulator at FP|2)
+     *   0x2004..: word_count x OP_BLOCK_1_READ_ALU FP|2
+     *   next:   READ_INTERNAL_REGISTER #o0013 (captures pre-fold CIN!) | OP_BLOCK_1_READ_ALU FP|2 (reads trailing 0 to fold CIN)
+     *   next+1: READ_INTERNAL_REGISTER #o0013 (captures post-fold CIN!) | HALT
+     */
+    uint32_t pc = 0x2000U;
+    g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, UINT32_C(0x01038000));
+    g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                            hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_ALU_AND_ROTATE_CONTROL),
+                            hw_imm10(OP_NO_OP, 0U));
+    g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, UINT32_C(0xF8003800));
+    g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                            hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_1),
+                            hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0U));
+    for (size_t i = 0; i < word_count; i += 2U) {
+        uint32_t even_hw = hw_enc(OP_BLOCK_1_READ_ALU, IVORY_ADDR_FP, 2U);
+        uint32_t odd_hw = ((i + 1U) < word_count)
+                              ? hw_enc(OP_BLOCK_1_READ_ALU, IVORY_ADDR_FP, 2U)
+                              : hw_imm10(OP_NO_OP, 0U);
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, even_hw, odd_hw);
+    }
+    g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                            hw_imm10(OP_READ_INTERNAL_REGISTER, IVORY_REG_ALU_AND_ROTATE_CONTROL),
+                            hw_enc(OP_BLOCK_1_READ_ALU, IVORY_ADDR_FP, 2U));
+    g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                            hw_imm10(OP_READ_INTERNAL_REGISTER, IVORY_REG_ALU_AND_ROTATE_CONTROL),
+                            hw_imm10(OP_HALT, 0U));
+}
+
+static void test_alu_enable_load_cin_and_checksums(void) {
+    IvoryCpu cpu;
+    IvoryMem mem;
+    MerlinBoard board;
+    IvoryHalfwordInstr hw;
+    IvoryWord w;
+
+    /* 1. Internal register #o0013 R/W directly reflects bit 10 (CIN) */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001000));
+    assert(ivory_cpu_write_internal_reg(
+               &cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL,
+               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x01038000))) == IVORY_OK);
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL, &w) == IVORY_OK);
+    assert(w.q.data_type == DTP_FIXNUM && w.q.pointer == UINT32_C(0x01038000));
+    assert(cpu.alu_ctrl.bits.enable_load_cin == 1U && (cpu.alu_ctrl.bits.function_bits & 1U) == 0U);
+
+    assert(ivory_cpu_write_internal_reg(
+               &cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL,
+               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x01038400))) == IVORY_OK);
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL, &w) == IVORY_OK);
+    assert(w.q.data_type == DTP_FIXNUM && w.q.pointer == UINT32_C(0x01038400));
+    assert((cpu.alu_ctrl.bits.function_bits & 1U) == 1U);
+
+    /* 2. Multi-tier lockstep RFC 1071 IPv4 & TCP checksums (step + portable + avx512_c + avx512) */
+    static const uint32_t ipv4_hdr_zero[5] = {
+        UINT32_C(0x45000073), UINT32_C(0x00004000), UINT32_C(0x40110000),
+        UINT32_C(0xC0A80001), UINT32_C(0xC0A800C7)
+    };
+    static const uint32_t ipv4_hdr_valid[5] = {
+        UINT32_C(0x45000073), UINT32_C(0x00004000), UINT32_C(0x4011B861),
+        UINT32_C(0xC0A80001), UINT32_C(0xC0A800C7)
+    };
+    static const uint32_t tcp_seg_zero[12] = {
+        UINT32_C(0xC0A80164), UINT32_C(0xC0A801C8), UINT32_C(0x00060024),
+        UINT32_C(0xD4310050), UINT32_C(0xDEADBEEF), UINT32_C(0xCAFEBABE),
+        UINT32_C(0x5018FAF0), UINT32_C(0x00000000),
+        UINT32_C(0xFFFF0102), UINT32_C(0x80001234), UINT32_C(0x7FFF5678), UINT32_C(0xFEDCBA98)
+    };
+    static const uint32_t tcp_seg_valid[12] = {
+        UINT32_C(0xC0A80164), UINT32_C(0xC0A801C8), UINT32_C(0x00060024),
+        UINT32_C(0xD4310050), UINT32_C(0xDEADBEEF), UINT32_C(0xCAFEBABE),
+        UINT32_C(0x5018FAF0), UINT32_C(0x154E0000),
+        UINT32_C(0xFFFF0102), UINT32_C(0x80001234), UINT32_C(0x7FFF5678), UINT32_C(0xFEDCBA98)
+    };
+
+    const struct {
+        const uint32_t *words;
+        size_t          count;
+        uint32_t        expected_sum32;
+        uint16_t        expected_cksum;
+        uint32_t        expected_pre_ctl;
+        uint32_t        expected_post_ctl;
+    } vectors[4] = {
+        { ipv4_hdr_zero,  5U,  UINT32_C(0x0661413D), UINT16_C(0xB861), UINT32_C(0x01038400), UINT32_C(0x01038000) },
+        { ipv4_hdr_valid, 5U,  UINT32_C(0x0661F99E), UINT16_C(0x0000), UINT32_C(0x01038400), UINT32_C(0x01038000) },
+        { tcp_seg_zero,   12U, UINT32_C(0x4E279C8A), UINT16_C(0x154E), UINT32_C(0x01038400), UINT32_C(0x01038000) },
+        { tcp_seg_valid,  12U, UINT32_C(0x63759C8A), UINT16_C(0x0000), UINT32_C(0x01038400), UINT32_C(0x01038000) }
+    };
+
+    const char *orig_env = getenv("IVORY_ACCEL");
+    char saved_env[64] = {0};
+    bool had_env = (orig_env != NULL);
+    if (had_env) {
+        snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
+    }
+
+    static const char *const tiers[3] = { "portable", "avx512_c", "avx512" };
+    for (size_t v = 0; v < 4U; v++) {
+        /* Reference run via ivory_cpu_step */
+        IvoryCpu cpu_ref;
+        setup_block_checksum_program(&cpu_ref, &mem, &board, NULL, vectors[v].words, vectors[v].count);
+        IvoryStatus st_ref = IVORY_OK;
+        for (uint32_t step = 0U; step < 200U && !cpu_ref.halted; step++) {
+            st_ref = ivory_cpu_step(&cpu_ref);
+            if (st_ref != IVORY_OK) {
+                break;
+            }
+        }
+        assert(st_ref == IVORY_HALTED);
+        IvoryWord ref_post_ctl, ref_pre_ctl, ref_sum;
+        assert(ivory_cpu_pop(&cpu_ref, &ref_post_ctl) == IVORY_OK);
+        assert(ivory_cpu_pop(&cpu_ref, &ref_pre_ctl) == IVORY_OK);
+        assert(ivory_cpu_pop(&cpu_ref, &ref_sum) == IVORY_OK);
+        assert(ref_sum.q.data_type == DTP_FIXNUM && ref_sum.q.pointer == vectors[v].expected_sum32);
+        assert(ref_pre_ctl.q.pointer == vectors[v].expected_pre_ctl);
+        assert(ref_post_ctl.q.pointer == vectors[v].expected_post_ctl);
+        uint16_t folded = core_rfc1071_fold16(ref_sum.q.pointer);
+        uint16_t cksum = (uint16_t)(~folded & 0xFFFFU);
+        assert(cksum == vectors[v].expected_cksum);
+        if (vectors[v].expected_cksum == 0U) {
+            assert(folded == UINT16_C(0xFFFF));
+        }
+
+        /* Lockstep verification across portable, avx512_c, and avx512 */
+        for (size_t t = 0; t < 3U; t++) {
+            set_test_env_var("IVORY_ACCEL", tiers[t]);
+            IvoryDcache *dc = ivory_dcache_init();
+            assert(dc != NULL);
+            setup_block_checksum_program(&cpu, &mem, &board, dc, vectors[v].words, vectors[v].count);
+            assert(ivory_cpu_run(&cpu, 200U, 0U, false) == IVORY_HALTED);
+            IvoryWord post_ctl, pre_ctl, sum_w;
+            assert(ivory_cpu_pop(&cpu, &post_ctl) == IVORY_OK);
+            assert(ivory_cpu_pop(&cpu, &pre_ctl) == IVORY_OK);
+            assert(ivory_cpu_pop(&cpu, &sum_w) == IVORY_OK);
+            assert(sum_w.raw == ref_sum.raw);
+            assert(pre_ctl.raw == ref_pre_ctl.raw);
+            assert(post_ctl.raw == ref_post_ctl.raw);
+            assert(cpu.alu_ctrl.raw == cpu_ref.alu_ctrl.raw);
+            assert(cpu.bar[1].raw == cpu_ref.bar[1].raw);
+            assert(cpu.instr_count == cpu_ref.instr_count);
+            assert(cpu.cycle_count == cpu_ref.cycle_count);
+            assert(cpu.pc.raw == cpu_ref.pc.raw);
+            assert(cpu.sp.raw == cpu_ref.sp.raw);
+            ivory_dcache_destroy(dc);
+        }
+    }
+    set_test_env_var("IVORY_ACCEL", had_env ? saved_env : NULL);
+
+    /* 3. Hardware semantics matrix on OP_BLOCK_0..3_READ_ALU */
+    /* 3a. enable_load_cin == 0: CIN=0 stays 0 on carry-out, CIN=1 stays 1 on no carry-out */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001000));
+    g_ram[0x3900] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U);
+    g_ram[0x3901] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 5U);
+    g_ram[0x3902] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 5U);
+    assert(ivory_cpu_write_internal_reg(
+               &cpu, IVORY_REG_BAR_1,
+               ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8003900))) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xFFFFFFFF))) == IVORY_OK);
+    assert(ivory_cpu_write_internal_reg(
+               &cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL,
+               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x00038000))) == IVORY_OK); /* load_cin=0, CIN=0 */
+    hw.raw = hw_enc(OP_BLOCK_1_READ_ALU, IVORY_ADDR_FP, 2U);
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 2U, &w) == IVORY_OK);
+    assert(w.q.pointer == 0U);
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL, &w) == IVORY_OK);
+    assert(w.q.pointer == UINT32_C(0x00038000)); /* CIN still 0 */
+
+    /* Static CIN=1 with enable_load_cin=0 stays 1 across multiple non-carrying adds */
+    assert(ivory_cpu_write_internal_reg(
+               &cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL,
+               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x00038400))) == IVORY_OK);
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 2U, &w) == IVORY_OK);
+    assert(w.q.pointer == 6U); /* 0 + 5 + 1 */
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+    assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 2U, &w) == IVORY_OK);
+    assert(w.q.pointer == 12U); /* 6 + 5 + 1 */
+    assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL, &w) == IVORY_OK);
+    assert(w.q.pointer == UINT32_C(0x00038400)); /* CIN still 1 */
+
+    /* 3b. Non-adder classes (BOOL=0, BYTE=1) with enable_load_cin=1 never touch bit 10 */
+    static const uint32_t non_adder_ctls[4] = {
+        UINT32_C(0x01001800), /* BOOL fn_bits=6 (bit10=0), load_cin=1 */
+        UINT32_C(0x01001C00), /* BOOL fn_bits=7 (bit10=1), load_cin=1 */
+        UINT32_C(0x01005800), /* BYTE fn_bits=6 (bit10=0), load_cin=1 */
+        UINT32_C(0x01005C00)  /* BYTE fn_bits=7 (bit10=1), load_cin=1 */
+    };
+    for (size_t i = 0; i < 4U; i++) {
+        g_ram[0x3910] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xFFFFFFFF));
+        assert(ivory_cpu_write_internal_reg(
+                   &cpu, IVORY_REG_BAR_1,
+                   ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8003910))) == IVORY_OK);
+        assert(ivory_cpu_write_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 2U,
+                                     ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xFFFFFFFF))) == IVORY_OK);
+        assert(ivory_cpu_write_internal_reg(
+                   &cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL,
+                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, non_adder_ctls[i])) == IVORY_OK);
+        assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+        assert(ivory_cpu_read_internal_reg(&cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL, &w) == IVORY_OK);
+        assert(w.q.pointer == non_adder_ctls[i]);
+    }
+
+    /* 3c. Subtraction (op2_invert=1, fn_bits=5) uninverted cout & all 4 BARs (OP_BLOCK_0..3_READ_ALU) */
+    static const uint8_t block_alu_ops[4] = {
+        OP_BLOCK_0_READ_ALU, OP_BLOCK_1_READ_ALU, OP_BLOCK_2_READ_ALU, OP_BLOCK_3_READ_ALU
+    };
+    static const uint16_t bar_regs[4] = {
+        IVORY_REG_BAR_0, IVORY_REG_BAR_1, IVORY_REG_BAR_2, IVORY_REG_BAR_3
+    };
+    for (uint32_t b = 0U; b < 4U; b++) {
+        g_ram[0x3920] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 10U); /* 3 - 10 -> borrow (cout=0) */
+        g_ram[0x3921] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 2U);  /* 5 - 2 - 1 = 2 -> no borrow (cout=1) */
+        assert(ivory_cpu_write_internal_reg(
+                   &cpu, bar_regs[b],
+                   ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8003920))) == IVORY_OK);
+        assert(ivory_cpu_write_internal_reg(
+                   &cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL,
+                   ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+                                   UINT32_C(0x01039400))) == IVORY_OK); /* adder, op2_invert=1, cin=1, load_cin=1 */
+        assert(ivory_cpu_write_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 2U,
+                                     ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 3U)) == IVORY_OK);
+        hw.raw = hw_enc(block_alu_ops[b], IVORY_ADDR_FP, 2U);
+        assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+        assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 2U, &w) == IVORY_OK);
+        assert(w.q.pointer == UINT32_C(0xFFFFFFF9));
+        assert((cpu.alu_ctrl.bits.function_bits & 1U) == 0U);
+
+        assert(ivory_cpu_write_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 2U,
+                                     ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 5U)) == IVORY_OK);
+        assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+        assert(ivory_cpu_read_stack(&cpu, (uint32_t)cpu.fp.q.pointer + 2U, &w) == IVORY_OK);
+        assert(w.q.pointer == 2U);
+        assert((cpu.alu_ctrl.bits.function_bits & 1U) == 1U);
+    }
+
+    /* 3d. Trapping OP_BLOCK_1_READ_ALU (enable_condition_exception=1 on SIGNED-OVERFLOW) preserves pre-CIN */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001000));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ARITH_EXCEPTION_BASE] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8001080));
+    g_ram[0x3930] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x80000000));
+    assert(ivory_cpu_write_internal_reg(
+               &cpu, IVORY_REG_BAR_1,
+               ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8003930))) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x80000000))) == IVORY_OK);
+    /* enable_load_cin=1, enable_condition_exception=1, cond=3 (SIGNED-OVERFLOW), adder, CIN=0 */
+    assert(ivory_cpu_write_internal_reg(
+               &cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL,
+               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x01838000))) == IVORY_OK);
+    hw.raw = hw_enc(OP_BLOCK_1_READ_ALU, IVORY_ADDR_FP, 2U);
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_TRAP_TAKEN);
+    assert(cpu.alu_ctrl.raw == UINT32_C(0x01838000)); /* CIN NOT modified on trap */
+    assert(cpu.bar[1].q.pointer == UINT32_C(0xF8003930)); /* BAR1 NOT incremented on trap */
+
+    /* 3e. OP_BLOCK_1_READ_TEST with adder + enable_load_cin=1: fallthrough, branch-taken, and trap */
+    reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8001000));
+    cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+    g_trap_mem[IVORY_TRAP_ERROR] =
+        ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8001090));
+    /* Slot 0: 0xFFFFFFFF + 2 = 1 (cout=1, res!=0 -> fallthrough, CIN 0->1)
+     * Slot 1: 0xFFFFFFFF + 0 + 1 = 0 (cout=1, res==0 -> branch-taken!)
+     * Slot 2: 0x00000001 + 2 + 1 = 4 (cout=0, res!=0 -> fallthrough, CIN 1->0) */
+    g_ram[0x3940] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xFFFFFFFF));
+    g_ram[0x3941] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x00000001));
+    g_ram[0x3942] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xFFFFFFFF));
+    assert(ivory_cpu_write_internal_reg(
+               &cpu, IVORY_REG_BAR_1,
+               ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, UINT32_C(0xF8003940))) == IVORY_OK);
+    /* cond=6 (ZERO), adder, CIN=0, enable_load_cin=1 -> 0x01068000 */
+    assert(ivory_cpu_write_internal_reg(
+               &cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL,
+               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x01068000))) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_EVEN_PC, UINT32_C(0xF8001777))) == IVORY_OK);
+    assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 2U)) == IVORY_OK);
+    hw.raw = hw_imm10(OP_BLOCK_1_READ_TEST, (uint16_t)(IVORY_MEM_RAW_READ << 6));
+    /* Slot 0: 0xFFFFFFFF + 2 + 0 = 1 (cout=1, fallthrough -> CIN becomes 1) */
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001000));
+    assert((cpu.alu_ctrl.bits.function_bits & 1U) == 1U);
+    /* Slot 1: 1 + 2 + 1 = 4 (cout=0, fallthrough -> CIN becomes 0) */
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001000));
+    assert((cpu.alu_ctrl.bits.function_bits & 1U) == 0U);
+    /* Slot 2 with op2=1: 0xFFFFFFFF + 1 + 0 = 0 (cout=1, ZERO met -> branch taken, CIN becomes 1) */
+    assert(ivory_cpu_write_stack(&cpu, (uint32_t)cpu.sp.q.pointer,
+                                 ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U)) == IVORY_OK);
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_OK);
+    assert(cpu.pc.q.pointer == UINT32_C(0xF8001777));
+    assert((cpu.alu_ctrl.bits.function_bits & 1U) == 1U);
+
+    /* Bad non-PC target_pc traps BEFORE loading CIN (CIN=0 stays 0 despite cout=1) */
+    assert(ivory_cpu_write_internal_reg(
+               &cpu, IVORY_REG_ALU_AND_ROTATE_CONTROL,
+               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x01068000))) == IVORY_OK);
+    assert(ivory_cpu_write_stack(&cpu, (uint32_t)cpu.sp.q.pointer - 1U,
+                                 ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+    assert(ivory_isa_exec_sys(&cpu, hw) == IVORY_TRAP_TAKEN);
+    assert((cpu.alu_ctrl.bits.function_bits & 1U) == 0U);
+
+    printf("PASS: test_alu_enable_load_cin_and_checksums\n");
+}
+
 int main(void) {
     test_cold_boot_and_internal_regs();
     test_stack_cache_spill_and_fill();
@@ -3401,6 +3727,7 @@ int main(void) {
     test_zen4_asm_lockstep();
     test_ifetch_transport_stack_reloc_and_nmi_wake();
     test_wtl3164_fpa_hardware_fidelity();
+    test_alu_enable_load_cin_and_checksums();
     printf("test_cpu_core: ALL TESTS PASSED\n");
     return 0;
 }

@@ -2215,12 +2215,187 @@ static void test_error_trap_microstates(void) {
     CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_ASSOC_LIST_ELEMENT_NOT_LIST);
 }
 
+static uint16_t rfc1071_fold16(uint32_t sum32) {
+    uint32_t s = (sum32 & 0xFFFFU) + (sum32 >> 16);
+    s = (s & 0xFFFFU) + (s >> 16);
+    return (uint16_t)(s & 0xFFFFU);
+}
+
+static void test_alu_enable_load_cin(void) {
+    IvoryCpu cpu;
+
+    /* Exact Genera 8.3 TCP::BLOCK-CHECKSUM control word (#x01038000):
+     * enable_load_cin=1 (bit 24), condition=3 (SIGNED-OVERFLOW, bits 20:16),
+     * function_class=2 (ADDER, bits 15:14), function_bits=0 (OP2, PASS, CIN=0). */
+    const uint32_t cksum_ctl = make_alu_ctl(0, 0, 0, 2, 3, 0, 0, 0, 1);
+    CHECK(cksum_ctl == UINT32_C(0x01038000));
+
+    /* 1. Classic 20-byte IPv4 header RFC 1071 checksum (compute + verify) via OP_ALU + OP_ALU 0 */
+    static const uint32_t ipv4_hdr_zero[5] = {
+        UINT32_C(0x45000073), UINT32_C(0x00004000), UINT32_C(0x40110000),
+        UINT32_C(0xC0A80001), UINT32_C(0xC0A800C7)
+    };
+    static const uint32_t ipv4_hdr_valid[5] = {
+        UINT32_C(0x45000073), UINT32_C(0x00004000), UINT32_C(0x4011B861),
+        UINT32_C(0xC0A80001), UINT32_C(0xC0A800C7)
+    };
+    static const uint8_t ipv4_expected_cin[5] = { 0U, 0U, 0U, 1U, 1U };
+
+    cpu_init_test(&cpu);
+    cpu.alu_ctrl.raw = cksum_ctl;
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    for (size_t i = 0; i < 5U; i++) {
+        mem_put(cpu.fp.q.pointer + 1U, TEST_FIX((int32_t)ipv4_hdr_zero[i]));
+        CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+        CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == ipv4_expected_cin[i]);
+        CHECK(((cpu.alu_ctrl.raw >> 10) & 1U) == ipv4_expected_cin[i]);
+    }
+    /* Pending carry before final %ALU 0 */
+    CHECK((cpu.alu_ctrl.raw & (UINT32_C(1) << 10)) != 0U);
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK((cpu.alu_ctrl.raw & (UINT32_C(1) << 10)) == 0U);
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == UINT32_C(0x0661413D));
+    CHECK((uint16_t)(~rfc1071_fold16(ivory_cpu_tos(&cpu).q.pointer) & 0xFFFFU) == UINT16_C(0xB861));
+
+    /* Verify checksummed IPv4 header folds to 0xFFFF (~0xFFFF == 0x0000) */
+    cpu_init_test(&cpu);
+    cpu.alu_ctrl.raw = cksum_ctl;
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    for (size_t i = 0; i < 5U; i++) {
+        mem_put(cpu.fp.q.pointer + 1U, TEST_FIX((int32_t)ipv4_hdr_valid[i]));
+        CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    }
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == UINT32_C(0x0661F99E));
+    CHECK(rfc1071_fold16(ivory_cpu_tos(&cpu).q.pointer) == UINT16_C(0xFFFF));
+    CHECK((uint16_t)(~rfc1071_fold16(ivory_cpu_tos(&cpu).q.pointer) & 0xFFFFU) == UINT16_C(0x0000));
+
+    /* 2. TCP segment (IPv4 pseudo-header + TCP header + 16B payload, multiple 0->1, 1->1, 1->0 carries) */
+    static const uint32_t tcp_words_zero[12] = {
+        UINT32_C(0xC0A80164), UINT32_C(0xC0A801C8), UINT32_C(0x00060024),
+        UINT32_C(0xD4310050), UINT32_C(0xDEADBEEF), UINT32_C(0xCAFEBABE),
+        UINT32_C(0x5018FAF0), UINT32_C(0x00000000),
+        UINT32_C(0xFFFF0102), UINT32_C(0x80001234), UINT32_C(0x7FFF5678), UINT32_C(0xFEDCBA98)
+    };
+    static const uint8_t tcp_expected_cin[12] = { 0U, 1U, 0U, 1U, 1U, 0U, 1U, 0U, 1U, 0U, 1U, 1U };
+
+    cpu_init_test(&cpu);
+    cpu.alu_ctrl.raw = cksum_ctl;
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    for (size_t i = 0; i < 12U; i++) {
+        mem_put(cpu.fp.q.pointer + 1U, TEST_FIX((int32_t)tcp_words_zero[i]));
+        CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+        CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == tcp_expected_cin[i]);
+    }
+    /* Final %ALU 0 folds pending CIN=1 into 0x4E279C89 -> 0x4E279C8A and clears CIN -> 0 */
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == UINT32_C(0x4E279C89));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == UINT32_C(0x4E279C8A));
+    CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == 0U);
+    uint16_t tcp_cksum = (uint16_t)(~rfc1071_fold16(ivory_cpu_tos(&cpu).q.pointer) & 0xFFFFU);
+    CHECK(tcp_cksum == UINT16_C(0x154E));
+
+    /* Verify checksummed TCP segment yields 0xFFFF (~0xFFFF == 0x0000) */
+    cpu_init_test(&cpu);
+    cpu.alu_ctrl.raw = cksum_ctl;
+    ivory_cpu_push(&cpu, TEST_FIX(0));
+    for (size_t i = 0; i < 12U; i++) {
+        uint32_t w = (i == 7U) ? ((uint32_t)tcp_cksum << 16) : tcp_words_zero[i];
+        mem_put(cpu.fp.q.pointer + 1U, TEST_FIX((int32_t)w));
+        CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    }
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == UINT32_C(0x63759C8A));
+    CHECK(rfc1071_fold16(ivory_cpu_tos(&cpu).q.pointer) == UINT16_C(0xFFFF));
+
+    /* Corner case: %ALU 0 with sum=0xFFFFFFFF and CIN=1 wraps to 0x00000000 and keeps CIN=1 */
+    cpu_init_test(&cpu);
+    cpu.alu_ctrl.raw = cksum_ctl | (UINT32_C(1) << 10);
+    ivory_cpu_push(&cpu, TEST_FIX((int32_t)UINT32_C(0xFFFFFFFF)));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 0)) == IVORY_OK);
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == 0U);
+    CHECK((cpu.alu_ctrl.raw & (UINT32_C(1) << 10)) != 0U);
+
+    /* 3. enable_load_cin == 0: CIN stays fixed at static fn_bits<0> (never overwritten!) */
+    cpu_init_test(&cpu);
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 0 /* CIN=0 */, 2 /* ADDER */, 3, 0, 0, 0, 0 /* load_cin=0 */);
+    ivory_cpu_push(&cpu, TEST_FIX((int32_t)UINT32_C(0xFFFFFFFF)));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 1)) == IVORY_OK);
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == 0U);
+    CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == 0U); /* Carry-out NOT loaded */
+
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 1 /* CIN=1 */, 2 /* ADDER */, 3, 0, 0, 0, 0 /* load_cin=0 */);
+    ivory_cpu_push(&cpu, TEST_FIX(10));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 5)) == IVORY_OK);
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == 16U); /* 10 + 5 + 1 */
+    CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == 1U); /* Static CIN=1 NOT cleared */
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 5)) == IVORY_OK);
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == 22U); /* 16 + 5 + 1 */
+    CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == 1U);
+
+    /* 4. Non-adder classes (BOOL=0, BYTE=1, MUL/DIV=3) with enable_load_cin=1 must NOT touch bit 10 */
+    static const uint8_t non_adder_classes[3] = { 0U, 1U, 3U };
+    for (size_t c = 0; c < 3U; c++) {
+        for (uint8_t bit0 = 0U; bit0 <= 1U; bit0++) {
+            cpu_init_test(&cpu);
+            cpu.alu_ctrl.raw = make_alu_ctl(0, 0, (uint8_t)(0x06U | bit0), non_adder_classes[c],
+                                            0, 0, 0, 0, 1 /* load_cin=1 */);
+            uint32_t raw_before = cpu.alu_ctrl.raw;
+            ivory_cpu_push(&cpu, TEST_FIX((int32_t)UINT32_C(0xFFFFFFFF)));
+            CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 1)) == IVORY_OK);
+            CHECK(cpu.alu_ctrl.raw == raw_before);
+        }
+    }
+
+    /* 5. Subtraction / inverted op2 (op2_invert=1, fn_bits=0x5): raw cout uninverted (1=no-borrow, 0=borrow) */
+    cpu_init_test(&cpu);
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 0x05U /* op2_invert=1, op2_zero=0, cin=1 */,
+                                    2 /* ADDER */, 3, 0, 0, 0, 1 /* load_cin=1 */);
+    /* 10 - 3 = 7, no borrow -> cout=1 -> bit 10 stays 1 */
+    ivory_cpu_push(&cpu, TEST_FIX(10));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 3)) == IVORY_OK);
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == 7U);
+    CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == 1U);
+
+    /* Multi-word 64-bit subtraction: (0x00000005_00000003) - (0x00000002_0000000A) = 0x00000002_FFFFFFF9 */
+    ivory_cpu_push(&cpu, TEST_FIX(3));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 10)) == IVORY_OK);
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == UINT32_C(0xFFFFFFF9));
+    CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == 0U); /* borrow -> cout=0 */
+    ivory_cpu_push(&cpu, TEST_FIX(5));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 2)) == IVORY_OK);
+    CHECK(ivory_cpu_tos(&cpu).q.pointer == 2U); /* 5 + (~2) + 0 = 5 - 2 - 1 = 2 */
+    CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == 1U); /* no borrow -> cout=1 */
+
+    /* 6. Trapping %ALU (enable_condition_exception=1 when cond met) preserves pre-instruction CIN */
+    cpu_init_test(&cpu);
+    trap_reset();
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 0 /* CIN=0 */, 2 /* ADDER */,
+                                    3 /* SIGNED-OVERFLOW */, 0, 0, 1 /* exc=1 */, 1 /* load_cin=1 */);
+    /* 0x80000000 + 0x80000000 -> signed_overflow=1 AND carry_out=1; must trap and keep CIN=0! */
+    mem_put(cpu.fp.q.pointer + 1U, TEST_FIX((int32_t)UINT32_C(0x80000000)));
+    ivory_cpu_push(&cpu, TEST_FIX((int32_t)UINT32_C(0x80000000)));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_FP, 1)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_ALU));
+    CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == 0U);
+
+    /* Also test ZERO condition trap with carry_out=1 (0xFFFFFFFF + 1 == 0) keeping pre-CIN=0 */
+    trap_reset();
+    cpu.alu_ctrl.raw = make_alu_ctl(0, 0, 0 /* CIN=0 */, 2 /* ADDER */,
+                                    6 /* ZERO */, 0, 0, 1 /* exc=1 */, 1 /* load_cin=1 */);
+    ivory_cpu_push(&cpu, TEST_FIX((int32_t)UINT32_C(0xFFFFFFFF)));
+    CHECK(ivory_isa_exec_arith(&cpu, make_stack_instr(OP_ALU, IVORY_ADDR_IMMEDIATE, 1)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == (IVORY_TRAP_INSTR_EXCEPTION_BASE + OP_ALU));
+    CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == 0U);
+}
+
 int main(void) {
     RUN_TEST(test_format1_addressing_and_stack_ops);
     RUN_TEST(test_predicates_canonical_t_nil_and_order);
     RUN_TEST(test_branches_and_loops);
     RUN_TEST(test_arith_fixnum_and_traps);
     RUN_TEST(test_arith_alu_byte_and_bignum);
+    RUN_TEST(test_alu_enable_load_cin);
     RUN_TEST(test_lisp_lists_and_allocation);
     RUN_TEST(test_lisp_arrays_and_fast_aref);
     RUN_TEST(test_lisp_lexical_instance_logic_and_dispatch);
