@@ -16,10 +16,13 @@ description: "Use when modifying or testing the SDL3 console, microui workbench 
 - **Mouse-capture ↔ UI button-up handshake**: Whenever `sdl_console.c` enters relative mouse capture on `SDL_EVENT_MOUSE_BUTTON_DOWN`, immediately forward a synthetic `SDL_EVENT_MOUSE_BUTTON_UP` to `state->overlay.handle_event` so `microui` does not retain a stuck `MU_MOUSE_LEFT` after Right-Ctrl release.
 
 ## 3. Overlay Decoupling & Cross-Platform Verification
-- **Strict SDL decoupling**: Keep `emu/build/obj/sdl_console.o` free of `mu_` / `ui_workbench_` / `emu_script_` imports (`nm -u emu/build/obj/sdl_console.o`) and keep pure hardware captures (`1084x840` trim / `1152x924` full) free of the `28 px` (`XL1200_TOP_MENUBAR_HEIGHT`) top menubar.
+- **Strict SDL decoupling & dual-head mouse**: Keep both `emu/build/obj/sdl_console.o` and `emu/build/obj/sdl_audio.o` free of `mu_` / `ui_workbench_` / `s7_` / `emu_script_` imports (`nm -u`), keep pure hardware captures (`1084x840` trim / `1152x924` full) free of the `28 px` (`XL1200_TOP_MENUBAR_HEIGHT`) top menubar, and route both B&W and Color windows through the single SLB relative mouse queue (`captured_win_id`) without synthetic host cursors.
 - **MinGW-w64 & portability traps**:
   - Use bounded precision (`%.*s` / `%.Ns`) in `snprintf` calls formatting 512–1024 B paths so MinGW-w64 `-Werror=format-truncation` stays clean.
   - `emu_atomic_replace()` returns `0` on success (POSIX `rename` convention, not `bool`).
+- **macOS & Clang portability traps (`emu_os.h`, `eth_slirp.c`, `emu/Makefile`)**:
+  - On `__APPLE__`, define `_DARWIN_C_SOURCE 1` (not bare `_POSIX_C_SOURCE`), use `pthread_cond_timedwait_relative_np` (macOS lacks `pthread_condattr_setclock`), guard `INADDR_LOOPBACK` under `-std=c11`, and never pass GCC-only `-ffat-lto-objects` to Clang/Apple Clang (`CC_IS_CLANG` selects `-flto`).
+  - Never swallow `eth_slirp.c` compile errors into a silent stub fallback in `emu/Makefile`; gate on `pkg-config --exists slirp` with an explicit build notice when absent so real compile errors fail loudly.
 - **Dual-platform CI check**: After any host-shell, UI, or portability edit, verify both Linux and Windows/Wine:
   ```bash
   nix develop --command make -C emu -j"$(nproc)" all test

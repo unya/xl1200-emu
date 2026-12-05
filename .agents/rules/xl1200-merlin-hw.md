@@ -37,3 +37,11 @@ Peripherals are accessed via `DTP-PHYSICAL-ADDRESS`:
 - Merlin's SCSI SRAM ring buffer is `32 KiB`, whereas Genera streams (such as `iso9660-input-stream-mixin`) issue `64 KiB` `READ_10`/`READ_6` requests.
 - When chunk DMA reaches transfer count `0` with remaining data, pause at **`CMD_PHASE = 0x46`** and raise status **`0x49`** (Data-In) / **`0x48`** (Data-Out) while staying connected; Genera drains/refills SRAM, writes **`CMD_PHASE = 0x45`**, and resumes cleanly on `Select-and-Transfer` (`scsi-transfer-reconnect`).
 - Because `scsi-transfer-reconnect` clears `DEST_ID<2:0>` to `0`, track the active target in bus-isolated `WD_REG_INT_ACTIVE_TARGET` (`0x1DU`).
+
+## 5. NVRAM RTC, Console Audio, VMEbus Cards & Genera Distribution Media
+- **MK48T02 NVRAM RTC Default**: `nvram->time_offset_sec` MUST default to `0` (authentic unshifted host UTC); `-28y` shifting (`--rtc-y2k-shift` / Machine Setup checkbox) must remain strictly opt-in.
+- **SLB Console Audio (`0x4402C000<3:4>` & SLB `0x92`)**: `VIDEO_CTRL<3:4>` drives the 880/1320 Hz beeper; SLB `0x92` (`%CONSOLE-SET-VOLUME`) encodes **inverted 6-bit attenuation** (`0`/`1` = loudest, `63` = mute per `sys/console.lisp:145-151` & FEP 3.30 boot `0x92 0x00`).
+- **VMEbus Card Core Decoupling (`vme_*.c`)**: Never call `merlin.o`-only helpers such as `merlin_refresh_irq_cache()` from VME card drivers (breaks standalone `test_mem` linkage); call `vme_bus_refresh_irqs()` + `vme_bus_pending_merlin_irqs()` and update `board->irq_active_cached` bits `0x0C` directly.
+- **Genera FEPFS & Distribution `.TAPE` Encoding (`ivory-fep-convert`)**:
+  - FEPFS (`FEPn:`) is flat-root with **4-char max file types** and performs zero newline/tab translation. Host text/Lisp files injected into FEPFS (`--inject --text`) or uncompressed `EMBEDDED-LENGTH-STREAM VERSION 1` `.TAPE` images MUST apply only the exact raw-byte 6-byte `si:*unix-translation-table*` (`0x0A↔0x8D`, `0x09↔0x89`, `0x08↔0x88`, `0x0C↔0x8C`, `0x0D↔0x8A`, `0x7F↔0x87`), preserving embedded LispM bytes (`0x1C` `≤`, `0x1D` `≥`, `0x18`/`0x19`) verbatim.
+  - `.IBIN` files in Distribution `.TAPE` manifests (`bin16`) require package-qualified `:ELEMENT-TYPE (LISP:UNSIGNED-BYTE 16)` (since `with-standard-io-environment` binds `*package*` to `ZL-USER`) and `:LENGTH-IN-BYTES = file_bytes / 2` (16-bit halfword count).
