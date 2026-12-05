@@ -455,6 +455,8 @@ Returns (VALUES seq-text ipu-text recognized-p target-addr)."
                (tgt nil))
            (cond
              ;; 01 c imm5: short forward branch on condition
+             ;; XL-8236 p.27: if c != cond then fall through else branch
+             ;; (confirmed by PHOTON-DIAGNOSTICS:Ucode-Cond-Bit-Test & Ext4-Interrupt-Test)
              ((= hi2 #b01)
               (let* ((c    (ldb (byte 1 29) u32))
                      (imm5 (ldb (byte 5 24) u32))
@@ -462,8 +464,8 @@ Returns (VALUES seq-text ipu-text recognized-p target-addr)."
                 (setf tgt dest
                       seq-txt (format nil "~A ~A"
                                       (if cop-p
-                                          (if (= c 0) "bfpt" "bfpf")
-                                          (if (= c 0) "bt" "bf"))
+                                          (if (= c 1) "bfpt" "bfpf")
+                                          (if (= c 1) "bt" "bf"))
                                       (format-target dest sym-fn)))))
 
              ;; 001 imm5: decrement stack & short backward branch (1-extended imm5: -32..-1)
@@ -500,11 +502,11 @@ Returns (VALUES seq-text ipu-text recognized-p target-addr)."
                 (#x05 (setf seq-txt "revneut"))
                 (#x06 (setf seq-txt "cont"))
                 (#x07 (setf seq-txt "loop"))
-                (#x08 (setf seq-txt (if cop-p "endloop.fpt" "endloop.t")))
+                (#x08 (setf seq-txt (if cop-p "endloop.fpf" "endloop.f")))
                 (#x09 (setf seq-txt "st"))
                 (#x0A (setf seq-txt "bsrstk"))
                 (#x0B (setf seq-txt "ovneut"))
-                (#x0C (setf seq-txt (if cop-p "endloop.fpf" "endloop.f")))
+                (#x0C (setf seq-txt (if cop-p "endloop.fpt" "endloop.t")))
                 (#x0D (setf seq-txt "rts"))
                 (#x0E (setf seq-txt "brstkp"))
                 (#x0F (setf seq-txt "ovneuti"))
