@@ -26,6 +26,7 @@
 
 (let ((dir (make-pathname :name nil :type nil :defaults *load-truename*)))
   (load (merge-pathnames "test-ivory-isa.lisp" dir))
+  (load (merge-pathnames "test-framethrower.lisp" dir))
   (load (merge-pathnames "test-formats.lisp" dir))
   (load (merge-pathnames "test-ibin.lisp" dir)))
 

@@ -15,6 +15,7 @@
                 "arch/ivory/opcodes.lisp"
                 "arch/ivory/codec.lisp"
                 "arch/ivory/macros.lisp"
+                "arch/framethrower/xl8000.lisp"
                 "arch/framethrower/backend.lisp"
                 "formats/raw-words.lisp"
                 "formats/ifep-prom.lisp"

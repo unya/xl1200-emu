@@ -17,10 +17,10 @@ flowchart LR
     subgraph PHOTON["Photon Board (8 MB VRAM, 1-4 boards)"]
         direction TB
         DP["1. Direct VME -> 8x Drawing Processors (DPs)<br/>DISPLAY-MEMORY-MODE-0..7, MODE-0 ALU/Masks<br/>Fill Windows (+0x80000 / +0x100000 / +0x180000)"]
-        ASQ["2. Address Sequencer (ASQ)<br/>56-bit Microcode (Bank 0/1, 32 KW+)<br/>32 GP Regs + Diff Engine + Addr Gen + Opt FPU"]
+        ASQ["2. Address Sequencer (ASQ)<br/>Weitek XL-8136 PSU + XL-8137 IPU + Photon ASQ ASIC<br/>56-bit Microcode (32b XL-8000 + 24b Bank 1), Opt XL-3132 FPU"]
         SPAD["Scratchpad SRAM (+0x00800000 / Broadcast +0x00700000)<br/>*MAIN-QUEUE* (0x2000..0x401B)<br/>*VERTICAL-QUEUE* (0x1800..0x1FFF)<br/>*BIT-QUEUE* (0x1000..0x17FF)"]
         VRAM["8 MB VRAM<br/>(Plane / Pixel / Component / Folded)"]
-        VDP["3. Video Display Processor (VDP)<br/>10-word BIT VIDEO-BLOCK Scanout<br/>4x 8-bit Parallel RAMDACs (+0x00840360..363)"]
+        VDP["3. Video Display Processor (VDP)<br/>2x L1A3707 VDP + 10-word BIT Scanout<br/>4x Brooktree Bt462KG135 RAMDACs + Bt438KC"]
     end
 
     HOST -->|"VRAM / MODE-0 Fill"| DP --> VRAM
@@ -44,15 +44,16 @@ Each Photon board runs **three distinct hardware pipelines**:
 - Writing 1-bit masks to the `MODE-0` hardware Fill windows (`FILL-EXPAND` `+0x80000`, `FILL-MASK` `+0x100000`, `FILL-INVERSE` `+0x180000`) expands 32 pixels per VME word directly through `DP-ALU` and `PLANE-MASK` — even when `remote-drawing-enabled = nil`.
 
 ### 1.2 Address Sequencer (ASQ) Microcoded Execution Pipeline
-- The **ASQ** is a proprietary horizontal microengine executing **56-bit microinstructions** from a 32 KW+ dual-bank store:
-  - `MICROCODE-BANK-0` (`+0x00880000`): bits `<31:0>`
-  - `MICROCODE-BANK-1` (`+0x008C0000`): bits `<55:32>` (stored in `<23:0>`)
+- Confirmed from Photon board photography (`PCBA 170857`, `S/N 388`, 1990) and Weitek XL-Series documentation, the **ASQ** combines a **Weitek `XL-8136` Program Sequencing Unit (PSU)**, a **Weitek `XL-8137` 32-bit Integer Processing Unit (IPU)**, and Symbolics' custom **`PHOTON ASQ` companion ASIC**, executing **56-bit horizontal microinstructions** from a 32 KW+ dual-bank store:
+  - `MICROCODE-BANK-0` (`+0x00880000`): bits `<31:0>` — native **32-bit Weitek `XL-8136` + `XL-8137`** instruction word (long sequencer/transfer ops or 8-bit sequencer op + 24-bit IPU op).
+  - `MICROCODE-BANK-1` (`+0x008C0000`): bits `<55:32>` (stored in `<23:0>`) — **24-bit Photon horizontal control word** (scratchpad read/write strobes `<19:18>`, Difference Engine `<17>`, DP Addr Gen `<16>`, Addr Gen `<21:20>`, Pixel Pipe `<15:7>`, DP command `<5:0>`).
 - Controlled via `MAIN-CONTROL` (`+0x00840300`): `RUN <18>`, `ASQ-RESET <8>` (active-low; reset starts at PC `0`), `SINGLE-STEP <9>`, and `ASQ-COMMUNICATION` (`+0x0084020C`, 4-bit ASQ/Bus status nibbles).
-- **Internal Microarchitecture** (confirmed from diagnostic register opcodes `91..211` in `command-queue.ibin`):
-  - 32 general-purpose registers (`R0..R31`) + 4 banked/prime registers (`R28P..R31P`), context-saved in Scratchpad `*REGISTER-SAVE-RESTORE*` (`0x401C..0x403B`).
-  - Dedicated hardware functional units: **Difference Engine**, **Address Generator**, **DP Address Generator**, **Pixel Multiplier**, **Framegrabber counters**, and **Sync/Blank Timing**, plus status/control registers (`SSR`, `TIM`, `IEA`, `IFA`, `PSR`, `ADR`, `AM`, `AL`).
-  - Optional **FPU daughterboard** (`FPU-CONTROL` `+0x008403C0`, scratch area `*FPU-SCRATCH*` `0x0000..0x0FFF`) for 3D transforms (`opcodes 263..288`).
-- **Undocumented (`TBD`)**: Neither `I_Machine/` nor `genera-original/` documents the **56-bit ASQ microinstruction bit-field ISA** or pipeline/delay-slot semantics. Two hardware revisions exist (`SERIAL-NUMBER < 400` = Rev 1, `>= 400` = Rev 2), shipping with separate `Photon-Main-Microcode` builds.
+- **Internal Microarchitecture** (confirmed across both board silicon and diagnostic opcodes `91..211` in `command-queue.ibin`):
+  - **Weitek `XL-8137` 36×32 register file**: `R0..R31` + 4 shadow/banked registers (`R28P..R31P` swapped via `swbank`), plus `.psr`, `.adr`, `.am`, `.al`, `.flr`, `.sar`, context-saved in Scratchpad `*REGISTER-SAVE-RESTORE*` (`0x401C..0x403B`).
+  - **Weitek `XL-8136` sequencer state**: 32-deep hardware call/loop stack, `.ssr`, `.tim`, `.iea`, `.ifa`, `.brk`, `.ibr`, and `bsrstk` (`0x0A`) dynamic stack-call dispatch.
+  - **Custom `PHOTON ASQ` external registers** (accessed via `XL-8136` external register transfers `extn`): **Difference Engine**, **Address Generator**, **DP Address Generator**, **Pixel Multiplier**, **Framegrabber counters**, and **Sync/Blank Timing**.
+  - Optional **Weitek `XL-3132` (`WTL 3132`) FPU** (144-pin PGA socket, `FPU-CONTROL` `+0x008403C0`, scratch area `*FPU-SCRATCH*` `0x0000..0x0FFF`) for 3D transforms (`opcodes 263..288`).
+- **Full Disassembly**: `tools/ivasm/bin/ivasm disasm-asq` decodes **100% (`153,198 / 153,198` words, `0` unknown)** of `microload-74.ibin` (both Rev 1 `< 400` and Rev 2 `>= 400` builds) and `i328-framethrower.sync.~1~` (`418 / 418` words). See [Volume 7 §8.4](hardware-reference/07-vme-color-graphics.md#84-decoded-56-bit-asq-microinstruction-isa-weitek-xl-8136--xl-8137--photon-bank-1) for the full ISA breakdown and external register map.
 
 ### 1.3 Video Display Processor (VDP) + Block Index Table (BIT) Scanout Pipeline
 - Rather than a fixed single framebuffer origin, ASQ sync microcode walks a **circular linked list of 10-word `VIDEO-BLOCK` descriptors** in Scratchpad `*BIT-QUEUE*` (`0x1000..0x17FF`), headed by `*BIT-FRAME-POINTER*` (`0x403F`).
@@ -144,7 +145,7 @@ Both files are standard **Genera Ivory FASL v5 data containers** containing zero
 
 ## 4. Practical Implications for C11 Emulation
 
-Because the **56-bit ASQ ISA is undocumented** while the **ring-buffer protocol, BIT scanout, and all 289 command opcodes + packet layouts are 100% recoverable** via `tools/ivasm/bin/ivasm unbin --forms` / `--disasm-only`, FrameThrower emulation maps cleanly onto three incremental milestones (tracked in [`docs/color-graphics-plan.md`](color-graphics-plan.md#6-phase-4-symbolics-framethrower-photon--avp)):
+Although the **56-bit ASQ ISA (`Weitek XL-8136` + `XL-8137` + Photon Bank 1)** is now 100% disassembled in [`tools/ivasm/`](ivory-assembler.md) (`ivasm disasm-asq`), **Command-Queue HLE** remains the cleanest and fastest C11 emulation architecture (implemented and live-verified across Milestones 4a–4c in `emu/src/vme_framethrower.c`, tracked in [`docs/color-graphics-plan.md`](color-graphics-plan.md#6-phase-4-symbolics-framethrower-photon--avp)):
 
 | Milestone | Target Mode | Required Hardware / Queue Emulation |
 | :--- | :--- | :--- |

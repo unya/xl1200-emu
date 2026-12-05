@@ -14,7 +14,7 @@
   '(:word-bits 32 :slots (:word) :endian :little :engine :am2910-sync-sequencer))
 
 (defmethod arch-word-spec ((arch framethrower-asq-architecture))
-  '(:word-bits 32 :slots (:word) :endian :little :engine :photon-asq-microcode))
+  '(:word-bits 32 :slots (:word) :endian :little :engine :weitek-xl8136-xl8137-photon-asq))
 
 (defmethod arch-format-word ((arch framethrower-avp-architecture) word vma &key comment)
   (if comment
@@ -22,9 +22,18 @@
       (format nil "  (avp-word #x~8,'0X) ; #x~4,'0X" (logand word #xFFFFFFFF) vma)))
 
 (defmethod arch-format-word ((arch framethrower-asq-architecture) word vma &key comment)
-  (if comment
-      (format nil "  (asq-word #x~8,'0X) ; #x~4,'0X ~A" (logand word #xFFFFFFFF) vma comment)
-      (format nil "  (asq-word #x~8,'0X) ; #x~4,'0X" (logand word #xFFFFFFFF) vma)))
+  (multiple-value-bind (seq ipu ok tgt) (decode-xl8136-word word vma)
+    (declare (ignore tgt))
+    (let ((asm (cond
+                 ((null ipu) seq)
+                 ((and (string= seq "cont") (not (string= ipu "nop"))) ipu)
+                 ((and (string= seq "cont") (string= ipu "nop")) "nop")
+                 ((string= ipu "nop") seq)
+                 (t (format nil "~A ; ~A" seq ipu)))))
+      (format nil "  (asq-word #x~8,'0X) ; #x~4,'0X ~A~A~A"
+              (logand word #xFFFFFFFF) vma asm
+              (if ok "" " [UNKNOWN]")
+              (if comment (format nil " | ~A" comment) "")))))
 
 (defmethod arch-decode-region ((arch framethrower-avp-architecture) words base-vma &key meta word-attrs)
   (declare (ignore meta word-attrs))

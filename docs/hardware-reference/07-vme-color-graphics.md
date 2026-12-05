@@ -8,8 +8,9 @@ This volume documents the VMEbus color graphics subsystems supported by the **Sy
    - High-level Genera color screen driver (`genera-original/sys.sct/color/photon.lisp.~119~`).
    - Cold-boot / console FrameThrower driver (`genera-original/sys.sct/i-sys/console.lisp`, `framethrower-ccu-console`).
    - Sync timing sources (`genera-original/sys.sct/color/framethrower/sync/{cadbuffer,ntsc,pal,hdtv,misc}.lisp*`) and IFEP binary sync profile (`genera-original/sys.sct/ifep/i328-framethrower.sync.~1~`).
+   - Board-level silicon photography of a Symbolics Photon card (`PCBA 170857`, `S/N 388`, 1990) archived from Peter Paine's Symbolics hardware gallery (`asl.dsl.pipex.com/symbolics/photos/xl/DSC_7954-photon.jpg`), paired with Weitek XL-Series documentation (`XL-Series Overview`, `XL-8236`, `XL-8237`), which enabled **100% (`153,198 / 153,198` words, `0` unknown)** disassembly of `microload-74.ibin` and `i328-framethrower.sync.~1~` via `tools/ivasm/bin/ivasm disasm-asq`.
 
-Any internal microarchitectural detail not confirmed by these primary sources (such as the proprietary 56-bit ASQ instruction encoding or unexercised hardware diagnostic bits) is explicitly marked **`TBD`**.
+Any remaining unexercised diagnostic bitfields not directly observed in these primary sources are explicitly marked **`TBD`**.
 
 ---
 
@@ -669,7 +670,83 @@ Disassembled directly from `initialization.ibin` and `interface-routines.ibin`:
 | `91..218` | **ASQ Hardware Register Access & Diagnostics** | `91..211` `READ/WRITE-*` for internal ASQ engines (Difference Engine, Address Generator, DP Address Generator, Framegrabber counters, Pixel Multiplier, Sync/Blank Timing, `SSR`/`TIM`/`IEA`/`IFA`/`PSR`/`ADR`/`AM`/`AL`, general registers `R0..R31` & `R28P..R31P`), `212..218` self-test routines |
 | `219..288` | **Shading, Circles, Additive Ops, FPU & RLE** | `219..227` `SHADE-*`, `START-FRAMEGRAB`, `GEOMETRY-DRAW-OBJECT-ZBUFFERED-*`, `228..244` 4-board/unfolded filter & mosaic variants, `245..248` `DRAW-CIRCLE*`, `249..261` `ADD-{TRIANGLE,RECTANGLE,LINE,CHAR,STIPPLE,STRING,BITBLT}*`, `262` `DRAW-RECTANGLE-4-BOARD-PACKED`, `263..288` FPU transforms, noise filter, `ADD-CIRCLE*`, `UNPACK-24→8`, Coyne's transforms, `RLD/RLE-4-BOARDS`, `FAST-TRANSFORM*` |
 
-> **Note on Internal ASQ Register Names (`91..211`)**: Even without an ASQ ISA manual, the diagnostic register read/write entry points confirm Photon's internal microarchitecture: 32 general-purpose registers (`R0..R31` + 4 banked/prime registers `R28P..R31P`), a Difference Engine, an Address Generator, a DP Address Generator, a Pixel Multiplier, and hardware Sync/Blank Timing controllers.
+> **Confirmed Photon Board Silicon BOM (`SYMBOLICS, INC. PHOTON CARD PCBA 170857`, `S/N 388`, Copyright 1990)**:
+> Direct visual inspection of Peter Paine's archived high-resolution Photon board photograph (`photos/xl/DSC_7954-photon.jpg`, a Rev 1 board since `S/N 388 < 400`) confirms the exact physical chip architecture behind every register block below:
+> - **ASQ Processor Core**: **`Weitek XL-8136`** (`080-GCD`, 32-bit Program Sequencing Unit / PSU) + **`Weitek XL-8137`** (`080-GCD`, 32-bit Integer Processing Unit / IPU, 36×32 register file `R0..R31` + `R28P..R31P`) + an empty **144-pin PGA socket** for the optional **`Weitek XL-3132` (`WTL 3132`)** Floating-Point Data Path.
+> - **Custom Symbolics / LSI Logic ASICs**: **1× `PHOTON ASQ`** companion PGA (adjacent to `XL-8137`, implementing the Difference Engine, Address Generator, DP Address Generator, Pixel Multiplier, Framegrabber counters, and Sync/Blank Timing), **8× `L1A3686 PHOTON DP`** PGAs (2×4 array — 8 Drawing Processors), and **2× `L1A3707` (`P/N 116220`) `PHOTON VDP`** gold-lid PGAs (Video Display Processors).
+> - **Video Output & Clocking**: **4× Brooktree `Bt462KG135`** 135 MHz 8-bit RAMDACs (matching `RAMDAC-CONTROL-0..3`'s 1024-entry primary + 256-entry alternate + 32-entry overlay LUT architecture) + **1× Brooktree `Bt438KC`** clock generator DIP, plus **4× WSI PLCC** companion devices near the sequencer/bus logic.
+
+---
+
+### 8.4 Decoded 56-Bit ASQ Microinstruction ISA (`Weitek XL-8136` + `XL-8137` + Photon Bank 1)
+
+Combining the confirmed `Weitek XL-8136` / `XL-8137` silicon with Weitek's `XL-Series Overview` (Apr 1988) and `XL-8236` / `XL-8237` (Oct 1988) datasheets resolves the entire 56-bit dual-bank ASQ instruction format (`tools/ivasm/src/arch/framethrower/xl8000.lisp`, CLI `tools/ivasm/bin/ivasm disasm-asq`):
+
+- **`MICROCODE-BANK-0` (`+0x00880000`, `<31:0>`)**: Standard **32-bit Weitek `XL-8136` (PSU) + `XL-8137` (IPU)** instruction word:
+  - **Long format**: `bsr imm28` (`0001`), `sob imm24` (`0x01`), `br imm24` (`0x02`), `brp imm24` (`0x03`), and `0x00` intrasystem transfers (`push`/`pop`/`peek`, `rfi0`, `trap`, `mov ra <-> .tim/.ssr/.iea/.ifa/.brk/.ibr`, and `mov ra <->` external Photon ASQ registers).
+  - **Short format**: Upper 8 bits (`<31:24>`) carry the `XL-8136` sequencer opcode (`cont 0x06`, `bt`/`bf 01 c imm5`, `shbr 100 imm5`, `shsob 001 imm5`, `loop 0x07`, `endloop 0x08/0x0C`, `st 0x09`, **`bsrstk 0x0A`**, `ovneut 0x0B`, `rts 0x0D`, `brstkp 0x0E`, `ovneuti 0x0F`, `rfi1 0x04`, `revneut 0x05`, `ld 110 rd`, `ldc 111 rd`, `stc 101 rd`) executed in parallel with a 24-bit `XL-8137` operation (`<23:0>`: 3-address ALU, logical, field deposit/merge/extract, address generation, byte align, multiply/divide, `.psr`/`.adr`/`.am`/`.al`/`.flr`/`.sar`, and `swbank` swapping `r28..r31 <-> r28p..r31p`; canonical `NOP = 0xE00000`).
+  - **Corpus Validation**: Disassembling all **344 records** of `microload-74.ibin` (`153,198` total ASQ words, including `29,879` words in Rev-2 `PHOTON-MAIN:%Default` with `378` embedded routine symbols) and `ifep/i328-framethrower.sync.~1~` (`418` words) yields **`0` unknown instructions (`100.0%` decoded)**.
+- **`MICROCODE-BANK-1` (`+0x008C0000`, `<23:0>`)**: 24-bit horizontal board/ASIC control word executed in parallel with Bank 0 (mapped via the 248 `PHOTON-DIAGNOSTICS:*` microcode routines):
+  - `<19>` (`#x080000`): Scratchpad / Data Bus **Read Strobe** (issued 3 cycles ahead of `ld rd`)
+  - `<18>` (`#x040000`): Scratchpad / Data Bus **Write Strobe** (paired with `st` `0x09`)
+  - `<17>` (`#x020000`): **Difference Engine** step strobe (`Difference-Engine-Test`)
+  - `<16>` (`#x010000`): **DP Address Generator** step/load strobe
+  - `<21:20>` (`#x300000`): **Address Generator** advance / Auto-Strip / Auto-Stop control
+  - `<23>` (`#x800000`): **ASQ Auxiliary / DP-Addr-Gen / Interboard** bus control
+  - `<15:7>` (`#x00FF80`): **Pixel Multiplier & Pixel Pipe** horizontal control
+  - `<6>` (`#x000040`): **Draw Data Increment** control
+  - `<5:0>` (`#x00003F`): **Drawing Processor (DP)** bus / FIFO push-pop / display-memory command field
+
+#### Photon ASQ Companion ASIC External Register Map (`XL-8136` `extn` + `<10:8>`)
+Extracted directly from `READ-*` and `WRITE-*` routines in `PHOTON-MAIN:%Default` (`0x002..`/`0x003..` write `ext = 24..27`, `0x006..`/`0x007..` read `ext = 16..19`, 5-bit register index `((ext & 3) << 3) | ((word >> 8) & 7)`):
+
+| Index | Access | Register Name (`ivasm disasm-asq`) | Functional Unit |
+| :---: | :---: | :--- | :--- |
+| `0x00` | R/W | `asq:sync-control` | Sync Timing |
+| `0x01` | W | `asq:sync-test` | Sync Timing |
+| `0x02` | R/W | `asq:sync-timing` | Sync Timing |
+| `0x04` | R/W | `asq:blank-timing` | Blank Timing |
+| `0x05` / `0x06` / `0x07` | W / R/W / W | `asq:diff-op0`, `asq:diff-acc`, `asq:diff-op1` | Difference Engine |
+| `0x08` | R | `asq:ad` | ASQ AD Bus Readback |
+| `0x09..0x0C, 0x0E` | W / R/W | `asq:addr-gen-{op0,ctrl,op1,acc,last-edge}` | Address Generator |
+| `0x10` / `0x11` | R/W / W | `asq:dp-addr-acc`, `asq:dp-addr-inc` | DP Address Generator |
+| `0x12, 0x14..0x17` | R/W / W | `asq:fg-{inc,curr-addr,next-addr,curr-count,next-count}` | Framegrabber Counters |
+| `0x18..0x1A, 0x1C` | R/W | `asq:soft-matte-sum` (R), `asq:pix-mult-{in,prod-to-in,prod,prod-fudged}` | Pixel Multiplier / Matte |
+| `0x1E` | R/W | `asq:bus-comm` | VME `ASQ-COMMUNICATION` |
+| `ext=31` | R | `asq:ila` | Interrupt Load Address |
+
+#### Representative Disassembly (`tools/ivasm/bin/ivasm disasm-asq microload-74.ibin --record 75`)
+```asm
+; --- RESET @#x5C5D (len 7) ---
+  #x5C5D: 06E00000 000000  nop
+  #x5C5E: 06400010 000000  ldhi r0, #x0010
+  #x5C5F: 0660F800 000000  mhwhi r0, #xF800
+  #x5C60: 00204000 000000  mov r0, .ssr
+  #x5C61: 065E0000 000000  ldhi r30, #x0000       ; r30 = scratchpad base 0
+  #x5C62: 020014BE 000000  br #x7120              ; enter *MAIN-QUEUE* dispatch loop
+  #x5C63: 0DDE403D 000000  rts ; adr r30+#x403D
+
+; --- EXECUTE-WAIT @#x1C07 (len 2) ---
+  #x1C07: 069FFA1F 000000  addi r31, r31, -1      ; back up *FRAME-POINTER* (r31) to re-poll slot
+  #x1C08: 0DDE403D 000000  rts ; adr r30+#x403D
+
+; --- EXECUTE-INDIRECT @#x70FE (len 15) ---
+  #x70FE: 06FFFC81 080000  adrai r31, r31+(1)  [b1=#x080000: mem-rd]
+  #x70FF: 06DE403D 000000  adr r30+#x403D
+  #x7100: 06E00000 000000  nop
+  #x7101: DFE00000 000000  ld r31                 ; load new *FRAME-POINTER* target
+  #x7102: 09BFFB1F 040000  st ; mov r31, r31  [b1=#x040000: mem-wr]
+  #x7103: 06FFFC81 080000  adrai r31, r31+(1)  [b1=#x080000: mem-rd]
+  #x7104: 06E00000 000000  nop
+  #x7105: 06E00000 000000  nop
+  #x7106: DDE00000 000000  ld r29                 ; load next opcode
+  #x7107: 001D0000 000000  push r29
+  #x7108: 423D525D 000000  bt #x710A <EXECUTE-INDIRECT+#xC> ; ext r29, r29[9,10]
+  #x7109: 02FFEB40 000000  br #x5C49 <PC-ERROR>
+  #x710A: 0AE00000 000000  bsrstk                 ; dispatch entry-table[opcode] via XL-8136 stack call
+  #x710B: 09BFFB1F 040000  st ; mov r31, r31  [b1=#x040000: mem-wr]
+  #x710C: 0DDE403D 000000  rts ; adr r30+#x403D
+```
 
 ---
 
@@ -726,7 +803,7 @@ This section translates the primary-source findings above into concrete implemen
 
 | Criterion | **Command-Queue HLE** (Intercept `*MAIN-QUEUE*` Opcodes) | **ASQ LLE** (Emulate 56-bit ASQ Microengine) |
 | :--- | :--- | :--- |
-| **Primary-Source Documentation** | **100% documented**: all 289 opcode numbers (`command-queue.ibin`) and exact argument layouts (`interface-routines.ibin`) are directly recoverable via `tools/ivasm/ unbin`. | **Undocumented (`TBD`)**: neither `I_Machine/` nor `genera-original/` contains the 56-bit ASQ microinstruction ISA, ALU field encodings, or pipeline/delay-slot semantics. |
+| **Primary-Source Documentation** | **100% documented**: all 289 opcode numbers (`command-queue.ibin`) and exact argument layouts (`interface-routines.ibin`) are directly recoverable via `tools/ivasm/ unbin`. | **Decoded (`Weitek XL-8136` + `XL-8137` + Bank 1)**: `153,198 / 153,198` words of `microload-74.ibin` disassemble cleanly via `tools/ivasm/bin/ivasm disasm-asq`, though exact sub-cycle DP/Pixel-Pipe/Difference-Engine ASIC timing remains reverse-engineered. |
 | **Scope Needed for Genera UI** | **~12–15 opcodes** cover 100% of `photon-fb-mixin` (`photon.lisp:1924–2925`): `1, 2, 3, 7, 8` (exec/sync) + `9, 10` (`DRAW-LINE`), `11` (`DRAW-RECTANGLE`), `12` (`DRAW-TRIANGLE`), `13` (`BITBLT`), `15/16` (`BITBLT-CHAR`), `17/18` (`BITBLT-STIPPLE`), `19/20` (`DRAW-STRING`), `245..248` (`DRAW-CIRCLE`), `26/29` (`UNPACKING-BITBLT`), plus `249..261` (`ADD-*`) as needed. | Must faithfully execute `rev-1`/`rev-2` `Photon-Main-Microcode`, 62 sync programs, DP state machines, Difference Engine, Address Generator, and Pixel Multiplier with cycle/pipeline fidelity. |
 | **Performance** | **Native C speed** (microseconds per BLT/fill/string directly on host VRAM buffer). | Heavy emulation overhead (56-bit horizontal microcode loop per pixel). |
 | **Risk & Maintenance** | Low risk; incremental opcode-by-opcode bring-up; any unimplemented opcode logs cleanly and sets `*ERROR-FLAG*` or falls back. | Extremely high risk of silent rendering corruption or infinite hangs in reverse-engineered microcode. |
@@ -742,11 +819,10 @@ This section translates the primary-source findings above into concrete implemen
 
 Items not explicitly specified in the Genera 8.3 primary sources examined so far:
 
-1. **56-bit ASQ Microinstruction ISA**: No specification exists in `genera-original/` or `I_Machine/` (unneeded under Command-Queue HLE).
-2. **`DEBUG-MEMORY` (`+0x008403A0`) & `DRAW-DATA-CONTROL` / `SHIFT-CONTROL` (`MODE-0` offsets `23, 30, 31`)**: Exact bit-level hardware semantics not exercised by standard Genera screen drivers (`photon.lisp`).
-3. **`FILL-INVERSE` (`MODE-0` `+0x00180000`) Polarity**: Confirm exact 0-bit vs. 1-bit masking behavior against `genera-original/sys.sct/color/color-raster.lisp` before implementing Milestone 4b DP fill modes.
-4. **Remaining Milestone 4c Packet Word Orders**: Exact word-by-word scratchpad layouts for opcodes `12` (`*DRAW-TRIANGLE`), `13` (`*BITBLT`), `15..20` (`*BITBLT-CHAR`, `*BITBLT-STIPPLE`, `*DRAW-STRING`), and `245..248` (`*DRAW-CIRCLE*`) — all directly extractable from `genera-original/sys.sct/color/framethrower/interface-routines.ibin` using `tools/ivasm/` when Milestone 4c begins.
-5. **RAMDAC Silicon ID (`0x200`)**: Exact expected readback byte of `RAMDAC-CONTROL.ID-REG` (unused during normal `INITIALIZE-RAMDAC`, only read by diagnostics).
+1. **56-bit ASQ Microinstruction ISA — `[RESOLVED]`**: Confirmed from board photography (`PCBA 170857`) and Weitek XL-Series documentation as **`Weitek XL-8136` (PSU) + `XL-8137` (IPU)** in `MICROCODE-BANK-0` (`<31:0>`) plus a 24-bit Photon ASIC horizontal control word in `MICROCODE-BANK-1` (`<23:0>`), fully disassembled in `tools/ivasm/bin/ivasm disasm-asq` (§8.4). Command-Queue HLE remains the shipped C11 emulator path (`emu/src/vme_framethrower.c`) for native rendering speed.
+2. **Optional `PHOTON-FPU:*` Daughterboard Scratchpad Microcode**: `20` FPU records in `microload-74.ibin` target the optional **Weitek `XL-3132` (`WTL 3132`)** socket and are not yet decoded in `ivasm disasm-asq`.
+3. **`DEBUG-MEMORY` (`+0x008403A0`) & `DRAW-DATA-CONTROL` / `SHIFT-CONTROL` (`MODE-0` offsets `23, 30, 31`)**: Exact bit-level hardware semantics not exercised by standard Genera screen drivers (`photon.lisp`).
+4. **RAMDAC Silicon ID (`0x200`)**: Exact expected readback byte of `Bt462` `RAMDAC-CONTROL.ID-REG` (unused during normal `INITIALIZE-RAMDAC`, only read by diagnostics).
 
 ---
 

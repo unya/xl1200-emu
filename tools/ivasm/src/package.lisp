@@ -136,7 +136,24 @@
 (defpackage #:ivasm.framethrower
   (:use #:cl #:ivasm.compat #:ivasm.core)
   (:export #:framethrower-avp-architecture
-           #:framethrower-asq-architecture))
+           #:framethrower-asq-architecture
+           #:decode-xl8137-op
+           #:decode-xl8136-word
+           #:decode-photon-bank1
+           #:format-asq-instruction
+           #:asq-ucode-record
+           #:asq-ucode-record-index
+           #:asq-ucode-record-id
+           #:asq-ucode-record-name
+           #:asq-ucode-record-description
+           #:asq-ucode-record-bank0
+           #:asq-ucode-record-bank1
+           #:asq-ucode-record-loaded-mask
+           #:asq-ucode-record-word-count
+           #:asq-ucode-record-symbols
+           #:extract-asq-records-from-octets
+           #:asq-pattern-match-p
+           #:disassemble-asq-record))
 
 (defpackage #:ivasm.formats
   (:use #:cl #:ivasm.compat #:ivasm.core #:ivasm.ivory)
@@ -174,7 +191,7 @@
            #:ibin-format-lisp-form))
 
 (defpackage #:ivasm.cli
-  (:use #:cl #:ivasm.compat #:ivasm.core #:ivasm.ivory #:ivasm.formats)
+  (:use #:cl #:ivasm.compat #:ivasm.core #:ivasm.ivory #:ivasm.framethrower #:ivasm.formats)
   (:export #:main
            #:inspect-container
            #:detect-format-from-octets))

@@ -37,6 +37,7 @@
   (format stream "  disasm <in.bin> [-o <out.lisp>] [--format <fmt>]~%")
   (format stream "  inspect <in.bin> [--format <fmt>]~%")
   (format stream "  unbin <in.ibin|.sync> [-o <out>] [view & filter options]~%")
+  (format stream "  disasm-asq <microload.ibin|.sync> [--list | --summary] [--record <idx|pat>] [--fn <pat>] [-o <out>]~%")
   (format stream "  verify-roundtrip <in.bin> [--format <fmt>]~%")
   (format stream "  split-prom <in.dump> <out-lo-115988> <out-hi-115989>~%")
   (format stream "  join-prom <in-lo-115988> <in-hi-115989> -o <out.dump>~%~%")
@@ -242,6 +243,84 @@ VALUE-FLAGS is a list of option strings (e.g. '(\"-o\" \"--format\")) that take 
               (format t "Unbinned ~A -> ~A~%" in-path out-path))
             (run-unbin *standard-output*))))))
 
+(defun cmd-disasm-asq (args)
+  (let ((positionals nil)
+        (out-path nil)
+        (rec-filters nil)
+        (fn-filters nil)
+        (list-p nil)
+        (summary-p nil)
+        (end-opts nil))
+    (loop while args
+          do (let ((a (pop args)))
+               (cond
+                 (end-opts (push a positionals))
+                 ((string= a "--") (setf end-opts t))
+                 ((member a '("-h" "--help") :test #'string=)
+                  (print-usage)
+                  (return-from cmd-disasm-asq))
+                 ((string= a "--list") (setf list-p t))
+                 ((string= a "--summary") (setf summary-p t))
+                 (t
+                  (multiple-value-bind (flag eq-val has-eq) (split-long-opt a)
+                    (cond
+                      ((or (string= flag "-o") (string= flag "--output"))
+                       (setf out-path (if has-eq eq-val
+                                          (if args (pop args)
+                                              (usage-error "Option ~A requires an argument" flag)))))
+                      ((string= flag "--record")
+                       (push (if has-eq eq-val
+                                 (if args (pop args)
+                                     (usage-error "Option --record requires an index or pattern")))
+                             rec-filters))
+                      ((string= flag "--fn")
+                       (push (if has-eq eq-val
+                                 (if args (pop args)
+                                     (usage-error "Option --fn requires a pattern")))
+                             fn-filters))
+                      ((flag-like-p a)
+                       (usage-error "Unknown option for disasm-asq: ~A" a))
+                      (t (push a positionals))))))))
+    (setf positionals (nreverse positionals)
+          rec-filters (nreverse rec-filters)
+          fn-filters  (nreverse fn-filters))
+    (when (or (null positionals) (cdr positionals))
+      (usage-error "Usage: ivasm disasm-asq <microload.ibin|.sync> [--list | --summary] [--record <idx|pat>] [--fn <pat>] [-o <out>]"))
+    (let* ((in-path (first positionals))
+           (octets (read-file-octets in-path))
+           (records (extract-asq-records-from-octets octets))
+           (selected (if (null rec-filters)
+                         records
+                         (loop for r in records
+                               when (some (lambda (pat)
+                                            (let ((n (ignore-errors (parse-integer pat :junk-allowed nil))))
+                                              (if n
+                                                  (= (asq-ucode-record-index r) n)
+                                                  (asq-pattern-match-p (asq-ucode-record-name r) pat))))
+                                          rec-filters)
+                               collect r))))
+      (flet ((emit (stream)
+               (if list-p
+                   (progn
+                     (format stream "FrameThrower ASQ microcode records in ~A (~D matching / ~D total):~%"
+                             in-path (length selected) (length records))
+                     (dolist (r selected)
+                       (format stream "  [~3D] id=#x~8,'0X  words=~5D  syms=~4D  ~A~%"
+                               (asq-ucode-record-index r)
+                               (asq-ucode-record-id r)
+                               (asq-ucode-record-word-count r)
+                               (length (asq-ucode-record-symbols r))
+                               (asq-ucode-record-name r))))
+                   (dolist (r selected)
+                     (disassemble-asq-record r stream :fn-filters fn-filters :summary-p summary-p)))))
+        (if out-path
+            (progn
+              (ensure-directories-exist out-path)
+              (with-open-file (out out-path :direction :output :if-exists :supersede :if-does-not-exist :create)
+                (emit out))
+              (format t "Disassembled ASQ microcode from ~A -> ~A~%" in-path out-path))
+            (emit *standard-output*))))))
+
 (defun cmd-verify-roundtrip (args)
   (multiple-value-bind (pos opts help-p)
       (parse-simple-opts args "verify-roundtrip" :value-flags '("--format"))
@@ -312,6 +391,7 @@ VALUE-FLAGS is a list of option strings (e.g. '(\"-o\" \"--format\")) that take 
           ((string= cmd "disasm") (cmd-disasm rest) (exit-process 0))
           ((string= cmd "inspect") (cmd-inspect rest) (exit-process 0))
           ((string= cmd "unbin") (cmd-unbin rest) (exit-process 0))
+          ((string= cmd "disasm-asq") (cmd-disasm-asq rest) (exit-process 0))
           ((string= cmd "verify-roundtrip") (cmd-verify-roundtrip rest) (exit-process 0))
           ((string= cmd "split-prom") (cmd-split-prom rest) (exit-process 0))
           ((string= cmd "join-prom") (cmd-join-prom rest) (exit-process 0))

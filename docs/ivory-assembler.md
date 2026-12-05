@@ -1,6 +1,6 @@
 # Ivory Assembler & Disassembler (`tools/ivasm/`)
 
-`tools/ivasm/` is a standalone, portable ANSI Common Lisp multi-architecture assembler, disassembler, and binary container toolkit for Symbolics **Ivory Rev 4/4A** firmware and binaries (plus skeleton microcode backends for **FrameThrower AVP/ASQ**).
+`tools/ivasm/` is a standalone, portable ANSI Common Lisp multi-architecture assembler, disassembler, and binary container toolkit for Symbolics **Ivory Rev 4/4A** firmware/binaries and **Symbolics FrameThrower Photon ASQ** (`Weitek XL-8136` PSU + `XL-8137` IPU + 24-bit Photon Bank 1) microcode.
 
 It shares the exact canonical Lisp S-expression syntax emitted by the C11 emulator's live disassembler ([`emu/src/ivory_disasm.c`](../emu/src/ivory_disasm.c)), requires zero external Quicklisp libraries, and runs on **SBCL**, **ECL**, and **GNU CLISP**.
 
@@ -35,6 +35,11 @@ Invoke the CLI launcher at [`tools/ivasm/bin/ivasm`](../tools/ivasm/bin/ivasm). 
 ./tools/ivasm/bin/ivasm unbin command-queue.ibin --disasm-only --fn '*QUEUE*' --fn 'START-SYNC'
 ./tools/ivasm/bin/ivasm unbin xl-io.ibin --disasm-only --no-annotate
 
+# Disassemble FrameThrower Photon ASQ 56-bit microcode (Weitek XL-8136 + XL-8137 + Bank 1)
+./tools/ivasm/bin/ivasm disasm-asq genera-original/sys.sct/color/framethrower/microload-74.ibin --list
+./tools/ivasm/bin/ivasm disasm-asq genera-original/sys.sct/color/framethrower/microload-74.ibin --record 75 --fn RESET --fn DRAW-RECTANGLE
+./tools/ivasm/bin/ivasm disasm-asq genera-original/sys.sct/ifep/i328-framethrower.sync.~1~
+
 # Verify byte-for-byte 0-diff disassemble -> reassemble round-trip
 ./tools/ivasm/bin/ivasm verify-roundtrip prom/build/custom-rom.dump
 
@@ -54,6 +59,7 @@ IVASM_LISP=clisp ./tools/ivasm/bin/ivasm inspect prom/build/custom-rom.dump
 | `disasm` | `<in.bin> [-o <out.lisp>] [--format <fmt>]` | Disassembles container into canonical `(module ...)` S-expressions (stdout if `-o` omitted). |
 | `inspect` | `<in.bin> [--format <fmt>]` | Prints container format, byte size, entry VMA, header metadata, section ranges, `.flod` command tables, or `.ibin`/`.sync` FASL summaries (slots, top-level ops, compiled functions, total instructions). |
 | `unbin` | `<in.ibin\|.sync> [-o <out>] [--forms \| --disasm-only \| --summary] [--fn <pat> ...] [--no-annotate]` | Dumps Genera Ivory FASL v5 containers: lossless `SI:UNBIN-FILE` wire tree (default), compact reconstructed Lisp forms (`--forms`), compiled functions/methods only (`--disasm-only`), or fast index (`--summary`). |
+| `disasm-asq` | `<microload.ibin\|.sync> [--list \| --summary] [--record <idx\|pat>] [--fn <pat>] [-o <out>]` | Extracts and disassembles FrameThrower Photon 56-bit ASQ microcode (`Weitek XL-8136` PSU + `XL-8137` IPU + 24-bit Bank 1 horizontal control + Photon ASQ external register names) with symbolic branch/call target resolution. |
 | `verify-roundtrip` | `<in.bin> [--format <fmt>]` | Disassembles `<in.bin>`, reassembles the output in memory, and checks byte-for-byte equality (`0 diffs`). |
 | `split-prom` | `<in.dump> <out-lo-115988> <out-hi-115989>` | Splits an `IFEP prom` image into two zero-padded 64 KiB EPROM files. |
 | `join-prom` | `<in-lo-115988> <in-hi-115989> -o <out.dump>` | Concatenates low + high 64 KiB EPROM dumps into a combined `rom.dump`. |
