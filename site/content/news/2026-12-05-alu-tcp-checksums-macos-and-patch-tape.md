@@ -1,0 +1,45 @@
+---
+title: "Ivory ALU TCP Checksum Fix (#13), Full C/ASM Arithmetic Audit, macOS Portability & XL1200-EMU Distribution Tape"
+date: 2026-12-05
+summary: "Fixed %%ALU-ENABLE-LOAD-CIN for Genera 8.3 IPv4/TCP checksums and three macOS build issues reported by Derrell Piper (ddp), followed by a full C and Zen 4 ASM arithmetic audit unifying the Ivory ALU engine, fixing loop/FPA/bignum bugs and disassembler signedness, and shipping the MIT XL1200-EMU IVPV system plus a native Genera Distribution .TAPE builder."
+---
+
+Many thanks to **Derrell Piper (`ddp`)** for reporting [Issue #13](https://github.com/unya/xl1200-emu/issues/13) with a thorough root-cause analysis of Genera 8.3's IPv4/TCP checksum failure under Ivory Rev 4 (`%%ALU-ENABLE-LOAD-CIN`), a hot-reloadable fix, and concrete macOS build reports! That bug report prompted both an immediate fix for TCP/IP and macOS portability and a full audit of every arithmetic, ALU, loop, bignum, byte-field, and FPA instruction across the C core and x86-64 Zen 4 assembly loop.
+
+### Ivory ALU `%%ALU-ENABLE-LOAD-CIN` & TCP/IP Checksums (Issue #13)
+
+- **Primary-Source Verification**: Cross-checking `genera-original/sys.sct/sys/istack.lisp`, `debugger/itrap-dispatch.lisp`, `I-Machine Architecture Specification` (p. 75), and `Internals.pdf` (p. 1096) confirmed that Ivory has no hidden carry latch—carry-in lives directly in bit 10 (`function_bits<0>`) of `%REGISTER-ALU-AND-ROTATE-CONTROL` (`#o0013`) so stack-group switches and mid-checksum page faults preserve in-flight carries automatically.
+- **Fix (`isa_arith.c`, `isa_sys.c`, `01-cpu-data-types-and-registers.md`)**: Adder-class (`function_class == 2`) operations with `enable_load_cin == 1` (bit 24) now latch raw 32-bit carry-out directly into `#o0013` bit 10 across `OP_ALU` and `OP_BLOCK_0..3_READ_{ALU,TEST}` strictly after trap checks succeed (keeping static `CIN = 1` loops intact when `enable_load_cin == 0`, with zero `IvoryCpu` ABI or `.data`/`.bss` changes). Genera 8.3's Rev 4 `TCP::BLOCK-CHECKSUM` (`#x01038000` → `%BLOCK-1-READ-ALU` → `%ALU sum 0`) now produces exact RFC 1071 IPv4 and TCP checksums.
+
+### Full C & x86-64 Zen 4 ASM Arithmetic Audit
+
+- **Zen 4 ASM & AVX-512 Fast-Path Verdict**: Auditing all 21 inlined arithmetic, predicate, byte-field, and branch handlers in `cpu_zen4_loop.S` and `cpu_zen4_avx512.c` (plus Win64/SysV ABI frames) confirmed zero critical or high fast-path-only discrepancies.
+- **Unified Ivory ALU & Block-ALU Engine (`isa_arith.c`, `isa_sys.c`)**: Eliminated duplicated ALU logic by routing both `OP_ALU` and `OP_BLOCK_0..3_READ_{ALU,TEST}` through shared internal `ivory_alu_{eval_op,eval_condition,commit_side_effects}` helpers, fixing:
+  - `OP_BLOCK_0..3_READ_ALU` swapped `OP1`/`OP2` operands (`OP1 = mem[BAR]`, `OP2 = stack[ea]`, preserving `stack[ea]` CDR code—fixing `%BLOCK-INCREMENT`), condition-exception trap vector (`#o4160..#o4163` passing `DTP_LOCATIVE(ea)` instead of `#o0000`), missing `DTP_FIXNUM` type checks on both operands, and ignored `output_condition` (bit 22).
+  - ALU `BYTE`-class `DPB` wrapping mask `rotl32(UINT32_MAX >> (31 - s), r)` (fixing `general-fill-array` and `%ROTATE-LATCH`).
+  - `%ALU-CONDITION-EQ` (`010`) requiring `res == 0 && op1.dtp == op2.dtp` (fixing `%BLOCK-SEARCH-DATA-TYPE`), adder-flag evaluation (`op2_invert ^ cout`) on conditions `000`/`001`/`004`/`005`, unified `014`/`015`/`023` (`trap_mode != 0`)/`025`/`026` (`zone_oldspace<0>`)/`030`, `:set-cdr-next` ordering before `RESULT-CDR-LOW` in `OP_BLOCK_n_READ_TEST`, and deferred `extension_reg` latch commits after trap checks.
+- **Loops, Bignum-Step, `%P-DPB` & WTL3164 FPA (`isa_stack.c`, `cpu.c`, `fpa_w3x64.c`)**:
+  - `OP_LOOP_DECREMENT_TOS` (`0175`) and `OP_LOOP_INCREMENT_TOS_LESS_THAN` (`0375`) now pass the **branch target (top of loop)** as `cpu->continuation` on instruction-exception traps (fixing float and bignum loops that previously exited after one iteration) and self-loop cleanly on `immed10 == 0`.
+  - Added the `IVORY_REV4_USTATE_DIVIDE_OVERFLOW` (`0x07FB`) trap in `OP_DIVIDE_BIGNUM_STEP`, `DTP_FIXNUM` checks on `arg1` in `OP_P_DPB`/`OP_P_TAG_DPB`, and defined unsigned wrap / portable shift arithmetic in `OP_POINTER_DIFFERENCE` and `OP_ASH`.
+  - Fixed quiet-NaN arithmetic and float-to-float conversion (`0440U`/`0450U`) in `fpa_w3x64.c` to raise `FPA_FLAG_NAN` without spurious `FPA_FLAG_INV` (fixing `(%CONVERT-SINGLE-TO-DOUBLE NaN)`), while confirming Weitek `WTL3167` after-rounding `SR2.UNF` behavior.
+- **Lockstep Disassembler Signedness Sync (`ivory_disasm.c`, `tools/ivasm/`)**: Fixed inverted immediate signedness display for 10 opcodes (`OP_PUSH`, `OP_PUSH_ADDRESS_SP_RELATIVE`, `OP_UNARY_MINUS`, `OP_ADD`, `OP_SUB`, `OP_32_BIT_PLUS`, `OP_32_BIT_DIFFERENCE` → unsigned; `OP_ROT`, `OP_LSH`, `OP_LSHC_BIGNUM_STEP` → signed) in both C and `tools/ivasm/` simultaneously.
+
+### macOS Build & Portability Fixes (Issue #13)
+
+- **`emu/include/emu_os.h`**: Defined `_DARWIN_C_SOURCE 1` on `__APPLE__`, avoided missing `pthread_condattr_setclock`, switched `emu_cond_timedwait_us` to monotonic `pthread_cond_timedwait_relative_np`, and added `_NSGetExecutablePath` in `emu_exe_dir`.
+- **`emu/src/eth_slirp.c` & `emu/Makefile`**: Added `<netinet/in.h>` + `#ifndef INADDR_LOOPBACK` fallback, detected Clang via `CC_IS_CLANG` so Clang / Apple Clang uses `-flto` without GCC-only `-ffat-lto-objects`, added Darwin-safe flags (`-D_DARWIN_C_SOURCE`, no `-ldl`, portable default on Intel Macs), and replaced the silent `libslirp` stub fallback with `pkg-config --exists slirp` plus a visible build notice when `libslirp` is absent.
+
+### `XL1200-EMU` System, Genera Distribution `.TAPE` Builder & Documentation
+
+- **Native `ivory-fep-convert` Upgrades (`fep_convert.c`)**: Added `--inject --text` / `--extract --text` using the exact 6-byte `si:*unix-translation-table*` mapping (preserving embedded LispM `0x1C`/`0x1D`/`0x18`/`0x19` bytes), `--create-dist-tape` emitting uncompressed Genera Release 7/8 `EMBEDDED-LENGTH-STREAM VERSION 1` `.TAPE` images (`CHARACTER`, `(LISP:UNSIGNED-BYTE 8)`, and `(LISP:UNSIGNED-BYTE 16)` with halfword `:LENGTH-IN-BYTES`), and `--wrap-simh-tap` (8192-byte SIMH `.tap` framing).
+- **MIT `XL1200-EMU` ("XL1200 Emulator Support", `lisp/xl1200-emu/`)**: New in-repo Genera 8.3 system safely probing the Wave 1B `IVPV` VME card (`#x10000000`), enabling immediate paravirtual idle yield via `si:advise` `:after` on `process::idle-poll-wait-functions` (plus `:warm` re-probe), and adding `Show Emulator Status` / `Set Emulator Idle Yield` Command Processor commands.
+- **4-System Distribution Tape Builder (`scripts/build-xl1200-patch-tape.sh`)**: Packages `XL1200-EMU`, curated `XL1200-PATCHES` (with staging-time `SCT:BEGIN-PATCH-SECTION` wrapping of `y2k-parser.lisp`), `XL1200-XLIB-PATCHES`, and opt-in `XL1200-BIG-LMFS-PATCH` (or standalone MIT `--emu-only`), outputting `PATCHES.TAPE`, optional SIMH `.tap`, standalone `FEP8:` disk or `--inject-disk`, zero-prompt `INSTPTCH.LISP`, and a `Distribute Systems` binary re-export helper.
+- **New Architecture Docs**: Published [FrameThrower Execution Pipelines, Command Queues & Microcode](/docs/framethrower-architecture-and-pipelines/) and the optional hypothetical [Multithreaded Peripherals & Asynchronous Host I/O Plan](/docs/multithreaded-io-plan/).
+
+### Verification
+
+- **Linux GCC (`SDL_AUDIODRIVER=dummy make -C emu clean all test test-e2e`)**: `19/19` unit suites passed (`test_fep_convert` `13/13`, RFC 1071 IPv4/TCP checksum & unified ALU/loop/FPA regressions across `step`, `portable`, `avx512_c`, and `avx512`), `6/6` puppet E2E checks passed, and `5/5` live `fep330/rom.dump` s7 E2E checks passed.
+- **Windows MinGW-w64 + Wine (`TARGET_OS=windows all test-win`)**: `19/19` Wine suites passed (`0` skipped).
+- **Linux Clang 22.1.8**: Full `-flto -Wall -Wextra -Werror` build + `test_isa_ops` + `test_cpu_core` passed cleanly.
+- **`tools/ivasm/` & `prom/`**: `25/25` unit tests across SBCL, ECL, and CLISP, `34/34` CLI tests, `304/304` C↔CL golden checks, `34/34` real-media checks, `1,354/1,354` Genera `.IBIN`/`.SYNC` corpus round-trips (`0` diffs), and clean `prom/` rebuild.
+- **ELF/ABI Hygiene**: `0` writable `.data`/`.bss` bytes across `emu/build/obj/core/*.o`; `libivory_core.so` exports only `ivory_core_get_api` and links only `libc`/`libm`.
