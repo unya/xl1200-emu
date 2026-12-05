@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 #define XL1200_SERIAL_NUM_CHANNELS 2U
-#define XL1200_SERIAL_RING_SIZE    4096U
+#define XL1200_SERIAL_RING_SIZE    16384U
 #define XL1200_SERIAL_RING_MASK    (XL1200_SERIAL_RING_SIZE - 1U)
 
 /* DUSCC ICTSR<3:0> live modem status bits (channel-defs.lisp:422-430) */
@@ -46,7 +46,8 @@ typedef enum Xl1200SerialMode {
     SERIAL_MODE_TCP_LISTEN  = 1,
     SERIAL_MODE_TCP_CONNECT = 2,
     SERIAL_MODE_PIPE        = 3,
-    SERIAL_MODE_FILE        = 4
+    SERIAL_MODE_FILE        = 4,
+    SERIAL_MODE_SCRIPT      = 5
 } Xl1200SerialMode;
 
 typedef struct Xl1200SerialChannelStatus {
@@ -100,6 +101,10 @@ void serial_host_poll(Xl1200SerialHost *sh);
 
 /* Lock-free callback binding (safe to invoke from emu_thread inside console_hw.c) */
 void serial_host_fill_callbacks(Xl1200SerialHost *sh, Xl1200SerialCallbacks *out_cb);
+
+/* In-process script/buffer ring access (Main Thread, SERIAL_MODE_SCRIPT) */
+size_t serial_host_script_read(Xl1200SerialHost *sh, uint8_t ch, uint8_t *dst, size_t cap);
+size_t serial_host_script_write(Xl1200SerialHost *sh, uint8_t ch, const uint8_t *src, size_t len);
 
 /* Live telemetry snapshot (Main Thread) */
 void serial_host_get_status(const Xl1200SerialHost *sh, uint8_t ch,

@@ -1064,6 +1064,98 @@ static void test_rx_90_frame_wrap_and_resume(IvoryWord *sram, uint32_t words) {
     printf("PASS: test_rx_90_frame_wrap_and_resume (90 frames across 60-entry ring)\n");
 }
 
+static void test_decnet_ia_mc_and_backend_labels(IvoryWord *sram, uint32_t words) {
+    Eth82586 eth;
+    setup_genera_init(&eth, sram, words);
+
+    const uint32_t sb = eth.scb_base;
+    const uint16_t cb_off = 0x0200U;
+    const uint16_t tbd_off = 0x0240U;
+    const uint16_t data_off = 0x0280U;
+
+    /* 1. Backend label detection in eth_82586_set_callbacks (ABI v5 preserved) */
+    MockHostNet mock;
+    memset(&mock, 0, sizeof(mock));
+    EthHostCallbacks cb = { .ctx = &mock, .on_tx_frame = mock_on_tx, .poll_rx_frame = mock_poll_rx };
+    eth_82586_set_callbacks(&eth, &cb, "tap:tap-xl0");
+    assert(eth.backend == ETH_BACKEND_TAP);
+    eth_82586_set_callbacks(&eth, &cb, "veth:veth0");
+    assert(eth.backend == ETH_BACKEND_PACKET);
+    eth_82586_set_callbacks(&eth, &cb, "slirp");
+    assert(eth.backend == ETH_BACKEND_USER);
+    eth_82586_close(&eth);
+
+    /* 2. DECnet Phase IV runtime IA_SETUP (08:00:05:00:00:10 -> AA:00:04:00:0A:04) + MC_SETUP */
+    const uint8_t orig_mac[6] = { 0x08U, 0x00U, 0x05U, 0x00U, 0x00U, 0x10U };
+    const uint8_t dna_mac[6]  = { 0xAAU, 0x00U, 0x04U, 0x00U, 0x0AU, 0x04U };
+    const uint8_t peer_mac[6] = { 0xAAU, 0x00U, 0x04U, 0x00U, 0x0BU, 0x04U };
+    const uint8_t dna_mc1[6]  = { 0xABU, 0x00U, 0x00U, 0x03U, 0x00U, 0x00U };
+    const uint8_t dna_mc2[6]  = { 0xABU, 0x00U, 0x00U, 0x04U, 0x00U, 0x00U };
+
+    /* Configure AL-LOC=1, INT-LPBCK=1 */
+    uint8_t cfg[12] = { 0x0CU, 0x0AU, 0x00U, 0x6EU, 0x00U, 0x60U, 0x00U, 0xF2U, 0x00U, 0x00U, 0x40U, 0x00U };
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8002U);
+    t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+    t_write_bytes(sram, sb + cb_off + 6U, cfg, 12U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+
+    /* Program initial Symbolics OUI MAC */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8001U);
+    t_write_bytes(sram, sb + cb_off + 6U, orig_mac, 6U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+    assert(memcmp(eth.ia_addr, orig_mac, 6U) == 0);
+
+    /* Reprogram IA to DECnet Phase IV MAC AA:00:04:00:0A:04 */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8001U);
+    t_write_bytes(sram, sb + cb_off + 6U, dna_mac, 6U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+    assert(memcmp(eth.ia_addr, dna_mac, 6U) == 0);
+
+    /* Program DECnet multicast addresses AB:00:00:03:00:00 & AB:00:00:04:00:00 */
+    t_write16(sram, sb + cb_off + 0U, 0U);
+    t_write16(sram, sb + cb_off + 2U, 0x8003U);
+    t_write16(sram, sb + cb_off + 6U, 12U);
+    t_write_bytes(sram, sb + cb_off + 8U, dna_mc1, 6U);
+    t_write_bytes(sram, sb + cb_off + 14U, dna_mc2, 6U);
+    assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+    ack_scb_irqs(&eth, sram, words, false);
+    assert(eth.num_mc_addrs == 2U);
+
+    setup_rfa(&eth, sram, words, 0x0040U, 0x0800U, 8U, 8U, 192U, NULL);
+
+    /* Transmit DECnet (0x6003) frames to orig_mac (reject), dna_mac (accept), dna_mc1 (accept), dna_mc2 (accept) */
+    uint8_t pkt[60];
+    memset(pkt, 0x42U, sizeof(pkt));
+    memcpy(pkt + 6U, peer_mac, 6U);
+    pkt[12] = 0x60U;
+    pkt[13] = 0x03U;
+
+    const uint8_t *dsts[4] = { orig_mac, dna_mac, dna_mc1, dna_mc2 };
+    const uint64_t want[4] = { 0U, 1U, 2U, 3U };
+    for (int i = 0; i < 4; i++) {
+        memcpy(pkt, dsts[i], 6U);
+        t_write_bytes(sram, sb + data_off, pkt, sizeof(pkt));
+        t_write16(sram, sb + tbd_off + 0U, (uint16_t)(0x8000U | sizeof(pkt)));
+        t_write16(sram, sb + tbd_off + 2U, 0xFFFFU);
+        t_write32(sram, sb + tbd_off + 4U, sb + data_off);
+        t_write16(sram, sb + cb_off + 0U, 0U);
+        t_write16(sram, sb + cb_off + 2U, 0x8004U);
+        t_write16(sram, sb + cb_off + 4U, 0xFFFFU);
+        t_write16(sram, sb + cb_off + 6U, tbd_off);
+        assert(run_single_cb(&eth, sram, words, cb_off, false) == 0xA000U);
+        assert(eth.rx_packets == want[i]);
+        ack_scb_irqs(&eth, sram, words, false);
+    }
+
+    printf("PASS: test_decnet_ia_mc_and_backend_labels\n");
+}
+
 int main(void) {
     const uint32_t words = MERLIN_IO_SRAM_WORDS; /* 64 KW */
     IvoryWord *sram = (IvoryWord *)calloc(words, sizeof(IvoryWord));
@@ -1075,6 +1167,7 @@ int main(void) {
     test_backend_error_handling(sram, words);
     test_user_slirp_arp_icmp_and_hostfwd(sram, words);
     test_rx_90_frame_wrap_and_resume(sram, words);
+    test_decnet_ia_mc_and_backend_labels(sram, words);
 
     free(sram);
     printf("test_eth: ALL PASSED\n");

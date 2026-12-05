@@ -1,7 +1,7 @@
 ---
-title: "Ivory ALU TCP Checksum Fix (#13), Full C/ASM Arithmetic Audit, macOS Portability & XL1200-EMU Distribution Tape"
+title: "Ivory ALU TCP Checksum Fix (#13), Arithmetic Audit, macOS Fixes, s7 Auto-Install & Dual-Node IP/Chaos/DECnet Bridge"
 date: 2026-12-05
-summary: "Fixed %%ALU-ENABLE-LOAD-CIN for Genera 8.3 IPv4/TCP checksums and three macOS build issues reported by Derrell Piper (ddp), followed by a full C and Zen 4 ASM arithmetic audit unifying the Ivory ALU engine, fixing loop/FPA/bignum bugs and disassembler signedness, and shipping the MIT XL1200-EMU IVPV system plus a native Genera Distribution .TAPE builder."
+summary: "Fixed %%ALU-ENABLE-LOAD-CIN for Genera 8.3 IPv4/TCP checksums and three macOS build issues reported by Derrell Piper (ddp), completed a full C and Zen 4 ASM arithmetic audit, shipped the MIT XL1200-EMU IVPV system and Distribution .TAPE builder, and verified an s7 Scheme Genera 8.3 auto-installer plus two live Genera nodes talking IPv4/TCP, Chaosnet (0x0804), and DECnet Phase IV (0x6003) over a Linux L2 bridge."
 ---
 
 Many thanks to **Derrell Piper (`ddp`)** for reporting [Issue #13](https://github.com/unya/xl1200-emu/issues/13) with a thorough root-cause analysis of Genera 8.3's IPv4/TCP checksum failure under Ivory Rev 4 (`%%ALU-ENABLE-LOAD-CIN`), a hot-reloadable fix, and concrete macOS build reports! That bug report prompted both an immediate fix for TCP/IP and macOS portability and a full audit of every arithmetic, ALU, loop, bignum, byte-field, and FPA instruction across the C core and x86-64 Zen 4 assembly loop.
@@ -35,6 +35,15 @@ Many thanks to **Derrell Piper (`ddp`)** for reporting [Issue #13](https://githu
 - **MIT `XL1200-EMU` ("XL1200 Emulator Support", `lisp/xl1200-emu/`)**: New in-repo Genera 8.3 system safely probing the Wave 1B `IVPV` VME card (`#x10000000`), enabling immediate paravirtual idle yield via `si:advise` `:after` on `process::idle-poll-wait-functions` (plus `:warm` re-probe), and adding `Show Emulator Status` / `Set Emulator Idle Yield` Command Processor commands.
 - **4-System Distribution Tape Builder (`scripts/build-xl1200-patch-tape.sh`)**: Packages `XL1200-EMU`, curated `XL1200-PATCHES` (with staging-time `SCT:BEGIN-PATCH-SECTION` wrapping of `y2k-parser.lisp`), `XL1200-XLIB-PATCHES`, and opt-in `XL1200-BIG-LMFS-PATCH` (or standalone MIT `--emu-only`), outputting `PATCHES.TAPE`, optional SIMH `.tap`, standalone `FEP8:` disk or `--inject-disk`, zero-prompt `INSTPTCH.LISP`, and a `Distribute Systems` binary re-export helper.
 - **New Architecture Docs**: Published [FrameThrower Execution Pipelines, Command Queues & Microcode](/docs/framethrower-architecture-and-pipelines/) and the optional hypothetical [Multithreaded Peripherals & Asynchronous Host I/O Plan](/docs/multithreaded-io-plan/).
+
+### s7 Scheme Genera 8.3 Auto-Installer & Dual-Node Bridge Networking (IPv4/TCP, Chaosnet & DECnet Phase IV)
+
+- **In-Process `s7` Serial Expect & Ethernet Idle-Yield Hardening (`serial_host.c`, `emu_script.c`, `eth_82586.c`, `eth_tap_linux.c`, `main.c`)**: Added `SERIAL_MODE_SCRIPT` (`--serial-b script`) with 16 KiB lock-free TX/RX rings plus `emu/serial-read`, `emu/serial-write`, `emu/wait-serial-text`, `emu/chord`, `emu/attach-{cdrom,disk}`, and `--mac` CLI alias. Fixed `IVPV`/hardware idle-yield to wake immediately on TAP `POLLIN` (capping sleep to 1 ms when Ethernet is attached, bringing host↔guest ping to ~1.3–1.5 ms), zero-padded short `<60 B` host TAP frames, and bounds-checked i82586 `CMD_MC_SETUP`.
+- **Parameterized `s7` Auto-Installer (`scripts/genera-autoinstall.scm`, `scripts/run-genera-autoinstall.sh`)**: Drives a blank FEPFS disk through FEP/LMFS setup, `XL1200-EMU` + `XL1200-PATCHES` (`y2k-fix`, `comm-chip-hung-fix`, etc.), Symbolics DECnet `DNA 434.0` from `layered_products01.iso`, and unattended standalone-site + multi-node Namespace setup (`Local.boot` + `standalone-objects.text`), synchronizing deterministically over DUSCC Ch.B serial streams and saving cold-bootable worlds that boot straight into real 2026 RTC without `--rtc-y2k-shift`.
+- **Live Dual-Node Bridge Verification (`scripts/xl1200-net-bridge.sh`)**: Connected two simultaneous Genera 8.3 XL1200 instances (`XL-A` `10.12.0.10` / Chaos `401` / DNA `1.10` / `AA-00-04-00-0A-04` on `tap-xl0` and `XL-B` `10.12.0.11` / Chaos `402` / DNA `1.11` / `AA-00-04-00-0B-04` on `tap-xl1`) to isolated Linux L2 bridge `br-xl1200` (`10.12.0.1/24`), verifying all three protocols live in `tshark` (`143` frames):
+  - **IPv4 / ICMP / TCP (`0x0800`/`0x0806`)**: `69/69` IPv4 and `27/27` TCP checksums **GOOD** (`0` bad), host↔guest ping (~1.3–1.5 ms), bidirectional guest↔guest ICMP, FTP port 21, and custom Lisp TCP socket (`tcp:tcp-listen` / `tcp:open-tcp-stream`).
+  - **Chaosnet (`0x0804`)**: `28` bidirectional frames (`chaos:hostat` `lost 0 crc 0`, `TIME`, `UPTIME`, and `:SHOW-USERS`).
+  - **DECnet Phase IV (`0x6003`)**: `31` live `dec_dna` frames—periodic Endnode Hellos to multicast `AB:00:00:03:00:00` plus full bidirectional unicast NSP sessions (`connect` → `link control` → `data` → `ACK` → `disconnect`, `0` bad RL data packets).
 
 ### Verification
 

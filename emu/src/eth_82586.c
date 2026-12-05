@@ -500,15 +500,22 @@ static uint16_t eth_exec_cb_configure(Eth82586 *eth, uint32_t cb_addr,
 
 static uint16_t eth_exec_cb_mc_setup(Eth82586 *eth, uint32_t cb_addr,
                                      const IvoryWord *io_sram, uint32_t io_sram_words) {
+    uint32_t sram_bytes = io_sram_words * 4U;
     uint16_t mc_bytes = (uint16_t)(sram_read16(io_sram, io_sram_words, cb_addr + 6U) & 0x3FFFU);
     uint32_t count = mc_bytes / 6U;
     if (count > ETH_82586_MAX_MC_ADDRS) {
         count = ETH_82586_MAX_MC_ADDRS;
     }
+    uint32_t loaded = 0U;
     for (uint32_t i = 0; i < count; i++) {
-        sram_read_bytes(io_sram, io_sram_words, cb_addr + 8U + i * 6U, eth->mc_addrs[i], 6U);
+        uint32_t entry_addr = cb_addr + 8U + i * 6U;
+        if (entry_addr + 6U > sram_bytes) {
+            break;
+        }
+        sram_read_bytes(io_sram, io_sram_words, entry_addr, eth->mc_addrs[i], 6U);
+        loaded++;
     }
-    eth->num_mc_addrs = count;
+    eth->num_mc_addrs = loaded;
     return (uint16_t)(CB_STAT_C | CB_STAT_OK);
 }
 
@@ -930,12 +937,18 @@ void eth_82586_set_callbacks(Eth82586 *eth, const EthHostCallbacks *cb, const ch
     }
     eth_82586_close(eth);
     if (cb != NULL && (cb->on_tx_frame != NULL || cb->poll_rx_frame != NULL)) {
+        const char *lbl = (label != NULL && label[0] != '\0') ? label : "slirp";
         eth->host_cb  = *cb;
-        eth->backend  = ETH_BACKEND_USER;
+        if (strncmp(lbl, "tap:", 4U) == 0) {
+            eth->backend = ETH_BACKEND_TAP;
+        } else if (strncmp(lbl, "veth:", 5U) == 0 || strncmp(lbl, "packet:", 7U) == 0) {
+            eth->backend = ETH_BACKEND_PACKET;
+        } else {
+            eth->backend = ETH_BACKEND_USER;
+        }
         eth->fd       = -1;
         eth->if_index = -1;
-        snprintf(eth->ifname, sizeof(eth->ifname), "%s",
-                 (label != NULL && label[0] != '\0') ? label : "slirp");
+        snprintf(eth->ifname, sizeof(eth->ifname), "%s", lbl);
     }
 }
 

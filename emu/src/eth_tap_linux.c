@@ -26,6 +26,7 @@
 #include <linux/if_packet.h>
 #include <linux/if_tun.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -90,6 +91,11 @@ static int tap_poll_rx_frame(void *ctx, uint8_t *dst, size_t cap) {
                 continue;
             }
             return -1;
+        }
+        /* Pad short host-originated TAP frames (e.g. 42B ARP) to 60B Ethernet wire minimum */
+        if (!t->is_packet && n >= 14 && n < 60 && cap >= 60U) {
+            memset(dst + n, 0, (size_t)(60 - n));
+            n = 60;
         }
         return (int)n;
     }
@@ -251,6 +257,17 @@ const char *eth_tap_linux_summary(const EthTapBackend *tap) {
     return (tap && tap->summary[0] != '\0') ? tap->summary : "tap";
 }
 
+bool eth_tap_linux_has_rx(const EthTapBackend *tap) {
+    if (!tap || tap->fd < 0) {
+        return false;
+    }
+    struct pollfd pfd;
+    pfd.fd = tap->fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    return poll(&pfd, 1, 0) > 0 && ((pfd.revents & POLLIN) != 0);
+}
+
 void eth_tap_linux_close(EthTapBackend *tap) {
     if (!tap) {
         return;
@@ -294,6 +311,11 @@ void eth_tap_linux_fill_callbacks(EthTapBackend *tap, EthHostCallbacks *out_cb) 
 const char *eth_tap_linux_summary(const EthTapBackend *tap) {
     (void)tap;
     return "tap-unsupported";
+}
+
+bool eth_tap_linux_has_rx(const EthTapBackend *tap) {
+    (void)tap;
+    return false;
 }
 
 void eth_tap_linux_close(EthTapBackend *tap) {

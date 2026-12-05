@@ -17,6 +17,7 @@
 #include "ivory_disasm.h"
 #include "ivory_fep_tools.h"
 #include "ivory_script.h"
+#include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
 #include "ivory_sym_walk.h"
 
@@ -444,6 +445,8 @@ static bool parse_serial_spec(s7_scheme *sc, EmuScriptCtx *ctx, s7_pointer val,
 
     if (ascii_ieq(mode, "none")) {
         safe_copy(out, cap, "none");
+    } else if (ascii_ieq(mode, "script") || ascii_ieq(mode, "buffer")) {
+        safe_copy(out, cap, "script");
     } else if (ascii_ieq(mode, "tcp-listen")) {
         snprintf(out, cap, "tcp-listen:%s", addr);
     } else if (ascii_ieq(mode, "tcp")) {
@@ -1401,28 +1404,42 @@ static s7_pointer scm_emu_overlay_reset(s7_scheme *sc, s7_pointer args) {
     return run_debug_ctl_cmd_str(sc, ctx, cmd);
 }
 
+static bool parse_serial_ch_arg(s7_scheme *sc, s7_pointer p_ch, uint8_t *out_ch, char *out_letter) {
+    if (s7_is_integer(p_ch)) {
+        s7_int v = s7_integer(p_ch);
+        if (v == 0) {
+            if (out_ch) *out_ch = 0U;
+            if (out_letter) *out_letter = 'a';
+            return true;
+        }
+        if (v == 1) {
+            if (out_ch) *out_ch = 1U;
+            if (out_letter) *out_letter = 'b';
+            return true;
+        }
+        return false;
+    }
+    const char *cname = sym_or_kw_name(sc, p_ch);
+    if (cname && (ascii_ieq(cname, "a") || ascii_ieq(cname, "ch-a") || ascii_ieq(cname, "0"))) {
+        if (out_ch) *out_ch = 0U;
+        if (out_letter) *out_letter = 'a';
+        return true;
+    }
+    if (cname && (ascii_ieq(cname, "b") || ascii_ieq(cname, "ch-b") || ascii_ieq(cname, "1"))) {
+        if (out_ch) *out_ch = 1U;
+        if (out_letter) *out_letter = 'b';
+        return true;
+    }
+    return false;
+}
+
 static s7_pointer scm_emu_serial_set(s7_scheme *sc, s7_pointer args) {
     EmuScriptCtx *ctx = ctx_from_s7(sc);
     s7_pointer p_ch = s7_car(args);
     s7_pointer p_spec = s7_cadr(args);
 
     char ch_letter = '\0';
-    if (s7_is_integer(p_ch)) {
-        s7_int v = s7_integer(p_ch);
-        if (v == 0) {
-            ch_letter = 'a';
-        } else if (v == 1) {
-            ch_letter = 'b';
-        }
-    } else {
-        const char *cname = sym_or_kw_name(sc, p_ch);
-        if (cname && (ascii_ieq(cname, "a") || ascii_ieq(cname, "ch-a") || ascii_ieq(cname, "0"))) {
-            ch_letter = 'a';
-        } else if (cname && (ascii_ieq(cname, "b") || ascii_ieq(cname, "ch-b") || ascii_ieq(cname, "1"))) {
-            ch_letter = 'b';
-        }
-    }
-    if (ch_letter == '\0') {
+    if (!parse_serial_ch_arg(sc, p_ch, NULL, &ch_letter)) {
         return s7_wrong_type_arg_error(sc, "emu/serial-set", 1, p_ch, ":a, :b, 0, or 1");
     }
 
@@ -1442,6 +1459,118 @@ static s7_pointer scm_emu_serial_set(s7_scheme *sc, s7_pointer args) {
                         s7_list(sc, 1, s7_make_string(sc, "emu/serial-set: spec too long")));
     }
     return run_debug_ctl_cmd_str(sc, ctx, cmd);
+}
+
+static s7_pointer scm_emu_serial_read(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (!ctx || !ctx->host || !ctx->host->board) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, "emu/serial-read: emulator not initialized")));
+    }
+    s7_pointer p_ch = s7_car(args);
+    uint8_t ch = 0U;
+    if (!parse_serial_ch_arg(sc, p_ch, &ch, NULL)) {
+        return s7_wrong_type_arg_error(sc, "emu/serial-read", 1, p_ch, ":a, :b, 0, or 1");
+    }
+
+    uint8_t buf[XL1200_SERIAL_RING_SIZE];
+    size_t got = 0U;
+    Xl1200SerialHost *sh = (ctx->host->dbg && ctx->host->dbg->serial_host)
+                               ? (Xl1200SerialHost *)ctx->host->dbg->serial_host
+                               : NULL;
+    if (sh && sh->initialized && sh->ch[ch].mode == SERIAL_MODE_SCRIPT) {
+        got = serial_host_script_read(sh, ch, buf, sizeof(buf));
+    } else {
+        const IvoryCoreApi *api = host_api(ctx->host);
+        if (api && api->console_hw_pop_serial_tx) {
+            host_lock(ctx->host);
+            uint8_t b = 0U;
+            while (got < sizeof(buf) &&
+                   api->console_hw_pop_serial_tx(&ctx->host->board->console, ch, &b)) {
+                buf[got++] = b;
+            }
+            host_unlock(ctx->host);
+        }
+    }
+    return s7_make_string_with_length(sc, (const char *)buf, (s7_int)got);
+}
+
+static s7_pointer scm_emu_serial_write(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (!ctx || !ctx->host || !ctx->host->board) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, "emu/serial-write: emulator not initialized")));
+    }
+    s7_pointer p_ch = s7_car(args);
+    s7_pointer p_str = s7_cadr(args);
+    uint8_t ch = 0U;
+    if (!parse_serial_ch_arg(sc, p_ch, &ch, NULL)) {
+        return s7_wrong_type_arg_error(sc, "emu/serial-write", 1, p_ch, ":a, :b, 0, or 1");
+    }
+    if (!s7_is_string(p_str)) {
+        return s7_wrong_type_arg_error(sc, "emu/serial-write", 2, p_str, "string");
+    }
+    const uint8_t *data = (const uint8_t *)s7_string(p_str);
+    s7_int slen = s7_string_length(p_str);
+    size_t len = (slen > 0) ? (size_t)slen : 0U;
+    size_t wrote = 0U;
+
+    Xl1200SerialHost *sh = (ctx->host->dbg && ctx->host->dbg->serial_host)
+                               ? (Xl1200SerialHost *)ctx->host->dbg->serial_host
+                               : NULL;
+    if (sh && sh->initialized && sh->ch[ch].mode == SERIAL_MODE_SCRIPT) {
+        wrote = serial_host_script_write(sh, ch, data, len);
+        if (wrote > 0U) {
+            host_lock(ctx->host);
+            ctx->host->board->dma_service_pending |= 0x01U;
+            host_unlock(ctx->host);
+            if (ctx->host->request_wake) {
+                ctx->host->request_wake(ctx->host->host_ctx);
+            }
+        }
+    } else {
+        const IvoryCoreApi *api = host_api(ctx->host);
+        if (!api || !api->console_hw_push_serial_rx) {
+            return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                            s7_list(sc, 1, s7_make_string(sc, "emu/serial-write: core API unavailable")));
+        }
+        host_lock(ctx->host);
+        for (size_t i = 0U; i < len; i++) {
+            if (!api->console_hw_push_serial_rx(&ctx->host->board->console, ch, data[i])) {
+                break;
+            }
+            wrote++;
+        }
+        if (wrote > 0U) {
+            ctx->host->board->dma_service_pending |= 0x01U;
+        }
+        host_unlock(ctx->host);
+        if (wrote > 0U && ctx->host->request_wake) {
+            ctx->host->request_wake(ctx->host->host_ctx);
+        }
+    }
+    return s7_make_integer(sc, (s7_int)wrote);
+}
+
+static s7_pointer scm_emu_quit(s7_scheme *sc, s7_pointer args) {
+    (void)args;
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (!ctx || !ctx->host) {
+        return s7_f(sc);
+    }
+    if (ctx->host->request_quit) {
+        ctx->host->request_quit(ctx->host->host_ctx);
+    } else {
+        host_lock(ctx->host);
+        if (ctx->host->dbg) {
+            ctx->host->dbg->quit_requested = true;
+        }
+        if (ctx->host->board) {
+            ctx->host->board->console.quit_requested = true;
+        }
+        host_unlock(ctx->host);
+    }
+    return s7_t(sc);
 }
 
 static s7_pointer scm_emu_state(s7_scheme *sc, s7_pointer args) {
@@ -2648,16 +2777,114 @@ static const char g_s7_prelude[] =
     "                   (>= (- now last-change) quiet-steps)))))\n"
     "      :max-steps max-steps :slice slice)))\n"
     "\n"
-    "(define* (emu/key name (gap 50000))\n"
-    "  (let ((sname (cond ((string? name) name)\n"
-    "                     ((keyword? name) (symbol->string (keyword->symbol name)))\n"
-    "                     ((symbol? name) (symbol->string name))\n"
-    "                     (else (error 'wrong-type-arg \"emu/key expects string or symbol\")))))\n"
+    "(define (emu/%key-name name)\n"
+    "  (cond ((string? name) name)\n"
+    "        ((keyword? name) (symbol->string (keyword->symbol name)))\n"
+    "        ((symbol? name) (symbol->string name))\n"
+    "        (else (error 'wrong-type-arg \"key name expects string or symbol\"))))\n"
+    "\n"
+    "(define (emu/keydown name)\n"
+    "  (emu/%push-named-key (emu/%key-name name) #t #f))\n"
+    "\n"
+    "(define (emu/keyup name)\n"
+    "  (emu/%push-named-key (emu/%key-name name) #f #t))\n"
+    "\n"
+    "(define (emu/key name . opts)\n"
+    "  (let* ((sname (emu/%key-name name))\n"
+    "         (gap (cond ((null? opts) 50000)\n"
+    "                    ((integer? (car opts)) (car opts))\n"
+    "                    (else (emu/%plist-get opts :gap 50000)))))\n"
     "    (emu/%push-named-key sname #t #f)\n"
     "    (emu/wait-steps gap)\n"
     "    (emu/%push-named-key sname #f #t)\n"
     "    (emu/wait-steps gap)\n"
     "    (emu/state)))\n"
+    "\n"
+    "(define (emu/chord . keys)\n"
+    "  (for-each (lambda (k) (emu/keydown k) (emu/wait-steps 25000)) keys)\n"
+    "  (emu/wait-steps 50000)\n"
+    "  (for-each (lambda (k) (emu/keyup k) (emu/wait-steps 25000)) (reverse keys))\n"
+    "  (emu/state))\n"
+    "\n"
+    "(define *emu-serial-bufs* (vector \"\" \"\"))\n"
+    "\n"
+    "(define (emu/%serial-ch-idx ch)\n"
+    "  (cond ((and (integer? ch) (or (= ch 0) (= ch 1))) ch)\n"
+    "        ((or (eq? ch :a) (eq? ch 'a) (eq? ch :ch-a) (eq? ch 'ch-a)) 0)\n"
+    "        ((or (eq? ch :b) (eq? ch 'b) (eq? ch :ch-b) (eq? ch 'ch-b)) 1)\n"
+    "        ((and (string? ch) (or (string-ci=? ch \"a\") (string-ci=? ch \"0\"))) 0)\n"
+    "        ((and (string? ch) (or (string-ci=? ch \"b\") (string-ci=? ch \"1\"))) 1)\n"
+    "        (else (error 'wrong-type-arg \"serial channel expects :a, :b, 0, or 1\"))))\n"
+    "\n"
+    "(define (emu/%string-find hay needle)\n"
+    "  (let ((hlen (string-length hay))\n"
+    "        (nlen (string-length needle)))\n"
+    "    (cond ((= nlen 0) 0)\n"
+    "          ((> nlen hlen) #f)\n"
+    "          (else\n"
+    "            (let ((limit (- hlen nlen)))\n"
+    "              (let outer ((i 0))\n"
+    "                (cond ((> i limit) #f)\n"
+    "                      (else\n"
+    "                        (let inner ((j 0))\n"
+    "                          (cond ((= j nlen) i)\n"
+    "                                ((char=? (string-ref hay (+ i j)) (string-ref needle j))\n"
+    "                                 (inner (+ j 1)))\n"
+    "                                (else (outer (+ i 1)))))))))))))\n"
+    "\n"
+    "(define (emu/serial-drain! ch)\n"
+    "  (let* ((idx (emu/%serial-ch-idx ch))\n"
+    "         (chunk (emu/serial-read idx)))\n"
+    "    (if (> (string-length chunk) 0)\n"
+    "        (vector-set! *emu-serial-bufs* idx\n"
+    "                     (string-append (vector-ref *emu-serial-bufs* idx) chunk)))\n"
+    "    chunk))\n"
+    "\n"
+    "(define (emu/serial-buffer ch)\n"
+    "  (emu/serial-drain! ch)\n"
+    "  (vector-ref *emu-serial-bufs* (emu/%serial-ch-idx ch)))\n"
+    "\n"
+    "(define (emu/serial-clear! ch)\n"
+    "  (emu/serial-drain! ch)\n"
+    "  (vector-set! *emu-serial-bufs* (emu/%serial-ch-idx ch) \"\")\n"
+    "  \"\")\n"
+    "\n"
+    "(define (emu/wait-serial-text ch pattern . opts)\n"
+    "  (let* ((idx (emu/%serial-ch-idx ch))\n"
+    "         (max-steps (cond ((null? opts) 50000000)\n"
+    "                          ((integer? (car opts)) (car opts))\n"
+    "                          (else (emu/%plist-get opts :max-steps 50000000))))\n"
+    "         (slice (cond ((and (pair? opts) (integer? (car opts)) (pair? (cdr opts)))\n"
+    "                       (cadr opts))\n"
+    "                      (else (emu/%plist-get opts :slice 50000))))\n"
+    "         (match-pos #f))\n"
+    "    (if (not (string? pattern))\n"
+    "        (error 'wrong-type-arg \"emu/wait-serial-text expects string pattern\"))\n"
+    "    (emu/wait-until\n"
+    "      (lambda ()\n"
+    "        (emu/serial-drain! idx)\n"
+    "        (let ((pos (emu/%string-find (vector-ref *emu-serial-bufs* idx) pattern)))\n"
+    "          (if pos (begin (set! match-pos pos) #t) #f)))\n"
+    "      :max-steps max-steps :slice slice)\n"
+    "    (if match-pos\n"
+    "        (let* ((buf (vector-ref *emu-serial-bufs* idx))\n"
+    "               (cut (+ match-pos (string-length pattern)))\n"
+    "               (out (substring buf 0 cut))\n"
+    "               (rem (substring buf cut (string-length buf))))\n"
+    "          (vector-set! *emu-serial-bufs* idx rem)\n"
+    "          out)\n"
+    "        #f)))\n"
+    "\n"
+    "(define emu/wait-serial emu/wait-serial-text)\n"
+    "\n"
+    "(define* (emu/attach-cdrom path (tid 4))\n"
+    "  (emu/cmd (format #f \"scsi attach ~D cdrom ~A\" tid path)))\n"
+    "\n"
+    "(define* (emu/attach-disk path (tid 0) (mode \"rw\"))\n"
+    "  (emu/cmd (format #f \"scsi attach ~D disk ~A ~A\" tid path mode)))\n"
+    "\n"
+    "(define (emu/detach-scsi tid)\n"
+    "  (emu/cmd (format #f \"scsi detach ~D\" tid)))\n"
     "\n"
     "(define* (emu/type-line str (gap 50000))\n"
     "  (let ((n (string-length str)))\n"
@@ -2813,6 +3040,12 @@ EmuScriptCtx *emu_script_create(EmuScriptHost *host, char *err_buf, size_t err_c
                        "(emu/overlay-reset target-id) discard SCSI COW overlay blocks");
     s7_define_function(sc, "emu/serial-set", scm_emu_serial_set, 2, 0, false,
                        "(emu/serial-set ch spec) configure serial Ch.A/Ch.B host backend");
+    s7_define_function(sc, "emu/serial-read", scm_emu_serial_read, 1, 0, false,
+                       "(emu/serial-read ch) read pending guest serial TX bytes as string");
+    s7_define_function(sc, "emu/serial-write", scm_emu_serial_write, 2, 0, false,
+                       "(emu/serial-write ch str) inject bytes into guest serial RX");
+    s7_define_function(sc, "emu/quit", scm_emu_quit, 0, 0, false,
+                       "(emu/quit) cleanly stop the emulator");
     s7_define_function(sc, "emu/state", scm_emu_state, 0, 0, false,
                        "(emu/state) return machine state plist");
     s7_define_function(sc, "emu/instr-count", scm_emu_instr_count, 0, 0, false,

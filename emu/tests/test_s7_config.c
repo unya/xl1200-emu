@@ -25,6 +25,7 @@
 #include "ivory_core_api.h"
 #include "ivory_emu.h"
 #include "ivory_script.h"
+#include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
 #include "test_rom_fixture.h"
 
@@ -606,6 +607,72 @@ int main(void) {
                     "Scheme audio state did not propagate to Xl1200Audio");
         dbg.audio_host = NULL;
         sdl_audio_destroy(audio);
+    }
+
+    /* 9. Serial script mode + emu/serial-read, emu/serial-write, emu/wait-serial-text, key chords & quit */
+    {
+        Xl1200SerialHost sh;
+        serial_host_init(&sh);
+        Xl1200SerialCallbacks scb;
+        serial_host_fill_callbacks(&sh, &scb);
+        api->console_hw_set_serial_callbacks(&board->console, &scb);
+        dbg.serial_host = &sh;
+
+        ASSERT_TRUE(emu_script_eval_string(sc, "(emu/serial-set :b \"script\")",
+                                           NULL, out, sizeof(out), err, sizeof(err)),
+                    err);
+
+        /* Simulate guest writing two chunks over Ch.B */
+        const char *g1 = "XL_OK:STEP1\nXL_OK:";
+        const char *g2 = "STEP2\nTRAILING";
+        for (size_t i = 0U; i < strlen(g1); i++) {
+            scb.on_tx_byte(scb.ctx, 1U, (uint8_t)g1[i]);
+        }
+        for (size_t i = 0U; i < strlen(g2); i++) {
+            scb.on_tx_byte(scb.ctx, 1U, (uint8_t)g2[i]);
+        }
+
+        ASSERT_TRUE(emu_script_eval_string(
+                        sc,
+                        "(let* ((m1 (emu/wait-serial-text :b \"XL_OK:STEP1\" :max-steps 5000 :slice 1000))\n"
+                        "       (m2 (emu/wait-serial-text :b \"XL_OK:STEP2\" :max-steps 5000 :slice 1000))\n"
+                        "       (rem (emu/serial-buffer :b)))\n"
+                        "  (emu/serial-clear! :b)\n"
+                        "  (and (string=? m1 \"XL_OK:STEP1\")\n"
+                        "       (string=? m2 \"\\nXL_OK:STEP2\")\n"
+                        "       (string=? rem \"\\nTRAILING\")\n"
+                        "       (string=? (emu/serial-buffer :b) \"\")))",
+                        NULL, out, sizeof(out), err, sizeof(err)),
+                    err);
+        ASSERT_TRUE(strcmp(out, "#t") == 0, "emu/wait-serial-text slicing/remainder check failed");
+
+        /* Script write -> Ch.B RX ring */
+        ASSERT_TRUE(emu_script_eval_string(sc, "(emu/serial-write :b \"PING\\r\")",
+                                           NULL, out, sizeof(out), err, sizeof(err)),
+                    err);
+        ASSERT_TRUE(strcmp(out, "5") == 0, "emu/serial-write byte count mismatch");
+        const char *want_rx = "PING\r";
+        for (size_t i = 0U; i < 5U; i++) {
+            uint8_t b = 0U;
+            ASSERT_TRUE(scb.poll_rx_byte(scb.ctx, 1U, &b), "serial RX byte missing");
+            ASSERT_TRUE(b == (uint8_t)want_rx[i], "serial RX byte value mismatch");
+        }
+
+        /* Public keydown/keyup/chord + emu/quit */
+        ASSERT_TRUE(emu_script_eval_string(
+                        sc,
+                        "(begin (emu/keydown 'control) (emu/keyup 'control)"
+                        "       (emu/chord 'control 'meta \"l\")"
+                        "       (emu/quit))",
+                        NULL, out, sizeof(out), err, sizeof(err)),
+                    err);
+        ASSERT_TRUE(dbg.quit_requested, "emu/quit did not set dbg.quit_requested");
+        dbg.quit_requested = false;
+        board->console.quit_requested = false;
+
+        dbg.serial_host = NULL;
+        api->console_hw_set_serial_callbacks(&board->console, NULL);
+        serial_host_destroy(&sh);
     }
 
     emu_script_destroy(sc);

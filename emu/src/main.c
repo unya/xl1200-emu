@@ -220,11 +220,11 @@ static void print_usage(const char *prog) {
             "  --eth-net <cidr>        Virtual subnet for --eth-user (default: 10.0.2.0/24)\n"
             "  --eth-hostfwd <spec>    Forward host port for --eth-user (repeatable;\n"
             "                          tcp|udp:[hostaddr]:<hport>-[guestaddr]:<gport>)\n"
-            "  --eth-mac <xx:xx:xx:xx:xx:xx>\n"
+            "  --eth-mac <xx:xx:xx:xx:xx:xx> (alias: --mac)\n"
             "                          Set 48-bit MAC in NVRAM, I/O ID ROM, and Intel 82586\n"
             "                          (FEP expects Symbolics OUI 08:00:05:xx:xx:xx; default 08:00:05:00:00:01)\n"
-            "  --serial-a <spec>       Attach Serial Ch.A (none|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
-            "  --serial-b <spec>       Attach Serial Ch.B (none|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
+            "  --serial-a <spec>       Attach Serial Ch.A (none|script|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
+            "  --serial-b <spec>       Attach Serial Ch.B (none|script|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
             "  --vme-univision         Attach Univision UDC-3400 VME color board at 0x90000000\n"
             "  --univision-size <WxH>  Univision raster size (e.g. 1280x1024 or 1152x880; default 1280x1024)\n"
             "  --vme-ivpv              Attach IVPV paravirtual idle-yield VME card at 0x10000000\n"
@@ -614,14 +614,14 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->num_eth_hostfwds++;
-        } else if (strcmp(arg, "--eth-mac") == 0) {
+        } else if (strcmp(arg, "--eth-mac") == 0 || strcmp(arg, "--mac") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "error: --eth-mac requires xx:xx:xx:xx:xx:xx\n");
+                fprintf(stderr, "error: %s requires xx:xx:xx:xx:xx:xx\n", arg);
                 return false;
             }
             const char *ms = argv[++i];
             if (!parse_eth_mac(ms, cfg->eth_mac)) {
-                fprintf(stderr, "error: invalid --eth-mac '%s' (expected xx:xx:xx:xx:xx:xx)\n", ms);
+                fprintf(stderr, "error: invalid %s '%s' (expected xx:xx:xx:xx:xx:xx)\n", arg, ms);
                 return false;
             }
             cfg->has_eth_mac = true;
@@ -1029,6 +1029,7 @@ typedef struct EmuRuntime {
     EmuMachineConfig     *mcfg;
     EmuScriptCtx         *script_ctx;
     Xl1200SerialHost     *serial_host;
+    EthTapBackend       **eth_tap_ptr;
     IvoryCpu             *cpu;
     IvoryMem             *mem;
     MerlinBoard          *board;
@@ -1962,12 +1963,16 @@ static void *emu_thread_main(void *arg) {
             break;
         }
 
-        /* Explicit IVPV paravirtual idle yield (Wave 1B): sleep up to 10 ms or next timer IRQ */
+        /* Explicit IVPV paravirtual idle yield (Wave 1B): sleep up to 10 ms (1 ms if Ethernet attached) */
         if (board->pv_idle_yield_us > 0U) {
             uint32_t req_us = board->pv_idle_yield_us;
             board->pv_idle_yield_us = 0U;
+            bool tap_rx_ready = (rt->eth_tap_ptr != NULL &&
+                                 eth_tap_linux_has_rx(*rt->eth_tap_ptr));
             if (dbg->realtime_clock && dbg->idle_yield_enabled &&
                 !cpu->halted && !dbg->paused &&
+                (board->irq_active_cached == 0U) &&
+                !tap_rx_ready &&
                 !host_input_has_pending(rt) &&
                 (atomic_load(&rt->ctl_waiters) == 0)) {
                 uint64_t wait_us = (uint64_t)req_us;
@@ -1977,8 +1982,11 @@ static void *emu_thread_main(void *arg) {
                         wait_us = next_irq_us;
                     }
                 }
-                if (wait_us > UINT64_C(10000)) {
-                    wait_us = UINT64_C(10000);
+                uint64_t max_wait_us = (board->eth.backend != ETH_BACKEND_NONE)
+                                           ? UINT64_C(1000)
+                                           : UINT64_C(10000);
+                if (wait_us > max_wait_us) {
+                    wait_us = max_wait_us;
                 }
                 if (wait_us > 0U) {
                     uint64_t t0_ns = emu_mono_ns();
@@ -1992,6 +2000,10 @@ static void *emu_thread_main(void *arg) {
                     api = rt->core_loader->api;
                     if (api && dbg->realtime_clock && !cpu->halted && !dbg->paused) {
                         debug_ctl_pump_realtime_clock(dbg, cpu, board, api);
+                        if (mem->io_sram) {
+                            api->eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
+                            api->merlin_refresh_irq_cache(board);
+                        }
                     }
                 } else {
                     dbg->idle_yield_count++;
@@ -2021,6 +2033,7 @@ static void *emu_thread_main(void *arg) {
             board->run_light_seen_active &&
             cpu_in_tight_loop &&
             (board->irq_active_cached == 0U) &&
+            (rt->eth_tap_ptr == NULL || !eth_tap_linux_has_rx(*rt->eth_tap_ptr)) &&
             (board->mmio_activity_count == prev_mmio) &&
             (board->scsi.activity_count == prev_scsi) &&
             (board->eth.tx_packets == prev_tx) &&
@@ -2034,8 +2047,11 @@ static void *emu_thread_main(void *arg) {
             idle_streak++;
             if (idle_streak >= 3U || (idle_cooldown > 0U && idle_streak >= 2U)) {
                 uint64_t wait_us = api->merlin_us_until_next_timer_irq(board);
-                if (wait_us > MAIN_IDLE_YIELD_MAX_US) {
-                    wait_us = MAIN_IDLE_YIELD_MAX_US;
+                uint64_t max_hw_wait_us = (board->eth.backend != ETH_BACKEND_NONE)
+                                              ? UINT64_C(1000)
+                                              : MAIN_IDLE_YIELD_MAX_US;
+                if (wait_us > max_hw_wait_us) {
+                    wait_us = max_hw_wait_us;
                 }
                 if (wait_us >= MAIN_IDLE_YIELD_MIN_US) {
                     uint64_t t0_ns = emu_mono_ns();
@@ -2047,6 +2063,10 @@ static void *emu_thread_main(void *arg) {
                     api = rt->core_loader->api;
                     if (api && dbg->realtime_clock && !cpu->halted && !dbg->paused) {
                         debug_ctl_pump_realtime_clock(dbg, cpu, board, api);
+                        if (mem->io_sram) {
+                            api->eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
+                            api->merlin_refresh_irq_cache(board);
+                        }
                     }
                 }
                 idle_cooldown = 6U;
@@ -3740,6 +3760,7 @@ int main(int argc, char **argv) {
             rt.mcfg = &mcfg;
             rt.script_ctx = script_ctx;
             rt.serial_host = &serial_host;
+            rt.eth_tap_ptr = &eth_tap;
             rt.cpu = cpu;
             rt.mem = mem;
             rt.board = board;
@@ -3901,6 +3922,9 @@ int main(int argc, char **argv) {
                             }
                         }
                         serial_host_poll(&serial_host);
+                        if (eth_tap && eth_tap_linux_has_rx(eth_tap)) {
+                            emu_cond_broadcast(&rt.wake_cv);
+                        }
                         if (script_ctx && (hooks != 0U || has_tasks)) {
                             emu_script_tick(script_ctx, hooks);
                             if (dbg.quit_requested || board->console.quit_requested) {

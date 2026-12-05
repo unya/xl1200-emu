@@ -574,6 +574,7 @@ EthTapBackend *eth_tap_linux_open_tap(const char *ifname, char *err_buf, size_t 
 EthTapBackend *eth_tap_linux_open_packet(const char *ifname, char *err_buf, size_t err_cap);
 void           eth_tap_linux_fill_callbacks(EthTapBackend *tap, EthHostCallbacks *out_cb);
 const char    *eth_tap_linux_summary(const EthTapBackend *tap);
+bool           eth_tap_linux_has_rx(const EthTapBackend *tap);
 void           eth_tap_linux_close(EthTapBackend *tap);
 
 /* Shell user-mode TCP/IP NAT networking (eth_slirp.c) */

@@ -4282,12 +4282,17 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
         if (realtime && !cpu->halted && !(dbg_active && dbg->paused)) {
             debug_ctl_pump_realtime_clock(dbg, cpu, board, api);
         }
+        if (!cpu->halted && !(dbg_active && dbg->paused) && mem && mem->io_sram) {
+            api->eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
+            api->merlin_refresh_irq_cache(board);
+        }
 
         if (board && board->pv_idle_yield_us > 0U) {
             uint32_t req_us = board->pv_idle_yield_us;
             board->pv_idle_yield_us = 0U;
             if (realtime && dbg && dbg->idle_yield_enabled &&
-                !cpu->halted && !(dbg_active && dbg->paused)) {
+                !cpu->halted && !(dbg_active && dbg->paused) &&
+                (board->irq_active_cached == 0U)) {
                 uint64_t wait_us = (uint64_t)req_us;
                 if (api->merlin_us_until_next_timer_irq) {
                     uint64_t next_irq_us = api->merlin_us_until_next_timer_irq(board);
@@ -4295,8 +4300,11 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
                         wait_us = next_irq_us;
                     }
                 }
-                if (wait_us > UINT64_C(10000)) {
-                    wait_us = UINT64_C(10000);
+                uint64_t max_wait_us = (board->eth.backend != ETH_BACKEND_NONE)
+                                           ? UINT64_C(1000)
+                                           : UINT64_C(10000);
+                if (wait_us > max_wait_us) {
+                    wait_us = max_wait_us;
                 }
                 if (wait_us > 0U) {
                     uint64_t t0_ns = debug_ctl_now_mono_ns();
@@ -4308,6 +4316,10 @@ IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *me
                     dbg->idle_yield_count++;
                     dbg->idle_yield_us += slept_us;
                     debug_ctl_pump_realtime_clock(dbg, cpu, board, api);
+                    if (mem && mem->io_sram) {
+                        api->eth_82586_poll_rx(&board->eth, mem->io_sram, MERLIN_IO_SRAM_WORDS);
+                        api->merlin_refresh_irq_cache(board);
+                    }
                 } else {
                     dbg->idle_yield_count++;
                 }

@@ -213,6 +213,7 @@ static void channel_fill_rx_from_peer(Xl1200SerialChannel *c) {
 static void channel_poll(Xl1200SerialChannel *c) {
     switch (c->mode) {
     case SERIAL_MODE_NONE:
+    case SERIAL_MODE_SCRIPT:
         return;
 
     case SERIAL_MODE_FILE:
@@ -492,8 +493,18 @@ bool serial_host_configure(Xl1200SerialHost *sh, uint8_t ch, const char *spec,
         return true;
     }
 
+    if (strcmp(spec, "script") == 0 || strcmp(spec, "buffer") == 0) {
+        c->mode = SERIAL_MODE_SCRIPT;
+        c->connected = true;
+        copy_str(c->spec, sizeof(c->spec), "script");
+        copy_str(c->target, sizeof(c->target), "script");
+        atomic_store_explicit(&c->modem_bits, XL1200_SERIAL_MODEM_ONLINE, memory_order_release);
+        atomic_store_explicit(&c->active, true, memory_order_release);
+        return true;
+    }
+
     set_err(err_buf, err_cap,
-            "unknown serial backend '%s' (expected none, tcp-listen:, tcp:, pipe:, or file:)",
+            "unknown serial backend '%s' (expected none, script, tcp-listen:, tcp:, pipe:, or file:)",
             spec);
     copy_str(c->last_error, sizeof(c->last_error), "unknown serial backend");
     return false;
@@ -520,6 +531,45 @@ void serial_host_fill_callbacks(Xl1200SerialHost *sh, Xl1200SerialCallbacks *out
     out_cb->on_tx_byte   = serial_cb_on_tx_byte;
     out_cb->poll_rx_byte = serial_cb_poll_rx_byte;
     out_cb->modem_status = serial_cb_modem_status;
+}
+
+size_t serial_host_script_read(Xl1200SerialHost *sh, uint8_t ch, uint8_t *dst, size_t cap) {
+    if (!sh || !sh->initialized || ch >= XL1200_SERIAL_NUM_CHANNELS || !dst || cap == 0U) {
+        return 0U;
+    }
+    Xl1200SerialChannel *c = &sh->ch[ch];
+    if (c->mode != SERIAL_MODE_SCRIPT) {
+        return 0U;
+    }
+    size_t got = 0U;
+    while (got < cap) {
+        uint8_t b = 0U;
+        if (!ring_pop(&c->tx_ring, &b)) {
+            break;
+        }
+        dst[got++] = b;
+    }
+    c->tx_bytes += (uint64_t)got;
+    return got;
+}
+
+size_t serial_host_script_write(Xl1200SerialHost *sh, uint8_t ch, const uint8_t *src, size_t len) {
+    if (!sh || !sh->initialized || ch >= XL1200_SERIAL_NUM_CHANNELS || !src || len == 0U) {
+        return 0U;
+    }
+    Xl1200SerialChannel *c = &sh->ch[ch];
+    if (c->mode != SERIAL_MODE_SCRIPT) {
+        return 0U;
+    }
+    size_t wrote = 0U;
+    while (wrote < len) {
+        if (!ring_push(&c->rx_ring, src[wrote])) {
+            break;
+        }
+        wrote++;
+    }
+    c->rx_bytes += (uint64_t)wrote;
+    return wrote;
 }
 
 void serial_host_get_status(const Xl1200SerialHost *sh, uint8_t ch,

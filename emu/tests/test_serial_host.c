@@ -329,11 +329,57 @@ static void test_file_capture_and_reconfigure(void) {
     printf("PASS: test_serial_file_capture_and_reconfigure\n");
 }
 
+static void test_script_buffer_mode(void) {
+    Xl1200SerialHost sh;
+    serial_host_init(&sh);
+
+    Xl1200SerialCallbacks cb;
+    serial_host_fill_callbacks(&sh, &cb);
+
+    char err[128] = {0};
+    assert(serial_host_configure(&sh, 1U, "script", err, sizeof(err)));
+
+    Xl1200SerialChannelStatus st;
+    serial_host_get_status(&sh, 1U, &st);
+    assert(st.mode == SERIAL_MODE_SCRIPT);
+    assert(st.connected);
+    assert(cb.modem_status(cb.ctx, 1U) == XL1200_SERIAL_MODEM_ONLINE);
+
+    /* Guest TX -> script read */
+    const char *tx_msg = "XL_OK:PHASE1\r\nFEP Command: ";
+    for (size_t i = 0U; i < strlen(tx_msg); i++) {
+        cb.on_tx_byte(cb.ctx, 1U, (uint8_t)tx_msg[i]);
+    }
+    serial_host_poll(&sh); /* must not discard tx_ring in script mode */
+
+    uint8_t rbuf[128] = {0};
+    size_t nr = serial_host_script_read(&sh, 1U, rbuf, sizeof(rbuf) - 1U);
+    assert(nr == strlen(tx_msg));
+    assert(memcmp(rbuf, tx_msg, nr) == 0);
+    assert(serial_host_script_read(&sh, 1U, rbuf, sizeof(rbuf) - 1U) == 0U);
+
+    /* Script write -> guest RX */
+    const char *rx_msg = "(print :hi)\r";
+    size_t nw = serial_host_script_write(&sh, 1U, (const uint8_t *)rx_msg, strlen(rx_msg));
+    assert(nw == strlen(rx_msg));
+    for (size_t i = 0U; i < strlen(rx_msg); i++) {
+        uint8_t b = 0U;
+        assert(cb.poll_rx_byte(cb.ctx, 1U, &b));
+        assert(b == (uint8_t)rx_msg[i]);
+    }
+    uint8_t extra = 0U;
+    assert(!cb.poll_rx_byte(cb.ctx, 1U, &extra));
+
+    serial_host_destroy(&sh);
+    printf("PASS: test_script_buffer_mode\n");
+}
+
 int main(void) {
     test_tcp_listen_ipv4_and_ipv6();
     test_tcp_connect_client_mode();
     test_pipe_backend();
     test_file_capture_and_reconfigure();
+    test_script_buffer_mode();
     printf("ALL SERIAL HOST TESTS PASSED\n");
     return 0;
 }
