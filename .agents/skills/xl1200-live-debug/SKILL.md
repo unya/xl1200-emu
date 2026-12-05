@@ -81,3 +81,17 @@ python3 scripts/xl1200-ctl.py reload
 - **Verified non-interactive Genera calls**:
   - Copy: `(zl:copyf src dst :create-directories t :if-exists :new-version)`
   - Clean shutdown: `(lmfs:shutwarm)` → `Logout` → `Halt Machine :Query No`
+
+## 5. Genera 8.3 Automation, Dual-Node Networking & Video Capture
+
+- **Deterministic DUSCC Ch.B `script` serial expect**: For unattended Genera 8.3 automation (`scripts/genera-autoinstall.scm`, `scripts/run-genera-autoinstall.sh`), run with `--serial-b script` (`SERIAL_MODE_SCRIPT`), open `(serial:make-serial-stream :unit 1)` in Genera, and synchronize via `(emu/wait-serial-text 1 pattern)` using framed `XL_BEGIN:TAG:STATUS:PAYLOAD:XL_END:TAG` markers rather than blind VRAM/step waits.
+- **Live `debug_ctl` `type` & Genera 8.3 interactive pitfalls**:
+  - Avoid `%` (e.g., `~%`) in `debug_ctl` `type` strings (`console_hw_push_ascii` maps `%` → `?`, turning `~%` into a `~?` Format error); use `~&`, `terpri`, or `write-line`.
+  - In `xl1200-ctl.sh hw`, the SCSI command counter is `act=<N>` on the `scsi` line (not `scsi_cmds=`).
+  - `tcp:tcp-listen` in Genera 8.3 requires a non-nil peer host (e.g., `(tcp:tcp-listen "XL-A" nil 12345)`), because `complete-open-tcb` calls `(neti:host-short-name (tcb-foreign-host tcb))`.
+  - Background worker processes (`process:process-run-function`) must flush/reply on network streams before UI output and use `(tv:notify nil ...)` rather than writing directly to the foreground Listener's `*standard-output*` (which blocks the worker on background stream arbitration).
+  - For DECnet Phase IV `DECNAME` (`0x6003` NSP), `dna::*objects-not-requiring-login-in-connect-data*` contains integer `42`, so use `:test #'equalp` (not `#'string-equal`) in `pushnew`, and wrap `(neti:invoke-service-access-path p nil)` in `(scl:condition-case () ... (dna:dna-connection-closed :ok))` to handle normal server EOF cleanly.
+- **Y4M Video Capture & Side-by-Side Compositing (`--record-y4m`)**:
+  - In `--headless --script` batch mode, `emu/step` resets `video_rec.has_last_us`, capturing ~70 fps (~1 frame per slice); re-time with `setpts=PTS/7,fps=30` when encoding to `.mp4` for natural 1:1 playback.
+  - In live `--headless`/GUI mode, `--record-y4m <path> --record-fps 15` runs in exact wall-clock lockstep across simultaneous instances (0–1 frame drift over 85 s), ready for `ffmpeg hstack` side-by-side compositing.
+  - Raw `1084×840` `.y4m` streams grow ~1.5 MB/frame (~14 GB per full Genera base install); transcode immediately to H.264 (`-c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -movflags +faststart`) and delete the raw `.y4m`.
