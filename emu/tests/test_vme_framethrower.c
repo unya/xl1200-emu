@@ -106,10 +106,21 @@ static uint32_t ft_mode_addr(uint32_t base, uint32_t seg, uint32_t seg_w) {
     return base + (word_off << 2);
 }
 
-static void ft_ramdac_set_addr(IvoryMem *mem, uint32_t base, uint32_t addr10) {
-    direct_write32(mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_0), VME_SHUFFLE_NONE,
+static void ft_ramdac_set_addr_slot(IvoryMem *mem, uint32_t base, uint32_t slot, uint32_t addr10) {
+    direct_write32(mem, ft_local_addr(base, slot, FT_DEV_RAMDAC_CTRL_0), VME_SHUFFLE_NONE,
                    addr10 & 0xFFU);
-    direct_write32(mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_1), VME_SHUFFLE_NONE,
+    direct_write32(mem, ft_local_addr(base, slot, FT_DEV_RAMDAC_CTRL_1), VME_SHUFFLE_NONE,
+                   (addr10 >> 8) & 0x03U);
+}
+
+static void ft_ramdac_set_addr(IvoryMem *mem, uint32_t base, uint32_t addr10) {
+    ft_ramdac_set_addr_slot(mem, base, 0U, addr10);
+}
+
+static void ft_ramdac_set_addr_global(IvoryMem *mem, uint32_t base, uint32_t addr10) {
+    direct_write32(mem, ft_global_addr(base, FT_DEV_RAMDAC_CTRL_0), VME_SHUFFLE_NONE,
+                   addr10 & 0xFFU);
+    direct_write32(mem, ft_global_addr(base, FT_DEV_RAMDAC_CTRL_1), VME_SHUFFLE_NONE,
                    (addr10 >> 8) & 0x03U);
 }
 
@@ -155,19 +166,72 @@ static void rig_destroy(TestRig *rig) {
     free(rig->board);
 }
 
+static void assert_photon_id_prom(TestRig *rig, uint32_t base, uint32_t slot) {
+    assert((direct_read32(rig->mem, ft_local_addr(base, slot, FT_DEV_ID_PROM_BASE + 0U),
+                          VME_SHUFFLE_NONE) & 0xFFU) == 0xAAU);
+    assert((direct_read32(rig->mem, ft_local_addr(base, slot, FT_DEV_ID_PROM_BASE + 1U),
+                          VME_SHUFFLE_NONE) & 0xFFU) == 0x55U);
+    assert((vme_polled_read(rig->board, ft_local_addr(base, slot, FT_DEV_ID_PROM_BASE + 2U), 4U) &
+            0xFFU) == 0x10U);
+    /* Part number 0x00029B69 LE at [3..6] */
+    uint32_t pn = 0U;
+    for (uint32_t i = 0U; i < 4U; i++) {
+        uint32_t b = direct_read32(rig->mem,
+                                   ft_local_addr(base, slot, FT_DEV_ID_PROM_BASE + 3U + i),
+                                   VME_SHUFFLE_NONE) & 0xFFU;
+        pn |= (b << (i * 8U));
+    }
+    assert(pn == UINT32_C(0x00029B69));
+    /* Serial number 1200+slot >= 400 (Rev 2) at [7..10] */
+    uint32_t sn = 0U;
+    for (uint32_t i = 0U; i < 4U; i++) {
+        uint32_t b = vme_polled_read(rig->board,
+                                     ft_local_addr(base, slot, FT_DEV_ID_PROM_BASE + 7U + i), 4U) &
+                     0xFFU;
+        sn |= (b << (i * 8U));
+    }
+    assert(sn == 1200U + slot);
+    assert((direct_read32(rig->mem, ft_local_addr(base, slot, FT_DEV_ID_PROM_BASE + 30U),
+                          VME_SHUFFLE_NONE) & 0xFFU) == 0x00U);
+    assert((direct_read32(rig->mem, ft_local_addr(base, slot, FT_DEV_ID_PROM_BASE + 31U),
+                          VME_SHUFFLE_NONE) & 0xFFU) == 0xFFU);
+}
+
+static void assert_slots_berr(TestRig *rig, uint32_t base, uint32_t first_empty_slot) {
+    for (uint32_t s = first_empty_slot; s < 8U; s++) {
+        uint32_t dummy = 0U;
+        assert(!vme_polled_read_try(rig->board,
+                                    ft_local_addr(base, s, FT_DEV_ID_PROM_BASE), 4U, &dummy));
+    }
+}
+
+static uint32_t find_ft_slot(MerlinBoard *board) {
+    for (uint32_t i = 0U; i < VME_MAX_DEVICES; i++) {
+        VmeSlotInfo si;
+        if (vme_bus_get_slot_info(board->vme, i, &si) && si.kind == VME_CARD_FRAMETHROWER) {
+            return i;
+        }
+    }
+    return VME_MAX_DEVICES;
+}
+
 /* ========================================================================== *
- * Test 1: Milestone 4a — Probe, ID-PROM, CCU 1-bit Console, Microcode, IRQ   *
+ * Test 1: Milestone 4a — 1-Board Auto Probe, CCU 1bpp, 8bpp, 32bpp Folded,   *
+ *                        VBLANK IRQ & 1-Board 8 MiB v2 Snapshot Round-Trip   *
  * ========================================================================== */
 
 static void test_milestone_4a_ccu_probe_ramdac_vblank_irq(void) {
     TestRig rig;
     rig_init(&rig);
 
-    /* Unaligned base must be rejected */
+    /* Unaligned base and invalid low board-count override bits must be rejected */
     assert(vme_framethrower_attach(rig.board, UINT32_C(0x10000000), 64U, 32U, false, NULL) ==
            IVORY_ERR_INVALID_ARG);
+    assert(vme_framethrower_attach(rig.board, UINT32_C(0x20000002), 64U, 32U, false, NULL) ==
+           IVORY_ERR_INVALID_ARG);
 
-    /* Attach CCU primary FrameThrower at VME_FRAMETHROWER_CCU_BASE (0x00000000) */
+    /* Attach CCU primary FrameThrower with VME_FRAMETHROWER_BASE_DEFAULT:
+     * auto-selects base 0x00000000 and 1-board (:SINGLE-BOARD, 8 MiB VRAM) */
     uint32_t slot = 99U;
     assert(vme_framethrower_attach(rig.board, VME_FRAMETHROWER_BASE_DEFAULT,
                                    64U, 32U, true, &slot) == IVORY_OK);
@@ -175,49 +239,20 @@ static void test_milestone_4a_ccu_probe_ramdac_vblank_irq(void) {
 
     const uint32_t base = VME_FRAMETHROWER_CCU_BASE;
 
-    /* 1. Verify authentic Photon Rev 2 ID-PROM at slot 0 via direct & polled VME */
-    assert((direct_read32(rig.mem, ft_local_addr(base, 0U, FT_DEV_ID_PROM_BASE + 0U),
-                          VME_SHUFFLE_NONE) & 0xFFU) == 0xAAU);
-    assert((direct_read32(rig.mem, ft_local_addr(base, 0U, FT_DEV_ID_PROM_BASE + 1U),
-                          VME_SHUFFLE_NONE) & 0xFFU) == 0x55U);
-    assert((vme_polled_read(rig.board, ft_local_addr(base, 0U, FT_DEV_ID_PROM_BASE + 2U), 4U) &
-            0xFFU) == 0x10U);
-    /* Part number 0x00029B69 LE at [3..6] */
-    uint32_t pn = 0U;
-    for (uint32_t i = 0U; i < 4U; i++) {
-        uint32_t b = direct_read32(rig.mem, ft_local_addr(base, 0U, FT_DEV_ID_PROM_BASE + 3U + i),
-                                   VME_SHUFFLE_NONE) & 0xFFU;
-        pn |= (b << (i * 8U));
-    }
-    assert(pn == UINT32_C(0x00029B69));
-    /* Serial number 1200 >= 400 (Rev 2) at [7..10] */
-    uint32_t sn = 0U;
-    for (uint32_t i = 0U; i < 4U; i++) {
-        uint32_t b = vme_polled_read(rig.board,
-                                     ft_local_addr(base, 0U, FT_DEV_ID_PROM_BASE + 7U + i), 4U) &
-                     0xFFU;
-        sn |= (b << (i * 8U));
-    }
-    assert(sn == 1200U);
-    assert((direct_read32(rig.mem, ft_local_addr(base, 0U, FT_DEV_ID_PROM_BASE + 30U),
-                          VME_SHUFFLE_NONE) & 0xFFU) == 0x00U);
-    assert((direct_read32(rig.mem, ft_local_addr(base, 0U, FT_DEV_ID_PROM_BASE + 31U),
-                          VME_SHUFFLE_NONE) & 0xFFU) == 0xFFU);
+    /* 1. Verify authentic Photon Rev 2 ID-PROM on slot 0 only (serial 1200) */
+    assert_photon_id_prom(&rig, base, 0U);
 
-    /* 2. Slots 1..7 must raise VME BERR so probe-system-slots finds exactly 1 Photon */
-    for (uint32_t s = 1U; s < 8U; s++) {
-        uint32_t dummy = 0U;
-        assert(!vme_polled_read_try(rig.board,
-                                    ft_local_addr(base, s, FT_DEV_ID_PROM_BASE), 4U, &dummy));
-    }
+    /* 2. Slots 1..7 must raise VME BERR so probe-system-slots finds exactly 1 Photon (:SINGLE-BOARD) */
+    assert_slots_berr(&rig, base, 1U);
 
-    /* 3. Core status registers */
+    /* 3. Core status registers on slot 0 (no P3 baby backplane on 1-board) */
     assert(direct_read32(rig.mem, ft_local_addr(base, 0U, FT_DEV_ASQ_REVISION),
                          VME_SHUFFLE_NONE) == 2U);
     uint32_t mc = direct_read32(rig.mem, ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL),
                                 VME_SHUFFLE_NONE);
     assert((mc & FT_MC_BABY_BACKPLANE) == 0U);
     assert((mc & FT_MC_INTERBOARD_FIFO_FULL_N) != 0U);
+    assert(((mc & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT) == 0U);
 
     /* 4. Dual-bank ASQ microcode RAM (bank 0 = 32-bit, bank 1 = 24-bit) */
     direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 17U),
@@ -337,22 +372,175 @@ static void test_milestone_4a_ccu_probe_ramdac_vblank_irq(void) {
                                  VME_SHUFFLE_NONE);
     assert((vc2 & FT_VC_VERTICAL) == 0U);
 
+    /* 7. 1-Board 8-bit Indexed BIT Scanout:
+     *    Unmask all 8 RAMDAC pixel bits, clear PIXEL-CLOCK-DIVISOR, enable seg 1 (8-BIT)
+     *    and seg 2 (PIXEL), and render indexed 8bpp BIT VIDEO-BLOCK. */
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_DISP_MEM_MODE_0),
+                   VME_SHUFFLE_NONE, 0U);
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_DISP_MEM_MODE_0 + 1U),
+                   VME_SHUFFLE_NONE, FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_8BIT);
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_DISP_MEM_MODE_0 + 2U),
+                   VME_SHUFFLE_NONE, FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_VIDEO_CONFIG),
+                   VME_SHUFFLE_NONE, vc_sync & ~(UINT32_C(3) << 8));
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_VDP_CONTROL_2),
+                   VME_SHUFFLE_NONE, 0U);
+    ft_ramdac_set_addr(rig.mem, base, 0x204U);
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_2),
+                   VME_SHUFFLE_NONE, UINT32_C(0xFFFFFFFF));
+
+    /* Program primary palette entries 0x12 and 0x34 */
+    ft_ramdac_set_addr(rig.mem, base, 0x012U);
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_3),
+                   VME_SHUFFLE_NONE, ft_pack_dac_rgb(0x10U, 0x80U, 0xE0U, 0xFFU));
+    ft_ramdac_set_addr(rig.mem, base, 0x034U);
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_3),
+                   VME_SHUFFLE_NONE, ft_pack_dac_rgb(0xF0U, 0x40U, 0x20U, 0xFFU));
+
+    /* Write 8bpp pixels (vid_inc=32 -> 1024 px/row = 256 words/row) */
+    direct_write32(rig.mem, ft_mode_addr(base, 1U, 0U), VME_SHUFFLE_NONE, UINT32_C(0x00003412));
+    direct_write32(rig.mem, ft_mode_addr(base, 1U, 256U), VME_SHUFFLE_NONE, UINT32_C(0x00001234));
+    const uint32_t bit_8bpp[10] = {
+        UINT32_C(0xB0000000), 32U, 14U, 0U, 0U, 0U, 1U, 0x00U, 32U, FT_SPAD_BIT_QUEUE
+    };
+    for (uint32_t i = 0U; i < 10U; i++) {
+        direct_write32(rig.mem, ft_local_addr(base, 0U, FT_SPAD_BIT_QUEUE + i),
+                       VME_SHUFFLE_NONE, bit_8bpp[i]);
+    }
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_SPAD_BIT_FRAME_POINTER),
+                   VME_SHUFFLE_NONE, FT_SPAD_BIT_QUEUE);
+
+    assert(vme_bus_get_display_info(rig.board->vme, slot, 0U, &info));
+    assert(info.active && info.bpp == 8U);
+    FrameThrowerStatus st1b;
+    assert(vme_framethrower_get_status(rig.board, &st1b));
+    assert(st1b.attached && st1b.ccu_primary && !st1b.folded_mode && st1b.bpp == 8U);
+
+    memset(rgba, 0, sizeof(rgba));
+    assert(vme_bus_render_rgba(rig.board->vme, slot, 0U, rgba, 64U * 32U));
+    assert(rgba[0U * 64U + 0U] == ft_pack_argb(0x10U, 0x80U, 0xE0U));
+    assert(rgba[0U * 64U + 1U] == ft_pack_argb(0xF0U, 0x40U, 0x20U));
+    assert(rgba[1U * 64U + 0U] == ft_pack_argb(0xF0U, 0x40U, 0x20U));
+    assert(rgba[1U * 64U + 1U] == ft_pack_argb(0x10U, 0x80U, 0xE0U));
+
+    /* 8. 1-Board 32-bit Folded BIT Scanout (8 px/group, single RAMDAC + ALPHA-7-6 overlay) */
+    ft_ramdac_set_addr(rig.mem, base, 0x101U);
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_2),
+                   VME_SHUFFLE_NONE, ft_pack_dac_rgb(0x00U, 0xEEU, 0xDDU, 0xFFU));
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_VDP_CONTROL_2),
+                   VME_SHUFFLE_NONE, FT_VDP2_FOLDED_MODE);
+
+    assert(vme_bus_get_display_info(rig.board->vme, slot, 0U, &info));
+    assert(info.active && info.bpp == 32U);
+    assert(vme_framethrower_get_status(rig.board, &st1b));
+    assert(st1b.folded_mode && st1b.bpp == 32U);
+
+    /* Folded group shift = 3 (8 px/group): base=128<<3=1024 px, stride=32<<3=256 px */
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 1024U + 0U), VME_SHUFFLE_NONE,
+                   ft_pack_dac_rgb(0x20U, 0x40U, 0x60U, 0x00U));
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 1024U + 1U), VME_SHUFFLE_NONE,
+                   ft_pack_dac_rgb(0x20U, 0x40U, 0x60U, 0x40U));
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 1024U + 256U), VME_SHUFFLE_NONE,
+                   ft_pack_dac_rgb(0x50U, 0x70U, 0x90U, 0x00U));
+    /* Sentinel pixel near top of 8 MiB VRAM (pix_idx 0x1FFFE0 -> byte offset 0x7FFF80) */
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, UINT32_C(0x1FFFE0)), VME_SHUFFLE_NONE,
+                   ft_pack_dac_rgb(0xAAU, 0xBBU, 0xCCU, 0xDDU));
+
+    const uint32_t bit_32f[10] = {
+        UINT32_C(0xB0000000) | 128U, 32U, 14U, 0U, 0U, 0U, 1U,
+        FT_VDP2_FOLDED_MODE | 0x04U, 32U, FT_SPAD_BIT_QUEUE
+    };
+    for (uint32_t i = 0U; i < 10U; i++) {
+        direct_write32(rig.mem, ft_local_addr(base, 0U, FT_SPAD_BIT_QUEUE + i),
+                       VME_SHUFFLE_NONE, bit_32f[i]);
+    }
+    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_SPAD_BIT_FRAME_POINTER),
+                   VME_SHUFFLE_NONE, FT_SPAD_BIT_QUEUE);
+
+    uint32_t ref_1b_rgba[64U * 32U];
+    memset(ref_1b_rgba, 0, sizeof(ref_1b_rgba));
+    assert(vme_bus_render_rgba(rig.board->vme, slot, 0U, ref_1b_rgba, 64U * 32U));
+    assert(ref_1b_rgba[0U * 64U + 0U] == ft_pack_argb(0x20U, 0x40U, 0x60U));
+    assert(ref_1b_rgba[0U * 64U + 1U] == ft_pack_argb(0x00U, 0xEEU, 0xDDU));
+    assert(ref_1b_rgba[1U * 64U + 0U] == ft_pack_argb(0x50U, 0x70U, 0x90U));
+
+    /* 9. 1-Board 8 MiB v2 Snapshot Round-Trip */
+    size_t need_1b = vme_framethrower_serialize(rig.board, NULL, 0U);
+    assert(need_1b > 64U);
+    uint8_t *buf_1b = (uint8_t *)malloc(need_1b);
+    assert(buf_1b != NULL);
+    assert(vme_framethrower_serialize(rig.board, buf_1b, need_1b - 1U) == 0U);
+    assert(vme_framethrower_serialize(rig.board, buf_1b, need_1b) == need_1b);
+
+    TestRig rig_1b_snap;
+    rig_init(&rig_1b_snap);
+    assert(vme_framethrower_deserialize(rig_1b_snap.board, buf_1b, need_1b) == IVORY_OK);
+
+    FrameThrowerStatus st_snap;
+    assert(vme_framethrower_get_status(rig_1b_snap.board, &st_snap));
+    assert(st_snap.attached && st_snap.ccu_primary && st_snap.folded_mode);
+    assert(st_snap.base_addr == base && st_snap.width == 64U && st_snap.height == 32U);
+    assert(st_snap.bpp == 32U);
+    assert_photon_id_prom(&rig_1b_snap, base, 0U);
+    assert_slots_berr(&rig_1b_snap, base, 1U);
+    assert((direct_read32(rig_1b_snap.mem, ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL),
+                          VME_SHUFFLE_NONE) & FT_MC_BABY_BACKPLANE) == 0U);
+    assert(direct_read32(rig_1b_snap.mem, ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 17U),
+                         VME_SHUFFLE_NONE) == UINT32_C(0xDEADBEEF));
+    assert(direct_read32(rig_1b_snap.mem, ft_local_addr(base, 0U, FT_DEV_UCODE_BANK1_BASE + 17U),
+                         VME_SHUFFLE_NONE) == UINT32_C(0x00123456));
+    assert(direct_read32(rig_1b_snap.mem, ft_mode_addr(base, 2U, UINT32_C(0x1FFFE0)),
+                         VME_SHUFFLE_NONE) == ft_pack_dac_rgb(0xAAU, 0xBBU, 0xCCU, 0xDDU));
+
+    uint32_t slot_1b_snap = find_ft_slot(rig_1b_snap.board);
+    assert(slot_1b_snap < VME_MAX_DEVICES);
+    uint32_t restored_1b_rgba[64U * 32U];
+    assert(vme_bus_render_rgba(rig_1b_snap.board->vme, slot_1b_snap, 0U,
+                               restored_1b_rgba, 64U * 32U));
+    assert(memcmp(ref_1b_rgba, restored_1b_rgba, sizeof(ref_1b_rgba)) == 0);
+
+    free(buf_1b);
+    rig_destroy(&rig_1b_snap);
     rig_destroy(&rig);
     printf("  [PASS] test_milestone_4a_ccu_probe_ramdac_vblank_irq\n");
 }
 
 /* ========================================================================== *
- * Test 2: Milestone 4b — VRAM Modes, DP/Fill Windows, ASQ Stub & BIT Scanout *
+ * Test 2: Milestone 4b — 4-Board Auto Probe, VRAM Modes, DP/Fill, ASQ & BIT  *
  * ========================================================================== */
 
 static void test_milestone_4b_vram_dp_fill_asq_bit_scanout(void) {
     TestRig rig;
     rig_init(&rig);
 
+    /* Attach secondary FrameThrower with VME_FRAMETHROWER_BASE_DEFAULT:
+     * auto-selects base 0x20000000 and 4-board (:FOUR-BOARD, 32 MiB VRAM) */
     uint32_t slot = 0U;
     assert(vme_framethrower_attach(rig.board, VME_FRAMETHROWER_BASE_DEFAULT,
                                    64U, 32U, false, &slot) == IVORY_OK);
     const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE;
+
+    /* 0. Verify 4-board auto probe: slots 0..3 valid (serials 1200..1203), slots 4..7 BERR,
+     *    BABY-BACKPLANE == 1, COMPONENT == 0..3 per slot */
+    for (uint32_t s = 0U; s < FT_NUM_PHOTONS; s++) {
+        assert_photon_id_prom(&rig, base, s);
+        assert(direct_read32(rig.mem, ft_local_addr(base, s, FT_DEV_ASQ_REVISION),
+                             VME_SHUFFLE_NONE) == 2U);
+        uint32_t mcs = direct_read32(rig.mem, ft_local_addr(base, s, FT_DEV_MAIN_CONTROL),
+                                     VME_SHUFFLE_NONE);
+        assert((mcs & FT_MC_BABY_BACKPLANE) != 0U);
+        assert((mcs & FT_MC_INTERBOARD_FIFO_FULL_N) != 0U);
+        assert(((mcs & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT) == s);
+    }
+    assert_slots_berr(&rig, base, FT_NUM_PHOTONS);
+
+    VmeDisplayInfo info4b;
+    assert(vme_bus_get_display_info(rig.board->vme, slot, 0U, &info4b));
+    assert(info4b.active && info4b.width == 64U && info4b.height == 32U && info4b.bpp == 32U);
+    FrameThrowerStatus st4b;
+    assert(vme_framethrower_get_status(rig.board, &st4b));
+    assert(st4b.attached && !st4b.ccu_primary && !st4b.folded_mode);
+    assert(st4b.base_addr == base && st4b.bpp == 32U);
 
     /* 1. Segment 1 = 8-BIT, Segment 2 = PIXEL (32-bit), Segment 3 = PLANE */
     direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_DISP_MEM_MODE_0 + 1U),
@@ -445,22 +633,30 @@ static void test_milestone_4b_vram_dp_fill_asq_bit_scanout(void) {
     assert(direct_read32(rig.mem, ft_local_addr(base, 0U, FT_SPAD_FRAME_POINTER),
                          VME_SHUFFLE_NONE) == FT_SPAD_MAIN_QUEUE);
 
-    /* 4. Folded 32-bit BIT VIDEO-BLOCK Scanout:
-     *    Block 0 (lines 0..7):  32-bit folded + transparent overlay (ALPHA-7-6) + 2x X-ZOOM
+    /* 4. 4-Board BIT VIDEO-BLOCK Scanout (unfolded 32-bit RGBA + per-board RAMDACs):
+     *    Block 0 (lines 0..7):  32-bit + transparent overlay (ALPHA-7-6) + 2x X-ZOOM
      *    Block 1 (lines 8..15): negative LINE-START black block
-     *    Block 2 (lines 16..31): 32-bit folded replacement overlay with ALTERNATE-MAP */
-    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_VDP_CONTROL_2),
-                   VME_SHUFFLE_NONE, FT_VDP2_FOLDED_MODE);
+     *    Block 2 (lines 16..31): 32-bit replacement overlay with ALTERNATE-MAP */
+    direct_write32(rig.mem, ft_global_addr(base, FT_DEV_VDP_CONTROL_2),
+                   VME_SHUFFLE_NONE, 0U);
 
-    /* Program overlay[1] = bright magenta (0xFF, 0x00, 0xFF), alt[5] = gold (0xEE, 0xCC, 0x11) */
-    ft_ramdac_set_addr(rig.mem, base, 0x101U);
-    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_2),
+    /* Program overlay[1] = bright magenta (0xFF, 0x00, 0xFF) via global broadcast,
+     * and alt[5] = gold (0xEE, 0xCC, 0x11) via per-board multiboard RAMDAC writes! */
+    ft_ramdac_set_addr_global(rig.mem, base, 0x101U);
+    direct_write32(rig.mem, ft_global_addr(base, FT_DEV_RAMDAC_CTRL_2),
                    VME_SHUFFLE_NONE, ft_pack_dac_rgb(0xFFU, 0x00U, 0xFFU, 0xFFU));
-    ft_ramdac_set_addr(rig.mem, base, 0x005U);
+    /* Multiboard per-component load: Red board gets 0xEE, Green 0xCC, Blue 0x11 */
+    ft_ramdac_set_addr_slot(rig.mem, base, 0U, 0x005U);
     direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_2),
-                   VME_SHUFFLE_NONE, ft_pack_dac_rgb(0xEEU, 0xCCU, 0x11U, 0xFFU));
+                   VME_SHUFFLE_NONE, ft_pack_dac_rgb(0xEEU, 0xEEU, 0xEEU, 0xEEU));
+    ft_ramdac_set_addr_slot(rig.mem, base, 1U, 0x005U);
+    direct_write32(rig.mem, ft_local_addr(base, 1U, FT_DEV_RAMDAC_CTRL_2),
+                   VME_SHUFFLE_NONE, ft_pack_dac_rgb(0xCCU, 0xCCU, 0xCCU, 0xCCU));
+    ft_ramdac_set_addr_slot(rig.mem, base, 2U, 0x005U);
+    direct_write32(rig.mem, ft_local_addr(base, 2U, FT_DEV_RAMDAC_CTRL_2),
+                   VME_SHUFFLE_NONE, ft_pack_dac_rgb(0x11U, 0x11U, 0x11U, 0x11U));
 
-    /* Write folded pixels via PIXEL mode (segment 2), stride = 256*8 = 2048 px:
+    /* Write 32-bit RGBA pixels via PIXEL mode (segment 2), unfolded 4-board stride = 256*32 = 8192 px:
      *   row 0, col 0: R=0x20, G=0x40, B=0x60, A=0x00 (normal)
      *   row 0, col 1: R=0x20, G=0x40, B=0x60, A=0x40 (ALPHA-7-6 = 1 -> magenta overlay)
      *   row 2, col 0: R=0x10, G=0x20, B=0x30, A=0x05 (replacement overlay -> alt[5]) */
@@ -468,26 +664,26 @@ static void test_milestone_4b_vram_dp_fill_asq_bit_scanout(void) {
                    ft_pack_dac_rgb(0x20U, 0x40U, 0x60U, 0x00U));
     direct_write32(rig.mem, ft_mode_addr(base, 2U, 1U), VME_SHUFFLE_NONE,
                    ft_pack_dac_rgb(0x20U, 0x40U, 0x60U, 0x40U));
-    direct_write32(rig.mem, ft_mode_addr(base, 2U, 2U * 2048U + 0U), VME_SHUFFLE_NONE,
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 2U * 8192U + 0U), VME_SHUFFLE_NONE,
                    ft_pack_dac_rgb(0x10U, 0x20U, 0x30U, 0x05U));
 
-    /* Write 3 circular VIDEO-BLOCKs at 0x1000, 0x100A, 0x1014 */
+    /* Write 3 circular VIDEO-BLOCKs at 0x1000, 0x100A, 0x1014 (unfolded: vdp2 bit 7 = 0) */
     const uint32_t blk0 = FT_SPAD_BIT_QUEUE;
     const uint32_t blk1 = FT_SPAD_BIT_QUEUE + 10U;
     const uint32_t blk2 = FT_SPAD_BIT_QUEUE + 20U;
 
-    /* Block 0: folded + ALPHA-7-6 overlay (vdp2 = 0x80 | (1<<2) = 0x84), x_zoom = 1 (2x), 8 lines */
-    uint32_t b0[10] = { UINT32_C(0xB0000000), 256U, 14U, 0U, 0U, 1U, 1U, 0x84U, 8U, blk1 };
+    /* Block 0: unfolded 4B + ALPHA-7-6 overlay (vdp2 = 0x04), x_zoom = 1 (2x), 8 lines */
+    uint32_t b0[10] = { UINT32_C(0xB0000000), 256U, 14U, 0U, 0U, 1U, 1U, 0x04U, 8U, blk1 };
     /* Block 1: black block (LINE-START = -1), 8 lines */
-    uint32_t b1[10] = { UINT32_C(0xB0000000), 256U, 14U, UINT32_C(0xFFFFFFFF), 0U, 0U, 1U, 0x80U, 8U, blk2 };
-    /* Block 2: row 2 start (2*256=512), replacement alt overlay (vdp2=0x90, vdp3=0xF -> 0xF90) */
-    uint32_t b2[10] = { UINT32_C(0xB0000000) | 512U, 256U, 14U, 0U, 0U, 0U, 1U, 0x0F90U, 16U, blk0 };
+    uint32_t b1[10] = { UINT32_C(0xB0000000), 256U, 14U, UINT32_C(0xFFFFFFFF), 0U, 0U, 1U, 0x00U, 8U, blk2 };
+    /* Block 2: row 2 start (2*256=512), replacement alt overlay (vdp2=0x10, vdp3=0xF -> 0xF10) */
+    uint32_t b2[10] = { UINT32_C(0xB0000000) | 512U, 256U, 14U, 0U, 0U, 0U, 1U, 0x0F10U, 16U, blk0 };
     for (uint32_t i = 0U; i < 10U; i++) {
-        direct_write32(rig.mem, ft_local_addr(base, 0U, blk0 + i), VME_SHUFFLE_NONE, b0[i]);
-        direct_write32(rig.mem, ft_local_addr(base, 0U, blk1 + i), VME_SHUFFLE_NONE, b1[i]);
-        direct_write32(rig.mem, ft_local_addr(base, 0U, blk2 + i), VME_SHUFFLE_NONE, b2[i]);
+        direct_write32(rig.mem, ft_global_addr(base, blk0 + i), VME_SHUFFLE_NONE, b0[i]);
+        direct_write32(rig.mem, ft_global_addr(base, blk1 + i), VME_SHUFFLE_NONE, b1[i]);
+        direct_write32(rig.mem, ft_global_addr(base, blk2 + i), VME_SHUFFLE_NONE, b2[i]);
     }
-    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_SPAD_BIT_FRAME_POINTER),
+    direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_FRAME_POINTER),
                    VME_SHUFFLE_NONE, blk0);
 
     uint32_t rgba[64U * 32U];
@@ -499,7 +695,7 @@ static void test_milestone_4b_vram_dp_fill_asq_bit_scanout(void) {
     assert(rgba[3] == ft_pack_argb(0xFFU, 0x00U, 0xFFU));
     /* Block 1 (row 8): black block */
     assert(rgba[8U * 64U + 0U] == ft_pack_argb(0x00U, 0x00U, 0x00U));
-    /* Block 2 (row 16): replacement overlay from alt[5] = gold (0xEE, 0xCC, 0x11) */
+    /* Block 2 (row 16): replacement overlay from per-board alt[5] = gold (0xEE, 0xCC, 0x11) */
     assert(rgba[16U * 64U + 0U] == ft_pack_argb(0xEEU, 0xCCU, 0x11U));
 
     rig_destroy(&rig);
@@ -600,11 +796,28 @@ static void test_milestone_4c_command_queue_hle(void) {
                           VME_SHUFFLE_NONE) & 0xFFFFU) == UINT32_C(0x00004433));
 
     /* 7. BITBLT-CHAR (15), BITBLT-STIPPLE (17), and DRAW-STRING (19) with PUSH-DATA-ARRAY */
-    /* Place a 1-bit font/stipple pattern in plane 0 at offset 60*128 = 7680 (word 240):
-     *   glyph row 0 = 0b0000_1101 (bits 0, 2, 3 set) */
+    /* Authentic Photon font layout (photon.lisp.~119~):
+     *   - 1-bit stipple pattern in plane 0 at pixel offset 60*span (word 240):
+     *     row 0 = 0b0000_1101 (bits 0, 2, 3 set)
+     *   - 32-bit word font at word index font_origin = 58*span/4 (row stride font_span = span/4):
+     *     header[0..4] = {format=1, n_chars=4, table_off=5, row_len=16, char_height=1}
+     *     desc[ch=0] at index 5: exists=1, width=4, kern=0, offset=10 -> (10<<12)|(4<<1)|1
+     *     glyph word at index 10: 0x0000000D (bits 0, 2, 3 set) */
     direct_write32(rig.mem, ft_mode_addr(base, 3U, (60U * span) / 32U), VME_SHUFFLE_NONE,
                    UINT32_C(0x0000000D));
-    uint32_t ch_args[7] = { 0x55U, 60U * span, 62U * span, 1U, span, 0xFFU, 0xE1U };
+    uint32_t font_origin = (58U * span) / 4U;
+    uint32_t font_span   = span / 4U;
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, font_origin + 0U), VME_SHUFFLE_NONE, 1U);  /* format=1 */
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, font_origin + 1U), VME_SHUFFLE_NONE, 4U);  /* n_chars=4 */
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, font_origin + 2U), VME_SHUFFLE_NONE, 5U);  /* tbl_off=5 */
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, font_origin + 3U), VME_SHUFFLE_NONE, 16U); /* row_len=16 */
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, font_origin + 4U), VME_SHUFFLE_NONE, 1U);  /* height=1 */
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, font_origin + 5U), VME_SHUFFLE_NONE,
+                   (10U << 12) | (4U << 1) | 1U); /* ch 0: exists=1, w=4, kern=0, off=10 */
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, font_origin + 10U), VME_SHUFFLE_NONE,
+                   UINT32_C(0x0000000D)); /* glyph bits: 0, 2, 3 */
+
+    uint32_t ch_args[7] = { 0x55U, font_origin + 10U, 62U * span, 1U, span, 0xFFU, 0xE1U };
     qfp = ft_enqueue_cmd(rig.mem, base, qfp, FT_OP_BITBLT_CHAR, ch_args, 7U);
     assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (62U * span) / 4U), VME_SHUFFLE_NONE) ==
            UINT32_C(0xE1E100E1));
@@ -617,8 +830,8 @@ static void test_milestone_4c_command_queue_hle(void) {
     assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (63U * span) / 4U), VME_SHUFFLE_NONE) ==
            UINT32_C(0xC1C109C1));
 
-    /* DRAW-STRING (19) with authentic PUSH-DATA-ARRAY inline jump:
-     *   2 chars {0, 0}, char_space=4, char_height=1, s_origin=60*span -> d_loc=64*span */
+    /* DRAW-STRING (19) with authentic PUSH-DATA-ARRAY inline jump & top_kern=0:
+     *   2 chars {0, 0}, top_kern=0, char_height=1, s_origin=font_origin -> d_loc=64*span */
     uint32_t str_addr = qfp + 14U; /* qfp+12 = INDIRECT, qfp+13 = after_str, qfp+14..15 = data */
     uint32_t after_str = str_addr + 2U;
     direct_write32(rig.mem, ft_local_addr(base, 0U, str_addr + 0U), VME_SHUFFLE_NONE, 0U);
@@ -629,7 +842,7 @@ static void test_milestone_4c_command_queue_hle(void) {
     direct_write32(rig.mem, ft_local_addr(base, 0U, qfp + 12U), VME_SHUFFLE_NONE,
                    FT_OP_EXECUTE_INDIRECT);
     uint32_t str_args[11] = {
-        0x55U, 0xFFU, 0xB2U, 60U * span, 64U * span, span, span, 4U, 1U, 2U, str_addr
+        0x55U, 0xFFU, 0xB2U, font_origin, 64U * span, font_span, span, 0U, 1U, 2U, str_addr
     };
     for (uint32_t i = 0U; i < 11U; i++) {
         direct_write32(rig.mem, ft_local_addr(base, 0U, qfp + 1U + i), VME_SHUFFLE_NONE,
@@ -663,12 +876,46 @@ static void test_milestone_4c_command_queue_hle(void) {
     assert(direct_read32(rig.mem, ft_mode_addr(base, 2U, 80U * span + 40U), VME_SHUFFLE_NONE) ==
            UINT32_C(0xFFFF3050));
 
+    /* 9. 4-Board P3 Interboard Bus Ops: INTERBOARD-TEST (4,5,6) & INTERBOARD-MOVE (14) */
+    const uint32_t ib_ops[3] = {
+        FT_OP_INTERBOARD_TEST, FT_OP_INTERBOARD_TEST_SLOW_SRC, FT_OP_INTERBOARD_TEST_SLOW_DST
+    };
+    for (uint32_t k = 0U; k < 3U; k++) {
+        uint32_t src_comp = k & 3U;
+        for (uint32_t addr = 0U; addr < 256U; addr++) {
+            uint32_t pat = (addr & 0xFFU) << (src_comp * 8U);
+            direct_write32(rig.mem, ft_mode_addr(base, 2U, addr), VME_SHUFFLE_NONE, pat);
+        }
+        qfp = ft_enqueue_cmd(rig.mem, base, qfp, ib_ops[k], &src_comp, 1U);
+        assert(direct_read32(rig.mem, ft_local_addr(base, 0U, FT_SPAD_FRAME_POINTER),
+                             VME_SHUFFLE_NONE) == qfp);
+        for (uint32_t addr = 0U; addr < 256U; addr++) {
+            uint32_t exp = addr | (addr << 8) | (addr << 16) | (addr << 24);
+            assert(direct_read32(rig.mem, ft_mode_addr(base, 2U, addr), VME_SHUFFLE_NONE) == exp);
+        }
+    }
+
+    /* INTERBOARD-MOVE (14): authentic 11-word packet copying Red board (0) -> Blue board (2)
+     * via plane_mask = 0x00FF0000 on 2x2 rect at (10, 90) */
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 90U * span + 10U), VME_SHUFFLE_NONE,
+                   ft_pack_dac_rgb(0xABU, 0x11U, 0x00U, 0x00U));
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 91U * span + 11U), VME_SHUFFLE_NONE,
+                   ft_pack_dac_rgb(0xCDU, 0x22U, 0x00U, 0x00U));
+    uint32_t ib_move[10] = {
+        90U * span + 10U, 90U * span + 10U, 2U, 2U, span, span, 1U, 1U, 0U, UINT32_C(0x00FF0000)
+    };
+    qfp = ft_enqueue_cmd(rig.mem, base, qfp, FT_OP_INTERBOARD_MOVE, ib_move, 10U);
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 2U, 90U * span + 10U), VME_SHUFFLE_NONE) ==
+           ft_pack_dac_rgb(0xABU, 0x11U, 0xABU, 0x00U));
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 2U, 91U * span + 11U), VME_SHUFFLE_NONE) ==
+           ft_pack_dac_rgb(0xCDU, 0x22U, 0xCDU, 0x00U));
+
     /* Verify status counters */
     FrameThrowerStatus st;
     assert(vme_framethrower_get_status(rig.board, &st));
     assert(st.attached && st.asq_running);
     assert(st.frame_pointer == qfp);
-    assert(st.hle_cmds_executed >= 11U);
+    assert(st.hle_cmds_executed >= 15U);
 
     rig_destroy(&rig);
     printf("  [PASS] test_milestone_4c_command_queue_hle\n");
@@ -687,18 +934,33 @@ static void test_shuffle_global_and_snapshot_roundtrip(void) {
                                    64U, 32U, false, &slot1) == IVORY_OK);
     const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE;
 
-    /* 1. Verify Global broadcast space gated by MAIN-CONTROL<12:13> */
+    /* 1. Verify Global broadcast space gated by MAIN-CONTROL<12:13> across all 4 Photons */
     direct_write32(rig1.mem, ft_global_addr(base, 0x100U), VME_SHUFFLE_NONE, UINT32_C(0xCAFEBABE));
-    assert(direct_read32(rig1.mem, ft_local_addr(base, 0U, 0x100U), VME_SHUFFLE_NONE) ==
-           UINT32_C(0xCAFEBABE));
+    for (uint32_t s = 0U; s < FT_NUM_PHOTONS; s++) {
+        assert(direct_read32(rig1.mem, ft_local_addr(base, s, 0x100U), VME_SHUFFLE_NONE) ==
+               UINT32_C(0xCAFEBABE));
+    }
+    /* Disable GLOBAL-ACCESS-ENA on slot 2 only -> global write updates 0,1,3 but NOT 2 */
+    uint32_t mc2 = direct_read32(rig1.mem, ft_local_addr(base, 2U, FT_DEV_MAIN_CONTROL),
+                                 VME_SHUFFLE_NONE);
+    direct_write32(rig1.mem, ft_local_addr(base, 2U, FT_DEV_MAIN_CONTROL),
+                   VME_SHUFFLE_NONE, mc2 & ~FT_MC_GLOBAL_ACCESS_ENA);
+    direct_write32(rig1.mem, ft_global_addr(base, 0x101U), VME_SHUFFLE_NONE, UINT32_C(0x13579BDF));
+    assert(direct_read32(rig1.mem, ft_local_addr(base, 0U, 0x101U), VME_SHUFFLE_NONE) ==
+           UINT32_C(0x13579BDF));
+    assert(direct_read32(rig1.mem, ft_local_addr(base, 2U, 0x101U), VME_SHUFFLE_NONE) == 0U);
+    assert(direct_read32(rig1.mem, ft_local_addr(base, 3U, 0x101U), VME_SHUFFLE_NONE) ==
+           UINT32_C(0x13579BDF));
+    direct_write32(rig1.mem, ft_local_addr(base, 2U, FT_DEV_MAIN_CONTROL), VME_SHUFFLE_NONE, mc2);
+
     uint32_t mc = direct_read32(rig1.mem, ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL),
                                 VME_SHUFFLE_NONE);
-    /* Clear GLOBAL-READ-ENA -> polled global read must BERR */
+    /* Clear GLOBAL-READ-ENA on slot 0 -> polled global read must BERR */
     direct_write32(rig1.mem, ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL),
                    VME_SHUFFLE_NONE, mc & ~FT_MC_GLOBAL_READ_ENA);
     uint32_t dummy = 0U;
     assert(!vme_polled_read_try(rig1.board, ft_global_addr(base, 0x100U), 4U, &dummy));
-    /* Restore GLOBAL-READ-ENA */
+    /* Restore GLOBAL-READ-ENA on slot 0 */
     direct_write32(rig1.mem, ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL),
                    VME_SHUFFLE_NONE, mc);
     assert(vme_polled_read(rig1.board, ft_global_addr(base, 0x100U), 4U) == UINT32_C(0xCAFEBABE));
@@ -723,18 +985,18 @@ static void test_shuffle_global_and_snapshot_roundtrip(void) {
         assert(direct_read32(rig1.mem, addr, VME_SHUFFLE_NONE) == vme_bus_shuffle32(pat, mode));
     }
 
-    /* 3. Populate VRAM, RAMDAC, Microcode, Registers, and Render Reference Frame */
-    direct_write32(rig1.mem, ft_local_addr(base, 0U, FT_DEV_DISP_MEM_MODE_0 + 2U),
+    /* 3. Populate 4-Board VRAM, Per-Board RAMDAC, Microcode, Registers, and Render Reference Frame */
+    direct_write32(rig1.mem, ft_global_addr(base, FT_DEV_DISP_MEM_MODE_0 + 2U),
                    VME_SHUFFLE_NONE, FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
-    direct_write32(rig1.mem, ft_local_addr(base, 0U, FT_DEV_VDP_CONTROL_2),
-                   VME_SHUFFLE_NONE, FT_VDP2_FOLDED_MODE);
+    direct_write32(rig1.mem, ft_global_addr(base, FT_DEV_VDP_CONTROL_2),
+                   VME_SHUFFLE_NONE, 0U);
     direct_write32(rig1.mem, ft_mode_addr(base, 2U, 0U), VME_SHUFFLE_NONE,
                    ft_pack_dac_rgb(0x12U, 0x34U, 0x56U, 0xFFU));
     direct_write32(rig1.mem, ft_mode_addr(base, 2U, 1024U + 5U), VME_SHUFFLE_NONE,
                    ft_pack_dac_rgb(0x9AU, 0xBCU, 0xDEU, 0xFFU));
     direct_write32(rig1.mem, ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 5U),
                    VME_SHUFFLE_NONE, UINT32_C(0xABCD1234));
-    direct_write32(rig1.mem, ft_local_addr(base, 0U, FT_DEV_UCODE_BANK1_BASE + 5U),
+    direct_write32(rig1.mem, ft_local_addr(base, 3U, FT_DEV_UCODE_BANK1_BASE + 5U),
                    VME_SHUFFLE_NONE, UINT32_C(0x0056789A));
 
     uint32_t ref_rgba[64U * 32U];
@@ -761,27 +1023,22 @@ static void test_shuffle_global_and_snapshot_roundtrip(void) {
     rig_init(&rig2);
     assert(vme_framethrower_deserialize(rig2.board, buf, need) == IVORY_OK);
 
-    /* Verify auto-attached card matches state & renders bit-identical ARGB8888 */
+    /* Verify auto-attached 4-board card matches state & renders bit-identical ARGB8888 */
     FrameThrowerStatus st2;
     assert(vme_framethrower_get_status(rig2.board, &st2));
     assert(st2.attached && st2.base_addr == base && st2.width == 64U && st2.height == 32U);
-    assert(st2.folded_mode);
+    assert(!st2.folded_mode);
     assert(direct_read32(rig2.mem, ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 5U),
                          VME_SHUFFLE_NONE) == UINT32_C(0xABCD1234));
-    assert(direct_read32(rig2.mem, ft_local_addr(base, 0U, FT_DEV_UCODE_BANK1_BASE + 5U),
+    assert(direct_read32(rig2.mem, ft_local_addr(base, 3U, FT_DEV_UCODE_BANK1_BASE + 5U),
                          VME_SHUFFLE_NONE) == UINT32_C(0x0056789A));
-    assert(direct_read32(rig2.mem, ft_local_addr(base, 0U, 0x100U), VME_SHUFFLE_NONE) ==
-           UINT32_C(0xCAFEBABE));
+    for (uint32_t s = 0U; s < FT_NUM_PHOTONS; s++) {
+        assert(direct_read32(rig2.mem, ft_local_addr(base, s, 0x100U), VME_SHUFFLE_NONE) ==
+               UINT32_C(0xCAFEBABE));
+    }
 
     /* Find slot on rig2 and compare rendered ARGB8888 pixel-for-pixel */
-    uint32_t slot2 = VME_MAX_DEVICES;
-    for (uint32_t i = 0U; i < VME_MAX_DEVICES; i++) {
-        VmeSlotInfo si;
-        if (vme_bus_get_slot_info(rig2.board->vme, i, &si) && si.kind == VME_CARD_FRAMETHROWER) {
-            slot2 = i;
-            break;
-        }
-    }
+    uint32_t slot2 = find_ft_slot(rig2.board);
     assert(slot2 < VME_MAX_DEVICES);
     uint32_t restored_rgba[64U * 32U];
     assert(vme_bus_render_rgba(rig2.board->vme, slot2, 0U, restored_rgba, 64U * 32U));
@@ -793,6 +1050,142 @@ static void test_shuffle_global_and_snapshot_roundtrip(void) {
     assert(vme_bus_get_display_info(rig2.board->vme, slot2, 0U, &di2));
     assert(di2.width == 320U && di2.height == 240U);
     assert(vme_framethrower_get_ops()->kind == VME_CARD_FRAMETHROWER);
+
+    /* 8. Explicit 1-board / 4-board attach overrides */
+    {
+        /* VME_FRAMETHROWER_BASE_DEFAULT_4B + ccu_primary=true -> 4 boards at 0x00000000 */
+        TestRig rig_ov4;
+        rig_init(&rig_ov4);
+        assert(vme_framethrower_attach(rig_ov4.board, VME_FRAMETHROWER_BASE_DEFAULT_4B,
+                                       64U, 32U, true, NULL) == IVORY_OK);
+        FrameThrowerStatus st_ov4;
+        assert(vme_framethrower_get_status(rig_ov4.board, &st_ov4));
+        assert(st_ov4.attached && st_ov4.ccu_primary &&
+               st_ov4.base_addr == VME_FRAMETHROWER_CCU_BASE);
+        for (uint32_t s = 0U; s < FT_NUM_PHOTONS; s++) {
+            assert_photon_id_prom(&rig_ov4, VME_FRAMETHROWER_CCU_BASE, s);
+            uint32_t mcs = direct_read32(rig_ov4.mem,
+                                         ft_local_addr(VME_FRAMETHROWER_CCU_BASE, s,
+                                                       FT_DEV_MAIN_CONTROL),
+                                         VME_SHUFFLE_NONE);
+            assert((mcs & FT_MC_BABY_BACKPLANE) != 0U);
+        }
+        assert_slots_berr(&rig_ov4, VME_FRAMETHROWER_CCU_BASE, FT_NUM_PHOTONS);
+        rig_destroy(&rig_ov4);
+
+        /* VME_FRAMETHROWER_BASE_DEFAULT_1B + ccu_primary=false -> 1 board at 0x20000000 */
+        TestRig rig_ov1;
+        rig_init(&rig_ov1);
+        uint32_t slot_ov1 = 0U;
+        assert(vme_framethrower_attach(rig_ov1.board, VME_FRAMETHROWER_BASE_DEFAULT_1B,
+                                       64U, 32U, false, &slot_ov1) == IVORY_OK);
+        FrameThrowerStatus st_ov1;
+        assert(vme_framethrower_get_status(rig_ov1.board, &st_ov1));
+        assert(st_ov1.attached && !st_ov1.ccu_primary &&
+               st_ov1.base_addr == VME_FRAMETHROWER_DEFAULT_BASE);
+        assert_photon_id_prom(&rig_ov1, VME_FRAMETHROWER_DEFAULT_BASE, 0U);
+        assert_slots_berr(&rig_ov1, VME_FRAMETHROWER_DEFAULT_BASE, 1U);
+        assert((direct_read32(rig_ov1.mem,
+                              ft_local_addr(VME_FRAMETHROWER_DEFAULT_BASE, 0U,
+                                            FT_DEV_MAIN_CONTROL),
+                              VME_SHUFFLE_NONE) & FT_MC_BABY_BACKPLANE) == 0U);
+
+        /* Explicit aligned_base | VME_FRAMETHROWER_BASE_BOARDS_{1,4} */
+        TestRig rig_mask1;
+        rig_init(&rig_mask1);
+        assert(vme_framethrower_attach(rig_mask1.board,
+                                       VME_FRAMETHROWER_DEFAULT_BASE |
+                                           VME_FRAMETHROWER_BASE_BOARDS_1,
+                                       64U, 32U, false, NULL) == IVORY_OK);
+        assert((direct_read32(rig_mask1.mem,
+                              ft_local_addr(VME_FRAMETHROWER_DEFAULT_BASE, 0U,
+                                            FT_DEV_MAIN_CONTROL),
+                              VME_SHUFFLE_NONE) & FT_MC_BABY_BACKPLANE) == 0U);
+        assert_slots_berr(&rig_mask1, VME_FRAMETHROWER_DEFAULT_BASE, 1U);
+        rig_destroy(&rig_mask1);
+
+        TestRig rig_mask4;
+        rig_init(&rig_mask4);
+        assert(vme_framethrower_attach(rig_mask4.board,
+                                       VME_FRAMETHROWER_CCU_BASE |
+                                           VME_FRAMETHROWER_BASE_BOARDS_4,
+                                       64U, 32U, true, NULL) == IVORY_OK);
+        assert((direct_read32(rig_mask4.mem,
+                              ft_local_addr(VME_FRAMETHROWER_CCU_BASE, 0U,
+                                            FT_DEV_MAIN_CONTROL),
+                              VME_SHUFFLE_NONE) & FT_MC_BABY_BACKPLANE) != 0U);
+        assert_photon_id_prom(&rig_mask4, VME_FRAMETHROWER_CCU_BASE, 3U);
+        assert_slots_berr(&rig_mask4, VME_FRAMETHROWER_CCU_BASE, FT_NUM_PHOTONS);
+        rig_destroy(&rig_mask4);
+
+        /* 9. Cross-resize snapshot deserialization:
+         *    1B snapshot -> attached 4B board, and 4B snapshot -> attached 1B board */
+        direct_write32(rig_ov1.mem, ft_local_addr(base, 0U, 0x100U),
+                       VME_SHUFFLE_NONE, UINT32_C(0x0BADF00D));
+        direct_write32(rig_ov1.mem, ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 5U),
+                       VME_SHUFFLE_NONE, UINT32_C(0x11223344));
+        direct_write32(rig_ov1.mem, ft_local_addr(base, 0U, FT_DEV_DISP_MEM_MODE_0 + 1U),
+                       VME_SHUFFLE_NONE, FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_8BIT);
+        ft_ramdac_set_addr(rig_ov1.mem, base, 0x02AU);
+        direct_write32(rig_ov1.mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_3),
+                       VME_SHUFFLE_NONE, ft_pack_dac_rgb(0x33U, 0x66U, 0x99U, 0xFFU));
+        direct_write32(rig_ov1.mem, ft_mode_addr(base, 1U, 0U),
+                       VME_SHUFFLE_NONE, UINT32_C(0x0000002A));
+
+        uint32_t ref_1b_rgba[64U * 32U];
+        assert(vme_bus_render_rgba(rig_ov1.board->vme, slot_ov1, 0U, ref_1b_rgba, 64U * 32U));
+        assert(ref_1b_rgba[0] == ft_pack_argb(0x33U, 0x66U, 0x99U));
+
+        size_t need_1b = vme_framethrower_serialize(rig_ov1.board, NULL, 0U);
+        assert(need_1b > 64U && need_1b < need);
+        uint8_t *buf_1b = (uint8_t *)malloc(need_1b);
+        assert(buf_1b != NULL);
+        assert(vme_framethrower_serialize(rig_ov1.board, buf_1b, need_1b) == need_1b);
+
+        /* Start with an attached 4B card at 0x20000000, deserialize 1B snapshot into it */
+        TestRig rig_xchg;
+        rig_init(&rig_xchg);
+        uint32_t slot_xchg = 0U;
+        assert(vme_framethrower_attach(rig_xchg.board, VME_FRAMETHROWER_BASE_DEFAULT_4B,
+                                       64U, 32U, false, &slot_xchg) == IVORY_OK);
+        assert((direct_read32(rig_xchg.mem, ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL),
+                              VME_SHUFFLE_NONE) & FT_MC_BABY_BACKPLANE) != 0U);
+        assert_photon_id_prom(&rig_xchg, base, 3U);
+
+        assert(vme_framethrower_deserialize(rig_xchg.board, buf_1b, need_1b) == IVORY_OK);
+        assert((direct_read32(rig_xchg.mem, ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL),
+                              VME_SHUFFLE_NONE) & FT_MC_BABY_BACKPLANE) == 0U);
+        assert_photon_id_prom(&rig_xchg, base, 0U);
+        assert_slots_berr(&rig_xchg, base, 1U);
+        assert(direct_read32(rig_xchg.mem, ft_local_addr(base, 0U, 0x100U),
+                             VME_SHUFFLE_NONE) == UINT32_C(0x0BADF00D));
+        assert(direct_read32(rig_xchg.mem, ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 5U),
+                             VME_SHUFFLE_NONE) == UINT32_C(0x11223344));
+        uint32_t xchg_rgba[64U * 32U];
+        assert(vme_bus_render_rgba(rig_xchg.board->vme, slot_xchg, 0U, xchg_rgba, 64U * 32U));
+        assert(memcmp(ref_1b_rgba, xchg_rgba, sizeof(ref_1b_rgba)) == 0);
+
+        /* Now deserialize the 4B snapshot (buf/need) into the attached 1B card -> resizes to 4B */
+        assert(vme_framethrower_deserialize(rig_xchg.board, buf, need) == IVORY_OK);
+        for (uint32_t s = 0U; s < FT_NUM_PHOTONS; s++) {
+            assert_photon_id_prom(&rig_xchg, base, s);
+            assert((direct_read32(rig_xchg.mem, ft_local_addr(base, s, FT_DEV_MAIN_CONTROL),
+                                  VME_SHUFFLE_NONE) & FT_MC_BABY_BACKPLANE) != 0U);
+            assert(direct_read32(rig_xchg.mem, ft_local_addr(base, s, 0x100U),
+                                 VME_SHUFFLE_NONE) == UINT32_C(0xCAFEBABE));
+        }
+        assert_slots_berr(&rig_xchg, base, FT_NUM_PHOTONS);
+        assert(direct_read32(rig_xchg.mem, ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 5U),
+                             VME_SHUFFLE_NONE) == UINT32_C(0xABCD1234));
+        assert(direct_read32(rig_xchg.mem, ft_local_addr(base, 3U, FT_DEV_UCODE_BANK1_BASE + 5U),
+                             VME_SHUFFLE_NONE) == UINT32_C(0x0056789A));
+        assert(vme_bus_render_rgba(rig_xchg.board->vme, slot_xchg, 0U, xchg_rgba, 64U * 32U));
+        assert(memcmp(ref_rgba, xchg_rgba, sizeof(ref_rgba)) == 0);
+
+        free(buf_1b);
+        rig_destroy(&rig_xchg);
+        rig_destroy(&rig_ov1);
+    }
 
     free(buf);
     rig_destroy(&rig2);

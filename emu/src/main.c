@@ -172,6 +172,8 @@ typedef struct EmuCliConfig {
     bool          vme_univision;
     bool          has_color;
     bool          vme_framethrower;
+    bool          has_framethrower_boards;
+    uint8_t       framethrower_boards;
     uint32_t      color_base_addr;
     bool          has_color_primary;
     bool          color_primary;
@@ -239,8 +241,10 @@ static void print_usage(const char *prog) {
             "                          (FEP expects Symbolics OUI 08:00:05:xx:xx:xx; default 08:00:05:00:00:01)\n"
             "  --serial-a <spec>       Attach Serial Ch.A (none|script|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
             "  --serial-b <spec>       Attach Serial Ch.B (none|script|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
-            "  --color <none|univision[:<hex>]|framethrower[:<hex>]>\n"
-            "                          Attach VMEbus color board (optional hex A32 base address)\n"
+            "  --color <none|univision[:<hex>]|framethrower[:<hex>][:1b|:4b]>\n"
+            "                          Attach VMEbus color board (optional hex A32 base / FT board count)\n"
+            "  --framethrower-boards <auto|1|4>\n"
+            "                          FrameThrower Photon board count (auto: 4B secondary, 1B CCU primary)\n"
             "  --color-primary         FrameThrower CCU primary console (base 0, B&W hidden by default)\n"
             "  --color-headless        Attach color board without opening SDL3 color window automatically\n"
             "  --vme-univision         Attach Univision UDC-3400 VME color board at 0x90000000\n"
@@ -345,7 +349,42 @@ static bool parse_size_wxh(const char *s, uint32_t *out_w, uint32_t *out_h) {
     return true;
 }
 
-static bool parse_color_cli_spec(const char *s, bool *out_uni, bool *out_ft, uint32_t *out_base) {
+static bool ascii_ieq(const char *a, const char *b) {
+    if (!a || !b) {
+        return false;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool parse_ft_boards_arg(const char *s, uint8_t *out_boards) {
+    if (!s || !out_boards) {
+        return false;
+    }
+    if (ascii_ieq(s, "auto") || strcmp(s, "0") == 0) {
+        *out_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
+        return true;
+    }
+    if (strcmp(s, "1") == 0 || ascii_ieq(s, "1b")) {
+        *out_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_1;
+        return true;
+    }
+    if (strcmp(s, "4") == 0 || ascii_ieq(s, "4b")) {
+        *out_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_4;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_color_cli_spec(const char *s, bool *out_uni, bool *out_ft,
+                                 uint32_t *out_base,
+                                 bool *out_has_ft_boards, uint8_t *out_ft_boards) {
     if (!s || s[0] == '\0') {
         return false;
     }
@@ -366,6 +405,12 @@ static bool parse_color_cli_spec(const char *s, bool *out_uni, bool *out_ft, uin
         *out_uni = false;
         *out_ft = false;
         *out_base = UINT32_C(0xFFFFFFFF);
+        if (out_has_ft_boards) {
+            *out_has_ft_boards = false;
+        }
+        if (out_ft_boards) {
+            *out_ft_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
+        }
         return true;
     }
     bool uni = false, ft = false;
@@ -377,16 +422,74 @@ static bool parse_color_cli_spec(const char *s, bool *out_uni, bool *out_ft, uin
         return false;
     }
     uint32_t base = UINT32_C(0xFFFFFFFF);
+    bool has_ft_boards = false;
+    uint8_t ft_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
     if (colon) {
-        uint64_t val = 0U;
-        if (!parse_u64(colon + 1, 16, &val) || val > UINT32_MAX) {
-            return false;
+        if (uni) {
+            uint64_t val = 0U;
+            if (!parse_u64(colon + 1, 16, &val) || val > UINT32_MAX) {
+                return false;
+            }
+            base = (uint32_t)val;
+        } else {
+            bool seen_base = false;
+            const char *p = colon + 1;
+            int ntok = 0;
+            while (true) {
+                if (*p == '\0' || ntok >= 2) {
+                    return false;
+                }
+                const char *next = strchr(p, ':');
+                size_t tlen = next ? (size_t)(next - p) : strlen(p);
+                if (tlen == 0U || tlen >= 32U) {
+                    return false;
+                }
+                char tok[32];
+                memcpy(tok, p, tlen);
+                tok[tlen] = '\0';
+                if (ascii_ieq(tok, "1b")) {
+                    if (has_ft_boards) {
+                        return false;
+                    }
+                    has_ft_boards = true;
+                    ft_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_1;
+                } else if (ascii_ieq(tok, "4b")) {
+                    if (has_ft_boards) {
+                        return false;
+                    }
+                    has_ft_boards = true;
+                    ft_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_4;
+                } else if (ascii_ieq(tok, "auto")) {
+                    if (has_ft_boards) {
+                        return false;
+                    }
+                    has_ft_boards = true;
+                    ft_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
+                } else {
+                    uint64_t val = 0U;
+                    if (seen_base || !parse_u64(tok, 16, &val) || val > UINT32_MAX) {
+                        return false;
+                    }
+                    seen_base = true;
+                    base = (uint32_t)val;
+                }
+                ntok++;
+                if (!next) {
+                    break;
+                }
+                p = next + 1;
+            }
         }
-        base = (uint32_t)val;
     }
     *out_uni = uni;
     *out_ft = ft;
     *out_base = base;
+    if (out_has_ft_boards) {
+        *out_has_ft_boards = has_ft_boards;
+    }
+    if (out_ft_boards) {
+        *out_ft_boards = ft_boards;
+    }
     return true;
 }
 
@@ -708,17 +811,35 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
             cfg->serial_b = argv[++i];
         } else if (strcmp(arg, "--color") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "error: --color requires none|univision[:<hex>]|framethrower[:<hex>]\n");
+                fprintf(stderr, "error: --color requires none|univision[:<hex>]|framethrower[:<hex>][:1b|:4b]\n");
                 return false;
             }
             const char *cs = argv[++i];
+            bool parsed_has_ft_boards = false;
+            uint8_t parsed_ft_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
             if (!parse_color_cli_spec(cs, &cfg->vme_univision, &cfg->vme_framethrower,
-                                      &cfg->color_base_addr)) {
-                fprintf(stderr, "error: invalid --color spec '%s' (expected none|univision[:hex]|framethrower[:hex])\n",
+                                      &cfg->color_base_addr,
+                                      &parsed_has_ft_boards, &parsed_ft_boards)) {
+                fprintf(stderr, "error: invalid --color spec '%s' (expected none|univision[:hex]|framethrower[:hex][:1b|:4b])\n",
                         cs);
                 return false;
             }
             cfg->has_color = true;
+            if (parsed_has_ft_boards) {
+                cfg->has_framethrower_boards = true;
+                cfg->framethrower_boards = parsed_ft_boards;
+            }
+        } else if (strcmp(arg, "--framethrower-boards") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --framethrower-boards requires auto|1|4\n");
+                return false;
+            }
+            const char *bs = argv[++i];
+            if (!parse_ft_boards_arg(bs, &cfg->framethrower_boards)) {
+                fprintf(stderr, "error: invalid --framethrower-boards '%s' (expected auto|1|4)\n", bs);
+                return false;
+            }
+            cfg->has_framethrower_boards = true;
         } else if (strcmp(arg, "--color-primary") == 0) {
             cfg->has_color_primary = true;
             cfg->color_primary = true;
@@ -1891,8 +2012,22 @@ static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
     bool ft_at_zero = false;
     if (mcfg->vme_framethrower && api->vme_framethrower_attach) {
         uint32_t ft_base = mcfg->color_base_addr;
+        uint32_t attach_base = ft_base;
+        if (ft_base == VME_FRAMETHROWER_BASE_DEFAULT) {
+            if (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_1) {
+                attach_base = VME_FRAMETHROWER_BASE_DEFAULT_1B;
+            } else if (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_4) {
+                attach_base = VME_FRAMETHROWER_BASE_DEFAULT_4B;
+            }
+        } else {
+            if (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_1) {
+                attach_base = ft_base | VME_FRAMETHROWER_BASE_BOARDS_1;
+            } else if (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_4) {
+                attach_base = ft_base | VME_FRAMETHROWER_BASE_BOARDS_4;
+            }
+        }
         uint32_t slot = 0U;
-        IvoryStatus st = api->vme_framethrower_attach(board, ft_base,
+        IvoryStatus st = api->vme_framethrower_attach(board, attach_base,
                                                       0U, 0U,
                                                       mcfg->color_primary, &slot);
         if (st != IVORY_OK) {
@@ -1988,6 +2123,22 @@ static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
             sdl_console_set_color_head_visible(&board->console, h, false);
         }
     }
+    board->console.slb_switchpack = is_primary ? XL1200_SLB_SWITCHPACK_CCU_SONY
+                                               : XL1200_SLB_SWITCHPACK_BW;
+    if (is_primary) {
+        if (!nvram_mk48t02_fep_options_valid(&board->nvram) ||
+            board->nvram.ram[5] != MERLIN_NVRAM_FEP_COLOR_FRAMETHROWER ||
+            board->nvram.ram[8] == 0U) {
+            nvram_mk48t02_set_fep_color_options(&board->nvram,
+                                                MERLIN_NVRAM_FEP_COLOR_FRAMETHROWER,
+                                                0U, 2U, 1U);
+        }
+    } else if (nvram_mk48t02_fep_options_valid(&board->nvram) &&
+               board->nvram.ram[5] == MERLIN_NVRAM_FEP_COLOR_FRAMETHROWER) {
+        nvram_mk48t02_set_fep_color_options(&board->nvram,
+                                            MERLIN_NVRAM_FEP_COLOR_NONE,
+                                            0U, 0U, 0U);
+    }
     return true;
 }
 
@@ -2017,6 +2168,25 @@ static void main_apply_identity_and_nvram(const IvoryCoreApi *api, MerlinBoard *
                 board->nvram.time_offset_sec = mcfg->identity.rtc_offset_sec;
             }
         }
+    }
+
+    /* Synchronize SLB switchpack & MERLIN-NVRAM-FEP-OPTIONS with FrameThrower CCU mode */
+    bool is_primary = mcfg->vme_framethrower && mcfg->color_primary;
+    board->console.slb_switchpack = is_primary ? XL1200_SLB_SWITCHPACK_CCU_SONY
+                                               : XL1200_SLB_SWITCHPACK_BW;
+    if (is_primary) {
+        if (!nvram_mk48t02_fep_options_valid(&board->nvram) ||
+            board->nvram.ram[5] != MERLIN_NVRAM_FEP_COLOR_FRAMETHROWER ||
+            board->nvram.ram[8] == 0U) {
+            nvram_mk48t02_set_fep_color_options(&board->nvram,
+                                                MERLIN_NVRAM_FEP_COLOR_FRAMETHROWER,
+                                                0U, 2U, 1U);
+        }
+    } else if (nvram_mk48t02_fep_options_valid(&board->nvram) &&
+               board->nvram.ram[5] == MERLIN_NVRAM_FEP_COLOR_FRAMETHROWER) {
+        nvram_mk48t02_set_fep_color_options(&board->nvram,
+                                            MERLIN_NVRAM_FEP_COLOR_NONE,
+                                            0U, 0U, 0U);
     }
 }
 
@@ -3395,6 +3565,9 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     if (cli->has_color_primary) {
         mcfg->color_primary = cli->color_primary;
     }
+    if (cli->has_framethrower_boards) {
+        mcfg->framethrower_boards = cli->framethrower_boards;
+    }
     if (cli->has_color_headless) {
         mcfg->color_headless = cli->color_headless;
     }
@@ -3711,8 +3884,12 @@ int main(int argc, char **argv) {
                                  ? (mcfg.color_primary ? VME_FRAMETHROWER_CCU_BASE
                                                        : VME_FRAMETHROWER_DEFAULT_BASE)
                                  : mcfg.color_base_addr;
-            printf("VME: Symbolics FrameThrower at 0x%08X (%s)\n",
-                   fbase, mcfg.color_primary ? "CCU primary console" : "secondary color monitor");
+            uint32_t eff_boards = (mcfg.framethrower_boards == VME_FRAMETHROWER_BOARDS_1) ? 1U :
+                                  (mcfg.framethrower_boards == VME_FRAMETHROWER_BOARDS_4) ? 4U :
+                                  (mcfg.color_primary ? 1U : 4U);
+            printf("VME: Symbolics FrameThrower at 0x%08X (%u-board, %s)\n",
+                   fbase, eff_boards,
+                   mcfg.color_primary ? "CCU primary console" : "secondary color monitor");
         } else if (mcfg.vme_univision) {
             uint32_t uw = mcfg.univision_width ? mcfg.univision_width : UNIVISION_DEFAULT_WIDTH;
             uint32_t uh = mcfg.univision_height ? mcfg.univision_height : UNIVISION_DEFAULT_HEIGHT;

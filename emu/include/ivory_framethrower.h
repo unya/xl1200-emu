@@ -35,8 +35,21 @@ extern "C" {
  * hardcoded #o41001000 / #o41001540 offsets when --color-primary is active). */
 #define VME_FRAMETHROWER_CCU_BASE           UINT32_C(0x00000000)
 
-/* Sentinel for vme_framethrower_attach() so 0x00000000U can be passed explicitly */
+/* Sentinel for vme_framethrower_attach() so 0x00000000U can be passed explicitly.
+ * Optional board-count override can be encoded in low bits <2:0> of vme_base
+ * (valid 512 MiB-aligned A32 bases always have bits <28:0> == 0).
+ * Auto selects 4-board (:FOUR-BOARD) for secondary monitor and 1-board
+ * (:SINGLE-BOARD) for CCU primary console (Genera 8.3 framethrower-ccu-console
+ * hardcodes 8bpp, which Genera's FT driver only permits on 1-board systems). */
 #define VME_FRAMETHROWER_BASE_DEFAULT       UINT32_C(0xFFFFFFFF)
+#define VME_FRAMETHROWER_BOARDS_AUTO        0U
+#define VME_FRAMETHROWER_BOARDS_1           1U
+#define VME_FRAMETHROWER_BOARDS_4           4U
+#define VME_FRAMETHROWER_BASE_BOARDS_MASK   UINT32_C(0x00000007)
+#define VME_FRAMETHROWER_BASE_BOARDS_1      UINT32_C(0x00000001)
+#define VME_FRAMETHROWER_BASE_BOARDS_4      UINT32_C(0x00000004)
+#define VME_FRAMETHROWER_BASE_DEFAULT_1B    UINT32_C(0xFFFFFFF9)
+#define VME_FRAMETHROWER_BASE_DEFAULT_4B    UINT32_C(0xFFFFFFFC)
 
 #define VME_FRAMETHROWER_DEFAULT_WIDTH      1280U
 #define VME_FRAMETHROWER_DEFAULT_HEIGHT     1024U
@@ -50,9 +63,11 @@ extern "C" {
  * 2. Photon Hardware Word Offsets & Bitfields (relative to VME base)         *
  * ========================================================================== */
 
-/* Segment-0 Local Device Space (Slot 0 = Photon 0: +0x00800000..+0x008FFFFF words) */
+/* Segment-0 Local Device Space (Slots 0..3 = 4 Photon Rev 2 boards: R, G, B, A) */
+#define FT_NUM_PHOTONS               4U
 #define FT_WORD_GLOBAL_BASE          UINT32_C(0x00700000)
 #define FT_WORD_LOCAL_SLOT0_BASE     UINT32_C(0x00800000)
+#define FT_WORD_LOCAL_SLOT_STRIDE    UINT32_C(0x00100000)
 #define FT_WORD_SCRATCHPAD_SIZE      UINT32_C(0x00008000) /* 32 KW */
 
 /* Scratchpad well-known word indices (0x0000..0x7FFF) */
@@ -122,6 +137,10 @@ extern "C" {
 /* MAIN-CONTROL bitfields */
 #define FT_MC_DP_ENABLE              (UINT32_C(1) << 0)
 #define FT_MC_MEM_RESET_N            (UINT32_C(1) << 1)
+#define FT_MC_COMPONENT_SHIFT        3U
+#define FT_MC_COMPONENT_MASK         (UINT32_C(3) << 3)
+#define FT_MC_SYSTEM_SIZE_SHIFT      5U
+#define FT_MC_SYSTEM_SIZE_MASK       (UINT32_C(7) << 5)
 #define FT_MC_ASQ_RESET_N            (UINT32_C(1) << 8)
 #define FT_MC_SINGLE_STEP            (UINT32_C(1) << 9)
 #define FT_MC_RAMDAC_READ_ENA        (UINT32_C(1) << 11)
@@ -180,6 +199,7 @@ extern "C" {
 #define FT_OP_DRAW_RECTANGLE             11U
 #define FT_OP_DRAW_TRIANGLE              12U
 #define FT_OP_BITBLT                     13U
+#define FT_OP_INTERBOARD_MOVE            14U
 #define FT_OP_BITBLT_CHAR                15U
 #define FT_OP_BITBLT_CHAR_4B             16U
 #define FT_OP_BITBLT_STIPPLE             17U
@@ -233,9 +253,11 @@ typedef struct FrameThrowerStatus {
 } FrameThrowerStatus;
 
 /*
- * Attach a Symbolics FrameThrower (single-board Photon Rev 2) card to board->vme.
- *   vme_base:    512 MiB-aligned A32 byte base (VME_FRAMETHROWER_BASE_DEFAULT selects
- *                VME_FRAMETHROWER_CCU_BASE if ccu_primary else VME_FRAMETHROWER_DEFAULT_BASE).
+ * Attach a Symbolics FrameThrower (1-board or 4-board Photon Rev 2) to board->vme.
+ *   vme_base:    512 MiB-aligned A32 byte base, optionally OR'd with
+ *                VME_FRAMETHROWER_BASE_BOARDS_1 or VME_FRAMETHROWER_BASE_BOARDS_4
+ *                (VME_FRAMETHROWER_BASE_DEFAULT selects default base and auto
+ *                board count: 4-board secondary, 1-board CCU primary).
  *   width/height: Initial display sync size (0 defaults to 1280x1024).
  *   ccu_primary: true when acting as primary XL1200 CCU console (--color-primary).
  *   out_slot:    Optional slot index output.

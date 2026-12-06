@@ -127,7 +127,7 @@
 #define SLB_CMD_BRIGHTNESS_LO     0x01U /* 0x90 waiting for 7-bit data byte  */
 #define SLB_CMD_BRIGHTNESS_HI     0x02U /* 0x91 waiting for 7-bit data byte  */
 #define SLB_CMD_VOLUME            0x03U /* 0x92 waiting for 6-bit data byte  */
-#define SLB_SWITCHPACK_DEFAULT    0x06U /* 80 MHz B&W monitor switchpack     */
+#define SLB_SWITCHPACK_DEFAULT    XL1200_SLB_SWITCHPACK_BW /* 80 MHz B&W monitor switchpack */
 #define SLB_PKT_ALL_KEYS_UP       UINT16_C(0xA000)
 
 /* SLB 16-bit console input packet types (wired-console.lisp:275-283) */

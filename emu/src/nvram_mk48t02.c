@@ -169,18 +169,19 @@ void nvram_mk48t02_init(Mk48t02Nvram *nvram, const uint8_t mac_addr[6]) {
     memset(nvram, 0, sizeof(*nvram));
 
     /*
-     * Pre-populate authentic Merlin Bank 0 FEP options header at offsets 0..3
+     * Pre-populate authentic Merlin Bank 0 FEP options header at offsets 0..4
      * per genera-original/sys.sct/i-sys/sysdef.lisp:2169-2199:
      *   0: %MERLIN-NVRAM-FEP-MAGIC-COOKIE-0 (#o125 = 0x55)
      *   1: %MERLIN-NVRAM-FEP-MAGIC-COOKIE-1 (#o252 = 0xAA)
      *   2: %MERLIN-NVRAM-FEP-OPTIONS-VERSION (1)
      *   3: MERLIN-NVRAM-FEP-SIZE (16)
-     *   4: MERLIN-NVRAM-FEP-CHECKSUM (0 when bytes 5..15 are 0)
+     *   4: MERLIN-NVRAM-FEP-CHECKSUM (~sum & 0xFF -> 0xFF when bytes 5..15 are 0)
      */
-    nvram->ram[0] = UINT8_C(0x55);
-    nvram->ram[1] = UINT8_C(0xAA);
-    nvram->ram[2] = UINT8_C(1);
-    nvram->ram[3] = UINT8_C(16);
+    nvram->ram[0] = MERLIN_NVRAM_FEP_MAGIC_0;
+    nvram->ram[1] = MERLIN_NVRAM_FEP_MAGIC_1;
+    nvram->ram[2] = MERLIN_NVRAM_FEP_OPTIONS_VERSION;
+    nvram->ram[3] = MERLIN_NVRAM_FEP_OPTIONS_SIZE;
+    nvram->ram[4] = nvram_mk48t02_compute_fep_checksum(nvram->ram, nvram->ram[3]);
 
     /* Store valid 6-byte Ethernet MAC address */
     if (mac_addr != NULL) {

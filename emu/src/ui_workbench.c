@@ -273,6 +273,7 @@ struct UiWorkbench {
     int             chk_vme_univision;
     int             chk_vme_framethrower;
     int             chk_color_primary;
+    int             setup_ft_boards;
     int             chk_vme_ivpv;
     int             chk_vme_ivfb;
     int             setup_ivfb_heads;
@@ -559,6 +560,8 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     wb->chk_vme_univision = c->vme_univision ? 1 : 0;
     wb->chk_vme_framethrower = c->vme_framethrower ? 1 : 0;
     wb->chk_color_primary = (c->vme_framethrower && c->color_primary) ? 1 : 0;
+    wb->setup_ft_boards = (c->framethrower_boards == 1U) ? 1
+                          : (c->framethrower_boards == 4U) ? 4 : 0;
     wb->chk_vme_ivpv = c->vme_ivpv ? 1 : 0;
     wb->chk_vme_ivfb = c->vme_ivfb ? 1 : 0;
     wb->setup_ivfb_heads = (c->ivfb_heads >= 1U && c->ivfb_heads <= 4U) ? (int)c->ivfb_heads : 1;
@@ -652,6 +655,8 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     c->vme_univision = (wb->chk_vme_univision != 0);
     c->vme_framethrower = (!c->vme_univision && wb->chk_vme_framethrower != 0);
     c->color_primary = (c->vme_framethrower && wb->chk_color_primary != 0);
+    c->framethrower_boards = (wb->setup_ft_boards == 1) ? 1U
+                             : (wb->setup_ft_boards == 4) ? 4U : 0U;
     if (c->univision_width == 0U) {
         c->univision_width = UNIVISION_DEFAULT_WIDTH;
     }
@@ -2547,12 +2552,21 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                     wb->chk_color_primary = 0;
                 }
             }
-            mu_layout_row(ctx, 2, (int[]){ 360, -1 }, rh_inp);
+            mu_layout_row(ctx, 3, (int[]){ 360, 200, -1 }, rh_inp);
             mu_checkbox(ctx, "IVPV Paravirtual (VME 0x10000000)", &wb->chk_vme_ivpv);
-            if (mu_checkbox(ctx, "Color Primary Console (CCU)", &wb->chk_color_primary) &&
+            if (mu_checkbox(ctx, "Color Primary (CCU)", &wb->chk_color_primary) &&
                 wb->chk_color_primary) {
                 wb->chk_vme_framethrower = 1;
                 wb->chk_vme_univision = 0;
+            }
+            {
+                const char *ft_blbl = (wb->setup_ft_boards == 4) ? "FT: 4 Boards"
+                                      : (wb->setup_ft_boards == 1) ? "FT: 1 Board"
+                                                                   : "FT: Auto (4B/1B)";
+                if (mu_button(ctx, ft_blbl)) {
+                    wb->setup_ft_boards = (wb->setup_ft_boards == 0) ? 4
+                                          : (wb->setup_ft_boards == 4) ? 1 : 0;
+                }
             }
             mu_layout_row(ctx, 2, (int[]){ 360, -1 }, rh_inp);
             mu_checkbox(ctx, "IVFB Linear Color (VME 0x14000000)", &wb->chk_vme_ivfb);

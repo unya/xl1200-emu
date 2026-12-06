@@ -2176,8 +2176,11 @@ static bool handle_cmd_hw(const DebugCtlSink *sink, const DebugCtlServer *srv, c
             FrameThrowerStatus ft;
             memset(&ft, 0, sizeof(ft));
             if (api->vme_framethrower_get_status(board, &ft) && ft.attached) {
+                const char *ft_boards_tag = ((ft.main_control & FT_MC_BABY_BACKPLANE) != 0U)
+                                                ? "4B" : "1B";
                 if (!send_fmt(sink,
-                              "  ft      : ccu=%s base=0x%08X %ux%u@%ubpp asq=%s folded=%s fp=0x%08X hle=%" PRIu64 " vbl=%" PRIu64 "\n",
+                              "  ft      : %s ccu=%s base=0x%08X %ux%u@%ubpp asq=%s folded=%s fp=0x%08X hle=%" PRIu64 " vbl=%" PRIu64 "\n",
+                              ft_boards_tag,
                               ft.ccu_primary ? "true" : "false", ft.base_addr,
                               ft.width, ft.height, ft.bpp,
                               ft.asq_running ? "run" : "stop",

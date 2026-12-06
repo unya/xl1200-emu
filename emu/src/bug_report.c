@@ -802,6 +802,9 @@ static void build_sanitized_config_scm(StrBuf *sb, const EmuMachineConfig *cfg) 
     } else if (cfg->vme_univision) {
         sb_append_str(sb, "  :color        :univision\n");
     }
+    if (cfg->framethrower_boards != 0U) {
+        sb_printf(sb, "  :framethrower-boards %u\n", (unsigned)cfg->framethrower_boards);
+    }
     if (cfg->color_primary) {
         sb_append_str(sb, "  :color-primary #t\n");
     }
@@ -1288,7 +1291,10 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
                 FrameThrowerStatus ft;
                 memset(&ft, 0, sizeof(ft));
                 if (p->api->vme_framethrower_get_status(b, &ft) && ft.attached) {
-                    sb_printf(sb, "  FrameThrower: ccu_primary=%s base=0x%08X %ux%u@%ubpp asq_run=%s folded=%s\n",
+                    const char *ft_boards_tag = ((ft.main_control & FT_MC_BABY_BACKPLANE) != 0U)
+                                                    ? "4B" : "1B";
+                    sb_printf(sb, "  FrameThrower: %s ccu_primary=%s base=0x%08X %ux%u@%ubpp asq_run=%s folded=%s\n",
+                              ft_boards_tag,
                               ft.ccu_primary ? "true" : "false", ft.base_addr,
                               ft.width, ft.height, ft.bpp,
                               ft.asq_running ? "true" : "false",

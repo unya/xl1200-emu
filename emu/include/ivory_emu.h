@@ -169,6 +169,78 @@ struct Mk48t02Nvram {
     int64_t time_offset_sec;
 };
 
+/* Merlin Bank 0 FEP NVRAM options layout (genera-original/sys.sct/i-sys/sysdef.lisp:2169-2199) */
+#define MERLIN_NVRAM_FEP_MAGIC_0            UINT8_C(0x55) /* #o125 */
+#define MERLIN_NVRAM_FEP_MAGIC_1            UINT8_C(0xAA) /* #o252 */
+#define MERLIN_NVRAM_FEP_OPTIONS_VERSION    UINT8_C(1)
+#define MERLIN_NVRAM_FEP_OPTIONS_SIZE       UINT8_C(16)
+#define MERLIN_NVRAM_FEP_CHECKSUM_START     5U
+#define MERLIN_NVRAM_FEP_COLOR_NONE         UINT8_C(0)
+#define MERLIN_NVRAM_FEP_COLOR_UNIVISION    UINT8_C(1)
+#define MERLIN_NVRAM_FEP_COLOR_FRAMETHROWER UINT8_C(2)
+
+/*
+ * Compute Merlin NVRAM Bank 0 FEP options checksum (byte 4):
+ * bitwise NOT of the 8-bit sum of bytes [5 .. size-1], each rotated left by
+ * (idx & 7). Verified directly against IFEP "Set FEP Options" output.
+ */
+static inline uint8_t nvram_mk48t02_compute_fep_checksum(const uint8_t *ram, uint8_t size) {
+    uint32_t sum = 0U;
+    if (ram != NULL && size > MERLIN_NVRAM_FEP_CHECKSUM_START) {
+        uint32_t count = (uint32_t)size - MERLIN_NVRAM_FEP_CHECKSUM_START;
+        for (uint32_t idx = 0U; idx < count; idx++) {
+            uint32_t b   = ram[MERLIN_NVRAM_FEP_CHECKSUM_START + idx];
+            uint32_t rot = idx & 7U;
+            uint32_t r   = (rot == 0U) ? b : (((b << rot) | (b >> (8U - rot))) & 0xFFU);
+            sum = (sum + r) & 0xFFU;
+        }
+    }
+    return (uint8_t)((~sum) & 0xFFU);
+}
+
+static inline bool nvram_mk48t02_fep_options_valid(const Mk48t02Nvram *nvram) {
+    if (nvram == NULL) {
+        return false;
+    }
+    if (nvram->ram[0] != MERLIN_NVRAM_FEP_MAGIC_0 ||
+        nvram->ram[1] != MERLIN_NVRAM_FEP_MAGIC_1 ||
+        nvram->ram[2] != MERLIN_NVRAM_FEP_OPTIONS_VERSION) {
+        return false;
+    }
+    uint8_t sz = nvram->ram[3];
+    if (sz < 9U || sz > 32U) {
+        return false;
+    }
+    return nvram->ram[4] == nvram_mk48t02_compute_fep_checksum(nvram->ram, sz);
+}
+
+static inline void nvram_mk48t02_set_fep_color_options(Mk48t02Nvram *nvram,
+                                                       uint8_t color_type,
+                                                       uint8_t sys_num,
+                                                       uint8_t sync_ver,
+                                                       uint8_t sync_num) {
+    if (nvram == NULL) {
+        return;
+    }
+    if (nvram->ram[0] != MERLIN_NVRAM_FEP_MAGIC_0 ||
+        nvram->ram[1] != MERLIN_NVRAM_FEP_MAGIC_1 ||
+        nvram->ram[2] != MERLIN_NVRAM_FEP_OPTIONS_VERSION ||
+        nvram->ram[3] < 9U || nvram->ram[3] > 32U) {
+        for (uint32_t i = 0U; i < MERLIN_NVRAM_FEP_OPTIONS_SIZE; i++) {
+            nvram->ram[i] = 0U;
+        }
+        nvram->ram[0] = MERLIN_NVRAM_FEP_MAGIC_0;
+        nvram->ram[1] = MERLIN_NVRAM_FEP_MAGIC_1;
+        nvram->ram[2] = MERLIN_NVRAM_FEP_OPTIONS_VERSION;
+        nvram->ram[3] = MERLIN_NVRAM_FEP_OPTIONS_SIZE;
+    }
+    nvram->ram[5] = color_type;
+    nvram->ram[6] = sys_num;
+    nvram->ram[7] = sync_ver;
+    nvram->ram[8] = sync_num;
+    nvram->ram[4] = nvram_mk48t02_compute_fep_checksum(nvram->ram, nvram->ram[3]);
+}
+
 void        nvram_mk48t02_init(Mk48t02Nvram *nvram, const uint8_t mac_addr[6]);
 void        nvram_mk48t02_set_y2k_shift(Mk48t02Nvram *nvram, bool enabled);
 IvoryStatus nvram_mk48t02_load_file(Mk48t02Nvram *nvram, const char *path);
@@ -296,6 +368,8 @@ void        scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint
 #define XL1200_RX_FIFO_CAP   512U
 
 #define XL1200_SLB_VOLUME_DEFAULT          15U   /* SLB 6-bit inverted attenuation (0/1=max, 63=mute) */
+#define XL1200_SLB_SWITCHPACK_BW           0x06U /* 80 MHz B&W monitor attached (<0>=0) */
+#define XL1200_SLB_SWITCHPACK_CCU_SONY     0x17U /* CCU attached (<0>=1) + Sony FrameThrower (<4>=1) */
 #define XL1200_CONSOLE_AUDIO_FLAG_FREQ_HI  0x01U /* VIDEO_CTRL<4> high pitch (1320 Hz) */
 #define XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB 0x80U /* MerlinBoard.audio_cb is bound      */
 

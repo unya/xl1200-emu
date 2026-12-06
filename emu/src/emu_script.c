@@ -16,6 +16,7 @@
 #include "ivory_core_api.h"
 #include "ivory_disasm.h"
 #include "ivory_fep_tools.h"
+#include "ivory_framethrower.h"
 #include "ivory_script.h"
 #include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
@@ -297,6 +298,7 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     cfg->audio_enabled = true;
     cfg->audio_volume = XL1200_AUDIO_DEFAULT_VOLUME;
     cfg->vme_framethrower = false;
+    cfg->framethrower_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
     cfg->color_base_addr = UINT32_C(0xFFFFFFFF);
     cfg->color_primary = false;
     cfg->color_headless = false;
@@ -306,7 +308,9 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     cfg->pv_rpc_socket[0] = '\0';
 }
 
-static bool parse_color_spec_str(const char *s, bool *out_uni, bool *out_ft, uint32_t *out_base) {
+static bool parse_color_spec_str(const char *s, bool *out_uni, bool *out_ft,
+                                 uint32_t *out_base,
+                                 bool *out_has_ft_boards, uint8_t *out_ft_boards) {
     if (!s || s[0] == '\0') {
         return false;
     }
@@ -318,6 +322,12 @@ static bool parse_color_spec_str(const char *s, bool *out_uni, bool *out_ft, uin
         *out_uni = false;
         *out_ft = false;
         *out_base = UINT32_C(0xFFFFFFFF);
+        if (out_has_ft_boards) {
+            *out_has_ft_boards = false;
+        }
+        if (out_ft_boards) {
+            *out_ft_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
+        }
         return true;
     }
     char kind[32];
@@ -336,21 +346,85 @@ static bool parse_color_spec_str(const char *s, bool *out_uni, bool *out_ft, uin
         return false;
     }
     uint32_t base = UINT32_C(0xFFFFFFFF);
+    bool has_ft_boards = false;
+    uint8_t ft_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
     if (colon) {
-        const char *bstr = colon + 1;
-        if (bstr[0] == '\0') {
-            return false;
+        if (uni) {
+            const char *bstr = colon + 1;
+            if (bstr[0] == '\0' || bstr[0] == '+' || bstr[0] == '-' || isspace((unsigned char)bstr[0])) {
+                return false;
+            }
+            errno = 0;
+            char *endp = NULL;
+            unsigned long long parsed = strtoull(bstr, &endp, 16);
+            if (errno != 0 || !endp || endp == bstr || *endp != '\0' || parsed > UINT32_MAX) {
+                return false;
+            }
+            base = (uint32_t)parsed;
+        } else {
+            bool seen_base = false;
+            const char *p = colon + 1;
+            int ntok = 0;
+            while (true) {
+                if (*p == '\0' || ntok >= 2) {
+                    return false;
+                }
+                const char *next = strchr(p, ':');
+                size_t tlen = next ? (size_t)(next - p) : strlen(p);
+                if (tlen == 0U || tlen >= 32U) {
+                    return false;
+                }
+                char tok[32];
+                memcpy(tok, p, tlen);
+                tok[tlen] = '\0';
+                if (ascii_ieq(tok, "1b")) {
+                    if (has_ft_boards) {
+                        return false;
+                    }
+                    has_ft_boards = true;
+                    ft_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_1;
+                } else if (ascii_ieq(tok, "4b")) {
+                    if (has_ft_boards) {
+                        return false;
+                    }
+                    has_ft_boards = true;
+                    ft_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_4;
+                } else if (ascii_ieq(tok, "auto")) {
+                    if (has_ft_boards) {
+                        return false;
+                    }
+                    has_ft_boards = true;
+                    ft_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
+                } else {
+                    if (seen_base || tok[0] == '+' || tok[0] == '-' || isspace((unsigned char)tok[0])) {
+                        return false;
+                    }
+                    errno = 0;
+                    char *endp = NULL;
+                    unsigned long long parsed = strtoull(tok, &endp, 16);
+                    if (errno != 0 || !endp || endp == tok || *endp != '\0' || parsed > UINT32_MAX) {
+                        return false;
+                    }
+                    seen_base = true;
+                    base = (uint32_t)parsed;
+                }
+                ntok++;
+                if (!next) {
+                    break;
+                }
+                p = next + 1;
+            }
         }
-        char *endp = NULL;
-        unsigned long long parsed = strtoull(bstr, &endp, 16);
-        if (!endp || *endp != '\0' || parsed > UINT32_MAX) {
-            return false;
-        }
-        base = (uint32_t)parsed;
     }
     *out_uni = uni;
     *out_ft = ft;
     *out_base = base;
+    if (out_has_ft_boards) {
+        *out_has_ft_boards = has_ft_boards;
+    }
+    if (out_ft_boards) {
+        *out_ft_boards = ft_boards;
+    }
     return true;
 }
 
@@ -669,7 +743,9 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
                 const char *cname = sym_or_kw_name(sc, s7_car(v));
                 bool uni = false, ft = false;
                 uint32_t base = UINT32_C(0xFFFFFFFF);
-                if (!cname || !parse_color_spec_str(cname, &uni, &ft, &base)) {
+                bool has_ft_b = false;
+                uint8_t ft_b = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
+                if (!cname || !parse_color_spec_str(cname, &uni, &ft, &base, &has_ft_b, &ft_b)) {
                     return s7_wrong_type_arg_error(sc, "define-machine :color", 0, v,
                                                    ":none|:univision|:framethrower or '(board base)");
                 }
@@ -683,17 +759,44 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
                 tmp.vme_univision = uni;
                 tmp.vme_framethrower = ft;
                 tmp.color_base_addr = base;
+                if (has_ft_b) {
+                    tmp.framethrower_boards = ft_b;
+                }
             } else {
                 const char *cname = sym_or_kw_name(sc, v);
                 bool uni = false, ft = false;
                 uint32_t base = UINT32_C(0xFFFFFFFF);
-                if (!cname || !parse_color_spec_str(cname, &uni, &ft, &base)) {
+                bool has_ft_b = false;
+                uint8_t ft_b = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
+                if (!cname || !parse_color_spec_str(cname, &uni, &ft, &base, &has_ft_b, &ft_b)) {
                     return s7_wrong_type_arg_error(sc, "define-machine :color", 0, v,
-                                                   ":none|:univision|:framethrower or \"board[:hex_base]\"");
+                                                   ":none|:univision|:framethrower or \"board[:hex_base][:1b|:4b]\"");
                 }
                 tmp.vme_univision = uni;
                 tmp.vme_framethrower = ft;
                 tmp.color_base_addr = base;
+                if (has_ft_b) {
+                    tmp.framethrower_boards = ft_b;
+                }
+            }
+        } else if (kw_eq(sc, k, "framethrower-boards")) {
+            if (s7_is_integer(v)) {
+                s7_int nb = s7_integer(v);
+                if (nb == 0 || nb == 1 || nb == 4) {
+                    tmp.framethrower_boards = (uint8_t)nb;
+                } else {
+                    return s7_wrong_type_arg_error(sc, "define-machine :framethrower-boards", 0, v,
+                                                   "0, 1, 4, :auto, :1b, or :4b");
+                }
+            } else if (kw_eq(sc, v, "auto")) {
+                tmp.framethrower_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
+            } else if (kw_eq(sc, v, "1b")) {
+                tmp.framethrower_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_1;
+            } else if (kw_eq(sc, v, "4b")) {
+                tmp.framethrower_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_4;
+            } else {
+                return s7_wrong_type_arg_error(sc, "define-machine :framethrower-boards", 0, v,
+                                               "0, 1, 4, :auto, :1b, or :4b");
             }
         } else if (kw_eq(sc, k, "color-primary")) {
             tmp.color_primary = s7_boolean(sc, v);
@@ -1034,6 +1137,10 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
         }
     } else {
         fputs("  :color        :none\n", fp);
+    }
+    if (cfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_1 ||
+        cfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_4) {
+        fprintf(fp, "  :framethrower-boards %u\n", (unsigned)cfg->framethrower_boards);
     }
     if (cfg->color_primary) {
         fputs("  :color-primary #t\n", fp);

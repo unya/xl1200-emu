@@ -87,8 +87,9 @@ typedef struct EmuMachineConfig {
     bool                 vme_ivpv;          /* Attach IVPV paravirtual card             */
     bool                 audio_enabled;     /* Console beeper audio enabled (default #t) */
     uint32_t             audio_volume;      /* Host console audio volume 0..100 (def 60) */
-    bool                 vme_framethrower;  /* Attach Symbolics FrameThrower color card */
-    uint32_t             color_base_addr;   /* 0xFFFFFFFFU = board default, else VME A32 */
+    bool                 vme_framethrower;    /* Attach Symbolics FrameThrower color card */
+    uint8_t              framethrower_boards; /* 0=auto (4B sec / 1B CCU), 1=1-board, 4=4-board */
+    uint32_t             color_base_addr;     /* 0xFFFFFFFFU = board default, else VME A32 */
     bool                 color_primary;     /* FrameThrower CCU primary console mode    */
     bool                 color_headless;    /* Attach color board without auto SDL win  */
     bool                 vme_ivfb;          /* Attach decoupled IVFB linear color card  */

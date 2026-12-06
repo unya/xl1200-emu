@@ -165,7 +165,8 @@ static void test_nvram_and_tod(void) {
     MerlinBoard board;
     merlin_init(&board, true);
 
-    /* Verify authentic Merlin NVRAM cookies at +0..+3 (0x55, 0xAA, 1, 16) per sysdef.lisp:2169-2199 */
+    /* Verify authentic Merlin NVRAM cookies & checksum at +0..+4 (0x55, 0xAA, 1, 16, 0xFF)
+     * per sysdef.lisp:2169-2199 */
     IvoryWord w = {0};
     assert(merlin_io_read(&board, MERLIN_NVRAM_BASE_PMA + 0U, &w) == IVORY_OK);
     assert(w.q.data_type == DTP_FIXNUM && w.q.pointer == 0x55U);
@@ -175,6 +176,20 @@ static void test_nvram_and_tod(void) {
     assert(w.q.pointer == 1U);
     assert(merlin_io_read(&board, MERLIN_NVRAM_BASE_PMA + 3U, &w) == IVORY_OK);
     assert(w.q.pointer == 16U);
+    assert(merlin_io_read(&board, MERLIN_NVRAM_BASE_PMA + 4U, &w) == IVORY_OK);
+    assert(w.q.pointer == 0xFFU);
+    assert(nvram_mk48t02_fep_options_valid(&board.nvram));
+
+    /* Verify FrameThrower Sony CCU NVRAM options & rotated-byte checksum (0xED) */
+    nvram_mk48t02_set_fep_color_options(&board.nvram, MERLIN_NVRAM_FEP_COLOR_FRAMETHROWER,
+                                        0U, 2U, 1U);
+    assert(nvram_mk48t02_fep_options_valid(&board.nvram));
+    assert(board.nvram.ram[4] == 0xEDU);
+    assert(board.nvram.ram[5] == 2U && board.nvram.ram[6] == 0U &&
+           board.nvram.ram[7] == 2U && board.nvram.ram[8] == 1U);
+    /* Restore default B&W options */
+    nvram_mk48t02_set_fep_color_options(&board.nvram, MERLIN_NVRAM_FEP_COLOR_NONE, 0U, 0U, 0U);
+    assert(nvram_mk48t02_fep_options_valid(&board.nvram) && board.nvram.ram[4] == 0xFFU);
 
     /* Verify byte-wide NVRAM read/write masks to <7:0> */
     assert(merlin_io_write(&board, MERLIN_NVRAM_BASE_PMA + 0x10U,

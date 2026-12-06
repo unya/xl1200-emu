@@ -170,6 +170,17 @@
   (push (fp 3))
   (pop (lp 0))
 
+  ;; Read sector 0 (LABL) into VMA-RAW-PAGE-BUF and cache labl-color-startup-dpn (word 55)
+  (gvar-store VMA-G-SCRATCH0 (push-fixnum 0))
+  (call-val scsi-read10 (push (fp 2)) (push-fixnum 0) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-RAW-PAGE-BUF))
+  (zerop (sp-pop))
+  (branch-true ftb-read-fepf)
+  (gvar-get #xF8008437) ; LABL word 55 = labl-color-startup-dpn
+  (ldb (byte 27 0))
+  (pop (lp 3))
+  (gvar-store VMA-G-SCRATCH0 (push (lp 3)))
+
+(:label ftb-read-fepf)
   ;; Re-read FEPF file header at fep_dpn into VMA-CD-SECTOR-BUF
   (call-val scsi-read10 (push (fp 2)) (push (lp 0)) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-CD-SECTOR-BUF))
   (zerop (sp-pop))
@@ -282,7 +293,7 @@
   (zerop (sp-pop))
   (branch-true ftb-fail)
 
-  ;; Write BOOT-FEP-KERNEL-DPN = ((7 + tid) << 27) | (fep_dpn & 0x07FFFFFF) to 0xF8040975
+  ;; Write BOOT-FEP-KERNEL-DPN = ((7 + tid) << 27) | (fep_dpn & 0x07FFFFFF) to 0xF8000F35
   (push (fp 2))
   (add (imm 7)) ; new_byte = unit (7..13)
   (push (lp 0))
@@ -290,6 +301,21 @@
   (dpb (byte 5 27))
   (pop (lp 3))
   (gvar-store VMA-BOOT-FEP-KERNEL-DPN (push (lp 3)))
+
+  ;; If disk label specifies a color startup program (word 55), write BOOT-COLOR-STARTUP-DPN
+  (gvar-get VMA-G-SCRATCH0)
+  (pop (lp 4))
+  (push (lp 4))
+  (zerop (sp-pop))
+  (branch-true ftb-done)
+  (push (fp 2))
+  (add (imm 7))
+  (push (lp 4))
+  (ldb (byte 27 0))
+  (dpb (byte 5 27))
+  (pop (lp 3))
+  (gvar-store VMA-BOOT-COLOR-STARTUP-DPN (push (lp 3)))
+(:label ftb-done)
   (ret-fixnum 1)
 
 (:label ftb-fail)
