@@ -807,7 +807,7 @@ static IvoryStatus exec_entry(IvoryCpu *cpu, bool rest_accepted) {
             while (pulled < to_pull && pulled < 256U && cur.q.data_type == DTP_LIST) {
                 uint32_t cell_vma = (uint32_t)cur.q.pointer;
                 IvoryWord car_val, cdr_val;
-                if (cell_vma >= cpu->stack_cache_lower_bound &&
+                if (!cpu->mem && cell_vma >= cpu->stack_cache_lower_bound &&
                     cell_vma <= (uint32_t)cpu->sp.q.pointer) {
                     st = ivory_cpu_read_stack(cpu, cell_vma, &car_val);
                     if (st != IVORY_OK) {
@@ -824,35 +824,45 @@ static IvoryStatus exec_entry(IvoryCpu *cpu, bool rest_accepted) {
                         if (st != IVORY_OK) {
                             return st;
                         }
+                        cur.q.cdr_code = IVORY_CDR_NEXT;
                     } else {
                         return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cell_vma,
                                                    IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY, false);
                     }
                 } else {
-                    st = call_mem_read(cpu, cell_vma, DTP_LIST, IVORY_MEM_DATA_READ, &car_val);
+                    if (!cpu->mem) {
+                        return IVORY_ERR_BUS_FAULT;
+                    }
+                    /* Resolve DTP_ELEMENT_FORWARD / DTP_HEADER_FORWARD via CDR_READ first
+                     * so CDR_NEXT (+1) and CDR_NORMAL (DATA_READ at +1) use resolved_vma. */
+                    uint32_t resolved_vma = cell_vma;
+                    IvoryWord raw_cell;
+                    st = ivory_mem_cycle_read(cpu, cell_vma, DTP_LIST,
+                                              IVORY_MEM_CDR_READ, &raw_cell, &resolved_vma);
                     if (st != IVORY_OK) {
                         return st;
                     }
-                    IvoryWord raw_cell;
-                    st = call_mem_read(cpu, cell_vma, DTP_LIST, IVORY_MEM_CDR_READ, &raw_cell);
+                    st = call_mem_read(cpu, resolved_vma, DTP_LIST,
+                                       IVORY_MEM_DATA_READ, &car_val);
                     if (st != IVORY_OK) {
                         return st;
                     }
                     car_val.q.cdr_code = IVORY_CDR_NEXT;
                     IvoryCdrCode c = (IvoryCdrCode)raw_cell.q.cdr_code;
                     if (c == IVORY_CDR_NEXT) {
-                        cur = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, cell_vma + 1U);
+                        cur = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, resolved_vma + 1U);
                     } else if (c == IVORY_CDR_NIL) {
                         cur = make_nil();
                     } else if (c == IVORY_CDR_NORMAL) {
-                        st = call_mem_read(cpu, cell_vma + 1U, DTP_LOCATIVE,
+                        st = call_mem_read(cpu, resolved_vma + 1U, DTP_LIST,
                                            IVORY_MEM_DATA_READ, &cdr_val);
                         if (st != IVORY_OK) {
                             return st;
                         }
+                        cdr_val.q.cdr_code = IVORY_CDR_NEXT;
                         cur = cdr_val;
                     } else {
-                        return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, cell_vma,
+                        return ivory_cpu_take_trap(cpu, IVORY_TRAP_ERROR, resolved_vma,
                                                    IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY, false);
                     }
                 }
