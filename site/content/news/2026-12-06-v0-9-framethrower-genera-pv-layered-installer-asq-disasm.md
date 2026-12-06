@@ -22,6 +22,7 @@ summary: "Tagged version 0.9 (0.9.0): completed Genera paravirtualization (IVPV 
   - **512 MiB Mode Segments & Unfolded 1bpp CCU Primary Console (`--color framethrower --color-primary`)**: Supports both dual-head operation (system 8, `0x20000000..0x3FFFFFFF`) and single-head primary CCU operation (system 0, `0x00000000..0x1FFFFFFF`). In `--color-primary` mode, the `microui` workbench and passive XL1200 LED bezel attach to the FrameThrower window while Merlin I/O 0 SLB keyboard, mouse, and beeper stay active, booting unmodified IFEP and Genera 8.3 directly on the FrameThrower console.
   - **8 MiB VRAM, DP-ALU/Fill, 5-Opcode ASQ Handshake & BIT Scanout**: Implements the 10-word Buffer Info Table (8/16/32-bpp scanout), DP-ALU/fill paths, and 5-opcode ASQ sync handshake (`microload-74.ibin` / `i328-framethrower.sync`).
   - **`*MAIN-QUEUE*` Command-Queue HLE & Diagnostics**: Accelerates Genera Color / FrameThrower command-queue operations, adds a FrameThrower/Univision selector to `Machine Setup`, captures `color-screen.ppm` inside `Bug Dump` `.zip` archives, persists state in `VME0` snapshots, and passes `test_vme_framethrower` (`4/4`).
+  - **SDL3 Wayland Fallback & Error Diagnostics (`emu/src/sdl_console.c`)**: Logs `SDL_GetError()` on display/renderer failures and automatically falls back from Wayland to X11/XWayland + software rendering when host EGL/Mesa libraries cannot load under older bundled/Nix glibc (unless `SDL_VIDEODRIVER` is explicitly pinned).
 
 ### 1.2G Complete Patched & All-Layered-Products Genera 8.3 Image Builder
 

@@ -1455,6 +1455,17 @@ static void color_head_destroy(SdlConsoleState *state, uint32_t h, Xl1200Console
     hd->last_title[0] = '\0';
 }
 
+static SDL_Renderer *sdl_create_renderer_with_fallback(SDL_Window *win) {
+    if (!win) {
+        return NULL;
+    }
+    SDL_Renderer *ren = SDL_CreateRenderer(win, NULL);
+    if (!ren) {
+        ren = SDL_CreateRenderer(win, "software");
+    }
+    return ren;
+}
+
 static bool color_head_ensure(SdlConsoleState *state, uint32_t h, const Xl1200Console *con,
                               uint32_t w, uint32_t total_h) {
     if (!state || h >= SDL_CONSOLE_MAX_COLOR_HEADS ||
@@ -1473,11 +1484,15 @@ static bool color_head_ensure(SdlConsoleState *state, uint32_t h, const Xl1200Co
                  "Symbolics XL1200 — %.48s", board_lbl);
         hd->win = SDL_CreateWindow(init_title, (int)w, init_h, SDL_WINDOW_RESIZABLE);
         if (!hd->win) {
+            fprintf(stderr, "error: SDL_CreateWindow(color head %u) failed: %s\n",
+                    h, SDL_GetError());
             return false;
         }
         hd->win_id = SDL_GetWindowID(hd->win);
-        hd->ren = SDL_CreateRenderer(hd->win, NULL);
+        hd->ren = sdl_create_renderer_with_fallback(hd->win);
         if (!hd->ren) {
+            fprintf(stderr, "error: SDL_CreateRenderer(color head %u) failed: %s\n",
+                    h, SDL_GetError());
             SDL_DestroyWindow(hd->win);
             hd->win = NULL;
             hd->win_id = 0U;
@@ -1839,6 +1854,7 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     uint32_t total_h = con->status_bar_enabled ? (vh + XL1200_STATUS_BAR_HEIGHT) : vh;
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "error: SDL_Init(VIDEO) failed: %s\n", SDL_GetError());
         return IVORY_ERR_IO;
     }
 
@@ -1874,9 +1890,12 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     if (!state->bw_visible) {
         bw_flags |= SDL_WINDOW_HIDDEN;
     }
-    state->window = SDL_CreateWindow(title ? title : "Symbolics XL1200 Console",
-                                     (int)vw, init_win_h, bw_flags);
+    const char *win_title_str = title ? title : "Symbolics XL1200 Console";
+    state->window = SDL_CreateWindow(win_title_str, (int)vw, init_win_h, bw_flags);
     if (!state->window) {
+        fprintf(stderr, "error: SDL_CreateWindow failed (driver=%s): %s\n",
+                SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "none",
+                SDL_GetError());
         free(state->pixels);
         free(state);
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -1884,9 +1903,50 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
         return IVORY_ERR_IO;
     }
 
-    state->renderer = SDL_CreateRenderer(state->window, NULL);
+    state->renderer = sdl_create_renderer_with_fallback(state->window);
+#if !defined(_WIN32) && !defined(__APPLE__)
     if (!state->renderer) {
-        SDL_DestroyWindow(state->window);
+        /*
+         * On Linux Wayland, if host EGL/Mesa drivers cannot be loaded (e.g.
+         * glibc version skew between a Nix/bundled binary and /run/opengl-driver),
+         * SDL3's Wayland software fallback also fails ("Window framebuffer support
+         * not available"). Retry automatically on X11/XWayland unless the user
+         * explicitly pinned SDL_VIDEODRIVER / SDL_VIDEO_DRIVER.
+         */
+        const char *cur_drv = SDL_GetCurrentVideoDriver();
+        if (cur_drv && strcmp(cur_drv, "wayland") == 0 &&
+            !getenv("SDL_VIDEODRIVER") && !getenv("SDL_VIDEO_DRIVER")) {
+            char wl_err[256];
+            snprintf(wl_err, sizeof(wl_err), "%s", SDL_GetError());
+            SDL_DestroyWindow(state->window);
+            state->window = NULL;
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11");
+            if (SDL_Init(SDL_INIT_VIDEO)) {
+                state->window = SDL_CreateWindow(win_title_str, (int)vw, init_win_h, bw_flags);
+                if (state->window) {
+                    state->renderer = sdl_create_renderer_with_fallback(state->window);
+                    if (state->renderer) {
+                        const char *fb_drv = SDL_GetCurrentVideoDriver();
+                        const char *fb_ren = SDL_GetRendererName(state->renderer);
+                        fprintf(stderr,
+                                "note: SDL3 Wayland renderer unavailable (%s); fell back to %s/%s\n",
+                                wl_err[0] ? wl_err : "EGL/Vulkan init failed",
+                                fb_drv ? fb_drv : "x11",
+                                fb_ren ? fb_ren : "unknown");
+                    }
+                }
+            }
+        }
+    }
+#endif
+    if (!state->renderer) {
+        fprintf(stderr, "error: SDL_CreateRenderer failed (driver=%s): %s\n",
+                SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "none",
+                SDL_GetError());
+        if (state->window) {
+            SDL_DestroyWindow(state->window);
+        }
         free(state->pixels);
         free(state);
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -1899,6 +1959,7 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
                                        SDL_TEXTUREACCESS_STREAMING,
                                        (int)vw, (int)total_h);
     if (!state->texture) {
+        fprintf(stderr, "error: SDL_CreateTexture failed: %s\n", SDL_GetError());
         SDL_DestroyRenderer(state->renderer);
         SDL_DestroyWindow(state->window);
         free(state->pixels);

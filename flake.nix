@@ -268,8 +268,10 @@
               Notes:
               - This bundle carries its own dynamic loader, SDL3, libslirp, and glib
                 so it does not depend on host glibc or Nix.
-              - If host OpenGL/EGL drivers conflict with the bundled glibc, run with:
-                  SDL_RENDER_DRIVER=software ./ivory-xl1200 ...
+              - If host OpenGL/EGL drivers conflict with the bundled glibc, ivory-xl1200
+                automatically falls back from Wayland to X11/XWayland + software rendering;
+                you can also force it explicitly with:
+                  SDL_VIDEODRIVER=x11 SDL_RENDER_DRIVER=software ./ivory-xl1200 ...
               - No Symbolics Boot PROMs, worlds, or disk images are included.
               EOF
 
