@@ -760,18 +760,20 @@ static void test_milestone_4c_command_queue_hle(void) {
     assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (20U * span + 0U) / 4U),
                          VME_SHUFFLE_NONE) == UINT32_C(0xFFFFFFFF));
 
-    /* 5. DRAW-TRIANGLE (12): right triangle (10,30)-(10,36)-(16,36), color=0x33 */
+    /* 5. DRAW-TRIANGLE (12): authentic 27-word Photon ASQ 2-pass DDA format
+     *    5a. 1-pass right triangle (y=35..30, x_l=10, x_r=16..11), color=0x33 */
     uint32_t tri[27];
     memset(tri, 0, sizeof(tri));
-    tri[3]  = 10U; tri[4]  = 36U; /* x2, y2 */
-    tri[8]  = 16U; tri[9]  = 36U; /* x3, y3 */
+    tri[0]  = 6U;  tri[1]  = 10U; /* Edge L: denom=6, x_l=10, dx=0 */
+    tri[5]  = 6U;  tri[6]  = 16U; tri[7] = 1U; /* Edge R: denom=6, x_r=16, dx_int=1 */
     tri[10] = 0x33U;              /* color */
     tri[11] = 0x55U;              /* alu */
     tri[12] = 0xFFU;              /* mask */
     tri[13] = span;               /* span */
-    tri[14] = 10U; tri[15] = 30U; /* x1, y1 */
-    tri[18] = 0U;  tri[19] = 127U;/* clip xmin, xmax */
-    tri[20] = 0U;  tri[21] = 127U;/* clip ymin, ymax */
+    tri[14] = 0U;                 /* which_edge = 0 (single pass) */
+    tri[15] = 36U; tri[16] = 30U; tri[17] = 30U; /* y_top=36, y_mid=30, y_bot=30 */
+    tri[18] = 0U;  tri[19] = 128U;/* clip xmin, xmax (exclusive) */
+    tri[20] = 0U;  tri[21] = 128U;/* clip ymin, ymax (exclusive) */
     qfp = ft_enqueue_cmd(rig.mem, base, qfp, FT_OP_DRAW_TRIANGLE, tri, 27U);
     /* Interior point (12, 35) must be 0x33; outside point (15, 31) must be 0x00 */
     uint32_t tri_w_in  = direct_read32(rig.mem, ft_mode_addr(base, 1U, (35U * span + 12U) / 4U),
@@ -781,12 +783,33 @@ static void test_milestone_4c_command_queue_hle(void) {
     assert((tri_w_in & 0xFFU) == 0x33U);
     assert(((tri_w_out >> 24) & 0xFFU) == 0x00U);
 
-    /* 6. BITBLT (13): overlapping shift right by +2 pixels on row 2 (sx=4 -> dx=6, w=4, h=1) */
+    /*    5b. 2-pass split triangle (which_edge=-1 reloads Edge R at y_mid=33) */
+    uint32_t tri2[27];
+    memset(tri2, 0, sizeof(tri2));
+    tri2[0]  = 6U;  tri2[1]  = 24U;                             /* Edge L: vertical x=24 */
+    tri2[5]  = 3U;  tri2[6]  = 25U; tri2[7] = (uint32_t)-1;     /* Edge R pass 1: x=25,26,27 */
+    tri2[10] = 0x44U; tri2[11] = 0x55U; tri2[12] = 0xFFU; tri2[13] = span;
+    tri2[14] = (uint32_t)-1;                                    /* replace Edge R for pass 2 */
+    tri2[15] = 36U; tri2[16] = 33U; tri2[17] = 30U;             /* y: 35..33, then 32..30 */
+    tri2[18] = 0U;  tri2[19] = 27U; tri2[20] = 0U; tri2[21] = 128U; /* clip xmax=27 exclusive */
+    tri2[22] = 3U;  tri2[23] = 27U; tri2[24] = 1U;              /* Edge 3 pass 2: x=27,26,25 */
+    qfp = ft_enqueue_cmd(rig.mem, base, qfp, FT_OP_DRAW_TRIANGLE, tri2, 27U);
+    /* y=33: [24..27) -> 24,25,26=0x44, 27=0x00; y=30: [24..25) -> 24=0x44, 25..27=0x00 */
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (33U * span + 24U) / 4U),
+                         VME_SHUFFLE_NONE) == UINT32_C(0x00444444));
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (32U * span + 24U) / 4U),
+                         VME_SHUFFLE_NONE) == UINT32_C(0x00444444));
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (30U * span + 24U) / 4U),
+                         VME_SHUFFLE_NONE) == UINT32_C(0x00000044));
+
+    /* 6. BITBLT (13): overlapping copies with positive AND negative width/height
+     *    6a. Overlapping shift right by +2 pixels on row 40 with negative w=-4 (authentic R-to-L) */
     /* First write distinct bytes [0x11, 0x22, 0x33, 0x44] at (4, 40) */
     direct_write32(rig.mem, ft_mode_addr(base, 1U, (40U * span + 4U) / 4U), VME_SHUFFLE_NONE,
                    UINT32_C(0x44332211));
     uint32_t blt[17] = {
-        0x55U, 4U, 4U, 40U, 0U, 0U, 6U, 40U, 1U, span, 0xFFU, 4U, 1U, 0U, 0U, 0U, span
+        0x55U, (uint32_t)-4, 4U, 40U, 0U, 0U, 6U, 40U, 1U, span, 0xFFU,
+        (uint32_t)-4, 1U, 0U, 0U, 0U, span
     };
     qfp = ft_enqueue_cmd(rig.mem, base, qfp, FT_OP_BITBLT, blt, 17U);
     /* Pixels 4..9 on row 40 must now be [0x11, 0x22, 0x11, 0x22, 0x33, 0x44] */
@@ -794,6 +817,46 @@ static void test_milestone_4c_command_queue_hle(void) {
                          VME_SHUFFLE_NONE) == UINT32_C(0x22112211));
     assert((direct_read32(rig.mem, ft_mode_addr(base, 1U, (40U * span + 8U) / 4U),
                           VME_SHUFFLE_NONE) & 0xFFFFU) == UINT32_C(0x00004433));
+
+    /*    6b. Overlapping scroll down by +1 row with negative h=-2 (authentic B-to-T, no smear) */
+    direct_write32(rig.mem, ft_mode_addr(base, 1U, (42U * span + 4U) / 4U), VME_SHUFFLE_NONE,
+                   UINT32_C(0xAAAAAAAA));
+    direct_write32(rig.mem, ft_mode_addr(base, 1U, (43U * span + 4U) / 4U), VME_SHUFFLE_NONE,
+                   UINT32_C(0xBBBBBBBB));
+    direct_write32(rig.mem, ft_mode_addr(base, 1U, (44U * span + 4U) / 4U), VME_SHUFFLE_NONE,
+                   UINT32_C(0x00000000));
+    direct_write32(rig.mem, ft_mode_addr(base, 1U, (45U * span + 4U) / 4U), VME_SHUFFLE_NONE,
+                   UINT32_C(0x00000000));
+    uint32_t blt_down[17] = {
+        0x55U, 4U, 4U, 42U, 0U, 0U, 4U, 43U, (uint32_t)-2, span, 0xFFU,
+        4U, (uint32_t)-2, 0U, 0U, 0U, span
+    };
+    qfp = ft_enqueue_cmd(rig.mem, base, qfp, FT_OP_BITBLT, blt_down, 17U);
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (43U * span + 4U) / 4U),
+                         VME_SHUFFLE_NONE) == UINT32_C(0xAAAAAAAA));
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (44U * span + 4U) / 4U),
+                         VME_SHUFFLE_NONE) == UINT32_C(0xBBBBBBBB));
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (45U * span + 4U) / 4U),
+                         VME_SHUFFLE_NONE) == UINT32_C(0x00000000));
+
+    /*    6c. Positive h=+3 overlapping downward propagation (sy=46 -> dy=47, TV:BITBLT idiom
+     *        used by color:reverse-ramps to fill rows 47..49 from row 46 in a single blit) */
+    direct_write32(rig.mem, ft_mode_addr(base, 1U, (46U * span + 4U) / 4U), VME_SHUFFLE_NONE,
+                   UINT32_C(0x12345678));
+    direct_write32(rig.mem, ft_mode_addr(base, 1U, (47U * span + 4U) / 4U), VME_SHUFFLE_NONE, 0U);
+    direct_write32(rig.mem, ft_mode_addr(base, 1U, (48U * span + 4U) / 4U), VME_SHUFFLE_NONE, 0U);
+    direct_write32(rig.mem, ft_mode_addr(base, 1U, (49U * span + 4U) / 4U), VME_SHUFFLE_NONE, 0U);
+    uint32_t blt_prop[17] = {
+        0x55U, 4U, 4U, 46U, 0U, 0U, 4U, 47U, 3U, span, 0xFFU,
+        4U, 3U, 0U, 0U, 0U, span
+    };
+    qfp = ft_enqueue_cmd(rig.mem, base, qfp, FT_OP_BITBLT, blt_prop, 17U);
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (47U * span + 4U) / 4U),
+                         VME_SHUFFLE_NONE) == UINT32_C(0x12345678));
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (48U * span + 4U) / 4U),
+                         VME_SHUFFLE_NONE) == UINT32_C(0x12345678));
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (49U * span + 4U) / 4U),
+                         VME_SHUFFLE_NONE) == UINT32_C(0x12345678));
 
     /* 7. BITBLT-CHAR (15), BITBLT-STIPPLE (17), and DRAW-STRING (19) with PUSH-DATA-ARRAY */
     /* Authentic Photon font layout (photon.lisp.~119~):
@@ -857,16 +920,19 @@ static void test_milestone_4c_command_queue_hle(void) {
     assert(direct_read32(rig.mem, ft_mode_addr(base, 1U, (64U * span + 4U) / 4U),
                          VME_SHUFFLE_NONE) == UINT32_C(0xB2B200B2));
 
-    /* 8. Folded 32-bit DRAW-CIRCLE-FOLDED (253) & ADD-RECTANGLE-FOLDED (257) */
+    /* 8. Folded 32-bit DRAW-CIRCLE-FOLDED (253) with exclusive clip bounds & ADD-RECTANGLE-FOLDED (257) */
     uint32_t circ_args[11] = {
         FT_DP_ALU_FOLDED | 0x55U, UINT32_C(0xFFFFFFFF), UINT32_C(0xFF102030),
-        40U, 80U, 4U, span, 0U, 0U, 127U, 127U
+        40U, 80U, 4U, span, 0U, 0U, 45U, 82U
     };
     qfp = ft_enqueue_cmd(rig.mem, base, qfp, FT_OP_DRAW_CIRCLE_FOLDED, circ_args, 11U);
     assert(direct_read32(rig.mem, ft_mode_addr(base, 2U, 80U * span + 40U), VME_SHUFFLE_NONE) ==
            UINT32_C(0xFF102030));
     assert(direct_read32(rig.mem, ft_mode_addr(base, 2U, 80U * span + 44U), VME_SHUFFLE_NONE) ==
            UINT32_C(0xFF102030));
+    /* Exclusive clip bottom cb=82 must NOT plot (40, 82) */
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 2U, 82U * span + 40U), VME_SHUFFLE_NONE) ==
+           0U);
 
     uint32_t add_rect_f[8] = {
         1U, 1U, 40U, 80U, UINT32_C(0x00F51020), span, FT_DP_ALU_FOLDED | 0x55U, UINT32_C(0x00FFFFFF)

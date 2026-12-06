@@ -545,8 +545,8 @@ static void ft_hle_draw_line(FrameThrowerCard *card, uint32_t fp, bool force_fol
 /* HLE: DRAW-RECTANGLE / ADD-RECTANGLE (opcodes 11, 257, 258 — 9 words) */
 static void ft_hle_draw_rect(FrameThrowerCard *card, uint32_t fp, bool force_folded,
                              bool additive) {
-    uint32_t w        = ft_spad_get(card, fp + 1U);
-    uint32_t h        = ft_spad_get(card, fp + 2U);
+    int32_t  w_s      = (int32_t)ft_spad_get(card, fp + 1U);
+    int32_t  h_s      = (int32_t)ft_spad_get(card, fp + 2U);
     int32_t  rx       = (int32_t)ft_spad_get(card, fp + 3U);
     int32_t  ry       = (int32_t)ft_spad_get(card, fp + 4U);
     uint32_t color    = ft_spad_get(card, fp + 5U);
@@ -554,9 +554,11 @@ static void ft_hle_draw_rect(FrameThrowerCard *card, uint32_t fp, bool force_fol
     uint32_t alu_word = ft_spad_get(card, fp + 7U);
     uint32_t mask     = ft_spad_get(card, fp + 8U);
 
-    if (w == 0U || h == 0U || span == 0U) {
+    if (w_s <= 0 || h_s <= 0 || span == 0U) {
         return;
     }
+    uint32_t w = (uint32_t)w_s;
+    uint32_t h = (uint32_t)h_s;
     if (w > 4096U) {
         w = 4096U;
     }
@@ -604,127 +606,157 @@ static void ft_hle_draw_rect(FrameThrowerCard *card, uint32_t fp, bool force_fol
     card->dirty_seq++;
 }
 
-/* HLE: DRAW-TRIANGLE / ADD-TRIANGLE (opcodes 12, 255, 256 — 28 words) */
+/*
+ * HLE: DRAW-TRIANGLE / ADD-TRIANGLE (opcodes 12, 255, 256 — 28 words)
+ * Verified against Photon ASQ microcode (DRAW-TRIANGLE @#x67BC..#x6850,
+ * ADD-TRIANGLE-UNFOLDED @#x35E9..#x3673):
+ *   Two-pass top-down integer DDA scanline rasterizer (y = y_top - 1 down to y_bot):
+ *     fp+1..5   : Edge L  {denom_l, x_l, dx_int_l, dx_rem_l, err_l}
+ *     fp+6..10  : Edge R  {denom_r, x_r, dx_int_r, dx_rem_r, err_r}
+ *     fp+11..14 : {color, alu_word, mask, span}
+ *     fp+15     : which_edge (>0: replace Edge L for pass 2; <0: replace Edge R; 0: 1-pass)
+ *     fp+16..18 : {y_top, y_mid, y_bot}
+ *     fp+19..22 : {clip_xmin, clip_xmax, clip_ymin, clip_ymax} (exclusive upper bounds)
+ *     fp+23..27 : Edge 3  {denom_3, x_3, dx_int_3, dx_rem_3, err_3}
+ */
 static void ft_hle_draw_triangle(FrameThrowerCard *card, uint32_t fp, bool force_folded,
                                  bool additive) {
-    /* Vertex coordinates & clip box from interface-routines.ibin (%DRAW-TRIANGLE) */
-    int32_t  x2        = (int32_t)ft_spad_get(card, fp + 4U);
-    int32_t  y2        = (int32_t)ft_spad_get(card, fp + 5U);
-    int32_t  x3        = (int32_t)ft_spad_get(card, fp + 9U);
-    int32_t  y3        = (int32_t)ft_spad_get(card, fp + 10U);
+    int32_t  denom_l   = (int32_t)ft_spad_get(card, fp + 1U);
+    int32_t  x_l       = (int32_t)ft_spad_get(card, fp + 2U);
+    int32_t  dx_i_l    = (int32_t)ft_spad_get(card, fp + 3U);
+    int32_t  dx_r_l    = (int32_t)ft_spad_get(card, fp + 4U);
+    int32_t  err_l     = (int32_t)ft_spad_get(card, fp + 5U);
+    int32_t  denom_r   = (int32_t)ft_spad_get(card, fp + 6U);
+    int32_t  x_r       = (int32_t)ft_spad_get(card, fp + 7U);
+    int32_t  dx_i_r    = (int32_t)ft_spad_get(card, fp + 8U);
+    int32_t  dx_r_r    = (int32_t)ft_spad_get(card, fp + 9U);
+    int32_t  err_r     = (int32_t)ft_spad_get(card, fp + 10U);
     uint32_t color     = ft_spad_get(card, fp + 11U);
     uint32_t alu_word  = ft_spad_get(card, fp + 12U);
     uint32_t mask      = ft_spad_get(card, fp + 13U);
     uint32_t span      = ft_spad_get(card, fp + 14U);
-    int32_t  x1        = (int32_t)ft_spad_get(card, fp + 15U);
-    int32_t  y1        = (int32_t)ft_spad_get(card, fp + 16U);
+    int32_t  which     = (int32_t)ft_spad_get(card, fp + 15U);
+    int32_t  y_top     = (int32_t)ft_spad_get(card, fp + 16U);
+    int32_t  y_mid     = (int32_t)ft_spad_get(card, fp + 17U);
+    int32_t  y_bot     = (int32_t)ft_spad_get(card, fp + 18U);
     int32_t  clip_xmin = (int32_t)ft_spad_get(card, fp + 19U);
     int32_t  clip_xmax = (int32_t)ft_spad_get(card, fp + 20U);
     int32_t  clip_ymin = (int32_t)ft_spad_get(card, fp + 21U);
     int32_t  clip_ymax = (int32_t)ft_spad_get(card, fp + 22U);
 
-    if (span == 0U) {
+    if (span == 0U || clip_xmax <= clip_xmin || clip_ymax <= clip_ymin) {
         return;
     }
     uint8_t alu4  = (uint8_t)(alu_word & 0xFU);
     bool    pix32 = ft_hle_is_32bit(card, alu_word, force_folded);
 
-    /* Sort vertices by ascending Y: v0.y <= v1.y <= v2.y */
-    int32_t vx[3] = { x1, x2, x3 };
-    int32_t vy[3] = { y1, y2, y3 };
-    for (int i = 0; i < 2; i++) {
-        for (int j = i + 1; j < 3; j++) {
-            if (vy[j] < vy[i]) {
-                int32_t tx = vx[i]; vx[i] = vx[j]; vx[j] = tx;
-                int32_t ty = vy[i]; vy[i] = vy[j]; vy[j] = ty;
-            }
+    int32_t  y          = y_top - 1;
+    int32_t  y_target   = y_mid;
+    uint32_t total_rows = 0U;
+
+    for (int pass = 0; pass < 2; pass++) {
+        if (y < y_bot) {
+            break;
         }
-    }
-
-    int32_t min_y = vy[0];
-    int32_t max_y = vy[2];
-    if (clip_ymax >= clip_ymin && clip_xmax >= clip_xmin) {
-        if (min_y < clip_ymin) { min_y = clip_ymin; }
-        if (max_y > clip_ymax) { max_y = clip_ymax; }
-    }
-    if (min_y < 0) {
-        min_y = 0;
-    }
-    if (max_y > 4095) {
-        max_y = 4095;
-    }
-    if (min_y > max_y) {
-        return;
-    }
-
-    for (int32_t y = min_y; y <= max_y; y++) {
-        int32_t xa, xb;
-        if (vy[2] == vy[0]) {
-            xa = vx[0];
-            xb = vx[0];
-            if (vx[1] < xa) { xa = vx[1]; }
-            if (vx[2] < xa) { xa = vx[2]; }
-            if (vx[1] > xb) { xb = vx[1]; }
-            if (vx[2] > xb) { xb = vx[2]; }
-        } else {
-            xa = vx[0] + (int32_t)(((int64_t)(vx[2] - vx[0]) * (int64_t)(y - vy[0])) /
-                                   (int64_t)(vy[2] - vy[0]));
-            if (y < vy[1] || vy[1] == vy[2]) {
-                if (vy[1] == vy[0]) {
-                    xb = vx[1];
-                } else {
-                    xb = vx[0] + (int32_t)(((int64_t)(vx[1] - vx[0]) * (int64_t)(y - vy[0])) /
-                                           (int64_t)(vy[1] - vy[0]));
+        while (y >= y_target && total_rows < 4096U) {
+            if (y >= clip_ymin && y < clip_ymax && y >= 0) {
+                int32_t xs = (x_l >= clip_xmin) ? x_l : clip_xmin;
+                int32_t xe = (x_r <= clip_xmax) ? x_r : clip_xmax;
+                if (xs < 0) {
+                    xs = 0;
                 }
-            } else {
-                xb = vx[1] + (int32_t)(((int64_t)(vx[2] - vx[1]) * (int64_t)(y - vy[1])) /
-                                       (int64_t)(vy[2] - vy[1]));
+                if (xe > 4096) {
+                    xe = 4096;
+                }
+                for (int32_t x = xs; x < xe; x++) {
+                    ft_hle_plot_xy(card, x, y, span, color, alu4, mask, pix32, additive);
+                }
             }
-            if (xa > xb) {
-                int32_t t = xa; xa = xb; xb = t;
+
+            y--;
+            total_rows++;
+
+            x_l -= dx_i_l;
+            err_l -= dx_r_l;
+            if (denom_l > 0) {
+                if (err_l < 0) {
+                    err_l += denom_l;
+                    x_l -= 1;
+                } else if (err_l >= denom_l) {
+                    err_l -= denom_l;
+                    x_l += 1;
+                }
+            }
+
+            x_r -= dx_i_r;
+            err_r -= dx_r_r;
+            if (denom_r > 0) {
+                if (err_r < 0) {
+                    err_r += denom_r;
+                    x_r -= 1;
+                } else if (err_r >= denom_r) {
+                    err_r -= denom_r;
+                    x_r += 1;
+                }
             }
         }
-        if (clip_ymax >= clip_ymin && clip_xmax >= clip_xmin) {
-            if (xa < clip_xmin) { xa = clip_xmin; }
-            if (xb > clip_xmax) { xb = clip_xmax; }
+
+        y_target = y_bot;
+        if (which == 0) {
+            break;
         }
-        if (xa < 0) {
-            xa = 0;
+        if (which > 0) {
+            denom_l = (int32_t)ft_spad_get(card, fp + 23U);
+            x_l     = (int32_t)ft_spad_get(card, fp + 24U);
+            dx_i_l  = (int32_t)ft_spad_get(card, fp + 25U);
+            dx_r_l  = (int32_t)ft_spad_get(card, fp + 26U);
+            err_l   = (int32_t)ft_spad_get(card, fp + 27U);
+        } else {
+            denom_r = (int32_t)ft_spad_get(card, fp + 23U);
+            x_r     = (int32_t)ft_spad_get(card, fp + 24U);
+            dx_i_r  = (int32_t)ft_spad_get(card, fp + 25U);
+            dx_r_r  = (int32_t)ft_spad_get(card, fp + 26U);
+            err_r   = (int32_t)ft_spad_get(card, fp + 27U);
         }
-        if (xb > 4095) {
-            xb = 4095;
-        }
-        for (int32_t x = xa; x <= xb; x++) {
-            ft_hle_plot_xy(card, x, y, span, color, alu4, mask, pix32, additive);
-        }
+        which = 0;
     }
     card->vram_writes++;
     card->dirty_seq++;
 }
 
-/* HLE: BITBLT / ADD-BITBLT (opcodes 13, 267 — 18 words) */
+/*
+ * HLE: BITBLT / ADD-BITBLT (opcodes 13, 267 — 18 words)
+ * Verified against Photon ASQ microcode (BITBLT @#x6DBC, BITBLT-NO-WRAP-FOLDED @#x6E86..#x6E9C):
+ *   w (fp+2), h (fp+9), s_w (fp+12), s_h (fp+13) are signed integers:
+ *     (sx, sy) and (dx, dy) always specify the top-left corner;
+ *     h < 0 copies |h| rows bottom-to-top, and w < 0 copies |w| columns right-to-left.
+ */
 static void ft_hle_bitblt(FrameThrowerCard *card, uint32_t fp, bool additive) {
     uint32_t alu_word  = ft_spad_get(card, fp + 1U);
-    uint32_t w         = ft_spad_get(card, fp + 2U);
+    int32_t  w_s       = (int32_t)ft_spad_get(card, fp + 2U);
     int32_t  sx        = (int32_t)ft_spad_get(card, fp + 3U);
     int32_t  sy        = (int32_t)ft_spad_get(card, fp + 4U);
     int32_t  mx        = (int32_t)ft_spad_get(card, fp + 5U);
     int32_t  my        = (int32_t)ft_spad_get(card, fp + 6U);
     int32_t  dx        = (int32_t)ft_spad_get(card, fp + 7U);
     int32_t  dy        = (int32_t)ft_spad_get(card, fp + 8U);
-    uint32_t h         = ft_spad_get(card, fp + 9U);
+    int32_t  h_s       = (int32_t)ft_spad_get(card, fp + 9U);
     uint32_t d_span    = ft_spad_get(card, fp + 10U);
     uint32_t mask      = ft_spad_get(card, fp + 11U);
-    uint32_t s_w       = ft_spad_get(card, fp + 12U);
-    uint32_t s_h       = ft_spad_get(card, fp + 13U);
+    int32_t  sw_s      = (int32_t)ft_spad_get(card, fp + 12U);
+    int32_t  sh_s      = (int32_t)ft_spad_get(card, fp + 13U);
     uint32_t s_phase_x = ft_spad_get(card, fp + 14U);
     uint32_t s_phase_y = ft_spad_get(card, fp + 15U);
     uint32_t m_span    = ft_spad_get(card, fp + 16U);
     uint32_t s_span    = ft_spad_get(card, fp + 17U);
 
-    if (w == 0U || h == 0U || d_span == 0U || s_span == 0U) {
+    if (w_s == 0 || h_s == 0 || d_span == 0U || s_span == 0U) {
         return;
     }
+    uint32_t w   = (w_s < 0) ? (uint32_t)(-(int64_t)w_s) : (uint32_t)w_s;
+    uint32_t h   = (h_s < 0) ? (uint32_t)(-(int64_t)h_s) : (uint32_t)h_s;
+    uint32_t s_w = (sw_s < 0) ? (uint32_t)(-(int64_t)sw_s) : (uint32_t)sw_s;
+    uint32_t s_h = (sh_s < 0) ? (uint32_t)(-(int64_t)sh_s) : (uint32_t)sh_s;
     if (w > 4096U) {
         w = 4096U;
     }
@@ -738,10 +770,15 @@ static void ft_hle_bitblt(FrameThrowerCard *card, uint32_t fp, bool additive) {
     uint64_t lim     = (pix32 && !ft_is_multiboard(card)) ? (uint64_t)FT_VRAM_PIXELS_1B_FOLDED
                                                           : (uint64_t)FT_VRAM_PIXELS;
     bool    use_mask = (alu_m1 != alu_m0) && (m_span != 0U);
-    bool    tile_src = (s_w > 0U && s_h > 0U && (s_w < w || s_h < h));
+    bool    tile_x   = (s_w > 0U) && (s_w < w || s_phase_x != 0U);
+    bool    tile_y   = (s_h > 0U) && (s_h < h || s_phase_y != 0U);
 
-    bool rev_y = (!tile_src) && (dy > sy);
-    bool rev_x = (!tile_src) && (dy == sy) && (dx > sx);
+    /* Authentic Photon ASQ / TV:BITBLT direction semantics (BITBLT-NO-WRAP-FOLDED @#x6E86..#x6E9C):
+     *   h_s < 0 copies bottom-to-top; h_s > 0 copies top-to-bottom (even when dy > sy,
+     *   which Genera's color:reverse-ramps uses for 1-row downward fill propagation!).
+     *   w_s < 0 copies right-to-left; w_s > 0 copies left-to-right. */
+    bool rev_y = (h_s < 0);
+    bool rev_x = (w_s < 0);
 
     for (uint32_t yi = 0U; yi < h; yi++) {
         uint32_t row = rev_y ? (h - 1U - yi) : yi;
@@ -749,7 +786,7 @@ static void ft_hle_bitblt(FrameThrowerCard *card, uint32_t fp, bool additive) {
         if (dst_y < 0) {
             continue;
         }
-        uint32_t src_row = tile_src ? ((row + s_phase_y) % s_h) : row;
+        uint32_t src_row = tile_y ? ((row + s_phase_y) % s_h) : row;
         int32_t  src_y = sy + (int32_t)src_row;
         if (src_y < 0) {
             continue;
@@ -761,7 +798,7 @@ static void ft_hle_bitblt(FrameThrowerCard *card, uint32_t fp, bool additive) {
             if (dst_x < 0) {
                 continue;
             }
-            uint32_t src_col = tile_src ? ((col + s_phase_x) % s_w) : col;
+            uint32_t src_col = tile_x ? ((col + s_phase_x) % s_w) : col;
             int32_t  src_x = sx + (int32_t)src_col;
             if (src_x < 0) {
                 continue;
@@ -941,8 +978,8 @@ static void ft_hle_bitblt_char(FrameThrowerCard *card, uint32_t fp,
 static void ft_hle_bitblt_stipple(FrameThrowerCard *card, uint32_t fp, bool additive) {
     uint32_t s_loc        = ft_spad_get(card, fp + 1U);
     uint32_t d_loc        = ft_spad_get(card, fp + 2U);
-    uint32_t w            = ft_spad_get(card, fp + 3U);
-    uint32_t h            = ft_spad_get(card, fp + 4U);
+    int32_t  w_s          = (int32_t)ft_spad_get(card, fp + 3U);
+    int32_t  h_s          = (int32_t)ft_spad_get(card, fp + 4U);
     uint32_t color_a      = ft_spad_get(card, fp + 5U);
     uint32_t alu_word     = ft_spad_get(card, fp + 6U);
     uint32_t stipple_mode = ft_spad_get(card, fp + 7U); /* 13=EXPAND, 14=MASK, 15=INVERSE */
@@ -955,9 +992,11 @@ static void ft_hle_bitblt_stipple(FrameThrowerCard *card, uint32_t fp, bool addi
     uint32_t d_span       = ft_spad_get(card, fp + 14U);
     uint32_t mask         = ft_spad_get(card, fp + 15U);
 
-    if (w == 0U || h == 0U || d_span == 0U || s_span == 0U) {
+    if (w_s <= 0 || h_s <= 0 || d_span == 0U || s_span == 0U) {
         return;
     }
+    uint32_t w = (uint32_t)w_s;
+    uint32_t h = (uint32_t)h_s;
     if (w > 4096U) {
         w = 4096U;
     }
@@ -1085,14 +1124,14 @@ static void ft_hle_circle_span(FrameThrowerCard *card, int32_t x0, int32_t x1,
                                int32_t y, int32_t cl, int32_t ct, int32_t cr, int32_t cb,
                                uint32_t span, uint32_t color, uint8_t alu4, uint32_t mask,
                                bool pix32, bool additive) {
-    if (y < ct || y > cb || y < 0) {
+    if (y < ct || y >= cb || y < 0) {
         return;
     }
     if (x0 < cl) {
         x0 = cl;
     }
-    if (x1 > cr) {
-        x1 = cr;
+    if (x1 >= cr) {
+        x1 = cr - 1;
     }
     if (x0 < 0) {
         x0 = 0;
@@ -1106,7 +1145,7 @@ static void ft_hle_circle_pt(FrameThrowerCard *card, int32_t x, int32_t y,
                              int32_t cl, int32_t ct, int32_t cr, int32_t cb,
                              uint32_t span, uint32_t color, uint8_t alu4, uint32_t mask,
                              bool pix32, bool additive) {
-    if (x < cl || x > cr || y < ct || y > cb) {
+    if (x < cl || x >= cr || y < ct || y >= cb) {
         return;
     }
     ft_hle_plot_xy(card, x, y, span, color, alu4, mask, pix32, additive);
@@ -1127,17 +1166,11 @@ static void ft_hle_draw_circle(FrameThrowerCard *card, uint32_t fp, bool filled,
     int32_t  cr       = (int32_t)ft_spad_get(card, fp + 10U);
     int32_t  cb       = (int32_t)ft_spad_get(card, fp + 11U);
 
-    if (span == 0U || radius < 0) {
+    if (span == 0U || radius < 0 || cr <= cl || cb <= ct) {
         return;
     }
     if (radius > 4096) {
         radius = 4096;
-    }
-    if (cr < cl || cb < ct) {
-        cl = 0;
-        ct = 0;
-        cr = 4095;
-        cb = 4095;
     }
 
     uint8_t alu4  = (uint8_t)(alu_word & 0xFU);
@@ -1147,7 +1180,7 @@ static void ft_hle_draw_circle(FrameThrowerCard *card, uint32_t fp, bool filled,
         int64_t r2 = (int64_t)radius * (int64_t)radius;
         for (int32_t dy = -radius; dy <= radius; dy++) {
             int32_t y = cy + dy;
-            if (y < ct || y > cb || y < 0) {
+            if (y < ct || y >= cb || y < 0) {
                 continue;
             }
             int64_t rem = r2 - (int64_t)dy * (int64_t)dy;
