@@ -2,7 +2,7 @@
   description = "Symbolics Ivory / XL1200 hardware emulator and reverse-engineering toolkit";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
@@ -19,12 +19,11 @@
           fileset = ./emu;
         };
 
-        mingwPkgs = pkgs.pkgsCross.mingwW64;
+        mingwPkgs = pkgs.pkgsCross.mingw-msvcrt-x86_64;
 
-        # nixpkgs-unstable cross-compilation fixes for MinGW-w64 glib, libslirp & sdl3
+        # nixos-26.11 cross-compilation fixes for MinGW-w64 glib, libslirp & sdl3
         glibWin = (mingwPkgs.glib.override {
           python3 = pkgs.python3;
-          python3Packages = pkgs.python3Packages;
           libsysprof-capture = null;
           withIntrospection = false;
         }).overrideAttrs (old: {
