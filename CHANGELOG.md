@@ -11,7 +11,7 @@ All notable changes to the Symbolics XL1200 / Ivory hardware emulator are docume
   - **Zero-Copy `HOST:` DMA Filesystem (`--pv-host-dir`)**: Path-jailed host directory bridge (`open`/`read`/`write`/`stat`/`readdir`/`unlink`/`rename`/`mkdir`) over `IVPV` DMA descriptors.
   - **Host Clipboard & Atomic UTC Wall Clock**: SDL3 clipboard exchange and monotonic/UTC wall-clock registers, plus `VME0` snapshot persistence and `test_vme_ivpv` (`6/6`).
 - **Decoupled `IVFB` Linear Color Card (`emu/src/vme_ivfb.c`)**: Dedicated multi-head VME A32 `0x14000000` linear framebuffer (`--vme-ivfb`, `--ivfb-heads 1..4`) supporting 8-bpp CLUT and 32-bpp truecolor modes, 32×32 ARGB32 hardware cursor, and multi-head SDL3 windows.
-- **MIT `XL1200-EMU` Genera 8.3 System (`lisp/xl1200-emu/`, 10 files, 122 exports)**: Wired 29-bit-fixnum IRQ4 ISR, `:fg 32` screen-switch daemon, `PV-VME-TRANSPORT-AGENT`, `HOST:` `fs:file-access-path` host filesystem driver, `IVFB` screen driver, and Command Processor commands; packaged via `scripts/build-xl1200-patch-tape.sh`.
+- **MIT `XL1200-EMU` Genera 8.3 System (`lisp/xl1200-emu/`, 10 files, 124 exports)**: Wired 29-bit-fixnum IRQ4 ISR, `:fg 32` screen-switch daemon, `PV-VME-TRANSPORT-AGENT`, `HOST:` `fs:file-access-path` host filesystem driver, `IVFB` screen driver, and Command Processor commands; packaged via `scripts/build-xl1200-patch-tape.sh`.
 
 ### Symbolics FrameThrower Color Graphics (Milestones 4a–4c & `--color-primary`)
 - **Photon Rev 2 VMEbus Board (`emu/src/vme_framethrower.c`, `emu/include/ivory_framethrower.h`)**: Implemented Milestones 4a–4c on Core ABI v5:
@@ -26,7 +26,11 @@ All notable changes to the Symbolics XL1200 / Ivory hardware emulator are docume
 ### FrameThrower Hardware BOM Verification, Weitek XL Datasheets & 56-Bit ASQ Disassembler
 - **Photon `PCBA 170857` Silicon Verification (`docs/hardware-reference/07-vme-color-graphics.md`)**: Cross-checked high-resolution board photography confirming the FrameThrower ASQ processor is a **Weitek XL-8136** Program Sequencing Unit + **Weitek XL-8137** 32-bit Integer Processing Unit (+ optional **XL-3132** FPU) driving 1× `PHOTON ASQ` ASIC, 8× `L1A3686 PHOTON DP`, 2× `L1A3707 PHOTON VDP`, 4× `Bt462KG135` RAMDACs, and `Bt438KC` clock generator.
 - **3 New Pinned Component Datasheets (`scripts/assets.tsv`, `site/data/datasheets_meta.toml`)**: Archived Bitsavers Weitek XL-8000 / XL-8136 / XL-8137 / XL-3132 manuals (bringing the archive to **20** verified component datasheets).
-- **100% 56-Bit ASQ Microcode Disassembler (`tools/ivasm/src/arch/framethrower/xl8000.lisp`, `ivasm disasm-asq`)**: Decodes the full 56-bit FrameThrower ASQ word (32-bit Weitek XL-8136/XL-8137 Bank 0 + 24-bit Photon Bank 1) with verified `brc`/`endloop` condition polarity (`c=0` false, `c=1` true). Disassembles **153,198 / 153,198** words (`0` unknown) across all 344 records of `microload-74.ibin` (including 248 diagnostic tests) and **418 / 418** words of `i328-framethrower.sync.~1~` (`28/28` SBCL unit tests).
+- **100% 56-Bit ASQ Microcode Disassembler (`tools/ivasm/src/arch/framethrower/xl8000.lisp`, `ivasm disasm-asq`)**: Decodes the full 56-bit FrameThrower ASQ word (32-bit Weitek XL-8136/XL-8137 Bank 0 + 24-bit Photon Bank 1) with verified `brc`/`endloop` condition polarity (`c=0` false, `c=1` true). Disassembles **153,198 / 153,198** words (`0` unknown) across all 344 records of `microload-74.ibin` (including 248 diagnostic tests) and **418 / 418** words of `i328-framethrower.sync.~1~` (`28/28` SBCL unit tests, `34/34` CLI tests, `304/304` C↔CL golden checks).
+
+### Packaging, Nix Cross-Compilation & Firmware Outputs
+- **Nix `nixos-26.11` & Windows Cross-Build (`flake.nix`, `0.9.0`)**: Updated `nixpkgs` to `nixos-26.11` and switched Windows cross-compilation to `pkgsCross.mingw-msvcrt-x86_64`, bumping all four flake packages (`default`, `windows`, `linux-bundle`, `site`) to `0.9.0` with all **21/21** unit test suites passing natively on Linux and under Wine.
+- **Clean-Room Boot PROM v1.1 (`prom/`)**: Current build outputs verified at `custom-rom.dump` (`9,860 B`, `1,962` words, `#xF8007162..#xF800790C`), split `115988-custom.bin`/`115989-custom.bin` (`65,536 B` each), and `custom-diag.flod` (`509 B`, `76` words).
 
 ## [v0.2] — 2026-12-05
 

@@ -7,7 +7,10 @@
 > - **Waves 2–3 (`[DONE]`)**: Uncaptured multi-head host mouse with VME ROAK IRQ4, bidirectional VMA-page RPC + **External RPC Sidecar Proxy** (`--pv-rpc-socket` / `:pv-rpc-socket`), path-jailed zero-copy `HOST:` DMA filesystem (`--pv-host-dir` / `:pv-host-dir`), host clipboard/wall-clock time, `debug_ctl` commands (`pv-status`, `rpc-ping`, `rpc-eval`), and Genera `XL1200-EMU` drivers (`lisp/xl1200-emu/`).
 > - **Decoupled Card `IVFB` (`[DONE]`)**: Optional separate VME Linear Color Framebuffer card (`emu/src/vme_ivfb.c`, `0x1400_0000..0x1600_FFFF`, `screen_id = 1..4`, 8-bpp CLUT / 32-bpp BGRX + ARGB32 hardware cursor, `--vme-ivfb` / `:vme-ivfb`, multi-head SDL3 windows).
 
-**Scope:** C11 `ivory-xl1200` (`emu/`) + Genera 8.3 SCT System (`emulator-pv`)
+**Scope:** C11 `ivory-xl1200` (`emu/`) + Genera 8.3 SCT System (`XL1200-EMU` under [`lisp/xl1200-emu/`](../lisp/xl1200-emu/); originally drafted as `emulator-pv` / `genera-pv/` in the design sections below)
+
+> [!NOTE]
+> **Implementation Notes (v0.9)**: In the shipped Core ABI v5 implementation, both `IVPV` (`emu/src/vme_ivpv.c`) and `IVFB` (`emu/src/vme_ivfb.c`) attach as heap-allocated `VmeDeviceOps` cards on `MerlinBoard::vme` rather than embedding `IvoryPvBoard` inline in `MerlinBoard`. Shipped CLI flags are `--vme-ivpv`, `--vme-ivfb[:1..4]`, `--pv-host-dir <dir>` (alias `--host-fs-root`), and `--pv-rpc-socket <spec>` (alias `--pv-rpc-listen`).
 
 ---
 
@@ -18,7 +21,7 @@ This plan specifies a synthetic **Merlin-II VMEbus A32/D32 Paravirtual Board (`"
 Instead of spoofing a UX1200/MacIvory embedded machine via `sys:*emb-communication-area*`—which would flip `(system-case (Embedded ...))` across Genera and break standalone Merlin-II SCSI, console, and Ethernet assumptions—the machine remains a **100% authentic standalone XL1200** with an optional expansion card plugged into a free VME slot:
 
 1. **Deterministic Guest Idle Yield (`PV_REG_IDLE_YIELD`)**: Immediate zero-overhead exit from `ivory_cpu_run()` (`L_outer_reload` in `cpu.c`) into `pthread_cond_timedwait(&rt->wake_cv)` bounded by `merlin_us_until_next_timer_irq()`, dropping host idle CPU usage to ~0% with sub-millisecond input/network wake latency.
-2. **Multi-Head Seamless Uncaptured Host Mouse (`PV_REG_MOUSE_XY` / `PV_REG_MOUSE_BTN`)**: Zero-capture host cursor tracking across the onboard 1-bpp monochrome console (`screen_id = 0`) and up to 15 future VME color framebuffers (`screen_id = 1..15`) across multiple SDL3 windows, using a two-half Genera driver (wired interrupt fast path + `:fg 32` screen-switch daemon).
+2. **Multi-Head Uncaptured Host Mouse (`PV_REG_MOUSE_XY` / `PV_REG_MOUSE_BTN`)**: Zero-capture host cursor tracking across the onboard 1-bpp monochrome console (`screen_id = 0`) and up to 15 future VME color framebuffers (`screen_id = 1..15`) across multiple SDL3 windows, using a two-half Genera driver (wired interrupt fast path + `:fg 32` screen-switch daemon).
 3. **Bidirectional Solstice/UX-Style RPC Channel (`PV-VME-TRANSPORT-AGENT`) + Unified `HOST:` Filesystem**: Reuses Genera 8.3's built-in `RPC:STD-TRANSPORT-AGENT`, `RPC::LITTLE-ENDER-DATA` (zero byte-swapping between Ivory and x86-64/ARM64), and `Syntax: Lisp+C` stub generator (`DEFINE-REMOTE-MODULE`). Provides zero-copy DMA `HOST:` file access (`fs:file-access-path`), host clipboard/time integration, and typed Host $\to$ Guest RPC control.
 4. **Multi-Head Linear VME Color Framebuffer Architecture (`screen_id = 1..4`)**: Flat VME A32 linear VRAM apertures (`8-bpp` pseudocolor CLUT and `32-bpp` truecolor) + hardware cursor sprite registers, enabling up to 4 simultaneous color heads alongside the onboard monochrome console.
 
@@ -27,11 +30,11 @@ Instead of spoofing a UX1200/MacIvory embedded machine via `sys:*emb-communicati
 1. **`libivory_core.so` Purity & Hot-Reload ABI ([Makefile](../emu/Makefile), [ivory_emu.h](../emu/include/ivory_emu.h))**:
    - Files in `CORE_SRCS` (`mem.c`, `merlin.c`, `cpu.c`, `core_api.c`, etc.) MUST remain pure ISO C11 with **zero OS/POSIX/pthreads/SDL3/socket/filesystem headers** and **zero mutable `.data` or `.bss` globals** (verified via `readelf -WS build/libivory_core.so`).
    - All host OS operations (condvar sleep, SDL3 window coordinate mapping, host POSIX `open`/`pread`/`pwrite`/`readdir`, RPC worker threads) MUST live in `SHELL_SRCS` (`main.c`, `sdl_console.c`, `debug_ctl.c`, and new `pv_rpc_host.c`), communicating with `libivory_core.so` strictly through `MerlinBoard` state fields and host callback pointers (same pattern as `eth_82586_set_callbacks` and `console_hw_set_serial_callbacks`).
-2. **Exact Page-Aligned Core Struct Sizes ([ivory_emu.h:601-925](../emu/include/ivory_emu.h#L601-L925))**:
-   - `sizeof(MerlinBoard) == 278528U` (`_reserved[1054]` = 8,432 bytes available).
-   - `sizeof(IvoryMem) == 32768U` (`_reserved[937]` available).
-   - `sizeof(IvoryCpu) == 4096U` (`_clk_pad[7]` + `_reserved[248]` available).
-   - Carve `IvoryPvBoard pv` directly out of `MerlinBoard::_reserved` and keep all three `_Static_assert` checks exact!
+2. **Exact Page-Aligned Core Struct Sizes ([ivory_emu.h](../emu/include/ivory_emu.h), Core ABI v5)**:
+   - `sizeof(MerlinBoard) == 278528U` (`_reserved[1047]` = 8,376 bytes remaining; `VmeBus *vme` + `pv_idle_yield_us`/`_vme_pad` occupy 2 slots, with `IvpvCard` and `IvfbCard` heap-allocated on `VmeBus`).
+   - `sizeof(IvoryMem) == 32768U` (`_reserved[936]` = 7,488 bytes remaining).
+   - `sizeof(IvoryCpu) == 4096U` (`_reserved[248]` = 1,984 bytes remaining).
+   - Keep all three `_Static_assert` checks exact across LP64 and LLP64.
 3. **29-Bit Positive Fixnum Register Rule**:
    - On Ivory, 32-bit integers with bit 31 (or bit 30 negative sign) allocate heap `DTP-BIGNUM`s if touched with Lisp arithmetic, which is illegal inside `si:defwiredfun`. All `IVPV` magic constants, status words, and packed coordinate fields read by wired Lisp MUST fit in unsigned 29-bit positive fixnums (`0 .. #x1FFFFFFF`).
 4. **Anti-Cheating & Ground-Truth Verification ([AGENTS.md § 6](../AGENTS.md))**:
@@ -57,7 +60,8 @@ We assign `IVPV` to **VME A32 base `#x10000000`** (with optional linear color VR
 | Color Head 0 VRAM | `0x1400_0000 .. 0x147F_FFFF` | `0xC500_0000 .. 0xC51F_FFFF` (2 MW = 8 MiB) | Future Linear Color Framebuffer Head 1 (`screen_id = 1`) |
 | Color Head 1 VRAM | `0x1480_0000 .. 0x14FF_FFFF` | `0xC520_0000 .. 0xC53F_FFFF` (2 MW = 8 MiB) | Future Linear Color Framebuffer Head 2 (`screen_id = 2`) |
 | Color Head 2 VRAM | `0x1500_0000 .. 0x157F_FFFF` | `0xC540_0000 .. 0xC55F_FFFF` (2 MW = 8 MiB) | Future Linear Color Framebuffer Head 3 (`screen_id = 3`) |
-| Color Head 3 VRAM | `0x1580_0000 .. 0x15FF_FFFF` | `0xC560_0000 .. 0xC57F_FFFF` (2 MW = 8 MiB) | Future Linear Color Framebuffer Head 4 (`screen_id = 4`) |
+| Color Head 3 VRAM | `0x1580_0000 .. 0x15FF_FFFF` | `0xC560_0000 .. 0xC57F_FFFF` (2 MW = 8 MiB) | Decoupled `IVFB` Color Head 4 (`screen_id = 4`) |
+| `IVFB` Control & Cursor SRAM | `0x1600_0000 .. 0x1600_FFFF` | `0xC580_0000 .. 0xC580_3FFF` (16 KW = 64 KiB) | Decoupled `IVFB` control registers, CLUTs & 32×32 ARGB32 cursor SRAM |
 
 > **Routing Note:** [mem.c:119-134](../emu/src/mem.c#L119-L134) (`is_merlin_mmio_pma`) already routes all `pma >= 0x60000000U` to `merlin_io_read` / `merlin_io_write`! No change to `is_merlin_mmio_pma` is needed for `0xC4000000` MMIO registers. (When Wave 4 adds Color VRAM, `0xC5000000..0xC57FFFFF` can fast-path directly in `mem.c` like monochrome VRAM at `0x48000000`.)
 
@@ -116,7 +120,9 @@ All values read by wired Lisp fit in unsigned 29-bit positive fixnums (`<= 0x1FF
 
 ### 3.1 Core C11 Data Structures ([ivory_hw.h](../emu/include/ivory_hw.h), [ivory_emu.h](../emu/include/ivory_emu.h))
 
-Add constants in `emu/include/ivory_hw.h` and `IvoryPvBoard` inside `MerlinBoard` in `emu/include/ivory_emu.h` by reducing `MerlinBoard::_reserved[1054]` by the exact multiple of `uint64_t` words (`sizeof(IvoryPvBoard) / 8`):
+*(Historical draft note: the shipped Core ABI v5 implementation in `emu/include/ivory_pv_host.h` and `emu/src/vme_ivpv.c` heap-allocates `IvpvCard` behind `MerlinBoard::vme` and keeps only the inline `pv_idle_yield_us` hot-loop hint on `MerlinBoard`, leaving `MerlinBoard::_reserved[1047]` available.)*
+
+Add constants in `emu/include/ivory_hw.h` and `IvoryPvBoard` (originally drafted inline inside `MerlinBoard` in `emu/include/ivory_emu.h`):
 
 ```c
 #define IVORY_PV_MMIO_BASE_PMA       UINT32_C(0xC4000000)
@@ -166,7 +172,7 @@ typedef struct IvoryPvBoard {
     void               *host_ctx;
     uint32_t            _pad;
 } IvoryPvBoard;
-/* Ensure sizeof(IvoryPvBoard) % 8 == 0 and subtract sizeof(IvoryPvBoard)/8 from MerlinBoard::_reserved[1054] */
+/* Historical inline draft; shipped code heap-allocates IvpvCard via MerlinBoard::vme (leaving _reserved[1047]) */
 ```
 
 Export thin core helpers in `IvoryCoreApi` ([ivory_core_api.h](../emu/include/ivory_core_api.h) & [core_api.c](../emu/src/core_api.c))—bumping `IVORY_CORE_ABI_VERSION`:
@@ -278,7 +284,7 @@ All words are standard 40-bit Ivory `DTP-FIXNUM`s in wired RAM (host accesses `m
 
 #### 3.4b External RPC Bridge / Sidecar Proxy (Beyond the Emulator)
 To allow external host programs (Python/Common Lisp/Rust/C tooling, IDE plugins, custom UIs, external service daemons, or AI assistants) to interact directly with Genera over the low-latency `IVPV` RPC bus **without modifying `ivory-xl1200` C code**:
-- **Local IPC Transport (`--pv-rpc-listen <addr>` / `:pv-rpc-listen`)**: Reuses [`emu/include/emu_ipc.h`](../emu/include/emu_ipc.h) to expose a framed binary/JSON-RPC proxy over `AF_UNIX` (Linux/Unix), Win32 Named Pipe (`\\.\pipe\ivory-pv-rpc-<pid>`), or opt-in localhost TCP (`127.0.0.1:<port>`).
+- **Local IPC Transport (`--pv-rpc-socket <addr>` / `:pv-rpc-socket`, alias `--pv-rpc-listen`)**: Reuses [`emu/include/emu_ipc.h`](../emu/include/emu_ipc.h) to expose a framed binary RPC proxy over `AF_UNIX` (Linux/Unix), Win32 Named Pipe (`\\.\pipe\ivory-pv-rpc-<pid>`), or opt-in localhost TCP (`127.0.0.1:<port>`).
 - **Two-Way Extensibility**:
   1. **External Guest $\to$ Host Modules**: An attached external process sends `REGISTER_MODULE(module_id, name)` (for custom module IDs outside built-in `#x50560001`/`#x50560002`, e.g., `#x50561000..#x5056FFFF`). When Genera invokes a procedure on that module ID, `pv_rpc_host.c` forwards the little-endian RPC call packet to the registered sidecar client and relays its reply back into `h2g_reply_queue` + `PV_IRQ_RPC_RX`.
   2. **External Host $\to$ Guest Calls**: Attached clients can invoke `PV-GUEST-CONTROL` (or any guest-registered RPC server module) asynchronously through `h2g_call_queue` and receive typed replies without going through text-only `debug_ctl` line parsing.
@@ -286,13 +292,13 @@ To allow external host programs (Python/Common Lisp/Rust/C tooling, IDE plugins,
 
 ---
 
-### 3.5 Separate Optional VME Linear Color Card (`IVFB`, `screen_id = 1..4` — Lower Priority)
+### 3.5 Separate Optional VME Linear Color Card (`IVFB`, `screen_id = 1..4` — `[DONE]`)
 
-> **Decoupled Card Design**: Linear color heads are modeled as a **separate optional VME card (`VME_CARD_IVFB`)** registered at VME A32 `0x1400_0000..0x15FF_FFFF` (`PMA 0xC500_0000..0xC57F_FFFF`) on the shared [`docs/vme-bus-plan.md`](vme-bus-plan.md) bus rather than required inside `IVPV`. This keeps `IVPV` minimal and lower-risk while allowing `IVFB` to be added independently later if desired.
+> **Decoupled Card Design (Implemented in `emu/src/vme_ivfb.c`)**: Linear color heads are implemented as a **separate optional VME card (`VME_CARD_IVFB`)** registered at VME A32 `0x1400_0000..0x1600_FFFF` (`PMA 0xC500_0000..0xC580_3FFF`, 32 MiB VRAM + 64 KiB control/cursor SRAM) on the shared [`docs/vme-bus-plan.md`](vme-bus-plan.md) bus and enabled via `--vme-ivfb[:1..4]` / `:vme-ivfb`. This keeps `IVPV` minimal while supporting 1–4 independent color heads alongside the B&W console.
 
 #### Capacity Analysis on Physical XL1200 Architecture
 - Physical XL1200 has a **7-slot VME chassis** (Slot 1 = Merlin-II Ivory CPU, Slot 2 = Merlin I/O, leaving **5 free VME slots**—1 for `IVPV` + up to **4 simultaneous Color Framebuffer Heads**).
-- Genera's window system (`tv:all-the-screens` in `genera-original/sys.sct/window/screen.lisp`, `tv:define-screen` in `genera-original/sys.sct/window/screen-init.lisp`) natively manages **1 onboard B&W console (`screen_id = 0`) + `1..4` simultaneous color screens (`screen_id = 1..4`)** concurrently, each with independent window hierarchies, color maps, and Lisp Listeners, with seamless host cursor traversal across all SDL3 windows via `PV_REG_MOUSE_XY<27:24>`!
+- Genera's window system (`tv:all-the-screens` in `genera-original/sys.sct/window/screen.lisp`, `tv:define-screen` in `genera-original/sys.sct/window/screen-init.lisp`) natively manages **1 onboard B&W console (`screen_id = 0`) + `1..4` simultaneous color screens (`screen_id = 1..4`)** concurrently, each with independent window hierarchies, color maps, and Lisp Listeners, with direct host cursor traversal across all SDL3 windows via `PV_REG_MOUSE_XY<27:24>`!
 
 #### Hardware & Guest Driver Design (Wave 4)
 - **VRAM Backing**: Allocate on-demand per enabled head (`--color-heads N`, default `0`, up to `4`) at `PMA 0xC5000000 + (head - 1) * 0x00200000` (2 MW = 8 MiB per head, enough for `1152x900` or `1280x1024` at both `8-bpp` pseudocolor and `32-bpp` BGRX8888, with dirty-page bitmap tracking identical to `vram_dirty_bitmap`).
@@ -352,7 +358,7 @@ Organize the Genera source files cleanly in a new repo directory `genera-pv/`:
      ```
      Command: Save World :Bootable Yes :Incremental Yes
      ```
-     saving e.g. `genera_8_3_pv.ilod` to FEPFS alongside `genera_8_3.ilod` and updating `hello.boot` (or FEP `Boot` script). On every future cold/warm boot, `pv-probe-and-enable` activates idle yield, seamless mouse, `HOST:`, and RPC automatically within milliseconds of reaching Lisp!
+     saving e.g. `genera_8_3_pv.ilod` to FEPFS alongside `genera_8_3.ilod` and updating `hello.boot` (or FEP `Boot` script). On every future cold/warm boot, `pv-probe-and-enable` activates idle yield, uncaptured mouse, `HOST:`, and RPC automatically within milliseconds of reaching Lisp!
 
 ---
 

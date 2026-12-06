@@ -9,7 +9,7 @@
 
 ## 1. Executive Summary & Goals
 
-Currently, [`emu/src/merlin.c`](../emu/src/merlin.c) backs VIC068 and VMEbus control registers (`0x88000000..0x880002FF`) with a passive `uint32_t vic068[0x100]` array and routes no VMEbus transactions. Every expansion card on the XL1200 — whether authentic hardware (Univision UDC-3400, Symbolics FrameThrower) or paravirtual (`IVPV` idle/mouse/RPC, optional separate `IVFB` linear color card) — relies on the **exact same** Merlin-II VMEbus master/interrupt plumbing.
+Prior to this implementation, [`emu/src/merlin.c`](../emu/src/merlin.c) backed VIC068 and VMEbus control registers (`0x88000000..0x880002FF`) with a passive `uint32_t vic068[0x100]` array and routed no VMEbus transactions. Every expansion card on the XL1200 — whether authentic hardware (Univision UDC-3400, Symbolics FrameThrower) or paravirtual (`IVPV` idle/mouse/RPC, optional separate `IVFB` linear color card) — relies on the **exact same** Merlin-II VMEbus master/interrupt plumbing.
 
 Extracting the VMEbus bridge into its own module (`emu/src/vme_bus.c`) and plan delivers:
 1. **One canonical `VmeDeviceOps` device registry** supporting up to `VME_MAX_DEVICES = 8` plugged cards simultaneously with non-overlapping A32/A24 byte-address apertures.
@@ -27,8 +27,8 @@ flowchart LR
         VME["vme_bus.c<br/>VmeBus Registry (up to 8 cards)<br/>Shuffle Engine, BERR, IRQ1..7, IACK"]
         C_PV["vme_ivpv.c<br/>IVPV (0x1000_0000)"]
         C_UNI["vme_univision.c<br/>UDC-3400 (0x9000_0000)"]
-        C_FT["vme_framethrower.c<br/>FrameThrower (probed)"]
-        C_FB["vme_ivfb.c (Optional)<br/>Linear Color (0x1400_0000)"]
+        C_FT["vme_framethrower.c<br/>FrameThrower (0x2000_0000 / 0x0000_0000)"]
+        C_FB["vme_ivfb.c<br/>Linear Color (0x1400_0000)"]
     end
 
     MEM -->|"Direct A32/A24 + Shuffle"| VME
@@ -50,7 +50,7 @@ All changes must preserve [`emu/AGENTS.md`](../emu/AGENTS.md) and [`.agents/rule
   - `sizeof(IvoryMem) == 32768U`
   - `sizeof(MerlinBoard) == 278528U`
 - **`MerlinBoard` slot carving** ([`emu/include/ivory_emu.h`](../emu/include/ivory_emu.h)):
-  - Carve **2 `uint64_t` slots** from `MerlinBoard::_reserved[1054]` → `_reserved[1052]`:
+  - Carved **2 `uint64_t` slots** from `MerlinBoard::_reserved` (with `io0_polled_latch` using 1 slot and `Xl1200AudioCallback` using 4 slots, leaving **`_reserved[1047]`** = `8,376 B` in v0.9):
     1. `struct VmeBus *vme;` (opaque heap-allocated bus container owned by `merlin_init`/`merlin_destroy`; `NULL` when no VME cards are attached or in minimal unit tests).
     2. `uint32_t pv_idle_yield_us; uint32_t _vme_pad;` (inline hot-path flag checked at `L_outer_reload` in `cpu.c` with zero extra pointer dereference when `IVPV` idle yield is active).
 - **Zero writable `.data`/`.bss`** in `emu/build/obj/core/*.o` (verified via `readelf -WS`).
@@ -143,10 +143,10 @@ typedef struct VmeDeviceOps {
 
 | VME A32 Base | Size | Card | Default IRQ / Vector | Reference Plan |
 | :--- | :--- | :--- | :--- | :--- |
-| `0x1000_0000` | `1 KiB` | `IVPV` (Idle / Mouse / RPC) | IRQ 4 / `0x60` | [`docs/genera-pv.md`](genera-pv.md) |
-| `0x1400_0000` | `32 MiB` | `IVFB` (Optional Separate Linear Color Card) | — | [`docs/genera-pv.md`](genera-pv.md) (Low Priority) |
-| `0x9000_0000` | `16 MiB` | Univision UDC-3400 | VBLANK IRQ (configurable) | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
-| Probed (`probe.ibin`) | Board-defined | Symbolics FrameThrower (Photon + AVP) | VSYNC IRQ | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
+| `0x1000_0000` | `1 KiB` (`0x0000_0400`) | `IVPV` (Idle / Mouse / RPC / Clipboard / Time) | IRQ 4 / `0x60` | [`docs/genera-pv.md`](genera-pv.md) |
+| `0x1400_0000` | `32 MiB + 64 KiB` (`0x0201_0000`) | `IVFB` (Decoupled Linear Color Card, Heads 1–4) | — | [`docs/genera-pv.md`](genera-pv.md) |
+| `0x9000_0000` | `16 MiB` (`0x0100_0000`) | Univision UDC-3400 | IRQ 4 / configurable (default `0x90`) | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
+| `0x2000_0000` (dual-head) or `0x0000_0000` (`--color-primary` CCU) | `512 MiB` (`0x2000_0000`, 8 × 64 MiB mode segments) | Symbolics FrameThrower (Photon + AVP) | IRQ 4 / `0x91` | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
 
 ---
 
@@ -155,7 +155,7 @@ typedef struct VmeDeviceOps {
 | Phase | Deliverables | Verification & Gate Criteria |
 | :--- | :--- | :--- |
 | **Phase 1: Core Bus & Shuffle Engine** | New `emu/src/vme_bus.c` + declarations in `ivory_hw.h` / `ivory_emu.h`; carve `VmeBus *vme` + `pv_idle_yield_us` from `MerlinBoard::_reserved`; route polled (`0x88000000..0x880002FF`, shuffled `0x98/0xA8/0xB8_000080`), Slave Buffer BERR (`0x80000000`), and direct VME (`0xC0000000+`) in `merlin.c` and `mem.c`. | New `emu/tests/test_vme_bus.c`: tests all 4 shuffle modes (`:none`/`:byte`/`:nibble`/`:bit`) on both direct and shuffled polled-data PMAs, big-endian lane placement (`lane 0 = D31:24`) for 1/2/3/4-byte polled reads/writes, `VME_BERR` (`0x20` in `#x6F`) at `0x8800022E` on unmapped probes, non-aliasing of `0x88000000` vs `0x88000200`, overlap rejection, active-low VIC ICR bit 7 + `val == 8` highest-priority IACK vector readback, `#x5F` rejection. |
-| **Phase 2: Core ABI v5 & Snapshot/Reload Hooks** | Bump `IVORY_CORE_ABI_VERSION` to `5U` in `ivory_core_api.h` + `core_loader.c`; add `vme_bus_rebind_ops()` reload hook + optional tagged `SNAP_CHUNK_VME` extensibility in `snapshot.c`; add `vme-list` command to `debug_ctl.c`. | `make -C emu clean all test test-e2e` (Linux) + `TARGET_OS=windows all dist-win test-win` (Wine); `readelf -WS emu/build/obj/core/*.o` confirms `0` `.data`/`.bss`; `test_snapshot_reload` verifies hot-reload parity with an attached dummy VME card. |
+| **Phase 2: Core ABI v5 & Snapshot/Reload Hooks** | Bump `IVORY_CORE_ABI_VERSION` to `5U` in `ivory_core_api.h` + `core_loader.c`; add `vme_bus_rebind_ops()` reload hook + optional tagged `VME0` (`SNAP_CHUNK_VME_MAGIC`) extensibility in `snapshot.c`; add `vme-list` command to `debug_ctl.c`. | `make -C emu clean all test test-e2e` (Linux) + `TARGET_OS=windows all dist-win test-win` (Wine); `readelf -WS emu/build/obj/core/*.o` confirms `0` `.data`/`.bss`; `test_snapshot_reload` verifies hot-reload parity with an attached dummy VME card. |
 
 ---
 
@@ -163,10 +163,10 @@ typedef struct VmeDeviceOps {
 
 | File | Action | Purpose |
 | :--- | :---: | :--- |
-| `emu/include/ivory_hw.h` | Edit | Merlin-II VME polled/direct/VIC068 register offsets & shuffle constants |
-| `emu/include/ivory_emu.h` | Edit | `VmeBus *vme` + `pv_idle_yield_us` in `MerlinBoard::_reserved`, `VmeDeviceOps`, `VmeDisplayInfo` |
-| `emu/include/ivory_core_api.h` | Edit | Bump `IVORY_CORE_ABI_VERSION` to `5U`, expose VME attach/query/scanout table entries |
-| `emu/src/vme_bus.c` | New | Shared VMEbus registry, polled/direct routing, 4 shuffle modes, BERR, IRQ/IACK |
-| `emu/src/merlin.c`, `mem.c`, `core_api.c`, `core_loader.c` | Edit | Wire VMEbus into Merlin-II MMIO, `PMA >= 0xC0000000`, ABI v5 validation |
-| `emu/src/debug_ctl.c`, `snapshot.c` | Edit | `vme-list` inspection command and extensible `SNAP_CHUNK_VME` hook |
-| `emu/tests/test_vme_bus.c`, `emu/Makefile` | New / Edit | Dedicated VMEbus unit test suite |
+| `emu/include/ivory_hw.h` | Done | Merlin-II VME polled/direct/VIC068 register offsets & shuffle constants |
+| `emu/include/ivory_emu.h` | Done | `VmeBus *vme` + `pv_idle_yield_us` in `MerlinBoard::_reserved`, `VmeDeviceOps`, `VmeDisplayInfo` |
+| `emu/include/ivory_core_api.h` | Done | Bump `IVORY_CORE_ABI_VERSION` to `5U`, expose VME attach/query/scanout table entries |
+| `emu/src/vme_bus.c` | Done | Shared VMEbus registry, polled/direct routing, 4 shuffle modes, BERR, IRQ/IACK |
+| `emu/src/merlin.c`, `mem.c`, `core_api.c`, `core_loader.c` | Done | Wire VMEbus into Merlin-II MMIO, `PMA >= 0xC0000000`, ABI v5 validation |
+| `emu/src/debug_ctl.c`, `snapshot.c` | Done | `vme-list` inspection command and extensible `VME0` (`SNAP_CHUNK_VME_MAGIC`) hook |
+| `emu/tests/test_vme_bus.c`, `emu/Makefile` | Done | Dedicated VMEbus unit test suite |

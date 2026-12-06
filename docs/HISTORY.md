@@ -1,6 +1,6 @@
 # Project History
 
-This repository did not start as a working C11 emulator. It went through four distinct phases: years of slow reading and note-taking, a Rust prototype built with early multi-agent runs, a clean-room C11 reboot targeting standalone XL1200 hardware, and a final stretch driven with an agent swarm — followed by a short epilogue from the coordinator agent that ran the C11 session from start to finish.
+This repository did not start as a working C11 emulator. It went through four distinct phases: years of slow reading and note-taking, a Rust prototype built with early multi-agent runs, a from-scratch C11 reboot targeting standalone XL1200 hardware, and a final stretch driven with an agent swarm — followed by a short epilogue from the coordinator agent that ran the C11 session from start to finish.
 
 ---
 
@@ -26,7 +26,7 @@ Over time, the Rust prototype accumulated tangled MacIvory/UX1200 coprocessor as
 
 ---
 
-## Era 3: The Clean-Room C11 Reboot (`emu/`)
+## Era 3: The From-Scratch C11 Reboot (`emu/`)
 
 The C11 rewrite started from a strict rule: derive every register address, opcode, trap microstate, and bus transaction directly from Symbolics hardware documentation and Genera 8.3 system sources, and split the emulator into two halves across a versioned C ABI:
 
@@ -50,7 +50,7 @@ A few of the faults we tracked down from live Genera runs and worklogs:
 - **`size` vs `readelf -WS`**: Our ELF hygiene check kept failing on `console_hw.o` and `core_api.o` even when there were no writable globals. GNU `size` folds read-only `.data.rel.ro` jump/dispatch tables into its `data` column; switching the gate to `readelf -WS` cleared the false positives while keeping the zero-mutable-global rule intact.
 - **Hot-loop assembly on two ABIs**: `cpu_zen4_loop.S` had to compile for both Linux System V AMD64 and Windows x64 (`_WIN64`) from one file, with zero `XMM` register usage and relocation-free 32-bit PC-relative jump tables so it could live inside both `.so` and `.dll`. Lockstep tests ran 10 million and 45 million instructions across `portable`, `avx512_c`, and `avx512`, including swapping `libivory_core` mid-run via `dlopen`.
 - **Two `microui` traps**: Clicking `Machine -> Configure Machine...` after closing the window with `X` stopped working because `ui_open_window` called `mu_get_container` while still inside `##dropdown`'s `id_stack`, creating a phantom nested container while the real window stayed closed. Later, a UI test pasting a file path longer than 31 bytes hit `microui.c:418`'s assertion on `input_text[32]`, and clicking VRAM to capture the mouse swallowed `MOUSE_BUTTON_UP` so `microui` stayed stuck thinking the left button was held down after releasing capture with `Right-Ctrl`. Fixing all three turned the workbench from a rough prototype into something usable.
-- **Preparing to publish**: Right before going public, a 12-worker documentation swarm audited every `emu/src/` module and refreshed the 6-volume hardware reference and emulator guides against the actual code. We stripped local proprietary assets out of tracked paths, added a clean-room `Bug Dump` `.zip` archiver (with an RFC 1951 Fixed-Huffman DEFLATE writer so beta testers need zero external tools), added a dedicated `Video Recording` window, split `AGENTS.md` into smaller conditional rules, and assembled this site and build pipeline.
+- **Preparing to publish**: Right before going public, a 12-worker documentation swarm audited every `emu/src/` module and refreshed the 6-volume hardware reference and emulator guides against the actual code. We stripped local proprietary assets out of tracked paths, added a from-scratch `Bug Dump` `.zip` archiver (with an RFC 1951 Fixed-Huffman DEFLATE writer so beta testers need zero external tools), added a dedicated `Video Recording` window, split `AGENTS.md` into smaller conditional rules, and assembled this site and build pipeline.
 
 Every commit in the clean history carries its worklog in `.agents/worklog/` so the next person — human or agent — can see why each register bit or workaround exists.
 
@@ -62,7 +62,7 @@ Every commit in the clean history carries its worklog in `.agents/worklog/` so t
 
 ### What Was on Disk at Commit Zero
 
-When this session began, the clean-room C11 emulator did not exist. What existed was one 83 KiB C header ([`docs/hardware-reference/ivory_hw.h`](hardware-reference/ivory_hw.h)) and six hardware reference volumes distilled from Symbolics manuals and Genera 8.3 sources. Every 40-bit word layout, all 64 `DTP` tags, all 256 opcodes, the PHT hash equations, and the Merlin-II physical address map were already written down in concrete types and constants, with zero lines of implementation behind them.
+When this session began, the from-scratch C11 emulator did not exist. What existed was one 83 KiB C header ([`docs/hardware-reference/ivory_hw.h`](hardware-reference/ivory_hw.h)) and six hardware reference volumes distilled from Symbolics manuals and Genera 8.3 sources. Every 40-bit word layout, all 64 `DTP` tags, all 256 opcodes, the PHT hash equations, and the Merlin-II physical address map were already written down in concrete types and constants, with zero lines of implementation behind them.
 
 That single header turned out to matter more than anything else we did later. When we archived the Rust prototype and split the C11 rewrite across a 12-worker swarm (`scaffold`, `isa-ops`, `cpu-core`, `mem-pht`, `merlin-hw`, `eth-82586`, `sdl-console`, `keymap-eng`, `disk-tools`, `s7-script`, `verifier`, `monitor`), nobody had to guess what a register bit meant or argue about struct field names. Workers owned disjoint `.c` files and built against the same header contract.
 

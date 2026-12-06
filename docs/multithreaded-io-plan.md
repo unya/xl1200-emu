@@ -9,7 +9,7 @@
 
 ## 1. Motivation & Scope
 
-Today, `emu_thread_main` in [`emu/src/main.c`](../emu/src/main.c) executes the Ivory CPU, `merlin_tick()`, SCSI/serial/console stepping, VME peripheral ticks, and `eth_82586_poll_rx()` sequentially on a single emulation thread under `rt->state_mu` (with SDL3 rendering on the main thread, audio synthesis on SDL3's audio thread via lock-free SPSC ring, and Debug IPC on its own control thread).
+Today, `emu_thread_main` in [`emu/src/main.c`](../emu/src/main.c) executes the Ivory CPU, `merlin_tick()`, SCSI/serial/console stepping, VME peripheral ticks, and `eth_82586_poll_rx()` sequentially on a single emulation thread under `rt->state_mu` (while the main thread owns SDL3 rendering, `microui`, `s7`, non-blocking Debug IPC, and `serial_host` polling, and SDL3's audio thread runs `sdl_audio.c` via a lock-free SPSC ring).
 
 Moving additional peripherals or host I/O onto separate worker threads introduces a specific set of architectural, memory-ordering, ABI, and determinism challenges in `emu/`. This document catalogs those constraints and defines the cleanest host-shell-only offloading architecture should multithreaded I/O ever be pursued.
 

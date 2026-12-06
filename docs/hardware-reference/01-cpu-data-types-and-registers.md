@@ -172,7 +172,7 @@ The 64-word wired block at VMA `0xFFFE0000..0xFFFE003F` (`IVORY_BOOT_COMM_AREA_V
 
 ### 4.3 Ivory Silicon Revisions (Rev 1–4 / 4A)
 - **Rev 1–2**: Initial XL400 / MacIvory Model 1 silicon.
-- **Rev 3**: Extended ALU condition codes.
+- **Rev 3**: Extended ALU condition codes and `%%ALU-ENABLE-LOAD-CIN` (bit `<24>` latching adder carry-out into bit `<10>` of `#o13`).
 - **Rev 4 & Rev 4A**: Standard XL1200 / UX1200S / MacIvory Model 3 silicon. Both Rev 4 and Rev 4A report **`%REGISTER-CHIP-REVISION = 4`** (`#o20`), share the exact same 2,048-entry Genera 8.3 `*TRAP-DISPATCH-TABLE*`, and add **`%REGISTER-ADDRESS-MASK`** (`#o37`) and **`%REGISTER-MICROSECOND-CLOCK`** (`#o47`, also mirrored at coprocessor register `#o1002`).
 
 For the full `#o000..#o652` external register and `#o1000..#o1077` scratchpad catalog, see [Internal & Coprocessor Registers](../internal-registers.md).

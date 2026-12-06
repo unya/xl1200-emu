@@ -112,7 +112,7 @@ tools/ivasm/
 │   ├── format-protocol.lisp    # CLOS generics: read-container, write-container, inspect-container + detect-format-from-octets
 │   ├── assembler.lisp          # Two-pass global assembler (macro expansion -> layout -> cross-section fixups)
 │   ├── disassembler.lisp       # Generic disassembler, disasm-context hook, disassemble-words, format-disassembly
-│   ├── cli.lisp                # CLI parser & subcommand dispatch (asm, disasm, inspect, unbin, verify-roundtrip, split/join-prom)
+│   ├── cli.lisp                # CLI parser & subcommand dispatch (asm, disasm, inspect, unbin, disasm-asq, verify-roundtrip, split/join-prom)
 │   ├── load.lisp               # Plain CL loader (used by bin/ivasm & Makefile without requiring ASDF)
 │   ├── arch/
 │   │   ├── ivory/
@@ -121,7 +121,8 @@ tools/ivasm/
 │   │   │   ├── codec.lisp      # Halfword/fullword encoder & decoder, branch/byte-spec/entry/call annotations
 │   │   │   └── macros.lisp     # Built-in Ivory assembly macro kit (defproc, pma-read/write, defstring, def-ibin-fn, ...)
 │   │   └── framethrower/
-│   │       └── backend.lisp    # Skeleton backends: :framethrower-avp (64-bit) and :framethrower-asq (32-bit)
+│   │       ├── xl8000.lisp     # 56-bit FrameThrower ASQ disassembler (Weitek XL-8136/XL-8137 Bank 0 + 24-bit Photon Bank 1) & microload/.sync extractor
+│   │       └── backend.lisp    # Registered backends: :framethrower-asq (Weitek XL-8136/XL-8137) and :framethrower-avp (32-bit Am2910 skeleton)
 │   └── formats/
 │       ├── raw-words.lisp      # :raw-words (5-byte little-endian packed 40-bit words)
 │       ├── ifep-prom.lisp      # :ifep-prom (IFEP promJ/H/E, section checksums, 64 KiB split/join)
@@ -132,9 +133,10 @@ tools/ivasm/
 └── tests/
     ├── suite.lisp              # Portable unit test harness (SBCL, ECL, and CLISP)
     ├── test-ivory-isa.lisp     # 256 opcodes, packing, branch/byte-spec/reg/context annotations
+    ├── test-framethrower.lisp  # Weitek XL-8136/XL-8137, brc/endloop polarity, Photon Bank 1, real microload-74.ibin & .sync checks
     ├── test-formats.lisp       # Synthetic container round-trips & inspect-container multi-package checks
     ├── test-ibin.lisp          # .IBIN authoring, round-trip, normalized headers, --forms/--disasm-only/--summary/--fn
-    ├── test-cli.sh             # End-to-end bin/ivasm CLI flag, error-handling, and real-media smoke tests
+    ├── test-cli.sh             # End-to-end bin/ivasm CLI flag, error-handling, and real-media smoke tests (34 checks)
     ├── test-golden-c.lisp      # 304-case C (emu/build/test_disasm) <-> CL syntax/encoding cross-check
     ├── test-real-media.lisp    # 0-diff round-trip & perf checks on local PROM/.fep/.flod/.ibin/.sync files
     └── test-ibin-corpus.lisp   # Full local Genera .ibin/.sync corpus 0-diff round-trip gate
@@ -144,8 +146,8 @@ tools/ivasm/
 | Keyword | Word Width | Status |
 | :--- | :---: | :--- |
 | `:ivory-rev4` | `40 bits` (`5 B`) | Complete Ivory Rev 4/4A encoder, decoder, macro kit, and 256-entry ISA table |
-| `:framethrower-avp` | `64 bits` (`8 B`) | Skeleton architecture backend (`word` / raw 64-bit microcode words) for future FrameThrower work |
-| `:framethrower-asq` | `32 bits` (`4 B`) | Skeleton architecture backend (`word` / raw 32-bit microcode words) for future FrameThrower work |
+| `:framethrower-asq` | `32 bits` Bank 0 + `24 bits` Bank 1 (`56 bits` total) | Complete Weitek `XL-8136`/`XL-8137` + Photon Bank 1 microcode disassembler (`100%` decode coverage on `microload-74.ibin` and `i328-framethrower.sync.~1~`) |
+| `:framethrower-avp` | `32 bits` (`4 B`) | Skeleton architecture backend (`:am2910-sync-sequencer`, raw `(avp-word u32)` words) |
 
 ---
 
@@ -242,15 +244,32 @@ Macros expand recursively in Pass 1 before instruction packing and fixup resolut
 
 ---
 
-## 6. Verification & Test Suites
+## 6. FrameThrower 56-Bit ASQ Microcode Disassembler (`ivasm disasm-asq`)
+
+[`tools/ivasm/src/arch/framethrower/xl8000.lisp`](../tools/ivasm/src/arch/framethrower/xl8000.lisp) implements a full 56-bit microcode disassembler and `.ibin`/`.sync` record extractor for the **Symbolics FrameThrower Photon (`PCBA 170857`)** graphics sequencer, cross-validated against Weitek XL-8000/XL-8236/XL-8237 manuals and authentic Genera 8.3 FrameThrower microcode:
+
+- **56-Bit Microinstruction Split**:
+  - **Bank 0 (`32 bits`)**: **Weitek `XL-8136` Program Sequencing Unit (PSU)** (`<31:24>` sequencer opcode or long 24/28-bit branch/call/intrasystem transfer) executing in parallel with the **Weitek `XL-8137` 32-bit Integer Processing Unit (IPU)** (`<23:0>` ALU, shift/extract, address-gen, load/store, register-bank swap, and optional `XL-3132` FPU coprocessor ops).
+  - **Bank 1 (`24 bits`)**: Photon horizontal control word decoded into concise inline tags (`mem-rd` `<19>`, `mem-wr` `<18>`, `diff-step` `<17>`, `dp-addr-step` `<16>`, `agen` `<21:20>`, `asq-aux` `<23>`, `b22` `<22>`, `pix` `<15:7>`, `draw-inc` `<6>`, and `dp` `<5:0>`).
+- **Verified `brc` / `endloop` Condition Polarity**: Short conditional forward branches (`01 c imm5`) and loop-termination ops (`#x08`/`#x0C`) follow the XL-8236 rule **`c=0` branches/ends on condition false** (`bf`, `bfpf`, `endloop.f`, `endloop.fpf`) and **`c=1` on condition true** (`bt`, `bfpt`, `endloop.t`, `endloop.fpt`), confirmed directly against `PHOTON-DIAGNOSTICS:Ucode-Cond-Bit-Test` and `Ext4-Interrupt-Test`.
+- **Symbolic ASQ External Registers & Branch Targets**: Resolves `XL-8136` internal registers (`.tim`, `.ssr`, `.iea`, `.ifa`, `.brk`, `.ibr`), Symbolics **Photon ASQ companion ASIC** external registers (`asq:sync-control`, `asq:sync-timing`, `asq:blank-timing`, `asq:diff-op0`/`diff-acc`/`diff-op1`, `asq:addr-gen-*`, `asq:dp-addr-*`, `asq:fg-*`, `asq:pix-mult-*`, `asq:soft-matte-sum`, `asq:bus-comm`, `asq:ila`), and embedded record symbol tables for branch/call targets.
+- **100% Verified Coverage**:
+  - **`microload-74.ibin`**: **`153,198 / 153,198` words (`0` unknown)** across all **`344`** microcode records (including `29,879` words in Rev-2 `Photon-Main` record 75 and all `248` `PHOTON-DIAGNOSTICS` records).
+  - **`i328-framethrower.sync.~1~`**: **`418 / 418` words (`0` unknown)** across all monitor sync programs.
+
+See [`docs/hardware-reference/07-vme-color-graphics.md`](hardware-reference/07-vme-color-graphics.md) for the complete Photon `PCBA 170857` hardware BOM and ASQ microarchitecture reference.
+
+---
+
+## 7. Verification & Test Suites
 
 Run the full multi-CL and cross-implementation test matrix from [`tools/ivasm/Makefile`](../tools/ivasm/Makefile):
 
 ```bash
-# Default suite: SBCL unit tests (24/24) + CLI suite (34/34) + Golden C<->CL (304/304)
+# Default suite: SBCL unit tests (28/28) + CLI suite (34/34) + Golden C<->CL (304/304)
 make -C tools/ivasm test
 
-# Run individual CL runtime suites (24/24 unit tests each)
+# Run individual CL runtime suites (28/28 unit tests each)
 make -C tools/ivasm test-sbcl
 make -C tools/ivasm test-ecl
 make -C tools/ivasm test-clisp
@@ -269,7 +288,7 @@ make -C tools/ivasm test-real-media
 make -C tools/ivasm test-ibin-corpus
 ```
 
-- **`test-sbcl` / `test-ecl` / `test-clisp`**: verifies 40-bit word encoding, halfword packing, CDR-Jump, fullword calls, branch fixups, macro expansion, disassembler annotation hooks, `:ifep-prom` / `:ifep-fep` / `:ifep-flod` / `:ibin-fasl` containers, `inspect-container` package ergonomics, `unbin` views/filters, and FrameThrower skeleton backends with zero SBCL warnings.
-- **`test-cli`**: runs `tests/test-cli.sh` against `bin/ivasm`, testing `--help`, mutually exclusive view flag errors (exit `2`), `inspect` on `.ibin`/`.sync.~1~`, and `unbin --forms` / `--disasm-only` / `--summary` / `--fn` / `--no-annotate`.
-- **`test-golden-c`**: executes `emu/build/test_disasm --emit-golden` to export 304 representative Ivory instructions in canonical Lisp S-expression form and confirms `tools/ivasm/` reassembles every single one back to the exact original 40-bit word.
+- **`test-sbcl` / `test-ecl` / `test-clisp` (`28/28`)**: verifies 40-bit word encoding, halfword packing, CDR-Jump, fullword calls, branch fixups, immediate signedness sync, macro expansion, disassembler annotation hooks, FrameThrower Weitek `XL-8136`/`XL-8137` + Bank 1 ASQ decoding (`brc`/`endloop` polarity, Photon ASQ external registers, and real `microload-74.ibin` / `i328-framethrower.sync.~1~` checks when present), `:ifep-prom` / `:ifep-fep` / `:ifep-flod` / `:ibin-fasl` containers, `inspect-container` package ergonomics, and `unbin` views/filters with zero SBCL warnings.
+- **`test-cli` (`34/34`)**: runs `tests/test-cli.sh` against `bin/ivasm`, testing `--help`, mutually exclusive view flag errors (exit `2`), `inspect` on `.ibin`/`.sync.~1~`, and `unbin --forms` / `--disasm-only` / `--summary` / `--fn` / `--no-annotate`.
+- **`test-golden-c` (`304/304`)**: executes `emu/build/test_disasm --emit-golden` to export 304 representative Ivory instructions in canonical Lisp S-expression form and confirms `tools/ivasm/` reassembles every single one back to the exact original 40-bit word.
 - **`test-real-media` & `test-ibin-corpus`**: automatically skip absent git-ignored media and verify 0-byte-diff round-trips on locally present Boot PROM dumps, `.fep` kernels, `.flod` overlays, FrameThrower `.ibin` + `.sync.~1~` files (plus `<1s` `microload-74.ibin --summary` performance), and the full Genera `.ibin`/`.sync` corpus.

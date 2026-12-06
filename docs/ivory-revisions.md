@@ -47,7 +47,7 @@ Genera 8.3 categorizes physical machines into four hardware families via `local-
 The Merlin architecture was Symbolics' primary standalone 6U VMEbus workstation and Sun coprocessor platform (see [Volume 4](hardware-reference/04-merlin-ii-core-and-vmebus.md) and [Volume 5](hardware-reference/05-xl1200-workstation-peripherals.md) for full register maps):
 
 - **Board Flavors**: `merlin-main-board`, `merlin-io-board`, `merlin-memory-board`.
-- **Motherboard & Board Revision Detection**: Read from `MERLIN_VME_TIMEOUT_PMA` (`0x0A000008`, VME Timeout / Board ECO register, default `MERLIN_ECO_DEFAULT = 0x0FF4FF11`: Main=`1`, Mem0=`1`, IO0=`4` upgraded XL1200, IO1/IO2=`0xF` absent). Bit `<3>` of the main nibble (`%%XL1201-eco-subfield-main`) distinguishes XL1201 from XL1200. Entry-level XL400 fixes I/O slot 0 via `(find-merlin-boards :force-io-0 t)`.
+- **Motherboard & Board Revision Detection**: Read from `MERLIN_VME_TIMEOUT_PMA` (`0x0A000008`, VME Timeout / Board ECO register, default `MERLIN_ECO_DEFAULT = 0xFFF5FFF1`: Main=`1`, Mem0/1/2=`0xF` absent by default and synthesized to `1` when expansion boards are attached, IO0=`5` upgraded XL1200, IO1/IO2=`0xF` absent). Bit `<3>` of the main nibble (`%%XL1201-eco-subfield-main`) distinguishes XL1201 from XL1200. Entry-level XL400 fixes I/O slot 0 via `(find-merlin-boards :force-io-0 t)`.
 - **Main ECC DRAM**: Up to **8 MegaWords** contiguous main RAM (`0x00000000..0x007FFFFF`), plus wired Boot Comm / Boot PROM at `0x07FE0000..0x07FEFFFF` (`#o777400000..#o777577777`).
 - **Merlin-II C-Bus Core**: Intel 82C54 3-channel PIT (`0x08000000`), Mostek MK48T02 2 KB NVRAM & BCD TOD clock (`0x09000000..0x090007FF`), On-Board Memory Cache Control (`0x0A000004`), and the 32-bit `%merlin-ii-interrupt` register (`0x0A00000C`) aggregating Timers 0/1/2, VMEbus/VIC068 interrupts, and I/O Board 0/1 peripherals.
 - **Merlin I/O Board 0**:
@@ -56,7 +56,7 @@ The Merlin architecture was Symbolics' primary standalone 6U VMEbus workstation 
   - **Western Digital WD33C93A SCSI** (`0x44015000`, `0x44017800/7900`, `0x4401A000..B800`, 32 KiB ring at `0x40005000`)
   - **National DP8466 ESDI** (`0x44020000`)
   - **Intel 82586 Ethernet** (`0x44016000 <7:5>` shared with the 32-byte I/O Board 0 ID ROM in `<15:8>`)
-  - **512-KWord Monochrome Console VRAM** (`0x48000000..0x4807FFFF`, `1152×896` visible, 64-word stride, LSB-leftmost) with `VIDEO_VPOS` (`0x44024000`), `VIDEO_CTRL` (`0x4402C000`), and AMD Am8158 timing (`0x4402D000..1`)
+  - **Monochrome Console VRAM** (`0x48000000`, `64 KW` hardware / `1152×880` visible, 64-word stride, LSB-leftmost) with `VIDEO_VPOS` (`0x44024000`), `VIDEO_CTRL` (`0x4402C000`), and Signetics SCN2674 AVDC (`0x4402D000..1`)
 
 ### 2.2 The Domino Family (NXP1000 & Minima)
 

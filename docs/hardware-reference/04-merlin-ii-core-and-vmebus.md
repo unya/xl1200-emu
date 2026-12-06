@@ -50,7 +50,7 @@ Verified from surviving Merlin-II XL1201 mainboard hardware inspection (`s/n 582
 
 ## 2. Proven XL1200 Merlin-II Physical Memory Map
 
-All addresses are **40-bit word addresses** (physical memory addresses, PMAs). Virtual addresses in **Zone 31** (`VMA 0xF8000000..0xFFFFFFFF`, `#o37000000000..#o37777777777`) map directly via `PMA = VMA & 0x07FFFFFF` (27-bit unmapped window, 128 MegaWords). Physical addresses with bits `<31:27>` non-zero (motherboard C-Bus peripherals, I/O Boards, and VMEbus windows) are accessed via `DTP-PHYSICAL-ADDRESS` (`#o22`) or wired PHT entries.
+All addresses are **40-bit word addresses** (physical memory addresses, PMAs). Virtual addresses in **Zone 31** (`VMA 0xF8000000..0xFFFFFFFF`, `#o37000000000..#o37777777777`) map directly via `PMA = VMA & 0x07FFFFFF` (27-bit unmapped window, 128 MegaWords). Physical addresses with bits `<31:27>` non-zero (motherboard C-Bus peripherals, Expansion Memory Boards, I/O Boards, and VMEbus windows) are accessed via `DTP-PHYSICAL-ADDRESS` (`#o40`) or wired PHT entries.
 
 | Physical Word Range (Hex) | Octal / Zone 31 Alias | Size | Subsystem & Access Behavior |
 | :--- | :--- | :--- | :--- |
@@ -68,7 +68,7 @@ All addresses are **40-bit word addresses** (physical memory addresses, PMAs). V
 | `0x08000000..0x08000003` | `#o01000000000` | 4 words | **Intel 82C54 Programmable Interval Timer** (`MERLIN_TIMER_BASE_PMA`, counters 0..2 + control). |
 | `0x09000000..0x090007FF` | `#o01100000000` | 2,048 words | **Mostek MK48T02 2 KB NVRAM & BCD TOD Clock** (`MERLIN_NVRAM_BASE_PMA`, `<7:0>` valid). |
 | `0x0A000000..0x0A00000C` | `#o01200000000` | 4 regs (stride 4) | **Merlin-II C-Bus Core Registers** (`0x0` control/run-light, `0x4` cache control, `0x8` RO ECO register, `0xC` `%merlin-ii-interrupt`). |
-| `0x10000000`, `0x20000000`, `0x30000000` | — | 3 × 4 MW (up to 12 MW) | **Merlin-II Expansion Memory Boards #0..#2** (probed in 4 MW steps when ECO nibbles `<15:4>` != `0xF`; `IVORY_ERR_BUS_FAULT` when absent). |
+| `0x10000000`, `0x20000000`, `0x30000000` | — | 3 × 256 MW apertures (4 MW IFEP steps; up to 776 MW total w/ 8 MW main) | **Sparse Merlin-II Expansion Memory Boards #0–#2** (`MERLIN_MEM_BOARD{0,1,2}_BASE_PMA`). Probed in 4 MW steps (`IVORY_MERLIN_EXP_BANK_STEP_WORDS`) when ECO nibbles `<15:4>` != `0xF` (synthesized automatically from populated banks by `merlin_sync_eco_from_mem()`); `IVORY_ERR_BUS_FAULT` when absent. |
 | `0x40000000..0x4000FFFF` | `#o10000000000` | 64 KW (256 KiB) | **Merlin I/O Board 0 Shared DMA SRAM** (`MERLIN_IO_BOARD0_BASE_PMA`): Serial 8237A DMA (`0x40004200`), SCSI ring (`0x40005000`), Intel 82586 Ethernet structures (`SCP` at byte offset `0x01FFF4`). |
 | `0x41008000..0x41008005` | `#o10100100000` | 6 words | **I/O Board 0 Ethernet MAC Mirror** (ID ROM bytes `16..21` in `<15:8>`, probed by XL1200 IFEP). |
 | `0x44014000..0x4402D001` | `#o10400240000`..`#o10400550001` | Sparse MMIO | **Merlin I/O Board 0 Device Registers** (ESDI cable status, Serial ctrl, SCSI ctrl, ID ROM + 82586 Ethernet ctrl, DUSCC, 8237A DMAC, WD33C93/A SCSI & DMA regs, DP8466 ESDI, Video VPOS/CTRL, Signetics SCN2674 AVDC). |
@@ -153,9 +153,9 @@ Genera's `configuration.lisp:195-232` (`find-merlin-boards` and `si:machine-mode
 | Bits | Field | Mainboard-Only (`0xFFF5FFF1`) | 16 MW Full (`0xFFF51111`) | Meaning |
 | :--- | :--- | :---: | :---: | :--- |
 | `<3:0>` | `main` | `0x1` | `0x1` | Merlin-II Main Board ECO (bit `<3>` = `%%XL1201-eco-subfield-main`; owns mainboard DRAM `0x00000000..0x007FFFFF`). |
-| `<7:4>` | `mem0` | `0xF` (absent) | `0x1` | **Expansion Memory Board #0** at `0x10000000` (4 MW). |
-| `<11:8>` | `mem1` | `0xF` (absent) | `0x1` | **Expansion Memory Board #1** at `0x20000000` (4 MW). |
-| `<15:12>` | `mem2` | `0xF` (absent) | `0x1` | **Expansion Memory Board #2** at `0x30000000` (4 MW). |
+| `<7:4>` | `mem0` | `0xF` (absent) | `0x1` | **Expansion Memory Board #0** at `0x10000000` (probed in 4 MW steps, up to 256 MW; auto-synthesized when populated). |
+| `<11:8>` | `mem1` | `0xF` (absent) | `0x1` | **Expansion Memory Board #1** at `0x20000000` (probed in 4 MW steps, up to 256 MW; auto-synthesized when populated). |
+| `<15:12>` | `mem2` | `0xF` (absent) | `0x1` | **Expansion Memory Board #2** at `0x30000000` (probed in 4 MW steps, up to 256 MW; auto-synthesized when populated). |
 | `<19:16>` | `io0` | `0x5` | `0x5` | I/O Board 0 ECO (`5` matches real XL1201 hardware; `4` also valid). |
 | `<23:20>` | `io1` | `0xF` (absent) | `0xF` | I/O Board 1 at `0x50000000`. |
 | `<27:24>` | `io2` | `0xF` (absent) | `0xF` | I/O Board 2 at `0x60000000` (faked by IFEP if present; `read-merlin-eco-registers` masks raw hardware reads to `<23:0>`). |
@@ -211,6 +211,16 @@ Merlin-II partitions active sources `(int_pending & int_enable)` into **High-Pri
 | `0xC0000000..0xFFFFFFFF` | 1 GiB direct aperture | **Merlin-II Direct VMEbus Master Window**: `<29:28>` shuffle `0..3`, `<27:0>` VME word `A29:2`, `A31:30` from `0x88000040<1:0>`. |
 | `0x8FF80000..0x8FF8000F` | — | **Merlin-I (XL400) VMEbus Registers Only** (not present on Merlin-II). |
 
+#### VMEbus A32 Card Windows Bridged via VIC068 (`emu/include/ivory_{hw,pv_host,framethrower}.h`)
+
+| VME A32 Byte Range | Window Size | Card / Subsystem | Notes |
+| :--- | :---: | :--- | :--- |
+| `0x00000000..0x1FFFFFFF` | `512 MiB` | **Symbolics FrameThrower (`--color-primary`)** | System `0` CCU console base (`VME_FRAMETHROWER_CCU_BASE`), required by stock `i-sys/console.lisp` hardcoded `#o41001000` / `#o41001540` offsets. |
+| `0x10000000..0x100003FF` | `1 KiB` | **`IVPV` Paravirtual Device Bus** | `VME_IVPV_DEFAULT_BASE` (256 words: host clock, idle yield, clipboard, hostFS, audio, RPC). |
+| `0x14000000..0x1600FFFF` | `32 MiB + 64 KiB` | **`IVFB` Linear Color Framebuffer** | `VME_IVFB_DEFAULT_BASE` (decoupled linear RGBA8888 paravirtual color card). |
+| `0x20000000..0x3FFFFFFF` | `512 MiB` | **Symbolics FrameThrower (dual-head default)** | System `8` (`VME_FRAMETHROWER_DEFAULT_BASE`), disjoint from `IVPV`, `IVFB`, and Univision. |
+| `0x90000000..0x90FFFFFF` | `16 MiB` | **Univision UDC-3400 (Intel 82786)** | `VME_UNIVISION_DEFAULT_BASE` (8-bit/24-bit/32-bit VME color graphics). |
+
 ### 6.2 UX1200S Host-Side VMEbus Slave Windows (Sun-3 / Sun-4 Perspective)
 
 When a Merlin-II board is configured as a **Symbolics UX1200S** coprocessor inside a Sun-3 (`68020`/`68030`) or Sun-4 (`SPARC`) VME chassis, the Sun host maps the board's memory through three byte-addressed VMEbus windows (see [Volume 6](./06-ux1200s-embedded-life-support.md) for the complete `EmbCommArea` and `EmbQueue` protocol):
@@ -227,4 +237,5 @@ When a Merlin-II board is configured as a **Symbolics UX1200S** coprocessor insi
 
 - [Volume 5 — Symbolics XL1200 / XL1201 Workstation Peripherals & Native I/O](./05-xl1200-workstation-peripherals.md) — Detailed register specs for I/O Board 0 VRAM, DUSCC/8237A serial & SLB console, WD33C93A SCSI, DP8466 ESDI, Intel 82586 Ethernet, ID ROMs, MK48T02 NVRAM/TOD, and IFEP promJ cold boot.
 - [Volume 6 — Symbolics UX1200S Embedded Architecture & SunOS Life-Support Protocol](./06-ux1200s-embedded-life-support.md) — Shared-memory `EmbCommArea` and VMEbus coprocessor channels.
+- [Volume 7 — VMEbus Color Graphics: Univision UDC-3400 & Symbolics FrameThrower (Photon + AVP)](./07-vme-color-graphics.md) — VMEbus color graphics register maps, Photon silicon BOM, BIT scanout, and ASQ microcode/HLE protocol.
 - [C11 Emulator Peripherals & Host Backends](../emulator/peripherals-and-backends.md) — Implementation architecture of `merlin.c`, `nvram_mk48t02.c`, `scsi_wd33c93.c`, `eth_82586.c`, `console_hw.c`, and host backends in `emu/src/`.

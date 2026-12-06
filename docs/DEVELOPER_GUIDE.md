@@ -103,19 +103,19 @@ Tag < 0o50:       INLINE LITERAL PUSH   (pushes full 40-bit word to TOS, advance
 
 | Physical Address (PMA) | Size / Region | Hardware Function |
 |---|---|---|
-| `0x00000000` – `0x007FFFFF` | 8 MW (default) | Main RAM (`--ram-mw 8` default; `0x00800000` Merlin hardware boundary) |
+| `0x00000000` – `0x007FFFFF` | 8 MW (default) | Main RAM Bank 0 (`--ram-mw 8` default; `0x00800000` Merlin hardware boundary; sparse Expansion Boards `#0`–`#2` at `0x10/0x20/0x30_000000` up to `776 MW`) |
 | `0x07FE0000` – `0x07FEFFFF` | 64 KW (`#o777400000`) | Wired Boot Comm Area (`0xFFFE0000`, 64 words; `*BOOT-SPY-PC*` halt at `+0x10..+0x12`, Main Board ID ROM at `+0x20`/`+0x30`) & Boot PROM window |
 | `0x08000000` | 16 words | Intel 82C54 Programmable Interval Timer (Timers 0, 1, 2) |
 | `0x09000000` – `0x090007FF` | 2 KiB | Mostek MK48T02 NVRAM & TOD clock (`0x090007F8`–`0x090007FF`) |
-| `0x0A000000` – `0x0A00000C` | 4 regs | Diagnostic LEDs (`+0`), Cache Control (`+4`), ECO / VME Timeout (`+8`, `MERLIN_VME_TIMEOUT_PMA`, default `0x0FF4FF11`), Interrupt Status/Control (`+C`) |
+| `0x0A000000` – `0x0A00000C` | 4 regs | Diagnostic LEDs (`+0`), Cache Control (`+4`), ECO / VME Timeout (`+8`, `MERLIN_VME_TIMEOUT_PMA`, default `0xFFF5FFF1`), Interrupt Status/Control (`+C`) |
 | `0x40000000` – `0x4000FFFF` | 64 KW | IO0 Shared SRAM (Ethernet rings, Serial DMA `+0x4200`, SCSI DMA `+0x5000`) |
 | `0x44014000` – `0x4401601F` | IO0 Ctrl | ESDI Cable Status (`0x44014000`), Serial Ctrl (`0x44014800`), SCSI Ctrl (`0x44015000`), IO0 ID ROM read / Intel 82586 Ethernet Ctrl `<7:5>` write (`0x44016000`, `MERLIN_IO0_ID_ROM_BASE_PMA`) |
 | `0x44017000` – `0x440173FF` | Serial/DMA | SCN68562 DUSCC Write/Read (`0x44017000`/`0x44017100`), Intel 8237A DMAC (`0x44017200`/`0x44017300`) |
 | `0x44017800` – `0x4401B800` | SCSI | WD33C93A Polled Write/Read (`0x44017800`/`0x44017900`), Start/Wrap (`0x4401A000`), Overrun (`0x4401A800`), Trigger (`0x4401B000`), DMA Counter (`0x4401B800`) |
 | `0x44020000` – `0x4402003F` | ESDI | DP8466 ESDI Disk Controller |
-| `0x44024000` – `0x4402D001` | Console | Video VPOS (`0x44024000`), Video/Audio Ctrl `<4:0>` (`0x4402C000`), Brooktree 8158 RAMDAC (`0x4402D000`/`0x4402D001`) |
-| `0x48000000` – `0x4807FFFF` | 512 KW | 1bpp Monochrome VRAM (`1152×896`, stride 64 words/row, LSB = leftmost pixel) |
-| `0x80000000` / `0x88000000` / `0x8FF80000` | VMEbus | VME Control 0/1 & VIC068 VMEbus interface |
+| `0x44024000` – `0x4402D001` | Console | Video VPOS (`0x44024000`), Video/Audio Ctrl `<4:0>` (`0x4402C000`), Signetics SCN2674 AVDC (`0x4402D000`/`0x4402D001`) |
+| `0x48000000` – `0x4807FFFF` | 64 KW real / 512 KW backing | 1bpp Monochrome VRAM (`1152×880`, stride 64 words/row, LSB = leftmost pixel) |
+| `0x80000000` / `0x88000000` / `0x8FF80000` | VMEbus | VME Control 0/1 & VIC068 VMEbus bridge (`vme_bus.c`: Univision, FrameThrower, `IVPV`, `IVFB`) |
 
 For cross-platform platform maps (UX1200, NXP1000 Domino, MacIvory), see [`docs/memory-maps-and-io-spaces.md`](memory-maps-and-io-spaces.md) and [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](hardware-reference/04-merlin-ii-core-and-vmebus.md).
 
@@ -132,7 +132,7 @@ For cross-platform platform maps (UX1200, NXP1000 Domino, MacIvory), see [`docs/
 ## 5. GUI, `s7` Scripting & Host Backends
 
 - **SDL3 Console & `microui` Workbench** (`emu/src/sdl_console.c`, `emu/src/ui_workbench.c`):
-  - Pure hardware capture framebuffer (`1084×840` overscan-trimmed or `1152×924` full) combining 1bpp VRAM + passive 28px XL1200 LED bezel (`PWR`, `FAULT`, `RUN`, `U1`, `U0`, `+12V`, `RCV`, `CD`, `XMT`, `SCSI`, plus passive `POWER OFF` / `PAUSED` / `HALT` / `CAP` / `KM` / `DISK` / `CD` / `TAPE` / `NET` pills).
+  - Pure hardware capture framebuffer (`1084×840` overscan-trimmed or `1152×908` full) combining 1bpp VRAM + passive 28px XL1200 LED bezel (`PWR`, `FAULT`, `RUN`, `U1`, `U0`, `+12V`, `RCV`, `CD`, `XMT`, `SCSI`, plus passive `POWER OFF` / `PAUSED` / `HALT` / `CAP` / `KM` / `DISK` / `CD` / `TAPE` / `NET` pills).
   - Window-space 28px `microui` top menu bar (`Machine`, `Media`, `Net & Serial`, `Actions`, `Debug`, `View`, right-side task spinner, `Stop REC`, `Bug Dump`, `Power On`/`Pause`/`Resume`, `KM:<TAG>`, capture hint; auto-hidden in fullscreen via `F11`).
   - 6 floating windows: **Machine Setup** (Identity & NVRAM, Firmware & Memory w/ split PROM pickers, Disks & SCSI), **Disk & Image Tools** (overlay commit/reset, FEPFS creator/inspector, automatic multi-volume MacIvory raw/APM/HFS converter), **Network & Serial** (`libslirp` / Linux TAP / `hostfwd`, Ch.A/Ch.B TCP/pipe/file), **Debug & Snapshots** (4-tab `Overview & Controls` / `Registers & State` / `Disassembly & Stack` / `Memory`, `.snap`, BP/WP, hot-reload), **Video Recording** (`.y4m`), and **`s7` Lisp REPL**.
 - **9 Switchable Keymap Profiles** (`emu/src/keymap.c`): See [`docs/KEYBOARD_REFERENCE.md`](KEYBOARD_REFERENCE.md).
@@ -173,16 +173,16 @@ ivory/
 │   ├── vendor/                    # microui 2.02 (MIT), s7 11.9 (0BSD)
 │   ├── Makefile                   # Linux native (runtime/portable) & MinGW-w64 + Wine targets
 │   └── xl1200.scm.example         # Sample s7 machine profile & custom actions
-├── lisp/xl1200-emu/               # MIT-licensed Genera 8.3 XL1200-EMU system (IVPV idle/mouse/RPC/HOST: & IVFB)
+├── lisp/xl1200-emu/               # MIT-licensed Genera 8.3 XL1200-EMU system (10 files, 124 exports: IVPV & IVFB)
 ├── prom/                          # Clean-room XL1200 Boot PROM v1.1 (src/) & IFEP 328 overlay SDK (overlays/)
-├── tools/ivasm/                   # Portable ANSI CL multi-arch assembler/disassembler (SBCL/ECL/CLISP)
+├── tools/ivasm/                   # Portable ANSI CL multi-arch assembler/disassembler (Ivory + FrameThrower ASQ)
 ├── docs/
 │   ├── emulator/                  # C11 emulator component specifications
 │   ├── hardware-reference/        # 7-volume hardware reference + ivory_hw.h
 │   └── *.md                       # Architecture index, Boot PROM & ivasm manuals, TROUBLESHOOTING, plans
-├── scripts/                       # xl1200-ctl.{sh,py}, xl1200-disk.sh, run-xl1200-*.sh, fetch-assets.sh, check-human-prose.sh
+├── scripts/                       # xl1200-ctl.{sh,py}, run-genera-autoinstall.sh, build-complete-genera-image.sh, build-xl1200-patch-tape.sh, xl1200-net-bridge.sh, xl1200-disk.sh, fetch-assets.sh, check-human-prose.sh
 ├── Makefile                       # Top-level entry point for all builds, tests, and Hugo dev server (`make help`)
-└── flake.nix                      # Nix packages (.#default, .#windows, .#linux-bundle, .#site) & devShells
+└── flake.nix                      # Nix packages v0.9.0 (.#default, .#windows, .#linux-bundle, .#site; nixos-26.11 / mingw-msvcrt-x86_64) & devShells
 ```
 
 ---
@@ -219,13 +219,13 @@ nix develop --command make -C emu ISA_MODE=portable clean all test
 make -C prom clean all inspect
 make -C tools/ivasm test-all
 
-# Nix packaged builds
+# Nix packaged builds (0.9.0 on nixpkgs/nixos-26.11; Windows via pkgsCross.mingw-msvcrt-x86_64)
 nix build .#default
 nix build .#windows
 nix build .#linux-bundle
 nix build .#site
 
-# Windows x86_64 cross-compile + Wine test suite
+# Windows x86_64 cross-compile + Wine test suite (21/21 unit suites)
 nix develop .#mingw --command make -C emu TARGET_OS=windows dist-win test-win test-e2e-win
 ```
 
@@ -250,7 +250,7 @@ python3 scripts/xl1200-ctl.py sample-sym 300 100 /tmp/genera.folded
 # FEP disk, MacIvory APM/HFS converter & offline file injection toolkit
 ./emu/build/ivory-fep-convert --info disks/genera83.raw
 ./emu/build/ivory-fep-convert macivory-disk.img xl1200.raw
-./emu/build/ivory-fep-convert --inject disks/my-fep.raw prom/build/custom-diag.flod custom-diag.flod
+./emu/build/ivory-fep-convert --inject disks/my-fep.raw prom/build/custom-diag.flod CUSTOM-DIAG FLOD 1
 ./scripts/xl1200-disk.sh batch scratch:512 backup:tape --dir disks/
 ```
 
@@ -283,11 +283,11 @@ Additional local-only media (when present): `genera-original/worlds/genera_8_3.i
 - [x] Full Ivory Rev 4/4A 40-bit tagged CPU, 256-entry macroinstruction ISA, fullword calls, `CDR-JUMP`, Rev 4/4A 2048-entry error-trap microstates, and Weitek W3x64 FPA.
 - [x] 3-tier execution engine (`portable`, `avx512_c`, `avx512` Zen 4 ASM — ~150 MIPS, 100% bit-exact 45M-step lockstep) inside hot-reloadable `libivory_core` (ABI v5).
 - [x] `IFEP promJ` sectioned Boot PROM loader supporting split 2-chip (`115988`+`115989`) and combined images.
-- [x] Merlin-II motherboard: sparse RAM expansion (8 MW Bank 0 + Expansion Boards `#0`–`#2` up to 776 MW), shared VMEbus + Cypress VIC068 bridge (`vme_bus.c`), **Univision UDC-3400** (Intel 82786 GP/DP + dual-head SDL3), **Symbolics FrameThrower** (Photon Rev 2 512 MiB segments, 1bpp CCU primary console `--color framethrower --color-primary`, 8 MiB VRAM + BIT scanout + 5-opcode ASQ handshake + `*MAIN-QUEUE*` Command-Queue HLE), **`IVPV` Waves 1B–3 + decoupled `IVFB`** (`vme_ivpv.c`, `pv_rpc_host.c`, `vme_ivfb.c` + `lisp/xl1200-emu/`: idle yield, uncaptured multi-head mouse + IRQ4, bidirectional VMA-page RPC + `--pv-rpc-socket` external sidecar proxy, path-jailed `HOST:` DMA filesystem, clipboard/time, 1–4 head linear color), authentic console beeper (`sdl_audio.c` + `.wav` sidecar), 82C54 PIT, MK48T02 NVRAM/TOD, LEDs/Cache/IRQ, WD33C93A multi-chunk SCSI (disks, sparse COW overlays, ISO-9660 & `.CUE`/`.BIN` CD-ROMs, SIMH `.tap` tapes), Intel 82586 Ethernet (`libslirp` NAT + Linux TAP/L2 bridge verified with IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`), SCN68562 DUSCC + 8237A DMAC + 2-channel `serial_host` (incl. `script` expect mode), and 1152×896 monochrome console + SLB keyboard/mouse.
-- [x] SDL3 + `microui` GUI workbench (powered-off startup, 28px menu bar, 6 floating windows incl. 4-tab symbolic `Debug & Snapshots` & `Video Recording`, single-button symbolic `Bug Dump` `.zip` with `color-screen.ppm`, native file dialogs, passive 28px LED bezel, multi-head color & `--color-primary` CCU mode, 9 keymap profiles).
-- [x] `s7` Scheme configuration, custom actions, `call/cc` automation, unattended Genera 8.3 auto-installers (`scripts/genera-autoinstall.scm`, `scripts/run-genera-autoinstall.sh`, and 1.2G complete patched + all-layered-products builder `scripts/build-complete-genera-image.sh`), sparse `.snap` v2 files, COW time-travel checkpoints, portable `AF_UNIX`/Named Pipe + dual-stack TCP `debug_ctl` IPC (`xl1200-ctl.sh` / `xl1200-ctl.py`), symbolic disassembler/walker/profiler (`ivory_disasm.c`, `ivory_sym_walk.c`), and `ivory-fep-convert` (FEPFS create/extract/inject with `--text`, `--create-dist-tape`, `--wrap-simh-tap`, and pure-C11 MacIvory raw/APM/HFS multi-volume converter).
-- [x] Portable ANSI Common Lisp multi-arch assembler/disassembler (`tools/ivasm/`, SBCL/ECL/CLISP, `.IBIN` FASL codec & `unbin` CLI, 100%-coverage 56-bit FrameThrower Weitek `XL-8136`/`XL-8137` + Bank 1 ASQ microcode disassembler `ivasm disasm-asq`) and clean-room open-source XL1200 Boot PROM v1.1 (`prom/`, 1bpp framebuffer console, 3s interruptible SCSI `0..6` boot menu, FEPFS disk + ISO-9660 CD-ROM boot, split `115988`/`115989` EPROMs) + live IFEP 328 `.flod` overlay SDK (`custom-diag.flod`).
-- [x] Native Linux and MinGW-w64 Windows builds (`21/21` unit suites + `5/5` `e2e_suite.scm` verified on both Linux and Wine) plus macOS Clang portability fixes.
+- [x] Merlin-II motherboard: sparse RAM expansion (8 MW Bank 0 + Expansion Boards `#0`–`#2` up to 776 MW), shared VMEbus + Cypress VIC068 bridge (`vme_bus.c`), **Univision UDC-3400** (Intel 82786 GP/DP + dual-head SDL3), **Symbolics FrameThrower** (Photon Rev 2 512 MiB segments, 1bpp CCU primary console `--color framethrower --color-primary`, 8 MiB VRAM + BIT scanout + 5-opcode ASQ handshake + `*MAIN-QUEUE*` Command-Queue HLE), **`IVPV` Waves 1B–3 + decoupled `IVFB`** (`vme_ivpv.c`, `pv_rpc_host.c`, `vme_ivfb.c` + `lisp/xl1200-emu/`: idle yield, uncaptured multi-head mouse + IRQ4, bidirectional VMA-page RPC + `--pv-rpc-socket` external sidecar proxy, path-jailed `HOST:` DMA filesystem, clipboard/time, 1–4 head linear color), authentic console beeper (`sdl_audio.c` + `.wav` sidecar), 82C54 PIT, MK48T02 NVRAM/TOD, LEDs/Cache/IRQ, WD33C93A multi-chunk SCSI (disks, sparse COW overlays, ISO-9660 & `.CUE`/`.BIN` CD-ROMs, SIMH `.tap` tapes), Intel 82586 Ethernet (`libslirp` NAT + Linux TAP/L2 bridge verified with IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`), SCN68562 DUSCC + 8237A DMAC + 2-channel `serial_host` (incl. `script` expect mode), and 1152×880 monochrome console + SLB keyboard/mouse.
+- [x] SDL3 + `microui` GUI workbench (powered-off startup, 28px menu bar, 6 floating windows incl. 4-tab symbolic `Debug & Snapshots` & `Video Recording`, single-button symbolic `Bug Dump` `.zip` with `color-screen.ppm`, automatic SDL3 Wayland→X11/software fallback with `SDL_GetError()` diagnostics, native file dialogs, passive 28px LED bezel, multi-head color & `--color-primary` CCU mode, 9 keymap profiles).
+- [x] `s7` Scheme configuration, custom actions, `call/cc` automation, unattended Genera 8.3 auto-installers (`scripts/genera-autoinstall.scm`, `scripts/run-genera-autoinstall.sh`, and 1.2G complete patched + all-layered-products builder `scripts/build-complete-genera-image.sh` verified across 34 systems), `scripts/build-xl1200-patch-tape.sh` (`XL1200-EMU` 10 files / 124 exports + `XL1200-PATCHES`), sparse `.snap` v2 files, COW time-travel checkpoints, portable `AF_UNIX`/Named Pipe + dual-stack TCP `debug_ctl` IPC (`xl1200-ctl.sh` / `xl1200-ctl.py`), symbolic disassembler/walker/profiler (`ivory_disasm.c`, `ivory_sym_walk.c`), and `ivory-fep-convert` (FEPFS create/extract/inject with `--text`, `--create-dist-tape`, `--wrap-simh-tap`, and pure-C11 MacIvory raw/APM/HFS multi-volume converter).
+- [x] Portable ANSI Common Lisp multi-arch assembler/disassembler (`tools/ivasm/`, SBCL/ECL/CLISP, `28/28` SBCL unit tests, `34/34` CLI tests, `304/304` C↔CL golden checks, `.IBIN` FASL codec & `unbin` CLI, 100%-coverage 56-bit FrameThrower Weitek `XL-8136`/`XL-8137` + Bank 1 ASQ microcode disassembler `ivasm disasm-asq`) and clean-room open-source XL1200 Boot PROM v1.1 (`prom/`, `1,962` words / `9,860 B`, 1bpp framebuffer console, 3s interruptible SCSI `0..6` boot menu, FEPFS disk + ISO-9660 CD-ROM boot, split `115988`/`115989` EPROMs) + live IFEP 328 `.flod` overlay SDK (`custom-diag.flod`, `509 B` / `76` words).
+- [x] Native Linux and MinGW-w64 (`nixos-26.11` / `mingw-msvcrt-x86_64`, `0.9.0`) Windows builds (`21/21` unit suites + `5/5` `e2e_suite.scm` verified on both Linux and Wine), 7-volume Hardware Reference + 20 verified component datasheets, and macOS Clang portability fixes.
 
 ---
 

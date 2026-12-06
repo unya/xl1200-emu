@@ -1,6 +1,6 @@
 # Broader CPU/OS Portability, Acceleration Tiers & Release CI Plan
 
-> **Status: Future / Proposed Design Plan (Tier 3)** — Not yet implemented. Builds on the completed 3-tier Zen 4 AVX-512 & portable engine ([`docs/cpu-acceleration-plan.md`](cpu-acceleration-plan.md), [`docs/emulator/core-and-acceleration.md`](emulator/core-and-acceleration.md)). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
+> **Status: `[PARTIAL]` (Tier 2, Priority #2)** — **Completed baseline**: Linux x86-64 + self-contained Linux bundle (`nix build .#default .#linux-bundle`), Windows MinGW-w64 cross-builds on `nixos-26.11` (`pkgsCross.mingw-msvcrt-x86_64`, `nix build .#windows`) + Wine 11 (`21/21` unit suites), and macOS Clang build fixes (`emu/Makefile` Clang LTO / `_DARWIN_C_SOURCE` / `ISA_MODE=portable` on Darwin x86-64). **Remaining planned work**: generic x86-64 fast assembly tier (`x64_asm`), ARM64 (`aarch64`) Linux CI & optional NEON/ASM loop, automated GitHub Actions release CI workflows, and full macOS `.dylib` hot-reload packaging. Builds on [`docs/cpu-acceleration-plan.md`](cpu-acceleration-plan.md) and [`docs/emulator/core-and-acceleration.md`](emulator/core-and-acceleration.md); see [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
 **Priority Ordering Inside This Plan:**
@@ -50,8 +50,8 @@ Build a reproducible CI pipeline (GitHub Actions / Nix flakes) running on every 
 
 | Job | Runner / Environment | Steps & Artifacts |
 | :--- | :--- | :--- |
-| **`linux-x86_64`** | Nix (`nix develop` / `nix build .#default`) | `make -C emu clean all test` (15/15 suites, ROM-optional exit `77` = SKIP); ELF hygiene (`readelf -WS` 0 `.data`/`.bss`, `nm -D` sole export `ivory_core_get_api`, `GNU_STACK RW`, `SDL_DECOUPLED=OK`); package `ivory-xl1200-linux-x86_64.tar.gz` (+ optional AppImage). |
-| **`windows-x86_64`** | Nix `.#mingw` (`nix build .#windows`) | `make -C emu TARGET_OS=windows -j all dist-win test-win` under Wine 11 (15/15 `.exe` suites); verify PE exports (`objdump -p libivory_core.dll`) and zero stray DLL dependencies; package `ivory-xl1200-windows-x86_64.zip` from `build-win/dist/`. |
+| **`linux-x86_64`** | Nix (`nix develop` / `nix build .#default .#linux-bundle`) | `make -C emu clean all test` (21/21 suites, ROM-optional exit `77` = SKIP); ELF hygiene (`readelf -WS` 0 `.data`/`.bss`, `nm -D` sole export `ivory_core_get_api`, `GNU_STACK RW`, `SDL_DECOUPLED=OK`); package self-contained `ivory-xl1200-linux-x86_64.tar.gz` + `.run` (zero FUSE). |
+| **`windows-x86_64`** | Nix `.#mingw` (`nix build .#windows`, `nixos-26.11` / `pkgsCross.mingw-msvcrt-x86_64`) | `make -C emu TARGET_OS=windows -j all dist-win test-win` under Wine 11 (21/21 `.exe` suites); verify PE exports (`objdump -p libivory_core.dll`) and zero stray DLL dependencies; package `ivory-xl1200-windows-x86_64.zip` from `build-win/dist/`. |
 | **`portable-c11`** | Nix (`ISA_MODE=portable`) | `make -C emu clean all test ISA_MODE=portable` confirming pure C11 baseline builds with zero x86 intrinsics/assembly. |
 | **Lockstep Gate** | `test_cpu_core` + `test_snapshot_reload` | Verify bit-exact parity across `IVORY_ACCEL=portable`, `x64_asm`, `avx512_c`, and `avx512` (when host supports AVX-512). |
 
@@ -93,7 +93,7 @@ Documented for future reference (noting available test hardware is an Intel `x86
 | Phase | Verification Gate |
 | :--- | :--- |
 | **Phase 1: Generic x86-64 ASM + CI** | `IVORY_ACCEL=x64_asm` passes 10M-step + 45M-step bit-exact lockstep vs `portable` on Linux & Wine; `readelf -WS` (`0` `.data`/`.bss`) & `GNU_STACK RW`; GitHub Actions / Nix CI produces verified Linux `.tar.gz` and Windows `.zip` bundles cleanly. |
-| **Phase 2: ARM64 (`aarch64`)** | All 15 unit test suites pass on `aarch64-linux` (verifying acquire/release atomics on weak memory ordering); if Stage 2b lands, `arm64_asm` passes 10M-step lockstep vs `portable`. |
+| **Phase 2: ARM64 (`aarch64`)** | All 21 unit test suites pass on `aarch64-linux` (verifying acquire/release atomics on weak memory ordering); if Stage 2b lands, `arm64_asm` passes 10M-step lockstep vs `portable`. |
 | **Phase 3: macOS (Future)** | `make -C emu all test` passes on `x86_64-darwin` with `libivory_core.dylib` hot-reload (`test_snapshot_reload`), `SDL_VIDEODRIVER=dummy` (`test_ui_workbench`), and zero `libSDL3` linkage in `otool -L build/libivory_core.dylib`. |
 
 ---

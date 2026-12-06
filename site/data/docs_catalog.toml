@@ -30,16 +30,16 @@ homeSections = [
 "gui-scripting-windows-plan.md" = 20
 "debugger-profiler-plan.md" = 30
 "assembler-disassembler-plan.md" = 35
-"audio-plan.md" = 40
-"networking-chaosnet-plan.md" = 50
-"memory-expansion-plan.md" = 60
-"custom-boot-prom-plan.md" = 65
-"vme-bus-plan.md" = 70
+"custom-boot-prom-plan.md" = 40
+"memory-expansion-plan.md" = 50
+"vme-bus-plan.md" = 60
+"audio-plan.md" = 70
 "genera-pv.md" = 80
 "color-graphics-plan.md" = 90
-"platforms-and-ci-plan.md" = 100
-"genera-autoinstall-plan.md" = 110
-"multithreaded-io-plan.md" = 120
+"genera-autoinstall-plan.md" = 100
+"networking-chaosnet-plan.md" = 110
+"platforms-and-ci-plan.md" = 120
+"multithreaded-io-plan.md" = 130
 
 [statusOverrides]
 "cpu-acceleration-plan.md" = "done"

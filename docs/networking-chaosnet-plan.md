@@ -1,6 +1,6 @@
 # Networking Plan: Chaosnet Bridge (`cbridge`), `libslirp` Mux, Real Interface Tapping (TAP / PCAP / `veth`) & Windows L2
 
-> **Status: Future / Proposed Design Plan (Tier 1, Priority #3)** — Not yet implemented. See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the current Intel 82586, `libslirp`, and Linux TAP/AF_PACKET implementation.
+> **Status: `[PARTIAL]` (Tier 1, Priority #1)** — **Completed baseline**: Intel 82586 LAN coprocessor (`emu/src/eth_82586.c`), `libslirp` NAT (`emu/src/eth_slirp.c`), Linux TAP/`AF_PACKET` (`emu/src/eth_tap_linux.c`), and dual-node Linux bridge verification across IPv4/TCP, Chaosnet (`0x0804`), and DECnet Phase IV (`0x6003`). **Remaining planned work**: `cbridge`/`CHUDP` (`0x0804`) + `libslirp` EtherType mux, dynamic `libpcap`/Windows Npcap (`wpcap.dll`), TAP-Windows6, and macOS notes. See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the live Ethernet implementation.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`) — Host Shell Only (zero changes to `eth_82586.c` or `libivory_core` ABI)  
 **Reference Sources:** [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](hardware-reference/05-xl1200-workstation-peripherals.md), `genera-original/sys.sct/network/`, [`emu/src/eth_82586.c`](../emu/src/eth_82586.c), [`emu/src/eth_slirp.c`](../emu/src/eth_slirp.c), [`emu/src/eth_tap_linux.c`](../emu/src/eth_tap_linux.c)
@@ -41,7 +41,7 @@ flowchart LR
 
 ## 2. Core & Portability Invariants
 
-- **Zero Core Changes**: `emu/src/eth_82586.c` and `libivory_core.so`/`.dll` remain untouched (`IVORY_CORE_ABI_VERSION == 4U`).
+- **Zero Core Changes**: `emu/src/eth_82586.c` and `libivory_core.so`/`.dll` remain untouched (`IVORY_CORE_ABI_VERSION == 5U`).
 - **No Mandatory New Runtime DLLs on Windows**: `eth_pcap.c` loads `wpcap.dll` (Windows Npcap) or `libpcap.so.1` / `libpcap.so` (Linux) dynamically via `emu_dlopen` / `emu_dlsym` (`LoadLibraryA` / `GetProcAddress`), so `ivory-xl1200.exe` runs identically on machines without Npcap installed and prints a clear diagnostic if the user explicitly selects PCAP mode without Npcap.
 - **Non-Blocking Poll Discipline**: Every backend implements non-blocking `on_tx_frame` and `poll_rx_frame` (draining without stalling `emu_thread`), compatible with `emu_os.h` / Winsock2 (`WSAStartup` already initialized in `emu_ipc.c`).
 

@@ -14,7 +14,7 @@ summary: "Tagged version 0.9 (0.9.0): completed Genera paravirtualization (IVPV 
   - **Zero-Copy `HOST:` DMA Filesystem (`--pv-host-dir`)**: Exposes a path-jailed host directory tree to Genera via `IVPV` DMA descriptors (`open`, `read`, `write`, `stat`, `readdir`, `unlink`, `rename`, `mkdir`).
   - **Host Clipboard & Atomic UTC Wall Clock**: Exchanges clipboard text with SDL3 and exposes monotonic/UTC host wall-clock registers, with full `VME0` snapshot serialization and `test_vme_ivpv` (`6/6`).
 - **Decoupled `IVFB` Linear Color Card (`emu/src/vme_ivfb.c`)**: Dedicated multi-head VME A32 `0x14000000` framebuffer (`--vme-ivfb`, `--ivfb-heads 1..4`) supporting 8-bpp CLUT and 32-bpp truecolor modes, 32×32 ARGB32 hardware cursor, and independent SDL3 windows.
-- **MIT `XL1200-EMU` Genera 8.3 System (`lisp/xl1200-emu/`)**: Expanded to 10 source files and 122 exports, adding a wired 29-bit-fixnum IRQ4 ISR, `:fg 32` screen-switch daemon, `PV-VME-TRANSPORT-AGENT`, `HOST:` `fs:file-access-path` host filesystem driver, `IVFB` screen driver, and Command Processor commands.
+- **MIT `XL1200-EMU` Genera 8.3 System (`lisp/xl1200-emu/`)**: Expanded to 10 source files (9 `.lisp` modules + `xl1200-emu.system`) and 124 exports, adding a wired 29-bit-fixnum IRQ4 ISR, `:fg 32` screen-switch daemon, `PV-VME-TRANSPORT-AGENT`, `HOST:` `fs:file-access-path` host filesystem driver, `IVFB` screen driver, and Command Processor commands.
 
 ### Symbolics FrameThrower Color Graphics (Milestones 4a–4c & `--color-primary`)
 
@@ -37,7 +37,7 @@ summary: "Tagged version 0.9 (0.9.0): completed Genera paravirtualization (IVPV 
 ### Verification
 
 - **Linux Native (`SDL_AUDIODRIVER=dummy make -C emu clean all test test-e2e`)**: `21/21` unit test suites passed (including `test_vme_ivpv` and `test_vme_framethrower`), `6/6` puppet E2E checks passed, and live `fep330/rom.dump` `e2e_suite.scm` checks passed.
-- **Windows MinGW-w64 + Wine (`TARGET_OS=windows all dist-win test-win`)**: `21/21` Windows `.exe` unit test suites passed under Wine (`0` skipped).
-- **`tools/ivasm/` & `prom/`**: `28/28` SBCL unit tests (including Weitek XL-8136/XL-8137 + Bank 1 ASQ decode and polarity checks), `34/34` CLI tests, `304/304` C↔CL golden checks, and clean `prom/` rebuild.
-- **Datasheets, Site & Nix Packaging**: `20/20` datasheets verified (`./scripts/fetch-assets.sh --datasheets --check`), `hugo --noBuildLock --source site --minify` succeeded with zero warnings, `./scripts/check-human-prose.sh --against origin/master` passed, and `nix build --no-link .#site .#default .#windows .#linux-bundle` built cleanly at version `0.9.0`.
+- **Windows MinGW-w64 + Wine (`TARGET_OS=windows all dist-win test-win`, Nix `nixos-26.11` `mingw-msvcrt-x86_64`)**: `21/21` Windows `.exe` unit test suites passed under Wine (`0` skipped).
+- **`tools/ivasm/` & `prom/`**: `28/28` SBCL unit tests (including Weitek XL-8136/XL-8137 + Bank 1 ASQ decode and polarity checks), `34/34` CLI tests, `304/304` C↔CL golden checks, and clean `prom/` rebuild (`custom-rom.dump` `9,860 B` / `1,962` words, `custom-diag.flod` `509 B` / `76` words).
+- **Datasheets, Site & Nix Packaging**: `20/20` datasheets verified (`./scripts/fetch-assets.sh --datasheets --check`), `hugo --noBuildLock --source site --minify` succeeded with zero warnings, `./scripts/check-human-prose.sh --against origin/master` passed, and `nix build --no-link .#site .#default .#windows .#linux-bundle` (`nixos-26.11`) built cleanly at version `0.9.0`.
 - **ELF/ABI v5 Hygiene**: `0` writable `.data`/`.bss` bytes across `emu/build/obj/core/*.o`; `libivory_core.so` exports only `ivory_core_get_api` and links only `libc`/`libm`.

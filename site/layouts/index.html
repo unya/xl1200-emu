@@ -142,7 +142,7 @@
         {{- range $sec := $catalog.homeSections }}
           {{- $items := where $docs "section" $sec -}}
           {{- if $items }}
-          {{- $limit := cond (eq $sec "Plans & Roadmap Specs") 12 8 -}}
+          {{- $limit := cond (eq $sec "Plans & Roadmap Specs") 16 10 -}}
           <div class="doc-group-box">
             <h3>{{ $sec }}</h3>
             <ul>

@@ -1,6 +1,6 @@
 # XL1200 SCSI/CD-ROM Boot PROM & IFEP Overlay Plan (`prom/`)
 
-> **Status: `[DONE]` (Tier 1.5, Priority #6)** — Implemented and verified end-to-end across Gates 1A, 1B (`FEP7:` SCSI disk + split 64 KiB `115988`/`115989` EPROMs), 1C (`CART11:` ISO-9660 CD-ROM), 2A ([`docs/fep-internals-and-overlays.md`](fep-internals-and-overlays.md)), and 2B (live `custom-diag.flod` overlay command `"Show Emulator Info"` at `FEP Command:`). **Depends on:** [`docs/assembler-disassembler-plan.md`](assembler-disassembler-plan.md) (`tools/ivasm/`). Zero `libivory_core` ABI changes. See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
+> **Status: `[DONE]`** — Implemented and verified end-to-end across Gates 1A, 1B (`FEP7:` SCSI disk + split 64 KiB `115988`/`115989` EPROMs), 1C (`CART11:` ISO-9660 CD-ROM), 2A ([`docs/fep-internals-and-overlays.md`](fep-internals-and-overlays.md)), and 2B (live `custom-diag.flod` overlay command `"Show Emulator Info"` at `FEP Command:`). **Depends on:** [`docs/assembler-disassembler-plan.md`](assembler-disassembler-plan.md) (`tools/ivasm/`). Zero `libivory_core` ABI changes. See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
 
 **Target Artifact:** Clean-room Ivory Rev 4/4A Boot PROM (`prom/`) + IFEP internals guide & sample `.flod` overlay  
 **Hardware & Format References:** [`docs/boot-rom.md`](boot-rom.md), [`docs/fep-rom-structure.md`](fep-rom-structure.md), [`docs/fep-architecture-and-boot-lifecycle.md`](fep-architecture-and-boot-lifecycle.md), [`docs/ifep-file-formats-and-decompilation.md`](ifep-file-formats-and-decompilation.md), [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](hardware-reference/04-merlin-ii-core-and-vmebus.md), [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](hardware-reference/05-xl1200-workstation-peripherals.md)
@@ -128,7 +128,7 @@ Once `ivasm disasm` supports `:ifep-fep` and `:ifep-flod` containers, Phase 2 pe
 ### 3.2 Deliverable: Clean-Room `.flod` Overlay SDK & Demo Command
 
 - Authored [`prom/overlays/ifep328-sdk.lisp`](../prom/overlays/ifep328-sdk.lisp) (IFEP 328 Kernel UID, resident `FORMAT` `0xF8016448`, default command handler `0xF80130BA`, `:EXECUTE` selector `0xF900018C`, Merlin-II PMAs) and [`prom/overlays/hello-overlay.lisp`](../prom/overlays/hello-overlay.lisp) using `ivasm`'s `:ifep-flod` backend and `(def-ivory-string ...)` macro.
-- Assembled `prom/build/custom-diag.flod` (494 bytes), injected into a test FEPFS disk image via `ivory-fep-convert --inject`, registered with `Scan FEP7:>custom-diag.flod.1`, and executed `Show Emulator Info` live at `FEP Command:` inside `ivory-xl1200`.
+- Assembled `prom/build/custom-diag.flod` (509 bytes, 76 words), injected into a test FEPFS disk image via `ivory-fep-convert --inject`, registered with `Scan FEP7:>custom-diag.flod.1`, and executed `Show Emulator Info` live at `FEP Command:` inside `ivory-xl1200`.
 
 ---
 
@@ -136,7 +136,7 @@ Once `ivasm disasm` supports `:ifep-fep` and `:ifep-flod` containers, Phase 2 pe
 
 | Gate | Command / Scenario | Verified Result |
 | :--- | :--- | :--- |
-| **Gate 1A — PROM Container Validity** | `make -C prom all inspect` | **PASS** — Assembles checksum-valid `prom/build/custom-rom.dump` (5,295 B, 1,049 words) and split 64 KiB `115988-custom.bin`/`115989-custom.bin`, accepted by `emu/src/loader.c` with zero warnings. |
+| **Gate 1A — PROM Container Validity** | `make -C prom all inspect` | **PASS** — Assembles checksum-valid `prom/build/custom-rom.dump` (9,860 B, 1,962 words, v1.1) and split 64 KiB `115988-custom.bin`/`115989-custom.bin`, accepted by `emu/src/loader.c` with zero warnings. |
 | **Gate 1B — SCSI Hard Disk Boot (`FEP7:`)** | `ivory-xl1200 --rom prom/build/115988-custom.bin --rom-hi prom/build/115989-custom.bin --disk <genera-fepfs.dsk>` | **PASS** — Boots cleanly through WD33C93A SCSI DMA into `FEP Command:`, `Show Version` prints `FEP version 328 (IFEP Kernel 328.23, IFEP Utilities 328.4) running in RAM`, Merlin-II Cache Control verified = `2`. |
 | **Gate 1C — ISO-9660 CD-ROM Boot (`CART11:`)** | `ivory-xl1200 --rom prom/build/custom-rom.dump --cdrom <genera-8.3.iso>` (no disk attached) | **PASS** — Probes Target 4, reads LBA 17 Boot Record (with LBA 16 PVD fallback), reblocks 2,048B → 1,280B across boundaries, verifies ones-complement checksum, and boots `I325_BOL.FEP;11` to `FEP Command:` with `[Default FEP11:>*.*.newest]` recognized. |
 | **Gate 2A — IFEP Internals Doc** | [`docs/fep-internals-and-overlays.md`](fep-internals-and-overlays.md) | **PASS** — Complete clean-room reference of Boot PROM handoff, `.fep` container format, `.flod` overlay binary layout, Kernel UID check, `entry-rest-accepted` dispatch, and resident `FORMAT` ABI (zero Symbolics binaries committed). |

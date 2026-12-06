@@ -12,23 +12,24 @@ From-scratch SDL3 scancode mapping (`emu/src/keymap.c`, routed by `emu/src/sdl_c
 
 ## 1. Mouse Capture, Top Menu Bar & Passive LED Bezel
 
-The GUI window separates interactive controls into a **22px `microui` top menu bar** (auto-hidden in fullscreen) while keeping the **28px XL1200 hardware LED bezel** strictly passive so `.y4m` recordings and screenshots remain pure hardware captures:
+The GUI window separates interactive controls into a **28px `microui` top menu bar** (auto-hidden in fullscreen) while keeping the **28px XL1200 hardware LED bezel** strictly passive so `.y4m` recordings and screenshots remain pure hardware captures:
 
 | Control | Action |
 |---|---|
 | **Left-Click inside VRAM display** *(when powered on, unpaused, and no menu/window hovered)* | Enter relative hardware mouse capture (`CAP` badge lights cyan on the LED bezel) |
+| **Uncaptured Multi-Head Mouse (`--vme-ivpv`)** *(when `XL1200-EMU` activates `PV_CTRL_ABS_MOUSE_EN`)* | Host pointer tracks directly across monochrome and VME color windows without click-to-capture, including 3-button clicks and scroll wheel |
 | **Tap `Right-Ctrl` alone** *(press & release with no other key/click)* | Release mouse capture cleanly |
 | **Hold `Right-Ctrl` + key or mouse click** | Sends **`Hyper`** (`Right-Hyper`, `0016`) chord **without** dropping mouse capture |
 | **3-Button Symbolics Mouse** | Host Left = L, Middle = M, Right = R *(emits SLB `%TYPE-MOUSE-SWITCH` / `%TYPE-MOUSE-MOVE`)* |
-| **`F11`** *(when uncaptured and no UI textbox is focused)* | Toggle fullscreen mode (hides the 22px top menu bar; also available under **View → Toggle Fullscreen**) |
-| **Top Menu Bar: `Machine`** | **Configure Machine...** (Machine Setup: Identity & NVRAM, Firmware & Memory w/ split PROM `115988`+`115989` pickers, **Save & Power On**), Open/Save `.scm`, **Power On** / **Pause / Resume**, **Send NMI (Drop to FEP)**, **Warm VME Reset**, **Cold Power Reset**, **Quit** |
-| **Top Menu Bar: `Media`** | **SCSI & Disk Manager...** (SCSI Targets `0..6`, Attach/Detach, 2-click overlay Commit/Reset, FEPFS/blank/tape creation & inspection) plus quick **CD-ROM (ID 4)** and **Tape (ID 5)** Insert/Create/Eject |
+| **`F11`** *(when uncaptured and no UI textbox is focused)* | Toggle fullscreen mode (hides the 28px top menu bar; also available under **View → Toggle Fullscreen (F11)**) |
+| **Top Menu Bar: `Machine`** | **Configure Machine...** (Machine Setup: Identity & NVRAM, Firmware & Memory w/ split PROM `115988`+`115989` pickers, RAM banks up to 776 MW, VME cards & Console Audio, **Save & Power On**), Open/Save `.scm`, **Power On** / **Pause / Resume**, **Send NMI (Drop to FEP)**, **Warm VME Reset**, **Cold Power Reset**, **Quit** |
+| **Top Menu Bar: `Media`** | **Configure SCSI Disks...**, **Disk & Image Tools...** (SCSI Targets `0..6`, Attach/Detach, 2-click overlay Commit/Reset, FEPFS/blank/tape creation, MacIvory/VHD conversion & inspection), plus quick **CD-ROM (ID 4)** and **Tape (ID 5)** Insert/Create/Eject |
 | **Top Menu Bar: `Net & Serial`** | **Network & Serial...** (`libslirp` User NAT / Linux TAP / Off, `hostfwd` rules, and live DUSCC Ch.A / Ch.B serial backend configuration) |
-| **Top Menu Bar: `Actions` / `Debug` / `View`** | Custom `s7` `(define-action ...)` entries & script loader; **Debug & Snapshots** / **`s7` Lisp REPL** / `.snap` / `.y4m` / hot-reload; **Fullscreen**, **Overscan Trim**, **Status LED Bezel**, and **Keyboard Mapping** |
-| **Top Menu Bar Right Controls** | Active `s7` task spinner + **`[Stop Task]`**, **`[Power On]`** / **`[Pause]`** / **`[Resume]`**, **`[KM:<TAG>]`** quick keymap switcher, and capture/power status hint |
-| **Passive 28px Hardware LED Bezel** *(bottom)* | Displays `PANEL PWR`, `MAIN FAULT/RUN/U1/U0`, `I/O +12V/RCV/CD/XMT/SCSI` LEDs and passive status pills (`POWER OFF`, `PAUSED`, `HALT`, `CAP`, `LED:0xX`, `NET:*`, `TAPE`/`TP:-`, `CD`/`CD:-`, `DISK:*`, `KM:<TAG>`) |
+| **Top Menu Bar: `Actions` / `Debug` / `View`** | Custom `s7` `(define-action ...)` entries & script loader; **Debug & Snapshots** / **`s7` Lisp REPL** / `.snap` / `.y4m` / **`Save Bug Dump (.zip)...`** / hot-reload; **Fullscreen**, **Overscan Trim**, **Status LED Bezel**, **Large UI Font (18px)**, **Video Recording...**, **Keyboard Mapping...**, **Show Color Monitor**, **B&W Console (Debug)** *(in `--color-primary` mode)*, and **Mute Console Audio** |
+| **Top Menu Bar Right Controls** | Active `s7` task spinner + **`[Stop Task]`**, crimson **`[Stop REC mm:ss]`** *(while recording)*, **`[Bug Dump]`**, **`[Power On]`** / **`[Pause]`** / **`[Resume]`**, **`[KM:<TAG>]`** quick keymap switcher, and capture/power status hint |
+| **Passive 28px Hardware LED Bezel** *(bottom)* | Displays `PANEL PWR`, `MAIN FAULT/RUN/U1/U0`, `I/O +12V/RCV/CD/XMT/SCSI` LEDs and passive status pills (`CAP`, `POWER OFF`/`PAUSED`/`HALT`, `LED:0xX`, `NET:*`, `TAPE`/`TP:-`, `CD`/`CD:-`, `DISK:*`, `KM:<TAG>`) |
 
-> Headless and IPC control equivalents are available via `./scripts/xl1200-ctl.sh` (`keymap`, `keymap list`, `keymap set <name>`, `power-reset`, `reset`, `nmi`, `scsi attach/detach`, etc.).
+> Headless and IPC control equivalents are available via `./scripts/xl1200-ctl.sh` (Unix) and `python3 scripts/xl1200-ctl.py` (Linux/macOS/Windows: `keymap`, `keymap list`, `keymap set <name>`, `power-reset`, `reset`, `nmi`, `scsi attach/detach`, `audio`, `vme-list`, `pv-status`, etc.).
 
 ---
 

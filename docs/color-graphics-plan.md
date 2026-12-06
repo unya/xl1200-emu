@@ -57,7 +57,7 @@ All changes must preserve the invariants in [`emu/AGENTS.md`](../emu/AGENTS.md) 
   - `Bug Dump` (`bug_report.c`): Automatically includes `color-screen.ppm` in the diagnostic `.zip` when a color board is active; `Video Recording` can optionally select the color head as capture target.
 - **CLI options in `main.c`**:
   - `--color univision[:<hex_base>]` (default base `0x90000000`; dual-head only on stock Genera 8.3)
-  - `--color framethrower[:<hex_base>]` (default base per `probe.ibin`)
+  - `--color framethrower[:<hex_base>]` (default base `0x20000000` dual-head / `0x00000000` with `--color-primary` CCU)
   - `--color-primary` (single-head CCU mode; valid only with `--color framethrower`)
   - `--color-headless` (attach VME board without opening an SDL3 window — for automated tests)
 
@@ -99,18 +99,18 @@ All changes must preserve the invariants in [`emu/AGENTS.md`](../emu/AGENTS.md) 
     3. **Upgrade when Color System loads**: `color/commands.lisp.~17~:144-145` calls `cli::maybe-move-cad-buffer-console` (`sys/console.lisp:480-501`), setting `color-loaded-p = t` and calling `tv:recompute-and-replace-screen` (`window/wholin.lisp:974-997`). `framethrower-ccu-console`'s `console-screen-create` (`i-sys/console.lisp:595-614`) clears `tv:who-line-run-light-loc`, registers `(:photon slotno)`, creates an 8-bit `color:photon-fb-screen` + `color:color-who-line-screen`, reparents all windows, and moves `tv:mouse-sheet` onto the new color `tv:main-screen`.
 
 ### 4.4 `IvoryCoreApi` Additions (`IVORY_CORE_ABI_VERSION = 5U`, shared with [`docs/vme-bus-plan.md`](vme-bus-plan.md))
-Add opaque VME/color hooks to [`emu/include/ivory_core_api.h`](../emu/include/ivory_core_api.h):
-- `vme_attach_univision(MerlinBoard *board, uint32_t base_addr)`
-- `vme_attach_framethrower(MerlinBoard *board, uint32_t base_addr)`
-- `vme_get_color_display_info(const MerlinBoard *board, uint32_t head_idx, VmeDisplayInfo *out)`
-- `vme_render_color_rgba(MerlinBoard *board, uint32_t head_idx, uint32_t *rgba_out, uint32_t max_pixels)`
+Opaque VME/color hooks exposed in [`emu/include/ivory_core_api.h`](../emu/include/ivory_core_api.h):
+- `vme_univision_attach(MerlinBoard *board, uint32_t vme_base, uint32_t width, uint32_t height, uint8_t default_bpp, uint32_t *out_slot)`
+- `vme_framethrower_attach(MerlinBoard *board, uint32_t vme_base, uint32_t width, uint32_t height, bool ccu_primary, uint32_t *out_slot)`
+- `vme_bus_get_display_info(const VmeBus *bus, uint32_t slot_index, uint32_t head_idx, VmeDisplayInfo *out)`
+- `vme_bus_render_rgba(const VmeBus *bus, uint32_t slot_index, uint32_t head_idx, uint32_t *rgba_out, uint32_t max_pixels)`
 
 ### 4.5 Debug & Snapshot Integration
 - **`debug_ctl.c` / `scripts/xl1200-ctl.sh`**:
-  - `color-status`: Prints attached VME color board(s), base address, resolution, bpp, LUT/overlay mode, active dirty/write counters, and 82786/ASQ status.
-  - `dump-color-ppm <path>`: Dumps the current composited RGB24 color screen to a PPM image for headless visual verification.
+  - `vme-list`: Prints attached VMEbus slots (including Univision / FrameThrower / IVPV / IVFB), base address, size, display head geometry/bpp, and IRQ masks.
+  - `color-dump [head] <path.ppm>`: Dumps the current composited RGB24 color screen head (`0..3`) to a P6 PPM image for headless visual verification.
 - **`snapshot.c`**:
-  - Add an optional tagged chunk (`SNAP_CHUNK_VME_COLOR`) storing board type, base address, register state, RAMDAC LUTs, overlay planes, and compressed/dirty-tracked color VRAM pages.
+  - Tagged trailing chunks (`VME0` / `SNAP_CHUNK_VME_MAGIC`) storing per-card state (board type, base address, register state, RAMDAC LUTs, overlay planes, and sparse/compressed color VRAM pages).
 
 ---
 
@@ -184,10 +184,10 @@ Implemented in `emu/src/vme_univision.c` (verified by `12/12` unit tests in `emu
 ### 6.1 Architectural Summary (Verified from Static Disassembly)
 FrameThrower is a multi-board VMEbus A32D32 (`AM = 0x09`) graphics system (1–4 **Photon** boards + optional **AVP** video processor boards), addressed via 32-bit VME word addresses (`lsh 2` → byte address; local slot `bit 23 = 1`, `<22:20> = slot 0..7`; global broadcast `<23:20> = 0x7` gated by `MAIN-CONTROL.GLOBAL-ACCESS-ENA` bit 12):
 - **ID-PROM (`+0x00840000`, low byte `<7:0>`)**: Checkwords `0xAA` (`+0`), `0x55` (`+1`), `0x00` (`+30`), `0xFF` (`+31`); 32-bit LE Part Numbers (`+3..+6`): `0x00029B69` (or `0`) = **`PHOTON`**, `0x00029B83` = **`NTSC/PAL-AVP`**, `0x00029B9F` = **`601-AVP`**, `0x00029BA5` = **`UNIVERSAL-AVP`**; 32-bit LE serial number (`+7..+10`): `< 400` ⇒ Rev 1, `>= 400` ⇒ Rev 2.
-- **Photon board**: 8 MB VRAM/board (1–4 boards = 8/16/24/32 MB; folded 32-bit or unfolded 8-bit), 8 Drawing Processors (`MODE-0` DP registers: `PLANE-MASK-0..3`, `DP-ALU-0..3`, `FILL-DATA-A/B-0..3`, `DP-CONFIGURATION`, Fill windows `+0x80000`/`+0x100000`/`+0x180000`), VRAM Plane (`0x10B`) / Pixel (`0x00B`) / Component (`0x20B`) modes (`DISPLAY-MEMORY-MODE-0..7` at `+0x00840200..207`, `#o41001000`), `RAMDAC-CONTROL-0..3` (`+0x00840360..363`, `#o41001540..1543`, 4×8-bit parallel RGBA RAMDACs with 10-bit auto-inc address, 1024-entry primary + 256-entry alt + 32-entry overlay + regs `0x200..0x20C`), 16+ KW Scratchpad (`+0x00800000`), and the **ASQ** executing 56-bit microcode from `MICROCODE-BANK-0` (`+0x00880000` `<31:0>`) + `MICROCODE-BANK-1` (`+0x008C0000` `<55:32>`), loaded from `microload-74.ibin` (1.87 MB, 344 records interpreted via 8 opcodes `0..7`).
+- **Photon board**: 8 MB VRAM/board (1–4 boards = 8/16/24/32 MB; folded 32-bit or unfolded 8-bit), 8 Drawing Processors (`MODE-0` DP registers: `PLANE-MASK-0..3`, `DP-ALU-0..3`, `FILL-DATA-A/B-0..3`, `DP-CONFIGURATION`, Fill windows `+0x80000`/`+0x100000`/`+0x180000`), VRAM Plane (`0x10B`) / Pixel (`0x00B`) / Component (`0x20B`) modes (`DISPLAY-MEMORY-MODE-0..7` at `+0x00840200..207`, `#o41001000`), 2× `L1A3707` VDP + 4× Brooktree **`Bt462KG135`** parallel RGBA RAMDACs (`RAMDAC-CONTROL-0..3` at `+0x00840360..363`, `#o41001540..1543`, 10-bit auto-inc address, 1024-entry primary + 256-entry alt + 32-entry overlay + regs `0x200..0x20C`), 32 KW Scratchpad (`+0x00800000`), and the **ASQ** — confirmed from Photon board silicon (`PCBA 170857`) to combine a **Weitek `XL-8136` PSU**, **Weitek `XL-8137` 32-bit IPU**, and custom **`PHOTON ASQ` ASIC** (plus optional **Weitek `XL-3132` FPU**) executing 56-bit horizontal microinstructions from `MICROCODE-BANK-0` (`+0x00880000` `<31:0>` Weitek XL-8000 word) + `MICROCODE-BANK-1` (`+0x008C0000` `<23:0>` Photon horizontal control word), loaded from `microload-74.ibin` (1.87 MB, 344 records interpreted via 8 opcodes `0..7`).
 - **AVP boards**: Full register maps for NTSC/PAL-AVP, 601-AVP, and Universal-AVP are documented in [`docs/hardware-reference/07-vme-color-graphics.md`](hardware-reference/07-vme-color-graphics.md).
 
-Because the 56-bit ASQ microcode ISA is undocumented in primary sources while all host-visible registers, BIT scanout structures, and 289 `*UCODE-EXTERNALS*` command-queue opcodes are now completely specified in Volume 7, implement FrameThrower in **three incremental milestones**:
+FrameThrower was implemented in **three incremental milestones** (using native-C Command-Queue HLE for speed, while `tools/ivasm/bin/ivasm disasm-asq` separately decodes **100% (`153,198 / 153,198` words, `0` unknown)** of `microload-74.ibin` and `418 / 418` words of `i328-framethrower.sync.~1~` for hardware verification):
 
 ### 6.2 Milestone 4a: Static Disassembly `[DONE]` & Direct Console Bring-Up (`framethrower-ccu-console`) `[DONE]`
 1. **`[DONE]` Reverse-engineer register map from Genera `.ibin`s**: Completed via `tools/ivasm/` `unbin` (`17/17` lossless round-trip verified across all 16 `.ibin` drivers + `ifep/i328-framethrower.sync.~1~`) and documented in [`docs/hardware-reference/07-vme-color-graphics.md`](hardware-reference/07-vme-color-graphics.md).
@@ -205,7 +205,7 @@ Because the 56-bit ASQ microcode ISA is undocumented in primary sources while al
   - **10-word BIT `VIDEO-BLOCK` scanout** walking `*BIT-QUEUE*` (`0x1000..0x17FF`, headed by `*BIT-FRAME-POINTER*` at `0x403F`) to decode height, width, `ENCODE-MAP-MODE` (32/16/8/1-bit + alt/overlay maps), scanout base, and overlay offsets.
 
 ### 6.4 Milestone 4c: Command-Queue Acceleration (HLE Recommended over ASQ LLE) `[DONE]`
-- **Strong Recommendation — Command-Queue HLE**: The 56-bit ASQ microcode ISA in `microload-74.ibin` is undocumented in primary sources, whereas all **289 `*UCODE-EXTERNALS*` opcodes (`0..288`)** and their exact `*MAIN-QUEUE*` packet layouts are documented in [`docs/hardware-reference/07-vme-color-graphics.md`](hardware-reference/07-vme-color-graphics.md).
+- **Command-Queue HLE (Verified Against Decoded ASQ Microcode)**: While the 56-bit Weitek `XL-8136`/`XL-8137` + Photon Bank-1 ASQ microcode in `microload-74.ibin` is now 100% decoded by `ivasm disasm-asq` ([`docs/hardware-reference/07-vme-color-graphics.md`](hardware-reference/07-vme-color-graphics.md) §8.4), executing the **289 `*UCODE-EXTERNALS*` opcodes (`0..288`)** via native-C `*MAIN-QUEUE*` HLE runs dramatically faster than cycle-level ASQ LLE:
   - Accept microcode downloads into `MICROCODE-BANK-0/1` without faulting.
   - When Genera atomically (`SYS:WITHOUT-ABORTS`) overwrites `[QFP+0]` with a 32-bit opcode (`0..288`) followed by args and a trailing `*EXECUTE-WAIT` (`1`), execute the command natively in C on Photon VRAM and advance `*FRAME-POINTER*` (`0x403D`).
   - Implementing ~12–15 hot opcodes (`9..20`, `26`/`29`, `245..261`) covers `photon-fb-mixin` accelerated drawing (`remote-drawing-enabled = t`) at native C speed.
@@ -224,11 +224,11 @@ Because the 56-bit ASQ microcode ISA is undocumented in primary sources while al
 1. **Univision E2E**:
    - Boot Genera 8.3 with `--color univision`.
    - Evaluate `(color:find-univision-controllers)` → detects `(:univision #x90000000 nil)`.
-   - Create an 8-bit and 32-bit color screen (`color:make-color-screen`), draw primitives and windows, verify via `dump-color-ppm` and interactive SDL3 Color window.
+   - Create an 8-bit and 32-bit color screen (`color:make-color-screen`), draw primitives and windows, verify via `color-dump` and interactive SDL3 Color window.
    - Test both `remote-drawing-enabled = nil` (CPU direct) and `t` (82786 GP accelerated).
 2. **FrameThrower E2E**:
    - Configure `MERLIN-NVRAM-FEP-OPTIONS` (`+5 = 2` FrameThrower, valid checksum at `+4`) and install `i328-framethrower.sync.~1~` on FEP disk (`Install Color Startup File` → `labl-color-startup-dpn`), cold-boot with `--color framethrower --color-primary`, and verify IFEP initializes the Sony 1280×1024 display and renders the cold-load stream with SLB input on I/O Board 0 Ch.A.
-   - Boot Genera 8.3, verify 1-bit `framethrower-ccu-console` (`tv:single-bit-vme-direct-main-screen`), then load Color System and verify `cli::maybe-move-cad-buffer-console` upgrades the console to 8-bit `color:photon-fb-screen` + `color:color-who-line-screen` with working software XOR mouse cursor and `dump-color-ppm` output.
+   - Boot Genera 8.3, verify 1-bit `framethrower-ccu-console` (`tv:single-bit-vme-direct-main-screen`), then load Color System and verify `cli::maybe-move-cad-buffer-console` upgrades the console to 8-bit `color:photon-fb-screen` + `color:color-who-line-screen` with working software XOR mouse cursor and `color-dump` output.
 
 ### 7.3 Build & ABI Hygiene Gates
 After every phase:
@@ -245,9 +245,9 @@ readelf -WS emu/build/obj/core/*.o | awk '$2==".data" || $2==".bss" { if ($6 != 
 
 | File | Action | Purpose |
 |---|---|---|
-| `emu/include/ivory_hw.h` | Edit | Merlin-II VME/VIC068 register offsets, Univision & FrameThrower hardware constants |
-| `emu/include/ivory_emu.h` | Edit | `VmeBus *vme` in `MerlinBoard` (using 1 `_reserved` slot), `VmeDisplayInfo` |
-| `emu/include/ivory_core_api.h` | Edit | Bump `IVORY_CORE_ABI_VERSION` to `5U`, add VME attach & color scanout API |
+| `emu/include/ivory_hw.h` | Done | Merlin-II VME/VIC068 register offsets, Univision & FrameThrower hardware constants |
+| `emu/include/ivory_emu.h` | Done | `VmeBus *vme` in `MerlinBoard` (using 1 `_reserved` slot), `VmeDisplayInfo` |
+| `emu/include/ivory_core_api.h` | Done | Bump `IVORY_CORE_ABI_VERSION` to `5U`, add VME attach & color scanout API |
 | `emu/src/vme_bus.c` | Done | Merlin-II VMEbus bridge (direct window, polled access, shuffle, VIC068 BERR/IRQ) |
 | `emu/src/vme_univision.c` | Done | Univision UDC-3400 (registers, 3× Bt458 RAMDACs, overlays, Intel 82786 GP + DP engine) |
 | `emu/src/vme_framethrower.c` | Done | Symbolics FrameThrower (Photon ID-PROM, RAMDAC, sync banks, VRAM, BIT scanout, HLE queue) |

@@ -69,7 +69,7 @@ Both `i328-kernel.fep` (193 pages, 247,040 bytes) and `i325-bol.fep` (305 pages,
 
 ### 3.1 FEPFS SCSI Disk (`FEP7:`, Target 0, 1,280-Byte Sectors)
 - **Block 0 (`LABL`)**: 1,280-byte raw disk label.
-  - `w[0] == 0x4C41424C` (`"LABL"` in little-endian bytes `4C 42 41 4C`).
+  - `w[0] == 0x4C42414C` (`"LABL"` in little-endian bytes `4C 41 42 4C`).
   - `w[53]` (`fep_dpn`): physical block number of the kernel's `FEPF` file header block (not raw `.fep` Page 0).
 - **`FEPF` file header block**:
   - `w[0] == 0x46455046` (`"FEPF"`).
@@ -183,7 +183,8 @@ Although stock Symbolics overlays use Huffman-compressed `DTP-STRING-INSTANCE` (
 ## 6. Building, Injecting & Running a Custom `.flod` Overlay
 
 ```bash
-# 1. Assemble both the clean-room Boot PROM and the sample diagnostic overlay
+# 1. Assemble both the clean-room Boot PROM (custom-rom.dump: 9,860 B / 1,962 words)
+#    and the sample diagnostic overlay (custom-diag.flod: 509 B / 76 words)
 make -C prom all inspect
 
 # 2. Copy a bootable XL1200 FEPFS disk image (never modify your master image in place)

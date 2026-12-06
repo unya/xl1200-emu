@@ -78,7 +78,7 @@ All Ivory / Merlin-II systems share these wired Zone 31 physical structures mand
 | `0x07FE0040..0x07FEFFFF` | `0xFFFE0040` | `#o777400100` | 64 KW − 64 W | **Boot PROM Space** (split EPROMs `115988` low ‖ `115989` high); CPU cold reset vector at `0x07FE0040` (`#o777400100`, Even phase) |
 | `0x07FF0000..0x07FFFFFF` | `0xFFFF0000` | `#o777600000` | 64 KW | Reserved I-Bus / Spy diagnostic space |
 
-For `IFEP promJ` (`fep330/rom.dump`), the sectioned PROM loader unpacks firmware sections directly into wired Zone 31 RAM (`0xF8001000..0xF80071F2`) and enters cold boot at `0xF8007162` (see [Volume 5, Section 9](hardware-reference/05-xl1200-workstation-peripherals.md#9-physical-fep-cold-boot-ifep-promj-split-eproms)).
+For `IFEP promJ` (`fep330/rom.dump`), the sectioned PROM loader unpacks firmware sections directly into wired Zone 31 RAM (`0xF8001000..0xF80071F2`) and enters cold boot at `0xF8007162` (see [Volume 5, Section 9](hardware-reference/05-xl1200-workstation-peripherals.md#9-two-stage-cold-boot-boot-rom--ifep-prom-device-prom-split-eproms)).
 
 ---
 

@@ -1,6 +1,6 @@
 # Multi-Architecture Common Lisp Assembler & Disassembler Plan (`tools/ivasm/`)
 
-> **Status: Implemented (`[DONE]` — Phases 1–3; Phase 4 standalone ECL packaging deferred)** — Implemented as zero-dependency portable ANSI Common Lisp (`tools/ivasm/`, ASDF system `ivasm` + pure-CL `src/load.lisp`) verified on **SBCL**, **ECL**, and **CLISP**, with 100% C ↔ CL S-expression parity (`304/304`) against `emu/src/ivory_disasm.c`, full 42-opcode `.ibin`/`.sync` FASL v5 authoring + `unbin` reverse-engineering views (`--forms`, `--disasm-only`, `--summary`, `--fn`, `--no-annotate`, inline annotations), and 0-byte-diff round-trips on authentic `IFEP promJ`, `.fep`, `.flod`, and `1,354/1,354` Genera `.ibin`/`.sync` binaries. See [`docs/ROADMAP.md`](ROADMAP.md) and [`docs/ivory-assembler.md`](ivory-assembler.md).
+> **Status: `[DONE]` — Implemented (Phases 1–3 + FrameThrower `disasm-asq`; Phase 4 standalone ECL packaging deferred)** — Implemented as zero-dependency portable ANSI Common Lisp (`tools/ivasm/`, ASDF system `ivasm` + pure-CL `src/load.lisp`) verified on **SBCL**, **ECL**, and **CLISP** (`28` SBCL unit tests), with 100% C ↔ CL S-expression parity (`304/304`) against `emu/src/ivory_disasm.c`, full 42-opcode `.ibin`/`.sync` FASL v5 authoring + `unbin` reverse-engineering views (`--forms`, `--disasm-only`, `--summary`, `--fn`, `--no-annotate`, inline annotations), 100% 56-bit FrameThrower Photon ASQ microcode disassembly (`disasm-asq` decoding `153,198/153,198` words of `microload-74.ibin` and `418/418` words of `i328-framethrower.sync.~1~` on Weitek `XL-8136`/`XL-8137` + Photon Bank-1), and 0-byte-diff round-trips on authentic `IFEP promJ`, `.fep`, `.flod`, and `1,354/1,354` Genera `.ibin`/`.sync` binaries. See [`docs/ROADMAP.md`](ROADMAP.md) and [`docs/ivory-assembler.md`](ivory-assembler.md).
 
 **Target Toolchain:** Standalone portable ANSI Common Lisp (`tools/ivasm/`, ASDF system `ivasm`) — zero `libivory_core` ABI impact  
 **Reference Sources:** [`emu/include/ivory_hw.h`](../emu/include/ivory_hw.h), [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](instruction-set-lexicon.md), [`docs/boot-rom.md`](boot-rom.md), [`docs/ifep-file-formats-and-decompilation.md`](ifep-file-formats-and-decompilation.md), and local-only `genera-original/sys.sct/i-compiler/`
@@ -26,7 +26,7 @@ flowchart TD
     subgraph IVASM["tools/ivasm/ (Portable ANSI CL: SBCL + ECL + CLISP)"]
         CORE["Core Engine<br/>cl:read IR, Multi-Pass Label/Branch Solver,<br/>CLOS Architecture &amp; Container Protocols"]
         IVORY["Arch Backend: :ivory-rev4<br/>256 Opcodes, Formats 1-4, Fullwords,<br/>CDR-JUMP / Halfword Packer, Macros"]
-        FT["Arch Backend: :framethrower (Future)<br/>AVP Sync Microcode &amp; Photon ASQ"]
+        FT["Arch Backend: :framethrower<br/>Weitek XL-8136/XL-8137 + Photon ASQ (disasm-asq)"]
         FMT["Container Backends<br/>:ifep-prom, :ifep-fep, :ifep-flod,<br/>:ibin-fasl, :raw-words"]
     end
 
@@ -121,7 +121,7 @@ To keep [`docs/debugger-profiler-plan.md`](debugger-profiler-plan.md) and `tools
 
 ### 3.1 Zero-Dependency ASDF Layout (`tools/ivasm/`)
 
-To ensure offline Nix builds and seamless portability across **SBCL**, **ECL**, and **CLISP**, `tools/ivasm/` uses **pure ANSI Common Lisp + ASDF** with **zero Quicklisp or third-party runtime dependencies**:
+To ensure offline Nix builds and direct portability across **SBCL**, **ECL**, and **CLISP**, `tools/ivasm/` uses **pure ANSI Common Lisp + ASDF** with **zero Quicklisp or third-party runtime dependencies**:
 
 ```text
 tools/ivasm/
@@ -142,8 +142,9 @@ tools/ivasm/
 │   │   │   ├── opcodes.lisp       # All 256 Rev 4/4A opcodes, Formats 1-4, fullwords
 │   │   │   ├── codec.lisp         # Encode/decode + halfword/CDR-JUMP packer
 │   │   │   └── macros.lisp        # Assembly helper macros (Merlin PMA I/O, frames, loops)
-│   │   └── framethrower/          # (Phase 3+) AVP sync sequencer & Photon ASQ microcode
-│   │       └── backend.lisp
+│   │   └── framethrower/          # Weitek XL-8136/XL-8137 + Photon Bank-1 ASQ disassembler
+│   │       ├── backend.lisp
+│   │       └── xl8000.lisp
 │   ├── formats/
 │   │   ├── raw-words.lisp         # Flat 5-byte / 8-byte LE 40-bit word streams
 │   │   ├── ifep-prom.lisp         # IFEP prom container (rom.dump + split 115988/115989)
@@ -151,7 +152,7 @@ tools/ivasm/
 │   │   ├── ifep-flod.lisp         # .flod overlay ("IFEP overlayH", UID, command directory)
 │   │   ├── ibin-codec.lisp        # 42-opcode .ibin/.sync FASL wire codec & v5 dumper
 │   │   └── ibin-fasl.lisp         # .ibin/.sync FASL container backend, inspect & unbin views
-│   └── cli.lisp                   # Subcommands: asm, disasm, inspect, unbin, verify-roundtrip, split/join-prom
+│   └── cli.lisp                   # Subcommands: asm, disasm, inspect, unbin, disasm-asq, verify-roundtrip, split/join-prom
 └── tests/
     ├── suite.lisp                 # Portable test runner (no external test framework needed)
     ├── test-ivory-isa.lisp        # All 256 opcodes, Formats 1-4, CDR-JUMP, branch/byte-spec/context annotations
@@ -191,10 +192,10 @@ Each target CPU or microcode engine subclasses `target-architecture` and impleme
 - `(arch-resolve-fixup arch fixup symtab)` — patches branch displacements, call targets, and constant addresses once section layouts stabilize.
 - `(arch-decode-region arch bytes base-vma)` — decodes raw target words into canonical S-expression forms + comment annotations.
 
-**Long-Term FrameThrower Backend (`arch/framethrower/`)**:
-- Directly supports Phase 3 of [`docs/color-graphics-plan.md`](color-graphics-plan.md):
-  1. Disassembling Genera's `probe.ibin`, `photon-hardware.ibin`, `avp-hardware.ibin`, and `command-queue.ibin` (Ivory code inside `:ibin-fasl` containers).
-  2. Parsing and disassembling `i328-framethrower.sync` (AVP Am2910-based sync microsequencer tables) and `microload-74.ibin` (Photon ASQ pixel-engine microcode) once their instruction bitfields are documented from driver disassembly.
+**FrameThrower Backend (`arch/framethrower/{backend.lisp,xl8000.lisp}`, `[DONE]` in v0.9)**:
+- Directly supports Phase 4 of [`docs/color-graphics-plan.md`](color-graphics-plan.md) and [`docs/hardware-reference/07-vme-color-graphics.md`](hardware-reference/07-vme-color-graphics.md):
+  1. Disassembling all 16 Genera FrameThrower `.ibin` drivers (`probe.ibin`, `photon-hardware.ibin`, `avp-hardware.ibin`, `command-queue.ibin`, etc.) via `ivasm unbin`.
+  2. Decoding **100%** of the 56-bit Photon ASQ microcode (`32-bit` Weitek `XL-8136` PSU + `XL-8137` IPU + `24-bit` Photon Bank-1 horizontal control word) via `ivasm disasm-asq` across both `microload-74.ibin` (`153,198 / 153,198` words, `0` unknown) and `i328-framethrower.sync.~1~` (`418 / 418` words).
 
 ### 4.2 Binary Container Backends (`formats/`)
 

@@ -71,17 +71,17 @@ pattern = '(?i)\bBt458\b|\bBt438\b|\bBt462\b'
 [chips."weitek_WTL3132_3332_fpdp_1988.pdf"]
 chip = "Weitek WTL3132/3332 / XL-3132"
 role = "32-bit FPDP (XL1200 W3164/W3364 sibling & optional FrameThrower Photon XL-3132 FPU, 1988)"
-pattern = '(?i)\bW(?:TL)?3[13]64\b|\bW3x64\b|\bXL-?3132\b|\bWTL-?3132\b|\bWeitek\b'
+pattern = '(?i)\bW(?:TL)?3[13]64\b|\bW3x64\b|\bXL-?3132\b|\bWTL-?3[13]32\b|\bWeitek\s+FPA\b'
 
 [chips."weitek_WTL1164_1165_64bit_ieee_1986.pdf"]
 chip = "Weitek WTL1164/1165 (W3x64 family)"
 role = "64-bit IEEE-754 ALU/Multiplier predecessor to W3164/W3364 (1986)"
-pattern = '(?i)\bW(?:TL)?3[13]64\b|\bW3x64\b|\bWeitek\b'
+pattern = '(?i)\bW(?:TL)?3[13]64\b|\bW3x64\b|\bWTL-?116[45]\b|\bWeitek\s+FPA\b'
 
 [chips."weitek_WTL3167_coprocessor_1988.pdf"]
 chip = "Weitek WTL3167 (W3x64 core)"
 role = "Abacus coprocessor embedding the WTL3164 64-bit FPDP core (1988)"
-pattern = '(?i)\bW(?:TL)?3[13]64\b|\bW3x64\b|\bWeitek\b'
+pattern = '(?i)\bW(?:TL)?3[13]64\b|\bW3x64\b|\bWTL-?3167\b|\bWeitek\s+FPA\b'
 
 [chips."weitek_XL-Series_overview_1988.pdf"]
 chip = "Weitek XL-Series (XL-8136 / XL-8137)"

@@ -39,21 +39,23 @@ Ivory's 32-bit VMA addresses **4 GigaWords** ($2^{32}$ 40-bit words), subdivided
 ### 2.1 Zone 31 Accessible Physical Space (`0x00000000`–`0x07FFFFFF`)
 | Physical Address (PMA) | Size | Subsystem |
 | :--- | :--- | :--- |
-| `0x00000000`–`0x007FFFFF` | 8 MW | Standard XL1200 Main DRAM (`IVORY_MERLIN_MAX_CONTIG_RAM_WORDS`; emulator configurable up to 127.875 MW in Zone 31 / 4 GW via PHT) |
+| `0x00000000`–`0x007FFFFF` | 8 MW | Mainboard ECC DRAM (`IVORY_MERLIN_MAX_CONTIG_RAM_WORDS`; IFEP probes 4 × 2 MW chunks). Total RAM > 8 MW expands into sparse Expansion Memory Boards #0–#2 below (`0x10/0x20/0x30_000000`, up to 776 MW total via `ivory_mem_compute_bank_split()`). |
 | `0x00040000` | 4 KW | Wired Trap Vector Base (`VMA 0xF8040000`), followed by FEP Comm (`0x00041000`), Syscom (`0x00041100`), `NIL` (`0x00041200`), `T` (`0x00041208`) |
 | `0x07FE0000`–`0x07FE003F` | 64 W | Wired **Boot Comm Area** (`VMA 0xFFFE0000`: `*BOOT-EMB-COMMUNICATION-AREA*`, `*BOOT-SPY-PC*` at `+0x04`, halt vector `+0x10..+0x12`, Main Board ID ROM `+0x20..+0x3F`) |
 | `0x07FE0040`–`0x07FEFFFF` | 64 KW | Physical Boot PROM window (Reset Vector `0x07FE0040` / `#o777400100`) |
 
-### 2.2 `DTP-PHYSICAL-ADDRESS` Motherboard & I/O Board 0 Map (`0x08000000`–`0x8FF8000F`)
+### 2.2 `DTP-PHYSICAL-ADDRESS` Motherboard, Expansion Memory, I/O Board 0 & VME Map (`0x08000000`–`0xFFFFFFFF`)
 | Physical Address (PMA) | Constant (`ivory_hw.h`) | Hardware Device |
 | :--- | :--- | :--- |
 | `0x08000000`–`0x08000003` | `MERLIN_TIMER_BASE_PMA` | Intel 82C54 Programmable Interval Timer (3 counters + control) |
 | `0x09000000`–`0x090007FF` | `MERLIN_NVRAM_BASE_PMA` | SGS-Thomson MK48T02 2 KB Battery-Backed NVRAM + TOD Clock (`0x090007F8..0x090007FF`) |
 | `0x0A000000` | `MERLIN_LEDS_PMA` | Merlin-II Diagnostic LEDs |
 | `0x0A000004` | `MERLIN_CACHE_CTRL_PMA` | Merlin-II On-Board Memory Cache Control (`<1:0>` mode, `<2>` diag, `<3>` clear tags) |
-| `0x0A000008` | `MERLIN_VME_TIMEOUT_PMA` | Merlin-II VME Timeout / ECO Register |
-| `0x0A00000C` | `MERLIN_IRQ_REG_PMA` | Merlin-II 32-Bit Interrupt Status Register (`MerlinInterruptControlReg`) |
+| `0x0A000008` | `MERLIN_VME_TIMEOUT_PMA` | Merlin-II Read-Only Board ECO / Population Register (`MERLIN_ECO_DEFAULT = 0xFFF5FFF1`; `<15:4>` synthesized for present expansion memory boards) |
+| `0x0A00000C` | `MERLIN_IRQ_REG_PMA` | Merlin-II 32-Bit Interrupt Control / Status Register (`MerlinInterruptControlReg`) |
+| `0x10000000`, `0x20000000`, `0x30000000` | `MERLIN_MEM_BOARD{0,1,2}_BASE_PMA` | Sparse Merlin-II Expansion Memory Boards #0–#2 (256 MW aperture each, probed in 4 MW steps when ECO nibbles `<15:4>` != `0xF`; `IVORY_ERR_BUS_FAULT` when absent) |
 | `0x40000000`–`0x4000FFFF` | `MERLIN_IO_BOARD0_BASE_PMA` | I/O Board 0 64 KW DMA SRAM (Serial DMA `0x40004200` + `#o7000` W; SCSI I/O buffer `0x40005000` + `#o20000` W) |
+| `0x41008000`–`0x41008005` | `MERLIN_IO0_MAC_MIRROR_PMA` | I/O Board 0 Ethernet MAC Mirror (ID ROM bytes `16..21` in `<15:8>`) |
 | `0x44014000` | `MERLIN_ESDI_CABLE_STATUS_PMA` | ESDI cable status |
 | `0x44014800` | `MERLIN_SERIAL_CTRL_PMA` | Serial subsystem control register |
 | `0x44015000` | `MERLIN_SCSI_CTRL_PMA` | SCSI subsystem control register |
@@ -64,11 +66,11 @@ Ivory's 32-bit VMA addresses **4 GigaWords** ($2^{32}$ 40-bit words), subdivided
 | `0x4401A000`..`0x4401B800` | `MERLIN_SCSI_{START_WRAP,OVERRUN,TRIGGER,DMA_COUNTER}_PMA` | WD33C93A DMA wrap, overrun, trigger, and transfer counter registers |
 | `0x44020000`–`0x4402003F` | `MERLIN_ESDI_DP8466_BASE_PMA` | National Semiconductor DP8466 ESDI Disk Controller |
 | `0x44024000` | `MERLIN_VIDEO_VPOS_PMA` | Console video vertical beam position |
-| `0x4402C000` | `MERLIN_VIDEO_CTRL_PMA` | Console Video & Audio Control (`<4:0>`) |
-| `0x4402D000` / `0x4402D001` | `MERLIN_VIDEO_8158_{DATA,CTRL}_PMA` | Brooktree/8158 Console Video Timing Controller |
-| `0x48000000`–`0x4807FFFF` | `MERLIN_VRAM_BASE_PMA` | 512 KW Monochrome Console Framebuffer (`1152×896`, 1 bpp) |
-| `0x50000000` | `MERLIN_IO_BOARD1_BASE_PMA` | I/O Board 1 (unpopulated on standard XL1200 -> `IVORY_TRAP_MEMORY_BUS_ERROR` `#o5124`) |
-| `0x80000000`, `0x88000000`, `0x8FF80000` | `MERLIN_VME_CTL0`, `MERLIN_VIC068`, `MERLIN_VME_CTL1` | VMEbus control windows & Cypress VIC068 VMEbus Interface Controller |
+| `0x4402C000` | `MERLIN_VIDEO_CTRL_PMA` | Console Video & Audio Control (`<2:0>` video polarity/enable/black, `<3>` audio enable, `<4>` audio freq, `<31>` RO VBLANK) |
+| `0x4402D000` / `0x4402D001` | `MERLIN_VIDEO_SCN2674_{DATA,CTRL}_PMA` | Signetics SCN2674 AVDC Console Video Timing Controller (legacy alias `MERLIN_VIDEO_8158_*`) |
+| `0x48000000`–`0x4800FFFF` | `MERLIN_VRAM_BASE_PMA` | 64 KW hardware Monochrome Console Framebuffer (`1152×880` visible raster, 64-word stride, 1 bpp; emulator backs 512 KW) |
+| `0x50000000`–`0x6FFFFFFF` | `MERLIN_IO_BOARD1_BASE_PMA` | I/O Boards #1 & #2 (`0x50/0x60_000000`; unpopulated on standard XL1200 -> `IVORY_TRAP_MEMORY_BUS_ERROR` `#o5124`) |
+| `0x80000000`, `0x88000000`, `0xC0000000`–`0xFFFFFFFF` | `MERLIN_VME_SLAVE_BUF_BASE_PMA`, `MERLIN_VIC068_BASE_PMA`, `MERLIN_VME_DIRECT_BASE_PMA` | Merlin-II VMEbus slave buffer (`0x80000000`), polled access & Cypress VIC068 (`0x88000000..0x880002FF`), and 1 GiB Direct VMEbus Master Window (`0xC0000000..0xFFFFFFFF`; `0x8FF80000` is Merlin-I only) |
 
 ---
 
@@ -128,7 +130,7 @@ Ivory encodes memory-forwarding, trap, and GC transport rules directly in hardwa
 
 > **CLOS / Unbound Variable & Joshua Notes**:
 > - Reading `DTP_NULL` (`#o00`) on a `DATA_READ` cycle triggers `IVORY_TRAP_ERROR` (`#o5100`) with Rev 4 microstate `IVORY_REV4_USTATE_MEMORY_DATA_ERROR` (`0x0047`, `vma_valid = 1`), which Genera's trap handler translates into `SYS:UNBOUND-VARIABLE` or `CLOS:SLOT-UNBOUND`.
-> - Transforming `DTP_LOGIC_VARIABLE` (`#o43`) into `DTP_EXTERNAL_VALUE_CELL_POINTER` (`#o02`) on `DATA_READ` and `RAW_TRANSLATE` ensures any reference loaded out of an unbound logic-variable cell is an EVCP that subsequent reads follow once bound (required by Joshua/Jericho).
+> - Transforming `DTP_LOGIC_VARIABLE` (`#o44`) into `DTP_EXTERNAL_VALUE_CELL_POINTER` (`#o04`) on `DATA_READ` and `RAW_TRANSLATE` ensures any reference loaded out of an unbound logic-variable cell is an EVCP that subsequent reads follow once bound (required by Joshua/Jericho).
 
 ---
 

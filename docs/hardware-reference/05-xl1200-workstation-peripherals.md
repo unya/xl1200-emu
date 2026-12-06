@@ -53,6 +53,12 @@ IFEP `PRECALCULATED-SCN2674-SYNC-PROGRAM` writes `IR0..IR7`:
 - **`:80MHZ`** (standard XL1200 80 MHz B&W console): `(56 14 9 2 109 35 0 192)` → `8` lines/row × `110` rows = **`880`** lines, `36` × `32` = **`1152`** pixels; `1472` total pixels/line (`54.35 kHz` H), `899` total lines/frame (`60.45 Hz` V).
 - **`:MONITERM`**: `(56 14 9 4 109 35 0 192)` (`1152 × 880`).
 
+### 2.3 Console Beeper (`VIDEO_CTRL<3:4>`) & SLB Volume Control (`0x92`)
+
+Genera's native console bell (`sys:beep` / `i-sys/console.lisp:117-121, 350-364`) combines two hardware paths:
+- **Tone gate & pitch (`MERLIN_VIDEO_CTRL_PMA = 0x4402C000`)**: Bit `<3>` (`0x08`, `VIDEO_CTRL_AUDIO_ENABLE`) gates the square-wave console speaker on/off; bit `<4>` (`0x10`, `VIDEO_CTRL_AUDIO_FREQ`) selects the pitch (low vs. high frequency).
+- **Speaker volume (SLB command `0x92` over DUSCC Channel A TX)**: `%CONSOLE-SET-VOLUME` sends the 2-byte command `[0x92, vol & 0x3F]` (6-bit gain `0..63`) to the console; the console latches the volume and replies on Channel A RX with a 2-byte `STATUS` subtype `1` packet (`[0xB2, vol & 0x3F]`).
+
 ---
 
 ## 3. Serial & Console Subsystem: Signetics DUSCC + Intel 8237A DMAC + SLB Protocol
@@ -93,7 +99,7 @@ All 8-bit peripheral chips on I/O Board 0 (DUSCC `0x44017100+r`, 8237A DMAC `0x4
   - `IER` (`0x1C`): Channel Interrupt Enable Register.
 - **Shared Global Registers (`serial/channel-defs.lisp:294-296`)**: `GSR` (`0x1B`, Global Status), **`IVR` (`0x1E`, Interrupt Vector)**, **`ICR` (`0x1F`, Interrupt Control)**, **`IVRM` (`0x3E`, Read-Only Modified Interrupt Vector)**. Active unmasked DUSCC interrupts assert `serial_scc` (`0x0A00000C` bit `<16>`).
 
-### 3.3 Intel 8237A 4-Channel DMAC (`0x44017200` / `0x44017300`)
+### 3.4 Intel 8237A 4-Channel DMAC (`0x44017200` / `0x44017300`)
 
 - **Polled Windows**: Writes at `0x44017200 + reg`, reads at `0x44017300 + reg`.
 - **Channel Assignment** (DMA buffer in I/O Board 0 SRAM at `0x40004200`, `+ #o41000`, `0x0E00` words):
@@ -103,9 +109,9 @@ All 8-bit peripheral chips on I/O Board 0 (DUSCC `0x44017100+r`, 8237A DMAC `0x4
   - **Channel 3**: DUSCC Channel B **TX** (auxiliary serial output)
 - Supports standard 8237A MSB/LSB flip-flop addressing, base/current address and count registers, single/all-channel mask registers, auto-initialization wraparound, and terminal-count assertion of `serial_dmac` (`0x0A00000C` bit `<17>`).
 
-### 3.4 Symbolics SLB Keyboard & Mouse Serial Wire Protocol
+### 3.5 Symbolics SLB Keyboard, Mouse & Console Command Wire Protocol
 
-Per `genera-original/sys.sct/l-sys/wired-console.lisp` (`272-337`), the Symbolics console keyboard and mouse transmit **16-bit SLB logical packets** serialized onto the 8-bit Channel A serial wire as **1-byte** or **2-byte** framed messages:
+Per `genera-original/sys.sct/l-sys/wired-console.lisp` (`272-337`) and `i-sys/console.lisp` (`237-244, 350-364`), the Symbolics console keyboard and mouse transmit **16-bit SLB logical packets** serialized onto the 8-bit Channel A serial wire as **1-byte** or **2-byte** framed messages:
 
 - **Byte 1 (Command Byte)**: Bit `<7> = 1`, bits `<6:4>` = 3-bit packet type, bits `<3:0>` = command payload nibble.
 - **Byte 2 (Data Byte, present only for 2-byte types)**: Bit `<7> = 0`, bits `<6:0>` = 7-bit data payload.
@@ -115,11 +121,16 @@ Per `genera-original/sys.sct/l-sys/wired-console.lisp` (`272-337`), the Symbolic
 | `0` | `MOUSE-SWITCH` | 1 byte | Mouse button state transitions (Left / Middle / Right). |
 | `1` | `MOUSE-MOVE` | 1 byte | Signed relative X/Y mouse delta nibble. |
 | `2` | `ALL-KEYS-UP` | 2 bytes | Synchronizes release of all held keys. |
-| `3` | `STATUS` | 2 bytes | Keyboard/console status response. |
+| `3` | `STATUS` | 2 bytes | Keyboard/console status response (subtype `0` brightness, `1` volume, `2` monitor switchpack). |
 | `4` | `KEY-DOWN` | 2 bytes | Symbolics keycode make event (7-bit key index). |
 | `5` | `KEY-UP` | 2 bytes | Symbolics keycode break event (7-bit key index). |
 | `6` | `SERIAL-WINDOW` | 1 byte | Console serial flow-control window update. |
 | `7` | `SERIAL-IN` | 2 bytes | Multiplexed console serial data byte. |
+
+**Host → Console TX Commands (DUSCC Channel A TX)**:
+- `0x80` (`%CONSOLE-INITIALIZE-CONSOLE`): console replies with 2-byte `STATUS` subtype `2` (`[0xB4 | (switchpack >> 7), switchpack & 0x7F]`; default `0x06` = 80 MHz B&W monitor).
+- `0x90` / `0x91` + 7-bit byte (`%CONSOLE-SET-BRIGHTNESS`): latches monitor brightness and replies `STATUS` subtype `0`.
+- `0x92` + 6-bit byte (`%CONSOLE-SET-VOLUME`): latches console beeper volume (`val & 0x3F`) and replies `STATUS` subtype `1` (`[0xB2, val & 0x3F]`).
 
 Bytes arrive in DUSCC Channel A RX and are automatically drained into I/O Board 0 SRAM by 8237A DMAC Channel 0 (or read directly from `RXFIFO` during polled FEP operation).
 
@@ -231,7 +242,7 @@ Each word at `0x44016000 + i` (`i = 0..31`) exposes ID ROM byte `i` in bits **`<
 
 - **Main Board ID ROM**: Bytes `0..5` (4-byte LE serial + 2-byte LE manufacturing days) are shadowed in the Wired Boot Communication Area at `0x07FE0020..0x07FE0025` (`#o777400040`) and fallback `0x07FE0030..0x07FE0035` (`#o777400060`).
 - **Ethernet MAC Mirror**: Bytes `16..21` of the I/O Board 0 ID ROM are mirrored at `0x41008000..0x41008005` in bits `<15:8>`.
-- **ECO Register (`0x0A000008`, RO)**: `0xFFF5FFF1` for mainboard-only RAM (Main=1, Mem0..2 absent, IO0=5, IO1/IO2 absent), or `0xFFF51111` with three 4 MW expansion memory boards populated.
+- **ECO Register (`0x0A000008`, RO)**: `0xFFF5FFF1` for mainboard-only RAM (Main=1, Mem0..2 absent, IO0=5, IO1/IO2 absent); nibbles `<7:4>`, `<11:8>`, and `<15:12>` are automatically synthesized to `0x1` per populated expansion memory bank (`0x10/0x20/0x30_000000`, e.g., `0xFFF51111` when all three expansion boards are present).
 
 ---
 

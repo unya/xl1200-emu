@@ -1,6 +1,6 @@
 # Symbolics XL1200 Emulator (`emu/`)
 
-The `emu/` subsystem is a from-scratch C11 (plus optional x86-64 Zen 4 AVX-512 assembly) implementation of the Symbolics XL1200 Lisp Machine workstation: 40-bit tagged Ivory Rev 4 CPU, W3x64 floating-point accelerator, Merlin-II VMEbus/memory controller, monochrome console framebuffer, WD33C93 SCSI-2 host adapter, Intel 82586 Ethernet, MK48T02 NVRAM/RTC, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC), and an SDL3 + `microui` + `s7` Scheme workstation shell.
+The `emu/` subsystem is a from-scratch C11 (plus optional x86-64 Zen 4 AVX-512 assembly) implementation of the Symbolics XL1200 Lisp Machine workstation: 40-bit tagged Ivory Rev 4 CPU, W3x64 floating-point accelerator, sparse multi-bank RAM expansion up to 776 MW, Merlin-II VMEbus/memory controller, monochrome console framebuffer & SDL3 console beeper, VMEbus expansion cards (Univision UDC-3400, Symbolics FrameThrower, `IVPV` paravirtual board, `IVFB` linear color card), WD33C93A SCSI-2 host adapter, Intel 82586 Ethernet, MK48T02 NVRAM/RTC, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC), and an SDL3 + `microui` + `s7` Scheme workstation shell.
 
 ---
 
@@ -17,13 +17,13 @@ In continuous interactive and `--puppet` execution, the Host Shell runs a strict
 flowchart TD
     subgraph Host["Host Shell Binary (ivory-xl1200 / ivory-xl1200.exe)"]
         MAIN["main.c (CLI, 2-Thread EmuRuntime, Lifecycle)"]
-        SDL["sdl_console.c + keymap.c (SDL3 Console, LED Bezel, Y4M Rec)"]
+        SDL["sdl_console.c + sdl_audio.c + keymap.c (SDL3 Multi-Head, LED Bezel, Beeper, Y4M/WAV)"]
         UI["ui_workbench.c + vendor/microui (Top Menu Bar, 6 Floating Windows)"]
         S7["emu_script.c + vendor/s7 (define-machine, Actions, call/cc Scheduler)"]
-        DBG["debug_ctl.c + emu_ipc.c + ivory_disasm.c + ivory_sym_walk.c (IPC & Symbolic Debug)"]
-        SNAP["snapshot.c (COW Checkpoints, Input Replay, Sparse .snap)"]
-        NETSER["eth_slirp.c / eth_tap_linux.c + serial_host.c (Host Backends)"]
-        LOAD["loader.c + fep_convert.c + core_loader.c (PROM/IFEP Load, ABI Loader)"]
+        DBG["debug_ctl.c + emu_ipc.c + ivory_disasm.c + ivory_sym_walk.c + bug_report.c"]
+        SNAP["snapshot.c (COW Checkpoints, Input Replay, Sparse .snap v2)"]
+        NETSER["eth_slirp.c / eth_tap_linux.c + serial_host.c + pv_rpc_host.c (Host Backends)"]
+        LOAD["loader.c + fep_convert.c + core_loader.c (PROM/IFEP Load, ABI v5 Loader)"]
     end
 
     ABI["Versioned ABI v5 Boundary (ivory_core_get_api -> IvoryCoreApi)"]
@@ -32,9 +32,10 @@ flowchart TD
         CPU["cpu.c + cpu_decode.c (Ivory Rev 4 Loop, Stack Cache, Trap Engine)"]
         ZEN["cpu_zen4_avx512.c + cpu_zen4_loop.S (AVX-512 Tagged Dispatch)"]
         ISA["isa_stack.c, isa_arith.c, isa_lisp.c, isa_call.c, isa_sys.c, fpa_w3x64.c"]
-        MEM["mem.c (RAM, Boot PROM, VRAM, Zone 31, PHT, Watchpoints)"]
+        MEM["mem.c (Sparse RAM <= 776 MW, Boot PROM, VRAM, Zone 31, PHT, Watchpoints)"]
         MERLIN["merlin.c + nvram_mk48t02.c + console_hw.c (Merlin-II Bus, RTC, VRAM/SLB)"]
-        SCSI["scsi_wd33c93.c + eth_82586.c (WD33C93 SCSI-2, Intel 82586 NIC)"]
+        VME["vme_bus.c + vme_univision.c + vme_framethrower.c + vme_ivpv.c + vme_ivfb.c"]
+        SCSI["scsi_wd33c93.c + eth_82586.c (WD33C93A SCSI-2, Intel 82586 NIC)"]
     end
 
     MAIN --> SDL
@@ -51,6 +52,7 @@ flowchart TD
     CPU --> ZEN
     CPU --> ISA
     CPU --> MEM
+    MERLIN --> VME
     MERLIN --> SCSI
     MERLIN --> MEM
 ```
@@ -60,9 +62,9 @@ flowchart TD
 ## Documentation Index
 
 ### Emulator Subsystem Guides
-- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem`, instruction decode & execution, W3x64 FPA, PHT/Zone 31 paging, runtime ISA detection, Zen 4 AVX-512 assembly fast path, and the versioned `libivory_core` ABI.
-- **[Peripherals, Buses & Host Backends](peripherals-and-backends.md)** — Merlin-II bus & interrupts, MK48T02 NVRAM/RTC, monochrome console hardware, WD33C93 SCSI-2 (disk/CD-ROM/tape + QCOW-style sparse overlay), Intel 82586 NIC + SLIRP/TAP/packet backends, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC) & host `tcp-listen`/`tcp`/`pipe`/`file` bridges, and IFEP/EPROM image conversion.
-- **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 console & LED strip, `microui` workbench windows & file dialogs, `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC, COW checkpoints, time-travel rewind/replay, and sparse `.snap` persistence.
+- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (incl. sparse RAM expansion up to 776 MW), instruction decode & execution, W3x64 FPA, PHT/Zone 31 paging, runtime ISA detection, Zen 4 AVX-512 assembly fast path, and the versioned `libivory_core` ABI v5.
+- **[Peripherals, Buses & Host Backends](peripherals-and-backends.md)** — Merlin-II bus & interrupts, MK48T02 NVRAM/RTC, monochrome console hardware & SDL3 console beeper (`sdl_audio.c`), shared VMEbus (`vme_bus.c`) & expansion cards (Univision UDC-3400, Symbolics FrameThrower, `IVPV` + `pv_rpc_host.c`, `IVFB`), WD33C93A SCSI-2 (disk/CD-ROM/tape + QCOW-style sparse overlay), Intel 82586 NIC + SLIRP/TAP/packet backends, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC) & host `script`/`tcp-listen`/`tcp`/`pipe`/`file` bridges, and IFEP/EPROM image conversion.
+- **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 multi-head console, Wayland→X11 fallback & LED strip, `microui` workbench windows & file dialogs, `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC, `Bug Dump`, COW checkpoints, time-travel rewind/replay, and sparse `.snap` v2 (`EBNK`/`VME0`) persistence.
 
 ### Related Repository References
 - **[Engineering Roadmap](../ROADMAP.md)** — Completed milestones (`cpu-acceleration-plan.md`, `gui-scripting-windows-plan.md`, `debugger-profiler-plan.md`, `assembler-disassembler-plan.md`, `custom-boot-prom-plan.md`, `memory-expansion-plan.md`, `vme-bus-plan.md`, `audio-plan.md`, `genera-pv.md`, `color-graphics-plan.md`, `genera-autoinstall-plan.md`) and remaining next-phase plans (`networking-chaosnet-plan.md`, `platforms-and-ci-plan.md`, `multithreaded-io-plan.md`).
@@ -70,7 +72,7 @@ flowchart TD
 - **[Ivory Assembler & Disassembler](../ivory-assembler.md)** — Portable ANSI CL `tools/ivasm/` (`SBCL`/`ECL`/`CLISP`), canonical S-expression syntax shared with `ivory_disasm.c`, and container formats.
 - **[Troubleshooting & Live Debug Guide](../TROUBLESHOOTING.md)** — Beta-tester `Bug Dump` workflow, `scripts/xl1200-ctl.py`, `sample-sym` flamegraphs, and triage playbook.
 - **[Developer Guide](../DEVELOPER_GUIDE.md)** — Master hardware/Genera bringup reference and reverse-engineering invariants.
-- **[Hardware Reference](../hardware-reference/README.md)** — Hardware specification (`01` through `07` + `ivory_hw.h`).
+- **[Hardware Reference](../hardware-reference/README.md)** — Hardware specification (`01` through `07` + `ivory_hw.h`) and **[FrameThrower Architecture & Pipelines](../framethrower-architecture-and-pipelines.md)**.
 - **[Keyboard Reference](../KEYBOARD_REFERENCE.md)** — Symbolics SLB scancodes and host keymap profiles.
 - **[GUI, Scripting & Windows Plan](../gui-scripting-windows-plan.md)** — Completed implementation specification (Phase 1–4).
 
@@ -92,7 +94,7 @@ flowchart TD
 | [isa_call.c](../../emu/src/isa_call.c) | `StartCall` (`0o50..0o57`), `FinishCall*`, `Return*`, lexical closures, generic/message dispatch |
 | [isa_sys.c](../../emu/src/isa_sys.c) | Internal register R/W (`%register-*`), PHT & map-cache instructions, `%halt`, traps, NMI (`0o5101`) |
 | [fpa_w3x64.c](../../emu/src/fpa_w3x64.c) | Weitek W3x64 floating-point accelerator model & IEEE-754 single/double execution |
-| [mem.c](../../emu/src/mem.c) | Physical RAM, Boot PROM (`64 KW`), Boot Comm Area, I/O SRAM, VRAM, PHT lookup, write watchpoints |
+| [mem.c](../../emu/src/mem.c) | Sparse multi-bank physical RAM (up to 776 MW across Main + Mem0..2), Boot PROM (`64 KW`), Boot Comm Area, I/O SRAM, VRAM, PHT lookup, write watchpoints |
 | [merlin.c](../../emu/src/merlin.c) | Merlin-II motherboard registers, VMEbus I/O map, PIT/microsecond timers, interrupt controller, LEDs, idle detection |
 | [vme_bus.c](../../emu/src/vme_bus.c) | Shared Merlin-II VMEbus & Cypress VIC068 bridge (8-slot `VmeDeviceOps`, direct/polled windows, 4 shuffle modes, BERR, IRQ/IACK, `VME0` snapshots) |
 | [vme_ivpv.c](../../emu/src/vme_ivpv.c) | Paravirtual `IVPV` VME A32 card (`0x10000000`): idle yield, uncaptured multi-head mouse + IRQ4, VMA-page RPC, `HOST:` DMA, clipboard/time |
@@ -102,7 +104,7 @@ flowchart TD
 | [nvram_mk48t02.c](../../emu/src/nvram_mk48t02.c) | SGS-Thomson MK48T02 2 KiB battery-backed NVRAM/RTC, serial/ID EEPROM formatting, historical RTC offset |
 | [scsi_wd33c93.c](../../emu/src/scsi_wd33c93.c) | WD33C93 SBIC SCSI-2 controller, target backing (disk, ISO/raw CD-ROM, QIC/DAT tape), sparse COW write overlay |
 | [eth_82586.c](../../emu/src/eth_82586.c) | Intel 82586 LAN coprocessor DMA ring (`SCP`/`ISCP`/`SCB`/`CB`/`RFA`), TX/RX callbacks |
-| [console_hw.c](../../emu/src/console_hw.c) | XL1200 `1152x896` 1-bit VRAM, mouse/cursor registers, SLB keyboard FIFO, dual serial UART TX/RX rings |
+| [console_hw.c](../../emu/src/console_hw.c) | XL1200 `1152x880` 1-bit VRAM, mouse/cursor registers, SLB keyboard FIFO, dual serial UART TX/RX rings, console audio transition hooks |
 | [core_api.c](../../emu/src/core_api.c) | `ivory_core_get_api()` table export (`IVORY_CORE_ABI_VERSION = 5`), zero static globals in core objects |
 
 ### Host Shell & Utilities (`emu/src/` -> `SHELL_SRCS` & CLI tools)
@@ -112,19 +114,19 @@ flowchart TD
 | [core_loader.c](../../emu/src/core_loader.c) | Dynamic shared-library loader (`dlopen` / `LoadLibraryA`) & ABI v5 validation for `libivory_core` |
 | [loader.c](../../emu/src/loader.c) | 5-byte EPROM split/combined loader (`115988` + `115989` or `rom.dump`), IFEP `.fep`/`.flod` installer |
 | [fep_convert.c](../../emu/src/fep_convert.c) | Dual-use IFEP/EPROM toolkit (`fep_convert_lib.o` + standalone `ivory-fep-convert` CLI): unpack, inspect, create, `--extract`/`--inject`, MacIvory raw/APM/HFS multi-volume conversion |
-| [sdl_console.c](../../emu/src/sdl_console.c) | SDL3 multi-head windows/renderers, VRAM overscan crop (`:trim` / `:full`), passive LED bezel, `--color-primary` CCU, mouse capture, async `.y4m` recorder |
+| [sdl_console.c](../../emu/src/sdl_console.c) | SDL3 multi-head windows/renderers (with Wayland→X11 & software fallback), VRAM overscan crop (`:trim` / `:full`), passive LED bezel, `--color-primary` CCU, mouse capture, async `.y4m` recorder |
 | [sdl_audio.c](../../emu/src/sdl_audio.c) | Authentic XL1200 console beeper (`VIDEO_CTRL<3:4>` + SLB `0x92` attenuation) via SDL3 48 kHz audio + virtual-clock `.wav` sidecar |
 | [pv_rpc_host.c](../../emu/src/pv_rpc_host.c) | Host-side `IVPV` RPC dispatcher, `--pv-rpc-socket` external sidecar proxy, path-jailed `HOST:` DMA filesystem, and SDL3 clipboard bridge |
 | [keymap.c](../../emu/src/keymap.c) | Multi-profile host-to-Symbolics SLB translator (`9` built-in keyboard profiles, oneshot ASCII modifiers) |
 | [ui_workbench.c](../../emu/src/ui_workbench.c) | `microui` top menu bar (`28 px`), 6 floating workbench windows (incl. 4-tab symbolic `Debug & Snapshots` & `Video Recording`), SDL3 native file dialogs, focus/capture arbitration |
 | [ivory_disasm.c](../../emu/src/ivory_disasm.c) | 40-bit Ivory Rev 4/4A disassembler (`human` and canonical Lisp S-expression output shared with `tools/ivasm/`) |
 | [ivory_sym_walk.c](../../emu/src/ivory_sym_walk.c) | Read-only Genera symbol, function-header, stack-backtrace, object-summary, and trap-context walker |
-| [bug_report.c](../../emu/src/bug_report.c) | PKZIP + RFC 1951 DEFLATE single-button beta-tester diagnostic archiver (`Bug Dump`) with symbolic PC disasm & backtraces |
+| [bug_report.c](../../emu/src/bug_report.c) | PKZIP + RFC 1951 DEFLATE single-button beta-tester diagnostic archiver (`Bug Dump`) with symbolic PC disasm, backtraces, `screen.ppm`, and `color-screen.ppm` |
 | [emu_script.c](../../emu/src/emu_script.c) | Embedded `s7` Scheme runtime: `(define-machine ...)` parser, surgical config saver, `(define-action ...)`, `call/cc` scheduler |
 | [debug_ctl.c](../../emu/src/debug_ctl.c) | Line-oriented debug/puppet protocol (`AF_UNIX` / Named Pipe / TCP / `--puppet`), breakpoints, `disasm`/`bt-sym`/`inspect`/`trap-info`/`sample-sym`, screenshot dump |
 | [emu_ipc.c](../../emu/src/emu_ipc.c) | Portable non-blocking local socket / Win32 Named Pipe (`CreateNamedPipeA`) / dual-stack TCP server |
-| [snapshot.c](../../emu/src/snapshot.c) | COW 256-word dirty-page checkpoints (`IvoryCheckpointStore`), deterministic input log/replay, sparse `.snap` I/O |
-| [serial_host.c](../../emu/src/serial_host.c) | Non-blocking host serial backends (`none`, `tcp-listen:<[a]:port>`, `tcp:<[a]:port>`, `pipe:<name_or_path>`, `file:<path>`) |
+| [snapshot.c](../../emu/src/snapshot.c) | COW 256-word dirty-page checkpoints (`IvoryCheckpointStore`), deterministic input log/replay, sparse `.snap` v2 I/O (`EBNK` expansion banks + `VME0` card state) |
+| [serial_host.c](../../emu/src/serial_host.c) | Non-blocking host serial backends (`none`, `script`, `tcp-listen:<[a]:port>`, `tcp:<[a]:port>`, `pipe:<name_or_path>`, `file:<path>`) |
 | [eth_slirp.c](../../emu/src/eth_slirp.c) | Userspace NAT networking backend (`libslirp`) with guest CIDR & host port-forwarding |
 | [eth_tap_linux.c](../../emu/src/eth_tap_linux.c) | Linux TAP (`IFF_TAP`) / AF_PACKET (`--eth-veth`) raw L2 bridge (stubbed cleanly on non-Linux hosts) |
 
@@ -139,7 +141,8 @@ flowchart TD
 | [ivory_keymap.h](../../emu/include/ivory_keymap.h) | `IvoryKeymapId` enum (`IVORY_KEYMAP_COUNT = 9`), `IvoryKeymapInfo`, SLB key event emitter types |
 | [ivory_serial_host.h](../../emu/include/ivory_serial_host.h) | `Xl1200SerialHost` backend configuration and polling API |
 | [ivory_script.h](../../emu/include/ivory_script.h) | `EmuMachineConfig`, `EmuScriptAction`, `EmuScriptHost`, and `emu_script_*` lifecycle/API |
-| [ivory_ui.h](../../emu/include/ivory_ui.h) | `XL1200_TOP_MENUBAR_HEIGHT` (`28`), `Xl1200UiOverlay` hook struct, `UiWorkbenchHost`, `UiWorkbenchTestState` |
+| [ivory_ui.h](../../emu/include/ivory_ui.h) | `XL1200_TOP_MENUBAR_HEIGHT` (`28`), `Xl1200UiOverlay` hook struct, `Xl1200PvMouseSink`, `UiWorkbenchHost`, `UiWorkbenchTestState` |
+| [ui_font_atlas.h](../../emu/include/ui_font_atlas.h) | Embedded antialiased proportional bitmap font atlas (`15 px` Normal and `18 px` Large UI Font) for `microui` |
 | [ivory_disasm.h](../../emu/include/ivory_disasm.h) | 40-bit Ivory Rev 4/4A disassembler API (`IVORY_DISASM_HUMAN`, `IVORY_DISASM_LISP`) |
 | [ivory_sym_walk.h](../../emu/include/ivory_sym_walk.h) | Read-only Genera symbol/function/backtrace/object/trap inspection API |
 | [ivory_bug_report.h](../../emu/include/ivory_bug_report.h) | `IvoryBugReportParams`, `ivory_bug_report_default_filename()`, `ivory_bug_report_save_zip()` |
@@ -174,7 +177,7 @@ nix develop --command make -C emu -j all ISA_MODE=native
 | Makefile Variable | Default | Options | Notes |
 | :--- | :--- | :--- | :--- |
 | `TARGET_OS` | `native` | `native`, `windows` | Auto-switches compiler (`cc`/`gcc` vs `x86_64-w64-mingw32-gcc`), `build/` vs `build-win/`, `.so`/`.dll`, Win32 libs, assembly SysV vs Win64 ABI |
-| `ISA_MODE` | `runtime` | `runtime`, `portable`, `native` | `runtime` compiles `cpu_zen4_loop.S` + `cpu_zen4_avx512.c` (`-march=znver4`) and checks `CPUID` at runtime; `portable` disables ASM |
+| `ISA_MODE` | `runtime` (`portable` on Darwin x86_64) | `runtime`, `portable`, `native` | `runtime` compiles `cpu_zen4_loop.S` + `cpu_zen4_avx512.c` (`-march=znver4`) and checks `CPUID` at runtime; `portable` disables ASM |
 | `SLIRP` (`pkg-config`) | auto | `pkg-config slirp` | Auto-detected via `$(PKG_CONFIG) --libs slirp`; enables `-DHAVE_LIBSLIRP=1` when `libslirp` + `glib-2.0` are present |
 
 Core ABI and hot-reload invariants are enforced at compile and load time:
@@ -197,10 +200,12 @@ nix develop .#mingw --command make -C emu test-e2e-win TARGET_OS=windows
 
 `dist-win` assembles `emu/build-win/dist/` containing `ivory-xl1200.exe`, `libivory_core.dll`, `ivory-fep-convert.exe`, `xl1200.scm.example`, and transitive runtime DLLs resolved via `x86_64-w64-mingw32-objdump` (`SDL3.dll`, `libslirp*.dll`, `libglib-2.0*.dll`, `libwinpthread-1.dll`, `libgcc_s_seh-1.dll`, etc.).
 
-### Nix Packages (`flake.nix`)
-`flake.nix` scopes `emuSrc` to `./emu` so documentation edits do not needlessly invalidate C builds:
+### Nix Packages (`flake.nix`, v0.9 / `0.9.0`)
+`flake.nix` scopes `emuSrc` to `./emu` so documentation edits do not needlessly invalidate C builds (use `./scripts/build.sh linux|windows|linux-bundle|site` locally when working with uncommitted changes):
 - `nix build .#default` — builds native Linux `ivory-xl1200`, `libivory_core.so`, and `ivory-fep-convert`.
-- `nix build .#windows` — builds the cross-compiled Windows distribution package containing `bin/*.exe` and DLLs.
+- `nix build .#windows` — builds the cross-compiled Windows x86_64 distribution package containing `bin/*.exe` and DLLs.
+- `nix build .#linux-bundle` — builds the self-contained Linux x86_64 `.tar.gz` and `.run` installers (zero FUSE).
+- `nix build .#site` — builds the pure Hugo static website (`site/`).
 
 ### Unit & End-to-End Test Matrix (ROM-Optional)
 | Command | Scope | ROM Behavior |

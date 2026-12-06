@@ -1,7 +1,7 @@
 # CPU Acceleration Plan (Zen 4 AVX-512 & Universal 64-Bit)
 
 > [!NOTE]
-> **Status: Implemented (Phases 1–4 Complete).** All three execution tiers (`portable`, `avx512_c`, `avx512`), the 256-page `IvoryDcache`, OS-independent SysV/Win64 hot assembly loop (`emu/src/cpu_zen4_loop.S`), and lockstep verification have landed. See [docs/emulator/core-and-acceleration.md](emulator/core-and-acceleration.md) for the live architecture, runtime knobs (`ISA_MODE`, `IVORY_ACCEL`), and verified benchmark measurements (149.7–151.4 MIPS on 45M-step `fep330` boot, 2.31× vs portable). This document is retained as the historical design record.
+> **Status: `[DONE]` — Implemented (Phases 1–4 Complete).** All three execution tiers (`portable`, `avx512_c`, `avx512`), the 256-page `IvoryDcache`, OS-independent SysV/Win64 hot assembly loop (`emu/src/cpu_zen4_loop.S`), and lockstep verification have landed. See [docs/emulator/core-and-acceleration.md](emulator/core-and-acceleration.md) for the live architecture, runtime knobs (`ISA_MODE`, `IVORY_ACCEL`), and verified benchmark measurements (149.7–151.4 MIPS on 45M-step `fep330` boot, 2.31× vs portable). This document is retained as the historical design record (note: subsequent memory-expansion and VMEbus work carved 1 additional `IvoryMem` slot to `_reserved[936]` and bumped `IVORY_CORE_ABI_VERSION` to `5U`).
 
 > **Companion Note**: Builds on [avx512.md](avx512.md) and audits against the from-scratch C11 emulator in [emu/](../emu) and [emu/AGENTS.md](../emu/AGENTS.md).
 

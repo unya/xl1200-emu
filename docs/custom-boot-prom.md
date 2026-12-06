@@ -41,10 +41,10 @@ make -C prom clean
 ### Build Outputs (`prom/build/`)
 | Artifact | Size | Format | Purpose |
 | :--- | :---: | :--- | :--- |
-| `prom/build/custom-rom.dump` | ~`9 KiB` | `"IFEP prom"` (`u32@9=330`) | Combined Stage-2 Device PROM container (entry `0xF8007162`) |
+| `prom/build/custom-rom.dump` | `9,860 B` (`1,962` words) | `"IFEP prom"` (`u32@9=330`) | Combined Stage-2 Device PROM container (`#xF8007162..#xF800790C`, entry `0xF8007162`) |
 | `prom/build/115988-custom.bin` | `65,536 B` | Low 64 KiB EPROM | Physical low-half `115988` EPROM chip image (zero-padded to 64 KiB) |
 | `prom/build/115989-custom.bin` | `65,536 B` | High 64 KiB EPROM | Physical high-half `115989` EPROM chip image (zero-padded to 64 KiB) |
-| `prom/build/custom-diag.flod` | `494 B` | `IFEP overlayH` v1 | Dynamic IFEP 328 overlay adding `Show Emulator Info` at `FEP Command:` |
+| `prom/build/custom-diag.flod` | `509 B` (`76` words) | `IFEP overlayH` v1 | Dynamic IFEP 328 overlay (`#xF8001100..#xF800114C`) adding `Show Emulator Info` at `FEP Command:` |
 
 ---
 
@@ -206,7 +206,7 @@ PROM: cache=2, handing off to FEP-STARTUP...
 | :--- | :---: | :--- |
 | `0xF8000100..0xF8000EFF` | `3,584 W` (`0xE00`) | Cold-reset Ivory control stack (`*BOOT-STACK-BASE* = 0xF8000100`, `FP = 0xF8000100`) |
 | `0xF8000F00..0xF8000FFF` | `256 W` | **`BOOT-DATA-AREA` (`*BOOT-SPY-BLOCK-ADDRESS*`)**: `CRASH-ACTION = 2` at `+0x30` (`0xF8000F30`), `BOOT-FEP-KERNEL-DPN` at `+0x35` (`0xF8000F35`), `BOOT-DEVICE-PROM-VERSION` at `+0x36` (`0xF8000F36`, written by Stage-1 Boot ROM and preserved by Stage-2) |
-| `0xF8007162..` | ~`1.8 KW` | Stage-2 Device PROM v1.1 executable code, string tables, and `font8x8-table` |
+| `0xF8007162..0xF800790C` | `1,962 W` (`9,810 B` payload) | Stage-2 Device PROM v1.1 executable code, string tables, and `font8x8-table` |
 | `0xF8008000..0xF8008014` | `21 W` | PROM runtime globals (active target, block size, stream state, FB cursor, SLB parser state, default target, eligible count) |
 | `0xF8008040..0xF800805B` | `28 W` | `VMA-SCSI-SCAN-TBL`: 7 SCSI targets × 4 words `(kind, boot_loc, blksize, flags)` |
 | `0xF8008100..0xF80082FF` | `512 W` | `VMA-CD-SECTOR-BUF`: 2,048-byte CD-ROM sector / `FEPF` header buffer |
@@ -248,7 +248,7 @@ PROM: cache=2, handing off to FEP-STARTUP...
    ```
 2. **Inject it into an XL1200 FEPFS disk image** (use a writable copy):
    ```bash
-   ./emu/build/ivory-fep-convert --inject disks/my-fep.raw prom/build/custom-diag.flod custom-diag.flod
+   ./emu/build/ivory-fep-convert --inject disks/my-fep.raw prom/build/custom-diag.flod CUSTOM-DIAG FLOD 1
    ```
 3. **Scan and execute at `FEP Command:`**:
    ```text

@@ -8,7 +8,7 @@ This guide is designed for both **human beta testers** and **AI coding assistant
 
 When reporting a crash, hang, graphics glitch, or Genera error, capture a self-contained diagnostic archive:
 
-- **GUI**: Open **Debug → Debug & Snapshots** (or **Machine → Save Bug Dump (.zip)...**) and click **`Save Bug Dump (.zip)...`**.
+- **GUI**: Click **`Bug Dump`** in the top menu bar, open **Debug → Save Bug Dump (.zip)...**, or open **Debug → Debug & Snapshots** and click **`Save Bug Dump (.zip)...`**.
 - **Live IPC**:
   - Unix: `./scripts/xl1200-ctl.sh bug-report /tmp/xl1200-bug.zip`
   - Windows / TCP: `python3 scripts/xl1200-ctl.py bug-report C:\Temp\xl1200-bug.zip`
@@ -16,11 +16,12 @@ When reporting a crash, hang, graphics glitch, or Genera error, capture a self-c
 ### Privacy Guarantees
 `ivory-bug-report-*.zip` contains **only** diagnostic state:
 - `README.txt` — manifest and privacy notice.
-- `report.txt` — CPU/FPA registers, active trap context (mode, vector, handler, Rev 4 microstate), **symbolic disassembly around `PC`**, top 32 control-stack words with Genera object summaries, **16-frame symbolic backtrace**, and Merlin-II/SCSI/Ethernet/Serial status.
+- `report.txt` — CPU/FPA registers, active trap context (mode, vector, handler, Rev 4 microstate), **symbolic disassembly around `PC`**, top 32 control-stack words with Genera object summaries, **16-frame symbolic backtrace**, and Merlin-II/Memory-Banks/SCSI/Ethernet/VMEbus/Color/FrameThrower/`IVPV`/Audio/Serial status.
 - `config.scm` — privacy-sanitized machine configuration (basenames only; host directory prefixes stripped).
 - `screen.ppm` — 1bpp monochrome VRAM + LED strip capture.
+- `color-screen.ppm` — VMEbus color monitor framebuffer capture (plus `color-screen-head<N>.ppm` for multi-head `IVFB`, included when a color display is active).
 - `nvram.bin` — 2 KiB Mostek MK48T02 NVRAM dump.
-- `state.snap` — sparse emulator state snapshot (omitted if powered off).
+- `state.snap` — sparse `.snap` v2 emulator state snapshot (omitted if powered off).
 
 **Zero copyrighted ROMs, `.ilod` worlds, or disk images are ever included.**
 
@@ -48,6 +49,10 @@ python3 scripts/xl1200-ctl.py bt-sym 16
 python3 scripts/xl1200-ctl.py disasm
 python3 scripts/xl1200-ctl.py disasm --lisp 0xF8007162 16
 python3 scripts/xl1200-ctl.py inspect 0xF8007162
+python3 scripts/xl1200-ctl.py vme-list
+python3 scripts/xl1200-ctl.py pv-status
+python3 scripts/xl1200-ctl.py audio status
+python3 scripts/xl1200-ctl.py color-dump /tmp/color.ppm
 
 # Over TCP (works identically on Linux, macOS, and Windows PowerShell)
 python3 scripts/xl1200-ctl.py --tcp 127.0.0.1:12345 state
@@ -76,10 +81,12 @@ python3 scripts/xl1200-ctl.py sample-sym 300 100 /tmp/genera.folded
 | **GUI starts with `POWER OFF` badge** | Interactive GUI mode intentionally starts powered off so users can configure ROM/disks first. | Click **Machine → Power On** (or pass `--autostart` / `:autostart #t`). |
 | **Missing or swapped Boot PROM (`115988`+`115989`)** | Authentic XL1200 firmware is split across two sequential 64 KiB EPROMs (`115988` low `0x00000..0x0FFFF`, `115989` high `0x10000..0x1FFFF`) or combined 128 KiB `rom.dump`. | Pass `--rom 115988-e.bin --rom-hi 115989-e.bin` (a lone `115988-*` auto-pairs `115989-*`, and swapped chips are auto-detected), or use the clean-room open-source Boot PROM in `prom/`. |
 | **Genera disk error `277684738` (`0x108D2202`, `%Merlin-SCSI-data-protect`)** | SCSI disk attached read-only (`:ro` default); Genera opens `FREE-PAGES.FEP` for overwrite on mount. | Attach writable disks with `:rw` (or `:overlay #t` for copy-on-write safety). |
-| **Unpatched Genera 8.3 clock prompt (`Unable to get time...`)** | Unpatched `Genera-8-3.ilod.1` rejects RTC years `>= 2000`. | Type `MM/DD/YYYY HH:MM:SS` + Return, or set `:rtc-offset (emu/rtc-year 1995)` in `xl1200.scm`. |
+| **Unpatched Genera 8.3 clock prompt (`Unable to get time...`)** | Unpatched `Genera-8-3.ilod.1` rejects RTC years `>= 2000`. | Pass `--rtc-y2k-shift` (shifts RTC by `-28` years), set `:rtc-offset (emu/rtc-shift-28y)` or `:rtc-offset (emu/rtc-year 1995)` in `xl1200.scm`, or type `MM/DD/YYYY HH:MM:SS` + Return. |
 | **`Show FEP Directory` appears hung on large (9 GB) drives** | Genera counts free-page bitmap bits one-by-one on first directory display (~4 min once per boot, then cached). | Check `bt-sym` / `sample-sym` before assuming a deadlock — you will see bit-counting activity in `FEP-ACCESS-PATHS`. |
 | **`Disk Restore` arithmetic trap (`#o200`) on >2047 MiB paging file** | 32-bit signed fixnum `OP_MULTIPLY` overflow in FEP `Disk Restore`. | Keep individual paging files `<= 2047 MiB`. |
-| **Blank window or OpenGL crash in self-contained Linux bundle / Windows** | Host GPU driver / bundled glibc mismatch or outdated OpenGL driver. | Launch with `SDL_RENDER_DRIVER=software` (Linux/Windows). |
+| **Blank window, Wayland EGL failure, or renderer error on Linux/Windows** | Host GPU driver / bundled glibc mismatch (e.g. Nix/portable Linux bundle vs `/run/opengl-driver`) or outdated OpenGL driver. | `sdl_console.c` automatically falls back from hardware to `"software"` rendering, and on Linux Wayland retries on X11/XWayland automatically (unless `SDL_VIDEODRIVER` / `SDL_VIDEO_DRIVER` is set), printing `SDL_GetError()` diagnostics to stderr. To force a backend explicitly, launch with `SDL_VIDEODRIVER=x11` and/or `SDL_RENDER_DRIVER=software`. |
+| **B&W console window hidden when using `--color-primary`** | FrameThrower CCU primary console mode (`--color-primary`) intentionally starts with the secondary monochrome window hidden. | Open **View → B&W Console (Debug)** in the FrameThrower window menu bar to show it live. |
+| **Host audio glitch or unwanted beeper output** | SDL3 audio backend issue or noisy guest bell loops. | Launch with `--no-audio`, adjust `--audio-volume <0..100>`, toggle **View → Mute Console Audio**, or run `audio mute` over live IPC. |
 | **Windows Defender / Firewall prompt on `--debug-tcp`** | TCP debug listener binds local port. | Bind strictly to loopback (`--debug-tcp 127.0.0.1:12345`) or use the default local Named Pipe (`\\.\pipe\ivory-xl1200-<pid>`). |
 
 ---
@@ -95,4 +102,4 @@ Check in order:
 1. `[Ivory Rev 4 CPU State]` → `status`, `trap_context` (mode, vector, handler, Rev 4 microstate).
 2. `[Instruction Window Around PC]` → exact `=>` instruction and surrounding disassembled code.
 3. `[Symbolic Control Stack Backtrace]` → caller chain (`#00..#15`) with resolved Genera function names and offsets.
-4. `[Merlin-II / SCSI / Ethernet]` → attached targets, `:ro` flags, IRQ pending bits, and LEDs.
+4. `[Merlin-II / SCSI / Ethernet]` & VME/Color/`IVPV` sections → attached targets, `:ro` flags, RAM banks, IRQ pending bits, LEDs, VME card state, and `color-screen.ppm` (when a color monitor is active).

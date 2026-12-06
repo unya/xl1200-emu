@@ -1,8 +1,8 @@
 # Fresh Installation of Symbolics Genera 8.3 from CD-ROM (`ivory-xl1200`)
 
-This guide documents how to perform a complete, clean installation of **Symbolics Genera 8.3** from the official distribution CD-ROM (**P.N. 995854**) onto a fresh SCSI disk image in the from-scratch `ivory-xl1200` emulator.
+This guide documents how to perform a complete, clean installation of **Symbolics Genera 8.3** from the official distribution CD-ROM (**P.N. 995854**) — plus optional layered-product CD-ROMs (**995863**, **995865**, **995884**) and `XL1200-EMU` / `XL1200-PATCHES` — onto a fresh SCSI disk image in the from-scratch `ivory-xl1200` emulator.
 
-It covers both the **automated unattended installer** ([`scripts/install-genera-8.3-from-cdrom.sh`](../scripts/install-genera-8.3-from-cdrom.sh)) and the **full manual interactive procedure** derived from the *Genera 8.3 Software Installation Guide for XL Family Machines* (local-only `docs/reference/extracted/xl_install_guide.txt`), *Site Operations* (local-only `docs/reference/extracted/site_operations.txt`), and the emulator's native tooling.
+It covers the **one-command 1.2G complete image builder** ([`scripts/build-complete-genera-image.sh`](../scripts/build-complete-genera-image.sh)), the **parameterized `s7` Scheme auto-installer** ([`scripts/run-genera-autoinstall.sh`](../scripts/run-genera-autoinstall.sh)), the **XL1200 patch tape builder** ([`scripts/build-xl1200-patch-tape.sh`](../scripts/build-xl1200-patch-tape.sh)), the earlier puppet installer ([`scripts/install-genera-8.3-from-cdrom.sh`](../scripts/install-genera-8.3-from-cdrom.sh)), and the **full manual interactive procedure** derived from the *Genera 8.3 Software Installation Guide for XL Family Machines* (local-only `docs/reference/extracted/xl_install_guide.txt`), *Site Operations* (local-only `docs/reference/extracted/site_operations.txt`), and the emulator's native tooling.
 
 ---
 
@@ -36,36 +36,105 @@ Symbolics Ivory disks use **1280-byte sectors** (256 forty-bit words per page). 
 
 Recommended target disk sizes:
 - **`256 MiB`** (209,712 blocks): Fits Genera 8.3, paging files, and a compact ~32,000–50,000-block local LMFS for `SYS:SITE;` (~260 LMFS records) when using the **CD-ROM directly as your `SYS:` host**.
-- **`512 MiB` – `1024 MiB`**: Recommended if you plan to **restore full Genera 8.3 sources, online documentation (`DOC`), and non-loaded systems into local LMFS** (~41,250 LMFS records ≈ 165,000 FEP blocks ≈ 201 MiB) and save customized incremental worlds.
+- **`512 MiB` – `1024 MiB`**: Recommended for standalone networked images or if you plan to restore Genera 8.3 sources, online documentation (`DOC`), and selected layered systems into local LMFS (~41,250 LMFS records ≈ 165,000 FEP blocks ≈ 201 MiB) and save customized incremental worlds.
+- **`1200 MiB` (`1.2G`)** (`983,040` blocks): Default layout of [`scripts/build-complete-genera-image.sh`](../scripts/build-complete-genera-image.sh) (`~205,260` base + `160,000` paging blocks, `450,000` LMFS blocks / `112,500` records, and `~327,780` free FEPFS blocks for saved incremental worlds) — holds `XL1200-EMU` + `XL1200-PATCHES` plus all four layered-product CD-ROMs (`995854`, `995863`, `995865`, `995884`).
+
+> [!NOTE]
+> **RAM Limit During `Save World`**: Keep emulated RAM at **`<= 16 MW`** (`--ram-mw 16`) when saving incremental worlds (`Save World Incremental`). Genera 8.3's `l-sys/disk-save.lisp` stores MMPT frame indices in an `art-16b` array (max `65,535` frames = `16 MW`), so higher RAM wraps PPN `65536 → 0` during disk-save. After saving the world, you can boot the saved image with larger `--ram-mw` values normally.
 
 ### Essential Emulator Keyboard & Mouse Notes
 See [`docs/KEYBOARD_REFERENCE.md`](KEYBOARD_REFERENCE.md) for the complete host keyboard map:
 - **Typing `|`** (needed for `"CHAOS|52525"` and `LOCAL|CDROM4:`): Press **`→` (Right Arrow)**, `Insert`, or `Numpad /`. *(On Symbolics keyboards, `Shift+\` types `{`, not `|`.)*
 - **Function Keys**: `F1` = `Select`, `F2` = `Function`, `F5` = `Resume`, `F6` = `Abort`, `F7` = `Suspend`, `F8` = `Help`, `F9` = `Complete`, `F10` (or `End`) = `End`.
 - **Mouse Capture**: Left-click inside the display window to capture (`CAP` badge lights cyan); **tap `Right-Ctrl` alone** to release capture.
-- **Drop to FEP / Reset / Power Off**: `Right-Ctrl + Left-Ctrl + F2` (`h-c-Function`), or click **`NMI`**, **`RST`** (*Cold Power Reset* / *Warm Reset* menu), or two-click **`OFF` → `SURE?`** on the bottom status bar while uncaptured.
+- **Drop to FEP / Reset / Quit**: `Right-Ctrl + Left-Ctrl + F2` (`h-c-Function`), or open **`Machine`** on the top menu bar (**`Send NMI (Drop to FEP)`**, **`Warm VME Reset`**, **`Cold Power Reset`**, **`Quit`**).
 
 ---
 
-## 2. Quick Start: Automated Unattended Installation
+## 2. Quick Start: Automated Unattended Installation & Patch Tooling
 
-[`scripts/install-genera-8.3-from-cdrom.sh`](../scripts/install-genera-8.3-from-cdrom.sh) automates the entire clean installation by driving the unmodified Boot PROM, CD-ROM `IFEP Kernel`, and Genera 8.3 through the emulator's `AF_UNIX` debug/puppet interface (zero synthetic guest code).
+All automated installers drive unmodified user-supplied Boot PROMs, CD-ROMs, and Genera 8.3 strictly through authentic XL1200 hardware interfaces (SLB keyboard, WD33C93A SCSI, DUSCC Ch.B serial telemetry, and cold reset — zero synthetic guest code).
+
+### 2.1 Complete 1.2G Patched + All-Layered-Products Builder (`scripts/build-complete-genera-image.sh`)
+
+[`scripts/build-complete-genera-image.sh`](../scripts/build-complete-genera-image.sh) builds a standalone **`1200 MiB` (`1.2G`)** FEPFS image (`450,000` LMFS blocks, `160,000` paging blocks, `16 MW` build RAM) with **`XL1200-EMU`** + **`XL1200-PATCHES`** and all **4** Symbolics Genera 8.3 distribution/layered-product CD-ROMs (user-supplied `.iso` or `.cue`/`.bin`), then cold-boots and verifies **34 systems** standalone with zero CD-ROMs or patch disk attached:
+
+| Media / Source | Default Installed Systems (`--products all`) |
+| :--- | :--- |
+| **XL1200 Patch Tape** | `XL1200-Emu` (`IVPV`/`IVFB`/RPC/`HOST:`) + `XL1200-Patches` (Tier 1 + safe Tier 2 incl. Y2K) |
+| **CD `995854` (Master)** | `Color`, `FrameThrower`, `Color-Editor`, `Images`, `Color-Demo`, `C`, `Fortran`, `Pascal`, `Hacks`, `Conversion-Tools` |
+| **CD `995863` (Layered)** | `Concordia`, `Graphic-Editor`, `Bitmap-Editor`, `Postscript`, `DECnet` (`DNA 434.0`), `Metering`, `Joshua`, `Jericho`, `Joshua-Metering`, `KEE`, `KEE-Rule-Compiler` |
+| **CD `995865` (Statice)** | `Statice-Runtime`, `Statice`, `Statice-Browser`, `DBFS-Utilities` *(CLOS Statice loaded; Flavors-Statice restored to LMFS)* |
+| **CD `995884` (CLIM 2.1)** | `CLIM 2.1` (Ivory), `Genera-CLIM`, `CLX-CLIM`, `PostScript-CLIM`, `CLIM-Demo`, `CLIM-Doc` |
 
 ```bash
-# 1. Standard fresh install (creates 512 MiB disk with FEPFS + Genera 8.3 via Disk Restore):
-./scripts/install-genera-8.3-from-cdrom.sh \
-  --disk emu/disks/my_genera_8_3.raw \
-  --size-mb 512
+# Build the default 1.2G complete image (emu/disks/genera83-complete-1.2g.raw) and verify 34 systems:
+./scripts/build-complete-genera-image.sh --force
 
-# 2. Full standalone workstation install (also creates local LMFS, copies SYS:SITE;,
-#    configures CD-ROM as SYS: host, and fixes Local.boot standalone namespace path):
+# Build with full Genera 8.3 sources & online DOC in local LMFS (100% CD-ROM-free SYS:):
+./scripts/build-complete-genera-image.sh \
+  --disk /tmp/genera83-complete-1.2g.raw --with-base-sources --force
+
+# Build a custom subset (Color + C/Fortran/Pascal + CLIM 2.1) with explicit media paths:
+./scripts/build-complete-genera-image.sh \
+  --disk /tmp/genera-dev-1.2g.raw \
+  --rom prom/build/custom-rom.dump \
+  --cdrom /path/to/995854.iso \
+  --clim-iso /path/to/995884.iso \
+  --products color,fpc,clim --force
+
+# Stop after un-personalized Inc-Complete.ilod for cloning multiple network nodes:
+./scripts/build-complete-genera-image.sh --skip-personalize --force
+```
+
+### 2.2 Parameterized `s7` Scheme Auto-Installer (`scripts/run-genera-autoinstall.sh`)
+
+[`scripts/run-genera-autoinstall.sh`](../scripts/run-genera-autoinstall.sh) is the CLI launcher for [`scripts/genera-autoinstall.scm`](../scripts/genera-autoinstall.scm), running inside `ivory-xl1200`'s embedded `s7` Scheme engine with in-process DUSCC Ch.B `script` serial expect (`--serial-b script`) and optional `.y4m` video capture (`--record-y4m`, `--record-fps`):
+
+- **Phases (`--phase`)**: `all` | `restore` | `lmfs-patches` | `base` | `layered` | `personalize` | `verify` | `complete`.
+- **Sizing preset (`--preset complete-1.2g`)**: sets `1200 MiB` disk, `450,000` LMFS blocks, `160,000` paging blocks, `16 MW` RAM, and `--layered-products all`.
+- **Fast multi-node cloning (`--from-base`)**: clones a prebuilt `base` or `Inc-Complete.ilod` disk via `cp --reflink=auto` and runs `--phase personalize` with distinct `--host`, `--site`, `--ip`, `--chaos`, `--mac`, `--dna`, and `--peer-*` parameters.
+
+```bash
+# Single standalone 512 MiB node with XL1200-EMU + XL1200-PATCHES:
+./scripts/run-genera-autoinstall.sh \
+  --disk /tmp/xl1200-node-a.raw --size-mb 512 \
+  --rom prom/build/custom-rom.dump \
+  --host XL-A --site XL-LAB --ip 10.12.0.10 --chaos 0401 --force
+
+# Clone a complete base image into a second DECnet/Chaosnet/IPv4 node:
+./scripts/run-genera-autoinstall.sh \
+  --phase personalize --from-base emu/disks/genera83-complete-1.2g.raw \
+  --disk /tmp/xl1200-node-b.raw \
+  --host XL-B --site XL-LAB --ip 10.12.0.11 --chaos 0402 --dna 1.11 --force
+```
+
+### 2.3 XL1200 Patch & Paravirtualization Tape Builder (`scripts/build-xl1200-patch-tape.sh`)
+
+[`scripts/build-xl1200-patch-tape.sh`](../scripts/build-xl1200-patch-tape.sh) packages a repeatable Genera 8.3 Distribution `PATCHES.TAPE` + `INSTPTCH.LISP` (using `ivory-fep-convert --create-dist-tape`) and can inject them into an existing FEPFS disk (`--inject-disk`), create a standalone sidecar `FEP8:` disk (`--create-fep-disk`), or wrap an 8,192-byte SIMH tape (`--simh-tap`):
+
+1. **`XL1200-EMU`** (`lisp/xl1200-emu/`, 10 files, 124 exports) — MIT-licensed `IVPV` (idle yield, uncaptured multi-head mouse + IRQ4, VMA-page RPC, `HOST:` DMA filesystem, clipboard/time) and `IVFB` linear color support. Always included; pass `--emu-only` for a pure MIT tape with zero external fetches.
+2. **`XL1200-PATCHES`** — curated Tier 1 + safe Tier 2 community Genera 8.3 patches (including Y2K clock/parser fixes), fetched at pinned commits into git-ignored `patches/external/`.
+3. **`XL1200-XLIB-PATCHES`** & **`XL1200-BIG-LMFS-PATCH`** — optional opt-in X11/CLX and Big LMFS patches (`--xlib-patches` / `--big-lmfs-patch` in the auto-installer).
+
+```bash
+# Build PATCHES.TAPE + a 4 MiB sidecar FEPFS disk (attach at SCSI ID 1 -> FEP8:):
+./scripts/build-xl1200-patch-tape.sh --create-fep-disk /tmp/patches-fep.raw
+
+# Build an MIT-only XL1200-EMU tape without cloning external community patch repos:
+./scripts/build-xl1200-patch-tape.sh --emu-only --create-fep-disk /tmp/xl1200-emu-fep.raw
+```
+
+### 2.4 Earlier Puppet Installer (`scripts/install-genera-8.3-from-cdrom.sh`)
+
+For a minimal CD-ROM-only base install driven over the external `AF_UNIX` debug socket (without `XL1200-EMU` patches or layered CD-ROMs), [`scripts/install-genera-8.3-from-cdrom.sh`](../scripts/install-genera-8.3-from-cdrom.sh) remains available:
+
+```bash
+# Minimal standalone workstation install (512 MiB disk + local LMFS + CD-ROM SYS:):
 ./scripts/install-genera-8.3-from-cdrom.sh \
   --disk emu/disks/my_genera_8_3.raw \
   --size-mb 512 \
   --with-lmfs
-
-# 3. Overwrite an existing disk image and inspect all options:
-./scripts/install-genera-8.3-from-cdrom.sh --help
 ```
 
 Once complete, boot non-destructively with:
@@ -144,7 +213,7 @@ Either Boot PROM loads `IFEP Kernel` from ISO 9660 LBA `158514` and stops at:
    ```
    You should see 21 files on `FEP7:`.
 
-4. Shut down cleanly (`Shutdown` at `FEP Command:`, or two-click **`OFF` → `SURE?`** on the status bar).
+4. Shut down cleanly (`Shutdown` at `FEP Command:`, or **`Machine → Quit`** on the top menu bar).
 
 ---
 
@@ -301,7 +370,7 @@ From a logged-in Lisp Listener (`Login Lisp-Machine`), you can perform the exact
    Save World Incremental FEP7:>Inc-Site-from-Genera-8-3.ilod
    ```
    Future `Load World` commands in `Boot.boot` automatically pick the newest world on `FEP7:`.
-4. **Final clean shutdown**: `Logout` → `Halt Machine` → `Shutdown` (or **`OFF` → `SURE?`**).
+4. **Final clean shutdown**: `Logout` → `Halt Machine` → `Shutdown` (or **`Machine → Quit`** on the top menu bar).
 
 ---
 

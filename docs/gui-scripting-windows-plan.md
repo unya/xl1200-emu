@@ -1,7 +1,7 @@
 # Portable Host I/O, MinGW-w64 & Wine CI, `s7` Scripting & `microui` Workbench Plan
 
-> [!NOTE] Status: Implemented
-> All four phases of this specification have been implemented in `emu/` and verified across native Linux, MinGW-w64 cross-builds, Wine 11 CI, and Nix packages. For live user and contributor documentation, see [docs/emulator/README.md](emulator/README.md) and [docs/emulator/gui-scripting-and-debug.md](emulator/gui-scripting-and-debug.md).
+> [!NOTE] Status: `[DONE]` — Implemented
+> All four phases of this specification have been implemented in `emu/` and verified across native Linux, MinGW-w64 cross-builds (`nixos-26.11` / `pkgsCross.mingw-msvcrt-x86_64`), Wine 11 CI (`21/21` unit suites as of v0.9), and Nix packages. Since initial landing, VMEbus/color/PV expansion bumped the live ABI to `IVORY_CORE_ABI_VERSION = 5U` (leaving `MerlinBoard::_reserved[1047]`, `IvoryMem::_reserved[936]`, `IvoryCpu::_reserved[248]`). For live user and contributor documentation, see [docs/emulator/README.md](emulator/README.md) and [docs/emulator/gui-scripting-and-debug.md](emulator/gui-scripting-and-debug.md).
 
 > **Historical Specification**: Approved technical specification that guided phased implementation (`Phase 1` -> `Phase 2` -> `Phase 3` -> `Phase 4`).  
 > **Companion Specification**: Coordinates directly with [cpu-acceleration-plan.md](cpu-acceleration-plan.md), [genera-8.3-cdrom-install.md](genera-8.3-cdrom-install.md), [emu/AGENTS.md](../emu/AGENTS.md), and [AGENTS.md](../AGENTS.md).
@@ -45,7 +45,7 @@ flowchart TB
     end
 
     subgraph CoreDLL["Hot-Reloadable Core (libivory_core.so / libivory_core.dll)"]
-        CORE["100% Pure ISO C11 (0 writable .data / 0 .bss)<br/>• IvoryCoreApi v4 (exports ivory_core_get_api only)<br/>• IvoryCpu (4096B) | IvoryMem (32768B) | MerlinBoard (278528B)<br/>• Reset-safe Main & IO0 ID ROMs + MK48T02 NVRAM"]
+        CORE["100% Pure ISO C11 (0 writable .data / 0 .bss)<br/>• IvoryCoreApi (v4 at landing; v5 current; exports ivory_core_get_api only)<br/>• IvoryCpu (4096B) | IvoryMem (32768B) | MerlinBoard (278528B)<br/>• Reset-safe Main & IO0 ID ROMs + MK48T02 NVRAM"]
     end
 
     UI <--> S7
@@ -54,7 +54,7 @@ flowchart TB
     HOSTIO <--> CTL
     CTL <-->|"state_mu"| LOOP
     S7 <-->|"script_step_ceiling + pending_hooks"| LOOP
-    LOOP <-->|"IvoryCoreApi v4"| CORE
+    LOOP <-->|"IvoryCoreApi"| CORE
     HOSTIO <-->|"EthHostCallbacks / Xl1200SerialCallbacks"| CORE
 ```
 
@@ -87,7 +87,7 @@ To ensure zero merge conflicts regardless of execution order between this plan a
     uint16_t                  main_id_flags;  /* Bit 0: custom main_serial/mfg_days active   */
     uint64_t                  _reserved[1054];
     ```
-- **Single Coordinated `IvoryCoreApi` Bump (`IVORY_CORE_ABI_VERSION = 4U`)**:
+- **Coordinated `IvoryCoreApi` Bump (v4 at landing; superseded by `IVORY_CORE_ABI_VERSION = 5U` in [`docs/vme-bus-plan.md`](vme-bus-plan.md))**:
   - Remove Linux-specific `eth_82586_open_tap` and `eth_82586_open_packet` from [`ivory_core_api.h`](../emu/include/ivory_core_api.h) (keeping `int fd; int if_index;` as inert fields inside `struct Eth82586` so `sizeof(MerlinBoard)` stays `278528U`).
   - Add `merlin_set_identity` and `console_hw_set_serial_callbacks` to `IvoryCoreApi`:
     ```c
@@ -208,21 +208,26 @@ Implement a ~140-LOC non-blocking byte-stream helper shared by `debug_ctl.c` and
 ### 3.6 NixOS Cross-Compilation (`flake.nix`) & Headless `wine64` CI (`emu/Makefile`)
 
 > [!IMPORTANT]
-> **Two Verified NixOS / `pkgsCross.mingwW64` Pitfalls & Solutions**:
+> **Two Verified NixOS / MinGW-w64 Pitfalls & Solutions (`flake.nix`, `nixos-26.11`)**:
 > 1. **Never pass `src = self;` to Nix derivations in this repo**: copying `.` hashes `MacIvory_Virginal_9GB.img` + `genera-original/` (>10 GiB) into `/nix/store`. Always scope `src = pkgs.lib.fileset.toSource { root = ./.; fileset = ./emu; };`.
-> 2. **`pkgsCross.mingwW64.libslirp` evaluation fix on `nixos-unstable`**: upstream `libslirp` sets `meta.platforms = platforms.unix`, and `mingwW64.glib` pulls cross-`python3` (marked broken on `mingwW64`). Override `glib` to use native build-host `pkgs.python3` with `withIntrospection = false`:
+> 2. **`pkgsCross.mingw-msvcrt-x86_64` `libslirp`/`glib`/`sdl3` overrides on `nixos-26.11`**: upstream `libslirp` sets `meta.platforms = platforms.unix`, cross-`glib` pulls native `python3` / `libsysprof-capture`, and `sdl3` needs `vulkanSupport = false`. See [`flake.nix`](../flake.nix) for the exact overrides:
 >    ```nix
->    mingwPkgs = pkgs.pkgsCross.mingwW64;
+>    mingwPkgs = pkgs.pkgsCross.mingw-msvcrt-x86_64;
 >    glibWin = (mingwPkgs.glib.override {
 >      python3 = pkgs.python3;
->      python3Packages = pkgs.python3Packages;
+>      libsysprof-capture = null;
 >      withIntrospection = false;
->    }).overrideAttrs { outputs = [ "bin" "out" "dev" ]; postFixup = ""; };
+>    }).overrideAttrs (old: {
+>      outputs = [ "bin" "out" "dev" ];
+>      mesonFlags = (old.mesonFlags or [ ]) ++ [ "-Dsysprof=disabled" "-Dtests=false" "-Ddocumentation=false" ];
+>      doCheck = false;
+>      postFixup = "";
+>    });
 >    slirpWin = (mingwPkgs.libslirp.override { glib = glibWin; }).overrideAttrs (old: {
 >      separateDebugInfo = false;
 >      meta = old.meta // { platforms = pkgs.lib.platforms.all; };
 >    });
->    sdl3Win = mingwPkgs.sdl3;
+>    sdl3Win = (mingwPkgs.sdl3.override { vulkanSupport = false; }).overrideAttrs { doCheck = false; };
 >    ```
 
 - **`flake.nix` Outputs**:

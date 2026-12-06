@@ -55,7 +55,7 @@ nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SD
 
 [[hardwareBullets]]
 label = "Motherboard & I/O"
-body = "Merlin-II C-Bus/B-Bus, sparse expansion RAM up to 776 MW, Cypress VIC068 VMEbus bridge, 82C54 PIT timers, Mostek MK48T02 2 KiB NVRAM/TOD clock, WD33C93A SCSI-2 (1,280-byte disks, ISO-9660 & `.CUE`/`.BIN` CD-ROM, SIMH `.tap` tape, sparse `.ovl` overlays), Intel 82586 Ethernet (`libslirp` NAT and Linux TAP/L2 bridge verified with IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`), Signetics SCN68562 DUSCC dual serial + Intel 8237A DMAC, and 1152×896 monochrome VRAM + authentic XL1200 console beeper."
+body = "Merlin-II C-Bus/B-Bus, sparse expansion RAM up to 776 MW, Cypress VIC068 VMEbus bridge, 82C54 PIT timers, Mostek MK48T02 2 KiB NVRAM/TOD clock, WD33C93A SCSI-2 (1,280-byte disks, ISO-9660 & `.CUE`/`.BIN` CD-ROM, SIMH `.tap` tape, sparse `.ovl` overlays), Intel 82586 Ethernet (`libslirp` NAT and Linux TAP/L2 bridge verified with IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`), Signetics SCN68562 DUSCC dual serial + Intel 8237A DMAC, and 1152×880 monochrome console + authentic XL1200 console beeper."
 
 [[hardwareBullets]]
 label = "VME Color & Paravirtualization"

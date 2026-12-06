@@ -2,7 +2,7 @@
 
 This document is the engineering reference for the from-scratch C11 Ivory CPU core, memory subsystem, Weitek W3x64 FPA, hot-reloadable `libivory_core` shared-library boundary, and three-tier execution engine (`portable`, `avx512_c`, `avx512`) under `emu/`.
 
-For peripheral hardware models (Merlin-II motherboard, WD33C93A SCSI, SCN68562 DUSCC, MK48T02 NVRAM, Intel 82586 Ethernet) see [Peripherals & Backends](peripherals-and-backends.md); for the SDL console, s7 scripting, and debug IPC see [GUI, Scripting & Debug](gui-scripting-and-debug.md).
+For peripheral hardware models (Merlin-II motherboard, VMEbus & Univision/FrameThrower/`IVPV`/`IVFB` expansion cards, WD33C93A SCSI, SCN68562 DUSCC, MK48T02 NVRAM, Intel 82586 Ethernet, console beeper) see [Peripherals & Backends](peripherals-and-backends.md); for the SDL3 console, `s7` scripting, and debug IPC see [GUI, Scripting & Debug](gui-scripting-and-debug.md).
 
 ---
 
@@ -19,7 +19,7 @@ Every file in `libivory_core` is portable C11 (or OS-independent x86-64 GAS asse
 | `emu/src/asm_abi.h` | OS-independent x86-64 GAS macros (`ABI_FUNC_BEGIN`, SysV CFI + Win64 `.seh_*` `.xdata`/`.pdata`, universal callee-saved GPR mapping) |
 | `emu/src/core_api.c` | Exports read-only `k_ivory_core_api` via sole dynamic symbol `ivory_core_get_api()` |
 | `emu/src/core_loader.c` | Host shell `dlopen`/`LoadLibrary` loader with temp-copy hot reload and ABI validation |
-| `emu/src/mem.c` | Zone 31 / PHT / `DTP_PHYSICAL_ADDRESS` translation, Table-13 cycle LUTs, Map Cache, `map_epoch`, dirty bitmaps, hardware watchpoints |
+| `emu/src/mem.c` | Sparse multi-bank RAM (`IvoryMemBanks`, up to 776 MW across Main + Mem0..2), Zone 31 / PHT / `DTP_PHYSICAL_ADDRESS` translation, Table-13 cycle LUTs, Map Cache, `map_epoch`, dirty bitmaps, hardware watchpoints |
 | `emu/src/cpu.c` | Reset/init, 128-word stack cache, internal registers `#o000..#o1077`, pre/post-trap dispatcher, 64-entry L0 I-cache, 256-µs timer batching, direct-threaded Tier 0 runner (`cpu_run_threaded`), Tier 2 slow-path trampoline |
 | `emu/src/cpu_decode.c` | Pure leaf decoded instruction page cache (`IvoryDcache`: 256 pages, 128×2-way, 1 KiB tag directory) and scalar 256-word page decoder |
 | `emu/src/isa_call.c` | Fullword & packed `StartCall`, `FinishCall`, `Entry` (`#o176/#o177`), `Return*`, `Catch*`, `BindLocative*` |
@@ -31,21 +31,30 @@ Every file in `libivory_core` is portable C11 (or OS-independent x86-64 GAS asse
 | `emu/src/cpu_zen4_avx512.c` | Isolated `-march=znver4 -fno-lto` TU: stateless `CPUID`/`XGETBV` `ivory_host_select_tier()`, 4-ZMM VBMI page decoder, 4-insn `vpshufbitqmb` PHT hash, 64B 4-way PHT bucket probe |
 | `emu/src/cpu_zen4_loop.S` | OS-independent Zen 4 x86-64 threaded hot execution loop (~45 inlined opcodes, 64-entry L0 decoded-page switcher, single C slow-path trampoline) |
 
+Peripheral and VMEbus core modules (`merlin.c`, `vme_bus.c`, `vme_univision.c`, `vme_framethrower.c`, `vme_ivpv.c`, `vme_ivfb.c`, `nvram_mk48t02.c`, `scsi_wd33c93.c`, `eth_82586.c`, `console_hw.c`) are also compiled into `libivory_core` with zero writable static state; see [Peripherals & Backends](peripherals-and-backends.md).
+
 ---
 
-## 2. Hot-Reloadable `libivory_core` ABI (v4)
+## 2. Hot-Reloadable `libivory_core` ABI (v5)
 
-The thin host shell (`ivory-xl1200`: SDL console, s7 scripting, debug IPC, snapshot persistence, media loaders) owns all guest state in heap/mmap buffers and invokes the core exclusively through `const IvoryCoreApi *api` returned by `ivory_core_get_api()`. This allows live rebuilding and hot-reloading of `libivory_core.so` (Linux) or `libivory_core.dll` (Windows) mid-session without rebooting Genera.
+The thin host shell (`ivory-xl1200`: SDL3 console, `s7` scripting, debug IPC, snapshot persistence, media loaders) owns all guest state in heap/mmap buffers and invokes the core exclusively through `const IvoryCoreApi *api` returned by `ivory_core_get_api()`. This allows live rebuilding and hot-reloading of `libivory_core.so` (Linux) or `libivory_core.dll` (Windows) mid-session without rebooting Genera.
 
 ### ABI Invariants (`_Static_assert` Enforced)
-- **ABI Version**: `IVORY_CORE_ABI_VERSION == 4U`.
-- **Frozen Page-Aligned State Sizes**:
+- **ABI Version**: `IVORY_CORE_ABI_VERSION == 5U` (includes the VMEbus, Univision, `IVPV`, `IVFB`, and FrameThrower entry points in [ivory_core_api.h](../../emu/include/ivory_core_api.h)).
+- **Frozen Page-Aligned & ASM-Shared State Sizes**:
   - `sizeof(IvoryCpu) == 4096U` (4 KiB)
   - `sizeof(IvoryMem) == 32768U` (32 KiB)
   - `sizeof(MerlinBoard) == 278528U` (272 KiB)
   - `sizeof(IvoryDecodedSlot) == 8U`
+  - `sizeof(IvoryAsmLoopCtx) == 112U`
 - **Stateless Core DSO**: Zero writable `.data` and zero `.bss` inside `libivory_core.so`, sole dynamic export `ivory_core_get_api` (`-fvisibility=hidden`), and non-executable stack (`GNU_STACK RW`, `.section .note.GNU-stack,"",@progbits` in `cpu_zen4_loop.S`).
-- **Automatic Reload Coherence (`core_cookie`)**: `IvoryDcache` stores `core_cookie = (uintptr_t)&ivory_dcache_flush` (a function pointer inside the active DSO). On the first execution after a `dlopen` hot reload, the address mismatch automatically flushes `IvoryDcache` and re-selects `accel_tier` without requiring explicit shell hooks.
+- **Automatic Reload Coherence (`core_cookie` & `vme_bus_rebind_ops`)**: `IvoryDcache` stores `core_cookie = (uintptr_t)&ivory_dcache_flush` (a function pointer inside the active DSO). On the first execution after a `dlopen`/`LoadLibraryA` hot reload, the address mismatch automatically flushes `IvoryDcache` and re-selects `accel_tier`; `vme_bus_rebind_ops()` simultaneously rebinds all attached VMEbus card `VmeDeviceOps` pointers to the newly loaded core.
+
+### Sparse Multi-Bank RAM Expansion (Up to 776 MW)
+`IvoryMem` supports authentic XL1200/Merlin-II memory expansion across four banks (`IvoryMemBanks` in [ivory_emu.h](../../emu/include/ivory_emu.h), `--ram-mw 1..776`):
+- **Bank 0 (Main Motherboard RAM)**: `0x00000000`, up to `8 MW` (4× 2 MW IFEP probes).
+- **Banks 1–3 (`Mem0`–`Mem2` Expansion Boards)**: `0x10000000`, `0x20000000`, and `0x30000000`, up to `256 MW` per slot (`8 + 3 × 256 = 776 MW` maximum), backed by demand-paged OS virtual memory (`emu_sparse_alloc` via `mmap` / `VirtualAlloc`) so unreferenced expansion pages consume zero host RSS.
+- **ECO Presence Reporting**: `MERLIN_VME_TIMEOUT_PMA` (`0x0A000008`, default `MERLIN_ECO_DEFAULT = 0xFFF5FFF1`) advertises populated expansion boards (`0x1` present vs `0xF` absent in `Mem0..2` nibbles `<7:4>`, `<11:8>`, `<15:12>`), and sparse `.snap` v2 archives persist touched expansion pages in `EBNK` chunks.
 
 ---
 
