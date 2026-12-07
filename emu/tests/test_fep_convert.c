@@ -901,7 +901,9 @@ static uint8_t *read_entire_file(const char *path, size_t *out_len) {
     assert(fp != NULL);
     assert(emu_fseek64(fp, 0U, SEEK_END) == 0);
     int64_t sz = emu_ftell64(fp);
-    assert(sz >= 0);
+    if (sz < 0 || (uint64_t)sz > (uint64_t)SIZE_MAX / 2U) {
+        abort();
+    }
     rewind(fp);
     size_t len = (size_t)sz;
     uint8_t *buf = (uint8_t *)malloc(len > 0U ? len : 1U);

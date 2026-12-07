@@ -60,7 +60,9 @@ static void verify_zip_structure(const char *path, ZipCheckSummary *out) {
     assert(fp != NULL);
     assert(fseek(fp, 0, SEEK_END) == 0);
     long fsz = ftell(fp);
-    assert(fsz >= 22);
+    if (fsz < 22 || (uint64_t)fsz > (uint64_t)SIZE_MAX / 2U) {
+        abort();
+    }
     assert(fseek(fp, 0, SEEK_SET) == 0);
 
     size_t sz = (size_t)fsz;

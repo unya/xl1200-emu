@@ -113,7 +113,7 @@ static char *read_entire_file(const char *path, size_t *out_len) {
         return NULL;
     }
     int64_t sz = emu_ftell64(fp);
-    if (sz < 0 || emu_fseek64(fp, 0U, SEEK_SET) != 0) {
+    if (sz < 0 || (uint64_t)sz >= (uint64_t)SIZE_MAX / 2U || emu_fseek64(fp, 0U, SEEK_SET) != 0) {
         fclose(fp);
         return NULL;
     }

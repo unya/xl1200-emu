@@ -828,7 +828,9 @@ static void test_snap_file_save_load_and_corruption(const IvoryCoreApi *api) {
     assert(src != NULL && dst != NULL);
     assert(emu_fseek64(src, 0, SEEK_END) == 0);
     int64_t sz = emu_ftell64(src);
-    assert(sz > 64);
+    if (sz <= 64 || (uint64_t)sz > (uint64_t)SIZE_MAX / 2U) {
+        abort();
+    }
     assert(emu_fseek64(src, 0, SEEK_SET) == 0);
     uint8_t *raw = (uint8_t *)malloc((size_t)sz);
     assert(raw != NULL);
@@ -1098,7 +1100,9 @@ static void test_multibank_cow_and_snap_v2_and_v1_compat(const IvoryCoreApi *api
         assert(fp != NULL);
         assert(emu_fseek64(fp, 0, SEEK_END) == 0);
         int64_t fsz = emu_ftell64(fp);
-        assert(fsz > 68);
+        if (fsz <= 68 || (uint64_t)fsz > (uint64_t)SIZE_MAX / 2U) {
+            abort();
+        }
         assert(emu_fseek64(fp, 0, SEEK_SET) == 0);
         uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
         assert(buf != NULL);
