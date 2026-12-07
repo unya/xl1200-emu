@@ -28,3 +28,9 @@ description: "Use when modifying or testing the SDL3 console, microui workbench 
   nix develop --command make -C emu -j"$(nproc)" all test
   nix develop .#mingw --command make -C emu TARGET_OS=windows -j"$(nproc)" all dist-win test-win
   ```
+- **Multi-Loader & Self-Contained Bundle Path Resolution (`core_loader.c`, `main.c`, `emu_script.c`)**:
+  - Keep a process-wide atomic sequence ID in `core_loader.c` temp filenames (`ivory-core-<pid>-<seq>-<gen>.<ext>`) so multiple `IvoryCoreLoader` instances in one process (e.g., `test_diff_lockstep`) never overwrite each other's `dlopen`-mapped `.so`/`.dll`.
+  - Keep `resolve_default_core_path()` honoring `IVORY_CORE_SO` and `<exe_dir>/../bin/libivory_core.*`, keep `find_default_config_scm()` checking `<exe_dir>/../xl1200.scm` (in Nix `linux-bundle`, `/proc/self/exe` resolves to `<bundle>/lib/ld-linux-*.so.*`), and keep `emu_script_eval_file()` adding `sc->base_dir` to s7 `*load-path*` so `(load "scripts/genera-autoinstall.scm")` inside `xl1200.scm` works from any working directory.
+- **Cross-Platform CI & Display Routing Details**:
+  - Guard `SO_NOSIGPIPE` with `#ifdef SO_NOSIGPIPE` in `emu_ipc.c` (macOS lacks `MSG_NOSIGNAL`), and keep `CC ?= x86_64-w64-mingw32-gcc` (not `:=`, with `$(CC)` in `dist-win`) in `emu/Makefile` so native Windows MSYS2 CI can override `CC=gcc OBJDUMP=objdump`.
+  - Map FrameThrower CCU primary console head 0 to `screen_id = 0` in `sdl_console.c`.
