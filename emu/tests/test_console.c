@@ -4,6 +4,7 @@
  * test_console.c — Unit Tests for XL1200 Console HW, DUSCC, DMAC, Video & Headless SDL3
  */
 
+#include "emu_os.h"
 #include "ivory_audio.h"
 #include "ivory_emu.h"
 #include "ivory_keymap.h"
@@ -868,9 +869,11 @@ static void test_duscc_ch_b_dmac_ch23_loopback_and_irqs(void) {
 static void verify_y4m_recording(MerlinBoard *board, IvoryMem *mem,
                                  bool overscan_trim, uint32_t exp_w, uint32_t exp_h,
                                  const char *exp_hdr) {
-    char y4m_path[128];
-    snprintf(y4m_path, sizeof(y4m_path), "/tmp/test_console_rec_%ld_%u.y4m",
-             (long)getpid(), overscan_trim ? 1U : 0U);
+    char tmp_dir[256];
+    assert(emu_temp_dir(tmp_dir, sizeof(tmp_dir)));
+    char y4m_path[384];
+    snprintf(y4m_path, sizeof(y4m_path), "%s/test_console_rec_%u_%u.y4m",
+             tmp_dir, (unsigned)emu_pid(), overscan_trim ? 1U : 0U);
 
     board->console.overscan_trim = overscan_trim;
     Xl1200VideoRec rec;
@@ -951,12 +954,16 @@ static void test_video_rec_y4m(void) {
 
     /* Y4M + synchronized .wav virtual-clock audio sidecar */
     {
-        char y4m_path[128];
-        char wav_path[128];
-        snprintf(y4m_path, sizeof(y4m_path), "/tmp/test_console_rec_wav_%ld.y4m", (long)getpid());
-        snprintf(wav_path, sizeof(wav_path), "/tmp/test_console_rec_wav_%ld.wav", (long)getpid());
-        unlink(y4m_path);
-        unlink(wav_path);
+        char tmp_dir[256];
+        assert(emu_temp_dir(tmp_dir, sizeof(tmp_dir)));
+        char y4m_path[384];
+        char wav_path[384];
+        snprintf(y4m_path, sizeof(y4m_path), "%s/test_console_rec_wav_%u.y4m",
+                 tmp_dir, (unsigned)emu_pid());
+        snprintf(wav_path, sizeof(wav_path), "%s/test_console_rec_wav_%u.wav",
+                 tmp_dir, (unsigned)emu_pid());
+        (void)remove(y4m_path);
+        (void)remove(wav_path);
 
         Xl1200AudioConfig acfg = {
             .enabled = false,
