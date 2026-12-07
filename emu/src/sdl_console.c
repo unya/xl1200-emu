@@ -2316,7 +2316,8 @@ static bool map_window_point_to_guest(const SdlConsoleState *state, const Xl1200
     uint32_t gy = (uint32_t)(ny * (float)(hd->fb_h - 1U));
     if (gx > 4095U) gx = 4095U;
     if (gy > 4095U) gy = 4095U;
-    *out_screen_id = (uint8_t)(hi + 1);
+    /* In Color Primary (CCU) mode, head 0 IS Genera's TV:MAIN-SCREEN (screen_id 0) */
+    *out_screen_id = (state->color_primary && hi == 0) ? 0U : (uint8_t)(hi + 1);
     *out_x = (uint16_t)gx;
     *out_y = (uint16_t)gy;
     return true;
@@ -2608,9 +2609,15 @@ void sdl_console_poll_events(Xl1200Console *con) {
                 } else {
                     int hi = find_color_head_by_win_id(state, ev_win);
                     if (hi >= 0) {
-                        sid = (uint8_t)(hi + 1);
-                        gx = state->heads[(uint32_t)hi].last_abs_x;
-                        gy = state->heads[(uint32_t)hi].last_abs_y;
+                        if (state->color_primary && hi == 0) {
+                            sid = 0U;
+                            gx = state->last_bw_abs_x;
+                            gy = state->last_bw_abs_y;
+                        } else {
+                            sid = (uint8_t)(hi + 1);
+                            gx = state->heads[(uint32_t)hi].last_abs_x;
+                            gy = state->heads[(uint32_t)hi].last_abs_y;
+                        }
                         ok = true;
                     }
                 }

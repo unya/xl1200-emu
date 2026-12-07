@@ -12,11 +12,16 @@
 ;;; 29-bit positive fixnums (0 .. #x1FFFFFFF), avoiding heap bignum allocation.
 
 ;;; ============================================================================
-;;; 1. IVPV Paravirtual VMEbus Board Constants (VME A32 #x10000000, 1 KiB)
+;;; 1. IVPV Paravirtual VMEbus Board Constants (VME A32 #xFE000000, 1 KiB)
 ;;; ============================================================================
 
-(defconstant +ivpv-vme-base+ #x10000000
+(defconstant +ivpv-vme-base+ #xFE000000
   "Default VME A32 byte base address of the IVPV paravirtual board.")
+
+(defconstant +ivpv-vme-base-wired+ (- #xFE000000 #x100000000)
+  "Signed 32-bit Ivory fixnum (-#x02000000) whose 32-bit two's-complement bit
+pattern is #xFE000000.  Used by SYS:DEFWIREDFUN ISRs and hot-path idle yield so
+CLI::BUS-READ-INTERNAL / BUS-WRITE-INTERNAL execute with zero bignum traps.")
 
 (defconstant +ivpv-magic+ #x49565056
   "Expected PV_REG_MAGIC value (ASCII 'IVPV', positive 32-bit Ivory fixnum).")
@@ -92,6 +97,12 @@
 (defconstant +ivpv-reg-clip-status+      (+ +ivpv-vme-base+ #x00A4))
 (defconstant +ivpv-reg-clip-pma+         (+ +ivpv-vme-base+ #x00A8))
 (defconstant +ivpv-reg-clip-len+         (+ +ivpv-vme-base+ #x00AC))
+
+;;; Signed 32-bit fixnum VME register addresses for zero-consing wired code
+(defconstant +ivpv-reg-irq-status-wired+ (+ +ivpv-vme-base-wired+ #x0010))
+(defconstant +ivpv-reg-idle-yield-wired+ (+ +ivpv-vme-base-wired+ #x0040))
+(defconstant +ivpv-reg-mouse-xy-wired+   (+ +ivpv-vme-base-wired+ #x0060))
+(defconstant +ivpv-reg-mouse-btn-wired+  (+ +ivpv-vme-base-wired+ #x0064))
 
 ;;; Host time timezone bias (UTC+0 == 720, non-negative fixnum)
 (defconstant +pv-time-tz-bias+ 720)
@@ -240,10 +251,11 @@
 ;;; 3. Decoupled IVFB Linear Color Framebuffer Card Constants (VME A32)
 ;;; ============================================================================
 
-(defconstant +ivfb-vme-base+         #x14000000)
+(defconstant +ivfb-vme-base+         #xF8000000)
 (defconstant +ivfb-head-vram-size+   #x00800000) ; 8 MiB per head
 (defconstant +ivfb-ctrl-offset+      #x02000000)
-(defconstant +ivfb-ctrl-base+        (+ +ivfb-vme-base+ +ivfb-ctrl-offset+)) ; #x16000000
+(defconstant +ivfb-ctrl-base+        (+ +ivfb-vme-base+ +ivfb-ctrl-offset+)) ; #xFA000000
+(defconstant +ivfb-ctrl-base-wired+  (- (+ #xF8000000 #x02000000) #x100000000)) ; -#x06000000 fixnum
 (defconstant +ivfb-magic+            #x19564642) ; 29-bit pos fixnum ('VFB')
 (defconstant +ivfb-version+          #x00010000)
 (defconstant +ivfb-max-heads+        4)
@@ -329,7 +341,7 @@
 ;;; IVFB hardware cursor fast-path wired state
 (sys:defwiredvar *pv-ivfb-present-wired* nil)
 (sys:defwiredvar *pv-ivfb-head-cursor-mask* 0) ; bit (sid - 1) set if head has hw cursor
-(sys:defwiredvar *pv-ivfb-ctrl-base-wired* +ivfb-ctrl-base+)
+(sys:defwiredvar *pv-ivfb-ctrl-base-wired* +ivfb-ctrl-base-wired+)
 
 ;;; Declare wired function cells BEFORE sys:defwiredfun definitions in pv-wired.lisp
 (si::declare-storage-category :function-cell pv-wired-bus-read :wired)

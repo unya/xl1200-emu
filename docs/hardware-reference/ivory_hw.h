@@ -1330,9 +1330,12 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 /*
  * IVPV Paravirtual VMEbus Board — Wave 1B Idle Yield (1 KiB A32 window)
  * Reference: docs/genera-pv.md (Section 2.2)
+ * Placed at upper VME A32 0xFE000000 (above XL1200 0xFAC00000 and Solstice
+ * 0xFD000000 VME slave buffers, below System 63 FrameThrower probe 0xFE100000
+ * and A24/A16 0xFF000000) so FrameThrower CCU at 0x00000000 coexists cleanly.
  * Register offsets are VME byte offsets (= Ivory word_offset * 4).
  */
-#define VME_IVPV_DEFAULT_BASE            UINT32_C(0x10000000)
+#define VME_IVPV_DEFAULT_BASE            UINT32_C(0xFE000000)
 #define VME_IVPV_WINDOW_SIZE             UINT32_C(0x00000400) /* 1 KiB (256 words)      */
 #define IVPV_MAGIC                       UINT32_C(0x49565056) /* 'IVPV' (pos fixnum)    */
 #define IVPV_VERSION                     UINT32_C(0x00010000) /* Major 1, Minor 0       */

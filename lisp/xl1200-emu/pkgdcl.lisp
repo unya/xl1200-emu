@@ -109,7 +109,7 @@
     #:register-host-filesystem
     #:host-filesystem-ready-p
 
-    ;; Decoupled IVFB linear color framebuffer card (VME A32 0x14000000)
+    ;; Decoupled IVFB linear color framebuffer card (VME A32 0xF8000000)
     #:+ivfb-vme-base+
     #:+ivfb-ctrl-base+
     #:+ivfb-magic+

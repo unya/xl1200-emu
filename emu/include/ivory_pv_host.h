@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* ========================================================================== *
- * 1. IVPV PARAVIRTUAL BOARD CONSTANTS & REGISTER MAP (VME A32 0x10000000)    *
+ * 1. IVPV PARAVIRTUAL BOARD CONSTANTS & REGISTER MAP (VME A32 0xFE000000)    *
  *    Register offsets are VME byte offsets (= Ivory word_offset * 4).        *
  *    All registers read by wired Genera Lisp (si:defwiredfun) obey the       *
  *    29-bit positive fixnum rule (0 .. 0x1FFFFFFF).                          *
@@ -135,14 +135,17 @@ extern "C" {
 #define PV_CLIP_STATUS_GEN_SHIFT         16U
 
 /* ========================================================================== *
- * 2. DECOUPLED IVFB LINEAR COLOR CARD (VME A32 0x14000000, size 0x02010000)  *
+ * 2. DECOUPLED IVFB LINEAR COLOR CARD (VME A32 0xF8000000, size 0x02010000)  *
+ *    VRAM: 0xF8000000..0xF9FFFFFF (4 x 8 MiB), Ctrl: 0xFA000000..0xFA00FFFF  *
+ *    Cleanly below System 62 FrameThrower probe (0xFA100000) and XL1200      *
+ *    VME slave buffer (0xFAC00000..0xFACFFFFF).                              *
  * ========================================================================== */
 
-#define VME_IVFB_DEFAULT_BASE            UINT32_C(0x14000000)
+#define VME_IVFB_DEFAULT_BASE            UINT32_C(0xF8000000)
 #define VME_IVFB_MAX_HEADS               4U
 #define VME_IVFB_HEAD_VRAM_SIZE          UINT32_C(0x00800000) /* 8 MiB (2 MW) per head */
 #define VME_IVFB_VRAM_TOTAL_SIZE         UINT32_C(0x02000000) /* 32 MiB (4 x 8 MiB)    */
-#define VME_IVFB_CTRL_OFFSET             UINT32_C(0x02000000) /* Default VME 0x16000000 */
+#define VME_IVFB_CTRL_OFFSET             UINT32_C(0x02000000) /* Default VME 0xFA000000 */
 #define VME_IVFB_CTRL_SIZE               UINT32_C(0x00010000) /* 64 KiB control + cursor */
 #define VME_IVFB_WINDOW_SIZE             (VME_IVFB_VRAM_TOTAL_SIZE + VME_IVFB_CTRL_SIZE)
 
@@ -158,7 +161,7 @@ extern "C" {
 #define IVFB_CURSOR_DIM                  32U
 #define IVFB_CURSOR_WORDS                (IVFB_CURSOR_DIM * IVFB_CURSOR_DIM) /* 1024 words = 4 KiB */
 
-/* IVFB control offsets relative to VME_IVFB_CTRL_OFFSET (default 0x16000000) */
+/* IVFB control offsets relative to VME_IVFB_CTRL_OFFSET (default 0xFA000000) */
 #define IVFB_REG_MAGIC                   UINT32_C(0x0000) /* RO */
 #define IVFB_REG_VERSION                 UINT32_C(0x0004) /* RO */
 #define IVFB_REG_HEAD_COUNT              UINT32_C(0x0008) /* RO: 1..4 */

@@ -249,8 +249,8 @@ static void print_usage(const char *prog) {
             "  --color-headless        Attach color board without opening SDL3 color window automatically\n"
             "  --vme-univision         Attach Univision UDC-3400 VME color board at 0x90000000\n"
             "  --univision-size <WxH>  Univision raster size (e.g. 1280x1024 or 1152x880; default 1280x1024)\n"
-            "  --vme-ivpv              Attach IVPV paravirtual VME card at 0x10000000 (idle/mouse/RPC/clip/time)\n"
-            "  --vme-ivfb[:1..4]       Attach optional decoupled IVFB multi-head linear color card (0x14000000)\n"
+            "  --vme-ivpv              Attach IVPV paravirtual VME card at 0xFE000000 (idle/mouse/RPC/clip/time)\n"
+            "  --vme-ivfb[:1..4]       Attach optional decoupled IVFB multi-head linear color card (0xF8000000)\n"
             "  --ivfb-heads <1..4>     Number of IVFB heads (default: 1)\n"
             "  --pv-host-dir <dir>     Sandboxed host root directory for IVPV HOST: filesystem (enables IVPV)\n"
             "  --pv-rpc-socket <spec>  External IVPV RPC sidecar proxy socket (unix/pipe/tcp:host:port)\n"
@@ -2009,7 +2009,6 @@ static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
     }
     board->pv_idle_yield_us = 0U;
 
-    bool ft_at_zero = false;
     if (mcfg->vme_framethrower && api->vme_framethrower_attach) {
         uint32_t ft_base = mcfg->color_base_addr;
         uint32_t attach_base = ft_base;
@@ -2041,13 +2040,6 @@ static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
             sdl_console_set_color_primary(&board->console, false);
             return false;
         }
-        uint32_t eff_base = (ft_base == VME_FRAMETHROWER_BASE_DEFAULT)
-                                ? (mcfg->color_primary ? VME_FRAMETHROWER_CCU_BASE
-                                                       : VME_FRAMETHROWER_DEFAULT_BASE)
-                                : ft_base;
-        if (eff_base == VME_FRAMETHROWER_CCU_BASE) {
-            ft_at_zero = true;
-        }
     } else if (mcfg->vme_univision && api->vme_univision_attach) {
         uint32_t w = (mcfg->univision_width >= 64U &&
                       mcfg->univision_width <= UNIVISION_FB_STRIDE_PIXELS)
@@ -2076,39 +2068,29 @@ static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
     }
 
     if (mcfg->vme_ivpv && api->vme_ivpv_attach) {
-        if (ft_at_zero) {
-            fprintf(stderr,
-                    "warning: FrameThrower CCU at VME 0x00000000..0x1FFFFFFF overlaps IVPV (0x10000000); skipping IVPV\n");
-        } else {
-            uint32_t slot = 0U;
-            IvoryStatus st = api->vme_ivpv_attach(board, VME_IVPV_DEFAULT_BASE, &slot);
-            if (st != IVORY_OK) {
-                if (err_buf && err_cap > 0U) {
-                    snprintf(err_buf, err_cap, "IVPV attach failed: %s",
-                             debug_ctl_status_name(st));
-                }
-                return false;
+        uint32_t slot = 0U;
+        IvoryStatus st = api->vme_ivpv_attach(board, VME_IVPV_DEFAULT_BASE, &slot);
+        if (st != IVORY_OK) {
+            if (err_buf && err_cap > 0U) {
+                snprintf(err_buf, err_cap, "IVPV attach failed: %s",
+                         debug_ctl_status_name(st));
             }
+            return false;
         }
     }
 
     if (mcfg->vme_ivfb && api->vme_ivfb_attach) {
-        if (ft_at_zero) {
-            fprintf(stderr,
-                    "warning: FrameThrower CCU at VME 0x00000000..0x1FFFFFFF overlaps IVFB (0x14000000); skipping IVFB\n");
-        } else {
-            uint32_t nh = (mcfg->ivfb_heads >= 1U && mcfg->ivfb_heads <= VME_IVFB_MAX_HEADS)
-                              ? mcfg->ivfb_heads
-                              : 1U;
-            uint32_t slot = 0U;
-            IvoryStatus st = api->vme_ivfb_attach(board, VME_IVFB_DEFAULT_BASE, nh, &slot);
-            if (st != IVORY_OK) {
-                if (err_buf && err_cap > 0U) {
-                    snprintf(err_buf, err_cap, "IVFB attach failed: %s",
-                             debug_ctl_status_name(st));
-                }
-                return false;
+        uint32_t nh = (mcfg->ivfb_heads >= 1U && mcfg->ivfb_heads <= VME_IVFB_MAX_HEADS)
+                          ? mcfg->ivfb_heads
+                          : 1U;
+        uint32_t slot = 0U;
+        IvoryStatus st = api->vme_ivfb_attach(board, VME_IVFB_DEFAULT_BASE, nh, &slot);
+        if (st != IVORY_OK) {
+            if (err_buf && err_cap > 0U) {
+                snprintf(err_buf, err_cap, "IVFB attach failed: %s",
+                         debug_ctl_status_name(st));
             }
+            return false;
         }
     }
 

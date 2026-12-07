@@ -97,8 +97,8 @@ flowchart TD
 | [mem.c](../../emu/src/mem.c) | Sparse multi-bank physical RAM (up to 776 MW across Main + Mem0..2), Boot PROM (`64 KW`), Boot Comm Area, I/O SRAM, VRAM, PHT lookup, write watchpoints |
 | [merlin.c](../../emu/src/merlin.c) | Merlin-II motherboard registers, VMEbus I/O map, PIT/microsecond timers, interrupt controller, LEDs, idle detection |
 | [vme_bus.c](../../emu/src/vme_bus.c) | Shared Merlin-II VMEbus & Cypress VIC068 bridge (8-slot `VmeDeviceOps`, direct/polled windows, 4 shuffle modes, BERR, IRQ/IACK, `VME0` snapshots) |
-| [vme_ivpv.c](../../emu/src/vme_ivpv.c) | Paravirtual `IVPV` VME A32 card (`0x10000000`): idle yield, uncaptured multi-head mouse + IRQ4, VMA-page RPC, `HOST:` DMA, clipboard/time |
-| [vme_ivfb.c](../../emu/src/vme_ivfb.c) | Decoupled `IVFB` linear color VME A32 card (`0x14000000`, heads `1..4`, 8-bpp CLUT & 32-bpp truecolor, 32×32 ARGB32 cursor) |
+| [vme_ivpv.c](../../emu/src/vme_ivpv.c) | Paravirtual `IVPV` VME A32 card (`0xFE000000`): idle yield, uncaptured multi-head mouse + IRQ4, VMA-page RPC, `HOST:` DMA, clipboard/time |
+| [vme_ivfb.c](../../emu/src/vme_ivfb.c) | Decoupled `IVFB` linear color VME A32 card (`0xF8000000`, heads `1..4`, 8-bpp CLUT & 32-bpp truecolor, 32×32 ARGB32 cursor) |
 | [vme_univision.c](../../emu/src/vme_univision.c) | Univision UDC-3400 VME color graphics board (3× Bt458 RAMDACs, full Intel 82786 GP/DP, 60 Hz VBLANK/IRQ/IACK) |
 | [vme_framethrower.c](../../emu/src/vme_framethrower.c) | Symbolics FrameThrower VME board (Photon Rev 2 512 MiB segments, 1bpp CCU primary console, 8 MiB VRAM, BIT scanout, 5-opcode ASQ sync, `*MAIN-QUEUE*` HLE) |
 | [nvram_mk48t02.c](../../emu/src/nvram_mk48t02.c) | SGS-Thomson MK48T02 2 KiB battery-backed NVRAM/RTC, serial/ID EEPROM formatting, historical RTC offset |

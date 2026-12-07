@@ -5,7 +5,7 @@
  *
  * Pure ISO C11 implementation (CORE_SRCS) of the optional IVFB VME A32 card
  * specified in docs/genera-pv.md §3.5 & docs/vme-bus-plan.md §4:
- *   - Default VME A32 base 0x14000000, window size 0x02010000 (32 MiB VRAM + 64 KiB ctrl)
+ *   - Default VME A32 base 0xF8000000, window size 0x02010000 (32 MiB VRAM + 64 KiB ctrl)
  *   - 1..4 independent linear color heads (screen_id = 1..4, 8 MiB lazy VRAM each)
  *   - 8-bpp pseudocolor (256-entry RGB CLUT per head) & 32-bpp truecolor (0x00RRGGBB)
  *   - Per-head 32x32 ARGB32 hardware cursor sprite SRAM with hotspot & alpha blending

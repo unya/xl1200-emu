@@ -25,6 +25,7 @@
 
 #include "emu_os.h"
 #include "emu_ipc.h"
+#include "ivory_framethrower.h"
 #include "ivory_pv_host.h"
 
 #include <assert.h>
@@ -444,7 +445,7 @@ static void setup_env(TestPvEnv *e, const char *fs_root, const char *sidecar_lis
     merlin_init(e->board, true);
     assert(ivory_mem_init(e->mem, TEST_RAM_WORDS, e->board) == IVORY_OK);
     assert(vme_ivpv_attach(e->board, VME_IVPV_DEFAULT_BASE, NULL) == IVORY_OK);
-    io_write32(e->board, MERLIN_VME_DIRECT_AM_PMA, 0U);
+    io_write32(e->board, MERLIN_VME_DIRECT_AM_PMA, VME_IVPV_DEFAULT_BASE >> 30);
 
     PvRpcHostConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -518,7 +519,7 @@ static void test_ivpv_idle_yield_and_time(void) {
     merlin_init(e.board, true);
     assert(ivory_mem_init(e.mem, 8192U, e.board) == IVORY_OK);
     assert(vme_ivpv_attach(e.board, VME_IVPV_DEFAULT_BASE, NULL) == IVORY_OK);
-    io_write32(e.board, MERLIN_VME_DIRECT_AM_PMA, 0U);
+    io_write32(e.board, MERLIN_VME_DIRECT_AM_PMA, VME_IVPV_DEFAULT_BASE >> 30);
 
     IvpvHostCallbacks cb;
     memset(&cb, 0, sizeof(cb));
@@ -604,7 +605,7 @@ static void test_ivpv_multihead_mouse_and_irq_iack(void) {
     merlin_init(board, true);
     assert(ivory_mem_init(mem, 4096U, board) == IVORY_OK);
     assert(vme_ivpv_attach(board, VME_IVPV_DEFAULT_BASE, NULL) == IVORY_OK);
-    io_write32(board, MERLIN_VME_DIRECT_AM_PMA, 0U);
+    io_write32(board, MERLIN_VME_DIRECT_AM_PMA, VME_IVPV_DEFAULT_BASE >> 30);
 
     const uint32_t base = VME_IVPV_DEFAULT_BASE;
 
@@ -1267,7 +1268,7 @@ static void test_ivfb_8bpp_32bpp_cursor_and_snapshot(void) {
     assert(vme_ivfb_attach(board, VME_IVFB_DEFAULT_BASE, 2U, &ivfb_slot) == IVORY_OK);
     assert(ivpv_slot != ivfb_slot);
     assert(vme_ivfb_head_count(board) == 2U);
-    io_write32(board, MERLIN_VME_DIRECT_AM_PMA, 0U);
+    io_write32(board, MERLIN_VME_DIRECT_AM_PMA, VME_IVFB_DEFAULT_BASE >> 30);
 
     const uint32_t fb_base = VME_IVFB_DEFAULT_BASE;
     const uint32_t ctrl    = fb_base + VME_IVFB_CTRL_OFFSET;
@@ -1277,9 +1278,9 @@ static void test_ivfb_8bpp_32bpp_cursor_and_snapshot(void) {
     assert(direct_read32(mem, ctrl + IVFB_REG_VERSION,    VME_SHUFFLE_NONE) == IVFB_VERSION);
     assert(direct_read32(mem, ctrl + IVFB_REG_HEAD_COUNT, VME_SHUFFLE_NONE) == 2U);
     assert(direct_read32(mem, ctrl + IVFB_HEAD_BANK_BASE + 0U * IVFB_HEAD_BANK_STRIDE + IVFB_HREG_VRAM_PMA,
-                         VME_SHUFFLE_NONE) == UINT32_C(0xC5000000));
+                         VME_SHUFFLE_NONE) == UINT32_C(0xCE000000));
     assert(direct_read32(mem, ctrl + IVFB_HEAD_BANK_BASE + 1U * IVFB_HEAD_BANK_STRIDE + IVFB_HREG_VRAM_PMA,
-                         VME_SHUFFLE_NONE) == UINT32_C(0xC5200000));
+                         VME_SHUFFLE_NONE) == UINT32_C(0xCE200000));
 
     /* Unconfigured Head 2 VRAM must fault (VME_BERR) */
     IvoryWord dummy;
@@ -1404,6 +1405,90 @@ static void test_ivfb_8bpp_32bpp_cursor_and_snapshot(void) {
     printf("PASS: test_ivfb_8bpp_32bpp_cursor_and_snapshot\n");
 }
 
+static bool polled_read32_try(MerlinBoard *board, uint32_t vme_addr, uint32_t *out_val) {
+    io_write32(board, MERLIN_VME_VIC_BESR_PMA, 0U);
+    io_write32(board, MERLIN_VME_VIC_AMOD_PMA, 0x09U);
+    io_write32(board, MERLIN_VME_POLLED_AM_PMA, make_polled_am(4U, true, false));
+    io_write32(board, MERLIN_VME_POLLED_READ_PMA, vme_addr);
+    uint32_t besr = io_read32(board, MERLIN_VME_VIC_BESR_PMA);
+    if ((besr & VIC_BESR_VME_BERR) != 0U) {
+        io_write32(board, MERLIN_VME_VIC_BESR_PMA, 0U);
+        return false;
+    }
+    if (out_val != NULL) {
+        *out_val = io_read32(board, MERLIN_VME_POLLED_DATA_PMA);
+    }
+    return true;
+}
+
+static void test_top_of_vme_coexistence_with_framethrower_ccu(void) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem    *mem   = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    assert(board != NULL && mem != NULL);
+
+    merlin_init(board, true);
+    /* Configure 16 MW (8 MW Bank 0 + 8 MW Expansion Memory Board #0 at PMA 0x10000000) */
+    assert(ivory_mem_init(mem, UINT32_C(16) * UINT32_C(1024) * UINT32_C(1024), board) == IVORY_OK);
+
+    /* Attach FrameThrower CCU (0x00000000), Univision (0x90000000),
+     * IVFB (0xF8000000), and IVPV (0xFE000000) simultaneously on VmeBus. */
+    uint32_t ft_slot = 99U, uni_slot = 99U, fb_slot = 99U, pv_slot = 99U;
+    assert(vme_framethrower_attach(board, VME_FRAMETHROWER_CCU_BASE,
+                                   0U, 0U, true, &ft_slot) == IVORY_OK);
+    assert(vme_univision_attach(board, VME_UNIVISION_DEFAULT_BASE,
+                                1280U, 1024U, 32U, &uni_slot) == IVORY_OK);
+    assert(vme_ivfb_attach(board, VME_IVFB_DEFAULT_BASE, 4U, &fb_slot) == IVORY_OK);
+    assert(vme_ivpv_attach(board, VME_IVPV_DEFAULT_BASE, &pv_slot) == IVORY_OK);
+    assert(vme_bus_slot_count(board->vme) == 4U);
+
+    /* Verify Merlin-II Expansion Memory Board #0 (PMA 0x10000000) is unaffected */
+    const IvoryWord exp_pat = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x13572468));
+    assert(ivory_mem_raw_write_pma(mem, MERLIN_MEM_BOARD0_BASE_PMA + 7U, exp_pat) == IVORY_OK);
+    IvoryWord exp_got = {0};
+    assert(ivory_mem_raw_read_pma(mem, MERLIN_MEM_BOARD0_BASE_PMA + 7U, &exp_got) == IVORY_OK);
+    assert(exp_got.q.pointer == UINT32_C(0x13572468));
+
+    /* Keep Direct VME pinned to Quadrant 0 (FrameThrower CCU) while polling ALL 4 cards */
+    io_write32(board, MERLIN_VME_DIRECT_AM_PMA, 0U);
+    uint32_t v = 0U;
+    /* FrameThrower CCU slot 0 ID PROM checkword 0 (+0x02100000) == 0xAA */
+    assert(polled_read32_try(board, VME_FRAMETHROWER_CCU_BASE + UINT32_C(0x02100000), &v));
+    assert((v & 0xFFU) == 0xAAU);
+    /* Univision board ID */
+    assert(polled_read32_try(board, VME_UNIVISION_DEFAULT_BASE, &v));
+    assert((v >> 16) == 0xC000U);
+    /* IVFB magic at 0xFA000000 */
+    assert(polled_read32_try(board, VME_IVFB_DEFAULT_BASE + VME_IVFB_CTRL_OFFSET + IVFB_REG_MAGIC, &v));
+    assert(v == IVFB_MAGIC);
+    /* IVPV magic at 0xFE000000 */
+    assert(polled_read32_try(board, VME_IVPV_DEFAULT_BASE + PV_REG_MAGIC, &v));
+    assert(v == IVPV_MAGIC);
+
+    /* Verify FrameThrower PROBE-SYSTEM-SLOTS addresses for System 62 (0xF8000000)
+     * and System 63 (0xFC000000) get clean VME_BERR (no false Photon detection). */
+    for (uint32_t s = 0U; s < 8U; s++) {
+        uint32_t sys62_prom = UINT32_C(0xF8000000) + UINT32_C(0x02100000) + s * UINT32_C(0x00400000);
+        uint32_t sys63_prom = UINT32_C(0xFC000000) + UINT32_C(0x02100000) + s * UINT32_C(0x00400000);
+        assert(!polled_read32_try(board, sys62_prom, &v));
+        assert(!polled_read32_try(board, sys63_prom, &v));
+    }
+
+    /* Verify XL1200 (0xFAC00000), XL400/Merlin-I (0xFA9C0000..0xFAFFFFFF),
+     * Solstice Merlin-II (0xFD000000..0xFDFFFFFF), and top A24/A16 (0xFF000000)
+     * VME regions remain completely free of IVPV/IVFB overlap. */
+    assert(!polled_read32_try(board, UINT32_C(0xFA9C0000), &v));
+    assert(!polled_read32_try(board, UINT32_C(0xFAC00000), &v));
+    assert(!polled_read32_try(board, UINT32_C(0xFD000000), &v));
+    assert(!polled_read32_try(board, UINT32_C(0xFDE00000), &v));
+    assert(!polled_read32_try(board, UINT32_C(0xFF000000), &v));
+
+    ivory_mem_destroy(mem);
+    merlin_destroy(board);
+    free(mem);
+    free(board);
+    printf("PASS: test_top_of_vme_coexistence_with_framethrower_ccu\n");
+}
+
 int main(void) {
     test_ivpv_idle_yield_and_time();
     test_ivpv_multihead_mouse_and_irq_iack();
@@ -1411,6 +1496,7 @@ int main(void) {
     test_host_fs_dma_and_sandbox();
     test_sidecar_proxy_two_way_and_disconnect();
     test_ivfb_8bpp_32bpp_cursor_and_snapshot();
+    test_top_of_vme_coexistence_with_framethrower_ccu();
     printf("ALL test_vme_ivpv TESTS PASSED\n");
     return 0;
 }

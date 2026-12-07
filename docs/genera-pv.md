@@ -3,9 +3,9 @@
 > **Status: `[DONE]` (Waves 1B–3 + Decoupled `IVFB`)** — Implemented on the shared Merlin-II VMEbus & VIC068 bridge in [`docs/vme-bus-plan.md`](vme-bus-plan.md) (`IVORY_CORE_ABI_VERSION = 5U`, coexisting cleanly with [`docs/color-graphics-plan.md`](color-graphics-plan.md)). Live implementation: [`emu/include/ivory_pv_host.h`](../emu/include/ivory_pv_host.h), [`emu/src/vme_ivpv.c`](../emu/src/vme_ivpv.c), [`emu/src/vme_ivfb.c`](../emu/src/vme_ivfb.c), [`emu/src/pv_rpc_host.c`](../emu/src/pv_rpc_host.c), [`emu/tests/test_vme_ivpv.c`](../emu/tests/test_vme_ivpv.c), and the Genera 8.3 `XL1200-EMU` system under [`lisp/xl1200-emu/`](../lisp/xl1200-emu/). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/README.md`](emulator/README.md) for the C11 XL1200 emulator reference.
 >
 > **Delivered Scope**:
-> - **Wave 1B (`[DONE]`)**: `IVPV` Idle Yield (`PV_REG_IDLE_YIELD` at VME A32 `0x1000_0000`) with zero-inner-loop-cost `cpu.c` slice exit and bounded condvar host sleep in `main.c`.
+> - **Wave 1B (`[DONE]`)**: `IVPV` Idle Yield (`PV_REG_IDLE_YIELD` at VME A32 `0xFE00_0000`) with zero-inner-loop-cost `cpu.c` slice exit and bounded condvar host sleep in `main.c`.
 > - **Waves 2–3 (`[DONE]`)**: Uncaptured multi-head host mouse with VME ROAK IRQ4, bidirectional VMA-page RPC + **External RPC Sidecar Proxy** (`--pv-rpc-socket` / `:pv-rpc-socket`), path-jailed zero-copy `HOST:` DMA filesystem (`--pv-host-dir` / `:pv-host-dir`), host clipboard/wall-clock time, `debug_ctl` commands (`pv-status`, `rpc-ping`, `rpc-eval`), and Genera `XL1200-EMU` drivers (`lisp/xl1200-emu/`).
-> - **Decoupled Card `IVFB` (`[DONE]`)**: Optional separate VME Linear Color Framebuffer card (`emu/src/vme_ivfb.c`, `0x1400_0000..0x1600_FFFF`, `screen_id = 1..4`, 8-bpp CLUT / 32-bpp BGRX + ARGB32 hardware cursor, `--vme-ivfb` / `:vme-ivfb`, multi-head SDL3 windows).
+> - **Decoupled Card `IVFB` (`[DONE]`)**: Optional separate VME Linear Color Framebuffer card (`emu/src/vme_ivfb.c`, `0xF800_0000..0xFA00_FFFF`, `screen_id = 1..4`, 8-bpp CLUT / 32-bpp BGRX + ARGB32 hardware cursor, `--vme-ivfb` / `:vme-ivfb`, multi-head SDL3 windows).
 
 **Scope:** C11 `ivory-xl1200` (`emu/`) + Genera 8.3 SCT System (`XL1200-EMU` under [`lisp/xl1200-emu/`](../lisp/xl1200-emu/); originally drafted as `emulator-pv` / `genera-pv/` in the design sections below)
 
@@ -52,16 +52,16 @@ On Merlin-II (`XL1200`), `genera-original/sys.sct/i-sys/vme-bus.lisp` (lines 325
 - Bit `<28>` = `0` for `:shuffle :none` (`1` for `:32-bit` byte-swap).
 - Bits `<27:0>` = `vme_byte_addr >> 2`.
 
-We assign `IVPV` to **VME A32 base `#x10000000`** (with optional linear color VRAM apertures starting at **VME A32 `#x14000000`**):
+We assign `IVPV` to **VME A32 base `#xFE000000`** and optional `IVFB` linear color VRAM apertures to **VME A32 base `#xF8000000`** (upper VME A32 Quadrant 3, keeping both cards completely disjoint from FrameThrower CCU `0x00000000..0x1FFFFFFF`, FrameThrower Secondary `0x20000000..0x3FFFFFFF`, Univision `0x90000000..0x90FFFFFF`, XL1200/Solstice VME slave buffers `0xFA9C0000..0xFAFFFFFF` & `0xFD000000..0xFDFFFFFF`, FrameThrower `PROBE-SYSTEM-SLOTS` ID PROM probes at `0xFA100000+` / `0xFE100000+`, and top A24/A16 `0xFF000000..0xFFFFFFFF`):
 
-| Region | VME A32 Byte Range | Direct Ivory PMA (`:shuffle :none`) | Purpose |
+| Region | VME A32 Byte Range | Direct Ivory PMA (`window=3, :shuffle :none`) | Purpose |
 |---|---|---|---|
-| `IVPV` Control MMIO | `0x1000_0000 .. 0x1000_03FF` | `0xC400_0000 .. 0xC400_00FF` (256 words) | Control, Idle, Multi-Head Mouse, RPC, Color Head Descriptors |
-| Color Head 0 VRAM | `0x1400_0000 .. 0x147F_FFFF` | `0xC500_0000 .. 0xC51F_FFFF` (2 MW = 8 MiB) | Future Linear Color Framebuffer Head 1 (`screen_id = 1`) |
-| Color Head 1 VRAM | `0x1480_0000 .. 0x14FF_FFFF` | `0xC520_0000 .. 0xC53F_FFFF` (2 MW = 8 MiB) | Future Linear Color Framebuffer Head 2 (`screen_id = 2`) |
-| Color Head 2 VRAM | `0x1500_0000 .. 0x157F_FFFF` | `0xC540_0000 .. 0xC55F_FFFF` (2 MW = 8 MiB) | Future Linear Color Framebuffer Head 3 (`screen_id = 3`) |
-| Color Head 3 VRAM | `0x1580_0000 .. 0x15FF_FFFF` | `0xC560_0000 .. 0xC57F_FFFF` (2 MW = 8 MiB) | Decoupled `IVFB` Color Head 4 (`screen_id = 4`) |
-| `IVFB` Control & Cursor SRAM | `0x1600_0000 .. 0x1600_FFFF` | `0xC580_0000 .. 0xC580_3FFF` (16 KW = 64 KiB) | Decoupled `IVFB` control registers, CLUTs & 32×32 ARGB32 cursor SRAM |
+| `IVPV` Control MMIO | `0xFE00_0000 .. 0xFE00_03FF` | `0xCF80_0000 .. 0xCF80_00FF` (256 words) | Control, Idle, Multi-Head Mouse, RPC, Clipboard, Host Clock |
+| Color Head 0 VRAM | `0xF800_0000 .. 0xF87F_FFFF` | `0xCE00_0000 .. 0xCE1F_FFFF` (2 MW = 8 MiB) | Decoupled `IVFB` Color Head 1 (`screen_id = 1`) |
+| Color Head 1 VRAM | `0xF880_0000 .. 0xF8FF_FFFF` | `0xCE20_0000 .. 0xCE3F_FFFF` (2 MW = 8 MiB) | Decoupled `IVFB` Color Head 2 (`screen_id = 2`) |
+| Color Head 2 VRAM | `0xF900_0000 .. 0xF97F_FFFF` | `0xCE40_0000 .. 0xCE5F_FFFF` (2 MW = 8 MiB) | Decoupled `IVFB` Color Head 3 (`screen_id = 3`) |
+| Color Head 3 VRAM | `0xF980_0000 .. 0xF9FF_FFFF` | `0xCE60_0000 .. 0xCE7F_FFFF` (2 MW = 8 MiB) | Decoupled `IVFB` Color Head 4 (`screen_id = 4`) |
+| `IVFB` Control & Cursor SRAM | `0xFA00_0000 .. 0xFA00_FFFF` | `0xCE80_0000 .. 0xCE80_3FFF` (16 KW = 64 KiB) | Decoupled `IVFB` control registers, CLUTs & 32×32 ARGB32 cursor SRAM |
 
 > **Routing Note:** [mem.c:119-134](../emu/src/mem.c#L119-L134) (`is_merlin_mmio_pma`) already routes all `pma >= 0x60000000U` to `merlin_io_read` / `merlin_io_write`! No change to `is_merlin_mmio_pma` is needed for `0xC4000000` MMIO registers. (When Wave 4 adds Color VRAM, `0xC5000000..0xC57FFFFF` can fast-path directly in `mem.c` like monochrome VRAM at `0x48000000`.)
 
@@ -71,9 +71,9 @@ In [merlin.c](../emu/src/merlin.c), implement `pv_mmio_read(board, offset)` and 
 2. **Polled VME Cycles (`cli:bus-read` / `cli:bus-write`, `genera-original/sys.sct/i-sys/vme-bus.lisp` lines 186–318)**:
    - `#x88000140`: Latch VME Address Modifier + IA bit (`board->vme_am_reg`).
    - `#x88000080`: VME Read/Write Data latch (`board->vme_data_reg`).
-   - `#x880000C0`: VME Write Request (`vme_byte_addr` written; if `IA == 1` and `0x10000000 .. 0x100003FC`, call `pv_mmio_write`).
+   - `#x880000C0`: VME Write Request (`vme_byte_addr` written; if `IA == 1` and `0xFE000000 .. 0xFE0003FC`, call `pv_mmio_write`).
    - `#x88000100`: VME Read / IACK Request:
-     - If `(board->vme_am_reg & 1U) == 1U` (normal VME read, `IA=1`) and `vme_byte_addr` in `0x10000000 .. 0x100003FC`, latch `pv_mmio_read` into `board->vme_data_reg`.
+     - If `(board->vme_am_reg & 1U) == 1U` (normal VME read, `IA=1`) and `vme_byte_addr` in `0xFE000000 .. 0xFE0003FC`, latch `pv_mmio_read` into `board->vme_data_reg`.
      - If `(board->vme_am_reg & 1U) == 0U` (**VME Interrupt Acknowledge cycle**, `IA=0`, triggered by `merlin-ii-high-priority-vme-interrupt` at `genera-original/sys.sct/i-sys/interrupts.lisp` lines 1321–1339 writing IRQ level `* 2` = `8` for IRQ4 to `#x88000100`), latch `board->pv.irq_vector` (default **`0x60`**, **never `0x5F`** which is reserved for `Solstice` slave trigger at `interrupts.lisp:1332`) into `board->vme_data_reg`.
 3. **Interrupt Line**:
    - `pv_irq_pending = (board->pv.irq_status & board->pv.irq_mask) != 0 && (board->pv.ctrl & PV_CTRL_ENABLE) != 0`.
@@ -128,7 +128,7 @@ Add constants in `emu/include/ivory_hw.h` and `IvoryPvBoard` (originally drafted
 #define IVORY_PV_MMIO_BASE_PMA       UINT32_C(0xC4000000)
 #define IVORY_PV_MMIO_SWAP_BASE_PMA  UINT32_C(0xD4000000)
 #define IVORY_PV_MMIO_WORDS          256U
-#define IVORY_PV_VME_A32_BYTE_BASE   UINT32_C(0x10000000)
+#define IVORY_PV_VME_A32_BYTE_BASE   UINT32_C(0xFE000000)
 #define IVORY_PV_VME_A32_BYTE_SIZE   UINT32_C(0x00000400)
 
 #define IVORY_PV_MAGIC               UINT32_C(0x19565056)
@@ -294,7 +294,7 @@ To allow external host programs (Python/Common Lisp/Rust/C tooling, IDE plugins,
 
 ### 3.5 Separate Optional VME Linear Color Card (`IVFB`, `screen_id = 1..4` — `[DONE]`)
 
-> **Decoupled Card Design (Implemented in `emu/src/vme_ivfb.c`)**: Linear color heads are implemented as a **separate optional VME card (`VME_CARD_IVFB`)** registered at VME A32 `0x1400_0000..0x1600_FFFF` (`PMA 0xC500_0000..0xC580_3FFF`, 32 MiB VRAM + 64 KiB control/cursor SRAM) on the shared [`docs/vme-bus-plan.md`](vme-bus-plan.md) bus and enabled via `--vme-ivfb[:1..4]` / `:vme-ivfb`. This keeps `IVPV` minimal while supporting 1–4 independent color heads alongside the B&W console.
+> **Decoupled Card Design (Implemented in `emu/src/vme_ivfb.c`)**: Linear color heads are implemented as a **separate optional VME card (`VME_CARD_IVFB`)** registered at VME A32 `0xF800_0000..0xFA00_FFFF` (`PMA 0xCE00_0000..0xCE80_3FFF` in VME window 3, 32 MiB VRAM + 64 KiB control/cursor SRAM) on the shared [`docs/vme-bus-plan.md`](vme-bus-plan.md) bus and enabled via `--vme-ivfb[:1..4]` / `:vme-ivfb`. This keeps `IVPV` minimal while supporting 1–4 independent color heads alongside the B&W console.
 
 #### Capacity Analysis on Physical XL1200 Architecture
 - Physical XL1200 has a **7-slot VME chassis** (Slot 1 = Merlin-II Ivory CPU, Slot 2 = Merlin I/O, leaving **5 free VME slots**—1 for `IVPV` + up to **4 simultaneous Color Framebuffer Heads**).

@@ -28,7 +28,7 @@ extern "C" {
 #define VME_FRAMETHROWER_WINDOW_SIZE        UINT32_C(0x20000000)
 
 /* Default Color System base (system 8: 0x20000000..0x3FFFFFFF, disjoint from
- * IVPV 0x10000000, IVFB 0x14000000, and Univision 0x90000000). */
+ * IVPV 0xFE000000, IVFB 0xF8000000, and Univision 0x90000000). */
 #define VME_FRAMETHROWER_DEFAULT_BASE       UINT32_C(0x20000000)
 
 /* Primary CCU console base (system 0: required by stock i-sys/console.lisp

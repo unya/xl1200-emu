@@ -4,7 +4,7 @@
  * vme_ivpv.c — XL1200 VMEbus Paravirtual Board (IVPV) — Waves 1B, 2 & 3
  *
  * Pure ISO C11 implementation (CORE_SRCS) of the IVPV VME A32 device
- * specified in docs/genera-pv.md (1 KiB window at default base 0x10000000):
+ * specified in docs/genera-pv.md (1 KiB window at default base 0xFE000000):
  *   - Wave 1B: Deterministic guest idle yield (PV_REG_IDLE_YIELD / COUNT)
  *   - Wave 2:  Multi-head uncaptured absolute mouse (PV_REG_MOUSE_XY / BTN)
  *              with VME IRQ4 delivery + IACK vector readback (default 0x60)

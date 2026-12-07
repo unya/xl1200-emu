@@ -21,7 +21,7 @@
  *       and VME IRQ/IACK vector readback (incl. 0x5F vector rejection).
  *     - vme_bus_rebind_ops hot-reload parity for VME_CARD_UNIVISION.
  *   IVPV Idle Yield (Wave 1B):
- *     - PV_REG_MAGIC (0x49565056), PV_REG_VERSION, PV_REG_FEATURES at 0x10000000.
+ *     - PV_REG_MAGIC (0x49565056), PV_REG_VERSION, PV_REG_FEATURES at 0xFE000000.
  *     - PV_REG_IDLE_YIELD write sets & clamps board->pv_idle_yield_us and
  *       increments PV_REG_IDLE_COUNT.
  *     - ivory_cpu_run() breaks out of slice immediately on PV_REG_IDLE_YIELD
@@ -566,8 +566,8 @@ static void test_ivpv_idle_yield_and_cpu_slice_exit(void) {
     assert(vme_ivpv_attach(board, VME_IVPV_DEFAULT_BASE, &slot) == IVORY_OK);
     assert(slot == 0U);
 
-    /* Window 0 (A31:30 = 0 -> 0x00000000..0x3FFFFFFF) for IVPV at 0x10000000 */
-    io_write32(board, MERLIN_VME_DIRECT_AM_PMA, 0U);
+    /* Window 3 (A31:30 = 3 -> 0xC0000000..0xFFFFFFFF) for IVPV at 0xFE000000 */
+    io_write32(board, MERLIN_VME_DIRECT_AM_PMA, VME_IVPV_DEFAULT_BASE >> 30);
 
     const uint32_t base = VME_IVPV_DEFAULT_BASE;
     assert(direct_read32(mem, base + PV_REG_MAGIC, VME_SHUFFLE_NONE) == IVPV_MAGIC);

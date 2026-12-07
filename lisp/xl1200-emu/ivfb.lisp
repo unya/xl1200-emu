@@ -3,7 +3,7 @@
 ;;; SPDX-License-Identifier: MIT
 ;;;
 ;;; Decoupled IVFB Linear Color Framebuffer Card Driver for Genera 8.3
-;;; (VME A32 #x14000000 VRAM + #x16000000 Control MMIO, screen_id = 1..4).
+;;; (VME A32 #xF8000000 VRAM + #xFA000000 Control MMIO, screen_id = 1..4).
 ;;;
 ;;; Supports:
 ;;;   * 8-bpp pseudocolor (256-entry hardware RGB CLUT, :SHUFFLE :BYTE ART-8B)
@@ -18,7 +18,7 @@
 ;;; ============================================================================
 
 (defvar *ivfb-present* nil
-  "Non-NIL when a decoupled IVFB VMEbus color card was detected at #x16000000.")
+  "Non-NIL when a decoupled IVFB VMEbus color card was detected at #xFA000000.")
 
 (defvar *ivfb-version* nil
   "Cached IVFB_REG_VERSION word from the last successful IVFB probe, or NIL.")
@@ -67,7 +67,7 @@
 ;;; ============================================================================
 
 (defun probe-ivfb ()
-  "Safely probe for the optional IVFB linear color card at VME A32 #x16000000.
+  "Safely probe for the optional IVFB linear color card at VME A32 #xFA000000.
 Returns the number of configured heads (1..4) if present, or NIL if absent."
   (let ((magic (safe-vme-read +ivfb-reg-magic+)))
     (cond
@@ -76,7 +76,7 @@ Returns the number of configured heads (1..4) if present, or NIL if absent."
              (heads (safe-vme-read +ivfb-reg-head-count+)))
          (setq *ivfb-present* t
                *pv-ivfb-present-wired* t
-               *pv-ivfb-ctrl-base-wired* +ivfb-ctrl-base+
+               *pv-ivfb-ctrl-base-wired* +ivfb-ctrl-base-wired+
                *ivfb-version* (if (integerp ver) ver 0)
                *ivfb-head-count* (if (integerp heads)
                                      (max 0 (min +ivfb-max-heads+ heads))
@@ -314,7 +314,9 @@ its linear VME A32 VRAM aperture, register it in TV:ALL-THE-SCREENS and
                          :bits-per-pixel bits-per-pixel
                          :load-clut (= bits-per-pixel 8)
                          :hw-cursor hw-cursor)
-    (let* ((buf-pma (sys:make-bus-address vram-vme +ivfb-head-vram-size+ :shuffle shuffle))
+    (let* ((buf-pma (sys:make-bus-address (pv-u32-to-fixnum vram-vme)
+                                          +ivfb-head-vram-size+
+                                          :shuffle shuffle))
            (screen (scl:make-instance 'ivfb-color-screen
                                       :name (format nil "IVFB Color Screen ~D" head-id)
                                       :head-id head-id

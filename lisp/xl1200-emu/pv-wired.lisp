@@ -54,8 +54,8 @@
 ;;; ============================================================================
 
 (sys:defwiredfun pv-wired-mouse-service ()
-  (let* ((xy       (pv-wired-bus-read +ivpv-reg-mouse-xy+))
-         (btn-word (pv-wired-bus-read +ivpv-reg-mouse-btn+))
+  (let* ((xy       (pv-wired-bus-read +ivpv-reg-mouse-xy-wired+))
+         (btn-word (pv-wired-bus-read +ivpv-reg-mouse-btn-wired+))
          (x        (ldb (byte 12 0) xy))
          (y        (ldb (byte 12 12) xy))
          (sid      (ldb (byte 4 24) xy))
@@ -123,10 +123,10 @@
   (when *pv-wired-present*
     (setq *pv-wired-irq-count*
           (logand (1+ *pv-wired-irq-count*) #x1FFFFFFF))
-    (let ((irq (pv-wired-bus-read +ivpv-reg-irq-status+)))
+    (let ((irq (pv-wired-bus-read +ivpv-reg-irq-status-wired+)))
       (when (not (zerop irq))
         ;; Write-1-to-Clear immediately before servicing so new edge events latch
-        (pv-wired-bus-write +ivpv-reg-irq-status+ irq)
+        (pv-wired-bus-write +ivpv-reg-irq-status-wired+ irq)
         (when (and *pv-wired-mouse-enabled*
                    (logtest irq (logior +pv-irq-mouse-move+ +pv-irq-mouse-btn+)))
           (setq *pv-wired-mouse-irq-count*

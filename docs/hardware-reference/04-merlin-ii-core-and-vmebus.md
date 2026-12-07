@@ -216,10 +216,10 @@ Merlin-II partitions active sources `(int_pending & int_enable)` into **High-Pri
 | VME A32 Byte Range | Window Size | Card / Subsystem | Notes |
 | :--- | :---: | :--- | :--- |
 | `0x00000000..0x1FFFFFFF` | `512 MiB` | **Symbolics FrameThrower (`--color-primary`)** | System `0` CCU console base (`VME_FRAMETHROWER_CCU_BASE`), required by stock `i-sys/console.lisp` hardcoded `#o41001000` / `#o41001540` offsets. |
-| `0x10000000..0x100003FF` | `1 KiB` | **`IVPV` Paravirtual Device Bus** | `VME_IVPV_DEFAULT_BASE` (256 words: host clock, idle yield, clipboard, hostFS, audio, RPC). |
-| `0x14000000..0x1600FFFF` | `32 MiB + 64 KiB` | **`IVFB` Linear Color Framebuffer** | `VME_IVFB_DEFAULT_BASE` (decoupled linear RGBA8888 paravirtual color card). |
-| `0x20000000..0x3FFFFFFF` | `512 MiB` | **Symbolics FrameThrower (dual-head default)** | System `8` (`VME_FRAMETHROWER_DEFAULT_BASE`), disjoint from `IVPV`, `IVFB`, and Univision. |
+| `0x20000000..0x3FFFFFFF` | `512 MiB` | **Symbolics FrameThrower (dual-head default)** | System `8` (`VME_FRAMETHROWER_DEFAULT_BASE`), disjoint from CCU, Univision, `IVFB`, and `IVPV`. |
 | `0x90000000..0x90FFFFFF` | `16 MiB` | **Univision UDC-3400 (Intel 82786)** | `VME_UNIVISION_DEFAULT_BASE` (8-bit/24-bit/32-bit VME color graphics). |
+| `0xF8000000..0xFA00FFFF` | `32 MiB + 64 KiB` | **`IVFB` Linear Color Framebuffer** | `VME_IVFB_DEFAULT_BASE` (32 MiB VRAM `0xF8000000..0xF9FFFFFF` + 64 KiB Ctrl/Cursor `0xFA000000..0xFA00FFFF`; below System 62 FrameThrower probe `0xFA100000` and XL1200 VME slave buffer `0xFAC00000`). |
+| `0xFE000000..0xFE0003FF` | `1 KiB` | **`IVPV` Paravirtual Device Bus** | `VME_IVPV_DEFAULT_BASE` (256 words: idle yield, abs mouse, RPC, HOST:, clipboard, host clock; above Solstice VME slave buffer `0xFD000000..0xFDFFFFFF`, below System 63 FrameThrower probe `0xFE100000` and A24/A16 `0xFF000000`). |
 
 ### 6.2 UX1200S Host-Side VMEbus Slave Windows (Sun-3 / Sun-4 Perspective)
 

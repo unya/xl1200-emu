@@ -2553,7 +2553,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 }
             }
             mu_layout_row(ctx, 3, (int[]){ 360, 200, -1 }, rh_inp);
-            mu_checkbox(ctx, "IVPV Paravirtual (VME 0x10000000)", &wb->chk_vme_ivpv);
+            mu_checkbox(ctx, "IVPV Paravirtual (VME 0xFE000000)", &wb->chk_vme_ivpv);
             if (mu_checkbox(ctx, "Color Primary (CCU)", &wb->chk_color_primary) &&
                 wb->chk_color_primary) {
                 wb->chk_vme_framethrower = 1;
@@ -2569,7 +2569,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 }
             }
             mu_layout_row(ctx, 2, (int[]){ 360, -1 }, rh_inp);
-            mu_checkbox(ctx, "IVFB Linear Color (VME 0x14000000)", &wb->chk_vme_ivfb);
+            mu_checkbox(ctx, "IVFB Linear Color (VME 0xF8000000)", &wb->chk_vme_ivfb);
             {
                 char hlbl[40];
                 int nh = (wb->setup_ivfb_heads >= 1 && wb->setup_ivfb_heads <= 4)

@@ -19,7 +19,7 @@
 ;;; ============================================================================
 
 (defvar *ivpv-present* nil
-  "Non-NIL when an IVPV paravirtual VMEbus board was detected at #x10000000.")
+  "Non-NIL when an IVPV paravirtual VMEbus board was detected at #xFE000000.")
 
 (defvar *ivpv-idle-enabled* nil
   "Non-NIL when paravirtual idle yielding is currently enabled.")
@@ -73,10 +73,11 @@ raw 32-bit two's-complement bit pattern for ART-FIXNUM and SYS:BUS-WRITE."
 
 (defun safe-vme-read (address)
   "Safely read a 32-bit VME A32 word at ADDRESS as an unsigned 32-bit integer.
-Catches SYS:BUS-ERROR (including CLI::VME-BUS-ERROR) and any other ERROR,
-returning NIL without ever entering the debugger."
+Converts unsigned 32-bit bignums (>= #x80000000) to signed 32-bit Ivory fixnums
+before calling SYS:BUS-READ.  Catches SYS:BUS-ERROR (including CLI::VME-BUS-ERROR)
+and any other ERROR, returning NIL without ever entering the debugger."
   (scl:condition-case ()
-      (let ((val (sys:bus-read address)))
+      (let ((val (sys:bus-read (pv-u32-to-fixnum address))))
         (if (integerp val)
             (ldb (byte 32 0) val)
             val))
@@ -90,7 +91,7 @@ so CLI::BUS-WRITE-INTERNAL (%SET-TAG ... DTP-FIXNUM) preserves all 32 bits.
 Returns T on success or NIL if a VME bus error or other error occurs."
   (scl:condition-case ()
       (progn
-        (sys:bus-write address (pv-u32-to-fixnum value))
+        (sys:bus-write (pv-u32-to-fixnum address) (pv-u32-to-fixnum value))
         t)
     (sys:bus-error nil)
     (error nil)))
@@ -202,7 +203,7 @@ emulator trap mode (0)."
              (null si:inhibit-scheduling-flag)
              (zerop (sys:%trap-mode)))
     (scl:ignore-errors
-      (sys:bus-write +ivpv-reg-idle-yield+ *ivpv-idle-yield-us*)))
+      (sys:bus-write +ivpv-reg-idle-yield-wired+ *ivpv-idle-yield-us*)))
   nil)
 
 (defun install-idle-yield-advice ()
@@ -520,7 +521,7 @@ Ensures zero wired buffers remain active across cold world saves and lets
   nil)
 
 (defun probe-ivpv (&key (auto-enable t))
-  "Probe for the IVPV paravirtual VMEbus board at #x10000000.
+  "Probe for the IVPV paravirtual VMEbus board at #xFE000000.
 Safe on real hardware and emulators without IVPV: VME bus errors are caught
 silently without entering the debugger.  When AUTO-ENABLE is true, enables
 idle yield, uncaptured multi-head mouse, bidirectional RPC, HOST: filesystem,
