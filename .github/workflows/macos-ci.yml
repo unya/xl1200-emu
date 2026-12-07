@@ -1,0 +1,102 @@
+name: macOS CI
+
+on:
+  push:
+    branches: ["master"]
+    tags: ["v*"]
+    paths:
+      - "emu/**"
+      - ".github/workflows/macos-ci.yml"
+  pull_request:
+    paths:
+      - "emu/**"
+      - ".github/workflows/macos-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: macOS (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "Apple Silicon (arm64)"
+            runner: macos-15
+            arch: arm64
+          - label: "Intel (x86_64)"
+            runner: macos-15-intel
+            arch: x86_64
+
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      SDL_VIDEODRIVER: "dummy"
+      SDL_AUDIODRIVER: "dummy"
+      TMPDIR: "/tmp"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies via Homebrew
+        run: |
+          brew install pkg-config sdl3 libslirp
+          BREW_PREFIX="$(brew --prefix)"
+          echo "PKG_CONFIG_PATH=${BREW_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/share/pkgconfig" >> "$GITHUB_ENV"
+          echo "${BREW_PREFIX}/bin" >> "$GITHUB_PATH"
+
+      - name: Print toolchain info
+        run: |
+          uname -a
+          cc --version
+          pkg-config --modversion sdl3 slirp
+
+      - name: Build emulator, core library, and unit tests
+        run: |
+          NCPU="$(sysctl -n hw.ncpu)"
+          make -C emu CC=clang -j"${NCPU}" all tests-build
+
+      - name: Verify libivory_core Mach-O hygiene
+        run: |
+          set -euo pipefail
+          echo "--- otool -L emu/build/libivory_core.so ---"
+          otool -L emu/build/libivory_core.so
+          if otool -L emu/build/libivory_core.so | grep -iE 'SDL3|slirp|glib'; then
+            echo "ERROR: libivory_core.so must not link SDL3, libslirp, or glib" >&2
+            exit 1
+          fi
+          echo "--- nm -gU emu/build/libivory_core.so ---"
+          EXPORTS="$(nm -gU emu/build/libivory_core.so | awk 'NF >= 3 { print $3 }')"
+          echo "$EXPORTS"
+          if [ "$EXPORTS" != "_ivory_core_get_api" ]; then
+            echo "ERROR: expected sole export _ivory_core_get_api, got: $EXPORTS" >&2
+            exit 1
+          fi
+
+      - name: Run unit test suite (headless dummy SDL)
+        run: |
+          make -C emu CC=clang test
+
+      - name: Smoke-check CLI binaries
+        run: |
+          ./emu/build/ivory-xl1200 --help > /dev/null
+          ./emu/build/ivory-fep-convert --help > /dev/null
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ivory-xl1200-macos-${{ matrix.arch }}
+          retention-days: 7
+          path: |
+            emu/build/ivory-xl1200
+            emu/build/libivory_core.so
+            emu/build/ivory-fep-convert
+            emu/xl1200.scm.example

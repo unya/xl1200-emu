@@ -67,6 +67,10 @@ static bool set_fd_nonblock_cloexec(int fd) {
     if (fdfl >= 0) {
         (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
     }
+#ifdef SO_NOSIGPIPE
+    int nosig = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, (socklen_t)sizeof(nosig));
+#endif
     return true;
 }
 
