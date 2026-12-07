@@ -8,7 +8,7 @@
 
 ### 1.1 EtherTypes & Addressing
 
-- **Chaosnet Data Frames:** EtherType `0x0804` (`#x+0804`, [`genera-original/sys.sct/network/chaos-defs.lisp`](../genera-original/sys.sct/network/chaos-defs.lisp#L520-L521)).
+- **Chaosnet Data Frames:** EtherType `0x0804` (`#x+0804`, `genera-original/sys.sct/network/chaos-defs.lisp:520-521`).
 - **Chaosnet ARP Frames:** Standard RFC 826 Ethernet ARP (`0x0806`) carrying Chaosnet protocol addresses (`network/interfaces.lisp:321-322`, `network/chaos-defs.lisp:520-521`):
 
 | ARP Field | Offset (Ethernet) | Size | Value |
@@ -56,7 +56,7 @@ Every Chaosnet packet consists of 8 × 16-bit **little-endian** words (`first-da
 | :---: | :---: | :--- | :--- |
 | `0` | 0 (lo) | `pkt-mbz` | Must be `0x00`; non-zero packets are dropped (`chaos-ncp.lisp:50`). |
 | `1` | 0 (hi) | `pkt-opcode` | Packet opcode (see §2.2). |
-| `2..3` | 1 | `pkt-nbytes` (`<11:0>`), `pkt-fwd-count` (`<15:12>`) | `(fwd_count << 12) | (nbytes & 0x0FFF)`. `nbytes` must be `<= 488` (`chaos-ncp.lisp:51`). Bridges increment `fwd_count` and drop if `> 16` (`chaos-ncp.lisp:77-80`). |
+| `2..3` | 1 | `pkt-nbytes` (`<11:0>`), `pkt-fwd-count` (`<15:12>`) | `(fwd_count << 12) | (nbytes & 0x0FFF)`. `nbytes` must be `<= 488` (`chaos-ncp.lisp:51`). Bridges increment `fwd_count` and drop if `>= 16` (`chaos-ncp.lisp:77-80`, i.e., incoming `fwd_count >= 15`). |
 | `4..5` | 2 | `pkt-dest-address` | LE `(dest_subnet << 8) | dest_host` (`0x0000` for `BRD`/`RUT`). |
 | `6..7` | 3 | `pkt-dest-index-num` | LE destination connection index (`0x0000` for initial `RFC`/`BRD`). |
 | `8..9` | 4 | `pkt-source-address` | LE `(src_subnet << 8) | src_host`. |
@@ -75,10 +75,10 @@ Defined in `chaos-defs.lisp:51-67`, `chaos-ncp.lisp:713-1228`, `chaos-user.lisp:
 | `002` | `0x02` | `OPN` | Open Connection. `pkt-num = server_init_seq` (usually `1`), `pkt-ack-num = rfc_pkt_num`, `nbytes = 4`, payload = 4B LE `[receipt_u16, window_size_u16]`. Server `accept` (`chaos-user.lisp:384-393`) sets `window-available = 1` before calling `send-controlled-pkt-for-conn`, which decrements it to `0`; thus the server **waits for the client's `STS` response to `OPN`** before transmitting `DAT` (`chaos-ncp.lisp:1037`). |
 | `003` | `0x03` | `CLS` | Close / Reject connection. Optional reason string in payload. **Never send `CLS` in response to `BRD`** (`chaos-user.lisp:504-505`, `chaos-ncp.lisp:1140-1142`). |
 | `004` | `0x04` | `FWD` | Forward connection. `pkt-ack-num` = LE Chaosnet address of target host (`chaos-ncp.lisp:1072-1077`). |
-| `005` | `0x05` | `ANS` | Simple datagram answer to `RFC` or `BRD` (`chaos-user.lisp:485-492`). `dest_idx` = client's `source_index_num`, `source_idx` = server's local index (or echoed `source_index_num`). Payload = datagram response (`<= 488` B). |
+| `005` | `0x05` | `ANS` | Simple datagram answer to `RFC` or `BRD` (`chaos-user.lisp:485-492`). `dest_idx` = client's `source_index_num`, `source_idx` = server's local connection index (via `answer` / `send-reply-for-conn`) or `0` (via `send-reply-to-rfc` / `send-reply-pkt` swapping `dest_idx = 0`); client `find-conn-for-pkt` ignores `source_idx` while `foreign-index-valid` is `NIL`. Payload = datagram response (`<= 488` B). |
 | `006` | `0x06` | `SNS` | Sense status (`chaos-ncp.lisp:729-739`). `nbytes = 0`, `pkt-num = 0`, `pkt-ack-num = pkt-num-read`. Receiver in `OPEN-state` replies with `STS`. |
 | `007` | `0x07` | `STS` | Status (`chaos-ncp.lisp:713-727, 989-1000`). `pkt-num = 0`, `pkt-ack-num = pkt-num-read`, `nbytes = 4`, payload = 4B LE `[receipt_u16 (pkt-num-received), window_size_u16]`. Receiver caps offered foreign window size at `32` (`min (pkt-second-data-word pkt) 32.`). |
-| `010` | `0x08` | `RUT` | Routing table update (`chaos-ncp.lisp:1210-1228, 1322-1344`). `dest = 0`, `dest_idx = 0`, payload = pairs of LE `u16` `(subnet, cost)`. Entries with `subnet == 0`, `subnet >= max-subnet`, or `cost > 17` are ignored. |
+| `010` | `0x08` | `RUT` | Routing table update (`chaos-ncp.lisp:1210-1228, 1322-1344`). `dest = 0`, `dest_idx = 0`, payload = pairs of LE `u16` `(subnet, cost)`. `receive-rut` ignores entries with `subnet == 0`, `subnet >= max-subnet`, or `cost < 17` (`(>= cost 17.)` at `L1222`; Ethernet direct hop cost in `iinterfaces.lisp:89` is `14`). |
 | `011` | `0x09` | `LOS` | Loss (error). Payload = reason string. Closes `OPEN-state` connection (`chaos-ncp.lisp:1068-1071`). |
 | `012` | `0x0A` | `LSN` | Listen (never transmitted on wire; ignored if received, `chaos-ncp.lisp:1088-1089`). |
 | `013` | `0x0B` | `MNT` | Maintenance (ignored if received, `chaos-ncp.lisp:1088-1089`). |
@@ -158,7 +158,7 @@ To bootstrap a site (`WHO-AM-I`, `TIME`, `NAMESPACE`, and remote `SYS:SITE;` acc
 - **Known Client:** Reply `ANS` with ASCII payload `<NAMESPACE>|<HOST>` (e.g., `"MY-SITE|XL-A"`, uppercase canonical primary name; no trailing newline required).
 - **Unknown Client (`HOST = NIL`) or Unloaded Namespace:**
   - On `BRD`: **drop silently** (do not send `CLS`; `chaos-user.lisp:504-505`).
-  - On `RFC`: reply `CLS` with payload `"NIL"` (`chaos-user.lisp:1508-1510, 501-503`).
+  - On `RFC`: `:WHO-AM-I` (`namespace-server.lisp:345-352`) returns `NIL`, which `:CHAOS-SIMPLE NETI:DATAGRAM-FUNCTION` (`chaos-user.lisp:1506-1511`) passes to `set-pkt-string` (`chaos-ncp.lisp:434`), sending `CLS` with payload `"NIL"` (`chaos-user.lisp:501-503`). *(If a server instead replies `ANS` `"<NS>|*UNKNOWN*"`, the client parses the host as `:unknown` at `namespace-user.lisp:360`.)*
 
 ### 4.2 `TIME` (`:TIME-SIMPLE`, `network/protocols.lisp:63-68, 96-130`)
 
@@ -432,17 +432,17 @@ Genera accesses `SYS:SITE;` over Chaosnet using either `:NFILE` (preferred, desi
 | `204` (`0xCC`) | `%PUNCTUATION-BEGIN` | Start of nested list. |
 | `205` (`0xCD`) | `%PUNCTUATION-END` | End of nested list. |
 | `206` (`0xCE`) | `%PUNCTUATION-SHORT-INTEGER` | 1-byte unsigned integer (`u8`) follows. |
-| `207` (`0xCF`) | `%PUNCTUATION-LONG-INTEGER` | 1-byte byte-count `k`, followed by `k`-byte LE unsigned integer (`< 2^63`). |
+| `207` (`0xCF`) | `%PUNCTUATION-LONG-INTEGER` | 1-byte byte-count `k`, followed by `k`-byte LE unsigned integer (`0 <= n < 2^63`; negative integers error at `token-stream.lisp:469-472`). |
 | `208` (`0xD0`) | `%PUNCTUATION-KEYWORD` | Keyword symbol: next string token (e.g. `0x03 "EOF"`) interned in `KEYWORD`. |
-| `209` (`0xD1`) | `%PUNCTUATION-TRUE` | Boolean `T` (`NIL` / `()` is encoded as empty list `CC CD` or omitted). |
+| `209` (`0xD1`) | `%PUNCTUATION-TRUE` | Boolean `T` (`NIL` / `()` is encoded `CA CB` at top level and `CC CD` inside nested lists; `NFILE-KEYWORD-LIST-CALLER` omits `&KEY` pairs whose value is `NIL`). |
 
 - **Control Handshake & Commands:**
-  1. `(:LOGIN <user> [<password>] :USER-VERSION 2 ...)` -> `(:LOGIN <tid> :NAME <user> :HOMEDIR-PATHNAME <path> :SERVER-VERSION 2 :PROPERTY-INDEX-TABLE (...))`.
+  1. `(:LOGIN <user> [<password>] :USER-VERSION 2 ...)` (where `<password>` is `NIL` / `CC CD` if unset) -> `(:LOGIN <tid> :NAME <user> :HOMEDIR-PATHNAME <path> :SERVER-VERSION 2 :PROPERTY-INDEX-TABLE (...))`.
   2. `(:DATA-CONNECTION <tid> <input-handle> <output-handle>)` (`nfile-user.lisp:618-655`, `nfile-server.lisp:952-1001`):
      - Server calls `:start-open-auxiliary-stream nil :application-id "NFD"` -> listens on contact name `"NFD<n>"` and replies `(:DATA-CONNECTION <tid> "NFD<n>")` (`nfile-server.lisp:958, 1001`).
      - Client receives `"NFD<n>"` and connects **forward** (`active-p = T`) to `"NFD<n>"` (`nfile-user.lisp:622-631`). *(Contrast with `QFILE` below!)*
-  3. `(:OPEN <tid> [<handle>] <pathname> <:INPUT|:OUTPUT|:PROBE|...> <binary-p> ...)` -> returns file metadata plist; for `:INPUT`, server data loop streams file contents over the `"NFD<n>"` Chaosnet stream (`DAT` packets of `TOKEN-LIST-STREAM` data chunks `0..199` / `0xC9`) followed by **v2 bare `:EOF`** (`D0 03 45 4F 46`, i.e., `%PUNCTUATION-KEYWORD` + `"EOF"`, `token-stream.lisp:522-525, 732-736`; v1 sends bare `0xCB`).
-  4. `(:CLOSE <tid> <handle> <abort-p>)` -> closes file opening and returns metadata plist.
+  3. `(:OPEN <tid> <handle-or-nil> <pathname> <:INPUT|:OUTPUT|:PROBE|...> <binary-p-or-:DEFAULT> ...)` (`nfile-user.lisp:1308-1322`, `nfile-server.lisp:837-838, 1342-1354`) -> server replies `(:OPEN <tid> <truename-string> <binary-p> (<key> <val> ...))` (two positional values followed by a nested metadata plist); for `:INPUT`, server data loop streams file contents over the `"NFD<n>"` Chaosnet stream (`DAT` packets of `TOKEN-LIST-STREAM` data chunks `0..199` / `0xC9`) followed by **v2 bare `:EOF`** (`D0 03 45 4F 46`, i.e., `%PUNCTUATION-KEYWORD` + `"EOF"`, `token-stream.lisp:522-525, 732-736`; v1 sends bare `0xCB`).
+  4. `(:CLOSE <tid> <handle> <abort-p>)` (`nfile-user.lisp:1819-1827`, `nfile-server.lisp:1268-1354`) -> closes file opening and replies `(:CLOSE <tid> <truename-string> <binary-p> (<key> <val> ...))`.
 
 #### `QFILE` (`"FILE 1"`, `io/qfile.lisp`, `io/qserver.lisp`)
 
@@ -496,8 +496,8 @@ The catalog below consolidates all Chaosnet contact names, protocols, servers, a
 | 23 | `:eval` | `"EVAL"` | `:byte-stream` | `chaos-defs.lisp:605`, `protocols.lisp:801` |
 | 24 | `:lgp` | `"LGP"` | `:byte-stream` | `chaos-defs.lisp:606`, `hardcopy/lgp-user.lisp:69`, `print/lgp-server.lisp.~1505~:56` |
 | 25 | `:lgp-queue` | `"LGP-QUEUE"` | `:byte-stream` | `chaos-defs.lisp:607`, `hardcopy/lgp-user.lisp:44`, `print/lgp-server.lisp.~1505~:135` |
-| 26 | `:dover` | `"DOVER"` | `:byte-stream` | `chaos-defs.lisp:608`, `unsupported/hardcopy/xgp.lisp.~1511~:509` |
-| 27 | `:dover-status` | `"DOVER-STATUS"` | `:datagram` | `chaos-defs.lisp:609`, `unsupported/hardcopy/xgp.lisp.~1511~:513` |
+| 26 | `:dover` | `"DOVER"` | `:byte-stream` | `chaos-defs.lisp:608`, `unsupported/hardcopy/xgp.lisp.~1511~:500` |
+| 27 | `:dover-status` | `"DOVER-STATUS"` | `:datagram` | `chaos-defs.lisp:609`, `unsupported/hardcopy/xgp.lisp.~1511~:504` |
 | 28 | `:chaos-screen-spy` | `"SPY"` | `:chaos` (`OPN` + `UNC`) | `chaos-defs.lisp:610`, `chaos-servers.lisp:282` |
 | 29 | `:who-am-i` | `"WHO-AM-I"` | `:datagram` (`:simple-p t`) | `chaos-defs.lisp:611`, `namespace-server.lisp:345`, `namespace-user.lisp:350` |
 | 30 | `:print-disk-label` | `"PRINT-DISK-LABEL"` | `:byte-stream` | `chaos-defs.lisp:612`, `protocols.lisp:824,831` |
@@ -517,25 +517,26 @@ The catalog below consolidates all Chaosnet contact names, protocols, servers, a
 | 39 | `:printer-queue` | `"PRINTER-QUEUE"` | `:byte-stream-with-mark` | `hardcopy/printer-queue-user.lisp:1142,1146`, `print/printer-queue-server.lisp.~1512~:87,97` |
 | 40 | `:configuration` | `"CONFIGURATION"` | `:byte-stream` | `sys/configuration.lisp:175,204,208` |
 | 41 | `:lgp-status` | `"LGP-STATUS"` | `:datagram` | `hardcopy/lgp-user.lisp:55,67`, `print/lgp-server.lisp.~1505~:154` |
-| 42 | `:chaos-site-names` | `"SITE-NAMES"` *(server `:site-names`)* | `:chaos` / `:byte-stream` | `examples/server-finger.lisp:591,602,604` |
-| 43 | `:rpc-big-in-little-bytes` | `"RPC"` | `:byte-stream` / `chaos:listen` | `embedding/rpc/stream-agent.lisp:209,221,226` |
-| 44 | `:echo-xcn-token-list` | `"ECHO-XCN-TOKEN-LIST"` | `:transaction-token-list` | `network/transaction-token-list.lisp:217,220,222` |
+| 42 | `:rpc-big-in-little-bytes` | `"RPC"` | `:byte-stream` / `chaos:listen` | `embedding/rpc/stream-agent.lisp:209,219,224` |
+| 43 | `:echo-xcn-token-list` | `"ECHO-XCN-TOKEN-LIST"` | `:transaction-token-list` | `network/transaction-token-list.lisp:217,220,222` |
+| 44 | `:chaos-site-names` | `"SITE-NAMES"` *(server `:site-names`)* | `:chaos` / `:byte-stream` | `examples/server-finger.lisp:591,602,604` |
 | 45 | `:append` | `"APPEND"` | `:byte-stream` | `nsage/data.lisp:198,218,226` |
 | 46 | `:mailer-forwarding-table` | `"MAILER-FORWARDING-TABLE"` | `:byte-stream` | `mailer/mailboxes.lisp.~1555~:615,628,634` |
+| 47 | `:asynch-dbfs-page` | `"ASYNCH-DBFS-PAGE"` | `:byte-stream-with-mark` | `statice/file/remote.ibin.~43~` *(Statice DBFS)* |
 
-*(Entries 42–46 live in optional/example/layered modules; in the standard Genera 8.3 world inspected in `node-a.raw`, `chaos:*chaos-contact-names*` holds 44 entries.)*
+*(Base `defconst` contributes 33 list entries; entries 33–43 are 11 additions in core/standard Genera 8.3 systems (`sys/sysdcl.lisp.~1039~:460,577`), matching the 44 entries observed in `chaos:*chaos-contact-names*` in `node-a.raw`. Entries 44–47 live in example/optional/layered modules.)*
 
 ### 5.3 Direct Chaos Listeners, Non-Contact-Table Protocols, & Generic `:byte-stream` Services
 
 | # | Identifier / Contact | Mechanism | Role & Source |
 | :-: | :--- | :--- | :--- |
-| 47 | `:pseudonet-gateway` | `chaos:define-chaos-protocol` | Gateway pseudonet stream using host address contact string (`network/networks.lisp:199`). |
-| 48 | `"FOREIGN"` | `chaos:listen "FOREIGN"` | UNC-encapsulated IP-over-Chaosnet link listener (`ip-tcp/chaos-unc-interface.lisp:195`). |
-| 49 | `"MINI"` (`"MINI LISPM "`) | Raw Chaosnet packets | Minimal cold-boot/mini file transfer client (`io/lmini.lisp:90`). |
-| 50 | `"SINK"` / `"SOURCE"` / `"UNC-SOURCE"` | `chaos:listen` | Benchmark sink/source servers (`network/chaos-servers.lisp:183-209`, `chaos-perf.lisp:50,162`). |
-| 51 | `"self-sink"` / `"self-echo"` / `"FAKE-RPC"` | `chaos:listen` | Loopback test & RPC test listeners (`network/chaos-perf.lisp:77,120`, `embedding/rpc/reliable-stream.lisp:431`). |
-| 52 | `"O<n>"` / `"NFD<n>"` | `chaos:listen` / `:start-open-auxiliary-stream` | Dynamic data connections for `QFILE` (`io/qfile.lisp:422`) and `NFILE` (`io/nfile-server.lisp:958`). |
-| 53 | Generic `:byte-stream` / legacy services | `neti:*servers*` (49) / `neti:*services-enabled*` (53) / `neti:*protocol-list*` | Includes `:ascii-name` (`protocols.lisp:400`), `:mail-probe` (`mailer/toplevel.lisp.~1560~:755`), `:talk` (`ip-tcp/talk.lisp:1078`), `:x-window-system` (`x11/clx/dependent.lisp:1243`), `:unix-rexec` / `:unix-rsh` (`embedding/ux/unix-protocols.lisp:44,46`), `:telenet-pad` (`dialnet/pad.lisp:128`), `:rfc-811` (`ip-tcp/distribution.lisp:184`), `:time-msb` (`protocols.lisp:80`), `:rpc` / `:rpc-little-ender` (`embedding/rpc/stream-agent.lisp:163-186`), plus legacy `*supported-services*` host entries `:gensym`, `:gmsgs`, `:bye`, `:spell`, `:pup-gateway` (`distribution.lisp:1248-1344`). |
+| 48 | `:pseudonet-gateway` | `chaos:define-chaos-protocol` | Gateway pseudonet stream using host address contact string (`network/networks.lisp:199`). |
+| 49 | `"FOREIGN"` | `chaos:listen "FOREIGN"` | UNC-encapsulated IP-over-Chaosnet link listener (`ip-tcp/chaos-unc-interface.lisp:195`). |
+| 50 | `"MINI"` (`"MINI LISPM "`) | Raw Chaosnet packets | Minimal cold-boot/mini file transfer client (`io/lmini.lisp:90`). |
+| 51 | `"SINK"` / `"SOURCE"` / `"UNC-SOURCE"` | `chaos:listen` | Benchmark sink/source servers (`network/chaos-servers.lisp:183-209`, `chaos-perf.lisp:162`). |
+| 52 | `"self-sink"` / `"self-echo"` / `"FAKE-RPC"` | `chaos:listen` | Loopback test & RPC test listeners (`network/chaos-perf.lisp:77,120`, `embedding/rpc/reliable-stream.lisp:427`). |
+| 53 | `"O<n>"` / `"NFD<n>"` | `chaos:listen` / `:start-open-auxiliary-stream` | Dynamic data connections for `QFILE` (`io/qfile.lisp:431`) and `NFILE` (`io/nfile-server.lisp:958`). |
+| 54 | Generic `:byte-stream` / legacy services | `neti:*servers*` (49) / `neti:*services-enabled*` (53) / `neti:*protocol-list*` | Includes `:ascii-name` (`protocols.lisp:400`), `:mail-probe` (`mailer/toplevel.lisp.~1560~:755`), `:talk` (`ip-tcp/talk.lisp:1078`), `:x-window-system` (`x11/clx/dependent.lisp:1243`), `:unix-rexec` / `:unix-rsh` (`embedding/ux/unix-protocols.lisp:44,46`), `:telenet-pad` (`dialnet/pad.lisp:128`), `:rfc-811` (`ip-tcp/distribution.lisp:184`), `:time-msb` (`protocols.lisp:80`), `:rpc` / `:rpc-little-ender` (`embedding/rpc/stream-agent.lisp:163-186`), plus legacy `*supported-services*` host entries `:gensym`, `:gmsgs`, `:bye`, `:spell`, `:pup-gateway` (`distribution.lisp:1248-1344`). |
 
 ---
 
