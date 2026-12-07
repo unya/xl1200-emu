@@ -2256,6 +2256,38 @@ static int find_color_head_by_win_id(const SdlConsoleState *state, SDL_WindowID 
     return -1;
 }
 
+static inline uint8_t color_head_to_guest_screen_id(const SdlConsoleState *state, int hi) {
+    /* In Color Primary (CCU) mode, color head 0 IS Genera's TV:MAIN-SCREEN (screen_id 0),
+     * and coexisting IVFB heads at indices 1..3 map directly to screen_id 1..3. */
+    if (state->color_primary) {
+        return (hi <= 0) ? 0U : (uint8_t)hi;
+    }
+    return (uint8_t)(hi + 1);
+}
+
+static void record_window_last_abs(SdlConsoleState *state, SDL_WindowID wid,
+                                   uint16_t gx, uint16_t gy) {
+    if (!state) {
+        return;
+    }
+    if (wid == 0U) {
+        wid = state->color_primary ? state->heads[0].win_id : state->main_win_id;
+    }
+    if (wid == 0U) {
+        return;
+    }
+    if (wid == state->main_win_id) {
+        state->last_bw_abs_x = gx;
+        state->last_bw_abs_y = gy;
+        return;
+    }
+    int hi = find_color_head_by_win_id(state, wid);
+    if (hi >= 0) {
+        state->heads[(uint32_t)hi].last_abs_x = gx;
+        state->heads[(uint32_t)hi].last_abs_y = gy;
+    }
+}
+
 static bool map_window_point_to_guest(const SdlConsoleState *state, const Xl1200Console *con,
                                       SDL_WindowID wid, float mx, float my,
                                       uint8_t *out_screen_id, uint16_t *out_x, uint16_t *out_y) {
@@ -2316,8 +2348,7 @@ static bool map_window_point_to_guest(const SdlConsoleState *state, const Xl1200
     uint32_t gy = (uint32_t)(ny * (float)(hd->fb_h - 1U));
     if (gx > 4095U) gx = 4095U;
     if (gy > 4095U) gy = 4095U;
-    /* In Color Primary (CCU) mode, head 0 IS Genera's TV:MAIN-SCREEN (screen_id 0) */
-    *out_screen_id = (state->color_primary && hi == 0) ? 0U : (uint8_t)(hi + 1);
+    *out_screen_id = color_head_to_guest_screen_id(state, hi);
     *out_x = (uint16_t)gx;
     *out_y = (uint16_t)gy;
     return true;
@@ -2451,7 +2482,8 @@ void sdl_console_poll_events(Xl1200Console *con) {
                     int hi = find_color_head_by_win_id(state, ev.window.windowID);
                     if (hi >= 0) {
                         SdlColorHead *hd = &state->heads[(uint32_t)hi];
-                        state->pv_mouse.on_abs_mouse(state->pv_mouse.ctx, (uint8_t)(hi + 1),
+                        uint8_t sid = color_head_to_guest_screen_id(state, hi);
+                        state->pv_mouse.on_abs_mouse(state->pv_mouse.ctx, sid,
                                                      hd->last_abs_x, hd->last_abs_y,
                                                      false, cur_btns, 0);
                     }
@@ -2564,13 +2596,7 @@ void sdl_console_poll_events(Xl1200Console *con) {
                 uint16_t gx = 0U, gy = 0U;
                 if (map_window_point_to_guest(state, con, ev_win, ev.motion.x, ev.motion.y,
                                               &sid, &gx, &gy)) {
-                    if (sid == 0U) {
-                        state->last_bw_abs_x = gx;
-                        state->last_bw_abs_y = gy;
-                    } else if (sid <= SDL_CONSOLE_MAX_COLOR_HEADS) {
-                        state->heads[sid - 1U].last_abs_x = gx;
-                        state->heads[sid - 1U].last_abs_y = gy;
-                    }
+                    record_window_last_abs(state, ev_win, gx, gy);
                     uint8_t btns = sdl_mouse_mask_to_buttons(ev.motion.state);
                     state->pv_mouse.on_abs_mouse(state->pv_mouse.ctx, sid, gx, gy, true, btns, 0);
                 }
@@ -2581,13 +2607,7 @@ void sdl_console_poll_events(Xl1200Console *con) {
                 uint16_t gx = 0U, gy = 0U;
                 if (map_window_point_to_guest(state, con, ev_win, ev.button.x, ev.button.y,
                                               &sid, &gx, &gy)) {
-                    if (sid == 0U) {
-                        state->last_bw_abs_x = gx;
-                        state->last_bw_abs_y = gy;
-                    } else if (sid <= SDL_CONSOLE_MAX_COLOR_HEADS) {
-                        state->heads[sid - 1U].last_abs_x = gx;
-                        state->heads[sid - 1U].last_abs_y = gy;
-                    }
+                    record_window_last_abs(state, ev_win, gx, gy);
                     uint8_t btns = sdl_mouse_mask_to_buttons(SDL_GetMouseState(NULL, NULL));
                     uint8_t bit = sdl_button_to_bit(ev.button.button);
                     if (bit != 0U) {
@@ -2609,15 +2629,9 @@ void sdl_console_poll_events(Xl1200Console *con) {
                 } else {
                     int hi = find_color_head_by_win_id(state, ev_win);
                     if (hi >= 0) {
-                        if (state->color_primary && hi == 0) {
-                            sid = 0U;
-                            gx = state->last_bw_abs_x;
-                            gy = state->last_bw_abs_y;
-                        } else {
-                            sid = (uint8_t)(hi + 1);
-                            gx = state->heads[(uint32_t)hi].last_abs_x;
-                            gy = state->heads[(uint32_t)hi].last_abs_y;
-                        }
+                        sid = color_head_to_guest_screen_id(state, hi);
+                        gx = state->heads[(uint32_t)hi].last_abs_x;
+                        gy = state->heads[(uint32_t)hi].last_abs_y;
                         ok = true;
                     }
                 }

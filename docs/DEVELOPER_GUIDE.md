@@ -115,7 +115,7 @@ Tag < 0o50:       INLINE LITERAL PUSH   (pushes full 40-bit word to TOS, advance
 | `0x44020000` – `0x4402003F` | ESDI | DP8466 ESDI Disk Controller |
 | `0x44024000` – `0x4402D001` | Console | Video VPOS (`0x44024000`), Video/Audio Ctrl `<4:0>` (`0x4402C000`), Signetics SCN2674 AVDC (`0x4402D000`/`0x4402D001`) |
 | `0x48000000` – `0x4807FFFF` | 64 KW real / 512 KW backing | 1bpp Monochrome VRAM (`1152×880`, stride 64 words/row, LSB = leftmost pixel) |
-| `0x80000000` / `0x88000000` / `0x8FF80000` | VMEbus | VME Control 0/1 & VIC068 VMEbus bridge (`vme_bus.c`: Univision, FrameThrower, `IVPV`, `IVFB`) |
+| `0x80000000` / `0x88000000..0x880002FF` / `0xC0000000..0xFFFFFFFF` | VMEbus | Slave Buffer (`0x80000000`, BERR when absent), Polled VME & VIC068 (`0x88000000..0x880002FF` + shuffled `0x98/A8/B8_000080`), Direct VME Master Window (`0xC0000000..0xFFFFFFFF`; `vme_bus.c`: Univision, FrameThrower, `IVPV` `0xFE000000`, `IVFB` `0xF8000000`) |
 
 For cross-platform platform maps (UX1200, NXP1000 Domino, MacIvory), see [`docs/memory-maps-and-io-spaces.md`](memory-maps-and-io-spaces.md) and [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](hardware-reference/04-merlin-ii-core-and-vmebus.md).
 
@@ -169,20 +169,21 @@ ivory/
 │   │   ├── ivory_disasm.c, ivory_sym_walk.c, bug_report.c
 │   │   ├── sdl_console.c, sdl_audio.c, ui_workbench.c, keymap.c, emu_script.c
 │   │   ├── eth_slirp.c, eth_tap_linux.c, serial_host.c, fep_convert.c
-│   ├── tests/                     # 21 C11 unit suites + test_e2e_puppet.sh + e2e_suite.scm
+│   ├── tests/                     # 22 C11 unit suites (incl. test_diff_lockstep) + fixtures/diag-prom.dump + test_e2e_puppet.sh + e2e_suite.scm
 │   ├── vendor/                    # microui 2.02 (MIT), s7 11.9 (0BSD)
-│   ├── Makefile                   # Linux native (runtime/portable) & MinGW-w64 + Wine targets
+│   ├── Makefile                   # Linux/macOS native (runtime/portable) & MinGW-w64 + Wine targets
 │   └── xl1200.scm.example         # Sample s7 machine profile & custom actions
 ├── lisp/xl1200-emu/               # MIT-licensed Genera 8.3 XL1200-EMU system (10 files, 124 exports: IVPV & IVFB)
-├── prom/                          # Clean-room XL1200 Boot PROM v1.1 (src/) & IFEP 328 overlay SDK (overlays/)
+├── prom/                          # Clean-room XL1200 Boot PROM v1.1 (src/), IFEP 328 overlay SDK (overlays/), diagnostic PROM (diag/)
 ├── tools/ivasm/                   # Portable ANSI CL multi-arch assembler/disassembler (Ivory + FrameThrower ASQ)
 ├── docs/
 │   ├── emulator/                  # C11 emulator component specifications
 │   ├── hardware-reference/        # 7-volume hardware reference + ivory_hw.h
 │   └── *.md                       # Architecture index, Boot PROM & ivasm manuals, TROUBLESHOOTING, plans
-├── scripts/                       # xl1200-ctl.{sh,py}, run-genera-autoinstall.sh, build-complete-genera-image.sh, build-xl1200-patch-tape.sh, xl1200-net-bridge.sh, xl1200-disk.sh, fetch-assets.sh, check-human-prose.sh
+├── scripts/                       # build.sh, stage-release-extras.sh, bundle-macos-dylibs.sh, xl1200-ctl.{sh,py}, run-genera-autoinstall.sh, build-complete-genera-image.sh, build-xl1200-patch-tape.sh, xl1200-net-bridge.sh, xl1200-disk.sh, test-framethrower-color-demos.py, fetch-assets.sh, check-human-prose.sh
+├── .github/workflows/             # pages.yml (Hugo site), macos-ci.yml (macOS arm64 + x86_64 CI), release.yml (tag Release CI)
 ├── Makefile                       # Top-level entry point for all builds, tests, and Hugo dev server (`make help`)
-└── flake.nix                      # Nix packages v0.9.0 (.#default, .#windows, .#linux-bundle, .#site; nixos-26.11 / mingw-msvcrt-x86_64) & devShells
+└── flake.nix                      # Nix packages v0.9.0 (.#default, .#boot-prom, .#windows, .#linux-bundle, .#site; nixos-26.11 / mingw-msvcrt-x86_64) & devShells
 ```
 
 ---
@@ -209,23 +210,24 @@ make clean               # clean emu/, prom/, _site/, and dist/
 
 ### 7.2 Direct Component & Nix Commands
 ```bash
-# Linux native build & full verification (21 unit suites + 6 puppet E2E + s7 E2E)
+# Linux native build & full verification (22 unit suites incl. test_diff_lockstep + 6 puppet E2E + s7 E2E)
 nix develop --command make -C emu -j all
 nix develop --command make -C emu test          # ROM-dependent tests SKIP (exit 77) without a ROM
 nix develop --command make -C emu test-e2e
 nix develop --command make -C emu ISA_MODE=portable clean all test
 
-# Clean-room Boot PROM v1.1, IFEP 328 overlay & portable CL assembler tests
-make -C prom clean all inspect
+# Clean-room Boot PROM v1.1, IFEP 328 overlay, diagnostic PROM check & portable CL assembler tests
+make -C prom clean prom overlay check-diag inspect
 make -C tools/ivasm test-all
 
 # Nix packaged builds (0.9.0 on nixpkgs/nixos-26.11; Windows via pkgsCross.mingw-msvcrt-x86_64)
 nix build .#default
+nix build .#boot-prom
 nix build .#windows
 nix build .#linux-bundle
 nix build .#site
 
-# Windows x86_64 cross-compile + Wine test suite (21/21 unit suites)
+# Windows x86_64 cross-compile + Wine test suite (22/22 unit suites)
 nix develop .#mingw --command make -C emu TARGET_OS=windows dist-win test-win test-e2e-win
 ```
 
@@ -287,7 +289,7 @@ Additional local-only media (when present): `genera-original/worlds/genera_8_3.i
 - [x] SDL3 + `microui` GUI workbench (powered-off startup, 28px menu bar, 6 floating windows incl. 4-tab symbolic `Debug & Snapshots` & `Video Recording`, single-button symbolic `Bug Dump` `.zip` with `color-screen.ppm`, automatic SDL3 Wayland→X11/software fallback with `SDL_GetError()` diagnostics, native file dialogs, passive 28px LED bezel, multi-head color & `--color-primary` CCU mode, 9 keymap profiles).
 - [x] `s7` Scheme configuration, custom actions, `call/cc` automation, unattended Genera 8.3 auto-installers (`scripts/genera-autoinstall.scm`, `scripts/run-genera-autoinstall.sh`, and 1.2G complete patched + all-layered-products builder `scripts/build-complete-genera-image.sh` verified across 34 systems), `scripts/build-xl1200-patch-tape.sh` (`XL1200-EMU` 10 files / 124 exports + `XL1200-PATCHES`), sparse `.snap` v2 files, COW time-travel checkpoints, portable `AF_UNIX`/Named Pipe + dual-stack TCP `debug_ctl` IPC (`xl1200-ctl.sh` / `xl1200-ctl.py`), symbolic disassembler/walker/profiler (`ivory_disasm.c`, `ivory_sym_walk.c`), and `ivory-fep-convert` (FEPFS create/extract/inject with `--text`, `--create-dist-tape`, `--wrap-simh-tap`, and pure-C11 MacIvory raw/APM/HFS multi-volume converter).
 - [x] Portable ANSI Common Lisp multi-arch assembler/disassembler (`tools/ivasm/`, SBCL/ECL/CLISP, `28/28` SBCL unit tests, `34/34` CLI tests, `304/304` C↔CL golden checks, `.IBIN` FASL codec & `unbin` CLI, 100%-coverage 56-bit FrameThrower Weitek `XL-8136`/`XL-8137` + Bank 1 ASQ microcode disassembler `ivasm disasm-asq`) and clean-room open-source XL1200 Boot PROM v1.1 (`prom/`, `1,985` words / `9,975 B`, 1bpp framebuffer console, 3s interruptible SCSI `0..6` boot menu, FEPFS disk + ISO-9660 CD-ROM boot, `labl-color-startup-dpn` propagation to `VMA-BOOT-COLOR-STARTUP-DPN` `0xF8000F37` for direct FrameThrower CCU boot, split `115988`/`115989` EPROMs) + live IFEP 328 `.flod` overlay SDK (`custom-diag.flod`, `509 B` / `76` words).
-- [x] Native Linux and MinGW-w64 (`nixos-26.11` / `mingw-msvcrt-x86_64`, `0.9.0`) Windows builds (`21/21` unit suites + `5/5` `e2e_suite.scm` verified on both Linux and Wine), 7-volume Hardware Reference + 20 verified component datasheets, and macOS Clang portability fixes.
+- [x] Native Linux, Windows MinGW-w64 (`nixos-26.11` / `mingw-msvcrt-x86_64`, `0.9.0`) + MSYS2, and macOS Apple Silicon (`arm64`) + Intel (`x86_64`) CI (`.github/workflows/macos-ci.yml`) & tag-triggered multi-platform Release CI (`.github/workflows/release.yml`, `scripts/stage-release-extras.sh`, `scripts/bundle-macos-dylibs.sh`) producing unpack-and-run bundles; `22/22` unit suites (including clean-room diagnostic PROM `prom/diag/` + parallel C-vs-ASM `test_diff_lockstep`) + `5/5` `e2e_suite.scm`, plus 7-volume Hardware Reference & 20 verified component datasheets.
 
 ---
 

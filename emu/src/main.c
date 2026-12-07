@@ -2019,6 +2019,17 @@ static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
                 attach_base = VME_FRAMETHROWER_BASE_DEFAULT_4B;
             }
         } else {
+            if ((ft_base & (VME_FRAMETHROWER_WINDOW_SIZE - 1U)) != 0U) {
+                if (err_buf && err_cap > 0U) {
+                    snprintf(err_buf, err_cap,
+                             "FrameThrower base 0x%08X must be 512 MiB aligned", ft_base);
+                }
+                for (uint32_t h = 0U; h < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+                    sdl_console_set_color_head_enabled(&board->console, h, false);
+                }
+                sdl_console_set_color_primary(&board->console, false);
+                return false;
+            }
             if (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_1) {
                 attach_base = ft_base | VME_FRAMETHROWER_BASE_BOARDS_1;
             } else if (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_4) {

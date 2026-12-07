@@ -135,7 +135,7 @@ Matches `IvoryOpcode` in [ivory_hw.h](ivory_hw.h) and `k_implemented_opcode[256]
    - **Critical encoding invariant**: For `FINISH-CALL-N` (`#o134`) and `FINISH-CALL-N-APPLY` (`#o135`), bits `<7:0>` encode **`n_args + 1`** (0 arguments -> `1`, 2 arguments -> `3`), and bits `<9:8>` encode `value_disposition` (`EFFECT`, `VALUE`, `RETURN`, `MULTIPLE`).
    - Computes `new_fp = SP - n_args - (extra_argument ? 1 : 0) - 1`, sets `LP = SP + 1`, records `caller_frame_size = new_fp - old_fp` and `argument_size = LP - new_fp`, transfers `CONTINUATION` -> `PC`, and saves the return PC into `CONTINUATION`.
 3. **`Entry` (`#o176` / `#o177`)**:
-   - Validates `argument_size` against `min_args` and `max_args` (both `+2`), handles `CR.apply` via `PULL-APPLY-ARGS`, builds a `&rest` list if `#o176` with excess args, and initializes `LP`.
+   - Validates `argument_size` against `min_args` and `max_args` (both `+2`), handles `CR.apply` via `PULL-APPLY-ARGS` (resolving `DTP_ELEMENT_FORWARD` / `DTP_HEADER_FORWARD` cons cells via `CDR_READ` before stepping car/cdr), builds a `&rest` list if `#o176` with excess args, and initializes `LP`.
 4. **`Return` (`RETURN-SINGLE` `#o115`, `RETURN-MULTIPLE` `#o104`, `RETURN-KLUDGE` `#o105`)**:
    - Checks `CR.trap_on_exit` (`0x04C9`), `CR.cleanup_catch` (`#o5127`), and `CR.cleanup_bindings` (`#o5126`) before unwinding.
    - Delivers return values according to `CR.value_disposition` (`EFFECT` discards, `VALUE` pushes 1 value, `MULTIPLE` pushes N values + fixnum count, `RETURN` propagates directly to grandparent frame) and restores `FP`, `LP`, `CR`, and `PC`.

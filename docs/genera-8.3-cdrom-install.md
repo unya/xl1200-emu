@@ -109,6 +109,14 @@ All automated installers drive unmodified user-supplied Boot PROMs, CD-ROMs, and
   --host XL-B --site XL-LAB --ip 10.12.0.11 --chaos 0402 --dna 1.11 --force
 ```
 
+#### Unpack-and-Run Release Bundle GUI Actions Menu (`*xl-gui-action-mode*`)
+Every prebuilt release archive (Linux `.tar.gz`/`.run`, Windows `.zip`, macOS `arm64`/`x86_64` `.tar.gz`) ships a ready-to-run `xl1200.scm` that prepackages [`scripts/genera-autoinstall.scm`](../scripts/genera-autoinstall.scm) directly into the GUI **Actions** menu without auto-running on startup:
+```scheme
+(define *xl-gui-action-mode* #t)
+(load "scripts/genera-autoinstall.scm")
+```
+Set your target media/network variables (such as `XL_DISK`, `XL_CDROM`, `XL_PATCHES_DISK`, `XL_HOST_NAME`, `XL_SITE_NAME`, `XL_LAYERED_ISO`, `XL_STATICE_ISO`, `XL_CLIM_ISO`, and `XL_PRESET`) in the environment before launching `ivory-xl1200`, then open **Actions → Run Genera 8.3 Auto-Install** in the top menu bar. Note that automated unattended `Disk Restore` menu sequences expect a user-supplied Symbolics IFEP 3.30 Device PROM (`--rom <path/to/fep330/rom.dump>`), while normal interactive booting and manual CD-ROM installation use the bundled open-source `prom/custom-rom.dump`.
+
 ### 2.3 XL1200 Patch & Paravirtualization Tape Builder (`scripts/build-xl1200-patch-tape.sh`)
 
 [`scripts/build-xl1200-patch-tape.sh`](../scripts/build-xl1200-patch-tape.sh) packages a repeatable Genera 8.3 Distribution `PATCHES.TAPE` + `INSTPTCH.LISP` (using `ivory-fep-convert --create-dist-tape`) and can inject them into an existing FEPFS disk (`--inject-disk`), create a standalone sidecar `FEP8:` disk (`--create-fep-disk`), or wrap an 8,192-byte SIMH tape (`--simh-tap`):

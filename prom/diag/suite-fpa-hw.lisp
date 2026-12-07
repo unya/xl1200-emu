@@ -141,7 +141,7 @@
   (pma-read PMA-VRAM-BASE)
   (ldb (byte 8 16))
   (pop (lp 0))
-  (call-void diag-assert-eq (push-fixnum #x0609) (push (lp 0)) (push-fixnum #xDE))
+  (call-void diag-assert-eq (push-fixnum #x060F) (push (lp 0)) (push-fixnum #xDE))
 
   (call-void diag-mark-suite (push-fixnum #x20))
   (ret-fixnum 1)

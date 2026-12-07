@@ -11,8 +11,8 @@ title = "Hot-Reload"
 detail = "Stateless emulator core supporting hot-patching"
 
 [[specs]]
-title = "Linux & Windows"
-detail = "SDL3 with GUI, tested on Linux and with Wine for Windows"
+title = "Linux, Windows & macOS"
+detail = "SDL3 GUI + self-contained bundles (Linux, Windows, macOS arm64/x86_64)"
 
 [quickstart]
 buildHeading = "1. Build Everything or Preview the Site (`Makefile`)"
@@ -59,7 +59,7 @@ body = "Merlin-II C-Bus/B-Bus, sparse expansion RAM up to 776 MW, Cypress VIC068
 
 [[hardwareBullets]]
 label = "VME Color & Paravirtualization"
-body = "**Univision UDC-3400** (3× Bt458 RAMDACs + Intel 82786 GP/DP), **Symbolics FrameThrower** (Photon Rev 2 512 MiB segments, `--color-primary` 1bpp CCU console, 8 MiB VRAM + BIT 8/16/32bpp scanout, 5-opcode ASQ sync, `*MAIN-QUEUE*` HLE), and **`IVPV` + `IVFB`** paravirtualization (idle yield, uncaptured multi-head mouse + IRQ4, bidirectional VMA-page RPC + `--pv-rpc-socket` sidecar proxy, path-jailed `HOST:` DMA filesystem, clipboard/time, and 1–4 head linear color) paired with `lisp/xl1200-emu/`."
+body = "**Univision UDC-3400** (3× Bt458 RAMDACs + Intel 82786 GP/DP), **Symbolics FrameThrower** (Photon Rev 2 512 MiB segments, configurable 4-board 32 MiB secondary / 1-board 8 MiB `--color-primary` CCU auto-selection via `--framethrower-boards`, BIT 1/8/16/32bpp scanout, 41-opcode `*MAIN-QUEUE*` HLE incl. `INTERBOARD-MOVE`), and **`IVPV` + `IVFB`** paravirtualization (idle yield, uncaptured multi-head mouse + IRQ4, bidirectional VMA-page RPC + `--pv-rpc-socket` sidecar proxy, path-jailed `HOST:` DMA filesystem, clipboard/time, and 1–4 head linear color) paired with `lisp/xl1200-emu/`."
 
 [[hardwareBullets]]
 label = "Workbench UI"

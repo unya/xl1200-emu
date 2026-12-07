@@ -9,7 +9,7 @@ summary: "Tagged version 0.9 (0.9.0): completed Genera paravirtualization (IVPV 
 ### Genera Paravirtualization (`IVPV` Waves 2–3 + Decoupled `IVFB`)
 
 - **Complete `IVPV` Control Card (`emu/src/vme_ivpv.c`, `emu/src/pv_rpc_host.c`, `emu/include/ivory_pv_host.h`)**: Expanded the VME A32 paravirtual card (relocated to upper VME A32 `0xFE000000` so it coexists cleanly with FrameThrower CCU at `0x00000000`, Univision, and XL1200/Solstice VME slave buffers) through Waves 2 and 3:
-  - **Uncaptured Multi-Head Host Mouse**: Tracks cursor motion across monochrome and color SDL3 windows without grabbing the host pointer, delivering updates via VME ROAK IRQ4 (`VECTOR = 0x5E`, `IPL = 4`).
+  - **Uncaptured Multi-Head Host Mouse**: Tracks cursor motion across monochrome and color SDL3 windows without grabbing the host pointer, delivering updates via VME ROAK IRQ4 (`VECTOR = 0x60`, `IPL = 4`).
   - **Bidirectional VMA-Page RPC & External Sidecar Proxy (`--pv-rpc-socket`)**: Uses a 4 KiB VMA-page mailbox to run Lisp evaluation and `compile-load` operations from `debug_ctl` (`pv-status`, `pv-mouse`, `rpc-ping`, `rpc-eval`, `rpc-compile-load`) or external host clients connected over Unix sockets / Win32 Named Pipes.
   - **Zero-Copy `HOST:` DMA Filesystem (`--pv-host-dir`)**: Exposes a path-jailed host directory tree to Genera via `IVPV` DMA descriptors (`open`, `read`, `write`, `stat`, `readdir`, `unlink`, `rename`, `mkdir`).
   - **Host Clipboard & Atomic UTC Wall Clock**: Exchanges clipboard text with SDL3 and exposes monotonic/UTC host wall-clock registers, with full `VME0` snapshot serialization and `test_vme_ivpv` (`7/7`, including FrameThrower CCU + Univision + IVFB + IVPV + expansion RAM coexistence).
@@ -40,8 +40,8 @@ summary: "Tagged version 0.9 (0.9.0): completed Genera paravirtualization (IVPV 
 
 ### Verification
 
-- **Linux Native (`SDL_AUDIODRIVER=dummy make -C emu clean all test test-e2e`)**: `21/21` unit test suites passed (including `test_vme_ivpv` and `test_vme_framethrower`), `6/6` puppet E2E checks passed, and live `fep330/rom.dump` `e2e_suite.scm` checks passed.
-- **Windows MinGW-w64 + Wine (`TARGET_OS=windows all dist-win test-win`, Nix `nixos-26.11` `mingw-msvcrt-x86_64`)**: `21/21` Windows `.exe` unit test suites passed under Wine (`0` skipped).
+- **Linux Native (`SDL_AUDIODRIVER=dummy make -C emu clean all test test-e2e`)**: `22/22` unit test suites passed (including `test_vme_ivpv`, `test_vme_framethrower`, and `test_diff_lockstep`), `6/6` puppet E2E checks passed, and live `fep330/rom.dump` `e2e_suite.scm` checks passed.
+- **Windows MinGW-w64 + Wine (`TARGET_OS=windows all dist-win test-win`, Nix `nixos-26.11` `mingw-msvcrt-x86_64`)**: `22/22` Windows `.exe` unit test suites passed under Wine (`0` skipped).
 - **`tools/ivasm/` & `prom/`**: `28/28` SBCL unit tests (including Weitek XL-8136/XL-8137 + Bank 1 ASQ decode and polarity checks), `34/34` CLI tests, `304/304` C↔CL golden checks, and clean `prom/` rebuild (`custom-rom.dump` `9,975 B` / `1,985` words, `custom-diag.flod` `509 B` / `76` words).
 - **Datasheets, Site & Nix Packaging**: `20/20` datasheets verified (`./scripts/fetch-assets.sh --datasheets --check`), `hugo --noBuildLock --source site --minify` succeeded with zero warnings, `./scripts/check-human-prose.sh --against origin/master` passed, and `nix build --no-link .#site .#default .#windows .#linux-bundle` (`nixos-26.11`) built cleanly at version `0.9.0`.
 - **ELF/ABI v5 Hygiene**: `0` writable `.data`/`.bss` bytes across `emu/build/obj/core/*.o`; `libivory_core.so` exports only `ivory_core_get_api` and links only `libc`/`libm`.

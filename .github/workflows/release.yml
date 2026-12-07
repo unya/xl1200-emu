@@ -33,7 +33,7 @@ jobs:
 
       - name: Assemble clean-room Boot PROM, overlay, and verify diagnostic PROM
         run: |
-          make -C prom all check-diag
+          make -C prom prom overlay check-diag
           ls -la prom/build/
 
       - name: Upload clean-room Boot PROM artifact
@@ -123,6 +123,7 @@ jobs:
               --eval '(if (member "genera-autoinstall" (map (lambda (a) (symbol->string (car a))) *emu-actions*)) (display "ACTIONS_OK\n") (error "missing genera-autoinstall action"))' \
               --steps 5000 | grep -q "ACTIONS_OK"
           )
+          rm -f "$STAGE_ROOT/$BUNDLE_DIR/xl1200.nvram"
 
           mkdir -p release-out
           tar -C "$STAGE_ROOT" -czf "release-out/${BUNDLE_DIR}.tar.gz" "$BUNDLE_DIR"
@@ -153,7 +154,7 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          update: false
+          update: true
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-binutils
@@ -213,16 +214,18 @@ jobs:
             --version "$VERSION" \
             --repo-root "$PWD"
 
-          # Verify unpacked Windows bundle runs standalone (with only Windows system PATH)
+          # Verify unpacked Windows bundle runs standalone from /tmp with only Windows system PATH
           (
-            cd "$STAGE_ROOT/$BUNDLE_DIR"
-            ./ivory-xl1200.exe --help > /dev/null
-            ./ivory-fep-convert.exe --help > /dev/null
-            ./ivory-xl1200.exe --headless --no-debug-pipe \
-              --config xl1200.scm \
+            cd /tmp
+            WIN_SYS_PATH="/c/Windows/System32:/c/Windows"
+            PATH="$WIN_SYS_PATH" "$STAGE_ROOT/$BUNDLE_DIR/ivory-xl1200.exe" --help > /dev/null
+            PATH="$WIN_SYS_PATH" "$STAGE_ROOT/$BUNDLE_DIR/ivory-fep-convert.exe" --help > /dev/null
+            PATH="$WIN_SYS_PATH" "$STAGE_ROOT/$BUNDLE_DIR/ivory-xl1200.exe" --headless --no-debug-pipe \
+              --config "$STAGE_ROOT/$BUNDLE_DIR/xl1200.scm" \
               --eval '(if (member "genera-autoinstall" (map (lambda (a) (symbol->string (car a))) *emu-actions*)) (display "ACTIONS_OK\n") (error "missing genera-autoinstall action"))' \
               --steps 5000 | grep -q "ACTIONS_OK"
           )
+          rm -f "$STAGE_ROOT/$BUNDLE_DIR/xl1200.nvram"
 
           mkdir -p release-out
           (cd "$STAGE_ROOT" && zip -rq "$OLDPWD/release-out/${BUNDLE_DIR}.zip" "$BUNDLE_DIR")
@@ -335,6 +338,7 @@ jobs:
               --eval '(if (member "genera-autoinstall" (map (lambda (a) (symbol->string (car a))) *emu-actions*)) (display "ACTIONS_OK\n") (error "missing genera-autoinstall action"))' \
               --steps 5000 | grep -q "ACTIONS_OK"
           )
+          rm -f "$STAGE_ROOT/$BUNDLE_DIR/xl1200.nvram"
 
           mkdir -p release-out
           tar -C "$STAGE_ROOT" -czf "release-out/${BUNDLE_DIR}.tar.gz" "$BUNDLE_DIR"

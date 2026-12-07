@@ -100,7 +100,7 @@ flowchart TD
 | [vme_ivpv.c](../../emu/src/vme_ivpv.c) | Paravirtual `IVPV` VME A32 card (`0xFE000000`): idle yield, uncaptured multi-head mouse + IRQ4, VMA-page RPC, `HOST:` DMA, clipboard/time |
 | [vme_ivfb.c](../../emu/src/vme_ivfb.c) | Decoupled `IVFB` linear color VME A32 card (`0xF8000000`, heads `1..4`, 8-bpp CLUT & 32-bpp truecolor, 32×32 ARGB32 cursor) |
 | [vme_univision.c](../../emu/src/vme_univision.c) | Univision UDC-3400 VME color graphics board (3× Bt458 RAMDACs, full Intel 82786 GP/DP, 60 Hz VBLANK/IRQ/IACK) |
-| [vme_framethrower.c](../../emu/src/vme_framethrower.c) | Symbolics FrameThrower VME board (Photon Rev 2 512 MiB segments, 1bpp CCU primary console, 8 MiB VRAM, BIT scanout, 5-opcode ASQ sync, `*MAIN-QUEUE*` HLE) |
+| [vme_framethrower.c](../../emu/src/vme_framethrower.c) | Symbolics FrameThrower VME board (Photon Rev 2 512 MiB segments, configurable 4-board 32 MiB secondary / 1-board 8 MiB `--color-primary` CCU auto-select, BIT scanout, 41-opcode `*MAIN-QUEUE*` HLE incl. P3 interboard ops, v2 sparse `VFT0` snapshots) |
 | [nvram_mk48t02.c](../../emu/src/nvram_mk48t02.c) | SGS-Thomson MK48T02 2 KiB battery-backed NVRAM/RTC, serial/ID EEPROM formatting, historical RTC offset |
 | [scsi_wd33c93.c](../../emu/src/scsi_wd33c93.c) | WD33C93 SBIC SCSI-2 controller, target backing (disk, ISO/raw CD-ROM, QIC/DAT tape), sparse COW write overlay |
 | [eth_82586.c](../../emu/src/eth_82586.c) | Intel 82586 LAN coprocessor DMA ring (`SCP`/`ISCP`/`SCB`/`CB`/`RFA`), TX/RX callbacks |
@@ -191,7 +191,7 @@ The `.#mingw` Nix devShell (`flake.nix`) cross-compiles the full emulator (`SDL3
 # Cross-compile ivory-xl1200.exe, libivory_core.dll, ivory-fep-convert.exe + bundled DLLs in emu/build-win/dist/
 nix develop .#mingw --command make -C emu -j all dist-win TARGET_OS=windows
 
-# Run all 21 Windows unit test executables under Wine
+# Run all 22 Windows unit test executables under Wine
 nix develop .#mingw --command make -C emu test-win TARGET_OS=windows
 
 # Run the portable s7 Scheme E2E suite against build-win/ivory-xl1200.exe under Wine
@@ -200,19 +200,22 @@ nix develop .#mingw --command make -C emu test-e2e-win TARGET_OS=windows
 
 `dist-win` assembles `emu/build-win/dist/` containing `ivory-xl1200.exe`, `libivory_core.dll`, `ivory-fep-convert.exe`, `xl1200.scm.example`, and transitive runtime DLLs resolved via `x86_64-w64-mingw32-objdump` (`SDL3.dll`, `libslirp*.dll`, `libglib-2.0*.dll`, `libwinpthread-1.dll`, `libgcc_s_seh-1.dll`, etc.).
 
-### Nix Packages (`flake.nix`, v0.9 / `0.9.0`)
+### Nix Packages (`flake.nix`, v0.9 / `0.9.0`) & GitHub Actions CI
 `flake.nix` scopes `emuSrc` to `./emu` so documentation edits do not needlessly invalidate C builds (use `./scripts/build.sh linux|windows|linux-bundle|site` locally when working with uncommitted changes):
 - `nix build .#default` — builds native Linux `ivory-xl1200`, `libivory_core.so`, and `ivory-fep-convert`.
-- `nix build .#windows` — builds the cross-compiled Windows x86_64 distribution package containing `bin/*.exe` and DLLs.
-- `nix build .#linux-bundle` — builds the self-contained Linux x86_64 `.tar.gz` and `.run` installers (zero FUSE).
+- `nix build .#boot-prom` — assembles the clean-room Boot PROM v1.1 (`custom-rom.dump`, split `115988`/`115989`, `custom-diag.flod`).
+- `nix build .#windows` — builds the unpack-and-run Windows x86_64 distribution bundle (`*.exe`, DLLs, `prom/`, ready-to-run `xl1200.scm` with Actions-menu `genera-autoinstall.scm`, scripts, `lisp/xl1200-emu/`, and `skills/`).
+- `nix build .#linux-bundle` — builds the self-contained Linux `.tar.gz` and `.run` unpack-and-run bundles (zero FUSE, same staged extras via `scripts/stage-release-extras.sh`).
 - `nix build .#site` — builds the pure Hugo static website (`site/`).
+
+GitHub Actions automates macOS Apple Silicon (`arm64`) + Intel (`x86_64`) builds, Mach-O hygiene checks, and `22/22` unit tests in [`.github/workflows/macos-ci.yml`](../../.github/workflows/macos-ci.yml), and builds/smoke-tests SHA-256-verified unpack-and-run release archives for Linux (`amd64`), Windows (`x86_64`), and macOS (`arm64` + `x86_64` via `scripts/bundle-macos-dylibs.sh`) on `v*` tags in [`.github/workflows/release.yml`](../../.github/workflows/release.yml).
 
 ### Unit & End-to-End Test Matrix (ROM-Optional)
 | Command | Scope | ROM Behavior |
 | :--- | :--- | :--- |
-| `make -C emu test` | Runs all 21 C unit/integration test binaries (`test_loader`, `test_mem`, `test_cpu_core`, `test_isa_ops`, `test_disasm`, `test_merlin`, `test_eth`, `test_console`, `test_keymap`, `test_fep_convert`, `test_debug_ctl`, `test_bug_report`, `test_snapshot_reload`, `test_s7_config`, `test_serial_host`, `test_ui_workbench`, `test_audio`, `test_vme_bus`, `test_vme_color`, `test_vme_ivpv`, `test_vme_framethrower`) | Exit code `77` is counted as `SKIP` ([test_rom_fixture.h](../../emu/tests/test_rom_fixture.h)) |
+| `make -C emu test` | Runs all 22 C unit/integration test binaries (`test_loader`, `test_mem`, `test_cpu_core`, `test_isa_ops`, `test_disasm`, `test_merlin`, `test_eth`, `test_console`, `test_keymap`, `test_fep_convert`, `test_debug_ctl`, `test_bug_report`, `test_snapshot_reload`, `test_s7_config`, `test_serial_host`, `test_ui_workbench`, `test_audio`, `test_vme_bus`, `test_vme_color`, `test_vme_ivpv`, `test_vme_framethrower`, `test_diff_lockstep`) | Exit code `77` is counted as `SKIP` ([test_rom_fixture.h](../../emu/tests/test_rom_fixture.h)); `test_diff_lockstep` runs on the committed clean-room `emu/tests/fixtures/diag-prom.dump` with zero proprietary ROM required |
 | `make -C emu test-e2e` | Runs `tests/test_e2e_puppet.sh` and portable `tests/e2e_suite.scm` (headless + GUI `--eval`/`--script`, live `AF_UNIX` + TCP IPC, `.snap`, FEP tools) | Reports `[SKIP]` and exits `0` when ROM dumps are absent |
-| `make -C emu test-win TARGET_OS=windows` | Runs all 21 `.exe` unit tests under Wine (`WINEDEBUG=-all`) | Exit code `77` counted as `SKIP` |
+| `make -C emu test-win TARGET_OS=windows` | Runs all 22 `.exe` unit tests under Wine (`WINEDEBUG=-all`) | Exit code `77` counted as `SKIP` |
 | `make -C emu test-e2e-win TARGET_OS=windows` | Runs `tests/e2e_suite.scm` under Wine against `build-win/ivory-xl1200.exe` | Reports `SKIP` and exits `0` when ROMs are absent |
 
 ROM discovery for stock-PROM regression tests checks `IVORY_FEP_ROM_DIR`, then `../ivory-fep-roms/fep330` and `ivory-fep-roms/fep330`, preferring the authentic chip pair `115988-e.bin` + `115989-e.bin` and falling back to combined `rom.dump` (never bundled in the repository). For interactive booting without proprietary ROM dumps, build the included clean-room Boot PROM via `make -C prom` ([`docs/custom-boot-prom.md`](../custom-boot-prom.md)).

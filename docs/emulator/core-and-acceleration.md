@@ -111,6 +111,7 @@ Measured on AMD Ryzen 9 7940HS (Zen 4) booting genuine 128 KiB `fep330/rom.dump`
 
 - **Lockstep Verification**:
   - `emu/tests/test_cpu_core.c`: Verifies scalar vs. AVX-512 page decode, PHT hash, PHT bucket probe, and exact Tier 0 vs. Tier 1 vs. Tier 2 execution parity.
+  - `emu/tests/test_diff_lockstep.c` + `prom/diag/` (`emu/tests/fixtures/diag-prom.dump`): Runs a 6-suite clean-room Ivory Rev 4/4A diagnostic PROM in parallel across all available host engine tiers (`step-oracle`, `portable64-c`, `avx512-c`, and `avx512-asm` + mid-run `libivory_core` hot-reload) with automatic COW-checkpoint rewind divergence bisection and 40-bit disassembly. Also accepts `--rom <path> [--rom-hi <path>] --steps <N>` to lockstep arbitrary PROM images (`custom-rom.dump`, `fep330/rom.dump`) on Linux, macOS, and Windows/Wine without requiring SBCL at test time.
   - `emu/tests/test_snapshot_reload.c`: Verifies 10M-step + 45M-step bit-exact register/memory/cycle parity across all tiers **including mid-run `dlopen` hot-reload of `libivory_core.so`** (passing natively on Linux and via MinGW-w64 cross-compile under Wine 11).
 
 ---

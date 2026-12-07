@@ -39,7 +39,7 @@ Peripherals are addressed via `DTP-PHYSICAL-ADDRESS`; Zone 31 (`0xF8000000`–`0
 | `0x40000000` – `0x4000FFFF` | 64 KW | IO0 Shared SRAM (Ethernet rings, Serial DMA `+0x4200`, SCSI DMA `+0x5000`) |
 | `0x44014000` – `0x4402D001` | IO0 MMIO | ESDI status, Serial/SCSI Ctrl, IO0 ID ROM / Intel 82586 Ethernet Ctrl `<7:5>` (`0x44016000`), SCN68562 DUSCC, Intel 8237A DMAC, WD33C93A SCSI, DP8466 ESDI, Video VPOS / Video-Audio Ctrl `<4:0>` (`0x4402C000`) & Signetics SCN2674 AVDC |
 | `0x48000000` – `0x4807FFFF` | 64 KW real / 512 KW backing | 1bpp Monochrome VRAM (`1152×880`, 64 words/row, LSB = leftmost pixel) |
-| `0x80000000` / `0x88000000` / `0x8FF80000` | VMEbus | VME Control 0/1 & VIC068 VMEbus bridge (`vme_bus.c`: Univision, FrameThrower, `IVPV`, `IVFB`) |
+| `0x80000000` / `0x88000000..0x880002FF` / `0xC0000000..0xFFFFFFFF` | VMEbus | Slave Buffer (`0x80000000`, BERR when absent), Polled VME & VIC068 (`0x88000000..0x880002FF` + shuffled `0x98/A8/B8_000080`), Direct VME Master Window (`0xC0000000..0xFFFFFFFF`; `vme_bus.c`: Univision, FrameThrower, `IVPV` `0xFE000000`, `IVFB` `0xF8000000`) |
 
 ### `IFEP promJ` Cold-Boot Sequence
 1. Two 64 KiB physical EPROM dumps (`115988` low ‖ `115989` high = 128 KiB `rom.dump`) form a single `IFEP promJ` sectioned container (30-byte `"IFEP prom"` header, checksummed LE 5-byte word sections `[b0..b3, (cdr<<6)|dtp]`, and footer `{entry_vma, 0xFFFFFFFF}`).

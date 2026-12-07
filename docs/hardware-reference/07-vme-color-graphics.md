@@ -3,7 +3,7 @@
 This volume documents the VMEbus color graphics subsystems supported by the **Symbolics XL1200 / XL1201** (Merlin-II) under Genera 8.3 and IFEP:
 
 1. A concise summary of the **Merlin-II VMEbus / VIC068** host bridge and the **Univision UDC-3400 (Intel 82786)** 8-bit color display controller (cross-referencing [Volume 4](./04-merlin-ii-core-and-vmebus.md) and [`docs/color-graphics-plan.md`](../color-graphics-plan.md)).
-2. A comprehensive hardware and protocol specification for the **Symbolics FrameThrower (Photon + AVP)** high-resolution 8-bit / 24-bit / 32-bit color graphics and video subsystem, derived directly from Genera 8.3 primary sources:
+2. A register-level hardware and protocol specification for the **Symbolics FrameThrower (Photon + AVP)** high-resolution 8-bit / 24-bit / 32-bit color graphics and video subsystem, derived directly from Genera 8.3 primary sources:
    - Compiled Genera 8.3 FrameThrower drivers (`genera-original/sys.sct/color/framethrower/*.ibin*`), disassembled and verified via [`tools/ivasm/`](../../tools/ivasm/) (`17/17` lossless round-trip disassembly verification including `ifep/i328-framethrower.sync.~1~`).
    - High-level Genera color screen driver (`genera-original/sys.sct/color/photon.lisp.~119~`).
    - Cold-boot / console FrameThrower driver (`genera-original/sys.sct/i-sys/console.lisp`, `framethrower-ccu-console`).

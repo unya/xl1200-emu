@@ -780,10 +780,11 @@ IvoryStatus vme_ivfb_load_state(MerlinBoard *board, const uint8_t *buf, size_t l
         return IVORY_ERR_BAD_FORMAT;
     }
 
-    /* Attach card if not already present */
+    /* Attach card if not already present; reject mismatched VME base on existing card */
+    uint32_t eff_base = (base_addr != 0U) ? base_addr : VME_IVFB_DEFAULT_BASE;
     IvfbCard *card = ivfb_find_card(board);
     if (card == NULL) {
-        IvoryStatus st = vme_ivfb_attach(board, base_addr, num_heads, NULL);
+        IvoryStatus st = vme_ivfb_attach(board, eff_base, num_heads, NULL);
         if (st != IVORY_OK) {
             return st;
         }
@@ -791,6 +792,8 @@ IvoryStatus vme_ivfb_load_state(MerlinBoard *board, const uint8_t *buf, size_t l
         if (card == NULL) {
             return IVORY_ERR_INVALID_ARG;
         }
+    } else if (card->base_addr != eff_base) {
+        return IVORY_ERR_INVALID_ARG;
     }
 
     card->num_heads   = num_heads;

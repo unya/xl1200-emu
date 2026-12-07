@@ -769,9 +769,10 @@ IvoryStatus vme_ivpv_load_state(MerlinBoard *board, const uint8_t *buf, size_t l
     }
 
     uint32_t base_addr = ivpv_get_le32(buf + 8U);
+    uint32_t eff_base  = (base_addr != 0U) ? base_addr : VME_IVPV_DEFAULT_BASE;
     IvpvCard *card = ivpv_find_card(board);
     if (card == NULL) {
-        IvoryStatus st = vme_ivpv_attach(board, base_addr, NULL);
+        IvoryStatus st = vme_ivpv_attach(board, eff_base, NULL);
         if (st != IVORY_OK) {
             return st;
         }
@@ -779,6 +780,8 @@ IvoryStatus vme_ivpv_load_state(MerlinBoard *board, const uint8_t *buf, size_t l
         if (card == NULL) {
             return IVORY_ERR_INVALID_ARG;
         }
+    } else if (card->base_addr != eff_base) {
+        return IVORY_ERR_INVALID_ARG;
     }
 
     size_t pos = 12U;

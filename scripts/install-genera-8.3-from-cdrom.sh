@@ -37,10 +37,7 @@ if [[ -d "${EMU_DIR}" ]]; then
 else
     DISK_PATH="${XL1200_DISK:-${REPO_ROOT}/disks/xl1200_clean_fep0.raw}"
 fi
-ROM_PATH="${XL1200_ROM:-$(pick_first_file \
-    "${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump" \
-    "${REPO_ROOT}/prom/custom-rom.dump" \
-    "${REPO_ROOT}/prom/build/custom-rom.dump")}"
+ROM_PATH="${XL1200_ROM:-${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump}"
 CDROM_PATH="${XL1200_CDROM:-${REPO_ROOT}/macivory/macivory_cdrom.iso}"
 
 SIZE_MB="512"
@@ -225,7 +222,8 @@ if [[ -e "${DISK_PATH}" && "${FORCE}" -ne 1 ]]; then
     exit 1
 fi
 if [[ ! -f "${ROM_PATH}" ]]; then
-    echo "error: IFEP Boot PROM not found: ${ROM_PATH}" >&2
+    echo "error: Symbolics IFEP 3.30 Device PROM not found: ${ROM_PATH}" >&2
+    echo "       Pass --rom <path/to/fep330/rom.dump> (required for automated Disk Restore menus; bundled prom/custom-rom.dump is for normal boot)." >&2
     exit 1
 fi
 if [[ ! -f "${CDROM_PATH}" ]]; then
@@ -242,7 +240,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 run_in_env() {
-    if [[ -n "${IN_NIX_SHELL:-}" ]]; then
+    if [[ -n "${IN_NIX_SHELL:-}" ]] || ! command -v nix >/dev/null 2>&1 || [[ ! -f "${REPO_ROOT}/flake.nix" ]]; then
         "$@"
     else
         nix develop "${REPO_ROOT}" --command "$@"
@@ -250,6 +248,10 @@ run_in_env() {
 }
 
 if (( REBUILD == 1 )) || [[ ! -x "${EMU_BIN}" || ! -x "${CONVERT_BIN}" ]]; then
+    if [[ ! -d "${EMU_DIR}" ]]; then
+        echo "error: emulator binaries not found (${EMU_BIN} / ${CONVERT_BIN}) and no source tree at ${EMU_DIR}" >&2
+        exit 1
+    fi
     echo "Building XL1200 emulator and converter..."
     run_in_env make -C "${EMU_DIR}" all
 fi
@@ -355,11 +357,7 @@ start_emu() {
     local log_file="$1"
     shift
     rm -f "${SOCK}"
-    if [[ -n "${IN_NIX_SHELL:-}" ]]; then
-        "${EMU_BIN}" "$@" >"${log_file}" 2>&1 &
-    else
-        nix develop "${REPO_ROOT}" --command "${EMU_BIN}" "$@" >"${log_file}" 2>&1 &
-    fi
+    "${EMU_BIN}" "$@" >"${log_file}" 2>&1 &
     EMU_PID="$!"
 
     for _ in $(seq 1 100); do
@@ -862,5 +860,5 @@ if (( KEEP_LOGS == 1 )); then
     echo "  Logs & shots   : ${OUT_DIR}"
 fi
 echo "  Next steps:"
-echo "    XL1200_DISK=\"${DISK_PATH}\" ./scripts/run-xl1200-clean.sh --persist --cdrom"
+echo "    \"${EMU_BIN}\" --rom \"${ROM_PATH}\" --disk-overlay \"${DISK_PATH}\" --autostart"
 echo "=============================================="

@@ -675,8 +675,61 @@ int main(void) {
         serial_host_destroy(&sh);
     }
 
-    /* 7. Verify genera-autoinstall.scm loads cleanly in GUI Action mode via *load-path* */
+    /* 7. Verify *load-path* resolves nested relative (load ...) from script's directory
+     *    (unrelated to CWD), restores *load-path* afterward, and loads genera-autoinstall.scm
+     *    cleanly in GUI Action mode. */
     {
+        char lp_root[384];
+        char lp_sub[448];
+        char lp_helper[512];
+        char lp_main[512];
+        snprintf(lp_root, sizeof(lp_root), "%s/xl1200_lp_test_%u", tmp_dir, (unsigned)emu_pid());
+        snprintf(lp_sub, sizeof(lp_sub), "%s/sub", lp_root);
+        snprintf(lp_helper, sizeof(lp_helper), "%s/helper.scm", lp_sub);
+        snprintf(lp_main, sizeof(lp_main), "%s/main.scm", lp_root);
+
+#if defined(_WIN32)
+        (void)CreateDirectoryA(lp_root, NULL);
+        (void)CreateDirectoryA(lp_sub, NULL);
+#else
+        (void)mkdir(lp_root, 0755);
+        (void)mkdir(lp_sub, 0755);
+#endif
+        FILE *hf = fopen(lp_helper, "wb");
+        ASSERT_TRUE(hf != NULL, "failed to create temp *load-path* helper.scm");
+        fprintf(hf, "(define *xl-lp-test-loaded* 42)\n");
+        fclose(hf);
+
+        FILE *mf = fopen(lp_main, "wb");
+        ASSERT_TRUE(mf != NULL, "failed to create temp *load-path* main.scm");
+        fprintf(mf, "(load \"sub/helper.scm\")\n");
+        fclose(mf);
+
+        ASSERT_TRUE(emu_script_eval_file(sc, lp_main, err, sizeof(err)), err);
+        ASSERT_TRUE(emu_script_eval_string(
+                        sc,
+                        "(and (defined? '*xl-lp-test-loaded*) (= *xl-lp-test-loaded* 42))",
+                        NULL, out, sizeof(out), err, sizeof(err)),
+                    err);
+        ASSERT_TRUE(strstr(out, "#t") != NULL, "*load-path* relative load did not execute helper.scm");
+
+        /* Confirm *load-path* was restored (does not accumulate lp_root) */
+        ASSERT_TRUE(emu_script_eval_string(sc, "(length *load-path*)",
+                                           NULL, out, sizeof(out), err, sizeof(err)),
+                    err);
+        ASSERT_TRUE(strcmp(out, "0") == 0, "*load-path* leaked entries after emu_script_eval_file");
+
+        (void)emu_unlink_file(lp_main);
+        (void)emu_unlink_file(lp_helper);
+#if defined(_WIN32)
+        (void)RemoveDirectoryA(lp_sub);
+        (void)RemoveDirectoryA(lp_root);
+#else
+        (void)rmdir(lp_sub);
+        (void)rmdir(lp_root);
+#endif
+        printf("PASS: *load-path* relative nested (load ...) & clean restore\n");
+
         static const char *const k_auto_cands[] = {
             "../scripts/genera-autoinstall.scm",
             "scripts/genera-autoinstall.scm"

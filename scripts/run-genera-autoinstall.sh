@@ -38,12 +38,11 @@ SIZE_MB=""
 LMFS_BLOCKS=""
 PAGING_BLOCKS=""
 RAM_MW=""
-ROM_PATH="$(pick_first_file \
-    "${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump" \
-    "${REPO_ROOT}/prom/custom-rom.dump" \
-    "${REPO_ROOT}/prom/build/custom-rom.dump")"
+ROM_PATH="${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump"
 CDROM_PATH="${REPO_ROOT}/macivory/macivory_cdrom.iso"
 PATCHES_DISK="/tmp/xl1200-netlab/patches-fep.raw"
+FETCH_PATCHES=0
+EMU_ONLY_PATCHES=0
 DECNET_ISO=""
 LAYERED_ISO=""
 STATICE_ISO=""
@@ -122,6 +121,8 @@ Disk & Media:
   --keep-3600-bin        Also restore 3600-only .BIN files alongside .IBIN
   --xlib-patches         Install optional XL1200-XLIB-PATCHES from patch tape
   --big-lmfs-patch       Install optional XL1200-BIG-LMFS-PATCH from patch tape
+  --fetch-patches        Allow build-xl1200-patch-tape.sh to clone external patches
+  --emu-only-patches     Build MIT-only XL1200-EMU patch tape (no external repos)
   --layered-world-name F Saved world after Phase 2B (default: ${LAYERED_WORLD_NAME})
   --out-dir <dir>        Directory for panel PPM checkpoints (default: ${OUT_DIR})
   --force                Overwrite existing --disk on restore/base/complete or --from-base
@@ -193,6 +194,8 @@ while [[ $# -gt 0 ]]; do
         --keep-3600-bin)      SKIP_3600_BIN=0; shift ;;
         --xlib-patches)       INSTALL_XLIB_PATCHES=1; shift ;;
         --big-lmfs-patch)     INSTALL_BIG_LMFS_PATCH=1; shift ;;
+        --fetch-patches)      FETCH_PATCHES=1; shift ;;
+        --emu-only-patches)   EMU_ONLY_PATCHES=1; shift ;;
         --out-dir)            need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
         --host)         need_arg "$@"; HOST_NAME="$2"; shift 2 ;;
         --site)         need_arg "$@"; SITE_NAME="$2"; shift 2 ;;
@@ -262,7 +265,8 @@ if [[ ! -x "${EMU_BIN}" ]]; then
     exit 1
 fi
 if [[ ! -f "${ROM_PATH}" ]]; then
-    echo "error: Boot PROM not found at ${ROM_PATH}" >&2
+    echo "error: Symbolics IFEP 3.30 Device PROM not found at ${ROM_PATH}" >&2
+    echo "       Pass --rom <path/to/fep330/rom.dump> (required for automated Disk Restore menus; bundled prom/custom-rom.dump is for normal boot)." >&2
     exit 1
 fi
 if [[ -n "${DECNET_ISO}" && ! -f "${DECNET_ISO}" ]]; then
@@ -294,7 +298,9 @@ if [[ -n "${FROM_BASE}" ]]; then
         exit 1
     fi
     echo "Cloning base disk ${FROM_BASE} -> ${DISK_PATH}..."
-    cp --reflink=auto "${FROM_BASE}" "${DISK_PATH}"
+    cp --reflink=auto "${FROM_BASE}" "${DISK_PATH}" 2>/dev/null \
+        || cp -c "${FROM_BASE}" "${DISK_PATH}" 2>/dev/null \
+        || cp "${FROM_BASE}" "${DISK_PATH}"
 fi
 
 # Auto-build XL1200 patch FEP disk if needed by the requested phase
@@ -302,9 +308,18 @@ case "${PHASE}" in
     all|base|lmfs-patches|complete)
         if [[ ! -f "${PATCHES_DISK}" ]]; then
             echo "Building XL1200 patch FEP disk -> ${PATCHES_DISK}..."
-            "${PATCH_BUILDER}" --no-fetch \
-                --out-dir "$(dirname "${PATCHES_DISK}")/patch-out" \
+            patch_args=(
+                --out-dir "$(dirname "${PATCHES_DISK}")/patch-out"
                 --create-fep-disk "${PATCHES_DISK}"
+            )
+            if (( EMU_ONLY_PATCHES == 1 )); then
+                patch_args+=(--emu-only)
+            elif (( FETCH_PATCHES == 1 )); then
+                patch_args+=(--fetch)
+            else
+                patch_args+=(--no-fetch)
+            fi
+            "${PATCH_BUILDER}" "${patch_args[@]}"
         fi
         ;;
 esac

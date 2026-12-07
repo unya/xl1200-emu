@@ -3440,8 +3440,29 @@ bool emu_script_eval_file(EmuScriptCtx *sc, const char *path,
     char prev_base[512];
     safe_copy(prev_base, sizeof(prev_base), sc->base_dir);
     extract_dirname(path, sc->base_dir, sizeof(sc->base_dir));
+
+    /* Temporarily push sc->base_dir onto *load-path* (deduplicated) for nested (load ...),
+     * restoring the prior list afterward unless the evaluated script mutated *load-path*. */
+    s7_pointer prev_lp = s7_load_path(sc->s7);
+    s7_pointer added_lp = s7_nil(sc->s7);
+    bool pushed_lp = false;
+    s7_int prev_lp_gc = -1;
+    s7_int added_lp_gc = -1;
     if (sc->base_dir[0] != '\0') {
-        s7_add_to_load_path(sc->s7, sc->base_dir);
+        bool already_in_lp = false;
+        for (s7_pointer p = prev_lp; s7_is_pair(p); p = s7_cdr(p)) {
+            s7_pointer item = s7_car(p);
+            if (s7_is_string(item) && strcmp(s7_string(item), sc->base_dir) == 0) {
+                already_in_lp = true;
+                break;
+            }
+        }
+        if (!already_in_lp) {
+            prev_lp_gc = s7_gc_protect(sc->s7, prev_lp);
+            added_lp = s7_add_to_load_path(sc->s7, sc->base_dir);
+            added_lp_gc = s7_gc_protect(sc->s7, added_lp);
+            pushed_lp = true;
+        }
     }
 
     sc->has_error = false;
@@ -3450,6 +3471,13 @@ bool emu_script_eval_file(EmuScriptCtx *sc, const char *path,
     s7_pointer fn = s7_name_to_value(sc->s7, "emu/%eval-protected-file");
     s7_pointer res = s7_call(sc->s7, fn, s7_list(sc->s7, 1, s7_make_string(sc->s7, path)));
 
+    if (pushed_lp) {
+        if (s7_load_path(sc->s7) == added_lp) {
+            s7_symbol_set_value(sc->s7, s7_make_symbol(sc->s7, "*load-path*"), prev_lp);
+        }
+        s7_gc_unprotect_at(sc->s7, added_lp_gc);
+        s7_gc_unprotect_at(sc->s7, prev_lp_gc);
+    }
     safe_copy(sc->base_dir, sizeof(sc->base_dir), prev_base);
 
     if (s7_is_string(res)) {

@@ -1482,6 +1482,32 @@ static void test_top_of_vme_coexistence_with_framethrower_ccu(void) {
     assert(!polled_read32_try(board, UINT32_C(0xFDE00000), &v));
     assert(!polled_read32_try(board, UINT32_C(0xFF000000), &v));
 
+    /* Verify IVPV & IVFB load_state reject mismatched base_addr without mutating live cards */
+    {
+        size_t pv_sz = vme_ivpv_save_state(board, NULL, 0U);
+        assert(pv_sz > 16U);
+        uint8_t *pv_buf = (uint8_t *)malloc(pv_sz);
+        assert(pv_buf != NULL);
+        assert(vme_ivpv_save_state(board, pv_buf, pv_sz) == pv_sz);
+        /* Patch base_addr (offset 8, LE) to legacy 0x10000000 */
+        pv_buf[8] = 0x00U; pv_buf[9] = 0x00U; pv_buf[10] = 0x00U; pv_buf[11] = 0x10U;
+        assert(vme_ivpv_load_state(board, pv_buf, pv_sz) == IVORY_ERR_INVALID_ARG);
+        IvpvStatusSnapshot pv_st;
+        assert(vme_ivpv_get_status(board, &pv_st) && pv_st.base_addr == VME_IVPV_DEFAULT_BASE);
+        free(pv_buf);
+
+        size_t fb_sz = vme_ivfb_save_state(board, NULL, 0U);
+        assert(fb_sz > 20U);
+        uint8_t *fb_buf = (uint8_t *)malloc(fb_sz);
+        assert(fb_buf != NULL);
+        assert(vme_ivfb_save_state(board, fb_buf, fb_sz) == fb_sz);
+        /* Patch base_addr (offset 8, LE) to legacy 0x14000000 */
+        fb_buf[8] = 0x00U; fb_buf[9] = 0x00U; fb_buf[10] = 0x00U; fb_buf[11] = 0x14U;
+        assert(vme_ivfb_load_state(board, fb_buf, fb_sz) == IVORY_ERR_INVALID_ARG);
+        assert(vme_ivfb_head_count(board) == 4U);
+        free(fb_buf);
+    }
+
     ivory_mem_destroy(mem);
     merlin_destroy(board);
     free(mem);

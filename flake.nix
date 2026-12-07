@@ -194,6 +194,7 @@
             pname = "ivory-xl1200-windows";
             version = "0.9.0";
             src = emuSrc;
+            dontPatchShebangs = true;
 
             nativeBuildInputs = [
               pkgs.pkg-config
@@ -303,7 +304,7 @@
               set -eu
               HERE="\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)"
               # Preserve hot-reloadable libivory_core.so beside the bundled binary
-              export IVORY_CORE_SO="''${IVORY_CORE_SO:-\$HERE/bin/libivory_core.so}"
+              export IVORY_CORE_SO="\''${IVORY_CORE_SO:-\$HERE/bin/libivory_core.so}"
               exec "\$HERE/lib/$ldname" --library-path "\$HERE/lib" "\$HERE/bin/ivory-xl1200" "\$@"
               EOF
               chmod +x "$stage/ivory-xl1200"

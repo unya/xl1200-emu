@@ -379,7 +379,7 @@ dist-win:
 	fi; \
 	is_sys_dll() { \
 		case "$$1" in \
-			kernel32.dll|user32.dll|ws2_32.dll|advapi32.dll|ucrtbase.dll|msvcrt.dll|gdi32.dll|shell32.dll|ole32.dll|oleaut32.dll|imm32.dll|winmm.dll|setupapi.dll|version.dll|iphlpapi.dll|cfgmgr32.dll|rpcrt4.dll|shlwapi.dll|comdlg32.dll|uxtheme.dll|dwmapi.dll|bcrypt.dll|crypt32.dll|secur32.dll|dnsapi.dll|ntdll.dll|libivory_core.dll|api-ms-win-*.dll|ext-ms-win-*.dll) return 0 ;; \
+			kernel32.dll|user32.dll|ws2_32.dll|advapi32.dll|ucrtbase.dll|msvcrt.dll|gdi32.dll|shell32.dll|ole32.dll|oleaut32.dll|imm32.dll|winmm.dll|setupapi.dll|version.dll|iphlpapi.dll|cfgmgr32.dll|rpcrt4.dll|shlwapi.dll|comdlg32.dll|comctl32.dll|uxtheme.dll|dwmapi.dll|bcrypt.dll|crypt32.dll|secur32.dll|dnsapi.dll|ntdll.dll|avrt.dll|d3d11.dll|dxgi.dll|opengl32.dll|hid.dll|powrprof.dll|shcore.dll|userenv.dll|msimg32.dll|winspool.drv|netapi32.dll|psapi.dll|ksuser.dll|dbghelp.dll|libivory_core.dll|api-ms-win-*.dll|ext-ms-win-*.dll) return 0 ;; \
 			*) return 1 ;; \
 		esac; \
 	}; \
@@ -399,11 +399,12 @@ dist-win:
 		IFS="$$OLD_IFS"; return 1; \
 	}; \
 	changed=1; \
+	missing=0; \
 	while [ "$$changed" -eq 1 ]; do \
 		changed=0; \
 		for bin in "$$DIST_DIR"/*.exe "$$DIST_DIR"/*.dll; do \
 			[ -f "$$bin" ] || continue; \
-			for dll in $$($$OBJDUMP_BIN -p "$$bin" | awk '/DLL Name:/ { print $$3 }'); do \
+			for dll in $$($$OBJDUMP_BIN -p "$$bin" | tr -d '\r' | awk '/DLL Name:/ { print $$3 }'); do \
 				low="$$(printf '%s' "$$dll" | tr '[:upper:]' '[:lower:]')"; \
 				if is_sys_dll "$$low"; then continue; fi; \
 				if [ -f "$$DIST_DIR/$$dll" ]; then continue; fi; \
@@ -413,11 +414,16 @@ dist-win:
 					chmod 0644 "$$DIST_DIR/$$dll"; \
 					changed=1; \
 				else \
-					echo "WARNING: unresolved Windows DLL import: $$dll (from $$bin)" >&2; \
+					echo "ERROR: unresolved Windows DLL import: $$dll (from $$bin)" >&2; \
+					missing=1; \
 				fi; \
 			done; \
 		done; \
 	done; \
+	if [ "$$missing" -ne 0 ]; then \
+		echo "ERROR: dist-win failed due to unresolved non-system Windows DLL imports" >&2; \
+		exit 1; \
+	fi; \
 	echo "Windows dist assembled in $$DIST_DIR:"; \
 	ls -la "$$DIST_DIR"
 

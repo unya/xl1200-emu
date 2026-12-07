@@ -55,6 +55,8 @@ extern void *vme_bus_find_card_ctx_internal(VmeBus *bus, VmeCardKind kind);
 #define FT_MODE0_FILL_MASK_BASE    UINT32_C(0x00100000)
 #define FT_MODE0_FILL_INVERSE_BASE UINT32_C(0x00180000)
 #define FT_MODE0_FILL_SIZE         UINT32_C(0x00080000)       /* 512 KW      */
+#define FT_DMM_COMPONENT_SHIFT     6U
+#define FT_DMM_COMPONENT_MASK      (UINT32_C(3) << 6)
 
 /* Snapshot format constants (v2 = 1-board or 4-board Photon configuration) */
 #define FT_SNAP_VERSION            UINT32_C(2)
@@ -215,16 +217,17 @@ static inline void ft_le64_write(uint8_t *p, uint64_t v) {
 }
 
 static inline void ft_notify_irq_change(FrameThrowerCard *card) {
-    if (card == NULL || card->board == NULL) {
+    if (card == NULL || card->board == NULL || card->board->vme == NULL) {
         return;
     }
     vme_bus_refresh_irqs(card->board);
-    if (card->board->vme != NULL) {
-        uint32_t vme_bits = vme_bus_pending_merlin_irqs(card->board->vme);
-        card->board->irq_active_cached =
-            (card->board->irq_active_cached & ~UINT32_C(0x0C)) |
-            (vme_bits & UINT32_C(0x0C));
+    uint32_t vme_bits = vme_bus_pending_merlin_irqs(card->board->vme);
+    if ((card->board->vme_int_req_vec & UINT32_C(0x80000000)) != 0U) {
+        vme_bits |= UINT32_C(0x08);
     }
+    card->board->irq_active_cached =
+        (card->board->irq_active_cached & ~UINT32_C(0x0C)) |
+        (vme_bits & card->board->irq_ctrl.raw & UINT32_C(0x0C));
 }
 
 /*
@@ -954,9 +957,11 @@ static void ft_hle_bitblt_char(FrameThrowerCard *card, uint32_t fp,
     if (height > 1024U) {
         height = 1024U;
     }
-    uint8_t alu4  = (uint8_t)(alu_word & 0xFU);
-    bool    pix32 = ft_hle_is_32bit(card, alu_word, false);
-    uint32_t base = (four_board && ft_is_multiboard(card)) ? (s_loc << 2) : s_loc;
+    uint8_t  alu4  = (uint8_t)(alu_word & 0xFU);
+    bool     pix32 = ft_hle_is_32bit(card, alu_word, false);
+    uint64_t lim   = (pix32 && !ft_is_multiboard(card)) ? (uint64_t)FT_VRAM_PIXELS_1B_FOLDED
+                                                        : (uint64_t)FT_VRAM_PIXELS;
+    uint32_t base  = (four_board && ft_is_multiboard(card)) ? (s_loc << 2) : s_loc;
 
     for (uint32_t row = 0U; row < height; row++) {
         uint32_t bits = ft_hle_read_font_word(card, base, 1U, 0U, row, four_board);
@@ -966,7 +971,10 @@ static void ft_hle_bitblt_char(FrameThrowerCard *card, uint32_t fp,
         uint64_t d_row = (uint64_t)d_loc + (uint64_t)row * (uint64_t)span;
         for (uint32_t col = 0U; bits != 0U; col++, bits >>= 1) {
             if ((bits & 1U) != 0U) {
-                ft_hle_write_pix(card, (uint32_t)(d_row + col), color, alu4, mask, pix32, additive);
+                uint64_t dst_p = d_row + (uint64_t)col;
+                if (dst_p < lim) {
+                    ft_hle_write_pix(card, (uint32_t)dst_p, color, alu4, mask, pix32, additive);
+                }
             }
         }
     }
@@ -1003,27 +1011,36 @@ static void ft_hle_bitblt_stipple(FrameThrowerCard *card, uint32_t fp, bool addi
     if (h > 4096U) {
         h = 4096U;
     }
-    uint8_t alu4  = (uint8_t)(alu_word & 0xFU);
-    bool    pix32 = ft_hle_is_32bit(card, alu_word, false);
-    bool    tile  = (s_w > 0U && s_h > 0U);
+    uint8_t  alu4  = (uint8_t)(alu_word & 0xFU);
+    bool     pix32 = ft_hle_is_32bit(card, alu_word, false);
+    uint64_t lim   = (pix32 && !ft_is_multiboard(card)) ? (uint64_t)FT_VRAM_PIXELS_1B_FOLDED
+                                                        : (uint64_t)FT_VRAM_PIXELS;
+    bool     tile  = (s_w > 0U && s_h > 0U);
 
     for (uint32_t row = 0U; row < h; row++) {
         uint32_t sr = tile ? ((row + s_phase_y) % s_h) : row;
         uint64_t s_row = (uint64_t)s_loc + (uint64_t)sr * (uint64_t)s_span;
         uint64_t d_row = (uint64_t)d_loc + (uint64_t)row * (uint64_t)d_span;
         for (uint32_t col = 0U; col < w; col++) {
+            uint64_t dst_p = d_row + (uint64_t)col;
+            if (dst_p >= lim) {
+                continue;
+            }
             uint32_t sc = tile ? ((col + s_phase_x) % s_w) : col;
-            uint32_t bit = ft_hle_read_plane_bit(card, (uint32_t)(s_row + sc));
+            uint64_t src_p = s_row + (uint64_t)sc;
+            uint32_t bit = (src_p < (uint64_t)FT_VRAM_PIXELS)
+                               ? ft_hle_read_plane_bit(card, (uint32_t)src_p)
+                               : 0U;
             if (stipple_mode == 13U) {
                 uint32_t c = (bit != 0U) ? color_a : color_b;
-                ft_hle_write_pix(card, (uint32_t)(d_row + col), c, alu4, mask, pix32, additive);
+                ft_hle_write_pix(card, (uint32_t)dst_p, c, alu4, mask, pix32, additive);
             } else if (stipple_mode == 15U) {
                 if (bit == 0U) {
-                    ft_hle_write_pix(card, (uint32_t)(d_row + col), color_a, alu4, mask, pix32, additive);
+                    ft_hle_write_pix(card, (uint32_t)dst_p, color_a, alu4, mask, pix32, additive);
                 }
             } else {
                 if (bit != 0U) {
-                    ft_hle_write_pix(card, (uint32_t)(d_row + col), color_a, alu4, mask, pix32, additive);
+                    ft_hle_write_pix(card, (uint32_t)dst_p, color_a, alu4, mask, pix32, additive);
                 }
             }
         }
@@ -1078,6 +1095,8 @@ static void ft_hle_draw_string(FrameThrowerCard *card, uint32_t fp,
 
     uint8_t alu4  = (uint8_t)(alu_word & 0xFU);
     bool    pix32 = ft_hle_is_32bit(card, alu_word, false);
+    int64_t lim   = (pix32 && !ft_is_multiboard(card)) ? (int64_t)FT_VRAM_PIXELS_1B_FOLDED
+                                                       : (int64_t)FT_VRAM_PIXELS;
     int32_t cur_x = 0;
 
     for (uint32_t i = 0U; i < n_chars; i++) {
@@ -1108,7 +1127,7 @@ static void ft_hle_draw_string(FrameThrowerCard *card, uint32_t fp,
             for (uint32_t col = 0U; bits != 0U; col++, bits >>= 1) {
                 if ((bits & 1U) != 0U) {
                     int64_t dst_p = row_dst + (int64_t)col;
-                    if (dst_p >= 0) {
+                    if (dst_p >= 0 && dst_p < lim) {
                         ft_hle_write_pix(card, (uint32_t)dst_p, color, alu4, mask, pix32, additive);
                     }
                 }
@@ -1565,7 +1584,9 @@ static uint32_t ft_vram_mode_read(const FrameThrowerCard *card, uint32_t mode_re
             uint32_t off = (seg_w & UINT32_C(0x1FFFFF)) * 4U;
             return ft_le32_read(&card->vram[off]);
         }
-        uint32_t comp = (seg_w >> 22) & 3U;
+        uint32_t comp = (addr_mode == FT_ADDR_MODE_8BIT_COMP)
+                            ? ((mode_reg & FT_DMM_COMPONENT_MASK) >> FT_DMM_COMPONENT_SHIFT)
+                            : ((seg_w >> 22) & 3U);
         uint32_t widx = seg_w & UINT32_C(0x3FFFFF);
         uint32_t base = widx * 4U;
         uint32_t res  = 0U;
@@ -1597,7 +1618,9 @@ static uint32_t ft_vram_mode_read(const FrameThrowerCard *card, uint32_t mode_re
             uint32_t off = (seg_w & UINT32_C(0x1FFFFF)) * 4U;
             return ft_le32_read(&card->vram[off]);
         }
-        uint32_t half = (seg_w >> 23) & 1U;
+        uint32_t half = (addr_mode == FT_ADDR_MODE_16BIT_COMP)
+                            ? ((((mode_reg & FT_DMM_COMPONENT_MASK) >> FT_DMM_COMPONENT_SHIFT) >> 1) & 1U)
+                            : ((seg_w >> 23) & 1U);
         uint32_t widx = seg_w & UINT32_C(0x7FFFFF);
         uint32_t base = widx * 2U;
         uint32_t res  = 0U;
@@ -1662,7 +1685,10 @@ static void ft_vram_mode_write(FrameThrowerCard *card, uint32_t mode_reg,
 
     case FT_ADDR_MODE_8BIT:
     case FT_ADDR_MODE_8BIT_COMP: {
-        uint32_t comp  = mb ? ((seg_w >> 22) & 3U) : 0U;
+        uint32_t comp  = mb ? ((addr_mode == FT_ADDR_MODE_8BIT_COMP)
+                                   ? ((mode_reg & FT_DMM_COMPONENT_MASK) >> FT_DMM_COMPONENT_SHIFT)
+                                   : ((seg_w >> 22) & 3U))
+                            : 0U;
         uint32_t widx  = mb ? (seg_w & UINT32_C(0x3FFFFF)) : (seg_w & UINT32_C(0x1FFFFF));
         uint32_t base  = widx * 4U;
         uint32_t cmask = (pmask >> (comp * 8U)) & 0xFFU;
@@ -1709,7 +1735,9 @@ static void ft_vram_mode_write(FrameThrowerCard *card, uint32_t mode_reg,
             ft_le32_write(&card->vram[off], out);
             break;
         }
-        uint32_t half  = (seg_w >> 23) & 1U;
+        uint32_t half  = (addr_mode == FT_ADDR_MODE_16BIT_COMP)
+                             ? ((((mode_reg & FT_DMM_COMPONENT_MASK) >> FT_DMM_COMPONENT_SHIFT) >> 1) & 1U)
+                             : ((seg_w >> 23) & 1U);
         uint32_t widx  = seg_w & UINT32_C(0x7FFFFF);
         uint32_t base  = widx * 2U;
         uint32_t hmask = (pmask >> (half * 16U)) & 0xFFFFU;
@@ -2937,32 +2965,56 @@ const VmeDeviceOps *vme_framethrower_get_ops(void) {
 }
 
 static bool ft_alloc_card_storage(FrameThrowerCard *card, uint32_t num_photons) {
+    if (card == NULL || num_photons == 0U || num_photons > FT_NUM_PHOTONS) {
+        return false;
+    }
+
+    uint32_t *new_spad[FT_NUM_PHOTONS]   = { NULL, NULL, NULL, NULL };
+    uint32_t *new_ucode0[FT_NUM_PHOTONS] = { NULL, NULL, NULL, NULL };
+    uint32_t *new_ucode1[FT_NUM_PHOTONS] = { NULL, NULL, NULL, NULL };
+    size_t    new_vram_bytes = (size_t)num_photons * (size_t)FT_VRAM_BYTES_PER_BOARD;
+    uint8_t  *new_vram       = NULL;
+    bool      ok             = true;
+
+    for (uint32_t b = 0U; b < num_photons; b++) {
+        new_spad[b]   = (uint32_t *)calloc(FT_SPAD_WORDS, sizeof(uint32_t));
+        new_ucode0[b] = (uint32_t *)calloc(FT_UCODE_WORDS, sizeof(uint32_t));
+        new_ucode1[b] = (uint32_t *)calloc(FT_UCODE_WORDS, sizeof(uint32_t));
+        if (new_spad[b] == NULL || new_ucode0[b] == NULL || new_ucode1[b] == NULL) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok) {
+        new_vram = (uint8_t *)calloc(1U, new_vram_bytes);
+        if (new_vram == NULL) {
+            ok = false;
+        }
+    }
+
+    if (!ok) {
+        for (uint32_t b = 0U; b < FT_NUM_PHOTONS; b++) {
+            free(new_spad[b]);
+            free(new_ucode0[b]);
+            free(new_ucode1[b]);
+        }
+        free(new_vram);
+        return false;
+    }
+
     for (uint32_t b = 0U; b < FT_NUM_PHOTONS; b++) {
         free(card->boards[b].scratchpad);
         free(card->boards[b].ucode_bank0);
         free(card->boards[b].ucode_bank1);
-        card->boards[b].scratchpad  = NULL;
-        card->boards[b].ucode_bank0 = NULL;
-        card->boards[b].ucode_bank1 = NULL;
+        card->boards[b].scratchpad  = new_spad[b];
+        card->boards[b].ucode_bank0 = new_ucode0[b];
+        card->boards[b].ucode_bank1 = new_ucode1[b];
     }
     free(card->vram);
-    card->vram = NULL;
-
+    card->vram        = new_vram;
     card->num_photons = num_photons;
-    card->vram_bytes  = (size_t)num_photons * (size_t)FT_VRAM_BYTES_PER_BOARD;
-
-    for (uint32_t b = 0U; b < num_photons; b++) {
-        card->boards[b].scratchpad  = (uint32_t *)calloc(FT_SPAD_WORDS, sizeof(uint32_t));
-        card->boards[b].ucode_bank0 = (uint32_t *)calloc(FT_UCODE_WORDS, sizeof(uint32_t));
-        card->boards[b].ucode_bank1 = (uint32_t *)calloc(FT_UCODE_WORDS, sizeof(uint32_t));
-        if (card->boards[b].scratchpad == NULL ||
-            card->boards[b].ucode_bank0 == NULL ||
-            card->boards[b].ucode_bank1 == NULL) {
-            return false;
-        }
-    }
-    card->vram = (uint8_t *)calloc(1U, card->vram_bytes);
-    return (card->vram != NULL);
+    card->vram_bytes  = new_vram_bytes;
+    return true;
 }
 
 IvoryStatus vme_framethrower_attach(MerlinBoard *board, uint32_t vme_base,
@@ -3428,9 +3480,14 @@ IvoryStatus vme_framethrower_deserialize(MerlinBoard *board,
         if (card == NULL) {
             return IVORY_ERR_IO;
         }
-    } else if (card->num_photons != n_b) {
-        if (!ft_alloc_card_storage(card, n_b)) {
-            return IVORY_ERR_OOM;
+    } else {
+        if (card->base_addr != base_addr) {
+            return IVORY_ERR_INVALID_ARG;
+        }
+        if (card->num_photons != n_b) {
+            if (!ft_alloc_card_storage(card, n_b)) {
+                return IVORY_ERR_OOM;
+            }
         }
     }
 
@@ -3472,7 +3529,10 @@ IvoryStatus vme_framethrower_deserialize(MerlinBoard *board,
         pb->refresh_period     = ft_take_u32(&p);
         pb->refresh_count      = ft_take_u32(&p);
         pb->asq_comm           = ft_take_u32(&p);
-        pb->main_control       = ft_take_u32(&p);
+        uint32_t mc_raw        = ft_take_u32(&p);
+        uint32_t ro_bits       = FT_MC_INTERBOARD_FIFO_FULL_N |
+                                 ((n_b > 1U) ? FT_MC_BABY_BACKPLANE : 0U);
+        pb->main_control       = (mc_raw & ~FT_MC_BABY_BACKPLANE) | ro_bits;
         pb->framegrabber_ctrl  = ft_take_u32(&p);
         pb->interboard_ctrl    = ft_take_u32(&p);
         pb->ramdac_addr        = ft_take_u32(&p) & 0x3FFU;

@@ -129,16 +129,22 @@ fi
 
 need_nix
 mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
+if [[ "${SITE_DIR}" != /* ]]; then
+    SITE_DIR="$(pwd)/${SITE_DIR}"
+fi
 
 build_linux() {
-    echo "==> Building local Linux binaries via Nix devShell..."
+    local host_arch
+    host_arch="$(uname -m)"
+    echo "==> Building local Linux ${host_arch} binaries via Nix devShell..."
     local make_targets="all"
     if [[ "${RUN_TESTS}" -eq 1 ]]; then
         make_targets="all test"
     fi
     (cd "${REPO_ROOT}" && nix develop --command make -C emu -j"$(nproc)" ${make_targets})
 
-    local stage="${OUT_DIR}/linux-x86_64"
+    local stage="${OUT_DIR}/linux-${host_arch}"
     mkdir -p "${stage}"
     cp -f "${REPO_ROOT}/emu/build/ivory-xl1200" "${stage}/"
     cp -f "${REPO_ROOT}/emu/build/libivory_core.so" "${stage}/"
@@ -163,11 +169,15 @@ build_windows() {
     trap 'rm -rf "${tmp_stage}"' RETURN
     mkdir -p "${tmp_stage}/ivory-xl1200-windows-x86_64"
     cp -r "${REPO_ROOT}/emu/build-win/dist/"* "${tmp_stage}/ivory-xl1200-windows-x86_64/"
+    local pkg_ver
+    pkg_ver="$(sed -n 's/^[[:space:]]*version = "\([^"]*\)";.*/\1/p' "${REPO_ROOT}/flake.nix" | head -n 1 || true)"
+    : "${pkg_ver:=0.9.0}"
     sh "${REPO_ROOT}/scripts/stage-release-extras.sh" \
         --stage "${tmp_stage}/ivory-xl1200-windows-x86_64" \
         --prom-dir "${REPO_ROOT}/prom/build" \
         --platform windows \
         --arch x86_64 \
+        --version "${pkg_ver}" \
         --repo-root "${REPO_ROOT}"
 
     (cd "${tmp_stage}" && nix develop "${REPO_ROOT}" --command zip -rq "${zip_path}" ivory-xl1200-windows-x86_64)

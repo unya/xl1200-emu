@@ -57,6 +57,7 @@ mkdir -p \
 for f in custom-rom.dump 115988-custom.bin 115989-custom.bin custom-diag.flod; do
     if [ -f "$PROM_DIR/$f" ]; then
         cp -f "$PROM_DIR/$f" "$STAGE_DIR/prom/$f"
+        chmod u+w "$STAGE_DIR/prom/$f"
     fi
 done
 if [ ! -f "$STAGE_DIR/prom/custom-rom.dump" ]; then
@@ -79,6 +80,7 @@ do
         exit 1
     fi
     cp -f "$REPO_ROOT/scripts/$f" "$STAGE_DIR/scripts/$f"
+    chmod u+w "$STAGE_DIR/scripts/$f"
 done
 chmod +x \
     "$STAGE_DIR/scripts/run-genera-autoinstall.sh" \
@@ -91,6 +93,7 @@ chmod +x \
 # 3. MIT-licensed XL1200-EMU guest Lisp sources (used by build-xl1200-patch-tape.sh)
 if [ -d "$REPO_ROOT/lisp/xl1200-emu" ]; then
     cp -f "$REPO_ROOT/lisp/xl1200-emu/"* "$STAGE_DIR/lisp/xl1200-emu/"
+    chmod u+w "$STAGE_DIR/lisp/xl1200-emu/"*
 fi
 
 # 4. Live debug skill (agent-agnostic SKILL.md)
@@ -100,11 +103,13 @@ if [ ! -f "$REPO_ROOT/.agents/skills/xl1200-live-debug/SKILL.md" ]; then
 fi
 cp -f "$REPO_ROOT/.agents/skills/xl1200-live-debug/SKILL.md" \
     "$STAGE_DIR/skills/xl1200-live-debug/SKILL.md"
+chmod u+w "$STAGE_DIR/skills/xl1200-live-debug/SKILL.md"
 
 # 5. Licenses
 for f in LICENSE THIRD_PARTY_NOTICES.md; do
     if [ -f "$REPO_ROOT/$f" ]; then
         cp -f "$REPO_ROOT/$f" "$STAGE_DIR/$f"
+        chmod u+w "$STAGE_DIR/$f"
     fi
 done
 

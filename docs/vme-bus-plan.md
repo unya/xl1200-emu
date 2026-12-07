@@ -25,10 +25,10 @@ flowchart LR
         MEM["mem.c<br/>PMA 0xC0000000..0xFFFFFFFF<br/>(Direct VME Window)"]
         MERLIN["merlin.c<br/>PMA 0x80000000 (Slave BERR)<br/>0x88000000..0x880002FF &amp; 0x98/A8/B8_000080"]
         VME["vme_bus.c<br/>VmeBus Registry (up to 8 cards)<br/>Shuffle Engine, BERR, IRQ1..7, IACK"]
-        C_PV["vme_ivpv.c<br/>IVPV (0x1000_0000)"]
+        C_PV["vme_ivpv.c<br/>IVPV (0xFE00_0000)"]
         C_UNI["vme_univision.c<br/>UDC-3400 (0x9000_0000)"]
         C_FT["vme_framethrower.c<br/>FrameThrower (0x2000_0000 / 0x0000_0000)"]
-        C_FB["vme_ivfb.c<br/>Linear Color (0x1400_0000)"]
+        C_FB["vme_ivfb.c<br/>Linear Color (0xF800_0000)"]
     end
 
     MEM -->|"Direct A32/A24 + Shuffle"| VME
@@ -143,8 +143,8 @@ typedef struct VmeDeviceOps {
 
 | VME A32 Base | Size | Card | Default IRQ / Vector | Reference Plan |
 | :--- | :--- | :--- | :--- | :--- |
-| `0x1000_0000` | `1 KiB` (`0x0000_0400`) | `IVPV` (Idle / Mouse / RPC / Clipboard / Time) | IRQ 4 / `0x60` | [`docs/genera-pv.md`](genera-pv.md) |
-| `0x1400_0000` | `32 MiB + 64 KiB` (`0x0201_0000`) | `IVFB` (Decoupled Linear Color Card, Heads 1–4) | — | [`docs/genera-pv.md`](genera-pv.md) |
+| `0xFE00_0000` | `1 KiB` (`0x0000_0400`) | `IVPV` (Idle / Mouse / RPC / Clipboard / Time; direct PMA `0xCF80_0000`, Window 3) | IRQ 4 / `0x60` | [`docs/genera-pv.md`](genera-pv.md) |
+| `0xF800_0000` | `32 MiB + 64 KiB` (`0x0201_0000`) | `IVFB` (Decoupled Linear Color Card, Heads 1–4; direct PMA `0xCE00_0000..0xCE80_3FFF`, Window 3) | — | [`docs/genera-pv.md`](genera-pv.md) |
 | `0x9000_0000` | `16 MiB` (`0x0100_0000`) | Univision UDC-3400 | IRQ 4 / configurable (default `0x90`) | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
 | `0x2000_0000` (dual-head) or `0x0000_0000` (`--color-primary` CCU) | `512 MiB` (`0x2000_0000`, 8 × 64 MiB mode segments) | Symbolics FrameThrower (Photon + AVP) | IRQ 4 / `0x91` | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
 

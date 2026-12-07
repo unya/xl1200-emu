@@ -22,7 +22,7 @@ Interactive GUI sessions (`ivory-xl1200`) and `--puppet` sessions run with **two
 Separate synchronous entry paths (`--steps N` without GUI, `--puppet` without `--headless` vs continuous) share `debug_ctl_run_budget` and `emu_script_tick`.
 
 ### Powered-Off Startup vs `--autostart`
-By design ([main.c](../../emu/src/main.c#L3648-L3665)), interactive GUI launches start **powered off** (`dbg.powered_off = true`, `dbg.paused = true`): the SDL3 window, top menu bar, and **Machine Setup** (automatically opened when firmware/config is missing or incomplete) appear first, and firmware loads only when the user clicks **Power On** (or triggers `power-on` over debug IPC).
+By design ([main.c](../../emu/src/main.c#L3809-L3826)), interactive GUI launches start **powered off** (`dbg.powered_off = true`, `dbg.paused = true`): the SDL3 window, top menu bar, and **Machine Setup** (automatically opened when firmware/config is missing or incomplete) appear first, and firmware loads only when the user clicks **Power On** (or triggers `power-on` over debug IPC).
 
 Automatic immediate boot happens when any of these are true:
 - `--autostart` on the CLI, or `:autostart #t` inside `(define-machine ...)`
@@ -34,7 +34,7 @@ Automatic immediate boot happens when any of these are true:
 | :--- | :--- |
 | **Firmware & Config** | `--config <file.scm>`, `--script <file.scm>` (repeatable), `--eval <expr>` (repeatable), `--rom <path>` (combined `rom.dump` or low chip `115988`), `--rom-hi <path>` (high chip `115989`), `--kernel <file>`, `--nvram <file>`, `--rtc-y2k-shift`, `--load <file.snap>`, `--autostart` |
 | **Memory & Clock** | `--ram-mw <1..776>` (default `8`; `>8` MW populates `Mem0..2` expansion banks), `--clock <realtime\|deterministic>`, `--idle-yield` / `--no-idle-yield`, `--mlock-state`, `--core-so <path>` |
-| **VMEbus, Color & Paravirtual** | `--color <none\|univision[:<hex>]\|framethrower[:<hex>]>`, `--color-primary` (FrameThrower CCU at base `0`, B&W hidden by default), `--color-headless`, `--vme-univision`, `--univision-size <WxH>`, `--vme-ivpv`, `--vme-ivfb[:1..4]`, `--ivfb-heads <1..4>`, `--pv-host-dir <dir>` (alias `--host-fs-root`), `--pv-rpc-socket <spec>` (alias `--pv-rpc-listen`) |
+| **VMEbus, Color & Paravirtual** | `--color <none\|univision[:<hex>]\|framethrower[:<hex>][:1b\|:4b]>`, `--framethrower-boards <auto\|1\|4>`, `--color-primary` (FrameThrower CCU at base `0`, auto 1-board, B&W hidden by default), `--color-headless`, `--vme-univision`, `--univision-size <WxH>`, `--vme-ivpv`, `--vme-ivfb[:1..4]`, `--ivfb-heads <1..4>`, `--pv-host-dir <dir>` (alias `--host-fs-root`), `--pv-rpc-socket <spec>` (alias `--pv-rpc-listen`) |
 | **SCSI Storage (IDs 0–6)** | `--disk <path>` (RO), `--disk-rw <path>`, `--disk-overlay <path>`, `--overlay-file <path>`, `--cdrom <iso>`, `--scsi-disk <id>:<path>[:ro\|:rw\|:overlay[=<ovl>]]`, `--scsi-cdrom <id>:<path>`, `--scsi-tape <id>:<path>[:ro\|:rw]` |
 | **Ethernet & Serial** | `--eth-user`, `--eth-net <cidr>`, `--eth-hostfwd <tcp\|udp:[haddr]:<hport>-[gaddr]:<gport>>`, `--eth-tap <if>`, `--eth-veth <if>` / `--eth-packet <if>`, `--eth-mac <xx:xx:xx:xx:xx:xx>` (alias `--mac`), `--serial-a <none\|script\|tcp-listen:...\|tcp:...\|pipe:...\|file:...>`, `--serial-b <spec>` |
 | **Display, Audio & Capture** | `--headless`, `--overscan <trim\|full>`, `--no-status-bar`, `--keymap <name>` / `--list-keymaps`, `--mouse-mode <capture\|relative>`, `--no-audio`, `--audio-volume <0..100>` (default `60`), `--record-y4m <path>`, `--record-fps <1..60>` (default `15`), `--dump-pbm <path>`, `--dump-panel-ppm <path>` |
@@ -102,7 +102,7 @@ The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SD
 ### 6 Floating Workbench Windows
 1. **`Machine Setup`** — Three tabs (`Open .scm...`, `Save`, `Save As...`, `Save & Power On`):
    - `[Identity & NVRAM]`: Machine name, Merlin Main/IO serials, IO part number, Main/IO revisions, `Sony Monitor` toggle, Symbolics MAC (`08:00:05:..`) with `Gen Symbolics MAC` button, NVRAM file picker (`Browse...`), `Historical RTC` year override, and `Save NVRAM Now`.
-   - `[Firmware & Memory]`: `Boot PROM low` (`115988` or combined `rom.dump`), `Boot PROM high` (`115989`), `IFEP Kernel`, RAM preset buttons (`8` / `12` / `16` / `20` / `32` / `64` / `128` / `256 MW` + live multi-bank split display), `Realtime Microsecond Clock`, `CPU Idle-Yield Power Saving`, `Overscan Trim (1084x812)`, `Host Key Repeat (Typematic)`, VMEbus Expansion Cards (`Univision UDC-3400`, `FrameThrower`, `Color Primary Console (CCU)`, `IVPV`, `IVFB` + `IVFB Heads` cycle, `PV HOST: Root Dir`, `PV RPC Sidecar`), and `Console Audio` (`Mute`, `25%`/`60%`/`100%`, `Test Beep`).
+   - `[Firmware & Memory]`: `Boot PROM low` (`115988` or combined `rom.dump`), `Boot PROM high` (`115989`), `IFEP Kernel`, RAM preset buttons (`8` / `12` / `16` / `20` / `32` / `64` / `128` / `256 MW` + live multi-bank split display), `Realtime Microsecond Clock`, `CPU Idle-Yield Power Saving`, `Overscan Trim (1084x812)`, `Host Key Repeat (Typematic)`, VMEbus Expansion Cards (`Univision UDC-3400`, `FrameThrower`, `FT: Auto (4B/1B)` / `FT: 4 Boards` / `FT: 1 Board` toggle, `Color Primary Console (CCU)`, `IVPV`, `IVFB` + `IVFB Heads` cycle, `PV HOST: Root Dir`, `PV RPC Sidecar`), and `Console Audio` (`Mute`, `25%`/`60%`/`100%`, `Test Beep`).
    - `[Disks & SCSI]`: Targets 0–6 (FEP Units 7–13) SCSI image assignments (`Empty` / `Disk` / `CD-ROM` / `Tape`, `RW` / `RO` / `Ovl` mode, path textbox + native `Browse...` + `Clear`, optional `.ovl` overlay file path, `Apply Disk Changes Live`, and 2-click `Commit Ovl` / `Reset Ovl` for active overlays).
 2. **`Disk & Image Tools`** — Active attached SCSI summary with shortcut to `Machine Setup -> Disks & SCSI`, 2-click overlay commit/reset for active overlays, and the embedded FEPFS & Disk Image Toolkit (create initialized XL1200 FEPFS disk, create blank disk/tape, inspect image metadata including APM/HFS hidden volume inventories, and **Convert MacIvory...**, which automatically discovers and saves all MacIvory FEPFS volumes inside raw, Apple Partition Map, or Classic HFS images as `<base>_<vol><ext>`).
 3. **`Network & Serial`** — Network backend mode (`None`, `User NAT (slirp)`, `Linux TAP`), CIDR, host port-forwarding rules, and Serial A/B (`none`, `script`, `tcp-listen:<[a]:port>`, `tcp:<[a]:port>`, `pipe:<name_or_path>`, `file:<path>`) for the Signetics SCN68562 DUSCC Ch.A & Ch.B attach/apply controls.
@@ -157,6 +157,7 @@ Machine configurations (see [emu/xl1200.scm.example](../../emu/xl1200.scm.exampl
   :idle-yield   #t
   :autostart    #f
   :color        :framethrower     ; :none | :univision | :framethrower | '(:board #xBASE)
+  :framethrower-boards :auto      ; :auto (4B secondary / 1B CCU) | 1 | 4
   :color-primary #f
   :color-headless #f
   :univision-size '(1280 1024)
@@ -180,7 +181,7 @@ Machine configurations (see [emu/xl1200.scm.example](../../emu/xl1200.scm.exampl
   :ckpt         '(:interval 0 :max 64 :ttl 0))
 ```
 
-Supported `:rom` forms: a single string (`"rom.dump"` or `"115988-e.bin"` with automatic `115989` sibling probing), a 2-element list `'("115988-e.bin" "115989-e.bin")`, or `#f`. `:ram-mw` accepts `1..776`. Optional `:eco #x...`, `:vme-univision`, `:vme-framethrower`, `:kernel`, `:snapshot`, and `:autostart #t` are also supported and persisted when configured.
+Supported `:rom` forms: a single string (`"rom.dump"` or `"115988-e.bin"` with automatic `115989` sibling probing), a 2-element list `'("115988-e.bin" "115989-e.bin")`, or `#f`. `:ram-mw` accepts `1..776`. Optional `:eco #x...`, `:vme-univision`, `:vme-framethrower`, `:framethrower-boards` (`:auto` | `1` | `4`), `:kernel`, `:snapshot`, and `:autostart #t` are also supported and persisted when configured. In unpack-and-run release bundles, `xl1200.scm` is auto-discovered next to the bundle root (`<exe_dir>/../xl1200.scm`), `emu_script_eval_file()` adds the config's `base_dir` to s7 `*load-path*`, and `scripts/genera-autoinstall.scm` is prepackaged into the GUI **Actions** menu via `*xl-gui-action-mode*`.
 
 ### Surgical Byte-Span `Save Config`
 When saving from the GUI (`Machine -> Save Config` / `Machine Setup -> Save Config`), `emu_script_save_machine_config` locates the exact top-level `(define-machine ...)` S-expression span in the original `.scm` file (`find_top_level_define_machine_span`), rewrites only that span atomically via `.tmp` + `emu_atomic_replace`, and preserves all surrounding comments, `(define-action ...)`, `(emu/on-boot ...)`, and custom Scheme helpers verbatim.
@@ -193,7 +194,7 @@ User-defined macros in `.scm` files register GUI menu items + hotkeys in the `Ac
   (emu/cmd "ckpt take quick"))
 ```
 
-Non-blocking automation uses pure Scheme first-class continuations (`call/cc`) in the `g_s7_prelude` ([emu_script.c](../../emu/src/emu_script.c#L2790)):
+Non-blocking automation uses pure Scheme first-class continuations (`call/cc`) in the `g_s7_prelude` ([emu_script.c](../../emu/src/emu_script.c#L2897)):
 - `(emu/spawn label thunk)` and `emu/yield-until` suspend tasks in `*emu-tasks*` and compute the earliest target instruction count (`*emu-script-step-ceiling*`) via `emu/%recompute-ceiling!`.
 - In continuous GUI/runtime execution, `emu_thread` runs uninterrupted up to that ceiling (`rt.script_step_ceiling`), then `main` ticks ready tasks via `emu_script_tick()`, resuming each continuation cleanly without blocking SDL events or UI frames.
 - In `--steps` / synchronous runs (`*emu-yield-esc*` is `#f`), `emu/yield-until` falls back to `emu/%run-sync-until!` using `emu/%sync-step!`.

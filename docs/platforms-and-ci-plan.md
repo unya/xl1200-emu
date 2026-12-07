@@ -1,12 +1,12 @@
 # Broader CPU/OS Portability, Acceleration Tiers & Release CI Plan
 
-> **Status: `[PARTIAL]` (Tier 2, Priority #2)** — **Completed baseline**: Linux x86-64 + self-contained Linux bundle (`nix build .#default .#linux-bundle`), Windows MinGW-w64 cross-builds on `nixos-26.11` (`pkgsCross.mingw-msvcrt-x86_64`, `nix build .#windows`) + Wine 11 (`21/21` unit suites), and macOS Clang build fixes (`emu/Makefile` Clang LTO / `_DARWIN_C_SOURCE` / `ISA_MODE=portable` on Darwin x86-64). **Remaining planned work**: generic x86-64 fast assembly tier (`x64_asm`), ARM64 (`aarch64`) Linux CI & optional NEON/ASM loop, automated GitHub Actions release CI workflows, and full macOS `.dylib` hot-reload packaging. Builds on [`docs/cpu-acceleration-plan.md`](cpu-acceleration-plan.md) and [`docs/emulator/core-and-acceleration.md`](emulator/core-and-acceleration.md); see [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
+> **Status: `[PARTIAL]` (Tier 2, Priority #2)** — **Completed baseline**: Linux x86-64 + self-contained Linux bundle (`nix build .#default .#linux-bundle`), Windows MinGW-w64 cross-builds on `nixos-26.11` (`pkgsCross.mingw-msvcrt-x86_64`, `nix build .#windows`) + Wine 11 (`22/22` unit suites including `test_diff_lockstep`), GitHub Actions **macOS CI** (`.github/workflows/macos-ci.yml`: Apple Silicon `arm64` + Intel `x86_64`, Clang, Mach-O `otool -L`/`nm -gU` hygiene checks, `SO_NOSIGPIPE` guard), and tag-triggered multi-platform **Release CI** (`.github/workflows/release.yml` + `.#boot-prom` + `scripts/stage-release-extras.sh` + `scripts/bundle-macos-dylibs.sh` producing unpack-and-run Linux `.tar.gz`/`.run`, Windows `.zip`, and macOS `arm64`/`x86_64` `.tar.gz` bundles). **Remaining planned work**: generic x86-64 fast assembly tier (`x64_asm`), ARM64 (`aarch64`) Linux CI & optional NEON/ASM loop, and Mach-O x86-64 assembly on Intel macOS. Builds on [`docs/cpu-acceleration-plan.md`](cpu-acceleration-plan.md) and [`docs/emulator/core-and-acceleration.md`](emulator/core-and-acceleration.md); see [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
 **Priority Ordering Inside This Plan:**
-1. **Primary (Phase 1)**: Generic x86-64 fast assembly tier (for non-AVX-512 Intel/AMD CPUs) + automated Linux & Windows Release CI.
+1. **Primary (Phase 1)**: Generic x86-64 fast assembly tier (for non-AVX-512 Intel/AMD CPUs) + automated Linux, Windows & macOS Release CI (`Release CI` **`[DONE]`**).
 2. **Second Tier (Phase 2)**: ARM64 (`aarch64` Linux) native builds, CI, and optional NEON/ARM64 assembly fast loop.
-3. **Lowest Priority (Phase 3)**: macOS portability ideas & requirements (documented for future reference; Intel `x86_64-darwin` / 2019 MBP and Apple Silicon).
+3. **Completed CI / Remaining Mach-O ASM (Phase 3)**: macOS Apple Silicon (`arm64`) & Intel (`x86_64`) CI + self-contained `.tar.gz` bundling (**`[DONE]`**); optional Intel `x86_64-darwin` Mach-O ASM and `.app` wrapper remain future enhancements.
 
 ---
 
@@ -45,15 +45,17 @@ flowchart LR
 - **Expected Result**: **~120–140+ MIPS (~2× speedup over Tier 0)** on Intel Core 12th–14th gen, AMD Zen 1–3, and Intel macOS machines with ~30 lines of macro gating in `cpu_zen4_loop.S` (renamed/aliased cleanly or compiled twice with `-DIVORY_ASM_GENERIC_X64` into `cpu_x64_loop.o`), zero ABI changes, and zero new `.data`/`.bss`.
 - **Runtime Override**: Extend `IVORY_ACCEL=auto|portable|x64_asm|avx512_c|avx512` for deterministic lockstep A/B testing on any x86-64 host.
 
-### 2.2 Automated Linux & Windows Release CI
-Build a reproducible CI pipeline (GitHub Actions / Nix flakes) running on every PR and tagged release:
+### 2.2 Automated Multi-Platform CI & Release Pipeline (`[DONE]`)
+Implemented in [`.github/workflows/release.yml`](../.github/workflows/release.yml) (tag-triggered `v[0-9]+.*` + manual `workflow_dispatch`), [`.github/workflows/macos-ci.yml`](../.github/workflows/macos-ci.yml) (push/PR on `emu/**`), [`flake.nix`](../flake.nix) (`.#boot-prom`, `.#default`, `.#windows`, `.#linux-bundle`, `.#site`), [`scripts/stage-release-extras.sh`](../scripts/stage-release-extras.sh), and [`scripts/bundle-macos-dylibs.sh`](../scripts/bundle-macos-dylibs.sh):
 
 | Job | Runner / Environment | Steps & Artifacts |
 | :--- | :--- | :--- |
-| **`linux-x86_64`** | Nix (`nix develop` / `nix build .#default .#linux-bundle`) | `make -C emu clean all test` (21/21 suites, ROM-optional exit `77` = SKIP); ELF hygiene (`readelf -WS` 0 `.data`/`.bss`, `nm -D` sole export `ivory_core_get_api`, `GNU_STACK RW`, `SDL_DECOUPLED=OK`); package self-contained `ivory-xl1200-linux-x86_64.tar.gz` + `.run` (zero FUSE). |
-| **`windows-x86_64`** | Nix `.#mingw` (`nix build .#windows`, `nixos-26.11` / `pkgsCross.mingw-msvcrt-x86_64`) | `make -C emu TARGET_OS=windows -j all dist-win test-win` under Wine 11 (21/21 `.exe` suites); verify PE exports (`objdump -p libivory_core.dll`) and zero stray DLL dependencies; package `ivory-xl1200-windows-x86_64.zip` from `build-win/dist/`. |
-| **`portable-c11`** | Nix (`ISA_MODE=portable`) | `make -C emu clean all test ISA_MODE=portable` confirming pure C11 baseline builds with zero x86 intrinsics/assembly. |
-| **Lockstep Gate** | `test_cpu_core` + `test_snapshot_reload` | Verify bit-exact parity across `IVORY_ACCEL=portable`, `x64_asm`, `avx512_c`, and `avx512` (when host supports AVX-512). |
+| **`boot-prom`** | `ubuntu-24.04` + SBCL (`nix build .#boot-prom`) | `make -C prom prom overlay check-diag` verifying `custom-rom.dump`, split `115988`/`115989`, `custom-diag.flod`, and `emu/tests/fixtures/diag-prom.dump` parity. |
+| **`linux-bundle`** | `ubuntu-24.04` + Nix (`nix develop` / `nix build .#linux-bundle`) | `make -C emu all test` (22/22 suites, incl. `test_diff_lockstep`; ROM-optional exit `77` = SKIP); ELF hygiene (`readelf -WS` 0 `.data`/`.bss`, `nm -D` sole export `ivory_core_get_api`, `GNU_STACK RW`, `SDL_DECOUPLED=OK`); smoke-tests unpacked bundle from `/tmp`; publishes `ivory-xl1200-<ver>-linux-amd64.tar.gz` + `.run` (zero FUSE). |
+| **`windows`** | `windows-latest` MSYS2 `MINGW64` (and local Nix `.#mingw` / `nix build .#windows` + Wine 11) | `make -C emu TARGET_OS=windows all dist-win test` (22/22 `.exe` suites); stages unpack-and-run bundle via `scripts/stage-release-extras.sh`; publishes `ivory-xl1200-<ver>-windows-x86_64.zip`. |
+| **`macos`** | `macos-15` (`arm64`) & `macos-15-intel` (`x86_64`) + Homebrew (`SDL3`, `libslirp`) | `make -C emu CC=clang all tests-build test` (22/22 suites); Mach-O hygiene (`otool -L` zero SDL3/slirp/glib in `libivory_core.so`, `nm -gU` sole export `_ivory_core_get_api`); bundles dylibs via `scripts/bundle-macos-dylibs.sh` (`@rpath`/`@executable_path/lib`, zero `/opt/homebrew`/`/usr/local` refs, ad-hoc `codesign`); smoke-tests from `/tmp`; publishes `ivory-xl1200-<ver>-macos-{arm64,x86_64}.tar.gz`. |
+| **`publish-release`** | `ubuntu-24.04` (on `refs/tags/v*`) | Collects all platform archives, generates `SHA256SUMS.txt`, and publishes the GitHub Release. |
+| **Differential Lockstep Gate** | `test_diff_lockstep` + `test_cpu_core` + `test_snapshot_reload` | Runs the clean-room Diagnostic PROM (`emu/tests/fixtures/diag-prom.dump`) in parallel across C single-step, `PORTABLE64`, `AVX512_C`, and ASM tiers with COW-rewind single-step bisection. |
 
 ---
 
@@ -71,20 +73,22 @@ ARM64 (`aarch64`) is an important second-tier target (ARM64 Linux servers, SBCs,
 
 ---
 
-## 4. Phase 3 (Lowest Priority): macOS Portability Ideas & Requirements
+## 4. Phase 3: macOS Support, CI & Self-Contained Packaging (`[PARTIAL]` — CI & Bundles `[DONE]`)
 
-Documented for future reference (noting available test hardware is an Intel `x86_64` 2019 MacBook Pro; no Apple Silicon hardware is currently on hand):
+Apple Silicon (`arm64`) and Intel (`x86_64`) macOS builds, CI, and self-contained release archives are now implemented and verified in GitHub Actions:
 
-- **Shared-Library Hot Reload (`.dylib`)**:
-  - Update `emu/Makefile` for `Darwin`: emit `libivory_core.dylib` (`-dynamiclib -install_name @rpath/libivory_core.dylib`), use `-Wl,-exported_symbol,_ivory_core_get_api` for strict symbol visibility, and verify with `otool -L` / `nm -gU` instead of `ldd` / `readelf`.
-  - `emu/src/core_loader.c`: default library filename `libivory_core.dylib` on `__APPLE__`.
-- **Host Portability Audit**:
-  - `emu_os.h` / `emu_io.h` / `emu_ipc.h`: `clock_gettime(CLOCK_MONOTONIC)` and POSIX `pread`/`pwrite`/`AF_UNIX` work natively on macOS `>= 10.12`; guard Linux-only `madvise(MADV_DONTNEED)` semantics (`MADV_FREE` vs `mmap` re-map) and ensure `eth_tap_linux.c` compiles cleanly to stubs (already `#ifdef __linux__`).
-  - **x86-64 Mach-O Assembly**: On Intel `x86_64-darwin`, C symbols carry a leading underscore (`_ivory_cpu_run_zen4_asm`) and ELF `.type`/`.size`/`.note.GNU-stack` directives are unsupported — extend `emu/src/asm_abi.h` with `#ifdef __APPLE__` symbol prefix and Mach-O section macros so Tier 1B (`x64_asm`) runs natively on Intel Macs!
-- **SDL3 & Packaging**:
-  - SDL3 Cocoa backend (`SDL_ShowOpenFileDialog` / `SDL_ShowSaveFileDialog` map to `NSOpenPanel`/`NSSavePanel` natively, **strictly on the Main Thread** — already satisfied by `ui_workbench.c`!).
+- **Shared-Library Hot Reload (`libivory_core.so`, `[DONE]`)**:
+  - `emu/Makefile` builds a Mach-O shared library named **`libivory_core.so`** on Darwin (keeping `core_loader.c` uniform across Linux and macOS without renaming to `.dylib`), enforcing sole export `_ivory_core_get_api` and verifying via `otool -L` (zero SDL3/libslirp/glib linkage) and `nm -gU` in [`.github/workflows/macos-ci.yml`](../.github/workflows/macos-ci.yml) and [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+- **Host Portability & CI (`[DONE]`)**:
+  - `emu_os.h` / `emu_io.h` / `emu_ipc.h`: native `clock_gettime(CLOCK_MONOTONIC)`, POSIX `pread`/`pwrite`/`AF_UNIX`, `SO_NOSIGPIPE` guard in `emu/src/emu_ipc.c` for Darwin sockets, and `#ifdef __linux__` stubs in `eth_tap_linux.c`.
+  - GitHub Actions runs on both `macos-15` (`arm64`) and `macos-15-intel` (`x86_64`) with Homebrew `sdl3` + `libslirp`, running all 22 unit test suites under `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`.
+- **Self-Contained Release Archives (`[DONE]`)**:
+  - [`scripts/bundle-macos-dylibs.sh`](../scripts/bundle-macos-dylibs.sh) copies all non-system dylibs (`SDL3`, `libslirp`, `glib`, etc.) into `lib/`, rewrites install names to `@rpath/<name>` with `@executable_path/lib` / `@loader_path` RPATHs, verifies zero `/opt/homebrew` or `/usr/local` references remain via `otool -L`, and ad-hoc signs every Mach-O binary (`codesign --force --sign -`).
+  - [`scripts/stage-release-extras.sh`](../scripts/stage-release-extras.sh) packages the clean-room Boot PROM, ready-to-run `xl1200.scm` (with `genera-autoinstall.scm` in the GUI Actions menu), scripts, `lisp/xl1200-emu/`, and `skills/xl1200-live-debug/SKILL.md` into `ivory-xl1200-<ver>-macos-{arm64,x86_64}.tar.gz`.
   - Keymap note: macOS Command (`⌘`) / Option (`⌥`) ergonomics already have a dedicated `mac-ext` (`[MAC]`) profile in [`emu/src/keymap.c`](../emu/src/keymap.c).
-  - Packaging: `flake.nix` Darwin target or Homebrew formula + `.app` bundle wrapping `ivory-xl1200` + `libivory_core.dylib` + `SDL3.framework`.
+- **Remaining Optional macOS Enhancements**:
+  - **x86-64 Mach-O Assembly**: On Intel `x86_64-darwin`, C symbols carry a leading underscore (`_ivory_cpu_run_zen4_asm`) and ELF `.type`/`.size`/`.note.GNU-stack` directives are unsupported — extend `emu/src/asm_abi.h` with `#ifdef __APPLE__` symbol prefix and Mach-O section macros so Tier 1B (`x64_asm`) runs natively on Intel Macs.
+  - **Optional `.app` Bundle / Notarization**: Wrap the existing self-contained archive in a signed macOS `.app` bundle or Homebrew tap if desired.
 
 ---
 
@@ -92,9 +96,9 @@ Documented for future reference (noting available test hardware is an Intel `x86
 
 | Phase | Verification Gate |
 | :--- | :--- |
-| **Phase 1: Generic x86-64 ASM + CI** | `IVORY_ACCEL=x64_asm` passes 10M-step + 45M-step bit-exact lockstep vs `portable` on Linux & Wine; `readelf -WS` (`0` `.data`/`.bss`) & `GNU_STACK RW`; GitHub Actions / Nix CI produces verified Linux `.tar.gz` and Windows `.zip` bundles cleanly. |
-| **Phase 2: ARM64 (`aarch64`)** | All 21 unit test suites pass on `aarch64-linux` (verifying acquire/release atomics on weak memory ordering); if Stage 2b lands, `arm64_asm` passes 10M-step lockstep vs `portable`. |
-| **Phase 3: macOS (Future)** | `make -C emu all test` passes on `x86_64-darwin` with `libivory_core.dylib` hot-reload (`test_snapshot_reload`), `SDL_VIDEODRIVER=dummy` (`test_ui_workbench`), and zero `libSDL3` linkage in `otool -L build/libivory_core.dylib`. |
+| **Phase 1: Generic x86-64 ASM + CI** | Release CI (`[DONE]`): Linux `.tar.gz`/`.run`, Windows `.zip`, and macOS `arm64`/`x86_64` `.tar.gz` bundles built and smoke-tested on every tag. Remaining `x64_asm`: passes `test_diff_lockstep` + 10M/45M-step bit-exact lockstep vs `portable` on Linux & Wine with `readelf -WS` (`0` `.data`/`.bss`) & `GNU_STACK RW`. |
+| **Phase 2: ARM64 (`aarch64`)** | All 22 unit test suites pass on `aarch64-linux` (verifying acquire/release atomics on weak memory ordering); if Stage 2b lands, `arm64_asm` passes `test_diff_lockstep` + 10M-step lockstep vs `portable`. |
+| **Phase 3: macOS** | CI & bundling (`[DONE]`): `make -C emu CC=clang all test` (22/22 suites) passes on both `arm64` (`macos-15`) and `x86_64` (`macos-15-intel`) with `libivory_core.so` hot-reload (`test_snapshot_reload`), `SDL_VIDEODRIVER=dummy` (`test_ui_workbench`), sole export `_ivory_core_get_api`, zero `libSDL3` linkage in `otool -L`, and self-contained `lib/` dylib bundling. |
 
 ---
 
@@ -103,6 +107,6 @@ Documented for future reference (noting available test hardware is an Intel `x86
 | File | Action | Purpose |
 | :--- | :---: | :--- |
 | `emu/src/cpu_zen4_loop.S`, `emu/src/asm_abi.h`, `emu/src/cpu_zen4_avx512.c` | Edit | Macro-gate BMI2 for generic `x64_asm` tier, extend `IVORY_ACCEL` runtime selection |
-| `emu/Makefile`, `flake.nix` | Edit | Build `x64_asm` object, `aarch64` runtime detection, optional Darwin `.dylib` rules |
-| `.github/workflows/ci.yml` *(or Nix CI script)* | New | Automated Linux + Windows MinGW/Wine CI & release archive packaging |
+| `emu/Makefile`, `flake.nix` | Edit | Build `x64_asm` object, `aarch64` runtime detection; `.#boot-prom` & multi-arch `linux-bundle` already landed |
+| `.github/workflows/macos-ci.yml`, `.github/workflows/release.yml`, `scripts/stage-release-extras.sh`, `scripts/bundle-macos-dylibs.sh` | Done | Automated macOS `arm64`/`x86_64` CI and tag-triggered Linux/Windows/macOS release archive packaging |
 | `emu/src/cpu_arm64_loop.S`, `emu/src/cpu_arm64_neon.c` *(Phase 2b)* | New | Second-tier ARM64 threaded loop & NEON 256-word page decoder |

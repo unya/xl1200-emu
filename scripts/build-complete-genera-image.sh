@@ -52,10 +52,7 @@ PAGING_BLOCKS="160000"
 # (max 65,535 -> 16 MW physical RAM); higher RAM wraps PPN 65536 -> 0 during disk-save.
 RAM_MW="16"
 
-ROM_PATH="$(pick_first_file \
-    "${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump" \
-    "${REPO_ROOT}/prom/custom-rom.dump" \
-    "${REPO_ROOT}/prom/build/custom-rom.dump")"
+ROM_PATH="${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump"
 CDROM_995854="$(pick_first_file \
     "${REPO_ROOT}/macivory/macivory_cdrom.iso" \
     "${REPO_ROOT}/macivory/Symbolics/995854/995854.cue")"
@@ -294,7 +291,7 @@ check_media() {
     fi
 }
 
-check_media "IFEP Boot PROM (fep330)" "--rom" "${ROM_PATH}"
+check_media "Symbolics IFEP 3.30 Device PROM (required for Disk Restore menus; not prom/custom-rom.dump)" "--rom" "${ROM_PATH}"
 check_media "Genera 8.3 Distribution CD-ROM (P.N. 995854)" "--cdrom" "${CDROM_995854}"
 
 if need_prod "concordia" || need_prod "dna" || need_prod "decnet" || need_prod "joshua" || need_prod "kee"; then
@@ -439,7 +436,8 @@ echo "========================================================================"
 echo " COMPLETE GENERA 8.3 IMAGE BUILD SUCCEEDED (${ELAPSED}s)"
 echo "========================================================================"
 echo "  Disk image : ${DISK_PATH}"
-echo "  Host size  : $(ls -lh "${DISK_PATH}" | awk '{print $5}') ($(stat -c '%s' "${DISK_PATH}") bytes)"
+DISK_BYTES="$(stat -c '%s' "${DISK_PATH}" 2>/dev/null || stat -f '%z' "${DISK_PATH}" 2>/dev/null || wc -c < "${DISK_PATH}" | tr -d ' ')"
+echo "  Host size  : $(ls -lh "${DISK_PATH}" | awk '{print $5}') (${DISK_BYTES} bytes)"
 echo ""
 echo "--- Verified Genera 8.3 Systems (from standalone cold-boot check) ---"
 if grep -q 'XL_SYS:' "${LOG_FILE}"; then

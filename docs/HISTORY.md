@@ -8,7 +8,7 @@ This repository did not start as a working C11 emulator. It went through four di
 
 Work on this project started around 2018 as slow, intermittent research. The author collected publicly scanned Symbolics manuals, read through the *I-Machine Architecture Specification* and the *Ivory Processor Technical Summary*, studied Genera internals, and kept scattered notes on 40-bit tagged words, the Page Hash Table (PHT), and the Merlin-II I/O map.
 
-At the time there was neither the spare time nor the focus to sit down and implement a complete emulator by hand. Emulating a Symbolics XL1200 from raw Boot PROM dumps means building a 40-bit tagged CPU, a custom GC-aware MMU, a Weitek floating-point accelerator, a WD33C93A SCSI controller, an Intel 82586 Ethernet chip, a Signetics SCN68562 dual UART with an Intel 8237A DMAC, a Mostek MK48T02 NVRAM/TOD clock, and a 1152×896 monochrome framebuffer before the machine prints a single `FEP>` prompt. For seven years the project stayed in the reading and specification stage.
+At the time there was neither the spare time nor the focus to sit down and implement a complete emulator by hand. Emulating a Symbolics XL1200 from raw Boot PROM dumps means building a 40-bit tagged CPU, a custom GC-aware MMU, a Weitek floating-point accelerator, a WD33C93A SCSI controller, an Intel 82586 Ethernet chip, a Signetics SCN68562 dual UART with an Intel 8237A DMAC, a Mostek MK48T02 NVRAM/TOD clock, and a 1152×880 monochrome framebuffer before the machine prints a single `FEP>` prompt. For seven years the project stayed in the reading and specification stage.
 
 ---
 
@@ -77,7 +77,7 @@ Looking back across the worklogs, almost every clean outcome traced back to two 
 
 | Stage | What Changed | Concrete Milestone |
 | :--- | :--- | :--- |
-| **Scaffold & Waves 1–3** | One `ivory_hw.h` header → `mem.c`, `cpu.c`, `isa_ops.c`, `merlin.c`, `console_hw.c`, `sdl_console.c` | Unmodified `IFEP promJ` (`115988`+`115989` / `rom.dump`) hits `LED 4` and paints the Device PROM screen into `1152×896` VRAM |
+| **Scaffold & Waves 1–3** | One `ivory_hw.h` header → `mem.c`, `cpu.c`, `isa_ops.c`, `merlin.c`, `console_hw.c`, `sdl_console.c` | Unmodified `IFEP promJ` (`115988`+`115989` / `rom.dump`) hits `LED 4` and paints the Device PROM screen into `1152×880` VRAM |
 | **Waves 4–6** | DP8466 ESDI probe fix, 8237A RX DMA + SCN68562 SLB input, WD33C93A two-stage disconnect, sparse `.ovl` overlays & `ivory-fep-convert` | Interactive CD-ROM boot to `FEP Command:` and non-destructive FEPFS disk writes |
 | **Waves 7–9** | 28 px hardware chassis LED strip, live `AF_UNIX` `xl1200-ctl.sh`, COW checkpoints, `.snap` saves, stateless `libivory_core.so`, Intel 82586 Ethernet (`libslirp` + TAP/veth) | Live introspection and hot-reload mid-boot without touching guest VRAM |
 | **Waves 9–11** | Weitek W3x64 FPA, 88-key Symbolics keymaps, Rev 4 error microstates (`0x0047` / `0x04C9`), WD33C93A Phase `0x45` 64 KiB reconnect | Unmodified Genera 8.3 installs from CD-ROM onto FEPFS/LMFS and runs Dynamic Windows, Zmacs, Document Examiner, and Peek |

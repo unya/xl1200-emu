@@ -262,6 +262,8 @@ static bool diff_compare_machines(const DiffMachine *ref, const DiffMachine *can
 
     DIFF_CHK(ca->halted == cb->halted,
              "halted ref=%d cand=%d", (int)ca->halted, (int)cb->halted);
+    DIFF_CHK(ref->chunk_status == cand->chunk_status,
+             "chunk_status ref=%d cand=%d", (int)ref->chunk_status, (int)cand->chunk_status);
     DIFF_CHK(ca->instr_count == cb->instr_count,
              "instr_count ref=%" PRIu64 " cand=%" PRIu64, ca->instr_count, cb->instr_count);
     DIFF_CHK(ca->cycle_count == cb->cycle_count,
@@ -278,6 +280,20 @@ static bool diff_compare_machines(const DiffMachine *ref, const DiffMachine *can
              "LP ref=0x%010" PRIX64 " cand=0x%010" PRIX64, ca->lp.raw, cb->lp.raw);
     DIFF_CHK(ca->cr.raw == cb->cr.raw,
              "CR ref=0x%08X cand=0x%08X", ca->cr.raw, cb->cr.raw);
+    DIFF_CHK(ca->alu_ctrl.raw == cb->alu_ctrl.raw,
+             "alu_ctrl ref=0x%08X cand=0x%08X", ca->alu_ctrl.raw, cb->alu_ctrl.raw);
+    DIFF_CHK(ca->extension_reg == cb->extension_reg,
+             "extension_reg ref=0x%08X cand=0x%08X", ca->extension_reg, cb->extension_reg);
+    DIFF_CHK(ca->zone_oldspace == cb->zone_oldspace,
+             "zone_oldspace ref=0x%08X cand=0x%08X", ca->zone_oldspace, cb->zone_oldspace);
+    DIFF_CHK(ca->ephemeral_oldspace == cb->ephemeral_oldspace,
+             "ephemeral_oldspace ref=0x%08X cand=0x%08X",
+             ca->ephemeral_oldspace, cb->ephemeral_oldspace);
+    DIFF_CHK(ca->fp_coprocessor_present == cb->fp_coprocessor_present,
+             "fp_coprocessor_present ref=%u cand=%u",
+             ca->fp_coprocessor_present, cb->fp_coprocessor_present);
+    DIFF_CHK(ca->address_mask == cb->address_mask,
+             "address_mask ref=0x%08X cand=0x%08X", ca->address_mask, cb->address_mask);
     DIFF_CHK(ca->continuation.raw == cb->continuation.raw,
              "continuation ref=0x%010" PRIX64 " cand=0x%010" PRIX64,
              ca->continuation.raw, cb->continuation.raw);
@@ -303,7 +319,16 @@ static bool diff_compare_machines(const DiffMachine *ref, const DiffMachine *can
                  i, ca->bar[i].raw, cb->bar[i].raw);
     }
 
-    /* Compare active stack cache window [sc_lower .. sp] */
+    /* Compare architectural scratchpad registers (#o1001..#o1077; slot 0 is cached TOS) */
+    for (uint32_t i = 1U; i < 64U; i++) {
+        uint64_t sa = ca->scratchpad[i].raw & IVORY_WORD_MASK;
+        uint64_t sb = cb->scratchpad[i].raw & IVORY_WORD_MASK;
+        DIFF_CHK(sa == sb,
+                 "scratchpad[%u (0o%04o)] ref=0x%010" PRIX64 " cand=0x%010" PRIX64,
+                 i, 01000U + i, sa, sb);
+    }
+
+    /* Compare active stack cache window [sc_lower .. sp] (or full 128-word cache if SP outside) */
     uint32_t sc_lo = ca->stack_cache_lower_bound;
     uint32_t sp_vma = (uint32_t)ca->sp.q.pointer;
     if (sp_vma >= sc_lo && (sp_vma - sc_lo) < IVORY_EMU_STACK_CACHE_SIZE) {
@@ -314,6 +339,14 @@ static bool diff_compare_machines(const DiffMachine *ref, const DiffMachine *can
             DIFF_CHK(wa == wb,
                      "stack_cache[vma=0x%08X idx=%u] ref=0x%010" PRIX64 " cand=0x%010" PRIX64,
                      v, idx, wa, wb);
+        }
+    } else {
+        for (uint32_t idx = 0U; idx < IVORY_EMU_STACK_CACHE_SIZE; idx++) {
+            uint64_t wa = ca->stack_cache[idx].raw & IVORY_WORD_MASK;
+            uint64_t wb = cb->stack_cache[idx].raw & IVORY_WORD_MASK;
+            DIFF_CHK(wa == wb,
+                     "stack_cache[idx=%u] ref=0x%010" PRIX64 " cand=0x%010" PRIX64,
+                     idx, wa, wb);
         }
     }
 
@@ -327,9 +360,25 @@ static bool diff_compare_machines(const DiffMachine *ref, const DiffMachine *can
              "Merlin irq_ctrl ref=0x%08X cand=0x%08X",
              ref->board->irq_ctrl.raw, cand->board->irq_ctrl.raw);
 
-    /* Compare all dirty Bank-0 RAM pages (O(dirty) via dirty_bitmap union!) */
+    /* Compare Boot Communication Area and Merlin IO SRAM */
     const IvoryMem *ma = ref->mem;
     const IvoryMem *mb = cand->mem;
+    for (size_t i = 0U; i < sizeof(ma->boot_comm) / sizeof(ma->boot_comm[0]); i++) {
+        uint64_t ba = ma->boot_comm[i].raw & IVORY_WORD_MASK;
+        uint64_t bb = mb->boot_comm[i].raw & IVORY_WORD_MASK;
+        DIFF_CHK(ba == bb,
+                 "boot_comm[%zu] ref=0x%010" PRIX64 " cand=0x%010" PRIX64, i, ba, bb);
+    }
+    if (ma->io_sram && mb->io_sram) {
+        for (uint32_t i = 0U; i < MERLIN_IO_SRAM_WORDS; i++) {
+            uint64_t ia = ma->io_sram[i].raw & IVORY_WORD_MASK;
+            uint64_t ib = mb->io_sram[i].raw & IVORY_WORD_MASK;
+            DIFF_CHK(ia == ib,
+                     "io_sram[0x%04X] ref=0x%010" PRIX64 " cand=0x%010" PRIX64, i, ia, ib);
+        }
+    }
+
+    /* Compare all dirty Bank-0 RAM pages (O(dirty) via dirty_bitmap union!) */
     if (ma->ram_dirty_bitmap && mb->ram_dirty_bitmap) {
         uint32_t bm_words = ma->ram_dirty_words;
         for (uint32_t w = 0U; w < bm_words; w++) {
@@ -393,74 +442,118 @@ static bool diff_compare_machines(const DiffMachine *ref, const DiffMachine *can
  * COW-Rewind Single-Step Divergence Bisector + 40-Bit Ivory Disassembly      *
  * ========================================================================== */
 
+static void bisect_restore_pair(DiffMachine *ref, DiffMachine *cand,
+                                uint32_t ref_ckpt_id, uint32_t cand_ckpt_id) {
+    assert(ivory_ckpt_restore(&ref->ckpts, ref_ckpt_id, ref->cpu, ref->mem,
+                              ref->board, ref->loader.api) == IVORY_OK);
+    assert(ivory_ckpt_restore(&cand->ckpts, cand_ckpt_id, cand->cpu, cand->mem,
+                              cand->board, cand->loader.api) == IVORY_OK);
+    /* Ensure per-instance accel tiers remain pinned after checkpoint restore */
+    ref->mem->dcache->accel_tier  = engine_accel_tier(ref->engine);
+    cand->mem->dcache->accel_tier = engine_accel_tier(cand->engine);
+    ref->chunk_status             = IVORY_OK;
+    cand->chunk_status            = IVORY_OK;
+}
+
+static bool bisect_run_prefix(DiffMachine *ref, DiffMachine *cand,
+                              uint32_t ref_ckpt_id, uint32_t cand_ckpt_id,
+                              uint64_t prefix_steps, uint64_t start_instr,
+                              uint64_t inject_fault_step,
+                              char *reason_buf, size_t reason_cap) {
+    bisect_restore_pair(ref, cand, ref_ckpt_id, cand_ckpt_id);
+    if (prefix_steps > 0U) {
+        ref->chunk_status  = diff_machine_exec(ref, prefix_steps);
+        cand->chunk_status = diff_machine_exec(cand, prefix_steps);
+    }
+    /* Optional fault injection used strictly by --self-test-bisect */
+    if (inject_fault_step != UINT64_MAX &&
+        cand->cpu->instr_count >= inject_fault_step &&
+        start_instr < inject_fault_step) {
+        cand->cpu->sp.q.pointer ^= 1U;
+    }
+    return diff_compare_machines(ref, cand, false, reason_buf, reason_cap);
+}
+
 static bool bisect_diverging_chunk(DiffMachine *ref, DiffMachine *cand,
                                    uint32_t ref_ckpt_id, uint32_t cand_ckpt_id,
                                    uint64_t chunk_steps, uint64_t inject_fault_step,
                                    bool quiet_self_test,
                                    uint64_t *out_diverge_instr, uint32_t *out_diverge_pc) {
-    assert(ivory_ckpt_restore(&ref->ckpts, ref_ckpt_id, ref->cpu, ref->mem,
-                              ref->board, ref->loader.api) == IVORY_OK);
-    assert(ivory_ckpt_restore(&cand->ckpts, cand_ckpt_id, cand->cpu, cand->mem,
-                              cand->board, cand->loader.api) == IVORY_OK);
+    bisect_restore_pair(ref, cand, ref_ckpt_id, cand_ckpt_id);
+    uint64_t start_instr = ref->cpu->instr_count;
 
-    /* Ensure per-instance accel tiers remain pinned after checkpoint restore */
-    ref->mem->dcache->accel_tier  = engine_accel_tier(ref->engine);
-    cand->mem->dcache->accel_tier = engine_accel_tier(cand->engine);
+    /* Binary-search prefix lengths [1 .. chunk_steps] from the COW checkpoint so even
+     * multi-instruction fast-path caching bugs (e.g. ASM L0 page cache or cached TOS)
+     * reproduce and pinpoint the exact first diverging instruction. */
+    uint64_t lo = 1U;
+    uint64_t hi = chunk_steps;
+    uint64_t first_div = 0U;
+    char reason[256] = {0};
 
-    for (uint64_t s = 0U; s < chunk_steps; s++) {
-        IvoryWord pre_pc = ref->cpu->pc;
-        uint32_t pre_vma = (uint32_t)pre_pc.q.pointer;
-        bool pre_odd = (pre_pc.q.data_type == DTP_ODD_PC);
-        uint64_t pre_instr = ref->cpu->instr_count;
-
-        IvoryWord insn_word = {0};
-        (void)ref->loader.api->ivory_mem_peek_vma(ref->cpu, pre_vma, &insn_word, NULL);
-
-        (void)diff_machine_exec(ref, 1U);
-        (void)diff_machine_exec(cand, 1U);
-
-        /* Optional fault injection used strictly by --self-test-bisect */
-        if (inject_fault_step != UINT64_MAX && cand->cpu->instr_count == inject_fault_step) {
-            cand->cpu->sp.q.pointer ^= 1U;
-        }
-
-        char reason[256] = {0};
-        if (!diff_compare_machines(ref, cand, false, reason, sizeof(reason))) {
-            IvoryDisasmLine lines[2];
-            size_t nlines = ivory_disasm_word(pre_vma, insn_word, lines);
-            char dis_buf[192] = "<decode-err>";
-            if (nlines == 1U) {
-                (void)ivory_disasm_format_compact(&lines[0], dis_buf, sizeof(dis_buf));
-            } else if (nlines == 2U) {
-                (void)ivory_disasm_format_compact(&lines[pre_odd ? 1U : 0U],
-                                                  dis_buf, sizeof(dis_buf));
+    while (lo <= hi) {
+        uint64_t mid = lo + ((hi - lo) >> 1);
+        char probe_reason[256] = {0};
+        bool matched = bisect_run_prefix(ref, cand, ref_ckpt_id, cand_ckpt_id,
+                                         mid, start_instr, inject_fault_step,
+                                         probe_reason, sizeof(probe_reason));
+        if (!matched) {
+            first_div = mid;
+            snprintf(reason, sizeof(reason), "%s", probe_reason);
+            if (mid == 1U) {
+                break;
             }
-            if (!quiet_self_test) {
-                fprintf(stderr,
-                        "\n=== DIFFERENTIAL DIVERGENCE PINPOINTED ===\n"
-                        "  Engines  : %s (ref) vs %s (cand)\n"
-                        "  Instr #  : %" PRIu64 " (step %" PRIu64 " in chunk)\n"
-                        "  PC       : 0x%08X:%c  raw=0x%010" PRIX64 "\n"
-                        "  Disasm   : %s\n"
-                        "  Mismatch : %s\n"
-                        "==========================================\n",
-                        engine_name(ref->engine), engine_name(cand->engine),
-                        pre_instr, s, pre_vma, pre_odd ? 'O' : 'E',
-                        insn_word.raw & IVORY_WORD_MASK, dis_buf, reason);
-            }
-            if (out_diverge_instr) {
-                *out_diverge_instr = pre_instr;
-            }
-            if (out_diverge_pc) {
-                *out_diverge_pc = pre_vma;
-            }
-            return true;
-        }
-        if (ref->cpu->halted && cand->cpu->halted) {
-            break;
+            hi = mid - 1U;
+        } else {
+            lo = mid + 1U;
         }
     }
-    return false;
+
+    if (first_div == 0U) {
+        return false;
+    }
+
+    /* Replay (first_div - 1) steps to inspect the exact instruction that caused divergence */
+    bisect_restore_pair(ref, cand, ref_ckpt_id, cand_ckpt_id);
+    if (first_div > 1U) {
+        ref->chunk_status = diff_machine_exec(ref, first_div - 1U);
+    }
+    IvoryWord pre_pc = ref->cpu->pc;
+    uint32_t pre_vma = (uint32_t)pre_pc.q.pointer;
+    bool pre_odd = (pre_pc.q.data_type == DTP_ODD_PC);
+    uint64_t pre_instr = ref->cpu->instr_count;
+
+    IvoryWord insn_word = {0};
+    (void)ref->loader.api->ivory_mem_peek_vma(ref->cpu, pre_vma, &insn_word, NULL);
+
+    IvoryDisasmLine lines[2];
+    size_t nlines = ivory_disasm_word(pre_vma, insn_word, lines);
+    char dis_buf[192] = "<decode-err>";
+    if (nlines == 1U) {
+        (void)ivory_disasm_format_compact(&lines[0], dis_buf, sizeof(dis_buf));
+    } else if (nlines == 2U) {
+        (void)ivory_disasm_format_compact(&lines[pre_odd ? 1U : 0U],
+                                          dis_buf, sizeof(dis_buf));
+    }
+    if (!quiet_self_test) {
+        fprintf(stderr,
+                "\n=== DIFFERENTIAL DIVERGENCE PINPOINTED ===\n"
+                "  Engines  : %s (ref) vs %s (cand)\n"
+                "  Instr #  : %" PRIu64 " (step %" PRIu64 " in chunk)\n"
+                "  PC       : 0x%08X:%c  raw=0x%010" PRIX64 "\n"
+                "  Disasm   : %s\n"
+                "  Mismatch : %s\n"
+                "==========================================\n",
+                engine_name(ref->engine), engine_name(cand->engine),
+                pre_instr, first_div - 1U, pre_vma, pre_odd ? 'O' : 'E',
+                insn_word.raw & IVORY_WORD_MASK, dis_buf, reason);
+    }
+    if (out_diverge_instr) {
+        *out_diverge_instr = pre_instr;
+    }
+    if (out_diverge_pc) {
+        *out_diverge_pc = pre_vma;
+    }
+    return true;
 }
 
 /* ========================================================================== *
@@ -764,7 +857,11 @@ int main(int argc, char **argv) {
         bool matched = run_lockstep_pair(ENGINE_STEP_ORACLE, cand_k, &bopts, &div_instr, &div_pc);
         assert(!matched);
         assert(div_instr == UINT64_C(4999));
-        assert(div_pc >= UINT32_C(0xF8007162));
+        if (using_diag_rom) {
+            assert(div_pc >= UINT32_C(0xF8007162));
+        } else {
+            assert(div_pc != 0U);
+        }
         printf("PASS: bisector self-test (injected fault at step 5000 -> pinpointed instr=%" PRIu64
                " pc=0x%08X)\n", div_instr, div_pc);
     }

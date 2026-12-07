@@ -23,13 +23,13 @@ The emulated platform covers the Merlin-II motherboard (with sparse expansion me
 
 - **Hot-reloadable hardware core (`libivory_core.so` / `.dll`, ABI v5)**: Stateless core shared library with frozen page-aligned state structs (`sizeof(IvoryCpu) == 4096`, `sizeof(IvoryMem) == 32768`, `sizeof(MerlinBoard) == 278528`), zero writable `.data`/`.bss`, shared Merlin-II VMEbus / VIC068 bridge (`vme_bus.c`), and live reload without rebooting Genera.
 - **3-tier CPU acceleration & sparse RAM expansion**: Portable GNU C direct-threaded loop (~65–73 MIPS), AVX-512 C page decode & PHT kernels, and an OS-independent SysV AMD64 / Windows x64 assembly fast loop (~150 MIPS on Zen 4, bit-exact lockstep), paired with sparse demand-zero RAM backing across Bank 0 (`8 MW`) plus Merlin-II Expansion Boards `#0`–`#2` (up to `776 MW`).
-- **Color graphics, console audio & Genera paravirtualization**: Optional VMEbus **Univision UDC-3400** (3× Bt458 RAMDACs, full Intel 82786 GP/DP, dual-head SDL3) and **Symbolics FrameThrower** (Photon Rev 2 512 MiB segments, 1bpp CCU primary console `--color framethrower --color-primary`, 8 MiB VRAM + BIT 8/16/32bpp scanout, 5-opcode ASQ handshake, `*MAIN-QUEUE*` Command-Queue HLE), authentic XL1200 console beeper via SDL3 (with virtual-clock `.wav` sidecar for `.y4m` recordings), and full **`IVPV` + `IVFB`** paravirtualization (idle yield, uncaptured multi-head mouse with IRQ4, bidirectional VMA-page RPC + `--pv-rpc-socket` external sidecar proxy, path-jailed `HOST:` DMA filesystem, clipboard/time, and 1–4 head linear color `IVFB`) paired with the MIT `XL1200-EMU` Genera 8.3 system (`lisp/xl1200-emu/`).
+- **Color graphics, console audio & Genera paravirtualization**: Optional VMEbus **Univision UDC-3400** (3× Bt458 RAMDACs, full Intel 82786 GP/DP, dual-head SDL3) and **Symbolics FrameThrower** (Photon Rev 2 512 MiB segments, configurable 4-board 32 MiB secondary / 1-board 8 MiB `--color-primary` CCU console with auto-selection and `--framethrower-boards` / `:framethrower-boards` / UI overrides, BIT 8/16/32bpp scanout, 41-opcode `*MAIN-QUEUE*` Command-Queue HLE + P3 interboard tests/moves), authentic XL1200 console beeper via SDL3 (with virtual-clock `.wav` sidecar for `.y4m` recordings), and full **`IVPV` + `IVFB`** paravirtualization (upper VME A32 `0xFE000000` / `0xF8000000` for FrameThrower CCU coexistence: idle yield, uncaptured multi-head mouse with IRQ4 vector `0x60`, bidirectional VMA-page RPC + `--pv-rpc-socket` external sidecar proxy, path-jailed `HOST:` DMA filesystem, clipboard/time, and 1–4 head linear color `IVFB`) paired with the MIT `XL1200-EMU` Genera 8.3 system (`lisp/xl1200-emu/`).
 - **SDL3 + `microui` workbench**: Passive 28 px XL1200 front-panel LED bezel, 28 px auto-hiding top menu bar, embedded 15 px / 18 px antialiased Inter font, 6 floating windows (`Machine Setup`, `Disk & Image Tools`, `Network & Serial`, 4-tab symbolic `Debug & Snapshots`, `Video Recording`, `s7 Lisp REPL`), single-button symbolic `Bug Dump` (`.zip` diagnostic archiver incl. `color-screen.ppm`), automatic SDL3 Wayland→X11/software fallback with `SDL_GetError()` diagnostics, authentic `c-h-Function` / `c-m-h-Function` and `Send NMI (Drop to FEP)` breaks, and 9 switchable keyboard profiles.
 - **Symbolic debugger, profiler & cross-platform IPC**: 40-bit Ivory disassembler (`disasm`) developed from scratch, read-only Genera symbol/stack/trap walker (`bt-sym`, `inspect`, `trap-info`), on-demand flamegraph profiler (`sample-sym`), and live `AF_UNIX` / Win32 Named Pipe / dual-stack TCP control ([`scripts/xl1200-ctl.sh`](scripts/xl1200-ctl.sh), [`scripts/xl1200-ctl.py`](scripts/xl1200-ctl.py)).
-- **Clean-room Boot PROM (`prom/`) & portable CL assembler (`tools/ivasm/`)**: Open-source `IFEP promJ` Boot PROM v1.1 (`1,962` words, `9,860 B`) with 1bpp framebuffer console, 3-second interruptible countdown, interactive SCSI `0..6` boot menu (FEPFS disks + ISO-9660 CD-ROMs), and custom `.flod` overlays (`509 B`, `76` words) assembled with the standalone SBCL/ECL/CLISP `ivasm` toolchain (including `.IBIN` FASL codec/`unbin` CLI and a 100%-coverage 56-bit FrameThrower Weitek `XL-8136`/`XL-8137` + Bank 1 ASQ microcode disassembler `ivasm disasm-asq`).
+- **Clean-room Boot PROM (`prom/`) & portable CL assembler (`tools/ivasm/`)**: Open-source `IFEP promJ` Boot PROM v1.1 (`1,985` words, `9,975 B`) with 1bpp framebuffer console, 3-second interruptible countdown, interactive SCSI `0..6` boot menu (FEPFS disks + ISO-9660 CD-ROMs, plus `labl-color-startup-dpn` propagation for FrameThrower CCU boot), custom `.flod` overlays (`509 B`, `76` words), and a clean-room diagnostic PROM (`prom/diag/` → `emu/tests/fixtures/diag-prom.dump`) driving the parallel C-vs-ASM differential lockstep suite (`test_diff_lockstep`), all assembled with the standalone SBCL/ECL/CLISP `ivasm` toolchain (including `.IBIN` FASL codec/`unbin` CLI and a 100%-coverage 56-bit FrameThrower Weitek `XL-8136`/`XL-8137` + Bank 1 ASQ microcode disassembler `ivasm disasm-asq`).
 - **`s7` Scheme configuration, auto-installer & L2 networking**: Declarative `(define-machine ...)` files, custom menu/hotkey `(define-action ...)` entries, cooperative `call/cc` wait tasks, in-process DUSCC Ch.B `script` serial expect, unattended Genera 8.3 auto-installers ([`scripts/run-genera-autoinstall.sh`](scripts/run-genera-autoinstall.sh) and 1.2G complete patched + all-layered-products builder [`scripts/build-complete-genera-image.sh`](scripts/build-complete-genera-image.sh)), and an isolated Linux L2 bridge helper ([`scripts/xl1200-net-bridge.sh`](scripts/xl1200-net-bridge.sh)) verified with two live Genera 8.3 nodes speaking IPv4/TCP, Chaosnet (`0x0804`), and DECnet Phase IV (`0x6003`).
 - **Storage, snapshots & disk tooling**: Sparse `.snap` v2 saves, copy-on-write time-travel checkpoints, non-destructive `.ovl` SCSI disk overlays, direct MiSTer FPGA 1,536-byte padded `.vhd` and `.CUE`/`.BIN` CD-ROM mounting, embedded/CLI `ivory-fep-convert` (FEPFS creation, offline `--extract`/`--inject` with `--text` LispM conversion, Genera Distribution `.TAPE` builder `--create-dist-tape`, SIMH `--wrap-simh-tap`, MiSTer `.vhd` ↔ `.raw`, and pure-C11 MacIvory raw/APM/Classic HFS hidden-volume conversion), plus [`scripts/build-xl1200-patch-tape.sh`](scripts/build-xl1200-patch-tape.sh).
-- **Cross-platform (`v0.9.0`)**: Native Linux x86_64, MinGW-w64 (`nixos-26.11` / `mingw-msvcrt-x86_64`) Windows x86_64 (all 21 unit test suites verified natively on Linux and under Wine), and macOS Clang build fixes.
+- **Cross-platform (`v0.9.0`) & unpack-and-run release bundles**: Native Linux x86_64, Windows x86_64 (MinGW-w64 `nixos-26.11` / `mingw-msvcrt-x86_64` + Wine and native MSYS2 CI), and macOS Apple Silicon (`arm64`) + Intel (`x86_64`) via GitHub Actions CI (`macos-ci.yml`) and tag-triggered multi-platform release builds (`release.yml`). All **22** unit test suites (including `test_diff_lockstep`) run natively on Linux, macOS, and Windows/Wine, and release archives ship self-contained with the clean-room Boot PROM (`prom/`), ready-to-run `xl1200.scm` (with `genera-autoinstall.scm` wired into the GUI **Actions** menu), scripts, `lisp/xl1200-emu/`, and the live debug skill.
 
 ---
 
@@ -70,7 +70,7 @@ You can also invoke [`scripts/build.sh`](scripts/build.sh) directly for an inter
 
 ```bash
 ./scripts/build.sh                   # interactive target menu
-./scripts/build.sh linux --test      # local Linux binaries -> dist/linux-x86_64/ (+ 21 unit tests)
+./scripts/build.sh linux --test      # local Linux binaries -> dist/linux-x86_64/ (+ 22 unit tests)
 ./scripts/build.sh windows --test    # Win64 cross-build + Wine tests -> dist/ivory-xl1200-windows-x86_64.zip
 ./scripts/build.sh linux-bundle      # self-contained Linux .tar.gz + .run (bundled ld-linux, no FUSE)
 ./scripts/build.sh site --serve      # generate static docs website into _site/ and preview locally
@@ -81,12 +81,13 @@ Direct Nix and sub-directory `make` commands also work:
 
 ```bash
 nix build                 # result/bin/{ivory-xl1200,libivory_core.so,ivory-fep-convert}
-nix build .#windows       # Windows x86_64 distribution bundle
+nix build .#boot-prom     # clean-room Boot PROM v1.1 (custom-rom.dump + split EPROMs + custom-diag.flod)
+nix build .#windows       # Windows x86_64 unpack-and-run distribution bundle
 nix build .#linux-bundle  # self-contained Linux x86_64 .tar.gz and .run
 nix build .#site          # static website + documentation
 nix develop               # dev shell with SDL3, libslirp, glib, zip, patchelf, makeself, hugo, sbcl
-make -C emu -j all test   # build into emu/build/ and run 21 unit tests (exit 77 = SKIP without ROM)
-make -C prom              # assemble clean-room Boot PROM (custom-rom.dump + 115988/115989) & custom-diag.flod
+make -C emu -j all test   # build into emu/build/ and run 22 unit tests (exit 77 = SKIP without ROM)
+make -C prom              # assemble clean-room Boot PROM (custom-rom.dump + 115988/115989), custom-diag.flod & diag-prom.dump
 make -C tools/ivasm test-all  # run SBCL/ECL/CLISP, C<->CL golden & round-trip assembler suites
 ```
 
@@ -108,9 +109,10 @@ make -C prom inspect
 ```
 
 Build outputs in `prom/build/`:
-- `custom-rom.dump` (`9,860 B`, `1,962` words) — combined `IFEP promJ` image with 1bpp framebuffer console, 3-second interruptible countdown, and interactive SCSI `0..6` boot menu (FEPFS hard disks + ISO-9660 CD-ROMs).
+- `custom-rom.dump` (`9,975 B`, `1,985` words) — combined `IFEP promJ` image with 1bpp framebuffer console, 3-second interruptible countdown, interactive SCSI `0..6` boot menu (FEPFS hard disks + ISO-9660 CD-ROMs), and `labl-color-startup-dpn` propagation (`VMA-BOOT-COLOR-STARTUP-DPN` `0xF8000F37`) for FrameThrower CCU boot.
 - `115988-custom.bin` + `115989-custom.bin` (`64 KiB` each) — split EPROM images matching physical 27C512 layout.
 - `custom-diag.flod` (`509 B`, `76` words) — sample IFEP 328 dynamic overlay (`Show Emulator Info`).
+- `../emu/tests/fixtures/diag-prom.dump` (`5,410 B`) — clean-room diagnostic PROM (`prom/diag/`) used by `test_diff_lockstep` (verified byte-identical via `make -C prom check-diag`).
 
 See [`docs/custom-boot-prom.md`](docs/custom-boot-prom.md) for the full architecture, LED codes, memory map, and `.flod` overlay guide.
 
@@ -118,7 +120,9 @@ See [`docs/custom-boot-prom.md`](docs/custom-boot-prom.md) for the full architec
 
 ## Quickstart
 
-1. Build the emulator and clean-room Boot PROM:
+> **Prebuilt Release Bundles**: Tagged GitHub Releases publish self-contained unpack-and-run archives for **Linux (`amd64` `.tar.gz`/`.run`)**, **Windows (`x86_64` `.zip`)**, and **macOS (`arm64` & `x86_64` `.tar.gz`)** with the clean-room Boot PROM (`prom/custom-rom.dump`), ready-to-run `xl1200.scm` (including `genera-autoinstall.scm` in the GUI **Actions** menu), scripts, `lisp/xl1200-emu/`, and `skills/xl1200-live-debug/SKILL.md`. Unpack the archive and launch `./ivory-xl1200` (or `ivory-xl1200.exe`) directly.
+
+1. Or build the emulator and clean-room Boot PROM from source:
    ```bash
    make emu prom          # or `make all` to also build the static site into _site/
    ```
@@ -208,12 +212,12 @@ All documentation below is also published on the **[GitHub Pages documentation s
 ├── emu/                     # C11 XL1200 emulator (developed from scratch)
 │   ├── src/                 # CPU core (libivory_core), Merlin-II board, devices, SDL3/microui GUI, symbolic debugger, s7 shell
 │   ├── include/             # Public headers, hardware register spec, hot-reload ABI v5
-│   ├── tests/               # 21 unit test suites (exit 77 = SKIP without ROM) + puppet & s7 E2E suites
+│   ├── tests/               # 22 unit test suites (incl. test_diff_lockstep; exit 77 = SKIP without ROM) + puppet & s7 E2E suites
 │   ├── vendor/              # microui (MIT), s7 Scheme (0BSD)
-│   ├── Makefile             # Native Linux + MinGW-w64 Windows cross-build & Wine CI targets
+│   ├── Makefile             # Native Linux/macOS + MinGW-w64 Windows cross-build & Wine CI targets
 │   └── xl1200.scm.example   # Sample machine configuration
 ├── lisp/xl1200-emu/         # MIT-licensed Genera 8.3 XL1200-EMU system (10 files, 124 exports: IVPV & IVFB)
-├── prom/                    # Clean-room open-source XL1200 Boot PROM v1.1 & IFEP 328 .flod overlay SDK
+├── prom/                    # Clean-room XL1200 Boot PROM v1.1 (src/), IFEP 328 overlay SDK (overlays/), and diagnostic PROM (diag/)
 ├── tools/ivasm/             # Portable ANSI Common Lisp multi-arch assembler/disassembler (Ivory + FrameThrower ASQ)
 ├── docs/
 │   ├── assets/screenshots/  # Emulator screenshots (shared by README and static site)
@@ -221,10 +225,10 @@ All documentation below is also published on the **[GitHub Pages documentation s
 │   ├── hardware-reference/  # 7-volume hardware specs (Volumes 1–7 + ivory_hw.h)
 │   └── *.md                 # HISTORY, ROADMAP, custom-boot-prom, ivory-assembler, TROUBLESHOOTING, topic plans
 ├── site/                    # Hugo static site (hugo.toml, content/, data/, layouts/, static/)
-├── scripts/                 # build.sh, xl1200-ctl.{sh,py}, run-genera-autoinstall.sh, build-complete-genera-image.sh, xl1200-net-bridge.sh, build-xl1200-patch-tape.sh, fetch-assets.sh
-├── .github/workflows/       # GitHub Pages static site deployment workflow
+├── scripts/                 # build.sh, stage-release-extras.sh, bundle-macos-dylibs.sh, xl1200-ctl.{sh,py}, run-genera-autoinstall.sh, build-complete-genera-image.sh, xl1200-net-bridge.sh, build-xl1200-patch-tape.sh, test-framethrower-color-demos.py, fetch-assets.sh
+├── .github/workflows/       # GitHub Pages (pages.yml), macOS arm64/x86_64 CI (macos-ci.yml), multi-platform tag Release CI (release.yml)
 ├── Makefile                 # Top-level build, test, packaging, and Hugo dev-server targets (`make help`)
-├── flake.nix                # Nix packages (.#default, .#windows, .#linux-bundle, .#site) + dev shells
+├── flake.nix                # Nix packages (.#default, .#boot-prom, .#windows, .#linux-bundle, .#site) + dev shells
 ├── LICENSE                  # MIT
 └── THIRD_PARTY_NOTICES.md
 ```

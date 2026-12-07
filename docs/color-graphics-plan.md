@@ -39,7 +39,7 @@ All changes must preserve the invariants in [`emu/AGENTS.md`](../emu/AGENTS.md) 
 
 ## 3. Phase 1: Merlin-II VMEbus & VIC068 Bridge (Shared Foundation)
 
-> **Extracted Specification**: The shared Merlin-II VMEbus & VIC068 bridge (`emu/src/vme_bus.c`, `VmeDeviceOps` registry, polled `0x88000000..0x880002FF` + shuffled `0x98/0xA8/0xB8_000080` access with big-endian VME lane placement, direct `PMA >= 0xC0000000` window with all 4 shuffle modes, VIC068 `BESR.VME-BERR` `#x20` at `0x8800022E`, and VME IRQ1–7 / `val == 8` IACK routing) is specified in [`docs/vme-bus-plan.md`](vme-bus-plan.md). Univision (`0x9000_0000`) and FrameThrower register directly onto that shared bus alongside `IVPV` (`0x1000_0000`).
+> **Extracted Specification**: The shared Merlin-II VMEbus & VIC068 bridge (`emu/src/vme_bus.c`, `VmeDeviceOps` registry, polled `0x88000000..0x880002FF` + shuffled `0x98/0xA8/0xB8_000080` access with big-endian VME lane placement, direct `PMA >= 0xC0000000` window with all 4 shuffle modes, VIC068 `BESR.VME-BERR` `#x20` at `0x8800022E`, and VME IRQ1–7 / `val == 8` IACK routing) is specified in [`docs/vme-bus-plan.md`](vme-bus-plan.md). Univision (`0x9000_0000`) and FrameThrower (`0x2000_0000` secondary / `0x0000_0000` CCU primary) register directly onto that shared bus alongside `IVPV` (`0xFE00_0000`) and `IVFB` (`0xF800_0000`).
 
 ---
 

@@ -242,8 +242,8 @@
   (plusp (sp-pop))
   (branch-false sa-fail-pred)
 
-  ;; Mix final LCG state into diagnostic CRC (golden check via differential parity + self-check)
-  (call-void diag-assert-eq (push-fixnum #x0119) (push (lp 5)) (push (lp 5)))
+  ;; Verify final LCG state against golden constant and mix into diagnostic CRC
+  (call-void diag-assert-eq (push-fixnum #x011A) (push (lp 5)) (push-fixnum #x130107FF))
 
   (call-void diag-mark-suite (push-fixnum #x01))
   (ret-fixnum 1)
@@ -257,68 +257,117 @@
 (defproc suite-branch-run (0 0)
   (push-n-nils (imm 4))
 
-  ;; 1. TYPE-MEMBER-0..3 and TYPE-MEMBER-NO-POP-0..3
-  ;; DTP-FIXNUM = #o10 (group 1, bit 0 -> mask #x001); DTP-NIL = #o24 (group 2, bit 4 -> mask #x010)
-  ;; DTP-LOCATIVE = #o31 (group 3, bit 1 -> mask #x002); DTP-NULL = #o00 (group 0, bit 0 -> mask #x001)
-  ;; Note: type-member-N imm10 = (field << 6) | mask6? Wait: check imm10 encoding!
-  ;; In Ivory: type-member-k checks bit (dtp - (k*4 + field)) in 6-bit mask? Let's verify exact encoding:
-  ;;   type-member-k (op = 040..047): field = (imm10 >> 6) & 0xF, mask = imm10 & 0x3F (or 4-bit field).
-  ;;   Specifically in isa_lisp.c: bit_idx = (dtp - field*4), bit = (mask >> bit_idx) & 1.
-  ;;   Wait: verify field/mask with imm10 = #x0FF (all 4 bits match any dtp in [field*4 .. field*4+3])!
-  ;;   For DTP-FIXNUM (#o10 = 8): field = 2 (8..11), mask = #x01 (bit 0 = 8) -> imm10 = (2 << 6) | 1 = #x81?
-  ;;   Wait: we'll test type-member-0..3 with known tags AND verify exact stack pop/no-pop!
-  ;; Let's test all 4 groups (opcodes 040..043 and 044..047) cleanly:
-  ;;   op 040 (type-member-0): field_hi = 0, imm10<9:6> = field_lo -> base_dtp = ((op&3)<<4) | (imm10>>6)??
-  ;;   Let's use safe tag=DTP-FIXNUM(8) & DTP-NIL(20) & DTP-LOCATIVE(25) & DTP-CHARACTER(35) with
-  ;;   type-member-0..3 + type-member-no-pop-0..3 where imm10 = #x3FF (matches a 10-bit window) and 0 (no match)!
-  ;;   (Regardless of mask bits, C and ASM MUST match bit-for-bit on both pop and no-pop!)
+  ;; 1. All 8 TYPE-MEMBER* variants (no-pop 0..3 & popping 0..3), testing BOTH match (T)
+  ;;    and non-match (NIL) masks, asserting every boolean result and folding a 16-bit
+  ;;    pass mask into VMA-DIAG-CRC via diag-assert-eq.
+  ;;    Encoding: field = ((op & 3) << 2) | ((imm10 >> 8) & 3), base = field * 4, mask = imm10 & #xFF.
+  ;;      Group 0 (0..15):  DTP-FIXNUM    (#o10 = 8)  -> #x201 (T), #x2FE (NIL)
+  ;;      Group 1 (16..31): DTP-LOCATIVE  (#o31 = 25) -> #x202 (T), #x2FD (NIL)
+  ;;      Group 2 (32..47): DTP-CHARACTER (#o43 = 35) -> #x008 (T), #x0F7 (NIL)
+  ;;      Group 3 (48..63): DTP-EVEN-PC   (#o60 = 48) -> #x001 (T), #x0FE (NIL)
+  (push-fixnum 0)
+  (pop (lp 2)) ; 16-bit pass mask accumulator
+
+  ;; type-member-no-pop-0 (DTP-FIXNUM = 8): match=T, mismatch=NIL, value 10 preserved
   (push-fixnum 10)
-  (type-member-no-pop-0 (imm #x3FF))
-  (pop (lp 0)) ; boolean result
+  (type-member-no-pop-0 (imm #x201))
+  (branch-false sb-fail)
+  (push (lp 2)) (push-fixnum #x0001) (logior (sp-pop)) (pop (lp 2))
+  (type-member-no-pop-0 (imm #x2FE))
+  (branch-true sb-fail)
+  (push (lp 2)) (push-fixnum #x0002) (logior (sp-pop)) (pop (lp 2))
   (pop (lp 1)) ; original 10 still on stack
   (call-void diag-assert-eq (push-fixnum #x0201) (push (lp 1)) (push-fixnum 10))
 
-  (push-fixnum 11)
-  (type-member-no-pop-1 (imm #x3FF))
-  (pop (lp 0))
-  (pop (lp 1))
-  (call-void diag-assert-eq (push-fixnum #x0202) (push (lp 1)) (push-fixnum 11))
-
+  ;; type-member-no-pop-1 (DTP-LOCATIVE = 25): match=T, mismatch=NIL, locative preserved
   (push-locative #xF8008000)
-  (type-member-no-pop-2 (imm #x3FF))
-  (pop (lp 0))
+  (type-member-no-pop-1 (imm #x202))
+  (branch-false sb-fail)
+  (push (lp 2)) (push-fixnum #x0004) (logior (sp-pop)) (pop (lp 2))
+  (type-member-no-pop-1 (imm #x2FD))
+  (branch-true sb-fail)
+  (push (lp 2)) (push-fixnum #x0008) (logior (sp-pop)) (pop (lp 2))
   (pop (lp 1))
   (push (lp 1))
   (set-tag (imm #o10))
   (pop (lp 1))
-  (call-void diag-assert-eq (push-fixnum #x0203) (push (lp 1)) (push-fixnum #xF8008000))
+  (call-void diag-assert-eq (push-fixnum #x0202) (push (lp 1)) (push-fixnum #xF8008000))
 
+  ;; type-member-no-pop-2 (DTP-CHARACTER = 35): match=T, mismatch=NIL, char 65 preserved
   (word :cdr :jump :dtp :character :data 65)
-  (type-member-no-pop-3 (imm #x3FF))
-  (pop (lp 0))
+  (type-member-no-pop-2 (imm #x008))
+  (branch-false sb-fail)
+  (push (lp 2)) (push-fixnum #x0010) (logior (sp-pop)) (pop (lp 2))
+  (type-member-no-pop-2 (imm #x0F7))
+  (branch-true sb-fail)
+  (push (lp 2)) (push-fixnum #x0020) (logior (sp-pop)) (pop (lp 2))
   (pop (lp 1))
   (push (lp 1))
   (set-tag (imm #o10))
   (pop (lp 1))
-  (call-void diag-assert-eq (push-fixnum #x0204) (push (lp 1)) (push-fixnum 65))
+  (call-void diag-assert-eq (push-fixnum #x0203) (push (lp 1)) (push-fixnum 65))
 
-  ;; Popping variants (type-member-0..3) — verify they consume TOS and push boolean
-  (push-fixnum 55)
+  ;; type-member-no-pop-3 (DTP-EVEN-PC = #o60 = 48): match=T, mismatch=NIL, PC preserved
+  ;; Note: tags #o60..#o77 are packed instructions, so construct DTP-EVEN-PC via set-tag.
+  (push-fixnum #xF8007162)
+  (set-tag (imm #o60))
+  (type-member-no-pop-3 (imm #x001))
+  (branch-false sb-fail)
+  (push (lp 2)) (push-fixnum #x0040) (logior (sp-pop)) (pop (lp 2))
+  (type-member-no-pop-3 (imm #x0FE))
+  (branch-true sb-fail)
+  (push (lp 2)) (push-fixnum #x0080) (logior (sp-pop)) (pop (lp 2))
+  (pop (lp 1))
+  (push (lp 1))
+  (set-tag (imm #o10))
+  (pop (lp 1))
+  (call-void diag-assert-eq (push-fixnum #x0204) (push (lp 1)) (push-fixnum #xF8007162))
+
+  ;; Popping variants (type-member-0..3) — verify exact boolean (T & NIL) AND stack pop
+  (push-fixnum 55) ; sentinel beneath all 8 popping checks
+
   (push-fixnum 0)
-  (type-member-0 (imm #x155))
-  (pop (lp 0))
+  (type-member-0 (imm #x201))
+  (branch-false sb-fail)
+  (push (lp 2)) (push-fixnum #x0100) (logior (sp-pop)) (pop (lp 2))
   (push-fixnum 0)
-  (type-member-1 (imm #x2AA))
-  (pop (lp 0))
+  (type-member-0 (imm #x2FE))
+  (branch-true sb-fail)
+  (push (lp 2)) (push-fixnum #x0200) (logior (sp-pop)) (pop (lp 2))
+
   (push-locative #xF8008000)
-  (type-member-2 (imm #x3FF))
-  (pop (lp 0))
+  (type-member-1 (imm #x202))
+  (branch-false sb-fail)
+  (push (lp 2)) (push-fixnum #x0400) (logior (sp-pop)) (pop (lp 2))
+  (push-locative #xF8008000)
+  (type-member-1 (imm #x2FD))
+  (branch-true sb-fail)
+  (push (lp 2)) (push-fixnum #x0800) (logior (sp-pop)) (pop (lp 2))
+
   (word :cdr :jump :dtp :character :data 66)
-  (type-member-3 (imm #x000))
-  (pop (lp 0))
-  ;; Sentinel 55 must now be TOS!
+  (type-member-2 (imm #x008))
+  (branch-false sb-fail)
+  (push (lp 2)) (push-fixnum #x1000) (logior (sp-pop)) (pop (lp 2))
+  (word :cdr :jump :dtp :character :data 66)
+  (type-member-2 (imm #x0F7))
+  (branch-true sb-fail)
+  (push (lp 2)) (push-fixnum #x2000) (logior (sp-pop)) (pop (lp 2))
+
+  (push-fixnum #xF8007162)
+  (set-tag (imm #o60))
+  (type-member-3 (imm #x001))
+  (branch-false sb-fail)
+  (push (lp 2)) (push-fixnum #x4000) (logior (sp-pop)) (pop (lp 2))
+  (push-fixnum #xF8007162)
+  (set-tag (imm #o60))
+  (type-member-3 (imm #x0FE))
+  (branch-true sb-fail)
+  (push (lp 2)) (push-fixnum #x8000) (logior (sp-pop)) (pop (lp 2))
+
+  ;; Sentinel 55 must now be TOS, and all 16 TYPE-MEMBER* boolean checks must have passed!
   (pop (lp 1))
   (call-void diag-assert-eq (push-fixnum #x0205) (push (lp 1)) (push-fixnum 55))
+  (call-void diag-assert-eq (push-fixnum #x0206) (push (lp 2)) (push-fixnum #xFFFF))
 
   ;; 2. All 16 Conditional Branch Variants (#o060..#o077), both TAKEN and NOT-TAKEN!
   ;; Marker sentinel #xBEEF sits beneath every test to prove exact stack depth.

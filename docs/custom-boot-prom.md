@@ -21,12 +21,16 @@ The assembled Stage-2 firmware (`prom/build/custom-rom.dump`, plus split 64 KiB 
 
 ### Build Commands
 ```bash
-# Build Boot PROM (combined + split 64 KiB EPROMs) and sample .flod overlay
+# Build Boot PROM (combined + split 64 KiB EPROMs), sample .flod overlay, and diagnostic PROM
 make -C prom
 
-# Build only the Boot PROM or only the overlay
+# Build individual targets
 make -C prom prom
 make -C prom overlay
+make -C prom diag
+
+# Verify committed emu/tests/fixtures/diag-prom.dump matches prom/diag/*.lisp byte-for-byte
+make -C prom check-diag
 
 # Build and inspect section layout, entry VMA, and overlay command metadata
 make -C prom inspect
@@ -34,17 +38,18 @@ make -C prom inspect
 # Use an alternate Common Lisp runtime (ecl or clisp)
 IVASM_LISP=ecl make -C prom clean all
 
-# Remove build artifacts
+# Remove build artifacts (keeps committed emu/tests/fixtures/diag-prom.dump)
 make -C prom clean
 ```
 
-### Build Outputs (`prom/build/`)
+### Build Outputs (`prom/build/` & `emu/tests/fixtures/`)
 | Artifact | Size | Format | Purpose |
 | :--- | :---: | :--- | :--- |
-| `prom/build/custom-rom.dump` | `9,860 B` (`1,962` words) | `"IFEP prom"` (`u32@9=330`) | Combined Stage-2 Device PROM container (`#xF8007162..#xF800790C`, entry `0xF8007162`) |
+| `prom/build/custom-rom.dump` | `9,975 B` (`1,985` words) | `"IFEP prom"` (`u32@9=330`) | Combined Stage-2 Device PROM container (`#xF8007162..#xF8007923`, entry `0xF8007162`) |
 | `prom/build/115988-custom.bin` | `65,536 B` | Low 64 KiB EPROM | Physical low-half `115988` EPROM chip image (zero-padded to 64 KiB) |
 | `prom/build/115989-custom.bin` | `65,536 B` | High 64 KiB EPROM | Physical high-half `115989` EPROM chip image (zero-padded to 64 KiB) |
 | `prom/build/custom-diag.flod` | `509 B` (`76` words) | `IFEP overlayH` v1 | Dynamic IFEP 328 overlay (`#xF8001100..#xF800114C`) adding `Show Emulator Info` at `FEP Command:` |
+| `emu/tests/fixtures/diag-prom.dump` | `5,410 B` (`1,072` words) | `"IFEP prom"` (`u32@9=330`) | Clean-room Ivory Rev 4/4A Diagnostic PROM (`prom/diag/*.lisp`, 6 suites / 72 checks covering ALU/branches/calls/lists/PHT/FPA/Merlin-II) executed by `test_diff_lockstep` |
 
 ---
 
@@ -170,7 +175,7 @@ PROM: cache=2, handing off to FEP-STARTUP...
 
 ### Boot Path A: FEPFS Hard Disk (`prom/src/fepfs-boot.lisp`)
 1. `fepfs-probe-target (tid)`: confirms `INQUIRY` peripheral device type `0x00`, `READ CAPACITY`, sector 0 `"LABL"` magic (`0x4C42414C` LE), non-zero `fep_dpn = LABL[53] & 0x07FFFFFF`, and `"FEPF"` header (`0x46455046` LE) at `fep_dpn`.
-2. `fepfs-boot-target (tid fep-dpn)`: flattens direct extents and indirect `FEPP` blocks (bit 24 set) from the `FEPF` header into `VMA-EXTENT-TBL` (up to 512 extents), streams 1,280-byte pages through `fep-load-and-verify-stream`, and writes `BOOT-FEP-KERNEL-DPN = ((7 + tid) << 27) | (fep_dpn & 0x07FFFFFF)` to **`0xF8000F35`** (`*BOOT-SPY-BLOCK-ADDRESS* + 0x35`).
+2. `fepfs-boot-target (tid fep-dpn)`: caches disk label word 55 (`labl-color-startup-dpn`), flattens direct extents and indirect `FEPP` blocks (bit 24 set) from the `FEPF` header into `VMA-EXTENT-TBL` (up to 512 extents), streams 1,280-byte pages through `fep-load-and-verify-stream`, writes `BOOT-FEP-KERNEL-DPN = ((7 + tid) << 27) | (fep_dpn & 0x07FFFFFF)` to **`0xF8000F35`** (`*BOOT-SPY-BLOCK-ADDRESS* + 0x35`), and propagates `labl-color-startup-dpn` with `((7 + tid) << 27)` into **`VMA-BOOT-COLOR-STARTUP-DPN` (`0xF8000F37`)** so IFEP cold-boots onto a FrameThrower CCU primary console when configured.
 
 ### Boot Path B: ISO-9660 CD-ROM (`prom/src/iso9660-boot.lisp`)
 1. `iso9660-probe-target (tid)`: confirms `INQUIRY` peripheral device type `0x05` (CD-ROM) and `READ CAPACITY` (retrying on Unit Attention).
@@ -205,8 +210,8 @@ PROM: cache=2, handing off to FEP-STARTUP...
 | VMA Range | Size | Purpose |
 | :--- | :---: | :--- |
 | `0xF8000100..0xF8000EFF` | `3,584 W` (`0xE00`) | Cold-reset Ivory control stack (`*BOOT-STACK-BASE* = 0xF8000100`, `FP = 0xF8000100`) |
-| `0xF8000F00..0xF8000FFF` | `256 W` | **`BOOT-DATA-AREA` (`*BOOT-SPY-BLOCK-ADDRESS*`)**: `CRASH-ACTION = 2` at `+0x30` (`0xF8000F30`), `BOOT-FEP-KERNEL-DPN` at `+0x35` (`0xF8000F35`), `BOOT-DEVICE-PROM-VERSION` at `+0x36` (`0xF8000F36`, written by Stage-1 Boot ROM and preserved by Stage-2) |
-| `0xF8007162..0xF800790C` | `1,962 W` (`9,810 B` payload) | Stage-2 Device PROM v1.1 executable code, string tables, and `font8x8-table` |
+| `0xF8000F00..0xF8000FFF` | `256 W` | **`BOOT-DATA-AREA` (`*BOOT-SPY-BLOCK-ADDRESS*`)**: `CRASH-ACTION = 2` at `+0x30` (`0xF8000F30`), `BOOT-FEP-KERNEL-DPN` at `+0x35` (`0xF8000F35`), `BOOT-DEVICE-PROM-VERSION` at `+0x36` (`0xF8000F36`, written by Stage-1 Boot ROM and preserved by Stage-2), `VMA-BOOT-COLOR-STARTUP-DPN` at `+0x37` (`0xF8000F37`, populated from `LABL[55]` `labl-color-startup-dpn` with `(unit << 27)` for FrameThrower CCU cold boot) |
+| `0xF8007162..0xF8007923` | `1,985 W` (`9,925 B` payload) | Stage-2 Device PROM v1.1 executable code, string tables, and `font8x8-table` |
 | `0xF8008000..0xF8008014` | `21 W` | PROM runtime globals (active target, block size, stream state, FB cursor, SLB parser state, default target, eligible count) |
 | `0xF8008040..0xF800805B` | `28 W` | `VMA-SCSI-SCAN-TBL`: 7 SCSI targets × 4 words `(kind, boot_loc, blksize, flags)` |
 | `0xF8008100..0xF80082FF` | `512 W` | `VMA-CD-SECTOR-BUF`: 2,048-byte CD-ROM sector / `FEPF` header buffer |
@@ -221,19 +226,25 @@ PROM: cache=2, handing off to FEP-STARTUP...
 ### Source Inventory (`prom/`)
 | File | Role |
 | :--- | :--- |
-| [`prom/Makefile`](../prom/Makefile) | Assembles `custom-rom.dump`, split `115988`/`115989` EPROMs, and `custom-diag.flod` |
+| [`prom/Makefile`](../prom/Makefile) | Assembles `custom-rom.dump`, split `115988`/`115989` EPROMs, `custom-diag.flod`, and `emu/tests/fixtures/diag-prom.dump` (`diag` / `check-diag`) |
 | [`prom/src/boot-prom.lisp`](../prom/src/boot-prom.lisp) | Top-level `:ifep-prom` module (`:entry boot-entry`, `:vma #xF8007162`) |
-| [`prom/src/hw-defs.lisp`](../prom/src/hw-defs.lisp) | Merlin-II PMA constants, DUSCC Ch.A/B, WD33C93A regs, Zone 31 globals & buffers |
+| [`prom/src/hw-defs.lisp`](../prom/src/hw-defs.lisp) | Merlin-II PMA constants, DUSCC Ch.A/B, WD33C93A regs, Zone 31 globals & buffers (incl. `VMA-BOOT-COLOR-STARTUP-DPN`) |
 | [`prom/src/entry.lisp`](../prom/src/entry.lisp) | Reset vector, Cache Mode 2, video/DUSCC init, Boot Comm & Spy block init, fatal halt |
 | [`prom/src/console.lisp`](../prom/src/console.lisp) | 1bpp VRAM text renderer (`OP_P_DPB`), Serial Ch.B TX/RX, SLB Ch.A keyboard decoder, `read-us-clock` |
 | [`prom/src/font8x8.lisp`](../prom/src/font8x8.lisp) | Clean-room 5×7-in-8×8 LSB-first ASCII bitmap font (`0x20..0x7E`) |
 | [`prom/src/scsi-wd33c93a.lisp`](../prom/src/scsi-wd33c93a.lisp) | WD33C93A + 32 KiB SRAM DMA ring driver (`INQUIRY`, `READ CAPACITY`, `READ(10)`) |
 | [`prom/src/fep-loader.lisp`](../prom/src/fep-loader.lisp) | Shared `.fep` Page 0 parser, 20-byte tag-first unpacker, ones-complement checksum |
-| [`prom/src/fepfs-boot.lisp`](../prom/src/fepfs-boot.lisp) | Multi-target `LABL`/`FEPF`/`FEPP` probe and `FEP<7+tid>:` disk loader |
+| [`prom/src/fepfs-boot.lisp`](../prom/src/fepfs-boot.lisp) | Multi-target `LABL`/`FEPF`/`FEPP` probe, `labl-color-startup-dpn` propagation (`0xF8000F37`), and `FEP<7+tid>:` disk loader |
 | [`prom/src/iso9660-boot.lisp`](../prom/src/iso9660-boot.lisp) | Multi-target ISO-9660 LBA 17/16 probe and `CART<7+tid>:` 2,048B → 1,280B reblocker |
 | [`prom/src/boot-main.lisp`](../prom/src/boot-main.lisp) | 3s countdown, SCSI `0..6` scanner, interactive selection menu, `FEP-STARTUP` handoff |
 | [`prom/overlays/ifep328-sdk.lisp`](../prom/overlays/ifep328-sdk.lisp) | IFEP 328 Kernel UID, resident service indirect cells, and hardware PMA constants |
 | [`prom/overlays/hello-overlay.lisp`](../prom/overlays/hello-overlay.lisp) | Sample dynamic `.flod` overlay implementing `Show Emulator Info` |
+| [`prom/diag/diag-prom.lisp`](../prom/diag/diag-prom.lisp) | Top-level clean-room Ivory Rev 4/4A Diagnostic PROM (`emu/tests/fixtures/diag-prom.dump`) for `test_diff_lockstep` |
+| [`prom/diag/diag-defs.lisp`](../prom/diag/diag-defs.lisp) | Diagnostic PROM mailbox (`0xF8008000..0xF8008003`), CRC-32 accumulator, and pass/fail helpers |
+| [`prom/diag/suite-arith-branch.lisp`](../prom/diag/suite-arith-branch.lisp) | Suites 0–1: ALU, bitfields, tags, all 8 `TYPE-MEMBER*`, all 16 conditional branches, and cross-page jumps |
+| [`prom/diag/suite-calls-stack.lisp`](../prom/diag/suite-calls-stack.lisp) | Suite 2: Deep call/return stack-cache spill/fill, odd/indirect/prefetch calls, and EVCP |
+| [`prom/diag/suite-lists-mem-pht.lisp`](../prom/diag/suite-lists-mem-pht.lisp) | Suites 3–4: CDR-coded lists, `ONE-Q`/`ELEMENT` forwarding, Zone 0 PHT collisions, page-fault restart, and SMC |
+| [`prom/diag/suite-fpa-hw.lisp`](../prom/diag/suite-fpa-hw.lisp) | Suite 5: Weitek W3x64 FPA float ops plus Merlin-II cache, LEDs, microsecond clock, and 1-bpp VRAM |
 
 ---
 

@@ -1,7 +1,7 @@
 # Portable Host I/O, MinGW-w64 & Wine CI, `s7` Scripting & `microui` Workbench Plan
 
 > [!NOTE] Status: `[DONE]` — Implemented
-> All four phases of this specification have been implemented in `emu/` and verified across native Linux, MinGW-w64 cross-builds (`nixos-26.11` / `pkgsCross.mingw-msvcrt-x86_64`), Wine 11 CI (`21/21` unit suites as of v0.9), and Nix packages. Since initial landing, VMEbus/color/PV expansion bumped the live ABI to `IVORY_CORE_ABI_VERSION = 5U` (leaving `MerlinBoard::_reserved[1047]`, `IvoryMem::_reserved[936]`, `IvoryCpu::_reserved[248]`). For live user and contributor documentation, see [docs/emulator/README.md](emulator/README.md) and [docs/emulator/gui-scripting-and-debug.md](emulator/gui-scripting-and-debug.md).
+> All four phases of this specification have been implemented in `emu/` and verified across native Linux, MinGW-w64 cross-builds (`nixos-26.11` / `pkgsCross.mingw-msvcrt-x86_64`), Wine 11 CI (`22/22` unit suites as of v0.9), and Nix packages. Since initial landing, VMEbus/color/PV expansion bumped the live ABI to `IVORY_CORE_ABI_VERSION = 5U` (leaving `MerlinBoard::_reserved[1047]`, `IvoryMem::_reserved[936]`, `IvoryCpu::_reserved[248]`). For live user and contributor documentation, see [docs/emulator/README.md](emulator/README.md) and [docs/emulator/gui-scripting-and-debug.md](emulator/gui-scripting-and-debug.md).
 
 > **Historical Specification**: Approved technical specification that guided phased implementation (`Phase 1` -> `Phase 2` -> `Phase 3` -> `Phase 4`).  
 > **Companion Specification**: Coordinates directly with [cpu-acceleration-plan.md](cpu-acceleration-plan.md), [genera-8.3-cdrom-install.md](genera-8.3-cdrom-install.md), [emu/AGENTS.md](../emu/AGENTS.md), and [AGENTS.md](../AGENTS.md).

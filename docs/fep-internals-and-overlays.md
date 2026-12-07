@@ -183,7 +183,7 @@ Although stock Symbolics overlays use Huffman-compressed `DTP-STRING-INSTANCE` (
 ## 6. Building, Injecting & Running a Custom `.flod` Overlay
 
 ```bash
-# 1. Assemble both the clean-room Boot PROM (custom-rom.dump: 9,860 B / 1,962 words)
+# 1. Assemble both the clean-room Boot PROM (custom-rom.dump: 9,975 B / 1,985 words)
 #    and the sample diagnostic overlay (custom-diag.flod: 509 B / 76 words)
 make -C prom all inspect
 

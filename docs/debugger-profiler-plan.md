@@ -1,6 +1,6 @@
 # Symbolic Ivory Disassembler, Live Debugger & Profiler Plan
 
-> **Status: `[DONE]` — Implemented** — All 5 phases implemented in the host shell (`SHELL_SRCS`) with zero `libivory_core` ABI changes and verified on Linux and Windows/Wine (`21/21` unit suites + `6/6` E2E as of v0.9; `16/16` at initial landing). See [`docs/ROADMAP.md`](ROADMAP.md) and [`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
+> **Status: `[DONE]` — Implemented** — All 5 phases implemented in the host shell (`SHELL_SRCS`) with zero `libivory_core` ABI changes and verified on Linux and Windows/Wine (`22/22` unit suites + `6/6` E2E as of v0.9; `16/16` at initial landing). See [`docs/ROADMAP.md`](ROADMAP.md) and [`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`) — Host Shell Only (zero `libivory_core` ABI changes)  
 **Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-compiler/disassemble.lisp`, `genera-original/sys.sct/i-sys/{sysdef.lisp,opdef.lisp}`, [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](instruction-set-lexicon.md)
