@@ -228,7 +228,8 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_serial_host$(EXE_EXT) \
 	$(BUILD_DIR)/test_ui_workbench$(EXE_EXT) \
 	$(BUILD_DIR)/test_bug_report$(EXE_EXT) \
-	$(BUILD_DIR)/test_disasm$(EXE_EXT)
+	$(BUILD_DIR)/test_disasm$(EXE_EXT) \
+	$(BUILD_DIR)/test_diff_lockstep$(EXE_EXT)
 
 .DEFAULT_GOAL := all
 .PHONY: all core tests-build test test-e2e dist-win test-win test-e2e-win clean
@@ -341,6 +342,9 @@ $(BUILD_DIR)/test_bug_report$(EXE_EXT): $(TEST_DIR)/test_bug_report.c $(OBJ_DIR)
 
 $(BUILD_DIR)/test_disasm$(EXE_EXT): $(TEST_DIR)/test_disasm.c $(OBJ_DIR)/ivory_disasm.o $(OBJ_DIR)/ivory_sym_walk.o $(OBJ_DIR)/core_loader.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_disasm.c $(OBJ_DIR)/ivory_disasm.o $(OBJ_DIR)/ivory_sym_walk.o $(OBJ_DIR)/core_loader.o $(DL_LIBS) $(TEST_BASE_LIBS)
+
+$(BUILD_DIR)/test_diff_lockstep$(EXE_EXT): $(TEST_DIR)/test_diff_lockstep.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/ivory_disasm.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_diff_lockstep.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/ivory_disasm.o $(DL_LIBS) $(BASE_LDFLAGS)
 
 $(BUILD_DIR) $(OBJ_DIR) $(CORE_OBJ_DIR) $(TEST_OBJ_DIR) $(VENDOR_OBJ_DIR):
 	mkdir -p $@

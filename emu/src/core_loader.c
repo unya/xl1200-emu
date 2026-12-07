@@ -25,6 +25,10 @@ _Static_assert(IVORY_CORE_ABI_VERSION == 5U, "core_loader expects Ivory Core ABI
 #  include <sys/stat.h>
 #endif
 
+/* Process-wide monotonic ID so multiple IvoryCoreLoader instances in the same
+ * process never overwrite each other's dlopen()-mapped temporary core images. */
+static uint32_t g_core_tmp_seq = 0U;
+
 static void set_err(char *err_buf, size_t err_cap, const char *fmt, ...) {
     if (!err_buf || err_cap == 0U) {
         return;
@@ -245,9 +249,10 @@ IvoryStatus ivory_core_loader_reload(IvoryCoreLoader *loader, const char *so_pat
     }
 
     uint32_t next_gen = loader->generation + 1U;
+    uint32_t seq      = __atomic_add_fetch(&g_core_tmp_seq, 1U, __ATOMIC_RELAXED);
     char tmp_path[512];
-    int tw = snprintf(tmp_path, sizeof(tmp_path), "%s/ivory-core-%u-%u%s",
-                      tmp_dir, (unsigned)emu_pid(), next_gen, IVORY_CORE_EXT);
+    int tw = snprintf(tmp_path, sizeof(tmp_path), "%s/ivory-core-%u-%u-%u%s",
+                      tmp_dir, (unsigned)emu_pid(), seq, next_gen, IVORY_CORE_EXT);
     if (tw <= 0 || (size_t)tw >= sizeof(tmp_path)) {
         set_err(err_buf, err_cap, "temp path overflow");
         return IVORY_ERR_INVALID_ARG;
