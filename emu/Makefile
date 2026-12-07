@@ -28,9 +28,9 @@ endif
 
 ifeq ($(ISA_MODE),runtime)
 ifeq ($(TARGET_OS),windows)
-AVX512_TU_FLAGS := -march=znver4
+AVX512_TU_FLAGS := -mbmi -mbmi2 -mavx512f -mavx512dq -mavx512bw -mavx512vl -mavx512vbmi -mavx512vbmi2 -mavx512bitalg
 else ifneq ($(filter x86_64 amd64,$(HOST_ARCH)),)
-AVX512_TU_FLAGS := -march=znver4
+AVX512_TU_FLAGS := -mbmi -mbmi2 -mavx512f -mavx512dq -mavx512bw -mavx512vl -mavx512vbmi -mavx512vbmi2 -mavx512bitalg
 endif
 endif
 

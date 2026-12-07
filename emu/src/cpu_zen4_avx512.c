@@ -3,9 +3,10 @@
  *
  * cpu_zen4_avx512.c — Stateless Runtime CPUID/XGETBV Dispatch & Zen 4 AVX-512 C Kernels
  *
- * Compiled with -march=znver4 under ISA_MODE=runtime on x86_64 (Linux GCC &
- * Windows MinGW-w64). ivory_host_select_tier() is pinned to baseline x86-64
- * (no-avx/no-avx2/no-avx512f) so capability detection never executes AVX/AVX-512
+ * Compiled with explicit BMI1/BMI2/AVX-512 feature flags under ISA_MODE=runtime
+ * on x86_64 (Linux GCC & Windows MinGW-w64) matching cpu_detect_zen4_avx512().
+ * ivory_host_select_tier() and cpu_detect_zen4_avx512() are pinned to baseline
+ * x86-64 (arch=x86-64) so capability detection never executes BMI/AVX/AVX-512
  * instructions on older CPUs. Under ISA_MODE=portable (-DIVORY_FORCE_PORTABLE=1)
  * or non-x86_64 hosts, every entry point compiles cleanly to pure C11 fallbacks.
  *
@@ -28,7 +29,7 @@
 #include <immintrin.h>
 
 #if defined(__GNUC__) || defined(__clang__)
-#define IVORY_BASELINE_X64 __attribute__((target("no-avx,no-avx2,no-avx512f")))
+#define IVORY_BASELINE_X64 __attribute__((target("arch=x86-64,no-bmi,no-bmi2,no-avx,no-avx2,no-avx512f,no-avx512dq,no-avx512bw,no-avx512vl,no-avx512vbmi,no-avx512vbmi2,no-avx512bitalg")))
 #else
 #define IVORY_BASELINE_X64
 #endif

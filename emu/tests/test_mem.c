@@ -1251,8 +1251,9 @@ static uint64_t test_xorshift64(uint64_t *state) {
 static void test_avx512_pht_hash_and_bucket_probe_parity(void) {
     uint8_t host_tier = ivory_host_select_tier();
 
-    /* 1. 1M-VMA randomized + 32 basis bit parity: ivory_pht_hash vs ivory_pht_hash_avx512 */
-    assert(ivory_pht_hash_avx512(0U) == ivory_pht_hash(0U));
+    if (host_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) {
+        /* 1. 1M-VMA randomized + 32 basis bit parity: ivory_pht_hash vs ivory_pht_hash_avx512 */
+        assert(ivory_pht_hash_avx512(0U) == ivory_pht_hash(0U));
     for (uint32_t b = 0U; b < 32U; b++) {
         uint32_t v = UINT32_C(1) << b;
         assert(ivory_pht_hash_avx512(v) == ivory_pht_hash(v));
@@ -1364,6 +1365,7 @@ static void test_avx512_pht_hash_and_bucket_probe_parity(void) {
             assert(e_ref.pht1.raw == e_avx.pht1.raw);
         }
     }
+    } /* host_tier >= IVORY_ACCEL_AVX512_C */
 
     /* 3. End-to-end mem.c PHT lookup & write-sync parity: PORTABLE64 vs host_tier */
     const uint8_t tiers[2] = { IVORY_ACCEL_PORTABLE64, host_tier };

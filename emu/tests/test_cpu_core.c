@@ -2641,6 +2641,10 @@ static void test_avx512_decode_and_pht_parity(void) {
 
     set_test_env_var("IVORY_ACCEL", had_env ? saved_env : NULL);
 
+    if (auto_tier < (uint8_t)IVORY_ACCEL_AVX512_C) {
+        return;
+    }
+
     /* 2. Bit-exact memcmp parity: ivory_decode_page_scalar vs ivory_decode_page_avx512 */
     IvoryDecodedPage dp_scalar;
     IvoryDecodedPage dp_avx512;
