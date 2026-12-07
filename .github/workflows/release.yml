@@ -81,9 +81,6 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Enable Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
-
       - name: Build and run Linux unit test suite
         env:
           SDL_VIDEODRIVER: dummy
@@ -150,17 +147,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup MSYS2 (MINGW64)
+      - name: Setup MSYS2 (UCRT64)
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-binutils
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-sdl3
-            mingw-w64-x86_64-libslirp
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-libslirp
             make
             zip
             unzip
@@ -189,7 +186,7 @@ jobs:
           set -euo pipefail
           NCPU="$(nproc)"
           make -C emu TARGET_OS=windows CC=gcc OBJDUMP=objdump -j"${NCPU}" all
-          make -C emu TARGET_OS=windows CC=gcc OBJDUMP=objdump WIN_DLL_SEARCH_PATH="/mingw64/bin" dist-win
+          make -C emu TARGET_OS=windows CC=gcc OBJDUMP=objdump WIN_DLL_SEARCH_PATH="/ucrt64/bin" dist-win
           make -C emu TARGET_OS=windows CC=gcc OBJDUMP=objdump test
 
       - name: Stage unpack-and-run Windows archive and smoke-test

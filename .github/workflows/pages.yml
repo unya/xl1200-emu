@@ -10,8 +10,7 @@ on:
       - "docs/assets/**"
       - "docs/assets/screenshots/**"
       - "scripts/assets.tsv"
-      - "flake.nix"
-      - "flake.lock"
+      - "README.md"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -33,9 +32,6 @@ jobs:
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
-
-      - name: Enable Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
 
       - name: Build static site via Nix (.#site)
         run: nix build .#site -o _site

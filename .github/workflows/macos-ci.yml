@@ -1,12 +1,6 @@
 name: macOS CI
 
 on:
-  push:
-    branches: ["master"]
-    tags: ["v*"]
-    paths:
-      - "emu/**"
-      - ".github/workflows/macos-ci.yml"
   pull_request:
     paths:
       - "emu/**"
