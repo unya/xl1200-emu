@@ -56,9 +56,22 @@ static bool resolve_default_core_path(char *out, size_t out_cap) {
         return false;
     }
 
+    const char *env_core = getenv("IVORY_CORE_SO");
+    if (env_core && env_core[0] != '\0' && file_is_readable(env_core)) {
+        int w = snprintf(out, out_cap, "%s", env_core);
+        if (w > 0 && (size_t)w < out_cap) {
+            return true;
+        }
+    }
+
     char exe_dir[512];
     if (emu_exe_dir(exe_dir, sizeof(exe_dir))) {
         int w = snprintf(out, out_cap, "%s/%s", exe_dir, IVORY_CORE_FILENAME);
+        if (w > 0 && (size_t)w < out_cap && file_is_readable(out)) {
+            return true;
+        }
+        /* Support linux-bundle where /proc/self/exe is <root>/lib/ld-linux*.so.* */
+        w = snprintf(out, out_cap, "%s/../bin/%s", exe_dir, IVORY_CORE_FILENAME);
         if (w > 0 && (size_t)w < out_cap && file_is_readable(out)) {
             return true;
         }

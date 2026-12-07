@@ -35,7 +35,7 @@ endif
 endif
 
 ifeq ($(TARGET_OS),windows)
-CC := x86_64-w64-mingw32-gcc
+CC ?= x86_64-w64-mingw32-gcc
 OBJDUMP ?= x86_64-w64-mingw32-objdump
 CORE_OPT_FLAGS ?= -O3 -funroll-loops
 BUILD_DIR := build-win
@@ -373,7 +373,7 @@ dist-win:
 	mkdir -p "$$DIST_DIR"; \
 	cp build-win/ivory-xl1200.exe build-win/libivory_core.dll build-win/ivory-fep-convert.exe xl1200.scm.example "$$DIST_DIR/"; \
 	SEARCH_PATH="$${WIN_DLL_SEARCH_PATH:-}"; \
-	GCC_DIRS="$$(x86_64-w64-mingw32-gcc -print-search-dirs 2>/dev/null | sed -n 's/^libraries: =//p' || true)"; \
+	GCC_DIRS="$$($(CC) -print-search-dirs 2>/dev/null | sed -n 's/^libraries: =//p' || true)"; \
 	if [ -n "$$GCC_DIRS" ]; then \
 		SEARCH_PATH="$${SEARCH_PATH:+$${SEARCH_PATH}:}$$GCC_DIRS"; \
 	fi; \

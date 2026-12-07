@@ -11,13 +11,36 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+pick_first_file() {
+    for p in "$@"; do
+        if [[ -f "$p" ]]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    printf '%s\n' "$1"
+}
+
 EMU_DIR="${REPO_ROOT}/emu"
-EMU_BIN="${XL1200_EMU_BIN:-${EMU_DIR}/build/ivory-xl1200}"
-CONVERT_BIN="${XL1200_CONVERT_BIN:-${EMU_DIR}/build/ivory-fep-convert}"
+EMU_BIN="${XL1200_EMU_BIN:-$(pick_first_file \
+    "${EMU_DIR}/build/ivory-xl1200" \
+    "${REPO_ROOT}/ivory-xl1200" \
+    "${REPO_ROOT}/ivory-xl1200.exe")}"
+CONVERT_BIN="${XL1200_CONVERT_BIN:-$(pick_first_file \
+    "${EMU_DIR}/build/ivory-fep-convert" \
+    "${REPO_ROOT}/ivory-fep-convert" \
+    "${REPO_ROOT}/ivory-fep-convert.exe")}"
 CTL_BIN="${XL1200_CTL_BIN:-${SCRIPT_DIR}/xl1200-ctl.sh}"
 
-DISK_PATH="${XL1200_DISK:-${EMU_DIR}/disks/xl1200_clean_fep0.raw}"
-ROM_PATH="${XL1200_ROM:-${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump}"
+if [[ -d "${EMU_DIR}" ]]; then
+    DISK_PATH="${XL1200_DISK:-${EMU_DIR}/disks/xl1200_clean_fep0.raw}"
+else
+    DISK_PATH="${XL1200_DISK:-${REPO_ROOT}/disks/xl1200_clean_fep0.raw}"
+fi
+ROM_PATH="${XL1200_ROM:-$(pick_first_file \
+    "${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump" \
+    "${REPO_ROOT}/prom/custom-rom.dump" \
+    "${REPO_ROOT}/prom/build/custom-rom.dump")}"
 CDROM_PATH="${XL1200_CDROM:-${REPO_ROOT}/macivory/macivory_cdrom.iso}"
 
 SIZE_MB="512"

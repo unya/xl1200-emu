@@ -13,7 +13,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-EMU_BIN="${XL1200_EMU_BIN:-${REPO_ROOT}/emu/build/ivory-xl1200}"
+pick_first_file() {
+    for p in "$@"; do
+        if [[ -f "$p" ]]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    printf '%s\n' "$1"
+}
+
+EMU_BIN="${XL1200_EMU_BIN:-$(pick_first_file \
+    "${REPO_ROOT}/emu/build/ivory-xl1200" \
+    "${REPO_ROOT}/ivory-xl1200" \
+    "${REPO_ROOT}/ivory-xl1200.exe")}"
 SCM_SCRIPT="${SCRIPT_DIR}/genera-autoinstall.scm"
 PATCH_BUILDER="${SCRIPT_DIR}/build-xl1200-patch-tape.sh"
 
@@ -25,7 +38,10 @@ SIZE_MB=""
 LMFS_BLOCKS=""
 PAGING_BLOCKS=""
 RAM_MW=""
-ROM_PATH="${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump"
+ROM_PATH="$(pick_first_file \
+    "${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump" \
+    "${REPO_ROOT}/prom/custom-rom.dump" \
+    "${REPO_ROOT}/prom/build/custom-rom.dump")"
 CDROM_PATH="${REPO_ROOT}/macivory/macivory_cdrom.iso"
 PATCHES_DISK="/tmp/xl1200-netlab/patches-fep.raw"
 DECNET_ISO=""

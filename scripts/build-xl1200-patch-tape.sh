@@ -59,6 +59,14 @@ create_fep_disk=""
 fep_size_mb=4
 simh_tap=""
 fep_convert="$ROOT/emu/build/ivory-fep-convert"
+if [[ ! -x "$fep_convert" ]]; then
+  for _cand in "$ROOT/ivory-fep-convert" "$ROOT/ivory-fep-convert.exe" "$ROOT/bin/ivory-fep-convert"; do
+    if [[ -f "$_cand" ]]; then
+      fep_convert="$_cand"
+      break
+    fi
+  done
+fi
 
 usage() {
   sed -n '3,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'

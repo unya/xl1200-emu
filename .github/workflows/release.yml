@@ -1,0 +1,379 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label for dry-run artifact naming (e.g. v0.9)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  boot-prom:
+    name: Clean-Room Boot PROM
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install SBCL
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sbcl
+
+      - name: Assemble clean-room Boot PROM, overlay, and verify diagnostic PROM
+        run: |
+          make -C prom all check-diag
+          ls -la prom/build/
+
+      - name: Upload clean-room Boot PROM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-prom
+          retention-days: 7
+          path: |
+            prom/build/custom-rom.dump
+            prom/build/115988-custom.bin
+            prom/build/115989-custom.bin
+            prom/build/custom-diag.flod
+
+  linux-bundle:
+    name: Linux Bundle (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "amd64"
+            arch: amd64
+            nix_arch: x86_64
+            runner: ubuntu-24.04
+          # Multi-arch ready: uncomment to publish Linux arm64 bundles as well.
+          # - label: "arm64"
+          #   arch: arm64
+          #   nix_arch: aarch64
+          #   runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version tag
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+          else
+            VER="${{ inputs.tag || 'dev' }}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Enable Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build and run Linux unit test suite
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          nix develop --command make -C emu -j"$(nproc)" all test
+
+      - name: Build self-contained Linux bundle (.#linux-bundle)
+        run: |
+          nix build .#linux-bundle -o result-linux-bundle
+          ls -la result-linux-bundle/
+
+      - name: Package versioned archive and smoke-test unpacked bundle
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          NIX_ARCH: ${{ matrix.nix_arch }}
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          set -euo pipefail
+          STAGE_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_ROOT"' EXIT
+
+          # Unpack Nix bundle and re-stamp with the versioned top-level directory
+          tar -xzf "result-linux-bundle/ivory-xl1200-linux-${NIX_ARCH}.tar.gz" -C "$STAGE_ROOT"
+          BUNDLE_DIR="ivory-xl1200-${VERSION}-linux-${ARCH}"
+          mv "$STAGE_ROOT/ivory-xl1200-linux-${NIX_ARCH}" "$STAGE_ROOT/$BUNDLE_DIR"
+
+          # Verify unpacked bundle runs standalone from an unrelated working directory
+          (
+            cd /tmp
+            "$STAGE_ROOT/$BUNDLE_DIR/ivory-xl1200" --help > /dev/null
+            "$STAGE_ROOT/$BUNDLE_DIR/ivory-fep-convert" --help > /dev/null
+            "$STAGE_ROOT/$BUNDLE_DIR/ivory-xl1200" --headless --no-debug-sock \
+              --config "$STAGE_ROOT/$BUNDLE_DIR/xl1200.scm" \
+              --eval '(if (member "genera-autoinstall" (map (lambda (a) (symbol->string (car a))) *emu-actions*)) (display "ACTIONS_OK\n") (error "missing genera-autoinstall action"))' \
+              --steps 5000 | grep -q "ACTIONS_OK"
+          )
+
+          mkdir -p release-out
+          tar -C "$STAGE_ROOT" -czf "release-out/${BUNDLE_DIR}.tar.gz" "$BUNDLE_DIR"
+          cp "result-linux-bundle/ivory-xl1200-linux-${NIX_ARCH}.run" "release-out/${BUNDLE_DIR}.run"
+          chmod +x "release-out/${BUNDLE_DIR}.run"
+          ls -lh release-out/
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          retention-days: 7
+          path: release-out/*
+
+  windows:
+    name: Windows (x86_64)
+    needs: [boot-prom]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (MINGW64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-sdl3
+            mingw-w64-x86_64-libslirp
+            make
+            zip
+            unzip
+
+      - name: Download clean-room Boot PROM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: boot-prom
+          path: prom/build
+
+      - name: Determine release version tag
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+          else
+            VER="${{ inputs.tag || 'dev' }}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Windows binaries, DLL bundle, and run native unit tests
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          set -euo pipefail
+          NCPU="$(nproc)"
+          make -C emu TARGET_OS=windows CC=gcc OBJDUMP=objdump -j"${NCPU}" all
+          make -C emu TARGET_OS=windows CC=gcc OBJDUMP=objdump WIN_DLL_SEARCH_PATH="/mingw64/bin" dist-win
+          make -C emu TARGET_OS=windows CC=gcc OBJDUMP=objdump test
+
+      - name: Stage unpack-and-run Windows archive and smoke-test
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="ivory-xl1200-${VERSION}-windows-x86_64"
+          STAGE_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_ROOT"' EXIT
+
+          mkdir -p "$STAGE_ROOT/$BUNDLE_DIR"
+          cp -r emu/build-win/dist/* "$STAGE_ROOT/$BUNDLE_DIR/"
+
+          sh scripts/stage-release-extras.sh \
+            --stage "$STAGE_ROOT/$BUNDLE_DIR" \
+            --prom-dir prom/build \
+            --platform windows \
+            --arch x86_64 \
+            --version "$VERSION" \
+            --repo-root "$PWD"
+
+          # Verify unpacked Windows bundle runs standalone (with only Windows system PATH)
+          (
+            cd "$STAGE_ROOT/$BUNDLE_DIR"
+            ./ivory-xl1200.exe --help > /dev/null
+            ./ivory-fep-convert.exe --help > /dev/null
+            ./ivory-xl1200.exe --headless --no-debug-pipe \
+              --config xl1200.scm \
+              --eval '(if (member "genera-autoinstall" (map (lambda (a) (symbol->string (car a))) *emu-actions*)) (display "ACTIONS_OK\n") (error "missing genera-autoinstall action"))' \
+              --steps 5000 | grep -q "ACTIONS_OK"
+          )
+
+          mkdir -p release-out
+          (cd "$STAGE_ROOT" && zip -rq "$OLDPWD/release-out/${BUNDLE_DIR}.zip" "$BUNDLE_DIR")
+          ls -lh release-out/
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          retention-days: 7
+          path: release-out/*
+
+  macos:
+    name: macOS (${{ matrix.label }})
+    needs: [boot-prom]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "Apple Silicon (arm64)"
+            runner: macos-15
+            arch: arm64
+          - label: "Intel (x86_64)"
+            runner: macos-15-intel
+            arch: x86_64
+
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      SDL_VIDEODRIVER: "dummy"
+      SDL_AUDIODRIVER: "dummy"
+      TMPDIR: "/tmp"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies via Homebrew
+        run: |
+          brew install pkg-config sdl3 libslirp
+          BREW_PREFIX="$(brew --prefix)"
+          echo "HOMEBREW_PREFIX=${BREW_PREFIX}" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=${BREW_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/share/pkgconfig" >> "$GITHUB_ENV"
+          echo "${BREW_PREFIX}/bin" >> "$GITHUB_PATH"
+
+      - name: Download clean-room Boot PROM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: boot-prom
+          path: prom/build
+
+      - name: Determine release version tag
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+          else
+            VER="${{ inputs.tag || 'dev' }}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build macOS binaries, verify Mach-O hygiene, and run unit tests
+        run: |
+          set -euo pipefail
+          NCPU="$(sysctl -n hw.ncpu)"
+          make -C emu CC=clang -j"${NCPU}" all tests-build
+          if otool -L emu/build/libivory_core.so | grep -iE 'SDL3|slirp|glib'; then
+            echo "ERROR: libivory_core.so must not link SDL3, libslirp, or glib" >&2
+            exit 1
+          fi
+          EXPORTS="$(nm -gU emu/build/libivory_core.so | awk 'NF >= 3 { print $3 }')"
+          if [ "$EXPORTS" != "_ivory_core_get_api" ]; then
+            echo "ERROR: expected sole export _ivory_core_get_api, got: $EXPORTS" >&2
+            exit 1
+          fi
+          make -C emu CC=clang test
+
+      - name: Stage self-contained macOS archive and smoke-test
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="ivory-xl1200-${VERSION}-macos-${ARCH}"
+          STAGE_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_ROOT"' EXIT
+
+          mkdir -p "$STAGE_ROOT/$BUNDLE_DIR"
+          cp emu/build/ivory-xl1200 emu/build/libivory_core.so emu/build/ivory-fep-convert \
+            "$STAGE_ROOT/$BUNDLE_DIR/"
+
+          bash scripts/bundle-macos-dylibs.sh "$STAGE_ROOT/$BUNDLE_DIR"
+
+          sh scripts/stage-release-extras.sh \
+            --stage "$STAGE_ROOT/$BUNDLE_DIR" \
+            --prom-dir prom/build \
+            --platform macos \
+            --arch "$ARCH" \
+            --version "$VERSION" \
+            --repo-root "$PWD"
+
+          # Smoke-test unpacked archive from /tmp (unrelated CWD)
+          (
+            cd /tmp
+            "$STAGE_ROOT/$BUNDLE_DIR/ivory-xl1200" --help > /dev/null
+            "$STAGE_ROOT/$BUNDLE_DIR/ivory-fep-convert" --help > /dev/null
+            "$STAGE_ROOT/$BUNDLE_DIR/ivory-xl1200" --headless --no-debug-sock \
+              --config "$STAGE_ROOT/$BUNDLE_DIR/xl1200.scm" \
+              --eval '(if (member "genera-autoinstall" (map (lambda (a) (symbol->string (car a))) *emu-actions*)) (display "ACTIONS_OK\n") (error "missing genera-autoinstall action"))' \
+              --steps 5000 | grep -q "ACTIONS_OK"
+          )
+
+          mkdir -p release-out
+          tar -C "$STAGE_ROOT" -czf "release-out/${BUNDLE_DIR}.tar.gz" "$BUNDLE_DIR"
+          ls -lh release-out/
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          retention-days: 7
+          path: release-out/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [boot-prom, linux-bundle, windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all platform release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release-assets/*

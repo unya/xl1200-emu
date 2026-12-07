@@ -675,6 +675,50 @@ int main(void) {
         serial_host_destroy(&sh);
     }
 
+    /* 7. Verify genera-autoinstall.scm loads cleanly in GUI Action mode via *load-path* */
+    {
+        static const char *const k_auto_cands[] = {
+            "../scripts/genera-autoinstall.scm",
+            "scripts/genera-autoinstall.scm"
+        };
+        const char *auto_path = NULL;
+        for (size_t i = 0U; i < sizeof(k_auto_cands) / sizeof(k_auto_cands[0]); i++) {
+            if (path_exists(k_auto_cands[i])) {
+                auto_path = k_auto_cands[i];
+                break;
+            }
+        }
+        if (auto_path != NULL) {
+            char loader_scm[512];
+            snprintf(loader_scm, sizeof(loader_scm), "%s/xl1200_test_autoinstall_%u.scm",
+                     tmp_dir, (unsigned)emu_pid());
+            FILE *lf = fopen(loader_scm, "wb");
+            ASSERT_TRUE(lf != NULL, "failed to create temp autoinstall loader scm");
+            fprintf(lf,
+                    "(define *xl-gui-action-mode* #t)\n"
+                    "(load \"%s\")\n",
+                    auto_path);
+            fclose(lf);
+
+            ASSERT_TRUE(emu_script_eval_file(sc, loader_scm, err, sizeof(err)), err);
+            (void)emu_unlink_file(loader_scm);
+
+            bool found_auto_action = false;
+            size_t n_act = emu_script_action_count(sc);
+            for (size_t i = 0U; i < n_act; i++) {
+                EmuScriptAction act;
+                if (emu_script_action_get(sc, i, &act) &&
+                    strcmp(act.sym, "genera-autoinstall") == 0) {
+                    found_auto_action = true;
+                    break;
+                }
+            }
+            ASSERT_TRUE(found_auto_action,
+                        "genera-autoinstall action was not registered in GUI action mode");
+            printf("PASS: genera-autoinstall.scm GUI Actions menu registration\n");
+        }
+    }
+
     emu_script_destroy(sc);
     debug_ctl_close(&dbg);
     ivory_ckpt_destroy(&ckpts);

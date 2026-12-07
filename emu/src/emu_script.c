@@ -3440,6 +3440,9 @@ bool emu_script_eval_file(EmuScriptCtx *sc, const char *path,
     char prev_base[512];
     safe_copy(prev_base, sizeof(prev_base), sc->base_dir);
     extract_dirname(path, sc->base_dir, sizeof(sc->base_dir));
+    if (sc->base_dir[0] != '\0') {
+        s7_add_to_load_path(sc->s7, sc->base_dir);
+    }
 
     sc->has_error = false;
     sc->last_error[0] = '\0';

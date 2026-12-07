@@ -15,23 +15,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-EMU_BIN="${XL1200_EMU_BIN:-${REPO_ROOT}/emu/build/ivory-xl1200}"
-CONVERT_BIN="${XL1200_CONVERT_BIN:-${REPO_ROOT}/emu/build/ivory-fep-convert}"
-RUNNER="${SCRIPT_DIR}/run-genera-autoinstall.sh"
-PATCH_BUILDER="${SCRIPT_DIR}/build-xl1200-patch-tape.sh"
-
-# 1.2G (1200 MiB = 983,040 FEPFS blocks @ 1280B) default sizing budget:
-#   - Base Disk Restore + 160,000-block paging : ~205,260 blks (~250.6 MiB)
-#   - Local LMFS partition (112,500 records)   :  450,000 blks ( 549.3 MiB)
-#   - Free FEPFS headroom for saved worlds     : ~327,780 blks (~400.1 MiB)
-DISK_PATH="${REPO_ROOT}/emu/disks/genera83-complete-1.2g.raw"
-SIZE_MB="1200"
-LMFS_BLOCKS="450000"
-PAGING_BLOCKS="160000"
-# Genera 8.3 l-sys/disk-save.lisp stores MMPT frame indices in an art-16b array
-# (max 65,535 -> 16 MW physical RAM); higher RAM wraps PPN 65536 -> 0 during disk-save.
-RAM_MW="16"
-
 pick_first_file() {
     for p in "$@"; do
         if [[ -f "$p" ]]; then
@@ -42,8 +25,37 @@ pick_first_file() {
     printf '%s\n' "$1"
 }
 
+EMU_BIN="${XL1200_EMU_BIN:-$(pick_first_file \
+    "${REPO_ROOT}/emu/build/ivory-xl1200" \
+    "${REPO_ROOT}/ivory-xl1200" \
+    "${REPO_ROOT}/ivory-xl1200.exe")}"
+CONVERT_BIN="${XL1200_CONVERT_BIN:-$(pick_first_file \
+    "${REPO_ROOT}/emu/build/ivory-fep-convert" \
+    "${REPO_ROOT}/ivory-fep-convert" \
+    "${REPO_ROOT}/ivory-fep-convert.exe")}"
+RUNNER="${SCRIPT_DIR}/run-genera-autoinstall.sh"
+PATCH_BUILDER="${SCRIPT_DIR}/build-xl1200-patch-tape.sh"
+
+# 1.2G (1200 MiB = 983,040 FEPFS blocks @ 1280B) default sizing budget:
+#   - Base Disk Restore + 160,000-block paging : ~205,260 blks (~250.6 MiB)
+#   - Local LMFS partition (112,500 records)   :  450,000 blks ( 549.3 MiB)
+#   - Free FEPFS headroom for saved worlds     : ~327,780 blks (~400.1 MiB)
+if [[ -d "${REPO_ROOT}/emu" ]]; then
+    DISK_PATH="${REPO_ROOT}/emu/disks/genera83-complete-1.2g.raw"
+else
+    DISK_PATH="${REPO_ROOT}/disks/genera83-complete-1.2g.raw"
+fi
+SIZE_MB="1200"
+LMFS_BLOCKS="450000"
+PAGING_BLOCKS="160000"
+# Genera 8.3 l-sys/disk-save.lisp stores MMPT frame indices in an art-16b array
+# (max 65,535 -> 16 MW physical RAM); higher RAM wraps PPN 65536 -> 0 during disk-save.
+RAM_MW="16"
+
 ROM_PATH="$(pick_first_file \
-    "${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump")"
+    "${REPO_ROOT}/ivory-fep-roms/fep330/rom.dump" \
+    "${REPO_ROOT}/prom/custom-rom.dump" \
+    "${REPO_ROOT}/prom/build/custom-rom.dump")"
 CDROM_995854="$(pick_first_file \
     "${REPO_ROOT}/macivory/macivory_cdrom.iso" \
     "${REPO_ROOT}/macivory/Symbolics/995854/995854.cue")"

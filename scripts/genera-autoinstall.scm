@@ -1717,10 +1717,12 @@
        (auto/fail "main" (format #f "unknown XL_PHASE '~A'" phase))))
     (auto/log "main" "ALL REQUESTED PHASES COMPLETE.")))
 
-(if (auto/env-bool "XL_GUI_ACTION" #f)
+(if (or (auto/env-bool "XL_GUI_ACTION" #f)
+        (and (defined? '*xl-gui-action-mode*) *xl-gui-action-mode*))
     (begin
       (define-action genera-autoinstall
-        (:label "Run Genera 8.3 Auto-Install" :menu "Tools")
+        (:label "Run Genera 8.3 Auto-Install" :menu "Actions")
+        (set! *cfg* (auto/cfg))
         (auto/run))
       (auto/log "main" "GUI action mode: registered 'genera-autoinstall'"))
     (auto/run))

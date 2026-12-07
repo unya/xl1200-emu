@@ -3587,6 +3587,12 @@ static bool find_default_config_scm(char *out_path, size_t out_cap) {
         if (n > 0 && (size_t)n < out_cap && file_exists_readable(out_path)) {
             return true;
         }
+        /* Support self-contained bundle layouts where the ELF or ld-linux lives in
+         * <bundle>/bin/ or <bundle>/lib/ and xl1200.scm sits at <bundle>/xl1200.scm. */
+        n = snprintf(out_path, out_cap, "%s/../xl1200.scm", exe_dir);
+        if (n > 0 && (size_t)n < out_cap && file_exists_readable(out_path)) {
+            return true;
+        }
         if (out_cap > 0U) {
             out_path[0] = '\0';
         }

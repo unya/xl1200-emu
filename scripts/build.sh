@@ -149,11 +149,12 @@ build_linux() {
 
 build_windows() {
     echo "==> Cross-compiling Windows x86_64 distribution via Nix .#mingw..."
-    local make_targets="all dist-win"
+    (cd "${REPO_ROOT}" && nix develop --command make -C prom prom overlay)
+    (cd "${REPO_ROOT}" && nix develop .#mingw --command make -C emu TARGET_OS=windows -j"$(nproc)" all)
+    (cd "${REPO_ROOT}" && nix develop .#mingw --command make -C emu TARGET_OS=windows dist-win)
     if [[ "${RUN_TESTS}" -eq 1 ]]; then
-        make_targets="all dist-win test-win"
+        (cd "${REPO_ROOT}" && nix develop .#mingw --command make -C emu TARGET_OS=windows test-win)
     fi
-    (cd "${REPO_ROOT}" && nix develop .#mingw --command make -C emu TARGET_OS=windows -j"$(nproc)" ${make_targets})
 
     local zip_path="${OUT_DIR}/ivory-xl1200-windows-x86_64.zip"
     rm -f "${zip_path}"
@@ -162,23 +163,30 @@ build_windows() {
     trap 'rm -rf "${tmp_stage}"' RETURN
     mkdir -p "${tmp_stage}/ivory-xl1200-windows-x86_64"
     cp -r "${REPO_ROOT}/emu/build-win/dist/"* "${tmp_stage}/ivory-xl1200-windows-x86_64/"
-    cp -f "${REPO_ROOT}/LICENSE" "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${tmp_stage}/ivory-xl1200-windows-x86_64/"
+    sh "${REPO_ROOT}/scripts/stage-release-extras.sh" \
+        --stage "${tmp_stage}/ivory-xl1200-windows-x86_64" \
+        --prom-dir "${REPO_ROOT}/prom/build" \
+        --platform windows \
+        --arch x86_64 \
+        --repo-root "${REPO_ROOT}"
 
     (cd "${tmp_stage}" && nix develop "${REPO_ROOT}" --command zip -rq "${zip_path}" ivory-xl1200-windows-x86_64)
     echo "==> Windows x86_64 archive created: ${zip_path}"
 }
 
 build_linux_bundle() {
-    echo "==> Building self-contained Linux x86_64 bundle via Nix (.#linux-bundle)..."
+    local host_arch
+    host_arch="$(uname -m)"
+    echo "==> Building self-contained Linux ${host_arch} bundle via Nix (.#linux-bundle)..."
     local out_link="${OUT_DIR}/.result-linux-bundle"
     (cd "${REPO_ROOT}" && nix build .#linux-bundle -o "${out_link}")
-    cp -f "${out_link}/ivory-xl1200-linux-x86_64.tar.gz" "${OUT_DIR}/"
-    cp -f "${out_link}/ivory-xl1200-linux-x86_64.run" "${OUT_DIR}/"
-    chmod +x "${OUT_DIR}/ivory-xl1200-linux-x86_64.run"
+    cp -f "${out_link}/ivory-xl1200-linux-${host_arch}.tar.gz" "${OUT_DIR}/"
+    cp -f "${out_link}/ivory-xl1200-linux-${host_arch}.run" "${OUT_DIR}/"
+    chmod +x "${OUT_DIR}/ivory-xl1200-linux-${host_arch}.run"
     rm -f "${out_link}"
     echo "==> Self-contained Linux bundles written:"
-    echo "    ${OUT_DIR}/ivory-xl1200-linux-x86_64.tar.gz"
-    echo "    ${OUT_DIR}/ivory-xl1200-linux-x86_64.run"
+    echo "    ${OUT_DIR}/ivory-xl1200-linux-${host_arch}.tar.gz"
+    echo "    ${OUT_DIR}/ivory-xl1200-linux-${host_arch}.run"
 }
 
 build_site() {

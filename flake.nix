@@ -19,6 +19,36 @@
           fileset = ./emu;
         };
 
+        promSrc = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.difference
+            (lib.fileset.unions [
+              ./prom
+              ./tools/ivasm
+            ])
+            (lib.fileset.maybeMissing ./prom/build);
+        };
+
+        releaseExtrasSrc = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            ./scripts/stage-release-extras.sh
+            ./scripts/genera-autoinstall.scm
+            ./scripts/run-genera-autoinstall.sh
+            ./scripts/build-complete-genera-image.sh
+            ./scripts/build-xl1200-patch-tape.sh
+            ./scripts/install-genera-8.3-from-cdrom.sh
+            ./scripts/xl1200-ctl.sh
+            ./scripts/xl1200-ctl.py
+            ./lisp/xl1200-emu
+            ./.agents/skills/xl1200-live-debug/SKILL.md
+            ./LICENSE
+            ./THIRD_PARTY_NOTICES.md
+          ];
+        };
+
+        linuxArch = pkgs.stdenv.hostPlatform.uname.processor;
+
         mingwPkgs = pkgs.pkgsCross.mingw-msvcrt-x86_64;
 
         # nixos-26.11 cross-compilation fixes for MinGW-w64 glib, libslirp & sdl3
@@ -138,6 +168,28 @@
             '';
           };
 
+          boot-prom = pkgs.stdenv.mkDerivation {
+            pname = "ivory-xl1200-boot-prom";
+            version = "0.9.0";
+            src = promSrc;
+
+            nativeBuildInputs = [ pkgs.sbcl ];
+
+            buildPhase = ''
+              runHook preBuild
+              make -C prom IVASM="bash ../tools/ivasm/bin/ivasm" prom overlay
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out"
+              cp prom/build/custom-rom.dump prom/build/115988-custom.bin \
+                 prom/build/115989-custom.bin prom/build/custom-diag.flod "$out/"
+              runHook postInstall
+            '';
+          };
+
           windows = mingwPkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-windows";
             version = "0.9.0";
@@ -167,6 +219,13 @@
               runHook preInstall
               mkdir -p "$out/bin"
               cp -r emu/build-win/dist/* "$out/bin/"
+              sh "${releaseExtrasSrc}/scripts/stage-release-extras.sh" \
+                --stage "$out/bin" \
+                --prom-dir "${self.packages.${system}.boot-prom}" \
+                --platform windows \
+                --arch x86_64 \
+                --version "0.9.0" \
+                --repo-root "${releaseExtrasSrc}"
               runHook postInstall
             '';
           };
@@ -187,13 +246,13 @@
 
             buildPhase = ''
               runHook preBuild
-              stage="$PWD/ivory-xl1200-linux-x86_64"
+              bundle_name="ivory-xl1200-linux-${linuxArch}"
+              stage="$PWD/$bundle_name"
               mkdir -p "$stage/bin" "$stage/lib"
 
               cp "${self.packages.${system}.default}/bin/ivory-xl1200" "$stage/bin/"
               cp "${self.packages.${system}.default}/bin/libivory_core.so" "$stage/bin/"
               cp "${self.packages.${system}.default}/bin/ivory-fep-convert" "$stage/bin/"
-              cp "${self.packages.${system}.default}/share/ivory-xl1200/xl1200.scm.example" "$stage/"
               chmod u+w "$stage/bin/"*
 
               # Collect runtime shared library closure + Nix ld-linux dynamic loader
@@ -219,7 +278,7 @@
                 fi
               done < deps.txt
 
-              # Ensure canonical ld-linux-x86-64.so.2 name exists in lib/
+              # Locate bundled ld-linux dynamic loader (x86-64, aarch64, etc.)
               ldso="$(find "$stage/lib" -maxdepth 1 -name 'ld-linux*.so.*' | head -n 1)"
               if [ -z "$ldso" ]; then
                 echo "error: ld-linux loader not found in ldd closure" >&2
@@ -257,22 +316,13 @@
               EOF
               chmod +x "$stage/ivory-fep-convert"
 
-              cat > "$stage/README-LINUX-BUNDLE.txt" <<'EOF'
-              Ivory XL1200 Emulator — Self-Contained Linux x86_64 Bundle
-              ==========================================================
-              Run:
-                ./ivory-xl1200 --config xl1200.scm.example
-                ./ivory-fep-convert --help
-
-              Notes:
-              - This bundle carries its own dynamic loader, SDL3, libslirp, and glib
-                so it does not depend on host glibc or Nix.
-              - If host OpenGL/EGL drivers conflict with the bundled glibc, ivory-xl1200
-                automatically falls back from Wayland to X11/XWayland + software rendering;
-                you can also force it explicitly with:
-                  SDL_VIDEODRIVER=x11 SDL_RENDER_DRIVER=software ./ivory-xl1200 ...
-              - No Symbolics Boot PROMs, worlds, or disk images are included.
-              EOF
+              sh "${releaseExtrasSrc}/scripts/stage-release-extras.sh" \
+                --stage "$stage" \
+                --prom-dir "${self.packages.${system}.boot-prom}" \
+                --platform linux \
+                --arch "${linuxArch}" \
+                --version "0.9.0" \
+                --repo-root "${releaseExtrasSrc}"
 
               runHook postBuild
             '';
@@ -280,10 +330,11 @@
             installPhase = ''
               runHook preInstall
               mkdir -p "$out"
-              tar -C "$PWD" -czf "$out/ivory-xl1200-linux-x86_64.tar.gz" ivory-xl1200-linux-x86_64
-              makeself --gzip --quiet "$PWD/ivory-xl1200-linux-x86_64" \
-                "$out/ivory-xl1200-linux-x86_64.run" \
-                "Ivory XL1200 Emulator (Linux x86_64)" \
+              bundle_name="ivory-xl1200-linux-${linuxArch}"
+              tar -C "$PWD" -czf "$out/$bundle_name.tar.gz" "$bundle_name"
+              makeself --gzip --quiet "$PWD/$bundle_name" \
+                "$out/$bundle_name.run" \
+                "Ivory XL1200 Emulator (Linux ${linuxArch})" \
                 ./ivory-xl1200
               runHook postInstall
             '';
