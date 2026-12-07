@@ -41,7 +41,8 @@ struct VmeBus {
     uint8_t   vic_regs[0x100];
     bool      irq_hp;
     bool      irq_lp;
-    uint8_t   _pad[2];
+    uint8_t   irq_slot_mask;  /* Bitmask of occupied slots with ops->pending_irq_mask != NULL */
+    uint8_t   tick_slot_mask; /* Bitmask of occupied slots with ops->tick != NULL */
     uintptr_t core_cookie;
 };
 
@@ -260,6 +261,8 @@ void vme_bus_destroy(VmeBus *bus) {
             memset(slot, 0, sizeof(*slot));
         }
     }
+    bus->irq_slot_mask = 0U;
+    bus->tick_slot_mask = 0U;
     free(bus);
 }
 
@@ -332,6 +335,18 @@ IvoryStatus vme_bus_register(VmeBus *bus, uint32_t base_addr, uint32_t size_byte
     dst->ops             = ops;
     vme_copy_slot_name(dst->name, ops->name, ops->kind);
 
+    uint8_t slot_bit = (uint8_t)(1U << free_idx);
+    if (ops->pending_irq_mask != NULL) {
+        bus->irq_slot_mask |= slot_bit;
+    } else {
+        bus->irq_slot_mask &= (uint8_t)~slot_bit;
+    }
+    if (ops->tick != NULL) {
+        bus->tick_slot_mask |= slot_bit;
+    } else {
+        bus->tick_slot_mask &= (uint8_t)~slot_bit;
+    }
+
     if (out_slot != NULL) {
         *out_slot = free_idx;
     }
@@ -350,6 +365,9 @@ IvoryStatus vme_bus_unregister(VmeBus *bus, uint32_t slot_index) {
         slot->ops->destroy(slot->ctx);
     }
     memset(slot, 0, sizeof(*slot));
+    uint8_t slot_bit = (uint8_t)(1U << slot_index);
+    bus->irq_slot_mask &= (uint8_t)~slot_bit;
+    bus->tick_slot_mask &= (uint8_t)~slot_bit;
     return IVORY_OK;
 }
 
@@ -418,10 +436,14 @@ bool vme_bus_render_rgba(const VmeBus *bus, uint32_t slot_index, uint32_t head_i
 }
 
 void vme_bus_tick(VmeBus *bus, uint64_t delta_us) {
-    if (bus == NULL || delta_us == 0U) {
+    if (bus == NULL || delta_us == 0U || bus->tick_slot_mask == 0U) {
         return;
     }
-    for (uint32_t i = 0U; i < VME_MAX_DEVICES; i++) {
+    uint8_t mask = bus->tick_slot_mask;
+    for (uint32_t i = 0U; mask != 0U; i++, mask >>= 1) {
+        if ((mask & 1U) == 0U) {
+            continue;
+        }
         VmeSlot *slot = &bus->slots[i];
         if (slot->occupied && slot->ops != NULL && slot->ops->tick != NULL) {
             slot->ops->tick(slot->ctx, delta_us);
@@ -434,6 +456,8 @@ void vme_bus_rebind_ops(VmeBus *bus) {
         return;
     }
     bus->core_cookie = (uintptr_t)&vme_bus_rebind_ops;
+    uint8_t irq_mask = 0U;
+    uint8_t tick_mask = 0U;
     for (uint32_t i = 0U; i < VME_MAX_DEVICES; i++) {
         VmeSlot *slot = &bus->slots[i];
         if (!slot->occupied) {
@@ -443,7 +467,18 @@ void vme_bus_rebind_ops(VmeBus *bus) {
         if (builtin != NULL) {
             slot->ops = builtin;
         }
+        if (slot->ops != NULL) {
+            uint8_t slot_bit = (uint8_t)(1U << i);
+            if (slot->ops->pending_irq_mask != NULL) {
+                irq_mask |= slot_bit;
+            }
+            if (slot->ops->tick != NULL) {
+                tick_mask |= slot_bit;
+            }
+        }
     }
+    bus->irq_slot_mask = irq_mask;
+    bus->tick_slot_mask = tick_mask;
     uint32_t irqs = vme_bus_pending_merlin_irqs(bus);
     bus->irq_lp = ((irqs & UINT32_C(0x04)) != 0U);
     bus->irq_hp = ((irqs & UINT32_C(0x08)) != 0U);
@@ -526,12 +561,16 @@ bool vme_bus_direct_peek(const VmeBus *bus, uint32_t pma, IvoryWord *out) {
  * ========================================================================== */
 
 uint32_t vme_bus_pending_merlin_irqs(const VmeBus *bus) {
-    if (bus == NULL) {
+    if (bus == NULL || bus->irq_slot_mask == 0U) {
         return 0U;
     }
 
     uint8_t pending_levels = 0U;
-    for (uint32_t i = 0U; i < VME_MAX_DEVICES; i++) {
+    uint8_t mask = bus->irq_slot_mask;
+    for (uint32_t i = 0U; mask != 0U; i++, mask >>= 1) {
+        if ((mask & 1U) == 0U) {
+            continue;
+        }
         const VmeSlot *slot = &bus->slots[i];
         if (slot->occupied && slot->ops != NULL && slot->ops->pending_irq_mask != NULL) {
             pending_levels |= (uint8_t)(slot->ops->pending_irq_mask(slot->ctx) & 0x7FU);
@@ -563,6 +602,15 @@ uint32_t vme_bus_pending_merlin_irqs(const VmeBus *bus) {
 
 void vme_bus_refresh_irqs(MerlinBoard *board) {
     if (board == NULL || board->vme == NULL) {
+        return;
+    }
+    if (board->vme->irq_slot_mask == 0U) {
+        if (board->vme->irq_lp) {
+            board->vme->irq_lp = false;
+        }
+        if (board->vme->irq_hp) {
+            board->vme->irq_hp = false;
+        }
         return;
     }
     uint32_t bits = vme_bus_pending_merlin_irqs(board->vme);

@@ -711,6 +711,8 @@ static const char *accel_tier_label(uint8_t tier) {
     switch (tier) {
     case IVORY_ACCEL_AVX512_ASM: return "AVX512-ASM (Zen 4)";
     case IVORY_ACCEL_AVX512_C:   return "AVX512-C";
+    case IVORY_ACCEL_AVX2_ASM:   return "AVX2-ASM (x86-64-v3)";
+    case IVORY_ACCEL_AVX2_C:     return "AVX2-C (x86-64-v3)";
     default:                     return "Portable64";
     }
 }

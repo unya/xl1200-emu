@@ -3364,6 +3364,76 @@ static void test_merlin_eco_expansion_synthesis(void) {
     printf("PASS: test_merlin_eco_expansion_synthesis\n");
 }
 
+static uint8_t phase_a_dummy_vme_pending_irq(const void *ctx) {
+    return *(const uint8_t *)ctx;
+}
+
+static const VmeDeviceOps k_phase_a_vme_ops = {
+    .name = "phase_a_irq_probe",
+    .pending_irq_mask = phase_a_dummy_vme_pending_irq
+};
+
+static void test_phase_a_vme_fastpath_and_irq_cache_coherence(void) {
+    MerlinBoard board;
+    merlin_init(&board, true);
+
+    /* 1. Empty VME bus IRQ fast path returns 0 immediately */
+    assert(board.vme != NULL);
+    assert(vme_bus_pending_merlin_irqs(board.vme) == 0U);
+    assert(!merlin_high_prio_irq_asserted(&board));
+    assert(!merlin_low_prio_irq_asserted(&board));
+
+    /* 2. Cached merlin_{high,low}_prio_irq_asserted coherence across SW IRQ, VME IRQ, mask writes, reset */
+    /* Enable VME LP (bit 2), VME HP (bit 3), and SW IRQ (bit 13 = 0x2000) */
+    assert(merlin_io_write(&board, MERLIN_IRQ_REG_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x200C))) == IVORY_OK);
+    assert(!merlin_high_prio_irq_asserted(&board));
+    assert(!merlin_low_prio_irq_asserted(&board));
+
+    /* Register a VME IRQ device asserting IRQ3 (bit 2) and enable VIC ICR3 at local IPL 2 (vme_lp -> HP on Merlin) */
+    uint8_t card_irq_mask = 0U;
+    uint32_t slot_idx = 0U;
+    assert(vme_bus_register(board.vme, UINT32_C(0x20000000), UINT32_C(0x1000),
+                            VME_ASPACE_A32, 0x63U, &card_irq_mask, &k_phase_a_vme_ops,
+                            &slot_idx) == IVORY_OK);
+    assert(merlin_io_write(&board, MERLIN_VME_VIC_ICR3_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x02U)) == IVORY_OK);
+    assert(vme_bus_pending_merlin_irqs(board.vme) == 0U);
+    assert(!merlin_high_prio_irq_asserted(&board));
+
+    card_irq_mask = (uint8_t)(1U << (3U - 1U));
+    assert((vme_bus_pending_merlin_irqs(board.vme) & 0x04U) == 0x04U);
+    merlin_refresh_irq_cache(&board);
+    assert(merlin_high_prio_irq_asserted(&board));
+    assert(!merlin_low_prio_irq_asserted(&board));
+
+    /* Masking ICR3 (bit 7 = 1) must drop cached high-prio IRQ immediately */
+    assert(merlin_io_write(&board, MERLIN_VME_VIC_ICR3_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x82U)) == IVORY_OK);
+    assert(!merlin_high_prio_irq_asserted(&board));
+
+    /* Unregistering VME device restores empty-bus fast path */
+    vme_bus_unregister(board.vme, slot_idx);
+    assert(vme_bus_pending_merlin_irqs(board.vme) == 0U);
+
+    /* 3. Disarmed PIT ticking preserves microsecond_clock & doesn't falsely assert timer IRQs */
+    IvoryCpu mock_cpu;
+    memset(&mock_cpu, 0, sizeof(mock_cpu));
+    merlin_tick(&board, &mock_cpu, 1000U);
+    assert(mock_cpu.microsecond_clock == 1000U);
+    assert(!merlin_high_prio_irq_asserted(&board));
+    assert(!merlin_low_prio_irq_asserted(&board));
+
+    /* Reset clears IRQ cache */
+    merlin_reset(&board);
+    assert(board.irq_active_cached == 0U);
+    assert(!merlin_high_prio_irq_asserted(&board));
+    assert(!merlin_low_prio_irq_asserted(&board));
+
+    merlin_destroy(&board);
+    printf("PASS: test_phase_a_vme_fastpath_and_irq_cache_coherence\n");
+}
+
 int main(void) {
     test_nvram_and_tod();
     test_timers_and_irq_aggregation();
@@ -3380,6 +3450,7 @@ int main(void) {
     test_scsi_cdrom_cue_bin();
     test_polled_latch_and_scsi_ua_and_empty_tray();
     test_merlin_eco_expansion_synthesis();
+    test_phase_a_vme_fastpath_and_irq_cache_coherence();
     printf("ALL MERLIN TESTS PASSED\n");
     return 0;
 }

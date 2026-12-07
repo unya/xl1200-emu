@@ -12,9 +12,9 @@
 #ifndef IVORY_ASM_OFFSETS_H
 #define IVORY_ASM_OFFSETS_H
 
-/* IvoryAsmL0Page 64-entry decoded-page cache entry (16 bytes, 1 KiB total) */
-#define ASM_L0_PAGES_COUNT     64
-#define ASM_L0_PAGES_MASK      63
+/* IvoryAsmL0Page 512-entry decoded-page cache entry (16 bytes, 8 KiB total) */
+#define ASM_L0_PAGES_COUNT     512
+#define ASM_L0_PAGES_MASK      511
 #define ASM_L0_ENTRY_OFF_VPN   0
 #define ASM_L0_ENTRY_OFF_GEN   4
 #define ASM_L0_ENTRY_OFF_DPAGE 8
@@ -58,9 +58,14 @@
 #define CPU_OFF_LP             32
 #define CPU_OFF_SP             40
 #define CPU_OFF_MACRO_SP       48
+#define CPU_OFF_BAR0           64
 #define CPU_OFF_CR             96
+#define CPU_OFF_ALU_CTRL       100
+#define CPU_OFF_EPH_OLDSPACE   104
+#define CPU_OFF_ZONE_OLDSPACE  108
 #define CPU_OFF_PREEMPT_REG    120
 #define CPU_OFF_US_CLOCK       152
+#define CPU_OFF_EXTENSION_REG  156
 #define CPU_OFF_MEMORY_DATA    168
 #define CPU_OFF_CUR_INSTR      176
 #define CPU_OFF_SCRATCHPAD     208
@@ -84,13 +89,43 @@
 #define DPAGE_OFF_RAW_PAGE     0
 #define DPAGE_OFF_SLOTS        24
 
-/* IvoryMem & MerlinBoard byte offsets */
+/* IvoryMem, IvoryMapCacheEntry, IvoryMemBank, IvoryDcache & MerlinBoard offsets */
 #define MEM_OFF_RAM            0
 #define MEM_OFF_RAM_WORDS      8
 #define MEM_OFF_BOOT_PROM      32
 #define MEM_OFF_BOOT_PROM_WORDS 40
+#define MEM_OFF_MAP_CACHE      576
 #define MEM_OFF_BOARD          25152
+#define MEM_OFF_RAM_DIRTY_BM   25160
+#define MEM_OFF_RAM_DIRTY_WORDS 25168
 #define MEM_OFF_MAP_EPOCH      25188
+#define MEM_OFF_NUM_WATCHPOINTS 25224
+#define MEM_OFF_DCACHE         25264
+#define MEM_OFF_BANKS          25272
+
+#define MC_OFF_VPN             0
+#define MC_OFF_PPN             4
+#define MC_OFF_EPH_REF         8
+#define MC_OFF_CACHE_INHIBIT   9
+#define MC_OFF_MODIFIED        10
+#define MC_OFF_WRITE_PROTECT   11
+#define MC_OFF_TRANSPORT_TRAP  12
+#define MC_OFF_VALID           13
+#define MC_OFF_USED_FOR_ICACHE 14
+#define MC_OFF_HOST_PAGE       16
+#define MC_ENTRY_SIZE          24
+
+#define BANK_OFF_BASE_PMA      0
+#define BANK_OFF_WORD_COUNT    4
+#define BANK_OFF_WORDS         8
+#define BANK_OFF_DIRTY_BM      16
+#define BANK_OFF_DIRTY_WORDS   24
+#define BANK_SIZE              32
+
+#define DCACHE_OFF_PPN_TAGS    0
+#define DCACHE_SETS_MASK       511
+#define DCACHE_TT_FLAG         0x02000000
+
 #define BOARD_OFF_DMA_PENDING  270064
 #define BOARD_OFF_IRQ_CACHED   270068
 
@@ -100,25 +135,39 @@
 #define ASM_TAG_FIXNUM_HI      0x0000000800000000
 #define ASM_TAG_LIST_HI        0x0000001500000000
 #define ASM_TAG_LOCATIVE_HI    0x0000001900000000
+#define ASM_TAG_PHYS_HI        0x0000002000000000
+#define ASM_TAG_CHAR_HI        0x0000002300000000
 #define ASM_TAG_EVEN_PC_HI     0x0000002600000000
 #define ASM_TAG_ODD_PC_HI      0x0000002700000000
 #define ASM_WORD_MASK          0x000000FFFFFFFFFF
 #define ASM_WORD_NO_CDR_MASK   0x0000003FFFFFFFFF
 #define ASM_CDR_JUMP_HI        0x000000C000000000
+#define ASM_POINTER_DTP_MASK   0x0000FFD4FFFFF8F7
 
+#define ASM_DTP_HEADER_I       3   /* 003 */
 #define ASM_DTP_FIXNUM         8   /* 010 */
+#define ASM_DTP_DOUBLE_FLOAT   11  /* 013 */
+#define ASM_DTP_SPARE_NUMBER   15  /* 017 */
 #define ASM_DTP_LIST_INSTANCE  17  /* 021 */
 #define ASM_DTP_NIL            20  /* 024 */
 #define ASM_DTP_LIST           21  /* 025 */
+#define ASM_DTP_ARRAY          22  /* 026 */
+#define ASM_DTP_STRING         23  /* 027 */
 #define ASM_DTP_SYMBOL         24  /* 030 */
 #define ASM_DTP_LOCATIVE       25  /* 031 */
 #define ASM_DTP_COMPILED_FN    28  /* 034 */
+#define ASM_DTP_PHYS_ADDR      32  /* 040 */
+#define ASM_DTP_CHARACTER      35  /* 043 */
+#define ASM_DTP_LOGIC_VAR      36  /* 044 */
 #define ASM_DTP_GC_FORWARD     37  /* 045 */
 #define ASM_DTP_EVEN_PC        38  /* 046 */
 #define ASM_DTP_ODD_PC         39  /* 047 */
 
 #define ASM_COPROC_CLOCK_REG   514 /* 01002 */
 #define ASM_REG_TOS            512 /* 01000 */
+#define ASM_REG_EVENT_COUNT    513 /* 01001 */
+#define ASM_REG_PHT_BASE       519 /* 01007 */
+#define ASM_REG_PHT_MASK       520 /* 01010 */
 #define ASM_REG_CONSTANT_NIL   544 /* 01040 */
 #define ASM_REG_CONSTANT_T     545 /* 01041 */
 
@@ -131,6 +180,18 @@
 #define ASM_HANDLER_FW_CALL_ODD_PREF  263
 #define ASM_HANDLER_FW_CALL_IND_PREF  264
 #define ASM_HANDLER_PAGE_EXIT         270
+#define ASM_HANDLER_TRAP_FETCH_TT     271
+#define ASM_HANDLER_PUSH_FP           272
+#define ASM_HANDLER_PUSH_LP           273
+#define ASM_HANDLER_PUSH_SP_IDX       274
+#define ASM_HANDLER_PUSH_IMM          275
+#define ASM_HANDLER_PUSH_SP_POP       276
+#define ASM_HANDLER_POP_FP            277
+#define ASM_HANDLER_POP_LP            278
+#define ASM_HANDLER_POP_SP_IDX        279
+#define ASM_HANDLER_MOVEM_FP          280
+#define ASM_HANDLER_MOVEM_LP          281
+#define ASM_HANDLER_MOVEM_SP_IDX      282
 #define ASM_HANDLER_TABLE_SIZE        512
 
 #if !defined(__ASSEMBLER__)
@@ -138,12 +199,6 @@
 #include "ivory_emu.h"
 #include <stddef.h>
 #include <stdint.h>
-
-typedef struct IvoryAsmL0Page {
-    uint32_t                vpn;
-    uint32_t                gen;
-    const IvoryDecodedPage *dpage;
-} IvoryAsmL0Page;
 
 typedef struct IvoryAsmLoopCtx {
     IvoryCpu               *cpu;
@@ -167,6 +222,8 @@ typedef struct IvoryAsmLoopCtx {
 } IvoryAsmLoopCtx;
 
 /* Compile-time LP64 & LLP64 layout guards */
+_Static_assert(IVORY_ASM_L0_PAGES_COUNT == ASM_L0_PAGES_COUNT, "ASM_L0_PAGES_COUNT mismatch");
+_Static_assert(IVORY_ASM_L0_PAGES_MASK == ASM_L0_PAGES_MASK, "ASM_L0_PAGES_MASK mismatch");
 _Static_assert(sizeof(IvoryAsmL0Page) == ASM_L0_ENTRY_SIZE, "IvoryAsmL0Page size mismatch");
 _Static_assert(offsetof(IvoryAsmL0Page, vpn)   == ASM_L0_ENTRY_OFF_VPN, "l0.vpn offset");
 _Static_assert(offsetof(IvoryAsmL0Page, gen)   == ASM_L0_ENTRY_OFF_GEN, "l0.gen offset");
@@ -198,9 +255,14 @@ _Static_assert(offsetof(IvoryCpu, fp)                         == CPU_OFF_FP, "cp
 _Static_assert(offsetof(IvoryCpu, lp)                         == CPU_OFF_LP, "cpu.lp offset");
 _Static_assert(offsetof(IvoryCpu, sp)                         == CPU_OFF_SP, "cpu.sp offset");
 _Static_assert(offsetof(IvoryCpu, macro_sp)                   == CPU_OFF_MACRO_SP, "cpu.macro_sp offset");
+_Static_assert(offsetof(IvoryCpu, bar)                        == CPU_OFF_BAR0, "cpu.bar offset");
 _Static_assert(offsetof(IvoryCpu, cr)                         == CPU_OFF_CR, "cpu.cr offset");
+_Static_assert(offsetof(IvoryCpu, alu_ctrl)                   == CPU_OFF_ALU_CTRL, "cpu.alu_ctrl offset");
+_Static_assert(offsetof(IvoryCpu, ephemeral_oldspace)         == CPU_OFF_EPH_OLDSPACE, "cpu.ephemeral_oldspace offset");
+_Static_assert(offsetof(IvoryCpu, zone_oldspace)              == CPU_OFF_ZONE_OLDSPACE, "cpu.zone_oldspace offset");
 _Static_assert(offsetof(IvoryCpu, preempt_reg)                == CPU_OFF_PREEMPT_REG, "cpu.preempt_reg offset");
 _Static_assert(offsetof(IvoryCpu, microsecond_clock)          == CPU_OFF_US_CLOCK, "cpu.us_clock offset");
+_Static_assert(offsetof(IvoryCpu, extension_reg)              == CPU_OFF_EXTENSION_REG, "cpu.extension_reg offset");
 _Static_assert(offsetof(IvoryCpu, memory_data)                == CPU_OFF_MEMORY_DATA, "cpu.memory_data offset");
 _Static_assert(offsetof(IvoryCpu, current_instruction)        == CPU_OFF_CUR_INSTR, "cpu.current_instruction offset");
 _Static_assert(offsetof(IvoryCpu, scratchpad)                 == CPU_OFF_SCRATCHPAD, "cpu.scratchpad offset");
@@ -227,22 +289,59 @@ _Static_assert(offsetof(IvoryMem, ram)                == MEM_OFF_RAM, "mem.ram o
 _Static_assert(offsetof(IvoryMem, ram_words)          == MEM_OFF_RAM_WORDS, "mem.ram_words offset");
 _Static_assert(offsetof(IvoryMem, boot_prom)          == MEM_OFF_BOOT_PROM, "mem.boot_prom offset");
 _Static_assert(offsetof(IvoryMem, boot_prom_words)    == MEM_OFF_BOOT_PROM_WORDS, "mem.boot_prom_words offset");
+_Static_assert(offsetof(IvoryMem, map_cache)          == MEM_OFF_MAP_CACHE, "mem.map_cache offset");
 _Static_assert(offsetof(IvoryMem, board)              == MEM_OFF_BOARD, "mem.board offset");
+_Static_assert(offsetof(IvoryMem, ram_dirty_bitmap)   == MEM_OFF_RAM_DIRTY_BM, "mem.ram_dirty_bitmap offset");
+_Static_assert(offsetof(IvoryMem, ram_dirty_words)    == MEM_OFF_RAM_DIRTY_WORDS, "mem.ram_dirty_words offset");
 _Static_assert(offsetof(IvoryMem, map_epoch)          == MEM_OFF_MAP_EPOCH, "mem.map_epoch offset");
+_Static_assert(offsetof(IvoryMem, num_watchpoints)    == MEM_OFF_NUM_WATCHPOINTS, "mem.num_watchpoints offset");
+_Static_assert(offsetof(IvoryMem, dcache)             == MEM_OFF_DCACHE, "mem.dcache offset");
+_Static_assert(offsetof(IvoryMem, banks)              == MEM_OFF_BANKS, "mem.banks offset");
+_Static_assert(sizeof(IvoryMapCacheEntry)             == MC_ENTRY_SIZE, "mc entry size");
+_Static_assert(offsetof(IvoryMapCacheEntry, vpn)      == MC_OFF_VPN, "mc.vpn offset");
+_Static_assert(offsetof(IvoryMapCacheEntry, ppn)      == MC_OFF_PPN, "mc.ppn offset");
+_Static_assert(offsetof(IvoryMapCacheEntry, ephemeral_ref) == MC_OFF_EPH_REF, "mc.eph_ref offset");
+_Static_assert(offsetof(IvoryMapCacheEntry, cache_inhibit) == MC_OFF_CACHE_INHIBIT, "mc.cache_inhibit offset");
+_Static_assert(offsetof(IvoryMapCacheEntry, modified) == MC_OFF_MODIFIED, "mc.modified offset");
+_Static_assert(offsetof(IvoryMapCacheEntry, write_protect) == MC_OFF_WRITE_PROTECT, "mc.write_protect offset");
+_Static_assert(offsetof(IvoryMapCacheEntry, transport_trap) == MC_OFF_TRANSPORT_TRAP, "mc.transport_trap offset");
+_Static_assert(offsetof(IvoryMapCacheEntry, valid)    == MC_OFF_VALID, "mc.valid offset");
+_Static_assert(offsetof(IvoryMapCacheEntry, used_for_icache) == MC_OFF_USED_FOR_ICACHE, "mc.used_for_icache offset");
+_Static_assert(offsetof(IvoryMapCacheEntry, host_page) == MC_OFF_HOST_PAGE, "mc.host_page offset");
+_Static_assert(sizeof(IvoryMemBank)                   == BANK_SIZE, "bank size");
+_Static_assert(offsetof(IvoryMemBank, base_pma)       == BANK_OFF_BASE_PMA, "bank.base_pma offset");
+_Static_assert(offsetof(IvoryMemBank, word_count)     == BANK_OFF_WORD_COUNT, "bank.word_count offset");
+_Static_assert(offsetof(IvoryMemBank, words)          == BANK_OFF_WORDS, "bank.words offset");
+_Static_assert(offsetof(IvoryMemBank, dirty_bitmap)   == BANK_OFF_DIRTY_BM, "bank.dirty_bitmap offset");
+_Static_assert(offsetof(IvoryMemBank, dirty_bm_words) == BANK_OFF_DIRTY_WORDS, "bank.dirty_bm_words offset");
+_Static_assert(offsetof(IvoryDcache, ppn_tags)        == DCACHE_OFF_PPN_TAGS, "dcache.ppn_tags offset");
+_Static_assert(IVORY_DCACHE_SETS - 1U                 == DCACHE_SETS_MASK, "dcache sets mask");
+_Static_assert(IVORY_DCACHE_TT_FLAG                   == DCACHE_TT_FLAG, "dcache tt flag");
 _Static_assert(offsetof(MerlinBoard, dma_service_pending) == BOARD_OFF_DMA_PENDING, "board.dma_pending offset");
 _Static_assert(offsetof(MerlinBoard, irq_active_cached)   == BOARD_OFF_IRQ_CACHED, "board.irq_cached offset");
 
+_Static_assert(DTP_HEADER_I == ASM_DTP_HEADER_I, "DTP_HEADER_I");
 _Static_assert(DTP_FIXNUM == ASM_DTP_FIXNUM, "DTP_FIXNUM");
+_Static_assert(DTP_DOUBLE_FLOAT == ASM_DTP_DOUBLE_FLOAT, "DTP_DOUBLE_FLOAT");
+_Static_assert(DTP_SPARE_NUMBER == ASM_DTP_SPARE_NUMBER, "DTP_SPARE_NUMBER");
 _Static_assert(DTP_LIST_INSTANCE == ASM_DTP_LIST_INSTANCE, "DTP_LIST_INSTANCE");
 _Static_assert(DTP_NIL == ASM_DTP_NIL, "DTP_NIL");
 _Static_assert(DTP_LIST == ASM_DTP_LIST, "DTP_LIST");
+_Static_assert(DTP_ARRAY == ASM_DTP_ARRAY, "DTP_ARRAY");
+_Static_assert(DTP_STRING == ASM_DTP_STRING, "DTP_STRING");
 _Static_assert(DTP_SYMBOL == ASM_DTP_SYMBOL, "DTP_SYMBOL");
 _Static_assert(DTP_LOCATIVE == ASM_DTP_LOCATIVE, "DTP_LOCATIVE");
 _Static_assert(DTP_COMPILED_FUNCTION == ASM_DTP_COMPILED_FN, "DTP_COMPILED_FUNCTION");
+_Static_assert(DTP_PHYSICAL_ADDRESS == ASM_DTP_PHYS_ADDR, "DTP_PHYSICAL_ADDRESS");
+_Static_assert(DTP_CHARACTER == ASM_DTP_CHARACTER, "DTP_CHARACTER");
+_Static_assert(DTP_LOGIC_VARIABLE == ASM_DTP_LOGIC_VAR, "DTP_LOGIC_VARIABLE");
 _Static_assert(DTP_GC_FORWARD == ASM_DTP_GC_FORWARD, "DTP_GC_FORWARD");
 _Static_assert(DTP_EVEN_PC == ASM_DTP_EVEN_PC, "DTP_EVEN_PC");
 _Static_assert(DTP_ODD_PC == ASM_DTP_ODD_PC, "DTP_ODD_PC");
 _Static_assert(IVORY_REG_TOS == ASM_REG_TOS, "IVORY_REG_TOS");
+_Static_assert(IVORY_REG_EVENT_COUNT == ASM_REG_EVENT_COUNT, "IVORY_REG_EVENT_COUNT");
+_Static_assert(IVORY_REG_PHT_BASE == ASM_REG_PHT_BASE, "IVORY_REG_PHT_BASE");
+_Static_assert(IVORY_REG_PHT_MASK == ASM_REG_PHT_MASK, "IVORY_REG_PHT_MASK");
 _Static_assert(IVORY_REG_CONSTANT_NIL == ASM_REG_CONSTANT_NIL, "IVORY_REG_CONSTANT_NIL");
 _Static_assert(IVORY_REG_CONSTANT_T == ASM_REG_CONSTANT_T, "IVORY_REG_CONSTANT_T");
 _Static_assert(HANDLER_FW_PUSH_CONST == ASM_HANDLER_FW_PUSH_CONST, "HANDLER_FW_PUSH_CONST");
@@ -254,6 +353,18 @@ _Static_assert(HANDLER_FW_CALL_COMPILED_EVEN_PREFETCH == ASM_HANDLER_FW_CALL_EVE
 _Static_assert(HANDLER_FW_CALL_COMPILED_ODD_PREFETCH == ASM_HANDLER_FW_CALL_ODD_PREF, "HANDLER_FW_CALL_ODD_PREF");
 _Static_assert(HANDLER_FW_CALL_INDIRECT_PREFETCH == ASM_HANDLER_FW_CALL_IND_PREF, "HANDLER_FW_CALL_IND_PREF");
 _Static_assert(HANDLER_PAGE_EXIT == ASM_HANDLER_PAGE_EXIT, "HANDLER_PAGE_EXIT");
+_Static_assert(HANDLER_TRAP_FETCH_TRANSPORT == ASM_HANDLER_TRAP_FETCH_TT, "HANDLER_TRAP_FETCH_TRANSPORT");
+_Static_assert(HANDLER_PUSH_FP == ASM_HANDLER_PUSH_FP, "HANDLER_PUSH_FP");
+_Static_assert(HANDLER_PUSH_LP == ASM_HANDLER_PUSH_LP, "HANDLER_PUSH_LP");
+_Static_assert(HANDLER_PUSH_SP_IDX == ASM_HANDLER_PUSH_SP_IDX, "HANDLER_PUSH_SP_IDX");
+_Static_assert(HANDLER_PUSH_IMM == ASM_HANDLER_PUSH_IMM, "HANDLER_PUSH_IMM");
+_Static_assert(HANDLER_PUSH_SP_POP == ASM_HANDLER_PUSH_SP_POP, "HANDLER_PUSH_SP_POP");
+_Static_assert(HANDLER_POP_FP == ASM_HANDLER_POP_FP, "HANDLER_POP_FP");
+_Static_assert(HANDLER_POP_LP == ASM_HANDLER_POP_LP, "HANDLER_POP_LP");
+_Static_assert(HANDLER_POP_SP_IDX == ASM_HANDLER_POP_SP_IDX, "HANDLER_POP_SP_IDX");
+_Static_assert(HANDLER_MOVEM_FP == ASM_HANDLER_MOVEM_FP, "HANDLER_MOVEM_FP");
+_Static_assert(HANDLER_MOVEM_LP == ASM_HANDLER_MOVEM_LP, "HANDLER_MOVEM_LP");
+_Static_assert(HANDLER_MOVEM_SP_IDX == ASM_HANDLER_MOVEM_SP_IDX, "HANDLER_MOVEM_SP_IDX");
 _Static_assert(HANDLER_TABLE_SIZE == ASM_HANDLER_TABLE_SIZE, "HANDLER_TABLE_SIZE");
 
 #if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)

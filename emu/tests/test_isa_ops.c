@@ -171,10 +171,13 @@ static uint32_t follow_forwarding(uint32_t vma, IvoryMemCycle cycle, IvoryWord *
         IvoryWord w = mem_get(cur);
         IvoryDataType dtp = (IvoryDataType)w.q.data_type;
         bool forward = false;
-        if (cycle == IVORY_MEM_DATA_READ || cycle == IVORY_MEM_DATA_WRITE ||
-            cycle == IVORY_MEM_CDR_READ) {
+        if (cycle == IVORY_MEM_DATA_READ || cycle == IVORY_MEM_DATA_WRITE) {
             if (dtp == DTP_ONE_Q_FORWARD || dtp == DTP_HEADER_FORWARD ||
-                dtp == DTP_EXTERNAL_VALUE_CELL_POINTER) {
+                dtp == DTP_ELEMENT_FORWARD || dtp == DTP_EXTERNAL_VALUE_CELL_POINTER) {
+                forward = true;
+            }
+        } else if (cycle == IVORY_MEM_CDR_READ) {
+            if (dtp == DTP_HEADER_FORWARD || dtp == DTP_ELEMENT_FORWARD) {
                 forward = true;
             }
         } else if (cycle == IVORY_MEM_HEADER_READ || cycle == IVORY_MEM_STRUCTURE_OFFSET) {
@@ -2639,6 +2642,160 @@ static void test_alu_enable_load_cin(void) {
     CHECK((cpu.alu_ctrl.bits.function_bits & 1U) == 0U);
 }
 
+static void test_phase_a_lisp_fast_cons_ops(void) {
+    IvoryCpu cpu;
+
+    /* 1. OP_RGETF across CDR_NEXT, CDR_NORMAL, CDR_NIL, NIL plist, forwarding pointers, and CDR_ERROR */
+    cpu_init_test(&cpu);
+    /* Plist at 0x3400: (101 1001 102 1002 103 1003) using mixed CDR_NEXT, CDR_NORMAL, ONE_Q_FORWARD, CDR_NIL */
+    mem_put(0x3400U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 101U));
+    mem_put(0x3401U, ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 1001U));
+    mem_put(0x3402U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3410U));
+    /* Forwarded key at 0x3410 -> 0x3420 (fixnum 102), value at 0x3411 (CDR_NORMAL -> 0x3430) */
+    mem_put(0x3410U, ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, 0x3420U));
+    mem_put(0x3411U, ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 1002U));
+    mem_put(0x3412U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3430U));
+    mem_put(0x3420U, ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 102U));
+    /* Final pair at 0x3430: key 103 (CDR_NEXT), val 1003 (CDR_NIL) */
+    mem_put(0x3430U, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 103U));
+    mem_put(0x3431U, ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 1003U));
+
+    IvoryWord plist = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3400U);
+    mem_put(cpu.fp.q.pointer + 1U, plist);
+
+    /* Hit 1st pair (CDR_NEXT) */
+    ivory_cpu_push(&cpu, TEST_FIX(101));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_RGETF, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    IvoryWord r_tail = TEST_NIL, r_val = TEST_NIL;
+    CHECK(ivory_cpu_pop(&cpu, &r_tail) == IVORY_OK);
+    CHECK(ivory_cpu_pop(&cpu, &r_val) == IVORY_OK);
+    CHECK_WORD_EQ(r_val, TEST_FIX(1001));
+    CHECK_WORD_EQ(r_tail, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3401U));
+
+    /* Hit 2nd pair (ONE_Q_FORWARD key) */
+    ivory_cpu_push(&cpu, TEST_FIX(102));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_RGETF, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK(ivory_cpu_pop(&cpu, &r_tail) == IVORY_OK);
+    CHECK(ivory_cpu_pop(&cpu, &r_val) == IVORY_OK);
+    CHECK_WORD_EQ(r_val, TEST_FIX(1002));
+    CHECK_WORD_EQ(r_tail, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3411U));
+
+    /* Hit 3rd pair (CDR_NIL terminated) */
+    ivory_cpu_push(&cpu, TEST_FIX(103));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_RGETF, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK(ivory_cpu_pop(&cpu, &r_tail) == IVORY_OK);
+    CHECK(ivory_cpu_pop(&cpu, &r_val) == IVORY_OK);
+    CHECK_WORD_EQ(r_val, TEST_FIX(1003));
+    CHECK_WORD_EQ(r_tail, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3431U));
+
+    /* Miss -> pushes (NIL, NIL) */
+    ivory_cpu_push(&cpu, TEST_FIX(999));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_RGETF, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK(ivory_cpu_pop(&cpu, &r_tail) == IVORY_OK);
+    CHECK(ivory_cpu_pop(&cpu, &r_val) == IVORY_OK);
+    CHECK_WORD_EQ(r_val, TEST_NIL);
+    CHECK_WORD_EQ(r_tail, TEST_NIL);
+
+    /* NIL plist -> pushes (NIL, NIL) */
+    mem_put(cpu.fp.q.pointer + 2U, TEST_NIL);
+    ivory_cpu_push(&cpu, TEST_FIX(101));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_RGETF, IVORY_ADDR_FP, 2)) == IVORY_OK);
+    CHECK(ivory_cpu_pop(&cpu, &r_tail) == IVORY_OK);
+    CHECK(ivory_cpu_pop(&cpu, &r_val) == IVORY_OK);
+    CHECK_WORD_EQ(r_val, TEST_NIL);
+    CHECK_WORD_EQ(r_tail, TEST_NIL);
+
+    /* CDR_ERROR (CDR_JUMP=3) inside plist traps BAD_CDR_CODE_IN_MEMORY */
+    trap_reset();
+    mem_put(0x3440U, ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 101U));
+    mem_put(cpu.fp.q.pointer + 3U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3440U));
+    ivory_cpu_push(&cpu, TEST_FIX(101));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_RGETF, IVORY_ADDR_FP, 3)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_ERROR);
+    CHECK(g_last_microstate == IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY);
+
+    /* 2. OP_MEMBER & OP_ASSOC: deferred CDR fault on match vs mismatch, forwarding pointers */
+    cpu_init_test(&cpu);
+    /* List at 0x3500: (10 . <faulting cdr at 0x3501>) -> matching 10 MUST NOT read/fault 0x3501! */
+    mem_put(0x3500U, ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 10U));
+    mem_put(cpu.fp.q.pointer + 1U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3500U));
+    g_fault_read_enabled = true;
+    g_fault_read_vma = 0x3501U;
+    g_fault_read_trap = IVORY_TRAP_PAGE_NOT_RESIDENT;
+    ivory_cpu_push(&cpu, TEST_FIX(10));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_MEMBER, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK(!g_trap_fired);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3500U));
+
+    /* Mismatch MUST fault on 0x3501 */
+    trap_reset();
+    g_fault_read_enabled = true;
+    g_fault_read_vma = 0x3501U;
+    g_fault_read_trap = IVORY_TRAP_PAGE_NOT_RESIDENT;
+    ivory_cpu_push(&cpu, TEST_FIX(20));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_MEMBER, IVORY_ADDR_FP, 1)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_trap == IVORY_TRAP_PAGE_NOT_RESIDENT && g_last_fault_vma == 0x3501U);
+
+    /* OP_ASSOC with NIL entries, CDR_NEXT, CDR_NORMAL, forwarded entry, and match-before-CDR-fault */
+    cpu_init_test(&cpu);
+    mem_put(0x3600U, ivory_make_word(IVORY_CDR_NEXT, DTP_NIL, 0xF8041200U)); /* skipped NIL */
+    mem_put(0x3601U, ivory_make_word(IVORY_CDR_NORMAL, DTP_LIST, 0x3610U));  /* (55 . 550) */
+    mem_put(0x3602U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3620U));
+    mem_put(0x3610U, ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 55U));
+    mem_put(0x3611U, TEST_FIX(550));
+    mem_put(0x3620U, ivory_make_word(IVORY_CDR_NIL, DTP_ONE_Q_FORWARD, 0x3630U));
+    mem_put(0x3630U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3640U));    /* (66 . 660) */
+    mem_put(0x3640U, ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 66U));
+    mem_put(0x3641U, TEST_FIX(660));
+    mem_put(cpu.fp.q.pointer + 2U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3600U));
+
+    ivory_cpu_push(&cpu, TEST_FIX(66));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ASSOC, IVORY_ADDR_FP, 2)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3640U));
+
+    ivory_cpu_push(&cpu, TEST_FIX(77));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_ASSOC, IVORY_ADDR_FP, 2)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
+
+    /* 3. OP_SET_TO_CDR_PUSH_CAR across CDR_NIL, CDR_NORMAL, CDR_ERROR, NIL, forwarding */
+    cpu_init_test(&cpu);
+    mem_put(0x3700U, ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 701U));
+    mem_put(0x3704U, ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 702U));
+    mem_put(0x3705U, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3710U));
+    mem_put(0x3708U, ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 703U));
+
+    /* CDR_NIL */
+    mem_put(cpu.fp.q.pointer + 1U, ivory_make_word(IVORY_CDR_NORMAL, DTP_LIST, 0x3700U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TO_CDR_PUSH_CAR, IVORY_ADDR_FP, 1)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(701));
+    CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 1U),
+                  ivory_make_word(IVORY_CDR_NORMAL, DTP_NIL, 0xF8041200U));
+
+    /* CDR_NORMAL */
+    mem_put(cpu.fp.q.pointer + 2U, ivory_make_word(IVORY_CDR_NIL, DTP_LIST, 0x3704U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TO_CDR_PUSH_CAR, IVORY_ADDR_FP, 2)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_FIX(702));
+    CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 2U),
+                  ivory_make_word(IVORY_CDR_NIL, DTP_LIST, 0x3710U));
+
+    /* NIL operand -> stays NIL, pushes NIL */
+    mem_put(cpu.fp.q.pointer + 3U, ivory_make_word(IVORY_CDR_NORMAL, DTP_NIL, 0xF8041200U));
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TO_CDR_PUSH_CAR, IVORY_ADDR_FP, 3)) == IVORY_OK);
+    CHECK_WORD_EQ(ivory_cpu_tos(&cpu), TEST_NIL);
+    CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 3U),
+                  ivory_make_word(IVORY_CDR_NORMAL, DTP_NIL, 0xF8041200U));
+
+    /* CDR_ERROR -> traps WITHOUT mutating stack slot or SP */
+    trap_reset();
+    uint32_t sp_saved = cpu.sp.q.pointer;
+    IvoryWord orig_slot = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, 0x3708U);
+    mem_put(cpu.fp.q.pointer + 4U, orig_slot);
+    CHECK(ivory_isa_exec_lisp(&cpu, make_stack_instr(OP_SET_TO_CDR_PUSH_CAR, IVORY_ADDR_FP, 4)) == TEST_TRAP_STATUS);
+    CHECK(g_trap_fired && g_last_microstate == IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY);
+    CHECK(cpu.sp.q.pointer == sp_saved);
+    CHECK_WORD_EQ(mem_get(cpu.fp.q.pointer + 4U), orig_slot);
+}
+
 int main(void) {
     RUN_TEST(test_format1_addressing_and_stack_ops);
     RUN_TEST(test_predicates_canonical_t_nil_and_order);
@@ -2647,6 +2804,7 @@ int main(void) {
     RUN_TEST(test_arith_alu_byte_and_bignum);
     RUN_TEST(test_alu_enable_load_cin);
     RUN_TEST(test_lisp_lists_and_allocation);
+    RUN_TEST(test_phase_a_lisp_fast_cons_ops);
     RUN_TEST(test_lisp_arrays_and_fast_aref);
     RUN_TEST(test_lisp_lexical_instance_logic_and_dispatch);
     RUN_TEST(test_fpa_w3x64);

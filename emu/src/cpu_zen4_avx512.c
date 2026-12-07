@@ -286,6 +286,47 @@ static const uint64_t K_FW_CONST_DTP_MASK =
         (UINT64_C(1) << DTP_LOGIC_VARIABLE) |
         (UINT64_C(1) << DTP_GC_FORWARD));
 
+static const uint64_t K_AVX512_NON_NULL_PTR_DTP_MASK =
+    (UINT64_C(1) << DTP_MONITOR_FORWARD)              |
+    (UINT64_C(1) << DTP_HEADER_P)                     |
+    (UINT64_C(1) << DTP_EXTERNAL_VALUE_CELL_POINTER)  |
+    (UINT64_C(1) << DTP_ONE_Q_FORWARD)                |
+    (UINT64_C(1) << DTP_HEADER_FORWARD)               |
+    (UINT64_C(1) << DTP_ELEMENT_FORWARD)              |
+    (UINT64_C(1) << DTP_DOUBLE_FLOAT)                 |
+    (UINT64_C(1) << DTP_BIGNUM)                       |
+    (UINT64_C(1) << DTP_BIG_RATIO)                    |
+    (UINT64_C(1) << DTP_COMPLEX)                      |
+    (UINT64_C(1) << DTP_SPARE_NUMBER)                 |
+    (UINT64_C(1) << DTP_INSTANCE)                     |
+    (UINT64_C(1) << DTP_LIST_INSTANCE)                |
+    (UINT64_C(1) << DTP_ARRAY_INSTANCE)               |
+    (UINT64_C(1) << DTP_STRING_INSTANCE)              |
+    (UINT64_C(1) << DTP_NIL)                          |
+    (UINT64_C(1) << DTP_LIST)                         |
+    (UINT64_C(1) << DTP_ARRAY)                        |
+    (UINT64_C(1) << DTP_STRING)                       |
+    (UINT64_C(1) << DTP_SYMBOL)                       |
+    (UINT64_C(1) << DTP_LOCATIVE)                     |
+    (UINT64_C(1) << DTP_LEXICAL_CLOSURE)              |
+    (UINT64_C(1) << DTP_DYNAMIC_CLOSURE)              |
+    (UINT64_C(1) << DTP_COMPILED_FUNCTION)            |
+    (UINT64_C(1) << DTP_GENERIC_FUNCTION)             |
+    (UINT64_C(1) << DTP_SPARE_POINTER_1)              |
+    (UINT64_C(1) << DTP_SPARE_POINTER_2)              |
+    (UINT64_C(1) << DTP_BOUND_LOCATION)               |
+    (UINT64_C(1) << DTP_LOGIC_VARIABLE)               |
+    (UINT64_C(1) << DTP_EVEN_PC)                      |
+    (UINT64_C(1) << DTP_ODD_PC)                       |
+    (UINT64_C(1) << DTP_CALL_COMPILED_EVEN)           |
+    (UINT64_C(1) << DTP_CALL_COMPILED_ODD)            |
+    (UINT64_C(1) << DTP_CALL_INDIRECT)                |
+    (UINT64_C(1) << DTP_CALL_GENERIC)                 |
+    (UINT64_C(1) << DTP_CALL_COMPILED_EVEN_PREFETCH)  |
+    (UINT64_C(1) << DTP_CALL_COMPILED_ODD_PREFETCH)   |
+    (UINT64_C(1) << DTP_CALL_INDIRECT_PREFETCH)       |
+    (UINT64_C(1) << DTP_CALL_GENERIC_PREFETCH);
+
 /*
  * Bit-select tables for 4-instruction vpshufbitqmb PHT hash (ivory_pht_hash_avx512).
  * Index 32 selects bit 32 of zero-extended (uint64_t)vma, which is always 0.
@@ -311,6 +352,52 @@ static const uint8_t k_pht_hash_b[32] __attribute__((aligned(32))) = {
     31, 30, 29,                 /* h<25:23> = rev(vma<31:29>)*/
     32, 32, 32, 32, 32, 32      /* h<31:26> = 0              */
 };
+
+static IVORY_BASELINE_X64 bool cpu_detect_x64_v3(void) {
+    unsigned int eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+    unsigned int max_leaf = __get_cpuid_max(0U, NULL);
+    if (max_leaf < 7U) {
+        return false;
+    }
+
+    if (!__get_cpuid(1U, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    /* Leaf 1 ECX: SSE3(0), SSSE3(9), FMA(12), CX16(13), SSE4.1(19), SSE4.2(20),
+     * MOVBE(22), POPCNT(23), XSAVE(26), OSXSAVE(27), AVX(28), F16C(29) */
+    const uint32_t req_l1_ecx = (1U << 0)  | (1U << 9)  | (1U << 12) | (1U << 13) |
+                                (1U << 19) | (1U << 20) | (1U << 22) | (1U << 23) |
+                                (1U << 26) | (1U << 27) | (1U << 28) | (1U << 29);
+    if ((ecx & req_l1_ecx) != req_l1_ecx) {
+        return false;
+    }
+
+    uint32_t xcr0_lo = 0U, xcr0_hi = 0U;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0U));
+    (void)xcr0_hi;
+    /* Verify OS saves XMM (1) and YMM (2) state */
+    if ((xcr0_lo & UINT32_C(0x06)) != UINT32_C(0x06)) {
+        return false;
+    }
+
+    __cpuid_count(7U, 0U, eax, ebx, ecx, edx);
+    /* Leaf 7.0 EBX: BMI1(3), AVX2(5), BMI2(8) */
+    const uint32_t req_l7_ebx = (1U << 3) | (1U << 5) | (1U << 8);
+    if ((ebx & req_l7_ebx) != req_l7_ebx) {
+        return false;
+    }
+
+    /* Extended leaf 0x80000001 ECX: LAHF/SAHF(0), ABM/LZCNT(5) */
+    unsigned int max_ext = __get_cpuid_max(0x80000000U, NULL);
+    if (max_ext < 0x80000001U) {
+        return false;
+    }
+    if (!__get_cpuid(0x80000001U, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    const uint32_t req_ext_ecx = (1U << 0) | (1U << 5);
+    return (ecx & req_ext_ecx) == req_ext_ecx;
+}
 
 static IVORY_BASELINE_X64 bool cpu_detect_zen4_avx512(void) {
     unsigned int eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
@@ -351,17 +438,40 @@ IVORY_BASELINE_X64 uint8_t ivory_host_select_tier(void) {
         if (strcmp(env, "portable") == 0) {
             return (uint8_t)IVORY_ACCEL_PORTABLE64;
         }
+        if (strcmp(env, "avx2_c") == 0 || strcmp(env, "v3_c") == 0) {
+            return cpu_detect_x64_v3() ? (uint8_t)IVORY_ACCEL_AVX2_C
+                                       : (uint8_t)IVORY_ACCEL_PORTABLE64;
+        }
+        if (strcmp(env, "avx2") == 0 || strcmp(env, "v3") == 0) {
+            return cpu_detect_x64_v3() ? (uint8_t)IVORY_ACCEL_AVX2_ASM
+                                       : (uint8_t)IVORY_ACCEL_PORTABLE64;
+        }
         if (strcmp(env, "avx512_c") == 0) {
-            return cpu_detect_zen4_avx512() ? (uint8_t)IVORY_ACCEL_AVX512_C
-                                            : (uint8_t)IVORY_ACCEL_PORTABLE64;
+            if (cpu_detect_zen4_avx512()) {
+                return (uint8_t)IVORY_ACCEL_AVX512_C;
+            }
+            if (cpu_detect_x64_v3()) {
+                return (uint8_t)IVORY_ACCEL_AVX2_C;
+            }
+            return (uint8_t)IVORY_ACCEL_PORTABLE64;
         }
         if (strcmp(env, "avx512") == 0 || strcmp(env, "auto") == 0) {
-            return cpu_detect_zen4_avx512() ? (uint8_t)IVORY_ACCEL_AVX512_ASM
-                                            : (uint8_t)IVORY_ACCEL_PORTABLE64;
+            if (cpu_detect_zen4_avx512()) {
+                return (uint8_t)IVORY_ACCEL_AVX512_ASM;
+            }
+            if (cpu_detect_x64_v3()) {
+                return (uint8_t)IVORY_ACCEL_AVX2_ASM;
+            }
+            return (uint8_t)IVORY_ACCEL_PORTABLE64;
         }
     }
-    return cpu_detect_zen4_avx512() ? (uint8_t)IVORY_ACCEL_AVX512_ASM
-                                    : (uint8_t)IVORY_ACCEL_PORTABLE64;
+    if (cpu_detect_zen4_avx512()) {
+        return (uint8_t)IVORY_ACCEL_AVX512_ASM;
+    }
+    if (cpu_detect_x64_v3()) {
+        return (uint8_t)IVORY_ACCEL_AVX2_ASM;
+    }
+    return (uint8_t)IVORY_ACCEL_PORTABLE64;
 }
 
 uint32_t ivory_pht_hash_avx512(uint32_t vma) {
@@ -400,7 +510,9 @@ int ivory_pht_probe_bucket_avx512(const IvoryWord *bucket, uint32_t vpn,
 }
 
 void ivory_decode_page_avx512(IvoryDecodedPage *dp, uint32_t ppn_tag,
-                              const IvoryWord *raw_page) {
+                              const IvoryWord *raw_page,
+                              uint32_t zone_oldspace,
+                              uint32_t ephemeral_oldspace) {
     if (!dp || !raw_page) {
         return;
     }
@@ -443,6 +555,9 @@ void ivory_decode_page_avx512(IvoryDecodedPage *dp, uint32_t ppn_tag,
 
     const __m512i v_op_entry_acc = _mm512_set1_epi64((long long)OP_ENTRY_REST_ACCEPTED);
     const __m512i v_op_entry_not = _mm512_set1_epi64((long long)OP_ENTRY_REST_NOT_ACCEPTED);
+    const __m512i v_op_push      = _mm512_set1_epi64((long long)OP_PUSH);
+    const __m512i v_op_pop       = _mm512_set1_epi64((long long)OP_POP);
+    const __m512i v_op_movem     = _mm512_set1_epi64((long long)OP_MOVEM);
 
     /* Stride constants pre-shifted into slot bits <23:16> */
     const __m512i v_str_p1 = _mm512_set1_epi64((long long)(UINT64_C(0x01) << 16));
@@ -451,13 +566,25 @@ void ivory_decode_page_avx512(IvoryDecodedPage *dp, uint32_t ppn_tag,
     const __m512i v_str_m1 = _mm512_set1_epi64((long long)(UINT64_C(0xFF) << 16));
 
     /* Handler ID constants (bits <15:0>) */
-    const __m512i v_h_fw_const   = _mm512_set1_epi64((long long)HANDLER_FW_PUSH_CONST);
-    const __m512i v_h_fw_evcp    = _mm512_set1_epi64((long long)HANDLER_FW_PUSH_EVCP);
-    const __m512i v_h_fw_call_b  = _mm512_set1_epi64((long long)(HANDLER_FW_CALL_COMPILED_EVEN - DTP_CALL_COMPILED_EVEN));
-    const __m512i v_h_trap_fence = _mm512_set1_epi64((long long)HANDLER_TRAP_FENCE);
-    const __m512i v_h_trap_odd   = _mm512_set1_epi64((long long)HANDLER_TRAP_ODD_FULLWORD);
-    const __m512i v_h_trap_ill   = _mm512_set1_epi64((long long)HANDLER_TRAP_ILLEGAL_FULLWORD);
-    const __m512i v_h_trap_unimp = _mm512_set1_epi64((long long)HANDLER_TRAP_UNIMP_OPCODE);
+    const __m512i v_h_fw_const    = _mm512_set1_epi64((long long)HANDLER_FW_PUSH_CONST);
+    const __m512i v_h_fw_evcp     = _mm512_set1_epi64((long long)HANDLER_FW_PUSH_EVCP);
+    const __m512i v_h_fw_call_b   = _mm512_set1_epi64((long long)(HANDLER_FW_CALL_COMPILED_EVEN - DTP_CALL_COMPILED_EVEN));
+    const __m512i v_h_trap_fence  = _mm512_set1_epi64((long long)HANDLER_TRAP_FENCE);
+    const __m512i v_h_trap_odd    = _mm512_set1_epi64((long long)HANDLER_TRAP_ODD_FULLWORD);
+    const __m512i v_h_trap_ill    = _mm512_set1_epi64((long long)HANDLER_TRAP_ILLEGAL_FULLWORD);
+    const __m512i v_h_trap_unimp  = _mm512_set1_epi64((long long)HANDLER_TRAP_UNIMP_OPCODE);
+    const __m512i v_h_trap_tt     = _mm512_set1_epi64((long long)HANDLER_TRAP_FETCH_TRANSPORT);
+    const __m512i v_h_push_fp     = _mm512_set1_epi64((long long)HANDLER_PUSH_FP);
+    const __m512i v_h_push_sp_pop = _mm512_set1_epi64((long long)HANDLER_PUSH_SP_POP);
+    const __m512i v_h_pop_fp      = _mm512_set1_epi64((long long)HANDLER_POP_FP);
+    const __m512i v_h_movem_fp    = _mm512_set1_epi64((long long)HANDLER_MOVEM_FP);
+
+    const bool tt_active         = (ppn_tag & IVORY_DCACHE_TT_FLAG) != 0U;
+    const bool z0_all_old        = (zone_oldspace & 1U) != 0U;
+    const __m512i v_ptr_dtp_m    = _mm512_set1_epi64((long long)K_AVX512_NON_NULL_PTR_DTP_MASK);
+    const __m512i v_zone_os      = _mm512_set1_epi64((long long)(uint64_t)zone_oldspace);
+    const __m512i v_eph_os       = _mm512_set1_epi64((long long)(uint64_t)ephemeral_oldspace);
+    const __m512i v_31           = _mm512_set1_epi64(31);
 
     /* Interleave indices for merging 8 Even + 8 Odd 64-bit slots -> 16 contiguous slots */
     const __m512i v_int_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
@@ -500,24 +627,48 @@ void ivory_decode_page_avx512(IvoryDecodedPage *dp, uint32_t ppn_tag,
         __m512i v_ostr = _mm512_mask_mov_epi64(_mm512_mask_mov_epi64(v_str_p1, m_cdr3, v_str_p3),
                                                m_cdr2, v_str_m1);
 
-        /* --- Build Packed Even slot --- */
-        __m512i v_mode_e = _mm512_and_si512(_mm512_srli_epi64(v_hwe, 8), v_3);
+        /* --- Build Packed Even slot (+ Wave 3.2 addressing-mode specialization) --- */
+        __m512i v_mode_e   = _mm512_and_si512(_mm512_srli_epi64(v_hwe, 8), v_3);
+        __m512i v_off_e    = _mm512_and_si512(v_hwe, v_0xFF);
+        __mmask8 m_sp_e    = (__mmask8)(_mm512_cmpeq_epi64_mask(v_mode_e, v_2) &
+                                        _mm512_cmpeq_epi64_mask(v_off_e, v_0));
+        __mmask8 m_ea_e    = (__mmask8)(_mm512_cmplt_epu64_mask(v_mode_e, v_3) & ~m_sp_e);
+        __mmask8 m_push_e  = _mm512_cmpeq_epi64_mask(v_ope, v_op_push);
+        __mmask8 m_pop_e   = (__mmask8)(_mm512_cmpeq_epi64_mask(v_ope, v_op_pop) & m_ea_e);
+        __mmask8 m_movem_e = (__mmask8)(_mm512_cmpeq_epi64_mask(v_ope, v_op_movem) & m_ea_e);
+
         /* Pre-pair ENTRY (0176/0177) max_args = hw_o & 0xFF into aux */
         __mmask8 m_entry = (__mmask8)(_mm512_cmpeq_epi64_mask(v_ope, v_op_entry_acc) |
                                       _mm512_cmpeq_epi64_mask(v_ope, v_op_entry_not));
         __m512i v_aux_e  = _mm512_mask_mov_epi64(v_mode_e, m_entry,
                                                  _mm512_and_si512(v_hwo, v_0xFF));
         __mmask8 m_e_unimp = (__mmask8)(m_packed_ok & ~m_e_imp);
-        __m512i v_hid_e  = _mm512_mask_mov_epi64(v_ope, m_e_unimp, v_h_trap_unimp);
+        __m512i v_hid_e  = _mm512_mask_add_epi64(v_ope, m_push_e, v_h_push_fp, v_mode_e);
+        v_hid_e          = _mm512_mask_mov_epi64(v_hid_e, (__mmask8)(m_push_e & m_sp_e), v_h_push_sp_pop);
+        v_hid_e          = _mm512_mask_add_epi64(v_hid_e, m_pop_e, v_h_pop_fp, v_mode_e);
+        v_hid_e          = _mm512_mask_add_epi64(v_hid_e, m_movem_e, v_h_movem_fp, v_mode_e);
+        v_hid_e          = _mm512_mask_mov_epi64(v_hid_e, m_e_unimp, v_h_trap_unimp);
         v_aux_e          = _mm512_mask_mov_epi64(v_aux_e, m_e_unimp, v_ope);
         __m512i v_even   = _mm512_or_si512(
             _mm512_or_si512(v_hid_e, v_estr),
             _mm512_or_si512(_mm512_slli_epi64(v_aux_e, 24), _mm512_slli_epi64(v_hwe, 32)));
 
-        /* --- Build Packed Odd slot --- */
-        __m512i v_mode_o = _mm512_and_si512(_mm512_srli_epi64(v_hwo, 8), v_3);
+        /* --- Build Packed Odd slot (+ Wave 3.2 addressing-mode specialization) --- */
+        __m512i v_mode_o   = _mm512_and_si512(_mm512_srli_epi64(v_hwo, 8), v_3);
+        __m512i v_off_o    = _mm512_and_si512(v_hwo, v_0xFF);
+        __mmask8 m_sp_o    = (__mmask8)(_mm512_cmpeq_epi64_mask(v_mode_o, v_2) &
+                                        _mm512_cmpeq_epi64_mask(v_off_o, v_0));
+        __mmask8 m_ea_o    = (__mmask8)(_mm512_cmplt_epu64_mask(v_mode_o, v_3) & ~m_sp_o);
+        __mmask8 m_push_o  = _mm512_cmpeq_epi64_mask(v_opo, v_op_push);
+        __mmask8 m_pop_o   = (__mmask8)(_mm512_cmpeq_epi64_mask(v_opo, v_op_pop) & m_ea_o);
+        __mmask8 m_movem_o = (__mmask8)(_mm512_cmpeq_epi64_mask(v_opo, v_op_movem) & m_ea_o);
+
         __mmask8 m_o_unimp = (__mmask8)(m_packed_ok & ~m_o_imp);
-        __m512i v_hid_o  = _mm512_mask_mov_epi64(v_opo, m_o_unimp, v_h_trap_unimp);
+        __m512i v_hid_o  = _mm512_mask_add_epi64(v_opo, m_push_o, v_h_push_fp, v_mode_o);
+        v_hid_o          = _mm512_mask_mov_epi64(v_hid_o, (__mmask8)(m_push_o & m_sp_o), v_h_push_sp_pop);
+        v_hid_o          = _mm512_mask_add_epi64(v_hid_o, m_pop_o, v_h_pop_fp, v_mode_o);
+        v_hid_o          = _mm512_mask_add_epi64(v_hid_o, m_movem_o, v_h_movem_fp, v_mode_o);
+        v_hid_o          = _mm512_mask_mov_epi64(v_hid_o, m_o_unimp, v_h_trap_unimp);
         __m512i v_aux_o  = _mm512_mask_mov_epi64(v_mode_o, m_o_unimp, v_opo);
         __m512i v_odd    = _mm512_or_si512(
             _mm512_or_si512(v_hid_o, v_ostr),
@@ -556,6 +707,41 @@ void ivory_decode_page_avx512(IvoryDecodedPage *dp, uint32_t ppn_tag,
             __m512i v_fence_slot = _mm512_or_si512(v_h_trap_fence, _mm512_slli_epi64(v_dtp, 24));
             v_even = _mm512_mask_mov_epi64(v_even, m_fence, v_fence_slot);
             v_odd  = _mm512_mask_mov_epi64(v_odd,  m_fence, v_fence_slot);
+        }
+
+        /* --- Overlay Fetch Transport Trap slots (highest priority, matches cpu_step_internal) --- */
+        if (tt_active) {
+            __mmask8 m_non_packed = (__mmask8)(~m_packed);
+            if (m_non_packed != 0U) {
+                __mmask8 m_ptr = (__mmask8)(
+                    _mm512_test_epi64_mask(_mm512_srlv_epi64(v_ptr_dtp_m, v_dtp), v_1) &
+                    m_non_packed);
+                if (m_ptr != 0U) {
+                    __m512i v_ptr   = _mm512_and_si512(vwords, v_ptr_mask);
+                    __m512i v_zone  = _mm512_srli_epi64(v_ptr, 27);
+                    __mmask8 m_z31  = _mm512_cmpeq_epi64_mask(v_zone, v_31);
+                    __mmask8 m_z0   = _mm512_cmpeq_epi64_mask(v_zone, v_0);
+                    __mmask8 m_zold = _mm512_test_epi64_mask(
+                        _mm512_srlv_epi64(v_zone_os, v_zone), v_1);
+                    __mmask8 m_eph;
+                    if (z0_all_old) {
+                        m_eph = (__mmask8)0xFFU;
+                    } else {
+                        __m512i v_level = _mm512_and_si512(_mm512_srli_epi64(v_ptr, 21), v_31);
+                        __m512i v_half  = _mm512_and_si512(_mm512_srli_epi64(v_ptr, 26), v_1);
+                        __m512i v_ebit  = _mm512_and_si512(_mm512_srlv_epi64(v_eph_os, v_level), v_1);
+                        m_eph = _mm512_cmpeq_epi64_mask(v_ebit, v_half);
+                    }
+                    __mmask8 m_old = (__mmask8)((~m_z31) & ((m_z0 & m_eph) | ((~m_z0) & m_zold)));
+                    __mmask8 m_tt  = (__mmask8)(m_ptr & m_old);
+                    if (m_tt != 0U) {
+                        __m512i v_tt_slot = _mm512_or_si512(v_h_trap_tt,
+                                                            _mm512_slli_epi64(v_dtp, 24));
+                        v_even = _mm512_mask_mov_epi64(v_even, m_tt, v_tt_slot);
+                        v_odd  = _mm512_mask_mov_epi64(v_odd,  m_tt, v_tt_slot);
+                    }
+                }
+            }
         }
 
         /* Interleave 8 Even + 8 Odd slots -> 16 contiguous IvoryDecodedSlots (2 x 64B stores) */
@@ -603,8 +789,10 @@ int ivory_pht_probe_bucket_avx512(const IvoryWord *bucket, uint32_t vpn,
 }
 
 void ivory_decode_page_avx512(IvoryDecodedPage *dp, uint32_t ppn_tag,
-                              const IvoryWord *raw_page) {
-    ivory_decode_page_scalar(dp, ppn_tag, raw_page);
+                              const IvoryWord *raw_page,
+                              uint32_t zone_oldspace,
+                              uint32_t ephemeral_oldspace) {
+    ivory_decode_page_scalar(dp, ppn_tag, raw_page, zone_oldspace, ephemeral_oldspace);
 }
 
 #endif /* __x86_64__ && !IVORY_FORCE_PORTABLE */

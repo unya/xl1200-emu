@@ -73,6 +73,19 @@
     movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rcx,8)
 .endm
 
+/* Split dispatch-site unary commit (eliminates shared jmp .L_unary_commit ITTAGE alias) */
+.macro UNARY_COMMIT_AND_NEXT val_reg
+    testl   %r11d, %r11d
+    jnz     .L_uc_sp_\@
+    CHECK_PUSH_FAST
+    COMMIT_PUSH \val_reg
+    NEXT_STRIDE
+.L_uc_sp_\@:
+    movq    \val_reg, %r12
+    WRITE_THROUGH_TOS
+    NEXT_STRIDE
+.endm
+
 /*
  * Resolve Format-1 address operand (FP/LP/SP-idx; rejects IMM & SP|0 -> slow path).
  * Input: %edx = 18-bit halfword (slot.imm).
@@ -203,32 +216,92 @@
 .endm
 
 /*
- * Fast Zone-31 RAM / Boot PROM non-forwarding IVORY_MEM_DATA_READ:
- *   Input:  %eax = vma (uint32_t)
+ * Fast Map-Cache (Zones 0..30) + Zone-31 RAM / Boot PROM non-forwarding IVORY_MEM_DATA_READ:
+ *   Input:  %eax = vma (uint32_t, non-physical)
  *   Output: %r10 = 40-bit word (original CDR preserved), updates cpu->memory_data.
  *   Preserves: %rcx, %rdx, %rsi, %rdi, %r11. Clobbers: %rax, %r8, %r9.
- *   Bails to .L_slow_trampoline on non-Zone-31, stack-cache overlap, out-of-range,
- *   or DTP < 8 || DTP == DTP_GC_FORWARD (37).
+ *   Bails to .L_slow_trampoline on watchpoints, stack-cache overlap, mc miss,
+ *   out-of-range, transport trap hit, or DTP < 8 || LOGIC_VAR || GC_FORWARD.
  */
-.macro READ_Z31_DATA_FAST
-    cmpl    $0xF8000000, %eax
-    jb      .L_slow_trampoline
-    movl    %eax, %r8d
-    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
-    cmpl    $128, %r8d
-    jb      .L_slow_trampoline
-    andl    $0x07FFFFFF, %eax
+.macro READ_DATA_FAST
     movq    CPU_OFF_MEM(%rbx), %r8
     testq   %r8, %r8
     jz      .L_slow_trampoline
+    cmpl    $0, MEM_OFF_NUM_WATCHPOINTS(%r8)
+    jne     .L_slow_trampoline
+    movl    %eax, %r9d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r9d
+    cmpl    $128, %r9d
+    jb      .L_slow_trampoline
+    cmpl    $0xF8000000, %eax
+    jae     .L_rd_z31_\@
+    /* Zones 0..30: Map-Cache probe */
+    movl    %eax, %r9d
+    shrl    $8, %r9d                /* vpn */
+    movl    %r9d, %r10d
+    andl    $1023, %r10d
+    leaq    (%r10,%r10,2), %r10
+    shlq    $3, %r10                /* idx * 24 */
+    leaq    MEM_OFF_MAP_CACHE(%r8,%r10), %r8
+    cmpb    $0, MC_OFF_VALID(%r8)
+    je      .L_slow_trampoline
+    cmpl    %r9d, MC_OFF_VPN(%r8)
+    jne     .L_slow_trampoline
+    movq    MC_OFF_HOST_PAGE(%r8), %r9
+    testq   %r9, %r9
+    jz      .L_slow_trampoline
+    andl    $0xFF, %eax
+    movq    (%r9,%rax,8), %r10
+    movabsq $ASM_WORD_MASK, %r9
+    andq    %r9, %r10
+    movq    %r10, %r9
+    shrq    $32, %r9
+    andl    $0x3F, %r9d
+    cmpl    $8, %r9d
+    jb      .L_slow_trampoline
+    cmpl    $ASM_DTP_LOGIC_VAR, %r9d
+    je      .L_slow_trampoline
+    cmpl    $ASM_DTP_GC_FORWARD, %r9d
+    je      .L_slow_trampoline
+    cmpb    $0, MC_OFF_TRANSPORT_TRAP(%r8)
+    je      .L_rd_commit_\@
+    movabsq $ASM_POINTER_DTP_MASK, %rax
+    btq     %r9, %rax
+    jnc     .L_rd_commit_\@
+    movl    %r10d, %eax
+    shrl    $27, %eax
+    cmpl    $31, %eax
+    je      .L_rd_commit_\@
+    testl   %eax, %eax
+    jz      .L_rd_eph_\@
+    btl     %eax, CPU_OFF_ZONE_OLDSPACE(%rbx)
+    jc      .L_slow_trampoline
+    jmp     .L_rd_commit_\@
+.L_rd_eph_\@:
+    testl   $1, CPU_OFF_ZONE_OLDSPACE(%rbx)
+    jnz     .L_slow_trampoline
+    movl    %r10d, %eax
+    shrl    $21, %eax
+    andl    $31, %eax
+    movl    CPU_OFF_EPH_OLDSPACE(%rbx), %r9d
+    shrxl   %eax, %r9d, %r9d
+    andl    $1, %r9d
+    movl    %r10d, %eax
+    shrl    $26, %eax
+    andl    $1, %eax
+    cmpl    %eax, %r9d
+    je      .L_slow_trampoline
+    jmp     .L_rd_commit_\@
+.L_rd_z31_\@:
+    andl    $0x07FFFFFF, %eax
     cmpl    MEM_OFF_RAM_WORDS(%r8), %eax
-    jae     .L_z31_prom_\@
+    jae     .L_rd_prom_\@
     movq    MEM_OFF_RAM(%r8), %r9
     testq   %r9, %r9
     jz      .L_slow_trampoline
     movq    (%r9,%rax,8), %r10
-    jmp     .L_z31_check_\@
-.L_z31_prom_\@:
+    jmp     .L_rd_z31_chk_\@
+.L_rd_prom_\@:
     subl    $0x07FE0000, %eax
     cmpl    $0x40, %eax
     jb      .L_slow_trampoline
@@ -238,7 +311,7 @@
     testq   %r9, %r9
     jz      .L_slow_trampoline
     movq    (%r9,%rax,8), %r10
-.L_z31_check_\@:
+.L_rd_z31_chk_\@:
     movabsq $ASM_WORD_MASK, %r9
     andq    %r9, %r10
     movq    %r10, %r9
@@ -246,9 +319,400 @@
     andl    $0x3F, %r9d
     cmpl    $8, %r9d
     jb      .L_slow_trampoline
+    cmpl    $ASM_DTP_LOGIC_VAR, %r9d
+    je      .L_slow_trampoline
     cmpl    $ASM_DTP_GC_FORWARD, %r9d
     je      .L_slow_trampoline
+.L_rd_commit_\@:
     movq    %r10, CPU_OFF_MEMORY_DATA(%rbx)
+.endm
+
+/*
+ * Check 4-way dcache->ppn_tags[set][0..3] BEFORE mutating RAM/stack/BAR.
+ * Input:  %r8 = IvoryMem *mem, %esi = pma (uint32_t)
+ * Clobbers: %rax, %rcx, %rdi. Preserves: %r8, %r9, %r10, %r11, %rdx, %rsi.
+ * Bails to .L_slow_trampoline on the ~0.0001% hit on a cached code page.
+ */
+.macro PRECHECK_DCACHE_PPN_NO_HIT
+    movq    MEM_OFF_DCACHE(%r8), %rdi
+    testq   %rdi, %rdi
+    jz      .L_dc_ok_\@
+    movl    %esi, %eax
+    shrl    $8, %eax                /* ppn (bits 23:0, bit 25=0) */
+    movl    %eax, %ecx
+    shrl    $9, %ecx
+    xorl    %eax, %ecx
+    movl    %eax, %edi
+    shrl    $18, %edi
+    xorl    %edi, %ecx
+    andl    $DCACHE_SETS_MASK, %ecx /* set */
+    movq    MEM_OFF_DCACHE(%r8), %rdi
+    shlq    $4, %rcx                /* set * 16 */
+    addq    %rcx, %rdi              /* &dcache->ppn_tags[set][0] */
+    movl    0(%rdi), %ecx
+    andl    $~DCACHE_TT_FLAG, %ecx
+    cmpl    %eax, %ecx
+    je      .L_slow_trampoline
+    movl    4(%rdi), %ecx
+    andl    $~DCACHE_TT_FLAG, %ecx
+    cmpl    %eax, %ecx
+    je      .L_slow_trampoline
+    movl    8(%rdi), %ecx
+    andl    $~DCACHE_TT_FLAG, %ecx
+    cmpl    %eax, %ecx
+    je      .L_slow_trampoline
+    movl    12(%rdi), %ecx
+    andl    $~DCACHE_TT_FLAG, %ecx
+    cmpl    %eax, %ecx
+    je      .L_slow_trampoline
+.L_dc_ok_\@:
+.endm
+
+/*
+ * Mark RAM dirty bitmap for all 4 memory banks (Main RAM + Expansion Banks 1..3).
+ * Input:  %r8 = IvoryMem *mem, %esi = pma (uint32_t)
+ * Clobbers: %rax, %rcx, %rdi.
+ */
+.macro MARK_RAM_DIRTY_PMA
+    cmpl    MEM_OFF_RAM_WORDS(%r8), %esi
+    jae     .L_mrd_exp_\@
+    movq    MEM_OFF_RAM_DIRTY_BM(%r8), %rdi
+    testq   %rdi, %rdi
+    jz      .L_mrd_done_\@
+    movl    %esi, %eax
+    shrl    $8, %eax                /* ppn */
+    movl    %eax, %ecx
+    shrl    $6, %ecx                /* word_idx */
+    cmpl    MEM_OFF_RAM_DIRTY_WORDS(%r8), %ecx
+    jae     .L_mrd_done_\@
+    movl    $1, %esi
+    shlxq   %rax, %rsi, %rsi
+    orq     %rsi, (%rdi,%rcx,8)
+    jmp     .L_mrd_done_\@
+.L_mrd_exp_\@:
+    movq    MEM_OFF_BANKS(%r8), %rdi
+    testq   %rdi, %rdi
+    jz      .L_mrd_done_\@
+    movl    %esi, %eax
+    shrl    $28, %eax               /* bank_idx 1..3 */
+    shlq    $5, %rax                /* * BANK_SIZE (32) */
+    addq    %rax, %rdi
+    movl    %esi, %eax
+    andl    $0x0FFFFFFF, %eax       /* off */
+    cmpl    BANK_OFF_WORD_COUNT(%rdi), %eax
+    jae     .L_mrd_done_\@
+    movq    BANK_OFF_DIRTY_BM(%rdi), %rcx
+    testq   %rcx, %rcx
+    jz      .L_mrd_done_\@
+    shrl    $8, %eax                /* page */
+    movl    %eax, %esi
+    shrl    $6, %esi                /* word_idx */
+    cmpl    BANK_OFF_DIRTY_WORDS(%rdi), %esi
+    jae     .L_mrd_done_\@
+    movl    $1, %edi
+    shlxq   %rax, %rdi, %rdi
+    orq     %rdi, (%rcx,%rsi,8)
+.L_mrd_done_\@:
+.endm
+
+/*
+ * Resolve writable RAM host slot for IVORY_MEM_RAW_READ write (BLOCK-WRITE, MEMORY-WRITE).
+ * Input:  %r9  = addr IvoryWord (dtp + pointer)
+ *         %r10 = val IvoryWord to write (40-bit masked)
+ * Output: %r8  = IvoryMem *mem
+ *         %rdx = IvoryWord *host_slot
+ *         %esi = pma (uint32_t)
+ * Preserves: %r10, %r11. Clobbers: %rax, %rcx, %rdi, %r9.
+ * Pre-checks watchpoints, stack shadow, write_protect, modified, ephemeral_ref,
+ * and 4-way dcache->ppn_tags BEFORE returning (bails to .L_slow_trampoline untouched!).
+ */
+.macro RESOLVE_WRITABLE_RAM_SLOT
+    movq    CPU_OFF_MEM(%rbx), %r8
+    testq   %r8, %r8
+    jz      .L_slow_trampoline
+    cmpl    $0, MEM_OFF_NUM_WATCHPOINTS(%r8)
+    jne     .L_slow_trampoline
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_PHYS_ADDR, %eax
+    je      .L_wrs_phys_\@
+    /* Virtual address: check stack-cache shadow */
+    movl    %r9d, %eax
+    subl    CPU_OFF_SC_LOWER(%rbx), %eax
+    cmpl    $128, %eax
+    jb      .L_slow_trampoline
+    cmpl    $0xF8000000, %r9d
+    jae     .L_wrs_z31_\@
+    /* Zones 0..30: Map-Cache hit */
+    movl    %r9d, %ecx
+    shrl    $8, %ecx                /* vpn */
+    movl    %ecx, %eax
+    andl    $1023, %eax
+    leaq    (%rax,%rax,2), %rax
+    shlq    $3, %rax
+    leaq    MEM_OFF_MAP_CACHE(%r8,%rax), %rdi /* mc */
+    cmpb    $0, MC_OFF_VALID(%rdi)
+    je      .L_slow_trampoline
+    cmpl    %ecx, MC_OFF_VPN(%rdi)
+    jne     .L_slow_trampoline
+    cmpb    $0, MC_OFF_WRITE_PROTECT(%rdi)
+    jne     .L_slow_trampoline
+    cmpb    $0, MC_OFF_MODIFIED(%rdi)
+    je      .L_slow_trampoline
+    movq    MC_OFF_HOST_PAGE(%rdi), %rdx
+    testq   %rdx, %rdx
+    jz      .L_slow_trampoline
+    /* Check ephemeral_group_bit(val) against mc->ephemeral_ref */
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    movabsq $ASM_POINTER_DTP_MASK, %rcx
+    btq     %rax, %rcx
+    jnc     .L_wrs_mc_ok_\@
+    movl    %r10d, %eax
+    shrl    $27, %eax
+    testl   %eax, %eax
+    jnz     .L_wrs_mc_ok_\@
+    movl    %r10d, %eax
+    shrl    $24, %eax
+    andl    $3, %eax                /* group 0..3 */
+    movzbl  MC_OFF_EPH_REF(%rdi), %ecx
+    btl     %eax, %ecx
+    jnc     .L_slow_trampoline      /* needs PHT1 ephemeral_ref sync */
+.L_wrs_mc_ok_\@:
+    movl    %r9d, %eax
+    andl    $0xFF, %eax
+    leaq    (%rdx,%rax,8), %rdx     /* host_slot */
+    movl    MC_OFF_PPN(%rdi), %esi
+    shll    $8, %esi
+    orl     %eax, %esi              /* pma */
+    jmp     .L_wrs_dcache_\@
+.L_wrs_z31_\@:
+    movl    %r9d, %esi
+    andl    $0x07FFFFFF, %esi       /* pma */
+    cmpl    MEM_OFF_RAM_WORDS(%r8), %esi
+    jae     .L_slow_trampoline
+    movq    MEM_OFF_RAM(%r8), %rdx
+    testq   %rdx, %rdx
+    jz      .L_slow_trampoline
+    leaq    (%rdx,%rsi,8), %rdx
+    jmp     .L_wrs_dcache_\@
+.L_wrs_phys_\@:
+    movl    %r9d, %esi              /* pma */
+    cmpl    MEM_OFF_RAM_WORDS(%r8), %esi
+    jae     .L_wrs_phys_exp_\@
+    movq    MEM_OFF_RAM(%r8), %rdx
+    testq   %rdx, %rdx
+    jz      .L_slow_trampoline
+    leaq    (%rdx,%rsi,8), %rdx
+    jmp     .L_wrs_dcache_\@
+.L_wrs_phys_exp_\@:
+    movl    %esi, %eax
+    subl    $0x10000000, %eax
+    cmpl    $0x30000000, %eax
+    jae     .L_slow_trampoline      /* not in expansion banks 1..3 (MMIO!) */
+    movq    MEM_OFF_BANKS(%r8), %rdi
+    testq   %rdi, %rdi
+    jz      .L_slow_trampoline
+    movl    %esi, %eax
+    shrl    $28, %eax               /* bank_idx 1..3 */
+    shlq    $5, %rax
+    addq    %rax, %rdi
+    movl    %esi, %eax
+    andl    $0x0FFFFFFF, %eax       /* off */
+    cmpl    BANK_OFF_WORD_COUNT(%rdi), %eax
+    jae     .L_slow_trampoline
+    movq    BANK_OFF_WORDS(%rdi), %rdx
+    testq   %rdx, %rdx
+    jz      .L_slow_trampoline
+    leaq    (%rdx,%rax,8), %rdx
+.L_wrs_dcache_\@:
+    PRECHECK_DCACHE_PPN_NO_HIT
+.endm
+
+/*
+ * Fast Table-13 cycle read (handles RAW_READ=11, GC_COPY=10, SCAVENGE=8,
+ * DATA_READ=0, CDR_READ=9, HEADER_READ=6, STRUCTURE_OFFSET=7; virtual Map-Cache,
+ * Zone 31 RAM/PROM, and DTP_PHYSICAL_ADDRESS across all 4 RAM banks).
+ * Input:  %r9  = addr IvoryWord (dtp in <37:32>, vma/pma in <31:0>)
+ *         %edi = IvoryMemoryCycleType (0..15)
+ * Output: %r10 = 40-bit word (original CDR preserved).
+ *         Does NOT write cpu->memory_data yet (caller commits atomically!).
+ * Preserves: %rdx, %rsi, %r11. Clobbers: %rax, %rcx, %rdi, %r8, %r9.
+ */
+.macro READ_CYCLE_FAST
+    movq    CPU_OFF_MEM(%rbx), %r8
+    testq   %r8, %r8
+    jz      .L_slow_trampoline
+    cmpl    $0, MEM_OFF_NUM_WATCHPOINTS(%r8)
+    jne     .L_slow_trampoline
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_PHYS_ADDR, %eax
+    je      .L_rcf_phys_\@
+    /* Virtual address: check stack-cache shadow */
+    movl    %r9d, %eax
+    subl    CPU_OFF_SC_LOWER(%rbx), %eax
+    cmpl    $128, %eax
+    jb      .L_slow_trampoline
+    cmpl    $0xF8000000, %r9d
+    jae     .L_rcf_z31_\@
+    /* Zones 0..30: Map-Cache probe */
+    movl    %r9d, %ecx
+    shrl    $8, %ecx                /* vpn */
+    movl    %ecx, %eax
+    andl    $1023, %eax
+    leaq    (%rax,%rax,2), %rax
+    shlq    $3, %rax
+    leaq    MEM_OFF_MAP_CACHE(%r8,%rax), %rax
+    cmpb    $0, MC_OFF_VALID(%rax)
+    je      .L_slow_trampoline
+    cmpl    %ecx, MC_OFF_VPN(%rax)
+    jne     .L_slow_trampoline
+    movq    MC_OFF_HOST_PAGE(%rax), %rcx
+    testq   %rcx, %rcx
+    jz      .L_slow_trampoline
+    movzbl  MC_OFF_TRANSPORT_TRAP(%rax), %r8d
+    movl    %r9d, %eax
+    andl    $0xFF, %eax
+    movq    (%rcx,%rax,8), %r10
+    jmp     .L_rcf_got_\@
+.L_rcf_z31_\@:
+    movl    %r9d, %eax
+    andl    $0x07FFFFFF, %eax
+    cmpl    MEM_OFF_RAM_WORDS(%r8), %eax
+    jae     .L_rcf_prom_\@
+    movq    MEM_OFF_RAM(%r8), %rcx
+    testq   %rcx, %rcx
+    jz      .L_slow_trampoline
+    movq    (%rcx,%rax,8), %r10
+    xorl    %r8d, %r8d
+    jmp     .L_rcf_got_\@
+.L_rcf_prom_\@:
+    subl    $0x07FE0000, %eax
+    cmpl    $0x40, %eax
+    jb      .L_slow_trampoline
+    cmpl    MEM_OFF_BOOT_PROM_WORDS(%r8), %eax
+    jae     .L_slow_trampoline
+    movq    MEM_OFF_BOOT_PROM(%r8), %rcx
+    testq   %rcx, %rcx
+    jz      .L_slow_trampoline
+    movq    (%rcx,%rax,8), %r10
+    xorl    %r8d, %r8d
+    jmp     .L_rcf_got_\@
+.L_rcf_phys_\@:
+    movl    %r9d, %eax
+    cmpl    MEM_OFF_RAM_WORDS(%r8), %eax
+    jae     .L_rcf_phys_exp_\@
+    movq    MEM_OFF_RAM(%r8), %rcx
+    testq   %rcx, %rcx
+    jz      .L_slow_trampoline
+    movq    (%rcx,%rax,8), %r10
+    xorl    %r8d, %r8d
+    jmp     .L_rcf_got_\@
+.L_rcf_phys_exp_\@:
+    movl    %eax, %ecx
+    subl    $0x10000000, %ecx
+    cmpl    $0x30000000, %ecx
+    jae     .L_slow_trampoline
+    movq    MEM_OFF_BANKS(%r8), %rcx
+    testq   %rcx, %rcx
+    jz      .L_slow_trampoline
+    movl    %eax, %r9d
+    shrl    $28, %r9d
+    shlq    $5, %r9
+    addq    %r9, %rcx
+    andl    $0x0FFFFFFF, %eax
+    cmpl    BANK_OFF_WORD_COUNT(%rcx), %eax
+    jae     .L_slow_trampoline
+    movq    BANK_OFF_WORDS(%rcx), %rcx
+    testq   %rcx, %rcx
+    jz      .L_slow_trampoline
+    movq    (%rcx,%rax,8), %r10
+    xorl    %r8d, %r8d
+.L_rcf_got_\@:
+    movabsq $ASM_WORD_MASK, %rax
+    andq    %rax, %r10
+    cmpl    $11, %edi               /* IVORY_MEM_RAW_READ: no DTP check, no transport */
+    je      .L_rcf_done_\@
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax             /* %eax = word.dtp */
+    cmpl    $10, %edi               /* IVORY_MEM_GC_COPY */
+    je      .L_rcf_gc_copy_\@
+    cmpl    $8, %edi                /* IVORY_MEM_SCAVENGE */
+    je      .L_rcf_scav_\@
+    testl   %edi, %edi              /* IVORY_MEM_DATA_READ (0) */
+    jz      .L_rcf_data_\@
+    cmpl    $9, %edi                /* IVORY_MEM_CDR_READ */
+    je      .L_rcf_cdr_\@
+    cmpl    $6, %edi                /* IVORY_MEM_HEADER_READ */
+    je      .L_rcf_hdr_\@
+    cmpl    $7, %edi                /* IVORY_MEM_STRUCTURE_OFFSET */
+    jne     .L_slow_trampoline
+    cmpl    $6, %eax                /* DTP_HEADER_FORWARD */
+    je      .L_slow_trampoline
+    cmpl    $ASM_DTP_GC_FORWARD, %eax
+    je      .L_slow_trampoline
+    jmp     .L_rcf_done_\@
+.L_rcf_gc_copy_\@:
+    cmpl    $ASM_DTP_GC_FORWARD, %eax
+    je      .L_slow_trampoline
+    jmp     .L_rcf_done_\@
+.L_rcf_scav_\@:
+    cmpl    $ASM_DTP_GC_FORWARD, %eax
+    je      .L_slow_trampoline
+    jmp     .L_rcf_tt_\@
+.L_rcf_cdr_\@:
+    movabsq $0x00000020000000CC, %rcx /* HEADER_P(2)|HEADER_I(3)|HFWD(6)|EFWD(7)|GCFWD(37) */
+    btq     %rax, %rcx
+    jc      .L_slow_trampoline
+    jmp     .L_rcf_done_\@
+.L_rcf_hdr_\@:
+    cmpl    $2, %eax                /* DTP_HEADER_P */
+    je      .L_rcf_tt_\@
+    cmpl    $ASM_DTP_HEADER_I, %eax /* DTP_HEADER_I (3, non-pointer) */
+    je      .L_rcf_done_\@
+    jmp     .L_slow_trampoline
+.L_rcf_data_\@:
+    cmpl    $8, %eax
+    jb      .L_slow_trampoline
+    cmpl    $ASM_DTP_LOGIC_VAR, %eax
+    je      .L_slow_trampoline
+    cmpl    $ASM_DTP_GC_FORWARD, %eax
+    je      .L_slow_trampoline
+.L_rcf_tt_\@:
+    testl   %r8d, %r8d
+    jz      .L_rcf_done_\@
+    movabsq $ASM_POINTER_DTP_MASK, %rcx
+    btq     %rax, %rcx
+    jnc     .L_rcf_done_\@
+    movl    %r10d, %ecx
+    shrl    $27, %ecx
+    cmpl    $31, %ecx
+    je      .L_rcf_done_\@
+    testl   %ecx, %ecx
+    jz      .L_rcf_eph_\@
+    btl     %ecx, CPU_OFF_ZONE_OLDSPACE(%rbx)
+    jc      .L_slow_trampoline
+    jmp     .L_rcf_done_\@
+.L_rcf_eph_\@:
+    testl   $1, CPU_OFF_ZONE_OLDSPACE(%rbx)
+    jnz     .L_slow_trampoline
+    movl    %r10d, %ecx
+    shrl    $21, %ecx
+    andl    $31, %ecx
+    movl    CPU_OFF_EPH_OLDSPACE(%rbx), %r9d
+    shrxl   %ecx, %r9d, %r9d
+    andl    $1, %r9d
+    movl    %r10d, %ecx
+    shrl    $26, %ecx
+    andl    $1, %ecx
+    cmpl    %ecx, %r9d
+    je      .L_slow_trampoline
+.L_rcf_done_\@:
 .endm
 
 /* ========================================================================== *
@@ -338,6 +802,198 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
 .L_op_movem:
     shrq    $32, %rdx
     RESOLVE_EA_IN_SC                /* %eax = ea (verified in stack cache) */
+    movl    %r13d, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    andl    $127, %eax
+    movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rax,8)
+    NEXT_STRIDE
+
+/* --- Wave 3.2: Specialized Addressing-Mode PUSH/POP/MOVEM (272..282) --- */
+
+    .p2align 4
+.L_op_push_fp:
+    shrq    $32, %rdx
+    movzbl  %dl, %eax
+    addl    %r14d, %eax
+    movl    %eax, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    CHECK_PUSH_FAST
+    andl    $127, %eax
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rax,8), %r10
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+    COMMIT_PUSH %r10
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_push_lp:
+    shrq    $32, %rdx
+    movzbl  %dl, %eax
+    addl    CPU_OFF_LP(%rbx), %eax
+    movl    %eax, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    CHECK_PUSH_FAST
+    andl    $127, %eax
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rax,8), %r10
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+    COMMIT_PUSH %r10
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_push_sp_idx:
+    shrq    $32, %rdx
+    movzbl  %dl, %eax
+    leal    -255(%r13d,%eax), %eax
+    movl    %eax, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    CHECK_PUSH_FAST
+    andl    $127, %eax
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rax,8), %r10
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+    COMMIT_PUSH %r10
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_push_imm:
+    CHECK_PUSH_FAST
+    shrq    $32, %rdx
+    movzbl  %dl, %eax
+    movabsq $ASM_TAG_FIXNUM_HI, %r8
+    leaq    (%rax,%r8), %rax
+    COMMIT_PUSH %rax
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_push_sp_pop_spec:
+    leal    -1(%r13d), %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $111, %r8d              /* ensures sp-1 >= sc_lower AND sp < sc_lower + 112 */
+    jae     .L_slow_trampoline
+    movl    %r13d, %r9d
+    xorl    CPU_OFF_SC_OVERFLOW(%rbx), %r9d
+    testl   $0x7C, %r9d
+    jz      .L_slow_trampoline
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r12
+    WRITE_THROUGH_TOS
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_pop_fp:
+    shrq    $32, %rdx
+    movzbl  %dl, %eax
+    addl    %r14d, %eax
+    movl    %eax, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    leal    -1(%r13d), %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $127, %r8d
+    jae     .L_slow_trampoline
+    decl    %r13d
+    andl    $127, %eax
+    movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rax,8)
+    movl    %r13d, %ecx
+    andl    $127, %ecx
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rcx,8), %r12
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_pop_lp:
+    shrq    $32, %rdx
+    movzbl  %dl, %eax
+    addl    CPU_OFF_LP(%rbx), %eax
+    movl    %eax, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    leal    -1(%r13d), %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $127, %r8d
+    jae     .L_slow_trampoline
+    decl    %r13d
+    andl    $127, %eax
+    movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rax,8)
+    movl    %r13d, %ecx
+    andl    $127, %ecx
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rcx,8), %r12
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_pop_sp_idx:
+    shrq    $32, %rdx
+    movzbl  %dl, %eax
+    leal    -255(%r13d,%eax), %eax
+    movl    %eax, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    leal    -1(%r13d), %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $127, %r8d
+    jae     .L_slow_trampoline
+    decl    %r13d
+    andl    $127, %eax
+    movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rax,8)
+    movl    %r13d, %ecx
+    andl    $127, %ecx
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rcx,8), %r12
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_movem_fp:
+    shrq    $32, %rdx
+    movzbl  %dl, %eax
+    addl    %r14d, %eax
+    movl    %eax, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    movl    %r13d, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    andl    $127, %eax
+    movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rax,8)
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_movem_lp:
+    shrq    $32, %rdx
+    movzbl  %dl, %eax
+    addl    CPU_OFF_LP(%rbx), %eax
+    movl    %eax, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    movl    %r13d, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    andl    $127, %eax
+    movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rax,8)
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_movem_sp_idx:
+    shrq    $32, %rdx
+    movzbl  %dl, %eax
+    leal    -255(%r13d,%eax), %eax
+    movl    %eax, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
     movl    %r13d, %r8d
     subl    CPU_OFF_SC_LOWER(%rbx), %r8d
     cmpl    $128, %r8d
@@ -459,52 +1115,36 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     js      .L_jump_target_pc_step_chk_irq
     jmp     .L_jump_target_pc_step
 
+/* Wave 3.2: 16 dedicated conditional branch handlers (0060..0077) to eliminate BTB/ITTAGE aliasing */
+.macro DEF_BRANCH_COND op_name, branch_on_true, taken_pops, else_pops
     .p2align 4
-.L_op_branch_cond:
-    /* %eax = opcode (0060..0077), %rdx = slot */
+.L_op_bc_\op_name:
     movl    %r13d, %r8d
     subl    CPU_OFF_SC_LOWER(%rbx), %r8d
     cmpl    $128, %r8d
     jae     .L_slow_trampoline
-
-    /* is_true = (tos.dtp != DTP_NIL) */
     movq    %r12, %rcx
     shrq    $32, %rcx
     andl    $0x3F, %ecx
     cmpl    $ASM_DTP_NIL, %ecx
-    setne   %r9b                    /* %r9b = is_true (0 or 1) */
-    movl    %eax, %ecx
-    shrl    $3, %ecx
-    andl    $1, %ecx                /* 0 = BRANCH_TRUE, 1 = BRANCH_FALSE */
-    xorb    %cl, %r9b               /* %r9b = taken (1 if taken, 0 if fallthrough) */
-
+.if \branch_on_true
+    je      .L_bc_nt_\op_name
+.else
+    jne     .L_bc_nt_\op_name
+.endif
     shrq    $32, %rdx
     sall    $22, %edx
     sarl    $22, %edx               /* signed 10-bit delta in %edx */
-
-    /* If taken && delta == 0 -> BRANCH_DOT_ERROR trap via C slow path */
-    testb   %r9b, %r9b
-    jz      .L_bc_not_taken
     testl   %edx, %edx
-    jz      .L_slow_trampoline
-
-    /* Compute taken_pops = 1 + ((op >> 1) & 1) - ((op >> 2) & 1) */
-    movl    %eax, %ecx
-    shrl    $1, %ecx
-    andl    $1, %ecx
-    incl    %ecx
-    shrl    $2, %eax
-    andl    $1, %eax
-    subl    %eax, %ecx              /* pops in %ecx (0, 1, or 2) */
-    jz      .L_bc_do_jump
-    cmpl    %ecx, %r8d              /* ensure (cur_sp - sc_lower) >= pops */
+    jz      .L_slow_trampoline      /* taken && delta==0 -> BRANCH_DOT_ERROR */
+.if \taken_pops > 0
+    cmpl    $\taken_pops, %r8d
     jb      .L_slow_trampoline
-    subl    %ecx, %r13d
+    subl    $\taken_pops, %r13d
     movl    %r13d, %ecx
     andl    $127, %ecx
     movq    CPU_OFF_STACK_CACHE(%rbx,%rcx,8), %r12
-
-.L_bc_do_jump:
+.endif
     movq    %rbp, %rax
     subq    ASM_STK_SLOTS, %rax
     sarq    $3, %rax
@@ -517,25 +1157,39 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     jz      .L_exit_budget
     testl   %edx, %edx
     js      .L_check_back_irq
-    jmp     .L_dispatch_after_branch
-
-.L_bc_not_taken:
-    /* Compute else_pops = 1 + (op & 1) - ((op >> 2) & 1) */
-    movl    %eax, %ecx
-    andl    $1, %ecx
-    incl    %ecx
-    shrl    $2, %eax
-    andl    $1, %eax
-    subl    %eax, %ecx              /* pops in %ecx (0, 1, or 2) */
-    jz      .L_bc_fallthrough
-    cmpl    %ecx, %r8d
+    movq    (%rbp), %rdx
+    movzwl  %dx, %eax
+    movslq  (%r15,%rax,4), %rcx
+    addq    %r15, %rcx
+    jmp     *%rcx
+.L_bc_nt_\op_name:
+.if \else_pops > 0
+    cmpl    $\else_pops, %r8d
     jb      .L_slow_trampoline
-    subl    %ecx, %r13d
+    subl    $\else_pops, %r13d
     movl    %r13d, %ecx
     andl    $127, %ecx
     movq    CPU_OFF_STACK_CACHE(%rbx,%rcx,8), %r12
-.L_bc_fallthrough:
+.endif
     NEXT_STRIDE
+.endm
+
+DEF_BRANCH_COND 0060, 1, 1, 1
+DEF_BRANCH_COND 0061, 1, 1, 2
+DEF_BRANCH_COND 0062, 1, 2, 1
+DEF_BRANCH_COND 0063, 1, 2, 2
+DEF_BRANCH_COND 0064, 1, 0, 0
+DEF_BRANCH_COND 0065, 1, 0, 1
+DEF_BRANCH_COND 0066, 1, 1, 0
+DEF_BRANCH_COND 0067, 1, 1, 1
+DEF_BRANCH_COND 0070, 0, 1, 1
+DEF_BRANCH_COND 0071, 0, 1, 2
+DEF_BRANCH_COND 0072, 0, 2, 1
+DEF_BRANCH_COND 0073, 0, 2, 2
+DEF_BRANCH_COND 0074, 0, 0, 0
+DEF_BRANCH_COND 0075, 0, 0, 1
+DEF_BRANCH_COND 0076, 0, 1, 0
+DEF_BRANCH_COND 0077, 0, 1, 1
 
 /* --- Fast Unary Predicates & Tag Ops --- */
 
@@ -552,16 +1206,7 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     movabsq $ASM_WORD_T, %r8
     testl   %r10d, %r10d
     cmoveq  %r8, %rax
-.L_unary_commit:
-    testl   %r11d, %r11d
-    jnz     .L_unary_commit_sp_pop
-    CHECK_PUSH_FAST
-    COMMIT_PUSH %rax
-    NEXT_STRIDE
-.L_unary_commit_sp_pop:
-    movq    %rax, %r12
-    WRITE_THROUGH_TOS
-    NEXT_STRIDE
+    UNARY_COMMIT_AND_NEXT %rax
 
     .p2align 4
 .L_op_minusp:
@@ -576,7 +1221,7 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     movabsq $ASM_WORD_T, %r8
     testl   %r10d, %r10d
     cmovsq  %r8, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 
     .p2align 4
 .L_op_plusp:
@@ -591,7 +1236,7 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     movabsq $ASM_WORD_T, %r8
     cmpl    $0, %r10d
     cmovgq  %r8, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 
     .p2align 4
 .L_op_endp:
@@ -608,10 +1253,10 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     jne     .L_slow_trampoline
 .L_endp_false:
     movabsq $ASM_WORD_NIL, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 .L_endp_true:
     movabsq $ASM_WORD_T, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 
     .p2align 4
 .L_op_tag:
@@ -621,7 +1266,7 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     andl    $0xFF, %r10d            /* 8-bit tag (CDR + DTP) */
     movabsq $ASM_TAG_FIXNUM_HI, %r8
     leaq    (%r10,%r8), %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 
     .p2align 4
 .L_op_type_member:
@@ -689,7 +1334,7 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     movabsq $ASM_WORD_T, %r8
     testq   %r9, %r9
     cmoveq  %r8, %rax
-    jmp     .L_unary_commit         /* SP-pop replaces TOS; non-SP-pop pushes */
+    UNARY_COMMIT_AND_NEXT %rax      /* SP-pop replaces TOS; non-SP-pop pushes */
 
     .p2align 4
 .L_op_lessp:
@@ -730,7 +1375,7 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     movabsq $ASM_WORD_T, %r8
     cmpl    %r10d, %r9d
     cmovlq  %r8, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 
     .p2align 4
 .L_op_greaterp:
@@ -771,7 +1416,7 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     movabsq $ASM_WORD_T, %r8
     cmpl    %r10d, %r9d
     cmovgq  %r8, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 
     .p2align 4
 .L_op_equal_number:
@@ -812,7 +1457,7 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     movabsq $ASM_WORD_T, %r8
     cmpl    %r10d, %r9d
     cmoveq  %r8, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 
 /* --- Fast Fixnum Arithmetic, Bitfields & Pointer Ops --- */
 
@@ -1053,11 +1698,11 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
 
     .p2align 4
 .L_fw_push_evcp:
-    /* Fast Zone-31 RAM/PROM non-forwarding EVCP read */
-    CHECK_PUSH_FAST                 /* %ecx = new_sp (preserved by READ_Z31_DATA_FAST) */
+    /* Fast Map-Cache + Zone-31 RAM/PROM non-forwarding EVCP read */
+    CHECK_PUSH_FAST                 /* %ecx = new_sp (preserved by READ_DATA_FAST) */
     shrq    $32, %rdx               /* %eax = target_vma */
     movl    %edx, %eax
-    READ_Z31_DATA_FAST              /* %r10 = word, memory_data updated */
+    READ_DATA_FAST                  /* %r10 = word, memory_data updated */
     movabsq $ASM_WORD_NO_CDR_MASK, %r8
     andq    %r8, %r10               /* CDR = IVORY_CDR_NEXT */
     COMMIT_PUSH %r10
@@ -1081,7 +1726,7 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
 .L_fw_call_indirect:
     shrq    $32, %rdx
     movl    %edx, %eax              /* target_vma */
-    READ_Z31_DATA_FAST              /* %r10 = callable */
+    READ_DATA_FAST                  /* %r10 = callable */
     movq    %r10, %rax
     shrq    $32, %rax
     andl    $0x3F, %eax
@@ -1095,7 +1740,7 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     jne     .L_slow_trampoline
     /* Symbol function cell at symbol_vma + 2 */
     leal    2(%r10d), %eax
-    READ_Z31_DATA_FAST              /* %r10 = fn_cell */
+    READ_DATA_FAST                  /* %r10 = fn_cell */
     movq    %r10, %rax
     shrq    $32, %rax
     andl    $0x3F, %eax
@@ -1302,36 +1947,57 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
 
     .p2align 4
 .L_op_return_single:
-    /* OP_RETURN_SINGLE (0115): fast path for TOS / NIL / T, no frame cleanup, EFFECT or VALUE */
+    /* OP_RETURN_SINGLE (0115): TOS / scratchpads 01001..01077 / BAR0..3; EFFECT/VALUE/MULTIPLE/1-hop RETURN */
     shrq    $32, %rdx
     andl    $0x3FF, %edx            /* reg_no */
+    movl    %edx, 0(%rsp)           /* save reg_no for DISP_RETURN check */
     cmpl    $ASM_REG_TOS, %edx
-    je      1f
-    cmpl    $ASM_REG_CONSTANT_NIL, %edx
-    je      2f
-    cmpl    $ASM_REG_CONSTANT_T, %edx
+    je      .L_rs_tos
+    ja      .L_rs_scratch
+    /* Check BAR0..3: (reg_no & 0177) == 6 && reg_no <= 0606 */
+    movl    %edx, %eax
+    andl    $0x7F, %eax
+    cmpl    $6, %eax
     jne     .L_slow_trampoline
-    movabsq $ASM_WORD_T, %r10
-    jmp     3f
-2:
-    movabsq $ASM_WORD_NIL, %r10
-    jmp     3f
-1:
+    cmpl    $0606, %edx
+    ja      .L_slow_trampoline
+    shrl    $7, %edx
+    andl    $3, %edx
+    movq    CPU_OFF_BAR0(%rbx,%rdx,8), %r10
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    movl    %r10d, %r10d            /* zero-extend 32-bit pointer */
+    movabsq $ASM_TAG_LOCATIVE_HI, %rcx
+    movabsq $ASM_TAG_PHYS_HI, %rdi
+    cmpl    $ASM_DTP_PHYS_ADDR, %eax
+    cmoveq  %rdi, %rcx
+    orq     %rcx, %r10
+    jmp     .L_rs_got_val
+.L_rs_scratch:
+    cmpl    $01077, %edx
+    ja      .L_slow_trampoline
+    subl    $01000, %edx
+    movq    CPU_OFF_SCRATCHPAD(%rbx,%rdx,8), %r10
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+    jmp     .L_rs_got_val
+.L_rs_tos:
     movl    %r13d, %eax
     subl    CPU_OFF_SC_LOWER(%rbx), %eax
     cmpl    $128, %eax
     jae     .L_slow_trampoline
     movabsq $ASM_WORD_NO_CDR_MASK, %r10
     andq    %r12, %r10
-3:
+.L_rs_got_val:
     movl    CPU_OFF_CR(%rbx), %r9d
     testl   $0x07000000, %r9d       /* cleanup_catch | cleanup_bindings | trap_on_exit */
     jnz     .L_slow_trampoline
     movl    %r9d, %r8d
     shrl    $18, %r8d
     andl    $3, %r8d                /* disp */
-    cmpl    $1, %r8d                /* handle EFFECT (0) & VALUE (1) */
-    ja      .L_slow_trampoline
+    cmpl    $2, %r8d
+    je      .L_rs_disp_return
 
     /* Validate next_pc = cpu->continuation is EVEN_PC or ODD_PC */
     movq    CPU_OFF_CONT(%rbx), %r11
@@ -1343,7 +2009,7 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     ja      .L_slow_trampoline
     movl    %eax, %edx              /* %edx = next_phase (0 or 1) */
 
-    /* Pre-check stack cache bounds for caller frame & return value push */
+    /* Pre-check stack cache bounds for caller frame & return value push(es) */
     movl    %r9d, %ecx
     shrl    $9, %ecx
     andl    $0xFF, %ecx             /* caller_frame_size */
@@ -1357,22 +2023,35 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     cmpl    $127, %edi              /* ensures fp_vma & fp_vma+1 both < 128 */
     jae     .L_slow_trampoline
     testl   %r8d, %r8d
-    jnz     4f
-    /* EFFECT: ensure new_sp = fp_vma - 1 is in stack cache */
+    jz      .L_rs_chk_eff
+    cmpl    $1, %r8d
+    je      .L_rs_chk_val
+    /* MULTIPLE (3): pushes at fp_vma and fp_vma+1 */
+    cmpl    $111, %edi              /* ensures (fp_vma + 1 - sc_lower) < 112 */
+    jae     .L_slow_trampoline
+    movl    %r14d, %eax
+    xorl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
+    testl   $0x7C, %eax
+    jz      .L_slow_trampoline
+    leal    1(%r14d), %eax
+    xorl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
+    testl   $0x7C, %eax
+    jz      .L_slow_trampoline
+    jmp     .L_rs_read_fp
+.L_rs_chk_eff:
     leal    -1(%r14d), %eax
     subl    %ecx, %eax
     cmpl    $128, %eax
     jae     .L_slow_trampoline
-    jmp     5f
-4:
-    /* VALUE: push at fp_vma must fit < 112 and avoid overflow limit */
+    jmp     .L_rs_read_fp
+.L_rs_chk_val:
     cmpl    $112, %edi
     jae     .L_slow_trampoline
     movl    %r14d, %eax
     xorl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
     testl   $0x7C, %eax
     jz      .L_slow_trampoline
-5:
+.L_rs_read_fp:
     /* Read saved continuation (fp0) & saved CR (fp1) */
     movl    %r14d, %edi
     andl    $127, %edi
@@ -1395,8 +2074,23 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     movq    %rax, CPU_OFF_LP(%rbx)
 
     testl   %r8d, %r8d
-    jnz     6f
-    /* EFFECT: sp = fp_vma - 1, reload %r12 */
+    jz      .L_rs_do_eff
+    cmpl    $1, %r8d
+    je      .L_rs_do_val
+    /* MULTIPLE (3): write ret_val at fp_vma, fixnum(1) at fp_vma+1 */
+    movl    %r14d, %edi
+    andl    $127, %edi
+    movq    %r10, CPU_OFF_STACK_CACHE(%rbx,%rdi,8)
+    leal    1(%r14d), %r13d
+    movl    %esi, %r14d
+    movabsq $(ASM_TAG_FIXNUM_HI | 1), %r12
+    movl    %r13d, %edi
+    andl    $127, %edi
+    movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rdi,8)
+    movl    %r11d, %eax
+    movl    %edx, %ecx
+    jmp     .L_jump_target_pc_step_chk_irq
+.L_rs_do_eff:
     leal    -1(%r14d), %r13d
     movl    %esi, %r14d
     movl    %r13d, %edi
@@ -1405,10 +2099,130 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     movl    %r11d, %eax
     movl    %edx, %ecx
     jmp     .L_jump_target_pc_step_chk_irq
-6:
-    /* VALUE: sp = fp_vma, write ret_val (%r10) at stack_cache[fp_vma & 127] */
+.L_rs_do_val:
     movl    %r14d, %r13d
     movl    %esi, %r14d
+    movq    %r10, %r12
+    movl    %r13d, %edi
+    andl    $127, %edi
+    movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rdi,8)
+    movl    %r11d, %eax
+    movl    %edx, %ecx
+    jmp     .L_jump_target_pc_step_chk_irq
+
+.L_rs_disp_return:
+    /* Atomic 1-hop IVORY_DISP_RETURN (2): pop callee + caller when caller disp is EFFECT/VALUE */
+    movl    %r9d, %ecx
+    shrl    $9, %ecx
+    andl    $0xFF, %ecx             /* caller_frame_size */
+    cmpl    $2, %ecx
+    jb      .L_slow_trampoline      /* safety: ensure fp >= caller_fp + 2 */
+    movl    %r14d, %esi
+    subl    %ecx, %esi              /* %esi = caller_fp */
+    movl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    %ecx, %esi
+    jb      .L_slow_trampoline
+    movl    %r14d, %edi
+    subl    %ecx, %edi
+    cmpl    $127, %edi
+    jae     .L_slow_trampoline
+    cmpl    $ASM_REG_TOS, 0(%rsp)
+    jne     1f
+    /* Intermediate push of ret_val at fp must not spill */
+    cmpl    $112, %edi
+    jae     .L_slow_trampoline
+    movl    %r14d, %eax
+    xorl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
+    testl   $0x7C, %eax
+    jz      .L_slow_trampoline
+1:
+    /* Read callee's saved fp0 (caller's continuation = final_next_pc) & fp1 (caller_cr) */
+    movl    %r14d, %edi
+    andl    $127, %edi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rdi,8), %r11 /* final_next_pc */
+    leal    1(%r14d), %edi
+    andl    $127, %edi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rdi,8), %r9  /* caller_cr */
+    testl   $0x3F000000, %r9d       /* caller cleanup | trace bits -> C */
+    jnz     .L_slow_trampoline
+    movl    %r9d, %r8d
+    shrl    $18, %r8d
+    andl    $3, %r8d                /* caller_disp */
+    cmpl    $1, %r8d
+    ja      .L_slow_trampoline      /* handle caller EFFECT (0) & VALUE (1) */
+    /* Validate final_next_pc is EVEN_PC or ODD_PC */
+    movq    %r11, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    subl    $ASM_DTP_EVEN_PC, %eax
+    cmpl    $1, %eax
+    ja      .L_slow_trampoline
+    movl    %eax, %edx              /* %edx = final_phase */
+    /* Pre-check grand_fp and caller_fp stack bounds */
+    movl    %r9d, %eax
+    shrl    $9, %eax
+    andl    $0xFF, %eax
+    movl    %esi, %edi
+    subl    %eax, %edi              /* grand_fp */
+    cmpl    %ecx, %edi
+    jb      .L_slow_trampoline
+    movl    %edi, 8(%rsp)           /* save grand_fp */
+    movl    %esi, %edi
+    subl    %ecx, %edi              /* caller_fp - sc_lower */
+    cmpl    $127, %edi
+    jae     .L_slow_trampoline
+    testl   %r8d, %r8d
+    jnz     2f
+    leal    -1(%esi), %eax
+    subl    %ecx, %eax
+    cmpl    $128, %eax
+    jae     .L_slow_trampoline
+    jmp     3f
+2:
+    cmpl    $112, %edi
+    jae     .L_slow_trampoline
+    movl    %esi, %eax
+    xorl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
+    testl   $0x7C, %eax
+    jz      .L_slow_trampoline
+3:
+    movl    %esi, %edi
+    andl    $127, %edi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rdi,8), %rcx /* g_fp0 */
+    leal    1(%esi), %edi
+    andl    $127, %edi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rdi,8), %rax /* g_fp1 */
+    testl   $0x38000000, %eax       /* grandparent trace bits -> C */
+    jnz     .L_slow_trampoline
+    /* Commit atomically! */
+    cmpl    $ASM_REG_TOS, 0(%rsp)
+    jne     4f
+    movl    %r14d, %edi
+    andl    $127, %edi
+    movq    %r10, CPU_OFF_STACK_CACHE(%rbx,%rdi,8)
+4:
+    movl    8(%rsp), %edi           /* grand_fp */
+    movabsq $ASM_WORD_NO_CDR_MASK, %r9
+    andq    %r9, %rcx
+    movq    %rcx, CPU_OFF_CONT(%rbx)
+    movl    %eax, CPU_OFF_CR(%rbx)
+    andl    $0xFF, %eax
+    addl    %edi, %eax
+    movabsq $ASM_TAG_LOCATIVE_HI, %r9
+    orq     %r9, %rax
+    movq    %rax, CPU_OFF_LP(%rbx)
+    movl    %edi, %r14d             /* FP = grand_fp */
+    testl   %r8d, %r8d
+    jnz     5f
+    leal    -1(%esi), %r13d
+    movl    %r13d, %edi
+    andl    $127, %edi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rdi,8), %r12
+    movl    %r11d, %eax
+    movl    %edx, %ecx
+    jmp     .L_jump_target_pc_step_chk_irq
+5:
+    movl    %esi, %r13d
     movq    %r10, %r12
     movl    %r13d, %edi
     andl    $127, %edi
@@ -1432,13 +2246,13 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     jne     .L_slow_trampoline
 2:
     movl    %r10d, %eax
-    READ_Z31_DATA_FAST              /* %r10 = car word, memory_data updated */
+    READ_DATA_FAST                  /* %r10 = car word, memory_data updated */
     movabsq $ASM_WORD_NO_CDR_MASK, %rax
     andq    %r10, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 1:
     movabsq $ASM_WORD_NIL, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 
     .p2align 4
 .L_op_cdr:
@@ -1453,10 +2267,10 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     je      2f
     cmpl    $ASM_DTP_LIST, %eax
     jne     .L_slow_trampoline
-    /* DTP_LIST: save cell_vma in %esi, read cell (CDR_READ subset: non-forwarding data read) */
+    /* DTP_LIST: save cell_vma in %esi, read cell */
     movl    %r10d, %esi
     movl    %esi, %eax
-    READ_Z31_DATA_FAST              /* %r10 = cell (CDR preserved in <39:38>) */
+    READ_DATA_FAST                  /* %r10 = cell (CDR preserved in <39:38>) */
     shrq    $38, %r10
     andl    $3, %r10d               /* cdr_code */
     cmpl    $0, %r10d               /* IVORY_CDR_NEXT -> (DTP_LIST, vma + 1) */
@@ -1466,24 +2280,1617 @@ ABI_FUNC_BEGIN ivory_cpu_run_zen4_asm
     cmpl    $2, %r10d               /* IVORY_CDR_NORMAL -> DATA_READ(vma + 1) */
     jne     .L_slow_trampoline      /* IVORY_CDR_JUMP -> BAD_CDR_CODE trap */
     leal    1(%esi), %eax
-    READ_Z31_DATA_FAST
+    READ_DATA_FAST
     movabsq $ASM_WORD_NO_CDR_MASK, %rax
     andq    %r10, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 3:
     leal    1(%esi), %eax           /* zero-extended vma + 1 */
     movabsq $ASM_TAG_LIST_HI, %r8
     orq     %r8, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 2:
     movl    %r10d, %eax
-    READ_Z31_DATA_FAST
+    READ_DATA_FAST
     movabsq $ASM_WORD_NO_CDR_MASK, %rax
     andq    %r10, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
 1:
     movabsq $ASM_WORD_NIL, %rax
-    jmp     .L_unary_commit
+    UNARY_COMMIT_AND_NEXT %rax
+
+    .p2align 4
+.L_op_set_to_car:
+    shrq    $32, %rdx
+    RESOLVE_EA_IN_SC                /* %eax = ea (verified in stack cache) */
+    movl    %eax, %edi              /* save ea */
+    andl    $127, %eax
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rax,8), %r11 /* orig */
+    movq    %r11, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_NIL, %eax
+    je      1f
+    cmpl    $ASM_DTP_LIST, %eax
+    je      2f
+    cmpl    $ASM_DTP_LOCATIVE, %eax
+    jne     .L_slow_trampoline
+2:
+    movl    %r11d, %eax
+    READ_DATA_FAST                  /* %r10 = car word */
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %r10, %rax
+    jmp     3f
+1:
+    movabsq $ASM_WORD_NIL, %rax
+3:
+    /* Preserve orig CDR code in bits <39:38> */
+    movabsq $ASM_CDR_JUMP_HI, %r8
+    andq    %r8, %r11
+    orq     %r11, %rax
+    movl    %edi, %ecx
+    andl    $127, %ecx
+    movq    %rax, CPU_OFF_STACK_CACHE(%rbx,%rcx,8)
+    cmpl    %r13d, %edi
+    jne     4f
+    movq    %rax, %r12
+4:
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_set_to_cdr:
+    shrq    $32, %rdx
+    RESOLVE_EA_IN_SC                /* %eax = ea */
+    movl    %eax, %edi              /* save ea */
+    andl    $127, %eax
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rax,8), %r11 /* orig */
+    movq    %r11, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_NIL, %eax
+    je      1f
+    cmpl    $ASM_DTP_LOCATIVE, %eax
+    je      2f
+    cmpl    $ASM_DTP_LIST, %eax
+    jne     .L_slow_trampoline
+    movl    %r11d, %esi
+    movl    %esi, %eax
+    READ_DATA_FAST
+    shrq    $38, %r10
+    andl    $3, %r10d
+    cmpl    $0, %r10d
+    je      3f
+    cmpl    $1, %r10d
+    je      1f
+    cmpl    $2, %r10d
+    jne     .L_slow_trampoline
+    leal    1(%esi), %eax
+    READ_DATA_FAST
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %r10, %rax
+    jmp     4f
+3:
+    leal    1(%esi), %eax
+    movabsq $ASM_TAG_LIST_HI, %r8
+    orq     %r8, %rax
+    jmp     4f
+2:
+    movl    %r11d, %eax
+    READ_DATA_FAST
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %r10, %rax
+    jmp     4f
+1:
+    movabsq $ASM_WORD_NIL, %rax
+4:
+    movabsq $ASM_CDR_JUMP_HI, %r8
+    andq    %r8, %r11
+    orq     %r11, %rax
+    movl    %edi, %ecx
+    andl    $127, %ecx
+    movq    %rax, CPU_OFF_STACK_CACHE(%rbx,%rcx,8)
+    cmpl    %r13d, %edi
+    jne     5f
+    movq    %rax, %r12
+5:
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_set_to_cdr_push_car:
+    shrq    $32, %rdx
+    RESOLVE_EA_IN_SC                /* %eax = ea */
+    movl    %eax, %edi              /* save ea */
+    CHECK_PUSH_FAST                 /* %ecx = new_sp (preserved by READ_DATA_FAST!) */
+    movl    %edi, %eax
+    andl    $127, %eax
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rax,8), %r11 /* orig */
+    movq    %r11, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_NIL, %eax
+    je      1f
+    cmpl    $ASM_DTP_LOCATIVE, %eax
+    je      2f
+    cmpl    $ASM_DTP_LIST, %eax
+    jne     .L_slow_trampoline
+    /* Single READ_DATA_FAST for both CAR and CDR code! */
+    movl    %r11d, %esi
+    movl    %esi, %eax
+    READ_DATA_FAST                  /* %r10 = cell */
+    movabsq $ASM_WORD_NO_CDR_MASK, %rdx
+    andq    %r10, %rdx              /* %rdx = car_w (CDR=0) */
+    shrq    $38, %r10
+    andl    $3, %r10d
+    cmpl    $0, %r10d
+    je      3f
+    cmpl    $1, %r10d
+    je      4f
+    cmpl    $2, %r10d
+    jne     .L_slow_trampoline
+    leal    1(%esi), %eax
+    READ_DATA_FAST
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %r10, %rax              /* %rax = cdr_w */
+    jmp     5f
+3:
+    leal    1(%esi), %eax
+    movabsq $ASM_TAG_LIST_HI, %r8
+    orq     %r8, %rax               /* %rax = DTP_LIST(vma+1) */
+    jmp     5f
+4:
+    movabsq $ASM_WORD_NIL, %rax
+    jmp     5f
+2:
+    movl    %r11d, %eax
+    READ_DATA_FAST
+    movabsq $ASM_WORD_NO_CDR_MASK, %rdx
+    andq    %r10, %rdx              /* car_w = val */
+    movq    %rdx, %rax              /* cdr_w = val */
+    jmp     5f
+1:
+    movabsq $ASM_WORD_NIL, %rdx
+    movq    %rdx, %rax
+5:
+    /* Commit atomically: write cdr_w (preserving orig CDR) to stack[ea], push car_w */
+    movabsq $ASM_CDR_JUMP_HI, %r8
+    andq    %r8, %r11
+    orq     %r11, %rax
+    andl    $127, %edi
+    movq    %rax, CPU_OFF_STACK_CACHE(%rbx,%rdi,8)
+    COMMIT_PUSH %rdx
+    NEXT_STRIDE
+
+/* ========================================================================== *
+ * WAVE 2.3: BAR BLOCK OPS, INTERNAL REGS, MEMORY R/W, ARRAYS                 *
+ * ========================================================================== */
+
+    .p2align 4
+.L_op_block_write:
+    /* OP_BLOCK_0..3_WRITE (0030..0033): SIGNED imm, RAW_READ write, BAR[n]++ */
+    shrq    $32, %rdx
+    RESOLVE_VAL_OP 1                /* %r10 = val, %r11d = is_sp_pop */
+    testl   %r11d, %r11d
+    jz      1f
+    leal    -1(%r13d), %eax
+    subl    CPU_OFF_SC_LOWER(%rbx), %eax
+    cmpl    $127, %eax
+    jae     .L_slow_trampoline
+1:
+    movabsq $ASM_WORD_MASK, %rax
+    andq    %rax, %r10
+    movzwl  SLOT_OFF_HANDLER_ID(%rbp), %ecx
+    andl    $3, %ecx
+    movq    CPU_OFF_BAR0(%rbx,%rcx,8), %r9
+    RESOLVE_WRITABLE_RAM_SLOT       /* %r8=mem, %rdx=slot, %esi=pma (dcache pre-checked!) */
+    movq    %r10, (%rdx)
+    MARK_RAM_DIRTY_PMA
+    movzwl  SLOT_OFF_HANDLER_ID(%rbp), %ecx
+    andl    $3, %ecx
+    incl    CPU_OFF_BAR0(%rbx,%rcx,8)
+    testl   %r11d, %r11d
+    jz      2f
+    decl    %r13d
+    movl    %r13d, %ecx
+    andl    $127, %ecx
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rcx,8), %r12
+2:
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_block_read:
+    /* OP_BLOCK_0..3_READ (0120..0123): %eax = opcode, %rdx = slot */
+    shrq    $32, %rdx
+    movl    %edx, %esi
+    andl    $0x3FF, %esi            /* imm10 (preserved by READ_CYCLE_FAST) */
+    movl    %esi, %edi
+    shrl    $6, %edi                /* cycle (0..15) */
+    andl    $3, %eax
+    movq    CPU_OFF_BAR0(%rbx,%rax,8), %r9
+    READ_CYCLE_FAST                 /* %r10 = word (original CDR) */
+    testl   $32, %esi               /* fixnum_only? */
+    jz      1f
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+1:
+    CHECK_PUSH_FAST                 /* %ecx = new_sp */
+    movq    %r10, CPU_OFF_MEMORY_DATA(%rbx)
+    testl   $4, %esi                /* no_increment? */
+    jnz     2f
+    movzwl  SLOT_OFF_HANDLER_ID(%rbp), %eax
+    andl    $3, %eax
+    incl    CPU_OFF_BAR0(%rbx,%rax,8)
+2:
+    testl   $16, %esi               /* set_cdr_next? */
+    jz      3f
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+3:
+    COMMIT_PUSH %r10
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_block_read_test:
+    /* OP_BLOCK_0..3_READ_TEST (0130..0133): %eax = opcode, %rdx = slot */
+    movl    %r13d, %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    $128, %ecx
+    jae     .L_slow_trampoline
+    /* Pre-check ALU function_class: Boolean (0) or Adder (2) with enable_load_cin==0 */
+    movl    CPU_OFF_ALU_CTRL(%rbx), %ecx
+    movl    %ecx, %edi
+    shrl    $14, %edi
+    andl    $3, %edi
+    testl   %edi, %edi
+    jz      1f
+    cmpl    $2, %edi
+    jne     .L_slow_trampoline
+    testl   $0x01000000, %ecx       /* enable_load_cin (bit 24) -> C */
+    jnz     .L_slow_trampoline
+1:
+    shrq    $32, %rdx
+    movl    %edx, %esi
+    andl    $0x3FF, %esi            /* imm10 */
+    movl    %esi, %edi
+    shrl    $6, %edi                /* cycle */
+    andl    $3, %eax
+    movq    CPU_OFF_BAR0(%rbx,%rax,8), %r9
+    READ_CYCLE_FAST                 /* %r10 = word (original CDR) */
+    testl   $32, %esi               /* fixnum_only? */
+    jz      2f
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+2:
+    movq    %r10, 0(%rsp)           /* save original word for memory_data */
+    testl   $16, %esi               /* set_cdr_next BEFORE ALU cond! */
+    jz      3f
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+3:
+    /* Evaluate ALU op on op1=%r10, op2=%r12 -> res=%eax, ovf=%r8d, u_lt=%r9d */
+    movl    CPU_OFF_ALU_CTRL(%rbx), %r11d
+    movl    %r11d, %ecx
+    shrl    $10, %ecx
+    andl    $0xF, %ecx              /* fn_bits */
+    testl   $0xC000, %r11d          /* fn_class == 0 (Boolean)? */
+    jnz     .L_brt_adder
+    /* Branchless 16-function Boolean evaluator */
+    xorl    %r8d, %r8d              /* signed_ovf = 0 */
+    xorl    %r9d, %r9d              /* op2_inv ^ cout = 0 */
+    btl     $0, %ecx
+    sbbl    %edx, %edx              /* m0 */
+    btl     $2, %ecx
+    sbbl    %edi, %edi              /* m2 */
+    xorl    %edi, %edx
+    andl    %r12d, %edx
+    xorl    %edi, %edx              /* t_x1 */
+    btl     $1, %ecx
+    sbbl    %eax, %eax              /* m1 */
+    btl     $3, %ecx
+    sbbl    %edi, %edi              /* m3 */
+    xorl    %edi, %eax
+    andl    %r12d, %eax
+    xorl    %edi, %eax              /* t_x0 */
+    xorl    %eax, %edx
+    andl    %r10d, %edx
+    xorl    %edx, %eax              /* %eax = res */
+    jmp     .L_brt_cond
+.L_brt_adder:
+    /* Adder evaluator (fn_class == 2, enable_load_cin == 0) */
+    xorl    %edx, %edx
+    testl   $2, %ecx                /* op2_zero? */
+    cmovzl  %r12d, %edx
+    testl   $4, %ecx                /* op2_invert? */
+    jz      4f
+    notl    %edx
+4:
+    movl    %r10d, %eax             /* zero-extended a */
+    movl    %edx, %edx              /* zero-extended b */
+    movl    %ecx, %edi
+    andl    $1, %edi                /* cin */
+    addq    %rdx, %rax
+    addq    %rdi, %rax              /* sum64 */
+    movq    %rax, %r9
+    shrq    $32, %r9
+    andl    $1, %r9d                /* carry_out */
+    shrl    $2, %ecx
+    andl    $1, %ecx                /* op2_invert */
+    xorl    %ecx, %r9d              /* %r9d = op2_invert ^ carry_out */
+    movl    %r10d, %r8d
+    xorl    %eax, %r8d
+    xorl    %eax, %edx
+    andl    %edx, %r8d
+    shrl    $31, %r8d               /* %r8d = signed_overflow */
+.L_brt_cond:
+    /* Evaluate cond = (%r11d >> 16) & 31 -> %edx (0 or 1) */
+    movl    %r11d, %ecx
+    shrl    $16, %ecx
+    andl    $31, %ecx
+    cmpl    $006, %ecx              /* ZERO (very common) */
+    je      .L_brt_c_zero
+    cmpl    $010, %ecx              /* EQ */
+    je      .L_brt_c_eq
+    cmpl    $017, %ecx              /* RESULT_CDR_LOW */
+    je      .L_brt_c_cdr_lo
+    cmpl    $026, %ecx              /* OP1_OLDSPACEP */
+    je      .L_brt_c_oldsp
+    cmpl    $011, %ecx              /* OP1_EPHEMERALP */
+    je      .L_brt_c_eph
+    cmpl    $000, %ecx              /* SLE */
+    je      .L_brt_c_sle
+    cmpl    $001, %ecx              /* SLT */
+    je      .L_brt_c_slt
+    cmpl    $002, %ecx              /* NEG */
+    je      .L_brt_c_neg
+    cmpl    $003, %ecx              /* OVF */
+    je      .L_brt_c_ovf
+    cmpl    $004, %ecx              /* ULE */
+    je      .L_brt_c_ule
+    cmpl    $005, %ecx              /* ULT */
+    je      .L_brt_c_ult
+    cmpl    $007, %ecx              /* HI25_ZERO */
+    je      .L_brt_c_hi25
+    cmpl    $014, %ecx              /* RESULT_TYPE_NIL */
+    je      .L_brt_c_nil
+    cmpl    $015, %ecx              /* OP2_FIXNUM */
+    je      .L_brt_c_op2fix
+    cmpl    $016, %ecx              /* FALSE */
+    jne     .L_slow_trampoline
+    xorl    %edx, %edx
+    jmp     .L_brt_sense
+.L_brt_c_zero:
+    xorl    %edx, %edx
+    testl   %eax, %eax
+    sete    %dl
+    jmp     .L_brt_sense
+.L_brt_c_eq:
+    xorl    %edx, %edx
+    testl   %eax, %eax
+    jnz     .L_brt_sense
+    movq    %r10, %rax
+    xorq    %r12, %rax
+    shrq    $32, %rax
+    testl   $0x3F, %eax
+    sete    %dl
+    jmp     .L_brt_sense
+.L_brt_c_cdr_lo:
+    movq    %r10, %rdx
+    shrq    $38, %rdx
+    andl    $1, %edx
+    jmp     .L_brt_sense
+.L_brt_c_eph:
+    xorl    %edx, %edx
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    movabsq $ASM_POINTER_DTP_MASK, %rcx
+    btq     %rax, %rcx
+    jnc     .L_brt_sense
+    movl    %r10d, %eax
+    shrl    $27, %eax
+    testl   %eax, %eax
+    sete    %dl
+    jmp     .L_brt_sense
+.L_brt_c_oldsp:
+    xorl    %edx, %edx
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    movabsq $ASM_POINTER_DTP_MASK, %rcx
+    btq     %rax, %rcx
+    jnc     .L_brt_sense
+    movl    %r10d, %eax
+    shrl    $27, %eax
+    cmpl    $31, %eax
+    je      .L_brt_sense
+    testl   %eax, %eax
+    jz      5f
+    btl     %eax, CPU_OFF_ZONE_OLDSPACE(%rbx)
+    setc    %dl
+    jmp     .L_brt_sense
+5:
+    testl   $1, CPU_OFF_ZONE_OLDSPACE(%rbx)
+    jnz     6f
+    movl    %r10d, %ecx
+    shrl    $21, %ecx
+    andl    $31, %ecx
+    movl    CPU_OFF_EPH_OLDSPACE(%rbx), %eax
+    shrxl   %ecx, %eax, %eax
+    andl    $1, %eax
+    movl    %r10d, %ecx
+    shrl    $26, %ecx
+    andl    $1, %ecx
+    cmpl    %ecx, %eax
+    sete    %dl
+    jmp     .L_brt_sense
+6:
+    movl    $1, %edx
+    jmp     .L_brt_sense
+.L_brt_c_sle:
+    movl    %eax, %edx
+    shrl    $31, %edx
+    xorl    %r8d, %edx
+    testl   %eax, %eax
+    sete    %al
+    movzbl  %al, %eax
+    orl     %eax, %edx
+    jmp     .L_brt_sense
+.L_brt_c_slt:
+    movl    %eax, %edx
+    shrl    $31, %edx
+    xorl    %r8d, %edx
+    jmp     .L_brt_sense
+.L_brt_c_neg:
+    movl    %eax, %edx
+    shrl    $31, %edx
+    jmp     .L_brt_sense
+.L_brt_c_ovf:
+    movl    %r8d, %edx
+    jmp     .L_brt_sense
+.L_brt_c_ule:
+    xorl    %edx, %edx
+    testl   %eax, %eax
+    sete    %dl
+    orl     %r9d, %edx
+    jmp     .L_brt_sense
+.L_brt_c_ult:
+    movl    %r9d, %edx
+    jmp     .L_brt_sense
+.L_brt_c_hi25:
+    xorl    %edx, %edx
+    shrl    $7, %eax
+    sete    %dl
+    jmp     .L_brt_sense
+.L_brt_c_nil:
+    xorl    %edx, %edx
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_NIL, %eax
+    sete    %dl
+    jmp     .L_brt_sense
+.L_brt_c_op2fix:
+    xorl    %edx, %edx
+    movq    %r12, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    sete    %dl
+.L_brt_sense:
+    shrl    $21, %r11d
+    andl    $1, %r11d
+    xorl    %r11d, %edx             /* passed (0 or 1) */
+    jnz     .L_brt_taken
+    /* Not taken: commit memory_data, increment BAR unless no_increment, NEXT_STRIDE */
+    movq    0(%rsp), %rax
+    movq    %rax, CPU_OFF_MEMORY_DATA(%rbx)
+    testl   $4, %esi
+    jnz     7f
+    movzwl  SLOT_OFF_HANDLER_ID(%rbp), %eax
+    andl    $3, %eax
+    incl    CPU_OFF_BAR0(%rbx,%rax,8)
+7:
+    NEXT_STRIDE
+.L_brt_taken:
+    /* Taken: read target_pc at stack[sp-1], verify EVEN/ODD PC, commit memory_data, jump! */
+    leal    -1(%r13d), %eax
+    movl    %eax, %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    $128, %ecx
+    jae     .L_slow_trampoline
+    andl    $127, %eax
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rax,8), %r10
+    movq    %r10, %rcx
+    shrq    $32, %rcx
+    andl    $0x3F, %ecx
+    subl    $ASM_DTP_EVEN_PC, %ecx
+    cmpl    $1, %ecx
+    ja      .L_slow_trampoline
+    movq    0(%rsp), %rax
+    movq    %rax, CPU_OFF_MEMORY_DATA(%rbx)
+    movl    %r10d, %eax
+    jmp     .L_jump_target_pc_step_chk_irq
+
+    .p2align 4
+.L_op_read_int_reg:
+    /* OP_READ_INTERNAL_REGISTER (0154): scratchpads, BAR0..3, common scalar regs */
+    shrq    $32, %rdx
+    andl    $0x3FF, %edx            /* reg_no */
+    cmpl    $01000, %edx
+    jae     .L_rir_scratch
+    movl    %edx, %eax
+    andl    $0x7F, %eax
+    cmpl    $6, %eax
+    je      .L_rir_bar
+    cmpl    $0050, %edx
+    ja      .L_slow_trampoline
+    cmpl    $0001, %edx
+    je      .L_rir_fp
+    cmpl    $0002, %edx
+    je      .L_rir_lp
+    cmpl    $0003, %edx
+    je      .L_rir_sp
+    cmpl    $0005, %edx
+    je      .L_rir_sclo
+    cmpl    $0012, %edx
+    je      .L_rir_cont
+    cmpl    $0013, %edx
+    je      .L_rir_alu
+    cmpl    $0014, %edx
+    je      .L_rir_cr
+    cmpl    $0015, %edx
+    je      .L_rir_cr_arg
+    cmpl    $0016, %edx
+    je      .L_rir_eph
+    cmpl    $0017, %edx
+    je      .L_rir_zone
+    cmpl    $0034, %edx
+    je      .L_rir_scovf
+    cmpl    $0044, %edx
+    je      .L_rir_memd
+    cmpl    $0046, %edx
+    je      .L_rir_ext
+    cmpl    $0050, %edx
+    jne     .L_slow_trampoline
+    movl    CPU_OFF_MEMORY_DATA(%rbx), %eax
+    andl    $0x7FFF, %eax
+    jmp     .L_rir_fixnum
+.L_rir_scratch:
+    cmpl    $01077, %edx
+    ja      .L_slow_trampoline
+    cmpl    $01000, %edx
+    je      .L_rir_tos
+    subl    $01000, %edx
+    movq    CPU_OFF_SCRATCHPAD(%rbx,%rdx,8), %r10
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+    jmp     .L_rir_push
+.L_rir_tos:
+    movl    %r13d, %eax
+    subl    CPU_OFF_SC_LOWER(%rbx), %eax
+    cmpl    $128, %eax
+    jae     .L_slow_trampoline
+    movabsq $ASM_WORD_NO_CDR_MASK, %r10
+    andq    %r12, %r10
+    jmp     .L_rir_push
+.L_rir_bar:
+    cmpl    $0606, %edx
+    ja      .L_slow_trampoline
+    shrl    $7, %edx
+    andl    $3, %edx
+    movq    CPU_OFF_BAR0(%rbx,%rdx,8), %r10
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    movl    %r10d, %r10d
+    movabsq $ASM_TAG_LOCATIVE_HI, %rcx
+    movabsq $ASM_TAG_PHYS_HI, %rdi
+    cmpl    $ASM_DTP_PHYS_ADDR, %eax
+    cmoveq  %rdi, %rcx
+    orq     %rcx, %r10
+    jmp     .L_rir_push
+.L_rir_fp:
+    movl    %r14d, %eax
+    jmp     .L_rir_loc
+.L_rir_lp:
+    movl    CPU_OFF_LP(%rbx), %eax
+    jmp     .L_rir_loc
+.L_rir_sp:
+    movl    %r13d, %eax
+    jmp     .L_rir_loc
+.L_rir_sclo:
+    movl    CPU_OFF_SC_LOWER(%rbx), %eax
+    jmp     .L_rir_loc
+.L_rir_scovf:
+    movl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
+.L_rir_loc:
+    movabsq $ASM_TAG_LOCATIVE_HI, %rcx
+    leaq    (%rax,%rcx), %r10
+    jmp     .L_rir_push
+.L_rir_cont:
+    movq    CPU_OFF_CONT(%rbx), %r10
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+    jmp     .L_rir_push
+.L_rir_memd:
+    movq    CPU_OFF_MEMORY_DATA(%rbx), %r10
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+    jmp     .L_rir_push
+.L_rir_alu:
+    movl    CPU_OFF_ALU_CTRL(%rbx), %eax
+    jmp     .L_rir_fixnum
+.L_rir_cr:
+    movl    CPU_OFF_CR(%rbx), %eax
+    jmp     .L_rir_fixnum
+.L_rir_cr_arg:
+    movl    CPU_OFF_CR(%rbx), %eax
+    andl    $0xFF, %eax
+    jmp     .L_rir_fixnum
+.L_rir_eph:
+    movl    CPU_OFF_EPH_OLDSPACE(%rbx), %eax
+    jmp     .L_rir_fixnum
+.L_rir_zone:
+    movl    CPU_OFF_ZONE_OLDSPACE(%rbx), %eax
+    jmp     .L_rir_fixnum
+.L_rir_ext:
+    movl    CPU_OFF_EXTENSION_REG(%rbx), %eax
+.L_rir_fixnum:
+    movabsq $ASM_TAG_FIXNUM_HI, %rcx
+    leaq    (%rax,%rcx), %r10
+.L_rir_push:
+    CHECK_PUSH_FAST
+    COMMIT_PUSH %r10
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_write_int_reg:
+    /* OP_WRITE_INTERNAL_REGISTER (0155): BAR0..3, ALU_CTRL, EXT, CONT, scratchpads (excl PHT_BASE/MASK) */
+    leal    -1(%r13d), %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    $127, %ecx              /* pop TOS: sp & sp-1 must be in SC */
+    jae     .L_slow_trampoline
+    shrq    $32, %rdx
+    andl    $0x3FF, %edx            /* reg_no */
+    cmpl    $01001, %edx
+    jae     .L_wir_scratch
+    movl    %edx, %eax
+    andl    $0x7F, %eax
+    cmpl    $6, %eax
+    je      .L_wir_bar
+    cmpl    $0013, %edx
+    je      .L_wir_alu
+    cmpl    $0012, %edx
+    je      .L_wir_cont
+    cmpl    $0046, %edx
+    jne     .L_slow_trampoline
+    movl    %r12d, CPU_OFF_EXTENSION_REG(%rbx)
+    jmp     .L_wir_pop
+.L_wir_alu:
+    movl    %r12d, CPU_OFF_ALU_CTRL(%rbx)
+    jmp     .L_wir_pop
+.L_wir_cont:
+    movq    %r12, CPU_OFF_CONT(%rbx)
+    jmp     .L_wir_pop
+.L_wir_bar:
+    cmpl    $0606, %edx
+    ja      .L_slow_trampoline
+    shrl    $7, %edx
+    andl    $3, %edx
+    movq    %r12, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    movl    %r12d, %r10d            /* zero-extended ptr */
+    movabsq $ASM_TAG_LOCATIVE_HI, %rcx
+    movabsq $ASM_TAG_PHYS_HI, %rdi
+    cmpl    $ASM_DTP_PHYS_ADDR, %eax
+    cmoveq  %rdi, %rcx
+    orq     %rcx, %r10
+    movq    %r10, CPU_OFF_BAR0(%rbx,%rdx,8)
+    jmp     .L_wir_pop
+.L_wir_scratch:
+    cmpl    $01077, %edx
+    ja      .L_slow_trampoline
+    cmpl    $ASM_REG_PHT_BASE, %edx
+    je      .L_slow_trampoline
+    cmpl    $ASM_REG_PHT_MASK, %edx
+    je      .L_slow_trampoline
+    subl    $01000, %edx
+    movq    %r12, CPU_OFF_SCRATCHPAD(%rbx,%rdx,8)
+.L_wir_pop:
+    decl    %r13d
+    movl    %r13d, %ecx
+    andl    $127, %ecx
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rcx,8), %r12
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_memory_read:
+    /* OP_MEMORY_READ (0116): pops addr (TOS), pushes word (in-place TOS replace) */
+    leal    -1(%r13d), %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    $111, %ecx              /* avoids both pop refill & push spill */
+    jae     .L_slow_trampoline
+    movl    %r13d, %eax
+    xorl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
+    testl   $0x7C, %eax
+    jz      .L_slow_trampoline
+    shrq    $32, %rdx
+    movl    %edx, %esi
+    andl    $0x3FF, %esi            /* imm10 */
+    movl    %esi, %edi
+    shrl    $6, %edi                /* cycle */
+    movq    %r12, %r9               /* addr */
+    READ_CYCLE_FAST                 /* %r10 = word (original CDR) */
+    testl   $32, %esi               /* fixnum_only? */
+    jz      1f
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+1:
+    movq    %r10, CPU_OFF_MEMORY_DATA(%rbx)
+    testl   $16, %esi               /* set_cdr_next? */
+    jz      2f
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+2:
+    movq    %r10, %r12
+    WRITE_THROUGH_TOS
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_memory_write:
+    /* OP_MEMORY_WRITE (0234): SIGNED imm; arg1=addr, arg2=val, RAW_READ write */
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 1                 /* %r9=addr, %r10=val, %r11d=is_sp_pop */
+    leal    1(%r11d), %eax          /* pops = 1 or 2 */
+    movl    %r13d, %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    %eax, %ecx              /* ensure new_sp = cur_sp - pops >= sc_lower */
+    jb      .L_slow_trampoline
+    movabsq $ASM_WORD_MASK, %rax
+    andq    %rax, %r10
+    RESOLVE_WRITABLE_RAM_SLOT       /* %r8=mem, %rdx=slot, %esi=pma */
+    movq    %r10, (%rdx)
+    MARK_RAM_DIRTY_PMA
+    leal    1(%r11d), %eax
+    subl    %eax, %r13d
+    movl    %r13d, %ecx
+    andl    $127, %ecx
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rcx,8), %r12
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_aref_1:
+    /* OP_AREF_1 (0312): UNSIGNED imm; arg1=array, arg2=index */
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 0                 /* %r9=array_w, %r10=index_w, %r11d=is_sp_pop */
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_ARRAY, %eax
+    je      1f
+    cmpl    $ASM_DTP_STRING, %eax
+    jne     .L_slow_trampoline
+1:
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movl    %r10d, %esi             /* save index (preserved by READ_CYCLE_FAST!) */
+    movl    %r9d, 0(%rsp)           /* save hdr_vma */
+    movl    $6, %edi                /* IVORY_MEM_HEADER_READ */
+    READ_CYCLE_FAST                 /* %r10 = hdr */
+    /* Verify DTP_HEADER_I (3) AND header_type == IVORY_HEADER_I_ARRAY (1) => tag == 0x43 */
+    movq    %r10, %rax
+    shrq    $32, %rax
+    cmpl    $0x43, %eax
+    jne     .L_slow_trampoline
+    testl   $0x00800000, %r10d      /* long_prefix_bit != 0 -> trap */
+    jnz     .L_slow_trampoline
+    movl    %r10d, %eax
+    andl    $0x7FFF, %eax           /* short_length */
+    cmpl    %eax, %esi              /* index >= short_length -> bounds trap */
+    jae     .L_slow_trampoline
+    movl    %r10d, %ecx
+    shrl    $27, %ecx
+    andl    $7, %ecx                /* packing (0..5) */
+    cmpl    $5, %ecx
+    ja      .L_slow_trampoline
+    movl    %r10d, %edx
+    shrl    $30, %edx               /* elt_type (0..3) */
+    movl    %edx, 8(%rsp)           /* save elt_type */
+    movl    %ecx, 12(%rsp)          /* save packing */
+    /* word_vma = hdr_vma + 1 + (index >> packing) */
+    shrxl   %ecx, %esi, %eax
+    addl    0(%rsp), %eax
+    incl    %eax
+    READ_DATA_FAST                  /* %r10 = raw data word, memory_data updated */
+    movl    8(%rsp), %edx           /* elt_type */
+    movl    12(%rsp), %ecx          /* packing */
+    cmpl    $3, %edx                /* IVORY_ARRAY_ELT_OBJECT? */
+    jne     2f
+    testl   %ecx, %ecx
+    jnz     .L_slow_trampoline
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+    COMMIT_BIN_POP %r10
+    NEXT_STRIDE
+2:
+    testl   %ecx, %ecx
+    jz      3f
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+3:
+    /* bits_per_elt = 32 >> packing; sub_idx = bzhil(packing, idx); shift = sub_idx << (5-packing) */
+    bzhil   %ecx, %esi, %edi        /* sub_idx */
+    movl    $5, %eax
+    subl    %ecx, %eax              /* 5 - packing */
+    shlxl   %eax, %edi, %edi        /* shift */
+    shrxl   %edi, %r10d, %r10d
+    movl    $32, %eax
+    shrxl   %ecx, %eax, %eax        /* bits_per_elt (1..32) */
+    bzhil   %eax, %r10d, %r10d      /* field (zero-extended in %r10) */
+    testl   %edx, %edx
+    jz      4f
+    cmpl    $1, %edx
+    je      5f
+    /* IVORY_ARRAY_ELT_BOOLEAN (2) */
+    movabsq $ASM_WORD_NIL, %rax
+    movabsq $ASM_WORD_T, %r8
+    testl   %r10d, %r10d
+    cmovneq %r8, %rax
+    COMMIT_BIN_POP %rax
+    NEXT_STRIDE
+4:
+    movabsq $ASM_TAG_FIXNUM_HI, %rax
+    orq     %rax, %r10
+    COMMIT_BIN_POP %r10
+    NEXT_STRIDE
+5:
+    movabsq $ASM_TAG_CHAR_HI, %rax
+    orq     %rax, %r10
+    COMMIT_BIN_POP %r10
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_fast_aref_1:
+    /* OP_FAST_AREF_1 (0350): address operand -> ctrl/base/len on stack, index in TOS */
+    leal    -1(%r13d), %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    $111, %ecx              /* avoids pop refill & push spill */
+    jae     .L_slow_trampoline
+    movl    %r13d, %eax
+    xorl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
+    testl   $0x7C, %eax
+    jz      .L_slow_trampoline
+    shrq    $32, %rdx
+    RESOLVE_EA_IN_SC                /* %eax = ea (verified in SC) */
+    /* Verify ea+2 is also in SC */
+    leal    2(%eax), %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    $128, %ecx
+    jae     .L_slow_trampoline
+    /* Load ctrl (ea), base (ea+1), len (ea+2) */
+    movl    %eax, %edi
+    andl    $127, %edi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rdi,8), %r9  /* ctrl */
+    leal    1(%eax), %edi
+    andl    $127, %edi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rdi,8), %r10 /* base */
+    leal    2(%eax), %edi
+    andl    $127, %edi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rdi,8), %r11 /* len */
+    /* Check ctrl.dtp == FIXNUM && (ctrl & 0x3FFFFF) == (event_count & 0x3FFFFF) */
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movl    %r9d, %eax
+    xorl    (CPU_OFF_SCRATCHPAD + 8)(%rbx), %eax /* EVENT_COUNT = scratchpad[1] */
+    testl   $0x003FFFFF, %eax
+    jnz     .L_slow_trampoline
+    /* Check index (TOS) & len are FIXNUM, index < len, base.dtp != PHYS_ADDR */
+    movq    %r12, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movq    %r11, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    cmpl    %r11d, %r12d
+    jae     .L_slow_trampoline
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_PHYS_ADDR, %eax
+    je      .L_slow_trampoline
+    /* Extract byte_offset, packing, elt_type from ctrl (%r9d) */
+    movl    %r9d, %ecx
+    shrl    $27, %ecx
+    andl    $7, %ecx                /* packing */
+    cmpl    $5, %ecx
+    ja      .L_slow_trampoline
+    movl    %r9d, %esi
+    shrl    $22, %esi
+    andl    $31, %esi               /* byte_offset */
+    addl    %r12d, %esi             /* eff_idx = index + byte_offset */
+    movl    %r9d, %edx
+    shrl    $30, %edx               /* elt_type */
+    movl    %edx, 8(%rsp)
+    movl    %ecx, 12(%rsp)
+    shrxl   %ecx, %esi, %eax
+    addl    %r10d, %eax             /* word_vma = base.ptr + (eff_idx >> packing) */
+    READ_DATA_FAST                  /* %r10 = raw data word */
+    movl    8(%rsp), %edx           /* elt_type */
+    movl    12(%rsp), %ecx          /* packing */
+    cmpl    $3, %edx                /* IVORY_ARRAY_ELT_OBJECT? */
+    jne     1f
+    testl   %ecx, %ecx
+    jnz     .L_slow_trampoline
+    movabsq $ASM_WORD_NO_CDR_MASK, %rax
+    andq    %rax, %r10
+    movq    %r10, %r12
+    WRITE_THROUGH_TOS
+    NEXT_STRIDE
+1:
+    testl   %ecx, %ecx
+    jz      2f
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+2:
+    bzhil   %ecx, %esi, %edi
+    movl    $5, %eax
+    subl    %ecx, %eax
+    shlxl   %eax, %edi, %edi
+    shrxl   %edi, %r10d, %r10d
+    movl    $32, %eax
+    shrxl   %ecx, %eax, %eax
+    bzhil   %eax, %r10d, %r10d
+    testl   %edx, %edx
+    jz      3f
+    cmpl    $1, %edx
+    je      4f
+    movabsq $ASM_WORD_NIL, %rax
+    movabsq $ASM_WORD_T, %r8
+    testl   %r10d, %r10d
+    cmovneq %r8, %rax
+    movq    %rax, %r12
+    WRITE_THROUGH_TOS
+    NEXT_STRIDE
+3:
+    movabsq $ASM_TAG_FIXNUM_HI, %rax
+    orq     %rax, %r10
+    movq    %r10, %r12
+    WRITE_THROUGH_TOS
+    NEXT_STRIDE
+4:
+    movabsq $ASM_TAG_CHAR_HI, %rax
+    orq     %rax, %r10
+    movq    %r10, %r12
+    WRITE_THROUGH_TOS
+    NEXT_STRIDE
+
+/* ========================================================================== *
+ * WAVE 2.3: EQL, BITWISE/SHIFTS, LOOPS, BITFIELDS, PUSH-N-NILS, JUMP, PTRDIFF*
+ * ========================================================================== */
+
+    .p2align 4
+.L_op_eql:
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 1
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    movq    %r10, %rcx
+    shrq    $32, %rcx
+    andl    $0x3F, %ecx
+    cmpl    %ecx, %eax
+    jne     .L_eql_false
+    cmpl    %r10d, %r9d
+    je      .L_eql_true
+    subl    $ASM_DTP_DOUBLE_FLOAT, %eax
+    cmpl    $4, %eax                /* DOUBLE_FLOAT(11)..SPARE_NUMBER(15) -> C */
+    jbe     .L_slow_trampoline
+.L_eql_false:
+    movabsq $ASM_WORD_NIL, %rax
+    COMMIT_BIN_POP %rax
+    NEXT_STRIDE
+.L_eql_true:
+    movabsq $ASM_WORD_T, %rax
+    COMMIT_BIN_POP %rax
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_eql_no_pop:
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 1
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    movq    %r10, %rcx
+    shrq    $32, %rcx
+    andl    $0x3F, %ecx
+    cmpl    %ecx, %eax
+    jne     .L_eqlnp_false
+    cmpl    %r10d, %r9d
+    je      .L_eqlnp_true
+    subl    $ASM_DTP_DOUBLE_FLOAT, %eax
+    cmpl    $4, %eax
+    jbe     .L_slow_trampoline
+.L_eqlnp_false:
+    movabsq $ASM_WORD_NIL, %rax
+    UNARY_COMMIT_AND_NEXT %rax
+.L_eqlnp_true:
+    movabsq $ASM_WORD_T, %rax
+    UNARY_COMMIT_AND_NEXT %rax
+
+    .p2align 4
+.L_op_logand:
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 1
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movl    %r9d, %eax
+    andl    %r10d, %eax
+    movabsq $ASM_TAG_FIXNUM_HI, %r8
+    orq     %r8, %rax
+    COMMIT_BIN_POP %rax
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_logxor:
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 1
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movl    %r9d, %eax
+    xorl    %r10d, %eax
+    movabsq $ASM_TAG_FIXNUM_HI, %r8
+    orq     %r8, %rax
+    COMMIT_BIN_POP %rax
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_logior:
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 1
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movl    %r9d, %eax
+    orl     %r10d, %eax
+    movabsq $ASM_TAG_FIXNUM_HI, %r8
+    orq     %r8, %rax
+    COMMIT_BIN_POP %rax
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_logtest:
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 1
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movabsq $ASM_WORD_NIL, %rax
+    movabsq $ASM_WORD_T, %r8
+    testl   %r10d, %r9d
+    cmovneq %r8, %rax
+    COMMIT_BIN_POP %rax
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_logtest_no_pop:
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 1
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movabsq $ASM_WORD_NIL, %rax
+    movabsq $ASM_WORD_T, %r8
+    testl   %r10d, %r9d
+    cmovneq %r8, %rax
+    UNARY_COMMIT_AND_NEXT %rax
+
+    .p2align 4
+.L_op_lsh:
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 1
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    testl   %r10d, %r10d
+    js      .L_lsh_right
+    cmpl    $32, %r10d
+    jae     .L_lsh_zero
+    shlxl   %r10d, %r9d, %eax
+    jmp     .L_lsh_done
+.L_lsh_right:
+    negl    %r10d
+    cmpl    $32, %r10d
+    jae     .L_lsh_zero
+    shrxl   %r10d, %r9d, %eax
+    jmp     .L_lsh_done
+.L_lsh_zero:
+    xorl    %eax, %eax
+.L_lsh_done:
+    movabsq $ASM_TAG_FIXNUM_HI, %r8
+    orq     %r8, %rax
+    COMMIT_BIN_POP %rax
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_ash:
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 1
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movl    %r9d, %eax              /* default result = a (covers a==0 || b==0) */
+    testl   %r9d, %r9d
+    jz      .L_ash_done
+    testl   %r10d, %r10d
+    jz      .L_ash_done
+    js      .L_ash_right
+    cmpl    $32, %r10d
+    jae     .L_slow_trampoline      /* overflow -> bignum arith trap */
+    movslq  %r9d, %rax
+    movl    %r10d, %ecx
+    shlxq   %rcx, %rax, %rax
+    movslq  %eax, %rcx
+    cmpq    %rcx, %rax
+    jne     .L_slow_trampoline      /* shifted outside [INT32_MIN..INT32_MAX] */
+    movl    %eax, %eax              /* zero-extend 32-bit payload */
+    jmp     .L_ash_done
+.L_ash_right:
+    negl    %r10d
+    cmpl    $32, %r10d
+    jae     .L_ash_rsat
+    sarxl   %r10d, %r9d, %eax
+    jmp     .L_ash_done
+.L_ash_rsat:
+    sarl    $31, %eax               /* a < 0 ? -1 : 0 */
+.L_ash_done:
+    movabsq $ASM_TAG_FIXNUM_HI, %r8
+    orq     %r8, %rax
+    COMMIT_BIN_POP %rax
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_loop_dec_tos:
+    /* OP_LOOP_DECREMENT_TOS (0175): decrements TOS fixnum, branches if next_val > 0 */
+    movl    %r13d, %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    $128, %ecx
+    jae     .L_slow_trampoline
+    movq    %r12, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movl    %r12d, %eax
+    subl    $1, %eax
+    jo      .L_slow_trampoline      /* INT32_MIN -> C trap */
+    movl    %eax, %r8d              /* save signed next_val */
+    movabsq $ASM_TAG_FIXNUM_HI, %rcx
+    orq     %rcx, %rax
+    movq    %rax, %r12
+    WRITE_THROUGH_TOS
+    testl   %r8d, %r8d
+    jle     .L_ldt_fallthrough
+    shrq    $32, %rdx
+    sall    $22, %edx
+    sarl    $22, %edx               /* signed 10-bit delta (0 is legal self-loop!) */
+    movq    %rbp, %rax
+    subq    ASM_STK_SLOTS, %rax
+    sarq    $3, %rax
+    addl    %edx, %eax
+    cmpl    $512, %eax
+    jae     .L_branch_out_of_page
+    movq    ASM_STK_SLOTS, %rcx
+    leaq    (%rcx,%rax,8), %rbp
+    decq    ASM_STK_BUDGET
+    jz      .L_exit_budget
+    testl   %edx, %edx
+    jle     .L_check_back_irq       /* delta <= 0 checks async IRQs */
+    movq    (%rbp), %rdx
+    movzwl  %dx, %eax
+    movslq  (%r15,%rax,4), %rcx
+    addq    %r15, %rcx
+    jmp     *%rcx
+.L_ldt_fallthrough:
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_loop_inc_tos_lt:
+    /* OP_LOOP_INCREMENT_TOS_LESS_THAN (0375): compares pre-inc idx < bound, writes idx+1 */
+    leal    -1(%r13d), %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    $127, %ecx
+    jae     .L_slow_trampoline
+    movq    %r12, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    leal    -1(%r13d), %ecx
+    andl    $127, %ecx
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rcx,8), %r9 /* nos = bound */
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    movl    %r12d, %eax
+    addl    $1, %eax
+    jo      .L_slow_trampoline      /* INT32_MAX -> C trap */
+    cmpl    %r9d, %r12d             /* pre-increment idx < bound? */
+    setl    %r8b
+    movabsq $ASM_TAG_FIXNUM_HI, %rcx
+    orq     %rcx, %rax
+    movq    %rax, %r12
+    WRITE_THROUGH_TOS
+    testb   %r8b, %r8b
+    jz      .L_lit_fallthrough
+    shrq    $32, %rdx
+    sall    $22, %edx
+    sarl    $22, %edx
+    movq    %rbp, %rax
+    subq    ASM_STK_SLOTS, %rax
+    sarq    $3, %rax
+    addl    %edx, %eax
+    cmpl    $512, %eax
+    jae     .L_branch_out_of_page
+    movq    ASM_STK_SLOTS, %rcx
+    leaq    (%rcx,%rax,8), %rbp
+    decq    ASM_STK_BUDGET
+    jz      .L_exit_budget
+    testl   %edx, %edx
+    jle     .L_check_back_irq
+    movq    (%rbp), %rdx
+    movzwl  %dx, %eax
+    movslq  (%r15,%rax,4), %rcx
+    addq    %r15, %rcx
+    jmp     *%rcx
+.L_lit_fallthrough:
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_char_ldb:
+    movl    %r13d, %r8d
+    subl    CPU_OFF_SC_LOWER(%rbx), %r8d
+    cmpl    $128, %r8d
+    jae     .L_slow_trampoline
+    movq    %r12, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_CHARACTER, %eax
+    jne     .L_slow_trampoline
+    shrq    $32, %rdx
+    movl    %edx, %ecx
+    andl    $31, %ecx               /* rot */
+    shrl    $5, %edx
+    andl    $31, %edx
+    incl    %edx                    /* size (1..32) */
+    movl    %r12d, %eax
+    roll    %cl, %eax
+    bzhil   %edx, %eax, %eax
+    movabsq $ASM_TAG_FIXNUM_HI, %r8
+    orq     %r8, %rax
+    movq    %rax, %r12
+    WRITE_THROUGH_TOS
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_dpb:
+    /* OP_DPB (0370): pops target (TOS), pops new_byte (SP-1), pushes fixnum at SP-1 */
+    leal    -2(%r13d), %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    $110, %ecx              /* avoids pop refill AND push spill at cur_sp-1 */
+    jae     .L_slow_trampoline
+    leal    -1(%r13d), %eax
+    xorl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
+    testl   $0x7C, %eax
+    jz      .L_slow_trampoline
+    movq    %r12, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    leal    -1(%r13d), %ecx
+    andl    $127, %ecx
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rcx,8), %r9 /* new_byte */
+    movq    %r9, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    shrq    $32, %rdx
+    movl    %edx, %ecx
+    andl    $31, %ecx               /* pos */
+    shrl    $5, %edx
+    andl    $31, %edx
+    incl    %edx                    /* size (1..32) */
+    movl    $-1, %eax
+    bzhil   %edx, %eax, %eax        /* mask32 */
+    movl    %r9d, %r8d
+    andl    %eax, %r8d              /* new_byte & mask */
+    shlxl   %ecx, %eax, %eax        /* shifted_mask */
+    shlxl   %ecx, %r8d, %r8d        /* bits */
+    notl    %eax
+    andl    %r12d, %eax
+    orl     %r8d, %eax              /* res (zero-extended in %rax) */
+    movabsq $ASM_TAG_FIXNUM_HI, %r8
+    orq     %r8, %rax
+    decl    %r13d
+    movq    %rax, %r12
+    WRITE_THROUGH_TOS
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_p_ldb:
+    /* OP_P_LDB (0172): pops ptr (TOS), RAW_READ, extracts field, pushes fixnum (in-place) */
+    leal    -1(%r13d), %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    $111, %ecx
+    jae     .L_slow_trampoline
+    movl    %r13d, %eax
+    xorl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
+    testl   $0x7C, %eax
+    jz      .L_slow_trampoline
+    shrq    $32, %rdx
+    movl    %edx, %esi
+    andl    $0x3FF, %esi            /* imm10 */
+    movq    %r12, %r9
+    movl    $11, %edi               /* IVORY_MEM_RAW_READ */
+    READ_CYCLE_FAST                 /* %r10 = word */
+    movq    %r10, CPU_OFF_MEMORY_DATA(%rbx)
+    movl    %esi, %ecx
+    andl    $31, %ecx               /* rot */
+    shrl    $5, %esi
+    andl    $31, %esi
+    incl    %esi                    /* size (1..32) */
+    movl    %r10d, %eax
+    roll    %cl, %eax
+    bzhil   %esi, %eax, %eax
+    movabsq $ASM_TAG_FIXNUM_HI, %r8
+    orq     %r8, %rax
+    movq    %rax, %r12
+    WRITE_THROUGH_TOS
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_p_dpb:
+    /* OP_P_DPB (0372): pops ptr (TOS) & new_byte (SP-1), RAW_READ, deposit, RAW_READ write */
+    leal    -2(%r13d), %ecx
+    subl    CPU_OFF_SC_LOWER(%rbx), %ecx
+    cmpl    $126, %ecx
+    jae     .L_slow_trampoline
+    leal    -1(%r13d), %eax
+    andl    $127, %eax
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rax,8), %r11 /* new_byte */
+    movq    %r11, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    shrq    $32, %rdx
+    movl    %edx, %esi
+    andl    $0x3FF, %esi            /* imm10 */
+    movq    %r12, %r9               /* ptr */
+    movl    $11, %edi               /* IVORY_MEM_RAW_READ */
+    READ_CYCLE_FAST                 /* %r10 = old_word */
+    movq    %r10, 0(%rsp)           /* save old_word for memory_data */
+    movl    %esi, %ecx
+    andl    $31, %ecx               /* pos */
+    shrl    $5, %esi
+    andl    $31, %esi
+    incl    %esi                    /* size (1..32) */
+    movl    $-1, %eax
+    bzhil   %esi, %eax, %eax        /* mask */
+    movl    %r11d, %r8d
+    andl    %eax, %r8d
+    shlxl   %ecx, %eax, %eax        /* shifted_mask */
+    shlxl   %ecx, %r8d, %r8d        /* field */
+    notl    %eax
+    andl    %r10d, %eax
+    orl     %r8d, %eax              /* new_ptr (zero-extended in %rax) */
+    movabsq $0x000000FF00000000, %rcx
+    andq    %rcx, %r10
+    orq     %rax, %r10              /* %r10 = modified new_word (with original tag!) */
+    movq    %r12, %r9               /* ptr */
+    RESOLVE_WRITABLE_RAM_SLOT       /* checks ephemeral_ref on MODIFIED new_word + dcache! */
+    movq    0(%rsp), %rax
+    movq    %rax, CPU_OFF_MEMORY_DATA(%rbx)
+    movq    %r10, (%rdx)
+    MARK_RAM_DIRTY_PMA
+    subl    $2, %r13d
+    movl    %r13d, %ecx
+    andl    $127, %ecx
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rcx,8), %r12
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_push_n_nils:
+    /* OP_PUSH_N_NILS (0101): UNSIGNED imm, fast path for 0 <= n <= 16 */
+    shrq    $32, %rdx
+    RESOLVE_VAL_OP 0                /* %r10 = count_word, %r11d = is_sp_pop */
+    movq    %r10, %rax
+    shrq    $32, %rax
+    andl    $0x3F, %eax
+    cmpl    $ASM_DTP_FIXNUM, %eax
+    jne     .L_slow_trampoline
+    cmpl    $16, %r10d
+    ja      .L_slow_trampoline      /* negative or > 16 -> C */
+    movl    %r13d, %esi             /* s0 */
+    testl   %r11d, %r11d
+    jz      1f
+    leal    -1(%r13d), %eax
+    subl    CPU_OFF_SC_LOWER(%rbx), %eax
+    cmpl    $127, %eax
+    jae     .L_slow_trampoline
+    decl    %esi                    /* s0 = cur_sp - 1 */
+1:
+    testl   %r10d, %r10d
+    jnz     2f
+    /* n == 0 */
+    testl   %r11d, %r11d
+    jz      3f
+    movl    %esi, %r13d
+    andl    $127, %esi
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rsi,8), %r12
+3:
+    NEXT_STRIDE
+2:
+    /* 1 <= n <= 16: pre-check (s0 + n - sc_lower) < 112 AND overflow block distance >= n */
+    leal    (%esi,%r10d), %edi      /* s_end = s0 + n */
+    movl    %edi, %eax
+    subl    CPU_OFF_SC_LOWER(%rbx), %eax
+    cmpl    $112, %eax
+    jae     .L_slow_trampoline
+    leal    1(%esi), %ecx           /* first = s0 + 1 */
+    movl    CPU_OFF_SC_OVERFLOW(%rbx), %eax
+    movl    %ecx, %r8d
+    xorl    %eax, %r8d
+    testl   $0x7C, %r8d
+    jz      .L_slow_trampoline      /* first inside overflow 4-word block */
+    andl    $0x7C, %eax
+    subl    %ecx, %eax
+    andl    $0x7F, %eax             /* dist = ((ovf & 0x7C) - first) & 0x7F */
+    cmpl    %r10d, %eax
+    jb      .L_slow_trampoline
+    /* Commit n NILs */
+    movabsq $ASM_WORD_NIL, %r12
+    movl    %edi, %r13d
+4:
+    movl    %ecx, %eax
+    andl    $127, %eax
+    movq    %r12, CPU_OFF_STACK_CACHE(%rbx,%rax,8)
+    incl    %ecx
+    decl    %r10d
+    jnz     4b
+    NEXT_STRIDE
+
+    .p2align 4
+.L_op_jump:
+    /* OP_JUMP (0011): SIGNED imm, jump to EVEN/ODD PC + optional cleanup_in_progress bit */
+    shrq    $32, %rdx
+    RESOLVE_VAL_OP 1                /* %r10 = target, %r11d = is_sp_pop */
+    testl   %r11d, %r11d
+    jz      1f
+    leal    -1(%r13d), %eax
+    subl    CPU_OFF_SC_LOWER(%rbx), %eax
+    cmpl    $127, %eax
+    jae     .L_slow_trampoline
+1:
+    movq    %r10, %rcx
+    shrq    $32, %rcx
+    andl    $0x3F, %ecx
+    subl    $ASM_DTP_EVEN_PC, %ecx
+    cmpl    $1, %ecx
+    ja      .L_slow_trampoline
+    /* Commit SP pop if SP-pop */
+    testl   %r11d, %r11d
+    jz      2f
+    decl    %r13d
+    movl    %r13d, %eax
+    andl    $127, %eax
+    movq    CPU_OFF_STACK_CACHE(%rbx,%rax,8), %r12
+2:
+    /* If target.cdr_code & 2 (bit 39), copy bit 38 into CR.cleanup_in_progress (bit 23) */
+    btq     $39, %r10
+    jnc     3f
+    movl    CPU_OFF_CR(%rbx), %eax
+    andl    $~0x00800000, %eax
+    btq     $38, %r10
+    jnc     4f
+    orl     $0x00800000, %eax
+4:
+    movl    %eax, CPU_OFF_CR(%rbx)
+3:
+    movl    %r10d, %eax
+    jmp     .L_jump_target_pc_step_chk_irq
+
+    .p2align 4
+.L_op_pointer_diff:
+    /* OP_POINTER_DIFFERENCE (0231): SIGNED imm, raw 32-bit ptr1 - ptr2 -> fixnum */
+    shrq    $32, %rdx
+    LOAD_BIN_ARGS 1
+    movl    %r9d, %eax
+    subl    %r10d, %eax
+    movabsq $ASM_TAG_FIXNUM_HI, %r8
+    orq     %r8, %rax
+    COMMIT_BIN_POP %rax
+    NEXT_STRIDE
 
 /* ========================================================================== *
  * IN-ASM 64-ENTRY L0 DECODED PAGE SWITCHER (eliminates cross-page C exits)   *
@@ -1740,13 +4147,18 @@ ABI_FUNC_END ivory_cpu_run_zen4_asm
 ABI_RODATA_SEC
     .p2align 6
 .L_disp_tbl:
-    /* 0000..0002 */
+    /* 0000..0037 */
     SLOT_AT   0000, .L_op_car               /* OP_CAR */
     SLOT_AT   0001, .L_op_cdr               /* OP_CDR */
     SLOT_AT   0002, .L_op_endp              /* OP_ENDP */
-    FILL_SLOW 0003, 0012
+    FILL_SLOW 0003, 0011
+    SLOT_AT   0011, .L_op_jump              /* OP_JUMP */
     SLOT_AT   0012, .L_op_tag               /* OP_TAG */
-    FILL_SLOW 0013, 0034
+    FILL_SLOW 0013, 0030
+    SLOT_AT   0030, .L_op_block_write       /* OP_BLOCK_0_WRITE */
+    SLOT_AT   0031, .L_op_block_write       /* OP_BLOCK_1_WRITE */
+    SLOT_AT   0032, .L_op_block_write       /* OP_BLOCK_2_WRITE */
+    SLOT_AT   0033, .L_op_block_write       /* OP_BLOCK_3_WRITE */
     SLOT_AT   0034, .L_op_zerop             /* OP_ZEROP */
     SLOT_AT   0035, .L_op_minusp            /* OP_MINUSP */
     SLOT_AT   0036, .L_op_plusp             /* OP_PLUSP */
@@ -1762,32 +4174,45 @@ ABI_RODATA_SEC
     FILL_SLOW 0050, 0056
     SLOT_AT   0056, .L_op_noop              /* OP_NO_OP */
     FILL_SLOW 0057, 0060
-    /* 0060..0077: all 16 OP_BRANCH_TRUE* / OP_BRANCH_FALSE* variants */
-    SLOT_AT   0060, .L_op_branch_cond
-    SLOT_AT   0061, .L_op_branch_cond
-    SLOT_AT   0062, .L_op_branch_cond
-    SLOT_AT   0063, .L_op_branch_cond
-    SLOT_AT   0064, .L_op_branch_cond
-    SLOT_AT   0065, .L_op_branch_cond
-    SLOT_AT   0066, .L_op_branch_cond
-    SLOT_AT   0067, .L_op_branch_cond
-    SLOT_AT   0070, .L_op_branch_cond
-    SLOT_AT   0071, .L_op_branch_cond
-    SLOT_AT   0072, .L_op_branch_cond
-    SLOT_AT   0073, .L_op_branch_cond
-    SLOT_AT   0074, .L_op_branch_cond
-    SLOT_AT   0075, .L_op_branch_cond
-    SLOT_AT   0076, .L_op_branch_cond
-    SLOT_AT   0077, .L_op_branch_cond
+    /* 0060..0077: 16 dedicated OP_BRANCH_TRUE* / OP_BRANCH_FALSE* variants */
+    SLOT_AT   0060, .L_op_bc_0060
+    SLOT_AT   0061, .L_op_bc_0061
+    SLOT_AT   0062, .L_op_bc_0062
+    SLOT_AT   0063, .L_op_bc_0063
+    SLOT_AT   0064, .L_op_bc_0064
+    SLOT_AT   0065, .L_op_bc_0065
+    SLOT_AT   0066, .L_op_bc_0066
+    SLOT_AT   0067, .L_op_bc_0067
+    SLOT_AT   0070, .L_op_bc_0070
+    SLOT_AT   0071, .L_op_bc_0071
+    SLOT_AT   0072, .L_op_bc_0072
+    SLOT_AT   0073, .L_op_bc_0073
+    SLOT_AT   0074, .L_op_bc_0074
+    SLOT_AT   0075, .L_op_bc_0075
+    SLOT_AT   0076, .L_op_bc_0076
+    SLOT_AT   0077, .L_op_bc_0077
     /* 0100..0177 */
     SLOT_AT   0100, .L_op_push              /* OP_PUSH */
-    FILL_SLOW 0101, 0102
+    SLOT_AT   0101, .L_op_push_n_nils       /* OP_PUSH_N_NILS */
     SLOT_AT   0102, .L_op_push_address_sp_rel /* OP_PUSH_ADDRESS_SP_RELATIVE */
     FILL_SLOW 0103, 0115
     SLOT_AT   0115, .L_op_return_single     /* OP_RETURN_SINGLE */
-    FILL_SLOW 0116, 0134
+    SLOT_AT   0116, .L_op_memory_read       /* OP_MEMORY_READ */
+    FILL_SLOW 0117, 0120
+    SLOT_AT   0120, .L_op_block_read        /* OP_BLOCK_0_READ */
+    SLOT_AT   0121, .L_op_block_read        /* OP_BLOCK_1_READ */
+    SLOT_AT   0122, .L_op_block_read        /* OP_BLOCK_2_READ */
+    SLOT_AT   0123, .L_op_block_read        /* OP_BLOCK_3_READ */
+    FILL_SLOW 0124, 0130
+    SLOT_AT   0130, .L_op_block_read_test   /* OP_BLOCK_0_READ_TEST */
+    SLOT_AT   0131, .L_op_block_read_test   /* OP_BLOCK_1_READ_TEST */
+    SLOT_AT   0132, .L_op_block_read_test   /* OP_BLOCK_2_READ_TEST */
+    SLOT_AT   0133, .L_op_block_read_test   /* OP_BLOCK_3_READ_TEST */
     SLOT_AT   0134, .L_op_finish_call_n     /* OP_FINISH_CALL_N */
-    FILL_SLOW 0135, 0143
+    FILL_SLOW 0135, 0140
+    SLOT_AT   0140, .L_op_set_to_car        /* OP_SET_TO_CAR */
+    SLOT_AT   0141, .L_op_set_to_cdr        /* OP_SET_TO_CDR */
+    SLOT_AT   0142, .L_op_set_to_cdr_push_car /* OP_SET_TO_CDR_PUSH_CAR */
     SLOT_AT   0143, .L_op_increment         /* OP_INCREMENT */
     SLOT_AT   0144, .L_op_decrement         /* OP_DECREMENT */
     SLOT_AT   0145, .L_op_pointer_increment /* OP_POINTER_INCREMENT */
@@ -1795,43 +4220,69 @@ ABI_RODATA_SEC
     SLOT_AT   0150, .L_op_push_address      /* OP_PUSH_ADDRESS */
     SLOT_AT   0151, .L_op_set_sp_to_addr    /* OP_SET_SP_TO_ADDRESS */
     SLOT_AT   0152, .L_op_set_sp_to_addr_save_tos /* OP_SET_SP_TO_ADDRESS_SAVE_TOS */
-    FILL_SLOW 0153, 0156
+    FILL_SLOW 0153, 0154
+    SLOT_AT   0154, .L_op_read_int_reg      /* OP_READ_INTERNAL_REGISTER */
+    SLOT_AT   0155, .L_op_write_int_reg     /* OP_WRITE_INTERNAL_REGISTER */
     SLOT_AT   0156, .L_op_coproc_read       /* OP_COPROCESSOR_READ */
     FILL_SLOW 0157, 0170
     SLOT_AT   0170, .L_op_ldb               /* OP_LDB */
-    FILL_SLOW 0171, 0174
+    SLOT_AT   0171, .L_op_char_ldb          /* OP_CHAR_LDB */
+    SLOT_AT   0172, .L_op_p_ldb             /* OP_P_LDB */
+    FILL_SLOW 0173, 0174
     SLOT_AT   0174, .L_op_branch            /* OP_BRANCH */
-    FILL_SLOW 0175, 0176
+    SLOT_AT   0175, .L_op_loop_dec_tos      /* OP_LOOP_DECREMENT_TOS */
     SLOT_AT   0176, .L_op_entry_common      /* OP_ENTRY_REST_ACCEPTED */
     SLOT_AT   0177, .L_op_entry_common      /* OP_ENTRY_REST_NOT_ACCEPTED */
-    FILL_SLOW 0200, 0230
-    /* 0230..0277 */
+    /* 0200..0277 */
+    FILL_SLOW 0200, 0215
+    SLOT_AT   0215, .L_op_logand            /* OP_LOGAND */
+    SLOT_AT   0216, .L_op_logxor            /* OP_LOGXOR */
+    SLOT_AT   0217, .L_op_logior            /* OP_LOGIOR */
+    FILL_SLOW 0220, 0221
+    SLOT_AT   0221, .L_op_lsh               /* OP_LSH */
+    FILL_SLOW 0222, 0230
     SLOT_AT   0230, .L_op_pointer_plus      /* OP_POINTER_PLUS */
-    FILL_SLOW 0231, 0260
+    SLOT_AT   0231, .L_op_pointer_diff      /* OP_POINTER_DIFFERENCE */
+    SLOT_AT   0232, .L_op_ash               /* OP_ASH */
+    FILL_SLOW 0233, 0234
+    SLOT_AT   0234, .L_op_memory_write      /* OP_MEMORY_WRITE */
+    FILL_SLOW 0235, 0260
     SLOT_AT   0260, .L_op_equal_number      /* OP_EQUAL_NUMBER */
     SLOT_AT   0261, .L_op_lessp             /* OP_LESSP */
     SLOT_AT   0262, .L_op_greaterp          /* OP_GREATERP */
-    FILL_SLOW 0263, 0264
+    SLOT_AT   0263, .L_op_eql               /* OP_EQL */
     SLOT_AT   0264, .L_op_equal_number_no_pop /* OP_EQUAL_NUMBER_NO_POP */
     SLOT_AT   0265, .L_op_lessp_no_pop      /* OP_LESSP_NO_POP */
     SLOT_AT   0266, .L_op_greaterp_no_pop   /* OP_GREATERP_NO_POP */
-    FILL_SLOW 0267, 0270
+    SLOT_AT   0267, .L_op_eql_no_pop        /* OP_EQL_NO_POP */
     SLOT_AT   0270, .L_op_eq                /* OP_EQ */
-    FILL_SLOW 0271, 0274
+    FILL_SLOW 0271, 0273
+    SLOT_AT   0273, .L_op_logtest           /* OP_LOGTEST */
     SLOT_AT   0274, .L_op_eq_no_pop         /* OP_EQ_NO_POP */
-    FILL_SLOW 0275, 0300
+    FILL_SLOW 0275, 0277
+    SLOT_AT   0277, .L_op_logtest_no_pop    /* OP_LOGTEST_NO_POP */
     /* 0300..0377 */
     SLOT_AT   0300, .L_op_add               /* OP_ADD */
     SLOT_AT   0301, .L_op_sub               /* OP_SUB */
     SLOT_AT   0302, .L_op_32bit_plus        /* OP_32_BIT_PLUS */
     SLOT_AT   0303, .L_op_32bit_diff        /* OP_32_BIT_DIFFERENCE */
-    FILL_SLOW 0304, 0327
+    FILL_SLOW 0304, 0312
+    SLOT_AT   0312, .L_op_aref_1            /* OP_AREF_1 */
+    FILL_SLOW 0313, 0327
     SLOT_AT   0327, .L_op_set_tag           /* OP_SET_TAG */
     FILL_SLOW 0330, 0340
     SLOT_AT   0340, .L_op_pop               /* OP_POP */
     SLOT_AT   0341, .L_op_movem             /* OP_MOVEM */
-    FILL_SLOW 0342, 0400
-    /* 256..511: Fullword handlers, traps & boundary sentinel */
+    FILL_SLOW 0342, 0350
+    SLOT_AT   0350, .L_op_fast_aref_1       /* OP_FAST_AREF_1 */
+    FILL_SLOW 0351, 0370
+    SLOT_AT   0370, .L_op_dpb               /* OP_DPB */
+    FILL_SLOW 0371, 0372
+    SLOT_AT   0372, .L_op_p_dpb             /* OP_P_DPB */
+    FILL_SLOW 0373, 0375
+    SLOT_AT   0375, .L_op_loop_inc_tos_lt   /* OP_LOOP_INCREMENT_TOS_LESS_THAN */
+    FILL_SLOW 0376, 0400
+    /* 256..511: Fullword handlers, traps, boundary sentinel & Wave 3.2 specialized handlers */
     SLOT_AT   ASM_HANDLER_FW_PUSH_CONST, .L_fw_push_const
     SLOT_AT   ASM_HANDLER_FW_PUSH_EVCP,  .L_fw_push_evcp
     SLOT_AT   ASM_HANDLER_FW_CALL_EVEN,  .L_fw_call_even
@@ -1843,7 +4294,19 @@ ABI_RODATA_SEC
     SLOT_AT   ASM_HANDLER_FW_CALL_IND_PREF,  .L_fw_call_indirect
     FILL_SLOW (ASM_HANDLER_FW_CALL_IND_PREF + 1), ASM_HANDLER_PAGE_EXIT
     SLOT_AT   ASM_HANDLER_PAGE_EXIT, .L_handler_page_exit
-    FILL_SLOW (ASM_HANDLER_PAGE_EXIT + 1), ASM_HANDLER_TABLE_SIZE
+    FILL_SLOW (ASM_HANDLER_PAGE_EXIT + 1), ASM_HANDLER_PUSH_FP
+    SLOT_AT   ASM_HANDLER_PUSH_FP,     .L_op_push_fp
+    SLOT_AT   ASM_HANDLER_PUSH_LP,     .L_op_push_lp
+    SLOT_AT   ASM_HANDLER_PUSH_SP_IDX, .L_op_push_sp_idx
+    SLOT_AT   ASM_HANDLER_PUSH_IMM,    .L_op_push_imm
+    SLOT_AT   ASM_HANDLER_PUSH_SP_POP, .L_op_push_sp_pop_spec
+    SLOT_AT   ASM_HANDLER_POP_FP,      .L_op_pop_fp
+    SLOT_AT   ASM_HANDLER_POP_LP,      .L_op_pop_lp
+    SLOT_AT   ASM_HANDLER_POP_SP_IDX,  .L_op_pop_sp_idx
+    SLOT_AT   ASM_HANDLER_MOVEM_FP,    .L_op_movem_fp
+    SLOT_AT   ASM_HANDLER_MOVEM_LP,    .L_op_movem_lp
+    SLOT_AT   ASM_HANDLER_MOVEM_SP_IDX, .L_op_movem_sp_idx
+    FILL_SLOW (ASM_HANDLER_MOVEM_SP_IDX + 1), ASM_HANDLER_TABLE_SIZE
 
     .if (. - .L_disp_tbl) != (ASM_HANDLER_TABLE_SIZE * 4)
         .error "Jump table total size mismatch"

@@ -262,11 +262,113 @@ static const uint8_t k_implemented_opcode[256] = {
     [OP_FAST_ASET_1]                                   = 1U,
 };
 
+#define K_DC_NON_NULL_POINTER_DTP_MASK (                    \
+    (UINT64_C(1) << DTP_MONITOR_FORWARD)              |     \
+    (UINT64_C(1) << DTP_HEADER_P)                     |     \
+    (UINT64_C(1) << DTP_EXTERNAL_VALUE_CELL_POINTER)  |     \
+    (UINT64_C(1) << DTP_ONE_Q_FORWARD)                |     \
+    (UINT64_C(1) << DTP_HEADER_FORWARD)               |     \
+    (UINT64_C(1) << DTP_ELEMENT_FORWARD)              |     \
+    (UINT64_C(1) << DTP_DOUBLE_FLOAT)                 |     \
+    (UINT64_C(1) << DTP_BIGNUM)                       |     \
+    (UINT64_C(1) << DTP_BIG_RATIO)                    |     \
+    (UINT64_C(1) << DTP_COMPLEX)                      |     \
+    (UINT64_C(1) << DTP_SPARE_NUMBER)                 |     \
+    (UINT64_C(1) << DTP_INSTANCE)                     |     \
+    (UINT64_C(1) << DTP_LIST_INSTANCE)                |     \
+    (UINT64_C(1) << DTP_ARRAY_INSTANCE)               |     \
+    (UINT64_C(1) << DTP_STRING_INSTANCE)              |     \
+    (UINT64_C(1) << DTP_NIL)                          |     \
+    (UINT64_C(1) << DTP_LIST)                         |     \
+    (UINT64_C(1) << DTP_ARRAY)                        |     \
+    (UINT64_C(1) << DTP_STRING)                       |     \
+    (UINT64_C(1) << DTP_SYMBOL)                       |     \
+    (UINT64_C(1) << DTP_LOCATIVE)                     |     \
+    (UINT64_C(1) << DTP_LEXICAL_CLOSURE)              |     \
+    (UINT64_C(1) << DTP_DYNAMIC_CLOSURE)              |     \
+    (UINT64_C(1) << DTP_COMPILED_FUNCTION)            |     \
+    (UINT64_C(1) << DTP_GENERIC_FUNCTION)             |     \
+    (UINT64_C(1) << DTP_SPARE_POINTER_1)              |     \
+    (UINT64_C(1) << DTP_SPARE_POINTER_2)              |     \
+    (UINT64_C(1) << DTP_BOUND_LOCATION)               |     \
+    (UINT64_C(1) << DTP_LOGIC_VARIABLE)               |     \
+    (UINT64_C(1) << DTP_EVEN_PC)                      |     \
+    (UINT64_C(1) << DTP_ODD_PC)                       |     \
+    (UINT64_C(1) << DTP_CALL_COMPILED_EVEN)           |     \
+    (UINT64_C(1) << DTP_CALL_COMPILED_ODD)            |     \
+    (UINT64_C(1) << DTP_CALL_INDIRECT)                |     \
+    (UINT64_C(1) << DTP_CALL_GENERIC)                 |     \
+    (UINT64_C(1) << DTP_CALL_COMPILED_EVEN_PREFETCH)  |     \
+    (UINT64_C(1) << DTP_CALL_COMPILED_ODD_PREFETCH)   |     \
+    (UINT64_C(1) << DTP_CALL_INDIRECT_PREFETCH)       |     \
+    (UINT64_C(1) << DTP_CALL_GENERIC_PREFETCH)              \
+)
+
+static inline bool dc_is_oldspace_vma(uint32_t zone_oldspace,
+                                      uint32_t ephemeral_oldspace,
+                                      uint32_t ptr) {
+    uint32_t zone = (ptr >> 27) & 0x1FU;
+    if (zone == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+        return false;
+    }
+    if (zone == IVORY_EPHEMERAL_ZONE) {
+        if ((zone_oldspace & 1U) != 0U) {
+            return true;
+        }
+        uint32_t level = (ptr >> 21) & 0x1FU;
+        uint32_t half = (ptr >> 26) & 1U;
+        return ((ephemeral_oldspace >> level) & 1U) == half;
+    }
+    return ((zone_oldspace >> zone) & 1U) != 0U;
+}
+
+static inline uint16_t dc_specialize_packed_hid(uint8_t op, uint32_t hw) {
+    uint32_t mode = (hw >> 8) & 0x03U;
+    uint32_t off  = hw & 0xFFU;
+    if (op == OP_PUSH) {
+        return (uint16_t)((mode == IVORY_ADDR_SP && off == 0U)
+                              ? HANDLER_PUSH_SP_POP
+                              : (HANDLER_PUSH_FP + mode));
+    }
+    if (op == OP_POP) {
+        if (mode < IVORY_ADDR_SP || (mode == IVORY_ADDR_SP && off != 0U)) {
+            return (uint16_t)(HANDLER_POP_FP + mode);
+        }
+    } else if (op == OP_MOVEM) {
+        if (mode < IVORY_ADDR_SP || (mode == IVORY_ADDR_SP && off != 0U)) {
+            return (uint16_t)(HANDLER_MOVEM_FP + mode);
+        }
+    }
+    return (uint16_t)(HANDLER_OP_BASE + op);
+}
+
+static inline void dc_plru_touch(uint8_t *plru, uint32_t way) {
+    uint8_t b = *plru;
+    switch (way) {
+    case 0U: b = (uint8_t)((b | 0x01U) | 0x02U); break;
+    case 1U: b = (uint8_t)((b | 0x01U) & ~0x02U); break;
+    case 2U: b = (uint8_t)((b & ~0x01U) | 0x04U); break;
+    default: b = (uint8_t)((b & ~0x01U) & ~0x04U); break;
+    }
+    *plru = b;
+}
+
+static inline uint32_t dc_plru_victim(uint8_t b) {
+    if ((b & 0x01U) == 0U) {
+        return (b & 0x02U) ? 1U : 0U;
+    }
+    return (b & 0x04U) ? 3U : 2U;
+}
+
 IvoryDcache *ivory_dcache_init(void) {
     IvoryDcache *dcache = (IvoryDcache *)emu_aligned_alloc(64U, sizeof(IvoryDcache));
     if (!dcache) {
         return NULL;
     }
+    dcache->inval_epoch = 0U;
+    dcache->cached_zone_oldspace = 0U;
+    dcache->cached_ephemeral_oldspace = 0U;
+    dcache->next_zero_epoch = UINT64_C(0x8000000000000000);
     ivory_dcache_flush(dcache);
     return dcache;
 }
@@ -279,9 +381,25 @@ void ivory_dcache_flush(IvoryDcache *dcache) {
     if (!dcache) {
         return;
     }
-    memset(dcache->ppn_pair, 0xFF, sizeof(dcache->ppn_pair));
+    memset(dcache->ppn_tags, 0xFF, sizeof(dcache->ppn_tags));
+    memset(dcache->plru, 0, sizeof(dcache->plru));
     dcache->accel_tier = ivory_host_select_tier();
     dcache->core_cookie = (uintptr_t)&ivory_dcache_flush;
+    dcache->inval_epoch++;
+    dcache->asm_l0_gen = 1U;
+    dcache->asm_l0_inval_epoch = dcache->inval_epoch;
+    dcache->asm_l0_code_map_epoch = UINT64_MAX;
+    for (uint32_t i = 0U; i < IVORY_ASM_L0_PAGES_COUNT; i++) {
+        dcache->asm_l0[i].vpn = UINT32_MAX;
+        dcache->asm_l0[i].gen = 0U;
+        dcache->asm_l0[i].dpage = NULL;
+    }
+    for (uint32_t i = 0U; i < IVORY_IC_L0_PAGES_COUNT; i++) {
+        dcache->ic_l0[i].vpn = UINT32_MAX;
+        dcache->ic_l0[i].ppn_tag = IVORY_DCACHE_EMPTY_PPN;
+        dcache->ic_l0[i].epoch = UINT64_MAX;
+        dcache->ic_l0[i].page = NULL;
+    }
     for (uint32_t i = 0U; i < IVORY_DCACHE_PAGES; i++) {
         dcache->pages[i].raw_page = NULL;
         dcache->pages[i].ppn_tag = IVORY_DCACHE_EMPTY_PPN;
@@ -290,7 +408,9 @@ void ivory_dcache_flush(IvoryDcache *dcache) {
 }
 
 void ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
-                              const IvoryWord *raw_page) {
+                              const IvoryWord *raw_page,
+                              uint32_t zone_oldspace,
+                              uint32_t ephemeral_oldspace) {
     if (!dp || !raw_page) {
         return;
     }
@@ -311,6 +431,7 @@ void ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
     dp->raw_slots[515] = exit_slot;
 
     IvoryDecodedSlot *slots = DPAGE_SLOTS(dp);
+    const bool tt_active = (ppn_tag & IVORY_DCACHE_TT_FLAG) != 0U;
 
     for (uint32_t w = 0U; w < IVORY_SNAP_PAGE_WORDS; w++) {
         IvoryWord word = raw_page[w];
@@ -320,6 +441,27 @@ void ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
         uint32_t dtp = (uint32_t)word.q.data_type;
         IvoryDecodedSlot *even_s = &slots[2U * w];
         IvoryDecodedSlot *odd_s  = &slots[2U * w + 1U];
+
+        /*
+         * Instruction-fetch transport trap (matches cpu_step_internal priority):
+         * checked before fence/odd-fullword/illegal checks. Packed instructions
+         * (DTP 0o60..0o77) are never pointer types and never transport-trap.
+         */
+        if (DC_UNLIKELY(tt_active && !ivory_is_packed_instruction(word))) {
+            if ((((K_DC_NON_NULL_POINTER_DTP_MASK >> dtp) & UINT64_C(1)) != 0U) &&
+                dc_is_oldspace_vma(zone_oldspace, ephemeral_oldspace, (uint32_t)word.q.pointer)) {
+                even_s->handler_id = (uint16_t)HANDLER_TRAP_FETCH_TRANSPORT;
+                even_s->stride     = 0;
+                even_s->aux        = (uint8_t)dtp;
+                even_s->imm        = 0U;
+
+                odd_s->handler_id  = (uint16_t)HANDLER_TRAP_FETCH_TRANSPORT;
+                odd_s->stride      = 0;
+                odd_s->aux         = (uint8_t)dtp;
+                odd_s->imm         = 0U;
+                continue;
+            }
+        }
 
         if (DC_UNLIKELY(seq == IVORY_SEQ_FENCE)) {
             /* CDR=1 (SEQUENCING-FENCE): non-executable at both Even and Odd PCs */
@@ -356,7 +498,7 @@ void ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
             even_s->stride = even_stride;
             even_s->imm    = hw_e;
             if (DC_LIKELY(k_implemented_opcode[op_e] != 0U)) {
-                even_s->handler_id = (uint16_t)(HANDLER_OP_BASE + op_e);
+                even_s->handler_id = dc_specialize_packed_hid(op_e, hw_e);
                 if (DC_UNLIKELY(op_e == OP_ENTRY_REST_ACCEPTED ||
                                 op_e == OP_ENTRY_REST_NOT_ACCEPTED)) {
                     /* Pre-pair ENTRY max_args (bits <25:18> = hw_o & 0xFF) into aux */
@@ -373,7 +515,7 @@ void ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
             odd_s->stride = odd_stride;
             odd_s->imm    = hw_o;
             if (DC_LIKELY(k_implemented_opcode[op_o] != 0U)) {
-                odd_s->handler_id = (uint16_t)(HANDLER_OP_BASE + op_o);
+                odd_s->handler_id = dc_specialize_packed_hid(op_o, hw_o);
                 odd_s->aux        = (uint8_t)((hw_o >> 8) & 0x03U);
             } else {
                 odd_s->handler_id = (uint16_t)HANDLER_TRAP_UNIMP_OPCODE;
@@ -417,52 +559,66 @@ void ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
 }
 
 IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t ppn_tag,
-                                                const IvoryWord *raw_page) {
+                                                const IvoryWord *raw_page,
+                                                uint32_t zone_oldspace,
+                                                uint32_t ephemeral_oldspace) {
     if (DC_UNLIKELY(!dcache || !raw_page || ppn_tag == IVORY_DCACHE_EMPTY_PPN)) {
         return NULL;
     }
 
-    if (DC_UNLIKELY(dcache->core_cookie != (uintptr_t)&ivory_dcache_flush)) {
+    if (DC_UNLIKELY(dcache->core_cookie != (uintptr_t)&ivory_dcache_flush ||
+                    dcache->cached_zone_oldspace != zone_oldspace ||
+                    dcache->cached_ephemeral_oldspace != ephemeral_oldspace)) {
         ivory_dcache_flush(dcache);
+        dcache->cached_zone_oldspace = zone_oldspace;
+        dcache->cached_ephemeral_oldspace = ephemeral_oldspace;
     }
 
     uint32_t set = ivory_dcache_set_idx(ppn_tag);
-    uint64_t pair = dcache->ppn_pair[set];
+    uint32_t *tags = dcache->ppn_tags[set];
     uint32_t base_idx = set * IVORY_DCACHE_WAYS;
-    IvoryDecodedPage *way0 = &dcache->pages[base_idx];
-    IvoryDecodedPage *way1 = &dcache->pages[base_idx + 1U];
 
-    if (DC_LIKELY((uint32_t)pair == ppn_tag && way0->raw_page == raw_page)) {
-        way0->lru_bit = 1U;
-        return way0;
-    }
-    if (DC_LIKELY((uint32_t)(pair >> 32) == ppn_tag && way1->raw_page == raw_page)) {
-        way0->lru_bit = 0U;
-        return way1;
+    for (uint32_t w = 0U; w < IVORY_DCACHE_WAYS; w++) {
+        if (tags[w] == ppn_tag) {
+            IvoryDecodedPage *dp = &dcache->pages[base_idx + w];
+            if (DC_LIKELY(dp->raw_page == raw_page)) {
+                dc_plru_touch(&dcache->plru[set], w);
+                return dp;
+            }
+        }
     }
 
-    uint32_t victim_way;
-    if ((uint32_t)pair == IVORY_DCACHE_EMPTY_PPN) {
-        victim_way = 0U;
-    } else if ((uint32_t)(pair >> 32) == IVORY_DCACHE_EMPTY_PPN) {
-        victim_way = 1U;
+    uint32_t victim_way = IVORY_DCACHE_WAYS;
+    for (uint32_t w = 0U; w < IVORY_DCACHE_WAYS; w++) {
+        if (tags[w] == IVORY_DCACHE_EMPTY_PPN) {
+            victim_way = w;
+            break;
+        }
+    }
+    if (victim_way >= IVORY_DCACHE_WAYS) {
+        victim_way = dc_plru_victim(dcache->plru[set]);
+    }
+
+    IvoryDecodedPage *dp = &dcache->pages[base_idx + victim_way];
+    if (tags[victim_way] != IVORY_DCACHE_EMPTY_PPN) {
+        /* Evicting a live page: invalidate only matching ASM L0 slots pointing to dp */
+        for (uint32_t i = 0U; i < IVORY_ASM_L0_PAGES_COUNT; i++) {
+            if (dcache->asm_l0[i].dpage == dp) {
+                dcache->asm_l0[i].gen = 0U;
+                dcache->asm_l0[i].dpage = NULL;
+            }
+        }
+    }
+
+    if (ivory_accel_uses_avx512(dcache->accel_tier)) {
+        ivory_decode_page_avx512(dp, ppn_tag, raw_page, zone_oldspace, ephemeral_oldspace);
+    } else if (ivory_accel_uses_avx2(dcache->accel_tier)) {
+        ivory_decode_page_avx2(dp, ppn_tag, raw_page, zone_oldspace, ephemeral_oldspace);
     } else {
-        victim_way = (uint32_t)(way0->lru_bit & 1U);
+        ivory_decode_page_scalar(dp, ppn_tag, raw_page, zone_oldspace, ephemeral_oldspace);
     }
 
-    IvoryDecodedPage *dp = (victim_way == 0U) ? way0 : way1;
-    if (dcache->accel_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) {
-        ivory_decode_page_avx512(dp, ppn_tag, raw_page);
-    } else {
-        ivory_decode_page_scalar(dp, ppn_tag, raw_page);
-    }
-
-    if (victim_way == 0U) {
-        dcache->ppn_pair[set] = (pair & UINT64_C(0xFFFFFFFF00000000)) | (uint64_t)ppn_tag;
-        way0->lru_bit = 1U;
-    } else {
-        dcache->ppn_pair[set] = (pair & UINT64_C(0x00000000FFFFFFFF)) | ((uint64_t)ppn_tag << 32);
-        way0->lru_bit = 0U;
-    }
+    tags[victim_way] = ppn_tag;
+    dc_plru_touch(&dcache->plru[set], victim_way);
     return dp;
 }

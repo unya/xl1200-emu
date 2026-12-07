@@ -1611,6 +1611,7 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
 
     /* Poll host serial RX callbacks into channel A (0) and channel B (1) FIFOs. */
     if (con->serial_cb.poll_rx_byte != NULL) {
+        uint32_t total_polled = 0U;
         for (uint8_t ch = 0U; ch < 2U; ch++) {
             uint8_t b = 0U;
             uint32_t polled = 0U;
@@ -1621,12 +1622,16 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
                 }
                 polled++;
             }
+            total_polled += polled;
         }
-        duscc_update_irqs(con);
+        if (total_polled > 0U) {
+            duscc_update_irqs(con);
+        }
     }
 
-    /* Check Intel 8237 controller enable (command bit <2> == 0). */
-    if ((con->dmac_regs[DMAC_REG_COMMAND_STATUS] & 0x04U) != 0U) {
+    /* Check Intel 8237 controller enable (command bit <2> == 0) and active channels. */
+    uint8_t mask = con->dmac_mask & 0x0FU;
+    if ((con->dmac_regs[DMAC_REG_COMMAND_STATUS] & 0x04U) != 0U || mask == 0x0FU) {
         return;
     }
 
@@ -1640,15 +1645,36 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
      *   Ch. 0 = Console (Ch. A) RX   Ch. 1 = Console (Ch. A) TX
      *   Ch. 2 = Bulkhead (Ch. B) RX  Ch. 3 = Bulkhead (Ch. B) TX
      *
-     * Service TX channels (1, 3) before RX channels (0, 2) so local-loopback
+     * Fast-exit when no TX channel is unmasked and no unmasked RX channel has queued bytes.
+     * Service TX channels (1, 3) before RX channels (0, 2) so local-loopback and SLB
      * TX->RX transfers complete cleanly in a single DMA tick.
      */
+    bool tx_a = (mask & 0x02U) == 0U;
+    bool tx_b = (mask & 0x08U) == 0U;
+    bool rx_a = ((mask & 0x01U) == 0U) && (con->rx_head != con->rx_tail);
+    bool rx_b = ((mask & 0x04U) == 0U) && (con->ch_b_rx_head != con->ch_b_rx_tail);
+    if (!tx_a && !tx_b && !rx_a && !rx_b) {
+        return;
+    }
+
     uint32_t bank_byte_base = ((con->serial_ctrl & SERIAL_CTRL_DMAC_BANK_L) != 0U)
                                   ? UINT32_C(0x10000)
                                   : UINT32_C(0x00000);
 
-    dmac_step_channel_tx(con, 1U, 0U, bank_byte_base, io_sram, io_sram_words);
-    dmac_step_channel_tx(con, 3U, 1U, bank_byte_base, io_sram, io_sram_words);
-    dmac_step_channel_rx(con, 0U, 0U, bank_byte_base, io_sram, io_sram_words);
-    dmac_step_channel_rx(con, 2U, 1U, bank_byte_base, io_sram, io_sram_words);
+    if (tx_a) {
+        dmac_step_channel_tx(con, 1U, 0U, bank_byte_base, io_sram, io_sram_words);
+    }
+    if (tx_b) {
+        dmac_step_channel_tx(con, 3U, 1U, bank_byte_base, io_sram, io_sram_words);
+    }
+    if (tx_a || tx_b) {
+        rx_a = ((mask & 0x01U) == 0U) && (con->rx_head != con->rx_tail);
+        rx_b = ((mask & 0x04U) == 0U) && (con->ch_b_rx_head != con->ch_b_rx_tail);
+    }
+    if (rx_a) {
+        dmac_step_channel_rx(con, 0U, 0U, bank_byte_base, io_sram, io_sram_words);
+    }
+    if (rx_b) {
+        dmac_step_channel_rx(con, 2U, 1U, bank_byte_base, io_sram, io_sram_words);
+    }
 }

@@ -37,8 +37,9 @@
 #define MERLIN_SCSI_MMIO_END       UINT32_C(0x4401B8FF)
 #define MERLIN_BOARD1_END          UINT32_C(0x5FFFFFFF)
 #define MERLIN_NVRAM_MAC_OFFSET    0x20U
-#define MERLIN_DMA_PENDING_CONSOLE 0x01U
-#define MERLIN_DMA_PENDING_SCSI    0x02U
+#define MERLIN_DMA_PENDING_CONSOLE     0x01U
+#define MERLIN_DMA_PENDING_SCSI        0x02U
+#define MERLIN_SERIAL_POLL_INTERVAL_US UINT32_C(64)
 
 /* -------------------------------------------------------------------------- *
  * Intel 82C54 Programmable Interval Timer                                    *
@@ -65,7 +66,7 @@ static uint16_t pit_bin_to_bcd(uint32_t val) {
     return (uint16_t)((d3 << 12) | (d2 << 8) | (d1 << 4) | d0);
 }
 
-static uint32_t pit_effective_count(uint16_t raw, bool bcd) {
+static inline uint32_t pit_effective_count(uint16_t raw, bool bcd) {
     if (bcd) {
         uint32_t v = pit_bcd_to_bin(raw);
         return (v == 0U) ? 10000U : v;
@@ -73,7 +74,7 @@ static uint32_t pit_effective_count(uint16_t raw, bool bcd) {
     return (raw == 0U) ? 65536U : (uint32_t)raw;
 }
 
-static uint16_t pit_encode_count(uint32_t val, bool bcd) {
+static inline uint16_t pit_encode_count(uint32_t val, bool bcd) {
     if (bcd) {
         return pit_bin_to_bcd(val);
     }
@@ -139,21 +140,20 @@ static uint64_t pit_advance_channel(Pit8254Channel *ch, uint64_t ticks) {
     }
 
     uint32_t cur = pit_effective_count(ch->count, ch->bcd);
-    uint32_t rel = pit_effective_count(ch->reload, ch->bcd);
 
     switch (ch->mode) {
     case 0U: { /* Interrupt on Terminal Count: OUT 0->1 on TC, counter keeps decrementing */
+        if (ticks < cur) {
+            ch->count = pit_encode_count(cur - (uint32_t)ticks, ch->bcd);
+            return 0U;
+        }
         uint32_t modulus = ch->bcd ? 10000U : 65536U;
         bool was_out = ch->out;
-        if (ticks >= cur) {
-            uint32_t after = (uint32_t)((ticks - cur) % modulus);
-            uint32_t next = (after == 0U) ? 0U : (modulus - after);
-            ch->count = pit_encode_count(next, ch->bcd);
-            ch->out = true;
-            return was_out ? 0U : 1U;
-        }
-        ch->count = pit_encode_count(cur - (uint32_t)ticks, ch->bcd);
-        return 0U;
+        uint32_t after = (uint32_t)((ticks - cur) % modulus);
+        uint32_t next = (after == 0U) ? 0U : (modulus - after);
+        ch->count = pit_encode_count(next, ch->bcd);
+        ch->out = true;
+        return was_out ? 0U : 1U;
     }
 
     case 1U: /* Hardware Retriggerable One-Shot */
@@ -169,15 +169,16 @@ static uint64_t pit_advance_channel(Pit8254Channel *ch, uint64_t ticks) {
         return 0U;
 
     case 2U: /* Rate Generator (periodic; OUT LOW for 1 cycle at count==1) */
-        if (rel < 1U) {
-            rel = 1U;
-        }
         if (ticks < cur) {
             uint32_t next = cur - (uint32_t)ticks;
             ch->count = pit_encode_count(next, ch->bcd);
             ch->out = (next != 1U);
             return 0U;
         } else {
+            uint32_t rel = pit_effective_count(ch->reload, ch->bcd);
+            if (rel < 1U) {
+                rel = 1U;
+            }
             uint64_t after_first = ticks - cur;
             uint64_t pulses = 1U + (after_first / rel);
             uint32_t rem = rel - (uint32_t)(after_first % rel);
@@ -186,7 +187,8 @@ static uint64_t pit_advance_channel(Pit8254Channel *ch, uint64_t ticks) {
             return pulses;
         }
 
-    case 3U: /* Square Wave Generator (periodic; OUT HIGH first half, LOW second half) */
+    case 3U: { /* Square Wave Generator (periodic; OUT HIGH first half, LOW second half) */
+        uint32_t rel = pit_effective_count(ch->reload, ch->bcd);
         if (rel < 2U) {
             rel = 2U;
         }
@@ -203,6 +205,7 @@ static uint64_t pit_advance_channel(Pit8254Channel *ch, uint64_t ticks) {
             ch->out = (rem > (rel / 2U));
             return pulses;
         }
+    }
 
     default:
         return 0U;
@@ -380,7 +383,7 @@ static void merlin_timer_write(MerlinBoard *board, uint32_t offset, uint32_t val
  * Interrupt Aggregation & Address Classifiers                                *
  * -------------------------------------------------------------------------- */
 
-static uint32_t merlin_pending_irqs(const MerlinBoard *board) {
+static uint32_t merlin_pending_irqs_masked(const MerlinBoard *board, uint32_t mask) {
     MerlinInterruptControlReg pending;
     pending.raw = 0U;
 
@@ -393,11 +396,13 @@ static uint32_t merlin_pending_irqs(const MerlinBoard *board) {
     }
 
     /* VME / VIC068 / Host doorbell */
-    if ((board->vme_int_req_vec & UINT32_C(0x80000000)) != 0U) {
-        pending.bits.vme_hp = 1U;
-    }
-    if (board->vme != NULL) {
-        pending.raw |= vme_bus_pending_merlin_irqs(board->vme);
+    if ((mask & UINT32_C(0x0C)) != 0U) {
+        if ((board->vme_int_req_vec & UINT32_C(0x80000000)) != 0U) {
+            pending.bits.vme_hp = 1U;
+        }
+        if (board->vme != NULL) {
+            pending.raw |= vme_bus_pending_merlin_irqs(board->vme);
+        }
     }
 
     /* I/O Board 0 SCSI, Serial (SCC <16> / DMAC <17>), and Intel 82586 Ethernet (<18>) */
@@ -411,27 +416,35 @@ static uint32_t merlin_pending_irqs(const MerlinBoard *board) {
     if (board->console.dmac_irq_pending) {
         pending.bits.serial_dmac = 1U;
     }
-    if (eth_82586_irq_pending(&board->eth)) {
+    if ((mask & (UINT32_C(1) << 18)) != 0U && eth_82586_irq_pending(&board->eth)) {
         pending.bits.net_controller = 1U;
     }
 
     return pending.raw;
 }
 
-static bool merlin_console_needs_dma(const Xl1200Console *con) {
+static uint32_t merlin_pending_irqs(const MerlinBoard *board) {
+    return merlin_pending_irqs_masked(board, UINT32_C(0xFFFFFFFF));
+}
+
+static inline bool merlin_console_needs_dma(const Xl1200Console *con) {
     /* Intel 8237A Command Register bit <2> == 1 disables the DMAC controller */
     if ((con->dmac_regs[0x08U] & 0x04U) != 0U) {
         return false;
     }
+    uint8_t mask = con->dmac_mask & 0x0FU;
+    if (mask == 0x0FU) {
+        return false;
+    }
     /* Active unmasked TX channels (Ch.1 = Console Ch.A TX, Ch.3 = Bulkhead Ch.B TX) */
-    if ((con->dmac_mask & 0x0AU) != 0x0AU) {
+    if ((mask & 0x0AU) != 0x0AU) {
         return true;
     }
     /* Active unmasked RX channels (Ch.0 = Console Ch.A RX, Ch.2 = Bulkhead Ch.B RX) with queued bytes */
-    if (((con->dmac_mask & 0x01U) == 0U) && (con->rx_head != con->rx_tail)) {
+    if (((mask & 0x01U) == 0U) && (con->rx_head != con->rx_tail)) {
         return true;
     }
-    if (((con->dmac_mask & 0x04U) == 0U) && (con->ch_b_rx_head != con->ch_b_rx_tail)) {
+    if (((mask & 0x04U) == 0U) && (con->ch_b_rx_head != con->ch_b_rx_tail)) {
         return true;
     }
     return false;
@@ -565,6 +578,7 @@ void merlin_reset(MerlinBoard *board) {
     board->esdi_cable_status = 0U;
     board->io0_ctrl_latch = 0U;
     board->io0_polled_latch = 0U;
+    board->_ext_pad0 = 0U; /* Emulated-us accumulator for serial RX polling */
 
     board->interval_timer_count = 0U;
     board->interval_timer_ctrl = 0U;
@@ -686,8 +700,12 @@ void merlin_refresh_irq_cache(MerlinBoard *board) {
     if (board == NULL) {
         return;
     }
-    vme_bus_refresh_irqs(board);
-    board->irq_active_cached = merlin_pending_irqs(board) & board->irq_ctrl.raw;
+    uint32_t mask = board->irq_ctrl.raw;
+    if (mask == 0U) {
+        board->irq_active_cached = 0U;
+        return;
+    }
+    board->irq_active_cached = merlin_pending_irqs_masked(board, mask) & mask;
 }
 
 void merlin_service_dma(MerlinBoard *board, IvoryCpu *cpu) {
@@ -703,7 +721,14 @@ void merlin_service_dma(MerlinBoard *board, IvoryCpu *cpu) {
 
     if ((board->dma_service_pending & MERLIN_DMA_PENDING_CONSOLE) != 0U) {
         if (io_sram != NULL) {
+            uint64_t rx_before = board->console.serial_rx_count[0] +
+                                 board->console.serial_rx_count[1];
             console_hw_service_dma(&board->console, io_sram, MERLIN_IO_SRAM_WORDS);
+            uint64_t rx_after = board->console.serial_rx_count[0] +
+                                board->console.serial_rx_count[1];
+            if (rx_after != rx_before) {
+                board->_ext_pad0 = MERLIN_SERIAL_POLL_INTERVAL_US;
+            }
         }
         if (!merlin_console_needs_dma(&board->console)) {
             board->dma_service_pending &= (uint8_t)~MERLIN_DMA_PENDING_CONSOLE;
@@ -784,10 +809,35 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
     }
 
     if (io_sram != NULL) {
-        if ((board->dma_service_pending & MERLIN_DMA_PENDING_CONSOLE) != 0U ||
-            merlin_console_needs_dma(&board->console) ||
-            board->console.serial_cb.poll_rx_byte != NULL) {
+        bool need_console_dma =
+            ((board->dma_service_pending & MERLIN_DMA_PENDING_CONSOLE) != 0U) ||
+            merlin_console_needs_dma(&board->console);
+        bool poll_serial = false;
+        if (board->console.serial_cb.poll_rx_byte != NULL) {
+            if (need_console_dma || delta_us == 0U) {
+                poll_serial = true;
+            } else {
+                uint64_t accum = (uint64_t)board->_ext_pad0 + delta_us;
+                if (accum >= MERLIN_SERIAL_POLL_INTERVAL_US) {
+                    poll_serial = true;
+                    board->_ext_pad0 = 0U;
+                } else {
+                    board->_ext_pad0 = (uint32_t)accum;
+                }
+            }
+        }
+        if (need_console_dma || poll_serial) {
+            uint64_t rx_before = board->console.serial_rx_count[0] +
+                                 board->console.serial_rx_count[1];
             console_hw_service_dma(&board->console, io_sram, MERLIN_IO_SRAM_WORDS);
+            uint64_t rx_after = board->console.serial_rx_count[0] +
+                                board->console.serial_rx_count[1];
+            if (rx_after != rx_before) {
+                /* Burst received: keep accumulator primed so the next tick drains immediately. */
+                board->_ext_pad0 = MERLIN_SERIAL_POLL_INTERVAL_US;
+            } else if (poll_serial) {
+                board->_ext_pad0 = 0U;
+            }
             if (!merlin_console_needs_dma(&board->console)) {
                 board->dma_service_pending &= (uint8_t)~MERLIN_DMA_PENDING_CONSOLE;
             }
@@ -799,7 +849,8 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
                 board->dma_service_pending &= (uint8_t)~MERLIN_DMA_PENDING_SCSI;
             }
         }
-        if (delta_us >= 2U || (delta_us == 1U && (++board->eth_rx_poll_div & 0xFFU) == 0U)) {
+        if (board->eth.host_cb.poll_rx_frame != NULL &&
+            (delta_us >= 2U || (delta_us == 1U && (++board->eth_rx_poll_div & 0xFFU) == 0U))) {
             eth_82586_poll_rx(&board->eth, io_sram, MERLIN_IO_SRAM_WORDS);
         }
     }
@@ -814,27 +865,51 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
         cpu->microsecond_clock += (uint32_t)delta_us;
     }
 
+    bool pit_sync_needed = false;
+
     /*
      * Periodic timer: 82C54 Counter 2 clocked at 10 MHz (interrupts.lisp:1526-1528)
      * -> OUT2 wired directly to %%merlin-interrupt-timer0 (bit 0, HP sequence break)
      */
-    (void)pit_advance_channel(&board->pit.ch[2], delta_us * 10U);
+    Pit8254Channel *ch2 = &board->pit.ch[2];
+    if (ch2->armed && ch2->gate) {
+        bool prev_out = ch2->out;
+        bool prev_armed = ch2->armed;
+        (void)pit_advance_channel(ch2, delta_us * 10U);
+        board->timers[2] = ch2->count;
+        if (ch2->out != prev_out || ch2->armed != prev_armed) {
+            pit_sync_needed = true;
+        }
+    }
 
     /*
      * Interval timer: 82C54 Counter 1 clocked at 1 MHz (mode 2 rate generator)
      * physically cascaded into Counter 0 (OUT1 -> CLK0, mode 0) -> OUT0 -> timer1&2 (bit 1).
      * Counter 0 never advances when Counter 1 is disarmed.
      */
-    if (board->pit.ch[1].armed) {
-        uint64_t c1_pulses = pit_advance_channel(&board->pit.ch[1], delta_us);
-        if (c1_pulses > 0U && board->pit.ch[0].armed && board->pit.ch[0].gate) {
-            if (board->pit.ch[0].null_count) {
-                board->pit.ch[0].count = board->pit.ch[0].reload;
-                board->pit.ch[0].null_count = false;
+    Pit8254Channel *ch1 = &board->pit.ch[1];
+    if (ch1->armed && ch1->gate) {
+        bool prev_armed1 = ch1->armed;
+        uint64_t c1_pulses = pit_advance_channel(ch1, delta_us);
+        board->timers[1] = ch1->count;
+        if (ch1->armed != prev_armed1) {
+            pit_sync_needed = true;
+        }
+        Pit8254Channel *ch0 = &board->pit.ch[0];
+        if (c1_pulses > 0U && ch0->armed && ch0->gate) {
+            bool prev_out0 = ch0->out;
+            bool prev_armed0 = ch0->armed;
+            if (ch0->null_count) {
+                ch0->count = ch0->reload;
+                ch0->null_count = false;
                 c1_pulses--;
             }
             if (c1_pulses > 0U) {
-                (void)pit_advance_channel(&board->pit.ch[0], c1_pulses);
+                (void)pit_advance_channel(ch0, c1_pulses);
+            }
+            board->timers[0] = ch0->count;
+            if (ch0->out != prev_out0 || ch0->armed != prev_armed0) {
+                pit_sync_needed = true;
             }
         }
     }
@@ -844,12 +919,15 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
         if (delta_us >= (uint64_t)board->interval_timer_count) {
             board->interval_timer_count = 0U;
             board->timers[TIMER_IDX_IRQ] |= 0x04U;
+            pit_sync_needed = true;
         } else {
             board->interval_timer_count -= (uint32_t)delta_us;
         }
     }
 
-    pit_sync_mirror(board);
+    if (pit_sync_needed) {
+        pit_sync_mirror(board);
+    }
     vme_bus_tick(board->vme, delta_us);
     merlin_refresh_irq_cache(board);
 }
@@ -865,14 +943,14 @@ bool merlin_high_prio_irq_asserted(const MerlinBoard *board) {
     if (board == NULL) {
         return false;
     }
-    return ((merlin_pending_irqs(board) & board->irq_ctrl.raw) & MERLIN_IRQ_HP_MASK) != 0U;
+    return (board->irq_active_cached & MERLIN_IRQ_HP_MASK) != 0U;
 }
 
 bool merlin_low_prio_irq_asserted(const MerlinBoard *board) {
     if (board == NULL) {
         return false;
     }
-    return ((merlin_pending_irqs(board) & board->irq_ctrl.raw) & MERLIN_IRQ_LP_MASK) != 0U;
+    return (board->irq_active_cached & MERLIN_IRQ_LP_MASK) != 0U;
 }
 
 /* -------------------------------------------------------------------------- *

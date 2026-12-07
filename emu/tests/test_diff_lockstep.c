@@ -69,14 +69,18 @@
 typedef enum DiffEngineKind {
     ENGINE_STEP_ORACLE = 0, /* Single-step ivory_cpu_step() reference oracle */
     ENGINE_PORTABLE_C  = 1, /* cpu_run_threaded + IVORY_ACCEL_PORTABLE64 */
-    ENGINE_AVX512_C    = 2, /* cpu_run_threaded + IVORY_ACCEL_AVX512_C */
-    ENGINE_AVX512_ASM  = 3  /* cpu_zen4_loop.S  + IVORY_ACCEL_AVX512_ASM */
+    ENGINE_AVX2_C      = 2, /* cpu_run_threaded + IVORY_ACCEL_AVX2_C */
+    ENGINE_AVX2_ASM    = 3, /* cpu_zen4_loop.S  + IVORY_ACCEL_AVX2_ASM */
+    ENGINE_AVX512_C    = 4, /* cpu_run_threaded + IVORY_ACCEL_AVX512_C */
+    ENGINE_AVX512_ASM  = 5  /* cpu_zen4_loop.S  + IVORY_ACCEL_AVX512_ASM */
 } DiffEngineKind;
 
 static const char *engine_name(DiffEngineKind k) {
     switch (k) {
     case ENGINE_STEP_ORACLE: return "step-oracle";
     case ENGINE_PORTABLE_C:  return "portable64-c";
+    case ENGINE_AVX2_C:      return "avx2-c";
+    case ENGINE_AVX2_ASM:    return "avx2-asm";
     case ENGINE_AVX512_C:    return "avx512-c";
     case ENGINE_AVX512_ASM:  return "avx512-asm";
     default:                 return "unknown";
@@ -87,6 +91,8 @@ static uint8_t engine_accel_tier(DiffEngineKind k) {
     switch (k) {
     case ENGINE_STEP_ORACLE: return (uint8_t)IVORY_ACCEL_PORTABLE64;
     case ENGINE_PORTABLE_C:  return (uint8_t)IVORY_ACCEL_PORTABLE64;
+    case ENGINE_AVX2_C:      return (uint8_t)IVORY_ACCEL_AVX2_C;
+    case ENGINE_AVX2_ASM:    return (uint8_t)IVORY_ACCEL_AVX2_ASM;
     case ENGINE_AVX512_C:    return (uint8_t)IVORY_ACCEL_AVX512_C;
     case ENGINE_AVX512_ASM:  return (uint8_t)IVORY_ACCEL_AVX512_ASM;
     default:                 return (uint8_t)IVORY_ACCEL_PORTABLE64;
@@ -818,7 +824,26 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        /* Pair 2: When AVX-512 C tier is available, verify portable64-c vs avx512-c */
+        /* Pair 2: When x86-64-v3 AVX2 C tier is available, verify portable64-c vs avx2-c */
+        if (host_tier >= (uint8_t)IVORY_ACCEL_AVX2_C) {
+            if (!run_lockstep_pair(ENGINE_PORTABLE_C, ENGINE_AVX2_C, &opts, NULL, NULL)) {
+                ifep_free(&rom_img);
+                return 1;
+            }
+        }
+
+        /* Pair 3: When x86-64-v3 AVX2 ASM tier is available, verify portable64-c vs avx2-asm */
+        if (host_tier >= (uint8_t)IVORY_ACCEL_AVX2_ASM) {
+            DiffRunOpts v3_opts = opts;
+            /* Run mid-run reload on avx2-asm when host is x86-64-v3 without AVX-512 */
+            v3_opts.do_midrun_reload = (host_tier < (uint8_t)IVORY_ACCEL_AVX512_ASM);
+            if (!run_lockstep_pair(ENGINE_PORTABLE_C, ENGINE_AVX2_ASM, &v3_opts, NULL, NULL)) {
+                ifep_free(&rom_img);
+                return 1;
+            }
+        }
+
+        /* Pair 4: When AVX-512 C tier is available, verify portable64-c vs avx512-c */
         if (host_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) {
             if (!run_lockstep_pair(ENGINE_PORTABLE_C, ENGINE_AVX512_C, &opts, NULL, NULL)) {
                 ifep_free(&rom_img);
@@ -826,7 +851,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Pair 3: When ASM tier is available, verify portable64-c vs avx512-asm + hot-reload */
+        /* Pair 5: When AVX-512 ASM tier is available, verify portable64-c vs avx512-asm + hot-reload */
         if (host_tier >= (uint8_t)IVORY_ACCEL_AVX512_ASM) {
             DiffRunOpts asm_opts = opts;
             asm_opts.do_midrun_reload = true;
@@ -853,7 +878,9 @@ int main(int argc, char **argv) {
         uint32_t div_pc    = 0U;
         DiffEngineKind cand_k = (host_tier >= (uint8_t)IVORY_ACCEL_AVX512_ASM)
                                     ? ENGINE_AVX512_ASM
-                                    : ENGINE_PORTABLE_C;
+                                    : ((host_tier >= (uint8_t)IVORY_ACCEL_AVX2_ASM)
+                                           ? ENGINE_AVX2_ASM
+                                           : ENGINE_PORTABLE_C);
         bool matched = run_lockstep_pair(ENGINE_STEP_ORACLE, cand_k, &bopts, &div_instr, &div_pc);
         assert(!matched);
         assert(div_instr == UINT64_C(4999));

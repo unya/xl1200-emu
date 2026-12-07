@@ -13,6 +13,14 @@
 
 #include "ivory_emu.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define LISP_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define LISP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define LISP_LIKELY(x)   (x)
+#define LISP_UNLIKELY(x) (x)
+#endif
+
 #define IVORY_MAX_LIST_WALK 1048576U
 
 static inline IvoryWord make_nil(void) {
@@ -78,24 +86,338 @@ static IvoryStatus take_instr_trap3(IvoryCpu *cpu, uint32_t opcode,
 }
 
 /* ========================================================================== *
- * List Helpers                                                               *
+ * List Helpers & Fast Cons/CDR Memory Access                                 *
  * ========================================================================== */
+
+#define LISP_POINTER_DTP_MASK (                                \
+    (UINT64_C(1) << DTP_NULL)                         |        \
+    (UINT64_C(1) << DTP_MONITOR_FORWARD)              |        \
+    (UINT64_C(1) << DTP_HEADER_P)                     |        \
+    (UINT64_C(1) << DTP_EXTERNAL_VALUE_CELL_POINTER)  |        \
+    (UINT64_C(1) << DTP_ONE_Q_FORWARD)                |        \
+    (UINT64_C(1) << DTP_HEADER_FORWARD)               |        \
+    (UINT64_C(1) << DTP_ELEMENT_FORWARD)              |        \
+    (UINT64_C(1) << DTP_DOUBLE_FLOAT)                 |        \
+    (UINT64_C(1) << DTP_BIGNUM)                       |        \
+    (UINT64_C(1) << DTP_BIG_RATIO)                    |        \
+    (UINT64_C(1) << DTP_COMPLEX)                      |        \
+    (UINT64_C(1) << DTP_SPARE_NUMBER)                 |        \
+    (UINT64_C(1) << DTP_INSTANCE)                     |        \
+    (UINT64_C(1) << DTP_LIST_INSTANCE)                |        \
+    (UINT64_C(1) << DTP_ARRAY_INSTANCE)               |        \
+    (UINT64_C(1) << DTP_STRING_INSTANCE)              |        \
+    (UINT64_C(1) << DTP_NIL)                          |        \
+    (UINT64_C(1) << DTP_LIST)                         |        \
+    (UINT64_C(1) << DTP_ARRAY)                        |        \
+    (UINT64_C(1) << DTP_STRING)                       |        \
+    (UINT64_C(1) << DTP_SYMBOL)                       |        \
+    (UINT64_C(1) << DTP_LOCATIVE)                     |        \
+    (UINT64_C(1) << DTP_LEXICAL_CLOSURE)              |        \
+    (UINT64_C(1) << DTP_DYNAMIC_CLOSURE)              |        \
+    (UINT64_C(1) << DTP_COMPILED_FUNCTION)            |        \
+    (UINT64_C(1) << DTP_GENERIC_FUNCTION)             |        \
+    (UINT64_C(1) << DTP_SPARE_POINTER_1)              |        \
+    (UINT64_C(1) << DTP_SPARE_POINTER_2)              |        \
+    (UINT64_C(1) << DTP_BOUND_LOCATION)               |        \
+    (UINT64_C(1) << DTP_LOGIC_VARIABLE)               |        \
+    (UINT64_C(1) << DTP_EVEN_PC)                      |        \
+    (UINT64_C(1) << DTP_ODD_PC)                       |        \
+    (UINT64_C(1) << DTP_CALL_COMPILED_EVEN)           |        \
+    (UINT64_C(1) << DTP_CALL_COMPILED_ODD)            |        \
+    (UINT64_C(1) << DTP_CALL_INDIRECT)                |        \
+    (UINT64_C(1) << DTP_CALL_GENERIC)                 |        \
+    (UINT64_C(1) << DTP_CALL_COMPILED_EVEN_PREFETCH)  |        \
+    (UINT64_C(1) << DTP_CALL_COMPILED_ODD_PREFETCH)   |        \
+    (UINT64_C(1) << DTP_CALL_INDIRECT_PREFETCH)       |        \
+    (UINT64_C(1) << DTP_CALL_GENERIC_PREFETCH)                 \
+)
+
+/* Table 13 IVORY_MEM_CDR_READ non-MEM_ACT_OK tags (see mem.c k_cycle_action) */
+#define LISP_CDR_READ_SPECIAL_DTP_MASK (          \
+    (UINT64_C(1) << DTP_HEADER_P)               | \
+    (UINT64_C(1) << DTP_HEADER_I)               | \
+    (UINT64_C(1) << DTP_HEADER_FORWARD)         | \
+    (UINT64_C(1) << DTP_ELEMENT_FORWARD)        | \
+    (UINT64_C(1) << DTP_GC_FORWARD)               \
+)
+
+static inline IvoryWord lisp_mask_word(IvoryWord w) {
+    w.raw &= IVORY_WORD_MASK;
+    return w;
+}
+
+static inline bool lisp_is_stack_cache_shadowed(const IvoryCpu *cpu, uint32_t vma,
+                                                IvoryDataType addr_dtp) {
+    if (LISP_UNLIKELY(addr_dtp == DTP_PHYSICAL_ADDRESS)) {
+        return false;
+    }
+    uint32_t lo = cpu->stack_cache_lower_bound;
+    if (LISP_UNLIKELY(lo == 0U && cpu->sp.q.pointer == 0U)) {
+        return false;
+    }
+    return (uint32_t)(vma - lo) < IVORY_EMU_STACK_CACHE_SIZE;
+}
+
+static inline bool lisp_is_oldspace_pointer(const IvoryCpu *cpu, IvoryWord word) {
+    uint32_t t = (uint32_t)word.q.data_type;
+    if (((LISP_POINTER_DTP_MASK >> t) & UINT64_C(1)) == 0U) {
+        return false;
+    }
+    uint32_t ptr = word.q.pointer;
+    uint32_t zone = (ptr >> 27) & 0x1FU;
+    if (zone == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+        return false;
+    }
+    if (zone == IVORY_EPHEMERAL_ZONE) {
+        if ((cpu->zone_oldspace & 1U) != 0U) {
+            return true;
+        }
+        uint32_t level = (ptr >> 21) & 0x1FU;
+        uint32_t half = (ptr >> 26) & 1U;
+        return ((cpu->ephemeral_oldspace >> level) & 1U) == half;
+    }
+    return ((cpu->zone_oldspace >> zone) & 1U) != 0U;
+}
+
+static inline IvoryStatus lisp_fast_data_read(IvoryCpu *cpu, uint32_t vma,
+                                              IvoryDataType addr_dtp, IvoryWord *out) {
+    if (LISP_LIKELY(cpu->mem != NULL &&
+                    addr_dtp != DTP_PHYSICAL_ADDRESS &&
+                    cpu->mem->num_watchpoints == 0U &&
+                    !lisp_is_stack_cache_shadowed(cpu, vma, addr_dtp))) {
+        IvoryMem *mem = cpu->mem;
+        if (((vma >> 27) & 0x1FU) == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+            uint32_t pma = vma & IVORY_VMA_EQUALS_PMA_MASK;
+            if (LISP_LIKELY(mem->ram != NULL && pma < mem->ram_words)) {
+                IvoryWord word = lisp_mask_word(mem->ram[(size_t)pma]);
+                uint32_t dtp = (uint32_t)word.q.data_type;
+                if (LISP_LIKELY(dtp >= 8U && dtp != DTP_GC_FORWARD &&
+                                dtp != DTP_LOGIC_VARIABLE)) {
+                    cpu->memory_data = word;
+                    *out = word;
+                    return IVORY_OK;
+                }
+            }
+        } else {
+            uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+            const IvoryMapCacheEntry *mc =
+                &mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+            if (LISP_LIKELY(mc->valid && mc->vpn == vpn && mc->host_page != NULL)) {
+                IvoryWord word = lisp_mask_word(mc->host_page[vma & 0xFFU]);
+                uint32_t dtp = (uint32_t)word.q.data_type;
+                if (LISP_LIKELY(dtp >= 8U && dtp != DTP_GC_FORWARD &&
+                                dtp != DTP_LOGIC_VARIABLE)) {
+                    cpu->memory_data = word;
+                    if (LISP_UNLIKELY(mc->transport_trap &&
+                                      lisp_is_oldspace_pointer(cpu, word))) {
+                        return ivory_cpu_take_trap(cpu, IVORY_TRAP_TRANSPORT, vma,
+                                                   (uint32_t)IVORY_MEM_DATA_READ, false);
+                    }
+                    *out = word;
+                    return IVORY_OK;
+                }
+            }
+        }
+    }
+    return ivory_mem_cycle_read(cpu, vma, addr_dtp, IVORY_MEM_DATA_READ, out, NULL);
+}
+
+/*
+ * Fast-path Table-13 IVORY_MEM_CDR_READ mirroring ivory_fast_data_read().
+ * Per Table 13, CDR_READ does NOT transport-trap on MEM_ACT_OK and only traps
+ * or indirects on HEADER_P, HEADER_I, HEADER_FORWARD, ELEMENT_FORWARD, and
+ * GC_FORWARD. Optionally returns a pointer to the adjacent word on the same
+ * 256-word page (for zero-retranslation CDR_NORMAL resolution).
+ */
+static inline IvoryStatus ivory_fast_cdr_read(IvoryCpu *cpu, uint32_t vma,
+                                              IvoryDataType addr_dtp, IvoryWord *out,
+                                              uint32_t *resolved_vma,
+                                              const IvoryWord **out_next_slot,
+                                              bool *out_page_tt) {
+    if (out_next_slot != NULL) {
+        *out_next_slot = NULL;
+    }
+    if (out_page_tt != NULL) {
+        *out_page_tt = false;
+    }
+    if (LISP_LIKELY(cpu->mem != NULL &&
+                    addr_dtp != DTP_PHYSICAL_ADDRESS &&
+                    cpu->mem->num_watchpoints == 0U &&
+                    !lisp_is_stack_cache_shadowed(cpu, vma, addr_dtp))) {
+        IvoryMem *mem = cpu->mem;
+        if (((vma >> 27) & 0x1FU) == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+            uint32_t pma = vma & IVORY_VMA_EQUALS_PMA_MASK;
+            if (LISP_LIKELY(mem->ram != NULL && pma < mem->ram_words)) {
+                IvoryWord word = lisp_mask_word(mem->ram[(size_t)pma]);
+                uint32_t dtp = (uint32_t)word.q.data_type;
+                if (LISP_LIKELY(((LISP_CDR_READ_SPECIAL_DTP_MASK >> dtp) & UINT64_C(1)) == 0U)) {
+                    cpu->memory_data = word;
+                    *out = word;
+                    if (resolved_vma != NULL) {
+                        *resolved_vma = vma;
+                    }
+                    if (out_next_slot != NULL && (vma & 0xFFU) < 0xFFU &&
+                        (pma + 1U) < mem->ram_words) {
+                        *out_next_slot = &mem->ram[(size_t)(pma + 1U)];
+                    }
+                    return IVORY_OK;
+                }
+            }
+        } else {
+            uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+            const IvoryMapCacheEntry *mc =
+                &mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+            if (LISP_LIKELY(mc->valid && mc->vpn == vpn && mc->host_page != NULL)) {
+                uint32_t off = vma & 0xFFU;
+                IvoryWord word = lisp_mask_word(mc->host_page[off]);
+                uint32_t dtp = (uint32_t)word.q.data_type;
+                if (LISP_LIKELY(((LISP_CDR_READ_SPECIAL_DTP_MASK >> dtp) & UINT64_C(1)) == 0U)) {
+                    cpu->memory_data = word;
+                    *out = word;
+                    if (resolved_vma != NULL) {
+                        *resolved_vma = vma;
+                    }
+                    if (out_next_slot != NULL && off < 0xFFU) {
+                        *out_next_slot = &mc->host_page[off + 1U];
+                    }
+                    if (out_page_tt != NULL) {
+                        *out_page_tt = mc->transport_trap;
+                    }
+                    return IVORY_OK;
+                }
+            }
+        }
+    }
+    return ivory_mem_cycle_read(cpu, vma, addr_dtp, IVORY_MEM_CDR_READ, out, resolved_vma);
+}
+
+/*
+ * Single-lookup cons-cell read valid simultaneously for DATA_READ (CAR) and
+ * CDR_READ (CDR code) on the common 0-hop RAM/Map-Cache hit.
+ * Returns:
+ *   > 0: Fast hit; *out_cell has masked 40-bit word (CAR + CDR code) and
+ *        cpu->memory_data is updated.
+ *   < 0: DATA_READ transport trap taken; *out_status holds IVORY_TRAP_TAKEN.
+ *     0: Non-trivial case (forwarding, DTP_NULL, DTP_LOGIC_VARIABLE, trap DTP,
+ *        Map-Cache miss, stack-cache shadow, watchpoint); caller falls back.
+ */
+static inline int lisp_fast_cons_peek_cell(IvoryCpu *cpu, uint32_t vma,
+                                           IvoryWord *out_cell,
+                                           const IvoryWord **out_next_slot,
+                                           bool *out_page_tt,
+                                           IvoryStatus *out_status) {
+    if (LISP_LIKELY(cpu->mem != NULL &&
+                    cpu->mem->num_watchpoints == 0U &&
+                    !lisp_is_stack_cache_shadowed(cpu, vma, DTP_LIST))) {
+        IvoryMem *mem = cpu->mem;
+        if (((vma >> 27) & 0x1FU) == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+            uint32_t pma = vma & IVORY_VMA_EQUALS_PMA_MASK;
+            if (LISP_LIKELY(mem->ram != NULL && pma < mem->ram_words)) {
+                IvoryWord word = lisp_mask_word(mem->ram[(size_t)pma]);
+                uint32_t dtp = (uint32_t)word.q.data_type;
+                if (LISP_LIKELY(dtp >= 8U && dtp != DTP_GC_FORWARD &&
+                                dtp != DTP_LOGIC_VARIABLE)) {
+                    cpu->memory_data = word;
+                    *out_cell = word;
+                    *out_next_slot = ((vma & 0xFFU) < 0xFFU && (pma + 1U) < mem->ram_words)
+                                         ? &mem->ram[(size_t)(pma + 1U)]
+                                         : NULL;
+                    *out_page_tt = false;
+                    return 1;
+                }
+            }
+        } else {
+            uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+            const IvoryMapCacheEntry *mc =
+                &mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+            if (LISP_LIKELY(mc->valid && mc->vpn == vpn && mc->host_page != NULL)) {
+                uint32_t off = vma & 0xFFU;
+                IvoryWord word = lisp_mask_word(mc->host_page[off]);
+                uint32_t dtp = (uint32_t)word.q.data_type;
+                if (LISP_LIKELY(dtp >= 8U && dtp != DTP_GC_FORWARD &&
+                                dtp != DTP_LOGIC_VARIABLE)) {
+                    cpu->memory_data = word;
+                    if (LISP_UNLIKELY(mc->transport_trap &&
+                                      lisp_is_oldspace_pointer(cpu, word))) {
+                        *out_status = ivory_cpu_take_trap(cpu, IVORY_TRAP_TRANSPORT, vma,
+                                                          (uint32_t)IVORY_MEM_DATA_READ, false);
+                        return -1;
+                    }
+                    *out_cell = word;
+                    *out_next_slot = (off < 0xFFU) ? &mc->host_page[off + 1U] : NULL;
+                    *out_page_tt = mc->transport_trap;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static inline IvoryStatus lisp_resolve_cdr_from_cell(IvoryCpu *cpu, uint32_t resolved,
+                                                     IvoryWord cell,
+                                                     const IvoryWord *next_slot,
+                                                     bool page_transport_trap,
+                                                     IvoryWord *out_cdr) {
+    switch ((IvoryCdrCode)cell.q.cdr_code) {
+    case IVORY_CDR_NEXT:
+        cpu->memory_data = cell;
+        *out_cdr = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, resolved + 1U);
+        return IVORY_OK;
+    case IVORY_CDR_NIL:
+        cpu->memory_data = cell;
+        *out_cdr = make_nil();
+        return IVORY_OK;
+    case IVORY_CDR_NORMAL: {
+        uint32_t next_vma = resolved + 1U;
+        if (LISP_LIKELY(next_slot != NULL &&
+                        !lisp_is_stack_cache_shadowed(cpu, next_vma, DTP_LIST))) {
+            IvoryWord val = lisp_mask_word(*next_slot);
+            uint32_t dtp = (uint32_t)val.q.data_type;
+            if (LISP_LIKELY(dtp >= 8U && dtp != DTP_GC_FORWARD &&
+                            dtp != DTP_LOGIC_VARIABLE)) {
+                cpu->memory_data = val;
+                if (LISP_UNLIKELY(page_transport_trap &&
+                                  lisp_is_oldspace_pointer(cpu, val))) {
+                    return ivory_cpu_take_trap(cpu, IVORY_TRAP_TRANSPORT, next_vma,
+                                               (uint32_t)IVORY_MEM_DATA_READ, false);
+                }
+                val.q.cdr_code = IVORY_CDR_NEXT;
+                *out_cdr = val;
+                return IVORY_OK;
+            }
+        }
+        IvoryWord val;
+        IvoryStatus st = lisp_fast_data_read(cpu, next_vma, DTP_LIST, &val);
+        if (LISP_UNLIKELY(st != IVORY_OK)) {
+            return st;
+        }
+        val.q.cdr_code = IVORY_CDR_NEXT;
+        *out_cdr = val;
+        return IVORY_OK;
+    }
+    case IVORY_CDR_JUMP:
+    default:
+        cpu->memory_data = cell;
+        return trap_error(cpu, resolved, IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY);
+    }
+}
 
 static IvoryStatus compute_car(IvoryCpu *cpu, uint32_t opcode, IvoryWord list_w,
                                IvoryWord *out_car) {
     uint32_t dtp = (uint32_t)list_w.q.data_type;
-    if (dtp == DTP_NIL) {
-        *out_car = make_nil();
-        return IVORY_OK;
-    }
-    if (dtp == DTP_LIST || dtp == DTP_LOCATIVE) {
+    if (LISP_LIKELY(dtp == DTP_LIST || dtp == DTP_LOCATIVE)) {
         IvoryWord val;
-        IvoryStatus st = ivory_fast_data_read(cpu, list_w.q.pointer, (IvoryDataType)dtp, &val);
-        if (st != IVORY_OK) {
+        IvoryStatus st = lisp_fast_data_read(cpu, list_w.q.pointer, (IvoryDataType)dtp, &val);
+        if (LISP_UNLIKELY(st != IVORY_OK)) {
             return st;
         }
         val.q.cdr_code = IVORY_CDR_NEXT;
         *out_car = val;
+        return IVORY_OK;
+    }
+    if (dtp == DTP_NIL) {
+        *out_car = make_nil();
         return IVORY_OK;
     }
     if (dtp == DTP_LIST_INSTANCE) {
@@ -107,54 +429,74 @@ static IvoryStatus compute_car(IvoryCpu *cpu, uint32_t opcode, IvoryWord list_w,
 static IvoryStatus compute_cdr(IvoryCpu *cpu, uint32_t opcode, IvoryWord list_w,
                                IvoryWord *out_cdr) {
     uint32_t dtp = (uint32_t)list_w.q.data_type;
+    if (LISP_LIKELY(dtp == DTP_LIST)) {
+        IvoryWord cell;
+        uint32_t resolved = list_w.q.pointer;
+        const IvoryWord *next_slot = NULL;
+        bool page_tt = false;
+        IvoryStatus st = ivory_fast_cdr_read(cpu, list_w.q.pointer, DTP_LIST, &cell, &resolved,
+                                             &next_slot, &page_tt);
+        if (LISP_UNLIKELY(st != IVORY_OK)) {
+            return st;
+        }
+        return lisp_resolve_cdr_from_cell(cpu, resolved, cell, next_slot, page_tt, out_cdr);
+    }
     if (dtp == DTP_NIL) {
         *out_cdr = make_nil();
         return IVORY_OK;
     }
     if (dtp == DTP_LOCATIVE) {
         IvoryWord val;
-        IvoryStatus st = ivory_fast_data_read(cpu, list_w.q.pointer, DTP_LOCATIVE, &val);
-        if (st != IVORY_OK) {
+        IvoryStatus st = lisp_fast_data_read(cpu, list_w.q.pointer, DTP_LOCATIVE, &val);
+        if (LISP_UNLIKELY(st != IVORY_OK)) {
             return st;
         }
         val.q.cdr_code = IVORY_CDR_NEXT;
         *out_cdr = val;
         return IVORY_OK;
     }
-    if (dtp == DTP_LIST) {
-        IvoryWord cell;
-        uint32_t resolved = list_w.q.pointer;
-        IvoryStatus st = ivory_mem_cycle_read(cpu, list_w.q.pointer, DTP_LIST,
-                                              IVORY_MEM_CDR_READ, &cell, &resolved);
-        if (st != IVORY_OK) {
-            return st;
-        }
-        switch ((IvoryCdrCode)cell.q.cdr_code) {
-        case IVORY_CDR_NEXT:
-            *out_cdr = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, resolved + 1U);
-            return IVORY_OK;
-        case IVORY_CDR_NIL:
-            *out_cdr = make_nil();
-            return IVORY_OK;
-        case IVORY_CDR_NORMAL: {
-            IvoryWord val;
-            st = ivory_fast_data_read(cpu, resolved + 1U, DTP_LIST, &val);
-            if (st != IVORY_OK) {
-                return st;
-            }
-            val.q.cdr_code = IVORY_CDR_NEXT;
-            *out_cdr = val;
-            return IVORY_OK;
-        }
-        case IVORY_CDR_JUMP:
-        default:
-            return trap_error(cpu, resolved, IVORY_REV4_USTATE_BAD_CDR_CODE_IN_MEMORY);
-        }
-    }
     if (dtp == DTP_LIST_INSTANCE) {
         return take_instr_trap1(cpu, opcode, list_w);
     }
     return trap_error(cpu, cpu->pc.q.pointer, IVORY_REV4_USTATE_WTA_ARG1_LIST_LOCATIVE_OR_NIL);
+}
+
+static inline IvoryStatus compute_car_and_cdr(IvoryCpu *cpu, uint32_t opcode,
+                                              IvoryWord list_w, IvoryWord *out_car,
+                                              IvoryWord *out_cdr) {
+    uint32_t dtp = (uint32_t)list_w.q.data_type;
+    if (LISP_LIKELY(dtp == DTP_LIST)) {
+        uint32_t vma = list_w.q.pointer;
+        IvoryWord cell;
+        const IvoryWord *next_slot = NULL;
+        bool page_tt = false;
+        IvoryStatus fast_st = IVORY_OK;
+        int rc = lisp_fast_cons_peek_cell(cpu, vma, &cell, &next_slot, &page_tt, &fast_st);
+        if (LISP_LIKELY(rc > 0)) {
+            IvoryWord car_w = cell;
+            car_w.q.cdr_code = IVORY_CDR_NEXT;
+            IvoryStatus st =
+                lisp_resolve_cdr_from_cell(cpu, vma, cell, next_slot, page_tt, out_cdr);
+            if (LISP_UNLIKELY(st != IVORY_OK)) {
+                return st;
+            }
+            *out_car = car_w;
+            return IVORY_OK;
+        }
+        if (rc < 0) {
+            return fast_st;
+        }
+    } else if (dtp == DTP_NIL) {
+        *out_car = make_nil();
+        *out_cdr = make_nil();
+        return IVORY_OK;
+    }
+
+    IvoryStatus st = compute_car(cpu, opcode, list_w, out_car);
+    if (st != IVORY_OK) {
+        return st;
+    }
+    return compute_cdr(cpu, opcode, list_w, out_cdr);
 }
 
 /* ========================================================================== *
@@ -810,11 +1152,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             return take_instr_trap1(cpu, opcode,
                                     ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, ea));
         }
-        st = compute_car(cpu, opcode, orig, &car_w);
-        if (st != IVORY_OK) {
-            return st;
-        }
-        st = compute_cdr(cpu, opcode, orig, &cdr_w);
+        st = compute_car_and_cdr(cpu, opcode, orig, &car_w, &cdr_w);
         if (st != IVORY_OK) {
             return st;
         }
@@ -871,8 +1209,7 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
         }
         IvoryWord cell;
         uint32_t resolved = list_w.q.pointer;
-        st = ivory_mem_cycle_read(cpu, list_w.q.pointer, DTP_LIST,
-                                  IVORY_MEM_CDR_READ, &cell, &resolved);
+        st = ivory_fast_cdr_read(cpu, list_w.q.pointer, DTP_LIST, &cell, &resolved, NULL, NULL);
         if (st != IVORY_OK) {
             return st;
         }
@@ -904,11 +1241,31 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             if (cur.q.data_type == DTP_NIL) {
                 return ivory_cpu_push(cpu, make_nil());
             }
-            if (cur.q.data_type == DTP_LIST_INSTANCE) {
-                return take_instr_trap2(cpu, opcode, item_w, list_w);
-            }
-            if (cur.q.data_type != DTP_LIST) {
+            if (LISP_UNLIKELY(cur.q.data_type != DTP_LIST)) {
+                if (cur.q.data_type == DTP_LIST_INSTANCE) {
+                    return take_instr_trap2(cpu, opcode, item_w, list_w);
+                }
                 return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
+            }
+            uint32_t cur_vma = cur.q.pointer;
+            IvoryWord cell;
+            const IvoryWord *next_slot = NULL;
+            bool page_tt = false;
+            IvoryStatus fast_st = IVORY_OK;
+            int rc = lisp_fast_cons_peek_cell(cpu, cur_vma, &cell, &next_slot, &page_tt, &fast_st);
+            if (LISP_LIKELY(rc > 0)) {
+                if (words_eq(cell, item_w)) {
+                    cur.q.cdr_code = IVORY_CDR_NEXT;
+                    return ivory_cpu_push(cpu, cur);
+                }
+                st = lisp_resolve_cdr_from_cell(cpu, cur_vma, cell, next_slot, page_tt, &cur);
+                if (LISP_UNLIKELY(st != IVORY_OK)) {
+                    return st;
+                }
+                continue;
+            }
+            if (rc < 0) {
+                return fast_st;
             }
             IvoryWord elem;
             st = compute_car(cpu, opcode, cur, &elem);
@@ -945,11 +1302,44 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
             if (cur.q.data_type == DTP_NIL) {
                 return ivory_cpu_push(cpu, make_nil());
             }
-            if (cur.q.data_type == DTP_LIST_INSTANCE) {
-                return take_instr_trap2(cpu, opcode, key_w, alist_w);
-            }
-            if (cur.q.data_type != DTP_LIST) {
+            if (LISP_UNLIKELY(cur.q.data_type != DTP_LIST)) {
+                if (cur.q.data_type == DTP_LIST_INSTANCE) {
+                    return take_instr_trap2(cpu, opcode, key_w, alist_w);
+                }
                 return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
+            }
+            uint32_t cur_vma = cur.q.pointer;
+            IvoryWord cell;
+            const IvoryWord *next_slot = NULL;
+            bool page_tt = false;
+            IvoryStatus fast_st = IVORY_OK;
+            int rc = lisp_fast_cons_peek_cell(cpu, cur_vma, &cell, &next_slot, &page_tt, &fast_st);
+            if (LISP_LIKELY(rc > 0)) {
+                IvoryWord entry = cell;
+                entry.q.cdr_code = IVORY_CDR_NEXT;
+                if (entry.q.data_type == DTP_LIST) {
+                    IvoryWord entry_key;
+                    st = lisp_fast_data_read(cpu, entry.q.pointer, DTP_LIST, &entry_key);
+                    if (LISP_UNLIKELY(st != IVORY_OK)) {
+                        return st;
+                    }
+                    if (words_eq(entry_key, key_w)) {
+                        return ivory_cpu_push(cpu, entry);
+                    }
+                } else if (entry.q.data_type == DTP_LIST_INSTANCE) {
+                    return take_instr_trap2(cpu, opcode, key_w, alist_w);
+                } else if (entry.q.data_type != DTP_NIL) {
+                    return trap_error(cpu, cur_vma,
+                                      IVORY_REV4_USTATE_ASSOC_LIST_ELEMENT_NOT_LIST);
+                }
+                st = lisp_resolve_cdr_from_cell(cpu, cur_vma, cell, next_slot, page_tt, &cur);
+                if (LISP_UNLIKELY(st != IVORY_OK)) {
+                    return st;
+                }
+                continue;
+            }
+            if (rc < 0) {
+                return fast_st;
             }
             IvoryWord entry;
             st = compute_car(cpu, opcode, cur, &entry);
@@ -1001,19 +1391,15 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                 }
                 return ivory_cpu_push(cpu, make_nil());
             }
-            if (cur.q.data_type == DTP_LIST_INSTANCE) {
-                return take_instr_trap2(cpu, opcode, ind_w, plist_w);
-            }
-            if (cur.q.data_type != DTP_LIST) {
+            if (LISP_UNLIKELY(cur.q.data_type != DTP_LIST)) {
+                if (cur.q.data_type == DTP_LIST_INSTANCE) {
+                    return take_instr_trap2(cpu, opcode, ind_w, plist_w);
+                }
                 return trap_error(cpu, cur.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
             }
             IvoryWord car_ind, tail;
-            st = compute_car(cpu, opcode, cur, &car_ind);
-            if (st != IVORY_OK) {
-                return st;
-            }
-            st = compute_cdr(cpu, opcode, cur, &tail);
-            if (st != IVORY_OK) {
+            st = compute_car_and_cdr(cpu, opcode, cur, &car_ind, &tail);
+            if (LISP_UNLIKELY(st != IVORY_OK)) {
                 return st;
             }
             if (words_eq(car_ind, ind_w)) {
@@ -1042,14 +1428,14 @@ IvoryStatus ivory_isa_exec_lisp(IvoryCpu *cpu, IvoryHalfwordInstr instr) {
                 }
                 return ivory_cpu_push(cpu, make_nil());
             }
-            if (tail.q.data_type == DTP_LIST_INSTANCE) {
-                return take_instr_trap2(cpu, opcode, ind_w, plist_w);
-            }
-            if (tail.q.data_type != DTP_LIST) {
+            if (LISP_UNLIKELY(tail.q.data_type != DTP_LIST)) {
+                if (tail.q.data_type == DTP_LIST_INSTANCE) {
+                    return take_instr_trap2(cpu, opcode, ind_w, plist_w);
+                }
                 return trap_error(cpu, tail.q.pointer, IVORY_REV4_USTATE_LIST_OP_TAIL_NOT_LIST);
             }
             st = compute_cdr(cpu, opcode, tail, &cur);
-            if (st != IVORY_OK) {
+            if (LISP_UNLIKELY(st != IVORY_OK)) {
                 return st;
             }
         }
