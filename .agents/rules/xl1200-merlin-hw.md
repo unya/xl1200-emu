@@ -6,7 +6,7 @@ description: "Use when working on Merlin-II XL1200 board peripherals, physical m
 # Merlin-II XL1200 Hardware, Paging, Boot PROM & SCSI DMA Invariants
 
 ## 1. Paging, Zone 31 & Boot Comm Area
-- **256-Word Paging**: 256 words/page (1,280 bytes/sector on SCSI disks), translated via the Page Hash Table (PHT) with grouped bit-run `ivory_pht_hash()` and coherent 256-page `IvoryDcache` (`map_epoch`).
+- **256-Word Paging**: 256 words/page (1,280 bytes/sector on SCSI disks), translated via the Page Hash Table (PHT) with inlined `ivory_pht_hash()` / 4-lane scalar `pht_probe_bucket()`, split I/D `ic_map_cache` (`code_map_epoch`), and coherent 2,048-page (`512×4`) `IvoryDcache` (`map_epoch`).
 - **Zone 31 (`0xF8000000`–`0xFFFFFFFF`, VMA=PMA)**: Strips `<31:27>` to a 27-bit physical bus (`VMA & 0x07FFFFFF`, 128 MW window). Top 64 KW (`0x07FE0000`–`0x07FEFFFF`, `#o777400000`–`#o777577777`) holds the read-only 64-word Wired Boot Comm Area (`0xFFFE0000`, `*BOOT-SPY-PC*` halt vector at `+0x10..+0x12`, `*BOOT-SPY-BLOCK-ADDRESS*` at `+0x07`, `*BOOT-PROM-VERSION*` at `+0x0A`) and Stage-1 Boot ROM (`CY7C291`, cold reset vector `0xFFFE0040`).
 - **Boot Data Area (`0xF8000F00..0xF8000FFF`)**: `*BOOT-SPY-BLOCK-ADDRESS*` (`0xFFFE0007`) points to **`0xF8000F00`** (above the boot stack `0xF8000100..0xF8000EFF` and below IFEP overlays `0xF8001000..`), NOT `0xF8040940` (`GENERA_8_3.ILOD` wired loadmap entry 0 overwrites `0xF8040000..0xF8050BFF`, wiping `BOOT-FEP-KERNEL-DPN` and `BOOT-DEVICE-PROM-VERSION` if placed there). `BOOT-FEP-KERNEL-DPN` lives at `+0x35` (`0xF8000F35`) and `BOOT-DEVICE-PROM-VERSION` lives at `+0x36` (`0xF8000F36`).
 
@@ -48,6 +48,9 @@ Peripherals are accessed via `DTP-PHYSICAL-ADDRESS`:
 - **VMEbus A32 Allocation & Coexistence (`IVPV` / `IVFB` vs. FrameThrower CCU)**:
   - `IVPV` occupies top-of-VME **`0xFE000000..0xFE0003FF`** (`IVPV_VME_BASE`), and `IVFB` occupies **`0xF8000000..0xFA00FFFF`** (Ctrl `0xFA000000`). Both coexist cleanly with FrameThrower CCU primary console (`base 0`), 4B secondary FrameThrower, Univision (`0x90000000`), and full 776 MW expansion RAM (`0x10/0x20/0x30_000000` physical).
   - In wired Ivory guest Lisp (`lisp/xl1200-emu/`), encode VME A32 addresses `>= 0x80000000` as signed 32-bit fixnums (e.g. `#x-2000000` for `0xFE000000`, `#x-8000000` for `0xF8000000`) rather than bignums.
+- **Non-Syncing VRAM / SRAM Fast Paths (`cpu_addr_needs_mmio_sync`, `VmeDeviceOps::is_nosync_vram`)**:
+  - On-board monochrome VRAM (`MERLIN_VRAM_BASE_PMA`, `0x48000000`, preserving `vram_dirty_bitmap` / `console.vram_dirty` on writes) and IO0 SRAM (`0x40000000`) bypass per-access timer sync.
+  - VME cards expose `VmeDeviceOps::is_nosync_vram(ctx, vme_addr)` for linear framebuffer apertures while keeping control/doorbell/IRQ registers strictly synced: **IVFB** returns `true` for `< VME_IVFB_VRAM_TOTAL_SIZE` (32 MiB VRAM, with 32-bit `__builtin_bswap32` fast path) and `false` for `>= VME_IVFB_CTRL_OFFSET`; **FrameThrower** returns `true` for `seg >= 1` or `(seg == 0 && seg_w < 0x00700000)` and `false` for `>= 0x00700000` (so `*MAIN-QUEUE*` doorbells and VBLANK/IRQ registers stay synced).
 
 ## 6. Ethernet TAP/L2 Bridge, Idle-Yield Wakeup & DECnet Phase IV
 - **TAP RX wakeup & 60-byte wire padding (`main.c`, `eth_tap_linux.c`, `eth_82586.c`)**: Both `IVPV` and hardware idle-yield MUST check `eth_tap_linux_has_rx()`, cap sleep to `1 ms` when Ethernet is attached, broadcast `wake_cv` on TAP `POLLIN`, and poll RX immediately after wakeup. Host-originated Linux TAP frames shorter than 60 B (`14..59` B, e.g., 42 B Linux ARP) MUST be zero-padded to the 60 B Ethernet wire minimum before handing to `eth_82586_rx`.

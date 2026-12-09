@@ -95,3 +95,23 @@ python3 scripts/xl1200-ctl.py reload
   - In `--headless --script` batch mode, `emu/step` resets `video_rec.has_last_us`, capturing ~70 fps (~1 frame per slice); re-time with `setpts=PTS/7,fps=30` when encoding to `.mp4` for natural 1:1 playback.
   - In live `--headless`/GUI mode, `--record-y4m <path> --record-fps 15` runs in exact wall-clock lockstep across simultaneous instances (0–1 frame drift over 85 s), ready for `ffmpeg hstack` side-by-side compositing.
   - Raw `1084×840` `.y4m` streams grow ~1.5 MB/frame (~14 GB per full Genera base install); transcode immediately to H.264 (`-c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -movflags +faststart`) and delete the raw `.y4m`.
+
+## 6. Headless Genera 8.3 Benchmarking & `perf` PMU Profiling
+
+- **Standard headless benchmark flags**:
+  ```bash
+  emu/build/ivory-xl1200 --headless --no-audio --no-idle-yield --no-debug-sock \
+    --ram-mw 16 --rtc-y2k-shift --rom ivory-fep-roms/fep330/rom.dump \
+    --disk-overlay emu/disks/xl1200_clean_fep0.raw --script <bench.scm>
+  ```
+  - `--disk-overlay <path>` takes the base disk image directly (ephemeral in-memory overlay unless paired with `--overlay-file <path>`); resume snapshots with `--load <path>` (not `--load-snapshot`).
+  - Use `:gap 120000` (not `60000`) in `(emu/type-line ...)` when resuming Genera snapshots or running GC (`si:com-start-gc :immediately :yes :cleanup :no`) so ephemeral `%GC-SCAVENGE` pauses do not drop typed characters.
+- **Thermal-drift-safe A/B & `libivory_core.so` symbol resolution**:
+  - Always alternate A/B runs and compare `perf stat -e cycles:u,instructions:u` rather than raw wall seconds alone (CPU boost frequency can drift ~3.78–4.4 GHz across sequential runs).
+  - Because `core_loader.c` copies `libivory_core.so` to `/tmp/ivory-core-<pid>-*.so` and unlinks it on exit, resolve `perf record` symbols before `perf report` by symlinking the recorded mmap path:
+    ```bash
+    MAPPED=$(perf script -i perf.data --show-mmap-events | grep -oE '/tmp/ivory-core-[0-9]+-[0-9]+-[0-9]+\.so' | head -n 1)
+    ln -sf "$(pwd)/emu/build/libivory_core.so" "$MAPPED"
+    perf report -i perf.data --stdio --no-children --sort dso,symbol
+    rm -f "$MAPPED"
+    ```
