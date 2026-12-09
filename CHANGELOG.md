@@ -2,6 +2,32 @@
 
 All notable changes to the Symbolics XL1200 / Ivory hardware emulator are documented in this file.
 
+## [Unreleased]
+
+### CPU Acceleration, Strict-W^X x86-64 JIT & AVX-512 Retirement (2026-12-09)
+- **Waves 1–3 Core Unblocks, Fast Cons/Peripheral Paths & x86-64-v3 AVX2 Tier (`018afe7c`)**:
+  - Enabled `IvoryDcache` caching on `PHT1.transport_trap == 1` code pages (`IVORY_DCACHE_TT_FLAG`, `HANDLER_TRAP_FETCH_TRANSPORT = 271`, trap-free resident `mc_miss` PHT reloads), gated non-MMIO `SYS`/`LISP` timer & `l0_gen` syncs via `dcache->inval_epoch` and `ivory_mem_is_ram_pma()`, isolated code-mapping epochs via `IvoryMem::code_map_epoch` (1 `_reserved` slot, frozen `sizeof(IvoryMem) == 32768U` preserved), scaled `IvoryDcache` from `256` to `2,048` pages (`512 × 4` tree-PLRU with persistent 512-entry `ic_l0`/`asm_l0`), added single-translation `ivory_mem_cycle_write()` and single-read cons traversal in `isa_lisp.c`, added VMEbus slot masks and cached IRQ/PIT/serial fast paths (`merlin.c`, `vme_bus.c`, `console_hw.c`), and added the isolated x86-64-v3 AVX2 leaf TU (`emu/src/cpu_v3_avx2.c`) sharing pure-GPR+BMI1/BMI2 `cpu_zen4_loop.S` with Wave 2.1/2.3/3.2 addressing-mode specialization (`272..282`).
+  - Genera 8.3 Boot + 4 Systems (`~3.96B` insns) sped up from `19.80 MIPS` (`200.34 s`) to `83.72 MIPS` (`47.33 s`, `4.23×`); Full GC sped up from `21.25 MIPS` (`27.48 s`) to `72.76 MIPS` (`7.78 s`, `3.42×`).
+- **Option A — Split I/D Map Cache, Non-Syncing VME VRAM & Hot ASM Handlers (`343db8dc`)**:
+  - Separated instruction-fetch map caching (`ic_map_cache`) from data Map-Cache churn, added `VmeDeviceOps::is_nosync_vram` (IVFB linear VRAM + FrameThrower VRAM/DP segments) and IVFB 32-bit `bswap32` fast path, and migrated hot C-trampoline opcodes (`OP_RPLACA`/`OP_RPLACD`/`OP_RGETF`/`OP_START_CALL`/`OP_RETURN_MULTIPLE`/widened `OP_RETURN_SINGLE`/`OP_STORE_CONDITIONAL`/`OP_ASET_1`) into `cpu_zen4_loop.S`.
+  - Genera 8.3 Boot + 4 Systems reached `95.81 MIPS` (`41.333 s`, `4.85×` vs baseline); Full GC reached `84.63 MIPS` (`6.802 s`).
+- **Option B — 13 Decode-Time Superinstructions (`ded7edb0`)**:
+  - Added 13 fused decode-time superinstructions (`HANDLER_SUPER_*` `283..295`: `PUSH_FP+PUSH_FP`, `PUSH_FP+LDB`, `PUSH_FP+PTR_PLUS`, `PUSH_FP+TYPE_MEMBER`, `PUSH_FP+BR_FALSE`, `PUSH_FP+SET_TAG`, `TYPE_MEMBER+BR_FALSE`, `EQ+BR_FALSE`, `LESSP+BR_FALSE`, `LESSP+BR_TRUE`, `EQ_NP+BR_TRUE_XPOP`, `ZEROP+BR_FALSE`, `BLOCK1_WRITE_PAIR`) with exact mid-pair bailout and branch-target unmasking across portable C, AVX2 decode, and ASM dispatch loops.
+  - Genera 8.3 Boot + 4 Systems reached `117.73 MIPS` (`33.603 s`, `5.96×` vs baseline); Full GC reached `111.20 MIPS` (`5.213 s`).
+- **Option C — Strict-W^X Basic-Block x86-64 JIT Compiler (`670af3ab`)**:
+  - Added baseline-compiled C11 x86-64-v3 basic-block JIT (`emu/src/cpu_jit_x64.c`, `emu/src/cpu_jit_x64_stubs.c`, `emu/include/ivory_jit_x64.h`, `IVORY_ACCEL_JIT_X64 = 5`, auto-selected on x86-64-v3+ hosts when `IVORY_ACCEL` is unset or `auto`) with strict W^X mappings (`mmap`+`mprotect` on Linux, `VirtualAlloc`+`VirtualProtect`+`FlushInstructionCache` on Windows, `0` live RWX mappings), dynamic external leader tracking, predicate-branch / `PUSH+PUSH` fusion, and shared runtime stubs.
+  - Reached `118.20 MIPS` (`33.518 s`, `5.98×` vs baseline) on Boot + 4 Systems and `122.40 MIPS` (`4.704 s`, `+15.9%` over same-build ASM, `5.84×` vs baseline) on Full GC.
+- **JIT Wave 2 — 128 MiB THP Hugepage Arena, `jit_l0[2048]`, Selective Oldspace Invalidation & Hot Stubs (`cd986e80`)**:
+  - Upgraded the JIT arena to `128 MiB` with `2 MiB`-aligned strict-W^X `MADV_HUGEPAGE` slabs on Linux (`34 MiB` live `AnonHugePages`, `8.6×–9.1×` iTLB miss reduction; `64 KiB` slabs on Windows) and `64 KiB` shared stubs, expanded `jit_l0` to `2,048` entries, replaced full dcache/JIT flushes on `0016`/`0017` oldspace writes with selective per-page invalidation (`tt_fw_flags`), suppressed redundant recompiles (`new_leader_pending`) while shrinking per-page code footprint by `33.6%` (`16.5 KiB` → `10.95 KiB`), coalesced consecutive `OP_BLOCK_0..3_WRITE` pairs (`stub_block_write_pair`), tightened `stub_block_read_test`, widened `OP_ENTRY_REST_ACCEPTED`, and added 7 hot stubs (`P-DPB`, `MEMORY-READ-ADDRESS`, `MEMORY-WRITE`/`P-STORE-CONTENTS`, `BLOCK-0..3-READ-ALU`, `BLOCK-0..3-READ-SHIFT`, `PUSH-LEXICAL-VAR-0..7`, `STACK-BLT-ADDRESS`).
+  - Widened JIT's same-build lead over ASM to `+20.0%` wall (`+24.1%` user, `-22.1%` host insns, `-46.7%` branch misses) on Full GC (`111.05` vs `92.56 MIPS` at `~3.8 GHz`, `2.49×` `portable`) and `+10.0%` wall (`+12.0%` user) on Boot + 2 Systems (`113.03` vs `102.71 MIPS`), verified 4-tier bit-exact.
+- **Empirical Retirement of AVX-512 Tier & Cross-TU PHT SIMD Probes (`2377e377`)**:
+  - Zen 4 `perf` profiling showed AVX-512 leaf kernels accounted for only `0.48%–0.53%` of default `jit` cycles, x86-64-v3 `avx2` outperformed `avx512` by `-0.7%` to `-1.9%` cycles on Full GC and cold boot, and inlined scalar PHT hash/bucket loops beat cross-TU `-fno-lto` SIMD probes by `2.4×–3.7×`.
+  - Removed `emu/src/cpu_zen4_avx512.c` (`-830 LOC`), `AVX512_TU_FLAGS`, and cross-TU PHT SIMD probes; unified x86-64 acceleration on x86-64-v3 (`cpu_v3_avx2.c` AVX2 page decode + `cpu_zen4_loop.S` + `cpu_jit_x64*.c`; `CORE_OBJS = 24`); preserved ABI v5 `IvoryAccelTier` enum values (`3..4` reserved) and legacy `IVORY_ACCEL=avx512`/`avx512_c` aliases; verified `4/4` `test_diff_lockstep` pairs and `22/22` unit tests.
+
+### Chaosnet Documentation & Windows Test Portability (2026-12-07)
+- **Genera Chaosnet Protocols & Site Bootstrap Reference (`docs/chaosnet-protocols-and-site-bootstrap.md`, `24feb40a`, `62323014`)**: Documented reverse-engineered Genera 8.3 Chaosnet L2 (`0x0804`), Chaos ARP (`0x0806` `ptype=0x0804`), 16-byte NCP headers/opcodes, RUT cost inequalities, and site-bootstrap wire protocols (`WHO-AM-I`, `TIME`, `NAMESPACE-TIMESTAMP`, `NAMESPACE`, `STATUS`, `QFILE`/`NFILE`).
+- **Windows Console Test Portability (`emu/tests/test_console.c`, `88f5e89a`, included in `v0.9`)**: Replaced hardcoded `/tmp` paths with `emu_temp_dir()` and `emu_pid()` for native Windows test execution.
+
 ## [v0.9] — 2026-12-07
 
 ### Genera Paravirtualization (`IVPV` Waves 2–3, Upper VME A32 Relocation & Decoupled `IVFB`)

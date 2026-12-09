@@ -1,6 +1,6 @@
 # Symbolics XL1200 Emulator (`emu/`)
 
-The `emu/` subsystem is a from-scratch C11 (plus optional x86-64 Zen 4 AVX-512 assembly) implementation of the Symbolics XL1200 Lisp Machine workstation: 40-bit tagged Ivory Rev 4 CPU, W3x64 floating-point accelerator, sparse multi-bank RAM expansion up to 776 MW, Merlin-II VMEbus/memory controller, monochrome console framebuffer & SDL3 console beeper, VMEbus expansion cards (Univision UDC-3400, Symbolics FrameThrower, `IVPV` paravirtual board, `IVFB` linear color card), WD33C93A SCSI-2 host adapter, Intel 82586 Ethernet, MK48T02 NVRAM/RTC, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC), and an SDL3 + `microui` + `s7` Scheme workstation shell.
+The `emu/` subsystem is a from-scratch C11 (plus optional x86-64-v3 AVX2/ASM and strict-W^X basic-block JIT) implementation of the Symbolics XL1200 Lisp Machine workstation: 40-bit tagged Ivory Rev 4 CPU, W3x64 floating-point accelerator, sparse multi-bank RAM expansion up to 776 MW, Merlin-II VMEbus/memory controller, monochrome console framebuffer & SDL3 console beeper, VMEbus expansion cards (Univision UDC-3400, Symbolics FrameThrower, `IVPV` paravirtual board, `IVFB` linear color card), WD33C93A SCSI-2 host adapter, Intel 82586 Ethernet, MK48T02 NVRAM/RTC, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC), and an SDL3 + `microui` + `s7` Scheme workstation shell.
 
 ---
 
@@ -28,11 +28,11 @@ flowchart TD
 
     ABI["Versioned ABI v5 Boundary (ivory_core_get_api -> IvoryCoreApi)"]
 
-    subgraph Core["Hot-Reloadable Hardware Core (libivory_core.so / libivory_core.dll)"]
-        CPU["cpu.c + cpu_decode.c (Ivory Rev 4 Loop, Stack Cache, Trap Engine)"]
-        ZEN["cpu_zen4_avx512.c + cpu_zen4_loop.S (AVX-512 Tagged Dispatch)"]
+    subgraph Core["Hot-Reloadable Hardware Core (libivory_core.so / libivory_core.dll — 24 CORE_OBJS)"]
+        CPU["cpu.c + cpu_decode.c (Ivory Rev 4 Loop, 512x4 Dcache, Split I-TLB, Superinsns)"]
+        ACCEL["cpu_v3_avx2.c + cpu_zen4_loop.S + cpu_jit_x64*.c (x86-64-v3 AVX2/ASM + W^X JIT)"]
         ISA["isa_stack.c, isa_arith.c, isa_lisp.c, isa_call.c, isa_sys.c, fpa_w3x64.c"]
-        MEM["mem.c (Sparse RAM <= 776 MW, Boot PROM, VRAM, Zone 31, PHT, Watchpoints)"]
+        MEM["mem.c (Sparse RAM <= 776 MW, Boot PROM, VRAM, Zone 31, Inlined Scalar PHT, Watchpoints)"]
         MERLIN["merlin.c + nvram_mk48t02.c + console_hw.c (Merlin-II Bus, RTC, VRAM/SLB)"]
         VME["vme_bus.c + vme_univision.c + vme_framethrower.c + vme_ivpv.c + vme_ivfb.c"]
         SCSI["scsi_wd33c93.c + eth_82586.c (WD33C93A SCSI-2, Intel 82586 NIC)"]
@@ -49,7 +49,7 @@ flowchart TD
     MAIN -->|IvoryCoreApi calls| ABI
     ABI --> CPU
     ABI --> MERLIN
-    CPU --> ZEN
+    CPU --> ACCEL
     CPU --> ISA
     CPU --> MEM
     MERLIN --> VME
@@ -62,7 +62,7 @@ flowchart TD
 ## Documentation Index
 
 ### Emulator Subsystem Guides
-- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (incl. sparse RAM expansion up to 776 MW), instruction decode & execution, W3x64 FPA, PHT/Zone 31 paging, runtime ISA detection, Zen 4 AVX-512 assembly fast path, and the versioned `libivory_core` ABI v5.
+- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (incl. sparse RAM expansion up to 776 MW), 512×4 `IvoryDcache` & split I/D Map Cache, 13 decode-time superinstructions, W3x64 FPA, inlined scalar PHT/Zone 31 paging, runtime x86-64-v3 AVX2/ASM & strict-W^X basic-block JIT (`IVORY_ACCEL`), and the versioned `libivory_core` ABI v5 (`CORE_OBJS = 24`).
 - **[Peripherals, Buses & Host Backends](peripherals-and-backends.md)** — Merlin-II bus & interrupts, MK48T02 NVRAM/RTC, monochrome console hardware & SDL3 console beeper (`sdl_audio.c`), shared VMEbus (`vme_bus.c`) & expansion cards (Univision UDC-3400, Symbolics FrameThrower, `IVPV` + `pv_rpc_host.c`, `IVFB`), WD33C93A SCSI-2 (disk/CD-ROM/tape + QCOW-style sparse overlay), Intel 82586 NIC + SLIRP/TAP/packet backends, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC) & host `script`/`tcp-listen`/`tcp`/`pipe`/`file` bridges, and IFEP/EPROM image conversion.
 - **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 multi-head console, Wayland→X11 fallback & LED strip, `microui` workbench windows & file dialogs, `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC, `Bug Dump`, COW checkpoints, time-travel rewind/replay, and sparse `.snap` v2 (`EBNK`/`VME0`) persistence.
 
@@ -73,6 +73,7 @@ flowchart TD
 - **[Troubleshooting & Live Debug Guide](../TROUBLESHOOTING.md)** — Beta-tester `Bug Dump` workflow, `scripts/xl1200-ctl.py`, `sample-sym` flamegraphs, and triage playbook.
 - **[Developer Guide](../DEVELOPER_GUIDE.md)** — Master hardware/Genera bringup reference and reverse-engineering invariants.
 - **[Hardware Reference](../hardware-reference/README.md)** — Hardware specification (`01` through `07` + `ivory_hw.h`) and **[FrameThrower Architecture & Pipelines](../framethrower-architecture-and-pipelines.md)**.
+- **[Genera Chaosnet Wire Protocols & Site Bootstrap](../chaosnet-protocols-and-site-bootstrap.md)** — Wire-level Chaosnet packet/routing/NFILE protocol reference and Genera site bringup.
 - **[Keyboard Reference](../KEYBOARD_REFERENCE.md)** — Symbolics SLB scancodes and host keymap profiles.
 - **[GUI, Scripting & Windows Plan](../gui-scripting-windows-plan.md)** — Completed implementation specification (Phase 1–4).
 
@@ -80,13 +81,15 @@ flowchart TD
 
 ## Module Inventory
 
-### Hardware Core (`emu/src/` -> `CORE_SRCS` / `CORE_ASM_OBJS`)
+### Hardware Core (`emu/src/` -> `CORE_SRCS` (23 C) + `CORE_ASM_OBJS` (1 ASM) = 24 `CORE_OBJS`)
 | File | Role |
 | :--- | :--- |
-| [cpu.c](../../emu/src/cpu.c) | CPU reset (`ivory_cpu_reset` to `entry_vma`, e.g., `0xF8007162` for `IFEP promJ`), interpreter step loop, stack cache, traps, hardware parity (`sizeof(IvoryCpu) == 4096`) |
-| [cpu_decode.c](../../emu/src/cpu_decode.c) | 40-bit word / 18-bit halfword instruction decode, CDR-Jump & fullword call decoding |
-| [cpu_zen4_avx512.c](../../emu/src/cpu_zen4_avx512.c) | Runtime `CPUID` dispatch (`avx512f`/`cd`/`vl`/`bw`/`dq`/`vbmi2`), Zen 4 dispatch table & C slow-path bridge |
-| [cpu_zen4_loop.S](../../emu/src/cpu_zen4_loop.S) | Native x86-64 SysV/Win64 AVX-512 fast-path dispatch loop (`ISA_MODE=runtime\|native`, compiled when `ASM_ENABLED=1`) |
+| [cpu.c](../../emu/src/cpu.c) | CPU reset (`ivory_cpu_reset` to `entry_vma`, e.g., `0xF8007162` for `IFEP promJ`), C threaded loop, stack cache, traps, non-MMIO sync gating, selective `0016`/`0017` oldspace invalidation, Mode-0 timer horizon, `AVX2_ASM` / `JIT_X64` dispatch (`sizeof(IvoryCpu) == 4096`) |
+| [cpu_decode.c](../../emu/src/cpu_decode.c) | 512×4-way (2,048-page) `IvoryDcache`, embedded split `ic_map_cache`, 40-bit/18-bit scalar decode, `TT_FLAG` oldspace fullwords, Wave 3.2 specialized handlers (`272..282`), 13 decode-time superinstructions (`283..295`) |
+| [cpu_v3_avx2.c](../../emu/src/cpu_v3_avx2.c) | Isolated x86-64-v3 leaf TU (`-mavx2 -mbmi -mbmi2 -mlzcnt -mpopcnt -mmovbe`, `-fno-lto` on ELF): baseline-pinned `CPUID`/`XGETBV` dispatch (`ivory_host_select_tier()`, `IVORY_ACCEL`) and 2.8× AVX2 `vpshufb` page decoder |
+| [cpu_zen4_loop.S](../../emu/src/cpu_zen4_loop.S) | OS-independent SysV/Win64 pure-GPR x86-64-v3 (`BMI1`/`BMI2`, zero SIMD) threaded fast-path dispatch loop (`ISA_MODE=runtime\|native`, compiled when `ASM_ENABLED=1`) |
+| [cpu_jit_x64_stubs.c](../../emu/src/cpu_jit_x64_stubs.c) | Baseline-compiled strict-W^X `128 MiB` JIT arena (`2 MiB` THP slabs on Linux / `64 KiB` chunks on Windows), `64 KiB` shared RX stub table, `jit_l0[2048]`, and out-of-line pure-GPR stubs |
+| [cpu_jit_x64.c](../../emu/src/cpu_jit_x64.c) | Baseline-compiled 3-pass whole-page basic-block x86-64-v3 JIT compiler and execution driver (`IVORY_ACCEL_JIT_X64 = 5`, demand compile at `hit_count == 32`, dynamic leaders, block/pair fusion) |
 | [asm_abi.h](../../emu/src/asm_abi.h) | Portable SysV AMD64 vs Windows x64 register calling-convention macros for `cpu_zen4_loop.S` |
 | [isa_stack.c](../../emu/src/isa_stack.c) | Stack/FP/LP/TOS push-pop, `%instance-ref`, car/cdr/rplaca/rplacd, block & array helpers |
 | [isa_arith.c](../../emu/src/isa_arith.c) | Fixnum/double arithmetic, ALU condition evaluations, bitfields (`ldb`/`dpb`), logical shifts |
@@ -135,7 +138,8 @@ flowchart TD
 | :--- | :--- |
 | [ivory_core_api.h](../../emu/include/ivory_core_api.h) | Versioned `IvoryCoreApi` function table (`IVORY_CORE_ABI_VERSION = 5U`) & `IvoryCoreLoader` |
 | [ivory_emu.h](../../emu/include/ivory_emu.h) | Core struct definitions (`IvoryCpu`, `IvoryMem`, `MerlinBoard`, `Xl1200Console`, `Wd33c93Scsi`, `Eth82586`) |
-| [ivory_asm_offsets.h](../../emu/include/ivory_asm_offsets.h) | Shared C / x86-64 ASM offsets verified via `_Static_assert` in `cpu.c` (`IvoryCpu == 4096`, `MerlinBoard == 278528`, `IvoryAsmLoopCtx == 112`) |
+| [ivory_asm_offsets.h](../../emu/include/ivory_asm_offsets.h) | Shared C / x86-64 ASM & JIT offsets verified via `_Static_assert` in `cpu.c` (`IvoryCpu == 4096`, `MerlinBoard == 278528`, `IvoryAsmLoopCtx == 112`) |
+| [ivory_jit_x64.h](../../emu/include/ivory_jit_x64.h) | W^X basic-block x86-64 JIT contract (`128 MiB` arena, `64 KiB` stubs, `jit_l0[2048]`, `IvoryJitLoopCtx == 136`, x86-64 emitter helpers) |
 | [ivory_hw.h](../../emu/include/ivory_hw.h) | Shared XL1200/Merlin-II address, register, CSR, opcode, and DTP tag constants |
 | [ivory_fep_tools.h](../../emu/include/ivory_fep_tools.h) | Programmatic IFEP inspection/creation/extraction API consumed by `fep_convert.c` and `emu_script.c` |
 | [ivory_keymap.h](../../emu/include/ivory_keymap.h) | `IvoryKeymapId` enum (`IVORY_KEYMAP_COUNT = 9`), `IvoryKeymapInfo`, SLB key event emitter types |
@@ -167,17 +171,17 @@ All emulator targets live in [emu/Makefile](../../emu/Makefile) and [flake.nix](
 # Default build: emu/build/{ivory-xl1200,libivory_core.so,ivory-fep-convert} (ISA_MODE=runtime)
 nix develop --command make -C emu -j all
 
-# Force portable C11-only core (no x86-64 AVX-512 assembly fast path)
+# Force portable C11-only core (no x86-64-v3 AVX2/ASM/JIT fast paths)
 nix develop --command make -C emu -j all ISA_MODE=portable
 
-# Force compile-time -march=native -mavx512* core
+# Force compile-time -march=native core
 nix develop --command make -C emu -j all ISA_MODE=native
 ```
 
 | Makefile Variable | Default | Options | Notes |
 | :--- | :--- | :--- | :--- |
 | `TARGET_OS` | `native` | `native`, `windows` | Auto-switches compiler (`cc`/`gcc` vs `x86_64-w64-mingw32-gcc`), `build/` vs `build-win/`, `.so`/`.dll`, Win32 libs, assembly SysV vs Win64 ABI |
-| `ISA_MODE` | `runtime` (`portable` on Darwin x86_64) | `runtime`, `portable`, `native` | `runtime` compiles `cpu_zen4_loop.S` + `cpu_zen4_avx512.c` (`-march=znver4`) and checks `CPUID` at runtime; `portable` disables ASM |
+| `ISA_MODE` | `runtime` (`portable` on Darwin x86_64) | `runtime`, `portable`, `native` | `runtime` compiles `cpu_v3_avx2.c` (`-mavx2 -mbmi -mbmi2 -mlzcnt -mpopcnt -mmovbe`, `-fno-lto` on ELF), `cpu_zen4_loop.S`, and `cpu_jit_x64*.c`, selecting `JIT_X64`/`AVX2_ASM`/`PORTABLE64` via `CPUID`/`XGETBV`; `portable` disables ASM/AVX2/JIT |
 | `SLIRP` (`pkg-config`) | auto | `pkg-config slirp` | Auto-detected via `$(PKG_CONFIG) --libs slirp`; enables `-DHAVE_LIBSLIRP=1` when `libslirp` + `glib-2.0` are present |
 
 Core ABI and hot-reload invariants are enforced at compile and load time:

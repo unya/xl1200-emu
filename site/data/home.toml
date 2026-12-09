@@ -3,12 +3,12 @@ title = "Ivory Rev 4A emulated"
 detail = "Including floating point accelerator"
 
 [[specs]]
-title = "~150 MIPS (Zen 4)"
-detail = "Portable C11 + AVX-512 / ASM tiers"
+title = "W^X x86-64 JIT (~113–122 MIPS)"
+detail = "Default on x86-64-v3+: basic-block JIT, AVX2 decode, pure-GPR ASM & C11"
 
 [[specs]]
-title = "Hot-Reload"
-detail = "Stateless emulator core supporting hot-patching"
+title = "Hot-Reload & 22 Suites"
+detail = "Stateless core (0 .data/.bss) + 4-pair parallel lockstep"
 
 [[specs]]
 title = "Linux, Windows & macOS"
@@ -54,8 +54,12 @@ bootCommands = """
 nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0`, plus `sbcl`/`ecl`/`clisp` for `prom/` and `hugo` for `site/` — then run the same top-level `make` targets directly (`USE_NIX=0`)."
 
 [[hardwareBullets]]
+label = "CPU & Execution Tiers"
+body = "Strict-W^X basic-block x86-64 JIT (`IVORY_ACCEL=jit`, default on x86-64-v3+, `128 MiB` 2 MiB-aligned THP hugepage slabs, `jit_l0[2048]`, selective `0016`/`0017` oldspace invalidation), AVX2 page decode (`cpu_v3_avx2.c`), 2,048-page `IvoryDcache` with 13 decode-time superinstructions, split I/D map cache, pure-GPR x86-64-v3 ASM (`cpu_zen4_loop.S`), and portable C11 direct-threaded fallback (Zen 4 AVX-512 & cross-TU PHT SIMD probes retired after empirical profiling in favor of x86-64-v3 + inlined scalar PHT). Verified across `22` unit test suites and `4`-pair parallel lockstep (`test_diff_lockstep`) with COW-rewind bisection."
+
+[[hardwareBullets]]
 label = "Motherboard & I/O"
-body = "Merlin-II C-Bus/B-Bus, sparse expansion RAM up to 776 MW, Cypress VIC068 VMEbus bridge, 82C54 PIT timers, Mostek MK48T02 2 KiB NVRAM/TOD clock, WD33C93A SCSI-2 (1,280-byte disks, ISO-9660 & `.CUE`/`.BIN` CD-ROM, SIMH `.tap` tape, sparse `.ovl` overlays), Intel 82586 Ethernet (`libslirp` NAT and Linux TAP/L2 bridge verified with IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`), Signetics SCN68562 DUSCC dual serial + Intel 8237A DMAC, and 1152×880 monochrome console + authentic XL1200 console beeper."
+body = "Merlin-II C-Bus/B-Bus, sparse expansion RAM up to 776 MW, Cypress VIC068 VMEbus bridge, 82C54 PIT timers, Mostek MK48T02 2 KiB NVRAM/TOD clock, WD33C93A SCSI-2 (1,280-byte disks, ISO-9660 & `.CUE`/`.BIN` CD-ROM, SIMH `.tap` tape, sparse `.ovl` overlays), Intel 82586 Ethernet (`libslirp` NAT and Linux TAP/L2 bridge verified with IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`, documented in [Chaosnet protocols & site bootstrap](docs/chaosnet-protocols-and-site-bootstrap.md)), Signetics SCN68562 DUSCC dual serial + Intel 8237A DMAC, and 1152×880 monochrome console + authentic XL1200 console beeper."
 
 [[hardwareBullets]]
 label = "VME Color & Paravirtualization"
