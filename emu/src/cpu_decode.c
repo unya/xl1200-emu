@@ -383,12 +383,35 @@ void ivory_dcache_destroy(IvoryDcache *dcache) {
     emu_aligned_free(dcache);
 }
 
+static uint8_t dc_scan_tt_fw_flags(uint32_t ppn_tag, const IvoryWord *raw_page) {
+    if ((ppn_tag & IVORY_DCACHE_TT_FLAG) == 0U) {
+        return 0U;
+    }
+    uint8_t flags = 0U;
+    for (uint32_t w = 0U; w < IVORY_SNAP_PAGE_WORDS; w++) {
+        uint64_t raw = raw_page[w].raw;
+        uint32_t dtp = (uint32_t)((raw >> 32) & 0x3FU);
+        if (dtp < 060U && (((K_DC_NON_NULL_POINTER_DTP_MASK >> dtp) & UINT64_C(1)) != 0U)) {
+            uint32_t zone = (uint32_t)((raw >> 27) & 0x1FU);
+            if (zone != IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
+                flags |= IVORY_DCACHE_FW_ZONE_PTR;
+                if (zone == IVORY_EPHEMERAL_ZONE) {
+                    flags |= IVORY_DCACHE_FW_EPH_PTR;
+                    break;
+                }
+            }
+        }
+    }
+    return flags;
+}
+
 void ivory_dcache_flush(IvoryDcache *dcache) {
     if (!dcache) {
         return;
     }
     memset(dcache->ppn_tags, 0xFF, sizeof(dcache->ppn_tags));
     memset(dcache->plru, 0, sizeof(dcache->plru));
+    memset(dcache->tt_fw_flags, 0, sizeof(dcache->tt_fw_flags));
     dcache->accel_tier = ivory_host_select_tier();
     dcache->decode_tier = ivory_host_select_decode_tier();
     dcache->core_cookie = (uintptr_t)&ivory_dcache_flush;
@@ -415,6 +438,50 @@ void ivory_dcache_flush(IvoryDcache *dcache) {
         dcache->pages[i].ppn_tag = IVORY_DCACHE_EMPTY_PPN;
         dcache->pages[i].lru_bit = 0U;
     }
+}
+
+bool ivory_dcache_invalidate_oldspace(IvoryDcache *dcache, bool zone_changed, bool eph_changed) {
+    if (!dcache || (!zone_changed && !eph_changed)) {
+        return false;
+    }
+    uint8_t mask = (uint8_t)((zone_changed ? IVORY_DCACHE_FW_ZONE_PTR : 0U) |
+                             (eph_changed  ? IVORY_DCACHE_FW_EPH_PTR  : 0U));
+    uint32_t mask32 = (uint32_t)mask * UINT32_C(0x01010101);
+    bool invalidated_any = false;
+    for (uint32_t set = 0U; set < IVORY_DCACHE_SETS; set++) {
+        uint8_t *fwf = dcache->tt_fw_flags[set];
+        uint32_t set_flags = 0U;
+        memcpy(&set_flags, fwf, sizeof(set_flags));
+        if ((set_flags & mask32) == 0U) {
+            continue;
+        }
+        uint32_t *tags = dcache->ppn_tags[set];
+        uint32_t base_idx = set * IVORY_DCACHE_WAYS;
+        for (uint32_t w = 0U; w < IVORY_DCACHE_WAYS; w++) {
+            if ((fwf[w] & mask) != 0U && tags[w] != IVORY_DCACHE_EMPTY_PPN) {
+                IvoryDecodedPage *dp = &dcache->pages[base_idx + w];
+                tags[w] = IVORY_DCACHE_EMPTY_PPN;
+                fwf[w] = 0U;
+                dp->raw_page = NULL;
+                dp->ppn_tag = IVORY_DCACHE_EMPTY_PPN;
+                dp->lru_bit = 0U;
+                for (uint32_t i = 0U; i < IVORY_ASM_L0_PAGES_COUNT; i++) {
+                    if (dcache->asm_l0[i].dpage == dp) {
+                        dcache->asm_l0[i].gen = 0U;
+                        dcache->asm_l0[i].dpage = NULL;
+                    }
+                }
+                if (dcache->jit != NULL) {
+                    ivory_jit_invalidate_slot(dcache->jit, set, w);
+                }
+                invalidated_any = true;
+            }
+        }
+    }
+    if (invalidated_any) {
+        dcache->inval_epoch++;
+    }
+    return invalidated_any;
 }
 
 void ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
@@ -683,14 +750,19 @@ IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t pp
         return NULL;
     }
 
-    if (DC_UNLIKELY(dcache->core_cookie != (uintptr_t)&ivory_dcache_flush ||
-                    dcache->cached_zone_oldspace != zone_oldspace ||
-                    dcache->cached_ephemeral_oldspace != ephemeral_oldspace)) {
-        if (dcache->core_cookie != (uintptr_t)&ivory_dcache_flush && dcache->jit != NULL) {
+    if (DC_UNLIKELY(dcache->core_cookie != (uintptr_t)&ivory_dcache_flush)) {
+        if (dcache->jit != NULL) {
             ivory_jit_destroy(dcache->jit);
             dcache->jit = NULL;
         }
         ivory_dcache_flush(dcache);
+        dcache->cached_zone_oldspace = zone_oldspace;
+        dcache->cached_ephemeral_oldspace = ephemeral_oldspace;
+    } else if (DC_UNLIKELY(dcache->cached_zone_oldspace != zone_oldspace ||
+                           dcache->cached_ephemeral_oldspace != ephemeral_oldspace)) {
+        bool zone_ch = (dcache->cached_zone_oldspace != zone_oldspace);
+        bool eph_ch  = (dcache->cached_ephemeral_oldspace != ephemeral_oldspace);
+        (void)ivory_dcache_invalidate_oldspace(dcache, zone_ch, eph_ch);
         dcache->cached_zone_oldspace = zone_oldspace;
         dcache->cached_ephemeral_oldspace = ephemeral_oldspace;
     }
@@ -745,6 +817,7 @@ IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t pp
     }
 
     tags[victim_way] = ppn_tag;
+    dcache->tt_fw_flags[set][victim_way] = dc_scan_tt_fw_flags(ppn_tag, raw_page);
     dc_plru_touch(&dcache->plru[set], victim_way);
     return dp;
 }

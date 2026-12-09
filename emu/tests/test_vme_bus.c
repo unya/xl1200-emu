@@ -23,6 +23,7 @@
  */
 
 #include "ivory_emu.h"
+#include "ivory_jit_x64.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -1747,6 +1748,445 @@ static void test_option_b_fullcore_superinsns_lockstep(void) {
     printf("PASS: test_option_b_fullcore_superinsns_lockstep\n");
 }
 
+static void test_jit_wave2_fullcore_7tier_lockstep(void) {
+    /*
+     * Full-core 7-tier lockstep (step, portable, avx2_c, avx2, avx512_c, avx512, jit)
+     * with real mem.o + isa_lisp.o + isa_sys.o + isa_stack.o + cpu_jit_x64*.o,
+     * warming up the page so the JIT compiles natively (pages_compiled >= 1) and
+     * verifying bit-exact parity across ALL Wave 2 ops:
+     *   - OP_P_DPB (0372) (incl. ephemeral_ref update on modified pointer)
+     *   - OP_MEMORY_READ_ADDRESS (0117) (direct, DTP_ONE_Q_FORWARD chain, set_cdr_next 0/1)
+     *   - OP_MEMORY_WRITE (0234, RAW_WRITE) & OP_P_STORE_CONTENTS (0235, CDR preservation)
+     *   - OP_BLOCK_0..3_READ_ALU (0160..0163, all 4 BARs, stack[ea] CDR preservation)
+     *   - OP_BLOCK_0..3_READ_SHIFT (0124..0127, all 4 BARs, extension_reg latch, no_inc)
+     *   - OP_PUSH_LEXICAL_VAR_0..7 (0020..0027, DTP_LIST + DTP_LOCATIVE, FP + SP-pop)
+     *   - Coalesced OP_BLOCK_0..3_WRITE pairs (same BAR 0..3, IMM+IMM, SP-pop+SP-pop,
+     *     SP-pop+SP-indexed, page boundary 0xFF->0x00, ephemeral_ref 1st & 2nd word,
+     *     and dcache SMC hit overwriting currently executing JIT page!)
+     *   - OP_BLOCK_1_READ_TEST (OP1_OLDSPACEP, OP1_EPHEMERALP, RESULT_CDR_LOW)
+     */
+    const uint8_t max_tier = ivory_host_select_tier();
+    const uint8_t dec_tier = ivory_host_select_decode_tier();
+    const uint8_t tiers[7] = {
+        255U,
+        (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_C   : (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_C : (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
+        max_tier
+    };
+
+    IvoryCpu  ref_cpu;
+    IvoryWord ref_stk[64];
+    uint32_t  ref_stk_n = 0U;
+    IvoryWord ref_p46[256];
+    IvoryWord ref_p47[16];
+    uint32_t  ref_pht1_46 = 0U;
+    memset(&ref_cpu, 0, sizeof(ref_cpu));
+    memset(ref_stk, 0, sizeof(ref_stk));
+    memset(ref_p46, 0, sizeof(ref_p46));
+    memset(ref_p47, 0, sizeof(ref_p47));
+
+    for (size_t ti = 0U; ti < 7U; ti++) {
+        MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+        IvoryMem    *mem   = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+        IvoryCpu    *cpu   = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
+        assert(board != NULL && mem != NULL && cpu != NULL);
+
+        merlin_init(board, true);
+        assert(ivory_mem_init(mem, 1024U * 512U, board) == IVORY_OK);
+        if (tiers[ti] != 255U) {
+            mem->dcache->accel_tier = tiers[ti];
+        }
+        ivory_cpu_init(cpu, mem);
+        ivory_cpu_reset(cpu, UINT32_C(0xF8002500));
+        cpu->cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+        cpu->zone_oldspace = (1U << 7);
+        cpu->ephemeral_oldspace = UINT32_C(0xFFFFFFFF);
+
+        /* Setup PHT + two consecutive mapped pages:
+         *   vpage0 = 0x10004600 -> ppn 0x46 (modified=1, eph_ref=0x01)
+         *   vpage1 = 0x10004700 -> ppn 0x47 (modified=1, eph_ref=0x01) */
+        const uint32_t pht_pma = 0x00010000U;
+        const uint32_t bucket_mask = 15U << 3;
+        cpu->scratchpad[IVORY_REG_PHT_BASE - 01000U] =
+            ivory_make_word(IVORY_CDR_NEXT, DTP_PHYSICAL_ADDRESS, pht_pma);
+        cpu->scratchpad[IVORY_REG_PHT_MASK - 01000U] =
+            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, bucket_mask);
+
+        const uint32_t vpage0 = UINT32_C(0x10004600);
+        const uint32_t vpage1 = UINT32_C(0x10004700);
+        uint32_t bkt0 = 0U;
+        for (uint32_t p = 0U; p < 2U; p++) {
+            uint32_t vp = (p == 0U) ? vpage0 : vpage1;
+            uint32_t pp = (p == 0U) ? 0x46U : 0x47U;
+            IvoryPhtEntry e;
+            memset(&e, 0, sizeof(e));
+            e.pht0.bits.vpn = vp >> 8;
+            e.pht0.bits.data_type = DTP_FIXNUM;
+            e.pht0.bits.end_collision_chain = 1U;
+            e.pht1.bits.ppn = pp;
+            e.pht1.bits.modified = 1U;
+            e.pht1.bits.ephemeral_reference = 0x01U;
+            e.pht1.bits.data_type = DTP_FIXNUM;
+            uint32_t bkt = ivory_pht_hash(vp) & bucket_mask;
+            /* Avoid bucket collision between 0x46 and 0x47 by picking next lane if needed */
+            uint32_t lane = 0U;
+            while (lane < 4U && mem->ram[pht_pma + bkt + lane * 2U].raw != 0U) {
+                lane++;
+            }
+            assert(lane < 4U);
+            if (lane > 0U) {
+                IvoryPhtEntry prev;
+                prev.pht0.raw = mem->ram[pht_pma + bkt + (lane - 1U) * 2U].raw;
+                prev.pht0.bits.end_collision_chain = 0U;
+                mem->ram[pht_pma + bkt + (lane - 1U) * 2U].raw = prev.pht0.raw;
+            }
+            mem->ram[pht_pma + bkt + lane * 2U].raw = e.pht0.raw;
+            mem->ram[pht_pma + bkt + lane * 2U + 1U].raw = e.pht1.raw;
+            if (p == 0U) {
+                bkt0 = bkt + lane * 2U;
+            }
+            ivory_mem_load_map_entry(mem, vp, (uint32_t)e.pht1.raw, false);
+        }
+
+        /* Populate mapped page 0x46 test fixtures:
+         *   0x4600: OP_P_DPB target (CDR_NORMAL, DTP_FIXNUM, 0x12345678)
+         *   0x4601: OP_P_DPB ptr target (CDR_NIL, DTP_LIST, 0x20000044 -> deposit 0 into top bits -> Zone 0!)
+         *   0x4602: OP_MEMORY_READ_ADDRESS direct word (CDR_NIL, DTP_FIXNUM, 0x777)
+         *   0x4603: OP_MEMORY_READ_ADDRESS forwarding cell -> DTP_ONE_Q_FORWARD -> vpage0 + 0x04
+         *   0x4604: forwarded target word (CDR_NORMAL, DTP_FIXNUM, 0x888)
+         *   0x4605: OP_MEMORY_WRITE target (initially CDR_NORMAL, DTP_FIXNUM, 0x111)
+         *   0x4606: OP_P_STORE_CONTENTS target (initially CDR_NIL, DTP_FIXNUM, 0x222 -> CDR_NIL MUST survive!)
+         *   0x4610..0x4617: Lexical environment slots 0..7 (mixed CDRs -> PUSH_LEXICAL_VAR clears CDR!)
+         *   0x4620..0x4627: BLOCK_0..3_READ_ALU / SHIFT source fixnums
+         *   0x4630..0x4633: BLOCK_1_READ_TEST scavenger data (normal, non-oldspace, Zone-7 oldspace, ephemeral) */
+        mem->ram[0x4600] = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, UINT32_C(0x12345678));
+        mem->ram[0x4601] = ivory_make_word(IVORY_CDR_NIL, DTP_LIST, UINT32_C(0x20000044));
+        mem->ram[0x4602] = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0x777U);
+        mem->ram[0x4603] = ivory_make_word(IVORY_CDR_NEXT, DTP_ONE_Q_FORWARD, vpage0 + 0x04U);
+        mem->ram[0x4604] = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 0x888U);
+        mem->ram[0x4605] = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, 0x111U);
+        mem->ram[0x4606] = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0x222U);
+        for (uint32_t k = 0U; k < 8U; k++) {
+            mem->ram[0x4610U + k] = ivory_make_word((IvoryCdrCode)(k & 3U), DTP_FIXNUM, 100U + k);
+        }
+        mem->ram[0x4620] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x0010U);
+        mem->ram[0x4621] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x0020U);
+        mem->ram[0x4622] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x0030U);
+        mem->ram[0x4623] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x0040U);
+        mem->ram[0x4624] = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, UINT32_C(0xAABBCCDD));
+        mem->ram[0x4625] = ivory_make_word(IVORY_CDR_NORMAL, DTP_FIXNUM, UINT32_C(0x11223344));
+        mem->ram[0x4626] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x55667788));
+        mem->ram[0x4627] = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, UINT32_C(0x99AABBCC));
+        mem->ram[0x4630] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U);
+        mem->ram[0x4631] = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, (2U << 27) | 0x10U);
+        mem->ram[0x4632] = ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, (7U << 27) | 0x20U); /* oldspace! */
+        mem->ram[0x4633] = ivory_make_word(IVORY_CDR_NIL, DTP_LIST, (1U << 24) | 0x30U);  /* ephemeral + CDR_NIL! */
+
+        /* Replacement instruction at 0x4710 for SMC coalesced BLOCK_1_WRITE test: PUSH imm 77 | HALT */
+        mem->ram[0x4710] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                              vme_test_hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 77U),
+                                              vme_test_hw_imm10(OP_HALT, 0U));
+
+        /* Stack locals:
+         *   FP+2 = loop counter (40 iterations -> compiles page 0x25 into JIT!)
+         *   FP+3 = accumulator (CDR_NIL intentionally set so BLOCK_N_READ_ALU must preserve CDR_NIL!)
+         *   FP+4 = DTP_LIST lexical env (vpage0 + 0x10)
+         *   FP+5 = DTP_LOCATIVE lexical env (vpage0 + 0x10)
+         *   FP+6 = ephemeral group-3 pointer (for ephemeral_ref barrier test on coalesced BLOCK_WRITE!) */
+        assert(ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 40U)) == IVORY_OK);
+        assert(ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 0U)) == IVORY_OK);
+        assert(ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, vpage0 + 0x10U)) == IVORY_OK);
+        assert(ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LOCATIVE, vpage0 + 0x10U)) == IVORY_OK);
+        assert(ivory_cpu_push(cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_LIST, (3U << 24) | 0x99U)) == IVORY_OK);
+
+        uint32_t pc = 0x2500U;
+        /* === Loop top (0x2500) === */
+        /* 1. OP_P_DPB (0372): deposit 0xAB into bits [15:8] (size=8, pos=8 -> imm10=(7<<5)|8) of 0x4600 */
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0xABU),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x00U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_P_DPB, (7U << 5) | 8U),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        /* 2. OP_MEMORY_READ_ADDRESS (0117):
+         *   (a) direct DATA_READ (set_cdr_next=0) on 0x4602 (CDR_NIL) -> pushes LOCATIVE 0x4602 with CDR_NIL
+         *   (b) forwarded DATA_READ (set_cdr_next=0) on 0x4603 -> follows ONE_Q_FORWARD -> LOCATIVE 0x4604 (CDR_NORMAL)
+         *   (c) forwarded DATA_READ (set_cdr_next=1, fixnum_only=1) on 0x4603 -> LOCATIVE 0x4604 (CDR_NEXT) */
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x02U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_MEMORY_READ_ADDRESS, (uint16_t)(IVORY_MEM_DATA_READ << 6)),
+                                            vme_test_hw_enc(OP_SET_SP_TO_ADDRESS, IVORY_ADDR_SP, 255U));
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x03U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_MEMORY_READ_ADDRESS, (uint16_t)(IVORY_MEM_DATA_READ << 6)),
+                                            vme_test_hw_enc(OP_SET_SP_TO_ADDRESS, IVORY_ADDR_SP, 255U));
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x03U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_MEMORY_READ_ADDRESS,
+                                                              (uint16_t)((IVORY_MEM_DATA_READ << 6) | (1U << 5) | (1U << 4))),
+                                            vme_test_hw_enc(OP_SET_SP_TO_ADDRESS, IVORY_ADDR_SP, 255U));
+        /* 3. OP_MEMORY_WRITE (0234, RAW_WRITE) -> 0x4605 (overwrites CDR to CDR_NEXT) &
+         *    OP_P_STORE_CONTENTS (0235, CDR preservation) -> 0x4606 (preserves CDR_NIL!) */
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x05U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_MEMORY_WRITE, IVORY_ADDR_IMMEDIATE, 0x55U),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x06U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0x66U),
+                                            vme_test_hw_enc(OP_P_STORE_CONTENTS, IVORY_ADDR_SP, 0U));
+        /* 4. OP_BLOCK_0..3_READ_ALU (0160..0163):
+         *   ALU_CONTROL = Adder ADD (function_class=2 << 14, function_bits=0xA = OP1+OP2 -> 0xA800)
+         *   Load BAR0..3 = 0x4620..0x4623, execute BLOCK_0..3_READ_ALU on FP+3 (preserving CDR_NIL!) */
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, UINT32_C(0xA800));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_ALU_AND_ROTATE_CONTROL),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        for (uint32_t b = 0U; b < 4U; b++) {
+            uint16_t bar_reg = (uint16_t)(IVORY_REG_BAR_0 + (b << 7));
+            mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x20U + b);
+            mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                                vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, bar_reg),
+                                                vme_test_hw_enc((uint8_t)(OP_BLOCK_0_READ_ALU + b), IVORY_ADDR_FP, 3U));
+        }
+        /* 5. OP_BLOCK_0..3_READ_SHIFT (0124..0127):
+         *   ALU_CONTROL = byte_r=8, byte_s=15 ((15<<5)|8 = 0x1E8)
+         *   Load BAR0..3 = 0x4624..0x4627; shift all 4 (BAR3 uses no_inc=1 + set_cdr_next=1 + fixnum_only=1!) */
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, (15U << 5) | 8U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_ALU_AND_ROTATE_CONTROL),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        for (uint32_t b = 0U; b < 4U; b++) {
+            uint16_t bar_reg = (uint16_t)(IVORY_REG_BAR_0 + (b << 7));
+            uint16_t imm_s = (uint16_t)((IVORY_MEM_DATA_READ << 6) |
+                                        ((b == 3U) ? ((1U << 5) | (1U << 4) | (1U << 2)) : (1U << 4)));
+            mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x24U + b);
+            mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                                vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, bar_reg),
+                                                vme_test_hw_imm10((uint8_t)(OP_BLOCK_0_READ_SHIFT + b), imm_s));
+            mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                                vme_test_hw_enc(OP_LOGXOR, IVORY_ADDR_FP, 3U),
+                                                vme_test_hw_enc(OP_POP, IVORY_ADDR_FP, 3U));
+        }
+        /* Restore CDR_NIL on FP+3? Not needed (POP updates FP+3 cleanly across all 7 tiers!) */
+        /* 6. OP_PUSH_LEXICAL_VAR_0..7 (0020..0027):
+         *   0..3 via FP|4 (DTP_LIST), 4..6 via FP|5 (DTP_LOCATIVE), 7 via SP-pop! */
+        for (uint32_t k = 0U; k < 7U; k++) {
+            uint8_t fp_off = (k < 4U) ? 4U : 5U;
+            mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                                vme_test_hw_enc((uint8_t)(OP_PUSH_LEXICAL_VAR_0 + k), IVORY_ADDR_FP, fp_off),
+                                                vme_test_hw_enc(OP_ADD, IVORY_ADDR_FP, 3U));
+            mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                                vme_test_hw_enc(OP_POP, IVORY_ADDR_FP, 3U),
+                                                vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        }
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_PUSH, IVORY_ADDR_FP, 4U),
+                                            vme_test_hw_enc(OP_PUSH_LEXICAL_VAR_7, IVORY_ADDR_SP, 0U));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_ADD, IVORY_ADDR_FP, 3U),
+                                            vme_test_hw_enc(OP_POP, IVORY_ADDR_FP, 3U));
+        /* 7. Coalesced OP_BLOCK_0..3_WRITE pairs (stub_block_write_pair):
+         *   (a) BAR0: IMM + IMM at 0x4640..0x4641
+         *   (b) BAR1: SP-pop + SP-pop at 0x4642..0x4643 (push 0x82, push 0x81 -> writes 0x81, 0x82)
+         *   (c) BAR2: SP-pop + SP-indexed (sp 255 -> sees cur_sp-1!) at 0x4644..0x4645
+         *   (d) BAR3: page boundary 0x46FF -> 0x4700 (bails cleanly, writes both!)
+         *   (e) BAR1: ephemeral_ref on 2nd word (FP+2, FP+6 -> updates PHT1 eph_ref bit 3!) */
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x40U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_0),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_BLOCK_0_WRITE, IVORY_ADDR_IMMEDIATE, 0x31U),
+                                            vme_test_hw_enc(OP_BLOCK_0_WRITE, IVORY_ADDR_IMMEDIATE, 0x32U));
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x42U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_1),
+                                            vme_test_hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0x82U));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0x81U),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_BLOCK_1_WRITE, IVORY_ADDR_SP, 0U),
+                                            vme_test_hw_enc(OP_BLOCK_1_WRITE, IVORY_ADDR_SP, 0U));
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x44U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_2),
+                                            vme_test_hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0x91U));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0x92U),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        /* SP has [..., 0x91, 0x92(TOS)]. op1 pops 0x92 -> SP now points to 0x91!
+         * op2 reads (sp 255) = new TOS = 0x91 (WITHOUT popping 0x91)! Then pop 0x91 cleanly! */
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_BLOCK_2_WRITE, IVORY_ADDR_SP, 0U),
+                                            vme_test_hw_enc(OP_BLOCK_2_WRITE, IVORY_ADDR_SP, 255U));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_SET_SP_TO_ADDRESS, IVORY_ADDR_SP, 255U),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0xFFU);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_3),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_BLOCK_3_WRITE, IVORY_ADDR_IMMEDIATE, 0x41U),
+                                            vme_test_hw_enc(OP_BLOCK_3_WRITE, IVORY_ADDR_IMMEDIATE, 0x42U));
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x46U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_1),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_BLOCK_1_WRITE, IVORY_ADDR_FP, 2U),
+                                            vme_test_hw_enc(OP_BLOCK_1_WRITE, IVORY_ADDR_FP, 6U)); /* ephemeral group 3! */
+        /* 8. OP_BLOCK_1_READ_TEST on mapped page 0x4630..0x4633:
+         *    OP1_OLDSPACEP (026 << 16) hits 0x4632 (Zone 7); then OP1_EPHEMERALP (011 << 16) hits 0x4633! */
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, (026U << 16));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_ALU_AND_ROTATE_CONTROL),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x30U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_1),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        uint32_t hit1_vma = UINT32_C(0xF8000000) + pc + 4U;
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_EVEN_PC, hit1_vma);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0U),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_BLOCK_1_READ_TEST, (uint16_t)(IVORY_MEM_RAW_READ << 6)),
+                                            vme_test_hw_imm10(OP_BRANCH, (uint16_t)(-1 & 0x3FF)));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_JUMP, vme_test_hw_imm10(OP_HALT, 0U), 0U);
+        assert((UINT32_C(0xF8000000) + pc) == hit1_vma);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_SET_SP_TO_ADDRESS, IVORY_ADDR_FP, 6U),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        /* Loop footer: dec FP+2; if != 0 branch back to 0x2500:EVEN! */
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_DECREMENT, IVORY_ADDR_FP, 2U),
+                                            vme_test_hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U));
+        int32_t back_d = 0 - (int32_t)((pc - 0x2500U) * 2U + 1U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_ZEROP, IVORY_ADDR_SP, 0U),
+                                            vme_test_hw_imm10(OP_BRANCH_FALSE, (uint16_t)(back_d & 0x3FF)));
+        /* 9. Post-loop (page 0x25 ALREADY JIT-compiled!):
+         *    (a) OP_P_DPB clearing top bits of 0x4601 (DTP_LIST 0x20000044 -> 0x00000044 = ephemeral Zone 0!)
+         *    (b) Coalesced OP_BLOCK_1_WRITE SMC hit into THIS compiled page (0x2500 + smc_off)! */
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0U),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage0 + 0x01U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_P_DPB, (3U << 5) | 28U), /* clear bits 31..28 */
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        /* Read replacement word from vpage1 + 0x10 (0x4710) via BAR2 -> write to smc_vma via coalesced BLOCK_1_WRITE! */
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, vpage1 + 0x10U);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_2),
+                                            vme_test_hw_imm10(OP_BLOCK_2_READ, (uint16_t)(IVORY_MEM_RAW_READ << 6)));
+        uint32_t smc_off = pc + 4U;
+        mem->ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, UINT32_C(0xF8000000) + smc_off);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_1),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_BLOCK_1_WRITE, IVORY_ADDR_SP, 0U),
+                                            vme_test_hw_enc(OP_BLOCK_1_WRITE, IVORY_ADDR_IMMEDIATE, 0x7EU));
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U),
+                                            vme_test_hw_enc(OP_NO_OP, 0U, 0U));
+        assert(pc == smc_off);
+        mem->ram[pc++] = vme_test_pack_pair(IVORY_CDR_NEXT,
+                                            vme_test_hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 99U), /* overwritten with 77! */
+                                            vme_test_hw_imm10(OP_HALT, 0U));
+        assert(pc < 0x25FFU);
+
+        /* Warm up with 4-step slices so page 0x25 compiles into JIT, then run to halt! */
+        if (tiers[ti] == 255U) {
+            for (uint32_t s = 0U; s < 50000U && !cpu->halted; s++) {
+                IvoryStatus st = ivory_cpu_step(cpu);
+                assert(st == IVORY_OK || st == IVORY_HALTED);
+            }
+            assert(cpu->halted);
+        } else {
+            for (uint32_t sl = 0U; sl < 60U && !cpu->halted; sl++) {
+                IvoryStatus st = ivory_cpu_run(cpu, 4U, 0U, false);
+                assert(st == IVORY_OK || st == IVORY_HALTED);
+            }
+            if (!cpu->halted) {
+                assert(ivory_cpu_run(cpu, 50000U, 0U, false) == IVORY_HALTED);
+            }
+            if (mem->dcache->accel_tier == (uint8_t)IVORY_ACCEL_JIT_X64 && mem->dcache->jit != NULL) {
+                assert(mem->dcache->jit->pages_compiled >= 1U);
+            }
+        }
+
+        /* Semantic sanity assertions (all 7 tiers must satisfy!) */
+        assert(ivory_cpu_tos(cpu).q.data_type == DTP_FIXNUM && ivory_cpu_tos(cpu).q.pointer == 77U);
+        assert(mem->ram[0x4600].q.cdr_code == IVORY_CDR_NORMAL &&
+               mem->ram[0x4600].q.pointer == UINT32_C(0x1234AB78));
+        assert(mem->ram[0x4601].q.data_type == DTP_LIST &&
+               mem->ram[0x4601].q.pointer == UINT32_C(0x00000044));
+        assert(mem->ram[0x4605].q.cdr_code == IVORY_CDR_NEXT && mem->ram[0x4605].q.pointer == 0x55U);
+        assert(mem->ram[0x4606].q.cdr_code == IVORY_CDR_NIL && mem->ram[0x4606].q.pointer == 0x66U);
+        assert(mem->ram[0x4640].q.pointer == 0x31U && mem->ram[0x4641].q.pointer == 0x32U);
+        assert(mem->ram[0x4642].q.pointer == 0x81U && mem->ram[0x4643].q.pointer == 0x82U);
+        assert(mem->ram[0x4644].q.pointer == 0x92U && mem->ram[0x4645].q.pointer == 0x91U);
+        assert(mem->ram[0x46FF].q.pointer == 0x41U && mem->ram[0x4700].q.pointer == 0x42U);
+        assert((mem->map_cache[(vpage0 >> 8) & (IVORY_EMU_MAP_CACHE_SIZE - 1U)].ephemeral_ref & 0x08U) != 0U);
+        assert((mem->ram[pht_pma + bkt0 + 1U].raw & 0x08U) != 0U);
+
+        uint32_t sp_v = (uint32_t)cpu->sp.q.pointer;
+        uint32_t fp_v = (uint32_t)cpu->fp.q.pointer;
+        uint32_t nstk = (sp_v >= fp_v) ? (sp_v - fp_v + 1U) : 0U;
+        assert(nstk <= 64U);
+        IvoryWord stk[64];
+        for (uint32_t k = 0U; k < nstk; k++) {
+            assert(ivory_cpu_read_stack(cpu, fp_v + k, &stk[k]) == IVORY_OK);
+        }
+
+        if (ti == 0U) {
+            ref_cpu = *cpu;
+            ref_stk_n = nstk;
+            memcpy(ref_stk, stk, nstk * sizeof(IvoryWord));
+            memcpy(ref_p46, &mem->ram[0x4600], sizeof(ref_p46));
+            memcpy(ref_p47, &mem->ram[0x4700], sizeof(ref_p47));
+            ref_pht1_46 = (uint32_t)mem->ram[pht_pma + bkt0 + 1U].raw;
+        } else {
+            assert(cpu->instr_count == ref_cpu.instr_count);
+            assert(cpu->cycle_count == ref_cpu.cycle_count);
+            assert(cpu->pc.raw == ref_cpu.pc.raw);
+            assert(cpu->sp.raw == ref_cpu.sp.raw);
+            assert(cpu->fp.raw == ref_cpu.fp.raw);
+            assert(cpu->lp.raw == ref_cpu.lp.raw);
+            assert(cpu->cr.raw == ref_cpu.cr.raw);
+            assert(cpu->alu_ctrl.raw == ref_cpu.alu_ctrl.raw);
+            assert(cpu->extension_reg == ref_cpu.extension_reg);
+            assert(cpu->memory_data.raw == ref_cpu.memory_data.raw);
+            for (uint32_t b = 0U; b < 4U; b++) {
+                assert(cpu->bar[b].raw == ref_cpu.bar[b].raw);
+            }
+            assert(nstk == ref_stk_n);
+            assert(memcmp(ref_stk, stk, nstk * sizeof(IvoryWord)) == 0);
+            assert(memcmp(ref_p46, &mem->ram[0x4600], sizeof(ref_p46)) == 0);
+            assert(memcmp(ref_p47, &mem->ram[0x4700], sizeof(ref_p47)) == 0);
+            assert((uint32_t)mem->ram[pht_pma + bkt0 + 1U].raw == ref_pht1_46);
+        }
+
+        ivory_mem_destroy(mem);
+        merlin_destroy(board);
+        free(cpu);
+        free(mem);
+        free(board);
+    }
+
+    printf("PASS: test_jit_wave2_fullcore_7tier_lockstep\n");
+}
+
 int main(void) {
     test_direct_window_and_shuffle_modes();
     test_polled_rw_lanes_shuffle_and_amod();
@@ -1757,6 +2197,7 @@ int main(void) {
     test_phase_b_fullcore_mem_array_asm_lockstep();
     test_option_a_fullcore_asm_lockstep();
     test_option_b_fullcore_superinsns_lockstep();
+    test_jit_wave2_fullcore_7tier_lockstep();
     printf("ALL VME BUS TESTS PASSED\n");
     return 0;
 }

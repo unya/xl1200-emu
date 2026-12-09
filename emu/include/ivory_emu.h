@@ -971,6 +971,8 @@ _Static_assert(sizeof(IvoryMapCacheEntry) == 24U,
 #define IVORY_DCACHE_PROM_SENTINEL UINT32_C(0x80000000)
 #define IVORY_DCACHE_TT_FLAG       UINT32_C(0x02000000) /* bit 25: PHT1.transport_trap == 1 */
 #define IVORY_DCACHE_EMPTY_PPN     UINT32_C(0xFFFFFFFF)
+#define IVORY_DCACHE_FW_EPH_PTR    UINT8_C(0x01)        /* TT_FLAG=1 & >=1 Zone-0 non-NULL ptr FW */
+#define IVORY_DCACHE_FW_ZONE_PTR   UINT8_C(0x02)        /* TT_FLAG=1 & >=1 Zone-0..30 non-NULL ptr FW */
 
 #define IVORY_ASM_L0_PAGES_COUNT   512U
 #define IVORY_ASM_L0_PAGES_MASK    (IVORY_ASM_L0_PAGES_COUNT - 1U)
@@ -1107,6 +1109,7 @@ _Static_assert(sizeof(IvoryIcMapEntry) == 16U,
 struct IvoryDcache {
     uint32_t         ppn_tags[IVORY_DCACHE_SETS][IVORY_DCACHE_WAYS]; /* 8 KiB 4-way tags */
     uint8_t          plru[IVORY_DCACHE_SETS];                        /* 512 B 3-bit tree-PLRU */
+    uint8_t          tt_fw_flags[IVORY_DCACHE_SETS][IVORY_DCACHE_WAYS]; /* 2 KiB selective TT flags */
     uint8_t          accel_tier;                                     /* Active IvoryAccelTier */
     uint8_t          decode_tier;                                    /* Host SIMD decode/PHT tier */
     uint8_t          _pad[2];
@@ -1156,15 +1159,19 @@ static inline void ivory_dcache_invalidate_ppn(IvoryDcache *dcache, uint32_t ppn
         ((t3 & ~IVORY_DCACHE_TT_FLAG) == ppn_key)) {
         if ((t0 & ~IVORY_DCACHE_TT_FLAG) == ppn_key) {
             tags[0] = IVORY_DCACHE_EMPTY_PPN;
+            dcache->tt_fw_flags[set][0] = 0U;
         }
         if ((t1 & ~IVORY_DCACHE_TT_FLAG) == ppn_key) {
             tags[1] = IVORY_DCACHE_EMPTY_PPN;
+            dcache->tt_fw_flags[set][1] = 0U;
         }
         if ((t2 & ~IVORY_DCACHE_TT_FLAG) == ppn_key) {
             tags[2] = IVORY_DCACHE_EMPTY_PPN;
+            dcache->tt_fw_flags[set][2] = 0U;
         }
         if ((t3 & ~IVORY_DCACHE_TT_FLAG) == ppn_key) {
             tags[3] = IVORY_DCACHE_EMPTY_PPN;
+            dcache->tt_fw_flags[set][3] = 0U;
         }
         dcache->inval_epoch++;
     }
@@ -1173,6 +1180,9 @@ static inline void ivory_dcache_invalidate_ppn(IvoryDcache *dcache, uint32_t ppn
 IvoryDcache      *ivory_dcache_init(void);
 void              ivory_dcache_destroy(IvoryDcache *dcache);
 void              ivory_dcache_flush(IvoryDcache *dcache);
+bool              ivory_dcache_invalidate_oldspace(IvoryDcache *dcache,
+                                                   bool zone_changed,
+                                                   bool eph_changed);
 void              ivory_decode_fuse_superinsns(IvoryDecodedPage *dp);
 void              ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
                                            const IvoryWord *raw_page,

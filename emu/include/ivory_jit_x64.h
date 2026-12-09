@@ -35,12 +35,20 @@ extern "C" {
  * 1. ARENA, L0 & EXIT CONSTANTS                                              *
  * ========================================================================== */
 
-#define IVORY_JIT_ARENA_SIZE     (UINT32_C(32) * 1024U * 1024U) /* 32 MiB contiguous VA */
-#define IVORY_JIT_STUB_BYTES     (UINT32_C(32) * 1024U)         /* 32 KiB shared stubs  */
-#define IVORY_JIT_PAGE_ALIGN     UINT32_C(4096)                 /* 4 KiB W^X flip unit  */
-#define IVORY_JIT_SCRATCH_CAP    UINT32_C(65536)                /* 64 KiB max/page      */
+#define IVORY_JIT_ARENA_SIZE     (UINT32_C(128) * 1024U * 1024U) /* 128 MiB contiguous VA */
+#define IVORY_JIT_STUB_BYTES     (UINT32_C(64) * 1024U)          /* 64 KiB shared stubs   */
+#define IVORY_JIT_PAGE_ALIGN     UINT32_C(4096)                  /* 4 KiB OS page unit    */
+#if defined(__linux__)
+#  define IVORY_JIT_CHUNK_ALIGN    (UINT32_C(2) * 1024U * 1024U) /* 2 MiB THP W^X slab    */
+#  define IVORY_JIT_CODE_START_OFF IVORY_JIT_CHUNK_ALIGN         /* Slab 0 = stubs (2 MiB)*/
+#else
+#  define IVORY_JIT_CHUNK_ALIGN    UINT32_C(65536)               /* 64 KiB W^X pack chunk */
+#  define IVORY_JIT_CODE_START_OFF IVORY_JIT_STUB_BYTES          /* Stubs at [0..64 KiB)  */
+#endif
+#define IVORY_JIT_CODE_ALIGN     UINT32_C(16)                    /* 16 B intra-chunk align*/
+#define IVORY_JIT_SCRATCH_CAP    UINT32_C(65536)                 /* 64 KiB max/page       */
 #define IVORY_JIT_MAX_RELOCS     UINT32_C(2048)
-#define IVORY_JIT_L0_COUNT       UINT32_C(512)
+#define IVORY_JIT_L0_COUNT       UINT32_C(2048)
 #define IVORY_JIT_L0_MASK        (IVORY_JIT_L0_COUNT - 1U)
 #define IVORY_JIT_COMPILE_THRESH UINT16_C(4)
 
@@ -72,11 +80,13 @@ extern "C" {
 
 typedef struct IvoryJitPage {
     uint8_t *code_base;          /* RX start in arena (NULL if uncompiled) */
-    uint32_t code_bytes;         /* 4 KiB-aligned span in arena            */
+    uint32_t code_bytes;         /* 16 B-aligned span in active chunk      */
     uint32_t ppn_tag;            /* Matching IvoryDecodedPage::ppn_tag     */
     uint16_t hit_count;          /* Demand-compile threshold counter       */
     uint8_t  compiled;           /* 1 if slot_entries[] hold live RX ptrs  */
     uint8_t  compile_failed;     /* 1 if page exceeded scratch/reloc cap   */
+    uint8_t  new_leader_pending; /* 1 if a genuinely new ext_leader bit set*/
+    uint8_t  _pad[3];
     uint64_t code_epoch;         /* Snapshot of code_map_epoch^inval_epoch */
     uint64_t ext_leaders[8];     /* 512-bit dynamic external leader mask   */
     void    *slot_entries[512];  /* RX entry pointer for every slot 0..511 */
@@ -104,7 +114,7 @@ _Static_assert(offsetof(IvoryJitL0Entry, slot_entries) == JIT_L0_OFF_SLOTS, "jit
 
 typedef struct IvoryJitLoopCtx {
     IvoryAsmLoopCtx        asm_ctx;          /* offset   0..111: shared with ASM & slow_trampoline */
-    const IvoryJitL0Entry *jit_l0;           /* offset 112: 512-entry JIT L0 table                 */
+    const IvoryJitL0Entry *jit_l0;           /* offset 112: 2048-entry JIT L0 table                */
     void * const          *cur_slot_entries; /* offset 120: current page's slot_entries[512]       */
     uint32_t               jit_l0_gen;       /* offset 128: current JIT L0 generation              */
     uint32_t               low_budget_slot;  /* offset 132: slot_idx for ASM_EXIT_LOW_BUDGET       */
@@ -127,8 +137,8 @@ typedef IvoryStatus (*IvoryJitEnterFn)(IvoryJitLoopCtx *jctx, const void *entry_
 typedef int (*IvoryJitSlowTrampFn)(IvoryAsmLoopCtx *ctx, uint32_t slot_idx);
 
 /*
- * Shared 32 KiB RX stub table (resident at arena_base[0..32767], reachable via
- * 5-byte rel32 call/jmp from every compiled page in the 32 MiB arena).
+ * Shared 64 KiB RX stub table (resident at arena_base[0..65535], reachable via
+ * 5-byte rel32 call/jmp from every compiled page in the 128 MiB arena).
  *
  * Control-transfer stubs (tail-JMP, NOT CALL):
  *   - slow_bail:
@@ -137,7 +147,7 @@ typedef int (*IvoryJitSlowTrampFn)(IvoryAsmLoopCtx *ctx, uint32_t slot_idx);
  *       Resumes into cur_slot_entries[next_slot] on ASM_TRAMP_CONTINUE.
  *   - cross_page:
  *       IN: %eax = target_vma, %ecx = target_phase (0|1), %r15 ALREADY decremented!
- *       If %r15 == 0 -> exit_budget_pc; else intra-page or jit_l0[vpn&511] chain;
+ *       If %r15 == 0 -> exit_budget_pc; else intra-page or jit_l0[vpn&2047] chain;
  *       on miss -> ASM_EXIT_BRANCH_OUT with cpu->pc = target.
  *   - cross_page_chk_irq:
  *       IN: %eax = target_vma, %ecx = target_phase (0|1), %r15 ALREADY decremented!
@@ -193,12 +203,15 @@ typedef int (*IvoryJitSlowTrampFn)(IvoryAsmLoopCtx *ctx, uint32_t slot_idx);
  *             BAR & memory_data!
  *        PRESERVES: %r8. CLOBBERS: %rax, %rcx, %rdx, %rsi, %rdi, %r9, %r10, %r11.
  *
- *   6. stub_block_read_test (CALL):
- *        IN : %edi = bar_idx (0..3), %esi = imm10 (cycle/opts), %r8d = bail_info
- *        OUT: updates memory_data; leaves SP/TOS/NOS untouched!
- *             %eax = 0 (not taken: BAR incremented if !no_inc)
- *          OR %eax = 1 (taken: BAR NOT incremented, %edx = target_vma, %ecx = target_phase 0|1).
- *        PRESERVES: %r8. CLOBBERS: %rax, %rcx, %rdx, %rsi, %rdi, %r9, %r10, %r11.
+ *   6. stub_block_read_test (CALL — returns on not-taken, tail-chains on taken!):
+ *        IN : %edi = bar_idx (0..3), %esi = imm10 (cycle/opts),
+ *             %r8d = (k << 16) | slot_idx (where L = k + 1 is total block length!)
+ *        OUT (not taken): updates memory_data, bumps BAR if !no_inc, returns via RET
+ *             with SP/TOS/NOS untouched (caller falls straight into nt_slot!).
+ *        OUT (taken): discards return address, updates memory_data (BAR unchanged),
+ *             decrements %r15 by (k+1), checks budget & CR.trap_mode/IRQ, and chains
+ *             directly to intra-page cur_slot_entries[target_slot] or cross_page L0!
+ *        PRESERVES: %r8 (on not-taken). CLOBBERS: %rax, %rcx, %rdx, %rsi, %rdi, %r9, %r10, %r11.
  *
  *   7. stub_car (CALL):
  *        IN : %r10 = arg_word, %r11d = is_sp_pop (0|1), %r8d = bail_info
@@ -299,6 +312,68 @@ typedef int (*IvoryJitSlowTrampFn)(IvoryAsmLoopCtx *ctx, uint32_t slot_idx);
  *        OUT: handles IMM or SP-pop count 0..16, EFFECT/VALUE/MULTIPLE + 1-hop DISP_RETURN,
  *             decrements %r15 by (k+1), chains to cross_page_chk_irq.
  *             On bailout: jumps to slow_bail with %r8d intact!
+ *
+ *  23. stub_block_write_pair (CALL):
+ *        IN : %edi = bar_idx (0..3), %esi = bar_inc (0..2, normally 2),
+ *             %r9 = val1, %r10 = val2, %r11d = total_pops (0..2),
+ *             %r8d = (k1 << 16) | slot1 (bailout for FIRST write!)
+ *        OUT: writes val1 to BAR[edi] & val2 to BAR[edi]+1 sharing 1 lookup,
+ *             1 dcache check & 1 dirty-bitmap mark (bails if (bar&0xFF)==255 or
+ *             either word fails ephemeral_ref/shadow/bounds), adds %esi to BAR,
+ *             pops total_pops & reloads TOS if total_pops!=0 (memory_data unchanged).
+ *        PRESERVES: %r8. CLOBBERS: %rax, %rcx, %rdx, %rsi, %rdi, %r9, %r10, %r11.
+ *
+ *  24. stub_p_dpb (CALL, OP_P_DPB 0372):
+ *        IN : %esi = imm10 (pos=<4:0>, size-1=<9:5>), %r8d = bail_info
+ *             (reads ptr from TOS %r12, new_byte from stack_cache[(sp-1)&127]).
+ *        OUT: RAW_READ + bitfield deposit (preserving tag) + RAW write (ephemeral_ref
+ *             on modified word + dcache + dirty), memory_data=old_word, sp-=2, reload TOS.
+ *        PRESERVES: %r8. CLOBBERS: %rax, %rcx, %rdx, %rsi, %rdi, %r9, %r10, %r11.
+ *
+ *  25. stub_memory_read_address (CALL, OP_MEMORY_READ_ADDRESS 0117):
+ *        IN : %esi = imm10 (cycle=<9:6>, fixnum_only=<5>, set_cdr_next=<4>), %r8d = bail_info
+ *             (reads addr from TOS %r12).
+ *        OUT: checks SC bounds, reads via Table-13 fast path (incl. cycles 1/3/5),
+ *             checks fixnum_only, commits memory_data=word, writes addr with
+ *             cdr=(set_cdr_next ? 0 : word.cdr) to TOS!
+ *        PRESERVES: %r8. CLOBBERS: %rax, %rcx, %rdx, %rsi, %rdi, %r9, %r10, %r11.
+ *
+ *  26. stub_memory_write (CALL, OP_MEMORY_WRITE 0234 & OP_P_STORE_CONTENTS 0235):
+ *        IN : %r9 = addr_word, %r10 = val_word, %r11d = is_sp_pop (0|1),
+ *             %edi = preserve_cdr (0=OP_MEMORY_WRITE, 1=OP_P_STORE_CONTENTS),
+ *             %r8d = bail_info
+ *        OUT: checks pop bounds, writes via RAW (or RAW_READ+CDR-merge+RAW for
+ *             OP_P_STORE_CONTENTS, updating memory_data=cur), pops (1+is_sp_pop), reloads TOS.
+ *        PRESERVES: %r8. CLOBBERS: %rax, %rcx, %rdx, %rsi, %rdi, %r9, %r10, %r11.
+ *
+ *  27. stub_block_read_alu (CALL, OP_BLOCK_0..3_READ_ALU 0160..0163):
+ *        IN : %edi = bar_idx (0..3), %eax = ea_vma (resolved stack address), %r8d = bail_info
+ *        OUT: checks ea in SC, op2 FIXNUM, reads op1 via DATA_READ(BAR[edi]), checks op1 FIXNUM,
+ *             evaluates ALU (Boolean/Byte/Adder with enable_load_cin==0) & optional cond,
+ *             commits memory_data=op1, writes result preserving op2.cdr to stack[ea] (and
+ *             %r12 if ea==sp), updates extension_reg if Byte set_latch, increments BAR!
+ *        PRESERVES: %r8. CLOBBERS: %rax, %rcx, %rdx, %rsi, %rdi, %r9, %r10, %r11.
+ *
+ *  28. stub_block_read_shift (CALL, OP_BLOCK_0..3_READ_SHIFT 0124..0127):
+ *        IN : %edi = bar_idx (0..3), %esi = imm10 (0..0x3FF), %r8d = bail_info
+ *        OUT: reads BAR[edi] via Table-13 fast path, checks fixnum_only & push bounds,
+ *             commits memory_data, bumps BAR if !no_inc, rotates/latches via alu_ctrl &
+ *             extension_reg, applies set_cdr_next, pushes result to TOS!
+ *        PRESERVES: %r8. CLOBBERS: %rax, %rcx, %rdx, %rsi, %rdi, %r9, %r10, %r11.
+ *
+ *  29. stub_push_lexical_var (CALL, OP_PUSH_LEXICAL_VAR_0..7 0020..0027):
+ *        IN : %edi = slot (0..7), %r10 = env_word, %r11d = is_sp_pop (0|1), %r8d = bail_info
+ *        OUT: checks push bounds if !is_sp_pop, checks env_word DTP_LIST|DTP_LOCATIVE,
+ *             reads [env.ptr + slot] via DATA_READ, updates memory_data, commits
+ *             value (CDR=0) to TOS (replaces TOS if is_sp_pop else pushes)!
+ *        PRESERVES: %r8. CLOBBERS: %rax, %rcx, %rdx, %rsi, %rdi, %r9, %r10, %r11.
+ *
+ *  30. stub_stack_blt_address (CALL, OP_STACK_BLT_ADDRESS 0352 — block terminator!):
+ *        IN : %eax = from_vma (resolved pre-pop), %r8d = bail_info (to_w in TOS %r12)
+ *        OUT: validates to_w DTP_LOCATIVE, from_vma <= cur_sp-1, 1 <= count <= 64,
+ *             both [from..cur_sp-1] and [to..to+count-1] strictly inside 128-word SC,
+ *             copies with overlap-safe direction, sets %r13d = to+count-1 & reloads %r12!
+ *        PRESERVES: %r8. CLOBBERS: %rax, %rcx, %rdx, %rsi, %rdi, %r9, %r10, %r11.
  */
 typedef struct IvoryJitStubs {
     IvoryJitEnterFn enter;
@@ -313,11 +388,19 @@ typedef struct IvoryJitStubs {
     uint8_t *stub_write_ram;
     uint8_t *stub_aref_1;
     uint8_t *stub_block_write;
+    uint8_t *stub_block_write_pair;
     uint8_t *stub_block_read;
     uint8_t *stub_block_read_test;
+    uint8_t *stub_block_read_alu;
+    uint8_t *stub_block_read_shift;
     uint8_t *stub_car;
     uint8_t *stub_cdr;
     uint8_t *stub_memory_read;
+    uint8_t *stub_memory_read_address;
+    uint8_t *stub_memory_write;
+    uint8_t *stub_p_dpb;
+    uint8_t *stub_push_lexical_var;
+    uint8_t *stub_stack_blt_address;
     uint8_t *stub_fast_aref_1;
     uint8_t *stub_fw_call_indirect;
     uint8_t *stub_start_call;
@@ -341,16 +424,21 @@ typedef struct IvoryJitReloc {
 typedef struct IvoryJitState IvoryJitState;
 
 struct IvoryJitState {
-    uint8_t        *arena_base;       /* 16 MiB W^X reserved VA base        */
-    uint32_t        arena_cap;        /* IVORY_JIT_ARENA_SIZE               */
-    uint32_t        arena_used;       /* Next free 4 KiB offset in arena    */
-    uint32_t        arena_committed;  /* High-water committed byte offset   */
-    uint32_t        jit_l0_gen;       /* Current valid generation in jit_l0 */
-    uint64_t        jit_l0_inval_ep;  /* Last dcache->inval_epoch synced    */
-    uint64_t        jit_l0_cmap_ep;   /* Last mem->code_map_epoch synced    */
-    uint32_t        pages_compiled;   /* Diagnostic counter                 */
-    uint32_t        arena_resets;     /* Diagnostic counter                 */
-    uintptr_t       tramp_bound;      /* Bound ivory_cpu_slow_trampoline    */
+    uint8_t        *arena_raw_base;   /* Unaligned OS reservation base       */
+    size_t          arena_raw_size;   /* OS reservation byte span            */
+    uint8_t        *arena_base;       /* 2 MiB-aligned 128 MiB W^X VA base   */
+    uint32_t        arena_cap;        /* IVORY_JIT_ARENA_SIZE                */
+    uint32_t        arena_used;       /* Next free slab offset               */
+    uint32_t        arena_committed;  /* High-water committed byte offset    */
+    uint32_t        chunk_base_off;   /* Active W^X slab start               */
+    uint32_t        chunk_end_off;    /* Active W^X slab end                 */
+    uint32_t        chunk_cursor;     /* Next 16 B-aligned offset in slab    */
+    uint32_t        jit_l0_gen;       /* Current valid generation in jit_l0  */
+    uint64_t        jit_l0_inval_ep;  /* Last dcache->inval_epoch synced     */
+    uint64_t        jit_l0_cmap_ep;   /* Last mem->code_map_epoch synced     */
+    uint32_t        pages_compiled;   /* Diagnostic counter                  */
+    uint32_t        arena_resets;     /* Diagnostic counter                  */
+    uintptr_t       tramp_bound;      /* Bound ivory_cpu_slow_trampoline     */
     IvoryJitStubs   stubs;
     IvoryJitL0Entry jit_l0[IVORY_JIT_L0_COUNT];
     IvoryJitPage    pages[IVORY_DCACHE_SETS][IVORY_DCACHE_WAYS];
@@ -724,6 +812,9 @@ static inline void jit_sar_ri64(IvoryJitBuf *b, JitReg r, uint8_t c) { jit_shift
 static inline void jit_shl_ri32(IvoryJitBuf *b, JitReg r, uint8_t c) { jit_shift_ri(b, false, 4U, r, c); }
 static inline void jit_shr_ri32(IvoryJitBuf *b, JitReg r, uint8_t c) { jit_shift_ri(b, false, 5U, r, c); }
 static inline void jit_sar_ri32(IvoryJitBuf *b, JitReg r, uint8_t c) { jit_shift_ri(b, false, 7U, r, c); }
+static inline void jit_rol_r32_cl(IvoryJitBuf *b, JitReg r) {
+    jb_rex(b, false, 0U, 0U, r); jb_u8(b, 0xD3U); jb_modrm_rr(b, 0U, r);
+}
 
 static inline void jit_bt_rr64(IvoryJitBuf *b, JitReg val, JitReg bit) {
     jb_rex(b, true, bit, 0U, val); jb_u8(b, 0x0FU); jb_u8(b, 0xA3U); jb_modrm_rr(b, bit, val);

@@ -594,13 +594,11 @@ IvoryStatus ivory_cpu_write_internal_reg(IvoryCpu *cpu, uint16_t reg_no, IvoryWo
         uint32_t nv = (uint32_t)val.q.pointer;
         if (nv != cpu->ephemeral_oldspace) {
             cpu->ephemeral_oldspace = nv;
-            if (cpu->mem) {
-                ivory_dcache_flush(cpu->mem->dcache);
-                if (cpu->mem->dcache) {
-                    cpu->mem->dcache->cached_zone_oldspace = cpu->zone_oldspace;
-                    cpu->mem->dcache->cached_ephemeral_oldspace = cpu->ephemeral_oldspace;
-                }
-                cpu->mem->code_map_epoch++;
+            if (cpu->mem && cpu->mem->dcache) {
+                IvoryDcache *dc = cpu->mem->dcache;
+                (void)ivory_dcache_invalidate_oldspace(dc, false, true);
+                dc->cached_zone_oldspace = cpu->zone_oldspace;
+                dc->cached_ephemeral_oldspace = cpu->ephemeral_oldspace;
             }
         }
         break;
@@ -609,13 +607,11 @@ IvoryStatus ivory_cpu_write_internal_reg(IvoryCpu *cpu, uint16_t reg_no, IvoryWo
         uint32_t nv = (uint32_t)val.q.pointer;
         if (nv != cpu->zone_oldspace) {
             cpu->zone_oldspace = nv;
-            if (cpu->mem) {
-                ivory_dcache_flush(cpu->mem->dcache);
-                if (cpu->mem->dcache) {
-                    cpu->mem->dcache->cached_zone_oldspace = cpu->zone_oldspace;
-                    cpu->mem->dcache->cached_ephemeral_oldspace = cpu->ephemeral_oldspace;
-                }
-                cpu->mem->code_map_epoch++;
+            if (cpu->mem && cpu->mem->dcache) {
+                IvoryDcache *dc = cpu->mem->dcache;
+                (void)ivory_dcache_invalidate_oldspace(dc, true, false);
+                dc->cached_zone_oldspace = cpu->zone_oldspace;
+                dc->cached_ephemeral_oldspace = cpu->ephemeral_oldspace;
             }
         }
         break;
@@ -1531,18 +1527,21 @@ _Static_assert(IVORY_INSTRS_PER_US == 4U,
                "Threaded timer batching shift assumes IVORY_INSTRS_PER_US == 4");
 
 static inline void dcache_ensure_ready(const IvoryCpu *cpu, IvoryMem *mem, IvoryDcache *dcache) {
-    if (IVORY_UNLIKELY(dcache->core_cookie != (uintptr_t)&ivory_dcache_flush ||
-                       dcache->cached_zone_oldspace != cpu->zone_oldspace ||
-                       dcache->cached_ephemeral_oldspace != cpu->ephemeral_oldspace)) {
-        if (dcache->core_cookie != (uintptr_t)&ivory_dcache_flush) {
-            if (dcache->jit != NULL) {
-                ivory_jit_destroy(dcache->jit);
-                dcache->jit = NULL;
-            }
-            memset(dcache->ic_map_cache, 0, sizeof(dcache->ic_map_cache));
-            memset(dcache->ic_map_plru, 0, sizeof(dcache->ic_map_plru));
+    if (IVORY_UNLIKELY(dcache->core_cookie != (uintptr_t)&ivory_dcache_flush)) {
+        if (dcache->jit != NULL) {
+            ivory_jit_destroy(dcache->jit);
+            dcache->jit = NULL;
         }
+        memset(dcache->ic_map_cache, 0, sizeof(dcache->ic_map_cache));
+        memset(dcache->ic_map_plru, 0, sizeof(dcache->ic_map_plru));
         ivory_dcache_flush(dcache);
+        dcache->cached_zone_oldspace = cpu->zone_oldspace;
+        dcache->cached_ephemeral_oldspace = cpu->ephemeral_oldspace;
+    } else if (IVORY_UNLIKELY(dcache->cached_zone_oldspace != cpu->zone_oldspace ||
+                              dcache->cached_ephemeral_oldspace != cpu->ephemeral_oldspace)) {
+        bool zone_ch = (dcache->cached_zone_oldspace != cpu->zone_oldspace);
+        bool eph_ch  = (dcache->cached_ephemeral_oldspace != cpu->ephemeral_oldspace);
+        (void)ivory_dcache_invalidate_oldspace(dcache, zone_ch, eph_ch);
         dcache->cached_zone_oldspace = cpu->zone_oldspace;
         dcache->cached_ephemeral_oldspace = cpu->ephemeral_oldspace;
     }

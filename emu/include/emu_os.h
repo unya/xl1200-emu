@@ -686,6 +686,18 @@ static inline bool emu_os_jit_protect_rw(void *page, size_t bytes) {
 #endif
 }
 
+static inline void emu_os_jit_advise_hugepage(void *base, size_t bytes) {
+    if (!base || bytes == 0U) {
+        return;
+    }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    (void)madvise(base, bytes, MADV_HUGEPAGE);
+#else
+    (void)base;
+    (void)bytes;
+#endif
+}
+
 static inline void emu_os_jit_release(void *base, size_t bytes) {
     if (!base || bytes == 0U) {
         return;

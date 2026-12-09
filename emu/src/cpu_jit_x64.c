@@ -112,9 +112,38 @@ static inline uint32_t jit_jcc_rel8_ph(IvoryJitBuf *b, JitCC cc) {
     return p;
 }
 
+/* 2-byte push imm8 (sign-extended to 64-bit) for compact 4-byte cold-tail stubs */
+static inline void jit_push_i8(IvoryJitBuf *b, int8_t imm) {
+    jb_u8(b, 0x6AU);
+    jb_u8(b, (uint8_t)imm);
+}
+
+/* 2-byte AL immediate ops (AND AL, imm8 / CMP AL, imm8) for compact DTP checks */
+static inline void jit_and_al_i8(IvoryJitBuf *b, uint8_t imm) {
+    jb_u8(b, 0x24U);
+    jb_u8(b, imm);
+}
+
+static inline void jit_cmp_al_i8(IvoryJitBuf *b, uint8_t imm) {
+    jb_u8(b, 0x3CU);
+    jb_u8(b, imm);
+}
+
+/* 4-byte TEST byte ptr [base + disp8], imm8 (vs 7-byte test_mi32) */
+static inline void jit_test_mi8(IvoryJitBuf *b, JitReg base, int32_t disp, uint8_t imm) {
+    jb_rex(b, false, 0U, 0U, base);
+    jb_u8(b, 0xF6U);
+    jb_modrm_disp(b, 0U, base, disp);
+    jb_u8(b, imm);
+}
+
 static inline void jit_patch_rel8(IvoryJitBuf *b, uint32_t patch_pos, uint32_t target_pos) {
     if (patch_pos < b->cap) {
         int32_t rel = (int32_t)target_pos - (int32_t)(patch_pos + 1U);
+        if (rel < -128 || rel > 127) {
+            b->oom = true;
+            return;
+        }
         b->buf[patch_pos] = (uint8_t)(int8_t)rel;
     }
 }
@@ -160,7 +189,8 @@ typedef struct JitPageCtx {
     int32_t  slot_offs[512];
     uint8_t  is_leader[512];
 
-    /* Page-local 5-byte trampoline island at offset 0 (constant 29 relocs/page) */
+    /* Page-local 5-byte trampoline islands (7 core islands always emitted;
+     * 30 stub islands lazily allocated only if a page nears IVORY_JIT_MAX_RELOCS) */
     uint32_t isl_slow_bail;
     uint32_t isl_cross_page;
     uint32_t isl_cross_page_chk_irq;
@@ -172,11 +202,19 @@ typedef struct JitPageCtx {
     uint32_t isl_stub_write_ram;
     uint32_t isl_stub_aref_1;
     uint32_t isl_stub_block_write;
+    uint32_t isl_stub_block_write_pair;
     uint32_t isl_stub_block_read;
     uint32_t isl_stub_block_read_test;
+    uint32_t isl_stub_block_read_alu;
+    uint32_t isl_stub_block_read_shift;
     uint32_t isl_stub_car;
     uint32_t isl_stub_cdr;
     uint32_t isl_stub_memory_read;
+    uint32_t isl_stub_memory_read_address;
+    uint32_t isl_stub_memory_write;
+    uint32_t isl_stub_p_dpb;
+    uint32_t isl_stub_push_lexical_var;
+    uint32_t isl_stub_stack_blt_address;
     uint32_t isl_stub_fast_aref_1;
     uint32_t isl_stub_fw_call_indirect;
     uint32_t isl_stub_start_call;
@@ -215,24 +253,28 @@ static inline uint32_t jit_emit_island_jmp(JitPageCtx *pc, uint8_t *target) {
 }
 
 static inline void jit_emit_call_stub(JitPageCtx *pc, uint8_t *target, uint32_t island_off) {
-    if (pc->num_relocs + 32U < IVORY_JIT_MAX_RELOCS) {
+    if (pc->num_relocs + 8U < IVORY_JIT_MAX_RELOCS) {
         uint32_t p = jit_call_rel32_ph(&pc->jb);
         pc->relocs[pc->num_relocs].patch_off = p;
         pc->relocs[pc->num_relocs].target_addr = target;
         pc->num_relocs++;
-    } else {
+    } else if (island_off != UINT32_MAX) {
         jit_call_to(&pc->jb, island_off);
+    } else {
+        pc->overflowed = true;
     }
 }
 
 static inline void jit_emit_jmp_stub(JitPageCtx *pc, uint8_t *target, uint32_t island_off) {
-    if (pc->num_relocs + 32U < IVORY_JIT_MAX_RELOCS) {
+    if (pc->num_relocs + 8U < IVORY_JIT_MAX_RELOCS) {
         uint32_t p = jit_jmp_rel32_ph(&pc->jb);
         pc->relocs[pc->num_relocs].patch_off = p;
         pc->relocs[pc->num_relocs].target_addr = target;
         pc->num_relocs++;
-    } else {
+    } else if (island_off != UINT32_MAX) {
         jit_jmp_to(&pc->jb, island_off);
+    } else {
+        pc->overflowed = true;
     }
 }
 
@@ -401,6 +443,10 @@ static inline bool jit_can_compile_slot(const IvoryDecodedSlot *s, uint16_t hid)
     case OP_PUSH:
     case OP_PUSH_ADDRESS_SP_RELATIVE:
     case OP_PUSH_INSTANCE_VARIABLE:
+    case OP_PUSH_LEXICAL_VAR_0: case OP_PUSH_LEXICAL_VAR_1:
+    case OP_PUSH_LEXICAL_VAR_2: case OP_PUSH_LEXICAL_VAR_3:
+    case OP_PUSH_LEXICAL_VAR_4: case OP_PUSH_LEXICAL_VAR_5:
+    case OP_PUSH_LEXICAL_VAR_6: case OP_PUSH_LEXICAL_VAR_7:
     case OP_TAKE_VALUES:
     case OP_NO_OP:
         return true;
@@ -411,6 +457,7 @@ static inline bool jit_can_compile_slot(const IvoryDecodedSlot *s, uint16_t hid)
     case OP_PUSH_ADDRESS:
     case OP_SET_SP_TO_ADDRESS:
     case OP_SET_SP_TO_ADDRESS_SAVE_TOS:
+    case OP_STACK_BLT_ADDRESS:
     case OP_INCREMENT:
     case OP_DECREMENT:
     case OP_POINTER_INCREMENT:
@@ -418,6 +465,8 @@ static inline bool jit_can_compile_slot(const IvoryDecodedSlot *s, uint16_t hid)
     case OP_SET_TO_CDR:
     case OP_SET_TO_CDR_PUSH_CAR:
     case OP_FAST_AREF_1:
+    case OP_BLOCK_0_READ_ALU: case OP_BLOCK_1_READ_ALU:
+    case OP_BLOCK_2_READ_ALU: case OP_BLOCK_3_READ_ALU:
         return is_ea_valid;
 
     /* Control Flow & Calls */
@@ -469,6 +518,7 @@ static inline bool jit_can_compile_slot(const IvoryDecodedSlot *s, uint16_t hid)
     case OP_CHAR_LDB:
     case OP_P_LDB:
     case OP_DPB:
+    case OP_P_DPB:
     case OP_LOGAND:
     case OP_LOGXOR:
     case OP_LOGIOR:
@@ -483,7 +533,9 @@ static inline bool jit_can_compile_slot(const IvoryDecodedSlot *s, uint16_t hid)
     case OP_RPLACD:
     case OP_RGETF:
     case OP_MEMORY_READ:
+    case OP_MEMORY_READ_ADDRESS:
     case OP_MEMORY_WRITE:
+    case OP_P_STORE_CONTENTS:
     case OP_STORE_CONDITIONAL:
     case OP_AREF_1:
     case OP_ASET_1:
@@ -491,6 +543,8 @@ static inline bool jit_can_compile_slot(const IvoryDecodedSlot *s, uint16_t hid)
     case OP_BLOCK_2_WRITE: case OP_BLOCK_3_WRITE:
     case OP_BLOCK_0_READ:  case OP_BLOCK_1_READ:
     case OP_BLOCK_2_READ:  case OP_BLOCK_3_READ:
+    case OP_BLOCK_0_READ_SHIFT: case OP_BLOCK_1_READ_SHIFT:
+    case OP_BLOCK_2_READ_SHIFT: case OP_BLOCK_3_READ_SHIFT:
     case OP_BLOCK_0_READ_TEST: case OP_BLOCK_1_READ_TEST:
     case OP_BLOCK_2_READ_TEST: case OP_BLOCK_3_READ_TEST:
         return true;
@@ -529,6 +583,7 @@ static inline bool jit_is_terminator(uint16_t hid) {
     case OP_TAKE_VALUES:
     case OP_SET_SP_TO_ADDRESS:
     case OP_SET_SP_TO_ADDRESS_SAVE_TOS:
+    case OP_STACK_BLT_ADDRESS:
         return true;
     default:
         return false;
@@ -573,7 +628,8 @@ static inline void jit_enqueue_leader(JitPageCtx *pc, uint16_t *queue,
     }
 }
 
-static void jit_find_leaders(JitPageCtx *pc, const uint64_t ext_leaders[8], bool seed_entries) {
+static void jit_find_leaders(JitPageCtx *pc, const uint64_t ext_leaders[8],
+                             bool seed_entries, uint32_t page_base_vma) {
     uint16_t queue[512];
     uint32_t q_head = 0U;
     uint32_t q_tail = 0U;
@@ -654,17 +710,19 @@ static void jit_find_leaders(JitPageCtx *pc, const uint64_t ext_leaders[8], bool
             if (hid == OP_ENTRY_REST_ACCEPTED || hid == OP_ENTRY_REST_NOT_ACCEPTED) {
                 uint32_t min_b = cur->imm & 0xFFU;
                 uint32_t max_b = (uint32_t)cur->aux;
+                uint32_t even_s = (uint32_t)s & ~UINT32_C(1);
                 if (max_b >= min_b) {
-                    uint32_t span = max_b - min_b;
+                    uint32_t span = (max_b - min_b) + ((hid == OP_ENTRY_REST_ACCEPTED) ? 1U : 0U);
                     for (uint32_t d = 0U; d <= span; d++) {
-                        jit_enqueue_leader(pc, queue, &q_tail, (int32_t)(s + 2U * (1U + d)));
+                        jit_enqueue_leader(pc, queue, &q_tail, (int32_t)(even_s + 2U * (1U + d)));
                     }
                 }
                 break;
             }
             if (hid == OP_FINISH_CALL_N || hid == OP_START_CALL || hid == OP_TAKE_VALUES ||
                 (hid >= OP_BLOCK_0_READ_TEST && hid <= OP_BLOCK_3_READ_TEST) ||
-                hid == OP_SET_SP_TO_ADDRESS || hid == OP_SET_SP_TO_ADDRESS_SAVE_TOS) {
+                hid == OP_SET_SP_TO_ADDRESS || hid == OP_SET_SP_TO_ADDRESS_SAVE_TOS ||
+                hid == OP_STACK_BLT_ADDRESS) {
                 if (cur->stride != 0) {
                     jit_enqueue_leader(pc, queue, &q_tail, next_s);
                 }
@@ -675,7 +733,8 @@ static void jit_find_leaders(JitPageCtx *pc, const uint64_t ext_leaders[8], bool
             }
             if (hid == HANDLER_FW_PUSH_CONST) {
                 uint32_t dtp = (uint32_t)cur->aux & 0x3FU;
-                if (dtp == DTP_EVEN_PC || dtp == DTP_ODD_PC) {
+                if ((dtp == DTP_EVEN_PC || dtp == DTP_ODD_PC) &&
+                    (cur->imm & ~UINT32_C(0xFF)) == page_base_vma) {
                     int32_t tgt = (int32_t)(((cur->imm & 0xFFU) << 1) | ((dtp == DTP_ODD_PC) ? 1U : 0U));
                     jit_enqueue_leader(pc, queue, &q_tail, tgt);
                 }
@@ -685,6 +744,15 @@ static void jit_find_leaders(JitPageCtx *pc, const uint64_t ext_leaders[8], bool
                 break;
             }
             if (pc->is_leader[next_s]) {
+                /* If next_s is a same-BAR OP_BLOCK_N_WRITE leader (e.g. from a mid-pair
+                 * page-boundary bailout), ensure its successor is a leader so jit_build_block
+                 * can still pair (s, next_s) without bouncing to Cold Tail 1! */
+                if (hid >= OP_BLOCK_0_WRITE && hid <= OP_BLOCK_3_WRITE &&
+                    jit_unmask_hid(&pc->slots[next_s]) == hid &&
+                    pc->slots[next_s].stride != 0) {
+                    jit_enqueue_leader(pc, queue, &q_tail,
+                                       next_s + (int32_t)pc->slots[next_s].stride);
+                }
                 break;
             }
             bool cycle = false;
@@ -873,6 +941,10 @@ static int32_t blk_analyze_op(JitBlock *blk, const IvoryDecodedSlot *s, uint16_t
     case OP_TAG:
     case OP_CAR:
     case OP_CDR:
+    case OP_PUSH_LEXICAL_VAR_0: case OP_PUSH_LEXICAL_VAR_1:
+    case OP_PUSH_LEXICAL_VAR_2: case OP_PUSH_LEXICAL_VAR_3:
+    case OP_PUSH_LEXICAL_VAR_4: case OP_PUSH_LEXICAL_VAR_5:
+    case OP_PUSH_LEXICAL_VAR_6: case OP_PUSH_LEXICAL_VAR_7:
         blk_touch_val_op(blk, cur_d, s->imm, &sp_pop);
         if (sp_pop) {
             blk_touch_sp(blk, cur_d);
@@ -915,6 +987,7 @@ static int32_t blk_analyze_op(JitBlock *blk, const IvoryDecodedSlot *s, uint16_t
         return 0;
 
     case OP_SET_SP_TO_ADDRESS_SAVE_TOS:
+    case OP_STACK_BLT_ADDRESS:
         blk_touch_ea(blk, cur_d, s->imm, 0);
         blk_touch_sp(blk, cur_d);
         return 0;
@@ -924,6 +997,8 @@ static int32_t blk_analyze_op(JitBlock *blk, const IvoryDecodedSlot *s, uint16_t
     case OP_POINTER_INCREMENT:
     case OP_SET_TO_CAR:
     case OP_SET_TO_CDR:
+    case OP_BLOCK_0_READ_ALU: case OP_BLOCK_1_READ_ALU:
+    case OP_BLOCK_2_READ_ALU: case OP_BLOCK_3_READ_ALU:
         blk_touch_ea(blk, cur_d, s->imm, 0);
         return 0;
 
@@ -959,9 +1034,16 @@ static int32_t blk_analyze_op(JitBlock *blk, const IvoryDecodedSlot *s, uint16_t
         return -1;
 
     case OP_MEMORY_READ:
+    case OP_MEMORY_READ_ADDRESS:
     case OP_P_LDB:
         blk_touch_sp(blk, cur_d);
         return 0;
+
+    case OP_P_DPB:
+        blk_touch_sp(blk, cur_d);
+        blk_touch_sp(blk, cur_d - 1);
+        blk_touch_sp(blk, cur_d - 2);
+        return -2;
 
     case OP_FAST_AREF_1:
         blk_touch_sp(blk, cur_d);
@@ -969,6 +1051,7 @@ static int32_t blk_analyze_op(JitBlock *blk, const IvoryDecodedSlot *s, uint16_t
         return 0;
 
     case OP_MEMORY_WRITE:
+    case OP_P_STORE_CONTENTS:
     case OP_RPLACA:
     case OP_RPLACD:
         blk_touch_val_op(blk, cur_d, s->imm, &sp_pop);
@@ -1062,6 +1145,8 @@ static int32_t blk_analyze_op(JitBlock *blk, const IvoryDecodedSlot *s, uint16_t
 
     case OP_BLOCK_0_READ: case OP_BLOCK_1_READ:
     case OP_BLOCK_2_READ: case OP_BLOCK_3_READ:
+    case OP_BLOCK_0_READ_SHIFT: case OP_BLOCK_1_READ_SHIFT:
+    case OP_BLOCK_2_READ_SHIFT: case OP_BLOCK_3_READ_SHIFT:
         blk_touch_push(blk, cur_d + 1);
         return 1;
 
@@ -1127,6 +1212,33 @@ static void jit_build_block(const JitPageCtx *pc, uint16_t start_slot, JitBlock 
             break;
         }
         if (pc->is_leader[next_s]) {
+            /* Keep an unpaired trailing OP_BLOCK_N_WRITE fused with a matching next_s
+             * even if next_s became a leader from a mid-pair bailout. */
+            if (hid >= OP_BLOCK_0_WRITE && hid <= OP_BLOCK_3_WRITE &&
+                blk->len < JIT_MAX_BLOCK_LEN &&
+                jit_unmask_hid(&pc->slots[next_s]) == hid &&
+                jit_can_compile_slot(&pc->slots[next_s], hid)) {
+                uint32_t run = 0U;
+                while (run < blk->len && blk->hids[blk->len - 1U - run] == hid) {
+                    run++;
+                }
+                int32_t after2 = next_s + (int32_t)pc->slots[next_s].stride;
+                bool ok_after = (after2 < 0 || after2 >= 512 || pc->is_leader[after2]);
+                bool seen2 = false;
+                for (uint32_t i = 0U; i < blk->len; i++) {
+                    if (blk->slots[i] == (uint16_t)next_s) {
+                        seen2 = true;
+                        break;
+                    }
+                }
+                if ((run & 1U) != 0U && ok_after && !seen2) {
+                    const IvoryDecodedSlot *nxt = &pc->slots[next_s];
+                    blk->slots[blk->len] = (uint16_t)next_s;
+                    blk->hids[blk->len] = hid;
+                    cur_d += blk_analyze_op(blk, nxt, hid, cur_d);
+                    blk->len++;
+                }
+            }
             break;
         }
         bool seen = false;
@@ -1303,8 +1415,8 @@ static inline void emit_check_dtp(JitPageCtx *pc, JitReg reg, uint32_t dtp,
     IvoryJitBuf *b = &pc->jb;
     jit_mov_rr64(b, JREG_RAX, reg);
     jit_shr_ri64(b, JREG_RAX, 32U);
-    jit_and_ri32(b, JREG_RAX, 0x3F);
-    jit_cmp_ri32(b, JREG_RAX, (int32_t)dtp);
+    jit_and_al_i8(b, 0x3FU);
+    jit_cmp_al_i8(b, (uint8_t)dtp);
     jit_emit_jcc_bail(pc, JCC_NE, k, slot);
 }
 
@@ -1348,26 +1460,27 @@ static void emit_branch_to_slot(JitPageCtx *pc, int32_t target_slot, uint32_t L,
         if (check_back_irq) {
             jit_mov_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_CR);
             jit_test_ri32(b, JREG_RAX, UINT32_C(0x00400000)); /* CR.call_started */
-            jit_emit_jcc_intra(pc, JCC_NE, (uint16_t)target_slot);
+            uint32_t j_cs = jit_jcc_rel8_ph(b, JCC_NE);
             jit_test_ri32(b, JREG_RAX, UINT32_C(0x38000000)); /* trace bits */
             jit_emit_jcc_bexit(pc, JCC_NE, target_slot);
             /* CR.trap_mode >= 2 (TRAP/FEP): neither IRQ nor preempt_reg can fire */
             jit_test_ri32(b, JREG_RAX, UINT32_C(0x80000000));
-            jit_emit_jcc_intra(pc, JCC_NE, (uint16_t)target_slot);
+            uint32_t j_tm2 = jit_jcc_rel8_ph(b, JCC_NE);
             /* CR.trap_mode == 1 (EXTRA_STACK): skip preempt & low-prio IRQ, check HP IRQ only */
+            jit_mov_rm64(b, JREG_RCX, JREG_RBP, CTX_OFF_IRQ_ACTIVE_PTR);
             jit_test_ri32(b, JREG_RAX, UINT32_C(0x40000000));
             uint32_t j_extra = jit_jcc_rel8_ph(b, JCC_NE);
             /* EMULATOR mode (trap_mode == 0): check preempt_reg & any IRQ */
-            jit_test_mi32(b, JREG_RBX, CPU_OFF_PREEMPT_REG, 1U);
+            jit_test_mi8(b, JREG_RBX, CPU_OFF_PREEMPT_REG, 1U);
             jit_emit_jcc_bexit(pc, JCC_NE, target_slot);
-            jit_mov_rm64(b, JREG_RCX, JREG_RBP, CTX_OFF_IRQ_ACTIVE_PTR);
             jit_cmp_mi32(b, JREG_RCX, 0, 0);
             jit_emit_jcc_bexit(pc, JCC_NE, target_slot);
             uint32_t j_done = jit_jmp_rel8_ph(b);
             jit_patch_rel8(b, j_extra, b->pos);
-            jit_mov_rm64(b, JREG_RCX, JREG_RBP, CTX_OFF_IRQ_ACTIVE_PTR);
             jit_test_mi32(b, JREG_RCX, 0, UINT32_C(0x4FF7FF0D)); /* MERLIN_IRQ_HP_MASK */
             jit_emit_jcc_bexit(pc, JCC_NE, target_slot);
+            jit_patch_rel8(b, j_cs, b->pos);
+            jit_patch_rel8(b, j_tm2, b->pos);
             jit_patch_rel8(b, j_done, b->pos);
         }
         if (target_slot != fallthrough_slot) {
@@ -1402,8 +1515,8 @@ static JitCC emit_pred_cond(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t 
     case OP_PUSH: {
         emit_load_ea_word(b, JREG_RAX, JREG_RAX, s->imm);
         jit_shr_ri64(b, JREG_RAX, 32U);
-        jit_and_ri32(b, JREG_RAX, 0x3F);
-        jit_cmp_ri32(b, JREG_RAX, ASM_DTP_NIL);
+        jit_and_al_i8(b, 0x3FU);
+        jit_cmp_al_i8(b, ASM_DTP_NIL);
         *out_pred_delta = 1;
         return JCC_NE;
     }
@@ -1501,19 +1614,19 @@ static JitCC emit_pred_cond(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t 
         jit_shr_ri64(b, JREG_RCX, 32U);
         jit_and_ri32(b, JREG_RCX, 0x3F);
         jit_cmp_rr32(b, JREG_RAX, JREG_RCX);
-        uint32_t j_diff_dtp = jit_jcc_rel32_ph(b, JCC_NE);
+        uint32_t j_diff_dtp = jit_jcc_rel8_ph(b, JCC_NE);
         jit_cmp_rr32(b, JREG_R9, JREG_R10);
-        uint32_t j_eq_ptr = jit_jcc_rel32_ph(b, JCC_E);
+        uint32_t j_eq_ptr = jit_jcc_rel8_ph(b, JCC_E);
         jit_sub_ri32(b, JREG_RAX, ASM_DTP_DOUBLE_FLOAT);
         jit_cmp_ri32(b, JREG_RAX, 4);
         jit_emit_jcc_bail(pc, JCC_BE, k, slot);
-        jit_patch_rel32(b, j_diff_dtp, b->pos);
+        jit_patch_rel8(b, j_diff_dtp, b->pos);
         jit_mov_ri32(b, JREG_RAX, 1U);
         jit_test_rr32(b, JREG_RAX, JREG_RAX);
-        uint32_t j_done = jit_jmp_rel32_ph(b);
-        jit_patch_rel32(b, j_eq_ptr, b->pos);
+        uint32_t j_done = jit_jmp_rel8_ph(b);
+        jit_patch_rel8(b, j_eq_ptr, b->pos);
         jit_xor_rr32(b, JREG_RAX, JREG_RAX);
-        jit_patch_rel32(b, j_done, b->pos);
+        jit_patch_rel8(b, j_done, b->pos);
         *out_pred_delta = (hid == OP_EQL_NO_POP) ? (sp_pop ? 0 : 1) : (sp_pop ? -1 : 0);
         return JCC_E;
     }
@@ -1650,6 +1763,12 @@ static inline bool jit_op_produces_fixnum(const IvoryDecodedSlot *s, uint16_t hi
         return (!sp_pop && tos_is_fixnum);
     case OP_SET_TAG:
         return (mode == 3U) && ((s->imm & 0x3FU) == ASM_DTP_FIXNUM);
+    case OP_MEMORY_READ:
+    case OP_BLOCK_0_READ: case OP_BLOCK_1_READ:
+    case OP_BLOCK_2_READ: case OP_BLOCK_3_READ:
+    case OP_BLOCK_0_READ_SHIFT: case OP_BLOCK_1_READ_SHIFT:
+    case OP_BLOCK_2_READ_SHIFT: case OP_BLOCK_3_READ_SHIFT:
+        return (((s->imm >> 5) & 1U) != 0U);
     default:
         return false;
     }
@@ -1779,6 +1898,18 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         return false;
     }
 
+    case OP_PUSH_LEXICAL_VAR_0: case OP_PUSH_LEXICAL_VAR_1:
+    case OP_PUSH_LEXICAL_VAR_2: case OP_PUSH_LEXICAL_VAR_3:
+    case OP_PUSH_LEXICAL_VAR_4: case OP_PUSH_LEXICAL_VAR_5:
+    case OP_PUSH_LEXICAL_VAR_6: case OP_PUSH_LEXICAL_VAR_7: {
+        emit_load_val_op(b, JREG_R10, JREG_RAX, s->imm, true, &sp_pop);
+        jit_mov_ri32(b, JREG_RDI, (uint32_t)(hid & 7U));
+        jit_mov_ri32(b, JREG_R11, sp_pop ? 1U : 0U);
+        jit_mov_ri32(b, JREG_R8, (k << 16) | slot);
+        jit_emit_call_stub(pc, pc->stubs->stub_push_lexical_var, pc->isl_stub_push_lexical_var);
+        return false;
+    }
+
     case OP_TAKE_VALUES: {
         jit_mov_ri32(b, JREG_RDI, s->imm & 0xFFU);
         jit_mov_ri32(b, JREG_R8, (k << 16) | slot);
@@ -1817,6 +1948,14 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         return false;
     }
 
+    case OP_STACK_BLT_ADDRESS: {
+        emit_compute_ea(b, JREG_RAX, s->imm);
+        jit_mov_ri32(b, JREG_R8, (k << 16) | slot);
+        jit_emit_call_stub(pc, pc->stubs->stub_stack_blt_address, pc->isl_stub_stack_blt_address);
+        emit_branch_to_slot(pc, (int32_t)slot + (int32_t)s->stride, L, false, fallthrough_slot);
+        return false;
+    }
+
     /* --- Control Flow & Call Terminators --- */
     case OP_START_CALL: {
         emit_load_val_op(b, JREG_R10, JREG_RAX, s->imm, true, &sp_pop);
@@ -1849,9 +1988,9 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
 
         jit_mov_rr64(b, JREG_RAX, JREG_R12);
         jit_shr_ri64(b, JREG_RAX, 32U);
-        jit_and_ri32(b, JREG_RAX, 0x3F);
-        jit_cmp_ri32(b, JREG_RAX, ASM_DTP_NIL);
-        uint32_t j_nt = jit_jcc_rel32_ph(b, on_true ? JCC_E : JCC_NE);
+        jit_and_al_i8(b, 0x3FU);
+        jit_cmp_al_i8(b, ASM_DTP_NIL);
+        uint32_t j_nt = jit_jcc_rel8_ph(b, on_true ? JCC_E : JCC_NE);
 
         if (delta == 0) {
             jit_emit_jmp_bail(pc, k, slot);
@@ -1860,7 +1999,7 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
             emit_branch_to_slot(pc, (int32_t)slot + delta, L, delta <= 0, -1);
         }
 
-        jit_patch_rel32(b, j_nt, b->pos);
+        jit_patch_rel8(b, j_nt, b->pos);
         emit_adjust_sp_and_reload(b, -(int32_t)ep);
         emit_branch_to_slot(pc, nt_slot, L, false, fallthrough_slot);
         return false;
@@ -1880,9 +2019,9 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         jit_mov_rr64(b, JREG_R12, JREG_RAX);
         emit_write_through_tos(b);
         jit_test_rr32(b, JREG_R8, JREG_R8);
-        uint32_t j_nt = jit_jcc_rel32_ph(b, JCC_LE);
+        uint32_t j_nt = jit_jcc_rel8_ph(b, JCC_LE);
         emit_branch_to_slot(pc, (int32_t)slot + delta, L, delta <= 0, -1);
-        jit_patch_rel32(b, j_nt, b->pos);
+        jit_patch_rel8(b, j_nt, b->pos);
         emit_branch_to_slot(pc, nt_slot, L, false, fallthrough_slot);
         return false;
     }
@@ -1905,9 +2044,9 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         jit_mov_rr64(b, JREG_R12, JREG_RAX);
         emit_write_through_tos(b);
         jit_cmp_rr32(b, JREG_R8, JREG_R9);
-        uint32_t j_nt = jit_jcc_rel32_ph(b, JCC_GE);
+        uint32_t j_nt = jit_jcc_rel8_ph(b, JCC_GE);
         emit_branch_to_slot(pc, (int32_t)slot + delta, L, delta <= 0, -1);
-        jit_patch_rel32(b, j_nt, b->pos);
+        jit_patch_rel8(b, j_nt, b->pos);
         emit_branch_to_slot(pc, nt_slot, L, false, fallthrough_slot);
         return false;
     }
@@ -1924,15 +2063,15 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
             emit_adjust_sp_and_reload(b, -1);
         }
         jit_bt_ri64(b, JREG_R10, 39U);
-        uint32_t j_no_cdr = jit_jcc_rel32_ph(b, JCC_AE);
+        uint32_t j_no_cdr = jit_jcc_rel8_ph(b, JCC_AE);
         jit_mov_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_CR);
         jit_and_ri32(b, JREG_RAX, (int32_t)~UINT32_C(0x00800000));
         jit_bt_ri64(b, JREG_R10, 38U);
-        uint32_t j_no_b38 = jit_jcc_rel32_ph(b, JCC_AE);
+        uint32_t j_no_b38 = jit_jcc_rel8_ph(b, JCC_AE);
         jit_or_ri32(b, JREG_RAX, (int32_t)UINT32_C(0x00800000));
-        jit_patch_rel32(b, j_no_b38, b->pos);
+        jit_patch_rel8(b, j_no_b38, b->pos);
         jit_mov_mr32(b, JREG_RBX, CPU_OFF_CR, JREG_RAX);
-        jit_patch_rel32(b, j_no_cdr, b->pos);
+        jit_patch_rel8(b, j_no_cdr, b->pos);
         jit_mov_rr64(b, JREG_RCX, JREG_R10);
         jit_shr_ri64(b, JREG_RCX, 32U);
         jit_and_ri32(b, JREG_RCX, 0x3F);
@@ -1968,18 +2107,28 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
 
     case OP_ENTRY_REST_ACCEPTED:
     case OP_ENTRY_REST_NOT_ACCEPTED: {
+        bool rest_acc = (hid == OP_ENTRY_REST_ACCEPTED);
         uint32_t min_b = s->imm & 0xFFU;
         uint32_t max_b = (uint32_t)s->aux;
+        uint32_t even_slot = slot & ~UINT32_C(1);
+        if (max_b < min_b) {
+            jit_emit_jmp_bail(pc, k, slot);
+            return false;
+        }
         jit_mov_rm32(b, JREG_RCX, JREG_RBX, CPU_OFF_CR);
         jit_test_ri32(b, JREG_RCX, UINT32_C(0x00020000));
-        jit_emit_jcc_bail(pc, JCC_NE, k, slot);
+        uint32_t j_apply = 0U;
+        if (rest_acc) {
+            j_apply = jit_jcc_rel32_ph(b, JCC_NE);
+        } else {
+            jit_emit_jcc_bail(pc, JCC_NE, k, slot);
+        }
         jit_and_ri32(b, JREG_RCX, 0xFF);
-        if (min_b == max_b) {
-            /* Fixed-arity fast path (>75% of Lisp functions): direct branch/fall-through,
-             * eliminating indirect jmp *%rcx and its BTB miss on every function entry! */
+        if (!rest_acc && min_b == max_b) {
+            /* Fixed-arity non-rest fast path (>75% of Lisp functions): direct branch/fall-through */
             jit_cmp_ri32(b, JREG_RCX, (int32_t)min_b);
             jit_emit_jcc_bail(pc, JCC_NE, k, slot);
-            emit_branch_to_slot(pc, (int32_t)slot + 2, L, false, fallthrough_slot);
+            emit_branch_to_slot(pc, (int32_t)even_slot + 2, L, false, fallthrough_slot);
             return false;
         }
         if (min_b > 0U) {
@@ -1987,22 +2136,76 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
             jit_emit_jcc_bail(pc, JCC_B, k, slot);
         }
         jit_cmp_ri32(b, JREG_RCX, (int32_t)max_b);
-        jit_emit_jcc_bail(pc, JCC_A, k, slot);
-        int32_t base_slot = (int32_t)slot + 2 - 2 * (int32_t)min_b;
-        jit_lea_sib32(b, JREG_RAX, JREG_RCX, JREG_RCX, 0U, base_slot);
-        jit_sub_ri64(b, JREG_R15, (int32_t)L);
-        jit_cmp_ri32(b, JREG_RAX, 512);
-        uint32_t j_oob = jit_jcc_rel32_ph(b, JCC_AE);
-        jit_test_rr64(b, JREG_R15, JREG_R15);
-        jit_jcc_to(b, JCC_E, pc->isl_exit_budget_slot);
-        jit_mov_rm64(b, JREG_RCX, JREG_RBP, JCTX_OFF_CUR_SLOTS);
-        jit_mov_rm64_sib(b, JREG_RCX, JREG_RCX, JREG_RAX, 3U, 0);
-        jit_jmp_r(b, JREG_RCX);
-        jit_patch_rel32(b, j_oob, b->pos);
-        jit_shr_ri32(b, JREG_RAX, 1U);
-        jit_add_rm32(b, JREG_RAX, JREG_RBP, CTX_OFF_PAGE_BASE_VMA);
-        jit_mov_ri32(b, JREG_RCX, 0U);
-        jit_emit_jmp_stub(pc, pc->stubs->cross_page, pc->isl_cross_page);
+        uint32_t j_rest_no_apply = 0U;
+        if (rest_acc) {
+            j_rest_no_apply = jit_jcc_rel32_ph(b, JCC_A);
+        } else {
+            jit_emit_jcc_bail(pc, JCC_A, k, slot);
+        }
+
+        if (min_b == max_b) {
+            /* OP_ENTRY_REST_ACCEPTED with nargs == min_b == max_b (no rest args passed) */
+            emit_branch_to_slot(pc, (int32_t)even_slot + 2, L, false, -1);
+        } else {
+            int32_t base_slot = (int32_t)even_slot + 2 - 2 * (int32_t)min_b;
+            jit_lea_sib32(b, JREG_RAX, JREG_RCX, JREG_RCX, 0U, base_slot);
+            jit_sub_ri64(b, JREG_R15, (int32_t)L);
+            jit_cmp_ri32(b, JREG_RAX, 512);
+            uint32_t j_oob = jit_jcc_rel8_ph(b, JCC_AE);
+            jit_test_rr64(b, JREG_R15, JREG_R15);
+            jit_jcc_to(b, JCC_E, pc->isl_exit_budget_slot);
+            jit_mov_rm64(b, JREG_RCX, JREG_RBP, JCTX_OFF_CUR_SLOTS);
+            jit_mov_rm64_sib(b, JREG_RCX, JREG_RCX, JREG_RAX, 3U, 0);
+            jit_jmp_r(b, JREG_RCX);
+            jit_patch_rel8(b, j_oob, b->pos);
+            jit_shr_ri32(b, JREG_RAX, 1U);
+            jit_add_rm32(b, JREG_RAX, JREG_RBP, CTX_OFF_PAGE_BASE_VMA);
+            jit_mov_ri32(b, JREG_RCX, 0U);
+            jit_emit_jmp_stub(pc, pc->stubs->cross_page, pc->isl_cross_page);
+        }
+
+        if (rest_acc) {
+            int32_t rest_slot = (int32_t)even_slot + 2 * ((int32_t)(max_b - min_b) + 2);
+
+            /* !apply && nargs > max_b (isa_call.c:954-973): set TOS.cdr=CDR_NIL,
+             * push DTP_LIST(fp + max_b), branch to rest_slot */
+            jit_patch_rel32(b, j_rest_no_apply, b->pos);
+            jit_mov_rr32(b, JREG_RAX, JREG_R13);
+            jit_sub_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_SC_LOWER);
+            jit_cmp_ri32(b, JREG_RAX, 111); /* checks BOTH sp in SC and (sp+1)-sc_lower < 112 */
+            jit_emit_jcc_bail(pc, JCC_AE, k, slot);
+            jit_lea_disp32(b, JREG_RAX, JREG_R13, 1);
+            jit_xor_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_SC_OVERFLOW);
+            jit_test_ri32(b, JREG_RAX, 0x7CU);
+            jit_emit_jcc_bail(pc, JCC_E, k, slot);
+            jit_clear_cdr64(b, JREG_R12);
+            jit_bts_ri64(b, JREG_R12, 38U); /* IVORY_CDR_NIL (1) */
+            emit_write_through_tos(b);
+            if (max_b == 0U) {
+                jit_mov_rr32(b, JREG_R12, JREG_R14);
+            } else {
+                jit_lea_disp32(b, JREG_R12, JREG_R14, (int32_t)max_b);
+            }
+            jit_mov_ri64(b, JREG_RAX, (uint64_t)(ASM_TAG_LIST_HI));
+            jit_or_rr64(b, JREG_R12, JREG_RAX);
+            jit_add_ri32(b, JREG_R13, 1);
+            emit_write_through_tos(b);
+            emit_branch_to_slot(pc, rest_slot, L, false, -1);
+
+            /* apply && nargs == max_b (isa_call.c:981-996): set TOS.cdr=CDR_NIL, branch to rest_slot */
+            jit_patch_rel32(b, j_apply, b->pos);
+            jit_and_ri32(b, JREG_RCX, 0xFF);
+            jit_cmp_ri32(b, JREG_RCX, (int32_t)max_b);
+            jit_emit_jcc_bail(pc, JCC_NE, k, slot);
+            jit_mov_rr32(b, JREG_RAX, JREG_R13);
+            jit_sub_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_SC_LOWER);
+            jit_cmp_ri32(b, JREG_RAX, 128);
+            jit_emit_jcc_bail(pc, JCC_AE, k, slot);
+            jit_clear_cdr64(b, JREG_R12);
+            jit_bts_ri64(b, JREG_R12, 38U); /* IVORY_CDR_NIL (1) */
+            emit_write_through_tos(b);
+            emit_branch_to_slot(pc, rest_slot, L, false, fallthrough_slot);
+        }
         return false;
     }
 
@@ -2157,22 +2360,22 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         emit_load_bin_args(b, s->imm, true, &sp_pop);
         emit_check_bin_fixnum(pc, s->imm, sp_pop, tos_is_fixnum, k, slot);
         jit_test_rr32(b, JREG_R10, JREG_R10);
-        uint32_t j_right = jit_jcc_rel32_ph(b, JCC_S);
+        uint32_t j_right = jit_jcc_rel8_ph(b, JCC_S);
         jit_cmp_ri32(b, JREG_R10, 32);
-        uint32_t j_z1 = jit_jcc_rel32_ph(b, JCC_AE);
+        uint32_t j_z1 = jit_jcc_rel8_ph(b, JCC_AE);
         jit_shlx32(b, JREG_RAX, JREG_R9, JREG_R10);
-        uint32_t j_d1 = jit_jmp_rel32_ph(b);
-        jit_patch_rel32(b, j_right, b->pos);
+        uint32_t j_d1 = jit_jmp_rel8_ph(b);
+        jit_patch_rel8(b, j_right, b->pos);
         jit_neg_r32(b, JREG_R10);
         jit_cmp_ri32(b, JREG_R10, 32);
-        uint32_t j_z2 = jit_jcc_rel32_ph(b, JCC_AE);
+        uint32_t j_z2 = jit_jcc_rel8_ph(b, JCC_AE);
         jit_shrx32(b, JREG_RAX, JREG_R9, JREG_R10);
-        uint32_t j_d2 = jit_jmp_rel32_ph(b);
-        jit_patch_rel32(b, j_z1, b->pos);
-        jit_patch_rel32(b, j_z2, b->pos);
+        uint32_t j_d2 = jit_jmp_rel8_ph(b);
+        jit_patch_rel8(b, j_z1, b->pos);
+        jit_patch_rel8(b, j_z2, b->pos);
         jit_mov_ri32(b, JREG_RAX, 0U);
-        jit_patch_rel32(b, j_d1, b->pos);
-        jit_patch_rel32(b, j_d2, b->pos);
+        jit_patch_rel8(b, j_d1, b->pos);
+        jit_patch_rel8(b, j_d2, b->pos);
         jit_tag_fixnum64(b, JREG_RAX);
         emit_commit_bin_pop(b, JREG_RAX, sp_pop, do_wt);
         return true;
@@ -2213,10 +2416,10 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         emit_check_bin_fixnum(pc, s->imm, sp_pop, tos_is_fixnum, k, slot);
         jit_mov_rr32(b, JREG_RAX, JREG_R9);
         jit_test_rr32(b, JREG_R9, JREG_R9);
-        uint32_t j_d1 = jit_jcc_rel32_ph(b, JCC_E);
+        uint32_t j_d1 = jit_jcc_rel8_ph(b, JCC_E);
         jit_test_rr32(b, JREG_R10, JREG_R10);
-        uint32_t j_d2 = jit_jcc_rel32_ph(b, JCC_E);
-        uint32_t j_right = jit_jcc_rel32_ph(b, JCC_S);
+        uint32_t j_d2 = jit_jcc_rel8_ph(b, JCC_E);
+        uint32_t j_right = jit_jcc_rel8_ph(b, JCC_S);
         jit_cmp_ri32(b, JREG_R10, 32);
         jit_emit_jcc_bail(pc, JCC_AE, k, slot);
         jit_movsx_r64_r32(b, JREG_RAX, JREG_R9);
@@ -2226,19 +2429,19 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         jit_cmp_rr64(b, JREG_RAX, JREG_RCX);
         jit_emit_jcc_bail(pc, JCC_NE, k, slot);
         jit_mov_rr32(b, JREG_RAX, JREG_RAX);
-        uint32_t j_d3 = jit_jmp_rel32_ph(b);
-        jit_patch_rel32(b, j_right, b->pos);
+        uint32_t j_d3 = jit_jmp_rel8_ph(b);
+        jit_patch_rel8(b, j_right, b->pos);
         jit_neg_r32(b, JREG_R10);
         jit_cmp_ri32(b, JREG_R10, 32);
-        uint32_t j_rsat = jit_jcc_rel32_ph(b, JCC_AE);
+        uint32_t j_rsat = jit_jcc_rel8_ph(b, JCC_AE);
         jit_sarx32(b, JREG_RAX, JREG_R9, JREG_R10);
-        uint32_t j_d4 = jit_jmp_rel32_ph(b);
-        jit_patch_rel32(b, j_rsat, b->pos);
+        uint32_t j_d4 = jit_jmp_rel8_ph(b);
+        jit_patch_rel8(b, j_rsat, b->pos);
         jit_sar_ri32(b, JREG_RAX, 31U);
-        jit_patch_rel32(b, j_d1, b->pos);
-        jit_patch_rel32(b, j_d2, b->pos);
-        jit_patch_rel32(b, j_d3, b->pos);
-        jit_patch_rel32(b, j_d4, b->pos);
+        jit_patch_rel8(b, j_d1, b->pos);
+        jit_patch_rel8(b, j_d2, b->pos);
+        jit_patch_rel8(b, j_d3, b->pos);
+        jit_patch_rel8(b, j_d4, b->pos);
         jit_tag_fixnum64(b, JREG_RAX);
         emit_commit_bin_pop(b, JREG_RAX, sp_pop, do_wt);
         return true;
@@ -2424,6 +2627,13 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         return true;
     }
 
+    case OP_P_DPB: {
+        jit_mov_ri32(b, JREG_RSI, s->imm & 0x3FFU);
+        jit_mov_ri32(b, JREG_R8, (k << 16) | slot);
+        jit_emit_call_stub(pc, pc->stubs->stub_p_dpb, pc->isl_stub_p_dpb);
+        return false;
+    }
+
     /* --- Compact Shared-Stub Memory, List, Array & Block Operations --- */
     case OP_CAR: {
         emit_load_val_op(b, JREG_R10, JREG_RAX, s->imm, true, &sp_pop);
@@ -2472,23 +2682,23 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         jit_mov_rm64_sib(b, JREG_R11, JREG_RBX, JREG_RAX, 3U, CPU_OFF_STACK_CACHE);
         jit_mov_rr64(b, JREG_RAX, JREG_R11);
         jit_shr_ri64(b, JREG_RAX, 32U);
-        jit_and_ri32(b, JREG_RAX, 0x3F);
-        jit_cmp_ri32(b, JREG_RAX, ASM_DTP_NIL);
-        uint32_t j_nil = jit_jcc_rel32_ph(b, JCC_E);
-        jit_cmp_ri32(b, JREG_RAX, ASM_DTP_LIST);
-        uint32_t j_rd = jit_jcc_rel32_ph(b, JCC_E);
-        jit_cmp_ri32(b, JREG_RAX, ASM_DTP_LOCATIVE);
+        jit_and_al_i8(b, 0x3FU);
+        jit_cmp_al_i8(b, ASM_DTP_NIL);
+        uint32_t j_nil = jit_jcc_rel8_ph(b, JCC_E);
+        jit_cmp_al_i8(b, ASM_DTP_LIST);
+        uint32_t j_rd = jit_jcc_rel8_ph(b, JCC_E);
+        jit_cmp_al_i8(b, ASM_DTP_LOCATIVE);
         jit_emit_jcc_bail(pc, JCC_NE, k, slot);
-        jit_patch_rel32(b, j_rd, b->pos);
+        jit_patch_rel8(b, j_rd, b->pos);
         jit_mov_rr32(b, JREG_RAX, JREG_R11);
         jit_mov_ri32(b, JREG_R8, (k << 16) | slot);
         jit_emit_call_stub(pc, pc->stubs->stub_read_data, pc->isl_stub_read_data);
         jit_mov_rr64(b, JREG_RAX, JREG_R10);
         jit_clear_cdr64(b, JREG_RAX);
-        uint32_t j_done = jit_jmp_rel32_ph(b);
-        jit_patch_rel32(b, j_nil, b->pos);
+        uint32_t j_done = jit_jmp_rel8_ph(b);
+        jit_patch_rel8(b, j_nil, b->pos);
         jit_mov_ri64(b, JREG_RAX, (uint64_t)(ASM_WORD_NIL));
-        jit_patch_rel32(b, j_done, b->pos);
+        jit_patch_rel8(b, j_done, b->pos);
         jit_mov_ri64(b, JREG_RDX, (uint64_t)(ASM_CDR_JUMP_HI));
         jit_and_rr64(b, JREG_R11, JREG_RDX);
         jit_or_rr64(b, JREG_RAX, JREG_R11);
@@ -2588,13 +2798,20 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         return (((s->imm >> 5) & 1U) != 0U); /* fixnum_only => TOS is DTP_FIXNUM */
     }
 
-    case OP_MEMORY_WRITE: {
-        emit_load_bin_args(b, s->imm, true, &sp_pop);
-        jit_mov_ri64(b, JREG_RAX, (uint64_t)(ASM_WORD_MASK));
-        jit_and_rr64(b, JREG_R10, JREG_RAX);
+    case OP_MEMORY_READ_ADDRESS: {
+        jit_mov_ri32(b, JREG_RSI, s->imm & 0x3FFU);
         jit_mov_ri32(b, JREG_R8, (k << 16) | slot);
-        jit_emit_call_stub(pc, pc->stubs->stub_write_ram, pc->isl_stub_write_ram);
-        emit_adjust_sp_and_reload(b, sp_pop ? -2 : -1);
+        jit_emit_call_stub(pc, pc->stubs->stub_memory_read_address, pc->isl_stub_memory_read_address);
+        return false;
+    }
+
+    case OP_MEMORY_WRITE:
+    case OP_P_STORE_CONTENTS: {
+        emit_load_bin_args(b, s->imm, true, &sp_pop);
+        jit_mov_ri32(b, JREG_R11, sp_pop ? 1U : 0U);
+        jit_mov_ri32(b, JREG_RDI, (hid == OP_P_STORE_CONTENTS) ? 1U : 0U);
+        jit_mov_ri32(b, JREG_R8, (k << 16) | slot);
+        jit_emit_call_stub(pc, pc->stubs->stub_memory_write, pc->isl_stub_memory_write);
         return false;
     }
 
@@ -2768,6 +2985,24 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         return (((s->imm >> 5) & 1U) != 0U);
     }
 
+    case OP_BLOCK_0_READ_SHIFT: case OP_BLOCK_1_READ_SHIFT:
+    case OP_BLOCK_2_READ_SHIFT: case OP_BLOCK_3_READ_SHIFT: {
+        jit_mov_ri32(b, JREG_RDI, (uint32_t)(hid & 3U));
+        jit_mov_ri32(b, JREG_RSI, s->imm & 0x3FFU);
+        jit_mov_ri32(b, JREG_R8, (k << 16) | slot);
+        jit_emit_call_stub(pc, pc->stubs->stub_block_read_shift, pc->isl_stub_block_read_shift);
+        return (((s->imm >> 5) & 1U) != 0U);
+    }
+
+    case OP_BLOCK_0_READ_ALU: case OP_BLOCK_1_READ_ALU:
+    case OP_BLOCK_2_READ_ALU: case OP_BLOCK_3_READ_ALU: {
+        emit_compute_ea(b, JREG_RAX, s->imm);
+        jit_mov_ri32(b, JREG_RDI, (uint32_t)(hid & 3U));
+        jit_mov_ri32(b, JREG_R8, (k << 16) | slot);
+        jit_emit_call_stub(pc, pc->stubs->stub_block_read_alu, pc->isl_stub_block_read_alu);
+        return false;
+    }
+
     case OP_BLOCK_0_READ_TEST: case OP_BLOCK_1_READ_TEST:
     case OP_BLOCK_2_READ_TEST: case OP_BLOCK_3_READ_TEST: {
         int32_t nt_slot = (int32_t)slot + (int32_t)s->stride;
@@ -2775,12 +3010,7 @@ static bool emit_single_op(JitPageCtx *pc, const IvoryDecodedSlot *s, uint16_t h
         jit_mov_ri32(b, JREG_RSI, s->imm & 0x3FFU);
         jit_mov_ri32(b, JREG_R8, (k << 16) | slot);
         jit_emit_call_stub(pc, pc->stubs->stub_block_read_test, pc->isl_stub_block_read_test);
-        jit_test_rr32(b, JREG_RAX, JREG_RAX);
-        uint32_t j_nt = jit_jcc_rel32_ph(b, JCC_E);
-        jit_mov_rr32(b, JREG_RAX, JREG_RDX);
-        jit_sub_ri64(b, JREG_R15, (int32_t)L);
-        jit_jmp_to(b, pc->isl_cross_page_chk_irq);
-        jit_patch_rel32(b, j_nt, b->pos);
+        /* Stub returns via RET only on not-taken (taken tail-chains directly inside stub!) */
         emit_branch_to_slot(pc, nt_slot, L, false, fallthrough_slot);
         return false;
     }
@@ -2816,9 +3046,12 @@ static void jit_emit_block(JitPageCtx *pc, const JitBlock *blk, int32_t fallthro
     bool skip_sc_checks = false;
     if (blk->len == 1U) {
         uint16_t h0 = blk->hids[0];
-        if (h0 == OP_MEMORY_READ || h0 == OP_P_LDB || h0 == OP_TAKE_VALUES ||
-            h0 == OP_PUSH_INSTANCE_VARIABLE ||
+        if (h0 == OP_MEMORY_READ || h0 == OP_MEMORY_READ_ADDRESS ||
+            h0 == OP_P_LDB || h0 == OP_P_DPB || h0 == OP_TAKE_VALUES ||
+            h0 == OP_PUSH_INSTANCE_VARIABLE || h0 == OP_STACK_BLT_ADDRESS ||
             (h0 >= OP_BLOCK_0_READ && h0 <= OP_BLOCK_3_READ) ||
+            (h0 >= OP_BLOCK_0_READ_SHIFT && h0 <= OP_BLOCK_3_READ_SHIFT) ||
+            (h0 >= OP_BLOCK_0_READ_ALU && h0 <= OP_BLOCK_3_READ_ALU) ||
             (h0 >= OP_BLOCK_0_READ_TEST && h0 <= OP_BLOCK_3_READ_TEST) ||
             h0 == HANDLER_FW_CALL_INDIRECT || h0 == HANDLER_FW_CALL_INDIRECT_PREFETCH) {
             skip_sc_checks = true;
@@ -2830,19 +3063,35 @@ static void jit_emit_block(JitPageCtx *pc, const JitBlock *blk, int32_t fallthro
                              blk->max_sp_ref <= blk->max_push_d &&
                              (blk->max_push_d - blk->min_sp_ref) < 112);
 
-    if (!skip_sc_checks && blk->has_sp_ref && !coalesce_sp_push &&
-        !(blk->has_push && blk->min_sp_ref >= blk->min_push_d && blk->max_sp_ref <= blk->max_push_d)) {
+    bool need_sp_chk   = (!skip_sc_checks && blk->has_sp_ref && !coalesce_sp_push &&
+                          !(blk->has_push && blk->min_sp_ref >= blk->min_push_d &&
+                            blk->max_sp_ref <= blk->max_push_d));
+    bool need_push_chk = (!skip_sc_checks && blk->has_push);
+    bool need_fp_chk   = (!skip_sc_checks && blk->has_fp_ref);
+    bool need_lp_chk   = (!skip_sc_checks && blk->has_lp_ref);
+    uint32_t sc_chk_cnt = (need_sp_chk ? 1U : 0U) + (need_push_chk ? 1U : 0U) +
+                          (need_fp_chk ? 1U : 0U) + (need_lp_chk ? 1U : 0U);
+    bool cached_sc_lower = (sc_chk_cnt >= 2U);
+    if (cached_sc_lower) {
+        jit_mov_rm32(b, JREG_RDX, JREG_RBX, CPU_OFF_SC_LOWER);
+    }
+
+    if (need_sp_chk) {
         int32_t span = blk->max_sp_ref - blk->min_sp_ref;
         if (blk->min_sp_ref == 0) {
             jit_mov_rr32(b, JREG_RAX, JREG_R13);
         } else {
             jit_lea_disp32(b, JREG_RAX, JREG_R13, blk->min_sp_ref);
         }
-        jit_sub_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_SC_LOWER);
+        if (cached_sc_lower) {
+            jit_sub_rr32(b, JREG_RAX, JREG_RDX);
+        } else {
+            jit_sub_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_SC_LOWER);
+        }
         jit_cmp_ri32(b, JREG_RAX, 128 - span);
         jit_emit_jcc_bail(pc, JCC_AE, 0U, s0);
     }
-    if (!skip_sc_checks && blk->has_push) {
+    if (need_push_chk) {
         int32_t pspan = blk->max_push_d - blk->min_push_d;
         int32_t rbase = coalesce_sp_push ? blk->min_sp_ref : blk->min_push_d;
         int32_t rspan = blk->max_push_d - rbase;
@@ -2851,7 +3100,11 @@ static void jit_emit_block(JitPageCtx *pc, const JitBlock *blk, int32_t fallthro
         } else {
             jit_lea_disp32(b, JREG_RAX, JREG_R13, rbase);
         }
-        jit_sub_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_SC_LOWER);
+        if (cached_sc_lower) {
+            jit_sub_rr32(b, JREG_RAX, JREG_RDX);
+        } else {
+            jit_sub_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_SC_LOWER);
+        }
         jit_cmp_ri32(b, JREG_RAX, 112 - rspan);
         jit_emit_jcc_bail(pc, JCC_AE, 0U, s0);
 
@@ -2879,24 +3132,32 @@ static void jit_emit_block(JitPageCtx *pc, const JitBlock *blk, int32_t fallthro
             jit_emit_jcc_bail(pc, JCC_B, 0U, s0);
         }
     }
-    if (!skip_sc_checks && blk->has_fp_ref) {
+    if (need_fp_chk) {
         int32_t fspan = blk->max_fp_off - blk->min_fp_off;
         if (blk->min_fp_off == 0) {
             jit_mov_rr32(b, JREG_RAX, JREG_R14);
         } else {
             jit_lea_disp32(b, JREG_RAX, JREG_R14, blk->min_fp_off);
         }
-        jit_sub_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_SC_LOWER);
+        if (cached_sc_lower) {
+            jit_sub_rr32(b, JREG_RAX, JREG_RDX);
+        } else {
+            jit_sub_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_SC_LOWER);
+        }
         jit_cmp_ri32(b, JREG_RAX, 128 - fspan);
         jit_emit_jcc_bail(pc, JCC_AE, 0U, s0);
     }
-    if (!skip_sc_checks && blk->has_lp_ref) {
+    if (need_lp_chk) {
         int32_t lspan = blk->max_lp_off - blk->min_lp_off;
         jit_mov_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_LP);
         if (blk->min_lp_off != 0) {
             jit_add_ri32(b, JREG_RAX, blk->min_lp_off);
         }
-        jit_sub_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_SC_LOWER);
+        if (cached_sc_lower) {
+            jit_sub_rr32(b, JREG_RAX, JREG_RDX);
+        } else {
+            jit_sub_rm32(b, JREG_RAX, JREG_RBX, CPU_OFF_SC_LOWER);
+        }
         jit_cmp_ri32(b, JREG_RAX, 128 - lspan);
         jit_emit_jcc_bail(pc, JCC_AE, 0U, s0);
     }
@@ -2907,6 +3168,58 @@ static void jit_emit_block(JitPageCtx *pc, const JitBlock *blk, int32_t fallthro
         uint16_t slot = blk->slots[k];
         uint16_t hid  = blk->hids[k];
         const IvoryDecodedSlot *s1 = &pc->slots[slot];
+
+        /* Peephole fusion: consecutive same-BAR OP_BLOCK_N_WRITE pair -> stub_block_write_pair
+         * (shares 1 Map-Cache/Z31/Bank/io_sram lookup, 1 dcache check, 1 dirty mark!) */
+        if (hid >= OP_BLOCK_0_WRITE && hid <= OP_BLOCK_3_WRITE &&
+            k + 1U < body_end && blk->hids[k + 1U] == hid) {
+            const IvoryDecodedSlot *s2 = &pc->slots[blk->slots[k + 1U]];
+            uint32_t m1 = (s1->imm >> 8) & 3U, o1 = s1->imm & 0xFFU;
+            uint32_t m2 = (s2->imm >> 8) & 3U, o2 = s2->imm & 0xFFU;
+            bool pop1 = (m1 == 2U && o1 == 0U);
+            bool pop2 = (m2 == 2U && o2 == 0U);
+            bool dummy_pop = false;
+
+            /* Load val1 into %r9 (SIGNED imm) */
+            emit_load_val_op(b, JREG_R9, JREG_RAX, s1->imm, true, &dummy_pop);
+
+            /* Load val2 into %r10 (SIGNED imm, seeing sp_after_1 = cur_sp - pop1) */
+            if (m2 == 3U) {
+                uint32_t payload = (uint32_t)(int32_t)(int8_t)o2;
+                jit_mov_ri64(b, JREG_R10, (uint64_t)(ASM_TAG_FIXNUM_HI) | (uint64_t)payload);
+            } else if (m2 <= 1U) {
+                emit_load_ea_word(b, JREG_R10, JREG_RAX, s2->imm);
+            } else if (pop2) {
+                if (!pop1) {
+                    jit_mov_rr64(b, JREG_R10, JREG_R12);
+                } else {
+                    jit_lea_disp32(b, JREG_RAX, JREG_R13, -1);
+                    jit_and_ri32(b, JREG_RAX, 127);
+                    jit_mov_rm64_sib(b, JREG_R10, JREG_RBX, JREG_RAX, 3U, CPU_OFF_STACK_CACHE);
+                }
+            } else {
+                int32_t sp_off = (int32_t)o2 - 255 - (pop1 ? 1 : 0);
+                if (sp_off == 0) {
+                    jit_mov_rr64(b, JREG_R10, JREG_R12);
+                } else {
+                    jit_lea_disp32(b, JREG_RAX, JREG_R13, sp_off);
+                    jit_and_ri32(b, JREG_RAX, 127);
+                    jit_mov_rm64_sib(b, JREG_R10, JREG_RBX, JREG_RAX, 3U, CPU_OFF_STACK_CACHE);
+                }
+            }
+
+            uint32_t total_pops = (pop1 ? 1U : 0U) + (pop2 ? 1U : 0U);
+            jit_mov_ri32(b, JREG_RDI, (uint32_t)(hid & 3U));
+            jit_mov_ri32(b, JREG_RSI, 2U); /* bar_inc = 2 */
+            jit_mov_ri32(b, JREG_R11, total_pops);
+            jit_mov_ri32(b, JREG_R8, (k << 16) | slot);
+            jit_emit_call_stub(pc, pc->stubs->stub_block_write_pair, pc->isl_stub_block_write_pair);
+            if (total_pops != 0U) {
+                tos_is_fixnum = false;
+            }
+            k++;
+            continue;
+        }
 
         /* Peephole fusion: OP_PUSH (non-SP-pop) + OP_PUSH (FP/LP/IMM) -> single SP += 2 */
         if (hid == OP_PUSH && k + 1U < body_end && blk->hids[k + 1U] == OP_PUSH) {
@@ -2980,7 +3293,7 @@ static void jit_emit_block(JitPageCtx *pc, const JitBlock *blk, int32_t fallthro
         JitCC cc_true = emit_pred_cond(pc, &pc->slots[s_pred], h_pred, k_pred, s_pred,
                                        tos_is_fixnum, &p_delta);
         JitCC cc_nt = on_true ? (JitCC)(cc_true ^ 1U) : cc_true;
-        uint32_t j_nt = jit_jcc_rel32_ph(b, cc_nt);
+        uint32_t j_nt = jit_jcc_rel8_ph(b, cc_nt);
 
         if (delta == 0) {
             jit_emit_jmp_bail(pc, k_pred, s_pred);
@@ -2989,7 +3302,7 @@ static void jit_emit_block(JitPageCtx *pc, const JitBlock *blk, int32_t fallthro
             emit_branch_to_slot(pc, (int32_t)s_br + delta, blk->len, delta <= 0, -1);
         }
 
-        jit_patch_rel32(b, j_nt, b->pos);
+        jit_patch_rel8(b, j_nt, b->pos);
         emit_adjust_sp_and_reload(b, p_delta - (int32_t)ep);
         emit_branch_to_slot(pc, nt_slot, blk->len, false, fallthrough_slot);
         return;
@@ -3007,10 +3320,29 @@ static void jit_emit_block(JitPageCtx *pc, const JitBlock *blk, int32_t fallthro
  * 10. WHOLE-PAGE COMPILER ENTRYPOINT                                         *
  * ========================================================================== */
 
+static void jit_flush_push_chunk(IvoryJitBuf *b, const uint32_t *rel8_patches,
+                                 uint32_t cnt, JitReg dst_reg, int32_t base,
+                                 uint32_t island_off) {
+    if (cnt == 0U) {
+        return;
+    }
+    uint32_t tgt = b->pos;
+    for (uint32_t j = 0U; j < cnt; j++) {
+        jit_patch_rel8(b, rel8_patches[j], tgt);
+    }
+    jit_pop(b, dst_reg);
+    if (base == 128) {
+        jit_sub_ri32(b, dst_reg, -128);
+    } else if (base != 0) {
+        jit_add_ri32(b, dst_reg, base);
+    }
+    jit_jmp_to(b, island_off);
+}
+
 static bool jit_compile_page_pass(IvoryJitState *jit, IvoryJitPage *jp,
                                   const IvoryDecodedPage *dp, JitPageCtx *pc,
                                   uint32_t ppn_tag, uint64_t code_epoch,
-                                  bool seed_entries) {
+                                  uint32_t page_base_vma, bool seed_entries) {
     pc->slots = DPAGE_SLOTS(dp);
     pc->stubs = &jit->stubs;
     pc->num_relocs = 0U;
@@ -3024,39 +3356,48 @@ static bool jit_compile_page_pass(IvoryJitState *jit, IvoryJitPage *jp,
         pc->slot_offs[i] = -1;
     }
 
-    /* Emit compact page-local stub trampoline island at offset 0 (29 relocs total) */
-    pc->isl_slow_bail             = jit_emit_island_jmp(pc, jit->stubs.slow_bail);
-    pc->isl_cross_page            = jit_emit_island_jmp(pc, jit->stubs.cross_page);
-    pc->isl_cross_page_chk_irq    = jit_emit_island_jmp(pc, jit->stubs.cross_page_chk_irq);
-    pc->isl_exit_budget_slot      = jit_emit_island_jmp(pc, jit->stubs.exit_budget_slot);
-    pc->isl_exit_budget_pc        = jit_emit_island_jmp(pc, jit->stubs.exit_budget_pc);
-    pc->isl_exit_low_budget       = jit_emit_island_jmp(pc, jit->stubs.exit_low_budget);
-    pc->isl_exit_new_leader       = jit_emit_island_jmp(pc, jit->stubs.exit_new_leader);
-    pc->isl_stub_read_data        = jit_emit_island_jmp(pc, jit->stubs.stub_read_data);
-    pc->isl_stub_write_ram        = jit_emit_island_jmp(pc, jit->stubs.stub_write_ram);
-    pc->isl_stub_aref_1           = jit_emit_island_jmp(pc, jit->stubs.stub_aref_1);
-    pc->isl_stub_block_write      = jit_emit_island_jmp(pc, jit->stubs.stub_block_write);
-    pc->isl_stub_block_read       = jit_emit_island_jmp(pc, jit->stubs.stub_block_read);
-    pc->isl_stub_block_read_test  = jit_emit_island_jmp(pc, jit->stubs.stub_block_read_test);
-    pc->isl_stub_car              = jit_emit_island_jmp(pc, jit->stubs.stub_car);
-    pc->isl_stub_cdr              = jit_emit_island_jmp(pc, jit->stubs.stub_cdr);
-    pc->isl_stub_memory_read      = jit_emit_island_jmp(pc, jit->stubs.stub_memory_read);
-    pc->isl_stub_fast_aref_1      = jit_emit_island_jmp(pc, jit->stubs.stub_fast_aref_1);
-    pc->isl_stub_fw_call_indirect = jit_emit_island_jmp(pc, jit->stubs.stub_fw_call_indirect);
-    pc->isl_stub_start_call       = jit_emit_island_jmp(pc, jit->stubs.stub_start_call);
-    pc->isl_stub_rplaca           = jit_emit_island_jmp(pc, jit->stubs.stub_rplaca);
-    pc->isl_stub_rplacd           = jit_emit_island_jmp(pc, jit->stubs.stub_rplacd);
-    pc->isl_stub_rgetf            = jit_emit_island_jmp(pc, jit->stubs.stub_rgetf);
-    pc->isl_stub_aset_1           = jit_emit_island_jmp(pc, jit->stubs.stub_aset_1);
-    pc->isl_stub_store_conditional = jit_emit_island_jmp(pc, jit->stubs.stub_store_conditional);
-    pc->isl_stub_push_instance_var = jit_emit_island_jmp(pc, jit->stubs.stub_push_instance_var);
-    pc->isl_stub_take_values      = jit_emit_island_jmp(pc, jit->stubs.stub_take_values);
-    pc->isl_stub_finish_call_n    = jit_emit_island_jmp(pc, jit->stubs.stub_finish_call_n);
-    pc->isl_stub_return_single    = jit_emit_island_jmp(pc, jit->stubs.stub_return_single);
-    pc->isl_stub_return_multiple  = jit_emit_island_jmp(pc, jit->stubs.stub_return_multiple);
+    /* Emit only the 7 core islands at offset 0 (35 B vs 185 B); all 30 shared stubs
+     * are called/jumped directly via rel32 relocs (max 2048/page, avg ~60/page)! */
+    pc->isl_slow_bail               = jit_emit_island_jmp(pc, jit->stubs.slow_bail);
+    pc->isl_cross_page              = jit_emit_island_jmp(pc, jit->stubs.cross_page);
+    pc->isl_cross_page_chk_irq      = jit_emit_island_jmp(pc, jit->stubs.cross_page_chk_irq);
+    pc->isl_exit_budget_slot        = jit_emit_island_jmp(pc, jit->stubs.exit_budget_slot);
+    pc->isl_exit_budget_pc          = jit_emit_island_jmp(pc, jit->stubs.exit_budget_pc);
+    pc->isl_exit_low_budget         = jit_emit_island_jmp(pc, jit->stubs.exit_low_budget);
+    pc->isl_exit_new_leader         = jit_emit_island_jmp(pc, jit->stubs.exit_new_leader);
+    pc->isl_stub_read_data          = UINT32_MAX;
+    pc->isl_stub_write_ram          = UINT32_MAX;
+    pc->isl_stub_aref_1             = UINT32_MAX;
+    pc->isl_stub_block_write        = UINT32_MAX;
+    pc->isl_stub_block_write_pair   = UINT32_MAX;
+    pc->isl_stub_block_read         = UINT32_MAX;
+    pc->isl_stub_block_read_test    = UINT32_MAX;
+    pc->isl_stub_block_read_alu     = UINT32_MAX;
+    pc->isl_stub_block_read_shift   = UINT32_MAX;
+    pc->isl_stub_car                = UINT32_MAX;
+    pc->isl_stub_cdr                = UINT32_MAX;
+    pc->isl_stub_memory_read        = UINT32_MAX;
+    pc->isl_stub_memory_read_address = UINT32_MAX;
+    pc->isl_stub_memory_write       = UINT32_MAX;
+    pc->isl_stub_p_dpb              = UINT32_MAX;
+    pc->isl_stub_push_lexical_var   = UINT32_MAX;
+    pc->isl_stub_stack_blt_address  = UINT32_MAX;
+    pc->isl_stub_fast_aref_1        = UINT32_MAX;
+    pc->isl_stub_fw_call_indirect   = UINT32_MAX;
+    pc->isl_stub_start_call         = UINT32_MAX;
+    pc->isl_stub_rplaca             = UINT32_MAX;
+    pc->isl_stub_rplacd             = UINT32_MAX;
+    pc->isl_stub_rgetf              = UINT32_MAX;
+    pc->isl_stub_aset_1             = UINT32_MAX;
+    pc->isl_stub_store_conditional  = UINT32_MAX;
+    pc->isl_stub_push_instance_var  = UINT32_MAX;
+    pc->isl_stub_take_values        = UINT32_MAX;
+    pc->isl_stub_finish_call_n      = UINT32_MAX;
+    pc->isl_stub_return_single      = UINT32_MAX;
+    pc->isl_stub_return_multiple    = UINT32_MAX;
 
     /* Pass 1: identify all leaders (ext_leaders + optional OP_ENTRY_REST_* seeds) */
-    jit_find_leaders(pc, jp->ext_leaders, seed_entries);
+    jit_find_leaders(pc, jp->ext_leaders, seed_entries, page_base_vma);
 
     /* Pass 2 + Pass 3 (Hot Region): compile all leader basic blocks contiguously,
      * eliding fall-through jumps when a block ends by jumping to the next leader! */
@@ -3077,21 +3418,121 @@ static bool jit_compile_page_pass(IvoryJitState *jit, IvoryJitPage *jp,
         }
     }
 
-    /* Cold Tail 1: compact 8-byte non-leader stubs (grouped in chunks of 14 via rel8 -> jmp rel32) */
+    /* Cold Tail 1: ultra-compact 4-byte non-leader stubs (push imm8 + jmp rel8, 31/chunk!) */
     if (!pc->jb.oom && !pc->overflowed) {
-        uint32_t rel8_patches[14];
+        uint32_t rel8_patches[31];
         uint32_t chunk_cnt = 0U;
-        for (uint32_t s = 0U; s < 512U; s++) {
+        for (uint32_t s = 0U; s < 256U; s++) {
             if (pc->slot_offs[s] < 0) {
                 pc->slot_offs[s] = (int32_t)pc->jb.pos;
-                jit_mov_ri32(&pc->jb, JREG_R8, s);
+                jit_push_i8(&pc->jb, (int8_t)((int32_t)s - 128));
+                rel8_patches[chunk_cnt++] = jit_jmp_rel8_ph(&pc->jb);
+                if (chunk_cnt == 31U) {
+                    jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                                         JREG_R8, 128, pc->isl_exit_new_leader);
+                    chunk_cnt = 0U;
+                }
+            }
+        }
+        jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                             JREG_R8, 128, pc->isl_exit_new_leader);
+        chunk_cnt = 0U;
+        for (uint32_t s = 256U; s < 512U; s++) {
+            if (pc->slot_offs[s] < 0) {
+                pc->slot_offs[s] = (int32_t)pc->jb.pos;
+                jit_push_i8(&pc->jb, (int8_t)((int32_t)s - 384));
+                rel8_patches[chunk_cnt++] = jit_jmp_rel8_ph(&pc->jb);
+                if (chunk_cnt == 31U) {
+                    jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                                         JREG_R8, 384, pc->isl_exit_new_leader);
+                    chunk_cnt = 0U;
+                }
+            }
+        }
+        jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                             JREG_R8, 384, pc->isl_exit_new_leader);
+    }
+
+    /* Cold Tail 2: O(1) hash-deduplicated mid-block bailout stubs (4B for k==0, 8B chunked for k>0) */
+    if (!pc->jb.oom && !pc->overflowed && pc->num_bails > 0U) {
+        uint32_t ht_key[2048];
+        uint16_t ht_uid[2048];
+        uint32_t uniq_bi[2048];
+        uint32_t uniq_off[2048];
+        uint16_t bail_uid[JIT_MAX_BAIL_FIXUPS];
+        uint32_t num_uniq = 0U;
+        memset(ht_key, 0xFF, sizeof(ht_key));
+        for (uint32_t i = 0U; i < pc->num_bails; i++) {
+            uint32_t bi = pc->bails[i].bail_info;
+            uint32_t h = (bi ^ (bi >> 11) ^ (bi >> 16)) & 2047U;
+            uint16_t uid = UINT16_MAX;
+            for (uint32_t probe = 0U; probe < 2048U; probe++) {
+                uint32_t idx = (h + probe) & 2047U;
+                if (ht_key[idx] == bi) {
+                    uid = ht_uid[idx];
+                    break;
+                }
+                if (ht_key[idx] == UINT32_MAX) {
+                    if (num_uniq < 2048U) {
+                        uid = (uint16_t)num_uniq++;
+                        uniq_bi[uid] = bi;
+                        ht_key[idx] = bi;
+                        ht_uid[idx] = uid;
+                    }
+                    break;
+                }
+            }
+            bail_uid[i] = uid;
+        }
+
+        uint32_t rel8_patches[31];
+        uint32_t chunk_cnt = 0U;
+        /* Pass 2a: k == 0, slot 0..255 (4B/entry) */
+        for (uint32_t u = 0U; u < num_uniq; u++) {
+            if (uniq_bi[u] < 256U) {
+                uniq_off[u] = pc->jb.pos;
+                jit_push_i8(&pc->jb, (int8_t)((int32_t)uniq_bi[u] - 128));
+                rel8_patches[chunk_cnt++] = jit_jmp_rel8_ph(&pc->jb);
+                if (chunk_cnt == 31U) {
+                    jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                                         JREG_R8, 128, pc->isl_slow_bail);
+                    chunk_cnt = 0U;
+                }
+            }
+        }
+        jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                             JREG_R8, 128, pc->isl_slow_bail);
+
+        /* Pass 2b: k == 0, slot 256..511 (4B/entry) */
+        chunk_cnt = 0U;
+        for (uint32_t u = 0U; u < num_uniq; u++) {
+            if (uniq_bi[u] >= 256U && uniq_bi[u] < 512U) {
+                uniq_off[u] = pc->jb.pos;
+                jit_push_i8(&pc->jb, (int8_t)((int32_t)uniq_bi[u] - 384));
+                rel8_patches[chunk_cnt++] = jit_jmp_rel8_ph(&pc->jb);
+                if (chunk_cnt == 31U) {
+                    jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                                         JREG_R8, 384, pc->isl_slow_bail);
+                    chunk_cnt = 0U;
+                }
+            }
+        }
+        jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                             JREG_R8, 384, pc->isl_slow_bail);
+
+        /* Pass 2c: k > 0 (8B/entry, 14/chunk -> jmp isl_slow_bail) */
+        chunk_cnt = 0U;
+        for (uint32_t u = 0U; u < num_uniq; u++) {
+            if (uniq_bi[u] >= 512U) {
+                uniq_off[u] = pc->jb.pos;
+                jit_mov_ri32(&pc->jb, JREG_R8, uniq_bi[u]);
                 rel8_patches[chunk_cnt++] = jit_jmp_rel8_ph(&pc->jb);
                 if (chunk_cnt == 14U) {
                     uint32_t tgt = pc->jb.pos;
                     for (uint32_t j = 0U; j < chunk_cnt; j++) {
                         jit_patch_rel8(&pc->jb, rel8_patches[j], tgt);
                     }
-                    jit_jmp_to(&pc->jb, pc->isl_exit_new_leader);
+                    jit_jmp_to(&pc->jb, pc->isl_slow_bail);
                     chunk_cnt = 0U;
                 }
             }
@@ -3101,88 +3542,143 @@ static bool jit_compile_page_pass(IvoryJitState *jit, IvoryJitPage *jp,
             for (uint32_t j = 0U; j < chunk_cnt; j++) {
                 jit_patch_rel8(&pc->jb, rel8_patches[j], tgt);
             }
-            jit_jmp_to(&pc->jb, pc->isl_exit_new_leader);
+            jit_jmp_to(&pc->jb, pc->isl_slow_bail);
         }
-    }
 
-    /* Cold Tail 2: O(1) hash-deduplicated mid-block bailout stubs */
-    if (!pc->jb.oom && !pc->overflowed && pc->num_bails > 0U) {
-        uint32_t ht_key[2048];
-        uint32_t ht_off[2048];
-        memset(ht_key, 0xFF, sizeof(ht_key));
         for (uint32_t i = 0U; i < pc->num_bails; i++) {
-            uint32_t bi = pc->bails[i].bail_info;
-            uint32_t h = (bi ^ (bi >> 11) ^ (bi >> 16)) & 2047U;
-            uint32_t stub_pos = 0U;
-            bool found = false;
-            for (uint32_t probe = 0U; probe < 2048U; probe++) {
-                uint32_t idx = (h + probe) & 2047U;
-                if (ht_key[idx] == bi) {
-                    stub_pos = ht_off[idx];
-                    found = true;
-                    break;
-                }
-                if (ht_key[idx] == UINT32_MAX) {
-                    stub_pos = pc->jb.pos;
-                    jit_mov_ri32(&pc->jb, JREG_R8, bi);
-                    jit_jmp_to(&pc->jb, pc->isl_slow_bail);
-                    ht_key[idx] = bi;
-                    ht_off[idx] = stub_pos;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
+            uint32_t stub_pos;
+            if (bail_uid[i] != UINT16_MAX) {
+                stub_pos = uniq_off[bail_uid[i]];
+            } else {
                 stub_pos = pc->jb.pos;
-                jit_mov_ri32(&pc->jb, JREG_R8, bi);
+                jit_mov_ri32(&pc->jb, JREG_R8, pc->bails[i].bail_info);
                 jit_jmp_to(&pc->jb, pc->isl_slow_bail);
             }
             jit_patch_rel32(&pc->jb, pc->bails[i].patch_off, stub_pos);
         }
     }
 
-    /* Cold Tail 3: low-budget handoff stubs */
-    if (!pc->jb.oom && !pc->overflowed) {
+    /* Cold Tail 3: compact 4-byte low-budget handoff stubs (31/chunk) */
+    if (!pc->jb.oom && !pc->overflowed && pc->num_lb > 0U) {
+        uint32_t rel8_patches[31];
+        uint32_t chunk_cnt = 0U;
         for (uint32_t i = 0U; i < pc->num_lb; i++) {
-            uint32_t stub_pos = pc->jb.pos;
-            jit_mov_ri32(&pc->jb, JREG_R8, (uint32_t)pc->lb_fixups[i].slot);
-            jit_jmp_to(&pc->jb, pc->isl_exit_low_budget);
-            jit_patch_rel32(&pc->jb, pc->lb_fixups[i].patch_off, stub_pos);
+            uint32_t s = (uint32_t)pc->lb_fixups[i].slot;
+            if (s < 256U) {
+                uint32_t stub_pos = pc->jb.pos;
+                jit_push_i8(&pc->jb, (int8_t)((int32_t)s - 128));
+                rel8_patches[chunk_cnt++] = jit_jmp_rel8_ph(&pc->jb);
+                jit_patch_rel32(&pc->jb, pc->lb_fixups[i].patch_off, stub_pos);
+                if (chunk_cnt == 31U) {
+                    jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                                         JREG_R8, 128, pc->isl_exit_low_budget);
+                    chunk_cnt = 0U;
+                }
+            }
         }
+        jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                             JREG_R8, 128, pc->isl_exit_low_budget);
+        chunk_cnt = 0U;
+        for (uint32_t i = 0U; i < pc->num_lb; i++) {
+            uint32_t s = (uint32_t)pc->lb_fixups[i].slot;
+            if (s >= 256U) {
+                uint32_t stub_pos = pc->jb.pos;
+                jit_push_i8(&pc->jb, (int8_t)((int32_t)s - 384));
+                rel8_patches[chunk_cnt++] = jit_jmp_rel8_ph(&pc->jb);
+                jit_patch_rel32(&pc->jb, pc->lb_fixups[i].patch_off, stub_pos);
+                if (chunk_cnt == 31U) {
+                    jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                                         JREG_R8, 384, pc->isl_exit_low_budget);
+                    chunk_cnt = 0U;
+                }
+            }
+        }
+        jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                             JREG_R8, 384, pc->isl_exit_low_budget);
     }
 
-    /* Cold Tail 4: O(1) hash-deduplicated budget-exit-slot stubs */
+    /* Cold Tail 4: O(1) hash-deduplicated 4-byte budget-exit-slot stubs */
     if (!pc->jb.oom && !pc->overflowed && pc->num_bexit > 0U) {
         int32_t  ht_key[512];
-        uint32_t ht_off[512];
+        uint16_t ht_uid[512];
+        int32_t  uniq_ns[512];
+        uint32_t uniq_off[512];
+        uint16_t bexit_uid[JIT_MAX_BEXIT_FIXUPS];
+        uint32_t num_uniq = 0U;
         for (uint32_t k = 0U; k < 512U; k++) {
             ht_key[k] = INT32_MIN;
         }
         for (uint32_t i = 0U; i < pc->num_bexit; i++) {
             int32_t ns = pc->bexit[i].next_slot;
             uint32_t h = ((uint32_t)ns) & 511U;
-            uint32_t stub_pos = 0U;
-            bool found = false;
+            uint16_t uid = UINT16_MAX;
             for (uint32_t probe = 0U; probe < 512U; probe++) {
                 uint32_t idx = (h + probe) & 511U;
                 if (ht_key[idx] == ns) {
-                    stub_pos = ht_off[idx];
-                    found = true;
+                    uid = ht_uid[idx];
                     break;
                 }
                 if (ht_key[idx] == INT32_MIN) {
-                    stub_pos = pc->jb.pos;
-                    jit_mov_ri32(&pc->jb, JREG_RAX, (uint32_t)ns);
-                    jit_jmp_to(&pc->jb, pc->isl_exit_budget_slot);
-                    ht_key[idx] = ns;
-                    ht_off[idx] = stub_pos;
-                    found = true;
+                    if (num_uniq < 512U) {
+                        uid = (uint16_t)num_uniq++;
+                        uniq_ns[uid] = ns;
+                        ht_key[idx] = ns;
+                        ht_uid[idx] = uid;
+                    }
                     break;
                 }
             }
-            if (!found) {
+            bexit_uid[i] = uid;
+        }
+
+        uint32_t rel8_patches[31];
+        uint32_t chunk_cnt = 0U;
+        for (uint32_t u = 0U; u < num_uniq; u++) {
+            if (uniq_ns[u] >= -1 && uniq_ns[u] <= 254) {
+                uniq_off[u] = pc->jb.pos;
+                jit_push_i8(&pc->jb, (int8_t)(uniq_ns[u] - 127));
+                rel8_patches[chunk_cnt++] = jit_jmp_rel8_ph(&pc->jb);
+                if (chunk_cnt == 31U) {
+                    jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                                         JREG_RAX, 127, pc->isl_exit_budget_slot);
+                    chunk_cnt = 0U;
+                }
+            }
+        }
+        jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                             JREG_RAX, 127, pc->isl_exit_budget_slot);
+
+        chunk_cnt = 0U;
+        for (uint32_t u = 0U; u < num_uniq; u++) {
+            if (uniq_ns[u] >= 255 && uniq_ns[u] <= 510) {
+                uniq_off[u] = pc->jb.pos;
+                jit_push_i8(&pc->jb, (int8_t)(uniq_ns[u] - 383));
+                rel8_patches[chunk_cnt++] = jit_jmp_rel8_ph(&pc->jb);
+                if (chunk_cnt == 31U) {
+                    jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                                         JREG_RAX, 383, pc->isl_exit_budget_slot);
+                    chunk_cnt = 0U;
+                }
+            }
+        }
+        jit_flush_push_chunk(&pc->jb, rel8_patches, chunk_cnt,
+                             JREG_RAX, 383, pc->isl_exit_budget_slot);
+
+        for (uint32_t u = 0U; u < num_uniq; u++) {
+            if (uniq_ns[u] < -1 || uniq_ns[u] > 510) {
+                uniq_off[u] = pc->jb.pos;
+                jit_mov_ri32(&pc->jb, JREG_RAX, (uint32_t)uniq_ns[u]);
+                jit_jmp_to(&pc->jb, pc->isl_exit_budget_slot);
+            }
+        }
+
+        for (uint32_t i = 0U; i < pc->num_bexit; i++) {
+            uint32_t stub_pos;
+            if (bexit_uid[i] != UINT16_MAX) {
+                stub_pos = uniq_off[bexit_uid[i]];
+            } else {
                 stub_pos = pc->jb.pos;
-                jit_mov_ri32(&pc->jb, JREG_RAX, (uint32_t)ns);
+                jit_mov_ri32(&pc->jb, JREG_RAX, (uint32_t)pc->bexit[i].next_slot);
                 jit_jmp_to(&pc->jb, pc->isl_exit_budget_slot);
             }
             jit_patch_rel32(&pc->jb, pc->bexit[i].patch_off, stub_pos);
@@ -3210,13 +3706,15 @@ static bool jit_compile_page_pass(IvoryJitState *jit, IvoryJitPage *jp,
 
 static bool jit_compile_page(IvoryJitState *jit, IvoryJitPage *jp,
                              const IvoryDecodedPage *dp, uint32_t ppn_tag,
-                             uint64_t code_epoch) {
+                             uint64_t code_epoch, uint32_t page_base_vma) {
     JitPageCtx *pc = (JitPageCtx *)malloc(sizeof(JitPageCtx));
     if (pc == NULL) {
         return false;
     }
-    bool ok = jit_compile_page_pass(jit, jp, dp, pc, ppn_tag, code_epoch, false);
-    if (!ok) {
+    bool ok = jit_compile_page_pass(jit, jp, dp, pc, ppn_tag, code_epoch, page_base_vma, false);
+    if (ok) {
+        jp->new_leader_pending = 0U;
+    } else {
         jp->compile_failed = 1U;
     }
 
@@ -3254,18 +3752,21 @@ static inline void jit_dcache_bump_asm_l0_gen(IvoryDcache *dcache) {
 
 static inline void jit_dcache_ensure_ready(const IvoryCpu *cpu, IvoryMem *mem,
                                            IvoryDcache *dcache) {
-    if (IVORY_UNLIKELY(dcache->core_cookie != (uintptr_t)&ivory_dcache_flush ||
-                       dcache->cached_zone_oldspace != cpu->zone_oldspace ||
-                       dcache->cached_ephemeral_oldspace != cpu->ephemeral_oldspace)) {
-        if (dcache->core_cookie != (uintptr_t)&ivory_dcache_flush) {
-            memset(dcache->ic_map_cache, 0, sizeof(dcache->ic_map_cache));
-            memset(dcache->ic_map_plru, 0, sizeof(dcache->ic_map_plru));
-            if (dcache->jit != NULL) {
-                ivory_jit_destroy(dcache->jit);
-                dcache->jit = NULL;
-            }
+    if (IVORY_UNLIKELY(dcache->core_cookie != (uintptr_t)&ivory_dcache_flush)) {
+        memset(dcache->ic_map_cache, 0, sizeof(dcache->ic_map_cache));
+        memset(dcache->ic_map_plru, 0, sizeof(dcache->ic_map_plru));
+        if (dcache->jit != NULL) {
+            ivory_jit_destroy(dcache->jit);
+            dcache->jit = NULL;
         }
         ivory_dcache_flush(dcache);
+        dcache->cached_zone_oldspace = cpu->zone_oldspace;
+        dcache->cached_ephemeral_oldspace = cpu->ephemeral_oldspace;
+    } else if (IVORY_UNLIKELY(dcache->cached_zone_oldspace != cpu->zone_oldspace ||
+                              dcache->cached_ephemeral_oldspace != cpu->ephemeral_oldspace)) {
+        bool zc = (dcache->cached_zone_oldspace != cpu->zone_oldspace);
+        bool ec = (dcache->cached_ephemeral_oldspace != cpu->ephemeral_oldspace);
+        (void)ivory_dcache_invalidate_oldspace(dcache, zc, ec);
         dcache->cached_zone_oldspace = cpu->zone_oldspace;
         dcache->cached_ephemeral_oldspace = cpu->ephemeral_oldspace;
     }
@@ -3471,11 +3972,17 @@ IvoryStatus ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps) {
 
         if (IVORY_UNLIKELY(dcache->cached_zone_oldspace != cpu->zone_oldspace ||
                            dcache->cached_ephemeral_oldspace != cpu->ephemeral_oldspace)) {
-            ivory_dcache_flush(dcache);
+            bool zc = (dcache->cached_zone_oldspace != cpu->zone_oldspace);
+            bool ec = (dcache->cached_ephemeral_oldspace != cpu->ephemeral_oldspace);
+            bool any = ivory_dcache_invalidate_oldspace(dcache, zc, ec);
             dcache->cached_zone_oldspace = cpu->zone_oldspace;
             dcache->cached_ephemeral_oldspace = cpu->ephemeral_oldspace;
-            jit_dcache_bump_asm_l0_gen(dcache);
-            ivory_jit_bump_l0_gen(jit);
+            if (any) {
+                jit_dcache_bump_asm_l0_gen(dcache);
+                dcache->asm_l0_inval_epoch = dcache->inval_epoch;
+                ivory_jit_bump_l0_gen(jit);
+                jit->jit_l0_inval_ep = dcache->inval_epoch;
+            }
         }
 
         IvoryDecodedPage *dp = ivory_dcache_lookup_or_decode(
@@ -3503,6 +4010,7 @@ IvoryStatus ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps) {
             jp->hit_count = 0U;
             jp->compiled = 0U;
             jp->compile_failed = 0U;
+            jp->new_leader_pending = 0U;
             memset(jp->ext_leaders, 0, sizeof(jp->ext_leaders));
         }
 
@@ -3512,9 +4020,10 @@ IvoryStatus ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps) {
             /* Collect warm entry slots into ext_leaders BEFORE first compile so all
              * active functions on the page compile in ONE shot with zero arena churn! */
             jp->ext_leaders[slot_idx >> 6] |= (UINT64_C(1) << (slot_idx & 63U));
-            if (++jp->hit_count >= 48U) {
+            if (++jp->hit_count >= 32U) {
                 uint64_t code_epoch = mem->code_map_epoch ^ dcache->inval_epoch;
-                (void)jit_compile_page(jit, jp, dp, ppn_tag, code_epoch);
+                (void)jit_compile_page(jit, jp, dp, ppn_tag, code_epoch,
+                                       vpn << IVORY_PAGE_OFFSET_BITS);
             }
         }
 
@@ -3580,20 +4089,25 @@ IvoryStatus ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps) {
                 uint32_t ns = jctx.low_budget_slot & 511U;
                 uint64_t bit = UINT64_C(1) << (ns & 63U);
                 bool is_new = (t_jp->ext_leaders[ns >> 6] & bit) == 0U;
-                t_jp->ext_leaders[ns >> 6] |= bit;
+                if (is_new) {
+                    t_jp->ext_leaders[ns >> 6] |= bit;
+                    t_jp->new_leader_pending = 1U;
+                }
 
                 if (t_jp->hit_count < UINT16_MAX) {
                     t_jp->hit_count++;
                 }
                 uint16_t hc = t_jp->hit_count;
-                bool want_recomp = (hc == 64U || hc == 112U || hc == 240U ||
-                                    hc == 1024U || hc == 4096U || hc == 16384U);
-                (void)is_new;
+                /* NEVER recompile when !new_leader_pending! Batch genuinely new leaders at
+                 * sparse power-of-two milestones so sibling entries coalesce without thrash. */
+                bool want_recomp = (t_jp->new_leader_pending != 0U) &&
+                                   ((hc >= 64U && (hc & (hc - 1U)) == 0U) || hc == UINT16_MAX);
 
                 uint32_t live_ppn_tag = dcache->ppn_tags[t_set][t_way];
                 if (want_recomp && !t_jp->compile_failed && t_jp->ppn_tag == live_ppn_tag) {
                     uint64_t code_epoch = mem->code_map_epoch ^ dcache->inval_epoch;
-                    (void)jit_compile_page(jit, t_jp, jctx.asm_ctx.dpage, live_ppn_tag, code_epoch);
+                    (void)jit_compile_page(jit, t_jp, jctx.asm_ctx.dpage, live_ppn_tag,
+                                           code_epoch, jctx.asm_ctx.page_base_vma);
                 } else if (jctx.asm_ctx.rem_budget > 0U) {
                     /* Run remaining slice at full Zen 4 ASM speed while batching new leaders! */
                     uint32_t tail_vpn = jctx.asm_ctx.page_base_vma >> IVORY_PAGE_OFFSET_BITS;
