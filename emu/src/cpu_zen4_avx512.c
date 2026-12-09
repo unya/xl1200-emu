@@ -750,6 +750,8 @@ void ivory_decode_page_avx512(IvoryDecodedPage *dp, uint32_t ppn_tag,
         _mm512_storeu_si512((__m512i *)&slots[2U * w],      v_out0);
         _mm512_storeu_si512((__m512i *)&slots[2U * w + 8U], v_out1);
     }
+
+    ivory_decode_fuse_superinsns(dp);
 }
 
 #else /* !defined(__x86_64__) || defined(IVORY_FORCE_PORTABLE) */

@@ -556,6 +556,113 @@ void ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
             even_s->imm        = payload;
         }
     }
+
+    ivory_decode_fuse_superinsns(dp);
+}
+
+void ivory_decode_fuse_superinsns(IvoryDecodedPage *dp) {
+    if (!dp) {
+        return;
+    }
+    IvoryDecodedSlot *slots = DPAGE_SLOTS(dp);
+    /*
+     * Forward scan i = 0..510: fuse strictly forward intra-page pairs
+     * (s1 = slots[i].stride > 0, j = i + s1 < 512). Mutates ONLY
+     * slots[i].handler_id; slots[i].stride/aux/imm and slots[j] remain intact
+     * so jumps targeting j execute normally (and j may independently fuse with
+     * j + s2 without affecting slot[i], which reads only slot[j].imm/stride).
+     */
+    for (uint32_t i = 0U; i < 511U; i++) {
+        int8_t s1 = slots[i].stride;
+        if (s1 <= 0) {
+            continue;
+        }
+        uint32_t j = i + (uint32_t)s1;
+        if (j >= 512U) {
+            continue;
+        }
+        uint16_t h1 = slots[i].handler_id;
+        uint16_t h2 = slots[j].handler_id;
+        uint16_t fused = 0U;
+
+        switch (h1) {
+        case HANDLER_PUSH_FP:
+            switch (h2) {
+            case HANDLER_PUSH_FP:
+                fused = (uint16_t)HANDLER_SUPER_PUSH_FP_PUSH_FP;
+                break;
+            case OP_LDB:
+                fused = (uint16_t)HANDLER_SUPER_PUSH_FP_LDB;
+                break;
+            case OP_POINTER_PLUS:
+                fused = (uint16_t)HANDLER_SUPER_PUSH_FP_PTR_PLUS;
+                break;
+            case OP_TYPE_MEMBER_0:
+            case OP_TYPE_MEMBER_1:
+            case OP_TYPE_MEMBER_2:
+            case OP_TYPE_MEMBER_3:
+                fused = (uint16_t)HANDLER_SUPER_PUSH_FP_TYPE_MEMBER;
+                break;
+            case OP_BRANCH_FALSE:
+                fused = (uint16_t)HANDLER_SUPER_PUSH_FP_BR_FALSE;
+                break;
+            case OP_SET_TAG:
+                fused = (uint16_t)HANDLER_SUPER_PUSH_FP_SET_TAG;
+                break;
+            default:
+                break;
+            }
+            break;
+
+        case OP_TYPE_MEMBER_0:
+        case OP_TYPE_MEMBER_1:
+        case OP_TYPE_MEMBER_2:
+        case OP_TYPE_MEMBER_3:
+            if (h2 == OP_BRANCH_FALSE) {
+                fused = (uint16_t)HANDLER_SUPER_TYPE_MEMBER_BR_FALSE;
+            }
+            break;
+
+        case OP_EQ:
+            if (h2 == OP_BRANCH_FALSE) {
+                fused = (uint16_t)HANDLER_SUPER_EQ_BR_FALSE;
+            }
+            break;
+
+        case OP_LESSP:
+            if (h2 == OP_BRANCH_FALSE) {
+                fused = (uint16_t)HANDLER_SUPER_LESSP_BR_FALSE;
+            } else if (h2 == OP_BRANCH_TRUE) {
+                fused = (uint16_t)HANDLER_SUPER_LESSP_BR_TRUE;
+            }
+            break;
+
+        case OP_EQ_NO_POP:
+            if (h2 == OP_BRANCH_TRUE_AND_EXTRA_POP) {
+                fused = (uint16_t)HANDLER_SUPER_EQ_NP_BR_TRUE_XPOP;
+            }
+            break;
+
+        case OP_ZEROP:
+            if (h2 == OP_BRANCH_FALSE) {
+                fused = (uint16_t)HANDLER_SUPER_ZEROP_BR_FALSE;
+            }
+            break;
+
+        case OP_BLOCK_1_WRITE:
+            if (h2 == OP_BLOCK_1_WRITE) {
+                fused = (uint16_t)HANDLER_SUPER_BLOCK1_WRITE_PAIR;
+            }
+            break;
+
+        default:
+            break;
+        }
+
+        if (fused != 0U) {
+            slots[i].handler_id = fused;
+        }
+    }
 }
 
 IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t ppn_tag,

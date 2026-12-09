@@ -1035,6 +1035,23 @@ typedef enum IvoryHandlerId {
     HANDLER_MOVEM_SP_IDX                   = 282,
     HANDLER_SPEC_END                       = 282,
 
+    /* 283..295: Stage 2 (Option B) decode-time superinstructions */
+    HANDLER_SUPER_START                    = 283,
+    HANDLER_SUPER_PUSH_FP_PUSH_FP          = 283,
+    HANDLER_SUPER_PUSH_FP_LDB              = 284,
+    HANDLER_SUPER_PUSH_FP_PTR_PLUS         = 285,
+    HANDLER_SUPER_PUSH_FP_TYPE_MEMBER      = 286,
+    HANDLER_SUPER_PUSH_FP_BR_FALSE         = 287,
+    HANDLER_SUPER_PUSH_FP_SET_TAG          = 288,
+    HANDLER_SUPER_TYPE_MEMBER_BR_FALSE     = 289,
+    HANDLER_SUPER_EQ_BR_FALSE              = 290,
+    HANDLER_SUPER_LESSP_BR_FALSE           = 291,
+    HANDLER_SUPER_LESSP_BR_TRUE            = 292,
+    HANDLER_SUPER_EQ_NP_BR_TRUE_XPOP       = 293,
+    HANDLER_SUPER_ZEROP_BR_FALSE           = 294,
+    HANDLER_SUPER_BLOCK1_WRITE_PAIR        = 295,
+    HANDLER_SUPER_END                      = 295,
+
     HANDLER_TABLE_SIZE                     = 512
 } IvoryHandlerId;
 
@@ -1137,6 +1154,7 @@ static inline void ivory_dcache_invalidate_ppn(IvoryDcache *dcache, uint32_t ppn
 IvoryDcache      *ivory_dcache_init(void);
 void              ivory_dcache_destroy(IvoryDcache *dcache);
 void              ivory_dcache_flush(IvoryDcache *dcache);
+void              ivory_decode_fuse_superinsns(IvoryDecodedPage *dp);
 void              ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
                                            const IvoryWord *raw_page,
                                            uint32_t zone_oldspace,

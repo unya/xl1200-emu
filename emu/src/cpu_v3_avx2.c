@@ -389,6 +389,8 @@ void ivory_decode_page_avx2(IvoryDecodedPage *dp, uint32_t ppn_tag,
         _mm256_storeu_si256((__m256i *)&slots[2U * w],      out0);
         _mm256_storeu_si256((__m256i *)&slots[2U * w + 4U], out1);
     }
+
+    ivory_decode_fuse_superinsns(dp);
 }
 
 #else /* !defined(__x86_64__) || defined(IVORY_FORCE_PORTABLE) */

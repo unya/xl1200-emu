@@ -2063,6 +2063,21 @@ static IVORY_NOINLINE IvoryStatus cpu_run_threaded(IvoryCpu *cpu, uint64_t max_s
         [HANDLER_MOVEM_FP]                                 = &&L_op_movem,
         [HANDLER_MOVEM_LP]                                 = &&L_op_movem,
         [HANDLER_MOVEM_SP_IDX]                             = &&L_op_movem,
+
+        /* Stage 2 (Option B) superinstructions -> base op1 handler in C threaded loop */
+        [HANDLER_SUPER_PUSH_FP_PUSH_FP]                    = &&L_op_push,
+        [HANDLER_SUPER_PUSH_FP_LDB]                        = &&L_op_push,
+        [HANDLER_SUPER_PUSH_FP_PTR_PLUS]                   = &&L_op_push,
+        [HANDLER_SUPER_PUSH_FP_TYPE_MEMBER]                = &&L_op_push,
+        [HANDLER_SUPER_PUSH_FP_BR_FALSE]                   = &&L_op_push,
+        [HANDLER_SUPER_PUSH_FP_SET_TAG]                    = &&L_op_push,
+        [HANDLER_SUPER_TYPE_MEMBER_BR_FALSE]               = &&L_exec_stack,
+        [HANDLER_SUPER_EQ_BR_FALSE]                        = &&L_exec_stack,
+        [HANDLER_SUPER_LESSP_BR_FALSE]                     = &&L_exec_stack,
+        [HANDLER_SUPER_LESSP_BR_TRUE]                      = &&L_exec_stack,
+        [HANDLER_SUPER_EQ_NP_BR_TRUE_XPOP]                 = &&L_exec_stack,
+        [HANDLER_SUPER_ZEROP_BR_FALSE]                     = &&L_exec_stack,
+        [HANDLER_SUPER_BLOCK1_WRITE_PAIR]                  = &&L_exec_sys_sync,
     };
 
     IvoryMem *mem = cpu->mem;
@@ -2662,7 +2677,7 @@ L_exec_arith: {
     IvoryHalfwordInstr hw;
     hw.raw = cur.imm;
     IvoryStatus st = ivory_isa_exec_arith(cpu, hw);
-    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, false);
+    THREADED_FINISH_CALLOUT(st, (uint8_t)hw.stack_op.opcode, old_pc, false);
 }
 
 L_exec_lisp: {
@@ -2676,7 +2691,7 @@ L_exec_lisp: {
     bool need_reload = (dcache->inval_epoch != inv0) ||
                        (board != NULL && (board->dma_service_pending != 0U ||
                                           board->pv_idle_yield_us != 0U));
-    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, need_reload);
+    THREADED_FINISH_CALLOUT(st, (uint8_t)hw.stack_op.opcode, old_pc, need_reload);
 }
 
 L_exec_call: {
@@ -2687,7 +2702,7 @@ L_exec_call: {
     hw.raw = cur.imm;
     uint64_t inv0 = dcache->inval_epoch;
     IvoryStatus st = ivory_isa_exec_call(cpu, hw);
-    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, dcache->inval_epoch != inv0);
+    THREADED_FINISH_CALLOUT(st, (uint8_t)hw.stack_op.opcode, old_pc, dcache->inval_epoch != inv0);
 }
 
 L_exec_call_sync: {
@@ -2698,7 +2713,7 @@ L_exec_call_sync: {
     hw.raw = cur.imm;
     IvoryStatus st = ivory_isa_exec_call(cpu, hw);
     /* Returns/unbinds/catch-close may unmask IRQs, preempt_reg, or trace bits */
-    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, true);
+    THREADED_FINISH_CALLOUT(st, (uint8_t)hw.stack_op.opcode, old_pc, true);
 }
 
 L_exec_sys_fast: {
@@ -2709,7 +2724,7 @@ L_exec_sys_fast: {
     hw.raw = cur.imm;
     uint64_t inv0 = dcache->inval_epoch;
     IvoryStatus st = ivory_isa_exec_sys(cpu, hw);
-    THREADED_FINISH_CALLOUT(st, (uint8_t)cur.handler_id, old_pc, dcache->inval_epoch != inv0);
+    THREADED_FINISH_CALLOUT(st, (uint8_t)hw.stack_op.opcode, old_pc, dcache->inval_epoch != inv0);
 }
 
 L_exec_sys_sync: {
@@ -2718,7 +2733,7 @@ L_exec_sys_sync: {
     IvoryWord old_pc = cpu->pc;
     IvoryHalfwordInstr hw;
     hw.raw = cur.imm;
-    uint8_t sop = (uint8_t)cur.handler_id;
+    uint8_t sop = (uint8_t)hw.stack_op.opcode;
     uint64_t inv0 = dcache->inval_epoch;
     uint64_t cmep0 = mem->code_map_epoch;
     uint64_t mmio0 = (board != NULL) ? board->mmio_activity_count : 0U;
@@ -2934,7 +2949,9 @@ IVORY_NOINLINE int ivory_cpu_slow_trampoline(IvoryAsmLoopCtx *ctx, uint32_t slot
     uint8_t packed_op = 0U;
     bool force_exit = false;
 
-    if (hid < 256U || (hid >= HANDLER_SPEC_START && hid <= HANDLER_SPEC_END)) {
+    if (hid < 256U ||
+        (hid >= HANDLER_SPEC_START && hid <= HANDLER_SPEC_END) ||
+        (hid >= HANDLER_SUPER_START && hid <= HANDLER_SUPER_END)) {
         is_packed = true;
         packed_op = (hid < 256U) ? (uint8_t)hid : (uint8_t)((cur.imm >> 10) & 0xFFU);
         IvoryHalfwordInstr hw;
