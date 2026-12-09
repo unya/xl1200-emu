@@ -11,8 +11,12 @@
 #include "emu_os.h"
 #include "emu_io.h"
 #include "ivory_core_api.h"
+#include "ivory_framethrower.h"
 #include "ivory_snapshot.h"
 #include "test_rom_fixture.h"
+
+_Static_assert(IVORY_CORE_ABI_VERSION == 6U,
+               "test_snapshot_reload requires IvoryCoreApi ABI v6");
 
 #include <assert.h>
 #include <stdio.h>
@@ -1184,10 +1188,19 @@ static void test_dlopen_hot_reload(const char *so_path) {
     assert(ivory_core_loader_open(&loader, so_path, err, sizeof(err)) == IVORY_OK);
     assert(loader.api != NULL);
     assert(loader.api->abi_version == IVORY_CORE_ABI_VERSION);
+    assert(loader.api->abi_version == 6U);
     assert(loader.api->struct_size == sizeof(IvoryCoreApi));
     assert(loader.api->cpu_size == sizeof(IvoryCpu));
     assert(loader.api->mem_size == sizeof(IvoryMem));
     assert(loader.api->board_size == sizeof(MerlinBoard));
+    assert(loader.api->ft_ctx_version >= 1U);
+    assert(loader.api->ft_ctx_size > 0U);
+    assert(loader.api->vme_framethrower_attach_config != NULL);
+    assert(loader.api->vme_framethrower_validate != NULL);
+    assert(loader.api->vme_framethrower_has_active_lle != NULL);
+    assert(loader.api->vme_framethrower_ctx_meta != NULL);
+    assert(loader.api->vme_framethrower_ckpt_ctrl_size != NULL);
+    assert(loader.api->vme_framethrower_step_cycles != NULL);
     assert(loader.reload_count == 0U);
 
     MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
@@ -1285,6 +1298,541 @@ static void test_dlopen_hot_reload(const char *so_path) {
     emu_aligned_free(mem);
     emu_aligned_free(board);
     printf("PASS: test_dlopen_hot_reload\n");
+}
+
+/* ========================================================================== *
+ * TEST 7C: FRAMETHROWER COW REWIND, MEMORY ACCOUNTING & .snap HEAD RESET     *
+ * ========================================================================== */
+
+static uint32_t snap_ft_direct_pma(uint32_t vme_addr) {
+    return MERLIN_VME_DIRECT_BASE_PMA | ((vme_addr & UINT32_C(0x3FFFFFFF)) >> 2);
+}
+
+static uint32_t snap_ft_local_addr(uint32_t base, uint32_t slot, uint32_t dev_w) {
+    uint32_t word_off = FT_WORD_LOCAL_SLOT0_BASE | ((slot & 7U) << 20) |
+                        (dev_w & UINT32_C(0x000FFFFF));
+    return base + (word_off << 2);
+}
+
+static uint32_t snap_ft_global_addr(uint32_t base, uint32_t dev_w) {
+    uint32_t word_off = FT_WORD_GLOBAL_BASE | (dev_w & UINT32_C(0x000FFFFF));
+    return base + (word_off << 2);
+}
+
+static uint32_t snap_ft_mode_addr(uint32_t base, uint32_t seg, uint32_t seg_w) {
+    uint32_t word_off = ((seg & 7U) << 24) | (seg_w & UINT32_C(0x00FFFFFF));
+    return base + (word_off << 2);
+}
+
+static void snap_ft_write32(const IvoryCoreApi *api, IvoryMem *mem, uint32_t vme_addr, uint32_t v) {
+    assert(api->ivory_mem_raw_write_pma(
+               mem, snap_ft_direct_pma(vme_addr),
+               ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, v)) == IVORY_OK);
+}
+
+static uint32_t snap_ft_read32(const IvoryCoreApi *api, IvoryMem *mem, uint32_t vme_addr) {
+    IvoryWord w = {0};
+    assert(api->ivory_mem_raw_read_pma(mem, snap_ft_direct_pma(vme_addr), &w) == IVORY_OK);
+    return w.q.pointer;
+}
+
+static void snap_ft_load_counter_loop(const IvoryCoreApi *api, IvoryMem *mem,
+                                      uint32_t base, uint32_t num_photons) {
+    /* Authentic 3-word XL-8136/8137 loop on every board:
+     *   0x0000: 0x06810A01  cont ; addi r1, r1, 1
+     *   0x0001: 0x02FFFFFF  br #x0000
+     *   0x0002: 0x06E00000  nop (delay slot) */
+    for (uint32_t b = 0U; b < num_photons; b++) {
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_UCODE_BANK0_BASE + 0U),
+                        UINT32_C(0x06810A01));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_UCODE_BANK1_BASE + 0U), 0U);
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_UCODE_BANK0_BASE + 1U),
+                        UINT32_C(0x02FFFFFF));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_UCODE_BANK1_BASE + 1U), 0U);
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_UCODE_BANK0_BASE + 2U),
+                        UINT32_C(0x06E00000));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_UCODE_BANK1_BASE + 2U), 0U);
+    }
+    for (uint32_t b = 0U; b < num_photons; b++) {
+        uint32_t mc = snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_MAIN_CONTROL));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_MAIN_CONTROL),
+                        mc & ~(FT_MC_RUN | FT_MC_ASQ_RESET_N));
+    }
+    for (uint32_t b = 0U; b < num_photons; b++) {
+        uint32_t mc = snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_MAIN_CONTROL));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_MAIN_CONTROL),
+                        mc | FT_MC_ASQ_RESET_N | FT_MC_RUN);
+    }
+}
+
+static void test_framethrower_cow_rewind_and_snap_head_reset(const IvoryCoreApi *api) {
+    char tmp_dir[256];
+    emu_temp_dir(tmp_dir, sizeof(tmp_dir));
+    char snap_path[320];
+    snprintf(snap_path, sizeof(snap_path), "%s/test_ft_cow_%u.snap", tmp_dir, emu_pid());
+
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem    *mem   = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu    *cpu   = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
+    IvoryCheckpointStore store;
+
+    api->merlin_init(board, true);
+    assert(api->ivory_mem_init(mem, 16384U, board) == IVORY_OK);
+    api->ivory_cpu_init(cpu, mem);
+    assert(ivory_ckpt_init(&store, mem->ram_words, mem->vram_words) == IVORY_OK);
+    assert(api->merlin_io_write(board, MERLIN_VME_DIRECT_AM_PMA,
+                                ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+
+    const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE;
+    FrameThrowerConfig cfg;
+    vme_framethrower_config_init(&cfg);
+    cfg.boards = VME_FRAMETHROWER_BOARDS_4;
+    cfg.width  = 64U;
+    cfg.height = 32U;
+    cfg.mode   = FT_MODE_LLE;
+    assert(api->vme_framethrower_attach_config(board, base, &cfg, NULL) == IVORY_OK);
+
+    snap_ft_write32(api, mem, snap_ft_global_addr(base, FT_DEV_DISP_MEM_MODE_0 + 2U),
+                    FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+    snap_ft_load_counter_loop(api, mem, base, 4U);
+
+    /* Populate VRAM, Scratchpad, and step LLE ASQ 18 cycles before cp0 */
+    snap_ft_write32(api, mem, snap_ft_mode_addr(base, 2U, 10U), UINT32_C(0x44332211));
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 1U, 0x0050U), UINT32_C(0xCAFE0001));
+    assert(api->vme_framethrower_step_cycles(board, 18U) == 18U);
+
+    FrameThrowerBoardRegs regs_cp0;
+    FrameThrowerBoardStatus bst_cp0;
+    assert(api->vme_framethrower_get_board_regs(board, 0U, &regs_cp0));
+    assert(api->vme_framethrower_get_board_status(board, 0U, &bst_cp0));
+    assert(regs_cp0.r[1] > 0U && bst_cp0.cycle_count >= 18U);
+    cpu->instr_count = 100U;
+
+    uint32_t cp0 = 0U, cp1 = 0U;
+    assert(ivory_ckpt_take(&store, cpu, mem, board, api, "ft-cp0", false, &cp0) == IVORY_OK);
+    const IvoryCheckpoint *c0 = ivory_ckpt_find_by_id(&store, cp0);
+    assert(c0 != NULL && c0->ft_ctrl_blob != NULL && c0->ft_ctrl_len > 0U);
+    assert(c0->ft_page_count == 4U * 2144U);
+    uint64_t mem_bytes_cp0 = ivory_ckpt_memory_bytes(&store);
+    assert(mem_bytes_cp0 >= (uint64_t)c0->ft_ctrl_len + UINT64_C(4096));
+
+    /* Mutate VRAM (new page), Scratchpad (new page), microcode (0x0010), and step 18 more cycles */
+    snap_ft_write32(api, mem, snap_ft_mode_addr(base, 2U, 10U), UINT32_C(0x88776655));
+    snap_ft_write32(api, mem, snap_ft_mode_addr(base, 2U, 8192U), UINT32_C(0xAABBCCDD));
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 1U, 0x0050U), UINT32_C(0xCAFE0002));
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 0x0010U),
+                    UINT32_C(0x06E00000));
+    assert(api->vme_framethrower_step_cycles(board, 18U) == 18U);
+
+    FrameThrowerBoardRegs regs_cp1;
+    FrameThrowerBoardStatus bst_cp1;
+    assert(api->vme_framethrower_get_board_regs(board, 0U, &regs_cp1));
+    assert(api->vme_framethrower_get_board_status(board, 0U, &bst_cp1));
+    assert(regs_cp1.r[1] > regs_cp0.r[1]);
+    assert(bst_cp1.cycle_count > bst_cp0.cycle_count);
+    cpu->instr_count = 200U;
+
+    assert(ivory_ckpt_take(&store, cpu, mem, board, api, "ft-cp1", false, &cp1) == IVORY_OK);
+    uint64_t mem_bytes_cp1 = ivory_ckpt_memory_bytes(&store);
+    assert(mem_bytes_cp1 > mem_bytes_cp0);
+    /* Sparse COW: total memory must stay far below 2x flat 34 MiB copy */
+    assert(mem_bytes_cp1 < (UINT64_C(8) * 1024U * 1024U));
+
+    /* Clobber live FT state and rewind to cp0 */
+    snap_ft_write32(api, mem, snap_ft_mode_addr(base, 2U, 10U), UINT32_C(0xDEADBEEF));
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 1U, 0x0050U), UINT32_C(0xBAD0BAD0));
+    assert(api->vme_framethrower_step_cycles(board, 30U) == 30U);
+
+    assert(ivory_ckpt_restore(&store, cp0, cpu, mem, board, api) == IVORY_OK);
+    assert(cpu->instr_count == 100U);
+    assert(snap_ft_read32(api, mem, snap_ft_mode_addr(base, 2U, 10U)) == UINT32_C(0x44332211));
+    assert(snap_ft_read32(api, mem, snap_ft_mode_addr(base, 2U, 8192U)) == 0U);
+    assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, 1U, 0x0050U)) == UINT32_C(0xCAFE0001));
+    assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 0x0010U)) == 0U);
+
+    FrameThrowerBoardRegs regs_rew;
+    FrameThrowerBoardStatus bst_rew;
+    assert(api->vme_framethrower_get_board_regs(board, 0U, &regs_rew));
+    assert(api->vme_framethrower_get_board_status(board, 0U, &bst_rew));
+    assert(regs_rew.r[1] == regs_cp0.r[1]);
+    assert(bst_rew.cycle_count == bst_cp0.cycle_count);
+
+    /* Deterministic rewind replay: stepping 18 cycles from restored cp0 must match cp1 exactly */
+    assert(api->vme_framethrower_step_cycles(board, 18U) == 18U);
+    assert(api->vme_framethrower_get_board_regs(board, 0U, &regs_rew));
+    assert(api->vme_framethrower_get_board_status(board, 0U, &bst_rew));
+    assert(regs_rew.r[1] == regs_cp1.r[1]);
+    assert(bst_rew.cycle_count == bst_cp1.cycle_count);
+
+    /* Forward restore to cp1 and save .snap (VME0 -> VFT0 v3) */
+    assert(ivory_ckpt_restore(&store, cp1, cpu, mem, board, api) == IVORY_OK);
+    assert(snap_ft_read32(api, mem, snap_ft_mode_addr(base, 2U, 10U)) == UINT32_C(0x88776655));
+    assert(snap_ft_read32(api, mem, snap_ft_mode_addr(base, 2U, 8192U)) == UINT32_C(0xAABBCCDD));
+    assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 0x0010U)) ==
+           UINT32_C(0x06E00000));
+    assert(ivory_snap_save_file(snap_path, cpu, mem, board, &store, api) == IVORY_OK);
+
+    /* Mutate live state, load .snap, then immediately take a COW checkpoint to verify
+     * .snap-load head_ft_pages reset + mark_all_dirty captured the loaded FT pages cleanly */
+    snap_ft_write32(api, mem, snap_ft_mode_addr(base, 2U, 10U), UINT32_C(0x11111111));
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 1U, 0x0050U), UINT32_C(0x22222222));
+    assert(ivory_snap_load_file(snap_path, cpu, mem, board, &store, api) == IVORY_OK);
+    assert(snap_ft_read32(api, mem, snap_ft_mode_addr(base, 2U, 10U)) == UINT32_C(0x88776655));
+    assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, 1U, 0x0050U)) == UINT32_C(0xCAFE0002));
+
+    uint32_t cp_post_snap = 0U;
+    assert(ivory_ckpt_take(&store, cpu, mem, board, api, "post-snap", false, &cp_post_snap) == IVORY_OK);
+    snap_ft_write32(api, mem, snap_ft_mode_addr(base, 2U, 10U), UINT32_C(0x99999999));
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 1U, 0x0050U), UINT32_C(0x88888888));
+    assert(ivory_ckpt_restore(&store, cp_post_snap, cpu, mem, board, api) == IVORY_OK);
+    assert(snap_ft_read32(api, mem, snap_ft_mode_addr(base, 2U, 10U)) == UINT32_C(0x88776655));
+    assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, 1U, 0x0050U)) == UINT32_C(0xCAFE0002));
+
+    ivory_ckpt_destroy(&store);
+    api->ivory_mem_destroy(mem);
+    api->merlin_destroy(board);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
+    emu_unlink_file(snap_path);
+    printf("PASS: test_framethrower_cow_rewind_and_snap_head_reset\n");
+}
+
+static void test_framethrower_next_ca_isr_and_ramdac_lanes(const IvoryCoreApi *api) {
+    /* Regression test: verify ASQ next_ca<31> (intr_level == 1 inside ISR) AND
+     * all 4 per-lane Bt461 RAMDAC indirect address bytes (ramdac_addr_lo/hi[0..3])
+     * survive BOTH IvoryCheckpoint COW take/restore AND VFT0 v3 serialize/deserialize
+     * (plus .snap file round-trip) bit-identically. */
+    char tmp_dir[256];
+    emu_temp_dir(tmp_dir, sizeof(tmp_dir));
+    char snap_path[320];
+    snprintf(snap_path, sizeof(snap_path), "%s/test_ft_isr_ramdac_%u.snap", tmp_dir, emu_pid());
+
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem    *mem   = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu    *cpu   = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
+    IvoryCheckpointStore store;
+
+    api->merlin_init(board, true);
+    assert(api->ivory_mem_init(mem, 16384U, board) == IVORY_OK);
+    api->ivory_cpu_init(cpu, mem);
+    assert(ivory_ckpt_init(&store, mem->ram_words, mem->vram_words) == IVORY_OK);
+    assert(api->merlin_io_write(board, MERLIN_VME_DIRECT_AM_PMA,
+                                ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+
+    const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE;
+    FrameThrowerConfig cfg;
+    vme_framethrower_config_init(&cfg);
+    cfg.boards = VME_FRAMETHROWER_BOARDS_4;
+    cfg.width  = 64U;
+    cfg.height = 32U;
+    cfg.mode   = FT_MODE_LLE;
+    assert(api->vme_framethrower_attach_config(board, base, &cfg, NULL) == IVORY_OK);
+
+    /* Board 0 program: enable EXT4 with .ibr=0x80000100, enter ISR @0x140 (CA<31>=1)
+     * and loop incrementing r1 inside ISR so intr_level==1 and next_ca<31>==1. */
+    const uint32_t base_prog[] = {
+        UINT32_C(0x06400100), /* cont ; ldhi r0, 0x0100 */
+        UINT32_C(0x06608000), /* cont ; mhwhi r0, 0x8000 */
+        UINT32_C(0x00207800), /* mov .ibr, r0 */
+        UINT32_C(0x06400000), /* cont ; ldhi r0, 0x0000 */
+        UINT32_C(0x0660FC10), /* cont ; mhwhi r0, 0xFC10 (TOS=31 + MEN + EXT4EN) */
+        UINT32_C(0x00204000), /* mov .ssr, r0 */
+        UINT32_C(0x02000000), /* br 0 */
+        UINT32_C(0x06E00000)  /* cont ; nop */
+    };
+    for (uint32_t i = 0U; i < (uint32_t)(sizeof(base_prog) / sizeof(base_prog[0])); i++) {
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + i),
+                        base_prog[i]);
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK1_BASE + i), 0U);
+    }
+    for (uint32_t v = 0U; v < 16U; v++) {
+        uint32_t va = 0x100U + v * 4U;
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + va + 0U),
+                        UINT32_C(0x02000000) | ((0x140U - va) & UINT32_C(0x00FFFFFF)));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK1_BASE + va + 0U), 0U);
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + va + 1U),
+                        UINT32_C(0x06E00000));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK1_BASE + va + 1U), 0U);
+    }
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 0x140U),
+                    UINT32_C(0x06810A01)); /* cont ; addi r1, r1, 1 */
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK1_BASE + 0x140U), 0U);
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 0x141U),
+                    UINT32_C(0x02FFFFFF)); /* br -1 -> 0x140 (stays at CA<31>=1) */
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK1_BASE + 0x141U), 0U);
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK0_BASE + 0x142U),
+                    UINT32_C(0x06E00000)); /* nop */
+    snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_UCODE_BANK1_BASE + 0x142U), 0U);
+
+    /* Idle self-loop on boards 1..3 */
+    for (uint32_t b = 1U; b < 4U; b++) {
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_UCODE_BANK0_BASE + 0U),
+                        UINT32_C(0x02000000));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_UCODE_BANK1_BASE + 0U), 0U);
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_UCODE_BANK0_BASE + 1U),
+                        UINT32_C(0x06E00000));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_UCODE_BANK1_BASE + 1U), 0U);
+    }
+
+    /* Reset & start all 4 boards, assert EXT4 on board 0, step into ISR loop */
+    for (uint32_t b = 0U; b < 4U; b++) {
+        uint32_t mc = snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_MAIN_CONTROL));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_MAIN_CONTROL),
+                        mc & ~(FT_MC_RUN | FT_MC_ASQ_RESET_N));
+    }
+    for (uint32_t b = 0U; b < 4U; b++) {
+        uint32_t mc = snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_MAIN_CONTROL));
+        uint32_t extra = (b == 0U) ? FT_MC_INTERRUPT : 0U;
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_MAIN_CONTROL),
+                        mc | FT_MC_ASQ_RESET_N | FT_MC_RUN | extra);
+    }
+    assert(api->vme_framethrower_step_cycles(board, 24U) == 24U);
+
+    FrameThrowerBoardRegs regs_saved;
+    assert(api->vme_framethrower_get_board_regs(board, 0U, &regs_saved));
+    assert(regs_saved.intr_level == 1U);
+    assert((regs_saved.next_ca & UINT32_C(0x80000000)) != 0U);
+    assert(regs_saved.r[1] > 0U);
+
+    /* Program distinct per-lane RAMDAC low/high indirect addresses on all 4 boards */
+    const uint32_t exp_lo[4] = {
+        UINT32_C(0x11223344), UINT32_C(0x55667788),
+        UINT32_C(0x99AABBCC), UINT32_C(0xDDEEFF12)
+    };
+    const uint32_t exp_hi[4] = {
+        UINT32_C(0x03020100), UINT32_C(0x00030201),
+        UINT32_C(0x01000302), UINT32_C(0x02010003)
+    };
+    for (uint32_t b = 0U; b < 4U; b++) {
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_0), exp_lo[b]);
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_1), exp_hi[b]);
+        assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_0)) == exp_lo[b]);
+        assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_1)) == exp_hi[b]);
+    }
+
+    /* 1. Capture BOTH COW checkpoint AND direct VFT0 v3 blob AND .snap file */
+    uint32_t cp_isr = 0U;
+    assert(ivory_ckpt_take(&store, cpu, mem, board, api, "ft-isr-ramdac", false, &cp_isr) == IVORY_OK);
+
+    size_t vft_need = api->vme_framethrower_serialize(board, NULL, 0U);
+    assert(vft_need > 0U);
+    uint8_t *vft_buf = (uint8_t *)malloc(vft_need);
+    assert(vft_buf != NULL);
+    assert(api->vme_framethrower_serialize(board, vft_buf, vft_need) == vft_need);
+    assert(ivory_snap_save_file(snap_path, cpu, mem, board, &store, api) == IVORY_OK);
+
+    /* 2. Clobber live ASQ (drop intr_level=0, next_ca<31>=0) and wipe RAMDAC lanes */
+    {
+        uint32_t mc0 = snap_ft_read32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL),
+                        mc0 & ~(FT_MC_RUN | FT_MC_ASQ_RESET_N | FT_MC_INTERRUPT));
+        for (uint32_t b = 0U; b < 4U; b++) {
+            snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_0), 0U);
+            snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_1), 0U);
+        }
+        FrameThrowerBoardRegs regs_clob;
+        assert(api->vme_framethrower_get_board_regs(board, 0U, &regs_clob));
+        assert(regs_clob.intr_level == 0U && (regs_clob.next_ca & UINT32_C(0x80000000)) == 0U);
+    }
+
+    /* 3. Verify COW restore preserves next_ca<31> AND per-lane RAMDAC addresses bit-identically */
+    assert(ivory_ckpt_restore(&store, cp_isr, cpu, mem, board, api) == IVORY_OK);
+    {
+        FrameThrowerBoardRegs regs_cow;
+        assert(api->vme_framethrower_get_board_regs(board, 0U, &regs_cow));
+        assert(regs_cow.intr_level == 1U);
+        assert(regs_cow.ca == regs_saved.ca);
+        assert(regs_cow.next_ca == regs_saved.next_ca);
+        assert((regs_cow.next_ca & UINT32_C(0x80000000)) != 0U);
+        assert(regs_cow.r[1] == regs_saved.r[1]);
+        for (uint32_t b = 0U; b < 4U; b++) {
+            assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_0)) == exp_lo[b]);
+            assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_1)) == exp_hi[b]);
+        }
+        /* Resumed execution must stay in ISR (intr_level==1, next_ca<31>==1) */
+        assert(api->vme_framethrower_step_cycles(board, 6U) == 6U);
+        assert(api->vme_framethrower_get_board_regs(board, 0U, &regs_cow));
+        assert(regs_cow.intr_level == 1U);
+        assert((regs_cow.next_ca & UINT32_C(0x80000000)) != 0U);
+        assert(regs_cow.r[1] > regs_saved.r[1]);
+    }
+
+    /* 4. Clobber again and verify direct VFT0 v3 deserialize preserves both bit-identically */
+    {
+        uint32_t mc0 = snap_ft_read32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL),
+                        mc0 & ~(FT_MC_RUN | FT_MC_ASQ_RESET_N | FT_MC_INTERRUPT));
+        for (uint32_t b = 0U; b < 4U; b++) {
+            snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_0), 0U);
+            snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_1), 0U);
+        }
+    }
+    assert(api->vme_framethrower_deserialize(board, vft_buf, vft_need) == IVORY_OK);
+    {
+        FrameThrowerBoardRegs regs_v3;
+        assert(api->vme_framethrower_get_board_regs(board, 0U, &regs_v3));
+        assert(regs_v3.intr_level == 1U);
+        assert(regs_v3.ca == regs_saved.ca);
+        assert(regs_v3.next_ca == regs_saved.next_ca);
+        assert((regs_v3.next_ca & UINT32_C(0x80000000)) != 0U);
+        assert(regs_v3.r[1] == regs_saved.r[1]);
+        for (uint32_t b = 0U; b < 4U; b++) {
+            assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_0)) == exp_lo[b]);
+            assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_1)) == exp_hi[b]);
+        }
+        assert(api->vme_framethrower_step_cycles(board, 6U) == 6U);
+        assert(api->vme_framethrower_get_board_regs(board, 0U, &regs_v3));
+        assert(regs_v3.intr_level == 1U);
+        assert((regs_v3.next_ca & UINT32_C(0x80000000)) != 0U);
+        assert(regs_v3.r[1] > regs_saved.r[1]);
+    }
+
+    /* 5. Clobber again and verify full .snap file load preserves both bit-identically */
+    {
+        uint32_t mc0 = snap_ft_read32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL));
+        snap_ft_write32(api, mem, snap_ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL),
+                        mc0 & ~(FT_MC_RUN | FT_MC_ASQ_RESET_N | FT_MC_INTERRUPT));
+        for (uint32_t b = 0U; b < 4U; b++) {
+            snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_0), 0U);
+            snap_ft_write32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_1), 0U);
+        }
+    }
+    assert(ivory_snap_load_file(snap_path, cpu, mem, board, &store, api) == IVORY_OK);
+    {
+        FrameThrowerBoardRegs regs_snap;
+        assert(api->vme_framethrower_get_board_regs(board, 0U, &regs_snap));
+        assert(regs_snap.intr_level == 1U);
+        assert(regs_snap.ca == regs_saved.ca);
+        assert(regs_snap.next_ca == regs_saved.next_ca);
+        assert((regs_snap.next_ca & UINT32_C(0x80000000)) != 0U);
+        for (uint32_t b = 0U; b < 4U; b++) {
+            assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_0)) == exp_lo[b]);
+            assert(snap_ft_read32(api, mem, snap_ft_local_addr(base, b, FT_DEV_RAMDAC_CTRL_1)) == exp_hi[b]);
+        }
+    }
+
+    free(vft_buf);
+    ivory_ckpt_destroy(&store);
+    api->ivory_mem_destroy(mem);
+    api->merlin_destroy(board);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
+    emu_unlink_file(snap_path);
+    printf("PASS: test_framethrower_next_ca_isr_and_ramdac_lanes\n");
+}
+
+/* ========================================================================== *
+ * TEST 8B: PRE-UNLOAD ft_ctx_version/size GUARD & LIVE LLE HOT-RELOAD        *
+ * ========================================================================== */
+
+static uint32_t g_spoof_ft_ver  = 0U;
+static uint32_t g_spoof_ft_size = 0U;
+
+static bool spoof_ft_ctx_meta(const MerlinBoard *board, uint32_t *out_ver, uint32_t *out_size) {
+    (void)board;
+    if (out_ver) {
+        *out_ver = g_spoof_ft_ver;
+    }
+    if (out_size) {
+        *out_size = g_spoof_ft_size;
+    }
+    return true;
+}
+
+static void test_framethrower_abi6_reload_and_ctx_guard(const char *so_path) {
+    IvoryCoreLoader loader;
+    memset(&loader, 0, sizeof(loader));
+    char err[256] = {0};
+
+    assert(ivory_core_loader_open(&loader, so_path, err, sizeof(err)) == IVORY_OK);
+    assert(loader.api != NULL && loader.api->abi_version == 6U);
+
+    MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
+    IvoryMem    *mem   = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
+    IvoryCpu    *cpu   = (IvoryCpu *)alloc_page_aligned(sizeof(IvoryCpu));
+
+    loader.api->merlin_init(board, true);
+    assert(loader.api->ivory_mem_init(mem, 16384U, board) == IVORY_OK);
+    loader.api->ivory_cpu_init(cpu, mem);
+    assert(loader.api->merlin_io_write(board, MERLIN_VME_DIRECT_AM_PMA,
+                                       ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+
+    const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE;
+    FrameThrowerConfig cfg;
+    vme_framethrower_config_init(&cfg);
+    cfg.boards = VME_FRAMETHROWER_BOARDS_4;
+    cfg.width  = 64U;
+    cfg.height = 32U;
+    cfg.mode   = FT_MODE_LLE;
+    assert(loader.api->vme_framethrower_attach_config(board, base, &cfg, NULL) == IVORY_OK);
+
+    uint32_t real_ver = 0U, real_size = 0U;
+    assert(loader.api->vme_framethrower_ctx_meta(board, &real_ver, &real_size));
+    assert(real_ver == loader.api->ft_ctx_version);
+    assert(real_size == loader.api->ft_ctx_size);
+
+    /* Load active LLE microcode loop and step before reload */
+    snap_ft_load_counter_loop(loader.api, mem, base, 4U);
+    assert(loader.api->vme_framethrower_has_active_lle(board));
+    assert(loader.api->vme_framethrower_step_cycles(board, 24U) == 24U);
+
+    FrameThrowerBoardRegs regs_pre;
+    FrameThrowerStatus st_pre;
+    assert(loader.api->vme_framethrower_get_board_regs(board, 0U, &regs_pre));
+    assert(loader.api->vme_framethrower_get_status(board, &st_pre));
+    assert(st_pre.lle_active && regs_pre.r[1] > 0U);
+
+    /* 1. Pre-unload ft_ctx_version mismatch MUST abort before dlclose */
+    const IvoryCoreApi *real_api = loader.api;
+    IvoryCoreApi spoof_api = *real_api;
+    spoof_api.vme_framethrower_ctx_meta = spoof_ft_ctx_meta;
+    void *orig_dl = loader.dl_handle;
+
+    g_spoof_ft_ver  = real_ver + 1U;
+    g_spoof_ft_size = real_size;
+    loader.api = &spoof_api;
+    err[0] = '\0';
+    assert(ivory_core_loader_reload_checked(&loader, NULL, board, err, sizeof(err)) ==
+           IVORY_ERR_BAD_FORMAT);
+    assert(strstr(err, "FrameThrower ctx mismatch") != NULL);
+    assert(loader.dl_handle == orig_dl && loader.reload_count == 0U);
+
+    /* 2. Pre-unload ft_ctx_size mismatch MUST abort before dlclose */
+    g_spoof_ft_ver  = real_ver;
+    g_spoof_ft_size = real_size + 64U;
+    err[0] = '\0';
+    assert(ivory_core_loader_reload_checked(&loader, NULL, board, err, sizeof(err)) ==
+           IVORY_ERR_BAD_FORMAT);
+    assert(strstr(err, "FrameThrower ctx mismatch") != NULL);
+    assert(loader.dl_handle == orig_dl && loader.reload_count == 0U);
+
+    /* 3. Restore real API -> live reload_checked succeeds while LLE is active,
+     *    .on_rebind rebuilds derived uop_cache, and LLE keeps executing cleanly */
+    loader.api = real_api;
+    assert(ivory_core_loader_reload_checked(&loader, NULL, board, err, sizeof(err)) == IVORY_OK);
+    assert(loader.reload_count == 1U);
+    loader.api->vme_bus_rebind_ops(board->vme);
+
+    assert(loader.api->vme_framethrower_has_active_lle(board));
+    assert(loader.api->vme_framethrower_step_cycles(board, 24U) == 24U);
+
+    FrameThrowerBoardRegs regs_post;
+    FrameThrowerStatus st_post;
+    assert(loader.api->vme_framethrower_get_board_regs(board, 0U, &regs_post));
+    assert(loader.api->vme_framethrower_get_status(board, &st_post));
+    assert(st_post.lle_active);
+    assert(regs_post.r[1] > regs_pre.r[1]);
+    assert(st_post.total_asq_cycles > st_pre.total_asq_cycles);
+
+    loader.api->ivory_mem_destroy(mem);
+    loader.api->merlin_destroy(board);
+    ivory_core_loader_close(&loader);
+    emu_aligned_free(cpu);
+    emu_aligned_free(mem);
+    emu_aligned_free(board);
+    printf("PASS: test_framethrower_abi6_reload_and_ctx_guard\n");
 }
 
 /* ========================================================================== *
@@ -1471,11 +2019,14 @@ int main(void) {
     test_pma_and_vma_watchpoints(loader.api);
     test_snap_file_save_load_and_corruption(loader.api);
     test_multibank_cow_and_snap_v2_and_v1_compat(loader.api);
+    test_framethrower_cow_rewind_and_snap_head_reset(loader.api);
+    test_framethrower_next_ca_isr_and_ramdac_lanes(loader.api);
 
     ivory_core_loader_close(&loader);
 
-    /* Test 8 manages its own open/reload/failure/close lifecycle */
+    /* Test 8 & 8B manage their own open/reload/failure/close lifecycle */
     test_dlopen_hot_reload(so_path);
+    test_framethrower_abi6_reload_and_ctx_guard(so_path);
 
     /* Test 9: 10M genuine fep330/rom.dump lockstep (portable vs avx2 ASM + mid-run reload) */
     test_zen4_asm_10m_lockstep_and_reload(so_path);

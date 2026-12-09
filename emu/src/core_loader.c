@@ -13,7 +13,7 @@
 #include "emu_os.h"
 #include "ivory_core_api.h"
 
-_Static_assert(IVORY_CORE_ABI_VERSION == 5U, "core_loader expects Ivory Core ABI v5");
+_Static_assert(IVORY_CORE_ABI_VERSION == 6U, "core_loader expects Ivory Core ABI v6");
 
 #include <errno.h>
 #include <stdarg.h>
@@ -185,6 +185,11 @@ static bool validate_core_api(const IvoryCoreApi *api, char *err_buf, size_t err
                 api->board_size, sizeof(MerlinBoard));
         return false;
     }
+    if (api->ft_ctx_version == 0U || api->ft_ctx_size == 0U) {
+        set_err(err_buf, err_cap, "IvoryCoreApi invalid FrameThrower ctx metadata (v%u/%uB)",
+                api->ft_ctx_version, api->ft_ctx_size);
+        return false;
+    }
     if (!api->ivory_mem_init || !api->ivory_mem_destroy || !api->ivory_mem_peek_pma ||
         !api->ivory_mem_peek_vma || !api->ivory_cpu_init || !api->ivory_cpu_reset ||
         !api->ivory_cpu_step || !api->ivory_cpu_run || !api->merlin_init ||
@@ -207,7 +212,19 @@ static bool validate_core_api(const IvoryCoreApi *api, char *err_buf, size_t err
         !api->vme_ivfb_head_count || !api->vme_ivfb_save_state ||
         !api->vme_ivfb_load_state || !api->vme_framethrower_attach ||
         !api->vme_framethrower_set_sync_size || !api->vme_framethrower_serialize ||
-        !api->vme_framethrower_deserialize || !api->vme_framethrower_get_status) {
+        !api->vme_framethrower_deserialize || !api->vme_framethrower_get_status ||
+        !api->vme_framethrower_attach_config || !api->vme_framethrower_validate ||
+        !api->vme_framethrower_has_active_lle || !api->vme_framethrower_ctx_meta ||
+        !api->vme_framethrower_ckpt_ctrl_size || !api->vme_framethrower_ckpt_save_ctrl ||
+        !api->vme_framethrower_ckpt_validate_ctrl || !api->vme_framethrower_ckpt_restore_ctrl ||
+        !api->vme_framethrower_ckpt_page_count || !api->vme_framethrower_ckpt_take_dirty_mask ||
+        !api->vme_framethrower_ckpt_read_page || !api->vme_framethrower_ckpt_write_page ||
+        !api->vme_framethrower_ckpt_mark_all_dirty || !api->vme_framethrower_ckpt_post_restore ||
+        !api->vme_framethrower_get_board_status || !api->vme_framethrower_get_board_regs ||
+        !api->vme_framethrower_get_hazards || !api->vme_framethrower_get_switch_log ||
+        !api->vme_framethrower_disasm_asq || !api->vme_framethrower_disasm_words ||
+        !api->vme_framethrower_read_spad || !api->vme_framethrower_debug_step ||
+        !api->vme_framethrower_step_cycles) {
         set_err(err_buf, err_cap, "IvoryCoreApi missing required function pointers");
         return false;
     }
@@ -233,8 +250,10 @@ IvoryStatus ivory_core_loader_open(IvoryCoreLoader *loader, const char *so_path,
     return ivory_core_loader_reload(loader, so_path, err_buf, err_cap);
 }
 
-IvoryStatus ivory_core_loader_reload(IvoryCoreLoader *loader, const char *so_path_or_null,
-                                     char *err_buf, size_t err_cap) {
+IvoryStatus ivory_core_loader_reload_checked(IvoryCoreLoader *loader,
+                                             const char *so_path_or_null,
+                                             const MerlinBoard *board_or_null,
+                                             char *err_buf, size_t err_cap) {
     if (!loader) {
         set_err(err_buf, err_cap, "invalid NULL loader");
         return IVORY_ERR_INVALID_ARG;
@@ -305,6 +324,23 @@ IvoryStatus ivory_core_loader_reload(IvoryCoreLoader *loader, const char *so_pat
         return IVORY_ERR_BAD_FORMAT;
     }
 
+    /* Pre-unload FrameThrower context layout guard: abort before unloading old core */
+    if (board_or_null != NULL && loader->api != NULL &&
+        loader->api->vme_framethrower_ctx_meta != NULL) {
+        uint32_t live_ver = 0U;
+        uint32_t live_size = 0U;
+        if (loader->api->vme_framethrower_ctx_meta(board_or_null, &live_ver, &live_size)) {
+            if (new_api->ft_ctx_version != live_ver || new_api->ft_ctx_size != live_size) {
+                set_err(err_buf, err_cap,
+                        "FrameThrower ctx mismatch (live v%u/%uB vs new v%u/%uB); reload aborted",
+                        live_ver, live_size, new_api->ft_ctx_version, new_api->ft_ctx_size);
+                emu_dlclose(handle);
+                (void)emu_unlink_file(tmp_path);
+                return IVORY_ERR_BAD_FORMAT;
+            }
+        }
+    }
+
     /* Validation passed — unload previous handle BEFORE deleting temp image (Win32 lock rule) */
     bool was_loaded = (loader->dl_handle != NULL);
     if (loader->owned_dl && loader->dl_handle != NULL) {
@@ -327,6 +363,11 @@ IvoryStatus ivory_core_loader_reload(IvoryCoreLoader *loader, const char *so_pat
     snprintf(loader->active_tmp_path, sizeof(loader->active_tmp_path), "%s", tmp_path);
 
     return IVORY_OK;
+}
+
+IvoryStatus ivory_core_loader_reload(IvoryCoreLoader *loader, const char *so_path_or_null,
+                                     char *err_buf, size_t err_cap) {
+    return ivory_core_loader_reload_checked(loader, so_path_or_null, NULL, err_buf, err_cap);
 }
 
 void ivory_core_loader_close(IvoryCoreLoader *loader) {

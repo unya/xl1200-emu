@@ -2,74 +2,82 @@
 
 This guide summarizes the execution architecture, host-to-board command-queue protocol, microcode delivery format, and emulation strategy for the **Symbolics FrameThrower (Photon + AVP)** VMEbus color graphics and video subsystem.
 
-Everything below derives from disassembling all 16 Genera 8.3 `.ibin` drivers in `genera-original/sys.sct/color/framethrower/` plus `ifep/i328-framethrower.sync.~1~` and `microload-74.ibin` using [`tools/ivasm/`](ivory-assembler.md). For complete register bitfields, ID PROM layouts, AVP register tables, and per-opcode packet schemas, see **[Volume 7 — VMEbus Color Graphics](hardware-reference/07-vme-color-graphics.md)**; for the C11 emulator roadmap, see [`docs/color-graphics-plan.md`](color-graphics-plan.md).
+Everything below derives from disassembling all 16 Genera 8.3 `.ibin` drivers in `genera-original/sys.sct/color/framethrower/` plus `ifep/i328-framethrower.sync.~1~` and `microload-74.ibin` using [`tools/ivasm/`](ivory-assembler.md), together with the primary Photon (internal codename **Iguana**) hardware architecture specifications. For complete register bitfields, ID PROM layouts, AVP register tables, and per-opcode packet schemas, see **[Volume 7 — VMEbus Color Graphics](hardware-reference/07-vme-color-graphics.md)**; for shipped Milestones 4a–4c see [`docs/color-graphics-plan.md`](color-graphics-plan.md), and for the proposed strict 4-board ASQ LLE & optional TI `TMS34082` FPU design see [`docs/designs/framethrower-lle-design.md`](designs/framethrower-lle-design.md).
 
 ---
 
 ## 1. Hardware Execution Pipelines (Three Cooperating Engines per Photon Board)
 
-A FrameThrower system connects **1–4 Photon boards** (`8 MB` VRAM each: 1 board = 8-bit unfolded or 32-bit `:FOLDED`; 4 boards = 32-bit R/G/B/A synchronized over the frontplane / baby backplane interboard bus) plus optional **AVP** video boards (`NTSC/PAL-AVP`, `601-AVP`, `UNIVERSAL-AVP`).
+A FrameThrower (internal codename **Iguana**) system connects **1–4 Photon boards** (`8 MB` VRAM and `32 KW` Scratchpad SRAM each, `12 MHz` production ASQ clock: 1 board = 8-bit unfolded `4K×2K` or 32-bit `:FOLDED` `2K×1K`; 4 boards = 32-bit `4K×2K` R/G/B/A synchronized over the P3 interboard bus) plus optional **AVP** video boards (`NTSC/PAL-AVP`, `601-AVP`, `UNIVERSAL-AVP`). The VMEbus interface is **slave-only A32/D32 with BLT and read-ahead** (no VME master DMA), responding to all 6 A32 Address Modifiers (`AM = 0x09..0x0B, 0x0D..0x0F`) over a dynamic `16..128 MW` (`64..512 MiB`) aperture (`MAIN-CONTROL.SYSTEM-SIZE<7:5>`).
 
 ```mermaid
 flowchart LR
-    HOST["XL1200 Host (Merlin-II VMEbus A32D32, AM=0x09)"]
+    HOST["XL1200 Host (Merlin-II VMEbus A32D32+BLT Slave, AM=0x09..0x0F)"]
 
-    subgraph PHOTON["Photon Board (8 MB VRAM, 1-4 boards)"]
+    subgraph PHOTON["Photon / Iguana Board (8 MB VRAM, 1-4 boards)"]
         direction TB
-        DP["1. Direct VME -> 8x Drawing Processors (DPs)<br/>DISPLAY-MEMORY-MODE-0..7, MODE-0 ALU/Masks<br/>Fill Windows (+0x80000 / +0x100000 / +0x180000)"]
-        ASQ["2. Address Sequencer (ASQ)<br/>Weitek XL-8136 PSU + XL-8137 IPU + Photon ASQ ASIC<br/>56-bit Microcode (32b XL-8000 + 24b Bank 1), Opt XL-3132 FPU"]
-        SPAD["Scratchpad SRAM (+0x00800000 / Broadcast +0x00700000)<br/>*MAIN-QUEUE* (0x2000..0x401B)<br/>*VERTICAL-QUEUE* (0x1800..0x1FFF)<br/>*BIT-QUEUE* (0x1000..0x17FF)"]
-        VRAM["8 MB VRAM<br/>(Plane / Pixel / Component / Folded)"]
-        VDP["3. Video Display Processor (VDP)<br/>2x L1A3707 VDP + 10-word BIT Scanout<br/>4x Brooktree Bt462KG135 RAMDACs + Bt438KC"]
+        DP["1. Direct VME -> 8x Drawing Processors (DPs)\nDISPLAY-MEMORY-MODE-0..7, Proc 0-1 Masks/Fill (no VME RMW)\nFill Windows (+0x80000 / +0x100000 / +0x180000)"]
+        ASQ["2. Address Sequencer (ASQ, 12 MHz)\nWeitek XL-8136 PSU + XL-8137 IPU + Photon ASQ ASIC\n56-bit Microcode (32b XL-8000 + 24b Bank 1), Opt TI TMS34082 FPU"]
+        SPAD["32 KW Scratchpad SRAM (+0x00800000 / Global +0x00700000)\n*FPU-SCRATCH* (TMS34082 code+data), *BIT-QUEUE*,\n*VERTICAL-QUEUE*, *MAIN-QUEUE*"]
+        VRAM["8 MB VRAM\n(Plane / Packed / Pixel / Component / Strip / Folded)"]
+        VDP["3. Video Display Processor (VDP)\n2x L1A3707 VDP + Per-Scanline Sync EXT1 / BIT Scanout\n4x Brooktree Bt462KG135 (Bt461-compat) RAMDACs + Bt438KC"]
     end
 
     HOST -->|"VRAM / MODE-0 Fill"| DP --> VRAM
     HOST -->|"BAR2 Block Write + Atomic Opcode"| SPAD
     SPAD <-->|"Ring Consumer / Sync"| ASQ
-    ASQ <-->|"2D / 3D / Compositing"| VRAM
-    SPAD -->|"BIT Descriptors"| VDP
+    ASQ <-->|"2D / 3D / Compositing (Proc 2-3 RMW)"| VRAM
+    SPAD -->|"VDP/RAMDAC DMA & BIT"| VDP
     VRAM --> VDP --> OUT["RGB / Sync Output (or DVC -> AVP)"]
 ```
 
 Each Photon board runs **three distinct hardware pipelines**:
 
 ### 1.1 Direct VMEbus → Drawing Processor (DP) Pixel Pipeline (`MODE-0..7` + 8× `L1A3686` DPs)
-- Each Photon carries **8× `L1A3686 PHOTON DP` Drawing Processors** (`DP-CONFIGURATION.DPS-PER-BOARD = 8-DPS`), one per bitplane (`component * 8 + 0..7`).
-- Eight VME address-translation segments (`DISPLAY-MEMORY-MODE-0..7` at `+0x00840200..207`, `#o41001000`) map host accesses into VRAM as `PLANE` (1-bit, `0x10B`), `2-BIT`, `4-BIT`, `8-BIT`, `16-BIT`, `PIXEL` (32-bit RGBA, `0x00B`), `COMPONENT` (`0x20B`), or `MODE-0` DP/Fill space (`FILL/DP-ACCESS = 1`).
-- Four independent **DP process contexts (`0..3`)** hold:
+- Each Photon carries **8× `L1A3686 PHOTON DP` Drawing Processors** (`DP-CONFIGURATION`: `<4:0>` `BITPLANE`, `<5>` `REGISTER-READ-ENA`, `<10:6>` one-hot `DPS-PER-BOARD` = `0x100` for `8-DPS`, `<12:11>` `DP-REV`, `<31:24>` `WRITE-ENABLES<7:0>` writable only while `MAIN-CONTROL.DP-ENABLE<0> = 0`), one per bitplane (`component * 8 + 0..7`).
+- Eight VME address-translation segments (`DISPLAY-MEMORY-MODE-0..7` at `+0x00840200..207`, `#o41001000`) map host accesses into VRAM as `PLANE` (1-bit, `0x10B`), `2-BIT`, `4-BIT`, `8-BIT`, `16-BIT`, `PIXEL` (32-bit RGBA, `0x104`), `8/16-BIT COMPONENT` (`0x106`/`0x107`, replicating one byte 4× or halfword 2×), or `MODE-0` DP/Fill space (`FILL/DP-ACCESS = 1`, occupying the low `2 MW` `0x000000..0x1FFFFF`; `0x200000..0x6FFFFF` is unused). ASQ memory accesses also support **Strip Mode** (`mode 5`).
+- Four independent **DP process contexts (`0..3`)** — **Processes `0..1` for VMEbus** (`DP-ALU<12:8>` hardwired `0`) and **Processes `2..3` for ASQ & framegrabber** — hold:
   - `PLANE-MASK-0..3`
-  - `DP-ALU-0..3` (8-bit 3-argument boolean truth table: `<3:0>` for mask=1, `<7:4>` for mask=0, plus bit `<13>` `FOLDED`)
+  - `DP-ALU-0..3` (8-bit 3-argument boolean truth table `<7:0>`, ASQ/FG source/mask/dest routing `<12:8>`, and `<13>` `FOLDED`)
   - `FILL-DATA-A-0..3` (foreground) and `FILL-DATA-B-0..3` (background)
-  - `SOURCE-SHIFT-CONTROL` and `MASK-SHIFT-CONTROL` barrel shifters
-- Writing 1-bit masks to the `MODE-0` hardware Fill windows (`FILL-EXPAND` `+0x80000`, `FILL-MASK` `+0x100000`, `FILL-INVERSE` `+0x180000`) expands 32 pixels per VME word directly through `DP-ALU` and `PLANE-MASK` — even when `remote-drawing-enabled = nil`.
+  - 12 component-addressed **Draw-Data** (`+24..29`) and **Draw-Data-Increment** (`+16..21`) registers (8-bit components `0..3`, 16-bit components `0/1` and `2/3`), `DRAW-DATA-CONTROL` (`+23`), 3× `32×8` Source/Mask/Dest RAM/FIFOs, and `SOURCE-SHIFT-CONTROL` / `MASK-SHIFT-CONTROL` (`+30..31`) 64→32 barrel shifters
+- **No VMEbus-initiated RMW & Fill-Mode Semantics**: Photon board hardware does **not** support VMEbus-initiated read-modify-write (RMW) boolean ALU cycles (`DP-ALU<7:0>` must be `0x55` `SETA` for VME processes `0..1`; full 3-argument DP boolean RMW runs under ASQ control in processes `2..3`). Writing 1-bit masks to the `MODE-0` Fill windows (`FILL-EXPAND` `+0x80000`, `FILL-MASK` `+0x100000`, `FILL-INVERSE` `+0x180000`) expands 32 pixels per VME word using `PLANE-MASK` and Fill write-enables (`FILL-MASK`: `1`→`FILL-DATA-A`, reads `0x00000000`; `FILL-INVERSE`: `0`→`FILL-DATA-A`, reads `0xFFFFFFFF`; `FILL-EXPAND`: `1`→`A` / `0`→`B`, reads `0x00000000`). In **1-board folded mode**, each DP holds 4 logical plane-mask bits (stride-4 across physical pixels), and folded Fill writes consume only **8 bits per cycle** (selected by `addr<1:0>`, updating 8 logical 32-bit pixels = 32 physical bytes per write, requiring 4 consecutive writes for 32 logical pixels).
+- **Multi-board read ownership**: Global device space (`+0x007xxxxx`) broadcasts writes to all `GLOBAL-ACCESS-ENA=1` boards and performs **byte-lane-sliced Global Reads** (each board with `GLOBAL-ACCESS-ENA=1` and `GLOBAL-READ-ENA=1` drives only its `COMPONENT<4:3>` byte lane), whereas MODE-0 full-copy DP register reads are driven onto VMEbus by the board with `MAIN-CONTROL.COMPONENT<4:3> = 0` (internally by the DP with `REGISTER-READ-ENA<5> = 1`).
 
 ### 1.2 Address Sequencer (ASQ) Microcoded Execution Pipeline
-- Confirmed from Photon board photography (`PCBA 170857`, `S/N 388`, 1990) and Weitek XL-Series documentation, the **ASQ** combines a **Weitek `XL-8136` Program Sequencing Unit (PSU)**, a **Weitek `XL-8137` 32-bit Integer Processing Unit (IPU)**, and Symbolics' custom **`PHOTON ASQ` companion ASIC**, executing **56-bit horizontal microinstructions** from a 32 KW+ dual-bank store:
-  - `MICROCODE-BANK-0` (`+0x00880000`): bits `<31:0>` — native **32-bit Weitek `XL-8136` + `XL-8137`** instruction word (long sequencer/transfer ops or 8-bit sequencer op + 24-bit IPU op).
-  - `MICROCODE-BANK-1` (`+0x008C0000`): bits `<55:32>` (stored in `<23:0>`) — **24-bit Photon horizontal control word** (scratchpad read/write strobes `<19:18>`, Difference Engine `<17>`, DP Addr Gen `<16>`, Addr Gen `<21:20>`, Pixel Pipe `<15:7>`, DP command `<5:0>`).
-- Controlled via `MAIN-CONTROL` (`+0x00840300`): `RUN <18>`, `ASQ-RESET <8>` (active-low; reset starts at PC `0`), `SINGLE-STEP <9>`, and `ASQ-COMMUNICATION` (`+0x0084020C`, 4-bit ASQ/Bus status nibbles).
-- **Internal Microarchitecture** (confirmed across both board silicon and register/diagnostic opcodes `91..226` in `command-queue.ibin`):
+- Confirmed from Photon board photography (`PCBA 170857`, `S/N 388`, 1990), primary Photon/Iguana hardware specifications, and Weitek XL-Series documentation, the **ASQ** runs at **12 MHz (`83 ns`)** in production (10 MHz prototype, 12.5 MHz design goal) and combines a **Weitek `XL-8136` Program Sequencing Unit (PSU)**, a **Weitek `XL-8137` 32-bit Integer Processing Unit (IPU)**, and Symbolics' custom **`PHOTON ASQ` companion ASIC**, executing **56-bit horizontal microinstructions** from a live-accessible `32 KW` dual-bank SRAM (VMEbus R/W while running steals 2 cycles via `STALL`; ASQ can also write its own microcode with 2 wait states):
+  - `MICROCODE-BANK-0` (`+0x00880000`): bits `<31:0>` — native **32-bit Weitek `XL-8136` + `XL-8137`** instruction word (long sequencer/transfer ops or 8-bit sequencer op + 24-bit IPU op). `cop` (`uCBUS<23:21>=111, <10>=0`) does not drive a Weitek coprocessor; instead `uCBUS<20:19>` muxes 4 hardware signals onto `XL-8136 FPCN` (`0`=Interboard Src Ready, `1`=Interboard Dst Ready, `2`=Diff Eng Sign, `3`=FPU `COINT`).
+  - `MICROCODE-BANK-1` (`+0x008C0000`): bits `<55:32>` (stored in `<23:0>`) — **24-bit Photon horizontal control word**:
+    - `<5:0>` `uMEM/DP<5:0>` (4-group display memory & DP control: Misc, Explicit-RAS, CAS-read, CAS-write; overridden as 5-bit AD Bus write address `0o100 | <4:0>` when `<23>=1`)
+    - `<6>` `uNO-PREEMPT` (inhibits external IRQs, elevates arbiter priority, overrides `MAIN-CONTROL.RUN=0` and `SINGLE-STEP`; max 4 consecutive cycles)
+    - `<13:7>` `uPIXEL-PATH<6:0>` (8-bit Multiplier Input Bus source mux, DP external mask clock, Interboard Data Bus write, and Multiplier FG/BG/Matte destination)
+    - `<15:14>` `uPIXEL-PIPE<1:0>` (advance popped DP RAM/FIFO data into pixel path)
+    - `<16>` `uDP-ADDR-GEN`, `<17>` `uDIFF-ENG` (also clocks DP Draw Data Increment when `DRAW-DATA-INC-ENA=1`)
+    - `<20:18>` `uMISC<2:0>` (3-bit enum: `0`=nop, `1`=Local Dev Write, `2`=Local Dev Read, `3`=Sync Ack, `4`=Bus IRQ Ack, `5`=VDRAM DSF split shift-reg, `6`=Soft-Matte-to-D-Bus, `7`=Framegrabber Ack)
+    - `<21>` `uADDR-GEN` (1-bit Memory Address Generator enable), `<22>` spare, `<23>` `uALT-AD-BUS-ADDR` (single-cycle AD Bus register write)
+- Controlled via `MAIN-CONTROL` (`+0x00840300`): `RUN <18>`, `ASQ-RESET <8>` (active-low; resets PC to `0` without halting), `SINGLE-STEP <9>` (auto-clears `RUN` after 1 instruction unless `uNO-PREEMPT` is asserted), `INTERRUPT <19>` (host→ASQ level-triggered `EXT4` interrupt cleared by `uMISC=4`), and `ASQ-COMMUNICATION` (`+0x0084020C`, `<3:0>` ASQ→host RO, `<7:4>` host→ASQ R/W).
+- **Internal Microarchitecture** (confirmed across board silicon, hardware specs, and register/diagnostic opcodes `91..226` in `command-queue.ibin`):
   - **Weitek `XL-8137` 36×32 register file**: `R0..R31` + 4 shadow/banked registers (`R28P..R31P` swapped via `swbank`), plus `.psr`, `.adr`, `.am`, `.al`, `.flr`, `.sar`, context-saved in Scratchpad `*REGISTER-SAVE-RESTORE*` (`0x401C..0x403B`).
-  - **Weitek `XL-8136` sequencer state**: 32-deep hardware call/loop stack, `.ssr`, `.tim`, `.iea`, `.ifa`, `.brk`, `.ibr`, `bsrstk` (`0x0A`) dynamic stack-call dispatch, and `brc` (`bf`/`bt`) / `endloop` (`endloop.f`/`endloop.t`) conditional polarity (`c=0` false, `c=1` true).
-  - **Custom `PHOTON ASQ` external registers** (accessed via `XL-8136` external register transfers `extn`): **Difference Engine**, **Address Generator**, **DP Address Generator**, **Pixel Multiplier**, **Framegrabber counters**, and **Sync/Blank Timing**.
-  - Optional **Weitek `XL-3132` (`WTL 3132`) FPU** (144-pin PGA socket, `FPU-CONTROL` `+0x008403C0`, scratch area `*FPU-SCRATCH*` `0x0000..0x0FFF`) for 3D transforms (`opcodes 270..271, 283..284, 287`).
+  - **Weitek `XL-8136` sequencer state & dual Read FIFOs**: 32-deep hardware call/loop stack, `.ssr`, `.tim`, `.iea`, `.ifa`, `.brk`, `.ibr`, `bsrstk` (`0x0A`) dynamic stack-call dispatch, `brc`/`endloop` conditional polarity (`c=0` false, `c=1` true), and **two independent 3-word Read Data Path FIFOs** indexed by `CA<31>` (`ASQ INTR LEVEL`, separating base code from ISRs; +3 cycles fast / +4 cycles slow local reads).
+  - **Custom `PHOTON ASQ` external registers** (accessed via `XL-8136` `extn` or `uALT-AD-BUS-ADDR`): **Difference Engine**, **Address Generator**, **DP Address Generator**, **Pixel Multiplier** (with exact `/254` sign-aware `pix-mult-prod-fudged` rounding), **Framegrabber counters** (`EXT2`/`uMISC=7`), **Sync/Blank Timing** (`EXT1`/`uMISC=3`), **Bus Communication**, and **Refresh Count Reset** (`#o137`).
+  - **Optional TI `TMS34082` FPU** (144-pin PGA socket): 64-bit floating-point graphics processor running in **host-independent mode** directly out of shared **32 KW Scratchpad SRAM** starting at `0x0000` (`*FPU-SCRATCH*`), controlled by `FPU-CONTROL.FPU-RESET<20>` (`+0x008403C0`; `1`=reset/halt, `0`=run), polled by ASQ via `FPCN` `COINT` (`cop #xF80000`), and probed by `CHECK-FOR-FPU` executing a short Scratchpad program — used for 3D transforms (`opcodes 270..271, 283..284, 287`).
 - **Full Disassembly**: `tools/ivasm/bin/ivasm disasm-asq` decodes **100% (`153,198 / 153,198` words across all `344` records incl. `248` diagnostics, `0` unknown)** of `microload-74.ibin` (both Rev 1 `< 400` and Rev 2 `>= 400` builds) and `i328-framethrower.sync.~1~` (`418 / 418` words). See [Volume 7 §8.4](hardware-reference/07-vme-color-graphics.md#84-decoded-56-bit-asq-microinstruction-isa-weitek-xl-8136--xl-8137--photon-bank-1) for the full ISA breakdown and external register map.
 
-### 1.3 Video Display Processor (`2× L1A3707` VDP) + Block Index Table (BIT) Scanout Pipeline
-- Rather than a fixed single framebuffer origin, ASQ sync microcode walks a **circular linked list of 10-word `VIDEO-BLOCK` descriptors** in Scratchpad `*BIT-QUEUE*` (`0x1000..0x17FF`), headed by `*BIT-FRAME-POINTER*` (`0x403F`), reloading **2× `L1A3707` (`P/N 116220`) `PHOTON VDP`** ASICs per horizontal screen band.
-- Each `VIDEO-BLOCK` reloads the VDP per horizontal screen band: `VIDEO-ADDRESS` (mode `<31:28>` + VRAM start), `VIDEO-ADDRESS-INCREMENT` (stride), `LINE-LENGTH`, `LINE-START`, `PAN`, `X-ZOOM`, `Y-ZOOM`, `MAP-MODE` (`VDP-CONTROL-2/3` — 8-bit / 24-bit folded / replacement & transparent overlays / stencil), `NUMBER-OF-LINES`, and `NEXT-BLOCK-ADDRESS`.
+### 1.3 Video Display Processor (`2× L1A3707` VDP) + Per-Scanline Sync & BIT Scanout Pipeline
+- Rather than scanning out a fixed origin, the ASQ Sync Engine fires **`EXT1` every horizontal scanline** (and 2×/line during 2H vertical pulses), cleared by `uMISC=3` (`Sync Ack`). On each scanline, ASQ sync microcode executes the VDRAM shift-register transfer (3-cycle standard or 4-cycle split transfer via `uMISC=5`), walks a software **circular linked list of 10-word `VIDEO-BLOCK` descriptors** in Scratchpad `*BIT-QUEUE*` (`0x1000..0x17FF`, headed by `*BIT-FRAME-POINTER*` `0x403F`), and reloads **2× `L1A3707` (`P/N 116220`) `PHOTON VDP`** ASICs and RAMDACs via ASQ-only **VDP DMA (`#o200000000`)** and **RAMDAC DMA (`#o400000000` / `#o600000000`)** local device spaces.
+- Each `VIDEO-BLOCK` reloads the VDP per horizontal screen band: `VIDEO-ADDRESS` (mode `<31:28>` + VRAM start), `VIDEO-ADDRESS-INCREMENT` (stride), `LINE-LENGTH` (10-bit), `LINE-START` (10-bit), `PAN`, `X-ZOOM`, `Y-ZOOM`, `MAP-MODE` (`VDP-CONTROL-2/3` — 8-bit / 24-bit folded / replacement & transparent overlays / stencil), `NUMBER-OF-LINES`, and `NEXT-BLOCK-ADDRESS`.
 - Double-buffering (`WRITE-NEW-BIT`) allocates new blocks in the unused half of `*BIT-QUEUE*`, checks `*BIT-FRAME-POINTER*` for non-overlap, and atomically patches the old tail's `NEXT-BLOCK-ADDRESS` to switch tear-free at VSYNC.
-- Output passes through **4 parallel Brooktree `Bt462KG135` 135 MHz 8-bit indirect RAMDACs** (`RAMDAC-CONTROL-0..3` at `+0x00840360..363` / `#o41001540..1543`, 1024-entry primary palette in 4×256 segments + 256-entry alternate + 32-entry overlay + `CR0..CR2` and read/blink masks), clocked by a **Brooktree `Bt438KC`** clock generator.
+- Output passes through **4 parallel Brooktree `Bt462KG135`** (`Bt461`-compatible, 135 MHz 8-bit indirect) RAMDACs (`RAMDAC-CONTROL-0..3` at `+0x00840360..363` / `#o41001540..1543`, 1024-entry primary palette in 4×256 segments + 256-entry alternate + 32-entry overlay + `CR0..CR2` and read/blink masks; multi-board systems use only the Red RAMDAC on each board), clocked by a **Brooktree `Bt438KC`** clock generator.
 
 ---
 
 ## 2. Command Execution Protocol (`*MAIN-QUEUE*` & `*VERTICAL-QUEUE*`)
 
-All host-to-ASQ commands flow through lock-free single-producer/single-consumer ring buffers in **Scratchpad Memory** (`+0x00800000` local, or `+0x00700000` **Global Broadcast** when `MAIN-CONTROL.GLOBAL-ACCESS-ENA = 1`, feeding all 1–4 Photon boards simultaneously):
+All host-to-ASQ commands flow through lock-free single-producer/single-consumer ring buffers in **32 KW Scratchpad Memory** (`+0x00800000` local, or `+0x00700000` **Global Broadcast** when `MAIN-CONTROL.GLOBAL-ACCESS-ENA = 1`, fanning out writes to all 1–4 Photon boards simultaneously while Global reads return byte-lane-sliced data per `MAIN-CONTROL.COMPONENT<4:3>` when `GLOBAL-READ-ENA = 1`):
 
 | Scratchpad Region | Word Range | Purpose |
 | :--- | :--- | :--- |
-| `*FPU-SCRATCH*` | `0x0000..0x0FFF` | Optional FPU daughterboard working area (`4,096` words) |
+| `*FPU-SCRATCH*` | `0x0000..0x0FFF` | Optional TI `TMS34082` FPU program + data working area (`4,096` words) |
 | `*BIT-QUEUE*` | `0x1000..0x17FF` | Double-buffered 10-word VDP `VIDEO-BLOCK` descriptors (`2,048` words) |
 | `*VERTICAL-QUEUE*` | `0x1800..0x1FFF` | VSYNC-synchronized command ring (`2,048` words); consumer `*VERTICAL-FRAME-POINTER*` (`0x403E`) |
 | `*MAIN-QUEUE*` | `0x2000..0x401B` | Asynchronous command ring (`8,220` words); consumer `*FRAME-POINTER*` (`0x403D`) |
@@ -145,12 +153,17 @@ Both files are standard **Genera Ivory FASL v5 data containers** containing zero
 
 ---
 
-## 4. C11 Emulation Architecture & Status (`emu/src/vme_framethrower.c`)
+## 4. C11 Emulation Architecture & Roadmap (`emu/src/vme_framethrower.c` → ASQ LLE)
 
-Although the **56-bit ASQ ISA (`Weitek XL-8136` + `XL-8137` + Photon Bank 1)** is 100% disassembled in [`tools/ivasm/`](ivory-assembler.md) (`ivasm disasm-asq`), **Command-Queue HLE** is the cleanest and fastest C11 emulation architecture — **implemented and live-verified across Milestones 4a–4c** in `emu/src/vme_framethrower.c` with configurable **4-board** (`:FOUR-BOARD`, 4 × 8 MiB = 32 MiB unified RGBA VRAM, default for secondary `--color framethrower`) and **1-board** (`:SINGLE-BOARD`, 8 MiB VRAM, default for `--color-primary` CCU console) Photon Rev 2 topologies (`--framethrower-boards <auto|1|4>`, `.scm` `:framethrower-boards`, Machine Setup UI toggle), per-board 32 KW Scratchpads and 2×32 KW microcode banks, global broadcast (`+0x00700000`), and **41 `*MAIN-QUEUE*` HLE opcodes** (including `14` `INTERBOARD-MOVE` and ASQ-verified `BITBLT`/`DRAW-TRIANGLE`/`DRAW-CIRCLE` handling; tracked in [`docs/color-graphics-plan.md`](color-graphics-plan.md#6-phase-4-symbolics-framethrower-photon--avp)):
+Milestones **4a–4c** are **implemented and live-verified** in `emu/src/vme_framethrower.c` (Core ABI v5), providing configurable **4-board** (`:FOUR-BOARD`, 32 MiB VRAM, default for secondary `--color framethrower`) and **1-board** (`:SINGLE-BOARD`, 8 MiB VRAM, default for `--color-primary` CCU console) Photon Rev 2 topologies (`--framethrower-boards <auto|1|4>`, `.scm` `:framethrower-boards`, Machine Setup UI toggle), per-board 32 KW Scratchpads and 2×32 KW microcode banks, global broadcast (`+0x00700000`), and **41 `*MAIN-QUEUE*` Command-Queue HLE opcodes** (tracked in [`docs/color-graphics-plan.md`](color-graphics-plan.md#6-phase-4-symbolics-framethrower-photon--avp)).
 
-| Milestone | Status | VME A32 Base & Target Mode | Implemented Hardware / Queue Emulation |
+To unlock the remaining 248 official `*MAIN-QUEUE*` opcodes (S-Paint soft-matte compositing, filters, 3D/Z-buffer, RLE/RLD, and 136 internal ASQ register/diagnostic ops), all 248 `PHOTON-DIAGNOSTICS:*` self-tests, and hardware-transferable custom microcode, **Milestone 4d** ([`docs/designs/framethrower-lle-design.md`](designs/framethrower-lle-design.md), Core ABI v6) adopts an **LLE-first architecture** in two phases:
+- **Phase 1 — Strict 4-Board ASQ LLE**: Emulate independent per-board `XL-8136` + `XL-8137` + `PHOTON ASQ` ASIC + 8× `L1A3686` DPs + P3 interboard FIFOs + per-scanline sync `EXT1` interrupts over hardware-true per-board planar VRAM, with `VFT0` v3 snapshots and `IvoryCheckpoint` (`Ctrl+F5`) COW rewind. The shipped 41-opcode HLE remains the default path under `--framethrower-mode auto` when unmodified stock microcode is loaded, automatically switching to pure LLE (`--framethrower-mode lle`) on modified or custom microcode (with `--framethrower-strict` hardware-hazard checking).
+- **Phase 2 — Optional TI `TMS34082` FPU**: Add opt-in (`--framethrower-fpu`, off by default) host-independent `TMS34082` Scratchpad execution for `microload-74.ibin` `[76..95]` and FPU-accelerated 3D transforms.
+
+| Milestone | Status | VME A32 Base & Target Mode | Hardware / Queue / LLE Emulation Scope |
 | :--- | :---: | :--- | :--- |
 | **4a — Cold-Load Console** | **`[DONE]`** | **`0x00000000`** (system `0`, `--color-primary`) — `framethrower-ccu-console` (1-bit IFEP & Genera primary console) | **Zero ASQ/queue logic**: `ID-PROM` (`PN 0x00029B69`, `SN = 1200` Rev 2), `DISPLAY-MEMORY-MODE-0` (`0x10B`), `RAMDAC-CONTROL-0..3`, Segment-0 bitplane-0 VRAM, and dual-bank microcode/scratchpad RAM backing. Matches stock `i-sys/console.lisp` hardcoded `#o41001000` / `#o41001540` offsets. |
 | **4b — Direct Color System** | **`[DONE]`** | **`0x20000000`** (system `8`, dual-head default auto-selecting **4-board `:FOUR-BOARD`** 32 MiB; disjoint from `IVPV` `0xFE000000`, `IVFB` `0xF8000000`, Univision `0x90000000`) or **`0x00000000`** (`--color-primary` CCU auto-selecting **1-board `:SINGLE-BOARD`** 8 MiB) — `remote-drawing-enabled = nil` (8-bit unfolded & 32-bit folded/RGBA) | **Executive/sync & interboard ASQ stub** (`1` `*EXECUTE-WAIT`, `2` `*EXECUTE-INDIRECT`, `3` `*SYNC-INTR-INIT` clearing `VIDEO-CONFIGURATION.SOFT-SPARE`, `4..6` P3 `*INTERBOARD-TEST*` for `CHECK-INTERBOARD-BUS`, `7` `*WAIT-FOR-VERTICAL-RISING-EDGE`, `8` `*WAIT-FOR-VERTICAL-ON`) + 10-word BIT `VIDEO-BLOCK` scanout + `MODE-0` DP/Fill windows + global broadcast (`+0x00700000`). |
-| **4c — Accelerated Drawing** | **`[DONE]`** | **`0x20000000`** (or `0x00000000` with `--color-primary`) — `remote-drawing-enabled = t` | **41-opcode `*MAIN-QUEUE*` Command-Queue HLE**: intercepts exec/sync (`1..8`), core 2D (`9..20`, including 11-word `14` `INTERBOARD-MOVE` and Photon ASQ-verified `BITBLT`/`DRAW-TRIANGLE`), circles (`251..254`), additive 2D (`255..267`), and additive circles (`275..278`) directly in C on Photon VRAM (1-board and 4-board) and advances `*FRAME-POINTER*`, avoiding 56-bit ASQ microcode LLE overhead. Verified against live Genera 8.3 color demos via [`scripts/test-framethrower-color-demos.py`](../scripts/test-framethrower-color-demos.py). |
+| **4c — Command-Queue HLE** | **`[DONE]`** | **`0x20000000`** (or `0x00000000` with `--color-primary`) — `remote-drawing-enabled = t` | **41-opcode `*MAIN-QUEUE*` Command-Queue HLE**: accelerates exec/sync (`1..8`), core 2D (`9..20`, including 11-word `14` `INTERBOARD-MOVE` and ASQ-verified `BITBLT`/`DRAW-TRIANGLE`), circles (`251..254`), additive 2D (`255..267`), and additive circles (`275..278`) natively in C (retained as `--framethrower-mode auto` stock default). Verified against live Genera 8.3 color demos via [`scripts/test-framethrower-color-demos.py`](../scripts/test-framethrower-color-demos.py). |
+| **4d — Strict 4-Board ASQ LLE & Optional `TMS34082` FPU** | **`[PROPOSED]`** | Same VME bases (`--framethrower-mode auto\|hle\|lle`, `--framethrower-strict`, Phase 2 `--framethrower-fpu`) | **Full 56-bit ASQ LLE** (`XL-8136` + `XL-8137` + `PHOTON ASQ` ASIC + per-board 8× `L1A3686` DPs + planar 8 MiB/board VRAM + P3 FIFOs + per-scanline sync `EXT1`, all 289 stock opcodes, 248 diagnostics, custom microcode), Core ABI v6 (`VmeDeviceOps.peek`/`.on_rebind`), `VFT0` v3 snapshots, `IvoryCheckpoint` COW rewind, and Phase 2 opt-in **TI `TMS34082`** FPU. See [`docs/designs/framethrower-lle-design.md`](designs/framethrower-lle-design.md). |

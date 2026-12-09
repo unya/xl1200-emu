@@ -45,6 +45,34 @@
     (#b01101 ".ifa")
     (otherwise nil)))
 
+(defun photon-asq-ad-write-reg-name (reg5)
+  "Resolve 5-bit Photon ASQ AD-bus write register index (0x00..0x1F, octal #o100..#o137)."
+  (case (logand reg5 #x1F)
+    (#x00 "asq:sync-control")
+    (#x01 "asq:sync-test")
+    (#x02 "asq:sync-timing")
+    (#x04 "asq:blank-timing")
+    (#x05 "asq:diff-op0")
+    (#x06 "asq:diff-acc")
+    (#x07 "asq:diff-op1")
+    (#x09 "asq:addr-gen-op0")
+    (#x0A "asq:addr-gen-ctrl")
+    (#x0B "asq:addr-gen-op1")
+    (#x0C "asq:addr-gen-acc")
+    (#x0E "asq:addr-gen-last-edge")
+    (#x10 "asq:dp-addr-acc")
+    (#x11 "asq:dp-addr-inc")
+    (#x12 "asq:fg-inc")
+    (#x14 "asq:fg-curr-addr")
+    (#x15 "asq:fg-next-addr")
+    (#x16 "asq:fg-curr-count")
+    (#x17 "asq:fg-next-count")
+    (#x18 "asq:pix-mult-in")
+    (#x19 "asq:pix-mult-prod-to-in")
+    (#x1E "asq:bus-comm")
+    (#x1F "asq:refresh-cnt-reset")
+    (otherwise nil)))
+
 (defun photon-asq-ext-reg-name (write-p extn sub11)
   "Resolve Symbolics Photon ASQ companion ASIC external register name from
 XL-8136 external transfer fields EXTN (bits <14:11>) and SUB11 (bits <10:0>)."
@@ -54,30 +82,8 @@ XL-8136 external transfer fields EXTN (bits <14:11>) and SUB11 (bits <10:0>)."
        "asq:ila")
       ((and write-p (<= 8 extn 11) (= (logand sub11 #xFF) 0))
        (let ((reg (+ (ash (- extn 8) 3) sub3)))
-         (case reg
-           (#x00 "asq:sync-control")
-           (#x01 "asq:sync-test")
-           (#x02 "asq:sync-timing")
-           (#x04 "asq:blank-timing")
-           (#x05 "asq:diff-op0")
-           (#x06 "asq:diff-acc")
-           (#x07 "asq:diff-op1")
-           (#x09 "asq:addr-gen-op0")
-           (#x0A "asq:addr-gen-ctrl")
-           (#x0B "asq:addr-gen-op1")
-           (#x0C "asq:addr-gen-acc")
-           (#x0E "asq:addr-gen-last-edge")
-           (#x10 "asq:dp-addr-acc")
-           (#x11 "asq:dp-addr-inc")
-           (#x12 "asq:fg-inc")
-           (#x14 "asq:fg-curr-addr")
-           (#x15 "asq:fg-next-addr")
-           (#x16 "asq:fg-curr-count")
-           (#x17 "asq:fg-next-count")
-           (#x18 "asq:pix-mult-in")
-           (#x19 "asq:pix-mult-prod-to-in")
-           (#x1E "asq:bus-comm")
-           (otherwise (format nil "ext-w~D:#x~3,'0X" extn sub11)))))
+         (or (photon-asq-ad-write-reg-name reg)
+             (format nil "ext-w~D:#x~3,'0X" extn sub11))))
       ((and (not write-p) (<= 0 extn 3) (= (logand sub11 #xFF) 0))
        (let ((reg (+ (ash extn 3) sub3)))
          (case reg
@@ -121,6 +127,15 @@ XL-8136 external transfer fields EXTN (bits <14:11>) and SUB11 (bits <10:0>)."
     (1 "h")
     (2 "t")
     (3 "w")
+    (otherwise "?")))
+
+(defun xl8137-fpcn-source-name (sel)
+  "Decode Photon ASQ 4-way FPCN mux from coprocessor uCBUS<20:19>."
+  (case (logand sel 3)
+    (0 "p3-src")
+    (1 "p3-dst")
+    (2 "diff-sign")
+    (3 "fpu-coint")
     (otherwise "?")))
 
 (defun decode-xl8137-op (op24)
@@ -241,11 +256,17 @@ Returns (VALUES mnemonic-string recognized-p coprocessor-p)."
       ;; 111: Coprocessor / Address-Gen / Byte-Align / Bitwise-Merge / Perfect-Exch / Misc
       (7
        (cond
-         ;; bit 10 = 0: Coprocessor operation (0xE00000 = canonical NOP)
+         ;; bit 10 = 0: Coprocessor operation (0xE00000 = canonical NOP;
+         ;; uCBUS<20:19> selects the 4-way Photon ASQ FPCN condition mux)
          ((= (ldb (byte 1 10) op24) 0)
-          (if (= op24 #xE00000)
-              (values "nop" t t)
-              (values (format nil "cop #x~6,'0X" op24) t t)))
+          (let ((fpcn (xl8137-fpcn-source-name (ldb (byte 2 19) op24))))
+            (cond
+              ((= op24 #xE00000)
+               (values "nop" t t))
+              ((= (logand op24 #xE7FFFF) #xE00000)
+               (values (format nil "fpcn:~A" fpcn) t t))
+              (t
+               (values (format nil "cop #x~6,'0X (fpcn:~A)" op24 fpcn) t t)))))
 
          ;; bits 10..7 = 1111: sub-selected by bits 6..5
          ((= (ldb (byte 4 7) op24) #b1111)
@@ -461,6 +482,8 @@ Returns (VALUES seq-text ipu-text recognized-p target-addr)."
               (let* ((c    (ldb (byte 1 29) u32))
                      (imm5 (ldb (byte 5 24) u32))
                      (dest (+ pc imm5)))
+                (when (and cop-p (= lo24 #xE00000))
+                  (setf ipu-txt "fpcn:p3-src"))
                 (setf tgt dest
                       seq-txt (format nil "~A ~A"
                                       (if cop-p
@@ -502,11 +525,17 @@ Returns (VALUES seq-text ipu-text recognized-p target-addr)."
                 (#x05 (setf seq-txt "revneut"))
                 (#x06 (setf seq-txt "cont"))
                 (#x07 (setf seq-txt "loop"))
-                (#x08 (setf seq-txt (if cop-p "endloop.fpf" "endloop.f")))
+                (#x08
+                 (when (and cop-p (= lo24 #xE00000))
+                   (setf ipu-txt "fpcn:p3-src"))
+                 (setf seq-txt (if cop-p "endloop.fpf" "endloop.f")))
                 (#x09 (setf seq-txt "st"))
                 (#x0A (setf seq-txt "bsrstk"))
                 (#x0B (setf seq-txt "ovneut"))
-                (#x0C (setf seq-txt (if cop-p "endloop.fpt" "endloop.t")))
+                (#x0C
+                 (when (and cop-p (= lo24 #xE00000))
+                   (setf ipu-txt "fpcn:p3-src"))
+                 (setf seq-txt (if cop-p "endloop.fpt" "endloop.t")))
                 (#x0D (setf seq-txt "rts"))
                 (#x0E (setf seq-txt "brstkp"))
                 (#x0F (setf seq-txt "ovneuti"))
@@ -516,28 +545,131 @@ Returns (VALUES seq-text ipu-text recognized-p target-addr)."
            (values seq-txt ipu-txt (and seq-ok ipu-ok) tgt)))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Photon Bank 1 (24-bit Horizontal Control Word) Annotator
+;;; Photon Bank 1 (24-bit Horizontal Control Word, uInstruction<55:32>) Decoder
 ;;; ---------------------------------------------------------------------------
+
+(defun decode-photon-umem-dp (md)
+  "Decode 6-bit uMEM/DP<5:0> field (Bank 1 <5:0>) when uALT-AD-BUS-ADDR<23>=0."
+  (let ((grp (ldb (byte 2 4) md))
+        (sub (ldb (byte 4 0) md)))
+    (case grp
+      ;; Group 0: Miscellaneous display memory & DP control
+      (0
+       (case sub
+         (0 nil)
+         (1 "dp-wr")
+         (2 "dp-rd")
+         (3 "ras-rd")
+         (4 "ras-wr")
+         (5 "precharge")
+         (6 "rst-src")
+         (7 "rst-msk")
+         (8 "rst-dst")
+         (9 "rst-all")
+         (10 "pop-sd")
+         (11 "pop-msk")
+         (12 "pop-all")
+         (otherwise (format nil "mem-spare=#o~2,'0O" md))))
+      ;; Group 1: Explicit-RAS (authoritative asq_mem_dp §9.7.2: <3>=CAS <2>=WE <1>=DT/OE)
+      (1
+       (let ((flags nil))
+         (when (logbitp 3 sub) (push "cas" flags))
+         (when (logbitp 2 sub) (push "we" flags))
+         (when (logbitp 1 sub) (push "dtoe" flags))
+         (when (logbitp 0 sub) (push "b0" flags))
+         (if flags
+             (format nil "eras(~{~A~^,~})" (nreverse flags))
+             "eras")))
+      ;; Group 2: CAS-read
+      (2
+       (cond
+         ((= sub 1) "cas-rd:push-src")
+         ((= sub 2) "cas-rd:push-msk")
+         ((= sub 3) "cas-rd:push-dst")
+         ((= sub 8) "cas-rd:bus")
+         ((>= sub 8) (format nil "cas-rd:bus+~D" (- sub 8)))
+         (t (format nil "cas-rd:spare=#o~2,'0O" md))))
+      ;; Group 3: CAS-write (<3>=pop-sd <2>=pop-msk <1>=e1 <0>=e2)
+      (3
+       (let ((flags nil)
+             (pop-sd (logbitp 3 sub))
+             (pop-msk (logbitp 2 sub)))
+         (cond
+           ((and pop-sd pop-msk) (push "pop-all" flags))
+           (pop-sd (push "pop-sd" flags))
+           (pop-msk (push "pop-msk" flags)))
+         (when (logbitp 1 sub) (push "e1" flags))
+         (when (logbitp 0 sub) (push "e2" flags))
+         (if flags
+             (format nil "cas-wr(~{~A~^,~})" (nreverse flags))
+             "cas-wr"))))))
+
+(defun decode-photon-pixel-path (pp7)
+  "Decode 7-bit uPIXEL-PATH<6:0> field (Bank 1 <13:7>).
+uPIXEL-PATH<6:4>: 0=ad, 1=src, 2=msk, 3=dst, 4=zero, 5=ones, 6=draw, 7=p3-rx.
+uPIXEL-PATH<3>: dp-msk, <2>: p3-tx, <1:0>: 1=fg, 2=bg, 3=matte."
+  (when (/= pp7 0)
+    (let* ((src-code (ldb (byte 3 4) pp7))
+           (src-name (svref #("ad" "src" "msk" "dst" "zero" "ones" "draw" "p3-rx") src-code))
+           (dp-msk   (logbitp 3 pp7))
+           (p3-tx    (logbitp 2 pp7))
+           (mult-dst (ldb (byte 2 0) pp7))
+           (dsts     nil))
+      (case mult-dst
+        (1 (push "fg" dsts))
+        (2 (push "bg" dsts))
+        (3 (push "matte" dsts)))
+      (when dp-msk (push "dp-msk" dsts))
+      (when p3-tx  (push "p3-tx" dsts))
+      (if dsts
+          (format nil "pix(~A->~{~A~^,~})" src-name (nreverse dsts))
+          (format nil "pix(~A)" src-name)))))
 
 (defun decode-photon-bank1 (b1)
   "Decode non-zero 24-bit Photon MICROCODE-BANK-1 horizontal control fields
-into a concise list of symbolic tags."
+(uInstruction<55:32>) into a list of primary-spec symbolic tags."
   (let ((w (logand b1 #xFFFFFF))
         (tags nil))
     (when (/= w 0)
-      (when (logbitp 19 w) (push "mem-rd" tags))
-      (when (logbitp 18 w) (push "mem-wr" tags))
-      (when (logbitp 17 w) (push "diff-step" tags))
-      (when (logbitp 16 w) (push "dp-addr-step" tags))
-      (let ((ag (ldb (byte 2 20) w)))
-        (when (/= ag 0) (push (format nil "agen=~D" ag) tags)))
-      (when (logbitp 23 w) (push "asq-aux" tags))
-      (when (logbitp 22 w) (push "b22" tags))
-      (let ((pix (ldb (byte 9 7) w)))
-        (when (/= pix 0) (push (format nil "pix=#x~3,'0X" pix) tags)))
-      (when (logbitp 6 w) (push "draw-inc" tags))
-      (let ((dp (ldb (byte 6 0) w)))
-        (when (/= dp 0) (push (format nil "dp=#x~2,'0X" dp) tags))))
+      ;; <23> uALT-AD-BUS-ADDR overrides uMEM/DP<5:0> as AD-bus write 0o100|<4:0>
+      (let ((alt-ad (logbitp 23 w))
+            (mem-dp (ldb (byte 6 0) w)))
+        (if alt-ad
+            (let* ((reg5 (logand mem-dp #x1F))
+                   (rname (or (photon-asq-ad-write-reg-name reg5)
+                              (format nil "ad-w#o~3,'0O" (+ #o100 reg5)))))
+              (push (format nil "alt-ad-wr:~A" rname) tags)
+              (when (logbitp 5 mem-dp)
+                (push "alt-ad-b5" tags)))
+            (let ((md-tag (decode-photon-umem-dp mem-dp)))
+              (when md-tag (push md-tag tags)))))
+      ;; <6> uNO-PREEMPT
+      (when (logbitp 6 w) (push "no-preempt" tags))
+      ;; <13:7> uPIXEL-PATH<6:0>
+      (let ((pp-tag (decode-photon-pixel-path (ldb (byte 7 7) w))))
+        (when pp-tag (push pp-tag tags)))
+      ;; <15:14> uPIXEL-PIPE<1:0>
+      (case (ldb (byte 2 14) w)
+        (1 (push "pipe-sd" tags))
+        (2 (push "pipe-msk" tags))
+        (3 (push "pipe-all" tags)))
+      ;; <16> uDP-ADDR-GEN
+      (when (logbitp 16 w) (push "dp-agen" tags))
+      ;; <17> uDIFF-ENG
+      (when (logbitp 17 w) (push "diff-eng" tags))
+      ;; <20:18> uMISC<2:0> (3-bit enum)
+      (case (ldb (byte 3 18) w)
+        (1 (push "loc-wr" tags))
+        (2 (push "loc-rd" tags))
+        (3 (push "sync-ack" tags))
+        (4 (push "bus-irq-ack" tags))
+        (5 (push "dsf" tags))
+        (6 (push "soft-matte-dbus" tags))
+        (7 (push "fg-ack" tags)))
+      ;; <21> uADDR-GEN
+      (when (logbitp 21 w) (push "addr-gen" tags))
+      ;; <22> spare
+      (when (logbitp 22 w) (push "spare-b22" tags)))
     (nreverse tags)))
 
 (defun format-asq-instruction (b0 b1 pc &key sym-fn)
@@ -816,3 +948,172 @@ Returns (VALUES total-words unknown-words)."
                   (setf prev-loaded nil)))))))))
     (format stream "~%; Disassembled ~D words (~D unknown)~%~%" total unknown)
     (values total unknown)))
+
+;;; ---------------------------------------------------------------------------
+;;; Deterministic Stock Microcode FNV-1a Hash Manifest Generator (Gate 0)
+;;; ---------------------------------------------------------------------------
+
+(defun fnv1a-asq-region (bank0 bank1 start end)
+  "Compute deterministic 64-bit FNV-1a over ASQ microcode addresses START..END inclusive.
+Matches ft_fnv1a_ucode_region() in emu/src/ft_internal.h:
+  offset = 0xCBF29CE484222325, prime = 0x100000001B3
+  For each addr in START..END: hash Bank 0 (32-bit LE), then (Bank 1 & 0x00FFFFFF) (32-bit LE)."
+  (let ((h #xCBF29CE484222325)
+        (prime #x100000001B3)
+        (mask #xFFFFFFFFFFFFFFFF))
+    (flet ((mix-u32 (w)
+             (dotimes (i 4)
+               (setf h (logxor h (ldb (byte 8 (* i 8)) w)))
+               (setf h (logand (* h prime) mask)))))
+      (loop for a from start to end do
+        (mix-u32 (logand (aref bank0 a) #xFFFFFFFF))
+        (mix-u32 (logand (aref bank1 a) #x00FFFFFF))))
+    h))
+
+(defun asq-record-loaded-ranges (rec start end)
+  "Return a concise string listing loaded address ranges within START..END."
+  (let ((ld (asq-ucode-record-loaded-mask rec))
+        (runs nil)
+        (in-run nil)
+        (run-start 0))
+    (loop for a from start to (1+ end) do
+      (let ((present (and (<= a end) ld (aref ld a))))
+        (cond
+          ((and present (not in-run))
+           (setf in-run t run-start a))
+          ((and (not present) in-run)
+           (setf in-run nil)
+           (push (format nil "0x~4,'0X..0x~4,'0X (~D w)"
+                         run-start (1- a) (- a run-start))
+                 runs)))))
+    (if runs
+        (format nil "~{~A~^, ~}" (nreverse runs))
+        "empty")))
+
+(defun compute-framethrower-stock-manifest (microload-path &optional ifep-sync-path)
+  "Compute deterministic FNV-1a Main (0x0000..0x7BFF) and Sync (0x7C00..0x7FFF)
+hash manifests from stock microload-74.ibin and optional i328-framethrower.sync.~1~.
+Returns (VALUES main-entries sync-entries) where each entry is (hash label-list)."
+  (let* ((recs (extract-asq-records-from-octets (read-file-octets microload-path)))
+         (ifep (when (and ifep-sync-path (probe-file ifep-sync-path))
+                 (first (extract-asq-records-from-octets (read-file-octets ifep-sync-path)))))
+         (z0 (make-array 32768 :element-type '(unsigned-byte 32) :initial-element 0))
+         (z1 (make-array 32768 :element-type '(unsigned-byte 32) :initial-element 0))
+         (main-recs (remove-if-not
+                     (lambda (r)
+                       (and (asq-ucode-record-bank0 r)
+                            (search "PHOTON-MAIN:" (string-upcase (asq-ucode-record-name r)))))
+                     recs))
+         (sync-recs (remove-if-not
+                     (lambda (r)
+                       (and (asq-ucode-record-bank0 r)
+                            (search "PHOTON-SYNC:" (string-upcase (asq-ucode-record-name r)))))
+                     recs))
+         (main-order nil)
+         (main-map (make-hash-table :test #'eql))
+         (sync-order nil)
+         (sync-map (make-hash-table :test #'eql)))
+    (flet ((add-main (h desc)
+             (unless (gethash h main-map) (push h main-order))
+             (push desc (gethash h main-map)))
+           (add-sync (h desc)
+             (unless (gethash h sync-map) (push h sync-order))
+             (push desc (gethash h sync-map))))
+      ;; 1. All-zero banks (unit tests)
+      (add-main (fnv1a-asq-region z0 z1 #x0000 #x7BFF) "ALL-ZERO (0x0000..0x7BFF)")
+      (add-sync (fnv1a-asq-region z0 z1 #x7C00 #x7FFF) "ALL-ZERO (0x7C00..0x7FFF)")
+
+      ;; 2. Stock Photon-Main-Microcode records (Rev 1 & Rev 2)
+      (dolist (mr main-recs)
+        (let* ((hw-ver (ldb (byte 3 21) (asq-ucode-record-id mr)))
+               (idx (asq-ucode-record-index mr))
+               (b0 (asq-ucode-record-bank0 mr))
+               (b1 (asq-ucode-record-bank1 mr)))
+          (add-main (fnv1a-asq-region b0 b1 #x0000 #x7BFF)
+                    (format nil "Rec[~D] ~A Rev~D [~A]"
+                            idx (asq-ucode-record-name mr) hw-ver
+                            (asq-record-loaded-ranges mr #x0000 #x7BFF)))
+          ;; Main records also write INTR-VECTOR-BLOCK at 0x7F84..0x7FC0 (61 words)
+          (add-sync (fnv1a-asq-region b0 b1 #x7C00 #x7FFF)
+                    (format nil "Rec[~D] ~A Rev~D main-only [~A]"
+                            idx (asq-ucode-record-name mr) hw-ver
+                            (asq-record-loaded-ranges mr #x7C00 #x7FFF)))))
+
+      ;; 3. IFEP i328-framethrower.sync.~1~ (writes both 0x0000..0x0165 and 0x7F84..0x7FBF)
+      (when ifep
+        (let ((b0 (asq-ucode-record-bank0 ifep))
+              (b1 (asq-ucode-record-bank1 ifep)))
+          (add-main (fnv1a-asq-region b0 b1 #x0000 #x7BFF)
+                    (format nil "~A [~A]"
+                            (asq-ucode-record-name ifep)
+                            (asq-record-loaded-ranges ifep #x0000 #x7BFF)))
+          (add-sync (fnv1a-asq-region b0 b1 #x7C00 #x7FFF)
+                    (format nil "~A [~A]"
+                            (asq-ucode-record-name ifep)
+                            (asq-record-loaded-ranges ifep #x7C00 #x7FFF)))))
+
+      ;; 4. All 62 Photon-Sync-Microcode programs:
+      ;;    (a) Overlaid on matching Rev1/Rev2 Photon-Main INTR-VECTOR-BLOCK (authentic Genera load)
+      ;;    (b) Standalone (0x7F84..0x7FC0 zeroed, for isolated sync loads/unit tests)
+      (let ((main-by-rev (make-hash-table :test #'eql)))
+        (dolist (mr main-recs)
+          (setf (gethash (ldb (byte 3 21) (asq-ucode-record-id mr)) main-by-rev) mr))
+        (dolist (sr sync-recs)
+          (let* ((hw-ver (ldb (byte 3 21) (asq-ucode-record-id sr)))
+                 (idx (asq-ucode-record-index sr))
+                 (sb0 (asq-ucode-record-bank0 sr))
+                 (sb1 (asq-ucode-record-bank1 sr))
+                 (sld (asq-ucode-record-loaded-mask sr))
+                 (mr (gethash hw-ver main-by-rev)))
+            (when mr
+              (let ((cb0 (copy-seq (asq-ucode-record-bank0 mr)))
+                    (cb1 (copy-seq (asq-ucode-record-bank1 mr))))
+                (loop for a from #x7C00 to #x7FFF when (aref sld a) do
+                  (setf (aref cb0 a) (aref sb0 a)
+                        (aref cb1 a) (aref sb1 a)))
+                (add-sync (fnv1a-asq-region cb0 cb1 #x7C00 #x7FFF)
+                          (format nil "Rec[~D] ~A Rev~D + Main-Rev~D [~A + 0x7F84..0x7FC0]"
+                                  idx (asq-ucode-record-name sr) hw-ver hw-ver
+                                  (asq-record-loaded-ranges sr #x7C00 #x7FFF)))))))
+        (dolist (sr sync-recs)
+          (let* ((hw-ver (ldb (byte 3 21) (asq-ucode-record-id sr)))
+                 (idx (asq-ucode-record-index sr))
+                 (sb0 (asq-ucode-record-bank0 sr))
+                 (sb1 (asq-ucode-record-bank1 sr)))
+            (add-sync (fnv1a-asq-region sb0 sb1 #x7C00 #x7FFF)
+                      (format nil "Rec[~D] ~A Rev~D standalone [~A]"
+                              idx (asq-ucode-record-name sr) hw-ver
+                              (asq-record-loaded-ranges sr #x7C00 #x7FFF)))))))
+
+    (values
+     (loop for h in (nreverse main-order)
+           collect (list h (nreverse (gethash h main-map))))
+     (loop for h in (nreverse sync-order)
+           collect (list h (nreverse (gethash h sync-map)))))))
+
+(defun emit-framethrower-hash-manifest-c (microload-path &optional ifep-sync-path (stream *standard-output*))
+  "Emit copy-ready ISO C11 static const uint64_t stock FNV-1a manifest tables."
+  (multiple-value-bind (main-entries sync-entries)
+      (compute-framethrower-stock-manifest microload-path ifep-sync-path)
+    (format stream "/* Generated by ivasm.framethrower:emit-framethrower-hash-manifest-c */~%")
+    (format stream "/* 64-bit FNV-1a (offset=0xCBF29CE484222325, prime=0x100000001B3): */~%")
+    (format stream "/* per word addr=start..end: Bank0 LE32, then (Bank1 & 0x00FFFFFF) LE32 */~%~%")
+    (format stream "#define FT_UCODE_HASH_ZERO_MAIN UINT64_C(0x~16,'0X)~%" (first (first main-entries)))
+    (format stream "#define FT_UCODE_HASH_ZERO_SYNC UINT64_C(0x~16,'0X)~%~%" (first (first sync-entries)))
+    (format stream "static const uint64_t k_ft_stock_main_hashes[~D] = {~%" (length main-entries))
+    (dolist (e main-entries)
+      (format stream "    UINT64_C(0x~16,'0X), /* ~{~A~^ ; ~} */~%" (first e) (second e)))
+    (format stream "};~%~%")
+    (format stream "static const uint64_t k_ft_stock_sync_hashes[~D] = {~%" (length sync-entries))
+    (dolist (e sync-entries)
+      (format stream "    UINT64_C(0x~16,'0X), /* ~{~A~^ ; ~} */~%" (first e) (second e)))
+    (format stream "};~%")
+    (values (length main-entries) (length sync-entries))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(photon-asq-ad-write-reg-name
+            xl8137-fpcn-source-name
+            fnv1a-asq-region
+            compute-framethrower-stock-manifest
+            emit-framethrower-hash-manifest-c)
+          (find-package '#:ivasm.framethrower)))

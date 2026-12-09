@@ -299,6 +299,9 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     cfg->audio_volume = XL1200_AUDIO_DEFAULT_VOLUME;
     cfg->vme_framethrower = false;
     cfg->framethrower_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_AUTO;
+    cfg->framethrower_mode = (int)FT_MODE_AUTO;
+    cfg->framethrower_strict = false;
+    cfg->framethrower_fpu = false;
     cfg->color_base_addr = UINT32_C(0xFFFFFFFF);
     cfg->color_primary = false;
     cfg->color_headless = false;
@@ -798,6 +801,21 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
                 return s7_wrong_type_arg_error(sc, "define-machine :framethrower-boards", 0, v,
                                                "0, 1, 4, :auto, :1b, or :4b");
             }
+        } else if (kw_eq(sc, k, "framethrower-mode")) {
+            if (kw_eq(sc, v, "auto")) {
+                tmp.framethrower_mode = (int)FT_MODE_AUTO;
+            } else if (kw_eq(sc, v, "hle")) {
+                tmp.framethrower_mode = (int)FT_MODE_HLE;
+            } else if (kw_eq(sc, v, "lle")) {
+                tmp.framethrower_mode = (int)FT_MODE_LLE;
+            } else {
+                return s7_wrong_type_arg_error(sc, "define-machine :framethrower-mode", 0, v,
+                                               "'auto, 'hle, or 'lle (or string)");
+            }
+        } else if (kw_eq(sc, k, "framethrower-strict")) {
+            tmp.framethrower_strict = s7_boolean(sc, v);
+        } else if (kw_eq(sc, k, "framethrower-fpu")) {
+            tmp.framethrower_fpu = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "color-primary")) {
             tmp.color_primary = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "color-headless")) {
@@ -1141,6 +1159,17 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
     if (cfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_1 ||
         cfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_4) {
         fprintf(fp, "  :framethrower-boards %u\n", (unsigned)cfg->framethrower_boards);
+    }
+    if (cfg->framethrower_mode == (int)FT_MODE_HLE) {
+        fputs("  :framethrower-mode :hle\n", fp);
+    } else if (cfg->framethrower_mode == (int)FT_MODE_LLE) {
+        fputs("  :framethrower-mode :lle\n", fp);
+    }
+    if (cfg->framethrower_strict) {
+        fputs("  :framethrower-strict #t\n", fp);
+    }
+    if (cfg->framethrower_fpu) {
+        fputs("  :framethrower-fpu #t\n", fp);
     }
     if (cfg->color_primary) {
         fputs("  :color-primary #t\n", fp);

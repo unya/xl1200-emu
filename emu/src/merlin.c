@@ -11,6 +11,7 @@
  */
 
 #include "ivory_emu.h"
+#include "ivory_framethrower.h"
 
 #include <string.h>
 
@@ -751,6 +752,9 @@ uint64_t merlin_us_until_next_timer_irq(const MerlinBoard *board) {
         board->pit.ch[2].out ||
         board->pit.ch[0].out ||
         (board->timers[TIMER_IDX_IRQ] & 0x03U) != 0U) {
+        return 0U;
+    }
+    if (board->vme != NULL && vme_framethrower_has_active_lle(board)) {
         return 0U;
     }
 

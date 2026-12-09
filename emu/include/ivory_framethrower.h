@@ -130,9 +130,13 @@ extern "C" {
 #define FT_ADDR_MODE_4BIT            2U
 #define FT_ADDR_MODE_2BIT            3U
 #define FT_ADDR_MODE_PIXEL           4U
+#define FT_ADDR_MODE_STRIP           5U  /* ASQ & Framegrabber only */
 #define FT_ADDR_MODE_8BIT_COMP       6U
 #define FT_ADDR_MODE_16BIT_COMP      7U
 #define FT_ADDR_MODE_PLANE           11U /* 0xB */
+#define FT_ADDR_MODE_FILL_EXPAND     13U /* 0xD (via MODE-0 +0x080000) */
+#define FT_ADDR_MODE_FILL_MASK       14U /* 0xE (via MODE-0 +0x100000) */
+#define FT_ADDR_MODE_FILL_INVERSE    15U /* 0xF (via MODE-0 +0x180000) */
 
 /* MAIN-CONTROL bitfields */
 #define FT_MC_DP_ENABLE              (UINT32_C(1) << 0)
@@ -180,10 +184,42 @@ extern "C" {
 #define FT_VDP3_OVL_BLUE             (UINT32_C(1) << 2)
 #define FT_VDP3_REPLACE_NONZERO      (UINT32_C(1) << 3)
 #define FT_VDP3_ZERO_COUNT           (UINT32_C(1) << 4)
+#define FT_VDP3_UPDATE_ON_BLANK      (UINT32_C(1) << 5)
+#define FT_VDP3_UPDATE_ON_VSYNC      (UINT32_C(1) << 6)
+#define FT_VDP3_UPDATE_NOW           (UINT32_C(1) << 7)
+
+/* FRAMEGRABBER-CONTROL (+0x40320), INTERBOARD-CONTROL (+0x40340), FPU-CONTROL (+0x403C0) */
+#define FT_FG_CTRL_TRIGGER           (UINT32_C(1) << 18)
+#define FT_FG_CTRL_SOF               (UINT32_C(1) << 19)
+#define FT_FG_CTRL_ENABLE            (UINT32_C(1) << 20)
+#define FT_IB_WRITE_ADDR_SHIFT       16U
+#define FT_IB_WRITE_ADDR_MASK        (UINT32_C(7) << 16)
+#define FT_IB_BROADCAST              (UINT32_C(1) << 19)
+#define FT_IB_ENABLE                 (UINT32_C(1) << 20)
+#define FT_FPU_CTRL_RESET            (UINT32_C(1) << 20)
 
 /* DP-ALU-n bitfields */
 #define FT_DP_ALU_FUNC_MASK          UINT32_C(0x00FF)
+#define FT_DP_ALU_SRC_SEL_SHIFT      8U
+#define FT_DP_ALU_SRC_SEL_MASK       (UINT32_C(3) << 8)
+#define FT_DP_ALU_BUS_FROM_FILL_B    (UINT32_C(1) << 10)
+#define FT_DP_ALU_MASK_SEL           (UINT32_C(1) << 11)
+#define FT_DP_ALU_DST_SEL            (UINT32_C(1) << 12)
 #define FT_DP_ALU_FOLDED             (UINT32_C(1) << 13)
+
+/* DP-CONFIGURATION (+22) bitfields */
+#define FT_DP_CFG_BITPLANE_MASK      UINT32_C(0x0000001F)
+#define FT_DP_CFG_REG_READ_ENA       (UINT32_C(1) << 5)
+#define FT_DP_CFG_DPS_PER_BOARD_MASK UINT32_C(0x000007C0)
+#define FT_DP_CFG_DPS_8              UINT32_C(0x00000100) /* One-hot 4 << 6 = 8 DPs/board */
+#define FT_DP_CFG_REV_MASK           UINT32_C(0x00001800)
+#define FT_DP_CFG_WR_ENA_SHIFT       24U
+#define FT_DP_CFG_WR_ENA_MASK        UINT32_C(0xFF000000)
+
+/* DRAW-DATA-CONTROL (+23) bitfields */
+#define FT_DP_DRAW_RAM_MODE          (UINT32_C(1) << 0)
+#define FT_DP_DRAW_INC_ENA           (UINT32_C(1) << 1)
+#define FT_DP_DRAW_16BIT_ENA         (UINT32_C(1) << 2)
 
 /* *MAIN-QUEUE* Command-Queue Opcodes (verified from command-queue.ibin) */
 #define FT_OP_EXECUTE_WAIT               1U
@@ -229,38 +265,264 @@ extern "C" {
 #define FT_OP_ADD_CIRCLE_OUTLINE_UNFOLDED  278U
 
 /* ========================================================================== *
- * 3. Status Snapshot & Public C11 API                                        *
+ * 3. Execution Mode, Config, Hazards, Diagnostics & Status Structures        *
  * ========================================================================== */
 
-typedef struct FrameThrowerStatus {
-    bool     attached;
-    bool     ccu_primary;
-    bool     asq_running;
-    bool     folded_mode;
-    uint32_t base_addr;
-    uint32_t width;
-    uint32_t height;
-    uint32_t bpp;
-    uint32_t frame_pointer;
-    uint32_t bit_frame_pointer;
+#define FT_HAZARD_RING_CAP 64U
+#define FT_SWITCH_LOG_CAP  16U
+
+typedef enum FrameThrowerMode {
+    FT_MODE_AUTO = 0, /* Stock/zero ucode -> HLE; modified/custom ucode -> LLE */
+    FT_MODE_HLE  = 1, /* Legacy 41-opcode HLE unconditionally (bypasses hash check) */
+    FT_MODE_LLE  = 2  /* Pure 56-bit ASQ LLE unconditionally */
+} FrameThrowerMode;
+
+typedef enum FrameThrowerExecMode {
+    FT_EXEC_HLE = 0,
+    FT_EXEC_LLE = 1
+} FrameThrowerExecMode;
+
+typedef enum FrameThrowerRunState {
+    FT_RUN_HALTED      = 0,
+    FT_RUN_RUNNING     = 1,
+    FT_RUN_IDLE_PARK   = 2,
+    FT_RUN_P3_WAIT_RX  = 3,
+    FT_RUN_P3_WAIT_TX  = 4,
+    FT_RUN_VSYNC_WAIT  = 5,
+    FT_RUN_SINGLE_STEP = 6,
+    FT_RUN_STALLED     = 7
+} FrameThrowerRunState;
+
+typedef struct FrameThrowerConfig {
+    uint32_t         struct_size;    /* Must be sizeof(FrameThrowerConfig) */
+    uint32_t         boards;         /* 0=auto (4B sec / 1B CCU), 1=1-board, 4=4-board */
+    uint32_t         width;          /* Initial display sync width (0 -> 1280) */
+    uint32_t         height;         /* Initial display sync height (0 -> 1024) */
+    bool             ccu_primary;    /* Primary XL1200 CCU console (--color-primary) */
+    FrameThrowerMode mode;           /* FT_MODE_AUTO / FT_MODE_HLE / FT_MODE_LLE */
+    bool             strict_hazards; /* --framethrower-strict hardware hazard auditing */
+    bool             fpu_enabled;    /* Phase 2: --framethrower-fpu (TI TMS34082) */
+} FrameThrowerConfig;
+
+static inline void vme_framethrower_config_init(FrameThrowerConfig *cfg) {
+    if (cfg == NULL) {
+        return;
+    }
+    cfg->struct_size    = (uint32_t)sizeof(FrameThrowerConfig);
+    cfg->boards         = VME_FRAMETHROWER_BOARDS_AUTO;
+    cfg->width          = 0U;
+    cfg->height         = 0U;
+    cfg->ccu_primary    = false;
+    cfg->mode           = FT_MODE_AUTO;
+    cfg->strict_hazards = false;
+    cfg->fpu_enabled    = false;
+}
+
+typedef enum FrameThrowerHazardKind {
+    FT_HAZARD_NONE                      = 0,
+    FT_HAZARD_READ_FIFO_UNDERFLOW       = 1,  /* ld issued before +3/+4 cycle latency or on empty FIFO */
+    FT_HAZARD_READ_FIFO_OVERFLOW        = 2,  /* >3 unread words pushed to active CA<31> read FIFO */
+    FT_HAZARD_SLOW_LOCAL_BACK_TO_BACK   = 3,  /* Local uMISC immediately after slow local device req */
+    FT_HAZARD_LOCAL_READ_AFTER_MEM_READ = 4,  /* Local device read on cycle immediately after VRAM/DP read */
+    FT_HAZARD_DIV_DURING_ABORT          = 5,  /* XL-8137 silicon erratum: ABORT during div corrupts quotient */
+    FT_HAZARD_NO_PREEMPT_TOO_LONG       = 6,  /* uNO-PREEMPT held > 4 consecutive cycles */
+    FT_HAZARD_FIFO_PUSH_POP_TIMING      = 7,  /* DP FIFO POP/RESET/CAS-write < 3 cycles after last PUSH */
+    FT_HAZARD_DP_ADDR_GEN_DURING_RAS    = 8,  /* uDP-ADDR-GEN asserted during RAS (still increments Acc) */
+    FT_HAZARD_INTERBOARD_WITH_NO_PREEMPT= 9,  /* Interboard bus op with uNO-PREEMPT = 1 */
+    FT_HAZARD_CALL_STACK_OVERFLOW       = 10, /* XL-8136 32-deep call/loop stack overflow */
+    FT_HAZARD_CALL_STACK_UNDERFLOW      = 11, /* XL-8136 32-deep call/loop stack underflow */
+    FT_HAZARD_ILLEGAL_DELAY_SLOT        = 12, /* Control-transfer instruction inside branch delay slot */
+    FT_HAZARD_P3_FIFO_OVERFLOW          = 13, /* Interboard P3 RX FIFO overflow */
+    FT_HAZARD_P3_FIFO_UNDERFLOW         = 14, /* Interboard P3 RX FIFO underflow */
+    FT_HAZARD_P3_DEADLOCK               = 15, /* Multi-board P3 interboard deadlock detected */
+    FT_HAZARD_DP_CONFIG_WHILE_ENABLED   = 16, /* Write to DP-CONFIGURATION while MAIN-CONTROL<0>==1 */
+    FT_HAZARD_UNDECODED_BANK1_OP        = 17, /* Spare/reserved Bank 1 bit or encoding used */
+    FT_HAZARD_POP_DURING_RAS            = 18, /* DP FIFO POP during RAS cycle */
+    FT_HAZARD_KIND_COUNT                = 19
+} FrameThrowerHazardKind;
+
+typedef struct FrameThrowerHazardEntry {
+    uint64_t               cycle;
+    uint32_t               board_slot;
+    uint32_t               pc;     /* CA<14:0> | (intr_level << 31) */
+    FrameThrowerHazardKind kind;
+    uint32_t               detail; /* Opcode, FIFO depth, or cycle delta */
+} FrameThrowerHazardEntry;
+
+typedef struct FrameThrowerSwitchEvent {
+    uint64_t             seq;
+    FrameThrowerExecMode prev_mode;
+    FrameThrowerExecMode new_mode;
+    uint32_t             trigger_board; /* Slot 0..3 or 0xFFFFFFFFU for global */
+    uint32_t             reason;        /* 0=init, 1=reset_latch, 2=custom_ucode, 3=snap, 4=forced */
+    uint64_t             main_hash;
+    uint64_t             sync_hash;
+    char                 profile[32];
+} FrameThrowerSwitchEvent;
+
+typedef struct FrameThrowerBoardStatus {
+    bool                 present;
+    uint32_t             slot;
+    uint32_t             component;       /* MAIN-CONTROL.COMPONENT<4:3> */
+    uint32_t             pc;              /* XL-8136 CA<14:0> */
+    uint32_t             intr_level;      /* XL-8136 CA<31> (0=base, 1=ISR) */
+    uint32_t             stack_depth;     /* XL-8136 hardware stack pointer 0..32 */
+    bool                 asq_running;
+    bool                 asq_stalled;
+    bool                 idle_parked;
+    bool                 p3_stalled;
+    FrameThrowerRunState run_state;
+    uint32_t             main_control;
+    uint32_t             video_config;
+    uint32_t             interboard_ctrl;
+    uint32_t             asq_comm;
+    uint32_t             fpu_control;
+    uint32_t             frame_pointer;
+    uint32_t             bit_frame_pointer;
+    uint32_t             p3_rx_depth;
+    uint32_t             p3_tx_stalls;
+    bool                 fpu_present;
+    bool                 fpu_running;
+    bool                 fpu_coint;
+    uint32_t             fpu_pc;
+    uint64_t             cycle_count;
+    uint64_t             sync_irq_count;  /* EXT1 count */
+    uint64_t             ext2_irq_count;  /* Framegrabber EXT2 count */
+    uint64_t             ext4_irq_count;  /* Host MAIN-CONTROL.INTERRUPT EXT4 count */
+    uint64_t             hazard_count;
+    uint64_t             main_hash;       /* FNV-1a over 0x0000..0x7BFF */
+    uint64_t             sync_hash;       /* FNV-1a over 0x7C00..0x7FFF */
+    FrameThrowerExecMode latched_mode;
+} FrameThrowerBoardStatus;
+
+typedef struct FrameThrowerBoardRegs {
+    bool     present;
+    uint32_t slot;
+    /* XL-8136 PSU */
+    uint32_t ca;
+    uint32_t next_ca;
+    uint32_t intr_level;
+    uint32_t sp;
+    uint32_t ssr;
+    uint32_t tim;
+    uint32_t iea;
+    uint32_t ifa;
+    uint32_t brk;
+    uint32_t ibr;
+    uint32_t ext_pending;
+    bool     neut_next;
+    bool     delay_slot;
+    /* XL-8137 IPU */
+    uint32_t r[32];
+    uint32_t rp[4]; /* R28P..R31P */
+    bool     bank_sel;
+    uint32_t psr;
+    uint32_t adr;
+    uint32_t am;
+    uint32_t al;
+    uint32_t flr;
+    uint32_t sar;
+    /* PHOTON ASQ companion ASIC */
+    uint32_t sync_control;
+    uint32_t sync_timing;
+    uint32_t blank_timing;
+    uint32_t diff_op0;
+    uint32_t diff_acc;
+    uint32_t diff_op1;
+    uint32_t addr_gen_op0;
+    uint32_t addr_gen_ctrl;
+    uint32_t addr_gen_op1;
+    uint32_t addr_gen_acc;
+    uint32_t addr_gen_last_edge;
+    uint32_t dp_addr_acc;
+    uint32_t dp_addr_inc;
+    uint32_t fg_inc;
+    uint32_t fg_curr_addr;
+    uint32_t fg_next_addr;
+    uint32_t fg_curr_count;
+    uint32_t fg_next_count;
+    uint32_t pix_mult_in;
+    uint32_t pix_mult_prod;
+    uint32_t pix_mult_prod_fudged;
+    uint32_t soft_matte_sum;
+    uint32_t bus_comm;
+    /* Local control & DP summary */
     uint32_t main_control;
     uint32_t video_config;
-    uint32_t mode0;
-    uint32_t dirty_seq;
-    uint64_t vram_writes;
-    uint64_t hle_cmds_executed;
-    uint64_t vblank_count;
+    uint32_t interboard_ctrl;
+    uint32_t display_mem_mode[8];
+    uint32_t dp_plane_mask[4];
+    uint32_t dp_alu[4];
+    uint32_t dp_fill_data_a[4];
+    uint32_t dp_fill_data_b[4];
+    uint32_t dp_config[8];
+    uint32_t dp_draw_ctrl;
+    uint32_t dp_src_shift;
+    uint32_t dp_mask_shift;
+    /* Optional Phase 2 FPU summary */
+    bool     fpu_present;
+    bool     fpu_running;
+    bool     fpu_coint;
+    uint32_t fpu_pc;
+    uint32_t fpu_cr;
+    uint32_t fpu_st;
+} FrameThrowerBoardRegs;
+
+typedef struct FrameThrowerStatus {
+    bool                 attached;
+    bool                 ccu_primary;
+    bool                 asq_running;
+    bool                 folded_mode;
+    uint32_t             base_addr;
+    uint32_t             width;
+    uint32_t             height;
+    uint32_t             bpp;
+    uint32_t             frame_pointer;
+    uint32_t             bit_frame_pointer;
+    uint32_t             main_control;
+    uint32_t             video_config;
+    uint32_t             mode0;
+    uint32_t             dirty_seq;
+    uint64_t             vram_writes;
+    uint64_t             hle_cmds_executed;
+    uint64_t             vblank_count;
+    /* ABI v6 extensions */
+    uint32_t             num_photons;
+    FrameThrowerMode     mode_policy;
+    FrameThrowerExecMode latched_mode;
+    bool                 lle_active;
+    bool                 strict_hazards;
+    bool                 fpu_enabled;
+    bool                 ucode_dirty_since_latch;
+    uint64_t             total_asq_cycles;
+    uint64_t             total_hazards;
+    uint64_t             hle_unimpl_count;
+    uint32_t             hle_last_unimpl_op;
+    uint32_t             hle_last_unimpl_fp;
+    uint32_t             switch_count;
+    uint64_t             main_hash;
+    uint64_t             sync_hash;
+    char                 matched_profile[32];
 } FrameThrowerStatus;
 
+/* ========================================================================== *
+ * 4. Public C11 API (Core & Hot-Reload ABI v6)                               *
+ * ========================================================================== */
+
 /*
- * Attach a Symbolics FrameThrower (1-board or 4-board Photon Rev 2) to board->vme.
- *   vme_base:    512 MiB-aligned A32 byte base, optionally OR'd with
- *                VME_FRAMETHROWER_BASE_BOARDS_1 or VME_FRAMETHROWER_BASE_BOARDS_4
- *                (VME_FRAMETHROWER_BASE_DEFAULT selects default base and auto
- *                board count: 4-board secondary, 1-board CCU primary).
- *   width/height: Initial display sync size (0 defaults to 1280x1024).
- *   ccu_primary: true when acting as primary XL1200 CCU console (--color-primary).
- *   out_slot:    Optional slot index output.
+ * Attach a Symbolics FrameThrower (1-board or 4-board Photon Rev 2) using an
+ * explicit FrameThrowerConfig struct (no vme_base low-bit packing required).
+ *   vme_base: 512 MiB-aligned A32 byte base or VME_FRAMETHROWER_BASE_DEFAULT.
+ *   cfg:      Optional config (NULL uses defaults: auto boards, 1280x1024, auto mode).
+ *   out_slot: Optional VME slot index output.
+ */
+IvoryStatus         vme_framethrower_attach_config(MerlinBoard *board, uint32_t vme_base,
+                                                   const FrameThrowerConfig *cfg,
+                                                   uint32_t *out_slot);
+
+/*
+ * Legacy convenience wrapper for attaching FrameThrower with default AUTO mode.
+ * Preserves support for VME_FRAMETHROWER_BASE_DEFAULT_{1B,4B} and low-bit board hints.
  */
 IvoryStatus         vme_framethrower_attach(MerlinBoard *board, uint32_t vme_base,
                                             uint32_t width, uint32_t height,
@@ -276,23 +538,91 @@ uint32_t            vme_framethrower_set_sync_size(MerlinBoard *board,
 /*
  * Two-pass VME0 snapshot serialization (zero cross-DLL allocation):
  *   dst == NULL returns exact required byte count (or 0 if not attached).
- *   dst != NULL writes the full state payload (starts with VME_FRAMETHROWER_SNAP_MAGIC)
+ *   dst != NULL writes the full VFT0 v3 payload (starts with VME_FRAMETHROWER_SNAP_MAGIC)
  *   and returns bytes written (or 0 on insufficient dst_cap / unattached).
  */
 size_t              vme_framethrower_serialize(const MerlinBoard *board,
                                                uint8_t *dst, size_t dst_cap);
 
 /*
- * Restore FrameThrower state from a VME0 snapshot payload.
+ * Read-only Pass-1 dry-run validation of a VFT0 v2/v3 payload before Pass-2 mutation.
+ * Checks magic, version, bounds, sparse chunk indices, critical TLVs, and mode compatibility.
+ * `board` may be NULL for pure payload-only validation.
+ */
+IvoryStatus         vme_framethrower_validate(const MerlinBoard *board,
+                                              const uint8_t *src, size_t src_len,
+                                              char *err_buf, size_t err_cap);
+
+/*
+ * Restore FrameThrower state from a VME0 VFT0 v2/v3 snapshot payload.
  * Validates magic/version/bounds before mutating card state; auto-attaches card
  * at the saved base address if none is currently attached on board->vme.
  */
 IvoryStatus         vme_framethrower_deserialize(MerlinBoard *board,
                                                  const uint8_t *src, size_t src_len);
 
-/* Inspect live FrameThrower diagnostics (for debug_ctl / bug_report / UI) */
+/* True when FrameThrower is attached in LLE mode and at least one board is actively
+ * executing (not halted and not idle-parked). Suppresses host slice_idle stalls. */
+bool                vme_framethrower_has_active_lle(const MerlinBoard *board);
+
+/* Query live attached FrameThrowerCard context metadata (version & byte size)
+ * for pre-unload hot-reload validation in core_loader.c. Returns false if unattached. */
+bool                vme_framethrower_ctx_meta(const MerlinBoard *board,
+                                              uint32_t *out_version,
+                                              uint32_t *out_size);
+
+/* Caller-buffer cross-DLL COW checkpoint bridge (zero cross-DLL malloc/free) */
+size_t              vme_framethrower_ckpt_ctrl_size(const MerlinBoard *board);
+size_t              vme_framethrower_ckpt_save_ctrl(const MerlinBoard *board,
+                                                    uint8_t *dst, size_t dst_cap);
+IvoryStatus         vme_framethrower_ckpt_validate_ctrl(const MerlinBoard *board,
+                                                        const uint8_t *src, size_t src_len,
+                                                        char *err_buf, size_t err_cap);
+IvoryStatus         vme_framethrower_ckpt_restore_ctrl(MerlinBoard *board,
+                                                       const uint8_t *src, size_t src_len);
+uint32_t            vme_framethrower_ckpt_page_count(const MerlinBoard *board);
+bool                vme_framethrower_ckpt_take_dirty_mask(MerlinBoard *board,
+                                                          uint64_t *bitmap_out,
+                                                          size_t bitmap_words);
+bool                vme_framethrower_ckpt_read_page(const MerlinBoard *board,
+                                                    uint32_t page_idx,
+                                                    uint8_t out_4k[4096]);
+bool                vme_framethrower_ckpt_write_page(MerlinBoard *board,
+                                                     uint32_t page_idx,
+                                                     const uint8_t in_4k[4096]);
+void                vme_framethrower_ckpt_mark_all_dirty(MerlinBoard *board);
+void                vme_framethrower_ckpt_post_restore(MerlinBoard *board);
+
+/* Live diagnostics, register inspection, hazard & switchover queries (side-effect-free) */
 bool                vme_framethrower_get_status(const MerlinBoard *board,
                                                 FrameThrowerStatus *out);
+bool                vme_framethrower_get_board_status(const MerlinBoard *board,
+                                                      uint32_t slot,
+                                                      FrameThrowerBoardStatus *out);
+bool                vme_framethrower_get_board_regs(const MerlinBoard *board,
+                                                    uint32_t slot,
+                                                    FrameThrowerBoardRegs *out);
+uint32_t            vme_framethrower_get_hazards(const MerlinBoard *board,
+                                                 FrameThrowerHazardEntry *out_entries,
+                                                 uint32_t max_entries,
+                                                 uint64_t *out_total_count);
+uint32_t            vme_framethrower_get_switch_log(const MerlinBoard *board,
+                                                    FrameThrowerSwitchEvent *out_events,
+                                                    uint32_t max_events);
+bool                vme_framethrower_disasm_asq(const MerlinBoard *board,
+                                                uint32_t slot, uint32_t addr,
+                                                char *out_buf, size_t out_cap,
+                                                uint32_t *out_bank0, uint32_t *out_bank1);
+size_t              vme_framethrower_disasm_words(uint32_t addr,
+                                                  uint32_t bank0, uint32_t bank1,
+                                                  char *out_buf, size_t out_cap);
+bool                vme_framethrower_read_spad(const MerlinBoard *board,
+                                               uint32_t slot, uint32_t spad_addr,
+                                               uint32_t *out_words, uint32_t count);
+uint32_t            vme_framethrower_debug_step(MerlinBoard *board,
+                                                int32_t slot_or_neg1_all,
+                                                uint32_t steps);
+uint32_t            vme_framethrower_step_cycles(MerlinBoard *board, uint32_t cycles);
 
 #ifdef __cplusplus
 }

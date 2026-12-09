@@ -333,6 +333,75 @@ static IvoryStatus snap_clone_overlay_blocks(const ScsiOverlayBlock *src, uint32
     return IVORY_OK;
 }
 
+static bool byte_page_is_all_zero(const uint8_t data[IVORY_SNAP_BYTE_PAGE_SIZE]) {
+    uint8_t acc = 0U;
+    for (size_t i = 0U; i < IVORY_SNAP_BYTE_PAGE_SIZE; i++) {
+        acc |= data[i];
+    }
+    return acc == 0U;
+}
+
+static IvorySnapBytePage *byte_page_alloc(const uint8_t src[IVORY_SNAP_BYTE_PAGE_SIZE]) {
+    IvorySnapBytePage *page = (IvorySnapBytePage *)malloc(sizeof(IvorySnapBytePage));
+    if (page == NULL) {
+        return NULL;
+    }
+    page->refcount = 1U;
+    memcpy(page->data, src, IVORY_SNAP_BYTE_PAGE_SIZE);
+    return page;
+}
+
+static inline void byte_page_retain(IvorySnapBytePage *page) {
+    if (page != NULL) {
+        page->refcount++;
+    }
+}
+
+static inline void byte_page_release(IvorySnapBytePage *page) {
+    if (page != NULL) {
+        if (page->refcount > 0U) {
+            page->refcount--;
+        }
+        if (page->refcount == 0U) {
+            free(page);
+        }
+    }
+}
+
+static void byte_page_array_release(IvorySnapBytePage **pages, uint32_t count) {
+    if (pages == NULL) {
+        return;
+    }
+    for (uint32_t i = 0U; i < count; i++) {
+        byte_page_release(pages[i]);
+    }
+    free(pages);
+}
+
+static IvoryStatus ensure_ft_head_capacity(IvoryCheckpointStore *store,
+                                           uint32_t needed_pages,
+                                           bool *out_resized) {
+    *out_resized = false;
+    if (store->ft_page_count == needed_pages &&
+        (needed_pages == 0U || store->head_ft_pages != NULL)) {
+        return IVORY_OK;
+    }
+
+    IvorySnapBytePage **new_head = NULL;
+    if (needed_pages > 0U) {
+        new_head = (IvorySnapBytePage **)calloc((size_t)needed_pages, sizeof(IvorySnapBytePage *));
+        if (new_head == NULL) {
+            return IVORY_ERR_OOM;
+        }
+    }
+
+    byte_page_array_release(store->head_ft_pages, store->ft_page_count);
+    store->head_ft_pages = new_head;
+    store->ft_page_count = needed_pages;
+    *out_resized = true;
+    return IVORY_OK;
+}
+
 static void checkpoint_free(IvoryCheckpoint *cp) {
     if (cp == NULL) {
         return;
@@ -342,6 +411,8 @@ static void checkpoint_free(IvoryCheckpoint *cp) {
     snap_page_array_release(cp->ram_pages, cp->ram_page_count);
     snap_page_array_release(cp->vram_pages, cp->vram_page_count);
     exp_map_destroy(cp->exp_pages);
+    free(cp->ft_ctrl_blob);
+    byte_page_array_release(cp->ft_pages, cp->ft_page_count);
     for (uint32_t i = 0U; i < WD33C93_MAX_TARGETS; i++) {
         snap_free_local_overlay(cp->overlays[i].blocks, cp->overlays[i].count);
     }
@@ -1019,6 +1090,7 @@ void ivory_ckpt_destroy(IvoryCheckpointStore *store) {
     snap_page_array_release(store->head_ram_pages, store->ram_page_count);
     snap_page_array_release(store->head_vram_pages, store->vram_page_count);
     exp_map_destroy(store->head_exp_pages);
+    byte_page_array_release(store->head_ft_pages, store->ft_page_count);
     free(store->input_log);
     memset(store, 0, sizeof(*store));
 }
@@ -1035,6 +1107,190 @@ void ivory_ckpt_configure(IvoryCheckpointStore *store, uint32_t max_checkpoints,
     if (max_checkpoints > 0U) {
         evict_unpinned_to_limit(store, max_checkpoints);
     }
+}
+
+static IvoryStatus capture_ft_dirty_page(const MerlinBoard *board,
+                                         const IvoryCoreApi *api,
+                                         IvorySnapBytePage **head_pages,
+                                         IvorySnapBytePage **cp_pages,
+                                         uint32_t p,
+                                         uint8_t tmp_4k[IVORY_SNAP_BYTE_PAGE_SIZE]) {
+    if (!api->vme_framethrower_ckpt_read_page(board, p, tmp_4k)) {
+        return IVORY_ERR_IO;
+    }
+    if (byte_page_is_all_zero(tmp_4k)) {
+        byte_page_release(head_pages[p]);
+        head_pages[p] = NULL;
+        cp_pages[p] = NULL;
+        return IVORY_OK;
+    }
+    if (head_pages[p] != NULL &&
+        memcmp(head_pages[p]->data, tmp_4k, IVORY_SNAP_BYTE_PAGE_SIZE) == 0) {
+        cp_pages[p] = head_pages[p];
+        return IVORY_OK;
+    }
+    IvorySnapBytePage *np = byte_page_alloc(tmp_4k);
+    if (np == NULL) {
+        return IVORY_ERR_OOM;
+    }
+    byte_page_release(head_pages[p]);
+    head_pages[p] = np;
+    cp_pages[p] = np;
+    return IVORY_OK;
+}
+
+static IvoryStatus capture_ft_state(IvoryCheckpointStore *store,
+                                    const MerlinBoard *board,
+                                    const IvoryCoreApi *api,
+                                    bool first_sync,
+                                    IvoryCheckpoint *cp) {
+    if (api == NULL ||
+        api->vme_framethrower_ckpt_page_count == NULL ||
+        api->vme_framethrower_ckpt_ctrl_size == NULL ||
+        api->vme_framethrower_ckpt_save_ctrl == NULL ||
+        api->vme_framethrower_ckpt_take_dirty_mask == NULL ||
+        api->vme_framethrower_ckpt_read_page == NULL) {
+        return IVORY_OK;
+    }
+
+    uint32_t ft_pages = api->vme_framethrower_ckpt_page_count(board);
+    size_t ctrl_sz = api->vme_framethrower_ckpt_ctrl_size(board);
+    if (ft_pages == 0U || ctrl_sz == 0U || ctrl_sz > (size_t)UINT32_MAX) {
+        return IVORY_OK;
+    }
+
+    uint8_t *ctrl_blob = (uint8_t *)malloc(ctrl_sz);
+    if (ctrl_blob == NULL) {
+        return IVORY_ERR_OOM;
+    }
+    size_t wrote = api->vme_framethrower_ckpt_save_ctrl(board, ctrl_blob, ctrl_sz);
+    if (wrote != ctrl_sz) {
+        free(ctrl_blob);
+        return IVORY_ERR_IO;
+    }
+
+    bool ft_resized = false;
+    IvoryStatus st = ensure_ft_head_capacity(store, ft_pages, &ft_resized);
+    if (st != IVORY_OK) {
+        free(ctrl_blob);
+        return st;
+    }
+
+    IvorySnapBytePage **cp_pages =
+        (IvorySnapBytePage **)malloc((size_t)ft_pages * sizeof(IvorySnapBytePage *));
+    if (cp_pages == NULL) {
+        free(ctrl_blob);
+        return IVORY_ERR_OOM;
+    }
+    memcpy(cp_pages, store->head_ft_pages, (size_t)ft_pages * sizeof(IvorySnapBytePage *));
+
+    size_t bm_words = ((size_t)ft_pages + 63U) >> 6;
+    uint64_t *dirty_bm = (uint64_t *)calloc(bm_words, sizeof(uint64_t));
+    if (dirty_bm == NULL) {
+        free(cp_pages);
+        free(ctrl_blob);
+        return IVORY_ERR_OOM;
+    }
+
+    /* Clearing heap-allocated FrameThrower card dirty bits does not mutate *board */
+    bool got_mask = api->vme_framethrower_ckpt_take_dirty_mask(
+        (MerlinBoard *)board, dirty_bm, bm_words);
+    uint8_t tmp_4k[IVORY_SNAP_BYTE_PAGE_SIZE];
+
+    if (first_sync || ft_resized || !got_mask) {
+        for (uint32_t p = 0U; p < ft_pages; p++) {
+            st = capture_ft_dirty_page(board, api, store->head_ft_pages, cp_pages, p, tmp_4k);
+            if (st != IVORY_OK) {
+                free(dirty_bm);
+                free(cp_pages);
+                free(ctrl_blob);
+                return st;
+            }
+        }
+    } else {
+        for (size_t w = 0U; w < bm_words; w++) {
+            uint64_t word = dirty_bm[w];
+            if (word == 0U) {
+                continue;
+            }
+            while (word != 0U) {
+                uint32_t bit = snap_ctz64(word);
+                word &= (word - UINT64_C(1));
+                uint32_t p = (uint32_t)((w << 6) + (size_t)bit);
+                if (p >= ft_pages) {
+                    break;
+                }
+                st = capture_ft_dirty_page(board, api, store->head_ft_pages, cp_pages, p, tmp_4k);
+                if (st != IVORY_OK) {
+                    free(dirty_bm);
+                    free(cp_pages);
+                    free(ctrl_blob);
+                    return st;
+                }
+            }
+        }
+    }
+
+    free(dirty_bm);
+    for (uint32_t p = 0U; p < ft_pages; p++) {
+        byte_page_retain(cp_pages[p]);
+    }
+    cp->ft_ctrl_blob  = ctrl_blob;
+    cp->ft_ctrl_len   = (uint32_t)ctrl_sz;
+    cp->ft_page_count = ft_pages;
+    cp->ft_pages      = cp_pages;
+    return IVORY_OK;
+}
+
+static IvoryStatus restore_ft_state(IvoryCheckpointStore *store,
+                                    MerlinBoard *board,
+                                    const IvoryCheckpoint *cp,
+                                    const IvoryCoreApi *api) {
+    if (cp->ft_ctrl_blob == NULL || cp->ft_ctrl_len == 0U) {
+        return IVORY_OK;
+    }
+
+    bool ft_resized = false;
+    IvoryStatus st = ensure_ft_head_capacity(store, cp->ft_page_count, &ft_resized);
+    if (st != IVORY_OK) {
+        return st;
+    }
+
+    size_t bm_words = ((size_t)cp->ft_page_count + 63U) >> 6;
+    uint64_t *dirty_bm = (uint64_t *)calloc((bm_words > 0U) ? bm_words : 1U, sizeof(uint64_t));
+    bool got_mask = (dirty_bm != NULL && api->vme_framethrower_ckpt_take_dirty_mask != NULL)
+                        ? api->vme_framethrower_ckpt_take_dirty_mask(board, dirty_bm, bm_words)
+                        : false;
+
+    uint8_t zero_4k[IVORY_SNAP_BYTE_PAGE_SIZE];
+    memset(zero_4k, 0, sizeof(zero_4k));
+
+    for (uint32_t p = 0U; p < cp->ft_page_count; p++) {
+        bool is_dirty = ft_resized || !got_mask ||
+                        ((dirty_bm[p >> 6] & (UINT64_C(1) << (p & 63U))) != 0U);
+        IvorySnapBytePage *want = (cp->ft_pages != NULL) ? cp->ft_pages[p] : NULL;
+        IvorySnapBytePage *cur  = store->head_ft_pages[p];
+        if (is_dirty || want != cur) {
+            const uint8_t *src_4k = (want != NULL) ? want->data : zero_4k;
+            if (!api->vme_framethrower_ckpt_write_page(board, p, src_4k)) {
+                free(dirty_bm);
+                return IVORY_ERR_IO;
+            }
+        }
+        if (want != cur) {
+            byte_page_retain(want);
+            byte_page_release(cur);
+            store->head_ft_pages[p] = want;
+        }
+    }
+    free(dirty_bm);
+
+    st = api->vme_framethrower_ckpt_restore_ctrl(board, cp->ft_ctrl_blob, cp->ft_ctrl_len);
+    if (st != IVORY_OK) {
+        return st;
+    }
+    api->vme_framethrower_ckpt_post_restore(board);
+    return IVORY_OK;
 }
 
 IvoryStatus ivory_ckpt_take(IvoryCheckpointStore *store, const IvoryCpu *cpu,
@@ -1167,6 +1423,12 @@ IvoryStatus ivory_ckpt_take(IvoryCheckpointStore *store, const IvoryCpu *cpu,
         return st;
     }
 
+    st = capture_ft_state(store, board, api, first_sync, cp);
+    if (st != IVORY_OK) {
+        checkpoint_free(cp);
+        return st;
+    }
+
     if (api != NULL && api->ivory_mem_clear_dirty_bitmaps != NULL) {
         api->ivory_mem_clear_dirty_bitmaps(mem);
     }
@@ -1189,6 +1451,27 @@ IvoryStatus ivory_ckpt_restore(IvoryCheckpointStore *store, uint32_t id,
     const IvoryCheckpoint *cp = ivory_ckpt_find_by_id(store, id);
     if (cp == NULL) {
         return IVORY_ERR_INVALID_ARG;
+    }
+
+    /* Pre-validate FrameThrower attachment, board count, and ctrl blob BEFORE mutating CPU/RAM */
+    if (cp->ft_ctrl_blob != NULL && cp->ft_ctrl_len > 0U) {
+        if (api == NULL ||
+            api->vme_framethrower_ckpt_page_count == NULL ||
+            api->vme_framethrower_ckpt_validate_ctrl == NULL ||
+            api->vme_framethrower_ckpt_restore_ctrl == NULL ||
+            api->vme_framethrower_ckpt_write_page == NULL ||
+            api->vme_framethrower_ckpt_post_restore == NULL) {
+            return IVORY_ERR_INVALID_ARG;
+        }
+        if (api->vme_framethrower_ckpt_page_count(board) != cp->ft_page_count) {
+            return IVORY_ERR_INVALID_ARG;
+        }
+        char ft_err[192];
+        IvoryStatus ft_vst = api->vme_framethrower_ckpt_validate_ctrl(
+            board, cp->ft_ctrl_blob, cp->ft_ctrl_len, ft_err, sizeof(ft_err));
+        if (ft_vst != IVORY_OK) {
+            return ft_vst;
+        }
     }
 
     IvoryStatus exp_st = restore_exp_banks(store, mem, cp);
@@ -1228,6 +1511,13 @@ IvoryStatus ivory_ckpt_restore(IvoryCheckpointStore *store, uint32_t id,
                     return st;
                 }
             }
+        }
+    }
+
+    if (cp->ft_ctrl_blob != NULL && cp->ft_ctrl_len > 0U) {
+        IvoryStatus ft_st = restore_ft_state(store, board, cp, api);
+        if (ft_st != IVORY_OK) {
+            return ft_st;
         }
     }
 
@@ -1386,12 +1676,12 @@ const IvoryCheckpoint *ivory_ckpt_find_by_id(const IvoryCheckpointStore *store, 
 }
 
 typedef struct PtrHashSet {
-    const IvorySnapPage **slots;
-    size_t                cap;
-    size_t                count;
+    const void **slots;
+    size_t       cap;
+    size_t       count;
 } PtrHashSet;
 
-static size_t hash_page_ptr(const IvorySnapPage *p) {
+static size_t hash_page_ptr(const void *p) {
     uintptr_t v = (uintptr_t)p;
     v ^= v >> 16;
     v *= (uintptr_t)UINT64_C(0x9E3779B97F4A7C15);
@@ -1400,14 +1690,13 @@ static size_t hash_page_ptr(const IvorySnapPage *p) {
 }
 
 static bool ptr_set_grow(PtrHashSet *set, size_t new_cap) {
-    const IvorySnapPage **new_slots =
-        (const IvorySnapPage **)calloc(new_cap, sizeof(const IvorySnapPage *));
+    const void **new_slots = (const void **)calloc(new_cap, sizeof(const void *));
     if (new_slots == NULL) {
         return false;
     }
     size_t mask = new_cap - 1U;
     for (size_t i = 0U; i < set->cap; i++) {
-        const IvorySnapPage *p = set->slots[i];
+        const void *p = set->slots[i];
         if (p == NULL) {
             continue;
         }
@@ -1423,7 +1712,7 @@ static bool ptr_set_grow(PtrHashSet *set, size_t new_cap) {
     return true;
 }
 
-static bool ptr_set_insert(PtrHashSet *set, const IvorySnapPage *p) {
+static bool ptr_set_insert(PtrHashSet *set, const void *p) {
     if (p == NULL) {
         return true;
     }
@@ -1449,55 +1738,81 @@ static bool ptr_set_insert(PtrHashSet *set, const IvorySnapPage *p) {
     return true;
 }
 
-uint64_t ivory_ckpt_unique_pages(const IvoryCheckpointStore *store) {
+static void count_unique_pages_split(const IvoryCheckpointStore *store,
+                                     uint64_t *out_word_pages,
+                                     uint64_t *out_ft_byte_pages) {
+    *out_word_pages = 0U;
+    *out_ft_byte_pages = 0U;
     if (store == NULL || store->count == 0U) {
-        return 0U;
+        return;
     }
 
-    PtrHashSet set;
-    memset(&set, 0, sizeof(set));
+    PtrHashSet word_set;
+    PtrHashSet ft_set;
+    memset(&word_set, 0, sizeof(word_set));
+    memset(&ft_set, 0, sizeof(ft_set));
 
     for (uint32_t i = 0U; i < store->count; i++) {
         const IvoryCheckpoint *cp = store->items[i];
         for (uint32_t p = 0U; p < cp->ram_page_count; p++) {
-            if (cp->ram_pages[p] != NULL && !ptr_set_insert(&set, cp->ram_pages[p])) {
-                free(set.slots);
-                return (uint64_t)set.count;
+            if (cp->ram_pages[p] != NULL && !ptr_set_insert(&word_set, cp->ram_pages[p])) {
+                goto done;
             }
         }
         for (uint32_t p = 0U; p < cp->vram_page_count; p++) {
-            if (cp->vram_pages[p] != NULL && !ptr_set_insert(&set, cp->vram_pages[p])) {
-                free(set.slots);
-                return (uint64_t)set.count;
+            if (cp->vram_pages[p] != NULL && !ptr_set_insert(&word_set, cp->vram_pages[p])) {
+                goto done;
             }
         }
         if (cp->exp_pages != NULL) {
             for (size_t s = 0U; s < cp->exp_pages->cap; s++) {
                 if (cp->exp_pages->slots[s].key != 0U &&
-                    !ptr_set_insert(&set, cp->exp_pages->slots[s].page)) {
-                    free(set.slots);
-                    return (uint64_t)set.count;
+                    !ptr_set_insert(&word_set, cp->exp_pages->slots[s].page)) {
+                    goto done;
+                }
+            }
+        }
+        if (cp->ft_pages != NULL) {
+            for (uint32_t p = 0U; p < cp->ft_page_count; p++) {
+                if (cp->ft_pages[p] != NULL && !ptr_set_insert(&ft_set, cp->ft_pages[p])) {
+                    goto done;
                 }
             }
         }
     }
 
-    uint64_t total = (uint64_t)set.count;
-    free(set.slots);
-    return total;
+done:
+    *out_word_pages    = (uint64_t)word_set.count;
+    *out_ft_byte_pages = (uint64_t)ft_set.count;
+    free(word_set.slots);
+    free(ft_set.slots);
+}
+
+uint64_t ivory_ckpt_unique_pages(const IvoryCheckpointStore *store) {
+    uint64_t word_pages = 0U;
+    uint64_t ft_pages = 0U;
+    count_unique_pages_split(store, &word_pages, &ft_pages);
+    return word_pages + ft_pages;
 }
 
 uint64_t ivory_ckpt_memory_bytes(const IvoryCheckpointStore *store) {
     if (store == NULL) {
         return 0U;
     }
-    uint64_t bytes = ivory_ckpt_unique_pages(store) * (uint64_t)sizeof(IvorySnapPage);
+    uint64_t word_pages = 0U;
+    uint64_t ft_pages = 0U;
+    count_unique_pages_split(store, &word_pages, &ft_pages);
+
+    uint64_t bytes = word_pages * (uint64_t)sizeof(IvorySnapPage);
+    bytes += ft_pages * (uint64_t)sizeof(IvorySnapBytePage);
     bytes += (uint64_t)store->input_cap * (uint64_t)sizeof(IvoryInputEvent);
     for (uint32_t i = 0U; i < store->count; i++) {
         const IvoryCheckpoint *cp = store->items[i];
         bytes += (uint64_t)sizeof(IvoryCheckpoint);
         bytes += (uint64_t)cp->ram_page_count * (uint64_t)sizeof(IvorySnapPage *);
         bytes += (uint64_t)cp->vram_page_count * (uint64_t)sizeof(IvorySnapPage *);
+        bytes += (uint64_t)cp->ft_page_count * (uint64_t)sizeof(IvorySnapBytePage *);
+        bytes += (uint64_t)cp->ft_ctrl_len;
         if (cp->exp_pages != NULL) {
             bytes += (uint64_t)sizeof(IvorySnapExpMap);
             bytes += (uint64_t)cp->exp_pages->cap * (uint64_t)sizeof(IvorySnapExpSlot);
@@ -2324,10 +2639,29 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
             if (!snap_read_u32(&sr, &chunk_tag) ||
                 !snap_read_u32(&sr, &chunk_len) ||
                 chunk_tag != SNAP_CHUNK_VME_MAGIC ||
-                !snap_read_bytes(&sr, NULL, (size_t)chunk_len)) {
+                (size_t)chunk_len > (sr.len - sr.pos)) {
                 free(payload);
                 return IVORY_ERR_BAD_FORMAT;
             }
+            const uint8_t *cdata = sr.data + sr.pos;
+            if (chunk_len >= 4U) {
+                uint32_t tag_kind = get_le32(cdata);
+                if (tag_kind == (uint32_t)VME_CARD_FRAMETHROWER &&
+                    api != NULL && api->vme_framethrower_validate != NULL) {
+                    char ft_err[256];
+                    IvoryStatus vst = api->vme_framethrower_validate(
+                        board, cdata + 4U, (size_t)chunk_len - 4U, ft_err, sizeof(ft_err));
+                    if (vst != IVORY_OK) {
+                        if (ft_err[0] != '\0') {
+                            fprintf(stderr, "[snapshot] Pass-1 FrameThrower validation failed: %s\n",
+                                    ft_err);
+                        }
+                        free(payload);
+                        return vst;
+                    }
+                }
+            }
+            sr.pos += (size_t)chunk_len;
         }
     }
 
@@ -2525,6 +2859,9 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
     }
     mark_all_dirty_inline(mem->vram_dirty_bitmap, mem->vram_dirty_words,
                           page_count_for_words(mem->vram_words));
+    if (api != NULL && api->vme_framethrower_ckpt_mark_all_dirty != NULL) {
+        api->vme_framethrower_ckpt_mark_all_dirty(board);
+    }
 
     /* Sync/reset checkpoint head pages & restore input log */
     if (store != NULL) {
@@ -2538,6 +2875,10 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
         }
         exp_map_destroy(store->head_exp_pages);
         store->head_exp_pages = NULL;
+        for (uint32_t p = 0U; p < store->ft_page_count; p++) {
+            byte_page_release(store->head_ft_pages[p]);
+            store->head_ft_pages[p] = NULL;
+        }
 
         free(store->input_log);
         store->input_log = new_log;

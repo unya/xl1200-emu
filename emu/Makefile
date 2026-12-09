@@ -155,6 +155,13 @@ HEADERS := \
 	include/ivory_framethrower.h \
 	include/ui_font_atlas.h
 
+FT_CORE_SRCS := \
+	$(SRC_DIR)/vme_framethrower.c \
+	$(SRC_DIR)/ft_hle.c \
+	$(SRC_DIR)/ft_asq_lle.c \
+	$(SRC_DIR)/ft_fpu_34082.c \
+	$(SRC_DIR)/ft_snapshot.c
+
 CORE_SRCS := \
 	$(SRC_DIR)/mem.c \
 	$(SRC_DIR)/cpu.c \
@@ -172,7 +179,7 @@ CORE_SRCS := \
 	$(SRC_DIR)/vme_univision.c \
 	$(SRC_DIR)/vme_ivpv.c \
 	$(SRC_DIR)/vme_ivfb.c \
-	$(SRC_DIR)/vme_framethrower.c \
+	$(FT_CORE_SRCS) \
 	$(SRC_DIR)/nvram_mk48t02.c \
 	$(SRC_DIR)/scsi_wd33c93.c \
 	$(SRC_DIR)/eth_82586.c \
@@ -200,6 +207,9 @@ SHELL_SRCS := \
 	$(SRC_DIR)/eth_slirp.c \
 	$(SRC_DIR)/eth_tap_linux.c
 
+FT_CORE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CORE_OBJ_DIR)/%.o,$(FT_CORE_SRCS))
+FT_TEST_OBJS := $(patsubst $(SRC_DIR)/%.c,$(TEST_OBJ_DIR)/%.o,$(FT_CORE_SRCS))
+
 CORE_ASM_OBJS := $(if $(ASM_ENABLED),$(CORE_OBJ_DIR)/cpu_zen4_loop.o,)
 TEST_ASM_OBJS := $(if $(ASM_ENABLED),$(TEST_OBJ_DIR)/cpu_zen4_loop.o,)
 
@@ -220,6 +230,7 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_vme_color$(EXE_EXT) \
 	$(BUILD_DIR)/test_vme_ivpv$(EXE_EXT) \
 	$(BUILD_DIR)/test_vme_framethrower$(EXE_EXT) \
+	$(BUILD_DIR)/test_framethrower_asq$(EXE_EXT) \
 	$(BUILD_DIR)/test_eth$(EXE_EXT) \
 	$(BUILD_DIR)/test_console$(EXE_EXT) \
 	$(BUILD_DIR)/test_audio$(EXE_EXT) \
@@ -235,13 +246,29 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_diff_lockstep$(EXE_EXT)
 
 .DEFAULT_GOAL := all
-.PHONY: all core tests-build test test-e2e dist-win test-win test-e2e-win clean
+.PHONY: all core tests-build test test-e2e dist-win test-win test-e2e-win check-ft-hygiene test_framethrower_asq clean
 
 all: $(CORE_SO) $(TARGET) $(CONVERT_TARGET)
 
 core: $(CORE_SO)
 
 tests-build: $(TEST_BINS)
+
+test_framethrower_asq: $(BUILD_DIR)/test_framethrower_asq$(EXE_EXT)
+
+check-ft-hygiene: $(FT_CORE_OBJS)
+	@if command -v readelf >/dev/null 2>&1; then \
+		bad=0; \
+		for obj in $(FT_CORE_OBJS); do \
+			nz=$$(readelf -WS "$$obj" | awk '{ sub(/^[[:space:]]*\[[[:space:]]*[0-9]+\][[:space:]]*/, ""); if (($$1 == ".data" || $$1 == ".bss") && $$5 ~ /[1-9a-fA-F]/) print $$1 "=" $$5 }'); \
+			if [ -n "$$nz" ]; then \
+				echo "ERROR: writable static state in $$obj: $$nz" >&2; \
+				bad=1; \
+			fi; \
+		done; \
+		if [ "$$bad" -ne 0 ]; then exit 1; fi; \
+		echo "OK: zero writable .data/.bss across FT_CORE_OBJS"; \
+	fi
 
 $(CORE_SO): $(CORE_OBJS) | $(BUILD_DIR)
 	$(CC) -shared $(CORE_OPT_FLAGS) -g $(CORE_LINK_LTO_FLAGS) -o $@ $^ -lm
@@ -274,6 +301,8 @@ $(VENDOR_OBJ_DIR)/s7.o: vendor/s7/s7.c vendor/s7/s7.h | $(VENDOR_OBJ_DIR)
 $(VENDOR_OBJ_DIR)/microui.o: vendor/microui/microui.c vendor/microui/microui.h | $(VENDOR_OBJ_DIR)
 	$(CC) $(MICROUI_CFLAGS) -c -o $@ $<
 
+$(FT_CORE_OBJS) $(FT_TEST_OBJS): $(SRC_DIR)/ft_internal.h
+
 $(CORE_OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(CORE_OBJ_DIR)
 	$(CC) $(CORE_CFLAGS) -c -o $@ $<
 
@@ -286,8 +315,8 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(OBJ_DIR)
 $(BUILD_DIR)/test_loader$(EXE_EXT): $(TEST_DIR)/test_loader.c $(TEST_OBJ_DIR)/loader.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_loader.c $(TEST_OBJ_DIR)/loader.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_mem$(EXE_EXT): $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_mem$(EXE_EXT): $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_BASE_LIBS)
 
 $(BUILD_DIR)/test_cpu_core$(EXE_EXT): $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
@@ -295,20 +324,23 @@ $(BUILD_DIR)/test_cpu_core$(EXE_EXT): $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR
 $(BUILD_DIR)/test_isa_ops$(EXE_EXT): $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_merlin$(EXE_EXT): $(TEST_DIR)/test_merlin.c $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_merlin.c $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_merlin$(EXE_EXT): $(TEST_DIR)/test_merlin.c $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_merlin.c $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_vme_bus$(EXE_EXT): $(TEST_DIR)/test_vme_bus.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_vme_bus.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_vme_bus$(EXE_EXT): $(TEST_DIR)/test_vme_bus.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_vme_bus.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_vme_color$(EXE_EXT): $(TEST_DIR)/test_vme_color.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_vme_color.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_vme_color$(EXE_EXT): $(TEST_DIR)/test_vme_color.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_vme_color.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_vme_ivpv$(EXE_EXT): $(TEST_DIR)/test_vme_ivpv.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/pv_rpc_host.o $(OBJ_DIR)/emu_ipc.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_vme_ivpv.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/pv_rpc_host.o $(OBJ_DIR)/emu_ipc.o $(BASE_LDFLAGS)
+$(BUILD_DIR)/test_vme_ivpv$(EXE_EXT): $(TEST_DIR)/test_vme_ivpv.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/pv_rpc_host.o $(OBJ_DIR)/emu_ipc.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_vme_ivpv.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/pv_rpc_host.o $(OBJ_DIR)/emu_ipc.o $(BASE_LDFLAGS)
 
-$(BUILD_DIR)/test_vme_framethrower$(EXE_EXT): $(TEST_DIR)/test_vme_framethrower.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_vme_framethrower.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(TEST_OBJ_DIR)/vme_framethrower.o $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_vme_framethrower$(EXE_EXT): $(TEST_DIR)/test_vme_framethrower.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_vme_framethrower.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(TEST_BASE_LIBS)
+
+$(BUILD_DIR)/test_framethrower_asq$(EXE_EXT): $(TEST_DIR)/test_framethrower_asq.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_framethrower_asq.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(TEST_BASE_LIBS)
 
 $(BUILD_DIR)/test_eth$(EXE_EXT): $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(OBJ_DIR)/eth_slirp.o $(OBJ_DIR)/eth_tap_linux.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(OBJ_DIR)/eth_slirp.o $(OBJ_DIR)/eth_tap_linux.o $(LDFLAGS)

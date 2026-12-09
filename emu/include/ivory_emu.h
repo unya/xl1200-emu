@@ -757,6 +757,10 @@ typedef struct VmeDeviceOps {
     bool (*render_rgba)(const void *ctx, uint32_t head_idx, uint32_t *rgba_out, uint32_t max_pixels);
     /* Optional: true for pure VRAM/linear regions requiring no timer/IRQ MMIO sync */
     bool (*is_nosync_vram)(const void *ctx, uint32_t vme_addr);
+    /* Optional: side-effect-free peek for debuggers/bug reports (falls back to read) */
+    bool (*peek)(const void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amod, uint32_t *out);
+    /* Optional: hot-reload hook invoked by vme_bus_rebind_ops() with new core_cookie */
+    void (*on_rebind)(void *ctx, uintptr_t core_cookie);
 } VmeDeviceOps;
 
 typedef struct VmeSlot {

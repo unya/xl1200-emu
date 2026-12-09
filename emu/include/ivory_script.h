@@ -89,6 +89,9 @@ typedef struct EmuMachineConfig {
     uint32_t             audio_volume;      /* Host console audio volume 0..100 (def 60) */
     bool                 vme_framethrower;    /* Attach Symbolics FrameThrower color card */
     uint8_t              framethrower_boards; /* 0=auto (4B sec / 1B CCU), 1=1-board, 4=4-board */
+    int                  framethrower_mode;   /* FrameThrowerMode: 0=auto, 1=hle, 2=lle   */
+    bool                 framethrower_strict; /* Enable FrameThrower strict hazard checks */
+    bool                 framethrower_fpu;    /* Enable Phase 2 TI TMS34082 FPU (def #f)  */
     uint32_t             color_base_addr;     /* 0xFFFFFFFFU = board default, else VME A32 */
     bool                 color_primary;     /* FrameThrower CCU primary console mode    */
     bool                 color_headless;    /* Attach color board without auto SDL win  */

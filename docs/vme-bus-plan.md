@@ -103,6 +103,9 @@ typedef struct VmeDeviceOps {
 - Each registered slot stores `(VmeCardKind kind, uint32_t base_addr, uint32_t size_bytes, uint8_t addr_space_mask, void *ctx, const VmeDeviceOps *ops)`.
 - `vme_bus_register()` rejects overlapping byte ranges with `IVORY_ERR_INVALID_ARG`.
 - Unmapped reads/writes return `false` → `vme_bus` latches `VME_BERR` (`0x20`) in VIC068 `BESR`!
+- **Planned Core ABI v6 Extensions ([`docs/designs/framethrower-lle-design.md`](designs/framethrower-lle-design.md))**:
+  - Optional `bool (*peek)(const void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amod, uint32_t *out)` for side-effect-free `vme_bus_direct_peek()`, `debug_ctl`, and `bug_report.c` inspection — specifically motivated by Photon hardware where reading RAMDAC ports (when `MAIN-CONTROL.RAMDAC-READ-ENA=1`) auto-increments the internal RAMDAC address and reading `DEBUG-MEMORY` (`+0x008403A0`) advances its 9-read trace pointer.
+  - Optional `void (*on_rebind)(void *ctx, uintptr_t core_cookie)` invoked by `vme_bus_rebind_ops()` after a `libivory_core` hot-reload so cards refresh `core_cookie` and rebuild derived non-serialized caches.
 
 ### 3.2 Polled VMEbus, Slave Window & VIC068 Registers (`vme-defs.lisp`, `vme-bus.lisp:521-577, 662-688`, `interrupts.lisp:546, 1321-1339`)
 
@@ -136,6 +139,7 @@ typedef struct VmeDeviceOps {
 ### 3.4 VME Interrupt Aggregation & IACK
 - `vme_bus_refresh_irqs(MerlinBoard *board)` ORs `ops->pending_irq_mask(ctx)` across all registered devices, checks each IRQ level `1..7` against VIC068 ICR enable bit `<7>` at `0x88000201..0x88000207` (**active-low**: enabled when `(icr & 0x80) == 0`, per `vme-defs.lisp:511-515`), and updates Merlin-II `MERLIN_IRQ_MII_VME_HIGH` (`bit 3`) and `MERLIN_IRQ_MII_VME_LOW` (`bit 2`) inside `merlin_refresh_irq_cache()`.
 - During `IACK` (`0x88000100` write with `IA = 0` and `val == 8`), `vme_bus` scans pending enabled VME IRQ levels from **7 down to 1** (or returns local slave trigger `#x5F` when active), queries registered cards claiming the highest pending level in slot order, and latches the winning card's 8-bit status/vector ID into `polled_data<7:0>`.
+- **ROAK vs. RORA Per-Card Semantics**: `vme_bus` delegates IRQ release semantics to each card's `ack_irq()` implementation — `IVPV` uses **ROAK** (clearing its pending IRQ on IACK), whereas **Symbolics FrameThrower (Photon)** uses **RORA (Release on Register Access)**: Photon's `VMEBUS-INTERRUPT` register (`+0x00840100`) asserts the VME IRQ at `LEVEL<7:5>` (`1..7`) whenever non-zero and returns the full 8-bit Status/ID `{LEVEL<2:0>, ID<4:0>}` on IACK **without** clearing the interrupt (the IRQ remains asserted until software/ASQ clears `LEVEL<7:5>` to `0` or VME `SYSRESET` asserts `SOFT-RESET`).
 
 ---
 
@@ -143,10 +147,10 @@ typedef struct VmeDeviceOps {
 
 | VME A32 Base | Size | Card | Default IRQ / Vector | Reference Plan |
 | :--- | :--- | :--- | :--- | :--- |
-| `0xFE00_0000` | `1 KiB` (`0x0000_0400`) | `IVPV` (Idle / Mouse / RPC / Clipboard / Time; direct PMA `0xCF80_0000`, Window 3) | IRQ 4 / `0x60` | [`docs/genera-pv.md`](genera-pv.md) |
+| `0xFE00_0000` | `1 KiB` (`0x0000_0400`) | `IVPV` (Idle / Mouse / RPC / Clipboard / Time; direct PMA `0xCF80_0000`, Window 3) | ROAK IRQ 4 / `0x60` | [`docs/genera-pv.md`](genera-pv.md) |
 | `0xF800_0000` | `32 MiB + 64 KiB` (`0x0201_0000`) | `IVFB` (Decoupled Linear Color Card, Heads 1–4; direct PMA `0xCE00_0000..0xCE80_3FFF`, Window 3) | — | [`docs/genera-pv.md`](genera-pv.md) |
 | `0x9000_0000` | `16 MiB` (`0x0100_0000`) | Univision UDC-3400 | IRQ 4 / configurable (default `0x90`) | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
-| `0x2000_0000` (dual-head) or `0x0000_0000` (`--color-primary` CCU) | `512 MiB` (`0x2000_0000`, 8 × 64 MiB mode segments) | Symbolics FrameThrower (Photon + AVP) | IRQ 4 / `0x91` | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
+| `0x2000_0000` (dual-head) or `0x0000_0000` (`--color-primary` CCU) | Up to `512 MiB` (`0x2000_0000`; dynamic `16..128 MW` = `64..512 MiB` via `MAIN-CONTROL.SYSTEM-SIZE`, slave-only A32/D32+BLT, AM `0x09..0x0F`) | Symbolics FrameThrower (Photon + AVP) | Programmable **RORA** IRQ `1..7` / 8-bit `{LEVEL<2:0>, ID<4:0>}` (e.g., IRQ 4 / `0x91`) | [`docs/color-graphics-plan.md`](color-graphics-plan.md), [`docs/designs/framethrower-lle-design.md`](designs/framethrower-lle-design.md) |
 
 ---
 

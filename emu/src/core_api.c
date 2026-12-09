@@ -8,16 +8,18 @@
  */
 
 #include "ivory_core_api.h"
-#include "ivory_framethrower.h"
+#include "ft_internal.h"
 #include "ivory_pv_host.h"
 
 static const IvoryCoreApi k_ivory_core_api = {
-    .abi_version = IVORY_CORE_ABI_VERSION,
-    .struct_size = (uint32_t)sizeof(IvoryCoreApi),
-    .cpu_size    = (uint32_t)sizeof(IvoryCpu),
-    .mem_size    = (uint32_t)sizeof(IvoryMem),
-    .board_size  = (uint32_t)sizeof(MerlinBoard),
-    .build_id    = __DATE__ " " __TIME__,
+    .abi_version    = IVORY_CORE_ABI_VERSION,
+    .struct_size    = (uint32_t)sizeof(IvoryCoreApi),
+    .cpu_size       = (uint32_t)sizeof(IvoryCpu),
+    .mem_size       = (uint32_t)sizeof(IvoryMem),
+    .board_size     = (uint32_t)sizeof(MerlinBoard),
+    .build_id       = __DATE__ " " __TIME__,
+    .ft_ctx_version = FT_CTX_VERSION,
+    .ft_ctx_size    = (uint32_t)sizeof(FrameThrowerCard),
 
     /* Memory subsystem (mem.c) */
     .ivory_mem_init                 = ivory_mem_init,
@@ -128,11 +130,34 @@ static const IvoryCoreApi k_ivory_core_api = {
     .vme_ivfb_head_count            = vme_ivfb_head_count,
     .vme_ivfb_save_state            = vme_ivfb_save_state,
     .vme_ivfb_load_state            = vme_ivfb_load_state,
-    .vme_framethrower_attach        = vme_framethrower_attach,
-    .vme_framethrower_set_sync_size = vme_framethrower_set_sync_size,
-    .vme_framethrower_serialize     = vme_framethrower_serialize,
-    .vme_framethrower_deserialize   = vme_framethrower_deserialize,
-    .vme_framethrower_get_status    = vme_framethrower_get_status
+    .vme_framethrower_attach               = vme_framethrower_attach,
+    .vme_framethrower_set_sync_size        = vme_framethrower_set_sync_size,
+    .vme_framethrower_serialize            = vme_framethrower_serialize,
+    .vme_framethrower_deserialize          = vme_framethrower_deserialize,
+    .vme_framethrower_get_status           = vme_framethrower_get_status,
+    .vme_framethrower_attach_config        = vme_framethrower_attach_config,
+    .vme_framethrower_validate             = vme_framethrower_validate,
+    .vme_framethrower_has_active_lle       = vme_framethrower_has_active_lle,
+    .vme_framethrower_ctx_meta             = vme_framethrower_ctx_meta,
+    .vme_framethrower_ckpt_ctrl_size       = vme_framethrower_ckpt_ctrl_size,
+    .vme_framethrower_ckpt_save_ctrl       = vme_framethrower_ckpt_save_ctrl,
+    .vme_framethrower_ckpt_validate_ctrl   = vme_framethrower_ckpt_validate_ctrl,
+    .vme_framethrower_ckpt_restore_ctrl    = vme_framethrower_ckpt_restore_ctrl,
+    .vme_framethrower_ckpt_page_count      = vme_framethrower_ckpt_page_count,
+    .vme_framethrower_ckpt_take_dirty_mask = vme_framethrower_ckpt_take_dirty_mask,
+    .vme_framethrower_ckpt_read_page       = vme_framethrower_ckpt_read_page,
+    .vme_framethrower_ckpt_write_page      = vme_framethrower_ckpt_write_page,
+    .vme_framethrower_ckpt_mark_all_dirty  = vme_framethrower_ckpt_mark_all_dirty,
+    .vme_framethrower_ckpt_post_restore    = vme_framethrower_ckpt_post_restore,
+    .vme_framethrower_get_board_status     = vme_framethrower_get_board_status,
+    .vme_framethrower_get_board_regs       = vme_framethrower_get_board_regs,
+    .vme_framethrower_get_hazards          = vme_framethrower_get_hazards,
+    .vme_framethrower_get_switch_log       = vme_framethrower_get_switch_log,
+    .vme_framethrower_disasm_asq           = vme_framethrower_disasm_asq,
+    .vme_framethrower_disasm_words         = vme_framethrower_disasm_words,
+    .vme_framethrower_read_spad            = vme_framethrower_read_spad,
+    .vme_framethrower_debug_step           = vme_framethrower_debug_step,
+    .vme_framethrower_step_cycles          = vme_framethrower_step_cycles
 };
 
 IVORY_CORE_EXPORT const IvoryCoreApi *ivory_core_get_api(void) {

@@ -44,6 +44,13 @@ typedef struct IvorySnapPage {
     IvoryWord words[IVORY_SNAP_PAGE_WORDS];
 } IvorySnapPage;
 
+#define IVORY_SNAP_BYTE_PAGE_SIZE 4096U
+
+typedef struct IvorySnapBytePage {
+    uint32_t refcount;
+    uint8_t  data[IVORY_SNAP_BYTE_PAGE_SIZE];
+} IvorySnapBytePage;
+
 typedef struct IvorySnapExpMap IvorySnapExpMap;
 
 typedef struct IvorySnapTargetOverlay {
@@ -71,6 +78,12 @@ typedef struct IvoryCheckpoint {
     IvorySnapPage        **vram_pages;
     IvorySnapExpMap       *exp_pages;
 
+    /* FrameThrower VME card COW checkpoint state (4 KiB byte pages + control TLV blob) */
+    uint8_t               *ft_ctrl_blob;
+    uint32_t               ft_ctrl_len;
+    uint32_t               ft_page_count;
+    IvorySnapBytePage    **ft_pages;
+
     IvorySnapTargetOverlay overlays[WD33C93_MAX_TARGETS];
     size_t                 input_log_len;
 } IvoryCheckpoint;
@@ -91,6 +104,9 @@ struct IvoryCheckpointStore {
     uint32_t          vram_page_count;
     IvorySnapPage   **head_vram_pages;
     IvorySnapExpMap  *head_exp_pages;
+
+    uint32_t            ft_page_count;
+    IvorySnapBytePage **head_ft_pages;
 
     IvoryInputEvent  *input_log;
     size_t            input_count;

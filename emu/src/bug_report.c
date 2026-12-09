@@ -806,6 +806,17 @@ static void build_sanitized_config_scm(StrBuf *sb, const EmuMachineConfig *cfg) 
     if (cfg->framethrower_boards != 0U) {
         sb_printf(sb, "  :framethrower-boards %u\n", (unsigned)cfg->framethrower_boards);
     }
+    if (cfg->framethrower_mode == (int)FT_MODE_HLE) {
+        sb_append_str(sb, "  :framethrower-mode :hle\n");
+    } else if (cfg->framethrower_mode == (int)FT_MODE_LLE) {
+        sb_append_str(sb, "  :framethrower-mode :lle\n");
+    }
+    if (cfg->framethrower_strict) {
+        sb_append_str(sb, "  :framethrower-strict #t\n");
+    }
+    if (cfg->framethrower_fpu) {
+        sb_append_str(sb, "  :framethrower-fpu #t\n");
+    }
     if (cfg->color_primary) {
         sb_append_str(sb, "  :color-primary #t\n");
     }
@@ -905,6 +916,68 @@ static bool br_peek_vma(const IvoryBugReportParams *p, uint32_t vma,
         return p->api->ivory_mem_peek_vma(p->cpu, vma, out, out_pma);
     }
     return false;
+}
+
+static const char *br_ft_policy_name(FrameThrowerMode m) {
+    switch (m) {
+    case FT_MODE_HLE: return "hle";
+    case FT_MODE_LLE: return "lle";
+    default:          return "auto";
+    }
+}
+
+static const char *br_ft_exec_name(FrameThrowerExecMode m) {
+    return (m == FT_EXEC_LLE) ? "LLE" : "HLE";
+}
+
+static const char *br_ft_run_state_name(FrameThrowerRunState s) {
+    switch (s) {
+    case FT_RUN_HALTED:      return "HALTED";
+    case FT_RUN_RUNNING:     return "RUNNING";
+    case FT_RUN_IDLE_PARK:   return "IDLE_PARK";
+    case FT_RUN_P3_WAIT_RX:  return "P3_WAIT_RX";
+    case FT_RUN_P3_WAIT_TX:  return "P3_WAIT_TX";
+    case FT_RUN_VSYNC_WAIT:  return "VSYNC_WAIT";
+    case FT_RUN_SINGLE_STEP: return "SINGLE_STEP";
+    case FT_RUN_STALLED:     return "STALLED";
+    default:                 return "UNKNOWN";
+    }
+}
+
+static const char *br_ft_switch_reason_name(uint32_t reason) {
+    switch (reason) {
+    case 0U: return "init";
+    case 1U: return "reset_latch";
+    case 2U: return "custom_ucode";
+    case 3U: return "snap";
+    case 4U: return "forced";
+    default: return "other";
+    }
+}
+
+static const char *br_ft_hazard_name(FrameThrowerHazardKind k) {
+    switch (k) {
+    case FT_HAZARD_NONE:                       return "NONE";
+    case FT_HAZARD_READ_FIFO_UNDERFLOW:        return "READ_FIFO_UNDERFLOW";
+    case FT_HAZARD_READ_FIFO_OVERFLOW:         return "READ_FIFO_OVERFLOW";
+    case FT_HAZARD_SLOW_LOCAL_BACK_TO_BACK:    return "SLOW_LOCAL_BACK_TO_BACK";
+    case FT_HAZARD_LOCAL_READ_AFTER_MEM_READ:  return "LOCAL_READ_AFTER_MEM_READ";
+    case FT_HAZARD_DIV_DURING_ABORT:           return "DIV_DURING_ABORT";
+    case FT_HAZARD_NO_PREEMPT_TOO_LONG:        return "NO_PREEMPT_TOO_LONG";
+    case FT_HAZARD_FIFO_PUSH_POP_TIMING:       return "FIFO_PUSH_POP_TIMING";
+    case FT_HAZARD_DP_ADDR_GEN_DURING_RAS:     return "DP_ADDR_GEN_DURING_RAS";
+    case FT_HAZARD_INTERBOARD_WITH_NO_PREEMPT: return "INTERBOARD_WITH_NO_PREEMPT";
+    case FT_HAZARD_CALL_STACK_OVERFLOW:        return "CALL_STACK_OVERFLOW";
+    case FT_HAZARD_CALL_STACK_UNDERFLOW:       return "CALL_STACK_UNDERFLOW";
+    case FT_HAZARD_ILLEGAL_DELAY_SLOT:         return "ILLEGAL_DELAY_SLOT";
+    case FT_HAZARD_P3_FIFO_OVERFLOW:           return "P3_FIFO_OVERFLOW";
+    case FT_HAZARD_P3_FIFO_UNDERFLOW:          return "P3_FIFO_UNDERFLOW";
+    case FT_HAZARD_P3_DEADLOCK:                return "P3_DEADLOCK";
+    case FT_HAZARD_DP_CONFIG_WHILE_ENABLED:    return "DP_CONFIG_WHILE_ENABLED";
+    case FT_HAZARD_UNDECODED_BANK1_OP:         return "UNDECODED_BANK1_OP";
+    case FT_HAZARD_POP_DURING_RAS:             return "POP_DURING_RAS";
+    default:                                   return "UNKNOWN";
+    }
 }
 
 static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
@@ -1292,19 +1365,119 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
                 FrameThrowerStatus ft;
                 memset(&ft, 0, sizeof(ft));
                 if (p->api->vme_framethrower_get_status(b, &ft) && ft.attached) {
-                    const char *ft_boards_tag = ((ft.main_control & FT_MC_BABY_BACKPLANE) != 0U)
-                                                    ? "4B" : "1B";
+                    uint32_t nboards = (ft.num_photons >= 1U && ft.num_photons <= FT_NUM_PHOTONS)
+                                           ? ft.num_photons
+                                           : (((ft.main_control & FT_MC_BABY_BACKPLANE) != 0U)
+                                                  ? 4U : 1U);
+                    const char *ft_boards_tag = (nboards == 4U) ? "4B" : "1B";
                     sb_printf(sb, "  FrameThrower: %s ccu_primary=%s base=0x%08X %ux%u@%ubpp asq_run=%s folded=%s\n",
                               ft_boards_tag,
                               ft.ccu_primary ? "true" : "false", ft.base_addr,
                               ft.width, ft.height, ft.bpp,
                               ft.asq_running ? "true" : "false",
                               ft.folded_mode ? "true" : "false");
+                    sb_printf(sb, "    mode: policy=%s latched=%s lle_active=%s strict=%s fpu=%s ucode_dirty=%s\n",
+                              br_ft_policy_name(ft.mode_policy),
+                              br_ft_exec_name(ft.latched_mode),
+                              ft.lle_active ? "true" : "false",
+                              ft.strict_hazards ? "true" : "false",
+                              ft.fpu_enabled ? "true" : "false",
+                              ft.ucode_dirty_since_latch ? "true" : "false");
                     sb_printf(sb, "    fp=0x%08X bit_fp=0x%08X mc=0x%08X vc=0x%08X mode0=0x%08X\n",
                               ft.frame_pointer, ft.bit_frame_pointer,
                               ft.main_control, ft.video_config, ft.mode0);
-                    sb_printf(sb, "    vram_writes=%" PRIu64 " hle_cmds=%" PRIu64 " vblanks=%" PRIu64 " dirty_seq=%u\n",
-                              ft.vram_writes, ft.hle_cmds_executed, ft.vblank_count, ft.dirty_seq);
+                    sb_printf(sb, "    vram_writes=%" PRIu64 " hle_cmds=%" PRIu64
+                                  " hle_unimpl=%" PRIu64 "(last_op=%u,fp=0x%08X)"
+                                  " asq_cycles=%" PRIu64 " hazards=%" PRIu64
+                                  " vblanks=%" PRIu64 " dirty_seq=%u\n",
+                              ft.vram_writes, ft.hle_cmds_executed,
+                              ft.hle_unimpl_count, ft.hle_last_unimpl_op, ft.hle_last_unimpl_fp,
+                              ft.total_asq_cycles, ft.total_hazards,
+                              ft.vblank_count, ft.dirty_seq);
+                    sb_printf(sb, "    hashes: main=0x%016" PRIX64 " sync=0x%016" PRIX64
+                                  " profile=%.31s switches=%u\n",
+                              ft.main_hash, ft.sync_hash,
+                              ft.matched_profile[0] ? ft.matched_profile : "-",
+                              ft.switch_count);
+                    if (p->api->vme_framethrower_get_board_status) {
+                        for (uint32_t bi = 0U; bi < nboards; bi++) {
+                            FrameThrowerBoardStatus bs;
+                            memset(&bs, 0, sizeof(bs));
+                            if (!p->api->vme_framethrower_get_board_status(b, bi, &bs) ||
+                                !bs.present) {
+                                continue;
+                            }
+                            sb_printf(sb,
+                                      "    board[%u]: comp=%u state=%s latched=%s pc=0x%04X(lvl=%u) sp=%u"
+                                      " run=%u stall=%u idle=%u p3_stall=%u\n",
+                                      bs.slot, bs.component,
+                                      br_ft_run_state_name(bs.run_state),
+                                      br_ft_exec_name(bs.latched_mode),
+                                      bs.pc, bs.intr_level, bs.stack_depth,
+                                      bs.asq_running ? 1U : 0U,
+                                      bs.asq_stalled ? 1U : 0U,
+                                      bs.idle_parked ? 1U : 0U,
+                                      bs.p3_stalled ? 1U : 0U);
+                            sb_printf(sb,
+                                      "      mc=0x%08X vc=0x%08X ib=0x%08X comm=0x%08X fpu_ctrl=0x%08X"
+                                      " fp=0x%08X bit_fp=0x%08X\n",
+                                      bs.main_control, bs.video_config, bs.interboard_ctrl,
+                                      bs.asq_comm, bs.fpu_control,
+                                      bs.frame_pointer, bs.bit_frame_pointer);
+                            sb_printf(sb,
+                                      "      cycles=%" PRIu64 " irq=(sync:%" PRIu64 ",ext2:%" PRIu64
+                                      ",ext4:%" PRIu64 ") p3=(rx:%u,tx_stalls:%u) hazards=%" PRIu64 "\n",
+                                      bs.cycle_count, bs.sync_irq_count, bs.ext2_irq_count,
+                                      bs.ext4_irq_count, bs.p3_rx_depth, bs.p3_tx_stalls,
+                                      bs.hazard_count);
+                            sb_printf(sb,
+                                      "      fpu=(present=%u,run=%u,coint=%u,pc=0x%04X)"
+                                      " hashes=(main=0x%016" PRIX64 ",sync=0x%016" PRIX64 ")\n",
+                                      bs.fpu_present ? 1U : 0U,
+                                      bs.fpu_running ? 1U : 0U,
+                                      bs.fpu_coint ? 1U : 0U,
+                                      bs.fpu_pc, bs.main_hash, bs.sync_hash);
+                        }
+                    }
+                    if (p->api->vme_framethrower_get_switch_log) {
+                        FrameThrowerSwitchEvent sw[FT_SWITCH_LOG_CAP];
+                        memset(sw, 0, sizeof(sw));
+                        uint32_t nsw = p->api->vme_framethrower_get_switch_log(
+                            b, sw, FT_SWITCH_LOG_CAP);
+                        if (nsw > 0U) {
+                            sb_printf(sb, "    switchover_log (%u entries):\n", nsw);
+                            for (uint32_t si = 0U; si < nsw; si++) {
+                                sb_printf(sb,
+                                          "      #%" PRIu64 " %s->%s board=%u reason=%u(%s)"
+                                          " main=0x%016" PRIX64 " sync=0x%016" PRIX64 " profile=%.31s\n",
+                                          sw[si].seq,
+                                          br_ft_exec_name(sw[si].prev_mode),
+                                          br_ft_exec_name(sw[si].new_mode),
+                                          sw[si].trigger_board, sw[si].reason,
+                                          br_ft_switch_reason_name(sw[si].reason),
+                                          sw[si].main_hash, sw[si].sync_hash,
+                                          sw[si].profile[0] ? sw[si].profile : "-");
+                            }
+                        }
+                    }
+                    if (p->api->vme_framethrower_get_hazards) {
+                        FrameThrowerHazardEntry hz[FT_HAZARD_RING_CAP];
+                        memset(hz, 0, sizeof(hz));
+                        uint64_t hz_total = 0U;
+                        uint32_t nhz = p->api->vme_framethrower_get_hazards(
+                            b, hz, FT_HAZARD_RING_CAP, &hz_total);
+                        sb_printf(sb, "    hazards: total=%" PRIu64 " recent=%u\n", hz_total, nhz);
+                        for (uint32_t hi = 0U; hi < nhz; hi++) {
+                            uint32_t hpc = hz[hi].pc & UINT32_C(0x7FFF);
+                            uint32_t hlvl = (hz[hi].pc >> 31) & 1U;
+                            sb_printf(sb,
+                                      "      [%02u] cyc=%" PRIu64 " board=%u pc=0x%04X(lvl=%u)"
+                                      " kind=%u(%s) detail=0x%08X\n",
+                                      hi, hz[hi].cycle, hz[hi].board_slot, hpc, hlvl,
+                                      (unsigned)hz[hi].kind, br_ft_hazard_name(hz[hi].kind),
+                                      hz[hi].detail);
+                        }
+                    }
                 }
             }
             if (p->api->vme_ivpv_get_status) {

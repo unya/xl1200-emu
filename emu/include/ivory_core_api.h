@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define IVORY_CORE_ABI_VERSION 5U
+#define IVORY_CORE_ABI_VERSION 6U
 
 #if defined(_WIN32)
 #  if defined(IVORY_BUILDING_CORE_DLL)
@@ -35,7 +35,12 @@ extern "C" {
 /* Forward declarations for VME extension structs (defined in ivory_pv_host.h / ivory_framethrower.h) */
 struct IvpvHostCallbacks;
 struct IvpvStatusSnapshot;
+struct FrameThrowerConfig;
 struct FrameThrowerStatus;
+struct FrameThrowerBoardStatus;
+struct FrameThrowerBoardRegs;
+struct FrameThrowerHazardEntry;
+struct FrameThrowerSwitchEvent;
 
 typedef struct IvoryCoreApi {
     uint32_t    abi_version;
@@ -44,6 +49,8 @@ typedef struct IvoryCoreApi {
     uint32_t    mem_size;
     uint32_t    board_size;
     const char *build_id;
+    uint32_t    ft_ctx_version;
+    uint32_t    ft_ctx_size;
 
     /* Memory subsystem (mem.c) */
     IvoryStatus (*ivory_mem_init)(IvoryMem *mem, uint32_t ram_words, MerlinBoard *board);
@@ -200,6 +207,64 @@ typedef struct IvoryCoreApi {
                                                 const uint8_t *src, size_t src_len);
     bool        (*vme_framethrower_get_status)(const MerlinBoard *board,
                                                struct FrameThrowerStatus *out);
+    /* ABI v6 FrameThrower LLE, validation, COW checkpoint bridge & debug queries */
+    IvoryStatus (*vme_framethrower_attach_config)(MerlinBoard *board, uint32_t vme_base,
+                                                  const struct FrameThrowerConfig *cfg,
+                                                  uint32_t *out_slot);
+    IvoryStatus (*vme_framethrower_validate)(const MerlinBoard *board,
+                                             const uint8_t *src, size_t src_len,
+                                             char *err_buf, size_t err_cap);
+    bool        (*vme_framethrower_has_active_lle)(const MerlinBoard *board);
+    bool        (*vme_framethrower_ctx_meta)(const MerlinBoard *board,
+                                             uint32_t *out_version,
+                                             uint32_t *out_size);
+    size_t      (*vme_framethrower_ckpt_ctrl_size)(const MerlinBoard *board);
+    size_t      (*vme_framethrower_ckpt_save_ctrl)(const MerlinBoard *board,
+                                                   uint8_t *dst, size_t dst_cap);
+    IvoryStatus (*vme_framethrower_ckpt_validate_ctrl)(const MerlinBoard *board,
+                                                       const uint8_t *src, size_t src_len,
+                                                       char *err_buf, size_t err_cap);
+    IvoryStatus (*vme_framethrower_ckpt_restore_ctrl)(MerlinBoard *board,
+                                                      const uint8_t *src, size_t src_len);
+    uint32_t    (*vme_framethrower_ckpt_page_count)(const MerlinBoard *board);
+    bool        (*vme_framethrower_ckpt_take_dirty_mask)(MerlinBoard *board,
+                                                         uint64_t *bitmap_out,
+                                                         size_t bitmap_words);
+    bool        (*vme_framethrower_ckpt_read_page)(const MerlinBoard *board,
+                                                   uint32_t page_idx,
+                                                   uint8_t out_4k[4096]);
+    bool        (*vme_framethrower_ckpt_write_page)(MerlinBoard *board,
+                                                    uint32_t page_idx,
+                                                    const uint8_t in_4k[4096]);
+    void        (*vme_framethrower_ckpt_mark_all_dirty)(MerlinBoard *board);
+    void        (*vme_framethrower_ckpt_post_restore)(MerlinBoard *board);
+    bool        (*vme_framethrower_get_board_status)(const MerlinBoard *board,
+                                                     uint32_t slot,
+                                                     struct FrameThrowerBoardStatus *out);
+    bool        (*vme_framethrower_get_board_regs)(const MerlinBoard *board,
+                                                   uint32_t slot,
+                                                   struct FrameThrowerBoardRegs *out);
+    uint32_t    (*vme_framethrower_get_hazards)(const MerlinBoard *board,
+                                                struct FrameThrowerHazardEntry *out_entries,
+                                                uint32_t max_entries,
+                                                uint64_t *out_total_count);
+    uint32_t    (*vme_framethrower_get_switch_log)(const MerlinBoard *board,
+                                                   struct FrameThrowerSwitchEvent *out_events,
+                                                   uint32_t max_events);
+    bool        (*vme_framethrower_disasm_asq)(const MerlinBoard *board,
+                                               uint32_t slot, uint32_t addr,
+                                               char *out_buf, size_t out_cap,
+                                               uint32_t *out_bank0, uint32_t *out_bank1);
+    size_t      (*vme_framethrower_disasm_words)(uint32_t addr,
+                                                 uint32_t bank0, uint32_t bank1,
+                                                 char *out_buf, size_t out_cap);
+    bool        (*vme_framethrower_read_spad)(const MerlinBoard *board,
+                                              uint32_t slot, uint32_t spad_addr,
+                                              uint32_t *out_words, uint32_t count);
+    uint32_t    (*vme_framethrower_debug_step)(MerlinBoard *board,
+                                               int32_t slot_or_neg1_all,
+                                               uint32_t steps);
+    uint32_t    (*vme_framethrower_step_cycles)(MerlinBoard *board, uint32_t cycles);
 } IvoryCoreApi;
 
 typedef const IvoryCoreApi *(*IvoryCoreGetApiFn)(void);
@@ -222,6 +287,10 @@ IvoryStatus ivory_core_loader_open(IvoryCoreLoader *loader, const char *so_path,
                                    char *err_buf, size_t err_cap);
 IvoryStatus ivory_core_loader_reload(IvoryCoreLoader *loader, const char *so_path_or_null,
                                      char *err_buf, size_t err_cap);
+IvoryStatus ivory_core_loader_reload_checked(IvoryCoreLoader *loader,
+                                             const char *so_path_or_null,
+                                             const MerlinBoard *board_or_null,
+                                             char *err_buf, size_t err_cap);
 void        ivory_core_loader_close(IvoryCoreLoader *loader);
 
 /*

@@ -468,6 +468,9 @@ void vme_bus_rebind_ops(VmeBus *bus) {
             slot->ops = builtin;
         }
         if (slot->ops != NULL) {
+            if (slot->ops->on_rebind != NULL) {
+                slot->ops->on_rebind(slot->ctx, bus->core_cookie);
+            }
             uint8_t slot_bit = (uint8_t)(1U << i);
             if (slot->ops->pending_irq_mask != NULL) {
                 irq_mask |= slot_bit;
@@ -545,9 +548,15 @@ bool vme_bus_direct_peek(const VmeBus *bus, uint32_t pma, IvoryWord *out) {
 
     uint32_t eff_addr = vme_addr;
     const VmeSlot *slot = vme_find_slot_const(bus, vme_addr, 4U, amod, &eff_addr);
-    if (slot != NULL && slot->ops->read != NULL) {
+    if (slot != NULL) {
         uint32_t val = 0U;
-        if (slot->ops->read(slot->ctx, eff_addr, 4U, amod, &val)) {
+        bool ok = false;
+        if (slot->ops->peek != NULL) {
+            ok = slot->ops->peek(slot->ctx, eff_addr, 4U, amod, &val);
+        } else if (slot->ops->read != NULL) {
+            ok = slot->ops->read(slot->ctx, eff_addr, 4U, amod, &val);
+        }
+        if (ok) {
             uint32_t shuffled = vme_bus_shuffle32(val, shuffle);
             *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, shuffled);
             return true;

@@ -1,13 +1,13 @@
 # Engineering Roadmap
 
-> **Purpose**: Master index of completed and proposed architectural plans under [`docs/`](./), ordered by priority and dependency tier, together with the shared **Core ABI v5 & `_reserved` Slot Allocation Registry** so independent workstreams never collide on frozen struct sizes or VMEbus address windows.
+> **Purpose**: Master index of completed and proposed architectural plans under [`docs/`](./), ordered by priority and dependency tier, together with the shared **Core ABI v5 (Shipped) / Planned ABI v6 & `_reserved` Slot Allocation Registry** so independent workstreams never collide on frozen struct sizes or VMEbus address windows.
 
 ---
 
 ## 1. Status & Priority Dashboard
 
 > [!NOTE]
-> **Roadmap Evolution**: Completing the **CPU Acceleration Stack (`cpu-acceleration-plan.md`, Waves 1–3 → Options A/B/C strict-W^X x86-64 JIT → Wave 2 THP arena & empirical AVX-512 retirement)**, the **Symbolic Debugger & Profiler** (`debugger-profiler-plan.md`), the **Portable CL Assembler/Disassembler** (`assembler-disassembler-plan.md`), the **Clean-Room Boot PROM v1.1 + IFEP Overlays** (`custom-boot-prom-plan.md`), **Memory Expansion** (`memory-expansion-plan.md`), the **Shared Merlin-II VMEbus & VIC068 Bridge (`ABI v5`)** (`vme-bus-plan.md`), **XL1200 Console Audio & Beeper** (`audio-plan.md`), **Genera Paravirtualization (`IVPV` Waves 1B–3 + External RPC Sidecar Proxy + `HOST:` DMA + decoupled `IVFB`)** (`genera-pv.md`), **VME Color Graphics (Univision UDC-3400 3a/3b + Symbolics FrameThrower 4a–4c + `--color-primary` CCU Console)** (`color-graphics-plan.md`), and the **1.2G Complete Patched + All-Layered-Products Genera 8.3 Auto-Installer** (`genera-autoinstall-plan.md`) delivered the complete x86-64-v3 JIT, VME expansion, color console, host paravirtualization, and unattended layered-products installation stack on Core ABI v5. Remaining work centers on **Chaosnet/PCAP Networking** (`networking-chaosnet-plan.md`), **Baseline x86-64 / ARM64 Portability & Release CI** (`platforms-and-ci-plan.md`), and optional **Multithreaded Host-Shell I/O** (`multithreaded-io-plan.md`).
+> **Roadmap Evolution**: Completing the **CPU Acceleration Stack (`cpu-acceleration-plan.md`, Waves 1–3 → Options A/B/C strict-W^X x86-64 JIT → Wave 2 THP arena & empirical AVX-512 retirement)**, the **Symbolic Debugger & Profiler** (`debugger-profiler-plan.md`), the **Portable CL Assembler/Disassembler** (`assembler-disassembler-plan.md`), the **Clean-Room Boot PROM v1.1 + IFEP Overlays** (`custom-boot-prom-plan.md`), **Memory Expansion** (`memory-expansion-plan.md`), the **Shared Merlin-II VMEbus & VIC068 Bridge (`ABI v5`)** (`vme-bus-plan.md`), **XL1200 Console Audio & Beeper** (`audio-plan.md`), **Genera Paravirtualization (`IVPV` Waves 1B–3 + External RPC Sidecar Proxy + `HOST:` DMA + decoupled `IVFB`)** (`genera-pv.md`), **VME Color Graphics (Univision UDC-3400 3a/3b + Symbolics FrameThrower 4a–4c + `--color-primary` CCU Console)** (`color-graphics-plan.md`), and the **1.2G Complete Patched + All-Layered-Products Genera 8.3 Auto-Installer** (`genera-autoinstall-plan.md`) delivered the complete x86-64-v3 JIT, VME expansion, color console, host paravirtualization, and unattended layered-products installation stack on Core ABI v5. Remaining work centers on **Full-Fidelity FrameThrower ASQ LLE & Optional TI `TMS34082` FPU (`ABI v6`)** (`designs/framethrower-lle-design.md`), **Chaosnet/PCAP Networking** (`networking-chaosnet-plan.md`), **Baseline x86-64 / ARM64 Portability & Release CI** (`platforms-and-ci-plan.md`), and optional **Multithreaded Host-Shell I/O** (`multithreaded-io-plan.md`).
 
 ### Completed Architectural Milestones
 | Plan | Status | Summary & Live Documentation |
@@ -28,9 +28,10 @@
 ### Remaining Next-Phase Plans (Ordered by Priority)
 | Tier | Priority | Status | Plan | Scope | Core ABI Impact | Depends On |
 | :---: | :---: | :---: | :--- | :--- | :---: | :--- |
-| **Tier 1** | **1** | `[PARTIAL]` | [`docs/networking-chaosnet-plan.md`](networking-chaosnet-plan.md) | Lean real-world networking: `cbridge`/`CHUDP` Chaosnet (`0x0804`) + `libslirp` EtherType mux, Linux persistent/pre-existing TAP & PCAP/`AF_PACKET` (`veth`), Windows Npcap / TAP-Windows, macOS notes (lowest priority). *(Completed: base 82586 + `libslirp` + Linux TAP/L2 bridge `scripts/xl1200-net-bridge.sh` verified with dual-node IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`, plus complete Chaosnet wire protocol & site bootstrap specification in [`docs/chaosnet-protocols-and-site-bootstrap.md`](chaosnet-protocols-and-site-bootstrap.md).)* | **None** (`EthHostCallbacks` only) | — |
-| **Tier 2** | **2** | `[PARTIAL]` | [`docs/platforms-and-ci-plan.md`](platforms-and-ci-plan.md) | Baseline pre-v3 x86-64 assembly (`x64_asm`) → **ARM64 (`aarch64`) Linux & NEON/ASM/JIT** (Second Tier). *(Completed: x86-64-v3 AVX2 + ASM + strict-W^X JIT unified across all x86-64-v3+ hosts without requiring AVX-512; Linux/Win64 Nix `nixos-26.11` / `mingw-msvcrt-x86_64` + Wine `22/22` unit suites; GitHub Actions macOS Apple Silicon + Intel CI `macos-ci.yml`; tag-triggered multi-platform Release CI `release.yml` publishing unpack-and-run Linux, Windows, and macOS archives.)* | **None** (runtime tier table) | — |
-| **Tier 3** | **3** | `[TODO]` | [`docs/multithreaded-io-plan.md`](multithreaded-io-plan.md) | **Optional / Hypothetical**: Multithreaded host-shell I/O (SPSC network/serial thread, async SCSI disk worker, quiescence barriers, deterministic fallback, profile-gated VME GPU offload) | **None** (Host-shell threads & SPSC rings) | — |
+| **Tier 1** | **1** | `[PROPOSED]` | [`docs/designs/framethrower-lle-design.md`](designs/framethrower-lle-design.md) | **Phase 1**: Strict 4-board 56-bit FrameThrower ASQ LLE (`XL-8136`/`XL-8137` + `PHOTON ASQ` ASIC + per-board 8× `L1A3686` DPs + planar 8 MiB/board VRAM + P3 FIFOs + per-scanline sync `EXT1`, all 289 stock opcodes, 248 `PHOTON-DIAGNOSTICS:*` tests, custom microcode, `--framethrower-mode auto\|hle\|lle`, `--framethrower-strict`, `VFT0` v3, `IvoryCheckpoint` COW rewind, `debug_ctl ft`). **Phase 2**: Opt-in **TI `TMS34082`** FPU daughterboard (`--framethrower-fpu`). | **ABI v5 → v6** (`ft_ctx_version`/`ft_ctx_size`, `VmeDeviceOps.peek`/`.on_rebind`, `FrameThrowerConfig`, COW bridge; **0 `_reserved` slots carved**, frozen struct sizes unchanged) | [`vme-bus-plan.md`](vme-bus-plan.md), [`color-graphics-plan.md`](color-graphics-plan.md) |
+| **Tier 1** | **2** | `[PARTIAL]` | [`docs/networking-chaosnet-plan.md`](networking-chaosnet-plan.md) | Lean real-world networking: `cbridge`/`CHUDP` Chaosnet (`0x0804`) + `libslirp` EtherType mux, Linux persistent/pre-existing TAP & PCAP/`AF_PACKET` (`veth`), Windows Npcap / TAP-Windows, macOS notes (lowest priority). *(Completed: base 82586 + `libslirp` + Linux TAP/L2 bridge `scripts/xl1200-net-bridge.sh` verified with dual-node IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`, plus complete Chaosnet wire protocol & site bootstrap specification in [`docs/chaosnet-protocols-and-site-bootstrap.md`](chaosnet-protocols-and-site-bootstrap.md).)* | **None** (`EthHostCallbacks` only) | — |
+| **Tier 2** | **3** | `[PARTIAL]` | [`docs/platforms-and-ci-plan.md`](platforms-and-ci-plan.md) | Baseline pre-v3 x86-64 assembly (`x64_asm`) → **ARM64 (`aarch64`) Linux & NEON/ASM/JIT** (Second Tier). *(Completed: x86-64-v3 AVX2 + ASM + strict-W^X JIT unified across all x86-64-v3+ hosts without requiring AVX-512; Linux/Win64 Nix `nixos-26.11` / `mingw-msvcrt-x86_64` + Wine `22/22` unit suites; GitHub Actions macOS Apple Silicon + Intel CI `macos-ci.yml`; tag-triggered multi-platform Release CI `release.yml` publishing unpack-and-run Linux, Windows, and macOS archives.)* | **None** (runtime tier table) | — |
+| **Tier 3** | **4** | `[TODO]` | [`docs/multithreaded-io-plan.md`](multithreaded-io-plan.md) | **Optional / Hypothetical**: Multithreaded host-shell I/O (SPSC network/serial thread, async SCSI disk worker, quiescence barriers, deterministic fallback, profile-gated VME GPU offload) | **None** (Host-shell threads & SPSC rings) | — |
 
 ---
 
@@ -51,31 +52,34 @@ flowchart TD
     end
 
     subgraph NEXT["Remaining Next-Phase Plans"]
-        NET["1. networking-chaosnet-plan.md [PARTIAL]\ncbridge/CHUDP + SLIRP Mux,\nTAP/PCAP (veth), Win Npcap"]
-        PLAT["2. platforms-and-ci-plan.md [PARTIAL]\nBaseline x86-64 / ARM64 ASM & JIT"]
-        MTIO["3. multithreaded-io-plan.md [TODO]\nOptional Multithreaded Host-Shell I/O"]
+        FTLLE["1. designs/framethrower-lle-design.md [PROPOSED]\nPhase 1: 4-Board ASQ LLE + ABI v6 + COW\nPhase 2: Optional TI TMS34082 FPU"]
+        NET["2. networking-chaosnet-plan.md [PARTIAL]\ncbridge/CHUDP + SLIRP Mux,\nTAP/PCAP (veth), Win Npcap"]
+        PLAT["3. platforms-and-ci-plan.md [PARTIAL]\nBaseline x86-64 / ARM64 ASM & JIT"]
+        MTIO["4. multithreaded-io-plan.md [TODO]\nOptional Multithreaded Host-Shell I/O"]
     end
 
     DBG <-->|"Shared Lisp S-Expr"| ASM
     ASM --> PROM
     ASM -.->|"IBIN & Microcode Analysis"| CLR
+    ASM -.->|"Bank 1 & TMS34082 Analysis"| FTLLE
     VME --> PV
     VME --> CLR
+    CLR --> FTLLE
     PV --> AUTO
     CLR --> AUTO
 ```
 
 ---
 
-## 3. Shared Core ABI v5 & `_reserved` Slot Allocation Registry
+## 3. Shared Core ABI v5 / Planned ABI v6 & `_reserved` Slot Allocation Registry
 
-All future plans MUST obey the frozen hot-reload struct sizes enforced by C11 `_Static_assert` in [`emu/src/cpu.c`](../emu/src/cpu.c) and [`emu/AGENTS.md`](../emu/AGENTS.md):
+All future plans — including the planned **Core ABI v5 → v6** extension in [`docs/designs/framethrower-lle-design.md`](designs/framethrower-lle-design.md) (`ft_ctx_version`/`ft_ctx_size` pre-unload guard, `VmeDeviceOps.peek`/`.on_rebind`, `FrameThrowerConfig`, and opaque `IvoryCheckpoint` COW bridge) — MUST obey the frozen hot-reload struct sizes enforced by C11 `_Static_assert` in [`emu/src/cpu.c`](../emu/src/cpu.c) and [`emu/AGENTS.md`](../emu/AGENTS.md):
 
 | Struct | Frozen Size | Currently Available `_reserved` | Planned Slot Allocations | Remaining Headroom |
 | :--- | :---: | :--- | :--- | :---: |
-| **`IvoryCpu`** | `4096U` | `_reserved[248]` (`1,984 B`) | None required by Tier 1–3 plans | `248` slots (`1,984 B`) |
-| **`IvoryMem`** | `32768U` | `_reserved[935]` (`7,480 B`, 1 slot used by `IvoryMemBanks *banks`, 1 slot by `code_map_epoch`) | None remaining for Tier 1–3 plans | `935` slots (`7,480 B`) |
-| **`MerlinBoard`** | `278528U` | `_reserved[1047]` (`8,376 B`; 1 slot used by `io0_polled_latch`, 2 slots by `VmeBus *vme` + `pv_idle_yield_us`/`_vme_pad`, 4 slots by `Xl1200AudioCallback`) | None remaining for Tier 1–3 plans | `1047` slots (`8,376 B`) |
+| **`IvoryCpu`** | `4096U` | `_reserved[248]` (`1,984 B`) | None required (ABI v6 & Tier 1–3 plans carve `0` slots) | `248` slots (`1,984 B`) |
+| **`IvoryMem`** | `32768U` | `_reserved[935]` (`7,480 B`, 1 slot used by `IvoryMemBanks *banks`, 1 slot by `code_map_epoch`) | None required (ABI v6 & Tier 1–3 plans carve `0` slots) | `935` slots (`7,480 B`) |
+| **`MerlinBoard`** | `278528U` | `_reserved[1047]` (`8,376 B`; 1 slot used by `io0_polled_latch`, 2 slots by `VmeBus *vme` + `pv_idle_yield_us`/`_vme_pad`, 4 slots by `Xl1200AudioCallback`) | None required (ABI v6 & Tier 1–3 plans carve `0` slots; FrameThrower stays behind `VmeBus *vme`) | `1047` slots (`8,376 B`) |
 
 > [!IMPORTANT]
 > **Heap-Pointer Indirection Rule for VME Boards**: Rather than embedding large board state (such as `IvoryPvBoard`'s 4 KiB CLUTs, Univision's 8 MiB VRAM, or FrameThrower's microcode banks) directly inside `MerlinBoard`, **all** VME boards attach via `VmeBus *vme` (1 pointer slot in `MerlinBoard::_reserved`) using `VmeDeviceOps` defined in [`docs/vme-bus-plan.md`](vme-bus-plan.md). Only the single hot-loop `idle_yield_us` word (checked at `L_outer_reload` in `cpu.c`) sits inline on `MerlinBoard` for zero-pointer-chase slice exit.
@@ -86,7 +90,7 @@ All future plans MUST obey the frozen hot-reload struct sizes enforced by C11 `_
 | `0xFE00_0000 .. 0xFE00_03FF` (`1 KiB`) | `0xCF80_0000 .. 0xCF80_00FF` (`direct_am.addr = 3`) | `IVPV` Paravirtual Control / Idle / Mouse / RPC | [`docs/genera-pv.md`](genera-pv.md) |
 | `0xF800_0000 .. 0xFA00_FFFF` (`32 MiB` VRAM + `64 KiB` ctrl/cursor at `0xFA00_0000`) | `0xCE00_0000 .. 0xCE80_3FFF` (`direct_am.addr = 3`) | Decoupled `IVFB` Linear Color Card (Heads 1–4) | [`docs/genera-pv.md`](genera-pv.md) |
 | `0x9000_0000 .. 0x90FF_FFFF` (`16 MiB`) | Direct window (`direct_am.addr = 2`) | Univision UDC-3400 Color Board | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
-| `0x2000_0000 .. 0x3FFF_FFFF` (dual-head, sys 8) or `0x0000_0000 .. 0x1FFF_FFFF` (`--color-primary` CCU, sys 0; `512 MiB` = 8 × 64 MiB mode segments) | Direct window (`direct_am.addr = 0`) | Symbolics FrameThrower (Photon + AVP) | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
+| `0x2000_0000 .. 0x3FFF_FFFF` (dual-head, sys 8) or `0x0000_0000 .. 0x1FFF_FFFF` (`--color-primary` CCU, sys 0; dynamic `16..128 MW` = `64..512 MiB` via `MAIN-CONTROL.SYSTEM-SIZE`, resetting to `16 MW` on `HARD-RESET`) | Direct window (`direct_am.addr = 0`) | Symbolics FrameThrower (Photon + AVP, slave-only A32/D32+BLT) | [`docs/color-graphics-plan.md`](color-graphics-plan.md), [`docs/designs/framethrower-lle-design.md`](designs/framethrower-lle-design.md) |
 
 ---
 

@@ -2178,14 +2178,16 @@ static bool handle_cmd_hw(const DebugCtlSink *sink, const DebugCtlServer *srv, c
             if (api->vme_framethrower_get_status(board, &ft) && ft.attached) {
                 const char *ft_boards_tag = ((ft.main_control & FT_MC_BABY_BACKPLANE) != 0U)
                                                 ? "4B" : "1B";
+                const char *ft_exec_tag = (ft.latched_mode == FT_EXEC_LLE) ? "lle" : "hle";
                 if (!send_fmt(sink,
-                              "  ft      : %s ccu=%s base=0x%08X %ux%u@%ubpp asq=%s folded=%s fp=0x%08X hle=%" PRIu64 " vbl=%" PRIu64 "\n",
-                              ft_boards_tag,
+                              "  ft      : %s mode=%s ccu=%s base=0x%08X %ux%u@%ubpp asq=%s folded=%s fp=0x%08X hle=%" PRIu64 " cyc=%" PRIu64 " haz=%" PRIu64 " vbl=%" PRIu64 "\n",
+                              ft_boards_tag, ft_exec_tag,
                               ft.ccu_primary ? "true" : "false", ft.base_addr,
                               ft.width, ft.height, ft.bpp,
                               ft.asq_running ? "run" : "stop",
                               ft.folded_mode ? "true" : "false",
-                              ft.frame_pointer, ft.hle_cmds_executed, ft.vblank_count)) {
+                              ft.frame_pointer, ft.hle_cmds_executed,
+                              ft.total_asq_cycles, ft.total_hazards, ft.vblank_count)) {
                     return false;
                 }
             }
@@ -3226,6 +3228,558 @@ static bool handle_cmd_audio(const DebugCtlSink *sink, DebugCtlServer *srv,
 }
 
 /* ========================================================================== *
+ * FrameThrower (Photon Rev 2) Live Debug Command Family (`ft ...`)           *
+ * ========================================================================== */
+
+static const char *ft_policy_name(FrameThrowerMode m) {
+    switch (m) {
+    case FT_MODE_HLE: return "hle";
+    case FT_MODE_LLE: return "lle";
+    default:          return "auto";
+    }
+}
+
+static const char *ft_exec_name(FrameThrowerExecMode m) {
+    return (m == FT_EXEC_LLE) ? "LLE" : "HLE";
+}
+
+static const char *ft_run_state_name(FrameThrowerRunState s) {
+    switch (s) {
+    case FT_RUN_HALTED:      return "HALTED";
+    case FT_RUN_RUNNING:     return "RUNNING";
+    case FT_RUN_IDLE_PARK:   return "IDLE_PARK";
+    case FT_RUN_P3_WAIT_RX:  return "P3_WAIT_RX";
+    case FT_RUN_P3_WAIT_TX:  return "P3_WAIT_TX";
+    case FT_RUN_VSYNC_WAIT:  return "VSYNC_WAIT";
+    case FT_RUN_SINGLE_STEP: return "SINGLE_STEP";
+    case FT_RUN_STALLED:     return "STALLED";
+    default:                 return "UNKNOWN";
+    }
+}
+
+static const char *ft_hazard_name(FrameThrowerHazardKind k) {
+    switch (k) {
+    case FT_HAZARD_NONE:                       return "NONE";
+    case FT_HAZARD_READ_FIFO_UNDERFLOW:        return "READ_FIFO_UNDERFLOW";
+    case FT_HAZARD_READ_FIFO_OVERFLOW:         return "READ_FIFO_OVERFLOW";
+    case FT_HAZARD_SLOW_LOCAL_BACK_TO_BACK:    return "SLOW_LOCAL_BACK_TO_BACK";
+    case FT_HAZARD_LOCAL_READ_AFTER_MEM_READ:  return "LOCAL_READ_AFTER_MEM_READ";
+    case FT_HAZARD_DIV_DURING_ABORT:           return "DIV_DURING_ABORT";
+    case FT_HAZARD_NO_PREEMPT_TOO_LONG:        return "NO_PREEMPT_TOO_LONG";
+    case FT_HAZARD_FIFO_PUSH_POP_TIMING:       return "FIFO_PUSH_POP_TIMING";
+    case FT_HAZARD_DP_ADDR_GEN_DURING_RAS:     return "DP_ADDR_GEN_DURING_RAS";
+    case FT_HAZARD_INTERBOARD_WITH_NO_PREEMPT: return "INTERBOARD_WITH_NO_PREEMPT";
+    case FT_HAZARD_CALL_STACK_OVERFLOW:        return "CALL_STACK_OVERFLOW";
+    case FT_HAZARD_CALL_STACK_UNDERFLOW:       return "CALL_STACK_UNDERFLOW";
+    case FT_HAZARD_ILLEGAL_DELAY_SLOT:         return "ILLEGAL_DELAY_SLOT";
+    case FT_HAZARD_P3_FIFO_OVERFLOW:           return "P3_FIFO_OVERFLOW";
+    case FT_HAZARD_P3_FIFO_UNDERFLOW:          return "P3_FIFO_UNDERFLOW";
+    case FT_HAZARD_P3_DEADLOCK:                return "P3_DEADLOCK";
+    case FT_HAZARD_DP_CONFIG_WHILE_ENABLED:    return "DP_CONFIG_WHILE_ENABLED";
+    case FT_HAZARD_UNDECODED_BANK1_OP:         return "UNDECODED_BANK1_OP";
+    case FT_HAZARD_POP_DURING_RAS:             return "POP_DURING_RAS";
+    default:                                   return "UNKNOWN";
+    }
+}
+
+static bool ft_str_looks_hex(const char *s) {
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        return true;
+    }
+    for (const char *p = s; *p != '\0'; p++) {
+        if ((*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ft_parse_slot_token(const char *s, uint32_t nboards, uint32_t *out_slot) {
+    if (!s || s[0] == '\0' || s[1] != '\0') {
+        return false;
+    }
+    if (s[0] < '0' || s[0] > '3') {
+        return false;
+    }
+    uint32_t sl = (uint32_t)(s[0] - '0');
+    if (sl >= nboards) {
+        return false;
+    }
+    *out_slot = sl;
+    return true;
+}
+
+static bool ft_dump_board_regs(const DebugCtlSink *sink, const FrameThrowerBoardRegs *r) {
+    if (!send_fmt(sink,
+                  "board[%u]: mc=0x%08X vc=0x%08X ib=0x%08X\n"
+                  "  PSU(8136): ca=0x%04X next=0x%04X lvl=%u sp=%u ssr=0x%08X tim=0x%08X\n"
+                  "             iea=0x%08X ifa=0x%08X brk=0x%04X ibr=0x%04X ext=0x%02X neut=%u dslot=%u\n"
+                  "  IPU(8137): bank=%u psr=0x%08X adr=0x%08X am=0x%08X al=0x%08X flr=0x%08X sar=0x%08X\n",
+                  r->slot, r->main_control, r->video_config, r->interboard_ctrl,
+                  r->ca, r->next_ca, r->intr_level, r->sp, r->ssr, r->tim,
+                  r->iea, r->ifa, r->brk, r->ibr, r->ext_pending,
+                  r->neut_next ? 1U : 0U, r->delay_slot ? 1U : 0U,
+                  r->bank_sel ? 1U : 0U, r->psr, r->adr, r->am, r->al, r->flr, r->sar)) {
+        return false;
+    }
+    for (uint32_t i = 0U; i < 32U; i += 4U) {
+        if (!send_fmt(sink,
+                      "    R%02u=%08X R%02u=%08X R%02u=%08X R%02u=%08X\n",
+                      i, r->r[i], i + 1U, r->r[i + 1U],
+                      i + 2U, r->r[i + 2U], i + 3U, r->r[i + 3U])) {
+            return false;
+        }
+    }
+    if (!send_fmt(sink,
+                  "    R28P=%08X R29P=%08X R30P=%08X R31P=%08X\n"
+                  "  ASQ ASIC : sync_ctrl=0x%08X sync_tim=0x%08X blank_tim=0x%08X bus_comm=0x%08X\n"
+                  "             diff=(op0=0x%04X acc=0x%04X op1=0x%04X) dp_addr=(acc=0x%04X inc=0x%04X)\n"
+                  "             agen=(op0=0x%08X ctrl=0x%08X op1=0x%08X acc=0x%08X last=0x%08X)\n"
+                  "             fg=(inc=0x%08X cur_a=0x%08X nxt_a=0x%08X cur_c=0x%08X nxt_c=0x%08X)\n"
+                  "             pmult=(in=0x%08X prod=0x%08X fudge=0x%08X) matte=0x%08X\n"
+                  "  DMM[0..7]: %08X %08X %08X %08X %08X %08X %08X %08X\n"
+                  "  DP pmask : %08X %08X %08X %08X  alu: %08X %08X %08X %08X\n"
+                  "  DP fillA : %08X %08X %08X %08X  fillB: %08X %08X %08X %08X\n"
+                  "  DP cfg0-7: %08X %08X %08X %08X %08X %08X %08X %08X\n"
+                  "  DP ctrl  : draw=0x%08X src_shift=0x%08X mask_shift=0x%08X\n",
+                  r->rp[0], r->rp[1], r->rp[2], r->rp[3],
+                  r->sync_control, r->sync_timing, r->blank_timing, r->bus_comm,
+                  r->diff_op0, r->diff_acc, r->diff_op1, r->dp_addr_acc, r->dp_addr_inc,
+                  r->addr_gen_op0, r->addr_gen_ctrl, r->addr_gen_op1,
+                  r->addr_gen_acc, r->addr_gen_last_edge,
+                  r->fg_inc, r->fg_curr_addr, r->fg_next_addr,
+                  r->fg_curr_count, r->fg_next_count,
+                  r->pix_mult_in, r->pix_mult_prod, r->pix_mult_prod_fudged, r->soft_matte_sum,
+                  r->display_mem_mode[0], r->display_mem_mode[1],
+                  r->display_mem_mode[2], r->display_mem_mode[3],
+                  r->display_mem_mode[4], r->display_mem_mode[5],
+                  r->display_mem_mode[6], r->display_mem_mode[7],
+                  r->dp_plane_mask[0], r->dp_plane_mask[1],
+                  r->dp_plane_mask[2], r->dp_plane_mask[3],
+                  r->dp_alu[0], r->dp_alu[1], r->dp_alu[2], r->dp_alu[3],
+                  r->dp_fill_data_a[0], r->dp_fill_data_a[1],
+                  r->dp_fill_data_a[2], r->dp_fill_data_a[3],
+                  r->dp_fill_data_b[0], r->dp_fill_data_b[1],
+                  r->dp_fill_data_b[2], r->dp_fill_data_b[3],
+                  r->dp_config[0], r->dp_config[1], r->dp_config[2], r->dp_config[3],
+                  r->dp_config[4], r->dp_config[5], r->dp_config[6], r->dp_config[7],
+                  r->dp_draw_ctrl, r->dp_src_shift, r->dp_mask_shift)) {
+        return false;
+    }
+    if (r->fpu_present) {
+        if (!send_fmt(sink,
+                      "  FPU(34082): run=%u coint=%u pc=0x%04X cr=0x%08X st=0x%08X\n",
+                      r->fpu_running ? 1U : 0U, r->fpu_coint ? 1U : 0U,
+                      r->fpu_pc, r->fpu_cr, r->fpu_st)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool handle_cmd_ft(const DebugCtlSink *sink, DebugCtlServer *srv,
+                          MerlinBoard *board, const char *rest) {
+    const IvoryCoreApi *api = srv_core_api(srv);
+    if (!api || !board || !board->vme || !api->vme_framethrower_get_status) {
+        return send_fmt(sink, "ERR ft FrameThrower API unavailable\n");
+    }
+
+    FrameThrowerStatus st;
+    memset(&st, 0, sizeof(st));
+    if (!api->vme_framethrower_get_status(board, &st) || !st.attached) {
+        return send_fmt(sink, "ERR ft FrameThrower not attached\n");
+    }
+    uint32_t nboards = (st.num_photons >= 1U && st.num_photons <= FT_NUM_PHOTONS)
+                           ? st.num_photons
+                           : (((st.main_control & FT_MC_BABY_BACKPLANE) != 0U) ? 4U : 1U);
+
+    char sub[32] = "status";
+    const char *p = rest ? rest : "";
+    while (*p != '\0' && isspace((unsigned char)*p)) {
+        p++;
+    }
+    if (*p != '\0') {
+        size_t i = 0U;
+        while (*p != '\0' && !isspace((unsigned char)*p) && i + 1U < sizeof(sub)) {
+            sub[i++] = *p++;
+        }
+        sub[i] = '\0';
+        while (*p != '\0' && isspace((unsigned char)*p)) {
+            p++;
+        }
+    }
+
+    if (strcmp(sub, "status") == 0) {
+        if (!send_fmt(sink,
+                      "FrameThrower: boards=%u base=0x%08X %ux%u@%ubpp ccu=%s folded=%s\n"
+                      "  mode   : policy=%s latched=%s lle_active=%s asq_run=%s strict=%s fpu=%s ucode_dirty=%s\n"
+                      "  regs   : fp=0x%08X bit_fp=0x%08X mc=0x%08X vc=0x%08X mode0=0x%08X dirty_seq=%u\n"
+                      "  stats  : cycles=%" PRIu64 " vram_wr=%" PRIu64 " hle_cmds=%" PRIu64
+                      " hle_unimpl=%" PRIu64 "(last_op=%u,fp=0x%08X) vbl=%" PRIu64
+                      " hazards=%" PRIu64 " switches=%u\n"
+                      "  hashes : main=0x%016" PRIX64 " sync=0x%016" PRIX64 " profile=%s\n",
+                      nboards, st.base_addr, st.width, st.height, st.bpp,
+                      st.ccu_primary ? "true" : "false",
+                      st.folded_mode ? "true" : "false",
+                      ft_policy_name(st.mode_policy), ft_exec_name(st.latched_mode),
+                      st.lle_active ? "true" : "false",
+                      st.asq_running ? "true" : "false",
+                      st.strict_hazards ? "true" : "false",
+                      st.fpu_enabled ? "true" : "false",
+                      st.ucode_dirty_since_latch ? "true" : "false",
+                      st.frame_pointer, st.bit_frame_pointer,
+                      st.main_control, st.video_config, st.mode0, st.dirty_seq,
+                      st.total_asq_cycles, st.vram_writes, st.hle_cmds_executed,
+                      st.hle_unimpl_count, st.hle_last_unimpl_op, st.hle_last_unimpl_fp,
+                      st.vblank_count, st.total_hazards, st.switch_count,
+                      st.main_hash, st.sync_hash,
+                      st.matched_profile[0] ? st.matched_profile : "-")) {
+            return false;
+        }
+        if (api->vme_framethrower_get_board_status) {
+            for (uint32_t s = 0U; s < nboards; s++) {
+                FrameThrowerBoardStatus bs;
+                memset(&bs, 0, sizeof(bs));
+                if (!api->vme_framethrower_get_board_status(board, s, &bs) || !bs.present) {
+                    continue;
+                }
+                if (!send_fmt(sink,
+                              "  board[%u]: comp=%u state=%s latched=%s pc=0x%04X(lvl=%u) sp=%u"
+                              " cyc=%" PRIu64 " irq=(sync:%" PRIu64 ",fg:%" PRIu64 ",bus:%" PRIu64 ")"
+                              " p3=(rx:%u,stall:%u) haz=%" PRIu64
+                              " fpu=%s(run=%u,coint=%u,pc=0x%04X)"
+                              " hash=(0x%016" PRIX64 ",0x%016" PRIX64 ")\n",
+                              bs.slot, bs.component, ft_run_state_name(bs.run_state),
+                              ft_exec_name(bs.latched_mode), bs.pc, bs.intr_level, bs.stack_depth,
+                              bs.cycle_count, bs.sync_irq_count, bs.ext2_irq_count, bs.ext4_irq_count,
+                              bs.p3_rx_depth, bs.p3_tx_stalls, bs.hazard_count,
+                              bs.fpu_present ? "on" : "off",
+                              bs.fpu_running ? 1U : 0U, bs.fpu_coint ? 1U : 0U, bs.fpu_pc,
+                              bs.main_hash, bs.sync_hash)) {
+                    return false;
+                }
+            }
+        }
+        return send_fmt(sink, "OK ft status\n");
+    }
+
+    if (strcmp(sub, "regs") == 0) {
+        if (!api->vme_framethrower_get_board_regs) {
+            return send_fmt(sink, "ERR ft regs API unavailable\n");
+        }
+        bool dump_all = false;
+        uint32_t slot = 0U;
+        if (*p != '\0') {
+            char tok[32] = {0};
+            if (sscanf(p, "%31s", tok) == 1) {
+                if (strcmp(tok, "all") == 0 || strcmp(tok, "*") == 0) {
+                    dump_all = true;
+                } else if (!ft_parse_slot_token(tok, nboards, &slot)) {
+                    return send_fmt(sink, "ERR ft regs invalid slot '%s' (expected 0..%u or all)\n",
+                                    tok, nboards - 1U);
+                }
+            }
+        }
+        uint32_t s_lo = dump_all ? 0U : slot;
+        uint32_t s_hi = dump_all ? nboards : (slot + 1U);
+        for (uint32_t s = s_lo; s < s_hi; s++) {
+            FrameThrowerBoardRegs r;
+            memset(&r, 0, sizeof(r));
+            if (!api->vme_framethrower_get_board_regs(board, s, &r) || !r.present) {
+                continue;
+            }
+            if (!ft_dump_board_regs(sink, &r)) {
+                return false;
+            }
+        }
+        return send_fmt(sink, "OK ft regs\n");
+    }
+
+    if (strcmp(sub, "disasm") == 0) {
+        if (!api->vme_framethrower_disasm_asq) {
+            return send_fmt(sink, "ERR ft disasm API unavailable\n");
+        }
+        char t0[32] = {0}, t1[32] = {0}, t2[32] = {0};
+        int nt = sscanf(p, "%31s %31s %31s", t0, t1, t2);
+        uint32_t slot = 0U;
+        uint32_t addr = 0U;
+        bool has_addr = false;
+        uint32_t count = 16U;
+
+        if (nt == 1) {
+            if (ft_parse_slot_token(t0, nboards, &slot)) {
+                /* slot only -> disassemble from slot's PC */
+            } else {
+                if (!parse_hex_vma(t0, &addr)) {
+                    return send_fmt(sink, "ERR ft disasm usage: ft disasm [slot] [addr] [N]\n");
+                }
+                has_addr = true;
+            }
+        } else if (nt == 2) {
+            uint64_t v = 0U;
+            if (ft_parse_slot_token(t0, nboards, &slot)) {
+                if (!parse_hex_vma(t1, &addr)) {
+                    return send_fmt(sink, "ERR ft disasm invalid addr '%s'\n", t1);
+                }
+                has_addr = true;
+            } else if (parse_hex_vma(t0, &addr) && parse_u64_base(t1, 10, &v) && v > 0U) {
+                has_addr = true;
+                count = (v > 256U) ? 256U : (uint32_t)v;
+            } else {
+                return send_fmt(sink, "ERR ft disasm usage: ft disasm [slot] [addr] [N]\n");
+            }
+        } else if (nt >= 3) {
+            uint64_t v = 0U;
+            if (!ft_parse_slot_token(t0, nboards, &slot) ||
+                !parse_hex_vma(t1, &addr) ||
+                !parse_u64_base(t2, 10, &v) || v == 0U) {
+                return send_fmt(sink, "ERR ft disasm usage: ft disasm [slot] [addr] [N]\n");
+            }
+            has_addr = true;
+            count = (v > 256U) ? 256U : (uint32_t)v;
+        }
+
+        uint32_t cur_pc = UINT32_MAX;
+        if (api->vme_framethrower_get_board_status) {
+            FrameThrowerBoardStatus bs;
+            memset(&bs, 0, sizeof(bs));
+            if (api->vme_framethrower_get_board_status(board, slot, &bs) && bs.present) {
+                cur_pc = bs.pc & UINT32_C(0x7FFF);
+            }
+        }
+        if (!has_addr) {
+            addr = (cur_pc != UINT32_MAX) ? cur_pc : 0U;
+        }
+        addr &= UINT32_C(0x7FFF);
+
+        for (uint32_t i = 0U; i < count; i++) {
+            uint32_t a = (addr + i) & UINT32_C(0x7FFF);
+            uint32_t b0 = 0U, b1 = 0U;
+            char text[256];
+            text[0] = '\0';
+            if (!api->vme_framethrower_disasm_asq(board, slot, a, text, sizeof(text), &b0, &b1)) {
+                return send_fmt(sink, "ERR ft disasm failed at slot=%u addr=0x%04X\n", slot, a);
+            }
+            if (!send_fmt(sink, "  %s 0x%04X: %08X %06X  %s\n",
+                          (a == cur_pc) ? "=>" : "  ",
+                          a, b0, b1 & UINT32_C(0x00FFFFFF), text)) {
+                return false;
+            }
+        }
+        return send_fmt(sink, "OK ft disasm slot=%u addr=0x%04X count=%u\n", slot, addr, count);
+    }
+
+    if (strcmp(sub, "spad") == 0) {
+        if (!api->vme_framethrower_read_spad) {
+            return send_fmt(sink, "ERR ft spad API unavailable\n");
+        }
+        char t0[32] = {0}, t1[32] = {0}, t2[32] = {0};
+        int nt = sscanf(p, "%31s %31s %31s", t0, t1, t2);
+        if (nt < 1) {
+            return send_fmt(sink, "ERR ft spad usage: ft spad [slot] <addr> [N]\n");
+        }
+        uint32_t slot = 0U;
+        uint32_t addr = 0U;
+        uint32_t count = 16U;
+        if (nt == 1) {
+            if (!parse_hex_vma(t0, &addr)) {
+                return send_fmt(sink, "ERR ft spad invalid addr '%s'\n", t0);
+            }
+        } else if (nt == 2) {
+            uint64_t v = 0U;
+            if (ft_parse_slot_token(t0, nboards, &slot) && ft_str_looks_hex(t1) &&
+                parse_hex_vma(t1, &addr)) {
+                count = 16U;
+            } else if (parse_hex_vma(t0, &addr) && parse_u64_base(t1, 10, &v) && v > 0U) {
+                slot = 0U;
+                count = (v > 256U) ? 256U : (uint32_t)v;
+            } else {
+                return send_fmt(sink, "ERR ft spad usage: ft spad [slot] <addr> [N]\n");
+            }
+        } else {
+            uint64_t v = 0U;
+            if (!ft_parse_slot_token(t0, nboards, &slot) ||
+                !parse_hex_vma(t1, &addr) ||
+                !parse_u64_base(t2, 10, &v) || v == 0U) {
+                return send_fmt(sink, "ERR ft spad usage: ft spad [slot] <addr> [N]\n");
+            }
+            count = (v > 256U) ? 256U : (uint32_t)v;
+        }
+        addr &= (FT_WORD_SCRATCHPAD_SIZE - 1U);
+        if (addr + count > FT_WORD_SCRATCHPAD_SIZE) {
+            count = FT_WORD_SCRATCHPAD_SIZE - addr;
+        }
+        uint32_t words[256];
+        if (!api->vme_framethrower_read_spad(board, slot, addr, words, count)) {
+            return send_fmt(sink, "ERR ft spad read failed slot=%u addr=0x%04X\n", slot, addr);
+        }
+        for (uint32_t i = 0U; i < count; i += 4U) {
+            if (!send_fmt(sink, "  0x%04X:", addr + i)) {
+                return false;
+            }
+            for (uint32_t j = 0U; j < 4U && (i + j) < count; j++) {
+                if (!send_fmt(sink, " %08X", words[i + j])) {
+                    return false;
+                }
+            }
+            if (!send_fmt(sink, "\n")) {
+                return false;
+            }
+        }
+        return send_fmt(sink, "OK ft spad slot=%u addr=0x%04X count=%u\n", slot, addr, count);
+    }
+
+    if (strcmp(sub, "bit") == 0) {
+        if (!api->vme_framethrower_read_spad) {
+            return send_fmt(sink, "ERR ft bit API unavailable\n");
+        }
+        uint32_t start_bp = st.bit_frame_pointer & (FT_WORD_SCRATCHPAD_SIZE - 1U);
+        if (!send_fmt(sink, "BIT frame_pointer=0x%08X (start=0x%04X)\n",
+                      st.bit_frame_pointer, start_bp)) {
+            return false;
+        }
+        uint32_t visited[64];
+        uint32_t nblk = 0U;
+        uint32_t bp = start_bp;
+        while (nblk < 64U && bp != 0U && bp + 10U <= FT_WORD_SCRATCHPAD_SIZE) {
+            bool dup = false;
+            for (uint32_t k = 0U; k < nblk; k++) {
+                if (visited[k] == bp) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                break;
+            }
+            uint32_t w[10];
+            if (!api->vme_framethrower_read_spad(board, 0U, bp, w, 10U)) {
+                break;
+            }
+            uint32_t nlines = w[8];
+            uint32_t next_bp = w[9] & (FT_WORD_SCRATCHPAD_SIZE - 1U);
+            if (nlines == 0U || nlines > 4096U) {
+                break;
+            }
+            visited[nblk] = bp;
+            uint32_t vdp2 = w[7] & 0xFFU;
+            uint32_t vdp3 = (w[7] >> 8) & 0x0FU;
+            if (!send_fmt(sink,
+                          "  blk[%02u] @0x%04X: vid=0x%08X inc=0x%04X len=0x%04X start=%d"
+                          " pan=%u xzoom=%u yzoom=%u map=0x%04X(vdp2=0x%02X,vdp3=0x%X)"
+                          " lines=%u next=0x%04X\n",
+                          nblk, bp, w[0], w[1], w[2], (int32_t)w[3],
+                          w[4] & 0x1FU, (w[5] & 0xFFU) + 1U, w[6],
+                          w[7], vdp2, vdp3, nlines, next_bp)) {
+                return false;
+            }
+            nblk++;
+            if (next_bp == start_bp || next_bp < FT_SPAD_BIT_QUEUE ||
+                next_bp >= FT_SPAD_VERTICAL_QUEUE) {
+                break;
+            }
+            bp = next_bp;
+        }
+        if (nblk == 0U) {
+            if (!send_fmt(sink, "  (no active BIT video blocks)\n")) {
+                return false;
+            }
+        }
+        return send_fmt(sink, "OK ft bit blocks=%u\n", nblk);
+    }
+
+    if (strcmp(sub, "step") == 0) {
+        if (!api->vme_framethrower_debug_step) {
+            return send_fmt(sink, "ERR ft step API unavailable\n");
+        }
+        char t0[32] = {0}, t1[32] = {0};
+        int nt = sscanf(p, "%31s %31s", t0, t1);
+        int32_t slot_arg = -1;
+        uint32_t steps = 1U;
+        if (nt == 1) {
+            uint32_t sl = 0U;
+            uint64_t n = 0U;
+            if (strcmp(t0, "all") == 0 || strcmp(t0, "*") == 0) {
+                slot_arg = -1;
+            } else if (ft_parse_slot_token(t0, nboards, &sl)) {
+                slot_arg = (int32_t)sl;
+            } else if (parse_u64_base(t0, 10, &n) && n > 0U) {
+                slot_arg = -1;
+                steps = (n > 1000000U) ? 1000000U : (uint32_t)n;
+            } else {
+                return send_fmt(sink, "ERR ft step usage: ft step [slot|all] [N]\n");
+            }
+        } else if (nt >= 2) {
+            uint32_t sl = 0U;
+            uint64_t n = 0U;
+            if (strcmp(t0, "all") == 0 || strcmp(t0, "*") == 0) {
+                slot_arg = -1;
+            } else if (ft_parse_slot_token(t0, nboards, &sl)) {
+                slot_arg = (int32_t)sl;
+            } else {
+                return send_fmt(sink, "ERR ft step invalid slot '%s' (expected 0..%u or all)\n",
+                                t0, nboards - 1U);
+            }
+            if (!parse_u64_base(t1, 10, &n) || n == 0U) {
+                return send_fmt(sink, "ERR ft step invalid count '%s'\n", t1);
+            }
+            steps = (n > 1000000U) ? 1000000U : (uint32_t)n;
+        }
+        uint32_t executed = api->vme_framethrower_debug_step(board, slot_arg, steps);
+        if (api->vme_framethrower_get_board_status) {
+            uint32_t s_lo = (slot_arg < 0) ? 0U : (uint32_t)slot_arg;
+            uint32_t s_hi = (slot_arg < 0) ? nboards : ((uint32_t)slot_arg + 1U);
+            for (uint32_t s = s_lo; s < s_hi; s++) {
+                FrameThrowerBoardStatus bs;
+                memset(&bs, 0, sizeof(bs));
+                if (api->vme_framethrower_get_board_status(board, s, &bs) && bs.present) {
+                    if (!send_fmt(sink,
+                                  "  board[%u]: pc=0x%04X(lvl=%u) state=%s sp=%u cyc=%" PRIu64 "\n",
+                                  bs.slot, bs.pc, bs.intr_level,
+                                  ft_run_state_name(bs.run_state), bs.stack_depth, bs.cycle_count)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return send_fmt(sink, "OK ft step executed=%u\n", executed);
+    }
+
+    if (strcmp(sub, "hazards") == 0) {
+        if (!api->vme_framethrower_get_hazards) {
+            return send_fmt(sink, "ERR ft hazards API unavailable\n");
+        }
+        FrameThrowerHazardEntry entries[FT_HAZARD_RING_CAP];
+        memset(entries, 0, sizeof(entries));
+        uint64_t total = 0U;
+        uint32_t n = api->vme_framethrower_get_hazards(board, entries, FT_HAZARD_RING_CAP, &total);
+        if (!send_fmt(sink, "FrameThrower hazards: strict=%s total=%" PRIu64 " recent=%u\n",
+                      st.strict_hazards ? "true" : "false", total, n)) {
+            return false;
+        }
+        for (uint32_t i = 0U; i < n; i++) {
+            uint32_t pc_addr = entries[i].pc & UINT32_C(0x7FFF);
+            uint32_t lvl = (entries[i].pc >> 31) & 1U;
+            if (!send_fmt(sink,
+                          "  [%02u] cyc=%" PRIu64 " board=%u pc=0x%04X(lvl=%u) kind=%u(%s) detail=0x%08X\n",
+                          i, entries[i].cycle, entries[i].board_slot, pc_addr, lvl,
+                          (unsigned)entries[i].kind, ft_hazard_name(entries[i].kind),
+                          entries[i].detail)) {
+                return false;
+            }
+        }
+        return send_fmt(sink, "OK ft hazards total=%" PRIu64 " count=%u\n", total, n);
+    }
+
+    return send_fmt(sink,
+                    "ERR ft usage: ft status | regs [slot|all] | disasm [slot] [addr] [N] |"
+                    " spad [slot] <addr> [N] | bit | step [slot|all] [N] | hazards\n");
+}
+
+/* ========================================================================== *
  * Command Dispatcher                                                         *
  * ========================================================================== */
 
@@ -3279,6 +3833,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             "  pma <hex_pma> [count]       - peek physical memory (RAM/PROM/VRAM/IO SRAM)\n"
             "  hw                          - dump Merlin-II LEDs, IRQs, PIT/timers, Ethernet, console, SCSI, VME\n"
             "  vme-list                    - list registered Merlin-II VMEbus slots, heads, and IRQ masks\n"
+            "  ft status|regs|disasm|spad|bit|step|hazards - inspect/step FrameThrower ASQ\n"
             "  pv-status | pv-mouse <sid> <x> <y> [btn] [whl] - inspect IVPV/IVFB/RPC or inject abs mouse\n"
             "  rpc-ping | rpc-eval <pkg> <form> | rpc-compile-load <path> | rpc-last - Host->Guest PV RPC\n"
             "  nmi | reset | power-reset   - assert Ivory NMI (0o5101), VMEbus warm reset, or cold power reset\n"
@@ -3821,8 +4376,8 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             return send_fmt(sink, "ERR reload core loader not configured\n");
         }
         char err_buf[256] = {0};
-        IvoryStatus st = ivory_core_loader_reload(srv->core, (*rest != '\0') ? rest : NULL,
-                                                  err_buf, sizeof(err_buf));
+        IvoryStatus st = ivory_core_loader_reload_checked(srv->core, (*rest != '\0') ? rest : NULL,
+                                                          board, err_buf, sizeof(err_buf));
         if (st != IVORY_OK) {
             return send_fmt(sink, "ERR reload %s\n",
                             err_buf[0] != '\0' ? err_buf : debug_ctl_status_name(st));
@@ -4338,6 +4893,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
 
     if (strcmp(line, "audio") == 0) {
         return handle_cmd_audio(sink, srv, board, rest);
+    }
+
+    if (strcmp(line, "ft") == 0) {
+        return handle_cmd_ft(sink, srv, board, rest);
     }
 
     if (strcmp(line, "quit") == 0) {

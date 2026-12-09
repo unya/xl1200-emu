@@ -31,6 +31,7 @@
 #include "ivory_core_api.h"
 #include "ivory_disasm.h"
 #include "ivory_fep_tools.h"
+#include "ivory_framethrower.h"
 #include "ivory_keymap.h"
 #include "ivory_script.h"
 #include "ivory_serial_host.h"
@@ -274,6 +275,9 @@ struct UiWorkbench {
     int             chk_vme_framethrower;
     int             chk_color_primary;
     int             setup_ft_boards;
+    int             setup_ft_mode;
+    int             chk_ft_strict;
+    int             chk_ft_fpu;
     int             chk_vme_ivpv;
     int             chk_vme_ivfb;
     int             setup_ivfb_heads;
@@ -562,6 +566,11 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     wb->chk_color_primary = (c->vme_framethrower && c->color_primary) ? 1 : 0;
     wb->setup_ft_boards = (c->framethrower_boards == 1U) ? 1
                           : (c->framethrower_boards == 4U) ? 4 : 0;
+    wb->setup_ft_mode = (c->framethrower_mode == (int)FT_MODE_HLE) ? (int)FT_MODE_HLE
+                      : (c->framethrower_mode == (int)FT_MODE_LLE) ? (int)FT_MODE_LLE
+                                                                   : (int)FT_MODE_AUTO;
+    wb->chk_ft_strict = c->framethrower_strict ? 1 : 0;
+    wb->chk_ft_fpu = c->framethrower_fpu ? 1 : 0;
     wb->chk_vme_ivpv = c->vme_ivpv ? 1 : 0;
     wb->chk_vme_ivfb = c->vme_ivfb ? 1 : 0;
     wb->setup_ivfb_heads = (c->ivfb_heads >= 1U && c->ivfb_heads <= 4U) ? (int)c->ivfb_heads : 1;
@@ -657,6 +666,11 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     c->color_primary = (c->vme_framethrower && wb->chk_color_primary != 0);
     c->framethrower_boards = (wb->setup_ft_boards == 1) ? 1U
                              : (wb->setup_ft_boards == 4) ? 4U : 0U;
+    c->framethrower_mode = (wb->setup_ft_mode == (int)FT_MODE_HLE) ? (int)FT_MODE_HLE
+                         : (wb->setup_ft_mode == (int)FT_MODE_LLE) ? (int)FT_MODE_LLE
+                                                                   : (int)FT_MODE_AUTO;
+    c->framethrower_strict = (wb->chk_ft_strict != 0);
+    c->framethrower_fpu = (wb->chk_ft_fpu != 0);
     if (c->univision_width == 0U) {
         c->univision_width = UNIVISION_DEFAULT_WIDTH;
     }
@@ -1638,11 +1652,104 @@ static void ui_do_reload_core(UiWorkbench *wb) {
         }
     } else if (wb->host.core_loader) {
         wb_lock(wb);
-        IvoryStatus st = ivory_core_loader_reload(wb->host.core_loader, NULL, err, sizeof(err));
+        IvoryStatus st = ivory_core_loader_reload_checked(wb->host.core_loader, NULL,
+                                                          wb->host.board, err, sizeof(err));
         wb_unlock(wb);
         wb_set_status(wb, (st == IVORY_OK) ? "Core hot-reloaded"
                                            : (err[0] ? err : "Hot-reload failed"));
     }
+}
+
+static bool wb_format_ft_live_status(UiWorkbench *wb, char *out, size_t cap, bool compact) {
+    if (!wb || !out || cap == 0U || wb_powered_off(wb)) {
+        return false;
+    }
+    const IvoryCoreApi *api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
+    if (!api || !api->vme_framethrower_get_status || !wb->host.board || !wb->host.board->vme) {
+        return false;
+    }
+    FrameThrowerStatus ft;
+    memset(&ft, 0, sizeof(ft));
+    FrameThrowerBoardStatus bs[FT_NUM_PHOTONS];
+    memset(bs, 0, sizeof(bs));
+    uint32_t nboards = 0U;
+    bool attached = false;
+
+    wb_lock(wb);
+    if (api->vme_framethrower_get_status(wb->host.board, &ft) && ft.attached) {
+        attached = true;
+        nboards = (ft.num_photons >= 1U && ft.num_photons <= FT_NUM_PHOTONS)
+                      ? ft.num_photons
+                      : (((ft.main_control & FT_MC_BABY_BACKPLANE) != 0U) ? 4U : 1U);
+        if (api->vme_framethrower_get_board_status) {
+            for (uint32_t i = 0U; i < nboards; i++) {
+                (void)api->vme_framethrower_get_board_status(wb->host.board, i, &bs[i]);
+            }
+        }
+    }
+    wb_unlock(wb);
+
+    if (!attached) {
+        return false;
+    }
+
+    uint32_t run_cnt = 0U;
+    uint32_t stall_cnt = 0U;
+    uint32_t fpu_run_cnt = 0U;
+    for (uint32_t i = 0U; i < nboards; i++) {
+        if (!bs[i].present) {
+            continue;
+        }
+        if (bs[i].asq_running && !bs[i].idle_parked) {
+            run_cnt++;
+        }
+        if (bs[i].asq_stalled || bs[i].p3_stalled || bs[i].run_state == FT_RUN_STALLED) {
+            stall_cnt++;
+        }
+        if (bs[i].fpu_present && bs[i].fpu_running) {
+            fpu_run_cnt++;
+        }
+    }
+    const char *latched = (ft.latched_mode == FT_EXEC_LLE) ? "LLE" : "HLE";
+    const char *policy = (ft.mode_policy == FT_MODE_HLE) ? "hle"
+                       : (ft.mode_policy == FT_MODE_LLE) ? "lle"
+                                                         : "auto";
+    if (compact) {
+        char state_tag[32];
+        if (stall_cnt > 0U) {
+            snprintf(state_tag, sizeof(state_tag), "STALL(%u)", stall_cnt);
+        } else if (ft.lle_active || run_cnt > 0U) {
+            snprintf(state_tag, sizeof(state_tag), "RUN(%u/%u)", run_cnt, nboards);
+        } else if (ft.asq_running) {
+            snprintf(state_tag, sizeof(state_tag), "IDLE");
+        } else {
+            snprintf(state_tag, sizeof(state_tag), "STOP");
+        }
+        if (ft.total_hazards > 0U) {
+            snprintf(out, cap, "FT:%s %uB %s%s haz=%" PRIu64,
+                     latched, nboards, state_tag,
+                     ft.fpu_enabled ? (fpu_run_cnt > 0U ? " FPU*" : " FPU") : "",
+                     ft.total_hazards);
+        } else {
+            snprintf(out, cap, "FT:%s %uB %s%s",
+                     latched, nboards, state_tag,
+                     ft.fpu_enabled ? (fpu_run_cnt > 0U ? " FPU*" : " FPU") : "");
+        }
+        return true;
+    }
+
+    char stall_part[24] = "";
+    if (stall_cnt > 0U) {
+        snprintf(stall_part, sizeof(stall_part), " stall=%u", stall_cnt);
+    }
+    snprintf(out, cap,
+             "Live FT: latched=%s (policy=%s) %uB run=%u/%u%s fpu=%s%s%s haz=%" PRIu64,
+             latched, policy, nboards, run_cnt, nboards, stall_part,
+             ft.fpu_enabled ? (fpu_run_cnt > 0U ? "active" : "on") : "off",
+             ft.strict_hazards ? " strict" : "",
+             ft.ucode_dirty_since_latch ? " [ucode-dirty]" : "",
+             ft.total_hazards);
+    return true;
 }
 
 static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
@@ -1771,8 +1878,17 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
             wb->open_menu_x = x_view;
         }
 
-        /* Flexible spacer / brief status notice */
-        mu_label(ctx, wb->status_msg[0] ? wb->status_msg : "");
+        /* Flexible spacer / brief status notice (or live FrameThrower badge when idle) */
+        if (wb->status_msg[0] != '\0') {
+            mu_label(ctx, wb->status_msg);
+        } else {
+            char ft_badge[96];
+            if (wb_format_ft_live_status(wb, ft_badge, sizeof(ft_badge), true)) {
+                mu_label(ctx, ft_badge);
+            } else {
+                mu_label(ctx, "");
+            }
+        }
 
         if (active_tasks > 0U) {
             static const char k_spin[4] = { '|', '/', '-', '\\' };
@@ -2566,6 +2682,26 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 if (mu_button(ctx, ft_blbl)) {
                     wb->setup_ft_boards = (wb->setup_ft_boards == 0) ? 4
                                           : (wb->setup_ft_boards == 4) ? 1 : 0;
+                }
+            }
+            mu_layout_row(ctx, 3, (int[]){ 200, 180, -1 }, rh_inp);
+            {
+                const char *ft_mlbl = (wb->setup_ft_mode == (int)FT_MODE_HLE) ? "FT Mode: HLE"
+                                    : (wb->setup_ft_mode == (int)FT_MODE_LLE) ? "FT Mode: LLE"
+                                                                              : "FT Mode: Auto";
+                if (mu_button(ctx, ft_mlbl)) {
+                    wb->setup_ft_mode = (wb->setup_ft_mode == (int)FT_MODE_AUTO) ? (int)FT_MODE_HLE
+                                      : (wb->setup_ft_mode == (int)FT_MODE_HLE)  ? (int)FT_MODE_LLE
+                                                                                 : (int)FT_MODE_AUTO;
+                }
+            }
+            mu_checkbox(ctx, "FT Strict Hazards", &wb->chk_ft_strict);
+            mu_checkbox(ctx, "FT FPU (TMS34082)", &wb->chk_ft_fpu);
+            {
+                char ft_live[160];
+                if (wb_format_ft_live_status(wb, ft_live, sizeof(ft_live), false)) {
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                    mu_label(ctx, ft_live);
                 }
             }
             mu_layout_row(ctx, 2, (int[]){ 360, -1 }, rh_inp);

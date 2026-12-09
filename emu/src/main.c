@@ -174,6 +174,12 @@ typedef struct EmuCliConfig {
     bool          vme_framethrower;
     bool          has_framethrower_boards;
     uint8_t       framethrower_boards;
+    bool          has_framethrower_mode;
+    int           framethrower_mode;
+    bool          has_framethrower_strict;
+    bool          framethrower_strict;
+    bool          has_framethrower_fpu;
+    bool          framethrower_fpu;
     uint32_t      color_base_addr;
     bool          has_color_primary;
     bool          color_primary;
@@ -245,6 +251,10 @@ static void print_usage(const char *prog) {
             "                          Attach VMEbus color board (optional hex A32 base / FT board count)\n"
             "  --framethrower-boards <auto|1|4>\n"
             "                          FrameThrower Photon board count (auto: 4B secondary, 1B CCU primary)\n"
+            "  --framethrower-mode <auto|hle|lle>\n"
+            "                          FrameThrower ASQ execution mode (default: auto)\n"
+            "  --framethrower-strict   Enable FrameThrower hardware-transferability hazard auditing\n"
+            "  --framethrower-fpu      Enable optional Phase 2 TI TMS34082 FPU on FrameThrower (default: off)\n"
             "  --color-primary         FrameThrower CCU primary console (base 0, B&W hidden by default)\n"
             "  --color-headless        Attach color board without opening SDL3 color window automatically\n"
             "  --vme-univision         Attach Univision UDC-3400 VME color board at 0x90000000\n"
@@ -377,6 +387,25 @@ static bool parse_ft_boards_arg(const char *s, uint8_t *out_boards) {
     }
     if (strcmp(s, "4") == 0 || ascii_ieq(s, "4b")) {
         *out_boards = (uint8_t)VME_FRAMETHROWER_BOARDS_4;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_ft_mode_arg(const char *s, int *out_mode) {
+    if (!s || !out_mode) {
+        return false;
+    }
+    if (ascii_ieq(s, "auto")) {
+        *out_mode = (int)FT_MODE_AUTO;
+        return true;
+    }
+    if (ascii_ieq(s, "hle")) {
+        *out_mode = (int)FT_MODE_HLE;
+        return true;
+    }
+    if (ascii_ieq(s, "lle")) {
+        *out_mode = (int)FT_MODE_LLE;
         return true;
     }
     return false;
@@ -840,6 +869,29 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->has_framethrower_boards = true;
+        } else if (strcmp(arg, "--framethrower-mode") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --framethrower-mode requires auto|hle|lle\n");
+                return false;
+            }
+            const char *ms = argv[++i];
+            if (!parse_ft_mode_arg(ms, &cfg->framethrower_mode)) {
+                fprintf(stderr, "error: invalid --framethrower-mode '%s' (expected auto|hle|lle)\n", ms);
+                return false;
+            }
+            cfg->has_framethrower_mode = true;
+        } else if (strcmp(arg, "--framethrower-strict") == 0) {
+            cfg->has_framethrower_strict = true;
+            cfg->framethrower_strict = true;
+        } else if (strcmp(arg, "--no-framethrower-strict") == 0) {
+            cfg->has_framethrower_strict = true;
+            cfg->framethrower_strict = false;
+        } else if (strcmp(arg, "--framethrower-fpu") == 0) {
+            cfg->has_framethrower_fpu = true;
+            cfg->framethrower_fpu = true;
+        } else if (strcmp(arg, "--no-framethrower-fpu") == 0) {
+            cfg->has_framethrower_fpu = true;
+            cfg->framethrower_fpu = false;
         } else if (strcmp(arg, "--color-primary") == 0) {
             cfg->has_color_primary = true;
             cfg->color_primary = true;
@@ -2009,37 +2061,58 @@ static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
     }
     board->pv_idle_yield_us = 0U;
 
-    if (mcfg->vme_framethrower && api->vme_framethrower_attach) {
+    if (mcfg->vme_framethrower &&
+        (api->vme_framethrower_attach_config || api->vme_framethrower_attach)) {
         uint32_t ft_base = mcfg->color_base_addr;
-        uint32_t attach_base = ft_base;
-        if (ft_base == VME_FRAMETHROWER_BASE_DEFAULT) {
-            if (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_1) {
-                attach_base = VME_FRAMETHROWER_BASE_DEFAULT_1B;
-            } else if (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_4) {
-                attach_base = VME_FRAMETHROWER_BASE_DEFAULT_4B;
+        if (ft_base != VME_FRAMETHROWER_BASE_DEFAULT &&
+            (ft_base & (VME_FRAMETHROWER_WINDOW_SIZE - 1U)) != 0U) {
+            if (err_buf && err_cap > 0U) {
+                snprintf(err_buf, err_cap,
+                         "FrameThrower base 0x%08X must be 512 MiB aligned", ft_base);
             }
-        } else {
-            if ((ft_base & (VME_FRAMETHROWER_WINDOW_SIZE - 1U)) != 0U) {
-                if (err_buf && err_cap > 0U) {
-                    snprintf(err_buf, err_cap,
-                             "FrameThrower base 0x%08X must be 512 MiB aligned", ft_base);
-                }
-                for (uint32_t h = 0U; h < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
-                    sdl_console_set_color_head_enabled(&board->console, h, false);
-                }
-                sdl_console_set_color_primary(&board->console, false);
-                return false;
+            for (uint32_t h = 0U; h < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+                sdl_console_set_color_head_enabled(&board->console, h, false);
             }
-            if (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_1) {
-                attach_base = ft_base | VME_FRAMETHROWER_BASE_BOARDS_1;
-            } else if (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_4) {
-                attach_base = ft_base | VME_FRAMETHROWER_BASE_BOARDS_4;
-            }
+            sdl_console_set_color_primary(&board->console, false);
+            return false;
         }
+        FrameThrowerConfig ft_cfg;
+        vme_framethrower_config_init(&ft_cfg);
+        ft_cfg.boards = (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_1)
+                            ? VME_FRAMETHROWER_BOARDS_1
+                        : (mcfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_4)
+                            ? VME_FRAMETHROWER_BOARDS_4
+                            : VME_FRAMETHROWER_BOARDS_AUTO;
+        ft_cfg.ccu_primary = mcfg->color_primary;
+        ft_cfg.mode = (mcfg->framethrower_mode == (int)FT_MODE_HLE) ? FT_MODE_HLE
+                    : (mcfg->framethrower_mode == (int)FT_MODE_LLE) ? FT_MODE_LLE
+                                                                    : FT_MODE_AUTO;
+        ft_cfg.strict_hazards = mcfg->framethrower_strict;
+        ft_cfg.fpu_enabled = mcfg->framethrower_fpu;
+
         uint32_t slot = 0U;
-        IvoryStatus st = api->vme_framethrower_attach(board, attach_base,
-                                                      0U, 0U,
-                                                      mcfg->color_primary, &slot);
+        IvoryStatus st;
+        if (api->vme_framethrower_attach_config) {
+            st = api->vme_framethrower_attach_config(board, ft_base, &ft_cfg, &slot);
+        } else {
+            uint32_t attach_base = ft_base;
+            if (ft_base == VME_FRAMETHROWER_BASE_DEFAULT) {
+                if (ft_cfg.boards == VME_FRAMETHROWER_BOARDS_1) {
+                    attach_base = VME_FRAMETHROWER_BASE_DEFAULT_1B;
+                } else if (ft_cfg.boards == VME_FRAMETHROWER_BOARDS_4) {
+                    attach_base = VME_FRAMETHROWER_BASE_DEFAULT_4B;
+                }
+            } else {
+                if (ft_cfg.boards == VME_FRAMETHROWER_BOARDS_1) {
+                    attach_base = ft_base | VME_FRAMETHROWER_BASE_BOARDS_1;
+                } else if (ft_cfg.boards == VME_FRAMETHROWER_BOARDS_4) {
+                    attach_base = ft_base | VME_FRAMETHROWER_BASE_BOARDS_4;
+                }
+            }
+            st = api->vme_framethrower_attach(board, attach_base,
+                                              0U, 0U,
+                                              mcfg->color_primary, &slot);
+        }
         if (st != IVORY_OK) {
             if (err_buf && err_cap > 0U) {
                 snprintf(err_buf, err_cap, "FrameThrower attach failed: %s",
@@ -2557,6 +2630,9 @@ static void *emu_thread_main(void *arg) {
             break;
         }
 
+        bool ft_lle_active = (api != NULL && api->vme_framethrower_has_active_lle != NULL) &&
+                             api->vme_framethrower_has_active_lle(board);
+
         /* Explicit IVPV paravirtual idle yield (Wave 1B): sleep up to 10 ms (1 ms if Ethernet attached) */
         if (board->pv_idle_yield_us > 0U) {
             uint32_t req_us = board->pv_idle_yield_us;
@@ -2564,6 +2640,7 @@ static void *emu_thread_main(void *arg) {
             bool tap_rx_ready = (rt->eth_tap_ptr != NULL &&
                                  eth_tap_linux_has_rx(*rt->eth_tap_ptr));
             if (dbg->realtime_clock && dbg->idle_yield_enabled &&
+                !ft_lle_active &&
                 !cpu->halted && !dbg->paused &&
                 (board->irq_active_cached == 0U) &&
                 !tap_rx_ready &&
@@ -2620,6 +2697,7 @@ static void *emu_thread_main(void *arg) {
         bool slice_idle =
             dbg->realtime_clock &&
             dbg->idle_yield_enabled &&
+            !ft_lle_active &&
             !need_step &&
             !cpu->halted &&
             !dbg->paused &&
@@ -2675,6 +2753,7 @@ static void *emu_thread_main(void *arg) {
                 ((board->console.serial_rx_count[0] + board->console.serial_tx_count[0]) != prev_ser) ||
                 (board->vram_write_count != prev_vram_wr) ||
                 host_input_has_pending(rt) ||
+                ft_lle_active ||
                 !dbg->idle_yield_enabled ||
                 !board->run_light_seen_active) {
                 idle_cooldown = 0U;
@@ -3203,7 +3282,8 @@ static bool ui_cb_reload_core(void *ctx, char *err_buf, size_t err_cap) {
         return false;
     }
     ui_cb_lock_state(uctx);
-    IvoryStatus st = ivory_core_loader_reload(uctx->core_loader, NULL, err_buf, err_cap);
+    IvoryStatus st = ivory_core_loader_reload_checked(uctx->core_loader, NULL,
+                                                      uctx->board, err_buf, err_cap);
     if (st == IVORY_OK) {
         if (uctx->core_loader->api && uctx->core_loader->api->vme_bus_rebind_ops &&
             uctx->board && uctx->board->vme) {
@@ -3561,6 +3641,15 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     if (cli->has_framethrower_boards) {
         mcfg->framethrower_boards = cli->framethrower_boards;
     }
+    if (cli->has_framethrower_mode) {
+        mcfg->framethrower_mode = cli->framethrower_mode;
+    }
+    if (cli->has_framethrower_strict) {
+        mcfg->framethrower_strict = cli->framethrower_strict;
+    }
+    if (cli->has_framethrower_fpu) {
+        mcfg->framethrower_fpu = cli->framethrower_fpu;
+    }
     if (cli->has_color_headless) {
         mcfg->color_headless = cli->color_headless;
     }
@@ -3886,9 +3975,15 @@ int main(int argc, char **argv) {
             uint32_t eff_boards = (mcfg.framethrower_boards == VME_FRAMETHROWER_BOARDS_1) ? 1U :
                                   (mcfg.framethrower_boards == VME_FRAMETHROWER_BOARDS_4) ? 4U :
                                   (mcfg.color_primary ? 1U : 4U);
-            printf("VME: Symbolics FrameThrower at 0x%08X (%u-board, %s)\n",
+            const char *ft_mode_str = (mcfg.framethrower_mode == (int)FT_MODE_HLE) ? "hle"
+                                    : (mcfg.framethrower_mode == (int)FT_MODE_LLE) ? "lle"
+                                                                                   : "auto";
+            printf("VME: Symbolics FrameThrower at 0x%08X (%u-board, %s, mode=%s%s%s)\n",
                    fbase, eff_boards,
-                   mcfg.color_primary ? "CCU primary console" : "secondary color monitor");
+                   mcfg.color_primary ? "CCU primary console" : "secondary color monitor",
+                   ft_mode_str,
+                   mcfg.framethrower_strict ? ", strict" : "",
+                   mcfg.framethrower_fpu ? ", fpu" : "");
         } else if (mcfg.vme_univision) {
             uint32_t uw = mcfg.univision_width ? mcfg.univision_width : UNIVISION_DEFAULT_WIDTH;
             uint32_t uh = mcfg.univision_height ? mcfg.univision_height : UNIVISION_DEFAULT_HEIGHT;
