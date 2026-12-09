@@ -709,6 +709,7 @@ static const char *pc_phase_label(IvoryWord pc) {
 
 static const char *accel_tier_label(uint8_t tier) {
     switch (tier) {
+    case IVORY_ACCEL_JIT_X64:    return "JIT-X64 (Basic-Block)";
     case IVORY_ACCEL_AVX512_ASM: return "AVX512-ASM (Zen 4)";
     case IVORY_ACCEL_AVX512_C:   return "AVX512-C";
     case IVORY_ACCEL_AVX2_ASM:   return "AVX2-ASM (x86-64-v3)";

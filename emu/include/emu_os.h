@@ -618,6 +618,90 @@ static inline void emu_dlerror_str(char *buf, size_t cap) {
 }
 
 /* -------------------------------------------------------------------------- *
+ * Strict W^X JIT Executable Memory Helpers (NEVER allocates RWX!)            *
+ * -------------------------------------------------------------------------- */
+
+static inline void *emu_os_jit_reserve(size_t bytes) {
+    if (bytes == 0U) {
+        return NULL;
+    }
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, (SIZE_T)bytes, MEM_RESERVE, PAGE_NOACCESS);
+#elif defined(EMU_SPARSE_MAP_ANON)
+    void *p = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | EMU_SPARSE_MAP_ANON, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+#else
+    return NULL;
+#endif
+}
+
+static inline bool emu_os_jit_commit_rw(void *page, size_t bytes) {
+    if (!page || bytes == 0U) {
+        return false;
+    }
+#if defined(_WIN32)
+    return VirtualAlloc(page, (SIZE_T)bytes, MEM_COMMIT, PAGE_READWRITE) != NULL;
+#elif defined(EMU_SPARSE_MAP_ANON)
+    return mprotect(page, bytes, PROT_READ | PROT_WRITE) == 0;
+#else
+    return false;
+#endif
+}
+
+static inline bool emu_os_jit_protect_rx(void *page, size_t bytes) {
+    if (!page || bytes == 0U) {
+        return false;
+    }
+#if defined(_WIN32)
+    DWORD old_prot = 0U;
+    if (VirtualProtect(page, (SIZE_T)bytes, PAGE_EXECUTE_READ, &old_prot) == 0) {
+        return false;
+    }
+    (void)FlushInstructionCache(GetCurrentProcess(), page, (SIZE_T)bytes);
+    return true;
+#elif defined(EMU_SPARSE_MAP_ANON)
+    if (mprotect(page, bytes, PROT_READ | PROT_EXEC) != 0) {
+        return false;
+    }
+#  if defined(__GNUC__) || defined(__clang__)
+    __builtin___clear_cache((char *)page, (char *)page + bytes);
+#  endif
+    return true;
+#else
+    return false;
+#endif
+}
+
+static inline bool emu_os_jit_protect_rw(void *page, size_t bytes) {
+    if (!page || bytes == 0U) {
+        return false;
+    }
+#if defined(_WIN32)
+    DWORD old_prot = 0U;
+    return VirtualProtect(page, (SIZE_T)bytes, PAGE_READWRITE, &old_prot) != 0;
+#elif defined(EMU_SPARSE_MAP_ANON)
+    return mprotect(page, bytes, PROT_READ | PROT_WRITE) == 0;
+#else
+    return false;
+#endif
+}
+
+static inline void emu_os_jit_release(void *base, size_t bytes) {
+    if (!base || bytes == 0U) {
+        return;
+    }
+#if defined(_WIN32)
+    (void)bytes;
+    (void)VirtualFree(base, 0U, MEM_RELEASE);
+#elif defined(EMU_SPARSE_MAP_ANON)
+    (void)munmap(base, bytes);
+#else
+    (void)base;
+    (void)bytes;
+#endif
+}
+
+/* -------------------------------------------------------------------------- *
  * Idempotent Winsock2 Initialization                                         *
  * -------------------------------------------------------------------------- */
 

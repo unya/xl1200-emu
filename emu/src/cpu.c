@@ -12,6 +12,7 @@
 
 #include "ivory_emu.h"
 #include "ivory_asm_offsets.h"
+#include "ivory_jit_x64.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1534,6 +1535,10 @@ static inline void dcache_ensure_ready(const IvoryCpu *cpu, IvoryMem *mem, Ivory
                        dcache->cached_zone_oldspace != cpu->zone_oldspace ||
                        dcache->cached_ephemeral_oldspace != cpu->ephemeral_oldspace)) {
         if (dcache->core_cookie != (uintptr_t)&ivory_dcache_flush) {
+            if (dcache->jit != NULL) {
+                ivory_jit_destroy(dcache->jit);
+                dcache->jit = NULL;
+            }
             memset(dcache->ic_map_cache, 0, sizeof(dcache->ic_map_cache));
             memset(dcache->ic_map_plru, 0, sizeof(dcache->ic_map_plru));
         }
@@ -3419,6 +3424,33 @@ static IVORY_NOINLINE IvoryStatus cpu_run_zen4_asm_driver(IvoryCpu *cpu, uint64_
 #endif /* __x86_64__ && !IVORY_FORCE_PORTABLE */
 #endif /* __GNUC__ */
 
+uint64_t ivory_cpu_compute_horizon_us(const IvoryCpu *cpu, const MerlinBoard *board,
+                                      uint64_t flushed_us) {
+#if defined(__GNUC__)
+    return cpu_compute_horizon_us(cpu, board, flushed_us);
+#else
+    (void)board;
+    if (cpu != NULL && cpu->external_clock) {
+        return UINT64_MAX;
+    }
+    return flushed_us + 256U;
+#endif
+}
+
+void ivory_cpu_service_kbd_nmi(IvoryCpu *cpu, MerlinBoard *board) {
+    cpu_service_kbd_nmi(cpu, board);
+}
+
+IvoryStatus ivory_cpu_run_asm_fallback(IvoryCpu *cpu, uint64_t max_steps) {
+#if defined(__GNUC__) && defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+    return cpu_run_zen4_asm_driver(cpu, max_steps);
+#elif defined(__GNUC__)
+    return cpu_run_threaded(cpu, max_steps);
+#else
+    return ivory_cpu_run(cpu, max_steps, 0U, false);
+#endif
+}
+
 IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma, bool has_break) {
     if (IVORY_UNLIKELY(!cpu)) {
         return IVORY_ERR_INVALID_ARG;
@@ -3428,6 +3460,9 @@ IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma,
                      !cpu->trace_enabled && cpu->mem->num_watchpoints == 0U &&
                      (cpu->cr.raw & UINT32_C(0x38000000)) == 0U)) {
 #if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+        if (ivory_accel_uses_jit(cpu->mem->dcache->accel_tier)) {
+            return ivory_cpu_run_jit_x64_driver(cpu, max_steps);
+        }
         if (ivory_accel_uses_asm(cpu->mem->dcache->accel_tier)) {
             return cpu_run_zen4_asm_driver(cpu, max_steps);
         }

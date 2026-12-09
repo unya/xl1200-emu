@@ -20,6 +20,7 @@
 
 #include "emu_os.h"
 #include "ivory_emu.h"
+#include "ivory_jit_x64.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -432,6 +433,16 @@ static IVORY_BASELINE_X64 bool cpu_detect_zen4_avx512(void) {
     return ((ebx & req_ebx) == req_ebx) && ((ecx & req_ecx) == req_ecx);
 }
 
+IVORY_BASELINE_X64 uint8_t ivory_host_select_decode_tier(void) {
+    if (cpu_detect_zen4_avx512()) {
+        return (uint8_t)IVORY_ACCEL_AVX512_C;
+    }
+    if (cpu_detect_x64_v3()) {
+        return (uint8_t)IVORY_ACCEL_AVX2_C;
+    }
+    return (uint8_t)IVORY_ACCEL_PORTABLE64;
+}
+
 IVORY_BASELINE_X64 uint8_t ivory_host_select_tier(void) {
     const char *env = getenv("IVORY_ACCEL");
     if (env != NULL && env[0] != '\0') {
@@ -455,7 +466,7 @@ IVORY_BASELINE_X64 uint8_t ivory_host_select_tier(void) {
             }
             return (uint8_t)IVORY_ACCEL_PORTABLE64;
         }
-        if (strcmp(env, "avx512") == 0 || strcmp(env, "auto") == 0) {
+        if (strcmp(env, "avx512") == 0) {
             if (cpu_detect_zen4_avx512()) {
                 return (uint8_t)IVORY_ACCEL_AVX512_ASM;
             }
@@ -464,6 +475,21 @@ IVORY_BASELINE_X64 uint8_t ivory_host_select_tier(void) {
             }
             return (uint8_t)IVORY_ACCEL_PORTABLE64;
         }
+        if (strcmp(env, "jit") == 0 || strcmp(env, "auto") == 0) {
+            if (cpu_detect_x64_v3() && ivory_jit_probe_wx()) {
+                return (uint8_t)IVORY_ACCEL_JIT_X64;
+            }
+            if (cpu_detect_zen4_avx512()) {
+                return (uint8_t)IVORY_ACCEL_AVX512_ASM;
+            }
+            if (cpu_detect_x64_v3()) {
+                return (uint8_t)IVORY_ACCEL_AVX2_ASM;
+            }
+            return (uint8_t)IVORY_ACCEL_PORTABLE64;
+        }
+    }
+    if (cpu_detect_x64_v3() && ivory_jit_probe_wx()) {
+        return (uint8_t)IVORY_ACCEL_JIT_X64;
     }
     if (cpu_detect_zen4_avx512()) {
         return (uint8_t)IVORY_ACCEL_AVX512_ASM;
@@ -755,6 +781,10 @@ void ivory_decode_page_avx512(IvoryDecodedPage *dp, uint32_t ppn_tag,
 }
 
 #else /* !defined(__x86_64__) || defined(IVORY_FORCE_PORTABLE) */
+
+uint8_t ivory_host_select_decode_tier(void) {
+    return (uint8_t)IVORY_ACCEL_PORTABLE64;
+}
 
 uint8_t ivory_host_select_tier(void) {
     return (uint8_t)IVORY_ACCEL_PORTABLE64;

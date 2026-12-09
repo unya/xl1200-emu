@@ -15,6 +15,7 @@
 
 #include "emu_os.h"
 #include "ivory_emu.h"
+#include "ivory_jit_x64.h"
 
 #include <string.h>
 
@@ -369,11 +370,16 @@ IvoryDcache *ivory_dcache_init(void) {
     dcache->cached_zone_oldspace = 0U;
     dcache->cached_ephemeral_oldspace = 0U;
     dcache->next_zero_epoch = UINT64_C(0x8000000000000000);
+    dcache->jit = NULL;
     ivory_dcache_flush(dcache);
     return dcache;
 }
 
 void ivory_dcache_destroy(IvoryDcache *dcache) {
+    if (dcache != NULL && dcache->jit != NULL) {
+        ivory_jit_destroy(dcache->jit);
+        dcache->jit = NULL;
+    }
     emu_aligned_free(dcache);
 }
 
@@ -384,11 +390,15 @@ void ivory_dcache_flush(IvoryDcache *dcache) {
     memset(dcache->ppn_tags, 0xFF, sizeof(dcache->ppn_tags));
     memset(dcache->plru, 0, sizeof(dcache->plru));
     dcache->accel_tier = ivory_host_select_tier();
+    dcache->decode_tier = ivory_host_select_decode_tier();
     dcache->core_cookie = (uintptr_t)&ivory_dcache_flush;
     dcache->inval_epoch++;
     dcache->asm_l0_gen = 1U;
     dcache->asm_l0_inval_epoch = dcache->inval_epoch;
     dcache->asm_l0_code_map_epoch = UINT64_MAX;
+    if (dcache->jit != NULL) {
+        ivory_jit_flush(dcache->jit);
+    }
     for (uint32_t i = 0U; i < IVORY_ASM_L0_PAGES_COUNT; i++) {
         dcache->asm_l0[i].vpn = UINT32_MAX;
         dcache->asm_l0[i].gen = 0U;
@@ -676,6 +686,10 @@ IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t pp
     if (DC_UNLIKELY(dcache->core_cookie != (uintptr_t)&ivory_dcache_flush ||
                     dcache->cached_zone_oldspace != zone_oldspace ||
                     dcache->cached_ephemeral_oldspace != ephemeral_oldspace)) {
+        if (dcache->core_cookie != (uintptr_t)&ivory_dcache_flush && dcache->jit != NULL) {
+            ivory_jit_destroy(dcache->jit);
+            dcache->jit = NULL;
+        }
         ivory_dcache_flush(dcache);
         dcache->cached_zone_oldspace = zone_oldspace;
         dcache->cached_ephemeral_oldspace = ephemeral_oldspace;
@@ -717,9 +731,14 @@ IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t pp
         }
     }
 
-    if (ivory_accel_uses_avx512(dcache->accel_tier)) {
+    if (dcache->jit != NULL) {
+        ivory_jit_invalidate_slot(dcache->jit, set, victim_way);
+    }
+
+    uint8_t dec_tier = ivory_dcache_effective_decode_tier(dcache);
+    if (ivory_accel_uses_avx512(dec_tier)) {
         ivory_decode_page_avx512(dp, ppn_tag, raw_page, zone_oldspace, ephemeral_oldspace);
-    } else if (ivory_accel_uses_avx2(dcache->accel_tier)) {
+    } else if (ivory_accel_uses_avx2(dec_tier)) {
         ivory_decode_page_avx2(dp, ppn_tag, raw_page, zone_oldspace, ephemeral_oldspace);
     } else {
         ivory_decode_page_scalar(dp, ppn_tag, raw_page, zone_oldspace, ephemeral_oldspace);

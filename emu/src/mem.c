@@ -1308,7 +1308,7 @@ bool ivory_mem_peek_vma(const IvoryCpu *cpu, uint32_t vma, IvoryWord *out,
 }
 
 static inline uint8_t mem_accel_tier(const IvoryMem *mem) {
-    return (mem->dcache != NULL) ? mem->dcache->accel_tier : (uint8_t)IVORY_ACCEL_PORTABLE64;
+    return ivory_dcache_effective_decode_tier(mem->dcache);
 }
 
 typedef enum PhtProbeResult {

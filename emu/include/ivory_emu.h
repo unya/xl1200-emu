@@ -94,6 +94,7 @@ typedef struct IvoryMem      IvoryMem;
 typedef struct IvoryMemBank  IvoryMemBank;
 typedef struct IvoryMemBanks IvoryMemBanks;
 typedef struct IvoryDcache   IvoryDcache;
+typedef struct IvoryJitState IvoryJitState;
 typedef struct IvoryCpu      IvoryCpu;
 typedef struct MerlinBoard   MerlinBoard;
 typedef struct Xl1200Console Xl1200Console;
@@ -983,15 +984,20 @@ typedef enum IvoryAccelTier {
     IVORY_ACCEL_AVX2_C     = 1, /* x86-64-v3 AVX2 decode + AVX2 PHT probe + C threaded loop */
     IVORY_ACCEL_AVX2_ASM   = 2, /* x86-64-v3 AVX2 decode + AVX2 PHT probe + x64-v3 ASM hot loop */
     IVORY_ACCEL_AVX512_C   = 3, /* Zen 4 AVX-512 decode + BITALG PHT hash/probe + C threaded loop */
-    IVORY_ACCEL_AVX512_ASM = 4  /* Zen 4 AVX-512 decode + BITALG PHT hash/probe + x64-v3 ASM hot loop */
+    IVORY_ACCEL_AVX512_ASM = 4, /* Zen 4 AVX-512 decode + BITALG PHT hash/probe + x64-v3 ASM hot loop */
+    IVORY_ACCEL_JIT_X64    = 5  /* W^X basic-block x86-64-v3 JIT + host SIMD decode/PHT */
 } IvoryAccelTier;
 
 static inline bool ivory_accel_uses_asm(uint8_t tier) {
     return tier == (uint8_t)IVORY_ACCEL_AVX2_ASM || tier == (uint8_t)IVORY_ACCEL_AVX512_ASM;
 }
 
+static inline bool ivory_accel_uses_jit(uint8_t tier) {
+    return tier == (uint8_t)IVORY_ACCEL_JIT_X64;
+}
+
 static inline bool ivory_accel_uses_avx512(uint8_t tier) {
-    return tier >= (uint8_t)IVORY_ACCEL_AVX512_C;
+    return tier == (uint8_t)IVORY_ACCEL_AVX512_C || tier == (uint8_t)IVORY_ACCEL_AVX512_ASM;
 }
 
 static inline bool ivory_accel_uses_avx2(uint8_t tier) {
@@ -1102,7 +1108,8 @@ struct IvoryDcache {
     uint32_t         ppn_tags[IVORY_DCACHE_SETS][IVORY_DCACHE_WAYS]; /* 8 KiB 4-way tags */
     uint8_t          plru[IVORY_DCACHE_SETS];                        /* 512 B 3-bit tree-PLRU */
     uint8_t          accel_tier;                                     /* Active IvoryAccelTier */
-    uint8_t          _pad[3];
+    uint8_t          decode_tier;                                    /* Host SIMD decode/PHT tier */
+    uint8_t          _pad[2];
     uint32_t         asm_l0_gen;                                     /* Persistent ASM L0 gen */
     uint32_t         cached_zone_oldspace;                           /* Decoded zone_oldspace */
     uint32_t         cached_ephemeral_oldspace;                      /* Decoded ephemeral_oldspace */
@@ -1111,12 +1118,24 @@ struct IvoryDcache {
     uint64_t         asm_l0_code_map_epoch;                          /* Last code_map_epoch synced to asm_l0 */
     uint64_t         next_zero_epoch;                                /* Fallback epoch for zero-init test mems */
     uintptr_t        core_cookie;                                    /* (uintptr_t)&ivory_dcache_flush */
+    IvoryJitState   *jit;                                            /* Lazy W^X x86-64 JIT state */
     IvoryAsmL0Page   asm_l0[IVORY_ASM_L0_PAGES_COUNT];               /* 8 KiB persistent ASM L0 */
     IvoryIcL0Entry   ic_l0[IVORY_IC_L0_PAGES_COUNT];                 /* 12 KiB persistent I-cache L0 */
     uint8_t          ic_map_plru[IVORY_IC_MAP_SETS];                 /* 512 B 3-bit tree-PLRU for I-TLB */
     IvoryIcMapEntry  ic_map_cache[IVORY_IC_MAP_SETS][IVORY_IC_MAP_WAYS]; /* 32 KiB 4-way Split I-TLB */
     IvoryDecodedPage pages[IVORY_DCACHE_PAGES];                      /* 2048 decoded pages */
 };
+
+static inline uint8_t ivory_dcache_effective_decode_tier(const IvoryDcache *dcache) {
+    if (!dcache) {
+        return (uint8_t)IVORY_ACCEL_PORTABLE64;
+    }
+    uint8_t t = dcache->accel_tier;
+    if (t == (uint8_t)IVORY_ACCEL_JIT_X64) {
+        return dcache->decode_tier;
+    }
+    return t;
+}
 
 static inline uint32_t ivory_dcache_set_idx(uint32_t ppn_tag) {
     uint32_t k = ppn_tag & ~IVORY_DCACHE_TT_FLAG;
@@ -1166,6 +1185,7 @@ IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t pp
 
 /* Phase 2: Runtime CPUID/XGETBV dispatch & AVX-512 C kernels (cpu_zen4_avx512.c) */
 uint8_t           ivory_host_select_tier(void);
+uint8_t           ivory_host_select_decode_tier(void);
 void              ivory_decode_page_avx512(IvoryDecodedPage *dp, uint32_t ppn_tag,
                                            const IvoryWord *raw_page,
                                            uint32_t zone_oldspace,

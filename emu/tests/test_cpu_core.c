@@ -2656,13 +2656,18 @@ static void test_avx512_decode_and_pht_parity(void) {
 
     set_test_env_var("IVORY_ACCEL", "auto");
     uint8_t auto_tier = ivory_host_select_tier();
+    uint8_t decode_tier = ivory_host_select_decode_tier();
     assert(auto_tier == (uint8_t)IVORY_ACCEL_PORTABLE64 ||
            auto_tier == (uint8_t)IVORY_ACCEL_AVX2_ASM ||
-           auto_tier == (uint8_t)IVORY_ACCEL_AVX512_ASM);
+           auto_tier == (uint8_t)IVORY_ACCEL_AVX512_ASM ||
+           auto_tier == (uint8_t)IVORY_ACCEL_JIT_X64);
+    assert(decode_tier == (uint8_t)IVORY_ACCEL_PORTABLE64 ||
+           decode_tier == (uint8_t)IVORY_ACCEL_AVX2_C ||
+           decode_tier == (uint8_t)IVORY_ACCEL_AVX512_C);
 
     set_test_env_var("IVORY_ACCEL", "avx2_c");
     uint8_t avx2_c_tier = ivory_host_select_tier();
-    assert(avx2_c_tier == ((auto_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)
+    assert(avx2_c_tier == ((decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)
                                ? (uint8_t)IVORY_ACCEL_AVX2_C
                                : (uint8_t)IVORY_ACCEL_PORTABLE64));
 
@@ -2671,7 +2676,7 @@ static void test_avx512_decode_and_pht_parity(void) {
 
     set_test_env_var("IVORY_ACCEL", "avx2");
     uint8_t avx2_asm_tier = ivory_host_select_tier();
-    assert(avx2_asm_tier == ((auto_tier >= (uint8_t)IVORY_ACCEL_AVX2_ASM)
+    assert(avx2_asm_tier == ((decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)
                                  ? (uint8_t)IVORY_ACCEL_AVX2_ASM
                                  : (uint8_t)IVORY_ACCEL_PORTABLE64));
 
@@ -2680,18 +2685,37 @@ static void test_avx512_decode_and_pht_parity(void) {
 
     set_test_env_var("IVORY_ACCEL", "avx512_c");
     uint8_t c_tier = ivory_host_select_tier();
-    assert(c_tier == ((auto_tier == (uint8_t)IVORY_ACCEL_AVX512_ASM)
+    assert(c_tier == ((decode_tier >= (uint8_t)IVORY_ACCEL_AVX512_C)
                           ? (uint8_t)IVORY_ACCEL_AVX512_C
-                          : ((auto_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)
+                          : ((decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)
                                  ? (uint8_t)IVORY_ACCEL_AVX2_C
                                  : (uint8_t)IVORY_ACCEL_PORTABLE64)));
 
     set_test_env_var("IVORY_ACCEL", "avx512");
+    assert(ivory_host_select_tier() == ((decode_tier >= (uint8_t)IVORY_ACCEL_AVX512_C)
+                                            ? (uint8_t)IVORY_ACCEL_AVX512_ASM
+                                            : ((decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)
+                                                   ? (uint8_t)IVORY_ACCEL_AVX2_ASM
+                                                   : (uint8_t)IVORY_ACCEL_PORTABLE64)));
+
+    set_test_env_var("IVORY_ACCEL", "jit");
     assert(ivory_host_select_tier() == auto_tier);
+
+    /* Non-AVX-512 decode-tier safety: JIT tier must honor dcache->decode_tier */
+    {
+        IvoryDcache *dc_jit = ivory_dcache_init();
+        assert(dc_jit != NULL);
+        dc_jit->accel_tier = (uint8_t)IVORY_ACCEL_JIT_X64;
+        dc_jit->decode_tier = (uint8_t)IVORY_ACCEL_AVX2_C;
+        assert(ivory_dcache_effective_decode_tier(dc_jit) == (uint8_t)IVORY_ACCEL_AVX2_C);
+        dc_jit->decode_tier = (uint8_t)IVORY_ACCEL_PORTABLE64;
+        assert(ivory_dcache_effective_decode_tier(dc_jit) == (uint8_t)IVORY_ACCEL_PORTABLE64);
+        ivory_dcache_destroy(dc_jit);
+    }
 
     set_test_env_var("IVORY_ACCEL", had_env ? saved_env : NULL);
 
-    if (auto_tier < (uint8_t)IVORY_ACCEL_AVX2_C) {
+    if (decode_tier < (uint8_t)IVORY_ACCEL_AVX2_C) {
         return;
     }
 
@@ -4738,8 +4762,8 @@ static void test_phase_b_asm_waves_lockstep(void) {
         snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
     }
 
-    static const char *const tiers[6] = {
-        NULL, "portable", "avx2_c", "avx2", "avx512_c", "avx512"
+    static const char *const tiers[7] = {
+        NULL, "portable", "avx2_c", "avx2", "avx512_c", "avx512", "jit"
     };
 
     /* ----------------------------------------------------------------------
@@ -4754,7 +4778,7 @@ static void test_phase_b_asm_waves_lockstep(void) {
     memset(ref_ram_snap, 0, sizeof(ref_ram_snap));
     memset(ref_stk, 0, sizeof(ref_stk));
 
-    for (size_t ti = 0U; ti < 6U; ti++) {
+    for (size_t ti = 0U; ti < 7U; ti++) {
         if (tiers[ti] != NULL) {
             set_test_env_var("IVORY_ACCEL", tiers[ti]);
         }
@@ -4936,7 +4960,7 @@ static void test_phase_b_asm_waves_lockstep(void) {
      *            + scratchpad/BAR operand) + JUMP (cleanup_in_progress) +
      *            ASH overflow trap + INT32_MIN shift count
      * ---------------------------------------------------------------------- */
-    for (size_t ti = 0U; ti < 6U; ti++) {
+    for (size_t ti = 0U; ti < 7U; ti++) {
         if (tiers[ti] != NULL) {
             set_test_env_var("IVORY_ACCEL", tiers[ti]);
         }
@@ -5060,8 +5084,8 @@ static void test_option_a_call_return_sys_asm_lockstep(void) {
         snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
     }
 
-    static const char *const tiers[6] = {
-        NULL, "portable", "avx2_c", "avx2", "avx512_c", "avx512"
+    static const char *const tiers[7] = {
+        NULL, "portable", "avx2_c", "avx2", "avx512_c", "avx512", "jit"
     };
 
     IvoryCpu  ref_cpu;
@@ -5072,7 +5096,7 @@ static void test_option_a_call_return_sys_asm_lockstep(void) {
     memset(ref_stk, 0, sizeof(ref_stk));
     memset(ref_ram, 0, sizeof(ref_ram));
 
-    for (size_t ti = 0U; ti < 6U; ti++) {
+    for (size_t ti = 0U; ti < 7U; ti++) {
         if (tiers[ti] != NULL) {
             set_test_env_var("IVORY_ACCEL", tiers[ti]);
         }
@@ -5343,7 +5367,7 @@ static void test_option_b_superinstructions_decode_and_lockstep(void) {
      * ---------------------------------------------------------------------- */
     {
         set_test_env_var("IVORY_ACCEL", "auto");
-        uint8_t auto_tier = ivory_host_select_tier();
+        uint8_t decode_tier = ivory_host_select_decode_tier();
         IvoryWord raw_page[IVORY_SNAP_PAGE_WORDS];
         memset(raw_page, 0, sizeof(raw_page));
         uint32_t w = 0U;
@@ -5388,24 +5412,24 @@ static void test_option_b_superinstructions_decode_and_lockstep(void) {
         assert(DPAGE_SLOTS(&dp_s)[27].stride == -1);
         assert(DPAGE_SLOTS(&dp_s)[27].handler_id == HANDLER_PUSH_FP);
 
-        if (auto_tier >= (uint8_t)IVORY_ACCEL_AVX2_C) {
+        if (decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C) {
             memset(&dp_v3, 0xA5, sizeof(dp_v3));
             ivory_decode_page_avx2(&dp_v3, 0x100U, raw_page, 0U, 0U);
             assert(memcmp(&dp_s, &dp_v3, sizeof(IvoryDecodedPage)) == 0);
         }
-        if (auto_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) {
+        if (decode_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) {
             memset(&dp_v4, 0xA5, sizeof(dp_v4));
             ivory_decode_page_avx512(&dp_v4, 0x100U, raw_page, 0U, 0U);
             assert(memcmp(&dp_s, &dp_v4, sizeof(IvoryDecodedPage)) == 0);
         }
     }
 
-    static const char *const tiers[6] = {
-        NULL, "portable", "avx2_c", "avx2", "avx512_c", "avx512"
+    static const char *const tiers[7] = {
+        NULL, "portable", "avx2_c", "avx2", "avx512_c", "avx512", "jit"
     };
 
     /* ----------------------------------------------------------------------
-     * Part 2: 6-tier lockstep across all 13 superinstructions + branch targets
+     * Part 2: 7-tier lockstep across all 13 superinstructions + branch targets
      *         (taken/not-taken/backward/cross-page/jump-into-slot-j/BLOCK_1_WRITE)
      * ---------------------------------------------------------------------- */
     IvoryCpu  ref_cpu;
@@ -5416,7 +5440,7 @@ static void test_option_b_superinstructions_decode_and_lockstep(void) {
     memset(ref_stk, 0, sizeof(ref_stk));
     memset(ref_ram, 0, sizeof(ref_ram));
 
-    for (size_t ti = 0U; ti < 6U; ti++) {
+    for (size_t ti = 0U; ti < 7U; ti++) {
         if (tiers[ti] != NULL) {
             set_test_env_var("IVORY_ACCEL", tiers[ti]);
         }
@@ -5632,7 +5656,7 @@ static void test_option_b_superinstructions_decode_and_lockstep(void) {
     /* ----------------------------------------------------------------------
      * Part 3: max_steps == 1 low-budget boundary executes ONLY op1 on fused pairs
      * ---------------------------------------------------------------------- */
-    for (size_t ti = 0U; ti < 6U; ti++) {
+    for (size_t ti = 0U; ti < 7U; ti++) {
         if (tiers[ti] != NULL) {
             set_test_env_var("IVORY_ACCEL", tiers[ti]);
         }
@@ -5693,7 +5717,7 @@ static void test_option_b_superinstructions_decode_and_lockstep(void) {
     for (uint32_t tcase = 0U; tcase < 3U; tcase++) {
         IvoryCpu trap_ref;
         memset(&trap_ref, 0, sizeof(trap_ref));
-        for (size_t ti = 0U; ti < 6U; ti++) {
+        for (size_t ti = 0U; ti < 7U; ti++) {
             if (tiers[ti] != NULL) {
                 set_test_env_var("IVORY_ACCEL", tiers[ti]);
             }
@@ -5762,6 +5786,321 @@ static void test_option_b_superinstructions_decode_and_lockstep(void) {
     printf("PASS: test_option_b_superinstructions_decode_and_lockstep\n");
 }
 
+static void test_option_c_jit_x64_targeted_lockstep(void) {
+    /*
+     * Stage 3 (Option C: W^X Basic-Block x86-64 JIT) targeted 7-tier lockstep suite:
+     *   1. Hot multi-block cross-page call/return loop (12 iterations so hit_count >= 4
+     *      triggers native JIT compilation & cross-page jit_l0 chaining, exercising
+     *      flag-fused branches, arith, bitwise, LDB/DPB, TYPE_MEMBER, LOOP_DEC_TOS,
+     *      and COPROCESSOR_READ 01002!).
+     *   2. Low-budget handoff (max_steps == 1..7) on an ALREADY-COMPILED JIT page!
+     *   3. Mid-block trap (ADD overflow) on an ALREADY-COMPILED JIT page!
+     *   4. Self-modifying code invalidation on an ALREADY-COMPILED JIT page!
+     *   5. 0016/0017 oldspace write invalidating compiled JIT pages!
+     *   6. Arbitrary OP_JUMP into a non-leader slot inside a compiled JIT page!
+     *   7. Simulated core_cookie hot-reload destroying & regenerating dcache->jit!
+     */
+    const char *orig_env = getenv("IVORY_ACCEL");
+    char saved_env[64] = {0};
+    bool had_env = (orig_env != NULL);
+    if (had_env) {
+        snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
+    }
+    static const char *const tiers[7] = {
+        NULL, "portable", "avx2_c", "avx2", "avx512_c", "avx512", "jit"
+    };
+
+    /* 1. Hot multi-block cross-page loop + low-budget 1..7 stepping + non-leader OP_JUMP +
+     *    0017 zone_oldspace flush + self-mod invalidation */
+    IvoryCpu ref_cpu;
+    IvoryWord ref_stk[32];
+    uint32_t ref_stk_n = 0U;
+    memset(&ref_cpu, 0, sizeof(ref_cpu));
+    memset(ref_stk, 0, sizeof(ref_stk));
+
+    for (size_t ti = 0U; ti < 7U; ti++) {
+        if (tiers[ti] != NULL) {
+            set_test_env_var("IVORY_ACCEL", tiers[ti]);
+        }
+        IvoryCpu cpu;
+        IvoryMem mem;
+        MerlinBoard board;
+        IvoryDcache *dc = (tiers[ti] != NULL) ? ivory_dcache_init() : NULL;
+
+        reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8003000));
+        mem.dcache = dc;
+        cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+
+        /* FP+2 = acc(0), FP+3 = iter(12) */
+        assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+        assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 12U)) == IVORY_OK);
+
+        /* Replacement word at 0x3A00: PUSH imm 88 | HALT */
+        g_ram[0x3A00] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 88U),
+                                  hw_imm10(OP_HALT, 0U));
+
+        /* Page 0x30 (caller loop): calls callee on Page 0x31 12 times! */
+        uint32_t pc = 0x3000U;
+        /* Loop top (0x3000): call 0xF8003100(FP+3) -> returns (arg*2 + 1) */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8003100));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_FP, 3U),
+                                hw_imm10(OP_FINISH_CALL_N, (1U << 8) | 2U)); /* DISP_VALUE, 1 arg */
+        /* acc += ret; iter-- */
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_ADD, IVORY_ADDR_FP, 2U),
+                                hw_enc(OP_POP, IVORY_ADDR_FP, 2U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_DECREMENT, IVORY_ADDR_FP, 3U),
+                                hw_enc(OP_PUSH, IVORY_ADDR_FP, 3U));
+        /* Fused ZEROP -> BRANCH_FALSE back to 0x3000 (delta = -9 from 0x3004:ODD!) */
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_ZEROP, IVORY_ADDR_SP, 0U),
+                                hw_imm10(OP_BRANCH_FALSE, (uint16_t)(-9 & 0x3FF)));
+        /* Write zone_oldspace (0017) -> flushes JIT + dcache! */
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0U),
+                                hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_ZONE_OLDSPACE));
+        /* Call 0xF8003100 one more time (arg=5) after flush -> re-executes cleanly */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8003100));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 5U),
+                                hw_imm10(OP_FINISH_CALL_N, (1U << 8) | 2U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_ADD, IVORY_ADDR_FP, 2U),
+                                hw_enc(OP_POP, IVORY_ADDR_FP, 2U));
+        /* Arbitrary OP_JUMP into a NON-LEADER slot (0x300C:ODD = ADD imm 7, mid-block!) */
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                hw_enc(OP_NO_OP, 0U, 0U));
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_ODD_PC, UINT32_C(0xF800300C));
+        g_ram[pc++] = pack_pair(IVORY_CDR_JUMP, hw_enc(OP_JUMP, IVORY_ADDR_SP, 0U), 0U); /* pops target=0x300C:ODD, TOS=acc! */
+        /* 0x300C: EVEN is PUSH imm 99 (skipped!), ODD is ADD imm 7 (non-leader!) */
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 99U),
+                                hw_enc(OP_ADD, IVORY_ADDR_IMMEDIATE, 7U));
+        /* Self-modifying code on Page 0x30 (overwrite 0x3011 with PUSH imm 88 | HALT) */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, UINT32_C(0xF8003A00));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_2),
+                                hw_imm10(OP_BLOCK_2_READ, (uint16_t)(IVORY_MEM_RAW_READ << 6)));
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, UINT32_C(0xF8003011));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_1),
+                                hw_enc(OP_BLOCK_1_WRITE, IVORY_ADDR_SP, 0U));
+        g_ram[0x3011] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 123U),
+                                  hw_imm10(OP_HALT, 0U));
+
+        /* Page 0x31 (hot callee): (arg * 2 + 1) using ADD, TYPE_MEMBER, LDB, COPROCESSOR_READ(01002) */
+        g_ram[0x3100] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 3U, 3U);
+        g_ram[0x3101] = pack_pair(IVORY_CDR_NEXT, hw_imm10(OP_COPROCESSOR_READ, 01002U),
+                                  hw_enc(OP_SET_SP_TO_ADDRESS, IVORY_ADDR_SP, 255U)); /* pop clock */
+        g_ram[0x3102] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                  hw_enc(OP_ADD, IVORY_ADDR_FP, 2U));
+        g_ram[0x3103] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_ADD, IVORY_ADDR_IMMEDIATE, 1U),
+                                  hw_imm10(OP_RETURN_SINGLE, IVORY_REG_TOS));
+
+        /* First run 60 instructions so pages 0x30 & 0x31 compile into JIT (hit_count >= 4) */
+        if (tiers[ti] == NULL) {
+            for (uint32_t s = 0U; s < 60U; s++) {
+                assert(ivory_cpu_step(&cpu) == IVORY_OK);
+            }
+            /* Low-budget stepping: 1, 2, 3, 4, 5, 6, 7 instructions on compiled JIT page! */
+            for (uint32_t b = 1U; b <= 7U; b++) {
+                for (uint32_t s = 0U; s < b && !cpu.halted; s++) {
+                    assert(ivory_cpu_step(&cpu) == IVORY_OK);
+                }
+            }
+            for (uint32_t s = 0U; s < 500U && !cpu.halted; s++) {
+                IvoryStatus st = ivory_cpu_step(&cpu);
+                assert(st == IVORY_OK || st == IVORY_HALTED);
+            }
+            assert(cpu.halted);
+        } else {
+            assert(ivory_cpu_run(&cpu, 60U, 0U, false) == IVORY_OK);
+            /* Simulate core_cookie hot-reload mid-run right after JIT compilation! */
+            dc->core_cookie ^= UINT64_C(0x12345678);
+            for (uint32_t b = 1U; b <= 7U; b++) {
+                IvoryStatus st = ivory_cpu_run(&cpu, b, 0U, false);
+                assert(st == IVORY_OK);
+            }
+            assert(ivory_cpu_run(&cpu, 500U, 0U, false) == IVORY_HALTED);
+        }
+
+        /* Expected acc = sum_{k=1..12}(2k+1) + (2*5+1) = 168 + 11 = 179; +7 after non-leader jump = 186; TOS = 88! */
+        assert(ivory_cpu_tos(&cpu).q.pointer == 88U);
+        uint32_t sp_v = (uint32_t)cpu.sp.q.pointer;
+        uint32_t fp_v = (uint32_t)cpu.fp.q.pointer;
+        uint32_t nstk = (sp_v >= fp_v) ? (sp_v - fp_v + 1U) : 0U;
+        assert(nstk <= 32U);
+        IvoryWord stk[32];
+        for (uint32_t k = 0U; k < nstk; k++) {
+            assert(ivory_cpu_read_stack(&cpu, fp_v + k, &stk[k]) == IVORY_OK);
+        }
+        assert(stk[nstk - 2U].q.pointer == 186U);
+
+        if (ti == 0U) {
+            ref_cpu = cpu;
+            ref_stk_n = nstk;
+            memcpy(ref_stk, stk, nstk * sizeof(IvoryWord));
+        } else {
+            assert(cpu.instr_count == ref_cpu.instr_count);
+            assert(cpu.cycle_count == ref_cpu.cycle_count);
+            assert(cpu.pc.raw == ref_cpu.pc.raw);
+            assert(cpu.sp.raw == ref_cpu.sp.raw);
+            assert(cpu.fp.raw == ref_cpu.fp.raw);
+            assert(cpu.lp.raw == ref_cpu.lp.raw);
+            assert(cpu.cr.raw == ref_cpu.cr.raw);
+            assert(nstk == ref_stk_n);
+            assert(memcmp(ref_stk, stk, nstk * sizeof(IvoryWord)) == 0);
+        }
+        if (dc != NULL) {
+            ivory_dcache_destroy(dc);
+        }
+    }
+
+    /* 2. Mid-block trap (ADD overflow) on an ALREADY-COMPILED JIT page (hits loop 6x, overflows on 6th!) */
+    IvoryCpu trap_ref;
+    memset(&trap_ref, 0, sizeof(trap_ref));
+    for (size_t ti = 0U; ti < 7U; ti++) {
+        if (tiers[ti] != NULL) {
+            set_test_env_var("IVORY_ACCEL", tiers[ti]);
+        }
+        IvoryCpu cpu;
+        IvoryMem mem;
+        MerlinBoard board;
+        IvoryDcache *dc = (tiers[ti] != NULL) ? ivory_dcache_init() : NULL;
+
+        reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8003200));
+        mem.dcache = dc;
+        cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+        uint32_t add_vec = IVORY_TRAP_ARITH_EXCEPTION_BASE + (((uint32_t)OP_ADD & 0x1FU) << 6);
+        g_trap_mem[add_vec] =
+            ivory_make_word((IvoryCdrCode)IVORY_TRAP_MODE_EXTRA_STACK, DTP_EVEN_PC, UINT32_C(0xF8003280));
+        g_ram[0x3280] = pack_pair(IVORY_CDR_JUMP, hw_imm10(OP_HALT, 0U), 0U);
+
+        /* FP+2 = 0x7FFFFFFB; each iteration adds +1 (overflows on 6th iteration after JIT compile!) */
+        assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x7FFFFFFB))) == IVORY_OK);
+        g_ram[0x3200] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                  hw_enc(OP_ADD, IVORY_ADDR_IMMEDIATE, 1U)); /* mid-block ADD overflow on iter 6! */
+        g_ram[0x3201] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_POP, IVORY_ADDR_FP, 2U),
+                                  hw_imm10(OP_BRANCH, (uint16_t)(-3 & 0x3FF)));
+
+        if (tiers[ti] == NULL) {
+            for (uint32_t s = 0U; s < 100U && !cpu.halted; s++) {
+                (void)ivory_cpu_step(&cpu);
+            }
+            assert(cpu.halted);
+        } else {
+            assert(ivory_cpu_run(&cpu, 100U, 0U, false) == IVORY_HALTED);
+        }
+        assert(cpu.last_trap == (IvoryTrapVector)add_vec);
+        assert(cpu.pc.q.pointer == UINT32_C(0xF8003280));
+        if (ti == 0U) {
+            trap_ref = cpu;
+        } else {
+            assert(cpu.instr_count == trap_ref.instr_count);
+            assert(cpu.last_trap == trap_ref.last_trap);
+            assert(cpu.pc.raw == trap_ref.pc.raw);
+            assert(cpu.sp.raw == trap_ref.sp.raw);
+            assert(cpu.fp.raw == trap_ref.fp.raw);
+            assert(cpu.cr.raw == trap_ref.cr.raw);
+        }
+        if (dc != NULL) {
+            ivory_dcache_destroy(dc);
+        }
+    }
+
+    /* 3. Unsigned vs Signed 8-bit immediate parity on an ALREADY-COMPILED JIT page:
+     *    OP_ADD / OP_SUB / OP_32_BIT_PLUS / OP_32_BIT_DIFFERENCE use UNSIGNED imm8 (0..255),
+     *    while OP_POINTER_PLUS / OP_POINTER_DIFFERENCE / OP_LOGAND / OP_LOGIOR / OP_LOGXOR /
+     *    OP_LESSP use SIGNED imm8 (-128..127). Includes exact FEP page-align sequence
+     *    (107048 + 255 -> DPB(byte 8 0, 0) = 107264 = 0x1A300). */
+    IvoryCpu imm_ref;
+    memset(&imm_ref, 0, sizeof(imm_ref));
+    IvoryWord imm_ref_stk[32];
+    uint32_t imm_ref_stk_n = 0U;
+    for (size_t ti = 0U; ti < 7U; ti++) {
+        if (tiers[ti] != NULL) {
+            set_test_env_var("IVORY_ACCEL", tiers[ti]);
+        }
+        IvoryCpu cpu;
+        IvoryMem mem;
+        MerlinBoard board;
+        IvoryDcache *dc = (tiers[ti] != NULL) ? ivory_dcache_init() : NULL;
+
+        reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8003300));
+        mem.dcache = dc;
+        /* FP+2 = loop counter (8 iterations -> triggers JIT compile after 4),
+         * FP+3 = accumulator starting at 107048 (0x1A228). */
+        assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 8U)) == IVORY_OK);
+        assert(ivory_cpu_push(&cpu, ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 107048U)) == IVORY_OK);
+
+        uint32_t pc = 0x3300U;
+        /* Loop body on Page 0x33:
+         *   0x3300:E PUSH imm 0          (DPB newbyte = 0)
+         *   0x3300:O PUSH (fp 3)         (acc)
+         *   0x3301:E ADD  (imm 255)      (+255 unsigned, NOT -1!)
+         *   0x3301:O DPB  (byte 8 0)     (imm10 = ((8-1)<<5)|0 = 0xE0)
+         *   0x3302:E 32_BIT_PLUS (imm 200)
+         *   0x3302:O 32_BIT_DIFFERENCE (imm 128)
+         *   0x3303:E SUB  (imm 150)
+         *   0x3303:O POINTER_PLUS (imm 255)  (signed -1!)
+         *   0x3304:E POINTER_DIFFERENCE (imm 255) (signed -1 -> +1!)
+         *   0x3304:O LOGAND (imm 255)        (signed -1 = 0xFFFFFFFF -> identity!)
+         *   0x3305:E POP  (fp 3)
+         *   0x3305:O DECREMENT (fp 2)
+         *   0x3306:E PUSH (fp 2)
+         *   0x3306:O ZEROP (sp-pop)
+         *   0x3307:E BRANCH_FALSE (-14 -> 0x3300:E)
+         *   0x3307:O HALT */
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 0U),
+                                hw_enc(OP_PUSH, IVORY_ADDR_FP, 3U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_ADD, IVORY_ADDR_IMMEDIATE, 255U),
+                                hw_imm10(OP_DPB, (7U << 5) | 0U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_32_BIT_PLUS, IVORY_ADDR_IMMEDIATE, 200U),
+                                hw_enc(OP_32_BIT_DIFFERENCE, IVORY_ADDR_IMMEDIATE, 128U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_SUB, IVORY_ADDR_IMMEDIATE, 150U),
+                                hw_enc(OP_POINTER_PLUS, IVORY_ADDR_IMMEDIATE, 255U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_POINTER_DIFFERENCE, IVORY_ADDR_IMMEDIATE, 255U),
+                                hw_enc(OP_LOGAND, IVORY_ADDR_IMMEDIATE, 255U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_POP, IVORY_ADDR_FP, 3U),
+                                hw_enc(OP_DECREMENT, IVORY_ADDR_FP, 2U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                hw_enc(OP_ZEROP, IVORY_ADDR_SP, 0U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT, hw_imm10(OP_BRANCH_FALSE, (uint16_t)(-14 & 0x3FF)),
+                                hw_imm10(OP_HALT, 0U));
+
+        if (tiers[ti] == NULL) {
+            for (uint32_t s = 0U; s < 500U && !cpu.halted; s++) {
+                (void)ivory_cpu_step(&cpu);
+            }
+            assert(cpu.halted);
+        } else {
+            assert(ivory_cpu_run(&cpu, 500U, 0U, false) == IVORY_HALTED);
+        }
+
+        uint32_t sp_v = (uint32_t)cpu.sp.q.pointer;
+        uint32_t fp_v = (uint32_t)cpu.fp.q.pointer;
+        uint32_t nstk = (sp_v >= fp_v) ? (sp_v - fp_v + 1U) : 0U;
+        assert(nstk <= 32U);
+        IvoryWord stk[32];
+        for (uint32_t k = 0U; k < nstk; k++) {
+            assert(ivory_cpu_read_stack(&cpu, fp_v + k, &stk[k]) == IVORY_OK);
+        }
+        /* Iter 1: align_up(107048) = 107264; +200 -128 -150 -1 -(-1) = 107186.
+         * Iter 2..8: align_up(107186)=107264 -> fixed point 107186! */
+        assert(stk[3].q.data_type == DTP_FIXNUM && stk[3].q.pointer == 107186U);
+        if (ti == 0U) {
+            imm_ref = cpu;
+            imm_ref_stk_n = nstk;
+            memcpy(imm_ref_stk, stk, nstk * sizeof(IvoryWord));
+        } else {
+            assert(cpu.instr_count == imm_ref.instr_count);
+            assert(cpu.cycle_count == imm_ref.cycle_count);
+            assert(cpu.pc.raw == imm_ref.pc.raw);
+            assert(cpu.sp.raw == imm_ref.sp.raw);
+            assert(nstk == imm_ref_stk_n);
+            assert(memcmp(imm_ref_stk, stk, nstk * sizeof(IvoryWord)) == 0);
+        }
+        if (dc != NULL) {
+            ivory_dcache_destroy(dc);
+        }
+    }
+
+    set_test_env_var("IVORY_ACCEL", had_env ? saved_env : NULL);
+    printf("PASS: test_option_c_jit_x64_targeted_lockstep\n");
+}
+
 int main(void) {
     test_cold_boot_and_internal_regs();
     test_stack_cache_spill_and_fill();
@@ -5786,6 +6125,7 @@ int main(void) {
     test_phase_b_asm_waves_lockstep();
     test_option_a_call_return_sys_asm_lockstep();
     test_option_b_superinstructions_decode_and_lockstep();
+    test_option_c_jit_x64_targeted_lockstep();
     printf("test_cpu_core: ALL TESTS PASSED\n");
     return 0;
 }

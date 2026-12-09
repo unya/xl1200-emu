@@ -1286,8 +1286,9 @@ static uint64_t test_xorshift64(uint64_t *state) {
 
 static void test_avx512_pht_hash_and_bucket_probe_parity(void) {
     uint8_t host_tier = ivory_host_select_tier();
+    uint8_t host_decode_tier = ivory_host_select_decode_tier();
 
-    if (host_tier >= (uint8_t)IVORY_ACCEL_AVX2_C) {
+    if (host_decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C) {
         /* Targeted & randomized 10,000-bucket ivory_pht_probe_bucket_avx2 parity */
         const uint32_t target_vpn = 0x00123456U;
         IvoryWord bucket[8];
@@ -1345,7 +1346,7 @@ static void test_avx512_pht_hash_and_bucket_probe_parity(void) {
         }
     }
 
-    if (host_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) {
+    if (host_decode_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) {
         /* 1. 1M-VMA randomized + 32 basis bit parity: ivory_pht_hash vs ivory_pht_hash_avx512 */
         assert(ivory_pht_hash_avx512(0U) == ivory_pht_hash(0U));
     for (uint32_t b = 0U; b < 32U; b++) {
@@ -1464,7 +1465,7 @@ static void test_avx512_pht_hash_and_bucket_probe_parity(void) {
     /* 3. End-to-end mem.c PHT lookup & write-sync parity: PORTABLE64 vs AVX2_C vs host_tier */
     const uint8_t tiers[3] = {
         IVORY_ACCEL_PORTABLE64,
-        (host_tier >= (uint8_t)IVORY_ACCEL_AVX2_C) ? (uint8_t)IVORY_ACCEL_AVX2_C : (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (host_decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C) ? (uint8_t)IVORY_ACCEL_AVX2_C : (uint8_t)IVORY_ACCEL_PORTABLE64,
         host_tier
     };
     IvoryWord results[3][2];
