@@ -171,7 +171,7 @@ build_windows() {
     cp -r "${REPO_ROOT}/emu/build-win/dist/"* "${tmp_stage}/ivory-xl1200-windows-x86_64/"
     local pkg_ver
     pkg_ver="$(sed -n 's/^[[:space:]]*version = "\([^"]*\)";.*/\1/p' "${REPO_ROOT}/flake.nix" | head -n 1 || true)"
-    : "${pkg_ver:=0.9.0}"
+    : "${pkg_ver:=0.10.0}"
     sh "${REPO_ROOT}/scripts/stage-release-extras.sh" \
         --stage "${tmp_stage}/ivory-xl1200-windows-x86_64" \
         --prom-dir "${REPO_ROOT}/prom/build" \

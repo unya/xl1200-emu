@@ -185,7 +185,7 @@ ivory/
 ├── scripts/                       # build.sh, stage-release-extras.sh, bundle-macos-dylibs.sh, xl1200-ctl.{sh,py}, run-genera-autoinstall.sh, build-complete-genera-image.sh, build-xl1200-patch-tape.sh, xl1200-net-bridge.sh, xl1200-disk.sh, test-framethrower-color-demos.py, fetch-assets.sh, check-human-prose.sh
 ├── .github/workflows/             # pages.yml (Hugo site), macos-ci.yml (macOS arm64 + x86_64 CI), release.yml (tag Release CI)
 ├── Makefile                       # Top-level entry point for all builds, tests, and Hugo dev server (`make help`)
-└── flake.nix                      # Nix packages v0.9.0 (.#default, .#boot-prom, .#windows, .#linux-bundle, .#site; nixos-26.11 / mingw-msvcrt-x86_64) & devShells
+└── flake.nix                      # Nix packages v0.10.0 (.#default, .#boot-prom, .#windows, .#linux-bundle, .#site; nixos-26.11 / mingw-msvcrt-x86_64) & devShells
 ```
 
 ---
@@ -222,7 +222,7 @@ nix develop --command make -C emu ISA_MODE=portable clean all test
 make -C prom clean prom overlay check-diag inspect
 make -C tools/ivasm test-all
 
-# Nix packaged builds (0.9.0 on nixpkgs/nixos-26.11; Windows via pkgsCross.mingw-msvcrt-x86_64)
+# Nix packaged builds (0.10.0 on nixpkgs/nixos-26.11; Windows via pkgsCross.mingw-msvcrt-x86_64)
 nix build .#default
 nix build .#boot-prom
 nix build .#windows
@@ -291,7 +291,7 @@ Additional local-only media (when present): `genera-original/worlds/genera_8_3.i
 - [x] SDL3 + `microui` GUI workbench (powered-off startup, 28px menu bar, 6 floating windows incl. 4-tab symbolic `Debug & Snapshots` & `Video Recording`, single-button symbolic `Bug Dump` `.zip` with `color-screen.ppm`, automatic SDL3 Wayland→X11/software fallback with `SDL_GetError()` diagnostics, native file dialogs, passive 28px LED bezel, multi-head color & `--color-primary` CCU mode, 9 keymap profiles).
 - [x] `s7` Scheme configuration, custom actions, `call/cc` automation, unattended Genera 8.3 auto-installers (`scripts/genera-autoinstall.scm`, `scripts/run-genera-autoinstall.sh`, and 1.2G complete patched + all-layered-products builder `scripts/build-complete-genera-image.sh` verified across 34 systems), `scripts/build-xl1200-patch-tape.sh` (`XL1200-EMU` 10 files / 124 exports + `XL1200-PATCHES`), sparse `.snap` v2 files, COW time-travel checkpoints, portable `AF_UNIX`/Named Pipe + dual-stack TCP `debug_ctl` IPC (`xl1200-ctl.sh` / `xl1200-ctl.py`), symbolic disassembler/walker/profiler (`ivory_disasm.c`, `ivory_sym_walk.c`), and `ivory-fep-convert` (FEPFS create/extract/inject with `--text`, `--create-dist-tape`, `--wrap-simh-tap`, and pure-C11 MacIvory raw/APM/HFS multi-volume converter).
 - [x] Portable ANSI Common Lisp multi-arch assembler/disassembler (`tools/ivasm/`, SBCL/ECL/CLISP, `28/28` SBCL unit tests, `34/34` CLI tests, `304/304` C↔CL golden checks, `.IBIN` FASL codec & `unbin` CLI, 100%-coverage 56-bit FrameThrower Weitek `XL-8136`/`XL-8137` + Bank 1 ASQ microcode disassembler `ivasm disasm-asq`) and clean-room open-source XL1200 Boot PROM v1.1 (`prom/`, `1,985` words / `9,975 B`, 1bpp framebuffer console, 3s interruptible SCSI `0..6` boot menu, FEPFS disk + ISO-9660 CD-ROM boot, `labl-color-startup-dpn` propagation to `VMA-BOOT-COLOR-STARTUP-DPN` `0xF8000F37` for direct FrameThrower CCU boot, split `115988`/`115989` EPROMs) + live IFEP 328 `.flod` overlay SDK (`custom-diag.flod`, `509 B` / `76` words).
-- [x] Native Linux, Windows MinGW-w64 (`nixos-26.11` / `mingw-msvcrt-x86_64`, `0.9.0`) + MSYS2, and macOS Apple Silicon (`arm64`) + Intel (`x86_64`) CI (`.github/workflows/macos-ci.yml`) & tag-triggered multi-platform Release CI (`.github/workflows/release.yml`, `scripts/stage-release-extras.sh`, `scripts/bundle-macos-dylibs.sh`) producing unpack-and-run bundles; `22/22` unit suites (including clean-room diagnostic PROM `prom/diag/` + parallel `4/4`-pair `test_diff_lockstep`) + `5/5` `e2e_suite.scm`, plus 7-volume Hardware Reference & 20 verified component datasheets.
+- [x] Native Linux, Windows MinGW-w64 (`nixos-26.11` / `mingw-msvcrt-x86_64`, `0.10.0`) + MSYS2, and macOS Apple Silicon (`arm64`) + Intel (`x86_64`) CI (`.github/workflows/macos-ci.yml`) & tag-triggered multi-platform Release CI (`.github/workflows/release.yml`, `scripts/stage-release-extras.sh`, `scripts/bundle-macos-dylibs.sh`) producing unpack-and-run bundles; `22/22` unit suites (including clean-room diagnostic PROM `prom/diag/` + parallel `4/4`-pair `test_diff_lockstep`) + `5/5` `e2e_suite.scm`, plus 7-volume Hardware Reference & 20 verified component datasheets.
 
 ---
 

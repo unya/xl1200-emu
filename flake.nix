@@ -143,7 +143,7 @@
         packages = {
           default = pkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200";
-            version = "0.9.0";
+            version = "0.10.0";
             src = emuSrc;
 
             nativeBuildInputs = [ pkgs.pkg-config ];
@@ -170,7 +170,7 @@
 
           boot-prom = pkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-boot-prom";
-            version = "0.9.0";
+            version = "0.10.0";
             src = promSrc;
 
             nativeBuildInputs = [ pkgs.sbcl ];
@@ -192,7 +192,7 @@
 
           windows = mingwPkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-windows";
-            version = "0.9.0";
+            version = "0.10.0";
             src = emuSrc;
             dontPatchShebangs = true;
 
@@ -225,7 +225,7 @@
                 --prom-dir "${self.packages.${system}.boot-prom}" \
                 --platform windows \
                 --arch x86_64 \
-                --version "0.9.0" \
+                --version "0.10.0" \
                 --repo-root "${releaseExtrasSrc}"
               runHook postInstall
             '';
@@ -233,7 +233,7 @@
 
           linux-bundle = pkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-linux-bundle";
-            version = "0.9.0";
+            version = "0.10.0";
             dontUnpack = true;
             dontStrip = true;
             dontPatchELF = true;
@@ -322,7 +322,7 @@
                 --prom-dir "${self.packages.${system}.boot-prom}" \
                 --platform linux \
                 --arch "${linuxArch}" \
-                --version "0.9.0" \
+                --version "0.10.0" \
                 --repo-root "${releaseExtrasSrc}"
 
               runHook postBuild
@@ -343,7 +343,7 @@
 
           site = pkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-site";
-            version = "0.9.0";
+            version = "0.10.0";
             src = siteSrc;
 
             nativeBuildInputs = [ pkgs.hugo ];

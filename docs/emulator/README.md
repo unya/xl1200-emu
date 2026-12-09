@@ -204,7 +204,7 @@ nix develop .#mingw --command make -C emu test-e2e-win TARGET_OS=windows
 
 `dist-win` assembles `emu/build-win/dist/` containing `ivory-xl1200.exe`, `libivory_core.dll`, `ivory-fep-convert.exe`, `xl1200.scm.example`, and transitive runtime DLLs resolved via `x86_64-w64-mingw32-objdump` (`SDL3.dll`, `libslirp*.dll`, `libglib-2.0*.dll`, `libwinpthread-1.dll`, `libgcc_s_seh-1.dll`, etc.).
 
-### Nix Packages (`flake.nix`, v0.9 / `0.9.0`) & GitHub Actions CI
+### Nix Packages (`flake.nix`, v0.10 / `0.10.0`) & GitHub Actions CI
 `flake.nix` scopes `emuSrc` to `./emu` so documentation edits do not needlessly invalidate C builds (use `./scripts/build.sh linux|windows|linux-bundle|site` locally when working with uncommitted changes):
 - `nix build .#default` — builds native Linux `ivory-xl1200`, `libivory_core.so`, and `ivory-fep-convert`.
 - `nix build .#boot-prom` — assembles the clean-room Boot PROM v1.1 (`custom-rom.dump`, split `115988`/`115989`, `custom-diag.flod`).

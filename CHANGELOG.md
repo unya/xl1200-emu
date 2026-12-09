@@ -2,9 +2,9 @@
 
 All notable changes to the Symbolics XL1200 / Ivory hardware emulator are documented in this file.
 
-## [Unreleased]
+## [v0.10] — 2026-12-09
 
-### CPU Acceleration, Strict-W^X x86-64 JIT & AVX-512 Retirement (2026-12-09)
+### CPU Acceleration, Strict-W^X x86-64 JIT & AVX-512 Retirement
 - **Waves 1–3 Core Unblocks, Fast Cons/Peripheral Paths & x86-64-v3 AVX2 Tier (`018afe7c`)**:
   - Enabled `IvoryDcache` caching on `PHT1.transport_trap == 1` code pages (`IVORY_DCACHE_TT_FLAG`, `HANDLER_TRAP_FETCH_TRANSPORT = 271`, trap-free resident `mc_miss` PHT reloads), gated non-MMIO `SYS`/`LISP` timer & `l0_gen` syncs via `dcache->inval_epoch` and `ivory_mem_is_ram_pma()`, isolated code-mapping epochs via `IvoryMem::code_map_epoch` (1 `_reserved` slot, frozen `sizeof(IvoryMem) == 32768U` preserved), scaled `IvoryDcache` from `256` to `2,048` pages (`512 × 4` tree-PLRU with persistent 512-entry `ic_l0`/`asm_l0`), added single-translation `ivory_mem_cycle_write()` and single-read cons traversal in `isa_lisp.c`, added VMEbus slot masks and cached IRQ/PIT/serial fast paths (`merlin.c`, `vme_bus.c`, `console_hw.c`), and added the isolated x86-64-v3 AVX2 leaf TU (`emu/src/cpu_v3_avx2.c`) sharing pure-GPR+BMI1/BMI2 `cpu_zen4_loop.S` with Wave 2.1/2.3/3.2 addressing-mode specialization (`272..282`).
   - Genera 8.3 Boot + 4 Systems (`~3.96B` insns) sped up from `19.80 MIPS` (`200.34 s`) to `83.72 MIPS` (`47.33 s`, `4.23×`); Full GC sped up from `21.25 MIPS` (`27.48 s`) to `72.76 MIPS` (`7.78 s`, `3.42×`).
@@ -26,6 +26,7 @@ All notable changes to the Symbolics XL1200 / Ivory hardware emulator are docume
 
 ### Chaosnet Documentation & Windows Test Portability (2026-12-07)
 - **Genera Chaosnet Protocols & Site Bootstrap Reference (`docs/chaosnet-protocols-and-site-bootstrap.md`, `24feb40a`, `62323014`)**: Documented reverse-engineered Genera 8.3 Chaosnet L2 (`0x0804`), Chaos ARP (`0x0806` `ptype=0x0804`), 16-byte NCP headers/opcodes, RUT cost inequalities, and site-bootstrap wire protocols (`WHO-AM-I`, `TIME`, `NAMESPACE-TIMESTAMP`, `NAMESPACE`, `STATUS`, `QFILE`/`NFILE`).
+- **Nix Packaging & Release `v0.10` (`0.10.0`)**: Bumped all five Nix packages (`default`, `boot-prom`, `windows`, `linux-bundle`, `site`) to `0.10.0` (`nixpkgs/nixos-26.11`), verified `22/22` unit tests + `4/4` `test_diff_lockstep` pairs + `6/6` puppet E2E + `e2e_suite.scm` on Linux, `22/22` Wine unit tests (`TARGET_OS=windows`), clean `prom/` + `tools/ivasm/` rebuilds, and Hugo static site generation.
 - **Windows Console Test Portability (`emu/tests/test_console.c`, `88f5e89a`, included in `v0.9`)**: Replaced hardcoded `/tmp` paths with `emu_temp_dir()` and `emu_pid()` for native Windows test execution.
 
 ## [v0.9] — 2026-12-07
