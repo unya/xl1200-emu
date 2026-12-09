@@ -1,7 +1,7 @@
 # Agent Guidelines & Repository Conventions
 
 > **Essential References**:
-> - [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) — master developer guide (Ivory architecture, `IFEP promJ`, Merlin-II map, build/test workflows).
+> - [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) — master developer guide (Ivory architecture, `"IFEP prom"` containers, Merlin-II map, build/test workflows).
 > - [`docs/hardware-reference/README.md`](docs/hardware-reference/README.md) & [`docs/emulator/README.md`](docs/emulator/README.md) — authoritative hardware and C11 emulator references.
 > - [`.agents/ATTEMPT_HISTORY.md`](.agents/ATTEMPT_HISTORY.md) — chronicle of past campaigns, gate logs, and dead ends to avoid.
 

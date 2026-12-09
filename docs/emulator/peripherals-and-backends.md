@@ -14,7 +14,7 @@ To keep `libivory_core.so` hot-reloadable and portable across Linux, macOS, and 
 | Layer | Source Files | Responsibility |
 | :--- | :--- | :--- |
 | **Core Devices (`libivory_core.so` / `.dll`)** | [`merlin.c`](../../emu/src/merlin.c), [`vme_bus.c`](../../emu/src/vme_bus.c), [`vme_univision.c`](../../emu/src/vme_univision.c), [`vme_framethrower.c`](../../emu/src/vme_framethrower.c), [`vme_ivpv.c`](../../emu/src/vme_ivpv.c), [`vme_ivfb.c`](../../emu/src/vme_ivfb.c), [`nvram_mk48t02.c`](../../emu/src/nvram_mk48t02.c), [`scsi_wd33c93.c`](../../emu/src/scsi_wd33c93.c), [`eth_82586.c`](../../emu/src/eth_82586.c), [`console_hw.c`](../../emu/src/console_hw.c) | Bus decode, 82C54 PIT, VMEbus/VIC068 bridge + expansion cards (Univision, FrameThrower, `IVPV`, `IVFB`), MK48T02 NVRAM/TOD, WD33C93A SCSI state machine + streaming 64-bit disk/CD/tape I/O, Intel 82586 DMA/descriptor engine, DUSCC + 8237A + VRAM + SLB protocol. Zero platform networking or GUI headers. |
-| **Host Backends & Loader (`ivory-xl1200` shell)** | [`eth_slirp.c`](../../emu/src/eth_slirp.c), [`eth_tap_linux.c`](../../emu/src/eth_tap_linux.c), [`serial_host.c`](../../emu/src/serial_host.c), [`pv_rpc_host.c`](../../emu/src/pv_rpc_host.c), [`sdl_audio.c`](../../emu/src/sdl_audio.c), [`loader.c`](../../emu/src/loader.c) | User-mode `libslirp` NAT, Linux `/dev/net/tun` TAP & `AF_PACKET` raw Ethernet, portable 2-channel serial transports (`script`, TCP listen/connect, POSIX `AF_UNIX` / Win32 Named Pipe, TX capture file), `IVPV` host RPC/`HOST:` DMA/sidecar engine, SDL3 console beeper + `.wav` sidecar, and `IFEP promJ` split/combined Boot PROM loading. |
+| **Host Backends & Loader (`ivory-xl1200` shell)** | [`eth_slirp.c`](../../emu/src/eth_slirp.c), [`eth_tap_linux.c`](../../emu/src/eth_tap_linux.c), [`serial_host.c`](../../emu/src/serial_host.c), [`pv_rpc_host.c`](../../emu/src/pv_rpc_host.c), [`sdl_audio.c`](../../emu/src/sdl_audio.c), [`loader.c`](../../emu/src/loader.c) | User-mode `libslirp` NAT, Linux `/dev/net/tun` TAP & `AF_PACKET` raw Ethernet, portable 2-channel serial transports (`script`, TCP listen/connect, POSIX `AF_UNIX` / Win32 Named Pipe, TX capture file), `IVPV` host RPC/`HOST:` DMA/sidecar engine, SDL3 console beeper + `.wav` sidecar, and `"IFEP prom"` split/combined Boot PROM loading. |
 | **Standalone Media Tool** | [`fep_convert.c`](../../emu/src/fep_convert.c) ([`ivory_fep_tools.h`](../../emu/include/ivory_fep_tools.h)) | `ivory-fep-convert` CLI & shared library functions for MacIvory→XL1200 FEPFS conversion, blank/FEPFS disk creation, SIMH `.tap` creation, and image inspection. |
 
 ---
@@ -168,12 +168,12 @@ Live modem status (`XL1200_SERIAL_MODEM_DCD`, `CTS`, `DSR` in atomic `modem_bits
 
 ## 9. Firmware Boot PROM Loader ([`emu/src/loader.c`](../../emu/src/loader.c))
 
-`loader.c` loads authentic `IFEP promJ` / FEP Boot PROM binary images into `IfepImage` and installs them into `IvoryMem` without injecting synthetic guest code:
+`loader.c` loads authentic `"IFEP prom"` (`v330` / FEP Boot PROM) binary images into `IfepImage` and installs them into `IvoryMem` without injecting synthetic guest code:
 
 - **Split or Combined Boot PROM (`ifep_load_rom_files`, `ifep_load_file`, `ifep_load_buffer`)**:
   - Accepts either a combined 128-KiB `rom.dump` (`ifep_load_file`) or the two raw 64-KiB EPROM chip dumps (`115988` low ‖ `115989` high via `ifep_load_rom_files`).
   - `ifep_guess_rom_hi_path()` automatically pairs a lone `--rom 115988-*.bin` path with its sibling `115989-*.bin` file.
-  - Parses the 30-byte `"IFEP prom<ver>"` header, unpacks each 5-byte-word LE section into its declared Zone 31 `vma_base` (e.g., `0xF8001000..0xF80071F2`), reads the `(entry_vma, 0xFFFFFFFF)` footer, and installs sections via `ifep_install()` (setting cold-boot entry `0xF8007162` for FEP 3.30).
+  - Parses the 30-byte header (`"IFEP prom"` 9-byte ASCII magic + LE `u32@9` version such as `330` = `0x0000014A`, whose LSB `0x4A` renders as `'J'` in `"IFEP promJ"`, + 17-byte tail), unpacks each 5-byte-word LE section into its declared Zone 31 `vma_base` (e.g., `0xF8001000..0xF80071F2`), reads the `(entry_vma, 0xFFFFFFFF)` footer, and installs sections via `ifep_install()` (setting cold-boot entry `0xF8007162` for FEP 3.30).
   - `ifep_lookup_vma()` supports ROM inspection/disassembly; `ifep_free()` releases loaded section buffers.
 
 ---

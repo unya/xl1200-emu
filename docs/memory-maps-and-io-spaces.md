@@ -59,13 +59,13 @@ All physical memory addressing on Ivory is **word-addressed** (address increment
 | **Ethernet** | **Intel 82586** (`0x44016000 <7:5>`, SRAM `SCP` `0x01FFF4`) | Bridged via Sun `le0`/`ie0` | Dual Intel 82596 (`0x48000000`, `0x48800000`) | Bridged via Mac Ethernet |
 | **Timers & NVRAM/RTC** | **Intel 82C54 PIT** (`0x08000000`) & **Mostek MK48T02** (`0x09000000..0x090007FF`) | Merlin-II timers + Sun host clock | Intel 8032 MCU (`0x41000000`), Dallas DS1286 RTC (`0x09000000`) | Mac Toolbox clock handshake |
 | **Interrupt Controller** | 32-bit `%merlin-ii-interrupt` (`0x0A00000C`) | `%merlin-ii-interrupt` + VME doorbell (`0x0A00000F`) | Domino control/IRQ regs (`0x41001000..0x41006002`) | NuBus interrupt / `EMB` signals |
-| **Life Support Protocol** | Native hardware drivers & `IFEP promJ` | `EMB-COMMUNICATION-AREA` (`'EMBD'` at `0x00000100`) | Native FEP & 8032 Mailbox | `EMB-COMMUNICATION-AREA` (`'EMBD'`) |
+| **Life Support Protocol** | Native hardware drivers & `"IFEP prom"` v330 | `EMB-COMMUNICATION-AREA` (`'EMBD'` at `0x00000100`) | Native FEP & 8032 Mailbox | `EMB-COMMUNICATION-AREA` (`'EMBD'`) |
 
 ---
 
 ## 3. Wired Low Memory & Firmware Spaces
 
-All Ivory / Merlin-II systems share these wired Zone 31 physical structures mandated by the CPU, FEP 3.30 (`IFEP promJ`), and Genera 8.3:
+All Ivory / Merlin-II systems share these wired Zone 31 physical structures mandated by the CPU, FEP 3.30 (`"IFEP prom"` v330), and Genera 8.3:
 
 | Physical Word Address | Zone 31 VMA | Octal | Size | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -78,7 +78,7 @@ All Ivory / Merlin-II systems share these wired Zone 31 physical structures mand
 | `0x07FE0040..0x07FEFFFF` | `0xFFFE0040` | `#o777400100` | 64 KW − 64 W | **Boot PROM Space** (split EPROMs `115988` low ‖ `115989` high); CPU cold reset vector at `0x07FE0040` (`#o777400100`, Even phase) |
 | `0x07FF0000..0x07FFFFFF` | `0xFFFF0000` | `#o777600000` | 64 KW | Reserved I-Bus / Spy diagnostic space |
 
-For `IFEP promJ` (`fep330/rom.dump`), the sectioned PROM loader unpacks firmware sections directly into wired Zone 31 RAM (`0xF8001000..0xF80071F2`) and enters cold boot at `0xF8007162` (see [Volume 5, Section 9](hardware-reference/05-xl1200-workstation-peripherals.md#9-two-stage-cold-boot-boot-rom--ifep-prom-device-prom-split-eproms)).
+For FEP 3.30 (`fep330/rom.dump`, `"IFEP prom"` v330), the sectioned PROM loader unpacks firmware sections directly into wired Zone 31 RAM (`0xF8001000..0xF80071F2`) and enters cold boot at `0xF8007162` (see [Volume 5, Section 9](hardware-reference/05-xl1200-workstation-peripherals.md#9-two-stage-cold-boot-boot-rom--ifep-prom-device-prom-split-eproms)).
 
 ---
 

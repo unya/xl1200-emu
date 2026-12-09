@@ -5,7 +5,7 @@
 The Front End Processor (FEP) on Symbolics Ivory platforms uses three distinct binary image formats across its boot stages:
 
 1. **Boot PROM & Loadable PROM Containers (`IFEP prom`)**:
-   - Physical two-chip Boot PROM (`115988` low 64 KiB ‖ `115989` high 64 KiB, e.g. `IFEP promJ` for FEP 3.30), MacIvory/UX device PROMs (`IFEP promE`), and standalone `IFEP-Kernel` (`IFEP promH`).
+   - Physical two-chip Boot PROM (`115988` low 64 KiB ‖ `115989` high 64 KiB; `"IFEP prom"` + `u32@9 = 330` for FEP 3.30, whose LSB `0x4A` renders as `'J'`), MacIvory/UX device PROMs (`v325`, LSB `'E'`), and standalone `IFEP-Kernel` (`v328`, LSB `'H'`).
    - Checksummed, sectioned container format unpacked directly into Zone 31 RAM by [`emu/src/loader.c`](../emu/src/loader.c).
 2. **Dynamic Overlays (`.flod`)**:
    - Transient command modules loaded dynamically into the shared overlay window starting at `0xF8001100` (`0o37000010400`).
@@ -30,9 +30,10 @@ Used by the XL1200 physical Boot PROM pair (`115988` ‖ `115989`), MacIvory `De
 +------------------------------------------------------------------------+
 | 30-Byte Header (offsets 0..29):                                        |
 |   Bytes 0..8   : ASCII magic prefix "IFEP prom" (9 bytes)              |
-|   Byte  9      : Revision char ('J' = FEP 3.30, 'B' = FEP 3.20,        |
-|                  'H' = IFEP-Kernel, 'E' = Device-PROM / solstice)      |
-|   Bytes 10..29 : 5 x uint32_t (LE) header words                        |
+|   Bytes 9..12  : uint32_t (LE) PROM version (330 = 0x0000014A -> 'J',  |
+|                  328 = 0x00000148 -> 'H', 325 = 0x00000145 -> 'E',     |
+|                  318 = 0x0000013E -> '>')                            |
+|   Bytes 13..29 : Remaining 17 header metadata/pad bytes                |
 +------------------------------------------------------------------------+
 | Section Records (repeated until footer sentinel):                      |
 |   u32 (LE)     : vma_base   (Zone 31 load address, e.g. 0xF8001088)    |
@@ -50,11 +51,11 @@ Used by the XL1200 physical Boot PROM pair (`115988` ‖ `115989`), MacIvory `De
 
 Verified container metrics (`emu/tests/test_loader.c`):
 
-| Container | Magic | Sections | Total Words | Entry VMA |
+| Container | Version (`u32@9` / LSB) | Sections | Total Words | Entry VMA |
 | :--- | :---: | :---: | :---: | :---: |
-| XL1200 Boot PROM FEP 3.30 (`115988-e` + `115989-e`) | `IFEP promJ` | 2 (`0xF8001088..71F2`, `0xF8001000..1082`) | 25,068 | `0xF8007162` |
-| MacIvory `IFEP-Kernel` | `IFEP promH` | 3 | 49,005 | `0xF8017F9F` |
-| UX `solstice-device.prom` | `IFEP promE` | 2 | 18,452 | `0xF8005816` |
+| XL1200 Boot PROM FEP 3.30 (`115988-e` + `115989-e`) | `330` (`0x14A` → `'J'`) | 2 (`0xF8001088..71F2`, `0xF8001000..1082`) | 25,068 | `0xF8007162` |
+| MacIvory `IFEP-Kernel` | `328` (`0x148` → `'H'`) | 3 | 49,005 | `0xF8017F9F` |
+| UX `solstice-device.prom` | `325` (`0x145` → `'E'`) | 2 | 18,452 | `0xF8005816` |
 
 See [Boot PROM Specification](boot-rom.md) for split-chip auto-pairing and swapped-chip handling.
 

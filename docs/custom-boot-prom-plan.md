@@ -9,7 +9,7 @@
 
 ## 1. Executive Summary & Clean-Room Boundary
 
-Booting `ivory-xl1200` today requires user-supplied Symbolics Boot PROM dumps (`115988`+`115989` or `rom.dump`, `IFEP promJ`). Once [`tools/ivasm/`](assembler-disassembler-plan.md) can assemble canonical Ivory Lisp S-expression sources directly into checksummed `IFEP prom` containers, this plan delivers two sequential milestones:
+Booting `ivory-xl1200` today requires user-supplied Symbolics Boot PROM dumps (`115988`+`115989` or `rom.dump`, `"IFEP prom"` v330). Once [`tools/ivasm/`](assembler-disassembler-plan.md) can assemble canonical Ivory Lisp S-expression sources directly into checksummed `IFEP prom` containers, this plan delivers two sequential milestones:
 
 1. **Phase 1 — Clean-Room Open-Source XL1200 Boot PROM (`prom/`)**:
    - **SCSI-only** (WD33C93A controller). No ESDI or streaming tape; Ethernet netboot is permanently out of scope (Symbolics netboot relies on a local disk-resident FEP/boot world that loads the rest over the network rather than PROM-level network boot).
@@ -20,7 +20,7 @@ Booting `ivory-xl1200` today requires user-supplied Symbolics Boot PROM dumps (`
    - Documenting the `0xF8001100` overlay window, Kernel Build UID matching, resident kernel service calling conventions, and command directory table, culminating in an open-source SDK macro kit and working custom `.flod` overlay that registers a new command at `FEP Command:`.
 
 > [!IMPORTANT]
-> **Compliance with Emulator Clean-Room & Anti-Cheating Rules**: `AGENTS.md` prohibits host-side synthetic bootloaders, fake string emitters, or guest-memory trampolines inside `emu/src/`. This Boot PROM is **100% genuine 40-bit Ivory guest firmware**, assembled into a standard checksummed `IFEP prom` container (`custom-rom.dump` + split `115988`/`115989` pair) and executed unmodified through `emu/src/loader.c`, cold Merlin-II reset, and real WD33C93A SCSI DMA registers. Authentic Symbolics `IFEP promJ` regression tests remain independent and untouched.
+> **Compliance with Emulator Clean-Room & Anti-Cheating Rules**: `AGENTS.md` prohibits host-side synthetic bootloaders, fake string emitters, or guest-memory trampolines inside `emu/src/`. This Boot PROM is **100% genuine 40-bit Ivory guest firmware**, assembled into a standard checksummed `IFEP prom` container (`custom-rom.dump` + split `115988`/`115989` pair) and executed unmodified through `emu/src/loader.c`, cold Merlin-II reset, and real WD33C93A SCSI DMA registers. Authentic Symbolics `"IFEP prom"` (`v330`) regression tests remain independent and untouched.
 
 ---
 
@@ -51,7 +51,7 @@ flowchart TD
    - Drive the 8-bit Merlin-II status LEDs (`0x0A000000`) with documented milestone codes at each bring-up stage (POST, cache init, SCSI reset, target probe, kernel read, handoff, error halt).
    - Initialize the **Signetics SCN68562 DUSCC** Serial Ch.A RX (`CCR 0x4401700F`, `RXFIFO 0x44017114` for the XL1200 SLB console keyboard) + Ch.B TX/RX (`CCR 0x4401702F`, `TXFIFO 0x44017030`, `RXFIFO 0x44017134`, `GSR 0x4401711B`) and 1bpp monochrome framebuffer text console (`PMA 0x48000000`, `VIDEO_CTRL 0x4402C000 = 2`, clean-room 5×7-in-8×8 bitmap font rendered via `OP_P_DPB`) for dual-output boot status, countdown, and interactive SCSI boot device selection.
 3. **Wired Boot Comm Area (`0xFFFE0000..0xFFFE003F`) & Boot Spy Block (`0xF8040940+`)**:
-   - Initialize `*BOOT-SPY-PC*` (`0xFFFE0004` → `0xFFFE0010`), `*BOOT-SPY-BLOCK-ADDRESS*` (`0xFFFE0007` → `DTP-LOCATIVE 0xF8040940`), `CRASH-ACTION` (`0xF8040970` = `DTP-FIXNUM 2`), and **`BOOT-FEP-KERNEL-DPN` (`0xF8040975` = `DTP-FIXNUM ((unit << 27) | dpn)`)** where `unit = 7` (`FEP7:` Target 0) or `unit = 11` (`CART11:` Target 4) so `i328-kernel.fep` and `i325-bol.fep` inherit an authentic machine state indistinguishable from stock `IFEP promJ`.
+   - Initialize `*BOOT-SPY-PC*` (`0xFFFE0004` → `0xFFFE0010`), `*BOOT-SPY-BLOCK-ADDRESS*` (`0xFFFE0007` → `DTP-LOCATIVE 0xF8040940`), `CRASH-ACTION` (`0xF8040970` = `DTP-FIXNUM 2`), and **`BOOT-FEP-KERNEL-DPN` (`0xF8040975` = `DTP-FIXNUM ((unit << 27) | dpn)`)** where `unit = 7` (`FEP7:` Target 0) or `unit = 11` (`CART11:` Target 4) so `i328-kernel.fep` and `i325-bol.fep` inherit an authentic machine state indistinguishable from stock `"IFEP prom"` v330.
 4. **WD33C93A SCSI-Only Driver**:
    - Direct register access via Merlin-II I/O window (`0x44015000` Merlin SCSI/DMA control: `0xB6` reset / `0xB7` idle / `0x37` DMA read; `0x44017800..1F` write / `0x44017900..1F` read WD33C93A registers; `0x4401A000` `START_WRAP`; `0x4401B800` `DMA_COUNTER`).
    - Uses the 32 KiB SCSI SRAM DMA ring (`0x40005000..0x40006FFF`, `START_WRAP = 0x3D`) and handles multi-chunk transfers exceeding 32 KiB (Phase `0x45` continuation), required when reading multi-hundred-KiB IFEP kernels from either disk or CD-ROM.
@@ -86,7 +86,7 @@ flowchart TD
 prom/
 ├── Makefile                    # Invokes tools/ivasm to build custom-rom.dump, 115988/115989, custom-diag.flod
 ├── src/
-│   ├── boot-prom.lisp          # Top-level IFEP promJ module including all PROM modules
+│   ├── boot-prom.lisp          # Top-level IFEP prom (v330) module including all PROM modules
 │   ├── hw-defs.lisp            # Merlin-II PMA map, SCN68562 DUSCC Ch.A/B, WD33C93A regs, Boot Spy/Comm & scan table
 │   ├── entry.lisp              # Reset vector (0xF8007162), LEDs, cache mode 2, video/DUSCC Ch.A+B, Boot Comm/Spy init
 │   ├── console.lisp            # Dual 1bpp VRAM (8x8 font via OP_P_DPB) + Serial Ch.B output & SLB/Serial input + us-clock

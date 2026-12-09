@@ -6,8 +6,9 @@
  * Format specification (verified against fep330/rom.dump, IFEP-Kernel, and
  * solstice-device.prom):
  *   - 30-byte header:
- *       bytes [0..10):  ASCII magic prefix "IFEP prom" + 1-byte version char
- *       bytes [10..30): 5 little-endian uint32_t header words
+ *       bytes [0..9):   ASCII magic prefix "IFEP prom"
+ *       bytes [9..13):  little-endian uint32_t version (e.g. 330 = 0x0000014A -> 'J')
+ *       bytes [13..30): remaining 17 header metadata/pad bytes
  *   - Repeated sections until footer sentinel:
  *       uint32_t vma_base   (LE)
  *       uint32_t word_count (LE; 0xFFFFFFFF indicates footer: entry_vma = vma_base)

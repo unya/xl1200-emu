@@ -13,13 +13,13 @@ On standalone Merlin-II hardware (XL400, XL1200, XL1201), the 128 KiB Boot PROM 
 
 | Chip Part Number | Physical Role | Size | Contents |
 | :--- | :--- | :---: | :--- |
-| **`115988-<rev>.bin`** | Low half (`0x00000..0x0FFFF`) | 65,536 B (64 KiB) | Carries the 30-byte `"IFEP prom<rev>"` header and the lower half of Section 0 |
+| **`115988-<rev>.bin`** | Low half (`0x00000..0x0FFFF`) | 65,536 B (64 KiB) | Carries the 30-byte `"IFEP prom"` + `u32@9` version header and lower Section 0 |
 | **`115989-<rev>.bin`** | High half (`0x10000..0x1FFFF`) | 65,536 B (64 KiB) | Continuation of Section 0, Section 1, checksums, footer, and trailing padding |
 
-Concatenating `115988` followed by `115989` yields the contiguous 128 KiB container image (`rom.dump`, 131,072 bytes). Common physical revisions:
+Concatenating `115988` followed by `115989` yields the contiguous 128 KiB container image (`rom.dump`, 131,072 bytes). Note that `"IFEP promJ"` is **not** a distinct magic string: the header starts with the 9-byte ASCII magic `"IFEP prom"` followed at byte offset `9` by a 32-bit little-endian version number whose low byte happens to land in printable ASCII (`330 = 0x0000014A` → `'J'`, `328 = 0x00000148` → `'H'`, `325 = 0x00000145` → `'E'`, `318 = 0x0000013E` → `'>'`). Common physical revisions:
 
-- **FEP 3.30 (Rev J)**: `115988-e.bin` + `115989-e.bin` (magic `"IFEP promJ"`)
-- **FEP 3.20 (Rev B)**: `115988-b.bin` + `115989-b.bin` (magic `"IFEP promB"`)
+- **FEP 3.30 (`v330`)**: `115988-e.bin` + `115989-e.bin` (`"IFEP prom"` + LE `u32@9 = 330` = `0x0000014A`, ASCII prefix `"IFEP promJ"`)
+- **FEP 3.20 (`v318`)**: `115988-b.bin` + `115989-b.bin` (`"IFEP prom"` + LE `u32@9 = 318` = `0x0000013E`, ASCII prefix `"IFEP prom>"`)
 
 ---
 
@@ -33,8 +33,9 @@ As verified by [`emu/src/loader.c`](../emu/src/loader.c) and [`emu/tests/test_lo
 +--------------------------------------------------------------------------+
 | 30-Byte Header (bytes 0..29)                                             |
 |   bytes [0..9)   : ASCII magic prefix "IFEP prom" (9 bytes)              |
-|   byte  [9]      : Revision character ('J', 'H', 'E', 'B', ...)          |
-|   bytes [10..30) : 5 little-endian uint32_t header words                 |
+|   bytes [9..13)  : uint32_t prom_version (LE; e.g. 330 = 0x0000014A ->     |
+|                    LSB 0x4A = 'J', giving printable prefix "IFEP promJ") |
+|   bytes [13..30) : Remaining 17 header bytes (tail metadata + pad)       |
 +--------------------------------------------------------------------------+
 | Section Record (repeated until footer sentinel)                          |
 |   uint32_t vma_base    (LE) : Destination Zone 31 VMA                    |
@@ -70,11 +71,11 @@ Every 40-bit Ivory word inside an `IFEP prom` section is stored as 5 bytes in li
 
 All images below pass full section-checksum verification in [`emu/src/loader.c`](../emu/src/loader.c):
 
-| Image | Magic | Sections | Total Words | Load VMA Ranges (Zone 31) | Entry VMA |
+| Image | Header (`"IFEP prom"` + `u32@9`) | Sections | Total Words | Load VMA Ranges (Zone 31) | Entry VMA |
 | :--- | :---: | :---: | :---: | :--- | :---: |
-| **XL1200 FEP 3.30** (`115988-e` + `115989-e` / `rom.dump`) | `IFEP promJ` | 2 | **25,068** | Sec 0: `0xF8001088..0xF80071F2` (24,938 w)<br>Sec 1: `0xF8001000..0xF8001082` (130 w) | **`0xF8007162`** |
-| **MacIvory `IFEP-Kernel`** (local-only) | `IFEP promH` | 3 | 49,005 | Zone 31 RAM kernel load sections | `0xF8017F9F` |
-| **UX `solstice-device.prom`** (local-only) | `IFEP promE` | 2 | 18,452 | Zone 31 RAM device-driver sections | `0xF8005816` |
+| **XL1200 FEP 3.30** (`115988-e` + `115989-e` / `rom.dump`) | `v330` (`'J'` = `0x4A`) | 2 | **25,068** | Sec 0: `0xF8001088..0xF80071F2` (24,938 w)<br>Sec 1: `0xF8001000..0xF8001082` (130 w) | **`0xF8007162`** |
+| **MacIvory `IFEP-Kernel`** (local-only) | `v328` (`'H'` = `0x48`) | 3 | 49,005 | Zone 31 RAM kernel load sections | `0xF8017F9F` |
+| **UX `solstice-device.prom`** (local-only) | `v325` (`'E'` = `0x45`) | 2 | 18,452 | Zone 31 RAM device-driver sections | `0xF8005816` |
 
 Because Zone 31 strips bits `<31:27>` (`pma = vma & 0x07FFFFFF`), FEP 3.30 unpacks directly into physical RAM at PMA `0x00001000..0x000071F2`, and cold execution starts at VMA `0xF8007162` (Even phase) in `TRAP-MODE-FEP`.
 

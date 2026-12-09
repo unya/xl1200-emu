@@ -1,6 +1,6 @@
 # Volume 5 — Symbolics XL1200 / XL1201 Workstation Peripherals & Native I/O
 
-This volume documents every native I/O peripheral on the **Symbolics XL1200 / XL1201** standalone workstation (Merlin-II Main Board + Merlin I/O Board 0). All addresses, bitfields, DMA layouts, and firmware quirks are derived from Genera 8.3 system sources (`genera-original/sys.sct/i-sys/`, `l-sys/wired-console.lisp`, `network/82586-ethernet-driver.lisp`, `storage/`) and verified against live-booted FEP 3.30 (`IFEP promJ`) and Genera 8.3 in [`emu/include/ivory_hw.h`](../../emu/include/ivory_hw.h) and `emu/src/`.
+This volume documents every native I/O peripheral on the **Symbolics XL1200 / XL1201** standalone workstation (Merlin-II Main Board + Merlin I/O Board 0). All addresses, bitfields, DMA layouts, and firmware quirks are derived from Genera 8.3 system sources (`genera-original/sys.sct/i-sys/`, `l-sys/wired-console.lisp`, `network/82586-ethernet-driver.lisp`, `storage/`) and verified against live-booted FEP 3.30 (`"IFEP prom"` `v330`) and Genera 8.3 in [`emu/include/ivory_hw.h`](../../emu/include/ivory_hw.h) and `emu/src/`.
 
 ---
 

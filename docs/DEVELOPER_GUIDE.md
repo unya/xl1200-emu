@@ -1,7 +1,7 @@
 # Symbolics Ivory / XL1200 Architecture & Developer Master Guide
 
 > **Notice for Developers & AI Agents**:
-> Read this guide before modifying `emu/` or writing hardware documentation. It captures the verified low-level architectural invariants, `IFEP promJ` loading format, Merlin-II XL1200 physical memory map, Ivory Rev 4/4A trap semantics, and build/test workflows.
+> Read this guide before modifying `emu/` or writing hardware documentation. It captures the verified low-level architectural invariants, `"IFEP prom"` container loading format, Merlin-II XL1200 physical memory map, Ivory Rev 4/4A trap semantics, and build/test workflows.
 >
 > - **Emulator Component Docs**: [`docs/emulator/README.md`](emulator/README.md) (`core-and-acceleration.md`, `peripherals-and-backends.md`, `gui-scripting-and-debug.md`)
 > - **Hardware Reference (Volumes 1–7)**: [`docs/hardware-reference/README.md`](hardware-reference/README.md) + [`ivory_hw.h`](hardware-reference/ivory_hw.h)
@@ -56,10 +56,10 @@ graph TD
 - **CDR Codes (`<39:38>`)**: `0` (`CDR-NEXT`), `1` (`CDR-NIL` — list end / non-executable function trailer), `2` (`CDR-NORMAL`), `3` (`CDR-JUMP` — indirect CDR; in instruction streams, single Even-only halfword).
 - **Key DTP Tags (`<37:32>`)**: `0o00` `DTP-NULL`, `0o10` `DTP-FIXNUM`, `0o24` `DTP-NIL`, `0o25` `DTP-LIST`, `0o30` `DTP-SYMBOL`, `0o34` `DTP-COMPILED-FUNCTION`, `0o40` `DTP-PHYSICAL-ADDRESS`, `0o46` `DTP-EVEN-PC`, `0o47` `DTP-ODD-PC`, `0o50..=0o57` Fullword Call Starters, `0o60..=0o77` Packed Halfword Pairs.
 
-### 2.2 Authentic `IFEP promJ` Container & 5-Byte Word Packing (`emu/src/loader.c`)
+### 2.2 Authentic `"IFEP prom"` Container & 5-Byte Word Packing (`emu/src/loader.c`)
 Physical XL1200 Boot PROMs consist of two 64 KiB EPROM chips concatenated in order — **`115988` (low half)** followed by **`115989` (high half)** (= 128 KiB `rom.dump`) — forming a single sectioned **`IFEP prom`** container (not a flat raw word dump and **never** bus byte-swapped):
 
-- **30-byte Header**: Bytes `[0..10)` = ASCII `"IFEP prom"` + 1-byte version char (`'J'` for FEP 3.30, `'H'` for IFEP-Kernel, `'E'` for MacIvory Device-PROM); bytes `[10..30)` = 5 little-endian `uint32_t` header words.
+- **30-byte Header**: Bytes `[0..9)` = ASCII `"IFEP prom"` + bytes `[9..13)` = little-endian `uint32_t` version number (e.g., `330` = `0x0000014A` for FEP 3.30, whose LSB `0x4A` is ASCII `'J'`, giving the `"IFEP promJ"` prefix; `328` → `'H'` for `IFEP-Kernel`; `325` → `'E'` for `Device-PROM`; `318` → `'>'` for FEP 3.20) + 17 trailing metadata/pad bytes `[13..30)`.
 - **Repeated Checksummed Sections**:
   - `uint32_t vma_base` (LE)
   - `uint32_t word_count` (LE; `0xFFFFFFFF` signals the footer where `entry_vma = vma_base`)
@@ -69,7 +69,7 @@ Physical XL1200 Boot PROMs consist of two 64 KiB EPROM chips concatenated in ord
     Field:      Data<7:0>   Data<15:8>   Data<23:16>   Data<31:24>   (CDR<<6) | DTP
     ```
   - `uint32_t checksum` (LE 32-bit unsigned byte sum over the `word_count × 5` section bytes).
-- **FEP 3.30 (`IFEP promJ`) Placement & Entry**: Unpacks into Zone 31 RAM at `0xF8001000..0xF80071F2` and enters at footer **`0xF8007162` (Even)** (no `0o777400100`/`0x622b` byte-swap — that was an early misreading of raw unparsed container bytes).
+- **FEP 3.30 (`"IFEP prom"` v330) Placement & Entry**: Unpacks into Zone 31 RAM at `0xF8001000..0xF80071F2` and enters at footer **`0xF8007162` (Even)** (no `0o777400100`/`0x622b` byte-swap — that was an early misreading of raw unparsed container bytes).
 - **`.fep` / `.flod` Files on Disk**: Disk-resident FEP files pack 4 words per 20-byte chunk (`4 tag bytes` followed by `4 little-endian 32-bit payload words`).
 
 ### 2.3 Instruction Stream Decoding: Packed Halfwords vs. Fullwords
@@ -123,7 +123,7 @@ For cross-platform platform maps (UX1200, NXP1000 Domino, MacIvory), see [`docs/
 
 ## 4. Two-Stage FEP Boot & Disk Architecture
 
-1. **Stage 1 (`IFEP promJ`, 128 KiB Boot PROM)**: Contains minimal hardware drivers (Merlin-II, WD33C93A SCSI, monochrome console, SLB keyboard) to mount `FEP0` and load Stage 2. There is **no netboot code** in the Boot PROM — networking lives in `FEP0:>I330-loaders.flod`.
+1. **Stage 1 (`"IFEP prom"` v330, 128 KiB Boot PROM)**: Contains minimal hardware drivers (Merlin-II, WD33C93A SCSI, monochrome console, SLB keyboard) to mount `FEP0` and load Stage 2. There is **no netboot code** in the Boot PROM — networking lives in `FEP0:>I330-loaders.flod`.
 2. **Stage 2 (FEP Kernel & `.flod` Overlays)**: Loaded from FEPFS (`LABL` little-endian 1,280-byte sectors on XL1200; MacIvory uses big-endian `LBAL`, convertible in-place via `ivory-fep-convert`).
 3. **Genera 8.3 World Load (`.ilod` / `.vlod`)**: Loaded from FEPFS into virtual memory via PHT mapping. See [`docs/genera-8.3-cdrom-install.md`](genera-8.3-cdrom-install.md) for a full walkthrough.
 
@@ -286,7 +286,7 @@ Additional local-only media (when present): `genera-original/worlds/genera_8_3.i
 
 - [x] Full Ivory Rev 4/4A 40-bit tagged CPU, 256-entry macroinstruction ISA, fullword calls, `CDR-JUMP`, Rev 4/4A 2048-entry error-trap microstates, and Weitek W3x64 FPA.
 - [x] Unified x86-64-v3 + strict-W^X basic-block JIT execution engine (`portable`, `avx2_c`, `avx2`, `jit`; `512×4` `IvoryDcache`, split I/D Map Cache, 13 decode-time superinstructions `283..295`, `128 MiB` `2 MiB`-THP W^X arena, `jit_l0[2048]`, selective `0016`/`0017` oldspace invalidation, inlined scalar PHT — `~118–122 MIPS` / `5.8×–6.0×` on Genera 8.3 Boot+Load and Full GC, 100% bit-exact `4/4`-pair lockstep) inside hot-reloadable `libivory_core` (ABI v5, `CORE_OBJS = 24`).
-- [x] `IFEP promJ` sectioned Boot PROM loader supporting split 2-chip (`115988`+`115989`) and combined images.
+- [x] `"IFEP prom"` sectioned Boot PROM loader supporting split 2-chip (`115988`+`115989`) and combined images.
 - [x] Merlin-II motherboard: sparse RAM expansion (8 MW Bank 0 + Expansion Boards `#0`–`#2` up to 776 MW), shared VMEbus + Cypress VIC068 bridge (`vme_bus.c`), **Univision UDC-3400** (Intel 82786 GP/DP + dual-head SDL3), **Symbolics FrameThrower** (configurable 4-board `:FOUR-BOARD` 32 MiB unified RGBA VRAM in slots `0..3` with `BABY-BACKPLANE = 1`, per-board 10-bit RAMDACs/scratchpads/microcode banks, global broadcast `+0x00700000`, authentic P3 `INTERBOARD-TEST*` `4..6` & 11-word `INTERBOARD-MOVE` `14`, default for secondary `--color framethrower`; and 1-board `:SINGLE-BOARD` 8 MiB VRAM 8bpp unfolded / 32bpp folded, default for `--color framethrower --color-primary` CCU console because Genera 8.3's `framethrower-ccu-console` hardcodes 8bpp on Color load while `FT:SPAN-FOR-WIDTH`/`FT:INITIALIZE-FRAMEBUFFER` rejects 8bpp on multi-board systems; explicit overrides via `--color framethrower[:<base>][:1b|:4b]`, `--framethrower-boards <auto|1|4>`, `.scm` `:framethrower-boards`, and Machine Setup UI toggle; 41-opcode `*MAIN-QUEUE*` HLE, BIT scanout, v2 `VME0` sparse snapshots, plus CCU cold-boot SLB switchpack `0x17`/`0x06` and MK48T02 NVRAM Bank 0 rotated-byte checksum `0xFF`/`0xED` auto-population), **`IVPV` Waves 1B–3 + decoupled `IVFB`** (`vme_ivpv.c`, `pv_rpc_host.c`, `vme_ivfb.c` + `lisp/xl1200-emu/`: idle yield, uncaptured multi-head mouse + IRQ4, bidirectional VMA-page RPC + `--pv-rpc-socket` external sidecar proxy, path-jailed `HOST:` DMA filesystem, clipboard/time, 1–4 head linear color), authentic console beeper (`sdl_audio.c` + `.wav` sidecar), 82C54 PIT, MK48T02 NVRAM/TOD, LEDs/Cache/IRQ, WD33C93A multi-chunk SCSI (disks, sparse COW overlays, ISO-9660 & `.CUE`/`.BIN` CD-ROMs, SIMH `.tap` tapes), Intel 82586 Ethernet (`libslirp` NAT + Linux TAP/L2 bridge verified with IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`), SCN68562 DUSCC + 8237A DMAC + 2-channel `serial_host` (incl. `script` expect mode), and 1152×880 monochrome console + SLB keyboard/mouse.
 - [x] SDL3 + `microui` GUI workbench (powered-off startup, 28px menu bar, 6 floating windows incl. 4-tab symbolic `Debug & Snapshots` & `Video Recording`, single-button symbolic `Bug Dump` `.zip` with `color-screen.ppm`, automatic SDL3 Wayland→X11/software fallback with `SDL_GetError()` diagnostics, native file dialogs, passive 28px LED bezel, multi-head color & `--color-primary` CCU mode, 9 keymap profiles).
 - [x] `s7` Scheme configuration, custom actions, `call/cc` automation, unattended Genera 8.3 auto-installers (`scripts/genera-autoinstall.scm`, `scripts/run-genera-autoinstall.sh`, and 1.2G complete patched + all-layered-products builder `scripts/build-complete-genera-image.sh` verified across 34 systems), `scripts/build-xl1200-patch-tape.sh` (`XL1200-EMU` 10 files / 124 exports + `XL1200-PATCHES`), sparse `.snap` v2 files, COW time-travel checkpoints, portable `AF_UNIX`/Named Pipe + dual-stack TCP `debug_ctl` IPC (`xl1200-ctl.sh` / `xl1200-ctl.py`), symbolic disassembler/walker/profiler (`ivory_disasm.c`, `ivory_sym_walk.c`), and `ivory-fep-convert` (FEPFS create/extract/inject with `--text`, `--create-dist-tape`, `--wrap-simh-tap`, and pure-C11 MacIvory raw/APM/HFS multi-volume converter).

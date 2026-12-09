@@ -11,7 +11,7 @@ It shares the exact canonical Lisp S-expression syntax emitted by the C11 emulat
 Invoke the CLI launcher at [`tools/ivasm/bin/ivasm`](../tools/ivasm/bin/ivasm). By default it runs under `sbcl`; override the runtime with `IVASM_LISP=sbcl|ecl|clisp`.
 
 ```bash
-# Assemble S-expression source into a combined IFEP promJ image + split 64 KiB EPROMs
+# Assemble S-expression source into a combined IFEP prom (v330) image + split 64 KiB EPROMs
 ./tools/ivasm/bin/ivasm asm prom/src/boot-prom.lisp \
   -o prom/build/custom-rom.dump \
   --split-lo prom/build/115988-custom.bin \
@@ -125,7 +125,7 @@ tools/ivasm/
 │   │       └── backend.lisp    # Registered backends: :framethrower-asq (Weitek XL-8136/XL-8137) and :framethrower-avp (32-bit Am2910 skeleton)
 │   └── formats/
 │       ├── raw-words.lisp      # :raw-words (5-byte little-endian packed 40-bit words)
-│       ├── ifep-prom.lisp      # :ifep-prom (IFEP promJ/H/E, section checksums, 64 KiB split/join)
+│       ├── ifep-prom.lisp      # :ifep-prom ("IFEP prom" + LE u32 version, checksums, 64 KiB split/join)
 │       ├── ifep-fep.lisp       # :ifep-fep (1,280B pages, 20B tag-first chunks, Page 0 descriptors, ones-comp checksum)
 │       ├── ifep-flod.lisp      # :ifep-flod (IFEP overlayH v1, 64-bit Kernel UID, command table)
 │       ├── ibin-codec.lisp     # 42-opcode Genera Ivory .IBIN/.SYNC FASL wire codec & v5 dumper
@@ -237,7 +237,7 @@ Macros expand recursively in Pass 1 before instruction packing and fixup resolut
 | Format Keyword | Container Spec | Key Implementation Details |
 | :--- | :--- | :--- |
 | `:raw-words` | Raw 5-byte LE Ivory words | `Data<7:0>, Data<15:8>, Data<23:16>, Data<31:24>, (CDR<<6)\|DTP` |
-| `:ifep-prom` | `IFEP prom<ver>` (`J`/`H`/`E`) | 30-byte header (`"IFEP prom" + ver + 5×u32`), checksummed `(vma, nwords, 5B words, u32 byte-sum)` sections, `(entry_vma, 0xFFFFFFFF)` footer, plus 64 KiB `115988`/`115989` split/join |
+| `:ifep-prom` | `"IFEP prom"` + LE `u32` version (e.g. `330`→`'J'`, `328`→`'H'`, `325`→`'E'`) | 30-byte header (`"IFEP prom"` + LE `u32@9` version + 17 B tail), checksummed `(vma, nwords, 5B words, u32 byte-sum)` sections, `(entry_vma, 0xFFFFFFFF)` footer, plus 64 KiB `115988`/`115989` split/join |
 | `:ifep-fep` | Disk-resident `.fep` kernel | 1,280-byte pages (64 × 20-byte tag-first chunks: 4 tag bytes + 4 u32 LE payload words), Page 0 3-word descriptors (`target_vma, spec, source`), inline patches, and 32-bit ones-complement end-around-carry checksum (`w[5]`) |
 | `:ifep-flod` | `IFEP overlayH` v1 dynamic overlay | `"IFEP overlayH"` header, 64-bit Kernel Build UID (`5c3931aef3e75a93` for IFEP 328), command directory (`name`, `doc`, resolved `:entry` VMA), and checksummed overlay sections (typically `0xF8001100+`) |
 | `:ibin-fasl` | `#xF013` QFASL / IBIN / SYNC FASL v5 | Complete 42-opcode wire codec, high-level authoring emitter, `inspect-container` metadata, lossless `unbin` + `--forms`/`--disasm-only`/`--summary`/`--fn` views, and 0-diff round-trip serializer |

@@ -33,7 +33,7 @@ The C11 rewrite started from a strict rule: derive every register address, opcod
 1. **A stateless hardware core (`libivory_core.so` / `libivory_core.dll`)** with frozen page-aligned structs (`sizeof(IvoryCpu) == 4096`, `sizeof(IvoryMem) == 32768`, `sizeof(MerlinBoard) == 278528`), zero writable `.data` or `.bss`, and a single dynamic export (`ivory_core_get_api`). Because the core holds no global state, developers can recompile `libivory_core` and hot-reload it into a running Genera 8.3 session without rebooting.
 2. **A host shell (`ivory-xl1200`)** owning threads, SDL3 display/input, the `microui` workbench, `s7` Scheme machine configuration and scripting, COW checkpoints and sparse `.snap` persistence, `libslirp`/TAP networking, and dual-channel host serial bridges.
 
-Working from authentic `IFEP promJ` Boot PROM dumps (`115988` + `115989` / `rom.dump`), the C11 core booted to the `FEP>` prompt, then booted unmodified Genera 8.3 from CD-ROM onto a fresh FEPFS disk, brought up Zmacs, Document Examiner, Peek, and LMFS, and reached ~150 MIPS on Zen 4 through a 256-page decoded instruction cache and an OS-independent SysV/Win64 assembly fast loop. Cross-compilation via Nix and MinGW-w64 brought the full emulator and all unit tests to Windows x86_64 (verified under Wine).
+Working from authentic `"IFEP prom"` (`v330`) Boot PROM dumps (`115988` + `115989` / `rom.dump`), the C11 core booted to the `FEP>` prompt, then booted unmodified Genera 8.3 from CD-ROM onto a fresh FEPFS disk, brought up Zmacs, Document Examiner, Peek, and LMFS, and reached ~150 MIPS on Zen 4 through a 256-page decoded instruction cache and an OS-independent SysV/Win64 assembly fast loop. Cross-compilation via Nix and MinGW-w64 brought the full emulator and all unit tests to Windows x86_64 (verified under Wine).
 
 ---
 
@@ -70,14 +70,14 @@ That single header turned out to matter more than anything else we did later. Wh
 
 Looking back across the worklogs, almost every clean outcome traced back to two self-imposed rules:
 
-1. **No synthetic guest code or fake banners.** Refusing to inject `"FEP> "` strings or mock boot loops made the early waves painfully honest. When unmodified `IFEP promJ` hung before touching VRAM, we had to find the real hardware reason — a missed Am8158 video timing register, an uninitialized `EVENT_COUNT`, a Zone 31 branch bug, a post-trap `SP` mismatch, or a 64-word framebuffer stride. When pixels finally appeared on screen and the board LEDs reached `LED 4`, it was actual 1990s Symbolics PROM code doing the drawing.
+1. **No synthetic guest code or fake banners.** Refusing to inject `"FEP> "` strings or mock boot loops made the early waves painfully honest. When the unmodified `"IFEP prom"` Boot PROM hung before touching VRAM, we had to find the real hardware reason — a missed Am8158 video timing register, an uninitialized `EVENT_COUNT`, a Zone 31 branch bug, a post-trap `SP` mismatch, or a 64-word framebuffer stride. When pixels finally appeared on screen and the board LEDs reached `LED 4`, it was actual 1990s Symbolics PROM code doing the drawing.
 2. **A stateless, hot-reloadable core (`libivory_core.so` / `.dll`).** Freezing `sizeof(IvoryCpu)`, `sizeof(IvoryMem)`, and `sizeof(MerlinBoard)` and forbidding writable `.data`/`.bss` felt strict at first, especially once `readelf -WS` caught stray globals. It paid for itself the moment Genera 8.3 started booting. Instead of waiting minutes to cold-boot after every ISA or SCSI fix, we could pause a running Genera session hundreds of millions of instructions in, inspect memory side-effect-free through `xl1200-ctl.sh`, recompile `libivory_core.so`, reload it into the live process, and step straight past the trap.
 
 ### The Arc of One Session
 
 | Stage | What Changed | Concrete Milestone |
 | :--- | :--- | :--- |
-| **Scaffold & Waves 1–3** | One `ivory_hw.h` header → `mem.c`, `cpu.c`, `isa_ops.c`, `merlin.c`, `console_hw.c`, `sdl_console.c` | Unmodified `IFEP promJ` (`115988`+`115989` / `rom.dump`) hits `LED 4` and paints the Device PROM screen into `1152×880` VRAM |
+| **Scaffold & Waves 1–3** | One `ivory_hw.h` header → `mem.c`, `cpu.c`, `isa_ops.c`, `merlin.c`, `console_hw.c`, `sdl_console.c` | Unmodified `"IFEP prom"` v330 (`115988`+`115989` / `rom.dump`) hits `LED 4` and paints the Device PROM screen into `1152×880` VRAM |
 | **Waves 4–6** | DP8466 ESDI probe fix, 8237A RX DMA + SCN68562 SLB input, WD33C93A two-stage disconnect, sparse `.ovl` overlays & `ivory-fep-convert` | Interactive CD-ROM boot to `FEP Command:` and non-destructive FEPFS disk writes |
 | **Waves 7–9** | 28 px hardware chassis LED strip, live `AF_UNIX` `xl1200-ctl.sh`, COW checkpoints, `.snap` saves, stateless `libivory_core.so`, Intel 82586 Ethernet (`libslirp` + TAP/veth) | Live introspection and hot-reload mid-boot without touching guest VRAM |
 | **Waves 9–11** | Weitek W3x64 FPA, 88-key Symbolics keymaps, Rev 4 error microstates (`0x0047` / `0x04C9`), WD33C93A Phase `0x45` 64 KiB reconnect | Unmodified Genera 8.3 installs from CD-ROM onto FEPFS/LMFS and runs Dynamic Windows, Zmacs, Document Examiner, and Peek |

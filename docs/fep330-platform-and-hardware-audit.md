@@ -4,7 +4,7 @@
 
 This document records the reverse-engineering audit of the physical Symbolics Ivory FEP 3.30 Boot EPROM dump (user-supplied, git-ignored local-only file):
 - **Source File**: `ivory-fep-roms/fep330/rom.dump` (concatenation of 64 KiB EPROMs `115988-e.bin` ‖ `115989-e.bin`)
-- **Container Size**: 131,072 bytes (`IFEP promJ` sectioned container; **25,068** active 40-bit Ivory words across 2 checksummed sections, zero-padded to 128 KiB)
+- **Container Size**: 131,072 bytes (`"IFEP prom"` v330 sectioned container — LE `u32@9 = 330`, ASCII prefix `"IFEP promJ"`; **25,068** active 40-bit Ivory words across 2 checksummed sections, zero-padded to 128 KiB)
 - **Zone 31 RAM Load Map**: Section 0 `0xF8001088..0xF80071F2` (24,938 words) + Section 1 `0xF8001000..0xF8001082` (130 words)
 - **Cold-Boot Entry VMA**: **`0xF8007162`** (Even phase, unpacked by [`emu/src/loader.c`](../emu/src/loader.c); see [Boot PROM Specification](boot-rom.md))
 - **FEP Version Signatures**: `339.0`, `329.22`, `IFEP 3.30`
@@ -49,10 +49,10 @@ The ROM includes clock configuration tables and timing calibration delay loops f
 
 ## 4. Container Unpacking & Cold-Boot Sequence
 
-### 4.1 Proven `IFEP promJ` Format (Reconciling Earlier Notes)
-Earlier raw-ROM notes interpreted the unparsed 128 KiB EPROM stream at offset `0o100` as a byte-swapped reset vector (`0x00f8622b` ↔ `0x2b62`) mapped flat at `0o0777400100`. Full decoding in [`emu/src/loader.c`](../emu/src/loader.c) (verified by booting FEP 3.30 and Genera 8.3) proved that the two 64 KiB chips (`115988` low ‖ `115989` high) instead store a checksummed **`IFEP promJ`** sectioned container with little-endian 5-byte words `[Data<7:0>, Data<15:8>, Data<23:16>, Data<31:24>, Tag&CDR]`, no hardware 16-bit bus byte-swapping, and cold-boot entry **`0xF8007162`**. See [Boot PROM Specification](boot-rom.md) and [FEP Boot ROM Structure](fep-rom-structure.md) for the exact binary layout.
+### 4.1 Proven `"IFEP prom"` Container Format (Reconciling Earlier Notes)
+Earlier raw-ROM notes interpreted the unparsed 128 KiB EPROM stream at offset `0o100` as a byte-swapped reset vector (`0x00f8622b` ↔ `0x2b62`) mapped flat at `0o0777400100`. Full decoding in [`emu/src/loader.c`](../emu/src/loader.c) (verified by booting FEP 3.30 and Genera 8.3) proved that the two 64 KiB chips (`115988` low ‖ `115989` high) instead store a checksummed **`"IFEP prom"`** (`v330`, `u32@9 = 0x0000014A` → LSB `'J'`) sectioned container with little-endian 5-byte words `[Data<7:0>, Data<15:8>, Data<23:16>, Data<31:24>, Tag&CDR]`, no hardware 16-bit bus byte-swapping, and cold-boot entry **`0xF8007162`**. See [Boot PROM Specification](boot-rom.md) and [FEP Boot ROM Structure](fep-rom-structure.md) for the exact binary layout.
 
 ### 4.2 Top-Level Cold-Boot Flow
-1. **Stage-0 Initialization**: Populates the 64-word wired Boot Communication Area at `0xFFFE0000..0xFFFE003F` (PMA `0x07FE0000`, including `*BOOT-SPY-PC*` halt vector at `0xFFFE0010..0xFFFE0012` and Main Board ID ROM at `#o777400040` / `#o777400060`) and unpacks the two `IFEP promJ` sections into Zone 31 RAM (`0xF8001000..0xF80071F2`).
+1. **Stage-0 Initialization**: Populates the 64-word wired Boot Communication Area at `0xFFFE0000..0xFFFE003F` (PMA `0x07FE0000`, including `*BOOT-SPY-PC*` halt vector at `0xFFFE0010..0xFFFE0012` and Main Board ID ROM at `#o777400040` / `#o777400060`) and unpacks the two `"IFEP prom"` v330 sections into Zone 31 RAM (`0xF8001000..0xF80071F2`).
 2. **Entry (`0xF8007162`, Even phase)**: Begins execution in `TRAP-MODE-FEP` (Mode 3), initializes stack cache bounds and control registers, reads the Main Board ID ROM and IO0 ID ROM (`0x44016000`), and probes Merlin-II peripherals (82C54 PIT, MK48T02 NVRAM, SCN68562 DUSCC + 8237A DMA, monochrome VRAM, ESDI, and WD33C93A SCSI).
 3. **Device PROM & Kernel Handoff**: Displays the console boot banner, allows `Space` to enter the interactive Device PROM menu during the ~7-second countdown, and loads `kernel.fep` from SCSI disk (`FEP7:`) or ISO 9660 CD-ROM (`CART11:`).

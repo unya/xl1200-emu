@@ -1,6 +1,6 @@
 # Volume 4 — Merlin-II Motherboard Core, Timers, Interrupts & VMEbus Architecture
 
-This volume specifies the **Merlin-II** system bus and motherboard core that hosts the **Symbolics Ivory Rev 4 / 4A** microprocessor in both the **Symbolics XL1200 / XL1201** standalone workstation and the **Symbolics UX1200S** Sun VMEbus coprocessor. Every physical memory address (PMA), bitfield, and interrupt mask in this document is derived from canonical Genera 8.3 hardware definitions (`genera-original/sys.sct/i-sys/io-register-definitions.lisp`, `i-clocks.lisp`, `interrupts.lisp`, `vme-defs.lisp`, `vme-bus.lisp`, `merlin-scsi-hardware.lisp`, `configuration.lisp`) and cross-verified against live-booted XL1200 FEP 3.30 (`IFEP promJ`) and Genera 8.3 execution in [`emu/include/ivory_hw.h`](../../emu/include/ivory_hw.h) and [`emu/src/merlin.c`](../../emu/src/merlin.c).
+This volume specifies the **Merlin-II** system bus and motherboard core that hosts the **Symbolics Ivory Rev 4 / 4A** microprocessor in both the **Symbolics XL1200 / XL1201** standalone workstation and the **Symbolics UX1200S** Sun VMEbus coprocessor. Every physical memory address (PMA), bitfield, and interrupt mask in this document is derived from canonical Genera 8.3 hardware definitions (`genera-original/sys.sct/i-sys/io-register-definitions.lisp`, `i-clocks.lisp`, `interrupts.lisp`, `vme-defs.lisp`, `vme-bus.lisp`, `merlin-scsi-hardware.lisp`, `configuration.lisp`) and cross-verified against live-booted XL1200 FEP 3.30 (`"IFEP prom"` `v330`) and Genera 8.3 execution in [`emu/include/ivory_hw.h`](../../emu/include/ivory_hw.h) and [`emu/src/merlin.c`](../../emu/src/merlin.c).
 
 ---
 
@@ -235,7 +235,7 @@ When a Merlin-II board is configured as a **Symbolics UX1200S** coprocessor insi
 
 ## 7. Related Documentation
 
-- [Volume 5 — Symbolics XL1200 / XL1201 Workstation Peripherals & Native I/O](./05-xl1200-workstation-peripherals.md) — Detailed register specs for I/O Board 0 VRAM, DUSCC/8237A serial & SLB console, WD33C93A SCSI, DP8466 ESDI, Intel 82586 Ethernet, ID ROMs, MK48T02 NVRAM/TOD, and IFEP promJ cold boot.
+- [Volume 5 — Symbolics XL1200 / XL1201 Workstation Peripherals & Native I/O](./05-xl1200-workstation-peripherals.md) — Detailed register specs for I/O Board 0 VRAM, DUSCC/8237A serial & SLB console, WD33C93A SCSI, DP8466 ESDI, Intel 82586 Ethernet, ID ROMs, MK48T02 NVRAM/TOD, and `"IFEP prom"` (`v330`) cold boot.
 - [Volume 6 — Symbolics UX1200S Embedded Architecture & SunOS Life-Support Protocol](./06-ux1200s-embedded-life-support.md) — Shared-memory `EmbCommArea` and VMEbus coprocessor channels.
 - [Volume 7 — VMEbus Color Graphics: Univision UDC-3400 & Symbolics FrameThrower (Photon + AVP)](./07-vme-color-graphics.md) — VMEbus color graphics register maps, Photon silicon BOM, BIT scanout, and ASQ microcode/HLE protocol.
 - [C11 Emulator Peripherals & Host Backends](../emulator/peripherals-and-backends.md) — Implementation architecture of `merlin.c`, `nvram_mk48t02.c`, `scsi_wd33c93.c`, `eth_82586.c`, `console_hw.c`, and host backends in `emu/src/`.

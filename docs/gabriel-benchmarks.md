@@ -77,7 +77,7 @@ All values below are **CPU seconds** per call (`GABRIEL-CPU` / `GABRIEL-EMU-CPU`
    - **Lower multipliers (`12×–16×`)**: **`STak` (`12.32×`)**, **`CTak` (`14.49×`)**, **`Div2-R` (`16.11×`)**, and **`FFT` (`13.58×`)** exercise special-variable shallow-binding/unbinding, `CATCH`/`THROW` non-local exits, and FPA/GC paths where Genera spends more time in complex traps, runtime stubs, or `IvoryMem` helpers rather than straight-line JIT blocks — while still running `12×–16×` faster than MiSTer (~`13×–18×` real XL1200).
 3. **Comparison with Symbolics Virtual Lisp Machine (VLM)**:
    - On [`symbolics.biz`](https://symbolics.biz/), Symbolics Technologies rates **VLM 2.0** relative to real **XL1200 = `1×`**: **`~144×`** (`172,250 XL`) on Apple M4 Pro and **`~160×`** (`191,500 XL`) on Apple M5 Max.
-   - `ivory-xl1200` enforces full hardware fidelity (physical Merlin-II memory map, Zone 31/PHT 4-lane paging, FEPFS/WD33C93A SCSI, PIT timers, FrameThrower/monochrome video, and strict-W^X basic-block JIT) at **`~25×–26×` real XL1200**, roughly **`~1/6th`** the throughput of Symbolics's high-level VLM binary translator on Apple M4 Pro while booting unmodified physical `IFEP promJ` / `I333-kernel.fep` firmware.
+   - `ivory-xl1200` enforces full hardware fidelity (physical Merlin-II memory map, Zone 31/PHT 4-lane paging, FEPFS/WD33C93A SCSI, PIT timers, FrameThrower/monochrome video, and strict-W^X basic-block JIT) at **`~25×–26×` real XL1200**, roughly **`~1/6th`** the throughput of Symbolics's high-level VLM binary translator on Apple M4 Pro while booting unmodified physical `"IFEP prom"` (`v330`) / `I333-kernel.fep` firmware.
 
 ---
 

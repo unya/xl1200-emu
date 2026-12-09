@@ -14,7 +14,7 @@ When an XL1200 powers on or resets, the Ivory CPU runs in **FEP Mode** (`TRAP-MO
 
 ```mermaid
 flowchart TD
-    S0["Stage 0: Wired Boot Comm Area (0xFFFE0000) & IFEP promJ Unpack<br/>115988 (lo) || 115989 (hi) -> 25,068 words at 0xF8001000..0xF80071F2"]
+    S0["Stage 0: Wired Boot Comm Area (0xFFFE0000) & IFEP prom Unpack<br/>115988 (lo) || 115989 (hi) -> 25,068 words at 0xF8001000..0xF80071F2"]
     S1["Stage 1: Device PROM (Entry 0xF8007162, TRAP-MODE-FEP)<br/>Hardware probe, VRAM banner, Space menu (DUSCC+8237A) or ~7s auto-boot"]
     S2["Stage 2: WD33C93A SCSI (0x44015000..B800) & Kernel Load<br/>FEP unit = 7 + target_id; reads 1280B LABL or 2048B ISO 9660 CD-ROM<br/>Unpacks 20-byte chunk kernel.fep -> FEP Command:"]
     S3["Stage 3: Overlays (.flod @ 0xF8001100), Load World (.ilod) & Start<br/>UID check -> PHT setup -> TRAP-MODE-EMULATOR -> Genera 8.3"]
@@ -27,10 +27,10 @@ flowchart TD
 
 ---
 
-## 2. Stage 1: Boot PROM (`IFEP promJ`) & Interactive Device PROM
+## 2. Stage 1: Boot PROM (`"IFEP prom"` v330) & Interactive Device PROM
 
 ### 2.1 Unpacking & Wired Boot Communication Area
-1. **Two-Chip EPROM Container**: The physical 128 KiB Boot PROM (`115988` low 64 KiB ‖ `115989` high 64 KiB) holds a checksummed **`IFEP promJ`** container ([`emu/src/loader.c`](../emu/src/loader.c)). Stage-0 unpacks its two sections into Zone 31 RAM:
+1. **Two-Chip EPROM Container**: The physical 128 KiB Boot PROM (`115988` low 64 KiB ‖ `115989` high 64 KiB) holds a checksummed **`"IFEP prom"`** container (FEP 3.30 stores LE `u32@9 = 330 = 0x0000014A`, whose LSB `0x4A` renders as `'J'` in `"IFEP promJ"`; [`emu/src/loader.c`](../emu/src/loader.c)). Stage-0 unpacks its two sections into Zone 31 RAM:
    - Section 0: `0xF8001088..0xF80071F2` (24,938 words)
    - Section 1: `0xF8001000..0xF8001082` (130 words)
    - Entry point: **`0xF8007162`** (Even phase).

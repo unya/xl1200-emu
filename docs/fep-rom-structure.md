@@ -4,13 +4,13 @@
 
 On physical Symbolics Merlin-II workstations (XL400, XL1200, XL1201), the Boot PROM subsystem consists of two 64 KiB 27C512 EPROMs:
 
-- **Part `115988`**: Lower 64 KiB (`0x00000`–`0x0FFFF`), starting with the 30-byte `"IFEP prom<rev>"` container header.
+- **Part `115988`**: Lower 64 KiB (`0x00000`–`0x0FFFF`), starting with the 30-byte `"IFEP prom"` + `u32@9` version container header.
 - **Part `115989`**: Upper 64 KiB (`0x10000`–`0x1FFFF`), continuing the section payload, checksums, and footer.
 
 Joined in order (`115988` ‖ `115989`), the two EPROMs form a contiguous **128 KiB** (131,072-byte) sectioned **`IFEP prom`** container image (verified in [`emu/src/loader.c`](../emu/src/loader.c)):
 
-- **FEP 3.30 (`IFEP promJ`)**: 2 sections totaling **25,068 words** (125,340 payload bytes + 30B header + section headers/checksums + 8B footer = 125,402 active bytes, zero-padded to 131,072 bytes).
-- **FEP 3.20 (`IFEP promB`)**: Earlier Revision B release (~24,830 words, zero-padded to 131,072 bytes).
+- **FEP 3.30 (`"IFEP prom"` `v330` = `0x0000014A`, ASCII prefix `"IFEP promJ"`)**: 2 sections totaling **25,068 words** (125,340 payload bytes + 30B header + section headers/checksums + 8B footer = 125,402 active bytes, zero-padded to 131,072 bytes).
+- **FEP 3.20 (`"IFEP prom"` `v318` = `0x0000013E`, ASCII prefix `"IFEP prom>"`, chip pair `115988-b` + `115989-b`)**: Earlier release (~24,830 words, zero-padded to 131,072 bytes).
 
 > [!NOTE]
 > Physical EPROM dumps are user-supplied, git-ignored local files and are not distributed in this repository. See [Boot PROM Specification](boot-rom.md) for CLI and `xl1200.scm` loading instructions.
@@ -26,8 +26,9 @@ The Boot PROM is **not** executed in place as a flat raw-mapped ROM; it is a che
 ```text
 Offset   Size        Field
 ------   ---------   -------------------------------------------------------
-0        10 bytes    ASCII magic "IFEP prom" + 1-byte revision char ('J', 'B', ...)
-10       20 bytes    5 little-endian uint32_t header words
+0        9 bytes     ASCII magic "IFEP prom"
+9        4 bytes     uint32_t prom_version (LE; e.g. 330 = 0x0000014A -> LSB 'J', 318 = 0x0000013E -> '>')
+13       17 bytes    Remaining header tail / metadata words + pad
 30       variable    One or more section records:
                        uint32_t vma_base   (LE)
                        uint32_t word_count (LE)
@@ -66,7 +67,7 @@ Field:      [Data<7:0>] [Data<15:8>] [Data<23:16>] [Data<31:24>] [Tag & CDR]
 
 ---
 
-## 3. Verified FEP 3.30 (`IFEP promJ`) Memory Map
+## 3. Verified FEP 3.30 (`"IFEP prom"` v330) Memory Map
 
 Unpacking FEP 3.30 via `ifep_load_rom_files()` + `ifep_install()` yields two contiguous Zone 31 RAM sections:
 
@@ -87,7 +88,7 @@ Unpacking FEP 3.30 via `ifep_load_rom_files()` + `ifep_install()` yields two con
 
 ## 4. Recovered Device Drivers & Subsystems
 
-The `IFEP promJ` image contains an object-oriented driver framework implemented in Symbolics **Flavors**:
+The `"IFEP prom"` v330 image contains an object-oriented driver framework implemented in Symbolics **Flavors**:
 
 - **Video Subsystems**:
   - `MERLIN-VIDEO-MEMORY`, `PHOTON-VIDEO-MEMORY`, `VME-VIDEO-MEMORY`, `SCREEN`, `WINDOW`, `SHEET`

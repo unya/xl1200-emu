@@ -2,7 +2,7 @@
 
 > Detailed subsystem invariants are split into domain rules loaded on demand:
 > - [`.agents/rules/ivory-cpu-isa.md`](../.agents/rules/ivory-cpu-isa.md) — 40-bit Ivory CPU/ISA, Rev 4/4A trap microstates, W3x64 FPA, and `libivory_core` ABI/ELF hygiene.
-> - [`.agents/rules/xl1200-merlin-hw.md`](../.agents/rules/xl1200-merlin-hw.md) — Merlin-II physical map, Zone 31/PHT paging, `IFEP promJ` Boot PROM loading, cold reset, and WD33C93A multi-chunk DMA.
+> - [`.agents/rules/xl1200-merlin-hw.md`](../.agents/rules/xl1200-merlin-hw.md) — Merlin-II physical map, Zone 31/PHT paging, `"IFEP prom"` Device PROM loading, cold reset, and WD33C93A multi-chunk DMA.
 > - [`.agents/rules/xl1200-ui-shell.md`](../.agents/rules/xl1200-ui-shell.md) — GUI power-off startup, SDL3/`microui` workbench invariants, `SDL_DECOUPLED`, and MinGW-w64/Wine portability.
 
 ## 1. Clean-Room Source Boundaries

@@ -89,7 +89,7 @@ caption = "Configurable FPS, capture geometry, and live Stop REC indicator."
 src = "assets/screenshots/fep-prompt.png"
 alt = "XL1200 FEP 3.30 boot banner and FEP prompt"
 title = "FEP 3.30 Cold Boot"
-caption = "Authentic IFEP promJ executing from physical Boot PROM dumps."
+caption = "Authentic IFEP prom (v330) executing from physical Boot PROM dumps."
 
 [[screenshots]]
 src = "assets/screenshots/genera-zmacs.png"

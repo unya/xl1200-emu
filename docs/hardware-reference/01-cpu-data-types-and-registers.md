@@ -54,7 +54,7 @@ Physical XL1200 workstations use a **two-stage boot PROM**:
      - `uint32_t checksum`
    - **Footer**: `[entry_vma, 0xFFFFFFFF]` (cold-boot entry for FEP 3.30 is **`0xF8007162`**, Even phase).
 
-*(Note: `ivory_unpack_prom_5bytes()` in `ivory_hw.h` retains a legacy mid-byte tag helper `[Data<31:24>, Data<23:16>, Tag, Data<15:8>, Data<7:0>]` for compatibility with older raw-stream tests, but genuine XL1200 `115988`+`115989` EPROMs exclusively use the little-endian `IFEP promJ` format above. See [Boot ROM Format](../boot-rom.md) and [FEP ROM Structure](../fep-rom-structure.md).)*
+*(Note: `ivory_unpack_prom_5bytes()` in `ivory_hw.h` retains a legacy mid-byte tag helper `[Data<31:24>, Data<23:16>, Tag, Data<15:8>, Data<7:0>]` for compatibility with older raw-stream tests, but genuine XL1200 `115988`+`115989` EPROMs exclusively use the little-endian `"IFEP prom"` (`v330`) format above. See [Boot ROM Format](../boot-rom.md) and [FEP ROM Structure](../fep-rom-structure.md).)*
 
 ### 2.2 FEPFS / `.fep` / `.ilod` Disk Page Packing (20-Byte Chunks)
 FEPFS filesystems, `.fep` binaries, and `.ilod` world loads pack each **256-word Ivory page** into **1,280 bytes** (`256 × 5` bytes), grouped as **64 twenty-byte chunks** (4 words per chunk):

@@ -10,7 +10,7 @@ This document provides a reverse-engineering analysis of the Symbolics Ivory Fro
   **NO.** The 128 KiB physical boot PROMs (`115988` + `115989`) do **not** contain network drivers, network protocol stacks (Ethernet, Chaosnet, IP, UDP, TFTP, BOOTP, ARP), or netboot commands.
 - **Why?**
   Symbolics Ivory systems employ a **Two-Stage FEP Architecture**:
-  1. **Stage 1: Device PROM (`IFEP promJ`)**: The 128 KiB onboard EPROM container unpacked into Zone 31 RAM (`0xF8001000..0xF80071F2`, entry `0xF8007162`). Its sole purpose is hardware probing, console initialization, mounting local SCSI/ESDI disk or CD-ROM/tape media, and loading the primary FEP kernel (`kernel.fep`) into RAM.
+  1. **Stage 1: Device PROM (`"IFEP prom"` v330)**: The 128 KiB onboard EPROM container unpacked into Zone 31 RAM (`0xF8001000..0xF80071F2`, entry `0xF8007162`). Its sole purpose is hardware probing, console initialization, mounting local SCSI/ESDI disk or CD-ROM/tape media, and loading the primary FEP kernel (`kernel.fep`) into RAM.
   2. **Stage 2: Disk FEP (FEP Kernel & Overlays)**: The full FEP operating system stored on local disk or tape (`.flod` overlay files). High-level boot commands—including `Load World` and **`Netboot`**—reside exclusively in the **`*-loaders.flod`** overlay (e.g. `FEP7:>I330-loaders.flod`).
 - **False-Positive Clarification**:
   The symbol `Network` in the keyboard table is **not** a network driver; it is the key descriptor for the physical Symbolics keyboard `<Network>` key (`0o050` SLB scancode), defined alongside `<Select>`, `<Escape>`, and `<Complete>`.
@@ -30,7 +30,7 @@ Running standard Unix `strings` on a raw EPROM dump misses most strings longer t
 
 ### 2.2 Exhaustive Keyword Scan Results
 
-Scanning all unpacked words across **FEP 3.30 (`IFEP promJ`, 25,068 words)** and **FEP 3.20 (`IFEP promB`)**:
+Scanning all unpacked words across **FEP 3.30 (`"IFEP prom"` v330, 25,068 words)** and **FEP 3.20 (`"IFEP prom"` v318, ASCII prefix `"IFEP prom>"`)**:
 
 | Search Pattern | Matches in FEP 3.30 | Matches in FEP 3.20 | Context / Notes |
 | :--- | :---: | :---: | :--- |
@@ -112,7 +112,7 @@ No network interface controller (NIC) exists in the Boot PROM; the Intel 82586 E
 
 ```text
 +-------------------------------------------------------------------------------+
-| STAGE 1: Physical Boot PROM (115988 + 115989 -> IFEP promJ in Zone 31 RAM)    |
+| STAGE 1: Physical Boot PROM (115988 + 115989 -> IFEP prom v330 in Zone 31 RAM)    |
 | - Hardware probe & Merlin VRAM / DUSCC+8237A console init                     |
 | - WD33C93A SCSI & ESDI controller probing                                     |
 | - Mounts local FEP disk (FEP7:) or CD-ROM (CART11:) / tape                    |
@@ -150,7 +150,7 @@ The `Netboot` command is compiled into `*-loaders.flod`, which Stage 2 loads fro
 ## 5. Host-Assisted Coprocessor Platforms (MacIvory & UX)
 
 On coprocessor platforms, a host OS provides life-support queues rather than booting from a standalone XL1200 Boot PROM:
-- **MacIvory** (Macintosh NuBus coprocessor): The Mac host application injects `Device-PROM` (`IFEP promE`) and `IFEP-Kernel` (`IFEP promH`) over NuBus and mediates storage/network via `embCommunicationArea`.
+- **MacIvory** (Macintosh NuBus coprocessor): The Mac host application injects `Device-PROM` (`"IFEP prom"` v325, `'E'`) and `IFEP-Kernel` (`"IFEP prom"` v328, `'H'`) over NuBus and mediates storage/network via `embCommunicationArea`.
 - **UX400 / UX1200** (SunOS/SGI VME coprocessor): The Unix life-support daemon initializes shared host channels (`embChannel`) for disk, console, and network I/O.
 
 ---

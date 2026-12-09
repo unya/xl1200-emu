@@ -2,7 +2,7 @@
 
 ## Overview
 
-The **Symbolics XL1200** is a standalone Lisp workstation built around the **Symbolics Ivory** processor — a 40-bit tagged-architecture VLSI CPU paired with the **Merlin-II** motherboard and I/O subsystem. This repository implements a from-scratch C11 hardware-level emulator (`emu/`) capable of running unmodified Symbolics firmware starting from the physical Front End Processor (FEP) Boot PROM (`IFEP promJ`) through full **Genera 8.3** interactive execution.
+The **Symbolics XL1200** is a standalone Lisp workstation built around the **Symbolics Ivory** processor — a 40-bit tagged-architecture VLSI CPU paired with the **Merlin-II** motherboard and I/O subsystem. This repository implements a from-scratch C11 hardware-level emulator (`emu/`) capable of running unmodified Symbolics firmware starting from the physical Front End Processor (FEP) Boot PROM (`"IFEP prom"` container) through full **Genera 8.3** interactive execution.
 
 The emulator models the Ivory Rev 4/4A CPU and Weitek W3x64 FPA, 256-word physical paging (Page Hash Table + map cache + coherent decoded-page cache), sparse Merlin-II expansion RAM (up to 776 MW), the Merlin-II bus, Cypress VIC068 VMEbus bridge, and interrupt controller, WD33C93A SCSI, Intel 82586 Ethernet, SCN68562 DUSCC dual-channel serial + Intel 8237A DMAC, Mostek MK48T02 NVRAM/TOD clock, Intel 82C54 PIT timers, the 1152×880 monochrome console + authentic console beeper, VME color graphics (**Univision UDC-3400** and **Symbolics FrameThrower** Photon + `--color-primary` CCU console), and optional Genera paravirtualization (**`IVPV`** + **`IVFB`**).
 
@@ -25,7 +25,7 @@ Every memory word and CPU register in Ivory is 40 bits wide:
 
 ---
 
-## XL1200 Merlin-II Physical Memory Map & `IFEP promJ` Boot Sequence
+## XL1200 Merlin-II Physical Memory Map & `IFEP prom` Boot Sequence
 
 Peripherals are addressed via `DTP-PHYSICAL-ADDRESS`; Zone 31 (`0xF8000000`–`0xFFFFFFFF`) maps unmapped virtual addresses directly to a 27-bit physical window (`VMA & 0x07FFFFFF`).
 
@@ -41,8 +41,8 @@ Peripherals are addressed via `DTP-PHYSICAL-ADDRESS`; Zone 31 (`0xF8000000`–`0
 | `0x48000000` – `0x4807FFFF` | 64 KW real / 512 KW backing | 1bpp Monochrome VRAM (`1152×880`, 64 words/row, LSB = leftmost pixel) |
 | `0x80000000` / `0x88000000..0x880002FF` / `0xC0000000..0xFFFFFFFF` | VMEbus | Slave Buffer (`0x80000000`, BERR when absent), Polled VME & VIC068 (`0x88000000..0x880002FF` + shuffled `0x98/A8/B8_000080`), Direct VME Master Window (`0xC0000000..0xFFFFFFFF`; `vme_bus.c`: Univision, FrameThrower, `IVPV` `0xFE000000`, `IVFB` `0xF8000000`) |
 
-### `IFEP promJ` Cold-Boot Sequence
-1. Two 64 KiB physical EPROM dumps (`115988` low ‖ `115989` high = 128 KiB `rom.dump`) form a single `IFEP promJ` sectioned container (30-byte `"IFEP prom"` header, checksummed LE 5-byte word sections `[b0..b3, (cdr<<6)|dtp]`, and footer `{entry_vma, 0xFFFFFFFF}`).
+### `IFEP prom` Cold-Boot Sequence
+1. Two 64 KiB physical EPROM dumps (`115988` low ‖ `115989` high = 128 KiB `rom.dump`) form a single **`IFEP prom`** sectioned container (30-byte header: 9-byte `"IFEP prom"` magic + LE `u32@9` version such as `330 = 0x0000014A` whose LSB `0x4A` renders as `'J'` + 17-byte tail, checksummed LE 5-byte word sections `[b0..b3, (cdr<<6)|dtp]`, and footer `{entry_vma, 0xFFFFFFFF}`).
 2. `emu/src/loader.c` unpacks sections directly into Zone 31 RAM (`0xF8001000`–`0xF80071F2` for FEP 3.30) and seeds the Wired Boot Comm Area at `0xFFFE0000` (including Main Board ID ROM bytes at `+0x20`/`+0x30` and `*BOOT-SPY-PC*` halt traps at `+0x10..+0x12`).
 3. Ivory Rev 4/4A begins execution at the footer entry point (`0xF8007162` Even for FEP 3.30), initializes Merlin-II peripherals, mounts FEP0 via WD33C93A SCSI, loads the FEP kernel overlay, and boots Genera.
 

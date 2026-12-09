@@ -68,7 +68,7 @@ flowchart TD
 
 ### Related Repository References
 - **[Engineering Roadmap](../ROADMAP.md)** — Completed milestones (`cpu-acceleration-plan.md`, `gui-scripting-windows-plan.md`, `debugger-profiler-plan.md`, `assembler-disassembler-plan.md`, `custom-boot-prom-plan.md`, `memory-expansion-plan.md`, `vme-bus-plan.md`, `audio-plan.md`, `genera-pv.md`, `color-graphics-plan.md`, `genera-autoinstall-plan.md`) and remaining next-phase plans (`networking-chaosnet-plan.md`, `platforms-and-ci-plan.md`, `multithreaded-io-plan.md`).
-- **[Clean-Room XL1200 Boot PROM & Overlays](../custom-boot-prom.md)** — Open-source `IFEP promJ` firmware (`prom/`, 3s interruptible SCSI `0..6` boot menu, framebuffer console) and `custom-diag.flod`.
+- **[Clean-Room XL1200 Boot PROM & Overlays](../custom-boot-prom.md)** — Open-source `"IFEP prom"` (`v330`) firmware (`prom/`, 3s interruptible SCSI `0..6` boot menu, framebuffer console) and `custom-diag.flod`.
 - **[Ivory Assembler & Disassembler](../ivory-assembler.md)** — Portable ANSI CL `tools/ivasm/` (`SBCL`/`ECL`/`CLISP`), canonical S-expression syntax shared with `ivory_disasm.c`, and container formats.
 - **[Troubleshooting & Live Debug Guide](../TROUBLESHOOTING.md)** — Beta-tester `Bug Dump` workflow, `scripts/xl1200-ctl.py`, `sample-sym` flamegraphs, and triage playbook.
 - **[Developer Guide](../DEVELOPER_GUIDE.md)** — Master hardware/Genera bringup reference and reverse-engineering invariants.
@@ -84,7 +84,7 @@ flowchart TD
 ### Hardware Core (`emu/src/` -> `CORE_SRCS` (23 C) + `CORE_ASM_OBJS` (1 ASM) = 24 `CORE_OBJS`)
 | File | Role |
 | :--- | :--- |
-| [cpu.c](../../emu/src/cpu.c) | CPU reset (`ivory_cpu_reset` to `entry_vma`, e.g., `0xF8007162` for `IFEP promJ`), C threaded loop, stack cache, traps, non-MMIO sync gating, selective `0016`/`0017` oldspace invalidation, Mode-0 timer horizon, `AVX2_ASM` / `JIT_X64` dispatch (`sizeof(IvoryCpu) == 4096`) |
+| [cpu.c](../../emu/src/cpu.c) | CPU reset (`ivory_cpu_reset` to `entry_vma`, e.g., `0xF8007162` for `"IFEP prom"` v330), C threaded loop, stack cache, traps, non-MMIO sync gating, selective `0016`/`0017` oldspace invalidation, Mode-0 timer horizon, `AVX2_ASM` / `JIT_X64` dispatch (`sizeof(IvoryCpu) == 4096`) |
 | [cpu_decode.c](../../emu/src/cpu_decode.c) | 512×4-way (2,048-page) `IvoryDcache`, embedded split `ic_map_cache`, 40-bit/18-bit scalar decode, `TT_FLAG` oldspace fullwords, Wave 3.2 specialized handlers (`272..282`), 13 decode-time superinstructions (`283..295`) |
 | [cpu_v3_avx2.c](../../emu/src/cpu_v3_avx2.c) | Isolated x86-64-v3 leaf TU (`-mavx2 -mbmi -mbmi2 -mlzcnt -mpopcnt -mmovbe`, `-fno-lto` on ELF): baseline-pinned `CPUID`/`XGETBV` dispatch (`ivory_host_select_tier()`, `IVORY_ACCEL`) and 2.8× AVX2 `vpshufb` page decoder |
 | [cpu_zen4_loop.S](../../emu/src/cpu_zen4_loop.S) | OS-independent SysV/Win64 pure-GPR x86-64-v3 (`BMI1`/`BMI2`, zero SIMD) threaded fast-path dispatch loop (`ISA_MODE=runtime\|native`, compiled when `ASM_ENABLED=1`) |
