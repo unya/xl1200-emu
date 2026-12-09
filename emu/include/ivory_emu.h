@@ -983,23 +983,18 @@ _Static_assert(sizeof(IvoryMapCacheEntry) == 24U,
 
 typedef enum IvoryAccelTier {
     IVORY_ACCEL_PORTABLE64 = 0, /* Pure C11 scalar decode + C threaded loop */
-    IVORY_ACCEL_AVX2_C     = 1, /* x86-64-v3 AVX2 decode + AVX2 PHT probe + C threaded loop */
-    IVORY_ACCEL_AVX2_ASM   = 2, /* x86-64-v3 AVX2 decode + AVX2 PHT probe + x64-v3 ASM hot loop */
-    IVORY_ACCEL_AVX512_C   = 3, /* Zen 4 AVX-512 decode + BITALG PHT hash/probe + C threaded loop */
-    IVORY_ACCEL_AVX512_ASM = 4, /* Zen 4 AVX-512 decode + BITALG PHT hash/probe + x64-v3 ASM hot loop */
-    IVORY_ACCEL_JIT_X64    = 5  /* W^X basic-block x86-64-v3 JIT + host SIMD decode/PHT */
+    IVORY_ACCEL_AVX2_C     = 1, /* x86-64-v3 AVX2 decode + C threaded loop */
+    IVORY_ACCEL_AVX2_ASM   = 2, /* x86-64-v3 AVX2 decode + x64-v3 ASM hot loop */
+    /* 3..4 reserved (retired AVX-512 tiers; ABI v5 enum values preserved) */
+    IVORY_ACCEL_JIT_X64    = 5  /* W^X basic-block x86-64-v3 JIT + AVX2 decode */
 } IvoryAccelTier;
 
 static inline bool ivory_accel_uses_asm(uint8_t tier) {
-    return tier == (uint8_t)IVORY_ACCEL_AVX2_ASM || tier == (uint8_t)IVORY_ACCEL_AVX512_ASM;
+    return tier == (uint8_t)IVORY_ACCEL_AVX2_ASM;
 }
 
 static inline bool ivory_accel_uses_jit(uint8_t tier) {
     return tier == (uint8_t)IVORY_ACCEL_JIT_X64;
-}
-
-static inline bool ivory_accel_uses_avx512(uint8_t tier) {
-    return tier == (uint8_t)IVORY_ACCEL_AVX512_C || tier == (uint8_t)IVORY_ACCEL_AVX512_ASM;
 }
 
 static inline bool ivory_accel_uses_avx2(uint8_t tier) {
@@ -1193,26 +1188,13 @@ IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t pp
                                                 uint32_t zone_oldspace,
                                                 uint32_t ephemeral_oldspace);
 
-/* Phase 2: Runtime CPUID/XGETBV dispatch & AVX-512 C kernels (cpu_zen4_avx512.c) */
+/* Runtime CPUID/XGETBV dispatch & x86-64-v3 (AVX2) page decoder (cpu_v3_avx2.c) */
 uint8_t           ivory_host_select_tier(void);
 uint8_t           ivory_host_select_decode_tier(void);
-void              ivory_decode_page_avx512(IvoryDecodedPage *dp, uint32_t ppn_tag,
-                                           const IvoryWord *raw_page,
-                                           uint32_t zone_oldspace,
-                                           uint32_t ephemeral_oldspace);
-uint32_t          ivory_pht_hash_avx512(uint32_t vma);
-int               ivory_pht_probe_bucket_avx512(const IvoryWord *bucket, uint32_t vpn,
-                                                uint32_t *out_lane_idx,
-                                                IvoryPhtEntry *out_entry);
-
-/* x86-64-v3 (AVX2 + BMI1/BMI2) C kernels (cpu_v3_avx2.c) */
 void              ivory_decode_page_avx2(IvoryDecodedPage *dp, uint32_t ppn_tag,
                                          const IvoryWord *raw_page,
                                          uint32_t zone_oldspace,
                                          uint32_t ephemeral_oldspace);
-int               ivory_pht_probe_bucket_avx2(const IvoryWord *bucket, uint32_t vpn,
-                                              uint32_t *out_lane_idx,
-                                              IvoryPhtEntry *out_entry);
 
 typedef struct IvoryWatchpoint {
     bool     active;

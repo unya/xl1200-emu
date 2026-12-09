@@ -1256,213 +1256,11 @@ static void test_pht_hash_dcache_coherence_and_fast_data_read(void) {
     printf("PASS: test_pht_hash_dcache_coherence_and_fast_data_read\n");
 }
 
-static int ref_pht_probe_bucket_scalar(const IvoryWord *bucket, uint32_t vpn,
-                                       uint32_t *out_lane_idx, IvoryPhtEntry *out_entry) {
-    bool end_chain = false;
-    for (uint32_t i = 0U; i < 4U; i++) {
-        IvoryPhtEntry e;
-        e.pht0.raw = bucket[i * 2U].raw & IVORY_WORD_MASK;
-        if ((uint32_t)e.pht0.bits.vpn == vpn) {
-            e.pht1.raw = bucket[i * 2U + 1U].raw & IVORY_WORD_MASK;
-            *out_lane_idx = i;
-            *out_entry = e;
-            return 1;
-        }
-        if (i == 3U) {
-            end_chain = (e.pht0.bits.end_collision_chain != 0U);
-        }
-    }
-    return end_chain ? 2 : 0;
-}
-
-static uint64_t test_xorshift64(uint64_t *state) {
-    uint64_t x = *state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    *state = x;
-    return x * UINT64_C(0x2545F4914F6CDD1D);
-}
-
-static void test_avx512_pht_hash_and_bucket_probe_parity(void) {
+static void test_pht_lookup_and_write_sync_across_tiers(void) {
     uint8_t host_tier = ivory_host_select_tier();
     uint8_t host_decode_tier = ivory_host_select_decode_tier();
 
-    if (host_decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C) {
-        /* Targeted & randomized 10,000-bucket ivory_pht_probe_bucket_avx2 parity */
-        const uint32_t target_vpn = 0x00123456U;
-        IvoryWord bucket[8];
-        IvoryPhtEntry e_ref, e_avx2;
-        uint32_t lane_ref = 0U, lane_avx2 = 0U;
-        uint64_t rng_v3 = UINT64_C(0x55AA33CC11EE7799);
-
-        /* Odd-lane false-hit immunity */
-        for (uint32_t i = 0U; i < 4U; i++) {
-            IvoryPhtEntry pe;
-            pe.pht0.raw = 0U;
-            pe.pht0.bits.vpn = target_vpn + 1U + i;
-            pe.pht0.bits.data_type = DTP_FIXNUM;
-            pe.pht0.bits.end_collision_chain = (i < 3U) ? 1U : 0U;
-            pe.pht1.raw = 0U;
-            pe.pht1.bits.ppn = target_vpn;
-            pe.pht1.bits.data_type = DTP_FIXNUM;
-            bucket[i * 2U].raw = pe.pht0.raw;
-            bucket[i * 2U + 1U].raw = pe.pht1.raw;
-        }
-        assert(ivory_pht_probe_bucket_avx2(bucket, target_vpn, &lane_avx2, &e_avx2) == 0);
-        bucket[6].raw |= (UINT64_C(1) << 38);
-        assert(ivory_pht_probe_bucket_avx2(bucket, target_vpn, &lane_avx2, &e_avx2) == 2);
-
-        for (uint32_t iter = 0U; iter < 10000U; iter++) {
-            uint32_t q_vpn = (uint32_t)(test_xorshift64(&rng_v3) & UINT64_C(0x00FFFFFF));
-            uint32_t mode = (uint32_t)(test_xorshift64(&rng_v3) % 6U);
-            for (uint32_t i = 0U; i < 4U; i++) {
-                IvoryPhtEntry pe;
-                pe.pht0.raw = test_xorshift64(&rng_v3) & IVORY_WORD_MASK;
-                pe.pht1.raw = test_xorshift64(&rng_v3) & IVORY_WORD_MASK;
-                if (mode < 4U && i == mode) {
-                    pe.pht0.bits.vpn = q_vpn;
-                } else if ((uint32_t)pe.pht0.bits.vpn == q_vpn) {
-                    pe.pht0.bits.vpn = q_vpn ^ 1U;
-                }
-                if (mode == 5U) {
-                    pe.pht1.bits.ppn = q_vpn;
-                }
-                bucket[i * 2U].raw = pe.pht0.raw;
-                bucket[i * 2U + 1U].raw = pe.pht1.raw;
-            }
-            memset(&e_ref, 0, sizeof(e_ref));
-            memset(&e_avx2, 0, sizeof(e_avx2));
-            lane_ref = 99U;
-            lane_avx2 = 99U;
-            int rc_r = ref_pht_probe_bucket_scalar(bucket, q_vpn, &lane_ref, &e_ref);
-            int rc_2 = ivory_pht_probe_bucket_avx2(bucket, q_vpn, &lane_avx2, &e_avx2);
-            assert(rc_r == rc_2);
-            if (rc_r == 1) {
-                assert(lane_ref == lane_avx2);
-                assert(e_ref.pht0.raw == e_avx2.pht0.raw);
-                assert(e_ref.pht1.raw == e_avx2.pht1.raw);
-            }
-        }
-    }
-
-    if (host_decode_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) {
-        /* 1. 1M-VMA randomized + 32 basis bit parity: ivory_pht_hash vs ivory_pht_hash_avx512 */
-        assert(ivory_pht_hash_avx512(0U) == ivory_pht_hash(0U));
-    for (uint32_t b = 0U; b < 32U; b++) {
-        uint32_t v = UINT32_C(1) << b;
-        assert(ivory_pht_hash_avx512(v) == ivory_pht_hash(v));
-    }
-    uint64_t rng = UINT64_C(0xA5A55A5AF0F00F0F);
-    for (uint32_t i = 0U; i < 1000000U; i++) {
-        uint32_t vma = (uint32_t)(test_xorshift64(&rng) >> 32);
-        assert(ivory_pht_hash_avx512(vma) == ivory_pht_hash(vma));
-    }
-
-    /* 2. Targeted edge-case 4-entry bucket probe parity */
-    const uint32_t target_vpn = 0x00123456U;
-    IvoryWord bucket[8];
-    IvoryPhtEntry e_ref, e_avx;
-    uint32_t lane_ref = 0U, lane_avx = 0U;
-
-    /* 2a. pht1.ppn == target_vpn in ALL 4 odd lanes must NOT cause a false hit! */
-    for (uint32_t i = 0U; i < 4U; i++) {
-        IvoryPhtEntry pe;
-        pe.pht0.raw = 0U;
-        pe.pht0.bits.vpn = target_vpn + 1U + i;
-        pe.pht0.bits.age = 0x0FU;
-        pe.pht0.bits.pending = 1U;
-        pe.pht0.bits.fault_request = 1U;
-        pe.pht0.bits.data_type = DTP_FIXNUM;
-        pe.pht0.bits.end_collision_chain = (i < 3U) ? 1U : 0U; /* only lane 3 ends chain */
-        pe.pht1.raw = 0U;
-        pe.pht1.bits.ppn = target_vpn; /* adversarial odd-lane match! */
-        pe.pht1.bits.modified = 1U;
-        pe.pht1.bits.write_protect = 1U;
-        pe.pht1.bits.transport_trap = 1U;
-        pe.pht1.bits.ephemeral_reference = 0x0FU;
-        pe.pht1.bits.data_type = DTP_FIXNUM;
-        bucket[i * 2U].raw = pe.pht0.raw;
-        bucket[i * 2U + 1U].raw = pe.pht1.raw;
-    }
-    int rc_ref = ref_pht_probe_bucket_scalar(bucket, target_vpn, &lane_ref, &e_ref);
-    int rc_avx = ivory_pht_probe_bucket_avx512(bucket, target_vpn, &lane_avx, &e_avx);
-    assert(rc_ref == 0 && rc_avx == 0);
-
-    /* 2b. Setting lane 3 end_collision_chain <38> must return 2 (END_CHAIN) */
-    bucket[6].raw |= (UINT64_C(1) << 38);
-    rc_ref = ref_pht_probe_bucket_scalar(bucket, target_vpn, &lane_ref, &e_ref);
-    rc_avx = ivory_pht_probe_bucket_avx512(bucket, target_vpn, &lane_avx, &e_avx);
-    assert(rc_ref == 2 && rc_avx == 2);
-
-    /* 2c. Direct hits in each lane 0..3 with all metadata bits set (age/fault_request/modified/etc.) */
-    for (uint32_t hit_lane = 0U; hit_lane < 4U; hit_lane++) {
-        for (uint32_t i = 0U; i < 4U; i++) {
-            IvoryPhtEntry pe;
-            pe.pht0.raw = 0U;
-            pe.pht0.bits.vpn = (i == hit_lane) ? target_vpn : (target_vpn ^ (0x10U + i));
-            pe.pht0.bits.age = 0x0FU;
-            pe.pht0.bits.pending = 1U;
-            pe.pht0.bits.fault_request = 1U;
-            pe.pht0.bits.data_type = DTP_FIXNUM;
-            pe.pht0.bits.end_collision_chain = 1U;
-            pe.pht1.raw = 0U;
-            pe.pht1.bits.ppn = 0x000040U + i;
-            pe.pht1.bits.modified = 1U;
-            pe.pht1.bits.write_protect = (i & 1U);
-            pe.pht1.bits.transport_trap = 1U;
-            pe.pht1.bits.ephemeral_reference = 0x0AU;
-            pe.pht1.bits.data_type = DTP_FIXNUM;
-            bucket[i * 2U].raw = pe.pht0.raw;
-            bucket[i * 2U + 1U].raw = pe.pht1.raw;
-        }
-        memset(&e_ref, 0, sizeof(e_ref));
-        memset(&e_avx, 0, sizeof(e_avx));
-        rc_ref = ref_pht_probe_bucket_scalar(bucket, target_vpn, &lane_ref, &e_ref);
-        rc_avx = ivory_pht_probe_bucket_avx512(bucket, target_vpn, &lane_avx, &e_avx);
-        assert(rc_ref == 1 && rc_avx == 1);
-        assert(lane_ref == hit_lane && lane_avx == hit_lane);
-        assert(e_ref.pht0.raw == e_avx.pht0.raw && e_ref.pht1.raw == e_avx.pht1.raw);
-    }
-
-    /* 2d. 10,000 randomized 4-entry buckets comparing scalar vs AVX-512 probe */
-    for (uint32_t iter = 0U; iter < 10000U; iter++) {
-        uint32_t q_vpn = (uint32_t)(test_xorshift64(&rng) & UINT64_C(0x00FFFFFF));
-        uint32_t mode = (uint32_t)(test_xorshift64(&rng) % 6U);
-        for (uint32_t i = 0U; i < 4U; i++) {
-            uint64_t r0 = test_xorshift64(&rng) & IVORY_WORD_MASK;
-            uint64_t r1 = test_xorshift64(&rng) & IVORY_WORD_MASK;
-            IvoryPhtEntry pe;
-            pe.pht0.raw = r0;
-            pe.pht1.raw = r1;
-            if (mode < 4U && i == mode) {
-                pe.pht0.bits.vpn = q_vpn;
-            } else if ((uint32_t)pe.pht0.bits.vpn == q_vpn) {
-                pe.pht0.bits.vpn = q_vpn ^ 1U;
-            }
-            if (mode == 5U) {
-                /* Force odd-lane ppn == q_vpn on miss buckets */
-                pe.pht1.bits.ppn = q_vpn;
-            }
-            bucket[i * 2U].raw = pe.pht0.raw;
-            bucket[i * 2U + 1U].raw = pe.pht1.raw;
-        }
-        memset(&e_ref, 0, sizeof(e_ref));
-        memset(&e_avx, 0, sizeof(e_avx));
-        lane_ref = 99U;
-        lane_avx = 99U;
-        rc_ref = ref_pht_probe_bucket_scalar(bucket, q_vpn, &lane_ref, &e_ref);
-        rc_avx = ivory_pht_probe_bucket_avx512(bucket, q_vpn, &lane_avx, &e_avx);
-        assert(rc_ref == rc_avx);
-        if (rc_ref == 1) {
-            assert(lane_ref == lane_avx);
-            assert(e_ref.pht0.raw == e_avx.pht0.raw);
-            assert(e_ref.pht1.raw == e_avx.pht1.raw);
-        }
-    }
-    } /* host_tier >= IVORY_ACCEL_AVX512_C */
-
-    /* 3. End-to-end mem.c PHT lookup & write-sync parity: PORTABLE64 vs AVX2_C vs host_tier */
+    /* End-to-end mem.c PHT lookup & write-sync parity: PORTABLE64 vs AVX2_C vs host_tier */
     const uint8_t tiers[3] = {
         IVORY_ACCEL_PORTABLE64,
         (host_decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C) ? (uint8_t)IVORY_ACCEL_AVX2_C : (uint8_t)IVORY_ACCEL_PORTABLE64,
@@ -1522,7 +1320,7 @@ static void test_avx512_pht_hash_and_bucket_probe_parity(void) {
     assert(results[0][0].raw == results[2][0].raw);
     assert(results[0][1].raw == results[2][1].raw);
 
-    printf("PASS: test_avx512_pht_hash_and_bucket_probe_parity (host_tier=%u)\n",
+    printf("PASS: test_pht_lookup_and_write_sync_across_tiers (host_tier=%u)\n",
            (unsigned)host_tier);
 }
 
@@ -2174,7 +1972,7 @@ int main(void) {
     test_dirty_bitmaps_and_watchpoints();
     test_fast_paths_epoch_and_icache();
     test_pht_hash_dcache_coherence_and_fast_data_read();
-    test_avx512_pht_hash_and_bucket_probe_parity();
+    test_pht_lookup_and_write_sync_across_tiers();
     test_logic_variable_xfrm_and_stack_cache_and_icache_transport();
     test_expansion_banks_and_sparse_backing();
     test_phase_a_code_map_epoch_and_cycle_write_fastpath();

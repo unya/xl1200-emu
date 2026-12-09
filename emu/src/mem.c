@@ -1307,10 +1307,6 @@ bool ivory_mem_peek_vma(const IvoryCpu *cpu, uint32_t vma, IvoryWord *out,
     return true;
 }
 
-static inline uint8_t mem_accel_tier(const IvoryMem *mem) {
-    return ivory_dcache_effective_decode_tier(mem->dcache);
-}
-
 typedef enum PhtProbeResult {
     PHT_PROBE_MISS      = 0,
     PHT_PROBE_HIT       = 1,
@@ -1320,7 +1316,6 @@ typedef enum PhtProbeResult {
 
 static inline PhtProbeResult pht_probe_bucket(IvoryMem *mem, uint32_t base_pma,
                                               uint32_t offset, uint32_t vpn,
-                                              uint8_t accel_tier,
                                               uint32_t *out_entry_pma,
                                               IvoryPhtEntry *out_entry) {
     const IvoryWord *ram = mem->ram;
@@ -1331,24 +1326,6 @@ static inline PhtProbeResult pht_probe_bucket(IvoryMem *mem, uint32_t base_pma,
     if (MEM_LIKELY(ram != NULL && bucket_pma64 + 8U <= (uint64_t)ram_words)) {
         uint32_t bucket_pma = (uint32_t)bucket_pma64;
         const IvoryWord *bucket = &ram[(size_t)bucket_pma];
-        if (ivory_accel_uses_avx512(accel_tier)) {
-            uint32_t lane_idx = 0U;
-            int rc = ivory_pht_probe_bucket_avx512(bucket, vpn, &lane_idx, out_entry);
-            if (rc == 1) {
-                *out_entry_pma = bucket_pma + (lane_idx * 2U);
-                return PHT_PROBE_HIT;
-            }
-            return (rc == 2) ? PHT_PROBE_END_CHAIN : PHT_PROBE_MISS;
-        }
-        if (ivory_accel_uses_avx2(accel_tier)) {
-            uint32_t lane_idx = 0U;
-            int rc = ivory_pht_probe_bucket_avx2(bucket, vpn, &lane_idx, out_entry);
-            if (rc == 1) {
-                *out_entry_pma = bucket_pma + (lane_idx * 2U);
-                return PHT_PROBE_HIT;
-            }
-            return (rc == 2) ? PHT_PROBE_END_CHAIN : PHT_PROBE_MISS;
-        }
         for (uint32_t i = 0U; i < 4U; i++) {
             IvoryPhtEntry entry;
             entry.pht0.raw = bucket[i * 2U].raw & IVORY_WORD_MASK;
@@ -1411,10 +1388,7 @@ static bool pht_search_no_trap(IvoryCpu *cpu, uint32_t vma, uint32_t *out_entry_
     }
 
     IvoryMem *mem = cpu->mem;
-    uint8_t accel_tier = mem_accel_tier(mem);
-    uint32_t initial_hash = ivory_accel_uses_avx512(accel_tier)
-                                ? ivory_pht_hash_avx512(vma)
-                                : ivory_pht_hash(vma);
+    uint32_t initial_hash = ivory_pht_hash(vma);
     uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
     uint32_t num_buckets = (bucket_mask >> 3) + 1U;
     uint32_t state = vpn;
@@ -1424,7 +1398,7 @@ static bool pht_search_no_trap(IvoryCpu *cpu, uint32_t vma, uint32_t *out_entry_
                               ? (initial_hash & bucket_mask)
                               : ((state << 3) & bucket_mask);
 
-        PhtProbeResult res = pht_probe_bucket(mem, base_pma, offset, vpn, accel_tier,
+        PhtProbeResult res = pht_probe_bucket(mem, base_pma, offset, vpn,
                                               out_entry_pma, out_entry);
         if (res == PHT_PROBE_HIT) {
             *out_found = true;
@@ -1464,10 +1438,7 @@ static void pht_sync_write_attributes(IvoryCpu *cpu, uint32_t vma, uint8_t eph_b
     }
 
     IvoryMem *mem = cpu->mem;
-    uint8_t accel_tier = mem_accel_tier(mem);
-    uint32_t initial_hash = ivory_accel_uses_avx512(accel_tier)
-                                ? ivory_pht_hash_avx512(vma)
-                                : ivory_pht_hash(vma);
+    uint32_t initial_hash = ivory_pht_hash(vma);
     uint32_t entry_pma = 0U;
     IvoryPhtEntry pht;
     uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
@@ -1479,7 +1450,7 @@ static void pht_sync_write_attributes(IvoryCpu *cpu, uint32_t vma, uint8_t eph_b
                               ? (initial_hash & bucket_mask)
                               : ((state << 3) & bucket_mask);
 
-        PhtProbeResult res = pht_probe_bucket(mem, base_pma, offset, vpn, accel_tier,
+        PhtProbeResult res = pht_probe_bucket(mem, base_pma, offset, vpn,
                                               &entry_pma, &pht);
         if (res == PHT_PROBE_HIT) {
             pht.pht1.bits.modified = 1U;

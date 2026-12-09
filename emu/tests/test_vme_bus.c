@@ -865,13 +865,11 @@ static void test_phase_a_fullcore_lisp_fast_cons_lockstep(void) {
      */
     const uint8_t max_tier = ivory_host_select_tier();
     const uint8_t dec_tier = ivory_host_select_decode_tier();
-    const uint8_t tiers[7] = {
+    const uint8_t tiers[5] = {
         255U, /* step oracle */
         (uint8_t)IVORY_ACCEL_PORTABLE64,
         (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_C   : (uint8_t)IVORY_ACCEL_PORTABLE64,
         (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_C : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
         max_tier
     };
 
@@ -879,7 +877,7 @@ static void test_phase_a_fullcore_lisp_fast_cons_lockstep(void) {
     uint64_t  ref_insns = 0U;
     memset(ref_results, 0, sizeof(ref_results));
 
-    for (size_t ti = 0U; ti < 7U; ti++) {
+    for (size_t ti = 0U; ti < 5U; ti++) {
         MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
         IvoryMem    *mem   = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
         IvoryCpu    *cpu   = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
@@ -1008,20 +1006,18 @@ static IvoryWord vme_make_array_hdr(IvoryArrayElementType elt_type, uint32_t pac
 
 static void test_phase_b_fullcore_mem_array_asm_lockstep(void) {
     /*
-     * Full-core 6-tier lockstep (step, portable, avx2_c, avx2, avx512_c, avx512)
+     * Full-core 5-tier lockstep (step, portable, avx2_c, avx2, jit)
      * verifying Wave 2.1 READ_DATA_FAST (Zones 0..30 Map-Cache + transport_trap=1),
      * SET-TO-CAR / SET-TO-CDR / SET-TO-CDR-PUSH-CAR, and Wave 2.3 AREF-1 / FAST-AREF-1
      * (ART-Q, ART-8B, ART-16B, ART-STRING, stale EVENT-COUNT) + P-DPB ephemeral barrier!
      */
     const uint8_t max_tier = ivory_host_select_tier();
     const uint8_t dec_tier = ivory_host_select_decode_tier();
-    const uint8_t tiers[7] = {
+    const uint8_t tiers[5] = {
         255U,
         (uint8_t)IVORY_ACCEL_PORTABLE64,
         (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_C   : (uint8_t)IVORY_ACCEL_PORTABLE64,
         (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_C : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
         max_tier
     };
 
@@ -1029,7 +1025,7 @@ static void test_phase_b_fullcore_mem_array_asm_lockstep(void) {
     uint64_t  ref_insns = 0U;
     memset(ref_out, 0, sizeof(ref_out));
 
-    for (size_t ti = 0U; ti < 7U; ti++) {
+    for (size_t ti = 0U; ti < 5U; ti++) {
         MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
         IvoryMem    *mem   = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
         IvoryCpu    *cpu   = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
@@ -1198,13 +1194,11 @@ static void test_option_a_fullcore_asm_lockstep(void) {
      */
     const uint8_t max_tier = ivory_host_select_tier();
     const uint8_t dec_tier = ivory_host_select_decode_tier();
-    const uint8_t tiers[7] = {
+    const uint8_t tiers[5] = {
         255U,
         (uint8_t)IVORY_ACCEL_PORTABLE64,
         (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_C   : (uint8_t)IVORY_ACCEL_PORTABLE64,
         (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_C : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
         max_tier
     };
 
@@ -1216,7 +1210,7 @@ static void test_option_a_fullcore_asm_lockstep(void) {
     memset(ref_page44, 0, sizeof(ref_page44));
     memset(ref_stk, 0, sizeof(ref_stk));
 
-    for (size_t ti = 0U; ti < 7U; ti++) {
+    for (size_t ti = 0U; ti < 5U; ti++) {
         MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
         IvoryMem    *mem   = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
         IvoryCpu    *cpu   = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
@@ -1623,13 +1617,11 @@ static void test_option_b_fullcore_superinsns_lockstep(void) {
      */
     const uint8_t max_tier = ivory_host_select_tier();
     const uint8_t dec_tier = ivory_host_select_decode_tier();
-    const uint8_t tiers[7] = {
+    const uint8_t tiers[5] = {
         255U,
         (uint8_t)IVORY_ACCEL_PORTABLE64,
         (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_C   : (uint8_t)IVORY_ACCEL_PORTABLE64,
         (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_C : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
         max_tier
     };
 
@@ -1638,7 +1630,7 @@ static void test_option_b_fullcore_superinsns_lockstep(void) {
     memset(&ref_cpu, 0, sizeof(ref_cpu));
     memset(ref_page, 0, sizeof(ref_page));
 
-    for (size_t ti = 0U; ti < 7U; ti++) {
+    for (size_t ti = 0U; ti < 5U; ti++) {
         MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
         IvoryMem    *mem   = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
         IvoryCpu    *cpu   = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));
@@ -1750,7 +1742,7 @@ static void test_option_b_fullcore_superinsns_lockstep(void) {
 
 static void test_jit_wave2_fullcore_7tier_lockstep(void) {
     /*
-     * Full-core 7-tier lockstep (step, portable, avx2_c, avx2, avx512_c, avx512, jit)
+     * Full-core 5-tier lockstep (step, portable, avx2_c, avx2, jit)
      * with real mem.o + isa_lisp.o + isa_sys.o + isa_stack.o + cpu_jit_x64*.o,
      * warming up the page so the JIT compiles natively (pages_compiled >= 1) and
      * verifying bit-exact parity across ALL Wave 2 ops:
@@ -1767,13 +1759,11 @@ static void test_jit_wave2_fullcore_7tier_lockstep(void) {
      */
     const uint8_t max_tier = ivory_host_select_tier();
     const uint8_t dec_tier = ivory_host_select_decode_tier();
-    const uint8_t tiers[7] = {
+    const uint8_t tiers[5] = {
         255U,
         (uint8_t)IVORY_ACCEL_PORTABLE64,
         (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_C   : (uint8_t)IVORY_ACCEL_PORTABLE64,
         (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_C : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX512_C) ? (uint8_t)IVORY_ACCEL_AVX512_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
         max_tier
     };
 
@@ -1788,7 +1778,7 @@ static void test_jit_wave2_fullcore_7tier_lockstep(void) {
     memset(ref_p46, 0, sizeof(ref_p46));
     memset(ref_p47, 0, sizeof(ref_p47));
 
-    for (size_t ti = 0U; ti < 7U; ti++) {
+    for (size_t ti = 0U; ti < 5U; ti++) {
         MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
         IvoryMem    *mem   = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
         IvoryCpu    *cpu   = (IvoryCpu *)calloc(1U, sizeof(IvoryCpu));

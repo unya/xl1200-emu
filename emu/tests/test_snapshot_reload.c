@@ -1388,8 +1388,8 @@ static void test_zen4_asm_10m_lockstep_and_reload(const char *so_path) {
     emu_aligned_free(mem_a);
     emu_aligned_free(board_a);
 
-    /* Run B: Zen 4 AVX-512 + ASM hot loop for 5M -> live hot-reload -> 5M (10M total) */
-    set_snap_env_var("IVORY_ACCEL", "avx512");
+    /* Run B: x86-64-v3 AVX2 + ASM hot loop for 5M -> live hot-reload -> 5M (10M total) */
+    set_snap_env_var("IVORY_ACCEL", "avx2");
     IvoryCoreLoader loader_b;
     memset(&loader_b, 0, sizeof(loader_b));
     assert(ivory_core_loader_open(&loader_b, so_path, err, sizeof(err)) == IVORY_OK);
@@ -1477,7 +1477,7 @@ int main(void) {
     /* Test 8 manages its own open/reload/failure/close lifecycle */
     test_dlopen_hot_reload(so_path);
 
-    /* Test 9: 10M genuine fep330/rom.dump lockstep (portable vs avx512 ASM + mid-run reload) */
+    /* Test 9: 10M genuine fep330/rom.dump lockstep (portable vs avx2 ASM + mid-run reload) */
     test_zen4_asm_10m_lockstep_and_reload(so_path);
 
     printf("ALL SNAPSHOT & HOT-RELOAD TESTS PASSED\n");

@@ -71,9 +71,7 @@ typedef enum DiffEngineKind {
     ENGINE_PORTABLE_C  = 1, /* cpu_run_threaded + IVORY_ACCEL_PORTABLE64 */
     ENGINE_AVX2_C      = 2, /* cpu_run_threaded + IVORY_ACCEL_AVX2_C */
     ENGINE_AVX2_ASM    = 3, /* cpu_zen4_loop.S  + IVORY_ACCEL_AVX2_ASM */
-    ENGINE_AVX512_C    = 4, /* cpu_run_threaded + IVORY_ACCEL_AVX512_C */
-    ENGINE_AVX512_ASM  = 5, /* cpu_zen4_loop.S  + IVORY_ACCEL_AVX512_ASM */
-    ENGINE_JIT_X64     = 6  /* cpu_jit_x64.c    + IVORY_ACCEL_JIT_X64 */
+    ENGINE_JIT_X64     = 4  /* cpu_jit_x64.c    + IVORY_ACCEL_JIT_X64 */
 } DiffEngineKind;
 
 static const char *engine_name(DiffEngineKind k) {
@@ -82,8 +80,6 @@ static const char *engine_name(DiffEngineKind k) {
     case ENGINE_PORTABLE_C:  return "portable64-c";
     case ENGINE_AVX2_C:      return "avx2-c";
     case ENGINE_AVX2_ASM:    return "avx2-asm";
-    case ENGINE_AVX512_C:    return "avx512-c";
-    case ENGINE_AVX512_ASM:  return "avx512-asm";
     case ENGINE_JIT_X64:     return "jit-x64";
     default:                 return "unknown";
     }
@@ -95,8 +91,6 @@ static uint8_t engine_accel_tier(DiffEngineKind k) {
     case ENGINE_PORTABLE_C:  return (uint8_t)IVORY_ACCEL_PORTABLE64;
     case ENGINE_AVX2_C:      return (uint8_t)IVORY_ACCEL_AVX2_C;
     case ENGINE_AVX2_ASM:    return (uint8_t)IVORY_ACCEL_AVX2_ASM;
-    case ENGINE_AVX512_C:    return (uint8_t)IVORY_ACCEL_AVX512_C;
-    case ENGINE_AVX512_ASM:  return (uint8_t)IVORY_ACCEL_AVX512_ASM;
     case ENGINE_JIT_X64:     return (uint8_t)IVORY_ACCEL_JIT_X64;
     default:                 return (uint8_t)IVORY_ACCEL_PORTABLE64;
     }
@@ -813,9 +807,8 @@ int main(int argc, char **argv) {
     uint8_t host_tier = 0U;
     uint8_t host_decode_tier = 0U;
     detect_host_tiers(so_path, &host_tier, &host_decode_tier);
-    bool has_avx2   = (host_decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C);
-    bool has_avx512 = (host_decode_tier >= (uint8_t)IVORY_ACCEL_AVX512_C);
-    bool has_jit    = (host_tier >= (uint8_t)IVORY_ACCEL_JIT_X64);
+    bool has_avx2 = (host_decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C);
+    bool has_jit  = (host_tier >= (uint8_t)IVORY_ACCEL_JIT_X64);
 
     DiffRunOpts opts;
     memset(&opts, 0, sizeof(opts));
@@ -844,36 +837,17 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Pair 3: When x86-64-v3 AVX2 ASM tier is available, verify portable64-c vs avx2-asm */
+        /* Pair 3: When x86-64-v3 AVX2 ASM tier is available, verify portable64-c vs avx2-asm + hot-reload */
         if (has_avx2 && host_tier >= (uint8_t)IVORY_ACCEL_AVX2_ASM) {
             DiffRunOpts v3_opts = opts;
-            /* Run mid-run reload on avx2-asm when host has neither AVX-512 nor JIT */
-            v3_opts.do_midrun_reload = (!has_avx512 && !has_jit);
+            v3_opts.do_midrun_reload = true;
             if (!run_lockstep_pair(ENGINE_PORTABLE_C, ENGINE_AVX2_ASM, &v3_opts, NULL, NULL)) {
                 ifep_free(&rom_img);
                 return 1;
             }
         }
 
-        /* Pair 4: When AVX-512 C tier is available, verify portable64-c vs avx512-c */
-        if (has_avx512) {
-            if (!run_lockstep_pair(ENGINE_PORTABLE_C, ENGINE_AVX512_C, &opts, NULL, NULL)) {
-                ifep_free(&rom_img);
-                return 1;
-            }
-        }
-
-        /* Pair 5: When AVX-512 ASM tier is available, verify portable64-c vs avx512-asm + hot-reload */
-        if (has_avx512 && host_tier >= (uint8_t)IVORY_ACCEL_AVX512_ASM) {
-            DiffRunOpts asm_opts = opts;
-            asm_opts.do_midrun_reload = true;
-            if (!run_lockstep_pair(ENGINE_PORTABLE_C, ENGINE_AVX512_ASM, &asm_opts, NULL, NULL)) {
-                ifep_free(&rom_img);
-                return 1;
-            }
-        }
-
-        /* Pair 6: When W^X x86-64 JIT tier is available, verify portable64-c vs jit-x64 + hot-reload */
+        /* Pair 4: When W^X x86-64 JIT tier is available, verify portable64-c vs jit-x64 + hot-reload */
         if (has_jit) {
             DiffRunOpts jit_opts = opts;
             jit_opts.do_midrun_reload = true;
@@ -900,9 +874,7 @@ int main(int argc, char **argv) {
         uint32_t div_pc    = 0U;
         DiffEngineKind cand_k = has_jit
                                     ? ENGINE_JIT_X64
-                                    : (has_avx512
-                                           ? ENGINE_AVX512_ASM
-                                           : (has_avx2 ? ENGINE_AVX2_ASM : ENGINE_PORTABLE_C));
+                                    : (has_avx2 ? ENGINE_AVX2_ASM : ENGINE_PORTABLE_C);
         bool matched = run_lockstep_pair(ENGINE_STEP_ORACLE, cand_k, &bopts, &div_instr, &div_pc);
         assert(!matched);
         assert(div_instr == UINT64_C(4999));

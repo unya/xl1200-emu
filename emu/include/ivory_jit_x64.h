@@ -7,7 +7,7 @@
  *   - emu/src/cpu_jit_x64_stubs.c (pure leaf TU: W^X arena + shared 16 KiB stubs)
  *   - emu/src/cpu_jit_x64.c       (3-pass whole-page basic-block compiler & driver)
  *   - emu/src/cpu_decode.c        (IvoryDcache lifecycle hooks)
- *   - emu/src/cpu_zen4_avx512.c   (ivory_host_select_tier W^X probe)
+ *   - emu/src/cpu_v3_avx2.c       (ivory_host_select_tier W^X probe)
  *   - emu/src/cpu.c               (ivory_cpu_run dispatch & hot-reload guard)
  *
  * Strict W^X invariant: NO memory page is ever simultaneously writable and executable.

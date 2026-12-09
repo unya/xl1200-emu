@@ -1,12 +1,15 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * cpu_v3_avx2.c — x86-64-v3 (AVX2 + BMI1/BMI2) Decoded Page & PHT Probe Kernels
+ * cpu_v3_avx2.c — Stateless Runtime CPUID/XGETBV Dispatch & x86-64-v3 (AVX2) Page Decoder
  *
  * Compiled as an isolated leaf TU with -mavx2 -mbmi -mbmi2 -mlzcnt -mpopcnt -mmovbe
  * (and -fno-lto on ELF) under ISA_MODE=runtime so AVX2 instructions never leak into
- * baseline CORE_OBJS. Under ISA_MODE=portable (-DIVORY_FORCE_PORTABLE=1) or non-x86_64
- * hosts, every entry point compiles cleanly to pure C11 fallbacks.
+ * baseline CORE_OBJS. ivory_host_select_tier(), ivory_host_select_decode_tier(), and
+ * cpu_detect_x64_v3() are pinned to baseline x86-64 (arch=x86-64) so capability
+ * detection never executes BMI/AVX/AVX2 instructions on older CPUs. Under
+ * ISA_MODE=portable (-DIVORY_FORCE_PORTABLE=1) or non-x86_64 hosts, every entry
+ * point compiles cleanly to pure C11 fallbacks.
  *
  * Pure leaf compilation unit with ZERO mutable static globals (.data == 0, .bss == 0).
  *
@@ -18,11 +21,21 @@
 
 #include "emu_os.h"
 #include "ivory_emu.h"
+#include "ivory_jit_x64.h"
 
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+#include <cpuid.h>
 #include <immintrin.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define IVORY_BASELINE_X64 __attribute__((target("arch=x86-64,no-bmi,no-bmi2,no-avx,no-avx2,no-lzcnt,no-popcnt,no-movbe")))
+#else
+#define IVORY_BASELINE_X64
+#endif
 
 /*
  * Exact 1:1 256-bit mirror of cpu_decode.c's 219 implemented packed opcodes
@@ -94,39 +107,92 @@ static const uint64_t K_AVX2_NON_NULL_PTR_DTP_MASK =
     (UINT64_C(1) << DTP_CALL_INDIRECT_PREFETCH)       |
     (UINT64_C(1) << DTP_CALL_GENERIC_PREFETCH);
 
-int ivory_pht_probe_bucket_avx2(const IvoryWord *bucket, uint32_t vpn,
-                                uint32_t *out_lane_idx, IvoryPhtEntry *out_entry) {
-    if (!bucket) {
-        return 0;
-    }
-    const __m256i vmask   = _mm256_set1_epi64x((long long)UINT64_C(0x00000000FFFFFF00));
-    const __m256i vtarget = _mm256_set1_epi64x((long long)((uint64_t)(vpn & UINT32_C(0x00FFFFFF)) << 8));
-
-    __m256i b0 = _mm256_loadu_si256((const __m256i *)&bucket[0]);
-    __m256i b1 = _mm256_loadu_si256((const __m256i *)&bucket[4]);
-
-    __m256i c0 = _mm256_cmpeq_epi64(_mm256_and_si256(b0, vmask), vtarget);
-    __m256i c1 = _mm256_cmpeq_epi64(_mm256_and_si256(b1, vmask), vtarget);
-
-    int m0 = _mm256_movemask_pd(_mm256_castsi256_pd(c0)) & 0x5;
-    int m1 = _mm256_movemask_pd(_mm256_castsi256_pd(c1)) & 0x5;
-    unsigned hit = (unsigned)(m0 | (m1 << 4)); /* bits 0, 2, 4, or 6 */
-
-    if (hit != 0U) {
-        uint32_t bit_idx = (uint32_t)__builtin_ctz(hit);
-        if (out_lane_idx) {
-            *out_lane_idx = bit_idx >> 1;
-        }
-        if (out_entry) {
-            out_entry->pht0.raw = bucket[bit_idx].raw & IVORY_WORD_MASK;
-            out_entry->pht1.raw = bucket[bit_idx + 1U].raw & IVORY_WORD_MASK;
-        }
-        return 1;
+static IVORY_BASELINE_X64 bool cpu_detect_x64_v3(void) {
+    unsigned int eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+    unsigned int max_leaf = __get_cpuid_max(0U, NULL);
+    if (max_leaf < 7U) {
+        return false;
     }
 
-    IvoryPhtEntry last;
-    last.pht0.raw = bucket[6].raw & IVORY_WORD_MASK;
-    return (last.pht0.bits.end_collision_chain != 0U) ? 2 : 0;
+    if (!__get_cpuid(1U, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    /* Leaf 1 ECX: SSE3(0), SSSE3(9), FMA(12), CX16(13), SSE4.1(19), SSE4.2(20),
+     * MOVBE(22), POPCNT(23), XSAVE(26), OSXSAVE(27), AVX(28), F16C(29) */
+    const uint32_t req_l1_ecx = (1U << 0)  | (1U << 9)  | (1U << 12) | (1U << 13) |
+                                (1U << 19) | (1U << 20) | (1U << 22) | (1U << 23) |
+                                (1U << 26) | (1U << 27) | (1U << 28) | (1U << 29);
+    if ((ecx & req_l1_ecx) != req_l1_ecx) {
+        return false;
+    }
+
+    uint32_t xcr0_lo = 0U, xcr0_hi = 0U;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0U));
+    (void)xcr0_hi;
+    /* Verify OS saves XMM (1) and YMM (2) state */
+    if ((xcr0_lo & UINT32_C(0x06)) != UINT32_C(0x06)) {
+        return false;
+    }
+
+    __cpuid_count(7U, 0U, eax, ebx, ecx, edx);
+    /* Leaf 7.0 EBX: BMI1(3), AVX2(5), BMI2(8) */
+    const uint32_t req_l7_ebx = (1U << 3) | (1U << 5) | (1U << 8);
+    if ((ebx & req_l7_ebx) != req_l7_ebx) {
+        return false;
+    }
+
+    /* Extended leaf 0x80000001 ECX: LAHF/SAHF(0), ABM/LZCNT(5) */
+    unsigned int max_ext = __get_cpuid_max(0x80000000U, NULL);
+    if (max_ext < 0x80000001U) {
+        return false;
+    }
+    if (!__get_cpuid(0x80000001U, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    const uint32_t req_ext_ecx = (1U << 0) | (1U << 5);
+    return (ecx & req_ext_ecx) == req_ext_ecx;
+}
+
+IVORY_BASELINE_X64 uint8_t ivory_host_select_decode_tier(void) {
+    if (cpu_detect_x64_v3()) {
+        return (uint8_t)IVORY_ACCEL_AVX2_C;
+    }
+    return (uint8_t)IVORY_ACCEL_PORTABLE64;
+}
+
+IVORY_BASELINE_X64 uint8_t ivory_host_select_tier(void) {
+    const char *env = getenv("IVORY_ACCEL");
+    if (env != NULL && env[0] != '\0') {
+        if (strcmp(env, "portable") == 0) {
+            return (uint8_t)IVORY_ACCEL_PORTABLE64;
+        }
+        if (strcmp(env, "avx2_c") == 0 || strcmp(env, "v3_c") == 0 ||
+            strcmp(env, "avx512_c") == 0) {
+            return cpu_detect_x64_v3() ? (uint8_t)IVORY_ACCEL_AVX2_C
+                                       : (uint8_t)IVORY_ACCEL_PORTABLE64;
+        }
+        if (strcmp(env, "avx2") == 0 || strcmp(env, "v3") == 0 ||
+            strcmp(env, "avx512") == 0) {
+            return cpu_detect_x64_v3() ? (uint8_t)IVORY_ACCEL_AVX2_ASM
+                                       : (uint8_t)IVORY_ACCEL_PORTABLE64;
+        }
+        if (strcmp(env, "jit") == 0 || strcmp(env, "auto") == 0) {
+            if (cpu_detect_x64_v3() && ivory_jit_probe_wx()) {
+                return (uint8_t)IVORY_ACCEL_JIT_X64;
+            }
+            if (cpu_detect_x64_v3()) {
+                return (uint8_t)IVORY_ACCEL_AVX2_ASM;
+            }
+            return (uint8_t)IVORY_ACCEL_PORTABLE64;
+        }
+    }
+    if (cpu_detect_x64_v3() && ivory_jit_probe_wx()) {
+        return (uint8_t)IVORY_ACCEL_JIT_X64;
+    }
+    if (cpu_detect_x64_v3()) {
+        return (uint8_t)IVORY_ACCEL_AVX2_ASM;
+    }
+    return (uint8_t)IVORY_ACCEL_PORTABLE64;
 }
 
 void ivory_decode_page_avx2(IvoryDecodedPage *dp, uint32_t ppn_tag,
@@ -395,30 +461,12 @@ void ivory_decode_page_avx2(IvoryDecodedPage *dp, uint32_t ppn_tag,
 
 #else /* !defined(__x86_64__) || defined(IVORY_FORCE_PORTABLE) */
 
-int ivory_pht_probe_bucket_avx2(const IvoryWord *bucket, uint32_t vpn,
-                                uint32_t *out_lane_idx, IvoryPhtEntry *out_entry) {
-    if (!bucket) {
-        return 0;
-    }
-    uint32_t target_vpn = vpn & UINT32_C(0x00FFFFFF);
-    for (uint32_t i = 0U; i < 4U; i++) {
-        IvoryPhtEntry entry;
-        entry.pht0.raw = bucket[i * 2U].raw & IVORY_WORD_MASK;
-        if ((uint32_t)entry.pht0.bits.vpn == target_vpn) {
-            entry.pht1.raw = bucket[i * 2U + 1U].raw & IVORY_WORD_MASK;
-            if (out_lane_idx) {
-                *out_lane_idx = i;
-            }
-            if (out_entry) {
-                *out_entry = entry;
-            }
-            return 1;
-        }
-        if (i == 3U && entry.pht0.bits.end_collision_chain != 0U) {
-            return 2;
-        }
-    }
-    return 0;
+uint8_t ivory_host_select_decode_tier(void) {
+    return (uint8_t)IVORY_ACCEL_PORTABLE64;
+}
+
+uint8_t ivory_host_select_tier(void) {
+    return (uint8_t)IVORY_ACCEL_PORTABLE64;
 }
 
 void ivory_decode_page_avx2(IvoryDecodedPage *dp, uint32_t ppn_tag,
