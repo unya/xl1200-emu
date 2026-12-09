@@ -1418,6 +1418,39 @@ static void test_irq_mask_comp_modes_and_hardening(void) {
     printf("  [PASS] test_irq_mask_comp_modes_and_hardening\n");
 }
 
+static void test_option_a_ft_nosync_vram(void) {
+    TestRig rig;
+    rig_init(&rig);
+
+    const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE; /* 0x20000000 */
+    assert(vme_framethrower_attach(rig.board, base, 64U, 32U, false, NULL) == IVORY_OK);
+    io_write32(rig.board, MERLIN_VME_DIRECT_AM_PMA, base >> 30);
+
+    /* Segment 0 < FT_WORD_GLOBAL_BASE (0x00700000): pure VRAM/DP -> nosync = true */
+    assert(vme_bus_is_nosync_vram(rig.board->vme, ft_mode_addr(base, 0U, 0U)) == true);
+    assert(vme_bus_is_nosync_vram(rig.board->vme, ft_mode_addr(base, 0U, FT_WORD_GLOBAL_BASE - 1U)) == true);
+    /* Segments 1..7: pure VRAM/DP -> nosync = true */
+    assert(vme_bus_is_nosync_vram(rig.board->vme, ft_mode_addr(base, 1U, 0U)) == true);
+    assert(vme_bus_is_nosync_vram(rig.board->vme, ft_mode_addr(base, 6U, 0x000100U)) == true);
+    assert(vme_bus_is_nosync_vram(rig.board->vme, ft_mode_addr(base, 7U, 0x00FFFFU)) == true);
+    /* Global broadcast (>= 0x00700000) & local device space (>= 0x00800000) -> nosync = false */
+    assert(vme_bus_is_nosync_vram(rig.board->vme, ft_global_addr(base, 0U)) == false);
+    assert(vme_bus_is_nosync_vram(rig.board->vme, ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL)) == false);
+    assert(vme_bus_is_nosync_vram(rig.board->vme, ft_local_addr(base, 0U, 0x000000U)) == false);
+
+    /* Direct PMA wrapper & hot-reload rebind_ops parity */
+    assert(vme_bus_direct_pma_is_nosync_vram(rig.board->vme,
+                                             vme_direct_pma(ft_mode_addr(base, 6U, 0U), VME_SHUFFLE_NONE)) == true);
+    assert(vme_bus_direct_pma_is_nosync_vram(rig.board->vme,
+                                             vme_direct_pma(ft_local_addr(base, 0U, FT_DEV_MAIN_CONTROL), VME_SHUFFLE_NONE)) == false);
+    vme_bus_rebind_ops(rig.board->vme);
+    assert(vme_bus_is_nosync_vram(rig.board->vme, ft_mode_addr(base, 6U, 0U)) == true);
+    assert(vme_bus_is_nosync_vram(rig.board->vme, ft_global_addr(base, 0U)) == false);
+
+    rig_destroy(&rig);
+    printf("  [PASS] test_option_a_ft_nosync_vram\n");
+}
+
 int main(void) {
     printf("Running Symbolics FrameThrower (Photon Rev 2 + AVP) unit tests...\n");
     test_milestone_4a_ccu_probe_ramdac_vblank_irq();
@@ -1425,6 +1458,7 @@ int main(void) {
     test_milestone_4c_command_queue_hle();
     test_shuffle_global_and_snapshot_roundtrip();
     test_irq_mask_comp_modes_and_hardening();
+    test_option_a_ft_nosync_vram();
     printf("All FrameThrower unit tests PASSED.\n");
     return 0;
 }

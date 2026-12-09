@@ -729,11 +729,33 @@ IvoryStatus ivory_mem_raw_write_pma(IvoryMem *mem, uint32_t pma, IvoryWord val) 
 static bool pht_search_no_trap(IvoryCpu *cpu, uint32_t vma, uint32_t *out_entry_pma,
                                IvoryPhtEntry *out_entry, bool *out_found);
 
+static inline void ic_map_plru_touch(uint8_t *plru, uint32_t way) {
+    uint8_t b = *plru;
+    switch (way) {
+    case 0U: b = (uint8_t)((b | 0x01U) | 0x02U); break;
+    case 1U: b = (uint8_t)((b | 0x01U) & ~0x02U); break;
+    case 2U: b = (uint8_t)((b & ~0x01U) | 0x04U); break;
+    default: b = (uint8_t)((b & ~0x01U) & ~0x04U); break;
+    }
+    *plru = b;
+}
+
+static inline uint32_t ic_map_plru_victim(uint8_t b) {
+    if ((b & 0x01U) == 0U) {
+        return (b & 0x02U) ? 1U : 0U;
+    }
+    return (b & 0x04U) ? 3U : 2U;
+}
+
 void ivory_mem_invalidate_map_cache(IvoryMem *mem) {
     if (!mem) {
         return;
     }
     memset(mem->map_cache, 0, sizeof(mem->map_cache));
+    if (mem->dcache != NULL) {
+        memset(mem->dcache->ic_map_cache, 0, sizeof(mem->dcache->ic_map_cache));
+        memset(mem->dcache->ic_map_plru, 0, sizeof(mem->dcache->ic_map_plru));
+    }
     ivory_dcache_flush(mem->dcache);
     mem->map_epoch++;
     mem->code_map_epoch++;
@@ -746,14 +768,31 @@ void ivory_mem_invalidate_map_entry(IvoryMem *mem, uint32_t vma) {
     uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
     uint32_t idx = vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U);
     IvoryMapCacheEntry *entry = &mem->map_cache[idx];
+    bool code_invalidated = false;
+
     if (entry->valid && entry->vpn == vpn) {
-        bool was_icache = entry->used_for_icache;
+        if (mem->dcache == NULL && entry->used_for_icache) {
+            code_invalidated = true;
+        }
         entry->valid = false;
         entry->used_for_icache = false;
         entry->host_page = NULL;
-        if (was_icache) {
-            mem->code_map_epoch++;
+    }
+
+    if (mem->dcache != NULL) {
+        uint32_t ic_set = vpn & (IVORY_IC_MAP_SETS - 1U);
+        IvoryIcMapEntry *ways = mem->dcache->ic_map_cache[ic_set];
+        for (uint32_t w = 0U; w < IVORY_IC_MAP_WAYS; w++) {
+            if (ways[w].host_page != NULL && ways[w].vpn == vpn) {
+                ways[w].host_page = NULL;
+                ways[w].ppn_tag = IVORY_DCACHE_EMPTY_PPN;
+                code_invalidated = true;
+            }
         }
+    }
+
+    if (code_invalidated) {
+        mem->code_map_epoch++;
     }
     mem->map_epoch++;
 }
@@ -767,17 +806,6 @@ void ivory_mem_load_map_entry(IvoryMem *mem, uint32_t vma, uint32_t pht1_raw,
     uint32_t idx = vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U);
     IvoryMapCacheEntry *entry = &mem->map_cache[idx];
 
-    if (only_if_matching && (!entry->valid || entry->vpn != vpn)) {
-        return;
-    }
-
-    bool old_valid         = entry->valid;
-    bool old_icache        = entry->used_for_icache;
-    uint32_t old_vpn       = entry->vpn;
-    uint32_t old_ppn       = entry->ppn;
-    bool old_tt            = entry->transport_trap;
-    IvoryWord *old_host_pg = entry->host_page;
-
     uint32_t new_ppn       = (pht1_raw >> 8) & UINT32_C(0x00FFFFFF);
     bool new_modified      = ((pht1_raw >> 7) & 1U) != 0U;
     bool new_write_protect = ((pht1_raw >> 6) & 1U) != 0U;
@@ -788,26 +816,80 @@ void ivory_mem_load_map_entry(IvoryMem *mem, uint32_t vma, uint32_t pht1_raw,
                                  ? ivory_mem_resolve_pma_page(mem, new_ppn)
                                  : NULL;
 
+    bool data_matched = (entry->valid && entry->vpn == vpn);
+    bool data_updated = !only_if_matching || data_matched;
     bool code_mapping_changed = false;
-    if (old_valid && old_icache) {
-        if (old_vpn != vpn || old_ppn != new_ppn ||
-            old_tt != new_tt || old_host_pg != new_host_pg) {
-            code_mapping_changed = true;
+
+    if (mem->dcache != NULL) {
+        /*
+         * Split I/D Map Cache coherence: data reloads into mem->map_cache NEVER
+         * evict dcache->ic_map_cache entries and NEVER bump code_map_epoch.
+         * Update ic_map_cache ONLY if `vpn` is already present in ic_map_cache
+         * (including when only_if_matching==true even if data TLB evicted `vpn`).
+         */
+        uint32_t new_ppn_tag = new_ppn | (new_tt ? IVORY_DCACHE_TT_FLAG : 0U);
+        uint32_t ic_set = vpn & (IVORY_IC_MAP_SETS - 1U);
+        IvoryIcMapEntry *ways = mem->dcache->ic_map_cache[ic_set];
+        for (uint32_t w = 0U; w < IVORY_IC_MAP_WAYS; w++) {
+            if (ways[w].host_page != NULL && ways[w].vpn == vpn) {
+                if (new_host_pg == NULL) {
+                    ways[w].host_page = NULL;
+                    ways[w].ppn_tag = IVORY_DCACHE_EMPTY_PPN;
+                    code_mapping_changed = true;
+                } else if (ways[w].ppn_tag != new_ppn_tag ||
+                           ways[w].host_page != new_host_pg) {
+                    ways[w].ppn_tag = new_ppn_tag;
+                    ways[w].host_page = new_host_pg;
+                    code_mapping_changed = true;
+                }
+            }
         }
+
+        if (data_updated) {
+            entry->vpn             = vpn;
+            entry->ppn             = new_ppn;
+            entry->modified        = new_modified;
+            entry->write_protect   = new_write_protect;
+            entry->cache_inhibit   = new_cache_inhibit;
+            entry->transport_trap  = new_tt;
+            entry->ephemeral_ref   = new_eph_ref;
+            entry->valid           = true;
+            entry->host_page       = new_host_pg;
+            entry->used_for_icache = false;
+        }
+    } else {
+        if (!data_updated) {
+            return;
+        }
+        bool old_valid         = entry->valid;
+        bool old_icache        = entry->used_for_icache;
+        uint32_t old_vpn       = entry->vpn;
+        uint32_t old_ppn       = entry->ppn;
+        bool old_tt            = entry->transport_trap;
+        IvoryWord *old_host_pg = entry->host_page;
+
+        if (old_valid && old_icache) {
+            if (old_vpn != vpn || old_ppn != new_ppn ||
+                old_tt != new_tt || old_host_pg != new_host_pg) {
+                code_mapping_changed = true;
+            }
+        }
+
+        entry->vpn             = vpn;
+        entry->ppn             = new_ppn;
+        entry->modified        = new_modified;
+        entry->write_protect   = new_write_protect;
+        entry->cache_inhibit   = new_cache_inhibit;
+        entry->transport_trap  = new_tt;
+        entry->ephemeral_ref   = new_eph_ref;
+        entry->valid           = true;
+        entry->host_page       = new_host_pg;
+        entry->used_for_icache = (old_valid && old_icache && !code_mapping_changed);
     }
 
-    entry->vpn             = vpn;
-    entry->ppn             = new_ppn;
-    entry->modified        = new_modified;
-    entry->write_protect   = new_write_protect;
-    entry->cache_inhibit   = new_cache_inhibit;
-    entry->transport_trap  = new_tt;
-    entry->ephemeral_ref   = new_eph_ref;
-    entry->valid           = true;
-    entry->host_page       = new_host_pg;
-    entry->used_for_icache = (old_valid && old_icache && !code_mapping_changed);
-
-    mem->map_epoch++;
+    if (data_updated || code_mapping_changed) {
+        mem->map_epoch++;
+    }
     if (code_mapping_changed) {
         mem->code_map_epoch++;
     }
@@ -880,6 +962,96 @@ const IvoryWord *ivory_mem_resolve_icache_page(IvoryCpu *cpu, uint32_t vma,
     }
 
     uint32_t vpn = vma >> IVORY_PAGE_OFFSET_BITS;
+    if (MEM_LIKELY(mem->dcache != NULL)) {
+        IvoryDcache *dcache = mem->dcache;
+        uint32_t ic_set = vpn & (IVORY_IC_MAP_SETS - 1U);
+        IvoryIcMapEntry *ways = dcache->ic_map_cache[ic_set];
+
+        /* 1. Fast hit in dedicated 4-way Instruction Map Cache (decoupled from data TLB) */
+        for (uint32_t w = 0U; w < IVORY_IC_MAP_WAYS; w++) {
+            if (ways[w].host_page != NULL && ways[w].vpn == vpn) {
+                ic_map_plru_touch(&dcache->ic_map_plru[ic_set], w);
+                if (out_epoch) {
+                    *out_epoch = mem->code_map_epoch;
+                }
+                if (out_ppn_tag) {
+                    *out_ppn_tag = ways[w].ppn_tag;
+                }
+                return ways[w].host_page;
+            }
+        }
+
+        /* 2. Miss: borrow existing valid translation from data map_cache if present,
+         *    otherwise walk PHT without disturbing data entries in mem->map_cache. */
+        const IvoryWord *host_page = NULL;
+        uint32_t ppn_tag = IVORY_DCACHE_EMPTY_PPN;
+        const IvoryMapCacheEntry *mc = &mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
+        if (mc->valid && mc->vpn == vpn) {
+            if (mc->host_page == NULL) {
+                return NULL;
+            }
+            host_page = mc->host_page;
+            ppn_tag = (mc->ppn & UINT32_C(0x00FFFFFF)) |
+                      (mc->transport_trap ? IVORY_DCACHE_TT_FLAG : 0U);
+        } else {
+            uint32_t entry_pma = 0U;
+            IvoryPhtEntry pht;
+            bool found = false;
+            if (!pht_search_no_trap(cpu, vma, &entry_pma, &pht, &found) ||
+                !found || pht.pht0.bits.fault_request != 0U) {
+                return NULL;
+            }
+            if (pht.pht0.bits.age != 0U) {
+                pht.pht0.bits.age = 0U;
+                IvoryWord updated0 = { .raw = pht.pht0.raw };
+                if (ivory_mem_raw_write_pma(mem, entry_pma, updated0) != IVORY_OK) {
+                    return NULL;
+                }
+            }
+            uint32_t pht1_raw = (uint32_t)pht.pht1.raw;
+            uint32_t new_ppn = (pht1_raw >> 8) & UINT32_C(0x00FFFFFF);
+            bool new_cache_inhibit = ((pht1_raw >> 5) & 1U) != 0U;
+            bool new_tt = ((pht1_raw >> 4) & 1U) != 0U;
+            uint32_t reloads = cpu->scratchpad[IVORY_REG_COUNT_MAP_RELOADS - 01000].q.pointer + 1U;
+            cpu->scratchpad[IVORY_REG_COUNT_MAP_RELOADS - 01000] =
+                ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, reloads);
+            if (new_cache_inhibit) {
+                return NULL;
+            }
+            host_page = ivory_mem_resolve_pma_page(mem, new_ppn);
+            if (host_page == NULL) {
+                return NULL;
+            }
+            ppn_tag = new_ppn | (new_tt ? IVORY_DCACHE_TT_FLAG : 0U);
+        }
+
+        /* 3. Insert into 4-way ic_map_cache; only bump code_map_epoch if evicting a live code slot */
+        uint32_t victim = IVORY_IC_MAP_WAYS;
+        for (uint32_t w = 0U; w < IVORY_IC_MAP_WAYS; w++) {
+            if (ways[w].host_page == NULL) {
+                victim = w;
+                break;
+            }
+        }
+        if (victim == IVORY_IC_MAP_WAYS) {
+            victim = ic_map_plru_victim(dcache->ic_map_plru[ic_set]);
+            /* Evicting a tracked code VPN: bump code_map_epoch so asm_l0/ic_l0 cannot retain it */
+            mem->code_map_epoch++;
+        }
+        ways[victim].vpn = vpn;
+        ways[victim].ppn_tag = ppn_tag;
+        ways[victim].host_page = host_page;
+        ic_map_plru_touch(&dcache->ic_map_plru[ic_set], victim);
+
+        if (out_epoch) {
+            *out_epoch = mem->code_map_epoch;
+        }
+        if (out_ppn_tag) {
+            *out_ppn_tag = ppn_tag;
+        }
+        return host_page;
+    }
+
     IvoryMapCacheEntry *mc = &mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
     if (MEM_UNLIKELY(!mc->valid || mc->vpn != vpn)) {
         uint32_t entry_pma = 0U;
@@ -1092,10 +1264,24 @@ bool ivory_mem_peek_vma(const IvoryCpu *cpu, uint32_t vma, IvoryWord *out,
             pma = (mc->ppn << IVORY_PAGE_OFFSET_BITS) | (vma & 0xFFU);
             have_pma = true;
         } else {
-            uint32_t ppn = 0U;
-            if (pht_peek_ppn(cpu, vma, &ppn)) {
-                pma = (ppn << IVORY_PAGE_OFFSET_BITS) | (vma & 0xFFU);
-                have_pma = true;
+            if (mem->dcache != NULL) {
+                const IvoryIcMapEntry *ways =
+                    mem->dcache->ic_map_cache[vpn & (IVORY_IC_MAP_SETS - 1U)];
+                for (uint32_t w = 0U; w < IVORY_IC_MAP_WAYS; w++) {
+                    if (ways[w].host_page != NULL && ways[w].vpn == vpn) {
+                        uint32_t ic_ppn = ways[w].ppn_tag & UINT32_C(0x00FFFFFF);
+                        pma = (ic_ppn << IVORY_PAGE_OFFSET_BITS) | (vma & 0xFFU);
+                        have_pma = true;
+                        break;
+                    }
+                }
+            }
+            if (!have_pma) {
+                uint32_t ppn = 0U;
+                if (pht_peek_ppn(cpu, vma, &ppn)) {
+                    pma = (ppn << IVORY_PAGE_OFFSET_BITS) | (vma & 0xFFU);
+                    have_pma = true;
+                }
             }
         }
     }

@@ -1038,12 +1038,22 @@ static void test_fast_paths_epoch_and_icache(void) {
     assert(pg == &mem.boot_prom[0x100U] && ic_ep == mem.code_map_epoch &&
            ic_ppn == (IVORY_DCACHE_PROM_SENTINEL | 1U));
 
-    /* Mapped RAM page */
+    /* Mapped RAM page (Split I/D: resolves into dcache->ic_map_cache) */
     pg = ivory_mem_resolve_icache_page(&cpu, vma + 0x12U, &ic_ep, &ic_ppn);
     assert(pg == &mem.ram[pma_base] && ic_ep == mem.code_map_epoch && ic_ppn == ppn);
-    assert(mem.map_cache[mc_idx].used_for_icache == true);
+    {
+        uint32_t ic_set = (vma >> IVORY_PAGE_OFFSET_BITS) & (IVORY_IC_MAP_SETS - 1U);
+        bool found_ic = false;
+        for (uint32_t w = 0U; w < IVORY_IC_MAP_WAYS; w++) {
+            if (mem.dcache->ic_map_cache[ic_set][w].host_page == &mem.ram[pma_base] &&
+                mem.dcache->ic_map_cache[ic_set][w].vpn == (vma >> IVORY_PAGE_OFFSET_BITS)) {
+                found_ic = true;
+            }
+        }
+        assert(found_ic);
+    }
 
-    /* After invalidating a used_for_icache map entry, code_map_epoch advances;
+    /* After invalidating a cached code map entry, code_map_epoch advances;
      * since vma is still resident in PHT, resolve_icache_page reloads it cleanly! */
     ivory_mem_invalidate_map_entry(&mem, vma);
     assert(mem.code_map_epoch != ic_ep);
@@ -1940,13 +1950,12 @@ static void test_phase_a_code_map_epoch_and_cycle_write_fastpath(void) {
     ivory_mem_invalidate_map_entry(&mem, data_vma2);
     assert(mem.code_map_epoch == code_ep0);
 
-    /* Resolving code_vma1 via icache handles mc_miss from PHT, sets used_for_icache=1, returns TT_FLAG */
+    /* Resolving code_vma1 via icache handles mc_miss from PHT, populates dcache->ic_map_cache, returns TT_FLAG */
     uint64_t ic_ep = 0U;
     uint32_t ic_ppn = 0U;
     const IvoryWord *cpg = ivory_mem_resolve_icache_page(&cpu, code_vma1, &ic_ep, &ic_ppn);
     assert(cpg == &mem.ram[ppn_c1 << 8]);
     assert(ic_ppn == (ppn_c1 | IVORY_DCACHE_TT_FLAG));
-    assert(mem.map_cache[0x2AU].used_for_icache == true);
     assert(mem.code_map_epoch == code_ep0); /* Initial load into empty slot doesn't invalidate prior code */
 
     /* Fault-request PHT entry MUST return NULL from resolve_icache_page without trapping */
@@ -1954,18 +1963,21 @@ static void test_phase_a_code_map_epoch_and_cycle_write_fastpath(void) {
     assert(ivory_mem_resolve_icache_page(&cpu, fault_vma, &ic_ep, &ic_ppn) == NULL);
     assert(g_trap_calls == 0U);
 
-    /* Evicting a used_for_icache entry with code_evict MUST bump code_map_epoch! */
+    /* Split I/D (Option A): data reload on colliding map_cache slot 0x2A MUST NOT bump code_map_epoch! */
     assert(ivory_mem_cycle_read(&cpu, code_evict, DTP_LOCATIVE, IVORY_MEM_DATA_READ, &out, NULL) == IVORY_OK);
+    assert(mem.code_map_epoch == code_ep0);
+
+    /* Explicit load_map_entry on code_vma1 changing transport_trap 1->0 -> MUST bump code_map_epoch
+     * even when data map_cache slot 0x2A holds code_evict (only_if_matching == true)! */
+    ivory_mem_load_map_entry(&mem, code_vma1, make_pht1_raw(ppn_c1, true, false, false, false, 0U), true);
     assert(mem.code_map_epoch > code_ep0);
     uint64_t code_ep1 = mem.code_map_epoch;
 
-    /* Re-resolve code_vma1, then change its transport_trap 1->0 -> MUST bump code_map_epoch */
+    /* Re-resolve code_vma1 -> now reflects transport_trap=0; identical load_map_entry does NOT bump */
     assert(ivory_mem_resolve_icache_page(&cpu, code_vma1, &ic_ep, &ic_ppn) == &mem.ram[ppn_c1 << 8]);
-    assert(mem.map_cache[0x2AU].used_for_icache == true);
-    uint64_t code_ep2 = mem.code_map_epoch;
+    assert(ic_ppn == ppn_c1);
     ivory_mem_load_map_entry(&mem, code_vma1, make_pht1_raw(ppn_c1, true, false, false, false, 0U), false);
-    assert(mem.code_map_epoch > code_ep2);
-    assert(code_ep2 >= code_ep1);
+    assert(mem.code_map_epoch == code_ep1);
 
     /* 2. ivory_mem_cycle_write() fast path vs slow paths (Wave 2.4a) */
     uint32_t wr_vma = 0x10005000U;
@@ -2041,6 +2053,117 @@ static void test_phase_a_code_map_epoch_and_cycle_write_fastpath(void) {
     printf("PASS: test_phase_a_code_map_epoch_and_cycle_write_fastpath\n");
 }
 
+static bool ic_map_has_vpn(const IvoryMem *mem, uint32_t vpn, uint32_t *out_ppn_tag) {
+    if (!mem || !mem->dcache) {
+        return false;
+    }
+    uint32_t set = vpn & (IVORY_IC_MAP_SETS - 1U);
+    for (uint32_t w = 0U; w < IVORY_IC_MAP_WAYS; w++) {
+        const IvoryIcMapEntry *e = &mem->dcache->ic_map_cache[set][w];
+        if (e->host_page != NULL && e->vpn == vpn) {
+            if (out_ppn_tag) {
+                *out_ppn_tag = e->ppn_tag;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_option_a_split_id_map_cache_and_vram_dirty(void) {
+    IvoryMem mem;
+    MerlinBoard board;
+    IvoryCpu cpu;
+    setup_env(&mem, &board, &cpu);
+
+    uint32_t pht_pma = 0x00070000U;
+    uint32_t num_buckets = 64U;
+    init_test_pht(&cpu, pht_pma, num_buckets);
+    uint32_t bucket_mask = (num_buckets - 1U) << 3;
+
+    /* 1. Seed a code page in Zone 2 via PHT and resolve into ic_map_cache */
+    uint32_t code_vma = 0x10002500U;
+    uint32_t code_vpn = code_vma >> 8;
+    uint32_t code_ppn = 0x0050U;
+    write_pht_slot(&mem, pht_pma, ivory_pht_hash(code_vma) & bucket_mask, 0U,
+                   code_vpn, 0U, false, true, code_ppn, true, false, false, 0U);
+    uint64_t ic_ep = 0U;
+    uint32_t ic_ppn = 0U;
+    uint64_t ep0 = mem.code_map_epoch;
+    assert(ivory_mem_resolve_icache_page(&cpu, code_vma, &ic_ep, &ic_ppn) == &mem.ram[code_ppn << 8]);
+    assert(ic_ppn == code_ppn);
+    assert(mem.code_map_epoch == ep0);
+    assert(ic_map_has_vpn(&mem, code_vpn, &ic_ppn) && ic_ppn == code_ppn);
+
+    /* 2. Fill & evict ALL 1024 data map_cache slots twice (2048 distinct data VPNs).
+     *    code_map_epoch MUST stay unchanged and code_vpn MUST stay cached in ic_map_cache! */
+    for (uint32_t i = 0U; i < IVORY_EMU_MAP_CACHE_SIZE * 2U; i++) {
+        uint32_t dvma = UINT32_C(0x18000000) | (i << 8);
+        uint32_t dppn = 0x0060U + (i & 0x3FU);
+        ivory_mem_load_map_entry(&mem, dvma, make_pht1_raw(dppn, true, false, false, false, 0U), false);
+    }
+    assert(mem.code_map_epoch == ep0);
+    assert(ic_map_has_vpn(&mem, code_vpn, &ic_ppn) && ic_ppn == code_ppn);
+    /* Verify data map_cache slot for code_vpn now holds a different data VPN */
+    assert(mem.map_cache[code_vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)].vpn != code_vpn);
+
+    /* 3. Explicit load_map_entry on code_vpn (only_if_matching=true) MUST still update ic_map_cache
+     *    and bump code_map_epoch when PPN or transport_trap changes! */
+    ivory_mem_load_map_entry(&mem, code_vma, make_pht1_raw(code_ppn, true, false, false, true, 0U), true);
+    assert(mem.code_map_epoch == ep0 + 1U);
+    assert(ic_map_has_vpn(&mem, code_vpn, &ic_ppn) && ic_ppn == (code_ppn | IVORY_DCACHE_TT_FLAG));
+
+    /* 4. Explicit invalidate_map_entry on code_vpn MUST evict it from ic_map_cache and bump code_map_epoch */
+    ivory_mem_invalidate_map_entry(&mem, code_vma);
+    assert(mem.code_map_epoch == ep0 + 2U);
+    assert(!ic_map_has_vpn(&mem, code_vpn, NULL));
+    /* Invalidating again (not in ic_map_cache) MUST NOT bump code_map_epoch */
+    ivory_mem_invalidate_map_entry(&mem, code_vma);
+    assert(mem.code_map_epoch == ep0 + 2U);
+
+    /* 5. 5-way ic_map_cache set eviction: 5 distinct code VPNs mapping to the same ic_set (0x11) */
+    uint64_t ep_set = mem.code_map_epoch;
+    for (uint32_t k = 0U; k < 5U; k++) {
+        uint32_t cv = UINT32_C(0x10001100) + (k * (IVORY_IC_MAP_SETS << 8));
+        uint32_t cppn = 0x00A0U + k;
+        /* Load into data map_cache temporarily so resolve_icache_page borrows it into ic_map_cache */
+        ivory_mem_load_map_entry(&mem, cv, make_pht1_raw(cppn, true, false, false, false, 0U), false);
+        assert(ivory_mem_resolve_icache_page(&cpu, cv, &ic_ep, &ic_ppn) == &mem.ram[cppn << 8]);
+        assert(ic_ppn == cppn);
+        if (k < IVORY_IC_MAP_WAYS) {
+            assert(mem.code_map_epoch == ep_set); /* Empty way fill does not bump */
+        } else {
+            assert(mem.code_map_epoch == ep_set + 1U); /* 5th way evicts a live entry -> bumps! */
+        }
+    }
+
+    /* 6. Full invalidate_map_cache MUST clear all ic_map_cache entries and bump code_map_epoch */
+    uint64_t ep_pre_flush = mem.code_map_epoch;
+    ivory_mem_invalidate_map_cache(&mem);
+    assert(mem.code_map_epoch == ep_pre_flush + 1U);
+    for (uint32_t s = 0U; s < IVORY_IC_MAP_SETS; s++) {
+        for (uint32_t w = 0U; w < IVORY_IC_MAP_WAYS; w++) {
+            assert(mem.dcache->ic_map_cache[s][w].host_page == NULL);
+        }
+    }
+
+    /* 7. Monochrome VRAM write preserves vram_dirty_bitmap, console.vram_dirty, and vram_write_count
+     *    with ZERO mmio_activity_count bump */
+    ivory_mem_clear_dirty_bitmaps(&mem);
+    board.console.vram_dirty = false;
+    board.vram_write_count = 0U;
+    board.mmio_activity_count = 0U;
+    IvoryWord vw = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xA5A55A5A));
+    assert(ivory_mem_raw_write_pma(&mem, MERLIN_VRAM_BASE_PMA + 0x0305U, vw) == IVORY_OK);
+    assert(bitmap_is_set(mem.vram_dirty_bitmap, mem.vram_dirty_words, 0x03U));
+    assert(__atomic_load_n(&board.console.vram_dirty, __ATOMIC_ACQUIRE) == true);
+    assert(board.vram_write_count == 1U);
+    assert(board.mmio_activity_count == 0U);
+
+    ivory_mem_destroy(&mem);
+    printf("PASS: test_option_a_split_id_map_cache_and_vram_dirty\n");
+}
+
 int main(void) {
     test_lifecycle_and_physical_routing();
     test_zone31_dtp_phys_and_stack_cache();
@@ -2054,6 +2177,7 @@ int main(void) {
     test_logic_variable_xfrm_and_stack_cache_and_icache_transport();
     test_expansion_banks_and_sparse_backing();
     test_phase_a_code_map_epoch_and_cycle_write_fastpath();
+    test_option_a_split_id_map_cache_and_vram_dirty();
     printf("ALL MEM TESTS PASSED\n");
     return 0;
 }

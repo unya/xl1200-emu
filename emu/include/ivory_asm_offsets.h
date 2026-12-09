@@ -92,8 +92,11 @@
 /* IvoryMem, IvoryMapCacheEntry, IvoryMemBank, IvoryDcache & MerlinBoard offsets */
 #define MEM_OFF_RAM            0
 #define MEM_OFF_RAM_WORDS      8
+#define MEM_OFF_VRAM           16
+#define MEM_OFF_VRAM_WORDS     24
 #define MEM_OFF_BOOT_PROM      32
 #define MEM_OFF_BOOT_PROM_WORDS 40
+#define MEM_OFF_IO_SRAM        560
 #define MEM_OFF_MAP_CACHE      576
 #define MEM_OFF_BOARD          25152
 #define MEM_OFF_RAM_DIRTY_BM   25160
@@ -148,6 +151,7 @@
 #define ASM_DTP_FIXNUM         8   /* 010 */
 #define ASM_DTP_DOUBLE_FLOAT   11  /* 013 */
 #define ASM_DTP_SPARE_NUMBER   15  /* 017 */
+#define ASM_DTP_INSTANCE       16  /* 020 */
 #define ASM_DTP_LIST_INSTANCE  17  /* 021 */
 #define ASM_DTP_NIL            20  /* 024 */
 #define ASM_DTP_LIST           21  /* 025 */
@@ -155,13 +159,18 @@
 #define ASM_DTP_STRING         23  /* 027 */
 #define ASM_DTP_SYMBOL         24  /* 030 */
 #define ASM_DTP_LOCATIVE       25  /* 031 */
+#define ASM_DTP_LEXICAL_CLOS   26  /* 032 */
 #define ASM_DTP_COMPILED_FN    28  /* 034 */
+#define ASM_DTP_GENERIC_FN     29  /* 035 */
 #define ASM_DTP_PHYS_ADDR      32  /* 040 */
 #define ASM_DTP_CHARACTER      35  /* 043 */
 #define ASM_DTP_LOGIC_VAR      36  /* 044 */
 #define ASM_DTP_GC_FORWARD     37  /* 045 */
 #define ASM_DTP_EVEN_PC        38  /* 046 */
 #define ASM_DTP_ODD_PC         39  /* 047 */
+
+#define ASM_GENERIC_DISPATCH_VMA 0xF8040A4C
+#define ASM_MESSAGE_DISPATCH_VMA 0xF8040A4E
 
 #define ASM_COPROC_CLOCK_REG   514 /* 01002 */
 #define ASM_REG_TOS            512 /* 01000 */
@@ -287,8 +296,11 @@ _Static_assert(offsetof(IvoryDecodedPage, raw_slots) + sizeof(IvoryDecodedSlot) 
 
 _Static_assert(offsetof(IvoryMem, ram)                == MEM_OFF_RAM, "mem.ram offset");
 _Static_assert(offsetof(IvoryMem, ram_words)          == MEM_OFF_RAM_WORDS, "mem.ram_words offset");
+_Static_assert(offsetof(IvoryMem, vram)               == MEM_OFF_VRAM, "mem.vram offset");
+_Static_assert(offsetof(IvoryMem, vram_words)         == MEM_OFF_VRAM_WORDS, "mem.vram_words offset");
 _Static_assert(offsetof(IvoryMem, boot_prom)          == MEM_OFF_BOOT_PROM, "mem.boot_prom offset");
 _Static_assert(offsetof(IvoryMem, boot_prom_words)    == MEM_OFF_BOOT_PROM_WORDS, "mem.boot_prom_words offset");
+_Static_assert(offsetof(IvoryMem, io_sram)            == MEM_OFF_IO_SRAM, "mem.io_sram offset");
 _Static_assert(offsetof(IvoryMem, map_cache)          == MEM_OFF_MAP_CACHE, "mem.map_cache offset");
 _Static_assert(offsetof(IvoryMem, board)              == MEM_OFF_BOARD, "mem.board offset");
 _Static_assert(offsetof(IvoryMem, ram_dirty_bitmap)   == MEM_OFF_RAM_DIRTY_BM, "mem.ram_dirty_bitmap offset");
@@ -324,6 +336,7 @@ _Static_assert(DTP_HEADER_I == ASM_DTP_HEADER_I, "DTP_HEADER_I");
 _Static_assert(DTP_FIXNUM == ASM_DTP_FIXNUM, "DTP_FIXNUM");
 _Static_assert(DTP_DOUBLE_FLOAT == ASM_DTP_DOUBLE_FLOAT, "DTP_DOUBLE_FLOAT");
 _Static_assert(DTP_SPARE_NUMBER == ASM_DTP_SPARE_NUMBER, "DTP_SPARE_NUMBER");
+_Static_assert(DTP_INSTANCE == ASM_DTP_INSTANCE, "DTP_INSTANCE");
 _Static_assert(DTP_LIST_INSTANCE == ASM_DTP_LIST_INSTANCE, "DTP_LIST_INSTANCE");
 _Static_assert(DTP_NIL == ASM_DTP_NIL, "DTP_NIL");
 _Static_assert(DTP_LIST == ASM_DTP_LIST, "DTP_LIST");
@@ -331,7 +344,13 @@ _Static_assert(DTP_ARRAY == ASM_DTP_ARRAY, "DTP_ARRAY");
 _Static_assert(DTP_STRING == ASM_DTP_STRING, "DTP_STRING");
 _Static_assert(DTP_SYMBOL == ASM_DTP_SYMBOL, "DTP_SYMBOL");
 _Static_assert(DTP_LOCATIVE == ASM_DTP_LOCATIVE, "DTP_LOCATIVE");
+_Static_assert(DTP_LEXICAL_CLOSURE == ASM_DTP_LEXICAL_CLOS, "DTP_LEXICAL_CLOSURE");
 _Static_assert(DTP_COMPILED_FUNCTION == ASM_DTP_COMPILED_FN, "DTP_COMPILED_FUNCTION");
+_Static_assert(DTP_GENERIC_FUNCTION == ASM_DTP_GENERIC_FN, "DTP_GENERIC_FUNCTION");
+_Static_assert((IVORY_TRAP_VECTOR_BASE_VMA + IVORY_TRAP_GENERIC_DISPATCH) == ASM_GENERIC_DISPATCH_VMA,
+               "ASM_GENERIC_DISPATCH_VMA");
+_Static_assert((IVORY_TRAP_VECTOR_BASE_VMA + IVORY_TRAP_MESSAGE_DISPATCH) == ASM_MESSAGE_DISPATCH_VMA,
+               "ASM_MESSAGE_DISPATCH_VMA");
 _Static_assert(DTP_PHYSICAL_ADDRESS == ASM_DTP_PHYS_ADDR, "DTP_PHYSICAL_ADDRESS");
 _Static_assert(DTP_CHARACTER == ASM_DTP_CHARACTER, "DTP_CHARACTER");
 _Static_assert(DTP_LOGIC_VARIABLE == ASM_DTP_LOGIC_VAR, "DTP_LOGIC_VARIABLE");

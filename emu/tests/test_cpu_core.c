@@ -154,6 +154,12 @@ bool merlin_low_prio_irq_asserted(const MerlinBoard *board) {
     return g_stub_low_irq_asserted;
 }
 
+bool vme_bus_direct_pma_is_nosync_vram(const VmeBus *bus, uint32_t pma) {
+    (void)bus;
+    (void)pma;
+    return false;
+}
+
 void ivory_mem_invalidate_map_cache(IvoryMem *mem) {
     if (mem) {
         mem->map_epoch++;
@@ -5037,6 +5043,284 @@ static void test_phase_b_asm_waves_lockstep(void) {
     printf("PASS: test_phase_b_asm_waves_lockstep\n");
 }
 
+static void test_option_a_call_return_sys_asm_lockstep(void) {
+    /*
+     * Stage 1 Option A 6-tier lockstep suite (step, portable, avx2_c, avx2, avx512_c, avx512):
+     *   - OP_START_CALL (COMPILED_FUNCTION, EVEN_PC, ODD_PC, 1-hop SYMBOL, LEXICAL_CLOSURE)
+     *   - OP_RETURN_MULTIPLE (0, 1, 3, 8 vals across DISP_EFFECT/VALUE/MULTIPLE + 1-hop DISP_RETURN,
+     *     both immediate and SP-pop count)
+     *   - Widened OP_RETURN_SINGLE (3-hop DISP_RETURN chain + same-page stack-cache underflow refill)
+     *   - OP_STORE_CONDITIONAL (match + mismatch + CDR preservation)
+     *   - OP_BLOCK_1_READ (RAW_READ / BIND_READ / BIND_READ_NO_MONITOR, no_inc, set_cdr_next)
+     */
+    const char *orig_env = getenv("IVORY_ACCEL");
+    char saved_env[64] = {0};
+    bool had_env = (orig_env != NULL);
+    if (had_env) {
+        snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
+    }
+
+    static const char *const tiers[6] = {
+        NULL, "portable", "avx2_c", "avx2", "avx512_c", "avx512"
+    };
+
+    IvoryCpu  ref_cpu;
+    IvoryWord ref_stk[64];
+    uint32_t  ref_stk_n = 0U;
+    IvoryWord ref_ram[16];
+    memset(&ref_cpu, 0, sizeof(ref_cpu));
+    memset(ref_stk, 0, sizeof(ref_stk));
+    memset(ref_ram, 0, sizeof(ref_ram));
+
+    for (size_t ti = 0U; ti < 6U; ti++) {
+        if (tiers[ti] != NULL) {
+            set_test_env_var("IVORY_ACCEL", tiers[ti]);
+        }
+        IvoryCpu cpu;
+        IvoryMem mem;
+        MerlinBoard board;
+        IvoryDcache *dc = (tiers[ti] != NULL) ? ivory_dcache_init() : NULL;
+
+        reset_test_env(&cpu, &mem, &board, UINT32_C(0xF8002C00));
+        mem.dcache = dc;
+        cpu.cr.bits.trap_mode = IVORY_TRAP_MODE_EMULATOR;
+
+        /* Seed Symbol at 0xF8003800: +2 function cell = DTP_COMPILED_FUNCTION 0xF8002D40 */
+        g_ram[0x3802] = ivory_make_word(IVORY_CDR_NEXT, DTP_COMPILED_FUNCTION, UINT32_C(0xF8002D40));
+        /* Seed Lexical Closure at 0xF8003810: [env=700, fn=DTP_COMPILED_FUNCTION 0xF8002D50] */
+        g_ram[0x3810] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 700U);
+        g_ram[0x3811] = ivory_make_word(IVORY_CDR_NEXT, DTP_COMPILED_FUNCTION, UINT32_C(0xF8002D50));
+        /* Seed CAS / BLOCK_1_READ test cells at 0xF8003820..0xF8003823 */
+        g_ram[0x3820] = ivory_make_word(IVORY_CDR_NIL, DTP_FIXNUM, 1234U);
+        g_ram[0x3821] = ivory_make_word(IVORY_CDR_NORMAL, DTP_NULL, 0U);
+        g_ram[0x3822] = ivory_make_word(IVORY_CDR_NIL, DTP_EXTERNAL_VALUE_CELL_POINTER, UINT32_C(0xF8003820));
+
+        /* Main program at 0xF8002C00 */
+        uint32_t pc = 0x2C00U;
+        /* 1. OP_START_CALL via DTP_COMPILED_FUNCTION -> 0x2D00 (returns 3 vals via RETURN_MULTIPLE imm 3, DISP_MULTIPLE) */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_COMPILED_FUNCTION, UINT32_C(0xF8002D00));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_enc(OP_START_CALL, IVORY_ADDR_SP, 0U),
+                                hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 10U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_imm10(OP_FINISH_CALL_N, (3U << 8) | 2U), /* DISP_MULTIPLE, 1 arg */
+                                hw_enc(OP_TAKE_VALUES, IVORY_ADDR_IMMEDIATE, 3U));
+        /* 2. OP_START_CALL via DTP_EVEN_PC -> 0x2D10 (returns 0 vals via RETURN_MULTIPLE imm 0, DISP_VALUE -> NIL) */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_EVEN_PC, UINT32_C(0xF8002D10));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_enc(OP_START_CALL, IVORY_ADDR_SP, 0U),
+                                hw_imm10(OP_FINISH_CALL_N, (1U << 8) | 1U)); /* DISP_VALUE, 0 args */
+        /* 3. OP_START_CALL via DTP_ODD_PC -> 0x2D20:ODD (returns 8 vals via SP-pop RETURN_MULTIPLE -> DISP_EFFECT) */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_ODD_PC, UINT32_C(0xF8002D20));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_enc(OP_START_CALL, IVORY_ADDR_SP, 0U),
+                                hw_imm10(OP_FINISH_CALL_N, (0U << 8) | 1U)); /* DISP_EFFECT, 0 args */
+        /* 4. OP_START_CALL via 1-hop DTP_SYMBOL (0xF8003800) -> 0x2D40 (returns 1 val via RETURN_MULTIPLE imm 1, DISP_VALUE) */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_SYMBOL, UINT32_C(0xF8003800));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_enc(OP_START_CALL, IVORY_ADDR_SP, 0U),
+                                hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 55U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_imm10(OP_FINISH_CALL_N, (1U << 8) | 2U),
+                                hw_enc(OP_NO_OP, 0U, 0U));
+        /* 5. OP_START_CALL via DTP_LEXICAL_CLOSURE (0xF8003810) -> 0x2D50 (adds env=700 + arg=7 = 707) */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LEXICAL_CLOSURE, UINT32_C(0xF8003810));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_enc(OP_START_CALL, IVORY_ADDR_SP, 0U),
+                                hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 7U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_imm10(OP_FINISH_CALL_N, (1U << 8) | 2U),
+                                hw_enc(OP_NO_OP, 0U, 0U));
+        /* 6. 3-hop DISP_RETURN chain (0x2D60 -> 0x2D70 -> 0x2D80) ending in DISP_MULTIPLE via widened RETURN_SINGLE */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002D60));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 91U),
+                                hw_imm10(OP_FINISH_CALL_N, (3U << 8) | 2U)); /* DISP_MULTIPLE */
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_enc(OP_TAKE_VALUES, IVORY_ADDR_IMMEDIATE, 1U),
+                                hw_enc(OP_NO_OP, 0U, 0U));
+        /* 7. 1-hop DISP_RETURN + RETURN_MULTIPLE (0x2D90 -> 0x2D00) into DISP_MULTIPLE */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002D90));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 20U),
+                                hw_imm10(OP_FINISH_CALL_N, (3U << 8) | 2U));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_enc(OP_TAKE_VALUES, IVORY_ADDR_IMMEDIATE, 2U),
+                                hw_enc(OP_NO_OP, 0U, 0U));
+        /* 8. Same-page stack-cache underflow refill on RETURN_SINGLE (0x2DA0 spills sc_lower past caller FP!) */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002DA0));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_imm10(OP_FINISH_CALL_N, (1U << 8) | 1U), /* DISP_VALUE */
+                                hw_enc(OP_NO_OP, 0U, 0U));
+        /* 9. STORE_CONDITIONAL match (1234 -> 5678, CDR_NIL preserved) then mismatch (1234 -> 9999 fails -> NIL) */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, UINT32_C(0xF8003820));
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 1234U);
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 5678U);
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_enc(OP_STORE_CONDITIONAL, IVORY_ADDR_SP, 0U),
+                                hw_enc(OP_NO_OP, 0U, 0U));
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, UINT32_C(0xF8003820));
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 1234U);
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 9999U);
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_enc(OP_STORE_CONDITIONAL, IVORY_ADDR_SP, 0U),
+                                hw_enc(OP_NO_OP, 0U, 0U));
+        /* 10. BLOCK_1_READ BIND_READ (cyc=2) & BIND_READ_NO_MONITOR (cyc=4) on DTP_NULL & EVCP + no_inc/set_cdr_next */
+        g_ram[pc++] = ivory_make_word(IVORY_CDR_JUMP, DTP_LOCATIVE, UINT32_C(0xF8003821));
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_imm10(OP_WRITE_INTERNAL_REGISTER, IVORY_REG_BAR_1),
+                                hw_imm10(OP_BLOCK_1_READ, (uint16_t)((IVORY_MEM_BIND_READ << 6) | (1U << 4)))); /* set_cdr_next=1, inc BAR1 -> 0x3822 */
+        g_ram[pc++] = pack_pair(IVORY_CDR_NEXT,
+                                hw_imm10(OP_BLOCK_1_READ, (uint16_t)((IVORY_MEM_BIND_READ_NO_MONITOR << 6) | (1U << 2))), /* no_inc=1 -> BAR1 stays 0x3822 */
+                                hw_imm10(OP_HALT, 0U));
+
+        /* Callee 0x2D00: takes 1 arg (FP|2), returns 3 values (arg+1, arg+2, arg+3) via RETURN_MULTIPLE imm 3 */
+        g_ram[0x2D00] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 3U, 3U);
+        g_ram[0x2D01] = pack_pair(IVORY_CDR_NEXT,
+                                  hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                  hw_enc(OP_ADD, IVORY_ADDR_IMMEDIATE, 1U));
+        g_ram[0x2D02] = pack_pair(IVORY_CDR_NEXT,
+                                  hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                  hw_enc(OP_ADD, IVORY_ADDR_IMMEDIATE, 2U));
+        g_ram[0x2D03] = pack_pair(IVORY_CDR_NEXT,
+                                  hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                  hw_enc(OP_ADD, IVORY_ADDR_IMMEDIATE, 3U));
+        g_ram[0x2D04] = pack_pair(IVORY_CDR_JUMP,
+                                  hw_enc(OP_RETURN_MULTIPLE, IVORY_ADDR_IMMEDIATE, 3U), 0U);
+
+        /* Callee 0x2D10: 0 args, returns 0 vals via RETURN_MULTIPLE imm 0 */
+        g_ram[0x2D10] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 2U, 2U);
+        g_ram[0x2D11] = pack_pair(IVORY_CDR_JUMP,
+                                  hw_enc(OP_RETURN_MULTIPLE, IVORY_ADDR_IMMEDIATE, 0U), 0U);
+
+        /* Callee 0x2D20:ODD: pushes 8 vals + count=8, RETURN_MULTIPLE SP|0 (SP-pop) */
+        g_ram[0x2D20] = pack_pair(IVORY_CDR_NEXT, hw_imm10(OP_HALT, 0U),
+                                  hw_enc(OP_PUSH_N_NILS, IVORY_ADDR_IMMEDIATE, 8U));
+        g_ram[0x2D21] = pack_pair(IVORY_CDR_NEXT,
+                                  hw_enc(OP_PUSH, IVORY_ADDR_IMMEDIATE, 8U),
+                                  hw_enc(OP_RETURN_MULTIPLE, IVORY_ADDR_SP, 0U));
+
+        /* Callee 0x2D40 (symbol target): returns 1 val (FP|2 + 1) via RETURN_MULTIPLE imm 1 */
+        g_ram[0x2D40] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 3U, 3U);
+        g_ram[0x2D41] = pack_pair(IVORY_CDR_NEXT,
+                                  hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                  hw_enc(OP_ADD, IVORY_ADDR_IMMEDIATE, 1U));
+        g_ram[0x2D42] = pack_pair(IVORY_CDR_JUMP,
+                                  hw_enc(OP_RETURN_MULTIPLE, IVORY_ADDR_IMMEDIATE, 1U), 0U);
+
+        /* Callee 0x2D50 (closure target): FP|2=env(700), FP|3=arg(7) -> returns 707 */
+        g_ram[0x2D50] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 4U, 4U);
+        g_ram[0x2D51] = pack_pair(IVORY_CDR_NEXT,
+                                  hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                  hw_enc(OP_ADD, IVORY_ADDR_FP, 3U));
+        g_ram[0x2D52] = pack_pair(IVORY_CDR_JUMP,
+                                  hw_imm10(OP_RETURN_SINGLE, IVORY_REG_TOS), 0U);
+
+        /* 3-hop DISP_RETURN chain: 0x2D60 -> 0x2D70 -> 0x2D80 */
+        g_ram[0x2D60] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 3U, 3U);
+        g_ram[0x2D61] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002D70));
+        g_ram[0x2D62] = pack_pair(IVORY_CDR_NEXT,
+                                  hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                  hw_imm10(OP_FINISH_CALL_N, (2U << 8) | 2U)); /* DISP_RETURN */
+        g_ram[0x2D70] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 3U, 3U);
+        g_ram[0x2D71] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002D80));
+        g_ram[0x2D72] = pack_pair(IVORY_CDR_NEXT,
+                                  hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                  hw_imm10(OP_FINISH_CALL_N, (2U << 8) | 2U)); /* DISP_RETURN */
+        g_ram[0x2D80] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 3U, 3U);
+        g_ram[0x2D81] = pack_pair(IVORY_CDR_NEXT,
+                                  hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                  hw_imm10(OP_RETURN_SINGLE, IVORY_REG_TOS));
+
+        /* 1-hop DISP_RETURN into RETURN_MULTIPLE (0x2D90 -> 0x2D00) */
+        g_ram[0x2D90] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 3U, 3U);
+        g_ram[0x2D91] = ivory_make_word(IVORY_CDR_JUMP, DTP_CALL_COMPILED_EVEN, UINT32_C(0xF8002D00));
+        g_ram[0x2D92] = pack_pair(IVORY_CDR_NEXT,
+                                  hw_enc(OP_PUSH, IVORY_ADDR_FP, 2U),
+                                  hw_imm10(OP_FINISH_CALL_N, (2U << 8) | 2U)); /* DISP_RETURN */
+
+        /* Callee 0x2DA0: pushes 112 NILs (same page 0xF80001xx) so sc_lower > caller FP (0xF8000100),
+         * then returns 4242 via RETURN_SINGLE, exercising same-page stack-cache underflow refill! */
+        g_ram[0x2DA0] = pack_entry(OP_ENTRY_REST_NOT_ACCEPTED, 2U, 2U);
+        for (uint32_t k = 0U; k < 7U; k++) {
+            g_ram[0x2DA1U + k] = pack_pair(IVORY_CDR_NEXT,
+                                           hw_enc(OP_PUSH_N_NILS, IVORY_ADDR_IMMEDIATE, 16U),
+                                           hw_enc(OP_NO_OP, 0U, 0U));
+        }
+        g_ram[0x2DA8] = ivory_make_word(IVORY_CDR_JUMP, DTP_FIXNUM, 4242U);
+        g_ram[0x2DA9] = pack_pair(IVORY_CDR_JUMP,
+                                  hw_imm10(OP_RETURN_SINGLE, IVORY_REG_TOS), 0U);
+
+        if (tiers[ti] == NULL) {
+            for (uint32_t s = 0U; s < 500U && !cpu.halted; s++) {
+                IvoryStatus st = ivory_cpu_step(&cpu);
+                assert(st == IVORY_OK || st == IVORY_HALTED);
+            }
+            assert(cpu.halted);
+        } else {
+            assert(ivory_cpu_run(&cpu, 500U, 0U, false) == IVORY_HALTED);
+        }
+
+        /* Verify key architectural outcomes */
+        assert(g_ram[0x3820].q.cdr_code == IVORY_CDR_NIL && g_ram[0x3820].q.pointer == 5678U);
+        assert(cpu.bar[1].q.pointer == UINT32_C(0xF8003822));
+        assert(cpu.fp.q.pointer == UINT32_C(0xF8000100));
+
+        uint32_t sp_v = (uint32_t)cpu.sp.q.pointer;
+        uint32_t fp_v = (uint32_t)cpu.fp.q.pointer;
+        uint32_t nstk = (sp_v >= fp_v) ? (sp_v - fp_v + 1U) : 0U;
+        assert(nstk <= 64U);
+
+        /* Verify pushed values from bottom (FP+2) upward:
+         * [2..4]=11,12,13; [5]=NIL; [6]=56; [7]=707; [8]=91; [9..10]=21,22; [11]=4242;
+         * [12]=T (CAS ok); [13]=NIL (CAS fail); [14]=DTP_NULL(CDR_NEXT); [15]=EVCP(CDR_NIL) */
+        IvoryWord stk[64];
+        for (uint32_t k = 0U; k < nstk; k++) {
+            assert(ivory_cpu_read_stack(&cpu, fp_v + k, &stk[k]) == IVORY_OK);
+        }
+        assert(nstk == 16U);
+        assert(stk[2].q.pointer == 11U && stk[3].q.pointer == 12U && stk[4].q.pointer == 13U);
+        assert(stk[5].q.data_type == DTP_NIL);
+        assert(stk[6].q.pointer == 56U);
+        assert(stk[7].q.pointer == 707U);
+        assert(stk[8].q.pointer == 91U);
+        assert(stk[9].q.pointer == 21U && stk[10].q.pointer == 22U);
+        assert(stk[11].q.pointer == 4242U);
+        assert(stk[12].q.data_type == DTP_SYMBOL);
+        assert(stk[13].q.data_type == DTP_NIL);
+        assert(stk[14].q.data_type == DTP_NULL && stk[14].q.cdr_code == IVORY_CDR_NEXT);
+        assert(stk[15].q.data_type == DTP_EXTERNAL_VALUE_CELL_POINTER &&
+               stk[15].q.cdr_code == IVORY_CDR_NIL && stk[15].q.pointer == UINT32_C(0xF8003820));
+
+        if (ti == 0U) {
+            ref_cpu = cpu;
+            ref_stk_n = nstk;
+            memcpy(ref_stk, stk, nstk * sizeof(IvoryWord));
+            memcpy(ref_ram, &g_ram[0x3820], sizeof(ref_ram));
+        } else {
+            assert(cpu.instr_count == ref_cpu.instr_count);
+            assert(cpu.cycle_count == ref_cpu.cycle_count);
+            assert(cpu.pc.raw == ref_cpu.pc.raw);
+            assert(cpu.sp.raw == ref_cpu.sp.raw);
+            assert(cpu.fp.raw == ref_cpu.fp.raw);
+            assert(cpu.lp.raw == ref_cpu.lp.raw);
+            assert(cpu.cr.raw == ref_cpu.cr.raw);
+            assert(cpu.bar[1].raw == ref_cpu.bar[1].raw);
+            assert(cpu.memory_data.raw == g_ram[0x3822].raw);
+            assert(nstk == ref_stk_n);
+            assert(memcmp(ref_stk, stk, nstk * sizeof(IvoryWord)) == 0);
+            assert(memcmp(ref_ram, &g_ram[0x3820], sizeof(ref_ram)) == 0);
+        }
+
+        if (dc != NULL) {
+            ivory_dcache_destroy(dc);
+        }
+    }
+
+    set_test_env_var("IVORY_ACCEL", had_env ? saved_env : NULL);
+    printf("PASS: test_option_a_call_return_sys_asm_lockstep\n");
+}
+
 int main(void) {
     test_cold_boot_and_internal_regs();
     test_stack_cache_spill_and_fill();
@@ -5059,6 +5343,7 @@ int main(void) {
     test_entry_apply_forwarded_cons_lockstep();
     test_phase_a_lockstep_regressions();
     test_phase_b_asm_waves_lockstep();
+    test_option_a_call_return_sys_asm_lockstep();
     printf("test_cpu_core: ALL TESTS PASSED\n");
     return 0;
 }

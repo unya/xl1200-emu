@@ -1533,6 +1533,10 @@ static inline void dcache_ensure_ready(const IvoryCpu *cpu, IvoryMem *mem, Ivory
     if (IVORY_UNLIKELY(dcache->core_cookie != (uintptr_t)&ivory_dcache_flush ||
                        dcache->cached_zone_oldspace != cpu->zone_oldspace ||
                        dcache->cached_ephemeral_oldspace != cpu->ephemeral_oldspace)) {
+        if (dcache->core_cookie != (uintptr_t)&ivory_dcache_flush) {
+            memset(dcache->ic_map_cache, 0, sizeof(dcache->ic_map_cache));
+            memset(dcache->ic_map_plru, 0, sizeof(dcache->ic_map_plru));
+        }
         ivory_dcache_flush(dcache);
         dcache->cached_zone_oldspace = cpu->zone_oldspace;
         dcache->cached_ephemeral_oldspace = cpu->ephemeral_oldspace;
@@ -1551,18 +1555,49 @@ static inline void dcache_bump_asm_l0_gen(IvoryDcache *dcache) {
     }
 }
 
+/*
+ * True iff `pma` routes to side-effecting Merlin-II / I/O-Board-0 / VMEbus MMIO
+ * (mirrors is_merlin_mmio_pma() in mem.c). Pure memory arrays — main/expansion
+ * RAM, Boot PROM/comm, I/O Board 0 SRAM (0x40000000..0x4000FFFF), on-board
+ * monochrome VRAM (0x48000000..0x4807FFFF), and VME cards' nosync VRAM
+ * apertures (IVFB linear VRAM, FrameThrower VRAM/DP) — never depend on or
+ * mutate timers/IRQs.
+ */
+static inline bool cpu_pma_needs_mmio_sync(const IvoryMem *mem, uint32_t pma) {
+    if (pma >= MERLIN_TIMER_BASE_PMA && pma < MERLIN_MEM_BOARD0_BASE_PMA) {
+        return true;
+    }
+    if (pma >= (MERLIN_IO_BOARD0_BASE_PMA + MERLIN_IO_SRAM_WORDS) &&
+        pma < MERLIN_VRAM_BASE_PMA) {
+        return true;
+    }
+    if (pma >= UINT32_C(0x60000000)) {
+        if (pma >= MERLIN_VME_DIRECT_BASE_PMA &&
+            mem != NULL && mem->board != NULL && mem->board->vme != NULL &&
+            vme_bus_direct_pma_is_nosync_vram(mem->board->vme, pma)) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 static inline bool cpu_addr_needs_mmio_sync(const IvoryMem *mem, IvoryWord addr) {
     IvoryDataType dtp = (IvoryDataType)addr.q.data_type;
     uint32_t ptr = (uint32_t)addr.q.pointer;
     if (dtp == DTP_PHYSICAL_ADDRESS) {
-        return !ivory_mem_is_ram_pma(mem, ptr);
+        return cpu_pma_needs_mmio_sync(mem, ptr);
     }
     if (((ptr >> 27) & 0x1FU) == IVORY_WIRED_VMA_EQUALS_PMA_ZONE) {
         return false;
     }
     uint32_t vpn = ptr >> IVORY_PAGE_OFFSET_BITS;
     const IvoryMapCacheEntry *mc = &mem->map_cache[vpn & (IVORY_EMU_MAP_CACHE_SIZE - 1U)];
-    return (mc->valid && mc->vpn == vpn && mc->host_page == NULL);
+    if (mc->valid && mc->vpn == vpn && mc->host_page == NULL) {
+        uint32_t pma = (mc->ppn << IVORY_PAGE_OFFSET_BITS) | (ptr & 0xFFU);
+        return cpu_pma_needs_mmio_sync(mem, pma);
+    }
+    return false;
 }
 
 static inline bool cpu_peek_stack_for_sync(const IvoryCpu *cpu, uint32_t delta,
@@ -1636,33 +1671,18 @@ static inline bool cpu_sys_op_needs_sync(const IvoryCpu *cpu, const IvoryMem *me
     }
 
     case OP_WRITE_INTERNAL_REGISTER: {
+        /* Only writing microsecond_clock (0047) depends on flushing pending timer deltas.
+         * Map-cache/oldspace/icache writes are tracked via code_map_epoch/inval_epoch, and
+         * CR (0014) / preempt_reg (0023) unmask checks happen post-exec without ticking timers. */
         uint16_t reg = (uint16_t)hw.immed10_op.immed10;
-        if (reg >= 01000U) {
-            return (reg == IVORY_REG_PHT_BASE || reg == IVORY_REG_PHT_MASK);
-        }
-        uint16_t base = reg & 0177U;
-        switch (base) {
-        case 0010U: /* PC */
-        case 0014U: /* CR */
-        case 0016U: /* ephemeral_oldspace */
-        case 0017U: /* zone_oldspace */
-        case 0023U: /* preempt_reg */
-        case 0024U: /* icache_ctrl */
-        case 0026U: /* map_cache_ctrl */
-        case 0032U: /* invalidate_map_0..3 */
-        case 0033U: /* load_map_0..3 */
-        case 0047U: /* microsecond_clock */
-        case 0052U: /* load_map_if_matching_0..3 */
-            return true;
-        default:
-            return false;
-        }
+        return (reg == 0047U);
     }
 
     case OP_COPROCESSOR_READ:
     case OP_COPROCESSOR_WRITE:
         return ((uint32_t)hw.immed10_op.immed10 == 01002U);
 
+    case OP_CHECK_PREEMPT_REQUEST:
     case OP_NO_OP:
     case OP_EPHEMERALP:
     case OP_TAG:
@@ -1679,9 +1699,25 @@ static inline bool cpu_sys_op_needs_sync(const IvoryCpu *cpu, const IvoryMem *me
         return false;
 
     default:
-        /* OP_HALT, OP_HACK, OP_PROC_BREAKPOINT, OP_CHECK_PREEMPT_REQUEST */
+        /* OP_HALT, OP_HACK, OP_PROC_BREAKPOINT */
         return true;
     }
+}
+
+static inline uint32_t cpu_pit_effective_count(uint16_t raw, bool bcd) {
+    if (IVORY_UNLIKELY(bcd)) {
+        uint32_t d0 = (uint32_t)(raw & 0x000FU);
+        uint32_t d1 = (uint32_t)((raw >> 4) & 0x000FU);
+        uint32_t d2 = (uint32_t)((raw >> 8) & 0x000FU);
+        uint32_t d3 = (uint32_t)((raw >> 12) & 0x000FU);
+        if (d0 > 9U) d0 = 9U;
+        if (d1 > 9U) d1 = 9U;
+        if (d2 > 9U) d2 = 9U;
+        if (d3 > 9U) d3 = 9U;
+        uint32_t v = d3 * 1000U + d2 * 100U + d1 * 10U + d0;
+        return (v == 0U) ? 10000U : v;
+    }
+    return (raw == 0U) ? 65536U : (uint32_t)raw;
 }
 
 static inline uint64_t cpu_compute_horizon_us(const IvoryCpu *cpu, const MerlinBoard *board,
@@ -1689,11 +1725,70 @@ static inline uint64_t cpu_compute_horizon_us(const IvoryCpu *cpu, const MerlinB
     if (cpu->external_clock) {
         return UINT64_MAX;
     }
-    uint64_t h = 256U;
+    uint64_t h = 1024U;
     if (board != NULL) {
+        if ((board->irq_ctrl.raw & UINT32_C(0x0C)) != 0U ||
+            board->eth.host_cb.poll_rx_frame != NULL) {
+            h = 256U;
+        }
         uint64_t next_irq = merlin_us_until_next_timer_irq(board);
-        if (next_irq < h) {
-            h = next_irq;
+        if (next_irq > 0U) {
+            if (next_irq < h) {
+                h = next_irq;
+            }
+        } else {
+            /*
+             * At least one timer output is already asserted. In Modes 0/1/4/5
+             * (used by Genera's 82C54 periodic & interval timers), an asserted
+             * OUT stays HIGH until reprogrammed via MMIO (which syncs), so only
+             * still-counting channels bound the horizon. Periodic Modes 2/3 can
+             * toggle OUT 1->0 autonomously and keep a 1 us bound for exactness.
+             */
+            const Pit8254Channel *ch2 = &board->pit.ch[2];
+            const Pit8254Channel *ch1 = &board->pit.ch[1];
+            const Pit8254Channel *ch0 = &board->pit.ch[0];
+            bool ch2_periodic_hi = ch2->out && ch2->armed && ch2->gate &&
+                                   (ch2->mode == 2U || ch2->mode == 3U);
+            bool ch0_periodic_hi = ch0->out && ch0->armed && ch0->gate &&
+                                   ch1->armed && ch1->gate &&
+                                   (ch0->mode == 2U || ch0->mode == 3U);
+            if (ch2_periodic_hi || ch0_periodic_hi) {
+                h = 1U;
+            } else {
+                if (ch2->armed && ch2->gate && !ch2->out) {
+                    uint32_t cur2 = cpu_pit_effective_count(ch2->count, ch2->bcd);
+                    uint64_t us2 = ((uint64_t)cur2 + 9U) / 10U;
+                    if (us2 < 1U) {
+                        us2 = 1U;
+                    }
+                    if (us2 < h) {
+                        h = us2;
+                    }
+                }
+                if (ch1->armed && ch1->gate && ch0->armed && ch0->gate &&
+                    !ch0->out && (board->timers[9] & 0x04U) == 0U) {
+                    uint32_t cur1 = cpu_pit_effective_count(ch1->count, ch1->bcd);
+                    uint32_t rel1 = cpu_pit_effective_count(ch1->reload, ch1->bcd);
+                    if (ch1->mode == 3U && rel1 < 2U) {
+                        rel1 = 2U;
+                    }
+                    uint32_t cur0 = cpu_pit_effective_count(ch0->count, ch0->bcd) +
+                                    (ch0->null_count ? 1U : 0U);
+                    uint64_t us0 = (uint64_t)cur1 +
+                                   ((cur0 > 1U) ? (uint64_t)(cur0 - 1U) * (uint64_t)rel1 : 0U);
+                    if (us0 < h) {
+                        h = us0;
+                    }
+                }
+                if ((board->interval_timer_ctrl & 0x01U) != 0U &&
+                    board->interval_timer_count > 0U &&
+                    (board->timers[9] & 0x04U) == 0U) {
+                    uint64_t us_cb = (uint64_t)board->interval_timer_count;
+                    if (us_cb < h) {
+                        h = us_cb;
+                    }
+                }
+            }
         }
     }
     if (h < 1U) {
@@ -2634,34 +2729,51 @@ L_exec_sys_sync: {
     IvoryStatus st = ivory_isa_exec_sys(cpu, hw);
     bool did_mmio = (board != NULL && board->mmio_activity_count != mmio0);
     bool need_reload = (dcache->inval_epoch != inv0) ||
-                       (mem->code_map_epoch != cmep0) ||
-                       did_mmio;
+                       (mem->code_map_epoch != cmep0);
     if (need_sync || did_mmio) {
         horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+        if (!cpu->external_clock) {
+            uint64_t target_cycles = horizon_target_us << 2;
+            uint64_t next_cyc = cpu->cycle_count + 1U;
+            uint64_t rem = (target_cycles > next_cyc) ? (target_cycles - next_cyc) : 0U;
+            if (rem == 0U) {
+                need_reload = true;
+            } else if ((rem + 1U) < slice_budget) {
+                slice_budget = rem + 1U;
+            }
+        }
         if (IVORY_UNLIKELY(board != NULL && board->console.kbd_nmi_pending)) {
             cpu_service_kbd_nmi(cpu, board);
+            need_reload = true;
         }
         if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
             merlin_service_dma(board, cpu);
         }
-        if (sop == OP_COPROCESSOR_READ || sop == OP_READ_INTERNAL_REGISTER) {
-            if ((board != NULL && (board->irq_active_cached != 0U ||
-                                   board->dma_service_pending != 0U ||
-                                   board->pv_idle_yield_us != 0U)) ||
+        if ((board != NULL && (board->irq_active_cached != 0U ||
+                               board->dma_service_pending != 0U ||
+                               board->pv_idle_yield_us != 0U)) ||
+            (cpu->preempt_reg & 0x01U) != 0U ||
+            (cpu->cr.raw & UINT32_C(0x38000000)) != 0U) {
+            need_reload = true;
+        }
+    } else {
+        if (IVORY_UNLIKELY(board != NULL &&
+                           (board->dma_service_pending != 0U ||
+                            board->pv_idle_yield_us != 0U))) {
+            if (board->dma_service_pending != 0U) {
+                merlin_service_dma(board, cpu);
+            }
+            need_reload = true;
+        }
+        if ((sop == OP_WRITE_INTERNAL_REGISTER &&
+             (hw.immed10_op.immed10 == 0014U || hw.immed10_op.immed10 == 0023U)) ||
+            sop == OP_CHECK_PREEMPT_REQUEST) {
+            if ((board != NULL && board->irq_active_cached != 0U) ||
                 (cpu->preempt_reg & 0x01U) != 0U ||
                 (cpu->cr.raw & UINT32_C(0x38000000)) != 0U) {
                 need_reload = true;
             }
-        } else {
-            need_reload = true;
         }
-    } else if (IVORY_UNLIKELY(board != NULL &&
-                              (board->dma_service_pending != 0U ||
-                               board->pv_idle_yield_us != 0U))) {
-        if (board->dma_service_pending != 0U) {
-            merlin_service_dma(board, cpu);
-        }
-        need_reload = true;
     }
     THREADED_FINISH_CALLOUT(st, sop, old_pc, need_reload);
 }
@@ -2858,28 +2970,36 @@ IVORY_NOINLINE int ivory_cpu_slow_trampoline(IvoryAsmLoopCtx *ctx, uint32_t slot
                 ctx->horizon_target_us = cpu_compute_horizon_us(cpu, board, ctx->flushed_us);
                 if (IVORY_UNLIKELY(board != NULL && board->console.kbd_nmi_pending)) {
                     cpu_service_kbd_nmi(cpu, board);
+                    force_exit = true;
                 }
                 if (IVORY_UNLIKELY(board != NULL && board->dma_service_pending != 0U)) {
                     merlin_service_dma(board, cpu);
                 }
-                if (packed_op == OP_COPROCESSOR_READ || packed_op == OP_READ_INTERNAL_REGISTER) {
-                    if ((board != NULL && (board->irq_active_cached != 0U ||
-                                           board->dma_service_pending != 0U ||
-                                           board->pv_idle_yield_us != 0U)) ||
+                if ((board != NULL && (board->irq_active_cached != 0U ||
+                                       board->dma_service_pending != 0U ||
+                                       board->pv_idle_yield_us != 0U)) ||
+                    (cpu->preempt_reg & 0x01U) != 0U ||
+                    (cpu->cr.raw & UINT32_C(0x38000000)) != 0U) {
+                    force_exit = true;
+                }
+            } else {
+                if (IVORY_UNLIKELY(board != NULL &&
+                                   (board->dma_service_pending != 0U ||
+                                    board->pv_idle_yield_us != 0U))) {
+                    if (board->dma_service_pending != 0U) {
+                        merlin_service_dma(board, cpu);
+                    }
+                    force_exit = true;
+                }
+                if ((packed_op == OP_WRITE_INTERNAL_REGISTER &&
+                     (hw.immed10_op.immed10 == 0014U || hw.immed10_op.immed10 == 0023U)) ||
+                    packed_op == OP_CHECK_PREEMPT_REQUEST) {
+                    if ((board != NULL && board->irq_active_cached != 0U) ||
                         (cpu->preempt_reg & 0x01U) != 0U ||
                         (cpu->cr.raw & UINT32_C(0x38000000)) != 0U) {
                         force_exit = true;
                     }
-                } else {
-                    force_exit = true;
                 }
-            } else if (IVORY_UNLIKELY(board != NULL &&
-                                      (board->dma_service_pending != 0U ||
-                                       board->pv_idle_yield_us != 0U))) {
-                if (board->dma_service_pending != 0U) {
-                    merlin_service_dma(board, cpu);
-                }
-                force_exit = true;
             }
             break;
         }

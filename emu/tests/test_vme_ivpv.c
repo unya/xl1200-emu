@@ -1515,6 +1515,114 @@ static void test_top_of_vme_coexistence_with_framethrower_ccu(void) {
     printf("PASS: test_top_of_vme_coexistence_with_framethrower_ccu\n");
 }
 
+static bool ivfb_polled_read_try(MerlinBoard *board, uint32_t vme_addr, uint8_t size,
+                                 uint32_t *out_val) {
+    io_write32(board, MERLIN_VME_VIC_BESR_PMA, 0U);
+    io_write32(board, MERLIN_VME_VIC_AMOD_PMA, 0x09U);
+    io_write32(board, MERLIN_VME_POLLED_AM_PMA, make_polled_am(size, true, false));
+    io_write32(board, MERLIN_VME_POLLED_READ_PMA, vme_addr);
+    if ((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_VME_BERR) != 0U) {
+        io_write32(board, MERLIN_VME_VIC_BESR_PMA, 0U);
+        return false;
+    }
+    uint32_t lane  = vme_addr & 3U;
+    uint32_t shift = (size == 4U) ? 0U : (8U * (4U - (uint32_t)size - lane));
+    uint32_t mask  = (size == 4U) ? UINT32_C(0xFFFFFFFF)
+                                  : ((UINT32_C(1) << ((uint32_t)size * 8U)) - 1U);
+    if (out_val != NULL) {
+        *out_val = (io_read32(board, MERLIN_VME_POLLED_DATA_PMA) >> shift) & mask;
+    }
+    return true;
+}
+
+static bool ivfb_polled_write_try(MerlinBoard *board, uint32_t vme_addr, uint8_t size,
+                                  uint32_t val) {
+    uint32_t lane  = vme_addr & 3U;
+    uint32_t shift = (size == 4U) ? 0U : (8U * (4U - (uint32_t)size - lane));
+    io_write32(board, MERLIN_VME_VIC_BESR_PMA, 0U);
+    io_write32(board, MERLIN_VME_VIC_AMOD_PMA, 0x09U);
+    io_write32(board, MERLIN_VME_POLLED_AM_PMA, make_polled_am(size, true, false));
+    io_write32(board, MERLIN_VME_POLLED_DATA_PMA, val << shift);
+    io_write32(board, MERLIN_VME_POLLED_WRITE_PMA, vme_addr);
+    if ((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_VME_BERR) != 0U) {
+        io_write32(board, MERLIN_VME_VIC_BESR_PMA, 0U);
+        return false;
+    }
+    return true;
+}
+
+static void test_option_a_ivfb_nosync_vram_and_bswap32(void) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem    *mem   = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    assert(board != NULL && mem != NULL);
+
+    merlin_init(board, true);
+    assert(ivory_mem_init(mem, 4096U, board) == IVORY_OK);
+
+    uint32_t ivpv_slot = 99U, ivfb_slot = 99U;
+    assert(vme_ivpv_attach(board, VME_IVPV_DEFAULT_BASE, &ivpv_slot) == IVORY_OK);
+    assert(vme_ivfb_attach(board, VME_IVFB_DEFAULT_BASE, 2U, &ivfb_slot) == IVORY_OK);
+    io_write32(board, MERLIN_VME_DIRECT_AM_PMA, VME_IVFB_DEFAULT_BASE >> 30);
+
+    const uint32_t fb_base = VME_IVFB_DEFAULT_BASE;
+    const uint32_t ctrl    = fb_base + VME_IVFB_CTRL_OFFSET;
+
+    /* 1. VmeDeviceOps::is_nosync_vram predicate on IVFB vs IVPV */
+    assert(vme_bus_is_nosync_vram(board->vme, fb_base + 0U) == true);
+    assert(vme_bus_is_nosync_vram(board->vme, fb_base + VME_IVFB_HEAD_VRAM_SIZE - 4U) == true);
+    assert(vme_bus_is_nosync_vram(board->vme, fb_base + VME_IVFB_VRAM_TOTAL_SIZE - 4U) == true);
+    assert(vme_bus_is_nosync_vram(board->vme, ctrl + IVFB_REG_MAGIC) == false);
+    assert(vme_bus_is_nosync_vram(board->vme, ctrl + IVFB_CURSOR_RAM_BASE) == false);
+    assert(vme_bus_is_nosync_vram(board->vme, VME_IVPV_DEFAULT_BASE + PV_REG_MAGIC) == false);
+    /* Direct PMA wrapper */
+    assert(vme_bus_direct_pma_is_nosync_vram(board->vme,
+                                             vme_direct_pma(fb_base + 0x100U, VME_SHUFFLE_NONE)) == true);
+    assert(vme_bus_direct_pma_is_nosync_vram(board->vme,
+                                             vme_direct_pma(ctrl + IVFB_REG_MAGIC, VME_SHUFFLE_NONE)) == false);
+    /* Survives vme_bus_rebind_ops() hot-reload */
+    vme_bus_rebind_ops(board->vme);
+    assert(vme_bus_is_nosync_vram(board->vme, fb_base + 0x100U) == true);
+    assert(vme_bus_is_nosync_vram(board->vme, ctrl + IVFB_REG_MAGIC) == false);
+
+    /* 2. IVFB 32-bit bswap32 fast path: aligned, unaligned, and head-boundary offsets */
+    uint32_t h0_last4 = fb_base + VME_IVFB_HEAD_VRAM_SIZE - 4U;
+    uint32_t h1_base  = fb_base + VME_IVFB_HEAD_VRAM_SIZE;
+
+    /* Aligned 32-bit direct write -> verify exact big-endian byte layout via 1-byte and 2-byte polled reads */
+    direct_write32(mem, fb_base + 0x20U, VME_SHUFFLE_NONE, UINT32_C(0x11223344));
+    assert(direct_read32(mem, fb_base + 0x20U, VME_SHUFFLE_NONE) == UINT32_C(0x11223344));
+    uint32_t v32 = 0U, v16 = 0U, v8 = 0U;
+    assert(ivfb_polled_read_try(board, fb_base + 0x20U, 4U, &v32) && v32 == UINT32_C(0x11223344));
+    assert(ivfb_polled_read_try(board, fb_base + 0x20U, 1U, &v8) && v8 == 0x11U);
+    assert(ivfb_polled_read_try(board, fb_base + 0x21U, 1U, &v8) && v8 == 0x22U);
+    assert(ivfb_polled_read_try(board, fb_base + 0x22U, 1U, &v8) && v8 == 0x33U);
+    assert(ivfb_polled_read_try(board, fb_base + 0x23U, 1U, &v8) && v8 == 0x44U);
+    assert(ivfb_polled_read_try(board, fb_base + 0x22U, 2U, &v16) && v16 == 0x3344U);
+
+    /* Unaligned 32-bit polled write/read at +0x21 (exercises unaligned memcpy+bswap32) */
+    assert(ivfb_polled_write_try(board, fb_base + 0x21U, 4U, UINT32_C(0xAABBCCDD)));
+    assert(ivfb_polled_read_try(board, fb_base + 0x21U, 4U, &v32) && v32 == UINT32_C(0xAABBCCDD));
+    assert(direct_read32(mem, fb_base + 0x20U, VME_SHUFFLE_NONE) == UINT32_C(0x11AABBCC));
+    assert(ivfb_polled_read_try(board, fb_base + 0x24U, 1U, &v8) && v8 == 0xDDU);
+
+    /* Head-end edge: exact last 4 bytes succeed; crossing head boundary (last 3 bytes + 4B) fails! */
+    direct_write32(mem, h0_last4, VME_SHUFFLE_NONE, UINT32_C(0xDEADBEEF));
+    assert(direct_read32(mem, h0_last4, VME_SHUFFLE_NONE) == UINT32_C(0xDEADBEEF));
+    assert(!ivfb_polled_write_try(board, h0_last4 + 1U, 4U, UINT32_C(0xCAFEBABE)));
+    assert(!ivfb_polled_read_try(board, h0_last4 + 1U, 4U, &v32));
+
+    /* Head 1 lazy allocation on first 32-bit write + zero-read before allocation */
+    assert(direct_read32(mem, h1_base + 0x10U, VME_SHUFFLE_NONE) == 0U);
+    direct_write32(mem, h1_base + 0x10U, VME_SHUFFLE_NONE, UINT32_C(0xCAFEBABE));
+    assert(direct_read32(mem, h1_base + 0x10U, VME_SHUFFLE_NONE) == UINT32_C(0xCAFEBABE));
+
+    ivory_mem_destroy(mem);
+    merlin_destroy(board);
+    free(mem);
+    free(board);
+    printf("PASS: test_option_a_ivfb_nosync_vram_and_bswap32\n");
+}
+
 int main(void) {
     test_ivpv_idle_yield_and_time();
     test_ivpv_multihead_mouse_and_irq_iack();
@@ -1523,6 +1631,7 @@ int main(void) {
     test_sidecar_proxy_two_way_and_disconnect();
     test_ivfb_8bpp_32bpp_cursor_and_snapshot();
     test_top_of_vme_coexistence_with_framethrower_ccu();
+    test_option_a_ivfb_nosync_vram_and_bswap32();
     printf("ALL test_vme_ivpv TESTS PASSED\n");
     return 0;
 }

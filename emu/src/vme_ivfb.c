@@ -70,6 +70,39 @@ static inline uint32_t ivfb_get_le32(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+static inline uint32_t ivfb_load_be32(const uint8_t *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && \
+    defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint32_t raw;
+    memcpy(&raw, p, sizeof(raw));
+    return __builtin_bswap32(raw);
+#elif defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    uint32_t raw;
+    memcpy(&raw, p, sizeof(raw));
+    return raw;
+#else
+    return ((uint32_t)p[0] << 24) |
+           ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |
+           (uint32_t)p[3];
+#endif
+}
+
+static inline void ivfb_store_be32(uint8_t *p, uint32_t v) {
+#if (defined(__GNUC__) || defined(__clang__)) && \
+    defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint32_t raw = __builtin_bswap32(v);
+    memcpy(p, &raw, sizeof(raw));
+#elif defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    memcpy(p, &v, sizeof(v));
+#else
+    p[0] = (uint8_t)((v >> 24) & 0xFFU);
+    p[1] = (uint8_t)((v >> 16) & 0xFFU);
+    p[2] = (uint8_t)((v >> 8) & 0xFFU);
+    p[3] = (uint8_t)(v & 0xFFU);
+#endif
+}
+
 static bool ivfb_page_is_zero(const uint8_t *page) {
     for (uint32_t i = 0U; i < IVFB_SNAP_PAGE_BYTES; i++) {
         if (page[i] != 0U) {
@@ -367,11 +400,13 @@ static bool ivfb_read(void *ctx, uint32_t vme_addr, uint8_t size,
             *out = 0U;
             return true;
         }
-        uint32_t val = 0U;
-        for (uint8_t i = 0U; i < size; i++) {
-            val = (val << 8) | (uint32_t)vram[h_off + i];
+        if (size == 4U) {
+            *out = ivfb_load_be32(vram + h_off);
+        } else if (size == 2U) {
+            *out = ((uint32_t)vram[h_off] << 8) | (uint32_t)vram[h_off + 1U];
+        } else {
+            *out = (uint32_t)vram[h_off];
         }
-        *out = val;
         return true;
     }
 
@@ -418,9 +453,13 @@ static bool ivfb_write(void *ctx, uint32_t vme_addr, uint8_t size,
         if (!ivfb_ensure_vram(h)) {
             return false;
         }
-        for (uint8_t i = 0U; i < size; i++) {
-            uint32_t shift = 8U * (uint32_t)(size - 1U - i);
-            h->vram[h_off + i] = (uint8_t)((val >> shift) & 0xFFU);
+        if (size == 4U) {
+            ivfb_store_be32(h->vram + h_off, val);
+        } else if (size == 2U) {
+            h->vram[h_off]      = (uint8_t)((val >> 8) & 0xFFU);
+            h->vram[h_off + 1U] = (uint8_t)(val & 0xFFU);
+        } else {
+            h->vram[h_off] = (uint8_t)(val & 0xFFU);
         }
         h->dirty_seq++;
         return true;
@@ -585,6 +624,15 @@ static bool ivfb_render_rgba(const void *ctx, uint32_t head_idx,
     return true;
 }
 
+static bool ivfb_is_nosync_vram(const void *ctx, uint32_t vme_addr) {
+    const IvfbCard *card = (const IvfbCard *)ctx;
+    if (card == NULL || vme_addr < card->base_addr) {
+        return false;
+    }
+    uint32_t off = vme_addr - card->base_addr;
+    return (off < VME_IVFB_VRAM_TOTAL_SIZE);
+}
+
 static const VmeDeviceOps k_ivfb_ops = {
     .kind             = VME_CARD_IVFB,
     .name             = "IVFB Linear Color",
@@ -596,7 +644,8 @@ static const VmeDeviceOps k_ivfb_ops = {
     .pending_irq_mask = NULL,
     .ack_irq          = NULL,
     .get_display_info = ivfb_get_display_info,
-    .render_rgba      = ivfb_render_rgba
+    .render_rgba      = ivfb_render_rgba,
+    .is_nosync_vram   = ivfb_is_nosync_vram
 };
 
 const VmeDeviceOps *vme_ivfb_get_ops(void) {

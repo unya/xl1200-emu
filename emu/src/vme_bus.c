@@ -556,6 +556,27 @@ bool vme_bus_direct_peek(const VmeBus *bus, uint32_t pma, IvoryWord *out) {
     return false;
 }
 
+bool vme_bus_is_nosync_vram(const VmeBus *bus, uint32_t vme_addr) {
+    if (bus == NULL) {
+        return false;
+    }
+    uint8_t amod = vme_direct_amod(bus);
+    uint32_t eff_addr = vme_addr;
+    const VmeSlot *slot = vme_find_slot_const(bus, vme_addr, 1U, amod, &eff_addr);
+    if (slot != NULL && slot->ops != NULL && slot->ops->is_nosync_vram != NULL) {
+        return slot->ops->is_nosync_vram(slot->ctx, eff_addr);
+    }
+    return false;
+}
+
+bool vme_bus_direct_pma_is_nosync_vram(const VmeBus *bus, uint32_t pma) {
+    if (bus == NULL || pma < MERLIN_VME_DIRECT_BASE_PMA) {
+        return false;
+    }
+    uint32_t vme_addr = ((bus->direct_am & 3U) << 30) | ((pma & UINT32_C(0x0FFFFFFF)) << 2);
+    return vme_bus_is_nosync_vram(bus, vme_addr);
+}
+
 /* ========================================================================== *
  * 5. VME IRQ Aggregation & Merlin-II IACK Cycle                              *
  * ========================================================================== */

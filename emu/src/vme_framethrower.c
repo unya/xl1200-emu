@@ -2946,6 +2946,24 @@ static bool ft_render_rgba(const void *ctx, uint32_t head_idx,
  * 10. Stateless VmeDeviceOps & Public Lifecycle / Config API                 *
  * ========================================================================== */
 
+static bool ft_is_nosync_vram(const void *ctx, uint32_t vme_addr) {
+    const FrameThrowerCard *card = (const FrameThrowerCard *)ctx;
+    if (card == NULL || vme_addr < card->base_addr) {
+        return false;
+    }
+    uint32_t rel = vme_addr - card->base_addr;
+    if (rel >= VME_FRAMETHROWER_WINDOW_SIZE) {
+        return false;
+    }
+    uint32_t word_off = rel >> 2;
+    uint32_t seg   = (word_off >> 24) & 7U;
+    uint32_t seg_w = word_off & UINT32_C(0x00FFFFFF);
+    /* Segments 1..7 and Segment 0 display/DP (<0x00700000) are pure VRAM/DP;
+     * >=0x00700000 (global broadcast / local device space) stays synced for
+     * *MAIN-QUEUE* doorbells and VBLANK/IRQ registers. */
+    return (seg >= 1U) || (seg_w < FT_WORD_GLOBAL_BASE);
+}
+
 static const VmeDeviceOps k_framethrower_ops = {
     .kind             = VME_CARD_FRAMETHROWER,
     .name             = "Symbolics FrameThrower",
@@ -2957,7 +2975,8 @@ static const VmeDeviceOps k_framethrower_ops = {
     .pending_irq_mask = ft_pending_irq_mask,
     .ack_irq          = ft_ack_irq,
     .get_display_info = ft_get_display_info,
-    .render_rgba      = ft_render_rgba
+    .render_rgba      = ft_render_rgba,
+    .is_nosync_vram   = ft_is_nosync_vram
 };
 
 const VmeDeviceOps *vme_framethrower_get_ops(void) {

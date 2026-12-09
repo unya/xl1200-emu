@@ -754,6 +754,8 @@ typedef struct VmeDeviceOps {
     /* Optional display scanout for color cards */
     bool (*get_display_info)(const void *ctx, uint32_t head_idx, VmeDisplayInfo *out);
     bool (*render_rgba)(const void *ctx, uint32_t head_idx, uint32_t *rgba_out, uint32_t max_pixels);
+    /* Optional: true for pure VRAM/linear regions requiring no timer/IRQ MMIO sync */
+    bool (*is_nosync_vram)(const void *ctx, uint32_t vme_addr);
 } VmeDeviceOps;
 
 typedef struct VmeSlot {
@@ -799,6 +801,8 @@ void        vme_bus_tick(VmeBus *bus, uint64_t delta_us);
 IvoryStatus vme_bus_direct_read(VmeBus *bus, uint32_t pma, IvoryWord *out);
 IvoryStatus vme_bus_direct_write(VmeBus *bus, uint32_t pma, IvoryWord val);
 bool        vme_bus_direct_peek(const VmeBus *bus, uint32_t pma, IvoryWord *out);
+bool        vme_bus_is_nosync_vram(const VmeBus *bus, uint32_t vme_addr);
+bool        vme_bus_direct_pma_is_nosync_vram(const VmeBus *bus, uint32_t pma);
 IvoryStatus vme_bus_polled_read(VmeBus *bus, uint32_t pma, IvoryWord *out);
 IvoryStatus vme_bus_polled_write(VmeBus *bus, uint32_t pma, IvoryWord val);
 uint32_t    vme_bus_pending_merlin_irqs(const VmeBus *bus);
@@ -971,6 +975,8 @@ _Static_assert(sizeof(IvoryMapCacheEntry) == 24U,
 #define IVORY_ASM_L0_PAGES_MASK    (IVORY_ASM_L0_PAGES_COUNT - 1U)
 #define IVORY_IC_L0_PAGES_COUNT    512U
 #define IVORY_IC_L0_PAGES_MASK     (IVORY_IC_L0_PAGES_COUNT - 1U)
+#define IVORY_IC_MAP_SETS          512U
+#define IVORY_IC_MAP_WAYS          4U
 
 typedef enum IvoryAccelTier {
     IVORY_ACCEL_PORTABLE64 = 0, /* Pure C11 scalar decode + C threaded loop */
@@ -1065,6 +1071,16 @@ typedef struct IvoryIcL0Entry {
     const IvoryWord *page;
 } IvoryIcL0Entry;
 
+/* Dedicated 4-way Instruction Map Cache entry (16 bytes; 4 ways = 1 cache line) */
+typedef struct IvoryIcMapEntry {
+    uint32_t         vpn;
+    uint32_t         ppn_tag;   /* (ppn & 0x00FFFFFF) | (transport_trap ? IVORY_DCACHE_TT_FLAG : 0) */
+    const IvoryWord *host_page; /* NULL when invalid */
+} IvoryIcMapEntry;
+
+_Static_assert(sizeof(IvoryIcMapEntry) == 16U,
+               "IvoryIcMapEntry must be exactly 16 bytes");
+
 struct IvoryDcache {
     uint32_t         ppn_tags[IVORY_DCACHE_SETS][IVORY_DCACHE_WAYS]; /* 8 KiB 4-way tags */
     uint8_t          plru[IVORY_DCACHE_SETS];                        /* 512 B 3-bit tree-PLRU */
@@ -1080,6 +1096,8 @@ struct IvoryDcache {
     uintptr_t        core_cookie;                                    /* (uintptr_t)&ivory_dcache_flush */
     IvoryAsmL0Page   asm_l0[IVORY_ASM_L0_PAGES_COUNT];               /* 8 KiB persistent ASM L0 */
     IvoryIcL0Entry   ic_l0[IVORY_IC_L0_PAGES_COUNT];                 /* 12 KiB persistent I-cache L0 */
+    uint8_t          ic_map_plru[IVORY_IC_MAP_SETS];                 /* 512 B 3-bit tree-PLRU for I-TLB */
+    IvoryIcMapEntry  ic_map_cache[IVORY_IC_MAP_SETS][IVORY_IC_MAP_WAYS]; /* 32 KiB 4-way Split I-TLB */
     IvoryDecodedPage pages[IVORY_DCACHE_PAGES];                      /* 2048 decoded pages */
 };
 
