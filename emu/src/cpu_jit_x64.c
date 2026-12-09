@@ -333,17 +333,6 @@ static inline void jit_emit_jmp_intra(JitPageCtx *pc, uint16_t target_slot) {
     }
 }
 
-static inline void jit_emit_jcc_intra(JitPageCtx *pc, JitCC cc, uint16_t target_slot) {
-    uint32_t p = jit_jcc_rel32_ph(&pc->jb, cc);
-    if (pc->num_intra < JIT_MAX_INTRA_FIXUPS) {
-        pc->intra[pc->num_intra].patch_off = p;
-        pc->intra[pc->num_intra].target_slot = target_slot;
-        pc->num_intra++;
-    } else {
-        pc->overflowed = true;
-    }
-}
-
 /* Unmask Stage 2 superinstructions (283..295) & Wave 3.2 specialized handlers (272..282) */
 static inline uint16_t jit_unmask_hid(const IvoryDecodedSlot *s) {
     uint16_t hid = s->handler_id;

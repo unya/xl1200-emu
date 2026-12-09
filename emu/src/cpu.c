@@ -1550,15 +1550,6 @@ static inline void dcache_ensure_ready(const IvoryCpu *cpu, IvoryMem *mem, Ivory
     }
 }
 
-static inline void dcache_bump_asm_l0_gen(IvoryDcache *dcache) {
-    if (++dcache->asm_l0_gen == 0U) {
-        for (uint32_t i = 0U; i < IVORY_ASM_L0_PAGES_COUNT; i++) {
-            dcache->asm_l0[i].gen = 0U;
-        }
-        dcache->asm_l0_gen = 1U;
-    }
-}
-
 /*
  * True iff `pma` routes to side-effecting Merlin-II / I/O-Board-0 / VMEbus MMIO
  * (mirrors is_merlin_mmio_pma() in mem.c). Pure memory arrays — main/expansion
@@ -2906,6 +2897,15 @@ L_trap_unimp: {
 }
 
 #if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+
+static inline void dcache_bump_asm_l0_gen(IvoryDcache *dcache) {
+    if (++dcache->asm_l0_gen == 0U) {
+        for (uint32_t i = 0U; i < IVORY_ASM_L0_PAGES_COUNT; i++) {
+            dcache->asm_l0[i].gen = 0U;
+        }
+        dcache->asm_l0_gen = 1U;
+    }
+}
 
 static inline void asm_ctx_flush_timers(IvoryAsmLoopCtx *ctx, IvoryCpu *cpu, MerlinBoard *board) {
     uint64_t now_us = cpu->cycle_count >> 2;
