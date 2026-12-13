@@ -1,44 +1,41 @@
 ---
-title: "Release v0.11: Full-Fidelity FrameThrower 56-Bit ASQ LLE, TI TMS34082 FPU & ABI v6"
+title: "Release v0.11: Real FrameThrower Microcode Execution & TI TMS34082 FPU"
 date: 2026-12-13
-summary: "Tagged version 0.11 (0.11.0): implemented full-fidelity 1-board and 4-board Symbolics FrameThrower (Photon Rev 2) 56-bit ASQ low-level emulation and the optional Texas Instruments TMS34082 FPU on Core ABI v6 — verified against 86/86 strict zero-error Rev-2 PHOTON-DIAGNOSTICS, 9/9 PHOTON-FPU diagnostics, 39/39 HLE-vs-LLE lockstep opcodes, live Genera 8.3 Color LLE boots, and 23/23 unit suites across Linux, Clang, and Windows/Wine, followed by Wave 1-2 optimizations bringing idle to 44,500x-90,000x realtime and 4-board scanout to 1,159 fps."
+summary: "Version 0.11 brings low-level emulation of the Symbolics FrameThrower's 56-bit graphics microcode across 1-board and 4-board setups, adds the optional Texas Instruments TMS34082 floating-point coprocessor, keeps snapshots and Ctrl+F5 rewind in sync with the graphics card, and passes Symbolics' Rev-2 board and FPU diagnostics."
 ---
 
-**Version `0.11` (`v0.11`, package version `0.11.0`) is tagged and ready.** Following the [`v0.10` JIT release](/news/2026-12-09-x86-64-jit-and-cpu-acceleration/), Symbolics FrameThrower emulation has been expanded from the 41-opcode `*MAIN-QUEUE*` HLE fast path to a full-fidelity **56-bit Address Sequencer (ASQ) Low-Level Emulation (LLE)** engine plus the optional **Texas Instruments `TMS34082`** 64-bit Floating-Point Graphics Processor.
+**Version `0.11` is out.** Following [`v0.10`'s x86-64 JIT](/news/2026-12-09-x86-64-jit-and-cpu-acceleration/), this release focuses on the Symbolics FrameThrower color graphics system — moving from a high-level command shortcut to actually running the board's own 56-bit microcode and optional floating-point coprocessor.
 
-### Primary Hardware Spec Reconciliation & `ivasm` Disassemblers
+### Why Low-Level Emulation?
 
-Primary Photon/Iguana hardware design documentation and schematics resolved every remaining architectural question before implementation:
+Until now, FrameThrower support worked by intercepting the 41 most common drawing commands in Genera's command queue and executing them directly in C. That was fast and enough to bring up a color Genera 8.3 desktop, but it left out roughly 250 more specialized operations — S-Paint soft-matte compositing, image filters, 3D Z-buffer operations, and Symbolics' own board diagnostics — and meant you could never run modified or custom microcode on the card.
 
-- **Exact 24-bit `MICROCODE-BANK-1<23:0>` encoding & `PHOTON ASQ` ASIC pipelines**: Confirmed `uMEM/DP<5:0>`, `uNO-PREEMPT<6>`, `uPIXEL-PATH<13:7>`, `uPIXEL-PIPE<15:14>`, `uDP-ADDR-GEN<16>`, `uDIFF-ENG<17>`, `uMISC<20:18>`, `uADDR-GEN<21>`, `uALT-AD-BUS-ADDR<23>`, `uCBUS<20:19>` `FPCN` muxing, `#o137` refresh-count reset, dual `CA<31>`-indexed 3-word read FIFOs (`+3` fast / `+4` slow cycles), per-scanline `EXT1` sync interrupts (`Pixel Clock / 4`), and P3 interboard bus handshakes.
-- **TI `TMS34082` FPU (not Weitek `XL-3132`)**: Confirmed the optional Photon FPU is a Texas Instruments `TMS34082` running in host-independent mode out of shared 32 KW Scratchpad (`0x0000..0x0FFF`), controlled via `FPU-CONTROL.FPU-RESET<20>` (`+0x403C0`), polled by ASQ via `FPCN` (`cop #xF80000`), and probed by Genera's `CHECK-FOR-FPU` via live Scratchpad execution. Added an errata note to the [`2026-12-06` news post](/news/2026-12-06-v0-9-framethrower-genera-pv-layered-installer-asq-disasm/).
-- **`tools/ivasm/` updates**: Updated `xl8000.lisp` with exact Bank 1 fields and added `tms34082.lisp` (100% decode across `7,977` code + `612` data words in `CHECK-FOR-FPU` and all 20 `PHOTON-FPU:*` records `[76..95]`; `28/28` SBCL, `34/34` CLI, `304/304` C↔CL golden tests).
+In `v0.11`, the emulator executes the real 56-bit FrameThrower microcode across both 1-board and 4-board setups, modeling each Photon board's sequencer, integer unit, drawing processors, per-board video RAM, interboard bus, and per-scanline sync interrupts independently.
 
-### 56-Bit ASQ LLE, TI `TMS34082` FPU & Core ABI v6
+### How It Works Out of the Box
 
-FrameThrower core logic now spans five stateless ISO C11 modules (`vme_framethrower.c`, `ft_hle.c`, `ft_asq_lle.c`, `ft_fpu_34082.c`, `ft_snapshot.c`; `CORE_OBJS = 28`, `0` writable `.data`/`.bss` bytes across `core/*.o`) on **Core ABI v6** (`IVORY_CORE_ABI_VERSION = 6U`, `0` `_reserved` slots carved, frozen `IvoryCpu == 4096U`, `IvoryMem == 32768U`, `MerlinBoard == 278528U`):
+You do not lose the speed of the fast path for everyday desktop work:
 
-- **Default `--framethrower-mode auto` + custom microcode switchover**: Unmodified checksum-matched stock microcode (and all-zero test banks) continues using the 41-opcode HLE (`ft_hle.c`) at native C speed, while modified or custom microcode automatically switches to pure LLE at `ASQ-RESET_N` / `RUN` `0→1` boundaries. `--framethrower-mode lle` forces full LLE for all 289 stock opcodes and S-Graphics, `--framethrower-strict` reports hardware pipeline/timing hazards, and `--framethrower-fpu` enables the opt-in TI `TMS34082` FPU.
-- **Independent 1-board and 4-board LLE (`ft_asq_lle.c`)**: Per-board Weitek `XL-8136` PSU (delay slots, `ovneut`/`revneut`, 32-deep stack), `XL-8137` 32-bit IPU (`mul`/`div` `.am`/`.al` steps), `PHOTON ASQ` ASIC, 8× `L1A3686` Drawing Processors over planar 8 MiB/board VRAM, P3 interboard FIFOs + wired-OR handshakes, and per-scanline `EXT1` sync engine.
-- **Snapshots, COW rewind & live debug**: Tagged `VFT0` v3 snapshots (with read-only v2 de-interleaving upgrade and Pass-1 dry-run validation), opaque `IvoryCheckpoint` (`Ctrl+F5`) COW rewind bridge, side-effect-free `VmeDeviceOps.peek`, `debug_ctl ft {status|regs|disasm|step|bp|hazards|mode}` commands, and 4-board `Bug Dump` diagnostics.
+- **Default (`--framethrower-mode auto`)**: When Genera loads unmodified stock microcode, the emulator verifies its checksum and stays on the fast 41-opcode C path automatically. If you upload patched or custom microcode, it detects the change on reset and switches straight into low-level execution.
+- **Full microcode execution (`--framethrower-mode lle`)**: Forces every command — all 289 stock operations, S-Graphics routines, and hardware diagnostics — through the emulated board microcode.
+- **Optional floating-point coprocessor (`--framethrower-fpu`)**: Attaches the card's 3D floating-point coprocessor (off by default, matching a stock board without the FPU option).
+- **Writing hardware-transferable microcode (`--framethrower-strict`)**: Turns on pipeline and timing hazard checks (read FIFO latency, branch delay slots, preemption limits) so custom microcode written in the emulator has a real shot at running unmodified on physical Photon Rev 2 silicon.
 
-### Verification & Wave 1–2 Optimization Benchmarks
+Snapshots, `Ctrl+F5` time-travel rewind, `Bug Dump` diagnostics, and live `debug_ctl` inspection (`ft status`, `ft regs`, `ft disasm`, `ft step`, `ft bp`, `ft hazards`) all cover the FrameThrower state now, so rewinding mid-session no longer desynchronizes the graphics card from Genera.
 
-All **`23/23`** unit suites (adding `test_framethrower_asq`) pass across Linux GCC, Clang 21 (`-Werror`, `ISA_MODE=portable`), and Windows MinGW-w64 + Wine (`0` warnings, `0` skipped), alongside **`6/6`** Puppet E2E checks:
+### A Hardware Surprise: TI `TMS34082`, Not Weitek `XL-3132`
 
-- **`PHOTON-DIAGNOSTICS:*` (Rev 2)**: **`86/86`** strict `err_cnt == 0` pass (including `[246] Pixel-Pipe-Test` via 2-entry circular elastic ring).
-- **TI `TMS34082` FPU**: `CHECK-FOR-FPU` + **`9/9`** `PHOTON-FPU:*` + ASQ `Fpu-Routine [86]` pass.
-- **HLE ↔ LLE Lockstep & Live Genera 8.3**: **`39/39`** non-VSYNC opcodes bit-exact; **`7/7`** live Genera 8.3 Color LLE checks pass with `hle_cmds = 0`.
+Just before implementation started, primary FrameThrower/Iguana design docs and schematics surfaced and cleared up an assumption from earlier research. Based on the Weitek `XL-8136`/`XL-8137` sequencer chips on the board, we had assumed the optional FPU was a Weitek `XL-3132`.
 
-Profiling-driven **Wave 1–2 optimizations** (O(1) sync-edge & `PHOTON-MAIN` `bsrstk` / idle-FPU `FT_RUN_IDLE_PARK`, dynamic 4-board P3 burst sizing, dirty-word selective uop decode, branchless 64-bit SWAR 8×8 DP VRAM transpose + full-overwrite read skip, `x_zoom == 1` specialized scanout, branchless `fpu_finalize_status()`, and lazy-gated `DEBUG-MEMORY` tracing) delivered substantial speedups on a Ryzen 9 7940HS (GCC `-O2`):
+The schematics told a different story: the real optional FPU is a **Texas Instruments `TMS34082`** 64-bit floating-point graphics processor running out of the board's shared scratchpad memory. We added a `TMS34082` disassembler to `tools/ivasm/` (decoding all 20 FPU microcode records in `microload-74.ibin`), corrected the hardware docs — including an errata box on the [`v0.9` announcement](/news/2026-12-06-v0-9-framethrower-genera-pv-layered-installer-asq-disasm/) — and implemented the `TMS34082` engine so Genera's `CHECK-FOR-FPU` probe and all 9 of Symbolics' FPU self-tests pass.
 
-| Workload | Initial LLE | Wave 1 | Wave 2 | Speedup |
-| :--- | ---: | ---: | ---: | ---: |
-| **1B / 4B Idle + Sony Sync (1s)** | `3.55×` / `0.83×` rt | `4.20×` / `1.02×` rt | **`90,090×` / `44,520×` rt (`st=2`)** | Idle-parked |
-| **1B IFEP Sync Active (1s, 53.6k EXT1/s)** | `0.288 s` (`3.47×`) | `0.0294 s` (`33.96×`) | **`0.0238 s` (`42.09×` rt)** | **12.1×** |
-| **1B / 4B Scanout 1280×1024** | `2.15` / `6.86 ms/fr` | `0.51` / `1.02 ms/fr` | **`0.47` / `0.86 ms/fr` (`2109` / `1159 fps`)** | **4.53× / 7.95×** |
-| **1B / 4B Active Draw LLE** | `0.393` / `1.605 ms/it` | `0.218` / `0.736 ms/it` | **`0.147` / `0.668 ms/it`** | **2.67× / 2.40×** |
-| **4B Draw + IB-Move LLE** | `5.332 ms/it` | `3.567 ms/it` | **`2.814 ms/it`** | **1.89×** |
-| **TMS34082 `Fpu-Routine` sel4** | `157.24 µs/call` | `82.02 µs/call` | **`77.81 µs/call`** | **2.02×** |
+### Verification & Practical Speed
 
-See [FrameThrower LLE Design](/docs/designs/framethrower-lle-design/) and [Peripherals & Backends](/docs/emulator/peripherals-and-backends/) for architecture details.
+Low-level emulation only helps if it is both accurate and usable day to day:
+
+- **Hardware self-tests**: All **86** standalone Rev-2 `PHOTON-DIAGNOSTICS` tests and all **9** `PHOTON-FPU` tests pass with zero errors, and the 39 non-VSYNC drawing commands match the fast C path bit-for-bit.
+- **Live Genera 8.3**: Boots and runs color demos end to end in pure low-level mode (`0` commands handled by the high-level shortcut), with `CHECK-FOR-FPU` detecting the optional `TMS34082`.
+- **Responsive in practice**: Two rounds of profiling and optimization eliminated idle CPU burn (idle boards park automatically instead of spinning), pushed 4-board 1280×1024 display scanout under 1 ms per frame (over 1,100 fps), kept active 53.6 kHz sync interrupts at over 40× realtime, and roughly doubled active 4-board drawing and FPU throughput compared to the initial implementation.
+- **Cross-platform**: All 23 unit suites (including the new FrameThrower ASQ/FPU suite) pass on Linux (GCC and Clang), Windows (MinGW-w64 + Wine), and macOS, with unpack-and-run bundles for Linux, Windows, and macOS attached to the GitHub release.
+
+For the full hardware architecture, pipeline diagrams, CLI flags, and benchmark numbers, see the [FrameThrower LLE Design](/docs/designs/framethrower-lle-design/) and [Peripherals & Backends](/docs/emulator/peripherals-and-backends/).
