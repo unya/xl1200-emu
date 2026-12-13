@@ -217,7 +217,7 @@ sequenceDiagram
         FT->>FT: Safe scanline-aware idle skip (advances Sync counter to next boundary)
     else Active LLE execution or per-scanline EXT1 sync due
         FT->>ASQ: Step bounded virtual-cycle budget (<= 4 ms cap)
-        Note over ASQ: Burst per board when P3 idle; 1-cycle lockstep on P3/sync barriers; EXT1 fires every scanline (~189 cycles @ 12 MHz)
+        Note over ASQ: Burst per board when P3 idle · 1-cycle lockstep on P3/sync barriers · EXT1 fires every scanline (~189 cycles @ 12 MHz)
         ASQ-->>FT: Per-scanline shift-reg xfer, BIT/VDP DMA & VBLANK updates
     end
     Main->>FT: Host VME poll (*FRAME-POINTER* / VIDEO-CONFIG / ASQ-COMM)
