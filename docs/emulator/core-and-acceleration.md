@@ -8,7 +8,7 @@ For peripheral hardware models (Merlin-II motherboard, VMEbus & Univision/FrameT
 
 ## 1. Core Module Map (`emu/`)
 
-Every file in `libivory_core` (`CORE_OBJS = 28`: 27 C11 sources — 22 core + 5 FrameThrower — plus 1 OS-independent x86-64 GAS assembly unit when `ASM_ENABLED=1`) compiles cleanly with `-std=c11 -Wall -Wextra -Werror` and carries **zero bytes** of writable `.data` or `.bss`:
+Every file in `libivory_core` (`CORE_OBJS = 30`: 29 C11 sources — 22 core + 7 FrameThrower — plus 1 OS-independent x86-64 GAS assembly unit when `ASM_ENABLED=1`) compiles cleanly with `-std=c11 -Wall -Wextra -Werror` and carries **zero bytes** of writable `.data` or `.bss`:
 
 | File | Responsibility |
 | :--- | :--- |
@@ -36,7 +36,7 @@ Every file in `libivory_core` (`CORE_OBJS = 28`: 27 C11 sources — 22 core + 5 
 
 *(Note: `emu/src/cpu_zen4_avx512.c` was retired after empirical Zen 4 profiling showed AVX-512 accounted for only `0.48%–0.53%` of total JIT cycles and regressed `-0.7%` to `-0.83%` vs x86-64-v3; see [AVX-512 Historical Note](../avx512.md).)*
 
-Peripheral and VMEbus core modules (`merlin.c`, `vme_bus.c`, `vme_univision.c`, `vme_framethrower.c`, `ft_hle.c`, `ft_asq_lle.c`, `ft_fpu_34082.c`, `ft_snapshot.c`, `vme_ivpv.c`, `vme_ivfb.c`, `nvram_mk48t02.c`, `scsi_wd33c93.c`, `eth_82586.c`, `console_hw.c`) are also compiled into `libivory_core` (bringing `CORE_OBJS` to 28) with zero writable static state; see [Peripherals & Backends](peripherals-and-backends.md).
+Peripheral and VMEbus core modules (`merlin.c`, `vme_bus.c`, `vme_univision.c`, `vme_framethrower.c`, `ft_hle.c`, `ft_asq_lle.c`, `ft_asq_jit_x64.c`, `ft_dp_simd.c`, `ft_fpu_34082.c`, `ft_snapshot.c`, `vme_ivpv.c`, `vme_ivfb.c`, `nvram_mk48t02.c`, `scsi_wd33c93.c`, `eth_82586.c`, `console_hw.c`) are also compiled into `libivory_core` (bringing `CORE_OBJS` to 30) with zero writable static state; see [Peripherals & Backends](peripherals-and-backends.md).
 
 ---
 
@@ -53,8 +53,8 @@ The thin host shell (`ivory-xl1200`: SDL3 console, `s7` scripting, debug IPC, sn
   - `sizeof(IvoryDecodedSlot) == 8U`
   - `sizeof(IvoryAsmLoopCtx) == 112U`
   - `sizeof(IvoryJitLoopCtx) == 136U` (prefix at offset `0` is `IvoryAsmLoopCtx`), `sizeof(IvoryJitL0Entry) == 32U`
-- **Stateless Core DSO**: Zero writable `.data` and zero `.bss` across all `28/28` `core/*.o` objects (`readelf -WS` / `make -C emu check-ft-hygiene`), sole dynamic export `ivory_core_get_api` (`-fvisibility=hidden`), zero SDL/libslirp dependencies, and non-executable stack (`GNU_STACK RW`, `.section .note.GNU-stack,"",@progbits` in `cpu_zen4_loop.S`).
-- **ISA Hygiene**: Baseline `CORE_OBJS` (including `cpu_jit_x64*.o`) contain zero AVX/AVX2/AVX-512 instructions; `cpu_zen4_loop.o` uses only GPR + BMI1/BMI2 (zero SIMD); `cpu_v3_avx2.o` isolates AVX2 (`ymm`) with zero AVX-512 (`zmm`/`k0..k7`) and pins CPUID/XGETBV dispatch functions to baseline x86-64 via `IVORY_BASELINE_X64`.
+- **Stateless Core DSO**: Zero writable `.data` and zero `.bss` across all `30/30` `core/*.o` objects (`readelf -WS` / `make -C emu check-ft-hygiene`), sole dynamic export `ivory_core_get_api` (`-fvisibility=hidden`), zero SDL/libslirp dependencies, and non-executable stack (`GNU_STACK RW`, `.section .note.GNU-stack,"",@progbits` in `cpu_zen4_loop.S`).
+- **ISA Hygiene**: Baseline `CORE_OBJS` (including `cpu_jit_x64*.o`, `ft_asq_jit_x64.o`, and `ft_fpu_34082.o`) contain zero AVX/AVX2/AVX-512 instructions; `cpu_zen4_loop.o` uses only GPR + BMI1/BMI2 (zero SIMD); `cpu_v3_avx2.o` and `ft_dp_simd.o` isolate AVX2 (`ymm`) with zero AVX-512 (`zmm`/`k0..k7`) and pin CPUID/XGETBV dispatch functions to baseline x86-64. FrameThrower's strict-W^X ASQ and FPU JITs emit runtime-gated 128/256-bit EVEX (`AVX-512VL`) opcodes purely as byte sequences into RX slabs when host CPUID + `XGETBV(0)` confirm OS support (`XCR0 & 0xE6 == 0xE6`).
 - **Automatic Reload Coherence (`core_cookie` & `vme_bus_rebind_ops`)**: `IvoryDcache` stores `core_cookie = (uintptr_t)&ivory_dcache_flush` (a function pointer inside the active DSO). On the first execution after a `dlopen`/`LoadLibraryA` hot reload, the address mismatch automatically destroys/rebuilds `dcache->jit` (releasing any compiled code referencing old DSO trampoline addresses), flushes `IvoryDcache` and L0 tables, and re-selects `accel_tier`/`decode_tier`; `vme_bus_rebind_ops()` simultaneously rebinds all attached VMEbus card `VmeDeviceOps` pointers to the newly loaded core.
 
 ### Sparse Multi-Bank RAM Expansion (Up to 776 MW)

@@ -2,6 +2,32 @@
 
 All notable changes to the Symbolics XL1200 / Ivory hardware emulator are documented in this file.
 
+## [v0.12] — 2026-12-13
+
+### FrameThrower LLE Acceleration: Planar AVX2 DP, Strict-W^X ASQ & `TMS34082` FPU JITs, 4-Board Lockstep & Runtime Inline `AVX-512VL`
+- **Wave 3 — Native Planar VRAM, Isolated AVX2 DP Leaf TU & Portable C11 FPU Fast Path (`emu/src/ft_dp_simd.c`, `ft_asq_lle.c`, `ft_fpu_34082.c`, `vme_framethrower.c`, `ft_snapshot.c`)**:
+  - Moved active LLE video RAM to 32-byte-aligned native DP planar layout (`vram_is_planar`, one 32-pixel display word across 8 DPs = one contiguous 32-byte vector) with lazy planar↔chunky conversion for HLE and `VFT0` v3 wire compatibility (preserving `vram_is_planar` across `FTCK` COW checkpoints), transposed DP FIFOs to `[slot][8]`, and pre-cached per-process DP contexts (`FtDpCachedCtx[4]`).
+  - Added isolated `$(V3_TU_FLAGS) -fno-lto` x86-64-v3 AVX2 leaf TU (`emu/src/ft_dp_simd.c`, baseline-pinned `ft_dp_detect_avx2()` + pure C11 fallbacks) for 8-plane DP ALU+mask merge, 64→32 funnel barrel shift, and 32-pixel 8×8 planar↔chunky transpose.
+  - Skipped forced-mode 32 KW FNV-1a microcode scans in `ft_latch_execution_mode` with memoized `ft_board_ensure_ucode_hashes`, switched P3 handshakes to incremental masks, and hoisted fast-path burst stepping.
+  - Added a 4096-entry pre-decoded `FpuMicroOp` cache, flat split `reg_hi`/`reg_lo` register file, single-check normal/zero IEEE-754 fast paths, and specialized flowthrough step loop in `emu/src/ft_fpu_34082.c` (`77.81 → 21.40 µs/call` on 8×8 `Fpu-Routine`).
+- **Wave 4 — Strict-W^X x86-64 ASQ & `TMS34082` FPU JITs + Opportunistic 4-Board Lockstep (`emu/src/ft_asq_jit_x64.c`, `emu/src/ft_fpu_jit_x64.inc`, `ft_asq_lle.c`, `CORE_OBJS = 30`)**:
+  - Added baseline-compiled strict-W^X x86-64 superblock/trace JIT (`emu/src/ft_asq_jit_x64.c`, 4 MiB per-card arena, shared across identical-hash boards, SysV AMD64 & Win64 ABI, portable no-op fallback, `0` live RWX VMAs) with static taken delay-slot fusion, direct backward loop chaining, batched cycle/timer/sync accounting, and batched 4-board `step1_batch4_fn` P3 lockstep execution.
+  - Added opportunistic 4-board lockstep execution (`ft_asq_step_lockstep_4b`) composing JIT and C paths with instant divergence splitting (`MAIN-CONTROL.COMPONENT<4:3>` / P3 traffic) and automatic reconvergence.
+  - Added baseline-compiled strict-W^X x86-64 SSE2 JIT (`emu/src/ft_fpu_jit_x64.inc`, 256 KiB per-FPU slab, `0` live RWX VMAs, volatile `xmm0..5`, lazy `STATUS`, `snap_words[]` self-mod guard) bringing 8×8 `Fpu-Routine` down to `8.49 µs/call`.
+- **Wave 5 — Runtime-Gated Inline `AVX-512VL` JIT Emission (`ft_asq_jit_x64.c`, `ft_fpu_jit_x64.inc`)**:
+  - Added baseline-safe CPUID + `XGETBV(0)` (`XCR0 & 0xE6 == 0xE6`) + `IVORY_ACCEL` (`portable`/`avx2`/`baseline`/default) gating to emit 128/256-bit EVEX (`AVX-512VL`/`DQ`/`BW`/`VBMI2`) machine-code bytes strictly into W^X RX slabs at runtime using volatile `ymm16..31`/`xmm16..31` + `k1..k7` (zero Win64 callee-saves, zero compiled `.o` AVX/VEX/EVEX leaks outside `ft_dp_simd.o`).
+  - ASQ JIT: 6-instruction fused `kmovb` + `vpmovm2d` + `vpbroadcastd {k}{z}` + `vpternlogd 0xCA` + `vmovdqa32` DP CAS-writes, 2 KiB 256-entry `vpternlogd` universal ALU stub table, `vpshldvd` 64→32 funnel shift, and inline `uPIXEL-PATH` / P3 TX-RX / 3-stage soft-matte stubs — dropping all Wave 4 C DP/pixel-path leaf hotspots in `active4_ib` to `0%`.
+  - FPU JIT: 20-slot write-back volatile EVEX XMM register pool (`xmm16..31` + `xmm2..5`, `xmm0..1` scratch), non-destructive 3-operand EVEX FP (preserving separate `vmul`+`vadd` IEEE rounding, never FMA), and 1-instruction `vfpclassss`/`sd`/`ps` special-value guards.
+- **Performance vs. `v0.11` & Real 12 MHz Photon Silicon (Ryzen 9 7940HS, GCC `-O3`)**:
+  - `1B Active Draw LLE`: `31.29 → 131.36 Mcyc/s` (`0.035 ms/it`, **`4.20×`**, **`10.9×`** real 12 MHz hardware).
+  - `4B Active Draw LLE` (warm): `8.04 → 32.07 Mcyc/s`/board (`128.3` total, `0.168 ms/it`, **`3.99×`**, **`2.67×`** real 4-board hardware).
+  - `4B Draw + IB-Move LLE` (warm): `5.19 → 18.17 Mcyc/s`/board (`72.7` total, `0.803 ms/it`, **`3.50×`**, **`1.51×`** real 4-board hardware).
+  - `TMS34082 Fpu-Routine`: `77.81 → 7.06 µs/call` on 8×8 (`11.44×`) and `5.14 µs/call` on 20×20 tiles (`1.70×` over SSE2 JIT).
+  - `4B Scanout 1280×1024`: `0.863 → 0.334 ms/fr` (`2,998 fps`, **`2.58×`**).
+- **Verification & Release `v0.12` (`0.12.0`)**:
+  - Expanded `emu/tests/test_framethrower_asq.c` with 256-`alu8` / 64-shift AVX2-vs-scalar checks, planar VME/scanout/COW tests, and 3-way (`AVX-512VL` vs `IVORY_ACCEL=avx2` vs `portable`) bit-exact differential suites including live 4-board `PHOTON-MAIN` `INTERBOARD-MOVE` and live `/proc/self/maps` `rwxp == 0` checks.
+  - Bumped all five Nix packages (`default`, `boot-prom`, `windows`, `linux-bundle`, `site`) to `0.12.0` (`nixpkgs/nixos-26.11`); verified `23/23` unit suites + `6/6` Puppet E2E + `0` `.data`/`.bss` across all `30` `CORE_OBJS` + `0` compiled ISA leaks on Linux GCC, `23/23` Clang 21 `-Werror` portable, `23/23` Windows MinGW-w64 + Wine, clean `prom/` + `tools/ivasm/` builds, and Hugo site generation.
+
 ## [v0.11] — 2026-12-13
 
 ### Full-Fidelity Symbolics FrameThrower 56-Bit ASQ LLE, TI `TMS34082` FPU & ABI v6

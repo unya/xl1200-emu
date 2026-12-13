@@ -28,7 +28,7 @@ flowchart TD
 
     ABI["Versioned ABI v6 Boundary (ivory_core_get_api -> IvoryCoreApi)"]
 
-    subgraph Core["Hot-Reloadable Hardware Core (libivory_core.so / libivory_core.dll — 28 CORE_OBJS)"]
+    subgraph Core["Hot-Reloadable Hardware Core (libivory_core.so / libivory_core.dll — 30 CORE_OBJS)"]
         CPU["cpu.c + cpu_decode.c (Ivory Rev 4 Loop, 512x4 Dcache, Split I-TLB, Superinsns)"]
         ACCEL["cpu_v3_avx2.c + cpu_zen4_loop.S + cpu_jit_x64*.c (x86-64-v3 AVX2/ASM + W^X JIT)"]
         ISA["isa_stack.c, isa_arith.c, isa_lisp.c, isa_call.c, isa_sys.c, fpa_w3x64.c"]
@@ -62,7 +62,7 @@ flowchart TD
 ## Documentation Index
 
 ### Emulator Subsystem Guides
-- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (incl. sparse RAM expansion up to 776 MW), 512×4 `IvoryDcache` & split I/D Map Cache, 13 decode-time superinstructions, W3x64 FPA, inlined scalar PHT/Zone 31 paging, runtime x86-64-v3 AVX2/ASM & strict-W^X basic-block JIT (`IVORY_ACCEL`), and the versioned `libivory_core` ABI v6 (`CORE_OBJS = 28`).
+- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (incl. sparse RAM expansion up to 776 MW), 512×4 `IvoryDcache` & split I/D Map Cache, 13 decode-time superinstructions, W3x64 FPA, inlined scalar PHT/Zone 31 paging, runtime x86-64-v3 AVX2/ASM & strict-W^X basic-block JIT (`IVORY_ACCEL`), and the versioned `libivory_core` ABI v6 (`CORE_OBJS = 30`).
 - **[Peripherals, Buses & Host Backends](peripherals-and-backends.md)** — Merlin-II bus & interrupts, MK48T02 NVRAM/RTC, monochrome console hardware & SDL3 console beeper (`sdl_audio.c`), shared VMEbus (`vme_bus.c`) & expansion cards (Univision UDC-3400, Symbolics FrameThrower, `IVPV` + `pv_rpc_host.c`, `IVFB`), WD33C93A SCSI-2 (disk/CD-ROM/tape + QCOW-style sparse overlay), Intel 82586 NIC + SLIRP/TAP/packet backends, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC) & host `script`/`tcp-listen`/`tcp`/`pipe`/`file` bridges, and IFEP/EPROM image conversion.
 - **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 multi-head console, Wayland→X11 fallback & LED strip, `microui` workbench windows & file dialogs, `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC, `Bug Dump`, COW checkpoints, time-travel rewind/replay, and sparse `.snap` v2 (`EBNK`/`VME0`) persistence.
 
@@ -81,7 +81,7 @@ flowchart TD
 
 ## Module Inventory
 
-### Hardware Core (`emu/src/` -> `CORE_SRCS` (22 C) + `FT_CORE_SRCS` (5 C) + `CORE_ASM_OBJS` (1 ASM) = 28 `CORE_OBJS`)
+### Hardware Core (`emu/src/` -> `CORE_SRCS` (22 C) + `FT_CORE_SRCS` (7 C) + `CORE_ASM_OBJS` (1 ASM) = 30 `CORE_OBJS`)
 | File | Role |
 | :--- | :--- |
 | [cpu.c](../../emu/src/cpu.c) | CPU reset (`ivory_cpu_reset` to `entry_vma`, e.g., `0xF8007162` for `"IFEP prom"` v330), C threaded loop, stack cache, traps, non-MMIO sync gating, selective `0016`/`0017` oldspace invalidation, Mode-0 timer horizon, `AVX2_ASM` / `JIT_X64` dispatch (`sizeof(IvoryCpu) == 4096`) |
@@ -105,8 +105,10 @@ flowchart TD
 | [vme_univision.c](../../emu/src/vme_univision.c) | Univision UDC-3400 VME color graphics board (3× Bt458 RAMDACs, full Intel 82786 GP/DP, 60 Hz VBLANK/IRQ/IACK) |
 | [vme_framethrower.c](../../emu/src/vme_framethrower.c) | Symbolics FrameThrower VMEbus bus decode, 512 MiB Photon Rev 2 mode segments, 1/4-board topology (`--framethrower-boards`), BIT scanout, mode latch (`auto`/`hle`/`lle`), side-effect-free `.peek`, and `.on_rebind` |
 | [ft_hle.c](../../emu/src/ft_hle.c) | FrameThrower 41-opcode `*MAIN-QUEUE*` Command-Queue HLE (incl. P3 `INTERBOARD-TEST*`/`INTERBOARD-MOVE`, stock microcode checksum fast path) |
-| [ft_asq_lle.c](../../emu/src/ft_asq_lle.c) | FrameThrower 56-bit ASQ LLE engine (independent per-board Weitek `XL-8136`/`XL-8137` + `PHOTON ASQ` ASIC + 8× `L1A3686` DPs + planar 8 MiB/board VRAM + P3 interboard FIFOs + per-scanline `EXT1` sync + idle-park fast-forward + `--framethrower-strict` hazard reporting) |
-| [ft_fpu_34082.c](../../emu/src/ft_fpu_34082.c) | Opt-in Texas Instruments `TMS34082` 64-bit Floating-Point Graphics Processor (`--framethrower-fpu`, host-independent execution out of shared 32 KW Scratchpad, `FPCN` handshake, `CHECK-FOR-FPU` + `9/9 PHOTON-FPU:*` + `Fpu-Routine`) |
+| [ft_asq_lle.c](../../emu/src/ft_asq_lle.c) | FrameThrower 56-bit ASQ LLE engine (independent per-board Weitek `XL-8136`/`XL-8137` + `PHOTON ASQ` ASIC + 8× `L1A3686` DPs + native planar 8 MiB/board VRAM + transposed `[slot][8]` DP FIFOs + pre-cached DP contexts + P3 interboard FIFOs + per-scanline `EXT1` sync + idle-park fast-forward + opportunistic 4-board lockstep + `--framethrower-strict` hazard reporting) |
+| [ft_asq_jit_x64.c](../../emu/src/ft_asq_jit_x64.c) | Baseline-compiled strict-W^X x86-64 superblock/trace JIT for 56-bit ASQ microcode (4 MiB per-card arena, shared across identical-hash boards, SysV & Win64 ABI, portable no-op fallback) with runtime-gated inline 256-bit EVEX (`AVX-512VL`/`DQ`/`BW`/`VBMI2`) DP CAS-write, 2 KiB 256-entry `vpternlogd` ALU stub table, `vpshldvd` funnel shift, and P3 pixel-path stubs |
+| [ft_dp_simd.c](../../emu/src/ft_dp_simd.c) | Isolated x86-64-v3 AVX2 leaf TU (`-mavx2 ... -fno-lto`) + baseline CPUID/XGETBV probe (`ft_dp_detect_avx2`) and portable C11 fallbacks for 8-plane DP ALU+mask merge, 64→32 funnel shift, and 32-pixel 8×8 planar↔chunky transpose |
+| [ft_fpu_34082.c](../../emu/src/ft_fpu_34082.c) | Opt-in Texas Instruments `TMS34082` 64-bit Floating-Point Graphics Processor (`--framethrower-fpu`, 4096-entry decoded uop cache, flat register file, normal/zero IEEE fast path, plus included [ft_fpu_jit_x64.inc](../../emu/src/ft_fpu_jit_x64.inc) strict-W^X baseline SSE2 + runtime-gated 22-register volatile EVEX `AVX-512VL`/`DQ` + `vfpclassss`/`sd` JIT) |
 | [ft_snapshot.c](../../emu/src/ft_snapshot.c) | FrameThrower `VFT0` v3 tagged snapshots (with read-only v2 de-interleaving upgrade + Pass-1 dry-run validation) and opaque `IvoryCheckpoint` (`Ctrl+F5`) COW rewind bridge |
 | [ft_internal.h](../../emu/src/ft_internal.h) | Internal FrameThrower LLE/HLE/FPU/snapshot shared state structs and helpers (`PhotonBoard`, `PhotonAsq`, `PhotonDp`, `PhotonFpu`) |
 | [nvram_mk48t02.c](../../emu/src/nvram_mk48t02.c) | SGS-Thomson MK48T02 2 KiB battery-backed NVRAM/RTC, serial/ID EEPROM formatting, historical RTC offset |
@@ -209,7 +211,7 @@ nix develop .#mingw --command make -C emu test-e2e-win TARGET_OS=windows
 
 `dist-win` assembles `emu/build-win/dist/` containing `ivory-xl1200.exe`, `libivory_core.dll`, `ivory-fep-convert.exe`, `xl1200.scm.example`, and transitive runtime DLLs resolved via `x86_64-w64-mingw32-objdump` (`SDL3.dll`, `libslirp*.dll`, `libglib-2.0*.dll`, `libwinpthread-1.dll`, `libgcc_s_seh-1.dll`, etc.).
 
-### Nix Packages (`flake.nix`, v0.11 / `0.11.0`) & GitHub Actions CI
+### Nix Packages (`flake.nix`, v0.12 / `0.12.0`) & GitHub Actions CI
 `flake.nix` scopes `emuSrc` to `./emu` so documentation edits do not needlessly invalidate C builds (use `./scripts/build.sh linux|windows|linux-bundle|site` locally when working with uncommitted changes):
 - `nix build .#default` — builds native Linux `ivory-xl1200`, `libivory_core.so`, and `ivory-fep-convert`.
 - `nix build .#boot-prom` — assembles the clean-room Boot PROM v1.1 (`custom-rom.dump`, split `115988`/`115989`, `custom-diag.flod`).

@@ -24,7 +24,7 @@ graph TD
         MAIN <-->|"state_mu + lock-free SPSC rings"| EMU
     end
 
-    subgraph "Hot-Reloadable Core (libivory_core.so / .dll — ABI v6, 28 CORE_OBJS)"
+    subgraph "Hot-Reloadable Core (libivory_core.so / .dll — ABI v6, 30 CORE_OBJS)"
         API["ivory_core_get_api() — sole dynamic export<br/>0 bytes writable .data / .bss"]
         CPU["Ivory Rev 4/4A CPU + Weitek W3x64 FPA<br/>Portable C / x86-64-v3 AVX2+ASM / Strict-W^X Basic-Block JIT"]
         MEM["IvoryMem: 8+ MW RAM, Inlined Scalar PHT + 2048-page IvoryDcache<br/>Split I/D Map Cache + Zone 31 VMA=PMA + Boot Comm Area (0xFFFE0000)"]
@@ -163,15 +163,16 @@ ivory/
 │   ├── src/
 │   │   ├── core_api.c             # libivory_core sole export (ivory_core_get_api)
 │   │   ├── cpu.c, cpu_decode.c, cpu_v3_avx2.c, cpu_zen4_loop.S, asm_abi.h
-│   │   ├── cpu_jit_x64.c, cpu_jit_x64_stubs.c  # Strict-W^X basic-block x86-64-v3 JIT (24 CORE_OBJS total)
+│   │   ├── cpu_jit_x64.c, cpu_jit_x64_stubs.c  # Strict-W^X basic-block x86-64-v3 JIT (30 CORE_OBJS total)
 │   │   ├── isa_{stack,arith,lisp,call,sys}.c, fpa_w3x64.c, mem.c
-│   │   ├── merlin.c, vme_bus.c, vme_ivpv.c, vme_ivfb.c, vme_univision.c, vme_framethrower.c
+│   │   ├── merlin.c, vme_bus.c, vme_ivpv.c, vme_ivfb.c, vme_univision.c
+│   │   ├── vme_framethrower.c, ft_{hle,asq_lle,asq_jit_x64,dp_simd,fpu_34082,snapshot}.c, ft_fpu_jit_x64.inc, ft_internal.h
 │   │   ├── nvram_mk48t02.c, scsi_wd33c93.c, console_hw.c, eth_82586.c
 │   │   ├── main.c, core_loader.c, loader.c, snapshot.c, debug_ctl.c, emu_ipc.c, pv_rpc_host.c
 │   │   ├── ivory_disasm.c, ivory_sym_walk.c, bug_report.c
 │   │   ├── sdl_console.c, sdl_audio.c, ui_workbench.c, keymap.c, emu_script.c
 │   │   ├── eth_slirp.c, eth_tap_linux.c, serial_host.c, fep_convert.c
-│   ├── tests/                     # 22 C11 unit suites (incl. 4/4-pair test_diff_lockstep) + fixtures/diag-prom.dump + test_e2e_puppet.sh + e2e_suite.scm
+│   ├── tests/                     # 23 C11 unit suites (incl. test_framethrower_asq & 4/4-pair test_diff_lockstep) + fixtures/diag-prom.dump + test_e2e_puppet.sh + e2e_suite.scm
 │   ├── vendor/                    # microui 2.02 (MIT), s7 11.9 (0BSD)
 │   ├── Makefile                   # Linux/macOS native (runtime/portable) & MinGW-w64 + Wine targets
 │   └── xl1200.scm.example         # Sample s7 machine profile & custom actions
@@ -185,7 +186,7 @@ ivory/
 ├── scripts/                       # build.sh, stage-release-extras.sh, bundle-macos-dylibs.sh, xl1200-ctl.{sh,py}, run-genera-autoinstall.sh, build-complete-genera-image.sh, build-xl1200-patch-tape.sh, xl1200-net-bridge.sh, xl1200-disk.sh, test-framethrower-color-demos.py, fetch-assets.sh, check-human-prose.sh
 ├── .github/workflows/             # pages.yml (Hugo site), macos-ci.yml (macOS arm64 + x86_64 CI), release.yml (tag Release CI)
 ├── Makefile                       # Top-level entry point for all builds, tests, and Hugo dev server (`make help`)
-└── flake.nix                      # Nix packages v0.11.0 (.#default, .#boot-prom, .#windows, .#linux-bundle, .#site; nixos-26.11 / mingw-msvcrt-x86_64) & devShells
+└── flake.nix                      # Nix packages v0.12.0 (.#default, .#boot-prom, .#windows, .#linux-bundle, .#site; nixos-26.11 / mingw-msvcrt-x86_64) & devShells
 ```
 
 ---
@@ -212,7 +213,7 @@ make clean               # clean emu/, prom/, _site/, and dist/
 
 ### 7.2 Direct Component & Nix Commands
 ```bash
-# Linux native build & full verification (22 unit suites incl. test_diff_lockstep + 6 puppet E2E + s7 E2E)
+# Linux native build & full verification (23 unit suites incl. test_framethrower_asq & test_diff_lockstep + 6 puppet E2E + s7 E2E)
 nix develop --command make -C emu -j all
 nix develop --command make -C emu test          # ROM-dependent tests SKIP (exit 77) without a ROM
 nix develop --command make -C emu test-e2e
@@ -222,7 +223,7 @@ nix develop --command make -C emu ISA_MODE=portable clean all test
 make -C prom clean prom overlay check-diag inspect
 make -C tools/ivasm test-all
 
-# Nix packaged builds (0.11.0 on nixpkgs/nixos-26.11; Windows via pkgsCross.mingw-msvcrt-x86_64)
+# Nix packaged builds (0.12.0 on nixpkgs/nixos-26.11; Windows via pkgsCross.mingw-msvcrt-x86_64)
 nix build .#default
 nix build .#boot-prom
 nix build .#windows
@@ -285,14 +286,14 @@ Additional local-only media (when present): `genera-original/worlds/genera_8_3.i
 ## 9. Implemented Status (`emu/`)
 
 - [x] Full Ivory Rev 4/4A 40-bit tagged CPU, 256-entry macroinstruction ISA, fullword calls, `CDR-JUMP`, Rev 4/4A 2048-entry error-trap microstates, and Weitek W3x64 FPA.
-- [x] Unified x86-64-v3 + strict-W^X basic-block JIT execution engine (`portable`, `avx2_c`, `avx2`, `jit`; `512×4` `IvoryDcache`, split I/D Map Cache, 13 decode-time superinstructions `283..295`, `128 MiB` `2 MiB`-THP W^X arena, `jit_l0[2048]`, selective `0016`/`0017` oldspace invalidation, inlined scalar PHT — `~118–122 MIPS` / `5.8×–6.0×` on Genera 8.3 Boot+Load and Full GC, 100% bit-exact `4/4`-pair lockstep) inside hot-reloadable `libivory_core` (ABI v6, `CORE_OBJS = 28`).
+- [x] Unified x86-64-v3 + strict-W^X basic-block JIT execution engine (`portable`, `avx2_c`, `avx2`, `jit`; `512×4` `IvoryDcache`, split I/D Map Cache, 13 decode-time superinstructions `283..295`, `128 MiB` `2 MiB`-THP W^X arena, `jit_l0[2048]`, selective `0016`/`0017` oldspace invalidation, inlined scalar PHT — `~118–122 MIPS` / `5.8×–6.0×` on Genera 8.3 Boot+Load and Full GC, 100% bit-exact `4/4`-pair lockstep) inside hot-reloadable `libivory_core` (ABI v6, `CORE_OBJS = 30`).
 - [x] `"IFEP prom"` sectioned Boot PROM loader supporting split 2-chip (`115988`+`115989`) and combined images.
 - [x] Merlin-II motherboard: sparse RAM expansion (8 MW Bank 0 + Expansion Boards `#0`–`#2` up to 776 MW), shared VMEbus + Cypress VIC068 bridge (`vme_bus.c`), **Univision UDC-3400** (Intel 82786 GP/DP + dual-head SDL3), **Symbolics FrameThrower** (configurable 4-board `:FOUR-BOARD` 32 MiB unified RGBA VRAM in slots `0..3` with `BABY-BACKPLANE = 1`, per-board 10-bit RAMDACs/scratchpads/microcode banks, global broadcast `+0x00700000`, authentic P3 `INTERBOARD-TEST*` `4..6` & 11-word `INTERBOARD-MOVE` `14`, default for secondary `--color framethrower`; and 1-board `:SINGLE-BOARD` 8 MiB VRAM 8bpp unfolded / 32bpp folded, default for `--color framethrower --color-primary` CCU console because Genera 8.3's `framethrower-ccu-console` hardcodes 8bpp on Color load while `FT:SPAN-FOR-WIDTH`/`FT:INITIALIZE-FRAMEBUFFER` rejects 8bpp on multi-board systems; explicit overrides via `--color framethrower[:<base>][:1b|:4b]`, `--framethrower-boards <auto|1|4>`, `.scm` `:framethrower-boards`, and Machine Setup UI toggle; 41-opcode `*MAIN-QUEUE*` HLE, BIT scanout, v2 `VME0` sparse snapshots, plus CCU cold-boot SLB switchpack `0x17`/`0x06` and MK48T02 NVRAM Bank 0 rotated-byte checksum `0xFF`/`0xED` auto-population), **`IVPV` Waves 1B–3 + decoupled `IVFB`** (`vme_ivpv.c`, `pv_rpc_host.c`, `vme_ivfb.c` + `lisp/xl1200-emu/`: idle yield, uncaptured multi-head mouse + IRQ4, bidirectional VMA-page RPC + `--pv-rpc-socket` external sidecar proxy, path-jailed `HOST:` DMA filesystem, clipboard/time, 1–4 head linear color), authentic console beeper (`sdl_audio.c` + `.wav` sidecar), 82C54 PIT, MK48T02 NVRAM/TOD, LEDs/Cache/IRQ, WD33C93A multi-chunk SCSI (disks, sparse COW overlays, ISO-9660 & `.CUE`/`.BIN` CD-ROMs, SIMH `.tap` tapes), Intel 82586 Ethernet (`libslirp` NAT + Linux TAP/L2 bridge verified with IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`), SCN68562 DUSCC + 8237A DMAC + 2-channel `serial_host` (incl. `script` expect mode), and 1152×880 monochrome console + SLB keyboard/mouse.
 - [x] SDL3 + `microui` GUI workbench (powered-off startup, 28px menu bar, 6 floating windows incl. 4-tab symbolic `Debug & Snapshots` & `Video Recording`, single-button symbolic `Bug Dump` `.zip` with `color-screen.ppm`, automatic SDL3 Wayland→X11/software fallback with `SDL_GetError()` diagnostics, native file dialogs, passive 28px LED bezel, multi-head color & `--color-primary` CCU mode, 9 keymap profiles).
 - [x] `s7` Scheme configuration, custom actions, `call/cc` automation, unattended Genera 8.3 auto-installers (`scripts/genera-autoinstall.scm`, `scripts/run-genera-autoinstall.sh`, and 1.2G complete patched + all-layered-products builder `scripts/build-complete-genera-image.sh` verified across 34 systems), `scripts/build-xl1200-patch-tape.sh` (`XL1200-EMU` 10 files / 124 exports + `XL1200-PATCHES`), sparse `.snap` v2 files, COW time-travel checkpoints, portable `AF_UNIX`/Named Pipe + dual-stack TCP `debug_ctl` IPC (`xl1200-ctl.sh` / `xl1200-ctl.py`), symbolic disassembler/walker/profiler (`ivory_disasm.c`, `ivory_sym_walk.c`), and `ivory-fep-convert` (FEPFS create/extract/inject with `--text`, `--create-dist-tape`, `--wrap-simh-tap`, and pure-C11 MacIvory raw/APM/HFS multi-volume converter).
-- [x] Full-fidelity **Symbolics FrameThrower 56-bit ASQ LLE + TI `TMS34082` FPU** (`ft_asq_lle.c`, `ft_fpu_34082.c`, `ft_hle.c`, `ft_snapshot.c`, ABI v6): independent per-board `XL-8136`/`XL-8137` + `PHOTON ASQ` ASIC + 8× `L1A3686` DPs + planar 8 MiB/board VRAM + P3 interboard FIFOs + per-scanline `EXT1` sync + opt-in `TMS34082` FPU (`--framethrower-fpu`), `--framethrower-mode auto|hle|lle`, `--framethrower-strict`, `VFT0` v3 + `IvoryCheckpoint` COW rewind, `debug_ctl ft`, and Wave 1–2 optimizations (`86/86` strict Rev-2 `PHOTON-DIAGNOSTICS:*`, `9/9 PHOTON-FPU:*`, `39/39` HLE↔LLE lockstep, `7/7` live Genera 8.3 Color LLE checks, `44,000×–90,000×` idle-park, `42×` active 53.6 kHz sync).
+- [x] Full-fidelity **Symbolics FrameThrower 56-bit ASQ LLE + TI `TMS34082` FPU** (`ft_asq_lle.c`, `ft_asq_jit_x64.c`, `ft_dp_simd.c`, `ft_fpu_34082.c`, `ft_fpu_jit_x64.inc`, `ft_hle.c`, `ft_snapshot.c`, ABI v6): independent per-board `XL-8136`/`XL-8137` + `PHOTON ASQ` ASIC + 8× `L1A3686` DPs + native planar 8 MiB/board VRAM + P3 interboard FIFOs + per-scanline `EXT1` sync + opt-in `TMS34082` FPU (`--framethrower-fpu`), `--framethrower-mode auto|hle|lle`, `--framethrower-strict`, `VFT0` v3 + `IvoryCheckpoint` COW rewind, `debug_ctl ft`, and Waves 1–5 acceleration (planar AVX2 DP, strict-W^X ASQ & FPU JITs, opportunistic 4-board lockstep, runtime-gated inline 256-bit EVEX `AVX-512VL` DP/funnel-shift/P3 & 22-reg FPU JIT — `131.4 Mcyc/s` 1B draw / `10.9×` RT, `32.1 Mcyc/s`/b 4B draw / `2.67×` RT, `18.2 Mcyc/s`/b 4B Draw+IB / `1.51×` RT, `7.06 µs/call` 8×8 FPU; `86/86` strict Rev-2 `PHOTON-DIAGNOSTICS:*`, `9/9 PHOTON-FPU:*`, `39/39` HLE↔LLE lockstep, 3-way `AVX-512VL`/`avx2`/`portable` differential tests, `7/7` live Genera 8.3 Color LLE checks).
 - [x] Portable ANSI Common Lisp multi-arch assembler/disassembler (`tools/ivasm/`, SBCL/ECL/CLISP, `28/28` SBCL unit tests, `34/34` CLI tests, `304/304` C↔CL golden checks, `.IBIN` FASL codec & `unbin` CLI, 100%-coverage 56-bit FrameThrower Weitek `XL-8136`/`XL-8137` + Bank 1 ASQ microcode disassembler `ivasm disasm-asq` + `tms34082.lisp` TI `TMS34082` FPU disassembler) and clean-room open-source XL1200 Boot PROM v1.1 (`prom/`, `1,985` words / `9,975 B`, 1bpp framebuffer console, 3s interruptible SCSI `0..6` boot menu, FEPFS disk + ISO-9660 CD-ROM boot, `labl-color-startup-dpn` propagation to `VMA-BOOT-COLOR-STARTUP-DPN` `0xF8000F37` for direct FrameThrower CCU boot, split `115988`/`115989` EPROMs) + live IFEP 328 `.flod` overlay SDK (`custom-diag.flod`, `509 B` / `76` words).
-- [x] Native Linux, Windows MinGW-w64 (`nixos-26.11` / `mingw-msvcrt-x86_64`, `0.11.0`) + MSYS2, and macOS Apple Silicon (`arm64`) + Intel (`x86_64`) CI (`.github/workflows/macos-ci.yml`) & tag-triggered multi-platform Release CI (`.github/workflows/release.yml`, `scripts/stage-release-extras.sh`, `scripts/bundle-macos-dylibs.sh`) producing unpack-and-run bundles; `23/23` unit suites (including `test_framethrower_asq` and clean-room diagnostic PROM `prom/diag/` + parallel `4/4`-pair `test_diff_lockstep`) + `5/5` `e2e_suite.scm`, plus 7-volume Hardware Reference & 20 verified component datasheets.
+- [x] Native Linux, Windows MinGW-w64 (`nixos-26.11` / `mingw-msvcrt-x86_64`, `0.12.0`) + MSYS2, and macOS Apple Silicon (`arm64`) + Intel (`x86_64`) CI (`.github/workflows/macos-ci.yml`) & tag-triggered multi-platform Release CI (`.github/workflows/release.yml`, `scripts/stage-release-extras.sh`, `scripts/bundle-macos-dylibs.sh`) producing unpack-and-run bundles; `23/23` unit suites (including `test_framethrower_asq` and clean-room diagnostic PROM `prom/diag/` + parallel `4/4`-pair `test_diff_lockstep`) + `5/5` `e2e_suite.scm`, plus 7-volume Hardware Reference & 20 verified component datasheets.
 
 ---
 
