@@ -1,8 +1,11 @@
 # Full-Fidelity Symbolics FrameThrower (Photon Rev 2) Emulation
 
 *   **Author:** Paweł Lasek
-*   **Status:** Proposed
-*   **Date:** 2026-12-09
+*   **Status:** Implemented & Verified (`[DONE]` — Phases 1 & 2, Core ABI v6, Wave 1–2 Optimizations)
+*   **Date:** 2026-12-09 (Implemented 2026-12-13)
+
+> [!NOTE]
+> **Implementation Status (2026-12-13)**: Both **Phase 1** (strict 4-board 56-bit ASQ LLE, ABI v6, `VFT0` v3 snapshots, `IvoryCheckpoint` COW rewind, `debug_ctl ft`, `--framethrower-mode auto|hle|lle`, `--framethrower-strict`) and **Phase 2** (opt-in TI `TMS34082` FPU behind `--framethrower-fpu` + `tools/ivasm/src/arch/framethrower/tms34082.lisp`) are implemented in `emu/src/{vme_framethrower,ft_hle,ft_asq_lle,ft_fpu_34082,ft_snapshot}.c` and verified (`23/23` unit suites across GCC, Clang 21 `-Werror`, and Windows MinGW-w64+Wine; `86/86` strict zero-error Rev-2 `PHOTON-DIAGNOSTICS:*`; `CHECK-FOR-FPU` + `9/9 PHOTON-FPU:*` + ASQ `Fpu-Routine [86]`; `39/39` non-VSYNC HLE↔LLE lockstep; `7/7` live Genera 8.3 Color LLE checks; `6/6` Puppet E2E; `0` writable `.data`/`.bss` across `core/*.o`). All 4 Open Questions below are resolved.
 
 --------------------------------------------------------------------------------
 

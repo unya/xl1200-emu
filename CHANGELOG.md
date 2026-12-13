@@ -2,6 +2,21 @@
 
 All notable changes to the Symbolics XL1200 / Ivory hardware emulator are documented in this file.
 
+## [Unreleased]
+
+### Full-Fidelity Symbolics FrameThrower 56-Bit ASQ LLE, TI `TMS34082` FPU & ABI v6 (2026-12-13)
+- **Primary Hardware Spec Reconciliation & Disassemblers (`tools/ivasm/`, `docs/`)**:
+  - Reconciled all FrameThrower architecture, hardware reference, design, and datasheet docs against primary Photon/Iguana hardware design specifications (`MICROCODE-BANK-1<23:0>`, `uCBUS<20:19>` `FPCN`, `#o137`, per-scanline `EXT1` sync engine, P3 interboard bus, and confirmation that the optional FPU is a **Texas Instruments `TMS34082`**, not a Weitek `XL-3132`, with an errata note on the `2026-12-06` news post).
+  - Updated `tools/ivasm/src/arch/framethrower/xl8000.lisp` + `test-framethrower.lisp` (`28/28` SBCL, `34/34` CLI, `304/304` C↔CL golden) and added `tools/ivasm/src/arch/framethrower/tms34082.lisp` (100% decode of `7,977` code + `612` data words across `CHECK-FOR-FPU` and all 20 `PHOTON-FPU:*` records `[76..95]`).
+- **Core ABI v6, 56-Bit ASQ LLE & TI `TMS34082` FPU (`emu/src/ft_{asq_lle,fpu_34082,hle,snapshot}.c`, `vme_framethrower.c`, `CORE_OBJS = 28`)**:
+  - Bumped `IVORY_CORE_ABI_VERSION` to `6U` (`ft_ctx_version`/`ft_ctx_size` pre-unload guard, `VmeDeviceOps.peek`/`.on_rebind`, `FrameThrowerConfig`, and opaque `IvoryCheckpoint` COW rewind bridge — `0` `_reserved` slots carved, frozen `IvoryCpu==4096U`, `IvoryMem==32768U`, `MerlinBoard==278528U`, `0` writable `.data`/`.bss` across `core/*.o`).
+  - Implemented independent per-board Weitek `XL-8136` PSU + `XL-8137` IPU + `PHOTON ASQ` ASIC (dual `CA<31>`-indexed 3-word read FIFOs, Diff Engine, Address Gen, DP Addr Gen, 2-entry circular Pixel Pipe, `uNO-PREEMPT`) + per-board 8× `L1A3686` DPs + planar 8 MiB/board VRAM + P3 interboard FIFOs & wired-OR handshakes + per-scanline `EXT1` sync engine + opt-in **TI `TMS34082`** FPU (`--framethrower-fpu`, host-independent Scratchpad execution & `FPCN` handshake).
+  - Preserved default `--framethrower-mode auto` 41-opcode HLE on checksum-matched stock microcode with automatic switchover to LLE on modified/custom microcode, explicit `--framethrower-mode lle|hle`, `--framethrower-strict` hardware-hazard reporting, `VFT0` v3 tagged snapshots (with read-only v2 upgrade and Pass-1 validation), `Ctrl+F5` COW rewind, `debug_ctl ft` live inspection, and 4-board `Bug Dump` dumps.
+  - Added `emu/tests/test_framethrower_asq.c` (bringing unit suites to **`23/23`** across Linux GCC, Clang 21 `-Werror`, and Windows MinGW-w64 + Wine): passes **`86/86`** strict zero-error Rev-2 `PHOTON-DIAGNOSTICS:*`, `CHECK-FOR-FPU` + **`9/9`** `PHOTON-FPU:*` + ASQ `Fpu-Routine [86]`, **`39/39`** non-VSYNC HLE↔LLE lockstep, and **`7/7`** live Genera 8.3 Color LLE checks (`test-framethrower-color-demos.py`, `hle_cmds=0`).
+- **Wave 1–2 LLE & FPU Performance Optimizations**:
+  - Landed O(1) sync-edge & `PHOTON-MAIN` (`*EXECUTE-WAIT*` / `bsrstk` / idle-FPU) `FT_RUN_IDLE_PARK` fast-forward, dynamic 4-board P3 burst sizing, dirty-word selective uop decode, branchless 64-bit SWAR 8×8 DP VRAM transpose + full-overwrite read skip, `sync_countdown` / `read_pipe_count` fast-gates, branchless inline `fpu_finalize_status()`, `x_zoom == 1` specialized 4B/1B BIT scanout, and lazy-gated `DEBUG-MEMORY` trace recording.
+  - Speedups vs initial LLE (Ryzen 9 7940HS, GCC `-O2`): `1B`/`4B` idle `PHOTON-MAIN` **`90,090×` / `44,520×`** realtime (`st=2`), `1B IFEP Sync` **`12.1×`** (`42.1×` rt), `4B Scanout 1280×1024` **`7.95×`** (`0.86 ms/fr`, `1,159 fps`), `1B`/`4B` Active Draw LLE **`2.67×` / `2.40×`**, `4B Draw+IB-Move LLE` **`1.89×`**, and `TMS34082 Fpu-Routine` **`2.02×`**.
+
 ## [v0.10] — 2026-12-09
 
 ### CPU Acceleration, Strict-W^X x86-64 JIT & AVX-512 Retirement

@@ -36,6 +36,7 @@ homeSections = [
 "audio-plan.md" = 70
 "genera-pv.md" = 80
 "color-graphics-plan.md" = 90
+"framethrower-lle-design.md" = 95
 "genera-autoinstall-plan.md" = 100
 "networking-chaosnet-plan.md" = 110
 "platforms-and-ci-plan.md" = 120
@@ -56,6 +57,7 @@ homeSections = [
 "vme-bus-plan.md" = "done"
 "genera-pv.md" = "done"
 "color-graphics-plan.md" = "done"
+"framethrower-lle-design.md" = "done"
 "multithreaded-io-plan.md" = "todo"
 
 [statusMeta.done]

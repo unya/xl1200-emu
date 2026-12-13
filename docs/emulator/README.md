@@ -6,7 +6,7 @@ The `emu/` subsystem is a from-scratch C11 (plus optional x86-64-v3 AVX2/ASM and
 
 ## Architecture Overview
 
-`ivory-xl1200` strictly separates the **Host Shell** (OS threads, SDL3 display, `microui` workbench, `s7` Scheme runtime, file/socket/named-pipe I/O, snapshots, SLIRP/TAP networking) from the **Hardware Core** (`libivory_core.so` / `libivory_core.dll`) across the versioned C ABI (`IVORY_CORE_ABI_VERSION = 5` in [ivory_core_api.h](../../emu/include/ivory_core_api.h)). Core object files (`core/*.o`) carry zero writable static `.data`/`.bss` state so the hardware engine is hot-reloadable live via `--core-so`, the `Debug -> Hot-Reload Core` menu action, or the `reload` debug command.
+`ivory-xl1200` strictly separates the **Host Shell** (OS threads, SDL3 display, `microui` workbench, `s7` Scheme runtime, file/socket/named-pipe I/O, snapshots, SLIRP/TAP networking) from the **Hardware Core** (`libivory_core.so` / `libivory_core.dll`) across the versioned C ABI (`IVORY_CORE_ABI_VERSION = 6` in [ivory_core_api.h](../../emu/include/ivory_core_api.h)). Core object files (`core/*.o`) carry zero writable static `.data`/`.bss` state so the hardware engine is hot-reloadable live via `--core-so`, the `Debug -> Hot-Reload Core` menu action, or the `reload` debug command.
 
 In continuous interactive and `--puppet` execution, the Host Shell runs a strict **2-thread runtime** (`emu/src/main.c`):
 
@@ -23,18 +23,18 @@ flowchart TD
         DBG["debug_ctl.c + emu_ipc.c + ivory_disasm.c + ivory_sym_walk.c + bug_report.c"]
         SNAP["snapshot.c (COW Checkpoints, Input Replay, Sparse .snap v2)"]
         NETSER["eth_slirp.c / eth_tap_linux.c + serial_host.c + pv_rpc_host.c (Host Backends)"]
-        LOAD["loader.c + fep_convert.c + core_loader.c (PROM/IFEP Load, ABI v5 Loader)"]
+        LOAD["loader.c + fep_convert.c + core_loader.c (PROM/IFEP Load, ABI v6 Loader)"]
     end
 
-    ABI["Versioned ABI v5 Boundary (ivory_core_get_api -> IvoryCoreApi)"]
+    ABI["Versioned ABI v6 Boundary (ivory_core_get_api -> IvoryCoreApi)"]
 
-    subgraph Core["Hot-Reloadable Hardware Core (libivory_core.so / libivory_core.dll — 24 CORE_OBJS)"]
+    subgraph Core["Hot-Reloadable Hardware Core (libivory_core.so / libivory_core.dll — 28 CORE_OBJS)"]
         CPU["cpu.c + cpu_decode.c (Ivory Rev 4 Loop, 512x4 Dcache, Split I-TLB, Superinsns)"]
         ACCEL["cpu_v3_avx2.c + cpu_zen4_loop.S + cpu_jit_x64*.c (x86-64-v3 AVX2/ASM + W^X JIT)"]
         ISA["isa_stack.c, isa_arith.c, isa_lisp.c, isa_call.c, isa_sys.c, fpa_w3x64.c"]
         MEM["mem.c (Sparse RAM <= 776 MW, Boot PROM, VRAM, Zone 31, Inlined Scalar PHT, Watchpoints)"]
         MERLIN["merlin.c + nvram_mk48t02.c + console_hw.c (Merlin-II Bus, RTC, VRAM/SLB)"]
-        VME["vme_bus.c + vme_univision.c + vme_framethrower.c + vme_ivpv.c + vme_ivfb.c"]
+        VME["vme_bus.c + vme_univision.c + vme_framethrower.c / ft_*.c + vme_ivpv.c + vme_ivfb.c"]
         SCSI["scsi_wd33c93.c + eth_82586.c (WD33C93A SCSI-2, Intel 82586 NIC)"]
     end
 
@@ -62,7 +62,7 @@ flowchart TD
 ## Documentation Index
 
 ### Emulator Subsystem Guides
-- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (incl. sparse RAM expansion up to 776 MW), 512×4 `IvoryDcache` & split I/D Map Cache, 13 decode-time superinstructions, W3x64 FPA, inlined scalar PHT/Zone 31 paging, runtime x86-64-v3 AVX2/ASM & strict-W^X basic-block JIT (`IVORY_ACCEL`), and the versioned `libivory_core` ABI v5 (`CORE_OBJS = 24`).
+- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (incl. sparse RAM expansion up to 776 MW), 512×4 `IvoryDcache` & split I/D Map Cache, 13 decode-time superinstructions, W3x64 FPA, inlined scalar PHT/Zone 31 paging, runtime x86-64-v3 AVX2/ASM & strict-W^X basic-block JIT (`IVORY_ACCEL`), and the versioned `libivory_core` ABI v6 (`CORE_OBJS = 28`).
 - **[Peripherals, Buses & Host Backends](peripherals-and-backends.md)** — Merlin-II bus & interrupts, MK48T02 NVRAM/RTC, monochrome console hardware & SDL3 console beeper (`sdl_audio.c`), shared VMEbus (`vme_bus.c`) & expansion cards (Univision UDC-3400, Symbolics FrameThrower, `IVPV` + `pv_rpc_host.c`, `IVFB`), WD33C93A SCSI-2 (disk/CD-ROM/tape + QCOW-style sparse overlay), Intel 82586 NIC + SLIRP/TAP/packet backends, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC) & host `script`/`tcp-listen`/`tcp`/`pipe`/`file` bridges, and IFEP/EPROM image conversion.
 - **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 multi-head console, Wayland→X11 fallback & LED strip, `microui` workbench windows & file dialogs, `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC, `Bug Dump`, COW checkpoints, time-travel rewind/replay, and sparse `.snap` v2 (`EBNK`/`VME0`) persistence.
 
@@ -81,7 +81,7 @@ flowchart TD
 
 ## Module Inventory
 
-### Hardware Core (`emu/src/` -> `CORE_SRCS` (23 C) + `CORE_ASM_OBJS` (1 ASM) = 24 `CORE_OBJS`)
+### Hardware Core (`emu/src/` -> `CORE_SRCS` (22 C) + `FT_CORE_SRCS` (5 C) + `CORE_ASM_OBJS` (1 ASM) = 28 `CORE_OBJS`)
 | File | Role |
 | :--- | :--- |
 | [cpu.c](../../emu/src/cpu.c) | CPU reset (`ivory_cpu_reset` to `entry_vma`, e.g., `0xF8007162` for `"IFEP prom"` v330), C threaded loop, stack cache, traps, non-MMIO sync gating, selective `0016`/`0017` oldspace invalidation, Mode-0 timer horizon, `AVX2_ASM` / `JIT_X64` dispatch (`sizeof(IvoryCpu) == 4096`) |
@@ -103,18 +103,23 @@ flowchart TD
 | [vme_ivpv.c](../../emu/src/vme_ivpv.c) | Paravirtual `IVPV` VME A32 card (`0xFE000000`): idle yield, uncaptured multi-head mouse + IRQ4, VMA-page RPC, `HOST:` DMA, clipboard/time |
 | [vme_ivfb.c](../../emu/src/vme_ivfb.c) | Decoupled `IVFB` linear color VME A32 card (`0xF8000000`, heads `1..4`, 8-bpp CLUT & 32-bpp truecolor, 32×32 ARGB32 cursor) |
 | [vme_univision.c](../../emu/src/vme_univision.c) | Univision UDC-3400 VME color graphics board (3× Bt458 RAMDACs, full Intel 82786 GP/DP, 60 Hz VBLANK/IRQ/IACK) |
-| [vme_framethrower.c](../../emu/src/vme_framethrower.c) | Symbolics FrameThrower VME board (Photon Rev 2 512 MiB segments, configurable 4-board 32 MiB secondary / 1-board 8 MiB `--color-primary` CCU auto-select, BIT scanout, 41-opcode `*MAIN-QUEUE*` HLE incl. P3 interboard ops, v2 sparse `VFT0` snapshots) |
+| [vme_framethrower.c](../../emu/src/vme_framethrower.c) | Symbolics FrameThrower VMEbus bus decode, 512 MiB Photon Rev 2 mode segments, 1/4-board topology (`--framethrower-boards`), BIT scanout, mode latch (`auto`/`hle`/`lle`), side-effect-free `.peek`, and `.on_rebind` |
+| [ft_hle.c](../../emu/src/ft_hle.c) | FrameThrower 41-opcode `*MAIN-QUEUE*` Command-Queue HLE (incl. P3 `INTERBOARD-TEST*`/`INTERBOARD-MOVE`, stock microcode checksum fast path) |
+| [ft_asq_lle.c](../../emu/src/ft_asq_lle.c) | FrameThrower 56-bit ASQ LLE engine (independent per-board Weitek `XL-8136`/`XL-8137` + `PHOTON ASQ` ASIC + 8× `L1A3686` DPs + planar 8 MiB/board VRAM + P3 interboard FIFOs + per-scanline `EXT1` sync + idle-park fast-forward + `--framethrower-strict` hazard reporting) |
+| [ft_fpu_34082.c](../../emu/src/ft_fpu_34082.c) | Opt-in Texas Instruments `TMS34082` 64-bit Floating-Point Graphics Processor (`--framethrower-fpu`, host-independent execution out of shared 32 KW Scratchpad, `FPCN` handshake, `CHECK-FOR-FPU` + `9/9 PHOTON-FPU:*` + `Fpu-Routine`) |
+| [ft_snapshot.c](../../emu/src/ft_snapshot.c) | FrameThrower `VFT0` v3 tagged snapshots (with read-only v2 de-interleaving upgrade + Pass-1 dry-run validation) and opaque `IvoryCheckpoint` (`Ctrl+F5`) COW rewind bridge |
+| [ft_internal.h](../../emu/src/ft_internal.h) | Internal FrameThrower LLE/HLE/FPU/snapshot shared state structs and helpers (`PhotonBoard`, `PhotonAsq`, `PhotonDp`, `PhotonFpu`) |
 | [nvram_mk48t02.c](../../emu/src/nvram_mk48t02.c) | SGS-Thomson MK48T02 2 KiB battery-backed NVRAM/RTC, serial/ID EEPROM formatting, historical RTC offset |
 | [scsi_wd33c93.c](../../emu/src/scsi_wd33c93.c) | WD33C93 SBIC SCSI-2 controller, target backing (disk, ISO/raw CD-ROM, QIC/DAT tape), sparse COW write overlay |
 | [eth_82586.c](../../emu/src/eth_82586.c) | Intel 82586 LAN coprocessor DMA ring (`SCP`/`ISCP`/`SCB`/`CB`/`RFA`), TX/RX callbacks |
 | [console_hw.c](../../emu/src/console_hw.c) | XL1200 `1152x880` 1-bit VRAM, mouse/cursor registers, SLB keyboard FIFO, dual serial UART TX/RX rings, console audio transition hooks |
-| [core_api.c](../../emu/src/core_api.c) | `ivory_core_get_api()` table export (`IVORY_CORE_ABI_VERSION = 5`), zero static globals in core objects |
+| [core_api.c](../../emu/src/core_api.c) | `ivory_core_get_api()` table export (`IVORY_CORE_ABI_VERSION = 6`), zero static globals in core objects |
 
 ### Host Shell & Utilities (`emu/src/` -> `SHELL_SRCS` & CLI tools)
 | File | Role |
 | :--- | :--- |
 | [main.c](../../emu/src/main.c) | CLI parser (`EmuCliConfig`), 2-thread `EmuRuntime` coordinator, headless/step/puppet/GUI startup |
-| [core_loader.c](../../emu/src/core_loader.c) | Dynamic shared-library loader (`dlopen` / `LoadLibraryA`) & ABI v5 validation for `libivory_core` |
+| [core_loader.c](../../emu/src/core_loader.c) | Dynamic shared-library loader (`dlopen` / `LoadLibraryA`) & ABI v6 validation (incl. `ft_ctx_version`/`ft_ctx_size` pre-unload guard) for `libivory_core` |
 | [loader.c](../../emu/src/loader.c) | 5-byte EPROM split/combined loader (`115988` + `115989` or `rom.dump`), IFEP `.fep`/`.flod` installer |
 | [fep_convert.c](../../emu/src/fep_convert.c) | Dual-use IFEP/EPROM toolkit (`fep_convert_lib.o` + standalone `ivory-fep-convert` CLI): unpack, inspect, create, `--extract`/`--inject`, MacIvory raw/APM/HFS multi-volume conversion |
 | [sdl_console.c](../../emu/src/sdl_console.c) | SDL3 multi-head windows/renderers (with Wayland→X11 & software fallback), VRAM overscan crop (`:trim` / `:full`), passive LED bezel, `--color-primary` CCU, mouse capture, async `.y4m` recorder |
@@ -136,7 +141,7 @@ flowchart TD
 ### Headers (`emu/include/`) & Vendored Libraries (`emu/vendor/`)
 | Path | Purpose |
 | :--- | :--- |
-| [ivory_core_api.h](../../emu/include/ivory_core_api.h) | Versioned `IvoryCoreApi` function table (`IVORY_CORE_ABI_VERSION = 5U`) & `IvoryCoreLoader` |
+| [ivory_core_api.h](../../emu/include/ivory_core_api.h) | Versioned `IvoryCoreApi` function table (`IVORY_CORE_ABI_VERSION = 6U`) & `IvoryCoreLoader` |
 | [ivory_emu.h](../../emu/include/ivory_emu.h) | Core struct definitions (`IvoryCpu`, `IvoryMem`, `MerlinBoard`, `Xl1200Console`, `Wd33c93Scsi`, `Eth82586`) |
 | [ivory_asm_offsets.h](../../emu/include/ivory_asm_offsets.h) | Shared C / x86-64 ASM & JIT offsets verified via `_Static_assert` in `cpu.c` (`IvoryCpu == 4096`, `MerlinBoard == 278528`, `IvoryAsmLoopCtx == 112`) |
 | [ivory_jit_x64.h](../../emu/include/ivory_jit_x64.h) | W^X basic-block x86-64 JIT contract (`128 MiB` arena, `64 KiB` stubs, `jit_l0[2048]`, `IvoryJitLoopCtx == 136`, x86-64 emitter helpers) |
@@ -151,7 +156,7 @@ flowchart TD
 | [ivory_sym_walk.h](../../emu/include/ivory_sym_walk.h) | Read-only Genera symbol/function/backtrace/object/trap inspection API |
 | [ivory_bug_report.h](../../emu/include/ivory_bug_report.h) | `IvoryBugReportParams`, `ivory_bug_report_default_filename()`, `ivory_bug_report_save_zip()` |
 | [ivory_audio.h](../../emu/include/ivory_audio.h) | XL1200 console beeper SDL3 audio & `.wav` sidecar API |
-| [ivory_framethrower.h](../../emu/include/ivory_framethrower.h) | Symbolics FrameThrower Photon Rev 2 VME device & BIT/ASQ/HLE interface |
+| [ivory_framethrower.h](../../emu/include/ivory_framethrower.h) | Symbolics FrameThrower Photon Rev 2 VME device, `FrameThrowerConfig` (`auto`/`hle`/`lle`, `--framethrower-fpu`, `--framethrower-strict`), ASQ LLE/HLE/FPU, and COW snapshot interface |
 | [ivory_pv_host.h](../../emu/include/ivory_pv_host.h) | Host-side `IVPV` RPC sidecar proxy, `HOST:` DMA filesystem & clipboard interface |
 | [ivory_snapshot.h](../../emu/include/ivory_snapshot.h) | `IVORY_SNAP_MAGIC` (`"IVRY"`), `IvoryInputEvent`, `IvoryCheckpoint`, `IvoryCheckpointStore` |
 | [emu_os.h](../../emu/include/emu_os.h) | Cross-platform mutex, condvar, thread, monotonic ns timer, aligned alloc, mlock, `dlopen`/`LoadLibraryA` helpers |
@@ -186,7 +191,7 @@ nix develop --command make -C emu -j all ISA_MODE=native
 
 Core ABI and hot-reload invariants are enforced at compile and load time:
 - C11 `_Static_assert` checks in `cpu.c`, `test_cpu_core.c`, and `test_console.c` verify ABI struct sizes (`sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, `sizeof(MerlinBoard) == 278528U`, `sizeof(IvoryDecodedSlot) == 8U`, `sizeof(IvoryAsmLoopCtx) == 112U`) and `offsetof` parity with [ivory_asm_offsets.h](../../emu/include/ivory_asm_offsets.h).
-- `IvoryCoreApi` runtime validation in [core_loader.c](../../emu/src/core_loader.c) checks `abi_version == 5U`, `struct_size`, `cpu_size`, `mem_size`, and `board_size` on `dlopen`/`LoadLibraryA` reload; core objects (`core/*.o`) must keep zero writable `.data`/`.bss` state per [emu/AGENTS.md](../../emu/AGENTS.md).
+- `IvoryCoreApi` runtime validation in [core_loader.c](../../emu/src/core_loader.c) checks `abi_version == 6U`, `struct_size`, `cpu_size`, `mem_size`, `board_size`, and FrameThrower `ft_ctx_version`/`ft_ctx_size` on `dlopen`/`LoadLibraryA` reload; core objects (`core/*.o`) must keep zero writable `.data`/`.bss` state per [emu/AGENTS.md](../../emu/AGENTS.md).
 
 ### Windows Cross-Compile & Wine 11 CI
 The `.#mingw` Nix devShell (`flake.nix`) cross-compiles the full emulator (`SDL3`, `libslirp`, `glib`, `s7`, `microui`, Win64-ABI `cpu_zen4_loop.S`, Windows sockets/named pipes) and runs both unit tests and the Scheme E2E suite under Wine 11:
@@ -195,7 +200,7 @@ The `.#mingw` Nix devShell (`flake.nix`) cross-compiles the full emulator (`SDL3
 # Cross-compile ivory-xl1200.exe, libivory_core.dll, ivory-fep-convert.exe + bundled DLLs in emu/build-win/dist/
 nix develop .#mingw --command make -C emu -j all dist-win TARGET_OS=windows
 
-# Run all 22 Windows unit test executables under Wine
+# Run all 23 Windows unit test executables under Wine
 nix develop .#mingw --command make -C emu test-win TARGET_OS=windows
 
 # Run the portable s7 Scheme E2E suite against build-win/ivory-xl1200.exe under Wine
@@ -212,14 +217,14 @@ nix develop .#mingw --command make -C emu test-e2e-win TARGET_OS=windows
 - `nix build .#linux-bundle` — builds the self-contained Linux `.tar.gz` and `.run` unpack-and-run bundles (zero FUSE, same staged extras via `scripts/stage-release-extras.sh`).
 - `nix build .#site` — builds the pure Hugo static website (`site/`).
 
-GitHub Actions automates macOS Apple Silicon (`arm64`) + Intel (`x86_64`) builds, Mach-O hygiene checks, and `22/22` unit tests in [`.github/workflows/macos-ci.yml`](../../.github/workflows/macos-ci.yml), and builds/smoke-tests SHA-256-verified unpack-and-run release archives for Linux (`amd64`), Windows (`x86_64`), and macOS (`arm64` + `x86_64` via `scripts/bundle-macos-dylibs.sh`) on `v*` tags in [`.github/workflows/release.yml`](../../.github/workflows/release.yml).
+GitHub Actions automates macOS Apple Silicon (`arm64`) + Intel (`x86_64`) builds, Mach-O hygiene checks, and `23/23` unit tests in [`.github/workflows/macos-ci.yml`](../../.github/workflows/macos-ci.yml), and builds/smoke-tests SHA-256-verified unpack-and-run release archives for Linux (`amd64`), Windows (`x86_64`), and macOS (`arm64` + `x86_64` via `scripts/bundle-macos-dylibs.sh`) on `v*` tags in [`.github/workflows/release.yml`](../../.github/workflows/release.yml).
 
 ### Unit & End-to-End Test Matrix (ROM-Optional)
 | Command | Scope | ROM Behavior |
 | :--- | :--- | :--- |
-| `make -C emu test` | Runs all 22 C unit/integration test binaries (`test_loader`, `test_mem`, `test_cpu_core`, `test_isa_ops`, `test_disasm`, `test_merlin`, `test_eth`, `test_console`, `test_keymap`, `test_fep_convert`, `test_debug_ctl`, `test_bug_report`, `test_snapshot_reload`, `test_s7_config`, `test_serial_host`, `test_ui_workbench`, `test_audio`, `test_vme_bus`, `test_vme_color`, `test_vme_ivpv`, `test_vme_framethrower`, `test_diff_lockstep`) | Exit code `77` is counted as `SKIP` ([test_rom_fixture.h](../../emu/tests/test_rom_fixture.h)); `test_diff_lockstep` runs on the committed clean-room `emu/tests/fixtures/diag-prom.dump` with zero proprietary ROM required |
+| `make -C emu test` | Runs all 23 C unit/integration test binaries (`test_loader`, `test_mem`, `test_cpu_core`, `test_isa_ops`, `test_disasm`, `test_merlin`, `test_eth`, `test_console`, `test_keymap`, `test_fep_convert`, `test_debug_ctl`, `test_bug_report`, `test_snapshot_reload`, `test_s7_config`, `test_serial_host`, `test_ui_workbench`, `test_audio`, `test_vme_bus`, `test_vme_color`, `test_vme_ivpv`, `test_vme_framethrower`, `test_framethrower_asq`, `test_diff_lockstep`) | Exit code `77` is counted as `SKIP` ([test_rom_fixture.h](../../emu/tests/test_rom_fixture.h)); `test_diff_lockstep` runs on the committed clean-room `emu/tests/fixtures/diag-prom.dump` with zero proprietary ROM required |
 | `make -C emu test-e2e` | Runs `tests/test_e2e_puppet.sh` and portable `tests/e2e_suite.scm` (headless + GUI `--eval`/`--script`, live `AF_UNIX` + TCP IPC, `.snap`, FEP tools) | Reports `[SKIP]` and exits `0` when ROM dumps are absent |
-| `make -C emu test-win TARGET_OS=windows` | Runs all 22 `.exe` unit tests under Wine (`WINEDEBUG=-all`) | Exit code `77` counted as `SKIP` |
+| `make -C emu test-win TARGET_OS=windows` | Runs all 23 `.exe` unit tests under Wine (`WINEDEBUG=-all`) | Exit code `77` counted as `SKIP` |
 | `make -C emu test-e2e-win TARGET_OS=windows` | Runs `tests/e2e_suite.scm` under Wine against `build-win/ivory-xl1200.exe` | Reports `SKIP` and exits `0` when ROMs are absent |
 
 ROM discovery for stock-PROM regression tests checks `IVORY_FEP_ROM_DIR`, then `../ivory-fep-roms/fep330` and `ivory-fep-roms/fep330`, preferring the authentic chip pair `115988-e.bin` + `115989-e.bin` and falling back to combined `rom.dump` (never bundled in the repository). For interactive booting without proprietary ROM dumps, build the included clean-room Boot PROM via `make -C prom` ([`docs/custom-boot-prom.md`](../custom-boot-prom.md)).

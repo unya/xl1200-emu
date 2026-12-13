@@ -8,13 +8,13 @@ For peripheral hardware models (Merlin-II motherboard, VMEbus & Univision/FrameT
 
 ## 1. Core Module Map (`emu/`)
 
-Every file in `libivory_core` (`CORE_OBJS = 24`: 23 C11 sources plus 1 OS-independent x86-64 GAS assembly unit when `ASM_ENABLED=1`) compiles cleanly with `-std=c11 -Wall -Wextra -Werror` and carries **zero bytes** of writable `.data` or `.bss`:
+Every file in `libivory_core` (`CORE_OBJS = 28`: 27 C11 sources — 22 core + 5 FrameThrower — plus 1 OS-independent x86-64 GAS assembly unit when `ASM_ENABLED=1`) compiles cleanly with `-std=c11 -Wall -Wextra -Werror` and carries **zero bytes** of writable `.data` or `.bss`:
 
 | File | Responsibility |
 | :--- | :--- |
 | `emu/include/ivory_hw.h` | Architectural 40-bit `IvoryWord`, opcodes, trap vectors, Rev 4 microstates, `IvoryPhtEntry`, grouped bit-run `ivory_pht_hash()`, Merlin-II PMA constants (synced 1:1 with [docs/hardware-reference/ivory_hw.h](../hardware-reference/ivory_hw.h)) |
 | `emu/include/ivory_emu.h` | Frozen page-aligned state structs (`IvoryCpu`, `IvoryMem`, `MerlinBoard`), `IvoryDcache` (`512×4` pages + split I-TLB), `IvoryDecodedSlot`, `IvoryAccelTier`, `IvoryHandlerId` (`0..295`), and internal APIs |
-| `emu/include/ivory_core_api.h` | Hot-reload function-table contract (`IVORY_CORE_ABI_VERSION = 5`) |
+| `emu/include/ivory_core_api.h` | Hot-reload function-table contract (`IVORY_CORE_ABI_VERSION = 6`) |
 | `emu/include/ivory_asm_offsets.h` | Single source of truth for struct field offsets shared by C (`_Static_assert` verified in `cpu.c`), `cpu_zen4_loop.S`, and `cpu_jit_x64*.c` |
 | `emu/include/ivory_jit_x64.h` | Stage 3 / Wave 2 strict-W^X x86-64 JIT contract (`128 MiB` arena, `64 KiB` stubs, `jit_l0[2048]`, `IvoryJitPage`, `IvoryJitLoopCtx`, GPR ABI, and x86-64 emitter helpers) |
 | `emu/src/asm_abi.h` | OS-independent x86-64 GAS macros (`ABI_FUNC_BEGIN`, SysV CFI + Win64 `.seh_*` `.xdata`/`.pdata`, universal callee-saved GPR mapping) |
@@ -36,16 +36,16 @@ Every file in `libivory_core` (`CORE_OBJS = 24`: 23 C11 sources plus 1 OS-indepe
 
 *(Note: `emu/src/cpu_zen4_avx512.c` was retired after empirical Zen 4 profiling showed AVX-512 accounted for only `0.48%–0.53%` of total JIT cycles and regressed `-0.7%` to `-0.83%` vs x86-64-v3; see [AVX-512 Historical Note](../avx512.md).)*
 
-Peripheral and VMEbus core modules (`merlin.c`, `vme_bus.c`, `vme_univision.c`, `vme_framethrower.c`, `vme_ivpv.c`, `vme_ivfb.c`, `nvram_mk48t02.c`, `scsi_wd33c93.c`, `eth_82586.c`, `console_hw.c`) are also compiled into `libivory_core` (bringing `CORE_OBJS` to 24) with zero writable static state; see [Peripherals & Backends](peripherals-and-backends.md).
+Peripheral and VMEbus core modules (`merlin.c`, `vme_bus.c`, `vme_univision.c`, `vme_framethrower.c`, `ft_hle.c`, `ft_asq_lle.c`, `ft_fpu_34082.c`, `ft_snapshot.c`, `vme_ivpv.c`, `vme_ivfb.c`, `nvram_mk48t02.c`, `scsi_wd33c93.c`, `eth_82586.c`, `console_hw.c`) are also compiled into `libivory_core` (bringing `CORE_OBJS` to 28) with zero writable static state; see [Peripherals & Backends](peripherals-and-backends.md).
 
 ---
 
-## 2. Hot-Reloadable `libivory_core` ABI (v5)
+## 2. Hot-Reloadable `libivory_core` ABI (v6)
 
 The thin host shell (`ivory-xl1200`: SDL3 console, `s7` scripting, debug IPC, snapshot persistence, media loaders) owns all guest state in heap/mmap buffers and invokes the core exclusively through `const IvoryCoreApi *api` returned by `ivory_core_get_api()`. This allows live rebuilding and hot-reloading of `libivory_core.so` (Linux) or `libivory_core.dll` (Windows) mid-session without rebooting Genera.
 
 ### ABI Invariants (`_Static_assert` Enforced)
-- **ABI Version**: `IVORY_CORE_ABI_VERSION == 5U` (includes the VMEbus, Univision, `IVPV`, `IVFB`, and FrameThrower entry points in [ivory_core_api.h](../../emu/include/ivory_core_api.h)).
+- **ABI Version**: `IVORY_CORE_ABI_VERSION == 6U` (extends v5 with FrameThrower LLE/FPU `FrameThrowerConfig`, `ft_ctx_version`/`ft_ctx_size` pre-unload guard, `VmeDeviceOps.peek`/`.on_rebind`, and opaque `IvoryCheckpoint` COW rewind hooks in [ivory_core_api.h](../../emu/include/ivory_core_api.h), with `0` `_reserved` slots carved).
 - **Frozen Page-Aligned & ASM/JIT-Shared State Sizes**:
   - `sizeof(IvoryCpu) == 4096U` (4 KiB)
   - `sizeof(IvoryMem) == 32768U` (32 KiB)
@@ -53,7 +53,7 @@ The thin host shell (`ivory-xl1200`: SDL3 console, `s7` scripting, debug IPC, sn
   - `sizeof(IvoryDecodedSlot) == 8U`
   - `sizeof(IvoryAsmLoopCtx) == 112U`
   - `sizeof(IvoryJitLoopCtx) == 136U` (prefix at offset `0` is `IvoryAsmLoopCtx`), `sizeof(IvoryJitL0Entry) == 32U`
-- **Stateless Core DSO**: Zero writable `.data` and zero `.bss` across all `24/24` `core/*.o` objects (`readelf -WS`), sole dynamic export `ivory_core_get_api` (`-fvisibility=hidden`), zero SDL/libslirp dependencies, and non-executable stack (`GNU_STACK RW`, `.section .note.GNU-stack,"",@progbits` in `cpu_zen4_loop.S`).
+- **Stateless Core DSO**: Zero writable `.data` and zero `.bss` across all `28/28` `core/*.o` objects (`readelf -WS` / `make -C emu check-ft-hygiene`), sole dynamic export `ivory_core_get_api` (`-fvisibility=hidden`), zero SDL/libslirp dependencies, and non-executable stack (`GNU_STACK RW`, `.section .note.GNU-stack,"",@progbits` in `cpu_zen4_loop.S`).
 - **ISA Hygiene**: Baseline `CORE_OBJS` (including `cpu_jit_x64*.o`) contain zero AVX/AVX2/AVX-512 instructions; `cpu_zen4_loop.o` uses only GPR + BMI1/BMI2 (zero SIMD); `cpu_v3_avx2.o` isolates AVX2 (`ymm`) with zero AVX-512 (`zmm`/`k0..k7`) and pins CPUID/XGETBV dispatch functions to baseline x86-64 via `IVORY_BASELINE_X64`.
 - **Automatic Reload Coherence (`core_cookie` & `vme_bus_rebind_ops`)**: `IvoryDcache` stores `core_cookie = (uintptr_t)&ivory_dcache_flush` (a function pointer inside the active DSO). On the first execution after a `dlopen`/`LoadLibraryA` hot reload, the address mismatch automatically destroys/rebuilds `dcache->jit` (releasing any compiled code referencing old DSO trampoline addresses), flushes `IvoryDcache` and L0 tables, and re-selects `accel_tier`/`decode_tier`; `vme_bus_rebind_ops()` simultaneously rebinds all attached VMEbus card `VmeDeviceOps` pointers to the newly loaded core.
 
@@ -148,7 +148,7 @@ nix develop --command make -C emu -j all
 # Pure portable C11 build (zero x86 intrinsics/assembly/JIT)
 nix develop --command make -C emu -j ISA_MODE=portable all
 
-# Run all 22 unit test suites (exit 77 = SKIP for ROM-dependent checks when ROMs are absent)
+# Run all 23 unit test suites (exit 77 = SKIP for ROM-dependent checks when ROMs are absent)
 nix develop --command make -C emu test
 
 # Force a specific execution tier at runtime

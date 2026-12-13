@@ -7,8 +7,8 @@ title = "W^X x86-64 JIT (~113–122 MIPS)"
 detail = "Default on x86-64-v3+: basic-block JIT, AVX2 decode, pure-GPR ASM & C11"
 
 [[specs]]
-title = "Hot-Reload & 22 Suites"
-detail = "Stateless core (0 .data/.bss) + 4-pair parallel lockstep"
+title = "Hot-Reload & 23 Suites"
+detail = "Stateless ABI v6 core (0 .data/.bss) + FrameThrower LLE + 4-pair lockstep"
 
 [[specs]]
 title = "Linux, Windows & macOS"
@@ -55,7 +55,7 @@ nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SD
 
 [[hardwareBullets]]
 label = "CPU & Execution Tiers"
-body = "Strict-W^X basic-block x86-64 JIT (`IVORY_ACCEL=jit`, default on x86-64-v3+, `128 MiB` 2 MiB-aligned THP hugepage slabs, `jit_l0[2048]`, selective `0016`/`0017` oldspace invalidation), AVX2 page decode (`cpu_v3_avx2.c`), 2,048-page `IvoryDcache` with 13 decode-time superinstructions, split I/D map cache, pure-GPR x86-64-v3 ASM (`cpu_zen4_loop.S`), and portable C11 direct-threaded fallback (Zen 4 AVX-512 & cross-TU PHT SIMD probes retired after empirical profiling in favor of x86-64-v3 + inlined scalar PHT). Verified across `22` unit test suites and `4`-pair parallel lockstep (`test_diff_lockstep`) with COW-rewind bisection."
+body = "Strict-W^X basic-block x86-64 JIT (`IVORY_ACCEL=jit`, default on x86-64-v3+, `128 MiB` 2 MiB-aligned THP hugepage slabs, `jit_l0[2048]`, selective `0016`/`0017` oldspace invalidation), AVX2 page decode (`cpu_v3_avx2.c`), 2,048-page `IvoryDcache` with 13 decode-time superinstructions, split I/D map cache, pure-GPR x86-64-v3 ASM (`cpu_zen4_loop.S`), and portable C11 direct-threaded fallback (Zen 4 AVX-512 & cross-TU PHT SIMD probes retired after empirical profiling in favor of x86-64-v3 + inlined scalar PHT). Verified across `23` unit test suites and `4`-pair parallel lockstep (`test_diff_lockstep`) with COW-rewind bisection."
 
 [[hardwareBullets]]
 label = "Motherboard & I/O"
@@ -63,7 +63,7 @@ body = "Merlin-II C-Bus/B-Bus, sparse expansion RAM up to 776 MW, Cypress VIC068
 
 [[hardwareBullets]]
 label = "VME Color & Paravirtualization"
-body = "**Univision UDC-3400** (3× Bt458 RAMDACs + Intel 82786 GP/DP), **Symbolics FrameThrower** (Photon Rev 2 512 MiB segments, configurable 4-board 32 MiB secondary / 1-board 8 MiB `--color-primary` CCU auto-selection via `--framethrower-boards`, BIT 1/8/16/32bpp scanout, 41-opcode `*MAIN-QUEUE*` HLE incl. `INTERBOARD-MOVE`), and **`IVPV` + `IVFB`** paravirtualization (idle yield, uncaptured multi-head mouse + IRQ4, bidirectional VMA-page RPC + `--pv-rpc-socket` sidecar proxy, path-jailed `HOST:` DMA filesystem, clipboard/time, and 1–4 head linear color) paired with `lisp/xl1200-emu/`."
+body = "**Univision UDC-3400** (3× Bt458 RAMDACs + Intel 82786 GP/DP), **Symbolics FrameThrower** (Photon Rev 2 512 MiB segments, configurable 4-board 32 MiB secondary / 1-board 8 MiB `--color-primary` CCU via `--framethrower-boards`, BIT 1/8/16/32bpp scanout, default 41-opcode `*MAIN-QUEUE*` HLE on stock microcode with automatic switchover to full-fidelity **56-bit ASQ LLE** + opt-in **TI `TMS34082` FPU** via `--framethrower-mode auto|hle|lle`, `--framethrower-fpu`, `--framethrower-strict`, `VFT0` v3 + `IvoryCheckpoint` COW rewind), and **`IVPV` + `IVFB`** paravirtualization (idle yield, uncaptured multi-head mouse + IRQ4, bidirectional VMA-page RPC + `--pv-rpc-socket` sidecar proxy, path-jailed `HOST:` DMA filesystem, clipboard/time, and 1–4 head linear color) paired with `lisp/xl1200-emu/`."
 
 [[hardwareBullets]]
 label = "Workbench UI"
@@ -71,7 +71,7 @@ body = "28 px top menu bar, embedded 15 px / 18 px antialiased Inter font, 6 flo
 
 [[hardwareBullets]]
 label = "Scripting, Auto-Install & Tooling"
-body = "Embedded `s7` Scheme `(define-machine ...)` profiles, cooperative `call/cc` automation, 1.2G complete patched + all-layered-products Genera 8.3 image builder (`scripts/build-complete-genera-image.sh`), COW checkpoints, sparse `.snap` v2 saves, live `AF_UNIX` / Win32 Named Pipe / TCP control, and `tools/ivasm/` (Ivory assembler/disassembler + 56-bit FrameThrower Weitek `XL-8136`/`XL-8137` ASQ disassembler `disasm-asq`)."
+body = "Embedded `s7` Scheme `(define-machine ...)` profiles, cooperative `call/cc` automation, 1.2G complete patched + all-layered-products Genera 8.3 image builder (`scripts/build-complete-genera-image.sh`), COW checkpoints, sparse `.snap` v2 saves, live `AF_UNIX` / Win32 Named Pipe / TCP control, and `tools/ivasm/` (Ivory assembler/disassembler + 56-bit FrameThrower Weitek `XL-8136`/`XL-8137` ASQ disassembler `disasm-asq` + TI `TMS34082` FPU disassembler)."
 
 [[screenshots]]
 src = "assets/screenshots/workbench-setup.png"
