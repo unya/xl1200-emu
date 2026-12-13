@@ -239,6 +239,7 @@ jobs:
     name: macOS (${{ matrix.label }})
     needs: [boot-prom]
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -253,6 +254,7 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
       SDL_VIDEODRIVER: "dummy"
       SDL_AUDIODRIVER: "dummy"
       TMPDIR: "/tmp"
@@ -261,13 +263,66 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install dependencies via Homebrew
+      - name: Install dependencies (Homebrew on arm64; direct SDL3/libslirp build on Intel Tier 3)
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          brew install pkg-config sdl3 libslirp
+          set -euo pipefail
           BREW_PREFIX="$(brew --prefix)"
           echo "HOMEBREW_PREFIX=${BREW_PREFIX}" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=${BREW_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/share/pkgconfig" >> "$GITHUB_ENV"
           echo "${BREW_PREFIX}/bin" >> "$GITHUB_PATH"
+
+          if [ "$ARCH" = "arm64" ]; then
+            if ! command -v pkg-config >/dev/null 2>&1; then
+              brew install pkg-config
+            fi
+            brew install sdl3 libslirp
+            echo "PKG_CONFIG_PATH=${BREW_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/share/pkgconfig" >> "$GITHUB_ENV"
+          else
+            # Homebrew dropped Intel macOS bottles to Tier 3 (rebuilding cmake/python/glib from source).
+            # Build pinned SDL3 and libslirp directly against preinstalled /usr/local cmake, pkg-config, and glib.
+            DEPS_PREFIX="${BREW_PREFIX}/opt/ivory-deps"
+            BUILD_TMP="$(mktemp -d)"
+            trap 'rm -rf "$BUILD_TMP"' EXIT
+            NCPU="$(sysctl -n hw.ncpu)"
+
+            mkdir -p "$DEPS_PREFIX"
+            python3 -m venv "$BUILD_TMP/venv"
+            "$BUILD_TMP/venv/bin/pip" install --quiet --disable-pip-version-check meson ninja
+            export PATH="$BUILD_TMP/venv/bin:${BREW_PREFIX}/bin:$PATH"
+            export PKG_CONFIG_PATH="${DEPS_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/share/pkgconfig:${BREW_PREFIX}/opt/glib/lib/pkgconfig"
+
+            curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz" -o "$BUILD_TMP/sdl3.tar.gz"
+            tar -xzf "$BUILD_TMP/sdl3.tar.gz" -C "$BUILD_TMP"
+            cmake -S "$BUILD_TMP/SDL3-3.4.20" -B "$BUILD_TMP/build-sdl3" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="$DEPS_PREFIX" \
+              -DCMAKE_INSTALL_NAME_DIR="${DEPS_PREFIX}/lib" \
+              -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_STATIC=OFF
+            cmake --build "$BUILD_TMP/build-sdl3" -j"$NCPU"
+            cmake --install "$BUILD_TMP/build-sdl3"
+
+            curl -fsSL "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.7/libslirp-v4.9.7.tar.gz" -o "$BUILD_TMP/libslirp.tar.gz"
+            tar -xzf "$BUILD_TMP/libslirp.tar.gz" -C "$BUILD_TMP"
+            meson setup "$BUILD_TMP/build-slirp" "$BUILD_TMP/libslirp-v4.9.7" \
+              --prefix="$DEPS_PREFIX" \
+              --buildtype=release \
+              -Ddefault_library=shared
+            meson compile -C "$BUILD_TMP/build-slirp" -j"$NCPU"
+            meson install -C "$BUILD_TMP/build-slirp"
+
+            # Ensure absolute install names so unbundled unit tests resolve before bundle-macos-dylibs.sh rewrites them
+            for dylib in "${DEPS_PREFIX}/lib/libSDL3.0.dylib" "${DEPS_PREFIX}/lib/libslirp.0.dylib"; do
+              if [ -f "$dylib" ]; then
+                chmod u+w "$dylib"
+                install_name_tool -id "$dylib" "$dylib"
+                codesign --force --sign - "$dylib"
+              fi
+            done
+
+            pkg-config --modversion sdl3 slirp glib-2.0
+            echo "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          fi
 
       - name: Download clean-room Boot PROM artifact
         uses: actions/download-artifact@v4
