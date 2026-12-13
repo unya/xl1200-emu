@@ -773,42 +773,15 @@ static inline void ft_asq_step_sync_fast(FrameThrowerCard *card, PhotonBoard *pb
 }
 
 /* ========================================================================== *
- * 6. FtP3Fabric Interboard 8-Bit Bus (TX / RX / Handshakes)                  *
+ * 6. FtP3Fabric Interboard 8-Bit Bus (TX / RX / Incremental Bitmasks)        *
  * ========================================================================== */
 
-static bool ft_p3_rx_ready(const FrameThrowerCard *card, uint32_t slot) {
-    if (slot >= card->num_photons) {
-        return false;
-    }
-    return card->p3.rx[slot].count > 0U;
+static inline bool ft_p3_rx_ready(const FrameThrowerCard *card, uint32_t slot) {
+    return (slot < card->num_photons) && (((card->p3.rx_nonempty_mask >> slot) & 1U) != 0U);
 }
 
-static bool ft_p3_tx_ready(const FrameThrowerCard *card, uint32_t src_slot) {
-    if (src_slot >= card->num_photons) {
-        return false;
-    }
-    const PhotonBoard *pb = &card->boards[src_slot];
-    if ((pb->interboard_ctrl & FT_IB_ENABLE) == 0U) {
-        return true;
-    }
-    bool     bcast = (pb->interboard_ctrl & FT_IB_BROADCAST) != 0U;
-    uint32_t dst_c = (pb->interboard_ctrl & FT_IB_WRITE_ADDR_MASK) >> FT_IB_WRITE_ADDR_SHIFT;
-
-    for (uint32_t b = 0U; b < card->num_photons; b++) {
-        if (b == src_slot) {
-            continue;
-        }
-        if ((card->boards[b].interboard_ctrl & FT_IB_ENABLE) == 0U) {
-            continue;
-        }
-        uint32_t comp = (card->boards[b].main_control & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT;
-        if (bcast || comp == (dst_c & 3U)) {
-            if (card->p3.rx[b].count >= FT_P3_RX_FIFO_CAP) {
-                return false;
-            }
-        }
-    }
-    return true;
+static inline bool ft_p3_tx_ready(const FrameThrowerCard *card, uint32_t src_slot) {
+    return (src_slot < card->num_photons) && (((card->p3.tx_ready_mask >> src_slot) & 1U) != 0U);
 }
 
 static void ft_p3_send_byte(FrameThrowerCard *card, uint32_t src_slot, uint8_t val) {
@@ -823,8 +796,9 @@ static void ft_p3_send_byte(FrameThrowerCard *card, uint32_t src_slot, uint8_t v
     if ((pb->interboard_ctrl & FT_IB_ENABLE) == 0U) {
         return;
     }
-    bool     bcast = (pb->interboard_ctrl & FT_IB_BROADCAST) != 0U;
-    uint32_t dst_c = (pb->interboard_ctrl & FT_IB_WRITE_ADDR_MASK) >> FT_IB_WRITE_ADDR_SHIFT;
+    bool     bcast        = (pb->interboard_ctrl & FT_IB_BROADCAST) != 0U;
+    uint32_t dst_c        = (pb->interboard_ctrl & FT_IB_WRITE_ADDR_MASK) >> FT_IB_WRITE_ADDR_SHIFT;
+    bool     full_changed = false;
 
     for (uint32_t b = 0U; b < card->num_photons; b++) {
         if (b == src_slot) {
@@ -835,7 +809,8 @@ static void ft_p3_send_byte(FrameThrowerCard *card, uint32_t src_slot, uint8_t v
         }
         uint32_t comp = (card->boards[b].main_control & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT;
         if (bcast || comp == (dst_c & 3U)) {
-            FtP3SlotFifo *q = &card->p3.rx[b];
+            FtP3SlotFifo *q        = &card->p3.rx[b];
+            uint16_t      prev_cnt = q->count;
             if (q->count >= FT_P3_RX_FIFO_CAP) {
                 q->tx_stalls++;
                 ft_record_hazard(card, src_slot, ft_asq_full_pc(&pb->asq),
@@ -846,10 +821,17 @@ static void ft_p3_send_byte(FrameThrowerCard *card, uint32_t src_slot, uint8_t v
             q->data[q->tail] = val;
             q->tail          = (uint16_t)((q->tail + 1U) % FT_P3_RX_FIFO_CAP);
             q->count++;
+            card->p3.rx_nonempty_mask |= (uint8_t)(1U << b);
+            if (prev_cnt < FT_P3_RX_FIFO_CAP && q->count >= FT_P3_RX_FIFO_CAP) {
+                card->p3.rx_full_mask |= (uint8_t)(1U << b);
+                full_changed = true;
+            }
             ft_asq_wake_idle(&card->boards[b]);
         }
     }
-    (void)ft_p3_update_handshakes(card);
+    if (FT_UNLIKELY(full_changed)) {
+        ft_p3_recompute_tx_ready(card);
+    }
 }
 
 static uint8_t ft_p3_recv_byte(FrameThrowerCard *card, uint32_t dst_slot) {
@@ -866,10 +848,17 @@ static uint8_t ft_p3_recv_byte(FrameThrowerCard *card, uint32_t dst_slot) {
                          FT_HAZARD_P3_FIFO_UNDERFLOW, dst_slot);
         return card->p3.bus_data;
     }
-    uint8_t val = q->data[q->head];
-    q->head     = (uint16_t)((q->head + 1U) % FT_P3_RX_FIFO_CAP);
+    bool    was_full = (q->count >= FT_P3_RX_FIFO_CAP);
+    uint8_t val      = q->data[q->head];
+    q->head          = (uint16_t)((q->head + 1U) % FT_P3_RX_FIFO_CAP);
     q->count--;
-    (void)ft_p3_update_handshakes(card);
+    if (q->count == 0U) {
+        card->p3.rx_nonempty_mask &= (uint8_t)(~(1U << dst_slot));
+    }
+    if (FT_UNLIKELY(was_full && q->count < FT_P3_RX_FIFO_CAP)) {
+        card->p3.rx_full_mask &= (uint8_t)(~(1U << dst_slot));
+        ft_p3_recompute_tx_ready(card);
+    }
     return val;
 }
 
@@ -877,98 +866,75 @@ static uint8_t ft_p3_recv_byte(FrameThrowerCard *card, uint32_t dst_slot) {
  * 7. 8x L1A3686 Drawing Processor Execution (ASQ Processes 2-3)              *
  * ========================================================================== */
 
-/* Portable ISO C11 64-bit SWAR 8x8 bit-matrix transpose (self-inverse):
- * Maps bit (8*i + d) <-> bit (8*d + i), ZERO branches, ZERO lookup tables. */
-static inline uint64_t ft_transpose8x8_u64(uint64_t x) {
-    uint64_t t;
-    t = (x ^ (x >> 7)) & UINT64_C(0x00AA00AA00AA00AA);
-    x = x ^ t ^ (t << 7);
-    t = (x ^ (x >> 14)) & UINT64_C(0x0000CCCC0000CCCC);
-    x = x ^ t ^ (t << 14);
-    t = (x ^ (x >> 28)) & UINT64_C(0x00000000F0F0F0F0);
-    x = x ^ t ^ (t << 28);
-    return x;
-}
-
-static void ft_dp_read_vram_word(const PhotonBoard *pb, uint32_t mem_word_idx,
-                                 uint32_t out_planes[FT_DP_PER_BOARD]) {
-    if (pb->vram == NULL) {
+static inline void ft_dp_read_vram_word(const PhotonBoard *pb, uint32_t mem_word_idx,
+                                        uint32_t out_planes[FT_DP_PER_BOARD]) {
+    if (FT_UNLIKELY(pb->vram == NULL)) {
         memset(out_planes, 0, sizeof(uint32_t) * FT_DP_PER_BOARD);
         return;
     }
-    uint32_t       base = (mem_word_idx & UINT32_C(0x0003FFFF)) << 5; /* 32 pixels/word */
-    const uint8_t *p    = &pb->vram[base];
-
-    uint64_t t0 = ft_transpose8x8_u64(ft_le64_read(p + 0U));
-    uint64_t t1 = ft_transpose8x8_u64(ft_le64_read(p + 8U));
-    uint64_t t2 = ft_transpose8x8_u64(ft_le64_read(p + 16U));
-    uint64_t t3 = ft_transpose8x8_u64(ft_le64_read(p + 24U));
-
-    for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-        uint32_t sh = d * 8U;
-        out_planes[d] = (uint32_t)((t0 >> sh) & 0xFFU) |
-                        ((uint32_t)((t1 >> sh) & 0xFFU) << 8) |
-                        ((uint32_t)((t2 >> sh) & 0xFFU) << 16) |
-                        ((uint32_t)((t3 >> sh) & 0xFFU) << 24);
-    }
-}
-
-static void ft_dp_write_vram_word(FrameThrowerCard *card, PhotonBoard *pb,
-                                  uint32_t mem_word_idx,
-                                  const uint32_t new_planes[FT_DP_PER_BOARD],
-                                  uint32_t pix_mask, uint8_t plane_ena_mask) {
-    if (pb->vram == NULL || pix_mask == 0U || plane_ena_mask == 0U) {
+    uint32_t base = (mem_word_idx & UINT32_C(0x0003FFFF)) << 5; /* 32 bytes/word */
+    if (FT_LIKELY(pb->vram_is_planar)) {
+        memcpy(out_planes, pb->vram + base, sizeof(uint32_t) * FT_DP_PER_BOARD);
         return;
     }
-    uint32_t base = (mem_word_idx & UINT32_C(0x0003FFFF)) << 5;
-    uint8_t *p    = &pb->vram[base];
-    uint64_t pe64 = (uint64_t)plane_ena_mask * UINT64_C(0x0101010101010101);
-
-    for (uint32_t blk = 0U; blk < 4U; blk++) {
-        uint32_t sh  = blk * 8U;
-        uint8_t  pm8 = (uint8_t)((pix_mask >> sh) & 0xFFU);
-        if (pm8 == 0U) {
-            continue;
-        }
-        uint64_t p64 =
-            ((uint64_t)((new_planes[0] >> sh) & 0xFFU) << 0) |
-            ((uint64_t)((new_planes[1] >> sh) & 0xFFU) << 8) |
-            ((uint64_t)((new_planes[2] >> sh) & 0xFFU) << 16) |
-            ((uint64_t)((new_planes[3] >> sh) & 0xFFU) << 24) |
-            ((uint64_t)((new_planes[4] >> sh) & 0xFFU) << 32) |
-            ((uint64_t)((new_planes[5] >> sh) & 0xFFU) << 40) |
-            ((uint64_t)((new_planes[6] >> sh) & 0xFFU) << 48) |
-            ((uint64_t)((new_planes[7] >> sh) & 0xFFU) << 56);
-        uint64_t px8 = ft_transpose8x8_u64(p64);
-
-        if (pm8 == 0xFFU && plane_ena_mask == 0xFFU) {
-            ft_le64_write(p + sh, px8);
-        } else {
-            /* Branchless 8-bit pixel mask -> 8x 0xFF/0x00 byte-lane mask */
-            uint64_t b      = ((uint64_t)pm8 * UINT64_C(0x0101010101010101)) &
-                              UINT64_C(0x8040201008040201);
-            uint64_t inv_hi = (UINT64_C(0x8080808080808080) - b) &
-                              UINT64_C(0x8080808080808080);
-            uint64_t ones   = ((~inv_hi) & UINT64_C(0x8080808080808080)) >> 7;
-            uint64_t wmask  = (ones * UINT64_C(0xFF)) & pe64;
-            uint64_t old8   = ft_le64_read(p + sh);
-            ft_le64_write(p + sh, (old8 & ~wmask) | (px8 & wmask));
-        }
-    }
-
-    ft_vram_mark_dirty_range(pb, base, 32U);
-    card->vram_writes++;
-    card->vram_dirty = true;
-    card->dirty_seq++;
+    ft_dp_chunky_to_planar_word(pb->vram + base, out_planes, pb->has_avx2);
 }
 
-static uint32_t ft_dp_funnel_shift(uint32_t prev_word, uint32_t cur_word, uint32_t rot_left6) {
-    /* Exact 64-in 32-out barrel shifter (dp §7.9):
-     *   (ldb (byte 32 32) (rot64 (dpb cur (byte 32 32) prev) shift6)) */
-    uint64_t op64 = ((uint64_t)cur_word << 32) | (uint64_t)prev_word;
-    uint32_t sh   = rot_left6 & 63U;
-    uint64_t rot  = (sh == 0U) ? op64 : ((op64 << sh) | (op64 >> (64U - sh)));
-    return (uint32_t)(rot >> 32);
+static void ft_dp_build_cached_ctx(const FrameThrowerCard *card, const PhotonBoard *pb,
+                                   uint32_t proc, FtDpCachedCtx *ctx) {
+    const PhotonDpState *dp         = &pb->dp;
+    uint32_t             dp_alu_reg = dp->dp_alu[proc];
+    uint32_t             pmask_reg  = dp->plane_mask[proc];
+    uint32_t             fill_a     = dp->fill_data_a[proc];
+    uint32_t             fill_b     = dp->fill_data_b[proc];
+    uint32_t             comp       = (pb->main_control & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT;
+    bool                 mb         = ft_is_multiboard(card);
+    bool                 folded     = !mb && ((dp_alu_reg & FT_DP_ALU_FOLDED) != 0U);
+    uint8_t              alu8       = (uint8_t)(dp_alu_reg & 0xFFU);
+    uint8_t              plane_ena  = (uint8_t)(mb ? ((pmask_reg >> (comp * 8U)) & 0xFFU)
+                                                   : (pmask_reg & 0xFFU));
+
+    ctx->alu8           = alu8;
+    ctx->plane_ena      = plane_ena;
+    ctx->src_sel        = (uint8_t)((dp_alu_reg & FT_DP_ALU_SRC_SEL_MASK) >> FT_DP_ALU_SRC_SEL_SHIFT);
+    ctx->folded         = folded;
+    ctx->bus_fill_b     = (dp_alu_reg & FT_DP_ALU_BUS_FROM_FILL_B) != 0U;
+    ctx->mask_sel       = (dp_alu_reg & FT_DP_ALU_MASK_SEL) != 0U;
+    ctx->dst_sel        = (dp_alu_reg & FT_DP_ALU_DST_SEL) != 0U;
+    ctx->alu_indep_of_d = (((alu8 ^ (alu8 >> 2)) & 0x33U) == 0U);
+
+    if (folded) {
+        for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
+            uint32_t pm = 0U;
+            uint32_t fa = 0U;
+            uint32_t fb = 0U;
+            if (((pmask_reg >> d) & 1U) != 0U)         pm |= UINT32_C(0x11111111);
+            if (((pmask_reg >> (8U + d)) & 1U) != 0U)  pm |= UINT32_C(0x22222222);
+            if (((pmask_reg >> (16U + d)) & 1U) != 0U) pm |= UINT32_C(0x44444444);
+            if (((pmask_reg >> (24U + d)) & 1U) != 0U) pm |= UINT32_C(0x88888888);
+            ctx->folded_plane_pix_mask[d] = pm;
+
+            if (((fill_a >> d) & 1U) != 0U)            fa |= UINT32_C(0x11111111);
+            if (((fill_a >> (8U + d)) & 1U) != 0U)     fa |= UINT32_C(0x22222222);
+            if (((fill_a >> (16U + d)) & 1U) != 0U)    fa |= UINT32_C(0x44444444);
+            if (((fill_a >> (24U + d)) & 1U) != 0U)    fa |= UINT32_C(0x88888888);
+            ctx->fill_a_planes[d] = fa;
+
+            if (((fill_b >> d) & 1U) != 0U)            fb |= UINT32_C(0x11111111);
+            if (((fill_b >> (8U + d)) & 1U) != 0U)     fb |= UINT32_C(0x22222222);
+            if (((fill_b >> (16U + d)) & 1U) != 0U)    fb |= UINT32_C(0x44444444);
+            if (((fill_b >> (24U + d)) & 1U) != 0U)    fb |= UINT32_C(0x88888888);
+            ctx->fill_b_planes[d] = fb;
+        }
+    } else {
+        uint32_t base_sh = mb ? (comp * 8U) : 0U;
+        for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
+            ctx->folded_plane_pix_mask[d] = (((plane_ena >> d) & 1U) != 0U) ? UINT32_C(0xFFFFFFFF) : 0U;
+            ctx->fill_a_planes[d]         = (((fill_a >> (base_sh + d)) & 1U) != 0U) ? UINT32_C(0xFFFFFFFF) : 0U;
+            ctx->fill_b_planes[d]         = (((fill_b >> (base_sh + d)) & 1U) != 0U) ? UINT32_C(0xFFFFFFFF) : 0U;
+        }
+    }
+    ctx->valid = true;
 }
 
 static inline uint32_t ft_dp_draw_data_bit(const PhotonDpState *dp, uint32_t d) {
@@ -1071,17 +1037,31 @@ static inline void ft_dp_check_pop_timing(FrameThrowerCard *card, PhotonBoard *p
     }
 }
 
-/* Extract the 8-bit pixel across all 8 DPs from the selected FIFO/RAM word & bit */
-static uint8_t ft_dp_extract_fifo_byte(const uint32_t fifo[FT_DP_PER_BOARD][FT_DP_FIFO_DEPTH],
-                                       uint8_t idx, uint32_t bit_pos) {
-    uint32_t mask = UINT32_C(1) << (bit_pos & 31U);
-    uint8_t  out  = 0U;
-    for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-        if ((fifo[d][idx & 7U] & mask) != 0U) {
-            out |= (uint8_t)(1U << d);
-        }
-    }
-    return out;
+/* Branchless 8-bit color/mask expansion into 8x 32-bit plane masks */
+static inline void ft_dp_expand_byte_to_planes(uint8_t c8, uint32_t out[FT_DP_PER_BOARD]) {
+    out[0] = (uint32_t)-(int32_t)((c8 >> 0) & 1U);
+    out[1] = (uint32_t)-(int32_t)((c8 >> 1) & 1U);
+    out[2] = (uint32_t)-(int32_t)((c8 >> 2) & 1U);
+    out[3] = (uint32_t)-(int32_t)((c8 >> 3) & 1U);
+    out[4] = (uint32_t)-(int32_t)((c8 >> 4) & 1U);
+    out[5] = (uint32_t)-(int32_t)((c8 >> 5) & 1U);
+    out[6] = (uint32_t)-(int32_t)((c8 >> 6) & 1U);
+    out[7] = (uint32_t)-(int32_t)((c8 >> 7) & 1U);
+}
+
+/* Extract the 8-bit pixel across all 8 DPs from the selected transposed FIFO/RAM slot & bit */
+static inline uint8_t ft_dp_extract_fifo_byte(const uint32_t fifo[FT_DP_FIFO_DEPTH][FT_DP_PER_BOARD],
+                                              uint8_t idx, uint32_t bit_pos) {
+    const uint32_t *slot = fifo[idx & 7U];
+    uint32_t        sh   = bit_pos & 31U;
+    return (uint8_t)(((slot[0] >> sh) & 1U) |
+                     (((slot[1] >> sh) & 1U) << 1) |
+                     (((slot[2] >> sh) & 1U) << 2) |
+                     (((slot[3] >> sh) & 1U) << 3) |
+                     (((slot[4] >> sh) & 1U) << 4) |
+                     (((slot[5] >> sh) & 1U) << 5) |
+                     (((slot[6] >> sh) & 1U) << 6) |
+                     (((slot[7] >> sh) & 1U) << 7));
 }
 
 static void ft_dp_pop_to_pix_buf(PhotonDpState *dp, bool pop_sd, bool pop_msk,
@@ -1368,51 +1348,75 @@ static void ft_dp_execute_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
     uint32_t       a27  = addr & UINT32_C(0x07FFFFFF);
     uint32_t       word = ft_dp_addr_to_mem_word(addr);
 
-    uint32_t dp_alu_reg = dp->dp_alu[proc];
-    uint8_t  alu8       = (uint8_t)(dp_alu_reg & 0xFFU);
-    uint32_t src_sel    = (dp_alu_reg & FT_DP_ALU_SRC_SEL_MASK) >> FT_DP_ALU_SRC_SEL_SHIFT;
-    bool     bus_fill_b = (dp_alu_reg & FT_DP_ALU_BUS_FROM_FILL_B) != 0U;
-    bool     mask_sel   = (dp_alu_reg & FT_DP_ALU_MASK_SEL) != 0U; /* 0=ext pin, 1=Mask FIFO */
-    bool     dst_sel    = (dp_alu_reg & FT_DP_ALU_DST_SEL) != 0U;  /* 0=prev/VRAM, 1=Dst FIFO */
-    bool     folded     = !ft_is_multiboard(card) && ((dp_alu_reg & FT_DP_ALU_FOLDED) != 0U);
-    uint32_t pmask_reg  = dp->plane_mask[proc];
-    uint32_t comp       = (pb->main_control & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT;
-    bool     mb         = ft_is_multiboard(card);
-    uint8_t  plane_ena  = (uint8_t)(mb ? ((pmask_reg >> (comp * 8U)) & 0xFFU)
-                                       : (pmask_reg & 0xFFU));
-    /* Per-plane pixel write mask (used for folded mode where each 4 physical pixels map to R,G,B,A) */
-    uint32_t folded_plane_pix_mask[FT_DP_PER_BOARD];
-    for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-        if (folded) {
-            uint32_t pm = 0U;
-            if (((pmask_reg >> d) & 1U) != 0U)        pm |= UINT32_C(0x11111111);
-            if (((pmask_reg >> (8U + d)) & 1U) != 0U) pm |= UINT32_C(0x22222222);
-            if (((pmask_reg >> (16U + d)) & 1U) != 0U)pm |= UINT32_C(0x44444444);
-            if (((pmask_reg >> (24U + d)) & 1U) != 0U)pm |= UINT32_C(0x88888888);
-            folded_plane_pix_mask[d] = pm;
-        } else {
-            folded_plane_pix_mask[d] = (((plane_ena >> d) & 1U) != 0U) ? UINT32_C(0xFFFFFFFF) : 0U;
-        }
+    if (FT_UNLIKELY(!pb->vram_is_planar)) {
+        ft_board_ensure_vram_planar(pb);
     }
 
-    /* Determine active pixel mask & per-plane bus data expansion */
-    uint32_t pix_mask = UINT32_C(0xFFFFFFFF);
-    uint32_t bus_planes[FT_DP_PER_BOARD];
-    uint32_t eff_bus = bus_fill_b ? dp->fill_data_b[proc] : bus_data;
+    FtDpCachedCtx *ctx = &dp->cached_ctx[proc];
+    if (FT_UNLIKELY(!ctx->valid)) {
+        ft_dp_build_cached_ctx(card, pb, proc, ctx);
+    }
 
-    for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-        if (bus_fill_b && folded) {
-            uint32_t fv = 0U;
-            if (((dp->fill_data_b[proc] >> d) & 1U) != 0U)         fv |= UINT32_C(0x11111111);
-            if (((dp->fill_data_b[proc] >> (8U + d)) & 1U) != 0U)  fv |= UINT32_C(0x22222222);
-            if (((dp->fill_data_b[proc] >> (16U + d)) & 1U) != 0U) fv |= UINT32_C(0x44444444);
-            if (((dp->fill_data_b[proc] >> (24U + d)) & 1U) != 0U) fv |= UINT32_C(0x88888888);
-            bus_planes[d] = fv;
-        } else if (bus_fill_b) {
-            uint32_t bit = (dp->fill_data_b[proc] >> ((mb ? comp * 8U : 0U) + d)) & 1U;
-            bus_planes[d] = bit ? UINT32_C(0xFFFFFFFF) : 0U;
+    /* Ultra-fast interior strip SETA (0x55) direct-copy path (DRAW-RECTANGLE / BITBLT / FILL) */
+    if (FT_LIKELY(mode == FT_ADDR_MODE_STRIP && (sub_op & 3U) == 0U && !auto_strip_last &&
+                  pb->vram != NULL && !ctx->folded && ctx->plane_ena == 0xFFU &&
+                  ctx->alu8 == 0x55U && (ctx->src_sel == 0U || ctx->src_sel == 3U))) {
+        uint32_t  word_idx  = (a27 >> 5) & UINT32_C(0x0003FFFF);
+        uint32_t *vram_word = (uint32_t *)(void *)(pb->vram + ((size_t)word_idx << 5));
+        if (ctx->src_sel == 0U) {
+            if (ctx->bus_fill_b) {
+                memcpy(vram_word, ctx->fill_b_planes, sizeof(uint32_t) * FT_DP_PER_BOARD);
+            } else {
+                uint32_t comp = (pb->main_control & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT;
+                uint8_t  c8   = (uint8_t)(ft_is_multiboard(card)
+                                              ? ((bus_data >> (comp * 8U)) & 0xFFU)
+                                              : (bus_data & 0xFFU));
+                ft_dp_expand_byte_to_planes(c8, vram_word);
+            }
         } else {
-            bus_planes[d] = eff_bus;
+            bool    ram_mode = (dp->draw_ctrl & FT_DP_DRAW_RAM_MODE) != 0U;
+            uint8_t src_idx  = ram_mode ? ((dp_addr_byte >> 5) & 7U) : (dp->src_rd_ptr & 7U);
+            memcpy(vram_word, dp->src_fifo[src_idx], sizeof(uint32_t) * FT_DP_PER_BOARD);
+        }
+        ft_vram_mark_dirty_page(pb, word_idx >> 7);
+        card->vram_writes++;
+        card->vram_dirty = true;
+        card->dirty_seq++;
+        if (FT_UNLIKELY((sub_op & 0x0CU) != 0U)) {
+            bool pop_sd  = (sub_op & 8U) != 0U;
+            bool pop_msk = (sub_op & 4U) != 0U;
+            if (!dp->row_open) {
+                ft_record_hazard(card, pb->slot, ft_asq_full_pc(asq),
+                                 FT_HAZARD_POP_DURING_RAS, sub_op);
+                dp->row_open = true;
+            }
+            ft_dp_check_pop_timing(card, pb, pop_sd, pop_msk, dp_addr_byte, sub_op);
+            ft_dp_pop_to_pix_buf(dp, pop_sd, pop_msk, dp_addr_byte);
+        }
+        return;
+    }
+
+    uint32_t        comp           = (pb->main_control & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT;
+    bool            mb             = ft_is_multiboard(card);
+    bool            folded         = ctx->folded;
+    bool            bus_fill_b     = ctx->bus_fill_b;
+    uint8_t         alu8           = ctx->alu8;
+    uint8_t         src_sel        = ctx->src_sel;
+    uint8_t         plane_ena      = ctx->plane_ena;
+    uint32_t        pix_mask       = UINT32_C(0xFFFFFFFF);
+    const uint32_t *plane_mask_ptr = ctx->folded_plane_pix_mask;
+    uint32_t        adj_plane_mask[FT_DP_PER_BOARD];
+    uint32_t        tmp_src[FT_DP_PER_BOARD];
+    const uint32_t *src_ptr = NULL;
+
+    if (src_sel == 0U) {
+        if (bus_fill_b) {
+            src_ptr = ctx->fill_b_planes;
+        } else if (mode == FT_ADDR_MODE_PLANE || mode > FT_ADDR_MODE_FILL_INVERSE) {
+            for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
+                tmp_src[d] = bus_data;
+            }
+            src_ptr = tmp_src;
         }
     }
 
@@ -1420,11 +1424,10 @@ static void ft_dp_execute_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
     case FT_ADDR_MODE_PIXEL: {
         uint32_t pix = a27 & 31U;
         pix_mask     = UINT32_C(1) << pix;
-        if (!bus_fill_b) {
-            uint8_t c8 = (uint8_t)(mb ? ((eff_bus >> (comp * 8U)) & 0xFFU) : (eff_bus & 0xFFU));
-            for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                bus_planes[d] = ((c8 >> d) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
-            }
+        if (src_sel == 0U && !bus_fill_b) {
+            uint8_t c8 = (uint8_t)(mb ? ((bus_data >> (comp * 8U)) & 0xFFU) : (bus_data & 0xFFU));
+            ft_dp_expand_byte_to_planes(c8, tmp_src);
+            src_ptr = tmp_src;
         }
         break;
     }
@@ -1434,25 +1437,21 @@ static void ft_dp_execute_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
         bool en_last  = ((sub_op & 1U) != 0U) || auto_strip_last;
         pix_mask      = ft_dp_strip_pixel_mask(a27 & 31U, asq->addr_gen_last_edge,
                                                x_back, en_first, en_last);
-        if (!bus_fill_b) {
-            uint8_t c8 = (uint8_t)(mb ? ((eff_bus >> (comp * 8U)) & 0xFFU) : (eff_bus & 0xFFU));
-            for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                bus_planes[d] = ((c8 >> d) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
-            }
+        if (src_sel == 0U && !bus_fill_b) {
+            uint8_t c8 = (uint8_t)(mb ? ((bus_data >> (comp * 8U)) & 0xFFU) : (bus_data & 0xFFU));
+            ft_dp_expand_byte_to_planes(c8, tmp_src);
+            src_ptr = tmp_src;
         }
         break;
     }
     case FT_ADDR_MODE_8BIT_COMP: {
-        /* addr_gen_ctrl<23:22> selects the D-bus byte lane on this board's local bus;
-         * each Photon board executes its own ASQ independently on its own 8 bitplanes. */
         uint32_t c_sel = (asq->addr_gen_ctrl & ASQ_AGC_COMP_MASK) >> ASQ_AGC_COMP_SHIFT;
         uint32_t pix   = a27 & 31U;
         pix_mask       = UINT32_C(1) << pix;
-        if (!bus_fill_b) {
-            uint8_t c8 = (uint8_t)((eff_bus >> ((c_sel & 3U) * 8U)) & 0xFFU);
-            for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                bus_planes[d] = ((c8 >> d) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
-            }
+        if (src_sel == 0U && !bus_fill_b) {
+            uint8_t c8 = (uint8_t)((bus_data >> ((c_sel & 3U) * 8U)) & 0xFFU);
+            ft_dp_expand_byte_to_planes(c8, tmp_src);
+            src_ptr = tmp_src;
         }
         break;
     }
@@ -1460,27 +1459,25 @@ static void ft_dp_execute_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
         uint32_t c_sel = (asq->addr_gen_ctrl & ASQ_AGC_COMP_MASK) >> ASQ_AGC_COMP_SHIFT;
         uint32_t pix   = a27 & 31U;
         pix_mask       = UINT32_C(1) << pix;
-        if (!bus_fill_b) {
-            uint32_t h16 = (eff_bus >> (((c_sel >> 1) & 1U) * 16U)) & 0xFFFFU;
+        if (src_sel == 0U && !bus_fill_b) {
+            uint32_t h16 = (bus_data >> (((c_sel >> 1) & 1U) * 16U)) & 0xFFFFU;
             uint8_t  c8  = (uint8_t)((mb && ((comp & 1U) != 0U)) ? (h16 >> 8) : (h16 & 0xFFU));
-            for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                bus_planes[d] = ((c8 >> d) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
-            }
+            ft_dp_expand_byte_to_planes(c8, tmp_src);
+            src_ptr = tmp_src;
         }
         break;
     }
     case FT_ADDR_MODE_PLANE: {
         uint32_t plane = (a27 >> 22) & 31U;
+        memset(adj_plane_mask, 0, sizeof(adj_plane_mask));
         if (mb && (plane >> 3) != comp) {
             plane_ena = 0U;
-            for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) folded_plane_pix_mask[d] = 0U;
         } else {
-            uint8_t keep = (uint8_t)(1U << (plane & 7U));
-            plane_ena &= keep;
-            for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                if (d != (plane & 7U)) folded_plane_pix_mask[d] = 0U;
-            }
+            uint32_t p = plane & 7U;
+            plane_ena &= (uint8_t)(1U << p);
+            adj_plane_mask[p] = ctx->folded_plane_pix_mask[p];
         }
+        plane_mask_ptr = adj_plane_mask;
         break;
     }
     case FT_ADDR_MODE_8BIT: {
@@ -1490,38 +1487,41 @@ static void ft_dp_execute_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
             uint32_t c_sel = (a27 >> 25) & 3U;
             if (c_sel != comp) {
                 plane_ena = 0U;
-                for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) folded_plane_pix_mask[d] = 0U;
+                memset(adj_plane_mask, 0, sizeof(adj_plane_mask));
+                plane_mask_ptr = adj_plane_mask;
             }
         }
-        if (!bus_fill_b) {
+        if (src_sel == 0U && !bus_fill_b) {
             for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
                 uint32_t w = 0U;
                 for (uint32_t k = 0U; k < 4U; k++) {
-                    uint8_t byte = (uint8_t)((eff_bus >> (k * 8U)) & 0xFFU);
+                    uint8_t byte = (uint8_t)((bus_data >> (k * 8U)) & 0xFFU);
                     if (((byte >> d) & 1U) != 0U) {
                         w |= (UINT32_C(1) << ((base_pix + k) & 31U));
                     }
                 }
-                bus_planes[d] = w;
+                tmp_src[d] = w;
             }
+            src_ptr = tmp_src;
         }
         break;
     }
     case FT_ADDR_MODE_16BIT: {
         uint32_t base_pix = (a27 & 15U) * 2U;
         pix_mask          = UINT32_C(0x00000003) << base_pix;
-        if (!bus_fill_b) {
+        if (src_sel == 0U && !bus_fill_b) {
             for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
                 uint32_t w = 0U;
                 for (uint32_t k = 0U; k < 2U; k++) {
-                    uint32_t h16  = (eff_bus >> (k * 16U)) & 0xFFFFU;
+                    uint32_t h16  = (bus_data >> (k * 16U)) & 0xFFFFU;
                     uint8_t  byte = (uint8_t)(((comp & 1U) != 0U) ? (h16 >> 8) : (h16 & 0xFFU));
                     if (((byte >> d) & 1U) != 0U) {
                         w |= (UINT32_C(1) << ((base_pix + k) & 31U));
                     }
                 }
-                bus_planes[d] = w;
+                tmp_src[d] = w;
             }
+            src_ptr = tmp_src;
         }
         break;
     }
@@ -1530,20 +1530,23 @@ static void ft_dp_execute_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
         uint32_t plane_lo = ((a27 >> 24) & 1U) * 4U;
         pix_mask          = UINT32_C(0x000000FF) << base_pix;
         plane_ena        &= (uint8_t)(0x0FU << plane_lo);
-        for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-            if (d < plane_lo || d >= plane_lo + 4U) folded_plane_pix_mask[d] = 0U;
+        memset(adj_plane_mask, 0, sizeof(adj_plane_mask));
+        for (uint32_t d = plane_lo; d < plane_lo + 4U; d++) {
+            adj_plane_mask[d] = ctx->folded_plane_pix_mask[d];
         }
-        if (!bus_fill_b) {
+        plane_mask_ptr = adj_plane_mask;
+        if (src_sel == 0U && !bus_fill_b) {
             for (uint32_t d = 0U; d < 4U; d++) {
                 uint32_t w = 0U;
                 for (uint32_t k = 0U; k < 8U; k++) {
-                    uint32_t nib = (eff_bus >> (k * 4U)) & 0x0FU;
+                    uint32_t nib = (bus_data >> (k * 4U)) & 0x0FU;
                     if (((nib >> d) & 1U) != 0U) {
                         w |= (UINT32_C(1) << ((base_pix + k) & 31U));
                     }
                 }
-                bus_planes[plane_lo + d] = w;
+                tmp_src[plane_lo + d] = w;
             }
+            src_ptr = tmp_src;
         }
         break;
     }
@@ -1552,20 +1555,22 @@ static void ft_dp_execute_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
         uint32_t plane_lo = ((a27 >> 23) & 3U) * 2U;
         pix_mask          = UINT32_C(0x0000FFFF) << base_pix;
         plane_ena        &= (uint8_t)(0x03U << plane_lo);
-        for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-            if (d < plane_lo || d >= plane_lo + 2U) folded_plane_pix_mask[d] = 0U;
-        }
-        if (!bus_fill_b) {
+        memset(adj_plane_mask, 0, sizeof(adj_plane_mask));
+        adj_plane_mask[plane_lo]      = ctx->folded_plane_pix_mask[plane_lo];
+        adj_plane_mask[plane_lo + 1U] = ctx->folded_plane_pix_mask[plane_lo + 1U];
+        plane_mask_ptr = adj_plane_mask;
+        if (src_sel == 0U && !bus_fill_b) {
             for (uint32_t d = 0U; d < 2U; d++) {
                 uint32_t w = 0U;
                 for (uint32_t k = 0U; k < 16U; k++) {
-                    uint32_t p2 = (eff_bus >> (k * 2U)) & 0x03U;
+                    uint32_t p2 = (bus_data >> (k * 2U)) & 0x03U;
                     if (((p2 >> d) & 1U) != 0U) {
                         w |= (UINT32_C(1) << ((base_pix + k) & 31U));
                     }
                 }
-                bus_planes[plane_lo + d] = w;
+                tmp_src[plane_lo + d] = w;
             }
+            src_ptr = tmp_src;
         }
         break;
     }
@@ -1589,27 +1594,15 @@ static void ft_dp_execute_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
         } else if (mode == FT_ADDR_MODE_FILL_INVERSE) {
             pix_mask = ~fill_bits;
         }
-        for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-            uint32_t fa = 0U;
-            uint32_t fb = 0U;
-            if (folded) {
-                if (((dp->fill_data_a[proc] >> d) & 1U) != 0U)         fa |= UINT32_C(0x11111111);
-                if (((dp->fill_data_a[proc] >> (8U + d)) & 1U) != 0U)  fa |= UINT32_C(0x22222222);
-                if (((dp->fill_data_a[proc] >> (16U + d)) & 1U) != 0U) fa |= UINT32_C(0x44444444);
-                if (((dp->fill_data_a[proc] >> (24U + d)) & 1U) != 0U) fa |= UINT32_C(0x88888888);
-                if (((dp->fill_data_b[proc] >> d) & 1U) != 0U)         fb |= UINT32_C(0x11111111);
-                if (((dp->fill_data_b[proc] >> (8U + d)) & 1U) != 0U)  fb |= UINT32_C(0x22222222);
-                if (((dp->fill_data_b[proc] >> (16U + d)) & 1U) != 0U) fb |= UINT32_C(0x44444444);
-                if (((dp->fill_data_b[proc] >> (24U + d)) & 1U) != 0U) fb |= UINT32_C(0x88888888);
-            } else {
-                uint32_t shift = mb ? (comp * 8U + d) : d;
-                fa = ((dp->fill_data_a[proc] >> shift) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
-                fb = ((dp->fill_data_b[proc] >> shift) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
-            }
+        if (src_sel == 0U) {
             if (mode == FT_ADDR_MODE_FILL_EXPAND) {
-                bus_planes[d] = (fa & fill_bits) | (fb & ~fill_bits);
+                for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
+                    tmp_src[d] = (ctx->fill_a_planes[d] & fill_bits) |
+                                 (ctx->fill_b_planes[d] & ~fill_bits);
+                }
+                src_ptr = tmp_src;
             } else {
-                bus_planes[d] = fa;
+                src_ptr = ctx->fill_a_planes;
             }
         }
         break;
@@ -1618,51 +1611,53 @@ static void ft_dp_execute_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
         break;
     }
 
-    uint32_t old_planes[FT_DP_PER_BOARD];
-    uint32_t new_planes[FT_DP_PER_BOARD];
-    /* Skip full VRAM read + transpose when overwriting all 32 pixels across all 8 planes
-     * and the ALU truth table is independent of old D (e.g. 0x55 SETA, 0x00, 0xFF, 0xAA)
-     * or D comes from Dst FIFO (dst_sel == 1). */
-    bool overwrite_all = (pix_mask == UINT32_C(0xFFFFFFFF)) &&
-                         (plane_ena == 0xFFU) &&
-                         !folded &&
-                         (dst_sel || (((alu8 ^ (alu8 >> 2)) & 0x33U) == 0U));
-    if (!overwrite_all) {
-        ft_dp_read_vram_word(pb, word, old_planes);
-    }
+    bool    ram_mode = (dp->draw_ctrl & FT_DP_DRAW_RAM_MODE) != 0U;
+    uint8_t ram_slot = (dp_addr_byte >> 5) & 7U;
+    uint8_t src_idx  = ram_mode ? ram_slot : (dp->src_rd_ptr & 7U);
+    uint8_t msk_idx  = ram_mode ? ram_slot : (dp->mask_rd_ptr & 7U);
+    uint8_t dst_idx  = ram_mode ? ram_slot : (dp->dst_rd_ptr & 7U);
 
-    bool     ram_mode = (dp->draw_ctrl & FT_DP_DRAW_RAM_MODE) != 0U;
-    uint8_t  src_idx  = ram_mode ? ((dp_addr_byte >> 5) & 7U) : (dp->src_rd_ptr & 7U);
-    uint8_t  msk_idx  = ram_mode ? ((dp_addr_byte >> 5) & 7U) : (dp->mask_rd_ptr & 7U);
-    uint8_t  dst_idx  = ram_mode ? ((dp_addr_byte >> 5) & 7U) : (dp->dst_rd_ptr & 7U);
-
-    for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-        uint32_t s_word = 0U;
-        switch (src_sel) {
-        case 0U: s_word = bus_planes[d]; break;
-        case 1U: s_word = 0U; break; /* Framegrabber serial input */
-        case 2U: s_word = ft_dp_draw_data_bit(dp, d) ? UINT32_C(0xFFFFFFFF) : 0U; break;
-        case 3U:
-        default: s_word = dp->src_fifo[d][src_idx]; break;
-        }
-
-        /* dp §7.4: MASK-SEL<11>: 0 = external mask pin, 1 = Mask RAM/FIFO */
-        uint32_t m_word = mask_sel
-                              ? dp->mask_fifo[d][msk_idx]
-                              : (((dp->ext_mask_reg >> d) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U);
-        uint32_t d_word = dst_sel ? dp->dst_fifo[d][dst_idx]
-                                  : (overwrite_all ? 0U : old_planes[d]);
-
-        uint32_t alu_out = ft_alu3_eval(alu8, s_word, d_word, m_word);
-        if (overwrite_all) {
-            new_planes[d] = alu_out;
+    if (src_sel != 0U) {
+        if (src_sel == 3U) {
+            src_ptr = dp->src_fifo[src_idx];
+        } else if (src_sel == 2U) {
+            for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
+                tmp_src[d] = ft_dp_draw_data_bit(dp, d) ? UINT32_C(0xFFFFFFFF) : 0U;
+            }
+            src_ptr = tmp_src;
         } else {
-            uint32_t wmask = pix_mask & folded_plane_pix_mask[d];
-            new_planes[d]  = (old_planes[d] & ~wmask) | (alu_out & wmask);
+            memset(tmp_src, 0, sizeof(tmp_src));
+            src_ptr = tmp_src;
         }
     }
 
-    ft_dp_write_vram_word(card, pb, word, new_planes, pix_mask, 0xFFU);
+    uint32_t        tmp_msk[FT_DP_PER_BOARD];
+    const uint32_t *msk_ptr;
+    if (ctx->mask_sel) {
+        msk_ptr = dp->mask_fifo[msk_idx];
+    } else if ((alu8 & 0x0FU) == ((alu8 >> 4) & 0x0FU)) {
+        /* Mask-independent ALU: avoid expanding ext_mask_reg */
+        msk_ptr = ctx->fill_a_planes;
+    } else {
+        ft_dp_expand_byte_to_planes(dp->ext_mask_reg, tmp_msk);
+        msk_ptr = tmp_msk;
+    }
+
+    if (FT_LIKELY(pb->vram != NULL && pix_mask != 0U)) {
+        uint32_t        word_idx  = word & UINT32_C(0x0003FFFF);
+        uint32_t       *vram_word = (uint32_t *)(void *)(pb->vram + ((size_t)word_idx << 5));
+        const uint32_t *dst_ptr   = ctx->dst_sel ? dp->dst_fifo[dst_idx] : vram_word;
+        bool            overwrite = (pix_mask == UINT32_C(0xFFFFFFFF)) &&
+                                    (plane_ena == 0xFFU) &&
+                                    !folded;
+        ft_dp_alu_merge_8planes(vram_word, src_ptr, dst_ptr, msk_ptr,
+                                plane_mask_ptr, pix_mask, alu8, overwrite,
+                                pb->has_avx2);
+        ft_vram_mark_dirty_page(pb, word_idx >> 7);
+        card->vram_writes++;
+        card->vram_dirty = true;
+        card->dirty_seq++;
+    }
 
     /* Optional post-write FIFO/RAM pops from uMEM/DP<3:2> */
     bool pop_sd  = (sub_op & 8U) != 0U;
@@ -1844,24 +1839,18 @@ static void ft_dp_execute_umem_dp(FrameThrowerCard *card, PhotonBoard *pb,
         uint32_t word = ft_dp_addr_to_mem_word(mem_addr);
         uint32_t planes[FT_DP_PER_BOARD];
         ft_dp_read_vram_word(pb, word, planes);
-        for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-            dp->prev_read[d] = planes[d];
-        }
+        memcpy(dp->prev_read, planes, sizeof(dp->prev_read));
 
         if (sub == 1U) {
-            /* Push Src FIFO via 64->32 funnel barrel shifter (6-bit shift <5:0>) */
+            /* Push Src FIFO via 8-plane 64->32 funnel barrel shifter (6-bit shift <5:0>) */
             uint32_t rot = dp->src_shift & 63U;
             if (dp->src_ignore_first) {
-                for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                    dp->src_saved[d] = planes[d];
-                }
+                memcpy(dp->src_saved, planes, sizeof(dp->src_saved));
                 dp->src_ignore_first = false;
             } else {
                 uint8_t idx = dp->src_wr_ptr & 7U;
-                for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                    dp->src_fifo[d][idx] = ft_dp_funnel_shift(dp->src_saved[d], planes[d], rot);
-                    dp->src_saved[d]     = planes[d];
-                }
+                ft_dp_funnel_shift_8planes(dp->src_fifo[idx], dp->src_saved, planes, rot, pb->has_avx2);
+                memcpy(dp->src_saved, planes, sizeof(dp->src_saved));
                 dp->src_push_cyc[idx] = asq->cycle_count;
                 dp->src_push_valid   |= (uint8_t)(1U << idx);
                 dp->src_wr_ptr = (uint8_t)((dp->src_wr_ptr + 1U) & 7U);
@@ -1871,19 +1860,15 @@ static void ft_dp_execute_umem_dp(FrameThrowerCard *card, PhotonBoard *pb,
             }
             dp->last_src_push_cycle = asq->cycle_count;
         } else if (sub == 2U) {
-            /* Push Mask FIFO via 64->32 funnel barrel shifter (6-bit shift <5:0>) */
+            /* Push Mask FIFO via 8-plane 64->32 funnel barrel shifter (6-bit shift <5:0>) */
             uint32_t rot = dp->mask_shift & 63U;
             if (dp->mask_ignore_first) {
-                for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                    dp->mask_saved[d] = planes[d];
-                }
+                memcpy(dp->mask_saved, planes, sizeof(dp->mask_saved));
                 dp->mask_ignore_first = false;
             } else {
                 uint8_t idx = dp->mask_wr_ptr & 7U;
-                for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                    dp->mask_fifo[d][idx] = ft_dp_funnel_shift(dp->mask_saved[d], planes[d], rot);
-                    dp->mask_saved[d]     = planes[d];
-                }
+                ft_dp_funnel_shift_8planes(dp->mask_fifo[idx], dp->mask_saved, planes, rot, pb->has_avx2);
+                memcpy(dp->mask_saved, planes, sizeof(dp->mask_saved));
                 dp->mask_push_cyc[idx] = asq->cycle_count;
                 dp->mask_push_valid   |= (uint8_t)(1U << idx);
                 dp->mask_wr_ptr = (uint8_t)((dp->mask_wr_ptr + 1U) & 7U);
@@ -1893,11 +1878,9 @@ static void ft_dp_execute_umem_dp(FrameThrowerCard *card, PhotonBoard *pb,
             }
             dp->last_mask_push_cycle = asq->cycle_count;
         } else if (sub == 3U) {
-            /* Push Dst FIFO directly */
+            /* Push Dst FIFO directly (transposed 32-byte vector copy) */
             uint8_t idx = dp->dst_wr_ptr & 7U;
-            for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                dp->dst_fifo[d][idx] = planes[d];
-            }
+            memcpy(dp->dst_fifo[idx], planes, sizeof(uint32_t) * FT_DP_PER_BOARD);
             dp->dst_push_cyc[idx] = asq->cycle_count;
             dp->dst_push_valid   |= (uint8_t)(1U << idx);
             dp->dst_wr_ptr = (uint8_t)((dp->dst_wr_ptr + 1U) & 7U);
@@ -2557,6 +2540,506 @@ static inline bool ft_board_fpu_is_idle(const PhotonBoard *pb) {
     return false;
 }
 
+static inline void ft_asq_exec_bank1(FrameThrowerCard *card, PhotonBoard *pb,
+                                     const FtMicroOp *uop, uint32_t exec_addr,
+                                     bool no_preempt, uint32_t pre_ad_reg,
+                                     uint32_t pre_soft_matte, uint32_t ipu_result,
+                                     uint32_t ipu_ad_val, uint32_t st_data) {
+    uint32_t   slot = pb->slot;
+    PhotonAsq *asq  = &pb->asq;
+
+    if ((uop->b1_flags & FT_B1F_SPARE22) != 0U) {
+        ft_record_hazard(card, slot, exec_addr, FT_HAZARD_UNDECODED_BANK1_OP, uop->bank1);
+    }
+
+    uint8_t u_misc     = uop->b1_misc & 7U;
+    uint8_t u_pix_pipe = (uop->b1_misc >> 4) & 3U;
+    bool    u_dp_agen  = (uop->b1_flags & FT_B1F_DP_ADDR_GEN) != 0U;
+    bool    u_diff_eng = (uop->b1_flags & FT_B1F_DIFF_ENG) != 0U;
+    bool    u_addr_gen = (uop->b1_flags & FT_B1F_ADDR_GEN) != 0U;
+    bool    u_alt_ad   = (uop->b1_flags & FT_B1F_ALT_AD_BUS_ADDR) != 0U;
+
+    if (u_misc == 6U) {
+        /* uMISC = 6: Soft Matte sum driven onto D-Bus (pre-update value) */
+        st_data = pre_soft_matte;
+    }
+
+    /* Hazard check: P3 interboard access with uNO-PREEMPT */
+    if (uop->b1_pix_path != 0U) {
+        bool is_p3_op = (((uop->b1_pix_path >> 4) & 7U) == 7U) ||
+                        ((uop->b1_pix_path & (1U << 2)) != 0U);
+        if (is_p3_op) {
+            if (no_preempt) {
+                ft_record_hazard(card, slot, exec_addr,
+                                 FT_HAZARD_INTERBOARD_WITH_NO_PREEMPT, uop->b1_pix_path);
+            }
+            if (asq->intr_level == 0U) {
+                asq->idle_poll_had_write = true;
+                asq->idle_poll_hits      = 0U;
+            }
+        }
+        /* Step B1.1a: Execute uPIXEL-PATH FIRST (reading current pix_out_* BEFORE
+         * uPIXEL-PIPE advances them and BEFORE uDIFF-ENG updates draw_data). */
+        ft_dp_execute_pixel_path(card, pb, uop->b1_pix_path);
+    }
+    /* Step B1.1b: Advance uPIXEL-PIPE 2-entry circular elastic ring for next cycle */
+    if (u_pix_pipe != 0U) {
+        ft_dp_advance_pixel_pipe(pb, u_pix_pipe);
+    }
+
+    /* Step B1.2: Difference Engine & DP Draw Data update (BEFORE VRAM write!) */
+    uint16_t old_diff_acc = asq->diff_acc;
+    if (u_diff_eng) {
+        uint16_t old_sign = (old_diff_acc & 0x8000U) ? 1U : 0U;
+        uint16_t delta    = old_sign ? asq->diff_op1 : asq->diff_op0;
+        asq->diff_acc     = (uint16_t)(old_diff_acc + delta);
+        if ((pb->dp.draw_ctrl & FT_DP_DRAW_INC_ENA) != 0U) {
+            for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
+                pb->dp.draw_data[d] = (uint16_t)(pb->dp.draw_data[d] +
+                                                 pb->dp.draw_data_inc[d] + old_sign);
+            }
+        }
+    }
+
+    /* Step B1.3: Determine effective Memory Address, DP Address & Auto-Stop
+     * (Display memory/DP uses latched pre_ad_reg unless uADDR-GEN / uDP-ADDR-GEN) */
+    uint32_t eff_mem_addr   = u_addr_gen ? asq->addr_gen_acc : pre_ad_reg;
+    uint8_t  eff_dp_addr    = u_dp_agen ? asq->dp_addr_acc : (uint8_t)(pre_ad_reg & 0xFFU);
+    bool     auto_stop      = u_addr_gen &&
+                              ((asq->addr_gen_ctrl & ASQ_AGC_AUTO_STOP_ENA) != 0U) &&
+                              ((asq->addr_gen_ctrl & ASQ_AGC_COUNT_SIGN) != 0U);
+    bool     auto_strip_end = u_addr_gen &&
+                              ((asq->addr_gen_ctrl & ASQ_AGC_AUTO_STRIP_ENA) != 0U) &&
+                              ((asq->addr_gen_ctrl & ASQ_AGC_COUNT_MASK) == 0U);
+
+    bool was_cas_rd = false;
+    bool was_cas_wr = false;
+
+    /* Step B1.4: uALT-AD-BUS-ADDR OR uMEM/DP<5:0> */
+    if (u_alt_ad) {
+        ft_asq_ad_queue_write(card, pb, uop->b1_mem_dp & 0x1FU, ipu_result);
+        if (asq->intr_level == 0U) {
+            asq->idle_poll_had_write = true;
+            asq->idle_poll_hits      = 0U;
+        }
+    } else if (uop->b1_mem_dp != 0U && !auto_stop) {
+        ft_dp_execute_umem_dp(card, pb, uop->b1_mem_dp, eff_mem_addr,
+                              eff_dp_addr, st_data, u_dp_agen, auto_strip_end,
+                              &was_cas_rd, &was_cas_wr);
+        if (asq->intr_level == 0U) {
+            asq->idle_poll_had_write = true;
+            asq->idle_poll_hits      = 0U;
+            asq->idle_poll_miss      = 0U;
+        }
+    }
+
+    /* Step B1.5: Address Generator Accumulator & Count Update */
+    if (u_addr_gen && !auto_stop) {
+        uint32_t adv = (asq->addr_gen_ctrl & ASQ_AGC_ADV_MASK) >> ASQ_AGC_ADV_SHIFT;
+        bool     do_adv = (adv == 3U) ||
+                          (adv == 1U && was_cas_wr) ||
+                          (adv == 2U && was_cas_rd);
+        if (do_adv) {
+            bool     use_op1 = ((asq->addr_gen_ctrl & ASQ_AGC_DIFF_CTRL_ENA) != 0U) &&
+                               ((old_diff_acc & 0x8000U) != 0U);
+            uint32_t inc     = use_op1 ? asq->addr_gen_op1 : asq->addr_gen_op0;
+            asq->addr_gen_acc += inc;
+            uint32_t cnt = (asq->addr_gen_ctrl - 1U) & ASQ_AGC_COUNT_MASK;
+            asq->addr_gen_ctrl = (asq->addr_gen_ctrl & ~ASQ_AGC_COUNT_MASK) | cnt;
+        }
+    }
+
+    /* Step B1.6: DP Address Generator increment (always increments when uDP-ADDR-GEN=1) */
+    if (u_dp_agen) {
+        asq->dp_addr_acc = (uint8_t)(asq->dp_addr_acc + asq->dp_addr_inc);
+    }
+
+    /* Step B1.7: uMISC<2:0> Local Devices & IRQ Acknowledges */
+    if (u_misc != 0U) {
+        if (asq->cycle_count == asq->last_slow_local_cycle + 1U &&
+            (u_misc == 1U || u_misc == 2U)) {
+            ft_record_hazard(card, slot, exec_addr,
+                             FT_HAZARD_SLOW_LOCAL_BACK_TO_BACK, u_misc);
+        }
+        switch (u_misc) {
+        case 1U: { /* Local Device Write */
+            bool     is_slow = false;
+            uint32_t a27     = ipu_ad_val & UINT32_C(0x07FFFFFF);
+            /* Stock PHOTON-MAIN <MAIN-EXEC> (#x711C) idempotently writes unchanged FP
+             * back to Spad[0x403D] on every *EXECUTE-WAIT* iteration. Preserve
+             * idle_poll_hits across identical FP stores while marking real writes. */
+            bool idempotent_fp = (asq->intr_level == 0U) &&
+                                 ((a27 & UINT32_C(0x06000000)) == 0U) &&
+                                 ((a27 & UINT32_C(0x000FFFFF)) == FT_SPAD_FRAME_POINTER) &&
+                                 (pb->scratchpad != NULL) &&
+                                 (pb->scratchpad[FT_SPAD_FRAME_POINTER] == st_data);
+            uint32_t saved_hits    = asq->idle_poll_hits;
+            uint8_t  saved_miss    = asq->idle_poll_miss;
+            bool     saved_refresh = asq->idle_poll_refresh_fp;
+            ft_local_dev_write_asq(card, slot, ipu_ad_val, st_data, &is_slow);
+            if (idempotent_fp) {
+                asq->idle_poll_hits       = saved_hits;
+                asq->idle_poll_miss       = saved_miss;
+                asq->idle_poll_refresh_fp = saved_refresh;
+            } else if (asq->intr_level == 0U) {
+                asq->idle_poll_had_write  = true;
+                asq->idle_poll_hits       = 0U;
+                asq->idle_poll_miss       = 0U;
+                asq->idle_poll_refresh_fp = false;
+            } else {
+                /* Level-1 ISR Scratchpad write: cap warm count at 14 so level-0
+                 * completes >= 2 full post-ISR polling iterations before re-parking. */
+                asq->idle_poll_hits       = (saved_hits > 14U) ? 14U : saved_hits;
+                asq->idle_poll_miss       = 0U;
+                asq->idle_poll_refresh_fp = true;
+            }
+            if (is_slow) {
+                asq->last_slow_local_cycle = asq->cycle_count;
+            }
+            break;
+        }
+        case 2U: { /* Local Device Read (+3 fast / +4 slow) */
+            if (asq->cycle_count == asq->last_mem_dp_read_cycle + 1U) {
+                ft_record_hazard(card, slot, exec_addr,
+                                 FT_HAZARD_LOCAL_READ_AFTER_MEM_READ, ipu_ad_val);
+            }
+            if (asq->intr_level == 0U &&
+                (ipu_ad_val & UINT32_C(0x07FFFFFF)) >= FT_SPAD_WORDS) {
+                /* Non-Scratchpad device poll (e.g. VIDEO-CONFIG in WAIT-VSYNC) */
+                asq->idle_poll_had_write = true;
+                asq->idle_poll_hits      = 0U;
+            }
+            bool     is_slow = false;
+            uint32_t rv      = ft_local_dev_read_asq(card, slot, ipu_ad_val, &is_slow);
+            ft_asq_read_pipe_enqueue(card, pb, rv, is_slow ? 4U : 3U, is_slow);
+            if (is_slow) {
+                asq->last_slow_local_cycle = asq->cycle_count;
+            }
+            break;
+        }
+        case 3U: /* Sync Interrupt Acknowledge (EXT1) */
+            asq->ext_pending &= (uint8_t)(~FT_ASQ_EXT1_SYNC);
+            break;
+        case 4U: /* Bus Interrupt Acknowledge (EXT4 + clears MAIN-CONTROL<19>) */
+            asq->ext_pending &= (uint8_t)(~FT_ASQ_EXT4_BUS);
+            pb->main_control &= ~FT_MC_INTERRUPT;
+            break;
+        case 5U: /* Display Memory DSF (split shift-register transfer strobe) */
+            break;
+        case 6U: /* Soft Matte to D-Bus (handled before write path) */
+            break;
+        case 7U: /* Framegrabber Interrupt Acknowledge (EXT2) */
+            asq->ext_pending &= (uint8_t)(~FT_ASQ_EXT2_FG);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static inline void ft_asq_exec_psu(FrameThrowerCard *card, PhotonBoard *pb,
+                                   const FtMicroOp *uop, uint32_t exec_idx,
+                                   uint32_t exec_addr, uint32_t fetch_addr,
+                                   bool b_bit, const FtIpuResult *ipu,
+                                   uint32_t pre_soft_matte, uint32_t pre_pix_prod,
+                                   uint32_t pre_pix_fudged,
+                                   uint32_t *io_new_fetch, bool *io_b_next) {
+    uint32_t   slot      = pb->slot;
+    PhotonAsq *asq       = &pb->asq;
+    uint32_t   intr_hi   = exec_addr & UINT32_C(0x80000000);
+    uint32_t   new_fetch = *io_new_fetch;
+    bool       b_next    = *io_b_next;
+
+    switch ((FtMicroOpKind)uop->kind) {
+    case FT_UOP_LONG_BSR: {
+        int32_t disp = ft_sext32(uop->bank0 & UINT32_C(0x0FFFFFFF), 28U);
+        ft_asq_stack_push(card, pb, exec_addr, fetch_addr);
+        new_fetch = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
+        b_next    = true;
+        break;
+    }
+    case FT_UOP_LONG_SOB: {
+        uint32_t tos = ft_asq_get_tos(asq);
+        uint32_t nv  = asq->stack[tos] - 1U;
+        asq->stack[tos] = nv;
+        if (nv == 0U) {
+            (void)ft_asq_stack_pop(card, pb, exec_addr);
+            b_next = false;
+        } else {
+            int32_t disp = ft_sext32(uop->bank0 & UINT32_C(0x00FFFFFF), 24U);
+            new_fetch    = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
+            b_next       = true;
+        }
+        break;
+    }
+    case FT_UOP_LONG_BR: {
+        int32_t disp = ft_sext32(uop->bank0 & UINT32_C(0x00FFFFFF), 24U);
+        new_fetch    = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
+        b_next       = true;
+        break;
+    }
+    case FT_UOP_LONG_BRP: {
+        int32_t disp = ft_sext32(uop->bank0 & UINT32_C(0x00FFFFFF), 24U);
+        (void)ft_asq_stack_pop(card, pb, exec_addr);
+        new_fetch = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
+        b_next    = true;
+        break;
+    }
+    case FT_UOP_INTRA: {
+        uint32_t op3   = (uop->bank0 >> 21) & 7U;
+        uint32_t ra    = (uop->bank0 >> 16) & 31U;
+        uint32_t ext2  = (uop->bank0 >> 11) & 31U;
+        uint32_t sub11 = uop->bank0 & 0x7FFU;
+        uint32_t cop2  = (uop->bank0 >> 22) & 3U;
+
+        if (ext2 == 0x05U) {
+            /* rfi0: restore cfa := .iea, enable interrupts, and guard rfi1 for 1 cycle */
+            new_fetch       = asq->iea;
+            asq->ssr       |= XL8136_SSR_MEN;
+            asq->rfi0_guard = 1U;
+            b_next          = false;
+        } else if (cop2 == 3U && ext2 == 0x02U) {
+            /* trap imm11 */
+            asq->ssr |= XL8136_SSR_TRPFLG;
+            asq->ila  = sub11;
+        } else if (op3 == 0U && ext2 == 0U) {
+            ft_asq_stack_push(card, pb, exec_addr, ft_asq_reg_read(asq, ra));
+        } else if (op3 == 4U && ext2 == 0U) {
+            ft_asq_stack_push(card, pb, exec_addr, asq->ad_reg);
+        } else if (op3 == 2U && ext2 == 0U) {
+            ft_asq_reg_write(asq, ra, ft_asq_stack_pop(card, pb, exec_addr));
+        } else if (op3 == 5U && ext2 == 0U) {
+            asq->ad_reg = ft_asq_stack_pop(card, pb, exec_addr);
+        } else if (op3 == 2U && ext2 == 1U) {
+            ft_asq_reg_write(asq, ra, ft_asq_stack_peek(asq));
+        } else if (op3 == 5U && ext2 == 1U) {
+            asq->ad_reg = ft_asq_stack_peek(asq);
+        } else if (op3 == 1U || (cop2 == 3U && ((ext2 & 0x18U) == 0x18U ||
+                   ext2 == 0x06U || ext2 == 0x08U || ext2 == 0x0AU ||
+                   ext2 == 0x0CU || ext2 == 0x0EU || ext2 == 0x0FU))) {
+            uint32_t src_v = (op3 == 1U) ? ft_asq_reg_read(asq, ra) : asq->ad_reg;
+            if ((ext2 & 0x10U) != 0U) {
+                uint32_t extn = ext2 & 0x0FU;
+                if (extn >= 8U && extn <= 11U) {
+                    uint8_t reg5 = (uint8_t)(((extn - 8U) << 3) | ((sub11 >> 8) & 7U));
+                    ft_asq_ad_queue_write(card, pb, reg5, src_v);
+                    if (asq->intr_level == 0U) {
+                        asq->idle_poll_had_write = true;
+                        asq->idle_poll_hits      = 0U;
+                    }
+                }
+            } else {
+                switch (ext2) {
+                case 0x06U: asq->tim = src_v; break;
+                case 0x08U:
+                    asq->ssr = src_v;
+                    asq->sp  = (ft_asq_get_tos(asq) + 1U) & 31U;
+                    break;
+                case 0x0AU: asq->iea = src_v; break;
+                case 0x0CU: asq->ifa = src_v; break;
+                case 0x0EU: asq->brk = src_v; break;
+                case 0x0FU: asq->ibr = src_v; break;
+                default:    break;
+                }
+            }
+        } else if (op3 == 3U || cop2 == 3U) {
+            uint32_t dst_v = 0U;
+            if ((ext2 & 0x10U) != 0U) {
+                uint32_t extn = ext2 & 0x0FU;
+                if (extn == 15U && sub11 == 0U) {
+                    dst_v = asq->ila;
+                } else if (extn <= 3U) {
+                    uint8_t reg5 = (uint8_t)((extn << 3) | ((sub11 >> 8) & 7U));
+                    if (reg5 == 0x18U) {
+                        dst_v = pre_soft_matte;
+                    } else if (reg5 == 0x1AU) {
+                        dst_v = pre_pix_prod;
+                    } else if (reg5 == 0x1CU) {
+                        dst_v = pre_pix_fudged;
+                    } else {
+                        dst_v = ft_asq_ad_read_reg(pb, reg5);
+                    }
+                }
+            } else {
+                switch (ext2) {
+                case 0x07U: dst_v = asq->tim; break;
+                case 0x09U: dst_v = asq->ssr; break;
+                case 0x0BU: dst_v = asq->iea; break;
+                case 0x0DU: dst_v = asq->ifa; break;
+                default:    break;
+                }
+            }
+            if (op3 == 3U) {
+                ft_asq_reg_write(asq, ra, dst_v);
+            } else {
+                asq->ad_reg = dst_v;
+            }
+        }
+        break;
+    }
+    case FT_UOP_SHORT: {
+        uint32_t hi2     = (uop->bank0 >> 30) & 3U;
+        uint32_t hi3     = (uop->bank0 >> 29) & 7U;
+        uint32_t hi8     = uop->psu_op;
+        bool     ev_cond = ipu->is_cop ? ipu->fpcn : ipu->cond;
+
+        if (hi2 == 1U) {
+            bool     c_bit = ((uop->bank0 >> 29) & 1U) != 0U;
+            uint32_t imm5  = (uop->bank0 >> 24) & 31U;
+            if (c_bit == ev_cond) {
+                new_fetch = intr_hi | ((exec_idx + imm5) & 0x7FFFU);
+                b_next    = true;
+            }
+        } else if (hi3 == 1U) {
+            uint32_t tos = ft_asq_get_tos(asq);
+            uint32_t nv  = asq->stack[tos] - 1U;
+            asq->stack[tos] = nv;
+            if (nv == 0U) {
+                (void)ft_asq_stack_pop(card, pb, exec_addr);
+                b_next = false;
+            } else {
+                int32_t disp = (int32_t)((uop->bank0 >> 24) & 31U) - 32;
+                new_fetch    = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
+                b_next       = true;
+            }
+        } else if (hi3 == 4U) {
+            int32_t disp = ft_sext32((uop->bank0 >> 24) & 31U, 5U);
+            new_fetch    = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
+            b_next       = true;
+        } else if (hi8 == 0x04U) {
+            if (!b_bit) {
+                new_fetch = asq->ifa;
+                b_next    = (asq->ssr & XL8136_SSR_BI) != 0U;
+                if ((asq->ssr & XL8136_SSR_SI) != 0U) {
+                    asq->ssr |= XL8136_SSR_S;
+                } else {
+                    asq->ssr &= ~XL8136_SSR_S;
+                }
+            } else {
+                b_next = false;
+            }
+        } else if (hi8 == 0x07U) {
+            ft_asq_stack_push(card, pb, exec_addr, fetch_addr);
+        } else if (hi8 == 0x08U || hi8 == 0x0CU) {
+            bool c_bit = (hi8 == 0x0CU);
+            if (c_bit == ev_cond) {
+                (void)ft_asq_stack_pop(card, pb, exec_addr);
+                b_next = false;
+            } else {
+                new_fetch = ft_asq_stack_peek(asq);
+                b_next    = true;
+            }
+        } else if (hi8 == 0x0AU) {
+            uint32_t tos    = ft_asq_get_tos(asq);
+            uint32_t target = asq->stack[tos];
+            if (tos == 31U) {
+                asq->ssr |= XL8136_SSR_SUNFLG;
+                ft_record_hazard(card, slot, exec_addr, FT_HAZARD_CALL_STACK_UNDERFLOW, tos);
+            }
+            asq->stack[tos] = fetch_addr;
+            new_fetch       = target;
+            b_next          = true;
+        } else if (hi8 == 0x0DU) {
+            new_fetch = ft_asq_stack_pop(card, pb, exec_addr);
+            b_next    = true;
+        } else if (hi8 == 0x0EU) {
+            uint32_t off = ft_asq_stack_pop(card, pb, exec_addr);
+            new_fetch    = intr_hi | ((exec_idx + off) & 0x7FFFU);
+            b_next       = true;
+        } else if (hi8 == 0x0FU) {
+            uint32_t tos = ft_asq_get_tos(asq);
+            asq->stack[tos] += 1U;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+
+    *io_new_fetch = new_fetch;
+    *io_b_next    = b_next;
+}
+
+static inline void ft_asq_check_idle_park(PhotonBoard *pb, const FtMicroOp *uop,
+                                          uint32_t exec_idx, uint32_t new_fetch) {
+    PhotonAsq *asq       = &pb->asq;
+    uint32_t   target_pc = new_fetch & 0x7FFFU;
+    bool       is_br     = (uop->kind == (uint8_t)FT_UOP_LONG_BR) ||
+                           (uop->kind == (uint8_t)FT_UOP_SHORT && ((uop->bank0 >> 29) & 7U) == 4U);
+
+    /* 13a. Tight 1-instruction `br .` self-spin (neutralized delay slot) */
+    if (is_br && target_pc == exec_idx && (uop->b1_flags & FT_B1F_HAS_SIDE_EFFECT) == 0U) {
+        uint32_t   ds_idx = asq->ca & 0x7FFFU;
+        FtMicroOp *ds_uop = &pb->uop_cache[ds_idx];
+        if (ds_uop->valid == 0U && pb->ucode_bank0 != NULL && pb->ucode_bank1 != NULL) {
+            ft_asq_decode_one_uop(ds_uop, pb->ucode_bank0[ds_idx], pb->ucode_bank1[ds_idx]);
+            pb->uop_dirty[ds_idx >> 6] &= ~(UINT64_C(1) << (ds_idx & 63U));
+        }
+        bool ds_neutralized = !(ds_uop->kind == (uint8_t)FT_UOP_SHORT &&
+                                (ds_uop->psu_op == 0x0BU || ds_uop->psu_op == 0x0FU ||
+                                 ds_uop->psu_op == 0x05U || ds_uop->psu_op == 0x04U));
+        if (ds_neutralized) {
+            asq->idle_parked = true;
+            asq->run_state   = FT_RUN_IDLE_PARK;
+            return;
+        }
+    }
+
+    /* 13b. Multi-instruction Scratchpad polling loop (e.g. PHOTON-MAIN *EXECUTE-WAIT*) */
+    bool is_loop_closer = ((is_br || uop->kind == (uint8_t)FT_UOP_LONG_BRP) &&
+                           target_pc <= exec_idx) ||
+                          (uop->kind == (uint8_t)FT_UOP_SHORT &&
+                           (uop->psu_op == 0x08U || uop->psu_op == 0x0CU ||
+                            uop->psu_op == 0x0AU || uop->psu_op == 0x0DU ||
+                            uop->psu_op == 0x0EU));
+    if (is_loop_closer) {
+        if (!asq->idle_poll_had_write) {
+            if (asq->idle_poll_hits == 0U) {
+                asq->idle_poll_pc         = target_pc;
+                asq->idle_poll_fp         = ft_asq_idle_state_fp(pb);
+                asq->idle_poll_hits       = 1U;
+                asq->idle_poll_miss       = 0U;
+                asq->idle_poll_refresh_fp = false;
+            } else if (asq->idle_poll_pc == target_pc) {
+                asq->idle_poll_miss = 0U;
+                uint32_t fp_sig = ft_asq_idle_state_fp(pb);
+                if (asq->idle_poll_refresh_fp) {
+                    asq->idle_poll_fp         = fp_sig;
+                    asq->idle_poll_refresh_fp = false;
+                } else if (asq->idle_poll_fp == fp_sig) {
+                    if (asq->idle_poll_hits < 64U) {
+                        asq->idle_poll_hits++;
+                    }
+                    if (asq->idle_poll_hits >= 16U) {
+                        asq->idle_parked = true;
+                        asq->run_state   = FT_RUN_IDLE_PARK;
+                    }
+                } else {
+                    asq->idle_poll_fp   = fp_sig;
+                    asq->idle_poll_hits = 1U;
+                }
+            } else {
+                if (asq->idle_poll_miss < 16U) {
+                    asq->idle_poll_miss++;
+                } else {
+                    asq->idle_poll_pc         = target_pc;
+                    asq->idle_poll_fp         = ft_asq_idle_state_fp(pb);
+                    asq->idle_poll_hits       = 1U;
+                    asq->idle_poll_miss       = 0U;
+                    asq->idle_poll_refresh_fp = false;
+                }
+            }
+        } else {
+            asq->idle_poll_had_write  = false;
+            asq->idle_poll_pc         = 0U;
+            asq->idle_poll_fp         = 0U;
+            asq->idle_poll_hits       = 0U;
+            asq->idle_poll_miss       = 0U;
+            asq->idle_poll_refresh_fp = false;
+        }
+    }
+}
+
 static bool ft_asq_step_one_cycle(FrameThrowerCard *card, PhotonBoard *pb) {
     uint32_t   slot = pb->slot;
     PhotonAsq *asq  = &pb->asq;
@@ -2840,193 +3323,8 @@ static bool ft_asq_step_one_cycle(FrameThrowerCard *card, PhotonBoard *pb) {
 
         /* 10b. Execute Bank 1 <23:0> horizontal control fields (fast-gated) */
         if ((uop->b1_flags & FT_B1F_HAS_SIDE_EFFECT) != 0U) {
-            if ((uop->b1_flags & FT_B1F_SPARE22) != 0U) {
-                ft_record_hazard(card, slot, exec_addr, FT_HAZARD_UNDECODED_BANK1_OP, uop->bank1);
-            }
-
-            uint8_t u_misc     = uop->b1_misc & 7U;
-            uint8_t u_pix_pipe = (uop->b1_misc >> 4) & 3U;
-            bool    u_dp_agen  = (uop->b1_flags & FT_B1F_DP_ADDR_GEN) != 0U;
-            bool    u_diff_eng = (uop->b1_flags & FT_B1F_DIFF_ENG) != 0U;
-            bool    u_addr_gen = (uop->b1_flags & FT_B1F_ADDR_GEN) != 0U;
-            bool    u_alt_ad   = (uop->b1_flags & FT_B1F_ALT_AD_BUS_ADDR) != 0U;
-
-            if (u_misc == 6U) {
-                /* uMISC = 6: Soft Matte sum driven onto D-Bus (pre-update value) */
-                st_data = pre_soft_matte;
-            }
-
-            /* Hazard check: P3 interboard access with uNO-PREEMPT */
-            if (uop->b1_pix_path != 0U) {
-                bool is_p3_op = (((uop->b1_pix_path >> 4) & 7U) == 7U) ||
-                                ((uop->b1_pix_path & (1U << 2)) != 0U);
-                if (is_p3_op) {
-                    if (no_preempt) {
-                        ft_record_hazard(card, slot, exec_addr,
-                                         FT_HAZARD_INTERBOARD_WITH_NO_PREEMPT, uop->b1_pix_path);
-                    }
-                    if (asq->intr_level == 0U) {
-                        asq->idle_poll_had_write = true;
-                        asq->idle_poll_hits      = 0U;
-                    }
-                }
-                /* Step B1.1a: Execute uPIXEL-PATH FIRST (reading current pix_out_* BEFORE
-                 * uPIXEL-PIPE advances them and BEFORE uDIFF-ENG updates draw_data). */
-                ft_dp_execute_pixel_path(card, pb, uop->b1_pix_path);
-            }
-            /* Step B1.1b: Advance uPIXEL-PIPE 2-entry circular elastic ring for next cycle */
-            if (u_pix_pipe != 0U) {
-                ft_dp_advance_pixel_pipe(pb, u_pix_pipe);
-            }
-
-            /* Step B1.2: Difference Engine & DP Draw Data update (BEFORE VRAM write!) */
-            uint16_t old_diff_acc = asq->diff_acc;
-            if (u_diff_eng) {
-                uint16_t old_sign = (old_diff_acc & 0x8000U) ? 1U : 0U;
-                uint16_t delta    = old_sign ? asq->diff_op1 : asq->diff_op0;
-                asq->diff_acc     = (uint16_t)(old_diff_acc + delta);
-                if ((pb->dp.draw_ctrl & FT_DP_DRAW_INC_ENA) != 0U) {
-                    for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                        pb->dp.draw_data[d] = (uint16_t)(pb->dp.draw_data[d] +
-                                                         pb->dp.draw_data_inc[d] + old_sign);
-                    }
-                }
-            }
-
-            /* Step B1.3: Determine effective Memory Address, DP Address & Auto-Stop
-             * (Display memory/DP uses latched pre_ad_reg unless uADDR-GEN / uDP-ADDR-GEN) */
-            uint32_t eff_mem_addr   = u_addr_gen ? asq->addr_gen_acc : pre_ad_reg;
-            uint8_t  eff_dp_addr    = u_dp_agen ? asq->dp_addr_acc : (uint8_t)(pre_ad_reg & 0xFFU);
-            bool     auto_stop      = u_addr_gen &&
-                                      ((asq->addr_gen_ctrl & ASQ_AGC_AUTO_STOP_ENA) != 0U) &&
-                                      ((asq->addr_gen_ctrl & ASQ_AGC_COUNT_SIGN) != 0U);
-            bool     auto_strip_end = u_addr_gen &&
-                                      ((asq->addr_gen_ctrl & ASQ_AGC_AUTO_STRIP_ENA) != 0U) &&
-                                      ((asq->addr_gen_ctrl & ASQ_AGC_COUNT_MASK) == 0U);
-
-            bool was_cas_rd = false;
-            bool was_cas_wr = false;
-
-            /* Step B1.4: uALT-AD-BUS-ADDR OR uMEM/DP<5:0> */
-            if (u_alt_ad) {
-                ft_asq_ad_queue_write(card, pb, uop->b1_mem_dp & 0x1FU, ipu.result);
-                if (asq->intr_level == 0U) {
-                    asq->idle_poll_had_write = true;
-                    asq->idle_poll_hits      = 0U;
-                }
-            } else if (uop->b1_mem_dp != 0U && !auto_stop) {
-                ft_dp_execute_umem_dp(card, pb, uop->b1_mem_dp, eff_mem_addr,
-                                      eff_dp_addr, st_data, u_dp_agen, auto_strip_end,
-                                      &was_cas_rd, &was_cas_wr);
-                if (asq->intr_level == 0U) {
-                    asq->idle_poll_had_write = true;
-                    asq->idle_poll_hits      = 0U;
-                    asq->idle_poll_miss      = 0U;
-                }
-            }
-
-            /* Step B1.5: Address Generator Accumulator & Count Update */
-            if (u_addr_gen && !auto_stop) {
-                uint32_t adv = (asq->addr_gen_ctrl & ASQ_AGC_ADV_MASK) >> ASQ_AGC_ADV_SHIFT;
-                bool     do_adv = (adv == 3U) ||
-                                  (adv == 1U && was_cas_wr) ||
-                                  (adv == 2U && was_cas_rd);
-                if (do_adv) {
-                    bool     use_op1 = ((asq->addr_gen_ctrl & ASQ_AGC_DIFF_CTRL_ENA) != 0U) &&
-                                       ((old_diff_acc & 0x8000U) != 0U);
-                    uint32_t inc     = use_op1 ? asq->addr_gen_op1 : asq->addr_gen_op0;
-                    asq->addr_gen_acc += inc;
-                    uint32_t cnt = (asq->addr_gen_ctrl - 1U) & ASQ_AGC_COUNT_MASK;
-                    asq->addr_gen_ctrl = (asq->addr_gen_ctrl & ~ASQ_AGC_COUNT_MASK) | cnt;
-                }
-            }
-
-            /* Step B1.6: DP Address Generator increment (always increments when uDP-ADDR-GEN=1) */
-            if (u_dp_agen) {
-                asq->dp_addr_acc = (uint8_t)(asq->dp_addr_acc + asq->dp_addr_inc);
-            }
-
-            /* Step B1.7: uMISC<2:0> Local Devices & IRQ Acknowledges */
-            if (u_misc != 0U) {
-                if (asq->cycle_count == asq->last_slow_local_cycle + 1U &&
-                    (u_misc == 1U || u_misc == 2U)) {
-                    ft_record_hazard(card, slot, exec_addr,
-                                     FT_HAZARD_SLOW_LOCAL_BACK_TO_BACK, u_misc);
-                }
-                switch (u_misc) {
-                case 1U: { /* Local Device Write */
-                    bool     is_slow = false;
-                    uint32_t a27     = ipu.ad_val & UINT32_C(0x07FFFFFF);
-                    /* Stock PHOTON-MAIN <MAIN-EXEC> (#x711C) idempotently writes unchanged FP
-                     * back to Spad[0x403D] on every *EXECUTE-WAIT* iteration. Preserve
-                     * idle_poll_hits across identical FP stores while marking real writes. */
-                    bool idempotent_fp = (asq->intr_level == 0U) &&
-                                         ((a27 & UINT32_C(0x06000000)) == 0U) &&
-                                         ((a27 & UINT32_C(0x000FFFFF)) == FT_SPAD_FRAME_POINTER) &&
-                                         (pb->scratchpad != NULL) &&
-                                         (pb->scratchpad[FT_SPAD_FRAME_POINTER] == st_data);
-                    uint32_t saved_hits    = asq->idle_poll_hits;
-                    uint8_t  saved_miss    = asq->idle_poll_miss;
-                    bool     saved_refresh = asq->idle_poll_refresh_fp;
-                    ft_local_dev_write_asq(card, slot, ipu.ad_val, st_data, &is_slow);
-                    if (idempotent_fp) {
-                        asq->idle_poll_hits       = saved_hits;
-                        asq->idle_poll_miss       = saved_miss;
-                        asq->idle_poll_refresh_fp = saved_refresh;
-                    } else if (asq->intr_level == 0U) {
-                        asq->idle_poll_had_write  = true;
-                        asq->idle_poll_hits       = 0U;
-                        asq->idle_poll_miss       = 0U;
-                        asq->idle_poll_refresh_fp = false;
-                    } else {
-                        /* Level-1 ISR Scratchpad write: cap warm count at 14 so level-0
-                         * completes >= 2 full post-ISR polling iterations before re-parking. */
-                        asq->idle_poll_hits       = (saved_hits > 14U) ? 14U : saved_hits;
-                        asq->idle_poll_miss       = 0U;
-                        asq->idle_poll_refresh_fp = true;
-                    }
-                    if (is_slow) {
-                        asq->last_slow_local_cycle = asq->cycle_count;
-                    }
-                    break;
-                }
-                case 2U: { /* Local Device Read (+3 fast / +4 slow) */
-                    if (asq->cycle_count == asq->last_mem_dp_read_cycle + 1U) {
-                        ft_record_hazard(card, slot, exec_addr,
-                                         FT_HAZARD_LOCAL_READ_AFTER_MEM_READ, ipu.ad_val);
-                    }
-                    if (asq->intr_level == 0U &&
-                        (ipu.ad_val & UINT32_C(0x07FFFFFF)) >= FT_SPAD_WORDS) {
-                        /* Non-Scratchpad device poll (e.g. VIDEO-CONFIG in WAIT-VSYNC) */
-                        asq->idle_poll_had_write = true;
-                        asq->idle_poll_hits      = 0U;
-                    }
-                    bool     is_slow = false;
-                    uint32_t rv      = ft_local_dev_read_asq(card, slot, ipu.ad_val, &is_slow);
-                    ft_asq_read_pipe_enqueue(card, pb, rv, is_slow ? 4U : 3U, is_slow);
-                    if (is_slow) {
-                        asq->last_slow_local_cycle = asq->cycle_count;
-                    }
-                    break;
-                }
-                case 3U: /* Sync Interrupt Acknowledge (EXT1) */
-                    asq->ext_pending &= (uint8_t)(~FT_ASQ_EXT1_SYNC);
-                    break;
-                case 4U: /* Bus Interrupt Acknowledge (EXT4 + clears MAIN-CONTROL<19>) */
-                    asq->ext_pending &= (uint8_t)(~FT_ASQ_EXT4_BUS);
-                    pb->main_control &= ~FT_MC_INTERRUPT;
-                    break;
-                case 5U: /* Display Memory DSF (split shift-register transfer strobe) */
-                    break;
-                case 6U: /* Soft Matte to D-Bus (handled before write path) */
-                    break;
-                case 7U: /* Framegrabber Interrupt Acknowledge (EXT2) */
-                    asq->ext_pending &= (uint8_t)(~FT_ASQ_EXT2_FG);
-                    break;
-                default:
-                    break;
-                }
-            }
+            ft_asq_exec_bank1(card, pb, uop, exec_addr, no_preempt,
+                              pre_ad_reg, pre_soft_matte, ipu.result, ipu.ad_val, st_data);
         }
 
         /* 10c. Commit ld rd from active CA<31> Read FIFO AFTER concurrent RIP op */
@@ -3036,233 +3334,8 @@ static bool ft_asq_step_one_cycle(FrameThrowerCard *card, PhotonBoard *pb) {
         }
 
         /* 10d. Execute XL-8136 PSU control transfer / intrasystem operation */
-        uint32_t intr_hi = exec_addr & UINT32_C(0x80000000);
-
-        switch ((FtMicroOpKind)uop->kind) {
-        case FT_UOP_LONG_BSR: {
-            int32_t disp = ft_sext32(uop->bank0 & UINT32_C(0x0FFFFFFF), 28U);
-            ft_asq_stack_push(card, pb, exec_addr, fetch_addr);
-            new_fetch = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
-            b_next    = true;
-            break;
-        }
-        case FT_UOP_LONG_SOB: {
-            uint32_t tos = ft_asq_get_tos(asq);
-            uint32_t nv  = asq->stack[tos] - 1U;
-            asq->stack[tos] = nv;
-            if (nv == 0U) {
-                (void)ft_asq_stack_pop(card, pb, exec_addr);
-                b_next = false;
-            } else {
-                int32_t disp = ft_sext32(uop->bank0 & UINT32_C(0x00FFFFFF), 24U);
-                new_fetch    = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
-                b_next       = true;
-            }
-            break;
-        }
-        case FT_UOP_LONG_BR: {
-            int32_t disp = ft_sext32(uop->bank0 & UINT32_C(0x00FFFFFF), 24U);
-            new_fetch    = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
-            b_next       = true;
-            break;
-        }
-        case FT_UOP_LONG_BRP: {
-            int32_t disp = ft_sext32(uop->bank0 & UINT32_C(0x00FFFFFF), 24U);
-            (void)ft_asq_stack_pop(card, pb, exec_addr);
-            new_fetch = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
-            b_next    = true;
-            break;
-        }
-        case FT_UOP_INTRA: {
-            uint32_t op3   = (uop->bank0 >> 21) & 7U;
-            uint32_t ra    = (uop->bank0 >> 16) & 31U;
-            uint32_t ext2  = (uop->bank0 >> 11) & 31U;
-            uint32_t sub11 = uop->bank0 & 0x7FFU;
-            uint32_t cop2  = (uop->bank0 >> 22) & 3U;
-
-            if (ext2 == 0x05U) {
-                /* rfi0: restore cfa := .iea, enable interrupts, and guard rfi1 for 1 cycle */
-                new_fetch       = asq->iea;
-                asq->ssr       |= XL8136_SSR_MEN;
-                asq->rfi0_guard = 1U;
-                b_next          = false;
-            } else if (cop2 == 3U && ext2 == 0x02U) {
-                /* trap imm11 */
-                asq->ssr |= XL8136_SSR_TRPFLG;
-                asq->ila  = sub11;
-            } else if (op3 == 0U && ext2 == 0U) {
-                /* push ra */
-                ft_asq_stack_push(card, pb, exec_addr, ft_asq_reg_read(asq, ra));
-            } else if (op3 == 4U && ext2 == 0U) {
-                /* push .adbus */
-                ft_asq_stack_push(card, pb, exec_addr, asq->ad_reg);
-            } else if (op3 == 2U && ext2 == 0U) {
-                /* pop ra */
-                ft_asq_reg_write(asq, ra, ft_asq_stack_pop(card, pb, exec_addr));
-            } else if (op3 == 5U && ext2 == 0U) {
-                /* pop .adbus */
-                asq->ad_reg = ft_asq_stack_pop(card, pb, exec_addr);
-            } else if (op3 == 2U && ext2 == 1U) {
-                /* peek ra */
-                ft_asq_reg_write(asq, ra, ft_asq_stack_peek(asq));
-            } else if (op3 == 5U && ext2 == 1U) {
-                /* peek .adbus */
-                asq->ad_reg = ft_asq_stack_peek(asq);
-            } else if (op3 == 1U || (cop2 == 3U && ((ext2 & 0x18U) == 0x18U ||
-                       ext2 == 0x06U || ext2 == 0x08U || ext2 == 0x0AU ||
-                       ext2 == 0x0CU || ext2 == 0x0EU || ext2 == 0x0FU))) {
-                /* RIP (or .adbus) -> RCS internal or Photon ASQ external register */
-                uint32_t src_v = (op3 == 1U) ? ft_asq_reg_read(asq, ra) : asq->ad_reg;
-                if ((ext2 & 0x10U) != 0U) {
-                    uint32_t extn = ext2 & 0x0FU;
-                    if (extn >= 8U && extn <= 11U) {
-                        uint8_t reg5 = (uint8_t)(((extn - 8U) << 3) | ((sub11 >> 8) & 7U));
-                        ft_asq_ad_queue_write(card, pb, reg5, src_v);
-                        if (asq->intr_level == 0U) {
-                            asq->idle_poll_had_write = true;
-                            asq->idle_poll_hits      = 0U;
-                        }
-                    }
-                } else {
-                    switch (ext2) {
-                    case 0x06U: asq->tim = src_v; break;
-                    case 0x08U:
-                        asq->ssr = src_v;
-                        asq->sp  = (ft_asq_get_tos(asq) + 1U) & 31U;
-                        break;
-                    case 0x0AU: asq->iea = src_v; break;
-                    case 0x0CU: asq->ifa = src_v; break;
-                    case 0x0EU: asq->brk = src_v; break;
-                    case 0x0FU: asq->ibr = src_v; break;
-                    default:    break;
-                    }
-                }
-            } else if (op3 == 3U || cop2 == 3U) {
-                /* RCS internal or Photon ASQ external register -> RIP (or .adbus) */
-                uint32_t dst_v = 0U;
-                if ((ext2 & 0x10U) != 0U) {
-                    uint32_t extn = ext2 & 0x0FU;
-                    if (extn == 15U && sub11 == 0U) {
-                        dst_v = asq->ila;
-                    } else if (extn <= 3U) {
-                        uint8_t reg5 = (uint8_t)((extn << 3) | ((sub11 >> 8) & 7U));
-                        if (reg5 == 0x18U) {
-                            dst_v = pre_soft_matte;
-                        } else if (reg5 == 0x1AU) {
-                            dst_v = pre_pix_prod;
-                        } else if (reg5 == 0x1CU) {
-                            dst_v = pre_pix_fudged;
-                        } else {
-                            dst_v = ft_asq_ad_read_reg(pb, reg5);
-                        }
-                    }
-                } else {
-                    switch (ext2) {
-                    case 0x07U: dst_v = asq->tim; break;
-                    case 0x09U: dst_v = asq->ssr; break;
-                    case 0x0BU: dst_v = asq->iea; break;
-                    case 0x0DU: dst_v = asq->ifa; break;
-                    default:    break;
-                    }
-                }
-                if (op3 == 3U) {
-                    ft_asq_reg_write(asq, ra, dst_v);
-                } else {
-                    asq->ad_reg = dst_v;
-                }
-            }
-            break;
-        }
-        case FT_UOP_SHORT: {
-            uint32_t hi2 = (uop->bank0 >> 30) & 3U;
-            uint32_t hi3 = (uop->bank0 >> 29) & 7U;
-            uint32_t hi8 = uop->psu_op;
-            bool     ev_cond = ipu.is_cop ? ipu.fpcn : ipu.cond;
-
-            if (hi2 == 1U) {
-                /* brc (bf/bt/bfpf/bfpt): branch if c == cond */
-                bool     c_bit = ((uop->bank0 >> 29) & 1U) != 0U;
-                uint32_t imm5  = (uop->bank0 >> 24) & 31U;
-                if (c_bit == ev_cond) {
-                    new_fetch = intr_hi | ((exec_idx + imm5) & 0x7FFFU);
-                    b_next    = true;
-                }
-            } else if (hi3 == 1U) {
-                /* shsob imm5: decrement stack, backward branch (-32..-1) if != 0 */
-                uint32_t tos = ft_asq_get_tos(asq);
-                uint32_t nv  = asq->stack[tos] - 1U;
-                asq->stack[tos] = nv;
-                if (nv == 0U) {
-                    (void)ft_asq_stack_pop(card, pb, exec_addr);
-                    b_next = false;
-                } else {
-                    int32_t disp = (int32_t)((uop->bank0 >> 24) & 31U) - 32;
-                    new_fetch    = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
-                    b_next       = true;
-                }
-            } else if (hi3 == 4U) {
-                /* shbr imm5 (signed -16..+15) */
-                int32_t disp = ft_sext32((uop->bank0 >> 24) & 31U, 5U);
-                new_fetch    = intr_hi | (((uint32_t)((int32_t)exec_idx + disp)) & 0x7FFFU);
-                b_next       = true;
-            } else if (hi8 == 0x04U) {
-                /* rfi1: restore cfa := .ifa, .ssr.b := .ssr.bi, .ssr.s := .ssr.si */
-                if (!b_bit) {
-                    new_fetch = asq->ifa;
-                    b_next    = (asq->ssr & XL8136_SSR_BI) != 0U;
-                    if ((asq->ssr & XL8136_SSR_SI) != 0U) {
-                        asq->ssr |= XL8136_SSR_S;
-                    } else {
-                        asq->ssr &= ~XL8136_SSR_S;
-                    }
-                } else {
-                    b_next = false;
-                }
-            } else if (hi8 == 0x07U) {
-                /* loop: push cfa */
-                ft_asq_stack_push(card, pb, exec_addr, fetch_addr);
-            } else if (hi8 == 0x08U || hi8 == 0x0CU) {
-                /* endloop.f (0x08, c=0) / endloop.t (0x0C, c=1):
-                 * XL-8236 p.30: if c == cond -> EXIT loop (pop & fall through);
-                 *               else -> branch back to stack(tos) with b=1! */
-                bool c_bit = (hi8 == 0x0CU);
-                if (c_bit == ev_cond) {
-                    (void)ft_asq_stack_pop(card, pb, exec_addr);
-                    b_next = false;
-                } else {
-                    new_fetch = ft_asq_stack_peek(asq);
-                    b_next    = true;
-                }
-            } else if (hi8 == 0x0AU) {
-                /* bsrstk: swap TOS with cfa and branch to old TOS */
-                uint32_t tos    = ft_asq_get_tos(asq);
-                uint32_t target = asq->stack[tos];
-                if (tos == 31U) {
-                    asq->ssr |= XL8136_SSR_SUNFLG;
-                    ft_record_hazard(card, slot, exec_addr, FT_HAZARD_CALL_STACK_UNDERFLOW, tos);
-                }
-                asq->stack[tos] = fetch_addr;
-                new_fetch       = target;
-                b_next          = true;
-            } else if (hi8 == 0x0DU) {
-                /* rts */
-                new_fetch = ft_asq_stack_pop(card, pb, exec_addr);
-                b_next    = true;
-            } else if (hi8 == 0x0EU) {
-                /* brstkp */
-                uint32_t off = ft_asq_stack_pop(card, pb, exec_addr);
-                new_fetch    = intr_hi | ((exec_idx + off) & 0x7FFFU);
-                b_next       = true;
-            } else if (hi8 == 0x0FU) {
-                /* ovneuti: override neutralization + increment TOS */
-                uint32_t tos = ft_asq_get_tos(asq);
-                asq->stack[tos] += 1U;
-            }
-            break;
-        }
-        default:
-            break;
-        }
+        ft_asq_exec_psu(card, pb, uop, exec_idx, exec_addr, fetch_addr, b_bit, &ipu,
+                        pre_soft_matte, pre_pix_prod, pre_pix_fudged, &new_fetch, &b_next);
 
         if (b_next) {
             asq->ssr |= XL8136_SSR_B;
@@ -3296,94 +3369,1172 @@ static bool ft_asq_step_one_cycle(FrameThrowerCard *card, PhotonBoard *pb) {
         (asq->mul_state | asq->div_state) == 0U &&
         (pb->main_control & (FT_MC_INTERRUPT | FT_MC_SINGLE_STEP)) == 0U &&
         ft_board_fpu_is_idle(pb)) {
-        uint32_t target_pc = new_fetch & 0x7FFFU;
-        bool     is_br     = (uop->kind == (uint8_t)FT_UOP_LONG_BR) ||
-                             (uop->kind == (uint8_t)FT_UOP_SHORT && ((uop->bank0 >> 29) & 7U) == 4U);
-        /* 13a. Tight 1-instruction `br .` self-spin (neutralized delay slot) */
-        if (is_br && target_pc == exec_idx && (uop->b1_flags & FT_B1F_HAS_SIDE_EFFECT) == 0U) {
-            uint32_t   ds_idx = asq->ca & 0x7FFFU;
-            FtMicroOp *ds_uop = &pb->uop_cache[ds_idx];
-            if (ds_uop->valid == 0U && pb->ucode_bank0 != NULL && pb->ucode_bank1 != NULL) {
-                ft_asq_decode_one_uop(ds_uop, pb->ucode_bank0[ds_idx], pb->ucode_bank1[ds_idx]);
-                pb->uop_dirty[ds_idx >> 6] &= ~(UINT64_C(1) << (ds_idx & 63U));
-            }
-            bool ds_neutralized = !(ds_uop->kind == (uint8_t)FT_UOP_SHORT &&
-                                    (ds_uop->psu_op == 0x0BU || ds_uop->psu_op == 0x0FU ||
-                                     ds_uop->psu_op == 0x05U || ds_uop->psu_op == 0x04U));
-            if (ds_neutralized) {
-                asq->idle_parked = true;
-                asq->run_state   = FT_RUN_IDLE_PARK;
-                return true;
-            }
-        }
-        /* 13b. Multi-instruction Scratchpad polling loop (e.g. PHOTON-MAIN *EXECUTE-WAIT*):
-         * Accept backward br/shbr/brp as well as endloop.f/t, bsrstk, rts, and brstkp.
-         * Anchor on one canonical target_pc so multi-branch loops do not ping-pong, and
-         * verify zero real VRAM/DP/local/P3/cop writes AND identical architectural state
-         * fingerprint across >= 16 consecutive iterations. */
-        bool is_loop_closer = ((is_br || uop->kind == (uint8_t)FT_UOP_LONG_BRP) &&
-                               target_pc <= exec_idx) ||
-                              (uop->kind == (uint8_t)FT_UOP_SHORT &&
-                               (uop->psu_op == 0x08U || uop->psu_op == 0x0CU ||
-                                uop->psu_op == 0x0AU || uop->psu_op == 0x0DU ||
-                                uop->psu_op == 0x0EU));
-        if (is_loop_closer) {
-            if (!asq->idle_poll_had_write) {
-                if (asq->idle_poll_hits == 0U) {
-                    asq->idle_poll_pc         = target_pc;
-                    asq->idle_poll_fp         = ft_asq_idle_state_fp(pb);
-                    asq->idle_poll_hits       = 1U;
-                    asq->idle_poll_miss       = 0U;
-                    asq->idle_poll_refresh_fp = false;
-                } else if (asq->idle_poll_pc == target_pc) {
-                    asq->idle_poll_miss = 0U;
-                    uint32_t fp_sig = ft_asq_idle_state_fp(pb);
-                    if (asq->idle_poll_refresh_fp) {
-                        /* First level-0 anchor hit after an ISR: re-baseline fp_sig
-                         * (ISRs legitimately mutate ISR-private regs / shadow bank)
-                         * without advancing idle_poll_hits yet. */
-                        asq->idle_poll_fp         = fp_sig;
-                        asq->idle_poll_refresh_fp = false;
-                    } else if (asq->idle_poll_fp == fp_sig) {
-                        if (asq->idle_poll_hits < 64U) {
-                            asq->idle_poll_hits++;
-                        }
-                        if (asq->idle_poll_hits >= 16U) {
-                            asq->idle_parked = true;
-                            asq->run_state   = FT_RUN_IDLE_PARK;
-                        }
-                    } else {
-                        asq->idle_poll_fp   = fp_sig;
-                        asq->idle_poll_hits = 1U;
-                    }
-                } else {
-                    if (asq->idle_poll_miss < 16U) {
-                        asq->idle_poll_miss++;
-                    } else {
-                        asq->idle_poll_pc         = target_pc;
-                        asq->idle_poll_fp         = ft_asq_idle_state_fp(pb);
-                        asq->idle_poll_hits       = 1U;
-                        asq->idle_poll_miss       = 0U;
-                        asq->idle_poll_refresh_fp = false;
-                    }
-                }
-            } else {
-                asq->idle_poll_had_write  = false;
-                asq->idle_poll_pc         = 0U;
-                asq->idle_poll_fp         = 0U;
-                asq->idle_poll_hits       = 0U;
-                asq->idle_poll_miss       = 0U;
-                asq->idle_poll_refresh_fp = false;
-            }
-        }
+        ft_asq_check_idle_park(pb, uop, exec_idx, new_fetch);
     }
 
     return true;
 }
 
+/* Register-hoisted fast-path burst loop (zero debug-trace/breakpoint/abort/single-step overhead) */
+static uint32_t ft_asq_step_burst_fast(FrameThrowerCard *card, PhotonBoard *pb,
+                                       uint32_t max_steps, bool p3_lock, uint32_t n_b) {
+    PhotonAsq * const asq       = &pb->asq;
+    FtMicroOp * const uop_cache = pb->uop_cache;
+    const uint32_t    slot      = pb->slot;
+
+    uint32_t ca       = asq->ca & 0x7FFFU;
+    uint32_t intr_lvl = asq->intr_level & 1U;
+    uint32_t next_ca  = asq->next_ca;
+    uint32_t tim      = asq->tim;
+    uint64_t cyc      = asq->cycle_count;
+    uint32_t sync_cd  = asq->sync_countdown;
+    uint32_t sync_cnt = asq->sync_counter;
+    uint32_t k        = 0U;
+
+    asq->in_abort = false;
+
+    while (k < max_steps) {
+        uint32_t   exec_idx   = ca;
+        uint32_t   exec_addr  = (intr_lvl << 31) | exec_idx;
+        uint32_t   fetch_addr = next_ca;
+        FtMicroOp *uop        = &uop_cache[exec_idx];
+
+        if (FT_UNLIKELY(uop->valid == 0U && pb->ucode_bank0 != NULL && pb->ucode_bank1 != NULL)) {
+            ft_asq_decode_one_uop(uop, pb->ucode_bank0[exec_idx], pb->ucode_bank1[exec_idx]);
+            pb->uop_dirty[exec_idx >> 6] &= ~(UINT64_C(1) << (exec_idx & 63U));
+        }
+
+        bool b_bit = (asq->ssr & XL8136_SSR_B) != 0U;
+        bool neut  = b_bit;
+        if (uop->kind == (uint8_t)FT_UOP_SHORT) {
+            if (uop->psu_op == 0x0BU || uop->psu_op == 0x0FU) {
+                neut = false;
+            } else if (uop->psu_op == 0x05U) {
+                neut = !b_bit;
+            } else if (uop->psu_op == 0x04U) {
+                neut = false;
+            }
+        }
+
+        if (FT_UNLIKELY(!neut && (pb->interboard_ctrl & FT_IB_ENABLE) != 0U &&
+                        uop->b1_pix_path != 0U)) {
+            bool want_rx = (((uop->b1_pix_path >> 4) & 7U) == 7U);
+            bool want_tx = ((uop->b1_pix_path & (1U << 2)) != 0U);
+            if ((want_rx && !ft_p3_rx_ready(card, slot)) ||
+                (want_tx && !ft_p3_tx_ready(card, slot))) {
+                bool rx_stall   = want_rx && !ft_p3_rx_ready(card, slot);
+                asq->p3_stalled = true;
+                asq->run_state  = rx_stall ? FT_RUN_P3_WAIT_RX : FT_RUN_P3_WAIT_TX;
+                if (rx_stall) {
+                    card->p3.rx[slot].rx_stalls++;
+                } else {
+                    card->p3.rx[slot].tx_stalls++;
+                }
+                if (card->p3.active_traffic < 256U) {
+                    card->p3.active_traffic = 256U;
+                }
+                cyc++;
+                k++;
+                if (FT_LIKELY(sync_cd > 1U)) {
+                    if (sync_cd != UINT32_C(0x80000000)) {
+                        sync_cd--;
+                        sync_cnt += 2U;
+                    }
+                } else {
+                    asq->sync_countdown = sync_cd;
+                    asq->sync_counter   = sync_cnt;
+                    asq->cycle_count    = cyc;
+                    ft_asq_tick_sync_engine(card, pb);
+                    sync_cd  = asq->sync_countdown;
+                    sync_cnt = asq->sync_counter;
+                }
+                break;
+            }
+        }
+        asq->p3_stalled = false;
+
+        if (FT_UNLIKELY(asq->read_pipe_count != 0U)) {
+            asq->cycle_count = cyc;
+            ft_asq_read_pipe_advance(card, pb);
+        }
+        if (FT_UNLIKELY(asq->ad_pipe[0].valid || asq->ad_pipe[1].valid)) {
+            asq->sync_countdown = sync_cd;
+            asq->sync_counter   = sync_cnt;
+            ft_asq_ad_pipe_advance(card, pb);
+            sync_cd  = asq->sync_countdown;
+            sync_cnt = asq->sync_counter;
+        }
+        if (FT_UNLIKELY((asq->mul_state | asq->div_state) != 0U)) {
+            if (asq->mul_state > 0U) {
+                asq->mul_state--;
+            }
+            if (asq->div_state > 0U) {
+                asq->div_state--;
+                if (asq->div_state == 0U) {
+                    asq->div_active = false;
+                }
+            }
+        }
+
+        tim--;
+        if (FT_UNLIKELY((tim & UINT32_C(0x80000000)) != 0U)) {
+            asq->ssr |= XL8136_SSR_TIMFLG;
+        }
+
+        if (FT_UNLIKELY((pb->main_control & FT_MC_INTERRUPT) != 0U)) {
+            asq->ext_pending |= FT_ASQ_EXT4_BUS;
+        }
+        uint8_t ep = asq->ext_pending;
+        if (FT_UNLIKELY(ep != 0U)) {
+            if ((ep & FT_ASQ_EXT1_SYNC) != 0U) asq->ssr |= XL8136_SSR_EXT1FLG;
+            if ((ep & FT_ASQ_EXT2_FG) != 0U)   asq->ssr |= XL8136_SSR_EXT2FLG;
+            if ((ep & FT_ASQ_EXT4_BUS) != 0U)  asq->ssr |= XL8136_SSR_EXT4FLG;
+        }
+
+        bool rfi0_guarded = (asq->rfi0_guard != 0U);
+        if (FT_UNLIKELY(rfi0_guarded)) {
+            asq->rfi0_guard = 0U;
+        }
+        bool no_preempt = (uop->b1_flags & FT_B1F_NO_PREEMPT) != 0U;
+
+        if (FT_UNLIKELY(!rfi0_guarded && (asq->ssr & XL8136_SSR_MEN) != 0U &&
+                        (ep != 0U || (asq->ssr & (XL8136_SSR_TRPFLG | XL8136_SSR_TIMFLG |
+                                                  XL8136_SSR_BRKFLG | XL8136_SSR_SOVFLG |
+                                                  XL8136_SSR_SUNFLG)) != 0U))) {
+            uint32_t c1 = (!no_preempt && ((ep & FT_ASQ_EXT1_SYNC) != 0U) &&
+                           ((asq->ssr & XL8136_SSR_EXT1EN) != 0U)) ? 1U : 0U;
+            uint32_t c2 = (!no_preempt && ((ep & FT_ASQ_EXT2_FG) != 0U) &&
+                           ((asq->ssr & XL8136_SSR_EXT23EN) != 0U)) ? 1U : 0U;
+            uint32_t c3 = (((asq->ssr & XL8136_SSR_TRPFLG) != 0U) &&
+                           ((asq->ssr & XL8136_SSR_TRPEN) != 0U)) ? 1U : 0U;
+            uint32_t c4 = ((!no_preempt && ((ep & FT_ASQ_EXT4_BUS) != 0U) &&
+                            ((asq->ssr & XL8136_SSR_EXT4EN) != 0U)) ||
+                           (((asq->ssr & XL8136_SSR_TIMFLG) != 0U) && ((asq->ssr & XL8136_SSR_TIMEN) != 0U)) ||
+                           (((asq->ssr & XL8136_SSR_BRKFLG) != 0U) && ((asq->ssr & XL8136_SSR_BRKENC) != 0U)) ||
+                           (((asq->ssr & XL8136_SSR_SOVFLG) != 0U) && ((asq->ssr & XL8136_SSR_SOVEN) != 0U)) ||
+                           (((asq->ssr & XL8136_SSR_SUNFLG) != 0U) && ((asq->ssr & XL8136_SSR_SUNEN) != 0U))) ? 1U : 0U;
+            if ((c1 | c2 | c3 | c4) != 0U) {
+                asq->iea = exec_addr;
+                asq->ifa = fetch_addr;
+                if ((asq->ssr & XL8136_SSR_B) != 0U) asq->ssr |= XL8136_SSR_BI;
+                else                                 asq->ssr &= ~XL8136_SSR_BI;
+                if ((asq->ssr & XL8136_SSR_S) != 0U) asq->ssr |= XL8136_SSR_SI;
+                else                                 asq->ssr &= ~XL8136_SSR_SI;
+                asq->ssr &= ~(XL8136_SSR_MEN | XL8136_SSR_B);
+                asq->ssr |= XL8136_SSR_S;
+
+                uint32_t vec = asq->ibr | (c1 << 2) | (c2 << 3) | (c3 << 4) | (c4 << 5);
+                if (c1 != 0U) asq->sync_irq_count++;
+                if (c2 != 0U) asq->ext2_irq_count++;
+                if (c4 != 0U && (ep & FT_ASQ_EXT4_BUS) != 0U) asq->ext4_irq_count++;
+
+                ca       = vec & 0x7FFFU;
+                intr_lvl = (vec >> 31) & 1U;
+                next_ca  = (vec & UINT32_C(0x80000000)) | ((vec + 1U) & 0x7FFFU);
+                asq->idle_parked = false;
+                if (asq->idle_poll_hits > 14U) {
+                    asq->idle_poll_hits = 14U;
+                }
+                asq->idle_poll_miss       = 0U;
+                asq->idle_poll_refresh_fp = true;
+                cyc++;
+                k++;
+                if (FT_LIKELY(sync_cd > 1U)) {
+                    if (sync_cd != UINT32_C(0x80000000)) {
+                        sync_cd--;
+                        sync_cnt += 2U;
+                    }
+                } else {
+                    asq->sync_countdown = sync_cd;
+                    asq->sync_counter   = sync_cnt;
+                    asq->cycle_count    = cyc;
+                    ft_asq_tick_sync_engine(card, pb);
+                    sync_cd  = asq->sync_countdown;
+                    sync_cnt = asq->sync_counter;
+                }
+                continue;
+            }
+        }
+
+        if (FT_UNLIKELY(no_preempt)) {
+            asq->no_preempt_run++;
+            if (asq->no_preempt_run > 4U) {
+                asq->cycle_count = cyc;
+                ft_record_hazard(card, slot, exec_addr,
+                                 FT_HAZARD_NO_PREEMPT_TOO_LONG, asq->no_preempt_run);
+            }
+        } else {
+            asq->no_preempt_run = 0U;
+        }
+
+        if (FT_UNLIKELY(b_bit && !neut && (uop->b1_flags & FT_B1F_CTRL_TRANSFER) != 0U)) {
+            asq->cycle_count = cyc;
+            ft_record_hazard(card, slot, exec_addr, FT_HAZARD_ILLEGAL_DELAY_SLOT, uop->bank0);
+        }
+
+        uint32_t next_exec = fetch_addr;
+        uint32_t new_fetch = (fetch_addr & UINT32_C(0x80000000)) | ((fetch_addr + 1U) & 0x7FFFU);
+        bool     b_next    = false;
+        bool     exit_fast = false;
+
+        if (neut) {
+            asq->ssr &= ~XL8136_SSR_B;
+        } else {
+            FtIpuResult ipu;
+            ipu.result    = 0U;
+            ipu.ad_val    = asq->adr;
+            ipu.ad_driven = false;
+            ipu.cond      = false;
+            ipu.is_cop    = false;
+            ipu.fpcn      = false;
+
+            bool     is_ld_rip      = false;
+            uint32_t ld_rd          = 0U;
+            uint32_t st_data        = asq->last_ad_bus_val;
+            uint32_t pre_ad_reg     = asq->ad_reg;
+            uint32_t pre_pix_prod   = asq->pix_mult_prod;
+            uint32_t pre_pix_fudged = asq->pix_mult_prod_fudged;
+            uint32_t pre_soft_matte = asq->soft_matte_sum;
+
+            if (FT_LIKELY(uop->kind == (uint8_t)FT_UOP_SHORT)) {
+                uint32_t hi3 = (uop->bank0 >> 29) & 7U;
+                if (hi3 == 6U) {
+                    is_ld_rip = true;
+                    ld_rd     = (uop->bank0 >> 24) & 31U;
+                }
+                ft_xl8137_exec(card, pb, uop->bank0 & UINT32_C(0x00FFFFFF), &ipu);
+                if (uop->psu_op == 0x09U) {
+                    st_data              = ipu.result;
+                    asq->last_ad_bus_val = st_data;
+                }
+                if (FT_UNLIKELY(ipu.is_cop && intr_lvl == 0U)) {
+                    uint32_t hi2_c = (uop->bank0 >> 30) & 3U;
+                    if (hi2_c == 1U || uop->psu_op == 0x08U || uop->psu_op == 0x0CU) {
+                        asq->idle_poll_had_write = true;
+                        asq->idle_poll_hits      = 0U;
+                        asq->idle_poll_miss      = 0U;
+                    }
+                }
+            }
+
+            if ((uop->b1_flags & FT_B1F_HAS_SIDE_EFFECT) != 0U) {
+                asq->ca          = ca;
+                asq->intr_level  = intr_lvl;
+                asq->next_ca     = next_ca;
+                asq->cycle_count = cyc;
+                ft_asq_exec_bank1(card, pb, uop, exec_addr, no_preempt,
+                                  pre_ad_reg, pre_soft_matte, ipu.result, ipu.ad_val, st_data);
+                if (FT_UNLIKELY((uop->b1_misc & 7U) == 1U)) {
+                    if ((asq->sync_control & ASQ_SYNC_RESET) != 0U) {
+                        sync_cd = UINT32_C(0x80000000);
+                    }
+                    if (pb->debug_trace_enabled ||
+                        (pb->main_control & FT_MC_SINGLE_STEP) != 0U ||
+                        asq->abort_wait_cycles != 0U ||
+                        !ft_board_asq_is_running(pb)) {
+                        exit_fast = true;
+                    }
+                }
+            }
+
+            if (is_ld_rip) {
+                asq->ca          = ca;
+                asq->intr_level  = intr_lvl;
+                asq->cycle_count = cyc;
+                uint32_t popped  = ft_asq_read_fifo_pop(card, pb, (uint8_t)intr_lvl);
+                ft_asq_reg_write(asq, ld_rd, popped);
+            }
+
+            if (FT_UNLIKELY(uop->kind == (uint8_t)FT_UOP_INTRA)) {
+                asq->intr_level  = intr_lvl;
+                asq->tim         = tim;
+                asq->cycle_count = cyc;
+                ft_asq_exec_psu(card, pb, uop, exec_idx, exec_addr, fetch_addr, b_bit, &ipu,
+                                pre_soft_matte, pre_pix_prod, pre_pix_fudged, &new_fetch, &b_next);
+                tim = asq->tim;
+                if ((asq->ssr & XL8136_SSR_BRKENC) != 0U) {
+                    exit_fast = true;
+                }
+            } else {
+                ft_asq_exec_psu(card, pb, uop, exec_idx, exec_addr, fetch_addr, b_bit, &ipu,
+                                pre_soft_matte, pre_pix_prod, pre_pix_fudged, &new_fetch, &b_next);
+            }
+
+            if (b_next) {
+                asq->ssr |= XL8136_SSR_B;
+            } else {
+                asq->ssr &= ~XL8136_SSR_B;
+            }
+        }
+
+        ca       = next_exec & 0x7FFFU;
+        intr_lvl = (next_exec >> 31) & 1U;
+        next_ca  = new_fetch;
+        cyc++;
+        k++;
+
+        if (FT_LIKELY(sync_cd > 1U)) {
+            if (sync_cd != UINT32_C(0x80000000)) {
+                sync_cd--;
+                sync_cnt += 2U;
+            }
+        } else {
+            asq->sync_countdown = sync_cd;
+            asq->sync_counter   = sync_cnt;
+            asq->cycle_count    = cyc;
+            ft_asq_tick_sync_engine(card, pb);
+            sync_cd  = asq->sync_countdown;
+            sync_cnt = asq->sync_counter;
+        }
+
+        if (FT_UNLIKELY(!neut && b_next && intr_lvl == 0U &&
+                        asq->ext_pending == 0U &&
+                        asq->read_pipe_count == 0U &&
+                        !asq->ad_pipe[0].valid && !asq->ad_pipe[1].valid &&
+                        (asq->mul_state | asq->div_state) == 0U &&
+                        (pb->main_control & (FT_MC_INTERRUPT | FT_MC_SINGLE_STEP)) == 0U &&
+                        ft_board_fpu_is_idle(pb))) {
+            asq->ca         = ca;
+            asq->intr_level = intr_lvl;
+            asq->next_ca    = next_ca;
+            ft_asq_check_idle_park(pb, uop, exec_idx, new_fetch);
+            if (asq->idle_parked) {
+                break;
+            }
+        }
+
+        if (FT_UNLIKELY(exit_fast)) {
+            break;
+        }
+        if (FT_UNLIKELY(!p3_lock && n_b > 1U &&
+                        (card->p3.active_traffic > 0U || asq->p3_stalled))) {
+            break;
+        }
+    }
+
+    asq->ca             = ca;
+    asq->intr_level     = intr_lvl;
+    asq->next_ca        = next_ca;
+    asq->tim            = tim;
+    asq->cycle_count    = cyc;
+    asq->sync_countdown = sync_cd;
+    asq->sync_counter   = sync_cnt;
+    asq->neut_next      = (asq->ssr & XL8136_SSR_B) != 0U;
+    asq->delay_slot     = asq->neut_next;
+    if (!asq->idle_parked && !asq->p3_stalled) {
+        asq->run_state = ft_board_asq_is_running(pb) ? FT_RUN_RUNNING : FT_RUN_HALTED;
+    }
+    card->total_asq_cycles += (uint64_t)k;
+    return k;
+}
+
 /* ========================================================================== *
- * 10. Cooperative Multi-Board Scheduler & Debug Stepper                      *
+ * 9b. Fast C Leaf Helpers Exported for Strict-W^X x86-64 ASQ JIT             *
  * ========================================================================== */
+
+void ft_asq_jit_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
+                          uint32_t mem_addr, uint32_t bus_data,
+                          uint32_t flags_sub, uint32_t dp_addr_byte) {
+    uint8_t sub_op          = (uint8_t)(flags_sub & 0x0FU);
+    bool    u_dp_agen       = (flags_sub & 0x10U) != 0U;
+    bool    auto_strip_last = (flags_sub & 0x20U) != 0U;
+    uint32_t dp_mem_addr    = mem_addr;
+    if (u_dp_agen) {
+        dp_mem_addr = (mem_addr & ~UINT32_C(0x1F)) | (dp_addr_byte & 0x1FU);
+    }
+    ft_dp_execute_cas_write(card, pb, dp_mem_addr, bus_data, sub_op,
+                            (uint8_t)dp_addr_byte, auto_strip_last);
+    if (pb->asq.intr_level == 0U) {
+        pb->asq.idle_poll_had_write = true;
+        pb->asq.idle_poll_hits      = 0U;
+        pb->asq.idle_poll_miss      = 0U;
+    }
+}
+
+void ft_asq_jit_cas_read(FrameThrowerCard *card, PhotonBoard *pb,
+                         uint32_t mem_dp, uint32_t mem_addr,
+                         uint32_t dp_addr_byte, uint32_t u_dp_agen) {
+    bool dummy_rd = false;
+    bool dummy_wr = false;
+    ft_dp_execute_umem_dp(card, pb, (uint8_t)mem_dp, mem_addr,
+                          (uint8_t)dp_addr_byte, 0U, u_dp_agen != 0U, false,
+                          &dummy_rd, &dummy_wr);
+    if (pb->asq.intr_level == 0U) {
+        pb->asq.idle_poll_had_write = true;
+        pb->asq.idle_poll_hits      = 0U;
+        pb->asq.idle_poll_miss      = 0U;
+    }
+}
+
+void ft_asq_jit_umem_dp_misc(FrameThrowerCard *card, PhotonBoard *pb,
+                             uint32_t mem_dp, uint32_t mem_addr,
+                             uint32_t dp_addr_byte, uint32_t bus_data) {
+    bool dummy_rd = false;
+    bool dummy_wr = false;
+    ft_dp_execute_umem_dp(card, pb, (uint8_t)(mem_dp & 0x3FU), mem_addr,
+                          (uint8_t)dp_addr_byte, bus_data,
+                          (mem_dp & 0x100U) != 0U, false,
+                          &dummy_rd, &dummy_wr);
+    if (pb->asq.intr_level == 0U) {
+        pb->asq.idle_poll_had_write = true;
+        pb->asq.idle_poll_hits      = 0U;
+        pb->asq.idle_poll_miss      = 0U;
+    }
+}
+
+void ft_asq_jit_pix_path_pipe(FrameThrowerCard *card, PhotonBoard *pb,
+                              uint32_t pp7, uint32_t pipe_ctl,
+                              uint32_t no_preempt) {
+    if (pp7 != 0U) {
+        bool is_p3_op = (((pp7 >> 4) & 7U) == 7U) || ((pp7 & (1U << 2)) != 0U);
+        if (is_p3_op) {
+            if (no_preempt != 0U) {
+                ft_record_hazard(card, pb->slot, ft_asq_full_pc(&pb->asq),
+                                 FT_HAZARD_INTERBOARD_WITH_NO_PREEMPT, pp7);
+            }
+            if (pb->asq.intr_level == 0U) {
+                pb->asq.idle_poll_had_write = true;
+                pb->asq.idle_poll_hits      = 0U;
+            }
+        }
+        ft_dp_execute_pixel_path(card, pb, (uint8_t)pp7);
+    }
+    if (pipe_ctl != 0U) {
+        ft_dp_advance_pixel_pipe(pb, (uint8_t)pipe_ctl);
+    }
+}
+
+void ft_asq_jit_diff_draw_inc(PhotonBoard *pb, uint32_t old_sign) {
+    uint16_t s = (uint16_t)(old_sign & 1U);
+    for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
+        pb->dp.draw_data[d] = (uint16_t)(pb->dp.draw_data[d] + pb->dp.draw_data_inc[d] + s);
+    }
+}
+
+void ft_asq_jit_alt_ad_write(FrameThrowerCard *card, PhotonBoard *pb,
+                             uint32_t reg5, uint32_t val) {
+    ft_asq_ad_queue_write(card, pb, (uint8_t)(reg5 & 0x1FU), val);
+    if (pb->asq.intr_level == 0U) {
+        pb->asq.idle_poll_had_write = true;
+        pb->asq.idle_poll_hits      = 0U;
+    }
+}
+
+uint32_t ft_asq_jit_ad_read(const PhotonBoard *pb, uint32_t reg5) {
+    return ft_asq_ad_read_reg(pb, (uint8_t)(reg5 & 0x1FU));
+}
+
+uint32_t ft_asq_jit_local_write(FrameThrowerCard *card, PhotonBoard *pb,
+                                uint32_t exec_addr, uint32_t ipu_ad_val,
+                                uint32_t st_data) {
+    PhotonAsq *asq = &pb->asq;
+    if (asq->cycle_count == asq->last_slow_local_cycle + 1U) {
+        ft_record_hazard(card, pb->slot, exec_addr, FT_HAZARD_SLOW_LOCAL_BACK_TO_BACK, 1U);
+    }
+    bool     is_slow       = false;
+    uint32_t a27           = ipu_ad_val & UINT32_C(0x07FFFFFF);
+    bool     idempotent_fp = (asq->intr_level == 0U) &&
+                             ((a27 & UINT32_C(0x06000000)) == 0U) &&
+                             ((a27 & UINT32_C(0x000FFFFF)) == FT_SPAD_FRAME_POINTER) &&
+                             (pb->scratchpad != NULL) &&
+                             (pb->scratchpad[FT_SPAD_FRAME_POINTER] == st_data);
+    uint32_t saved_hits    = asq->idle_poll_hits;
+    uint8_t  saved_miss    = asq->idle_poll_miss;
+    bool     saved_refresh = asq->idle_poll_refresh_fp;
+    uint32_t old_ucode_gen = pb->ucode_gen;
+
+    ft_local_dev_write_asq(card, pb->slot, ipu_ad_val, st_data, &is_slow);
+
+    if (idempotent_fp) {
+        asq->idle_poll_hits       = saved_hits;
+        asq->idle_poll_miss       = saved_miss;
+        asq->idle_poll_refresh_fp = saved_refresh;
+    } else if (asq->intr_level == 0U) {
+        asq->idle_poll_had_write  = true;
+        asq->idle_poll_hits       = 0U;
+        asq->idle_poll_miss       = 0U;
+        asq->idle_poll_refresh_fp = false;
+    } else {
+        asq->idle_poll_hits       = (saved_hits > 14U) ? 14U : saved_hits;
+        asq->idle_poll_miss       = 0U;
+        asq->idle_poll_refresh_fp = true;
+    }
+    if (is_slow) {
+        asq->last_slow_local_cycle = asq->cycle_count;
+    }
+    if ((asq->sync_control & ASQ_SYNC_RESET) != 0U) {
+        asq->sync_countdown = UINT32_C(0x80000000);
+    }
+    if (pb->ucode_gen != old_ucode_gen ||
+        pb->debug_trace_enabled ||
+        (pb->main_control & (FT_MC_SINGLE_STEP | FT_MC_INTERRUPT)) != 0U ||
+        asq->abort_wait_cycles != 0U ||
+        !ft_board_asq_is_running(pb) ||
+        (pb->fpu != NULL && (pb->fpu_control & FT_FPU_CTRL_RESET) == 0U)) {
+        return 1U;
+    }
+    return 0U;
+}
+
+void ft_asq_jit_local_read(FrameThrowerCard *card, PhotonBoard *pb,
+                           uint32_t exec_addr, uint32_t ipu_ad_val) {
+    PhotonAsq *asq = &pb->asq;
+    if (asq->cycle_count == asq->last_slow_local_cycle + 1U) {
+        ft_record_hazard(card, pb->slot, exec_addr, FT_HAZARD_SLOW_LOCAL_BACK_TO_BACK, 2U);
+    }
+    if (asq->cycle_count == asq->last_mem_dp_read_cycle + 1U) {
+        ft_record_hazard(card, pb->slot, exec_addr, FT_HAZARD_LOCAL_READ_AFTER_MEM_READ, ipu_ad_val);
+    }
+    if (asq->intr_level == 0U && (ipu_ad_val & UINT32_C(0x07FFFFFF)) >= FT_SPAD_WORDS) {
+        asq->idle_poll_had_write = true;
+        asq->idle_poll_hits      = 0U;
+    }
+    bool     is_slow = false;
+    uint32_t rv      = ft_local_dev_read_asq(card, pb->slot, ipu_ad_val, &is_slow);
+    ft_asq_read_pipe_enqueue(card, pb, rv, is_slow ? 4U : 3U, is_slow);
+    if (is_slow) {
+        asq->last_slow_local_cycle = asq->cycle_count;
+    }
+}
+
+uint32_t ft_asq_jit_fpu_coint(const PhotonBoard *pb) {
+    return (pb->fpu != NULL && ft_fpu_coint(pb->fpu)) ? 1U : 0U;
+}
+
+uint32_t ft_asq_jit_ipu_align(PhotonAsq *asq, uint32_t op24, uint32_t *out_cond) {
+    uint32_t ra    = (op24 >> 16) & 31U;
+    uint32_t rb    = op24 & 31U;
+    bool     st_p  = ((op24 >> 14) & 1U) != 0U;
+    bool     raw_e = ((op24 >> 15) & 1U) != 0U;
+    bool     sgn   = ((op24 >> 13) & 1U) != 0U;
+    uint32_t siz   = (op24 >> 11) & 3U;
+    uint32_t a_sh  = (asq->adr & 3U) * 8U;
+    uint32_t nbits = (siz + 1U) * 8U;
+    uint32_t b_val = ft_asq_reg_read(asq, rb);
+    uint32_t cond  = 0U;
+    uint32_t res   = 0U;
+
+    if (!st_p) {
+        uint32_t v = b_val >> a_sh;
+        if (nbits >= 32U) {
+            res = v;
+        } else if (sgn) {
+            res = (uint32_t)ft_sext32(v, nbits);
+        } else {
+            res = v & ((UINT32_C(1) << nbits) - 1U);
+        }
+        ft_asq_reg_write(asq, ra, res);
+    } else if (raw_e) {
+        res = ft_asq_reg_read(asq, ra);
+    } else {
+        uint32_t mask = (nbits >= 32U) ? UINT32_C(0xFFFFFFFF) : ((UINT32_C(1) << nbits) - 1U);
+        res = (b_val & mask) << a_sh;
+        if (nbits >= 32U) {
+            cond = 1U;
+        } else if (!sgn) {
+            cond = ((b_val >> nbits) == 0U) ? 1U : 0U;
+        } else {
+            uint32_t hi   = b_val >> nbits;
+            uint32_t sbit = (b_val >> (nbits - 1U)) & 1U;
+            uint32_t exp  = sbit ? ((UINT32_C(1) << (32U - nbits)) - 1U) : 0U;
+            cond = (hi == exp) ? 1U : 0U;
+        }
+    }
+    if (out_cond != NULL) {
+        *out_cond = cond;
+    }
+    return res;
+}
+
+uint32_t ft_asq_jit_ipu_pexch(PhotonAsq *asq, uint32_t ra, uint32_t f2, uint32_t rb) {
+    uint32_t res = ft_xl8137_pexch(ft_asq_reg_read(asq, rb), f2);
+    ft_asq_reg_write(asq, ra, res);
+    return res;
+}
+
+uint32_t ft_asq_jit_ipu_dyn_field(PhotonAsq *asq, uint32_t op24) {
+    uint32_t ra  = (op24 >> 16) & 31U;
+    uint32_t f2  = (op24 >> 11) & 31U;
+    uint32_t rb  = op24 & 31U;
+    uint32_t ext = (op24 >> 5) & 7U;
+    uint32_t shf = asq->sar & 31U;
+    uint32_t len = ((ext & 1U) != 0U) ? (asq->flr & 31U) : f2;
+    uint32_t res = 0U;
+    if (ext <= 1U) {
+        res = ft_xl8137_field_dep_mrg(0U, ft_asq_reg_read(asq, rb), shf, len, false);
+    } else if (ext <= 3U) {
+        res = ft_xl8137_field_dep_mrg(ft_asq_reg_read(asq, ra),
+                                      ft_asq_reg_read(asq, rb), shf, len, true);
+    } else if (ext <= 5U) {
+        res = ft_xl8137_field_ext(ft_asq_reg_read(asq, rb), shf, len);
+    }
+    ft_asq_reg_write(asq, ra, res);
+    return res;
+}
+
+void ft_asq_jit_ipu_swpsr(PhotonAsq *asq, uint32_t ra, uint32_t rb) {
+    uint32_t b_val = ft_asq_reg_read(asq, rb);
+    uint32_t old_p = ft_asq_pack_psr(asq);
+    ft_asq_reg_write(asq, ra, old_p);
+    ft_asq_unpack_psr(asq, b_val);
+}
+
+void ft_asq_jit_ipu_ldpsrad(PhotonAsq *asq, uint32_t ra, uint32_t rb) {
+    uint32_t a_val = ft_asq_reg_read(asq, ra);
+    uint32_t b_val = ft_asq_reg_read(asq, rb);
+    ft_asq_unpack_psr(asq, b_val);
+    asq->adr = a_val;
+}
+
+uint32_t ft_asq_jit_idle_poll_check(PhotonBoard *pb, uint32_t exec_idx,
+                                    uint32_t target_pc, uint32_t kind,
+                                    uint32_t bank0, uint32_t bank1) {
+    PhotonAsq *asq = &pb->asq;
+    if (asq->intr_level != 0U || asq->ext_pending != 0U ||
+        asq->read_pipe_count != 0U ||
+        asq->ad_pipe[0].valid || asq->ad_pipe[1].valid ||
+        (asq->mul_state | asq->div_state) != 0U ||
+        (pb->main_control & (FT_MC_INTERRUPT | FT_MC_SINGLE_STEP)) != 0U ||
+        !ft_board_fpu_is_idle(pb)) {
+        return 0U;
+    }
+    FtMicroOp tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.kind     = (uint8_t)kind;
+    tmp.bank0    = bank0;
+    tmp.bank1    = bank1;
+    tmp.psu_op   = (uint8_t)((bank0 >> 24) & 0xFFU);
+    tmp.b1_flags = (bank1 != 0U) ? FT_B1F_HAS_SIDE_EFFECT : 0U;
+    asq->ca      = (exec_idx + 1U) & 0x7FFFU;
+    ft_asq_check_idle_park(pb, &tmp, exec_idx, target_pc);
+    return asq->idle_parked ? 1U : 0U;
+}
+
+void ft_asq_jit_read_pipe_advance(FrameThrowerCard *card, PhotonBoard *pb) {
+    if (pb->asq.read_pipe_count != 0U) {
+        ft_asq_read_pipe_advance(card, pb);
+    }
+}
+
+void ft_asq_jit_ad_pipe_advance(FrameThrowerCard *card, PhotonBoard *pb) {
+    if (pb->asq.ad_pipe[0].valid || pb->asq.ad_pipe[1].valid) {
+        ft_asq_ad_pipe_advance(card, pb);
+    }
+}
+
+void ft_asq_jit_record_hazard(FrameThrowerCard *card, PhotonBoard *pb,
+                              uint32_t exec_addr, uint32_t kind, uint32_t detail) {
+    ft_record_hazard(card, pb->slot, exec_addr, (FrameThrowerHazardKind)kind, detail);
+}
+
+void ft_asq_jit_pop_pix_buf_slow(FrameThrowerCard *card, PhotonBoard *pb,
+                                 uint32_t flags) {
+    bool    pop_sd           = (flags & 1U) != 0U;
+    bool    pop_msk          = (flags & 2U) != 0U;
+    bool    require_row_open = (flags & 4U) != 0U;
+    uint8_t dp_addr_byte     = (uint8_t)((flags >> 8) & 0xFFU);
+    uint32_t detail          = (flags >> 16) & 0xFFU;
+    if (require_row_open && !pb->dp.row_open) {
+        ft_record_hazard(card, pb->slot, ft_asq_full_pc(&pb->asq),
+                         FT_HAZARD_POP_DURING_RAS, detail);
+        pb->dp.row_open = true;
+    }
+    ft_dp_check_pop_timing(card, pb, pop_sd, pop_msk, dp_addr_byte, detail);
+    ft_dp_pop_to_pix_buf(&pb->dp, pop_sd, pop_msk, dp_addr_byte);
+}
+
+uint32_t ft_asq_jit_p3_recv_byte(FrameThrowerCard *card, PhotonBoard *pb) {
+    return (uint32_t)ft_p3_recv_byte(card, pb->slot);
+}
+
+bool ft_asq_jit_step_one_c(FrameThrowerCard *card, PhotonBoard *pb) {
+    return ft_asq_step_one_cycle(card, pb);
+}
+
+void ft_asq_test_set_exec_flags(MerlinBoard *board,
+                                bool disable_jit, bool disable_lockstep) {
+    FrameThrowerCard *card = ft_find_card(board);
+    if (card == NULL) {
+        return;
+    }
+    card->jit_disabled      = disable_jit;
+    card->lockstep_disabled = disable_lockstep;
+}
+
+void ft_asq_test_set_jit_avx512(MerlinBoard *board, bool enable_avx512) {
+    FrameThrowerCard *card = ft_find_card(board);
+    if (card == NULL) {
+        return;
+    }
+    ft_asq_jit_set_avx512_mode(card, enable_avx512);
+}
+
+void ft_asq_test_get_jit_caps(const MerlinBoard *board,
+                              bool *out_avx512vl, bool *out_avx512vbmi2) {
+    const FrameThrowerCard *card = ft_find_card_const(board);
+    ft_asq_jit_get_caps(card, out_avx512vl, out_avx512vbmi2);
+}
+
+void ft_asq_test_get_jit_stats(const MerlinBoard *board,
+                               uint64_t *out_jit_cycles,
+                               uint64_t *out_lockstep_cycles,
+                               uint32_t *out_blocks_compiled) {
+    const FrameThrowerCard *card = ft_find_card_const(board);
+    if (out_jit_cycles != NULL) {
+        *out_jit_cycles = 0U;
+    }
+    if (out_lockstep_cycles != NULL) {
+        *out_lockstep_cycles = 0U;
+    }
+    if (out_blocks_compiled != NULL) {
+        *out_blocks_compiled = 0U;
+    }
+    if (card == NULL) {
+        return;
+    }
+    if (out_lockstep_cycles != NULL) {
+        *out_lockstep_cycles = card->lockstep_4b_cycles;
+    }
+    ft_asq_jit_get_stats(card, out_jit_cycles, out_blocks_compiled);
+}
+
+/* ========================================================================== *
+ * 10. Cooperative Multi-Board Scheduler, 4B Lockstep & Debug Stepper         *
+ * ========================================================================== */
+
+/* Refresh card->all_ucode_identical whenever any board's ucode_gen changes */
+static void ft_asq_sync_ucode_identity(FrameThrowerCard *card) {
+    uint32_t n_b     = card->num_photons;
+    bool     changed = false;
+    for (uint32_t b = 0U; b < n_b; b++) {
+        uint32_t g = card->boards[b].ucode_gen;
+        if (g == 0U) {
+            g = 1U;
+            card->boards[b].ucode_gen = 1U;
+        }
+        if (card->ucode_sync_gen[b] != g) {
+            card->ucode_sync_gen[b] = g;
+            changed = true;
+        }
+    }
+    if (!changed) {
+        return;
+    }
+    if (n_b <= 1U) {
+        card->all_ucode_identical = true;
+        return;
+    }
+    const PhotonBoard *pb0 = &card->boards[0];
+    bool same = (pb0->ucode_bank0 != NULL && pb0->ucode_bank1 != NULL);
+    for (uint32_t b = 1U; b < n_b && same; b++) {
+        const PhotonBoard *pb = &card->boards[b];
+        if (pb->ucode_bank0 == NULL || pb->ucode_bank1 == NULL ||
+            memcmp(pb0->ucode_bank0, pb->ucode_bank0,
+                   (size_t)FT_UCODE_WORDS * sizeof(uint32_t)) != 0 ||
+            memcmp(pb0->ucode_bank1, pb->ucode_bank1,
+                   (size_t)FT_UCODE_WORDS * sizeof(uint32_t)) != 0) {
+            same = false;
+        }
+    }
+    card->all_ucode_identical = same;
+}
+
+static inline bool ft_asq_can_lockstep_4b(const FrameThrowerCard *card) {
+    if (card->num_photons != 4U || card->lockstep_disabled || !card->all_ucode_identical ||
+        card->cfg.strict_hazards) {
+        return false;
+    }
+    const PhotonBoard *b0   = &card->boards[0];
+    const PhotonAsq   *asq0 = &b0->asq;
+    const uint32_t ssr_sync_mask = XL8136_SSR_B | XL8136_SSR_MEN |
+                                   XL8136_SSR_TIMEN | XL8136_SSR_TIMFLG;
+    uint32_t ssr0 = asq0->ssr & ssr_sync_mask;
+
+    for (uint32_t b = 0U; b < 4U; b++) {
+        const PhotonBoard *pb  = &card->boards[b];
+        const PhotonAsq   *asq = &pb->asq;
+        if (!ft_board_asq_is_running(pb) ||
+            asq->idle_parked || asq->p3_stalled ||
+            pb->debug_trace_enabled ||
+            (asq->ssr & XL8136_SSR_BRKENC) != 0U ||
+            asq->abort_wait_cycles != 0U ||
+            (pb->main_control & (FT_MC_SINGLE_STEP | FT_MC_INTERRUPT)) != 0U ||
+            pb->uop_cache == NULL ||
+            (pb->fpu != NULL && (pb->fpu_control & FT_FPU_CTRL_RESET) == 0U) ||
+            asq->ext_pending != 0U ||
+            asq->read_pipe_count != 0U ||
+            asq->ad_pipe[0].valid || asq->ad_pipe[1].valid ||
+            (asq->mul_state | asq->div_state) != 0U ||
+            asq->rfi0_guard != 0U ||
+            asq->no_preempt_run != 0U) {
+            return false;
+        }
+        if (b > 0U) {
+            if ((asq->ca & 0x7FFFU) != (asq0->ca & 0x7FFFU) ||
+                asq->next_ca != asq0->next_ca ||
+                (asq->intr_level & 1U) != (asq0->intr_level & 1U) ||
+                (asq->ssr & ssr_sync_mask) != ssr0 ||
+                asq->tim != asq0->tim ||
+                asq->sync_countdown != asq0->sync_countdown ||
+                asq->sync_counter != asq0->sync_counter) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Portable C 4-board lockstep stepper: shares 1 uop fetch, neut decode, and
+ * sync/timer/control checks across all 4 PC-synchronized boards, splitting on
+ * the exact cycle any board diverges or enters P3/read_pipe/ad_pipe/idle. */
+static uint32_t ft_asq_step_lockstep_4b_c(FrameThrowerCard *card, uint32_t max_steps,
+                                          bool yield_for_jit) {
+    PhotonBoard *pbs[4] = {
+        &card->boards[0], &card->boards[1], &card->boards[2], &card->boards[3]
+    };
+    FtMicroOp * const uop_cache = pbs[0]->uop_cache;
+
+    uint32_t ca       = pbs[0]->asq.ca & 0x7FFFU;
+    uint32_t intr_lvl = pbs[0]->asq.intr_level & 1U;
+    uint32_t next_ca  = pbs[0]->asq.next_ca;
+    uint32_t tim      = pbs[0]->asq.tim;
+    uint32_t sync_cd  = pbs[0]->asq.sync_countdown;
+    uint32_t sync_cnt = pbs[0]->asq.sync_counter;
+    uint64_t cyc[4];
+    for (uint32_t b = 0U; b < 4U; b++) {
+        pbs[b]->asq.in_abort   = false;
+        pbs[b]->asq.p3_stalled = false;
+        cyc[b]                 = pbs[b]->asq.cycle_count;
+    }
+
+    uint32_t k = 0U;
+    while (k < max_steps) {
+        /* If JIT is active and all 4 boards returned to canonical state, yield back to JIT */
+        if (yield_for_jit && k > 0U &&
+            (pbs[0]->asq.ssr & XL8136_SSR_B) == 0U &&
+            next_ca == ((intr_lvl << 31) | ((ca + 1U) & 0x7FFFU))) {
+            break;
+        }
+
+        uint32_t   exec_idx   = ca;
+        uint32_t   exec_addr  = (intr_lvl << 31) | exec_idx;
+        uint32_t   fetch_addr = next_ca;
+        FtMicroOp *uop        = &uop_cache[exec_idx];
+        if (FT_UNLIKELY(uop->valid == 0U &&
+                        pbs[0]->ucode_bank0 != NULL && pbs[0]->ucode_bank1 != NULL)) {
+            ft_asq_decode_one_uop(uop, pbs[0]->ucode_bank0[exec_idx],
+                                  pbs[0]->ucode_bank1[exec_idx]);
+            pbs[0]->uop_dirty[exec_idx >> 6] &= ~(UINT64_C(1) << (exec_idx & 63U));
+        }
+
+        /* Bail out of C lockstep cleanly on P3 ops, IRQs, sync boundary, or pipes */
+        bool b_bit = (pbs[0]->asq.ssr & XL8136_SSR_B) != 0U;
+        bool neut  = b_bit;
+        if (uop->kind == (uint8_t)FT_UOP_SHORT) {
+            if (uop->psu_op == 0x0BU || uop->psu_op == 0x0FU || uop->psu_op == 0x04U) {
+                neut = false;
+            } else if (uop->psu_op == 0x05U) {
+                neut = !b_bit;
+            }
+        }
+        if (FT_UNLIKELY(!neut && uop->b1_pix_path != 0U)) {
+            bool is_p3 = (((uop->b1_pix_path >> 4) & 7U) == 7U) ||
+                         ((uop->b1_pix_path & (1U << 2)) != 0U);
+            if (is_p3) {
+                break;
+            }
+        }
+        if (FT_UNLIKELY(sync_cd <= 1U)) {
+            break;
+        }
+        if (FT_UNLIKELY((pbs[0]->asq.ssr & XL8136_SSR_MEN) != 0U)) {
+            break;
+        }
+        if (FT_UNLIKELY((uop->b1_flags & FT_B1F_NO_PREEMPT) != 0U)) {
+            break;
+        }
+
+        uint32_t new_tim = tim - 1U;
+        if (FT_UNLIKELY((new_tim & UINT32_C(0x80000000)) != 0U &&
+                        (pbs[0]->asq.ssr & XL8136_SSR_TIMFLG) == 0U)) {
+            break;
+        }
+
+        uint32_t next_exec_base = fetch_addr;
+        uint32_t new_fetch_base = (fetch_addr & UINT32_C(0x80000000)) |
+                                  ((fetch_addr + 1U) & 0x7FFFU);
+
+        uint32_t res_ca[4];
+        uint32_t res_lvl[4];
+        uint32_t res_next_ca[4];
+        bool     res_b[4];
+        bool     must_split = false;
+
+        if (neut) {
+            for (uint32_t b = 0U; b < 4U; b++) {
+                pbs[b]->asq.ssr &= ~XL8136_SSR_B;
+                res_ca[b]        = next_exec_base & 0x7FFFU;
+                res_lvl[b]       = (next_exec_base >> 31) & 1U;
+                res_next_ca[b]   = new_fetch_base;
+                res_b[b]         = false;
+            }
+        } else {
+            bool     is_short    = (uop->kind == (uint8_t)FT_UOP_SHORT);
+            bool     is_intra    = (uop->kind == (uint8_t)FT_UOP_INTRA);
+            bool     is_ld_rip   = is_short && (((uop->bank0 >> 29) & 7U) == 6U);
+            uint32_t ld_rd       = (uop->bank0 >> 24) & 31U;
+            bool     is_st       = is_short && (uop->psu_op == 0x09U);
+            uint32_t op24        = uop->bank0 & UINT32_C(0x00FFFFFF);
+            bool     has_b1      = (uop->b1_flags & FT_B1F_HAS_SIDE_EFFECT) != 0U;
+            bool     is_local_wr = has_b1 && ((uop->b1_misc & 7U) == 1U);
+
+            for (uint32_t b = 0U; b < 4U; b++) {
+                PhotonBoard *pb  = pbs[b];
+                PhotonAsq   *asq = &pb->asq;
+                FtIpuResult  ipu;
+                ipu.result    = 0U;
+                ipu.ad_val    = asq->adr;
+                ipu.ad_driven = false;
+                ipu.cond      = false;
+                ipu.is_cop    = false;
+                ipu.fpcn      = false;
+
+                uint32_t st_data        = asq->last_ad_bus_val;
+                uint32_t pre_ad_reg     = asq->ad_reg;
+                uint32_t pre_pix_prod   = asq->pix_mult_prod;
+                uint32_t pre_pix_fudged = asq->pix_mult_prod_fudged;
+                uint32_t pre_soft_matte = asq->soft_matte_sum;
+
+                if (FT_LIKELY(is_short)) {
+                    ft_xl8137_exec(card, pb, op24, &ipu);
+                    if (is_st) {
+                        st_data              = ipu.result;
+                        asq->last_ad_bus_val = st_data;
+                    }
+                    if (FT_UNLIKELY(ipu.is_cop && intr_lvl == 0U)) {
+                        uint32_t hi2_c = (uop->bank0 >> 30) & 3U;
+                        if (hi2_c == 1U || uop->psu_op == 0x08U || uop->psu_op == 0x0CU) {
+                            asq->idle_poll_had_write = true;
+                            asq->idle_poll_hits      = 0U;
+                            asq->idle_poll_miss      = 0U;
+                        }
+                    }
+                }
+
+                if (has_b1) {
+                    asq->ca          = ca;
+                    asq->intr_level  = intr_lvl;
+                    asq->next_ca     = next_ca;
+                    asq->cycle_count = cyc[b];
+                    ft_asq_exec_bank1(card, pb, uop, exec_addr, false,
+                                      pre_ad_reg, pre_soft_matte, ipu.result, ipu.ad_val, st_data);
+                    if (FT_UNLIKELY(is_local_wr)) {
+                        if ((asq->sync_control & ASQ_SYNC_RESET) != 0U ||
+                            pb->debug_trace_enabled ||
+                            (pb->main_control & (FT_MC_SINGLE_STEP | FT_MC_INTERRUPT)) != 0U ||
+                            asq->abort_wait_cycles != 0U ||
+                            !ft_board_asq_is_running(pb)) {
+                            must_split = true;
+                        }
+                    }
+                    if (FT_UNLIKELY(asq->read_pipe_count != 0U ||
+                                    asq->ad_pipe[0].valid || asq->ad_pipe[1].valid)) {
+                        must_split = true;
+                    }
+                }
+
+                if (is_ld_rip) {
+                    asq->ca          = ca;
+                    asq->intr_level  = intr_lvl;
+                    asq->cycle_count = cyc[b];
+                    uint32_t popped  = ft_asq_read_fifo_pop(card, pb, (uint8_t)intr_lvl);
+                    ft_asq_reg_write(asq, ld_rd, popped);
+                }
+
+                uint32_t new_fetch = new_fetch_base;
+                bool     b_next    = false;
+                if (FT_UNLIKELY(is_intra)) {
+                    asq->intr_level  = intr_lvl;
+                    asq->tim         = new_tim;
+                    asq->cycle_count = cyc[b];
+                    ft_asq_exec_psu(card, pb, uop, exec_idx, exec_addr, fetch_addr, b_bit, &ipu,
+                                    pre_soft_matte, pre_pix_prod, pre_pix_fudged,
+                                    &new_fetch, &b_next);
+                    must_split = true;
+                } else {
+                    ft_asq_exec_psu(card, pb, uop, exec_idx, exec_addr, fetch_addr, b_bit, &ipu,
+                                    pre_soft_matte, pre_pix_prod, pre_pix_fudged,
+                                    &new_fetch, &b_next);
+                }
+
+                if (b_next) {
+                    asq->ssr |= XL8136_SSR_B;
+                } else {
+                    asq->ssr &= ~XL8136_SSR_B;
+                }
+
+                res_ca[b]      = next_exec_base & 0x7FFFU;
+                res_lvl[b]     = (next_exec_base >> 31) & 1U;
+                res_next_ca[b] = new_fetch;
+                res_b[b]       = b_next;
+
+                if (FT_UNLIKELY((asq->mul_state | asq->div_state) != 0U ||
+                                (asq->ssr & (XL8136_SSR_BRKENC | XL8136_SSR_MEN)) != 0U ||
+                                asq->rfi0_guard != 0U)) {
+                    must_split = true;
+                }
+            }
+        }
+
+        tim = new_tim;
+        if (sync_cd != UINT32_C(0x80000000)) {
+            sync_cd--;
+            sync_cnt += 2U;
+        }
+        for (uint32_t b = 0U; b < 4U; b++) {
+            cyc[b]++;
+        }
+        k++;
+
+        /* Check if any board diverged in PC / delay-slot state or parked */
+        bool diverged = must_split || (card->p3.active_traffic > 0U);
+        for (uint32_t b = 1U; b < 4U && !diverged; b++) {
+            if (res_ca[b] != res_ca[0] || res_lvl[b] != res_lvl[0] ||
+                res_next_ca[b] != res_next_ca[0] || res_b[b] != res_b[0]) {
+                diverged = true;
+            }
+        }
+
+        if (FT_UNLIKELY(!neut && (res_b[0] || res_b[1] || res_b[2] || res_b[3]) &&
+                        res_lvl[0] == 0U && !diverged)) {
+            for (uint32_t b = 0U; b < 4U; b++) {
+                PhotonBoard *pb  = pbs[b];
+                PhotonAsq   *asq = &pb->asq;
+                if (res_b[b] && asq->ext_pending == 0U &&
+                    asq->read_pipe_count == 0U &&
+                    !asq->ad_pipe[0].valid && !asq->ad_pipe[1].valid &&
+                    (asq->mul_state | asq->div_state) == 0U &&
+                    (pb->main_control & (FT_MC_INTERRUPT | FT_MC_SINGLE_STEP)) == 0U &&
+                    ft_board_fpu_is_idle(pb)) {
+                    asq->ca         = res_ca[b];
+                    asq->intr_level = res_lvl[b];
+                    asq->next_ca    = res_next_ca[b];
+                    ft_asq_check_idle_park(pb, uop, exec_idx, res_next_ca[b]);
+                    if (asq->idle_parked) {
+                        diverged = true;
+                    }
+                }
+            }
+        }
+
+        if (diverged) {
+            for (uint32_t b = 0U; b < 4U; b++) {
+                PhotonAsq *asq      = &pbs[b]->asq;
+                asq->ca             = res_ca[b];
+                asq->intr_level     = res_lvl[b];
+                asq->next_ca        = res_next_ca[b];
+                if (uop->kind != (uint8_t)FT_UOP_INTRA) {
+                    asq->tim = tim;
+                }
+                asq->cycle_count    = cyc[b];
+                asq->sync_countdown = sync_cd;
+                asq->sync_counter   = sync_cnt;
+                asq->neut_next      = (asq->ssr & XL8136_SSR_B) != 0U;
+                asq->delay_slot     = asq->neut_next;
+                if (!asq->idle_parked && !asq->p3_stalled) {
+                    asq->run_state = ft_board_asq_is_running(pbs[b]) ? FT_RUN_RUNNING : FT_RUN_HALTED;
+                }
+            }
+            card->total_asq_cycles   += (uint64_t)k * 4U;
+            card->lockstep_4b_cycles += (uint64_t)k;
+            return k;
+        }
+
+        ca       = res_ca[0];
+        intr_lvl = res_lvl[0];
+        next_ca  = res_next_ca[0];
+    }
+
+    if (k > 0U) {
+        for (uint32_t b = 0U; b < 4U; b++) {
+            PhotonAsq *asq      = &pbs[b]->asq;
+            asq->ca             = ca;
+            asq->intr_level     = intr_lvl;
+            asq->next_ca        = next_ca;
+            asq->tim            = tim;
+            asq->cycle_count    = cyc[b];
+            asq->sync_countdown = sync_cd;
+            asq->sync_counter   = sync_cnt;
+            asq->neut_next      = (asq->ssr & XL8136_SSR_B) != 0U;
+            asq->delay_slot     = asq->neut_next;
+            if (!asq->idle_parked && !asq->p3_stalled) {
+                asq->run_state = ft_board_asq_is_running(pbs[b]) ? FT_RUN_RUNNING : FT_RUN_HALTED;
+            }
+        }
+        card->total_asq_cycles   += (uint64_t)k * 4U;
+        card->lockstep_4b_cycles += (uint64_t)k;
+    }
+    return k;
+}
+
+static uint32_t ft_asq_idle_fast_forward(FrameThrowerCard *card, PhotonBoard *pb,
+                                         uint32_t budget);
+
+/* Opportunistic 4-board lockstep driver composing x86-64 JIT + shared-control C lockstep */
+static uint32_t ft_asq_step_lockstep_4b(FrameThrowerCard *card, uint32_t max_steps) {
+    uint32_t done = 0U;
+    while (done < max_steps && card->p3.active_traffic == 0U &&
+           card->p3.rx_nonempty_mask == 0U && ft_asq_can_lockstep_4b(card)) {
+        uint32_t rem = max_steps - done;
+
+        /* 1. Try JIT lockstep when JIT is enabled and all 4 boards are in canonical state */
+        if (!card->jit_disabled) {
+            uint32_t lock_cap = (rem < 512U) ? rem : 512U;
+            uint32_t k0 = ft_asq_jit_run_board(card, &card->boards[0], lock_cap, true);
+            if (k0 > 0U) {
+                /* Advance boards 1..3 by the exact same k0 cycles sharing compiled RX code */
+                for (uint32_t b = 1U; b < 4U; b++) {
+                    PhotonBoard *pb = &card->boards[b];
+                    uint32_t     kb = ft_asq_jit_run_board(card, pb, k0, true);
+                    while (kb < k0) {
+                        if (pb->asq.idle_parked && pb->asq.ext_pending == 0U &&
+                            (pb->main_control & (FT_MC_INTERRUPT | FT_MC_SINGLE_STEP)) == 0U &&
+                            ft_board_fpu_is_idle(pb)) {
+                            kb += ft_asq_idle_fast_forward(card, pb, k0 - kb);
+                            if (pb->asq.idle_parked) {
+                                break;
+                            }
+                        }
+                        if (kb >= k0 || !ft_board_asq_is_running(pb)) {
+                            break;
+                        }
+                        uint32_t ran = ft_asq_step_burst_fast(card, pb, k0 - kb, false, 4U);
+                        if (ran == 0U) {
+                            break;
+                        }
+                        kb += ran;
+                        if (card->p3.active_traffic > 0U || pb->asq.p3_stalled) {
+                            break;
+                        }
+                    }
+                }
+                card->lockstep_4b_cycles += (uint64_t)k0;
+                done += k0;
+                continue;
+            }
+        }
+
+        /* 2. Shared-control C lockstep for non-JIT cycles (or portable builds) */
+        uint32_t c_cap = (rem < FT_SCHED_BURST_CYCLES) ? rem : FT_SCHED_BURST_CYCLES;
+        uint32_t kc    = ft_asq_step_lockstep_4b_c(card, c_cap,
+                                                   !card->jit_disabled && card->asq_jit != NULL);
+        if (kc == 0U) {
+            break;
+        }
+        done += kc;
+    }
+    return done;
+}
 
 /* Compute max event-free cycles an idle-parked board can jump in O(1). */
 static inline uint32_t ft_asq_idle_safe_skip(const PhotonAsq *asq, uint32_t limit) {
@@ -3473,6 +4624,7 @@ uint32_t ft_asq_step_cycles(FrameThrowerCard *card, uint32_t max_cycles) {
         PhotonBoard *pb = &card->boards[b];
         if (ft_board_asq_is_running(pb)) {
             any_running = true;
+            ft_board_ensure_vram_planar(pb);
             ft_asq_decode_dirty_uops(pb);
         } else {
             pb->asq.run_state = FT_RUN_HALTED;
@@ -3490,6 +4642,11 @@ uint32_t ft_asq_step_cycles(FrameThrowerCard *card, uint32_t max_cycles) {
         return 0U;
     }
 
+    ft_asq_sync_ucode_identity(card);
+    if (!card->jit_disabled) {
+        (void)ft_asq_jit_sync_ucode(card);
+    }
+
     uint32_t executed = 0U;
     while (executed < max_cycles) {
         uint32_t rem = max_cycles - executed;
@@ -3497,11 +4654,11 @@ uint32_t ft_asq_step_cycles(FrameThrowerCard *card, uint32_t max_cycles) {
         /* Only enter 1-cycle P3 lockstep when actual P3 traffic/stalls/RX bytes exist! */
         bool p3_lock = false;
         if (n_b > 1U) {
-            if (card->p3.active_traffic > 0U) {
+            if (card->p3.active_traffic > 0U || card->p3.rx_nonempty_mask != 0U) {
                 p3_lock = true;
             } else {
                 for (uint32_t b = 0U; b < n_b; b++) {
-                    if (card->boards[b].asq.p3_stalled || card->p3.rx[b].count > 0U) {
+                    if (card->boards[b].asq.p3_stalled) {
                         p3_lock = true;
                         break;
                     }
@@ -3559,9 +4716,40 @@ uint32_t ft_asq_step_cycles(FrameThrowerCard *card, uint32_t max_cycles) {
                 executed += min_skip;
                 continue;
             }
+
+            /* Opportunistic 4-board lockstep when all 4 boards are PC-synchronized */
+            if (n_b == 4U && ft_asq_can_lockstep_4b(card)) {
+                uint32_t lock_done = ft_asq_step_lockstep_4b(card, rem);
+                if (lock_done > 0U) {
+                    card->p3.deadlock_cycles = 0U;
+                    executed += lock_done;
+                    continue;
+                }
+            }
+        } else if (n_b == 4U && !card->jit_disabled && !card->cfg.strict_hazards) {
+            /* Fast JIT-accelerated 1-cycle P3 lockstep across all 4 boards */
+            uint32_t p3_done = ft_asq_jit_run_p3_lockstep(card, rem);
+            if (p3_done > 0U) {
+                card->p3.deadlock_cycles = 0U;
+                executed += p3_done;
+                continue;
+            }
         }
 
-        uint32_t burst = p3_lock ? 1U : ((rem < FT_SCHED_BURST_CYCLES) ? rem : FT_SCHED_BURST_CYCLES);
+        uint32_t burst;
+        if (p3_lock) {
+            burst = 1U;
+        } else if (n_b == 1U && card->boards[0].fpu == NULL) {
+            burst = rem;
+        } else if (n_b == 4U && !card->lockstep_disabled && card->all_ucode_identical &&
+                   (card->boards[0].asq.ad_pipe[0].valid || card->boards[0].asq.read_pipe_count != 0U) &&
+                   card->boards[0].asq.ca == card->boards[1].asq.ca &&
+                   card->boards[0].asq.ca == card->boards[2].asq.ca &&
+                   card->boards[0].asq.ca == card->boards[3].asq.ca) {
+            burst = 1U;
+        } else {
+            burst = (rem < FT_SCHED_BURST_CYCLES) ? rem : FT_SCHED_BURST_CYCLES;
+        }
 
         uint32_t active_boards  = 0U;
         uint32_t stalled_boards = 0U;
@@ -3582,21 +4770,61 @@ uint32_t ft_asq_step_cycles(FrameThrowerCard *card, uint32_t max_cycles) {
             }
 
             while (k < burst) {
-                if (!ft_asq_step_one_cycle(card, pb)) {
-                    break;
+                if (!pb->debug_trace_enabled && !card->cfg.strict_hazards &&
+                    (pb->asq.ssr & XL8136_SSR_BRKENC) == 0U &&
+                    pb->asq.abort_wait_cycles == 0U &&
+                    (pb->main_control & FT_MC_SINGLE_STEP) == 0U &&
+                    pb->uop_cache != NULL) {
+                    if (!card->jit_disabled && !p3_lock) {
+                        uint32_t jran = ft_asq_jit_run_board(card, pb, burst - k, n_b > 1U);
+                        if (jran > 0U) {
+                            k += jran;
+                            if (!p3_lock && n_b > 1U && b == 0U &&
+                                (card->p3.active_traffic > 0U || pb->asq.p3_stalled)) {
+                                if (k < burst) {
+                                    burst = k;
+                                }
+                                break;
+                            }
+                            if (pb->asq.idle_parked) {
+                                if (k < burst && pb->asq.ext_pending == 0U &&
+                                    (pb->main_control & (FT_MC_INTERRUPT | FT_MC_SINGLE_STEP)) == 0U &&
+                                    ft_board_fpu_is_idle(pb)) {
+                                    k += ft_asq_idle_fast_forward(card, pb, burst - k);
+                                }
+                                if (pb->asq.idle_parked) {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    uint32_t ran = ft_asq_step_burst_fast(card, pb,
+                                                          (!card->jit_disabled && card->asq_jit != NULL && !p3_lock)
+                                                              ? 1U
+                                                              : (burst - k),
+                                                          p3_lock, n_b);
+                    if (ran == 0U) {
+                        break;
+                    }
+                    k += ran;
+                } else {
+                    if (!ft_asq_step_one_cycle(card, pb)) {
+                        break;
+                    }
+                    k++;
+                    if ((pb->main_control & FT_MC_SINGLE_STEP) != 0U &&
+                        (pb->asq.no_preempt_run == 0U)) {
+                        pb->main_control &= ~FT_MC_RUN;
+                        pb->asq.run_state = FT_RUN_SINGLE_STEP;
+                        break;
+                    }
                 }
-                k++;
-                if ((pb->main_control & FT_MC_SINGLE_STEP) != 0U &&
-                    (pb->asq.no_preempt_run == 0U)) {
-                    pb->main_control &= ~FT_MC_RUN;
-                    pb->asq.run_state = FT_RUN_SINGLE_STEP;
-                    break;
-                }
-                /* If P3 activity starts mid-burst on a multi-board system, break immediately
-                 * so sibling boards catch up and lockstep engages on the next cycle. */
-                if (!p3_lock && n_b > 1U &&
+                /* If P3 activity starts mid-burst on board 0, shrink burst so sibling boards
+                 * run the exact same cycle count and 1-cycle P3 lockstep engages immediately. */
+                if (!p3_lock && n_b > 1U && b == 0U &&
                     (card->p3.active_traffic > 0U || pb->asq.p3_stalled)) {
-                    if (b == 0U && k < burst) {
+                    if (k < burst) {
                         burst = k;
                     }
                     break;
@@ -3666,6 +4894,7 @@ uint32_t ft_asq_debug_step(FrameThrowerCard *card, int32_t slot_or_neg1_all,
     }
 
     for (uint32_t b = start_slot; b < end_slot; b++) {
+        ft_board_ensure_vram_planar(&card->boards[b]);
         ft_asq_decode_dirty_uops(&card->boards[b]);
         ft_asq_wake_idle(&card->boards[b]);
     }
@@ -3737,6 +4966,7 @@ void ft_asq_fill_board_status(const FrameThrowerCard *card, uint32_t slot,
     out->ext2_irq_count = asq->ext2_irq_count;
     out->ext4_irq_count = asq->ext4_irq_count;
     out->hazard_count   = asq->hazard_count;
+    ft_board_ensure_ucode_hashes(pb);
     out->main_hash      = pb->main_hash;
     out->sync_hash      = pb->sync_hash;
     out->latched_mode   = card->latched_mode;

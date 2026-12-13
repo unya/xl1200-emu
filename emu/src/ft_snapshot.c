@@ -20,6 +20,7 @@
 
 #define FT_CKPT_CTRL_MAGIC           UINT32_C(0x4B435446) /* "FTCK" */
 #define FT_CKPT_CTRL_VERSION         UINT32_C(1)
+#define FT_CKPT_FLAG_PLANAR_SHIFT    8U /* Bits <11:8>: per-board vram_is_planar for COW rewind */
 
 /* VFT0 v2 fixed-section sizing (preserved bit-for-bit for read-only v2 upgrade) */
 #define FT_V2_HEADER_U32_COUNT       6U   /* magic, ver, flags, base, w, h */
@@ -149,17 +150,27 @@ static void ft_emit_word_chunks(uint8_t **p, const uint32_t *buf, uint32_t num_c
     }
 }
 
-static void ft_emit_byte_chunks(uint8_t **p, const uint8_t *buf, uint32_t num_chunks,
+static void ft_emit_vram_chunks(uint8_t **p, const PhotonBoard *pb,
                                 uint32_t expected_nonzero) {
     ft_emit_u32(p, expected_nonzero);
-    if (buf == NULL || expected_nonzero == 0U) {
+    if (pb == NULL || pb->vram == NULL || expected_nonzero == 0U) {
         return;
     }
-    for (uint32_t c = 0U; c < num_chunks; c++) {
-        const uint8_t *chunk = buf + (size_t)c * FT_SNAP_CHUNK_BYTES;
+    for (uint32_t c = 0U; c < FT_SNAP_VRAM_CHUNKS_PER_BD; c++) {
+        const uint8_t *chunk = pb->vram + (size_t)c * FT_SNAP_CHUNK_BYTES;
         if (ft_mem_is_nonzero_u8(chunk, FT_SNAP_CHUNK_BYTES)) {
             ft_emit_u32(p, c);
-            ft_emit_bytes(p, chunk, FT_SNAP_CHUNK_BYTES);
+            if (!pb->vram_is_planar) {
+                ft_emit_bytes(p, chunk, FT_SNAP_CHUNK_BYTES);
+            } else {
+                /* Convert planar 32B display words -> VFT0 v3 chunky wire format without mutating VRAM */
+                for (uint32_t off = 0U; off < FT_SNAP_CHUNK_BYTES; off += 32U) {
+                    ft_dp_planar_to_chunky_word(
+                        (const uint32_t *)(const void *)(chunk + off),
+                        *p + off, pb->has_avx2);
+                }
+                *p += FT_SNAP_CHUNK_BYTES;
+            }
         }
     }
 }
@@ -259,8 +270,10 @@ static void ft_tlv_mod0_write(const FrameThrowerCard *card, uint8_t **p) {
     ft_emit_u64(p, card->frame_counter);
     ft_emit_bytes(p, card->matched_profile, sizeof(card->matched_profile));
     for (uint32_t b = 0U; b < card->num_photons; b++) {
-        ft_emit_u64(p, card->boards[b].main_hash);
-        ft_emit_u64(p, card->boards[b].sync_hash);
+        const PhotonBoard *pb = &card->boards[b];
+        ft_board_ensure_ucode_hashes(pb);
+        ft_emit_u64(p, pb->main_hash);
+        ft_emit_u64(p, pb->sync_hash);
     }
 }
 
@@ -331,9 +344,9 @@ static void ft_tlv_dpb0_write(const FrameThrowerCard *card, uint8_t **p) {
         ft_emit_u32(p, dp->mask_shift);
         for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
             for (uint32_t k = 0U; k < FT_DP_FIFO_DEPTH; k++) {
-                ft_emit_u32(p, dp->src_fifo[d][k]);
-                ft_emit_u32(p, dp->mask_fifo[d][k]);
-                ft_emit_u32(p, dp->dst_fifo[d][k]);
+                ft_emit_u32(p, dp->src_fifo[k][d]);
+                ft_emit_u32(p, dp->mask_fifo[k][d]);
+                ft_emit_u32(p, dp->dst_fifo[k][d]);
             }
         }
         for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
@@ -398,9 +411,9 @@ static void ft_tlv_dpb0_read(FrameThrowerCard *card, const uint8_t *src) {
         dp->mask_shift = ft_take_u32(&p);
         for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
             for (uint32_t k = 0U; k < FT_DP_FIFO_DEPTH; k++) {
-                dp->src_fifo[d][k]  = ft_take_u32(&p);
-                dp->mask_fifo[d][k] = ft_take_u32(&p);
-                dp->dst_fifo[d][k]  = ft_take_u32(&p);
+                dp->src_fifo[k][d]  = ft_take_u32(&p);
+                dp->mask_fifo[k][d] = ft_take_u32(&p);
+                dp->dst_fifo[k][d]  = ft_take_u32(&p);
             }
         }
         for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
@@ -448,6 +461,7 @@ static void ft_tlv_dpb0_read(FrameThrowerCard *card, const uint8_t *src) {
         dp->open_row_mode = row_meta[0];
         dp->open_row_proc = row_meta[1];
         dp->row_open      = (row_meta[2] != 0U);
+        ft_dp_invalidate_all_ctx(&card->boards[b]);
     }
 }
 
@@ -1377,9 +1391,9 @@ size_t vme_framethrower_serialize(const MerlinBoard *board, uint8_t *dst, size_t
     /* Card counters + per-board registers & RAMDACs */
     ft_emit_v3_card_and_boards(card, &p);
 
-    /* Per-board planar sparse bulk sections (VRAM, SPAD, Bank 0, Bank 1) */
+    /* Per-board sparse bulk sections (VRAM in chunky VFT0 v3 wire format, SPAD, Bank 0, Bank 1) */
     for (uint32_t b = 0U; b < n_b; b++) {
-        ft_emit_byte_chunks(&p, card->boards[b].vram,        FT_SNAP_VRAM_CHUNKS_PER_BD, vram_n[b]);
+        ft_emit_vram_chunks(&p, &card->boards[b], vram_n[b]);
         ft_emit_word_chunks(&p, card->boards[b].scratchpad,  FT_SNAP_SPAD_CHUNKS,        spad_n[b]);
         ft_emit_word_chunks(&p, card->boards[b].ucode_bank0, FT_SNAP_UCODE_CHUNKS,       u0_n[b]);
         ft_emit_word_chunks(&p, card->boards[b].ucode_bank1, FT_SNAP_UCODE_CHUNKS,       u1_n[b]);
@@ -1569,6 +1583,10 @@ IvoryStatus vme_framethrower_deserialize(MerlinBoard *board,
     card->ccu_primary        = ((flags & 1U) != 0U);
     card->vsync_wait_pending = ((flags & 2U) != 0U);
     card->prev_vertical      = ((flags & 8U) != 0U);
+    for (uint32_t b = 0U; b < card->num_photons; b++) {
+        card->boards[b].vram_is_planar =
+            ((flags & (UINT32_C(1) << (FT_CKPT_FLAG_PLANAR_SHIFT + b))) != 0U);
+    }
     card->width              = width;
     card->height             = height;
     card->cfg.width          = width;
@@ -1642,9 +1660,10 @@ IvoryStatus vme_framethrower_deserialize(MerlinBoard *board,
             ft_take_word_chunks(&p, card->boards[b].ucode_bank1, FT_UCODE_WORDS, UINT32_C(0x00FFFFFF));
         }
 
-        /* De-interleave v2 VRAM into per-board contiguous 8 MiB planar VRAM */
+        /* De-interleave v2 VRAM into per-board contiguous 8 MiB chunky VRAM */
         for (uint32_t b = 0U; b < n_b; b++) {
             memset(card->boards[b].vram, 0, FT_BOARD_VRAM_BYTES);
+            card->boards[b].vram_is_planar = false;
         }
         uint32_t vram_n = ft_take_u32(&p);
         for (uint32_t i = 0U; i < vram_n; i++) {
@@ -1685,6 +1704,7 @@ IvoryStatus vme_framethrower_deserialize(MerlinBoard *board,
 
     for (uint32_t b = 0U; b < n_b; b++) {
         ft_take_byte_chunks(&p, card->boards[b].vram,        FT_BOARD_VRAM_BYTES);
+        card->boards[b].vram_is_planar = false;
         ft_take_word_chunks(&p, card->boards[b].scratchpad,  FT_SPAD_WORDS,  UINT32_C(0xFFFFFFFF));
         ft_take_word_chunks(&p, card->boards[b].ucode_bank0, FT_UCODE_WORDS, UINT32_C(0xFFFFFFFF));
         ft_take_word_chunks(&p, card->boards[b].ucode_bank1, FT_UCODE_WORDS, UINT32_C(0x00FFFFFF));
@@ -1734,6 +1754,11 @@ size_t vme_framethrower_ckpt_save_ctrl(const MerlinBoard *board,
                      (card->vsync_wait_pending ? 2U : 0U) |
                      (card->prev_vertical ? 8U : 0U) |
                      ((card->num_photons == 1U) ? FT_SNAP_FLAG_SINGLE_BOARD : 0U);
+    for (uint32_t b = 0U; b < card->num_photons; b++) {
+        if (card->boards[b].vram_is_planar) {
+            flags |= (UINT32_C(1) << (FT_CKPT_FLAG_PLANAR_SHIFT + b));
+        }
+    }
 
     ft_emit_u32(&p, FT_CKPT_CTRL_MAGIC);
     ft_emit_u32(&p, FT_CKPT_CTRL_VERSION);
@@ -1834,6 +1859,10 @@ IvoryStatus vme_framethrower_ckpt_restore_ctrl(MerlinBoard *board,
     card->cfg.ccu_primary    = card->ccu_primary;
     card->vsync_wait_pending = ((flags & 2U) != 0U);
     card->prev_vertical      = ((flags & 8U) != 0U);
+    for (uint32_t b = 0U; b < card->num_photons; b++) {
+        card->boards[b].vram_is_planar =
+            ((flags & (UINT32_C(1) << (FT_CKPT_FLAG_PLANAR_SHIFT + b))) != 0U);
+    }
 
     ft_take_v3_card_and_boards(card, &p);
     return ft_tlv_section_read(card, &p);
@@ -1994,10 +2023,13 @@ void vme_framethrower_ckpt_post_restore(MerlinBoard *board) {
     if (card == NULL) {
         return;
     }
+    card->has_avx2   = ft_dp_detect_avx2();
     card->lle_active = (card->latched_mode == FT_EXEC_LLE);
     for (uint32_t b = 0U; b < card->num_photons; b++) {
         PhotonBoard *pb = &card->boards[b];
-        if (pb->ucode_hash_dirty) {
+        pb->has_avx2 = card->has_avx2;
+        ft_dp_invalidate_all_ctx(pb);
+        if (pb->ucode_hash_dirty && card->cfg.mode == FT_MODE_AUTO) {
             pb->main_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_MAIN_START, FT_UCODE_MAIN_END);
             pb->sync_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_SYNC_START, FT_UCODE_SYNC_END);
             pb->ucode_hash_dirty = false;
@@ -2009,6 +2041,7 @@ void vme_framethrower_ckpt_post_restore(MerlinBoard *board) {
         }
     }
     (void)ft_p3_update_handshakes(card);
+    ft_p3_recompute_masks(card);
     card->dirty_seq++;
     ft_notify_irq_change(card);
 }

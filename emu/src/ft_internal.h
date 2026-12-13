@@ -10,6 +10,8 @@
  *   - vme_framethrower.c (VMEbus decode, local regs, RAMDAC, BIT scanout, scheduler)
  *   - ft_hle.c           (41-opcode *MAIN-QUEUE* HLE + Option 1B fault contract)
  *   - ft_asq_lle.c       (XL-8136 PSU, XL-8137 IPU, PHOTON ASQ ASIC, 8x DP, P3, disasm)
+ *   - ft_asq_jit_x64.c   (Strict-W^X x86-64 ASQ superblock/trace JIT + portable fallback)
+ *   - ft_dp_simd.c       (Isolated x86-64-v3 AVX2 DP ALU/funnel/transpose leaf + C11 fallback)
  *   - ft_fpu_34082.c     (Phase 2 optional TI TMS34082 FPU behind PhotonFpu*)
  *   - ft_snapshot.c      (VFT0 v3 TLV codec, read-only v2 upgrader, validator, COW bridge)
  */
@@ -176,6 +178,22 @@ _Static_assert(sizeof(FtMicroOp) <= 16U, "FtMicroOp must be <= 16 bytes");
  * 3. Per-Board 8x L1A3686 Drawing Processor State (32-Reg MODE-0 Map)        *
  * ========================================================================== */
 
+/* Derived non-serialized per-process DP context descriptor (precomputed once per reg write) */
+typedef struct FtDpCachedCtx {
+    _Alignas(32) uint32_t folded_plane_pix_mask[FT_DP_PER_BOARD];
+    _Alignas(32) uint32_t fill_a_planes[FT_DP_PER_BOARD];
+    _Alignas(32) uint32_t fill_b_planes[FT_DP_PER_BOARD];
+    uint8_t               alu8;
+    uint8_t               plane_ena;
+    uint8_t               src_sel;
+    bool                  folded;
+    bool                  bus_fill_b;
+    bool                  mask_sel;
+    bool                  dst_sel;
+    bool                  alu_indep_of_d;
+    bool                  valid;
+} FtDpCachedCtx;
+
 typedef struct PhotonDpState {
     /* 4 DP process contexts: 0..1 = VMEbus (no RMW), 2..3 = ASQ & Framegrabber */
     uint32_t plane_mask[4];
@@ -193,15 +211,15 @@ typedef struct PhotonDpState {
     uint32_t src_shift;                      /* <5:0> rot-left, <6> IGNORE-FIRST-SOURCE-PUSH */
     uint32_t mask_shift;                     /* <5:0> rot-left, <6> IGNORE-FIRST-MASK-PUSH */
 
-    /* 3x 32-bit x 8-word RAM/FIFOs per DP (Src, Mask, Dst) */
-    uint32_t src_fifo[FT_DP_PER_BOARD][FT_DP_FIFO_DEPTH];
-    uint32_t mask_fifo[FT_DP_PER_BOARD][FT_DP_FIFO_DEPTH];
-    uint32_t dst_fifo[FT_DP_PER_BOARD][FT_DP_FIFO_DEPTH];
+    /* 3x 8-word x 8-plane RAM/FIFOs (transposed [slot][plane] for 32-byte SIMD vector ops) */
+    _Alignas(32) uint32_t src_fifo[FT_DP_FIFO_DEPTH][FT_DP_PER_BOARD];
+    _Alignas(32) uint32_t mask_fifo[FT_DP_FIFO_DEPTH][FT_DP_PER_BOARD];
+    _Alignas(32) uint32_t dst_fifo[FT_DP_FIFO_DEPTH][FT_DP_PER_BOARD];
 
     /* 64->32 funnel barrel shifter saved-word regs & prev memory-read regs */
-    uint32_t src_saved[FT_DP_PER_BOARD];
-    uint32_t mask_saved[FT_DP_PER_BOARD];
-    uint32_t prev_read[FT_DP_PER_BOARD];
+    _Alignas(32) uint32_t src_saved[FT_DP_PER_BOARD];
+    _Alignas(32) uint32_t mask_saved[FT_DP_PER_BOARD];
+    _Alignas(32) uint32_t prev_read[FT_DP_PER_BOARD];
 
     /* FIFO pointers & ignore-first-push latches */
     uint8_t  src_wr_ptr;
@@ -250,6 +268,9 @@ typedef struct PhotonDpState {
     uint8_t  open_row_mode;
     uint8_t  open_row_proc;
     bool     row_open;
+
+    /* Derived non-serialized per-process DP context cache (invalidated on reg/component writes) */
+    FtDpCachedCtx cached_ctx[4];
 } PhotonDpState;
 
 /* ========================================================================== *
@@ -465,11 +486,14 @@ typedef struct PhotonBoard {
     /* Per-board 8x L1A3686 Drawing Processors */
     PhotonDpState dp;
 
-    /* Per-board Contiguous Bulk Memories (Heap-Allocated) */
-    uint8_t      *vram;              /* 8 MiB contiguous planar VRAM */
+    /* Per-board Contiguous Bulk Memories (Heap-Allocated; vram is 32-byte aligned) */
+    uint8_t      *vram_raw;          /* Unaligned base pointer for ISO C11 32B over-allocation */
+    uint8_t      *vram;              /* 8 MiB contiguous VRAM (32-byte aligned; chunky or planar) */
     uint32_t     *scratchpad;        /* 32 KW (128 KiB) */
     uint32_t     *ucode_bank0;       /* 32 KW (128 KiB, <31:0>) */
     uint32_t     *ucode_bank1;       /* 32 KW (128 KiB, <23:0>) */
+    bool          vram_is_planar;    /* True when word w holds uint32_t planes[8] contiguously */
+    bool          has_avx2;          /* Mirrored runtime AVX2 capability from FrameThrowerCard */
 
     /* Derived Non-Serialized Caches (rebuilt by ft_rebuild_derived_state()) */
     FtMicroOp    *uop_cache;         /* Lazy-allocated 32K entries (512 KiB/board) */
@@ -477,6 +501,7 @@ typedef struct PhotonBoard {
     uint64_t      bulk_dirty[FT_BULK_DIRTY_WORDS];
     bool          uop_any_dirty;     /* Fast-skip flag for ft_asq_decode_dirty_uops() */
     bool          ucode_hash_dirty;  /* Fast-skip flag for microcode FNV-1a re-hashing */
+    uint32_t      ucode_gen;         /* Monotonic generation bumped on every ucode write */
 
     /* Per-board ASQ Core, Optional Phase 2 FPU & Optional 8K Debug Trace FIFO */
     PhotonAsq     asq;
@@ -506,9 +531,14 @@ typedef struct FtP3Fabric {
     FtP3SlotFifo rx[FT_NUM_PHOTONS];
     uint8_t      bus_data;           /* Last 8-bit value driven on P3 data bus */
     uint8_t      handshake_wired;    /* 4-bit open-collector wired-OR lines <3:0> */
+    uint8_t      rx_nonempty_mask;   /* Bit b set iff rx[b].count > 0 */
+    uint8_t      rx_full_mask;       /* Bit b set iff rx[b].count >= FT_P3_RX_FIFO_CAP */
+    uint8_t      tx_ready_mask;      /* Bit b set iff board b can TX without stalling */
     uint32_t     active_traffic;     /* Non-zero while 1-cycle P3 lockstep is needed */
     uint32_t     deadlock_cycles;    /* Consecutive cycles all enabled boards stalled on P3 */
 } FtP3Fabric;
+
+typedef struct FtAsqJit FtAsqJit;
 
 typedef struct FrameThrowerCard {
     /* Leading hot-reload guard header (checked before unloading old libivory_core) */
@@ -518,6 +548,7 @@ typedef struct FrameThrowerCard {
     uintptr_t               core_cookie;
 
     /* Host / VME backrefs & topology */
+    void                   *self_raw;        /* Unaligned base pointer for ISO C11 32B card align */
     MerlinBoard            *board;
     VmeBus                 *vme_bus;
     uint32_t                base_addr;
@@ -525,6 +556,7 @@ typedef struct FrameThrowerCard {
     uint32_t                height;
     uint32_t                num_photons;     /* 1 (:SINGLE-BOARD) or 4 (:FOUR-BOARD) */
     bool                    ccu_primary;
+    bool                    has_avx2;        /* Cached runtime AVX2/x86-64-v3 capability */
     FrameThrowerConfig      cfg;
 
     /* Active mode latch & switchover history */
@@ -561,6 +593,14 @@ typedef struct FrameThrowerCard {
     bool                    vram_dirty;
     bool                    vsync_wait_pending;
     bool                    prev_vertical;
+
+    /* Strict-W^X x86-64 ASQ Superblock/Trace JIT (non-serialized, lazy-allocated) */
+    FtAsqJit               *asq_jit;
+    uint64_t                lockstep_4b_cycles;
+    uint32_t                ucode_sync_gen[FT_NUM_PHOTONS];
+    bool                    all_ucode_identical;
+    bool                    jit_disabled;
+    bool                    lockstep_disabled;
 
     /* Up to 4 independent Photon Rev 2 boards (slots 0..num_photons-1) */
     PhotonBoard             boards[FT_NUM_PHOTONS];
@@ -707,6 +747,7 @@ static inline void ft_ucode_write_word(PhotonBoard *pb, uint32_t bank,
     pb->uop_dirty[w >> 6] |= (UINT64_C(1) << (w & 63U));
     pb->uop_any_dirty = true;
     pb->ucode_hash_dirty = true;
+    pb->ucode_gen++;
     if (pb->uop_cache != NULL) {
         pb->uop_cache[w].valid = 0U;
     }
@@ -825,6 +866,25 @@ static inline uint64_t ft_fnv1a_ucode_region(const PhotonBoard *pb,
     return h;
 }
 
+static inline void ft_board_ensure_ucode_hashes(const PhotonBoard *cpb) {
+    if (cpb != NULL && FT_UNLIKELY(cpb->ucode_hash_dirty)) {
+        PhotonBoard *pb      = (PhotonBoard *)(uintptr_t)cpb;
+        pb->main_hash        = ft_fnv1a_ucode_region(cpb, FT_UCODE_MAIN_START, FT_UCODE_MAIN_END);
+        pb->sync_hash        = ft_fnv1a_ucode_region(cpb, FT_UCODE_SYNC_START, FT_UCODE_SYNC_END);
+        pb->ucode_hash_dirty = false;
+    }
+}
+
+static inline void ft_dp_invalidate_all_ctx(PhotonBoard *pb) {
+    if (pb == NULL) {
+        return;
+    }
+    pb->dp.cached_ctx[0].valid = false;
+    pb->dp.cached_ctx[1].valid = false;
+    pb->dp.cached_ctx[2].valid = false;
+    pb->dp.cached_ctx[3].valid = false;
+}
+
 /* ========================================================================== *
  * 8. Cross-TU Core Prototypes                                                *
  * ========================================================================== */
@@ -835,6 +895,8 @@ void     ft_init_board_ramdac(PhotonBoard *pb, bool ccu_primary);
 void     ft_reset_board_state(FrameThrowerCard *card, uint32_t slot);
 bool     ft_alloc_card_storage(FrameThrowerCard *card, uint32_t num_photons);
 void     ft_free_card_storage(FrameThrowerCard *card);
+void     ft_board_ensure_vram_planar(PhotonBoard *pb);
+void     ft_board_ensure_vram_chunky(PhotonBoard *pb);
 void     ft_rebuild_derived_state(FrameThrowerCard *card, bool relatch_mode);
 void     ft_record_hazard(FrameThrowerCard *card, uint32_t slot, uint32_t pc,
                           FrameThrowerHazardKind kind, uint32_t detail);
@@ -846,6 +908,8 @@ void     ft_record_switchover(FrameThrowerCard *card,
 void     ft_latch_execution_mode(FrameThrowerCard *card,
                                  uint32_t trigger_board, uint32_t reason);
 uint32_t ft_p3_update_handshakes(FrameThrowerCard *card);
+void     ft_p3_recompute_tx_ready(FrameThrowerCard *card);
+void     ft_p3_recompute_masks(FrameThrowerCard *card);
 uint32_t ft_dp_reg_read_board(const FrameThrowerCard *card, uint32_t slot, uint32_t reg_idx);
 void     ft_dp_reg_write_board(FrameThrowerCard *card, uint32_t slot, uint32_t reg_idx,
                                uint32_t val, bool from_asq);
@@ -853,6 +917,53 @@ uint32_t ft_local_dev_read_asq(FrameThrowerCard *card, uint32_t slot,
                                uint32_t asq_addr, bool *out_is_slow);
 void     ft_local_dev_write_asq(FrameThrowerCard *card, uint32_t slot,
                                 uint32_t asq_addr, uint32_t val, bool *out_is_slow);
+
+/* ft_dp_simd.c: Isolated x86-64-v3 AVX2 leaf TU + pure ISO C11 fallbacks */
+bool     ft_dp_detect_avx2(void);
+void     ft_dp_alu_merge_8planes_scalar(uint32_t dst_vram[FT_DP_PER_BOARD],
+                                        const uint32_t src_planes[FT_DP_PER_BOARD],
+                                        const uint32_t dst_operand[FT_DP_PER_BOARD],
+                                        const uint32_t msk_planes[FT_DP_PER_BOARD],
+                                        const uint32_t plane_pix_mask[FT_DP_PER_BOARD],
+                                        uint32_t pix_mask, uint8_t alu8, bool overwrite_all);
+void     ft_dp_alu_merge_8planes_avx2(uint32_t dst_vram[FT_DP_PER_BOARD],
+                                      const uint32_t src_planes[FT_DP_PER_BOARD],
+                                      const uint32_t dst_operand[FT_DP_PER_BOARD],
+                                      const uint32_t msk_planes[FT_DP_PER_BOARD],
+                                      const uint32_t plane_pix_mask[FT_DP_PER_BOARD],
+                                      uint32_t pix_mask, uint8_t alu8, bool overwrite_all);
+void     ft_dp_alu_merge_8planes(uint32_t dst_vram[FT_DP_PER_BOARD],
+                                 const uint32_t src_planes[FT_DP_PER_BOARD],
+                                 const uint32_t dst_operand[FT_DP_PER_BOARD],
+                                 const uint32_t msk_planes[FT_DP_PER_BOARD],
+                                 const uint32_t plane_pix_mask[FT_DP_PER_BOARD],
+                                 uint32_t pix_mask, uint8_t alu8, bool overwrite_all,
+                                 bool has_avx2);
+void     ft_dp_funnel_shift_8planes_scalar(uint32_t out_planes[FT_DP_PER_BOARD],
+                                           const uint32_t prev_planes[FT_DP_PER_BOARD],
+                                           const uint32_t cur_planes[FT_DP_PER_BOARD],
+                                           uint32_t rot_left6);
+void     ft_dp_funnel_shift_8planes_avx2(uint32_t out_planes[FT_DP_PER_BOARD],
+                                         const uint32_t prev_planes[FT_DP_PER_BOARD],
+                                         const uint32_t cur_planes[FT_DP_PER_BOARD],
+                                         uint32_t rot_left6);
+void     ft_dp_funnel_shift_8planes(uint32_t out_planes[FT_DP_PER_BOARD],
+                                    const uint32_t prev_planes[FT_DP_PER_BOARD],
+                                    const uint32_t cur_planes[FT_DP_PER_BOARD],
+                                    uint32_t rot_left6, bool has_avx2);
+void     ft_dp_chunky_to_planar_word_scalar(const uint8_t chunky_px[32],
+                                            uint32_t out_planes[FT_DP_PER_BOARD]);
+void     ft_dp_chunky_to_planar_word_avx2(const uint8_t chunky_px[32],
+                                          uint32_t out_planes[FT_DP_PER_BOARD]);
+void     ft_dp_chunky_to_planar_word(const uint8_t chunky_px[32],
+                                     uint32_t out_planes[FT_DP_PER_BOARD], bool has_avx2);
+void     ft_dp_planar_to_chunky_word_scalar(const uint32_t planes[FT_DP_PER_BOARD],
+                                            uint8_t out_chunky_px[32]);
+void     ft_dp_planar_to_chunky_word_avx2(const uint32_t planes[FT_DP_PER_BOARD],
+                                          uint8_t out_chunky_px[32]);
+void     ft_dp_planar_to_chunky_word(const uint32_t planes[FT_DP_PER_BOARD],
+                                     uint8_t out_chunky_px[32], bool has_avx2);
+bool     ft_dp_vram_convert_page(uint8_t page_4k[FT_PAGE_BYTES], bool to_planar, bool has_avx2);
 
 /* ft_hle.c: 41-opcode *MAIN-QUEUE* Command-Queue HLE */
 void     ft_hle_drain_main_queue(FrameThrowerCard *card);
@@ -869,6 +980,72 @@ void     ft_asq_fill_board_regs(const FrameThrowerCard *card, uint32_t slot,
                                 FrameThrowerBoardRegs *out);
 size_t   ft_asq_disasm_words(uint32_t addr, uint32_t bank0, uint32_t bank1,
                              char *out_buf, size_t out_cap);
+
+/* ft_asq_lle.c: Fast C leaf helpers exported for ft_asq_jit_x64.c */
+void     ft_asq_jit_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
+                              uint32_t mem_addr, uint32_t bus_data,
+                              uint32_t flags_sub, uint32_t dp_addr_byte);
+void     ft_asq_jit_cas_read(FrameThrowerCard *card, PhotonBoard *pb,
+                             uint32_t mem_dp, uint32_t mem_addr,
+                             uint32_t dp_addr_byte, uint32_t u_dp_agen);
+void     ft_asq_jit_umem_dp_misc(FrameThrowerCard *card, PhotonBoard *pb,
+                                 uint32_t mem_dp, uint32_t mem_addr,
+                                 uint32_t dp_addr_byte, uint32_t bus_data);
+void     ft_asq_jit_pix_path_pipe(FrameThrowerCard *card, PhotonBoard *pb,
+                                  uint32_t pp7, uint32_t pipe_ctl,
+                                  uint32_t no_preempt);
+void     ft_asq_jit_diff_draw_inc(PhotonBoard *pb, uint32_t old_sign);
+void     ft_asq_jit_alt_ad_write(FrameThrowerCard *card, PhotonBoard *pb,
+                                 uint32_t reg5, uint32_t val);
+uint32_t ft_asq_jit_ad_read(const PhotonBoard *pb, uint32_t reg5);
+uint32_t ft_asq_jit_local_write(FrameThrowerCard *card, PhotonBoard *pb,
+                                uint32_t exec_addr, uint32_t ipu_ad_val,
+                                uint32_t st_data);
+void     ft_asq_jit_local_read(FrameThrowerCard *card, PhotonBoard *pb,
+                               uint32_t exec_addr, uint32_t ipu_ad_val);
+uint32_t ft_asq_jit_fpu_coint(const PhotonBoard *pb);
+uint32_t ft_asq_jit_ipu_align(PhotonAsq *asq, uint32_t op24, uint32_t *out_cond);
+uint32_t ft_asq_jit_ipu_pexch(PhotonAsq *asq, uint32_t ra, uint32_t f2, uint32_t rb);
+uint32_t ft_asq_jit_ipu_dyn_field(PhotonAsq *asq, uint32_t op24);
+void     ft_asq_jit_ipu_swpsr(PhotonAsq *asq, uint32_t ra, uint32_t rb);
+void     ft_asq_jit_ipu_ldpsrad(PhotonAsq *asq, uint32_t ra, uint32_t rb);
+uint32_t ft_asq_jit_idle_poll_check(PhotonBoard *pb, uint32_t exec_idx,
+                                    uint32_t target_pc, uint32_t kind,
+                                    uint32_t bank0, uint32_t bank1);
+void     ft_asq_jit_read_pipe_advance(FrameThrowerCard *card, PhotonBoard *pb);
+void     ft_asq_jit_ad_pipe_advance(FrameThrowerCard *card, PhotonBoard *pb);
+void     ft_asq_jit_record_hazard(FrameThrowerCard *card, PhotonBoard *pb,
+                                  uint32_t exec_addr, uint32_t kind, uint32_t detail);
+void     ft_asq_jit_pop_pix_buf_slow(FrameThrowerCard *card, PhotonBoard *pb,
+                                     uint32_t flags);
+uint32_t ft_asq_jit_p3_recv_byte(FrameThrowerCard *card, PhotonBoard *pb);
+bool     ft_asq_jit_step_one_c(FrameThrowerCard *card, PhotonBoard *pb);
+
+/* ft_asq_jit_x64.c: Strict-W^X x86-64 ASQ superblock/trace JIT (+ portable fallback) */
+FtAsqJit *ft_asq_jit_create(void);
+void      ft_asq_jit_destroy(FtAsqJit *jit);
+void      ft_asq_jit_invalidate_all(FrameThrowerCard *card);
+bool      ft_asq_jit_sync_ucode(FrameThrowerCard *card);
+uint32_t  ft_asq_jit_run_board(FrameThrowerCard *card, PhotonBoard *pb,
+                               uint32_t max_steps, bool p3_break);
+uint32_t  ft_asq_jit_run_p3_lockstep(FrameThrowerCard *card, uint32_t max_cycles);
+void      ft_asq_jit_get_stats(const FrameThrowerCard *card,
+                               uint64_t *out_jit_cycles,
+                               uint32_t *out_blocks_compiled);
+void      ft_asq_jit_set_avx512_mode(FrameThrowerCard *card, bool enable_avx512);
+void      ft_asq_jit_get_caps(const FrameThrowerCard *card,
+                              bool *out_avx512vl, bool *out_avx512vbmi2);
+
+/* Test-only execution mode toggles (declared extern in test_framethrower_asq.c) */
+void      ft_asq_test_set_exec_flags(MerlinBoard *board,
+                                     bool disable_jit, bool disable_lockstep);
+void      ft_asq_test_set_jit_avx512(MerlinBoard *board, bool enable_avx512);
+void      ft_asq_test_get_jit_caps(const MerlinBoard *board,
+                                   bool *out_avx512vl, bool *out_avx512vbmi2);
+void      ft_asq_test_get_jit_stats(const MerlinBoard *board,
+                                    uint64_t *out_jit_cycles,
+                                    uint64_t *out_lockstep_cycles,
+                                    uint32_t *out_blocks_compiled);
 
 #ifdef __cplusplus
 }

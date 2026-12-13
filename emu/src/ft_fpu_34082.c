@@ -8,6 +8,10 @@
  *   - ZERO writable .data/.bss globals (all state inside struct PhotonFpu)
  *   - ZERO OS/POSIX/Win32/SDL includes
  *   - All Scratchpad writes mark COW bulk_dirty pages bit-exactly
+ *   - Pre-decoded 4096-entry FpuMicroOp cache validated by raw word equality
+ *   - Split flat 32-bit upper/lower register & constant file (zero 64-bit RMW)
+ *   - Single-check normal/zero IEEE-754 fast paths with exact slow fallback
+ *   - Register-resident norm_mask, lazy STATUS, and specialized flowthrough loop
  *
  * Derived from:
  *   - Texas Instruments TMS34082 Designer's Handbook (2564007-9721 Rev A, May 1991)
@@ -15,6 +19,14 @@
  *   - Empirical verification against Genera 8.3 CHECK-FOR-FPU and all 20
  *     PHOTON-FPU:* records [76..95] in microload-74.ibin.
  */
+
+#if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+#  include "emu_os.h"
+#  include "ivory_jit_x64.h"
+#  define FPU_JIT_X64_ENABLED 1
+#else
+#  define FPU_JIT_X64_ENABLED 0
+#endif
 
 #include "ft_internal.h"
 
@@ -25,6 +37,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FPU_NOINLINE __attribute__((noinline))
+#else
+#define FPU_NOINLINE
+#endif
 
 /* ========================================================================== *
  * 1. Architectural Constants (TMS34082 Designer's Handbook Ch. 4, 6, 8)      *
@@ -79,27 +97,170 @@
 #define FPU_TLV_VERSION      UINT32_C(1)
 #define FPU_TLV_BYTES        284U
 
+/* Unified flat 32-bit upper/lower register & constant file indices:
+ *   0..9   = RA0..RA9 (64-bit: reg_hi + reg_lo)
+ *   10     = C        (64-bit)
+ *   11     = CT       (64-bit)
+ *   12     = STATUS   (32-bit in reg_hi, reg_lo permanently 0)
+ *   13     = CONFIG   (32-bit in reg_hi, reg_lo permanently 0)
+ *   14     = COUNTX   (32-bit in reg_hi, reg_lo permanently 0)
+ *   15     = COUNTY   (32-bit in reg_hi, reg_lo permanently 0)
+ *   16..25 = RB0..RB9 (64-bit: reg_hi + reg_lo)
+ *   26     = VECTOR   (32-bit in reg_hi, masked 0x0FFFF)
+ *   27     = MCADDR   (32-bit in reg_hi, masked 0x1FFFF)
+ *   28     = SUBADD0  (32-bit in reg_hi)
+ *   29     = SUBADD1  (32-bit in reg_hi)
+ *   30     = IRAREG   (32-bit in reg_hi, masked 0x1FFFF)
+ *   31     = LOOPCT   (32-bit in reg_hi)
+ *   32     = alu_fb   (64-bit)
+ *   33     = mul_fb   (64-bit)
+ *   34     = 0        (LAD bus unconnected)
+ *   35     = 1.0f     (hi=0x3F800000, lo=0)
+ *   36     = 1.0      (hi=0x3FF00000, lo=0)
+ *   37     = int 1    (hi=1, lo=0)
+ */
+#define FPU_REG_C            10U
+#define FPU_REG_CT           11U
+#define FPU_REG_STATUS       12U
+#define FPU_REG_CONFIG       13U
+#define FPU_REG_COUNTX       14U
+#define FPU_REG_COUNTY       15U
+#define FPU_REG_RB_BASE      16U
+#define FPU_REG_VECTOR       26U
+#define FPU_REG_MCADDR       27U
+#define FPU_REG_SUBADD0      28U
+#define FPU_REG_SUBADD1      29U
+#define FPU_REG_IRAREG       30U
+#define FPU_REG_LOOPCT       31U
+#define FPU_REG_ALU_FB       32U
+#define FPU_REG_MUL_FB       33U
+#define FPU_REG_ZERO         34U
+#define FPU_REG_ONE_F        35U
+#define FPU_REG_ONE_D        36U
+#define FPU_REG_ONE_I        37U
+#define FPU_REG_COUNT        38U
+
+/* Bitmask of the 22 64-bit data registers: bits 0..11 (RA0..9, C, CT) and 16..25 (RB0..9) */
+#define FPU_DATA_REG_MASK    UINT32_C(0x03FF0FFF)
+
+/* Immutable constant slots known normal-or-zero as f32 (0.0f, 1.0f, 1.0 hi) */
+#define FPU_NORM_CONST_MASK  ((UINT64_C(1) << FPU_REG_ZERO)  | \
+                              (UINT64_C(1) << FPU_REG_ONE_F) | \
+                              (UINT64_C(1) << FPU_REG_ONE_D))
+
+/* Direct-mapped pre-decoded micro-op cache (4096 entries = 64 KiB) */
+#define FPU_UOP_CACHE_SIZE   4096U
+#define FPU_UOP_CACHE_MASK   (FPU_UOP_CACHE_SIZE - 1U)
+
+/* Read-only write-mask table for all 32 architectural registers (.rodata) */
+static const uint32_t k_reg_wr_mask[32] = {
+    UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF),
+    UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF),
+    UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF),
+    UINT32_C(0xFFFFFFF0), /* 12: STATUS */
+    UINT32_C(0xFFFFFFFF), /* 13: CONFIG */
+    UINT32_C(0xFFFFFFFF), /* 14: COUNTX */
+    UINT32_C(0xFFFFFFFF), /* 15: COUNTY */
+    UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF),
+    UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF),
+    UINT32_C(0xFFFFFFFF), UINT32_C(0xFFFFFFFF),
+    UINT32_C(0x0000FFFF), /* 26: VECTOR (bit 16 always 0) */
+    UINT32_C(0x0001FFFF), /* 27: MCADDR */
+    UINT32_C(0xFFFFFFFF), /* 28: SUBADD0 */
+    UINT32_C(0xFFFFFFFF), /* 29: SUBADD1 */
+    UINT32_C(0x0001FFFF), /* 30: IRAREG */
+    UINT32_C(0xFFFFFFFF)  /* 31: LOOPCT */
+};
+
 /* ========================================================================== *
- * 2. Opaque PhotonFpu State Structure                                        *
+ * 2. Pre-Decoded FpuMicroOp & Opaque PhotonFpu State Structure               *
  * ========================================================================== */
 
-struct PhotonFpu {
-    /* 64-bit register files (32-bit int/SP stored in upper half <63:32>) */
-    uint64_t ra[10];         /* 0x00..0x09 (preserved across RESET) */
-    uint64_t rb[10];         /* 0x10..0x19 (preserved across RESET) */
-    uint64_t c;              /* 0x0A feedback register (preserved across RESET) */
-    uint64_t ct;             /* 0x0B feedback register (preserved across RESET) */
+typedef enum FpuUopKind {
+    /* 0 MUST be NOP so calloc-zeroed cache entries (raw=0, kind=0) are valid */
+    FPU_UOP_NOP = 0,
 
-    /* Control registers */
-    uint32_t status;         /* 0x0C STATUS (cleared on RESET) */
-    uint32_t config;         /* 0x0D CONFIG (0xFFE00020 on RESET) */
-    uint32_t countx;         /* 0x0E COUNTX (cleared on RESET) */
-    uint32_t county;         /* 0x0F COUNTY (cleared on RESET) */
-    uint32_t vector;         /* 0x1A VECTOR 17-bit (cleared on RESET) */
-    uint32_t mcaddr;         /* 0x1B MCADDR 17-bit (cleared on RESET) */
-    uint32_t subadd[2];      /* 0x1C..0x1D 2-deep LIFO stack (cleared on RESET) */
-    uint32_t irareg;         /* 0x1E IRAREG 17-bit (preserved across RESET) */
-    uint32_t loopct;         /* 0x1F MIN-MAX/LOOPCT (cleared on RESET) */
+    /* Hot FP32 2-op ALU & MUL without abs/neg modifiers (flags == 0) */
+    FPU_UOP_F32_ADD,         /* op2=0: fa + fb */
+    FPU_UOP_F32_SUB,         /* op2=1: fa - fb */
+    FPU_UOP_F32_SUBR,        /* op2=3: fb - fa */
+    FPU_UOP_F32_CMP,         /* op2=2: cmp fa, fb */
+    FPU_UOP_F32_MUL,         /* grp=2: fa * fb */
+
+    /* FP32 2-op ALU & MUL with va/vb/vy/ny modifiers (flags != 0) */
+    FPU_UOP_F32_ALU2_MOD,
+    FPU_UOP_F32_MUL_MOD,
+
+    /* Hot FP32 Chained MUL+ALU (chain=1, type3=0) */
+    FPU_UOP_F32_CHAIN,
+
+    /* Hot FP32 1-op ALU (grp=1, type3=0) */
+    FPU_UOP_F32_MOVA,        /* sub4=4: raw copy, no status write */
+    FPU_UOP_F32_PASS_NEG,    /* sub4=0/1/5: pass/neg */
+
+    /* FP64 & mixed-precision DP (type3=1..3) */
+    FPU_UOP_F64_ALU2,        /* grp=0: add/sub/subr/cmp */
+    FPU_UOP_F64_MUL,         /* grp=2: mul */
+    FPU_UOP_F64_CHAIN,       /* chain=1: parallel mul + alu */
+
+    /* 32-bit integer ops (type3 >= 4) */
+    FPU_UOP_INT_ALU2,        /* grp=0: add/sub/subr/cmp/logic */
+    FPU_UOP_INT_ALU1,        /* grp=1: pass/neg/compl/shifts */
+    FPU_UOP_INT_MUL,         /* grp=2: mul */
+    FPU_UOP_INT_CHAIN,       /* chain=1: parallel int mul + alu */
+
+    /* Conversions, wrap, div/sqrt, rare DP 1-op (cold helper) */
+    FPU_UOP_FPU_SLOW,
+
+    /* Scratchpad memory transfers */
+    FPU_UOP_LD_DIR_SP1,      /* hi4=6, !is_dp, cnt==1, pure data reg */
+    FPU_UOP_LD_DIR_SPN,      /* hi4=6, !is_dp, cnt>1, contiguous RA/RB */
+    FPU_UOP_LD_IND_SP1,      /* hi4=4, !is_dp, cnt==1, pure data reg */
+    FPU_UOP_LD_IND_SPN,      /* hi4=4, !is_dp, cnt>1, contiguous RA/RB */
+    FPU_UOP_LD_SP_GEN,       /* hi4=4/6, !is_dp, ctrl/wrapping */
+    FPU_UOP_ST_DIR_SP1,      /* hi4=7, !is_dp, cnt==1, reg!=STATUS */
+    FPU_UOP_ST_DIR_SPN,      /* hi4=7, !is_dp, cnt>1, contiguous RA/RB */
+    FPU_UOP_ST_IND_SP1,      /* hi4=5, !is_dp, cnt==1, reg!=STATUS */
+    FPU_UOP_ST_IND_SPN,      /* hi4=5, !is_dp, cnt>1, contiguous RA/RB */
+    FPU_UOP_ST_SP_GEN,       /* hi4=5/7, !is_dp, STATUS/wrapping */
+    FPU_UOP_LD_DP,           /* hi4=4/6, is_dp */
+    FPU_UOP_ST_DP,           /* hi4=5/7, is_dp */
+
+    /* Sequencer control flow */
+    FPU_UOP_BR_ALWAYS,       /* hi4=8, a_bit=1, !m_bit */
+    FPU_UOP_BR_LOOP,         /* hi4=8, !a_bit, !c_bit, d_bit=1, !m_bit */
+    FPU_UOP_BR_COND,         /* hi4=8/9: general CJMP / CJSR */
+
+    FPU_UOP_RTS,             /* 0x38000000 */
+    FPU_UOP_RTI,             /* 0x3C000000 */
+    FPU_UOP_MASK,            /* hi4=3, other */
+
+    FPU_UOP_LDLCT,           /* hi4=10, bit25=0 */
+    FPU_UOP_LDMCADDR,        /* hi4=10, bit25=1 */
+    FPU_UOP_MOVRR,           /* hi4=11 */
+    FPU_UOP_NOOP_PIPE        /* hi4=12..15 or unused grp=1 sub4 */
+} FpuUopKind;
+
+typedef struct FpuMicroOp {
+    uint32_t raw;      /* Raw 32-bit instruction word (validates cache hit) */
+    uint8_t  kind;     /* Dense FpuUopKind */
+    uint8_t  rd;       /* FPU ops: reg (0..31) | 0x80 if ctrl; LD/ST/MOVRR: 0..31 */
+    uint8_t  src_a;    /* Flat reg_hi/lo[] index (0..37) for operand A (or chained mul A) */
+    uint8_t  src_b;    /* Flat reg_hi/lo[] index (0..37) for operand B (or chained mul B) */
+    uint8_t  src_c;    /* Chained alu A index (0..37) or MOVRR dst reg */
+    uint8_t  src_d;    /* Chained alu B index (0..37) */
+    uint16_t imm16;    /* Direct addr16 / branch target / LD/ST/MOVRR count */
+    uint8_t  flags;    /* Modifier flags (va/vb/vy/ny, p_bit, uns_p, etc.) */
+    uint8_t  aux;      /* Subop / chained bits / branch condition bits / LD-ST fast class */
+    uint16_t extra;    /* Direct LD/ST addr16 */
+} FpuMicroOp;
+
+_Static_assert(sizeof(FpuMicroOp) == 16U, "FpuMicroOp must be 16 bytes");
+
+struct PhotonFpu {
+    /* Split flat 32-bit upper/lower register & constant file */
+    uint32_t reg_hi[FPU_REG_COUNT];
+    uint32_t reg_lo[FPU_REG_COUNT];
 
     /* Sequencer & host-independent pin state */
     uint16_t pc;             /* 16-bit Scratchpad word address (0 on RESET) */
@@ -116,12 +277,21 @@ struct PhotonFpu {
     uint64_t pipe1_val;      /* full 64-bit if DP, or upper 32 bits if SP/int */
     uint32_t pipe1_status;
 
-    /* FPU core output feedback latches (for ALUFB / MULFB if ever used) */
-    uint64_t alu_fb;
-    uint64_t mul_fb;
-
     /* Telemetry */
     uint64_t cycle_count;
+
+    /* Cached f32 normal-or-zero bitmask across flowthrough step slices */
+    uint64_t norm_mask;
+    bool     norm_mask_valid;
+
+    /* Pre-decoded 4096-entry micro-op cache (allocated in ft_fpu_create) */
+    FpuMicroOp *uop_cache;
+
+#if FPU_JIT_X64_ENABLED
+    /* Lazily allocated strict-W^X x86-64 SSE2 JIT state */
+    struct FpuJitState *jit;
+    bool                jit_init_attempted;
+#endif
 };
 
 /* ========================================================================== *
@@ -137,6 +307,12 @@ static inline uint32_t fpu_f32_to_u32(float f) {
 static inline float fpu_u32_to_f32(uint32_t u) {
     float f = 0.0f;
     memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline float fpu_load_f32(const uint32_t *reg_hi, uint8_t idx) {
+    float f = 0.0f;
+    memcpy(&f, &reg_hi[idx], sizeof(f));
     return f;
 }
 
@@ -179,13 +355,35 @@ static inline bool fpu_u64_is_nan(uint64_t u) {
            ((u & UINT64_C(0x000FFFFFFFFFFFFF)) != 0U);
 }
 
+static inline bool fpu_u32_mag_is_normal_or_zero(uint32_t mag) {
+    return ((mag - UINT32_C(1)) >= UINT32_C(0x007FFFFF)) &
+           (mag < UINT32_C(0x7F800000));
+}
+
+static inline bool fpu_u32_is_normal_or_zero(uint32_t u) {
+    return fpu_u32_mag_is_normal_or_zero(u & UINT32_C(0x7FFFFFFF));
+}
+
+static inline bool fpu_u64_mag_is_normal_or_zero(uint64_t mag) {
+    return ((mag - UINT64_C(1)) >= UINT64_C(0x000FFFFFFFFFFFFF)) &
+           (mag < UINT64_C(0x7FF0000000000000));
+}
+
+static inline bool fpu_u64_is_normal_or_zero(uint64_t u) {
+    return fpu_u64_mag_is_normal_or_zero(u & UINT64_C(0x7FFFFFFFFFFFFFFF));
+}
+
+static inline void fpu_mark_spad_dirty(uint64_t *bulk_dirty, uint32_t w_masked) {
+    uint32_t logical_page = FT_PAGE_OFF_SPAD + (w_masked >> 10);
+    bulk_dirty[logical_page >> 6] |= (UINT64_C(1) << (logical_page & 63U));
+}
+
 static inline void fpu_spad_write(uint32_t *scratchpad, uint64_t *bulk_dirty,
                                   uint32_t word_idx, uint32_t val) {
     uint32_t w = word_idx & (FT_SPAD_WORDS - 1U);
     scratchpad[w] = val;
     if (bulk_dirty != NULL) {
-        uint32_t logical_page = FT_PAGE_OFF_SPAD + (w >> 10);
-        bulk_dirty[logical_page >> 6] |= (UINT64_C(1) << (logical_page & 63U));
+        fpu_mark_spad_dirty(bulk_dirty, w);
     }
 }
 
@@ -201,128 +399,79 @@ static inline uint8_t fpu_next_move_reg(uint8_t r) {
     return r;
 }
 
-static uint32_t fpu_read_reg32(const PhotonFpu *fpu, uint8_t reg) {
+static inline uint32_t fpu_read_reg32(const PhotonFpu *fpu, uint8_t reg) {
+    return fpu->reg_hi[reg & 31U];
+}
+
+static inline uint64_t fpu_read_reg64(const PhotonFpu *fpu, uint8_t reg) {
     reg &= 31U;
-    if (reg <= 9U) {
-        return (uint32_t)(fpu->ra[reg] >> 32);
-    }
-    if (reg >= 16U && reg <= 25U) {
-        return (uint32_t)(fpu->rb[reg - 16U] >> 32);
-    }
-    switch (reg) {
-    case 10U: return (uint32_t)(fpu->c >> 32);
-    case 11U: return (uint32_t)(fpu->ct >> 32);
-    case 12U: return fpu->status;
-    case 13U: return fpu->config;
-    case 14U: return fpu->countx;
-    case 15U: return fpu->county;
-    case 26U: return fpu->vector & UINT32_C(0x1FFFF);
-    case 27U: return fpu->mcaddr & UINT32_C(0x1FFFF);
-    case 28U: return fpu->subadd[0];
-    case 29U: return fpu->subadd[1];
-    case 30U: return fpu->irareg & UINT32_C(0x1FFFF);
-    case 31U: return fpu->loopct;
-    default:  return 0U;
+    return ((uint64_t)fpu->reg_hi[reg] << 32) | (uint64_t)fpu->reg_lo[reg];
+}
+
+static inline uint64_t fpu_read_slot64(const PhotonFpu *fpu, uint8_t idx) {
+    return ((uint64_t)fpu->reg_hi[idx] << 32) | (uint64_t)fpu->reg_lo[idx];
+}
+
+static inline void fpu_write_slot64(PhotonFpu *fpu, uint8_t idx, uint64_t val) {
+    fpu->reg_hi[idx] = (uint32_t)(val >> 32);
+    fpu->reg_lo[idx] = (uint32_t)val;
+}
+
+static inline void fpu_write_reg32(PhotonFpu *fpu, uint8_t reg, uint32_t val) {
+    reg &= 31U;
+    val &= k_reg_wr_mask[reg];
+    fpu->reg_hi[reg] = val;
+    if (FT_UNLIKELY(((fpu->reg_hi[FPU_REG_CONFIG] & FPU_CFG_ONEFILE) != 0U) && (reg <= 9U))) {
+        fpu->reg_hi[reg + FPU_REG_RB_BASE] = val;
+        fpu->reg_lo[reg + FPU_REG_RB_BASE] = fpu->reg_lo[reg];
     }
 }
 
-static uint64_t fpu_read_reg64(const PhotonFpu *fpu, uint8_t reg) {
+static inline void fpu_write_reg64(PhotonFpu *fpu, uint8_t reg, uint64_t val) {
     reg &= 31U;
-    if (reg <= 9U) {
-        return fpu->ra[reg];
-    }
-    if (reg >= 16U && reg <= 25U) {
-        return fpu->rb[reg - 16U];
-    }
-    if (reg == 10U) {
-        return fpu->c;
-    }
-    if (reg == 11U) {
-        return fpu->ct;
-    }
-    return ((uint64_t)fpu_read_reg32(fpu, reg)) << 32;
-}
-
-static void fpu_write_reg32(PhotonFpu *fpu, uint8_t reg, uint32_t val) {
-    reg &= 31U;
-    if (reg <= 9U) {
-        uint64_t v64 = ((uint64_t)val << 32) | (fpu->ra[reg] & UINT64_C(0xFFFFFFFF));
-        fpu->ra[reg] = v64;
-        if ((fpu->config & FPU_CFG_ONEFILE) != 0U) {
-            fpu->rb[reg] = v64;
+    uint32_t hi = (uint32_t)(val >> 32) & k_reg_wr_mask[reg];
+    fpu->reg_hi[reg] = hi;
+    if (FT_LIKELY(((FPU_DATA_REG_MASK >> reg) & 1U) != 0U)) {
+        uint32_t lo = (uint32_t)val;
+        fpu->reg_lo[reg] = lo;
+        if (FT_UNLIKELY(((fpu->reg_hi[FPU_REG_CONFIG] & FPU_CFG_ONEFILE) != 0U) && (reg <= 9U))) {
+            fpu->reg_hi[reg + FPU_REG_RB_BASE] = hi;
+            fpu->reg_lo[reg + FPU_REG_RB_BASE] = lo;
         }
-        return;
-    }
-    if (reg >= 16U && reg <= 25U) {
-        uint8_t idx = (uint8_t)(reg - 16U);
-        fpu->rb[idx] = ((uint64_t)val << 32) | (fpu->rb[idx] & UINT64_C(0xFFFFFFFF));
-        return;
-    }
-    switch (reg) {
-    case 10U: fpu->c         = ((uint64_t)val << 32) | (fpu->c & UINT64_C(0xFFFFFFFF)); break;
-    case 11U: fpu->ct        = ((uint64_t)val << 32) | (fpu->ct & UINT64_C(0xFFFFFFFF)); break;
-    case 12U: fpu->status    = val & UINT32_C(0xFFFFFFF0); break;
-    case 13U: fpu->config    = val; break;
-    case 14U: fpu->countx    = val; break;
-    case 15U: fpu->county    = val; break;
-    case 26U: fpu->vector    = val & UINT32_C(0x0FFFF); break; /* bit 16 always 0 */
-    case 27U: fpu->mcaddr    = val & UINT32_C(0x1FFFF); break;
-    case 28U: fpu->subadd[0] = val; break;
-    case 29U: fpu->subadd[1] = val; break;
-    case 30U: fpu->irareg    = val & UINT32_C(0x1FFFF); break;
-    case 31U: fpu->loopct    = val; break;
-    default:  break;
     }
 }
 
-static void fpu_write_reg64(PhotonFpu *fpu, uint8_t reg, uint64_t val) {
-    reg &= 31U;
-    if (reg <= 9U) {
-        fpu->ra[reg] = val;
-        if ((fpu->config & FPU_CFG_ONEFILE) != 0U) {
-            fpu->rb[reg] = val;
-        }
-        return;
-    }
-    if (reg >= 16U && reg <= 25U) {
-        fpu->rb[reg - 16U] = val;
-        return;
-    }
-    if (reg == 10U) {
-        fpu->c = val;
-        return;
-    }
-    if (reg == 11U) {
-        fpu->ct = val;
-        return;
-    }
-    /* 32-bit control registers receive the second half written (LSH/MSH) */
-    fpu_write_reg32(fpu, reg, (uint32_t)(val >> 32));
-}
-
-static void fpu_commit_pipe1(PhotonFpu *fpu) {
-    if (!fpu->pipe1_valid) {
-        return;
-    }
-    if (fpu->pipe1_rd != FPU_RD_NONE) {
-        if (fpu->pipe1_is_dp) {
-            fpu_write_reg64(fpu, fpu->pipe1_rd, fpu->pipe1_val);
+static inline void fpu_commit_pipe1_body(PhotonFpu *fpu) {
+    uint8_t rd = fpu->pipe1_rd;
+    if (FT_LIKELY(rd != FPU_RD_NONE)) {
+        if (FT_LIKELY(!fpu->pipe1_is_dp)) {
+            fpu_write_reg32(fpu, rd, (uint32_t)(fpu->pipe1_val >> 32));
         } else {
-            fpu_write_reg32(fpu, fpu->pipe1_rd, (uint32_t)(fpu->pipe1_val >> 32));
+            fpu_write_reg64(fpu, rd, fpu->pipe1_val);
         }
     }
-    if (fpu->pipe1_wr_status) {
-        fpu->status = (fpu->status & ~FPU_ST_ARITH_MASK) |
-                      (fpu->pipe1_status & FPU_ST_ARITH_MASK);
+    if (FT_LIKELY(fpu->pipe1_wr_status)) {
+        fpu->reg_hi[FPU_REG_STATUS] =
+            (fpu->reg_hi[FPU_REG_STATUS] & ~FPU_ST_ARITH_MASK) |
+            (fpu->pipe1_status & FPU_ST_ARITH_MASK);
     }
-    fpu->pipe1_valid = false;
 }
 
-static void fpu_retire_result(PhotonFpu *fpu, uint8_t rd, uint64_t val64,
-                              bool is_dp, uint32_t arith_st, bool wr_status) {
-    if ((fpu->config & FPU_CFG_PIPES1) != 0U) {
-        /* PIPES1 == 1: flowthrough mode — commit immediately */
-        fpu_commit_pipe1(fpu);
+static inline void fpu_commit_pipe1(PhotonFpu *fpu) {
+    if (fpu->pipe1_valid) {
+        fpu_commit_pipe1_body(fpu);
+        fpu->pipe1_valid = false;
+    }
+}
+
+static inline void fpu_retire_result(PhotonFpu *fpu, uint8_t rd, uint64_t val64,
+                                     bool is_dp, uint32_t arith_st, bool wr_status) {
+    uint32_t pipes1 = fpu->reg_hi[FPU_REG_CONFIG] & FPU_CFG_PIPES1;
+    if (fpu->pipe1_valid) {
+        fpu_commit_pipe1_body(fpu);
+    }
+    if (pipes1 != 0U) {
+        fpu->pipe1_valid = false;
         if (rd != FPU_RD_NONE) {
             if (is_dp) {
                 fpu_write_reg64(fpu, rd, val64);
@@ -331,14 +480,11 @@ static void fpu_retire_result(PhotonFpu *fpu, uint8_t rd, uint64_t val64,
             }
         }
         if (wr_status) {
-            fpu->status = (fpu->status & ~FPU_ST_ARITH_MASK) |
-                          (arith_st & FPU_ST_ARITH_MASK);
+            fpu->reg_hi[FPU_REG_STATUS] =
+                (fpu->reg_hi[FPU_REG_STATUS] & ~FPU_ST_ARITH_MASK) |
+                (arith_st & FPU_ST_ARITH_MASK);
         }
     } else {
-        /* PIPES1 == 0: 1-stage internal pipeline register enabled.
-         * Commit previous instruction's latched result now (after this
-         * instruction already read its source operands), then latch ours. */
-        fpu_commit_pipe1(fpu);
         fpu->pipe1_valid     = true;
         fpu->pipe1_is_dp     = is_dp;
         fpu->pipe1_wr_status = wr_status;
@@ -353,18 +499,10 @@ static void fpu_retire_result(PhotonFpu *fpu, uint8_t rd, uint64_t val64,
  * ========================================================================== */
 
 static inline uint32_t fpu_finalize_status(const PhotonFpu *fpu, uint32_t st, bool is_mul) {
-    /* Derived integer status combinations (Table 4-9 bits 14 & 13) — branchless:
-     *   NXOROV (bit 14) = N (bit 31) ^ V (bit 28)
-     *   VANDZB (bit 13) = V (bit 28) & !Z (bit 29) */
     st |= (((st >> 17) ^ (st >> 14)) & FPU_ST_NXOROV);
     st |= (((st >> 15) & ~(st >> 16)) & FPU_ST_VANDZB);
 
-    /* Compute ED (bit 18) branchlessly from exception mask bits CONFIG<31:21>:
-     *   mul: I<27>->cfg<31>, V<28>->cfg<30>, U<26>->cfg<29>, X<25>->cfg<28>,
-     *        DIV0<24>->cfg<27>, DENORM<21>->cfg<26>
-     *   alu: I<27>->cfg<25>, V<28>->cfg<24>, U<26>->cfg<23>, X<25>->cfg<22>,
-     *        DENORM<21>->cfg<21> */
-    uint32_t cfg = fpu->config;
+    uint32_t cfg = fpu->reg_hi[FPU_REG_CONFIG];
     uint32_t exc_mask;
     if (is_mul) {
         exc_mask = ((st & FPU_ST_I) << 4) |
@@ -383,21 +521,17 @@ static inline uint32_t fpu_finalize_status(const PhotonFpu *fpu, uint32_t st, bo
 
 static double fpu_round_integral(double x, uint32_t rnd_mode) {
     switch (rnd_mode & 3U) {
-    case 0U: { /* Round to nearest, ties to even */
+    case 0U: {
         double fl = floor(x);
         double frac = x - fl;
-        if (frac > 0.5) {
-            return fl + 1.0;
-        }
-        if (frac < 0.5) {
-            return fl;
-        }
+        if (frac > 0.5) return fl + 1.0;
+        if (frac < 0.5) return fl;
         double half = floor(fl * 0.5);
         return ((fl - half * 2.0) != 0.0) ? (fl + 1.0) : fl;
     }
-    case 1U: return trunc(x); /* Round toward zero */
-    case 2U: return ceil(x);  /* Round toward +Inf */
-    case 3U: return floor(x); /* Round toward -Inf */
+    case 1U: return trunc(x);
+    case 2U: return ceil(x);
+    case 3U: return floor(x);
     default: return trunc(x);
     }
 }
@@ -497,60 +631,47 @@ static inline uint64_t fpu_finalize_f64_out(double d, bool fast_mode, bool in_in
     return u;
 }
 
-/* Read 4-bit source operand A or B according to type (0=f, 1=d, 2=i/u) */
-static uint64_t fpu_read_src_a(const PhotonFpu *fpu, uint8_t ra4,
-                               bool fb_sel, uint8_t fmt_kind, bool is_mul) {
+static inline uint8_t fpu_decode_src_a(uint8_t ra4, bool fb_sel,
+                                       uint8_t fmt_kind, bool is_mul) {
     if (fb_sel) {
-        return is_mul ? fpu->alu_fb : fpu->mul_fb;
+        return is_mul ? (uint8_t)FPU_REG_ALU_FB : (uint8_t)FPU_REG_MUL_FB;
     }
     ra4 &= 15U;
-    if (ra4 <= 9U) {
-        return fpu->ra[ra4];
-    }
-    if (ra4 == 10U) {
-        return fpu->c;
-    }
-    if (ra4 == 11U) {
-        return fpu->ct;
+    if (ra4 <= 11U) {
+        return ra4; /* 0..9 = RA0..RA9, 10 = C, 11 = CT */
     }
     if (ra4 == 12U) {
-        return 0U; /* LAD bus unconnected on Photon */
+        return (uint8_t)FPU_REG_ZERO;
     }
-    /* 13..15 = constant ONE in requested format */
-    if (fmt_kind == 0U) {
-        return ((uint64_t)UINT32_C(0x3F800000)) << 32; /* 1.0f */
-    }
-    if (fmt_kind == 1U) {
-        return UINT64_C(0x3FF0000000000000); /* 1.0 */
-    }
-    return ((uint64_t)UINT32_C(1)) << 32; /* integer 1 */
+    return (uint8_t)(FPU_REG_ONE_F + fmt_kind);
 }
 
-static uint64_t fpu_read_src_b(const PhotonFpu *fpu, uint8_t rb4,
-                               bool fb_sel, uint8_t fmt_kind, bool is_mul) {
+static inline uint8_t fpu_decode_src_b(uint8_t rb4, bool fb_sel,
+                                       uint8_t fmt_kind, bool is_mul) {
     if (fb_sel) {
-        return is_mul ? fpu->mul_fb : fpu->alu_fb;
+        return is_mul ? (uint8_t)FPU_REG_MUL_FB : (uint8_t)FPU_REG_ALU_FB;
     }
     rb4 &= 15U;
     if (rb4 <= 9U) {
-        return fpu->rb[rb4];
+        return (uint8_t)(FPU_REG_RB_BASE + rb4); /* 16..25 = RB0..RB9 */
     }
-    if (rb4 == 10U) {
-        return fpu->c;
-    }
-    if (rb4 == 11U) {
-        return fpu->ct;
+    if (rb4 <= 11U) {
+        return rb4; /* 10 = C, 11 = CT */
     }
     if (rb4 == 12U) {
-        return 0U; /* LAD bus unconnected on Photon */
+        return (uint8_t)FPU_REG_ZERO;
     }
-    if (fmt_kind == 0U) {
-        return ((uint64_t)UINT32_C(0x3F800000)) << 32;
-    }
-    if (fmt_kind == 1U) {
-        return UINT64_C(0x3FF0000000000000);
-    }
-    return ((uint64_t)UINT32_C(1)) << 32;
+    return (uint8_t)(FPU_REG_ONE_F + fmt_kind);
+}
+
+static inline uint64_t fpu_read_src_a(const PhotonFpu *fpu, uint8_t ra4,
+                                      bool fb_sel, uint8_t fmt_kind, bool is_mul) {
+    return fpu_read_slot64(fpu, fpu_decode_src_a(ra4, fb_sel, fmt_kind, is_mul));
+}
+
+static inline uint64_t fpu_read_src_b(const PhotonFpu *fpu, uint8_t rb4,
+                                      bool fb_sel, uint8_t fmt_kind, bool is_mul) {
+    return fpu_read_slot64(fpu, fpu_decode_src_b(rb4, fb_sel, fmt_kind, is_mul));
 }
 
 static inline uint32_t fpu_eval_int_status(uint32_t res, bool ovf) {
@@ -560,13 +681,313 @@ static inline uint32_t fpu_eval_int_status(uint32_t res, bool ovf) {
     return st;
 }
 
+/* Materialize lazy arithmetic STATUS bits (0=exact, 1=f32 norm/zero, 2=int no-ovf) */
+static inline uint32_t fpu_materialize_lazy_st(uint8_t lazy, uint32_t u, uint32_t st_arith) {
+    if (lazy == 0U) {
+        return st_arith;
+    }
+    uint32_t sgn = u & FPU_ST_N;
+    if (lazy == 1U) {
+        return ((u & UINT32_C(0x7FFFFFFF)) == 0U) ? FPU_ST_Z : (sgn | (sgn >> 17));
+    }
+    return sgn | (sgn >> 17) | (((uint32_t)(u == 0U)) << 29);
+}
+
 /* ========================================================================== *
- * 5. FPU Processing Execution (Sequencer op 0000 / 0001 / 0010)              *
+ * 5. Micro-Op Decoder (4096-Entry Direct-Mapped Cache)                       *
  * ========================================================================== */
 
-static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
+static FPU_NOINLINE void fpu_decode_uop(FpuMicroOp *uop, uint32_t w) {
+    memset(uop, 0, sizeof(*uop));
+    uop->raw = w;
+
     if (w == 0U) {
-        /* nop: advance pipeline by 1 cycle */
+        uop->kind = (uint8_t)FPU_UOP_NOP;
+        return;
+    }
+
+    uint32_t hi4 = (w >> 28) & 0x0FU;
+
+    if (hi4 <= 2U) {
+        uint8_t ra4    = (uint8_t)((w >> 24) & 0x0FU);
+        uint8_t rb4    = (uint8_t)((w >> 20) & 0x0FU);
+        uint8_t rd5    = (uint8_t)((w >> 15) & 0x1FU);
+        uint8_t sel_op = (uint8_t)((w >> 11) & 0x0FU);
+        bool    chain  = ((w >> 10) & 1U) != 0U;
+        uint8_t type3  = (uint8_t)((w >> 7) & 7U);
+        uint8_t grp    = (uint8_t)((w >> 5) & 3U);
+
+        bool mul_a_fb = ((sel_op & 8U) == 0U);
+        bool mul_b_fb = ((sel_op & 4U) == 0U);
+        bool alu_a_fb = ((sel_op & 2U) == 0U);
+        bool alu_b_fb = ((sel_op & 1U) == 0U);
+
+        uint8_t fmt_a = (type3 >= 4U) ? 2U : (((type3 & 2U) != 0U) ? 1U : 0U);
+        uint8_t fmt_b = (type3 >= 4U) ? 2U : (((type3 & 1U) != 0U) ? 1U : 0U);
+        bool    is_dp = (type3 >= 1U && type3 <= 3U);
+        bool    int_p = (type3 >= 4U);
+
+        /* Non-data (control) dest regs route directly to slow path (except CMP which ignores rd) */
+        bool rd_is_data = (((FPU_DATA_REG_MASK >> rd5) & 1U) != 0U);
+        uop->rd = rd5;
+
+        if (chain) {
+            if (!rd_is_data) {
+                uop->kind = (uint8_t)FPU_UOP_FPU_SLOW;
+                return;
+            }
+            bool    alu_h      = ((w >> 5) & 1U) != 0U;
+            bool    mul_p      = ((w >> 4) & 1U) != 0U;
+            uint8_t alu_l      = (uint8_t)(w & 3U);
+            bool    alu_uses_b = (!alu_h && (alu_l != 2U));
+
+            uop->src_a = fpu_decode_src_a(ra4, mul_a_fb, fmt_a, true);
+            uop->src_b = mul_p ? (uint8_t)FPU_REG_ZERO
+                               : fpu_decode_src_b(rb4, mul_b_fb, fmt_b, true);
+            uop->src_c = fpu_decode_src_a(ra4, alu_a_fb, fmt_a, false);
+            uop->src_d = alu_uses_b ? fpu_decode_src_b(rb4, alu_b_fb, fmt_b, false)
+                                    : (uint8_t)FPU_REG_ZERO;
+            uop->aux   = (uint8_t)(w & 0x7FU);
+            uop->flags = type3;
+            if (int_p) {
+                uop->kind = (uint8_t)FPU_UOP_INT_CHAIN;
+            } else if (!is_dp) {
+                uop->kind = (uint8_t)FPU_UOP_F32_CHAIN;
+            } else {
+                uop->kind = (uint8_t)FPU_UOP_F64_CHAIN;
+            }
+            return;
+        }
+
+        switch (grp) {
+        case 0U: {
+            uop->src_a = fpu_decode_src_a(ra4, alu_a_fb, fmt_a, false);
+            uop->src_b = fpu_decode_src_b(rb4, alu_b_fb, fmt_b, false);
+            uint8_t fl  = (uint8_t)((w >> 2) & 7U); /* va<<2 | vb<<1 | vy */
+            uint8_t op2 = (uint8_t)(w & 3U);
+            uop->flags  = fl;
+            if (int_p) {
+                bool va = ((w >> 4) & 1U) != 0U;
+                bool vb = ((w >> 3) & 1U) != 0U;
+                bool is_cmp = !(vb && !va) && (op2 == 2U);
+                if (!rd_is_data && !is_cmp) {
+                    uop->kind = (uint8_t)FPU_UOP_FPU_SLOW;
+                    return;
+                }
+                uop->kind = (uint8_t)FPU_UOP_INT_ALU2;
+                uop->aux  = (uint8_t)((w & 7U) |
+                                      ((type3 == 5U) ? 0x80U : 0U) |
+                                      ((vb && !va) ? 0x40U : 0U));
+            } else if (!is_dp) {
+                if (op2 == 2U) {
+                    uop->kind = ((fl & 6U) == 0U)
+                                    ? (uint8_t)FPU_UOP_F32_CMP
+                                    : (uint8_t)FPU_UOP_F32_ALU2_MOD;
+                    uop->aux  = op2;
+                } else if (!rd_is_data) {
+                    uop->kind = (uint8_t)FPU_UOP_FPU_SLOW;
+                } else if (fl == 0U) {
+                    static const uint8_t k_f32_alu_plain[4] = {
+                        (uint8_t)FPU_UOP_F32_ADD,
+                        (uint8_t)FPU_UOP_F32_SUB,
+                        (uint8_t)FPU_UOP_F32_CMP,
+                        (uint8_t)FPU_UOP_F32_SUBR
+                    };
+                    uop->kind = k_f32_alu_plain[op2];
+                } else {
+                    uop->kind = (uint8_t)FPU_UOP_F32_ALU2_MOD;
+                    uop->aux  = op2;
+                }
+            } else {
+                if (!rd_is_data && op2 != 2U) {
+                    uop->kind = (uint8_t)FPU_UOP_FPU_SLOW;
+                    return;
+                }
+                uop->kind = (uint8_t)FPU_UOP_F64_ALU2;
+                uop->aux  = (uint8_t)((type3 << 2) | op2);
+            }
+            return;
+        }
+
+        case 1U: {
+            if (!rd_is_data) {
+                uop->kind = (uint8_t)FPU_UOP_FPU_SLOW;
+                return;
+            }
+            uint8_t sub4 = (uint8_t)(w & 0x0FU);
+            bool    va   = ((w >> 4) & 1U) != 0U;
+            if (int_p) {
+                uop->kind  = (uint8_t)FPU_UOP_INT_ALU1;
+                uop->src_a = fpu_decode_src_a(ra4, alu_a_fb, fmt_a, false);
+                uop->src_b = fpu_decode_src_b(rb4, alu_b_fb, fmt_b, false);
+                uop->flags = (uint8_t)((va ? 1U : 0U) | ((type3 == 5U) ? 2U : 0U));
+                uop->aux   = sub4;
+            } else if (!is_dp && sub4 == 4U) {
+                uop->kind  = (uint8_t)FPU_UOP_F32_MOVA;
+                uop->src_a = fpu_decode_src_a(ra4, alu_a_fb, fmt_a, false);
+                uop->flags = va ? 1U : 0U;
+            } else if (!is_dp && (sub4 == 0U || sub4 == 1U || sub4 == 5U)) {
+                uop->kind  = (uint8_t)FPU_UOP_F32_PASS_NEG;
+                uop->src_a = (sub4 == 5U)
+                                 ? fpu_decode_src_b(rb4, alu_b_fb, fmt_b, false)
+                                 : fpu_decode_src_a(ra4, alu_a_fb, fmt_a, false);
+                uop->flags = (uint8_t)((va ? 4U : 0U) |
+                                       ((sub4 == 5U) ? 2U : 0U) |
+                                       ((sub4 == 1U) ? 1U : 0U));
+            } else {
+                uop->kind = (uint8_t)FPU_UOP_FPU_SLOW;
+            }
+            return;
+        }
+
+        case 2U: {
+            if (!rd_is_data) {
+                uop->kind = (uint8_t)FPU_UOP_FPU_SLOW;
+                return;
+            }
+            uop->src_a = fpu_decode_src_a(ra4, mul_a_fb, fmt_a, true);
+            uop->src_b = fpu_decode_src_b(rb4, mul_b_fb, fmt_b, true);
+            uint8_t fl = (uint8_t)((w >> 2) & 7U); /* va<<2 | vb<<1 | ny */
+            uop->flags = fl;
+            if (int_p) {
+                uop->kind = (uint8_t)FPU_UOP_INT_MUL;
+                uop->aux  = (type3 == 5U) ? 1U : 0U;
+            } else if (!is_dp) {
+                uop->kind = (fl == 0U)
+                                ? (uint8_t)FPU_UOP_F32_MUL
+                                : (uint8_t)FPU_UOP_F32_MUL_MOD;
+            } else {
+                uop->kind = (uint8_t)FPU_UOP_F64_MUL;
+                uop->aux  = type3;
+            }
+            return;
+        }
+
+        default:
+            uop->kind = (uint8_t)FPU_UOP_FPU_SLOW;
+            return;
+        }
+    }
+
+    switch (hi4) {
+    case 3U:
+        if (w == UINT32_C(0x38000000)) {
+            uop->kind = (uint8_t)FPU_UOP_RTS;
+        } else if (w == UINT32_C(0x3C000000)) {
+            uop->kind = (uint8_t)FPU_UOP_RTI;
+        } else {
+            uop->kind = (uint8_t)FPU_UOP_MASK;
+        }
+        return;
+
+    case 4U: /* LD indirect */
+    case 6U: /* LD direct */ {
+        bool     dir_p = (hi4 == 6U);
+        bool     is_dp = (((w >> 26) & 3U) == 3U);
+        uint32_t cnt   = (w >> 21) & 0x1FU;
+        if (cnt == 0U) cnt = 256U;
+        uint8_t  reg   = (uint8_t)((w >> 16) & 0x1FU);
+        uop->rd    = reg;
+        uop->imm16 = (uint16_t)cnt;
+        uop->flags = dir_p ? 1U : 0U;
+        uop->extra = (uint16_t)(w & 0xFFFFU);
+        if (is_dp) {
+            uop->kind = (uint8_t)FPU_UOP_LD_DP;
+        } else if (cnt == 1U && (((FPU_DATA_REG_MASK >> reg) & 1U) != 0U)) {
+            uop->kind = (uint8_t)(dir_p ? FPU_UOP_LD_DIR_SP1 : FPU_UOP_LD_IND_SP1);
+        } else if (cnt > 1U && (((uint32_t)reg + cnt <= 10U) ||
+                                (reg >= 16U && ((uint32_t)reg + cnt <= 26U)))) {
+            uop->kind = (uint8_t)(dir_p ? FPU_UOP_LD_DIR_SPN : FPU_UOP_LD_IND_SPN);
+        } else {
+            uop->kind = (uint8_t)FPU_UOP_LD_SP_GEN;
+            uop->aux  = (cnt == 1U && (reg == FPU_REG_MCADDR || reg == FPU_REG_LOOPCT)) ? 1U : 0U;
+        }
+        return;
+    }
+
+    case 5U: /* ST indirect */
+    case 7U: /* ST direct */ {
+        bool     dir_p = (hi4 == 7U);
+        bool     is_dp = (((w >> 26) & 3U) == 3U);
+        uint32_t cnt   = (w >> 21) & 0x1FU;
+        if (cnt == 0U) cnt = 256U;
+        uint8_t  reg   = (uint8_t)((w >> 16) & 0x1FU);
+        uop->rd    = reg;
+        uop->imm16 = (uint16_t)cnt;
+        uop->flags = dir_p ? 1U : 0U;
+        uop->extra = (uint16_t)(w & 0xFFFFU);
+        if (is_dp) {
+            uop->kind = (uint8_t)FPU_UOP_ST_DP;
+        } else if (cnt == 1U && reg != FPU_REG_STATUS) {
+            uop->kind = (uint8_t)(dir_p ? FPU_UOP_ST_DIR_SP1 : FPU_UOP_ST_IND_SP1);
+        } else if (cnt > 1U && (((uint32_t)reg + cnt <= 10U) ||
+                                (reg >= 16U && ((uint32_t)reg + cnt <= 26U)))) {
+            uop->kind = (uint8_t)(dir_p ? FPU_UOP_ST_DIR_SPN : FPU_UOP_ST_IND_SPN);
+        } else {
+            uop->kind = (uint8_t)FPU_UOP_ST_SP_GEN;
+        }
+        return;
+    }
+
+    case 8U: /* CJMP */
+    case 9U: /* CJSR */ {
+        bool call_p = (hi4 == 9U);
+        bool a_bit  = ((w >> 27) & 1U) != 0U;
+        bool c_bit  = ((w >> 21) & 1U) != 0U;
+        bool p_bit  = ((w >> 20) & 1U) != 0U;
+        bool d_bit  = ((w >> 19) & 1U) != 0U;
+        bool m_bit  = ((w >> 17) & 1U) != 0U;
+        uop->imm16  = (uint16_t)(w & 0xFFFFU);
+        uop->aux    = (uint8_t)((w >> 22) & 0x1FU);
+        uop->flags  = (uint8_t)((p_bit ? 1U : 0U) |
+                                (m_bit ? 2U : 0U) |
+                                (call_p ? 4U : 0U) |
+                                (a_bit ? 8U : 0U) |
+                                (c_bit ? 16U : 0U) |
+                                (d_bit ? 32U : 0U));
+        if (!call_p && a_bit && !m_bit) {
+            uop->kind = (uint8_t)FPU_UOP_BR_ALWAYS;
+        } else if (!call_p && !a_bit && !c_bit && d_bit && !m_bit) {
+            uop->kind = (uint8_t)FPU_UOP_BR_LOOP;
+        } else {
+            uop->kind = (uint8_t)FPU_UOP_BR_COND;
+        }
+        return;
+    }
+
+    case 10U:
+        if (((w >> 25) & 1U) != 0U) {
+            uop->kind = (uint8_t)FPU_UOP_LDMCADDR;
+        } else {
+            uop->kind  = (uint8_t)FPU_UOP_LDLCT;
+            uop->imm16 = (uint16_t)(w & 0xFFFFU);
+        }
+        return;
+
+    case 11U: {
+        bool     is_dp = (((w >> 26) & 3U) == 3U);
+        uint32_t cnt   = (w >> 21) & 0x1FU;
+        if (cnt == 0U) cnt = 256U;
+        uop->kind  = (uint8_t)FPU_UOP_MOVRR;
+        uop->rd    = (uint8_t)((w >> 16) & 0x1FU);
+        uop->src_c = (uint8_t)(w & 0x1FU);
+        uop->imm16 = (uint16_t)cnt;
+        uop->flags = is_dp ? 1U : 0U;
+        return;
+    }
+
+    default:
+        uop->kind = (uint8_t)FPU_UOP_NOOP_PIPE;
+        return;
+    }
+}
+
+/* ========================================================================== *
+ * 6. Exact Reference Slow Path for FPU Processing Ops                        *
+ * ========================================================================== */
+
+static FPU_NOINLINE uint32_t fpu_exec_fpu_op_slow(PhotonFpu *fpu, uint32_t w) {
+    if (w == 0U) {
         fpu_commit_pipe1(fpu);
         return 1U;
     }
@@ -578,8 +999,8 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
     bool     chain  = ((w >> 10) & 1U) != 0U;
     uint8_t  type3  = (uint8_t)((w >> 7) & 7U);
     uint8_t  grp    = (uint8_t)((w >> 5) & 3U);
-    bool     fast   = (fpu->config & FPU_CFG_FAST) != 0U;
-    uint32_t rnd    = fpu->config & FPU_CFG_RND_MASK;
+    bool     fast   = (fpu->reg_hi[FPU_REG_CONFIG] & FPU_CFG_FAST) != 0U;
+    uint32_t rnd    = fpu->reg_hi[FPU_REG_CONFIG] & FPU_CFG_RND_MASK;
 
     bool mul_a_fb = ((sel_op & 8U) == 0U);
     bool mul_b_fb = ((sel_op & 4U) == 0U);
@@ -587,7 +1008,6 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
     bool alu_b_fb = ((sel_op & 1U) == 0U);
 
     if (chain) {
-        /* Chained mode (bit 10 = 1): parallel multiplier + ALU */
         uint8_t fmt_a = (type3 >= 4U) ? 2U : (((type3 & 2U) != 0U) ? 1U : 0U);
         uint8_t fmt_b = (type3 >= 4U) ? 2U : (((type3 & 1U) != 0U) ? 1U : 0U);
         bool    is_dp = (type3 >= 1U && type3 <= 3U);
@@ -727,14 +1147,13 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
             a_st = fpu_finalize_status(fpu, a_st, false);
         }
 
-        fpu->mul_fb = m_res;
-        fpu->alu_fb = a_res;
+        fpu_write_slot64(fpu, FPU_REG_MUL_FB, m_res);
+        fpu_write_slot64(fpu, FPU_REG_ALU_FB, a_res);
         fpu_retire_result(fpu, rd5, out_m ? m_res : a_res, is_dp,
                           out_m ? m_st : a_st, true);
         return is_dp ? 2U : 1U;
     }
 
-    /* Non-chained mode (bit 10 = 0) */
     uint8_t fmt_a = (type3 >= 4U) ? 2U : (((type3 & 2U) != 0U) ? 1U : 0U);
     uint8_t fmt_b = (type3 >= 4U) ? 2U : (((type3 & 1U) != 0U) ? 1U : 0U);
     bool    is_dp = (type3 >= 1U && type3 <= 3U);
@@ -742,9 +1161,6 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
     bool    uns_p = (type3 == 5U);
 
     switch (grp) {
-    /* ---------------------------------------------------------------------- *
-     * grp = 0: 2-operand ALU arithmetic, compare, and integer logic          *
-     * ---------------------------------------------------------------------- */
     case 0U: {
         bool    va  = ((w >> 4) & 1U) != 0U;
         bool    vb  = ((w >> 3) & 1U) != 0U;
@@ -759,7 +1175,6 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
             uint32_t ub = (uint32_t)(b_raw >> 32);
 
             if (vb && !va) {
-                /* Logical ops: and/andnb/andna/nor/or/xor */
                 uint32_t res = 0U;
                 switch (w & 7U) {
                 case 0U: res = ua & ub; break;
@@ -771,13 +1186,13 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                 default: res = 0U; break;
                 }
                 uint32_t st = fpu_finalize_status(fpu, fpu_eval_int_status(res, false), false);
-                fpu->alu_fb = ((uint64_t)res) << 32;
-                fpu_retire_result(fpu, rd5, fpu->alu_fb, false, st, true);
+                uint64_t r64 = ((uint64_t)res) << 32;
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+                fpu_retire_result(fpu, rd5, r64, false, st, true);
                 return 1U;
             }
 
             if (op2 == 2U) {
-                /* Integer compare (ra - rb); rd is IGNORED! */
                 uint32_t st = 0U;
                 if (uns_p) {
                     if (ua < ub) st |= FPU_ST_N;
@@ -800,36 +1215,26 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
             uint32_t res = 0U;
             bool ovf = false;
             if (uns_p) {
-                if (op2 == 0U) {
-                    res = ua + ub;
-                    ovf = (res < ua);
-                } else if (op2 == 1U) {
-                    res = ua - ub;
-                    ovf = (ua < ub);
-                } else { /* op2 == 3: subrl (rb - ra) */
-                    res = ub - ua;
-                    ovf = (ub < ua);
-                }
+                if (op2 == 0U) { res = ua + ub; ovf = (res < ua); }
+                else if (op2 == 1U) { res = ua - ub; ovf = (ua < ub); }
+                else { res = ub - ua; ovf = (ub < ua); }
             } else {
                 int64_t sa = (int64_t)(int32_t)ua;
                 int64_t sb = (int64_t)(int32_t)ub;
                 if (va && sa < 0) sa = -sa;
                 if (vb && sb < 0) sb = -sb;
-                int64_t s = 0;
-                if (op2 == 0U) s = sa + sb;
-                else if (op2 == 1U) s = sa - sb;
-                else s = sb - sa;
+                int64_t s = (op2 == 0U) ? (sa + sb) : ((op2 == 1U) ? (sa - sb) : (sb - sa));
                 if (vy && s < 0) s = -s;
                 res = (uint32_t)s;
                 ovf = (s < INT32_MIN || s > INT32_MAX);
             }
             uint32_t st = fpu_finalize_status(fpu, fpu_eval_int_status(res, ovf), false);
-            fpu->alu_fb = ((uint64_t)res) << 32;
-            fpu_retire_result(fpu, rd5, fpu->alu_fb, false, st, true);
+            uint64_t r64 = ((uint64_t)res) << 32;
+            fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+            fpu_retire_result(fpu, rd5, r64, false, st, true);
             return 1U;
         }
 
-        /* Floating-point 2-op ALU */
         if (!is_dp) {
             uint32_t st = 0U;
             uint32_t ua = fpu_prep_f32_in((uint32_t)(a_raw >> 32), fast, &st);
@@ -846,32 +1251,24 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
             float fb = fpu_u32_to_f32(ub);
 
             if (op2 == 2U) {
-                /* FP single-precision compare; rd IGNORED */
-                if (a_nan || b_nan) {
-                    st |= FPU_ST_UNORD;
-                } else if (fa < fb) {
-                    st |= FPU_ST_N;
-                } else if (fa > fb) {
-                    st |= FPU_ST_GT;
-                } else {
-                    st |= FPU_ST_Z;
-                }
+                if (a_nan || b_nan) st |= FPU_ST_UNORD;
+                else if (fa < fb) st |= FPU_ST_N;
+                else if (fa > fb) st |= FPU_ST_GT;
+                else st |= FPU_ST_Z;
                 st = fpu_finalize_status(fpu, st, false);
                 fpu_retire_result(fpu, FPU_RD_NONE, 0U, false, st, true);
                 return 1U;
             }
 
-            float fr = 0.0f;
-            if (op2 == 0U) fr = fa + fb;
-            else if (op2 == 1U) fr = fa - fb;
-            else fr = fb - fa;
+            float fr = (op2 == 0U) ? (fa + fb) : ((op2 == 1U) ? (fa - fb) : (fb - fa));
             if (vy) fr = fabsf(fr);
 
             uint32_t ur = (a_nan || b_nan) ? FPU_SNAN_F32
                                            : fpu_finalize_f32_out(fr, fast, in_inf, &st);
             st = fpu_finalize_status(fpu, st, false);
-            fpu->alu_fb = ((uint64_t)ur) << 32;
-            fpu_retire_result(fpu, rd5, fpu->alu_fb, false, st, true);
+            uint64_t r64 = ((uint64_t)ur) << 32;
+            fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+            fpu_retire_result(fpu, rd5, r64, false, st, true);
             return 1U;
         } else {
             uint32_t st = 0U;
@@ -898,24 +1295,18 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                 return 1U;
             }
 
-            double dr = 0.0;
-            if (op2 == 0U) dr = da + db;
-            else if (op2 == 1U) dr = da - db;
-            else dr = db - da;
+            double dr = (op2 == 0U) ? (da + db) : ((op2 == 1U) ? (da - db) : (db - da));
             if (vy) dr = fabs(dr);
 
             uint64_t ur = (a_nan || b_nan) ? FPU_SNAN_F64
                                            : fpu_finalize_f64_out(dr, fast, in_inf, &st);
             st = fpu_finalize_status(fpu, st, false);
-            fpu->alu_fb = ur;
+            fpu_write_slot64(fpu, FPU_REG_ALU_FB, ur);
             fpu_retire_result(fpu, rd5, ur, true, st, true);
             return 1U;
         }
     }
 
-    /* ---------------------------------------------------------------------- *
-     * grp = 1: 1-op ALU (pass, neg, mova, compl, shifts, conversions, wrap)  *
-     * ---------------------------------------------------------------------- */
     case 1U: {
         bool    va   = ((w >> 4) & 1U) != 0U;
         uint8_t sub4 = (uint8_t)(w & 0x0FU);
@@ -928,10 +1319,9 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
             uint32_t ub = (uint32_t)(b_raw >> 32);
             uint32_t res = 0U;
             bool ovf = false;
-            /* CRITICAL: Shift count is right-aligned in SP exponent field: (rb >> 23) & 0x1F! */
             uint32_t sh = (ub >> 23) & 0x1FU;
             switch (sub4) {
-            case 0U: /* pass ra */
+            case 0U:
                 if (!uns_p && va) {
                     int64_t sa = (int64_t)(int32_t)ua;
                     if (sa < 0) sa = -sa;
@@ -941,7 +1331,7 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                     res = ua;
                 }
                 break;
-            case 1U: /* neg ra */
+            case 1U:
                 if (!uns_p && va) {
                     int64_t sa = (int64_t)(int32_t)ua;
                     if (sa < 0) sa = -sa;
@@ -953,10 +1343,8 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                     ovf = (!uns_p && ua == UINT32_C(0x80000000));
                 }
                 break;
-            case 2U: /* compl ra */
-                res = ~ua;
-                break;
-            case 5U: /* pass rb */
+            case 2U: res = ~ua; break;
+            case 5U:
                 if (!uns_p && va) {
                     int64_t sb = (int64_t)(int32_t)ub;
                     if (sb < 0) sb = -sb;
@@ -966,48 +1354,41 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                     res = ub;
                 }
                 break;
-            case 8U: /* sll */
-                res = (sh == 0U) ? ua : (ua << sh);
-                break;
-            case 9U: /* srl */
-                res = (sh == 0U) ? ua : (ua >> sh);
-                break;
-            case 13U: /* sra */
+            case 8U: res = (sh == 0U) ? ua : (ua << sh); break;
+            case 9U: res = (sh == 0U) ? ua : (ua >> sh); break;
+            case 13U:
                 if (sh == 0U) {
                     res = ua;
                 } else {
                     int32_t sa = (int32_t)ua;
-                    /* Portable arithmetic right shift without implementation-defined >> on negative */
                     uint32_t sign_fill = (sa < 0) ? (~UINT32_C(0) << (32U - sh)) : 0U;
                     res = (ua >> sh) | sign_fill;
                 }
                 break;
-            default:
-                res = ua;
-                break;
+            default: res = ua; break;
             }
             uint32_t st = fpu_finalize_status(fpu, fpu_eval_int_status(res, ovf), false);
-            fpu->alu_fb = ((uint64_t)res) << 32;
-            fpu_retire_result(fpu, rd5, fpu->alu_fb, false, st, true);
+            uint64_t r64 = ((uint64_t)res) << 32;
+            fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+            fpu_retire_result(fpu, rd5, r64, false, st, true);
             return 1U;
         }
 
-        /* Floating-point 1-op ALU & conversions */
         uint32_t st = 0U;
         switch (sub4) {
-        case 0U: /* pass ra */
-        case 1U: /* neg ra */
-        case 4U: /* mova ra (no status write!) */
-        case 5U: /* pass rb */ {
+        case 0U:
+        case 1U:
+        case 4U:
+        case 5U: {
             bool wr_st = (sub4 != 4U);
             uint64_t src_raw = (sub4 == 5U) ? b_raw : a_raw;
             if (!is_dp) {
                 uint32_t u = (uint32_t)(src_raw >> 32);
                 if (sub4 == 4U) {
-                    /* mova: raw copy (only clears sign if va), no NaN canonicalization or status */
                     if (va) u &= UINT32_C(0x7FFFFFFF);
-                    fpu->alu_fb = ((uint64_t)u) << 32;
-                    fpu_retire_result(fpu, rd5, fpu->alu_fb, false, 0U, false);
+                    uint64_t r64 = ((uint64_t)u) << 32;
+                    fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+                    fpu_retire_result(fpu, rd5, r64, false, 0U, false);
                     return 1U;
                 }
                 u = fpu_prep_f32_in(u, fast, &st);
@@ -1021,13 +1402,14 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                     u = fpu_finalize_f32_out(fpu_u32_to_f32(u), fast, in_inf, &st);
                 }
                 st = fpu_finalize_status(fpu, st, false);
-                fpu->alu_fb = ((uint64_t)u) << 32;
-                fpu_retire_result(fpu, rd5, fpu->alu_fb, false, st, wr_st);
+                uint64_t r64 = ((uint64_t)u) << 32;
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+                fpu_retire_result(fpu, rd5, r64, false, st, wr_st);
             } else {
                 uint64_t u = src_raw;
                 if (sub4 == 4U) {
                     if (va) u &= UINT64_C(0x7FFFFFFFFFFFFFFF);
-                    fpu->alu_fb = u;
+                    fpu_write_slot64(fpu, FPU_REG_ALU_FB, u);
                     fpu_retire_result(fpu, rd5, u, true, 0U, false);
                     return 1U;
                 }
@@ -1042,46 +1424,44 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                     u = fpu_finalize_f64_out(fpu_u64_to_f64(u), fast, in_inf, &st);
                 }
                 st = fpu_finalize_status(fpu, st, false);
-                fpu->alu_fb = u;
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, u);
                 fpu_retire_result(fpu, rd5, u, true, st, wr_st);
             }
             return 1U;
         }
-        case 2U: { /* itof (type3=0) / itod (type3=3) */
+        case 2U: {
             int32_t sa = (int32_t)(uint32_t)(fpu_read_src_a(fpu, ra4, alu_a_fb, 2U, false) >> 32);
             if (!is_dp) {
-                float fr = (float)sa;
-                uint32_t ur = fpu_finalize_f32_out(fr, fast, false, &st);
+                uint32_t ur = fpu_finalize_f32_out((float)sa, fast, false, &st);
                 st = fpu_finalize_status(fpu, st, false);
-                fpu->alu_fb = ((uint64_t)ur) << 32;
-                fpu_retire_result(fpu, rd5, fpu->alu_fb, false, st, true);
+                uint64_t r64 = ((uint64_t)ur) << 32;
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+                fpu_retire_result(fpu, rd5, r64, false, st, true);
             } else {
-                double dr = (double)sa;
-                uint64_t ur = fpu_finalize_f64_out(dr, fast, false, &st);
+                uint64_t ur = fpu_finalize_f64_out((double)sa, fast, false, &st);
                 st = fpu_finalize_status(fpu, st, false);
-                fpu->alu_fb = ur;
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, ur);
                 fpu_retire_result(fpu, rd5, ur, true, st, true);
             }
             return 1U;
         }
-        case 10U: { /* utof (type3=0) / utod (type3=3) */
+        case 10U: {
             uint32_t ua = (uint32_t)(fpu_read_src_a(fpu, ra4, alu_a_fb, 2U, false) >> 32);
             if (!is_dp) {
-                float fr = (float)ua;
-                uint32_t ur = fpu_finalize_f32_out(fr, fast, false, &st);
+                uint32_t ur = fpu_finalize_f32_out((float)ua, fast, false, &st);
                 st = fpu_finalize_status(fpu, st, false);
-                fpu->alu_fb = ((uint64_t)ur) << 32;
-                fpu_retire_result(fpu, rd5, fpu->alu_fb, false, st, true);
+                uint64_t r64 = ((uint64_t)ur) << 32;
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+                fpu_retire_result(fpu, rd5, r64, false, st, true);
             } else {
-                double dr = (double)ua;
-                uint64_t ur = fpu_finalize_f64_out(dr, fast, false, &st);
+                uint64_t ur = fpu_finalize_f64_out((double)ua, fast, false, &st);
                 st = fpu_finalize_status(fpu, st, false);
-                fpu->alu_fb = ur;
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, ur);
                 fpu_retire_result(fpu, rd5, ur, true, st, true);
             }
             return 1U;
         }
-        case 3U: { /* ftoi (type3=0) / dtoi (type3=3) */
+        case 3U: {
             double x = 0.0;
             bool is_nan = false;
             if (!is_dp) {
@@ -1103,23 +1483,18 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
             } else {
                 double r = fpu_round_integral(x, rnd);
                 if (r != x) st |= FPU_ST_X;
-                if (r > 2147483647.0) {
-                    res = UINT32_C(0x7FFFFFFF);
-                    ovf = true;
-                } else if (r < -2147483648.0) {
-                    res = UINT32_C(0x80000000);
-                    ovf = true;
-                } else {
-                    res = (uint32_t)(int32_t)r;
-                }
+                if (r > 2147483647.0) { res = UINT32_C(0x7FFFFFFF); ovf = true; }
+                else if (r < -2147483648.0) { res = UINT32_C(0x80000000); ovf = true; }
+                else { res = (uint32_t)(int32_t)r; }
             }
             st |= fpu_eval_int_status(res, ovf);
             st = fpu_finalize_status(fpu, st, false);
-            fpu->alu_fb = ((uint64_t)res) << 32;
-            fpu_retire_result(fpu, rd5, fpu->alu_fb, false, st, true);
+            uint64_t r64 = ((uint64_t)res) << 32;
+            fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+            fpu_retire_result(fpu, rd5, r64, false, st, true);
             return 1U;
         }
-        case 7U: { /* ftou (type3=0) / dtou (type3=3) */
+        case 7U: {
             double x = 0.0;
             bool is_nan = false;
             if (!is_dp) {
@@ -1141,25 +1516,19 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
             } else {
                 double r = fpu_round_integral(x, rnd);
                 if (r != x) st |= FPU_ST_X;
-                if (r < 0.0) {
-                    res = 0U;
-                    ovf = true;
-                } else if (r > 4294967295.0) {
-                    res = UINT32_C(0xFFFFFFFF);
-                    ovf = true;
-                } else {
-                    res = (uint32_t)r;
-                }
+                if (r < 0.0) { res = 0U; ovf = true; }
+                else if (r > 4294967295.0) { res = UINT32_C(0xFFFFFFFF); ovf = true; }
+                else { res = (uint32_t)r; }
             }
             st |= fpu_eval_int_status(res, ovf);
             st = fpu_finalize_status(fpu, st, false);
-            fpu->alu_fb = ((uint64_t)res) << 32;
-            fpu_retire_result(fpu, rd5, fpu->alu_fb, false, st, true);
+            uint64_t r64 = ((uint64_t)res) << 32;
+            fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+            fpu_retire_result(fpu, rd5, r64, false, st, true);
             return 1U;
         }
-        case 6U: { /* ftod (type3=0) / dtof (type3=3) */
+        case 6U: {
             if (!is_dp) {
-                /* ftod: SP -> DP */
                 uint32_t u = fpu_prep_f32_in((uint32_t)(a_raw >> 32), fast, &st);
                 uint64_t ur = 0U;
                 if (fpu_u32_is_nan(u)) {
@@ -1171,10 +1540,9 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                     ur = fpu_finalize_f64_out((double)fpu_u32_to_f32(u), fast, in_inf, &st);
                 }
                 st = fpu_finalize_status(fpu, st, false);
-                fpu->alu_fb = ur;
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, ur);
                 fpu_retire_result(fpu, rd5, ur, true, st, true);
             } else {
-                /* dtof: DP -> SP */
                 uint64_t u = fpu_prep_f64_in(a_raw, fast, &st);
                 uint32_t ur = 0U;
                 if (fpu_u64_is_nan(u)) {
@@ -1186,31 +1554,32 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                     ur = fpu_finalize_f32_out((float)fpu_u64_to_f64(u), fast, in_inf, &st);
                 }
                 st = fpu_finalize_status(fpu, st, false);
-                fpu->alu_fb = ((uint64_t)ur) << 32;
-                fpu_retire_result(fpu, rd5, fpu->alu_fb, false, st, true);
+                uint64_t r64 = ((uint64_t)ur) << 32;
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+                fpu_retire_result(fpu, rd5, r64, false, st, true);
             }
             return 1U;
         }
-        case 8U:  /* wrap */
-        case 12U: /* uwrapx */
-        case 13U: /* uwrapi */
-        case 14U: /* uwrapr */ {
-            /* Pass-through (denormals flushed in fast mode) */
+        case 8U:
+        case 12U:
+        case 13U:
+        case 14U: {
             if (!is_dp) {
                 uint32_t u = fpu_prep_f32_in((uint32_t)(a_raw >> 32), fast, &st);
                 bool in_inf = fpu_u32_is_inf(u);
                 if (va) u &= UINT32_C(0x7FFFFFFF);
                 u = fpu_finalize_f32_out(fpu_u32_to_f32(u), fast, in_inf, &st);
                 st = fpu_finalize_status(fpu, st, false);
-                fpu->alu_fb = ((uint64_t)u) << 32;
-                fpu_retire_result(fpu, rd5, fpu->alu_fb, false, st, true);
+                uint64_t r64 = ((uint64_t)u) << 32;
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, r64);
+                fpu_retire_result(fpu, rd5, r64, false, st, true);
             } else {
                 uint64_t u = fpu_prep_f64_in(a_raw, fast, &st);
                 bool in_inf = fpu_u64_is_inf(u);
                 if (va) u &= UINT64_C(0x7FFFFFFFFFFFFFFF);
                 u = fpu_finalize_f64_out(fpu_u64_to_f64(u), fast, in_inf, &st);
                 st = fpu_finalize_status(fpu, st, false);
-                fpu->alu_fb = u;
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, u);
                 fpu_retire_result(fpu, rd5, u, true, st, true);
             }
             return 1U;
@@ -1221,9 +1590,6 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
         }
     }
 
-    /* ---------------------------------------------------------------------- *
-     * grp = 2: Multiplier (mult)                                             *
-     * ---------------------------------------------------------------------- */
     case 2U: {
         bool va = ((w >> 4) & 1U) != 0U;
         bool vb = ((w >> 3) & 1U) != 0U;
@@ -1240,9 +1606,7 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
             if (uns_p) {
                 uint64_t p = (uint64_t)ua * (uint64_t)ub;
                 res = (uint32_t)p;
-                if (ny) {
-                    res = (uint32_t)(0U - res);
-                }
+                if (ny) res = (uint32_t)(0U - res);
                 ovf = (p > UINT32_MAX);
             } else {
                 int64_t sa = (int64_t)(int32_t)ua;
@@ -1255,8 +1619,9 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                 ovf = (p < INT32_MIN || p > INT32_MAX);
             }
             uint32_t st = fpu_finalize_status(fpu, fpu_eval_int_status(res, ovf), true);
-            fpu->mul_fb = ((uint64_t)res) << 32;
-            fpu_retire_result(fpu, rd5, fpu->mul_fb, false, st, true);
+            uint64_t r64 = ((uint64_t)res) << 32;
+            fpu_write_slot64(fpu, FPU_REG_MUL_FB, r64);
+            fpu_retire_result(fpu, rd5, r64, false, st, true);
             return 1U;
         }
 
@@ -1276,8 +1641,9 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
             uint32_t ur = (a_nan || b_nan) ? FPU_SNAN_F32
                                            : fpu_finalize_f32_out(fr, fast, in_inf, &st);
             st = fpu_finalize_status(fpu, st, true);
-            fpu->mul_fb = ((uint64_t)ur) << 32;
-            fpu_retire_result(fpu, rd5, fpu->mul_fb, false, st, true);
+            uint64_t r64 = ((uint64_t)ur) << 32;
+            fpu_write_slot64(fpu, FPU_REG_MUL_FB, r64);
+            fpu_retire_result(fpu, rd5, r64, false, st, true);
             return 1U;
         } else {
             uint32_t st = 0U;
@@ -1295,15 +1661,12 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
             uint64_t ur = (a_nan || b_nan) ? FPU_SNAN_F64
                                            : fpu_finalize_f64_out(dr, fast, in_inf, &st);
             st = fpu_finalize_status(fpu, st, true);
-            fpu->mul_fb = ur;
+            fpu_write_slot64(fpu, FPU_REG_MUL_FB, ur);
             fpu_retire_result(fpu, rd5, ur, true, st, true);
             return 2U;
         }
     }
 
-    /* ---------------------------------------------------------------------- *
-     * grp = 3: Multi-cycle Multiplier (div / sqrt)                           *
-     * ---------------------------------------------------------------------- */
     case 3U: {
         bool va     = ((w >> 4) & 1U) != 0U;
         bool sqrt_p = ((w >> 3) & 1U) != 0U;
@@ -1317,29 +1680,24 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
             uint32_t ub = (uint32_t)(b_raw >> 32);
             uint32_t res = 0U;
             uint32_t st = 0U;
+            fpu_write_slot64(fpu, FPU_REG_CT, 0U);
             if (sqrt_p) {
-                /* CT is used as temporary holding register per Section 4.5.2 */
-                fpu->ct = 0U;
                 if (!uns_p) {
                     int64_t sa = (int64_t)(int32_t)ua;
                     if (va && sa < 0) sa = -sa;
-                    if (sa < 0) {
-                        st |= FPU_ST_I;
-                        res = 0U;
-                    } else {
-                        res = (uint32_t)floor(sqrt((double)sa));
-                    }
+                    if (sa < 0) { st |= FPU_ST_I; res = 0U; }
+                    else { res = (uint32_t)floor(sqrt((double)sa)); }
                 } else {
                     res = (uint32_t)floor(sqrt((double)ua));
                 }
                 if (ny) res = (uint32_t)(0U - res);
                 st |= fpu_eval_int_status(res, false);
                 st = fpu_finalize_status(fpu, st, true);
-                fpu->mul_fb = ((uint64_t)res) << 32;
-                fpu_retire_result(fpu, rd5, fpu->mul_fb, false, st, true);
+                uint64_t r64 = ((uint64_t)res) << 32;
+                fpu_write_slot64(fpu, FPU_REG_MUL_FB, r64);
+                fpu_retire_result(fpu, rd5, r64, false, st, true);
                 return 20U;
             } else {
-                fpu->ct = 0U;
                 bool ovf = false;
                 if (ub == 0U) {
                     st |= FPU_ST_DIV0;
@@ -1358,8 +1716,9 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                 }
                 st |= fpu_eval_int_status(res, ovf);
                 st = fpu_finalize_status(fpu, st, true);
-                fpu->mul_fb = ((uint64_t)res) << 32;
-                fpu_retire_result(fpu, rd5, fpu->mul_fb, false, st, true);
+                uint64_t r64 = ((uint64_t)res) << 32;
+                fpu_write_slot64(fpu, FPU_REG_MUL_FB, r64);
+                fpu_retire_result(fpu, rd5, r64, false, st, true);
                 return 16U;
             }
         }
@@ -1383,8 +1742,9 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                     ur = fpu_finalize_f32_out(fr, fast, in_inf, &st);
                 }
                 st = fpu_finalize_status(fpu, st, true);
-                fpu->mul_fb = ((uint64_t)ur) << 32;
-                fpu_retire_result(fpu, rd5, fpu->mul_fb, false, st, true);
+                uint64_t r64 = ((uint64_t)ur) << 32;
+                fpu_write_slot64(fpu, FPU_REG_MUL_FB, r64);
+                fpu_retire_result(fpu, rd5, r64, false, st, true);
                 return 11U;
             } else {
                 uint32_t ub = fpu_prep_f32_in((uint32_t)(b_raw >> 32), fast, &st);
@@ -1405,9 +1765,7 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                         st |= FPU_ST_I;
                         ur = FPU_SNAN_F32;
                     } else {
-                        if (!a_inf) {
-                            st |= FPU_ST_DIV0;
-                        }
+                        if (!a_inf) st |= FPU_ST_DIV0;
                         uint32_t sgn = ((ua ^ ub) & UINT32_C(0x80000000)) ^
                                        (ny ? UINT32_C(0x80000000) : 0U);
                         ur = sgn | UINT32_C(0x7F800000);
@@ -1419,8 +1777,9 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                     ur = fpu_finalize_f32_out(fr, fast, in_inf, &st);
                 }
                 st = fpu_finalize_status(fpu, st, true);
-                fpu->mul_fb = ((uint64_t)ur) << 32;
-                fpu_retire_result(fpu, rd5, fpu->mul_fb, false, st, true);
+                uint64_t r64 = ((uint64_t)ur) << 32;
+                fpu_write_slot64(fpu, FPU_REG_MUL_FB, r64);
+                fpu_retire_result(fpu, rd5, r64, false, st, true);
                 return 8U;
             }
         } else {
@@ -1442,7 +1801,7 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                     ur = fpu_finalize_f64_out(dr, fast, in_inf, &st);
                 }
                 st = fpu_finalize_status(fpu, st, true);
-                fpu->mul_fb = ur;
+                fpu_write_slot64(fpu, FPU_REG_MUL_FB, ur);
                 fpu_retire_result(fpu, rd5, ur, true, st, true);
                 return 16U;
             } else {
@@ -1464,9 +1823,7 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                         st |= FPU_ST_I;
                         ur = FPU_SNAN_F64;
                     } else {
-                        if (!a_inf) {
-                            st |= FPU_ST_DIV0;
-                        }
+                        if (!a_inf) st |= FPU_ST_DIV0;
                         uint64_t sgn = ((ua ^ ub) & UINT64_C(0x8000000000000000)) ^
                                        (ny ? UINT64_C(0x8000000000000000) : 0U);
                         ur = sgn | UINT64_C(0x7FF0000000000000);
@@ -1478,7 +1835,7 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
                     ur = fpu_finalize_f64_out(dr, fast, in_inf, &st);
                 }
                 st = fpu_finalize_status(fpu, st, true);
-                fpu->mul_fb = ur;
+                fpu_write_slot64(fpu, FPU_REG_MUL_FB, ur);
                 fpu_retire_result(fpu, rd5, ur, true, st, true);
                 return 13U;
             }
@@ -1491,34 +1848,1086 @@ static uint32_t fpu_exec_fpu_op(PhotonFpu *fpu, uint32_t w) {
 }
 
 /* ========================================================================== *
- * 6. Stack Helpers (SUBADD0 / SUBADD1 2-Deep LIFO, Section 4.5.6)            *
+ * 7. Stack & Cold Sequencer Helpers                                          *
  * ========================================================================== */
 
-static void fpu_stack_push(PhotonFpu *fpu, uint32_t ret_addr) {
+static inline void fpu_stack_push(PhotonFpu *fpu, uint32_t ret_addr) {
     uint32_t entry = (ret_addr & UINT32_C(0x1FFFF)) | UINT32_C(0x80000000);
-    if ((fpu->subadd[0] & UINT32_C(0x80000000)) != 0U) {
-        fpu->subadd[0] &= ~UINT32_C(0x80000000);
-        fpu->subadd[1] = entry;
+    if ((fpu->reg_hi[FPU_REG_SUBADD0] & UINT32_C(0x80000000)) != 0U) {
+        fpu->reg_hi[FPU_REG_SUBADD0] &= ~UINT32_C(0x80000000);
+        fpu->reg_hi[FPU_REG_SUBADD1] = entry;
     } else {
-        fpu->subadd[1] &= ~UINT32_C(0x80000000);
-        fpu->subadd[0] = entry;
+        fpu->reg_hi[FPU_REG_SUBADD1] &= ~UINT32_C(0x80000000);
+        fpu->reg_hi[FPU_REG_SUBADD0] = entry;
     }
 }
 
-static uint16_t fpu_stack_pop(PhotonFpu *fpu) {
-    if ((fpu->subadd[1] & UINT32_C(0x80000000)) != 0U) {
-        uint16_t ret = (uint16_t)(fpu->subadd[1] & 0xFFFFU);
-        fpu->subadd[1] &= ~UINT32_C(0x80000000);
-        fpu->subadd[0] |= UINT32_C(0x80000000);
+static inline uint16_t fpu_stack_pop(PhotonFpu *fpu) {
+    if ((fpu->reg_hi[FPU_REG_SUBADD1] & UINT32_C(0x80000000)) != 0U) {
+        uint16_t ret = (uint16_t)(fpu->reg_hi[FPU_REG_SUBADD1] & 0xFFFFU);
+        fpu->reg_hi[FPU_REG_SUBADD1] &= ~UINT32_C(0x80000000);
+        fpu->reg_hi[FPU_REG_SUBADD0] |= UINT32_C(0x80000000);
         return ret;
     }
-    uint16_t ret = (uint16_t)(fpu->subadd[0] & 0xFFFFU);
-    fpu->subadd[0] &= ~UINT32_C(0x80000000);
+    uint16_t ret = (uint16_t)(fpu->reg_hi[FPU_REG_SUBADD0] & 0xFFFFU);
+    fpu->reg_hi[FPU_REG_SUBADD0] &= ~UINT32_C(0x80000000);
     return ret;
 }
 
+static FPU_NOINLINE void fpu_exec_mask_slow(PhotonFpu *fpu, uint32_t w) {
+    if (((w >> 27) & 1U) != 0U) {
+        return;
+    }
+    uint32_t st = fpu->reg_hi[FPU_REG_STATUS];
+    if (((w >> 26) & 1U) != 0U) {
+        st &= ~(FPU_ST_INTENHW | FPU_ST_INTENED | FPU_ST_INTENSW | FPU_ST_HINT);
+        if ((fpu->saved_imask & 1U) != 0U) st |= FPU_ST_INTENHW;
+        if ((fpu->saved_imask & 2U) != 0U) st |= FPU_ST_INTENED;
+        if ((fpu->saved_imask & 4U) != 0U) st |= FPU_ST_INTENSW;
+    }
+    if (((w >> 25) & 1U) != 0U) {
+        fpu->saved_imask = (uint8_t)(
+            (((st & FPU_ST_INTENHW) != 0U) ? 1U : 0U) |
+            (((st & FPU_ST_INTENED) != 0U) ? 2U : 0U) |
+            (((st & FPU_ST_INTENSW) != 0U) ? 4U : 0U));
+        st &= ~(FPU_ST_INTENHW | FPU_ST_INTENED | FPU_ST_INTENSW);
+    }
+    if ((fpu->reg_hi[FPU_REG_CONFIG] & FPU_CFG_LADCFG) == 0U) {
+        if (((w >> 24) & 1U) != 0U) fpu->coint_low = false;
+        if (((w >> 23) & 1U) != 0U) fpu->coint_low = true;
+    }
+    if (((w >> 22) & 1U) != 0U) fpu->cordy_low = false;
+    if (((w >> 21) & 1U) != 0U) fpu->cordy_low = true;
+    if (((w >> 20) & 1U) != 0U) st |= FPU_ST_INTFLG;
+    if (((w >> 19) & 1U) != 0U) st |= FPU_ST_INTENHW;
+    if (((w >> 18) & 1U) != 0U) st &= ~FPU_ST_INTENHW;
+    if (((w >> 17) & 1U) != 0U) st |= FPU_ST_INTENSW;
+    if (((w >> 16) & 1U) != 0U) st &= ~FPU_ST_INTENSW;
+    if (((w >> 15) & 1U) != 0U) st |= FPU_ST_INTENED;
+    if (((w >> 14) & 1U) != 0U) st &= ~FPU_ST_INTENED;
+    fpu->reg_hi[FPU_REG_STATUS] = st;
+}
+
+static FPU_NOINLINE uint32_t fpu_exec_ld_dp_slow(PhotonFpu *fpu, const FpuMicroOp *uop,
+                                                 const uint32_t *scratchpad) {
+    bool     dir_p     = (uop->flags != 0U);
+    uint32_t cnt       = (uint32_t)uop->imm16;
+    uint8_t  reg       = uop->rd;
+    uint32_t addr      = dir_p ? (uint32_t)uop->extra
+                               : (fpu->reg_hi[FPU_REG_MCADDR] & 0xFFFFU);
+    bool     lsh_first = (fpu->reg_hi[FPU_REG_CONFIG] & FPU_CFG_LOAD) != 0U;
+
+    for (uint32_t i = 0U; i < cnt; i++) {
+        uint32_t w0 = fpu_spad_read(scratchpad, addr);
+        uint32_t w1 = fpu_spad_read(scratchpad, addr + 1U);
+        uint64_t v64 = lsh_first
+                           ? (((uint64_t)w1 << 32) | (uint64_t)w0)
+                           : (((uint64_t)w0 << 32) | (uint64_t)w1);
+        fpu_write_reg64(fpu, reg, v64);
+        addr = (addr + 2U) & 0xFFFFU;
+        if (!dir_p) {
+            fpu->reg_hi[FPU_REG_MCADDR] =
+                (fpu->reg_hi[FPU_REG_MCADDR] + 2U) & UINT32_C(0x1FFFF);
+        }
+        reg = fpu_next_move_reg(reg);
+    }
+    return (2U * cnt) + 1U;
+}
+
+static FPU_NOINLINE uint32_t fpu_exec_st_dp_slow(PhotonFpu *fpu, const FpuMicroOp *uop,
+                                                 uint32_t *scratchpad, uint64_t *bulk_dirty) {
+    bool     dir_p     = (uop->flags != 0U);
+    uint32_t cnt       = (uint32_t)uop->imm16;
+    uint8_t  reg       = uop->rd;
+    uint32_t addr      = dir_p ? (uint32_t)uop->extra
+                               : (fpu->reg_hi[FPU_REG_MCADDR] & 0xFFFFU);
+    bool     lsh_first = (fpu->reg_hi[FPU_REG_CONFIG] & FPU_CFG_LOAD) != 0U;
+
+    for (uint32_t i = 0U; i < cnt; i++) {
+        uint64_t v64 = fpu_read_reg64(fpu, reg);
+        uint32_t msh = (uint32_t)(v64 >> 32);
+        uint32_t lsh = (uint32_t)(v64 & UINT32_C(0xFFFFFFFF));
+        fpu_spad_write(scratchpad, bulk_dirty, addr,      lsh_first ? lsh : msh);
+        fpu_spad_write(scratchpad, bulk_dirty, addr + 1U, lsh_first ? msh : lsh);
+        addr = (addr + 2U) & 0xFFFFU;
+        if (!dir_p) {
+            fpu->reg_hi[FPU_REG_MCADDR] =
+                (fpu->reg_hi[FPU_REG_MCADDR] + 2U) & UINT32_C(0x1FFFF);
+        }
+        reg = fpu_next_move_reg(reg);
+    }
+    return (2U * cnt) + 1U;
+}
+
+static FPU_NOINLINE uint32_t fpu_exec_movrr_slow(PhotonFpu *fpu, const FpuMicroOp *uop) {
+    bool     is_dp = (uop->flags != 0U);
+    uint32_t cnt   = (uint32_t)uop->imm16;
+    uint8_t  src   = uop->rd;
+    uint8_t  dst   = uop->src_c;
+    for (uint32_t i = 0U; i < cnt; i++) {
+        if (is_dp) {
+            fpu_write_reg64(fpu, dst, fpu_read_reg64(fpu, src));
+        } else {
+            fpu_write_reg32(fpu, dst, fpu_read_reg32(fpu, src));
+        }
+        src = fpu_next_move_reg(src);
+        dst = fpu_next_move_reg(dst);
+    }
+    return (is_dp ? (2U * cnt) : cnt) + 1U;
+}
+
 /* ========================================================================== *
- * 7. Public Core Interface (Declared in emu/src/ft_internal.h)               *
+ * 8. Specialized Flowthrough Fast Loop (PIPES1=1, ONEFILE=0, RND=0, !pipe1)  *
+ * ========================================================================== */
+
+#define FPU_FLOW_CFG_MASK (FPU_CFG_PIPES1 | FPU_CFG_ONEFILE | FPU_CFG_RND_MASK)
+
+static inline bool fpu_in_flow_fast_mode(const PhotonFpu *fpu) {
+    return ((fpu->reg_hi[FPU_REG_CONFIG] & FPU_FLOW_CFG_MASK) == FPU_CFG_PIPES1) &&
+           !fpu->pipe1_valid;
+}
+
+static FPU_NOINLINE uint32_t fpu_exec_f64_flow_fast(PhotonFpu *fpu, const FpuMicroOp *uop,
+                                                    uint32_t *io_st_arith) {
+    uint32_t *reg_hi = fpu->reg_hi;
+    switch (uop->kind) {
+    case FPU_UOP_F64_ALU2: {
+        uint8_t type3 = (uint8_t)(uop->aux >> 2);
+        uint8_t op2   = (uint8_t)(uop->aux & 3U);
+        bool a_ok, b_ok;
+        uint64_t ua, ub;
+        if ((type3 & 2U) != 0U) {
+            ua   = fpu_read_slot64(fpu, uop->src_a);
+            a_ok = fpu_u64_is_normal_or_zero(ua);
+        } else {
+            uint32_t u32 = reg_hi[uop->src_a];
+            a_ok = fpu_u32_is_normal_or_zero(u32);
+            ua   = a_ok ? fpu_f64_to_u64((double)fpu_u32_to_f32(u32)) : 0U;
+        }
+        if ((type3 & 1U) != 0U) {
+            ub   = fpu_read_slot64(fpu, uop->src_b);
+            b_ok = fpu_u64_is_normal_or_zero(ub);
+        } else {
+            uint32_t u32 = reg_hi[uop->src_b];
+            b_ok = fpu_u32_is_normal_or_zero(u32);
+            ub   = b_ok ? fpu_f64_to_u64((double)fpu_u32_to_f32(u32)) : 0U;
+        }
+        if (FT_LIKELY(a_ok & b_ok)) {
+            uint8_t fl = uop->flags;
+            if (FT_UNLIKELY(fl != 0U)) {
+                if ((fl & 4U) != 0U) ua &= UINT64_C(0x7FFFFFFFFFFFFFFF);
+                if ((fl & 2U) != 0U) ub &= UINT64_C(0x7FFFFFFFFFFFFFFF);
+            }
+            double da = fpu_u64_to_f64(ua);
+            double db = fpu_u64_to_f64(ub);
+            if (op2 == 2U) {
+                *io_st_arith = (da < db) ? (FPU_ST_N | FPU_ST_NXOROV)
+                                         : ((da > db) ? FPU_ST_GT : FPU_ST_Z);
+                return 1U;
+            }
+            double dr = (op2 == 0U) ? (da + db) : ((op2 == 1U) ? (da - db) : (db - da));
+            uint64_t ur = fpu_f64_to_u64(dr);
+            if (FT_UNLIKELY((fl & 1U) != 0U)) ur &= UINT64_C(0x7FFFFFFFFFFFFFFF);
+            uint64_t mag = ur & UINT64_C(0x7FFFFFFFFFFFFFFF);
+            if (FT_LIKELY(fpu_u64_mag_is_normal_or_zero(mag))) {
+                fpu_write_slot64(fpu, FPU_REG_ALU_FB, ur);
+                fpu_write_slot64(fpu, uop->rd, ur);
+                uint32_t sgn = (uint32_t)(ur >> 32) & FPU_ST_N;
+                *io_st_arith = (mag == 0U) ? FPU_ST_Z : (sgn | (sgn >> 17));
+                return 1U;
+            }
+        }
+        return 0U; /* Fallback to slow path */
+    }
+    case FPU_UOP_F64_MUL: {
+        uint8_t type3 = uop->aux;
+        bool a_ok, b_ok;
+        uint64_t ua, ub;
+        if ((type3 & 2U) != 0U) {
+            ua   = fpu_read_slot64(fpu, uop->src_a);
+            a_ok = fpu_u64_is_normal_or_zero(ua);
+        } else {
+            uint32_t u32 = reg_hi[uop->src_a];
+            a_ok = fpu_u32_is_normal_or_zero(u32);
+            ua   = a_ok ? fpu_f64_to_u64((double)fpu_u32_to_f32(u32)) : 0U;
+        }
+        if ((type3 & 1U) != 0U) {
+            ub   = fpu_read_slot64(fpu, uop->src_b);
+            b_ok = fpu_u64_is_normal_or_zero(ub);
+        } else {
+            uint32_t u32 = reg_hi[uop->src_b];
+            b_ok = fpu_u32_is_normal_or_zero(u32);
+            ub   = b_ok ? fpu_f64_to_u64((double)fpu_u32_to_f32(u32)) : 0U;
+        }
+        if (FT_LIKELY(a_ok & b_ok)) {
+            uint8_t fl = uop->flags;
+            if (FT_UNLIKELY(fl != 0U)) {
+                if ((fl & 4U) != 0U) ua &= UINT64_C(0x7FFFFFFFFFFFFFFF);
+                if ((fl & 2U) != 0U) ub &= UINT64_C(0x7FFFFFFFFFFFFFFF);
+            }
+            uint64_t ur = fpu_f64_to_u64(fpu_u64_to_f64(ua) * fpu_u64_to_f64(ub));
+            if (FT_UNLIKELY((fl & 1U) != 0U)) ur ^= UINT64_C(0x8000000000000000);
+            uint64_t mag = ur & UINT64_C(0x7FFFFFFFFFFFFFFF);
+            if (FT_LIKELY(fpu_u64_mag_is_normal_or_zero(mag))) {
+                fpu_write_slot64(fpu, FPU_REG_MUL_FB, ur);
+                fpu_write_slot64(fpu, uop->rd, ur);
+                uint32_t sgn = (uint32_t)(ur >> 32) & FPU_ST_N;
+                *io_st_arith = (mag == 0U) ? FPU_ST_Z : (sgn | (sgn >> 17));
+                return 2U;
+            }
+        }
+        return 0U;
+    }
+    case FPU_UOP_F64_CHAIN: {
+        if (FT_LIKELY(uop->flags == 3U)) {
+            uint64_t uma = fpu_read_slot64(fpu, uop->src_a);
+            uint64_t umb = fpu_read_slot64(fpu, uop->src_b);
+            uint64_t uaa = fpu_read_slot64(fpu, uop->src_c);
+            uint64_t uab = fpu_read_slot64(fpu, uop->src_d);
+            if (FT_LIKELY(fpu_u64_is_normal_or_zero(uma) &
+                          fpu_u64_is_normal_or_zero(umb) &
+                          fpu_u64_is_normal_or_zero(uaa) &
+                          fpu_u64_is_normal_or_zero(uab))) {
+                uint8_t aux = uop->aux;
+                double ma = fpu_u64_to_f64(uma);
+                double mb = fpu_u64_to_f64(umb);
+                double aa = fpu_u64_to_f64(uaa);
+                double ab = fpu_u64_to_f64(uab);
+                double mr = ((aux & 0x10U) != 0U) ? ma : (ma * mb);
+                double ar;
+                if (FT_LIKELY((aux & 0x20U) == 0U)) {
+                    switch (aux & 3U) {
+                    case 0U: ar = aa + ab; break;
+                    case 1U: ar = aa - ab; break;
+                    case 2U: ar = 2.0 - aa; break;
+                    default: ar = ab - aa; break;
+                    }
+                } else {
+                    ar = ((aux & 3U) == 3U) ? -aa : aa;
+                }
+                uint64_t umr = fpu_f64_to_u64(mr);
+                uint64_t uar = fpu_f64_to_u64(ar);
+                if (FT_UNLIKELY((aux & 0x04U) != 0U)) umr ^= UINT64_C(0x8000000000000000);
+                if (FT_UNLIKELY((aux & 0x08U) != 0U)) uar ^= UINT64_C(0x8000000000000000);
+                uint64_t mmag = umr & UINT64_C(0x7FFFFFFFFFFFFFFF);
+                uint64_t amag = uar & UINT64_C(0x7FFFFFFFFFFFFFFF);
+                if (FT_LIKELY(fpu_u64_mag_is_normal_or_zero(mmag) &
+                              fpu_u64_mag_is_normal_or_zero(amag))) {
+                    fpu_write_slot64(fpu, FPU_REG_MUL_FB, umr);
+                    fpu_write_slot64(fpu, FPU_REG_ALU_FB, uar);
+                    bool out_m = ((aux & 0x40U) != 0U);
+                    uint64_t sel_u   = out_m ? umr : uar;
+                    uint64_t sel_mag = out_m ? mmag : amag;
+                    fpu_write_slot64(fpu, uop->rd, sel_u);
+                    uint32_t sgn = (uint32_t)(sel_u >> 32) & FPU_ST_N;
+                    *io_st_arith = (sel_mag == 0U) ? FPU_ST_Z : (sgn | (sgn >> 17));
+                    return 2U;
+                }
+            }
+        }
+        return 0U;
+    }
+    default:
+        return 0U;
+    }
+}
+
+static inline uint64_t fpu_compute_norm_mask(const uint32_t *reg_hi) {
+    uint64_t m = FPU_NORM_CONST_MASK;
+    for (uint32_t i = 0U; i < 12U; i++) {
+        m |= ((uint64_t)fpu_u32_is_normal_or_zero(reg_hi[i]) << i);
+    }
+    for (uint32_t i = FPU_REG_RB_BASE; i < FPU_REG_RB_BASE + 10U; i++) {
+        m |= ((uint64_t)fpu_u32_is_normal_or_zero(reg_hi[i]) << i);
+    }
+    m |= ((uint64_t)fpu_u32_is_normal_or_zero(reg_hi[FPU_REG_ALU_FB]) << FPU_REG_ALU_FB);
+    m |= ((uint64_t)fpu_u32_is_normal_or_zero(reg_hi[FPU_REG_MUL_FB]) << FPU_REG_MUL_FB);
+    return m;
+}
+
+#if FPU_JIT_X64_ENABLED
+#  include "ft_fpu_jit_x64.inc"
+#endif
+
+static uint32_t ft_fpu_step_flowthrough(PhotonFpu *fpu, uint32_t *scratchpad,
+                                        uint64_t *bulk_dirty, uint32_t cycles,
+                                        uint32_t spent) {
+    uint32_t   *reg_hi      = fpu->reg_hi;
+    FpuMicroOp *cache       = fpu->uop_cache;
+    uint32_t    pc          = (uint32_t)fpu->pc;
+    uint32_t    start_spent = spent;
+    uint32_t    st_ctrl     = reg_hi[FPU_REG_STATUS] & ~FPU_ST_ARITH_MASK;
+    uint32_t    st_arith    = reg_hi[FPU_REG_STATUS] & FPU_ST_ARITH_MASK;
+    uint32_t    st_lazy_u32 = 0U;
+    uint8_t     st_lazy     = 0U;
+    uint64_t    norm_mask   = fpu->norm_mask_valid ? fpu->norm_mask
+                                                   : fpu_compute_norm_mask(reg_hi);
+#if FPU_JIT_X64_ENABLED
+    bool        jit_try     = true;
+    bool        jit_val     = true;
+#endif
+
+    while (spent < cycles) {
+#if FPU_JIT_X64_ENABLED
+        if (FT_LIKELY(jit_try)) {
+            int jrc = fpu_jit_run_flowthrough(fpu, scratchpad, bulk_dirty, cycles,
+                                              &pc, &spent, st_ctrl, &st_arith,
+                                              &st_lazy_u32, &st_lazy, &norm_mask, jit_val);
+            jit_val = false;
+            if (FT_LIKELY(jrc == 0)) {
+                goto exit_to_general;
+            }
+            if (jrc == 1) {
+                st_arith = fpu_materialize_lazy_st(st_lazy, st_lazy_u32, st_arith);
+                reg_hi[FPU_REG_STATUS] = st_ctrl | st_arith;
+                fpu->norm_mask       = norm_mask;
+                fpu->norm_mask_valid = true;
+                fpu->pc = (uint16_t)pc;
+                fpu->cycle_count += (uint64_t)(cycles - start_spent);
+                return cycles;
+            }
+            if (jrc == 2) {
+                jit_try = false;
+            } else {
+                jit_val = true; /* Re-validate only if C step below could write scratchpad */
+            }
+        }
+#endif
+        fpu->norm_mask_valid = false;
+        uint32_t    w   = scratchpad[pc & (FT_SPAD_WORDS - 1U)];
+        FpuMicroOp *uop = &cache[pc & FPU_UOP_CACHE_MASK];
+        if (FT_UNLIKELY(uop->raw != w)) {
+            fpu_decode_uop(uop, w);
+        }
+
+        switch (uop->kind) {
+        case FPU_UOP_NOP:
+        case FPU_UOP_NOOP_PIPE:
+            pc += 1U;
+            spent += 1U;
+            continue;
+
+        case FPU_UOP_F32_ADD: {
+            uint8_t sa = uop->src_a;
+            uint8_t sb = uop->src_b;
+            if (FT_UNLIKELY((((norm_mask >> sa) & (norm_mask >> sb)) & 1U) == 0U)) {
+                goto slow_fpu;
+            }
+            uint32_t ur = fpu_f32_to_u32(fpu_load_f32(reg_hi, sa) + fpu_load_f32(reg_hi, sb));
+            if (FT_LIKELY(fpu_u32_is_normal_or_zero(ur))) {
+                uint8_t rd = uop->rd;
+                reg_hi[FPU_REG_ALU_FB] = ur;
+                reg_hi[rd]             = ur;
+                norm_mask |= (UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_ALU_FB);
+                st_lazy     = 1U;
+                st_lazy_u32 = ur;
+                pc += 1U;
+                spent += 1U;
+                continue;
+            }
+            goto slow_fpu;
+        }
+
+        case FPU_UOP_F32_SUB: {
+            uint8_t sa = uop->src_a;
+            uint8_t sb = uop->src_b;
+            if (FT_UNLIKELY((((norm_mask >> sa) & (norm_mask >> sb)) & 1U) == 0U)) {
+                goto slow_fpu;
+            }
+            uint32_t ur = fpu_f32_to_u32(fpu_load_f32(reg_hi, sa) - fpu_load_f32(reg_hi, sb));
+            if (FT_LIKELY(fpu_u32_is_normal_or_zero(ur))) {
+                uint8_t rd = uop->rd;
+                reg_hi[FPU_REG_ALU_FB] = ur;
+                reg_hi[rd]             = ur;
+                norm_mask |= (UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_ALU_FB);
+                st_lazy     = 1U;
+                st_lazy_u32 = ur;
+                pc += 1U;
+                spent += 1U;
+                continue;
+            }
+            goto slow_fpu;
+        }
+
+        case FPU_UOP_F32_SUBR: {
+            uint8_t sa = uop->src_a;
+            uint8_t sb = uop->src_b;
+            if (FT_UNLIKELY((((norm_mask >> sa) & (norm_mask >> sb)) & 1U) == 0U)) {
+                goto slow_fpu;
+            }
+            uint32_t ur = fpu_f32_to_u32(fpu_load_f32(reg_hi, sb) - fpu_load_f32(reg_hi, sa));
+            if (FT_LIKELY(fpu_u32_is_normal_or_zero(ur))) {
+                uint8_t rd = uop->rd;
+                reg_hi[FPU_REG_ALU_FB] = ur;
+                reg_hi[rd]             = ur;
+                norm_mask |= (UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_ALU_FB);
+                st_lazy     = 1U;
+                st_lazy_u32 = ur;
+                pc += 1U;
+                spent += 1U;
+                continue;
+            }
+            goto slow_fpu;
+        }
+
+        case FPU_UOP_F32_MUL: {
+            uint8_t sa = uop->src_a;
+            uint8_t sb = uop->src_b;
+            if (FT_UNLIKELY((((norm_mask >> sa) & (norm_mask >> sb)) & 1U) == 0U)) {
+                goto slow_fpu;
+            }
+            uint32_t ur = fpu_f32_to_u32(fpu_load_f32(reg_hi, sa) * fpu_load_f32(reg_hi, sb));
+            if (FT_LIKELY(fpu_u32_is_normal_or_zero(ur))) {
+                uint8_t rd = uop->rd;
+                reg_hi[FPU_REG_MUL_FB] = ur;
+                reg_hi[rd]             = ur;
+                norm_mask |= (UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_MUL_FB);
+                st_lazy     = 1U;
+                st_lazy_u32 = ur;
+                pc += 1U;
+                spent += 1U;
+                continue;
+            }
+            goto slow_fpu;
+        }
+
+        case FPU_UOP_F32_CMP: {
+            uint8_t sa = uop->src_a;
+            uint8_t sb = uop->src_b;
+            if (FT_UNLIKELY((((norm_mask >> sa) & (norm_mask >> sb)) & 1U) == 0U)) {
+                goto slow_fpu;
+            }
+            float fa = fpu_load_f32(reg_hi, sa);
+            float fb = fpu_load_f32(reg_hi, sb);
+            st_lazy  = 0U;
+            st_arith = (fa < fb) ? (FPU_ST_N | FPU_ST_NXOROV)
+                                 : ((fa > fb) ? FPU_ST_GT : FPU_ST_Z);
+            pc += 1U;
+            spent += 1U;
+            continue;
+        }
+
+        case FPU_UOP_F32_ALU2_MOD: {
+            uint32_t ua = reg_hi[uop->src_a];
+            uint32_t ub = reg_hi[uop->src_b];
+            if (FT_LIKELY(fpu_u32_is_normal_or_zero(ua) &
+                          fpu_u32_is_normal_or_zero(ub))) {
+                uint8_t fl = uop->flags;
+                if ((fl & 4U) != 0U) ua &= UINT32_C(0x7FFFFFFF);
+                if ((fl & 2U) != 0U) ub &= UINT32_C(0x7FFFFFFF);
+                float fa = fpu_u32_to_f32(ua);
+                float fb = fpu_u32_to_f32(ub);
+                uint8_t op2 = uop->aux;
+                if (op2 == 2U) {
+                    st_lazy  = 0U;
+                    st_arith = (fa < fb) ? (FPU_ST_N | FPU_ST_NXOROV)
+                                         : ((fa > fb) ? FPU_ST_GT : FPU_ST_Z);
+                    pc += 1U;
+                    spent += 1U;
+                    continue;
+                }
+                float fr = (op2 == 0U) ? (fa + fb) : ((op2 == 1U) ? (fa - fb) : (fb - fa));
+                uint32_t ur = fpu_f32_to_u32(fr);
+                if ((fl & 1U) != 0U) ur &= UINT32_C(0x7FFFFFFF);
+                if (FT_LIKELY(fpu_u32_is_normal_or_zero(ur))) {
+                    uint8_t rd = uop->rd;
+                    reg_hi[FPU_REG_ALU_FB] = ur;
+                    reg_hi[rd]             = ur;
+                    norm_mask |= (UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_ALU_FB);
+                    st_lazy     = 1U;
+                    st_lazy_u32 = ur;
+                    pc += 1U;
+                    spent += 1U;
+                    continue;
+                }
+            }
+            goto slow_fpu;
+        }
+
+        case FPU_UOP_F32_MUL_MOD: {
+            uint32_t ua = reg_hi[uop->src_a];
+            uint32_t ub = reg_hi[uop->src_b];
+            if (FT_LIKELY(fpu_u32_is_normal_or_zero(ua) &
+                          fpu_u32_is_normal_or_zero(ub))) {
+                uint8_t fl = uop->flags;
+                if ((fl & 4U) != 0U) ua &= UINT32_C(0x7FFFFFFF);
+                if ((fl & 2U) != 0U) ub &= UINT32_C(0x7FFFFFFF);
+                uint32_t ur = fpu_f32_to_u32(fpu_u32_to_f32(ua) * fpu_u32_to_f32(ub));
+                if ((fl & 1U) != 0U) ur ^= UINT32_C(0x80000000);
+                if (FT_LIKELY(fpu_u32_is_normal_or_zero(ur))) {
+                    uint8_t rd = uop->rd;
+                    reg_hi[FPU_REG_MUL_FB] = ur;
+                    reg_hi[rd]             = ur;
+                    norm_mask |= (UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_MUL_FB);
+                    st_lazy     = 1U;
+                    st_lazy_u32 = ur;
+                    pc += 1U;
+                    spent += 1U;
+                    continue;
+                }
+            }
+            goto slow_fpu;
+        }
+
+        case FPU_UOP_F32_CHAIN: {
+            uint8_t sa = uop->src_a, sb = uop->src_b;
+            uint8_t sc = uop->src_c, sd = uop->src_d;
+            if (FT_UNLIKELY((((norm_mask >> sa) & (norm_mask >> sb) &
+                              (norm_mask >> sc) & (norm_mask >> sd)) & 1U) == 0U)) {
+                goto slow_fpu;
+            }
+            float ma = fpu_load_f32(reg_hi, sa);
+            float mb = fpu_load_f32(reg_hi, sb);
+            float aa = fpu_load_f32(reg_hi, sc);
+            float ab = fpu_load_f32(reg_hi, sd);
+            uint8_t aux = uop->aux;
+            float mr = ((aux & 0x10U) != 0U) ? ma : (ma * mb);
+            float ar;
+            if (FT_LIKELY((aux & 0x20U) == 0U)) {
+                switch (aux & 3U) {
+                case 0U: ar = aa + ab; break;
+                case 1U: ar = aa - ab; break;
+                case 2U: ar = 2.0f - aa; break;
+                default: ar = ab - aa; break;
+                }
+            } else {
+                ar = ((aux & 3U) == 3U) ? -aa : aa;
+            }
+            uint32_t umr = fpu_f32_to_u32(mr);
+            uint32_t uar = fpu_f32_to_u32(ar);
+            if (FT_UNLIKELY((aux & 0x04U) != 0U)) umr ^= UINT32_C(0x80000000);
+            if (FT_UNLIKELY((aux & 0x08U) != 0U)) uar ^= UINT32_C(0x80000000);
+            if (FT_LIKELY(fpu_u32_is_normal_or_zero(umr) &
+                          fpu_u32_is_normal_or_zero(uar))) {
+                uint8_t rd = uop->rd;
+                reg_hi[FPU_REG_MUL_FB] = umr;
+                reg_hi[FPU_REG_ALU_FB] = uar;
+                uint32_t sel_u = ((aux & 0x40U) != 0U) ? umr : uar;
+                reg_hi[rd] = sel_u;
+                norm_mask |= (UINT64_C(1) << rd) |
+                             (UINT64_C(1) << FPU_REG_MUL_FB) |
+                             (UINT64_C(1) << FPU_REG_ALU_FB);
+                st_lazy     = 1U;
+                st_lazy_u32 = sel_u;
+                pc += 1U;
+                spent += 1U;
+                continue;
+            }
+            goto slow_fpu;
+        }
+
+        case FPU_UOP_F32_MOVA: {
+            uint8_t  rd = uop->rd;
+            uint32_t u  = reg_hi[uop->src_a];
+            if (FT_UNLIKELY(uop->flags != 0U)) u &= UINT32_C(0x7FFFFFFF);
+            reg_hi[FPU_REG_ALU_FB] = u;
+            reg_hi[rd]             = u;
+            uint64_t is_n = (norm_mask >> uop->src_a) & UINT64_C(1);
+            uint64_t clr  = (UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_ALU_FB);
+            norm_mask = (norm_mask & ~clr) | (is_n << rd) | (is_n << FPU_REG_ALU_FB);
+            pc += 1U;
+            spent += 1U;
+            continue;
+        }
+
+        case FPU_UOP_F32_PASS_NEG: {
+            uint32_t u = reg_hi[uop->src_a];
+            if (FT_LIKELY(fpu_u32_is_normal_or_zero(u))) {
+                uint8_t fl = uop->flags;
+                uint8_t rd = uop->rd;
+                if ((fl & 4U) != 0U) u &= UINT32_C(0x7FFFFFFF);
+                if ((fl & 1U) != 0U) u ^= UINT32_C(0x80000000);
+                reg_hi[FPU_REG_ALU_FB] = u;
+                reg_hi[rd]             = u;
+                norm_mask |= (UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_ALU_FB);
+                st_lazy     = 1U;
+                st_lazy_u32 = u;
+                pc += 1U;
+                spent += 1U;
+                continue;
+            }
+            goto slow_fpu;
+        }
+
+        case FPU_UOP_INT_ALU2: {
+            uint32_t ua  = reg_hi[uop->src_a];
+            uint32_t ub  = reg_hi[uop->src_b];
+            uint8_t  aux = uop->aux;
+            if ((aux & 0x40U) != 0U) {
+                uint8_t  rd  = uop->rd;
+                uint32_t res = 0U;
+                switch (aux & 7U) {
+                case 0U: res = ua & ub; break;
+                case 1U: res = ua & (~ub); break;
+                case 2U: res = (~ua) & ub; break;
+                case 3U: res = ~(ua | ub); break;
+                case 4U: res = ua | ub; break;
+                case 5U: res = ua ^ ub; break;
+                default: res = 0U; break;
+                }
+                reg_hi[FPU_REG_ALU_FB] = res;
+                reg_hi[rd]             = res;
+                norm_mask &= ~((UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_ALU_FB));
+                st_lazy     = 2U;
+                st_lazy_u32 = res;
+                pc += 1U;
+                spent += 1U;
+                continue;
+            }
+            bool    uns_p = ((aux & 0x80U) != 0U);
+            uint8_t op2   = (uint8_t)(aux & 3U);
+            uint8_t fl    = uop->flags;
+            if (op2 == 2U) {
+                st_lazy = 0U;
+                if (uns_p) {
+                    st_arith = (ua < ub) ? (FPU_ST_N | FPU_ST_NXOROV)
+                                         : ((ua > ub) ? FPU_ST_GT : FPU_ST_Z);
+                } else {
+                    int64_t sa = (int64_t)(int32_t)ua;
+                    int64_t sb = (int64_t)(int32_t)ub;
+                    if (FT_UNLIKELY((fl & 4U) != 0U) && sa < 0) sa = -sa;
+                    if (FT_UNLIKELY((fl & 2U) != 0U) && sb < 0) sb = -sb;
+                    st_arith = (sa < sb) ? (FPU_ST_N | FPU_ST_NXOROV)
+                                         : ((sa > sb) ? FPU_ST_GT : FPU_ST_Z);
+                }
+                pc += 1U;
+                spent += 1U;
+                continue;
+            }
+            uint8_t  rd  = uop->rd;
+            uint32_t res = 0U;
+            bool     ovf = false;
+            if (uns_p) {
+                if (op2 == 0U) { res = ua + ub; ovf = (res < ua); }
+                else if (op2 == 1U) { res = ua - ub; ovf = (ua < ub); }
+                else { res = ub - ua; ovf = (ub < ua); }
+            } else {
+                int64_t sa = (int64_t)(int32_t)ua;
+                int64_t sb = (int64_t)(int32_t)ub;
+                if (FT_UNLIKELY((fl & 4U) != 0U) && sa < 0) sa = -sa;
+                if (FT_UNLIKELY((fl & 2U) != 0U) && sb < 0) sb = -sb;
+                int64_t s = (op2 == 0U) ? (sa + sb) : ((op2 == 1U) ? (sa - sb) : (sb - sa));
+                if (FT_UNLIKELY((fl & 1U) != 0U) && s < 0) s = -s;
+                res = (uint32_t)s;
+                ovf = (s < INT32_MIN || s > INT32_MAX);
+            }
+            reg_hi[FPU_REG_ALU_FB] = res;
+            reg_hi[rd]             = res;
+            norm_mask &= ~((UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_ALU_FB));
+            if (FT_UNLIKELY(ovf)) {
+                st_lazy  = 0U;
+                st_arith = fpu_finalize_status(fpu, fpu_eval_int_status(res, true), false);
+            } else {
+                st_lazy     = 2U;
+                st_lazy_u32 = res;
+            }
+            pc += 1U;
+            spent += 1U;
+            continue;
+        }
+
+        case FPU_UOP_INT_ALU1: {
+            uint8_t  rd  = uop->rd;
+            uint32_t ua  = reg_hi[uop->src_a];
+            uint32_t ub  = reg_hi[uop->src_b];
+            bool va      = ((uop->flags & 1U) != 0U);
+            bool uns_p   = ((uop->flags & 2U) != 0U);
+            uint32_t sh  = (ub >> 23) & 0x1FU;
+            uint32_t res = 0U;
+            bool ovf     = false;
+            switch (uop->aux) {
+            case 0U:
+                if (!uns_p && va) {
+                    int64_t sa = (int64_t)(int32_t)ua;
+                    if (sa < 0) sa = -sa;
+                    res = (uint32_t)sa;
+                    ovf = (sa > INT32_MAX);
+                } else { res = ua; }
+                break;
+            case 1U:
+                if (!uns_p && va) {
+                    int64_t sa = (int64_t)(int32_t)ua;
+                    if (sa < 0) sa = -sa;
+                    sa = -sa;
+                    res = (uint32_t)sa;
+                    ovf = (sa < INT32_MIN || sa > INT32_MAX);
+                } else {
+                    res = (uint32_t)(0U - ua);
+                    ovf = (!uns_p && ua == UINT32_C(0x80000000));
+                }
+                break;
+            case 2U: res = ~ua; break;
+            case 5U:
+                if (!uns_p && va) {
+                    int64_t sb = (int64_t)(int32_t)ub;
+                    if (sb < 0) sb = -sb;
+                    res = (uint32_t)sb;
+                    ovf = (sb > INT32_MAX);
+                } else { res = ub; }
+                break;
+            case 8U: res = (sh == 0U) ? ua : (ua << sh); break;
+            case 9U: res = (sh == 0U) ? ua : (ua >> sh); break;
+            case 13U:
+                if (sh == 0U) { res = ua; }
+                else {
+                    int32_t sa = (int32_t)ua;
+                    uint32_t sign_fill = (sa < 0) ? (~UINT32_C(0) << (32U - sh)) : 0U;
+                    res = (ua >> sh) | sign_fill;
+                }
+                break;
+            default: res = ua; break;
+            }
+            reg_hi[FPU_REG_ALU_FB] = res;
+            reg_hi[rd]             = res;
+            norm_mask &= ~((UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_ALU_FB));
+            if (FT_UNLIKELY(ovf)) {
+                st_lazy  = 0U;
+                st_arith = fpu_finalize_status(fpu, fpu_eval_int_status(res, true), false);
+            } else {
+                st_lazy     = 2U;
+                st_lazy_u32 = res;
+            }
+            pc += 1U;
+            spent += 1U;
+            continue;
+        }
+
+        case FPU_UOP_INT_MUL: {
+            uint8_t  rd  = uop->rd;
+            uint32_t ua  = reg_hi[uop->src_a];
+            uint32_t ub  = reg_hi[uop->src_b];
+            uint8_t  fl  = uop->flags;
+            uint32_t res = 0U;
+            bool     ovf = false;
+            if (uop->aux != 0U) {
+                uint64_t p = (uint64_t)ua * (uint64_t)ub;
+                res = (uint32_t)p;
+                if ((fl & 1U) != 0U) res = (uint32_t)(0U - res);
+                ovf = (p > UINT32_MAX);
+            } else {
+                int64_t sa = (int64_t)(int32_t)ua;
+                int64_t sb = (int64_t)(int32_t)ub;
+                if (FT_UNLIKELY((fl & 4U) != 0U) && sa < 0) sa = -sa;
+                if (FT_UNLIKELY((fl & 2U) != 0U) && sb < 0) sb = -sb;
+                int64_t p = sa * sb;
+                if (FT_UNLIKELY((fl & 1U) != 0U)) p = -p;
+                res = (uint32_t)p;
+                ovf = (p < INT32_MIN || p > INT32_MAX);
+            }
+            reg_hi[FPU_REG_MUL_FB] = res;
+            reg_hi[rd]             = res;
+            norm_mask &= ~((UINT64_C(1) << rd) | (UINT64_C(1) << FPU_REG_MUL_FB));
+            if (FT_UNLIKELY(ovf)) {
+                st_lazy  = 0U;
+                st_arith = fpu_finalize_status(fpu, fpu_eval_int_status(res, true), true);
+            } else {
+                st_lazy     = 2U;
+                st_lazy_u32 = res;
+            }
+            pc += 1U;
+            spent += 1U;
+            continue;
+        }
+
+        case FPU_UOP_LD_DIR_SP1: {
+            uint8_t  reg = uop->rd;
+            uint32_t v   = scratchpad[(uint32_t)uop->extra & (FT_SPAD_WORDS - 1U)];
+            reg_hi[reg]  = v;
+            uint64_t bit = UINT64_C(1) << reg;
+            norm_mask = (norm_mask & ~bit) | ((uint64_t)fpu_u32_is_normal_or_zero(v) << reg);
+            pc += 1U;
+            spent += 2U;
+            continue;
+        }
+
+        case FPU_UOP_LD_DIR_SPN: {
+            uint8_t   reg  = uop->rd;
+            uint32_t  cnt  = (uint32_t)uop->imm16;
+            uint32_t  base = (uint32_t)uop->extra & (FT_SPAD_WORDS - 1U);
+            uint32_t *dst  = &reg_hi[reg];
+            uint64_t  set_bits = 0U;
+            if (FT_LIKELY(base + cnt <= FT_SPAD_WORDS)) {
+                const uint32_t *sp = &scratchpad[base];
+                for (uint32_t i = 0U; i < cnt; i++) {
+                    uint32_t v = sp[i];
+                    dst[i] = v;
+                    set_bits |= ((uint64_t)fpu_u32_is_normal_or_zero(v) << i);
+                }
+            } else {
+                for (uint32_t i = 0U; i < cnt; i++) {
+                    uint32_t v = scratchpad[(base + i) & (FT_SPAD_WORDS - 1U)];
+                    dst[i] = v;
+                    set_bits |= ((uint64_t)fpu_u32_is_normal_or_zero(v) << i);
+                }
+            }
+            uint64_t clr = ((UINT64_C(1) << cnt) - UINT64_C(1)) << reg;
+            norm_mask = (norm_mask & ~clr) | (set_bits << reg);
+            pc += 1U;
+            spent += cnt + 1U;
+            continue;
+        }
+
+        case FPU_UOP_LD_IND_SP1: {
+            uint8_t  reg = uop->rd;
+            uint32_t mc  = reg_hi[FPU_REG_MCADDR];
+            uint32_t v   = scratchpad[mc & (FT_SPAD_WORDS - 1U)];
+            reg_hi[reg]            = v;
+            reg_hi[FPU_REG_MCADDR] = (mc + 1U) & UINT32_C(0x1FFFF);
+            uint64_t bit = UINT64_C(1) << reg;
+            norm_mask = (norm_mask & ~bit) | ((uint64_t)fpu_u32_is_normal_or_zero(v) << reg);
+            pc += 1U;
+            spent += 2U;
+            continue;
+        }
+
+        case FPU_UOP_LD_IND_SPN: {
+            uint8_t   reg  = uop->rd;
+            uint32_t  cnt  = (uint32_t)uop->imm16;
+            uint32_t  mc   = reg_hi[FPU_REG_MCADDR];
+            uint32_t  base = mc & (FT_SPAD_WORDS - 1U);
+            uint32_t *dst  = &reg_hi[reg];
+            uint64_t  set_bits = 0U;
+            if (FT_LIKELY(base + cnt <= FT_SPAD_WORDS)) {
+                const uint32_t *sp = &scratchpad[base];
+                for (uint32_t i = 0U; i < cnt; i++) {
+                    uint32_t v = sp[i];
+                    dst[i] = v;
+                    set_bits |= ((uint64_t)fpu_u32_is_normal_or_zero(v) << i);
+                }
+            } else {
+                for (uint32_t i = 0U; i < cnt; i++) {
+                    uint32_t v = scratchpad[(base + i) & (FT_SPAD_WORDS - 1U)];
+                    dst[i] = v;
+                    set_bits |= ((uint64_t)fpu_u32_is_normal_or_zero(v) << i);
+                }
+            }
+            reg_hi[FPU_REG_MCADDR] = (mc + cnt) & UINT32_C(0x1FFFF);
+            uint64_t clr = ((UINT64_C(1) << cnt) - UINT64_C(1)) << reg;
+            norm_mask = (norm_mask & ~clr) | (set_bits << reg);
+            pc += 1U;
+            spent += cnt + 1U;
+            continue;
+        }
+
+        case FPU_UOP_LD_SP_GEN: {
+            if (FT_LIKELY(uop->aux != 0U)) {
+                uint8_t  reg  = uop->rd;
+                uint32_t addr = (uop->flags != 0U)
+                                    ? (uint32_t)uop->extra
+                                    : (reg_hi[FPU_REG_MCADDR] & 0xFFFFU);
+                uint32_t v    = scratchpad[addr & (FT_SPAD_WORDS - 1U)] & k_reg_wr_mask[reg];
+                reg_hi[reg]   = v;
+                if (uop->flags == 0U) {
+                    reg_hi[FPU_REG_MCADDR] = (reg_hi[FPU_REG_MCADDR] + 1U) & UINT32_C(0x1FFFF);
+                }
+                pc += 1U;
+                spent += 2U;
+                continue;
+            }
+            goto exit_to_general;
+        }
+
+        case FPU_UOP_ST_DIR_SP1: {
+            fpu_spad_write(scratchpad, bulk_dirty, (uint32_t)uop->extra, reg_hi[uop->rd]);
+            pc += 1U;
+            spent += 2U;
+            continue;
+        }
+
+        case FPU_UOP_ST_DIR_SPN: {
+            uint32_t        cnt  = (uint32_t)uop->imm16;
+            uint32_t        base = (uint32_t)uop->extra & (FT_SPAD_WORDS - 1U);
+            const uint32_t *src  = &reg_hi[uop->rd];
+            if (FT_LIKELY(base + cnt <= FT_SPAD_WORDS)) {
+                uint32_t *sp = &scratchpad[base];
+                for (uint32_t i = 0U; i < cnt; i++) sp[i] = src[i];
+            } else {
+                for (uint32_t i = 0U; i < cnt; i++) {
+                    scratchpad[(base + i) & (FT_SPAD_WORDS - 1U)] = src[i];
+                }
+            }
+            if (bulk_dirty != NULL) {
+                fpu_mark_spad_dirty(bulk_dirty, base);
+                fpu_mark_spad_dirty(bulk_dirty, (base + cnt - 1U) & (FT_SPAD_WORDS - 1U));
+            }
+            pc += 1U;
+            spent += cnt + 1U;
+            continue;
+        }
+
+        case FPU_UOP_ST_IND_SP1: {
+            uint32_t mc  = reg_hi[FPU_REG_MCADDR];
+            uint32_t v32 = reg_hi[uop->rd];
+            fpu_spad_write(scratchpad, bulk_dirty, mc, v32);
+            reg_hi[FPU_REG_MCADDR] = (mc + 1U) & UINT32_C(0x1FFFF);
+            pc += 1U;
+            spent += 2U;
+            continue;
+        }
+
+        case FPU_UOP_ST_IND_SPN: {
+            uint32_t        cnt  = (uint32_t)uop->imm16;
+            uint32_t        mc   = reg_hi[FPU_REG_MCADDR];
+            uint32_t        base = mc & (FT_SPAD_WORDS - 1U);
+            const uint32_t *src  = &reg_hi[uop->rd];
+            if (FT_LIKELY(base + cnt <= FT_SPAD_WORDS)) {
+                uint32_t *sp = &scratchpad[base];
+                for (uint32_t i = 0U; i < cnt; i++) sp[i] = src[i];
+            } else {
+                for (uint32_t i = 0U; i < cnt; i++) {
+                    scratchpad[(base + i) & (FT_SPAD_WORDS - 1U)] = src[i];
+                }
+            }
+            if (bulk_dirty != NULL) {
+                fpu_mark_spad_dirty(bulk_dirty, base);
+                fpu_mark_spad_dirty(bulk_dirty, (base + cnt - 1U) & (FT_SPAD_WORDS - 1U));
+            }
+            reg_hi[FPU_REG_MCADDR] = (mc + cnt) & UINT32_C(0x1FFFF);
+            pc += 1U;
+            spent += cnt + 1U;
+            continue;
+        }
+
+        case FPU_UOP_BR_ALWAYS: {
+            uint16_t cur16  = (uint16_t)pc;
+            uint16_t target = uop->imm16;
+            if (FT_UNLIKELY(target == cur16 ||
+                            (target == (uint16_t)(cur16 - 1U) &&
+                             fpu->coint_low &&
+                             scratchpad[target & (FT_SPAD_WORDS - 1U)] == UINT32_C(0x30800000)))) {
+                st_arith = fpu_materialize_lazy_st(st_lazy, st_lazy_u32, st_arith);
+                reg_hi[FPU_REG_STATUS] = st_ctrl | st_arith;
+                fpu->norm_mask       = norm_mask;
+                fpu->norm_mask_valid = true;
+                fpu->pc = target;
+                fpu->cycle_count += (uint64_t)(cycles - start_spent);
+                return cycles;
+            }
+            pc = (uint32_t)target;
+            spent += 1U;
+            continue;
+        }
+
+        case FPU_UOP_BR_LOOP: {
+            uint32_t lct = (reg_hi[FPU_REG_LOOPCT] - 1U) & 0xFFFFU;
+            reg_hi[FPU_REG_LOOPCT] = (reg_hi[FPU_REG_LOOPCT] & UINT32_C(0xFFFF0000)) | lct;
+            bool taken = ((lct != 0U) != ((uop->flags & 1U) != 0U));
+            pc = taken ? (uint32_t)uop->imm16 : (pc + 1U);
+            spent += 1U;
+            continue;
+        }
+
+        case FPU_UOP_BR_COND: {
+            uint8_t fl    = uop->flags;
+            bool    p_bit = ((fl & 1U) != 0U);
+            bool    taken;
+            if ((fl & 8U) != 0U) {
+                taken = true;
+            } else if ((fl & 16U) != 0U) {
+                taken = p_bit;
+            } else if ((fl & 32U) != 0U) {
+                uint32_t lct = (reg_hi[FPU_REG_LOOPCT] - 1U) & 0xFFFFU;
+                reg_hi[FPU_REG_LOOPCT] = (reg_hi[FPU_REG_LOOPCT] & UINT32_C(0xFFFF0000)) | lct;
+                taken = ((lct != 0U) != p_bit);
+            } else {
+                if (st_lazy != 0U) {
+                    st_arith = fpu_materialize_lazy_st(st_lazy, st_lazy_u32, st_arith);
+                    st_lazy  = 0U;
+                }
+                uint32_t bits = (uint32_t)uop->aux;
+                uint32_t mask = (((bits & 0x1EU) << 27) | ((bits & 1U) << 18));
+                uint32_t st   = p_bit ? ~(st_ctrl | st_arith) : (st_ctrl | st_arith);
+                taken = ((st & mask) != 0U);
+            }
+            if (taken) {
+                if ((fl & 4U) != 0U) {
+                    fpu_stack_push(fpu, (uint32_t)(uint16_t)(pc + 1U));
+                }
+                pc = ((fl & 2U) != 0U)
+                         ? (reg_hi[FPU_REG_MCADDR] & 0xFFFFU)
+                         : (uint32_t)uop->imm16;
+            } else {
+                pc += 1U;
+            }
+            spent += 1U;
+            continue;
+        }
+
+        case FPU_UOP_RTS:
+            pc = (uint32_t)fpu_stack_pop(fpu);
+            spent += 1U;
+            continue;
+
+        case FPU_UOP_RTI:
+            pc = reg_hi[FPU_REG_IRAREG] & 0xFFFFU;
+            spent += 1U;
+            continue;
+
+        case FPU_UOP_LDLCT:
+            reg_hi[FPU_REG_LOOPCT] =
+                (reg_hi[FPU_REG_LOOPCT] & UINT32_C(0xFFFF0000)) | (uint32_t)uop->imm16;
+            pc += 1U;
+            spent += 1U;
+            continue;
+
+        case FPU_UOP_LDMCADDR:
+            reg_hi[FPU_REG_MCADDR] = w & UINT32_C(0x1FFFF);
+            pc += 1U;
+            spent += 1U;
+            continue;
+
+        case FPU_UOP_F64_ALU2:
+        case FPU_UOP_F64_MUL:
+        case FPU_UOP_F64_CHAIN: {
+            uint32_t dp_cost = fpu_exec_f64_flow_fast(fpu, uop, &st_arith);
+            if (FT_LIKELY(dp_cost != 0U)) {
+                st_lazy   = 0U;
+                norm_mask = fpu_compute_norm_mask(reg_hi);
+                pc += 1U;
+                spent += dp_cost;
+                continue;
+            }
+            goto slow_fpu;
+        }
+
+        case FPU_UOP_FPU_SLOW:
+        case FPU_UOP_INT_CHAIN:
+        slow_fpu: {
+            st_arith = fpu_materialize_lazy_st(st_lazy, st_lazy_u32, st_arith);
+            st_lazy  = 0U;
+            reg_hi[FPU_REG_STATUS] = st_ctrl | st_arith;
+            uint32_t cost = fpu_exec_fpu_op_slow(fpu, w);
+            pc += 1U;
+            spent += cost;
+            if (FT_UNLIKELY(!fpu_in_flow_fast_mode(fpu))) {
+                fpu->norm_mask_valid = false;
+                fpu->pc = (uint16_t)pc;
+                fpu->cycle_count += (uint64_t)(spent - start_spent);
+                return spent;
+            }
+            st_ctrl   = reg_hi[FPU_REG_STATUS] & ~FPU_ST_ARITH_MASK;
+            st_arith  = reg_hi[FPU_REG_STATUS] & FPU_ST_ARITH_MASK;
+            norm_mask = fpu_compute_norm_mask(reg_hi);
+            continue;
+        }
+
+        default:
+            goto exit_to_general;
+        }
+    }
+
+exit_to_general:
+    st_arith = fpu_materialize_lazy_st(st_lazy, st_lazy_u32, st_arith);
+    reg_hi[FPU_REG_STATUS] = st_ctrl | st_arith;
+    fpu->norm_mask       = norm_mask;
+    fpu->norm_mask_valid = true;
+    fpu->pc = (uint16_t)pc;
+    fpu->cycle_count += (uint64_t)(spent - start_spent);
+    return spent;
+}
+
+/* ========================================================================== *
+ * 9. Public Core Interface (Declared in emu/src/ft_internal.h)               *
  * ========================================================================== */
 
 PhotonFpu *ft_fpu_create(void) {
@@ -1526,12 +2935,33 @@ PhotonFpu *ft_fpu_create(void) {
     if (fpu == NULL) {
         return NULL;
     }
+    fpu->uop_cache = (FpuMicroOp *)calloc(FPU_UOP_CACHE_SIZE, sizeof(FpuMicroOp));
+    if (fpu->uop_cache == NULL) {
+        free(fpu);
+        return NULL;
+    }
+    /* Read-only constant operand slots in flat reg_hi/reg_lo */
+    fpu->reg_hi[FPU_REG_ZERO]  = UINT32_C(0);
+    fpu->reg_lo[FPU_REG_ZERO]  = UINT32_C(0);
+    fpu->reg_hi[FPU_REG_ONE_F] = UINT32_C(0x3F800000);
+    fpu->reg_lo[FPU_REG_ONE_F] = UINT32_C(0);
+    fpu->reg_hi[FPU_REG_ONE_D] = UINT32_C(0x3FF00000);
+    fpu->reg_lo[FPU_REG_ONE_D] = UINT32_C(0);
+    fpu->reg_hi[FPU_REG_ONE_I] = UINT32_C(1);
+    fpu->reg_lo[FPU_REG_ONE_I] = UINT32_C(0);
+
     ft_fpu_reset(fpu, true);
     return fpu;
 }
 
 void ft_fpu_destroy(PhotonFpu *fpu) {
-    free(fpu);
+    if (fpu != NULL) {
+#if FPU_JIT_X64_ENABLED
+        fpu_jit_destroy(fpu->jit);
+#endif
+        free(fpu->uop_cache);
+        free(fpu);
+    }
 }
 
 void ft_fpu_reset(PhotonFpu *fpu, bool asserted) {
@@ -1543,28 +2973,32 @@ void ft_fpu_reset(PhotonFpu *fpu, bool asserted) {
         /* Per TMS34082 Sections 4.7 & 6.4 (Table 4-10):
          * Reset clears internal states, pipeline, and control registers,
          * sets CONFIG = 0xFFE00020 and /COINT = HIGH (coint_low = false),
-         * and PRESERVES RA0..RA9, RB0..RB9, C, CT, and IRAREG! */
-        fpu->pc              = 0U;
-        fpu->status          = 0U;
-        fpu->config          = FPU_CONFIG_RESET;
-        fpu->countx          = 0U;
-        fpu->county          = 0U;
-        fpu->vector          = 0U;
-        fpu->mcaddr          = 0U;
-        fpu->subadd[0]       = 0U;
-        fpu->subadd[1]       = 0U;
-        fpu->loopct          = 0U;
-        fpu->saved_imask     = 0U;
-        fpu->coint_low       = false;
-        fpu->cordy_low       = false;
-        fpu->pipe1_valid     = false;
-        fpu->pipe1_is_dp     = false;
-        fpu->pipe1_wr_status = false;
-        fpu->pipe1_rd        = FPU_RD_NONE;
-        fpu->pipe1_val       = 0U;
-        fpu->pipe1_status    = 0U;
-        fpu->alu_fb          = 0U;
-        fpu->mul_fb          = 0U;
+         * and PRESERVES RA0..RA9, RB0..RB9, C, CT, and IRAREG!
+         * Note: uop_cache stays warm across resets (validated per-fetch by raw). */
+        fpu->pc                      = 0U;
+        fpu->reg_hi[FPU_REG_STATUS]  = 0U;
+        fpu->reg_hi[FPU_REG_CONFIG]  = FPU_CONFIG_RESET;
+        fpu->reg_hi[FPU_REG_COUNTX]  = 0U;
+        fpu->reg_hi[FPU_REG_COUNTY]  = 0U;
+        fpu->reg_hi[FPU_REG_VECTOR]  = 0U;
+        fpu->reg_hi[FPU_REG_MCADDR]  = 0U;
+        fpu->reg_hi[FPU_REG_SUBADD0] = 0U;
+        fpu->reg_hi[FPU_REG_SUBADD1] = 0U;
+        fpu->reg_hi[FPU_REG_LOOPCT]  = 0U;
+        fpu->saved_imask             = 0U;
+        fpu->coint_low               = false;
+        fpu->cordy_low               = false;
+        fpu->pipe1_valid             = false;
+        fpu->pipe1_is_dp             = false;
+        fpu->pipe1_wr_status         = false;
+        fpu->pipe1_rd                = FPU_RD_NONE;
+        fpu->pipe1_val               = 0U;
+        fpu->pipe1_status            = 0U;
+        fpu->reg_hi[FPU_REG_ALU_FB]  = 0U;
+        fpu->reg_lo[FPU_REG_ALU_FB]  = 0U;
+        fpu->reg_hi[FPU_REG_MUL_FB]  = 0U;
+        fpu->reg_lo[FPU_REG_MUL_FB]  = 0U;
+        fpu->norm_mask_valid         = false;
     }
 }
 
@@ -1587,255 +3021,235 @@ void ft_fpu_get_status(const PhotonFpu *fpu,
     if (out_running != NULL) *out_running = !fpu->reset_asserted;
     if (out_coint   != NULL) *out_coint   = fpu->coint_low;
     if (out_pc      != NULL) *out_pc      = (uint32_t)fpu->pc;
-    if (out_cr      != NULL) *out_cr      = fpu->config;
-    if (out_st      != NULL) *out_st      = fpu->status;
+    if (out_cr      != NULL) *out_cr      = fpu->reg_hi[FPU_REG_CONFIG];
+    if (out_st      != NULL) *out_st      = fpu->reg_hi[FPU_REG_STATUS];
 }
 
 void ft_fpu_step(PhotonFpu *fpu, uint32_t *scratchpad,
                  uint64_t *bulk_dirty, uint32_t cycles) {
-    if (fpu == NULL || scratchpad == NULL || fpu->reset_asserted || cycles == 0U) {
+    if (FT_UNLIKELY(fpu == NULL || scratchpad == NULL ||
+                    fpu->reset_asserted || cycles == 0U)) {
         return;
     }
 
     uint32_t spent = 0U;
+
+    /* Hot entry: specialized flowthrough loop when PIPES1=1, ONEFILE=0, RND=0, !pipe1 */
+    if (FT_LIKELY(fpu_in_flow_fast_mode(fpu))) {
+        spent = ft_fpu_step_flowthrough(fpu, scratchpad, bulk_dirty, cycles, 0U);
+        if (FT_LIKELY(spent >= cycles)) {
+            return;
+        }
+    }
+
+    uint32_t   *reg_hi = fpu->reg_hi;
+    FpuMicroOp *cache  = fpu->uop_cache;
+    uint16_t    pc     = fpu->pc;
+
     while (spent < cycles) {
-        uint16_t cur_pc = fpu->pc;
-        uint32_t w      = fpu_spad_read(scratchpad, cur_pc);
-        uint32_t hi4    = (w >> 28) & 0x0FU;
-        uint32_t cost   = 1U;
-        uint16_t next_pc = (uint16_t)(cur_pc + 1U);
+        fpu->norm_mask_valid = false;
+        uint32_t    w   = scratchpad[pc & (FT_SPAD_WORDS - 1U)];
+        FpuMicroOp *uop = &cache[pc & FPU_UOP_CACHE_MASK];
+        if (FT_UNLIKELY(uop->raw != w)) {
+            fpu_decode_uop(uop, w);
+        }
 
-        switch (hi4) {
-        case 0U:
-        case 1U:
-        case 2U:
-            cost = fpu_exec_fpu_op(fpu, w);
+        uint32_t cost = 1U;
+        uint16_t next_pc = (uint16_t)(pc + 1U);
+
+        switch (uop->kind) {
+        case FPU_UOP_NOP:
+        case FPU_UOP_NOOP_PIPE:
+            fpu_commit_pipe1(fpu);
             break;
 
-        case 3U: /* MASK / RTS / RTI */
-            fpu_commit_pipe1(fpu);
-            if (w == UINT32_C(0x38000000)) {
-                next_pc = fpu_stack_pop(fpu);
-            } else if (w == UINT32_C(0x3C000000)) {
-                next_pc = (uint16_t)(fpu->irareg & 0xFFFFU);
-            } else if (((w >> 27) & 1U) == 0U) {
-                /* MASK prog_mask (p. 8-37) */
-                if (((w >> 26) & 1U) != 0U) { /* E: restore interrupt mask */
-                    fpu->status &= ~(FPU_ST_INTENHW | FPU_ST_INTENED | FPU_ST_INTENSW | FPU_ST_HINT);
-                    if ((fpu->saved_imask & 1U) != 0U) fpu->status |= FPU_ST_INTENHW;
-                    if ((fpu->saved_imask & 2U) != 0U) fpu->status |= FPU_ST_INTENED;
-                    if ((fpu->saved_imask & 4U) != 0U) fpu->status |= FPU_ST_INTENSW;
-                }
-                if (((w >> 25) & 1U) != 0U) { /* D: save & disable interrupts */
-                    fpu->saved_imask = (uint8_t)(
-                        (((fpu->status & FPU_ST_INTENHW) != 0U) ? 1U : 0U) |
-                        (((fpu->status & FPU_ST_INTENED) != 0U) ? 2U : 0U) |
-                        (((fpu->status & FPU_ST_INTENSW) != 0U) ? 4U : 0U));
-                    fpu->status &= ~(FPU_ST_INTENHW | FPU_ST_INTENED | FPU_ST_INTENSW);
-                }
-                if ((fpu->config & FPU_CFG_LADCFG) == 0U) {
-                    if (((w >> 24) & 1U) != 0U) fpu->coint_low = false; /* S: /COINT HIGH */
-                    if (((w >> 23) & 1U) != 0U) fpu->coint_low = true;  /* C: /COINT LOW  */
-                }
-                if (((w >> 22) & 1U) != 0U) fpu->cordy_low = false; /* H: /CORDY HIGH */
-                if (((w >> 21) & 1U) != 0U) fpu->cordy_low = true;  /* L: /CORDY LOW  */
-                if (((w >> 20) & 1U) != 0U) fpu->status |= FPU_ST_INTFLG;
-                if (((w >> 19) & 1U) != 0U) fpu->status |= FPU_ST_INTENHW;
-                if (((w >> 18) & 1U) != 0U) fpu->status &= ~FPU_ST_INTENHW;
-                if (((w >> 17) & 1U) != 0U) fpu->status |= FPU_ST_INTENSW;
-                if (((w >> 16) & 1U) != 0U) fpu->status &= ~FPU_ST_INTENSW;
-                if (((w >> 15) & 1U) != 0U) fpu->status |= FPU_ST_INTENED;
-                if (((w >> 14) & 1U) != 0U) fpu->status &= ~FPU_ST_INTENED;
-            }
+        case FPU_UOP_F32_ADD:
+        case FPU_UOP_F32_SUB:
+        case FPU_UOP_F32_SUBR:
+        case FPU_UOP_F32_CMP:
+        case FPU_UOP_F32_MUL:
+        case FPU_UOP_F32_ALU2_MOD:
+        case FPU_UOP_F32_MUL_MOD:
+        case FPU_UOP_F32_CHAIN:
+        case FPU_UOP_F32_MOVA:
+        case FPU_UOP_F32_PASS_NEG:
+        case FPU_UOP_F64_ALU2:
+        case FPU_UOP_F64_MUL:
+        case FPU_UOP_F64_CHAIN:
+        case FPU_UOP_INT_ALU2:
+        case FPU_UOP_INT_ALU1:
+        case FPU_UOP_INT_MUL:
+        case FPU_UOP_INT_CHAIN:
+        case FPU_UOP_FPU_SLOW:
+            cost = fpu_exec_fpu_op_slow(fpu, w);
             break;
 
-        case 4U: /* LD indirect via MCADDR (post-increment) */
-        case 6U: /* LD direct from MSD */ {
+        case FPU_UOP_LD_DIR_SP1:
+        case FPU_UOP_LD_DIR_SPN:
+        case FPU_UOP_LD_IND_SP1:
+        case FPU_UOP_LD_IND_SPN:
+        case FPU_UOP_LD_SP_GEN: {
             fpu_commit_pipe1(fpu);
-            bool     dir_p = (hi4 == 6U);
-            bool     is_dp = (((w >> 26) & 3U) == 3U);
-            uint32_t cnt   = (w >> 21) & 0x1FU;
-            if (cnt == 0U) cnt = 256U;
-            uint8_t  reg   = (uint8_t)((w >> 16) & 0x1FU);
-            uint32_t addr  = dir_p ? (w & 0xFFFFU) : (fpu->mcaddr & 0xFFFFU);
-            bool     lsh_first = (fpu->config & FPU_CFG_LOAD) != 0U;
-
+            bool     dir_p = (uop->flags != 0U);
+            uint32_t cnt   = (uint32_t)uop->imm16;
+            uint8_t  reg   = uop->rd;
+            uint32_t addr  = dir_p ? (uint32_t)uop->extra : (reg_hi[FPU_REG_MCADDR] & 0xFFFFU);
             for (uint32_t i = 0U; i < cnt; i++) {
-                if (is_dp) {
-                    uint32_t w0 = fpu_spad_read(scratchpad, addr);
-                    uint32_t w1 = fpu_spad_read(scratchpad, addr + 1U);
-                    uint64_t v64 = lsh_first
-                                       ? (((uint64_t)w1 << 32) | (uint64_t)w0)
-                                       : (((uint64_t)w0 << 32) | (uint64_t)w1);
-                    fpu_write_reg64(fpu, reg, v64);
-                    addr = (addr + 2U) & 0xFFFFU;
-                    if (!dir_p) {
-                        fpu->mcaddr = (fpu->mcaddr + 2U) & UINT32_C(0x1FFFF);
-                    }
-                } else {
-                    uint32_t v32 = fpu_spad_read(scratchpad, addr);
-                    fpu_write_reg32(fpu, reg, v32);
-                    addr = (addr + 1U) & 0xFFFFU;
-                    if (!dir_p) {
-                        fpu->mcaddr = (fpu->mcaddr + 1U) & UINT32_C(0x1FFFF);
-                    }
+                fpu_write_reg32(fpu, reg, scratchpad[addr & (FT_SPAD_WORDS - 1U)]);
+                addr = (addr + 1U) & 0xFFFFU;
+                if (!dir_p) {
+                    reg_hi[FPU_REG_MCADDR] = (reg_hi[FPU_REG_MCADDR] + 1U) & UINT32_C(0x1FFFF);
                 }
                 reg = fpu_next_move_reg(reg);
             }
-            cost = (is_dp ? (2U * cnt) : cnt) + 1U;
+            cost = cnt + 1U;
             break;
         }
 
-        case 5U: /* ST indirect via MCADDR (post-increment) */
-        case 7U: /* ST direct to MSD */ {
+        case FPU_UOP_ST_DIR_SP1:
+        case FPU_UOP_ST_DIR_SPN:
+        case FPU_UOP_ST_IND_SP1:
+        case FPU_UOP_ST_IND_SPN:
+        case FPU_UOP_ST_SP_GEN: {
             fpu_commit_pipe1(fpu);
-            bool     dir_p = (hi4 == 7U);
-            bool     is_dp = (((w >> 26) & 3U) == 3U);
-            uint32_t cnt   = (w >> 21) & 0x1FU;
-            if (cnt == 0U) cnt = 256U;
-            uint8_t  reg   = (uint8_t)((w >> 16) & 0x1FU);
-            uint32_t addr  = dir_p ? (w & 0xFFFFU) : (fpu->mcaddr & 0xFFFFU);
-            bool     lsh_first = (fpu->config & FPU_CFG_LOAD) != 0U;
-
+            bool     dir_p = (uop->flags != 0U);
+            uint32_t cnt   = (uint32_t)uop->imm16;
+            uint8_t  reg   = uop->rd;
+            uint32_t addr  = dir_p ? (uint32_t)uop->extra : (reg_hi[FPU_REG_MCADDR] & 0xFFFFU);
             for (uint32_t i = 0U; i < cnt; i++) {
-                if (is_dp) {
-                    uint64_t v64 = fpu_read_reg64(fpu, reg);
-                    uint32_t msh = (uint32_t)(v64 >> 32);
-                    uint32_t lsh = (uint32_t)(v64 & UINT32_C(0xFFFFFFFF));
-                    fpu_spad_write(scratchpad, bulk_dirty, addr,      lsh_first ? lsh : msh);
-                    fpu_spad_write(scratchpad, bulk_dirty, addr + 1U, lsh_first ? msh : lsh);
-                    addr = (addr + 2U) & 0xFFFFU;
-                    if (!dir_p) {
-                        fpu->mcaddr = (fpu->mcaddr + 2U) & UINT32_C(0x1FFFF);
-                    }
-                } else {
-                    /* NOTE: reads reg BEFORE incrementing MCADDR (critical for st MCADDR, MCADDR!) */
-                    uint32_t v32 = fpu_read_reg32(fpu, reg);
-                    fpu_spad_write(scratchpad, bulk_dirty, addr, v32);
-                    addr = (addr + 1U) & 0xFFFFU;
-                    if (!dir_p) {
-                        fpu->mcaddr = (fpu->mcaddr + 1U) & UINT32_C(0x1FFFF);
-                    }
+                uint32_t v32 = reg_hi[reg];
+                fpu_spad_write(scratchpad, bulk_dirty, addr, v32);
+                addr = (addr + 1U) & 0xFFFFU;
+                if (!dir_p) {
+                    reg_hi[FPU_REG_MCADDR] = (reg_hi[FPU_REG_MCADDR] + 1U) & UINT32_C(0x1FFFF);
                 }
                 reg = fpu_next_move_reg(reg);
             }
-            cost = (is_dp ? (2U * cnt) : cnt) + 1U;
+            cost = cnt + 1U;
             break;
         }
 
-        case 8U: /* CJMP */
-        case 9U: /* CJSR */ {
+        case FPU_UOP_LD_DP:
             fpu_commit_pipe1(fpu);
-            bool     call_p = (hi4 == 9U);
-            bool     a_bit  = ((w >> 27) & 1U) != 0U;
-            bool     n_bit  = ((w >> 26) & 1U) != 0U;
-            bool     g_bit  = ((w >> 25) & 1U) != 0U;
-            bool     z_bit  = ((w >> 24) & 1U) != 0U;
-            bool     v_bit  = ((w >> 23) & 1U) != 0U;
-            bool     e_bit  = ((w >> 22) & 1U) != 0U;
-            bool     c_bit  = ((w >> 21) & 1U) != 0U;
-            bool     p_bit  = ((w >> 20) & 1U) != 0U;
-            bool     d_bit  = ((w >> 19) & 1U) != 0U;
-            bool     m_bit  = ((w >> 17) & 1U) != 0U;
-            uint16_t addr16 = (uint16_t)(w & 0xFFFFU);
+            cost = fpu_exec_ld_dp_slow(fpu, uop, scratchpad);
+            break;
 
-            bool taken = false;
-            if (a_bit) {
+        case FPU_UOP_ST_DP:
+            fpu_commit_pipe1(fpu);
+            cost = fpu_exec_st_dp_slow(fpu, uop, scratchpad, bulk_dirty);
+            break;
+
+        case FPU_UOP_BR_ALWAYS: {
+            fpu_commit_pipe1(fpu);
+            uint16_t target = uop->imm16;
+            if (FT_UNLIKELY(target == pc ||
+                            (target == (uint16_t)(pc - 1U) &&
+                             fpu->coint_low &&
+                             scratchpad[target & (FT_SPAD_WORDS - 1U)] == UINT32_C(0x30800000)))) {
+                fpu->pc = target;
+                fpu->cycle_count += (uint64_t)(cycles - spent);
+                return;
+            }
+            next_pc = target;
+            break;
+        }
+
+        case FPU_UOP_BR_LOOP: {
+            fpu_commit_pipe1(fpu);
+            uint32_t lct = (reg_hi[FPU_REG_LOOPCT] - 1U) & 0xFFFFU;
+            reg_hi[FPU_REG_LOOPCT] = (reg_hi[FPU_REG_LOOPCT] & UINT32_C(0xFFFF0000)) | lct;
+            if ((lct != 0U) != ((uop->flags & 1U) != 0U)) {
+                next_pc = uop->imm16;
+            }
+            break;
+        }
+
+        case FPU_UOP_BR_COND: {
+            fpu_commit_pipe1(fpu);
+            uint8_t fl    = uop->flags;
+            bool    p_bit = ((fl & 1U) != 0U);
+            bool    taken;
+            if ((fl & 8U) != 0U) {
                 taken = true;
-            } else if (c_bit) {
-                /* External CC pin (not connected on Photon -> 0) */
-                taken = (false != p_bit);
-            } else if (d_bit) {
-                uint32_t lct = (fpu->loopct - 1U) & 0xFFFFU;
-                fpu->loopct = (fpu->loopct & UINT32_C(0xFFFF0000)) | lct;
-                bool nz = (lct != 0U);
-                taken = (nz != p_bit);
+            } else if ((fl & 16U) != 0U) {
+                taken = p_bit;
+            } else if ((fl & 32U) != 0U) {
+                uint32_t lct = (reg_hi[FPU_REG_LOOPCT] - 1U) & 0xFFFFU;
+                reg_hi[FPU_REG_LOOPCT] = (reg_hi[FPU_REG_LOOPCT] & UINT32_C(0xFFFF0000)) | lct;
+                taken = ((lct != 0U) != p_bit);
             } else {
-                uint32_t st = fpu->status;
-                if (n_bit && (((st & FPU_ST_N)  != 0U) != p_bit)) taken = true;
-                if (g_bit && (((st & FPU_ST_GT) != 0U) != p_bit)) taken = true;
-                if (z_bit && (((st & FPU_ST_Z)  != 0U) != p_bit)) taken = true;
-                if (v_bit && (((st & FPU_ST_V)  != 0U) != p_bit)) taken = true;
-                if (e_bit && (((st & FPU_ST_ED) != 0U) != p_bit)) taken = true;
+                uint32_t bits = (uint32_t)uop->aux;
+                uint32_t mask = (((bits & 0x1EU) << 27) | ((bits & 1U) << 18));
+                uint32_t st   = p_bit ? ~reg_hi[FPU_REG_STATUS] : reg_hi[FPU_REG_STATUS];
+                taken = ((st & mask) != 0U);
             }
-
             if (taken) {
-                if (call_p) {
-                    fpu_stack_push(fpu, (uint32_t)(uint16_t)(cur_pc + 1U));
+                if ((fl & 4U) != 0U) {
+                    fpu_stack_push(fpu, (uint32_t)next_pc);
                 }
-                next_pc = m_bit ? (uint16_t)(fpu->mcaddr & 0xFFFFU) : addr16;
-
-                /* Detect tight idle spin loops so stepping doesn't burn host CPU:
-                 *  (1) 1-word unconditional self-loop: `br cur_pc` (CHECK-FOR-FPU)
-                 *  (2) 2-word post-COINT loop: `mask C; br cur_pc-1` (all diagnostics/Fpu-Routine) */
-                if (!call_p && a_bit && !m_bit) {
-                    if (next_pc == cur_pc) {
-                        uint32_t rem = cycles - spent;
-                        fpu->pc = next_pc;
-                        fpu->cycle_count += (uint64_t)rem;
-                        return;
-                    }
-                    if (next_pc == (uint16_t)(cur_pc - 1U) &&
-                        fpu->coint_low &&
-                        fpu_spad_read(scratchpad, next_pc) == UINT32_C(0x30800000)) {
-                        uint32_t rem = cycles - spent;
-                        fpu->pc = next_pc;
-                        fpu->cycle_count += (uint64_t)rem;
-                        return;
-                    }
-                }
+                next_pc = ((fl & 2U) != 0U)
+                              ? (uint16_t)(reg_hi[FPU_REG_MCADDR] & 0xFFFFU)
+                              : uop->imm16;
             }
             break;
         }
 
-        case 10U: /* LDLCT / LDMCADDR */
+        case FPU_UOP_RTS:
             fpu_commit_pipe1(fpu);
-            if (((w >> 25) & 1U) != 0U) {
-                fpu->mcaddr = w & UINT32_C(0x1FFFF);
-            } else {
-                fpu->loopct = (fpu->loopct & UINT32_C(0xFFFF0000)) | (w & 0xFFFFU);
-            }
+            next_pc = fpu_stack_pop(fpu);
             break;
 
-        case 11U: /* MOVRR */ {
+        case FPU_UOP_RTI:
             fpu_commit_pipe1(fpu);
-            bool     is_dp = (((w >> 26) & 3U) == 3U);
-            uint32_t cnt   = (w >> 21) & 0x1FU;
-            if (cnt == 0U) cnt = 256U;
-            uint8_t  src   = (uint8_t)((w >> 16) & 0x1FU);
-            uint8_t  dst   = (uint8_t)(w & 0x1FU);
-            for (uint32_t i = 0U; i < cnt; i++) {
-                if (is_dp) {
-                    fpu_write_reg64(fpu, dst, fpu_read_reg64(fpu, src));
-                } else {
-                    fpu_write_reg32(fpu, dst, fpu_read_reg32(fpu, src));
-                }
-                src = fpu_next_move_reg(src);
-                dst = fpu_next_move_reg(dst);
-            }
-            cost = (is_dp ? (2U * cnt) : cnt) + 1U;
+            next_pc = (uint16_t)(reg_hi[FPU_REG_IRAREG] & 0xFFFFU);
             break;
-        }
 
-        case 12U: /* MOVLM (LAD -> MSD, LAD unconnected on Photon) */
-        case 13U: /* MOVML (MSD -> LAD, LAD unconnected on Photon) */
-        case 14U: /* LD from LAD (unconnected on Photon) */
-        case 15U: /* ST to LAD (unconnected on Photon) */
+        case FPU_UOP_MASK:
             fpu_commit_pipe1(fpu);
+            fpu_exec_mask_slow(fpu, w);
+            break;
+
+        case FPU_UOP_LDLCT:
+            fpu_commit_pipe1(fpu);
+            reg_hi[FPU_REG_LOOPCT] =
+                (reg_hi[FPU_REG_LOOPCT] & UINT32_C(0xFFFF0000)) | (uint32_t)uop->imm16;
+            break;
+
+        case FPU_UOP_LDMCADDR:
+            fpu_commit_pipe1(fpu);
+            reg_hi[FPU_REG_MCADDR] = w & UINT32_C(0x1FFFF);
+            break;
+
+        case FPU_UOP_MOVRR:
+            fpu_commit_pipe1(fpu);
+            cost = fpu_exec_movrr_slow(fpu, uop);
             break;
 
         default:
+            fpu_commit_pipe1(fpu);
             break;
         }
 
-        fpu->pc = next_pc;
+        pc = next_pc;
         spent += cost;
         fpu->cycle_count += (uint64_t)cost;
+
+        /* Re-enter specialized flowthrough loop as soon as CONFIG enters PIPES1=1 */
+        if (spent < cycles && fpu_in_flow_fast_mode(fpu)) {
+            fpu->pc = pc;
+            spent = ft_fpu_step_flowthrough(fpu, scratchpad, bulk_dirty, cycles, spent);
+            pc = fpu->pc;
+            if (FT_LIKELY(spent >= cycles)) {
+                return;
+            }
+        }
     }
+
+    fpu->pc = pc;
 }
 
 /* ========================================================================== *
- * 8. Deterministic Little-Endian TLV Codec ("FPU0" Critical Sub-Chunk)       *
+ * 10. Deterministic Little-Endian TLV Codec ("FPU0" Critical Sub-Chunk)      *
  * ========================================================================== */
 
 static inline void fpu_emit_u32(uint8_t **p, uint32_t v) {
@@ -1877,22 +3291,22 @@ size_t ft_fpu_save_tlv(const PhotonFpu *fpu, uint8_t *dst, size_t cap) {
     fpu_emit_u32(&p, FPU_TLV_VERSION);
 
     /* Register files + C/CT: 22 * 8 = 176 B (running total 184 B) */
-    for (uint32_t i = 0U; i < 10U; i++) fpu_emit_u64(&p, fpu->ra[i]);
-    for (uint32_t i = 0U; i < 10U; i++) fpu_emit_u64(&p, fpu->rb[i]);
-    fpu_emit_u64(&p, fpu->c);
-    fpu_emit_u64(&p, fpu->ct);
+    for (uint32_t i = 0U; i < 10U; i++) fpu_emit_u64(&p, fpu_read_slot64(fpu, (uint8_t)i));
+    for (uint32_t i = 0U; i < 10U; i++) fpu_emit_u64(&p, fpu_read_slot64(fpu, (uint8_t)(FPU_REG_RB_BASE + i)));
+    fpu_emit_u64(&p, fpu_read_slot64(fpu, FPU_REG_C));
+    fpu_emit_u64(&p, fpu_read_slot64(fpu, FPU_REG_CT));
 
     /* Control registers: 10 * 4 = 40 B (running total 224 B) */
-    fpu_emit_u32(&p, fpu->status);
-    fpu_emit_u32(&p, fpu->config);
-    fpu_emit_u32(&p, fpu->countx);
-    fpu_emit_u32(&p, fpu->county);
-    fpu_emit_u32(&p, fpu->vector);
-    fpu_emit_u32(&p, fpu->mcaddr);
-    fpu_emit_u32(&p, fpu->subadd[0]);
-    fpu_emit_u32(&p, fpu->subadd[1]);
-    fpu_emit_u32(&p, fpu->irareg);
-    fpu_emit_u32(&p, fpu->loopct);
+    fpu_emit_u32(&p, fpu->reg_hi[FPU_REG_STATUS]);
+    fpu_emit_u32(&p, fpu->reg_hi[FPU_REG_CONFIG]);
+    fpu_emit_u32(&p, fpu->reg_hi[FPU_REG_COUNTX]);
+    fpu_emit_u32(&p, fpu->reg_hi[FPU_REG_COUNTY]);
+    fpu_emit_u32(&p, fpu->reg_hi[FPU_REG_VECTOR]);
+    fpu_emit_u32(&p, fpu->reg_hi[FPU_REG_MCADDR]);
+    fpu_emit_u32(&p, fpu->reg_hi[FPU_REG_SUBADD0]);
+    fpu_emit_u32(&p, fpu->reg_hi[FPU_REG_SUBADD1]);
+    fpu_emit_u32(&p, fpu->reg_hi[FPU_REG_IRAREG]);
+    fpu_emit_u32(&p, fpu->reg_hi[FPU_REG_LOOPCT]);
 
     /* Sequencer + flags + pipeline + feedback + cycles: 60 B (total 284 B) */
     uint32_t pc_flags = (uint32_t)fpu->pc |
@@ -1908,8 +3322,8 @@ size_t ft_fpu_save_tlv(const PhotonFpu *fpu, uint8_t *dst, size_t cap) {
     fpu_emit_u64(&p, fpu->pipe1_val);                             /* +8  = 240 */
     fpu_emit_u32(&p, fpu->pipe1_status);                          /* +4  = 244 */
     fpu_emit_u32(&p, 0U);                                         /* +4  = 248 (reserved) */
-    fpu_emit_u64(&p, fpu->alu_fb);                                /* +8  = 256 */
-    fpu_emit_u64(&p, fpu->mul_fb);                                /* +8  = 264 */
+    fpu_emit_u64(&p, fpu_read_slot64(fpu, FPU_REG_ALU_FB));       /* +8  = 256 */
+    fpu_emit_u64(&p, fpu_read_slot64(fpu, FPU_REG_MUL_FB));       /* +8  = 264 */
     fpu_emit_u64(&p, fpu->cycle_count);                           /* +8  = 272 */
     fpu_emit_u64(&p, 0U);                                         /* +8  = 280 (reserved) */
     fpu_emit_u32(&p, 0U);                                         /* +4  = 284 (reserved) */
@@ -1929,21 +3343,21 @@ IvoryStatus ft_fpu_load_tlv(PhotonFpu *fpu, const uint8_t *src, size_t len) {
         return IVORY_ERR_INVALID_ARG;
     }
 
-    for (uint32_t i = 0U; i < 10U; i++) fpu->ra[i] = fpu_take_u64(&p);
-    for (uint32_t i = 0U; i < 10U; i++) fpu->rb[i] = fpu_take_u64(&p);
-    fpu->c  = fpu_take_u64(&p);
-    fpu->ct = fpu_take_u64(&p);
+    for (uint32_t i = 0U; i < 10U; i++) fpu_write_slot64(fpu, (uint8_t)i, fpu_take_u64(&p));
+    for (uint32_t i = 0U; i < 10U; i++) fpu_write_slot64(fpu, (uint8_t)(FPU_REG_RB_BASE + i), fpu_take_u64(&p));
+    fpu_write_slot64(fpu, FPU_REG_C,  fpu_take_u64(&p));
+    fpu_write_slot64(fpu, FPU_REG_CT, fpu_take_u64(&p));
 
-    fpu->status    = fpu_take_u32(&p) & UINT32_C(0xFFFFFFF0);
-    fpu->config    = fpu_take_u32(&p);
-    fpu->countx    = fpu_take_u32(&p);
-    fpu->county    = fpu_take_u32(&p);
-    fpu->vector    = fpu_take_u32(&p) & UINT32_C(0x0FFFF);
-    fpu->mcaddr    = fpu_take_u32(&p) & UINT32_C(0x1FFFF);
-    fpu->subadd[0] = fpu_take_u32(&p);
-    fpu->subadd[1] = fpu_take_u32(&p);
-    fpu->irareg    = fpu_take_u32(&p) & UINT32_C(0x1FFFF);
-    fpu->loopct    = fpu_take_u32(&p);
+    fpu->reg_hi[FPU_REG_STATUS]  = fpu_take_u32(&p) & UINT32_C(0xFFFFFFF0);
+    fpu->reg_hi[FPU_REG_CONFIG]  = fpu_take_u32(&p);
+    fpu->reg_hi[FPU_REG_COUNTX]  = fpu_take_u32(&p);
+    fpu->reg_hi[FPU_REG_COUNTY]  = fpu_take_u32(&p);
+    fpu->reg_hi[FPU_REG_VECTOR]  = fpu_take_u32(&p) & UINT32_C(0x0FFFF);
+    fpu->reg_hi[FPU_REG_MCADDR]  = fpu_take_u32(&p) & UINT32_C(0x1FFFF);
+    fpu->reg_hi[FPU_REG_SUBADD0] = fpu_take_u32(&p);
+    fpu->reg_hi[FPU_REG_SUBADD1] = fpu_take_u32(&p);
+    fpu->reg_hi[FPU_REG_IRAREG]  = fpu_take_u32(&p) & UINT32_C(0x1FFFF);
+    fpu->reg_hi[FPU_REG_LOOPCT]  = fpu_take_u32(&p);
 
     uint32_t pc_flags    = fpu_take_u32(&p);
     fpu->pc              = (uint16_t)(pc_flags & 0xFFFFU);
@@ -1960,11 +3374,12 @@ IvoryStatus ft_fpu_load_tlv(PhotonFpu *fpu, const uint8_t *src, size_t len) {
     fpu->pipe1_val       = fpu_take_u64(&p);
     fpu->pipe1_status    = fpu_take_u32(&p);
     (void)fpu_take_u32(&p); /* reserved */
-    fpu->alu_fb          = fpu_take_u64(&p);
-    fpu->mul_fb          = fpu_take_u64(&p);
+    fpu_write_slot64(fpu, FPU_REG_ALU_FB, fpu_take_u64(&p));
+    fpu_write_slot64(fpu, FPU_REG_MUL_FB, fpu_take_u64(&p));
     fpu->cycle_count     = fpu_take_u64(&p);
     (void)fpu_take_u64(&p); /* reserved */
     (void)fpu_take_u32(&p); /* reserved */
+    fpu->norm_mask_valid = false;
 
     return IVORY_OK;
 }

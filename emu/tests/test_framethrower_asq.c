@@ -22,6 +22,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern void ft_asq_test_set_exec_flags(MerlinBoard *board,
+                                       bool disable_jit, bool disable_lockstep);
+extern void ft_asq_test_get_jit_stats(const MerlinBoard *board,
+                                      uint64_t *out_jit_cycles,
+                                      uint64_t *out_lockstep_cycles,
+                                      uint32_t *out_blocks_compiled);
+extern void ft_asq_test_set_jit_avx512(MerlinBoard *board, bool enable_avx512);
+extern void ft_asq_test_get_jit_caps(const MerlinBoard *board,
+                                     bool *out_avx512vl, bool *out_avx512vbmi2);
+
+#if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+static bool is_ivory_accel_portable(void) {
+    const char *env = getenv("IVORY_ACCEL");
+    return (env != NULL && strcmp(env, "portable") == 0);
+}
+#endif
+
 /* ========================================================================== *
  * 1. Minimal VME / FrameThrower Test Rig & XL-8136/8137 Encoding Helpers     *
  * ========================================================================== */
@@ -2440,6 +2457,76 @@ static void run_corpus_photon_idle_park_and_wake(const MicroloadRec *main_r2,
     printf("  [PASS] test_corpus_photon_idle_park_and_wake (1B + 4B *EXECUTE-WAIT* + Sony Sync)\n");
 }
 
+static void run_corpus_photon_jit_lockstep_differential(const MicroloadRec *main_r2) {
+    AsqRig rig_jit, rig_base, rig_interp;
+    init_stock_photon_rig(&rig_jit, VME_FRAMETHROWER_BOARDS_4, FT_MODE_LLE, main_r2, NULL);
+    init_stock_photon_rig(&rig_base, VME_FRAMETHROWER_BOARDS_4, FT_MODE_LLE, main_r2, NULL);
+    /* Build interpreter rig with JIT & 4B lockstep disabled before running commands */
+    init_stock_photon_rig(&rig_interp, VME_FRAMETHROWER_BOARDS_4, FT_MODE_LLE, main_r2, NULL);
+    ft_asq_test_set_exec_flags(rig_jit.board, false, false);
+    ft_asq_test_set_exec_flags(rig_base.board, false, false);
+    ft_asq_test_set_jit_avx512(rig_base.board, false);
+    ft_asq_test_set_exec_flags(rig_interp.board, true, true);
+
+    const uint32_t span = 128U;
+    uint32_t qfp = FT_SPAD_MAIN_QUEUE;
+    uint32_t rect[8] = { 64U, 16U, 0U, 0U, UINT32_C(0xFF336699), span, 0x55U, UINT32_C(0xFFFFFFFF) };
+    qfp = enqueue_q_cmd(&rig_jit, qfp, FT_OP_DRAW_RECTANGLE, rect, 8U);
+    (void)enqueue_q_cmd(&rig_base, FT_SPAD_MAIN_QUEUE, FT_OP_DRAW_RECTANGLE, rect, 8U);
+    (void)enqueue_q_cmd(&rig_interp, FT_SPAD_MAIN_QUEUE, FT_OP_DRAW_RECTANGLE, rect, 8U);
+
+    uint32_t rect2[8] = { 48U, 12U, 3U, 2U, UINT32_C(0xFFAA55CC), span, 0x66U, UINT32_C(0x0F0F0F0F) };
+    uint32_t qfp0 = enqueue_q_cmd(&rig_jit, qfp, FT_OP_DRAW_RECTANGLE, rect2, 8U);
+    (void)enqueue_q_cmd(&rig_base, qfp, FT_OP_DRAW_RECTANGLE, rect2, 8U);
+    (void)enqueue_q_cmd(&rig_interp, qfp, FT_OP_DRAW_RECTANGLE, rect2, 8U);
+    qfp = qfp0;
+
+    uint32_t blt[17] = {
+        0x55U, 32U, 8U, 0U, 0U, 0U, 32U, 16U, 0U, span, UINT32_C(0xFFFFFFFF),
+        32U, 8U, 0U, 0U, 0U, span
+    };
+    uint32_t qfp1 = enqueue_q_cmd(&rig_jit, qfp, FT_OP_BITBLT, blt, 17U);
+    (void)enqueue_q_cmd(&rig_base, qfp, FT_OP_BITBLT, blt, 17U);
+    (void)enqueue_q_cmd(&rig_interp, qfp, FT_OP_BITBLT, blt, 17U);
+    qfp = qfp1;
+
+    uint32_t line[9] = { 2U, 26U, 60U, 30U, UINT32_C(0xFFAA5511), span, 0x55U, UINT32_C(0xFFFFFFFF), 1U };
+    uint32_t qfp2 = enqueue_q_cmd(&rig_jit, qfp, FT_OP_DRAW_LINE_UNFOLDED, line, 9U);
+    (void)enqueue_q_cmd(&rig_base, qfp, FT_OP_DRAW_LINE_UNFOLDED, line, 9U);
+    (void)enqueue_q_cmd(&rig_interp, qfp, FT_OP_DRAW_LINE_UNFOLDED, line, 9U);
+    qfp = qfp2;
+
+    uint32_t ib[10] = { 2U * span + 4U, 34U * span + 4U, 16U, 8U, span, span, 1U, 1U, 0U, UINT32_C(0x00FF0000) };
+    uint32_t qfp3 = enqueue_q_cmd(&rig_jit, qfp, FT_OP_INTERBOARD_MOVE, ib, 10U);
+    (void)enqueue_q_cmd(&rig_base, qfp, FT_OP_INTERBOARD_MOVE, ib, 10U);
+    (void)enqueue_q_cmd(&rig_interp, qfp, FT_OP_INTERBOARD_MOVE, ib, 10U);
+    qfp = qfp3;
+
+    step_lle_until_fp(&rig_jit, qfp, 800000U);
+    step_lle_until_fp(&rig_base, qfp, 800000U);
+    step_lle_until_fp(&rig_interp, qfp, 800000U);
+
+    assert_lockstep_vram_eq(&rig_jit,  &rig_interp, span, 64U, 44U, "4B-PHOTON-MAIN-AVX512-vs-Interp");
+    assert_lockstep_vram_eq(&rig_base, &rig_interp, span, 64U, 44U, "4B-PHOTON-MAIN-BaseJIT-vs-Interp");
+
+    uint64_t j_cyc = 0U, ls_cyc = 0U;
+    uint32_t blks  = 0U;
+    ft_asq_test_get_jit_stats(rig_jit.board, &j_cyc, &ls_cyc, &blks);
+#if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+    if (is_ivory_accel_portable()) {
+        assert(j_cyc == 0U && blks == 0U);
+    } else {
+        assert(j_cyc > 0U && blks > 0U);
+    }
+#endif
+    assert(ls_cyc > 0U);
+
+    rig_close(&rig_jit);
+    rig_close(&rig_base);
+    rig_close(&rig_interp);
+    printf("  [PASS] test_corpus_photon_jit_lockstep_differential (4B PHOTON-MAIN 3-way AVX512/BaseJIT/Interp bit-exact)\n");
+}
+
 static void test_corpus_microload_runners(void) {
     static const char *const k_ml_paths[] = {
         "genera-original/sys.sct/color/framethrower/microload-74.ibin",
@@ -2472,6 +2559,7 @@ static void test_corpus_microload_runners(void) {
     run_corpus_fpu_diagnostics(recs, payload->len);
     run_corpus_41op_hle_lle_lockstep(&recs[75], &recs[50]);
     run_corpus_photon_idle_park_and_wake(&recs[75], &recs[50]);
+    run_corpus_photon_jit_lockstep_differential(&recs[75]);
 
     for (uint32_t i = 0U; i < payload->len; i++) {
         free_microload_rec(&recs[i]);
@@ -2479,6 +2567,1195 @@ static void test_corpus_microload_runners(void) {
     free(recs);
     arena_destroy(&arena);
     free(raw);
+}
+
+/* Direct leaf-TU prototypes for SIMD parity verification (ft_dp_simd.c) */
+extern bool ft_dp_detect_avx2(void);
+extern void ft_dp_alu_merge_8planes_scalar(uint32_t dst_vram[8],
+                                           const uint32_t src_planes[8],
+                                           const uint32_t dst_operand[8],
+                                           const uint32_t msk_planes[8],
+                                           const uint32_t plane_pix_mask[8],
+                                           uint32_t pix_mask, uint8_t alu8, bool overwrite_all);
+extern void ft_dp_alu_merge_8planes_avx2(uint32_t dst_vram[8],
+                                         const uint32_t src_planes[8],
+                                         const uint32_t dst_operand[8],
+                                         const uint32_t msk_planes[8],
+                                         const uint32_t plane_pix_mask[8],
+                                         uint32_t pix_mask, uint8_t alu8, bool overwrite_all);
+extern void ft_dp_funnel_shift_8planes_scalar(uint32_t out_planes[8],
+                                              const uint32_t prev_planes[8],
+                                              const uint32_t cur_planes[8],
+                                              uint32_t rot_left6);
+extern void ft_dp_funnel_shift_8planes_avx2(uint32_t out_planes[8],
+                                            const uint32_t prev_planes[8],
+                                            const uint32_t cur_planes[8],
+                                            uint32_t rot_left6);
+extern void ft_dp_chunky_to_planar_word_scalar(const uint8_t chunky_px[32], uint32_t out_planes[8]);
+extern void ft_dp_chunky_to_planar_word_avx2(const uint8_t chunky_px[32], uint32_t out_planes[8]);
+extern void ft_dp_planar_to_chunky_word_scalar(const uint32_t planes[8], uint8_t out_chunky_px[32]);
+extern void ft_dp_planar_to_chunky_word_avx2(const uint32_t planes[8], uint8_t out_chunky_px[32]);
+
+static uint32_t ref_alu3_32(uint8_t alu8, uint32_t s, uint32_t d, uint32_t m) {
+    uint32_t m1 = 0U, m0 = 0U;
+    if (alu8 & 0x01U) m1 |= (s & d);
+    if (alu8 & 0x02U) m1 |= ((~s) & d);
+    if (alu8 & 0x04U) m1 |= (s & (~d));
+    if (alu8 & 0x08U) m1 |= ((~s) & (~d));
+    if (alu8 & 0x10U) m0 |= (s & d);
+    if (alu8 & 0x20U) m0 |= ((~s) & d);
+    if (alu8 & 0x40U) m0 |= (s & (~d));
+    if (alu8 & 0x80U) m0 |= ((~s) & (~d));
+    return (m1 & m) | (m0 & (~m));
+}
+
+static void test_dp_simd_alu_funnel_and_transpose(void) {
+    bool has_avx2 = ft_dp_detect_avx2();
+
+    /* 1. Exhaustive 256-value alu8 parity: AVX2 vs scalar vs reference truth table */
+    uint32_t src[8] = {
+        UINT32_C(0xA5A55A5A), UINT32_C(0x12345678), UINT32_C(0xF0F00F0F), UINT32_C(0xDEADBEEF),
+        UINT32_C(0x0000FFFF), UINT32_C(0xFFFF0000), UINT32_C(0xCAFEBABE), UINT32_C(0x55AA33CC)
+    };
+    uint32_t d_op[8] = {
+        UINT32_C(0x3C3CC3C3), UINT32_C(0x87654321), UINT32_C(0x0F0FF0F0), UINT32_C(0x01234567),
+        UINT32_C(0xAA55AA55), UINT32_C(0x13579BDF), UINT32_C(0x2468ACE0), UINT32_C(0xFFFFFFFF)
+    };
+    uint32_t msk[8] = {
+        UINT32_C(0xFF00FF00), UINT32_C(0x00FF00FF), UINT32_C(0xF0F0F0F0), UINT32_C(0x0F0F0F0F),
+        UINT32_C(0xCCCCCCCC), UINT32_C(0x33333333), UINT32_C(0xAAAAAAAA), UINT32_C(0x55555555)
+    };
+    uint32_t pl_mask[8] = {
+        UINT32_C(0xFFFFFFFF), UINT32_C(0x00000000), UINT32_C(0x11111111), UINT32_C(0x22222222),
+        UINT32_C(0x55555555), UINT32_C(0xAAAAAAAA), UINT32_C(0xF0F0F0F0), UINT32_C(0x0F0F0F0F)
+    };
+    const uint32_t pix_mask = UINT32_C(0x3FFFE01E);
+
+    for (uint32_t alu = 0U; alu < 256U; alu++) {
+        for (uint32_t ow = 0U; ow < 2U; ow++) {
+            for (uint32_t alias_d = 0U; alias_d < 2U; alias_d++) {
+                uint32_t v_sc[8], v_vx[8], v_ref[8];
+                for (uint32_t d = 0U; d < 8U; d++) {
+                    v_sc[d] = d_op[d] ^ UINT32_C(0x13572468);
+                    v_vx[d] = v_sc[d];
+                    uint32_t dv = alias_d ? v_sc[d] : d_op[d];
+                    uint32_t out = ref_alu3_32((uint8_t)alu, src[d], dv, msk[d]);
+                    if (ow != 0U) {
+                        v_ref[d] = out;
+                    } else {
+                        uint32_t wm = pix_mask & pl_mask[d];
+                        v_ref[d] = (v_sc[d] & ~wm) | (out & wm);
+                    }
+                }
+                ft_dp_alu_merge_8planes_scalar(v_sc, src, alias_d ? v_sc : d_op,
+                                               msk, pl_mask, pix_mask, (uint8_t)alu, ow != 0U);
+                assert(memcmp(v_sc, v_ref, sizeof(v_sc)) == 0);
+                if (has_avx2) {
+                    ft_dp_alu_merge_8planes_avx2(v_vx, src, alias_d ? v_vx : d_op,
+                                                 msk, pl_mask, pix_mask, (uint8_t)alu, ow != 0U);
+                    assert(memcmp(v_vx, v_ref, sizeof(v_vx)) == 0);
+                }
+            }
+        }
+    }
+
+    /* 2. Exhaustive 64-shift funnel barrel shifter parity */
+    for (uint32_t sh = 0U; sh < 64U; sh++) {
+        uint32_t out_sc[8], out_vx[8], out_ref[8];
+        for (uint32_t d = 0U; d < 8U; d++) {
+            uint64_t op64 = ((uint64_t)src[d] << 32) | (uint64_t)d_op[d];
+            uint64_t rot  = (sh == 0U) ? op64 : ((op64 << sh) | (op64 >> (64U - sh)));
+            out_ref[d] = (uint32_t)(rot >> 32);
+        }
+        ft_dp_funnel_shift_8planes_scalar(out_sc, d_op, src, sh);
+        assert(memcmp(out_sc, out_ref, sizeof(out_sc)) == 0);
+        if (has_avx2) {
+            ft_dp_funnel_shift_8planes_avx2(out_vx, d_op, src, sh);
+            assert(memcmp(out_vx, out_ref, sizeof(out_vx)) == 0);
+        }
+    }
+
+    /* 3. Exhaustive single-bit impulse & random planar <-> chunky transpose parity */
+    for (uint32_t pix = 0U; pix < 32U; pix++) {
+        for (uint32_t plane = 0U; plane < 8U; plane++) {
+            uint8_t  chunky[32];
+            uint32_t pl_sc[8], pl_vx[8];
+            uint8_t  rt_sc[32], rt_vx[32];
+            memset(chunky, 0, sizeof(chunky));
+            chunky[pix] = (uint8_t)(1U << plane);
+
+            ft_dp_chunky_to_planar_word_scalar(chunky, pl_sc);
+            for (uint32_t d = 0U; d < 8U; d++) {
+                assert(pl_sc[d] == ((d == plane) ? (UINT32_C(1) << pix) : 0U));
+            }
+            ft_dp_planar_to_chunky_word_scalar(pl_sc, rt_sc);
+            assert(memcmp(rt_sc, chunky, 32U) == 0);
+
+            if (has_avx2) {
+                ft_dp_chunky_to_planar_word_avx2(chunky, pl_vx);
+                assert(memcmp(pl_vx, pl_sc, sizeof(pl_sc)) == 0);
+                ft_dp_planar_to_chunky_word_avx2(pl_vx, rt_vx);
+                assert(memcmp(rt_vx, chunky, 32U) == 0);
+            }
+        }
+    }
+
+    uint32_t rng = UINT32_C(0x12345679);
+    for (uint32_t iter = 0U; iter < 64U; iter++) {
+        uint8_t  chunky[32], inpl_c[32], out_sc[32], out_vx[32];
+        uint32_t pl_sc[8], pl_vx[8];
+        for (uint32_t i = 0U; i < 32U; i++) {
+            rng = rng * UINT32_C(1664525) + UINT32_C(1013904223);
+            chunky[i] = (uint8_t)(rng >> 24);
+        }
+        ft_dp_chunky_to_planar_word_scalar(chunky, pl_sc);
+        ft_dp_planar_to_chunky_word_scalar(pl_sc, out_sc);
+        assert(memcmp(out_sc, chunky, 32U) == 0);
+
+        /* Verify in-place aliasing safety */
+        memcpy(inpl_c, chunky, 32U);
+        ft_dp_chunky_to_planar_word_scalar(inpl_c, (uint32_t *)(void *)inpl_c);
+        assert(memcmp(inpl_c, pl_sc, 32U) == 0);
+        ft_dp_planar_to_chunky_word_scalar((const uint32_t *)(const void *)inpl_c, inpl_c);
+        assert(memcmp(inpl_c, chunky, 32U) == 0);
+
+        if (has_avx2) {
+            ft_dp_chunky_to_planar_word_avx2(chunky, pl_vx);
+            assert(memcmp(pl_vx, pl_sc, 32U) == 0);
+            ft_dp_planar_to_chunky_word_avx2(pl_vx, out_vx);
+            assert(memcmp(out_vx, chunky, 32U) == 0);
+
+            memcpy(inpl_c, chunky, 32U);
+            ft_dp_chunky_to_planar_word_avx2(inpl_c, (uint32_t *)(void *)inpl_c);
+            assert(memcmp(inpl_c, pl_sc, 32U) == 0);
+            ft_dp_planar_to_chunky_word_avx2((const uint32_t *)(const void *)inpl_c, inpl_c);
+            assert(memcmp(inpl_c, chunky, 32U) == 0);
+        }
+    }
+
+    printf("  [PASS] test_dp_simd_alu_funnel_and_transpose (256 alu8 x 64 shifts x 8x8 transpose, avx2=%d)\n",
+           has_avx2 ? 1 : 0);
+}
+
+static void test_planar_vram_host_vme_scanout_and_ckpt(void) {
+    /* 1. 4-board planar VRAM: host VME modes, direct planar scanout, VFT0 & FTCK COW rewind */
+    {
+        AsqRig rig_p, rig_c;
+        rig_open(&rig_p, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_c, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_HLE, false, false, false);
+
+        /* Enable display memory modes on both rigs:
+         * seg 1 = PIXEL, seg 2 = 8BIT, seg 3 = PLANE, seg 4 = 16BIT, seg 5 = 4BIT, seg 6 = 2BIT,
+         * seg 0 = MODE-0 DP/Fill */
+        const uint32_t dmm[7] = {
+            FT_DMM_FILL_DP_ACCESS_BIT,
+            FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL,
+            FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_8BIT,
+            FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PLANE,
+            FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_16BIT,
+            FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_4BIT,
+            FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_2BIT
+        };
+        for (uint32_t s = 0U; s < 7U; s++) {
+            vme_wr32(&rig_p, ft_global(rig_p.base, FT_DEV_DISP_MEM_MODE_0 + s), dmm[s]);
+            vme_wr32(&rig_c, ft_global(rig_c.base, FT_DEV_DISP_MEM_MODE_0 + s), dmm[s]);
+        }
+
+        /* Write identical patterns across all addressing modes & MODE-0 fills */
+        for (uint32_t i = 0U; i < 96U; i++) {
+            uint32_t px = UINT32_C(0x11223344) + i * UINT32_C(0x01030507);
+            vme_wr32(&rig_p, ft_mode(rig_p.base, 1U, i), px);
+            vme_wr32(&rig_c, ft_mode(rig_c.base, 1U, i), px);
+        }
+        /* PLANE mode writes across planes 0, 7, 13, 27 */
+        const uint32_t planes[4] = { 0U, 7U, 13U, 27U };
+        for (uint32_t k = 0U; k < 4U; k++) {
+            uint32_t seg_w = (planes[k] << 19) | (4U + k);
+            uint32_t pat   = UINT32_C(0xA55A1234) ^ (k * UINT32_C(0x11111111));
+            vme_wr32(&rig_p, ft_mode(rig_p.base, 3U, seg_w), pat);
+            vme_wr32(&rig_c, ft_mode(rig_c.base, 3U, seg_w), pat);
+        }
+        /* 8BIT, 16BIT, 4BIT, 2BIT writes */
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 2U, (1U << 22) | 33U), UINT32_C(0x99887766));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 2U, (1U << 22) | 33U), UINT32_C(0x99887766));
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 4U, (1U << 23) | 65U), UINT32_C(0xCAFEBABE));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 4U, (1U << 23) | 65U), UINT32_C(0xCAFEBABE));
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 5U, (3U << 21) | 20U), UINT32_C(0x76543210));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 5U, (3U << 21) | 20U), UINT32_C(0x76543210));
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 6U, (5U << 20) | 12U), UINT32_C(0xE4E41B1B));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 6U, (5U << 20) | 12U), UINT32_C(0xE4E41B1B));
+
+        /* MODE-0 Fill Expand / Mask / Inverse */
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 0U, 2U), UINT32_C(0xAA55CC33));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 0U, 2U), UINT32_C(0xAA55CC33));
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 0U, 3U), UINT32_C(0x11223344));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 0U, 3U), UINT32_C(0x11223344));
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 0U, 0x080000U + 10U), UINT32_C(0xF0F055AA));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 0U, 0x080000U + 10U), UINT32_C(0xF0F055AA));
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 0U, 0x100000U + 11U), UINT32_C(0x0F0F00FF));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 0U, 0x100000U + 11U), UINT32_C(0x0F0F00FF));
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 0U, 0x180000U + 12U), UINT32_C(0x00FF00FF));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 0U, 0x180000U + 12U), UINT32_C(0x00FF00FF));
+
+        /* Verify every single pixel & plane word matches between planar LLE and chunky HLE */
+        for (uint32_t i = 0U; i < 448U; i++) {
+            uint32_t vp = vme_rd32(&rig_p, ft_mode(rig_p.base, 1U, i));
+            uint32_t vc = vme_rd32(&rig_c, ft_mode(rig_c.base, 1U, i));
+            assert(vp == vc);
+        }
+        for (uint32_t k = 0U; k < 4U; k++) {
+            uint32_t seg_w = (planes[k] << 19) | (4U + k);
+            assert(vme_rd32(&rig_p, ft_mode(rig_p.base, 3U, seg_w)) ==
+                   vme_rd32(&rig_c, ft_mode(rig_c.base, 3U, seg_w)));
+        }
+
+        /* Verify direct planar scanout == chunky scanout (zoom=1 & zoom=2, pan_x=5) */
+        uint32_t rgba_p[128 * 128];
+        uint32_t rgba_c[128 * 128];
+        for (uint32_t pass = 0U; pass < 2U; pass++) {
+            if (pass == 1U) {
+                vme_wr32(&rig_p, ft_global(rig_p.base, FT_DEV_PAN), 5U);
+                vme_wr32(&rig_c, ft_global(rig_c.base, FT_DEV_PAN), 5U);
+                vme_wr32(&rig_p, ft_global(rig_p.base, FT_DEV_ZOOM), 1U);
+                vme_wr32(&rig_c, ft_global(rig_c.base, FT_DEV_ZOOM), 1U);
+            }
+            assert(vme_bus_render_rgba(rig_p.board->vme, rig_p.slot, 0U, rgba_p, 128U * 128U));
+            assert(vme_bus_render_rgba(rig_c.board->vme, rig_c.slot, 0U, rgba_c, 128U * 128U));
+            assert(memcmp(rgba_p, rgba_c, sizeof(rgba_p)) == 0);
+        }
+
+        /* Verify VFT0 v3 serialize from planar -> deserialize into fresh rig matches chunky */
+        size_t need = vme_framethrower_serialize(rig_p.board, NULL, 0U);
+        assert(need > 0U);
+        uint8_t *snap = (uint8_t *)malloc(need);
+        assert(snap != NULL);
+        assert(vme_framethrower_serialize(rig_p.board, snap, need) == need);
+
+        AsqRig rig_restored;
+        rig_open(&rig_restored, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_HLE, false, false, false);
+        assert(vme_framethrower_deserialize(rig_restored.board, snap, need) == IVORY_OK);
+        for (uint32_t i = 0U; i < 448U; i++) {
+            assert(vme_rd32(&rig_restored, ft_mode(rig_restored.base, 1U, i)) ==
+                   vme_rd32(&rig_c, ft_mode(rig_c.base, 1U, i)));
+        }
+        free(snap);
+        rig_close(&rig_restored);
+
+        /* Verify FTCK COW checkpoint save/mutate/rewind preserves planar orientation */
+        size_t csz = vme_framethrower_ckpt_ctrl_size(rig_p.board);
+        uint8_t *ctrl = (uint8_t *)malloc(csz);
+        assert(ctrl != NULL);
+        assert(vme_framethrower_ckpt_save_ctrl(rig_p.board, ctrl, csz) == csz);
+        uint32_t n_pages = vme_framethrower_ckpt_page_count(rig_p.board);
+        uint8_t saved_p0[4][4096];
+        for (uint32_t b = 0U; b < 4U; b++) {
+            uint32_t pidx = b * (n_pages / 4U);
+            assert(vme_framethrower_ckpt_read_page(rig_p.board, pidx, saved_p0[b]));
+        }
+        /* Mutate pixel 5 */
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 1U, 5U), UINT32_C(0xDEADC0DE));
+        assert(vme_rd32(&rig_p, ft_mode(rig_p.base, 1U, 5U)) == UINT32_C(0xDEADC0DE));
+        /* Rewind ctrl + page 0 of each board */
+        assert(vme_framethrower_ckpt_restore_ctrl(rig_p.board, ctrl, csz) == IVORY_OK);
+        for (uint32_t b = 0U; b < 4U; b++) {
+            uint32_t pidx = b * (n_pages / 4U);
+            assert(vme_framethrower_ckpt_write_page(rig_p.board, pidx, saved_p0[b]));
+        }
+        vme_framethrower_ckpt_post_restore(rig_p.board);
+        assert(vme_rd32(&rig_p, ft_mode(rig_p.base, 1U, 5U)) ==
+               vme_rd32(&rig_c, ft_mode(rig_c.base, 1U, 5U)));
+        free(ctrl);
+
+        rig_close(&rig_p);
+        rig_close(&rig_c);
+    }
+
+    /* 2. 1-board planar VRAM (8bpp unfolded & 32bpp folded): host VME & direct planar scanout */
+    {
+        AsqRig rig_p, rig_c;
+        rig_open(&rig_p, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_c, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+                 FT_MODE_HLE, false, false, false);
+
+        vme_wr32(&rig_p, ft_local(rig_p.base, 0U, FT_DEV_DISP_MEM_MODE_0), FT_DMM_FILL_DP_ACCESS_BIT);
+        vme_wr32(&rig_c, ft_local(rig_c.base, 0U, FT_DEV_DISP_MEM_MODE_0), FT_DMM_FILL_DP_ACCESS_BIT);
+        vme_wr32(&rig_p, ft_local(rig_p.base, 0U, FT_DEV_DISP_MEM_MODE_0 + 1U),
+                 FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+        vme_wr32(&rig_c, ft_local(rig_c.base, 0U, FT_DEV_DISP_MEM_MODE_0 + 1U),
+                 FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+
+        /* 8bpp unfolded writes + scanout */
+        for (uint32_t i = 0U; i < 256U; i++) {
+            vme_wr32(&rig_p, ft_mode(rig_p.base, 1U, i), i & 0xFFU);
+            vme_wr32(&rig_c, ft_mode(rig_c.base, 1U, i), i & 0xFFU);
+        }
+        uint32_t rgba_p[128 * 128];
+        uint32_t rgba_c[128 * 128];
+        assert(vme_bus_render_rgba(rig_p.board->vme, rig_p.slot, 0U, rgba_p, 128U * 128U));
+        assert(vme_bus_render_rgba(rig_c.board->vme, rig_c.slot, 0U, rgba_c, 128U * 128U));
+        assert(memcmp(rgba_p, rgba_c, sizeof(rgba_p)) == 0);
+
+        /* Switch to 1-board folded 32bpp, write via MODE-0 folded Fill & PIXEL, check scanout */
+        vme_wr32(&rig_p, ft_local(rig_p.base, 0U, FT_DEV_VDP_CONTROL_2), FT_VDP2_FOLDED_MODE);
+        vme_wr32(&rig_c, ft_local(rig_c.base, 0U, FT_DEV_VDP_CONTROL_2), FT_VDP2_FOLDED_MODE);
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 0U, 2U), UINT32_C(0xFF4488CC));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 0U, 2U), UINT32_C(0xFF4488CC));
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 0U, 3U), UINT32_C(0xFF112233));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 0U, 3U), UINT32_C(0xFF112233));
+        vme_wr32(&rig_p, ft_mode(rig_p.base, 0U, 0x080000U + 1U), UINT32_C(0x0000A500));
+        vme_wr32(&rig_c, ft_mode(rig_c.base, 0U, 0x080000U + 1U), UINT32_C(0x0000A500));
+
+        for (uint32_t i = 0U; i < 64U; i++) {
+            assert(vme_rd32(&rig_p, ft_mode(rig_p.base, 1U, i)) ==
+                   vme_rd32(&rig_c, ft_mode(rig_c.base, 1U, i)));
+        }
+        assert(vme_bus_render_rgba(rig_p.board->vme, rig_p.slot, 0U, rgba_p, 128U * 128U));
+        assert(vme_bus_render_rgba(rig_c.board->vme, rig_c.slot, 0U, rgba_c, 128U * 128U));
+        assert(memcmp(rgba_p, rgba_c, sizeof(rgba_p)) == 0);
+
+        rig_close(&rig_p);
+        rig_close(&rig_c);
+    }
+
+    printf("  [PASS] test_planar_vram_host_vme_scanout_and_ckpt (1B/4B VME, scanout, VFT0, FTCK COW)\n");
+}
+
+static void assert_board_regs_and_mem_bit_exact(const AsqRig *a, const AsqRig *b,
+                                                uint32_t slot, uint32_t spad_words,
+                                                uint32_t vram_pixels, const char *tag) {
+    FrameThrowerBoardStatus sta, stb;
+    FrameThrowerBoardRegs   ra, rb;
+    assert(vme_framethrower_get_board_status(a->board, slot, &sta));
+    assert(vme_framethrower_get_board_status(b->board, slot, &stb));
+    assert(vme_framethrower_get_board_regs(a->board, slot, &ra));
+    assert(vme_framethrower_get_board_regs(b->board, slot, &rb));
+
+    if (sta.cycle_count != stb.cycle_count ||
+        ra.ca != rb.ca || ra.next_ca != rb.next_ca ||
+        ra.intr_level != rb.intr_level || ra.sp != rb.sp ||
+        ra.ssr != rb.ssr || ra.tim != rb.tim || ra.psr != rb.psr ||
+        ra.adr != rb.adr || ra.bank_sel != rb.bank_sel ||
+        ra.am != rb.am || ra.al != rb.al || ra.flr != rb.flr || ra.sar != rb.sar ||
+        ra.diff_acc != rb.diff_acc || ra.addr_gen_acc != rb.addr_gen_acc ||
+        ra.addr_gen_ctrl != rb.addr_gen_ctrl || ra.dp_addr_acc != rb.dp_addr_acc ||
+        memcmp(ra.r, rb.r, sizeof(ra.r)) != 0 ||
+        memcmp(ra.rp, rb.rp, sizeof(ra.rp)) != 0) {
+        fprintf(stderr,
+                "FATAL [%s] board %u state mismatch: "
+                "cyc=(%llu,%llu) ca=(0x%04X,0x%04X) next=(0x%04X,0x%04X) "
+                "ssr=(0x%08X,0x%08X) psr=(0x%08X,0x%08X) sp=(%u,%u)\n",
+                tag, slot,
+                (unsigned long long)sta.cycle_count, (unsigned long long)stb.cycle_count,
+                ra.ca, rb.ca, ra.next_ca, rb.next_ca,
+                ra.ssr, rb.ssr, ra.psr, rb.psr, ra.sp, rb.sp);
+        abort();
+    }
+    for (uint32_t w = 0U; w < spad_words; w++) {
+        uint32_t va = vme_rd32(a, ft_local(a->base, slot, w));
+        uint32_t vb = vme_rd32(b, ft_local(b->base, slot, w));
+        if (va != vb) {
+            fprintf(stderr, "FATAL [%s] board %u spad[0x%04X] mismatch: 0x%08X vs 0x%08X\n",
+                    tag, slot, w, va, vb);
+            abort();
+        }
+    }
+    if (vram_pixels > 0U) {
+        uint32_t seg = (a->num_photons == 1U) ? 1U : 2U;
+        for (uint32_t px = 0U; px < vram_pixels; px++) {
+            uint32_t va = vme_rd32(a, ft_mode(a->base, seg, px));
+            uint32_t vb = vme_rd32(b, ft_mode(b->base, seg, px));
+            if (va != vb) {
+                fprintf(stderr, "FATAL [%s] vram[%u] mismatch: 0x%08X vs 0x%08X\n",
+                        tag, px, va, vb);
+                abort();
+            }
+        }
+    }
+}
+
+static void load_jit_diff_prog_1b(const AsqRig *rig) {
+    /* Configure MODE-0 (DP access), MODE-1 (8-bit pixels) & DP Process 2 SETA+FILL_B */
+    vme_wr32(rig, ft_local(rig->base, 0U, FT_DEV_DISP_MEM_MODE_0), FT_DMM_FILL_DP_ACCESS_BIT);
+    vme_wr32(rig, ft_local(rig->base, 0U, FT_DEV_DISP_MEM_MODE_0 + 1U),
+             FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+    vme_wr32(rig, ft_mode(rig->base, 0U, 8U + 0U), UINT32_C(0xFFFFFFFF)); /* PLANE-MASK-2 */
+    vme_wr32(rig, ft_mode(rig->base, 0U, 8U + 1U),
+             UINT32_C(0x00000055) | FT_DP_ALU_BUS_FROM_FILL_B); /* DP-ALU-2: SETA + BUS_FILL_B */
+    vme_wr32(rig, ft_mode(rig->base, 0U, 8U + 3U), UINT32_C(0x000000A5)); /* FILL-DATA-B-2 */
+
+    /* Program exercises:
+     * - IPU arith (add/sub/addu/subu/addc/subb/addi/ldhi/mhwhi), logical (xor/and/or),
+     *   field dep/ext, swbank (r28..r31 <-> rp[0..3]), adr/addx
+     * - Mid-block bf/bt fall-through + taken delay slot (ovneut / revneut / neut)
+     * - Hardware loop (loop/endloop.f, bsr/rts, shsob)
+     * - Bank 1: inline uDIFF-ENG, uADDR-GEN, uALT-AD inline 1-cycle ad_pipe drain,
+     *   fast-path STRIP+SETA+fill_b cas-wr(), local Scratchpad write+read+ld
+     * - Self-modifying microcode via local write to 0x080000+pc! */
+    uint32_t pc = 0U;
+    /* Init registers & bank switch */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(1U, 0x1234U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_MHWHI(1U, 0xABCDU)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(2U, 0x0055U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADD(3U, 1U, 2U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_SUBC0(4U, 2U, 3U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(28U, 0x1111U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_SWBANK), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(28U, 0x2222U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_SWBANK), 0U);
+
+    /* Configure addr_gen: op0 = 32, ctrl = 0x00110007 (adv=1 cas-wr, auto-stop=1, cnt=7),
+     * acc = 0x50000000 (FT_ADDR_MODE_STRIP, proc 2, word 0) using inline alt-ad writes! */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(5U, 32U)), B1_ALT_AD_WR(0x09U)); /* addr_gen_op0 */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(6U, 0x0007U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_MHWHI(6U, 0x0011U)), B1_ALT_AD_WR(0x0AU)); /* addr_gen_ctrl */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(7U, 0x0000U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_MHWHI(7U, 0x5000U)), B1_ALT_AD_WR(0x0CU)); /* addr_gen_acc */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U); /* drains ad_pipe */
+
+    /* Configure diff_eng: op0 = 3, op1 = 5, acc = 0x7FFE */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(8U, 3U)), B1_ALT_AD_WR(0x05U));
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(8U, 5U)), B1_ALT_AD_WR(0x07U));
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(8U, 0x7FFEU)), B1_ALT_AD_WR(0x06U));
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+    /* Tight superblock loop with mid-block bt + inline cas-wr() + addr-gen + diff-eng! */
+    uint32_t loop_pc = pc;
+    /* Bank1: cas-wr() = 0x30 << 9 = 0x006000, addr-gen = 1<<21 = 0x200000, diff-eng = 1<<20?
+     * Verify exact Bank-1 bit positions from ft_asq_decode_one_uop:
+     *   b1_mem_dp = b1<5:0> (0x30 = cas-wr()), uADDR-GEN = bit 21 (0x200000), uDIFF-ENG = bit 16 (0x010000) */
+    const uint32_t b1_cas_ag = UINT32_C(0x200030);
+    const uint32_t b1_diff   = UINT32_C(0x020000);
+    ft_put_ucode(rig, 0U, pc++, XL_MOV_FROM_EXT(9U, 0x0AU), b1_cas_ag | b1_diff); /* read addr_gen_ctrl */
+    /* ext r9, r9[15,1]: top3=1, ra=9, f2=1, shf=15, imm=0, rb=9 */
+    uint32_t ext_sign_r9 = (UINT32_C(1) << 21) | (9U << 16) | (1U << 11) | (15U << 6) | 9U;
+    ft_put_ucode(rig, 0U, pc++, XL_BT(3U, ext_sign_r9), b1_cas_ag); /* mid-block bt to after_loop */
+    /* shbr loop_pc (disp = loop_pc - cur_pc) + ovneut cas-wr() */
+    uint32_t shbr_pc = pc;
+    uint32_t shbr_w  = (UINT32_C(4) << 29) | (((uint32_t)(loop_pc - shbr_pc) & 31U) << 24) | XL_OP_NOP;
+    ft_put_ucode(rig, 0U, pc++, shbr_w, b1_cas_ag);
+    ft_put_ucode(rig, 0U, pc++, XL_OVNEUT(IPU_ADDI(10U, 10U, 1U)), b1_cas_ag);
+
+    /* after_loop (pc == shbr_pc + 2): call subroutine via bsr, test revneut */
+    uint32_t sub_call_pc = pc;
+    ft_put_ucode(rig, 0U, pc++, XL_BSR(0U), 0U); /* patched below */
+    ft_put_ucode(rig, 0U, pc++, XL_REVNEUT(IPU_ADDI(11U, 11U, 7U)), 0U);
+
+    /* Write results to Scratchpad[0x10..0x13] and read back Scratchpad[0x10] via loc-rd + ld */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(12U, 0x0010U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(12U, 0U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_ST(IPU_MOV(13U, 3U)), B1_LOC_WR);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(12U, 1U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_ST(IPU_MOV(13U, 10U)), B1_LOC_WR);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(12U, 2U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_ST(IPU_MOV(13U, 11U)), B1_LOC_WR);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(12U, 0U)), B1_LOC_RD);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_LD(14U, XL_OP_NOP), 0U);
+
+    /* Self-modifying microcode test: overwrite target_pc below with LDHI(15, 0x7777), then execute it! */
+    uint32_t selfmod_target_pc = pc + 10U;
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(16U, (uint16_t)selfmod_target_pc)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_MHWHI(16U, 0x0008U)), 0U); /* 0x00080000 + target */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(16U, 0U)), 0U);
+    uint32_t patched_word = XL_CONT(IPU_LDHI(15U, 0x7777U));
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(17U, (uint16_t)(patched_word & 0xFFFFU))), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_ST(IPU_MHWHI(17U, (uint16_t)(patched_word >> 16))), B1_LOC_WR);
+    /* Run a tiny loop first, then fall into selfmod_target_pc */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(18U, 4U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_LOOP(XL_OP_NOP), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_ENDLOOP_F(IPU_ADDI(18U, 18U, -1)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_OVNEUT(IPU_ADDI(19U, 19U, 3U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+    assert(pc == selfmod_target_pc);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(15U, 0x1111U)), 0U); /* gets overwritten to 0x7777! */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(12U, 3U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_ST(IPU_MOV(13U, 15U)), B1_LOC_WR);
+
+    /* Halt via br . */
+    ft_put_ucode(rig, 0U, pc++, XL_BR(0U), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+    /* Subroutine at pc */
+    uint32_t sub_pc = pc;
+    ft_put_ucode(rig, 0U, sub_call_pc, XL_BSR(sub_pc - sub_call_pc), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADDI(20U, 20U, 9U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_RTS(XL_OP_NOP), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_OVNEUT(IPU_ADDI(21U, 21U, 5U)), 0U);
+}
+
+static void load_lockstep_diff_prog_4b(const AsqRig *rig) {
+    /* Identical microcode on all 4 boards:
+     * 1. Convergent 4-board loop (20 iterations) -> exercises 4B lockstep!
+     * 2. Reads MAIN-CONTROL (0x040300) and branches on COMPONENT<4:3> -> diverges board 0 vs 1..3!
+     * 3. Board 0 transmits 4 P3 bytes to boards 1..3 (interboard P3 traffic!) -> exercises P3 lockstep!
+     * 4. Reconverges all 4 boards into a shared post-P3 loop + Scratchpad store! */
+    vme_wr32(rig, ft_local(rig->base, 0U, FT_DEV_INTERBOARD_CTRL),
+             FT_IB_ENABLE | FT_IB_BROADCAST);
+    for (uint32_t s = 1U; s < 4U; s++) {
+        vme_wr32(rig, ft_local(rig->base, s, FT_DEV_INTERBOARD_CTRL), FT_IB_ENABLE);
+    }
+    for (uint32_t s = 0U; s < 4U; s++) {
+        uint32_t pc = 0U;
+        /* Phase 1: Convergent loop (r1 = 20 -> 0, r2 += 7) */
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(1U, 20U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(2U, 0U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_LOOP(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADDI(2U, 2U, 7U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_ENDLOOP_F(IPU_ADDI(1U, 1U, -1)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+        /* Phase 2: Read MAIN-CONTROL (0x040300) -> r3 = COMPONENT<4:3> */
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(4U, 0x0300U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_MHWHI(4U, 0x0004U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(4U, 0U)), B1_LOC_RD);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_LD(3U, XL_OP_NOP), 0U);
+        /* ext r3, r3[3,2] */
+        uint32_t ext_comp = (UINT32_C(1) << 21) | (3U << 16) | (2U << 11) | (3U << 6) | 3U;
+        uint32_t div_br_pc = pc;
+        ft_put_ucode(rig, s, pc++, XL_BT(0U, ext_comp), 0U); /* patched to rx_pc */
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+        /* Board 0 TX path: transmit 4 bytes over P3 (SRC=5 constant/pipe + P3_TX) */
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(5U, 4U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_LOOP(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADDI(6U, 6U, 11U)), B1_PIX_SRC(0U) | B1_PIX_P3_TX);
+        ft_put_ucode(rig, s, pc++, XL_ENDLOOP_F(IPU_ADDI(5U, 5U, -1)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        uint32_t tx_done_br = pc;
+        ft_put_ucode(rig, s, pc++, XL_BR(0U), 0U); /* patched to reconv_pc */
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+        /* Boards 1..3 RX path: receive 4 bytes from P3 (SRC=7 P3_RX) */
+        uint32_t rx_pc = pc;
+        ft_put_ucode(rig, s, div_br_pc, XL_BT(rx_pc - div_br_pc, ext_comp), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(5U, 4U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_LOOP(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADDI(6U, 6U, 3U)), B1_PIX_SRC(7U));
+        ft_put_ucode(rig, s, pc++, XL_ENDLOOP_F(IPU_ADDI(5U, 5U, -1)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+        /* Phase 3: Reconverged loop + Scratchpad write */
+        uint32_t reconv_pc = pc;
+        ft_put_ucode(rig, s, tx_done_br, XL_BR(reconv_pc - tx_done_br), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(7U, 16U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_LOOP(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADD(6U, 6U, 3U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_ENDLOOP_F(IPU_ADDI(7U, 7U, -1)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(8U, 0x0020U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(8U, 0U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_ST(IPU_MOV(9U, 2U)), B1_LOC_WR);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(8U, 1U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_ST(IPU_MOV(9U, 6U)), B1_LOC_WR);
+        ft_put_ucode(rig, s, pc++, XL_BR(0U), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+    }
+}
+
+static void test_asq_jit_and_4b_lockstep_differential(void) {
+    /* 1. 1-Board JIT vs Forced-Interpreter differential check (incl. self-mod ucode!) */
+    {
+        AsqRig rig_jit, rig_interp;
+        rig_open(&rig_jit, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_interp, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+                 FT_MODE_LLE, false, false, false);
+
+        ft_asq_test_set_exec_flags(rig_jit.board, false, false);
+        ft_asq_test_set_exec_flags(rig_interp.board, true, true);
+
+        load_jit_diff_prog_1b(&rig_jit);
+        load_jit_diff_prog_1b(&rig_interp);
+
+        ft_start_asq_board(&rig_jit, 0U, false);
+        ft_start_asq_board(&rig_interp, 0U, false);
+
+        for (uint32_t step = 0U; step < 8U; step++) {
+            vme_framethrower_step_cycles(rig_jit.board, 64U);
+            vme_framethrower_step_cycles(rig_interp.board, 64U);
+        }
+
+        /* Verify self-modified instruction actually executed LDHI(15, 0x7777) -> spad[0x13] */
+        assert(vme_rd32(&rig_jit, ft_local(rig_jit.base, 0U, 0x0013U)) == 0x7777U);
+        assert(vme_rd32(&rig_interp, ft_local(rig_interp.base, 0U, 0x0013U)) == 0x7777U);
+        /* Verify inline fast-path cas-wr wrote VRAM pixel 0..255 with 0xA5 */
+        assert((vme_rd32(&rig_jit, ft_mode(rig_jit.base, 1U, 0U)) & 0xFFU) == 0xA5U);
+
+        assert_board_regs_and_mem_bit_exact(&rig_jit, &rig_interp, 0U, 32U, 256U, "1B-JIT-vs-Interp");
+
+        uint64_t j_cyc = 0U, ls_cyc = 0U;
+        uint32_t blks  = 0U;
+        ft_asq_test_get_jit_stats(rig_jit.board, &j_cyc, &ls_cyc, &blks);
+#if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+        if (is_ivory_accel_portable()) {
+            assert(j_cyc == 0U && blks == 0U);
+        } else {
+            assert(j_cyc > 0U && blks > 0U);
+        }
+#endif
+        uint64_t ij_cyc = 99U, ils_cyc = 99U;
+        uint32_t iblks  = 99U;
+        ft_asq_test_get_jit_stats(rig_interp.board, &ij_cyc, &ils_cyc, &iblks);
+        assert(ij_cyc == 0U && ils_cyc == 0U && iblks == 0U);
+
+        /* Verify strict W^X on Linux: ZERO rwx VMAs while JIT arena is live! */
+#if defined(__linux__)
+        FILE *mf = fopen("/proc/self/maps", "r");
+        assert(mf != NULL);
+        char line[512];
+        while (fgets(line, sizeof(line), mf) != NULL) {
+            /* Format: addr-addr perms ... */
+            char *sp = strchr(line, ' ');
+            if (sp != NULL && sp[1] == 'r' && sp[2] == 'w' && sp[3] == 'x') {
+                fprintf(stderr, "FATAL: Found forbidden RWX VMA in /proc/self/maps: %s", line);
+                fclose(mf);
+                abort();
+            }
+        }
+        fclose(mf);
+#endif
+
+        rig_close(&rig_jit);
+        rig_close(&rig_interp);
+    }
+
+    /* 2. 4-Board Lockstep (JIT+LS & C+LS) vs Forced-Independent differential check */
+    {
+        AsqRig rig_jit_ls, rig_c_ls, rig_indep;
+        rig_open(&rig_jit_ls, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_c_ls, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_indep, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+
+        ft_asq_test_set_exec_flags(rig_jit_ls.board, false, false);
+        ft_asq_test_set_exec_flags(rig_c_ls.board,   true,  false);
+        ft_asq_test_set_exec_flags(rig_indep.board,  true,  true);
+
+        load_lockstep_diff_prog_4b(&rig_jit_ls);
+        load_lockstep_diff_prog_4b(&rig_c_ls);
+        load_lockstep_diff_prog_4b(&rig_indep);
+
+        ft_start_asq_all(&rig_jit_ls);
+        ft_start_asq_all(&rig_c_ls);
+        ft_start_asq_all(&rig_indep);
+
+        for (uint32_t step = 0U; step < 12U; step++) {
+            vme_framethrower_step_cycles(rig_jit_ls.board, 64U);
+            vme_framethrower_step_cycles(rig_c_ls.board,   64U);
+            for (uint32_t c = 0U; c < 64U; c++) {
+                vme_framethrower_step_cycles(rig_indep.board, 1U);
+            }
+        }
+
+        for (uint32_t b = 0U; b < 4U; b++) {
+            assert(vme_rd32(&rig_indep, ft_local(rig_indep.base, b, 0x0020U)) == 140U);
+            assert_board_regs_and_mem_bit_exact(&rig_jit_ls, &rig_indep, b, 40U, 0U, "4B-JIT+LS-vs-Indep");
+            assert_board_regs_and_mem_bit_exact(&rig_c_ls,   &rig_indep, b, 40U, 0U, "4B-C+LS-vs-Indep");
+        }
+
+        uint64_t j1 = 0U, l1 = 0U, j2 = 0U, l2 = 0U, j3 = 0U, l3 = 0U;
+        uint32_t b1 = 0U, b2 = 0U, b3 = 0U;
+        ft_asq_test_get_jit_stats(rig_jit_ls.board, &j1, &l1, &b1);
+        ft_asq_test_get_jit_stats(rig_c_ls.board,   &j2, &l2, &b2);
+        ft_asq_test_get_jit_stats(rig_indep.board,  &j3, &l3, &b3);
+#if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+        if (is_ivory_accel_portable()) {
+            assert(j1 == 0U && b1 == 0U);
+        } else {
+            assert(j1 > 0U && b1 > 0U);
+        }
+#endif
+        assert(l1 > 0U && l2 > 0U && j2 == 0U && j3 == 0U && l3 == 0U);
+
+        rig_close(&rig_jit_ls);
+        rig_close(&rig_c_ls);
+        rig_close(&rig_indep);
+    }
+
+    printf("  [PASS] test_asq_jit_and_4b_lockstep_differential (1B JIT, self-mod, 4B LS+diverge+P3, 0 RWX VMAs)\n");
+}
+
+/* Dispatch a single microcode DP command on a running 1-board test harness.
+ * spad[0] = token (incremented), spad[1] = mem_addr (with mode<31:28>),
+ * spad[2] = bus_data, spad[3] = op_kind (0..9), spad[4] = done ack. */
+static void drive_dp_micro_op(const AsqRig *rig, uint32_t token, uint32_t mem_addr,
+                              uint32_t bus_data, uint32_t op_kind) {
+    vme_wr32(rig, ft_local(rig->base, 0U, 1U), mem_addr);
+    vme_wr32(rig, ft_local(rig->base, 0U, 2U), bus_data);
+    vme_wr32(rig, ft_local(rig->base, 0U, 3U), op_kind);
+    vme_wr32(rig, ft_local(rig->base, 0U, 0U), token);
+    for (uint32_t tries = 0U; tries < 64U; tries++) {
+        vme_framethrower_step_cycles(rig->board, 32U);
+        if (vme_rd32(rig, ft_local(rig->base, 0U, 4U)) == token) {
+            return;
+        }
+    }
+    fprintf(stderr, "FATAL: drive_dp_micro_op timeout (token=%u op=%u addr=0x%08X)\n",
+            token, op_kind, mem_addr);
+    abort();
+}
+
+static void load_avx512_dp_micro_harness(const AsqRig *rig) {
+    /* Configure MODE-0 (DP regs) and MODE-1 (8-bit PIXEL VRAM access) */
+    vme_wr32(rig, ft_local(rig->base, 0U, FT_DEV_DISP_MEM_MODE_0), FT_DMM_FILL_DP_ACCESS_BIT);
+    vme_wr32(rig, ft_local(rig->base, 0U, FT_DEV_DISP_MEM_MODE_0 + 1U),
+             FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+    vme_wr32(rig, ft_mode(rig->base, 0U, 0U), UINT32_C(0xFFFFFFFF)); /* PLANE-MASK-0 (VME) */
+    vme_wr32(rig, ft_mode(rig->base, 0U, 1U), UINT32_C(0x00000055)); /* DP-ALU-0: SETA (VME) */
+
+    /* Seed VRAM words 0..383 (12288 pixels) with rich non-trivial per-plane bit patterns */
+    for (uint32_t px = 0U; px < 384U * 32U; px++) {
+        uint32_t v = ((px * 37U) ^ (px >> 3) ^ ((px & 31U) * 11U) ^ 0x5AU) & 0xFFU;
+        vme_wr32(rig, ft_mode(rig->base, 1U, px), v);
+    }
+    assert((vme_rd32(rig, ft_mode(rig->base, 1U, 1U)) & 0xFFU) != 0U);
+
+    /* Seed ext_mask_reg = 0xA5 and addr_gen_last_edge = 23 via ASQ prologue, then
+     * run command dispatch loop driven by host spad[0..3]:
+     *   op_kind:
+     *     0: cas-wr()               (0x30)
+     *     1: cas-wr(first)          (0x31)
+     *     2: cas-wr(last)           (0x32)
+     *     3: cas-wr(first+last)     (0x33)
+     *     4: cas-rd:push-src        (0x21)
+     *     5: cas-rd:push-msk        (0x22)
+     *     6: cas-rd:push-dst        (0x23)
+     *     7: cas-wr(pop-sd|pop-msk) (0x3C) + pipe-all
+     *     8: set addr_gen_ctrl      (B1_ALT_AD_WR(0x0A)) from spad[2]
+     *     9: set ext_mask_reg       (pix_mult_in -> dp_msk) from spad[2] */
+    uint32_t pc = 0U;
+    /* r20 = 0 (last token), r21 = 0 (base spad addr) */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(20U, 0U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(21U, 0U)), 0U);
+    /* addr_gen_last_edge = 23 */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(1U, 23U)), B1_ALT_AD_WR(0x0EU));
+    /* pix_mult_in = 0xA5, then dp_msk = pix_mult_in */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(1U, 0x00A5U)), B1_ALT_AD_WR(0x19U));
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U); /* drain ad_pipe */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), B1_PIX_SRC(0U) | (UINT32_C(1) << 10));
+
+    uint32_t poll_pc = pc;
+    /* Read spad[0] (token) -> r1; if r1 == r20 loop */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(21U, 0U)), B1_LOC_RD);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(21U, 1U)), B1_LOC_RD);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(21U, 2U)), B1_LOC_RD);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(21U, 3U)), B1_LOC_RD);
+    ft_put_ucode(rig, 0U, pc++, XL_LD(1U, XL_OP_NOP), 0U); /* r1 = token */
+    ft_put_ucode(rig, 0U, pc++, XL_LD(2U, XL_OP_NOP), 0U); /* r2 = mem_addr */
+    ft_put_ucode(rig, 0U, pc++, XL_LD(3U, XL_OP_NOP), 0U); /* r3 = bus_data */
+    ft_put_ucode(rig, 0U, pc++, XL_LD(4U, XL_OP_NOP), 0U); /* r4 = op_kind */
+    /* IPU_SUB(r5, r1, r20): cond = (r1 != r20); bf -> poll_pc */
+    uint32_t sub_cmp = (UINT32_C(4) << 21) | (1U << 16) | (5U << 11) | (UINT32_C(9) << 7) | 20U;
+    uint32_t bf_pc = pc++;
+    ft_put_ucode(rig, 0U, bf_pc, XL_BF((uint32_t)(poll_pc - bf_pc), sub_cmp), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+    /* Update r20 = r1; put mem_addr in ad_reg via adr r2, 0 */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_MOV(20U, 1U)), 0U);
+
+    /* Dispatch op_kind (r4 = 0..9) via sequential compare chain */
+    uint32_t br_to_ack[10];
+    uint32_t case_b1[8] = {
+        UINT32_C(0x30), /* 0: cas-wr() */
+        UINT32_C(0x31), /* 1: cas-wr(first) */
+        UINT32_C(0x32), /* 2: cas-wr(last) */
+        UINT32_C(0x33), /* 3: cas-wr(first+last) */
+        UINT32_C(0x21), /* 4: cas-rd:push-src */
+        UINT32_C(0x22), /* 5: cas-rd:push-msk */
+        UINT32_C(0x23), /* 6: cas-rd:push-dst */
+        UINT32_C(0x3C) | (UINT32_C(3) << 14), /* 7: cas-wr(pop-sd|pop-msk) + pipe-all */
+    };
+    for (uint32_t k = 0U; k < 10U; k++) {
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(6U, (uint16_t)k)), 0U);
+        uint32_t cmp_k = (UINT32_C(4) << 21) | (4U << 16) | (7U << 11) | (UINT32_C(9) << 7) | 6U;
+        uint32_t j_skip = pc;
+        ft_put_ucode(rig, 0U, pc++, XL_BT(0U, cmp_k), 0U); /* patched to next case */
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+        if (k < 8U) {
+            ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(2U, 0U)), 0U);
+            ft_put_ucode(rig, 0U, pc++, XL_ST(IPU_MOV(8U, 3U)), case_b1[k]);
+        } else if (k == 8U) {
+            ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_MOV(8U, 3U)), B1_ALT_AD_WR(0x0AU));
+            ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+        } else {
+            ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_MOV(8U, 3U)), B1_ALT_AD_WR(0x19U));
+            ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+            ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), B1_PIX_SRC(0U) | (UINT32_C(1) << 10));
+        }
+        br_to_ack[k] = pc;
+        ft_put_ucode(rig, 0U, pc++, XL_BR(0U), 0U); /* patched to ack_pc */
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, 0U, j_skip, XL_BT(pc - j_skip, cmp_k), 0U);
+    }
+
+    uint32_t ack_pc = pc;
+    for (uint32_t k = 0U; k < 10U; k++) {
+        ft_put_ucode(rig, 0U, br_to_ack[k], XL_BR(ack_pc - br_to_ack[k]), 0U);
+    }
+    /* Write spad[4] = r20 (done ack) and jump back to poll_pc */
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(21U, 4U)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_ST(IPU_MOV(9U, 20U)), B1_LOC_WR);
+    uint32_t back_pc = pc++;
+    ft_put_ucode(rig, 0U, back_pc, XL_BR((uint32_t)(poll_pc - back_pc)), 0U);
+    ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+}
+
+static void load_p3_pix_mult_4b_prog(const AsqRig *rig) {
+    /* 4-board P3 broadcast + pixel ring + 3-stage pixel multiplier (fg/bg/matte -> soft-matte)
+     * Exercises inline P3 TX/RX, pop-sd, pipe-sd, stub_pix_mult_advance (positive & negative
+     * (fg-bg)*matte products!), uMISC=6 soft-matte-dbus, and AVX-512VL PIXEL cas-wr! */
+    for (uint32_t s = 0U; s < 4U; s++) {
+        vme_wr32(rig, ft_local(rig->base, s, FT_DEV_DISP_MEM_MODE_0), FT_DMM_FILL_DP_ACCESS_BIT);
+        vme_wr32(rig, ft_local(rig->base, s, FT_DEV_DISP_MEM_MODE_0 + 1U),
+                 FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+        vme_wr32(rig, ft_local(rig->base, s, FT_DEV_DISP_MEM_MODE_0 + 2U),
+                 FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+        vme_wr32(rig, ft_local(rig->base, s, FT_DEV_INTERBOARD_CTRL),
+                 (s == 0U) ? (FT_IB_ENABLE | FT_IB_BROADCAST) : FT_IB_ENABLE);
+    }
+    vme_wr32(rig, ft_mode(rig->base, 0U, 0U), UINT32_C(0xFFFFFFFF));     /* PLANE-MASK-0 (VME) */
+    vme_wr32(rig, ft_mode(rig->base, 0U, 1U), UINT32_C(0x00000055));     /* DP-ALU-0: SETA (VME) */
+    vme_wr32(rig, ft_mode(rig->base, 0U, 8U + 0U), UINT32_C(0xFFFFFFFF)); /* PLANE-MASK-2 */
+    vme_wr32(rig, ft_mode(rig->base, 0U, 8U + 1U), UINT32_C(0x00000055)); /* DP-ALU-2: SETA bus */
+    vme_wr32(rig, ft_mode(rig->base, 0U, 23U), FT_DP_DRAW_RAM_MODE);      /* RAM mode: pop pixels 0..31 from word 0 */
+
+    /* Seed board 0 VRAM pixels 0..31 with diverse values (low & high for +/- fg-bg) */
+    for (uint32_t px = 0U; px < 32U; px++) {
+        uint32_t rgb = ((px * 19U + 7U) & 0xFFU) |
+                       ((((255U - px * 11U) & 0xFFU)) << 8) |
+                       ((((px * 31U + 5U) & 0xFFU)) << 16) |
+                       (UINT32_C(0x80) << 24);
+        vme_wr32(rig, ft_mode(rig->base, 1U, px), rgb);
+    }
+    assert(vme_rd32(rig, ft_mode(rig->base, 1U, 1U)) != 0U);
+
+    for (uint32_t s = 0U; s < 4U; s++) {
+        uint32_t pc = 0U;
+        /* Read MAIN-CONTROL (0x040300) -> r3 = COMPONENT<4:3> */
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(4U, 0x0300U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_MHWHI(4U, 0x0004U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(4U, 0U)), B1_LOC_RD);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_LD(3U, XL_OP_NOP), 0U);
+        uint32_t ext_comp = (UINT32_C(1) << 21) | (3U << 16) | (2U << 11) | (3U << 6) | 3U;
+        uint32_t div_br   = pc;
+        ft_put_ucode(rig, s, pc++, XL_BT(0U, ext_comp), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+        /* Board 0 (sender): push VRAM word 0 to src_fifo, pop 16 pixels through pix ring, P3 TX */
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(5U, 0U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_MHWHI(5U, 0x5000U)), 0U); /* STRIP word 0 */
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(5U, 0U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), UINT32_C(0x21)); /* cas-rd:push-src */
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        /* Set dp_addr_inc = 1, dp_addr_acc = 0 */
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(6U, 1U)), B1_ALT_AD_WR(0x0FU));
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(6U, 0U)), B1_ALT_AD_WR(0x10U));
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        /* Prime 2-entry pixel ring: pop-sd (0x0A) + dp-agen, then pipe-sd */
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), UINT32_C(0x0A) | (UINT32_C(1) << 16));
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), UINT32_C(0x0A) | (UINT32_C(1) << 16) | (UINT32_C(1) << 14));
+        /* Transmit 18 bytes (6 triplets of fg/bg/matte!) over P3 broadcast */
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(7U, 18U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_LOOP(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP),
+                     B1_PIX_SRC(1U) | B1_PIX_P3_TX | (UINT32_C(1) << 14) | UINT32_C(0x0A) | (UINT32_C(1) << 16));
+        ft_put_ucode(rig, s, pc++, XL_ENDLOOP_F(IPU_ADDI(7U, 7U, -1)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+        uint32_t tx_done = pc;
+        ft_put_ucode(rig, s, pc++, XL_BR(0U), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+        /* Boards 1..3 (receivers): receive 6 triplets (fg, bg, matte), emit soft-matte to PIXEL VRAM! */
+        uint32_t rx_pc = pc;
+        ft_put_ucode(rig, s, div_br, XL_BT(rx_pc - div_br, ext_comp), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(8U, 32U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_MHWHI(8U, 0x6000U)), 0U); /* 8BIT_COMP addr 32..37 */
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(7U, 6U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_LOOP(XL_OP_NOP), 0U);
+        /* RX -> fg (mult_dst=1), RX -> bg (mult_dst=2), RX -> matte (mult_dst=3) */
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), B1_PIX_SRC(7U) | B1_PIX_DST(1U));
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), B1_PIX_SRC(7U) | B1_PIX_DST(2U));
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(8U, 0U)), B1_PIX_SRC(7U) | B1_PIX_DST(3U));
+        /* Write soft-matte-dbus (uMISC=6) via PIXEL cas-wr() and bump pixel addr */
+        ft_put_ucode(rig, s, pc++, XL_ST(IPU_ADDI(8U, 8U, 1)), B1_MISC(6U) | UINT32_C(0x30));
+        ft_put_ucode(rig, s, pc++, XL_ENDLOOP_F(IPU_ADDI(7U, 7U, -1)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+        /* Store pix_mult_prod (0x1C) and soft_matte_sum (0x18) into Scratchpad[0x10..0x11] */
+        ft_put_ucode(rig, s, pc++, XL_MOV_FROM_EXT(10U, 0x1CU), 0U);
+        ft_put_ucode(rig, s, pc++, XL_MOV_FROM_EXT(11U, 0x18U), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(12U, 0x0010U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(12U, 0U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_ST(IPU_MOV(13U, 10U)), B1_LOC_WR);
+        ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(12U, 1U)), 0U);
+        ft_put_ucode(rig, s, pc++, XL_ST(IPU_MOV(13U, 11U)), B1_LOC_WR);
+
+        uint32_t end_pc = pc;
+        ft_put_ucode(rig, s, tx_done, XL_BR(end_pc - tx_done), 0U);
+        ft_put_ucode(rig, s, pc++, XL_BR(0U), 0U);
+        ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+    }
+}
+
+static void test_asq_jit_avx512_3way_differential(void) {
+    /* 1. 1-Board 3-Way Differential Test (AVX-512VL JIT vs Baseline GPR JIT vs C Interp):
+     *    - ALL 256 L1A3686 alu8 truth tables (0x00..0xFF) via 2 KiB vpternlogd stub table
+     *    - ALL fast CAS-write modes (PIXEL, 8BIT_COMP, STRIP interior/edges/x_back,
+     *      FILL_EXPAND, FILL_MASK, FILL_INVERSE) and src_sel 0/1/3, dst_sel 0/1, mask_sel 0/1
+     *    - ALL 64 funnel shifts (rot 0..63) + ignore_first via vpshldvd / fallback
+     *    - Post-write pop-sd/pop-msk + pixel pipe advance */
+    {
+        AsqRig rig_avx, rig_base, rig_c;
+        rig_open(&rig_avx,  VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_base, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_c,    VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+                 FT_MODE_LLE, false, false, false);
+
+        ft_asq_test_set_exec_flags(rig_avx.board,  false, false);
+        ft_asq_test_set_exec_flags(rig_base.board, false, false);
+        ft_asq_test_set_jit_avx512(rig_base.board, false);
+        ft_asq_test_set_exec_flags(rig_c.board,    true,  true);
+
+        AsqRig *rigs[3] = { &rig_avx, &rig_base, &rig_c };
+        for (uint32_t r = 0U; r < 3U; r++) {
+            load_avx512_dp_micro_harness(rigs[r]);
+            ft_start_asq_board(rigs[r], 0U, false);
+        }
+
+        uint32_t tok = 1U;
+
+        /* Pre-load src_fifo[0], mask_fifo[0], dst_fifo[0] from seeded VRAM words 0, 1, 2 (RAM mode) */
+        for (uint32_t r = 0U; r < 3U; r++) {
+            vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 23U), FT_DP_DRAW_RAM_MODE);
+            vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 30U), 7U);  /* src_shift = 7 */
+            vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 31U), 19U); /* mask_shift = 19 */
+            vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 2U), UINT32_C(0x55AA33CC)); /* FILL_A */
+            vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 3U), UINT32_C(0xA5C35A3C)); /* FILL_B */
+        }
+        /* Push word 0, word 1 into src_fifo (for non-zero saved); word 2, 3 into mask_fifo; word 4 into dst_fifo */
+        for (uint32_t r = 0U; r < 3U; r++) {
+            drive_dp_micro_op(rigs[r], tok + 0U, UINT32_C(0x50000000) | (0U << 5), 0U, 4U);
+            drive_dp_micro_op(rigs[r], tok + 1U, UINT32_C(0x50000000) | (1U << 5), 0U, 4U);
+            drive_dp_micro_op(rigs[r], tok + 2U, UINT32_C(0x50000000) | (2U << 5), 0U, 5U);
+            drive_dp_micro_op(rigs[r], tok + 3U, UINT32_C(0x50000000) | (3U << 5), 0U, 5U);
+            drive_dp_micro_op(rigs[r], tok + 4U, UINT32_C(0x50000000) | (4U << 5), 0U, 6U);
+        }
+        tok += 5U;
+
+        /* A. Exhaustive ALL 256 alu8 truth tables (0x00..0xFF) written to VRAM words 16..271!
+         *    Cycle across src_sel={0+fill_b, 0+bus, 3(src_fifo), 1(zero)},
+         *    dst_sel={0(VRAM), 1(dst_fifo)}, mask_sel={0(ext_mask_reg), 1(mask_fifo)},
+         *    and plane_mask={0xFF, 0xDB}. */
+        for (uint32_t alu8 = 0U; alu8 < 256U; alu8++) {
+            uint32_t src_variant = alu8 & 3U;
+            uint32_t alu_reg = alu8;
+            if (src_variant == 0U) {
+                alu_reg |= FT_DP_ALU_BUS_FROM_FILL_B;
+            } else if (src_variant == 2U) {
+                alu_reg |= (3U << FT_DP_ALU_SRC_SEL_SHIFT);
+            } else if (src_variant == 3U) {
+                alu_reg |= (1U << FT_DP_ALU_SRC_SEL_SHIFT);
+            }
+            if ((alu8 & 4U) != 0U) {
+                alu_reg |= FT_DP_ALU_DST_SEL;
+            }
+            if ((alu8 & 8U) != 0U) {
+                alu_reg |= FT_DP_ALU_MASK_SEL;
+            }
+            uint32_t pmask    = ((alu8 & 16U) != 0U) ? UINT32_C(0x000000DB) : UINT32_C(0xFFFFFFFF);
+            uint32_t word_idx = 16U + alu8;
+            uint32_t mem_addr = ((uint32_t)FT_ADDR_MODE_STRIP << 28) | (word_idx << 5) | 5U;
+            uint32_t bus_data = (alu8 * 0x01010101U) ^ UINT32_C(0x13579BDF);
+            uint32_t op_kind  = ((alu8 & 32U) != 0U) ? (alu8 & 3U) : 0U;
+            for (uint32_t r = 0U; r < 3U; r++) {
+                vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 0U), pmask);
+                vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 1U), alu_reg);
+                drive_dp_micro_op(rigs[r], tok, mem_addr, bus_data, op_kind);
+            }
+            tok++;
+        }
+
+        /* B. All fast CAS-write modes: PIXEL, 8BIT_COMP (all 4 comp lanes), STRIP (x_back=0/1 + edges
+         *    + SETA interior fast-paths for fill_b/bus/src_fifo), FILL_EXPAND, FILL_MASK, FILL_INVERSE,
+         *    plus post-write pop-sd|pop-msk (op_kind=7). Written to VRAM words 272..319. */
+        for (uint32_t r = 0U; r < 3U; r++) {
+            vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 0U), UINT32_C(0x000000ED));
+            vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 1U), 0x66U); /* XOR bus */
+        }
+        for (uint32_t pix = 0U; pix < 32U; pix++) {
+            uint32_t widx = 272U + (pix & 3U);
+            uint32_t addr = ((uint32_t)FT_ADDR_MODE_PIXEL << 28) | (widx << 5) | pix;
+            for (uint32_t r = 0U; r < 3U; r++) {
+                drive_dp_micro_op(rigs[r], tok, addr, (pix * 17U + 3U) & 0xFFU, 0U);
+            }
+            tok++;
+        }
+        /* 8BIT_COMP across all 4 byte-lane selects in addr_gen_ctrl<23:22> */
+        for (uint32_t lane = 0U; lane < 4U; lane++) {
+            uint32_t addr = ((uint32_t)FT_ADDR_MODE_8BIT_COMP << 28) | ((276U + lane) << 5) | (lane * 7U);
+            for (uint32_t r = 0U; r < 3U; r++) {
+                drive_dp_micro_op(rigs[r], tok, 0U, lane << 22, 8U);
+                drive_dp_micro_op(rigs[r], tok + 1U, addr, UINT32_C(0xA1B2C3D4), 0U);
+            }
+            tok += 2U;
+        }
+        /* STRIP x_back=1 with first/last edges (op_kind 1, 2, 3) */
+        for (uint32_t sub = 1U; sub <= 3U; sub++) {
+            uint32_t addr = ((uint32_t)FT_ADDR_MODE_STRIP << 28) | ((280U + sub) << 5) | 27U;
+            for (uint32_t r = 0U; r < 3U; r++) {
+                drive_dp_micro_op(rigs[r], tok, 0U, UINT32_C(1) << 18, 8U); /* x_back=1 */
+                drive_dp_micro_op(rigs[r], tok + 1U, addr, 0x7EU, sub);
+            }
+            tok += 2U;
+        }
+        /* Reset addr_gen_ctrl = 0; test STRIP+SETA interior fast-paths (fill_b, !fill_b bus, src_fifo) */
+        static const uint32_t k_seta_alus[3] = {
+            0x55U | FT_DP_ALU_BUS_FROM_FILL_B,
+            0x55U,
+            0x55U | (3U << FT_DP_ALU_SRC_SEL_SHIFT)
+        };
+        for (uint32_t i = 0U; i < 3U; i++) {
+            uint32_t addr = ((uint32_t)FT_ADDR_MODE_STRIP << 28) | ((284U + i) << 5);
+            for (uint32_t r = 0U; r < 3U; r++) {
+                drive_dp_micro_op(rigs[r], tok, 0U, 0U, 8U);
+                vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 0U), UINT32_C(0xFFFFFFFF));
+                vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 1U), k_seta_alus[i]);
+                drive_dp_micro_op(rigs[r], tok + 1U, addr, 0x3DU, 0U);
+            }
+            tok += 2U;
+        }
+        /* FILL_EXPAND (13), FILL_MASK (14), FILL_INVERSE (15) + post-write pop (op_kind=7) */
+        static const uint32_t k_fill_modes[3] = {
+            FT_ADDR_MODE_FILL_EXPAND, FT_ADDR_MODE_FILL_MASK, FT_ADDR_MODE_FILL_INVERSE
+        };
+        for (uint32_t i = 0U; i < 3U; i++) {
+            uint32_t addr = (k_fill_modes[i] << 28) | (288U + i);
+            for (uint32_t r = 0U; r < 3U; r++) {
+                vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 0U), UINT32_C(0x000000F5));
+                vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 1U), 0x3AU); /* non-SETA ALU */
+                drive_dp_micro_op(rigs[r], tok, addr, UINT32_C(0xC3A5F00F), (i == 2U) ? 7U : 0U);
+            }
+            tok++;
+        }
+
+        /* C. Exhaustive ALL 64 funnel shifts (rot 0..63) + ignore_first via cas-rd:push-src (vpshldvd!)
+         *    Read seeded words 0 & 1 with rot=0..63, then BITBLT (src_sel=3, SETA) to words 320..383! */
+        for (uint32_t r = 0U; r < 3U; r++) {
+            vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 23U), 0U); /* FIFO mode */
+            vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 0U), UINT32_C(0xFFFFFFFF));
+            vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 8U + 1U),
+                     0x55U | (3U << FT_DP_ALU_SRC_SEL_SHIFT));
+        }
+        for (uint32_t rot = 0U; rot < 64U; rot++) {
+            uint32_t shift_reg = rot | 0x40U; /* ignore_first=1 on first push -> primes saved! */
+            uint32_t wr_addr   = ((uint32_t)FT_ADDR_MODE_STRIP << 28) | ((320U + rot) << 5);
+            for (uint32_t r = 0U; r < 3U; r++) {
+                vme_wr32(rigs[r], ft_mode(rigs[r]->base, 0U, 30U), shift_reg);
+                drive_dp_micro_op(rigs[r], tok + 0U, ((uint32_t)FT_ADDR_MODE_STRIP << 28) | (0U << 5), 0U, 4U);
+                drive_dp_micro_op(rigs[r], tok + 1U, ((uint32_t)FT_ADDR_MODE_STRIP << 28) | (1U << 5), 0U, 4U);
+                /* cas-wr(pop-sd) so src_rd_ptr advances cleanly after BITBLT read */
+                drive_dp_micro_op(rigs[r], tok + 2U, wr_addr, 0U, 7U);
+            }
+            tok += 3U;
+        }
+
+        /* Compare ALL 384 VRAM words (12,288 pixels), scratchpad, and ASQ regs bit-exactly! */
+        assert_board_regs_and_mem_bit_exact(&rig_avx,  &rig_c, 0U, 16U, 384U * 32U, "AVX512-DP-vs-C");
+        assert_board_regs_and_mem_bit_exact(&rig_base, &rig_c, 0U, 16U, 384U * 32U, "BaseJIT-DP-vs-C");
+
+        /* Verify capability gating & strict W^X */
+        bool avx_vl = false, avx_vbmi2 = false, base_vl = true, base_vbmi2 = true;
+        ft_asq_test_get_jit_caps(rig_avx.board,  &avx_vl,  &avx_vbmi2);
+        ft_asq_test_get_jit_caps(rig_base.board, &base_vl, &base_vbmi2);
+        assert(!base_vl && !base_vbmi2);
+        const char *accel = getenv("IVORY_ACCEL");
+        if (accel != NULL && (strcmp(accel, "portable") == 0 ||
+                              strcmp(accel, "avx2") == 0 ||
+                              strcmp(accel, "baseline") == 0)) {
+            assert(!avx_vl && !avx_vbmi2);
+        }
+#if defined(__linux__)
+        FILE *mf = fopen("/proc/self/maps", "r");
+        assert(mf != NULL);
+        char line[512];
+        while (fgets(line, sizeof(line), mf) != NULL) {
+            char *sp = strchr(line, ' ');
+            if (sp != NULL && sp[1] == 'r' && sp[2] == 'w' && sp[3] == 'x') {
+                fprintf(stderr, "FATAL: Found forbidden RWX VMA in /proc/self/maps: %s", line);
+                fclose(mf);
+                abort();
+            }
+        }
+        fclose(mf);
+#endif
+        rig_close(&rig_avx);
+        rig_close(&rig_base);
+        rig_close(&rig_c);
+    }
+
+    /* 2. 4-Board P3 Broadcast + Pixel Ring + 3-Stage Pixel Multiplier (Soft-Matte) 3-Way Check */
+    {
+        AsqRig rig_avx, rig_base, rig_c;
+        rig_open(&rig_avx,  VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_base, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_c,    VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+
+        ft_asq_test_set_exec_flags(rig_avx.board,  false, false);
+        ft_asq_test_set_exec_flags(rig_base.board, false, false);
+        ft_asq_test_set_jit_avx512(rig_base.board, false);
+        ft_asq_test_set_exec_flags(rig_c.board,    true,  true);
+
+        load_p3_pix_mult_4b_prog(&rig_avx);
+        load_p3_pix_mult_4b_prog(&rig_base);
+        load_p3_pix_mult_4b_prog(&rig_c);
+
+        ft_start_asq_all(&rig_avx);
+        ft_start_asq_all(&rig_base);
+        ft_start_asq_all(&rig_c);
+
+        for (uint32_t step = 0U; step < 8U; step++) {
+            vme_framethrower_step_cycles(rig_avx.board,  64U);
+            vme_framethrower_step_cycles(rig_base.board, 64U);
+            for (uint32_t c = 0U; c < 64U; c++) {
+                vme_framethrower_step_cycles(rig_c.board, 1U);
+            }
+        }
+
+        /* Confirm non-trivial soft-matte results were actually computed & written */
+        assert(vme_rd32(&rig_c, ft_local(rig_c.base, 1U, 0x0010U)) != 0U ||
+               vme_rd32(&rig_c, ft_local(rig_c.base, 1U, 0x0011U)) != 0U);
+        for (uint32_t b = 0U; b < 4U; b++) {
+            assert_board_regs_and_mem_bit_exact(&rig_avx,  &rig_c, b, 32U, 64U, "4B-P3-PixMult-AVX512-vs-C");
+            assert_board_regs_and_mem_bit_exact(&rig_base, &rig_c, b, 32U, 64U, "4B-P3-PixMult-BaseJIT-vs-C");
+        }
+
+        rig_close(&rig_avx);
+        rig_close(&rig_base);
+        rig_close(&rig_c);
+    }
+
+    printf("  [PASS] test_asq_jit_avx512_3way_differential (256 alu8, all CAS modes, 64 funnel shifts, 4B P3+SoftMatte, 0 RWX)\n");
 }
 
 /* ========================================================================== *
@@ -2498,6 +3775,10 @@ int main(void) {
     test_tms34082_fpu_unit_suite();
     test_c_asq_disasm_parity();
     test_asq_idle_park_and_debug_trace_gating();
+    test_dp_simd_alu_funnel_and_transpose();
+    test_planar_vram_host_vme_scanout_and_ckpt();
+    test_asq_jit_and_4b_lockstep_differential();
+    test_asq_jit_avx512_3way_differential();
 
     /* Section B: Authentic Genera corpus runners (clean SKIP when assets absent) */
     test_corpus_ifep_sync_runner();

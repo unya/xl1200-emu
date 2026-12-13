@@ -202,6 +202,66 @@ static inline uint32_t ft_spad_get(const FrameThrowerCard *card, uint32_t idx) {
     return card->boards[0].scratchpad[idx & (FT_SPAD_WORDS - 1U)];
 }
 
+static inline uint8_t ft_pb_vram_read_byte(const PhotonBoard *pb, uint32_t off) {
+    off &= (FT_BOARD_VRAM_BYTES - 1U);
+    if (!pb->vram_is_planar) {
+        return pb->vram[off];
+    }
+    uint32_t w   = off >> 5;
+    uint32_t bit = off & 31U;
+    const uint32_t *planes = (const uint32_t *)(const void *)(pb->vram + (size_t)(w << 5));
+    uint8_t val = 0U;
+    for (uint32_t d = 0U; d < 8U; d++) {
+        val |= (uint8_t)(((planes[d] >> bit) & 1U) << d);
+    }
+    return val;
+}
+
+static inline void ft_pb_vram_write_byte(PhotonBoard *pb, uint32_t off, uint8_t val) {
+    off &= (FT_BOARD_VRAM_BYTES - 1U);
+    if (!pb->vram_is_planar) {
+        pb->vram[off] = val;
+    } else {
+        uint32_t w    = off >> 5;
+        uint32_t bit  = off & 31U;
+        uint32_t mask = UINT32_C(1) << bit;
+        uint32_t *planes = (uint32_t *)(void *)(pb->vram + (size_t)(w << 5));
+        for (uint32_t d = 0U; d < 8U; d++) {
+            if (((val >> d) & 1U) != 0U) {
+                planes[d] |= mask;
+            } else {
+                planes[d] &= ~mask;
+            }
+        }
+    }
+    ft_vram_mark_dirty_byte(pb, off);
+}
+
+static inline uint32_t ft_pb_vram_read_u32(const PhotonBoard *pb, uint32_t off) {
+    off &= (FT_BOARD_VRAM_BYTES - 1U);
+    if (!pb->vram_is_planar) {
+        return ft_le32_read(&pb->vram[off]);
+    }
+    uint32_t b0 = ft_pb_vram_read_byte(pb, off + 0U);
+    uint32_t b1 = ft_pb_vram_read_byte(pb, off + 1U);
+    uint32_t b2 = ft_pb_vram_read_byte(pb, off + 2U);
+    uint32_t b3 = ft_pb_vram_read_byte(pb, off + 3U);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+static inline void ft_pb_vram_write_u32(PhotonBoard *pb, uint32_t off, uint32_t val) {
+    off &= (FT_BOARD_VRAM_BYTES - 1U);
+    if (!pb->vram_is_planar) {
+        ft_le32_write(&pb->vram[off], val);
+        ft_vram_mark_dirty_byte(pb, off);
+        return;
+    }
+    ft_pb_vram_write_byte(pb, off + 0U, (uint8_t)(val & 0xFFU));
+    ft_pb_vram_write_byte(pb, off + 1U, (uint8_t)((val >> 8) & 0xFFU));
+    ft_pb_vram_write_byte(pb, off + 2U, (uint8_t)((val >> 16) & 0xFFU));
+    ft_pb_vram_write_byte(pb, off + 3U, (uint8_t)((val >> 24) & 0xFFU));
+}
+
 static inline uint8_t ft_vram_read_comp(const FrameThrowerCard *card, uint32_t pix_idx,
                                         uint32_t comp) {
     const PhotonBoard *pb = ft_is_multiboard(card)
@@ -210,7 +270,7 @@ static inline uint8_t ft_vram_read_comp(const FrameThrowerCard *card, uint32_t p
     if (pb->vram == NULL) {
         return 0U;
     }
-    return pb->vram[pix_idx & (FT_BOARD_VRAM_BYTES - 1U)];
+    return ft_pb_vram_read_byte(pb, pix_idx);
 }
 
 static inline void ft_vram_write_comp(FrameThrowerCard *card, uint32_t pix_idx,
@@ -221,22 +281,20 @@ static inline void ft_vram_write_comp(FrameThrowerCard *card, uint32_t pix_idx,
     if (pb->vram == NULL) {
         return;
     }
-    uint32_t off = pix_idx & (FT_BOARD_VRAM_BYTES - 1U);
-    pb->vram[off] = val;
-    ft_vram_mark_dirty_byte(pb, off);
+    ft_pb_vram_write_byte(pb, pix_idx, val);
 }
 
 static inline uint32_t ft_vram_read_pix32(const FrameThrowerCard *card, uint32_t pix_idx) {
     if (ft_is_multiboard(card)) {
         uint32_t off = pix_idx & (FT_VRAM_PIXELS - 1U);
-        uint32_t r = (uint32_t)ft_board_for_component(card, 0U)->vram[off];
-        uint32_t g = (uint32_t)ft_board_for_component(card, 1U)->vram[off];
-        uint32_t b = (uint32_t)ft_board_for_component(card, 2U)->vram[off];
-        uint32_t a = (uint32_t)ft_board_for_component(card, 3U)->vram[off];
+        uint32_t r = (uint32_t)ft_pb_vram_read_byte(ft_board_for_component(card, 0U), off);
+        uint32_t g = (uint32_t)ft_pb_vram_read_byte(ft_board_for_component(card, 1U), off);
+        uint32_t b = (uint32_t)ft_pb_vram_read_byte(ft_board_for_component(card, 2U), off);
+        uint32_t a = (uint32_t)ft_pb_vram_read_byte(ft_board_for_component(card, 3U), off);
         return r | (g << 8) | (b << 16) | (a << 24);
     }
     uint32_t off = (pix_idx & (FT_VRAM_PIXELS_1B_FOLDED - 1U)) * 4U;
-    return ft_le32_read(&card->boards[0].vram[off]);
+    return ft_pb_vram_read_u32(&card->boards[0], off);
 }
 
 static inline void ft_vram_write_pix32(FrameThrowerCard *card, uint32_t pix_idx, uint32_t val) {
@@ -245,8 +303,7 @@ static inline void ft_vram_write_pix32(FrameThrowerCard *card, uint32_t pix_idx,
         for (uint32_t c = 0U; c < FT_NUM_PHOTONS; c++) {
             PhotonBoard *pb = ft_board_for_component_mut(card, c);
             if (pb->vram != NULL) {
-                pb->vram[off] = (uint8_t)((val >> (c * 8U)) & 0xFFU);
-                ft_vram_mark_dirty_byte(pb, off);
+                ft_pb_vram_write_byte(pb, off, (uint8_t)((val >> (c * 8U)) & 0xFFU));
             }
         }
         return;
@@ -254,9 +311,39 @@ static inline void ft_vram_write_pix32(FrameThrowerCard *card, uint32_t pix_idx,
     PhotonBoard *pb0 = &card->boards[0];
     if (pb0->vram != NULL) {
         uint32_t off = (pix_idx & (FT_VRAM_PIXELS_1B_FOLDED - 1U)) * 4U;
-        ft_le32_write(&pb0->vram[off], val);
-        ft_vram_mark_dirty_byte(pb0, off);
+        ft_pb_vram_write_u32(pb0, off, val);
     }
+}
+
+void ft_board_ensure_vram_planar(PhotonBoard *pb) {
+    if (pb == NULL || pb->vram == NULL || pb->vram_is_planar) {
+        return;
+    }
+    for (uint32_t page = 0U; page < FT_VRAM_PAGES_PER_BOARD; page++) {
+        if (ft_dp_vram_convert_page(pb->vram + (size_t)page * FT_PAGE_BYTES, true, pb->has_avx2)) {
+            ft_vram_mark_dirty_page(pb, page);
+        }
+    }
+    pb->vram_is_planar = true;
+}
+
+void ft_board_ensure_vram_chunky(PhotonBoard *pb) {
+    if (pb == NULL || pb->vram == NULL || !pb->vram_is_planar) {
+        return;
+    }
+    for (uint32_t page = 0U; page < FT_VRAM_PAGES_PER_BOARD; page++) {
+        if (ft_dp_vram_convert_page(pb->vram + (size_t)page * FT_PAGE_BYTES, false, pb->has_avx2)) {
+            ft_vram_mark_dirty_page(pb, page);
+        }
+    }
+    pb->vram_is_planar = false;
+}
+
+static void ft_hle_drain_main_queue_chunky(FrameThrowerCard *card) {
+    for (uint32_t b = 0U; b < card->num_photons; b++) {
+        ft_board_ensure_vram_chunky(&card->boards[b]);
+    }
+    ft_hle_drain_main_queue(card);
 }
 
 /* ========================================================================== *
@@ -436,6 +523,8 @@ void ft_reset_board_state(FrameThrowerCard *card, uint32_t slot) {
     if (pb->vram != NULL) {
         memset(pb->vram, 0, FT_BOARD_VRAM_BYTES);
     }
+    pb->vram_is_planar = false;
+    pb->has_avx2       = card->has_avx2;
     if (pb->scratchpad != NULL) {
         memset(pb->scratchpad, 0, (size_t)FT_SPAD_WORDS * sizeof(uint32_t));
         pb->scratchpad[FT_SPAD_FRAME_POINTER] = FT_SPAD_MAIN_QUEUE;
@@ -455,6 +544,7 @@ void ft_reset_board_state(FrameThrowerCard *card, uint32_t slot) {
     memset(pb->uop_dirty, 0xFF, sizeof(pb->uop_dirty));
     pb->uop_any_dirty    = true;
     pb->ucode_hash_dirty = true;
+    pb->ucode_gen++;
     if (pb->uop_cache != NULL) {
         memset(pb->uop_cache, 0, (size_t)FT_UCODE_WORDS * sizeof(FtMicroOp));
     }
@@ -469,9 +559,13 @@ void ft_free_card_storage(FrameThrowerCard *card) {
     if (card == NULL) {
         return;
     }
+    if (card->asq_jit != NULL) {
+        ft_asq_jit_destroy(card->asq_jit);
+        card->asq_jit = NULL;
+    }
     for (uint32_t b = 0U; b < FT_NUM_PHOTONS; b++) {
         PhotonBoard *pb = &card->boards[b];
-        free(pb->vram);
+        free(pb->vram_raw);
         free(pb->scratchpad);
         free(pb->ucode_bank0);
         free(pb->ucode_bank1);
@@ -480,13 +574,15 @@ void ft_free_card_storage(FrameThrowerCard *card) {
         if (pb->fpu != NULL) {
             ft_fpu_destroy(pb->fpu);
         }
-        pb->vram        = NULL;
-        pb->scratchpad  = NULL;
-        pb->ucode_bank0 = NULL;
-        pb->ucode_bank1 = NULL;
-        pb->uop_cache   = NULL;
-        pb->debug_trace = NULL;
-        pb->fpu         = NULL;
+        pb->vram_raw       = NULL;
+        pb->vram           = NULL;
+        pb->vram_is_planar = false;
+        pb->scratchpad     = NULL;
+        pb->ucode_bank0    = NULL;
+        pb->ucode_bank1    = NULL;
+        pb->uop_cache      = NULL;
+        pb->debug_trace    = NULL;
+        pb->fpu            = NULL;
     }
 }
 
@@ -495,16 +591,22 @@ bool ft_alloc_card_storage(FrameThrowerCard *card, uint32_t num_photons) {
         return false;
     }
 
-    uint8_t   *new_vram[FT_NUM_PHOTONS]   = { NULL, NULL, NULL, NULL };
-    uint32_t  *new_spad[FT_NUM_PHOTONS]   = { NULL, NULL, NULL, NULL };
-    uint32_t  *new_ucode0[FT_NUM_PHOTONS] = { NULL, NULL, NULL, NULL };
-    uint32_t  *new_ucode1[FT_NUM_PHOTONS] = { NULL, NULL, NULL, NULL };
-    uint32_t  *new_trace[FT_NUM_PHOTONS]  = { NULL, NULL, NULL, NULL };
-    PhotonFpu *new_fpu[FT_NUM_PHOTONS]    = { NULL, NULL, NULL, NULL };
+    uint8_t   *new_vram_raw[FT_NUM_PHOTONS] = { NULL, NULL, NULL, NULL };
+    uint8_t   *new_vram[FT_NUM_PHOTONS]     = { NULL, NULL, NULL, NULL };
+    uint32_t  *new_spad[FT_NUM_PHOTONS]     = { NULL, NULL, NULL, NULL };
+    uint32_t  *new_ucode0[FT_NUM_PHOTONS]   = { NULL, NULL, NULL, NULL };
+    uint32_t  *new_ucode1[FT_NUM_PHOTONS]   = { NULL, NULL, NULL, NULL };
+    uint32_t  *new_trace[FT_NUM_PHOTONS]    = { NULL, NULL, NULL, NULL };
+    PhotonFpu *new_fpu[FT_NUM_PHOTONS]      = { NULL, NULL, NULL, NULL };
     bool       ok = true;
 
     for (uint32_t b = 0U; b < num_photons; b++) {
-        new_vram[b]   = (uint8_t *)calloc(1U, FT_BOARD_VRAM_BYTES);
+        /* Pure ISO C11 32-byte alignment via over-allocation (ZERO OS headers) */
+        new_vram_raw[b] = (uint8_t *)calloc(1U, FT_BOARD_VRAM_BYTES + 32U);
+        if (new_vram_raw[b] != NULL) {
+            uintptr_t aligned = ((uintptr_t)new_vram_raw[b] + (uintptr_t)31U) & ~(uintptr_t)31U;
+            new_vram[b] = (uint8_t *)aligned;
+        }
         new_spad[b]   = (uint32_t *)calloc(FT_SPAD_WORDS, sizeof(uint32_t));
         new_ucode0[b] = (uint32_t *)calloc(FT_UCODE_WORDS, sizeof(uint32_t));
         new_ucode1[b] = (uint32_t *)calloc(FT_UCODE_WORDS, sizeof(uint32_t));
@@ -516,7 +618,7 @@ bool ft_alloc_card_storage(FrameThrowerCard *card, uint32_t num_photons) {
                 break;
             }
         }
-        if (new_vram[b] == NULL || new_spad[b] == NULL ||
+        if (new_vram_raw[b] == NULL || new_spad[b] == NULL ||
             new_ucode0[b] == NULL || new_ucode1[b] == NULL ||
             new_trace[b] == NULL) {
             ok = false;
@@ -526,7 +628,7 @@ bool ft_alloc_card_storage(FrameThrowerCard *card, uint32_t num_photons) {
 
     if (!ok) {
         for (uint32_t b = 0U; b < FT_NUM_PHOTONS; b++) {
-            free(new_vram[b]);
+            free(new_vram_raw[b]);
             free(new_spad[b]);
             free(new_ucode0[b]);
             free(new_ucode1[b]);
@@ -542,17 +644,21 @@ bool ft_alloc_card_storage(FrameThrowerCard *card, uint32_t num_photons) {
 
     for (uint32_t b = 0U; b < num_photons; b++) {
         PhotonBoard *pb = &card->boards[b];
-        pb->slot             = b;
-        pb->vram             = new_vram[b];
-        pb->scratchpad       = new_spad[b];
-        pb->ucode_bank0      = new_ucode0[b];
-        pb->ucode_bank1      = new_ucode1[b];
+        pb->slot                = b;
+        pb->vram_raw            = new_vram_raw[b];
+        pb->vram                = new_vram[b];
+        pb->vram_is_planar      = false;
+        pb->has_avx2            = card->has_avx2;
+        pb->scratchpad          = new_spad[b];
+        pb->ucode_bank0         = new_ucode0[b];
+        pb->ucode_bank1         = new_ucode1[b];
         pb->debug_trace         = new_trace[b];
         pb->debug_trace_enabled = card->cfg.strict_hazards;
         pb->fpu                 = new_fpu[b];
         memset(pb->uop_dirty, 0xFF, sizeof(pb->uop_dirty));
         pb->uop_any_dirty    = true;
         pb->ucode_hash_dirty = true;
+        pb->ucode_gen++;
         ft_board_mark_all_bulk_dirty(pb);
     }
     card->num_photons = num_photons;
@@ -609,6 +715,7 @@ void ft_record_switchover(FrameThrowerCard *card,
     ev->new_mode      = new_mode;
     ev->trigger_board = trigger_board;
     ev->reason        = reason;
+    ft_board_ensure_ucode_hashes(&card->boards[0]);
     ev->main_hash     = card->boards[0].main_hash;
     ev->sync_hash     = card->boards[0].sync_hash;
     if (profile != NULL) {
@@ -627,51 +734,53 @@ void ft_latch_execution_mode(FrameThrowerCard *card,
         return;
     }
 
-    bool        all_stock = true;
-    uint32_t    div_board = UINT32_C(0xFFFFFFFF);
-    const char *matched   = "zero-bank";
-
-    for (uint32_t b = 0U; b < card->num_photons; b++) {
-        PhotonBoard *pb = &card->boards[b];
-        if (pb->ucode_hash_dirty) {
-            pb->main_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_MAIN_START, FT_UCODE_MAIN_END);
-            pb->sync_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_SYNC_START, FT_UCODE_SYNC_END);
-            pb->ucode_hash_dirty = false;
-        }
-
-        const char *m_name = ft_lookup_stock_main(pb->main_hash);
-        bool        s_ok   = ft_is_stock_sync(pb->sync_hash);
-        if (m_name == NULL || !s_ok) {
-            all_stock = false;
-            if (div_board == UINT32_C(0xFFFFFFFF)) {
-                div_board = b;
-            }
-        } else if (b == 0U) {
-            if (pb->main_hash == FT_UCODE_HASH_ZERO_MAIN &&
-                pb->sync_hash != FT_UCODE_HASH_ZERO_SYNC) {
-                matched = "PHOTON-SYNC:standalone";
-            } else {
-                matched = m_name;
-            }
-        }
-    }
-
-    FrameThrowerExecMode prev_mode = card->latched_mode;
-    FrameThrowerExecMode new_mode  = FT_EXEC_HLE;
-    const char          *profile   = matched;
+    FrameThrowerExecMode prev_mode  = card->latched_mode;
+    FrameThrowerExecMode new_mode   = FT_EXEC_HLE;
+    const char          *profile    = "zero-bank";
     uint32_t             eff_reason = reason;
     uint32_t             eff_board  = trigger_board;
+    uint32_t             div_board  = UINT32_C(0xFFFFFFFF);
 
     if (card->cfg.mode == FT_MODE_HLE) {
+        /* Forced HLE: skip 32 KW FNV-1a microcode hashing on hot reset/RUN path */
         new_mode   = FT_EXEC_HLE;
         profile    = "forced-hle";
         eff_reason = (reason == 0U) ? 0U : 4U;
     } else if (card->cfg.mode == FT_MODE_LLE) {
+        /* Forced LLE: skip 32 KW FNV-1a microcode hashing on hot reset/RUN path */
         new_mode   = FT_EXEC_LLE;
         profile    = "forced-lle";
         eff_reason = (reason == 0U) ? 0U : 4U;
     } else {
-        /* FT_MODE_AUTO */
+        /* FT_MODE_AUTO: recompute FNV-1a hashes only when ucode_hash_dirty is set */
+        bool        all_stock = true;
+        const char *matched   = "zero-bank";
+
+        for (uint32_t b = 0U; b < card->num_photons; b++) {
+            PhotonBoard *pb = &card->boards[b];
+            if (pb->ucode_hash_dirty) {
+                pb->main_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_MAIN_START, FT_UCODE_MAIN_END);
+                pb->sync_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_SYNC_START, FT_UCODE_SYNC_END);
+                pb->ucode_hash_dirty = false;
+            }
+
+            const char *m_name = ft_lookup_stock_main(pb->main_hash);
+            bool        s_ok   = ft_is_stock_sync(pb->sync_hash);
+            if (m_name == NULL || !s_ok) {
+                all_stock = false;
+                if (div_board == UINT32_C(0xFFFFFFFF)) {
+                    div_board = b;
+                }
+            } else if (b == 0U) {
+                if (pb->main_hash == FT_UCODE_HASH_ZERO_MAIN &&
+                    pb->sync_hash != FT_UCODE_HASH_ZERO_SYNC) {
+                    matched = "PHOTON-SYNC:standalone";
+                } else {
+                    matched = m_name;
+                }
+            }
+        }
+
         if (all_stock) {
             new_mode = FT_EXEC_HLE;
             profile  = matched;
@@ -709,6 +818,7 @@ void ft_latch_execution_mode(FrameThrowerCard *card,
 
     if (card->lle_active) {
         for (uint32_t b = 0U; b < card->num_photons; b++) {
+            ft_board_ensure_vram_planar(&card->boards[b]);
             if (ft_asq_ensure_uop_cache(&card->boards[b])) {
                 ft_asq_decode_dirty_uops(&card->boards[b]);
             }
@@ -720,19 +830,28 @@ void ft_rebuild_derived_state(FrameThrowerCard *card, bool relatch_mode) {
     if (card == NULL) {
         return;
     }
+    card->has_avx2 = ft_dp_detect_avx2();
     for (uint32_t b = 0U; b < card->num_photons; b++) {
         PhotonBoard *pb = &card->boards[b];
-        pb->main_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_MAIN_START, FT_UCODE_MAIN_END);
-        pb->sync_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_SYNC_START, FT_UCODE_SYNC_END);
-        pb->ucode_hash_dirty = false;
+        pb->has_avx2 = card->has_avx2;
+        ft_dp_invalidate_all_ctx(pb);
+        if (card->cfg.mode == FT_MODE_AUTO) {
+            pb->main_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_MAIN_START, FT_UCODE_MAIN_END);
+            pb->sync_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_SYNC_START, FT_UCODE_SYNC_END);
+            pb->ucode_hash_dirty = false;
+        } else {
+            pb->ucode_hash_dirty = true;
+        }
         memset(pb->uop_dirty, 0xFF, sizeof(pb->uop_dirty));
         pb->uop_any_dirty = true;
+        pb->ucode_gen++;
         if (pb->uop_cache != NULL) {
             for (uint32_t i = 0U; i < FT_UCODE_WORDS; i++) {
                 pb->uop_cache[i].valid = 0U;
             }
         }
     }
+    ft_asq_jit_invalidate_all(card);
 
     if (relatch_mode) {
         ft_latch_execution_mode(card, UINT32_C(0xFFFFFFFF), 3U);
@@ -740,6 +859,7 @@ void ft_rebuild_derived_state(FrameThrowerCard *card, bool relatch_mode) {
         card->lle_active = (card->latched_mode == FT_EXEC_LLE);
         if (card->lle_active) {
             for (uint32_t b = 0U; b < card->num_photons; b++) {
+                ft_board_ensure_vram_planar(&card->boards[b]);
                 if (ft_asq_ensure_uop_cache(&card->boards[b])) {
                     ft_asq_decode_dirty_uops(&card->boards[b]);
                 }
@@ -748,13 +868,71 @@ void ft_rebuild_derived_state(FrameThrowerCard *card, bool relatch_mode) {
     }
 
     (void)ft_p3_update_handshakes(card);
+    ft_p3_recompute_masks(card);
     card->dirty_seq++;
     ft_notify_irq_change(card);
 }
 
 /* ========================================================================== *
- * 4. P3 Interboard Open-Collector Wired-OR Handshakes                        *
+ * 4. P3 Interboard Open-Collector Wired-OR Handshakes & Incremental Masks    *
  * ========================================================================== */
+
+void ft_p3_recompute_tx_ready(FrameThrowerCard *card) {
+    if (card == NULL) {
+        return;
+    }
+    uint8_t full_mask = card->p3.rx_full_mask;
+    uint8_t tx_mask   = 0U;
+    uint32_t n_b      = card->num_photons;
+
+    for (uint32_t src = 0U; src < n_b; src++) {
+        uint32_t ib = card->boards[src].interboard_ctrl;
+        if ((ib & FT_IB_ENABLE) == 0U || full_mask == 0U) {
+            tx_mask |= (uint8_t)(1U << src);
+            continue;
+        }
+        bool     bcast = (ib & FT_IB_BROADCAST) != 0U;
+        uint32_t dst_c = (ib & FT_IB_WRITE_ADDR_MASK) >> FT_IB_WRITE_ADDR_SHIFT;
+        bool     ready = true;
+        for (uint32_t b = 0U; b < n_b; b++) {
+            if (b == src || ((full_mask >> b) & 1U) == 0U) {
+                continue;
+            }
+            if ((card->boards[b].interboard_ctrl & FT_IB_ENABLE) == 0U) {
+                continue;
+            }
+            uint32_t comp = (card->boards[b].main_control & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT;
+            if (bcast || comp == (dst_c & 3U)) {
+                ready = false;
+                break;
+            }
+        }
+        if (ready) {
+            tx_mask |= (uint8_t)(1U << src);
+        }
+    }
+    card->p3.tx_ready_mask = tx_mask;
+}
+
+void ft_p3_recompute_masks(FrameThrowerCard *card) {
+    if (card == NULL) {
+        return;
+    }
+    uint8_t ne = 0U;
+    uint8_t fl = 0U;
+    for (uint32_t b = 0U; b < card->num_photons; b++) {
+        uint16_t cnt = card->p3.rx[b].count;
+        if (cnt > 0U) {
+            ne |= (uint8_t)(1U << b);
+        }
+        if (cnt >= FT_P3_RX_FIFO_CAP) {
+            fl |= (uint8_t)(1U << b);
+        }
+    }
+    card->p3.rx_nonempty_mask = ne;
+    card->p3.rx_full_mask     = fl;
+    ft_p3_recompute_tx_ready(card);
+}
 
 uint32_t ft_p3_update_handshakes(FrameThrowerCard *card) {
     if (card == NULL) {
@@ -885,6 +1063,7 @@ void ft_dp_reg_write_board(FrameThrowerCard *card, uint32_t slot, uint32_t reg_i
     PhotonBoard *pb = &card->boards[slot];
     if (reg_idx < 16U) {
         uint32_t proc = reg_idx >> 2;
+        pb->dp.cached_ctx[proc].valid = false;
         switch (reg_idx & 3U) {
         case 0U:
             pb->dp.plane_mask[proc] = val;
@@ -1135,15 +1314,16 @@ static bool ft_mode0_dp_write(FrameThrowerCard *card, uint32_t seg_w, uint32_t v
                 uint32_t src = (fill_kind == 1U) ? ((bit != 0U) ? col_a : col_b) : col_a;
                 uint32_t p   = (base_p + b) & (FT_VRAM_PIXELS_1B_FOLDED - 1U);
                 uint32_t off = p * 4U;
-                uint32_t dst = ft_le32_read(&pb0->vram[off]);
+                uint32_t dst = ft_pb_vram_read_u32(pb0, off);
                 uint32_t out = (dst & ~pmask) | (src & pmask);
-                ft_le32_write(&pb0->vram[off], out);
-                ft_vram_mark_dirty_byte(pb0, off);
+                ft_pb_vram_write_u32(pb0, off, out);
             }
         }
     } else if (mb) {
         /* 4-board unfolded Fill: 32 pixels per VME word across R/G/B/A boards */
         uint32_t base_p = (widx * 32U) & (FT_VRAM_PIXELS - 1U);
+        uint32_t pword  = base_p >> 5;
+        uint32_t pmask32 = (fill_kind == 2U) ? val : (fill_kind == 3U) ? ~val : UINT32_C(0xFFFFFFFF);
         for (uint32_t c = 0U; c < FT_NUM_PHOTONS; c++) {
             uint32_t cmask = (pmask >> (c * 8U)) & 0xFFU;
             if (cmask == 0U) {
@@ -1155,18 +1335,31 @@ static bool ft_mode0_dp_write(FrameThrowerCard *card, uint32_t seg_w, uint32_t v
             if (pb->vram == NULL) {
                 continue;
             }
-            for (uint32_t b = 0U; b < 32U; b++) {
-                uint32_t bit = (val >> b) & 1U;
-                if (fill_kind == 2U && bit == 0U) {
-                    continue;
+            if (pb->vram_is_planar) {
+                uint32_t *planes = (uint32_t *)(void *)(pb->vram + (size_t)(pword << 5));
+                for (uint32_t d = 0U; d < 8U; d++) {
+                    if (((cmask >> d) & 1U) == 0U) {
+                        continue;
+                    }
+                    uint32_t fa  = ((ca >> d) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
+                    uint32_t fb  = ((cb >> d) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
+                    uint32_t src = (fill_kind == 1U) ? ((fa & val) | (fb & ~val)) : fa;
+                    planes[d] = (planes[d] & ~pmask32) | (src & pmask32);
                 }
-                if (fill_kind == 3U && bit != 0U) {
-                    continue;
+            } else {
+                for (uint32_t b = 0U; b < 32U; b++) {
+                    uint32_t bit = (val >> b) & 1U;
+                    if (fill_kind == 2U && bit == 0U) {
+                        continue;
+                    }
+                    if (fill_kind == 3U && bit != 0U) {
+                        continue;
+                    }
+                    uint32_t src = (fill_kind == 1U) ? ((bit != 0U) ? ca : cb) : ca;
+                    uint32_t off = (base_p + b) & (FT_BOARD_VRAM_BYTES - 1U);
+                    uint32_t dst = (uint32_t)pb->vram[off];
+                    pb->vram[off] = (uint8_t)((dst & ~cmask) | (src & cmask));
                 }
-                uint32_t src = (fill_kind == 1U) ? ((bit != 0U) ? ca : cb) : ca;
-                uint32_t off = (base_p + b) & (FT_BOARD_VRAM_BYTES - 1U);
-                uint32_t dst = (uint32_t)pb->vram[off];
-                pb->vram[off] = (uint8_t)((dst & ~cmask) | (src & cmask));
             }
             ft_vram_mark_dirty_range(pb, base_p, 32U);
         }
@@ -1178,18 +1371,33 @@ static bool ft_mode0_dp_write(FrameThrowerCard *card, uint32_t seg_w, uint32_t v
         uint32_t base_p = (widx * 32U) & (FT_BOARD_VRAM_BYTES - 1U);
         PhotonBoard *pb0 = &card->boards[0];
         if (pb0->vram != NULL && cmask != 0U) {
-            for (uint32_t b = 0U; b < 32U; b++) {
-                uint32_t bit = (val >> b) & 1U;
-                if (fill_kind == 2U && bit == 0U) {
-                    continue;
+            if (pb0->vram_is_planar) {
+                uint32_t  pword   = base_p >> 5;
+                uint32_t  pmask32 = (fill_kind == 2U) ? val : (fill_kind == 3U) ? ~val : UINT32_C(0xFFFFFFFF);
+                uint32_t *planes  = (uint32_t *)(void *)(pb0->vram + (size_t)(pword << 5));
+                for (uint32_t d = 0U; d < 8U; d++) {
+                    if (((cmask >> d) & 1U) == 0U) {
+                        continue;
+                    }
+                    uint32_t fa  = ((ca >> d) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
+                    uint32_t fb  = ((cb >> d) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
+                    uint32_t src = (fill_kind == 1U) ? ((fa & val) | (fb & ~val)) : fa;
+                    planes[d] = (planes[d] & ~pmask32) | (src & pmask32);
                 }
-                if (fill_kind == 3U && bit != 0U) {
-                    continue;
+            } else {
+                for (uint32_t b = 0U; b < 32U; b++) {
+                    uint32_t bit = (val >> b) & 1U;
+                    if (fill_kind == 2U && bit == 0U) {
+                        continue;
+                    }
+                    if (fill_kind == 3U && bit != 0U) {
+                        continue;
+                    }
+                    uint32_t src = (fill_kind == 1U) ? ((bit != 0U) ? ca : cb) : ca;
+                    uint32_t off = (base_p + b) & (FT_BOARD_VRAM_BYTES - 1U);
+                    uint32_t dst = (uint32_t)pb0->vram[off];
+                    pb0->vram[off] = (uint8_t)((dst & ~cmask) | (src & cmask));
                 }
-                uint32_t src = (fill_kind == 1U) ? ((bit != 0U) ? ca : cb) : ca;
-                uint32_t off = (base_p + b) & (FT_BOARD_VRAM_BYTES - 1U);
-                uint32_t dst = (uint32_t)pb0->vram[off];
-                pb0->vram[off] = (uint8_t)((dst & ~cmask) | (src & cmask));
             }
             ft_vram_mark_dirty_range(pb0, base_p, 32U);
         }
@@ -1219,7 +1427,7 @@ static uint32_t ft_vram_mode_read(const FrameThrowerCard *card, uint32_t mode_re
     case FT_ADDR_MODE_8BIT_COMP: {
         if (!mb) {
             uint32_t off = (seg_w & UINT32_C(0x1FFFFF)) * 4U;
-            return ft_le32_read(&card->boards[0].vram[off]);
+            return ft_pb_vram_read_u32(&card->boards[0], off);
         }
         uint32_t comp = (addr_mode == FT_ADDR_MODE_8BIT_COMP)
                             ? ((mode_reg & FT_DMM_COMPONENT_MASK) >> FT_DMM_COMPONENT_SHIFT)
@@ -1237,12 +1445,21 @@ static uint32_t ft_vram_mode_read(const FrameThrowerCard *card, uint32_t mode_re
     case FT_ADDR_MODE_PLANE: {
         uint32_t plane = mb ? ((seg_w >> 19) & 31U) : ((seg_w >> 19) & 7U);
         uint32_t comp  = mb ? (plane >> 3) : 0U;
-        uint8_t  bit   = (uint8_t)(1U << (plane & 7U));
-        uint32_t widx  = seg_w & UINT32_C(0x7FFFF);
-        uint32_t base  = widx * 32U;
-        uint32_t res   = 0U;
+        const PhotonBoard *pb = mb ? ft_board_for_component(card, comp) : &card->boards[0];
+        if (pb->vram == NULL) {
+            return 0U;
+        }
+        uint32_t widx = seg_w & UINT32_C(0x7FFFF);
+        if (pb->vram_is_planar) {
+            uint32_t pword = widx & UINT32_C(0x3FFFF);
+            const uint32_t *planes = (const uint32_t *)(const void *)(pb->vram + (size_t)(pword << 5));
+            return planes[plane & 7U];
+        }
+        uint8_t  bit  = (uint8_t)(1U << (plane & 7U));
+        uint32_t base = widx * 32U;
+        uint32_t res  = 0U;
         for (uint32_t b = 0U; b < 32U; b++) {
-            if ((ft_vram_read_comp(card, base + b, comp) & bit) != 0U) {
+            if ((pb->vram[(base + b) & (FT_BOARD_VRAM_BYTES - 1U)] & bit) != 0U) {
                 res |= (UINT32_C(1) << b);
             }
         }
@@ -1253,7 +1470,7 @@ static uint32_t ft_vram_mode_read(const FrameThrowerCard *card, uint32_t mode_re
     case FT_ADDR_MODE_16BIT_COMP: {
         if (!mb) {
             uint32_t off = (seg_w & UINT32_C(0x1FFFFF)) * 4U;
-            return ft_le32_read(&card->boards[0].vram[off]);
+            return ft_pb_vram_read_u32(&card->boards[0], off);
         }
         uint32_t half = (addr_mode == FT_ADDR_MODE_16BIT_COMP)
                             ? ((((mode_reg & FT_DMM_COMPONENT_MASK) >> FT_DMM_COMPONENT_SHIFT) >> 1) & 1U)
@@ -1352,20 +1569,26 @@ static void ft_vram_mode_write(FrameThrowerCard *card, uint32_t mode_reg,
             break;
         }
         uint32_t comp = mb ? (plane >> 3) : 0U;
-        uint8_t  bit  = (uint8_t)(1U << (plane & 7U));
         uint32_t widx = seg_w & UINT32_C(0x7FFFF);
         uint32_t base = widx * 32U;
         PhotonBoard *pb = mb ? ft_board_for_component_mut(card, comp) : &card->boards[0];
         if (pb->vram == NULL) {
             break;
         }
-        for (uint32_t b = 0U; b < 32U; b++) {
-            uint32_t p  = (base + b) & (FT_BOARD_VRAM_BYTES - 1U);
-            uint32_t sb = (val >> b) & 1U;
-            if (sb != 0U) {
-                pb->vram[p] |= bit;
-            } else {
-                pb->vram[p] &= (uint8_t)~bit;
+        if (pb->vram_is_planar) {
+            uint32_t pword = widx & UINT32_C(0x3FFFF);
+            uint32_t *planes = (uint32_t *)(void *)(pb->vram + (size_t)(pword << 5));
+            planes[plane & 7U] = val;
+        } else {
+            uint8_t bit = (uint8_t)(1U << (plane & 7U));
+            for (uint32_t b = 0U; b < 32U; b++) {
+                uint32_t p  = (base + b) & (FT_BOARD_VRAM_BYTES - 1U);
+                uint32_t sb = (val >> b) & 1U;
+                if (sb != 0U) {
+                    pb->vram[p] |= bit;
+                } else {
+                    pb->vram[p] &= (uint8_t)~bit;
+                }
             }
         }
         ft_vram_mark_dirty_range(pb, base & (FT_BOARD_VRAM_BYTES - 1U), 32U);
@@ -1377,10 +1600,9 @@ static void ft_vram_mode_write(FrameThrowerCard *card, uint32_t mode_reg,
         if (!mb) {
             PhotonBoard *pb0 = &card->boards[0];
             uint32_t off = (seg_w & UINT32_C(0x1FFFFF)) * 4U;
-            uint32_t dst = ft_le32_read(&pb0->vram[off]);
+            uint32_t dst = ft_pb_vram_read_u32(pb0, off);
             uint32_t out = (dst & ~pmask) | (val & pmask);
-            ft_le32_write(&pb0->vram[off], out);
-            ft_vram_mark_dirty_byte(pb0, off);
+            ft_pb_vram_write_u32(pb0, off, out);
             break;
         }
         uint32_t half  = (addr_mode == FT_ADDR_MODE_16BIT_COMP)
@@ -1657,7 +1879,6 @@ static bool ft_board_dev_read_word(FrameThrowerCard *card, uint32_t slot,
         *out = pb->framegrabber_ctrl;
         return true;
     case FT_DEV_INTERBOARD_CTRL:
-        (void)ft_p3_update_handshakes(card);
         *out = pb->interboard_ctrl;
         return true;
     case FT_DEV_RAMDAC_CTRL_0:
@@ -1741,7 +1962,7 @@ static bool ft_board_dev_write_word(FrameThrowerCard *card, uint32_t slot,
             ft_asq_is_running(card) &&
             dev_w == (ft_spad_get(card, FT_SPAD_FRAME_POINTER) & (FT_SPAD_WORDS - 1U)) &&
             val != FT_OP_EXECUTE_WAIT) {
-            ft_hle_drain_main_queue(card);
+            ft_hle_drain_main_queue_chunky(card);
         }
         return true;
     }
@@ -1843,6 +2064,10 @@ static bool ft_board_dev_write_word(FrameThrowerCard *card, uint32_t slot,
         uint32_t ro_bits = (p3_full ? 0U : FT_MC_INTERBOARD_FIFO_FULL_N) |
                            (ft_is_multiboard(card) ? FT_MC_BABY_BACKPLANE : 0U);
         pb->main_control = (val & ~(FT_MC_BABY_BACKPLANE | FT_MC_INTERBOARD_FIFO_FULL_N)) | ro_bits;
+        if ((prev & FT_MC_COMPONENT_MASK) != (pb->main_control & FT_MC_COMPONENT_MASK)) {
+            ft_dp_invalidate_all_ctx(pb);
+            ft_p3_recompute_masks(card);
+        }
 
         /* Active-low MEM-RESET<1> == 0 resets refresh & Sync Engine */
         if ((pb->main_control & FT_MC_MEM_RESET_N) == 0U) {
@@ -1898,7 +2123,7 @@ static bool ft_board_dev_write_word(FrameThrowerCard *card, uint32_t slot,
                     ft_spad_write_word(pb, FT_SPAD_BIT_FRAME_POINTER, FT_SPAD_BIT_QUEUE);
                 }
                 if (allow_doorbell && !from_asq && slot == 0U) {
-                    ft_hle_drain_main_queue(card);
+                    ft_hle_drain_main_queue_chunky(card);
                 }
             } else if (pb->asq.single_step_armed && allow_doorbell && !from_asq) {
                 (void)ft_asq_debug_step(card, (int32_t)slot, 1U);
@@ -1925,6 +2150,7 @@ static bool ft_board_dev_write_word(FrameThrowerCard *card, uint32_t slot,
             pb->asq.p3_stalled      = false;
         }
         (void)ft_p3_update_handshakes(card);
+        ft_p3_recompute_masks(card);
         if (!from_asq) {
             for (uint32_t b = 0U; b < card->num_photons; b++) {
                 ft_asq_wake_idle(&card->boards[b]);
@@ -2241,7 +2467,7 @@ static bool ft_write_word32(FrameThrowerCard *card, uint32_t word_off, uint32_t 
                         (dev_w < FT_SPAD_WORDS &&
                          dev_w == (ft_spad_get(card, FT_SPAD_FRAME_POINTER) & (FT_SPAD_WORDS - 1U)) &&
                          val != FT_OP_EXECUTE_WAIT)) {
-                        ft_hle_drain_main_queue(card);
+                        ft_hle_drain_main_queue_chunky(card);
                     }
                 } else if (step_any && dev_w == FT_DEV_MAIN_CONTROL) {
                     (void)ft_asq_debug_step(card, -1, 1U);
@@ -2460,7 +2686,7 @@ static void ft_tick(void *ctx, uint64_t delta_us) {
     if (vblank_rose) {
         card->prev_vertical = false; /* Signal rising edge to WAIT_VSYNC_RISING */
         if (card->vsync_wait_pending && ft_asq_is_running(card)) {
-            ft_hle_drain_main_queue(card);
+            ft_hle_drain_main_queue_chunky(card);
         }
     }
     card->prev_vertical = in_vblank;
@@ -2525,7 +2751,10 @@ static void ft_reset(void *ctx) {
     for (uint32_t b = 0U; b < card->num_photons; b++) {
         ft_reset_board_state(card, b);
     }
+    ft_asq_jit_invalidate_all(card);
 
+    (void)ft_p3_update_handshakes(card);
+    ft_p3_recompute_masks(card);
     ft_latch_execution_mode(card, UINT32_C(0xFFFFFFFF), 0U);
     card->dirty_seq++;
     ft_notify_irq_change(card);
@@ -2536,8 +2765,9 @@ static void ft_destroy(void *ctx) {
     if (card == NULL) {
         return;
     }
+    void *raw = card->self_raw;
     ft_free_card_storage(card);
-    free(card);
+    free(raw != NULL ? raw : (void *)card);
 }
 
 static void ft_on_rebind(void *ctx, uintptr_t core_cookie) {
@@ -2678,27 +2908,88 @@ static inline uint32_t ft_shade_pixel_4b(const PhotonBoard *pb_r,
     return UINT32_C(0xFF000000) | (rr << 16) | (gg << 8) | bb;
 }
 
-static void ft_render_row_8b(const uint8_t *vr, const uint32_t lut8[256],
+static inline void ft_scan_decode_board_word(const PhotonBoard *pb, uint32_t word_idx,
+                                             uint8_t out_px[32]) {
+    const uint8_t *wp = pb->vram + (size_t)((word_idx & UINT32_C(0x0003FFFF)) << 5);
+    if (pb->vram_is_planar) {
+        ft_dp_planar_to_chunky_word((const uint32_t *)(const void *)wp, out_px, pb->has_avx2);
+    } else {
+        memcpy(out_px, wp, 32U);
+    }
+}
+
+static void ft_render_row_8b(const PhotonBoard *pb0, const uint32_t lut8[256],
                              uint32_t row_px, uint32_t pan_x, uint32_t x_zoom,
                              uint32_t w, uint32_t *dst_row) {
-    if (x_zoom == 1U) {
-        uint32_t start = (row_px + pan_x) & (FT_BOARD_VRAM_BYTES - 1U);
-        if (start + w <= FT_BOARD_VRAM_BYTES) {
-            const uint8_t *src = vr + start;
-            for (uint32_t x = 0U; x < w; x++) {
-                dst_row[x] = lut8[src[x]];
+    const uint8_t *vr = pb0->vram;
+    if (!pb0->vram_is_planar) {
+        if (x_zoom == 1U) {
+            uint32_t start = (row_px + pan_x) & (FT_BOARD_VRAM_BYTES - 1U);
+            if (start + w <= FT_BOARD_VRAM_BYTES) {
+                const uint8_t *src = vr + start;
+                for (uint32_t x = 0U; x < w; x++) {
+                    dst_row[x] = lut8[src[x]];
+                }
+            } else {
+                for (uint32_t x = 0U; x < w; x++) {
+                    dst_row[x] = lut8[vr[(start + x) & (FT_BOARD_VRAM_BYTES - 1U)]];
+                }
             }
-        } else {
-            for (uint32_t x = 0U; x < w; x++) {
-                dst_row[x] = lut8[vr[(start + x) & (FT_BOARD_VRAM_BYTES - 1U)]];
+            return;
+        }
+        uint32_t sx = pan_x;
+        uint32_t zc = 0U;
+        for (uint32_t x = 0U; x < w; x++) {
+            dst_row[x] = lut8[vr[(row_px + sx) & (FT_BOARD_VRAM_BYTES - 1U)]];
+            if (++zc == x_zoom) {
+                zc = 0U;
+                sx++;
             }
         }
         return;
     }
-    uint32_t sx = pan_x;
-    uint32_t zc = 0U;
+
+    /* Native planar VRAM scanout: transpose 32-pixel words on the fly with AVX2/SWAR */
+    bool has_avx2 = pb0->has_avx2;
+    if (x_zoom == 1U) {
+        uint32_t pos = (row_px + pan_x) & (FT_BOARD_VRAM_BYTES - 1U);
+        uint32_t x   = 0U;
+        while (x < w) {
+            uint32_t word_idx = pos >> 5;
+            uint32_t sub      = pos & 31U;
+            uint32_t take     = 32U - sub;
+            if (take > w - x) {
+                take = w - x;
+            }
+            uint8_t px32[32];
+            ft_dp_planar_to_chunky_word(
+                (const uint32_t *)(const void *)(vr + (size_t)(word_idx << 5)),
+                px32, has_avx2);
+            uint32_t *out = dst_row + x;
+            const uint8_t *in = px32 + sub;
+            for (uint32_t i = 0U; i < take; i++) {
+                out[i] = lut8[in[i]];
+            }
+            x += take;
+            pos = (pos + take) & (FT_BOARD_VRAM_BYTES - 1U);
+        }
+        return;
+    }
+
+    uint32_t sx       = pan_x;
+    uint32_t zc       = 0U;
+    uint32_t cached_w = UINT32_C(0xFFFFFFFF);
+    uint8_t  px32[32];
     for (uint32_t x = 0U; x < w; x++) {
-        dst_row[x] = lut8[vr[(row_px + sx) & (FT_BOARD_VRAM_BYTES - 1U)]];
+        uint32_t idx = (row_px + sx) & (FT_BOARD_VRAM_BYTES - 1U);
+        uint32_t wi  = idx >> 5;
+        if (wi != cached_w) {
+            cached_w = wi;
+            ft_dp_planar_to_chunky_word(
+                (const uint32_t *)(const void *)(vr + (size_t)(wi << 5)),
+                px32, has_avx2);
+        }
+        dst_row[x] = lut8[px32[idx & 31U]];
         if (++zc == x_zoom) {
             zc = 0U;
             sx++;
@@ -2718,6 +3009,106 @@ static void ft_render_row_4b(const PhotonBoard *pb_r, const PhotonBoard *pb_g,
     const uint32_t *lut_r = lut->lut_r;
     const uint32_t *lut_g = lut->lut_g;
     const uint32_t *lut_b = lut->lut_b;
+    bool any_planar = pb_r->vram_is_planar || pb_g->vram_is_planar ||
+                      pb_b->vram_is_planar || pb_a->vram_is_planar;
+
+    if (any_planar) {
+        if (x_zoom == 1U) {
+            uint32_t pos = (row_px + pan_x) & (FT_VRAM_PIXELS - 1U);
+            uint32_t x   = 0U;
+            while (x < w) {
+                uint32_t wi   = pos >> 5;
+                uint32_t sub  = pos & 31U;
+                uint32_t take = 32U - sub;
+                if (take > w - x) {
+                    take = w - x;
+                }
+                uint8_t r32[32], g32[32], b32[32], a32[32];
+                ft_scan_decode_board_word(pb_r, wi, r32);
+                ft_scan_decode_board_word(pb_g, wi, g32);
+                ft_scan_decode_board_word(pb_b, wi, b32);
+                uint32_t *out = dst_row + x;
+
+                if (lut->ovl_mode == 0U && !lut->alt_rep) {
+                    if (lut->linear_rgb) {
+                        for (uint32_t i = 0U; i < take; i++) {
+                            uint32_t s = sub + i;
+                            out[i] = UINT32_C(0xFF000000) |
+                                     ((uint32_t)r32[s] << 16) |
+                                     ((uint32_t)g32[s] << 8) |
+                                     (uint32_t)b32[s];
+                        }
+                    } else {
+                        for (uint32_t i = 0U; i < take; i++) {
+                            uint32_t s = sub + i;
+                            out[i] = lut_r[r32[s]] | lut_g[g32[s]] | lut_b[b32[s]];
+                        }
+                    }
+                } else if (lut->ovl_mode == 1U || lut->ovl_mode == 2U) {
+                    uint32_t ovl_shift = (lut->ovl_mode == 1U) ? 6U : 4U;
+                    uint32_t ovl_mask  = (uint32_t)lut->ovl_mask;
+                    ft_scan_decode_board_word(pb_a, wi, a32);
+                    for (uint32_t i = 0U; i < take; i++) {
+                        uint32_t s  = sub + i;
+                        uint32_t ov = (((uint32_t)a32[s] >> ovl_shift) & 0x03U) & ovl_mask;
+                        out[i] = (ov != 0U)
+                                     ? lut->ovl_argb[ov]
+                                     : (lut_r[r32[s]] | lut_g[g32[s]] | lut_b[b32[s]]);
+                    }
+                } else {
+                    ft_scan_decode_board_word(pb_a, wi, a32);
+                    for (uint32_t i = 0U; i < take; i++) {
+                        uint32_t s  = sub + i;
+                        uint32_t px = (uint32_t)r32[s] | ((uint32_t)g32[s] << 8) |
+                                      ((uint32_t)b32[s] << 16) | ((uint32_t)a32[s] << 24);
+                        out[i] = ft_shade_pixel_4b(pb_r, pb_g, pb_b, px, vdp2, vdp3);
+                    }
+                }
+                x += take;
+                pos = (pos + take) & (FT_VRAM_PIXELS - 1U);
+            }
+            return;
+        }
+
+        uint32_t sx       = pan_x;
+        uint32_t zc       = 0U;
+        uint32_t cached_w = UINT32_C(0xFFFFFFFF);
+        uint8_t  r32[32], g32[32], b32[32], a32[32];
+        bool     need_a   = !(lut->ovl_mode == 0U && !lut->alt_rep);
+        uint32_t ovl_shift = (lut->ovl_mode == 1U) ? 6U : 4U;
+        uint32_t ovl_mask  = (uint32_t)lut->ovl_mask;
+        for (uint32_t x = 0U; x < w; x++) {
+            uint32_t idx = (row_px + sx) & (FT_VRAM_PIXELS - 1U);
+            uint32_t wi  = idx >> 5;
+            if (wi != cached_w) {
+                cached_w = wi;
+                ft_scan_decode_board_word(pb_r, wi, r32);
+                ft_scan_decode_board_word(pb_g, wi, g32);
+                ft_scan_decode_board_word(pb_b, wi, b32);
+                if (need_a) {
+                    ft_scan_decode_board_word(pb_a, wi, a32);
+                }
+            }
+            uint32_t s = idx & 31U;
+            if (!need_a) {
+                dst_row[x] = lut_r[r32[s]] | lut_g[g32[s]] | lut_b[b32[s]];
+            } else if (lut->ovl_mode == 1U || lut->ovl_mode == 2U) {
+                uint32_t ov = (((uint32_t)a32[s] >> ovl_shift) & 0x03U) & ovl_mask;
+                dst_row[x] = (ov != 0U)
+                                 ? lut->ovl_argb[ov]
+                                 : (lut_r[r32[s]] | lut_g[g32[s]] | lut_b[b32[s]]);
+            } else {
+                uint32_t px = (uint32_t)r32[s] | ((uint32_t)g32[s] << 8) |
+                              ((uint32_t)b32[s] << 16) | ((uint32_t)a32[s] << 24);
+                dst_row[x] = ft_shade_pixel_4b(pb_r, pb_g, pb_b, px, vdp2, vdp3);
+            }
+            if (++zc == x_zoom) {
+                zc = 0U;
+                sx++;
+            }
+        }
+        return;
+    }
 
     if (lut->ovl_mode == 0U && !lut->alt_rep) {
         if (x_zoom == 1U) {
@@ -2830,19 +3221,42 @@ static void ft_render_row_1b_folded(const FrameThrowerCard *card,
                                     uint32_t vdp2, uint32_t vdp3,
                                     uint32_t row_px, uint32_t pan_x, uint32_t x_zoom,
                                     uint32_t w, uint32_t *dst_row) {
+    const PhotonBoard *pb0 = &card->boards[0];
     if (x_zoom == 1U && lut->ovl_mode == 0U && !lut->alt_rep) {
-        const uint8_t *v0 = card->boards[0].vram;
-        uint32_t start = (row_px + pan_x) & (FT_VRAM_PIXELS_1B_FOLDED - 1U);
-        if (start + w <= FT_VRAM_PIXELS_1B_FOLDED) {
-            const uint8_t *p = v0 + (size_t)start * 4U;
-            for (uint32_t x = 0U; x < w; x++, p += 4U) {
+        if (!pb0->vram_is_planar) {
+            const uint8_t *v0 = pb0->vram;
+            uint32_t start = (row_px + pan_x) & (FT_VRAM_PIXELS_1B_FOLDED - 1U);
+            if (start + w <= FT_VRAM_PIXELS_1B_FOLDED) {
+                const uint8_t *p = v0 + (size_t)start * 4U;
+                for (uint32_t x = 0U; x < w; x++, p += 4U) {
+                    dst_row[x] = lut->lut_r[p[0]] | lut->lut_g[p[1]] | lut->lut_b[p[2]];
+                }
+                return;
+            }
+            for (uint32_t x = 0U; x < w; x++) {
+                const uint8_t *p = v0 + (size_t)((start + x) & (FT_VRAM_PIXELS_1B_FOLDED - 1U)) * 4U;
                 dst_row[x] = lut->lut_r[p[0]] | lut->lut_g[p[1]] | lut->lut_b[p[2]];
             }
             return;
         }
-        for (uint32_t x = 0U; x < w; x++) {
-            const uint8_t *p = v0 + (size_t)((start + x) & (FT_VRAM_PIXELS_1B_FOLDED - 1U)) * 4U;
-            dst_row[x] = lut->lut_r[p[0]] | lut->lut_g[p[1]] | lut->lut_b[p[2]];
+        /* Native planar 1B folded scanout: 8 logical 32bpp pixels per 32B display word */
+        uint32_t pos = (row_px + pan_x) & (FT_VRAM_PIXELS_1B_FOLDED - 1U);
+        uint32_t x   = 0U;
+        while (x < w) {
+            uint32_t wi   = pos >> 3; /* 8 folded pixels per 32-byte display word */
+            uint32_t sub  = pos & 7U;
+            uint32_t take = 8U - sub;
+            if (take > w - x) {
+                take = w - x;
+            }
+            uint8_t px32[32];
+            ft_scan_decode_board_word(pb0, wi, px32);
+            const uint8_t *p = px32 + (sub * 4U);
+            for (uint32_t i = 0U; i < take; i++, p += 4U) {
+                dst_row[x + i] = lut->lut_r[p[0]] | lut->lut_g[p[1]] | lut->lut_b[p[2]];
+            }
+            x += take;
+            pos = (pos + take) & (FT_VRAM_PIXELS_1B_FOLDED - 1U);
         }
         return;
     }
@@ -2993,7 +3407,7 @@ static void ft_render_bit_blocks(const FrameThrowerCard *card, uint32_t start_bp
             uint32_t sy     = (y_zoom == 1U) ? ly : (ly / y_zoom);
             uint32_t row_px = raw_base + sy * stride_px;
             if (indexed_8b) {
-                ft_render_row_8b(card->boards[0].vram, lut8, row_px, pan_x, x_zoom, w, dst_row);
+                ft_render_row_8b(&card->boards[0], lut8, row_px, pan_x, x_zoom, w, dst_row);
             } else if (mb) {
                 ft_render_row_4b(pb_r, pb_g, pb_b, pb_a, &lut4b, vdp2, vdp3,
                                  row_px, pan_x, x_zoom, w, dst_row);
@@ -3049,10 +3463,9 @@ static bool ft_render_rgba(const void *ctx, uint32_t head_idx,
     if (idx8) {
         uint32_t lut8[256];
         ft_build_lut8(pb0, vdp2, lut8);
-        const uint8_t *vr = pb0->vram;
         for (uint32_t y = 0U; y < h; y++) {
             uint32_t *dst_row = rgba_out + (size_t)y * (size_t)w;
-            ft_render_row_8b(vr, lut8, y * stride_px, pan_x, x_zoom, w, dst_row);
+            ft_render_row_8b(pb0, lut8, y * stride_px, pan_x, x_zoom, w, dst_row);
         }
     } else {
         const PhotonBoard *pb_r = ft_board_for_component(card, 0U);
@@ -3188,16 +3601,21 @@ IvoryStatus vme_framethrower_attach_config(MerlinBoard *board, uint32_t vme_base
         h = FT_MAX_HEIGHT;
     }
 
-    FrameThrowerCard *card = (FrameThrowerCard *)calloc(1U, sizeof(FrameThrowerCard));
-    if (card == NULL) {
+    /* Pure ISO C11 32-byte alignment via over-allocation so _Alignas(32) DP FIFOs are aligned */
+    void *raw_card = calloc(1U, sizeof(FrameThrowerCard) + 32U);
+    if (raw_card == NULL) {
         return IVORY_ERR_OOM;
     }
+    uintptr_t aligned_card = ((uintptr_t)raw_card + (uintptr_t)31U) & ~(uintptr_t)31U;
+    FrameThrowerCard *card = (FrameThrowerCard *)aligned_card;
     card->ctx_magic   = FT_CTX_MAGIC;
     card->ctx_version = FT_CTX_VERSION;
     card->ctx_size    = (uint32_t)sizeof(FrameThrowerCard);
+    card->self_raw    = raw_card;
     card->board       = board;
     card->vme_bus     = board->vme;
     card->base_addr   = base;
+    card->has_avx2    = ft_dp_detect_avx2();
     card->width       = w;
     card->height      = h;
     card->ccu_primary = eff.ccu_primary;
@@ -3320,6 +3738,7 @@ bool vme_framethrower_get_status(const MerlinBoard *board, FrameThrowerStatus *o
     out->hle_last_unimpl_op      = card->hle_last_unimpl_op;
     out->hle_last_unimpl_fp      = card->hle_last_unimpl_fp;
     out->switch_count            = card->switchover_count;
+    ft_board_ensure_ucode_hashes(&card->boards[0]);
     out->main_hash               = card->boards[0].main_hash;
     out->sync_hash               = card->boards[0].sync_hash;
     snprintf(out->matched_profile, sizeof(out->matched_profile), "%s", card->matched_profile);

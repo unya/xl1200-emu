@@ -159,6 +159,8 @@ FT_CORE_SRCS := \
 	$(SRC_DIR)/vme_framethrower.c \
 	$(SRC_DIR)/ft_hle.c \
 	$(SRC_DIR)/ft_asq_lle.c \
+	$(SRC_DIR)/ft_asq_jit_x64.c \
+	$(SRC_DIR)/ft_dp_simd.c \
 	$(SRC_DIR)/ft_fpu_34082.c \
 	$(SRC_DIR)/ft_snapshot.c
 
@@ -246,7 +248,7 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_diff_lockstep$(EXE_EXT)
 
 .DEFAULT_GOAL := all
-.PHONY: all core tests-build test test-e2e dist-win test-win test-e2e-win check-ft-hygiene test_framethrower_asq clean
+.PHONY: all core tests-build test test-e2e dist-win test-win test-e2e-win check-ft-hygiene test_framethrower_asq test_vme_framethrower test_snapshot_reload clean
 
 all: $(CORE_SO) $(TARGET) $(CONVERT_TARGET)
 
@@ -255,6 +257,8 @@ core: $(CORE_SO)
 tests-build: $(TEST_BINS)
 
 test_framethrower_asq: $(BUILD_DIR)/test_framethrower_asq$(EXE_EXT)
+test_vme_framethrower: $(BUILD_DIR)/test_vme_framethrower$(EXE_EXT)
+test_snapshot_reload: $(BUILD_DIR)/test_snapshot_reload$(EXE_EXT)
 
 check-ft-hygiene: $(FT_CORE_OBJS)
 	@if command -v readelf >/dev/null 2>&1; then \
@@ -285,6 +289,12 @@ $(CORE_OBJ_DIR)/cpu_v3_avx2.o: $(SRC_DIR)/cpu_v3_avx2.c $(HEADERS) | $(CORE_OBJ_
 
 $(TEST_OBJ_DIR)/cpu_v3_avx2.o: $(SRC_DIR)/cpu_v3_avx2.c $(HEADERS) | $(TEST_OBJ_DIR)
 	$(CC) $(CFLAGS) $(V3_TU_FLAGS) -c -o $@ $<
+
+$(CORE_OBJ_DIR)/ft_dp_simd.o: $(SRC_DIR)/ft_dp_simd.c $(SRC_DIR)/ft_internal.h $(HEADERS) | $(CORE_OBJ_DIR)
+	$(CC) $(CORE_CFLAGS) $(V3_TU_FLAGS) $(if $(V3_TU_FLAGS),-fno-lto,) -c -o $@ $<
+
+$(TEST_OBJ_DIR)/ft_dp_simd.o: $(SRC_DIR)/ft_dp_simd.c $(SRC_DIR)/ft_internal.h $(HEADERS) | $(TEST_OBJ_DIR)
+	$(CC) $(CFLAGS) $(V3_TU_FLAGS) $(if $(V3_TU_FLAGS),-fno-lto,) -c -o $@ $<
 
 $(CORE_OBJ_DIR)/cpu_zen4_loop.o: $(SRC_DIR)/cpu_zen4_loop.S include/ivory_asm_offsets.h $(SRC_DIR)/asm_abi.h | $(CORE_OBJ_DIR)
 	$(CC) -Iinclude -I$(SRC_DIR) $(PIC_FLAGS) $(PORTABLE_CFLAGS) -g -c -o $@ $<
