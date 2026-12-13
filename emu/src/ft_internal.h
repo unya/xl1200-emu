@@ -428,6 +428,7 @@ typedef struct PhotonFpu PhotonFpu;
 
 PhotonFpu  *ft_fpu_create(void);
 void        ft_fpu_destroy(PhotonFpu *fpu);
+void        ft_fpu_invalidate_jit(PhotonFpu *fpu);
 void        ft_fpu_reset(PhotonFpu *fpu, bool asserted);
 void        ft_fpu_step(PhotonFpu *fpu, uint32_t *scratchpad,
                         uint64_t *bulk_dirty, uint32_t cycles);

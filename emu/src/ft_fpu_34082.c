@@ -2964,6 +2964,18 @@ void ft_fpu_destroy(PhotonFpu *fpu) {
     }
 }
 
+void ft_fpu_invalidate_jit(PhotonFpu *fpu) {
+    if (fpu == NULL) {
+        return;
+    }
+#if FPU_JIT_X64_ENABLED
+    if (fpu->jit != NULL) {
+        fpu_jit_destroy(fpu->jit);
+        fpu->jit = NULL;
+    }
+#endif
+}
+
 void ft_fpu_reset(PhotonFpu *fpu, bool asserted) {
     if (fpu == NULL) {
         return;

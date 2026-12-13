@@ -1762,21 +1762,25 @@ static void test_framethrower_abi6_reload_and_ctx_guard(const char *so_path) {
     const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE;
     FrameThrowerConfig cfg;
     vme_framethrower_config_init(&cfg);
-    cfg.boards = VME_FRAMETHROWER_BOARDS_4;
-    cfg.width  = 64U;
-    cfg.height = 32U;
-    cfg.mode   = FT_MODE_LLE;
+    cfg.boards      = VME_FRAMETHROWER_BOARDS_4;
+    cfg.width       = 64U;
+    cfg.height      = 32U;
+    cfg.mode        = FT_MODE_LLE;
+    cfg.fpu_enabled = true;
     assert(loader.api->vme_framethrower_attach_config(board, base, &cfg, NULL) == IVORY_OK);
+    /* Attach a sibling VME card (IVPV in slot 1) so vme_bus_rebind_ops() exercises
+     * two-pass ops rebinding before slot 0's ft_on_rebind() scans bus-wide IRQs. */
+    assert(loader.api->vme_ivpv_attach(board, VME_IVPV_DEFAULT_BASE, NULL) == IVORY_OK);
 
     uint32_t real_ver = 0U, real_size = 0U;
     assert(loader.api->vme_framethrower_ctx_meta(board, &real_ver, &real_size));
     assert(real_ver == loader.api->ft_ctx_version);
     assert(real_size == loader.api->ft_ctx_size);
 
-    /* Load active LLE microcode loop and step before reload */
+    /* Load active LLE microcode loop and step enough cycles to warm the ASQ JIT before reload */
     snap_ft_load_counter_loop(loader.api, mem, base, 4U);
     assert(loader.api->vme_framethrower_has_active_lle(board));
-    assert(loader.api->vme_framethrower_step_cycles(board, 24U) == 24U);
+    assert(loader.api->vme_framethrower_step_cycles(board, 256U) == 256U);
 
     FrameThrowerBoardRegs regs_pre;
     FrameThrowerStatus st_pre;
@@ -1816,7 +1820,7 @@ static void test_framethrower_abi6_reload_and_ctx_guard(const char *so_path) {
     loader.api->vme_bus_rebind_ops(board->vme);
 
     assert(loader.api->vme_framethrower_has_active_lle(board));
-    assert(loader.api->vme_framethrower_step_cycles(board, 24U) == 24U);
+    assert(loader.api->vme_framethrower_step_cycles(board, 256U) == 256U);
 
     FrameThrowerBoardRegs regs_post;
     FrameThrowerStatus st_post;

@@ -610,6 +610,25 @@ static void test_milestone_4b_vram_dp_fill_asq_bit_scanout(void) {
     /* Restore DP-ALU-0 to SETA (0x55) */
     direct_write32(rig.mem, ft_mode_addr(base, 0U, 1U), VME_SHUFFLE_NONE, UINT32_C(0x00000055));
 
+    /* Mode-0 DP sub-aperture (0x000020..0x07FFFF) must ACK DTACK (read 0, write no-op
+     * without clobbering DP regs 0..31), while unused 0x200000..0x6FFFFF still faults.
+     * Regression for Genera 8.1.1 cold-load-stream warnings accessing 0xC0002B01. */
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 0U, UINT32_C(0x00002B01)),
+                         VME_SHUFFLE_NONE) == UINT32_C(0x00000000));
+    direct_write32(rig.mem, ft_mode_addr(base, 0U, UINT32_C(0x00002B01)),
+                   VME_SHUFFLE_NONE, UINT32_C(0xDEADBEEF));
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 0U, UINT32_C(0x0007FFFF)),
+                         VME_SHUFFLE_NONE) == UINT32_C(0x00000000));
+    assert(direct_read32(rig.mem, ft_mode_addr(base, 0U, 1U), VME_SHUFFLE_NONE) ==
+           UINT32_C(0x00000055)); /* DP-ALU-0 untouched */
+    {
+        IvoryWord fault_w = {0};
+        assert(ivory_mem_raw_read_pma(
+                   rig.mem, vme_direct_pma(ft_mode_addr(base, 0U, UINT32_C(0x00200000)),
+                                           VME_SHUFFLE_NONE),
+                   &fault_w) == IVORY_ERR_BUS_FAULT);
+    }
+
     /* 3. 5-Opcode ASQ Handshake: SOFT-SPARE cleared by SYNC-INTR-INIT (3),
      *    EXECUTE-INDIRECT (2) wrap, and WAIT-VSYNC-RISING (7) */
     uint32_t vc = direct_read32(rig.mem, ft_local_addr(base, 0U, FT_DEV_VIDEO_CONFIG),

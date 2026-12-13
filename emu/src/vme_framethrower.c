@@ -1255,7 +1255,10 @@ static bool ft_mode0_dp_read(const FrameThrowerCard *card, uint32_t seg_w, uint3
         *out = ft_dp_reg_read_board(card, pb->slot, seg_w);
         return true;
     }
-    if (seg_w < 64U) {
+    /* Mode-0 DP register sub-aperture spans 0x000000..0x07FFFF (512 KW, A<20:19> == 0);
+     * offsets >= 32 inside that range acknowledge DTACK as 0 without asserting VME BERR
+     * (only the unused 0x200000..0x6FFFFF gap goes unclaimed). */
+    if (seg_w < FT_MODE0_FILL_EXPAND_BASE) {
         *out = 0U;
         return true;
     }
@@ -1287,7 +1290,9 @@ static bool ft_mode0_dp_write(FrameThrowerCard *card, uint32_t seg_w, uint32_t v
         fill_kind = 3U;
         widx = seg_w - FT_MODE0_FILL_INVERSE_BASE;
     } else {
-        return (seg_w < 64U);
+        /* Remaining Mode-0 DP sub-aperture (32..0x07FFFF) acknowledges DTACK without
+         * aliasing onto DP registers 0..31; unused 0x200000..0x6FFFFF still faults. */
+        return (seg_w < FT_MODE0_FILL_EXPAND_BASE);
     }
 
     uint32_t proc  = (card->boards[0].display_mem_mode[0] & FT_DMM_DP_PROCESS_BIT) ? 1U : 0U;
@@ -2776,6 +2781,15 @@ static void ft_on_rebind(void *ctx, uintptr_t core_cookie) {
         return;
     }
     card->core_cookie = core_cookie;
+    /* Destroy ASQ and FPU JIT arenas so shared helper stubs are re-emitted
+     * against the newly dlopen()'d libivory_core.so symbol addresses. */
+    if (card->asq_jit != NULL) {
+        ft_asq_jit_destroy(card->asq_jit);
+        card->asq_jit = NULL;
+    }
+    for (uint32_t b = 0U; b < FT_NUM_PHOTONS; b++) {
+        ft_fpu_invalidate_jit(card->boards[b].fpu);
+    }
     ft_rebuild_derived_state(card, false);
 }
 

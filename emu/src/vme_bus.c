@@ -458,6 +458,9 @@ void vme_bus_rebind_ops(VmeBus *bus) {
     bus->core_cookie = (uintptr_t)&vme_bus_rebind_ops;
     uint8_t irq_mask = 0U;
     uint8_t tick_mask = 0U;
+    /* Pass 1: rebind every slot->ops pointer and rebuild IRQ/tick masks BEFORE
+     * calling any on_rebind hook (an on_rebind hook may refresh bus-wide IRQs
+     * and dereference sibling slots' ops pointers). */
     for (uint32_t i = 0U; i < VME_MAX_DEVICES; i++) {
         VmeSlot *slot = &bus->slots[i];
         if (!slot->occupied) {
@@ -468,9 +471,6 @@ void vme_bus_rebind_ops(VmeBus *bus) {
             slot->ops = builtin;
         }
         if (slot->ops != NULL) {
-            if (slot->ops->on_rebind != NULL) {
-                slot->ops->on_rebind(slot->ctx, bus->core_cookie);
-            }
             uint8_t slot_bit = (uint8_t)(1U << i);
             if (slot->ops->pending_irq_mask != NULL) {
                 irq_mask |= slot_bit;
@@ -482,6 +482,17 @@ void vme_bus_rebind_ops(VmeBus *bus) {
     }
     bus->irq_slot_mask = irq_mask;
     bus->tick_slot_mask = tick_mask;
+
+    /* Pass 2: notify each card that the core library has been rebound. */
+    for (uint32_t i = 0U; i < VME_MAX_DEVICES; i++) {
+        VmeSlot *slot = &bus->slots[i];
+        if (!slot->occupied || slot->ops == NULL) {
+            continue;
+        }
+        if (slot->ops->on_rebind != NULL) {
+            slot->ops->on_rebind(slot->ctx, bus->core_cookie);
+        }
+    }
     uint32_t irqs = vme_bus_pending_merlin_irqs(bus);
     bus->irq_lp = ((irqs & UINT32_C(0x04)) != 0U);
     bus->irq_hp = ((irqs & UINT32_C(0x08)) != 0U);

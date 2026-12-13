@@ -2,6 +2,18 @@
 
 All notable changes to the Symbolics XL1200 / Ivory hardware emulator are documented in this file.
 
+## [v0.12.1] — 2026-12-15
+
+### Bugfixes: FrameThrower Mode-0 DP Aperture & Live Hot-Reload of ASQ/FPU JIT Stubs
+- **FrameThrower Mode-0 DP Sub-Aperture (`emu/src/vme_framethrower.c`, `emu/tests/test_vme_framethrower.c`)**:
+  - Extended `ft_mode0_dp_read()` and `ft_mode0_dp_write()` from `seg_w < 64U` to the full documented 512 KW DP register sub-aperture (`seg_w < FT_MODE0_FILL_EXPAND_BASE`, `0x000000..0x07FFFF`), returning `0` on reads and acknowledging writes as no-ops for offsets `>= 32` without aliasing onto DP registers `0..31` (while keeping `IVORY_ERR_BUS_FAULT` on the genuinely unused `0x200000..0x6FFFFF` gap).
+  - Fixes `Memory bus error referencing 30000025401 at FEP::VIDEO-MEMORY-DRAW-RECTANGLE` when booting Genera 8.1.1 worlds with Genera 8.3 Y2K patches (such as `animation-mac-6-2-color.ilod.1`) on FrameThrower as primary CCU (`--color-primary`), where a startup warning (`Warning: DOMINO is not a defined system type`) writes to `TV:COLD-LOAD-STREAM` at `0xC0002B01` after Color switches `DISPLAY-MEMORY-MODE-0` from `0x10B` (`PLANE`) to `0x120` (`FILL/DP-ACCESS`).
+- **Live Hot-Reload Safety for Multi-Card VMEbus & FrameThrower ASQ/FPU JITs (`emu/src/vme_bus.c`, `vme_framethrower.c`, `ft_fpu_34082.c`, `ft_internal.h`, `emu/tests/test_snapshot_reload.c`)**:
+  - Split `vme_bus_rebind_ops()` into two passes so every occupied VME slot's `ops` pointer and IRQ/tick mask is rebound to the newly `dlopen()`'d `libivory_core.so` **before** invoking any card's `on_rebind` callback (preventing a `SIGSEGV` when slot 0 FrameThrower's `ft_on_rebind()` refreshes bus-wide IRQs while sibling slot 1 `IVPV` still pointed at the unloaded library).
+  - Destroyed `card->asq_jit` and per-board `pb->fpu->jit` inside `ft_on_rebind()` so the pre-emitted shared helper stub regions (`0..FT_ASQ_JIT_STUB_BYTES` and `FpuJitState` stubs) are lazily re-emitted against the new `libivory_core.so` symbol addresses rather than jumping through stale pointers into the unloaded core library.
+- **Verification & Release `v0.12.1` (`0.12.1`)**:
+  - Bumped all five Nix packages (`default`, `boot-prom`, `windows`, `linux-bundle`, `site`) to `0.12.1`; verified `23/23` Linux unit suites + `6/6` Puppet E2E + live LLE CCU hot-reload + clean LLE CCU Listener boot on both `animation-mac-6-2-color.ilod.1` (Genera 8.1.1) and `Genera-8-3-fat-init.ilod.1` (Genera 8.3), `23/23` Windows MinGW-w64 + Wine tests, clean `prom/` + `tools/ivasm/` builds, and Hugo site generation.
+
 ## [v0.12] — 2026-12-13
 
 ### FrameThrower LLE Acceleration: Planar AVX2 DP, Strict-W^X ASQ & `TMS34082` FPU JITs, 4-Board Lockstep & Runtime Inline `AVX-512VL`
