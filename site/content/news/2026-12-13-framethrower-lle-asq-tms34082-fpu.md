@@ -1,10 +1,10 @@
 ---
-title: "Full-Fidelity FrameThrower 56-Bit ASQ LLE, TI TMS34082 FPU & ABI v6"
+title: "Release v0.11: Full-Fidelity FrameThrower 56-Bit ASQ LLE, TI TMS34082 FPU & ABI v6"
 date: 2026-12-13
-summary: "Implemented full-fidelity 1-board and 4-board Symbolics FrameThrower (Photon Rev 2) 56-bit ASQ low-level emulation and the optional Texas Instruments TMS34082 FPU on Core ABI v6 — verified against 86/86 strict zero-error Rev-2 PHOTON-DIAGNOSTICS, 9/9 PHOTON-FPU diagnostics, 39/39 HLE-vs-LLE lockstep opcodes, live Genera 8.3 Color LLE boots, and 23/23 unit suites across Linux, Clang, and Windows/Wine, followed by Wave 1-2 optimizations bringing idle to 44,500x-90,000x realtime and 4-board scanout to 1,159 fps."
+summary: "Tagged version 0.11 (0.11.0): implemented full-fidelity 1-board and 4-board Symbolics FrameThrower (Photon Rev 2) 56-bit ASQ low-level emulation and the optional Texas Instruments TMS34082 FPU on Core ABI v6 — verified against 86/86 strict zero-error Rev-2 PHOTON-DIAGNOSTICS, 9/9 PHOTON-FPU diagnostics, 39/39 HLE-vs-LLE lockstep opcodes, live Genera 8.3 Color LLE boots, and 23/23 unit suites across Linux, Clang, and Windows/Wine, followed by Wave 1-2 optimizations bringing idle to 44,500x-90,000x realtime and 4-board scanout to 1,159 fps."
 ---
 
-Following the [`v0.10` JIT release](/news/2026-12-09-x86-64-jit-and-cpu-acceleration/), Symbolics FrameThrower emulation has been expanded from the 41-opcode `*MAIN-QUEUE*` HLE fast path to a full-fidelity **56-bit Address Sequencer (ASQ) Low-Level Emulation (LLE)** engine plus the optional **Texas Instruments `TMS34082`** 64-bit Floating-Point Graphics Processor.
+**Version `0.11` (`v0.11`, package version `0.11.0`) is tagged and ready.** Following the [`v0.10` JIT release](/news/2026-12-09-x86-64-jit-and-cpu-acceleration/), Symbolics FrameThrower emulation has been expanded from the 41-opcode `*MAIN-QUEUE*` HLE fast path to a full-fidelity **56-bit Address Sequencer (ASQ) Low-Level Emulation (LLE)** engine plus the optional **Texas Instruments `TMS34082`** 64-bit Floating-Point Graphics Processor.
 
 ### Primary Hardware Spec Reconciliation & `ivasm` Disassemblers
 

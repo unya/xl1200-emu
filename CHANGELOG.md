@@ -2,9 +2,9 @@
 
 All notable changes to the Symbolics XL1200 / Ivory hardware emulator are documented in this file.
 
-## [Unreleased]
+## [v0.11] — 2026-12-13
 
-### Full-Fidelity Symbolics FrameThrower 56-Bit ASQ LLE, TI `TMS34082` FPU & ABI v6 (2026-12-13)
+### Full-Fidelity Symbolics FrameThrower 56-Bit ASQ LLE, TI `TMS34082` FPU & ABI v6
 - **Primary Hardware Spec Reconciliation & Disassemblers (`tools/ivasm/`, `docs/`)**:
   - Reconciled all FrameThrower architecture, hardware reference, design, and datasheet docs against primary Photon/Iguana hardware design specifications (`MICROCODE-BANK-1<23:0>`, `uCBUS<20:19>` `FPCN`, `#o137`, per-scanline `EXT1` sync engine, P3 interboard bus, and confirmation that the optional FPU is a **Texas Instruments `TMS34082`**, not a Weitek `XL-3132`, with an errata note on the `2026-12-06` news post).
   - Updated `tools/ivasm/src/arch/framethrower/xl8000.lisp` + `test-framethrower.lisp` (`28/28` SBCL, `34/34` CLI, `304/304` C↔CL golden) and added `tools/ivasm/src/arch/framethrower/tms34082.lisp` (100% decode of `7,977` code + `612` data words across `CHECK-FOR-FPU` and all 20 `PHOTON-FPU:*` records `[76..95]`).
@@ -16,6 +16,7 @@ All notable changes to the Symbolics XL1200 / Ivory hardware emulator are docume
 - **Wave 1–2 LLE & FPU Performance Optimizations**:
   - Landed O(1) sync-edge & `PHOTON-MAIN` (`*EXECUTE-WAIT*` / `bsrstk` / idle-FPU) `FT_RUN_IDLE_PARK` fast-forward, dynamic 4-board P3 burst sizing, dirty-word selective uop decode, branchless 64-bit SWAR 8×8 DP VRAM transpose + full-overwrite read skip, `sync_countdown` / `read_pipe_count` fast-gates, branchless inline `fpu_finalize_status()`, `x_zoom == 1` specialized 4B/1B BIT scanout, and lazy-gated `DEBUG-MEMORY` trace recording.
   - Speedups vs initial LLE (Ryzen 9 7940HS, GCC `-O2`): `1B`/`4B` idle `PHOTON-MAIN` **`90,090×` / `44,520×`** realtime (`st=2`), `1B IFEP Sync` **`12.1×`** (`42.1×` rt), `4B Scanout 1280×1024` **`7.95×`** (`0.86 ms/fr`, `1,159 fps`), `1B`/`4B` Active Draw LLE **`2.67×` / `2.40×`**, `4B Draw+IB-Move LLE` **`1.89×`**, and `TMS34082 Fpu-Routine` **`2.02×`**.
+- **Nix Packaging & Release `v0.11` (`0.11.0`)**: Bumped all five Nix packages (`default`, `boot-prom`, `windows`, `linux-bundle`, `site`) to `0.11.0` (`nixpkgs/nixos-26.11`), verified `23/23` unit tests + `6/6` Puppet E2E + `5/5` `e2e_suite.scm` on Linux, `23/23` Clang 21 `-Werror` tests, `23/23` Windows MinGW-w64 + Wine tests, clean `prom/` + `tools/ivasm/` rebuilds, and Hugo static site generation.
 
 ## [v0.10] — 2026-12-09
 
