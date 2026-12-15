@@ -1,7 +1,15 @@
 {{- $toc := .TableOfContents -}}
 {{- if in $toc "<li" }}
 <aside class="docs-toc" aria-label="On This Page">
-  <div class="sidebar-section-title">On This Page</div>
-  {{ $toc }}
+  <div class="sidebar-section-title docs-toc-desktop-title">On This Page</div>
+  <div class="docs-panel-toggle-row">
+    <button type="button" class="docs-panel-toggle" data-panel-toggle="toc-body" aria-expanded="false" aria-controls="toc-body" data-hint="Show or hide page table of contents">
+      <span>On This Page</span>
+      <span class="docs-panel-caret" aria-hidden="true">[+]</span>
+    </button>
+  </div>
+  <div id="toc-body" class="docs-panel-body">
+    {{ $toc }}
+  </div>
 </aside>
 {{- end }}

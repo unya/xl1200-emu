@@ -13,6 +13,7 @@
   var STORAGE_KEY = "ivory-xl1200-polarity";
   var html = document.documentElement;
   var toggleBtn = document.getElementById("polarity-toggle");
+  var polarityLabel = document.getElementById("polarity-label");
   var polarityTag = document.getElementById("wholine-polarity");
   var mouseDoc = document.getElementById("wholine-mouse");
   var defaultMouseDoc = mouseDoc ? mouseDoc.textContent : "";
@@ -35,13 +36,13 @@
 
   function applyTheme(theme) {
     html.setAttribute("data-theme", theme);
-    if (theme === "wob") {
-      if (toggleBtn) toggleBtn.textContent = "Polarity: WOB";
-      if (polarityTag) polarityTag.textContent = "WOB";
-    } else {
-      if (toggleBtn) toggleBtn.textContent = "Polarity: BOW";
-      if (polarityTag) polarityTag.textContent = "BOW";
+    var label = theme === "wob" ? "WOB" : "BOW";
+    if (polarityLabel) {
+      polarityLabel.textContent = label;
+    } else if (toggleBtn) {
+      toggleBtn.textContent = "Polarity: " + label;
     }
+    if (polarityTag) polarityTag.textContent = label;
   }
 
   applyTheme(resolveEffectiveTheme());
@@ -65,6 +66,64 @@
       applyTheme(next);
       try { localStorage.setItem(STORAGE_KEY, next); } catch (_) {}
     });
+  }
+
+  /* Mobile Top Navigation Drawer */
+  var topbar = document.querySelector(".genera-topbar");
+  var navToggle = document.getElementById("nav-toggle");
+  var primaryNav = document.getElementById("primary-nav");
+
+  function setNavOpen(open) {
+    if (!topbar || !navToggle) return;
+    topbar.classList.toggle("nav-open", open);
+    navToggle.setAttribute("aria-expanded", open ? "true" : "false");
+    navToggle.textContent = open ? "Close" : "Menu";
+  }
+
+  if (topbar && navToggle && primaryNav) {
+    navToggle.addEventListener("click", function () {
+      setNavOpen(!topbar.classList.contains("nav-open"));
+    });
+    primaryNav.addEventListener("click", function (ev) {
+      if (ev.target && ev.target.closest && ev.target.closest("a")) {
+        setNavOpen(false);
+      }
+    });
+    document.addEventListener("click", function (ev) {
+      if (topbar.classList.contains("nav-open") && !topbar.contains(ev.target)) {
+        setNavOpen(false);
+      }
+    });
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && topbar.classList.contains("nav-open")) {
+        setNavOpen(false);
+      }
+    });
+  }
+
+  /* Mobile Collapsible Docs Sidebar & On-This-Page TOC Panels */
+  var panelToggles = document.querySelectorAll("[data-panel-toggle]");
+  for (var pt = 0; pt < panelToggles.length; pt++) {
+    (function (btn) {
+      var panel = btn.closest(".docs-sidebar, .docs-toc");
+      if (!panel) return;
+      var caret = btn.querySelector(".docs-panel-caret");
+      var setPanelOpen = function (open) {
+        panel.classList.toggle("panel-open", open);
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+        if (caret) caret.textContent = open ? "[-]" : "[+]";
+      };
+      btn.addEventListener("click", function () {
+        setPanelOpen(!panel.classList.contains("panel-open"));
+      });
+      if (panel.classList.contains("docs-toc")) {
+        panel.addEventListener("click", function (ev) {
+          if (ev.target && ev.target.closest && ev.target.closest("#TableOfContents a")) {
+            setPanelOpen(false);
+          }
+        });
+      }
+    })(panelToggles[pt]);
   }
 
   /* Live Genera Mouse Documentation Line */
@@ -156,6 +215,7 @@
 
   function closeLightbox() {
     if (lb) lb.classList.remove("open");
+    document.body.classList.remove("lightbox-open");
   }
 
   if (lb && lbImg) {
@@ -166,6 +226,7 @@
       lbImg.alt = img.alt || "";
       if (lbCap) lbCap.textContent = img.alt || img.src;
       lb.classList.add("open");
+      document.body.classList.add("lightbox-open");
     });
     lb.addEventListener("click", function (ev) {
       if (ev.target === lb) closeLightbox();

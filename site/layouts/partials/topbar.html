@@ -27,9 +27,9 @@
   <div class="genera-topbar-inner">
     <a class="genera-brand" href="{{ $homeUrl }}" data-hint="Ivory XL1200 Home">
       <span class="genera-brand-badge">{{ site.Params.brandBadge }}</span>
-      <span>{{ site.Params.brandTitle }}</span>
+      <span class="genera-brand-title">{{ site.Params.brandTitle }}</span>
     </a>
-    <nav class="genera-nav" aria-label="Primary">
+    <nav id="primary-nav" class="genera-nav" aria-label="Primary">
       <a href="{{ $homeUrl }}"{{ if eq $navActive "home" }} class="active"{{ end }}>Overview</a>
       {{- with $newsPage }}<a href="{{ .RelPermalink }}"{{ if eq $navActive "news" }} class="active"{{ end }}>News</a>{{ end }}
       <a href="{{ $homeUrl }}#quickstart">Quickstart</a>
@@ -39,7 +39,10 @@
       {{- with $histPage }}<a href="{{ .RelPermalink }}"{{ if eq $navActive "history" }} class="active"{{ end }}>History</a>{{ end }}
       {{- with $roadPage }}<a href="{{ .RelPermalink }}"{{ if eq $navActive "roadmap" }} class="active"{{ end }}>Roadmap</a>{{ end }}
       {{- with site.Params.repoUrl }}<a href="{{ . }}" target="_blank" rel="noopener">GitHub</a>{{ end }}
-      <button id="polarity-toggle" class="genera-btn" type="button" data-hint="Toggle Black-on-White / White-on-Black display polarity (defaults to system preference)">Polarity: BOW</button>
     </nav>
+    <div class="genera-topbar-actions">
+      <button id="polarity-toggle" class="genera-btn" type="button" data-hint="Toggle Black-on-White / White-on-Black display polarity (defaults to system preference)"><span class="polarity-prefix">Polarity: </span><span id="polarity-label">BOW</span></button>
+      <button id="nav-toggle" class="genera-btn genera-nav-toggle" type="button" aria-expanded="false" aria-controls="primary-nav" data-hint="Toggle primary navigation menu">Menu</button>
+    </div>
   </div>
 </header>

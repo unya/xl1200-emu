@@ -7,6 +7,13 @@
 
 <aside class="docs-sidebar" aria-label="Documentation Navigation">
   {{- partial "ai_stamp.html" (dict "class" "ai-stamp-sidebar") }}
+  <div class="docs-panel-toggle-row">
+    <button type="button" class="docs-panel-toggle" data-panel-toggle="sidebar-body" aria-expanded="false" aria-controls="sidebar-body" data-hint="Show or hide documentation directory and filter">
+      <span>Docs Navigation &amp; Filter</span>
+      <span class="docs-panel-caret" aria-hidden="true">[+]</span>
+    </button>
+  </div>
+  <div id="sidebar-body" class="docs-panel-body">
   <input id="doc-filter" class="sidebar-filter" type="search" placeholder="Filter docs or status..." aria-label="Filter documentation">
 
   <div class="sidebar-section">
@@ -48,4 +55,5 @@
   </div>
     {{- end }}
   {{- end }}
+  </div>
 </aside>

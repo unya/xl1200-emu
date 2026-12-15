@@ -14,7 +14,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ $pageTitle }} — {{ site.Title }}</title>
   <link rel="icon" type="image/svg+xml" href="{{ "assets/favicon.svg" | relURL }}">
-  <script>(function(){try{var s=localStorage.getItem('ivory-xl1200-polarity');var t=(s==='wob'||s==='bow')?s:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'wob':'bow');document.documentElement.setAttribute('data-theme',t);}catch(_){}})();</script>
+  <script>(function(){document.documentElement.classList.add('has-js');try{var s=localStorage.getItem('ivory-xl1200-polarity');var t=(s==='wob'||s==='bow')?s:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'wob':'bow');document.documentElement.setAttribute('data-theme',t);}catch(_){}})();</script>
   <link rel="stylesheet" href="{{ "assets/genera.css" | relURL }}">
   {{- if $hasMath }}
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
