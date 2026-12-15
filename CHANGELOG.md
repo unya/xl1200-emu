@@ -2,6 +2,18 @@
 
 All notable changes to the Symbolics XL1200 / Ivory hardware emulator are documented in this file.
 
+## [v0.12.2] — 2026-12-15
+
+### Bugfix: FrameThrower LLE `EXT1` Preemption Cursor Trail & S-Graphics Dual-Head Docs
+- **FrameThrower LLE RAS-WR Write-Mask Latch Isolation (`emu/src/ft_asq_lle.c`, `emu/src/ft_asq_jit_x64.c`, `emu/tests/test_framethrower_asq.c`)**:
+  - Gated `asq->last_ad_bus_val` latching to `ras-wr` cycles (`!uALT-AD && uMEM/DP == 4`) across all three C interpreter loops (`ft_asq_lle.c`) and the x86-64 JIT (`emit_ipu_op()` in `ft_asq_jit_x64.c`), matching Photon hardware (`dp` §7.1, `asq_mem_dp` §9.3 & §9.5 #3) where `FILL-MASK` / `FILL-INVERSE` write-masks are latched at the falling edge of RAS.
+  - Fixes a 1-pixel horizontal blue/cyan cursor trail left behind on FrameThrower LLE when moving the mouse: Genera's cursor draw/erase loop (`opcode 0x0F`, `0x2042→0x2043` and `0x204A→0x204B`) runs `st [ras-wr]` → `[cas-wr]` without `uNO-PREEMPT`, so an `EXT1` Sync ISR landing in that 1-cycle window on a sync-program state-transition scanline (`st [loc-wr]` to `FT_DEV_VIDEO_CONFIG` `0x40380`, `0x084073B0` / `0x084053B0`) previously clobbered `asq->last_ad_bus_val` and XORed `VIDEO-CONFIG` onto VRAM.
+  - Added 3-way differential regression test `test_asq_fill_mask_ras_wr_ext1_preempt()` (`AVX-512VL` JIT, Baseline JIT, and C interpreter) asserting exact `EXT1` preemption between `st [ras-wr]` and `[cas-wr]` with zero VRAM corruption.
+- **S-Geometry / S-Graphics Dual-Head Documentation (`docs/TROUBLESHOOTING.md`, `docs/emulator/peripherals-and-backends.md`)**:
+  - Documented that S-Geometry / S-Graphics (`animation-mac-6-2*.ilod`) hardcodes `3D::TEMP-SHEET` and `3D::OVERLAY-SHEET` as `ART-1B` for a 1-bit monochrome primary console and expects a separate color screen for `Shade`/`Render`, so S-Graphics should be run in dual-head mode (monochrome primary + `--color framethrower --framethrower-boards 4 --framethrower-mode lle --framethrower-fpu`).
+- **Verification & Release `v0.12.2` (`0.12.2`)**:
+  - Bumped all five Nix packages (`default`, `boot-prom`, `windows`, `linux-bundle`, `site`) to `0.12.2`; verified `23/23` Linux unit suites + `6/6` Puppet E2E, `23/23` Windows MinGW-w64 + Wine tests, clean `prom/` + `tools/ivasm/` builds, and Hugo site generation.
+
 ## [v0.12.1] — 2026-12-15
 
 ### Bugfixes: FrameThrower Mode-0 DP Aperture & Live Hot-Reload of ASQ/FPU JIT Stubs
