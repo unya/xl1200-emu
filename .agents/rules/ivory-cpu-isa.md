@@ -43,8 +43,8 @@ description: "Use when modifying, debugging, or testing the Ivory Rev 4/4A CPU, 
   - All FPA reads return `DTP_FIXNUM` iff `SR11<7>` (`FPEX_TAKEN`) is set, `DTP_NULL` if busy, and `DTP_SINGLE_FLOAT` otherwise (compares return `0`/`1`). When `fp_coprocessor_present != 0`, fixnum `MULTIPLY` (`0o202` → FPA `0o374`) and single-float `+ - * /`, `UNARY-MINUS`, comparisons, and `ZEROP`/`MINUSP`/`PLUSP` route through the FPA.
   - Quiet NaN inputs on arithmetic and float-to-float conversions (`0440U`/`0450U`) raise `FPA_FLAG_NAN` only (not `FPA_FLAG_INV`, which is reserved for true invalid ops and ordered `<`/`>` compares); `SR2.UNF` follows Weitek after-rounding tininess (`WTL3167` p. 43).
 
-## 4. `libivory_core.so` Hot-Reload ABI v5 & ELF Hygiene
-- **Frozen state struct sizes**: Maintain `sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, and `sizeof(MerlinBoard) == 278528U` across live reloads (`IVORY_CORE_ABI_VERSION == 5U`, `MerlinBoard::_reserved[1047]`). Never append fields that grow these structs; store new internal device state in bus-isolated unused register slots (e.g. `WD_REG_INT_ACTIVE_TARGET = 0x1DU` in `WD33C93A` state).
+## 4. `libivory_core.so` Hot-Reload ABI v6 & ELF Hygiene
+- **Frozen state struct sizes**: Maintain `sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, and `sizeof(MerlinBoard) == 278528U` across live reloads (`IVORY_CORE_ABI_VERSION == 6U`, `MerlinBoard::_reserved[1047]`). Never append fields that grow these structs; store new internal device state in bus-isolated unused register slots (e.g. `WD_REG_INT_ACTIVE_TARGET = 0x1DU` in `WD33C93A` state).
 - **Dynamic export & linkage boundaries**:
   - Shared CPU/stack/memory helpers live in `emu/src/{cpu.c,mem.c,isa_*.c}` inside `libivory_core.so`/`.dll`.
   - `libivory_core.so` exports **only** `ivory_core_get_api`, has non-executable `GNU_STACK RW`, and has zero SDL/libslirp dependencies.

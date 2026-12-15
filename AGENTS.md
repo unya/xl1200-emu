@@ -17,6 +17,7 @@ Keep always-on files small and place new rules, invariants, or `/learn` updates 
 | Clean-room legal boundaries, live user emulator safety | `emu/AGENTS.md` | Always-on (`emu/`) |
 | Ivory CPU/ISA, 40-bit words, traps, FPA, `libivory_core` ABI/ELF | `.agents/rules/ivory-cpu-isa.md` | Conditional (`model_decision`) |
 | Merlin-II physical map, Zone 31/PHT, Boot PROM, cold reset, SCSI DMA | `.agents/rules/xl1200-merlin-hw.md` | Conditional (`model_decision`) |
+| FrameThrower LLE/FPU/JIT, Mode-0 DP, RAS-WR latch, VME hot-reload, S-Graphics | `.agents/rules/xl1200-framethrower.md` | Conditional (`model_decision`) |
 | SDL3 console, `microui` UI, host shell, GUI power state, MinGW/Wine | `.agents/rules/xl1200-ui-shell.md` | Conditional (`model_decision`) |
 | Hugo static site (`site/`), public docs (`deslopify`), datasheets archive, Nix packaging | `.agents/rules/docs-site-packaging.md` | Conditional (`model_decision`) |
 | Live IPC (`xl1200-ctl.sh`), Genera/FEPFS/LMFS debugging, hot-reload runbooks | `.agents/skills/xl1200-live-debug/SKILL.md` | Skill (on-demand) |

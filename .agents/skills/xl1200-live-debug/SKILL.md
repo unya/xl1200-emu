@@ -39,6 +39,14 @@ $CTL disasm --lisp 0xF8007162 16      # canonical S-expression output compatible
 $CTL bt-sym 16                        # stack-cache-aware symbolic Genera backtrace
 $CTL inspect 0xF8007162               # decode CDR/DTP/pointer + symbol/string/function summary
 $CTL hw                               # Merlin-II LEDs, IRQs, PIT, Ethernet, Console, SCSI
+$CTL vme-list                         # registered Merlin-II VMEbus slots, heads, and IRQ masks
+$CTL ft status                        # FrameThrower mode/hashes/fp/bit_fp/mc/vc/hazards/FPU status
+$CTL ft regs [slot|all]               # full 8136 PSU, 8137 IPU, ASQ ASIC, and DP registers
+$CTL ft disasm [slot] [addr] [N]      # disassemble 56-bit FrameThrower ASQ microcode
+$CTL ft spad [slot] [addr] [N]        # inspect FrameThrower 32 KW scratchpad (*MAIN-QUEUE* / BIT)
+$CTL ft hazards                       # list FrameThrower hardware hazard ring entries
+$CTL color-dump [head] /tmp/color.ppm # dump VME color display framebuffer head (0..3) to P6 PPM
+$CTL pv-mouse <sid> <x> <y> [btn]     # inject absolute mouse coordinates/clicks via IVPV
 $CTL scsi list                        # attached SCSI disks/CD-ROMs/tapes
 $CTL sample-sym 200 100 /tmp/g.folded # on-demand symbolic profiler -> top-20 + speedscope .folded
 $CTL bug-report /tmp/live-bug.zip     # single-archive bug dump (symbolic report.txt + screen + snap)
