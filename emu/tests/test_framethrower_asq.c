@@ -3758,6 +3758,188 @@ static void test_asq_jit_avx512_3way_differential(void) {
     printf("  [PASS] test_asq_jit_avx512_3way_differential (256 alu8, all CAS modes, 64 funnel shifts, 4B P3+SoftMatte, 0 RWX)\n");
 }
 
+static void test_asq_fill_mask_ras_wr_ext1_preempt(void) {
+    /* Regression test for Genera 1-pixel blue cursor trail on FrameThrower LLE:
+     * Genera's mouse cursor draw/erase loop (opcode 0x0F @ 0x2042..0x2043 / 0x204A..0x204B)
+     * issues `st ; ddep/dext ... [ras-wr]` followed by `mov/sob [cas-wr]` in FILL-MASK
+     * mode (mode 14 = 0xE) WITHOUT uNO-PREEMPT. When an EXT1 Sync ISR preempts in that
+     * exact 1-cycle window and runs `st ; ... [loc-wr]` (e.g. sync program toggling
+     * FT_DEV_VIDEO_CONFIG 0x40380 = 0x084073B0 / 0x084053B0), the local-device store
+     * MUST NOT clobber the latched RAS-WR fill write-mask (`asq->last_ad_bus_val`). */
+    const uint32_t k_words        = 32U;
+    const uint32_t k_cursor_mask  = UINT32_C(0x000000FF); /* pixels 0..7 lit */
+    const uint32_t k_vc_poison    = UINT32_C(0x084073B0); /* exact live VIDEO-CONFIG leak */
+    const uint32_t k_done_magic   = UINT32_C(0x12345678);
+
+    AsqRig rig_avx, rig_base, rig_c;
+    rig_open(&rig_avx,  VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+             FT_MODE_LLE, false, false, false);
+    rig_open(&rig_base, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+             FT_MODE_LLE, false, false, false);
+    rig_open(&rig_c,    VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+             FT_MODE_LLE, false, false, false);
+
+    ft_asq_test_set_exec_flags(rig_avx.board,  false, false);
+    ft_asq_test_set_exec_flags(rig_base.board, false, false);
+    ft_asq_test_set_jit_avx512(rig_base.board, false);
+    ft_asq_test_set_exec_flags(rig_c.board,    true,  true);
+
+    AsqRig *rigs[3] = { &rig_avx, &rig_base, &rig_c };
+    uint32_t cas_wr_pc = 0U;
+
+    for (uint32_t r = 0U; r < 3U; r++) {
+        AsqRig *rig = rigs[r];
+
+        /* Configure MODE-0 (DP regs) and MODE-1 (PIXEL VRAM access) */
+        vme_wr32(rig, ft_local(rig->base, 0U, FT_DEV_DISP_MEM_MODE_0),
+                 FT_DMM_MODE_ENABLE_BIT | FT_DMM_FILL_DP_ACCESS_BIT);
+        vme_wr32(rig, ft_local(rig->base, 0U, FT_DEV_DISP_MEM_MODE_0 + 1U),
+                 FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+        vme_wr32(rig, ft_mode(rig->base, 0U, 0U), UINT32_C(0xFFFFFFFF)); /* PLANE-MASK-0 (VME) */
+        vme_wr32(rig, ft_mode(rig->base, 0U, 1U), UINT32_C(0x00000055)); /* DP-ALU-0: SETA (VME) */
+
+        /* Configure DP Process 2: Plane Mask = 0xAF, ALU = 0x66 (XOR, Fill A), Fill A = 0xFF */
+        vme_wr32(rig, ft_mode(rig->base, 0U, 8U + 0U), UINT32_C(0x000000AF));
+        vme_wr32(rig, ft_mode(rig->base, 0U, 8U + 1U), UINT32_C(0x00000066));
+        vme_wr32(rig, ft_mode(rig->base, 0U, 8U + 2U), UINT32_C(0xFFFFFFFF));
+
+        /* Clear target VRAM words 0..31 and scratchpad result slots */
+        for (uint32_t w = 0U; w < k_words; w++) {
+            for (uint32_t p = 0U; p < 32U; p++) {
+                vme_wr32(rig, ft_mode(rig->base, 1U, w * 32U + p), 0U);
+            }
+        }
+        vme_wr32(rig, ft_local(rig->base, 0U, 0x0010U), 0U); /* done flag */
+        vme_wr32(rig, ft_local(rig->base, 0U, 0x0011U), 0U); /* exact cas_wr_pc hit count */
+
+        uint32_t pc = 0U;
+        /* Set .ibr = 0x80000100 */
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(0U, 0x0100U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_MHWHI(0U, 0x8000U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_MOV_TO_IBR(0U), 0U);
+
+        /* Set sync-timing (reg 2): SYNC_OFF=24<<16 | SYNC_ON=46 (23 cycles/IRQ, prime > ISR len!) */
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(1U, 46U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_MHWHI(1U, 24U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_MOV_TO_EXT(1U, 2U), 0U);
+        /* Set sync-control (reg 0): INTR_ON = 12, RESET-SYNC = 0 */
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(1U, 12U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_MOV_TO_EXT(1U, 0U), 0U);
+
+        /* r1 = 0xE0000000 (FT_ADDR_MODE_FILL_MASK, word 0), r2 = k_cursor_mask, r3 = k_words */
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(1U, 0x0000U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_MHWHI(1U, 0xE000U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(2U, (uint16_t)(k_cursor_mask & 0xFFFFU))), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(3U, (uint16_t)k_words)), 0U);
+
+        /* Enable EXT1 (SSR<26>=MEN, SSR<25>=EXT1EN) */
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(0U, 0U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_MHWHI(0U, 0x0600U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_MOV_TO_SSR(0U), 0U);
+
+        /* 5-cycle FILL-MASK loop: adr -> st [ras-wr] -> [cas-wr] -> addi r1 -> endloop.f */
+        ft_put_ucode(rig, 0U, pc++, XL_LOOP(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(1U, 0U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_ST(IPU_MOV(2U, 2U)), UINT32_C(0x04)); /* ras-wr */
+        cas_wr_pc = pc;
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), UINT32_C(0x30));     /* cas-wr */
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADDI(1U, 1U, 1)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_ENDLOOP_F(IPU_ADDI(3U, 3U, -1)), 0U); /* loop while --r3 != 0 */
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+        /* Disable EXT1, write done flag to Spad[0x0010], park */
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(0U, 0U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_MOV_TO_SSR(0U), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(4U, 0x0010U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_ADR(4U, 0U)), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(IPU_LDHI(5U, (uint16_t)(k_done_magic & 0xFFFFU))), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_ST(IPU_MHWHI(5U, (uint16_t)(k_done_magic >> 16))), B1_LOC_WR);
+        ft_put_ucode(rig, 0U, pc++, XL_BR(0U), 0U);
+        ft_put_ucode(rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+        /* Vector trampoline @0x100..0x11F: br 0x140 + ovneut ; swbank r24 (like real 0x7F84..0x7F85) */
+        for (uint32_t v = 0U; v < 8U; v++) {
+            uint32_t va = 0x100U + v * 4U;
+            ft_put_ucode(rig, 0U, va + 0U, XL_BR(0x140U - va), 0U);
+            ft_put_ucode(rig, 0U, va + 1U, UINT32_C(0x0BF8E7E0), 0U); /* ovneut ; swbank r24 */
+        }
+
+        /* Level-1 EXT1 ISR @0x140 (mirrors real 0x6F88..0x6FA4 + sync program VIDEO-CONFIG write):
+         *   1. Save .adr into r25 (`mov r25, .adr`), ack EXT1 + precharge
+         *   2. Check if interrupted .iea == cas_wr_pc; if so increment Spad[0x0011] via r20
+         *   3. Execute `st ; mov r29, r29 [loc-wr]` writing 0x084073B0 to FT_DEV_VIDEO_CONFIG (0x40380)
+         *   4. Restore .adr/.psr (`ldpsrad r25, r24`), `rfi0`, `rfi1 ; ad.adr` */
+        uint32_t ipc = 0x140U;
+        ft_put_ucode(rig, 0U, ipc++, UINT32_C(0x06F98FE0), 0U); /* mov r25, .adr */
+        ft_put_ucode(rig, 0U, ipc++, XL_CONT(XL_OP_NOP), B1_SYNC_ACK | UINT32_C(0x05)); /* precharge + sync-ack */
+        /* Read .iea into r21 (`mov r21, .iea`: op3=3, ra=21, ext2=11) */
+        ft_put_ucode(rig, 0U, ipc++,
+                     (UINT32_C(3) << 21) | (UINT32_C(21) << 16) | (UINT32_C(11) << 11), 0U);
+        ft_put_ucode(rig, 0U, ipc++, XL_CONT(IPU_LDHI(22U, (uint16_t)cas_wr_pc)), 0U);
+        uint32_t skip_cnt_pc = ipc++;
+        ft_put_ucode(rig, 0U, skip_cnt_pc,
+                     XL_BT(6U, IPU_SUBC0(22U, 21U, 22U)), 0U); /* if iea != cas_wr_pc -> skip */
+        ft_put_ucode(rig, 0U, ipc++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(rig, 0U, ipc++, XL_CONT(IPU_ADDI(20U, 20U, 1)), 0U);
+        ft_put_ucode(rig, 0U, ipc++, XL_CONT(IPU_LDHI(28U, 0x0011U)), 0U);
+        ft_put_ucode(rig, 0U, ipc++, XL_CONT(IPU_ADR(28U, 0U)), 0U);
+        ft_put_ucode(rig, 0U, ipc++, XL_ST(IPU_MOV(20U, 20U)), B1_LOC_WR);
+        /* Write k_vc_poison (0x084073B0) to FT_DEV_VIDEO_CONFIG (0x00040380) via st [loc-wr] */
+        ft_put_ucode(rig, 0U, ipc++, XL_CONT(IPU_LDHI(28U, 0x0380U)), 0U);
+        ft_put_ucode(rig, 0U, ipc++, XL_CONT(IPU_MHWHI(28U, 0x0004U)), 0U);
+        ft_put_ucode(rig, 0U, ipc++, XL_CONT(IPU_ADR(28U, 0U)), 0U);
+        ft_put_ucode(rig, 0U, ipc++, XL_CONT(IPU_LDHI(29U, (uint16_t)(k_vc_poison & 0xFFFFU))), 0U);
+        ft_put_ucode(rig, 0U, ipc++, XL_CONT(IPU_MHWHI(29U, (uint16_t)(k_vc_poison >> 16))), 0U);
+        ft_put_ucode(rig, 0U, ipc++, XL_ST(IPU_MOV(29U, 29U)), B1_LOC_WR);
+        /* Restore .adr/.psr and return from interrupt (restoring ad_reg via ad.adr) */
+        ft_put_ucode(rig, 0U, ipc++, UINT32_C(0x06F99FF8), 0U); /* ldpsrad r25, r24 */
+        ft_put_ucode(rig, 0U, ipc++, XL_RFI0, 0U);
+        ft_put_ucode(rig, 0U, ipc++, XL_RFI1, 0U);              /* rfi1 ; ad.adr */
+
+        ft_start_asq_board(rig, 0U, false);
+    }
+
+    for (uint32_t step = 0U; step < 30U; step++) {
+        vme_framethrower_step_cycles(rig_avx.board,  64U);
+        vme_framethrower_step_cycles(rig_base.board, 64U);
+        for (uint32_t c = 0U; c < 64U; c++) {
+            vme_framethrower_step_cycles(rig_c.board, 1U);
+        }
+    }
+
+    for (uint32_t r = 0U; r < 3U; r++) {
+        AsqRig *rig = rigs[r];
+        assert(vme_rd32(rig, ft_local(rig->base, 0U, 0x0010U)) == k_done_magic);
+        uint32_t exact_hits = vme_rd32(rig, ft_local(rig->base, 0U, 0x0011U));
+        assert(exact_hits >= 1U); /* Proves EXT1 actually preempted right between ras-wr & cas-wr! */
+
+        uint32_t vc = vme_rd32(rig, ft_local(rig->base, 0U, FT_DEV_VIDEO_CONFIG));
+        assert((vc & UINT32_C(0x00FFFFFF)) == (k_vc_poison & UINT32_C(0x00FFFFFF)));
+
+        for (uint32_t w = 0U; w < k_words; w++) {
+            for (uint32_t p = 0U; p < 32U; p++) {
+                uint32_t got = vme_rd32(rig, ft_mode(rig->base, 1U, w * 32U + p)) & 0xFFU;
+                uint32_t exp = (p < 8U) ? 0xAFU : 0x00U;
+                if (got != exp) {
+                    fprintf(stderr,
+                            "FAIL fill_mask_ras_wr_ext1_preempt (engine=%u word=%u pix=%u): "
+                            "got=0x%02X exp=0x%02X (exact_hits=%u)\n",
+                            r, w, p, got, exp, exact_hits);
+                    abort();
+                }
+            }
+        }
+    }
+
+    assert_board_regs_and_mem_bit_exact(&rig_avx,  &rig_c, 0U, 32U, k_words * 32U, "FillMask-EXT1-AVX512-vs-C");
+    assert_board_regs_and_mem_bit_exact(&rig_base, &rig_c, 0U, 32U, k_words * 32U, "FillMask-EXT1-BaseJIT-vs-C");
+
+    rig_close(&rig_avx);
+    rig_close(&rig_base);
+    rig_close(&rig_c);
+    printf("  [PASS] test_asq_fill_mask_ras_wr_ext1_preempt (EXT1 loc-wr between st[ras-wr] & cas-wr, 3-way bit-exact)\n");
+}
+
 /* ========================================================================== *
  * MAIN                                                                       *
  * ========================================================================== */
@@ -3779,6 +3961,7 @@ int main(void) {
     test_planar_vram_host_vme_scanout_and_ckpt();
     test_asq_jit_and_4b_lockstep_differential();
     test_asq_jit_avx512_3way_differential();
+    test_asq_fill_mask_ras_wr_ext1_preempt();
 
     /* Section B: Authentic Genera corpus runners (clean SKIP when assets absent) */
     test_corpus_ifep_sync_runner();

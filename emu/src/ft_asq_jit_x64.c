@@ -2566,7 +2566,8 @@ static bool uop_is_compilable(const FtMicroOp *uop) {
  * NEVER clobbers flags before jb_setcc_r8! */
 static void emit_ipu_op(IvoryJitBuf *b, uint32_t op24,
                         bool need_res, bool need_ad, bool need_cond,
-                        bool is_st, bool is_cop_poll_psu, bool is_step1) {
+                        bool is_st, bool latch_ras_dbus,
+                        bool is_cop_poll_psu, bool is_step1) {
     uint32_t top3 = (op24 >> 21) & 7U;
     uint32_t ra   = (op24 >> 16) & 31U;
     uint32_t f2   = (op24 >> 11) & 31U;
@@ -3446,7 +3447,9 @@ static void emit_ipu_op(IvoryJitBuf *b, uint32_t op24,
     if (is_st) {
         jit_mov_rm32(b, JREG_RAX, JREG_RSP, LSLOT_IPU_RESULT);
         jit_mov_mr32(b, JREG_RSP, LSLOT_ST_DATA, JREG_RAX);
-        jit_mov_mr32(b, JREG_RBX, (int32_t)offsetof(PhotonAsq, last_ad_bus_val), JREG_RAX);
+        if (latch_ras_dbus) {
+            jit_mov_mr32(b, JREG_RBX, (int32_t)offsetof(PhotonAsq, last_ad_bus_val), JREG_RAX);
+        }
     }
     if (need_cond && !wrote_cond) {
         jit_mov_mi32(b, JREG_RSP, LSLOT_IPU_COND, 0U);
@@ -4290,8 +4293,10 @@ static void emit_insn_body(IvoryJitBuf *b, const FtAsqJit *jit, const FtMicroOp 
     }
 
     if (is_short) {
+        bool latch_ras_dbus = is_st && !u_alt_ad && (mem_dp == 4U);
         emit_ipu_op(b, uop->bank0 & UINT32_C(0x00FFFFFF),
-                    need_res, need_ad, need_cond, is_st, need_cond, is_step1);
+                    need_res, need_ad, need_cond, is_st, latch_ras_dbus,
+                    need_cond, is_step1);
     } else {
         if (need_res) {
             jit_mov_mi32(b, JREG_RSP, LSLOT_IPU_RESULT, 0U);

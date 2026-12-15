@@ -2540,6 +2540,18 @@ static inline bool ft_board_fpu_is_idle(const PhotonBoard *pb) {
     return false;
 }
 
+/* Latch D-Bus write data into asq->last_ad_bus_val ONLY on RAS-WR (`!uALT-AD &&
+ * uMEM/DP == 4`), matching Photon hardware (dp §7.1, asq_mem_dp §9.3 & §9.5 #3)
+ * where FILL-MASK / FILL-INVERSE write-mask data is driven by `st` during `ras-wr`
+ * and latched at the falling edge of RAS for the subsequent `cas-wr`.
+ * Local device writes (`uMISC = 1`, e.g. EXT1 Sync ISR updating FT_DEV_VIDEO_CONFIG
+ * or VDP registers) sit on the local device bus and MUST NOT overwrite this RAS
+ * write-mask latch if EXT1 preempts Level 0 between `st [ras-wr]` and `[cas-wr]`. */
+static inline bool ft_asq_uop_latches_ras_dbus(const FtMicroOp *uop) {
+    return ((uop->b1_flags & FT_B1F_ALT_AD_BUS_ADDR) == 0U) &&
+           (uop->b1_mem_dp == 4U);
+}
+
 static inline void ft_asq_exec_bank1(FrameThrowerCard *card, PhotonBoard *pb,
                                      const FtMicroOp *uop, uint32_t exec_addr,
                                      bool no_preempt, uint32_t pre_ad_reg,
@@ -3306,9 +3318,11 @@ static bool ft_asq_step_one_cycle(FrameThrowerCard *card, PhotonBoard *pb) {
                 ld_rd     = (uop->bank0 >> 24) & 31U;
             }
             ft_xl8137_exec(card, pb, uop->bank0 & UINT32_C(0x00FFFFFF), &ipu);
-            if (uop->psu_op == 0x09U) { /* st: drive IPU result onto D-bus & latch */
-                st_data              = ipu.result;
-                asq->last_ad_bus_val = st_data;
+            if (uop->psu_op == 0x09U) { /* st: drive IPU result onto D-bus; latch on RAS-WR */
+                st_data = ipu.result;
+                if (ft_asq_uop_latches_ras_dbus(uop)) {
+                    asq->last_ad_bus_val = st_data;
+                }
             }
             if (ipu.is_cop && asq->intr_level == 0U) {
                 uint32_t hi2_c = (uop->bank0 >> 30) & 3U;
@@ -3604,8 +3618,10 @@ static uint32_t ft_asq_step_burst_fast(FrameThrowerCard *card, PhotonBoard *pb,
                 }
                 ft_xl8137_exec(card, pb, uop->bank0 & UINT32_C(0x00FFFFFF), &ipu);
                 if (uop->psu_op == 0x09U) {
-                    st_data              = ipu.result;
-                    asq->last_ad_bus_val = st_data;
+                    st_data = ipu.result;
+                    if (ft_asq_uop_latches_ras_dbus(uop)) {
+                        asq->last_ad_bus_val = st_data;
+                    }
                 }
                 if (FT_UNLIKELY(ipu.is_cop && intr_lvl == 0U)) {
                     uint32_t hi2_c = (uop->bank0 >> 30) & 3U;
@@ -4308,8 +4324,10 @@ static uint32_t ft_asq_step_lockstep_4b_c(FrameThrowerCard *card, uint32_t max_s
                 if (FT_LIKELY(is_short)) {
                     ft_xl8137_exec(card, pb, op24, &ipu);
                     if (is_st) {
-                        st_data              = ipu.result;
-                        asq->last_ad_bus_val = st_data;
+                        st_data = ipu.result;
+                        if (ft_asq_uop_latches_ras_dbus(uop)) {
+                            asq->last_ad_bus_val = st_data;
+                        }
                     }
                     if (FT_UNLIKELY(ipu.is_cop && intr_lvl == 0U)) {
                         uint32_t hi2_c = (uop->bank0 >> 30) & 3U;
