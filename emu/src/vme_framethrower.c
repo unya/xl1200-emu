@@ -1884,6 +1884,9 @@ static bool ft_board_dev_read_word(FrameThrowerCard *card, uint32_t slot,
         *out = pb->framegrabber_ctrl;
         return true;
     case FT_DEV_INTERBOARD_CTRL:
+        if (from_asq && card->num_photons > 1U && card->p3.active_traffic < 256U) {
+            card->p3.active_traffic = 256U;
+        }
         *out = pb->interboard_ctrl;
         return true;
     case FT_DEV_RAMDAC_CTRL_0:
@@ -2156,6 +2159,9 @@ static bool ft_board_dev_write_word(FrameThrowerCard *card, uint32_t slot,
         }
         (void)ft_p3_update_handshakes(card);
         ft_p3_recompute_masks(card);
+        if (from_asq && card->num_photons > 1U && card->p3.active_traffic < 256U) {
+            card->p3.active_traffic = 256U;
+        }
         if (!from_asq) {
             for (uint32_t b = 0U; b < card->num_photons; b++) {
                 ft_asq_wake_idle(&card->boards[b]);
@@ -3322,15 +3328,189 @@ static uint32_t ft_active_bpp(const FrameThrowerCard *card) {
     return ft_board_is_folded(card, &card->boards[0], 0U) ? 32U : 8U;
 }
 
+typedef struct FtBitBlockDesc {
+    uint32_t vid_addr;
+    uint32_t vid_inc;
+    uint32_t line_len;
+    int32_t  lstart;
+    uint32_t pan_x;
+    uint32_t x_zoom;
+    uint32_t y_zoom;
+    uint32_t vdp2;
+    uint32_t vdp3;
+    uint32_t nlines;
+    bool     folded;
+    bool     is_black;
+} FtBitBlockDesc;
+
+typedef struct FtBitChain {
+    FtBitBlockDesc blocks[64];
+    uint32_t       count;
+    bool           interlaced;
+    uint32_t       even_start;
+    uint32_t       odd_start;
+    uint32_t       field_count;
+    uint32_t       frame_width;
+    uint32_t       frame_height;
+} FtBitChain;
+
+static void ft_parse_bit_chain(const FrameThrowerCard *card, uint32_t start_bp,
+                               FtBitChain *out) {
+    memset(out, 0, sizeof(*out));
+    bool quad_px_clk = (((card->boards[0].video_config >> 8) & 3U) == 3U);
+    bool ccu_1bit    = ft_is_ccu_1bit_mode(card);
+    bool mb          = ft_is_multiboard(card);
+
+    uint32_t bp = start_bp;
+    for (uint32_t blk = 0U; blk < 64U; blk++) {
+        if (bp + 10U > FT_SPAD_WORDS) {
+            break;
+        }
+        FtBitBlockDesc *d = &out->blocks[out->count];
+        d->vid_addr = ft_spad_get(card, bp + 0U);
+        d->vid_inc  = ft_spad_get(card, bp + 1U);
+        d->line_len = ft_spad_get(card, bp + 2U);
+        d->lstart   = (int32_t)ft_spad_get(card, bp + 3U);
+        d->pan_x    = ft_spad_get(card, bp + 4U) & 0x1FU;
+        d->x_zoom   = (ft_spad_get(card, bp + 5U) & 0xFFU) + 1U;
+        uint32_t yz = ft_spad_get(card, bp + 6U);
+        if (quad_px_clk && yz >= 2U) {
+            yz >>= 1;
+        }
+        d->y_zoom   = (yz == 0U) ? 1U : yz;
+        uint32_t mm = ft_spad_get(card, bp + 7U);
+        d->vdp2     = mm & 0xFFU;
+        d->vdp3     = (mm >> 8) & 0x0FU;
+        d->folded   = (!mb) && ((d->vdp2 & FT_VDP2_FOLDED_MODE) != 0U) && !ccu_1bit;
+        d->is_black = (d->lstart < 0);
+        d->nlines   = ft_spad_get(card, bp + 8U);
+        uint32_t next_bp = ft_spad_get(card, bp + 9U) & (FT_SPAD_WORDS - 1U);
+
+        out->count++;
+        if (next_bp == start_bp || next_bp == bp || next_bp < FT_SPAD_BIT_QUEUE) {
+            break;
+        }
+        bp = next_bp;
+    }
+
+    /* Detect symmetric 2-field interlaced BIT chains (e.g. eureka-1920-by-1152-sync,
+     * 240m-1920-1035-sync, 1280-by-1024-interlaced-sync, NTSC/PAL interlaced):
+     *   - Even block count N >= 2 (half = N / 2)
+     *   - Paired blocks match on black/inc/len/zoom/vdp, |nlines_a - nlines_b| <= 4
+     *   - Every non-black pair has even vid_inc >= 2 and |addr_a - addr_b| == vid_inc / 2
+     *     with consistent even/odd field ordering (smaller addr = even scanlines 0,2,4,...). */
+    if (out->count >= 2U && (out->count & 1U) == 0U) {
+        uint32_t half         = out->count >> 1;
+        bool     ok           = true;
+        bool     any_nonblack = false;
+        bool     first_even   = false;
+        for (uint32_t i = 0U; i < half; i++) {
+            const FtBitBlockDesc *a = &out->blocks[i];
+            const FtBitBlockDesc *b = &out->blocks[i + half];
+            if (a->is_black != b->is_black ||
+                a->vid_inc  != b->vid_inc  ||
+                a->line_len != b->line_len ||
+                a->x_zoom   != b->x_zoom   ||
+                a->y_zoom   != b->y_zoom   ||
+                a->vdp2     != b->vdp2     ||
+                a->vdp3     != b->vdp3     ||
+                a->folded   != b->folded) {
+                ok = false;
+                break;
+            }
+            uint32_t ldiff = (a->nlines >= b->nlines) ? (a->nlines - b->nlines)
+                                                      : (b->nlines - a->nlines);
+            if (ldiff > 4U) {
+                ok = false;
+                break;
+            }
+            if (!a->is_black) {
+                if (a->vid_inc < 2U || (a->vid_inc & 1U) != 0U) {
+                    ok = false;
+                    break;
+                }
+                uint32_t aa   = a->vid_addr & UINT32_C(0x0003FFFF);
+                uint32_t ab   = b->vid_addr & UINT32_C(0x0003FFFF);
+                uint32_t step = a->vid_inc >> 1;
+                bool     a_lt = false;
+                if (ab == aa + step) {
+                    a_lt = true;
+                } else if (aa == ab + step) {
+                    a_lt = false;
+                } else {
+                    ok = false;
+                    break;
+                }
+                if (!any_nonblack) {
+                    any_nonblack = true;
+                    first_even   = a_lt;
+                } else if (first_even != a_lt) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok && any_nonblack) {
+            out->interlaced  = true;
+            out->field_count = half;
+            out->even_start  = first_even ? 0U : half;
+            out->odd_start   = first_even ? half : 0U;
+        }
+    }
+
+    /* Derive visible frame dimensions from BIT line_length (local §6.11: (LL+2) groups,
+     * 4 px/group folded or 16 px/group unfolded) and total frame lines. */
+    uint32_t max_w   = 0U;
+    uint32_t total_h = 0U;
+    for (uint32_t i = 0U; i < out->count; i++) {
+        const FtBitBlockDesc *d = &out->blocks[i];
+        total_h += d->nlines;
+        if (!d->is_black) {
+            uint32_t ll = d->line_len & 0x3FFU;
+            if (ll < 0x300U) {
+                uint32_t grp_px    = d->folded ? 4U : 16U;
+                uint32_t lstart_px = (d->lstart > 0) ? ((uint32_t)d->lstart * grp_px) : 0U;
+                uint32_t vis_w     = lstart_px + (ll + 2U) * grp_px;
+                if (vis_w >= 64U && vis_w <= FT_MAX_WIDTH && vis_w > max_w) {
+                    max_w = vis_w;
+                }
+            }
+        }
+    }
+    out->frame_width  = max_w;
+    out->frame_height = (total_h >= 64U && total_h <= FT_MAX_HEIGHT) ? total_h : 0U;
+}
+
+static void ft_active_display_dims(const FrameThrowerCard *card,
+                                   uint32_t *out_w, uint32_t *out_h) {
+    uint32_t w = card->width;
+    uint32_t h = card->height;
+    uint32_t start_bp = 0U;
+    if (!card->fixed_size && ft_has_valid_bit(card, &start_bp)) {
+        FtBitChain chain;
+        ft_parse_bit_chain(card, start_bp, &chain);
+        if (chain.frame_width >= 64U && chain.frame_width <= FT_MAX_WIDTH) {
+            w = chain.frame_width;
+        }
+        if (chain.frame_height >= 64U && chain.frame_height <= FT_MAX_HEIGHT) {
+            h = chain.frame_height;
+        }
+    }
+    *out_w = w;
+    *out_h = h;
+}
+
 static bool ft_get_display_info(const void *ctx, uint32_t head_idx, VmeDisplayInfo *out) {
     const FrameThrowerCard *card = (const FrameThrowerCard *)ctx;
     if (card == NULL || out == NULL || head_idx != 0U) {
         return false;
     }
+    uint32_t w = 0U, h = 0U;
+    ft_active_display_dims(card, &w, &h);
     memset(out, 0, sizeof(*out));
     out->active    = true;
-    out->width     = card->width;
-    out->height    = card->height;
+    out->width     = w;
+    out->height    = h;
     out->bpp       = ft_active_bpp(card);
     out->dirty_seq = card->dirty_seq;
     if (card->ccu_primary) {
@@ -3349,99 +3529,107 @@ static bool ft_get_display_info(const void *ctx, uint32_t head_idx, VmeDisplayIn
     return true;
 }
 
-static void ft_render_bit_blocks(const FrameThrowerCard *card, uint32_t start_bp,
-                                 uint32_t *rgba_out) {
-    uint32_t w = card->width;
-    uint32_t h = card->height;
-    uint32_t y_out = 0U;
-    uint32_t bp = start_bp;
-    bool     quad_px_clk = (((card->boards[0].video_config >> 8) & 3U) == 3U);
-    bool     ccu_1bit    = ft_is_ccu_1bit_mode(card);
-    bool     mb          = ft_is_multiboard(card);
+static void ft_render_bit_field(const FrameThrowerCard *card, const FtBitChain *chain,
+                                uint32_t first_idx, uint32_t blk_count,
+                                uint32_t y_start, uint32_t y_step,
+                                uint32_t w, uint32_t h, uint32_t *rgba_out) {
+    bool ccu_1bit = ft_is_ccu_1bit_mode(card);
+    bool mb       = ft_is_multiboard(card);
 
     const PhotonBoard *pb_r = ft_board_for_component(card, 0U);
     const PhotonBoard *pb_g = ft_board_for_component(card, 1U);
     const PhotonBoard *pb_b = ft_board_for_component(card, 2U);
     const PhotonBoard *pb_a = ft_board_for_component(card, 3U);
 
-    for (uint32_t blk = 0U; blk < 64U && y_out < h; blk++) {
-        if (bp + 10U > FT_SPAD_WORDS) {
-            break;
-        }
-        uint32_t vid_addr = ft_spad_get(card, bp + 0U);
-        uint32_t vid_inc  = ft_spad_get(card, bp + 1U);
-        int32_t  lstart   = (int32_t)ft_spad_get(card, bp + 3U);
-        uint32_t pan_x    = ft_spad_get(card, bp + 4U) & 0x1FU;
-        uint32_t x_zoom   = (ft_spad_get(card, bp + 5U) & 0xFFU) + 1U;
-        uint32_t y_zoom_r = ft_spad_get(card, bp + 6U);
-        uint32_t map_mode = ft_spad_get(card, bp + 7U);
-        uint32_t nlines   = ft_spad_get(card, bp + 8U);
-        uint32_t next_bp  = ft_spad_get(card, bp + 9U) & (FT_SPAD_WORDS - 1U);
+    uint32_t y_out = y_start;
+    for (uint32_t bi = 0U; bi < blk_count && y_out < h; bi++) {
+        const FtBitBlockDesc *d = &chain->blocks[first_idx + bi];
 
-        uint32_t vdp2   = map_mode & 0xFFU;
-        uint32_t vdp3   = (map_mode >> 8) & 0x0FU;
-        bool     folded = (!mb) && ((vdp2 & FT_VDP2_FOLDED_MODE) != 0U) && !ccu_1bit;
-
-        uint32_t y_zoom = y_zoom_r;
-        if (quad_px_clk && y_zoom >= 2U) {
-            y_zoom >>= 1;
-        }
-        if (y_zoom == 0U) {
-            y_zoom = 1U;
-        }
-
-        uint32_t grp_shift = folded ? 3U : 5U;
-        uint32_t raw_base  = (vid_addr & UINT32_C(0x0003FFFF)) << grp_shift;
-        uint32_t stride_px = vid_inc << grp_shift;
+        uint32_t grp_shift = d->folded ? 3U : 5U;
+        uint32_t raw_base  = (d->vid_addr & UINT32_C(0x0003FFFF)) << grp_shift;
+        uint32_t stride_px = d->vid_inc << grp_shift;
         if (stride_px == 0U) {
-            stride_px = folded ? 2048U : 8192U;
+            stride_px = d->folded ? 2048U : 8192U;
         }
 
-        bool is_black   = (lstart < 0);
-        bool indexed_8b = ccu_1bit || (!mb && !folded);
+        bool indexed_8b = ccu_1bit || (!mb && !d->folded);
 
         uint32_t    lut8[256];
         FtScanLut4b lut4b;
-        if (!is_black) {
+        if (!d->is_black) {
             if (indexed_8b) {
-                ft_build_lut8(&card->boards[0], vdp2, lut8);
+                ft_build_lut8(&card->boards[0], d->vdp2, lut8);
             } else {
-                ft_build_lut4b(pb_r, pb_g, pb_b, vdp2, &lut4b);
+                ft_build_lut4b(pb_r, pb_g, pb_b, d->vdp2, &lut4b);
             }
         }
 
-        for (uint32_t ly = 0U; ly < nlines && y_out < h; ly++, y_out++) {
+        uint32_t grp_px    = d->folded ? 4U : 16U;
+        uint32_t lstart_px = (d->lstart > 0) ? ((uint32_t)d->lstart * grp_px) : 0U;
+        if (lstart_px > w) {
+            lstart_px = w;
+        }
+        uint32_t draw_w = w - lstart_px;
+        if (!d->is_black && lstart_px > 0U) {
+            uint32_t ll = d->line_len & 0x3FFU;
+            if (ll < 0x300U) {
+                uint32_t vis_px = (ll + 2U) * grp_px;
+                if (vis_px < draw_w) {
+                    draw_w = vis_px;
+                }
+            }
+        }
+
+        for (uint32_t ly = 0U; ly < d->nlines && y_out < h; ly++, y_out += y_step) {
             uint32_t *dst_row = rgba_out + (size_t)y_out * (size_t)w;
-            if (is_black) {
+            if (d->is_black || draw_w == 0U) {
                 for (uint32_t x = 0U; x < w; x++) {
                     dst_row[x] = UINT32_C(0xFF000000);
                 }
                 continue;
             }
-            uint32_t sy     = (y_zoom == 1U) ? ly : (ly / y_zoom);
-            uint32_t row_px = raw_base + sy * stride_px;
+            for (uint32_t x = 0U; x < lstart_px; x++) {
+                dst_row[x] = UINT32_C(0xFF000000);
+            }
+            uint32_t  sy     = (d->y_zoom == 1U) ? ly : (ly / d->y_zoom);
+            uint32_t  row_px = raw_base + sy * stride_px;
+            uint32_t *vis_dst = dst_row + lstart_px;
             if (indexed_8b) {
-                ft_render_row_8b(&card->boards[0], lut8, row_px, pan_x, x_zoom, w, dst_row);
+                ft_render_row_8b(&card->boards[0], lut8, row_px, d->pan_x, d->x_zoom,
+                                 draw_w, vis_dst);
             } else if (mb) {
-                ft_render_row_4b(pb_r, pb_g, pb_b, pb_a, &lut4b, vdp2, vdp3,
-                                 row_px, pan_x, x_zoom, w, dst_row);
+                ft_render_row_4b(pb_r, pb_g, pb_b, pb_a, &lut4b, d->vdp2, d->vdp3,
+                                 row_px, d->pan_x, d->x_zoom, draw_w, vis_dst);
             } else {
-                ft_render_row_1b_folded(card, pb_r, pb_g, pb_b, &lut4b, vdp2, vdp3,
-                                        row_px, pan_x, x_zoom, w, dst_row);
+                ft_render_row_1b_folded(card, pb_r, pb_g, pb_b, &lut4b, d->vdp2, d->vdp3,
+                                        row_px, d->pan_x, d->x_zoom, draw_w, vis_dst);
+            }
+            for (uint32_t x = lstart_px + draw_w; x < w; x++) {
+                dst_row[x] = UINT32_C(0xFF000000);
             }
         }
-
-        if (next_bp == start_bp || next_bp == bp || next_bp < FT_SPAD_BIT_QUEUE) {
-            break;
-        }
-        bp = next_bp;
     }
 
-    for (; y_out < h; y_out++) {
+    for (; y_out < h; y_out += y_step) {
         uint32_t *dst_row = rgba_out + (size_t)y_out * (size_t)w;
         for (uint32_t x = 0U; x < w; x++) {
             dst_row[x] = UINT32_C(0xFF000000);
         }
+    }
+}
+
+static void ft_render_bit_blocks(const FrameThrowerCard *card, uint32_t start_bp,
+                                 uint32_t w, uint32_t h, uint32_t *rgba_out) {
+    FtBitChain chain;
+    ft_parse_bit_chain(card, start_bp, &chain);
+    if (chain.interlaced) {
+        ft_render_bit_field(card, &chain, chain.even_start, chain.field_count,
+                            0U, 2U, w, h, rgba_out);
+        ft_render_bit_field(card, &chain, chain.odd_start, chain.field_count,
+                            1U, 2U, w, h, rgba_out);
+    } else {
+        ft_render_bit_field(card, &chain, 0U, chain.count,
+                            0U, 1U, w, h, rgba_out);
     }
 }
 
@@ -3451,15 +3639,15 @@ static bool ft_render_rgba(const void *ctx, uint32_t head_idx,
     if (card == NULL || rgba_out == NULL || head_idx != 0U) {
         return false;
     }
-    uint32_t w = card->width;
-    uint32_t h = card->height;
+    uint32_t w = 0U, h = 0U;
+    ft_active_display_dims(card, &w, &h);
     if ((uint64_t)w * (uint64_t)h > (uint64_t)max_pixels) {
         return false;
     }
 
     uint32_t start_bp = 0U;
     if (ft_has_valid_bit(card, &start_bp)) {
-        ft_render_bit_blocks(card, start_bp, rgba_out);
+        ft_render_bit_blocks(card, start_bp, w, h, rgba_out);
         return true;
     }
 
@@ -3630,6 +3818,7 @@ IvoryStatus vme_framethrower_attach_config(MerlinBoard *board, uint32_t vme_base
     card->vme_bus     = board->vme;
     card->base_addr   = base;
     card->has_avx2    = ft_dp_detect_avx2();
+    card->fixed_size  = (eff.width != 0U || eff.height != 0U);
     card->width       = w;
     card->height      = h;
     card->ccu_primary = eff.ccu_primary;
@@ -3678,8 +3867,9 @@ uint32_t vme_framethrower_set_sync_size(MerlinBoard *board, uint32_t width, uint
     if (height > FT_MAX_HEIGHT) {
         height = FT_MAX_HEIGHT;
     }
-    card->width  = width;
-    card->height = height;
+    card->width      = width;
+    card->height     = height;
+    card->fixed_size = true;
     card->dirty_seq++;
     return 1U;
 }
@@ -3726,9 +3916,11 @@ bool vme_framethrower_get_status(const MerlinBoard *board, FrameThrowerStatus *o
     out->ccu_primary             = card->ccu_primary;
     out->asq_running             = ft_asq_is_running(card);
     out->folded_mode             = ft_board_is_folded(card, &card->boards[0], 0U);
+    uint32_t act_w = 0U, act_h = 0U;
+    ft_active_display_dims(card, &act_w, &act_h);
     out->base_addr               = card->base_addr;
-    out->width                   = card->width;
-    out->height                  = card->height;
+    out->width                   = act_w;
+    out->height                  = act_h;
     out->bpp                     = ft_active_bpp(card);
     out->frame_pointer           = ft_spad_get(card, FT_SPAD_FRAME_POINTER);
     out->bit_frame_pointer       = ft_spad_get(card, FT_SPAD_BIT_FRAME_POINTER);

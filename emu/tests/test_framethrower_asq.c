@@ -3940,6 +3940,246 @@ static void test_asq_fill_mask_ras_wr_ext1_preempt(void) {
     printf("  [PASS] test_asq_fill_mask_ras_wr_ext1_preempt (EXT1 loc-wr between st[ras-wr] & cas-wr, 3-way bit-exact)\n");
 }
 
+static void test_asq_4b_barrier_race_and_p3_stall_ext1(void) {
+    /* Regression test for two 4-board FrameThrower LLE multi-board issues:
+     *   A) Staggered 4-board wired-OR barrier (FT_DEV_INTERBOARD_CTRL 0x40340):
+     *      When boards run out of lockstep with asymmetric work between barriers,
+     *      accessing FT_DEV_INTERBOARD_CTRL must immediately break multi-cycle
+     *      bursts and engage 1-cycle interleaved stepping so no board can lap a
+     *      wired-OR HSx-OUT/HSx-IN barrier phase and deadlock sibling boards.
+     *   B) P3_WAIT_RX preemption by EXT1 Sync IRQ (pixel §13.4):
+     *      A board stalled in FT_RUN_P3_WAIT_RX waiting on P3 interboard data
+     *      must still take approved EXT1 Sync interrupts (uNO-PREEMPT=0) and
+     *      resume cleanly to receive the P3 byte once transmitted. */
+    const uint32_t k_rounds     = 8U;
+    const uint32_t k_done_magic = UINT32_C(0x5A5A0008);
+
+    /* IPU logical helpers (top3=5, bit10=0): ext=0xE AND, 0xD ANDN, 0x8 OR */
+    #define FT_IPU_AND(rd, ra, rb)  ((UINT32_C(5) << 21) | (((uint32_t)(ra) & 31U) << 16) | \
+                                     (((uint32_t)(rd) & 31U) << 11) | (UINT32_C(0xE) << 6) | ((uint32_t)(rb) & 31U))
+    #define FT_IPU_ANDN(rd, ra, rb) ((UINT32_C(5) << 21) | (((uint32_t)(ra) & 31U) << 16) | \
+                                     (((uint32_t)(rd) & 31U) << 11) | (UINT32_C(0xD) << 6) | ((uint32_t)(rb) & 31U))
+    #define FT_IPU_OR(rd, ra, rb)   ((UINT32_C(5) << 21) | (((uint32_t)(ra) & 31U) << 16) | \
+                                     (((uint32_t)(rd) & 31U) << 11) | (UINT32_C(0x8) << 6) | ((uint32_t)(rb) & 31U))
+
+    /* Part A: Staggered 4-board 2-phase wired-OR barrier across AVX-512VL JIT, Base JIT & C */
+    {
+        AsqRig rig_avx, rig_base, rig_c;
+        rig_open(&rig_avx,  VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_base, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_c,    VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+
+        ft_asq_test_set_exec_flags(rig_avx.board,  false, false);
+        ft_asq_test_set_exec_flags(rig_base.board, false, false);
+        ft_asq_test_set_jit_avx512(rig_base.board, false);
+        ft_asq_test_set_exec_flags(rig_c.board,    true,  true);
+
+        AsqRig *rigs[3] = { &rig_avx, &rig_base, &rig_c };
+        const uint16_t stagger[4] = { 10U, 35U, 70U, 115U }; /* deliberately > 64-cycle burst! */
+
+        for (uint32_t r = 0U; r < 3U; r++) {
+            AsqRig *rig = rigs[r];
+            for (uint32_t s = 0U; s < 4U; s++) {
+                /* Initialize IB with FT_IB_ENABLE | HS2-OUT(bit 25) | HS1-OUT(bit 23) */
+                vme_wr32(rig, ft_local(rig->base, s, FT_DEV_INTERBOARD_CTRL),
+                         FT_IB_ENABLE | (UINT32_C(1) << 25) | (UINT32_C(1) << 23));
+                vme_wr32(rig, ft_local(rig->base, s, 0x0010U), 0U);
+
+                uint32_t pc = 0U;
+                /* r1 = 0x00040340 (FT_DEV_INTERBOARD_CTRL)
+                 * r2 = 1<<25 (HS2-OUT), r3 = 1<<26 (HS2-IN)
+                 * r4 = 1<<23 (HS1-OUT), r5 = 1<<24 (HS1-IN)
+                 * r6 = k_rounds, r7 = base IB (FT_IB_ENABLE | HS2-OUT | HS1-OUT) */
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(1U, 0x0340U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_MHWHI(1U, 0x0004U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(2U, 0U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_MHWHI(2U, 0x0200U)), 0U); /* 1<<25 */
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(3U, 0U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_MHWHI(3U, 0x0400U)), 0U); /* 1<<26 */
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(4U, 0U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_MHWHI(4U, 0x0080U)), 0U); /* 1<<23 */
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(5U, 0U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_MHWHI(5U, 0x0100U)), 0U); /* 1<<24 */
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(6U, (uint16_t)k_rounds)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(7U, 0U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_MHWHI(7U, 0x0A80U)), 0U); /* EN|HS2|HS1 */
+
+                uint32_t round_pc = pc;
+                /* Asymmetric per-board spin work (forces boards out of lockstep & past 64c burst) */
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(8U, stagger[s])), 0U);
+                ft_put_ucode(rig, s, pc++, XL_LOOP(XL_OP_NOP), 0U);
+                ft_put_ucode(rig, s, pc++, XL_ENDLOOP_F(IPU_ADDI(8U, 8U, -1)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+                /* Barrier Phase 1: clear HS2-OUT (keep HS1-OUT=1), wait HS2-IN == 0 */
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(1U, 0U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_ST(FT_IPU_ANDN(9U, 7U, 2U)), B1_LOC_WR);
+                uint32_t wait_hs2_pc = pc;
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(1U, 0U)), B1_LOC_RD);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+                ft_put_ucode(rig, s, pc++, XL_LD(10U, XL_OP_NOP), 0U);
+                ft_put_ucode(rig, s, pc++, XL_BF(3U, FT_IPU_AND(11U, 10U, 3U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+                uint32_t br_hs2 = pc++;
+                ft_put_ucode(rig, s, br_hs2, XL_BR((uint32_t)(wait_hs2_pc - br_hs2)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+                /* Barrier Phase 2: set HS2-OUT=1 & clear HS1-OUT=0, wait HS1-IN == 0 */
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(1U, 0U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_ST(FT_IPU_ANDN(9U, 7U, 4U)), B1_LOC_WR);
+                uint32_t wait_hs1_pc = pc;
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(1U, 0U)), B1_LOC_RD);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+                ft_put_ucode(rig, s, pc++, XL_LD(10U, XL_OP_NOP), 0U);
+                ft_put_ucode(rig, s, pc++, XL_BF(3U, FT_IPU_AND(11U, 10U, 5U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+                uint32_t br_hs1 = pc++;
+                ft_put_ucode(rig, s, br_hs1, XL_BR((uint32_t)(wait_hs1_pc - br_hs1)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+                /* Restore HS1-OUT=1 & HS2-OUT=1, decrement round counter */
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(1U, 0U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_ST(IPU_MOV(7U, 7U)), B1_LOC_WR);
+                ft_put_ucode(rig, s, pc++, XL_BF(3U, IPU_ADDI(6U, 6U, -1)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+                uint32_t br_rnd = pc++;
+                ft_put_ucode(rig, s, br_rnd, XL_BR((uint32_t)(round_pc - br_rnd)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+                /* Done: write k_done_magic to Spad[0x0010] and park */
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(12U, 0x0010U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_ADR(12U, 0U)), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(IPU_LDHI(13U, (uint16_t)(k_done_magic & 0xFFFFU))), 0U);
+                ft_put_ucode(rig, s, pc++, XL_ST(IPU_MHWHI(13U, (uint16_t)(k_done_magic >> 16))), B1_LOC_WR);
+                ft_put_ucode(rig, s, pc++, XL_BR(0U), 0U);
+                ft_put_ucode(rig, s, pc++, XL_CONT(XL_OP_NOP), 0U);
+            }
+            ft_start_asq_all(rig);
+        }
+
+        for (uint32_t step = 0U; step < 60U; step++) {
+            vme_framethrower_step_cycles(rig_avx.board,  128U);
+            vme_framethrower_step_cycles(rig_base.board, 128U);
+            for (uint32_t c = 0U; c < 128U; c++) {
+                vme_framethrower_step_cycles(rig_c.board, 1U);
+            }
+        }
+
+        for (uint32_t r = 0U; r < 3U; r++) {
+            for (uint32_t s = 0U; s < 4U; s++) {
+                uint32_t done_v = vme_rd32(rigs[r], ft_local(rigs[r]->base, s, 0x0010U));
+                if (done_v != k_done_magic) {
+                    fprintf(stderr, "FAIL 4B barrier race (engine=%u slot=%u): Spad[0x10]=0x%08X\n",
+                            r, s, done_v);
+                    abort();
+                }
+            }
+        }
+
+        rig_close(&rig_avx);
+        rig_close(&rig_base);
+        rig_close(&rig_c);
+    }
+
+    /* Part B: P3_WAIT_RX board still services EXT1 Sync IRQs and resumes when data arrives */
+    {
+        AsqRig rig;
+        rig_open(&rig, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+
+        for (uint32_t s = 0U; s < 4U; s++) {
+            vme_wr32(&rig, ft_local(rig.base, s, FT_DEV_INTERBOARD_CTRL), FT_IB_ENABLE | FT_IB_BROADCAST);
+            vme_wr32(&rig, ft_local(rig.base, s, 0x0010U), 0U);
+            vme_wr32(&rig, ft_local(rig.base, s, 0x0011U), 0U);
+        }
+
+        /* Board 0: arm EXT1 (period 30 cycles), then execute P3 RX stall `nop [pix(p3-rx->fg)]`,
+         * then write 0xBEEF0001 to Spad[0x0010] once the P3 byte arrives. */
+        uint32_t pc = 0U;
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(IPU_LDHI(0U, 0x0100U)), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(IPU_MHWHI(0U, 0x8000U)), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_MOV_TO_IBR(0U), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(IPU_LDHI(1U, 60U)), 0U);      /* SYNC_ON=60 (30 cyc) */
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(IPU_MHWHI(1U, 30U)), 0U);     /* SYNC_OFF=30 */
+        ft_put_ucode(&rig, 0U, pc++, XL_MOV_TO_EXT(1U, 2U), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(IPU_LDHI(1U, 10U)), 0U);      /* INTR_ON=10 */
+        ft_put_ucode(&rig, 0U, pc++, XL_MOV_TO_EXT(1U, 0U), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(IPU_LDHI(0U, 0U)), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(IPU_MHWHI(0U, 0x0600U)), 0U); /* MEN|EXT1EN */
+        ft_put_ucode(&rig, 0U, pc++, XL_MOV_TO_SSR(0U), 0U);
+        /* Stall here until Board 1 sends a P3 byte; EXT1 must still preempt and return here! */
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(XL_OP_NOP), B1_PIX_SRC(7U) | B1_PIX_DST(1U));
+        /* Woke up from P3 RX! Disable EXT1, write done marker to Spad[0x0010], park */
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(IPU_LDHI(0U, 0U)), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_MOV_TO_SSR(0U), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(IPU_LDHI(4U, 0x0010U)), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(IPU_ADR(4U, 0U)), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(IPU_LDHI(5U, 0x0001U)), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_ST(IPU_MHWHI(5U, 0xBEEFU)), B1_LOC_WR);
+        ft_put_ucode(&rig, 0U, pc++, XL_BR(0U), 0U);
+        ft_put_ucode(&rig, 0U, pc++, XL_CONT(XL_OP_NOP), 0U);
+
+        /* Vector trampoline @0x100..0x11F -> 0x140 */
+        for (uint32_t v = 0U; v < 8U; v++) {
+            uint32_t va = 0x100U + v * 4U;
+            ft_put_ucode(&rig, 0U, va + 0U, XL_BR(0x140U - va), 0U);
+            ft_put_ucode(&rig, 0U, va + 1U, UINT32_C(0x0BF8E7E0), 0U); /* ovneut ; swbank r24 */
+        }
+        /* Level-1 EXT1 ISR @0x140: ack sync, increment r20 -> Spad[0x0011], rfi0/rfi1 */
+        uint32_t ipc = 0x140U;
+        ft_put_ucode(&rig, 0U, ipc++, UINT32_C(0x06F98FE0), 0U); /* mov r25, .adr */
+        ft_put_ucode(&rig, 0U, ipc++, XL_CONT(IPU_ADDI(20U, 20U, 1)), B1_SYNC_ACK);
+        ft_put_ucode(&rig, 0U, ipc++, XL_CONT(IPU_LDHI(28U, 0x0011U)), 0U);
+        ft_put_ucode(&rig, 0U, ipc++, XL_CONT(IPU_ADR(28U, 0U)), 0U);
+        ft_put_ucode(&rig, 0U, ipc++, XL_ST(IPU_MOV(20U, 20U)), B1_LOC_WR);
+        ft_put_ucode(&rig, 0U, ipc++, UINT32_C(0x06F99FF8), 0U); /* ldpsrad r25, r24 */
+        ft_put_ucode(&rig, 0U, ipc++, XL_RFI0, 0U);
+        ft_put_ucode(&rig, 0U, ipc++, XL_RFI1, 0U);
+
+        /* Board 1: delay ~240 cycles (120 iters x 2 cyc), then broadcast one P3 byte (0xFF) */
+        uint32_t pc1 = 0U;
+        ft_put_ucode(&rig, 1U, pc1++, XL_CONT(IPU_LDHI(8U, 120U)), 0U);
+        ft_put_ucode(&rig, 1U, pc1++, XL_LOOP(XL_OP_NOP), 0U);
+        ft_put_ucode(&rig, 1U, pc1++, XL_ENDLOOP_F(IPU_ADDI(8U, 8U, -1)), 0U);
+        ft_put_ucode(&rig, 1U, pc1++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(&rig, 1U, pc1++, XL_CONT(XL_OP_NOP), B1_PIX_SRC(5U) | B1_PIX_P3_TX);
+        ft_put_ucode(&rig, 1U, pc1++, XL_BR(0U), 0U);
+        ft_put_ucode(&rig, 1U, pc1++, XL_CONT(XL_OP_NOP), 0U);
+
+        /* Boards 2 & 3: idle park */
+        for (uint32_t s = 2U; s < 4U; s++) {
+            ft_put_ucode(&rig, s, 0U, XL_BR(0U), 0U);
+            ft_put_ucode(&rig, s, 1U, XL_CONT(XL_OP_NOP), 0U);
+        }
+
+        ft_start_asq_all(&rig);
+        vme_framethrower_step_cycles(rig.board, 200U);
+
+        /* While still stalled in P3_WAIT_RX (before Board 1 transmits), EXT1 must have fired >= 3x! */
+        assert(vme_rd32(&rig, ft_local(rig.base, 0U, 0x0010U)) == 0U);
+        uint32_t isr_cnt = vme_rd32(&rig, ft_local(rig.base, 0U, 0x0011U));
+        assert(isr_cnt >= 3U);
+
+        /* Step past Board 1's P3 TX -> Board 0 must wake cleanly and finish! */
+        vme_framethrower_step_cycles(rig.board, 200U);
+        assert(vme_rd32(&rig, ft_local(rig.base, 0U, 0x0010U)) == UINT32_C(0xBEEF0001));
+
+        rig_close(&rig);
+    }
+
+    #undef FT_IPU_AND
+    #undef FT_IPU_ANDN
+    #undef FT_IPU_OR
+    printf("  [PASS] test_asq_4b_barrier_race_and_p3_stall_ext1 (staggered 4B barrier 3-way + P3_WAIT_RX EXT1 preemption)\n");
+}
+
 /* ========================================================================== *
  * MAIN                                                                       *
  * ========================================================================== */
@@ -3962,6 +4202,7 @@ int main(void) {
     test_asq_jit_and_4b_lockstep_differential();
     test_asq_jit_avx512_3way_differential();
     test_asq_fill_mask_ras_wr_ext1_preempt();
+    test_asq_4b_barrier_race_and_p3_stall_ext1();
 
     /* Section B: Authentic Genera corpus runners (clean SKIP when assets absent) */
     test_corpus_ifep_sync_runner();

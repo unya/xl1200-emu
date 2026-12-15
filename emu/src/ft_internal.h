@@ -558,6 +558,7 @@ typedef struct FrameThrowerCard {
     uint32_t                num_photons;     /* 1 (:SINGLE-BOARD) or 4 (:FOUR-BOARD) */
     bool                    ccu_primary;
     bool                    has_avx2;        /* Cached runtime AVX2/x86-64-v3 capability */
+    bool                    fixed_size;      /* Explicit non-default size (disables BIT auto-size) */
     FrameThrowerConfig      cfg;
 
     /* Active mode latch & switchover history */

@@ -3052,6 +3052,48 @@ static inline void ft_asq_check_idle_park(PhotonBoard *pb, const FtMicroOp *uop,
     }
 }
 
+static inline bool ft_asq_irq_can_preempt_stall(const PhotonBoard *pb,
+                                                const FtMicroOp *uop,
+                                                uint32_t exec_idx,
+                                                uint32_t cur_tim) {
+    const PhotonAsq *asq = &pb->asq;
+    if (asq->rfi0_guard != 0U || (asq->ssr & XL8136_SSR_MEN) == 0U) {
+        return false;
+    }
+    uint32_t next_tim = cur_tim - 1U;
+    uint32_t eff_ssr  = asq->ssr;
+    if ((next_tim & UINT32_C(0x80000000)) != 0U) {
+        eff_ssr |= XL8136_SSR_TIMFLG;
+    }
+    if ((eff_ssr & XL8136_SSR_BRKENC) != 0U && exec_idx == (asq->brk & 0x7FFFU)) {
+        eff_ssr |= XL8136_SSR_BRKFLG;
+    }
+    uint8_t eff_ep = asq->ext_pending;
+    if ((pb->main_control & FT_MC_INTERRUPT) != 0U) {
+        eff_ep |= FT_ASQ_EXT4_BUS;
+    }
+    bool no_pre = (uop->b1_flags & FT_B1F_NO_PREEMPT) != 0U;
+    if (!no_pre) {
+        if (((eff_ep & FT_ASQ_EXT1_SYNC) != 0U) && ((eff_ssr & XL8136_SSR_EXT1EN) != 0U)) {
+            return true;
+        }
+        if (((eff_ep & FT_ASQ_EXT2_FG) != 0U) && ((eff_ssr & XL8136_SSR_EXT23EN) != 0U)) {
+            return true;
+        }
+        if (((eff_ep & FT_ASQ_EXT4_BUS) != 0U) && ((eff_ssr & XL8136_SSR_EXT4EN) != 0U)) {
+            return true;
+        }
+    }
+    if ((((eff_ssr & XL8136_SSR_TRPFLG) != 0U) && ((eff_ssr & XL8136_SSR_TRPEN) != 0U)) ||
+        (((eff_ssr & XL8136_SSR_TIMFLG) != 0U) && ((eff_ssr & XL8136_SSR_TIMEN) != 0U)) ||
+        (((eff_ssr & XL8136_SSR_BRKFLG) != 0U) && ((eff_ssr & XL8136_SSR_BRKENC) != 0U)) ||
+        (((eff_ssr & XL8136_SSR_SOVFLG) != 0U) && ((eff_ssr & XL8136_SSR_SOVEN) != 0U)) ||
+        (((eff_ssr & XL8136_SSR_SUNFLG) != 0U) && ((eff_ssr & XL8136_SSR_SUNEN) != 0U))) {
+        return true;
+    }
+    return false;
+}
+
 static bool ft_asq_step_one_cycle(FrameThrowerCard *card, PhotonBoard *pb) {
     uint32_t   slot = pb->slot;
     PhotonAsq *asq  = &pb->asq;
@@ -3106,29 +3148,26 @@ static bool ft_asq_step_one_cycle(FrameThrowerCard *card, PhotonBoard *pb) {
         }
     }
 
-    /* 3. Check P3 interboard wait states BEFORE any pipeline / timer / counter side effects */
+    /* 3. Check P3 interboard wait states BEFORE any pipeline / counter side effects.
+     *    Per pixel §13.4, approved interrupts (EXT1 video sync, watchdog TIM, EXT4)
+     *    can still preempt a P3-stalled board unless uNO-PREEMPT is set. */
     if (!neut && (pb->interboard_ctrl & FT_IB_ENABLE) != 0U && uop->b1_pix_path != 0U) {
         bool want_rx = (((uop->b1_pix_path >> 4) & 7U) == 7U);
         bool want_tx = ((uop->b1_pix_path & (1U << 2)) != 0U);
-        if (want_rx && !ft_p3_rx_ready(card, slot)) {
-            asq->p3_stalled = true;
-            asq->run_state  = FT_RUN_P3_WAIT_RX;
-            card->p3.rx[slot].rx_stalls++;
-            if (card->p3.active_traffic < 256U) {
-                card->p3.active_traffic = 256U;
+        bool rx_blk  = want_rx && !ft_p3_rx_ready(card, slot);
+        bool tx_blk  = !rx_blk && want_tx && !ft_p3_tx_ready(card, slot);
+        if ((rx_blk || tx_blk) && !ft_asq_irq_can_preempt_stall(pb, uop, exec_idx, asq->tim)) {
+            asq->tim--;
+            if ((asq->tim & UINT32_C(0x80000000)) != 0U) {
+                asq->ssr |= XL8136_SSR_TIMFLG;
             }
-            if (FT_UNLIKELY(pb->debug_trace_enabled && pb->debug_trace != NULL)) {
-                ft_asq_record_debug_trace(pb, exec_addr, true, false, false, false);
-            }
-            asq->cycle_count++;
-            card->total_asq_cycles++;
-            ft_asq_step_sync_fast(card, pb);
-            return true;
-        }
-        if (want_tx && !ft_p3_tx_ready(card, slot)) {
             asq->p3_stalled = true;
-            asq->run_state  = FT_RUN_P3_WAIT_TX;
-            card->p3.rx[slot].tx_stalls++;
+            asq->run_state  = rx_blk ? FT_RUN_P3_WAIT_RX : FT_RUN_P3_WAIT_TX;
+            if (rx_blk) {
+                card->p3.rx[slot].rx_stalls++;
+            } else {
+                card->p3.rx[slot].tx_stalls++;
+            }
             if (card->p3.active_traffic < 256U) {
                 card->p3.active_traffic = 256U;
             }
@@ -3434,12 +3473,16 @@ static uint32_t ft_asq_step_burst_fast(FrameThrowerCard *card, PhotonBoard *pb,
                         uop->b1_pix_path != 0U)) {
             bool want_rx = (((uop->b1_pix_path >> 4) & 7U) == 7U);
             bool want_tx = ((uop->b1_pix_path & (1U << 2)) != 0U);
-            if ((want_rx && !ft_p3_rx_ready(card, slot)) ||
-                (want_tx && !ft_p3_tx_ready(card, slot))) {
-                bool rx_stall   = want_rx && !ft_p3_rx_ready(card, slot);
+            bool rx_blk  = want_rx && !ft_p3_rx_ready(card, slot);
+            bool tx_blk  = !rx_blk && want_tx && !ft_p3_tx_ready(card, slot);
+            if ((rx_blk || tx_blk) && !ft_asq_irq_can_preempt_stall(pb, uop, exec_idx, tim)) {
+                tim--;
+                if ((tim & UINT32_C(0x80000000)) != 0U) {
+                    asq->ssr |= XL8136_SSR_TIMFLG;
+                }
                 asq->p3_stalled = true;
-                asq->run_state  = rx_stall ? FT_RUN_P3_WAIT_RX : FT_RUN_P3_WAIT_TX;
-                if (rx_stall) {
+                asq->run_state  = rx_blk ? FT_RUN_P3_WAIT_RX : FT_RUN_P3_WAIT_TX;
+                if (rx_blk) {
                     card->p3.rx[slot].rx_stalls++;
                 } else {
                     card->p3.rx[slot].tx_stalls++;
@@ -3640,14 +3683,15 @@ static uint32_t ft_asq_step_burst_fast(FrameThrowerCard *card, PhotonBoard *pb,
                 asq->cycle_count = cyc;
                 ft_asq_exec_bank1(card, pb, uop, exec_addr, no_preempt,
                                   pre_ad_reg, pre_soft_matte, ipu.result, ipu.ad_val, st_data);
-                if (FT_UNLIKELY((uop->b1_misc & 7U) == 1U)) {
+                if (FT_UNLIKELY((uop->b1_misc & 7U) == 1U || (uop->b1_misc & 7U) == 2U)) {
                     if ((asq->sync_control & ASQ_SYNC_RESET) != 0U) {
                         sync_cd = UINT32_C(0x80000000);
                     }
                     if (pb->debug_trace_enabled ||
                         (pb->main_control & FT_MC_SINGLE_STEP) != 0U ||
                         asq->abort_wait_cycles != 0U ||
-                        !ft_board_asq_is_running(pb)) {
+                        !ft_board_asq_is_running(pb) ||
+                        (!p3_lock && n_b > 1U && card->p3.active_traffic > 0U)) {
                         exit_fast = true;
                     }
                 }
@@ -3886,6 +3930,7 @@ uint32_t ft_asq_jit_local_write(FrameThrowerCard *card, PhotonBoard *pb,
         (pb->main_control & (FT_MC_SINGLE_STEP | FT_MC_INTERRUPT)) != 0U ||
         asq->abort_wait_cycles != 0U ||
         !ft_board_asq_is_running(pb) ||
+        (card->num_photons > 1U && card->p3.active_traffic > 0U) ||
         (pb->fpu != NULL && (pb->fpu_control & FT_FPU_CTRL_RESET) == 0U)) {
         return 1U;
     }
@@ -4351,7 +4396,8 @@ static uint32_t ft_asq_step_lockstep_4b_c(FrameThrowerCard *card, uint32_t max_s
                             pb->debug_trace_enabled ||
                             (pb->main_control & (FT_MC_SINGLE_STEP | FT_MC_INTERRUPT)) != 0U ||
                             asq->abort_wait_cycles != 0U ||
-                            !ft_board_asq_is_running(pb)) {
+                            !ft_board_asq_is_running(pb) ||
+                            card->p3.active_traffic > 0U) {
                             must_split = true;
                         }
                     }
@@ -4531,9 +4577,6 @@ static uint32_t ft_asq_step_lockstep_4b(FrameThrowerCard *card, uint32_t max_ste
                             break;
                         }
                         kb += ran;
-                        if (card->p3.active_traffic > 0U || pb->asq.p3_stalled) {
-                            break;
-                        }
                     }
                 }
                 card->lockstep_4b_cycles += (uint64_t)k0;
@@ -4755,16 +4798,13 @@ uint32_t ft_asq_step_cycles(FrameThrowerCard *card, uint32_t max_cycles) {
         }
 
         uint32_t burst;
-        if (p3_lock) {
+        if (p3_lock || n_b > 1U) {
+            /* Multi-board execution that is neither idle-parked nor PC-synchronized in
+             * ft_asq_step_lockstep_4b() MUST step 1 cycle at a time so sibling boards stay
+             * cycle-aligned and no board can lap a wired-OR INTERBOARD-CTRL barrier phase. */
             burst = 1U;
-        } else if (n_b == 1U && card->boards[0].fpu == NULL) {
+        } else if (card->boards[0].fpu == NULL) {
             burst = rem;
-        } else if (n_b == 4U && !card->lockstep_disabled && card->all_ucode_identical &&
-                   (card->boards[0].asq.ad_pipe[0].valid || card->boards[0].asq.read_pipe_count != 0U) &&
-                   card->boards[0].asq.ca == card->boards[1].asq.ca &&
-                   card->boards[0].asq.ca == card->boards[2].asq.ca &&
-                   card->boards[0].asq.ca == card->boards[3].asq.ca) {
-            burst = 1U;
         } else {
             burst = (rem < FT_SCHED_BURST_CYCLES) ? rem : FT_SCHED_BURST_CYCLES;
         }
@@ -4797,9 +4837,9 @@ uint32_t ft_asq_step_cycles(FrameThrowerCard *card, uint32_t max_cycles) {
                         uint32_t jran = ft_asq_jit_run_board(card, pb, burst - k, n_b > 1U);
                         if (jran > 0U) {
                             k += jran;
-                            if (!p3_lock && n_b > 1U && b == 0U &&
+                            if (!p3_lock && n_b > 1U &&
                                 (card->p3.active_traffic > 0U || pb->asq.p3_stalled)) {
-                                if (k < burst) {
+                                if (b == 0U && k < burst) {
                                     burst = k;
                                 }
                                 break;
@@ -4838,11 +4878,12 @@ uint32_t ft_asq_step_cycles(FrameThrowerCard *card, uint32_t max_cycles) {
                         break;
                     }
                 }
-                /* If P3 activity starts mid-burst on board 0, shrink burst so sibling boards
-                 * run the exact same cycle count and 1-cycle P3 lockstep engages immediately. */
-                if (!p3_lock && n_b > 1U && b == 0U &&
+                /* If P3 activity or FT_DEV_INTERBOARD_CTRL handshake starts mid-burst on any
+                 * board, stop immediately so no board can lap a wired-OR barrier phase before
+                 * sibling boards sample HSx-IN; shrink burst on board 0 so siblings match k. */
+                if (!p3_lock && n_b > 1U &&
                     (card->p3.active_traffic > 0U || pb->asq.p3_stalled)) {
-                    if (k < burst) {
+                    if (b == 0U && k < burst) {
                         burst = k;
                     }
                     break;
@@ -4869,7 +4910,7 @@ uint32_t ft_asq_step_cycles(FrameThrowerCard *card, uint32_t max_cycles) {
             }
         }
 
-        if (card->p3.active_traffic > 0U) {
+        if (p3_lock && card->p3.active_traffic > 0U) {
             card->p3.active_traffic = (card->p3.active_traffic > burst)
                                           ? (card->p3.active_traffic - burst) : 0U;
         }

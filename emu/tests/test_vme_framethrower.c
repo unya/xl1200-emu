@@ -2265,6 +2265,100 @@ static void test_hardware_accuracy_dp_fill_global_rora_and_peek(void) {
     printf("  [PASS] test_hardware_accuracy_dp_fill_global_rora_and_peek\n");
 }
 
+static void test_interlaced_bit_weaving_and_dynamic_resolution(void) {
+    /* Regression test for interlaced BIT scanout (e.g. eureka-1920-by-1152-sync)
+     * and dynamic width/height derivation from BIT line_length & total frame lines. */
+    TestRig rig;
+    rig_init(&rig);
+
+    const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE;
+    FrameThrowerConfig cfg;
+    vme_framethrower_config_init(&cfg);
+    cfg.boards = VME_FRAMETHROWER_BOARDS_4;
+    /* Leave cfg.width = 0, cfg.height = 0 to test auto-sizing (default 1280x1024). */
+    uint32_t slot = 0U;
+    assert(vme_framethrower_attach_config(rig.board, base, &cfg, &slot) == IVORY_OK);
+
+    VmeDisplayInfo info;
+    assert(vme_bus_get_display_info(rig.board->vme, slot, 0U, &info));
+    assert(info.width == 1280U && info.height == 1024U);
+
+    /* Configure global MODE-2 (PIXEL) for direct 32-bit VRAM writes across 4 boards */
+    direct_write32(rig.mem, ft_global_addr(base, FT_DEV_DISP_MEM_MODE_0 + 2U),
+                   VME_SHUFFLE_NONE, FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+
+    /* Program exact live eureka-1920-by-1152-sync interlaced 2-field BIT chain:
+     *   blk0 @0x101E (odd field):  vid=0xB000003C (+60w=+1920px), inc=0x78 (120w=3840px), len=0x76 (1920px), lines=577, next=0x1014
+     *   blk1 @0x1014 (even field): vid=0xB0000000 (+0w=+0px),     inc=0x78 (120w=3840px), len=0x76 (1920px), lines=578, next=0x101E */
+    const uint32_t bp_odd  = UINT32_C(0x101E);
+    const uint32_t bp_even = UINT32_C(0x1014);
+    const uint32_t blk_odd[10] = {
+        UINT32_C(0xB000003C), 0x78U, 0x76U, 0U, 0U, 0U, 1U, 0x00U, 577U, bp_even
+    };
+    const uint32_t blk_even[10] = {
+        UINT32_C(0xB0000000), 0x78U, 0x76U, 0U, 0U, 0U, 1U, 0x00U, 578U, bp_odd
+    };
+    for (uint32_t i = 0U; i < 10U; i++) {
+        direct_write32(rig.mem, ft_global_addr(base, bp_odd + i),  VME_SHUFFLE_NONE, blk_odd[i]);
+        direct_write32(rig.mem, ft_global_addr(base, bp_even + i), VME_SHUFFLE_NONE, blk_even[i]);
+    }
+
+    /* Write distinct markers to woven rows y=0,1,2,3 at x=0 and right-edge x=1919 */
+    const uint32_t c_y0_l = ft_pack_dac_rgb(0xE0U, 0x10U, 0x20U, 0x00U);
+    const uint32_t c_y0_r = ft_pack_dac_rgb(0x10U, 0xE0U, 0x20U, 0x00U);
+    const uint32_t c_y1_l = ft_pack_dac_rgb(0x20U, 0x10U, 0xE0U, 0x00U);
+    const uint32_t c_y1_r = ft_pack_dac_rgb(0xE0U, 0xE0U, 0x10U, 0x00U);
+    const uint32_t c_y2_l = ft_pack_dac_rgb(0x10U, 0xE0U, 0xE0U, 0x00U);
+    const uint32_t c_y3_l = ft_pack_dac_rgb(0xE0U, 0x10U, 0xE0U, 0x00U);
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 0U * 1920U + 0U),    VME_SHUFFLE_NONE, c_y0_l);
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 0U * 1920U + 1919U), VME_SHUFFLE_NONE, c_y0_r);
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 1U * 1920U + 0U),    VME_SHUFFLE_NONE, c_y1_l);
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 1U * 1920U + 1919U), VME_SHUFFLE_NONE, c_y1_r);
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 2U * 1920U + 0U),    VME_SHUFFLE_NONE, c_y2_l);
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 3U * 1920U + 0U),    VME_SHUFFLE_NONE, c_y3_l);
+
+    const uint32_t max_px = 1920U * 1155U;
+    uint32_t *rgba = (uint32_t *)malloc((size_t)max_px * sizeof(uint32_t));
+    assert(rgba != NULL);
+
+    /* Verify BOTH starting pointers (odd field first = live capture, and even field first) */
+    const uint32_t starts[2] = { bp_odd, bp_even };
+    for (uint32_t si = 0U; si < 2U; si++) {
+        direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_FRAME_POINTER),
+                       VME_SHUFFLE_NONE, starts[si]);
+        assert(vme_bus_get_display_info(rig.board->vme, slot, 0U, &info));
+        assert(info.width == 1920U && info.height == 1155U);
+
+        memset(rgba, 0, (size_t)max_px * sizeof(uint32_t));
+        assert(vme_bus_render_rgba(rig.board->vme, slot, 0U, rgba, max_px));
+        assert(rgba[0U * 1920U + 0U]    == ft_pack_argb(0xE0U, 0x10U, 0x20U));
+        assert(rgba[0U * 1920U + 1919U] == ft_pack_argb(0x10U, 0xE0U, 0x20U));
+        assert(rgba[1U * 1920U + 0U]    == ft_pack_argb(0x20U, 0x10U, 0xE0U));
+        assert(rgba[1U * 1920U + 1919U] == ft_pack_argb(0xE0U, 0xE0U, 0x10U));
+        assert(rgba[2U * 1920U + 0U]    == ft_pack_argb(0x10U, 0xE0U, 0xE0U));
+        assert(rgba[3U * 1920U + 0U]    == ft_pack_argb(0xE0U, 0x10U, 0xE0U));
+        /* Row 577 (first line of old stacked bottom half) must NOT duplicate row 0! */
+        assert(rgba[577U * 1920U + 0U]  == ft_pack_argb(0x00U, 0x00U, 0x00U));
+    }
+
+    /* Switch BIT to progressive 1280x1024 (len=0x4E -> (78+2)*16=1280, lines=1024) */
+    const uint32_t blk_1280[10] = {
+        UINT32_C(0xB0000000), 0x28U, 0x4EU, 0U, 0U, 0U, 1U, 0x00U, 1024U, FT_SPAD_BIT_QUEUE
+    };
+    for (uint32_t i = 0U; i < 10U; i++) {
+        direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_QUEUE + i),
+                       VME_SHUFFLE_NONE, blk_1280[i]);
+    }
+    direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_FRAME_POINTER),
+                   VME_SHUFFLE_NONE, FT_SPAD_BIT_QUEUE);
+    assert(vme_bus_get_display_info(rig.board->vme, slot, 0U, &info));
+    assert(info.width == 1280U && info.height == 1024U);
+
+    free(rgba);
+    rig_destroy(&rig);
+    printf("  [PASS] test_interlaced_bit_weaving_and_dynamic_resolution\n");
+}
+
 int main(void) {
     printf("Running Symbolics FrameThrower (Photon Rev 2 + AVP) unit tests...\n");
     test_milestone_4a_ccu_probe_ramdac_vblank_irq();
@@ -2276,6 +2370,7 @@ int main(void) {
     test_vft0_v2_upgrade_and_pass1_tlv_validation();
     test_mode_latch_truth_table_and_option1b_fault();
     test_hardware_accuracy_dp_fill_global_rora_and_peek();
+    test_interlaced_bit_weaving_and_dynamic_resolution();
     printf("All FrameThrower unit tests PASSED.\n");
     return 0;
 }
