@@ -167,3 +167,23 @@ To unlock the remaining 248 official `*MAIN-QUEUE*` opcodes (S-Paint soft-matte 
 | **4b — Direct Color System** | **`[DONE]`** | **`0x20000000`** (system `8`, dual-head default auto-selecting **4-board `:FOUR-BOARD`** 32 MiB; disjoint from `IVPV` `0xFE000000`, `IVFB` `0xF8000000`, Univision `0x90000000`) or **`0x00000000`** (`--color-primary` CCU auto-selecting **1-board `:SINGLE-BOARD`** 8 MiB) — `remote-drawing-enabled = nil` (8-bit unfolded & 32-bit folded/RGBA) | **Executive/sync & interboard ASQ stub** (`1` `*EXECUTE-WAIT`, `2` `*EXECUTE-INDIRECT`, `3` `*SYNC-INTR-INIT` clearing `VIDEO-CONFIGURATION.SOFT-SPARE`, `4..6` P3 `*INTERBOARD-TEST*` for `CHECK-INTERBOARD-BUS`, `7` `*WAIT-FOR-VERTICAL-RISING-EDGE`, `8` `*WAIT-FOR-VERTICAL-ON`) + 10-word BIT `VIDEO-BLOCK` scanout + `MODE-0` DP/Fill windows + global broadcast (`+0x00700000`). |
 | **4c — Command-Queue HLE** | **`[DONE]`** | **`0x20000000`** (or `0x00000000` with `--color-primary`) — `remote-drawing-enabled = t` | **41-opcode `*MAIN-QUEUE*` Command-Queue HLE**: accelerates exec/sync (`1..8`), core 2D (`9..20`, including 11-word `14` `INTERBOARD-MOVE` and ASQ-verified `BITBLT`/`DRAW-TRIANGLE`), circles (`251..254`), additive 2D (`255..267`), and additive circles (`275..278`) natively in C (retained as `--framethrower-mode auto` stock default). Verified against live Genera 8.3 color demos via [`scripts/test-framethrower-color-demos.py`](../scripts/test-framethrower-color-demos.py). |
 | **4d — Strict 4-Board ASQ LLE & Optional `TMS34082` FPU** | **`[PROPOSED]`** | Same VME bases (`--framethrower-mode auto\|hle\|lle`, `--framethrower-strict`, Phase 2 `--framethrower-fpu`) | **Full 56-bit ASQ LLE** (`XL-8136` + `XL-8137` + `PHOTON ASQ` ASIC + per-board 8× `L1A3686` DPs + planar 8 MiB/board VRAM + P3 FIFOs + per-scanline sync `EXT1`, all 289 stock opcodes, 248 diagnostics, custom microcode), Core ABI v6 (`VmeDeviceOps.peek`/`.on_rebind`), `VFT0` v3 snapshots, `IvoryCheckpoint` COW rewind, and Phase 2 opt-in **TI `TMS34082`** FPU. See [`docs/designs/framethrower-lle-design.md`](designs/framethrower-lle-design.md). |
+
+---
+
+## Progressive `1920×1080p` and `1920×1200p` Sync Programs
+
+[`lisp/xl1200-emu/framethrower-hd-sync.lisp`](../lisp/xl1200-emu/framethrower-hd-sync.lisp) defines physical-hardware-safe progressive `1920×1080p` and `1920×1200p` sync programs for Genera (`FT:DEFINE-SYNC-PROGRAM`, `COLOR:DEF-SYNC-PROGRAM`, and runtime 56-bit ASQ sync microcode synthesis into `FT::*MICROLOAD-CACHE*`):
+
+| Format | Resolution & Refresh | Timing (`H_tot × V_tot`) | Pixel Clock (`16 MHz / N`) | H-Blank (`µs` / 12 MHz ASQ cyc) | Hardware Compatibility |
+|---|---|---|---:|---:|---|
+| `:1080p` | `1920×1080p @ 60 Hz` (CEA-861) | `2200 × 1125` | `148.50 MHz` (`N=237`, `60.01 Hz`) | `280 px` / `1.89 µs` / `22.6 cyc` | 4-board 32 bpp / 1-board 8 bpp (`170 MHz` Bt461 RAMDAC) |
+| `:1080p50` | `1920×1080p @ 50 Hz` | `2120 × 1125` | `119.25 MHz` (`N=284`, `50.08 Hz`) | `200 px` / `1.68 µs` / `20.1 cyc` | `135 MHz` Bt461 RAMDAC & 1-board 32 bpp folded (`≤ 120 MHz`, `2.07M ≤ 2.10M` px) |
+| `:1200p` (`:1200p55`) | `1920×1200p @ 55 Hz` | `2200 × 1235` | `149.44 MHz` (`N=236`, `54.90 Hz`) | `280 px` / `1.87 µs` / `22.5 cyc` | 4-board 32 bpp / 1-board 8 bpp (`170 MHz` Bt461 RAMDAC) |
+| `:1200p50` | `1920×1200p @ 50 Hz` | `2120 × 1235` | `130.91 MHz` (`N=259`, `50.02 Hz`) | `200 px` / `1.53 µs` / `18.3 cyc` | 4-board 32 bpp / 1-board 8 bpp (`135 MHz` Bt461 RAMDAC) |
+
+**Why standard `1920×1200p @ 60 Hz` modes are omitted:**
+- **Standard CVT `1920×1200p60`** (`193.62 MHz`) exceeds the Photon VCO ceiling (`160 MHz`), pixel data path ceiling (`155 MHz`), and `FT::GET-CLOCK-DIVISOR` (`> 160 MHz`).
+- **CVT-RB v1 `1920×1200p60`** (`154.13 MHz`, `160 px` H-blank = `1.038 µs` = `12.5` ASQ cycles) is shorter than a worst-case split VDRAM shift-register transfer (`~16` cycles = `1.33 µs` @ 12 MHz); **CVT-RB v2** (`80 px` = `0.540 µs`) cannot even complete a normal shift-register load.
+- **1-board 32 bpp folded mode** (`2048×1024` VRAM, `120 MHz` analog cap) cannot hold `1920×1200` (`2.30M > 2.10M` px) and supports `1920×1080p` only at `≤ 50 Hz` (`:1080p50`).
+
+Because synthesized sync microcode has a novel hash outside stock ROM records, `--framethrower-mode auto` automatically latches into ASQ LLE when any of these modes is selected.

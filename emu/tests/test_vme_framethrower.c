@@ -2432,6 +2432,70 @@ static void test_interlaced_bit_weaving_and_dynamic_resolution(void) {
     printf("  [PASS] test_interlaced_bit_weaving_and_dynamic_resolution\n");
 }
 
+static void test_progressive_1080p_and_1200p_scanout(void) {
+    TestRig rig;
+    rig_init(&rig);
+
+    const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE;
+    FrameThrowerConfig cfg;
+    vme_framethrower_config_init(&cfg);
+    cfg.boards = VME_FRAMETHROWER_BOARDS_4;
+    uint32_t slot = 0U;
+    assert(vme_framethrower_attach_config(rig.board, base, &cfg, &slot) == IVORY_OK);
+
+    /* Configure global MODE-2 (PIXEL) for direct 32-bit VRAM writes across 4 boards */
+    direct_write32(rig.mem, ft_global_addr(base, FT_DEV_DISP_MEM_MODE_0 + 2U),
+                   VME_SHUFFLE_NONE, FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+    const uint32_t v_tl = UINT32_C(0x002010FF); /* R=FF, G=10, B=20 */
+    const uint32_t v_tr = UINT32_C(0x0020FF10); /* R=10, G=FF, B=20 */
+    const uint32_t v_bl = UINT32_C(0x00FF1020); /* R=20, G=10, B=FF */
+    const uint32_t v_br = UINT32_C(0x0010FFFF); /* R=FF, G=FF, B=10 */
+    const uint32_t c_tl = ft_pack_argb(0xFFU, 0x10U, 0x20U);
+    const uint32_t c_tr = ft_pack_argb(0x10U, 0xFFU, 0x20U);
+    const uint32_t c_bl = ft_pack_argb(0x20U, 0x10U, 0xFFU);
+    const uint32_t c_br = ft_pack_argb(0xFFU, 0xFFU, 0x10U);
+
+    const uint32_t max_px = 1920U * 1200U;
+    uint32_t *rgba = (uint32_t *)calloc(max_px, sizeof(uint32_t));
+    assert(rgba != NULL);
+
+    const uint32_t heights[2] = { 1080U, 1200U };
+    for (uint32_t t = 0U; t < 2U; t++) {
+        const uint32_t h = heights[t];
+        /* Progressive 1920xh: inc=0x3C (60 words = 1920 px), len=0x76 ((118+2)*16 = 1920 px),
+         * w6=2 (1x vertical zoom in half-line units), lines=h. */
+        const uint32_t blk[10] = {
+            UINT32_C(0xB0000000), 0x3CU, 0x76U, 0U, 0U, 0U, 2U, 0x00U, h, FT_SPAD_BIT_QUEUE
+        };
+        for (uint32_t i = 0U; i < 10U; i++) {
+            direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_QUEUE + i),
+                           VME_SHUFFLE_NONE, blk[i]);
+        }
+        direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_FRAME_POINTER),
+                       VME_SHUFFLE_NONE, FT_SPAD_BIT_QUEUE);
+
+        /* Write 4 corner markers in pixel-mode segment 2 */
+        direct_write32(rig.mem, ft_mode_addr(base, 2U, 0U * 1920U + 0U),          VME_SHUFFLE_NONE, v_tl);
+        direct_write32(rig.mem, ft_mode_addr(base, 2U, 0U * 1920U + 1919U),       VME_SHUFFLE_NONE, v_tr);
+        direct_write32(rig.mem, ft_mode_addr(base, 2U, (h - 1U) * 1920U + 0U),    VME_SHUFFLE_NONE, v_bl);
+        direct_write32(rig.mem, ft_mode_addr(base, 2U, (h - 1U) * 1920U + 1919U), VME_SHUFFLE_NONE, v_br);
+
+        VmeDisplayInfo info;
+        assert(vme_bus_get_display_info(rig.board->vme, slot, 0U, &info));
+        assert(info.width == 1920U && info.height == h && info.bpp == 32U);
+
+        assert(vme_bus_render_rgba(rig.board->vme, slot, 0U, rgba, max_px));
+        assert(rgba[0U * 1920U + 0U]          == c_tl);
+        assert(rgba[0U * 1920U + 1919U]       == c_tr);
+        assert(rgba[(h - 1U) * 1920U + 0U]    == c_bl);
+        assert(rgba[(h - 1U) * 1920U + 1919U] == c_br);
+    }
+
+    free(rgba);
+    rig_destroy(&rig);
+    printf("  [PASS] test_progressive_1080p_and_1200p_scanout\n");
+}
+
 int main(void) {
     printf("Running Symbolics FrameThrower (Photon Rev 2 + AVP) unit tests...\n");
     test_milestone_4a_ccu_probe_ramdac_vblank_irq();
@@ -2444,6 +2508,7 @@ int main(void) {
     test_mode_latch_truth_table_and_option1b_fault();
     test_hardware_accuracy_dp_fill_global_rora_and_peek();
     test_interlaced_bit_weaving_and_dynamic_resolution();
+    test_progressive_1080p_and_1200p_scanout();
     printf("All FrameThrower unit tests PASSED.\n");
     return 0;
 }
