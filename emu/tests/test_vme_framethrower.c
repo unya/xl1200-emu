@@ -2343,7 +2343,7 @@ static void test_interlaced_bit_weaving_and_dynamic_resolution(void) {
 
     /* Switch BIT to progressive 1280x1024 (len=0x4E -> (78+2)*16=1280, lines=1024) */
     const uint32_t blk_1280[10] = {
-        UINT32_C(0xB0000000), 0x28U, 0x4EU, 0U, 0U, 0U, 1U, 0x00U, 1024U, FT_SPAD_BIT_QUEUE
+        UINT32_C(0xB0000000), 0x28U, 0x4EU, 0U, 0U, 0U, 2U, 0x00U, 1024U, FT_SPAD_BIT_QUEUE
     };
     for (uint32_t i = 0U; i < 10U; i++) {
         direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_QUEUE + i),
@@ -2353,6 +2353,79 @@ static void test_interlaced_bit_weaving_and_dynamic_resolution(void) {
                    VME_SHUFFLE_NONE, FT_SPAD_BIT_QUEUE);
     assert(vme_bus_get_display_info(rig.board->vme, slot, 0U, &info));
     assert(info.width == 1280U && info.height == 1024U);
+
+    /* Rho-shaped (lollipop) Zenith BIT chain (0x1000 -> 0x100A -> 0x100A) with
+     * dual-pixel-clock (PIXEL_CLK_SEL=2) and w6=2 (half-line y_zoom = 1x):
+     * must strip transient prefix 0x1000 (height=788, NOT 1576) and render 1x vertically. */
+    const uint32_t vc_dual = FT_VC_RESET_VIDEO_N | (2U << 8);
+    direct_write32(rig.mem, ft_global_addr(base, FT_DEV_VIDEO_CONFIG), VME_SHUFFLE_NONE, vc_dual);
+    const uint32_t blk_zen0[10] = {
+        UINT32_C(0xB0000000), 0x28U, 0x4EU, 0U, 0U, 0U, 2U, 0x00U, 788U, FT_SPAD_BIT_QUEUE + 10U
+    };
+    const uint32_t blk_zen1[10] = {
+        UINT32_C(0xB0000000), 0x28U, 0x4EU, 0U, 0U, 0U, 2U, 0x00U, 788U, FT_SPAD_BIT_QUEUE + 10U
+    };
+    for (uint32_t i = 0U; i < 10U; i++) {
+        direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_QUEUE + i),
+                       VME_SHUFFLE_NONE, blk_zen0[i]);
+        direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_QUEUE + 10U + i),
+                       VME_SHUFFLE_NONE, blk_zen1[i]);
+    }
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 0U * 1280U + 0U), VME_SHUFFLE_NONE, c_y0_l);
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 1U * 1280U + 0U), VME_SHUFFLE_NONE, c_y1_l);
+    direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_FRAME_POINTER),
+                   VME_SHUFFLE_NONE, FT_SPAD_BIT_QUEUE);
+    assert(vme_bus_get_display_info(rig.board->vme, slot, 0U, &info));
+    assert(info.width == 1280U && info.height == 788U);
+    assert(vme_bus_render_rgba(rig.board->vme, slot, 0U, rgba, max_px));
+    assert(rgba[0U * 1280U + 0U] == ft_pack_argb(0xE0U, 0x10U, 0x20U));
+    assert(rgba[1U * 1280U + 0U] == ft_pack_argb(0x20U, 0x10U, 0xE0U));
+
+    /* NTSC 640x484i with :pixel-clock-divisor 2 (xzoom=2 clock oversampling: w5=1,
+     * inc=0x28 -> row_px=640, len=0x26 -> mem_w=640): must factor out oversampling so
+     * right edge pixel x=639 renders unclipped at 1:1 in a 640-wide framebuffer. */
+    const uint32_t ntsc_odd[10] = {
+        UINT32_C(0xB0000014), 0x28U, 0x26U, 0U, 0U, 1U, 1U, 0x00U, 271U, bp_even
+    };
+    const uint32_t ntsc_even[10] = {
+        UINT32_C(0xB0000000), 0x28U, 0x26U, 0U, 0U, 1U, 1U, 0x00U, 272U, bp_odd
+    };
+    for (uint32_t i = 0U; i < 10U; i++) {
+        direct_write32(rig.mem, ft_global_addr(base, bp_odd + i),  VME_SHUFFLE_NONE, ntsc_odd[i]);
+        direct_write32(rig.mem, ft_global_addr(base, bp_even + i), VME_SHUFFLE_NONE, ntsc_even[i]);
+    }
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 0U * 640U + 0U),   VME_SHUFFLE_NONE, c_y0_l);
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 0U * 640U + 639U), VME_SHUFFLE_NONE, c_y0_r);
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 1U * 640U + 639U), VME_SHUFFLE_NONE, c_y1_r);
+    direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_FRAME_POINTER),
+                   VME_SHUFFLE_NONE, bp_odd);
+    assert(vme_bus_get_display_info(rig.board->vme, slot, 0U, &info));
+    assert(info.width == 640U && info.height == 543U);
+    assert(vme_bus_render_rgba(rig.board->vme, slot, 0U, rgba, max_px));
+    assert(rgba[0U * 640U + 0U]   == ft_pack_argb(0xE0U, 0x10U, 0x20U));
+    assert(rgba[0U * 640U + 639U] == ft_pack_argb(0x10U, 0xE0U, 0x20U));
+    assert(rgba[1U * 640U + 639U] == ft_pack_argb(0xE0U, 0xE0U, 0x10U));
+
+    /* Genuine 2x user X-zoom (progressive 1280px row_px, mem_w=640, w5=1 -> 2x):
+     * must preserve 2x zoom and width=1280. */
+    const uint32_t blk_zoom2[10] = {
+        UINT32_C(0xB0000000), 0x28U, 0x26U, 0U, 0U, 1U, 2U, 0x00U, 256U, FT_SPAD_BIT_QUEUE
+    };
+    for (uint32_t i = 0U; i < 10U; i++) {
+        direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_QUEUE + i),
+                       VME_SHUFFLE_NONE, blk_zoom2[i]);
+    }
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 0U * 1280U + 0U), VME_SHUFFLE_NONE, c_y0_l);
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 0U * 1280U + 1U), VME_SHUFFLE_NONE, c_y0_r);
+    direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_FRAME_POINTER),
+                   VME_SHUFFLE_NONE, FT_SPAD_BIT_QUEUE);
+    assert(vme_bus_get_display_info(rig.board->vme, slot, 0U, &info));
+    assert(info.width == 1280U && info.height == 256U);
+    assert(vme_bus_render_rgba(rig.board->vme, slot, 0U, rgba, max_px));
+    assert(rgba[0] == ft_pack_argb(0xE0U, 0x10U, 0x20U));
+    assert(rgba[1] == ft_pack_argb(0xE0U, 0x10U, 0x20U));
+    assert(rgba[2] == ft_pack_argb(0x10U, 0xE0U, 0x20U));
+    assert(rgba[3] == ft_pack_argb(0x10U, 0xE0U, 0x20U));
 
     free(rgba);
     rig_destroy(&rig);

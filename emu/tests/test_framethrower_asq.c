@@ -4180,6 +4180,142 @@ static void test_asq_4b_barrier_race_and_p3_stall_ext1(void) {
     printf("  [PASS] test_asq_4b_barrier_race_and_p3_stall_ext1 (staggered 4B barrier 3-way + P3_WAIT_RX EXT1 preemption)\n");
 }
 
+static void test_asq_backplane_sync_frame_reset_and_active_height(void) {
+    /* Regression test for Zenith-style 4-board backplane sync (broad composite V-sync
+     * without ASQ_SYNC_VERT_FLAG, post-serration FRAME RESET IN propagation from Master
+     * Board 1 to Slave Boards 0/2/3, and exact visible height clamping from blank_timing). */
+    AsqRig rig;
+    memset(&rig, 0, sizeof(rig));
+    rig.board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    rig.mem   = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    assert(rig.board != NULL && rig.mem != NULL);
+    merlin_init(rig.board, true);
+    assert(ivory_mem_init(rig.mem, 4096U, rig.board) == IVORY_OK);
+    assert(merlin_io_write(rig.board, MERLIN_VME_DIRECT_AM_PMA,
+                           ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U)) == IVORY_OK);
+
+    FrameThrowerConfig cfg;
+    vme_framethrower_config_init(&cfg);
+    cfg.boards         = VME_FRAMETHROWER_BOARDS_4;
+    cfg.width          = 0U; /* Auto-size from BIT + Sync Engine active lines */
+    cfg.height         = 0U;
+    cfg.ccu_primary    = false;
+    cfg.mode           = FT_MODE_LLE;
+    cfg.strict_hazards = false;
+    cfg.fpu_enabled    = false;
+    rig.base           = VME_FRAMETHROWER_DEFAULT_BASE;
+    rig.num_photons    = 4U;
+    assert(vme_framethrower_attach_config(rig.board, rig.base, &cfg, &rig.slot) == IVORY_OK);
+
+    /* Configure Board 1 as P3 backplane sync master (<2>), Boards 0/2/3 as backplane slaves (<1>|<0>). */
+    vme_wr32(&rig, ft_local(rig.base, 1U, FT_DEV_VIDEO_CONFIG),
+             FT_VC_RESET_VIDEO_N | FT_VC_BP_SYNC_OUT_ENA | FT_VC_XSYNC_OUT);
+    for (uint32_t b = 0U; b < 4U; b++) {
+        if (b == 1U) {
+            continue;
+        }
+        vme_wr32(&rig, ft_local(rig.base, b, FT_DEV_VIDEO_CONFIG),
+                 FT_VC_RESET_VIDEO_N | FT_VC_GENLOCK_ENA | FT_VC_SYNC_SRC_BACKPLANE);
+    }
+
+    /* Program a BIT block with total lines = 90 (including vblank) while active unblanked = 70. */
+    const uint32_t bit_blk[10] = {
+        UINT32_C(0xB0000000), 0x28U, 0x4EU, 0U, 0U, 0U, 2U, 0x00U, 90U, FT_SPAD_BIT_QUEUE
+    };
+    for (uint32_t i = 0U; i < 10U; i++) {
+        vme_wr32(&rig, ft_local(rig.base, 0U, FT_SPAD_BIT_QUEUE + i), bit_blk[i]);
+    }
+    vme_wr32(&rig, ft_local(rig.base, 0U, FT_SPAD_BIT_FRAME_POINTER), FT_SPAD_BIT_QUEUE);
+
+    /* Board 1 microcode:
+     *   - Start Sync Engine: sync_on=0x20 (16 ASQ cycles/line), intr_on=0x10, VERT=0
+     *   - Run 70 unblanked active lines (blank_timing=0x00020010, sync_timing=0x00040020)
+     *   - Run 4 broad V-sync lines (blank_timing=0x00010001, sync_timing=0x001C0020, VERT=0)
+     *   - Return to narrow H-sync (sync_timing=0x00040020) -> post-serration FRAME_RESET pulses! */
+    {
+        uint32_t p = 0x0000U;
+        ft_put_ucode(&rig, 1U, p++, XL_CONT(IPU_LDHI(1U, 0x0040U)), 0U);
+        ft_put_ucode(&rig, 1U, p++, XL_CONT(IPU_MHWHI(1U, 0x0004U)), B1_ALT_AD_WR(0x02U));
+        ft_put_ucode(&rig, 1U, p++, XL_CONT(IPU_LDHI(2U, 0x0010U)), 0U);
+        ft_put_ucode(&rig, 1U, p++, XL_CONT(IPU_MHWHI(2U, 0x0002U)), B1_ALT_AD_WR(0x04U));
+        ft_put_ucode(&rig, 1U, p++, XL_CONT(IPU_LDHI(3U, 0x0010U)), B1_ALT_AD_WR(0x00U));
+        ft_put_ucode(&rig, 1U, p++, XL_CONT(IPU_LDHI(10U, 0U)), 0U);
+        /* Set IBR = 0x80000100, SSR = TOS(31) | MEN(bit26) | EXT1EN(bit25) = 0xFE000000 */
+        ft_put_ucode(&rig, 1U, p++, XL_CONT(IPU_LDHI(4U, 0x0100U)), 0U);
+        ft_put_ucode(&rig, 1U, p++, XL_CONT(IPU_MHWHI(4U, 0x8000U)), 0U);
+        ft_put_ucode(&rig, 1U, p++, XL_MOV_TO_IBR(4U), 0U);
+        ft_put_ucode(&rig, 1U, p++, XL_CONT(IPU_LDHI(4U, 0x0000U)), 0U);
+        ft_put_ucode(&rig, 1U, p++, XL_CONT(IPU_MHWHI(4U, 0xFE00U)), 0U);
+        ft_put_ucode(&rig, 1U, p++, XL_MOV_TO_SSR(4U), 0U);
+        ft_put_ucode(&rig, 1U, p,   XL_BR(0), 0U);
+        ft_put_ucode(&rig, 1U, p + 1U, XL_CONT(XL_OP_NOP), 0U);
+
+        /* EXT1 vector at 0x0104 (IBR=0x80000100 + 4) */
+        uint32_t ip = 0x0104U;
+        ft_put_ucode(&rig, 1U, ip++, XL_CONT(XL_OP_NOP), B1_SYNC_ACK);
+        ft_put_ucode(&rig, 1U, ip++, XL_CONT(IPU_ADDI(10U, 10U, 1U)), 0U);
+        ft_put_ucode(&rig, 1U, ip++, XL_CONT(IPU_LDHI(11U, 71U)), 0U);
+        /* subc0 sets T = (res != 0): bt skips when R10 != 71; EXT1 #71 blanks SYNC ON #71 -> 70 lines */
+        ft_put_ucode(&rig, 1U, ip++, XL_BT(5U, IPU_SUBC0(12U, 10U, 11U)), 0U);
+        ft_put_ucode(&rig, 1U, ip++, XL_CONT(IPU_LDHI(12U, 0x0001U)), 0U);
+        ft_put_ucode(&rig, 1U, ip++, XL_CONT(IPU_MHWHI(12U, 0x0001U)), B1_ALT_AD_WR(0x04U));
+        ft_put_ucode(&rig, 1U, ip++, XL_CONT(IPU_LDHI(12U, 0x0040U)), 0U);
+        ft_put_ucode(&rig, 1U, ip++, XL_CONT(IPU_MHWHI(12U, 0x0038U)), B1_ALT_AD_WR(0x02U));
+        ft_put_ucode(&rig, 1U, ip++, XL_CONT(IPU_LDHI(11U, 75U)), 0U);
+        ft_put_ucode(&rig, 1U, ip++, XL_BT(3U, IPU_SUBC0(12U, 10U, 11U)), 0U);
+        ft_put_ucode(&rig, 1U, ip++, XL_CONT(IPU_LDHI(12U, 0x0040U)), 0U);
+        ft_put_ucode(&rig, 1U, ip++, XL_CONT(IPU_MHWHI(12U, 0x0004U)), B1_ALT_AD_WR(0x02U));
+        ft_put_ucode(&rig, 1U, ip++, XL_RFI0, 0U);
+        ft_put_ucode(&rig, 1U, ip++, XL_RFI1, 0U);
+    }
+
+    /* Slave Boards 0, 2, 3: continuously read FT_DEV_VIDEO_CONFIG (0x40380),
+     * accumulate OR of observed bits in R10, and store to local scratchpad 0x0031. */
+    const uint32_t ipu_or_10_3 = (UINT32_C(5) << 21) | (10U << 16) | (10U << 11) |
+                                 (UINT32_C(0x8) << 6) | 3U; /* OR r10, r10, r3 */
+    for (uint32_t b = 0U; b < 4U; b++) {
+        if (b == 1U) {
+            continue;
+        }
+        uint32_t p = 0x0000U;
+        ft_put_ucode(&rig, b, p++, XL_CONT(IPU_LDHI(1U, 0x0380U)), 0U);
+        ft_put_ucode(&rig, b, p++, XL_CONT(IPU_MHWHI(1U, 0x0004U)), 0U);
+        ft_put_ucode(&rig, b, p++, XL_CONT(IPU_LDHI(2U, 0x0031U)), 0U);
+        ft_put_ucode(&rig, b, p++, XL_CONT(IPU_LDHI(10U, 0U)), 0U);
+        uint32_t loop = p;
+        ft_put_ucode(&rig, b, p++, XL_CONT(IPU_ADR(1U, 0U)), B1_LOC_RD);
+        ft_put_ucode(&rig, b, p++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(&rig, b, p++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(&rig, b, p++, XL_CONT(XL_OP_NOP), 0U);
+        ft_put_ucode(&rig, b, p++, XL_LD(3U, XL_OP_NOP), 0U);
+        ft_put_ucode(&rig, b, p++, XL_CONT(ipu_or_10_3), 0U);
+        ft_put_ucode(&rig, b, p++, XL_CONT(IPU_ADR(2U, 0U)), 0U);
+        ft_put_ucode(&rig, b, p++, XL_ST(IPU_MOV(10U, 10U)), B1_LOC_WR);
+        ft_put_ucode(&rig, b, p,   XL_BR((int32_t)loop - (int32_t)p), 0U);
+        p++;
+        ft_put_ucode(&rig, b, p++, XL_CONT(XL_OP_NOP), 0U);
+    }
+
+    ft_start_asq_all(&rig);
+    /* 82 scanlines * 32 ASQ cycles/line = 2624 cycles; step 3500 cycles. */
+    vme_framethrower_step_cycles(rig.board, 3500U);
+
+    /* Verify Slave Board 0 observed Master Board 1's VERTICAL, FRAME_RESET, SYNC_PRESENT, XSYNC! */
+    uint32_t obs_vc = vme_rd32(&rig, ft_local(rig.base, 0U, 0x0031U));
+    assert((obs_vc & FT_VC_SYNC_PRESENT) != 0U);
+    assert((obs_vc & FT_VC_VERTICAL) != 0U);
+    assert((obs_vc & FT_VC_FRAME_RESET) != 0U);
+    assert((obs_vc & FT_VC_BACKPLANE_XSYNC) != 0U);
+
+    /* Verify active display height clamped from BIT nlines=90 to exact unblanked 70! */
+    VmeDisplayInfo info;
+    assert(vme_bus_get_display_info(rig.board->vme, rig.slot, 0U, &info));
+    assert(info.width == 1280U && info.height == 70U);
+
+    rig_close(&rig);
+    printf("  [PASS] test_asq_backplane_sync_frame_reset_and_active_height (broad V-sync, P3 FRAME_RESET, active height=70)\n");
+}
+
 /* ========================================================================== *
  * MAIN                                                                       *
  * ========================================================================== */
@@ -4203,6 +4339,7 @@ int main(void) {
     test_asq_jit_avx512_3way_differential();
     test_asq_fill_mask_ras_wr_ext1_preempt();
     test_asq_4b_barrier_race_and_p3_stall_ext1();
+    test_asq_backplane_sync_frame_reset_and_active_height();
 
     /* Section B: Authentic Genera corpus runners (clean SKIP when assets absent) */
     test_corpus_ifep_sync_runner();

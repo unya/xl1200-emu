@@ -1932,12 +1932,37 @@ static bool ft_board_dev_read_word(FrameThrowerCard *card, uint32_t slot,
     case FT_DEV_VIDEO_BACKTIMING:
         *out = pb->video_backtiming;
         return true;
-    case FT_DEV_VIDEO_CONFIG:
+    case FT_DEV_VIDEO_CONFIG: {
         if (!from_asq && !is_peek && card->lle_active && ft_asq_is_running(card)) {
             ft_step_lle_catchup(card, FT_POLL_CATCHUP_CYCLES);
         }
-        *out = (pb->video_config | FT_VC_SYNC_PRESENT) & ~FT_VC_CLOCK_ERROR;
+        uint32_t vc = (pb->video_config | FT_VC_SYNC_PRESENT) & ~FT_VC_CLOCK_ERROR;
+        /* Per Photon local §6.10: when SYNC SOURCE SELECT (<1>) selects P3 backplane
+         * composite sync, status bits <28:24> mirror the board asserting BACKPLANE SYNC
+         * OUTPUT ENA (<2>) (Board 1 on 4-board setups). */
+        if (card->num_photons > 1U && (vc & FT_VC_SYNC_SRC_BACKPLANE) != 0U) {
+            const PhotonBoard *master = NULL;
+            for (uint32_t b = 0U; b < card->num_photons; b++) {
+                if ((card->boards[b].video_config & FT_VC_BP_SYNC_OUT_ENA) != 0U) {
+                    master = &card->boards[b];
+                    break;
+                }
+            }
+            if (master != NULL) {
+                uint32_t bp_bits = (master->video_config &
+                                    (FT_VC_EVEN_FIELD | FT_VC_VERTICAL |
+                                     FT_VC_FRAME_RESET | FT_VC_SYNC_PRESENT));
+                if ((master->video_config & FT_VC_XSYNC_OUT) != 0U) {
+                    bp_bits |= FT_VC_BACKPLANE_XSYNC;
+                }
+                vc = (vc & ~(FT_VC_EVEN_FIELD | FT_VC_VERTICAL |
+                             FT_VC_FRAME_RESET | FT_VC_SYNC_PRESENT |
+                             FT_VC_BACKPLANE_XSYNC)) | bp_bits;
+            }
+        }
+        *out = vc;
         return true;
+    }
     case FT_DEV_DEBUG_MEMORY:
         *out = ft_debug_mem_read(pb, is_peek);
         return true;
@@ -2234,6 +2259,7 @@ static bool ft_board_dev_write_word(FrameThrowerCard *card, uint32_t slot,
             pb->line_start_1  = 0U;
             pb->line_length_0 = 0U;
             pb->line_length_1 = 0x03U;
+            card->scanline_accum = 0U;
         }
         return true;
     }
@@ -3357,27 +3383,28 @@ typedef struct FtBitChain {
 static void ft_parse_bit_chain(const FrameThrowerCard *card, uint32_t start_bp,
                                FtBitChain *out) {
     memset(out, 0, sizeof(*out));
-    bool quad_px_clk = (((card->boards[0].video_config >> 8) & 3U) == 3U);
-    bool ccu_1bit    = ft_is_ccu_1bit_mode(card);
-    bool mb          = ft_is_multiboard(card);
+    bool ccu_1bit = ft_is_ccu_1bit_mode(card);
+    bool mb       = ft_is_multiboard(card);
 
+    uint32_t addrs[64];
     uint32_t bp = start_bp;
     for (uint32_t blk = 0U; blk < 64U; blk++) {
         if (bp + 10U > FT_SPAD_WORDS) {
             break;
         }
         FtBitBlockDesc *d = &out->blocks[out->count];
+        addrs[out->count] = bp;
         d->vid_addr = ft_spad_get(card, bp + 0U);
         d->vid_inc  = ft_spad_get(card, bp + 1U);
         d->line_len = ft_spad_get(card, bp + 2U);
         d->lstart   = (int32_t)ft_spad_get(card, bp + 3U);
         d->pan_x    = ft_spad_get(card, bp + 4U) & 0x1FU;
         d->x_zoom   = (ft_spad_get(card, bp + 5U) & 0xFFU) + 1U;
+        /* BIT word 6 stores y_zoom in half-lines: Photon sync microcode decrements
+         * r22 by 2 per scanline (`addic.gt r22, r22, -2`), advancing VRAM when <= 0
+         * (so w6=1 interlaced and w6=2 progressive are both 1x, regardless of pixel clock). */
         uint32_t yz = ft_spad_get(card, bp + 6U);
-        if (quad_px_clk && yz >= 2U) {
-            yz >>= 1;
-        }
-        d->y_zoom   = (yz == 0U) ? 1U : yz;
+        d->y_zoom   = (yz == 0U) ? 2U : yz;
         uint32_t mm = ft_spad_get(card, bp + 7U);
         d->vdp2     = mm & 0xFFU;
         d->vdp3     = (mm >> 8) & 0x0FU;
@@ -3387,7 +3414,26 @@ static void ft_parse_bit_chain(const FrameThrowerCard *card, uint32_t start_bp,
         uint32_t next_bp = ft_spad_get(card, bp + 9U) & (FT_SPAD_WORDS - 1U);
 
         out->count++;
-        if (next_bp == start_bp || next_bp == bp || next_bp < FT_SPAD_BIT_QUEUE) {
+        if (next_bp < FT_SPAD_BIT_QUEUE) {
+            break;
+        }
+        /* Detect cycle closure (including rho-shaped transition chains such as
+         * 0x1000 -> 0x100A -> 0x100A): strip any transient non-cycle prefix so only
+         * the steady-state display frame cycle is scanned out. */
+        bool found_loop = false;
+        for (uint32_t prev = 0U; prev < out->count; prev++) {
+            if (addrs[prev] == next_bp) {
+                if (prev > 0U) {
+                    uint32_t keep = out->count - prev;
+                    memmove(&out->blocks[0], &out->blocks[prev],
+                            (size_t)keep * sizeof(out->blocks[0]));
+                    out->count = keep;
+                }
+                found_loop = true;
+                break;
+            }
+        }
+        if (found_loop) {
             break;
         }
         bp = next_bp;
@@ -3463,22 +3509,62 @@ static void ft_parse_bit_chain(const FrameThrowerCard *card, uint32_t start_bp,
     uint32_t max_w   = 0U;
     uint32_t total_h = 0U;
     for (uint32_t i = 0U; i < out->count; i++) {
-        const FtBitBlockDesc *d = &out->blocks[i];
+        FtBitBlockDesc *d = &out->blocks[i];
         total_h += d->nlines;
         if (!d->is_black) {
             uint32_t ll = d->line_len & 0x3FFU;
             if (ll < 0x300U) {
                 uint32_t grp_px    = d->folded ? 4U : 16U;
+                uint32_t grp_shift = d->folded ? 3U : 5U;
+                uint32_t mem_w     = (ll + 2U) * grp_px;
+                uint32_t row_words = out->interlaced ? (d->vid_inc >> 1) : d->vid_inc;
+                uint32_t row_px    = row_words << grp_shift;
+                /* Low-frequency formats (NTSC/PAL :pixel-clock-divisor 2 or 1) run the
+                 * DAC/VCO at 2x or 4x the logical pixel clock and set VDP X-ZOOM as a
+                 * clock divider (mem_w * x_zoom > row_px). Factor out clock oversampling
+                 * while preserving genuine user zoom (mem_w * x_zoom <= row_px). */
+                if (d->x_zoom > 1U && mem_w >= 64U && row_px >= 64U &&
+                    mem_w * d->x_zoom > row_px) {
+                    uint32_t eff_z = row_px / mem_w;
+                    if (eff_z < 1U) {
+                        eff_z = 1U;
+                    }
+                    if (eff_z < d->x_zoom) {
+                        d->x_zoom = eff_z;
+                    }
+                }
                 uint32_t lstart_px = (d->lstart > 0) ? ((uint32_t)d->lstart * grp_px) : 0U;
-                uint32_t vis_w     = lstart_px + (ll + 2U) * grp_px;
+                uint32_t vis_w     = lstart_px + mem_w * d->x_zoom;
                 if (vis_w >= 64U && vis_w <= FT_MAX_WIDTH && vis_w > max_w) {
                     max_w = vis_w;
                 }
             }
         }
     }
-    out->frame_width  = max_w;
-    out->frame_height = (total_h >= 64U && total_h <= FT_MAX_HEIGHT) ? total_h : 0U;
+    out->frame_width = max_w;
+    /* BIT nlines includes vertical blanking/2H sync ticks (e.g. 1072 for 1280x1024p,
+     * 577+578=1155 for 1920x1024i, 788 for 1280x720p). When the LLE Sync Engine has
+     * measured exact unblanked active lines (blank_on != blank_off) in scanline_accum,
+     * clamp frame height to the true visible active raster height. */
+    uint32_t vis_h = total_h;
+    if (card->lle_active) {
+        uint32_t vis_last = (uint32_t)(card->scanline_accum & FT_SLA_VIS_LAST_MASK);
+        uint32_t vis_prev = (uint32_t)((card->scanline_accum & FT_SLA_VIS_PREV_MASK) >>
+                                       FT_SLA_VIS_PREV_SHIFT);
+        if (vis_last >= 64U && vis_last <= FT_MAX_HEIGHT) {
+            uint32_t active_h = vis_last;
+            if (out->interlaced) {
+                active_h = (vis_prev >= 64U && vis_prev <= FT_MAX_HEIGHT)
+                               ? (vis_prev + vis_last)
+                               : (vis_last * 2U);
+            }
+            if (active_h >= 64U && active_h <= FT_MAX_HEIGHT &&
+                (total_h == 0U || active_h <= total_h)) {
+                vis_h = active_h;
+            }
+        }
+    }
+    out->frame_height = (vis_h >= 64U && vis_h <= FT_MAX_HEIGHT) ? vis_h : 0U;
 }
 
 static void ft_active_display_dims(const FrameThrowerCard *card,
@@ -3580,6 +3666,8 @@ static void ft_render_bit_field(const FrameThrowerCard *card, const FtBitChain *
             }
         }
 
+        int32_t  y_acc = (int32_t)d->y_zoom;
+        uint32_t sy    = 0U;
         for (uint32_t ly = 0U; ly < d->nlines && y_out < h; ly++, y_out += y_step) {
             uint32_t *dst_row = rgba_out + (size_t)y_out * (size_t)w;
             if (d->is_black || draw_w == 0U) {
@@ -3591,7 +3679,6 @@ static void ft_render_bit_field(const FrameThrowerCard *card, const FtBitChain *
             for (uint32_t x = 0U; x < lstart_px; x++) {
                 dst_row[x] = UINT32_C(0xFF000000);
             }
-            uint32_t  sy     = (d->y_zoom == 1U) ? ly : (ly / d->y_zoom);
             uint32_t  row_px = raw_base + sy * stride_px;
             uint32_t *vis_dst = dst_row + lstart_px;
             if (indexed_8b) {
@@ -3606,6 +3693,14 @@ static void ft_render_bit_field(const FrameThrowerCard *card, const FtBitChain *
             }
             for (uint32_t x = lstart_px + draw_w; x < w; x++) {
                 dst_row[x] = UINT32_C(0xFF000000);
+            }
+            y_acc -= 2;
+            if (y_acc <= 0) {
+                sy++;
+                y_acc += (int32_t)d->y_zoom;
+                if (d->y_zoom < 2U) {
+                    y_acc = (int32_t)d->y_zoom;
+                }
             }
         }
     }

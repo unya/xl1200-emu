@@ -118,6 +118,23 @@ extern void *vme_bus_find_card_ctx_internal(VmeBus *bus, VmeCardKind kind);
 #define FT_ASQ_EXT2_FG               UINT8_C(0x02) /* Framegrabber -> EXT2 (ack: uMISC=7) */
 #define FT_ASQ_EXT4_BUS              UINT8_C(0x04) /* MAIN-CONTROL<19> -> EXT4 (ack: uMISC=4) */
 
+/* Packed sync-separator & active-video line tracker in PhotonAsq.sync_clk_frac
+ * (ABI-preserving: reuses existing serialized 32-bit field with zero struct growth). */
+#define FT_SCF_VIS_CUR_MASK          UINT32_C(0x00000FFF) /* Active unblanked lines in current field */
+#define FT_SCF_VIS_LAST_SHIFT        12U
+#define FT_SCF_VIS_LAST_MASK         UINT32_C(0x00FFF000) /* Latched visible lines of last field */
+#define FT_SCF_FRESET_SHIFT          24U
+#define FT_SCF_FRESET_MASK           UINT32_C(0x0F000000) /* Post-serration hsync counter (FRAME_RESET) */
+#define FT_SCF_PREV_BROAD            (UINT32_C(1) << 28)  /* Prev line had broad V-sync (>50% duty) */
+#define FT_SCF_PREV_UNBLANK          (UINT32_C(1) << 29)  /* Prev line had blank_on != blank_off */
+#define FT_SCF_PREV_VS_ANY           (UINT32_C(1) << 30)  /* Prev line had broad V-sync or VERT flag */
+
+/* Packed last two completed visible field heights in FrameThrowerCard.scanline_accum
+ * (bits <15:0> = latest field visible lines, bits <31:16> = previous field visible lines). */
+#define FT_SLA_VIS_LAST_MASK         UINT64_C(0x0000FFFF)
+#define FT_SLA_VIS_PREV_SHIFT        16U
+#define FT_SLA_VIS_PREV_MASK         UINT64_C(0xFFFF0000)
+
 /* VFT0 snapshot versions & TLV sub-chunk tags */
 #define FT_SNAP_VERSION_V2           UINT32_C(2)
 #define FT_SNAP_VERSION_V3           UINT32_C(3)

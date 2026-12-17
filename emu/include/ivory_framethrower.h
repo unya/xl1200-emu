@@ -159,6 +159,10 @@ extern "C" {
 #define FT_MC_INTERBOARD_FIFO_FULL_N (UINT32_C(1) << 20)
 
 /* VIDEO-CONFIGURATION bitfields */
+#define FT_VC_GENLOCK_ENA            (UINT32_C(1) << 0)
+#define FT_VC_SYNC_SRC_BACKPLANE     (UINT32_C(1) << 1)
+#define FT_VC_BP_SYNC_OUT_ENA        (UINT32_C(1) << 2)
+#define FT_VC_XSYNC_OUT              (UINT32_C(1) << 6)
 #define FT_VC_RESET_VIDEO_N          (UINT32_C(1) << 7)
 #define FT_VC_SOFT_SPARE             (UINT32_C(1) << 14)
 #define FT_VC_CLEAR_CLOCK_ERROR      (UINT32_C(1) << 15)

@@ -490,10 +490,14 @@ static void ft_asq_ad_commit_write(FrameThrowerCard *card, PhotonBoard *pb,
         if ((val & ASQ_SYNC_RESET) != 0U) {
             asq->sync_control   = asq->sync_control_next;
             asq->sync_counter   = 0U;
+            asq->sync_clk_frac  = 0U;
             asq->sync_out       = false;
             asq->blank_out      = false;
             asq->intr_out       = false;
             asq->sync_countdown = UINT32_C(0x80000000);
+            if (card != NULL && pb->slot == 0U) {
+                card->scanline_accum = 0U;
+            }
         } else if ((asq->sync_control & ASQ_SYNC_RESET) != 0U) {
             /* Coming out of sync reset: latch double-buffered timing immediately */
             asq->sync_control   = asq->sync_control_next;
@@ -720,28 +724,20 @@ static void ft_asq_tick_sync_engine(FrameThrowerCard *card, PhotonBoard *pb) {
             asq->sync_out     = true;
             asq->intr_out     = false;
             /* Latch double-buffered sync registers at leading edge of SYNC ON */
-            bool prev_v       = (asq->sync_control & ASQ_SYNC_VERT_FLAG) != 0U;
+            uint32_t prev_blk_tim = asq->blank_timing;
+            uint32_t scf          = asq->sync_clk_frac;
+            uint32_t vis_cur      = scf & FT_SCF_VIS_CUR_MASK;
+            uint32_t vis_last     = (scf & FT_SCF_VIS_LAST_MASK) >> FT_SCF_VIS_LAST_SHIFT;
+            uint32_t freset_pipe  = (scf & FT_SCF_FRESET_MASK) >> FT_SCF_FRESET_SHIFT;
+            bool     prev_broad   = (scf & FT_SCF_PREV_BROAD) != 0U;
+            bool     prev_unblk   = (scf & FT_SCF_PREV_UNBLANK) != 0U;
+            bool     prev_v       = ((scf & FT_SCF_PREV_VS_ANY) != 0U) ||
+                                    ((asq->sync_control & ASQ_SYNC_VERT_FLAG) != 0U);
             asq->sync_control = asq->sync_control_next;
             asq->sync_timing  = asq->sync_timing_next;
             asq->blank_timing = asq->blank_timing_next;
-            bool cur_v        = (asq->sync_control & ASQ_SYNC_VERT_FLAG) != 0U;
-            if (cur_v) {
-                pb->video_config |= FT_VC_VERTICAL;
-            } else {
-                pb->video_config &= ~FT_VC_VERTICAL;
-            }
-            pb->video_config |= FT_VC_SYNC_PRESENT;
-            if (!prev_v && cur_v) {
-                /* Rising edge of vertical blanking: toggle field & assert frame reset */
-                pb->video_config ^= FT_VC_EVEN_FIELD;
-                pb->video_config |= FT_VC_FRAME_RESET;
-                if (pb->slot == 0U) {
-                    card->vblank_count++;
-                    card->frame_counter++;
-                }
-            } else if (prev_v && !cur_v) {
-                /* Falling edge of vertical blanking: clear frame reset */
-                pb->video_config &= ~FT_VC_FRAME_RESET;
+            if (asq->blank_timing != prev_blk_tim && asq->idle_parked) {
+                ft_asq_wake_idle(pb);
             }
             /* Refresh cached thresholds if double-buffered regs changed mid-cycle */
             sync_on   = asq->sync_timing & 0x3FFU;
@@ -749,6 +745,91 @@ static void ft_asq_tick_sync_engine(FrameThrowerCard *card, PhotonBoard *pb) {
             blank_on  = asq->blank_timing & 0x3FFU;
             blank_off = (asq->blank_timing >> 16) & 0x3FFU;
             intr_on   = asq->sync_control & ASQ_SYNC_INTR_ON_MASK;
+
+            /* Composite sync separator (local §6.10 & sync §11.2/11.3):
+             * Detect vertical sync from either broad composite sync serration pulses
+             * (sync_off > sync_on / 2, e.g. Zenith 0x16A/0x18E) OR ASQ_SYNC_VERT_FLAG. */
+            bool cur_broad = (sync_on > 0U) && (sync_off * 2U > sync_on);
+            bool cur_vflag = (asq->sync_control & ASQ_SYNC_VERT_FLAG) != 0U;
+            bool cur_v     = cur_broad || cur_vflag;
+            bool cur_unblk = (blank_on != blank_off);
+
+            if (cur_broad) {
+                freset_pipe = 0U;
+            } else if (prev_broad) {
+                freset_pipe = 1U;
+            } else if (freset_pipe > 0U && freset_pipe < 15U) {
+                freset_pipe++;
+            }
+
+            if (cur_v) {
+                pb->video_config |= FT_VC_VERTICAL;
+            } else {
+                pb->video_config &= ~FT_VC_VERTICAL;
+            }
+            pb->video_config |= FT_VC_SYNC_PRESENT;
+            if (!prev_v && cur_v) {
+                /* Rising edge of vertical sync: toggle field & advance frame counters */
+                pb->video_config ^= FT_VC_EVEN_FIELD;
+                if (pb->slot == 0U ||
+                    ((pb->video_config & FT_VC_BP_SYNC_OUT_ENA) != 0U &&
+                     (card->boards[0].video_config & FT_VC_BP_SYNC_OUT_ENA) == 0U)) {
+                    card->vblank_count++;
+                    card->frame_counter++;
+                }
+            }
+            /* Per local §6.10: FRAME RESET IN (<26>) pulses on the 2nd hsync period
+             * after the last vertical serration pulse (and remains asserted across the
+             * 3rd hsync for sync programs like zenith with a 3-line post-serration wait,
+             * as well as during post-serration ASQ_SYNC_VERT_FLAG equalization). */
+            bool frame_reset = (freset_pipe == 2U || freset_pipe == 3U) ||
+                               (cur_vflag && !cur_broad) ||
+                               (!prev_v && cur_v);
+            if (frame_reset) {
+                pb->video_config |= FT_VC_FRAME_RESET;
+            } else {
+                pb->video_config &= ~FT_VC_FRAME_RESET;
+            }
+
+            /* Track exact unblanked active video lines per field (sync §11.3:
+             * blank_on == blank_off asserts continuous vertical blanking). */
+            if (cur_unblk) {
+                if (vis_cur < 4095U) {
+                    vis_cur++;
+                }
+            } else {
+                if (prev_unblk && vis_cur >= 64U) {
+                    vis_last = vis_cur;
+                    bool is_master = (pb->video_config & FT_VC_BP_SYNC_OUT_ENA) != 0U;
+                    bool any_master = false;
+                    for (uint32_t b = 0U; b < card->num_photons; b++) {
+                        if ((card->boards[b].video_config & FT_VC_BP_SYNC_OUT_ENA) != 0U) {
+                            any_master = true;
+                            break;
+                        }
+                    }
+                    if (is_master || (!any_master && pb->slot == 0U)) {
+                        uint32_t old_last = (uint32_t)(card->scanline_accum & FT_SLA_VIS_LAST_MASK);
+                        uint32_t old_prev = (uint32_t)((card->scanline_accum & FT_SLA_VIS_PREV_MASK) >>
+                                                       FT_SLA_VIS_PREV_SHIFT);
+                        card->scanline_accum = ((uint64_t)old_last << FT_SLA_VIS_PREV_SHIFT) |
+                                               (uint64_t)vis_last;
+                        if (vis_last != old_last || old_last != old_prev) {
+                            card->dirty_seq++;
+                        }
+                    }
+                }
+                vis_cur = 0U;
+            }
+
+            asq->sync_clk_frac =
+                (vis_cur & FT_SCF_VIS_CUR_MASK) |
+                ((vis_last << FT_SCF_VIS_LAST_SHIFT) & FT_SCF_VIS_LAST_MASK) |
+                ((freset_pipe << FT_SCF_FRESET_SHIFT) & FT_SCF_FRESET_MASK) |
+                (cur_broad ? FT_SCF_PREV_BROAD : 0U) |
+                (cur_unblk ? FT_SCF_PREV_UNBLANK : 0U) |
+                (cur_v ? FT_SCF_PREV_VS_ANY : 0U);
+
             if ((asq->sync_control & ASQ_SYNC_RESET) != 0U || sync_on == 0U) {
                 break;
             }
