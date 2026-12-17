@@ -2,6 +2,19 @@
 
 All notable changes to the Symbolics XL1200 / Ivory hardware emulator are documented in this file.
 
+## [Unreleased]
+
+### FrameThrower AVP Boards, Photon DVC Framegrabber, AVX2 Scanout & `ivasm` Am2910A Disassembler
+- **Fused AVX2 Scanline Renderers & Zero-Copy SDL3 Present (`emu/src/ft_dp_simd.c`, `vme_framethrower.c`, `sdl_console.c`, `main.c`)**:
+  - Added AVX2-accelerated fused planar→chunky + linear RGB packing and 4×-unrolled L1 LUT shading kernels (`ft_dp_scan_row_{8b,4b,1b_folded}_fast`, gated on `has_avx2` with bit-exact scalar parity verified by `test_avx2_vs_scalar_scanout_parity`). Speeds up `1B 1280×1024` 32bpp folded planar scanout by `3.8×` (`3.43 → 0.90 ms`) and `4B 1280×1024` linear RGB by `1.63×` (`1.57 → 0.96 ms`).
+  - Added `sdl_console_acquire_color_head_buf()` so `main.c` renders directly into the SDL3 color head's `argb` buffer, eliminating the redundant per-frame `memcpy` (`-0.7..0.8 ms/frame`).
+- **All 3 FrameThrower AVP Boards + Photon DVC Framegrabber (`emu/src/ft_avp.c`, `ft_asq_lle.c`, `ft_video_in.c`, `emu/include/ivory_video_in.h`, `CORE_OBJS = 31`)**:
+  - Implemented all three optional FrameThrower AVP VME slot boards: `NTSC/PAL-AVP` (slot 4, PN `0x00029B83`, 16 KW sync RAM, 4×256 LUTs), `601-AVP` (slot 5, PN `0x00029B9F`, 64 KW `601-LUT` + 32 KW `RGB-LUT` with 8-page banked `<31:24>` via `LUT-PAGE-POINTER`/`RGB-STATIC-PAGE`, constants, `STATIC-K`→`RETURNED-K`), and `UNIVERSAL-AVP` (slot 6, PN `0x00029BA5`, 32 KW 4-bank sync RAM, 256W LUT), plus Photon DVC strip-mode framegrabbing (`EXT2` + Next→Current `fg_curr_addr`/`fg_curr_count` reload).
+  - Added selectable host video input sources (`--framethrower-avp <none|ntsc|601|universal|all>`, `--framethrower-video-in <bars|gradient|path.ppm|path.y4m>`, `s7` Scheme `:framethrower-avp`/`:framethrower-video-in`, and `Machine Setup` UI controls) supporting built-in animated SMPTE color bars, gradient, binary PPM `P6`, and looping YUV4MPEG2 (`.y4m` 4:2:0/4:4:4).
+  - Verified live on Genera 8.1.1 (`animation-mac-6-2.ilod.1`, `FrameThrower 10.52`, `FrameThrower Diagnostics 5.5`): `(ft:probe-system-slots 8)` discovers all 7 boards (4× Photon + 3× AVP), `(ft:initialize-framebuffer *fb* 'ft::1280-by-1024-sony-sync)` runs 4-board ASQ LLE cleanly, and `(ft::com-run-avp-diagnostics 'ft::vme-access :continue-on-failure t :verbose t)` passes 100% of AVP hardware diagnostics.
+- **`ivasm` AMD Am2910A AVP Sync-Sequencer Disassembler (`tools/ivasm/src/arch/framethrower/avp2910.lisp`)**:
+  - Replaced the raw-word `:framethrower-avp` skeleton with full AMD Am2910A instruction decoding (`jz`, `cjs`, `jmap`, `cjp`, `push`, `jsrp`, `cjv`, `jrp`, `rfct`, `rpct`, `crtn`, `cjpp`, `ldct`, `loop`, `cont`, `twb`) and board-specific sync-output bitfields (`ntsc/pal-avp` vs. `universal-avp`), decoding all 12 AVP sync records (`[62..73]`) in `microload-74.ibin` with 0 unknown words (`28/28` SBCL, `34/34` CLI, `304/304` C↔CL golden checks passing).
+
 ## [v0.12.2] — 2026-12-15
 
 ### Bugfix: FrameThrower LLE `EXT1` Preemption Cursor Trail & S-Graphics Dual-Head Docs

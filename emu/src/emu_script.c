@@ -18,6 +18,7 @@
 #include "ivory_fep_tools.h"
 #include "ivory_framethrower.h"
 #include "ivory_script.h"
+#include "ivory_video_in.h"
 #include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
 #include "ivory_sym_walk.h"
@@ -302,6 +303,8 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     cfg->framethrower_mode = (int)FT_MODE_AUTO;
     cfg->framethrower_strict = false;
     cfg->framethrower_fpu = false;
+    cfg->framethrower_avp_mask = 0U;
+    cfg->framethrower_video_in[0] = '\0';
     cfg->color_base_addr = UINT32_C(0xFFFFFFFF);
     cfg->color_primary = false;
     cfg->color_headless = false;
@@ -816,6 +819,30 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
             tmp.framethrower_strict = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "framethrower-fpu")) {
             tmp.framethrower_fpu = s7_boolean(sc, v);
+        } else if (kw_eq(sc, k, "framethrower-avp")) {
+            const char *s = NULL;
+            if (s7_is_string(v)) {
+                s = s7_string(v);
+            } else if (s7_is_keyword(v)) {
+                s = s7_symbol_name(s7_keyword_to_symbol(sc, v));
+            } else if (s7_is_symbol(v)) {
+                s = s7_symbol_name(v);
+            }
+            uint8_t avp_m = 0U;
+            if (!s || !ft_parse_avp_mask(s, &avp_m)) {
+                return s7_error(sc, s7_make_symbol(sc, "config-error"),
+                                s7_list(sc, 1, s7_make_string(sc,
+                                    ":framethrower-avp must be :none, :ntsc, :601, :universal, :all, or comma list")));
+            }
+            tmp.framethrower_avp_mask = avp_m;
+        } else if (kw_eq(sc, k, "framethrower-video-in")) {
+            if (!s7_is_string(v)) {
+                return s7_error(sc, s7_make_symbol(sc, "config-error"),
+                                s7_list(sc, 1, s7_make_string(sc,
+                                    ":framethrower-video-in must be a string (\"bars\", \"gradient\", or .ppm/.y4m path)")));
+            }
+            snprintf(tmp.framethrower_video_in, sizeof(tmp.framethrower_video_in),
+                     "%s", s7_string(v));
         } else if (kw_eq(sc, k, "color-primary")) {
             tmp.color_primary = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "color-headless")) {
@@ -1170,6 +1197,12 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
     }
     if (cfg->framethrower_fpu) {
         fputs("  :framethrower-fpu #t\n", fp);
+    }
+    if (cfg->framethrower_avp_mask != 0U) {
+        fprintf(fp, "  :framethrower-avp \"%s\"\n", ft_avp_mask_name(cfg->framethrower_avp_mask));
+    }
+    if (cfg->framethrower_video_in[0] != '\0') {
+        fprintf(fp, "  :framethrower-video-in \"%s\"\n", cfg->framethrower_video_in);
     }
     if (cfg->color_primary) {
         fputs("  :color-primary #t\n", fp);

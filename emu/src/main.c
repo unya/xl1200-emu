@@ -15,6 +15,7 @@
 #include "ivory_keymap.h"
 #include "ivory_pv_host.h"
 #include "ivory_script.h"
+#include "ivory_video_in.h"
 #include "ivory_serial_host.h"
 #include "ivory_snapshot.h"
 #include "ivory_ui.h"
@@ -180,6 +181,10 @@ typedef struct EmuCliConfig {
     bool          framethrower_strict;
     bool          has_framethrower_fpu;
     bool          framethrower_fpu;
+    bool          has_framethrower_avp;
+    uint8_t       framethrower_avp_mask;
+    bool          has_framethrower_video_in;
+    char          framethrower_video_in[512];
     uint32_t      color_base_addr;
     bool          has_color_primary;
     bool          color_primary;
@@ -255,6 +260,8 @@ static void print_usage(const char *prog) {
             "                          FrameThrower ASQ execution mode (default: auto)\n"
             "  --framethrower-strict   Enable FrameThrower hardware-transferability hazard auditing\n"
             "  --framethrower-fpu      Enable optional Phase 2 TI TMS34082 FPU on FrameThrower (default: off)\n"
+            "  --framethrower-avp <m>  Attach FrameThrower AVP board(s): none|ntsc|601|universal|all (or comma list)\n"
+            "  --framethrower-video-in <src>  AVP video input source: bars|gradient|<file.ppm>|<file.y4m>\n"
             "  --color-primary         FrameThrower CCU primary console (base 0, B&W hidden by default)\n"
             "  --color-headless        Attach color board without opening SDL3 color window automatically\n"
             "  --vme-univision         Attach Univision UDC-3400 VME color board at 0x90000000\n"
@@ -892,6 +899,19 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
         } else if (strcmp(arg, "--no-framethrower-fpu") == 0) {
             cfg->has_framethrower_fpu = true;
             cfg->framethrower_fpu = false;
+        } else if (strcmp(arg, "--framethrower-avp") == 0 && i + 1 < argc) {
+            uint8_t avp_m = 0U;
+            if (!ft_parse_avp_mask(argv[++i], &avp_m)) {
+                fprintf(stderr, "error: invalid --framethrower-avp '%s' (expected none|ntsc|601|universal|all)\n",
+                        argv[i]);
+                return false;
+            }
+            cfg->has_framethrower_avp = true;
+            cfg->framethrower_avp_mask = avp_m;
+        } else if (strcmp(arg, "--framethrower-video-in") == 0 && i + 1 < argc) {
+            cfg->has_framethrower_video_in = true;
+            snprintf(cfg->framethrower_video_in, sizeof(cfg->framethrower_video_in),
+                     "%s", argv[++i]);
         } else if (strcmp(arg, "--color-primary") == 0) {
             cfg->has_color_primary = true;
             cfg->color_primary = true;
@@ -2089,6 +2109,15 @@ static bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
                                                                     : FT_MODE_AUTO;
         ft_cfg.strict_hazards = mcfg->framethrower_strict;
         ft_cfg.fpu_enabled = mcfg->framethrower_fpu;
+        ft_cfg.avp_mask = mcfg->framethrower_avp_mask;
+        if (strcmp(mcfg->framethrower_video_in, "gradient") == 0) {
+            ft_cfg.video_pattern = FT_VIDEO_PATTERN_GRADIENT;
+        } else if (mcfg->framethrower_video_in[0] != '\0' &&
+                   strcmp(mcfg->framethrower_video_in, "bars") != 0) {
+            ft_cfg.video_pattern = FT_VIDEO_PATTERN_HOST;
+        } else {
+            ft_cfg.video_pattern = FT_VIDEO_PATTERN_BARS;
+        }
 
         uint32_t slot = 0U;
         IvoryStatus st;
@@ -3650,6 +3679,13 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     if (cli->has_framethrower_fpu) {
         mcfg->framethrower_fpu = cli->framethrower_fpu;
     }
+    if (cli->has_framethrower_avp) {
+        mcfg->framethrower_avp_mask = cli->framethrower_avp_mask;
+    }
+    if (cli->has_framethrower_video_in) {
+        snprintf(mcfg->framethrower_video_in, sizeof(mcfg->framethrower_video_in),
+                 "%s", cli->framethrower_video_in);
+    }
     if (cli->has_color_headless) {
         mcfg->color_headless = cli->color_headless;
     }
@@ -4691,20 +4727,44 @@ int main(int argc, char **argv) {
                 memset(last_color_active, 0, sizeof(last_color_active));
                 memset(last_color_visible, 0, sizeof(last_color_visible));
                 memset(has_presented_color, 0, sizeof(has_presented_color));
+                FtVideoInput *ft_vin = NULL;
+                uint64_t ft_vin_last_us = emu_mono_ns() / UINT64_C(1000);
+                if (mcfg.vme_framethrower && mcfg.framethrower_avp_mask != 0U &&
+                    mcfg.framethrower_video_in[0] != '\0') {
+                    char vin_err[256];
+                    vin_err[0] = '\0';
+                    ft_vin = ft_video_in_open(mcfg.framethrower_video_in, vin_err, sizeof(vin_err));
+                    if (!ft_vin && vin_err[0] != '\0') {
+                        fprintf(stderr, "warning: %s (falling back to SMPTE bars)\n", vin_err);
+                    }
+                }
                 while (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
                        !atomic_load(&rt.emu_done)) {
                     uint32_t hooks = 0U;
                     bool has_tasks = (script_ctx != NULL && emu_script_task_count(script_ctx) > 0U);
                     if (sdl_opened || dbg.active || script_ctx != NULL || pv_rpc_host != NULL) {
                         bool color_present_now[SDL_CONSOLE_MAX_COLOR_HEADS];
+                        uint32_t *color_present_ptr[SDL_CONSOLE_MAX_COLOR_HEADS];
                         VmeDisplayInfo color_dinfo[SDL_CONSOLE_MAX_COLOR_HEADS];
                         memset(color_present_now, 0, sizeof(color_present_now));
+                        memset(color_present_ptr, 0, sizeof(color_present_ptr));
                         memset(color_dinfo, 0, sizeof(color_dinfo));
 
                         rt_lock_state(&rt);
                         ui_ctx.lock_depth = 1;
                         if (sdl_opened) {
                             sdl_console_poll_events(&board->console);
+                        }
+                        if (ft_vin && core_loader.api && core_loader.api->vme_framethrower_set_video_frame) {
+                            uint64_t now_us = emu_mono_ns() / UINT64_C(1000);
+                            uint64_t dt_us = (now_us >= ft_vin_last_us) ? (now_us - ft_vin_last_us) : 0U;
+                            ft_vin_last_us = now_us;
+                            const uint32_t *vrgba = NULL;
+                            uint32_t vw = 0U, vh = 0U, vseq = 0U;
+                            if (ft_video_in_poll(ft_vin, dt_us, &vrgba, &vw, &vh, &vseq)) {
+                                core_loader.api->vme_framethrower_set_video_frame(
+                                    board, vrgba, vw, vh, vseq);
+                            }
                         }
                         if (pv_rpc_host != NULL) {
                             (void)pv_rpc_host_poll_main_thread(pv_rpc_host);
@@ -4741,19 +4801,28 @@ int main(int argc, char **argv) {
                                     color_dinfo[hi].height <= 4096U) {
                                     size_t need_px = (size_t)color_dinfo[hi].width *
                                                      (size_t)color_dinfo[hi].height;
-                                    if (need_px > color_rgba_cap[hi]) {
-                                        uint32_t *nb = (uint32_t *)realloc(
-                                            color_rgba[hi], need_px * sizeof(uint32_t));
-                                        if (nb) {
-                                            color_rgba[hi] = nb;
-                                            color_rgba_cap[hi] = need_px;
+                                    uint32_t *dst_buf = sdl_console_acquire_color_head_buf(
+                                        &board->console, hi,
+                                        color_dinfo[hi].width, color_dinfo[hi].height);
+                                    if (!dst_buf) {
+                                        if (need_px > color_rgba_cap[hi]) {
+                                            uint32_t *nb = (uint32_t *)realloc(
+                                                color_rgba[hi], need_px * sizeof(uint32_t));
+                                            if (nb) {
+                                                color_rgba[hi] = nb;
+                                                color_rgba_cap[hi] = need_px;
+                                            }
+                                        }
+                                        if (color_rgba[hi] && color_rgba_cap[hi] >= need_px) {
+                                            dst_buf = color_rgba[hi];
                                         }
                                     }
-                                    if (color_rgba[hi] && color_rgba_cap[hi] >= need_px &&
+                                    if (dst_buf &&
                                         core_loader.api->vme_bus_render_rgba &&
                                         core_loader.api->vme_bus_render_rgba(
                                             board->vme, heads[hi].slot, heads[hi].sub_head,
-                                            color_rgba[hi], (uint32_t)need_px)) {
+                                            dst_buf, (uint32_t)need_px)) {
+                                        color_present_ptr[hi] = dst_buf;
                                         last_color_dirty_seq[hi] = color_dinfo[hi].dirty_seq;
                                         last_color_active[hi] = color_dinfo[hi].active;
                                         last_color_visible[hi] = cur_vis;
@@ -4773,7 +4842,7 @@ int main(int argc, char **argv) {
                             sdl_console_flush_present(&board->console, tex_dirty);
                             for (uint32_t hi = 0U; hi < SDL_CONSOLE_MAX_COLOR_HEADS; hi++) {
                                 if (color_present_now[hi]) {
-                                    sdl_console_present_color_head(&board->console, hi, color_rgba[hi],
+                                    sdl_console_present_color_head(&board->console, hi, color_present_ptr[hi],
                                                                    color_dinfo[hi].width,
                                                                    color_dinfo[hi].height,
                                                                    color_dinfo[hi].active,
@@ -4802,6 +4871,10 @@ int main(int argc, char **argv) {
                         }
                         emu_sleep_us(sleep_us);
                     }
+                }
+                if (ft_vin) {
+                    ft_video_in_close(ft_vin);
+                    ft_vin = NULL;
                 }
             }
 

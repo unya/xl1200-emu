@@ -547,6 +547,8 @@ void        sdl_console_present_color(Xl1200Console *con, const uint32_t *rgba,
 void        sdl_console_set_color_head_enabled(Xl1200Console *con, uint32_t head_idx, bool enabled);
 bool        sdl_console_is_color_head_visible(const Xl1200Console *con, uint32_t head_idx);
 void        sdl_console_set_color_head_visible(Xl1200Console *con, uint32_t head_idx, bool visible);
+uint32_t   *sdl_console_acquire_color_head_buf(Xl1200Console *con, uint32_t head_idx,
+                                               uint32_t width, uint32_t height);
 void        sdl_console_present_color_head(Xl1200Console *con, uint32_t head_idx,
                                            const uint32_t *rgba,
                                            uint32_t width, uint32_t height,

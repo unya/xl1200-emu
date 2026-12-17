@@ -92,6 +92,8 @@ typedef struct EmuMachineConfig {
     int                  framethrower_mode;   /* FrameThrowerMode: 0=auto, 1=hle, 2=lle   */
     bool                 framethrower_strict; /* Enable FrameThrower strict hazard checks */
     bool                 framethrower_fpu;    /* Enable Phase 2 TI TMS34082 FPU (def #f)  */
+    uint8_t              framethrower_avp_mask; /* FT_AVP_MASK_{NONE,NTSC,601,UNIVERSAL,ALL} */
+    char                 framethrower_video_in[512]; /* "bars", "gradient", or .ppm/.y4m */
     uint32_t             color_base_addr;     /* 0xFFFFFFFFU = board default, else VME A32 */
     bool                 color_primary;     /* FrameThrower CCU primary console mode    */
     bool                 color_headless;    /* Attach color board without auto SDL win  */

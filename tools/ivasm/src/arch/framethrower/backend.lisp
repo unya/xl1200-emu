@@ -17,9 +17,12 @@
   '(:word-bits 32 :slots (:word) :endian :little :engine :weitek-xl8136-xl8137-photon-asq))
 
 (defmethod arch-format-word ((arch framethrower-avp-architecture) word vma &key comment)
-  (if comment
-      (format nil "  (avp-word #x~8,'0X) ; #x~4,'0X ~A" (logand word #xFFFFFFFF) vma comment)
-      (format nil "  (avp-word #x~8,'0X) ; #x~4,'0X" (logand word #xFFFFFFFF) vma)))
+  (multiple-value-bind (asm ok tgt) (decode-avp2910-word word 0 vma)
+    (declare (ignore tgt))
+    (format nil "  (avp-word #x~8,'0X) ; #x~4,'0X ~A~A~A"
+            (logand word #xFFFFFFFF) vma asm
+            (if ok "" " [UNKNOWN]")
+            (if comment (format nil " | ~A" comment) ""))))
 
 (defmethod arch-format-word ((arch framethrower-asq-architecture) word vma &key comment)
   (multiple-value-bind (seq ipu ok tgt) (decode-xl8136-word word vma)

@@ -157,7 +157,8 @@ static const IvoryCoreApi k_ivory_core_api = {
     .vme_framethrower_disasm_words         = vme_framethrower_disasm_words,
     .vme_framethrower_read_spad            = vme_framethrower_read_spad,
     .vme_framethrower_debug_step           = vme_framethrower_debug_step,
-    .vme_framethrower_step_cycles          = vme_framethrower_step_cycles
+    .vme_framethrower_step_cycles          = vme_framethrower_step_cycles,
+    .vme_framethrower_set_video_frame      = vme_framethrower_set_video_frame
 };
 
 IVORY_CORE_EXPORT const IvoryCoreApi *ivory_core_get_api(void) {

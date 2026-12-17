@@ -27,7 +27,8 @@
    (:module "arch/framethrower"
     :serial t
     :components
-    ((:file "xl8000")
+    ((:file "avp2910")
+     (:file "xl8000")
      (:file "backend")))
    (:module "formats"
     :serial t

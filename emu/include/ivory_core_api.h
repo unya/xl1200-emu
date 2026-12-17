@@ -265,6 +265,10 @@ typedef struct IvoryCoreApi {
                                                int32_t slot_or_neg1_all,
                                                uint32_t steps);
     uint32_t    (*vme_framethrower_step_cycles)(MerlinBoard *board, uint32_t cycles);
+    bool        (*vme_framethrower_set_video_frame)(MerlinBoard *board,
+                                                    const uint32_t *rgba,
+                                                    uint32_t width, uint32_t height,
+                                                    uint32_t frame_seq);
 } IvoryCoreApi;
 
 typedef const IvoryCoreApi *(*IvoryCoreGetApiFn)(void);

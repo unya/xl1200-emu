@@ -124,8 +124,14 @@
         (asq (find-architecture :framethrower-asq)))
     (assert-equal :framethrower-avp (arch-name avp))
     (assert-equal :framethrower-asq (arch-name asq))
-    (assert-equal "  (avp-word #xDEADBEEF) ; #x0004"
-                  (arch-format-word avp #xDEADBEEF 4))))
+    (assert-equal "  (avp-word #xDEADBEEF) ; #x0004 cjpp #xEEF             ; ctrl=#xDEAD"
+                  (arch-format-word avp #xDEADBEEF 4))
+    (assert-equal "  (avp-word #x9DBCE000) ; #x0000 cont                   ; ctrl=#x9DBC"
+                  (arch-format-word avp #x9DBCE000 0))
+    (assert-equal "  (avp-word #x9DBCC00B) ; #x0001 ldct #x00B (11)        ; ctrl=#x9DBC"
+                  (arch-format-word avp #x9DBCC00B 1))
+    (assert-equal "  (avp-word #x9DBC9002) ; #x0002 rpct #x002             ; ctrl=#x9DBC"
+                  (arch-format-word avp #x9DBC9002 2))))
 
 (deftest test-disasm-branch-target-annotations
   ;; Test decode-branch-target and inline branch annotations for conditional,

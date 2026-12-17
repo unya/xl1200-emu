@@ -703,6 +703,7 @@ as a single human-readable assembly line."
   id
   name
   description
+  (kind :asq) ; :asq, :avp-ntsc, or :avp-universal
   bank0       ; (simple-array (unsigned-byte 32) (*)) or nil
   bank1       ; (simple-array (unsigned-byte 32) (*)) or nil
   loaded-mask ; (simple-array boolean (*)) or nil
@@ -752,21 +753,43 @@ Returns a list of ASQ-UCODE-RECORD structs."
                       (b1   (make-array 32768 :element-type '(unsigned-byte 32) :initial-element 0))
                       (ld   (make-array 32768 :initial-element nil))
                       (wcnt 0)
+                      (kind :asq)
+                      (avp-p (or (search "NTSC/PAL-AVP:" name)
+                                 (search "UNIVERSAL-AVP:" name)))
                       (sec  "")
                       (paddrs (make-hash-table :test #'equal))
                       (lens   (make-hash-table :test #'equal)))
+                 (when avp-p
+                   (setf kind (if (search "UNIVERSAL-AVP:" name) :avp-universal :avp-ntsc)))
                  (dolist (op ops)
                    (when (consp op)
                      (case (first op)
                        (6 (when (stringp (second op)) (setf sec (second op))))
                        (7 (cond
-                            ((and (string= sec "MICROCODE-PHYSICAL-ADDRESS") (integerp (third op)))
+                            ((and (or (string= sec "MICROCODE-PHYSICAL-ADDRESS")
+                                      (string= sec "SYNC-SEQUENCER-BANK-0-PHYSICAL-ADDRESS")
+                                      (string= sec "SYNC-SEQUENCER-LOW-BANK-1-PHYSICAL-ADDRESS"))
+                                  (integerp (third op)))
                              (setf (gethash (second op) paddrs) (third op)))
-                            ((and (string= sec "MICROCODE-FUNCTION-LENGTH") (integerp (third op)))
+                            ((and (or (string= sec "MICROCODE-FUNCTION-LENGTH")
+                                      (string= sec "SYNC-SEQUENCER-BANK-0-FUNCTION-LENGTH")
+                                      (string= sec "SYNC-SEQUENCER-LOW-BANK-1-FUNCTION-LENGTH"))
+                                  (integerp (third op)))
                              (setf (gethash (second op) lens) (third op)))))
                        (0 (let ((off (second op)) (ws (cddr op)))
                             (when (integerp off)
                               (cond
+                                ((and avp-p (>= off #x0) (< off #x2000))
+                                 (loop for w in ws for a from off
+                                       while (< a 8192) do
+                                         (setf (aref b0 a) (logand w #xFFFFFFFF))
+                                         (unless (aref ld a)
+                                           (setf (aref ld a) t)
+                                           (incf wcnt))))
+                                ((and (eq kind :avp-universal) (>= off #x2000) (< off #x4000))
+                                 (loop for w in ws for a from (- off #x2000)
+                                       while (< a 8192) do
+                                         (setf (aref b1 a) (logand w #xFFFFFFFF))))
                                 ((and (>= off #x80000) (< off #x88000))
                                  (loop for w in ws for a from (- off #x80000)
                                        while (< a 32768) do
@@ -787,6 +810,7 @@ Returns a list of ASQ-UCODE-RECORD structs."
                                           :id id
                                           :name name
                                           :description desc
+                                          :kind kind
                                           :bank0 (if (> wcnt 0) b0 nil)
                                           :bank1 (if (> wcnt 0) b1 nil)
                                           :loaded-mask (if (> wcnt 0) ld nil)
@@ -879,14 +903,20 @@ Returns (VALUES total-words unknown-words)."
   (let ((b0 (asq-ucode-record-bank0 rec))
         (b1 (asq-ucode-record-bank1 rec))
         (ld (asq-ucode-record-loaded-mask rec))
+        (kind (asq-ucode-record-kind rec))
         (syms (asq-ucode-record-symbols rec))
         (total 0)
         (unknown 0))
     (format stream "; =========================================================================~%")
-    (format stream "; Record [~D] ~A (id=#x~8,'0X, ~D ASQ words, ~D symbols)~%"
+    (format stream "; Record [~D] ~A (id=#x~8,'0X, ~D ~A words, ~D symbols)~%"
             (asq-ucode-record-index rec) (asq-ucode-record-name rec)
-            (asq-ucode-record-id rec) (asq-ucode-record-word-count rec) (length syms))
-    (format stream "; Core: Weitek XL-8136 (PSU) + XL-8137 (IPU) + Photon ASQ 24-bit Bank 1~%")
+            (asq-ucode-record-id rec) (asq-ucode-record-word-count rec)
+            (if (eq kind :asq) "ASQ" "AVP") (length syms))
+    (format stream "; Core: ~A~%"
+            (case kind
+              (:avp-ntsc "AMD Am2910A Sync Sequencer (NTSC/PAL-AVP 32-bit)")
+              (:avp-universal "AMD Am2910A Sync Sequencer (UNIVERSAL-AVP 64-bit Low+High)")
+              (otherwise "Weitek XL-8136 (PSU) + XL-8137 (IPU) + Photon ASQ 24-bit Bank 1")))
     (format stream "; =========================================================================~%")
     (when (null b0)
       (format stream "; (No ASQ Bank 0/1 words in this record — scratchpad/FPU/AVP only)~%~%")
@@ -921,7 +951,10 @@ Returns (VALUES total-words unknown-words)."
                (loop for a from addr below (min 32768 (+ addr (max 1 len))) do
                  (when (aref ld a)
                    (multiple-value-bind (line ok)
-                       (format-asq-instruction (aref b0 a) (aref b1 a) a :sym-fn sym-fn)
+                       (if (eq kind :asq)
+                           (format-asq-instruction (aref b0 a) (aref b1 a) a :sym-fn sym-fn)
+                           (format-avp2910-instruction (aref b0 a) (aref b1 a) a
+                                                       :universal-p (eq kind :avp-universal)))
                      (incf total)
                      (unless ok (incf unknown))
                      (write-line line stream))))))))
@@ -939,7 +972,10 @@ Returns (VALUES total-words unknown-words)."
                   (dolist (s (reverse (gethash a exact)))
                     (format stream "~%; ~A (len ~D):~%" (third s) (second s)))
                   (multiple-value-bind (line ok)
-                      (format-asq-instruction (aref b0 a) (aref b1 a) a :sym-fn sym-fn)
+                      (if (eq kind :asq)
+                          (format-asq-instruction (aref b0 a) (aref b1 a) a :sym-fn sym-fn)
+                          (format-avp2910-instruction (aref b0 a) (aref b1 a) a
+                                                      :universal-p (eq kind :avp-universal)))
                     (incf total)
                     (unless ok (incf unknown))
                     (write-line line stream))

@@ -623,6 +623,9 @@ typedef struct FrameThrowerCard {
 
     /* Up to 4 independent Photon Rev 2 boards (slots 0..num_photons-1) */
     PhotonBoard             boards[FT_NUM_PHOTONS];
+
+    /* Optional Analog/Digital Video Processor (AVP) subsystem (slots 4..6) */
+    struct FtAvpUnit       *avp;
 } FrameThrowerCard;
 
 /* ========================================================================== *
@@ -984,6 +987,27 @@ void     ft_dp_planar_to_chunky_word(const uint32_t planes[FT_DP_PER_BOARD],
                                      uint8_t out_chunky_px[32], bool has_avx2);
 bool     ft_dp_vram_convert_page(uint8_t page_4k[FT_PAGE_BYTES], bool to_planar, bool has_avx2);
 
+/* Fused AVX2 scanline renderers (baseline-safe dispatch wrappers in ft_dp_simd.c) */
+bool     ft_dp_scan_row_8b_fast(const uint8_t *v0, bool is_planar,
+                                const uint32_t lut8[256],
+                                uint32_t row_px, uint32_t pan_x,
+                                uint32_t w, uint32_t *dst_row, bool has_avx2);
+bool     ft_dp_scan_row_4b_fast(const uint8_t *vr, const uint8_t *vg,
+                                const uint8_t *vb, const uint8_t *va,
+                                bool r_planar, bool g_planar,
+                                bool b_planar, bool a_planar,
+                                const uint32_t lut_r[256], const uint32_t lut_g[256],
+                                const uint32_t lut_b[256], bool linear_rgb,
+                                uint32_t ovl_mode, uint8_t ovl_mask,
+                                const uint32_t ovl_argb[4],
+                                uint32_t row_px, uint32_t pan_x,
+                                uint32_t w, uint32_t *dst_row, bool has_avx2);
+bool     ft_dp_scan_row_1b_folded_fast(const uint8_t *v0, bool is_planar,
+                                       const uint32_t lut_r[256], const uint32_t lut_g[256],
+                                       const uint32_t lut_b[256], bool linear_rgb,
+                                       uint32_t row_px, uint32_t pan_x,
+                                       uint32_t w, uint32_t *dst_row, bool has_avx2);
+
 /* ft_hle.c: 41-opcode *MAIN-QUEUE* Command-Queue HLE */
 void     ft_hle_drain_main_queue(FrameThrowerCard *card);
 
@@ -1054,6 +1078,28 @@ void      ft_asq_jit_get_stats(const FrameThrowerCard *card,
 void      ft_asq_jit_set_avx512_mode(FrameThrowerCard *card, bool enable_avx512);
 void      ft_asq_jit_get_caps(const FrameThrowerCard *card,
                               bool *out_avx512vl, bool *out_avx512vbmi2);
+
+/* ft_avp.c: NTSC/PAL-AVP (slot 4), 601-AVP (slot 5), UNIVERSAL-AVP (slot 6)
+ *           and Photon DVC Framegrabber (EXT2 + strip-mode VRAM DMA) */
+#define FT_AVP_SLOT_NTSC             4U
+#define FT_AVP_SLOT_601              5U
+#define FT_AVP_SLOT_UNIVERSAL        6U
+#define FT_MAX_LOCAL_SLOTS           8U
+
+struct FtAvpUnit *ft_avp_create(uint8_t avp_mask, uint8_t video_pattern);
+void              ft_avp_destroy(struct FtAvpUnit *avp);
+void              ft_avp_reset(struct FtAvpUnit *avp);
+bool              ft_avp_slot_present(const FrameThrowerCard *card, uint32_t slot);
+bool              ft_avp_dev_read_word(FrameThrowerCard *card, uint32_t slot,
+                                       uint32_t dev_w, uint32_t *out, bool is_peek);
+bool              ft_avp_dev_write_word(FrameThrowerCard *card, uint32_t slot,
+                                        uint32_t dev_w, uint32_t val);
+void              ft_avp_global_write_word(FrameThrowerCard *card, uint32_t dev_w,
+                                           uint32_t val);
+void              ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines);
+bool              ft_avp_set_video_frame(struct FtAvpUnit *avp, const uint32_t *rgba,
+                                         uint32_t width, uint32_t height,
+                                         uint32_t frame_seq);
 
 /* Test-only execution mode toggles (declared extern in test_framethrower_asq.c) */
 void      ft_asq_test_set_exec_flags(MerlinBoard *board,

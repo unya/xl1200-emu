@@ -297,6 +297,23 @@ typedef enum FrameThrowerRunState {
     FT_RUN_STALLED     = 7
 } FrameThrowerRunState;
 
+/* AVP board enable bitmask for FrameThrowerConfig.avp_mask */
+#define FT_AVP_MASK_NONE             UINT8_C(0x00)
+#define FT_AVP_MASK_NTSC             UINT8_C(0x01) /* Slot 4: NTSC/PAL-AVP (PN 0x00029B83) */
+#define FT_AVP_MASK_601              UINT8_C(0x02) /* Slot 5: 601-AVP      (PN 0x00029B9F) */
+#define FT_AVP_MASK_UNIVERSAL        UINT8_C(0x04) /* Slot 6: UNIVERSAL-AVP(PN 0x00029BA5) */
+#define FT_AVP_MASK_ALL              UINT8_C(0x07)
+
+/* Built-in virtual video input patterns for AVP framegrabber */
+#define FT_VIDEO_PATTERN_BARS        UINT8_C(0) /* Animated SMPTE color bars */
+#define FT_VIDEO_PATTERN_GRADIENT    UINT8_C(1) /* Animated RGB gradient + checker */
+#define FT_VIDEO_PATTERN_HOST        UINT8_C(2) /* Host-supplied RGBA frame (.ppm/.y4m) */
+
+/* AVP board part numbers (ID PROM bytes 3..6 LE) */
+#define FT_PN_NTSC_PAL_AVP           UINT32_C(0x00029B83)
+#define FT_PN_601_AVP                UINT32_C(0x00029B9F)
+#define FT_PN_UNIVERSAL_AVP          UINT32_C(0x00029BA5)
+
 typedef struct FrameThrowerConfig {
     uint32_t         struct_size;    /* Must be sizeof(FrameThrowerConfig) */
     uint32_t         boards;         /* 0=auto (4B sec / 1B CCU), 1=1-board, 4=4-board */
@@ -306,6 +323,8 @@ typedef struct FrameThrowerConfig {
     FrameThrowerMode mode;           /* FT_MODE_AUTO / FT_MODE_HLE / FT_MODE_LLE */
     bool             strict_hazards; /* --framethrower-strict hardware hazard auditing */
     bool             fpu_enabled;    /* Phase 2: --framethrower-fpu (TI TMS34082) */
+    uint8_t          avp_mask;       /* Bitmask of FT_AVP_MASK_{NTSC,601,UNIVERSAL} */
+    uint8_t          video_pattern;  /* FT_VIDEO_PATTERN_{BARS,GRADIENT,HOST} */
 } FrameThrowerConfig;
 
 static inline void vme_framethrower_config_init(FrameThrowerConfig *cfg) {
@@ -320,6 +339,8 @@ static inline void vme_framethrower_config_init(FrameThrowerConfig *cfg) {
     cfg->mode           = FT_MODE_AUTO;
     cfg->strict_hazards = false;
     cfg->fpu_enabled    = false;
+    cfg->avp_mask       = FT_AVP_MASK_NONE;
+    cfg->video_pattern  = FT_VIDEO_PATTERN_BARS;
 }
 
 typedef enum FrameThrowerHazardKind {
@@ -627,6 +648,10 @@ uint32_t            vme_framethrower_debug_step(MerlinBoard *board,
                                                 int32_t slot_or_neg1_all,
                                                 uint32_t steps);
 uint32_t            vme_framethrower_step_cycles(MerlinBoard *board, uint32_t cycles);
+bool                vme_framethrower_set_video_frame(MerlinBoard *board,
+                                                     const uint32_t *rgba,
+                                                     uint32_t width, uint32_t height,
+                                                     uint32_t frame_seq);
 
 #ifdef __cplusplus
 }

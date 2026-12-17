@@ -564,14 +564,14 @@ static void ft_asq_ad_commit_write(FrameThrowerCard *card, PhotonBoard *pb,
     case 0x12U: /* asq:fg-inc */
         asq->fg_inc = val & 0x1FU;
         break;
-    case 0x14U: /* asq:fg-curr-addr */
-        asq->fg_curr_addr = val & UINT32_C(0x07FFFFFF);
+    case 0x14U: /* asq:fg-curr-addr: write loads fg_next_addr<26:0> per §12.2 */
+        asq->fg_curr_addr = asq->fg_next_addr & UINT32_C(0x07FFFFFF);
         break;
     case 0x15U: /* asq:fg-next-addr */
         asq->fg_next_addr = val;
         break;
-    case 0x16U: /* asq:fg-curr-count */
-        asq->fg_curr_count = val & 0x3FU;
+    case 0x16U: /* asq:fg-curr-count: write loads fg_next_count<5:0> per §12.2 */
+        asq->fg_curr_count = asq->fg_next_count & 0x3FU;
         break;
     case 0x17U: /* asq:fg-next-count */
         asq->fg_next_count = val & 0x3FU;
@@ -635,7 +635,8 @@ static uint32_t ft_asq_ad_read_reg(const PhotonBoard *pb, uint8_t reg5) {
     case 0x0EU: return asq->addr_gen_last_edge;
     case 0x10U: return (uint32_t)asq->dp_addr_acc;
     case 0x12U: return asq->fg_inc;
-    case 0x14U: return asq->fg_curr_addr;
+    case 0x14U: return (asq->fg_next_addr & UINT32_C(0xF8000000)) |
+                       (asq->fg_curr_addr & UINT32_C(0x07FFFFFF));
     case 0x16U: return asq->fg_curr_count;
     case 0x18U: return asq->soft_matte_sum;
     case 0x1AU: return asq->pix_mult_prod;

@@ -2392,11 +2392,15 @@ static bool ft_read_word32_ex(FrameThrowerCard *card, uint32_t word_off,
         /* Local device space: 0x00800000..0x00FFFFFF (slots 0..7) */
         if (seg_w >= FT_WORD_LOCAL_SLOT0_BASE) {
             uint32_t slot = (seg_w >> 20) & 7U;
-            if (slot >= card->num_photons) {
-                return false;
+            if (slot < card->num_photons) {
+                return ft_board_dev_read_word(card, slot, seg_w & UINT32_C(0x000FFFFF),
+                                              out, false, is_peek);
             }
-            return ft_board_dev_read_word(card, slot, seg_w & UINT32_C(0x000FFFFF),
-                                          out, false, is_peek);
+            if (slot >= FT_AVP_SLOT_NTSC && slot < FT_MAX_LOCAL_SLOTS) {
+                return ft_avp_dev_read_word(card, slot, seg_w & UINT32_C(0x000FFFFF),
+                                            out, is_peek);
+            }
+            return false;
         }
         /* Global broadcast space: 0x00700000..0x007FFFFF
          * Byte-lane-sliced on 4-board: every board with GLOBAL-ACCESS-ENA<12>=1
@@ -2460,15 +2464,19 @@ static bool ft_write_word32(FrameThrowerCard *card, uint32_t word_off, uint32_t 
         /* Local device space: 0x00800000..0x00FFFFFF (slots 0..7) */
         if (seg_w >= FT_WORD_LOCAL_SLOT0_BASE) {
             uint32_t slot = (seg_w >> 20) & 7U;
-            if (slot >= card->num_photons) {
-                return false;
+            if (slot < card->num_photons) {
+                return ft_board_dev_write_word(card, slot, seg_w & UINT32_C(0x000FFFFF),
+                                               val, false, true);
             }
-            return ft_board_dev_write_word(card, slot, seg_w & UINT32_C(0x000FFFFF),
-                                           val, false, true);
+            if (slot >= FT_AVP_SLOT_NTSC && slot < FT_MAX_LOCAL_SLOTS) {
+                return ft_avp_dev_write_word(card, slot, seg_w & UINT32_C(0x000FFFFF), val);
+            }
+            return false;
         }
         /* Global broadcast space: 0x00700000..0x007FFFFF */
         if (seg_w >= FT_WORD_GLOBAL_BASE) {
             uint32_t dev_w = seg_w & UINT32_C(0x000FFFFF);
+            ft_avp_global_write_word(card, dev_w, val);
             bool any_ok      = false;
             bool started_any = false;
             bool released_any = false;
@@ -2622,6 +2630,19 @@ static void ft_tick(void *ctx, uint64_t delta_us) {
             uint32_t off    = (pb->refresh_count >= period) ? (pb->refresh_count - period) : 0U;
             off = (off + (uint32_t)(delta_us & 0xFFFFU)) % span;
             pb->refresh_count = (period + off) & 0x1FFU;
+        }
+    }
+
+    if (card->avp != NULL) {
+        uint32_t lines = (uint32_t)(delta_us / 32U);
+        if (lines == 0U && delta_us > 0U) {
+            lines = 1U;
+        }
+        if (lines > 64U) {
+            lines = 64U;
+        }
+        for (uint32_t li = 0U; li < lines; li++) {
+            ft_avp_tick_scanline(card, card->height);
         }
     }
 
@@ -2788,6 +2809,9 @@ static void ft_reset(void *ctx) {
     for (uint32_t b = 0U; b < card->num_photons; b++) {
         ft_reset_board_state(card, b);
     }
+    if (card->avp != NULL) {
+        ft_avp_reset(card->avp);
+    }
     ft_asq_jit_invalidate_all(card);
 
     (void)ft_p3_update_handshakes(card);
@@ -2801,6 +2825,10 @@ static void ft_destroy(void *ctx) {
     FrameThrowerCard *card = (FrameThrowerCard *)ctx;
     if (card == NULL) {
         return;
+    }
+    if (card->avp != NULL) {
+        ft_avp_destroy(card->avp);
+        card->avp = NULL;
     }
     void *raw = card->self_raw;
     ft_free_card_storage(card);
@@ -2968,6 +2996,11 @@ static void ft_render_row_8b(const PhotonBoard *pb0, const uint32_t lut8[256],
                              uint32_t row_px, uint32_t pan_x, uint32_t x_zoom,
                              uint32_t w, uint32_t *dst_row) {
     const uint8_t *vr = pb0->vram;
+    if (x_zoom == 1U &&
+        ft_dp_scan_row_8b_fast(vr, pb0->vram_is_planar, lut8,
+                               row_px, pan_x, w, dst_row, pb0->has_avx2)) {
+        return;
+    }
     if (!pb0->vram_is_planar) {
         if (x_zoom == 1U) {
             uint32_t start = (row_px + pan_x) & (FT_BOARD_VRAM_BYTES - 1U);
@@ -3055,6 +3088,15 @@ static void ft_render_row_4b(const PhotonBoard *pb_r, const PhotonBoard *pb_g,
     const uint32_t *lut_r = lut->lut_r;
     const uint32_t *lut_g = lut->lut_g;
     const uint32_t *lut_b = lut->lut_b;
+    if (x_zoom == 1U && !lut->alt_rep && lut->ovl_mode <= 2U &&
+        ft_dp_scan_row_4b_fast(vr, vg, vb, va,
+                               pb_r->vram_is_planar, pb_g->vram_is_planar,
+                               pb_b->vram_is_planar, pb_a->vram_is_planar,
+                               lut_r, lut_g, lut_b, lut->linear_rgb,
+                               lut->ovl_mode, lut->ovl_mask, lut->ovl_argb,
+                               row_px, pan_x, w, dst_row, pb_r->has_avx2)) {
+        return;
+    }
     bool any_planar = pb_r->vram_is_planar || pb_g->vram_is_planar ||
                       pb_b->vram_is_planar || pb_a->vram_is_planar;
 
@@ -3269,6 +3311,12 @@ static void ft_render_row_1b_folded(const FrameThrowerCard *card,
                                     uint32_t w, uint32_t *dst_row) {
     const PhotonBoard *pb0 = &card->boards[0];
     if (x_zoom == 1U && lut->ovl_mode == 0U && !lut->alt_rep) {
+        if (ft_dp_scan_row_1b_folded_fast(pb0->vram, pb0->vram_is_planar,
+                                          lut->lut_r, lut->lut_g, lut->lut_b,
+                                          lut->linear_rgb, row_px, pan_x, w, dst_row,
+                                          pb0->has_avx2)) {
+            return;
+        }
         if (!pb0->vram_is_planar) {
             const uint8_t *v0 = pb0->vram;
             uint32_t start = (row_px + pan_x) & (FT_VRAM_PIXELS_1B_FOLDED - 1U);
@@ -3925,6 +3973,13 @@ IvoryStatus vme_framethrower_attach_config(MerlinBoard *board, uint32_t vme_base
         ft_destroy(card);
         return IVORY_ERR_OOM;
     }
+    if (eff.avp_mask != FT_AVP_MASK_NONE) {
+        card->avp = ft_avp_create(eff.avp_mask, eff.video_pattern);
+        if (card->avp == NULL) {
+            ft_destroy(card);
+            return IVORY_ERR_OOM;
+        }
+    }
 
     ft_reset(card);
 
@@ -4181,4 +4236,14 @@ uint32_t vme_framethrower_step_cycles(MerlinBoard *board, uint32_t cycles) {
         return 0U;
     }
     return ft_step_lle_and_fpu(card, cycles);
+}
+
+bool vme_framethrower_set_video_frame(MerlinBoard *board, const uint32_t *rgba,
+                                      uint32_t width, uint32_t height,
+                                      uint32_t frame_seq) {
+    FrameThrowerCard *card = ft_find_card(board);
+    if (card == NULL || card->avp == NULL) {
+        return false;
+    }
+    return ft_avp_set_video_frame(card->avp, rgba, width, height, frame_seq);
 }

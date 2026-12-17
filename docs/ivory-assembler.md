@@ -122,7 +122,8 @@ tools/ivasm/
 │   │   │   └── macros.lisp     # Built-in Ivory assembly macro kit (defproc, pma-read/write, defstring, def-ibin-fn, ...)
 │   │   └── framethrower/
 │   │       ├── xl8000.lisp     # 56-bit FrameThrower ASQ disassembler (Weitek XL-8136/XL-8137 Bank 0 + 24-bit Photon Bank 1) & microload/.sync extractor
-│   │       └── backend.lisp    # Registered backends: :framethrower-asq (Weitek XL-8136/XL-8137) and :framethrower-avp (32-bit Am2910 skeleton)
+│   │       ├── avp2910.lisp    # Complete 32-bit AMD Am2910A AVP sync-sequencer disassembler (NTSC/PAL-AVP & UNIVERSAL-AVP)
+│   │       └── backend.lisp    # Registered backends: :framethrower-asq (Weitek XL-8136/XL-8137) and :framethrower-avp (AMD Am2910A)
 │   └── formats/
 │       ├── raw-words.lisp      # :raw-words (5-byte little-endian packed 40-bit words)
 │       ├── ifep-prom.lisp      # :ifep-prom ("IFEP prom" + LE u32 version, checksums, 64 KiB split/join)
@@ -147,7 +148,7 @@ tools/ivasm/
 | :--- | :---: | :--- |
 | `:ivory-rev4` | `40 bits` (`5 B`) | Complete Ivory Rev 4/4A encoder, decoder, macro kit, and 256-entry ISA table |
 | `:framethrower-asq` | `32 bits` Bank 0 + `24 bits` Bank 1 (`56 bits` total) | Complete Weitek `XL-8136`/`XL-8137` + Photon Bank 1 microcode disassembler (`100%` decode coverage on `microload-74.ibin` and `i328-framethrower.sync.~1~`) |
-| `:framethrower-avp` | `32 bits` (`4 B`) | Skeleton architecture backend (`:am2910-sync-sequencer`, raw `(avp-word u32)` words) |
+| `:framethrower-avp` | `32 bits` (`4 B`) | Complete AMD Am2910A sync-sequencer disassembler (`avp2910.lisp`, decodes all 12 AVP sync records `[62..73]` in `microload-74.ibin` for `NTSC/PAL-AVP` and `UNIVERSAL-AVP`) |
 
 ---
 

@@ -1670,6 +1670,40 @@ void sdl_console_set_color_head_visible(Xl1200Console *con, uint32_t head_idx, b
     }
 }
 
+uint32_t *sdl_console_acquire_color_head_buf(Xl1200Console *con, uint32_t head_idx,
+                                             uint32_t width, uint32_t height) {
+    if (!con || con->headless || !con->sdl_handle || head_idx >= SDL_CONSOLE_MAX_COLOR_HEADS) {
+        return NULL;
+    }
+    SdlConsoleState *state = (SdlConsoleState *)con->sdl_handle;
+    SdlColorHead *hd = &state->heads[head_idx];
+    if (!hd->enabled) {
+        return NULL;
+    }
+    uint32_t w = (width > 0U) ? width : COLOR_DEFAULT_WIDTH;
+    uint32_t h = (height > 0U) ? height : COLOR_DEFAULT_HEIGHT;
+    if (w > COLOR_MAX_DIM || h > COLOR_MAX_DIM) {
+        return NULL;
+    }
+    bool is_primary = (head_idx == 0U && state->color_primary);
+    uint32_t want_total_h = (is_primary && con->status_bar_enabled)
+                                ? (h + XL1200_STATUS_BAR_HEIGHT)
+                                : h;
+    size_t total_count = (size_t)w * (size_t)want_total_h;
+    if (!hd->argb || hd->fb_w != w || hd->fb_h != h || hd->total_h != want_total_h) {
+        uint32_t *new_buf = (uint32_t *)calloc(total_count, sizeof(uint32_t));
+        if (!new_buf) {
+            return NULL;
+        }
+        free(hd->argb);
+        hd->argb = new_buf;
+        hd->fb_w = w;
+        hd->fb_h = h;
+        hd->total_h = want_total_h;
+    }
+    return hd->argb;
+}
+
 void sdl_console_present_color_head(Xl1200Console *con, uint32_t head_idx,
                                     const uint32_t *rgba,
                                     uint32_t width, uint32_t height,
@@ -1713,7 +1747,9 @@ void sdl_console_present_color_head(Xl1200Console *con, uint32_t head_idx,
     }
 
     if (video_on && rgba != NULL) {
-        memcpy(hd->argb, rgba, fb_count * sizeof(uint32_t));
+        if (rgba != hd->argb) {
+            memcpy(hd->argb, rgba, fb_count * sizeof(uint32_t));
+        }
     } else {
         for (size_t i = 0U; i < fb_count; i++) {
             hd->argb[i] = COLOR_STANDBY_BG;

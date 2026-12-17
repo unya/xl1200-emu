@@ -278,6 +278,8 @@ struct UiWorkbench {
     int             setup_ft_mode;
     int             chk_ft_strict;
     int             chk_ft_fpu;
+    uint8_t         setup_ft_avp_mask;
+    char            buf_ft_video_in[512];
     int             chk_vme_ivpv;
     int             chk_vme_ivfb;
     int             setup_ivfb_heads;
@@ -571,6 +573,8 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
                                                                    : (int)FT_MODE_AUTO;
     wb->chk_ft_strict = c->framethrower_strict ? 1 : 0;
     wb->chk_ft_fpu = c->framethrower_fpu ? 1 : 0;
+    wb->setup_ft_avp_mask = c->framethrower_avp_mask;
+    snprintf(wb->buf_ft_video_in, sizeof(wb->buf_ft_video_in), "%s", c->framethrower_video_in);
     wb->chk_vme_ivpv = c->vme_ivpv ? 1 : 0;
     wb->chk_vme_ivfb = c->vme_ivfb ? 1 : 0;
     wb->setup_ivfb_heads = (c->ivfb_heads >= 1U && c->ivfb_heads <= 4U) ? (int)c->ivfb_heads : 1;
@@ -671,6 +675,8 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
                                                                    : (int)FT_MODE_AUTO;
     c->framethrower_strict = (wb->chk_ft_strict != 0);
     c->framethrower_fpu = (wb->chk_ft_fpu != 0);
+    c->framethrower_avp_mask = wb->setup_ft_avp_mask;
+    snprintf(c->framethrower_video_in, sizeof(c->framethrower_video_in), "%s", wb->buf_ft_video_in);
     if (c->univision_width == 0U) {
         c->univision_width = UNIVISION_DEFAULT_WIDTH;
     }
@@ -2697,6 +2703,25 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             }
             mu_checkbox(ctx, "FT Strict Hazards", &wb->chk_ft_strict);
             mu_checkbox(ctx, "FT FPU (TMS34082)", &wb->chk_ft_fpu);
+            {
+                const char *avp_lbl =
+                    (wb->setup_ft_avp_mask == FT_AVP_MASK_NTSC)      ? "FT AVP: NTSC/PAL" :
+                    (wb->setup_ft_avp_mask == FT_AVP_MASK_601)       ? "FT AVP: 601" :
+                    (wb->setup_ft_avp_mask == FT_AVP_MASK_UNIVERSAL) ? "FT AVP: Universal" :
+                    (wb->setup_ft_avp_mask == FT_AVP_MASK_ALL)       ? "FT AVP: All 3" :
+                    (wb->setup_ft_avp_mask != 0U)                    ? "FT AVP: Custom" :
+                                                                       "FT AVP: None";
+                mu_layout_row(ctx, 2, (int[]){ 150, -1 }, rh_btn);
+                if (mu_button(ctx, avp_lbl)) {
+                    wb->setup_ft_avp_mask =
+                        (wb->setup_ft_avp_mask == FT_AVP_MASK_NONE)      ? FT_AVP_MASK_NTSC :
+                        (wb->setup_ft_avp_mask == FT_AVP_MASK_NTSC)      ? FT_AVP_MASK_601 :
+                        (wb->setup_ft_avp_mask == FT_AVP_MASK_601)       ? FT_AVP_MASK_UNIVERSAL :
+                        (wb->setup_ft_avp_mask == FT_AVP_MASK_UNIVERSAL) ? FT_AVP_MASK_ALL :
+                                                                           FT_AVP_MASK_NONE;
+                }
+                mu_textbox(ctx, wb->buf_ft_video_in, (int)sizeof(wb->buf_ft_video_in));
+            }
             {
                 char ft_live[160];
                 if (wb_format_ft_live_status(wb, ft_live, sizeof(ft_live), false)) {

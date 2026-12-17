@@ -817,6 +817,12 @@ static void build_sanitized_config_scm(StrBuf *sb, const EmuMachineConfig *cfg) 
     if (cfg->framethrower_fpu) {
         sb_append_str(sb, "  :framethrower-fpu #t\n");
     }
+    if (cfg->framethrower_avp_mask != 0U) {
+        char avp_line[64];
+        snprintf(avp_line, sizeof(avp_line), "  :framethrower-avp 0x%02X\n",
+                 (unsigned)cfg->framethrower_avp_mask);
+        sb_append_str(sb, avp_line);
+    }
     if (cfg->color_primary) {
         sb_append_str(sb, "  :color-primary #t\n");
     }
