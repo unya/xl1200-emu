@@ -2722,27 +2722,28 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                                                                            FT_AVP_MASK_NONE;
                 }
                 if (mu_button(ctx, "Src..")) {
-                    FtCameraInfo cams[8];
-                    size_t ncams = ft_video_in_list_cameras(cams, 8U);
                     if (wb->buf_ft_video_in[0] == '\0' || strcmp(wb->buf_ft_video_in, "bars") == 0) {
                         snprintf(wb->buf_ft_video_in, sizeof(wb->buf_ft_video_in), "gradient");
                     } else if (strcmp(wb->buf_ft_video_in, "gradient") == 0) {
+                        FtCameraInfo cams[8];
+                        size_t ncams = ft_video_in_list_cameras(cams, 8U);
                         if (ncams > 0U) {
                             snprintf(wb->buf_ft_video_in, sizeof(wb->buf_ft_video_in), "camera:0");
                         } else {
                             snprintf(wb->buf_ft_video_in, sizeof(wb->buf_ft_video_in), "camera");
                         }
-                    } else if (strncmp(wb->buf_ft_video_in, "camera:", 7U) == 0 && ncams > 1U) {
+                    } else if (strncmp(wb->buf_ft_video_in, "camera:", 7U) == 0) {
+                        FtCameraInfo cams[8];
+                        size_t ncams = ft_video_in_list_cameras(cams, 8U);
                         uint32_t cur = (uint32_t)strtoul(wb->buf_ft_video_in + 7, NULL, 10);
-                        if (cur + 1U < (uint32_t)ncams) {
+                        if (ncams > 1U && cur + 1U < (uint32_t)ncams) {
                             snprintf(wb->buf_ft_video_in, sizeof(wb->buf_ft_video_in),
                                      "camera:%u", cur + 1U);
                         } else {
                             snprintf(wb->buf_ft_video_in, sizeof(wb->buf_ft_video_in),
                                      "tcp-listen:9000");
                         }
-                    } else if (strcmp(wb->buf_ft_video_in, "camera") == 0 ||
-                               strncmp(wb->buf_ft_video_in, "camera:", 7U) == 0) {
+                    } else if (strcmp(wb->buf_ft_video_in, "camera") == 0) {
                         snprintf(wb->buf_ft_video_in, sizeof(wb->buf_ft_video_in), "tcp-listen:9000");
                     } else {
                         snprintf(wb->buf_ft_video_in, sizeof(wb->buf_ft_video_in), "bars");

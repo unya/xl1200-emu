@@ -329,6 +329,19 @@ static bool y4m_read_next_frame(FtVideoInput *vin) {
  * Live Capture Backend 1: SDL3 Camera (camera[:<index>])                     *
  * ========================================================================== */
 
+static bool vin_init_camera_subsys(void) {
+#ifdef __linux__
+    /* SDL3 tries v4l2 before pipewire on Linux, which can stall 30-45 s probing
+     * suspended USB webcams / metadata nodes on the UI thread. Prefer PipeWire
+     * (~3 ms) with automatic v4l2 fallback unless overridden via SDL_CAMERA_DRIVER. */
+    if (getenv("SDL_CAMERA_DRIVER") == NULL &&
+        SDL_GetHint(SDL_HINT_CAMERA_DRIVER) == NULL) {
+        SDL_SetHintWithPriority(SDL_HINT_CAMERA_DRIVER, "pipewire,v4l2", SDL_HINT_DEFAULT);
+    }
+#endif
+    return SDL_InitSubSystem(SDL_INIT_CAMERA);
+}
+
 static FtVideoInput *ft_video_in_open_camera(const char *spec, char *err_buf, size_t err_cap) {
     uint32_t cam_idx = 0U;
     if (ft_str_iprefix(spec, "camera:")) {
@@ -348,7 +361,7 @@ static FtVideoInput *ft_video_in_open_camera(const char *spec, char *err_buf, si
         cam_idx = v;
     }
 
-    if (!SDL_InitSubSystem(SDL_INIT_CAMERA)) {
+    if (!vin_init_camera_subsys()) {
         vin_set_err(err_buf, err_cap, "SDL_InitSubSystem(SDL_INIT_CAMERA) failed: %s", SDL_GetError());
         return NULL;
     }
@@ -908,7 +921,7 @@ bool ft_video_in_poll(FtVideoInput *vin, uint64_t elapsed_us,
 
 size_t ft_video_in_list_cameras(FtCameraInfo *out, size_t max_out) {
     bool already_init = (SDL_WasInit(SDL_INIT_CAMERA) & SDL_INIT_CAMERA) != 0U;
-    if (!already_init && !SDL_InitSubSystem(SDL_INIT_CAMERA)) {
+    if (!already_init && !vin_init_camera_subsys()) {
         return 0U;
     }
 
@@ -929,9 +942,8 @@ size_t ft_video_in_list_cameras(FtCameraInfo *out, size_t max_out) {
     if (cams != NULL) {
         SDL_free(cams);
     }
-    if (!already_init) {
-        SDL_QuitSubSystem(SDL_INIT_CAMERA);
-    }
+    /* Keep SDL_INIT_CAMERA initialized so repeated UI picker clicks stay
+     * instantaneous without re-probing OS camera backends. */
     return n;
 }
 
