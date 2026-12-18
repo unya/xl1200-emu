@@ -29,6 +29,50 @@
           (scan contents)))
       (nreverse children))))
 
+(defstruct (toc-entry (:constructor make-toc-entry
+                           (record depth has-children-p last-sibling-p ancestors-last)))
+  "One node in a flattened hierarchical Table of Contents tree for Current Candidates."
+  record
+  (depth 0 :type fixnum)
+  (has-children-p nil)
+  (last-sibling-p nil)
+  (ancestors-last nil))
+
+(defun candidate-record (item)
+  "Extract the underlying SAB-RECORD from either a plain SAB-RECORD or a TOC-ENTRY."
+  (if (toc-entry-p item)
+      (toc-entry-record item)
+      item))
+
+(defun build-toc-tree (db root-rec &key (max-depth 4) (max-nodes 500))
+  "Build a flattened depth-first Table of Contents tree rooted at ROOT-REC,
+mirroring Symbolics Document Examiner's CALLER-LIST-TO-ITEM-LIST.
+Returns a list of TOC-ENTRY structs with depth and tree-connector metadata."
+  (when (and db root-rec)
+    (let ((seen (make-hash-table :test #'eq))
+          (count 0)
+          (acc '()))
+      (labels ((visit (rec depth last-p ancestors-last)
+                 (when (and rec (< count max-nodes) (not (gethash rec seen)))
+                   (setf (gethash rec seen) t)
+                   (incf count)
+                   (let* ((raw-children (if (< depth max-depth)
+                                            (record-direct-children db rec :limit 120)
+                                            nil))
+                          (children (remove-if (lambda (c) (gethash c seen)) raw-children)))
+                     (push (make-toc-entry rec depth (not (null children)) last-p ancestors-last)
+                           acc)
+                     (let ((next-ancestors (if (plusp depth)
+                                               (append ancestors-last (list last-p))
+                                               nil))
+                           (n (length children)))
+                       (loop for c in children
+                             for idx from 0
+                             while (< count max-nodes)
+                             do (visit c (1+ depth) (= idx (1- n)) next-ancestors)))))))
+        (visit root-rec 0 t nil))
+      (nreverse acc))))
+
 (defun render-overview-graph (pane style db root-rec)
   "Render an interactive clickable Document Examiner overview graph rooted at ROOT-REC."
   (stream-increment-cursor-position pane 0 10)

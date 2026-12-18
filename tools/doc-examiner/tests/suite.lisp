@@ -73,11 +73,21 @@
       (let ((contents (doc-convert.sab:sab-record-field first-hit "CONTENTS")))
         (check "lazy: transparent hydration populated CONTENTS" (and (listp contents) (plusp (length contents))))
         (check "lazy: body-loaded-p is now T" (doc-convert.sab:sab-record-body-loaded-p first-hit)))
-      ;; Continuous book reading queue flattening
+      ;; Continuous book reading queue flattening & hierarchical TOC tree
       (let* ((pdu (doc-convert.db:db-find-book db "Program Development Utilities"))
-             (q (when pdu (doc-examiner::flatten-book-records db pdu :max-records 100))))
+             (q (when pdu (doc-examiner::flatten-book-records db pdu :max-records 100)))
+             (toc (when pdu (doc-examiner::build-toc-tree db pdu))))
         (check "scroll: PDU reading queue flattened >= 30 topics"
-               (and (vectorp q) (>= (length q) 30))))
+               (and (vectorp q) (>= (length q) 30)))
+        (check "toc: PDU tree has root at depth 0 and >= 20 nodes"
+               (and (listp toc)
+                    (>= (length toc) 20)
+                    (doc-examiner::toc-entry-p (first toc))
+                    (zerop (doc-examiner::toc-entry-depth (first toc)))
+                    (eq (doc-examiner::toc-entry-record (first toc)) pdu)))
+        (check "toc: PDU tree spans multiple nesting depths (>= 2)"
+               (and (listp toc)
+                    (some (lambda (e) (>= (doc-examiner::toc-entry-depth e) 2)) toc))))
       ;; Binary graphics picture decoding on authentic SCL-Array-Types diagram
       (let* ((arr-rec (doc-convert.db:db-find-topic db "Arrays"))
              (arr-doc (when arr-rec (doc-convert.ir:build-document-from-record db arr-rec :max-depth 2)))

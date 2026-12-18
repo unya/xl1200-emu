@@ -38,6 +38,18 @@
        (clim:execute-frame-command frame `(doc-examiner::com-show-candidates "defsystem"))
        (sleep 0.6)
        (when pdu
+         ;; Right-click action: Show Table of Contents as tree in Current Candidates
+         (clim:execute-frame-command frame `(doc-examiner::com-show-record-toc ,pdu))
+         (loop repeat 30
+               until (and (doc-examiner::dex-candidates frame)
+                          (doc-examiner::toc-entry-p (first (doc-examiner::dex-candidates frame))))
+               do (sleep 0.1))
+         (unless (and (doc-examiner::dex-candidates frame)
+                      (doc-examiner::toc-entry-p (first (doc-examiner::dex-candidates frame)))
+                      (>= (length (doc-examiner::dex-candidates frame)) 20))
+           (format *error-output* "FAIL: com-show-record-toc did not populate TOC tree candidates~%")
+           (doc-convert.compat:exit-process 1))
+         (sleep 0.4)
          (clim:execute-frame-command frame `(doc-examiner::com-show-documentation ,pdu))
          (loop repeat 40
                until (plusp (doc-examiner::dex-reading-next frame))

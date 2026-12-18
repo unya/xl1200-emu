@@ -74,26 +74,50 @@
         (window-clear cp)
         (redisplay-frame-pane frame cp :force-p t)))))
 
+(defun show-toc-for-record (frame rec)
+  "Populate Current Candidates with the hierarchical Table of Contents tree for REC."
+  (when rec
+    (let ((tree (build-toc-tree (dex-db frame) rec)))
+      (setf (dex-candidates frame) tree
+            (dex-candidate-title frame)
+            (format nil "TOC: ~A" (doc-convert.sab:sab-record-title rec)))
+      (let ((cp (find-pane-named frame 'candidate-pane)))
+        (when cp
+          (window-clear cp)
+          (ignore-errors (scroll-extent cp 0 0))
+          (redisplay-frame-pane frame cp :force-p t))))))
+
+(define-doc-examiner-command (com-show-record-toc :name "Show Table of Contents for")
+    ((record 'doc-record :prompt "Topic"))
+  (show-toc-for-record *application-frame* record))
+
 (define-doc-examiner-command (com-show-toc :name "Show Table of Contents") ()
   (let* ((frame *application-frame*)
          (rec (dex-current-record frame)))
     (if rec
-        (let ((children (record-direct-children (dex-db frame) rec :limit 200)))
-          (setf (dex-candidates frame) (or children (list rec))
-                (dex-candidate-title frame)
-                (format nil "TOC: ~A" (doc-convert.sab:sab-record-title rec)))
-          (let ((cp (find-pane-named frame 'candidate-pane)))
-            (when cp
-              (window-clear cp)
-              (redisplay-frame-pane frame cp :force-p t))))
+        (show-toc-for-record frame rec)
         (com-show-books))))
+
+(define-doc-examiner-command (com-show-record-overview :name "Show Overview for")
+    ((record 'doc-record :prompt "Topic"))
+  (open-record *application-frame* record :mode :overview))
 
 (define-doc-examiner-command (com-show-overview :name "Show Overview") ()
   (let* ((frame *application-frame*)
          (rec (or (dex-current-record frame)
-                  (first (dex-candidates frame)))))
+                  (let ((first-cand (first (dex-candidates frame))))
+                    (when first-cand (candidate-record first-cand))))))
     (when rec
       (open-record frame rec :mode :overview))))
+
+(define-doc-examiner-command (com-add-bookmark :name "Add Bookmark")
+    ((record 'doc-record :prompt "Topic"))
+  (let ((frame *application-frame*))
+    (record-visit frame record)
+    (let ((bp (find-pane-named frame 'bookmark-pane)))
+      (when bp
+        (window-clear bp)
+        (redisplay-frame-pane frame bp :force-p t)))))
 
 (define-doc-examiner-command (com-toggle-polarity :name "Toggle Polarity") ()
   (let* ((frame *application-frame*)
@@ -170,18 +194,74 @@
   (frame-exit *application-frame*))
 
 ;;; --- Presentation-to-Command Translators ---
+;;; Mirrors Symbolics Document Examiner (dexcom.lisp):
+;;;   Left click   (:select)   -> Show Documentation
+;;;   Middle click (:describe) -> Show Overview
+;;;   Right click  (:menu)     -> Context menu with Show Documentation,
+;;;                               Show Table of Contents, Show Overview, Add Bookmark.
 
 (define-presentation-to-command-translator select-doc-record
     (doc-record com-show-documentation doc-examiner
      :gesture :select
+     :menu t
+     :priority 10
      :documentation "Show Documentation")
+    (object)
+  (list object))
+
+(define-presentation-to-command-translator toc-doc-record
+    (doc-record com-show-record-toc doc-examiner
+     :gesture nil
+     :menu t
+     :priority 8
+     :documentation "Show Table of Contents")
+    (object)
+  (list object))
+
+(define-presentation-to-command-translator overview-doc-record
+    (doc-record com-show-record-overview doc-examiner
+     :gesture :describe
+     :menu t
+     :priority 6
+     :documentation "Show Overview")
+    (object)
+  (list object))
+
+(define-presentation-to-command-translator bookmark-doc-record
+    (doc-record com-add-bookmark doc-examiner
+     :gesture nil
+     :menu t
+     :priority 4
+     :documentation "Add Bookmark")
     (object)
   (list object))
 
 (define-presentation-to-command-translator select-doc-xref
     (doc-xref com-show-documentation doc-examiner
      :gesture :select
+     :menu t
+     :priority 10
      :tester ((object) (not (null (cdr object))))
      :documentation "Follow Cross-Reference")
+    (object)
+  (list (cdr object)))
+
+(define-presentation-to-command-translator toc-doc-xref
+    (doc-xref com-show-record-toc doc-examiner
+     :gesture nil
+     :menu t
+     :priority 8
+     :tester ((object) (not (null (cdr object))))
+     :documentation "Show Table of Contents")
+    (object)
+  (list (cdr object)))
+
+(define-presentation-to-command-translator overview-doc-xref
+    (doc-xref com-show-record-overview doc-examiner
+     :gesture :describe
+     :menu t
+     :priority 6
+     :tester ((object) (not (null (cdr object))))
+     :documentation "Show Overview")
     (object)
   (list (cdr object)))

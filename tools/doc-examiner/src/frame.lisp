@@ -291,18 +291,58 @@ during append and only arms pending check on genuine downward user scrolling."
                    (mapcar (lambda (k) (string-downcase (symbol-name k))) (style-names)))
            (format pane "  • Export PDF / Markdown / Org  — save current book or topic~%")))))))
 
+(defun render-toc-candidate-row (pane style entry active-p)
+  "Render a single indented TOC tree node with crisp vector branch guides."
+  (let* ((rec (toc-entry-record entry))
+         (depth (toc-entry-depth entry))
+         (x0 10)
+         (indent 14)
+         (row-h 17)
+         (y (nth-value 1 (stream-cursor-position pane)))
+         (mid-y (+ y 7))
+         (branch-ink (style-ink style :rule)))
+    (when (plusp depth)
+      ;; Draw ancestor vertical continuation trunks
+      (loop for anc-last in (toc-entry-ancestors-last entry)
+            for lvl from 1
+            unless anc-last
+            do (let ((tx (+ x0 (* (1- lvl) indent) 5)))
+                 (draw-line* pane tx (- y 2) tx (+ y row-h)
+                             :ink branch-ink :line-thickness 1)))
+      ;; Draw this node's vertical stem + horizontal tick
+      (let ((bx (+ x0 (* (1- depth) indent) 5)))
+        (draw-line* pane bx (- y 2)
+                    bx (if (toc-entry-last-sibling-p entry) mid-y (+ y row-h))
+                    :ink branch-ink :line-thickness 1)
+        (draw-line* pane bx mid-y (+ bx 7) mid-y
+                    :ink branch-ink :line-thickness 1)))
+    (setf (stream-cursor-position pane) (values (+ x0 (* depth indent)) y))
+    (with-style-text (pane style (if (zerop depth) :label :body))
+      (when active-p
+        (with-style-ink (pane style :accent)
+          (write-string "▸ " pane)))
+      (present rec 'doc-record :stream pane))
+    (terpri pane)))
+
 (defun display-candidate-pane (frame pane)
   (let ((st (dex-style frame))
-        (cands (dex-candidates frame)))
+        (cands (dex-candidates frame))
+        (cur (dex-current-record frame)))
     (draw-pane-header pane st
                       (format nil "Current Candidates (~A)" (dex-candidate-title frame))
                       (format nil "~D" (length cands)))
     (if cands
-        (dolist (rec cands)
-          (setf (stream-cursor-position pane) (values 10 (nth-value 1 (stream-cursor-position pane))))
-          (with-style-text (pane st :body)
-            (present rec 'doc-record :stream pane))
-          (terpri pane))
+        (dolist (item cands)
+          (if (toc-entry-p item)
+              (render-toc-candidate-row pane st item (eq (toc-entry-record item) cur))
+              (progn
+                (setf (stream-cursor-position pane) (values 10 (nth-value 1 (stream-cursor-position pane))))
+                (with-style-text (pane st :body)
+                  (when (eq item cur)
+                    (with-style-ink (pane st :accent)
+                      (write-string "▸ " pane)))
+                  (present item 'doc-record :stream pane))
+                (terpri pane))))
         (progn
           (setf (stream-cursor-position pane) (values 10 (nth-value 1 (stream-cursor-position pane))))
           (with-style-ink (pane st :muted)
