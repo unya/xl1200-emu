@@ -50,22 +50,40 @@
            (format *error-output* "FAIL: com-show-record-toc did not populate TOC tree candidates~%")
            (doc-convert.compat:exit-process 1))
          (sleep 0.4)
+         ;; Verify candidate-pane stayed scrolled to the top of the TOC (not bottom)
+         (let* ((cp (clim:find-pane-named frame 'doc-examiner::candidate-pane))
+                (cp-vp (and cp (clim:pane-viewport-region cp)))
+                (cp-top (if cp-vp (clim:bounding-rectangle-min-y cp-vp) 0)))
+           (unless (<= cp-top 5)
+             (format *error-output* "FAIL: candidate-pane scrolled to y=~A after ToC, expected ~0~%"
+                     cp-top)
+             (doc-convert.compat:exit-process 1)))
          (clim:execute-frame-command frame `(doc-examiner::com-show-documentation ,pdu))
          (loop repeat 40
                until (plusp (doc-examiner::dex-reading-next frame))
                do (sleep 0.1))
-         ;; Verify continuous book scrolling appends next topics seamlessly
+         ;; Verify Show Overview -> click topic -> append-next-topic does NOT loop or reset reading-next
+         (clim:execute-frame-command frame '(doc-examiner::com-show-overview))
+         (loop repeat 30
+               until (eq (doc-examiner::dex-viewer-mode frame) :overview)
+               do (sleep 0.1))
+         (clim:execute-frame-command frame `(doc-examiner::com-show-documentation ,pdu))
+         (loop repeat 40
+               until (and (eq (doc-examiner::dex-viewer-mode frame) :document)
+                          (plusp (doc-examiner::dex-reading-next frame)))
+               do (sleep 0.1))
          (let ((before (doc-examiner::dex-reading-next frame)))
-           (clim:execute-frame-command frame '(doc-examiner::com-continue-reading))
+           (clim:execute-frame-command frame '(doc-examiner::com-append-next-topic))
            (loop repeat 30
                  until (> (doc-examiner::dex-reading-next frame) before)
                  do (sleep 0.1))
-           (unless (> (doc-examiner::dex-reading-next frame) before)
-             (format *error-output* "FAIL: continuous scroll did not advance reading-next (~D -> ~D)~%"
-                     before (doc-examiner::dex-reading-next frame))
-             (doc-convert.compat:exit-process 1)))
-         (clim:execute-frame-command frame '(doc-examiner::com-show-overview))
-         (sleep 0.7))
+           (let ((after (doc-examiner::dex-reading-next frame)))
+             (sleep 0.6)
+             (unless (and (> after before)
+                          (= (doc-examiner::dex-reading-next frame) after))
+               (format *error-output* "FAIL: append-next-topic unstable (before=~D after=~D settled=~D)~%"
+                       before after (doc-examiner::dex-reading-next frame))
+               (doc-convert.compat:exit-process 1)))))
        (clim:execute-frame-command frame '(doc-examiner::com-set-style :paper))
        (sleep 0.6)
        (clim:execute-frame-command frame '(doc-examiner::com-quit)))

@@ -34,10 +34,12 @@
           (bp (find-pane-named frame 'bookmark-pane)))
       (when vp
         (window-clear vp)
-        (redisplay-frame-pane frame vp :force-p t))
+        (redisplay-frame-pane frame vp :force-p t)
+        (ignore-errors (scroll-extent vp 0 0)))
       (when bp
         (window-clear bp)
-        (redisplay-frame-pane frame bp :force-p t)))))
+        (redisplay-frame-pane frame bp :force-p t)
+        (ignore-errors (scroll-extent bp 0 0))))))
 
 ;;; --- Commands ---
 
@@ -58,7 +60,8 @@
     (let ((cp (find-pane-named frame 'candidate-pane)))
       (when cp
         (window-clear cp)
-        (redisplay-frame-pane frame cp :force-p t)))))
+        (redisplay-frame-pane frame cp :force-p t)
+        (ignore-errors (scroll-extent cp 0 0))))))
 
 (define-doc-examiner-command (com-show-candidates-prompt :name nil) ()
   (let ((q (accept 'string :prompt "Search keywords")))
@@ -72,7 +75,8 @@
     (let ((cp (find-pane-named frame 'candidate-pane)))
       (when cp
         (window-clear cp)
-        (redisplay-frame-pane frame cp :force-p t)))))
+        (redisplay-frame-pane frame cp :force-p t)
+        (ignore-errors (scroll-extent cp 0 0))))))
 
 (defun show-toc-for-record (frame rec)
   "Populate Current Candidates with the hierarchical Table of Contents tree for REC."
@@ -84,8 +88,8 @@
       (let ((cp (find-pane-named frame 'candidate-pane)))
         (when cp
           (window-clear cp)
-          (ignore-errors (scroll-extent cp 0 0))
-          (redisplay-frame-pane frame cp :force-p t))))))
+          (redisplay-frame-pane frame cp :force-p t)
+          (ignore-errors (scroll-extent cp 0 0)))))))
 
 (define-doc-examiner-command (com-show-record-toc :name "Show Table of Contents for")
     ((record 'doc-record :prompt "Topic"))

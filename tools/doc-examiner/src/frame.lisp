@@ -35,19 +35,29 @@
                    :height 38 :max-height 44 :min-height 34
                    :min-width 120
                    :scroll-bars nil
+                   :display-time t
                    :display-function 'display-title-pane)
    (viewer-pane    (make-pane 'dex-viewer-pane
                               :name 'viewer-pane
                               :min-width 120
                               :scroll-bars nil
+                              :display-time t
+                              :end-of-page-action :allow
+                              :end-of-line-action :allow
                               :display-function 'display-viewer-pane))
    (candidate-pane :application
                    :min-width 120
                    :scroll-bars nil
+                   :display-time t
+                   :end-of-page-action :allow
+                   :end-of-line-action :allow
                    :display-function 'display-candidate-pane)
    (bookmark-pane  :application
                    :min-width 120
                    :scroll-bars nil
+                   :display-time t
+                   :end-of-page-action :allow
+                   :end-of-line-action :allow
                    :display-function 'display-bookmark-pane)
    (command-pane   :interactor
                    :min-width 120
@@ -55,6 +65,7 @@
                    :scroll-bars nil)
    (menu-pane      :command-menu
                    :min-width 120
+                   :display-time t
                    :display-function 'display-dex-command-menu
                    :scroll-bars nil))
   (:layouts
@@ -171,10 +182,15 @@ space requirements and repaint only if newly added content is in the viewport."
                                                    :ir-cache cache)))
              (setf (dex-reading-next frame) end)
              (change-space-requirements pane)
-             ;; Only repaint if the appended area is currently visible in the viewport
+             ;; Sync last-scroll-y with current viewport and clear pending flag so no
+             ;; residual layout scroll-extent can re-trigger another append.
              (let ((vp (pane-viewport-region pane)))
-               (when (and vp (>= (bounding-rectangle-max-y vp) (- old-bottom 40)))
-                 (repaint-sheet pane vp))))
+               (when vp
+                 (setf (dex-last-scroll-y frame) (bounding-rectangle-min-y vp)
+                       (dex-scroll-pending frame) nil)
+                 ;; Only repaint if the appended area is currently visible in the viewport
+                 (when (>= (bounding-rectangle-max-y vp) (- old-bottom 40))
+                   (repaint-sheet pane vp)))))
         (setf (dex-appending-p frame) nil)))))
 
 (defun viewer-near-bottom-p (pane &optional (threshold 450))
@@ -261,7 +277,8 @@ during append and only arms pending check on genuine downward user scrolling."
               (start (dex-reading-start frame))
               (cache (dex-ir-cache frame)))
          (if (and (plusp (length queue)) (< start (length queue)))
-             (let ((end (min (length queue) (+ start 3))))
+             (let ((end (min (length queue)
+                             (max (+ start 3) (dex-reading-next frame)))))
                (loop for i from start below end
                      for r = (aref queue i)
                      do (render-single-record-body pane st db r
@@ -291,38 +308,84 @@ during append and only arms pending check on genuine downward user scrolling."
                    (mapcar (lambda (k) (string-downcase (symbol-name k))) (style-names)))
            (format pane "  • Export PDF / Markdown / Org  — save current book or topic~%")))))))
 
+(defun wrap-plain-string (pane text max-width)
+  "Word-wrap TEXT to fit within MAX-WIDTH pixels on PANE under its current text style."
+  (let ((words '())
+        (len (length text))
+        (i 0))
+    (loop while (< i len)
+          do (loop while (and (< i len) (member (char text i) '(#\Space #\Tab #\Newline)))
+                   do (incf i))
+             (let ((start i))
+               (loop while (and (< i len) (not (member (char text i) '(#\Space #\Tab #\Newline))))
+                     do (incf i))
+               (when (> i start)
+                 (push (subseq text start i) words))))
+    (setf words (nreverse words))
+    (if (null words)
+        (list "")
+        (let ((lines '())
+              (cur (first words)))
+          (dolist (w (rest words))
+            (let ((cand (concatenate 'string cur " " w)))
+              (if (<= (text-size pane cand) max-width)
+                  (setf cur cand)
+                  (progn
+                    (push cur lines)
+                    (setf cur w)))))
+          (push cur lines)
+          (nreverse lines)))))
+
 (defun render-toc-candidate-row (pane style entry active-p)
-  "Render a single indented TOC tree node with crisp vector branch guides."
+  "Render a single indented TOC tree node with crisp vector branch guides
+and hanging-indent word wrapping so wrapped lines align with the first line."
   (let* ((rec (toc-entry-record entry))
          (depth (toc-entry-depth entry))
          (x0 10)
          (indent 14)
-         (row-h 17)
+         (text-x (+ x0 (* depth indent)))
+         (avail-w (max 60 (- (pane-inner-width pane) text-x 10)))
          (y (nth-value 1 (stream-cursor-position pane)))
          (mid-y (+ y 7))
-         (branch-ink (style-ink style :rule)))
-    (when (plusp depth)
-      ;; Draw ancestor vertical continuation trunks
-      (loop for anc-last in (toc-entry-ancestors-last entry)
-            for lvl from 1
-            unless anc-last
-            do (let ((tx (+ x0 (* (1- lvl) indent) 5)))
-                 (draw-line* pane tx (- y 2) tx (+ y row-h)
-                             :ink branch-ink :line-thickness 1)))
-      ;; Draw this node's vertical stem + horizontal tick
-      (let ((bx (+ x0 (* (1- depth) indent) 5)))
-        (draw-line* pane bx (- y 2)
-                    bx (if (toc-entry-last-sibling-p entry) mid-y (+ y row-h))
-                    :ink branch-ink :line-thickness 1)
-        (draw-line* pane bx mid-y (+ bx 7) mid-y
-                    :ink branch-ink :line-thickness 1)))
-    (setf (stream-cursor-position pane) (values (+ x0 (* depth indent)) y))
+         (branch-ink (style-ink style :rule))
+         (title (doc-convert.sab:sab-record-title rec))
+         (rtype (doc-convert.sab:sab-sym-name-upcase (doc-convert.sab:sab-record-type rec)))
+         (badge (unless (member rtype '("SECTION" "SUBSECTION" "SUBSUBSECTION" "CHAPTER" "SCRIPT")
+                                :test #'string=)
+                  (format nil " [~A]" (string-downcase rtype))))
+         (full-text (if badge (concatenate 'string title badge) title)))
+    (setf (stream-cursor-position pane) (values text-x y))
     (with-style-text (pane style (if (zerop depth) :label :body))
-      (when active-p
-        (with-style-ink (pane style :accent)
-          (write-string "▸ " pane)))
-      (present rec 'doc-record :stream pane))
-    (terpri pane)))
+      (let* ((prefix-w (if active-p (text-size pane "▸ ") 0))
+             (wrap-x (+ text-x prefix-w))
+             (lines (wrap-plain-string pane full-text (max 50 (- avail-w prefix-w)))))
+        (when active-p
+          (with-style-ink (pane style :accent)
+            (write-string "▸ " pane)))
+        (with-output-as-presentation (pane rec 'doc-record)
+          (with-style-ink (pane style :foreground)
+            (loop for line in lines
+                  for idx from 0
+                  do (when (plusp idx)
+                       (setf (stream-cursor-position pane)
+                             (values wrap-x (nth-value 1 (stream-cursor-position pane)))))
+                     (write-string line pane)
+                     (terpri pane))))))
+    ;; Draw tree branch lines spanning the actual (possibly multi-line) row height
+    (let ((end-y (nth-value 1 (stream-cursor-position pane))))
+      (when (plusp depth)
+        (loop for anc-last in (toc-entry-ancestors-last entry)
+              for lvl from 1
+              unless anc-last
+              do (let ((tx (+ x0 (* (1- lvl) indent) 5)))
+                   (draw-line* pane tx (- y 2) tx end-y
+                               :ink branch-ink :line-thickness 1)))
+        (let ((bx (+ x0 (* (1- depth) indent) 5)))
+          (draw-line* pane bx (- y 2)
+                      bx (if (toc-entry-last-sibling-p entry) mid-y end-y)
+                      :ink branch-ink :line-thickness 1)
+          (draw-line* pane bx mid-y (+ bx 7) mid-y
+                      :ink branch-ink :line-thickness 1))))))
 
 (defun display-candidate-pane (frame pane)
   (let ((st (dex-style frame))
