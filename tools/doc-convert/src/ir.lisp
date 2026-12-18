@@ -413,10 +413,50 @@ that contain unexpanded author comments or internal metadata and are never displ
     (when entries
       `(:def-list ,(nreverse entries)))))
 
+(defun split-table-lines (contents)
+  "Split a Concordia table/tabbed-verbatim contents list into per-line item lists,
+recursively splitting #\Newline characters inside inline SAB-ENVR wrappers (e.g. @R(...))."
+  (let ((lines '())
+        (cur '()))
+    (labels ((flush ()
+               (when cur
+                 (let ((rev (nreverse cur)))
+                   (unless (every (lambda (x)
+                                    (and (stringp x) (zerop (length (string-trim-ws x)))))
+                                  rev)
+                     (push rev lines))))
+               (setf cur '()))
+             (wrap-env (env item)
+               (if env
+                   (make-sab-envr :name (sab-envr-name env)
+                                  :mods (sab-envr-mods env)
+                                  :contents (list item))
+                   item))
+             (walk (items env)
+               (dolist (el items)
+                 (cond
+                   ((stringp el)
+                    (let ((parts (string-split el #\Newline)))
+                      (loop for (p . more) on parts
+                            do (when (plusp (length p))
+                                 (push (wrap-env env p) cur))
+                               (when more (flush)))))
+                   ((and (sab-envr-p el)
+                         (not (invisible-envr-p (sab-sym-name-upcase (sab-envr-name el)))))
+                    (walk (sab-envr-contents el) el))
+                   ((and (sab-envr-p el)
+                         (invisible-envr-p (sab-sym-name-upcase (sab-envr-name el))))
+                    nil)
+                   (t
+                    (push (wrap-env env el) cur))))))
+      (walk contents nil)
+      (flush))
+    (nreverse lines)))
+
 (defun lower-table-env (contents ctx)
-  "Lower Concordia @SimpleTable / @Table / @Format into (:table headers rows)."
+  "Lower Concordia @SimpleTable / @Table / @Format / tabbed @Verbatim into (:table headers rows)."
   (let ((rows '())
-        (raw-lines (split-by-newlines-items contents)))
+        (raw-lines (split-table-lines contents)))
     (dolist (chunk raw-lines)
       ;; Skip pure spec/command lines
       (let ((cells '())
@@ -544,11 +584,20 @@ that contain unexpanded author comments or internal metadata and are never displ
                         (body (sab-envr-contents el)))
                     (cond
                       ((member ename '("EXAMPLE" "ACTIVEEXAMPLE" "VERBATIM" "DISPLAY") :test #'string=)
-                       (let ((code (string-trim '(#\Newline #\Return) (contents-to-plain-text body))))
-                         (when (plusp (length code))
-                           (emit-block `(:code-block ,(if (member ename '("EXAMPLE" "ACTIVEEXAMPLE") :test #'string=)
-                                                          "lisp" "")
-                                                     ,code)))))
+                       (let ((has-tabs (and (member ename '("VERBATIM" "DISPLAY") :test #'string=)
+                                            (some (lambda (x)
+                                                    (and (sab-cmd-p x)
+                                                         (member (sab-sym-name-upcase (sab-cmd-name x))
+                                                                 '("TAB-TO-TAB-STOP" "TABSET" "TABDIVIDE")
+                                                                 :test #'string=)))
+                                                  body))))
+                         (if has-tabs
+                             (emit-block (lower-table-env body ctx))
+                             (let ((code (string-trim '(#\Newline #\Return) (contents-to-plain-text body))))
+                               (when (plusp (length code))
+                                 (emit-block `(:code-block ,(if (member ename '("EXAMPLE" "ACTIVEEXAMPLE") :test #'string=)
+                                                                "lisp" "")
+                                                           ,code)))))))
                       ((member ename '("ITEMIZE" "ENUMERATE") :test #'string=)
                        (let ((kind (if (string= ename "ENUMERATE") :numbered :bullet))
                              (items (loop for chunk in (split-by-newlines-items body)
