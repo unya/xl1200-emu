@@ -203,8 +203,14 @@ McCLIM's handle-repaint :around) and the sheet's medium inks."
 (defun apply-style-to-pane (pane style &key (role :normal))
   "Apply STYLE's background and foreground inks to PANE and clear its output history."
   (let* ((st (find-style style))
-         (bg (if (eq role :header) (style-header-bg st) (style-background st)))
-         (fg (if (eq role :header) (style-header-fg st) (style-foreground st))))
+         (bg (case role
+               (:header   (style-header-bg st))
+               (:inverted (style-selection-bg st))
+               (otherwise (style-background st))))
+         (fg (case role
+               (:header   (style-header-fg st))
+               (:inverted (style-selection-fg st))
+               (otherwise (style-foreground st)))))
     (when (typep pane 'sheet)
       (set-sheet-colors pane bg fg)
       (when (typep pane 'clim-stream-pane)
@@ -221,7 +227,7 @@ automatically match BOW/WOB/custom styles."
     (dolist (child (sheet-children sheet))
       (walk-and-reink-sheets child bg fg border))))
 
-(defun apply-style-to-frame (frame style &key (header-panes nil))
+(defun apply-style-to-frame (frame style &key (header-panes nil) (inverted-panes nil))
   "Apply STYLE to all panes and containers of FRAME, redisplay all panes, and repaint."
   (let ((st (find-style style)))
     (when (frame-top-level-sheet frame)
@@ -230,7 +236,10 @@ automatically match BOW/WOB/custom styles."
                              (style-foreground st)
                              (style-border st)))
     (dolist (pane (frame-current-panes frame))
-      (let ((role (if (member (pane-name pane) header-panes) :header :normal)))
+      (let ((role (cond
+                    ((member (pane-name pane) header-panes) :header)
+                    ((member (pane-name pane) inverted-panes) :inverted)
+                    (t :normal))))
         (apply-style-to-pane pane st :role role)))
     (redisplay-frame-panes frame :force-p t)
     (when (frame-top-level-sheet frame)

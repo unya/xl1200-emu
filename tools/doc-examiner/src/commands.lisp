@@ -39,7 +39,8 @@
       (when bp
         (window-clear bp)
         (redisplay-frame-pane frame bp :force-p t)
-        (ignore-errors (scroll-extent bp 0 0))))))
+        (ignore-errors (scroll-extent bp 0 0))))
+    (refresh-who-line frame)))
 
 ;;; --- Commands ---
 
@@ -127,20 +128,20 @@
   (let* ((frame *application-frame*)
          (next (toggle-polarity-style (dex-style frame))))
     (setf (dex-style frame) next)
-    (apply-style-to-frame frame next :header-panes '(title-pane))))
+    (apply-dex-style frame next)))
 
 (define-doc-examiner-command (com-cycle-style :name "Cycle Style") ()
   (let* ((frame *application-frame*)
          (next (next-style (dex-style frame))))
     (setf (dex-style frame) next)
-    (apply-style-to-frame frame next :header-panes '(title-pane))))
+    (apply-dex-style frame next)))
 
 (define-doc-examiner-command (com-set-style :name "Set Style")
     ((style-kw 'style-keyword :prompt "Style"))
   (let* ((frame *application-frame*)
          (st (find-style style-kw t)))
     (setf (dex-style frame) st)
-    (apply-style-to-frame frame st :header-panes '(title-pane))))
+    (apply-dex-style frame st)))
 
 (define-doc-examiner-command (com-export-pdf :name "Export PDF")
     ((output-path 'string :prompt "Output PDF path"))

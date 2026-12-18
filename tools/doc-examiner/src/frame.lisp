@@ -10,13 +10,25 @@
 (defclass dex-viewer-pane (application-pane)
   ())
 
+(defclass dex-who-line-pane (application-pane)
+  ())
+
 (defclass dex-append-event (window-manager-event)
+  ())
+
+(defclass dex-wholine-event (window-manager-event)
   ())
 
 (defmethod handle-event ((pane dex-viewer-pane) (event dex-append-event))
   (let ((frame (pane-frame pane)))
     (when (typep frame 'doc-examiner)
       (append-next-topics-to-viewer frame pane 2))))
+
+(defmethod handle-event ((pane dex-who-line-pane) (event dex-wholine-event))
+  (let ((frame (pane-frame pane)))
+    (when (typep frame 'doc-examiner)
+      (window-clear pane)
+      (redisplay-frame-pane frame pane :force-p t))))
 
 (define-application-frame doc-examiner ()
   ((db              :initarg :db              :initform nil :accessor dex-db)
@@ -75,37 +87,61 @@
                    :min-width 120
                    :display-time t
                    :display-function 'display-dex-command-menu
-                   :scroll-bars nil))
+                   :scroll-bars nil)
+   (pointer-doc    :pointer-documentation
+                   :height 22 :min-height 20 :max-height 24
+                   :min-width 120
+                   :text-style (make-text-style :fix :roman :small)
+                   :scroll-bars nil)
+   (who-line-pane  (make-pane 'dex-who-line-pane
+                              :name 'who-line-pane
+                              :height 22 :min-height 20 :max-height 24
+                              :min-width 120
+                              :scroll-bars nil
+                              :display-time t
+                              :end-of-line-action :allow
+                              :end-of-page-action :allow
+                              :display-function 'display-who-line-pane)))
   (:layouts
    (default
-    (spacing (:thickness 2 :width 1240 :height 840)
+    (spacing (:thickness 2 :width 1240 :height 860)
       (vertically (:spacing 2)
-        (4/5 (horizontally (:spacing 2)
-               (7/10 (vertically (:spacing 0)
-                       (outlining (:thickness 1) title-pane)
-                       (:fill (outlining (:thickness 1)
-                                (scrolling (:scroll-bars :both
-                                            :vertical-scroll-bar-position :left)
-                                  viewer-pane)))))
-               (3/10 (vertically (:spacing 2)
-                       (1/2 (outlining (:thickness 1)
-                              (scrolling (:scroll-bars :vertical
-                                          :vertical-scroll-bar-position :left)
-                                candidate-pane)))
-                       (1/2 (outlining (:thickness 1)
-                              (scrolling (:scroll-bars :vertical
-                                          :vertical-scroll-bar-position :left)
-                                bookmark-pane)))))))
-        (1/5 (horizontally (:spacing 2)
-               (7/10 (outlining (:thickness 1)
-                       (scrolling (:scroll-bars :vertical
-                                   :vertical-scroll-bar-position :left)
-                         command-pane)))
-               (3/10 (outlining (:thickness 1) menu-pane)))))))))
+        (:fill
+         (vertically (:spacing 2)
+           (4/5 (horizontally (:spacing 2)
+                  (7/10 (vertically (:spacing 0)
+                          (outlining (:thickness 1) title-pane)
+                          (:fill (outlining (:thickness 1)
+                                   (scrolling (:scroll-bars :both
+                                               :vertical-scroll-bar-position :left)
+                                     viewer-pane)))))
+                  (3/10 (vertically (:spacing 2)
+                          (1/2 (outlining (:thickness 1)
+                                 (scrolling (:scroll-bars :vertical
+                                             :vertical-scroll-bar-position :left)
+                                   candidate-pane)))
+                          (1/2 (outlining (:thickness 1)
+                                 (scrolling (:scroll-bars :vertical
+                                             :vertical-scroll-bar-position :left)
+                                   bookmark-pane)))))))
+           (1/5 (horizontally (:spacing 2)
+                  (7/10 (outlining (:thickness 1)
+                          (scrolling (:scroll-bars :vertical
+                                      :vertical-scroll-bar-position :left)
+                            command-pane)))
+                  (3/10 (outlining (:thickness 1) menu-pane))))))
+        (outlining (:thickness 1) pointer-doc)
+        (outlining (:thickness 1) who-line-pane))))))
+
+(defun apply-dex-style (frame style)
+  "Apply STYLE to all Document Examiner panes including header and inverted pointer-doc bar."
+  (apply-style-to-frame frame style
+                        :header-panes '(title-pane)
+                        :inverted-panes '(pointer-doc)))
 
 (defmethod adopt-frame :after (frame-manager (frame doc-examiner))
   (declare (ignore frame-manager))
-  (apply-style-to-frame frame (dex-style frame) :header-panes '(title-pane))
+  (apply-dex-style frame (dex-style frame))
   (start-scroll-watcher frame))
 
 (defmethod disown-frame :before (frame-manager (frame doc-examiner))
@@ -200,6 +236,7 @@ space requirements and repaint only if newly added content is in the viewport."
                                                    :ir-cache cache)))
              (setf (dex-reading-next frame) end)
              (change-space-requirements pane)
+             (refresh-who-line frame)
              ;; Sync last-scroll-y with current viewport and clear pending flag so no
              ;; residual layout scroll-extent can re-trigger another append.
              (let ((vp (pane-viewport-region pane)))
@@ -243,11 +280,19 @@ space requirements and repaint only if newly added content is in the viewport."
     (setf (dex-watcher-alive frame) t)
     (bt:make-thread
      (lambda ()
-       (let ((debounce-ticks (round (* 0.15 internal-time-units-per-second))))
+       (let ((debounce-ticks (round (* 0.15 internal-time-units-per-second)))
+             (tick-count 0))
          (loop while (and (dex-watcher-alive frame)
                           (not (eq (frame-state frame) :disowned)))
                do (sleep 0.08)
+                  (incf tick-count)
                   (ignore-errors
+                    ;; Refresh who-line clock quietly every ~10 seconds
+                    (when (and (zerop (mod tick-count 125))
+                               (eq (frame-state frame) :enabled))
+                      (let ((wp (find-pane-named frame 'who-line-pane)))
+                        (when wp
+                          (queue-event wp (make-instance 'dex-wholine-event :sheet wp)))))
                     (when (and (eq (frame-state frame) :enabled)
                                (eq (dex-viewer-mode frame) :document))
                       ;; Background prefetch next 2 topics off the UI thread
@@ -450,6 +495,59 @@ clean breathing room, and hanging-indent word wrapping."
           (with-style-ink (pane st :muted)
             (with-style-text (pane st :meta)
               (format pane "(Visited topics appear here)~%")))))))
+
+(defun format-genera-timestamp ()
+  "Format local time in classic Genera who-line style: [Fri 18 Dec 20:41:05]."
+  (multiple-value-bind (sec min hour day month year dow)
+      (decode-universal-time (get-universal-time))
+    (declare (ignore year))
+    (let ((dnames #("Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun"))
+          (mnames #("" "Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug" "Sep" "Oct" "Nov" "Dec")))
+      (format nil "[~A ~D ~A ~2,'0D:~2,'0D:~2,'0D]"
+              (aref dnames dow) day (aref mnames month) hour min sec))))
+
+(defun refresh-who-line (frame)
+  "Immediately redraw the bottom Genera-style who-line status bar."
+  (let ((wp (find-pane-named frame 'who-line-pane)))
+    (when wp
+      (window-clear wp)
+      (redisplay-frame-pane frame wp :force-p t))))
+
+(defun display-who-line-pane (frame pane)
+  "Render the bottom Genera-style who-line status bar."
+  (let* ((st (dex-style frame))
+         (rec (dex-current-record frame))
+         (mode (dex-viewer-mode frame))
+         (q (dex-reading-queue frame))
+         (qlen (length q))
+         (qstart (dex-reading-start frame))
+         (qnext (dex-reading-next frame))
+         (title (if rec (doc-convert.sab:sab-record-title rec) "Welcome"))
+         (short-title (if (> (length title) 44)
+                          (concatenate 'string (subseq title 0 41) "...")
+                          title))
+         (state-str (case mode
+                      (:overview (format nil "Overview: ~A" short-title))
+                      (:document (if (and rec (> qlen 1))
+                                     (format nil "Viewer: ~A  (~D-~D/~D)"
+                                             short-title (1+ qstart) (max (1+ qstart) qnext) qlen)
+                                     (format nil "Viewer: ~A" short-title)))
+                      (otherwise "Viewer: Ready")))
+         (right-str (format nil "Style: ~A   L:Read  M:Overview  R:Menu"
+                            (string-upcase (symbol-name (style-name st)))))
+         (ts (make-text-style :fix :roman :small))
+         (w (pane-inner-width pane))
+         (rw (text-size pane right-str :text-style ts)))
+    (setf (stream-cursor-position pane) (values 8 3))
+    (with-style-ink (pane st :foreground)
+      (with-text-style (pane ts)
+        (format pane "~A   DOC-EXAMINER   ~A" (format-genera-timestamp) state-str)))
+    (let ((cur-x (nth-value 0 (stream-cursor-position pane))))
+      (when (> (- w rw 10) (+ cur-x 16))
+        (setf (stream-cursor-position pane) (values (- w rw 10) 3))
+        (with-style-ink (pane st :muted)
+          (with-text-style (pane ts)
+            (write-string right-str pane)))))))
 
 (defun display-dex-command-menu (frame pane)
   "Render the authentic 2-column Document Examiner command menu respecting the active CLIM-STYLE."
