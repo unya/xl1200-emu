@@ -161,7 +161,7 @@
                              (cadr (memq :vram-nonbg st-help)))))))))
 
 ;;; ============================================================================
-;;; Check 5: Panel PPM (1084x840) & VRAM PBM (1152x880) export verification
+;;; Check 5: Panel PPM (1024x874) & VRAM PBM (1152x880) export verification
 ;;; ============================================================================
 (display "=== E2E Check 5: Panel PPM & VRAM PBM export verification ===\n")
 (let ((panel-path (string-append (e2e/tmp-dir) "/ivory_e2e_panel.ppm"))
@@ -172,7 +172,7 @@
   (emu/cmd (string-append "dump " pbm-path))
   (let ((ppm-hdr (e2e/read-first-two-lines panel-path))
         (pbm-hdr (e2e/read-first-two-lines pbm-path)))
-    (e2e/assert "Check 5" (string=? ppm-hdr "P6 1084 840")
+    (e2e/assert "Check 5" (string=? ppm-hdr "P6 1024 874")
                 (format #f "unexpected PPM header '~A'" ppm-hdr) (emu/state))
     (e2e/assert "Check 5" (string=? pbm-hdr "P4 1152 880")
                 (format #f "unexpected PBM header '~A'" pbm-hdr) (emu/state))

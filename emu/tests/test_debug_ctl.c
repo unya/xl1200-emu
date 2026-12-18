@@ -759,7 +759,7 @@ int main(void) {
                     "clock deterministic did not restore deterministic mode");
     }
 
-    /* 19c. Hardware idle-yield control & Y4M video recording (default 1084x840 overscan trim) */
+    /* 19c. Hardware idle-yield control & Y4M video recording (default 1024x874 overscan trim) */
     {
         char y4m_path[320];
         snprintf(y4m_path, sizeof(y4m_path), "%s/test_ivory_dbg_%u.y4m", tmp_dir, pid);
@@ -800,7 +800,7 @@ int main(void) {
         ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c2, cmd_buf, resp, sizeof(resp)),
                     "record start failed");
         ASSERT_TRUE(strstr(resp, "OK record start ") != NULL &&
-                    strstr(resp, "fps=10 size=1084x840 frames=1") != NULL &&
+                    strstr(resp, "fps=10 size=1024x874 frames=1") != NULL &&
                     srv.video_rec.active,
                     "record start unexpected reply");
 
@@ -823,7 +823,7 @@ int main(void) {
         ASSERT_TRUE(fread(yhdr, 1U, 45U, yfp) == 45U, "short y4m header");
         fclose(yfp);
         emu_unlink_file(y4m_path);
-        ASSERT_TRUE(strncmp(yhdr, "YUV4MPEG2 W1084 H840 F10:1 Ip A1:1 C420mpeg2\n", 45U) == 0,
+        ASSERT_TRUE(strncmp(yhdr, "YUV4MPEG2 W1024 H874 F10:1 Ip A1:1 C420mpeg2\n", 45U) == 0,
                     "unexpected YUV4MPEG2 header from debug_ctl record");
     }
 

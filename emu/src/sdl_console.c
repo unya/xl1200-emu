@@ -637,8 +637,7 @@ static void draw_pill(uint32_t *dst, uint32_t w, uint32_t h,
 /*
  * Compact right-aligned status bar badge (2px border+pad on each side, 3px gap).
  * Fits worst-case combination (PAUSED + LED:0xF + NET:USR + TAPE + CD:- +
- * DISK:OVL + KM:SUN4) strictly >= 779 (> PANEL_BTN_OFF_X + PANEL_BTN_OFF_W = 772)
- * at 1084px overscan-trimmed width.
+ * DISK:OVL + KM:SUN4) clear of the left-side LEDs at 1024px trimmed width.
  */
 static int32_t draw_badge_right(uint32_t *dst, uint32_t w, uint32_t h,
                                 int32_t right_x, int32_t bar_y,

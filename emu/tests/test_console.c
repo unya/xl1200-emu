@@ -658,7 +658,7 @@ static void test_status_led_strip_composition(void) {
     assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFFFF3B30)) > 50U);
     assert(count_color_in_bar(fb_with_bar, w, h_vram, 800U, w, UINT32_C(0xFFF59E0B)) == 0U);
 
-    /* 5. Overscan-trimmed 1084x840 composition + PAUSE/RESUME, OFF/SURE?, CAP badge. */
+    /* 5. Overscan-trimmed 1024x874 composition + PAUSE/RESUME, OFF/SURE?, CAP badge. */
     {
         const uint32_t tw = XL1200_OVERSCAN_TRIM_W;
         const uint32_t th_vram = XL1200_OVERSCAN_TRIM_H;
@@ -671,8 +671,10 @@ static void test_status_led_strip_composition(void) {
         board.console.cpu_paused = false;
         board.console.shutdown_armed = false;
         board.console.mouse_captured = false;
-        /* Set pixel (34, 34) in VRAM -> maps to trimmed (0, 0) (BOW: black = 0xFF000000). */
-        mem.vram[34U * 64U + 1U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x00000004));
+        /* Set pixel (TRIM_X, TRIM_Y) in VRAM -> maps to trimmed (0, 0) (BOW: black = 0xFF000000). */
+        mem.vram[XL1200_OVERSCAN_TRIM_Y * 64U + (XL1200_OVERSCAN_TRIM_X >> 5)] =
+            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM,
+                            UINT32_C(1) << (XL1200_OVERSCAN_TRIM_X & 31U));
         sdl_console_compose_frame(&board.console, &mem, fb_trim, tw, th_total);
         assert(fb_trim[0] == UINT32_C(0xFF000000));
         assert(fb_trim[1] == UINT32_C(0xFFFFFFFF));
@@ -944,9 +946,9 @@ static void test_video_rec_y4m(void) {
     mem.vram[0] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xF0F0F0F0));
     mem.vram[34U * 64U + 1U] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0xA5A55A5A));
 
-    /* Default overscan_trim=true -> 1084x840 */
-    verify_y4m_recording(&board, &mem, true, 1084U, 840U,
-                         "YUV4MPEG2 W1084 H840 F10:1 Ip A1:1 C420mpeg2\n");
+    /* Default overscan_trim=true -> 1024x874 */
+    verify_y4m_recording(&board, &mem, true, 1024U, 874U,
+                         "YUV4MPEG2 W1024 H874 F10:1 Ip A1:1 C420mpeg2\n");
 
     /* Full overscan_trim=false -> 1152x908 */
     verify_y4m_recording(&board, &mem, false, 1152U, 908U,
@@ -1138,7 +1140,7 @@ static void test_passive_led_strip_and_overlay_hooks(void) {
     uint32_t *fb = (uint32_t *)calloc((size_t)tw * (size_t)th_total, sizeof(uint32_t));
     assert(fb != NULL);
 
-    /* 2. Worst-case 1084x840 right-side passive badge layout stays clear of SCSI LED (x~652). */
+    /* 2. Worst-case 1024x874 right-side passive badge layout stays clear of SCSI LED (x~652). */
     board.console.overscan_trim = true;
     board.console.status_bar_enabled = true;
     board.console.cpu_paused = true;

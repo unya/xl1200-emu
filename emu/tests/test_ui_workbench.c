@@ -4,7 +4,7 @@
  * test_ui_workbench.c — SDL3 Dummy-Driver Tests for microui Top Bar & Workbenches
  *
  * Verifies:
- *   1. Pure hardware capture sizes (1084x840 trim / 1152x908 full) are unaffected
+ *   1. Pure hardware capture sizes (1024x874 trim / 1152x908 full) are unaffected
  *      by the 22px microui top menu bar.
  *   2. Windowed viewport reserves top 22px menu bar with zero overlap against vram_rect.
  *   3. Fullscreen auto-hides the top menu bar (top_h == 0).
@@ -99,7 +99,7 @@ static void test_pure_capture_sizes(MerlinBoard *board, IvoryMem *mem) {
     board->console.overscan_trim = true;
     board->console.status_bar_enabled = true;
     assert(video_rec_start(&rec, y4m_trim, 10U, &board->console, mem, 1000U) == IVORY_OK);
-    assert(rec.width == 1084U && rec.height == 840U);
+    assert(rec.width == 1024U && rec.height == 874U);
     video_rec_stop(&rec, &board->console, mem);
     (void)emu_unlink_file(y4m_trim);
 
@@ -110,7 +110,7 @@ static void test_pure_capture_sizes(MerlinBoard *board, IvoryMem *mem) {
     (void)emu_unlink_file(y4m_full);
 
     board->console.overscan_trim = true;
-    printf("PASS: test_pure_capture_sizes (1084x840 trim, 1152x908 full)\n");
+    printf("PASS: test_pure_capture_sizes (1024x874 trim, 1152x908 full)\n");
 }
 
 typedef struct MockPowerCtx {
@@ -441,7 +441,7 @@ int main(void) {
     ui_click_at(&board->console, mem, 242.0f, 256.0f); /* Click "Start Recording" */
     assert(dbg.video_rec.active);
     assert(dbg.video_rec.fps == 30U);
-    assert(dbg.video_rec.width == 1084U && dbg.video_rec.height == 840U);
+    assert(dbg.video_rec.width == 1024U && dbg.video_rec.height == 874U);
 
     /* Render another frame so the top-bar live "Stop REC mm:ss" indicator executes cleanly. */
     sdl_console_present(&board->console, mem);
@@ -454,7 +454,7 @@ int main(void) {
     size_t vn = fread(y4m_hdr, 1U, sizeof(y4m_hdr) - 1U, vfp);
     fclose(vfp);
     y4m_hdr[vn] = '\0';
-    assert(strncmp(y4m_hdr, "YUV4MPEG2 W1084 H840 F30:1 ", 27U) == 0);
+    assert(strncmp(y4m_hdr, "YUV4MPEG2 W1024 H874 F30:1 ", 27U) == 0);
     (void)emu_unlink_file(vid_y4m);
 
     /* Close Video Recording window via X. */
@@ -533,7 +533,7 @@ int main(void) {
 
     /* 9. Fullscreen auto-hides top menu bar. */
     bool fs_want_text = true;
-    ov.render(ov.ctx, NULL, 1084, 840, true, &fs_want_text);
+    ov.render(ov.ctx, NULL, 1024, 874, true, &fs_want_text);
     ui_workbench_get_state_for_test(wb, &st);
     assert(st.last_is_fullscreen);
     assert(!st.menubar_open);

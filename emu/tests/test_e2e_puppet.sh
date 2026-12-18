@@ -463,8 +463,8 @@ if [[ ! -f "${TMP_PANEL}" ]]; then
     fail_with_output "Check 6" "dump-panel did not create ${TMP_PANEL}" "${OUT6_DUMP}"
 fi
 PPM_HDR="$(head -n 2 "${TMP_PANEL}" | tr '\n' ' ')"
-if [[ "${PPM_HDR}" != "P6 1084 840 "* ]]; then
-    fail_with_output "Check 6" "unexpected PPM header '${PPM_HDR}' (expected 'P6 1084 840 ')" "${OUT6_DUMP}"
+if [[ "${PPM_HDR}" != "P6 1024 874 "* ]]; then
+    fail_with_output "Check 6" "unexpected PPM header '${PPM_HDR}' (expected 'P6 1024 874 ')" "${OUT6_DUMP}"
 fi
 
 # Verify --overscan full produces full 1152x908 composite panel PPM

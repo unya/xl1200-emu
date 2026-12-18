@@ -56,10 +56,12 @@ extern "C" {
 #define XL1200_CONSOLE_WORDS_PER_LINE 64U /* 2048-px hardware stride (36 visible words) */
 #define XL1200_STATUS_BAR_HEIGHT      28U
 
-#define XL1200_OVERSCAN_TRIM_X        34U
-#define XL1200_OVERSCAN_TRIM_Y        34U
-#define XL1200_OVERSCAN_TRIM_W        1084U
-#define XL1200_OVERSCAN_TRIM_H        812U
+/* Authentic FEP & Genera active console area inside the 1152x880 SCN2674 raster:
+ * tv:main-screen (:inside-edges 61 18 1085 816) + tv:who-line-screen (y=816..863). */
+#define XL1200_OVERSCAN_TRIM_X        61U
+#define XL1200_OVERSCAN_TRIM_Y        18U
+#define XL1200_OVERSCAN_TRIM_W        1024U
+#define XL1200_OVERSCAN_TRIM_H        846U
 
 /* ========================================================================== *
  * 2. STATUS CODES, MEMORY CYCLES & TRAP VECTORS                              *

@@ -299,7 +299,7 @@ static void print_usage(const char *prog) {
             "  --clock <realtime|deterministic>\n"
             "                          Timer pacing mode (default: realtime for continuous runs,\n"
             "                          deterministic for --steps / --puppet)\n"
-            "  --overscan <trim|full>  Display/capture viewport (default: trim 1084x812; full 1152x880)\n"
+            "  --overscan <trim|full>  Display/capture viewport (default: trim 1024x846; full 1152x880)\n"
             "  --mouse-mode <capture|relative>\n"
             "                          Host pointer mode (default: capture on click; relative uncaptured)\n"
             "  --keymap <name>         Select host keyboard mapping profile (default: xl1200)\n"

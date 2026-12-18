@@ -1975,7 +1975,7 @@ static void ui_prepare_window_open(UiWorkbench *wb, bool *reopen_flag,
     if (cnt->rect.w <= 0 || cnt->rect.h <= 0) {
         cnt->rect = default_rect;
     }
-    int out_w = (wb->last_out_w > 0) ? wb->last_out_w : 1084;
+    int out_w = (wb->last_out_w > 0) ? wb->last_out_w : (int)XL1200_OVERSCAN_TRIM_W;
     int out_h = (wb->last_out_h > 0) ? wb->last_out_h : 862;
     int min_y = wb->last_is_fullscreen ? 0 : XL1200_TOP_MENUBAR_HEIGHT;
     if (cnt->rect.w > out_w - 8) {
@@ -2645,7 +2645,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             mu_checkbox(ctx, "Realtime Microsecond Clock", &wb->chk_realtime_clock);
             mu_checkbox(ctx, "CPU Idle-Yield Power Saving", &wb->chk_idle_yield);
             mu_layout_row(ctx, 2, (int[]){ 340, -1 }, rh_inp);
-            mu_checkbox(ctx, "Overscan Trim (1084x812)", &wb->chk_overscan_trim);
+            mu_checkbox(ctx, "Overscan Trim (1024x846)", &wb->chk_overscan_trim);
             {
                 int chk_typematic = (wb->host.con && wb->host.con->console_typematic) ? 1 : 0;
                 if (mu_checkbox(ctx, "Host Key Repeat (Typematic)", &chk_typematic) &&
