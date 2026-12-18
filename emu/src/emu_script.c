@@ -839,7 +839,7 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
             if (!s7_is_string(v)) {
                 return s7_error(sc, s7_make_symbol(sc, "config-error"),
                                 s7_list(sc, 1, s7_make_string(sc,
-                                    ":framethrower-video-in must be a string (\"bars\", \"gradient\", or .ppm/.y4m path)")));
+                                    ":framethrower-video-in must be a string (\"bars\", \"gradient\", \"camera[:idx]\", \"tcp-listen:[addr:]port\", or .ppm/.y4m path)")));
             }
             snprintf(tmp.framethrower_video_in, sizeof(tmp.framethrower_video_in),
                      "%s", s7_string(v));

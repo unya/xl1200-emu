@@ -261,7 +261,7 @@ static void print_usage(const char *prog) {
             "  --framethrower-strict   Enable FrameThrower hardware-transferability hazard auditing\n"
             "  --framethrower-fpu      Enable optional Phase 2 TI TMS34082 FPU on FrameThrower (default: off)\n"
             "  --framethrower-avp <m>  Attach FrameThrower AVP board(s): none|ntsc|601|universal|all (or comma list)\n"
-            "  --framethrower-video-in <src>  AVP video input source: bars|gradient|<file.ppm>|<file.y4m>\n"
+            "  --framethrower-video-in <src>  AVP video input: bars|gradient|camera[:<idx>]|tcp-listen:<[addr:]port>|<file.ppm>|<file.y4m>\n"
             "  --color-primary         FrameThrower CCU primary console (base 0, B&W hidden by default)\n"
             "  --color-headless        Attach color board without opening SDL3 color window automatically\n"
             "  --vme-univision         Attach Univision UDC-3400 VME color board at 0x90000000\n"
@@ -4742,7 +4742,7 @@ int main(int argc, char **argv) {
                        !atomic_load(&rt.emu_done)) {
                     uint32_t hooks = 0U;
                     bool has_tasks = (script_ctx != NULL && emu_script_task_count(script_ctx) > 0U);
-                    if (sdl_opened || dbg.active || script_ctx != NULL || pv_rpc_host != NULL) {
+                    if (sdl_opened || dbg.active || script_ctx != NULL || pv_rpc_host != NULL || ft_vin != NULL) {
                         bool color_present_now[SDL_CONSOLE_MAX_COLOR_HEADS];
                         uint32_t *color_present_ptr[SDL_CONSOLE_MAX_COLOR_HEADS];
                         VmeDisplayInfo color_dinfo[SDL_CONSOLE_MAX_COLOR_HEADS];

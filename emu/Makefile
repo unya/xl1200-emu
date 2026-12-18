@@ -248,7 +248,8 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_ui_workbench$(EXE_EXT) \
 	$(BUILD_DIR)/test_bug_report$(EXE_EXT) \
 	$(BUILD_DIR)/test_disasm$(EXE_EXT) \
-	$(BUILD_DIR)/test_diff_lockstep$(EXE_EXT)
+	$(BUILD_DIR)/test_diff_lockstep$(EXE_EXT) \
+	$(BUILD_DIR)/test_video_in$(EXE_EXT)
 
 .DEFAULT_GOAL := all
 .PHONY: all core tests-build test test-e2e dist-win test-win test-e2e-win check-ft-hygiene test_framethrower_asq test_vme_framethrower test_snapshot_reload clean
@@ -393,6 +394,9 @@ $(BUILD_DIR)/test_disasm$(EXE_EXT): $(TEST_DIR)/test_disasm.c $(OBJ_DIR)/ivory_d
 
 $(BUILD_DIR)/test_diff_lockstep$(EXE_EXT): $(TEST_DIR)/test_diff_lockstep.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/ivory_disasm.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_diff_lockstep.c $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/ivory_disasm.o $(DL_LIBS) $(BASE_LDFLAGS)
+
+$(BUILD_DIR)/test_video_in$(EXE_EXT): $(TEST_DIR)/test_video_in.c $(OBJ_DIR)/ft_video_in.o $(OBJ_DIR)/emu_ipc.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_video_in.c $(OBJ_DIR)/ft_video_in.o $(OBJ_DIR)/emu_ipc.o $(LDFLAGS)
 
 $(BUILD_DIR) $(OBJ_DIR) $(CORE_OBJ_DIR) $(TEST_OBJ_DIR) $(VENDOR_OBJ_DIR):
 	mkdir -p $@
