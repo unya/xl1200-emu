@@ -31,13 +31,17 @@ result-*
 /linux-vlm/
 /docs/reference/macivory/
 /docs/reference/extracted/
+/docs/reference/proprietary/
 /og2/
 /macivory/
 /genera-sys.sct/
 /genera-original/
 /hostfs/
+/patches/external/
+/vendor/lisp/
 
 # Local agent teamwork, todo & worktree directories
 /.agents/teamwork/
 /.agents/todos/
 /.worktrees/
+.obsidian

@@ -110,6 +110,8 @@
    #:sab-record-fields
    #:sab-record-index-fields
    #:sab-record-source-file
+   #:sab-record-body-loaded-p
+   #:ensure-sab-record-loaded
    #:sab-record-field
    #:sab-record-unique-id
    #:sab-record-unique-index
@@ -143,7 +145,8 @@
    #:db-list-books
    #:db-find-book
    #:db-find-topic
-   #:db-resolve-ref))
+   #:db-resolve-ref
+   #:db-search-candidates))
 
 (defpackage "DOC-CONVERT.IR"
   (:use "COMMON-LISP" "DOC-CONVERT.COMPAT" "DOC-CONVERT.CHARSET"

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Launcher for McCLIM Symbolics Document Examiner (tools/doc-examiner/).
+
+set -euo pipefail
+
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "${HERE}/../.." && pwd)"
+MCCLIM_DIR="${REPO_ROOT}/vendor/lisp/mcclim"
+CONVERT_DIR="${REPO_ROOT}/tools/doc-convert"
+
+BACKEND="${MCCLIM_BACKEND:-clx}"
+prev=""
+for arg in "$@"; do
+    if [ "${prev}" = "--backend" ]; then
+        BACKEND="${arg}"
+        prev=""
+    elif [ "${arg}" = "--backend" ]; then
+        prev="--backend"
+    fi
+done
+
+BACKEND_FORM=""
+if [ "${BACKEND}" = "sdl2" ]; then
+    BACKEND_FORM="(ql:quickload :mcclim-sdl2 :silent t) (setf clim:*default-server-path* '(:sdl2))"
+fi
+
+exec sbcl --noinform --non-interactive \
+    --eval '(load "~/quicklisp/setup.lisp")' \
+    --eval "(asdf:initialize-source-registry
+              '(:source-registry
+                (:tree \"${MCCLIM_DIR}/\")
+                (:tree \"${CONVERT_DIR}/\")
+                (:tree \"${HERE}/\")
+                :inherit-configuration))" \
+    --eval '(ql:quickload :ivory-doc-examiner :silent t)' \
+    ${BACKEND_FORM:+--eval "${BACKEND_FORM}"} \
+    --eval '(doc-examiner:main)' \
+    -- "$@"

@@ -73,8 +73,10 @@ Returns a hash table mapping normalized uppercase title -> book-meta."
     (unless (gethash topic (doc-db-by-topic db))
       (setf (gethash topic (doc-db-by-topic db)) rec))))
 
-(defun load-doc-database (paths &key (verbose nil))
-  "Load one or more .sab files or directories into a DOC-DB."
+(defun load-doc-database (paths &key (verbose nil) (index-only nil))
+  "Load one or more .sab files or directories into a DOC-DB.
+When INDEX-ONLY is true, only .sab headers and index tables are read upfront;
+record bodies are hydrated transparently on demand."
   (let* ((path-list (if (listp paths) paths (list paths)))
          (db (make-doc-db))
          (sab-paths '()))
@@ -89,7 +91,7 @@ Returns a hash table mapping normalized uppercase title -> book-meta."
       (setf sab-paths (nconc sab-paths (walk-sab-files p))))
     (dolist (sp sab-paths)
       (handler-case
-          (let ((sf (read-sab-file sp)))
+          (let ((sf (read-sab-file sp :index-only index-only)))
             (push sf (doc-db-files db))
             (dolist (rec (sab-file-records sf))
               (push rec (doc-db-records db))
@@ -164,3 +166,45 @@ top-level CHAPTER/APPENDIX/SECTION records)."
         (find target (doc-db-records db)
               :key (lambda (r) (norm-key (sab-record-title r)))
               :test (lambda (a b) (not (null (search a b))))))))
+
+(defun record-tokens-match-p (rec words)
+  (let ((toks (sab-record-field rec "TOKENS")))
+    (when (listp toks)
+      (let ((flat '()))
+        (dolist (grp toks)
+          (when (listp grp)
+            (dolist (w grp)
+              (when (stringp w) (push (string-upcase w) flat)))))
+        (every (lambda (qw)
+                 (some (lambda (tw) (not (null (search qw tw)))) flat))
+               words)))))
+
+(defun db-search-candidates (db query &key (limit 200))
+  "Search DB for records matching QUERY (space-separated keywords), ranked deterministically:
+0 = exact title, 1 = prefix title, 2 = all words in title, 3 = all words in TOKENS,
+tie-broken alphabetically by title."
+  (let* ((q (norm-key query))
+         (words (remove-if (lambda (s) (zerop (length s)))
+                           (string-split q #\Space)))
+         (scored '()))
+    (when words
+      (dolist (rec (doc-db-records db))
+        (let* ((title (norm-key (sab-record-title rec)))
+               (rank (cond
+                       ((string= title q) 0)
+                       ((string-prefix-p q title) 1)
+                       ((every (lambda (w) (not (null (search w title)))) words) 2)
+                       ((record-tokens-match-p rec words) 3)
+                       (t nil))))
+          (when rank
+            (push (cons rank rec) scored)))))
+    (setf scored (sort scored
+                       (lambda (a b)
+                         (if (/= (car a) (car b))
+                             (< (car a) (car b))
+                             (string-lessp (sab-record-title (cdr a))
+                                           (sab-record-title (cdr b)))))))
+    (let ((recs (mapcar #'cdr scored)))
+      (if (and limit (> (length recs) limit))
+          (subseq recs 0 limit)
+          recs))))

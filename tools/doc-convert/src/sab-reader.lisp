@@ -55,7 +55,10 @@
   type
   fields          ; alist of (field-name-sym . value)
   index-fields    ; alist of (field-name-sym . value) from index entry
-  source-file)    ; pathname or string
+  source-file     ; pathname or string
+  (body-loaded-p t :type boolean)
+  (record-ordinal 0 :type fixnum)
+  (sibling-records nil)) ; vector of sab-records from the same file for bulk lazy hydration
 
 (defstruct sab-file
   path
@@ -64,17 +67,35 @@
   index           ; list of (topic type index-fields)
   records)        ; list of sab-record
 
+(defparameter *index-only-fields*
+  '("UNIQUE-ID" "UNIQUE-INDEX" "VERSION-NUMBER" "TOKENS" "CALLEE-LIST"
+    "CALLEES" "LOCATION" "ONELINER" "SOURCE-TOPIC" "FLAGS"))
+
+(declaim (ftype (function (t) t) ensure-sab-record-loaded))
+
 (defun sab-record-field (rec name)
-  "Look up field NAME (case-insensitive string) in REC's body fields, falling back to index fields."
+  "Look up field NAME (case-insensitive string) in REC's body fields, falling back to index fields.
+Lazily hydrates the record body from disk if REC was loaded with :index-only t."
   (let ((target (string-upcase name)))
-    (or (let ((pair (find target (sab-record-fields rec)
-                          :key (lambda (p) (sab-sym-name-upcase (car p)))
-                          :test #'string=)))
-          (when pair (cdr pair)))
-        (let ((pair (find target (sab-record-index-fields rec)
-                          :key (lambda (p) (sab-sym-name-upcase (car p)))
-                          :test #'string=)))
-          (when pair (cdr pair))))))
+    ;; Fast path: check already-loaded body fields
+    (let ((pair (find target (sab-record-fields rec)
+                      :key (lambda (p) (sab-sym-name-upcase (car p)))
+                      :test #'string=)))
+      (when pair (return-from sab-record-field (cdr pair))))
+    ;; Check index fields first for metadata fields so we avoid disk I/O during search/indexing
+    (let ((ipair (find target (sab-record-index-fields rec)
+                       :key (lambda (p) (sab-sym-name-upcase (car p)))
+                       :test #'string=)))
+      (when ipair (return-from sab-record-field (cdr ipair))))
+    ;; If body wasn't loaded yet and this isn't an index-only metadata miss, hydrate from disk
+    (when (and (not (sab-record-body-loaded-p rec))
+               (not (member target *index-only-fields* :test #'string=)))
+      (ensure-sab-record-loaded rec)
+      (let ((pair (find target (sab-record-fields rec)
+                        :key (lambda (p) (sab-sym-name-upcase (car p)))
+                        :test #'string=)))
+        (when pair (return-from sab-record-field (cdr pair)))))
+    nil))
 
 (defun sab-record-unique-id (rec)
   (let ((uid (sab-record-field rec "UNIQUE-ID")))
@@ -349,8 +370,10 @@
       (t
        (error "Unknown SAB opcode ~D at byte ~D" code (1- (cursor-pos cur)))))))
 
-(defun parse-sab-octets (octets &optional source-path)
-  "Parse an in-memory (unsigned-byte 8) vector containing a .sab file."
+(defun parse-sab-octets (octets &optional source-path index-only)
+  "Parse an in-memory (unsigned-byte 8) vector containing a .sab file.
+When INDEX-ONLY is true, only the file header and index table are decoded;
+record bodies are hydrated lazily on first field access via ENSURE-SAB-RECORD-LOADED."
   (let ((cur (make-cursor octets)))
     (let ((magic (c-u32 cur))
           (version (c-u8 cur)))
@@ -364,28 +387,65 @@
              (idx-off (c-u32 cur))
              (body-start (cursor-pos cur)))
         (declare (ignore ps-ptr))
-        ;; Read index table first so we can pair index fields (unique-id, unique-index, etc.)
         (setf (cursor-pos cur) idx-off)
-        (let ((index (read-sab-thing cur (make-sab-state) 28))
-              (records '()))
-          ;; Read records sequentially from body-start to idx-off
-          (setf (cursor-pos cur) body-start)
-          (loop while (< (cursor-pos cur) idx-off)
-                do (let ((idx-entry (pop index))
-                         (rec (read-sab-thing cur (make-sab-state) 0)))
-                     (setf (sab-record-source-file rec) source-path)
-                     (when idx-entry
-                       (setf (sab-record-index-fields rec) (third idx-entry)))
-                     (push rec records)))
-          ;; Re-read index reference for the sab-file struct
-          (setf (cursor-pos cur) idx-off)
-          (let ((full-index (read-sab-thing cur (make-sab-state) 28)))
-            (make-sab-file :path source-path
-                           :version version
-                           :attributes attrs
-                           :index full-index
-                           :records (nreverse records))))))))
+        (let ((full-index (read-sab-thing cur (make-sab-state) 28)))
+          (if index-only
+              (let* ((n (length full-index))
+                     (sibs (make-array n :initial-element nil))
+                     (recs '()))
+                (loop for entry in full-index
+                      for ord from 0
+                      for rec = (make-sab-record :topic (first entry)
+                                                 :type (second entry)
+                                                 :fields nil
+                                                 :index-fields (third entry)
+                                                 :source-file source-path
+                                                 :body-loaded-p nil
+                                                 :record-ordinal ord
+                                                 :sibling-records sibs)
+                      do (setf (aref sibs ord) rec)
+                         (push rec recs))
+                (make-sab-file :path source-path
+                               :version version
+                               :attributes attrs
+                               :index full-index
+                               :records (nreverse recs)))
+              (let ((index full-index)
+                    (records '()))
+                (setf (cursor-pos cur) body-start)
+                (loop while (< (cursor-pos cur) idx-off)
+                      do (let ((idx-entry (pop index))
+                               (rec (read-sab-thing cur (make-sab-state) 0)))
+                           (setf (sab-record-source-file rec) source-path
+                                 (sab-record-body-loaded-p rec) t)
+                           (when idx-entry
+                             (setf (sab-record-index-fields rec) (third idx-entry)))
+                           (push rec records)))
+                (make-sab-file :path source-path
+                               :version version
+                               :attributes attrs
+                               :index full-index
+                               :records (nreverse records)))))))))
 
-(defun read-sab-file (pathname)
+(defun read-sab-file (pathname &key (index-only nil))
   "Read and parse a .sab file from PATHNAME."
-  (parse-sab-octets (read-file-octets pathname) pathname))
+  (parse-sab-octets (read-file-octets pathname) pathname index-only))
+
+(defun ensure-sab-record-loaded (rec)
+  "Hydrate REC (and its sibling records from the same .sab file) from disk if loaded with :index-only t."
+  (when (and (not (sab-record-body-loaded-p rec))
+             (sab-record-source-file rec))
+    (let* ((sf (read-sab-file (sab-record-source-file rec) :index-only nil))
+           (loaded (sab-file-records sf))
+           (sibs (sab-record-sibling-records rec)))
+      (if (and sibs (= (length sibs) (length loaded)))
+          (loop for lrec in loaded
+                for i from 0
+                for srec = (aref sibs i)
+                do (setf (sab-record-fields srec) (sab-record-fields lrec)
+                         (sab-record-body-loaded-p srec) t))
+          (let ((ord (sab-record-record-ordinal rec)))
+            (when (< ord (length loaded))
+              (setf (sab-record-fields rec) (sab-record-fields (nth ord loaded))
+                    (sab-record-body-loaded-p rec) t))))))
+  rec)
