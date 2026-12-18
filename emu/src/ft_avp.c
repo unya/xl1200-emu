@@ -117,6 +117,7 @@ typedef struct FtAvpUnit {
     uint32_t        scanline_y;     /* Current video input line within field */
     uint32_t        frame_seq;      /* Monotonic video frame counter */
     uint32_t        sof_hold_lines; /* Lines to keep SOF/TRIGGER high at start of field */
+    bool            fg_was_enabled; /* Rising-edge tracker to sync scanline_y=0 on grab start */
 
     FtAvpNtscState *ntsc;
     FtAvp601State  *avp601;
@@ -1133,6 +1134,42 @@ void ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines, bool in
         (void)ft_am2910_step(&avp->univ->seq, avp->univ->seq_ram, FT_AVP_UNIV_SEQ_WORDS, cc_pass);
     }
 
+    /* Detect rising edge of Photon framegrabber ENABLE to lock cleanly to Field 0, Line 0 */
+    bool any_fg_en = false;
+    bool fg_interlaced = interlaced;
+    uint32_t fg_field_lines = total_lines;
+    for (uint32_t b = 0U; b < card->num_photons; b++) {
+        const PhotonBoard *pb = &card->boards[b];
+        if ((pb->framegrabber_ctrl & FT_FG_CTRL_ENABLE) != 0U) {
+            any_fg_en = true;
+            uint32_t writes = (pb->asq.fg_curr_count & 0x3FU) + 1U;
+            bool     folded = (card->num_photons == 1U) &&
+                              ((pb->vdp_ctrl2 & FT_VDP2_FOLDED_MODE) != 0U);
+            uint32_t line_w = folded ? (writes * 8U) : (writes * 32U);
+            uint32_t cur_a  = pb->asq.fg_curr_addr & UINT32_C(0x07FFFFFF);
+            uint32_t nxt_a  = pb->asq.fg_next_addr & UINT32_C(0x07FFFFFF);
+            if (nxt_a > cur_a && (nxt_a - cur_a) == (line_w * 2U)) {
+                fg_interlaced = true;
+                if (line_w >= 1920U) {
+                    fg_field_lines = 518U; /* 240M 1920x1035 (2 x 518) */
+                } else if (line_w <= 768U) {
+                    fg_field_lines = 242U; /* NTSC/601 640x484 / 720x486 */
+                } else {
+                    fg_field_lines = (total_lines + 1U) / 2U;
+                }
+            }
+            break;
+        }
+    }
+    if (any_fg_en && !avp->fg_was_enabled) {
+        avp->scanline_y     = 0U;
+        avp->field_id       = 0U;
+        avp->sof_hold_lines = 2U;
+    }
+    avp->fg_was_enabled = any_fg_en;
+    total_lines = fg_field_lines;
+    interlaced  = fg_interlaced;
+
     /* Advance scanline and update SOF / NEW-FRAME / FIELD-ID on field wrap */
     uint32_t y = avp->scanline_y;
     if (y == 0U) {
@@ -1151,6 +1188,17 @@ void ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines, bool in
                    (avp->avp601 != NULL && (avp->avp601->avp_control & FT_AVP_CTRL_GRAB_TRIG) != 0U) ||
                    (avp->univ != NULL && (avp->univ->avp_control & FT_AVP_CTRL_GRAB_TRIG) != 0U);
 
+    bool any_fg_pending = false;
+    for (uint32_t b = 0U; b < card->num_photons; b++) {
+        const PhotonBoard *pb = &card->boards[b];
+        if ((pb->framegrabber_ctrl & FT_FG_CTRL_ENABLE) != 0U &&
+            card->lle_active && (pb->main_control & FT_MC_RUN) != 0U &&
+            (pb->asq.ext_pending & FT_ASQ_EXT2_FG) != 0U) {
+            any_fg_pending = true;
+            break;
+        }
+    }
+
     bool any_grabbed = false;
     for (uint32_t b = 0U; b < card->num_photons; b++) {
         PhotonBoard *pb = &card->boards[b];
@@ -1164,6 +1212,11 @@ void ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines, bool in
         }
 
         if ((pb->framegrabber_ctrl & FT_FG_CTRL_ENABLE) == 0U) {
+            continue;
+        }
+        /* All enabled Photon boards share the synchronous DVC clock: wait until
+         * every board has acknowledged the previous scanline's EXT2 ISR. */
+        if (any_fg_pending) {
             continue;
         }
 
@@ -1214,11 +1267,13 @@ void ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines, bool in
         card->dirty_seq++;
     }
 
-    avp->scanline_y++;
-    if (avp->scanline_y >= total_lines) {
-        avp->scanline_y = 0U;
-        avp->field_id  ^= 1U;
-        avp->frame_seq++;
+    if (!any_fg_en || any_grabbed) {
+        avp->scanline_y++;
+        if (avp->scanline_y >= total_lines) {
+            avp->scanline_y = 0U;
+            avp->field_id  ^= 1U;
+            avp->frame_seq++;
+        }
     }
 }
 
@@ -1432,7 +1487,10 @@ IvoryStatus ft_avp_load_tlv(FrameThrowerCard *card, const uint8_t *src, size_t l
         card->avp = NULL;
     }
 
-    FtAvpUnit *avp = ft_avp_create(mask, pattern);
+    uint8_t eff_pattern = (saved_rgba != NULL && saved_w > 0U && saved_h > 0U)
+                              ? FT_VIDEO_PATTERN_HOST
+                              : pattern;
+    FtAvpUnit *avp = ft_avp_create(mask, eff_pattern);
     if (avp == NULL) {
         free(saved_rgba);
         return IVORY_ERR_OOM;

@@ -2638,21 +2638,6 @@ static void ft_tick(void *ctx, uint64_t delta_us) {
         }
     }
 
-    if (card->avp != NULL) {
-        uint32_t lines = (uint32_t)(delta_us / 32U);
-        if (lines == 0U && delta_us > 0U) {
-            lines = 1U;
-        }
-        if (lines > 64U) {
-            lines = 64U;
-        }
-        bool interlaced = ft_card_is_interlaced(card);
-        uint32_t field_lines = interlaced ? (card->height / 2U) : card->height;
-        for (uint32_t li = 0U; li < lines; li++) {
-            ft_avp_tick_scanline(card, field_lines, interlaced);
-        }
-    }
-
     if (card->lle_active) {
         uint64_t add_cycles = delta_us * (uint64_t)FT_ASQ_CYCLES_PER_US;
         uint64_t max_credit = (uint64_t)FT_MAX_TICK_CYCLES;
@@ -2665,7 +2650,30 @@ static void ft_tick(void *ctx, uint64_t delta_us) {
         uint32_t budget = (card->virtual_cycle_credit > (uint64_t)FT_MAX_TICK_CYCLES)
                               ? FT_MAX_TICK_CYCLES
                               : (uint32_t)card->virtual_cycle_credit;
-        if (budget > 0U) {
+        if (card->avp != NULL) {
+            uint32_t lines = (uint32_t)(delta_us / 32U);
+            if (lines == 0U && delta_us > 0U) {
+                lines = 1U;
+            }
+            if (lines > 64U) {
+                lines = 64U;
+            }
+            bool interlaced = ft_card_is_interlaced(card);
+            uint32_t field_lines = interlaced ? (card->height / 2U) : card->height;
+            uint32_t cyc_per_line = (lines > 0U) ? (budget / lines) : budget;
+            uint32_t spent = 0U;
+            for (uint32_t li = 0U; li < lines; li++) {
+                ft_avp_tick_scanline(card, field_lines, interlaced);
+                if (cyc_per_line > 0U) {
+                    (void)ft_step_lle_and_fpu(card, cyc_per_line);
+                    spent += cyc_per_line;
+                }
+            }
+            if (budget > spent) {
+                (void)ft_step_lle_and_fpu(card, budget - spent);
+            }
+            card->virtual_cycle_credit -= (uint64_t)budget;
+        } else if (budget > 0U) {
             (void)ft_step_lle_and_fpu(card, budget);
             card->virtual_cycle_credit -= (uint64_t)budget;
         }
@@ -2715,6 +2723,22 @@ static void ft_tick(void *ctx, uint64_t delta_us) {
             card->prev_vertical = in_vb;
         }
         return;
+    }
+
+    /* Non-LLE / HLE AVP scanline cadence */
+    if (card->avp != NULL) {
+        uint32_t lines = (uint32_t)(delta_us / 32U);
+        if (lines == 0U && delta_us > 0U) {
+            lines = 1U;
+        }
+        if (lines > 64U) {
+            lines = 64U;
+        }
+        bool interlaced = ft_card_is_interlaced(card);
+        uint32_t field_lines = interlaced ? (card->height / 2U) : card->height;
+        for (uint32_t li = 0U; li < lines; li++) {
+            ft_avp_tick_scanline(card, field_lines, interlaced);
+        }
     }
 
     /* HLE 60 Hz VBLANK cadence + optional FPU cooperative stepping */

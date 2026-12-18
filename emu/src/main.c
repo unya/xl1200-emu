@@ -4526,6 +4526,24 @@ int main(int argc, char **argv) {
         }
     } else if (script_batch_mode) {
         /* Headless synchronous s7 batch runner (--script / --eval) */
+        FtVideoInput *batch_ft_vin = NULL;
+        uint64_t batch_vin_last_us = emu_mono_ns() / UINT64_C(1000);
+        if (mcfg.vme_framethrower && mcfg.framethrower_avp_mask != 0U &&
+            mcfg.framethrower_video_in[0] != '\0') {
+            char vin_err[256];
+            vin_err[0] = '\0';
+            batch_ft_vin = ft_video_in_open(mcfg.framethrower_video_in, vin_err, sizeof(vin_err));
+            if (!batch_ft_vin && vin_err[0] != '\0') {
+                fprintf(stderr, "warning: %s (falling back to SMPTE bars)\n", vin_err);
+            } else if (batch_ft_vin && core_loader.api &&
+                       core_loader.api->vme_framethrower_set_video_frame) {
+                const uint32_t *vrgba = NULL;
+                uint32_t vw = 0U, vh = 0U, vseq = 0U;
+                if (ft_video_in_poll(batch_ft_vin, 0U, &vrgba, &vw, &vh, &vseq)) {
+                    core_loader.api->vme_framethrower_set_video_frame(board, vrgba, vw, vh, vseq);
+                }
+            }
+        }
         if (script_ctx) {
             emu_script_tick(script_ctx, EMU_HOOK_BOOT);
             for (size_t i = 0U; i < cfg.num_scripts && exit_code == 0; i++) {
@@ -4565,6 +4583,17 @@ int main(int argc, char **argv) {
                         break;
                     }
                 }
+                if (batch_ft_vin && core_loader.api &&
+                    core_loader.api->vme_framethrower_set_video_frame) {
+                    uint64_t now_us = emu_mono_ns() / UINT64_C(1000);
+                    uint64_t dt_us = (now_us >= batch_vin_last_us) ? (now_us - batch_vin_last_us) : 0U;
+                    batch_vin_last_us = now_us;
+                    const uint32_t *vrgba = NULL;
+                    uint32_t vw = 0U, vh = 0U, vseq = 0U;
+                    if (ft_video_in_poll(batch_ft_vin, dt_us, &vrgba, &vw, &vh, &vseq)) {
+                        core_loader.api->vme_framethrower_set_video_frame(board, vrgba, vw, vh, vseq);
+                    }
+                }
                 uint32_t hooks = sync_pending_hooks;
                 sync_pending_hooks = 0U;
                 if (cpu->halted) {
@@ -4575,6 +4604,10 @@ int main(int argc, char **argv) {
                     break;
                 }
             }
+        }
+        if (batch_ft_vin) {
+            ft_video_in_close(batch_ft_vin);
+            batch_ft_vin = NULL;
         }
         run_status = ((int)cpu->last_status < 0) ? cpu->last_status : IVORY_OK;
         if ((int)run_status < 0) {
@@ -4692,6 +4725,34 @@ int main(int argc, char **argv) {
             }
 
             EmuThread emu_tid;
+            FtVideoInput *ft_vin = NULL;
+            FtVideoOut   *ft_vout = NULL;
+            uint64_t ft_vin_last_us = emu_mono_ns() / UINT64_C(1000);
+            if (mcfg.vme_framethrower && mcfg.framethrower_avp_mask != 0U &&
+                mcfg.framethrower_video_in[0] != '\0') {
+                char vin_err[256];
+                vin_err[0] = '\0';
+                ft_vin = ft_video_in_open(mcfg.framethrower_video_in, vin_err, sizeof(vin_err));
+                if (!ft_vin && vin_err[0] != '\0') {
+                    fprintf(stderr, "warning: %s (falling back to SMPTE bars)\n", vin_err);
+                } else if (ft_vin && core_loader.api && core_loader.api->vme_framethrower_set_video_frame) {
+                    const uint32_t *vrgba = NULL;
+                    uint32_t vw = 0U, vh = 0U, vseq = 0U;
+                    if (ft_video_in_poll(ft_vin, 0U, &vrgba, &vw, &vh, &vseq)) {
+                        core_loader.api->vme_framethrower_set_video_frame(board, vrgba, vw, vh, vseq);
+                    }
+                }
+            }
+            if (mcfg.vme_framethrower && mcfg.framethrower_video_out[0] != '\0') {
+                char vout_err[256];
+                vout_err[0] = '\0';
+                ft_vout = ft_video_out_open(mcfg.framethrower_video_out, 30U,
+                                            vout_err, sizeof(vout_err));
+                if (!ft_vout && vout_err[0] != '\0') {
+                    fprintf(stderr, "warning: %s\n", vout_err);
+                }
+            }
+
             memset(&emu_tid, 0, sizeof(emu_tid));
             bool emu_started = emu_thread_create(&emu_tid, emu_thread_main, &rt);
             if (!emu_started) {
@@ -4738,27 +4799,6 @@ int main(int argc, char **argv) {
                 memset(last_color_active, 0, sizeof(last_color_active));
                 memset(last_color_visible, 0, sizeof(last_color_visible));
                 memset(has_presented_color, 0, sizeof(has_presented_color));
-                FtVideoInput *ft_vin = NULL;
-                FtVideoOut   *ft_vout = NULL;
-                uint64_t ft_vin_last_us = emu_mono_ns() / UINT64_C(1000);
-                if (mcfg.vme_framethrower && mcfg.framethrower_avp_mask != 0U &&
-                    mcfg.framethrower_video_in[0] != '\0') {
-                    char vin_err[256];
-                    vin_err[0] = '\0';
-                    ft_vin = ft_video_in_open(mcfg.framethrower_video_in, vin_err, sizeof(vin_err));
-                    if (!ft_vin && vin_err[0] != '\0') {
-                        fprintf(stderr, "warning: %s (falling back to SMPTE bars)\n", vin_err);
-                    }
-                }
-                if (mcfg.vme_framethrower && mcfg.framethrower_video_out[0] != '\0') {
-                    char vout_err[256];
-                    vout_err[0] = '\0';
-                    ft_vout = ft_video_out_open(mcfg.framethrower_video_out, 30U,
-                                                vout_err, sizeof(vout_err));
-                    if (!ft_vout && vout_err[0] != '\0') {
-                        fprintf(stderr, "warning: %s\n", vout_err);
-                    }
-                }
                 while (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
                        !atomic_load(&rt.emu_done)) {
                     uint32_t hooks = 0U;
@@ -4807,12 +4847,12 @@ int main(int argc, char **argv) {
                                          host_input_has_pending(&rt);
                         bool tex_dirty = sdl_opened ? sdl_console_prepare_frame(&board->console, mem)
                                                     : false;
-                        if (sdl_opened && board->vme != NULL && core_loader.api != NULL) {
+                        if ((sdl_opened || ft_vout != NULL) && board->vme != NULL && core_loader.api != NULL) {
                             MainVmeHeadDesc heads[SDL_CONSOLE_MAX_COLOR_HEADS];
                             uint32_t nheads = main_enum_vme_displays(core_loader.api, board->vme, heads);
                             for (uint32_t hi = 0U; hi < nheads; hi++) {
                                 color_dinfo[hi] = heads[hi].info;
-                                bool cur_vis = sdl_console_is_color_head_visible(&board->console, hi);
+                                bool cur_vis = sdl_opened ? sdl_console_is_color_head_visible(&board->console, hi) : false;
                                 bool need_color = !has_presented_color[hi] ||
                                                   (color_dinfo[hi].dirty_seq != last_color_dirty_seq[hi]) ||
                                                   (color_dinfo[hi].active != last_color_active[hi]) ||
@@ -4823,9 +4863,9 @@ int main(int argc, char **argv) {
                                     color_dinfo[hi].height <= 4096U) {
                                     size_t need_px = (size_t)color_dinfo[hi].width *
                                                      (size_t)color_dinfo[hi].height;
-                                    uint32_t *dst_buf = sdl_console_acquire_color_head_buf(
+                                    uint32_t *dst_buf = sdl_opened ? sdl_console_acquire_color_head_buf(
                                         &board->console, hi,
-                                        color_dinfo[hi].width, color_dinfo[hi].height);
+                                        color_dinfo[hi].width, color_dinfo[hi].height) : NULL;
                                     if (!dst_buf) {
                                         if (need_px > color_rgba_cap[hi]) {
                                             uint32_t *nb = (uint32_t *)realloc(
@@ -4860,7 +4900,8 @@ int main(int argc, char **argv) {
                         ui_ctx.lock_depth = 0;
                         rt_unlock_state(&rt, had_input || dbg_handled);
 
-                        if (ft_vout != NULL && color_present_now[0] && color_present_ptr[0] != NULL) {
+                        if (ft_vout != NULL && color_present_now[0] && color_dinfo[0].active &&
+                            color_present_ptr[0] != NULL) {
                             (void)ft_video_out_write_frame(ft_vout, color_present_ptr[0],
                                                            color_dinfo[0].width,
                                                            color_dinfo[0].height);
@@ -4899,16 +4940,15 @@ int main(int argc, char **argv) {
                         emu_sleep_us(sleep_us);
                     }
                 }
-                if (ft_vin) {
-                    ft_video_in_close(ft_vin);
-                    ft_vin = NULL;
-                }
-                if (ft_vout) {
-                    ft_video_out_close(ft_vout);
-                    ft_vout = NULL;
-                }
             }
-
+            if (ft_vin) {
+                ft_video_in_close(ft_vin);
+                ft_vin = NULL;
+            }
+            if (ft_vout) {
+                ft_video_out_close(ft_vout);
+                ft_vout = NULL;
+            }
             rt_signal_stop(&rt);
             rt_lock_state(&rt);
             rt_unlock_state(&rt, true);
