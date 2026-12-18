@@ -47,15 +47,35 @@
 #define FT_AVP_CTRL_FIELD_ID     (UINT32_C(1) << 29)
 #define FT_AVP_CTRL_EXT_SYNC_OK  (UINT32_C(1) << 31)
 
+/* NTSC/PAL-AVP VIDEO-PROCESSOR-COMMAND bits */
+#define FT_AVP_VPCMD_CHROMA_KILL (UINT32_C(1) << 0) /* Force monochrome luma-only decode */
+#define FT_AVP_VPCMD_SYNC_LOSS   (UINT32_C(1) << 1) /* Diagnostic sync-loss override */
+
+/* 601-AVP VIDEO-CONTROL bits */
+#define FT_AVP_601_VCTRL_SYNC_LOSS (UINT32_C(1) << 23) /* Diagnostic sync-loss override */
+
+/* AMD Am2910A Microprogram Sequencer State (NTSC/PAL-AVP & UNIVERSAL-AVP) */
+#define FT_AM2910_STACK_DEPTH    9U
+
+typedef struct FtAm2910State {
+    uint16_t pc;
+    uint16_t reg_r;
+    uint16_t stack[FT_AM2910_STACK_DEPTH];
+    uint8_t  sp;
+    uint16_t last_ctrl;
+    uint32_t steps;
+} FtAm2910State;
+
 typedef struct FtAvpNtscState {
-    uint32_t main_control;
-    uint32_t avp_control;
-    uint32_t video_backtiming;
-    uint32_t vp_address;
-    uint32_t vp_command;
-    bool     new_frame_latched;
-    uint8_t  lut[4][FT_AVP_LUT_ENTRIES]; /* 0=R, 1=G, 2=B, 3=A */
-    uint32_t seq_ram[FT_AVP_NTSC_SEQ_WORDS];
+    uint32_t      main_control;
+    uint32_t      avp_control;
+    uint32_t      video_backtiming;
+    uint32_t      vp_address;
+    uint32_t      vp_command;
+    bool          new_frame_latched;
+    uint8_t       lut[4][FT_AVP_LUT_ENTRIES]; /* 0=R, 1=G, 2=B, 3=A */
+    uint32_t      seq_ram[FT_AVP_NTSC_SEQ_WORDS];
+    FtAm2910State seq;
 } FtAvpNtscState;
 
 typedef struct FtAvp601State {
@@ -69,6 +89,8 @@ typedef struct FtAvp601State {
     uint32_t pseudo_returned_k;
     bool     new_frame_latched;
     bool     lut_rgb_dirty;
+    bool     lut_601_dirty;
+    bool     rgb_to_601_dirty;
     uint32_t rgb_to_601_const[FT_AVP_601_CONST_WORDS];
     uint32_t s601_to_rgb_const[FT_AVP_601_CONST_WORDS];
     uint8_t  lut_601_hi[FT_AVP_601_HI_PAGES][FT_AVP_LUT_ENTRIES]; /* <31:24> paged by LUT-PAGE-POINTER<18:16> */
@@ -78,13 +100,14 @@ typedef struct FtAvp601State {
 } FtAvp601State;
 
 typedef struct FtAvpUnivState {
-    uint32_t main_control;
-    uint32_t avp_control;
-    uint32_t video_backtiming;
-    uint32_t vp_control;
-    bool     new_frame_latched;
-    uint32_t lut[FT_AVP_LUT_ENTRIES]; /* <7:0>R, <15:8>G, <23:16>B, <31:24>A */
-    uint32_t seq_ram[FT_AVP_UNIV_SEQ_WORDS];
+    uint32_t      main_control;
+    uint32_t      avp_control;
+    uint32_t      video_backtiming;
+    uint32_t      vp_control;
+    bool          new_frame_latched;
+    uint32_t      lut[FT_AVP_LUT_ENTRIES]; /* <7:0>R, <15:8>G, <23:16>B, <31:24>A */
+    uint32_t      seq_ram[FT_AVP_UNIV_SEQ_WORDS];
+    FtAm2910State seq;
 } FtAvpUnivState;
 
 typedef struct FtAvpUnit {
@@ -325,7 +348,9 @@ static bool ft_avp_ntsc_read(FtAvpUnit *avp, uint32_t dev_w, uint32_t *out, bool
         if ((avp->field_id & 1U) != 0U) {
             v |= FT_AVP_CTRL_FIELD_ID;
         }
-        v |= FT_AVP_CTRL_EXT_SYNC_OK; /* Virtual video feed always provides sync */
+        if ((s->vp_command & FT_AVP_VPCMD_SYNC_LOSS) == 0U) {
+            v |= FT_AVP_CTRL_EXT_SYNC_OK;
+        }
         *out = v;
         return true;
     }
@@ -363,6 +388,10 @@ static bool ft_avp_ntsc_write(FtAvpUnit *avp, uint32_t dev_w, uint32_t val) {
         return true;
     case 0x40320U: /* AVP-CONTROL */
         s->avp_control = val & UINT32_C(0x00000FFF);
+        if ((s->avp_control & FT_AVP_CTRL_RUN_SYNC) == 0U) {
+            s->seq.pc = 0U;
+            s->seq.sp = 0U;
+        }
         return true;
     case 0x40340U: /* VIDEO-BACKTIMING */
         s->video_backtiming = val & 0xFFFFU;
@@ -426,7 +455,9 @@ static bool ft_avp_601_read(FtAvpUnit *avp, uint32_t dev_w, uint32_t *out, bool 
     }
     case 0x40320U: { /* AVP-CONTROL */
         uint32_t v = s->avp_control & UINT32_C(0x00000FFF);
-        v |= FT_AVP_CTRL_601_SYNC_OK | FT_AVP_CTRL_EXT_SYNC_OK;
+        if ((s->video_control & FT_AVP_601_VCTRL_SYNC_LOSS) == 0U) {
+            v |= FT_AVP_CTRL_601_SYNC_OK | FT_AVP_CTRL_EXT_SYNC_OK;
+        }
         if (s->new_frame_latched) {
             v |= FT_AVP_CTRL_NEW_FRAME;
             if (!is_peek) {
@@ -441,7 +472,11 @@ static bool ft_avp_601_read(FtAvpUnit *avp, uint32_t dev_w, uint32_t *out, bool 
     }
     case 0x40340U: *out = s->static_k & 0xFFU; return true;
     case 0x40360U: *out = s->video_control & UINT32_C(0x00FFFFFF); return true;
-    case 0x40380U: *out = s->static_k & 0xFFU; return true; /* RETURNED-K */
+    case 0x40380U:
+        *out = ((s->avp_control & FT_AVP_CTRL_DVC_LOOP) != 0U)
+                   ? (s->pseudo_returned_k & 0xFFU)
+                   : (s->static_k & 0xFFU);
+        return true; /* RETURNED-K */
     case 0x403A0U: *out = s->pseudo_returned_k; return true;
     default:
         return false;
@@ -455,6 +490,7 @@ static bool ft_avp_601_write(FtAvpUnit *avp, uint32_t dev_w, uint32_t val) {
         uint32_t page = (s->lut_page_pointer >> 16) & 7U;
         s->lut_601[idx] = val & UINT32_C(0x00FFFFFF);
         s->lut_601_hi[page][idx & 0xFFU] = (uint8_t)((val >> 24) & 0xFFU);
+        s->lut_601_dirty = true;
         return true;
     }
     if (dev_w >= 0xC0000U && dev_w < (0xC0000U + FT_AVP_RGB_LUT_WORDS)) {
@@ -467,6 +503,7 @@ static bool ft_avp_601_write(FtAvpUnit *avp, uint32_t dev_w, uint32_t val) {
     }
     if (dev_w >= 0x00100U && dev_w < (0x00100U + FT_AVP_601_CONST_WORDS)) {
         s->rgb_to_601_const[dev_w - 0x00100U] = val;
+        s->rgb_to_601_dirty = true;
         return true;
     }
     if (dev_w >= 0x00120U && dev_w < (0x00120U + FT_AVP_601_CONST_WORDS)) {
@@ -556,6 +593,10 @@ static bool ft_avp_univ_write(FtAvpUnit *avp, uint32_t dev_w, uint32_t val) {
         return true;
     case 0x40320U:
         s->avp_control = val & UINT32_C(0x000003FF);
+        if ((s->avp_control & FT_AVP_CTRL_RUN_SYNC) == 0U) {
+            s->seq.pc = 0U;
+            s->seq.sp = 0U;
+        }
         return true;
     case 0x40340U:
         s->video_backtiming = val & UINT32_C(0x0007FFFF);
@@ -618,9 +659,251 @@ void ft_avp_global_write_word(FrameThrowerCard *card, uint32_t dev_w, uint32_t v
     }
 }
 
+static inline uint8_t ft_avp_clamp_u8(int32_t v) {
+    if (v < 0) return 0U;
+    if (v > 255) return 255U;
+    return (uint8_t)v;
+}
+
 /* ========================================================================== *
- * 4. Virtual Video Source Sampling & AVP LUT Pipeline                        *
+ * 3b. AMD Am2910A Microprogram Sync Sequencer (NTSC/PAL-AVP & UNIVERSAL-AVP) *
  * ========================================================================== */
+
+static uint16_t ft_am2910_step(FtAm2910State *q, const uint32_t *seq_ram,
+                               uint32_t ram_words, bool cc_pass) {
+    if (q == NULL || seq_ram == NULL || ram_words == 0U) {
+        return 0U;
+    }
+    uint32_t addr = (uint32_t)q->pc & 0x0FFFU;
+    if (addr >= ram_words) {
+        addr %= ram_words;
+    }
+    uint32_t word = seq_ram[addr];
+    uint16_t imm  = (uint16_t)(word & 0x0FFFU);
+    uint32_t op   = (word >> 12) & 0x0FU;
+    uint16_t ctrl = (uint16_t)((word >> 16) & 0xFFFFU);
+    uint16_t next = (uint16_t)((addr + 1U) & 0x0FFFU);
+
+    switch (op) {
+    case 0x0U: /* JZ: Jump Zero, clear stack */
+        q->sp = 0U;
+        q->pc = 0U;
+        break;
+    case 0x1U: /* CJS: Conditional Jump Subroutine */
+        if (cc_pass) {
+            if (q->sp < FT_AM2910_STACK_DEPTH) {
+                q->stack[q->sp++] = next;
+            }
+            q->pc = imm;
+        } else {
+            q->pc = next;
+        }
+        break;
+    case 0x2U: /* JMAP: Jump Map (direct target) */
+        q->pc = imm;
+        break;
+    case 0x3U: /* CJP: Conditional Jump Pipeline */
+        q->pc = cc_pass ? imm : next;
+        break;
+    case 0x4U: /* PUSH: Push uPC+1 and conditionally load counter R */
+        if (q->sp < FT_AM2910_STACK_DEPTH) {
+            q->stack[q->sp++] = next;
+        }
+        if (cc_pass) {
+            q->reg_r = imm;
+        }
+        q->pc = next;
+        break;
+    case 0x5U: /* JSRP: Conditional Jump Subroutine R/Pipeline */
+        if (q->sp < FT_AM2910_STACK_DEPTH) {
+            q->stack[q->sp++] = next;
+        }
+        q->pc = cc_pass ? imm : q->reg_r;
+        break;
+    case 0x6U: /* CJV: Conditional Jump Vector */
+        q->pc = cc_pass ? imm : next;
+        break;
+    case 0x7U: /* JRP: Conditional Jump R/Pipeline */
+        q->pc = cc_pass ? imm : q->reg_r;
+        break;
+    case 0x8U: /* RFCT: Repeat Loop, Counter != 0 */
+        if (q->reg_r != 0U) {
+            q->reg_r = (uint16_t)((q->reg_r - 1U) & 0x0FFFU);
+            q->pc = (q->sp > 0U) ? q->stack[q->sp - 1U] : 0U;
+        } else {
+            if (q->sp > 0U) q->sp--;
+            q->pc = next;
+        }
+        break;
+    case 0x9U: /* RPCT: Repeat Pipeline, Counter != 0 */
+        if (q->reg_r != 0U) {
+            q->reg_r = (uint16_t)((q->reg_r - 1U) & 0x0FFFU);
+            q->pc = imm;
+        } else {
+            q->pc = next;
+        }
+        break;
+    case 0xAU: /* CRTN: Conditional Return */
+        if (cc_pass) {
+            q->pc = (q->sp > 0U) ? q->stack[--q->sp] : 0U;
+        } else {
+            q->pc = next;
+        }
+        break;
+    case 0xBU: /* CJPP: Conditional Jump Pipeline & Pop */
+        if (cc_pass) {
+            if (q->sp > 0U) q->sp--;
+            q->pc = imm;
+        } else {
+            q->pc = next;
+        }
+        break;
+    case 0xCU: /* LDCT: Load Counter R and Continue */
+        q->reg_r = imm;
+        q->pc = next;
+        break;
+    case 0xDU: /* LOOP: Test End of Loop */
+        if (cc_pass) {
+            if (q->sp > 0U) q->sp--;
+            q->pc = next;
+        } else {
+            q->pc = (q->sp > 0U) ? q->stack[q->sp - 1U] : 0U;
+        }
+        break;
+    case 0xEU: /* CONT: Continue */
+        q->pc = next;
+        break;
+    case 0xFU: /* TWB: Three-Way Branch */
+        if (cc_pass) {
+            if (q->sp > 0U) q->sp--;
+            q->pc = (q->reg_r != 0U) ? imm : next;
+            if (q->reg_r != 0U) {
+                q->reg_r = (uint16_t)((q->reg_r - 1U) & 0x0FFFU);
+            }
+        } else if (q->reg_r != 0U) {
+            q->reg_r = (uint16_t)((q->reg_r - 1U) & 0x0FFFU);
+            q->pc = (q->sp > 0U) ? q->stack[q->sp - 1U] : 0U;
+        } else {
+            if (q->sp > 0U) q->sp--;
+            q->pc = imm;
+        }
+        break;
+    default:
+        q->pc = next;
+        break;
+    }
+
+    q->last_ctrl = ctrl;
+    q->steps++;
+    return ctrl;
+}
+
+/* ========================================================================== *
+ * 4. Virtual Video Source, DVC Loopback & AVP LUT Pipeline                   *
+ * ========================================================================== */
+
+static uint8_t ft_avp_read_board_pixel_byte(const PhotonBoard *pb, uint32_t pix_idx) {
+    uint32_t wi = (pix_idx >> 5) & ((FT_BOARD_VRAM_BYTES >> 5) - 1U);
+    uint32_t bi = pix_idx & 31U;
+    const uint8_t *wp = pb->vram + (size_t)(wi << 5);
+    if (!pb->vram_is_planar) {
+        return wp[bi];
+    }
+    const uint32_t *planes = (const uint32_t *)(const void *)wp;
+    uint32_t bit = UINT32_C(1) << (31U - bi);
+    uint8_t v = 0U;
+    for (uint32_t p = 0U; p < 8U; p++) {
+        if ((planes[p] & bit) != 0U) {
+            v |= (uint8_t)(1U << p);
+        }
+    }
+    return v;
+}
+
+/* Sample live Photon VRAM for DVC Loopback (Photon scanout -> DVC bus -> AVP) */
+static uint32_t ft_avp_sample_vram_pixel(const FrameThrowerCard *card,
+                                         uint32_t x, uint32_t y,
+                                         uint32_t w, uint32_t h) {
+    if (card == NULL || card->num_photons == 0U) {
+        return UINT32_C(0xFF000000);
+    }
+    uint32_t cw = (card->width > 0U) ? card->width : 1280U;
+    uint32_t ch = (card->height > 0U) ? card->height : 1024U;
+    uint32_t sx = (w > 0U) ? (uint32_t)(((uint64_t)x * cw) / w) : 0U;
+    uint32_t sy = (h > 0U) ? (uint32_t)(((uint64_t)y * ch) / h) : 0U;
+    if (sx >= cw) sx = cw - 1U;
+    if (sy >= ch) sy = ch - 1U;
+    uint32_t stride_px = (cw <= 1024U) ? 1024U : 2048U;
+    uint32_t pix_idx   = sy * stride_px + sx;
+
+    if (card->num_photons == 1U) {
+        const PhotonBoard *pb = &card->boards[0];
+        if ((pb->vdp_ctrl2 & FT_VDP2_FOLDED_MODE) != 0U) {
+            uint32_t base = pix_idx * 4U;
+            uint8_t r = ft_avp_read_board_pixel_byte(pb, base + 0U);
+            uint8_t g = ft_avp_read_board_pixel_byte(pb, base + 1U);
+            uint8_t b = ft_avp_read_board_pixel_byte(pb, base + 2U);
+            uint8_t a = ft_avp_read_board_pixel_byte(pb, base + 3U);
+            return (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
+        }
+        uint8_t idx = ft_avp_read_board_pixel_byte(pb, pix_idx);
+        return (uint32_t)idx | ((uint32_t)idx << 8) | ((uint32_t)idx << 16) | UINT32_C(0xFF000000);
+    }
+
+    uint8_t ch_val[4] = { 0U, 0U, 0U, 0xFFU };
+    for (uint32_t b = 0U; b < card->num_photons; b++) {
+        const PhotonBoard *pb = &card->boards[b];
+        uint32_t comp = (pb->main_control & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT;
+        if (comp < 4U) {
+            ch_val[comp] = ft_avp_read_board_pixel_byte(pb, pix_idx);
+        }
+    }
+    return (uint32_t)ch_val[0] | ((uint32_t)ch_val[1] << 8) |
+           ((uint32_t)ch_val[2] << 16) | ((uint32_t)ch_val[3] << 24);
+}
+
+/* Reverse 601-AVP DVC Output pipeline: RGB-TO-601 matrix, 601-LUT, and STATIC-K */
+static uint32_t ft_avp_apply_601_dvc_out(FtAvp601State *s601, uint32_t rgba) {
+    uint8_t r = (uint8_t)((rgba >> 0) & 0xFFU);
+    uint8_t g = (uint8_t)((rgba >> 8) & 0xFFU);
+    uint8_t b = (uint8_t)((rgba >> 16) & 0xFFU);
+    uint8_t a = (uint8_t)((rgba >> 24) & 0xFFU);
+
+    if (s601->rgb_to_601_dirty) {
+        /* 3x3 fixed-point Q8.8 matrix in rgb_to_601_const[0..8] */
+        int32_t m00 = (int16_t)(s601->rgb_to_601_const[0] & 0xFFFFU);
+        int32_t m01 = (int16_t)(s601->rgb_to_601_const[1] & 0xFFFFU);
+        int32_t m02 = (int16_t)(s601->rgb_to_601_const[2] & 0xFFFFU);
+        int32_t m10 = (int16_t)(s601->rgb_to_601_const[3] & 0xFFFFU);
+        int32_t m11 = (int16_t)(s601->rgb_to_601_const[4] & 0xFFFFU);
+        int32_t m12 = (int16_t)(s601->rgb_to_601_const[5] & 0xFFFFU);
+        int32_t m20 = (int16_t)(s601->rgb_to_601_const[6] & 0xFFFFU);
+        int32_t m21 = (int16_t)(s601->rgb_to_601_const[7] & 0xFFFFU);
+        int32_t m22 = (int16_t)(s601->rgb_to_601_const[8] & 0xFFFFU);
+        if ((m00 | m01 | m02 | m10 | m11 | m12 | m20 | m21 | m22) != 0) {
+            uint8_t nr = ft_avp_clamp_u8((m00 * (int32_t)r + m01 * (int32_t)g + m02 * (int32_t)b + 128) >> 8);
+            uint8_t ng = ft_avp_clamp_u8((m10 * (int32_t)r + m11 * (int32_t)g + m12 * (int32_t)b + 128) >> 8);
+            uint8_t nb = ft_avp_clamp_u8((m20 * (int32_t)r + m21 * (int32_t)g + m22 * (int32_t)b + 128) >> 8);
+            r = nr; g = ng; b = nb;
+        }
+    }
+
+    if (s601->lut_601_dirty && s601->lut_601 != NULL) {
+        uint32_t page    = (s601->s601_static_page & 0xFFU) << 8;
+        uint32_t hi_page = (s601->lut_page_pointer >> 16) & 7U;
+        r = (uint8_t)((s601->lut_601[page | (uint32_t)r] >> 0) & 0xFFU);
+        g = (uint8_t)((s601->lut_601[page | (uint32_t)g] >> 8) & 0xFFU);
+        b = (uint8_t)((s601->lut_601[page | (uint32_t)b] >> 16) & 0xFFU);
+        a = s601->lut_601_hi[hi_page][a];
+    }
+
+    if (s601->static_k != 0U) {
+        a = (uint8_t)(((uint32_t)a * (s601->static_k & 0xFFU)) / 255U);
+    }
+    s601->pseudo_returned_k = (uint32_t)a;
+
+    return (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
+}
 
 bool ft_avp_set_video_frame(FtAvpUnit *avp, const uint32_t *rgba,
                             uint32_t width, uint32_t height, uint32_t frame_seq) {
@@ -649,15 +932,52 @@ bool ft_avp_set_video_frame(FtAvpUnit *avp, const uint32_t *rgba,
     return true;
 }
 
-static inline uint32_t ft_avp_sample_pixel(const FtAvpUnit *avp,
+static inline uint32_t ft_avp_sample_pixel(const FrameThrowerCard *card,
+                                           FtAvpUnit *avp,
                                            uint32_t x, uint32_t y,
-                                           uint32_t w, uint32_t h) {
+                                           uint32_t w, uint32_t h,
+                                           bool interlaced) {
     uint8_t r = 0U, g = 0U, b = 0U, a = 0xFFU;
 
-    if (avp->video_pattern == FT_VIDEO_PATTERN_HOST &&
-        avp->host_rgba != NULL && avp->host_w > 0U && avp->host_h > 0U) {
-        uint32_t sx = (uint32_t)(((uint64_t)x * avp->host_w) / (w > 0U ? w : 1U));
-        uint32_t sy = (uint32_t)(((uint64_t)y * avp->host_h) / (h > 0U ? h : 1U));
+    /* Interlaced odd/even field splitting: map field row y -> full frame row 2*y + field_id */
+    uint32_t src_y = interlaced ? (y * 2U + (avp->field_id & 1U)) : y;
+    uint32_t src_h = interlaced ? (h * 2U) : h;
+
+    /* Genlock VIDEO-BACKTIMING H/V phase offset (<7:0> H pixels, <15:8> V lines) */
+    uint32_t bt = 0U;
+    if (avp->ntsc != NULL && avp->ntsc->video_backtiming != 0U) {
+        bt = avp->ntsc->video_backtiming;
+    } else if (avp->univ != NULL && avp->univ->video_backtiming != 0U) {
+        bt = avp->univ->video_backtiming;
+    }
+    uint32_t sx_in = x;
+    uint32_t sy_in = src_y;
+    if (bt != 0U) {
+        uint32_t h_off = bt & 0xFFU;
+        uint32_t v_off = (bt >> 8) & 0xFFU;
+        if (w > 0U)     sx_in = (sx_in + h_off) % w;
+        if (src_h > 0U) sy_in = (sy_in + v_off) % src_h;
+    }
+
+    /* Check DVC Loopback (AVP-CONTROL<2> DVC_LOOP): sample live Photon VRAM scanout */
+    bool dvc_loop_601  = (avp->avp601 != NULL && (avp->avp601->avp_control & FT_AVP_CTRL_DVC_LOOP) != 0U);
+    bool dvc_loop_any  = dvc_loop_601 ||
+                         (avp->ntsc != NULL && (avp->ntsc->avp_control & FT_AVP_CTRL_DVC_LOOP) != 0U) ||
+                         (avp->univ != NULL && (avp->univ->avp_control & FT_AVP_CTRL_DVC_LOOP) != 0U);
+
+    if (dvc_loop_any) {
+        uint32_t px = ft_avp_sample_vram_pixel(card, sx_in, sy_in, w, src_h);
+        if (dvc_loop_601) {
+            px = ft_avp_apply_601_dvc_out(avp->avp601, px);
+        }
+        r = (uint8_t)((px >> 0) & 0xFFU);
+        g = (uint8_t)((px >> 8) & 0xFFU);
+        b = (uint8_t)((px >> 16) & 0xFFU);
+        a = (uint8_t)((px >> 24) & 0xFFU);
+    } else if (avp->video_pattern == FT_VIDEO_PATTERN_HOST &&
+               avp->host_rgba != NULL && avp->host_w > 0U && avp->host_h > 0U) {
+        uint32_t sx = (uint32_t)(((uint64_t)sx_in * avp->host_w) / (w > 0U ? w : 1U));
+        uint32_t sy = (uint32_t)(((uint64_t)sy_in * avp->host_h) / (src_h > 0U ? src_h : 1U));
         if (sx >= avp->host_w) sx = avp->host_w - 1U;
         if (sy >= avp->host_h) sy = avp->host_h - 1U;
         uint32_t px = avp->host_rgba[(size_t)sy * avp->host_w + sx];
@@ -667,15 +987,15 @@ static inline uint32_t ft_avp_sample_pixel(const FtAvpUnit *avp,
         a = (uint8_t)((px >> 24) & 0xFFU);
     } else if (avp->video_pattern == FT_VIDEO_PATTERN_GRADIENT) {
         uint32_t phase = (avp->frame_seq * 4U) & 0xFFU;
-        r = (uint8_t)((x * 255U) / (w > 1U ? w - 1U : 1U));
-        g = (uint8_t)((y * 255U) / (h > 1U ? h - 1U : 1U));
-        b = (uint8_t)(((x ^ y) + phase) & 0xFFU);
-        a = (uint8_t)((((x >> 5) ^ (y >> 5)) & 1U) ? 0xFFU : 0x80U);
+        r = (uint8_t)((sx_in * 255U) / (w > 1U ? w - 1U : 1U));
+        g = (uint8_t)((sy_in * 255U) / (src_h > 1U ? src_h - 1U : 1U));
+        b = (uint8_t)(((sx_in ^ sy_in) + phase) & 0xFFU);
+        a = (uint8_t)((((sx_in >> 5) ^ (sy_in >> 5)) & 1U) ? 0xFFU : 0x80U);
     } else {
         /* Default: Animated SMPTE 75% color bars + bottom grayscale ramp + moving pulse */
-        uint32_t split = (h * 3U) / 4U;
-        if (y < split) {
-            uint32_t bar = (x * 7U) / (w > 0U ? w : 1U);
+        uint32_t split = (src_h * 3U) / 4U;
+        if (sy_in < split) {
+            uint32_t bar = (sx_in * 7U) / (w > 0U ? w : 1U);
             switch (bar) {
             case 0U: r = 191U; g = 191U; b = 191U; break; /* Gray */
             case 1U: r = 191U; g = 191U; b =   0U; break; /* Yellow */
@@ -687,11 +1007,11 @@ static inline uint32_t ft_avp_sample_pixel(const FtAvpUnit *avp,
             }
             /* Animated vertical white marker bar showing live capture progression */
             uint32_t sweep_x = (avp->frame_seq * 8U) % (w > 0U ? w : 1U);
-            if (x >= sweep_x && x < sweep_x + 8U) {
+            if (sx_in >= sweep_x && sx_in < sweep_x + 8U) {
                 r = 255U; g = 255U; b = 255U;
             }
         } else {
-            uint8_t ramp = (uint8_t)((x * 255U) / (w > 1U ? w - 1U : 1U));
+            uint8_t ramp = (uint8_t)((sx_in * 255U) / (w > 1U ? w - 1U : 1U));
             r = ramp; g = ramp; b = ramp;
         }
         a = 0xFFU;
@@ -699,6 +1019,10 @@ static inline uint32_t ft_avp_sample_pixel(const FtAvpUnit *avp,
 
     /* Apply active AVP LUT (prefer NTSC/PAL if DVC enabled, else 601-AVP, else Universal) */
     if (avp->ntsc != NULL && (avp->ntsc->avp_control & FT_AVP_CTRL_DVC_OUT_ENA) != 0U) {
+        if ((avp->ntsc->vp_command & FT_AVP_VPCMD_CHROMA_KILL) != 0U) {
+            uint8_t luma = (uint8_t)((77U * r + 150U * g + 29U * b) >> 8);
+            r = luma; g = luma; b = luma;
+        }
         if ((avp->ntsc->avp_control & FT_AVP_CTRL_RGB_LUM) != 0U) {
             a = (uint8_t)((77U * r + 150U * g + 29U * b) >> 8);
         }
@@ -730,27 +1054,84 @@ static inline uint32_t ft_avp_sample_pixel(const FtAvpUnit *avp,
 }
 
 /* ========================================================================== *
- * 5. Photon DVC Framegrabber Engine (Strip-Mode VRAM Writes + EXT2 IRQ)      *
+ * 5. Photon DVC Framegrabber Engine (Strip-Mode + DP Context 3 + EXT2 IRQ)   *
  * ========================================================================== */
 
 static void ft_avp_write_board_word32(PhotonBoard *pb, uint32_t word_idx,
-                                      const uint8_t px32[32]) {
+                                      const uint8_t px32[32], bool folded) {
     uint32_t wi = word_idx & ((FT_BOARD_VRAM_BYTES >> 5) - 1U);
     uint8_t *wp = pb->vram + (size_t)(wi << 5);
+
+    /* Route Framegrabber writes through DP Process Context 3 (plane_mask[3], dp_alu[3]) */
+    uint32_t pm3  = pb->dp.plane_mask[3];
+    uint8_t  alu8 = (uint8_t)(pb->dp.dp_alu[3] & 0xFFU);
+    uint32_t comp = (pb->main_control & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT;
+    uint8_t  pena = (uint8_t)((pm3 >> ((comp & 3U) * 8U)) & 0xFFU);
+
     if (pb->vram_is_planar) {
-        ft_dp_chunky_to_planar_word(px32, (uint32_t *)(void *)wp, pb->has_avx2);
+        uint32_t *vram_word = (uint32_t *)(void *)wp;
+        if (alu8 == 0x55U && !folded && pena == 0xFFU) {
+            ft_dp_chunky_to_planar_word(px32, vram_word, pb->has_avx2);
+        } else if (alu8 == 0x55U && folded && pm3 == UINT32_C(0xFFFFFFFF)) {
+            ft_dp_chunky_to_planar_word(px32, vram_word, pb->has_avx2);
+        } else {
+            uint32_t src_planes[FT_DP_PER_BOARD];
+            uint32_t msk_planes[FT_DP_PER_BOARD];
+            uint32_t plane_pix_mask[FT_DP_PER_BOARD];
+            ft_dp_chunky_to_planar_word(px32, src_planes, pb->has_avx2);
+            for (uint32_t p = 0U; p < FT_DP_PER_BOARD; p++) {
+                msk_planes[p] = UINT32_C(0xFFFFFFFF);
+                if (!folded) {
+                    plane_pix_mask[p] = ((pena >> p) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
+                } else {
+                    /* Folded 1-board: 8 pixels x 4 bytes (R,G,B,A) -> 4-bit repeating mask */
+                    uint32_t nibble = 0U;
+                    if (((pm3 >> (0U + p)) & 1U) != 0U) nibble |= 0x8U; /* byte 0 (R) */
+                    if (((pm3 >> (8U + p)) & 1U) != 0U) nibble |= 0x4U; /* byte 1 (G) */
+                    if (((pm3 >> (16U + p)) & 1U) != 0U) nibble |= 0x2U; /* byte 2 (B) */
+                    if (((pm3 >> (24U + p)) & 1U) != 0U) nibble |= 0x1U; /* byte 3 (A) */
+                    plane_pix_mask[p] = nibble * UINT32_C(0x11111111);
+                }
+            }
+            ft_dp_alu_merge_8planes(vram_word, src_planes, vram_word, msk_planes,
+                                    plane_pix_mask, UINT32_C(0xFFFFFFFF), alu8,
+                                    false, pb->has_avx2);
+        }
     } else {
-        memcpy(wp, px32, 32U);
+        if (!folded && pena == 0xFFU) {
+            memcpy(wp, px32, 32U);
+        } else if (!folded) {
+            for (uint32_t i = 0U; i < 32U; i++) {
+                wp[i] = (uint8_t)((wp[i] & ~pena) | (px32[i] & pena));
+            }
+        } else {
+            for (uint32_t i = 0U; i < 32U; i++) {
+                uint8_t m = (uint8_t)((pm3 >> ((i & 3U) * 8U)) & 0xFFU);
+                wp[i] = (uint8_t)((wp[i] & ~m) | (px32[i] & m));
+            }
+        }
     }
     ft_vram_mark_dirty_byte(pb, wi << 5);
 }
 
-void ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines) {
+void ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines, bool interlaced) {
     if (card == NULL || card->avp == NULL) {
         return;
     }
     FtAvpUnit *avp = card->avp;
     uint32_t total_lines = (active_lines > 0U && active_lines <= 2048U) ? active_lines : 484U;
+
+    /* Step Am2910A sync sequencers on NTSC/PAL-AVP & UNIVERSAL-AVP when RUN_SYNC is active */
+    if (avp->ntsc != NULL && (avp->ntsc->avp_control & FT_AVP_CTRL_RUN_SYNC) != 0U &&
+        avp->ntsc->seq_ram[0] != 0U) {
+        bool cc_pass = (avp->scanline_y == 0U);
+        (void)ft_am2910_step(&avp->ntsc->seq, avp->ntsc->seq_ram, FT_AVP_NTSC_SEQ_WORDS, cc_pass);
+    }
+    if (avp->univ != NULL && (avp->univ->avp_control & FT_AVP_CTRL_RUN_SYNC) != 0U &&
+        avp->univ->seq_ram[0] != 0U) {
+        bool cc_pass = (avp->scanline_y == 0U);
+        (void)ft_am2910_step(&avp->univ->seq, avp->univ->seq_ram, FT_AVP_UNIV_SEQ_WORDS, cc_pass);
+    }
 
     /* Advance scanline and update SOF / NEW-FRAME / FIELD-ID on field wrap */
     uint32_t y = avp->scanline_y;
@@ -800,7 +1181,7 @@ void ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines) {
             uint8_t px32[32];
             if (folded) {
                 for (uint32_t k = 0U; k < 8U; k++) {
-                    uint32_t rgba = ft_avp_sample_pixel(avp, x_base + k, y, line_w, total_lines);
+                    uint32_t rgba = ft_avp_sample_pixel(card, avp, x_base + k, y, line_w, total_lines, interlaced);
                     px32[k * 4U + 0U] = (uint8_t)((rgba >> 0) & 0xFFU);
                     px32[k * 4U + 1U] = (uint8_t)((rgba >> 8) & 0xFFU);
                     px32[k * 4U + 2U] = (uint8_t)((rgba >> 16) & 0xFFU);
@@ -810,13 +1191,13 @@ void ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines) {
             } else {
                 uint32_t shift = (comp & 3U) * 8U;
                 for (uint32_t k = 0U; k < 32U; k++) {
-                    uint32_t rgba = ft_avp_sample_pixel(avp, x_base + k, y, line_w, total_lines);
+                    uint32_t rgba = ft_avp_sample_pixel(card, avp, x_base + k, y, line_w, total_lines, interlaced);
                     px32[k] = (uint8_t)((rgba >> shift) & 0xFFU);
                 }
                 x_base += 32U;
             }
             /* Strip mode (5): pixel address -> 32-pixel word index = addr >> 5 */
-            ft_avp_write_board_word32(pb, addr >> 5, px32);
+            ft_avp_write_board_word32(pb, addr >> 5, px32, folded);
             addr = (addr + inc) & UINT32_C(0x07FFFFFF);
         }
 
@@ -845,8 +1226,10 @@ void ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines) {
  * 6. VFT0 AVP0 TLV Serialization & Telemetry                                 *
  * ========================================================================== */
 
-#define FT_AVP_TLV_VERSION       UINT32_C(1)
+#define FT_AVP_TLV_VERSION_V1    UINT32_C(1)
+#define FT_AVP_TLV_VERSION       UINT32_C(2)
 #define FT_AVP_TLV_HDR_BYTES     24U
+#define FT_AM2910_TLV_WORDS      14U /* pc, reg_r, sp, last_ctrl, steps, stack[9] */
 
 static inline void avp_emit_u32(uint8_t **p, uint32_t v) {
     (*p)[0] = (uint8_t)(v & 0xFFU);
@@ -865,10 +1248,36 @@ static inline uint32_t avp_take_u32(const uint8_t **p) {
     return v;
 }
 
-static size_t ft_avp_tlv_expected_size(uint8_t mask) {
+static void avp_emit_am2910(uint8_t **p, const FtAm2910State *q) {
+    avp_emit_u32(p, q->pc);
+    avp_emit_u32(p, q->reg_r);
+    avp_emit_u32(p, q->sp);
+    avp_emit_u32(p, q->last_ctrl);
+    avp_emit_u32(p, q->steps);
+    for (uint32_t i = 0U; i < FT_AM2910_STACK_DEPTH; i++) {
+        avp_emit_u32(p, q->stack[i]);
+    }
+}
+
+static void avp_take_am2910(const uint8_t **p, FtAm2910State *q) {
+    q->pc        = (uint16_t)(avp_take_u32(p) & 0x0FFFU);
+    q->reg_r     = (uint16_t)(avp_take_u32(p) & 0x0FFFU);
+    uint32_t sp  = avp_take_u32(p);
+    q->sp        = (uint8_t)((sp <= FT_AM2910_STACK_DEPTH) ? sp : 0U);
+    q->last_ctrl = (uint16_t)(avp_take_u32(p) & 0xFFFFU);
+    q->steps     = avp_take_u32(p);
+    for (uint32_t i = 0U; i < FT_AM2910_STACK_DEPTH; i++) {
+        q->stack[i] = (uint16_t)(avp_take_u32(p) & 0x0FFFU);
+    }
+}
+
+static size_t ft_avp_tlv_expected_size(uint32_t ver, uint8_t mask) {
     size_t sz = FT_AVP_TLV_HDR_BYTES;
     if ((mask & FT_AVP_MASK_NTSC) != 0U) {
         sz += 6U * 4U + (4U * FT_AVP_LUT_ENTRIES) + (FT_AVP_NTSC_SEQ_WORDS * 4U);
+        if (ver >= FT_AVP_TLV_VERSION) {
+            sz += FT_AM2910_TLV_WORDS * 4U;
+        }
     }
     if ((mask & FT_AVP_MASK_601) != 0U) {
         sz += 10U * 4U +
@@ -879,6 +1288,9 @@ static size_t ft_avp_tlv_expected_size(uint8_t mask) {
     }
     if ((mask & FT_AVP_MASK_UNIVERSAL) != 0U) {
         sz += 5U * 4U + (FT_AVP_LUT_ENTRIES * 4U) + (FT_AVP_UNIV_SEQ_WORDS * 4U);
+        if (ver >= FT_AVP_TLV_VERSION) {
+            sz += FT_AM2910_TLV_WORDS * 4U;
+        }
     }
     return sz;
 }
@@ -894,7 +1306,7 @@ size_t ft_avp_save_tlv(const FtAvpUnit *avp, uint8_t *dst, size_t dst_cap) {
     if (mask == 0U) {
         return 0U;
     }
-    size_t need = ft_avp_tlv_expected_size(mask);
+    size_t need = ft_avp_tlv_expected_size(FT_AVP_TLV_VERSION, mask);
     if (dst == NULL) {
         return need;
     }
@@ -923,6 +1335,7 @@ size_t ft_avp_save_tlv(const FtAvpUnit *avp, uint8_t *dst, size_t dst_cap) {
         for (uint32_t i = 0U; i < FT_AVP_NTSC_SEQ_WORDS; i++) {
             avp_emit_u32(&p, s->seq_ram[i]);
         }
+        avp_emit_am2910(&p, &s->seq);
     }
     if ((mask & FT_AVP_MASK_601) != 0U) {
         const FtAvp601State *s = avp->avp601;
@@ -935,7 +1348,10 @@ size_t ft_avp_save_tlv(const FtAvpUnit *avp, uint8_t *dst, size_t dst_cap) {
         avp_emit_u32(&p, s->video_control);
         avp_emit_u32(&p, s->pseudo_returned_k);
         avp_emit_u32(&p, s->new_frame_latched ? 1U : 0U);
-        avp_emit_u32(&p, s->lut_rgb_dirty ? 1U : 0U);
+        uint32_t dirty_flags = (s->lut_rgb_dirty ? 1U : 0U) |
+                               (s->lut_601_dirty ? 2U : 0U) |
+                               (s->rgb_to_601_dirty ? 4U : 0U);
+        avp_emit_u32(&p, dirty_flags);
         for (uint32_t i = 0U; i < FT_AVP_601_CONST_WORDS; i++) {
             avp_emit_u32(&p, s->rgb_to_601_const[i]);
         }
@@ -966,6 +1382,7 @@ size_t ft_avp_save_tlv(const FtAvpUnit *avp, uint8_t *dst, size_t dst_cap) {
         for (uint32_t i = 0U; i < FT_AVP_UNIV_SEQ_WORDS; i++) {
             avp_emit_u32(&p, s->seq_ram[i]);
         }
+        avp_emit_am2910(&p, &s->seq);
     }
     return (size_t)(p - dst);
 }
@@ -977,14 +1394,14 @@ bool ft_avp_validate_tlv(const uint8_t *src, size_t len) {
     const uint8_t *p = src;
     uint32_t ver      = avp_take_u32(&p);
     uint32_t mask_pat = avp_take_u32(&p);
-    if (ver != FT_AVP_TLV_VERSION) {
+    if (ver != FT_AVP_TLV_VERSION_V1 && ver != FT_AVP_TLV_VERSION) {
         return false;
     }
     uint8_t mask = (uint8_t)(mask_pat & 0xFFU);
     if (mask == 0U || (mask & (uint8_t)~FT_AVP_MASK_ALL) != 0U) {
         return false;
     }
-    return len == ft_avp_tlv_expected_size(mask);
+    return len == ft_avp_tlv_expected_size(ver, mask);
 }
 
 IvoryStatus ft_avp_load_tlv(FrameThrowerCard *card, const uint8_t *src, size_t len) {
@@ -992,7 +1409,7 @@ IvoryStatus ft_avp_load_tlv(FrameThrowerCard *card, const uint8_t *src, size_t l
         return IVORY_ERR_BAD_FORMAT;
     }
     const uint8_t *p = src;
-    (void)avp_take_u32(&p); /* version */
+    uint32_t ver            = avp_take_u32(&p);
     uint32_t mask_pat       = avp_take_u32(&p);
     uint8_t  mask           = (uint8_t)(mask_pat & FT_AVP_MASK_ALL);
     uint8_t  pattern        = (uint8_t)((mask_pat >> 8) & 0xFFU);
@@ -1043,6 +1460,9 @@ IvoryStatus ft_avp_load_tlv(FrameThrowerCard *card, const uint8_t *src, size_t l
         for (uint32_t i = 0U; i < FT_AVP_NTSC_SEQ_WORDS; i++) {
             s->seq_ram[i] = avp_take_u32(&p);
         }
+        if (ver >= FT_AVP_TLV_VERSION) {
+            avp_take_am2910(&p, &s->seq);
+        }
     }
     if ((mask & FT_AVP_MASK_601) != 0U) {
         FtAvp601State *s = avp->avp601;
@@ -1055,7 +1475,10 @@ IvoryStatus ft_avp_load_tlv(FrameThrowerCard *card, const uint8_t *src, size_t l
         s->video_control     = avp_take_u32(&p);
         s->pseudo_returned_k = avp_take_u32(&p);
         s->new_frame_latched = (avp_take_u32(&p) != 0U);
-        s->lut_rgb_dirty     = (avp_take_u32(&p) != 0U);
+        uint32_t dirty_flags = avp_take_u32(&p);
+        s->lut_rgb_dirty     = (dirty_flags & 1U) != 0U;
+        s->lut_601_dirty     = (dirty_flags & 2U) != 0U;
+        s->rgb_to_601_dirty  = (dirty_flags & 4U) != 0U;
         for (uint32_t i = 0U; i < FT_AVP_601_CONST_WORDS; i++) {
             s->rgb_to_601_const[i] = avp_take_u32(&p);
         }
@@ -1085,6 +1508,9 @@ IvoryStatus ft_avp_load_tlv(FrameThrowerCard *card, const uint8_t *src, size_t l
         }
         for (uint32_t i = 0U; i < FT_AVP_UNIV_SEQ_WORDS; i++) {
             s->seq_ram[i] = avp_take_u32(&p);
+        }
+        if (ver >= FT_AVP_TLV_VERSION) {
+            avp_take_am2910(&p, &s->seq);
         }
     }
 

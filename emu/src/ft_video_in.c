@@ -901,3 +901,200 @@ bool ft_video_in_poll(FtVideoInput *vin, uint64_t elapsed_us,
     if (out_seq)  *out_seq  = vin->frame_seq;
     return true;
 }
+
+/* ========================================================================== *
+ * Camera Enumeration (Safe, Non-Opening Query for UI Picker)                 *
+ * ========================================================================== */
+
+size_t ft_video_in_list_cameras(FtCameraInfo *out, size_t max_out) {
+    bool already_init = (SDL_WasInit(SDL_INIT_CAMERA) & SDL_INIT_CAMERA) != 0U;
+    if (!already_init && !SDL_InitSubSystem(SDL_INIT_CAMERA)) {
+        return 0U;
+    }
+
+    int count = 0;
+    SDL_CameraID *cams = SDL_GetCameras(&count);
+    size_t n = 0U;
+    if (cams != NULL && count > 0) {
+        for (int i = 0; i < count; i++) {
+            if (out != NULL && n < max_out) {
+                const char *cname = SDL_GetCameraName(cams[i]);
+                out[n].index = (uint32_t)i;
+                snprintf(out[n].name, sizeof(out[n].name), "%s",
+                         (cname != NULL && cname[0] != '\0') ? cname : "Camera");
+            }
+            n++;
+        }
+    }
+    if (cams != NULL) {
+        SDL_free(cams);
+    }
+    if (!already_init) {
+        SDL_QuitSubSystem(SDL_INIT_CAMERA);
+    }
+    return n;
+}
+
+/* ========================================================================== *
+ * Live DVC Video-Out Sink (YUV4MPEG2 4:2:2 C422 File or TCP Client Stream)   *
+ * ========================================================================== */
+
+struct FtVideoOut {
+    bool        is_tcp;
+    FILE       *fp;
+    EmuEndpoint tcp_ep;
+    uint32_t    fps;
+    uint32_t    width;
+    uint32_t    height;
+    bool        header_sent;
+    uint8_t    *y4m_buf;
+    size_t      y4m_cap;
+};
+
+static bool vout_write_all(FtVideoOut *vout, const void *data, size_t len) {
+    if (vout->is_tcp) {
+        return emu_ipc_write_all(&vout->tcp_ep, data, len);
+    }
+    return (vout->fp != NULL && fwrite(data, 1U, len, vout->fp) == len);
+}
+
+FtVideoOut *ft_video_out_open(const char *spec, uint32_t fps,
+                              char *err_buf, size_t err_cap) {
+    if (err_buf != NULL && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
+    if (spec == NULL || spec[0] == '\0') {
+        return NULL;
+    }
+    FtVideoOut *vout = (FtVideoOut *)calloc(1U, sizeof(FtVideoOut));
+    if (vout == NULL) {
+        vin_set_err(err_buf, err_cap, "out of memory allocating video-out sink");
+        return NULL;
+    }
+    vout->fps = (fps > 0U && fps <= 240U) ? fps : 30U;
+    emu_ipc_endpoint_init(&vout->tcp_ep);
+
+    if (ft_str_iprefix(spec, "tcp-connect:")) {
+        const char *addr = spec + 12;
+        if (addr[0] == '\0') {
+            vin_set_err(err_buf, err_cap, "invalid tcp-connect spec '%s'", spec);
+            free(vout);
+            return NULL;
+        }
+        char norm[EMU_IPC_PATH_CAP];
+        if (strchr(addr, ':') == NULL) {
+            snprintf(norm, sizeof(norm), "127.0.0.1:%s", addr);
+        } else {
+            snprintf(norm, sizeof(norm), "%s", addr);
+        }
+        if (!emu_ipc_tcp_connect(norm, &vout->tcp_ep, err_buf, err_cap)) {
+            free(vout);
+            return NULL;
+        }
+        vout->is_tcp = true;
+        return vout;
+    }
+
+    vout->fp = fopen(spec, "wb");
+    if (vout->fp == NULL) {
+        vin_set_err(err_buf, err_cap, "cannot open video-out file '%s'", spec);
+        free(vout);
+        return NULL;
+    }
+    return vout;
+}
+
+bool ft_video_out_write_frame(FtVideoOut *vout, const uint32_t *rgba,
+                              uint32_t width, uint32_t height) {
+    if (vout == NULL || rgba == NULL ||
+        width == 0U || height == 0U || width > FT_VIN_MAX_DIM || height > FT_VIN_MAX_DIM) {
+        return false;
+    }
+    /* Ensure even width for 4:2:2 C422 subsampling */
+    uint32_t ew = width & ~UINT32_C(1);
+    if (ew == 0U) {
+        return false;
+    }
+
+    if (!vout->header_sent) {
+        char hdr[128];
+        int n = snprintf(hdr, sizeof(hdr), "YUV4MPEG2 W%u H%u F%u:1 Ip C422\n",
+                         ew, height, vout->fps);
+        if (n <= 0 || !vout_write_all(vout, hdr, (size_t)n)) {
+            return false;
+        }
+        vout->width       = ew;
+        vout->height      = height;
+        vout->header_sent = true;
+    } else if (ew != vout->width || height != vout->height) {
+        /* Y4M stream dimensions are fixed by header; skip mismatched transient frames */
+        return false;
+    }
+
+    size_t y_bytes  = (size_t)ew * (size_t)height;
+    size_t uv_w     = (size_t)(ew >> 1);
+    size_t uv_bytes = uv_w * (size_t)height;
+    size_t total    = y_bytes + 2U * uv_bytes;
+    if (total > vout->y4m_cap) {
+        uint8_t *nb = (uint8_t *)realloc(vout->y4m_buf, total);
+        if (nb == NULL) {
+            return false;
+        }
+        vout->y4m_buf = nb;
+        vout->y4m_cap = total;
+    }
+
+    uint8_t *yp = vout->y4m_buf;
+    uint8_t *up = yp + y_bytes;
+    uint8_t *vp = up + uv_bytes;
+
+    for (uint32_t y = 0U; y < height; y++) {
+        const uint32_t *row = rgba + (size_t)y * (size_t)width;
+        uint8_t *yr = yp + (size_t)y * (size_t)ew;
+        uint8_t *ur = up + (size_t)y * uv_w;
+        uint8_t *vr = vp + (size_t)y * uv_w;
+        for (uint32_t x = 0U; x < ew; x += 2U) {
+            uint32_t p0 = row[x];
+            uint32_t p1 = row[x + 1U];
+            int r0 = (int)((p0 >> 0) & 0xFFU);
+            int g0 = (int)((p0 >> 8) & 0xFFU);
+            int b0 = (int)((p0 >> 16) & 0xFFU);
+            int r1 = (int)((p1 >> 0) & 0xFFU);
+            int g1 = (int)((p1 >> 8) & 0xFFU);
+            int b1 = (int)((p1 >> 16) & 0xFFU);
+
+            yr[x + 0U] = clamp_u8(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
+            yr[x + 1U] = clamp_u8(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
+
+            int rm = (r0 + r1) >> 1;
+            int gm = (g0 + g1) >> 1;
+            int bm = (b0 + b1) >> 1;
+            ur[x >> 1] = clamp_u8(((-38 * rm - 74 * gm + 112 * bm + 128) >> 8) + 128);
+            vr[x >> 1] = clamp_u8(((112 * rm - 94 * gm - 18 * bm + 128) >> 8) + 128);
+        }
+    }
+
+    if (!vout_write_all(vout, "FRAME\n", 6U) || !vout_write_all(vout, vout->y4m_buf, total)) {
+        return false;
+    }
+    if (!vout->is_tcp && vout->fp != NULL) {
+        (void)fflush(vout->fp);
+    }
+    return true;
+}
+
+void ft_video_out_close(FtVideoOut *vout) {
+    if (vout == NULL) {
+        return;
+    }
+    if (vout->is_tcp) {
+        emu_ipc_endpoint_close(&vout->tcp_ep);
+    }
+    if (vout->fp != NULL) {
+        (void)fflush(vout->fp);
+        fclose(vout->fp);
+        vout->fp = NULL;
+    }
+    free(vout->y4m_buf);
+    free(vout);
+}

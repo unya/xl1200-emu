@@ -2619,6 +2619,8 @@ static bool ft_vme_write(void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amo
  * 9. Deterministic 12 MHz Scheduler, RORA VME IRQ/IACK, Reset & Destroy      *
  * ========================================================================== */
 
+static bool ft_card_is_interlaced(const FrameThrowerCard *card);
+
 static void ft_tick(void *ctx, uint64_t delta_us) {
     FrameThrowerCard *card = (FrameThrowerCard *)ctx;
     if (card == NULL || delta_us == 0U) {
@@ -2644,8 +2646,10 @@ static void ft_tick(void *ctx, uint64_t delta_us) {
         if (lines > 64U) {
             lines = 64U;
         }
+        bool interlaced = ft_card_is_interlaced(card);
+        uint32_t field_lines = interlaced ? (card->height / 2U) : card->height;
         for (uint32_t li = 0U; li < lines; li++) {
-            ft_avp_tick_scanline(card, card->height);
+            ft_avp_tick_scanline(card, field_lines, interlaced);
         }
     }
 
@@ -3616,6 +3620,16 @@ static void ft_parse_bit_chain(const FrameThrowerCard *card, uint32_t start_bp,
         }
     }
     out->frame_height = (vis_h >= 64U && vis_h <= FT_MAX_HEIGHT) ? vis_h : 0U;
+}
+
+static bool ft_card_is_interlaced(const FrameThrowerCard *card) {
+    uint32_t start_bp = 0U;
+    if (card == NULL || !ft_has_valid_bit(card, &start_bp)) {
+        return false;
+    }
+    FtBitChain chain;
+    ft_parse_bit_chain(card, start_bp, &chain);
+    return chain.interlaced;
 }
 
 static void ft_active_display_dims(const FrameThrowerCard *card,

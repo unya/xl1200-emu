@@ -18,11 +18,21 @@ extern "C" {
 #endif
 
 typedef struct FtVideoInput FtVideoInput;
+typedef struct FtVideoOut   FtVideoOut;
+
+typedef struct FtCameraInfo {
+    uint32_t index;
+    char     name[128];
+} FtCameraInfo;
 
 /* Parse --framethrower-avp string ("none", "ntsc", "601", "universal", "all",
  * or comma-separated list like "ntsc,601"). Returns true on valid spec. */
 bool          ft_parse_avp_mask(const char *spec, uint8_t *out_mask);
 const char   *ft_avp_mask_name(uint8_t mask);
+
+/* Enumerate connected SDL3 camera devices without opening hardware.
+ * Returns total cameras found (up to max_out entries written to out). */
+size_t        ft_video_in_list_cameras(FtCameraInfo *out, size_t max_out);
 
 /* Open a video input source:
  *   - Built-in patterns ("", "bars", "gradient") -> returns NULL with empty err_buf
@@ -43,6 +53,15 @@ bool          ft_video_in_poll(FtVideoInput *vin, uint64_t elapsed_us,
                                const uint32_t **out_rgba,
                                uint32_t *out_w, uint32_t *out_h,
                                uint32_t *out_seq);
+
+/* Open a FrameThrower DVC video-out sink (YUV4MPEG2 4:2:2 C422):
+ *   - "tcp-connect:<[addr:]port>" -> live TCP Y4M stream (e.g. to ffmpeg or peer XL1200)
+ *   - "<file.y4m>"                -> YUV4MPEG2 C422 file recording */
+FtVideoOut   *ft_video_out_open(const char *spec, uint32_t fps,
+                                char *err_buf, size_t err_cap);
+bool          ft_video_out_write_frame(FtVideoOut *vout, const uint32_t *rgba,
+                                       uint32_t width, uint32_t height);
+void          ft_video_out_close(FtVideoOut *vout);
 
 #ifdef __cplusplus
 }

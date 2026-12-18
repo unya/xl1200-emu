@@ -305,6 +305,7 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     cfg->framethrower_fpu = false;
     cfg->framethrower_avp_mask = 0U;
     cfg->framethrower_video_in[0] = '\0';
+    cfg->framethrower_video_out[0] = '\0';
     cfg->color_base_addr = UINT32_C(0xFFFFFFFF);
     cfg->color_primary = false;
     cfg->color_headless = false;
@@ -843,6 +844,14 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
             }
             snprintf(tmp.framethrower_video_in, sizeof(tmp.framethrower_video_in),
                      "%s", s7_string(v));
+        } else if (kw_eq(sc, k, "framethrower-video-out")) {
+            if (!s7_is_string(v)) {
+                return s7_error(sc, s7_make_symbol(sc, "config-error"),
+                                s7_list(sc, 1, s7_make_string(sc,
+                                    ":framethrower-video-out must be a string (\"tcp-connect:[addr:]port\" or .y4m path)")));
+            }
+            snprintf(tmp.framethrower_video_out, sizeof(tmp.framethrower_video_out),
+                     "%s", s7_string(v));
         } else if (kw_eq(sc, k, "color-primary")) {
             tmp.color_primary = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "color-headless")) {
@@ -1203,6 +1212,9 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
     }
     if (cfg->framethrower_video_in[0] != '\0') {
         fprintf(fp, "  :framethrower-video-in \"%s\"\n", cfg->framethrower_video_in);
+    }
+    if (cfg->framethrower_video_out[0] != '\0') {
+        fprintf(fp, "  :framethrower-video-out \"%s\"\n", cfg->framethrower_video_out);
     }
     if (cfg->color_primary) {
         fputs("  :color-primary #t\n", fp);

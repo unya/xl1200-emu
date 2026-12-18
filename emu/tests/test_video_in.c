@@ -233,6 +233,9 @@ static void test_camera_validation_and_lifecycle(void) {
 
     /* Opening default camera must never crash on headless/no-camera hosts,
      * and if a camera IS present it must poll & close cleanly. */
+    FtCameraInfo cams[4];
+    (void)ft_video_in_list_cameras(cams, 4U);
+
     err[0] = '\0';
     FtVideoInput *cam = ft_video_in_open("camera", err, sizeof(err));
     if (cam != NULL) {
@@ -245,12 +248,60 @@ static void test_camera_validation_and_lifecycle(void) {
     }
 }
 
+static void test_video_out_y4m_and_tcp_bridge(void) {
+    char err[256];
+    /* 1. Live XL1200-to-XL1200 TCP bridge: FtVideoOut(tcp-connect) -> FtVideoInput(tcp-listen) */
+    FtVideoInput *vin = ft_video_in_open("tcp-listen:127.0.0.1:0", err, sizeof(err));
+    assert(vin != NULL);
+    uint16_t port = ft_video_in_bound_port(vin);
+    assert(port != 0U);
+
+    char dst[64];
+    snprintf(dst, sizeof(dst), "tcp-connect:127.0.0.1:%u", (unsigned)port);
+    FtVideoOut *vout = ft_video_out_open(dst, 30U, err, sizeof(err));
+    assert(vout != NULL);
+
+    uint32_t frame[4 * 2];
+    for (uint32_t i = 0U; i < 8U; i++) {
+        frame[i] = UINT32_C(0xFF00FF00); /* pure green (R=0, G=255, B=0) */
+    }
+    assert(ft_video_out_write_frame(vout, frame, 4U, 2U));
+
+    const uint32_t *rgba = NULL;
+    uint32_t w = 0U, h = 0U, seq = 0U;
+    assert(poll_until_frame(vin, 2000U, &rgba, &w, &h, &seq));
+    assert(w == 4U && h == 2U && seq == 1U && rgba != NULL);
+    uint32_t r = rgba[0] & 0xFFU;
+    uint32_t g = (rgba[0] >> 8) & 0xFFU;
+    uint32_t b = (rgba[0] >> 16) & 0xFFU;
+    assert(r < 25U && g > 220U && b < 25U);
+
+    ft_video_out_close(vout);
+    ft_video_in_close(vin);
+
+    /* 2. File Y4M recording -> playback round-trip */
+    char path[256];
+    make_temp_path(path, sizeof(path), "out.y4m");
+    FtVideoOut *fout = ft_video_out_open(path, 25U, err, sizeof(err));
+    assert(fout != NULL);
+    assert(ft_video_out_write_frame(fout, frame, 4U, 2U));
+    ft_video_out_close(fout);
+
+    FtVideoInput *fin = ft_video_in_open(path, err, sizeof(err));
+    assert(fin != NULL);
+    assert(ft_video_in_poll(fin, 0U, &rgba, &w, &h, &seq));
+    assert(w == 4U && h == 2U && ((rgba[0] >> 8) & 0xFFU) > 220U);
+    ft_video_in_close(fin);
+    (void)remove(path);
+}
+
 int main(void) {
     test_builtin_and_avp_mask();
     test_ppm_file();
     test_y4m_file_c422();
     test_tcp_streaming_y4m();
     test_camera_validation_and_lifecycle();
+    test_video_out_y4m_and_tcp_bridge();
     printf("test_video_in: ALL PASSED\n");
     return 0;
 }

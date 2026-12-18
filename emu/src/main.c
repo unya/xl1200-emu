@@ -185,6 +185,8 @@ typedef struct EmuCliConfig {
     uint8_t       framethrower_avp_mask;
     bool          has_framethrower_video_in;
     char          framethrower_video_in[512];
+    bool          has_framethrower_video_out;
+    char          framethrower_video_out[512];
     uint32_t      color_base_addr;
     bool          has_color_primary;
     bool          color_primary;
@@ -262,6 +264,7 @@ static void print_usage(const char *prog) {
             "  --framethrower-fpu      Enable optional Phase 2 TI TMS34082 FPU on FrameThrower (default: off)\n"
             "  --framethrower-avp <m>  Attach FrameThrower AVP board(s): none|ntsc|601|universal|all (or comma list)\n"
             "  --framethrower-video-in <src>  AVP video input: bars|gradient|camera[:<idx>]|tcp-listen:<[addr:]port>|<file.ppm>|<file.y4m>\n"
+            "  --framethrower-video-out <dst> DVC video output sink: tcp-connect:<[addr:]port>|<file.y4m>\n"
             "  --color-primary         FrameThrower CCU primary console (base 0, B&W hidden by default)\n"
             "  --color-headless        Attach color board without opening SDL3 color window automatically\n"
             "  --vme-univision         Attach Univision UDC-3400 VME color board at 0x90000000\n"
@@ -911,6 +914,10 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
         } else if (strcmp(arg, "--framethrower-video-in") == 0 && i + 1 < argc) {
             cfg->has_framethrower_video_in = true;
             snprintf(cfg->framethrower_video_in, sizeof(cfg->framethrower_video_in),
+                     "%s", argv[++i]);
+        } else if (strcmp(arg, "--framethrower-video-out") == 0 && i + 1 < argc) {
+            cfg->has_framethrower_video_out = true;
+            snprintf(cfg->framethrower_video_out, sizeof(cfg->framethrower_video_out),
                      "%s", argv[++i]);
         } else if (strcmp(arg, "--color-primary") == 0) {
             cfg->has_color_primary = true;
@@ -3686,6 +3693,10 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
         snprintf(mcfg->framethrower_video_in, sizeof(mcfg->framethrower_video_in),
                  "%s", cli->framethrower_video_in);
     }
+    if (cli->has_framethrower_video_out) {
+        snprintf(mcfg->framethrower_video_out, sizeof(mcfg->framethrower_video_out),
+                 "%s", cli->framethrower_video_out);
+    }
     if (cli->has_color_headless) {
         mcfg->color_headless = cli->color_headless;
     }
@@ -4728,6 +4739,7 @@ int main(int argc, char **argv) {
                 memset(last_color_visible, 0, sizeof(last_color_visible));
                 memset(has_presented_color, 0, sizeof(has_presented_color));
                 FtVideoInput *ft_vin = NULL;
+                FtVideoOut   *ft_vout = NULL;
                 uint64_t ft_vin_last_us = emu_mono_ns() / UINT64_C(1000);
                 if (mcfg.vme_framethrower && mcfg.framethrower_avp_mask != 0U &&
                     mcfg.framethrower_video_in[0] != '\0') {
@@ -4738,11 +4750,21 @@ int main(int argc, char **argv) {
                         fprintf(stderr, "warning: %s (falling back to SMPTE bars)\n", vin_err);
                     }
                 }
+                if (mcfg.vme_framethrower && mcfg.framethrower_video_out[0] != '\0') {
+                    char vout_err[256];
+                    vout_err[0] = '\0';
+                    ft_vout = ft_video_out_open(mcfg.framethrower_video_out, 30U,
+                                                vout_err, sizeof(vout_err));
+                    if (!ft_vout && vout_err[0] != '\0') {
+                        fprintf(stderr, "warning: %s\n", vout_err);
+                    }
+                }
                 while (!atomic_load(&rt.stop_requested) && !g_stop_requested &&
                        !atomic_load(&rt.emu_done)) {
                     uint32_t hooks = 0U;
                     bool has_tasks = (script_ctx != NULL && emu_script_task_count(script_ctx) > 0U);
-                    if (sdl_opened || dbg.active || script_ctx != NULL || pv_rpc_host != NULL || ft_vin != NULL) {
+                    if (sdl_opened || dbg.active || script_ctx != NULL || pv_rpc_host != NULL ||
+                        ft_vin != NULL || ft_vout != NULL) {
                         bool color_present_now[SDL_CONSOLE_MAX_COLOR_HEADS];
                         uint32_t *color_present_ptr[SDL_CONSOLE_MAX_COLOR_HEADS];
                         VmeDisplayInfo color_dinfo[SDL_CONSOLE_MAX_COLOR_HEADS];
@@ -4838,6 +4860,11 @@ int main(int argc, char **argv) {
                         ui_ctx.lock_depth = 0;
                         rt_unlock_state(&rt, had_input || dbg_handled);
 
+                        if (ft_vout != NULL && color_present_now[0] && color_present_ptr[0] != NULL) {
+                            (void)ft_video_out_write_frame(ft_vout, color_present_ptr[0],
+                                                           color_dinfo[0].width,
+                                                           color_dinfo[0].height);
+                        }
                         if (sdl_opened) {
                             sdl_console_flush_present(&board->console, tex_dirty);
                             for (uint32_t hi = 0U; hi < SDL_CONSOLE_MAX_COLOR_HEADS; hi++) {
@@ -4875,6 +4902,10 @@ int main(int argc, char **argv) {
                 if (ft_vin) {
                     ft_video_in_close(ft_vin);
                     ft_vin = NULL;
+                }
+                if (ft_vout) {
+                    ft_video_out_close(ft_vout);
+                    ft_vout = NULL;
                 }
             }
 

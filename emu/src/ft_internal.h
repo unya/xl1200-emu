@@ -1096,7 +1096,8 @@ bool              ft_avp_dev_write_word(FrameThrowerCard *card, uint32_t slot,
                                         uint32_t dev_w, uint32_t val);
 void              ft_avp_global_write_word(FrameThrowerCard *card, uint32_t dev_w,
                                            uint32_t val);
-void              ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines);
+void              ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines,
+                                       bool interlaced);
 bool              ft_avp_set_video_frame(struct FtAvpUnit *avp, const uint32_t *rgba,
                                          uint32_t width, uint32_t height,
                                          uint32_t frame_seq);

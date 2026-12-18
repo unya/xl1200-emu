@@ -2733,6 +2733,116 @@ static void test_avp_boards_probe_regs_and_dvc_framegrab(void) {
     printf("  [PASS] test_avp_boards_probe_regs_and_dvc_framegrab\n");
 }
 
+static void test_avp_dvc_loopback_dp_ctx3_and_am2910(void) {
+    TestRig rig;
+    rig_init(&rig);
+    const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE;
+    FrameThrowerConfig cfg;
+    vme_framethrower_config_init(&cfg);
+    cfg.boards   = VME_FRAMETHROWER_BOARDS_4;
+    cfg.width    = 64U;
+    cfg.height   = 16U;
+    cfg.avp_mask = FT_AVP_MASK_ALL;
+    assert(vme_framethrower_attach_config(rig.board, base, &cfg, NULL) == IVORY_OK);
+
+    /* Configure Mode-0 for DP register access & Mode-2 for 32-bit pixel access */
+    direct_write32(rig.mem, ft_global_addr(base, FT_DEV_DISP_MEM_MODE_0), VME_SHUFFLE_NONE,
+                   FT_DMM_MODE_ENABLE_BIT | FT_DMM_FILL_DP_ACCESS_BIT);
+    direct_write32(rig.mem, ft_global_addr(base, FT_DEV_DISP_MEM_MODE_0 + 2U), VME_SHUFFLE_NONE,
+                   FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
+
+    /* Enable framegrabber on all 4 boards targeting pixel 0 (strip 0, 1 strip = 32 px) */
+    for (uint32_t s = 0U; s < 4U; s++) {
+        direct_write32(rig.mem, ft_local_addr(base, s, FT_DEV_FRAMEGRABBER_CTRL),
+                       VME_SHUFFLE_NONE, FT_FG_CTRL_ENABLE);
+    }
+
+    /* 1. DP Context 3 plane-masked framegrabber:
+     * Pre-fill pixel 0 with 0xAAAAAAAA, set ctx-3 plane_mask = 0x0F0F0F0F,
+     * grab 0xFFFFFFFF white frame -> must preserve upper nibble 0xA and update lower nibble 0xF! */
+    direct_write32(rig.mem, ft_mode_addr(base, 2U, 0U), VME_SHUFFLE_NONE,
+                   ft_pack_dac_rgb(0xAAU, 0xAAU, 0xAAU, 0xAAU));
+    /* Mode-0 DP reg 12 = process 3 PLANE-MASK */
+    direct_write32(rig.mem, ft_mode_addr(base, 0U, 12U), VME_SHUFFLE_NONE, UINT32_C(0x0F0F0F0F));
+
+    uint32_t white_frame[64 * 16];
+    for (uint32_t i = 0U; i < 64U * 16U; i++) {
+        white_frame[i] = UINT32_C(0xFFFFFFFF);
+    }
+    assert(vme_framethrower_set_video_frame(rig.board, white_frame, 64U, 16U, 1U));
+    vme_bus_tick(rig.board->vme, 32U);
+    uint32_t masked_px = direct_read32(rig.mem, ft_mode_addr(base, 2U, 0U), VME_SHUFFLE_NONE);
+    assert(masked_px == ft_pack_dac_rgb(0xAFU, 0xAFU, 0xAFU, 0xAFU));
+
+    /* Restore full plane mask for ctx-3 */
+    direct_write32(rig.mem, ft_mode_addr(base, 0U, 12U), VME_SHUFFLE_NONE, UINT32_C(0xFFFFFFFF));
+
+    /* 2. DVC Loopback (AVP-CONTROL<2>) + 601-AVP STATIC-K & RETURNED-K:
+     * Advance scanline_y back to 0 with grab disabled, fill all 64 pixels of VRAM row 0
+     * with (R=0x40, G=0x80, B=0xC0, A=0xFF), set 601-AVP STATIC-K = 0x80 and DVC_LOOP,
+     * then re-enable grab and tick 1 line (y=0) ->
+     * looped pixels get A = (255 * 128) / 255 = 0x80 and RETURNED-K reads 0x80! */
+    for (uint32_t s = 0U; s < 4U; s++) {
+        direct_write32(rig.mem, ft_local_addr(base, s, FT_DEV_FRAMEGRABBER_CTRL),
+                       VME_SHUFFLE_NONE, 0U);
+    }
+    for (uint32_t i = 0U; i < 15U; i++) {
+        vme_bus_tick(rig.board->vme, 32U); /* scanline_y: 1..15 -> wraps to 0 */
+    }
+    for (uint32_t x = 0U; x < 64U; x++) {
+        direct_write32(rig.mem, ft_mode_addr(base, 2U, x), VME_SHUFFLE_NONE,
+                       ft_pack_dac_rgb(0x40U, 0x80U, 0xC0U, 0xFFU));
+    }
+    direct_write32(rig.mem, ft_local_addr(base, 5U, 0x40340U), VME_SHUFFLE_NONE, 0x80U); /* STATIC-K */
+    direct_write32(rig.mem, ft_local_addr(base, 5U, 0x40320U), VME_SHUFFLE_NONE,
+                   (1U << 2) | (1U << 7)); /* DVC_LOOP | GRAB_TRIG */
+    for (uint32_t s = 0U; s < 4U; s++) {
+        direct_write32(rig.mem, ft_local_addr(base, s, FT_DEV_FRAMEGRABBER_CTRL),
+                       VME_SHUFFLE_NONE, FT_FG_CTRL_ENABLE);
+    }
+    vme_bus_tick(rig.board->vme, 32U); /* scanline_y == 0 -> samples VRAM row 0 */
+    uint32_t ret_k = direct_read32(rig.mem, ft_local_addr(base, 5U, 0x40380U), VME_SHUFFLE_NONE);
+    assert(ret_k == 0x80U);
+    uint32_t loop_px = direct_read32(rig.mem, ft_mode_addr(base, 2U, 0U), VME_SHUFFLE_NONE);
+    assert(loop_px == ft_pack_dac_rgb(0x40U, 0x80U, 0xC0U, 0x80U));
+    /* Disable DVC_LOOP */
+    direct_write32(rig.mem, ft_local_addr(base, 5U, 0x40320U), VME_SHUFFLE_NONE, 0U);
+
+    /* 3. NTSC/PAL-AVP Am2910A Sync Sequencer + vp_command sync-loss & chroma-kill + backtiming */
+    /* Program Am2910A: 0: LDCT 2, 1: PUSH, 2: RFCT, 3: JZ */
+    direct_write32(rig.mem, ft_local_addr(base, 4U, 0U), VME_SHUFFLE_NONE,
+                   (UINT32_C(0x1111) << 16) | (0xCU << 12) | 2U); /* LDCT 2 */
+    direct_write32(rig.mem, ft_local_addr(base, 4U, 1U), VME_SHUFFLE_NONE,
+                   (UINT32_C(0x2222) << 16) | (0x4U << 12) | 0U); /* PUSH */
+    direct_write32(rig.mem, ft_local_addr(base, 4U, 2U), VME_SHUFFLE_NONE,
+                   (UINT32_C(0x3333) << 16) | (0x8U << 12) | 0U); /* RFCT */
+    direct_write32(rig.mem, ft_local_addr(base, 4U, 3U), VME_SHUFFLE_NONE,
+                   (UINT32_C(0x4444) << 16) | (0x0U << 12) | 0U); /* JZ */
+    direct_write32(rig.mem, ft_local_addr(base, 4U, 0x40320U), VME_SHUFFLE_NONE,
+                   (1U << 0) | (1U << 10)); /* RUN_SYNC | DVC_OUT_ENA */
+    vme_bus_tick(rig.board->vme, 32U * 4U);
+
+    /* EXT_SYNC_OK dynamic check via vp_command bit 1 (SYNC_LOSS) */
+    uint32_t ctrl_ok = direct_read32(rig.mem, ft_local_addr(base, 4U, 0x40320U), VME_SHUFFLE_NONE);
+    assert((ctrl_ok & (UINT32_C(1) << 31)) != 0U);
+    direct_write32(rig.mem, ft_local_addr(base, 4U, 0x40362U), VME_SHUFFLE_NONE, 2U); /* SYNC_LOSS */
+    uint32_t ctrl_lost = direct_read32(rig.mem, ft_local_addr(base, 4U, 0x40320U), VME_SHUFFLE_NONE);
+    assert((ctrl_lost & (UINT32_C(1) << 31)) == 0U);
+    direct_write32(rig.mem, ft_local_addr(base, 4U, 0x40362U), VME_SHUFFLE_NONE, 1U); /* CHROMA_KILL */
+
+    /* Feed pure red frame -> chroma-kill desaturates R=G=B=(77*255)>>8 = 76 */
+    for (uint32_t i = 0U; i < 64U * 16U; i++) {
+        white_frame[i] = UINT32_C(0xFF0000FF); /* R=255, G=0, B=0 */
+    }
+    assert(vme_framethrower_set_video_frame(rig.board, white_frame, 64U, 16U, 2U));
+    vme_bus_tick(rig.board->vme, 32U);
+    uint32_t mono_px = direct_read32(rig.mem, ft_mode_addr(base, 2U, 0U), VME_SHUFFLE_NONE);
+    assert(mono_px == ft_pack_dac_rgb(76U, 76U, 76U, 0xFFU));
+
+    rig_destroy(&rig);
+    printf("  [PASS] test_avp_dvc_loopback_dp_ctx3_and_am2910\n");
+}
+
 int main(void) {
     printf("Running Symbolics FrameThrower (Photon Rev 2 + AVP) unit tests...\n");
     test_milestone_4a_ccu_probe_ramdac_vblank_irq();
@@ -2748,6 +2858,7 @@ int main(void) {
     test_progressive_1080p_and_1200p_scanout();
     test_avx2_vs_scalar_scanout_parity();
     test_avp_boards_probe_regs_and_dvc_framegrab();
+    test_avp_dvc_loopback_dp_ctx3_and_am2910();
     printf("All FrameThrower unit tests PASSED.\n");
     return 0;
 }
