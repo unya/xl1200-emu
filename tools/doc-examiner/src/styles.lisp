@@ -210,13 +210,16 @@ McCLIM's handle-repaint :around) and the sheet's medium inks."
       (when (typep pane 'clim-stream-pane)
         (ignore-errors (window-clear pane))))))
 
-(defun walk-and-reink-sheets (sheet bg fg)
+(defun walk-and-reink-sheets (sheet bg fg border)
   "Recursively update background/foreground on all panes, viewports, scrollers,
-and containers so no stale light/dark backgrounds remain after switching styles."
+and containers. OUTLINED-PANE borders are inked with BORDER so 1px pane dividers
+automatically match BOW/WOB/custom styles."
   (when (typep sheet 'sheet)
-    (set-sheet-colors sheet bg fg)
+    (if (typep sheet 'outlined-pane)
+        (set-sheet-colors sheet border fg)
+        (set-sheet-colors sheet bg fg))
     (dolist (child (sheet-children sheet))
-      (walk-and-reink-sheets child bg fg))))
+      (walk-and-reink-sheets child bg fg border))))
 
 (defun apply-style-to-frame (frame style &key (header-panes nil))
   "Apply STYLE to all panes and containers of FRAME, redisplay all panes, and repaint."
@@ -224,7 +227,8 @@ and containers so no stale light/dark backgrounds remain after switching styles.
     (when (frame-top-level-sheet frame)
       (walk-and-reink-sheets (frame-top-level-sheet frame)
                              (style-background st)
-                             (style-foreground st)))
+                             (style-foreground st)
+                             (style-border st)))
     (dolist (pane (frame-current-panes frame))
       (let ((role (if (member (pane-name pane) header-panes) :header :normal)))
         (apply-style-to-pane pane st :role role)))
