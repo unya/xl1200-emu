@@ -1,3 +1,4 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FRAMETHROWER; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; arch/framethrower/tms34082-asm.lisp — Texas Instruments TMS34082 Graphics
 ;;;; Floating-Point Processor (Host-Independent Mode) 32-Bit Assembler.
@@ -5,7 +6,7 @@
 ;;;; Assembles symbolic Lisp S-expressions into 32-bit TMS34082 instructions with
 ;;;; label & address resolution, round-trip verified against tms34082-decode-word.
 
-(in-package #:ivasm.framethrower)
+(in-package "IVASM.FRAMETHROWER")
 
 ;;; ---------------------------------------------------------------------------
 ;;; Operand & Register Parsing Helpers

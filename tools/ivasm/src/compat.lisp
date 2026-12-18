@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.COMPAT; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; compat.lisp — Portability shim across SBCL, ECL, and CLISP (strict ANSI CL).
 
-(in-package #:ivasm.compat)
+(in-package "IVASM.COMPAT")
 
 (defmacro define-constant (name value &optional doc)
   `(defvar ,name ,value ,@(when doc (list doc))))
@@ -27,7 +28,8 @@
   #+sbcl (sb-ext:exit :code code)
   #+ecl (ext:quit code)
   #+clisp (ext:exit code)
-  #-(or sbcl ecl clisp) (error "exit-process not implemented (code ~D)" code))
+  #+genera (return-from exit-process code)
+  #-(or sbcl ecl clisp genera) (error "exit-process not implemented (code ~D)" code))
 
 (defun get-env (name)
   "Return environment variable string NAME or NIL."
@@ -47,27 +49,51 @@
                   :element-type '(unsigned-byte 8)
                   :initial-element initial-element)))
 
+(defun ensure-parent-dir (pathname)
+  "Ensure parent directories of PATHNAME exist (portable across ANSI CL and Genera)."
+  #-genera (ensure-directories-exist pathname)
+  #+genera (ignore-errors (fs:create-directories-recursively pathname))
+  pathname)
+
 (defun read-file-octets (pathname)
   "Read entire binary file into a simple (unsigned-byte 8) vector."
   (with-open-file (in pathname
                       :direction :input
                       :element-type '(unsigned-byte 8))
+    #-genera
     (let* ((len (file-length in))
            (buf (make-octet-vector len)))
       (let ((n (read-sequence buf in)))
         (unless (= n len)
           (error "Short read on ~A: expected ~D bytes, got ~D" pathname len n)))
-      buf)))
+      buf)
+    #+genera
+    (let ((len (ignore-errors (file-length in))))
+      (if (and (integerp len) (>= len 0))
+          (let ((buf (make-octet-vector len)))
+            (dotimes (i len buf)
+              (let ((b (read-byte in nil nil)))
+                (unless b
+                  (error "Short read on ~A: expected ~D bytes, got ~D" pathname len i))
+                (setf (aref buf i) b))))
+          (let ((buf (make-octet-vector 4096 :adjustable t :fill-pointer 0)))
+            (loop for b = (read-byte in nil nil)
+                  while b
+                  do (vector-push-extend b buf))
+            buf)))))
 
 (defun write-file-octets (pathname octets)
   "Write an octet vector to PATHNAME, overwriting if present."
-  (ensure-directories-exist pathname)
+  (ensure-parent-dir pathname)
   (with-open-file (out pathname
                        :direction :output
                        :if-exists :supersede
                        :if-does-not-exist :create
                        :element-type '(unsigned-byte 8))
-    (write-sequence octets out))
+    #-genera (write-sequence octets out)
+    #+genera (let ((n (length octets)))
+               (dotimes (i n)
+                 (write-byte (aref octets i) out))))
   pathname)
 
 (defun u16-le-ref (octets offset)
@@ -96,14 +122,34 @@
   (let ((s (make-string (- end start))))
     (loop for i from start below end
           for j from 0
-          do (setf (char s j) (code-char (aref octets i))))
+          do (let ((b (aref octets i)))
+               (setf (char s j)
+                     #+genera
+                     (case b
+                       (10 #\Return)
+                       (9  #\Tab)
+                       (12 #\Page)
+                       (8  #\Backspace)
+                       (otherwise (code-char b)))
+                     #-genera
+                     (code-char b))))
     s))
 
 (defun ascii-to-octets (str)
   (let* ((len (length str))
          (v (make-octet-vector len)))
     (dotimes (i len v)
-      (setf (aref v i) (logand (char-code (char str i)) #xFF)))))
+      (let ((ch (char str i)))
+        (setf (aref v i)
+              #+genera
+              (case ch
+                (#\Return    10)
+                (#\Tab       9)
+                (#\Page      12)
+                (#\Backspace 8)
+                (otherwise   (logand (char-code ch) #xFF)))
+              #-genera
+              (logand (char-code ch) #xFF))))))
 
 (defun octets-equal-p (a b)
   (and (= (length a) (length b))

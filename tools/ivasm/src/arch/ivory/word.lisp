@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.IVORY; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; arch/ivory/word.lisp — 40-bit Ivory word helpers, CDR/DTP & internal-reg tables.
 
-(in-package #:ivasm.ivory)
+(in-package "IVASM.IVORY")
 
 (define-constant +cdr-next+   0)
 (define-constant +cdr-nil+    1)

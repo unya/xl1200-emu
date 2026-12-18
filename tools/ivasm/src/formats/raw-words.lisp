@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FORMATS; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; formats/raw-words.lisp — Flat 5-byte LE or 8-byte LE 40-bit Ivory word stream container.
 
-(in-package #:ivasm.formats)
+(in-package "IVASM.FORMATS")
 
 (defclass raw-words-format (binary-format) ())
 

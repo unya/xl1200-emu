@@ -1,3 +1,4 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FORMATS; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; formats/ibin-fasl.lisp — Genera .IBIN / .SYNC FASL container backend
 ;;;;                          (read, write, inspect, unbin with :raw, :forms, :disasm-only, :summary).
@@ -11,7 +12,7 @@
 ;;;;   3. Reverse-engineering inspection & unbin views (:raw, :forms, :disasm-only, :summary)
 ;;;;      with --fn wildcard filtering, normalized disassembly headers, and rich Ivory annotations.
 
-(in-package #:ivasm.formats)
+(in-package "IVASM.FORMATS")
 
 (defclass ibin-fasl-format (binary-format) ())
 

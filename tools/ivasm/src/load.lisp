@@ -1,33 +1,43 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: FUTURE-COMMON-LISP-USER; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
-;;;; load.lisp — Pure ANSI CL loader (works on SBCL, ECL, and CLISP without requiring ASDF).
+;;;; load.lisp — Pure ANSI CL & Symbolics Genera 8.3 loader (SBCL, ECL, CLISP, Genera).
 
-(in-package #:cl-user)
+(in-package #-genera "CL-USER" #+genera "FUTURE-COMMON-LISP-USER")
 
-(let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
-       (files '("package.lisp"
-                "compat.lisp"
-                "arch-protocol.lisp"
-                "format-protocol.lisp"
-                "ir.lisp"
-                "assembler.lisp"
-                "disassembler.lisp"
-                "arch/ivory/word.lisp"
-                "arch/ivory/opcodes.lisp"
-                "arch/ivory/codec.lisp"
-                "arch/ivory/macros.lisp"
-                "arch/framethrower/avp2910.lisp"
-                "arch/framethrower/xl8000.lisp"
-                "arch/framethrower/asq-asm.lisp"
-                "arch/framethrower/tms34082.lisp"
-                "arch/framethrower/tms34082-asm.lisp"
-                "arch/framethrower/backend.lisp"
-                "formats/raw-words.lisp"
-                "formats/ifep-prom.lisp"
-                "formats/ifep-fep.lisp"
-                "formats/ifep-flod.lisp"
-                "formats/ibin-codec.lisp"
-                "formats/ibin-fasl.lisp"
-                "cli.lisp")))
-  (dolist (rel files)
-    (let ((path (merge-pathnames rel this-dir)))
+(let* ((this-file (or #-genera *load-truename*
+                      #+genera (or (and (boundp 'si:*load-pathname*) si:*load-pathname*)
+                                   (and (boundp 'sys:fdefine-file-pathname) sys:fdefine-file-pathname*))
+                      *load-pathname*))
+       (this-dir  (make-pathname :name nil :type nil :version nil :defaults this-file))
+       (base-dir  (pathname-directory this-dir))
+       (specs '((() "package")
+                (() "compat")
+                (() "arch-protocol")
+                (() "format-protocol")
+                (() "ir")
+                (() "assembler")
+                (() "disassembler")
+                (("arch" "ivory") "word")
+                (("arch" "ivory") "opcodes")
+                (("arch" "ivory") "codec")
+                (("arch" "ivory") "macros")
+                (("arch" "framethrower") "avp2910")
+                (("arch" "framethrower") "xl8000")
+                (("arch" "framethrower") "asq-asm")
+                (("arch" "framethrower") "tms34082")
+                (("arch" "framethrower") "tms34082-asm")
+                (("arch" "framethrower") "backend")
+                (("formats") "raw-words")
+                (("formats") "ifep-prom")
+                (("formats") "ifep-fep")
+                (("formats") "ifep-flod")
+                (("formats") "ibin-codec")
+                (("formats") "ibin-fasl")
+                (() "cli")
+                #+genera (() "genera-helper"))))
+  (dolist (spec specs)
+    (let* ((subdirs (first spec))
+           (name    (second spec))
+           (dir     (if subdirs (append base-dir subdirs) base-dir))
+           (path    (make-pathname :directory dir :name name :type "lisp" :defaults this-dir)))
       (load path :verbose nil :print nil))))

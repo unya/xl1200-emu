@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.CORE; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; disassembler.lisp — Generic disassembler, composable annotation context & canonical S-expression pretty-printer.
 
-(in-package #:ivasm.core)
+(in-package "IVASM.CORE")
 
 (defstruct disasm-context
   "Composable per-region annotation context for disassemblers.

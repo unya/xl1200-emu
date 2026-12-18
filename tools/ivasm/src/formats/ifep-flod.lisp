@@ -1,3 +1,4 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FORMATS; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; formats/ifep-flod.lisp — IFEP dynamic overlay (.flod) parser & emitter.
 ;;;;
@@ -12,7 +13,7 @@
 ;;;;                     (u32 LE vma_base, u32 LE word_count, word_count * 5B LE, u32 LE sum)
 ;;;;                   terminated by 8-byte sentinel (#xFFFFFFFF, #xFFFFFFFF).
 
-(in-package #:ivasm.formats)
+(in-package "IVASM.FORMATS")
 
 (defclass ifep-flod-format (binary-format) ())
 

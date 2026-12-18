@@ -1,3 +1,4 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FRAMETHROWER; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; arch/framethrower/xl8000.lisp — Weitek XL-8136 (PSU) + XL-8137 (IPU) +
 ;;;; Photon ASQ 56-bit microcode disassembler and microload/.sync extractor.
@@ -7,7 +8,7 @@
 ;;;; - Confirmed Photon PCBA 170857 hardware BOM (Weitek XL-8136 + XL-8137 + Photon ASQ)
 ;;;; - Empirical cross-validation against Genera 8.3 FrameThrower microload-74.ibin
 
-(in-package #:ivasm.framethrower)
+(in-package "IVASM.FRAMETHROWER")
 
 ;;; ---------------------------------------------------------------------------
 ;;; Bit Helpers

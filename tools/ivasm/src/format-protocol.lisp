@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.CORE; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; format-protocol.lisp — CLOS generic protocol for binary file containers.
 
-(in-package #:ivasm.core)
+(in-package "IVASM.CORE")
 
 (defclass binary-format () ()
   (:documentation "Base class for binary container backends (:raw-words, :ifep-prom, :ifep-fep, :ifep-flod, :ibin-fasl)."))

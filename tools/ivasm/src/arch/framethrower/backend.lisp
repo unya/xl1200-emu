@@ -1,8 +1,9 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FRAMETHROWER; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; arch/framethrower/backend.lisp — Pluggable FrameThrower AVP, Photon ASQ &
 ;;;; TMS34082 FPU assembler/disassembler backends.
 
-(in-package #:ivasm.framethrower)
+(in-package "IVASM.FRAMETHROWER")
 
 (defclass framethrower-avp-architecture (target-architecture) ())
 (defclass framethrower-asq-architecture (target-architecture) ())

@@ -1,8 +1,9 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FORMATS; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; formats/ifep-prom.lisp — IFEP prom container (rom.dump + split low/high 64 KiB 115988/115989).
 ;;;; Verified 1:1 against emu/src/loader.c:55-329.
 
-(in-package #:ivasm.formats)
+(in-package "IVASM.FORMATS")
 
 (defclass ifep-prom-format (binary-format) ())
 

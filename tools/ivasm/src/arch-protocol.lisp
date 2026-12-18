@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.CORE; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; arch-protocol.lisp — CLOS generic protocol for target architectures.
 
-(in-package #:ivasm.core)
+(in-package "IVASM.CORE")
 
 (defclass target-architecture () ()
   (:documentation "Base class for pluggable assembler/disassembler architectures."))

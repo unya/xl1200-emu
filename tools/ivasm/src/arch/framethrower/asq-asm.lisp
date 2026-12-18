@@ -1,3 +1,4 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FRAMETHROWER; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; arch/framethrower/asq-asm.lisp — 56-Bit Photon ASQ Microcode Assembler
 ;;;; (Weitek XL-8136 PSU + XL-8137 IPU + Photon 24-bit Bank 1 Horizontal Control)
@@ -6,7 +7,7 @@
 ;;;; (Bank 0 <31:0>, Bank 1 <23:0>) with full label & PC-relative branch resolution.
 ;;;; Round-trip verified against decode-xl8136-word and decode-photon-bank1.
 
-(in-package #:ivasm.framethrower)
+(in-package "IVASM.FRAMETHROWER")
 
 ;;; ---------------------------------------------------------------------------
 ;;; Register & Immediate Parsing Helpers

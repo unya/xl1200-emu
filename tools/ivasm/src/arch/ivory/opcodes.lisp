@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.IVORY; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; arch/ivory/opcodes.lisp — Exact 1:1 mirror of Ivory Rev 4/4A opcodes (emu/src/ivory_disasm.c).
 
-(in-package #:ivasm.ivory)
+(in-package "IVASM.IVORY")
 
 (defstruct opcode-entry
   (code 0 :type integer)

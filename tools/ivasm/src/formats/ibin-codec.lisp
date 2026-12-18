@@ -1,10 +1,11 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FORMATS; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; formats/ibin-codec.lisp — Complete 42-opcode Genera Ivory .IBIN FASL wire codec & v5 dumper.
 ;;;;
 ;;;; Developed from scratch using genera-original/sys.sct/l-bin/{defs,load,dump,unbin}.lisp
 ;;;; as specification reference. Portable ANSI Common Lisp (SBCL, ECL, CLISP), zero dependencies.
 
-(in-package #:ivasm.formats)
+(in-package "IVASM.FORMATS")
 
 ;;; =========================================================================
 ;;; BIN-OP Constants (genera-original/sys.sct/l-bin/defs.lisp — Base 8)

@@ -1,13 +1,17 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: FUTURE-COMMON-LISP-USER; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; package.lisp — Package definitions for tools/ivasm/
 
+(in-package #-genera "CL-USER" #+genera "FUTURE-COMMON-LISP-USER")
+
 (defpackage #:ivasm.compat
-  (:use #:cl)
+  (:use #-genera #:cl #+genera #:future-common-lisp)
   (:export #:command-line-arguments
            #:exit-process
            #:get-env
            #:read-file-octets
            #:write-file-octets
+           #:ensure-parent-dir
            #:make-octet-vector
            #:u16-le-ref
            #:u32-le-ref
@@ -19,7 +23,7 @@
            #:define-constant))
 
 (defpackage #:ivasm.core
-  (:use #:cl #:ivasm.compat)
+  (:use #-genera #:cl #+genera #:future-common-lisp #:ivasm.compat)
   (:export ;; Architecture CLOS protocol
            #:target-architecture
            #:*architectures*
@@ -97,7 +101,7 @@
            #:format-disassembly))
 
 (defpackage #:ivasm.ivory
-  (:use #:cl #:ivasm.compat #:ivasm.core)
+  (:use #-genera #:cl #+genera #:future-common-lisp #:ivasm.compat #:ivasm.core)
   (:export #:+cdr-next+ #:+cdr-nil+ #:+cdr-normal+ #:+cdr-jump+
            #:cdr-keyword #:keyword-to-cdr
            #:dtp-keyword #:keyword-to-dtp
@@ -134,7 +138,7 @@
            #:annotate-ivory-word))
 
 (defpackage #:ivasm.framethrower
-  (:use #:cl #:ivasm.compat #:ivasm.core)
+  (:use #-genera #:cl #+genera #:future-common-lisp #:ivasm.compat #:ivasm.core)
   (:export #:framethrower-avp-architecture
            #:framethrower-asq-architecture
            #:decode-xl8137-op
@@ -167,7 +171,7 @@
            #:assemble-tms34082-forms))
 
 (defpackage #:ivasm.formats
-  (:use #:cl #:ivasm.compat #:ivasm.core #:ivasm.ivory)
+  (:use #-genera #:cl #+genera #:future-common-lisp #:ivasm.compat #:ivasm.core #:ivasm.ivory)
   (:export #:inspect-container
            #:detect-format-from-octets
            #:split-ifep-prom-octets
@@ -202,13 +206,13 @@
            #:ibin-format-lisp-form))
 
 (defpackage #:ivasm.cli
-  (:use #:cl #:ivasm.compat #:ivasm.core #:ivasm.ivory #:ivasm.framethrower #:ivasm.formats)
+  (:use #-genera #:cl #+genera #:future-common-lisp #:ivasm.compat #:ivasm.core #:ivasm.ivory #:ivasm.framethrower #:ivasm.formats)
   (:export #:main
            #:inspect-container
            #:detect-format-from-octets))
 
 (defpackage #:ivasm
-  (:use #:cl #:ivasm.compat #:ivasm.core #:ivasm.ivory #:ivasm.formats #:ivasm.cli)
+  (:use #-genera #:cl #+genera #:future-common-lisp #:ivasm.compat #:ivasm.core #:ivasm.ivory #:ivasm.formats #:ivasm.cli)
   (:export #:find-architecture
            #:find-format
            #:detect-format-from-octets

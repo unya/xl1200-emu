@@ -1,3 +1,4 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FORMATS; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; formats/ifep-fep.lisp — .fep kernel / BOL container (1,280-byte pages, 64 x 20-byte chunks).
 ;;;;
@@ -15,7 +16,7 @@
 ;;;;         (logbitp 24 spec) = T   -> inline single-word patch writing `source` word to `target_vma`
 ;;;;         (e.g. #xF8041002 = (FUNCTION FEP-STARTUP) -> kernel entry VMA).
 
-(in-package #:ivasm.formats)
+(in-package "IVASM.FORMATS")
 
 (defclass ifep-fep-format (binary-format) ())
 

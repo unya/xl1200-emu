@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.IVORY; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; arch/ivory/codec.lisp — Ivory Rev 4/4A encoder, decoder, halfword/CDR-JUMP packer & CLOS backend.
 
-(in-package #:ivasm.ivory)
+(in-package "IVASM.IVORY")
 
 (defclass ivory-rev4-architecture (target-architecture) ())
 

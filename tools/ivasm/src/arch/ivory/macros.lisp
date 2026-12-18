@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.IVORY; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; arch/ivory/macros.lisp — Extensible Ivory assembly macro kit (defproc, Merlin PMA I/O, loops).
 
-(in-package #:ivasm.ivory)
+(in-package "IVASM.IVORY")
 
 (defvar *ivory-macros* (make-hash-table :test #'equal))
 

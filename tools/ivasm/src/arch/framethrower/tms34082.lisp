@@ -1,3 +1,4 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FRAMETHROWER; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; arch/framethrower/tms34082.lisp — Texas Instruments TMS34082 Graphics
 ;;;; Floating-Point Processor (Host-Independent Mode) 32-bit external
@@ -12,9 +13,9 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (unless (find-package '#:ivasm.framethrower)
     (defpackage #:ivasm.framethrower
-      (:use #:cl))))
+      (:use #-genera #:cl #+genera #:future-common-lisp))))
 
-(in-package #:ivasm.framethrower)
+(in-package "IVASM.FRAMETHROWER")
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(+check-for-fpu-words+
@@ -879,8 +880,10 @@ Returns a list of FPU-UCODE-RECORD structs."
     (if read-fn
         (extract-fpu-records-from-octets (funcall read-fn path))
         (with-open-file (in path :element-type '(unsigned-byte 8))
-          (let ((buf (make-array (file-length in) :element-type '(unsigned-byte 8))))
-            (read-sequence buf in)
+          (let* ((len (file-length in))
+                 (buf (make-array len :element-type '(unsigned-byte 8))))
+            #-genera (read-sequence buf in)
+            #+genera (dotimes (i len) (setf (aref buf i) (read-byte in)))
             (extract-fpu-records-from-octets buf))))))
 
 (defun disassemble-fpu-record (rec stream &key (classify-data t))

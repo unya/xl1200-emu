@@ -1,3 +1,4 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.FRAMETHROWER; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; arch/framethrower/avp2910.lisp — AMD Am2910A AVP Sync-Sequencer Disassembler
 ;;;;
@@ -12,7 +13,7 @@
 ;;;;   <31:16> 16-bit horizontal video sync/blanking/clamp/field control signals
 ;;;; Optional Universal-AVP high word (<31:0>): extended HDTV/trilevel sync bits.
 
-(in-package #:ivasm.framethrower)
+(in-package "IVASM.FRAMETHROWER")
 
 (defparameter *am2910-mnemonics*
   #("jz" "cjs" "jmap" "cjp" "push" "jsrp" "cjv" "jrp"

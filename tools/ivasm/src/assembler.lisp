@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.CORE; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; assembler.lisp — Multi-pass assembler (macro expansion, layout, fixup resolution).
 
-(in-package #:ivasm.core)
+(in-package "IVASM.CORE")
 
 (defun normalize-label-key (sym)
   (cond

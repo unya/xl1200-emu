@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.CLI; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; cli.lisp — Command-line interface for tools/ivasm/ (asm, disasm, inspect, unbin, verify-roundtrip, split-prom, join-prom).
 
-(in-package #:ivasm.cli)
+(in-package "IVASM.CLI")
 
 (define-condition cli-usage-error (simple-error) ())
 
@@ -143,7 +144,7 @@ VALUE-FLAGS is a list of option strings (e.g. '(\"-o\" \"--format\")) that take 
            (text (disassemble-to-string mod)))
       (if out-path
           (progn
-            (ensure-directories-exist out-path)
+            (ensure-parent-dir out-path)
             (with-open-file (out out-path :direction :output :if-exists :supersede :if-does-not-exist :create)
               (write-string text out))
             (format t "Disassembled ~A (~S) -> ~A~%" in-path fmt out-path))
@@ -238,7 +239,7 @@ VALUE-FLAGS is a list of option strings (e.g. '(\"-o\" \"--format\")) that take 
                                     :fn-filter fn-filters))))
         (if out-path
             (progn
-              (ensure-directories-exist out-path)
+              (ensure-parent-dir out-path)
               (with-open-file (out out-path :direction :output :if-exists :supersede :if-does-not-exist :create)
                 (run-unbin out))
               (format t "Unbinned ~A -> ~A~%" in-path out-path))
@@ -316,7 +317,7 @@ VALUE-FLAGS is a list of option strings (e.g. '(\"-o\" \"--format\")) that take 
                      (disassemble-asq-record r stream :fn-filters fn-filters :summary-p summary-p)))))
         (if out-path
             (progn
-              (ensure-directories-exist out-path)
+              (ensure-parent-dir out-path)
               (with-open-file (out out-path :direction :output :if-exists :supersede :if-does-not-exist :create)
                 (emit out))
               (format t "Disassembled ASQ microcode from ~A -> ~A~%" in-path out-path))
@@ -411,7 +412,7 @@ into binary (8 bytes/word: LE32 bank0 + LE32 bank1) and/or an s7 Scheme loader."
     (let ((forms nil))
       (with-open-file (in in-path :direction :input)
         (let ((*package* (find-package '#:ivasm.framethrower))
-              (*read-eval* nil))
+              #-genera (*read-eval* nil))
           (loop for form = (read in nil :eof)
                 until (eq form :eof)
                 do (push form forms))))

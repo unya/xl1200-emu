@@ -1,7 +1,8 @@
+;;; -*- Mode: LISP; Syntax: ANSI-Common-Lisp; Package: IVASM.CORE; Base: 10 -*-
 ;;;; SPDX-License-Identifier: MIT
 ;;;; ir.lisp — S-expression reader, module/section IR structures, and normalization.
 
-(in-package #:ivasm.core)
+(in-package "IVASM.CORE")
 
 (defstruct ir-fixup
   (word-index 0 :type integer)
@@ -88,7 +89,7 @@
 (defun read-all-forms-from-stream (stream)
   (let ((eof (gensym "EOF"))
         (forms nil))
-    (let ((*read-eval* nil))
+    (let (#-genera (*read-eval* nil))
       (loop for f = (read stream nil eof)
             until (eq f eof)
             do (push f forms)))
