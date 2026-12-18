@@ -14,6 +14,19 @@
   (when rec
     (setf (dex-current-record frame) rec
           (dex-viewer-mode frame) mode)
+    ;; If REC is already inside the active book's reading queue, continue seamlessly from its index;
+    ;; otherwise build a fresh reading queue rooted at REC!
+    (let* ((old-q (dex-reading-queue frame))
+           (pos (position rec old-q :test #'eq)))
+      (if (and pos (not (string= (doc-convert.sab:sab-sym-name-upcase
+                                  (doc-convert.sab:sab-record-type rec))
+                                 "SCRIPT")))
+          (setf (dex-reading-start frame) pos
+                (dex-reading-next frame) pos)
+          (let ((new-q (flatten-book-records (dex-db frame) rec)))
+            (setf (dex-reading-queue frame) new-q
+                  (dex-reading-start frame) 0
+                  (dex-reading-next frame) 0))))
     (record-visit frame rec)
     (let ((vp (find-pane-named frame 'viewer-pane))
           (bp (find-pane-named frame 'bookmark-pane)))
@@ -137,6 +150,12 @@
       (when vp
         (window-clear vp)
         (redisplay-frame-pane frame vp :force-p t)))))
+
+(define-doc-examiner-command (com-continue-reading :name "Continue Reading") ()
+  (let* ((frame *application-frame*)
+         (vp (find-pane-named frame 'viewer-pane)))
+    (when vp
+      (append-next-topics-to-viewer frame vp 3))))
 
 (define-doc-examiner-command (com-quit :name "Quit") ()
   (frame-exit *application-frame*))

@@ -22,6 +22,7 @@
   :components
   ((:file "package")
    (:file "presentations")
+   (:file "graphics")
    (:file "render")
    (:file "overview")
    (:file "frame")

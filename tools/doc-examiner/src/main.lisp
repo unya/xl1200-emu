@@ -27,11 +27,15 @@
                         ((= (length (doc-convert.db:doc-db-files db)) 1)
                          (first (doc-convert.db:doc-db-records db)))
                         (t nil)))
+         (initial-q (if initial-rec (flatten-book-records db initial-rec) #()))
          (frame (make-application-frame 'doc-examiner
                                         :pretty-name "Document Examiner"
                                         :db db
                                         :style st
                                         :current-record initial-rec
+                                        :reading-queue initial-q
+                                        :reading-start 0
+                                        :reading-next 0
                                         :viewer-mode (if initial-rec :document :welcome)
                                         :candidates books
                                         :candidate-title (if (and books

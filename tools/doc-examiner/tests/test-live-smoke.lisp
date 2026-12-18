@@ -39,9 +39,21 @@
        (sleep 0.6)
        (when pdu
          (clim:execute-frame-command frame `(doc-examiner::com-show-documentation ,pdu))
-         (sleep 0.6)
+         (loop repeat 40
+               until (plusp (doc-examiner::dex-reading-next frame))
+               do (sleep 0.1))
+         ;; Verify continuous book scrolling appends next topics seamlessly
+         (let ((before (doc-examiner::dex-reading-next frame)))
+           (clim:execute-frame-command frame '(doc-examiner::com-continue-reading))
+           (loop repeat 30
+                 until (> (doc-examiner::dex-reading-next frame) before)
+                 do (sleep 0.1))
+           (unless (> (doc-examiner::dex-reading-next frame) before)
+             (format *error-output* "FAIL: continuous scroll did not advance reading-next (~D -> ~D)~%"
+                     before (doc-examiner::dex-reading-next frame))
+             (doc-convert.compat:exit-process 1)))
          (clim:execute-frame-command frame '(doc-examiner::com-show-overview))
-         (sleep 0.8))
+         (sleep 0.7))
        (clim:execute-frame-command frame '(doc-examiner::com-set-style :paper))
        (sleep 0.6)
        (clim:execute-frame-command frame '(doc-examiner::com-quit)))

@@ -479,7 +479,8 @@
               collect `(:figure ,(or (sab-pic-name p) "Diagram")
                                 ,(when (stringp (sab-pic-file-name p)) (sab-pic-file-name p))
                                 ,caption
-                                ,(if (sab-pic-data p) (length (sab-pic-data p)) 0)))
+                                ,(if (sab-pic-data p) (length (sab-pic-data p)) 0)
+                                ,(sab-pic-data p)))
         (let ((body (lower-block-contents (nreverse other) ctx)))
           (if caption
               (append body (list `(:paragraph ((:italic ,caption)))))
@@ -519,7 +520,8 @@
                   (emit-block `(:figure ,(or (sab-pic-name el) "Diagram")
                                         ,(when (stringp (sab-pic-file-name el)) (sab-pic-file-name el))
                                         nil
-                                        ,(if (sab-pic-data el) (length (sab-pic-data el)) 0))))
+                                        ,(if (sab-pic-data el) (length (sab-pic-data el)) 0)
+                                        ,(sab-pic-data el))))
                  ;; Page break command
                  ((and (sab-cmd-p el)
                        (string= (sab-sym-name-upcase (sab-cmd-name el)) "NEWPAGE"))

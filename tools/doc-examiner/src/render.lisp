@@ -264,14 +264,22 @@
       (:figure
        (let ((name (second blk))
              (fname (third blk))
-             (nbytes (fifth blk)))
-         (setf (stream-cursor-position pane) (values (+ 14 indent) (nth-value 1 (stream-cursor-position pane))))
-         (surrounding-output-with-border (pane :ink (style-ink style :muted) :padding 5)
-           (with-style-ink (pane style :muted)
-             (with-style-text (pane style :meta)
-               (format pane "[Figure: ~A~@[ (~A, ~D bytes)~]]" name fname nbytes))))
-         (terpri pane)
-         (stream-increment-cursor-position pane 0 4)))
+             (caption (fourth blk))
+             (nbytes (fifth blk))
+             (pic-data (sixth blk)))
+         (unless (and pic-data
+                      (render-binary-graphics-picture pane style pic-data
+                                                      :max-width (viewer-wrap-width pane)
+                                                      :indent (+ 14 indent)))
+           (setf (stream-cursor-position pane) (values (+ 14 indent) (nth-value 1 (stream-cursor-position pane))))
+           (surrounding-output-with-border (pane :ink (style-ink style :muted) :padding 5)
+             (with-style-ink (pane style :muted)
+               (with-style-text (pane style :meta)
+                 (format pane "[Figure: ~A~@[ (~A, ~D bytes)~]]" name fname nbytes))))
+           (terpri pane))
+         (when caption
+           (render-wrapped-inlines pane style db `((:italic ,caption)) :indent (+ indent 4)))
+         (stream-increment-cursor-position pane 0 6)))
       ((:hrule :page-break)
        (draw-horizontal-rule pane style :indent indent)))))
 
@@ -328,12 +336,17 @@
               (stream-increment-cursor-position pane 0 6)
               (render-ir-section pane style db c :depth (1+ depth))))))))
 
-(defun render-record-in-viewer (pane style db rec)
-  "Lower a single SAB-RECORD (expanding 1 level of subtopics) and render it in PANE."
-  (let ((doc (doc-convert.ir:build-document-from-record db rec :max-depth 2)))
-    (stream-increment-cursor-position pane 0 8)
-    ;; Show book metadata if present
-    (when (doc-convert.ir:ir-doc-metadata doc)
+(defun render-single-record-body (pane style db rec &key (is-first nil))
+  "Render a single SAB-RECORD (without recursively expanding its child subtopics,
+since continuous book scrolling streams child topics sequentially)."
+  (let ((doc (doc-convert.ir:build-document-from-record db rec :max-depth 0)))
+    (if is-first
+        (stream-increment-cursor-position pane 0 8)
+        (progn
+          (stream-increment-cursor-position pane 0 10)
+          (draw-horizontal-rule pane style :thickness 1)
+          (stream-increment-cursor-position pane 0 6)))
+    (when (and is-first (doc-convert.ir:ir-doc-metadata doc))
       (setf (stream-cursor-position pane) (values 14 (nth-value 1 (stream-cursor-position pane))))
       (with-style-ink (pane style :muted)
         (with-style-text (pane style :meta)
@@ -343,3 +356,7 @@
       (stream-increment-cursor-position pane 0 4))
     (dolist (sec (doc-convert.ir:ir-doc-sections doc))
       (render-ir-section pane style db sec :depth 0))))
+
+(defun render-record-in-viewer (pane style db rec)
+  "Lower a single SAB-RECORD and render it in PANE."
+  (render-single-record-body pane style db rec :is-first t))

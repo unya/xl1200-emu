@@ -5,12 +5,21 @@
 
 (in-package "DOC-EXAMINER")
 
+(setf clim-extensions:*default-vertical-scroll-bar-position* :left)
+
+(defclass dex-viewer-pane (application-pane)
+  ())
+
 (define-application-frame doc-examiner ()
   ((db              :initarg :db              :initform nil :accessor dex-db)
    (style           :initarg :style           :initform (find-style *default-style-name*)
                     :accessor dex-style)
    (current-record  :initarg :current-record  :initform nil :accessor dex-current-record)
    (viewer-mode     :initarg :viewer-mode     :initform :document :accessor dex-viewer-mode) ; :document | :overview | :welcome
+   (reading-queue   :initarg :reading-queue   :initform #() :accessor dex-reading-queue)
+   (reading-start   :initarg :reading-start   :initform 0   :accessor dex-reading-start)
+   (reading-next    :initarg :reading-next    :initform 0   :accessor dex-reading-next)
+   (appending-p     :initform nil             :accessor dex-appending-p)
    (candidates      :initarg :candidates      :initform nil :accessor dex-candidates)
    (candidate-title :initarg :candidate-title :initform "Books" :accessor dex-candidate-title)
    (bookmarks       :initarg :bookmarks       :initform nil :accessor dex-bookmarks)
@@ -22,10 +31,11 @@
                    :min-width 120
                    :scroll-bars nil
                    :display-function 'display-title-pane)
-   (viewer-pane    :application
-                   :min-width 120
-                   :scroll-bars nil
-                   :display-function 'display-viewer-pane)
+   (viewer-pane    (make-pane 'dex-viewer-pane
+                              :name 'viewer-pane
+                              :min-width 120
+                              :scroll-bars nil
+                              :display-function 'display-viewer-pane))
    (candidate-pane :application
                    :min-width 120
                    :scroll-bars nil
@@ -37,7 +47,7 @@
    (command-pane   :interactor
                    :min-width 120
                    :min-height 84
-                   :scroll-bars :vertical)
+                   :scroll-bars nil)
    (menu-pane      :command-menu
                    :min-width 120
                    :display-function 'display-dex-command-menu
@@ -50,14 +60,23 @@
                (7/10 (vertically (:spacing 0)
                        (outlining (:thickness 1) title-pane)
                        (:fill (outlining (:thickness 1)
-                                (scrolling (:scroll-bars :both) viewer-pane)))))
+                                (scrolling (:scroll-bars :both
+                                            :vertical-scroll-bar-position :left)
+                                  viewer-pane)))))
                (3/10 (vertically (:spacing 2)
                        (1/2 (outlining (:thickness 1)
-                              (scrolling (:scroll-bars :vertical) candidate-pane)))
+                              (scrolling (:scroll-bars :vertical
+                                          :vertical-scroll-bar-position :left)
+                                candidate-pane)))
                        (1/2 (outlining (:thickness 1)
-                              (scrolling (:scroll-bars :vertical) bookmark-pane)))))))
+                              (scrolling (:scroll-bars :vertical
+                                          :vertical-scroll-bar-position :left)
+                                bookmark-pane)))))))
         (1/5 (horizontally (:spacing 2)
-               (7/10 (outlining (:thickness 1) command-pane))
+               (7/10 (outlining (:thickness 1)
+                       (scrolling (:scroll-bars :vertical
+                                   :vertical-scroll-bar-position :left)
+                         command-pane)))
                (3/10 (outlining (:thickness 1) menu-pane)))))))))
 
 (defmethod adopt-frame :after (frame-manager (frame doc-examiner))
@@ -98,6 +117,69 @@
         (format pane "    [~A]   ~D file~:P, ~D record~:P"
                 (style-label st) nfiles nrecs)))))
 
+;;; --- Seamless Continuous Book Reading Queue ---
+
+(defun flatten-book-records (db root-rec &key (max-records 500))
+  "Flatten ROOT-REC and its structural child inclusions in depth-first reading order."
+  (let ((seen (make-hash-table :test #'eq))
+        (acc '()))
+    (labels ((visit (rec)
+               (when (and rec (< (length acc) max-records) (not (gethash rec seen)))
+                 (setf (gethash rec seen) t)
+                 (let ((rtype (doc-convert.sab:sab-sym-name-upcase (doc-convert.sab:sab-record-type rec)))
+                       (children (record-direct-children db rec :limit 80)))
+                   ;; Skip empty SCRIPT root container when it has children
+                   (unless (and (string= rtype "SCRIPT") children)
+                     (push rec acc))
+                   (dolist (c children)
+                     (visit c))))))
+      (visit root-rec))
+    (coerce (nreverse acc) 'vector)))
+
+(defun append-next-topics-to-viewer (frame pane &optional (count 3))
+  "Seamlessly append the next COUNT topics from DEX-READING-QUEUE onto the end of PANE,
+preserving the current viewport scroll position."
+  (let ((queue (dex-reading-queue frame))
+        (next (dex-reading-next frame)))
+    (when (and (not (dex-appending-p frame))
+               (eq (dex-viewer-mode frame) :document)
+               (< next (length queue)))
+      (setf (dex-appending-p frame) t)
+      (unwind-protect
+           (let ((st (dex-style frame))
+                 (db (dex-db frame))
+                 (end (min (length queue) (+ next count)))
+                 (bottom-y (nth-value 3 (bounding-rectangle* (stream-output-history pane)))))
+             (setf (stream-cursor-position pane) (values 14 (max 0 bottom-y)))
+             (loop for i from next below end
+                   for rec = (aref queue i)
+                   do (render-single-record-body pane st db rec :is-first nil))
+             (setf (dex-reading-next frame) end)
+             (change-space-requirements pane))
+        (setf (dex-appending-p frame) nil)))))
+
+(defun maybe-extend-continuous-scroll (pane)
+  "Check if PANE is scrolled near the bottom of its content; if so, seamlessly append next topics."
+  (let ((frame (pane-frame pane)))
+    (when (and (typep frame 'doc-examiner)
+               (eq (dex-viewer-mode frame) :document)
+               (not (dex-appending-p frame))
+               (< (dex-reading-next frame) (length (dex-reading-queue frame))))
+      (let ((vp (pane-viewport-region pane))
+            (hist (stream-output-history pane)))
+        (when (and vp hist)
+          (let ((vp-bottom (bounding-rectangle-max-y vp))
+                (hist-bottom (bounding-rectangle-max-y hist)))
+            (when (<= (- hist-bottom vp-bottom) 450)
+              (append-next-topics-to-viewer frame pane 3))))))))
+
+(defmethod note-sheet-transformation-changed :after ((pane dex-viewer-pane))
+  (ignore-errors (maybe-extend-continuous-scroll pane)))
+
+(defmethod scroll-extent :after ((pane dex-viewer-pane) x y)
+  (declare (ignore x y))
+  (ignore-errors (maybe-extend-continuous-scroll pane)))
+
 (defun display-viewer-pane (frame pane)
   (let ((st (dex-style frame))
         (db (dex-db frame))
@@ -106,7 +188,15 @@
       ((and rec (eq (dex-viewer-mode frame) :overview))
        (render-overview-graph pane st db rec))
       (rec
-       (render-record-in-viewer pane st db rec))
+       (let* ((queue (dex-reading-queue frame))
+              (start (dex-reading-start frame)))
+         (if (and (plusp (length queue)) (< start (length queue)))
+             (let ((end (min (length queue) (+ start 4))))
+               (loop for i from start below end
+                     for r = (aref queue i)
+                     do (render-single-record-body pane st db r :is-first (= i start)))
+               (setf (dex-reading-next frame) end))
+             (render-record-in-viewer pane st db rec))))
       (t
        (stream-increment-cursor-position pane 0 16)
        (setf (stream-cursor-position pane) (values 20 (nth-value 1 (stream-cursor-position pane))))

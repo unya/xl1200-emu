@@ -72,7 +72,30 @@
       ;; Accessing CONTENTS transparently hydrates the record body from disk
       (let ((contents (doc-convert.sab:sab-record-field first-hit "CONTENTS")))
         (check "lazy: transparent hydration populated CONTENTS" (and (listp contents) (plusp (length contents))))
-        (check "lazy: body-loaded-p is now T" (doc-convert.sab:sab-record-body-loaded-p first-hit))))))
+        (check "lazy: body-loaded-p is now T" (doc-convert.sab:sab-record-body-loaded-p first-hit)))
+      ;; Continuous book reading queue flattening
+      (let* ((pdu (doc-convert.db:db-find-book db "Program Development Utilities"))
+             (q (when pdu (doc-examiner::flatten-book-records db pdu :max-records 100))))
+        (check "scroll: PDU reading queue flattened >= 30 topics"
+               (and (vectorp q) (>= (length q) 30))))
+      ;; Binary graphics picture decoding on authentic SCL-Array-Types diagram
+      (let* ((arr-rec (doc-convert.db:db-find-topic db "Arrays"))
+             (arr-doc (when arr-rec (doc-convert.ir:build-document-from-record db arr-rec :max-depth 2)))
+             (pic-bytes nil))
+        (labels ((find-pic (sec)
+                   (dolist (b (doc-convert.ir:ir-section-blocks sec))
+                     (when (and (eq (first b) :figure) (sixth b))
+                       (setf pic-bytes (sixth b))))
+                   (dolist (c (doc-convert.ir:ir-section-children sec))
+                     (unless pic-bytes (find-pic c)))))
+          (when arr-doc
+            (dolist (s (doc-convert.ir:ir-doc-sections arr-doc))
+              (unless pic-bytes (find-pic s)))))
+        (when pic-bytes
+          (multiple-value-bind (forms subrs) (doc-examiner::decode-binary-graphics pic-bytes)
+            (multiple-value-bind (x1 y1 x2 y2) (doc-examiner::bg-compute-bounds forms subrs)
+              (check "graphics: decoded authentic .sab diagram forms" (plusp (length forms)))
+              (check "graphics: computed non-zero bounding box" (and (> x2 x1) (> y2 y1))))))))))
 
 (format t "~%doc-examiner unit tests: ~D passed, ~D failed.~%" *pass* *fail*)
 (doc-convert.compat:exit-process (if (zerop *fail*) 0 1))
