@@ -38,6 +38,7 @@
   (format stream "  inspect <in.bin> [--format <fmt>]~%")
   (format stream "  unbin <in.ibin|.sync> [-o <out>] [view & filter options]~%")
   (format stream "  disasm-asq <microload.ibin|.sync> [--list | --summary] [--record <idx|pat>] [--fn <pat>] [-o <out>]~%")
+  (format stream "  asm-asq <in.lisp> [-o <out.bin>] [--scheme <out.scm>] [--disasm]~%")
   (format stream "  verify-roundtrip <in.bin> [--format <fmt>]~%")
   (format stream "  split-prom <in.dump> <out-lo-115988> <out-hi-115989>~%")
   (format stream "  join-prom <in-lo-115988> <in-hi-115989> -o <out.dump>~%~%")
@@ -379,6 +380,72 @@ VALUE-FLAGS is a list of option strings (e.g. '(\"-o\" \"--format\")) that take 
         (format t "Joined ~A + ~A -> ~A (~D bytes)~%"
                 lo-path hi-path out-path (length combined))))))
 
+(defun cmd-asm-asq (args)
+  "Assemble 56-bit dual-bank Photon ASQ microcode from a Lisp S-expression file
+into binary (8 bytes/word: LE32 bank0 + LE32 bank1) and/or an s7 Scheme loader."
+  (let ((in-path nil)
+        (out-bin nil)
+        (out-scm nil)
+        (disasm-p nil)
+        (help-p nil)
+        (p args))
+    (loop while p do
+      (let ((a (pop p)))
+        (cond
+          ((member a '("-h" "--help") :test #'string=) (setf help-p t))
+          ((string= a "-o")
+           (unless p (usage-error "-o requires an output path"))
+           (setf out-bin (pop p)))
+          ((string= a "--scheme")
+           (unless p (usage-error "--scheme requires an output path"))
+           (setf out-scm (pop p)))
+          ((string= a "--disasm") (setf disasm-p t))
+          ((flag-like-p a) (usage-error "Unknown option for asm-asq: ~A" a))
+          ((null in-path) (setf in-path a))
+          (t (usage-error "Unexpected extra argument to asm-asq: ~A" a)))))
+    (when help-p
+      (print-usage)
+      (return-from cmd-asm-asq))
+    (unless in-path
+      (usage-error "Usage: ivasm asm-asq <in.lisp> [-o <out.bin>] [--scheme <out.scm>] [--disasm]"))
+    (let ((forms nil))
+      (with-open-file (in in-path :direction :input)
+        (let ((*package* (find-package '#:ivasm.framethrower))
+              (*read-eval* nil))
+          (loop for form = (read in nil :eof)
+                until (eq form :eof)
+                do (push form forms))))
+      (setf forms (nreverse forms))
+      (multiple-value-bind (bank0 bank1 loaded symtab)
+          (assemble-asq-forms forms)
+        (declare (ignore symtab))
+        (let ((count (loop for a from 0 below 32768 count (aref loaded a))))
+          (when out-bin
+            (let ((octets (make-array (* count 12) :element-type '(unsigned-byte 8)
+                                                   :initial-element 0))
+                  (pos 0))
+              ;; Emit packed records: LE32 addr + LE32 bank0 + LE32 bank1
+              (loop for a from 0 below 32768 when (aref loaded a) do
+                (let ((w0 (aref bank0 a))
+                      (w1 (aref bank1 a)))
+                  (dotimes (i 4) (setf (aref octets (+ pos i)) (ldb (byte 8 (* i 8)) a)))
+                  (dotimes (i 4) (setf (aref octets (+ pos 4 i)) (ldb (byte 8 (* i 8)) w0)))
+                  (dotimes (i 4) (setf (aref octets (+ pos 8 i)) (ldb (byte 8 (* i 8)) w1)))
+                  (incf pos 12)))
+              (write-file-octets out-bin octets)
+              (format t "Assembled ~A -> ~A (~D 56-bit ASQ words, ~D bytes)~%"
+                      in-path out-bin count (length octets))))
+          (when out-scm
+            (with-open-file (out out-scm :direction :output :if-exists :supersede)
+              (emit-asq-scheme-loader bank0 bank1 loaded :stream out))
+            (format t "Wrote Scheme ASQ loader -> ~A (~D words)~%" out-scm count))
+          (when (or disasm-p (and (null out-bin) (null out-scm)))
+            (loop for a from 0 below 32768 when (aref loaded a) do
+              (multiple-value-bind (line ok)
+                  (format-asq-instruction (aref bank0 a) (aref bank1 a) a)
+                (declare (ignore ok))
+                (write-line line)))))))))
+
 (defun main (&optional (args (command-line-arguments)))
   (handler-case
       (let ((cmd (first args))
@@ -392,6 +459,7 @@ VALUE-FLAGS is a list of option strings (e.g. '(\"-o\" \"--format\")) that take 
           ((string= cmd "inspect") (cmd-inspect rest) (exit-process 0))
           ((string= cmd "unbin") (cmd-unbin rest) (exit-process 0))
           ((string= cmd "disasm-asq") (cmd-disasm-asq rest) (exit-process 0))
+          ((string= cmd "asm-asq") (cmd-asm-asq rest) (exit-process 0))
           ((string= cmd "verify-roundtrip") (cmd-verify-roundtrip rest) (exit-process 0))
           ((string= cmd "split-prom") (cmd-split-prom rest) (exit-process 0))
           ((string= cmd "join-prom") (cmd-join-prom rest) (exit-process 0))

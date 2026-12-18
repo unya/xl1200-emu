@@ -29,6 +29,9 @@
     :components
     ((:file "avp2910")
      (:file "xl8000")
+     (:file "asq-asm")
+     (:file "tms34082")
+     (:file "tms34082-asm")
      (:file "backend")))
    (:module "formats"
     :serial t

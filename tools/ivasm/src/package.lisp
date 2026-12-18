@@ -153,7 +153,18 @@
            #:asq-ucode-record-symbols
            #:extract-asq-records-from-octets
            #:asq-pattern-match-p
-           #:disassemble-asq-record))
+           #:disassemble-asq-record
+           #:am2910-opcode-from-name
+           #:encode-avp2910-word
+           #:parse-avp2910-form
+           #:encode-photon-bank1
+           #:encode-xl8137-op
+           #:encode-asq-instruction
+           #:resolve-asq-fixup
+           #:assemble-asq-forms
+           #:emit-asq-scheme-loader
+           #:encode-tms34082-form
+           #:assemble-tms34082-forms))
 
 (defpackage #:ivasm.formats
   (:use #:cl #:ivasm.compat #:ivasm.core #:ivasm.ivory)
