@@ -124,7 +124,13 @@
       <div class="gallery-grid">
         {{- range $home.screenshots }}
         <figure class="gallery-card">
+          {{- if .video }}
+          <video controls muted loop playsinline preload="metadata" poster="{{ .src | relURL }}" style="width:100%;display:block;background:#111318;">
+            <source src="{{ .video | relURL }}" type="video/mp4">
+          </video>
+          {{- else }}
           <img src="{{ .src | relURL }}" alt="{{ .alt }}" data-zoom="1">
+          {{- end }}
           <figcaption><strong>{{ .title }}</strong> — {{ .caption }}</figcaption>
         </figure>
         {{- end }}

@@ -28,7 +28,7 @@ flowchart TD
 
     ABI["Versioned ABI v6 Boundary (ivory_core_get_api -> IvoryCoreApi)"]
 
-    subgraph Core["Hot-Reloadable Hardware Core (libivory_core.so / libivory_core.dll — 30 CORE_OBJS)"]
+    subgraph Core["Hot-Reloadable Hardware Core (libivory_core.so / libivory_core.dll — 31 CORE_OBJS)"]
         CPU["cpu.c + cpu_decode.c (Ivory Rev 4 Loop, 512x4 Dcache, Split I-TLB, Superinsns)"]
         ACCEL["cpu_v3_avx2.c + cpu_zen4_loop.S + cpu_jit_x64*.c (x86-64-v3 AVX2/ASM + W^X JIT)"]
         ISA["isa_stack.c, isa_arith.c, isa_lisp.c, isa_call.c, isa_sys.c, fpa_w3x64.c"]
@@ -62,7 +62,7 @@ flowchart TD
 ## Documentation Index
 
 ### Emulator Subsystem Guides
-- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (incl. sparse RAM expansion up to 776 MW), 512×4 `IvoryDcache` & split I/D Map Cache, 13 decode-time superinstructions, W3x64 FPA, inlined scalar PHT/Zone 31 paging, runtime x86-64-v3 AVX2/ASM & strict-W^X basic-block JIT (`IVORY_ACCEL`), and the versioned `libivory_core` ABI v6 (`CORE_OBJS = 30`).
+- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (incl. sparse RAM expansion up to 776 MW), 512×4 `IvoryDcache` & split I/D Map Cache, 13 decode-time superinstructions, W3x64 FPA, inlined scalar PHT/Zone 31 paging, runtime x86-64-v3 AVX2/ASM & strict-W^X basic-block JIT (`IVORY_ACCEL`), and the versioned `libivory_core` ABI v6 (`CORE_OBJS = 31`).
 - **[Peripherals, Buses & Host Backends](peripherals-and-backends.md)** — Merlin-II bus & interrupts, MK48T02 NVRAM/RTC, monochrome console hardware & SDL3 console beeper (`sdl_audio.c`), shared VMEbus (`vme_bus.c`) & expansion cards (Univision UDC-3400, Symbolics FrameThrower, `IVPV` + `pv_rpc_host.c`, `IVFB`), WD33C93A SCSI-2 (disk/CD-ROM/tape + QCOW-style sparse overlay), Intel 82586 NIC + SLIRP/TAP/packet backends, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC) & host `script`/`tcp-listen`/`tcp`/`pipe`/`file` bridges, and IFEP/EPROM image conversion.
 - **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 multi-head console, Wayland→X11 fallback & LED strip, `microui` workbench windows & file dialogs, `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC, `Bug Dump`, COW checkpoints, time-travel rewind/replay, and sparse `.snap` v2 (`EBNK`/`VME0`) persistence.
 
@@ -81,7 +81,7 @@ flowchart TD
 
 ## Module Inventory
 
-### Hardware Core (`emu/src/` -> `CORE_SRCS` (22 C) + `FT_CORE_SRCS` (7 C) + `CORE_ASM_OBJS` (1 ASM) = 30 `CORE_OBJS`)
+### Hardware Core (`emu/src/` -> `CORE_SRCS` (22 C) + `FT_CORE_SRCS` (8 C) + `CORE_ASM_OBJS` (1 ASM) = 31 `CORE_OBJS`)
 | File | Role |
 | :--- | :--- |
 | [cpu.c](../../emu/src/cpu.c) | CPU reset (`ivory_cpu_reset` to `entry_vma`, e.g., `0xF8007162` for `"IFEP prom"` v330), C threaded loop, stack cache, traps, non-MMIO sync gating, selective `0016`/`0017` oldspace invalidation, Mode-0 timer horizon, `AVX2_ASM` / `JIT_X64` dispatch (`sizeof(IvoryCpu) == 4096`) |
@@ -211,7 +211,7 @@ nix develop .#mingw --command make -C emu test-e2e-win TARGET_OS=windows
 
 `dist-win` assembles `emu/build-win/dist/` containing `ivory-xl1200.exe`, `libivory_core.dll`, `ivory-fep-convert.exe`, `xl1200.scm.example`, and transitive runtime DLLs resolved via `x86_64-w64-mingw32-objdump` (`SDL3.dll`, `libslirp*.dll`, `libglib-2.0*.dll`, `libwinpthread-1.dll`, `libgcc_s_seh-1.dll`, etc.).
 
-### Nix Packages (`flake.nix`, v0.12 / `0.12.0`) & GitHub Actions CI
+### Nix Packages (`flake.nix`, v0.12.3 / `0.12.3`) & GitHub Actions CI
 `flake.nix` scopes `emuSrc` to `./emu` so documentation edits do not needlessly invalidate C builds (use `./scripts/build.sh linux|windows|linux-bundle|site` locally when working with uncommitted changes):
 - `nix build .#default` — builds native Linux `ivory-xl1200`, `libivory_core.so`, and `ivory-fep-convert`.
 - `nix build .#boot-prom` — assembles the clean-room Boot PROM v1.1 (`custom-rom.dump`, split `115988`/`115989`, `custom-diag.flod`).

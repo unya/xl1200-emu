@@ -7,8 +7,8 @@ title = "W^X x86-64 JIT (~113–122 MIPS)"
 detail = "Default on x86-64-v3+: basic-block JIT, AVX2 decode, pure-GPR ASM & C11"
 
 [[specs]]
-title = "Hot-Reload & 23 Suites"
-detail = "Stateless ABI v6 core (0 .data/.bss) + FrameThrower LLE + 4-pair lockstep"
+title = "Hot-Reload & 24 Suites"
+detail = "Stateless ABI v6 core (0 .data/.bss) + FrameThrower LLE/AVP + 4-pair lockstep"
 
 [[specs]]
 title = "Linux, Windows & macOS"
@@ -71,7 +71,32 @@ body = "28 px top menu bar, embedded 15 px / 18 px antialiased Inter font, 6 flo
 
 [[hardwareBullets]]
 label = "Scripting, Auto-Install & Tooling"
-body = "Embedded `s7` Scheme `(define-machine ...)` profiles, cooperative `call/cc` automation, 1.2G complete patched + all-layered-products Genera 8.3 image builder (`scripts/build-complete-genera-image.sh`), COW checkpoints, sparse `.snap` v2 saves, live `AF_UNIX` / Win32 Named Pipe / TCP control, and `tools/ivasm/` (portable SBCL/ECL/CLISP & native **Symbolics Genera 8.3** Ivory + FrameThrower ASQ/TMS34082/Am2910A microcode assembler/disassembler with live Photon loaders)."
+body = "Embedded `s7` Scheme `(define-machine ...)` profiles, cooperative `call/cc` automation, 1.2G complete patched + all-layered-products Genera 8.3 image builder (`scripts/build-complete-genera-image.sh`), COW checkpoints, sparse `.snap` v2 saves, live `AF_UNIX` / Win32 Named Pipe / TCP control, `tools/ivasm/` (portable SBCL/ECL/CLISP & native **Symbolics Genera 8.3** Ivory + FrameThrower ASQ/TMS34082/Am2910A microcode assembler/disassembler with live Photon loaders), plus companion Common Lisp documentation tools `tools/doc-convert/` (`.sab` → Markdown/Org/PDF) and `tools/doc-examiner/` (McCLIM 6-pane Document Examiner viewer)."
+
+[[screenshots]]
+src = "assets/screenshots/framethrower-avp-framegrab.png"
+video = "assets/screenshots/framethrower-avp-live-capture.mp4"
+alt = "Dual-monitor live TCP video capture through FrameThrower AVP and DVC"
+title = "FrameThrower Live AVP/DVC Video Capture"
+caption = "Synchronized B&W XL1200 console + 4-board Photon Rev 2 capturing live TCP Y4M video via AVP → DVC → DP context 3 (click Play)."
+
+[[screenshots]]
+src = "assets/screenshots/framethrower-3d-gouraud.png"
+alt = "Dual-monitor 3D Gouraud-shaded torus and sphere rendered on 4-board FrameThrower LLE"
+title = "FrameThrower 3D Gouraud (4-Board LLE + FPU)"
+caption = "Genera 8.1.1 Listener alongside 1280×1024 3D Gouraud geometry rasterized by 56-bit ASQ LLE microcode + TMS34082 FPU."
+
+[[screenshots]]
+src = "assets/screenshots/framethrower-genera-color.png"
+alt = "Dual-monitor 24-bit color spectrum, RGB cube, and specular spheres on FrameThrower LLE"
+title = "FrameThrower 24-Bit Color & Calibration"
+caption = "Continuous 24-bit HSV spectrum, isometric RGB cube, specular spheres, and calibration wedges on 4-board Photon Rev 2."
+
+[[screenshots]]
+src = "assets/screenshots/framethrower-diagnostics.png"
+alt = "Dual-monitor 7-board FrameThrower/AVP probe and diagnostics with SMPTE color bars"
+title = "7-Board FrameThrower/AVP Probe & Diagnostics"
+caption = "All 7 boards (4× Photon + NTSC/PAL-AVP, 601-AVP, UNIVERSAL-AVP) probed and passing Run AVP Diagnostics alongside SMPTE bars."
 
 [[screenshots]]
 src = "assets/screenshots/workbench-setup.png"
