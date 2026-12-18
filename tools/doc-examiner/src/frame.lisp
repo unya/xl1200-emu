@@ -20,6 +20,10 @@
    (reading-start   :initarg :reading-start   :initform 0   :accessor dex-reading-start)
    (reading-next    :initarg :reading-next    :initform 0   :accessor dex-reading-next)
    (appending-p     :initform nil             :accessor dex-appending-p)
+   (ir-cache        :initform (make-hash-table :test #'eq) :accessor dex-ir-cache)
+   (last-scroll-ts  :initform 0               :accessor dex-last-scroll-ts)
+   (scroll-pending  :initform nil             :accessor dex-scroll-pending)
+   (watcher-alive   :initform nil             :accessor dex-watcher-alive)
    (candidates      :initarg :candidates      :initform nil :accessor dex-candidates)
    (candidate-title :initarg :candidate-title :initform "Books" :accessor dex-candidate-title)
    (bookmarks       :initarg :bookmarks       :initform nil :accessor dex-bookmarks)
@@ -81,7 +85,12 @@
 
 (defmethod adopt-frame :after (frame-manager (frame doc-examiner))
   (declare (ignore frame-manager))
-  (apply-style-to-frame frame (dex-style frame) :header-panes '(title-pane)))
+  (apply-style-to-frame frame (dex-style frame) :header-panes '(title-pane))
+  (start-scroll-watcher frame))
+
+(defmethod disown-frame :before (frame-manager (frame doc-examiner))
+  (declare (ignore frame-manager))
+  (setf (dex-watcher-alive frame) nil))
 
 (defun pane-inner-width (pane)
   (let ((w (or (ignore-errors (bounding-rectangle-width (pane-viewport-region pane)))
@@ -136,9 +145,10 @@
       (visit root-rec))
     (coerce (nreverse acc) 'vector)))
 
-(defun append-next-topics-to-viewer (frame pane &optional (count 3))
-  "Seamlessly append the next COUNT topics from DEX-READING-QUEUE onto the end of PANE,
-preserving the current viewport scroll position."
+(defun append-next-topics-to-viewer (frame pane &optional (count 2))
+  "Seamlessly append the next COUNT topics from DEX-READING-QUEUE off-screen
+(:record t :draw nil) so no visible page-building flicker occurs, then update
+space requirements and repaint only if newly added content is in the viewport."
   (let ((queue (dex-reading-queue frame))
         (next (dex-reading-next frame)))
     (when (and (not (dex-appending-p frame))
@@ -146,39 +156,93 @@ preserving the current viewport scroll position."
                (< next (length queue)))
       (setf (dex-appending-p frame) t)
       (unwind-protect
-           (let ((st (dex-style frame))
-                 (db (dex-db frame))
-                 (end (min (length queue) (+ next count)))
-                 (bottom-y (nth-value 3 (bounding-rectangle* (stream-output-history pane)))))
-             (setf (stream-cursor-position pane) (values 14 (max 0 bottom-y)))
-             (loop for i from next below end
-                   for rec = (aref queue i)
-                   do (render-single-record-body pane st db rec :is-first nil))
+           (let* ((st (dex-style frame))
+                  (db (dex-db frame))
+                  (cache (dex-ir-cache frame))
+                  (end (min (length queue) (+ next count)))
+                  (old-bottom (nth-value 3 (bounding-rectangle* (stream-output-history pane)))))
+             (with-output-recording-options (pane :record t :draw nil)
+               (setf (stream-cursor-position pane) (values 14 (max 0 old-bottom)))
+               (loop for i from next below end
+                     for rec = (aref queue i)
+                     do (render-single-record-body pane st db rec
+                                                   :is-first nil
+                                                   :ir-cache cache)))
              (setf (dex-reading-next frame) end)
-             (change-space-requirements pane))
+             (change-space-requirements pane)
+             ;; Only repaint if the appended area is currently visible in the viewport
+             (let ((vp (pane-viewport-region pane)))
+               (when (and vp (>= (bounding-rectangle-max-y vp) (- old-bottom 40)))
+                 (repaint-sheet pane vp))))
         (setf (dex-appending-p frame) nil)))))
 
-(defun maybe-extend-continuous-scroll (pane)
-  "Check if PANE is scrolled near the bottom of its content; if so, seamlessly append next topics."
+(defun viewer-near-bottom-p (pane &optional (threshold 450))
+  (let ((vp (pane-viewport-region pane))
+        (hist (stream-output-history pane)))
+    (when (and vp hist)
+      (<= (- (bounding-rectangle-max-y hist) (bounding-rectangle-max-y vp))
+          threshold))))
+
+(defun prefetch-upcoming-topics (frame &optional (ahead 3))
+  "Pre-hydrate .sab bodies and pre-lower IR-DOCs off the UI thread so appends are <5 ms."
+  (let* ((queue (dex-reading-queue frame))
+         (next (dex-reading-next frame))
+         (db (dex-db frame))
+         (cache (dex-ir-cache frame))
+         (end (min (length queue) (+ next ahead))))
+    (when (and db (< next end))
+      (loop for i from next below end
+            for rec = (aref queue i)
+            unless (gethash rec cache)
+            do (ignore-errors
+                 (doc-convert.sab:ensure-sab-record-loaded rec)
+                 (setf (gethash rec cache)
+                       (doc-convert.ir:build-document-from-record db rec :max-depth 0)))))))
+
+(defun start-scroll-watcher (frame)
+  "Spawn a single lightweight per-frame watcher thread that:
+1. Pre-hydrates upcoming book topics in the background (off the UI thread).
+2. Debounces mouse-wheel scrolling (waits 150ms after last scroll event) before
+   queuing a single non-blocking append command so user input is never blocked."
+  (unless (dex-watcher-alive frame)
+    (setf (dex-watcher-alive frame) t)
+    (bt:make-thread
+     (lambda ()
+       (let ((debounce-ticks (round (* 0.15 internal-time-units-per-second))))
+         (loop while (and (dex-watcher-alive frame)
+                          (not (eq (frame-state frame) :disowned)))
+               do (sleep 0.08)
+                  (ignore-errors
+                    (when (and (eq (frame-state frame) :enabled)
+                               (eq (dex-viewer-mode frame) :document))
+                      ;; Background prefetch next 2 topics off the UI thread
+                      (prefetch-upcoming-topics frame 2)
+                      ;; Only trigger append once user scrolling has settled for >=150ms
+                      (when (and (dex-scroll-pending frame)
+                                 (not (dex-appending-p frame))
+                                 (>= (- (get-internal-real-time) (dex-last-scroll-ts frame))
+                                     debounce-ticks))
+                        (setf (dex-scroll-pending frame) nil)
+                        (let ((vp (find-pane-named frame 'viewer-pane)))
+                          (when (and vp
+                                     (< (dex-reading-next frame) (length (dex-reading-queue frame)))
+                                     (viewer-near-bottom-p vp 500))
+                            (execute-frame-command frame '(com-append-next-topic))))))))))
+     :name "dex-scroll-watcher")))
+
+(defun note-viewer-scrolled (pane)
+  "O(1) non-blocking scroll notification — records timestamp and returns immediately
+so mouse wheel and keyboard input are never blocked."
   (let ((frame (pane-frame pane)))
     (when (and (typep frame 'doc-examiner)
                (eq (dex-viewer-mode frame) :document)
-               (not (dex-appending-p frame))
                (< (dex-reading-next frame) (length (dex-reading-queue frame))))
-      (let ((vp (pane-viewport-region pane))
-            (hist (stream-output-history pane)))
-        (when (and vp hist)
-          (let ((vp-bottom (bounding-rectangle-max-y vp))
-                (hist-bottom (bounding-rectangle-max-y hist)))
-            (when (<= (- hist-bottom vp-bottom) 450)
-              (append-next-topics-to-viewer frame pane 3))))))))
-
-(defmethod note-sheet-transformation-changed :after ((pane dex-viewer-pane))
-  (ignore-errors (maybe-extend-continuous-scroll pane)))
+      (setf (dex-last-scroll-ts frame) (get-internal-real-time)
+            (dex-scroll-pending frame) t))))
 
 (defmethod scroll-extent :after ((pane dex-viewer-pane) x y)
   (declare (ignore x y))
-  (ignore-errors (maybe-extend-continuous-scroll pane)))
+  (note-viewer-scrolled pane))
 
 (defun display-viewer-pane (frame pane)
   (let ((st (dex-style frame))
@@ -189,12 +253,15 @@ preserving the current viewport scroll position."
        (render-overview-graph pane st db rec))
       (rec
        (let* ((queue (dex-reading-queue frame))
-              (start (dex-reading-start frame)))
+              (start (dex-reading-start frame))
+              (cache (dex-ir-cache frame)))
          (if (and (plusp (length queue)) (< start (length queue)))
-             (let ((end (min (length queue) (+ start 4))))
+             (let ((end (min (length queue) (+ start 3))))
                (loop for i from start below end
                      for r = (aref queue i)
-                     do (render-single-record-body pane st db r :is-first (= i start)))
+                     do (render-single-record-body pane st db r
+                                                   :is-first (= i start)
+                                                   :ir-cache cache))
                (setf (dex-reading-next frame) end))
              (render-record-in-viewer pane st db rec))))
       (t

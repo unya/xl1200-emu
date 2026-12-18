@@ -151,6 +151,12 @@
         (window-clear vp)
         (redisplay-frame-pane frame vp :force-p t)))))
 
+(define-doc-examiner-command (com-append-next-topic :name nil) ()
+  (let* ((frame *application-frame*)
+         (vp (find-pane-named frame 'viewer-pane)))
+    (when vp
+      (append-next-topics-to-viewer frame vp 2))))
+
 (define-doc-examiner-command (com-continue-reading :name "Continue Reading") ()
   (let* ((frame *application-frame*)
          (vp (find-pane-named frame 'viewer-pane)))
@@ -158,6 +164,7 @@
       (append-next-topics-to-viewer frame vp 3))))
 
 (define-doc-examiner-command (com-quit :name "Quit") ()
+  (setf (dex-watcher-alive *application-frame*) nil)
   (frame-exit *application-frame*))
 
 ;;; --- Presentation-to-Command Translators ---

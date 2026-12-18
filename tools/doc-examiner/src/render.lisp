@@ -336,26 +336,32 @@
               (stream-increment-cursor-position pane 0 6)
               (render-ir-section pane style db c :depth (1+ depth))))))))
 
-(defun render-single-record-body (pane style db rec &key (is-first nil))
-  "Render a single SAB-RECORD (without recursively expanding its child subtopics,
-since continuous book scrolling streams child topics sequentially)."
-  (let ((doc (doc-convert.ir:build-document-from-record db rec :max-depth 0)))
-    (if is-first
-        (stream-increment-cursor-position pane 0 8)
-        (progn
-          (stream-increment-cursor-position pane 0 10)
-          (draw-horizontal-rule pane style :thickness 1)
-          (stream-increment-cursor-position pane 0 6)))
-    (when (and is-first (doc-convert.ir:ir-doc-metadata doc))
-      (setf (stream-cursor-position pane) (values 14 (nth-value 1 (stream-cursor-position pane))))
-      (with-style-ink (pane style :muted)
-        (with-style-text (pane style :meta)
-          (format pane "~{~A~^   |   ~}~%"
-                  (mapcar (lambda (kv) (format nil "~A: ~A" (car kv) (cdr kv)))
-                          (doc-convert.ir:ir-doc-metadata doc)))))
-      (stream-increment-cursor-position pane 0 4))
-    (dolist (sec (doc-convert.ir:ir-doc-sections doc))
-      (render-ir-section pane style db sec :depth 0))))
+(defun render-ir-doc-body (pane style db doc &key (is-first nil))
+  "Render a pre-lowered IR-DOC onto PANE."
+  (if is-first
+      (stream-increment-cursor-position pane 0 8)
+      (progn
+        (stream-increment-cursor-position pane 0 10)
+        (draw-horizontal-rule pane style :thickness 1)
+        (stream-increment-cursor-position pane 0 6)))
+  (when (and is-first (doc-convert.ir:ir-doc-metadata doc))
+    (setf (stream-cursor-position pane) (values 14 (nth-value 1 (stream-cursor-position pane))))
+    (with-style-ink (pane style :muted)
+      (with-style-text (pane style :meta)
+        (format pane "~{~A~^   |   ~}~%"
+                (mapcar (lambda (kv) (format nil "~A: ~A" (car kv) (cdr kv)))
+                        (doc-convert.ir:ir-doc-metadata doc)))))
+    (stream-increment-cursor-position pane 0 4))
+  (dolist (sec (doc-convert.ir:ir-doc-sections doc))
+    (render-ir-section pane style db sec :depth 0)))
+
+(defun render-single-record-body (pane style db rec &key (is-first nil) (ir-cache nil))
+  "Render a single SAB-RECORD (using IR-CACHE if pre-lowered off the UI thread)."
+  (let ((doc (or (and ir-cache (gethash rec ir-cache))
+                 (doc-convert.ir:build-document-from-record db rec :max-depth 0))))
+    (when ir-cache
+      (setf (gethash rec ir-cache) doc))
+    (render-ir-doc-body pane style db doc :is-first is-first)))
 
 (defun render-record-in-viewer (pane style db rec)
   "Lower a single SAB-RECORD and render it in PANE."
