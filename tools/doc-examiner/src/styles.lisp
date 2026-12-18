@@ -69,13 +69,13 @@
   header-bg
   header-fg
   ;; Typographic roles (CLIM text-styles)
-  (title-text-style (make-text-style :serif '(:bold :italic) :very-large))
-  (h1-text-style    (make-text-style :sans-serif :bold :very-large))
-  (h2-text-style    (make-text-style :sans-serif :bold :large))
+  (title-text-style (make-text-style :serif :italic :very-large))
+  (h1-text-style    (make-text-style :sans-serif :bold :large))
+  (h2-text-style    (make-text-style :sans-serif :bold :normal))
   (h3-text-style    (make-text-style :sans-serif :bold :normal))
   (body-text-style  (make-text-style :sans-serif :roman :normal))
-  (code-text-style  (make-text-style :fix :roman :small))
-  (label-text-style (make-text-style :sans-serif '(:bold :italic) :small))
+  (code-text-style  (make-text-style :fix :roman :normal))
+  (label-text-style (make-text-style :serif '(:bold :italic) :normal))
   (meta-text-style  (make-text-style :sans-serif :italic :small)))
 
 (defvar *styles* '()

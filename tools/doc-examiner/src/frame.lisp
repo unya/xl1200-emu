@@ -10,6 +10,14 @@
 (defclass dex-viewer-pane (application-pane)
   ())
 
+(defclass dex-append-event (window-manager-event)
+  ())
+
+(defmethod handle-event ((pane dex-viewer-pane) (event dex-append-event))
+  (let ((frame (pane-frame pane)))
+    (when (typep frame 'doc-examiner)
+      (append-next-topics-to-viewer frame pane 2))))
+
 (define-application-frame doc-examiner ()
   ((db              :initarg :db              :initform nil :accessor dex-db)
    (style           :initarg :style           :initform (find-style *default-style-name*)
@@ -128,15 +136,25 @@
   (let* ((st (dex-style frame))
          (db (dex-db frame))
          (nrecs (if db (length (doc-convert.db:doc-db-records db)) 0))
-         (nfiles (if db (length (doc-convert.db:doc-db-files db)) 0)))
-    (setf (stream-cursor-position pane) (values 14 6))
+         (nfiles (if db (length (doc-convert.db:doc-db-files db)) 0))
+         (w (pane-inner-width pane))
+         (title "Document Examiner")
+         (title-ts (style-text st :title))
+         (title-w (text-size pane title :text-style title-ts))
+         (title-x (max 14 (round (/ (- w title-w) 2))))
+         (status (format nil "[~A]  ~D file~:P, ~D record~:P"
+                         (style-label st) nfiles nrecs))
+         (meta-ts (style-text st :meta))
+         (status-w (text-size pane status :text-style meta-ts)))
+    (setf (stream-cursor-position pane) (values title-x 5))
     (with-style-ink (pane st :header-fg)
-      (with-style-text (pane st :title)
-        (write-string "Document Examiner" pane)))
-    (with-style-ink (pane st :muted)
-      (with-style-text (pane st :meta)
-        (format pane "    [~A]   ~D file~:P, ~D record~:P"
-                (style-label st) nfiles nrecs)))))
+      (with-text-style (pane title-ts)
+        (write-string title pane)))
+    (when (> (- w status-w 12) (+ title-x title-w 12))
+      (setf (stream-cursor-position pane) (values (- w status-w 10) 11))
+      (with-style-ink (pane st :muted)
+        (with-text-style (pane meta-ts)
+          (write-string status pane))))))
 
 ;;; --- Seamless Continuous Book Reading Queue ---
 
@@ -244,7 +262,7 @@ space requirements and repaint only if newly added content is in the viewport."
                           (when (and vp
                                      (< (dex-reading-next frame) (length (dex-reading-queue frame)))
                                      (viewer-near-bottom-p vp 500))
-                            (execute-frame-command frame '(com-append-next-topic))))))))))
+                            (queue-event vp (make-instance 'dex-append-event :sheet vp))))))))))
      :name "dex-scroll-watcher")))
 
 (defun note-viewer-scrolled (pane y)
@@ -337,17 +355,17 @@ during append and only arms pending check on genuine downward user scrolling."
           (nreverse lines)))))
 
 (defun render-toc-candidate-row (pane style entry active-p)
-  "Render a single indented TOC tree node with crisp vector branch guides
-and hanging-indent word wrapping so wrapped lines align with the first line."
+  "Render a single indented TOC tree node with subtle muted branch guides,
+clean breathing room, and hanging-indent word wrapping."
   (let* ((rec (toc-entry-record entry))
          (depth (toc-entry-depth entry))
-         (x0 10)
+         (x0 12)
          (indent 14)
-         (text-x (+ x0 (* depth indent)))
+         (text-x (+ x0 (* depth indent) (if (plusp depth) 4 0)))
          (avail-w (max 60 (- (pane-inner-width pane) text-x 10)))
          (y (nth-value 1 (stream-cursor-position pane)))
          (mid-y (+ y 7))
-         (branch-ink (style-ink style :rule))
+         (branch-ink (style-ink style :muted))
          (title (doc-convert.sab:sab-record-title rec))
          (rtype (doc-convert.sab:sab-sym-name-upcase (doc-convert.sab:sab-record-type rec)))
          (badge (unless (member rtype '("SECTION" "SUBSECTION" "SUBSUBSECTION" "CHAPTER" "SCRIPT")
@@ -355,7 +373,7 @@ and hanging-indent word wrapping so wrapped lines align with the first line."
                   (format nil " [~A]" (string-downcase rtype))))
          (full-text (if badge (concatenate 'string title badge) title)))
     (setf (stream-cursor-position pane) (values text-x y))
-    (with-style-text (pane style (if (zerop depth) :label :body))
+    (with-style-text (pane style (if (zerop depth) :h3 :body))
       (let* ((prefix-w (if active-p (text-size pane "▸ ") 0))
              (wrap-x (+ text-x prefix-w))
              (lines (wrap-plain-string pane full-text (max 50 (- avail-w prefix-w)))))
@@ -370,18 +388,19 @@ and hanging-indent word wrapping so wrapped lines align with the first line."
                        (setf (stream-cursor-position pane)
                              (values wrap-x (nth-value 1 (stream-cursor-position pane)))))
                      (write-string line pane)
-                     (terpri pane))))))
-    ;; Draw tree branch lines spanning the actual (possibly multi-line) row height
+                     (terpri pane)
+                     (stream-increment-cursor-position pane 0 1))))))
+    ;; Subtle muted tree branch lines with breathing room before text
     (let ((end-y (nth-value 1 (stream-cursor-position pane))))
       (when (plusp depth)
         (loop for anc-last in (toc-entry-ancestors-last entry)
               for lvl from 1
               unless anc-last
-              do (let ((tx (+ x0 (* (1- lvl) indent) 5)))
-                   (draw-line* pane tx (- y 2) tx end-y
+              do (let ((tx (+ x0 (* (1- lvl) indent) 4)))
+                   (draw-line* pane tx (- y 1) tx end-y
                                :ink branch-ink :line-thickness 1)))
-        (let ((bx (+ x0 (* (1- depth) indent) 5)))
-          (draw-line* pane bx (- y 2)
+        (let ((bx (+ x0 (* (1- depth) indent) 4)))
+          (draw-line* pane bx (- y 1)
                       bx (if (toc-entry-last-sibling-p entry) mid-y end-y)
                       :ink branch-ink :line-thickness 1)
           (draw-line* pane bx mid-y (+ bx 7) mid-y
@@ -443,10 +462,10 @@ and hanging-indent word wrapping so wrapped lines align with the first line."
                  "Show Books"             com-show-books)
                 ("Show Table of Contents" com-show-toc
                  "Quit"                   com-quit))))
-    (setf (stream-cursor-position pane) (values 8 8))
+    (setf (stream-cursor-position pane) (values 14 10))
     (with-style-ink (pane st :foreground)
-      (with-style-text (pane st :body)
-        (formatting-table (pane :x-spacing 18 :y-spacing 6)
+      (with-text-style (pane (make-text-style :serif :italic :normal))
+        (formatting-table (pane :x-spacing 24 :y-spacing 8)
           (dolist (row rows)
             (formatting-row (pane)
               (formatting-cell (pane)
