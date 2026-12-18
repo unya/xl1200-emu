@@ -19,32 +19,38 @@
   (:panes
    (title-pane     :application
                    :height 38 :max-height 44 :min-height 34
+                   :min-width 120
                    :scroll-bars nil
                    :display-function 'display-title-pane)
    (viewer-pane    :application
+                   :min-width 120
                    :scroll-bars nil
                    :display-function 'display-viewer-pane)
    (candidate-pane :application
+                   :min-width 120
                    :scroll-bars nil
                    :display-function 'display-candidate-pane)
    (bookmark-pane  :application
+                   :min-width 120
                    :scroll-bars nil
                    :display-function 'display-bookmark-pane)
    (command-pane   :interactor
+                   :min-width 120
                    :min-height 84
                    :scroll-bars :vertical)
    (menu-pane      :command-menu
+                   :min-width 120
                    :display-function 'display-dex-command-menu
                    :scroll-bars nil))
   (:layouts
    (default
-    (spacing (:thickness 2)
-      (vertically (:width 1240 :height 840 :spacing 2)
+    (spacing (:thickness 2 :width 1240 :height 840)
+      (vertically (:spacing 2)
         (4/5 (horizontally (:spacing 2)
-               (7/10 (outlining (:thickness 1)
-                       (vertically ()
-                         title-pane
-                         (:fill (scrolling (:scroll-bars :both) viewer-pane)))))
+               (7/10 (vertically (:spacing 0)
+                       (outlining (:thickness 1) title-pane)
+                       (:fill (outlining (:thickness 1)
+                                (scrolling (:scroll-bars :both) viewer-pane)))))
                (3/10 (vertically (:spacing 2)
                        (1/2 (outlining (:thickness 1)
                               (scrolling (:scroll-bars :vertical) candidate-pane)))
@@ -58,6 +64,12 @@
   (declare (ignore frame-manager))
   (apply-style-to-frame frame (dex-style frame) :header-panes '(title-pane)))
 
+(defun pane-inner-width (pane)
+  (let ((w (or (ignore-errors (bounding-rectangle-width (pane-viewport-region pane)))
+               (ignore-errors (bounding-rectangle-width (sheet-region pane)))
+               200)))
+    (max 100 (- w 4))))
+
 (defun draw-pane-header (pane style title &optional subtitle)
   (setf (stream-cursor-position pane) (values 8 4))
   (with-style-ink (pane style :header-fg)
@@ -67,8 +79,9 @@
     (with-style-ink (pane style :muted)
       (with-style-text (pane style :meta)
         (format pane "  ~A" subtitle))))
-  (let ((y (+ (nth-value 1 (stream-cursor-position pane)) 16)))
-    (draw-line* pane 0 y 4000 y :ink (style-ink style :border) :line-thickness 1)
+  (let ((y (+ (nth-value 1 (stream-cursor-position pane)) 16))
+        (w (pane-inner-width pane)))
+    (draw-line* pane 0 y w y :ink (style-ink style :border) :line-thickness 1)
     (setf (stream-cursor-position pane) (values 8 (+ y 6)))))
 
 (defun display-title-pane (frame pane)
@@ -83,8 +96,7 @@
     (with-style-ink (pane st :muted)
       (with-style-text (pane st :meta)
         (format pane "    [~A]   ~D file~:P, ~D record~:P"
-                (style-label st) nfiles nrecs)))
-    (draw-line* pane 0 34 4000 34 :ink (style-ink st :border) :line-thickness 1)))
+                (style-label st) nfiles nrecs)))))
 
 (defun display-viewer-pane (frame pane)
   (let ((st (dex-style frame))
