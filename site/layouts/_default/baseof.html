@@ -13,6 +13,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ $pageTitle }} — {{ site.Title }}</title>
+  {{- with .Params.heroImage }}
+  {{- $ogImg := printf "%s/%s" (strings.TrimRight "/" site.Params.siteUrl) (strings.TrimLeft "/" .) -}}
+  <meta property="og:title" content="{{ $pageTitle }}">
+  {{- with $.Params.summary }}<meta property="og:description" content="{{ . }}">{{ end }}
+  <meta property="og:image" content="{{ $ogImg }}">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="{{ $ogImg }}">
+  {{- end }}
   <link rel="icon" type="image/svg+xml" href="{{ "assets/favicon.svg" | relURL }}">
   <script>(function(){document.documentElement.classList.add('has-js');try{var s=localStorage.getItem('ivory-xl1200-polarity');var t=(s==='wob'||s==='bow')?s:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'wob':'bow');document.documentElement.setAttribute('data-theme',t);}catch(_){}})();</script>
   <link rel="stylesheet" href="{{ "assets/genera.css" | relURL }}">

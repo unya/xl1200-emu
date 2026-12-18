@@ -2,6 +2,9 @@
 title: "Release v0.12.3: FrameThrower AVP & Live Video Capture, ivasm on Genera, B&W Overscan Fix, and Document Examiner Tools"
 date: 2026-12-18T23:45:00+01:00
 summary: "Closes out the 0.12 FrameThrower series with default 56-bit ASQ LLE, all three AVP video boards, live SDL3 camera & TCP Y4M video I/O, native Genera 8.3 ivasm microcode authoring, exact 1024x846 B&W overscan trimming, and two new Symbolics Document Examiner (.sab) companion tools."
+heroImage: "assets/news/v0-12-3-framethrower-hero.jpg"
+heroImageAlt: "Illustration of an extended Symbolics XL1200 with ribbon VME extenders feeding an external 9U card cage full of FrameThrower and AVP boards driving 1080p HD output next to a Symbolics B&W Console, while Conrad Barski's Lisp Alien wonders whether to be terrified or impressed"
+heroCaption: "Emulated XL1200 VME expansion: 4-board Photon Rev 2 FrameThrower + 3 AVP boards driving 1080p HD output alongside the B&W Console (Lisp Alien inspired by Conrad Barski)."
 ---
 
 **`v0.12.3`** wraps up the `0.12` FrameThrower release series and ships two new Common Lisp companion tools for reading and converting Symbolics Document Examiner (`.sab`) documentation libraries outside Genera.

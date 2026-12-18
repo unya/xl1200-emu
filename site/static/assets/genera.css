@@ -688,6 +688,25 @@ a:focus-visible {
   font-size: 0.78rem;
 }
 
+.news-hero-figure {
+  margin: 0 0 1.25rem 0;
+}
+
+.news-archive-hero {
+  display: block;
+  margin: 0.65rem 0 0.55rem 0;
+  border: 1px solid var(--border);
+  background: #0d0f12;
+  padding: 4px;
+}
+
+.news-archive-hero img {
+  display: block;
+  width: 100%;
+  max-height: 360px;
+  object-fit: cover;
+}
+
 .news-back-link {
   margin-left: auto;
 }

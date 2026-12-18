@@ -38,6 +38,14 @@
         <span class="news-readtime">{{ .ReadingTime }} min read</span>
         {{- with $newsIndex }}<a class="news-back-link" href="{{ .RelPermalink }}">&larr; All News</a>{{ end }}
       </div>
+      {{- with .Params.heroImage }}
+      <figure class="hero-figure news-hero-figure">
+        <img src="{{ . | relURL }}" alt="{{ $.Params.heroImageAlt | default $.Title }}" data-zoom="1">
+        {{- with $.Params.heroCaption }}
+        <figcaption>{{ . }}</figcaption>
+        {{- end }}
+      </figure>
+      {{- end }}
       {{ partial "render_prose.html" (dict "page" . "content" .Content) }}
       <nav class="doc-pager" aria-label="News Pagination">
         {{- if $newer }}

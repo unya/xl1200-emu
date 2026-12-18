@@ -33,6 +33,12 @@
             <h2 class="news-archive-title"><a href="{{ .RelPermalink }}">{{ .Title }}</a></h2>
             {{- with .Params.author }}<span class="news-author">by {{ . }}</span>{{ end }}
           </div>
+          {{- $post := . -}}
+          {{- with .Params.heroImage }}
+          <a class="news-archive-hero" href="{{ $post.RelPermalink }}">
+            <img src="{{ . | relURL }}" alt="{{ $post.Params.heroImageAlt | default $post.Title }}" loading="lazy">
+          </a>
+          {{- end }}
           {{- with $summary }}
           <p class="news-summary">{{ . }}</p>
           {{- end }}
