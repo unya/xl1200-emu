@@ -22,6 +22,7 @@
    (appending-p     :initform nil             :accessor dex-appending-p)
    (ir-cache        :initform (make-hash-table :test #'eq) :accessor dex-ir-cache)
    (last-scroll-ts  :initform 0               :accessor dex-last-scroll-ts)
+   (last-scroll-y   :initform 0               :accessor dex-last-scroll-y)
    (scroll-pending  :initform nil             :accessor dex-scroll-pending)
    (watcher-alive   :initform nil             :accessor dex-watcher-alive)
    (candidates      :initarg :candidates      :initform nil :accessor dex-candidates)
@@ -230,19 +231,23 @@ space requirements and repaint only if newly added content is in the viewport."
                             (execute-frame-command frame '(com-append-next-topic))))))))))
      :name "dex-scroll-watcher")))
 
-(defun note-viewer-scrolled (pane)
-  "O(1) non-blocking scroll notification — records timestamp and returns immediately
-so mouse wheel and keyboard input are never blocked."
+(defun note-viewer-scrolled (pane y)
+  "O(1) non-blocking scroll notification — ignores internal scroll-extent calls
+during append and only arms pending check on genuine downward user scrolling."
   (let ((frame (pane-frame pane)))
     (when (and (typep frame 'doc-examiner)
+               (not (dex-appending-p frame))
                (eq (dex-viewer-mode frame) :document)
                (< (dex-reading-next frame) (length (dex-reading-queue frame))))
-      (setf (dex-last-scroll-ts frame) (get-internal-real-time)
-            (dex-scroll-pending frame) t))))
+      (let ((prev-y (dex-last-scroll-y frame)))
+        (setf (dex-last-scroll-y frame) y)
+        (when (and (> y 0) (> y prev-y))
+          (setf (dex-last-scroll-ts frame) (get-internal-real-time)
+                (dex-scroll-pending frame) t))))))
 
 (defmethod scroll-extent :after ((pane dex-viewer-pane) x y)
-  (declare (ignore x y))
-  (note-viewer-scrolled pane))
+  (declare (ignore x))
+  (note-viewer-scrolled pane y))
 
 (defun display-viewer-pane (frame pane)
   (let ((st (dex-style frame))

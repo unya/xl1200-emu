@@ -13,7 +13,9 @@
 (defun open-record (frame rec &key (mode :document))
   (when rec
     (setf (dex-current-record frame) rec
-          (dex-viewer-mode frame) mode)
+          (dex-viewer-mode frame) mode
+          (dex-last-scroll-y frame) 0
+          (dex-scroll-pending frame) nil)
     ;; If REC is already inside the active book's reading queue, continue seamlessly from its index;
     ;; otherwise build a fresh reading queue rooted at REC!
     (let* ((old-q (dex-reading-queue frame))
