@@ -27,8 +27,8 @@
 static const uint8_t k_photon_id_prom[32] = {
     0xAAU, 0x55U, 0x10U,
     0x69U, 0x9BU, 0x02U, 0x00U,
-    0xB0U, 0x04U, 0x00U, 0x00U,
-    0x02U, 0x02U, 0x00U,
+    0xB0U, 0x04U, 0x00U, 0x00U, /* Serial 1200..1203 (>= 400 -> Photon Rev 2) */
+    0x02U, 0x02U, 0x00U,        /* Manufactured Rev 2, Major Rev 2, Minor 'A' */
     0x60U, 0x0EU,
     0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
     0x00U, 0x00U, 0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0xFFU
@@ -387,7 +387,9 @@ void ft_init_board_ramdac(PhotonBoard *pb, bool ccu_primary) {
     }
 
     memset(pb->ramdac_ctrl, 0, sizeof(pb->ramdac_ctrl));
-    pb->ramdac_ctrl[0] = UINT32_C(0x4A4A4A4A); /* 0x200 ID-REG */
+    /* 0x200 ID-REG: Brooktree Bt461/Bt462 170 MHz high-speed grade ($4D per
+     * 1989 Brooktree Databook p. 5-144; 4 parallel 8-bit RAMDAC lanes) */
+    pb->ramdac_ctrl[0] = UINT32_C(0x4D4D4D4D); /* 0x200 ID-REG */
     pb->ramdac_ctrl[1] = UINT32_C(0x50505050); /* 0x201 CR0 */
     pb->ramdac_ctrl[2] = UINT32_C(0x00000000); /* 0x202 CR1 */
     pb->ramdac_ctrl[3] = UINT32_C(0xC8C8C8C8); /* 0x203 CR2 */
@@ -752,7 +754,9 @@ void ft_latch_execution_mode(FrameThrowerCard *card,
         profile    = "forced-lle";
         eff_reason = (reason == 0U) ? 0U : 4U;
     } else {
-        /* FT_MODE_AUTO: recompute FNV-1a hashes only when ucode_hash_dirty is set */
+        /* FT_MODE_AUTO: default to 56-bit ASQ LLE (HLE partially retired to
+         * explicit --framethrower-mode hle). Still compute FNV-1a hashes for
+         * telemetry and profile identification when ucode_hash_dirty is set. */
         bool        all_stock = true;
         const char *matched   = "zero-bank";
 
@@ -781,11 +785,10 @@ void ft_latch_execution_mode(FrameThrowerCard *card,
             }
         }
 
+        new_mode = FT_EXEC_LLE;
         if (all_stock) {
-            new_mode = FT_EXEC_HLE;
-            profile  = matched;
+            profile = matched;
         } else {
-            new_mode   = FT_EXEC_LLE;
             profile    = "custom-ucode";
             eff_reason = 2U;
             if (eff_board == UINT32_C(0xFFFFFFFF)) {
@@ -4098,6 +4101,11 @@ bool vme_framethrower_get_status(const MerlinBoard *board, FrameThrowerStatus *o
     out->main_hash               = card->boards[0].main_hash;
     out->sync_hash               = card->boards[0].sync_hash;
     snprintf(out->matched_profile, sizeof(out->matched_profile), "%s", card->matched_profile);
+    ft_avp_get_telemetry(card->avp,
+                         &out->avp_mask, &out->video_pattern,
+                         &out->avp_field_id, &out->avp_scanline_y,
+                         &out->avp_frame_seq,
+                         &out->avp_host_w, &out->avp_host_h);
     return true;
 }
 

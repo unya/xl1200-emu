@@ -2692,12 +2692,12 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             }
             mu_layout_row(ctx, 3, (int[]){ 200, 180, -1 }, rh_inp);
             {
-                const char *ft_mlbl = (wb->setup_ft_mode == (int)FT_MODE_HLE) ? "FT Mode: HLE"
+                const char *ft_mlbl = (wb->setup_ft_mode == (int)FT_MODE_HLE) ? "FT Mode: HLE (Legacy)"
                                     : (wb->setup_ft_mode == (int)FT_MODE_LLE) ? "FT Mode: LLE"
-                                                                              : "FT Mode: Auto";
+                                                                              : "FT Mode: Auto (LLE)";
                 if (mu_button(ctx, ft_mlbl)) {
-                    wb->setup_ft_mode = (wb->setup_ft_mode == (int)FT_MODE_AUTO) ? (int)FT_MODE_HLE
-                                      : (wb->setup_ft_mode == (int)FT_MODE_HLE)  ? (int)FT_MODE_LLE
+                    wb->setup_ft_mode = (wb->setup_ft_mode == (int)FT_MODE_AUTO) ? (int)FT_MODE_LLE
+                                      : (wb->setup_ft_mode == (int)FT_MODE_LLE)  ? (int)FT_MODE_HLE
                                                                                  : (int)FT_MODE_AUTO;
                 }
             }

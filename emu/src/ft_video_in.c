@@ -24,7 +24,7 @@ struct FtVideoInput {
     long          first_frame_off;
     uint32_t      width;
     uint32_t      height;
-    uint32_t      chroma_444; /* 0 = 4:2:0, 1 = 4:4:4 */
+    uint32_t      chroma_mode; /* 0 = 4:2:0, 1 = 4:2:2, 2 = 4:4:4 */
     uint64_t      frame_period_us;
     uint64_t      accum_us;
     uint32_t      frame_seq;
@@ -150,8 +150,8 @@ static bool y4m_read_next_frame(FtVideoInput *vin) {
             continue;
         }
         size_t y_bytes  = (size_t)vin->width * (size_t)vin->height;
-        size_t uv_w     = vin->chroma_444 ? vin->width : ((vin->width + 1U) / 2U);
-        size_t uv_h     = vin->chroma_444 ? vin->height : ((vin->height + 1U) / 2U);
+        size_t uv_w     = (vin->chroma_mode == 2U) ? vin->width : ((vin->width + 1U) / 2U);
+        size_t uv_h     = (vin->chroma_mode >= 1U) ? vin->height : ((vin->height + 1U) / 2U);
         size_t uv_bytes = uv_w * uv_h;
         size_t need     = y_bytes + 2U * uv_bytes;
         if (fread(vin->raw_buf, 1U, need, vin->fp) != need) {
@@ -164,9 +164,9 @@ static bool y4m_read_next_frame(FtVideoInput *vin) {
         const uint8_t *up = yp + y_bytes;
         const uint8_t *vp = up + uv_bytes;
         for (uint32_t y = 0U; y < vin->height; y++) {
-            uint32_t cy = vin->chroma_444 ? y : (y >> 1);
+            uint32_t cy = (vin->chroma_mode >= 1U) ? y : (y >> 1);
             for (uint32_t x = 0U; x < vin->width; x++) {
-                uint32_t cx = vin->chroma_444 ? x : (x >> 1);
+                uint32_t cx = (vin->chroma_mode == 2U) ? x : (x >> 1);
                 int Y = (int)yp[(size_t)y * vin->width + x] - 16;
                 int U = (int)up[(size_t)cy * uv_w + cx] - 128;
                 int V = (int)vp[(size_t)cy * uv_w + cx] - 128;
@@ -209,7 +209,7 @@ FtVideoInput *ft_video_in_open(const char *path, char *err_buf, size_t err_cap) 
             if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "truncated Y4M header");
             return NULL;
         }
-        uint32_t w = 0U, h = 0U, fps_num = 30U, fps_den = 1U, c444 = 0U;
+        uint32_t w = 0U, h = 0U, fps_num = 30U, fps_den = 1U, cmode = 0U;
         char *tok = strtok(hdr, " \t\r\n");
         while ((tok = strtok(NULL, " \t\r\n")) != NULL) {
             if (tok[0] == 'W') {
@@ -223,7 +223,9 @@ FtVideoInput *ft_video_in_open(const char *path, char *err_buf, size_t err_cap) 
                     fps_den = (uint32_t)d;
                 }
             } else if (tok[0] == 'C' && strncmp(tok + 1, "444", 3) == 0) {
-                c444 = 1U;
+                cmode = 2U;
+            } else if (tok[0] == 'C' && strncmp(tok + 1, "422", 3) == 0) {
+                cmode = 1U;
             }
         }
         if (w == 0U || h == 0U || w > 4096U || h > 4096U) {
@@ -241,7 +243,7 @@ FtVideoInput *ft_video_in_open(const char *path, char *err_buf, size_t err_cap) 
         vin->first_frame_off = ftell(fp);
         vin->width           = w;
         vin->height          = h;
-        vin->chroma_444      = c444;
+        vin->chroma_mode     = cmode;
         vin->frame_period_us = ((uint64_t)fps_den * UINT64_C(1000000)) / (uint64_t)fps_num;
         if (vin->frame_period_us < 1000U) vin->frame_period_us = 33333U;
         vin->raw_cap = (size_t)w * (size_t)h * 3U;

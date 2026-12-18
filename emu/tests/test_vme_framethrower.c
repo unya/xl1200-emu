@@ -289,13 +289,13 @@ static void test_milestone_4a_ccu_probe_ramdac_vblank_irq(void) {
                          VME_SHUFFLE_NONE) == ft_pack_dac_rgb(0xF0U, 0xF4U, 0xF8U, 0xFFU));
     assert(direct_read32(rig.mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_3),
                          VME_SHUFFLE_NONE) == ft_pack_dac_rgb(0x10U, 0x20U, 0x30U, 0xFFU));
-    /* Verify RAMDAC ID-REG (0x200) is read-only */
+    /* Verify RAMDAC ID-REG (0x200) is read-only (Brooktree Bt461/Bt462 170 MHz = $4D) */
     ft_ramdac_set_addr(rig.mem, base, 0x200U);
     direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_2),
                    VME_SHUFFLE_NONE, UINT32_C(0x11223344));
     ft_ramdac_set_addr(rig.mem, base, 0x200U);
     assert(direct_read32(rig.mem, ft_local_addr(base, 0U, FT_DEV_RAMDAC_CTRL_2),
-                         VME_SHUFFLE_NONE) == UINT32_C(0x4A4A4A4A));
+                         VME_SHUFFLE_NONE) == UINT32_C(0x4D4D4D4D));
 
     /* Write 1-bit pixel pattern on rows 0, 1, 2 (authentic CCU stride 8192 px = 256 words/row) */
     direct_write32(rig.mem, ft_mode_addr(base, 0U, 0U), VME_SHUFFLE_NONE, UINT32_C(0x00000005));
@@ -529,6 +529,7 @@ static void test_milestone_4b_vram_dp_fill_asq_bit_scanout(void) {
     vme_framethrower_config_init(&cfg);
     cfg.width  = 64U;
     cfg.height = 32U;
+    cfg.mode   = FT_MODE_HLE;
     uint32_t slot = 0U;
     assert(vme_framethrower_attach_config(rig.board, VME_FRAMETHROWER_BASE_DEFAULT,
                                           &cfg, &slot) == IVORY_OK);
@@ -756,7 +757,7 @@ static void test_milestone_4c_command_queue_hle(void) {
     cfg.boards = VME_FRAMETHROWER_BOARDS_4;
     cfg.width  = 128U;
     cfg.height = 128U;
-    cfg.mode   = FT_MODE_AUTO;
+    cfg.mode   = FT_MODE_HLE;
     uint32_t slot = 0U;
     assert(vme_framethrower_attach_config(rig.board, VME_FRAMETHROWER_DEFAULT_BASE,
                                           &cfg, &slot) == IVORY_OK);
@@ -1327,7 +1328,12 @@ static void test_irq_mask_comp_modes_and_hardening(void) {
 
     const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE;
     uint32_t slot = 0U;
-    assert(vme_framethrower_attach(rig.board, base, 64U, 32U, false, &slot) == IVORY_OK);
+    FrameThrowerConfig cfg;
+    vme_framethrower_config_init(&cfg);
+    cfg.width  = 64U;
+    cfg.height = 32U;
+    cfg.mode   = FT_MODE_HLE;
+    assert(vme_framethrower_attach_config(rig.board, base, &cfg, &slot) == IVORY_OK);
 
     /* 1. ft_notify_irq_change() must respect Merlin irq_ctrl.raw & preserve SW VME IRQ */
     io_write32(rig.board, MERLIN_VME_VIC_BASE_PMA + 4U, 0x04U); /* Unmask VIC068 IPL 4 */
@@ -1906,14 +1912,14 @@ static void test_mode_latch_truth_table_and_option1b_fault(void) {
         cfg.mode   = policies[pi];
         assert(vme_framethrower_attach_config(rig.board, base, &cfg, NULL) == IVORY_OK);
 
-        /* Case A: all-zero microcode banks */
+        /* Case A: all-zero microcode banks (AUTO now defaults to LLE; HLE requires explicit FT_MODE_HLE) */
         pulse_asq_reset_and_run(rig.mem, base, 4U);
         FrameThrowerStatus st;
         assert(vme_framethrower_get_status(rig.board, &st));
         assert(st.mode_policy == policies[pi]);
         assert(st.main_hash == k_zero_main);
         assert(st.sync_hash == k_zero_sync);
-        FrameThrowerExecMode exp_zero = (policies[pi] == FT_MODE_LLE) ? FT_EXEC_LLE : FT_EXEC_HLE;
+        FrameThrowerExecMode exp_zero = (policies[pi] == FT_MODE_HLE) ? FT_EXEC_HLE : FT_EXEC_LLE;
         assert(st.latched_mode == exp_zero);
         assert(st.lle_active == (exp_zero == FT_EXEC_LLE));
         /* Option A nosync_vram must be false when LLE is active & running, true in HLE */
@@ -1939,10 +1945,11 @@ static void test_mode_latch_truth_table_and_option1b_fault(void) {
         assert(st.lle_active == (exp_custom == FT_EXEC_LLE));
         if (policies[pi] == FT_MODE_AUTO) {
             assert(st.switch_count == sw_before + 1U);
+            assert(strcmp(st.matched_profile, "custom-ucode") == 0);
             FrameThrowerSwitchEvent evs[FT_SWITCH_LOG_CAP];
             uint32_t n_ev = vme_framethrower_get_switch_log(rig.board, evs, FT_SWITCH_LOG_CAP);
             assert(n_ev >= 1U);
-            assert(evs[n_ev - 1U].prev_mode == FT_EXEC_HLE &&
+            assert(evs[n_ev - 1U].prev_mode == FT_EXEC_LLE &&
                    evs[n_ev - 1U].new_mode == FT_EXEC_LLE);
         }
 
@@ -1957,7 +1964,7 @@ static void test_mode_latch_truth_table_and_option1b_fault(void) {
         assert(vme_framethrower_get_status(rig.board, &st));
         assert(st.latched_mode == exp_custom);
 
-        /* Case D: restore all-zero -> AUTO switches cleanly back LLE -> HLE */
+        /* Case D: restore all-zero -> AUTO profile transitions back to zero-bank (still LLE) */
         direct_write32(rig.mem, ft_local_addr(base, 2U, FT_DEV_UCODE_BANK0_BASE + 0x7C00U),
                        VME_SHUFFLE_NONE, 0U);
         uint32_t sw_pre_back = st.switch_count;
@@ -1966,6 +1973,7 @@ static void test_mode_latch_truth_table_and_option1b_fault(void) {
         assert(st.latched_mode == exp_zero);
         if (policies[pi] == FT_MODE_AUTO) {
             assert(st.switch_count == sw_pre_back + 1U);
+            assert(strcmp(st.matched_profile, "zero-bank") == 0);
         }
 
         rig_destroy(&rig);
@@ -2673,11 +2681,53 @@ static void test_avp_boards_probe_regs_and_dvc_framegrab(void) {
     uint32_t px0 = direct_read32(rig.mem, ft_mode_addr(base, 2U, 0U), VME_SHUFFLE_NONE);
     assert(px0 == ft_pack_dac_rgb(0x99U, 0x22U, 0x33U, 0xFFU));
 
-    /* Verify EXT2 was asserted on Photon board 0 */
+    /* Verify EXT2 was asserted on Photon board 0 and AVP telemetry is populated */
     FrameThrowerBoardStatus bstat;
     assert(vme_framethrower_get_board_status(rig.board, 0U, &bstat));
     assert((direct_read32(rig.mem, ft_local_addr(base, 0U, FT_DEV_FRAMEGRABBER_CTRL),
                           VME_SHUFFLE_NONE) & FT_FG_CTRL_ENABLE) != 0U);
+    FrameThrowerStatus ft_st;
+    assert(vme_framethrower_get_status(rig.board, &ft_st));
+    assert(ft_st.avp_mask == FT_AVP_MASK_ALL);
+    assert(ft_st.avp_host_w == 64U && ft_st.avp_host_h == 16U);
+    assert(ft_st.avp_scanline_y > 0U || ft_st.avp_frame_seq > 0U);
+
+    /* 6. Test 601-AVP RGB-LUT pipeline when NTSC/PAL DVC_OUT is disabled */
+    direct_write32(rig.mem, ft_local_addr(base, 4U, 0x40320U), VME_SHUFFLE_NONE, 0U);
+    direct_write32(rig.mem, ft_local_addr(base, 5U, 0x00040U), VME_SHUFFLE_NONE, UINT32_C(0x20000001)); /* page=1, hi_page=2 */
+    direct_write32(rig.mem, ft_local_addr(base, 5U, 0xC0000U + 0x140U), VME_SHUFFLE_NONE, UINT32_C(0xEE775533));
+    direct_write32(rig.mem, ft_local_addr(base, 5U, 0x40320U), VME_SHUFFLE_NONE, (1U << 10) | (1U << 7) | 1U);
+    vme_bus_tick(rig.board->vme, 64U);
+    uint32_t px0_601 = direct_read32(rig.mem, ft_mode_addr(base, 2U, 0U), VME_SHUFFLE_NONE);
+    assert(px0_601 == ft_pack_dac_rgb(0x33U, 0x55U, 0x77U, 0xEEU));
+
+    /* 7. VFT0 v3 AVP0 TLV snapshot round-trip verification */
+    size_t snap_sz = vme_framethrower_serialize(rig.board, NULL, 0U);
+    assert(snap_sz > 0U);
+    uint8_t *snap_buf = (uint8_t *)malloc(snap_sz);
+    assert(snap_buf != NULL);
+    assert(vme_framethrower_serialize(rig.board, snap_buf, snap_sz) == snap_sz);
+
+    TestRig rig_rest;
+    rig_init(&rig_rest);
+    assert(vme_framethrower_deserialize(rig_rest.board, snap_buf, snap_sz) == IVORY_OK);
+    free(snap_buf);
+
+    /* Verify all 3 AVP boards, LUTs, sync RAM, and telemetry survived round-trip */
+    assert(read_avp_pn(&rig_rest, base, 4U) == FT_PN_NTSC_PAL_AVP);
+    assert(read_avp_pn(&rig_rest, base, 5U) == FT_PN_601_AVP);
+    assert(read_avp_pn(&rig_rest, base, 6U) == FT_PN_UNIVERSAL_AVP);
+    assert(direct_read32(rig_rest.mem, ft_local_addr(base, 4U, 0x02FFEU), VME_SHUFFLE_NONE) == UINT32_C(0xCAFEBABE));
+    assert(direct_read32(rig_rest.mem, ft_local_addr(base, 5U, 0x80010U), VME_SHUFFLE_NONE) == UINT32_C(0x33345678));
+    direct_write32(rig_rest.mem, ft_local_addr(base, 5U, 0x000C0U), VME_SHUFFLE_NONE, 0U);
+    assert(direct_read32(rig_rest.mem, ft_local_addr(base, 5U, 0x80010U), VME_SHUFFLE_NONE) == UINT32_C(0x12345678));
+    assert(direct_read32(rig_rest.mem, ft_local_addr(base, 5U, 0xC0000U + 0x140U), VME_SHUFFLE_NONE) == UINT32_C(0xEE775533));
+    assert(direct_read32(rig_rest.mem, ft_local_addr(base, 6U, 0x40405U), VME_SHUFFLE_NONE) == UINT32_C(0xAABBCCDD));
+    FrameThrowerStatus ft_rest_st;
+    assert(vme_framethrower_get_status(rig_rest.board, &ft_rest_st));
+    assert(ft_rest_st.avp_mask == FT_AVP_MASK_ALL);
+    assert(ft_rest_st.avp_scanline_y == ft_st.avp_scanline_y + 1U || ft_rest_st.avp_frame_seq >= ft_st.avp_frame_seq);
+    rig_destroy(&rig_rest);
 
     rig_destroy(&rig);
     printf("  [PASS] test_avp_boards_probe_regs_and_dvc_framegrab\n");

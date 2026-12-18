@@ -357,7 +357,7 @@ Each Photon board houses **4 parallel 8-bit RAMDACs** — `Bt461` in the archite
 
 | Indirect Addr | Offset | Register Name | Standard Init (`INITIALIZE-RAMDAC`) | CCU Console Init (`console.lisp`) |
 | :---: | :---: | :--- | :---: | :---: |
-| `0x200` | `0` | `ID-REG` | RO (`Bt462KG135` ID register; `TBD` exact readback byte, unused during normal init) | — |
+| `0x200` | `0` | `ID-REG` | RO (**`0x4D`** per 1989 Brooktree Databook p. 5-144 for `Bt461` 170 MHz speed grade; unused during normal init) | — |
 | `0x201` | `1` | `CR0` (Command Reg 0) | **`0x50`** | — |
 | `0x202` | `2` | `CR1` (Command Reg 1) | **`0x00`** | — |
 | `0x203` | `3` | `CR2` (Command Reg 2) | **`0xC8`** | — |
@@ -932,7 +932,7 @@ All three FrameThrower milestones defined in [`docs/color-graphics-plan.md`](../
 | :--- | :--- | :--- |
 | **Primary-Source Documentation** | **100% documented**: all 289 opcode numbers (`command-queue.ibin`) and exact argument layouts (`interface-routines.ibin`) recovered via `tools/ivasm/ unbin`. | **100% specified & decoded (`Weitek XL-8136` + `XL-8137` + `PHOTON ASQ` + 8× `L1A3686` DPs)**: all `MICROCODE-BANK-1<23:0>` fields, `uMEM/DP`, `uPIXEL-PATH`, dual `CA<31>` read FIFOs, per-scanline Sync `EXT1`, and `153,198 / 153,198` words of `microload-74.ibin` are completely resolved (§4, §7.4, §8.4). |
 | **Coverage** | **41 `*MAIN-QUEUE*` opcodes implemented**: `1..8` (exec/sync/P3 `INTERBOARD-TEST*` `4..6`), `9..20` (`DRAW-LINE*`, `DRAW-RECTANGLE`, `DRAW-TRIANGLE`, `BITBLT`, 11-word P3 `INTERBOARD-MOVE` `14`, `BITBLT-CHAR*`, `BITBLT-STIPPLE*`, `DRAW-STRING*`), `251..254` (`DRAW-CIRCLE*`), `255..267` (`ADD-*`), and `275..278` (`ADD-CIRCLE*`). | Executes all **289 stock `*MAIN-QUEUE*` opcodes**, all **248 `PHOTON-DIAGNOSTICS:*` self-tests**, all **62 sync programs**, `*VERTICAL-QUEUE*`, and modified/custom homebrew microcode (Phase 2 adds optional **TI `TMS34082`** FPU). |
-| **Role in Emulator** | **Default fast path** under `--framethrower-mode auto` when unmodified stock microcode is loaded (native C speed for Genera 2D desktop). | Automatic switchover on modified/custom microcode under `--framethrower-mode auto`, or explicit `--framethrower-mode lle` for full S-Graphics, diagnostics, and hardware-transferable microcode development. |
+| **Role in Emulator** | **Legacy explicit rollback** (`--framethrower-mode hle`) and HLE↔LLE differential lockstep reference. | **Default execution mode** under `--framethrower-mode auto` (and explicit `--framethrower-mode lle`) for full S-Graphics, diagnostics, and hardware-transferable microcode development. |
 
 **Shipped Architecture & Next Phase**: `emu/src/vme_framethrower.c` ships **Command-Queue HLE** across Milestones 4a–4c (1-board CCU primary console at `0x00000000` with `--color-primary`, 4-board `:FOUR-BOARD` dual-head color system at `0x20000000`, and 41 accelerated `*MAIN-QUEUE*` opcodes). The follow-on **Milestone 4d** design — **[Full-Fidelity Symbolics FrameThrower (Photon Rev 2) Emulation](../designs/framethrower-lle-design.md)** — adds strict 4-board 56-bit ASQ LLE, ABI v6 (`VmeDeviceOps.peek`/`.on_rebind`), extended `IvoryCheckpoint` COW rewind, and Phase 2 opt-in **TI `TMS34082`** FPU emulation while preserving the 41-opcode HLE as the default stock-microcode fast path.
 

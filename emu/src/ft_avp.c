@@ -68,6 +68,7 @@ typedef struct FtAvp601State {
     uint32_t video_control;
     uint32_t pseudo_returned_k;
     bool     new_frame_latched;
+    bool     lut_rgb_dirty;
     uint32_t rgb_to_601_const[FT_AVP_601_CONST_WORDS];
     uint32_t s601_to_rgb_const[FT_AVP_601_CONST_WORDS];
     uint8_t  lut_601_hi[FT_AVP_601_HI_PAGES][FT_AVP_LUT_ENTRIES]; /* <31:24> paged by LUT-PAGE-POINTER<18:16> */
@@ -461,6 +462,7 @@ static bool ft_avp_601_write(FtAvpUnit *avp, uint32_t dev_w, uint32_t val) {
         uint32_t page = (s->rgb_static_page >> 28) & 7U;
         s->lut_rgb[idx] = val & UINT32_C(0x00FFFFFF);
         s->lut_rgb_hi[page][idx & 0xFFU] = (uint8_t)((val >> 24) & 0xFFU);
+        s->lut_rgb_dirty = true;
         return true;
     }
     if (dev_w >= 0x00100U && dev_w < (0x00100U + FT_AVP_601_CONST_WORDS)) {
@@ -695,7 +697,7 @@ static inline uint32_t ft_avp_sample_pixel(const FtAvpUnit *avp,
         a = 0xFFU;
     }
 
-    /* Apply active AVP LUT (prefer NTSC/PAL if DVC enabled, else Universal) */
+    /* Apply active AVP LUT (prefer NTSC/PAL if DVC enabled, else 601-AVP, else Universal) */
     if (avp->ntsc != NULL && (avp->ntsc->avp_control & FT_AVP_CTRL_DVC_OUT_ENA) != 0U) {
         if ((avp->ntsc->avp_control & FT_AVP_CTRL_RGB_LUM) != 0U) {
             a = (uint8_t)((77U * r + 150U * g + 29U * b) >> 8);
@@ -704,6 +706,16 @@ static inline uint32_t ft_avp_sample_pixel(const FtAvpUnit *avp,
         g = avp->ntsc->lut[1][g];
         b = avp->ntsc->lut[2][b];
         a = avp->ntsc->lut[3][a];
+    } else if (avp->avp601 != NULL &&
+               (avp->avp601->avp_control & FT_AVP_CTRL_DVC_OUT_ENA) != 0U &&
+               avp->avp601->lut_rgb_dirty &&
+               avp->avp601->lut_rgb != NULL) {
+        uint32_t page    = (avp->avp601->rgb_static_page & 0x7FU) << 8;
+        uint32_t hi_page = (avp->avp601->rgb_static_page >> 28) & 7U;
+        r = (uint8_t)((avp->avp601->lut_rgb[page | (uint32_t)r] >> 0) & 0xFFU);
+        g = (uint8_t)((avp->avp601->lut_rgb[page | (uint32_t)g] >> 8) & 0xFFU);
+        b = (uint8_t)((avp->avp601->lut_rgb[page | (uint32_t)b] >> 16) & 0xFFU);
+        a = avp->avp601->lut_rgb_hi[hi_page][a];
     } else if (avp->univ != NULL && (avp->univ->avp_control & FT_AVP_CTRL_RUN_SYNC) != 0U) {
         if ((avp->univ->vp_control & (UINT32_C(1) << 11)) != 0U) {
             a = (uint8_t)((77U * r + 150U * g + 29U * b) >> 8);
@@ -827,4 +839,281 @@ void ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_lines) {
         avp->field_id  ^= 1U;
         avp->frame_seq++;
     }
+}
+
+/* ========================================================================== *
+ * 6. VFT0 AVP0 TLV Serialization & Telemetry                                 *
+ * ========================================================================== */
+
+#define FT_AVP_TLV_VERSION       UINT32_C(1)
+#define FT_AVP_TLV_HDR_BYTES     24U
+
+static inline void avp_emit_u32(uint8_t **p, uint32_t v) {
+    (*p)[0] = (uint8_t)(v & 0xFFU);
+    (*p)[1] = (uint8_t)((v >> 8) & 0xFFU);
+    (*p)[2] = (uint8_t)((v >> 16) & 0xFFU);
+    (*p)[3] = (uint8_t)((v >> 24) & 0xFFU);
+    *p += 4U;
+}
+
+static inline uint32_t avp_take_u32(const uint8_t **p) {
+    uint32_t v = (uint32_t)(*p)[0] |
+                 ((uint32_t)(*p)[1] << 8) |
+                 ((uint32_t)(*p)[2] << 16) |
+                 ((uint32_t)(*p)[3] << 24);
+    *p += 4U;
+    return v;
+}
+
+static size_t ft_avp_tlv_expected_size(uint8_t mask) {
+    size_t sz = FT_AVP_TLV_HDR_BYTES;
+    if ((mask & FT_AVP_MASK_NTSC) != 0U) {
+        sz += 6U * 4U + (4U * FT_AVP_LUT_ENTRIES) + (FT_AVP_NTSC_SEQ_WORDS * 4U);
+    }
+    if ((mask & FT_AVP_MASK_601) != 0U) {
+        sz += 10U * 4U +
+              (2U * FT_AVP_601_CONST_WORDS * 4U) +
+              (2U * FT_AVP_601_HI_PAGES * FT_AVP_LUT_ENTRIES) +
+              (FT_AVP_601_LUT_WORDS * 4U) +
+              (FT_AVP_RGB_LUT_WORDS * 4U);
+    }
+    if ((mask & FT_AVP_MASK_UNIVERSAL) != 0U) {
+        sz += 5U * 4U + (FT_AVP_LUT_ENTRIES * 4U) + (FT_AVP_UNIV_SEQ_WORDS * 4U);
+    }
+    return sz;
+}
+
+size_t ft_avp_save_tlv(const FtAvpUnit *avp, uint8_t *dst, size_t dst_cap) {
+    if (avp == NULL || avp->avp_mask == FT_AVP_MASK_NONE) {
+        return 0U;
+    }
+    uint8_t mask = 0U;
+    if (avp->ntsc != NULL)   mask |= FT_AVP_MASK_NTSC;
+    if (avp->avp601 != NULL) mask |= FT_AVP_MASK_601;
+    if (avp->univ != NULL)   mask |= FT_AVP_MASK_UNIVERSAL;
+    if (mask == 0U) {
+        return 0U;
+    }
+    size_t need = ft_avp_tlv_expected_size(mask);
+    if (dst == NULL) {
+        return need;
+    }
+    if (dst_cap < need) {
+        return 0U;
+    }
+
+    uint8_t *p = dst;
+    avp_emit_u32(&p, FT_AVP_TLV_VERSION);
+    avp_emit_u32(&p, (uint32_t)mask | ((uint32_t)avp->video_pattern << 8));
+    avp_emit_u32(&p, avp->field_id);
+    avp_emit_u32(&p, avp->scanline_y);
+    avp_emit_u32(&p, avp->frame_seq);
+    avp_emit_u32(&p, avp->sof_hold_lines);
+
+    if ((mask & FT_AVP_MASK_NTSC) != 0U) {
+        const FtAvpNtscState *s = avp->ntsc;
+        avp_emit_u32(&p, s->main_control);
+        avp_emit_u32(&p, s->avp_control);
+        avp_emit_u32(&p, s->video_backtiming);
+        avp_emit_u32(&p, s->vp_address);
+        avp_emit_u32(&p, s->vp_command);
+        avp_emit_u32(&p, s->new_frame_latched ? 1U : 0U);
+        memcpy(p, s->lut, 4U * FT_AVP_LUT_ENTRIES);
+        p += 4U * FT_AVP_LUT_ENTRIES;
+        for (uint32_t i = 0U; i < FT_AVP_NTSC_SEQ_WORDS; i++) {
+            avp_emit_u32(&p, s->seq_ram[i]);
+        }
+    }
+    if ((mask & FT_AVP_MASK_601) != 0U) {
+        const FtAvp601State *s = avp->avp601;
+        avp_emit_u32(&p, s->main_control);
+        avp_emit_u32(&p, s->avp_control);
+        avp_emit_u32(&p, s->rgb_static_page);
+        avp_emit_u32(&p, s->s601_static_page);
+        avp_emit_u32(&p, s->lut_page_pointer);
+        avp_emit_u32(&p, s->static_k);
+        avp_emit_u32(&p, s->video_control);
+        avp_emit_u32(&p, s->pseudo_returned_k);
+        avp_emit_u32(&p, s->new_frame_latched ? 1U : 0U);
+        avp_emit_u32(&p, s->lut_rgb_dirty ? 1U : 0U);
+        for (uint32_t i = 0U; i < FT_AVP_601_CONST_WORDS; i++) {
+            avp_emit_u32(&p, s->rgb_to_601_const[i]);
+        }
+        for (uint32_t i = 0U; i < FT_AVP_601_CONST_WORDS; i++) {
+            avp_emit_u32(&p, s->s601_to_rgb_const[i]);
+        }
+        memcpy(p, s->lut_601_hi, FT_AVP_601_HI_PAGES * FT_AVP_LUT_ENTRIES);
+        p += FT_AVP_601_HI_PAGES * FT_AVP_LUT_ENTRIES;
+        memcpy(p, s->lut_rgb_hi, FT_AVP_601_HI_PAGES * FT_AVP_LUT_ENTRIES);
+        p += FT_AVP_601_HI_PAGES * FT_AVP_LUT_ENTRIES;
+        for (uint32_t i = 0U; i < FT_AVP_601_LUT_WORDS; i++) {
+            avp_emit_u32(&p, s->lut_601[i]);
+        }
+        for (uint32_t i = 0U; i < FT_AVP_RGB_LUT_WORDS; i++) {
+            avp_emit_u32(&p, s->lut_rgb[i]);
+        }
+    }
+    if ((mask & FT_AVP_MASK_UNIVERSAL) != 0U) {
+        const FtAvpUnivState *s = avp->univ;
+        avp_emit_u32(&p, s->main_control);
+        avp_emit_u32(&p, s->avp_control);
+        avp_emit_u32(&p, s->video_backtiming);
+        avp_emit_u32(&p, s->vp_control);
+        avp_emit_u32(&p, s->new_frame_latched ? 1U : 0U);
+        for (uint32_t i = 0U; i < FT_AVP_LUT_ENTRIES; i++) {
+            avp_emit_u32(&p, s->lut[i]);
+        }
+        for (uint32_t i = 0U; i < FT_AVP_UNIV_SEQ_WORDS; i++) {
+            avp_emit_u32(&p, s->seq_ram[i]);
+        }
+    }
+    return (size_t)(p - dst);
+}
+
+bool ft_avp_validate_tlv(const uint8_t *src, size_t len) {
+    if (src == NULL || len < FT_AVP_TLV_HDR_BYTES) {
+        return false;
+    }
+    const uint8_t *p = src;
+    uint32_t ver      = avp_take_u32(&p);
+    uint32_t mask_pat = avp_take_u32(&p);
+    if (ver != FT_AVP_TLV_VERSION) {
+        return false;
+    }
+    uint8_t mask = (uint8_t)(mask_pat & 0xFFU);
+    if (mask == 0U || (mask & (uint8_t)~FT_AVP_MASK_ALL) != 0U) {
+        return false;
+    }
+    return len == ft_avp_tlv_expected_size(mask);
+}
+
+IvoryStatus ft_avp_load_tlv(FrameThrowerCard *card, const uint8_t *src, size_t len) {
+    if (card == NULL || !ft_avp_validate_tlv(src, len)) {
+        return IVORY_ERR_BAD_FORMAT;
+    }
+    const uint8_t *p = src;
+    (void)avp_take_u32(&p); /* version */
+    uint32_t mask_pat       = avp_take_u32(&p);
+    uint8_t  mask           = (uint8_t)(mask_pat & FT_AVP_MASK_ALL);
+    uint8_t  pattern        = (uint8_t)((mask_pat >> 8) & 0xFFU);
+    uint32_t field_id       = avp_take_u32(&p);
+    uint32_t scanline_y     = avp_take_u32(&p);
+    uint32_t frame_seq      = avp_take_u32(&p);
+    uint32_t sof_hold_lines = avp_take_u32(&p);
+
+    /* Preserve any host-supplied RGBA buffer across snapshot restore */
+    uint32_t *saved_rgba = NULL;
+    uint32_t  saved_w = 0U, saved_h = 0U, saved_cap = 0U, saved_seq = 0U;
+    if (card->avp != NULL) {
+        saved_rgba = card->avp->host_rgba;
+        saved_w    = card->avp->host_w;
+        saved_h    = card->avp->host_h;
+        saved_cap  = card->avp->host_cap_px;
+        saved_seq  = card->avp->host_frame_seq;
+        card->avp->host_rgba = NULL;
+        ft_avp_destroy(card->avp);
+        card->avp = NULL;
+    }
+
+    FtAvpUnit *avp = ft_avp_create(mask, pattern);
+    if (avp == NULL) {
+        free(saved_rgba);
+        return IVORY_ERR_OOM;
+    }
+    avp->host_rgba      = saved_rgba;
+    avp->host_w         = saved_w;
+    avp->host_h         = saved_h;
+    avp->host_cap_px    = saved_cap;
+    avp->host_frame_seq = saved_seq;
+    avp->field_id       = field_id & 1U;
+    avp->scanline_y     = scanline_y;
+    avp->frame_seq      = frame_seq;
+    avp->sof_hold_lines = sof_hold_lines;
+
+    if ((mask & FT_AVP_MASK_NTSC) != 0U) {
+        FtAvpNtscState *s = avp->ntsc;
+        s->main_control      = avp_take_u32(&p);
+        s->avp_control       = avp_take_u32(&p);
+        s->video_backtiming  = avp_take_u32(&p);
+        s->vp_address        = avp_take_u32(&p);
+        s->vp_command        = avp_take_u32(&p);
+        s->new_frame_latched = (avp_take_u32(&p) != 0U);
+        memcpy(s->lut, p, 4U * FT_AVP_LUT_ENTRIES);
+        p += 4U * FT_AVP_LUT_ENTRIES;
+        for (uint32_t i = 0U; i < FT_AVP_NTSC_SEQ_WORDS; i++) {
+            s->seq_ram[i] = avp_take_u32(&p);
+        }
+    }
+    if ((mask & FT_AVP_MASK_601) != 0U) {
+        FtAvp601State *s = avp->avp601;
+        s->main_control      = avp_take_u32(&p);
+        s->avp_control       = avp_take_u32(&p);
+        s->rgb_static_page   = avp_take_u32(&p);
+        s->s601_static_page  = avp_take_u32(&p);
+        s->lut_page_pointer  = avp_take_u32(&p);
+        s->static_k          = avp_take_u32(&p);
+        s->video_control     = avp_take_u32(&p);
+        s->pseudo_returned_k = avp_take_u32(&p);
+        s->new_frame_latched = (avp_take_u32(&p) != 0U);
+        s->lut_rgb_dirty     = (avp_take_u32(&p) != 0U);
+        for (uint32_t i = 0U; i < FT_AVP_601_CONST_WORDS; i++) {
+            s->rgb_to_601_const[i] = avp_take_u32(&p);
+        }
+        for (uint32_t i = 0U; i < FT_AVP_601_CONST_WORDS; i++) {
+            s->s601_to_rgb_const[i] = avp_take_u32(&p);
+        }
+        memcpy(s->lut_601_hi, p, FT_AVP_601_HI_PAGES * FT_AVP_LUT_ENTRIES);
+        p += FT_AVP_601_HI_PAGES * FT_AVP_LUT_ENTRIES;
+        memcpy(s->lut_rgb_hi, p, FT_AVP_601_HI_PAGES * FT_AVP_LUT_ENTRIES);
+        p += FT_AVP_601_HI_PAGES * FT_AVP_LUT_ENTRIES;
+        for (uint32_t i = 0U; i < FT_AVP_601_LUT_WORDS; i++) {
+            s->lut_601[i] = avp_take_u32(&p);
+        }
+        for (uint32_t i = 0U; i < FT_AVP_RGB_LUT_WORDS; i++) {
+            s->lut_rgb[i] = avp_take_u32(&p);
+        }
+    }
+    if ((mask & FT_AVP_MASK_UNIVERSAL) != 0U) {
+        FtAvpUnivState *s = avp->univ;
+        s->main_control      = avp_take_u32(&p);
+        s->avp_control       = avp_take_u32(&p);
+        s->video_backtiming  = avp_take_u32(&p);
+        s->vp_control        = avp_take_u32(&p);
+        s->new_frame_latched = (avp_take_u32(&p) != 0U);
+        for (uint32_t i = 0U; i < FT_AVP_LUT_ENTRIES; i++) {
+            s->lut[i] = avp_take_u32(&p);
+        }
+        for (uint32_t i = 0U; i < FT_AVP_UNIV_SEQ_WORDS; i++) {
+            s->seq_ram[i] = avp_take_u32(&p);
+        }
+    }
+
+    card->avp               = avp;
+    card->cfg.avp_mask      = mask;
+    card->cfg.video_pattern = pattern;
+    return IVORY_OK;
+}
+
+void ft_avp_get_telemetry(const FtAvpUnit *avp,
+                          uint8_t *out_mask, uint8_t *out_pattern,
+                          uint32_t *out_field_id, uint32_t *out_scanline_y,
+                          uint32_t *out_frame_seq,
+                          uint32_t *out_host_w, uint32_t *out_host_h) {
+    if (avp == NULL) {
+        if (out_mask)       *out_mask       = FT_AVP_MASK_NONE;
+        if (out_pattern)    *out_pattern    = FT_VIDEO_PATTERN_BARS;
+        if (out_field_id)   *out_field_id   = 0U;
+        if (out_scanline_y) *out_scanline_y = 0U;
+        if (out_frame_seq)  *out_frame_seq  = 0U;
+        if (out_host_w)     *out_host_w     = 0U;
+        if (out_host_h)     *out_host_h     = 0U;
+        return;
+    }
+    if (out_mask)       *out_mask       = avp->avp_mask;
+    if (out_pattern)    *out_pattern    = avp->video_pattern;
+    if (out_field_id)   *out_field_id   = avp->field_id;
+    if (out_scanline_y) *out_scanline_y = avp->scanline_y;
+    if (out_frame_seq)  *out_frame_seq  = avp->frame_seq;
+    if (out_host_w)     *out_host_w     = avp->host_w;
+    if (out_host_h)     *out_host_h     = avp->host_h;
 }

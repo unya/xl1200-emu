@@ -42,6 +42,7 @@
 
 #define FT_TLV_HDR_BYTES             12U  /* tag(u32) + flags(u32) + len(u32) */
 #define FT_TLV_TAG_RAM0              UINT32_C(0x304D4152) /* "RAM0" (non-critical: per-lane RAMDAC addr) */
+#define FT_TLV_TAG_AVP0              UINT32_C(0x30505641) /* "AVP0" (non-critical: AVP boards & LUT/sync RAM) */
 
 static void ft_set_err(char *err_buf, size_t err_cap, const char *fmt, ...) {
     if (err_buf == NULL || err_cap == 0U) {
@@ -984,6 +985,11 @@ static size_t ft_tlv_section_size(const FrameThrowerCard *card,
         count++;
         total += FT_TLV_HDR_BYTES + fpu_sz;
     }
+    size_t avp_sz = ft_avp_save_tlv(card->avp, NULL, 0U);
+    if (avp_sz > 0U) {
+        count++;
+        total += FT_TLV_HDR_BYTES + avp_sz;
+    }
     if (out_count != NULL) {
         *out_count = count;
     }
@@ -1040,6 +1046,19 @@ static bool ft_tlv_section_write(const FrameThrowerCard *card, uint8_t **p) {
         if (!ft_tlv_fpu0_write(card, fpu_mask, p)) {
             return false;
         }
+    }
+
+    /* AVP0 (non-critical, emitted only when AVP board(s) are attached) */
+    size_t avp_sz = ft_avp_save_tlv(card->avp, NULL, 0U);
+    if (avp_sz > 0U) {
+        ft_emit_u32(p, FT_TLV_TAG_AVP0);
+        ft_emit_u32(p, 0U);
+        ft_emit_u32(p, (uint32_t)avp_sz);
+        size_t wrote = ft_avp_save_tlv(card->avp, *p, avp_sz);
+        if (wrote != avp_sz) {
+            return false;
+        }
+        *p += wrote;
     }
     return true;
 }
@@ -1121,6 +1140,13 @@ static IvoryStatus ft_tlv_section_validate(const uint8_t *base,
                 return IVORY_ERR_BAD_FORMAT;
             }
             break;
+        case FT_TLV_TAG_AVP0:
+            if (!ft_avp_validate_tlv(body, len)) {
+                ft_set_err(err_buf, err_cap, "VFT0 v%u AVP0 payload invalid (len=%u) at offset %zu",
+                           snap_version, len, tlv_off);
+                return IVORY_ERR_BAD_FORMAT;
+            }
+            break;
         default:
             if ((flags & FT_SNAP_TLV_CRITICAL_BIT) != 0U) {
                 char tag_str[5];
@@ -1176,6 +1202,13 @@ static IvoryStatus ft_tlv_section_read(FrameThrowerCard *card, const uint8_t **c
         case FT_TLV_TAG_FPU0: {
             seen_fpu0 = true;
             IvoryStatus st = ft_tlv_fpu0_read(card, body);
+            if (st != IVORY_OK) {
+                return st;
+            }
+            break;
+        }
+        case FT_TLV_TAG_AVP0: {
+            IvoryStatus st = ft_avp_load_tlv(card, body, len);
             if (st != IVORY_OK) {
                 return st;
             }

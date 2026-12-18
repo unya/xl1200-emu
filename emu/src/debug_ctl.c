@@ -3420,7 +3420,8 @@ static bool handle_cmd_ft(const DebugCtlSink *sink, DebugCtlServer *srv,
                       "  stats  : cycles=%" PRIu64 " vram_wr=%" PRIu64 " hle_cmds=%" PRIu64
                       " hle_unimpl=%" PRIu64 "(last_op=%u,fp=0x%08X) vbl=%" PRIu64
                       " hazards=%" PRIu64 " switches=%u\n"
-                      "  hashes : main=0x%016" PRIX64 " sync=0x%016" PRIX64 " profile=%s\n",
+                      "  hashes : main=0x%016" PRIX64 " sync=0x%016" PRIX64 " profile=%s\n"
+                      "  avp    : mask=0x%02X(ntsc=%u,601=%u,univ=%u) pattern=%u field=%u line=%u frame=%u host=%ux%u\n",
                       nboards, st.base_addr, st.width, st.height, st.bpp,
                       st.ccu_primary ? "true" : "false",
                       st.folded_mode ? "true" : "false",
@@ -3436,7 +3437,14 @@ static bool handle_cmd_ft(const DebugCtlSink *sink, DebugCtlServer *srv,
                       st.hle_unimpl_count, st.hle_last_unimpl_op, st.hle_last_unimpl_fp,
                       st.vblank_count, st.total_hazards, st.switch_count,
                       st.main_hash, st.sync_hash,
-                      st.matched_profile[0] ? st.matched_profile : "-")) {
+                      st.matched_profile[0] ? st.matched_profile : "-",
+                      (unsigned)st.avp_mask,
+                      (st.avp_mask & FT_AVP_MASK_NTSC) ? 1U : 0U,
+                      (st.avp_mask & FT_AVP_MASK_601) ? 1U : 0U,
+                      (st.avp_mask & FT_AVP_MASK_UNIVERSAL) ? 1U : 0U,
+                      (unsigned)st.video_pattern,
+                      st.avp_field_id, st.avp_scanline_y, st.avp_frame_seq,
+                      st.avp_host_w, st.avp_host_h)) {
             return false;
         }
         if (api->vme_framethrower_get_board_status) {

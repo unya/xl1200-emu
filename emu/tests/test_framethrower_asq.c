@@ -1429,7 +1429,7 @@ static void test_corpus_ifep_sync_runner(void) {
     const IbinVal *spad_init = prof->items[4];
     assert(banks->kind == IBIN_LIST && spad_init->kind == IBIN_LIST);
 
-    /* 1. Verify stock FNV-1a manifest match in FT_MODE_AUTO -> latches HLE */
+    /* 1. Verify stock FNV-1a manifest match in FT_MODE_AUTO -> latches LLE (HLE partially retired) */
     {
         AsqRig rig_auto;
         rig_open(&rig_auto, VME_FRAMETHROWER_CCU_BASE, VME_FRAMETHROWER_BOARDS_1,
@@ -1453,7 +1453,7 @@ static void test_corpus_ifep_sync_runner(void) {
         assert(vme_framethrower_get_status(rig_auto.board, &st));
         assert(st.main_hash == UINT64_C(0xDF72548A06259982));
         assert(st.sync_hash == UINT64_C(0xAF045A0447A95C10));
-        assert(st.latched_mode == FT_EXEC_HLE);
+        assert(st.latched_mode == FT_EXEC_LLE && st.lle_active);
         rig_close(&rig_auto);
     }
 
@@ -2026,7 +2026,7 @@ static void setup_lockstep_font_and_stipple(const AsqRig *rig, uint32_t span, bo
 
 static void run_corpus_41op_hle_lle_lockstep(const MicroloadRec *main_r2,
                                              const MicroloadRec *sync_sony_r2) {
-    /* 1. Verify authentic Rev-2 stock Main+Sync hash match in FT_MODE_AUTO -> HLE */
+    /* 1. Verify authentic Rev-2 stock Main+Sync hash match in FT_MODE_AUTO -> LLE (HLE partially retired) */
     {
         AsqRig rig_auto;
         init_stock_photon_rig(&rig_auto, VME_FRAMETHROWER_BOARDS_4, FT_MODE_AUTO,
@@ -2035,7 +2035,7 @@ static void run_corpus_41op_hle_lle_lockstep(const MicroloadRec *main_r2,
         assert(vme_framethrower_get_status(rig_auto.board, &st));
         assert(st.main_hash == UINT64_C(0x3DF3381607B06BC9));
         assert(st.sync_hash == UINT64_C(0x0BFC5208B0E881A2));
-        assert(st.latched_mode == FT_EXEC_HLE && !st.lle_active);
+        assert(st.latched_mode == FT_EXEC_LLE && st.lle_active);
         rig_close(&rig_auto);
     }
 

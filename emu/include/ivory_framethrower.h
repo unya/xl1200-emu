@@ -276,8 +276,8 @@ extern "C" {
 #define FT_SWITCH_LOG_CAP  16U
 
 typedef enum FrameThrowerMode {
-    FT_MODE_AUTO = 0, /* Stock/zero ucode -> HLE; modified/custom ucode -> LLE */
-    FT_MODE_HLE  = 1, /* Legacy 41-opcode HLE unconditionally (bypasses hash check) */
+    FT_MODE_AUTO = 0, /* Default: 56-bit ASQ LLE (HLE partially retired to explicit FT_MODE_HLE) */
+    FT_MODE_HLE  = 1, /* Legacy 41-opcode HLE unconditionally (explicit rollback escape hatch) */
     FT_MODE_LLE  = 2  /* Pure 56-bit ASQ LLE unconditionally */
 } FrameThrowerMode;
 
@@ -528,6 +528,14 @@ typedef struct FrameThrowerStatus {
     uint64_t             main_hash;
     uint64_t             sync_hash;
     char                 matched_profile[32];
+    /* AVP & DVC framegrabber telemetry */
+    uint8_t              avp_mask;
+    uint8_t              video_pattern;
+    uint32_t             avp_field_id;
+    uint32_t             avp_scanline_y;
+    uint32_t             avp_frame_seq;
+    uint32_t             avp_host_w;
+    uint32_t             avp_host_h;
 } FrameThrowerStatus;
 
 /* ========================================================================== *

@@ -1100,6 +1100,14 @@ void              ft_avp_tick_scanline(FrameThrowerCard *card, uint32_t active_l
 bool              ft_avp_set_video_frame(struct FtAvpUnit *avp, const uint32_t *rgba,
                                          uint32_t width, uint32_t height,
                                          uint32_t frame_seq);
+size_t            ft_avp_save_tlv(const struct FtAvpUnit *avp, uint8_t *dst, size_t dst_cap);
+bool              ft_avp_validate_tlv(const uint8_t *src, size_t len);
+IvoryStatus       ft_avp_load_tlv(FrameThrowerCard *card, const uint8_t *src, size_t len);
+void              ft_avp_get_telemetry(const struct FtAvpUnit *avp,
+                                       uint8_t *out_mask, uint8_t *out_pattern,
+                                       uint32_t *out_field_id, uint32_t *out_scanline_y,
+                                       uint32_t *out_frame_seq,
+                                       uint32_t *out_host_w, uint32_t *out_host_h);
 
 /* Test-only execution mode toggles (declared extern in test_framethrower_asq.c) */
 void      ft_asq_test_set_exec_flags(MerlinBoard *board,

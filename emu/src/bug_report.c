@@ -1389,6 +1389,16 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
                               ft.strict_hazards ? "true" : "false",
                               ft.fpu_enabled ? "true" : "false",
                               ft.ucode_dirty_since_latch ? "true" : "false");
+                    if (ft.avp_mask != 0U) {
+                        sb_printf(sb, "    avp: mask=0x%02X(ntsc=%u,601=%u,univ=%u) pattern=%u field=%u line=%u frame=%u host=%ux%u\n",
+                                  (unsigned)ft.avp_mask,
+                                  (ft.avp_mask & FT_AVP_MASK_NTSC) ? 1U : 0U,
+                                  (ft.avp_mask & FT_AVP_MASK_601) ? 1U : 0U,
+                                  (ft.avp_mask & FT_AVP_MASK_UNIVERSAL) ? 1U : 0U,
+                                  (unsigned)ft.video_pattern,
+                                  ft.avp_field_id, ft.avp_scanline_y, ft.avp_frame_seq,
+                                  ft.avp_host_w, ft.avp_host_h);
+                    }
                     sb_printf(sb, "    fp=0x%08X bit_fp=0x%08X mc=0x%08X vc=0x%08X mode0=0x%08X\n",
                               ft.frame_pointer, ft.bit_frame_pointer,
                               ft.main_control, ft.video_config, ft.mode0);
