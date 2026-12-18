@@ -109,6 +109,11 @@
      (string-join (mapcar #'format-lisp-arg-atom arg) " "))
     (t (format-lisp-arg-atom arg))))
 
+(defun invisible-envr-p (ename)
+  "Return T for Concordia/NSAGE invisible environments (e.g. Commentary, DefLine-internal)
+that contain unexpanded author comments or internal metadata and are never displayed."
+  (member ename '("COMMENTARY" "COMMENT" "DEFLINE-INTERNAL") :test #'string=))
+
 (defun contents-to-plain-text (items)
   "Flatten raw SAB contents list to plain text (for titles, arglists, code blocks)."
   (with-output-to-string (out)
@@ -121,7 +126,8 @@
                  ((sab-sym-p x)
                   (unless (sym-nil-p x) (write-string (sab-sym-name x) out)))
                  ((sab-envr-p x)
-                  (dolist (c (sab-envr-contents x)) (emit c)))
+                  (unless (invisible-envr-p (sab-sym-name-upcase (sab-envr-name x)))
+                    (dolist (c (sab-envr-contents x)) (emit c))))
                  ((sab-cmd-p x)
                   (let ((cname (sab-sym-name-upcase (sab-cmd-name x))))
                     (cond
@@ -252,6 +258,7 @@
                   (let ((ename (sab-sym-name-upcase (sab-envr-name item)))
                         (body (sab-envr-contents item)))
                     (cond
+                      ((invisible-envr-p ename) nil)
                       ((member ename '("B" "PLUS") :test #'string=)
                        (push-span `(:bold ,(lower-inline-list body ctx))))
                       ((member ename '("I" "S" "G" "M") :test #'string=)
@@ -489,7 +496,7 @@
 (defun block-envr-p (ename)
   (member ename
           '("EXAMPLE" "ACTIVEEXAMPLE" "VERBATIM" "DISPLAY" "ITEMIZE" "ENUMERATE"
-            "DESCRIPTION" "SIMPLETABLE" "TABLE" "FORMAT" "FIGURE" "COMMENTARY"
+            "DESCRIPTION" "SIMPLETABLE" "TABLE" "FORMAT" "FIGURE"
             "QUOTATION" "BOX" "HEADING" "SUBHEADING" "SUBSUBHEADING" "CENTER")
           :test #'string=))
 
@@ -527,6 +534,9 @@
                        (string= (sab-sym-name-upcase (sab-cmd-name el)) "NEWPAGE"))
                   (flush-inlines)
                   (emit-block '(:page-break)))
+                 ;; Invisible author/internal environments (e.g. Commentary) produce no output
+                 ((and (sab-envr-p el) (invisible-envr-p (sab-sym-name-upcase (sab-envr-name el))))
+                  nil)
                  ;; Block-level environments
                  ((and (sab-envr-p el) (block-envr-p (sab-sym-name-upcase (sab-envr-name el))))
                   (flush-inlines)
@@ -565,7 +575,7 @@
                       ((string= ename "FIGURE")
                        (dolist (fb (lower-figure-env body ctx))
                          (emit-block fb)))
-                      ((member ename '("COMMENTARY" "QUOTATION" "BOX") :test #'string=)
+                      ((member ename '("QUOTATION" "BOX") :test #'string=)
                        (let ((inner (lower-block-contents body ctx)))
                          (when inner
                            (emit-block `(:blockquote ,inner)))))
