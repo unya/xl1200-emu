@@ -188,31 +188,38 @@
 
 ;;; --- Runtime Frame & Sheet Repainting ---
 
+(defun set-sheet-colors (sheet bg fg)
+  "Update both BASIC-PANE drawing slots (pane-background / pane-foreground, used by
+McCLIM's handle-repaint :around) and the sheet's medium inks."
+  (when (slot-exists-p sheet 'pane-background)
+    (setf (slot-value sheet 'pane-background) bg))
+  (when (slot-exists-p sheet 'pane-foreground)
+    (setf (slot-value sheet 'pane-foreground) fg))
+  (when (sheet-medium sheet)
+    (ignore-errors
+      (setf (medium-background sheet) bg
+            (medium-foreground sheet) fg))))
+
 (defun apply-style-to-pane (pane style &key (role :normal))
-  "Apply STYLE's background and foreground inks to PANE's medium and clear/redisplay."
+  "Apply STYLE's background and foreground inks to PANE and clear its output history."
   (let* ((st (find-style style))
          (bg (if (eq role :header) (style-header-bg st) (style-background st)))
          (fg (if (eq role :header) (style-header-fg st) (style-foreground st))))
     (when (typep pane 'sheet)
-      (ignore-errors
-        (setf (medium-background pane) bg
-              (medium-foreground pane) fg))
+      (set-sheet-colors pane bg fg)
       (when (typep pane 'clim-stream-pane)
         (ignore-errors (window-clear pane))))))
 
 (defun walk-and-reink-sheets (sheet bg fg)
-  "Recursively update background/foreground on container/viewport/border sheets
-so no stale light/dark margins remain after switching styles."
+  "Recursively update background/foreground on all panes, viewports, scrollers,
+and containers so no stale light/dark backgrounds remain after switching styles."
   (when (typep sheet 'sheet)
-    (when (sheet-medium sheet)
-      (ignore-errors
-        (setf (medium-background sheet) bg
-              (medium-foreground sheet) fg)))
+    (set-sheet-colors sheet bg fg)
     (dolist (child (sheet-children sheet))
       (walk-and-reink-sheets child bg fg))))
 
 (defun apply-style-to-frame (frame style &key (header-panes nil))
-  "Apply STYLE to all panes of FRAME, redisplay all panes, and repaint the top-level sheet."
+  "Apply STYLE to all panes and containers of FRAME, redisplay all panes, and repaint."
   (let ((st (find-style style)))
     (when (frame-top-level-sheet frame)
       (walk-and-reink-sheets (frame-top-level-sheet frame)
@@ -223,7 +230,8 @@ so no stale light/dark margins remain after switching styles."
         (apply-style-to-pane pane st :role role)))
     (redisplay-frame-panes frame :force-p t)
     (when (frame-top-level-sheet frame)
-      (repaint-sheet (frame-top-level-sheet frame) +everywhere+))
+      (repaint-sheet (frame-top-level-sheet frame) +everywhere+)
+      (dispatch-repaint (frame-top-level-sheet frame) +everywhere+))
     st))
 
 ;;; --- Built-in Starter Palettes (Extensible via DEFINE-STYLE) ---

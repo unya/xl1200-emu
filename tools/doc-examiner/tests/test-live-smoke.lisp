@@ -25,9 +25,16 @@
                                              :bookmarks (list rec))))
     (bt:make-thread
      (lambda ()
-       (sleep 0.9)
+       (sleep 1.2)
        (clim:execute-frame-command frame '(doc-examiner::com-toggle-polarity)) ; BOW -> WOB
-       (sleep 0.9)
+       (let ((vp (clim:find-pane-named frame 'doc-examiner::viewer-pane)))
+         (loop repeat 30
+               until (eql (clim:pane-background vp) clim:+black+)
+               do (sleep 0.1))
+         (unless (eql (clim:pane-background vp) clim:+black+)
+           (format *error-output* "FAIL: viewer-pane pane-background was ~S, expected +BLACK+~%"
+                   (clim:pane-background vp))
+           (doc-convert.compat:exit-process 1)))
        (clim:execute-frame-command frame `(doc-examiner::com-show-candidates "defsystem"))
        (sleep 0.6)
        (when pdu
