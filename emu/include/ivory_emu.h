@@ -526,14 +526,14 @@ typedef struct Xl1200VideoRec {
     void     *audio_host;          /* Optional Xl1200Audio * for synchronized .wav sidecar */
     bool      record_audio;        /* True when .wav sidecar recording is enabled */
     char      wav_path[512];       /* Companion .wav path derived from path */
-    uint32_t  target_head;         /* 0 = B&W console, 1..4 = VME color head */
+    uint32_t  target_head;         /* 0 = B&W console, 1..8 = VME color head */
     bool    (*color_render_cb)(void *ctx, uint32_t head_idx,
                                uint32_t *dst_argb, uint32_t *out_w, uint32_t *out_h,
                                uint32_t max_pixels);
     void     *color_render_ctx;
 } Xl1200VideoRec;
 
-#define SDL_CONSOLE_MAX_COLOR_HEADS 4U
+#define SDL_CONSOLE_MAX_COLOR_HEADS 8U
 
 typedef enum Xl1200ScaleMode {
     XL1200_SCALE_NEAREST = 0,

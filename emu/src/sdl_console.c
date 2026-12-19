@@ -208,8 +208,12 @@ static char               g_cdrom_label[128] = "";
 static char               g_tape_label[128] = "";
 static uint8_t            g_tape_target_id = 5U;
 static int32_t            g_last_right_badge_left_x = 0;
-static bool               g_color_enabled[SDL_CONSOLE_MAX_COLOR_HEADS] = { false, false, false, false };
-static bool               g_color_visible[SDL_CONSOLE_MAX_COLOR_HEADS] = { true, true, true, true };
+static bool               g_color_enabled[SDL_CONSOLE_MAX_COLOR_HEADS] = {
+    false, false, false, false, false, false, false, false
+};
+static bool               g_color_visible[SDL_CONSOLE_MAX_COLOR_HEADS] = {
+    true, true, true, true, true, true, true, true
+};
 static bool               g_color_primary = false;
 static bool               g_bw_visible = true;
 

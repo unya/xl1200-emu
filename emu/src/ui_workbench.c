@@ -707,7 +707,7 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     c->idle_yield = (wb->chk_idle_yield != 0);
     c->overscan_trim = (wb->chk_overscan_trim != 0);
     c->vme_univision = (wb->chk_vme_univision != 0);
-    c->vme_framethrower = (!c->vme_univision && wb->chk_vme_framethrower != 0);
+    c->vme_framethrower = (wb->chk_vme_framethrower != 0);
     c->color_primary = (c->vme_framethrower && wb->chk_color_primary != 0);
     c->framethrower_boards = (wb->setup_ft_boards == 1) ? 1U
                              : (wb->setup_ft_boards == 4) ? 4U : 0U;
@@ -2327,7 +2327,63 @@ static void ui_prepare_window_open(UiWorkbench *wb, bool *reopen_flag,
     mu_bring_to_front(&wb->mu, cnt);
 }
 
-static int ui_dropdown_item_count(const UiWorkbench *wb) {
+static uint32_t wb_enum_color_heads(UiWorkbench *wb,
+                                    char labels[SDL_CONSOLE_MAX_COLOR_HEADS][48]) {
+    uint32_t count = 0U;
+    if (!wb) {
+        return 0U;
+    }
+    if (wb->host.board && wb->host.board->vme &&
+        wb->host.core_loader && wb->host.core_loader->api &&
+        wb->host.core_loader->api->vme_bus_get_display_info) {
+        wb_lock(wb);
+        for (uint32_t s = 0U; s < VME_MAX_DEVICES && count < SDL_CONSOLE_MAX_COLOR_HEADS; s++) {
+            for (uint32_t h = 0U; h < 4U && count < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+                VmeDisplayInfo di;
+                memset(&di, 0, sizeof(di));
+                if (!wb->host.core_loader->api->vme_bus_get_display_info(
+                        wb->host.board->vme, s, h, &di)) {
+                    break;
+                }
+                if (labels) {
+                    const char *lbl = (di.label[0] != '\0') ? di.label : "Color Monitor";
+                    snprintf(labels[count], 48U, "%s", lbl);
+                }
+                count++;
+            }
+        }
+        wb_unlock(wb);
+    }
+    if (count == 0U && wb->host.cfg) {
+        if (wb->host.cfg->vme_framethrower && count < SDL_CONSOLE_MAX_COLOR_HEADS) {
+            if (labels) {
+                snprintf(labels[count], 48U, "%s",
+                         wb->host.cfg->color_primary ? "FrameThrower CCU" : "FrameThrower");
+            }
+            count++;
+        }
+        if (wb->host.cfg->vme_univision && count < SDL_CONSOLE_MAX_COLOR_HEADS) {
+            if (labels) {
+                snprintf(labels[count], 48U, "Univision UDC-3400");
+            }
+            count++;
+        }
+        if (wb->host.cfg->vme_ivfb) {
+            uint32_t nh = (wb->host.cfg->ivfb_heads >= 1U && wb->host.cfg->ivfb_heads <= 4U)
+                              ? wb->host.cfg->ivfb_heads
+                              : 1U;
+            for (uint32_t h = 0U; h < nh && count < SDL_CONSOLE_MAX_COLOR_HEADS; h++) {
+                if (labels) {
+                    snprintf(labels[count], 48U, "IVFB Head %u", h + 1U);
+                }
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
+static int ui_dropdown_item_count(UiWorkbench *wb) {
     switch (wb->open_menu) {
     case TOP_MENU_MACHINE: return 13;
     case TOP_MENU_RECENT:  return (wb->prefs.recent_count > 0U) ? (int)(wb->prefs.recent_count + 1U) : 1;
@@ -2339,7 +2395,11 @@ static int ui_dropdown_item_count(const UiWorkbench *wb) {
         return (int)((n_act > 0U ? n_act : 1U) + 2U);
     }
     case TOP_MENU_DEBUG:   return 8;
-    case TOP_MENU_VIEW:    return (wb->host.con && sdl_console_is_color_primary(wb->host.con)) ? 15 : 14;
+    case TOP_MENU_VIEW: {
+        uint32_t nheads = wb_enum_color_heads(wb, NULL);
+        int extra_color = (nheads > 1U) ? (int)(nheads - 1U) : 0;
+        return ((wb->host.con && sdl_console_is_color_primary(wb->host.con)) ? 15 : 14) + extra_color;
+    }
     case TOP_MENU_KEYMAP:  return (int)IVORY_KEYMAP_COUNT;
     default:               return 1;
     }
@@ -2689,47 +2749,41 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 wb->open_menu = TOP_MENU_KEYMAP;
             }
             {
-                bool color_vis = wb->host.con ? sdl_console_is_color_visible(wb->host.con) : false;
-                if (mu_button_ex(ctx, color_vis ? "* Show Color Monitor" : "  Show Color Monitor", 0, 0)) {
-                    bool color_en = (wb->host.cfg &&
-                                     (wb->host.cfg->vme_univision ||
-                                      wb->host.cfg->vme_framethrower ||
-                                      wb->host.cfg->vme_ivfb));
-                    if (!color_en && wb->host.board && wb->host.board->vme &&
-                        wb->host.core_loader && wb->host.core_loader->api &&
-                        wb->host.core_loader->api->vme_bus_get_display_info) {
-                        wb_lock(wb);
-                        for (uint32_t s = 0U; s < VME_MAX_DEVICES; s++) {
-                            VmeDisplayInfo di;
-                            memset(&di, 0, sizeof(di));
-                            if (wb->host.core_loader->api->vme_bus_get_display_info(
-                                    wb->host.board->vme, s, 0U, &di)) {
-                                color_en = true;
-                                break;
-                            }
-                        }
-                        wb_unlock(wb);
-                    }
-                    if (wb->host.con && color_en) {
-                        bool next_vis = !color_vis;
-                        if (sdl_console_is_color_primary(wb->host.con)) {
-                            next_vis = true; /* Primary CCU monitor remains visible */
-                        }
-                        sdl_console_set_color_visible(wb->host.con, next_vis);
-                        if (wb->host.cfg && wb->host.cfg->vme_ivfb) {
-                            uint32_t nh = (wb->host.cfg->ivfb_heads >= 1U && wb->host.cfg->ivfb_heads <= 4U)
-                                              ? wb->host.cfg->ivfb_heads
-                                              : 1U;
-                            for (uint32_t hi = 1U; hi < nh; hi++) {
-                                sdl_console_set_color_head_visible(wb->host.con, hi, next_vis);
-                            }
-                        }
-                        wb_set_status(wb, next_vis ? "Color Monitor: Visible"
-                                                   : "Color Monitor: Hidden");
-                    } else {
+                char head_labels[SDL_CONSOLE_MAX_COLOR_HEADS][48];
+                uint32_t nheads = wb_enum_color_heads(wb, head_labels);
+                if (nheads == 0U) {
+                    if (mu_button_ex(ctx, "  Show Color Monitor", 0, 0)) {
                         wb_set_status(wb, "Color Monitor unavailable (enable Univision/FrameThrower/IVFB in Machine Setup)");
+                        wb->open_menu = TOP_MENU_NONE;
                     }
-                    wb->open_menu = TOP_MENU_NONE;
+                } else {
+                    for (uint32_t hi = 0U; hi < nheads; hi++) {
+                        bool color_vis = wb->host.con
+                                             ? sdl_console_is_color_head_visible(wb->host.con, hi)
+                                             : false;
+                        char item_lbl[80];
+                        if (nheads == 1U) {
+                            snprintf(item_lbl, sizeof(item_lbl), "%s Show Color Monitor",
+                                     color_vis ? "*" : " ");
+                        } else {
+                            snprintf(item_lbl, sizeof(item_lbl), "%s Color: %.48s",
+                                     color_vis ? "*" : " ", head_labels[hi]);
+                        }
+                        if (mu_button_ex(ctx, item_lbl, 0, 0)) {
+                            if (wb->host.con) {
+                                bool next_vis = !color_vis;
+                                if (hi == 0U && sdl_console_is_color_primary(wb->host.con)) {
+                                    next_vis = true; /* Primary CCU monitor remains visible */
+                                }
+                                sdl_console_set_color_head_visible(wb->host.con, hi, next_vis);
+                                char st_msg[96];
+                                snprintf(st_msg, sizeof(st_msg), "%.48s: %s",
+                                         head_labels[hi], next_vis ? "Visible" : "Hidden");
+                                wb_set_status(wb, st_msg);
+                            }
+                            wb->open_menu = TOP_MENU_NONE;
+                        }
+                    }
                 }
             }
             if (wb->host.con && sdl_console_is_color_primary(wb->host.con)) {
@@ -3154,15 +3208,9 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             mu_label(ctx, "VMEbus Expansion Cards (applied on Cold Reset / Power On):");
             /* Keep Univision at left col row 1 (y=518) and IVPV at left col row 2 (y=549) */
             mu_layout_row(ctx, 2, (int[]){ 360, -1 }, rh_inp);
-            if (mu_checkbox(ctx, "Univision UDC-3400 Color (0x90000000)", &wb->chk_vme_univision) &&
-                wb->chk_vme_univision) {
-                wb->chk_vme_framethrower = 0;
-                wb->chk_color_primary = 0;
-            }
+            mu_checkbox(ctx, "Univision UDC-3400 Color (0x90000000)", &wb->chk_vme_univision);
             if (mu_checkbox(ctx, "FrameThrower Color Board", &wb->chk_vme_framethrower)) {
-                if (wb->chk_vme_framethrower) {
-                    wb->chk_vme_univision = 0;
-                } else {
+                if (!wb->chk_vme_framethrower) {
                     wb->chk_color_primary = 0;
                 }
             }
@@ -3171,7 +3219,6 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             if (mu_checkbox(ctx, "Color Primary (CCU)", &wb->chk_color_primary) &&
                 wb->chk_color_primary) {
                 wb->chk_vme_framethrower = 1;
-                wb->chk_vme_univision = 0;
             }
             {
                 const char *ft_blbl = (wb->setup_ft_boards == 4) ? "FT: 4 Boards"
@@ -4721,18 +4768,39 @@ static void ui_draw_video_rec_window(UiWorkbench *wb) {
 
         /* Row 6b: Optional Color Head Selector (placed below Row 6 so Start/Stop & Audio coords stay fixed) */
         if (!rec_active) {
-            bool has_color = (wb->host.cfg &&
-                              (wb->host.cfg->vme_univision ||
-                               wb->host.cfg->vme_framethrower ||
-                               wb->host.cfg->vme_ivfb));
-            if (has_color) {
+            char head_labels[SDL_CONSOLE_MAX_COLOR_HEADS][48];
+            uint32_t nheads = wb_enum_color_heads(wb, head_labels);
+            if (nheads > 0U) {
+                if (wb->video_target_head > (int)nheads) {
+                    wb->video_target_head = (int)nheads;
+                }
                 mu_layout_row(ctx, 3, (int[]){ 118, 170, -1 }, rh_inp);
                 mu_label(ctx, "Capture Head:");
                 if (mu_button(ctx, wb->video_target_head == 0 ? "[B&W Console]" : "B&W Console")) {
                     wb->video_target_head = 0;
                 }
-                if (mu_button(ctx, wb->video_target_head == 1 ? "[Color Head 1]" : "Color Head 1")) {
-                    wb->video_target_head = 1;
+                {
+                    int cur_c = (wb->video_target_head > 0) ? wb->video_target_head : 1;
+                    char clbl[80];
+                    if (nheads == 1U) {
+                        snprintf(clbl, sizeof(clbl), "%s",
+                                 wb->video_target_head == 1 ? "[Color Head 1]" : "Color Head 1");
+                    } else if (wb->video_target_head > 0) {
+                        snprintf(clbl, sizeof(clbl), "[Color %d/%u: %.24s]",
+                                 cur_c, (unsigned)nheads, head_labels[cur_c - 1]);
+                    } else {
+                        snprintf(clbl, sizeof(clbl), "Color 1/%u: %.24s",
+                                 (unsigned)nheads, head_labels[0]);
+                    }
+                    if (mu_button(ctx, clbl)) {
+                        if (wb->video_target_head <= 0) {
+                            wb->video_target_head = 1;
+                        } else if ((uint32_t)wb->video_target_head < nheads) {
+                            wb->video_target_head++;
+                        } else {
+                            wb->video_target_head = 1;
+                        }
+                    }
                 }
             } else {
                 wb->video_target_head = 0;

@@ -98,6 +98,8 @@ typedef struct EmuMachineConfig {
     char                 framethrower_video_in[512];  /* bars|gradient|camera[:idx]|tcp-listen:...|file */
     char                 framethrower_video_out[512]; /* optional Y4M file or tcp-connect:[addr:]port */
     uint32_t             color_base_addr;     /* 0xFFFFFFFFU = board default, else VME A32 */
+    uint32_t             univision_base_addr; /* 0xFFFFFFFFU = default 0x90000000          */
+    uint32_t             framethrower_base_addr; /* 0xFFFFFFFFU = default 0x20000000/CCU   */
     bool                 color_primary;     /* FrameThrower CCU primary console mode    */
     bool                 color_headless;    /* Attach color board without auto SDL win  */
     bool                 vme_ivfb;          /* Attach decoupled IVFB linear color card  */

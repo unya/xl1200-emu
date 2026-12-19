@@ -309,6 +309,8 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     cfg->framethrower_video_in[0] = '\0';
     cfg->framethrower_video_out[0] = '\0';
     cfg->color_base_addr = UINT32_C(0xFFFFFFFF);
+    cfg->univision_base_addr = UINT32_C(0xFFFFFFFF);
+    cfg->framethrower_base_addr = UINT32_C(0xFFFFFFFF);
     cfg->color_primary = false;
     cfg->color_headless = false;
     cfg->vme_ivfb = false;
@@ -732,22 +734,16 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
         } else if (kw_eq(sc, k, "autostart")) {
             tmp.autostart = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "vme-univision")) {
-            bool en = s7_boolean(sc, v);
-            tmp.vme_univision = en;
-            if (en) {
-                tmp.vme_framethrower = false;
-            }
+            tmp.vme_univision = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "vme-framethrower")) {
-            bool en = s7_boolean(sc, v);
-            tmp.vme_framethrower = en;
-            if (en) {
-                tmp.vme_univision = false;
-            }
+            tmp.vme_framethrower = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "color")) {
             if (s7_is_boolean(v) && !s7_boolean(sc, v)) {
                 tmp.vme_univision = false;
                 tmp.vme_framethrower = false;
                 tmp.color_base_addr = UINT32_C(0xFFFFFFFF);
+                tmp.univision_base_addr = UINT32_C(0xFFFFFFFF);
+                tmp.framethrower_base_addr = UINT32_C(0xFFFFFFFF);
             } else if (s7_is_pair(v) && s7_list_length(sc, v) >= 1 && s7_list_length(sc, v) <= 2) {
                 const char *cname = sym_or_kw_name(sc, s7_car(v));
                 bool uni = false, ft = false;
@@ -765,9 +761,23 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
                     }
                     base = (uint32_t)s7_integer(pb);
                 }
-                tmp.vme_univision = uni;
-                tmp.vme_framethrower = ft;
-                tmp.color_base_addr = base;
+                if (!uni && !ft) {
+                    tmp.vme_univision = false;
+                    tmp.vme_framethrower = false;
+                    tmp.color_base_addr = UINT32_C(0xFFFFFFFF);
+                    tmp.univision_base_addr = UINT32_C(0xFFFFFFFF);
+                    tmp.framethrower_base_addr = UINT32_C(0xFFFFFFFF);
+                } else {
+                    if (uni) {
+                        tmp.vme_univision = true;
+                        tmp.univision_base_addr = base;
+                    }
+                    if (ft) {
+                        tmp.vme_framethrower = true;
+                        tmp.framethrower_base_addr = base;
+                    }
+                    tmp.color_base_addr = base;
+                }
                 if (has_ft_b) {
                     tmp.framethrower_boards = ft_b;
                 }
@@ -781,9 +791,23 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
                     return s7_wrong_type_arg_error(sc, "define-machine :color", 0, v,
                                                    ":none|:univision|:framethrower or \"board[:hex_base][:1b|:4b]\"");
                 }
-                tmp.vme_univision = uni;
-                tmp.vme_framethrower = ft;
-                tmp.color_base_addr = base;
+                if (!uni && !ft) {
+                    tmp.vme_univision = false;
+                    tmp.vme_framethrower = false;
+                    tmp.color_base_addr = UINT32_C(0xFFFFFFFF);
+                    tmp.univision_base_addr = UINT32_C(0xFFFFFFFF);
+                    tmp.framethrower_base_addr = UINT32_C(0xFFFFFFFF);
+                } else {
+                    if (uni) {
+                        tmp.vme_univision = true;
+                        tmp.univision_base_addr = base;
+                    }
+                    if (ft) {
+                        tmp.vme_framethrower = true;
+                        tmp.framethrower_base_addr = base;
+                    }
+                    tmp.color_base_addr = base;
+                }
                 if (has_ft_b) {
                     tmp.framethrower_boards = ft_b;
                 }
@@ -1180,14 +1204,20 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
         fputs("  :autostart    #t\n", fp);
     }
     if (cfg->vme_framethrower) {
-        if (cfg->color_base_addr != UINT32_C(0xFFFFFFFF)) {
-            fprintf(fp, "  :color        '(:framethrower #x%08X)\n", cfg->color_base_addr);
+        uint32_t fbase = (cfg->framethrower_base_addr != UINT32_C(0xFFFFFFFF))
+                             ? cfg->framethrower_base_addr
+                             : (cfg->vme_univision ? UINT32_C(0xFFFFFFFF) : cfg->color_base_addr);
+        if (fbase != UINT32_C(0xFFFFFFFF)) {
+            fprintf(fp, "  :color        '(:framethrower #x%08X)\n", fbase);
         } else {
             fputs("  :color        :framethrower\n", fp);
         }
     } else if (cfg->vme_univision) {
-        if (cfg->color_base_addr != UINT32_C(0xFFFFFFFF)) {
-            fprintf(fp, "  :color        '(:univision #x%08X)\n", cfg->color_base_addr);
+        uint32_t ubase = (cfg->univision_base_addr != UINT32_C(0xFFFFFFFF))
+                             ? cfg->univision_base_addr
+                             : cfg->color_base_addr;
+        if (ubase != UINT32_C(0xFFFFFFFF)) {
+            fprintf(fp, "  :color        '(:univision #x%08X)\n", ubase);
         } else {
             fputs("  :color        :univision\n", fp);
         }
