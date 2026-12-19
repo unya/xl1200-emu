@@ -128,7 +128,29 @@ static void channel_close_transports(Xl1200SerialChannel *c) {
     ring_reset(&c->rx_ring);
 }
 
-static void channel_drain_tx_to_peer(Xl1200SerialChannel *c) {
+static void serial_host_emit_tap(Xl1200SerialHost *sh, uint8_t ch, bool is_tx,
+                                 const uint8_t *data, size_t len) {
+    if (sh && sh->tap_fn != NULL && data != NULL && len > 0U) {
+        sh->tap_fn(sh->tap_ctx, ch, is_tx, data, len);
+    }
+}
+
+static void channel_drain_tx_to_tap(Xl1200SerialHost *sh, uint8_t ch, Xl1200SerialChannel *c) {
+    for (uint32_t pass = 0U; pass < 2U; pass++) {
+        uint32_t tail = (uint32_t)atomic_load_explicit(&c->tx_ring.tail, memory_order_relaxed);
+        uint32_t head = (uint32_t)atomic_load_explicit(&c->tx_ring.head, memory_order_acquire);
+        if (tail == head) {
+            break;
+        }
+        uint32_t chunk = (head > tail) ? (head - tail) : (XL1200_SERIAL_RING_SIZE - tail);
+        serial_host_emit_tap(sh, ch, true, &c->tx_ring.buf[tail], (size_t)chunk);
+        uint32_t next_tail = (tail + chunk) & XL1200_SERIAL_RING_MASK;
+        atomic_store_explicit(&c->tx_ring.tail, next_tail, memory_order_release);
+        c->tx_bytes += (uint64_t)chunk;
+    }
+}
+
+static void channel_drain_tx_to_peer(Xl1200SerialHost *sh, uint8_t ch, Xl1200SerialChannel *c) {
     for (uint32_t pass = 0U; pass < 2U; pass++) {
         uint32_t tail = (uint32_t)atomic_load_explicit(&c->tx_ring.tail, memory_order_relaxed);
         uint32_t head = (uint32_t)atomic_load_explicit(&c->tx_ring.head, memory_order_acquire);
@@ -138,6 +160,7 @@ static void channel_drain_tx_to_peer(Xl1200SerialChannel *c) {
         uint32_t chunk = (head > tail) ? (head - tail) : (XL1200_SERIAL_RING_SIZE - tail);
         int64_t nw = emu_ipc_write_nonblock(&c->peer, &c->tx_ring.buf[tail], (size_t)chunk);
         if (nw > 0) {
+            serial_host_emit_tap(sh, ch, true, &c->tx_ring.buf[tail], (size_t)nw);
             uint32_t next_tail = (tail + (uint32_t)nw) & XL1200_SERIAL_RING_MASK;
             atomic_store_explicit(&c->tx_ring.tail, next_tail, memory_order_release);
             c->tx_bytes += (uint64_t)nw;
@@ -155,7 +178,7 @@ static void channel_drain_tx_to_peer(Xl1200SerialChannel *c) {
     }
 }
 
-static void channel_drain_tx_to_file(Xl1200SerialChannel *c) {
+static void channel_drain_tx_to_file(Xl1200SerialHost *sh, uint8_t ch, Xl1200SerialChannel *c) {
     if (c->capture_fp == NULL) {
         return;
     }
@@ -169,6 +192,7 @@ static void channel_drain_tx_to_file(Xl1200SerialChannel *c) {
         uint32_t chunk = (head > tail) ? (head - tail) : (XL1200_SERIAL_RING_SIZE - tail);
         size_t nw = fwrite(&c->tx_ring.buf[tail], 1U, (size_t)chunk, c->capture_fp);
         if (nw > 0U) {
+            serial_host_emit_tap(sh, ch, true, &c->tx_ring.buf[tail], nw);
             uint32_t next_tail = (tail + (uint32_t)nw) & XL1200_SERIAL_RING_MASK;
             atomic_store_explicit(&c->tx_ring.tail, next_tail, memory_order_release);
             c->tx_bytes += (uint64_t)nw;
@@ -184,7 +208,7 @@ static void channel_drain_tx_to_file(Xl1200SerialChannel *c) {
     }
 }
 
-static void channel_fill_rx_from_peer(Xl1200SerialChannel *c) {
+static void channel_fill_rx_from_peer(Xl1200SerialHost *sh, uint8_t ch, Xl1200SerialChannel *c) {
     uint32_t space = ring_free_space(&c->rx_ring);
     while (space > 0U && c->connected && emu_ipc_endpoint_is_open(&c->peer)) {
         uint8_t tmp[512];
@@ -195,6 +219,7 @@ static void channel_fill_rx_from_peer(Xl1200SerialChannel *c) {
                 (void)ring_push(&c->rx_ring, tmp[i]);
             }
             c->rx_bytes += (uint64_t)nr;
+            serial_host_emit_tap(sh, ch, false, tmp, (size_t)nr);
             space -= (uint32_t)nr;
             if ((uint32_t)nr < want) {
                 break;
@@ -210,14 +235,23 @@ static void channel_fill_rx_from_peer(Xl1200SerialChannel *c) {
     }
 }
 
-static void channel_poll(Xl1200SerialChannel *c) {
+static void channel_poll(Xl1200SerialHost *sh, uint8_t ch, Xl1200SerialChannel *c) {
     switch (c->mode) {
     case SERIAL_MODE_NONE:
+        if (sh->tap_fn != NULL) {
+            channel_drain_tx_to_tap(sh, ch, c);
+        }
+        return;
+
+    case SERIAL_MODE_TERMINAL:
+        channel_drain_tx_to_tap(sh, ch, c);
+        return;
+
     case SERIAL_MODE_SCRIPT:
         return;
 
     case SERIAL_MODE_FILE:
-        channel_drain_tx_to_file(c);
+        channel_drain_tx_to_file(sh, ch, c);
         return;
 
     case SERIAL_MODE_TCP_LISTEN:
@@ -234,9 +268,9 @@ static void channel_poll(Xl1200SerialChannel *c) {
             }
         }
         if (c->connected) {
-            channel_drain_tx_to_peer(c);
+            channel_drain_tx_to_peer(sh, ch, c);
             if (c->connected) {
-                channel_fill_rx_from_peer(c);
+                channel_fill_rx_from_peer(sh, ch, c);
             }
         }
         return;
@@ -255,9 +289,9 @@ static void channel_poll(Xl1200SerialChannel *c) {
             }
         }
         if (c->connected) {
-            channel_drain_tx_to_peer(c);
+            channel_drain_tx_to_peer(sh, ch, c);
             if (c->connected) {
-                channel_fill_rx_from_peer(c);
+                channel_fill_rx_from_peer(sh, ch, c);
             }
         }
         return;
@@ -284,9 +318,9 @@ static void channel_poll(Xl1200SerialChannel *c) {
             }
         }
         if (c->connected) {
-            channel_drain_tx_to_peer(c);
+            channel_drain_tx_to_peer(sh, ch, c);
             if (c->connected) {
-                channel_fill_rx_from_peer(c);
+                channel_fill_rx_from_peer(sh, ch, c);
             }
         }
         return;
@@ -303,7 +337,8 @@ static void serial_cb_on_tx_byte(void *ctx, uint8_t ch, uint8_t byte_val) {
         return;
     }
     Xl1200SerialChannel *c = &sh->ch[ch];
-    if (!atomic_load_explicit(&c->active, memory_order_acquire)) {
+    if (!atomic_load_explicit(&c->active, memory_order_acquire) &&
+        !atomic_load_explicit(&sh->tap_active, memory_order_acquire)) {
         return;
     }
     (void)ring_push(&c->tx_ring, byte_val);
@@ -315,7 +350,8 @@ static bool serial_cb_poll_rx_byte(void *ctx, uint8_t ch, uint8_t *out_byte) {
         return false;
     }
     Xl1200SerialChannel *c = &sh->ch[ch];
-    if (!atomic_load_explicit(&c->active, memory_order_acquire)) {
+    if (!atomic_load_explicit(&c->active, memory_order_acquire) &&
+        !atomic_load_explicit(&sh->tap_active, memory_order_acquire)) {
         return false;
     }
     return ring_pop(&c->rx_ring, out_byte);
@@ -344,6 +380,9 @@ void serial_host_init(Xl1200SerialHost *sh) {
     for (uint8_t i = 0U; i < XL1200_SERIAL_NUM_CHANNELS; i++) {
         channel_init_defaults(&sh->ch[i]);
     }
+    sh->tap_fn = NULL;
+    sh->tap_ctx = NULL;
+    atomic_store_explicit(&sh->tap_active, false, memory_order_relaxed);
     sh->initialized = true;
 }
 
@@ -353,10 +392,13 @@ void serial_host_destroy(Xl1200SerialHost *sh) {
     }
     for (uint8_t i = 0U; i < XL1200_SERIAL_NUM_CHANNELS; i++) {
         if (sh->ch[i].mode == SERIAL_MODE_FILE) {
-            channel_drain_tx_to_file(&sh->ch[i]);
+            channel_drain_tx_to_file(sh, i, &sh->ch[i]);
         }
         channel_close_transports(&sh->ch[i]);
     }
+    sh->tap_fn = NULL;
+    sh->tap_ctx = NULL;
+    atomic_store_explicit(&sh->tap_active, false, memory_order_release);
     sh->initialized = false;
 }
 
@@ -383,7 +425,7 @@ bool serial_host_configure(Xl1200SerialHost *sh, uint8_t ch, const char *spec,
 
     Xl1200SerialChannel *c = &sh->ch[ch];
     if (c->mode == SERIAL_MODE_FILE) {
-        channel_drain_tx_to_file(c);
+        channel_drain_tx_to_file(sh, ch, c);
     }
     channel_close_transports(c);
     c->last_error[0] = '\0';
@@ -503,11 +545,30 @@ bool serial_host_configure(Xl1200SerialHost *sh, uint8_t ch, const char *spec,
         return true;
     }
 
+    if (strcmp(spec, "terminal") == 0) {
+        c->mode = SERIAL_MODE_TERMINAL;
+        c->connected = true;
+        copy_str(c->spec, sizeof(c->spec), "terminal");
+        copy_str(c->target, sizeof(c->target), "terminal");
+        atomic_store_explicit(&c->modem_bits, XL1200_SERIAL_MODEM_ONLINE, memory_order_release);
+        atomic_store_explicit(&c->active, true, memory_order_release);
+        return true;
+    }
+
     set_err(err_buf, err_cap,
-            "unknown serial backend '%s' (expected none, script, tcp-listen:, tcp:, pipe:, or file:)",
+            "unknown serial backend '%s' (expected none, terminal, script, tcp-listen:, tcp:, pipe:, or file:)",
             spec);
     copy_str(c->last_error, sizeof(c->last_error), "unknown serial backend");
     return false;
+}
+
+void serial_host_set_tap(Xl1200SerialHost *sh, Xl1200SerialTapFn fn, void *ctx) {
+    if (!sh) {
+        return;
+    }
+    sh->tap_fn = fn;
+    sh->tap_ctx = ctx;
+    atomic_store_explicit(&sh->tap_active, fn != NULL, memory_order_release);
 }
 
 void serial_host_poll(Xl1200SerialHost *sh) {
@@ -515,7 +576,7 @@ void serial_host_poll(Xl1200SerialHost *sh) {
         return;
     }
     for (uint8_t i = 0U; i < XL1200_SERIAL_NUM_CHANNELS; i++) {
-        channel_poll(&sh->ch[i]);
+        channel_poll(sh, i, &sh->ch[i]);
     }
 }
 
@@ -550,6 +611,9 @@ size_t serial_host_script_read(Xl1200SerialHost *sh, uint8_t ch, uint8_t *dst, s
         dst[got++] = b;
     }
     c->tx_bytes += (uint64_t)got;
+    if (got > 0U) {
+        serial_host_emit_tap(sh, ch, true, dst, got);
+    }
     return got;
 }
 
@@ -569,6 +633,29 @@ size_t serial_host_script_write(Xl1200SerialHost *sh, uint8_t ch, const uint8_t 
         wrote++;
     }
     c->rx_bytes += (uint64_t)wrote;
+    if (wrote > 0U) {
+        serial_host_emit_tap(sh, ch, false, src, wrote);
+    }
+    return wrote;
+}
+
+size_t serial_host_terminal_write(Xl1200SerialHost *sh, uint8_t ch,
+                                  const uint8_t *data, size_t len) {
+    if (!sh || !sh->initialized || ch >= XL1200_SERIAL_NUM_CHANNELS || !data || len == 0U) {
+        return 0U;
+    }
+    Xl1200SerialChannel *c = &sh->ch[ch];
+    size_t wrote = 0U;
+    while (wrote < len) {
+        if (!ring_push(&c->rx_ring, data[wrote])) {
+            break;
+        }
+        wrote++;
+    }
+    c->rx_bytes += (uint64_t)wrote;
+    if (wrote > 0U) {
+        serial_host_emit_tap(sh, ch, false, data, wrote);
+    }
     return wrote;
 }
 

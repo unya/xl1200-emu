@@ -16,98 +16,8 @@
 
 #include <SDL3/SDL_scancode.h>
 #include <stddef.h>
-
-/* Authentic Symbolics 88-key SLB 7-bit key numbers (octal 000..0127). */
-enum {
-    SLB_LOCAL         = 0000,
-    SLB_CAPS_LOCK     = 0001,
-    SLB_LEFT_HYPER    = 0002,
-    SLB_LEFT_META     = 0003,
-    SLB_RIGHT_CONTROL = 0004,
-    SLB_RIGHT_SUPER   = 0005,
-    SLB_SCROLL        = 0006,
-    SLB_MODE_LOCK     = 0007,
-    SLB_SELECT        = 0010,
-    SLB_LEFT_SYMBOL   = 0011,
-    SLB_LEFT_SUPER    = 0012,
-    SLB_LEFT_CONTROL  = 0013,
-    SLB_SPACE         = 0014,
-    SLB_RIGHT_META    = 0015,
-    SLB_RIGHT_HYPER   = 0016,
-    SLB_END           = 0017,
-    SLB_Z             = 0020,
-    SLB_C             = 0021,
-    SLB_B             = 0022,
-    SLB_M             = 0023,
-    SLB_PERIOD        = 0024,
-    SLB_RIGHT_SHIFT   = 0025,
-    SLB_REPEAT        = 0026,
-    SLB_ABORT         = 0027,
-    SLB_LEFT_SHIFT    = 0030,
-    SLB_X             = 0031,
-    SLB_V             = 0032,
-    SLB_N             = 0033,
-    SLB_COMMA         = 0034,
-    SLB_SLASH         = 0035,
-    SLB_RIGHT_SYMBOL  = 0036,
-    SLB_HELP          = 0037,
-    SLB_RUBOUT        = 0040,
-    SLB_S             = 0041,
-    SLB_F             = 0042,
-    SLB_H             = 0043,
-    SLB_K             = 0044,
-    SLB_SEMICOLON     = 0045,
-    SLB_RETURN        = 0046,
-    SLB_COMPLETE      = 0047,
-    SLB_NETWORK       = 0050,
-    SLB_A             = 0051,
-    SLB_D             = 0052,
-    SLB_G             = 0053,
-    SLB_J             = 0054,
-    SLB_L             = 0055,
-    SLB_APOSTROPHE    = 0056,
-    SLB_LINE          = 0057,
-    SLB_FUNCTION      = 0060,
-    SLB_W             = 0061,
-    SLB_R             = 0062,
-    SLB_Y             = 0063,
-    SLB_I             = 0064,
-    SLB_P             = 0065,
-    SLB_RPAREN        = 0066,
-    SLB_PAGE          = 0067,
-    SLB_TAB           = 0070,
-    SLB_Q             = 0071,
-    SLB_E             = 0072,
-    SLB_T             = 0073,
-    SLB_U             = 0074,
-    SLB_O             = 0075,
-    SLB_LPAREN        = 0076,
-    SLB_BACKSPACE     = 0077,
-    SLB_COLON         = 0100,
-    SLB_2             = 0101,
-    SLB_4             = 0102,
-    SLB_6             = 0103,
-    SLB_8             = 0104,
-    SLB_0             = 0105,
-    SLB_EQUALS        = 0106,
-    SLB_BACKSLASH     = 0107,
-    SLB_1             = 0110,
-    SLB_3             = 0111,
-    SLB_5             = 0112,
-    SLB_7             = 0113,
-    SLB_9             = 0114,
-    SLB_MINUS         = 0115,
-    SLB_GRAVE         = 0116,
-    SLB_BAR           = 0117,
-    SLB_ESCAPE        = 0120,
-    SLB_REFRESH       = 0121,
-    SLB_SQUARE        = 0122,
-    SLB_CIRCLE        = 0123,
-    SLB_TRIANGLE      = 0124,
-    SLB_CLEAR_INPUT   = 0125,
-    SLB_SUSPEND       = 0126,
-    SLB_RESUME        = 0127
-};
+#include <stdio.h>
+#include <string.h>
 
 enum {
     MOD_SHIFT  = 0x01U,
@@ -1004,4 +914,481 @@ void ivory_keymap_handle_key(IvoryKeymapState *km, uint32_t sdl_scancode,
         km->pressed_slb[sc] = pair.normal;
         emit_down(emit, ctx, pair.normal);
     }
+}
+
+/* ========================================================================== *
+ * Keymap Introspection & Authentic Symbolics ASCII-to-SLB Synthesis          *
+ * ========================================================================== */
+
+static const char *const k_slb_names[SLB_KEY_COUNT] = {
+    [SLB_LOCAL]         = "LOCAL",
+    [SLB_CAPS_LOCK]     = "CAPS",
+    [SLB_LEFT_HYPER]    = "L-HYPER",
+    [SLB_LEFT_META]     = "L-META",
+    [SLB_RIGHT_CONTROL] = "R-CTRL",
+    [SLB_RIGHT_SUPER]   = "R-SUPER",
+    [SLB_SCROLL]        = "SCROLL",
+    [SLB_MODE_LOCK]     = "MODE",
+    [SLB_SELECT]        = "SELECT",
+    [SLB_LEFT_SYMBOL]   = "L-SYM",
+    [SLB_LEFT_SUPER]    = "L-SUPER",
+    [SLB_LEFT_CONTROL]  = "L-CTRL",
+    [SLB_SPACE]         = "SPACE",
+    [SLB_RIGHT_META]    = "R-META",
+    [SLB_RIGHT_HYPER]   = "R-HYPER",
+    [SLB_END]           = "END",
+    [SLB_Z]             = "Z",
+    [SLB_C]             = "C",
+    [SLB_B]             = "B",
+    [SLB_M]             = "M",
+    [SLB_PERIOD]        = ".",
+    [SLB_RIGHT_SHIFT]   = "R-SHIFT",
+    [SLB_REPEAT]        = "REPEAT",
+    [SLB_ABORT]         = "ABORT",
+    [SLB_LEFT_SHIFT]    = "L-SHIFT",
+    [SLB_X]             = "X",
+    [SLB_V]             = "V",
+    [SLB_N]             = "N",
+    [SLB_COMMA]         = ",",
+    [SLB_SLASH]         = "/",
+    [SLB_RIGHT_SYMBOL]  = "R-SYM",
+    [SLB_HELP]          = "HELP",
+    [SLB_RUBOUT]        = "RUBOUT",
+    [SLB_S]             = "S",
+    [SLB_F]             = "F",
+    [SLB_H]             = "H",
+    [SLB_K]             = "K",
+    [SLB_SEMICOLON]     = ";",
+    [SLB_RETURN]        = "RETURN",
+    [SLB_COMPLETE]      = "COMPLETE",
+    [SLB_NETWORK]       = "NETWORK",
+    [SLB_A]             = "A",
+    [SLB_D]             = "D",
+    [SLB_G]             = "G",
+    [SLB_J]             = "J",
+    [SLB_L]             = "L",
+    [SLB_APOSTROPHE]    = "'",
+    [SLB_LINE]          = "LINE",
+    [SLB_FUNCTION]      = "FUNCTION",
+    [SLB_W]             = "W",
+    [SLB_R]             = "R",
+    [SLB_Y]             = "Y",
+    [SLB_I]             = "I",
+    [SLB_P]             = "P",
+    [SLB_RPAREN]        = ")",
+    [SLB_PAGE]          = "PAGE",
+    [SLB_TAB]           = "TAB",
+    [SLB_Q]             = "Q",
+    [SLB_E]             = "E",
+    [SLB_T]             = "T",
+    [SLB_U]             = "U",
+    [SLB_O]             = "O",
+    [SLB_LPAREN]        = "(",
+    [SLB_BACKSPACE]     = "BS",
+    [SLB_COLON]         = ":",
+    [SLB_2]             = "2",
+    [SLB_4]             = "4",
+    [SLB_6]             = "6",
+    [SLB_8]             = "8",
+    [SLB_0]             = "0",
+    [SLB_EQUALS]        = "=",
+    [SLB_BACKSLASH]     = "\\",
+    [SLB_1]             = "1",
+    [SLB_3]             = "3",
+    [SLB_5]             = "5",
+    [SLB_7]             = "7",
+    [SLB_9]             = "9",
+    [SLB_MINUS]         = "-",
+    [SLB_GRAVE]         = "`",
+    [SLB_BAR]           = "|",
+    [SLB_ESCAPE]        = "ESC",
+    [SLB_REFRESH]       = "REFRESH",
+    [SLB_SQUARE]        = "SQUARE",
+    [SLB_CIRCLE]        = "CIRCLE",
+    [SLB_TRIANGLE]      = "TRIANGLE",
+    [SLB_CLEAR_INPUT]   = "CLEAR",
+    [SLB_SUSPEND]       = "SUSPEND",
+    [SLB_RESUME]        = "RESUME"
+};
+
+const char *ivory_keymap_slb_name(uint8_t slb_code) {
+    if (slb_code >= (uint8_t)SLB_KEY_COUNT) {
+        return NULL;
+    }
+    return k_slb_names[slb_code];
+}
+
+static const char *compact_scancode_name(SDL_Scancode sc) {
+    switch (sc) {
+    case SDL_SCANCODE_A:              return "A";
+    case SDL_SCANCODE_B:              return "B";
+    case SDL_SCANCODE_C:              return "C";
+    case SDL_SCANCODE_D:              return "D";
+    case SDL_SCANCODE_E:              return "E";
+    case SDL_SCANCODE_F:              return "F";
+    case SDL_SCANCODE_G:              return "G";
+    case SDL_SCANCODE_H:              return "H";
+    case SDL_SCANCODE_I:              return "I";
+    case SDL_SCANCODE_J:              return "J";
+    case SDL_SCANCODE_K:              return "K";
+    case SDL_SCANCODE_L:              return "L";
+    case SDL_SCANCODE_M:              return "M";
+    case SDL_SCANCODE_N:              return "N";
+    case SDL_SCANCODE_O:              return "O";
+    case SDL_SCANCODE_P:              return "P";
+    case SDL_SCANCODE_Q:              return "Q";
+    case SDL_SCANCODE_R:              return "R";
+    case SDL_SCANCODE_S:              return "S";
+    case SDL_SCANCODE_T:              return "T";
+    case SDL_SCANCODE_U:              return "U";
+    case SDL_SCANCODE_V:              return "V";
+    case SDL_SCANCODE_W:              return "W";
+    case SDL_SCANCODE_X:              return "X";
+    case SDL_SCANCODE_Y:              return "Y";
+    case SDL_SCANCODE_Z:              return "Z";
+
+    case SDL_SCANCODE_1:              return "1";
+    case SDL_SCANCODE_2:              return "2";
+    case SDL_SCANCODE_3:              return "3";
+    case SDL_SCANCODE_4:              return "4";
+    case SDL_SCANCODE_5:              return "5";
+    case SDL_SCANCODE_6:              return "6";
+    case SDL_SCANCODE_7:              return "7";
+    case SDL_SCANCODE_8:              return "8";
+    case SDL_SCANCODE_9:              return "9";
+    case SDL_SCANCODE_0:              return "0";
+
+    case SDL_SCANCODE_RETURN:         return "Ret";
+    case SDL_SCANCODE_ESCAPE:         return "Esc";
+    case SDL_SCANCODE_BACKSPACE:      return "Bksp";
+    case SDL_SCANCODE_TAB:            return "Tab";
+    case SDL_SCANCODE_SPACE:          return "Spc";
+    case SDL_SCANCODE_MINUS:          return "-";
+    case SDL_SCANCODE_EQUALS:         return "=";
+    case SDL_SCANCODE_LEFTBRACKET:    return "[";
+    case SDL_SCANCODE_RIGHTBRACKET:   return "]";
+    case SDL_SCANCODE_BACKSLASH:      return "\\";
+    case SDL_SCANCODE_NONUSBACKSLASH: return "Iso\\";
+    case SDL_SCANCODE_SEMICOLON:      return ";";
+    case SDL_SCANCODE_APOSTROPHE:     return "'";
+    case SDL_SCANCODE_GRAVE:          return "`";
+    case SDL_SCANCODE_COMMA:          return ",";
+    case SDL_SCANCODE_PERIOD:         return ".";
+    case SDL_SCANCODE_SLASH:          return "/";
+
+    case SDL_SCANCODE_CAPSLOCK:       return "Caps";
+    case SDL_SCANCODE_LSHIFT:         return "LShift";
+    case SDL_SCANCODE_RSHIFT:         return "RShift";
+    case SDL_SCANCODE_LCTRL:          return "LCtrl";
+    case SDL_SCANCODE_RCTRL:          return "RCtrl";
+    case SDL_SCANCODE_LALT:           return "LAlt";
+    case SDL_SCANCODE_RALT:           return "RAlt";
+    case SDL_SCANCODE_LGUI:           return "LGui";
+    case SDL_SCANCODE_RGUI:           return "RGui";
+    case SDL_SCANCODE_APPLICATION:    return "Menu";
+    case SDL_SCANCODE_MENU:           return "Menu";
+
+    case SDL_SCANCODE_F1:             return "F1";
+    case SDL_SCANCODE_F2:             return "F2";
+    case SDL_SCANCODE_F3:             return "F3";
+    case SDL_SCANCODE_F4:             return "F4";
+    case SDL_SCANCODE_F5:             return "F5";
+    case SDL_SCANCODE_F6:             return "F6";
+    case SDL_SCANCODE_F7:             return "F7";
+    case SDL_SCANCODE_F8:             return "F8";
+    case SDL_SCANCODE_F9:             return "F9";
+    case SDL_SCANCODE_F10:            return "F10";
+    case SDL_SCANCODE_F11:            return "F11";
+    case SDL_SCANCODE_F12:            return "F12";
+    case SDL_SCANCODE_F13:            return "F13";
+    case SDL_SCANCODE_F14:            return "F14";
+    case SDL_SCANCODE_F15:            return "F15";
+    case SDL_SCANCODE_F21:            return "F21";
+
+    case SDL_SCANCODE_PRINTSCREEN:    return "PrtSc";
+    case SDL_SCANCODE_SCROLLLOCK:     return "ScrLk";
+    case SDL_SCANCODE_PAUSE:          return "Pause";
+    case SDL_SCANCODE_INSERT:         return "Ins";
+    case SDL_SCANCODE_HOME:           return "Home";
+    case SDL_SCANCODE_PAGEUP:         return "PgUp";
+    case SDL_SCANCODE_DELETE:         return "Del";
+    case SDL_SCANCODE_END:            return "End";
+    case SDL_SCANCODE_PAGEDOWN:       return "PgDn";
+    case SDL_SCANCODE_RIGHT:          return "Right";
+    case SDL_SCANCODE_LEFT:           return "Left";
+    case SDL_SCANCODE_DOWN:           return "Down";
+    case SDL_SCANCODE_UP:             return "Up";
+    case SDL_SCANCODE_NUMLOCKCLEAR:   return "NumLk";
+    case SDL_SCANCODE_CLEAR:          return "Clr";
+
+    case SDL_SCANCODE_KP_DIVIDE:      return "KP/";
+    case SDL_SCANCODE_KP_MULTIPLY:    return "KP*";
+    case SDL_SCANCODE_KP_MINUS:       return "KP-";
+    case SDL_SCANCODE_KP_PLUS:        return "KP+";
+    case SDL_SCANCODE_KP_ENTER:       return "KPEnt";
+    case SDL_SCANCODE_KP_1:           return "KP1";
+    case SDL_SCANCODE_KP_2:           return "KP2";
+    case SDL_SCANCODE_KP_3:           return "KP3";
+    case SDL_SCANCODE_KP_4:           return "KP4";
+    case SDL_SCANCODE_KP_5:           return "KP5";
+    case SDL_SCANCODE_KP_6:           return "KP6";
+    case SDL_SCANCODE_KP_7:           return "KP7";
+    case SDL_SCANCODE_KP_8:           return "KP8";
+    case SDL_SCANCODE_KP_9:           return "KP9";
+    case SDL_SCANCODE_KP_0:           return "KP0";
+    case SDL_SCANCODE_KP_PERIOD:      return "KP.";
+    case SDL_SCANCODE_KP_EQUALS:      return "KP=";
+
+    case SDL_SCANCODE_HELP:           return "Help";
+    case SDL_SCANCODE_SELECT:         return "Sel";
+    case SDL_SCANCODE_STOP:           return "Stop";
+    case SDL_SCANCODE_CANCEL:         return "Cncl";
+    default:                          return NULL;
+    }
+}
+
+static bool write_host_label(char *out_label, size_t cap, const char *prefix, const char *name) {
+    if (out_label == NULL || cap == 0U) {
+        return true;
+    }
+    if (prefix != NULL && prefix[0] != '\0') {
+        (void)snprintf(out_label, cap, "%s%s", prefix, name);
+    } else {
+        (void)snprintf(out_label, cap, "%s", name);
+    }
+    return true;
+}
+
+static const char *nxp_ascii_hint_for_slb(uint8_t slb_code) {
+    switch (slb_code) {
+    case SLB_ABORT:       return "C-_ A";
+    case SLB_BACKSPACE:   return "C-_ B";
+    case SLB_COMPLETE:    return "C-_ C";
+    case SLB_END:         return "C-_ E";
+    case SLB_REFRESH:     return "C-_ F";
+    case SLB_HELP:        return "C-_ H";
+    case SLB_CLEAR_INPUT: return "C-_ I";
+    case SLB_LINE:        return "C-_ L";
+    case SLB_NETWORK:     return "C-_ N";
+    case SLB_PAGE:        return "C-_ P";
+    case SLB_RESUME:      return "C-_ R";
+    case SLB_SUSPEND:     return "C-_ S";
+    case SLB_ESCAPE:      return "C-_ X";
+    case SLB_SCROLL:      return "C-_ Spc";
+    case SLB_SQUARE:      return "C-_ 1";
+    case SLB_CIRCLE:      return "C-_ 2";
+    case SLB_SELECT:      return "C-_ @";
+    case SLB_TRIANGLE:    return "C-_ 3";
+    case SLB_FUNCTION:    return "C-_ #";
+    case SLB_LEFT_SYMBOL: return "C-_ _";
+    case SLB_LEFT_HYPER:  return "C-\\";
+    default:              return NULL;
+    }
+}
+
+bool ivory_keymap_find_host_key(IvoryKeymapId profile, uint8_t slb_code,
+                                char *out_label, size_t cap) {
+    if (out_label != NULL && cap > 0U) {
+        out_label[0] = '\0';
+    }
+    if ((int)profile < 0 || (int)profile >= IVORY_KEYMAP_COUNT ||
+        slb_code >= (uint8_t)SLB_KEY_COUNT) {
+        return false;
+    }
+
+    /*
+     * Priority-tiered reverse lookup so standard host keys (main typing,
+     * modifiers, F1..F15, standard nav) win over keypad/ISO/exotic aliases,
+     * and X11 Shift+F1..F12 dual-legends are surfaced cleanly.
+     */
+    static const SDL_Scancode k_tier1_primary[] = {
+        SDL_SCANCODE_A, SDL_SCANCODE_B, SDL_SCANCODE_C, SDL_SCANCODE_D,
+        SDL_SCANCODE_E, SDL_SCANCODE_F, SDL_SCANCODE_G, SDL_SCANCODE_H,
+        SDL_SCANCODE_I, SDL_SCANCODE_J, SDL_SCANCODE_K, SDL_SCANCODE_L,
+        SDL_SCANCODE_M, SDL_SCANCODE_N, SDL_SCANCODE_O, SDL_SCANCODE_P,
+        SDL_SCANCODE_Q, SDL_SCANCODE_R, SDL_SCANCODE_S, SDL_SCANCODE_T,
+        SDL_SCANCODE_U, SDL_SCANCODE_V, SDL_SCANCODE_W, SDL_SCANCODE_X,
+        SDL_SCANCODE_Y, SDL_SCANCODE_Z,
+        SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_3, SDL_SCANCODE_4,
+        SDL_SCANCODE_5, SDL_SCANCODE_6, SDL_SCANCODE_7, SDL_SCANCODE_8,
+        SDL_SCANCODE_9, SDL_SCANCODE_0,
+        SDL_SCANCODE_RETURN, SDL_SCANCODE_ESCAPE, SDL_SCANCODE_BACKSPACE,
+        SDL_SCANCODE_TAB, SDL_SCANCODE_SPACE, SDL_SCANCODE_MINUS,
+        SDL_SCANCODE_EQUALS, SDL_SCANCODE_LEFTBRACKET, SDL_SCANCODE_RIGHTBRACKET,
+        SDL_SCANCODE_BACKSLASH, SDL_SCANCODE_SEMICOLON, SDL_SCANCODE_APOSTROPHE,
+        SDL_SCANCODE_GRAVE, SDL_SCANCODE_COMMA, SDL_SCANCODE_PERIOD,
+        SDL_SCANCODE_SLASH,
+        SDL_SCANCODE_CAPSLOCK,
+        SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT,
+        SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL,
+        SDL_SCANCODE_LALT, SDL_SCANCODE_RALT,
+        SDL_SCANCODE_LGUI, SDL_SCANCODE_RGUI,
+        SDL_SCANCODE_APPLICATION,
+        SDL_SCANCODE_F1, SDL_SCANCODE_F2, SDL_SCANCODE_F3, SDL_SCANCODE_F4,
+        SDL_SCANCODE_F5, SDL_SCANCODE_F6, SDL_SCANCODE_F7, SDL_SCANCODE_F8,
+        SDL_SCANCODE_F9, SDL_SCANCODE_F10, SDL_SCANCODE_F11, SDL_SCANCODE_F12,
+        SDL_SCANCODE_F13, SDL_SCANCODE_F14, SDL_SCANCODE_F15,
+        SDL_SCANCODE_INSERT, SDL_SCANCODE_DELETE,
+        SDL_SCANCODE_HOME, SDL_SCANCODE_END,
+        SDL_SCANCODE_PAGEUP, SDL_SCANCODE_PAGEDOWN,
+        SDL_SCANCODE_PRINTSCREEN, SDL_SCANCODE_SCROLLLOCK, SDL_SCANCODE_PAUSE,
+        SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT, SDL_SCANCODE_UP, SDL_SCANCODE_DOWN
+    };
+
+    /* Tier 1: unshifted primary keys */
+    for (size_t i = 0U; i < sizeof(k_tier1_primary) / sizeof(k_tier1_primary[0]); ++i) {
+        SDL_Scancode sc = k_tier1_primary[i];
+        SlbPair pair = lookup_profile_pair(profile, sc);
+        if (pair.normal == (int8_t)slb_code) {
+            const char *nm = compact_scancode_name(sc);
+            if (nm != NULL) {
+                return write_host_label(out_label, cap, NULL, nm);
+            }
+        }
+    }
+
+    /* Tier 2: shifted dual-legend on F1..F12 */
+    for (int sc_i = (int)SDL_SCANCODE_F1; sc_i <= (int)SDL_SCANCODE_F12; ++sc_i) {
+        SDL_Scancode sc = (SDL_Scancode)sc_i;
+        SlbPair pair = lookup_profile_pair(profile, sc);
+        if (pair.shifted != pair.normal && pair.shifted == (int8_t)slb_code) {
+            const char *nm = compact_scancode_name(sc);
+            if (nm != NULL) {
+                return write_host_label(out_label, cap, "S+", nm);
+            }
+        }
+    }
+
+    /* Tier 3: keypad keys (unshifted first, then shifted) */
+    static const SDL_Scancode k_tier3_keypad[] = {
+        SDL_SCANCODE_KP_DIVIDE, SDL_SCANCODE_KP_MULTIPLY,
+        SDL_SCANCODE_KP_MINUS, SDL_SCANCODE_KP_PLUS, SDL_SCANCODE_KP_ENTER,
+        SDL_SCANCODE_KP_0, SDL_SCANCODE_KP_1, SDL_SCANCODE_KP_2,
+        SDL_SCANCODE_KP_3, SDL_SCANCODE_KP_4, SDL_SCANCODE_KP_5,
+        SDL_SCANCODE_KP_6, SDL_SCANCODE_KP_7, SDL_SCANCODE_KP_8,
+        SDL_SCANCODE_KP_9, SDL_SCANCODE_KP_PERIOD, SDL_SCANCODE_KP_EQUALS,
+        SDL_SCANCODE_NUMLOCKCLEAR
+    };
+    for (size_t i = 0U; i < sizeof(k_tier3_keypad) / sizeof(k_tier3_keypad[0]); ++i) {
+        SDL_Scancode sc = k_tier3_keypad[i];
+        SlbPair pair = lookup_profile_pair(profile, sc);
+        if (pair.normal == (int8_t)slb_code) {
+            const char *nm = compact_scancode_name(sc);
+            if (nm != NULL) {
+                return write_host_label(out_label, cap, NULL, nm);
+            }
+        }
+    }
+    for (size_t i = 0U; i < sizeof(k_tier3_keypad) / sizeof(k_tier3_keypad[0]); ++i) {
+        SDL_Scancode sc = k_tier3_keypad[i];
+        SlbPair pair = lookup_profile_pair(profile, sc);
+        if (pair.shifted != pair.normal && pair.shifted == (int8_t)slb_code) {
+            const char *nm = compact_scancode_name(sc);
+            if (nm != NULL) {
+                return write_host_label(out_label, cap, "S+", nm);
+            }
+        }
+    }
+
+    /* Tier 4: remaining scancodes (ISO \, F21, Help, Select, Clear, Menu, etc.) */
+    for (uint32_t sc_u = 0U; sc_u < 512U; ++sc_u) {
+        SDL_Scancode sc = (SDL_Scancode)sc_u;
+        SlbPair pair = lookup_profile_pair(profile, sc);
+        if (pair.normal == (int8_t)slb_code) {
+            const char *nm = compact_scancode_name(sc);
+            if (nm != NULL) {
+                return write_host_label(out_label, cap, NULL, nm);
+            }
+        }
+    }
+
+    /* Tier 5: NXP ASCII Ctrl-_ prefix hints */
+    if (profile == IVORY_KEYMAP_NXP_ASCII) {
+        const char *hint = nxp_ascii_hint_for_slb(slb_code);
+        if (hint != NULL) {
+            return write_host_label(out_label, cap, NULL, hint);
+        }
+    }
+
+    return false;
+}
+
+bool ivory_keymap_ascii_to_slb(char ch, uint8_t *out_slb, bool *out_need_shift) {
+    uint8_t slb = 0U;
+    bool shift = false;
+
+    if (ch >= 'a' && ch <= 'z') {
+        static const uint8_t k_alpha[26] = {
+            SLB_A, SLB_B, SLB_C, SLB_D, SLB_E, SLB_F, SLB_G, SLB_H, SLB_I,
+            SLB_J, SLB_K, SLB_L, SLB_M, SLB_N, SLB_O, SLB_P, SLB_Q, SLB_R,
+            SLB_S, SLB_T, SLB_U, SLB_V, SLB_W, SLB_X, SLB_Y, SLB_Z
+        };
+        slb = k_alpha[(unsigned char)(ch - 'a')];
+    } else if (ch >= 'A' && ch <= 'Z') {
+        static const uint8_t k_alpha[26] = {
+            SLB_A, SLB_B, SLB_C, SLB_D, SLB_E, SLB_F, SLB_G, SLB_H, SLB_I,
+            SLB_J, SLB_K, SLB_L, SLB_M, SLB_N, SLB_O, SLB_P, SLB_Q, SLB_R,
+            SLB_S, SLB_T, SLB_U, SLB_V, SLB_W, SLB_X, SLB_Y, SLB_Z
+        };
+        slb = k_alpha[(unsigned char)(ch - 'A')];
+        shift = true;
+    } else if (ch >= '0' && ch <= '9') {
+        static const uint8_t k_digits[10] = {
+            SLB_0, SLB_1, SLB_2, SLB_3, SLB_4, SLB_5, SLB_6, SLB_7, SLB_8, SLB_9
+        };
+        slb = k_digits[(unsigned char)(ch - '0')];
+    } else {
+        switch ((unsigned char)ch) {
+        case ' ':  slb = SLB_SPACE;      shift = false; break;
+        case '\n':
+        case '\r': slb = SLB_RETURN;     shift = false; break;
+        case '\t': slb = SLB_TAB;        shift = false; break;
+        case '\b': slb = SLB_RUBOUT;     shift = false; break;
+        case 0x1B: slb = SLB_ESCAPE;     shift = false; break;
+
+        /* Authentic Symbolics *symbolics-keyboard-mapping* punctuation */
+        case '!':  slb = SLB_1;          shift = true;  break;
+        case '@':  slb = SLB_2;          shift = true;  break;
+        case '#':  slb = SLB_3;          shift = true;  break;
+        case '$':  slb = SLB_4;          shift = true;  break;
+        case '%':  slb = SLB_5;          shift = true;  break;
+        case '^':  slb = SLB_6;          shift = true;  break;
+        case '&':  slb = SLB_7;          shift = true;  break;
+        case '*':  slb = SLB_8;          shift = true;  break;
+        case '(':  slb = SLB_LPAREN;     shift = false; break; /* Unshifted on Symbolics */
+        case ')':  slb = SLB_RPAREN;     shift = false; break; /* Unshifted on Symbolics */
+        case '[':  slb = SLB_LPAREN;     shift = true;  break;
+        case ']':  slb = SLB_RPAREN;     shift = true;  break;
+        case ':':  slb = SLB_COLON;      shift = false; break; /* Unshifted on Symbolics */
+        case ';':  slb = SLB_SEMICOLON;  shift = false; break;
+        case '\'': slb = SLB_APOSTROPHE; shift = false; break;
+        case '"':  slb = SLB_APOSTROPHE; shift = true;  break;
+        case ',':  slb = SLB_COMMA;      shift = false; break;
+        case '<':  slb = SLB_COMMA;      shift = true;  break;
+        case '.':  slb = SLB_PERIOD;     shift = false; break;
+        case '>':  slb = SLB_PERIOD;     shift = true;  break;
+        case '/':  slb = SLB_SLASH;      shift = false; break;
+        case '?':  slb = SLB_SLASH;      shift = true;  break;
+        case '-':  slb = SLB_MINUS;      shift = false; break;
+        case '_':  slb = SLB_MINUS;      shift = true;  break;
+        case '=':  slb = SLB_EQUALS;     shift = false; break;
+        case '+':  slb = SLB_EQUALS;     shift = true;  break;
+        case '`':  slb = SLB_GRAVE;      shift = false; break;
+        case '~':  slb = SLB_GRAVE;      shift = true;  break;
+        case '\\': slb = SLB_BACKSLASH;  shift = false; break;
+        case '{':  slb = SLB_BACKSLASH;  shift = true;  break;
+        case '|':  slb = SLB_BAR;        shift = false; break;
+        case '}':  slb = SLB_BAR;        shift = true;  break;
+        default:
+            return false;
+        }
+    }
+
+    if (out_slb != NULL) {
+        *out_slb = slb;
+    }
+    if (out_need_shift != NULL) {
+        *out_need_shift = shift;
+    }
+    return true;
 }

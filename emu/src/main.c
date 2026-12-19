@@ -1390,6 +1390,12 @@ typedef struct EmuRuntime {
     atomic_int            ctl_waiters;
     atomic_bool           stop_requested;
     atomic_bool           emu_done;
+
+    /* Main-Thread owned FrameThrower AVP video-in/out streams */
+    FtVideoInput         *ft_vin;
+    FtVideoOut           *ft_vout;
+    uint64_t              ft_vin_last_us;
+    uint32_t              ft_grad_seq;
 } EmuRuntime;
 
 static void rt_signal_stop(EmuRuntime *rt) {
@@ -3521,6 +3527,250 @@ static bool ui_cb_save_bug_report(void *ctx, const char *path, char *err_buf, si
     return true;
 }
 
+static bool ui_str_ieq(const char *a, const char *b) {
+    if (!a || !b) {
+        return false;
+    }
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool ui_cb_reconfigure_ft_video_in(void *ctx, const char *spec,
+                                          char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->rt || !uctx->board || !uctx->mcfg) {
+        ui_set_err(err_buf, err_cap, "runtime unavailable");
+        return false;
+    }
+    const char *s = (spec != NULL) ? spec : "";
+    const IvoryCoreApi *api = (uctx->core_loader != NULL) ? uctx->core_loader->api : NULL;
+
+    if (s[0] == '\0' || ui_str_ieq(s, "bars")) {
+        if (uctx->rt->ft_vin != NULL) {
+            ft_video_in_close(uctx->rt->ft_vin);
+            uctx->rt->ft_vin = NULL;
+        }
+        if (api && api->vme_framethrower_set_video_frame) {
+            ui_cb_lock_state(uctx);
+            (void)api->vme_framethrower_set_video_frame(uctx->board, NULL, 0U, 0U, 0U);
+            ui_cb_unlock_state(uctx);
+        }
+        snprintf(uctx->mcfg->framethrower_video_in, sizeof(uctx->mcfg->framethrower_video_in),
+                 "%s", "bars");
+        return true;
+    }
+
+    if (ui_str_ieq(s, "gradient")) {
+        if (uctx->rt->ft_vin != NULL) {
+            ft_video_in_close(uctx->rt->ft_vin);
+            uctx->rt->ft_vin = NULL;
+        }
+        if (api && api->vme_framethrower_set_video_frame) {
+            const uint32_t gw = 640U, gh = 480U;
+            uint32_t *grad = (uint32_t *)malloc((size_t)gw * (size_t)gh * sizeof(uint32_t));
+            if (grad == NULL) {
+                ui_set_err(err_buf, err_cap, "out of memory generating gradient frame");
+                return false;
+            }
+            for (uint32_t y = 0U; y < gh; y++) {
+                uint8_t g = (uint8_t)((y * 255U) / (gh - 1U));
+                for (uint32_t x = 0U; x < gw; x++) {
+                    uint8_t r = (uint8_t)((x * 255U) / (gw - 1U));
+                    uint8_t b = (uint8_t)((((x >> 5) ^ (y >> 5)) & 1U) ? 200U : 48U);
+                    grad[y * gw + x] = 0xFF000000U | ((uint32_t)r << 16) |
+                                       ((uint32_t)g << 8) | (uint32_t)b;
+                }
+            }
+            uctx->rt->ft_grad_seq++;
+            ui_cb_lock_state(uctx);
+            (void)api->vme_framethrower_set_video_frame(uctx->board, grad, gw, gh,
+                                                        uctx->rt->ft_grad_seq);
+            ui_cb_unlock_state(uctx);
+            free(grad);
+        }
+        snprintf(uctx->mcfg->framethrower_video_in, sizeof(uctx->mcfg->framethrower_video_in),
+                 "%s", "gradient");
+        return true;
+    }
+
+    char open_err[256] = "";
+    FtVideoInput *new_vin = ft_video_in_open(s, open_err, sizeof(open_err));
+    if (new_vin == NULL) {
+        ui_set_err(err_buf, err_cap, open_err[0] != '\0' ? open_err : "failed to open video-in source");
+        return false;
+    }
+    if (uctx->rt->ft_vin != NULL) {
+        ft_video_in_close(uctx->rt->ft_vin);
+    }
+    uctx->rt->ft_vin = new_vin;
+    uctx->rt->ft_vin_last_us = emu_mono_ns() / UINT64_C(1000);
+    if (api && api->vme_framethrower_set_video_frame) {
+        const uint32_t *vrgba = NULL;
+        uint32_t vw = 0U, vh = 0U, vseq = 0U;
+        if (ft_video_in_poll(new_vin, 0U, &vrgba, &vw, &vh, &vseq)) {
+            ui_cb_lock_state(uctx);
+            (void)api->vme_framethrower_set_video_frame(uctx->board, vrgba, vw, vh, vseq);
+            ui_cb_unlock_state(uctx);
+        }
+    }
+    snprintf(uctx->mcfg->framethrower_video_in, sizeof(uctx->mcfg->framethrower_video_in),
+             "%.511s", s);
+    return true;
+}
+
+static bool ui_cb_reconfigure_ft_video_out(void *ctx, const char *spec,
+                                           char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->rt || !uctx->mcfg) {
+        ui_set_err(err_buf, err_cap, "runtime unavailable");
+        return false;
+    }
+    const char *s = (spec != NULL) ? spec : "";
+    if (uctx->rt->ft_vout != NULL) {
+        ft_video_out_close(uctx->rt->ft_vout);
+        uctx->rt->ft_vout = NULL;
+    }
+    if (s[0] == '\0') {
+        uctx->mcfg->framethrower_video_out[0] = '\0';
+        return true;
+    }
+    char open_err[256] = "";
+    FtVideoOut *new_vout = ft_video_out_open(s, 30U, open_err, sizeof(open_err));
+    if (new_vout == NULL) {
+        ui_set_err(err_buf, err_cap, open_err[0] != '\0' ? open_err : "failed to open video-out stream");
+        return false;
+    }
+    uctx->rt->ft_vout = new_vout;
+    snprintf(uctx->mcfg->framethrower_video_out, sizeof(uctx->mcfg->framethrower_video_out),
+             "%.511s", s);
+    return true;
+}
+
+static bool ui_cb_get_ft_status(void *ctx, FrameThrowerStatus *out) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !out || !uctx->board || !uctx->core_loader || !uctx->core_loader->api ||
+        !uctx->core_loader->api->vme_framethrower_get_status) {
+        return false;
+    }
+    ui_cb_lock_state(uctx);
+    bool ok = uctx->core_loader->api->vme_framethrower_get_status(uctx->board, out);
+    ui_cb_unlock_state(uctx);
+    return ok;
+}
+
+static uint16_t ui_cb_get_ft_video_in_bound_port(void *ctx) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->rt || !uctx->rt->ft_vin) {
+        return 0U;
+    }
+    return ft_video_in_bound_port(uctx->rt->ft_vin);
+}
+
+static bool ui_cb_is_ft_video_out_active(void *ctx) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    return (uctx != NULL && uctx->rt != NULL && uctx->rt->ft_vout != NULL);
+}
+
+static void ui_cb_toggle_color_monitor(void *ctx) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->board) {
+        return;
+    }
+    bool vis = sdl_console_is_color_head_visible(&uctx->board->console, 0U);
+    sdl_console_set_color_head_visible(&uctx->board->console, 0U, !vis);
+}
+
+static bool ui_cb_save_color_screenshot(void *ctx, const char *path,
+                                        char *err_buf, size_t err_cap) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !path || path[0] == '\0') {
+        ui_set_err(err_buf, err_cap, "invalid arguments");
+        return false;
+    }
+    uint32_t w = 0U, h = 0U;
+    ui_cb_lock_state(uctx);
+    bool has_dim = main_video_rec_color_render(uctx, 0U, NULL, &w, &h, 0U);
+    if (!has_dim || w == 0U || h == 0U || w > 4096U || h > 4096U) {
+        ui_cb_unlock_state(uctx);
+        ui_set_err(err_buf, err_cap, "color display not active");
+        return false;
+    }
+    size_t npx = (size_t)w * (size_t)h;
+    uint32_t *argb = (uint32_t *)malloc(npx * sizeof(uint32_t));
+    if (argb == NULL) {
+        ui_cb_unlock_state(uctx);
+        ui_set_err(err_buf, err_cap, "out of memory");
+        return false;
+    }
+    bool rendered = main_video_rec_color_render(uctx, 0U, argb, &w, &h, (uint32_t)npx);
+    ui_cb_unlock_state(uctx);
+    if (!rendered) {
+        free(argb);
+        ui_set_err(err_buf, err_cap, "failed to render color framebuffer");
+        return false;
+    }
+    FILE *fp = fopen(path, "wb");
+    if (fp == NULL) {
+        free(argb);
+        ui_set_err(err_buf, err_cap, "failed to open output PPM file");
+        return false;
+    }
+    fprintf(fp, "P6\n%u %u\n255\n", w, h);
+    uint8_t *row = (uint8_t *)malloc((size_t)w * 3U);
+    bool ok = (row != NULL);
+    if (ok) {
+        for (uint32_t y = 0U; y < h; y++) {
+            const uint32_t *src = argb + (size_t)y * (size_t)w;
+            for (uint32_t x = 0U; x < w; x++) {
+                uint32_t p = src[x];
+                row[x * 3U + 0U] = (uint8_t)((p >> 16) & 0xFFU);
+                row[x * 3U + 1U] = (uint8_t)((p >> 8) & 0xFFU);
+                row[x * 3U + 2U] = (uint8_t)(p & 0xFFU);
+            }
+            if (fwrite(row, 1U, (size_t)w * 3U, fp) != (size_t)w * 3U) {
+                ok = false;
+                break;
+            }
+        }
+        free(row);
+    }
+    if (fclose(fp) != 0) {
+        ok = false;
+    }
+    free(argb);
+    if (!ok) {
+        ui_set_err(err_buf, err_cap, "failed writing color PPM file");
+        return false;
+    }
+    return true;
+}
+
+static void ui_cb_emit_slb_packet(void *ctx, uint16_t slb_packet) {
+    MainUiCtx *uctx = (MainUiCtx *)ctx;
+    if (!uctx || !uctx->board) {
+        return;
+    }
+    if (uctx->input_ctx != NULL) {
+        main_input_on_key(uctx->input_ctx, &uctx->board->console, slb_packet);
+        if (uctx->rt != NULL) {
+            emu_cond_broadcast(&uctx->rt->wake_cv);
+        }
+        return;
+    }
+    if (uctx->core_loader && uctx->core_loader->api) {
+        ui_cb_lock_state(uctx);
+        uctx->core_loader->api->console_hw_push_key(&uctx->board->console, slb_packet);
+        uctx->board->dma_service_pending |= 0x01U;
+        ui_cb_unlock_state(uctx);
+    }
+}
+
 static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const EmuCliConfig *cli) {
     if (!mcfg || !cli) {
         return;
@@ -4427,6 +4677,14 @@ int main(int argc, char **argv) {
         ui_host.take_screenshot = ui_cb_take_screenshot;
         ui_host.toggle_video_rec = ui_cb_toggle_video_rec;
         ui_host.save_bug_report = ui_cb_save_bug_report;
+        ui_host.reconfigure_ft_video_in = ui_cb_reconfigure_ft_video_in;
+        ui_host.reconfigure_ft_video_out = ui_cb_reconfigure_ft_video_out;
+        ui_host.get_ft_status = ui_cb_get_ft_status;
+        ui_host.get_ft_video_in_bound_port = ui_cb_get_ft_video_in_bound_port;
+        ui_host.is_ft_video_out_active = ui_cb_is_ft_video_out_active;
+        ui_host.toggle_color_monitor = ui_cb_toggle_color_monitor;
+        ui_host.save_color_screenshot = ui_cb_save_color_screenshot;
+        ui_host.emit_slb_packet = ui_cb_emit_slb_packet;
 
         ui_wb = ui_workbench_create(&ui_host);
         if (ui_wb) {
@@ -4725,20 +4983,20 @@ int main(int argc, char **argv) {
             }
 
             EmuThread emu_tid;
-            FtVideoInput *ft_vin = NULL;
-            FtVideoOut   *ft_vout = NULL;
-            uint64_t ft_vin_last_us = emu_mono_ns() / UINT64_C(1000);
+            rt.ft_vin = NULL;
+            rt.ft_vout = NULL;
+            rt.ft_vin_last_us = emu_mono_ns() / UINT64_C(1000);
             if (mcfg.vme_framethrower && mcfg.framethrower_avp_mask != 0U &&
                 mcfg.framethrower_video_in[0] != '\0') {
                 char vin_err[256];
                 vin_err[0] = '\0';
-                ft_vin = ft_video_in_open(mcfg.framethrower_video_in, vin_err, sizeof(vin_err));
-                if (!ft_vin && vin_err[0] != '\0') {
+                rt.ft_vin = ft_video_in_open(mcfg.framethrower_video_in, vin_err, sizeof(vin_err));
+                if (!rt.ft_vin && vin_err[0] != '\0') {
                     fprintf(stderr, "warning: %s (falling back to SMPTE bars)\n", vin_err);
-                } else if (ft_vin && core_loader.api && core_loader.api->vme_framethrower_set_video_frame) {
+                } else if (rt.ft_vin && core_loader.api && core_loader.api->vme_framethrower_set_video_frame) {
                     const uint32_t *vrgba = NULL;
                     uint32_t vw = 0U, vh = 0U, vseq = 0U;
-                    if (ft_video_in_poll(ft_vin, 0U, &vrgba, &vw, &vh, &vseq)) {
+                    if (ft_video_in_poll(rt.ft_vin, 0U, &vrgba, &vw, &vh, &vseq)) {
                         core_loader.api->vme_framethrower_set_video_frame(board, vrgba, vw, vh, vseq);
                     }
                 }
@@ -4746,9 +5004,9 @@ int main(int argc, char **argv) {
             if (mcfg.vme_framethrower && mcfg.framethrower_video_out[0] != '\0') {
                 char vout_err[256];
                 vout_err[0] = '\0';
-                ft_vout = ft_video_out_open(mcfg.framethrower_video_out, 30U,
-                                            vout_err, sizeof(vout_err));
-                if (!ft_vout && vout_err[0] != '\0') {
+                rt.ft_vout = ft_video_out_open(mcfg.framethrower_video_out, 30U,
+                                               vout_err, sizeof(vout_err));
+                if (!rt.ft_vout && vout_err[0] != '\0') {
                     fprintf(stderr, "warning: %s\n", vout_err);
                 }
             }
@@ -4804,7 +5062,7 @@ int main(int argc, char **argv) {
                     uint32_t hooks = 0U;
                     bool has_tasks = (script_ctx != NULL && emu_script_task_count(script_ctx) > 0U);
                     if (sdl_opened || dbg.active || script_ctx != NULL || pv_rpc_host != NULL ||
-                        ft_vin != NULL || ft_vout != NULL) {
+                        rt.ft_vin != NULL || rt.ft_vout != NULL) {
                         bool color_present_now[SDL_CONSOLE_MAX_COLOR_HEADS];
                         uint32_t *color_present_ptr[SDL_CONSOLE_MAX_COLOR_HEADS];
                         VmeDisplayInfo color_dinfo[SDL_CONSOLE_MAX_COLOR_HEADS];
@@ -4817,13 +5075,13 @@ int main(int argc, char **argv) {
                         if (sdl_opened) {
                             sdl_console_poll_events(&board->console);
                         }
-                        if (ft_vin && core_loader.api && core_loader.api->vme_framethrower_set_video_frame) {
+                        if (rt.ft_vin && core_loader.api && core_loader.api->vme_framethrower_set_video_frame) {
                             uint64_t now_us = emu_mono_ns() / UINT64_C(1000);
-                            uint64_t dt_us = (now_us >= ft_vin_last_us) ? (now_us - ft_vin_last_us) : 0U;
-                            ft_vin_last_us = now_us;
+                            uint64_t dt_us = (now_us >= rt.ft_vin_last_us) ? (now_us - rt.ft_vin_last_us) : 0U;
+                            rt.ft_vin_last_us = now_us;
                             const uint32_t *vrgba = NULL;
                             uint32_t vw = 0U, vh = 0U, vseq = 0U;
-                            if (ft_video_in_poll(ft_vin, dt_us, &vrgba, &vw, &vh, &vseq)) {
+                            if (ft_video_in_poll(rt.ft_vin, dt_us, &vrgba, &vw, &vh, &vseq)) {
                                 core_loader.api->vme_framethrower_set_video_frame(
                                     board, vrgba, vw, vh, vseq);
                             }
@@ -4847,7 +5105,7 @@ int main(int argc, char **argv) {
                                          host_input_has_pending(&rt);
                         bool tex_dirty = sdl_opened ? sdl_console_prepare_frame(&board->console, mem)
                                                     : false;
-                        if ((sdl_opened || ft_vout != NULL) && board->vme != NULL && core_loader.api != NULL) {
+                        if ((sdl_opened || rt.ft_vout != NULL) && board->vme != NULL && core_loader.api != NULL) {
                             MainVmeHeadDesc heads[SDL_CONSOLE_MAX_COLOR_HEADS];
                             uint32_t nheads = main_enum_vme_displays(core_loader.api, board->vme, heads);
                             for (uint32_t hi = 0U; hi < nheads; hi++) {
@@ -4900,9 +5158,9 @@ int main(int argc, char **argv) {
                         ui_ctx.lock_depth = 0;
                         rt_unlock_state(&rt, had_input || dbg_handled);
 
-                        if (ft_vout != NULL && color_present_now[0] && color_dinfo[0].active &&
+                        if (rt.ft_vout != NULL && color_present_now[0] && color_dinfo[0].active &&
                             color_present_ptr[0] != NULL) {
-                            (void)ft_video_out_write_frame(ft_vout, color_present_ptr[0],
+                            (void)ft_video_out_write_frame(rt.ft_vout, color_present_ptr[0],
                                                            color_dinfo[0].width,
                                                            color_dinfo[0].height);
                         }
@@ -4941,13 +5199,13 @@ int main(int argc, char **argv) {
                     }
                 }
             }
-            if (ft_vin) {
-                ft_video_in_close(ft_vin);
-                ft_vin = NULL;
+            if (rt.ft_vin) {
+                ft_video_in_close(rt.ft_vin);
+                rt.ft_vin = NULL;
             }
-            if (ft_vout) {
-                ft_video_out_close(ft_vout);
-                ft_vout = NULL;
+            if (rt.ft_vout) {
+                ft_video_out_close(rt.ft_vout);
+                rt.ft_vout = NULL;
             }
             rt_signal_stop(&rt);
             rt_lock_state(&rt);

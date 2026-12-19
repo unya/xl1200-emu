@@ -43,6 +43,8 @@ struct EmuScriptCtx {
     char            base_dir[512];
     EmuScriptAction actions[EMU_SCRIPT_MAX_ACTIONS];
     size_t          num_actions;
+    UiSoftKeyDef    soft_keys[EMU_SCRIPT_MAX_SOFT_KEYS];
+    size_t          num_soft_keys;
     char            last_error[512];
     bool            has_error;
 };
@@ -3363,6 +3365,258 @@ static const char g_s7_prelude[] =
  * Public Lifecycle & Execution API                                           *
  * ========================================================================== */
 
+static bool soft_key_name_match(const char *a, const char *b) {
+    if (!a || !b) {
+        return false;
+    }
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca == '_' || ca == ' ') ca = '-';
+        if (cb == '_' || cb == ' ') cb = '-';
+        if (tolower(ca) != tolower(cb)) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool resolve_soft_key_token(const char *tok, uint8_t *out_slb, bool *out_need_shift) {
+    if (!tok || tok[0] == '\0' || !out_slb) {
+        return false;
+    }
+    if (out_need_shift) {
+        *out_need_shift = false;
+    }
+    if (soft_key_name_match(tok, "ctrl") || soft_key_name_match(tok, "control") ||
+        soft_key_name_match(tok, "l-ctrl") || soft_key_name_match(tok, "l-control")) {
+        *out_slb = (uint8_t)SLB_LEFT_CONTROL;
+        return true;
+    }
+    if (soft_key_name_match(tok, "r-ctrl") || soft_key_name_match(tok, "r-control") ||
+        soft_key_name_match(tok, "rctrl")) {
+        *out_slb = (uint8_t)SLB_RIGHT_CONTROL;
+        return true;
+    }
+    if (soft_key_name_match(tok, "meta") || soft_key_name_match(tok, "l-meta")) {
+        *out_slb = (uint8_t)SLB_LEFT_META;
+        return true;
+    }
+    if (soft_key_name_match(tok, "r-meta") || soft_key_name_match(tok, "rmeta")) {
+        *out_slb = (uint8_t)SLB_RIGHT_META;
+        return true;
+    }
+    if (soft_key_name_match(tok, "super") || soft_key_name_match(tok, "l-super")) {
+        *out_slb = (uint8_t)SLB_LEFT_SUPER;
+        return true;
+    }
+    if (soft_key_name_match(tok, "r-super") || soft_key_name_match(tok, "rsuper")) {
+        *out_slb = (uint8_t)SLB_RIGHT_SUPER;
+        return true;
+    }
+    if (soft_key_name_match(tok, "hyper") || soft_key_name_match(tok, "l-hyper")) {
+        *out_slb = (uint8_t)SLB_LEFT_HYPER;
+        return true;
+    }
+    if (soft_key_name_match(tok, "r-hyper") || soft_key_name_match(tok, "rhyper")) {
+        *out_slb = (uint8_t)SLB_RIGHT_HYPER;
+        return true;
+    }
+    if (soft_key_name_match(tok, "shift") || soft_key_name_match(tok, "l-shift") ||
+        soft_key_name_match(tok, "sh")) {
+        *out_slb = (uint8_t)SLB_LEFT_SHIFT;
+        return true;
+    }
+    if (soft_key_name_match(tok, "r-shift") || soft_key_name_match(tok, "rshift")) {
+        *out_slb = (uint8_t)SLB_RIGHT_SHIFT;
+        return true;
+    }
+    if (soft_key_name_match(tok, "symbol") || soft_key_name_match(tok, "l-symbol")) {
+        *out_slb = (uint8_t)SLB_LEFT_SYMBOL;
+        return true;
+    }
+    if (soft_key_name_match(tok, "r-symbol") || soft_key_name_match(tok, "rsymbol")) {
+        *out_slb = (uint8_t)SLB_RIGHT_SYMBOL;
+        return true;
+    }
+    if (soft_key_name_match(tok, "clear") || soft_key_name_match(tok, "clear-input")) {
+        *out_slb = (uint8_t)SLB_CLEAR_INPUT;
+        return true;
+    }
+    if (soft_key_name_match(tok, "esc") || soft_key_name_match(tok, "escape")) {
+        *out_slb = (uint8_t)SLB_ESCAPE;
+        return true;
+    }
+    if (soft_key_name_match(tok, "ret") || soft_key_name_match(tok, "return") ||
+        soft_key_name_match(tok, "enter")) {
+        *out_slb = (uint8_t)SLB_RETURN;
+        return true;
+    }
+    if (soft_key_name_match(tok, "bs") || soft_key_name_match(tok, "backspace")) {
+        *out_slb = (uint8_t)SLB_BACKSPACE;
+        return true;
+    }
+    if (soft_key_name_match(tok, "del") || soft_key_name_match(tok, "rubout") ||
+        soft_key_name_match(tok, "delete")) {
+        *out_slb = (uint8_t)SLB_RUBOUT;
+        return true;
+    }
+    if (soft_key_name_match(tok, "spc") || soft_key_name_match(tok, "space")) {
+        *out_slb = (uint8_t)SLB_SPACE;
+        return true;
+    }
+    if (soft_key_name_match(tok, "func") || soft_key_name_match(tok, "function")) {
+        *out_slb = (uint8_t)SLB_FUNCTION;
+        return true;
+    }
+    if (soft_key_name_match(tok, "net") || soft_key_name_match(tok, "network")) {
+        *out_slb = (uint8_t)SLB_NETWORK;
+        return true;
+    }
+    if (soft_key_name_match(tok, "caps") || soft_key_name_match(tok, "caps-lock")) {
+        *out_slb = (uint8_t)SLB_CAPS_LOCK;
+        return true;
+    }
+    if (soft_key_name_match(tok, "mode") || soft_key_name_match(tok, "mode-lock")) {
+        *out_slb = (uint8_t)SLB_MODE_LOCK;
+        return true;
+    }
+
+    for (uint8_t code = 0U; code < (uint8_t)SLB_KEY_COUNT; code++) {
+        const char *name = ivory_keymap_slb_name(code);
+        if (name && soft_key_name_match(tok, name)) {
+            *out_slb = code;
+            return true;
+        }
+    }
+
+    if (tok[1] == '\0') {
+        bool need_shift = false;
+        if (ivory_keymap_ascii_to_slb(tok[0], out_slb, &need_shift)) {
+            if (out_need_shift) {
+                *out_need_shift = need_shift;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static s7_pointer scm_define_soft_key(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (!ctx) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, "define-soft-key: missing script context")));
+    }
+
+    UiSoftKeyDef def;
+    memset(&def, 0, sizeof(def));
+
+    s7_pointer p = args;
+    while (s7_is_pair(p)) {
+        s7_pointer k = s7_car(p);
+        p = s7_cdr(p);
+        if (!s7_is_pair(p)) {
+            return s7_wrong_number_of_args_error(sc, "define-soft-key", args);
+        }
+        s7_pointer v = s7_car(p);
+        p = s7_cdr(p);
+
+        if (kw_eq(sc, k, "label")) {
+            if (!s7_is_string(v)) {
+                return s7_wrong_type_arg_error(sc, "define-soft-key :label", 0, v, "string");
+            }
+            safe_copy(def.label, sizeof(def.label), s7_string(v));
+        } else if (kw_eq(sc, k, "sequence")) {
+            def.is_sequence = s7_boolean(sc, v);
+        } else if (kw_eq(sc, k, "slb")) {
+            if (!s7_is_pair(v)) {
+                return s7_wrong_type_arg_error(sc, "define-soft-key :slb", 0, v, "non-empty list");
+            }
+            def.count = 0U;
+            for (s7_pointer it = v; s7_is_pair(it); it = s7_cdr(it)) {
+                s7_pointer elem = s7_car(it);
+                if (!s7_is_integer(elem)) {
+                    return s7_wrong_type_arg_error(sc, "define-soft-key :slb", 0, elem, "integer");
+                }
+                s7_int code = s7_integer(elem);
+                if (code < 0 || code >= (s7_int)SLB_KEY_COUNT) {
+                    return s7_out_of_range_error(sc, "define-soft-key :slb", 0, elem, "0..87");
+                }
+                if (def.count < UI_SOFT_KEY_MAX_SLB) {
+                    def.slb_codes[def.count++] = (uint8_t)code;
+                }
+            }
+        } else if (kw_eq(sc, k, "keys")) {
+            if (!s7_is_pair(v)) {
+                return s7_wrong_type_arg_error(sc, "define-soft-key :keys", 0, v, "non-empty list");
+            }
+            def.count = 0U;
+            for (s7_pointer it = v; s7_is_pair(it); it = s7_cdr(it)) {
+                s7_pointer elem = s7_car(it);
+                uint8_t slb = 0U;
+                bool need_shift = false;
+                bool ok = false;
+                if (s7_is_integer(elem)) {
+                    s7_int code = s7_integer(elem);
+                    if (code >= 0 && code < (s7_int)SLB_KEY_COUNT) {
+                        slb = (uint8_t)code;
+                        ok = true;
+                    }
+                } else if (s7_is_character(elem)) {
+                    char ch = (char)s7_character(elem);
+                    ok = ivory_keymap_ascii_to_slb(ch, &slb, &need_shift);
+                } else if (s7_is_symbol(elem)) {
+                    ok = resolve_soft_key_token(s7_symbol_name(elem), &slb, &need_shift);
+                } else if (s7_is_string(elem)) {
+                    ok = resolve_soft_key_token(s7_string(elem), &slb, &need_shift);
+                }
+                if (!ok) {
+                    return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                                    s7_list(sc, 2, s7_make_string(sc, "define-soft-key: unknown key ~S"), elem));
+                }
+                if (need_shift && !def.is_sequence && def.count < UI_SOFT_KEY_MAX_SLB) {
+                    bool has_shift = false;
+                    for (uint8_t j = 0U; j < def.count; j++) {
+                        if (def.slb_codes[j] == (uint8_t)SLB_LEFT_SHIFT ||
+                            def.slb_codes[j] == (uint8_t)SLB_RIGHT_SHIFT) {
+                            has_shift = true;
+                            break;
+                        }
+                    }
+                    if (!has_shift) {
+                        def.slb_codes[def.count++] = (uint8_t)SLB_LEFT_SHIFT;
+                    }
+                }
+                if (def.count < UI_SOFT_KEY_MAX_SLB) {
+                    def.slb_codes[def.count++] = slb;
+                }
+            }
+        } else {
+            return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                            s7_list(sc, 2, s7_make_string(sc, "define-soft-key: unknown keyword ~S"), k));
+        }
+    }
+
+    if (def.label[0] == '\0' || def.count == 0U) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, "define-soft-key requires :label and :keys or :slb")));
+    }
+
+    for (size_t i = 0U; i < ctx->num_soft_keys; i++) {
+        if (strcmp(ctx->soft_keys[i].label, def.label) == 0) {
+            ctx->soft_keys[i] = def;
+            return s7_t(sc);
+        }
+    }
+    if (ctx->num_soft_keys >= EMU_SCRIPT_MAX_SOFT_KEYS) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, "define-soft-key: maximum 32 custom soft keys reached")));
+    }
+    ctx->soft_keys[ctx->num_soft_keys++] = def;
+    return s7_t(sc);
+}
+
 EmuScriptCtx *emu_script_create(EmuScriptHost *host, char *err_buf, size_t err_cap) {
     if (!host || !host->cfg) {
         set_err(err_buf, err_cap, "emu_script_create: host and host->cfg are required");
@@ -3387,6 +3641,8 @@ EmuScriptCtx *emu_script_create(EmuScriptHost *host, char *err_buf, size_t err_c
     s7_define_constant(sc, "*emu-%ctx*", s7_make_c_pointer(sc, ctx));
     s7_define_function(sc, "define-machine", scm_define_machine, 0, 0, true,
                        "(define-machine :key val ...) configure XL1200 hardware profile");
+    s7_define_function(sc, "define-soft-key", scm_define_soft_key, 0, 0, true,
+                       "(define-soft-key :label str :keys list [:sequence bool]) register custom keyboard soft-key");
     s7_define_function(sc, "emu/cmd", scm_emu_cmd, 1, 0, false,
                        "(emu/cmd str) execute debug_ctl command string");
     s7_define_function(sc, "emu/fep-create", scm_emu_fep_create, 2, 0, false,
@@ -3725,4 +3981,16 @@ bool emu_script_trigger_hotkey(EmuScriptCtx *sc, const char *hotkey,
         }
     }
     return false;
+}
+
+size_t emu_script_soft_key_count(const EmuScriptCtx *sc) {
+    return sc ? sc->num_soft_keys : 0U;
+}
+
+bool emu_script_soft_key_get(const EmuScriptCtx *sc, size_t idx, UiSoftKeyDef *out) {
+    if (!sc || !out || idx >= sc->num_soft_keys) {
+        return false;
+    }
+    *out = sc->soft_keys[idx];
+    return true;
 }

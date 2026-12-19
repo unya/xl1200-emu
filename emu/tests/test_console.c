@@ -20,6 +20,17 @@
 _Static_assert(sizeof(MerlinBoard) == 278528U, "MerlinBoard ABI size must stay 278528U");
 
 extern int32_t sdl_console_last_right_badge_left_x(void);
+extern void    sdl_console_test_compute_rect(float area_w, float area_h,
+                                             uint32_t fb_w, uint32_t fb_h,
+                                             Xl1200ScaleMode mode,
+                                             float *out_x, float *out_y,
+                                             float *out_w, float *out_h);
+extern bool    sdl_console_test_apply_crt(Xl1200CrtMode mode, uint32_t *argb,
+                                          uint8_t *phosphor, uint32_t width,
+                                          uint32_t vram_h);
+extern bool    sdl_console_test_release_hotkey_step(Xl1200ReleaseHotkey hk, bool reset,
+                                                    uint32_t scancode, bool is_down,
+                                                    bool is_repeat, bool mouse_down);
 
 static uint8_t polled_duscc_read(Xl1200Console *con, uint8_t reg) {
     console_hw_write(con, MERLIN_DUSCC_READ_PMA + (uint32_t)reg, 0U);
@@ -1410,6 +1421,258 @@ static void test_console_audio_callback_and_reset(void) {
     printf("PASS: test_console_audio_callback_and_reset\n");
 }
 
+static void test_display_scaling_modes(void) {
+    Xl1200Console con;
+    console_hw_init(&con, true);
+
+    /* Default scale mode + headless setter/getter + invalid rejection */
+    assert(sdl_console_get_scale_mode(&con) == XL1200_SCALE_LINEAR);
+    sdl_console_set_scale_mode(&con, XL1200_SCALE_NEAREST);
+    assert(sdl_console_get_scale_mode(&con) == XL1200_SCALE_NEAREST);
+    sdl_console_set_scale_mode(&con, XL1200_SCALE_INTEGER);
+    assert(sdl_console_get_scale_mode(&con) == XL1200_SCALE_INTEGER);
+    sdl_console_set_scale_mode(&con, (Xl1200ScaleMode)99);
+    assert(sdl_console_get_scale_mode(&con) == XL1200_SCALE_INTEGER);
+    sdl_console_resize_native_1x(&con); /* headless safe no-op */
+    sdl_console_resize_native_1x(NULL);
+
+    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+    /* NEAREST / LINEAR aspect-fit on 2560x1900 for 1024x874 */
+    sdl_console_test_compute_rect(2560.0f, 1900.0f, 1024U, 874U,
+                                  XL1200_SCALE_NEAREST, &x, &y, &w, &h);
+    assert(w > 2225.0f && w < 2227.0f);
+    assert(h > 1899.5f && h < 1900.5f);
+
+    /* INTEGER mode: floor(min(2560/1024, 1900/874)) = 2 -> exact 2048x1748 centered */
+    sdl_console_test_compute_rect(2560.0f, 1900.0f, 1024U, 874U,
+                                  XL1200_SCALE_INTEGER, &x, &y, &w, &h);
+    assert(w == 2048.0f && h == 1748.0f);
+    assert(x == 256.0f && y == 76.0f);
+
+    /* INTEGER mode: 1500x1200 -> 1x centered (1024x874) */
+    sdl_console_test_compute_rect(1500.0f, 1200.0f, 1024U, 874U,
+                                  XL1200_SCALE_INTEGER, &x, &y, &w, &h);
+    assert(w == 1024.0f && h == 874.0f);
+    assert(x == 238.0f && y == 163.0f);
+
+    /* INTEGER mode fallback when window < native (800x600 < 1024x874): aspect-fit */
+    float lx = 0.0f, ly = 0.0f, lw = 0.0f, lh = 0.0f;
+    sdl_console_test_compute_rect(800.0f, 600.0f, 1024U, 874U,
+                                  XL1200_SCALE_LINEAR, &lx, &ly, &lw, &lh);
+    sdl_console_test_compute_rect(800.0f, 600.0f, 1024U, 874U,
+                                  XL1200_SCALE_INTEGER, &x, &y, &w, &h);
+    assert(w == lw && h == lh && x == lx && y == ly);
+
+    /* Restore default */
+    sdl_console_set_scale_mode(&con, XL1200_SCALE_LINEAR);
+    printf("PASS: test_display_scaling_modes\n");
+}
+
+static void test_bw_crt_emulation_and_capture_isolation(void) {
+    MerlinBoard board;
+    memset(&board, 0, sizeof(board));
+    console_hw_init(&board.console, true);
+
+    /* 1. Default OFF + setter/getter + invalid rejection */
+    assert(sdl_console_get_crt_mode(&board.console) == XL1200_CRT_OFF);
+    sdl_console_set_crt_mode(&board.console, XL1200_CRT_SUBTLE);
+    assert(sdl_console_get_crt_mode(&board.console) == XL1200_CRT_SUBTLE);
+    sdl_console_set_crt_mode(&board.console, XL1200_CRT_AUTHENTIC);
+    assert(sdl_console_get_crt_mode(&board.console) == XL1200_CRT_AUTHENTIC);
+    sdl_console_set_crt_mode(&board.console, (Xl1200CrtMode)42);
+    assert(sdl_console_get_crt_mode(&board.console) == XL1200_CRT_AUTHENTIC);
+
+    /* 2. Authentic P4/P104 paper-white palette, persistence decay, beam softness, scanlines, vignette */
+    const uint32_t w = 64U;
+    const uint32_t h = 64U;
+    uint32_t *fb = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+    uint8_t *phos = (uint8_t *)calloc((size_t)w * (size_t)h, sizeof(uint8_t));
+    assert(fb != NULL && phos != NULL);
+
+    /* Fill with pure white -> CRT authentic pass */
+    for (size_t i = 0U; i < (size_t)w * (size_t)h; i++) {
+        fb[i] = UINT32_C(0xFFFFFFFF);
+    }
+    bool decaying = sdl_console_test_apply_crt(XL1200_CRT_AUTHENTIC, fb, phos, w, h);
+    assert(!decaying);
+    assert(phos[(size_t)(h / 2U) * w + (w / 2U)] == 255U);
+
+    /* Center pixel (even row): warm paper-white #F3F2EC (neutral warm, NOT green/amber) */
+    uint32_t center_px = fb[(size_t)(h / 2U) * w + (w / 2U)];
+    uint32_t cr = (center_px >> 16) & 0xFFU;
+    uint32_t cg = (center_px >> 8) & 0xFFU;
+    uint32_t cb = center_px & 0xFFU;
+    assert(cr >= 235U && cr <= 245U);
+    assert(cg >= 234U && cg <= 244U);
+    assert(cb >= 228U && cb <= 238U);
+    assert(cr >= cg && cg >= cb);
+
+    /* Vertical scanline modulation: odd row (h/2 + 1) slightly dimmer than even row (h/2) */
+    uint32_t odd_px = fb[(size_t)(h / 2U + 1U) * w + (w / 2U)];
+    assert(((odd_px >> 16) & 0xFFU) < cr);
+
+    /* Corner vignette: corner (0, 0) slightly dimmer than center (w/2, h/2) */
+    uint32_t corner_px = fb[0];
+    assert(((corner_px >> 16) & 0xFFU) < cr);
+
+    /* Phosphor decay when screen goes black: authentic decays at ~185/256 */
+    for (size_t i = 0U; i < (size_t)w * (size_t)h; i++) {
+        fb[i] = UINT32_C(0xFF000000);
+    }
+    decaying = sdl_console_test_apply_crt(XL1200_CRT_AUTHENTIC, fb, phos, w, h);
+    assert(decaying);
+    uint8_t after1 = phos[(size_t)(h / 2U) * w + (w / 2U)];
+    assert(after1 == (uint8_t)((255U * 185U) >> 8));
+    uint32_t decay_px = fb[(size_t)(h / 2U) * w + (w / 2U)];
+    assert(((decay_px >> 16) & 0xFFU) > 25U); /* Still glowing above dark glass */
+
+    /* Converges to 0 within 32 frames, reaching dark glass #141518 */
+    for (int f = 0; f < 32 && decaying; f++) {
+        for (size_t i = 0U; i < (size_t)w * (size_t)h; i++) {
+            fb[i] = UINT32_C(0xFF000000);
+        }
+        decaying = sdl_console_test_apply_crt(XL1200_CRT_AUTHENTIC, fb, phos, w, h);
+    }
+    assert(!decaying);
+    assert(phos[(size_t)(h / 2U) * w + (w / 2U)] == 0U);
+    uint32_t dark_px = fb[(size_t)(h / 2U) * w + (w / 2U)];
+    assert(((dark_px >> 16) & 0xFFU) <= 22U);
+    assert((dark_px & 0xFFU) >= ((dark_px >> 16) & 0xFFU)); /* #141518 subtle cool dark glass */
+
+    /* Subtle mode decays faster (~140/256) and horizontal 3-tap softens isolated pixel */
+    memset(phos, 0, (size_t)w * (size_t)h);
+    for (size_t i = 0U; i < (size_t)w * (size_t)h; i++) {
+        fb[i] = UINT32_C(0xFF000000);
+    }
+    fb[(size_t)(h / 2U) * w + (w / 2U)] = UINT32_C(0xFFFFFFFF);
+    (void)sdl_console_test_apply_crt(XL1200_CRT_SUBTLE, fb, phos, w, h);
+    uint32_t left_nb = fb[(size_t)(h / 2U) * w + (w / 2U - 1U)];
+    uint32_t far_nb = fb[(size_t)(h / 2U) * w + (w / 2U - 2U)];
+    assert(((left_nb >> 16) & 0xFFU) > ((far_nb >> 16) & 0xFFU)); /* 3-tap horizontal bleed */
+
+    for (size_t i = 0U; i < (size_t)w * (size_t)h; i++) {
+        fb[i] = UINT32_C(0xFF000000);
+    }
+    decaying = sdl_console_test_apply_crt(XL1200_CRT_SUBTLE, fb, phos, w, h);
+    assert(decaying);
+    assert(phos[(size_t)(h / 2U) * w + (w / 2U)] == (uint8_t)((255U * 140U) >> 8));
+
+    free(fb);
+    free(phos);
+
+    /* 3. Pure capture isolation: sdl_console_compose_frame MUST ignore CRT mode */
+    IvoryMem mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.vram_words = IVORY_EMU_VRAM_WORDS;
+    mem.vram = (IvoryWord *)calloc(mem.vram_words, sizeof(IvoryWord));
+    mem.board = &board;
+    assert(mem.vram != NULL);
+    board.console.overscan_trim = false;
+    mem.vram[0] = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, UINT32_C(0x00000001));
+
+    uint32_t *raw_fb = (uint32_t *)calloc((size_t)XL1200_CONSOLE_WIDTH * 16U, sizeof(uint32_t));
+    assert(raw_fb != NULL);
+    sdl_console_set_crt_mode(&board.console, XL1200_CRT_AUTHENTIC);
+    sdl_console_compose_frame(&board.console, &mem, raw_fb, XL1200_CONSOLE_WIDTH, 16U);
+    assert(raw_fb[0] == UINT32_C(0xFF000000)); /* Pure black, zero CRT dark-glass lift */
+    assert(raw_fb[1] == UINT32_C(0xFFFFFFFF)); /* Pure white, zero CRT paper-white tint */
+    free(raw_fb);
+    free(mem.vram);
+
+    sdl_console_set_crt_mode(&board.console, XL1200_CRT_OFF);
+    printf("PASS: test_bw_crt_emulation_and_capture_isolation\n");
+}
+
+static void test_configurable_release_hotkeys(void) {
+    Xl1200Console con;
+    console_hw_init(&con, true);
+
+    /* Default + setter/getter + labels + invalid rejection */
+    assert(sdl_console_get_release_hotkey(&con) == XL1200_RELEASE_RCTRL);
+    assert(strcmp(sdl_console_release_hotkey_label(XL1200_RELEASE_RCTRL), "Right-Ctrl") == 0);
+    assert(strcmp(sdl_console_release_hotkey_label(XL1200_RELEASE_RALT), "Right-Alt") == 0);
+    assert(strcmp(sdl_console_release_hotkey_label(XL1200_RELEASE_CTRL_ALT), "Ctrl+Alt") == 0);
+    assert(strcmp(sdl_console_release_hotkey_label(XL1200_RELEASE_F12), "F12") == 0);
+    assert(strcmp(sdl_console_release_hotkey_label(XL1200_RELEASE_SCROLLLOCK), "Scroll Lock") == 0);
+
+    sdl_console_set_release_hotkey(&con, XL1200_RELEASE_F12);
+    assert(sdl_console_get_release_hotkey(&con) == XL1200_RELEASE_F12);
+    sdl_console_set_release_hotkey(&con, (Xl1200ReleaseHotkey)77);
+    assert(sdl_console_get_release_hotkey(&con) == XL1200_RELEASE_F12);
+
+    /* 1. RCTRL: solo tap releases on key-up; chord with key or mouse does NOT release */
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RCTRL, true,
+                                                 (uint32_t)SDL_SCANCODE_RCTRL, true, false, false));
+    assert(sdl_console_test_release_hotkey_step(XL1200_RELEASE_RCTRL, false,
+                                                (uint32_t)SDL_SCANCODE_RCTRL, false, false, false));
+
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RCTRL, true,
+                                                 (uint32_t)SDL_SCANCODE_RCTRL, true, false, false));
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RCTRL, false,
+                                                 (uint32_t)SDL_SCANCODE_A, true, false, false));
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RCTRL, false,
+                                                 (uint32_t)SDL_SCANCODE_A, false, false, false));
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RCTRL, false,
+                                                 (uint32_t)SDL_SCANCODE_RCTRL, false, false, false));
+
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RCTRL, true,
+                                                 (uint32_t)SDL_SCANCODE_RCTRL, true, false, false));
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RCTRL, false,
+                                                 0U, false, false, true));
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RCTRL, false,
+                                                 (uint32_t)SDL_SCANCODE_RCTRL, false, false, false));
+
+    /* 2. RALT: solo tap releases on key-up; chord with key or mouse does NOT release */
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RALT, true,
+                                                 (uint32_t)SDL_SCANCODE_RALT, true, false, false));
+    assert(sdl_console_test_release_hotkey_step(XL1200_RELEASE_RALT, false,
+                                                (uint32_t)SDL_SCANCODE_RALT, false, false, false));
+
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RALT, true,
+                                                 (uint32_t)SDL_SCANCODE_RALT, true, false, false));
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RALT, false,
+                                                 (uint32_t)SDL_SCANCODE_X, true, false, false));
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_RALT, false,
+                                                 (uint32_t)SDL_SCANCODE_RALT, false, false, false));
+
+    /* 3. CTRL_ALT: LCTRL+LALT and RCTRL+RALT trigger on chord completion; sequential does not */
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_CTRL_ALT, true,
+                                                 (uint32_t)SDL_SCANCODE_LCTRL, true, false, false));
+    assert(sdl_console_test_release_hotkey_step(XL1200_RELEASE_CTRL_ALT, false,
+                                                (uint32_t)SDL_SCANCODE_LALT, true, false, false));
+
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_CTRL_ALT, true,
+                                                 (uint32_t)SDL_SCANCODE_RALT, true, false, false));
+    assert(sdl_console_test_release_hotkey_step(XL1200_RELEASE_CTRL_ALT, false,
+                                                (uint32_t)SDL_SCANCODE_RCTRL, true, false, false));
+
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_CTRL_ALT, true,
+                                                 (uint32_t)SDL_SCANCODE_LCTRL, true, false, false));
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_CTRL_ALT, false,
+                                                 (uint32_t)SDL_SCANCODE_LCTRL, false, false, false));
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_CTRL_ALT, false,
+                                                 (uint32_t)SDL_SCANCODE_LALT, true, false, false));
+
+    /* 4. F12: immediate on non-repeat key-down */
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_F12, true,
+                                                 (uint32_t)SDL_SCANCODE_F11, true, false, false));
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_F12, false,
+                                                 (uint32_t)SDL_SCANCODE_F12, true, true, false));
+    assert(sdl_console_test_release_hotkey_step(XL1200_RELEASE_F12, false,
+                                                (uint32_t)SDL_SCANCODE_F12, true, false, false));
+
+    /* 5. SCROLLLOCK: immediate on non-repeat key-down */
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_SCROLLLOCK, true,
+                                                 (uint32_t)SDL_SCANCODE_RCTRL, true, false, false));
+    assert(!sdl_console_test_release_hotkey_step(XL1200_RELEASE_SCROLLLOCK, false,
+                                                 (uint32_t)SDL_SCANCODE_SCROLLLOCK, true, true, false));
+    assert(sdl_console_test_release_hotkey_step(XL1200_RELEASE_SCROLLLOCK, false,
+                                                (uint32_t)SDL_SCANCODE_SCROLLLOCK, true, false, false));
+
+    sdl_console_set_release_hotkey(&con, XL1200_RELEASE_RCTRL);
+    printf("PASS: test_configurable_release_hotkeys\n");
+}
+
 int main(void) {
     test_duscc_polled_rw_and_channels();
     test_dmac_8237_latching();
@@ -1425,6 +1688,9 @@ int main(void) {
     test_slb_nmi_chord_detection();
     test_slb_command_responder_and_modem_status();
     test_console_audio_callback_and_reset();
+    test_display_scaling_modes();
+    test_bw_crt_emulation_and_capture_isolation();
+    test_configurable_release_hotkeys();
     printf("ALL CONSOLE TESTS PASSED\n");
     return 0;
 }

@@ -27,6 +27,11 @@
 #include "emu_io.h"
 #include "ivory_audio.h"
 #include "ivory_ui.h"
+#include "ivory_ui_prefs.h"
+#include "ivory_ui_wizard.h"
+#include "ivory_ui_kbd.h"
+#include "ivory_ui_serial_term.h"
+#include "ivory_ui_ft_panel.h"
 #include "ivory_video_in.h"
 #include "ivory_bug_report.h"
 #include "ivory_core_api.h"
@@ -114,6 +119,7 @@ static SDL_Texture *ui_build_atlas_texture(SDL_Renderer *renderer, const UiFontA
 typedef enum UiTopMenu {
     TOP_MENU_NONE   = 0,
     TOP_MENU_MACHINE,
+    TOP_MENU_RECENT,
     TOP_MENU_MEDIA,
     TOP_MENU_NET,
     TOP_MENU_ACTIONS,
@@ -148,7 +154,15 @@ typedef enum UiDialogPurpose {
     DLG_SAVE_SCREENSHOT,
     DLG_BROWSE_VIDEO_REC,
     DLG_START_VIDEO_REC,
-    DLG_SAVE_BUG_REPORT
+    DLG_SAVE_BUG_REPORT,
+    DLG_WIZ_PARENT_DIR,
+    DLG_WIZ_EXISTING_DISK,
+    DLG_WIZ_ROM_LOW,
+    DLG_WIZ_ROM_HI,
+    DLG_WIZ_KERNEL,
+    DLG_FT_VIDEO_IN_FILE,
+    DLG_FT_VIDEO_OUT_FILE,
+    DLG_FT_COLOR_SCREENSHOT
 } UiDialogPurpose;
 
 typedef struct UiDialogMailbox {
@@ -206,6 +220,14 @@ static const SDL_DialogFileFilter k_img_filters[2] = {
 };
 static const SDL_DialogFileFilter k_y4m_filters[2] = {
     { "YUV4MPEG2 Video (*.y4m)", "y4m" },
+    { "All Files", "*" }
+};
+static const SDL_DialogFileFilter k_ft_vin_filters[2] = {
+    { "Video / Image (*.y4m, *.ppm)", "y4m;ppm" },
+    { "All Files", "*" }
+};
+static const SDL_DialogFileFilter k_ppm_filters[2] = {
+    { "PPM Image (*.ppm)", "ppm" },
     { "All Files", "*" }
 };
 static const SDL_DialogFileFilter k_zip_filters[2] = {
@@ -343,6 +365,16 @@ struct UiWorkbench {
     size_t          repl_hist_count;
     int             repl_hist_pos;
     mu_Id           repl_input_id;
+
+    /* QoL Overhaul subsystems (prefs, wizard, keyboard sheet, clipboard typer, serial term, FT panel) */
+    UiUserPrefs       prefs;
+    UiWizardState     wizard;
+    UiKbdSheetState   kbd_sheet;
+    bool              win_kbd_sheet;
+    bool              reopen_kbd_sheet;
+    UiClipboardTyper  clip_typer;
+    UiSerialTermState serial_term;
+    UiFtPanelState    ft_panel;
 
     /* Test & capture guard state */
     bool            last_want_text_input;
@@ -555,9 +587,12 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
              c->identity.mac_addr[0], c->identity.mac_addr[1], c->identity.mac_addr[2],
              c->identity.mac_addr[3], c->identity.mac_addr[4], c->identity.mac_addr[5]);
     snprintf(wb->buf_nvram_path, sizeof(wb->buf_nvram_path), "%s", c->nvram_path);
-    snprintf(wb->buf_rom_path, sizeof(wb->buf_rom_path), "%s", c->rom_path);
-    snprintf(wb->buf_rom_hi_path, sizeof(wb->buf_rom_hi_path), "%s", c->rom_hi_path);
-    snprintf(wb->buf_kernel_path, sizeof(wb->buf_kernel_path), "%s", c->kernel_path);
+    snprintf(wb->buf_rom_path, sizeof(wb->buf_rom_path), "%s",
+             c->rom_path[0] ? c->rom_path : wb->prefs.default_rom_low);
+    snprintf(wb->buf_rom_hi_path, sizeof(wb->buf_rom_hi_path), "%s",
+             c->rom_hi_path[0] ? c->rom_hi_path : wb->prefs.default_rom_hi);
+    snprintf(wb->buf_kernel_path, sizeof(wb->buf_kernel_path), "%s",
+             c->kernel_path[0] ? c->kernel_path : wb->prefs.default_kernel);
     wb->setup_ram_mw = (c->ram_mw >= 1U && c->ram_mw <= IVORY_MERLIN_MAX_TOTAL_RAM_MW)
                            ? (int)c->ram_mw
                            : 8;
@@ -838,6 +873,39 @@ static void ui_launch_dialog_at(UiWorkbench *wb, UiDialogPurpose purpose, uint8_
 static void ui_launch_dialog(UiWorkbench *wb, UiDialogPurpose purpose, uint8_t target_id,
                              bool is_save, const SDL_DialogFileFilter *filters, int nfilters) {
     ui_launch_dialog_at(wb, purpose, target_id, is_save, filters, nfilters, NULL);
+}
+
+static void ui_launch_folder_dialog(UiWorkbench *wb, UiDialogPurpose purpose,
+                                    const char *default_location) {
+    if (!wb || !wb->dlg_mb) {
+        return;
+    }
+    ui_dlg_mu_ensure();
+    emu_mutex_lock(&g_ui_dlg_mu);
+    if (wb->dlg_mb->in_flight) {
+        emu_mutex_unlock(&g_ui_dlg_mu);
+        return;
+    }
+    uint64_t gen = wb->dlg_mb->active_gen;
+    wb->dlg_mb->in_flight = true;
+    emu_mutex_unlock(&g_ui_dlg_mu);
+
+    UiDialogRequest *req = (UiDialogRequest *)malloc(sizeof(UiDialogRequest));
+    if (!req) {
+        emu_mutex_lock(&g_ui_dlg_mu);
+        if (wb->dlg_mb->active_gen == gen) {
+            wb->dlg_mb->in_flight = false;
+        }
+        emu_mutex_unlock(&g_ui_dlg_mu);
+        return;
+    }
+    req->mb = wb->dlg_mb;
+    req->gen = gen;
+    req->purpose = purpose;
+    req->target_id = 0U;
+
+    SDL_Window *parent = wb->atlas_renderer ? SDL_GetRenderWindow(wb->atlas_renderer) : NULL;
+    SDL_ShowOpenFolderDialog(ui_sdl_dialog_cb, req, parent, default_location, false);
 }
 
 static void ui_launch_bug_report_dialog(UiWorkbench *wb) {
@@ -1163,6 +1231,86 @@ static void ui_apply_setup_scsi_live(UiWorkbench *wb) {
     wb_set_status(wb, first_err[0] ? first_err : "Applied SCSI disk assignments");
 }
 
+static void wb_emit_slb_cb(void *ctx, uint16_t slb_packet) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    if (!wb) {
+        return;
+    }
+    if (wb->host.emit_slb_packet) {
+        wb->host.emit_slb_packet(wb->host.host_ctx, slb_packet);
+        return;
+    }
+    if (wb->host.board && wb->host.core_loader && wb->host.core_loader->api) {
+        wb_lock(wb);
+        wb->host.core_loader->api->console_hw_push_key(&wb->host.board->console, slb_packet);
+        wb->host.board->dma_service_pending |= 0x01U;
+        wb_unlock(wb);
+        if (wb->host.request_wake) {
+            wb->host.request_wake(wb->host.host_ctx);
+        }
+    }
+}
+
+static bool wb_powered_off(const UiWorkbench *wb);
+
+static void wb_start_clipboard_typing(UiWorkbench *wb) {
+    if (!wb) {
+        return;
+    }
+    if (wb_powered_off(wb)) {
+        wb_set_status(wb, "Cannot type clipboard: machine is powered off");
+        return;
+    }
+    if (wb->host.dbg && wb->host.dbg->paused) {
+        wb_set_status(wb, "Cannot type clipboard: machine is paused");
+        return;
+    }
+    char clip[4096];
+    size_t clip_len = 0U;
+    if (!sdl_console_clipboard_get(clip, sizeof(clip), &clip_len) || clip_len == 0U) {
+        wb_set_status(wb, "Host clipboard is empty");
+        return;
+    }
+    uint32_t delay_ms = (wb->prefs.clipboard_delay_ms >= 5U && wb->prefs.clipboard_delay_ms <= 500U)
+                            ? wb->prefs.clipboard_delay_ms
+                            : UI_CLIPBOARD_DEFAULT_DELAY_MS;
+    size_t queued = ui_clipboard_typer_start(&wb->clip_typer, clip, clip_len, delay_ms);
+    if (queued == 0U) {
+        wb_set_status(wb, "Clipboard contains no typeable ASCII characters");
+    } else {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Typing clipboard (%zu events)...", queued);
+        wb_set_status(wb, msg);
+    }
+}
+
+static bool wb_open_machine_config(UiWorkbench *wb, const char *path) {
+    if (!wb || !path || path[0] == '\0') {
+        return false;
+    }
+    char err[256] = "";
+    EmuScriptCtx *sc = (wb->host.script_ctx) ? *wb->host.script_ctx : NULL;
+    if (sc && emu_script_eval_file(sc, path, err, sizeof(err))) {
+        if (wb->host.active_config_path && wb->host.active_config_path_cap > 0U) {
+            snprintf(wb->host.active_config_path, wb->host.active_config_path_cap, "%s", path);
+        }
+        if (wb->host.unconfigured) {
+            *wb->host.unconfigured = false;
+        }
+        wb_sync_setup_from_cfg(wb);
+        wb_sync_net_serial_from_cfg(wb);
+        const char *mname = (wb->host.cfg && wb->host.cfg->name[0]) ? wb->host.cfg->name : NULL;
+        ui_prefs_add_recent(&wb->prefs, path, mname);
+        (void)ui_prefs_save(&wb->prefs, NULL);
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Loaded config: %.200s", path_basename(path));
+        wb_set_status(wb, msg);
+        return true;
+    }
+    wb_set_status(wb, err[0] ? err : "Failed to load .scm");
+    return false;
+}
+
 static void ui_drain_dialog_result(UiWorkbench *wb) {
     if (!wb || !wb->dlg_mb) {
         return;
@@ -1192,17 +1340,7 @@ static void ui_drain_dialog_result(UiWorkbench *wb) {
     char err[256] = "";
     switch (purpose) {
     case DLG_OPEN_CONFIG: {
-        EmuScriptCtx *sc = (wb->host.script_ctx) ? *wb->host.script_ctx : NULL;
-        if (sc && emu_script_eval_file(sc, path, err, sizeof(err))) {
-            if (wb->host.active_config_path && wb->host.active_config_path_cap > 0U) {
-                snprintf(wb->host.active_config_path, wb->host.active_config_path_cap, "%s", path);
-            }
-            wb_sync_setup_from_cfg(wb);
-            wb_sync_net_serial_from_cfg(wb);
-            wb_set_status(wb, "Loaded config .scm");
-        } else {
-            wb_set_status(wb, err[0] ? err : "Failed to load .scm");
-        }
+        (void)wb_open_machine_config(wb, path);
         break;
     }
     case DLG_SAVE_CONFIG_AS:
@@ -1211,6 +1349,9 @@ static void ui_drain_dialog_result(UiWorkbench *wb) {
             if (wb->host.active_config_path && wb->host.active_config_path_cap > 0U) {
                 snprintf(wb->host.active_config_path, wb->host.active_config_path_cap, "%s", path);
             }
+            ui_prefs_add_recent(&wb->prefs, path,
+                                wb->host.cfg->name[0] ? wb->host.cfg->name : NULL);
+            (void)ui_prefs_save(&wb->prefs, NULL);
             wb_set_status(wb, "Saved machine config");
         } else {
             wb_set_status(wb, err[0] ? err : "Failed to save config");
@@ -1443,6 +1584,74 @@ static void ui_drain_dialog_result(UiWorkbench *wb) {
             wb_set_status(wb, msg);
         } else {
             wb_set_status(wb, err[0] ? err : "Bug dump failed");
+        }
+        break;
+    }
+    case DLG_WIZ_PARENT_DIR:
+        ui_wizard_apply_browse_result(&wb->wizard, UI_WIZ_BROWSE_PARENT_DIR, path);
+        break;
+    case DLG_WIZ_EXISTING_DISK:
+        ui_wizard_apply_browse_result(&wb->wizard, UI_WIZ_BROWSE_EXISTING_DISK, path);
+        break;
+    case DLG_WIZ_ROM_LOW:
+        ui_wizard_apply_browse_result(&wb->wizard, UI_WIZ_BROWSE_ROM_LOW, path);
+        break;
+    case DLG_WIZ_ROM_HI:
+        ui_wizard_apply_browse_result(&wb->wizard, UI_WIZ_BROWSE_ROM_HI, path);
+        break;
+    case DLG_WIZ_KERNEL:
+        ui_wizard_apply_browse_result(&wb->wizard, UI_WIZ_BROWSE_KERNEL, path);
+        break;
+    case DLG_FT_VIDEO_IN_FILE:
+        if (wb->host.reconfigure_ft_video_in) {
+            if (wb->host.reconfigure_ft_video_in(wb->host.host_ctx, path, err, sizeof(err))) {
+                snprintf(wb->ft_panel.status_msg, sizeof(wb->ft_panel.status_msg),
+                         "Video-in: %.140s", path_basename(path));
+                wb->ft_panel.status_is_error = false;
+                wb_set_status(wb, wb->ft_panel.status_msg);
+            } else {
+                snprintf(wb->ft_panel.status_msg, sizeof(wb->ft_panel.status_msg),
+                         "%.159s", err[0] ? err : "Video-in open failed");
+                wb->ft_panel.status_is_error = true;
+                wb_set_status(wb, wb->ft_panel.status_msg);
+            }
+        }
+        break;
+    case DLG_FT_VIDEO_OUT_FILE: {
+        char y4m_path[512];
+        ui_video_format_y4m_path(path, y4m_path, sizeof(y4m_path));
+        snprintf(wb->ft_panel.vout_spec_buf, sizeof(wb->ft_panel.vout_spec_buf),
+                 "%.255s", y4m_path);
+        if (wb->host.reconfigure_ft_video_out) {
+            if (wb->host.reconfigure_ft_video_out(wb->host.host_ctx, y4m_path, err, sizeof(err))) {
+                snprintf(wb->ft_panel.status_msg, sizeof(wb->ft_panel.status_msg),
+                         "Video-out: %.140s", path_basename(y4m_path));
+                wb->ft_panel.status_is_error = false;
+                wb_set_status(wb, wb->ft_panel.status_msg);
+            } else {
+                snprintf(wb->ft_panel.status_msg, sizeof(wb->ft_panel.status_msg),
+                         "%.159s", err[0] ? err : "Video-out start failed");
+                wb->ft_panel.status_is_error = true;
+                wb_set_status(wb, wb->ft_panel.status_msg);
+            }
+        }
+        break;
+    }
+    case DLG_FT_COLOR_SCREENSHOT: {
+        char ppm_path[1040];
+        if (str_ends_with_ci(path, ".ppm")) {
+            snprintf(ppm_path, sizeof(ppm_path), "%s", path);
+        } else {
+            snprintf(ppm_path, sizeof(ppm_path), "%.1024s.ppm", path);
+        }
+        if (wb->host.save_color_screenshot) {
+            if (wb->host.save_color_screenshot(wb->host.host_ctx, ppm_path, err, sizeof(err))) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "Color screenshot: %.200s", path_basename(ppm_path));
+                wb_set_status(wb, msg);
+            } else {
+                wb_set_status(wb, err[0] ? err : "Color screenshot failed");
+            }
         }
         break;
     }
@@ -1803,10 +2012,35 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
         }
 
         const char *pwr_lbl = is_off ? "Power On" : is_paused ? "Resume" : "Pause";
-        const char *hint = is_unconf ? "Setup Machine to Boot"
-                         : is_off    ? "Powered off (Power On)"
-                         : is_paused ? "Paused (Click Resume)"
-                                     : "Click screen to capture";
+        char hint_buf[96];
+        if (is_unconf) {
+            snprintf(hint_buf, sizeof(hint_buf), "Setup Machine to Boot");
+        } else if (is_off) {
+            snprintf(hint_buf, sizeof(hint_buf), "Powered off (Power On)");
+        } else if (is_paused) {
+            snprintf(hint_buf, sizeof(hint_buf), "Paused (Click Resume)");
+        } else if (wb->host.con && wb->host.con->mouse_captured) {
+            Xl1200ReleaseHotkey hk = sdl_console_get_release_hotkey(wb->host.con);
+            snprintf(hint_buf, sizeof(hint_buf), "Captured - %.32s to release",
+                     sdl_console_release_hotkey_label(hk));
+        } else {
+            snprintf(hint_buf, sizeof(hint_buf), "Click screen to capture");
+        }
+        const char *hint = hint_buf;
+
+        bool typing_active = ui_clipboard_typer_active(&wb->clip_typer);
+        char typing_lbl[48] = "";
+        if (typing_active) {
+            snprintf(typing_lbl, sizeof(typing_lbl), "Stop Typing (%zu)",
+                     ui_clipboard_typer_remaining(&wb->clip_typer));
+        }
+
+        bool ft_attached = (wb->host.cfg && wb->host.cfg->vme_framethrower);
+        if (!ft_attached && wb->host.get_ft_status) {
+            FrameThrowerStatus ft_st;
+            memset(&ft_st, 0, sizeof(ft_st));
+            ft_attached = wb->host.get_ft_status(wb->host.host_ctx, &ft_st);
+        }
 
         /* Compute proportional widths from active font metrics so labels never clip */
         int w_mach = ui_btn_w(ctx, "Machine", 72);
@@ -1824,14 +2058,22 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
         int x_view = x_dbg  + w_dbg  + 4;
 
         int left_w = x_view + w_view + 4;
+        int typing_w = typing_active ? ui_btn_w(ctx, typing_lbl, 118) : 0;
         int stop_w = (active_tasks > 0U) ? ui_btn_w(ctx, "| Stop Task", 96) : 0;
         int rec_w  = rec_active ? ui_btn_w(ctx, rec_lbl, 118) : 0;
+        int ft_w   = ft_attached ? ui_btn_w(ctx, "FT", 34) : 0;
         int bug_w = ui_btn_w(ctx, "Bug Dump", 82);
         int pause_w = ui_btn_w(ctx, "Power On", 84);
         int km_w = ui_btn_w(ctx, km_lbl, 68);
-        int hint_w = ui_text_width(ctx->style->font, "Click screen to capture", -1) + 12;
-        int right_w = stop_w + (stop_w ? 4 : 0) +
+        int min_hint_w = ui_text_width(ctx->style->font, "Click screen to capture", -1) + 12;
+        int hint_w = ui_text_width(ctx->style->font, hint, -1) + 12;
+        if (hint_w < min_hint_w) {
+            hint_w = min_hint_w;
+        }
+        int right_w = typing_w + (typing_w ? 4 : 0) +
+                      stop_w + (stop_w ? 4 : 0) +
                       rec_w  + (rec_w  ? 4 : 0) +
+                      ft_w   + (ft_w   ? 4 : 0) +
                       bug_w + 4 + pause_w + 4 + km_w + 4 + hint_w + 8;
         int spacer_w = out_w - left_w - right_w;
         if (spacer_w < 8) {
@@ -1839,7 +2081,7 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
         }
 
         int bar_row_h = XL1200_TOP_MENUBAR_HEIGHT - 6;
-        int widths[13];
+        int widths[15];
         int n_cols = 0;
         widths[n_cols++] = w_mach;
         widths[n_cols++] = w_med;
@@ -1848,11 +2090,17 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
         widths[n_cols++] = w_dbg;
         widths[n_cols++] = w_view;
         widths[n_cols++] = spacer_w;
+        if (typing_active) {
+            widths[n_cols++] = typing_w;
+        }
         if (active_tasks > 0U) {
             widths[n_cols++] = stop_w;
         }
         if (rec_active) {
             widths[n_cols++] = rec_w;
+        }
+        if (ft_attached) {
+            widths[n_cols++] = ft_w;
         }
         widths[n_cols++] = bug_w;
         widths[n_cols++] = pause_w;
@@ -1897,6 +2145,22 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
             }
         }
 
+        if (typing_active) {
+            mu_Color old_btn = ctx->style->colors[MU_COLOR_BUTTON];
+            mu_Color old_hov = ctx->style->colors[MU_COLOR_BUTTONHOVER];
+            mu_Color old_foc = ctx->style->colors[MU_COLOR_BUTTONFOCUS];
+            ctx->style->colors[MU_COLOR_BUTTON]      = mu_color(178, 92, 24, 255);
+            ctx->style->colors[MU_COLOR_BUTTONHOVER] = mu_color(204, 110, 32, 255);
+            ctx->style->colors[MU_COLOR_BUTTONFOCUS] = mu_color(224, 128, 44, 255);
+            if (mu_button(ctx, typing_lbl)) {
+                ui_clipboard_typer_stop(&wb->clip_typer, wb_emit_slb_cb, wb);
+                wb_set_status(wb, "Stopped clipboard typing");
+            }
+            ctx->style->colors[MU_COLOR_BUTTON]      = old_btn;
+            ctx->style->colors[MU_COLOR_BUTTONHOVER] = old_hov;
+            ctx->style->colors[MU_COLOR_BUTTONFOCUS] = old_foc;
+        }
+
         if (active_tasks > 0U) {
             static const char k_spin[4] = { '|', '/', '-', '\\' };
             char stop_lbl[32];
@@ -1922,6 +2186,18 @@ static void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
             ctx->style->colors[MU_COLOR_BUTTON]      = old_btn;
             ctx->style->colors[MU_COLOR_BUTTONHOVER] = old_hov;
             ctx->style->colors[MU_COLOR_BUTTONFOCUS] = old_foc;
+        }
+
+        if (ft_attached) {
+            if (mu_button(ctx, "FT")) {
+                wb->open_menu = TOP_MENU_NONE;
+                if (wb->ft_panel.open) {
+                    wb->ft_panel.open = false;
+                } else {
+                    wb->ft_panel.open = true;
+                    wb->ft_panel.reopen = true;
+                }
+            }
         }
 
         if (mu_button(ctx, "Bug Dump")) {
@@ -2001,18 +2277,37 @@ static void ui_prepare_window_open(UiWorkbench *wb, bool *reopen_flag,
 
 static int ui_dropdown_item_count(const UiWorkbench *wb) {
     switch (wb->open_menu) {
-    case TOP_MENU_MACHINE: return 9;
+    case TOP_MENU_MACHINE: return 13;
+    case TOP_MENU_RECENT:  return (wb->prefs.recent_count > 0U) ? (int)(wb->prefs.recent_count + 1U) : 1;
     case TOP_MENU_MEDIA:   return 8;
-    case TOP_MENU_NET:     return 1;
+    case TOP_MENU_NET:     return 2;
     case TOP_MENU_ACTIONS: {
         EmuScriptCtx *sc = wb->host.script_ctx ? *wb->host.script_ctx : NULL;
         size_t n_act = sc ? emu_script_action_count(sc) : 0U;
         return (int)((n_act > 0U ? n_act : 1U) + 2U);
     }
     case TOP_MENU_DEBUG:   return 8;
-    case TOP_MENU_VIEW:    return (wb->host.con && sdl_console_is_color_primary(wb->host.con)) ? 9 : 8;
+    case TOP_MENU_VIEW:    return (wb->host.con && sdl_console_is_color_primary(wb->host.con)) ? 15 : 14;
     case TOP_MENU_KEYMAP:  return (int)IVORY_KEYMAP_COUNT;
     default:               return 1;
+    }
+}
+
+static const char *ui_scale_mode_label(Xl1200ScaleMode mode) {
+    switch (mode) {
+    case XL1200_SCALE_LINEAR:  return "Linear";
+    case XL1200_SCALE_INTEGER: return "Integer";
+    case XL1200_SCALE_NEAREST:
+    default:                   return "Nearest";
+    }
+}
+
+static const char *ui_crt_mode_label(Xl1200CrtMode mode) {
+    switch (mode) {
+    case XL1200_CRT_SUBTLE:    return "Subtle";
+    case XL1200_CRT_AUTHENTIC: return "Authentic";
+    case XL1200_CRT_OFF:
+    default:                   return "Off";
     }
 }
 
@@ -2024,6 +2319,8 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
     mu_Context *ctx = &wb->mu;
     int drop_row_h = wb->large_font ? 30 : 26;
     int drop_w = (wb->open_menu == TOP_MENU_KEYMAP)  ? (wb->large_font ? 390 : 336)
+               : (wb->open_menu == TOP_MENU_RECENT)  ? (wb->large_font ? 360 : 310)
+               : (wb->open_menu == TOP_MENU_VIEW)    ? (wb->large_font ? 340 : 296)
                : (wb->open_menu == TOP_MENU_ACTIONS) ? (wb->large_font ? 310 : 272)
                                                      : (wb->large_font ? 300 : 260);
     int drop_x = wb->open_menu_x;
@@ -2060,9 +2357,21 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 ui_open_window(&wb->win_machine_setup, &wb->reopen_machine_setup);
                 wb->open_menu = TOP_MENU_NONE;
             }
+            if (mu_button_ex(ctx, "New Machine...", 0, 0)) {
+                ui_wizard_open(&wb->wizard, UI_WIZ_MODE_NEW, &wb->prefs, wb->host.cfg);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Clone Current Machine...", 0, 0)) {
+                wb_stage_setup_to_cfg(wb);
+                ui_wizard_open(&wb->wizard, UI_WIZ_MODE_CLONE, &wb->prefs, wb->host.cfg);
+                wb->open_menu = TOP_MENU_NONE;
+            }
             if (mu_button_ex(ctx, "Open Config (.scm)...", 0, 0)) {
                 ui_launch_dialog(wb, DLG_OPEN_CONFIG, 0U, false, k_scm_filters, 2);
                 wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Recent Machines...", 0, 0)) {
+                wb->open_menu = TOP_MENU_RECENT;
             }
             if (mu_button_ex(ctx, "Save Config", 0, 0)) {
                 const char *p = (wb->host.active_config_path && wb->host.active_config_path[0])
@@ -2072,6 +2381,9 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     char err[256] = "";
                     wb_stage_setup_to_cfg(wb);
                     if (emu_script_save_machine_config(wb->host.cfg, p, err, sizeof(err))) {
+                        ui_prefs_add_recent(&wb->prefs, p,
+                                            wb->host.cfg->name[0] ? wb->host.cfg->name : NULL);
+                        (void)ui_prefs_save(&wb->prefs, NULL);
                         wb_set_status(wb, "Saved config");
                     } else {
                         wb_set_status(wb, err[0] ? err : "Save failed");
@@ -2083,6 +2395,10 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
             }
             if (mu_button_ex(ctx, "Save Config As...", 0, 0)) {
                 ui_launch_dialog(wb, DLG_SAVE_CONFIG_AS, 0U, true, k_scm_filters, 2);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Type Clipboard into Guest", 0, 0)) {
+                wb_start_clipboard_typing(wb);
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, wb_powered_off(wb) ? "Power On" : "Pause / Resume", 0, 0)) {
@@ -2124,6 +2440,34 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 }
                 wb->open_menu = TOP_MENU_NONE;
             }
+        } else if (wb->open_menu == TOP_MENU_RECENT) {
+            if (wb->prefs.recent_count == 0U) {
+                mu_label(ctx, "(No recent machines)");
+            } else {
+                for (size_t i = 0U; i < wb->prefs.recent_count; i++) {
+                    const UiRecentMachine *rm = &wb->prefs.recent[i];
+                    char line[192];
+                    if (rm->name[0] != '\0') {
+                        snprintf(line, sizeof(line), "%.64s (%.96s)", rm->name, path_basename(rm->path));
+                    } else {
+                        snprintf(line, sizeof(line), "%.160s", path_basename(rm->path));
+                    }
+                    mu_push_id(ctx, &i, (int)sizeof(i));
+                    if (mu_button_ex(ctx, line, 0, 0)) {
+                        char sel_path[512];
+                        snprintf(sel_path, sizeof(sel_path), "%.511s", rm->path);
+                        wb->open_menu = TOP_MENU_NONE;
+                        (void)wb_open_machine_config(wb, sel_path);
+                    }
+                    mu_pop_id(ctx);
+                }
+                if (mu_button_ex(ctx, "Clear Recent Machines", 0, 0)) {
+                    ui_prefs_clear_recent(&wb->prefs);
+                    (void)ui_prefs_save(&wb->prefs, NULL);
+                    wb_set_status(wb, "Cleared recent machines");
+                    wb->open_menu = TOP_MENU_NONE;
+                }
+            }
         } else if (wb->open_menu == TOP_MENU_MEDIA) {
             if (mu_button_ex(ctx, "Configure SCSI Disks...", 0, 0)) {
                 ui_open_setup_tab(wb, 2);
@@ -2163,6 +2507,11 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     wb_sync_net_serial_from_cfg(wb);
                 }
                 ui_open_window(&wb->win_net_serial, &wb->reopen_net_serial);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Serial Console...", 0, 0)) {
+                wb->serial_term.open = true;
+                wb->serial_term.reopen = true;
                 wb->open_menu = TOP_MENU_NONE;
             }
         } else if (wb->open_menu == TOP_MENU_ACTIONS) {
@@ -2254,8 +2603,10 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 if (wb->host.con) {
                     wb_lock(wb);
                     wb->host.con->overscan_trim = !wb->host.con->overscan_trim;
+                    wb->prefs.overscan_trim = wb->host.con->overscan_trim;
                     __atomic_store_n(&wb->host.con->vram_dirty, true, __ATOMIC_RELEASE);
                     wb_unlock(wb);
+                    (void)ui_prefs_save(&wb->prefs, NULL);
                 }
                 wb->open_menu = TOP_MENU_NONE;
             }
@@ -2263,14 +2614,18 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 if (wb->host.con) {
                     wb_lock(wb);
                     wb->host.con->status_bar_enabled = !wb->host.con->status_bar_enabled;
+                    wb->prefs.status_bar = wb->host.con->status_bar_enabled;
                     __atomic_store_n(&wb->host.con->vram_dirty, true, __ATOMIC_RELEASE);
                     wb_unlock(wb);
+                    (void)ui_prefs_save(&wb->prefs, NULL);
                 }
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, wb->large_font ? "* Large UI Font (18px)" : "  Large UI Font (18px)", 0, 0)) {
                 wb->large_font = !wb->large_font;
+                wb->prefs.large_font = wb->large_font;
                 ui_apply_dark_theme(wb);
+                (void)ui_prefs_save(&wb->prefs, NULL);
                 wb_set_status(wb, wb->large_font ? "UI Font: Large (18px)" : "UI Font: Normal (15px)");
                 wb->open_menu = TOP_MENU_NONE;
             }
@@ -2339,9 +2694,80 @@ static void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 if (mu_button_ex(ctx, muted ? "* Mute Console Audio" : "  Mute Console Audio", 0, 0)) {
                     bool next_muted = !muted;
                     wb_set_audio_muted(wb, next_muted);
+                    wb->prefs.audio_muted = next_muted;
+                    (void)ui_prefs_save(&wb->prefs, NULL);
                     wb_set_status(wb, next_muted ? "Console Audio: Muted" : "Console Audio: Unmuted");
                     wb->open_menu = TOP_MENU_NONE;
                 }
+            }
+            {
+                Xl1200ScaleMode sm = wb->host.con ? sdl_console_get_scale_mode(wb->host.con)
+                                                  : (Xl1200ScaleMode)wb->prefs.scale_mode;
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "Scaling: %s", ui_scale_mode_label(sm));
+                if (mu_button_ex(ctx, lbl, 0, 0)) {
+                    Xl1200ScaleMode next = (Xl1200ScaleMode)(((int)sm + 1) % 3);
+                    wb->prefs.scale_mode = (int)next;
+                    if (wb->host.con) {
+                        sdl_console_set_scale_mode(wb->host.con, next);
+                    }
+                    (void)ui_prefs_save(&wb->prefs, NULL);
+                    snprintf(lbl, sizeof(lbl), "Scaling: %s", ui_scale_mode_label(next));
+                    wb_set_status(wb, lbl);
+                    wb->open_menu = TOP_MENU_NONE;
+                }
+            }
+            if (mu_button_ex(ctx, "Resize Window 1:1 Native", 0, 0)) {
+                if (wb->host.con) {
+                    sdl_console_resize_native_1x(wb->host.con);
+                }
+                wb_set_status(wb, "Resized window to 1:1 native");
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            {
+                Xl1200CrtMode cm = wb->host.con ? sdl_console_get_crt_mode(wb->host.con)
+                                                : (Xl1200CrtMode)wb->prefs.crt_mode;
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "B&W CRT: %s", ui_crt_mode_label(cm));
+                if (mu_button_ex(ctx, lbl, 0, 0)) {
+                    Xl1200CrtMode next = (Xl1200CrtMode)(((int)cm + 1) % 3);
+                    wb->prefs.crt_mode = (int)next;
+                    if (wb->host.con) {
+                        sdl_console_set_crt_mode(wb->host.con, next);
+                    }
+                    (void)ui_prefs_save(&wb->prefs, NULL);
+                    snprintf(lbl, sizeof(lbl), "B&W CRT: %s", ui_crt_mode_label(next));
+                    wb_set_status(wb, lbl);
+                    wb->open_menu = TOP_MENU_NONE;
+                }
+            }
+            {
+                Xl1200ReleaseHotkey hk = wb->host.con ? sdl_console_get_release_hotkey(wb->host.con)
+                                                      : (Xl1200ReleaseHotkey)wb->prefs.release_hotkey;
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "Release Hotkey: %.32s",
+                         sdl_console_release_hotkey_label(hk));
+                if (mu_button_ex(ctx, lbl, 0, 0)) {
+                    Xl1200ReleaseHotkey next = (Xl1200ReleaseHotkey)(((int)hk + 1) % 5);
+                    wb->prefs.release_hotkey = (int)next;
+                    if (wb->host.con) {
+                        sdl_console_set_release_hotkey(wb->host.con, next);
+                    }
+                    (void)ui_prefs_save(&wb->prefs, NULL);
+                    snprintf(lbl, sizeof(lbl), "Release Hotkey: %.32s",
+                             sdl_console_release_hotkey_label(next));
+                    wb_set_status(wb, lbl);
+                    wb->open_menu = TOP_MENU_NONE;
+                }
+            }
+            if (mu_button_ex(ctx, "Keyboard Reference & Soft-Keys...", 0, 0)) {
+                ui_open_window(&wb->win_kbd_sheet, &wb->reopen_kbd_sheet);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "FrameThrower & AVP...", 0, 0)) {
+                wb->ft_panel.open = true;
+                wb->ft_panel.reopen = true;
+                wb->open_menu = TOP_MENU_NONE;
             }
         } else if (wb->open_menu == TOP_MENU_KEYMAP) {
             uint32_t cur_km = wb->host.con ? sdl_console_get_keymap(wb->host.con) : 0U;
@@ -2573,8 +2999,21 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
             }
             mu_pop_id(ctx);
 
-            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
-            mu_label(ctx, "Low = 115988 chip (or combined rom.dump); high = 115989 chip, empty if combined.");
+            mu_layout_row(ctx, 2, (int[]){ -210, -1 }, rh_lbl);
+            mu_label(ctx, "Low = 115988 (or combined rom.dump); high = 115989.");
+            if (mu_button(ctx, "Save as Default ROMs")) {
+                snprintf(wb->prefs.default_rom_low, sizeof(wb->prefs.default_rom_low),
+                         "%.511s", wb->buf_rom_path);
+                snprintf(wb->prefs.default_rom_hi, sizeof(wb->prefs.default_rom_hi),
+                         "%.511s", wb->buf_rom_hi_path);
+                snprintf(wb->prefs.default_kernel, sizeof(wb->prefs.default_kernel),
+                         "%.511s", wb->buf_kernel_path);
+                if (ui_prefs_save(&wb->prefs, NULL)) {
+                    wb_set_status(wb, "Saved default ROM paths to prefs.scm");
+                } else {
+                    wb_set_status(wb, "Failed to save prefs.scm");
+                }
+            }
 
             mu_layout_row(ctx, 3, (int[]){ 156, -110, -1 }, rh_inp);
             mu_label(ctx, "IFEP Kernel:");
@@ -4646,6 +5085,267 @@ static bool ui_overlay_allow_mouse_capture(void *vctx) {
     return true;
 }
 
+static bool wb_serial_term_attach(void *ctx, uint8_t ch, char *err_buf, size_t err_cap) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    if (!wb || !wb->host.serial_host) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "serial host unavailable");
+        }
+        return false;
+    }
+    bool ok = serial_host_configure(wb->host.serial_host, ch, "terminal", err_buf, err_cap);
+    if (ok && wb->host.cfg) {
+        if (ch == 0U) {
+            snprintf(wb->host.cfg->serial_a, sizeof(wb->host.cfg->serial_a), "terminal");
+            snprintf(wb->buf_serial_a, sizeof(wb->buf_serial_a), "terminal");
+        } else if (ch == 1U) {
+            snprintf(wb->host.cfg->serial_b, sizeof(wb->host.cfg->serial_b), "terminal");
+            snprintf(wb->buf_serial_b, sizeof(wb->buf_serial_b), "terminal");
+        }
+    }
+    return ok;
+}
+
+static bool wb_serial_term_copy_clip(void *ctx, const char *text, size_t len) {
+    (void)ctx;
+    return sdl_console_clipboard_set(text, len);
+}
+
+static void wb_subwin_set_status(void *ctx, const char *msg) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    wb_set_status(wb, msg);
+}
+
+static void wb_wizard_on_browse(void *ctx, UiWizardBrowseKind kind) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    if (!wb) {
+        return;
+    }
+    switch (kind) {
+    case UI_WIZ_BROWSE_PARENT_DIR:
+        ui_launch_folder_dialog(wb, DLG_WIZ_PARENT_DIR,
+                                wb->wizard.parent_dir[0] ? wb->wizard.parent_dir : NULL);
+        break;
+    case UI_WIZ_BROWSE_EXISTING_DISK:
+        ui_launch_dialog(wb, DLG_WIZ_EXISTING_DISK, 0U, false, k_disk_filters, 2);
+        break;
+    case UI_WIZ_BROWSE_ROM_LOW:
+        ui_launch_dialog(wb, DLG_WIZ_ROM_LOW, 0U, false, k_rom_filters, 2);
+        break;
+    case UI_WIZ_BROWSE_ROM_HI:
+        ui_launch_dialog(wb, DLG_WIZ_ROM_HI, 0U, false, k_rom_filters, 2);
+        break;
+    case UI_WIZ_BROWSE_KERNEL:
+        ui_launch_dialog(wb, DLG_WIZ_KERNEL, 0U, false, k_rom_filters, 2);
+        break;
+    default:
+        break;
+    }
+}
+
+static void wb_wizard_on_machine_created(void *ctx, const char *scm_path, const char *name) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    if (!wb || !scm_path || scm_path[0] == '\0') {
+        return;
+    }
+    (void)name;
+    (void)wb_open_machine_config(wb, scm_path);
+}
+
+static bool wb_ft_get_status_cb(void *ctx, FrameThrowerStatus *out) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    if (!wb || !out) {
+        return false;
+    }
+    if (wb->host.get_ft_status) {
+        return wb->host.get_ft_status(wb->host.host_ctx, out);
+    }
+    if (wb->host.board && wb->host.core_loader && wb->host.core_loader->api &&
+        wb->host.core_loader->api->vme_framethrower_get_status) {
+        wb_lock(wb);
+        bool ok = wb->host.core_loader->api->vme_framethrower_get_status(wb->host.board, out);
+        wb_unlock(wb);
+        return ok;
+    }
+    return false;
+}
+
+static bool wb_ft_reconfig_vin_cb(void *ctx, const char *spec, char *err_buf, size_t err_cap) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    if (!wb || !wb->host.reconfigure_ft_video_in) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "live video-in switching unavailable");
+        }
+        return false;
+    }
+    return wb->host.reconfigure_ft_video_in(wb->host.host_ctx, spec, err_buf, err_cap);
+}
+
+static bool wb_ft_reconfig_vout_cb(void *ctx, const char *spec, char *err_buf, size_t err_cap) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    if (!wb || !wb->host.reconfigure_ft_video_out) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "live video-out switching unavailable");
+        }
+        return false;
+    }
+    return wb->host.reconfigure_ft_video_out(wb->host.host_ctx, spec, err_buf, err_cap);
+}
+
+static void wb_ft_browse_vin_cb(void *ctx) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    ui_launch_dialog(wb, DLG_FT_VIDEO_IN_FILE, 0U, false, k_ft_vin_filters, 2);
+}
+
+static void wb_ft_browse_vout_cb(void *ctx) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    ui_launch_dialog(wb, DLG_FT_VIDEO_OUT_FILE, 0U, true, k_y4m_filters, 2);
+}
+
+static void wb_ft_toggle_monitor_cb(void *ctx) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    if (!wb) {
+        return;
+    }
+    if (wb->host.toggle_color_monitor) {
+        wb->host.toggle_color_monitor(wb->host.host_ctx);
+    } else if (wb->host.con) {
+        bool vis = sdl_console_is_color_head_visible(wb->host.con, 0U);
+        sdl_console_set_color_head_visible(wb->host.con, 0U, !vis);
+    }
+}
+
+static void wb_ft_save_screenshot_cb(void *ctx) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    ui_launch_dialog(wb, DLG_FT_COLOR_SCREENSHOT, 0U, true, k_ppm_filters, 2);
+}
+
+static void ui_draw_kbd_sheet_window(UiWorkbench *wb) {
+    if (!wb->win_kbd_sheet) {
+        return;
+    }
+    const char *title = "Symbolics Keyboard & Soft-Keys";
+    mu_Rect def_rect = mu_rect(36, 48, wb->large_font ? 1000 : 920, wb->large_font ? 440 : 390);
+    ui_prepare_window_open(wb, &wb->reopen_kbd_sheet, title, def_rect);
+
+    UiSoftKeyDef custom_keys[EMU_SCRIPT_MAX_SOFT_KEYS];
+    size_t custom_count = 0U;
+    EmuScriptCtx *sc = wb->host.script_ctx ? *wb->host.script_ctx : NULL;
+    if (sc) {
+        size_t n = emu_script_soft_key_count(sc);
+        if (n > EMU_SCRIPT_MAX_SOFT_KEYS) {
+            n = EMU_SCRIPT_MAX_SOFT_KEYS;
+        }
+        for (size_t i = 0U; i < n; i++) {
+            if (emu_script_soft_key_get(sc, i, &custom_keys[custom_count])) {
+                custom_count++;
+            }
+        }
+    }
+
+    bool req_type_clip = false;
+    bool req_stop_clip = false;
+    UiKbdSheetDrawParams params;
+    memset(&params, 0, sizeof(params));
+    params.profile = wb->host.con ? (IvoryKeymapId)sdl_console_get_keymap(wb->host.con)
+                                  : IVORY_KEYMAP_PC_101;
+    params.host_keymap = NULL;
+    params.emit = wb_emit_slb_cb;
+    params.emit_ctx = wb;
+    params.custom_keys = (custom_count > 0U) ? custom_keys : NULL;
+    params.custom_key_count = custom_count;
+    params.clipboard_typing_active = ui_clipboard_typer_active(&wb->clip_typer);
+    params.clipboard_typing_remaining = ui_clipboard_typer_remaining(&wb->clip_typer);
+    params.out_request_type_clipboard = &req_type_clip;
+    params.out_request_stop_clipboard = &req_stop_clip;
+
+    bool still_open = ui_kbd_sheet_draw_window(&wb->mu, &wb->kbd_sheet, title,
+                                               def_rect.x, def_rect.y, def_rect.w, def_rect.h,
+                                               &params);
+    if (req_type_clip) {
+        wb_start_clipboard_typing(wb);
+    }
+    if (req_stop_clip) {
+        ui_clipboard_typer_stop(&wb->clip_typer, wb_emit_slb_cb, wb);
+        wb_set_status(wb, "Stopped clipboard typing");
+    }
+    if (!still_open) {
+        wb->win_kbd_sheet = false;
+        ui_kbd_sheet_release_all(&wb->kbd_sheet, wb_emit_slb_cb, wb);
+    }
+}
+
+static void ui_draw_serial_term_window(UiWorkbench *wb) {
+    if (!wb->serial_term.open) {
+        return;
+    }
+    mu_Rect def_rect = mu_rect(120, 64, wb->large_font ? 780 : 700, wb->large_font ? 520 : 460);
+    ui_prepare_window_open(wb, &wb->serial_term.reopen, UI_SERIAL_TERM_WINDOW_TITLE, def_rect);
+
+    UiSerialTermHost st_host;
+    memset(&st_host, 0, sizeof(st_host));
+    st_host.ctx = wb;
+    st_host.serial_host = wb->host.serial_host;
+    st_host.large_font = wb->large_font;
+    st_host.attach_terminal = wb_serial_term_attach;
+    st_host.copy_clipboard = wb_serial_term_copy_clip;
+    st_host.set_status = wb_subwin_set_status;
+
+    (void)ui_serial_term_draw(&wb->serial_term, &wb->mu, &st_host);
+}
+
+static void ui_draw_ft_panel_window(UiWorkbench *wb) {
+    if (!wb->ft_panel.open) {
+        return;
+    }
+    mu_Rect def_rect = mu_rect(160, 60, wb->large_font ? 580 : 520, wb->large_font ? 520 : 460);
+    ui_prepare_window_open(wb, &wb->ft_panel.reopen, UI_FT_PANEL_WINDOW_TITLE, def_rect);
+
+    UiFtPanelHost ft_host;
+    memset(&ft_host, 0, sizeof(ft_host));
+    ft_host.ctx = wb;
+    ft_host.large_font = wb->large_font;
+    ft_host.get_ft_status = wb_ft_get_status_cb;
+    ft_host.active_video_in_spec = (wb->host.cfg && wb->host.cfg->framethrower_video_in[0])
+                                       ? wb->host.cfg->framethrower_video_in
+                                       : "bars";
+    ft_host.video_in_bound_port = wb->host.get_ft_video_in_bound_port
+                                      ? wb->host.get_ft_video_in_bound_port(wb->host.host_ctx)
+                                      : 0U;
+    ft_host.active_video_out_spec = (wb->host.cfg) ? wb->host.cfg->framethrower_video_out : "";
+    ft_host.video_out_active = wb->host.is_ft_video_out_active
+                                   ? wb->host.is_ft_video_out_active(wb->host.host_ctx)
+                                   : false;
+    ft_host.color_monitor_visible = wb->host.con
+                                        ? sdl_console_is_color_head_visible(wb->host.con, 0U)
+                                        : false;
+    ft_host.reconfigure_ft_video_in = wb_ft_reconfig_vin_cb;
+    ft_host.reconfigure_ft_video_out = wb_ft_reconfig_vout_cb;
+    ft_host.browse_video_in_file = wb_ft_browse_vin_cb;
+    ft_host.browse_video_out_file = wb_ft_browse_vout_cb;
+    ft_host.toggle_color_monitor = wb_ft_toggle_monitor_cb;
+    ft_host.save_color_screenshot = wb_ft_save_screenshot_cb;
+    ft_host.set_status = wb_subwin_set_status;
+
+    (void)ui_ft_panel_draw(&wb->ft_panel, &wb->mu, &ft_host);
+}
+
+static void ui_draw_machine_wizard_window(UiWorkbench *wb) {
+    if (!wb->wizard.open) {
+        return;
+    }
+    mu_Rect def_rect = mu_rect(170, 52, wb->large_font ? 700 : 640, wb->large_font ? 560 : 520);
+    ui_prepare_window_open(wb, &wb->wizard.reopen, UI_WIZARD_WINDOW_TITLE, def_rect);
+
+    UiWizardCallbacks wcb;
+    memset(&wcb, 0, sizeof(wcb));
+    wcb.ctx = wb;
+    wcb.on_browse = wb_wizard_on_browse;
+    wcb.on_machine_created = wb_wizard_on_machine_created;
+
+    (void)ui_wizard_draw(&wb->wizard, &wb->mu, &wcb, &wb->prefs, wb->host.cfg);
+}
+
 static void ui_overlay_render(void *vctx, void *sdl_renderer,
                               int out_w, int out_h, bool is_fullscreen,
                               bool *want_text_input) {
@@ -4667,6 +5367,15 @@ static void ui_overlay_render(void *vctx, void *sdl_renderer,
     ui_drain_dialog_result(wb);
     ui_drain_pending_text(wb);
 
+    /* Tick paced clipboard typer on Main Thread; stop cleanly on power-off or pause */
+    if (ui_clipboard_typer_active(&wb->clip_typer)) {
+        if (wb_powered_off(wb) || (wb->host.dbg && wb->host.dbg->paused)) {
+            ui_clipboard_typer_stop(&wb->clip_typer, wb_emit_slb_cb, wb);
+        } else {
+            (void)ui_clipboard_typer_tick(&wb->clip_typer, emu_mono_ns(), wb_emit_slb_cb, wb);
+        }
+    }
+
     if (is_fullscreen) {
         wb->open_menu = TOP_MENU_NONE;
     }
@@ -4682,6 +5391,10 @@ static void ui_overlay_render(void *vctx, void *sdl_renderer,
     ui_draw_debug_window(wb);
     ui_draw_video_rec_window(wb);
     ui_draw_repl_window(wb);
+    ui_draw_kbd_sheet_window(wb);
+    ui_draw_serial_term_window(wb);
+    ui_draw_ft_panel_window(wb);
+    ui_draw_machine_wizard_window(wb);
     mu_end(&wb->mu);
 
     if (r) {
@@ -4756,6 +5469,56 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
     snprintf(wb->buf_debug_disasm_addr, sizeof(wb->buf_debug_disasm_addr), "0xF8007162");
     snprintf(wb->buf_debug_mem_addr, sizeof(wb->buf_debug_mem_addr), "0xF8007162");
 
+    /* Load persistent user preferences (prefs.scm) and apply when present */
+    bool prefs_loaded = ui_prefs_load(&wb->prefs, NULL);
+    if (prefs_loaded) {
+        wb->large_font = wb->prefs.large_font;
+        if (wb->host.con) {
+            sdl_console_set_scale_mode(wb->host.con, (Xl1200ScaleMode)wb->prefs.scale_mode);
+            sdl_console_set_crt_mode(wb->host.con, (Xl1200CrtMode)wb->prefs.crt_mode);
+            sdl_console_set_release_hotkey(wb->host.con,
+                                           (Xl1200ReleaseHotkey)wb->prefs.release_hotkey);
+            wb->host.con->overscan_trim = wb->prefs.overscan_trim;
+            wb->host.con->status_bar_enabled = wb->prefs.status_bar;
+        }
+        if (wb->prefs.audio_muted) {
+            wb_set_audio_muted(wb, true);
+        }
+        if (wb->prefs.audio_volume <= 100U && wb->host.cfg &&
+            wb->host.cfg->audio_volume == XL1200_AUDIO_DEFAULT_VOLUME &&
+            wb->prefs.audio_volume != XL1200_AUDIO_DEFAULT_VOLUME) {
+            wb_set_audio_volume(wb, (uint8_t)wb->prefs.audio_volume);
+        }
+    }
+    if (wb->host.cfg) {
+        if (wb->host.cfg->rom_path[0] == '\0' && wb->prefs.default_rom_low[0] != '\0') {
+            snprintf(wb->host.cfg->rom_path, sizeof(wb->host.cfg->rom_path),
+                     "%.511s", wb->prefs.default_rom_low);
+        }
+        if (wb->host.cfg->rom_hi_path[0] == '\0' && wb->prefs.default_rom_hi[0] != '\0') {
+            snprintf(wb->host.cfg->rom_hi_path, sizeof(wb->host.cfg->rom_hi_path),
+                     "%.511s", wb->prefs.default_rom_hi);
+        }
+        if (wb->host.cfg->kernel_path[0] == '\0' && wb->prefs.default_kernel[0] != '\0') {
+            snprintf(wb->host.cfg->kernel_path, sizeof(wb->host.cfg->kernel_path),
+                     "%.511s", wb->prefs.default_kernel);
+        }
+    }
+    if (wb->host.active_config_path && wb->host.active_config_path[0] != '\0') {
+        const char *mname = (wb->host.cfg && wb->host.cfg->name[0]) ? wb->host.cfg->name : NULL;
+        ui_prefs_add_recent(&wb->prefs, wb->host.active_config_path, mname);
+        (void)ui_prefs_save(&wb->prefs, NULL);
+    }
+
+    ui_wizard_init(&wb->wizard, &wb->prefs, wb->host.cfg);
+    ui_kbd_sheet_init(&wb->kbd_sheet);
+    ui_clipboard_typer_init(&wb->clip_typer);
+    ui_serial_term_init(&wb->serial_term);
+    if (wb->host.serial_host) {
+        serial_host_set_tap(wb->host.serial_host, ui_serial_term_on_bytes, &wb->serial_term);
+    }
+    ui_ft_panel_init(&wb->ft_panel);
+
     mu_init(&wb->mu);
     wb->mu.text_width = ui_text_width;
     wb->mu.text_height = ui_text_height;
@@ -4769,6 +5532,12 @@ void ui_workbench_destroy(UiWorkbench *wb) {
     if (!wb) {
         return;
     }
+    if (wb->host.serial_host) {
+        serial_host_set_tap(wb->host.serial_host, NULL, NULL);
+    }
+    ui_clipboard_typer_stop(&wb->clip_typer, wb_emit_slb_cb, wb);
+    ui_kbd_sheet_release_all(&wb->kbd_sheet, wb_emit_slb_cb, wb);
+    ui_serial_term_destroy(&wb->serial_term);
     if (wb->dlg_mb) {
         bool still_in_flight = false;
         ui_dlg_mu_ensure();
@@ -4873,6 +5642,10 @@ void ui_workbench_get_state_for_test(const UiWorkbench *wb,
     out->debug_tab = wb->debug_tab;
     out->video_rec_open = wb->win_video_rec;
     out->repl_open = wb->win_repl;
+    out->kbd_sheet_open = wb->win_kbd_sheet;
+    out->serial_term_open = wb->serial_term.open;
+    out->ft_panel_open = wb->ft_panel.open;
+    out->machine_wizard_open = wb->wizard.open;
     out->want_text_input = wb->last_want_text_input;
     out->hover_any = wb->last_hover_any;
     out->allow_mouse_capture = ui_overlay_allow_mouse_capture((void *)wb);

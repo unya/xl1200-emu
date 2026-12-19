@@ -33,6 +33,7 @@ struct EmuMachineConfig;
 struct EmuScriptCtx;
 struct Xl1200SerialHost;
 struct Xl1200Audio;
+struct FrameThrowerStatus;
 
 /* ========================================================================== *
  * 1. SDL3 Console Overlay Hook (implemented in sdl_console.c)                *
@@ -115,6 +116,19 @@ typedef struct UiWorkbenchHost {
     bool (*toggle_video_rec)(void *ctx, const char *path_or_null, uint32_t fps,
                              char *err_buf, size_t err_cap);
     bool (*save_bug_report)(void *ctx, const char *path, char *err_buf, size_t err_cap);
+
+    /* FrameThrower / AVP live hooks & SLB soft-key / clipboard injection */
+    bool (*reconfigure_ft_video_in)(void *ctx, const char *spec,
+                                    char *err_buf, size_t err_cap);
+    bool (*reconfigure_ft_video_out)(void *ctx, const char *spec,
+                                     char *err_buf, size_t err_cap);
+    bool (*get_ft_status)(void *ctx, struct FrameThrowerStatus *out);
+    uint16_t (*get_ft_video_in_bound_port)(void *ctx);
+    bool (*is_ft_video_out_active)(void *ctx);
+    void (*toggle_color_monitor)(void *ctx);
+    bool (*save_color_screenshot)(void *ctx, const char *path,
+                                  char *err_buf, size_t err_cap);
+    void (*emit_slb_packet)(void *ctx, uint16_t slb_packet);
 } UiWorkbenchHost;
 
 typedef struct UiWorkbenchTestState {
@@ -126,6 +140,10 @@ typedef struct UiWorkbenchTestState {
     int  debug_tab;
     bool video_rec_open;
     bool repl_open;
+    bool kbd_sheet_open;
+    bool serial_term_open;
+    bool ft_panel_open;
+    bool machine_wizard_open;
     bool want_text_input;
     bool hover_any;
     bool allow_mouse_capture;

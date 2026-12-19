@@ -535,6 +535,26 @@ typedef struct Xl1200VideoRec {
 
 #define SDL_CONSOLE_MAX_COLOR_HEADS 4U
 
+typedef enum Xl1200ScaleMode {
+    XL1200_SCALE_NEAREST = 0,
+    XL1200_SCALE_LINEAR  = 1,
+    XL1200_SCALE_INTEGER = 2
+} Xl1200ScaleMode;
+
+typedef enum Xl1200CrtMode {
+    XL1200_CRT_OFF       = 0,
+    XL1200_CRT_SUBTLE    = 1,
+    XL1200_CRT_AUTHENTIC = 2
+} Xl1200CrtMode;
+
+typedef enum Xl1200ReleaseHotkey {
+    XL1200_RELEASE_RCTRL      = 0,
+    XL1200_RELEASE_RALT       = 1,
+    XL1200_RELEASE_CTRL_ALT   = 2,
+    XL1200_RELEASE_F12        = 3,
+    XL1200_RELEASE_SCROLLLOCK = 4
+} Xl1200ReleaseHotkey;
+
 IvoryStatus sdl_console_open(Xl1200Console *con, const char *title);
 void        sdl_console_close(Xl1200Console *con);
 bool        sdl_console_prepare_frame(Xl1200Console *con, const IvoryMem *mem);
@@ -586,7 +606,16 @@ void        sdl_console_set_keymap(Xl1200Console *con, uint32_t keymap_id);
 uint32_t    sdl_console_get_keymap(const Xl1200Console *con);
 void        sdl_console_set_media_label(Xl1200Console *con, uint8_t target_id, const char *path_or_null);
 /* Status bar shows "POWER OFF" until the machine is first powered on (GUI). */
-void        sdl_console_set_powered_off(Xl1200Console *con, bool powered_off);
+void                sdl_console_set_powered_off(Xl1200Console *con, bool powered_off);
+
+void                sdl_console_set_scale_mode(Xl1200Console *con, Xl1200ScaleMode mode);
+Xl1200ScaleMode     sdl_console_get_scale_mode(const Xl1200Console *con);
+void                sdl_console_resize_native_1x(Xl1200Console *con);
+void                sdl_console_set_crt_mode(Xl1200Console *con, Xl1200CrtMode mode);
+Xl1200CrtMode       sdl_console_get_crt_mode(const Xl1200Console *con);
+void                sdl_console_set_release_hotkey(Xl1200Console *con, Xl1200ReleaseHotkey hk);
+Xl1200ReleaseHotkey sdl_console_get_release_hotkey(const Xl1200Console *con);
+const char         *sdl_console_release_hotkey_label(Xl1200ReleaseHotkey hk);
 
 IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
                             Xl1200Console *con, const IvoryMem *mem, uint32_t cur_clock_us);

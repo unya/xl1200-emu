@@ -18,6 +18,7 @@
 
 #include "ivory_emu.h"
 #include "ivory_keymap.h"
+#include "ivory_ui_kbd.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -35,6 +36,7 @@ extern "C" {
 
 #define EMU_MACHINE_MAX_SCSI     7U
 #define EMU_MACHINE_MAX_HOSTFWDS 16U
+#define EMU_SCRIPT_MAX_SOFT_KEYS 32U
 
 typedef enum EmuClockPref {
     EMU_CLOCK_AUTO          = 0,
@@ -159,6 +161,9 @@ bool          emu_script_run_action(EmuScriptCtx *sc, const char *sym_name,
                                     char *err_buf, size_t err_cap);
 bool          emu_script_trigger_hotkey(EmuScriptCtx *sc, const char *hotkey,
                                         char *err_buf, size_t err_cap);
+
+size_t        emu_script_soft_key_count(const EmuScriptCtx *sc);
+bool          emu_script_soft_key_get(const EmuScriptCtx *sc, size_t idx, UiSoftKeyDef *out);
 
 bool          emu_script_save_machine_config(const EmuMachineConfig *cfg, const char *path,
                                              char *err_buf, size_t err_cap);
