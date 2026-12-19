@@ -105,7 +105,12 @@ static SDL_Texture *ui_build_atlas_texture(SDL_Renderer *renderer, const UiFontA
                                          at->atlas_w, at->atlas_h);
     if (tex) {
         (void)SDL_UpdateTexture(tex, NULL, rgba, at->atlas_w * (int)sizeof(uint32_t));
-        (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
+        /* Use linear filtering on 2x HiDPI atlases (padded by 2px per glyph) so
+         * fractional scales (1.25x, 1.5x, 1.75x) downsample smoothly without jaggies,
+         * while keeping 1x atlases nearest-sampled for exact 1:1 pixel crispness. */
+        (void)SDL_SetTextureScaleMode(tex, (at->pixel_scale > 1)
+                                               ? SDL_SCALEMODE_LINEAR
+                                               : SDL_SCALEMODE_NEAREST);
         (void)SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
     }
     free(rgba);
@@ -242,7 +247,7 @@ static const SDL_DialogFileFilter k_zip_filters[2] = {
 struct UiWorkbench {
     UiWorkbenchHost host;
     mu_Context      mu;
-    SDL_Texture    *atlas_tex[2];
+    SDL_Texture    *atlas_tex[4]; /* 0: Normal 1x, 1: Large 1x, 2: Normal 2x, 3: Large 2x */
     SDL_Renderer   *atlas_renderer;
     bool            large_font;
     UiDialogMailbox *dlg_mb; /* Heap-allocated; ref-kept or generation-guarded */
@@ -1671,12 +1676,21 @@ static int ui_btn_w(const mu_Context *ctx, const char *label, int min_w) {
     return (w > min_w) ? w : min_w;
 }
 
+static float ui_snap_phys(float logical_coord, float scale) {
+    if (scale <= 0.0f) {
+        return logical_coord;
+    }
+    float p = logical_coord * scale;
+    int pi = (p >= 0.0f) ? (int)(p + 0.5f) : (int)(p - 0.5f);
+    return (float)pi / scale;
+}
+
 static void ui_flush_mu_commands(UiWorkbench *wb, SDL_Renderer *r) {
     if (!wb || !r) {
         return;
     }
     if (wb->atlas_renderer != r) {
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 4; i++) {
             if (wb->atlas_tex[i]) {
                 SDL_DestroyTexture(wb->atlas_tex[i]);
                 wb->atlas_tex[i] = NULL;
@@ -1685,11 +1699,24 @@ static void ui_flush_mu_commands(UiWorkbench *wb, SDL_Renderer *r) {
         wb->atlas_renderer = r;
         wb->atlas_tex[0] = ui_build_atlas_texture(r, &k_ui_font_normal_atlas);
         wb->atlas_tex[1] = ui_build_atlas_texture(r, &k_ui_font_large_atlas);
+        wb->atlas_tex[2] = ui_build_atlas_texture(r, &k_ui_font_normal_2x_atlas);
+        wb->atlas_tex[3] = ui_build_atlas_texture(r, &k_ui_font_large_2x_atlas);
     }
 
+    float sx = 1.0f;
+    float sy = 1.0f;
+    (void)SDL_GetRenderScale(r, &sx, &sy);
+    bool use_2x = (sx > 1.05f || sy > 1.05f);
+
     int font_idx = wb->large_font ? 1 : 0;
-    const UiFontAtlas *at = wb->large_font ? &k_ui_font_large_atlas : &k_ui_font_normal_atlas;
-    SDL_Texture *tex = wb->atlas_tex[font_idx];
+    const UiFontAtlas *at = wb->large_font
+                                ? (use_2x ? &k_ui_font_large_2x_atlas : &k_ui_font_large_atlas)
+                                : (use_2x ? &k_ui_font_normal_2x_atlas : &k_ui_font_normal_atlas);
+    SDL_Texture *tex = wb->atlas_tex[font_idx + (use_2x ? 2 : 0)];
+    if (!tex) {
+        at = wb->large_font ? &k_ui_font_large_atlas : &k_ui_font_normal_atlas;
+        tex = wb->atlas_tex[font_idx];
+    }
 
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     mu_Command *cmd = NULL;
@@ -1725,13 +1752,25 @@ static void ui_flush_mu_commands(UiWorkbench *wb, SDL_Renderer *r) {
         case MU_COMMAND_TEXT:
             if (tex) {
                 const UiFontAtlas *cmd_at = ui_font_from_mu(cmd->text.font);
-                SDL_Texture *cmd_tex = (cmd_at == &k_ui_font_large_atlas)
-                                           ? wb->atlas_tex[1]
-                                           : wb->atlas_tex[0];
+                bool cmd_large = (cmd_at == &k_ui_font_large_atlas ||
+                                  cmd_at == &k_ui_font_large_2x_atlas);
+                const UiFontAtlas *render_at = cmd_large
+                                                   ? (use_2x ? &k_ui_font_large_2x_atlas
+                                                             : &k_ui_font_large_atlas)
+                                                   : (use_2x ? &k_ui_font_normal_2x_atlas
+                                                             : &k_ui_font_normal_atlas);
+                SDL_Texture *cmd_tex = wb->atlas_tex[(cmd_large ? 1 : 0) + (use_2x ? 2 : 0)];
+                if (!cmd_tex) {
+                    cmd_tex = wb->atlas_tex[cmd_large ? 1 : 0];
+                    render_at = cmd_large ? &k_ui_font_large_atlas : &k_ui_font_normal_atlas;
+                }
                 if (!cmd_tex) {
                     cmd_tex = tex;
-                    cmd_at = at;
+                    render_at = at;
                 }
+                float inv = (render_at->pixel_scale > 1)
+                                ? (1.0f / (float)render_at->pixel_scale)
+                                : 1.0f;
                 SDL_SetTextureColorMod(cmd_tex, cmd->text.color.r, cmd->text.color.g,
                                        cmd->text.color.b);
                 SDL_SetTextureAlphaMod(cmd_tex, cmd->text.color.a);
@@ -1739,22 +1778,28 @@ static void ui_flush_mu_commands(UiWorkbench *wb, SDL_Renderer *r) {
                 int pen_y = cmd->text.pos.y;
                 for (const char *p = cmd->text.str; *p != '\0'; p++) {
                     unsigned char ch = (unsigned char)*p;
-                    const UiFontGlyph *g = (ch >= 0x20U && ch <= 0x7EU)
-                                               ? &cmd_at->glyphs[ch - 0x20U]
-                                               : &cmd_at->glyphs[0];
-                    if (g->w > 0U && g->h > 0U) {
+                    size_t gidx = (ch >= 0x20U && ch <= 0x7EU) ? (size_t)(ch - 0x20U) : 0U;
+                    const UiFontGlyph *lg = &cmd_at->glyphs[gidx];
+                    const UiFontGlyph *rg = &render_at->glyphs[gidx];
+                    if (rg->w > 0U && rg->h > 0U) {
                         SDL_FRect src = {
-                            (float)g->x, (float)g->y, (float)g->w, (float)g->h
+                            (float)rg->x, (float)rg->y, (float)rg->w, (float)rg->h
                         };
+                        float dx = (float)pen_x + (float)rg->xoff * inv;
+                        float dy = (float)pen_y + (float)rg->yoff * inv;
+                        if (use_2x) {
+                            dx = ui_snap_phys(dx, sx);
+                            dy = ui_snap_phys(dy, sy);
+                        }
                         SDL_FRect dst = {
-                            (float)(pen_x + g->xoff),
-                            (float)(pen_y + g->yoff),
-                            (float)g->w,
-                            (float)g->h
+                            dx,
+                            dy,
+                            (float)rg->w * inv,
+                            (float)rg->h * inv
                         };
                         SDL_RenderTexture(r, cmd_tex, &src, &dst);
                     }
-                    pen_x += (int)g->advance;
+                    pen_x += (int)lg->advance;
                 }
             }
             break;
@@ -1762,12 +1807,19 @@ static void ui_flush_mu_commands(UiWorkbench *wb, SDL_Renderer *r) {
         case MU_COMMAND_ICON:
             if (tex && cmd->icon.id >= MU_ICON_CLOSE && cmd->icon.id < MU_ICON_MAX) {
                 const UiFontIcon *ic = &at->icons[cmd->icon.id - MU_ICON_CLOSE];
+                float inv = (at->pixel_scale > 1) ? (1.0f / (float)at->pixel_scale) : 1.0f;
+                float iw = (float)ic->w * inv;
+                float ih = (float)ic->h * inv;
                 SDL_FRect src = {
                     (float)ic->x, (float)ic->y, (float)ic->w, (float)ic->h
                 };
-                int ix = cmd->icon.rect.x + (cmd->icon.rect.w - (int)ic->w) / 2;
-                int iy = cmd->icon.rect.y + (cmd->icon.rect.h - (int)ic->h) / 2;
-                SDL_FRect dst = { (float)ix, (float)iy, (float)ic->w, (float)ic->h };
+                float ix = (float)cmd->icon.rect.x + ((float)cmd->icon.rect.w - iw) * 0.5f;
+                float iy = (float)cmd->icon.rect.y + ((float)cmd->icon.rect.h - ih) * 0.5f;
+                if (use_2x) {
+                    ix = ui_snap_phys(ix, sx);
+                    iy = ui_snap_phys(iy, sy);
+                }
+                SDL_FRect dst = { ix, iy, iw, ih };
                 SDL_SetTextureColorMod(tex, cmd->icon.color.r, cmd->icon.color.g,
                                        cmd->icon.color.b);
                 SDL_SetTextureAlphaMod(tex, cmd->icon.color.a);
@@ -5552,7 +5604,7 @@ void ui_workbench_destroy(UiWorkbench *wb) {
          * the tiny 1KB mailbox avoids any UAF when the callback later returns. */
         wb->dlg_mb = NULL;
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 4; i++) {
         if (wb->atlas_tex[i]) {
             SDL_DestroyTexture(wb->atlas_tex[i]);
             wb->atlas_tex[i] = NULL;
