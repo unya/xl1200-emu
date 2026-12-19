@@ -67,32 +67,38 @@
 #define VMA_DIAG_CLOCK_DELTA  UINT32_C(0xF800800A)
 
 typedef enum DiffEngineKind {
-    ENGINE_STEP_ORACLE = 0, /* Single-step ivory_cpu_step() reference oracle */
-    ENGINE_PORTABLE_C  = 1, /* cpu_run_threaded + IVORY_ACCEL_PORTABLE64 */
-    ENGINE_AVX2_C      = 2, /* cpu_run_threaded + IVORY_ACCEL_AVX2_C */
-    ENGINE_AVX2_ASM    = 3, /* cpu_zen4_loop.S  + IVORY_ACCEL_AVX2_ASM */
-    ENGINE_JIT_X64     = 4  /* cpu_jit_x64.c    + IVORY_ACCEL_JIT_X64 */
+    ENGINE_STEP_ORACLE  = 0, /* Single-step ivory_cpu_step() reference oracle */
+    ENGINE_PORTABLE_C   = 1, /* cpu_run_threaded + IVORY_ACCEL_PORTABLE64 */
+    ENGINE_AVX2_C       = 2, /* cpu_run_threaded + IVORY_ACCEL_AVX2_C */
+    ENGINE_AVX2_ASM     = 3, /* cpu_zen4_loop.S  + IVORY_ACCEL_AVX2_ASM */
+    ENGINE_JIT_X64      = 4, /* cpu_jit_x64.c    + IVORY_ACCEL_JIT_X64 */
+    ENGINE_ARM64_NEON_C = 5, /* cpu_run_threaded + IVORY_ACCEL_ARM64_NEON_C */
+    ENGINE_ARM64_ASM    = 6  /* cpu_arm64_loop.S + IVORY_ACCEL_ARM64_ASM */
 } DiffEngineKind;
 
 static const char *engine_name(DiffEngineKind k) {
     switch (k) {
-    case ENGINE_STEP_ORACLE: return "step-oracle";
-    case ENGINE_PORTABLE_C:  return "portable64-c";
-    case ENGINE_AVX2_C:      return "avx2-c";
-    case ENGINE_AVX2_ASM:    return "avx2-asm";
-    case ENGINE_JIT_X64:     return "jit-x64";
-    default:                 return "unknown";
+    case ENGINE_STEP_ORACLE:  return "step-oracle";
+    case ENGINE_PORTABLE_C:   return "portable64-c";
+    case ENGINE_AVX2_C:       return "avx2-c";
+    case ENGINE_AVX2_ASM:     return "avx2-asm";
+    case ENGINE_JIT_X64:      return "jit-x64";
+    case ENGINE_ARM64_NEON_C: return "neon-c";
+    case ENGINE_ARM64_ASM:    return "arm64-asm";
+    default:                  return "unknown";
     }
 }
 
 static uint8_t engine_accel_tier(DiffEngineKind k) {
     switch (k) {
-    case ENGINE_STEP_ORACLE: return (uint8_t)IVORY_ACCEL_PORTABLE64;
-    case ENGINE_PORTABLE_C:  return (uint8_t)IVORY_ACCEL_PORTABLE64;
-    case ENGINE_AVX2_C:      return (uint8_t)IVORY_ACCEL_AVX2_C;
-    case ENGINE_AVX2_ASM:    return (uint8_t)IVORY_ACCEL_AVX2_ASM;
-    case ENGINE_JIT_X64:     return (uint8_t)IVORY_ACCEL_JIT_X64;
-    default:                 return (uint8_t)IVORY_ACCEL_PORTABLE64;
+    case ENGINE_STEP_ORACLE:  return (uint8_t)IVORY_ACCEL_PORTABLE64;
+    case ENGINE_PORTABLE_C:   return (uint8_t)IVORY_ACCEL_PORTABLE64;
+    case ENGINE_AVX2_C:       return (uint8_t)IVORY_ACCEL_AVX2_C;
+    case ENGINE_AVX2_ASM:     return (uint8_t)IVORY_ACCEL_AVX2_ASM;
+    case ENGINE_JIT_X64:      return (uint8_t)IVORY_ACCEL_JIT_X64;
+    case ENGINE_ARM64_NEON_C: return (uint8_t)IVORY_ACCEL_ARM64_NEON_C;
+    case ENGINE_ARM64_ASM:    return (uint8_t)IVORY_ACCEL_ARM64_ASM;
+    default:                  return (uint8_t)IVORY_ACCEL_PORTABLE64;
     }
 }
 
@@ -807,8 +813,12 @@ int main(int argc, char **argv) {
     uint8_t host_tier = 0U;
     uint8_t host_decode_tier = 0U;
     detect_host_tiers(so_path, &host_tier, &host_decode_tier);
-    bool has_avx2 = (host_decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C);
-    bool has_jit  = (host_tier >= (uint8_t)IVORY_ACCEL_JIT_X64);
+    bool has_avx2      = ivory_accel_uses_avx2(host_decode_tier);
+    bool has_avx2_asm  = has_avx2 && (host_tier == (uint8_t)IVORY_ACCEL_AVX2_ASM ||
+                                      host_tier == (uint8_t)IVORY_ACCEL_JIT_X64);
+    bool has_jit       = (host_tier == (uint8_t)IVORY_ACCEL_JIT_X64);
+    bool has_neon      = ivory_accel_uses_neon(host_decode_tier);
+    bool has_arm64_asm = (host_tier == (uint8_t)IVORY_ACCEL_ARM64_ASM);
 
     DiffRunOpts opts;
     memset(&opts, 0, sizeof(opts));
@@ -838,7 +848,7 @@ int main(int argc, char **argv) {
         }
 
         /* Pair 3: When x86-64-v3 AVX2 ASM tier is available, verify portable64-c vs avx2-asm + hot-reload */
-        if (has_avx2 && host_tier >= (uint8_t)IVORY_ACCEL_AVX2_ASM) {
+        if (has_avx2_asm) {
             DiffRunOpts v3_opts = opts;
             v3_opts.do_midrun_reload = true;
             if (!run_lockstep_pair(ENGINE_PORTABLE_C, ENGINE_AVX2_ASM, &v3_opts, NULL, NULL)) {
@@ -852,6 +862,24 @@ int main(int argc, char **argv) {
             DiffRunOpts jit_opts = opts;
             jit_opts.do_midrun_reload = true;
             if (!run_lockstep_pair(ENGINE_PORTABLE_C, ENGINE_JIT_X64, &jit_opts, NULL, NULL)) {
+                ifep_free(&rom_img);
+                return 1;
+            }
+        }
+
+        /* Pair 5: When ARM64 NEON C tier is available, verify portable64-c vs neon-c */
+        if (has_neon) {
+            if (!run_lockstep_pair(ENGINE_PORTABLE_C, ENGINE_ARM64_NEON_C, &opts, NULL, NULL)) {
+                ifep_free(&rom_img);
+                return 1;
+            }
+        }
+
+        /* Pair 6: When ARM64 ASM tier is available, verify portable64-c vs arm64-asm + hot-reload */
+        if (has_arm64_asm) {
+            DiffRunOpts a64_opts = opts;
+            a64_opts.do_midrun_reload = true;
+            if (!run_lockstep_pair(ENGINE_PORTABLE_C, ENGINE_ARM64_ASM, &a64_opts, NULL, NULL)) {
                 ifep_free(&rom_img);
                 return 1;
             }
@@ -874,7 +902,11 @@ int main(int argc, char **argv) {
         uint32_t div_pc    = 0U;
         DiffEngineKind cand_k = has_jit
                                     ? ENGINE_JIT_X64
-                                    : (has_avx2 ? ENGINE_AVX2_ASM : ENGINE_PORTABLE_C);
+                                    : (has_arm64_asm
+                                           ? ENGINE_ARM64_ASM
+                                           : (has_avx2_asm
+                                                  ? ENGINE_AVX2_ASM
+                                                  : (has_neon ? ENGINE_ARM64_NEON_C : ENGINE_PORTABLE_C)));
         bool matched = run_lockstep_pair(ENGINE_STEP_ORACLE, cand_k, &bopts, &div_instr, &div_pc);
         assert(!matched);
         assert(div_instr == UINT64_C(4999));

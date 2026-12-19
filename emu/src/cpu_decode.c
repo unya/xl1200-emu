@@ -810,6 +810,8 @@ IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t pp
     uint8_t dec_tier = ivory_dcache_effective_decode_tier(dcache);
     if (ivory_accel_uses_avx2(dec_tier)) {
         ivory_decode_page_avx2(dp, ppn_tag, raw_page, zone_oldspace, ephemeral_oldspace);
+    } else if (ivory_accel_uses_neon(dec_tier)) {
+        ivory_decode_page_neon(dp, ppn_tag, raw_page, zone_oldspace, ephemeral_oldspace);
     } else {
         ivory_decode_page_scalar(dp, ppn_tag, raw_page, zone_oldspace, ephemeral_oldspace);
     }

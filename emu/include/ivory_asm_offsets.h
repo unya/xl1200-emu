@@ -1,10 +1,11 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * ivory_asm_offsets.h — Shared C / x86-64 Assembly Struct Offsets & Loop Context
+ * ivory_asm_offsets.h — Shared C / Assembly Struct Offsets & Loop Context
  *
- * Included by both cpu.c (with C11 _Static_assert offsetof verification across
- * Linux LP64 and Windows LLP64) and cpu_zen4_loop.S (under __ASSEMBLER__).
+ * Included by cpu.c (with C11 _Static_assert offsetof verification across
+ * Linux LP64, Windows LLP64, Android/ARM64 ELF, and Apple Silicon Mach-O),
+ * cpu_zen4_loop.S, and cpu_arm64_loop.S (under __ASSEMBLER__).
  *
  * From-scratch header derived from emu/include/{ivory_hw.h,ivory_emu.h}.
  */
@@ -416,9 +417,13 @@ _Static_assert(HANDLER_SUPER_BLOCK1_WRITE_PAIR == ASM_HANDLER_SUPER_BLOCK1_WRITE
 _Static_assert(HANDLER_SUPER_END == ASM_HANDLER_SUPER_END, "HANDLER_SUPER_END");
 _Static_assert(HANDLER_TABLE_SIZE == ASM_HANDLER_TABLE_SIZE, "HANDLER_TABLE_SIZE");
 
+#if (defined(__x86_64__) || defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
+int         ivory_cpu_slow_trampoline(IvoryAsmLoopCtx *ctx, uint32_t slot_idx);
+#endif
 #if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
 IvoryStatus ivory_cpu_run_zen4_asm(IvoryAsmLoopCtx *ctx);
-int         ivory_cpu_slow_trampoline(IvoryAsmLoopCtx *ctx, uint32_t slot_idx);
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
+IvoryStatus ivory_cpu_run_arm64_asm(IvoryAsmLoopCtx *ctx);
 #endif
 
 #endif /* !__ASSEMBLER__ */

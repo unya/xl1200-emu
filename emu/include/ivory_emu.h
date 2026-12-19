@@ -1019,15 +1019,18 @@ _Static_assert(sizeof(IvoryMapCacheEntry) == 24U,
 #define IVORY_IC_MAP_WAYS          4U
 
 typedef enum IvoryAccelTier {
-    IVORY_ACCEL_PORTABLE64 = 0, /* Pure C11 scalar decode + C threaded loop */
-    IVORY_ACCEL_AVX2_C     = 1, /* x86-64-v3 AVX2 decode + C threaded loop */
-    IVORY_ACCEL_AVX2_ASM   = 2, /* x86-64-v3 AVX2 decode + x64-v3 ASM hot loop */
+    IVORY_ACCEL_PORTABLE64   = 0, /* Pure C11 scalar decode + C threaded loop */
+    IVORY_ACCEL_AVX2_C       = 1, /* x86-64-v3 AVX2 decode + C threaded loop */
+    IVORY_ACCEL_AVX2_ASM     = 2, /* x86-64-v3 AVX2 decode + x64-v3 ASM hot loop */
     /* 3..4 reserved (retired AVX-512 tiers; ABI v5 enum values preserved) */
-    IVORY_ACCEL_JIT_X64    = 5  /* W^X basic-block x86-64-v3 JIT + AVX2 decode */
+    IVORY_ACCEL_JIT_X64      = 5, /* W^X basic-block x86-64-v3 JIT + AVX2 decode */
+    IVORY_ACCEL_ARM64_NEON_C = 6, /* ARMv8.0-A NEON decode + C threaded loop */
+    IVORY_ACCEL_ARM64_ASM    = 7  /* ARMv8.0-A NEON decode + ARM64 ASM hot loop */
 } IvoryAccelTier;
 
 static inline bool ivory_accel_uses_asm(uint8_t tier) {
-    return tier == (uint8_t)IVORY_ACCEL_AVX2_ASM;
+    return tier == (uint8_t)IVORY_ACCEL_AVX2_ASM ||
+           tier == (uint8_t)IVORY_ACCEL_ARM64_ASM;
 }
 
 static inline bool ivory_accel_uses_jit(uint8_t tier) {
@@ -1036,6 +1039,22 @@ static inline bool ivory_accel_uses_jit(uint8_t tier) {
 
 static inline bool ivory_accel_uses_avx2(uint8_t tier) {
     return tier == (uint8_t)IVORY_ACCEL_AVX2_C || tier == (uint8_t)IVORY_ACCEL_AVX2_ASM;
+}
+
+static inline bool ivory_accel_uses_neon(uint8_t tier) {
+    return tier == (uint8_t)IVORY_ACCEL_ARM64_NEON_C || tier == (uint8_t)IVORY_ACCEL_ARM64_ASM;
+}
+
+static inline const char *ivory_accel_tier_name(uint8_t tier) {
+    switch ((IvoryAccelTier)tier) {
+    case IVORY_ACCEL_AVX2_C:       return "avx2_c";
+    case IVORY_ACCEL_AVX2_ASM:     return "avx2";
+    case IVORY_ACCEL_JIT_X64:      return "jit";
+    case IVORY_ACCEL_ARM64_NEON_C: return "neon_c";
+    case IVORY_ACCEL_ARM64_ASM:    return "arm64_asm";
+    case IVORY_ACCEL_PORTABLE64:
+    default:                       return "portable";
+    }
 }
 
 typedef enum IvoryHandlerId {
@@ -1225,10 +1244,14 @@ IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t pp
                                                 uint32_t zone_oldspace,
                                                 uint32_t ephemeral_oldspace);
 
-/* Runtime CPUID/XGETBV dispatch & x86-64-v3 (AVX2) page decoder (cpu_v3_avx2.c) */
+/* Runtime CPUID/XGETBV / ARM64 dispatch & SIMD page decoders (cpu_v3_avx2.c, cpu_arm64_neon.c) */
 uint8_t           ivory_host_select_tier(void);
 uint8_t           ivory_host_select_decode_tier(void);
 void              ivory_decode_page_avx2(IvoryDecodedPage *dp, uint32_t ppn_tag,
+                                         const IvoryWord *raw_page,
+                                         uint32_t zone_oldspace,
+                                         uint32_t ephemeral_oldspace);
+void              ivory_decode_page_neon(IvoryDecodedPage *dp, uint32_t ppn_tag,
                                          const IvoryWord *raw_page,
                                          uint32_t zone_oldspace,
                                          uint32_t ephemeral_oldspace);

@@ -15,6 +15,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
+#define TEST_ACCEL_SIMD_C "neon_c"
+#define TEST_ACCEL_ASM    "arm64_asm"
+#define TEST_ACCEL_TOP    "auto"
+#else
+#define TEST_ACCEL_SIMD_C "avx2_c"
+#define TEST_ACCEL_ASM    "avx2"
+#define TEST_ACCEL_TOP    "jit"
+#endif
+
 /* ========================================================================== *
  * Local Minimal Test Stubs (mem, merlin, isa_{stack,arith,lisp})             *
  * ========================================================================== */
@@ -2658,39 +2668,55 @@ static void test_avx2_decode_and_tier_dispatch(void) {
     set_test_env_var("IVORY_ACCEL", "auto");
     uint8_t auto_tier = ivory_host_select_tier();
     uint8_t decode_tier = ivory_host_select_decode_tier();
+    bool has_avx2 = ivory_accel_uses_avx2(decode_tier);
+    bool has_neon = ivory_accel_uses_neon(decode_tier);
     assert(auto_tier == (uint8_t)IVORY_ACCEL_PORTABLE64 ||
            auto_tier == (uint8_t)IVORY_ACCEL_AVX2_ASM ||
-           auto_tier == (uint8_t)IVORY_ACCEL_JIT_X64);
+           auto_tier == (uint8_t)IVORY_ACCEL_JIT_X64 ||
+           auto_tier == (uint8_t)IVORY_ACCEL_ARM64_NEON_C ||
+           auto_tier == (uint8_t)IVORY_ACCEL_ARM64_ASM);
     assert(decode_tier == (uint8_t)IVORY_ACCEL_PORTABLE64 ||
-           decode_tier == (uint8_t)IVORY_ACCEL_AVX2_C);
+           decode_tier == (uint8_t)IVORY_ACCEL_AVX2_C ||
+           decode_tier == (uint8_t)IVORY_ACCEL_ARM64_NEON_C);
 
-    set_test_env_var("IVORY_ACCEL", "avx2_c");
-    uint8_t avx2_c_tier = ivory_host_select_tier();
-    assert(avx2_c_tier == ((decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)
-                               ? (uint8_t)IVORY_ACCEL_AVX2_C
-                               : (uint8_t)IVORY_ACCEL_PORTABLE64));
+    if (has_neon) {
+        set_test_env_var("IVORY_ACCEL", "neon_c");
+        assert(ivory_host_select_tier() == (uint8_t)IVORY_ACCEL_ARM64_NEON_C);
+        set_test_env_var("IVORY_ACCEL", "neon");
+        assert(ivory_host_select_tier() == (uint8_t)IVORY_ACCEL_ARM64_NEON_C);
+        set_test_env_var("IVORY_ACCEL", "arm64_asm");
+        assert(ivory_host_select_tier() == auto_tier);
+        set_test_env_var("IVORY_ACCEL", "asm");
+        assert(ivory_host_select_tier() == auto_tier);
+    } else {
+        set_test_env_var("IVORY_ACCEL", "avx2_c");
+        uint8_t avx2_c_tier = ivory_host_select_tier();
+        assert(avx2_c_tier == (has_avx2
+                                   ? (uint8_t)IVORY_ACCEL_AVX2_C
+                                   : (uint8_t)IVORY_ACCEL_PORTABLE64));
 
-    set_test_env_var("IVORY_ACCEL", "v3_c");
-    assert(ivory_host_select_tier() == avx2_c_tier);
+        set_test_env_var("IVORY_ACCEL", "v3_c");
+        assert(ivory_host_select_tier() == avx2_c_tier);
 
-    /* Legacy AVX-512 aliases map cleanly onto x86-64-v3 AVX2 tiers */
-    set_test_env_var("IVORY_ACCEL", "avx512_c");
-    assert(ivory_host_select_tier() == avx2_c_tier);
+        /* Legacy AVX-512 aliases map cleanly onto x86-64-v3 AVX2 tiers */
+        set_test_env_var("IVORY_ACCEL", "avx512_c");
+        assert(ivory_host_select_tier() == avx2_c_tier);
 
-    set_test_env_var("IVORY_ACCEL", "avx2");
-    uint8_t avx2_asm_tier = ivory_host_select_tier();
-    assert(avx2_asm_tier == ((decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)
-                                 ? (uint8_t)IVORY_ACCEL_AVX2_ASM
-                                 : (uint8_t)IVORY_ACCEL_PORTABLE64));
+        set_test_env_var("IVORY_ACCEL", "avx2");
+        uint8_t avx2_asm_tier = ivory_host_select_tier();
+        assert(avx2_asm_tier == (has_avx2
+                                     ? (uint8_t)IVORY_ACCEL_AVX2_ASM
+                                     : (uint8_t)IVORY_ACCEL_PORTABLE64));
 
-    set_test_env_var("IVORY_ACCEL", "v3");
-    assert(ivory_host_select_tier() == avx2_asm_tier);
+        set_test_env_var("IVORY_ACCEL", "v3");
+        assert(ivory_host_select_tier() == avx2_asm_tier);
 
-    set_test_env_var("IVORY_ACCEL", "avx512");
-    assert(ivory_host_select_tier() == avx2_asm_tier);
+        set_test_env_var("IVORY_ACCEL", "avx512");
+        assert(ivory_host_select_tier() == avx2_asm_tier);
 
-    set_test_env_var("IVORY_ACCEL", "jit");
-    assert(ivory_host_select_tier() == auto_tier);
+        set_test_env_var("IVORY_ACCEL", "jit");
+        assert(ivory_host_select_tier() == auto_tier);
+    }
 
     /* Decode-tier safety: JIT tier must honor dcache->decode_tier */
     {
@@ -2706,11 +2732,11 @@ static void test_avx2_decode_and_tier_dispatch(void) {
 
     set_test_env_var("IVORY_ACCEL", had_env ? saved_env : NULL);
 
-    if (decode_tier < (uint8_t)IVORY_ACCEL_AVX2_C) {
+    if (!has_avx2 && !has_neon) {
         return;
     }
 
-    /* 2. Bit-exact memcmp parity: scalar vs avx2 */
+    /* 2. Bit-exact memcmp parity: scalar vs SIMD (AVX2 on x86-64, NEON on ARM64) */
     IvoryDecodedPage dp_scalar;
     IvoryDecodedPage dp_avx2;
     IvoryWord raw_page[IVORY_SNAP_PAGE_WORDS];
@@ -2750,7 +2776,11 @@ static void test_avx2_decode_and_tier_dispatch(void) {
         memset(&dp_scalar, 0xA5, sizeof(dp_scalar));
         memset(&dp_avx2, 0xA5, sizeof(dp_avx2));
         ivory_decode_page_scalar(&dp_scalar, 0x100U + cdr, raw_page, 0U, 0U);
-        ivory_decode_page_avx2(&dp_avx2, 0x100U + cdr, raw_page, 0U, 0U);
+        if (has_neon) {
+            ivory_decode_page_neon(&dp_avx2, 0x100U + cdr, raw_page, 0U, 0U);
+        } else {
+            ivory_decode_page_avx2(&dp_avx2, 0x100U + cdr, raw_page, 0U, 0U);
+        }
         assert(memcmp(&dp_scalar, &dp_avx2, sizeof(IvoryDecodedPage)) == 0);
         if (cdr != IVORY_CDR_NIL) {
             assert(DPAGE_SLOTS(&dp_avx2)[0].handler_id == OP_ENTRY_REST_ACCEPTED);
@@ -2781,7 +2811,11 @@ static void test_avx2_decode_and_tier_dispatch(void) {
     memset(&dp_scalar, 0x5A, sizeof(dp_scalar));
     memset(&dp_avx2, 0x5A, sizeof(dp_avx2));
     ivory_decode_page_scalar(&dp_scalar, 0x200U, raw_page, 0U, 0U);
-    ivory_decode_page_avx2(&dp_avx2, 0x200U, raw_page, 0U, 0U);
+    if (has_neon) {
+        ivory_decode_page_neon(&dp_avx2, 0x200U, raw_page, 0U, 0U);
+    } else {
+        ivory_decode_page_avx2(&dp_avx2, 0x200U, raw_page, 0U, 0U);
+    }
     assert(memcmp(&dp_scalar, &dp_avx2, sizeof(IvoryDecodedPage)) == 0);
 
     /* 2b-ii. All 64 DTP tags x 4 CDR codes with IVORY_DCACHE_TT_FLAG=1 + zone/ephemeral oldspace */
@@ -2808,7 +2842,11 @@ static void test_avx2_decode_and_tier_dispatch(void) {
         memset(&dp_avx2, 0x6B, sizeof(dp_avx2));
         uint32_t tt_ppn = 0x200U | IVORY_DCACHE_TT_FLAG;
         ivory_decode_page_scalar(&dp_scalar, tt_ppn, raw_page, z_old, e_old);
-        ivory_decode_page_avx2(&dp_avx2, tt_ppn, raw_page, z_old, e_old);
+        if (has_neon) {
+            ivory_decode_page_neon(&dp_avx2, tt_ppn, raw_page, z_old, e_old);
+        } else {
+            ivory_decode_page_avx2(&dp_avx2, tt_ppn, raw_page, z_old, e_old);
+        }
         assert(memcmp(&dp_scalar, &dp_avx2, sizeof(IvoryDecodedPage)) == 0);
     }
 
@@ -2836,7 +2874,11 @@ static void test_avx2_decode_and_tier_dispatch(void) {
                 memset(&dp_avx2, 0x3C, sizeof(dp_avx2));
                 uint32_t ppn_tag = IVORY_DCACHE_PROM_SENTINEL | pg;
                 ivory_decode_page_scalar(&dp_scalar, ppn_tag, raw_page, 0U, 0U);
-                ivory_decode_page_avx2(&dp_avx2, ppn_tag, raw_page, 0U, 0U);
+                if (has_neon) {
+                    ivory_decode_page_neon(&dp_avx2, ppn_tag, raw_page, 0U, 0U);
+                } else {
+                    ivory_decode_page_avx2(&dp_avx2, ppn_tag, raw_page, 0U, 0U);
+                }
                 assert(memcmp(&dp_scalar, &dp_avx2, sizeof(IvoryDecodedPage)) == 0);
                 pg++;
             }
@@ -2919,7 +2961,7 @@ static void test_zen4_asm_lockstep(void) {
     }
 
     /* 1. Compare portable vs avx2_c vs avx2 (ASM) on setup_lockstep_program */
-    static const char *const tiers[3] = { "portable", "avx2_c", "avx2" };
+    static const char *const tiers[3] = { "portable", TEST_ACCEL_SIMD_C, TEST_ACCEL_ASM };
     IvoryCpu cpus[3];
     IvoryWord tos_res[3];
     uint64_t ticks_res[3];
@@ -2979,8 +3021,8 @@ static void test_zen4_asm_lockstep(void) {
         assert(ticks_res[t] == ticks_res[0]);
     }
 
-    /* 3. Verify BRANCH_DOT_ERROR trap & backward-branch IRQ under avx2 ASM */
-    set_test_env_var("IVORY_ACCEL", "avx2");
+    /* 3. Verify BRANCH_DOT_ERROR trap & backward-branch IRQ under host ASM */
+    set_test_env_var("IVORY_ACCEL", TEST_ACCEL_ASM);
     IvoryDcache *dc_asm = ivory_dcache_init();
     assert(dc_asm != NULL);
     IvoryCpu cpu;
@@ -3024,7 +3066,7 @@ static void test_ifetch_transport_stack_reloc_and_nmi_wake(void) {
     MerlinBoard board;
 
     /* 1. Instruction-fetch transport trap across step, threaded dcache, and AVX2 tiers */
-    static const char *const accel_modes[3] = { "portable", "avx2_c", "avx2" };
+    static const char *const accel_modes[3] = { "portable", TEST_ACCEL_SIMD_C, TEST_ACCEL_ASM };
     const char *orig_accel = getenv("IVORY_ACCEL");
     char saved_accel[64] = {0};
     bool had_accel = (orig_accel != NULL);
@@ -3540,7 +3582,7 @@ static void test_alu_enable_load_cin_and_checksums(void) {
         snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
     }
 
-    static const char *const tiers[3] = { "portable", "avx2_c", "avx2" };
+    static const char *const tiers[3] = { "portable", TEST_ACCEL_SIMD_C, TEST_ACCEL_ASM };
     for (size_t v = 0; v < 4U; v++) {
         /* Reference run via ivory_cpu_step */
         IvoryCpu cpu_ref;
@@ -3998,7 +4040,7 @@ static void test_alu_unify_and_loop_regressions(void) {
     if (had_env) {
         snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
     }
-    static const char *const tiers[4] = { NULL, "portable", "avx2_c", "avx2" };
+    static const char *const tiers[4] = { NULL, "portable", TEST_ACCEL_SIMD_C, TEST_ACCEL_ASM };
 
     /* 5a-i. OP_LOOP_DECREMENT_TOS trap continuation == branch target */
     const IvoryWord dec_trap_vals[3] = {
@@ -4171,7 +4213,7 @@ static void test_entry_apply_forwarded_cons_lockstep(void) {
         snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
     }
 
-    static const char *const tiers[4] = { NULL, "portable", "avx2_c", "avx2" };
+    static const char *const tiers[4] = { NULL, "portable", TEST_ACCEL_SIMD_C, TEST_ACCEL_ASM };
 
     for (size_t ti = 0U; ti < 4U; ti++) {
         if (tiers[ti] != NULL) {
@@ -4333,7 +4375,7 @@ static void test_phase_a_lockstep_regressions(void) {
         snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
     }
 
-    static const char *const tiers[4] = { NULL, "portable", "avx2_c", "avx2" };
+    static const char *const tiers[4] = { NULL, "portable", TEST_ACCEL_SIMD_C, TEST_ACCEL_ASM };
 
     /* ----------------------------------------------------------------------
      * Case 1: PHT1.transport_trap == 1 code page + live 0016/0017 oldspace flip
@@ -4675,7 +4717,7 @@ static void test_phase_b_asm_waves_lockstep(void) {
     }
 
     static const char *const tiers[5] = {
-        NULL, "portable", "avx2_c", "avx2", "jit"
+        NULL, "portable", TEST_ACCEL_SIMD_C, TEST_ACCEL_ASM, TEST_ACCEL_TOP
     };
 
     /* ----------------------------------------------------------------------
@@ -4997,7 +5039,7 @@ static void test_option_a_call_return_sys_asm_lockstep(void) {
     }
 
     static const char *const tiers[5] = {
-        NULL, "portable", "avx2_c", "avx2", "jit"
+        NULL, "portable", TEST_ACCEL_SIMD_C, TEST_ACCEL_ASM, TEST_ACCEL_TOP
     };
 
     IvoryCpu  ref_cpu;
@@ -5324,15 +5366,19 @@ static void test_option_b_superinstructions_decode_and_lockstep(void) {
         assert(DPAGE_SLOTS(&dp_s)[27].stride == -1);
         assert(DPAGE_SLOTS(&dp_s)[27].handler_id == HANDLER_PUSH_FP);
 
-        if (decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C) {
+        if (ivory_accel_uses_avx2(decode_tier)) {
             memset(&dp_v3, 0xA5, sizeof(dp_v3));
             ivory_decode_page_avx2(&dp_v3, 0x100U, raw_page, 0U, 0U);
+            assert(memcmp(&dp_s, &dp_v3, sizeof(IvoryDecodedPage)) == 0);
+        } else if (ivory_accel_uses_neon(decode_tier)) {
+            memset(&dp_v3, 0xA5, sizeof(dp_v3));
+            ivory_decode_page_neon(&dp_v3, 0x100U, raw_page, 0U, 0U);
             assert(memcmp(&dp_s, &dp_v3, sizeof(IvoryDecodedPage)) == 0);
         }
     }
 
     static const char *const tiers[5] = {
-        NULL, "portable", "avx2_c", "avx2", "jit"
+        NULL, "portable", TEST_ACCEL_SIMD_C, TEST_ACCEL_ASM, TEST_ACCEL_TOP
     };
 
     /* ----------------------------------------------------------------------
@@ -5714,7 +5760,7 @@ static void test_option_c_jit_x64_targeted_lockstep(void) {
         snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
     }
     static const char *const tiers[5] = {
-        NULL, "portable", "avx2_c", "avx2", "jit"
+        NULL, "portable", TEST_ACCEL_SIMD_C, TEST_ACCEL_ASM, TEST_ACCEL_TOP
     };
 
     /* 1. Hot multi-block cross-page loop + low-budget 1..7 stepping + non-leader OP_JUMP +
@@ -6053,7 +6099,7 @@ static void test_jit_wave2_arena_wx_and_core_lockstep(void) {
         snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
     }
     static const char *const tiers[5] = {
-        NULL, "portable", "avx2_c", "avx2", "jit"
+        NULL, "portable", TEST_ACCEL_SIMD_C, TEST_ACCEL_ASM, TEST_ACCEL_TOP
     };
 
     /* ----------------------------------------------------------------------

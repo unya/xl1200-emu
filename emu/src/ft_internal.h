@@ -19,6 +19,83 @@
 #ifndef IVORY_FT_INTERNAL_H
 #define IVORY_FT_INTERNAL_H
 
+/* ========================================================================== *
+ * 0. Explicit ABI Struct Offsets for ARM64 Assembly (ft_asq_arm64.S)         *
+ *    Verified at compile time by _Static_assert(offsetof(...)) in            *
+ *    ft_asq_lle.c and ft_fpu_34082.c.                                        *
+ * ========================================================================== */
+
+/* PhotonAsq field offsets (zero pointer/long fields -> identical on all 64-bit ABIs) */
+#define FT_ASQ_OFF_CA                0
+#define FT_ASQ_OFF_NEXT_CA           4
+#define FT_ASQ_OFF_INTR_LEVEL        8
+#define FT_ASQ_OFF_STACK             12
+#define FT_ASQ_OFF_SP                140
+#define FT_ASQ_OFF_SSR               144
+#define FT_ASQ_OFF_TIM               148
+#define FT_ASQ_OFF_NEUT_NEXT         172
+#define FT_ASQ_OFF_DELAY_SLOT        173
+#define FT_ASQ_OFF_EXT_PENDING       181
+#define FT_ASQ_OFF_IN_ABORT          182
+#define FT_ASQ_OFF_NO_PREEMPT_RUN    188
+#define FT_ASQ_OFF_IDLE_PARKED       193
+#define FT_ASQ_OFF_P3_STALLED        194
+#define FT_ASQ_OFF_RFI0_GUARD        195
+#define FT_ASQ_OFF_R                 216
+#define FT_ASQ_OFF_BANK_SEL          360
+#define FT_ASQ_OFF_PSR               364
+#define FT_ASQ_OFF_ADR               368
+#define FT_ASQ_OFF_MUL_STATE         388
+#define FT_ASQ_OFF_DIV_STATE         392
+#define FT_ASQ_OFF_READ_PIPE_COUNT   568
+#define FT_ASQ_OFF_AD_PIPE0_VALID    592
+#define FT_ASQ_OFF_AD_PIPE1_VALID    600
+#define FT_ASQ_OFF_SYNC_COUNTER      636
+#define FT_ASQ_OFF_SYNC_COUNTDOWN    644
+#define FT_ASQ_OFF_AD_REG            660
+#define FT_ASQ_OFF_CYCLE_COUNT       752
+
+/* PhotonBoard.main_control offset (all preceding fields are uint32_t) */
+#define FT_PB_OFF_MAIN_CONTROL       56
+
+/* FtMicroOp (16 bytes) field offsets */
+#define FT_UOP_SIZE                  16
+#define FT_UOP_OFF_BANK0             0
+#define FT_UOP_OFF_BANK1             4
+#define FT_UOP_OFF_KIND              8
+#define FT_UOP_OFF_PSU_OP            9
+#define FT_UOP_OFF_IPU_OP            10
+#define FT_UOP_OFF_B1_FLAGS          14
+#define FT_UOP_OFF_VALID             15
+
+/* FtFpuArm64Ctx (64 bytes) field offsets */
+#define FT_FPU_CTX_OFF_REG_HI        0
+#define FT_FPU_CTX_OFF_SCRATCHPAD    8
+#define FT_FPU_CTX_OFF_BULK_DIRTY    16
+#define FT_FPU_CTX_OFF_UOP_CACHE     24
+#define FT_FPU_CTX_OFF_NORM_MASK     32
+#define FT_FPU_CTX_OFF_PC            40
+#define FT_FPU_CTX_OFF_SPENT         44
+#define FT_FPU_CTX_OFF_CYCLES        48
+#define FT_FPU_CTX_OFF_ST_ARITH      52
+#define FT_FPU_CTX_OFF_ST_LAZY_U32   56
+#define FT_FPU_CTX_OFF_ST_LAZY       60
+
+/* FpuMicroOp (16 bytes) field offsets */
+#define FT_FPU_UOP_OFF_RAW           0
+#define FT_FPU_UOP_OFF_KIND          4
+#define FT_FPU_UOP_OFF_RD            5
+#define FT_FPU_UOP_OFF_SRC_A         6
+#define FT_FPU_UOP_OFF_SRC_B         7
+#define FT_FPU_UOP_OFF_SRC_C         8
+#define FT_FPU_UOP_OFF_SRC_D         9
+#define FT_FPU_UOP_OFF_IMM16         10
+#define FT_FPU_UOP_OFF_FLAGS         12
+#define FT_FPU_UOP_OFF_AUX           13
+#define FT_FPU_UOP_OFF_EXTRA         14
+
+#if !defined(__ASSEMBLER__)
+
 #include "ivory_framethrower.h"
 
 #include <stdbool.h>
@@ -1110,6 +1187,30 @@ void              ft_avp_get_telemetry(const struct FtAvpUnit *avp,
                                        uint32_t *out_frame_seq,
                                        uint32_t *out_host_w, uint32_t *out_host_h);
 
+/* ft_asq_arm64.S / ft_asq_lle.c / ft_fpu_34082.c: ARMv8.0-A AOT hot loops */
+typedef struct FtFpuArm64Ctx {
+    uint32_t *reg_hi;      /* +0  */
+    uint32_t *scratchpad;  /* +8  */
+    uint64_t *bulk_dirty;  /* +16 */
+    void     *uop_cache;   /* +24 (FpuMicroOp *) */
+    uint64_t  norm_mask;   /* +32 */
+    uint32_t  pc;          /* +40 */
+    uint32_t  spent;       /* +44 */
+    uint32_t  cycles;      /* +48 */
+    uint32_t  st_arith;    /* +52 */
+    uint32_t  st_lazy_u32; /* +56 */
+    uint32_t  st_lazy;     /* +60 */
+} FtFpuArm64Ctx;
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
+uint32_t ft_asq_step_burst_arm64(FrameThrowerCard *card, PhotonBoard *pb,
+                                 PhotonAsq *asq, FtMicroOp *uop_cache,
+                                 uint32_t max_steps, uint32_t flags);
+uint32_t ft_asq_arm64_step_slow(FrameThrowerCard *card, PhotonBoard *pb,
+                                uint32_t flags);
+void     ft_fpu_run_arm64(FtFpuArm64Ctx *ctx);
+#endif
+
 /* Test-only execution mode toggles (declared extern in test_framethrower_asq.c) */
 void      ft_asq_test_set_exec_flags(MerlinBoard *board,
                                      bool disable_jit, bool disable_lockstep);
@@ -1124,5 +1225,7 @@ void      ft_asq_test_get_jit_stats(const MerlinBoard *board,
 #ifdef __cplusplus
 }
 #endif
+
+#endif /* !defined(__ASSEMBLER__) */
 
 #endif /* IVORY_FT_INTERNAL_H */

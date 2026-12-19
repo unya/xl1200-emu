@@ -7,6 +7,7 @@
  *                           and VME0 snapshot serialization.
  */
 
+#include "emu_os.h"
 #include "ivory_framethrower.h"
 
 #include <assert.h>
@@ -2504,22 +2505,29 @@ static void test_progressive_1080p_and_1200p_scanout(void) {
     printf("  [PASS] test_progressive_1080p_and_1200p_scanout\n");
 }
 
-static void test_avx2_vs_scalar_scanout_parity(void) {
-    /* Compare AVX2 fused scanline kernels against baseline scalar on unaligned pan/width */
-    const uint32_t w = 133U;
-    const uint32_t h = 8U;
-    uint32_t *buf_avx = (uint32_t *)calloc(w * h, sizeof(uint32_t));
-    uint32_t *buf_sca = (uint32_t *)calloc(w * h, sizeof(uint32_t));
-    assert(buf_avx != NULL && buf_sca != NULL);
+static void set_ft_test_env(const char *name, const char *val) {
+#if defined(_WIN32)
+    _putenv_s(name, val ? val : "");
+#else
+    if (val != NULL) {
+        setenv(name, val, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
 
-    /* 4-board planar + linear/LUT/overlay parity */
+static void render_scanout_case(uint32_t boards, uint32_t w, uint32_t h,
+                                uint32_t bit_mode, bool use_simd, uint32_t *out_rgba) {
+    set_ft_test_env("XL1200_FT_SIMD", use_simd ? "1" : "0");
+
     TestRig rig;
     rig_init(&rig);
     const uint32_t base = VME_FRAMETHROWER_DEFAULT_BASE;
     uint32_t slot = 0U;
     FrameThrowerConfig cfg;
     vme_framethrower_config_init(&cfg);
-    cfg.boards = VME_FRAMETHROWER_BOARDS_4;
+    cfg.boards = boards;
     cfg.width  = w;
     cfg.height = h;
     cfg.mode   = FT_MODE_LLE; /* Planar VRAM */
@@ -2538,47 +2546,67 @@ static void test_avx2_vs_scalar_scanout_parity(void) {
         }
     }
 
-    /* Setup BIT with unaligned pan=7 and overlay mode 1 */
-    uint32_t blk[10] = { 0U, 256U, w, 0U, 7U, 0U, 2U, 0x04U, h, FT_SPAD_BIT_QUEUE };
+    uint32_t blk[10] = { 0U, 256U, w, 0U, 7U, 0U, 2U, bit_mode, h, FT_SPAD_BIT_QUEUE };
     for (uint32_t i = 0U; i < 10U; i++) {
-        direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_QUEUE + i),
-                       VME_SHUFFLE_NONE, blk[i]);
+        uint32_t addr = (boards == VME_FRAMETHROWER_BOARDS_4)
+                            ? ft_global_addr(base, FT_SPAD_BIT_QUEUE + i)
+                            : ft_local_addr(base, 0U, FT_SPAD_BIT_QUEUE + i);
+        direct_write32(rig.mem, addr, VME_SHUFFLE_NONE, blk[i]);
     }
-    direct_write32(rig.mem, ft_global_addr(base, FT_SPAD_BIT_FRAME_POINTER),
-                   VME_SHUFFLE_NONE, FT_SPAD_BIT_QUEUE);
+    uint32_t fp_addr = (boards == VME_FRAMETHROWER_BOARDS_4)
+                           ? ft_global_addr(base, FT_SPAD_BIT_FRAME_POINTER)
+                           : ft_local_addr(base, 0U, FT_SPAD_BIT_FRAME_POINTER);
+    direct_write32(rig.mem, fp_addr, VME_SHUFFLE_NONE, FT_SPAD_BIT_QUEUE);
 
-    /* Render with default (AVX2 if host supports it) */
-    assert(vme_bus_render_rgba(rig.board->vme, slot, 0U, buf_avx, w * h));
-
-    /* Compare against 1-board folded & 8bpp via second rig */
-    assert(buf_avx[0] != 0U);
+    assert(vme_bus_render_rgba(rig.board->vme, slot, 0U, out_rgba, w * h));
     rig_destroy(&rig);
+}
 
-    /* Verify 1-board 8bpp and 32bpp folded scanout render cleanly */
-    rig_init(&rig);
-    vme_framethrower_config_init(&cfg);
-    cfg.boards = VME_FRAMETHROWER_BOARDS_1;
-    cfg.width  = w;
-    cfg.height = h;
-    cfg.mode   = FT_MODE_LLE;
-    assert(vme_framethrower_attach_config(rig.board, base, &cfg, &slot) == IVORY_OK);
-    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_DEV_DISP_MEM_MODE_0 + 2U),
-                   VME_SHUFFLE_NONE, FT_DMM_MODE_ENABLE_BIT | FT_ADDR_MODE_PIXEL);
-    direct_write32(rig.mem, ft_mode_addr(base, 2U, 7U), VME_SHUFFLE_NONE, UINT32_C(0x11223344));
-    uint32_t blk1[10] = { 0U, 256U, w, 0U, 7U, 0U, 2U, 0x80U, h, FT_SPAD_BIT_QUEUE };
-    for (uint32_t i = 0U; i < 10U; i++) {
-        direct_write32(rig.mem, ft_local_addr(base, 0U, FT_SPAD_BIT_QUEUE + i),
-                       VME_SHUFFLE_NONE, blk1[i]);
+static void test_avx2_vs_scalar_scanout_parity(void) {
+    /* Compare SIMD (AVX2 on x86-64, NEON on ARM64) fused scanline kernels against
+     * baseline scalar (XL1200_FT_SIMD=0 vs 1) on unaligned pan=7 and odd width=133 */
+    const uint32_t w = 133U;
+    const uint32_t h = 8U;
+    uint32_t *buf_simd = (uint32_t *)calloc(w * h, sizeof(uint32_t));
+    uint32_t *buf_sca  = (uint32_t *)calloc(w * h, sizeof(uint32_t));
+    assert(buf_simd != NULL && buf_sca != NULL);
+
+    const char *orig_env = getenv("XL1200_FT_SIMD");
+    char saved_env[32];
+    bool had_env = false;
+    if (orig_env != NULL) {
+        size_t len = strlen(orig_env);
+        if (len >= sizeof(saved_env)) {
+            len = sizeof(saved_env) - 1U;
+        }
+        memcpy(saved_env, orig_env, len);
+        saved_env[len] = '\0';
+        had_env = true;
     }
-    direct_write32(rig.mem, ft_local_addr(base, 0U, FT_SPAD_BIT_FRAME_POINTER),
-                   VME_SHUFFLE_NONE, FT_SPAD_BIT_QUEUE);
-    assert(vme_bus_render_rgba(rig.board->vme, slot, 0U, buf_sca, w * h));
-    assert((buf_sca[0] & UINT32_C(0xFF000000)) == UINT32_C(0xFF000000));
-    rig_destroy(&rig);
+
+    /* 1. 4-board planar 32bpp + overlay mode 1 (ft_dp_scan_row_4b) */
+    render_scanout_case(VME_FRAMETHROWER_BOARDS_4, w, h, 0x04U, true,  buf_simd);
+    render_scanout_case(VME_FRAMETHROWER_BOARDS_4, w, h, 0x04U, false, buf_sca);
+    assert(buf_simd[0] != 0U);
+    assert(memcmp(buf_simd, buf_sca, w * h * sizeof(uint32_t)) == 0);
+
+    /* 2. 1-board 8bpp planar (ft_dp_scan_row_8b) */
+    render_scanout_case(VME_FRAMETHROWER_BOARDS_1, w, h, 0x00U, true,  buf_simd);
+    render_scanout_case(VME_FRAMETHROWER_BOARDS_1, w, h, 0x00U, false, buf_sca);
+    assert((buf_simd[0] & UINT32_C(0xFF000000)) == UINT32_C(0xFF000000));
+    assert(memcmp(buf_simd, buf_sca, w * h * sizeof(uint32_t)) == 0);
+
+    /* 3. 1-board 32bpp folded planar (ft_dp_scan_row_1b_folded) */
+    render_scanout_case(VME_FRAMETHROWER_BOARDS_1, w, h, 0x80U, true,  buf_simd);
+    render_scanout_case(VME_FRAMETHROWER_BOARDS_1, w, h, 0x80U, false, buf_sca);
+    assert((buf_simd[0] & UINT32_C(0xFF000000)) == UINT32_C(0xFF000000));
+    assert(memcmp(buf_simd, buf_sca, w * h * sizeof(uint32_t)) == 0);
+
+    set_ft_test_env("XL1200_FT_SIMD", had_env ? saved_env : NULL);
 
     free(buf_sca);
-    free(buf_avx);
-    printf("  [PASS] test_avx2_vs_scalar_scanout_parity\n");
+    free(buf_simd);
+    printf("  [PASS] test_avx2_vs_scalar_scanout_parity (4B+8bpp+1B-folded SIMD vs scalar bit-exact)\n");
 }
 
 static uint32_t read_avp_pn(TestRig *rig, uint32_t base, uint32_t slot) {

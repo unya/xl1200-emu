@@ -2896,7 +2896,7 @@ L_trap_unimp: {
 #undef THREADED_FINISH_CALLOUT
 }
 
-#if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
+#if (defined(__x86_64__) || defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
 
 static inline void dcache_bump_asm_l0_gen(IvoryDcache *dcache) {
     if (++dcache->asm_l0_gen == 0U) {
@@ -3199,7 +3199,7 @@ IVORY_NOINLINE int ivory_cpu_slow_trampoline(IvoryAsmLoopCtx *ctx, uint32_t slot
     return ASM_TRAMP_EXIT;
 }
 
-static IVORY_NOINLINE IvoryStatus cpu_run_zen4_asm_driver(IvoryCpu *cpu, uint64_t max_steps) {
+static IVORY_NOINLINE IvoryStatus cpu_run_asm_driver(IvoryCpu *cpu, uint64_t max_steps) {
     static const uint32_t k_zero_irq = 0U; /* pure .rodata sentinel when board == NULL */
 
     IvoryMem *mem = cpu->mem;
@@ -3408,7 +3408,11 @@ static IVORY_NOINLINE IvoryStatus cpu_run_zen4_asm_driver(IvoryCpu *cpu, uint64_
         ctx.exit_status = (int32_t)IVORY_OK;
         ctx.exit_reason = ASM_EXIT_BUDGET;
 
+#if defined(__x86_64__)
         IvoryStatus asm_st = ivory_cpu_run_zen4_asm(&ctx);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        IvoryStatus asm_st = ivory_cpu_run_arm64_asm(&ctx);
+#endif
         steps += ctx.executed;
 
         if (IVORY_UNLIKELY(asm_st != IVORY_OK)) {
@@ -3420,7 +3424,7 @@ static IVORY_NOINLINE IvoryStatus cpu_run_zen4_asm_driver(IvoryCpu *cpu, uint64_
         }
     }
 }
-#endif /* __x86_64__ && !IVORY_FORCE_PORTABLE */
+#endif /* (__x86_64__ || __aarch64__ || _M_ARM64) && !IVORY_FORCE_PORTABLE */
 #endif /* __GNUC__ */
 
 uint64_t ivory_cpu_compute_horizon_us(const IvoryCpu *cpu, const MerlinBoard *board,
@@ -3441,8 +3445,8 @@ void ivory_cpu_service_kbd_nmi(IvoryCpu *cpu, MerlinBoard *board) {
 }
 
 IvoryStatus ivory_cpu_run_asm_fallback(IvoryCpu *cpu, uint64_t max_steps) {
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
-    return cpu_run_zen4_asm_driver(cpu, max_steps);
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
+    return cpu_run_asm_driver(cpu, max_steps);
 #elif defined(__GNUC__)
     return cpu_run_threaded(cpu, max_steps);
 #else
@@ -3462,8 +3466,10 @@ IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma,
         if (ivory_accel_uses_jit(cpu->mem->dcache->accel_tier)) {
             return ivory_cpu_run_jit_x64_driver(cpu, max_steps);
         }
+#endif
+#if (defined(__x86_64__) || defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
         if (ivory_accel_uses_asm(cpu->mem->dcache->accel_tier)) {
-            return cpu_run_zen4_asm_driver(cpu, max_steps);
+            return cpu_run_asm_driver(cpu, max_steps);
         }
 #endif
         return cpu_run_threaded(cpu, max_steps);

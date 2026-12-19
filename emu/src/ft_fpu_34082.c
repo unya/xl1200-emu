@@ -23,9 +23,14 @@
 #if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
 #  include "emu_os.h"
 #  include "ivory_jit_x64.h"
-#  define FPU_JIT_X64_ENABLED 1
+#  define FPU_JIT_X64_ENABLED   1
+#  define FPU_ASM_ARM64_ENABLED 0
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
+#  define FPU_JIT_X64_ENABLED   0
+#  define FPU_ASM_ARM64_ENABLED 1
 #else
-#  define FPU_JIT_X64_ENABLED 0
+#  define FPU_JIT_X64_ENABLED   0
+#  define FPU_ASM_ARM64_ENABLED 0
 #endif
 
 #include "ft_internal.h"
@@ -256,6 +261,46 @@ typedef struct FpuMicroOp {
 } FpuMicroOp;
 
 _Static_assert(sizeof(FpuMicroOp) == 16U, "FpuMicroOp must be 16 bytes");
+
+/* Compile-time verification of ABI offsets & enum values used by ft_fpu_run_arm64 */
+_Static_assert(offsetof(FtFpuArm64Ctx, reg_hi)      == FT_FPU_CTX_OFF_REG_HI,      "FT_FPU_CTX_OFF_REG_HI");
+_Static_assert(offsetof(FtFpuArm64Ctx, scratchpad)  == FT_FPU_CTX_OFF_SCRATCHPAD,  "FT_FPU_CTX_OFF_SCRATCHPAD");
+_Static_assert(offsetof(FtFpuArm64Ctx, bulk_dirty)  == FT_FPU_CTX_OFF_BULK_DIRTY,  "FT_FPU_CTX_OFF_BULK_DIRTY");
+_Static_assert(offsetof(FtFpuArm64Ctx, uop_cache)   == FT_FPU_CTX_OFF_UOP_CACHE,   "FT_FPU_CTX_OFF_UOP_CACHE");
+_Static_assert(offsetof(FtFpuArm64Ctx, norm_mask)   == FT_FPU_CTX_OFF_NORM_MASK,   "FT_FPU_CTX_OFF_NORM_MASK");
+_Static_assert(offsetof(FtFpuArm64Ctx, pc)          == FT_FPU_CTX_OFF_PC,          "FT_FPU_CTX_OFF_PC");
+_Static_assert(offsetof(FtFpuArm64Ctx, spent)       == FT_FPU_CTX_OFF_SPENT,       "FT_FPU_CTX_OFF_SPENT");
+_Static_assert(offsetof(FtFpuArm64Ctx, cycles)      == FT_FPU_CTX_OFF_CYCLES,      "FT_FPU_CTX_OFF_CYCLES");
+_Static_assert(offsetof(FtFpuArm64Ctx, st_arith)    == FT_FPU_CTX_OFF_ST_ARITH,    "FT_FPU_CTX_OFF_ST_ARITH");
+_Static_assert(offsetof(FtFpuArm64Ctx, st_lazy_u32) == FT_FPU_CTX_OFF_ST_LAZY_U32, "FT_FPU_CTX_OFF_ST_LAZY_U32");
+_Static_assert(offsetof(FtFpuArm64Ctx, st_lazy)     == FT_FPU_CTX_OFF_ST_LAZY,     "FT_FPU_CTX_OFF_ST_LAZY");
+_Static_assert(offsetof(FpuMicroOp, raw)   == FT_FPU_UOP_OFF_RAW,   "FT_FPU_UOP_OFF_RAW");
+_Static_assert(offsetof(FpuMicroOp, kind)  == FT_FPU_UOP_OFF_KIND,  "FT_FPU_UOP_OFF_KIND");
+_Static_assert(offsetof(FpuMicroOp, rd)    == FT_FPU_UOP_OFF_RD,    "FT_FPU_UOP_OFF_RD");
+_Static_assert(offsetof(FpuMicroOp, src_a) == FT_FPU_UOP_OFF_SRC_A, "FT_FPU_UOP_OFF_SRC_A");
+_Static_assert(offsetof(FpuMicroOp, src_b) == FT_FPU_UOP_OFF_SRC_B, "FT_FPU_UOP_OFF_SRC_B");
+_Static_assert(offsetof(FpuMicroOp, src_c) == FT_FPU_UOP_OFF_SRC_C, "FT_FPU_UOP_OFF_SRC_C");
+_Static_assert(offsetof(FpuMicroOp, src_d) == FT_FPU_UOP_OFF_SRC_D, "FT_FPU_UOP_OFF_SRC_D");
+_Static_assert(offsetof(FpuMicroOp, imm16) == FT_FPU_UOP_OFF_IMM16, "FT_FPU_UOP_OFF_IMM16");
+_Static_assert(offsetof(FpuMicroOp, flags) == FT_FPU_UOP_OFF_FLAGS, "FT_FPU_UOP_OFF_FLAGS");
+_Static_assert(offsetof(FpuMicroOp, aux)   == FT_FPU_UOP_OFF_AUX,   "FT_FPU_UOP_OFF_AUX");
+_Static_assert(offsetof(FpuMicroOp, extra) == FT_FPU_UOP_OFF_EXTRA, "FT_FPU_UOP_OFF_EXTRA");
+_Static_assert(FPU_UOP_NOP        == 0,  "FPU_UOP_NOP");
+_Static_assert(FPU_UOP_F32_ADD    == 1,  "FPU_UOP_F32_ADD");
+_Static_assert(FPU_UOP_F32_SUB    == 2,  "FPU_UOP_F32_SUB");
+_Static_assert(FPU_UOP_F32_SUBR   == 3,  "FPU_UOP_F32_SUBR");
+_Static_assert(FPU_UOP_F32_CMP    == 4,  "FPU_UOP_F32_CMP");
+_Static_assert(FPU_UOP_F32_MUL    == 5,  "FPU_UOP_F32_MUL");
+_Static_assert(FPU_UOP_F32_CHAIN  == 8,  "FPU_UOP_F32_CHAIN");
+_Static_assert(FPU_UOP_F32_MOVA   == 9,  "FPU_UOP_F32_MOVA");
+_Static_assert(FPU_UOP_LD_DIR_SP1 == 19, "FPU_UOP_LD_DIR_SP1");
+_Static_assert(FPU_UOP_LD_IND_SP1 == 21, "FPU_UOP_LD_IND_SP1");
+_Static_assert(FPU_UOP_ST_DIR_SP1 == 24, "FPU_UOP_ST_DIR_SP1");
+_Static_assert(FPU_UOP_ST_IND_SP1 == 26, "FPU_UOP_ST_IND_SP1");
+_Static_assert(FPU_UOP_BR_LOOP    == 32, "FPU_UOP_BR_LOOP");
+_Static_assert(FPU_UOP_LDLCT      == 37, "FPU_UOP_LDLCT");
+_Static_assert(FPU_UOP_LDMCADDR   == 38, "FPU_UOP_LDMCADDR");
+_Static_assert(FPU_UOP_NOOP_PIPE  == 40, "FPU_UOP_NOOP_PIPE");
 
 struct PhotonFpu {
     /* Split flat 32-bit upper/lower register & constant file */
@@ -2149,6 +2194,20 @@ static inline uint64_t fpu_compute_norm_mask(const uint32_t *reg_hi) {
 #  include "ft_fpu_jit_x64.inc"
 #endif
 
+#if FPU_ASM_ARM64_ENABLED
+static inline bool fpu_arm64_enabled(void) {
+    const char *env = getenv("IVORY_ACCEL");
+    if (env != NULL && strcmp(env, "portable") == 0) {
+        return false;
+    }
+    const char *ft_asm = getenv("XL1200_FT_ASQ_ASM");
+    if (ft_asm != NULL && strcmp(ft_asm, "0") == 0) {
+        return false;
+    }
+    return true;
+}
+#endif
+
 static uint32_t ft_fpu_step_flowthrough(PhotonFpu *fpu, uint32_t *scratchpad,
                                         uint64_t *bulk_dirty, uint32_t cycles,
                                         uint32_t spent) {
@@ -2165,6 +2224,8 @@ static uint32_t ft_fpu_step_flowthrough(PhotonFpu *fpu, uint32_t *scratchpad,
 #if FPU_JIT_X64_ENABLED
     bool        jit_try     = true;
     bool        jit_val     = true;
+#elif FPU_ASM_ARM64_ENABLED
+    bool        arm64_try   = fpu_arm64_enabled();
 #endif
 
     while (spent < cycles) {
@@ -2190,6 +2251,31 @@ static uint32_t ft_fpu_step_flowthrough(PhotonFpu *fpu, uint32_t *scratchpad,
                 jit_try = false;
             } else {
                 jit_val = true; /* Re-validate only if C step below could write scratchpad */
+            }
+        }
+#elif FPU_ASM_ARM64_ENABLED
+        if (FT_LIKELY(arm64_try)) {
+            FtFpuArm64Ctx actx;
+            actx.reg_hi      = reg_hi;
+            actx.scratchpad  = scratchpad;
+            actx.bulk_dirty  = bulk_dirty;
+            actx.uop_cache   = cache;
+            actx.norm_mask   = norm_mask;
+            actx.pc          = pc;
+            actx.spent       = spent;
+            actx.cycles      = cycles;
+            actx.st_arith    = st_arith;
+            actx.st_lazy_u32 = st_lazy_u32;
+            actx.st_lazy     = (uint32_t)st_lazy;
+            ft_fpu_run_arm64(&actx);
+            norm_mask   = actx.norm_mask;
+            pc          = actx.pc;
+            spent       = actx.spent;
+            st_arith    = actx.st_arith;
+            st_lazy_u32 = actx.st_lazy_u32;
+            st_lazy     = (uint8_t)actx.st_lazy;
+            if (FT_LIKELY(spent >= cycles)) {
+                goto exit_to_general;
             }
         }
 #endif

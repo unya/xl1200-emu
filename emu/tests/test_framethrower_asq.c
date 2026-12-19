@@ -12,6 +12,7 @@
  *              when absent so asset-free CI always passes).
  */
 
+#include "emu_os.h"
 #include "ivory_framethrower.h"
 
 #include <assert.h>
@@ -4316,6 +4317,115 @@ static void test_asq_backplane_sync_frame_reset_and_active_height(void) {
     printf("  [PASS] test_asq_backplane_sync_frame_reset_and_active_height (broad V-sync, P3 FRAME_RESET, active height=70)\n");
 }
 
+static void set_ft_asq_env(const char *name, const char *val) {
+#if defined(_WIN32)
+    _putenv_s(name, val ? val : "");
+#else
+    if (val != NULL) {
+        setenv(name, val, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static void test_arm64_asq_fpu_and_simd_differential(void) {
+    /* Verify XL1200_FT_SIMD toggle on ft_dp_detect_avx2() and XL1200_FT_ASQ_ASM=1 vs 0
+     * bit-exact parity across 1B ASQ (self-mod), 4B ASQ (lockstep+diverge+P3), and
+     * TMS34082 FPU flowthrough suite (primarily exercises ARM64 ASM + NEON on aarch64). */
+    const char *orig_simd = getenv("XL1200_FT_SIMD");
+    const char *orig_asm  = getenv("XL1200_FT_ASQ_ASM");
+    char saved_simd[32] = {0};
+    char saved_asm[32]  = {0};
+    bool had_simd = (orig_simd != NULL);
+    bool had_asm  = (orig_asm != NULL);
+    if (had_simd) {
+        size_t n = strlen(orig_simd);
+        if (n >= sizeof(saved_simd)) n = sizeof(saved_simd) - 1U;
+        memcpy(saved_simd, orig_simd, n);
+    }
+    if (had_asm) {
+        size_t n = strlen(orig_asm);
+        if (n >= sizeof(saved_asm)) n = sizeof(saved_asm) - 1U;
+        memcpy(saved_asm, orig_asm, n);
+    }
+
+    /* 1. Verify XL1200_FT_SIMD=0 disables SIMD detection on all hosts, and =1 enables NEON on ARM64 */
+    set_ft_asq_env("XL1200_FT_SIMD", "0");
+    assert(!ft_dp_detect_avx2());
+    set_ft_asq_env("XL1200_FT_SIMD", "1");
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
+    {
+        const char *accel = getenv("IVORY_ACCEL");
+        bool is_port = (accel != NULL && strcmp(accel, "portable") == 0);
+        assert(ft_dp_detect_avx2() == !is_port);
+    }
+#endif
+    set_ft_asq_env("XL1200_FT_SIMD", had_simd ? saved_simd : NULL);
+
+    /* 2. 1-Board ASQ ARM64 ASM (XL1200_FT_ASQ_ASM=1) vs Portable C (XL1200_FT_ASQ_ASM=0) */
+    {
+        AsqRig rig_asm, rig_c;
+        rig_open(&rig_asm, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_c, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_1,
+                 FT_MODE_LLE, false, false, false);
+        ft_asq_test_set_exec_flags(rig_asm.board, false, false);
+        ft_asq_test_set_exec_flags(rig_c.board,   true,  true);
+        load_jit_diff_prog_1b(&rig_asm);
+        load_jit_diff_prog_1b(&rig_c);
+        ft_start_asq_board(&rig_asm, 0U, false);
+        ft_start_asq_board(&rig_c,   0U, false);
+
+        for (uint32_t step = 0U; step < 8U; step++) {
+            set_ft_asq_env("XL1200_FT_ASQ_ASM", "1");
+            vme_framethrower_step_cycles(rig_asm.board, 64U);
+            set_ft_asq_env("XL1200_FT_ASQ_ASM", "0");
+            vme_framethrower_step_cycles(rig_c.board, 64U);
+        }
+        assert(vme_rd32(&rig_asm, ft_local(rig_asm.base, 0U, 0x0013U)) == 0x7777U);
+        assert_board_regs_and_mem_bit_exact(&rig_asm, &rig_c, 0U, 32U, 256U, "ARM64-1B-ASM-vs-C");
+        rig_close(&rig_asm);
+        rig_close(&rig_c);
+    }
+
+    /* 3. 4-Board ASQ ARM64 ASM (XL1200_FT_ASQ_ASM=1) vs Portable C (XL1200_FT_ASQ_ASM=0) */
+    {
+        AsqRig rig_asm, rig_c;
+        rig_open(&rig_asm, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+        rig_open(&rig_c, VME_FRAMETHROWER_DEFAULT_BASE, VME_FRAMETHROWER_BOARDS_4,
+                 FT_MODE_LLE, false, false, false);
+        ft_asq_test_set_exec_flags(rig_asm.board, false, false);
+        ft_asq_test_set_exec_flags(rig_c.board,   true,  true);
+        load_lockstep_diff_prog_4b(&rig_asm);
+        load_lockstep_diff_prog_4b(&rig_c);
+        ft_start_asq_all(&rig_asm);
+        ft_start_asq_all(&rig_c);
+
+        for (uint32_t step = 0U; step < 12U; step++) {
+            set_ft_asq_env("XL1200_FT_ASQ_ASM", "1");
+            vme_framethrower_step_cycles(rig_asm.board, 64U);
+            set_ft_asq_env("XL1200_FT_ASQ_ASM", "0");
+            vme_framethrower_step_cycles(rig_c.board, 64U);
+        }
+        for (uint32_t b = 0U; b < 4U; b++) {
+            assert_board_regs_and_mem_bit_exact(&rig_asm, &rig_c, b, 40U, 0U, "ARM64-4B-ASM-vs-C");
+        }
+        rig_close(&rig_asm);
+        rig_close(&rig_c);
+    }
+
+    /* 4. TMS34082 FPU flowthrough parity: XL1200_FT_ASQ_ASM=0 vs 1 */
+    set_ft_asq_env("XL1200_FT_ASQ_ASM", "0");
+    test_tms34082_fpu_unit_suite();
+    set_ft_asq_env("XL1200_FT_ASQ_ASM", "1");
+    test_tms34082_fpu_unit_suite();
+
+    set_ft_asq_env("XL1200_FT_ASQ_ASM", had_asm ? saved_asm : NULL);
+    printf("  [PASS] test_arm64_asq_fpu_and_simd_differential (XL1200_FT_SIMD & XL1200_FT_ASQ_ASM=0/1 parity)\n");
+}
+
 /* ========================================================================== *
  * MAIN                                                                       *
  * ========================================================================== */
@@ -4340,6 +4450,7 @@ int main(void) {
     test_asq_fill_mask_ras_wr_ext1_preempt();
     test_asq_4b_barrier_race_and_p3_stall_ext1();
     test_asq_backplane_sync_frame_reset_and_active_height();
+    test_arm64_asq_fpu_and_simd_differential();
 
     /* Section B: Authentic Genera corpus runners (clean SKIP when assets absent) */
     test_corpus_ifep_sync_runner();

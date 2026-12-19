@@ -37,6 +37,45 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* Compile-time verification of every ABI struct offset used by ft_asq_arm64.S */
+_Static_assert(offsetof(PhotonAsq, ca)              == FT_ASQ_OFF_CA,              "FT_ASQ_OFF_CA");
+_Static_assert(offsetof(PhotonAsq, next_ca)         == FT_ASQ_OFF_NEXT_CA,         "FT_ASQ_OFF_NEXT_CA");
+_Static_assert(offsetof(PhotonAsq, intr_level)      == FT_ASQ_OFF_INTR_LEVEL,      "FT_ASQ_OFF_INTR_LEVEL");
+_Static_assert(offsetof(PhotonAsq, stack)           == FT_ASQ_OFF_STACK,           "FT_ASQ_OFF_STACK");
+_Static_assert(offsetof(PhotonAsq, sp)              == FT_ASQ_OFF_SP,              "FT_ASQ_OFF_SP");
+_Static_assert(offsetof(PhotonAsq, ssr)             == FT_ASQ_OFF_SSR,             "FT_ASQ_OFF_SSR");
+_Static_assert(offsetof(PhotonAsq, tim)             == FT_ASQ_OFF_TIM,             "FT_ASQ_OFF_TIM");
+_Static_assert(offsetof(PhotonAsq, neut_next)       == FT_ASQ_OFF_NEUT_NEXT,       "FT_ASQ_OFF_NEUT_NEXT");
+_Static_assert(offsetof(PhotonAsq, delay_slot)      == FT_ASQ_OFF_DELAY_SLOT,      "FT_ASQ_OFF_DELAY_SLOT");
+_Static_assert(offsetof(PhotonAsq, ext_pending)     == FT_ASQ_OFF_EXT_PENDING,     "FT_ASQ_OFF_EXT_PENDING");
+_Static_assert(offsetof(PhotonAsq, in_abort)        == FT_ASQ_OFF_IN_ABORT,        "FT_ASQ_OFF_IN_ABORT");
+_Static_assert(offsetof(PhotonAsq, no_preempt_run)  == FT_ASQ_OFF_NO_PREEMPT_RUN,  "FT_ASQ_OFF_NO_PREEMPT_RUN");
+_Static_assert(offsetof(PhotonAsq, idle_parked)     == FT_ASQ_OFF_IDLE_PARKED,     "FT_ASQ_OFF_IDLE_PARKED");
+_Static_assert(offsetof(PhotonAsq, p3_stalled)      == FT_ASQ_OFF_P3_STALLED,      "FT_ASQ_OFF_P3_STALLED");
+_Static_assert(offsetof(PhotonAsq, rfi0_guard)      == FT_ASQ_OFF_RFI0_GUARD,      "FT_ASQ_OFF_RFI0_GUARD");
+_Static_assert(offsetof(PhotonAsq, r)               == FT_ASQ_OFF_R,               "FT_ASQ_OFF_R");
+_Static_assert(offsetof(PhotonAsq, bank_sel)        == FT_ASQ_OFF_BANK_SEL,        "FT_ASQ_OFF_BANK_SEL");
+_Static_assert(offsetof(PhotonAsq, psr)             == FT_ASQ_OFF_PSR,             "FT_ASQ_OFF_PSR");
+_Static_assert(offsetof(PhotonAsq, adr)             == FT_ASQ_OFF_ADR,             "FT_ASQ_OFF_ADR");
+_Static_assert(offsetof(PhotonAsq, mul_state)       == FT_ASQ_OFF_MUL_STATE,       "FT_ASQ_OFF_MUL_STATE");
+_Static_assert(offsetof(PhotonAsq, div_state)       == FT_ASQ_OFF_DIV_STATE,       "FT_ASQ_OFF_DIV_STATE");
+_Static_assert(offsetof(PhotonAsq, read_pipe_count) == FT_ASQ_OFF_READ_PIPE_COUNT, "FT_ASQ_OFF_READ_PIPE_COUNT");
+_Static_assert(offsetof(PhotonAsq, ad_pipe[0].valid)== FT_ASQ_OFF_AD_PIPE0_VALID,  "FT_ASQ_OFF_AD_PIPE0_VALID");
+_Static_assert(offsetof(PhotonAsq, ad_pipe[1].valid)== FT_ASQ_OFF_AD_PIPE1_VALID,  "FT_ASQ_OFF_AD_PIPE1_VALID");
+_Static_assert(offsetof(PhotonAsq, sync_counter)    == FT_ASQ_OFF_SYNC_COUNTER,    "FT_ASQ_OFF_SYNC_COUNTER");
+_Static_assert(offsetof(PhotonAsq, sync_countdown)  == FT_ASQ_OFF_SYNC_COUNTDOWN,  "FT_ASQ_OFF_SYNC_COUNTDOWN");
+_Static_assert(offsetof(PhotonAsq, ad_reg)          == FT_ASQ_OFF_AD_REG,          "FT_ASQ_OFF_AD_REG");
+_Static_assert(offsetof(PhotonAsq, cycle_count)     == FT_ASQ_OFF_CYCLE_COUNT,     "FT_ASQ_OFF_CYCLE_COUNT");
+_Static_assert(offsetof(PhotonBoard, main_control)  == FT_PB_OFF_MAIN_CONTROL,     "FT_PB_OFF_MAIN_CONTROL");
+_Static_assert(sizeof(FtMicroOp)                    == FT_UOP_SIZE,                "FT_UOP_SIZE");
+_Static_assert(offsetof(FtMicroOp, bank0)           == FT_UOP_OFF_BANK0,           "FT_UOP_OFF_BANK0");
+_Static_assert(offsetof(FtMicroOp, bank1)           == FT_UOP_OFF_BANK1,           "FT_UOP_OFF_BANK1");
+_Static_assert(offsetof(FtMicroOp, kind)            == FT_UOP_OFF_KIND,            "FT_UOP_OFF_KIND");
+_Static_assert(offsetof(FtMicroOp, psu_op)          == FT_UOP_OFF_PSU_OP,          "FT_UOP_OFF_PSU_OP");
+_Static_assert(offsetof(FtMicroOp, ipu_op)          == FT_UOP_OFF_IPU_OP,          "FT_UOP_OFF_IPU_OP");
+_Static_assert(offsetof(FtMicroOp, b1_flags)        == FT_UOP_OFF_B1_FLAGS,        "FT_UOP_OFF_B1_FLAGS");
+_Static_assert(offsetof(FtMicroOp, valid)           == FT_UOP_OFF_VALID,           "FT_UOP_OFF_VALID");
+
 /* ========================================================================== *
  * 1. Weitek XL-8136 / XL-8137 & PHOTON ASQ Bitfield Constants                *
  * ========================================================================== */
@@ -3511,8 +3550,8 @@ static bool ft_asq_step_one_cycle(FrameThrowerCard *card, PhotonBoard *pb) {
 }
 
 /* Register-hoisted fast-path burst loop (zero debug-trace/breakpoint/abort/single-step overhead) */
-static uint32_t ft_asq_step_burst_fast(FrameThrowerCard *card, PhotonBoard *pb,
-                                       uint32_t max_steps, bool p3_lock, uint32_t n_b) {
+static uint32_t ft_asq_step_burst_fast_c(FrameThrowerCard *card, PhotonBoard *pb,
+                                         uint32_t max_steps, bool p3_lock, uint32_t n_b) {
     PhotonAsq * const asq       = &pb->asq;
     FtMicroOp * const uop_cache = pb->uop_cache;
     const uint32_t    slot      = pb->slot;
@@ -3868,6 +3907,60 @@ static uint32_t ft_asq_step_burst_fast(FrameThrowerCard *card, PhotonBoard *pb,
     }
     card->total_asq_cycles += (uint64_t)k;
     return k;
+}
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
+static inline bool ft_asq_arm64_enabled(void) {
+    const char *env = getenv("IVORY_ACCEL");
+    if (env != NULL && strcmp(env, "portable") == 0) {
+        return false;
+    }
+    const char *ft_asm = getenv("XL1200_FT_ASQ_ASM");
+    if (ft_asm != NULL && strcmp(ft_asm, "0") == 0) {
+        return false;
+    }
+    return true;
+}
+
+uint32_t ft_asq_arm64_step_slow(FrameThrowerCard *card, PhotonBoard *pb,
+                                uint32_t flags) {
+    bool     p3_lock = (flags & 1U) != 0U;
+    uint32_t n_b     = ((flags & 2U) != 0U) ? card->num_photons : 1U;
+    uint32_t ran     = ft_asq_step_burst_fast_c(card, pb, 1U, p3_lock, n_b);
+    if (ran == 0U) {
+        return 0U;
+    }
+    /* Caller (ft_asq_step_burst_fast) adds total k to card->total_asq_cycles once. */
+    card->total_asq_cycles -= (uint64_t)ran;
+    if (pb->debug_trace_enabled ||
+        (pb->asq.ssr & XL8136_SSR_BRKENC) != 0U ||
+        pb->asq.abort_wait_cycles != 0U ||
+        (pb->main_control & FT_MC_SINGLE_STEP) != 0U ||
+        !ft_board_asq_is_running(pb) ||
+        pb->asq.idle_parked ||
+        pb->asq.p3_stalled ||
+        (!p3_lock && n_b > 1U && card->p3.active_traffic > 0U)) {
+        return 2U; /* 1 cycle executed, exit burst */
+    }
+    return 1U; /* 1 cycle executed, continue burst */
+}
+#endif
+
+static uint32_t ft_asq_step_burst_fast(FrameThrowerCard *card, PhotonBoard *pb,
+                                       uint32_t max_steps, bool p3_lock, uint32_t n_b) {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
+    if (!card->jit_disabled && max_steps > 0U && ft_asq_arm64_enabled()) {
+        uint32_t flags = (p3_lock ? 1U : 0U) | ((n_b > 1U) ? 2U : 0U);
+        uint32_t k = ft_asq_step_burst_arm64(card, pb, &pb->asq, pb->uop_cache,
+                                             max_steps, flags);
+        if (!pb->asq.idle_parked && !pb->asq.p3_stalled) {
+            pb->asq.run_state = ft_board_asq_is_running(pb) ? FT_RUN_RUNNING : FT_RUN_HALTED;
+        }
+        card->total_asq_cycles += (uint64_t)k;
+        return k;
+    }
+#endif
+    return ft_asq_step_burst_fast_c(card, pb, max_steps, p3_lock, n_b);
 }
 
 /* ========================================================================== *

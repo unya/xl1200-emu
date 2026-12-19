@@ -461,6 +461,7 @@ void ivory_decode_page_avx2(IvoryDecodedPage *dp, uint32_t ppn_tag,
 
 #else /* !defined(__x86_64__) || defined(IVORY_FORCE_PORTABLE) */
 
+#if (!defined(__aarch64__) && !defined(_M_ARM64)) || defined(IVORY_FORCE_PORTABLE)
 uint8_t ivory_host_select_decode_tier(void) {
     return (uint8_t)IVORY_ACCEL_PORTABLE64;
 }
@@ -468,6 +469,7 @@ uint8_t ivory_host_select_decode_tier(void) {
 uint8_t ivory_host_select_tier(void) {
     return (uint8_t)IVORY_ACCEL_PORTABLE64;
 }
+#endif
 
 void ivory_decode_page_avx2(IvoryDecodedPage *dp, uint32_t ppn_tag,
                             const IvoryWord *raw_page,
