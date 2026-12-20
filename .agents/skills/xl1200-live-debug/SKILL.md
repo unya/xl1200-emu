@@ -1,6 +1,6 @@
 ---
 name: xl1200-live-debug
-description: Inspect or automate a running C11 XL1200 emulator via Unix AF_UNIX sockets, Windows Named Pipes, or dual-stack TCP (--debug-tcp), disassemble 40-bit Ivory code, resolve Genera symbols/backtraces/traps, profile hot functions with sample-sym, verify and hot-reload libivory_core, and diagnose FEPFS/LMFS/CD-ROM behaviors.
+description: Inspect or automate a running C11 XL1200 emulator via Unix AF_UNIX sockets, Windows Named Pipes, or dual-stack TCP (--debug-tcp), run fast preloaded-snapshot Serial Ch.B Genera Lisp tests via scripts/xl1200-test-eval.sh, disassemble 40-bit Ivory code, resolve Genera symbols/backtraces/traps, profile hot functions with sample-sym, verify and hot-reload libivory_core, and diagnose FEPFS/LMFS/CD-ROM behaviors.
 ---
 
 # XL1200 Live Debugging, Symbolic Inspection & Genera Diagnostics
@@ -92,6 +92,17 @@ python3 scripts/xl1200-ctl.py reload
 
 ## 5. Genera 8.3 Automation, Dual-Node Networking & Video Capture
 
+- **Fast Preloaded Snapshot + Serial Ch.B Eval Harness (`scripts/xl1200-test-eval.sh`, `scripts/boot-and-eval.scm`)**: For any headless Lisp/hardware/FrameThrower testing loop, **always use `scripts/xl1200-test-eval.sh` instead of writing ad-hoc Python/socket boot scripts**:
+  ```bash
+  # Cold-boot once & cache a Listener+Serial-REPL snapshot (~8-10s)
+  scripts/xl1200-test-eval.sh --profile anim811 --snap /tmp/xl1200-snaps/anim811.snap --ft-lle --ft-avp all -- --framethrower-fpu
+
+  # Resume & evaluate any Lisp form in ~0.2s over DUSCC Serial Ch.B (zero keyboard typing or '%' issues)
+  scripts/xl1200-test-eval.sh --profile anim811 --snap /tmp/xl1200-snaps/anim811.snap --ft-lle --ft-avp all \
+    --eval '(ft:probe-system-slots 8)' --ctl 'ft status' --color-dump /tmp/ft.ppm -- --framethrower-fpu
+  ```
+  - Built-in profiles: `genera83` (`emu/disks/xl1200_clean_fep0.raw`, 16 MW, `Boot`) and `anim811` (`emu/disks/xl1200_macivory_fep0.raw`, **16 MW** — Genera 8.1.1 overflows `PAGE-TABLE-AREA` at 64 MW — `animation-mac-6-2.ilod.1`).
+  - Pass `--snap-stage fep` to save/resume right after `Load World` (before `Start`) when testing cold Genera boot hardware probing.
 - **Deterministic DUSCC Ch.B `script` serial expect**: For unattended Genera 8.3 automation (`scripts/genera-autoinstall.scm`, `scripts/run-genera-autoinstall.sh`), run with `--serial-b script` (`SERIAL_MODE_SCRIPT`), open `(serial:make-serial-stream :unit 1)` in Genera, and synchronize via `(emu/wait-serial-text 1 pattern)` using framed `XL_BEGIN:TAG:STATUS:PAYLOAD:XL_END:TAG` markers rather than blind VRAM/step waits.
 - **Live `debug_ctl` `type` & Genera 8.3 interactive pitfalls**:
   - Avoid `%` (e.g., `~%`) in `debug_ctl` `type` strings (`console_hw_push_ascii` maps `%` → `?`, turning `~%` into a `~?` Format error); use `~&`, `terpri`, or `write-line`.
