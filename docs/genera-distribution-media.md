@@ -202,7 +202,7 @@ Restore Distribution :Use Disk No :Menu Yes
 Once restored, run `(load "SYS:XL1200-PATCHES;LOADER.LISP")` followed by `(xl1200-patches:install)`.
 
 ### 6.4 Binary Re-Export with `Distribute Systems`
-After compiling all systems inside Genera, you can generate a Genera-authored binary+source distribution volume containing fresh `.IBIN` binaries:
+After compiling all systems inside Genera, you can generate a Genera-authored binary+source distribution volume containing fresh `.IBIN` binaries (see [Making a Genera 8.3 Distribution Tape](genera-distribution-tape-guide.md) for the full step-by-step interactive Genera walkthrough):
 
 ```lisp
 ;; Writes a disk-backed distribution tape (or pass :use-disk nil for SCSI tape):
@@ -212,7 +212,7 @@ After compiling all systems inside Genera, you can generate a Genera-authored bi
 Or run the standard Command Processor command directly:
 
 ```text
-Distribute Systems XL1200-Emu, XL1200-Patches, XL1200-Xlib-Patches, XL1200-Big-LMFS-Patch :Use Disk Yes :File Types Both
+Distribute Systems XL1200-Emu, XL1200-Patches, XL1200-Xlib-Patches, XL1200-Big-LMFS-Patch :Default Version Newest :Use Disk Yes :File Types Both
 ```
 
 ---
@@ -220,6 +220,8 @@ Distribute Systems XL1200-Emu, XL1200-Patches, XL1200-Xlib-Patches, XL1200-Big-L
 ## See Also
 
 - [Boot PROM Specification](boot-rom.md)
+- [Making a Genera 8.3 Distribution Tape](genera-distribution-tape-guide.md)
 - [Genera 8.3 CD-ROM Installation Guide](genera-8.3-cdrom-install.md)
+- [S-Graphics / S-Products Install Media & Documentation Handoff](s-graphics-media-handoff.md)
 - [MacIvory vs. XL1200 FEP Comparison](macivory-vs-xl1200-fep.md)
 - [Peripherals & Backends (`docs/emulator/peripherals-and-backends.md`)](emulator/peripherals-and-backends.md)
