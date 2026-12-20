@@ -23,6 +23,11 @@ prom: $(PROM_DUMP)
 
 $(PROM_DUMP): $(PROM_SRC) $(wildcard src/*.lisp) | $(BUILD_DIR)
 	$(IVASM) asm $(PROM_SRC) -o $(PROM_DUMP) --split-lo $(PROM_LO) --split-hi $(PROM_HI)
+	@SZ=$$(wc -c < "$(PROM_DUMP)"); \
+	if [ "$$SZ" -gt 59000 ]; then \
+		echo "ERROR: $(PROM_DUMP) ($$SZ B) approaches scratch RAM at 0xF800A000 (max 59000 B)" >&2; \
+		exit 1; \
+	fi
 
 overlay: $(OVERLAY_OUT)
 

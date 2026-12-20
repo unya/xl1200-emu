@@ -524,7 +524,7 @@
   (push-fixnum #x4C42414C) ; "LABL"
   (equal-number (sp-pop))
   (branch-false ffd-fail)
-  (gvar-get #xF8008430) ; word 48 = root_hdr
+  (gvar-get #xF800A430) ; word 48 = root_hdr
   (push (lp 5))
   (add (imm 2))
   (equal-number (sp-pop))
@@ -553,7 +553,7 @@
   (push-fixnum #x44504546) ; "FEPD"
   (equal-number (sp-pop))
   (branch-false ffd-fail)
-  (gvar-get #xF800840D) ; word 13 = nentries == 6
+  (gvar-get #xF800A40D) ; word 13 = nentries == 6
   (equal-number (imm 6))
   (branch-false ffd-fail)
 

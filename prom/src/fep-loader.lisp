@@ -125,7 +125,7 @@
   (branch-false flvs-fail)
 
   ;; Read descriptor count from w[1] (header tag is 0x49 DTP-SMALL-RATIO -> coerce to DTP-FIXNUM!)
-  (gvar-get #xF8008601)
+  (gvar-get #xF800A601)
   (set-tag (imm 8))
   (pop (lp 0)) ; ndesc (typically 5)
   (push-fixnum 1)
@@ -216,9 +216,9 @@
   (branch flvs-desc-loop)
 
 (:label flvs-verify-cksum)
-  ;; Compare computed 32-bit ones-complement sum against Page 0 w[5] (#xF8008605)
+  ;; Compare computed 32-bit ones-complement sum against Page 0 w[5] (#xF800A605)
   (gvar-get VMA-G-FEP-CKSUM)
-  (gvar-get #xF8008605)
+  (gvar-get #xF800A605)
   (set-tag (imm 8))
   (equal-number (sp-pop))
   (branch-false flvs-fail)

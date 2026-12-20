@@ -172,7 +172,7 @@
   (add (imm 1)) ; total_blocks = last_lba + 1
   (pop (lp 1))
   (call-compiled-even bswap32)
-  (gvar-get #xF8008401)
+  (gvar-get #xF800A401)
   (finish-call-n :value 1)
   (pop (lp 2)) ; blksize
   (call-void scan-tbl-set (push (fp 2)) (push-fixnum 2) (push (lp 1)))
@@ -188,8 +188,8 @@
   (equal-number (sp-pop))
   (branch-false fpt-no)
 
-  ;; 4. Extract fep_dpn (LABL word 53 -> #xF8008435; mask <26:0>)
-  (gvar-get #xF8008435)
+  ;; 4. Extract fep_dpn (LABL word 53 -> #xF800A435; mask <26:0>)
+  (gvar-get #xF800A435)
   (ldb (byte 27 0))
   (pop (lp 0))
   (push (lp 0))
@@ -275,8 +275,8 @@
   (branch-false fpe-no)
   (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 7) (push-fixnum 3)) ; present | has_labl
 
-  ;; 3. Extract fep_dpn (LABL word 53 -> #xF8008435; mask <26:0>)
-  (gvar-get #xF8008435)
+  ;; 3. Extract fep_dpn (LABL word 53 -> #xF800A435; mask <26:0>)
+  (gvar-get #xF800A435)
   (ldb (byte 27 0))
   (pop (lp 1))
   (push (lp 1))
@@ -317,7 +317,7 @@
   (call-val fepfs-read-sector (push (fp 2)) (push (fp 3)) (push-fixnum 0) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
   (branch-true ftb-read-fepf)
-  (gvar-get #xF8008437) ; LABL word 55 = labl-color-startup-dpn
+  (gvar-get #xF800A437) ; LABL word 55 = labl-color-startup-dpn
   (ldb (byte 27 0))
   (pop (lp 3))
   (gvar-store VMA-G-SCRATCH0 (push (lp 3)))
@@ -337,7 +337,7 @@
   (gvar-store VMA-G-EXT-IDX (push-fixnum 0))
   (gvar-store VMA-G-EXT-OFF (push-fixnum 0))
 
-  (gvar-get #xF8008132) ; VMA-CD-SECTOR-BUF + 50 (0x32) = nentries
+  (gvar-get #xF800A132) ; VMA-CD-SECTOR-BUF + 50 (0x32) = nentries
   (pop (lp 1))
   (push-fixnum 0)
   (pop (lp 2)) ; i = 0..nent-1
@@ -385,7 +385,7 @@
   (call-val fepfs-read-sector (push (fp 2)) (push (fp 3)) (push (lp 4)) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
   (branch-true ftb-fail)
-  (gvar-get #xF8008405) ; word 5 = sub_entries
+  (gvar-get #xF800A405) ; word 5 = sub_entries
   (pop (lp 5))
   (push-fixnum 0)
   (pop (lp 6)) ; j = 0..sub_n-1

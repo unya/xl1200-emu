@@ -109,41 +109,41 @@
 (defconst VMA-FCA-FEP-STARTUP          #xF8041002) ; (FUNCTION FEP-STARTUP)
 (defconst VMA-NIL                      #xF8041200)
 
-;;; PROM Private Scratch RAM (Zone 31, disjoint from stack 0xF8000100, PROM 0xF8007162, IFEP 0xF800C000+)
-(defconst VMA-G-TARGET             #xF8008000) ; Active SCSI target (0 or 4)
-(defconst VMA-G-BLKSIZE            #xF8008001) ; Sector size (1280 or 2048)
-(defconst VMA-G-BOOT-UNIT          #xF8008002) ; 7 (FEP7:) or 11 (CART11:)
-(defconst VMA-G-FEP-DPN            #xF8008003) ; Boot kernel DPN or CD LBA
-(defconst VMA-G-CD-LBA             #xF8008004) ; Current CD-ROM stream LBA
-(defconst VMA-G-CD-POS             #xF8008005) ; Current byte offset (0..2047) in CD sector buf
-(defconst VMA-G-CD-VALID           #xF8008006) ; 1 if CD sector buffer holds VMA-G-CD-LBA
-(defconst VMA-G-FEP-CKSUM          #xF8008007) ; Running ones-complement checksum
-(defconst VMA-G-EXT-COUNT          #xF8008008) ; Flattened disk extent count
-(defconst VMA-G-EXT-IDX            #xF8008009) ; Current disk extent index
-(defconst VMA-G-EXT-OFF            #xF800800A) ; Page offset within current extent
-(defconst VMA-G-IS-CDROM           #xF800800B) ; 0=disk stream, 1=CD-ROM stream
-(defconst VMA-G-FORCE-BOOT         #xF800800C) ; 0=auto, 1=disk, 2=cdrom
-(defconst VMA-G-SCRATCH0           #xF800800D) ; General scratch
-(defconst VMA-G-SCRATCH1           #xF800800E) ; General scratch
-(defconst VMA-G-FB-COL             #xF8008010) ; 1bpp framebuffer text cursor column (0..119)
-(defconst VMA-G-FB-ROW             #xF8008011) ; 1bpp framebuffer text cursor row (0..55)
-(defconst VMA-G-SLB-STATE          #xF8008012) ; DUSCC Ch.A SLB packet parser state (1 = await keycode)
-(defconst VMA-G-DEFAULT-TID        #xF8008013) ; Preferred default boot SCSI target (0..6 or 255)
-(defconst VMA-G-ELIGIBLE-CNT       #xF8008014) ; Number of eligible boot devices discovered (ESDI+SCSI)
-(defconst VMA-G-KBD-RDPTR          #xF8008015) ; Next byte to read from AM9517 Ch.0 console ring (0..#x3FF)
-(defconst VMA-G-ACTIVE-BUS         #xF8008016) ; Active boot bus: 0=SCSI (units 7..13), 1=ESDI (units 0..6)
-(defconst VMA-G-ESDI-PORT          #xF8008017) ; Last probed ESDI radial port (0..3; cable = port>>1)
-(defconst VMA-G-ESDI-CYLS          #xF8008018) ; Last probed ESDI cylinders
-(defconst VMA-G-ESDI-HEADS         #xF8008019) ; Last probed ESDI heads
-(defconst VMA-G-ESDI-SPT           #xF800801A) ; Last probed ESDI sectors/track
-(defconst VMA-G-ESDI-TOTAL         #xF800801B) ; Last probed ESDI total 1280B blocks
-(defconst VMA-G-DEFAULT-DEV        #xF800801C) ; Preferred default boot unit (0..6=ESDI, 7..13=SCSI, 255=none)
-(defconst VMA-G-SCRATCH2           #xF800801D) ; General scratch
-(defconst VMA-SCSI-SCAN-TBL        #xF8008040) ; 7 targets x 4 words (kind, boot_loc, total_blocks, blksize)
-(defconst VMA-ESDI-SCAN-TBL        #xF8008060) ; 7 drives (id 1..7) x 8 words (kind, boot_loc, total_blks, cyls, heads, spt, port, flags)
+;;; PROM Private Scratch RAM (Zone 31, disjoint from stack 0xF8000100, PROM 0xF8007162..0xF8009FFF, IFEP 0xF800C000+)
+(defconst VMA-G-TARGET             #xF800A000) ; Active SCSI target (0 or 4)
+(defconst VMA-G-BLKSIZE            #xF800A001) ; Sector size (1280 or 2048)
+(defconst VMA-G-BOOT-UNIT          #xF800A002) ; 7 (FEP7:) or 11 (CART11:)
+(defconst VMA-G-FEP-DPN            #xF800A003) ; Boot kernel DPN or CD LBA
+(defconst VMA-G-CD-LBA             #xF800A004) ; Current CD-ROM stream LBA
+(defconst VMA-G-CD-POS             #xF800A005) ; Current byte offset (0..2047) in CD sector buf
+(defconst VMA-G-CD-VALID           #xF800A006) ; 1 if CD sector buffer holds VMA-G-CD-LBA
+(defconst VMA-G-FEP-CKSUM          #xF800A007) ; Running ones-complement checksum
+(defconst VMA-G-EXT-COUNT          #xF800A008) ; Flattened disk extent count
+(defconst VMA-G-EXT-IDX            #xF800A009) ; Current disk extent index
+(defconst VMA-G-EXT-OFF            #xF800A00A) ; Page offset within current extent
+(defconst VMA-G-IS-CDROM           #xF800A00B) ; 0=disk stream, 1=CD-ROM stream
+(defconst VMA-G-FORCE-BOOT         #xF800A00C) ; 0=auto, 1=disk, 2=cdrom
+(defconst VMA-G-SCRATCH0           #xF800A00D) ; General scratch
+(defconst VMA-G-SCRATCH1           #xF800A00E) ; General scratch
+(defconst VMA-G-FB-COL             #xF800A010) ; 1bpp framebuffer text cursor column (0..119)
+(defconst VMA-G-FB-ROW             #xF800A011) ; 1bpp framebuffer text cursor row (0..55)
+(defconst VMA-G-SLB-STATE          #xF800A012) ; DUSCC Ch.A SLB packet parser state (1 = await keycode)
+(defconst VMA-G-DEFAULT-TID        #xF800A013) ; Preferred default boot SCSI target (0..6 or 255)
+(defconst VMA-G-ELIGIBLE-CNT       #xF800A014) ; Number of eligible boot devices discovered (ESDI+SCSI)
+(defconst VMA-G-KBD-RDPTR          #xF800A015) ; Next byte to read from AM9517 Ch.0 console ring (0..#x3FF)
+(defconst VMA-G-ACTIVE-BUS         #xF800A016) ; Active boot bus: 0=SCSI (units 7..13), 1=ESDI (units 0..6)
+(defconst VMA-G-ESDI-PORT          #xF800A017) ; Last probed ESDI radial port (0..3; cable = port>>1)
+(defconst VMA-G-ESDI-CYLS          #xF800A018) ; Last probed ESDI cylinders
+(defconst VMA-G-ESDI-HEADS         #xF800A019) ; Last probed ESDI heads
+(defconst VMA-G-ESDI-SPT           #xF800A01A) ; Last probed ESDI sectors/track
+(defconst VMA-G-ESDI-TOTAL         #xF800A01B) ; Last probed ESDI total 1280B blocks
+(defconst VMA-G-DEFAULT-DEV        #xF800A01C) ; Preferred default boot unit (0..6=ESDI, 7..13=SCSI, 255=none)
+(defconst VMA-G-SCRATCH2           #xF800A01D) ; General scratch
+(defconst VMA-SCSI-SCAN-TBL        #xF800A040) ; 7 targets x 4 words (kind, boot_loc, total_blocks, blksize)
+(defconst VMA-ESDI-SCAN-TBL        #xF800A060) ; 7 drives (id 1..7) x 8 words (kind, boot_loc, total_blks, cyls, heads, spt, port, flags)
 
 ;;; Scratch Buffers in Zone 31 RAM
-(defconst VMA-CD-SECTOR-BUF        #xF8008100) ; 512 words = 2,048 bytes (CD-ROM sector)
-(defconst VMA-RAW-PAGE-BUF         #xF8008400) ; 320 words = 1,280 bytes (raw FEP/LABL/FEPF page)
-(defconst VMA-FEP-PAGE0-BUF        #xF8008600) ; 256 words (unpacked 40-bit .fep Page 0)
-(defconst VMA-EXTENT-TBL           #xF8008800) ; Up to 512 (dpn, npages) pairs = 1024 words
+(defconst VMA-CD-SECTOR-BUF        #xF800A100) ; 512 words = 2,048 bytes (CD-ROM sector)
+(defconst VMA-RAW-PAGE-BUF         #xF800A400) ; 320 words = 1,280 bytes (raw FEP/LABL/FEPF page)
+(defconst VMA-FEP-PAGE0-BUF        #xF800A600) ; 256 words (unpacked 40-bit .fep Page 0)
+(defconst VMA-EXTENT-TBL           #xF800A800) ; Up to 512 (dpn, npages) pairs = 1024 words
