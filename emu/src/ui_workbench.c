@@ -3111,7 +3111,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
     const int rh_lbl = wb->large_font ? 25 : 22;
     const int rh_inp = wb->large_font ? 28 : 25;
     const int rh_btn = wb->large_font ? 31 : 27;
-    const mu_Rect def_rect = mu_rect(52, 42, 760, 596);
+    const mu_Rect def_rect = mu_rect(52, 42, wb->large_font ? 920 : 840, wb->large_font ? 810 : 760);
     ui_prepare_window_open(wb, &wb->reopen_machine_setup, "Machine Setup", def_rect);
 
     if (mu_begin_window(ctx, "Machine Setup", def_rect)) {
@@ -3830,7 +3830,7 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
     const int rh_lbl = wb->large_font ? 25 : 22;
     const int rh_inp = wb->large_font ? 28 : 25;
     const int rh_btn = wb->large_font ? 31 : 27;
-    const mu_Rect def_rect = mu_rect(72, 54, 740, 500);
+    const mu_Rect def_rect = mu_rect(64, 48, wb->large_font ? 880 : 820, wb->large_font ? 680 : 620);
     ui_prepare_window_open(wb, &wb->reopen_media_manager, "Disk & Image Tools", def_rect);
 
     if (mu_begin_window(ctx, "Disk & Image Tools", def_rect)) {
@@ -4149,7 +4149,7 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
     const int rh_lbl = wb->large_font ? 25 : 22;
     const int rh_inp = wb->large_font ? 28 : 25;
     const int rh_btn = wb->large_font ? 31 : 27;
-    const mu_Rect def_rect = mu_rect(92, 64, 660, 520);
+    const mu_Rect def_rect = mu_rect(76, 48, wb->large_font ? 860 : 780, wb->large_font ? 760 : 700);
     ui_prepare_window_open(wb, &wb->reopen_net_serial, "Network & Serial", def_rect);
 
     if (mu_begin_window(ctx, "Network & Serial", def_rect)) {

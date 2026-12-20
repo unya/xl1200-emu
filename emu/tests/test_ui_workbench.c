@@ -864,7 +864,7 @@ int main(void) {
 
     /* 5. Close Machine Setup (click close X at top-right of title bar: x=52+760-14=798, y=42+14=56)
      *    and mark machine configured. */
-    const float setup_close_x = 798.0f;
+    const float setup_close_x = 878.0f;
     const float setup_close_y = 56.0f;
     ui_click_at(&board->console, mem, setup_close_x, setup_close_y);
     ui_workbench_get_state_for_test(wb, &st);
@@ -996,7 +996,7 @@ int main(void) {
     sdl_console_present(&board->console, mem);
     ui_workbench_get_state_for_test(wb, &st);
     assert(st.media_manager_open);
-    ui_click_at(&board->console, mem, 798.0f, 68.0f); /* Close Disk & Image Tools via X */
+    ui_click_at(&board->console, mem, 870.0f, 62.0f); /* Close Disk & Image Tools via X */
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.media_manager_open);
     ui_click_at(&board->console, mem, 115.0f, 14.0f); /* Reopen via Media dropdown */
@@ -1004,7 +1004,7 @@ int main(void) {
     sdl_console_present(&board->console, mem);
     ui_workbench_get_state_for_test(wb, &st);
     assert(st.media_manager_open);
-    ui_click_at(&board->console, mem, 798.0f, 68.0f); /* Close again before capture guard test */
+    ui_click_at(&board->console, mem, 870.0f, 62.0f); /* Close again before capture guard test */
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.media_manager_open);
     printf("PASS: test_machine_setup_scsi_disks_and_tools_reopen\n");
