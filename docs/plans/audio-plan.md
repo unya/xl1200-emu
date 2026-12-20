@@ -1,9 +1,9 @@
 # XL1200 Console Audio & Beeper Implementation Plan (`sdl_audio.c`)
 
-> **Status: `[DONE]` — Implemented and Verified (Tier 1)** — Core ABI v5 (`IVORY_CORE_ABI_VERSION == 5U`, zero ABI bump). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the console hardware implementation.
+> **Status: `[DONE]` — Implemented and Verified (Tier 1)** — Core ABI v5 (`IVORY_CORE_ABI_VERSION == 5U`, zero ABI bump). See [`docs/ROADMAP.md`](../ROADMAP.md) for overall sequencing and [`docs/emulator/peripherals-and-backends.md`](../emulator/peripherals-and-backends.md) for the console hardware implementation.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
-**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{audio.lisp,console.lisp,io-register-definitions.lisp}`, `genera-original/sys.sct/sys/console.lisp:145-151`, [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](hardware-reference/05-xl1200-workstation-peripherals.md), [`emu/src/console_hw.c`](../emu/src/console_hw.c), [`emu/src/sdl_audio.c`](../emu/src/sdl_audio.c)
+**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{audio.lisp,console.lisp,io-register-definitions.lisp}`, `genera-original/sys.sct/sys/console.lisp:145-151`, [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](../hardware-reference/05-xl1200-workstation-peripherals.md), [`emu/src/console_hw.c`](../../emu/src/console_hw.c), [`emu/src/sdl_audio.c`](../../emu/src/sdl_audio.c)
 
 ---
 
@@ -14,7 +14,7 @@ The Symbolics XL1200 workstation does **not** have a PCM sound card; its console
 1. **Merlin-II `VIDEO_CTRL` Register (`PMA 0x4402C000`, `genera-original/sys.sct/i-sys/audio.lisp:43-53`, `console.lisp:120-121`)**:
    - Bit `<3>` (`%merlin-audio-enable` / `VIDEO_CTRL_AUDIO_ENABLE = 0x08`): `sys:%beep` writes `1`, sleeps `duration` microseconds (`cl:sleep`), then writes `0` inside `unwind-protect`.
    - Bit `<4>` (`%merlin-audio-frequency` / `VIDEO_CTRL_AUDIO_FREQ = 0x10`): Selects the hardware oscillator frequency (standard ~880–1000 Hz vs alternate pitch).
-   - [`emu/src/console_hw.c`](../emu/src/console_hw.c) latches `con->speaker_bit = ((next_ctrl & VIDEO_CTRL_AUDIO_ENABLE) != 0U)` and `VIDEO_CTRL<4>` (`AUDIO_FREQ`), emitting timestamped transitions to the host `sdl_audio.c` synthesizer via `Xl1200AudioCallback`.
+   - [`emu/src/console_hw.c`](../../emu/src/console_hw.c) latches `con->speaker_bit = ((next_ctrl & VIDEO_CTRL_AUDIO_ENABLE) != 0U)` and `VIDEO_CTRL<4>` (`AUDIO_FREQ`), emitting timestamped transitions to the host `sdl_audio.c` synthesizer via `Xl1200AudioCallback`.
 2. **SLB Console Commands (`genera-original/sys.sct/i-sys/console.lisp:357-377`, `sys/console.lisp:145-151`)**:
    - `(setf console-real-volume)` transmits `%console-set-volume` (`0x92`) with an inverted 6-bit attenuation value (`0..63`, mapped via `cvt-to-funny-volume`: `(- 63 (round (* 62 volume)))`, where `0`/`1` = loudest and `63` = mute — verified on live FEP 3.30 boot sending `0x92 0x00`) over DUSCC Channel A TX to the Symbolics Console / SLB.
    - `(console-beep shared-imach-console)` invokes `local-console-beep` → `sys:%beep` → `VIDEO_CTRL<3>` (there is no separate SLB beep command).

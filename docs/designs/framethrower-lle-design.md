@@ -383,7 +383,7 @@ Unlike the `XL-8136`/`XL-8137` shared-instruction-stream coprocessor model, the 
 *   [Volume 7 — VMEbus Color Graphics: Univision UDC-3400 & Symbolics FrameThrower](../hardware-reference/07-vme-color-graphics.md)
 *   [Symbolics FrameThrower Execution Pipelines, Command Queues & Microcode](../framethrower-architecture-and-pipelines.md)
 *   [Weitek XL-8136 / XL-8137 / Photon ASQ Disassembler (`tools/ivasm/`)](../../tools/ivasm/src/arch/framethrower/xl8000.lisp)
-*   [Color Graphics Plan](../color-graphics-plan.md)
+*   [Color Graphics Plan](../plans/color-graphics-plan.md)
 
 ### Future Improvements
 
@@ -538,7 +538,7 @@ Unlike the `XL-8136`/`XL-8137` shared-instruction-stream coprocessor model, the 
 #### Documentation & Repository Rules
 
 ##### 30. Project Documentation & Agent Rules (Modify)
-*   **Files**: `docs/framethrower-architecture-and-pipelines.md`, `docs/color-graphics-plan.md`, `docs/emulator/peripherals-and-backends.md`, `docs/emulator/gui-scripting-and-debug.md`, `docs/ROADMAP.md`, `.agents/rules/xl1200-merlin-hw.md`, `.agents/skills/xl1200-live-debug/SKILL.md`.
+*   **Files**: `docs/framethrower-architecture-and-pipelines.md`, `docs/plans/color-graphics-plan.md`, `docs/emulator/peripherals-and-backends.md`, `docs/emulator/gui-scripting-and-debug.md`, `docs/ROADMAP.md`, `.agents/rules/xl1200-merlin-hw.md`, `.agents/skills/xl1200-live-debug/SKILL.md`.
 *   **Type / Scope**: Technical Documentation & Operational Runbooks
 *   **Proposed Changes**: Update FrameThrower milestones, ABI v6 contract, mode truth table, `--framethrower-mode` / `--framethrower-strict` / `--framethrower-fpu` options, `debug_ctl ft` commands, and snapshot v3 compatibility notes, keeping all immutable human-authored blocks untouched.
 

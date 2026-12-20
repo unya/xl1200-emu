@@ -1,9 +1,9 @@
 # Networking Plan: Chaosnet Bridge (`cbridge`), `libslirp` Mux, Real Interface Tapping (TAP / PCAP / `veth`) & Windows L2
 
-> **Status: `[PARTIAL]` (Tier 1, Priority #1)** — **Completed baseline**: Intel 82586 LAN coprocessor (`emu/src/eth_82586.c`), `libslirp` NAT (`emu/src/eth_slirp.c`), Linux TAP/`AF_PACKET` (`emu/src/eth_tap_linux.c`), and dual-node Linux bridge verification across IPv4/TCP, Chaosnet (`0x0804`), and DECnet Phase IV (`0x6003`). **Remaining planned work**: `cbridge`/`CHUDP` (`0x0804`) + `libslirp` EtherType mux, dynamic `libpcap`/Windows Npcap (`wpcap.dll`), TAP-Windows6, and macOS notes. See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/peripherals-and-backends.md`](emulator/peripherals-and-backends.md) for the live Ethernet implementation.
+> **Status: `[PARTIAL]` (Tier 1, Priority #1)** — **Completed baseline**: Intel 82586 LAN coprocessor (`emu/src/eth_82586.c`), `libslirp` NAT (`emu/src/eth_slirp.c`), Linux TAP/`AF_PACKET` (`emu/src/eth_tap_linux.c`), and dual-node Linux bridge verification across IPv4/TCP, Chaosnet (`0x0804`), and DECnet Phase IV (`0x6003`). **Remaining planned work**: `cbridge`/`CHUDP` (`0x0804`) + `libslirp` EtherType mux, dynamic `libpcap`/Windows Npcap (`wpcap.dll`), TAP-Windows6, and macOS notes. See [`docs/ROADMAP.md`](../ROADMAP.md) for overall sequencing and [`docs/emulator/peripherals-and-backends.md`](../emulator/peripherals-and-backends.md) for the live Ethernet implementation.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`) — Host Shell Only (zero changes to `eth_82586.c` or `libivory_core` ABI)  
-**Reference Sources:** [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](hardware-reference/05-xl1200-workstation-peripherals.md), `genera-original/sys.sct/network/`, [`emu/src/eth_82586.c`](../emu/src/eth_82586.c), [`emu/src/eth_slirp.c`](../emu/src/eth_slirp.c), [`emu/src/eth_tap_linux.c`](../emu/src/eth_tap_linux.c)
+**Reference Sources:** [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](../hardware-reference/05-xl1200-workstation-peripherals.md), `genera-original/sys.sct/network/`, [`emu/src/eth_82586.c`](../../emu/src/eth_82586.c), [`emu/src/eth_slirp.c`](../../emu/src/eth_slirp.c), [`emu/src/eth_tap_linux.c`](../../emu/src/eth_tap_linux.c)
 
 ---
 

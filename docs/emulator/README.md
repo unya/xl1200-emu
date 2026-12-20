@@ -75,7 +75,7 @@ flowchart TD
 - **[Hardware Reference](../hardware-reference/README.md)** — Hardware specification (`01` through `07` + `ivory_hw.h`) and **[FrameThrower Architecture & Pipelines](../framethrower-architecture-and-pipelines.md)**.
 - **[Genera Chaosnet Wire Protocols & Site Bootstrap](../chaosnet-protocols-and-site-bootstrap.md)** — Wire-level Chaosnet packet/routing/NFILE protocol reference and Genera site bringup.
 - **[Keyboard Reference](../KEYBOARD_REFERENCE.md)** — Symbolics SLB scancodes and host keymap profiles.
-- **[GUI, Scripting & Windows Plan](../gui-scripting-windows-plan.md)** — Completed implementation specification (Phase 1–4).
+- **[GUI, Scripting & Windows Plan](../plans/gui-scripting-windows-plan.md)** — Completed implementation specification (Phase 1–4).
 
 ---
 

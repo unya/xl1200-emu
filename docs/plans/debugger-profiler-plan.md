@@ -1,19 +1,19 @@
 # Symbolic Ivory Disassembler, Live Debugger & Profiler Plan
 
-> **Status: `[DONE]` — Implemented** — All 5 phases implemented in the host shell (`SHELL_SRCS`) with zero `libivory_core` ABI changes and verified on Linux and Windows/Wine (`22/22` unit suites + `6/6` E2E as of v0.9; `16/16` at initial landing). See [`docs/ROADMAP.md`](ROADMAP.md) and [`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
+> **Status: `[DONE]` — Implemented** — All 5 phases implemented in the host shell (`SHELL_SRCS`) with zero `libivory_core` ABI changes and verified on Linux and Windows/Wine (`22/22` unit suites + `6/6` E2E as of v0.9; `16/16` at initial landing). See [`docs/ROADMAP.md`](../ROADMAP.md) and [`docs/TROUBLESHOOTING.md`](../TROUBLESHOOTING.md).
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`) — Host Shell Only (zero `libivory_core` ABI changes)  
-**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-compiler/disassemble.lisp`, `genera-original/sys.sct/i-sys/{sysdef.lisp,opdef.lisp}`, [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](instruction-set-lexicon.md)
+**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-compiler/disassemble.lisp`, `genera-original/sys.sct/i-sys/{sysdef.lisp,opdef.lisp}`, [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](../hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](../hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](../instruction-set-lexicon.md)
 
 ---
 
 ## 1. Executive Summary & Goals
 
 As `ivory-xl1200` opens up to external beta testers on Linux and Windows, raw hexadecimal dumps (`PC=0xF8004120`, opaque 40-bit stack words, and unnamed trap vectors) slow down root-cause analysis. Today:
-- [`emu/src/bug_report.c`](../emu/src/bug_report.c) captures raw words around `PC`, raw stack words, and 16 raw frame links, without decoded Ivory mnemonics or Lisp function names.
-- [`emu/src/ui_workbench.c`](../emu/src/ui_workbench.c) (`Debug & Snapshots`) shows `PC`/`SP`/`FP`/`LP`/`LED`/`instr_count` and numeric breakpoints/watchpoints, but has no disassembly, full register/FPA inspector, or symbolic stack viewer.
-- [`emu/src/debug_ctl.c`](../emu/src/debug_ctl.c) has `regs`, `bt`, `mem`, `pma`, `hw`, and a ~50-line raw-PC `sample [N]` command, but no symbolic disassembler or symbol-aware backtrace.
-- [`.agents/skills/xl1200-live-debug/SKILL.md`](../.agents/skills/xl1200-live-debug/SKILL.md) is tailored to local POSIX `/tmp/ivory-xl1200-*.sock` workflows rather than external beta testers, Windows Named Pipes/TCP, or other AI coding agents.
+- [`emu/src/bug_report.c`](../../emu/src/bug_report.c) captures raw words around `PC`, raw stack words, and 16 raw frame links, without decoded Ivory mnemonics or Lisp function names.
+- [`emu/src/ui_workbench.c`](../../emu/src/ui_workbench.c) (`Debug & Snapshots`) shows `PC`/`SP`/`FP`/`LP`/`LED`/`instr_count` and numeric breakpoints/watchpoints, but has no disassembly, full register/FPA inspector, or symbolic stack viewer.
+- [`emu/src/debug_ctl.c`](../../emu/src/debug_ctl.c) has `regs`, `bt`, `mem`, `pma`, `hw`, and a ~50-line raw-PC `sample [N]` command, but no symbolic disassembler or symbol-aware backtrace.
+- [`.agents/skills/xl1200-live-debug/SKILL.md`](../../.agents/skills/xl1200-live-debug/SKILL.md) is tailored to local POSIX `/tmp/ivory-xl1200-*.sock` workflows rather than external beta testers, Windows Named Pipes/TCP, or other AI coding agents.
 
 This plan delivers five tightly scoped capabilities with **zero changes to `libivory_core` ABI** and **0% steady-state execution overhead**:
 1. **40-Bit Ivory Instruction Disassembler (`emu/src/ivory_disasm.c`)**.
@@ -47,7 +47,7 @@ flowchart TD
 - **100% Host-Shell (`SHELL_SRCS`)**: `ivory_disasm.c` and `ivory_sym_walk.c` compile solely into `ivory-xl1200` (and unit tests), adding **0 bytes** to `libivory_core.so`/`.dll` and requiring **no `IVORY_CORE_ABI_VERSION` bump**.
 - **Strictly Side-Effect-Free Inspection**: Every guest read goes exclusively through `api->ivory_mem_peek_vma()` / `api->ivory_mem_peek_pma()` — never triggering PHT fault traps, GC transport barriers, `modified` bit updates, or watchpoints.
 - **Cycle-Safe & Bounded Memory Walks**: All pointer chases (`DTP-ONE-Q-FORWARD`, `DTP-EXTERNAL-VALUE-CELL-POINTER`, package/symbol chains, frame links) enforce strict hop caps (`MAX_IND_HOPS = 8`, `MAX_STR_LEN = 128`, `MAX_BT_FRAMES = 64`) so corrupted or mid-GC guest memory can never hang or crash the debugger or `Bug Dump`.
-- **Reference Provenance**: Opcode tables, addressing-mode syntax, and Genera object layouts derive exclusively from `emu/include/ivory_hw.h`, [`docs/hardware-reference/`](hardware-reference/README.md), and `genera-original/sys.sct/`.
+- **Reference Provenance**: Opcode tables, addressing-mode syntax, and Genera object layouts derive exclusively from `emu/include/ivory_hw.h`, [`docs/hardware-reference/`](../hardware-reference/README.md), and `genera-original/sys.sct/`.
 
 ---
 
@@ -78,7 +78,7 @@ size_t ivory_disasm_word(uint32_t vma, IvoryWord word,
 
 Decoding coverage:
 - **Packed Halfwords (`DTP 0o60..0o77`)**:
-  - Even (`<17:0>`) and Odd (`{tag<3:0>, data<31:18>}`) decoded across all 256 opcodes in [`emu/include/ivory_hw.h`](../emu/include/ivory_hw.h).
+  - Even (`<17:0>`) and Odd (`{tag<3:0>, data<31:18>}`) decoded across all 256 opcodes in [`emu/include/ivory_hw.h`](../../emu/include/ivory_hw.h).
   - Exact Format 1 (`FP+k`, `LP+k`, `SP-pop`, `SP-k`, `Immediate`), Format 2 (signed 10-bit branch offset resolved to `target_vma:E|O`), Format 3 (8-bit unsigned immediate / `LDB`/`DPB` byte-specifier `(byte ss pp)`), and Format 4 (`ENTRY-REST-ACCEPTED` / `ENTRY-REST-NOT-ACCEPTED` `min/max/rest` decoding).
   - Annotates `CDR-JUMP` (`cdr == 3`, skips Odd slot) and `CDR-NIL` (`cdr == 1`, function trailer / fence).
 - **Fullword Call Starters (`DTP 0o50..0o57`)**: `CALL-COMPILED-EVEN/ODD`, `CALL-INDIRECT`, `CALL-GENERIC` (+ prefetch variants), printing target VMA and (when symbol walker is enabled) resolved callee name.
@@ -86,8 +86,8 @@ Decoding coverage:
 
 #### Shared Lisp S-Expression Output Contract (`--lisp` Mode)
 
-To guarantee direct compatibility with the standalone Common Lisp assembler/disassembler specified in [`docs/assembler-disassembler-plan.md`](assembler-disassembler-plan.md) (`tools/ivasm/`):
-- `ivory_disasm.c` uses the **same canonical lowercase hyphenated mnemonic table** and Lisp operand syntax (`(fp k)`, `(lp k)`, `(sp-pop)`, `(sp k)`, `(imm v)`, `(byte ss pp)`, `(target :vma #x... :slot :even|:odd)`), derived from [`emu/include/ivory_hw.h`](../emu/include/ivory_hw.h).
+To guarantee direct compatibility with the standalone Common Lisp assembler/disassembler specified in [`docs/plans/assembler-disassembler-plan.md`](assembler-disassembler-plan.md) (`tools/ivasm/`):
+- `ivory_disasm.c` uses the **same canonical lowercase hyphenated mnemonic table** and Lisp operand syntax (`(fp k)`, `(lp k)`, `(sp-pop)`, `(sp k)`, `(imm v)`, `(byte ss pp)`, `(target :vma #x... :slot :even|:odd)`), derived from [`emu/include/ivory_hw.h`](../../emu/include/ivory_hw.h).
 - Alongside the compact single-line view for `ui_workbench.c` and `report.txt`, `ivory_disasm.c` exposes an assembler-ready S-expression formatter (`debug_ctl disasm --lisp [vma] [count]` and `(emu/disasm vma count :lisp)`) that wraps decoded words in a valid `(module :arch :ivory-rev4 ... (section :vma ...))` form with explicit `(:word :cdr ...)` / `(word ...)` escapes and `;` comment annotations, so debugger disassemblies feed directly into `ivasm asm` without manual reformatting.
 
 ---
@@ -153,7 +153,7 @@ Because beta testers and contributors will run on **both Unix (Linux/BSD) and Wi
      - Unix: `./scripts/xl1200-ctl.sh --list` / `AF_UNIX` `/tmp/ivory-xl1200-<pid>.sock` / `--debug-tcp 127.0.0.1:12345`.
      - Windows: Win32 Named Pipe `\\.\pipe\ivory-xl1200-<pid>` + dual-stack TCP (`--debug-tcp 127.0.0.1:12345`) with a small zero-dependency PowerShell / Python one-liner client (`scripts/xl1200-ctl.py` or `scripts/xl1200-ctl.ps1`).
    - **Triage playbook for common beta-tester issues**: Boot PROM missing/swapped (`115988`+`115989`), SCSI `:ro` vs `:rw` (`%Merlin-SCSI-data-protect`), Y2K RTC clock prompt on unpatched Genera 8.3, `Show FEP Directory` 9 GB bitmap scan delay, `Disk Restore` >2047 MiB paging trap, Windows firewall/Npcap/SDL3 video-driver diagnostics, and how to inspect an attached `ivory-bug-report-*.zip`.
-2. **Portable Cross-Agent Debugging Skill** (updating [`.agents/skills/xl1200-live-debug/SKILL.md`](../.agents/skills/xl1200-live-debug/SKILL.md) and documenting agent-agnostic usage in `docs/TROUBLESHOOTING.md`):
+2. **Portable Cross-Agent Debugging Skill** (updating [`.agents/skills/xl1200-live-debug/SKILL.md`](../../.agents/skills/xl1200-live-debug/SKILL.md) and documenting agent-agnostic usage in `docs/TROUBLESHOOTING.md`):
    - Standard YAML frontmatter (`name` + `description` — compatible with Antigravity, Claude Code, Codex CLI, and Cursor Agent Skills spec).
    - Zero Antigravity-only tool assumptions: uses standard shell/Python commands that work identically on Linux/macOS and Windows (`PowerShell` / `python3`), adding `disasm`, `bt-sym`, `inspect`, `sample-sym`, and `bug-report` triage workflows.
 
@@ -163,7 +163,7 @@ Because beta testers and contributors will run on **both Unix (Linux/BSD) and Wi
 
 | Phase | Automated Tests | End-to-End & Hygiene Gates |
 | :--- | :--- | :--- |
-| **Phase 1: Disassembler** | New `emu/tests/test_disasm.c`: tests all 4 packed formats, all 64 DTP tags, `CDR-JUMP`/`CDR-NIL`, fullword calls, `ENTRY` headers, branch offset sign extension, and invalid/spare opcode formatting. | Cross-check decoded output of genuine `fep330/rom.dump` entry block (`0xF8007162`) against [`docs/fep330-disassembly.md`](fep330-disassembly.md). |
+| **Phase 1: Disassembler** | New `emu/tests/test_disasm.c`: tests all 4 packed formats, all 64 DTP tags, `CDR-JUMP`/`CDR-NIL`, fullword calls, `ENTRY` headers, branch offset sign extension, and invalid/spare opcode formatting. | Cross-check decoded output of genuine `fep330/rom.dump` entry block (`0xF8007162`) against [`docs/fep330-disassembly.md`](../fep330-disassembly.md). |
 | **Phase 2: Symbol Walker & Bug Dump** | Expand `emu/tests/test_disasm.c` + `emu/tests/test_bug_report.c`: synthetic heap objects (`DTP-SYMBOL`, `DTP-STRING`, forwarding loops verifying cycle cap, compiled-function debug info) and verifying `report.txt` inside `.zip` contains disassembled mnemonics. | Live Genera 8.3 check: compare `bt-sym` output over `xl1200-ctl.sh` against Genera's own `:Backtrace` inside the Debugger. |
 | **Phase 3: UI Workbench Tabs** | Expand `emu/tests/test_ui_workbench.c`: switch across `Debug & Snapshots` tabs under `SDL_VIDEODRIVER=dummy` (Linux + Wine), verify zero crashes when `cpu == NULL` or powered off. | Visual screenshot check of Disassembly / Registers / Stack / Memory tabs in both 15 px and 18 px fonts. |
 | **Phase 4: Lean Sampler** | `emu/tests/test_debug_ctl.c`: run `sample-sym 20 100 <tmp.folded>` and verify valid `.folded` syntax. | Confirm `0` diffs in `libivory_core.so` (`readelf -WS`, `nm -D`, `sizeof`). |

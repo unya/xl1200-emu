@@ -1,15 +1,15 @@
 # Merlin-II VMEbus & VIC068 Bridge Plan (`vme_bus.c`)
 
-> **Status: `[DONE]` — Implemented and verified (Core ABI v5, `emu/src/vme_bus.c`, `emu/tests/test_vme_bus.c`)** — Shared hardware-bus foundation for [`docs/genera-pv.md`](genera-pv.md) (starting with the standalone `IVPV` Idle Yield Device) and [`docs/color-graphics-plan.md`](color-graphics-plan.md) (Univision UDC-3400 & Symbolics FrameThrower). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing.
+> **Status: `[DONE]` — Implemented and verified (Core ABI v5, `emu/src/vme_bus.c`, `emu/tests/test_vme_bus.c`)** — Shared hardware-bus foundation for [`docs/genera-pv.md`](../genera-pv.md) (starting with the standalone `IVPV` Idle Yield Device) and [`docs/plans/color-graphics-plan.md`](color-graphics-plan.md) (Univision UDC-3400 & Symbolics FrameThrower). See [`docs/ROADMAP.md`](../ROADMAP.md) for overall sequencing.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
-**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{vme-defs.lisp,vme-bus.lisp,interrupts.lisp,io-register-definitions.lisp}`, [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](hardware-reference/04-merlin-ii-core-and-vmebus.md)
+**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{vme-defs.lisp,vme-bus.lisp,interrupts.lisp,io-register-definitions.lisp}`, [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](../hardware-reference/04-merlin-ii-core-and-vmebus.md)
 
 ---
 
 ## 1. Executive Summary & Goals
 
-Prior to this implementation, [`emu/src/merlin.c`](../emu/src/merlin.c) backed VIC068 and VMEbus control registers (`0x88000000..0x880002FF`) with a passive `uint32_t vic068[0x100]` array and routed no VMEbus transactions. Every expansion card on the XL1200 — whether authentic hardware (Univision UDC-3400, Symbolics FrameThrower) or paravirtual (`IVPV` idle/mouse/RPC, optional separate `IVFB` linear color card) — relies on the **exact same** Merlin-II VMEbus master/interrupt plumbing.
+Prior to this implementation, [`emu/src/merlin.c`](../../emu/src/merlin.c) backed VIC068 and VMEbus control registers (`0x88000000..0x880002FF`) with a passive `uint32_t vic068[0x100]` array and routed no VMEbus transactions. Every expansion card on the XL1200 — whether authentic hardware (Univision UDC-3400, Symbolics FrameThrower) or paravirtual (`IVPV` idle/mouse/RPC, optional separate `IVFB` linear color card) — relies on the **exact same** Merlin-II VMEbus master/interrupt plumbing.
 
 Extracting the VMEbus bridge into its own module (`emu/src/vme_bus.c`) and plan delivers:
 1. **One canonical `VmeDeviceOps` device registry** supporting up to `VME_MAX_DEVICES = 8` plugged cards simultaneously with non-overlapping A32/A24 byte-address apertures.
@@ -44,12 +44,12 @@ flowchart LR
 
 ## 2. Core ABI v5 & Hot-Reload Invariants
 
-All changes must preserve [`emu/AGENTS.md`](../emu/AGENTS.md) and [`.agents/rules/ivory-cpu-isa.md`](../.agents/rules/ivory-cpu-isa.md):
+All changes must preserve [`emu/AGENTS.md`](../../emu/AGENTS.md) and [`.agents/rules/ivory-cpu-isa.md`](../../.agents/rules/ivory-cpu-isa.md):
 - **Frozen struct sizes**:
   - `sizeof(IvoryCpu) == 4096U`
   - `sizeof(IvoryMem) == 32768U`
   - `sizeof(MerlinBoard) == 278528U`
-- **`MerlinBoard` slot carving** ([`emu/include/ivory_emu.h`](../emu/include/ivory_emu.h)):
+- **`MerlinBoard` slot carving** ([`emu/include/ivory_emu.h`](../../emu/include/ivory_emu.h)):
   - Carved **2 `uint64_t` slots** from `MerlinBoard::_reserved` (with `io0_polled_latch` using 1 slot and `Xl1200AudioCallback` using 4 slots, leaving **`_reserved[1047]`** = `8,376 B` in v0.9):
     1. `struct VmeBus *vme;` (opaque heap-allocated bus container owned by `merlin_init`/`merlin_destroy`; `NULL` when no VME cards are attached or in minimal unit tests).
     2. `uint32_t pv_idle_yield_us; uint32_t _vme_pad;` (inline hot-path flag checked at `L_outer_reload` in `cpu.c` with zero extra pointer dereference when `IVPV` idle yield is active).
@@ -69,8 +69,8 @@ All changes must preserve [`emu/AGENTS.md`](../emu/AGENTS.md) and [`.agents/rule
 typedef enum VmeCardKind {
     VME_CARD_NONE         = 0,
     VME_CARD_IVPV         = 1, /* Paravirtual idle / mouse / RPC (docs/genera-pv.md) */
-    VME_CARD_UNIVISION    = 2, /* Univision UDC-3400 (docs/color-graphics-plan.md) */
-    VME_CARD_FRAMETHROWER = 3, /* Symbolics FrameThrower (docs/color-graphics-plan.md) */
+    VME_CARD_UNIVISION    = 2, /* Univision UDC-3400 (docs/plans/color-graphics-plan.md) */
+    VME_CARD_FRAMETHROWER = 3, /* Symbolics FrameThrower (docs/plans/color-graphics-plan.md) */
     VME_CARD_IVFB         = 4  /* Optional separate linear color card (low priority) */
 } VmeCardKind;
 
@@ -103,7 +103,7 @@ typedef struct VmeDeviceOps {
 - Each registered slot stores `(VmeCardKind kind, uint32_t base_addr, uint32_t size_bytes, uint8_t addr_space_mask, void *ctx, const VmeDeviceOps *ops)`.
 - `vme_bus_register()` rejects overlapping byte ranges with `IVORY_ERR_INVALID_ARG`.
 - Unmapped reads/writes return `false` → `vme_bus` latches `VME_BERR` (`0x20`) in VIC068 `BESR`!
-- **Planned Core ABI v6 Extensions ([`docs/designs/framethrower-lle-design.md`](designs/framethrower-lle-design.md))**:
+- **Planned Core ABI v6 Extensions ([`docs/designs/framethrower-lle-design.md`](../designs/framethrower-lle-design.md))**:
   - Optional `bool (*peek)(const void *ctx, uint32_t vme_addr, uint8_t size, uint8_t amod, uint32_t *out)` for side-effect-free `vme_bus_direct_peek()`, `debug_ctl`, and `bug_report.c` inspection — specifically motivated by Photon hardware where reading RAMDAC ports (when `MAIN-CONTROL.RAMDAC-READ-ENA=1`) auto-increments the internal RAMDAC address and reading `DEBUG-MEMORY` (`+0x008403A0`) advances its 9-read trace pointer.
   - Optional `void (*on_rebind)(void *ctx, uintptr_t core_cookie)` invoked by `vme_bus_rebind_ops()` after a `libivory_core` hot-reload so cards refresh `core_cookie` and rebuild derived non-serialized caches.
 
@@ -134,7 +134,7 @@ typedef struct VmeDeviceOps {
 - Bits `<29:28>`: Shuffle mode (`00` none, `01` 32-bit byte-swap, `10` nibble-swap, `11` bit-reverse per `vme-defs.lisp:423-426`).
 - Bits `<27:0>`: 28-bit longword offset within active 1 GiB window:
   `vme_byte_addr = ((direct_am.addr & 0x3U) << 30) | ((pma & 0x0FFFFFFFU) << 2)`.
-- Route `PMA >= 0xC0000000` in [`emu/src/mem.c`](../emu/src/mem.c) directly to `vme_bus_direct_read/write()` so future framebuffer bulk copies bypass generic MMIO switch overhead.
+- Route `PMA >= 0xC0000000` in [`emu/src/mem.c`](../../emu/src/mem.c) directly to `vme_bus_direct_read/write()` so future framebuffer bulk copies bypass generic MMIO switch overhead.
 
 ### 3.4 VME Interrupt Aggregation & IACK
 - `vme_bus_refresh_irqs(MerlinBoard *board)` ORs `ops->pending_irq_mask(ctx)` across all registered devices, checks each IRQ level `1..7` against VIC068 ICR enable bit `<7>` at `0x88000201..0x88000207` (**active-low**: enabled when `(icr & 0x80) == 0`, per `vme-defs.lisp:511-515`), and updates Merlin-II `MERLIN_IRQ_MII_VME_HIGH` (`bit 3`) and `MERLIN_IRQ_MII_VME_LOW` (`bit 2`) inside `merlin_refresh_irq_cache()`.
@@ -147,10 +147,10 @@ typedef struct VmeDeviceOps {
 
 | VME A32 Base | Size | Card | Default IRQ / Vector | Reference Plan |
 | :--- | :--- | :--- | :--- | :--- |
-| `0xFE00_0000` | `1 KiB` (`0x0000_0400`) | `IVPV` (Idle / Mouse / RPC / Clipboard / Time; direct PMA `0xCF80_0000`, Window 3) | ROAK IRQ 4 / `0x60` | [`docs/genera-pv.md`](genera-pv.md) |
-| `0xF800_0000` | `32 MiB + 64 KiB` (`0x0201_0000`) | `IVFB` (Decoupled Linear Color Card, Heads 1–4; direct PMA `0xCE00_0000..0xCE80_3FFF`, Window 3) | — | [`docs/genera-pv.md`](genera-pv.md) |
-| `0x9000_0000` | `16 MiB` (`0x0100_0000`) | Univision UDC-3400 | IRQ 4 / configurable (default `0x90`) | [`docs/color-graphics-plan.md`](color-graphics-plan.md) |
-| `0x2000_0000` (dual-head) or `0x0000_0000` (`--color-primary` CCU) | Up to `512 MiB` (`0x2000_0000`; dynamic `16..128 MW` = `64..512 MiB` via `MAIN-CONTROL.SYSTEM-SIZE`, slave-only A32/D32+BLT, AM `0x09..0x0F`) | Symbolics FrameThrower (Photon + AVP) | Programmable **RORA** IRQ `1..7` / 8-bit `{LEVEL<2:0>, ID<4:0>}` (e.g., IRQ 4 / `0x91`) | [`docs/color-graphics-plan.md`](color-graphics-plan.md), [`docs/designs/framethrower-lle-design.md`](designs/framethrower-lle-design.md) |
+| `0xFE00_0000` | `1 KiB` (`0x0000_0400`) | `IVPV` (Idle / Mouse / RPC / Clipboard / Time; direct PMA `0xCF80_0000`, Window 3) | ROAK IRQ 4 / `0x60` | [`docs/genera-pv.md`](../genera-pv.md) |
+| `0xF800_0000` | `32 MiB + 64 KiB` (`0x0201_0000`) | `IVFB` (Decoupled Linear Color Card, Heads 1–4; direct PMA `0xCE00_0000..0xCE80_3FFF`, Window 3) | — | [`docs/genera-pv.md`](../genera-pv.md) |
+| `0x9000_0000` | `16 MiB` (`0x0100_0000`) | Univision UDC-3400 | IRQ 4 / configurable (default `0x90`) | [`docs/plans/color-graphics-plan.md`](color-graphics-plan.md) |
+| `0x2000_0000` (dual-head) or `0x0000_0000` (`--color-primary` CCU) | Up to `512 MiB` (`0x2000_0000`; dynamic `16..128 MW` = `64..512 MiB` via `MAIN-CONTROL.SYSTEM-SIZE`, slave-only A32/D32+BLT, AM `0x09..0x0F`) | Symbolics FrameThrower (Photon + AVP) | Programmable **RORA** IRQ `1..7` / 8-bit `{LEVEL<2:0>, ID<4:0>}` (e.g., IRQ 4 / `0x91`) | [`docs/plans/color-graphics-plan.md`](color-graphics-plan.md), [`docs/designs/framethrower-lle-design.md`](../designs/framethrower-lle-design.md) |
 
 ---
 

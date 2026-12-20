@@ -1,19 +1,19 @@
 # Portable Host I/O, MinGW-w64 & Wine CI, `s7` Scripting & `microui` Workbench Plan
 
 > [!NOTE] Status: `[DONE]` — Implemented
-> All four phases of this specification have been implemented in `emu/` and verified across native Linux, MinGW-w64 cross-builds (`nixos-26.11` / `pkgsCross.mingw-msvcrt-x86_64`), Wine 11 CI (`22/22` unit suites as of v0.9), and Nix packages. Since initial landing, VMEbus/color/PV expansion bumped the live ABI to `IVORY_CORE_ABI_VERSION = 5U` (leaving `MerlinBoard::_reserved[1047]`, `IvoryMem::_reserved[936]`, `IvoryCpu::_reserved[248]`). For live user and contributor documentation, see [docs/emulator/README.md](emulator/README.md) and [docs/emulator/gui-scripting-and-debug.md](emulator/gui-scripting-and-debug.md).
+> All four phases of this specification have been implemented in `emu/` and verified across native Linux, MinGW-w64 cross-builds (`nixos-26.11` / `pkgsCross.mingw-msvcrt-x86_64`), Wine 11 CI (`22/22` unit suites as of v0.9), and Nix packages. Since initial landing, VMEbus/color/PV expansion bumped the live ABI to `IVORY_CORE_ABI_VERSION = 5U` (leaving `MerlinBoard::_reserved[1047]`, `IvoryMem::_reserved[936]`, `IvoryCpu::_reserved[248]`). For live user and contributor documentation, see [docs/emulator/README.md](../emulator/README.md) and [docs/emulator/gui-scripting-and-debug.md](../emulator/gui-scripting-and-debug.md).
 
 > **Historical Specification**: Approved technical specification that guided phased implementation (`Phase 1` -> `Phase 2` -> `Phase 3` -> `Phase 4`).  
-> **Companion Specification**: Coordinates directly with [cpu-acceleration-plan.md](cpu-acceleration-plan.md), [genera-8.3-cdrom-install.md](genera-8.3-cdrom-install.md), [emu/AGENTS.md](../emu/AGENTS.md), and [AGENTS.md](../AGENTS.md).
+> **Companion Specification**: Coordinates directly with [cpu-acceleration-plan.md](cpu-acceleration-plan.md), [genera-8.3-cdrom-install.md](../genera-8.3-cdrom-install.md), [emu/AGENTS.md](../../emu/AGENTS.md), and [AGENTS.md](../../AGENTS.md).
 
 ---
 
 ## 1. Executive Summary & Settled Architectural Decisions
 
-This specification extends the from-scratch C11 Symbolics XL1200 hardware emulator ([`emu/`](../emu)) with four cohesive, minimal-dependency capabilities while preserving a 100% OS-agnostic ISO C11 core (`libivory_core.so` / `libivory_core.dll`):
+This specification extends the from-scratch C11 Symbolics XL1200 hardware emulator ([`emu/`](../../emu)) with four cohesive, minimal-dependency capabilities while preserving a 100% OS-agnostic ISO C11 core (`libivory_core.so` / `libivory_core.dll`):
 
 1. **Portable Host I/O, MinGW-w64 Windows Build & Headless Wine CI (`Phase 1`)**:
-   - Purifies `libivory_core` by extracting Linux-only TAP/`AF_PACKET` networking out of [`eth_82586.c`](../emu/src/eth_82586.c) into a host-shell unit (`eth_tap_linux.c`) and replacing POSIX-only file/thread/loader calls with ~145 LOC of header-only shims (`emu_os.h`, `emu_io.h`).
+   - Purifies `libivory_core` by extracting Linux-only TAP/`AF_PACKET` networking out of [`eth_82586.c`](../../emu/src/eth_82586.c) into a host-shell unit (`eth_tap_linux.c`) and replacing POSIX-only file/thread/loader calls with ~145 LOC of header-only shims (`emu_os.h`, `emu_io.h`).
    - Collapses the emulator shell from **3 threads + 2 POSIX wake pipes** down to a **strict 2-thread architecture** (`Main Thread` = SDL3 + `microui` + `s7` + non-blocking `debug_ctl` & `serial_host`; `emu_thread` = pure CPU slice runner).
    - Provides multi-transport `debug_ctl` IPC: **Win32 Named Pipes (`\\.\pipe\ivory-xl1200-<pid>`, default on Windows)**, **`AF_UNIX` (`/tmp/ivory-xl1200-<pid>.sock`, default on Linux)**, and **dual-stack IPv4/IPv6 TCP (`--debug-tcp <[addr]:port>`)** on both OSes.
    - Adds first-class NixOS cross-compilation (`nix build .#windows`, `devShells.mingw`, `make -C emu dist-win` producing `ivory-xl1200.exe` + hot-reloadable `libivory_core.dll` + self-contained DLL bundle) and persistent-`wineserver` headless `wine64` test execution (`make -C emu test-win test-e2e-win`).
@@ -21,13 +21,13 @@ This specification extends the from-scratch C11 Symbolics XL1200 hardware emulat
    - Vendors Stanford CCRMA **`s7` Scheme** (`emu/vendor/s7/{s7.c,s7.h}`, 0-BSD) into `SHELL_SRCS`.
    - Unifies machine configuration and automation in `.scm` files: declarative `(define-machine ...)` configures full hardware identity (Main Board serial & mfg date, I/O Board #0 serial/part/rev/mfg-date/monitor/MAC, persistent MK48T02 `.nvram` file & RTC offset, ROM/kernel/snapshot, RAM size, SCSI `0..6`, Ethernet `slirp`/`tap`/`veth` + `hostfwd`s, Serial Ch.A/B backends, display/keymap, checkpoints), while GUI **Save Config** splices only the top-level `(define-machine ...)` byte span so user comments, macros, and custom actions in the same file remain untouched.
    - Provides convenience macros (`define-action`, `with-paused-cpu`), lifecycle/debug hooks (`on-boot`, `on-halt`, `on-break`, `on-watch`), fast typed C accessors + `(emu/cmd "...")` over an in-process `DebugCtlSink`, and a **pure-Scheme `call/cc` cooperative task scheduler** paired with `rt->script_step_ceiling` for cycle-exact multi-million-step automation without blocking the 60 FPS GUI.
-   - Ports the hardware E2E test suite ([`test_e2e_puppet.sh`](../emu/tests/test_e2e_puppet.sh)) to a cross-platform `s7` script (`emu/tests/e2e_suite.scm`) executed identically on Linux and `wine64`.
+   - Ports the hardware E2E test suite ([`test_e2e_puppet.sh`](../../emu/tests/test_e2e_puppet.sh)) to a cross-platform `s7` script (`emu/tests/e2e_suite.scm`) executed identically on Linux and `wine64`.
 3. **Integrated Disk Management (`fep_convert`) & Portable Serial Host Backends (`Phase 3`)**:
-   - Links [`fep_convert.c`](../emu/src/fep_convert.c) (`-DFEP_CONVERT_NO_MAIN`) into the emulator shell (`ivory_fep_tools.h`) for in-process blank disk creation, native XL1200 1280B/sector Initial FEPFS formatting (`LABL` + `FEPD` + bootstrap `FEPF`s), blank SIMH `.tap` creation, FEPFS/tape inspection, MacIvory big-endian conversion, and COW `.ovl` overlay commit-to-base / reset.
+   - Links [`fep_convert.c`](../../emu/src/fep_convert.c) (`-DFEP_CONVERT_NO_MAIN`) into the emulator shell (`ivory_fep_tools.h`) for in-process blank disk creation, native XL1200 1280B/sector Initial FEPFS formatting (`LABL` + `FEPD` + bootstrap `FEPF`s), blank SIMH `.tap` creation, FEPFS/tape inspection, MacIvory big-endian conversion, and COW `.ovl` overlay commit-to-base / reset.
    - Wires DUSCC/8237 Serial Channel A (console/diagnostic) and Channel B (bulkhead RS-232) via `Xl1200SerialCallbacks` (`serial_host.c`) to non-blocking dual-stack IPv4/IPv6 TCP, Named Pipe / `AF_UNIX`, and file capture backends.
 4. **Vendored `microui` Top Menu Bar & Floating Workbenches on SDL3 `SDL_Renderer` (`Phase 4`)**:
    - Vendors **`rxi/microui`** (`emu/vendor/microui/{microui.c,microui.h}`, MIT) rendered in `SDL_Renderer` window space: a dedicated **22px top menu bar** above the letterboxed VRAM canvas (auto-hidden in fullscreen) + crisp floating windows (**Machine Setup**, **Disk & Media Manager**, **Net & Serial**, **Checkpoints & Debugger**, **Actions**, and **Interactive `s7` REPL**).
-   - Deletes ~500+ LOC of custom pixel-hitbox popovers (`MENU_CDROM`, `MENU_TAPE`, `MENU_KEYMAP`, `MENU_RESET`) from [`sdl_console.c`](../emu/src/sdl_console.c), retaining the bottom 28px strip strictly as a passive XL1200 hardware LED bezel (preserving bit-exact `1084×840` / `1152×924` `.y4m` recordings and `dump-panel` PPMs).
+   - Deletes ~500+ LOC of custom pixel-hitbox popovers (`MENU_CDROM`, `MENU_TAPE`, `MENU_KEYMAP`, `MENU_RESET`) from [`sdl_console.c`](../../emu/src/sdl_console.c), retaining the bottom 28px strip strictly as a passive XL1200 hardware LED bezel (preserving bit-exact `1084×840` / `1152×924` `.y4m` recordings and `dump-panel` PPMs).
    - Enables **zero-argument GUI startup** (double-clicking `ivory-xl1200.exe`): auto-loads `<exe_dir>/xl1200.scm` (or `./xl1200.scm`) if present; otherwise opens paused directly in the **Machine Setup** window instead of exiting with an error.
 
 ```mermaid
@@ -63,14 +63,14 @@ flowchart TB
 ## 2. Source-Provenance, Frozen-ABI & Companion-Plan Coordination Invariants
 
 > [!IMPORTANT]
-> **Mandatory Invariants ([emu/AGENTS.md](../emu/AGENTS.md) & [AGENTS.md §6](../AGENTS.md))**:
+> **Mandatory Invariants ([emu/AGENTS.md](../../emu/AGENTS.md) & [AGENTS.md §6](../../AGENTS.md))**:
 > 1. **Reference Sources Only**: Consult only `emu/`, `docs/`, `genera-original/`, and `I_Machine/`. Never read, inspect, grep, or cite `linux-vlm/`, `xl1200-emu/`, or `archive/`.
 > 2. **No Synthetic Guest Code**: All tests (`e2e_suite.scm`, `test_s7_config.c`, Wine CI) must execute genuine ROM/kernel binaries (`ivory-fep-roms/fep330/rom.dump`, `macivory/macivory_cdrom.iso`) or isolated single-instruction unit checks.
 > 3. **Frozen Struct Sizes Across Linux (`LP64`) and Windows x64 (`LLP64`)**:
 >    - `sizeof(IvoryCpu) == 4096U`
 >    - `sizeof(IvoryMem) == 32768U`
 >    - `sizeof(MerlinBoard) == 278528U`
->    All bitfields in [`ivory_hw.h`](../emu/include/ivory_hw.h) use uniform `uint32_t`/`uint64_t` storage units; retain explicit `_Static_assert` checks so MinGW `-mms-bitfields` never alters layout.
+>    All bitfields in [`ivory_hw.h`](../../emu/include/ivory_hw.h) use uniform `uint32_t`/`uint64_t` storage units; retain explicit `_Static_assert` checks so MinGW `-mms-bitfields` never alters layout.
 > 4. **Zero `.data`/`.bss` & Single-Symbol Export Hygiene**:
 >    - Linux ELF: `readelf -WS emu/build/obj/core/*.o` must report `0` bytes in writable `.data` and `.bss`, and `nm -D --defined-only emu/build/libivory_core.so` exports only `ivory_core_get_api`.
 >    - Windows PE/COFF: `x86_64-w64-mingw32-objdump -h emu/build-win/obj/core/*.o` must show zero writable `.data`/`.bss` payload, and `x86_64-w64-mingw32-objdump -p emu/build-win/libivory_core.dll` must list **only** `ivory_core_get_api` in the export table.
@@ -79,7 +79,7 @@ flowchart TB
 To ensure zero merge conflicts regardless of execution order between this plan and `cpu-acceleration-plan.md`:
 - **Reserved Padding Allocation**:
   - `cpu-acceleration-plan.md` carves `IvoryMem._reserved[938]` -> `_reserved[937]` for `IvoryDcache *dcache`.
-  - **This plan touches zero bytes of `IvoryMem._reserved` or `IvoryCpu._reserved`**, carving **1 `uint64_t` slot** from `MerlinBoard._reserved[1055]` -> `_reserved[1054]` in [`ivory_emu.h`](../emu/include/ivory_emu.h) to persist Main Board identity across cold power resets:
+  - **This plan touches zero bytes of `IvoryMem._reserved` or `IvoryCpu._reserved`**, carving **1 `uint64_t` slot** from `MerlinBoard._reserved[1055]` -> `_reserved[1054]` in [`ivory_emu.h`](../../emu/include/ivory_emu.h) to persist Main Board identity across cold power resets:
     ```c
     /* Inside struct MerlinBoard, immediately before _reserved: */
     uint32_t                  main_serial;    /* Default 1200 (0x000004B0) LE at #o777400040 */
@@ -87,8 +87,8 @@ To ensure zero merge conflicts regardless of execution order between this plan a
     uint16_t                  main_id_flags;  /* Bit 0: custom main_serial/mfg_days active   */
     uint64_t                  _reserved[1054];
     ```
-- **Coordinated `IvoryCoreApi` Bump (v4 at landing; superseded by `IVORY_CORE_ABI_VERSION = 5U` in [`docs/vme-bus-plan.md`](vme-bus-plan.md))**:
-  - Remove Linux-specific `eth_82586_open_tap` and `eth_82586_open_packet` from [`ivory_core_api.h`](../emu/include/ivory_core_api.h) (keeping `int fd; int if_index;` as inert fields inside `struct Eth82586` so `sizeof(MerlinBoard)` stays `278528U`).
+- **Coordinated `IvoryCoreApi` Bump (v4 at landing; superseded by `IVORY_CORE_ABI_VERSION = 5U` in [`docs/plans/vme-bus-plan.md`](vme-bus-plan.md))**:
+  - Remove Linux-specific `eth_82586_open_tap` and `eth_82586_open_packet` from [`ivory_core_api.h`](../../emu/include/ivory_core_api.h) (keeping `int fd; int if_index;` as inert fields inside `struct Eth82586` so `sizeof(MerlinBoard)` stays `278528U`).
   - Add `merlin_set_identity` and `console_hw_set_serial_callbacks` to `IvoryCoreApi`:
     ```c
     typedef struct MerlinIdentityConfig {
@@ -107,8 +107,8 @@ To ensure zero merge conflicts regardless of execution order between this plan a
         bool     update_rtc_offset;
     } MerlinIdentityConfig;
     ```
-  - **Reset-Safety Fix in [`mem.c:405-419`](../emu/src/mem.c#L405-L419)**: `ivory_boot_comm_init_xl1200(IvoryMem *mem)` is called during `ivory_mem_reset()` and `debug_ctl_power_reset()`. Update it to read `serial = (mem->board && (mem->board->main_id_flags & 1U)) ? mem->board->main_serial : 1200U` and `mfg = (mem->board && (mem->board->main_id_flags & 1U)) ? mem->board->main_mfg_days : 3650U`, writing bytes `0..5` as `DTP_FIXNUM` byte words into **both** `mem->boot_comm[0x20..0x25]` (`#o777400040`) and fallback `mem->boot_comm[0x30..0x35]` (`#o777400060`) per local `genera-original/sys.sct/i-sys/configuration.lisp:107-123, 400-414`.
-- **PE/COFF Export Macro in [`ivory_core_api.h`](../emu/include/ivory_core_api.h)**:
+  - **Reset-Safety Fix in [`mem.c:405-419`](../../emu/src/mem.c#L405-L419)**: `ivory_boot_comm_init_xl1200(IvoryMem *mem)` is called during `ivory_mem_reset()` and `debug_ctl_power_reset()`. Update it to read `serial = (mem->board && (mem->board->main_id_flags & 1U)) ? mem->board->main_serial : 1200U` and `mfg = (mem->board && (mem->board->main_id_flags & 1U)) ? mem->board->main_mfg_days : 3650U`, writing bytes `0..5` as `DTP_FIXNUM` byte words into **both** `mem->boot_comm[0x20..0x25]` (`#o777400040`) and fallback `mem->boot_comm[0x30..0x35]` (`#o777400060`) per local `genera-original/sys.sct/i-sys/configuration.lisp:107-123, 400-414`.
+- **PE/COFF Export Macro in [`ivory_core_api.h`](../../emu/include/ivory_core_api.h)**:
   ```c
   #if defined(_WIN32)
   #  if defined(IVORY_BUILDING_CORE_DLL)
@@ -130,7 +130,7 @@ To ensure zero merge conflicts regardless of execution order between this plan a
 ## 3. Phase 1: Portable I/O, 2-Thread Runtime, MinGW-w64 Build & Headless Wine CI
 
 ### 3.1 Purifying `libivory_core` (`eth_82586.c` -> `eth_tap_linux.c`)
-- Remove all POSIX/Linux includes (`<arpa/inet.h>`, `<fcntl.h>`, `<linux/if_ether.h>`, `<linux/if_packet.h>`, `<linux/if_tun.h>`, `<net/if.h>`, `<sys/ioctl.h>`, `<sys/socket.h>`, `<unistd.h>`) and `_GNU_SOURCE` from [`eth_82586.c`](../emu/src/eth_82586.c).
+- Remove all POSIX/Linux includes (`<arpa/inet.h>`, `<fcntl.h>`, `<linux/if_ether.h>`, `<linux/if_packet.h>`, `<linux/if_tun.h>`, `<net/if.h>`, `<sys/ioctl.h>`, `<sys/socket.h>`, `<unistd.h>`) and `_GNU_SOURCE` from [`eth_82586.c`](../../emu/src/eth_82586.c).
 - `eth_82586.c` retains only `#include "ivory_emu.h"` and `#include <string.h>`, routing all TX/RX exclusively through `eth->host_cb` (`EthHostCallbacks`).
 - Move TAP (`/dev/net/tun`) and `AF_PACKET` socket setup/teardown/read/write into **`emu/src/eth_tap_linux.c`** in `SHELL_SRCS`, guarded by `#ifdef __linux__` (with clean `IVORY_ERR_INVALID_ARG` stubs reporting `"TAP/AF_PACKET requires Linux; use --eth-user"` on non-Linux hosts).
 
@@ -150,11 +150,11 @@ Keeping OS threading/alignment/DLL primitives independent of SDL3 ensures non-GU
   - `emu_pid()`: `(uint32_t)getpid()` vs `(uint32_t)GetCurrentProcessId()`.
   - `emu_exe_dir(buf, cap)` & `emu_temp_dir(buf, cap)`: `readlink("/proc/self/exe")` + `"/tmp"` on Linux; `GetModuleFileNameA(NULL, ...)` + `GetTempPathA(...)` on `_WIN32`.
   - `emu_dlopen` / `emu_dlsym` / `emu_dlclose`: `dlopen(..., RTLD_NOW | RTLD_LOCAL)` on POSIX; `UINT old = SetErrorMode(SEM_FAILCRITICALERRORS); HMODULE h = LoadLibraryA(path); SetErrorMode(old);` + `GetProcAddress` + `FreeLibrary` on `_WIN32`.
-  - Update [`core_loader.c`](../emu/src/core_loader.c), [`test_debug_ctl.c`](../emu/tests/test_debug_ctl.c), and [`test_snapshot_reload.c`](../emu/tests/test_snapshot_reload.c) to copy `IVORY_CORE_FILENAME` (`"libivory_core.dll"` on `_WIN32`, `"libivory_core.so"` on POSIX) to `<temp_dir>/ivory-core-<pid>-<gen>.<ext>` using `stdio`/`CopyFileA`, ensuring `FreeLibrary` runs **before** `DeleteFileA(active_tmp_path)`.
+  - Update [`core_loader.c`](../../emu/src/core_loader.c), [`test_debug_ctl.c`](../../emu/tests/test_debug_ctl.c), and [`test_snapshot_reload.c`](../../emu/tests/test_snapshot_reload.c) to copy `IVORY_CORE_FILENAME` (`"libivory_core.dll"` on `_WIN32`, `"libivory_core.so"` on POSIX) to `<temp_dir>/ivory-core-<pid>-<gen>.<ext>` using `stdio`/`CopyFileA`, ensuring `FreeLibrary` runs **before** `DeleteFileA(active_tmp_path)`.
 
 #### `emu/include/emu_io.h` (~80 LOC — 64-Bit Clean Past 2 GiB on LLP64)
 > [!CAUTION]
-> **Critical LLP64 Bug in Current [`scsi_wd33c93.c`](../emu/src/scsi_wd33c93.c)**:
+> **Critical LLP64 Bug in Current [`scsi_wd33c93.c`](../../emu/src/scsi_wd33c93.c)**:
 > 1. Lines `296–346` call POSIX `pread(fileno(t->fp), ...)` and `pwrite(...)`, which do not exist on MinGW-w64.
 > 2. Line `1687` calls `fseek(fp, 0L, SEEK_END)` + `long sz = ftell(fp)`. On Windows x64 (`LLP64`), `long` is **signed 32-bit**, overflowing at 2 GiB (breaking `MacIvory_Virginal_9GB.img`).
 
@@ -181,10 +181,10 @@ Implement a ~140-LOC non-blocking byte-stream helper shared by `debug_ctl.c` and
 3. **Simultaneous Active Listeners**:
    - `DebugCtlServer` holds **both** `local_listener` (`AF_UNIX` on Linux, `\\.\pipe\...` on Windows) **and** optional `tcp_listener` (`--debug-tcp`), polling both into the shared `clients[]` array (`DEBUG_CTL_MAX_CLIENTS = 8U`).
 
-### 3.4 Winsock2 Fixes in [`eth_slirp.c`](../emu/src/eth_slirp.c)
+### 3.4 Winsock2 Fixes in [`eth_slirp.c`](../../emu/src/eth_slirp.c)
 1. Under `#ifdef _WIN32`, include `<winsock2.h>` and `<ws2tcpip.h>` **before** `<slirp/libslirp.h>`, and call an idempotent `emu_winsock_init()` (`WSAStartup(MAKEWORD(2, 2), &wsa)`) inside `eth_slirp_create()` and `emu_ipc.c`.
-2. In `slirp_add_poll_cb()` ([`eth_slirp.c:139`](../emu/src/eth_slirp.c#L139)): change `if (!b || fd < 0)` to `if (!b || fd == (slirp_os_socket)-1)` (`SOCKET` is unsigned `uintptr_t` on `_WIN64`).
-3. **Critical Winsock2 `WSAPoll` Fix ([`eth_slirp.c:157`](../emu/src/eth_slirp.c#L157))**: On Windows, passing `POLLPRI` (`POLLRDBAND` edge conflict) in `WSAPOLLFD.events` causes `WSAPoll()` to **fail immediately with `SOCKET_ERROR` (`WSAEINVAL = 10022`) on every call**. Guard `SLIRP_POLL_PRI -> POLLPRI` with `#ifndef _WIN32`, and call `WSAPoll(b->pfds, (ULONG)b->pfds_len, 0)` on `_WIN32`.
+2. In `slirp_add_poll_cb()` ([`eth_slirp.c:139`](../../emu/src/eth_slirp.c#L139)): change `if (!b || fd < 0)` to `if (!b || fd == (slirp_os_socket)-1)` (`SOCKET` is unsigned `uintptr_t` on `_WIN64`).
+3. **Critical Winsock2 `WSAPoll` Fix ([`eth_slirp.c:157`](../../emu/src/eth_slirp.c#L157))**: On Windows, passing `POLLPRI` (`POLLRDBAND` edge conflict) in `WSAPOLLFD.events` causes `WSAPoll()` to **fail immediately with `SOCKET_ERROR` (`WSAEINVAL = 10022`) on every call**. Guard `SLIRP_POLL_PRI -> POLLPRI` with `#ifndef _WIN32`, and call `WSAPoll(b->pfds, (ULONG)b->pfds_len, 0)` on `_WIN32`.
 
 ### 3.5 Strict 2-Thread Runtime & `DebugCtlSink` Unification (`debug_ctl.c` & `main.c`)
 1. **Refactor `debug_ctl.c` Output to `DebugCtlSink`**:
@@ -196,11 +196,11 @@ Implement a ~140-LOC non-blocking byte-stream helper shared by `debug_ctl.c` and
    ```
    Expose `bool debug_ctl_exec(DebugCtlServer *srv, const DebugCtlSink *sink, const char *line, IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem, bool sdl_opened, bool batch_mode);`.
 2. **Three Mandatory `--puppet` Parity Updates Before Deleting `PuppetContext`**:
-   - Append `vram_nonzero=%zu vram_nonbg=%zu video_ctrl=0x%08X` to `send_state_reply()` in [`debug_ctl.c`](../emu/src/debug_ctl.c) (required by `test_e2e_puppet.sh` Checks 1–5).
+   - Append `vram_nonzero=%zu vram_nonbg=%zu video_ctrl=0x%08X` to `send_state_reply()` in [`debug_ctl.c`](../../emu/src/debug_ctl.c) (required by `test_e2e_puppet.sh` Checks 1–5).
    - Add `wait-vram <max_steps> [chunk]` to `debug_ctl_exec()`.
    - In `step [N]`: when `batch_mode` is true (used by `--puppet*`), call `debug_ctl_run_budget()` instead of single-stepping 1-by-1 and **do not** force `srv->paused = true` afterward; in interactive debug mode (`!batch_mode`), use `ivory_cpu_run` slices when `num_breakpoints == 0 && num_watchpoints == 0` and pause upon completion as today.
-   - **Delete `struct PuppetContext` and all ~480 lines of duplicate puppet command parsing in [`main.c:1081-1560`](../emu/src/main.c#L1081)**: `--puppet`, `--puppet-file`, and `--puppet-stdio` simply feed lines into `debug_ctl_exec(..., &stdout_sink, ..., /*batch_mode=*/true)`.
-3. **Eliminate `dbg_thread`, `main_stop_pipe`, and `dbg_wake_pipe` in [`main.c`](../emu/src/main.c)**:
+   - **Delete `struct PuppetContext` and all ~480 lines of duplicate puppet command parsing in [`main.c:1081-1560`](../../emu/src/main.c#L1081)**: `--puppet`, `--puppet-file`, and `--puppet-stdio` simply feed lines into `debug_ctl_exec(..., &stdout_sink, ..., /*batch_mode=*/true)`.
+3. **Eliminate `dbg_thread`, `main_stop_pipe`, and `dbg_wake_pipe` in [`main.c`](../../emu/src/main.c)**:
    - **Main Thread** runs at ~60–200 Hz (`SDL_WaitEventTimeout(..., 8)` when SDL is open; `emu_sleep_us(5000)` when `--headless` continuous):
      - Acquires `rt_lock_state(&rt)` briefly to poll `sdl_console_poll_events()`, `debug_ctl_poll(..., sdl_opened)`, `serial_host_poll()`, drain `pending_hooks` & tick ready `s7` tasks (`emu_script_tick()`), and prepare the dirty console frame; releases `state_mu` and calls `sdl_console_flush_present()`.
    - **`emu_thread`** remains a pure CPU + device slice runner synchronized solely by `rt.state_mu` (`EmuMutex`) + `rt.wake_cv` (`EmuCond`) + `atomic_bool stop_requested` (`SIGINT`/`SIGTERM` handler sets `g_stop_requested = 1`; on `_WIN32`, `SetConsoleCtrlHandler` sets `g_stop_requested = 1` and calls `WakeAllConditionVariable(&rt.wake_cv)`).
@@ -210,7 +210,7 @@ Implement a ~140-LOC non-blocking byte-stream helper shared by `debug_ctl.c` and
 > [!IMPORTANT]
 > **Two Verified NixOS / MinGW-w64 Pitfalls & Solutions (`flake.nix`, `nixos-26.11`)**:
 > 1. **Never pass `src = self;` to Nix derivations in this repo**: copying `.` hashes `MacIvory_Virginal_9GB.img` + `genera-original/` (>10 GiB) into `/nix/store`. Always scope `src = pkgs.lib.fileset.toSource { root = ./.; fileset = ./emu; };`.
-> 2. **`pkgsCross.mingw-msvcrt-x86_64` `libslirp`/`glib`/`sdl3` overrides on `nixos-26.11`**: upstream `libslirp` sets `meta.platforms = platforms.unix`, cross-`glib` pulls native `python3` / `libsysprof-capture`, and `sdl3` needs `vulkanSupport = false`. See [`flake.nix`](../flake.nix) for the exact overrides:
+> 2. **`pkgsCross.mingw-msvcrt-x86_64` `libslirp`/`glib`/`sdl3` overrides on `nixos-26.11`**: upstream `libslirp` sets `meta.platforms = platforms.unix`, cross-`glib` pulls native `python3` / `libsysprof-capture`, and `sdl3` needs `vulkanSupport = false`. See [`flake.nix`](../../flake.nix) for the exact overrides:
 >    ```nix
 >    mingwPkgs = pkgs.pkgsCross.mingw-msvcrt-x86_64;
 >    glibWin = (mingwPkgs.glib.override {
@@ -336,7 +336,7 @@ When saving from the GUI to an existing `.scm` file, never overwrite user code o
 #### Cycle-Exact `script_step_ceiling` Coordination with `emu_thread`
 At 150–250 MIPS (`cpu-acceleration-plan.md`), a single 16.6 ms GUI frame executes ~3–4M guest instructions. To make `(emu/wait-steps N)` and key-edge pacing cycle-accurate in **both** 60 FPS GUI mode and headless batch mode:
 - Add `uint64_t script_step_ceiling` (`UINT64_MAX` when no step-bounded `s7` task is waiting) and `uint32_t pending_hooks` (`EMU_HOOK_BOOT | EMU_HOOK_HALT | EMU_HOOK_BREAK | EMU_HOOK_WATCH`) to `EmuRuntime`.
-- In `emu_thread_main()` ([`main.c:1943-1950`](../emu/src/main.c#L1943-L1950)):
+- In `emu_thread_main()` ([`main.c:1943-1950`](../../emu/src/main.c#L1943-L1950)):
   - If `cpu->instr_count >= rt->script_step_ceiling`, `emu_thread` wakes Main Thread and waits on `rt->wake_cv` (until Main Thread ticks `s7` and raises or clears `script_step_ceiling`).
   - Otherwise, clamp `slice = min(slice, rt->script_step_ceiling - cpu->instr_count)` identically to `ckpts->next_auto_instr`!
 
@@ -399,7 +399,7 @@ Keeping `*emu-tasks*`, `*emu-actions*`, and `*emu-hooks*` in top-level `s7` glob
 | **RTC Date Helper** | `(emu/rtc-year year [month day hour min sec])` | Computes `:rtc-offset` relative to host UTC (e.g. `(emu/rtc-year 1993)` satisfies unpatched Genera 8.3's pre-Y2K RTC check automatically!). |
 
 ### 4.4 Portable `s7` Hardware E2E Suite (`emu/tests/e2e_suite.scm`)
-Port all checks from [`emu/tests/test_e2e_puppet.sh`](../emu/tests/test_e2e_puppet.sh) into `emu/tests/e2e_suite.scm` (invoked via `ivory-xl1200(.exe) --headless --rom ../ivory-fep-roms/fep330/rom.dump --script tests/e2e_suite.scm`):
+Port all checks from [`emu/tests/test_e2e_puppet.sh`](../../emu/tests/test_e2e_puppet.sh) into `emu/tests/e2e_suite.scm` (invoked via `ivory-xl1200(.exe) --headless --rom ../ivory-fep-roms/fep330/rom.dump --script tests/e2e_suite.scm`):
 1. Unattended 45M-step boot past ESDI init (`halted == #f`, `leds == #x04`, `vram-nonbg > 2000`).
 2. Interactive Device PROM menu via SLB + 8237 RX DMA (`Space`, `emu/wait-vram-change`).
 3. COW checkpoint capture, state mutation, deterministic `rewind`, and sparse `.snap` save/load round-trip.
@@ -411,7 +411,7 @@ Port all checks from [`emu/tests/test_e2e_puppet.sh`](../emu/tests/test_e2e_pupp
 ## 5. Phase 3: Integrated Disk Management (`fep_convert`) & Portable Serial Backends
 
 ### 5.1 Embedded Disk & FEPFS Toolkit (`emu/include/ivory_fep_tools.h`)
-- Compile [`fep_convert.c`](../emu/src/fep_convert.c) with `-DFEP_CONVERT_NO_MAIN` into `SHELL_SRCS` (while keeping the standalone `ivory-fep-convert(.exe)` binary target).
+- Compile [`fep_convert.c`](../../emu/src/fep_convert.c) with `-DFEP_CONVERT_NO_MAIN` into `SHELL_SRCS` (while keeping the standalone `ivory-fep-convert(.exe)` binary target).
 - Replace `fseeko`/`ftello` in `fep_convert.c` with `emu_fseek64`/`emu_ftell64`.
 - Expose structured C functions (writing human-readable errors to `char *err_buf, size_t err_cap` rather than `stderr` when called from GUI/`s7`):
   ```c
@@ -453,7 +453,7 @@ Port all checks from [`emu/tests/test_e2e_puppet.sh`](../emu/tests/test_e2e_pupp
                                          char *err, size_t err_cap);
   ```
 - **Host-Shell COW Overlay Commit & Reset (`scsi_overlay_commit_to_base` / `scsi_overlay_reset`)**:
-  - **Reset/Discard Overlay**: calls existing `api->scsi_wd33c93_import_overlay(&board->scsi, target_id, NULL, 0U)` (already truncates `.ovl` and clears RAM hash table in [`scsi_wd33c93.c:1960-2026`](../emu/src/scsi_wd33c93.c#L1960-L2026)).
+  - **Reset/Discard Overlay**: calls existing `api->scsi_wd33c93_import_overlay(&board->scsi, target_id, NULL, 0U)` (already truncates `.ovl` and clears RAM hash table in [`scsi_wd33c93.c:1960-2026`](../../emu/src/scsi_wd33c93.c#L1960-L2026)).
   - **Commit Overlay to Base Image**: exports dirty blocks via `api->scsi_wd33c93_export_overlay`, detaches `target_id`, opens `base_path` `r+b`, writes each `ScsiOverlayBlock` at `lba * block_size` via `emu_pwrite`, `fflush`+`fclose`, re-attaches `scsi_wd33c93_attach_disk_overlay`, and clears the overlay via `import_overlay(..., NULL, 0U)` (~25 LOC in shell, zero `IvoryCoreApi` growth).
 - Expose matching `debug_ctl` subcommands (`scsi commit <id>`, `scsi reset-overlay <id>`, `disk create-fepfs <path> <mb>`, `disk info <path>`) and `s7` wrappers (`emu/overlay-commit`, `emu/overlay-reset`, `emu/fep-create`, `emu/fep-info`).
 
@@ -473,7 +473,7 @@ Wire `api->console_hw_set_serial_callbacks(&board->console, &cb)` to a 2-channel
 
 ### 6.1 Vendoring `microui` & Window-Space `SDL_Renderer` Composition
 - Vendor `rxi/microui` (`emu/vendor/microui/{microui.c,microui.h}`, MIT license) compiled as `$(OBJ_DIR)/vendor/microui.o`.
-- **Clean Layer Separation in [`sdl_console.c`](../emu/src/sdl_console.c)**:
+- **Clean Layer Separation in [`sdl_console.c`](../../emu/src/sdl_console.c)**:
   - `state->pixels` / `state->texture` (`sdl_console_compose_frame`) renders **only** the `1084×812` (`trim`) or `1152×896` (`full`) 1bpp VRAM + the passive **28px hardware LED bezel** (`1084×840` or `1152×924` total).
   - **Delete Legacy Pixel Popovers (~500+ LOC removed)**: remove `SdlPopoverMenu`, `PopoverLayout`, `BadgeHitboxes`, clickable `PAUSE`/`OFF`/`NMI`/`RST`/`KM`/`CD`/`TAPE` hitboxes, and `sdl_console_set_popover_for_test` from `sdl_console.c`. Keep the passive status LEDs (`PWR`, `RUN`, `HLT`, `PAU`, `CAP`, `KM` tag, `SCSI 0..6`, `ETH RX/TX/CD`) intact.
   - **Window Viewport & Top Menu Bar**:

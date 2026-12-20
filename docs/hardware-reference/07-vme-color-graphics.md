@@ -2,7 +2,7 @@
 
 This volume documents the VMEbus color graphics subsystems supported by the **Symbolics XL1200 / XL1201** (Merlin-II) under Genera 8.3 and IFEP:
 
-1. A concise summary of the **Merlin-II VMEbus / VIC068** host bridge and the **Univision UDC-3400 (Intel 82786)** 8-bit color display controller (cross-referencing [Volume 4](./04-merlin-ii-core-and-vmebus.md) and [`docs/color-graphics-plan.md`](../color-graphics-plan.md)).
+1. A concise summary of the **Merlin-II VMEbus / VIC068** host bridge and the **Univision UDC-3400 (Intel 82786)** 8-bit color display controller (cross-referencing [Volume 4](./04-merlin-ii-core-and-vmebus.md) and [`docs/plans/color-graphics-plan.md`](../plans/color-graphics-plan.md)).
 2. A register-level hardware and protocol specification for the **Symbolics FrameThrower (Photon + AVP)** (internal codename **Iguana**) high-resolution 8-bit / 24-bit / 32-bit color graphics and video subsystem, derived from Genera 8.3 primary sources and Photon hardware documentation:
    - Compiled Genera 8.3 FrameThrower drivers (`genera-original/sys.sct/color/framethrower/*.ibin*`), disassembled and verified via [`tools/ivasm/`](../../tools/ivasm/) (`17/17` lossless round-trip disassembly verification including `ifep/i328-framethrower.sync.~1~`).
    - High-level Genera color screen driver (`genera-original/sys.sct/color/photon.lisp.~119~`).
@@ -37,7 +37,7 @@ The **Univision UDC-3400** is a third-party single-slot VMEbus 8-bit/24-bit/32-b
 | `+0x180000..+0x1FFFFF` | 82786 Display List SRAM | 512 KiB GP command-list SRAM (`logxor index 1` halfword permutation). |
 | `+0x800000..+0xFFFFFF` | 8 MiB Main Framebuffer | `2048×1024` pixels (`:byte` 8 bpp or `:none` 24/32 bpp). |
 
-> **Cross-Reference**: See [`docs/color-graphics-plan.md`](../color-graphics-plan.md) (§3–§5) for the complete Univision UDC-3400 register map and C11 emulator implementation (`emu/src/vme_univision.c`), and [`docs/framethrower-architecture-and-pipelines.md`](../framethrower-architecture-and-pipelines.md) for a concise architectural overview of FrameThrower's three execution pipelines, lock-free command queues, and HLE/LLE emulation strategy. The remainder of this volume provides the complete register-level specification for the native **Symbolics FrameThrower (Photon + AVP)** hardware.
+> **Cross-Reference**: See [`docs/plans/color-graphics-plan.md`](../plans/color-graphics-plan.md) (§3–§5) for the complete Univision UDC-3400 register map and C11 emulator implementation (`emu/src/vme_univision.c`), and [`docs/framethrower-architecture-and-pipelines.md`](../framethrower-architecture-and-pipelines.md) for a concise architectural overview of FrameThrower's three execution pipelines, lock-free command queues, and HLE/LLE emulation strategy. The remainder of this volume provides the complete register-level specification for the native **Symbolics FrameThrower (Photon + AVP)** hardware.
 
 ---
 
@@ -870,7 +870,7 @@ Extracted directly from `READ-*` and `WRITE-*` routines in `PHOTON-MAIN:%Default
 
 ## 9. C11 Emulation Architecture & Status: Milestones 4a, 4b, and 4c (`vme_framethrower.c`)
 
-All three FrameThrower milestones defined in [`docs/color-graphics-plan.md`](../color-graphics-plan.md) §6 are **implemented and live-verified** in pure ISO C11 in [`emu/src/vme_framethrower.c`](../../emu/src/vme_framethrower.c), supporting both **4-board** (`:FOUR-BOARD`, 4 Photon Rev 2 boards in slots `0..3` = Red/Green/Blue/Alpha, `MAIN-CONTROL.BABY-BACKPLANE = 1`, `4 × 8 MiB = 32 MiB` unified RGBA VRAM, per-board 10-bit RAMDACs, per-board 32 KW scratchpads and 2×32 KW microcode banks, global broadcast at `+0x00700000`) and **1-board** (`:SINGLE-BOARD`, slot `0`, 8 MiB VRAM, 8bpp unfolded / 32bpp folded) configurations, with MODE-0 DP/Fill windows, BIT scanout, a **41-opcode** `*MAIN-QUEUE*` Command-Queue HLE engine (including authentic P3 `INTERBOARD-TEST*` opcodes `4..6` and 11-word `INTERBOARD-MOVE` opcode `14`), and **v2 `VME0` sparse snapshots** supporting both 1-board (8 MiB) and 4-board (32 MiB) state.
+All three FrameThrower milestones defined in [`docs/plans/color-graphics-plan.md`](../plans/color-graphics-plan.md) §6 are **implemented and live-verified** in pure ISO C11 in [`emu/src/vme_framethrower.c`](../../emu/src/vme_framethrower.c), supporting both **4-board** (`:FOUR-BOARD`, 4 Photon Rev 2 boards in slots `0..3` = Red/Green/Blue/Alpha, `MAIN-CONTROL.BABY-BACKPLANE = 1`, `4 × 8 MiB = 32 MiB` unified RGBA VRAM, per-board 10-bit RAMDACs, per-board 32 KW scratchpads and 2×32 KW microcode banks, global broadcast at `+0x00700000`) and **1-board** (`:SINGLE-BOARD`, slot `0`, 8 MiB VRAM, 8bpp unfolded / 32bpp folded) configurations, with MODE-0 DP/Fill windows, BIT scanout, a **41-opcode** `*MAIN-QUEUE*` Command-Queue HLE engine (including authentic P3 `INTERBOARD-TEST*` opcodes `4..6` and 11-word `INTERBOARD-MOVE` opcode `14`), and **v2 `VME0` sparse snapshots** supporting both 1-board (8 MiB) and 4-board (32 MiB) state.
 
 **Board-Count Selection & Overrides**:
 - **Auto (default)**:
@@ -952,7 +952,7 @@ All three FrameThrower milestones defined in [`docs/color-graphics-plan.md`](../
 - [Full-Fidelity Symbolics FrameThrower (Photon Rev 2) Emulation](../designs/framethrower-lle-design.md) — Phase 1 strict 4-board ASQ LLE, ABI v6, COW rewind, and Phase 2 TI `TMS34082` FPU design.
 - [Volume 4 — Merlin-II Motherboard Core, Timers, Interrupts & VMEbus Architecture](./04-merlin-ii-core-and-vmebus.md) — VIC068 VMEbus master/polled windows and interrupt masks.
 - [FrameThrower Architecture & Pipelines](../framethrower-architecture-and-pipelines.md) — Concise architectural guide to Photon's three execution pipelines, `*MAIN-QUEUE*` protocol, and HLE/LLE emulation strategy.
-- [Color Graphics Plan](../color-graphics-plan.md) — Univision UDC-3400 architecture and Milestones 1–4 roadmap.
+- [Color Graphics Plan](../plans/color-graphics-plan.md) — Univision UDC-3400 architecture and Milestones 1–4 roadmap.
 - [`tools/ivasm/`](../../tools/ivasm/) — Ivory `.ibin` disassembler/assembler used to inspect and verify all 16 FrameThrower `.ibin` drivers and `ifep/i328-framethrower.sync.~1~`.
 - Primary Genera 8.3 sources (local, git-ignored):
   - `genera-original/sys.sct/color/framethrower/{probe,hardware-definitions,basic,photon-hardware,photon-operations,avp-hardware,avp-operations,command-queue,screen,bitmap,initialization,interface-routines,xl-io,xl-ops,xl-ui,video}.ibin*`

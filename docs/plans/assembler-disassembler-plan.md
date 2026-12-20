@@ -1,9 +1,9 @@
 # Multi-Architecture Common Lisp Assembler & Disassembler Plan (`tools/ivasm/`)
 
-> **Status: `[DONE]` — Implemented (Phases 1–3 + FrameThrower `disasm-asq`; Phase 4 standalone ECL packaging deferred)** — Implemented as zero-dependency portable ANSI Common Lisp (`tools/ivasm/`, ASDF system `ivasm` + pure-CL `src/load.lisp`) verified on **SBCL**, **ECL**, and **CLISP** (`28` SBCL unit tests), with 100% C ↔ CL S-expression parity (`304/304`) against `emu/src/ivory_disasm.c`, full 42-opcode `.ibin`/`.sync` FASL v5 authoring + `unbin` reverse-engineering views (`--forms`, `--disasm-only`, `--summary`, `--fn`, `--no-annotate`, inline annotations), 100% 56-bit FrameThrower Photon ASQ microcode disassembly (`disasm-asq` decoding `153,198/153,198` words of `microload-74.ibin` and `418/418` words of `i328-framethrower.sync.~1~` on Weitek `XL-8136`/`XL-8137` + Photon Bank-1), and 0-byte-diff round-trips on authentic `"IFEP prom"` (`v330`, `'J'`), `.fep`, `.flod`, and `1,354/1,354` Genera `.ibin`/`.sync` binaries. See [`docs/ROADMAP.md`](ROADMAP.md) and [`docs/ivory-assembler.md`](ivory-assembler.md).
+> **Status: `[DONE]` — Implemented (Phases 1–3 + FrameThrower `disasm-asq`; Phase 4 standalone ECL packaging deferred)** — Implemented as zero-dependency portable ANSI Common Lisp (`tools/ivasm/`, ASDF system `ivasm` + pure-CL `src/load.lisp`) verified on **SBCL**, **ECL**, and **CLISP** (`28` SBCL unit tests), with 100% C ↔ CL S-expression parity (`304/304`) against `emu/src/ivory_disasm.c`, full 42-opcode `.ibin`/`.sync` FASL v5 authoring + `unbin` reverse-engineering views (`--forms`, `--disasm-only`, `--summary`, `--fn`, `--no-annotate`, inline annotations), 100% 56-bit FrameThrower Photon ASQ microcode disassembly (`disasm-asq` decoding `153,198/153,198` words of `microload-74.ibin` and `418/418` words of `i328-framethrower.sync.~1~` on Weitek `XL-8136`/`XL-8137` + Photon Bank-1), and 0-byte-diff round-trips on authentic `"IFEP prom"` (`v330`, `'J'`), `.fep`, `.flod`, and `1,354/1,354` Genera `.ibin`/`.sync` binaries. See [`docs/ROADMAP.md`](../ROADMAP.md) and [`docs/ivory-assembler.md`](../ivory-assembler.md).
 
 **Target Toolchain:** Standalone portable ANSI Common Lisp (`tools/ivasm/`, ASDF system `ivasm`) — zero `libivory_core` ABI impact  
-**Reference Sources:** [`emu/include/ivory_hw.h`](../emu/include/ivory_hw.h), [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](instruction-set-lexicon.md), [`docs/boot-rom.md`](boot-rom.md), [`docs/ifep-file-formats-and-decompilation.md`](ifep-file-formats-and-decompilation.md), and local-only `genera-original/sys.sct/i-compiler/`
+**Reference Sources:** [`emu/include/ivory_hw.h`](../../emu/include/ivory_hw.h), [`docs/hardware-reference/01-cpu-data-types-and-registers.md`](../hardware-reference/01-cpu-data-types-and-registers.md), [`docs/hardware-reference/02-isa-and-execution-semantics.md`](../hardware-reference/02-isa-and-execution-semantics.md), [`docs/instruction-set-lexicon.md`](../instruction-set-lexicon.md), [`docs/boot-rom.md`](../boot-rom.md), [`docs/ifep-file-formats-and-decompilation.md`](../ifep-file-formats-and-decompilation.md), and local-only `genera-original/sys.sct/i-compiler/`
 
 ---
 
@@ -12,11 +12,11 @@
 Reverse-engineering Symbolics firmware (`"IFEP prom"` `v330`, `i328-kernel.fep`, `.flod` overlays, `.ibin` drivers) and authoring clean-room Ivory code (starting with a custom XL1200 Boot PROM) require a bidirectional assembler and disassembler that understands both **40-bit Ivory instructions** and **Symbolics binary file containers**.
 
 Key requirements:
-1. **Shared Lisp-Style S-Expression Syntax**: Disassembler output — both from this standalone Common Lisp tool and from the C disassembler (`emu/src/ivory_disasm.c`) specified in [`docs/debugger-profiler-plan.md`](debugger-profiler-plan.md) — uses a single canonical S-expression surface syntax directly accepted as assembler input.
+1. **Shared Lisp-Style S-Expression Syntax**: Disassembler output — both from this standalone Common Lisp tool and from the C disassembler (`emu/src/ivory_disasm.c`) specified in [`docs/plans/debugger-profiler-plan.md`](debugger-profiler-plan.md) — uses a single canonical S-expression surface syntax directly accepted as assembler input.
 2. **Portable ANSI Common Lisp (SBCL + ECL + CLISP)**: Primary development targets **SBCL**, while **ECL** and **CLISP** (all packaged in Nix) run the automated test suite to eliminate SBCL-isms and guarantee ANSI CL portability. Native standalone / Windows packaging via ECL C-compilation is deferred to Phase 4; running locally on SBCL is sufficient for Phases 1–3.
-3. **Multi-Architecture Core**: Pluggable architecture backends via CLOS generic functions so the assembler/disassembler handles **Ivory Rev 4/4A** first and extends cleanly to **FrameThrower** binaries (AVP sync microsequencer tables in `i328-framethrower.sync`, Photon ASQ microcode in `microload-74.ibin`, and `.ibin` hardware drivers) for [`docs/color-graphics-plan.md`](color-graphics-plan.md).
+3. **Multi-Architecture Core**: Pluggable architecture backends via CLOS generic functions so the assembler/disassembler handles **Ivory Rev 4/4A** first and extends cleanly to **FrameThrower** binaries (AVP sync microsequencer tables in `i328-framethrower.sync`, Photon ASQ microcode in `microload-74.ibin`, and `.ibin` hardware drivers) for [`docs/plans/color-graphics-plan.md`](color-graphics-plan.md).
 4. **Native Ivory Binary Container Construction & Parsing**: Direct read/write support for `IFEP prom` images (combined `rom.dump` and split 64 KiB `115988`/`115989` EPROMs), `.fep` kernels/BOLs (20-byte-chunk interleaved 1,280-byte pages), `.flod` dynamic overlays (`"IFEP overlayH"`, Kernel UID, command table), and `.ibin` FASL files.
-5. **Immediate Flagship Use Case**: Assembling the clean-room XL1200 SCSI & CD-ROM Boot PROM specified in [`docs/custom-boot-prom-plan.md`](custom-boot-prom-plan.md) (incorporating Merlin-II cache and Boot Comm Area lessons from `Symbolics-XL1200_MiSTer/tools/bootprom.py`, extended with ISO-9660 CD-ROM IFEP kernel boot).
+5. **Immediate Flagship Use Case**: Assembling the clean-room XL1200 SCSI & CD-ROM Boot PROM specified in [`docs/plans/custom-boot-prom-plan.md`](custom-boot-prom-plan.md) (incorporating Merlin-II cache and Boot Comm Area lessons from `Symbolics-XL1200_MiSTer/tools/bootprom.py`, extended with ISO-9660 CD-ROM IFEP kernel boot).
 
 ```mermaid
 flowchart TD
@@ -110,8 +110,8 @@ The assembly/disassembly format is valid Common Lisp S-expression syntax readabl
 
 ### 2.3 C ↔ Common Lisp Compatibility Contract (`emu/src/ivory_disasm.c`)
 
-To keep [`docs/debugger-profiler-plan.md`](debugger-profiler-plan.md) and `tools/ivasm/` synchronized:
-- Both share the **exact same lowercase hyphenated mnemonic table** derived from [`emu/include/ivory_hw.h`](../emu/include/ivory_hw.h) (e.g., `push`, `push-address`, `branch-false`, `call-compiled-even`, `entry-rest-not-accepted`, `ldb`, `memory-read`).
+To keep [`docs/plans/debugger-profiler-plan.md`](debugger-profiler-plan.md) and `tools/ivasm/` synchronized:
+- Both share the **exact same lowercase hyphenated mnemonic table** derived from [`emu/include/ivory_hw.h`](../../emu/include/ivory_hw.h) (e.g., `push`, `push-address`, `branch-false`, `call-compiled-even`, `entry-rest-not-accepted`, `ldb`, `memory-read`).
 - `emu/src/ivory_disasm.c` exposes both a compact single-line debugger layout (for `ui_workbench.c` and `report.txt`) and a `--lisp` export mode (`debug_ctl disasm --lisp <vma> <count>` and `(emu/disasm vma count :lisp)`) that emits a complete `(module :arch :ivory-rev4 ... (section :vma ...))` S-expression ready for `ivasm asm`.
 - A shared golden test corpus verifies that C disassembly (`--lisp`) and CL disassembly produce identical S-expression forms across all 256 opcodes, Formats 1–4, fullwords, `CDR-JUMP`, and inline constants.
 
@@ -193,13 +193,13 @@ Each target CPU or microcode engine subclasses `target-architecture` and impleme
 - `(arch-decode-region arch bytes base-vma)` — decodes raw target words into canonical S-expression forms + comment annotations.
 
 **FrameThrower Backend (`arch/framethrower/{backend.lisp,xl8000.lisp}`, `[DONE]` in v0.9)**:
-- Directly supports Phase 4 of [`docs/color-graphics-plan.md`](color-graphics-plan.md) and [`docs/hardware-reference/07-vme-color-graphics.md`](hardware-reference/07-vme-color-graphics.md):
+- Directly supports Phase 4 of [`docs/plans/color-graphics-plan.md`](color-graphics-plan.md) and [`docs/hardware-reference/07-vme-color-graphics.md`](../hardware-reference/07-vme-color-graphics.md):
   1. Disassembling all 16 Genera FrameThrower `.ibin` drivers (`probe.ibin`, `photon-hardware.ibin`, `avp-hardware.ibin`, `command-queue.ibin`, etc.) via `ivasm unbin`.
   2. Decoding **100%** of the 56-bit Photon ASQ microcode (`32-bit` Weitek `XL-8136` PSU + `XL-8137` IPU + `24-bit` Photon Bank-1 horizontal control word) via `ivasm disasm-asq` across both `microload-74.ibin` (`153,198 / 153,198` words, `0` unknown) and `i328-framethrower.sync.~1~` (`418 / 418` words).
 
 ### 4.2 Binary Container Backends (`formats/`)
 
-| Format Keyword | File Types | Read / Disasm | Assemble / Emit | Key Structural Details (from [`docs/ifep-file-formats-and-decompilation.md`](ifep-file-formats-and-decompilation.md)) |
+| Format Keyword | File Types | Read / Disasm | Assemble / Emit | Key Structural Details (from [`docs/ifep-file-formats-and-decompilation.md`](../ifep-file-formats-and-decompilation.md)) |
 | :--- | :--- | :---: | :---: | :--- |
 | **`:raw-words`** | `.bin`, memory dumps | Phase 1 | Phase 1 | Flat 5-byte LE or 8-byte LE 40-bit Ivory words. |
 | **`:ifep-prom`** | `rom.dump`, `115988`+`115989` | Phase 1 | Phase 1 | 30-byte header (`"IFEP prom"` 9-byte magic + LE `u32@9` version + 17-byte tail), 5-byte LE packed 40-bit words, section descriptors (`vma`, `len`), 32-bit additive checksum of payload bytes, footer (`entry_vma`, `0xFFFFFFFF`); automatic split/join of sequential Low 64 KiB (`115988`, `0x00000..0x0FFFF`) and High 64 KiB (`115989`, `0x10000..0x1FFFF`) EPROM images. |
@@ -222,7 +222,7 @@ Each target CPU or microcode engine subclasses `target-architecture` and impleme
 ### Phase 2 — `:ifep-fep`, `:ifep-flod` & `:ibin-fasl` Inspection/Disassembly (~2–3 days)
 - Add `:ifep-fep` 20-byte-chunk page unpacker/packer and `:ifep-flod` overlay parser/inspector (`ivasm inspect` dumps Kernel UID, section map, and command directory table).
 - Add `:ibin-fasl` parser and disassembler capable of extracting and disassembling every compiled function in Genera `.ibin` files (including FrameThrower's `probe.ibin`, `photon-hardware.ibin`, `avp-hardware.ibin`, and `microload-74.ibin`).
-- Unblocks Phase 1 & Phase 2 of [`docs/custom-boot-prom-plan.md`](custom-boot-prom-plan.md).
+- Unblocks Phase 1 & Phase 2 of [`docs/plans/custom-boot-prom-plan.md`](custom-boot-prom-plan.md).
 
 ### Phase 3 — `.flod` / `.ibin` Emission, Macro Kit & `:framethrower` Plugin (~2–3 days)
 - Implement `:ifep-flod` emitter (generating valid checksummed overlays with Kernel UID and command directory entries) and initial `:ibin-fasl` emitter.

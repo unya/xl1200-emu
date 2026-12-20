@@ -1,6 +1,6 @@
 # Genera 8.3 Unattended Auto-Installer & Complete Layered Products Guide
 
-> **Status: `[DONE]` (`s7` Scheme Auto-Installer + 1.2G Complete Image Builder)** — [`scripts/build-complete-genera-image.sh`](../scripts/build-complete-genera-image.sh), [`scripts/run-genera-autoinstall.sh`](../scripts/run-genera-autoinstall.sh), and [`scripts/genera-autoinstall.scm`](../scripts/genera-autoinstall.scm). Complements [`scripts/install-genera-8.3-from-cdrom.sh`](../scripts/install-genera-8.3-from-cdrom.sh) and [`docs/genera-8.3-cdrom-install.md`](genera-8.3-cdrom-install.md).
+> **Status: `[DONE]` (`s7` Scheme Auto-Installer + 1.2G Complete Image Builder)** — [`scripts/build-complete-genera-image.sh`](../../scripts/build-complete-genera-image.sh), [`scripts/run-genera-autoinstall.sh`](../../scripts/run-genera-autoinstall.sh), and [`scripts/genera-autoinstall.scm`](../../scripts/genera-autoinstall.scm). Complements [`scripts/install-genera-8.3-from-cdrom.sh`](../../scripts/install-genera-8.3-from-cdrom.sh) and [`docs/genera-8.3-cdrom-install.md`](../genera-8.3-cdrom-install.md).
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
 **Media Policy:** Requires **user-supplied** Symbolics Boot PROMs (`ivory-fep-roms/fep330/rom.dump` or `115988`+`115989`), Genera 8.3 Master Distribution CD-ROM (`P.N. 995854`), and optional layered-product CD-ROMs (`P.N. 995863`, `P.N. 995865`, `P.N. 995884`). Zero Symbolics binaries or media are distributed with this repository.
@@ -9,7 +9,7 @@
 
 ## 1. Architecture & Multi-Phase Workflow
 
-[`scripts/genera-autoinstall.scm`](../scripts/genera-autoinstall.scm) drives the unmodified Symbolics Device PROM, CD-ROM `IFEP Kernel`, and Genera 8.3 strictly through authentic hardware interfaces (SLB keyboard/mouse, WD33C93A SCSI with live CD-ROM swaps, SCN68562 DUSCC Ch.B serial, and cold power reset) using the emulator's embedded `s7` Scheme runtime.
+[`scripts/genera-autoinstall.scm`](../../scripts/genera-autoinstall.scm) drives the unmodified Symbolics Device PROM, CD-ROM `IFEP Kernel`, and Genera 8.3 strictly through authentic hardware interfaces (SLB keyboard/mouse, WD33C93A SCSI with live CD-ROM swaps, SCN68562 DUSCC Ch.B serial, and cold power reset) using the emulator's embedded `s7` Scheme runtime.
 
 To eliminate brittle screen polling or blind sleeps, once Genera 8.3 boots, the installer opens a native Genera serial stream on Merlin DUSCC Channel B (`(serial:make-serial-stream :unit 1 :ascii-characters t :force-output t)`) backed by `--serial-b script` (`emu/wait-serial-text`) and streams structured `XL_BEGIN:<TAG>:<OK|ERR>:<MSG>:XL_END:<TAG>` completion markers, per-tape restore counters, loaded system versions, LMFS free-space metrics, and live network protocol tables back to the host script.
 
@@ -28,7 +28,7 @@ flowchart TD
 
 ## 2. One-Command 1.2G Complete Patched + All-Layered-Products Image
 
-[`scripts/build-complete-genera-image.sh`](../scripts/build-complete-genera-image.sh) builds a complete patched and all-layered-products-installed Genera 8.3 XL1200 system image on a **1.2G (`1200 MiB`)** native FEPFS disk by default:
+[`scripts/build-complete-genera-image.sh`](../../scripts/build-complete-genera-image.sh) builds a complete patched and all-layered-products-installed Genera 8.3 XL1200 system image on a **1.2G (`1200 MiB`)** native FEPFS disk by default:
 
 ```bash
 # Build complete 1.2G image (rebuilds XL1200 patch tape, installs all 4 CD-ROMs, cold-boot verifies):

@@ -7,7 +7,7 @@ title = "W^X x86-64 JIT (~113–122 MIPS)"
 detail = "Default on x86-64-v3+: basic-block JIT, AVX2 decode, pure-GPR ASM & C11"
 
 [[specs]]
-title = "Hot-Reload & 24 Suites"
+title = "Hot-Reload & 27 Suites"
 detail = "Stateless ABI v6 core (0 .data/.bss) + FrameThrower LLE/AVP + 4-pair lockstep"
 
 [[specs]]
@@ -55,7 +55,7 @@ nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SD
 
 [[hardwareBullets]]
 label = "CPU & Execution Tiers"
-body = "Strict-W^X basic-block x86-64 JIT (`IVORY_ACCEL=jit`, default on x86-64-v3+, `128 MiB` 2 MiB-aligned THP hugepage slabs, `jit_l0[2048]`, selective `0016`/`0017` oldspace invalidation), AVX2 page decode (`cpu_v3_avx2.c`), 2,048-page `IvoryDcache` with 13 decode-time superinstructions, split I/D map cache, pure-GPR x86-64-v3 ASM (`cpu_zen4_loop.S`), and portable C11 direct-threaded fallback (Zen 4 AVX-512 & cross-TU PHT SIMD probes retired after empirical profiling in favor of x86-64-v3 + inlined scalar PHT). Verified across `24` unit test suites and `4`-pair parallel lockstep (`test_diff_lockstep`) with COW-rewind bisection."
+body = "Strict-W^X basic-block x86-64 JIT (`IVORY_ACCEL=jit`, default on x86-64-v3+, `128 MiB` 2 MiB-aligned THP hugepage slabs, `jit_l0[2048]`, selective `0016`/`0017` oldspace invalidation), AVX2 page decode (`cpu_v3_avx2.c`), 2,048-page `IvoryDcache` with 13 decode-time superinstructions, split I/D map cache, pure-GPR x86-64-v3 ASM (`cpu_zen4_loop.S`), ARMv8.0-A + NEON ASM (`cpu_arm64_loop.S`), and portable C11 direct-threaded fallback (Zen 4 AVX-512 & cross-TU PHT SIMD probes retired after empirical profiling in favor of x86-64-v3 + inlined scalar PHT). Verified across `27` unit test suites and `4`-pair parallel lockstep (`test_diff_lockstep`) with COW-rewind bisection."
 
 [[hardwareBullets]]
 label = "Motherboard & I/O"
