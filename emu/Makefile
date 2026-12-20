@@ -178,8 +178,11 @@ CPU_CORE_SRCS := \
 	$(SRC_DIR)/cpu_decode.c \
 	$(SRC_DIR)/cpu_v3_avx2.c \
 	$(SRC_DIR)/cpu_arm64_neon.c \
+	$(SRC_DIR)/cpu_jit_x64_arena.c \
 	$(SRC_DIR)/cpu_jit_x64_stubs.c \
 	$(SRC_DIR)/cpu_jit_x64.c \
+	$(SRC_DIR)/cpu_jit_x64_analysis.c \
+	$(SRC_DIR)/cpu_jit_x64_emit.c \
 	$(SRC_DIR)/isa_stack.c \
 	$(SRC_DIR)/isa_arith.c \
 	$(SRC_DIR)/isa_lisp.c \
@@ -204,9 +207,15 @@ VME_CORE_SRCS := \
 
 FT_CORE_SRCS := \
 	$(SRC_DIR)/vme_framethrower.c \
+	$(SRC_DIR)/ft_vme_regs.c \
+	$(SRC_DIR)/ft_scanout.c \
 	$(SRC_DIR)/ft_hle.c \
 	$(SRC_DIR)/ft_asq_lle.c \
+	$(SRC_DIR)/ft_asq_dp.c \
+	$(SRC_DIR)/ft_asq_ipu.c \
 	$(SRC_DIR)/ft_asq_jit_x64.c \
+	$(SRC_DIR)/ft_asq_jit_arena.c \
+	$(SRC_DIR)/ft_asq_jit_emit.c \
 	$(SRC_DIR)/ft_dp_simd.c \
 	$(SRC_DIR)/ft_fpu_34082.c \
 	$(SRC_DIR)/ft_snapshot.c \
@@ -385,10 +394,10 @@ $(CORE_OBJ_DIR)/ft_dp_simd.o: $(SRC_DIR)/ft_dp_simd.c | $(CORE_OBJ_DIR)
 $(TEST_OBJ_DIR)/ft_dp_simd.o: $(SRC_DIR)/ft_dp_simd.c | $(TEST_OBJ_DIR)
 	$(CC) $(CFLAGS) $(DEP_FLAGS) $(V3_TU_FLAGS) -c -o $@ $<
 
-$(CORE_OBJ_DIR)/cpu_zen4_loop.o: $(SRC_DIR)/cpu_zen4_loop.S include/ivory_asm_offsets.h $(SRC_DIR)/asm_abi.h | $(CORE_OBJ_DIR)
+$(CORE_OBJ_DIR)/cpu_zen4_loop.o: $(SRC_DIR)/cpu_zen4_loop.S $(wildcard $(SRC_DIR)/asm_x64/*.inc) include/ivory_asm_offsets.h $(SRC_DIR)/asm_abi.h | $(CORE_OBJ_DIR)
 	$(CC) -Iinclude -I$(SRC_DIR) $(PIC_FLAGS) $(PORTABLE_CFLAGS) -g -c -o $@ $<
 
-$(TEST_OBJ_DIR)/cpu_zen4_loop.o: $(SRC_DIR)/cpu_zen4_loop.S include/ivory_asm_offsets.h $(SRC_DIR)/asm_abi.h | $(TEST_OBJ_DIR)
+$(TEST_OBJ_DIR)/cpu_zen4_loop.o: $(SRC_DIR)/cpu_zen4_loop.S $(wildcard $(SRC_DIR)/asm_x64/*.inc) include/ivory_asm_offsets.h $(SRC_DIR)/asm_abi.h | $(TEST_OBJ_DIR)
 	$(CC) -Iinclude -I$(SRC_DIR) $(PIC_FLAGS) $(PORTABLE_CFLAGS) -g -c -o $@ $<
 
 $(CORE_OBJ_DIR)/cpu_arm64_loop.o: $(SRC_DIR)/cpu_arm64_loop.S include/ivory_asm_offsets.h $(SRC_DIR)/asm_abi_arm64.h | $(CORE_OBJ_DIR)
@@ -424,11 +433,11 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(OBJ_DIR)
 $(BUILD_DIR)/test_loader$(EXE_EXT): $(TEST_DIR)/test_loader.c $(TEST_OBJ_DIR)/loader.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_loader.c $(TEST_OBJ_DIR)/loader.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_mem$(EXE_EXT): $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_arm64_neon.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_arm64_neon.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_mem$(EXE_EXT): $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_arm64_neon.o $(TEST_OBJ_DIR)/cpu_jit_x64_arena.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_mem.c $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_arm64_neon.o $(TEST_OBJ_DIR)/cpu_jit_x64_arena.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_cpu_core$(EXE_EXT): $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_arm64_neon.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_arm64_neon.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
+$(BUILD_DIR)/test_cpu_core$(EXE_EXT): $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_arm64_neon.o $(TEST_OBJ_DIR)/cpu_jit_x64_arena.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_OBJ_DIR)/cpu_jit_x64_analysis.o $(TEST_OBJ_DIR)/cpu_jit_x64_emit.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_cpu_core.c $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_arm64_neon.o $(TEST_OBJ_DIR)/cpu_jit_x64_arena.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_OBJ_DIR)/cpu_jit_x64_analysis.o $(TEST_OBJ_DIR)/cpu_jit_x64_emit.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
 
 $(BUILD_DIR)/test_isa_ops$(EXE_EXT): $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_isa_ops.c $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_BASE_LIBS)
