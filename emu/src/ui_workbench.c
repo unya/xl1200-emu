@@ -3543,32 +3543,75 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 }
             }
 
-            /* 4-Bus Selector Bar (IO0 SCSI, IO0 ESDI, IO1 SCSI, IO1 ESDI) */
-            mu_layout_row(ctx, 4, (int[]){ 154, 154, 154, -1 }, rh_btn);
-            {
-                static const char *const k_bus_names[4] = {
-                    "IO0 SCSI", "IO0 ESDI", "IO1 SCSI", "IO1 ESDI"
-                };
-                for (int b = 0; b < 4; b++) {
-                    char blbl[32];
-                    if (wb->setup_disk_bus == b) {
-                        snprintf(blbl, sizeof(blbl), "[%s (%u)]", k_bus_names[b], (unsigned)cnt_bus[b]);
-                    } else {
-                        snprintf(blbl, sizeof(blbl), "%s (%u)", k_bus_names[b], (unsigned)cnt_bus[b]);
+            int eff_io_boards = (wb->setup_io_boards >= 1 &&
+                                 wb->setup_io_boards <= (int)EMU_MACHINE_MAX_IO_BOARDS)
+                                    ? wb->setup_io_boards
+                                    : 1;
+            if (eff_io_boards < 2 && wb->setup_disk_bus >= 2) {
+                wb->setup_disk_bus = 0;
+            }
+
+            /* Dynamic bus selector reflecting configured I/O Boards (1..3) */
+            if (eff_io_boards < 2) {
+                mu_layout_row(ctx, 3, (int[]){ 154, 154, -1 }, rh_btn);
+                {
+                    static const char *const k_bus_names[2] = { "IO0 SCSI", "IO0 ESDI" };
+                    for (int b = 0; b < 2; b++) {
+                        char blbl[32];
+                        if (wb->setup_disk_bus == b) {
+                            snprintf(blbl, sizeof(blbl), "[%s (%u)]", k_bus_names[b], (unsigned)cnt_bus[b]);
+                        } else {
+                            snprintf(blbl, sizeof(blbl), "%s (%u)", k_bus_names[b], (unsigned)cnt_bus[b]);
+                        }
+                        if (mu_button(ctx, blbl)) {
+                            wb->setup_disk_bus = b;
+                        }
                     }
-                    if (mu_button(ctx, blbl)) {
-                        wb->setup_disk_bus = b;
+                    if (mu_button(ctx, "+ Enable IO1 (SCSI/ESDI)")) {
+                        wb->setup_io_boards = 2;
+                        wb->setup_disk_bus = 2;
+                    }
+                }
+            } else {
+                mu_layout_row(ctx, 4, (int[]){ 154, 154, 154, -1 }, rh_btn);
+                {
+                    static const char *const k_bus_names[4] = {
+                        "IO0 SCSI", "IO0 ESDI", "IO1 SCSI", "IO1 ESDI"
+                    };
+                    for (int b = 0; b < 4; b++) {
+                        char blbl[32];
+                        if (wb->setup_disk_bus == b) {
+                            snprintf(blbl, sizeof(blbl), "[%s (%u)]", k_bus_names[b], (unsigned)cnt_bus[b]);
+                        } else {
+                            snprintf(blbl, sizeof(blbl), "%s (%u)", k_bus_names[b], (unsigned)cnt_bus[b]);
+                        }
+                        if (mu_button(ctx, blbl)) {
+                            wb->setup_disk_bus = b;
+                        }
                     }
                 }
             }
 
             bool is_esdi = (wb->setup_disk_bus == 1 || wb->setup_disk_bus == 3);
             bool is_io1 = (wb->setup_disk_bus == 2 || wb->setup_disk_bus == 3);
-            const char *bus_hint =
-                (wb->setup_disk_bus == 0) ? "IO Board 0 SCSI Targets 0..6 (FEP7..13). Saved to .scm; apply live or on Power On." :
-                (wb->setup_disk_bus == 1) ? "IO Board 0 DP8466 ESDI Drives 1..7 (FEP0..6). Saved to .scm; apply live or on Power On." :
-                (wb->setup_disk_bus == 2) ? "IO Board 1 SCSI Targets 0..6 (FEP23..29). Attaching auto-enables I/O Boards >= 2." :
-                                            "IO Board 1 DP8466 ESDI Drives 1..7 (FEP16..22). Attaching auto-enables I/O Boards >= 2.";
+            char bus_hint[160];
+            if (wb->setup_disk_bus == 0) {
+                snprintf(bus_hint, sizeof(bus_hint),
+                         "IO Board 0 SCSI Targets 0..6 (FEP7..13) | Active I/O Boards: %d%s",
+                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth only)" : "");
+            } else if (wb->setup_disk_bus == 1) {
+                snprintf(bus_hint, sizeof(bus_hint),
+                         "IO Board 0 DP8466 ESDI Drives 1..7 (FEP0..6) | Active I/O Boards: %d%s",
+                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth only)" : "");
+            } else if (wb->setup_disk_bus == 2) {
+                snprintf(bus_hint, sizeof(bus_hint),
+                         "IO Board 1 SCSI Targets 0..6 (FEP23..29) | Active I/O Boards: %d%s",
+                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth only)" : "");
+            } else {
+                snprintf(bus_hint, sizeof(bus_hint),
+                         "IO Board 1 DP8466 ESDI Drives 1..7 (FEP16..22) | Active I/O Boards: %d%s",
+                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth only)" : "");
+            }
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
             mu_label(ctx, bus_hint);
 
@@ -3792,104 +3835,176 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
 
     if (mu_begin_window(ctx, "Disk & Image Tools", def_rect)) {
         mu_layout_row(ctx, 2, (int[]){ -230, -1 }, rh_btn);
-        mu_label(ctx, "Disk image assignments live in Machine Setup -> Disks & SCSI.");
-        if (mu_button(ctx, "Configure SCSI Disks...")) {
+        mu_label(ctx, "Disk assignments live in Machine Setup -> Disks & Storage.");
+        if (mu_button(ctx, "Configure Disks & Storage...")) {
             ui_open_setup_tab(wb, 2);
         }
 
-        if (mu_header_ex(ctx, "Attached SCSI Status", MU_OPT_EXPANDED)) {
-            int attached_count = 0;
-            for (uint8_t tid = 0U; tid < WD33C93_MAX_TARGETS; tid++) {
-                bool attached = false;
-                ScsiDeviceKind kind = SCSI_DEV_NONE;
-                bool ro = false;
-                bool ovl = false;
-                uint32_t ovl_blocks = 0U;
-                uint64_t size_bytes = 0U;
-                char base_p[512] = "";
-
-                if (wb->host.board) {
-                    wb_lock(wb);
-                    const ScsiDiskTarget *t = &wb->host.board->scsi.targets[tid];
-                    attached = t->attached;
-                    kind = t->kind;
-                    ro = t->read_only;
-                    ovl = t->overlay_enabled;
-                    ovl_blocks = t->overlay_count;
-                    size_bytes = t->size_bytes;
-                    if (wb->host.dbg) {
-                        snprintf(base_p, sizeof(base_p), "%s", wb->host.dbg->scsi_base_paths[tid]);
-                    }
-                    wb_unlock(wb);
+        {
+            uint32_t eff_io = (wb->host.cfg && wb->host.cfg->io_boards >= 1U &&
+                               wb->host.cfg->io_boards <= EMU_MACHINE_MAX_IO_BOARDS)
+                                  ? wb->host.cfg->io_boards
+                                  : 1U;
+            if (wb->host.board && wb->host.core_loader && wb->host.core_loader->api &&
+                wb->host.core_loader->api->merlin_io_slot_enabled) {
+                wb_lock(wb);
+                if (wb->host.core_loader->api->merlin_io_slot_enabled(wb->host.board, 2U)) {
+                    eff_io = 3U;
+                } else if (wb->host.core_loader->api->merlin_io_slot_enabled(wb->host.board, 1U) &&
+                           eff_io < 2U) {
+                    eff_io = 2U;
                 }
-                if (!attached) {
-                    continue;
-                }
-                attached_count++;
-
-                const char *kstr = kind == SCSI_DEV_CDROM ? "CD-ROM"
-                                 : kind == SCSI_DEV_TAPE  ? "Tape"
-                                                          : "Disk";
-                char row_lbl[200];
-                if (ovl) {
-                    snprintf(row_lbl, sizeof(row_lbl), "ID %u (FEP %u) %-6s %s [OVL:%u blk, %" PRIu64 "MB]",
-                             (unsigned)tid, (unsigned)(7U + tid), kstr,
-                             path_basename(base_p), (unsigned)ovl_blocks,
-                             size_bytes / (UINT64_C(1024) * UINT64_C(1024)));
-                } else {
-                    snprintf(row_lbl, sizeof(row_lbl), "ID %u (FEP %u) %-6s %s [%s, %" PRIu64 "MB]",
-                             (unsigned)tid, (unsigned)(7U + tid), kstr,
-                             path_basename(base_p), ro ? "RO" : "RW",
-                             size_bytes / (UINT64_C(1024) * UINT64_C(1024)));
-                }
-
-                mu_push_id(ctx, &tid, (int)sizeof(tid));
-                if (ovl) {
-                    mu_layout_row(ctx, 3, (int[]){ -250, 120, -1 }, rh_inp);
-                    mu_label(ctx, row_lbl);
-                    bool arm_c = (wb->confirm_commit_tid == (int)tid);
-                    if (mu_button(ctx, arm_c ? "Sure Commit?" : "Commit Ovl")) {
-                        if (!arm_c) {
-                            wb->confirm_commit_tid = (int)tid;
-                            wb->confirm_reset_tid = -1;
-                        } else {
-                            char err[256] = "";
-                            wb_lock(wb);
-                            IvoryStatus st = scsi_overlay_commit_to_base(wb->host.dbg,
-                                                                         wb->host.board,
-                                                                         tid, err, sizeof(err));
-                            wb_unlock(wb);
-                            wb->confirm_commit_tid = -1;
-                            wb_set_status(wb, (st == IVORY_OK) ? "Committed overlay to base"
-                                                               : (err[0] ? err : "Commit failed"));
-                        }
-                    }
-                    bool arm_r = (wb->confirm_reset_tid == (int)tid);
-                    if (mu_button(ctx, arm_r ? "Sure Reset?" : "Reset Ovl")) {
-                        if (!arm_r) {
-                            wb->confirm_reset_tid = (int)tid;
-                            wb->confirm_commit_tid = -1;
-                        } else {
-                            char err[256] = "";
-                            wb_lock(wb);
-                            IvoryStatus st = scsi_overlay_reset(wb->host.dbg,
-                                                                wb->host.board,
-                                                                tid, err, sizeof(err));
-                            wb_unlock(wb);
-                            wb->confirm_reset_tid = -1;
-                            wb_set_status(wb, (st == IVORY_OK) ? "Overlay reset"
-                                                               : (err[0] ? err : "Reset failed"));
-                        }
-                    }
-                } else {
-                    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
-                    mu_label(ctx, row_lbl);
-                }
-                mu_pop_id(ctx);
+                wb_unlock(wb);
             }
-            if (attached_count == 0) {
-                mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
-                mu_label(ctx, "(No SCSI targets currently attached)");
+            char hdr_lbl[128];
+            snprintf(hdr_lbl, sizeof(hdr_lbl),
+                     "Attached Storage Status (%u I/O Board%s: %s)",
+                     (unsigned)eff_io, (eff_io == 1U) ? "" : "s",
+                     (eff_io == 1U) ? "IO0 SCSI/ESDI"
+                   : (eff_io == 2U) ? "IO0 + IO1 SCSI/ESDI"
+                                    : "IO0 + IO1 Storage, IO2 Eth");
+            if (mu_header_ex(ctx, hdr_lbl, MU_OPT_EXPANDED)) {
+                int attached_count = 0;
+                for (uint8_t tid = 0U; tid < WD33C93_MAX_TARGETS; tid++) {
+                    bool attached = false;
+                    ScsiDeviceKind kind = SCSI_DEV_NONE;
+                    bool ro = false;
+                    bool ovl = false;
+                    uint32_t ovl_blocks = 0U;
+                    uint64_t size_bytes = 0U;
+                    char base_p[512] = "";
+
+                    if (wb->host.board) {
+                        wb_lock(wb);
+                        const ScsiDiskTarget *t = &wb->host.board->scsi.targets[tid];
+                        attached = t->attached;
+                        kind = t->kind;
+                        ro = t->read_only;
+                        ovl = t->overlay_enabled;
+                        ovl_blocks = t->overlay_count;
+                        size_bytes = t->size_bytes;
+                        if (wb->host.dbg) {
+                            snprintf(base_p, sizeof(base_p), "%s", wb->host.dbg->scsi_base_paths[tid]);
+                        }
+                        wb_unlock(wb);
+                    }
+                    if (!attached) {
+                        continue;
+                    }
+                    attached_count++;
+
+                    const char *kstr = kind == SCSI_DEV_CDROM ? "CD-ROM"
+                                     : kind == SCSI_DEV_TAPE  ? "Tape"
+                                                              : "Disk";
+                    char row_lbl[200];
+                    if (ovl) {
+                        snprintf(row_lbl, sizeof(row_lbl), "IO0 SCSI %u (F%u) %-6s %.64s [OVL:%u blk, %" PRIu64 "MB]",
+                                 (unsigned)tid, (unsigned)(7U + tid), kstr,
+                                 path_basename(base_p), (unsigned)ovl_blocks,
+                                 size_bytes / (UINT64_C(1024) * UINT64_C(1024)));
+                    } else {
+                        snprintf(row_lbl, sizeof(row_lbl), "IO0 SCSI %u (F%u) %-6s %.64s [%s, %" PRIu64 "MB]",
+                                 (unsigned)tid, (unsigned)(7U + tid), kstr,
+                                 path_basename(base_p), ro ? "RO" : "RW",
+                                 size_bytes / (UINT64_C(1024) * UINT64_C(1024)));
+                    }
+
+                    mu_push_id(ctx, &tid, (int)sizeof(tid));
+                    if (ovl) {
+                        mu_layout_row(ctx, 3, (int[]){ -250, 120, -1 }, rh_inp);
+                        mu_label(ctx, row_lbl);
+                        bool arm_c = (wb->confirm_commit_tid == (int)tid);
+                        if (mu_button(ctx, arm_c ? "Sure Commit?" : "Commit Ovl")) {
+                            if (!arm_c) {
+                                wb->confirm_commit_tid = (int)tid;
+                                wb->confirm_reset_tid = -1;
+                            } else {
+                                char err[256] = "";
+                                wb_lock(wb);
+                                IvoryStatus st = scsi_overlay_commit_to_base(wb->host.dbg,
+                                                                             wb->host.board,
+                                                                             tid, err, sizeof(err));
+                                wb_unlock(wb);
+                                wb->confirm_commit_tid = -1;
+                                wb_set_status(wb, (st == IVORY_OK) ? "Committed overlay to base"
+                                                                   : (err[0] ? err : "Commit failed"));
+                            }
+                        }
+                        bool arm_r = (wb->confirm_reset_tid == (int)tid);
+                        if (mu_button(ctx, arm_r ? "Sure Reset?" : "Reset Ovl")) {
+                            if (!arm_r) {
+                                wb->confirm_reset_tid = (int)tid;
+                                wb->confirm_commit_tid = -1;
+                            } else {
+                                char err[256] = "";
+                                wb_lock(wb);
+                                IvoryStatus st = scsi_overlay_reset(wb->host.dbg,
+                                                                    wb->host.board,
+                                                                    tid, err, sizeof(err));
+                                wb_unlock(wb);
+                                wb->confirm_reset_tid = -1;
+                                wb_set_status(wb, (st == IVORY_OK) ? "Overlay reset"
+                                                                   : (err[0] ? err : "Reset failed"));
+                            }
+                        }
+                    } else {
+                        mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                        mu_label(ctx, row_lbl);
+                    }
+                    mu_pop_id(ctx);
+                }
+                if (wb->host.cfg) {
+                    /* IO0 ESDI Drives 1..7 */
+                    for (uint8_t i = 0U; i < (uint8_t)EMU_MACHINE_MAX_ESDI; i++) {
+                        const EmuMachineScsiCfg *ec = &wb->host.cfg->esdi[i];
+                        if (ec->kind == SCSI_DEV_NONE || ec->path[0] == '\0') {
+                            continue;
+                        }
+                        attached_count++;
+                        char row_lbl[200];
+                        snprintf(row_lbl, sizeof(row_lbl), "IO0 ESDI %u (F%u) Disk   %.64s [%s]",
+                                 (unsigned)(i + 1U), (unsigned)i, path_basename(ec->path),
+                                 ec->overlay_enabled ? "OVL" : (ec->read_only ? "RO" : "RW"));
+                        mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                        mu_label(ctx, row_lbl);
+                    }
+                    /* IO1 SCSI & IO1 ESDI when I/O Boards >= 2 */
+                    if (eff_io >= 2U) {
+                        for (uint8_t tid = 0U; tid < (uint8_t)EMU_MACHINE_MAX_SCSI; tid++) {
+                            const EmuMachineScsiCfg *sc = &wb->host.cfg->io1_scsi[tid];
+                            if (sc->kind == SCSI_DEV_NONE || sc->path[0] == '\0') {
+                                continue;
+                            }
+                            attached_count++;
+                            const char *kstr = sc->kind == SCSI_DEV_CDROM ? "CD-ROM"
+                                             : sc->kind == SCSI_DEV_TAPE  ? "Tape"
+                                                                          : "Disk";
+                            char row_lbl[200];
+                            snprintf(row_lbl, sizeof(row_lbl), "IO1 SCSI %u (F%u) %-6s %.64s [%s]",
+                                     (unsigned)tid, (unsigned)(23U + tid), kstr, path_basename(sc->path),
+                                     sc->overlay_enabled ? "OVL" : (sc->read_only ? "RO" : "RW"));
+                            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                            mu_label(ctx, row_lbl);
+                        }
+                        for (uint8_t i = 0U; i < (uint8_t)EMU_MACHINE_MAX_ESDI; i++) {
+                            const EmuMachineScsiCfg *ec = &wb->host.cfg->io1_esdi[i];
+                            if (ec->kind == SCSI_DEV_NONE || ec->path[0] == '\0') {
+                                continue;
+                            }
+                            attached_count++;
+                            char row_lbl[200];
+                            snprintf(row_lbl, sizeof(row_lbl), "IO1 ESDI %u (F%u) Disk   %.64s [%s]",
+                                     (unsigned)(i + 1U), (unsigned)(16U + i), path_basename(ec->path),
+                                     ec->overlay_enabled ? "OVL" : (ec->read_only ? "RO" : "RW"));
+                            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                            mu_label(ctx, row_lbl);
+                        }
+                    }
+                }
+                if (attached_count == 0) {
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                    mu_label(ctx, "(No SCSI or ESDI disks currently attached)");
+                }
             }
         }
 
