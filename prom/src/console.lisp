@@ -291,63 +291,114 @@
   (finish-call-n :effect 1)
   (ret-fixnum 0))
 
-;;; (console-decode-slb-key slb-code) — map XL1200 SLB KEY_DOWN code to ASCII
-;;; Returns '0'..'6', 13 (Return), 32 (Space/other printable), 27 (Escape), or 0 (modifier-only)
+;;; Full 88-entry XL1200 SLB KEY_DOWN scancode (0..87, octal #o000..#o127) -> ASCII table.
+;;; 0 = pure modifier or non-ASCII function key (ignored so Shift/Ctrl/Meta don't interrupt).
+(:align-word)
+(:label slb-key-table)
+(word :cdr :next :dtp :fixnum :data   0) ; #o000 LOCAL
+(word :cdr :next :dtp :fixnum :data   0) ; #o001 CAPS-LOCK
+(word :cdr :next :dtp :fixnum :data   0) ; #o002 L-HYPER
+(word :cdr :next :dtp :fixnum :data   0) ; #o003 L-META
+(word :cdr :next :dtp :fixnum :data   0) ; #o004 R-CTRL
+(word :cdr :next :dtp :fixnum :data   0) ; #o005 R-SUPER
+(word :cdr :next :dtp :fixnum :data   0) ; #o006 SCROLL
+(word :cdr :next :dtp :fixnum :data   0) ; #o007 MODE-LOCK
+(word :cdr :next :dtp :fixnum :data   0) ; #o010 SELECT
+(word :cdr :next :dtp :fixnum :data   0) ; #o011 L-SYMBOL
+(word :cdr :next :dtp :fixnum :data   0) ; #o012 L-SUPER
+(word :cdr :next :dtp :fixnum :data   0) ; #o013 L-CTRL
+(word :cdr :next :dtp :fixnum :data  32) ; #o014 SPACE
+(word :cdr :next :dtp :fixnum :data   0) ; #o015 R-META
+(word :cdr :next :dtp :fixnum :data   0) ; #o016 R-HYPER
+(word :cdr :next :dtp :fixnum :data   0) ; #o017 END
+(word :cdr :next :dtp :fixnum :data  90) ; #o020 'Z'
+(word :cdr :next :dtp :fixnum :data  67) ; #o021 'C'
+(word :cdr :next :dtp :fixnum :data  66) ; #o022 'B'
+(word :cdr :next :dtp :fixnum :data  77) ; #o023 'M'
+(word :cdr :next :dtp :fixnum :data  46) ; #o024 '.'
+(word :cdr :next :dtp :fixnum :data   0) ; #o025 R-SHIFT
+(word :cdr :next :dtp :fixnum :data   0) ; #o026 REPEAT
+(word :cdr :next :dtp :fixnum :data  27) ; #o027 ABORT -> ESC
+(word :cdr :next :dtp :fixnum :data   0) ; #o030 L-SHIFT
+(word :cdr :next :dtp :fixnum :data  88) ; #o031 'X'
+(word :cdr :next :dtp :fixnum :data  86) ; #o032 'V'
+(word :cdr :next :dtp :fixnum :data  78) ; #o033 'N'
+(word :cdr :next :dtp :fixnum :data  44) ; #o034 ','
+(word :cdr :next :dtp :fixnum :data  47) ; #o035 '/'
+(word :cdr :next :dtp :fixnum :data   0) ; #o036 R-SYMBOL
+(word :cdr :next :dtp :fixnum :data  63) ; #o037 HELP -> '?'
+(word :cdr :next :dtp :fixnum :data 127) ; #o040 RUBOUT
+(word :cdr :next :dtp :fixnum :data  83) ; #o041 'S'
+(word :cdr :next :dtp :fixnum :data  70) ; #o042 'F'
+(word :cdr :next :dtp :fixnum :data  72) ; #o043 'H'
+(word :cdr :next :dtp :fixnum :data  75) ; #o044 'K'
+(word :cdr :next :dtp :fixnum :data  59) ; #o045 ';'
+(word :cdr :next :dtp :fixnum :data  13) ; #o046 RETURN
+(word :cdr :next :dtp :fixnum :data   0) ; #o047 COMPLETE
+(word :cdr :next :dtp :fixnum :data   0) ; #o050 NETWORK
+(word :cdr :next :dtp :fixnum :data  65) ; #o051 'A'
+(word :cdr :next :dtp :fixnum :data  68) ; #o052 'D'
+(word :cdr :next :dtp :fixnum :data  71) ; #o053 'G'
+(word :cdr :next :dtp :fixnum :data  74) ; #o054 'J'
+(word :cdr :next :dtp :fixnum :data  76) ; #o055 'L'
+(word :cdr :next :dtp :fixnum :data  39) ; #o056 "'"
+(word :cdr :next :dtp :fixnum :data  10) ; #o057 LINE
+(word :cdr :next :dtp :fixnum :data   0) ; #o060 FUNCTION
+(word :cdr :next :dtp :fixnum :data  87) ; #o061 'W'
+(word :cdr :next :dtp :fixnum :data  82) ; #o062 'R'
+(word :cdr :next :dtp :fixnum :data  89) ; #o063 'Y'
+(word :cdr :next :dtp :fixnum :data  73) ; #o064 'I'
+(word :cdr :next :dtp :fixnum :data  80) ; #o065 'P'
+(word :cdr :next :dtp :fixnum :data  41) ; #o066 ')'
+(word :cdr :next :dtp :fixnum :data   0) ; #o067 PAGE
+(word :cdr :next :dtp :fixnum :data   9) ; #o070 TAB
+(word :cdr :next :dtp :fixnum :data  81) ; #o071 'Q'
+(word :cdr :next :dtp :fixnum :data  69) ; #o072 'E'
+(word :cdr :next :dtp :fixnum :data  84) ; #o073 'T'
+(word :cdr :next :dtp :fixnum :data  85) ; #o074 'U'
+(word :cdr :next :dtp :fixnum :data  79) ; #o075 'O'
+(word :cdr :next :dtp :fixnum :data  40) ; #o076 '('
+(word :cdr :next :dtp :fixnum :data   8) ; #o077 BACKSPACE
+(word :cdr :next :dtp :fixnum :data  58) ; #o100 ':'
+(word :cdr :next :dtp :fixnum :data  50) ; #o101 '2'
+(word :cdr :next :dtp :fixnum :data  52) ; #o102 '4'
+(word :cdr :next :dtp :fixnum :data  54) ; #o103 '6'
+(word :cdr :next :dtp :fixnum :data  56) ; #o104 '8'
+(word :cdr :next :dtp :fixnum :data  48) ; #o105 '0'
+(word :cdr :next :dtp :fixnum :data  61) ; #o106 '='
+(word :cdr :next :dtp :fixnum :data  92) ; #o107 '\'
+(word :cdr :next :dtp :fixnum :data  49) ; #o110 '1'
+(word :cdr :next :dtp :fixnum :data  51) ; #o111 '3'
+(word :cdr :next :dtp :fixnum :data  53) ; #o112 '5'
+(word :cdr :next :dtp :fixnum :data  55) ; #o113 '7'
+(word :cdr :next :dtp :fixnum :data  57) ; #o114 '9'
+(word :cdr :next :dtp :fixnum :data  45) ; #o115 '-'
+(word :cdr :next :dtp :fixnum :data  96) ; #o116 '`'
+(word :cdr :next :dtp :fixnum :data 124) ; #o117 '|'
+(word :cdr :next :dtp :fixnum :data  27) ; #o120 ESCAPE
+(word :cdr :next :dtp :fixnum :data   0) ; #o121 REFRESH
+(word :cdr :next :dtp :fixnum :data   0) ; #o122 SQUARE
+(word :cdr :next :dtp :fixnum :data   0) ; #o123 CIRCLE
+(word :cdr :next :dtp :fixnum :data   0) ; #o124 TRIANGLE
+(word :cdr :next :dtp :fixnum :data   0) ; #o125 CLEAR-INPUT
+(word :cdr :next :dtp :fixnum :data   0) ; #o126 SUSPEND
+(word :cdr :next :dtp :fixnum :data   0) ; #o127 RESUME
+
+;;; (console-decode-slb-key slb-code) — map XL1200 SLB KEY_DOWN code (0..87) to ASCII
+;;; Returns ASCII (>0) for printable/control keys (uppercase A-Z, 0-9, Return, Esc, etc.),
+;;; or 0 for pure modifiers and unmapped function keys.
 (defproc console-decode-slb-key (1 1)
   (push (fp 2))
-  (equal-number (imm #o105)) ; '0'
-  (branch-false csk-1)
-  (ret-fixnum 48)
-(:label csk-1)
-  (push (fp 2))
-  (equal-number (imm #o110)) ; '1'
-  (branch-false csk-2)
-  (ret-fixnum 49)
-(:label csk-2)
-  (push (fp 2))
-  (equal-number (imm #o101)) ; '2'
-  (branch-false csk-3)
-  (ret-fixnum 50)
-(:label csk-3)
-  (push (fp 2))
-  (equal-number (imm #o111)) ; '3'
-  (branch-false csk-4)
-  (ret-fixnum 51)
-(:label csk-4)
-  (push (fp 2))
-  (equal-number (imm #o102)) ; '4'
-  (branch-false csk-5)
-  (ret-fixnum 52)
-(:label csk-5)
-  (push (fp 2))
-  (equal-number (imm #o112)) ; '5'
-  (branch-false csk-6)
-  (ret-fixnum 53)
-(:label csk-6)
-  (push (fp 2))
-  (equal-number (imm #o103)) ; '6'
-  (branch-false csk-ret)
-  (ret-fixnum 54)
-(:label csk-ret)
-  (push (fp 2))
-  (equal-number (imm #o046)) ; Return
-  (branch-false csk-esc)
-  (ret-fixnum 13)
-(:label csk-esc)
-  (push (fp 2))
-  (equal-number (imm #o120)) ; Escape
-  (branch-false csk-mod)
-  (ret-fixnum 27)
-(:label csk-mod)
-  ;; Ignore pure modifier keys (Shift 0o25/0o30, Ctrl 0o04/0o13, Meta 0o03/0o15, Super 0o05/0o12, Hyper 0o02/0o16)
-  (push (fp 2))
-  (equal-number (imm #o025))
+  (minusp (sp-pop))
   (branch-true csk-ignore)
   (push (fp 2))
-  (equal-number (imm #o030))
-  (branch-true csk-ignore)
-  ;; Any other key (Space, letters, etc.) -> return Space (32) to interrupt countdown
-  (ret-fixnum 32)
+  (lessp (imm 88))
+  (branch-false csk-ignore)
+  (push-locative slb-key-table)
+  (push (fp 2))
+  (pointer-plus (sp-pop))
+  (memory-read (imm #x2C0))
+  (ret-tos)
 (:label csk-ignore)
   (ret-fixnum 0))
 
