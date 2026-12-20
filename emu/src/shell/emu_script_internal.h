@@ -20,7 +20,7 @@
 #include "ivory_snapshot.h"
 #include "ivory_sym_walk.h"
 
-#include "../vendor/s7/s7.h"
+#include "s7.h"
 
 #include <ctype.h>
 #include <errno.h>
