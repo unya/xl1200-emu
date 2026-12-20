@@ -519,6 +519,17 @@ static bool parse_scsi_entry(s7_scheme *sc, EmuScriptCtx *ctx, EmuMachineConfig 
             }
         } else if (kw_eq(sc, k, "read-only")) {
             scfg.read_only = s7_boolean(sc, v);
+        } else if (kw_eq(sc, k, "slot")) {
+            if (!s7_is_integer(v) || (s7_integer(v) != 0 && s7_integer(v) != 1)) {
+                return false;
+            }
+            if (s7_integer(v) == 1) {
+                cfg->io1_scsi[tid] = scfg;
+                if (cfg->io_boards < 2U) {
+                    cfg->io_boards = 2U;
+                }
+                return true;
+            }
         } else {
             return false;
         }
@@ -1110,6 +1121,26 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
                                                    "valid SCSI spec");
                 }
             }
+        } else if (kw_eq(sc, k, "io1-scsi")) {
+            if (!s7_is_list(sc, v)) {
+                return s7_wrong_type_arg_error(sc, "define-machine :io1-scsi", 0, v, "list");
+            }
+            for (s7_pointer it = v; s7_is_pair(it); it = s7_cdr(it)) {
+                EmuMachineConfig sub = tmp;
+                memset(sub.scsi, 0, sizeof(sub.scsi));
+                if (!parse_scsi_entry(sc, ctx, &sub, s7_car(it))) {
+                    return s7_wrong_type_arg_error(sc, "define-machine :io1-scsi", 0, s7_car(it),
+                                                   "valid IO1 SCSI spec");
+                }
+                for (uint32_t j = 0U; j < EMU_MACHINE_MAX_SCSI; j++) {
+                    if (sub.scsi[j].kind != SCSI_DEV_NONE || sub.scsi[j].path[0] != '\0') {
+                        tmp.io1_scsi[j] = sub.scsi[j];
+                        if (tmp.io_boards < 2U) {
+                            tmp.io_boards = 2U;
+                        }
+                    }
+                }
+            }
         } else if (kw_eq(sc, k, "esdi-disks") || kw_eq(sc, k, "esdi")) {
             if (!s7_is_list(sc, v)) {
                 return s7_wrong_type_arg_error(sc, "define-machine :esdi-disks", 0, v, "list");
@@ -1541,6 +1572,49 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
                     }
                     fputc(')', fp);
                 }
+            }
+            fputs(")\n", fp);
+        }
+    }
+    {
+        bool any_io1_scsi = false;
+        for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
+            if (cfg->io1_scsi[i].kind != SCSI_DEV_NONE && cfg->io1_scsi[i].path[0] != '\0') {
+                any_io1_scsi = true;
+                break;
+            }
+        }
+        if (any_io1_scsi) {
+            fputs("  :io1-scsi     '(", fp);
+            bool first_io1 = true;
+            for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
+                const EmuMachineScsiCfg *sc = &cfg->io1_scsi[i];
+                if (sc->kind == SCSI_DEV_NONE || sc->path[0] == '\0') {
+                    continue;
+                }
+                if (!first_io1) {
+                    fputs("\n                    ", fp);
+                }
+                first_io1 = false;
+                const char *kstr = (sc->kind == SCSI_DEV_CDROM) ? ":cdrom"
+                                 : (sc->kind == SCSI_DEV_TAPE)  ? ":tape"
+                                                                : ":disk";
+                fprintf(fp, "(%u %s ", (unsigned)i, kstr);
+                append_escaped_scm_str(fp, sc->path);
+                if (sc->kind == SCSI_DEV_DISK) {
+                    if (sc->overlay_enabled) {
+                        fputs(" :mode :overlay", fp);
+                        if (sc->overlay_path[0] != '\0') {
+                            fputs(" :overlay ", fp);
+                            append_escaped_scm_str(fp, sc->overlay_path);
+                        }
+                    } else {
+                        fprintf(fp, " :mode %s", sc->read_only ? ":ro" : ":rw");
+                    }
+                } else if (sc->kind == SCSI_DEV_TAPE) {
+                    fprintf(fp, " :mode %s", sc->read_only ? ":ro" : ":rw");
+                }
+                fputc(')', fp);
             }
             fputs(")\n", fp);
         }

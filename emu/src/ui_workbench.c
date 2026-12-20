@@ -318,7 +318,11 @@ struct UiWorkbench {
     int             setup_audio_volume;
     bool            audio_muted_fallback;
     int             video_target_head; /* 0 = B&W console, 1 = Color head 1 */
+    int             setup_disk_bus;    /* 0=IO0 SCSI, 1=IO0 ESDI, 2=IO1 SCSI, 3=IO1 ESDI */
     EmuMachineScsiCfg setup_scsi[EMU_MACHINE_MAX_SCSI];
+    EmuMachineScsiCfg setup_esdi[EMU_MACHINE_MAX_ESDI];
+    EmuMachineScsiCfg setup_io1_scsi[EMU_MACHINE_MAX_SCSI];
+    EmuMachineScsiCfg setup_io1_esdi[EMU_MACHINE_MAX_ESDI];
 
     /* Media Manager staging state */
     int             confirm_commit_tid;
@@ -643,6 +647,11 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     }
     for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
         wb->setup_scsi[i] = c->scsi[i];
+        wb->setup_io1_scsi[i] = c->io1_scsi[i];
+    }
+    for (uint32_t i = 0U; i < EMU_MACHINE_MAX_ESDI; i++) {
+        wb->setup_esdi[i] = c->esdi[i];
+        wb->setup_io1_esdi[i] = c->io1_esdi[i];
     }
     wb->setup_staged = true;
 }
@@ -747,32 +756,67 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     c->audio_volume = (wb->setup_audio_volume >= 0 && wb->setup_audio_volume <= 100)
                           ? (uint32_t)wb->setup_audio_volume
                           : XL1200_AUDIO_DEFAULT_VOLUME;
+    bool any_io1_disk = false;
     for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
-        EmuMachineScsiCfg sc = wb->setup_scsi[i];
-        if (sc.path[0] == '\0') {
-            sc.kind = SCSI_DEV_NONE;
-            sc.overlay_enabled = false;
-            sc.overlay_path[0] = '\0';
-            sc.read_only = false;
-        } else if (sc.kind == SCSI_DEV_NONE) {
-            sc.kind = infer_scsi_kind_for_path((uint8_t)i, sc.path);
+        for (uint32_t slot = 0U; slot < 2U; slot++) {
+            EmuMachineScsiCfg *src = (slot == 0U) ? &wb->setup_scsi[i] : &wb->setup_io1_scsi[i];
+            EmuMachineScsiCfg *dst = (slot == 0U) ? &c->scsi[i] : &c->io1_scsi[i];
+            EmuMachineScsiCfg sc = *src;
+            if (sc.path[0] == '\0') {
+                sc.kind = SCSI_DEV_NONE;
+                sc.overlay_enabled = false;
+                sc.overlay_path[0] = '\0';
+                sc.read_only = false;
+            } else if (sc.kind == SCSI_DEV_NONE) {
+                sc.kind = infer_scsi_kind_for_path((uint8_t)i, sc.path);
+                if (sc.kind == SCSI_DEV_CDROM) {
+                    sc.read_only = true;
+                    sc.overlay_enabled = false;
+                }
+            }
             if (sc.kind == SCSI_DEV_CDROM) {
                 sc.read_only = true;
                 sc.overlay_enabled = false;
+                sc.overlay_path[0] = '\0';
+            } else if (sc.kind == SCSI_DEV_TAPE) {
+                sc.overlay_enabled = false;
+                sc.overlay_path[0] = '\0';
+            } else if (sc.kind == SCSI_DEV_DISK && sc.overlay_enabled) {
+                sc.read_only = false;
             }
+            if (slot == 1U && sc.kind != SCSI_DEV_NONE && sc.path[0] != '\0') {
+                any_io1_disk = true;
+            }
+            *dst = sc;
+            *src = sc;
         }
-        if (sc.kind == SCSI_DEV_CDROM) {
-            sc.read_only = true;
-            sc.overlay_enabled = false;
-            sc.overlay_path[0] = '\0';
-        } else if (sc.kind == SCSI_DEV_TAPE) {
-            sc.overlay_enabled = false;
-            sc.overlay_path[0] = '\0';
-        } else if (sc.kind == SCSI_DEV_DISK && sc.overlay_enabled) {
-            sc.read_only = false;
+    }
+    for (uint32_t i = 0U; i < EMU_MACHINE_MAX_ESDI; i++) {
+        for (uint32_t slot = 0U; slot < 2U; slot++) {
+            EmuMachineScsiCfg *src = (slot == 0U) ? &wb->setup_esdi[i] : &wb->setup_io1_esdi[i];
+            EmuMachineScsiCfg *dst = (slot == 0U) ? &c->esdi[i] : &c->io1_esdi[i];
+            EmuMachineScsiCfg ec = *src;
+            if (ec.path[0] == '\0') {
+                ec.kind = SCSI_DEV_NONE;
+                ec.overlay_enabled = false;
+                ec.overlay_path[0] = '\0';
+                ec.read_only = false;
+            } else {
+                ec.kind = SCSI_DEV_DISK;
+                if (ec.overlay_enabled) {
+                    ec.read_only = false;
+                }
+            }
+            if (slot == 1U && ec.kind != SCSI_DEV_NONE && ec.path[0] != '\0') {
+                any_io1_disk = true;
+            }
+            *dst = ec;
+            *src = ec;
         }
-        c->scsi[i] = sc;
-        wb->setup_scsi[i] = sc;
+    }
+    if (any_io1_disk && c->io_boards < 2U) {
+        c->io_boards = 2U;
+        wb->setup_io_boards = 2;
     }
     c->has_machine_def = true;
 }
@@ -1245,11 +1289,88 @@ static void ui_apply_setup_scsi_live(UiWorkbench *wb) {
             }
         }
     }
+    /* Apply IO0 ESDI drives 1..7 live */
+    if (api->merlin_esdi_attach_disk && api->merlin_esdi_detach_disk) {
+        for (uint8_t i = 0U; i < (uint8_t)EMU_MACHINE_MAX_ESDI; i++) {
+            const EmuMachineScsiCfg *ec = &wb->host.cfg->esdi[i];
+            uint8_t did = (uint8_t)(i + 1U);
+            if (ec->kind == SCSI_DEV_NONE || ec->path[0] == '\0') {
+                api->merlin_esdi_detach_disk(wb->host.board, 0U, did);
+                continue;
+            }
+            IvoryStatus st = IVORY_ERR_INVALID_ARG;
+            if (ec->overlay_enabled && api->merlin_esdi_attach_disk_overlay) {
+                const char *ovl = ec->overlay_path[0] ? ec->overlay_path : NULL;
+                st = api->merlin_esdi_attach_disk_overlay(wb->host.board, 0U, 0U, did,
+                                                          ec->path, ovl);
+            } else {
+                st = api->merlin_esdi_attach_disk(wb->host.board, 0U, 0U, did,
+                                                  ec->path, ec->read_only);
+            }
+            if (st != IVORY_OK && first_err[0] == '\0') {
+                snprintf(first_err, sizeof(first_err), "IO0 ESDI %u: %s",
+                         (unsigned)did, debug_ctl_status_name(st));
+            }
+        }
+    }
+    /* Apply IO1 SCSI & IO1 ESDI when I/O Boards >= 2 */
+    if (wb->host.cfg->io_boards >= 2U && api->merlin_io_enable_slot) {
+        (void)api->merlin_io_enable_slot(wb->host.board, 1U, true);
+        for (uint8_t tid = 0U; tid < (uint8_t)EMU_MACHINE_MAX_SCSI; tid++) {
+            const EmuMachineScsiCfg *sc = &wb->host.cfg->io1_scsi[tid];
+            if (sc->kind == SCSI_DEV_NONE || sc->path[0] == '\0') {
+                continue;
+            }
+            IvoryStatus st = IVORY_ERR_INVALID_ARG;
+            if (sc->kind == SCSI_DEV_DISK) {
+                if (sc->overlay_enabled && api->merlin_io_attach_scsi_disk_overlay) {
+                    const char *ovl = sc->overlay_path[0] ? sc->overlay_path : NULL;
+                    st = api->merlin_io_attach_scsi_disk_overlay(wb->host.board, 1U, tid,
+                                                                 sc->path, ovl);
+                } else if (api->merlin_io_attach_scsi_disk) {
+                    st = api->merlin_io_attach_scsi_disk(wb->host.board, 1U, tid,
+                                                         sc->path, sc->read_only);
+                }
+            } else if (sc->kind == SCSI_DEV_CDROM && api->merlin_io_attach_scsi_cdrom) {
+                st = api->merlin_io_attach_scsi_cdrom(wb->host.board, 1U, tid, sc->path);
+            } else if (sc->kind == SCSI_DEV_TAPE && api->merlin_io_attach_scsi_tape) {
+                st = api->merlin_io_attach_scsi_tape(wb->host.board, 1U, tid,
+                                                     sc->path, sc->read_only);
+            }
+            if (st != IVORY_OK && first_err[0] == '\0') {
+                snprintf(first_err, sizeof(first_err), "IO1 SCSI %u: %s",
+                         (unsigned)tid, debug_ctl_status_name(st));
+            }
+        }
+        if (api->merlin_esdi_attach_disk && api->merlin_esdi_detach_disk) {
+            for (uint8_t i = 0U; i < (uint8_t)EMU_MACHINE_MAX_ESDI; i++) {
+                const EmuMachineScsiCfg *ec = &wb->host.cfg->io1_esdi[i];
+                uint8_t did = (uint8_t)(i + 1U);
+                if (ec->kind == SCSI_DEV_NONE || ec->path[0] == '\0') {
+                    api->merlin_esdi_detach_disk(wb->host.board, 1U, did);
+                    continue;
+                }
+                IvoryStatus st = IVORY_ERR_INVALID_ARG;
+                if (ec->overlay_enabled && api->merlin_esdi_attach_disk_overlay) {
+                    const char *ovl = ec->overlay_path[0] ? ec->overlay_path : NULL;
+                    st = api->merlin_esdi_attach_disk_overlay(wb->host.board, 1U, 0U, did,
+                                                              ec->path, ovl);
+                } else {
+                    st = api->merlin_esdi_attach_disk(wb->host.board, 1U, 0U, did,
+                                                      ec->path, ec->read_only);
+                }
+                if (st != IVORY_OK && first_err[0] == '\0') {
+                    snprintf(first_err, sizeof(first_err), "IO1 ESDI %u: %s",
+                             (unsigned)did, debug_ctl_status_name(st));
+                }
+            }
+        }
+    }
     wb_unlock(wb);
 
     wb->confirm_commit_tid = -1;
     wb->confirm_reset_tid = -1;
-    wb_set_status(wb, first_err[0] ? first_err : "Applied SCSI disk assignments");
+    wb_set_status(wb, first_err[0] ? first_err : "Applied disk assignments (SCSI & ESDI)");
 }
 
 static void wb_emit_slb_cb(void *ctx, uint16_t slb_packet) {
@@ -1399,27 +1520,50 @@ static void ui_drain_dialog_result(UiWorkbench *wb) {
     case DLG_BROWSE_NVRAM:
         snprintf(wb->buf_nvram_path, sizeof(wb->buf_nvram_path), "%.511s", path);
         break;
-    case DLG_SETUP_SCSI_PATH:
-        if (tid < EMU_MACHINE_MAX_SCSI) {
-            EmuMachineScsiCfg *sc = &wb->setup_scsi[tid];
+    case DLG_SETUP_SCSI_PATH: {
+        uint8_t bus = (uint8_t)((tid >> 4) & 0x03U);
+        uint8_t idx = (uint8_t)(tid & 0x0FU);
+        EmuMachineScsiCfg *arr = (bus == 0U) ? wb->setup_scsi
+                               : (bus == 1U) ? wb->setup_esdi
+                               : (bus == 2U) ? wb->setup_io1_scsi
+                                             : wb->setup_io1_esdi;
+        uint8_t lim = (bus == 1U || bus == 3U) ? (uint8_t)EMU_MACHINE_MAX_ESDI
+                                               : (uint8_t)EMU_MACHINE_MAX_SCSI;
+        if (idx < lim) {
+            EmuMachineScsiCfg *sc = &arr[idx];
             snprintf(sc->path, sizeof(sc->path), "%.511s", path);
-            if (sc->kind == SCSI_DEV_NONE) {
-                sc->kind = infer_scsi_kind_for_path(tid, sc->path);
+            if (bus == 1U || bus == 3U) {
+                sc->kind = SCSI_DEV_DISK;
+            } else if (sc->kind == SCSI_DEV_NONE) {
+                sc->kind = infer_scsi_kind_for_path(idx, sc->path);
                 if (sc->kind == SCSI_DEV_CDROM) {
                     sc->read_only = true;
                     sc->overlay_enabled = false;
                 }
             }
+            if ((bus == 2U || bus == 3U) && wb->setup_io_boards < 2) {
+                wb->setup_io_boards = 2;
+            }
         }
         break;
-    case DLG_SETUP_SCSI_OVERLAY:
-        if (tid < EMU_MACHINE_MAX_SCSI) {
-            EmuMachineScsiCfg *sc = &wb->setup_scsi[tid];
+    }
+    case DLG_SETUP_SCSI_OVERLAY: {
+        uint8_t bus = (uint8_t)((tid >> 4) & 0x03U);
+        uint8_t idx = (uint8_t)(tid & 0x0FU);
+        EmuMachineScsiCfg *arr = (bus == 0U) ? wb->setup_scsi
+                               : (bus == 1U) ? wb->setup_esdi
+                               : (bus == 2U) ? wb->setup_io1_scsi
+                                             : wb->setup_io1_esdi;
+        uint8_t lim = (bus == 1U || bus == 3U) ? (uint8_t)EMU_MACHINE_MAX_ESDI
+                                               : (uint8_t)EMU_MACHINE_MAX_SCSI;
+        if (idx < lim) {
+            EmuMachineScsiCfg *sc = &arr[idx];
             snprintf(sc->overlay_path, sizeof(sc->overlay_path), "%.511s", path);
             sc->overlay_enabled = true;
             sc->read_only = false;
         }
         break;
+    }
 
     case DLG_ATTACH_DISK:
         ui_attach_media_target(wb, tid, SCSI_DEV_DISK, path, false);
@@ -3023,7 +3167,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
         if (mu_button(ctx, wb->setup_tab == 1 ? "[Firmware & Memory]" : "Firmware & Memory")) {
             wb->setup_tab = 1;
         }
-        if (mu_button(ctx, wb->setup_tab == 2 ? "[Disks & SCSI]" : "Disks & SCSI")) {
+        if (mu_button(ctx, wb->setup_tab == 2 ? "[Disks & Storage]" : "Disks & Storage")) {
             wb->setup_tab = 2;
         }
 
@@ -3380,8 +3524,53 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 mu_pop_id(ctx);
             }
         } else {
+            /* Count attached entries per bus for tab badges */
+            uint32_t cnt_bus[4] = { 0U, 0U, 0U, 0U };
+            for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
+                if (wb->setup_scsi[i].kind != SCSI_DEV_NONE && wb->setup_scsi[i].path[0] != '\0') {
+                    cnt_bus[0]++;
+                }
+                if (wb->setup_io1_scsi[i].kind != SCSI_DEV_NONE && wb->setup_io1_scsi[i].path[0] != '\0') {
+                    cnt_bus[2]++;
+                }
+            }
+            for (uint32_t i = 0U; i < EMU_MACHINE_MAX_ESDI; i++) {
+                if (wb->setup_esdi[i].kind != SCSI_DEV_NONE && wb->setup_esdi[i].path[0] != '\0') {
+                    cnt_bus[1]++;
+                }
+                if (wb->setup_io1_esdi[i].kind != SCSI_DEV_NONE && wb->setup_io1_esdi[i].path[0] != '\0') {
+                    cnt_bus[3]++;
+                }
+            }
+
+            /* 4-Bus Selector Bar (IO0 SCSI, IO0 ESDI, IO1 SCSI, IO1 ESDI) */
+            mu_layout_row(ctx, 4, (int[]){ 154, 154, 154, -1 }, rh_btn);
+            {
+                static const char *const k_bus_names[4] = {
+                    "IO0 SCSI", "IO0 ESDI", "IO1 SCSI", "IO1 ESDI"
+                };
+                for (int b = 0; b < 4; b++) {
+                    char blbl[32];
+                    if (wb->setup_disk_bus == b) {
+                        snprintf(blbl, sizeof(blbl), "[%s (%u)]", k_bus_names[b], (unsigned)cnt_bus[b]);
+                    } else {
+                        snprintf(blbl, sizeof(blbl), "%s (%u)", k_bus_names[b], (unsigned)cnt_bus[b]);
+                    }
+                    if (mu_button(ctx, blbl)) {
+                        wb->setup_disk_bus = b;
+                    }
+                }
+            }
+
+            bool is_esdi = (wb->setup_disk_bus == 1 || wb->setup_disk_bus == 3);
+            bool is_io1 = (wb->setup_disk_bus == 2 || wb->setup_disk_bus == 3);
+            const char *bus_hint =
+                (wb->setup_disk_bus == 0) ? "IO Board 0 SCSI Targets 0..6 (FEP7..13). Saved to .scm; apply live or on Power On." :
+                (wb->setup_disk_bus == 1) ? "IO Board 0 DP8466 ESDI Drives 1..7 (FEP0..6). Saved to .scm; apply live or on Power On." :
+                (wb->setup_disk_bus == 2) ? "IO Board 1 SCSI Targets 0..6 (FEP23..29). Attaching auto-enables I/O Boards >= 2." :
+                                            "IO Board 1 DP8466 ESDI Drives 1..7 (FEP16..22). Attaching auto-enables I/O Boards >= 2.";
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
-            mu_label(ctx, "SCSI Targets 0..6 (FEP Units 7..13). Saved to .scm; apply live or on Power On.");
+            mu_label(ctx, bus_hint);
 
             mu_layout_row(ctx, 2, (int[]){ 238, -1 }, rh_btn);
             if (mu_button(ctx, "Apply Disk Changes Live")) {
@@ -3391,11 +3580,16 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 ui_open_window(&wb->win_media_manager, &wb->reopen_media_manager);
             }
 
-            for (uint8_t tid = 0U; tid < (uint8_t)EMU_MACHINE_MAX_SCSI; tid++) {
-                EmuMachineScsiCfg *sc = &wb->setup_scsi[tid];
+            EmuMachineScsiCfg *bus_arr = (wb->setup_disk_bus == 0) ? wb->setup_scsi
+                                       : (wb->setup_disk_bus == 1) ? wb->setup_esdi
+                                       : (wb->setup_disk_bus == 2) ? wb->setup_io1_scsi
+                                                                   : wb->setup_io1_esdi;
+            uint8_t bus_cnt = is_esdi ? (uint8_t)EMU_MACHINE_MAX_ESDI : (uint8_t)EMU_MACHINE_MAX_SCSI;
+            for (uint8_t tid = 0U; tid < bus_cnt; tid++) {
+                EmuMachineScsiCfg *sc = &bus_arr[tid];
                 bool live_ovl = false;
                 uint32_t live_ovl_blocks = 0U;
-                if (wb->host.board) {
+                if (wb->setup_disk_bus == 0 && wb->host.board) {
                     wb_lock(wb);
                     const ScsiDiskTarget *lt = &wb->host.board->scsi.targets[tid];
                     live_ovl = lt->attached && lt->overlay_enabled;
@@ -3404,12 +3598,20 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 }
 
                 char id_lbl[24];
-                snprintf(id_lbl, sizeof(id_lbl), "ID %u (F%u)", (unsigned)tid, (unsigned)(7U + tid));
+                if (is_esdi) {
+                    uint32_t fep_u = is_io1 ? (16U + tid) : (uint32_t)tid;
+                    snprintf(id_lbl, sizeof(id_lbl), "ID %u (F%u)", (unsigned)(tid + 1U), (unsigned)fep_u);
+                } else {
+                    uint32_t fep_u = is_io1 ? (23U + tid) : (7U + tid);
+                    snprintf(id_lbl, sizeof(id_lbl), "ID %u (F%u)", (unsigned)tid, (unsigned)fep_u);
+                }
 
-                const char *kind_lbl = (sc->kind == SCSI_DEV_DISK)  ? "Disk"
-                                     : (sc->kind == SCSI_DEV_CDROM) ? "CD-ROM"
-                                     : (sc->kind == SCSI_DEV_TAPE)  ? "Tape"
-                                                                    : "Empty";
+                const char *kind_lbl = is_esdi
+                                     ? ((sc->kind == SCSI_DEV_DISK) ? "ESDI" : "Empty")
+                                     : ((sc->kind == SCSI_DEV_DISK)  ? "Disk"
+                                      : (sc->kind == SCSI_DEV_CDROM) ? "CD-ROM"
+                                      : (sc->kind == SCSI_DEV_TAPE)  ? "Tape"
+                                                                     : "Empty");
                 const char *mode_lbl = "--";
                 if (sc->kind == SCSI_DEV_DISK) {
                     mode_lbl = sc->overlay_enabled ? "Ovl" : (sc->read_only ? "RO" : "RW");
@@ -3419,7 +3621,8 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                     mode_lbl = sc->read_only ? "RO" : "RW";
                 }
 
-                mu_push_id(ctx, &tid, (int)sizeof(tid));
+                uint8_t row_id = (uint8_t)(((wb->setup_disk_bus & 3) << 4) | (tid & 0x0F));
+                mu_push_id(ctx, &row_id, (int)sizeof(row_id));
                 int w_id = wb->large_font ? 102 : 90;
                 int w_kind = wb->large_font ? 90 : 76;
                 int w_mode = wb->large_font ? 62 : 54;
@@ -3429,7 +3632,11 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 mu_label(ctx, id_lbl);
 
                 if (mu_button(ctx, kind_lbl)) {
-                    if (sc->kind == SCSI_DEV_NONE) {
+                    if (is_esdi) {
+                        sc->kind = (sc->kind == SCSI_DEV_NONE) ? SCSI_DEV_DISK : SCSI_DEV_NONE;
+                        sc->read_only = false;
+                        sc->overlay_enabled = false;
+                    } else if (sc->kind == SCSI_DEV_NONE) {
                         sc->kind = SCSI_DEV_DISK;
                         sc->read_only = false;
                         sc->overlay_enabled = false;
@@ -3471,21 +3678,30 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 int tb_res = mu_textbox(ctx, sc->path, (int)sizeof(sc->path));
                 if ((tb_res & MU_RES_CHANGE) != 0 && sc->path[0] != '\0' &&
                     sc->kind == SCSI_DEV_NONE) {
-                    sc->kind = infer_scsi_kind_for_path(tid, sc->path);
-                    if (sc->kind == SCSI_DEV_CDROM) {
-                        sc->read_only = true;
-                        sc->overlay_enabled = false;
+                    if (is_esdi) {
+                        sc->kind = SCSI_DEV_DISK;
+                    } else {
+                        sc->kind = infer_scsi_kind_for_path(tid, sc->path);
+                        if (sc->kind == SCSI_DEV_CDROM) {
+                            sc->read_only = true;
+                            sc->overlay_enabled = false;
+                        }
+                    }
+                    if (is_io1 && wb->setup_io_boards < 2) {
+                        wb->setup_io_boards = 2;
                     }
                 }
 
                 if (mu_button(ctx, "Browse...")) {
                     const SDL_DialogFileFilter *flt = k_disk_filters;
-                    if (sc->kind == SCSI_DEV_CDROM || (sc->kind == SCSI_DEV_NONE && tid == 4U)) {
-                        flt = k_cd_filters;
-                    } else if (sc->kind == SCSI_DEV_TAPE || (sc->kind == SCSI_DEV_NONE && tid == 5U)) {
-                        flt = k_tape_filters;
+                    if (!is_esdi) {
+                        if (sc->kind == SCSI_DEV_CDROM || (sc->kind == SCSI_DEV_NONE && tid == 4U)) {
+                            flt = k_cd_filters;
+                        } else if (sc->kind == SCSI_DEV_TAPE || (sc->kind == SCSI_DEV_NONE && tid == 5U)) {
+                            flt = k_tape_filters;
+                        }
                     }
-                    ui_launch_dialog(wb, DLG_SETUP_SCSI_PATH, tid, false, flt, 2);
+                    ui_launch_dialog(wb, DLG_SETUP_SCSI_PATH, row_id, false, flt, 2);
                 }
                 if (mu_button(ctx, "Clear")) {
                     sc->kind = SCSI_DEV_NONE;
@@ -3502,7 +3718,7 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                     mu_label(ctx, "  Overlay (.ovl):");
                     mu_textbox(ctx, sc->overlay_path, (int)sizeof(sc->overlay_path));
                     if (mu_button(ctx, "Browse...")) {
-                        ui_launch_dialog(wb, DLG_SETUP_SCSI_OVERLAY, tid, true, k_overlay_filters, 2);
+                        ui_launch_dialog(wb, DLG_SETUP_SCSI_OVERLAY, row_id, true, k_overlay_filters, 2);
                     }
                     if (mu_button(ctx, "Auto")) {
                         sc->overlay_path[0] = '\0';
@@ -4038,9 +4254,11 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
                     serial_host_get_status(wb->host.serial_host, ch, &st);
                     char info[192];
                     snprintf(info, sizeof(info),
-                             "  %s port=%u DCD=%u CTS=%u DSR=%u TX=%" PRIu64 " RX=%" PRIu64 " %s",
+                             "  %s port=%u DTR=%u RTS=%u DCD=%u CTS=%u DSR=%u TX=%" PRIu64 " RX=%" PRIu64 " %s",
                              st.connected ? "ONLINE" : "IDLE",
                              (unsigned)st.bound_port,
+                             (unsigned)(st.dtr ? 1U : 0U),
+                             (unsigned)(st.rts ? 1U : 0U),
                              (unsigned)((st.dcd_cts_dsr & XL1200_SERIAL_MODEM_DCD) != 0U),
                              (unsigned)((st.dcd_cts_dsr & XL1200_SERIAL_MODEM_CTS) != 0U),
                              (unsigned)((st.dcd_cts_dsr & XL1200_SERIAL_MODEM_DSR) != 0U),

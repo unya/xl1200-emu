@@ -926,12 +926,29 @@ int main(void) {
     ui_click_at(&board->console, mem, 120.0f, 549.0f); /* Check "IVPV Idle Yield" */
     ui_click_at(&board->console, mem, 680.0f, 152.0f); /* Switch back to "Disks & SCSI" tab */
 
-    /* Target 0 row (y=233..258): Kind button x=194, Mode button x=265, Path textbox x=420. */
-    ui_click_at(&board->console, mem, 194.0f, 245.0f); /* Empty -> Disk */
-    ui_click_at(&board->console, mem, 265.0f, 245.0f); /* RW -> RO */
-    ui_click_at(&board->console, mem, 265.0f, 245.0f); /* RO -> Ovl */
-    ui_click_at(&board->console, mem, 420.0f, 245.0f); /* Focus target 0 path textbox */
+    /* Target 0 row (y=264..289, shifted +31px by the 4-bus selector bar at y=175..201):
+     * Kind button x=194, Mode button x=265, Path textbox x=420. */
+    ui_click_at(&board->console, mem, 194.0f, 276.0f); /* Empty -> Disk */
+    ui_click_at(&board->console, mem, 265.0f, 276.0f); /* RW -> RO */
+    ui_click_at(&board->console, mem, 265.0f, 276.0f); /* RO -> Ovl */
+    ui_click_at(&board->console, mem, 420.0f, 276.0f); /* Focus target 0 path textbox */
     push_text_input("genera-sys.dsk");
+    sdl_console_poll_events(&board->console);
+    sdl_console_present(&board->console, mem);
+
+    /* Switch to IO0 ESDI bus tab (x=310, y=188) and attach ESDI drive 1 */
+    ui_click_at(&board->console, mem, 310.0f, 188.0f);
+    ui_click_at(&board->console, mem, 194.0f, 276.0f); /* Empty -> ESDI */
+    ui_click_at(&board->console, mem, 420.0f, 276.0f); /* Focus ESDI drive 1 path textbox */
+    push_text_input("esdi-sys.dsk");
+    sdl_console_poll_events(&board->console);
+    sdl_console_present(&board->console, mem);
+
+    /* Switch to IO1 SCSI bus tab (x=470, y=188) and attach IO1 SCSI target 0 */
+    ui_click_at(&board->console, mem, 470.0f, 188.0f);
+    ui_click_at(&board->console, mem, 194.0f, 276.0f); /* Empty -> Disk */
+    ui_click_at(&board->console, mem, 420.0f, 276.0f); /* Focus IO1 target 0 path textbox */
+    push_text_input("io1-disk.dsk");
     sdl_console_poll_events(&board->console);
     sdl_console_present(&board->console, mem);
 
@@ -946,6 +963,11 @@ int main(void) {
     assert(strcmp(cfg.scsi[0].path, "genera-sys.dsk") == 0);
     assert(cfg.scsi[0].overlay_enabled);
     assert(!cfg.scsi[0].read_only);
+    assert(cfg.esdi[0].kind == SCSI_DEV_DISK);
+    assert(strcmp(cfg.esdi[0].path, "esdi-sys.dsk") == 0);
+    assert(cfg.io1_scsi[0].kind == SCSI_DEV_DISK);
+    assert(strcmp(cfg.io1_scsi[0].path, "io1-disk.dsk") == 0);
+    assert(cfg.io_boards >= 2U);
 
     FILE *cfp = fopen(active_cfg_path, "rb");
     assert(cfp != NULL);
@@ -956,6 +978,11 @@ int main(void) {
     assert(strstr(saved_scm, ":vme-univision #t") != NULL);
     assert(strstr(saved_scm, ":vme-ivpv     #t") != NULL);
     assert(strstr(saved_scm, "(0 :disk \"genera-sys.dsk\" :mode :overlay)") != NULL);
+    assert(strstr(saved_scm, ":esdi-disks") != NULL);
+    assert(strstr(saved_scm, "(1 \"esdi-sys.dsk\" :mode :rw)") != NULL);
+    assert(strstr(saved_scm, ":io1-scsi") != NULL);
+    assert(strstr(saved_scm, "(0 :disk \"io1-disk.dsk\" :mode :rw)") != NULL);
+    assert(strstr(saved_scm, ":io-boards    2") != NULL);
     (void)emu_unlink_file(active_cfg_path);
     active_cfg_path[0] = '\0';
 
