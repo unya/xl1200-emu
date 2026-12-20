@@ -58,7 +58,9 @@ Whenever an agent completes a work session, milestone, or significant investigat
   nix develop .#mingw --command make -C emu TARGET_OS=windows -j all dist-win test-win  # Wine CI
   ```
 - **Common Lisp (SBCL)**: `sbcl` is available on the host for evaluating Common Lisp snippets, macro expansions, and Zetalisp/CL analysis.
+- **Common Lisp Dependencies (`vendor/lisp/`)**: For standalone Common Lisp tools that need portable libraries (e.g., `mcclim` in `tools/doc-examiner/`, `usocket` + `bordeaux-threads` in `tools/gns/`), fetch recent upstream repos into git-ignored `vendor/lisp/` via a `Makefile` `deps` target and load them via `asdf:initialize-source-registry` (`(:tree "<repo>/vendor/lisp/")`) with zero Quicklisp required; never `jj file track` `vendor/lisp/`.
 - **Native Tooling Priority**: Implement analysis, disk conversion, scripting, and diagnostics inside `emu/` (`ivory-fep-convert`, `s7` Scheme workbench, `scripts/xl1200-ctl.sh` debug IPC) rather than throwaway scripts.
+- **Headless Genera Test Loop**: Always use `scripts/xl1200-test-eval.sh` (`scripts/boot-and-eval.scm`) with `--snap /tmp/xl1200-snaps/<name>.snap` for headless Genera Lisp/hardware tests (~0.2 s snapshot resume + Serial Ch.B eval) instead of writing ad-hoc Python/socket boot scripts; see `.agents/skills/xl1200-live-debug/SKILL.md` §5.
 
 ---
 
